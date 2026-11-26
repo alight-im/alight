@@ -18,7 +18,6 @@ let package = Package(
       name: "TarwinNet",
       dependencies: [
         "TarwinNetWire", .product(name: "TarwinIPC", package: "tarwin-ipc"),
-        .product(name: "TarwinIPCObservers", package: "tarwin-ipc"),
         .product(name: "TarwinIoCompletion", package: "tarwin-device"),
         .product(name: "TarwinObject", package: "tarwin-object"),
         .product(name: "TarwinABI", package: "tarwin-syscall"),
@@ -29,8 +28,6 @@ let package = Package(
       dependencies: [
         "TarwinNet", "TarwinNetWire", .product(name: "TarwinDevice", package: "tarwin-device"),
         .product(name: "TarwinIPC", package: "tarwin-ipc"),
-        .product(name: "TarwinIPCObservers", package: "tarwin-ipc"),
-        .product(name: "TarwinObject", package: "tarwin-object"),
       ], path: "tests/TarwinNetTests"),
   ]
 )

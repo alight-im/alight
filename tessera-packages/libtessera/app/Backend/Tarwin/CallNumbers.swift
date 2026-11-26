@@ -174,55 +174,7 @@ public enum TarwinCall {
     public static let interruptComplete: UInt64 = 65804
     public static let mmioRangeGrantDoorbell: UInt64 = 65805
     public static let mmioRangeMap: UInt64 = 65806
-    public static let processCreate: UInt64 = 66048
-    public static let processStart: UInt64 = 66049
-    public static let streamComplete: UInt64 = 66304
-    public static let streamConfigure: UInt64 = 66305
-    public static let streamCreate: UInt64 = 66306
-    public static let streamLost: UInt64 = 66307
-    public static let streamNext: UInt64 = 66308
-    public static let clockLeap: UInt64 = 66560
-    public static let clockSlew: UInt64 = 66561
-    public static let clockStep: UInt64 = 66562
-    public static let deviceSlotSetCompletionThread: UInt64 = 66816
-    public static let fenceCreate: UInt64 = 66817
-    public static let mmioRangeDescribeMemory: UInt64 = 66818
-    public static let mmioRangeMapMemory: UInt64 = 66819
-    public static let mmioRangeReleaseMemory: UInt64 = 66820
-    public static let mmioRangeUnmapMemory: UInt64 = 66821
-    public static let launchComplete: UInt64 = 67072
-    public static let launchNext: UInt64 = 67073
-    public static let deviceSlotReleaseAddresses: UInt64 = 67328
-    public static let deviceSlotReserveAddresses: UInt64 = 67329
-    public static let workIntervalBegin: UInt64 = 67584
-    public static let workIntervalComplete: UInt64 = 67585
-    public static let workIntervalCreate: UInt64 = 67586
-    public static let workIntervalJoin: UInt64 = 67587
-    public static let workIntervalLeave: UInt64 = 67588
-    public static let powerRevokeWakeLock: UInt64 = 67840
-    public static let powerWakeLocks: UInt64 = 67841
-    public static let powerRecordThermalSample: UInt64 = 67856
-    public static let powerRegisterThermalZone: UInt64 = 67857
-    public static let powerRemoveThermalZone: UInt64 = 67858
-    public static let powerThermalState: UInt64 = 67859
-    public static let powerAllowPolling: UInt64 = 67872
-    public static let powerWithdrawPolling: UInt64 = 67873
-    public static let powerSetFrequencyCeiling: UInt64 = 67888
-    public static let powerReadWakeSourcePattern: UInt64 = 67904
-    public static let powerRegisterWakeSource: UInt64 = 67905
-    public static let powerSelectWakeSource: UInt64 = 67906
-    public static let powerSetWakeSourceEnabled: UInt64 = 67907
-    public static let powerUnregisterWakeSource: UInt64 = 67908
-    public static let powerWakeSources: UInt64 = 67909
-    public static let powerEnergyAccounts: UInt64 = 67920
-    public static let powerShutdown: UInt64 = 67936
-    public static let powerSleep: UInt64 = 67952
-    public static let powerPublishInfo: UInt64 = 67968
-    public static let deviceRootChange: UInt64 = 68096
-    public static let deviceRootChangeEvent: UInt64 = 68097
-    public static let deviceRootCreateSlot: UInt64 = 68098
-    public static let deviceRootSnapshotNode: UInt64 = 68099
     public static func isAssigned(_ number: UInt64) -> Bool {
-        (number >= 1 && number <= 135) || (number >= 65536 && number <= 65559) || (number >= 65792 && number <= 65806) || (number >= 66048 && number <= 66049) || (number >= 66304 && number <= 66308) || (number >= 66560 && number <= 66562) || (number >= 66816 && number <= 66821) || (number >= 67072 && number <= 67073) || (number >= 67328 && number <= 67329) || (number >= 67584 && number <= 67588) || (number >= 67840 && number <= 67841) || (number >= 67856 && number <= 67859) || (number >= 67872 && number <= 67873) || (number >= 67888 && number <= 67888) || (number >= 67904 && number <= 67909) || (number >= 67920 && number <= 67920) || (number >= 67936 && number <= 67936) || (number >= 67952 && number <= 67952) || (number >= 67968 && number <= 67968) || (number >= 68096 && number <= 68099)
+        (number >= 1 && number <= 135) || (number >= 65536 && number <= 65559) || (number >= 65792 && number <= 65806)
     }
 }

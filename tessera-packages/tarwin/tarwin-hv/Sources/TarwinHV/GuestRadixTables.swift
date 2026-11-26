@@ -1,22 +1,21 @@
 // §23 normal RAM, 4 KiB leaves, no large pages, A/D logging or MMIO leaves.
-// Guest rights are read (1) with write (2), execute (4) or both.
 // RV64 Sv48x4, AMD NPT (NXE active), and Intel EPT (WB, four-level walk).
 public enum GuestRadixFormat {
   case sv48x4, npt, ept
 
-  var rootFrames: Int { self == .sv48x4 ? 4 : 1 }
+  fileprivate var rootFrames: Int { self == .sv48x4 ? 4 : 1 }
   public var ipaLimit: UInt64 { 1 << (self == .sv48x4 ? 50 : 48) }
 
-  func branch(_ pa: UInt64) -> UInt64 {
+  fileprivate func branch(_ pa: UInt64) -> UInt64 {
     self == .sv48x4 ? (pa >> 2) | 1 : pa | 7
   }
   fileprivate func leaf(_ pa: UInt64, _ rights: UInt64) -> UInt64 {
     switch self {
     case .sv48x4:
       // G-stage accesses are checked as U-mode. Set A/D in software.
-      return (pa >> 2) | 0x51 | (rights << 1) | (rights & 2 != 0 ? 0x80 : 0)
+      return (pa >> 2) | 0x51 | (rights << 1) | (rights == 3 ? 0x80 : 0)
     case .npt:
-      return pa | 5 | (rights & 2) | (rights & 4 != 0 ? 0 : (1 << 63))
+      return pa | 5 | (rights == 3 ? 2 : 0) | (rights == 5 ? 0 : (1 << 63))
     case .ept:
       return pa | rights | (6 << 3)
     }
@@ -77,7 +76,7 @@ public struct GuestRadixTables: ~Copyable {
     -> Bool
   {
     guard valid(ipa, bytes, format.ipaLimit), valid(pinnedPA, bytes, 1 << 48),
-      permissions == 1 || permissions == 3 || permissions == 5 || permissions == 7,
+      permissions == 1 || permissions == 3 || permissions == 5,
       pinnedPA + bytes <= rootPA || pinnedPA >= rootPA + UInt64(capacity * 4096)
     else { return false }
     let end = ipa + bytes
@@ -118,21 +117,6 @@ public struct GuestRadixTables: ~Copyable {
     return true
   }
 
-  /// Read the published leaf for one guest-physical page back through the
-  /// walk, for composition audit and invalidation decisions. nil when the
-  /// page is unmapped or the path is corrupt; corrupt is indistinguishable
-  /// from unmapped here because the builder never publishes either.
-  public func leaf(_ ipa: UInt64) -> UInt64? {
-    guard ipa % 4096 == 0, ipa < format.ipaLimit else { return nil }
-    var table = 0
-    for depth in 0..<3 {
-      table = child(words[slot(ipa, depth, table)])
-      guard table > 0 else { return nil }
-    }
-    let value = words[slot(ipa, 3, table)]
-    return value == 0 ? nil : value
-  }
-
   // No branch pages are recycled while walkers/TLBs can refer to the root.
   // Use the extent lifecycle to invalidate before returning a backing page.
   public mutating func detach(ipa: UInt64, bytes: UInt64) -> Bool {
@@ -152,15 +136,5 @@ public struct GuestRadixTables: ~Copyable {
       }
     }
     return true
-  }
-}
-
-extension GuestRadixTables {
-  /// Make a copyable live view for the nested engine. The arena has the same
-  /// owner and lifetime as the tables themselves; copying the view copies no
-  /// translation, only where the published table memory is.
-  public func makeNestedStageTwoView() -> GuestRadixStageTwoView {
-    GuestRadixStageTwoView(
-      format: format, rootPA: rootPA, tableWords: words.baseAddress!, frameCount: capacity)
   }
 }

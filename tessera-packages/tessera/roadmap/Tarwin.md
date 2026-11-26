@@ -11,7 +11,7 @@ Contents
 5. Hardware requirements
 6. Boot
 7. Images and the loader
-8. The Swift kernel profile
+8. Swift build profiles
 9. Objects, handles and rights
 10. System calls
 11. Processes, jobs and threads
@@ -60,12 +60,13 @@ This document is the single normative specification of Tarwin, Tessera's kernel.
 | Document | Relationship |
 | --- | --- |
 | `LibTessera.md` | The system interface. Tarwin implements every LibTessera object and call natively (section 31). LibTessera is the only code that issues Tarwin system calls |
-| `TIR.md` | The device runtime whose loader Tarwin hosts (section 7), including its archive container and compile-service formats |
+| `TIR.md` | The kernel profile (TIR.md section 31.1) under which Tarwin is compiled; the device runtime whose loader Tarwin hosts (section 7) |
 | `TVISA.md` | The native image contents, thread control block, trap-site tables and hardening sequences Tarwin relies on and enforces |
 | `DeviceKit.md` | The driver model. Tarwin provides the kernel mechanisms drivers use (section 19); DeviceKit defines the driver API, matching and lifecycle |
 | `TRFS.md` | The file system, which runs in the kernel (section 20) |
-| KMetal (`kios/KMetal/ARCHITECTURE.md`) | The GPU API (Metal), whose driver contract, the `MTL4Driver` protocols a hardware driver implements, relies on section 22. KMetal supersedes Ember (TW-050) |
+| `Ember.md` | The GPU API, whose driver contract relies on section 22 |
 | `MosaicDisplay.md` | The compositor, which owns display configuration |
+| `TarwinHosted.md` | Tarwin as a macOS process: the hosted platform layer, the task host and gate that translate Tarwin to libSystem and XNU, and Tessera.app |
 
 ### 1.3 Scope
 
@@ -74,7 +75,7 @@ Tarwin is the kernel only. It contains no user interface, no policy that belongs
 ### 1.4 Rules for implementing agents
 
 1. Implement behavior exactly as written. Where the document is silent, choose the behavior that is safest first and fastest second, and record the choice in `docs/decisions.md` in the format of Appendix B.
-2. Tarwin is written entirely in Swift, compiled as Embedded Swift with strict concurrency checking. Assembly appears only in architecture-specific entry, exception and context-switch code, isolated in the `tarwin-arch-*` packages. No other language is used.
+2. Tarwin is written entirely in Swift. Section 8.1 assigns non-allocating Embedded Swift, Embedded Swift and regular Swift to their execution environments. The KLF Swift compiler lowers kernel code under TIR's kernel profile. Privileged instructions appear only in `[privileged]` assembly inside architecture variant bodies under the all-three rule (TIR.md section 20.3); there is no separate assembly or C implementation.
 3. No placeholder, stub or hardcoded success counts as an implementation. A section is implemented when its conformance tests (section 34) pass on aarch64, x64 and rv64.
 4. Every kernel subsystem has a performance budget (section 34.2). A change that regresses a budget is not merged.
 5. No compromise: a feature that cannot meet this document's security and isolation rules on some hardware is not offered on that hardware, rather than offered weakened.
@@ -97,7 +98,7 @@ Tarwin is the kernel only. It contains no user interface, no policy that belongs
 | System image | The immutable TRFS snapshot that holds the operating system |
 | Boot-critical driver | One of the few drivers inside the kernel (section 4.2) |
 | Ring | A shared-memory single-producer, single-consumer queue between the kernel and a process (Appendix A.4) |
-| Probe | A verified, bounded Embedded Swift program attached to a kernel hook (section 27) |
+| Probe | A verified, bounded TIR program attached to a kernel hook (section 27) |
 | VMM | A virtual machine monitor: a user-space process that runs virtual machines through the hypervisor API |
 
 ---
@@ -111,7 +112,7 @@ Tarwin is the kernel only. It contains no user interface, no policy that belongs
 3. A modern hybrid design: the performance-critical subsystems (scheduling, memory, IPC, file system, network stack) are in the kernel; device drivers are restartable user-space processes.
 4. Completion-based I/O everywhere, with shared rings so that steady-state I/O needs no system calls.
 5. One kernel for phones, tablets, laptops, desktops, consoles, servers and virtual machines, on aarch64, x64 and rv64.
-6. Memory safety by construction: Swift's ownership and exclusivity model, strict concurrency checking, and hardware tagging where present.
+6. Memory safety by construction: Swift ownership, lifetime and exclusivity checks, TIR verification, and hardware tagging where present.
 
 ### 3.2 Non-goals
 
@@ -163,7 +164,7 @@ Hardware and firmware
 | Image loader, code signing, entitlement checks | The compile service and its JIT and finalizer |
 | TRFS, the block layer, encryption | DeviceKit's manager (matching, power policy, restart) |
 | Network stack (IPv6, IPv4, TCP, UDP, ICMP), packet filtering | DNS resolution, TLS, QUIC, VPN protocols, Wi-Fi management |
-| GPU memory objects and fences | GPU command encoding (KMetal's hardware drivers) and GPU scheduling firmware interfaces (the GPU driver) |
+| GPU memory objects and fences | GPU command encoding (Ember's family layers) and GPU scheduling firmware interfaces (the GPU driver) |
 | Hypervisor | VMMs (section 24) |
 | Boot-critical drivers: interrupt controllers (GICv3/v4, x2APIC and IOAPIC, AIA), architectural timers, IOMMUs (SMMUv3, VT-d, AMD-Vi, RISC-V IOMMU), the TPM 2.0 interfaces (CRB, TIS, firmware TPMs) and the SoC secure element's mailbox, the platform watchdog, early console (UART or firmware framebuffer, debug images only), firmware interfaces (PSCI, SBI, ACPI tables, UEFI runtime services, device tree) | Everything else |
 
@@ -171,7 +172,7 @@ Hardware and firmware
 
 1. The kernel trusts no user-space process, including drivers. A driver can only reach the device it was given, through handles, and its DMA is confined by the IOMMU.
 2. Services that hold system authority (Launcher, Namespace, Presence, DeviceKit manager, compile service) receive it as handles to privileged resources (section 9.4), never by identity.
-3. The kernel trusts firmware only as measured by verified boot (section 6.4), whose measurements attestation reports (section 25.6).
+3. The kernel trusts firmware only as measured by verified boot (section 25.6).
 
 ---
 
@@ -185,7 +186,7 @@ Hardware and firmware
 | x64 | The `x64.v3` target of TVISA.md section 30.2, including CET shadow stacks and indirect branch tracking in user and supervisor mode; SMEP, SMAP, UMIP; x2APIC; invariant TSC with TSC-deadline mode; VMX with EPT, unrestricted guest and posted interrupts, or SVM with NPT and AVIC | LA57, AVX-512 and AVX10, AMX, APX, PKS, LASS, FRED, TDX or SEV-SNP |
 | rv64 | The `rv64.base` target of TVISA.md section 30.2; the RVA23S64 supervisor profile (including the H extension, Sstc, Svpbmt, Svinval, Svnapot, Sv48); Zicfiss and Zicfilp in supervisor mode; AIA (Ssaia, IMSIC, APLIC); SBI 2.0 | Sv57, Smmtt and confidential-computing extensions, later profile extensions |
 
-A system whose CPUs do not all meet the mandatory column is not supported. Heterogeneous systems (performance and efficiency cores) are supported; features count as present only if every core has them, except where section 12.6 allows otherwise.
+A system whose CPUs do not all meet the mandatory column is not supported. Heterogeneous systems (performance and efficiency cores) are supported; features count as present only if every core has them, except where section 12.8 allows otherwise.
 
 ### 5.2 Platform
 
@@ -222,13 +223,17 @@ firmware (UEFI Secure Boot, or SoC verified boot)
 
 ### 6.2 tarboot
 
-1. `tarboot` is Tarwin's boot loader, written in Swift under the kernel profile, built for each architecture as a PE32+ UEFI application and as a raw payload for SoC boot chains.
-2. It reads the slot state, selects a slot (section 6.5), loads the slot's boot set into memory, verifies its signature against the platform key chain (sections 25.3 and 25.5), measures it (section 6.4), applies kernel address randomization (section 7.6), exits boot services, and jumps to the kernel entry with the boot information block.
+1. `tarboot` is Tarwin's boot loader, written in freestanding Embedded Swift under the kernel profile, built for each architecture as a PE32+ UEFI application and as a raw payload for SoC boot chains. Its pre-allocator and final handoff paths are non-allocating.
+2. It reads the boot configuration, selects a slot (section 6.5), loads the slot's boot set into memory, verifies its signature against the platform key chain (section 25.5), measures it (section 6.4), applies kernel address randomization (section 7.6), exits boot services, and jumps to the kernel entry with the boot information block.
 3. It offers recovery when a key combination, a failed-boot counter or a recovery request selects it; it never offers a shell.
+
+**W1 UEFI handoff.** Authenticate and measure the selected archive and its canonical configuration while EFI services are live. Copy the complete archive and detached signature into disjoint reserved buffers with bounded, exact lengths. Reserve the final log and verification scratch before the first exit attempt. Closing the boot volume is not a DMA fence. A stale map key permits only the map/exit retry: do not reselect, reread or remeasure the archive.
+
+After a successful firmware exit, stop all other submitters, drain outstanding writes and establish acknowledged DMA exclusion. Keep the buffers pinned and exclusion in force through entry. Before installing any image, re-hash the frozen archive and its canonical configuration, check the TPM binding in §6.4, and repeat signature, member and policy verification on these same bytes against independent trust roots. Use only the members and options returned by that final authorization. Failure halts this attempt before kernel transfer, without fallback to a different image.
 
 ### 6.3 Boot set
 
-A boot set is one signed archive (the TIR archive container, TIR.md section 29.6) holding: the kernel image for the CPU target; the boot configuration (canonical JSON: slot, flags, kernel options allowed by the image's signature); the early processes `tessera.init`, `devicekit.manager`, the boot-device storage drivers and the compile-service-free subset of LibTessera they need; the device-tree overlays for the platform, if any; and the hashes of the system image snapshot it expects. Everything in it is native code for the device's CPU target; nothing in a boot set is finalized on the device. A boot set is valid only in the slot its boot configuration names (A, B or recovery): `tarboot` refuses a boot set whose configuration names a slot other than the one it selected, and for slot A or B the refusal is a failed attempt of that slot (section 6.5).
+A boot set is one signed archive (the TIR archive container, TIR.md section 29.6) holding: the kernel image for the CPU target; the boot configuration (canonical JSON: slot, flags, kernel options allowed by the image's signature); the early processes `tessera.init`, `devicekit.manager`, the boot-device storage drivers and the compile-service-free subset of LibTessera they need; the device-tree overlays for the platform, if any; and the hashes of the system image snapshot it expects. Everything in it is native code for the device's CPU target; nothing in a boot set is finalized on the device.
 
 ### 6.4 Measured boot
 
@@ -236,9 +241,13 @@ A boot set is one signed archive (the TIR archive container, TIR.md section 29.6
 2. The kernel extends PCR 10 with each early process's image hash before running it, and PCR 11 with the system image snapshot's root hash before mounting it.
 3. Soft reboots (section 29.3) extend PCR 12 with the new boot set's hash, so the measurement log always describes the running software.
 
+**W1 UEFI/TPM binding.** After DMA exclusion, validate and replay the complete applicable TCG log (including final events) from the platform's trusted initial state. The expected measurement events must occur exactly once in order: PCR 8 for the exact archive and PCR 9 for its canonical configuration. Match both event digests to the frozen bytes and both replayed SHA-256 PCR values to consistent live TPM reads. Do not compare a file hash directly to a PCR, extend either PCR again, or trust a digest in RAM, the log or the boot information block alone.
+
+The launcher must protect the loader code, control state, independent policy anchors and TPM access path. Re-hashing the copy cannot restore a compromised verifier. Missing protection, an ambiguous measurement, an unavailable TPM or any mismatch forbids transfer. This route does not establish equivalent DICE support.
+
 ### 6.5 Slots, counters and rollback
 
-1. The system has two slots, A and B, each with a boot set and a system image snapshot. The slot state in a protected firmware variable (or the SoC's equivalent) names the active slot, a tries-remaining counter (initially 3) and a success flag.
+1. The system has two slots, A and B, each with a boot set and a system image snapshot. The boot configuration in a protected firmware variable (or the SoC's equivalent) names the active slot, a tries-remaining counter (initially 3) and a success flag.
 2. `tarboot` decrements the counter before booting an unconfirmed slot; `tessera.init` sets the success flag once the system services are up. A slot whose counter reaches zero is abandoned and the other slot is booted.
 3. Anti-rollback: each boot set carries a security version. `tarboot` refuses a boot set whose version is below the monotonic counter held in the TPM's NV storage or the secure element, and raises the counter after a confirmed boot.
 4. A recovery boot set lives in its own partition, signed with the same chain, and can reinstall both slots.
@@ -251,7 +260,9 @@ A boot set is one signed archive (the TIR archive container, TIR.md section 29.6
 | x64 | 64-bit long mode, paging on with an identity map of the loaded images and the boot information block, interrupts disabled, `rdi` = physical address of the boot information block, application processors not started |
 | rv64 | S-mode (HS-mode with H), `satp` = 0, interrupts disabled, `a0` = hart identifier, `a1` = physical address of the boot information block, other harts stopped through SBI HSM |
 
-The boot information block is Appendix A.1. It carries the memory map, the firmware tables (RSDP or device tree), the UEFI system table (through which the kernel reaches the runtime services), the framebuffer description (for the early console on debug images and the boot splash), the boot set's location and size, a 64-byte entropy seed from the platform source, the TCG event log, the slot, the security state (Secure Boot enabled, debug image, developer mode, standard installation, soft reboot), the randomized kernel virtual base and the kernel's physical base, the command options the boot set's signature allows, and the address of the previous kernel's panic record, if there is one.
+The boot information block is Appendix A.1. It carries the memory map, the firmware tables (RSDP or device tree), the UEFI runtime services table, the framebuffer description (for the early console on debug images and the boot splash), the boot set's location and size, a 64-byte entropy seed from the platform source, the TCG event log, the slot, the security state (Secure Boot enabled, debug image, developer mode), and the randomized kernel base.
+
+Entry transfers CPU control, not permission to issue device requests. Keep the §6.2 DMA exclusion in force through verified kernel entry. The fixed single-CPU, non-restorable W1/PCR 10 debug profile stops with every requester denied; it has no storage-enable transition. Only a separately enrolled profile may allow the verified kernel to delegate a specific storage queue after entry, under §19.4. A TBIB pointer, memory-map reservation, firmware handle, PCR value or EFI discovery result is not a device grant. Signature, measurement, fence continuity and rollback checks still apply.
 
 ### 6.7 Bringing up CPUs
 
@@ -268,7 +279,7 @@ Tarwin images are ELF64 files under the Tessera profile:
 1. Type `ET_DYN`, little-endian, machine `EM_AARCH64`, `EM_X86_64` or `EM_RISCV`.
 2. `PT_LOAD` segments aligned to the architecture's page size (16 KiB on aarch64, 4 KiB on x64 and rv64), never both writable and executable; `PT_GNU_RELRO` covers relocated read-only data; `PT_TLS` holds the TLS template; `PT_NOTE` holds the Tessera notes.
 3. No `PT_INTERP` and no `PT_DYNAMIC`: the kernel is the loader, and its inputs are the loader records of section 7.3.
-4. The sections are those of TVISA.md section 18.2 and `.tirload`, which holds the loader records of section 7.3.
+4. The sections are those of TVISA.md section 18.2.
 
 Tessera notes (`PT_NOTE`, owner `Tessera`):
 
@@ -286,7 +297,7 @@ Tessera notes (`PT_NOTE`, owner `Tessera`):
 
 The loader is part of the kernel. To load an image into a process, it:
 
-1. Verifies the signature against the trust store for the image's profile (section 25.3); checks expiry (`TIR-RT-0400`), train (`TIR-RT-0402`) and signature validity (`TIR-RT-0401`).
+1. Verifies the signature against the trust store for the image's profile (section 25.5); checks expiry (`TIR-RT-0400`), train (`TIR-RT-0402`) and signature validity (`TIR-RT-0401`).
 2. Checks the CPU target's features against the CPU (`TVISA-RT-0004`) and the `svec` mode against the process (`TVISA-RT-0002`).
 3. Maps segments with randomized placement (section 13.9), applies the loader records, binds imports eagerly against the images already loaded or the frameworks it loads in turn (RIDL link check, `TIR-RT-0200`), fills runtime and dispatch slots and the feature table, signs code pointers in storage form with the process's keys (aarch64), lays out static TLS (TVISA.md section 19.2), and then makes relocated data read-only.
 4. Registers the image's trap-site table and unwind tables with the process, so traps and faults are reported per TVISA.md section 17.10.
@@ -315,29 +326,37 @@ Only the loader, the hypervisor (for guest memory, which is never executable by 
 
 ### 7.5 The kernel image
 
-The kernel is an image of profile `kernel`, linked for Tarwin's kernel code model: position independent, mapped in the upper half of the address space (TTBR1 on aarch64, the top half on x64 and rv64), with no relocations other than relative relocations applied by `tarboot` or, at a soft reboot (section 29.3), by the running kernel.
+The kernel is an image of profile `kernel`, linked for Tarwin's kernel code model: position independent, mapped in the upper half of the address space (TTBR1 on aarch64, the top half on x64 and rv64), with no relocations other than relative relocations applied by `tarboot`.
 
 ### 7.6 Kernel address randomization
 
-`tarboot` chooses the kernel's virtual base uniformly among 2^18 aligned positions in the kernel's region and its physical placement randomly among suitable memory, from the platform entropy source. At a soft reboot (section 29.3) the running kernel makes both choices for the next kernel, from fresh entropy. The direct map, the allocator's regions and the per-CPU areas are randomized separately at startup.
+`tarboot` chooses the kernel's virtual base uniformly among 2^18 aligned positions in the kernel's region and its physical placement randomly among suitable memory, from the platform entropy source. The direct map, the allocator's regions and the per-CPU areas are randomized separately at startup.
 
 ---
 
-## 8. The Swift kernel profile
+## 8. Swift build profiles
 
 ### 8.1 Language
 
-Tarwin's code is Swift compiled as Embedded Swift with strict concurrency checking, with these rules:
+Choose the Swift profile by the context in which the code actually runs, not just by its package:
 
-1. Unsafe code (Swift's unsafe pointer and unchecked constructs, marked `unsafe` under strict memory safety checking) is the only place where raw pointers are dereferenced, MMIO is accessed, privileged assembly is called, or page tables are edited. Every such use carries a comment stating the invariant it relies on; review rejects one without it.
-2. Floating-point and vector types appear only in functions marked `@KernelFloatingPoint`, which bracket their use with the scheduler's lazy state save (section 12.10). Everything else is compiled for general-purpose registers only, so no other kernel code can touch floating-point or vector state.
+| Swift profile | Where it runs | Storage and dependencies |
+| --- | --- | --- |
+| Non-allocating Embedded Swift | Early boot before the allocator, final boot handoff, architecture entry and interrupt handlers, context switch, allocator internals and other no-allocation critical sections | Fixed-size values, per-CPU memory and caller-provided buffers. No heap allocation, including implicit allocation by closures, boxing, collections or runtime helpers, anywhere on the reachable path. Verify with the compiler's no-allocation check. |
+| Embedded Swift | Freestanding boot and kernel subsystems, including sleepable object, VM, loader, IPC, device and filesystem paths; low-level native LibTessera entry glue before a user runtime is available | No hosted runtime. Once an allocator exists, kernel allocation is explicit through section 14 and respects the caller's execution context. Code reached from a non-allocating path inherits the stricter profile. |
+| Regular Swift | Hosted user-space components such as `tvmm`, services and driver processes after runtime startup; host generators, tests and benchmarks | May use the user or host runtime. Never link regular Swift, Foundation or host shims into boot, the kernel or pre-runtime entry code. |
+
+Kernel-profile builds use the pure Swift compiler on KLF (`languages/swift`) and retain TIR's verification and hardening (TIR.md section 31.1). Host `swiftc`/SwiftPM builds can check Swift behavior and allocation restrictions; they are not kernel images or section 34 target results. The following rules apply to all kernel paths:
+
+1. Raw-pointer dereferences, MMIO, privileged assembly and page-table edits are isolated in explicitly unsafe Swift operations. Document the lifetime, isolation or hardware invariant at each unsafe boundary; review rejects an undocumented one.
+2. Floating-point and vector types appear only in functions marked `@KernelFloatingPoint` (TIR's `kernel.fp`), which bracket their use with the scheduler's lazy state save (section 12.10). Everything else is compiled with `no_fp_regs`.
 3. Every function declares its context: `@AnyContext` (callable with interrupts disabled and while holding spinlocks), `@Sleepable` (may block). The default is `@Sleepable`. The compiler checks that `@AnyContext` code calls only `@AnyContext` code and never allocates with sleeping allocation flags (`TARWIN-K0001`).
-4. No unwinding: no kernel function unwinds, and the kernel is built without unwind tables. Recoverable errors are returned as values (Swift `Result` or typed errors, which Embedded Swift returns directly); unrecoverable ones panic (section 30).
+4. No unwinding: every kernel function is `nounwind`. Recoverable errors are `Result` values; unrecoverable ones panic (section 30).
 5. Recursion is allowed only where a static bound on depth is stated and checked by the stack analysis (section 8.3).
 
 ### 8.2 The kernel standard library
 
-The kernel's own library, `kcore`, provides collections that never allocate implicitly (callers pass allocation contexts), intrusive lists and trees, lock types (section 15), atomic types, per-CPU variables, bit manipulation, checked arithmetic, and the kernel allocator interface (section 14). Only the Embedded Swift core library is linked into the kernel; the general Swift standard library, its runtime and Foundation are not.
+The freestanding Swift core, `kcore`, provides collections that never allocate implicitly (callers pass allocation contexts), intrusive lists and trees, lock types (section 15), atomic types, per-CPU variables, bit manipulation, checked arithmetic, and the kernel allocator interface (section 14). It uses only the supported Embedded Swift subset.
 
 ### 8.3 Stacks
 
@@ -345,7 +364,7 @@ Each thread has a kernel stack of 32 KiB on aarch64 (two 16 KiB pages) and 24 Ki
 
 ### 8.4 Per-CPU data
 
-Per-CPU variables are declared through `kcore`'s per-CPU storage type, which places them in the per-CPU block. The per-CPU base is `TPIDR_EL1` on aarch64, `GS` base on x64, and on rv64 the `sscratch`-addressed per-CPU block whose address the kernel loads into `tp` on kernel entry (user `tp` is saved in the thread's trap frame).
+Per-CPU variables are globals with the `percpu` flag (TIR.md section 31.1). The per-CPU base is `TPIDR_EL1` on aarch64, `GS` base on x64, and on rv64 the `sscratch`-addressed per-CPU block whose address the kernel loads into `tp` on kernel entry (user `tp` is saved in the thread's trap frame).
 
 ---
 
@@ -357,7 +376,7 @@ Every kernel object has a header holding its type, a kernel object identifier (`
 
 ### 9.2 Object types
 
-Tarwin implements LibTessera's object types 0 to 16 (LibTessera.md section 3.2; codes 17 and 18 are reserved there) and adds:
+Tarwin implements LibTessera's object types 0 to 18 (LibTessera.md section 3.2) and adds:
 
 | Code | Type | Purpose | Section |
 | --- | --- | --- | --- |
@@ -374,7 +393,6 @@ Tarwin implements LibTessera's object types 0 to 16 (LibTessera.md section 3.2; 
 | 29 | `Ring` | A shared-memory ring pair between the kernel and a process | 10, 19 |
 | 30 | `WorkInterval` | A group of threads working to periodic deadlines | 12 |
 | 31 | `PerformanceSession` | Access to CPU performance counters | 28 |
-| 32 | `Fence` | A GPU or accelerator timeline backing a DeviceKit fence token | 22 |
 
 ### 9.3 Handle tables
 
@@ -402,7 +420,7 @@ Privileged operations require a `Resource` handle of the right kind. Resources a
 
 ### 9.5 Entitlements
 
-The kernel enforces entitlements carried in each image's signed entitlement note (section 7.1) at the system calls that create or use the governed objects: dynamic code (`tessera.tir.dynamic`), network endpoints (`tessera.network.client`, `tessera.network.server`), virtualization (`tessera.hypervisor`), real-time scheduling (`tessera.scheduling.realtime`), and the seven exact GPU operation entitlements of section 25.4. A process's entitlements are the intersection of its executable's and its job's ceiling.
+The kernel enforces entitlements carried in each image's signed entitlement note (section 7.1) at the system calls that create or use the governed objects: dynamic code (`tessera.tir.dynamic`), network endpoints (`tessera.network.client`, `tessera.network.server`), virtualization (`tessera.hypervisor`), real-time scheduling (`tessera.scheduling.realtime`), and the Ember entitlements (Ember.md section 32), among the complete list in section 25.4. A process's entitlements are the intersection of its executable's and its job's ceiling.
 
 ### 9.6 Signals and waiting
 
@@ -440,9 +458,8 @@ The kernel reads and writes user memory only through copy routines that use unpr
 | Time | A read-only kernel time page mapped into every process: clock parameters, update sequence counter, UTC offset |
 | Asynchronous operations | Submission and completion rings of ports (section 10.5) |
 | Uncontended synchronization | `Sync.wait32`/`wake` only enter the kernel when a thread must sleep or be woken |
-| GPU submission | User-mode queues (the KMetal driver's hardware queues, section 22.3) |
-| Driver I/O | Rings (section 19.5) and doorbells (section 22.3) |
-| Random | The virtual-machine generation, published on a read-only kernel page mapped into every process; LibTessera reads it before each draw from a per-thread generator and enters the kernel only to seed one (section 31) |
+| GPU submission | User-mode queues (Ember.md section 29.4) |
+| Driver I/O | Rings and doorbells (section 19.6) |
 
 ### 10.5 Port rings
 
@@ -476,9 +493,25 @@ Jobs form a tree rooted at the kernel's root job. A job's policy, inherited as a
 
 There is no `fork`. The Launcher service creates processes with its `Launch` resource:
 
-1. The kernel creates the address space, the handle table and the main thread (suspended); records the identity (application identifier, process identifier, developer team, code-signing source, developer mode) and the entitlements; loads the executable and its dependencies (section 7.2); sets the process's pointer-authentication keys, memory-tagging mode, `vscale`, shadow-stack configuration and system-call range; and installs the child's bootstrap channel as the process's initial handle. The startup handles the Launcher lists travel in that channel's Startup message rather than being preinstalled (LibTessera.md section 11.4).
+1. The kernel creates the address space, the handle table and the main thread (suspended); records the identity (application identifier, process identifier, developer team, code-signing source, developer mode) and the entitlements; loads the executable and its dependencies (section 7.2); sets the process's pointer-authentication keys, memory-tagging mode, `vscale`, shadow-stack configuration and system-call range; and installs the startup handles the Launcher lists, including the child's bootstrap channel.
 2. The Launcher returns a `Process` handle and a private channel to the parent (LibTessera.md section 11.1).
 3. Each process has fresh random pointer-authentication keys (aarch64: IA, IB, DA, DB, GA), shared by its threads.
+
+**AArch64 first entry to EL0.** In the authorized executable, ELF `e_entry` selects the runtime entry `_tarwin_process_start`, of canonical TIR type `fn(i64) -> never abi(c)`. The entry is 16-byte aligned in RX, with TVISA §17.2 tag `0x4d3e7643` at E−4 and `bti c` at E. It does not return. This is neither a kernel boot entry nor an exported LibTessera RIDL function.
+
+- `x0` is the **sole initial handle**: the nonzero name of a channel in this process's handle table, not a descriptor or pointer. Other startup handles travel in the bootstrap channel's Startup message (LibTessera §11.4). For the first init, the kernel supplies this message under the signed launch policy; a missing channel or message confers no authority.
+- `SP_EL0` points to a 16-byte-aligned user stack with the guard from §11.3; `TPIDR_EL0` points to its initialized user TCB. The kernel selects the verified user entry and EL0 execution state, installs the process keys and guarded control stack, and clears all other user GPRs (including LR) and FP/vector state except architecturally required initial state. No kernel pointers or boot-block address are passed.
+- These rules construct a **first-entry** frame, not a return from a system call; they do not apply to an existing saved frame.
+
+**x64 and rv64 first user entry.** Both use the same authorized, non-returning `_tarwin_process_start` of type `fn(i64) -> never abi(c)` and the same sole child-local bootstrap channel and Startup message as on AArch64. The kernel verifies the full type tag and the architecture's landing instruction in the executable RX bytes before making the thread runnable. An ELF note or a CPU feature bit does not establish that the required controls are active.
+
+| | x64 (ring 3) | rv64 (U-mode) |
+| --- | --- | --- |
+| Entry, aligned to 16 | `B8` at E−5, little-endian `0x4d3e7643` at E−4, `ENDBR64` at E | Little-endian `0x4d3e7643` at E−4, `LPAD 0xe7643` at E (TVISA §17.2) |
+| Initial registers | RDI = channel; FS base = user TCB; RSP points into the guarded stack with RSP ≡ 8 (mod 16) on entry | a0 = channel; tp = user TCB; sp points into the guarded stack, aligned to 16; t2 holds the XLEN sign-extension of the 32-bit `label << 12`, as from `lui t2, label` |
+| Control-flow state | User CET shadow stack and IBT active, with a private guarded shadow stack | Zicfilp active with ELP expecting the selected landing pad on first entry; Zicfiss active with the thread's private guarded shadow stack |
+
+Clear remaining user GPRs and FP/vector state except architecturally required initial state. No return slot, kernel address or handoff pointer grants authority. The rv64 **kernel** entry in §6.6 is a different prototype: a0 = hart ID, a1 = physical TBIB; neither is a user entry argument.
 
 ### 11.3 Threads
 
@@ -528,7 +561,7 @@ A process terminates when its last thread exits, when it calls `Process.exit`, w
 
 ### 12.4 Work intervals
 
-A `WorkInterval` groups the threads that produce something periodic, typically a frame. The owner declares each interval's start and deadline and marks its completion. The scheduler uses the history of intervals to choose cores and frequencies that meet the deadline with the least energy, and boosts the group when an interval is about to miss. KiraUI, KCoreAnimation, KMetal presentation in low-latency mode and the audio service use work intervals.
+A `WorkInterval` groups the threads that produce something periodic, typically a frame. The owner declares each interval's start and deadline and marks its completion. The scheduler uses the history of intervals to choose cores and frequencies that meet the deadline with the least energy, and boosts the group when an interval is about to miss. KiraUI, KCoreAnimation, Ember presentation in low-latency mode and the audio service use work intervals.
 
 ### 12.5 Scheduling contexts and donation
 
@@ -553,13 +586,7 @@ Each CPU has its own run queues. Balancing happens at wake-up (choosing the CPU)
 
 The kernel is fully preemptible. Preemption is disabled only while a spinlock is held and in per-CPU critical sections, which MUST NOT exceed 20 µs on reference devices; the continuous-integration tracing checks this.
 
-### 12.10 Floating-point and vector state
-
-1. A user thread's ordinary floating-point and vector state is part of its machine frame and is saved eagerly at every thread switch (section 11.3). Kernel code outside `@KernelFloatingPoint` is compiled without floating-point registers.
-2. A function marked `@KernelFloatingPoint` must bracket its floating-point or vector use with the scheduler/architecture lazy save of the current user state, and must restore that state before any return toward user execution. The bracket must be safe under nesting and interrupted kernel execution; kernel floating-point state must never leak into a user frame.
-3. SVE, SME and AMX state is lazy per thread: first use traps once to enable the unit (on x64 through XFD), and a thread's switch mask contains only units it has actually used. Migration preserves that mask.
-
-### 12.11 Targets
+### 12.10 Targets
 
 | Measure (reference devices, loaded system) | Target |
 | --- | --- |
@@ -584,7 +611,7 @@ The kernel is fully preemptible. Preemption is disabled only while a spinlock is
 
 | Architecture | Sizes used |
 | --- | --- |
-| aarch64 (16 KiB granule) | 2 MiB through the contiguous hint (128 pages), 32 MiB blocks; the direct map uses 32 MiB blocks, and 64 GiB blocks where FEAT_LPA2 is in use (the architecture has no 64 GiB block for this granule without it) |
+| aarch64 (16 KiB granule) | 2 MiB through the contiguous hint (128 pages), 32 MiB blocks, 64 GiB blocks for the direct map |
 | x64 | 2 MiB, 1 GiB |
 | rv64 | 64 KiB through Svnapot, 2 MiB, 1 GiB |
 
@@ -603,11 +630,9 @@ Anonymous memory and the file cache use large pages transparently when a mapping
 
 Operations: create, read and write without mapping, map, clone, resize, commit and decommit ranges, pin (for DMA), set cache policy (write-back, write-combining, uncached, device), mark purgeable, and seal (no further writes by anyone).
 
-Creating a `Contiguous` object and setting a cache policy require the entitlement `tessera.driver` (section 25.4); without it either fails with `NotEntitled`.
-
 ### 13.4 Mapping
 
-1. `Memory.map` maps a range of a memory object into an address space with protections read, read-write or read-execute. Read-write-execute does not exist; read-execute requires a code object and the `Execute` right. A `Memory.map` or `Memory.protect` that asks for Write and Execute together fails with `NotEntitled` for every process: LibTessera names the entitlement `tessera.jit` for that combination, and Tarwin grants it to no image (it is not in section 25.4). Dynamic code runs only from code objects sealed by the compile service (section 7.4).
+1. `Memory.map` maps a range of a memory object into an address space with protections read, read-write or read-execute. Read-write-execute does not exist; read-execute requires a code object and the `Execute` right.
 2. Mappings have guard regions where LibTessera asks for them (stacks, allocator spans).
 3. Mapping at a fixed address is allowed only inside a range the process reserved.
 
@@ -633,11 +658,9 @@ Purgeable objects marked volatile may have their pages discarded under pressure 
 | --- | --- |
 | Executable and framework images | 28 / 28 / 28 |
 | Stacks | 30 / 30 / 30 |
-| Heap regions (allocator spans) | 30 / 30 / 30 |
-| GPU address space (KMetal driver) | 24 / 24 / 24 |
+| Heap regions (`libtirrt` spans) | 30 / 30 / 30 |
+| GPU address space (Ember) | 24 / 24 / 24 |
 | Kernel image | 18 / 18 / 18 |
-
-The kernel draws these positions. A `Memory.map` without `Fixed`, or a `Memory.reserve`, whose `hint` is 0 is placed at the first free range at or above a position the kernel draws in the region of Appendix A.2 with the entropy this table gives stacks and heap regions; when nothing is free from there to the end of the region, it takes the first free range of the region. A nonzero `hint` without `Fixed` is the lowest address the caller accepts and takes no draw.
 
 ### 13.10 Memory pressure and jetsam
 
@@ -649,11 +672,11 @@ The kernel draws these positions. A `Memory.map` without `Fixed`, or a `Memory.r
 
 ### 13.11 Memory tagging
 
-On CPUs with MTE, each process runs with tag checking enabled for its heap: synchronous for system processes, drivers and development builds, asymmetric for applications. The kernel saves and restores tags with compression and swap, and checks tags on kernel accesses to user memory through the copy routines.
+On CPUs with MTE, each process runs with tag checking enabled for its heap (TIR.md section 27.4): synchronous for system processes, drivers and development builds, asymmetric for applications. The kernel saves and restores tags with compression and swap, and checks tags on kernel accesses to user memory through the copy routines.
 
 ### 13.12 Shared virtual addressing with devices
 
-When a GPU or other device needs shared virtual addressing (a driver whose GPU addresses are the process's own), the kernel binds the process's page tables to the device's PASID (substream on SMMUv3) and services device page requests (PRI and ATS) like CPU faults, with the same permissions.
+When a GPU or other device needs shared virtual addressing (Ember.md section 8.1), the kernel binds the process's page tables to the device's PASID (substream on SMMUv3) and services device page requests (PRI and ATS) like CPU faults, with the same permissions.
 
 ### 13.13 Footprint
 
@@ -669,23 +692,23 @@ The kernel maps physical memory in a non-executable direct map, keeps kernel sta
 
 ### 14.1 Entry points
 
-The Swift kernel profile's allocation operations lower to these entry points:
+TIR's heap instructions in the kernel profile (TIR.md section 31.1) lower to these entry points:
 
-| Entry point | Swift operation |
+| Entry point | TIR instruction |
 | --- | --- |
-| `Tarwin.Allocator.allocate(size, alignment, type, flags) -> ptr` | Raw memory allocation |
-| `Tarwin.Allocator.allocateCounted(size, alignment, descriptor, type, flags) -> ptr` | Allocation of a reference-counted object (a class instance) |
-| `Tarwin.Allocator.allocateUnique(size, alignment, descriptor, type, flags) -> ptr` | Allocation of a uniquely owned object (heap storage of a noncopyable value) |
-| `Tarwin.Allocator.reallocate(ptr, size, alignment, flags) -> ptr` | Raw memory reallocation |
-| `Tarwin.Allocator.free(ptr)` | Raw memory release, and destruction of unique and counted objects |
+| `Tarwin.Allocator.allocate(size, alignment, type, flags) -> ptr` | `heap.alloc.raw` |
+| `Tarwin.Allocator.allocateCounted(size, alignment, descriptor, type, flags) -> ptr` | `heap.alloc.counted` |
+| `Tarwin.Allocator.allocateUnique(size, alignment, descriptor, type, flags) -> ptr` | `heap.alloc.unique` |
+| `Tarwin.Allocator.reallocate(ptr, size, alignment, flags) -> ptr` | `heap.realloc.raw` |
+| `Tarwin.Allocator.free(ptr)` | `heap.free.raw`, and destruction of unique and counted objects |
 | `Tarwin.Allocator.retain(ptr)`, `release(ptr)` | Counted references |
 | `Tarwin.Allocator.weakNew(ptr)`, `weakLoad(ptr)`, `weakRelease(ptr)` | Weak references |
 
-`type` is the build's 64-bit type identifier of the allocated Swift type, never zero; `flags` select `Sleepable` or `AnyContext` allocation.
+`type` is the `typeid` of the allocated TIR type; `flags` select `Sleepable` or `AnyContext` allocation.
 
 ### 14.2 Type isolation
 
-Allocations are served from zones keyed by size class and type bucket, where the bucket is derived from the type identifier. Virtual address ranges given to a zone are never reused by another zone, even after their pages are freed, so a dangling pointer to one type can never reach an object of another.
+Allocations are served from zones keyed by size class and type bucket, where the bucket is derived from the `typeid`. Virtual address ranges given to a zone are never reused by another zone, even after their pages are freed, so a dangling pointer to one type can never reach an object of another.
 
 ### 14.3 Initialization and tagging
 
@@ -718,7 +741,7 @@ Debug images build the kernel with lock-order validation, which records the orde
 
 ### 15.2 Wait on address
 
-`Sync.wait32`, `Sync.wait64`, `Sync.wake` and `Sync.requeue` (LibTessera.md section 7.4) queue waiters on a hash of the physical page and offset, so waiting works across processes on shared memory. A 32-bit word that holds an owner thread identifier in its low bits with a waiters flag enables priority inheritance: the waiter's scheduling context is propagated to the owner. A waiter that `Sync.requeue` moves stops donating to the owner of the word it left; when it waited on a 32-bit word it donates to the owner the target word names, read once when the waiters are moved.
+`Sync.wait32`, `Sync.wait64` and `Sync.wake` (LibTessera.md section 7.4) queue waiters on a hash of the physical page and offset, so waiting works across processes on shared memory. A 32-bit word that holds an owner thread identifier in its low bits with a waiters flag enables priority inheritance: the waiter's scheduling context is propagated to the owner.
 
 ---
 
@@ -766,7 +789,7 @@ Sources are the architectural counters: `CNTVCT_EL0` on aarch64, the invariant T
 ### 17.2 Timers
 
 1. Timer objects fire at a deadline on a clock with a slack the caller states or the thread's QoS implies: up to 1 ms for `UserInteractive`, 5 ms for `Default`, 10% of the interval (at most 1 s) for `Background`. The kernel coalesces timers within their slack to minimize wake-ups.
-2. Timers marked as wake sources wake the system from sleep (section 26.2); others are deferred while the system sleeps. Marking a timer as a wake source requires the entitlement `tessera.power.wake` (section 25.4).
+2. Timers marked as wake sources wake the system from sleep (section 26.2); others are deferred while the system sleeps.
 3. Deadline timers are programmed on the per-CPU architectural timer (generic timer, TSC-deadline, Sstc `stimecmp`); there is no periodic tick on idle CPUs or on CPUs running a single thread.
 
 ---
@@ -783,7 +806,7 @@ Sources are the architectural counters: `CNTVCT_EL0` on aarch64, the invariant T
 
 ### 18.2 Delivery to drivers
 
-1. A device interrupt bound to an `Interrupt` object is acknowledged and masked by the kernel's handler, which then asserts `SIGNALED` on the object and so posts a completion to the port the driver bound it to. The binding is `Object.waitAsync` on the `Interrupt` handle (section 9.6): the completion is its `Signal` completion, and a thread blocked in `Object.wait` on the handle is woken the same way; no other call binds an interrupt. The driver handles the device and calls `Interrupt.complete`, which clears `SIGNALED` and unmasks the interrupt.
+1. A device interrupt bound to an `Interrupt` object is acknowledged and masked by the kernel's handler, which then posts a completion to the port the driver bound it to. The driver handles the device and calls `Interrupt.complete`, which unmasks it.
 2. Interrupt-to-driver-thread wake-up latency: ≤ 5 µs on reference devices at the driver's QoS.
 3. MSI and MSI-X vectors are allocated per `DeviceSlot`, routed to the CPUs on which the driver's threads run, and remapped by the IOMMU.
 
@@ -797,7 +820,7 @@ Exception entry saves the interrupted context, applies the CPU's speculative-exe
 
 ### 18.5 Machine checks and memory errors
 
-Correctable memory errors are counted per page; a page whose count crosses a threshold is retired. An uncorrectable error in a user page terminates the processes mapping it and retires the page; in kernel memory it panics. Each process terminated this way reports `ProcessInfo.terminationReason` `Crashed`, and the crash handler records a crash report for it (section 28.4) whose cause is `MemoryError` and which names the retired page.
+Correctable memory errors are counted per page; a page whose count crosses a threshold is retired. An uncorrectable error in a user page terminates the processes mapping it (with reason `MemoryError`) and retires the page; in kernel memory it panics.
 
 ---
 
@@ -825,7 +848,7 @@ Clocks, resets, regulators and pin control that are not firmware-managed are pro
 
 ### 19.3 MMIO
 
-`MmioRange.map` maps registers into the driver with device memory attributes: Device-nGnRE on aarch64, uncached on x64, I/O memory attributes on rv64; or write-combining for frame-buffer-like apertures when the driver asks. MMIO mappings are never executable and never shared with another process except as doorbell grants (section 22.3) and as CPU-visible device-local memory of a GPU or accelerator (section 22.1).
+`MmioRange.map` maps registers into the driver with device memory attributes: Device-nGnRE on aarch64, uncached on x64, I/O memory attributes on rv64; or write-combining for frame-buffer-like apertures when the driver asks. MMIO mappings are never executable and never shared with another process except as doorbell grants (section 22.3).
 
 ### 19.4 DMA and the IOMMU
 
@@ -835,9 +858,19 @@ Clocks, resets, regulators and pin control that are not firmware-managed are pro
 4. Peer-to-peer DMA between devices (for example, storage to GPU memory) maps one device's memory aperture into another's domain, only when both slots' drivers agree through DeviceKit and the platform's ACS and IOMMU configuration keep the transfer isolated.
 5. Shared virtual addressing for devices uses PASIDs bound to process page tables (section 13.12).
 
+**First native storage queue after measured entry (§6.6).** Start with every requester denied, every queue stopped, outstanding traffic drained and interrupts masked. Serialize admission and revocation against slot changes and hotplug:
+
+1. **Identify the requester.** Match the trusted machine inventory and independently authorized profile to the live registry and topology. Bind the PCI segment and requester ID (or stream ID), all aliases, isolation group, slot generation, driver and queue to this boot. A device class, bus address or driver-supplied ID does not suffice. Refuse if another device shares an inseparable route. Disable or reject bypass, peer routes, substreams and translation caches that cannot be isolated and invalidated.
+2. **Own the pages.** Allocate zeroed, exclusively owned pages from the kernel allocator. Pin and charge them to this slot, generation and purpose for their full DMA lifetime. Keep the boot archive, signature, evidence, verifier, kernel, page tables, allocator and unrelated tasks and queues unreachable. Use separate pages for roles with different device permissions; padding must contain no unrelated data. Applications receive neither physical addresses nor the DMA staging pages.
+3. **Prove the translation.** With bus mastering and queues still stopped, attach only the authorized requester and its validated aliases to a fresh default-deny hardware domain. Map bounded, disjoint IOVAs for the pinned queue and data pages with the minimum device access for each role. A disk read permits device writes to the destination, not to the command descriptors. Check the live requester/domain association and page-table entries against the pins and permissions. Synchronize tables and obtain hardware acknowledgments for configuration, IOTLB and applicable device-cache invalidations. Software bookkeeping, reserved RAM or an IOVA numerically equal to a physical address is not proof. Uncertain completion, unsupported hardware or loss of protection forbids enable.
+4. **Enable one queue.** Revalidate identity, generation, policy and mappings. Publish and synchronize the bounded descriptors; install the authorized interrupt route or select bounded polling. Only then enable bus mastering for that requester and start the selected queue. Every other requester stays denied and every other queue stays stopped. If the transport needs an additional administrative queue or cannot enforce that boundary, this grant is insufficient. Check the first read's generation, descriptor, byte count and device status. Retire the transfer and synchronize the destination for CPU access before copying, authenticating or publishing its contents. Completion does not authorize a mount (§6.4) or a second queue.
+5. **Revoke before reuse.** On owner or topology change, reset, suspend, restore, failure or timeout, prevent new work and mask delivery. Quiesce and drain the requester, restore deny, acknowledge IOMMU and device-cache invalidations and synchronize outstanding writes before releasing mappings, pins, queue IDs or pages. Quarantine indeterminate mappings and pages until retirement is proven. Never fall back to identity DMA, another requester, old pins or an unrestricted retry. A new slot generation requires fresh authorization. A profile that requires this disk cannot start services after admission or retirement fails.
+
+Platform supplies verified entry and profile identity, validated inventory and translation hardware, exclusive allocator pins and interrupt/cache primitives. I/O owns slot generation checks, the hardware domain backend, mapping lifetime, queue sequencing and completion checks. Acceptance is per ISA **and** transport: a bounded read returns the expected bytes; another requester, protected or adjacent pages, and wrong-direction accesses are denied; stale generations never enable a queue and failed invalidation never releases a pin or permits reuse. Hosted I/O and monitor-backed reads do not establish native support.
+
 ### 19.5 Rings
 
-Kernel subsystems exchange requests with drivers through rings (Appendix A.4): fixed-size descriptor rings in shared Memory with producer and consumer indices, one ring pair per hardware queue. Notifications in each direction use an `Event` signal only when the other side has declared itself idle; a busy driver or a busy kernel subsystem polls the indices. The block layer (section 20.1) and the network stack (section 21.4) use rings.
+Kernel subsystems exchange requests with drivers through rings (Appendix A.4): fixed-size descriptor rings in shared Memory with producer and consumer indices, one ring pair per hardware queue. Notifications in each direction use an `Event` signal only when the other side has declared itself idle; a busy driver or a busy kernel subsystem polls the indices. The block layer (section 20.2) and the network stack (section 21.4) use rings.
 
 ### 19.6 Driver restart
 
@@ -856,7 +889,7 @@ When a driver process terminates or DeviceKit's watchdog declares it hung:
 
 ### 20.1 Block devices
 
-Storage drivers (NVMe, UFS, virtio-blk, USB mass storage) register block devices with the kernel through block rings (section 19.5), one ring pair per hardware queue. The block layer issues reads, writes, flushes, forced-unit-access writes, discards, write-zeroes, zone operations on zoned devices, and atomic writes where the device supports them.
+Storage drivers (NVMe, UFS, virtio-blk, USB mass storage) register block devices with the kernel through block rings, one per hardware queue. The block layer issues reads, writes, flushes, forced-unit-access writes, discards, write-zeroes, zone operations on zoned devices, and atomic writes where the device supports them.
 
 ### 20.2 Scheduling
 
@@ -872,11 +905,11 @@ TRFS (TRFS.md) runs in the kernel. Its pager supplies the pages of file memory o
 
 ### 20.4 Nodes and files
 
-`Node`, `File` and `Watch` objects (LibTessera.md section 13) are kernel objects over TRFS and other mounted file systems. A `Node` is a capability to one file or directory; name resolution happens only relative to a `Node`, never escapes it (no `..` above it, symbolic links resolved inside it), and checks the handle's rights. A `Watch` is made from a `Node` handle under that handle's rights and reports changes to that node, or to its subtree where the handle allows traversal, and to nothing outside it. Applications have no path namespace; the Namespace service mints `Node` handles with its `Namespace` resource.
+`Node` and `File` objects (LibTessera.md section 13) are kernel objects over TRFS and other mounted file systems. A `Node` is a capability to one file or directory; name resolution happens only relative to a `Node`, never escapes it (no `..` above it, symbolic links resolved inside it), and checks the handle's rights. Applications have no path namespace; the Namespace service mints `Node` handles with its `Namespace` resource.
 
 ### 20.5 Other file systems
 
-File systems other than TRFS (exFAT and FAT for removable media, network file systems, archive views) run as user-space file-system servers that speak the file-system ring protocol (Appendix A.5) with the kernel; the kernel presents their contents as `Node`, `File` and `Watch` objects with the same capability semantics and caches their data in memory objects.
+File systems other than TRFS (exFAT and FAT for removable media, network file systems, archive views) run as user-space file-system servers that speak the file-system ring protocol (Appendix A.5) with the kernel; the kernel presents their contents as `Node` and `File` objects with the same capability semantics and caches their data in memory objects.
 
 ---
 
@@ -892,7 +925,7 @@ The kernel implements IPv6 and IPv4, neighbor discovery and ARP, ICMPv6 and ICMP
 
 ### 21.3 Policy
 
-1. Creating an endpoint requires the matching entitlement: `tessera.network.client` for outgoing connections, `tessera.network.server` for listening, `tessera.network.local` for link-local and multicast discovery, `tessera.network.raw` for raw and ICMP endpoints (system images only; LibTessera.md section 15).
+1. Creating an endpoint requires the matching entitlement: `tessera.network.client` for outgoing connections, `tessera.network.server` for listening, `tessera.network.local` for link-local and multicast discovery.
 2. The network service, holding the `Network` resource, installs per-application policy: which interfaces an application may use (for example, no cellular data), and filtering rules. Filters run as packet-filter probes (section 27).
 3. VPN applications with `tessera.network.vpn` receive tunnel endpoints: the kernel routes the traffic the VPN configuration selects into the application's tunnel ring and accepts its decapsulated packets.
 
@@ -918,80 +951,21 @@ Each interface's transmit path uses fair queuing per flow with pacing from depar
 
 ### 22.1 Memory
 
-1. GPU drivers allocate system memory for GPUs as Memory objects and map them into devices through `DmaBuffer`s. Device-local memory (VRAM) is described to the kernel by the driver as physical memory objects over the device's memory aperture, which the driver maps into client processes (for CPU access through resizable BARs) on KMetal's request.
-2. GPU memory allocated on behalf of a process is charged to that process's footprint (section 13.13): the driver attributes each allocation to the client's `Process` handle. That handle, and the one `MmioRange.grantDoorbell` takes (section 22.3), names the client and gives the driver no authority over it: DeviceKit passes it without `Manage` or `Inspect` (DeviceKit.md section 18.2), and the kernel requires neither.
-3. Process GPU address spaces are the driver's (a KMetal allocation's GPU address comes from the driver's allocator); for shared virtual addressing they use the process's page tables (section 13.12).
+1. GPU drivers allocate system memory for GPUs as Memory objects and map them into devices through `DmaBuffer`s. Device-local memory (VRAM) is described to the kernel by the driver as physical memory objects over the device's memory aperture, which the driver maps into client processes (for CPU access through resizable BARs) on Ember's request.
+2. GPU memory allocated on behalf of a process is charged to that process's footprint (section 13.13): the driver attributes each allocation to the client's `Process` handle.
+3. Process GPU address spaces are the driver's (Ember.md section 29.3); for shared virtual addressing they use the process's page tables (section 13.12).
 
 ### 22.2 Fences
 
-`Fence` objects are Tarwin-private kernel objects backing DeviceKit timeline tokens; LibTessera has no fence type. A fence is a timeline: a 64-bit value in memory visible to CPUs and devices, and a kernel wait queue keyed by value. Holders with `Signal` (drivers) advance the value from interrupt or firmware-message handling; holders with `Wait` sleep until a value is reached. Fences can be exported to other processes. KMetal's shared events (`MTLSharedEvent`) are fences.
+`Fence` objects (LibTessera type 16) are timelines: a 64-bit value in memory visible to CPUs and devices, and a kernel wait queue keyed by value. Holders with `Signal` (drivers) advance the value from interrupt or firmware-message handling; holders with `Wait` sleep until a value is reached. Fences can be exported to other processes. Ember's shared events are fences.
 
 ### 22.3 Doorbells
 
-A GPU (or NPU, or other accelerator) driver may grant a client process a write-only, uncached mapping of a doorbell page from its `MmioRange` with `MmioRange.grantDoorbell(process, offset)`. Only pages the driver designates as doorbells can be granted; the kernel checks that the range is one page and records the grant so it is revoked with the driver's slot. The mapping is also never executable. Where the kernel cannot make the client's mapping refuse loads and instruction fetches, by the client's own translation or by a device model beneath the kernel that receives every access to the page, it refuses the grant, and the driver serves that client through mediated queues.
+A GPU (or NPU, or other accelerator) driver may grant a client process a write-only, uncached mapping of a doorbell page from its `MmioRange` with `MmioRange.grantDoorbell(process, offset)`. Only pages the driver designates as doorbells can be granted; the kernel checks that the range is one page and records the grant so it is revoked with the driver's slot.
 
 ### 22.4 Scheduling hints
 
-Fence waits propagate the waiter's QoS to the driver's completion handling threads, and presentation deadlines (the time a KMetal drawable is to be presented) are passed to the driver as work-interval deadlines.
-
-### 22.5 The KMetal driver binding
-
-1. KMetal executes in the client process. It validates API arguments, encodes commands and manages API objects, but it is not a security boundary for another process. The GPU or accelerator driver executes in its own DeviceKit slot and is the authority for device context state, firmware communication, memory residency, queue scheduling, reset and recovery. Tarwin enforces object lifetime, memory charging, DMA isolation, shared virtual addressing, fence rights, doorbell grants, work intervals and process entitlements; a driver MUST use those kernel proofs rather than trusting process IDs, local object IDs, shared-memory bytes or GPU virtual addresses supplied by a client.
-2. A hardware family's implementation of KMetal's `MTL4Driver` protocols implements the contexts, memory, GPU address spaces, command queues, timelines, fault reporting, performance counters, video or protected contexts it advertises, firmware management, power management and recovery. It uses this section for memory charging, fences, doorbells and scheduling hints, and DeviceKit for slot lifecycle, registry matching and restart.
-3. Before publishing work the driver MUST validate, under the object and slot lifetimes: the authenticated client process and context epoch; the local object IDs and usage rights of every source and destination; memory backing, alignment, size, format and disjointness; the command's engine class and family opcode set; every wait and signal timeline value; the deadline and work-interval identity; and the queue memory and doorbell binding. Validation happens on private copies. Shared-memory bytes are transport, never trusted command evidence.
-4. A driver contains no shader or accelerator compiler and accepts no source text, intermediate IR or unverified machine code for execution. Device-local object IDs are local to one authenticated context; they are never capabilities, host addresses, GPU physical addresses or stable across process death, context reset, slot restart or epoch changes.
-
-### 22.6 Contexts, objects and entitlements
-
-1. Buffers, textures, command buffers, command queues, pipelines, fences, shared events, video sessions, compute pipelines and device contexts have explicit destruction or release semantics. Closing the last client reference does not release device memory until all GPU work, CPU mappings, compositor sampling and DMA mappings have drained. An object exported to another process is exported with explicit rights; the receiving driver resolves it against the recipient context and the object's kernel or registry lifetime, never against a numerical ID alone.
-2. A context binds one client process, one adapter, one device epoch and the client's effective entitlement set. Context creation fails when the process lacks the entitlement for the requested operation class, when the adapter does not support a required feature, or when the DeviceKit slot is being replaced. Reset, driver restart, process death and device removal invalidate the epoch; a stale command, completion or mapping MUST NOT affect a replacement context.
-3. Adapter capabilities are exact and immutable for a device epoch. A driver reports lack of a feature rather than emulating it with weaker isolation, coherence, precision or memory lifetime. KMetal may emulate API behavior only when the emulation has identical correctness, isolation and memory-lifetime semantics.
-4. A driver MUST deny object creation or queue use when the kernel entitlement query denies the required class, even if the client already holds local object IDs or shared-memory mappings. The entitlement names are those of section 25.4.
-
-### 22.7 Resources and address spaces
-
-1. Every byte allocated on behalf of a process is charged to that process before publication. Device-local memory, system memory, firmware-resident images and protected memory count once per unique allocation; aliases share the allocation and charge. The driver reports adapter memory pressure honestly and does not hide memory in shared pools to defeat jetsam or job limits.
-2. Memory is not publishable to a device before its process charge succeeds. Retirement of the charge requires all CPU mappings, GPU mappings, DMA translations, scanout uses and device execution references to drain first.
-3. A GPU translation is never both writable and executable. Device reads or executable fetches require device-read DMA access; device writes require device-write DMA access. Access direction is device access, not CPU access.
-4. Buffers are linear byte ranges. Textures have a format, dimensions, sample count, usage set, memory layout and, where the family supports it, compression or sparse metadata. Scanout, sharing, rendering, blit source, blit destination, video reference and protected usage are explicit capabilities; a usage absent from the object fails command validation. Formats are exact, and there is no lossy implicit conversion for protected or scanout content.
-5. Sparse resources bind and unbind fixed-size regions atomically with respect to device execution. Unbacked reads fault or return the family-specified zero value only when that behavior was negotiated; writes to unbacked regions fault. A binding change cannot reuse a physical page while old translations remain in a device or IOMMU cache.
-6. For each process context the driver owns one or more GPU address spaces. It validates the exact Memory object, DMA buffer, IOMMU domain, direction, byte count, process charge, context, device and slot epoch as one composition before exposing a range to the device. Device-local objects are registered over the trusted aperture before use; CPU-visible objects must fit the resizable-BAR window. Driver-managed translations are created only for admitted objects and invalidated before backing reuse.
-7. With shared virtual addressing, retirement stops new device page requests, detaches the PASID, invalidates IOMMU and device translations, drains writes and releases page-table bindings in that order. Sparse binding, residency changes, memory export or import and CPU mappings are atomic with respect to command execution that can observe them. The driver never scans all contexts to find one object: registry indexes are by the kernel or context identity the operation needs.
-
-### 22.8 Submission, queues and user-mode transport
-
-1. Submission is explicit: commands do not execute because they were written to a shared cache line, because a local object happens to exist, or because a deadline passed. Mediated submission copies commands into driver-private memory before validation. User-mode and mediated submission are serial per queue unless the family contract explicitly documents concurrent lanes.
-2. Queues have engine class, priority, process ownership and a work-interval or deadline binding where applicable. Priority changes never reorder work already consumed by the device. Real-time or low-latency presentation queues require their entitlements and remain subject to admission control and thermal limits.
-3. A user-mode queue lets an entitled client publish commands without a system call on the submission fast path. It is a pair of single-producer/single-consumer fixed-slot rings in charged shared memory: the client produces submission slots and consumes completion slots; the device or driver consumes submission slots and produces completion slots. Geometry is negotiated at context setup and never read from writable memory. Each ring has a `u64` monotonic producer position at offset 0, a cache-line-separated `u64` monotonic consumer position at offset 64, and fixed-size slots from offset 128. Capacity is a power of two from 64 through 65,536; slot size is 64 or 128 bytes, negotiated per family profile.
-4. Positions never wrap; a slot index is the position modulo capacity. The producer copies the complete slot into ring memory and then publishes the next producer position with release ordering. The consumer reads the producer position with acquire ordering, copies the slot into private memory, validates only that copy, and publishes the next consumer position with release ordering. Valid positions satisfy `consumer <= producer` and `producer - consumer <= capacity`. A violation is transport corruption: quarantine the queue and drain it. Initial ring memory is zeroed before either endpoint is published.
-5. Both endpoints update ring positions, so each ring requires bidirectional device access to its fixed control memory. Payload direction still determines which endpoint may write command or completion slots, and validation must not substitute one direction for the other. A device-local ring must be registered CPU-visible device-local memory. The exact allocation, memory object, DMA mapping, IOMMU domain, direction, byte count, process charge, context, device and slot epoch validate as one composition before publication; overlapping submission and completion storage does not validate as two independent objects.
-6. Ring notification is outside the ring bytes. After release-publishing a submission position, the client may write only its granted byte range in a designated doorbell page. The driver or device raises the bound interrupt only after release-publishing completion positions. Neither ring performs a kernel call, allocation or implicit notification.
-7. A full valid submission ring is definite non-submission. A malformed, corrupt, stale or nonmatching completion is not retried forever; it quarantines the lane while the exact outstanding resources drain. Queue teardown stops doorbells, interrupts and device consumption, drains GPU and CPU access, invalidates mappings, and only then releases or reuses memory. Drivers without safe user-mode queue support use mediated queues; they do not substitute a writable shared doorbell or a trusted header in client memory.
-
-### 22.9 Timelines, completion and presentation
-
-1. KMetal synchronization is timeline based. CPU-visible shared events are Tarwin fences. A queue or device engine may wait for or signal a timeline value, but queueing work does not itself prove completion. Only the exact completion or explicit failure of that work may advance the exported fence. A shared event has a 64-bit monotonically advancing value; CPU signaling requires the fence's `Signal` right, waiting requires `Wait`, and export preserves the same timeline and may reduce but never expand rights. Device completion handling writes the coherent value before waking waiters.
-2. The driver completes timelines in exact execution order where the hardware exposes it; otherwise it completes work only after the earliest uncertain earlier work is known complete. Completion handlers inherit the highest waiting QoS through fence donation and drop the donation when the waiters drain. Queue work carrying a presentation deadline joins the corresponding work interval, and CPU time spent by registered driver workers trains that interval's scheduler estimate.
-3. Drivers MUST complete or fail timelines during reset and teardown; they MUST NOT leave a waiter indeterminate forever. Every reset preserves or explicitly fails outstanding timeline ownership.
-4. A presentation request carries a monotonic deadline supplied by the trusted presentation work interval. Queueing, command encoding, fence signaling and the driver's completion workers all use that one value. Missing a deadline is a performance miss, not license to drop, reorder or reuse memory. A frame that cannot be presented safely before its deadline fails explicitly and follows the same drain rules as any other failed submission.
-5. A compositor release is distinct from GPU completion. GPU completion passes ownership to the compositor; only the compositor's completed release makes a producer resource reusable. A copy into scanout storage releases its sources only after that copy completes on the GPU.
-
-### 22.10 Faults, recovery and observability
-
-1. GPU memory faults, command errors, firmware faults and hangs are reported with the smallest honest scope: command, queue, context, engine or device. Recovery is per hardware context where possible, then engine, then whole device. An indeterminate submission is never retried in place. The driver quarantines affected memory and completions, signals failure on exact timelines, drains GPU, CPU and scanout references, and rebinds clients under a fresh epoch. Where hardware state can be reconstructed exactly, a driver restart may be transparent; otherwise contexts fail with loss of device. Neither form may leak old memory, reuse a stale epoch or complete a fence for work that did not finish. Clients always receive an explicit reset or loss indication before a new epoch accepts work.
-2. Fault reports include the narrowest honest scope, adapter, context where known, queue where known, fault kind, address class and whether recovery is possible. They never include another client's command payload or memory.
-3. Performance counters are device resources. Access requires the relevant profiler entitlement and is scoped to a context only when the hardware can isolate context attribution. Adapter-wide counters can reveal other clients' activity and therefore require the broader profiling entitlement. Counter state is reset or isolated when a context ends so one client cannot read another client's counter state.
-4. Driver logging uses ordered subsystem, category and level rules. The first matching rule wins, a point with no match is disabled, and checking a disabled point costs one comparison in the steady state: no string formatting, allocation, IPC or lock acquisition occurs before that comparison. Logging and capture never disclose another process's memory, command payload or protected content. Shader debugging is available only for binaries built with debug information and only to a process or tool entitled to inspect them; release system builds expose no arbitrary GPU memory readback interface.
-5. Protected content requires a protected context, protected memory and a protected display path negotiated end to end. Output protection is reported per connector and link state. If protection downgrades, the driver fails new protected presentation and reports the change; it does not expose plaintext or continue silently. Protected memory is never CPU-readable through an unprotected mapping, compression, swap, capture or debugging path.
-
-### 22.11 Video and accelerators
-
-1. Video encode and decode are explicit session operations. A session names its codec, profile, level, resolution range, reference-frame capacity, output format and protectedness. Bitstreams are input buffers; no driver scans ambient memory for headers or frames. Reference frames, reconstruction buffers, entropy state and output images are explicit objects with exact lifetimes. Hardware without a required codec, isolation or protected path fails session creation.
-2. NPUs and other accelerators use the same context, memory, queue, timeline, fault and accounting model as GPUs. Their family code identifies the compiler backend that produced their binaries. Drivers never execute unverified neural-network bytecode, microcode or tensor programs supplied directly by a client. Batching, firmware scheduling and power management preserve per-process memory and timeline isolation.
-
-### 22.12 The paravirtual GPU
-
-`tessera.tvgpu` is the paravirtual GPU device contract for Tessera guests. Its first presentation profile is the checked clear, blit and present profile of `tessera-packages/tarwin/tarwin-gpu/MosaicDisplay.md`, carried on the user-mode queue transport of section 22.8. Unsupported shader, compression, blending, scanout and command features fail negotiation rather than falling back. The W4 exit is KMetal presentation through that contract with pixels or exact output verified by the compositor path; hosted offscreen rendering is development evidence, not conformance by itself.
+Fence waits propagate the waiter's QoS to the driver's completion handling threads, and presentation deadlines (Ember.md section 21) are passed to the driver as work-interval deadlines.
 
 ---
 
@@ -1024,6 +998,19 @@ VirtualCpu.getRegisters(set), setRegisters(set, values)
 VirtualCpu.run() -> Exit
 VirtualCpu.requestExit()
 ```
+
+The train-private `VirtualCpu.getRegisters` and `VirtualCpu.setRegisters` calls are synchronous. Each takes four 64-bit words in §10.2 argument order: **vCPU handle, set selector, caller buffer address, word count**. Selector 0 means integer registers; other selectors return `Unsupported`. The count is in words, not bytes. Each word is a little-endian `u64`; the address must be 8-byte aligned and the count must match the **guest** architecture exactly.
+
+| Guest | Words | Buffer order for selector 0 |
+| --- | ---: | --- |
+| aarch64 | 32 | X0 through X30, then guest SP_EL1 |
+| x64 | 16 | RAX, RCX, RDX, RBX, RSP, RBP, RSI, RDI, R8 through R15 |
+| rv64 | 32 | X0 through X31. X0 reads as zero; a nonzero X0 on set rejects the entire write. |
+
+1. Resolve and retain the caller's live `VirtualCpu` handle before touching its buffer. Get requires **Read** on the vCPU and a **writable** caller buffer. Set requires **Manage** on the vCPU and a **readable** caller buffer. Return `InvalidHandle`, `WrongType`, or `AccessDenied` for the corresponding handle failure.
+2. Transfer only the integer words above, never PC, flags, floating-point/vector registers or privileged controls. Validate the entire user range without address wrap and use §10.3 user access checks. Bad alignment, count, range, copy fault or invalid integer value returns `InvalidArgument`. Stage set input in bounded private storage before validating and committing it; a refused set changes no registers.
+3. Take a get snapshot or commit a set only while the vCPU is stopped, under the same lock used by run; return `Busy` if running. For get, ensure the whole output range can be written before publishing the snapshot. Do not hold the vCPU state lock across a faulting user copy.
+4. Return only §10.2 status (zero on success; Kernel subsystem on error); detail and both value words are zero. This is a kernel/LibTessera wire contract, not a public RIDL declaration.
 
 `Exit` reports one of: MMIO access (address, width, direction, data, the target register, decoded by the kernel on x64), port I/O (x64), hypercall (HVC, VMCALL or VMMCALL, SBI `ecall` from VS-mode), system-register or CSR access the kernel does not handle, wait-for-interrupt with no pending interrupt, guest exception the VMM asked to see, debug event, shutdown or reset request, and canceled run.
 
@@ -1058,7 +1045,7 @@ Tarwin detects hypervisors and uses paravirtual devices (virtio and the paravirt
 
 ### 24.1 tvmm
 
-`tvmm` is Tessera's reference VMM, a system program written in Swift over the hypervisor API. It is what Tessera uses for the Android subsystem, development virtual machines, Tessera guests in Tessera Cloud Services, and other operating systems a user runs.
+`tvmm` is Tessera's reference VMM, a regular Swift system program over the hypervisor API. It is what Tessera uses for the Android subsystem, development virtual machines, Tessera guests in Tessera Cloud Services, and other operating systems a user runs.
 
 ### 24.2 Machine
 
@@ -1082,7 +1069,7 @@ Tarwin detects hypervisors and uses paravirtual devices (virtio and the paravirt
 | virtio-fs | Host folders the user granted through the picker, with DAX windows |
 | virtio-iommu | For nested device assignment |
 | virtio-balloon | Free-page reporting |
-| GPU | `tessera.tvgpu` for Tessera guests (TVISA.md section 23); virtio-gpu with the Vulkan (Venus) context served by the host's GPU driver for Linux and Android guests |
+| GPU | `tessera.tvgpu` for Tessera guests (TVISA.md section 23); virtio-gpu with the Vulkan (Venus) context served by Vulkan on Ember for Linux and Android guests |
 | Display | Each guest scanout, or each guest window through the guest agent, is a MosaicDisplay surface |
 | virtio-pmem, PTP clock | Persistent memory and precise time |
 
@@ -1135,7 +1122,7 @@ Protected data lives in pages the kernel maps read-only. One small component, th
 | Tessera release key (hybrid Ed25519 and ML-DSA-65) | Boot sets, system images, system frameworks, pipeline-built applications and drivers | Always |
 | Device key (in the TPM or secure element) | Images finalized by the compile service, probes, code produced by the JIT service | On this device only |
 | Developer certificates (valid at most 182 days) | Development builds | In developer mode only |
-| User-enrolled platform key | Boot sets and system images built by the user | On standard installations (section 25.5) |
+| User-enrolled platform key | Boot sets and system images built by the user | On standard installations (section 25.6) |
 
 4. Revocation lists ship with every train and are enforced at load.
 
@@ -1144,13 +1131,11 @@ Protected data lives in pages the kernel maps read-only. One small component, th
 | Entitlement | Governs |
 | --- | --- |
 | `tessera.tir.dynamic` | Executing dynamic CPU TIR through the compile service (TIR.md section 28.7) |
-| `tessera.network.client`, `.server`, `.local`, `.vpn`, `.raw` | Endpoint creation (section 21.3); `.raw` (raw and ICMP endpoints) is granted only to system images |
+| `tessera.network.client`, `.server`, `.local`, `.vpn` | Endpoint creation (section 21.3) |
 | `tessera.hypervisor` | Virtual machines (section 23.1) |
-| `tessera.scheduling.realtime` | The `Deadline` class (section 12.3). LibTessera's `Thread.setRealtime` names this entitlement `tessera.thread.realtime`; the two names are one entitlement, and a signed entitlement note carrying either grants it |
+| `tessera.scheduling.realtime` | The `Deadline` class (section 12.3) |
 | `tessera.memory.extended-limit` | A higher footprint limit for the application (section 13.10) |
-| `tessera.driver` | Creating a `Contiguous` memory object and setting a memory object's cache policy (section 13.3); granted only to images of profile `system` or `driver` (section 7.1) |
-| `tessera.power.wake`, `tessera.power.wakelock` | `.wake`: arming a timer as a wake source (section 17.2 rule 2) and `Power.scheduleWake`; `.wakelock`: acquiring a `Cpu` or `Network` `WakeLock` (section 26.2) |
-| `tessera.kmetal.render`, `.compute`, `.video-decode`, `.video-encode`, `.protected`, `.low-latency-present`, `.performance` | The seven GPU operation entitlements, enforced by GPU drivers through the kernel's entitlement query. These exact names are individual entitlements; the `tessera.kmetal.` prefix itself is not a wildcard grant. They occupy the process entitlement word in this operation order (TW-050) |
+| `tessera.ember.*` | Ember's entitlements (Ember.md section 32), enforced by GPU drivers through the kernel's entitlement query |
 
 Entitlements for user-facing resources (camera, microphone, location, contacts) are enforced by the services that broker them, not by the kernel.
 
@@ -1196,8 +1181,6 @@ A process can reach exactly what its handles name. There is no global file names
 | Connected standby | Suspend-to-idle with periodic and event wake-ups for network push and wake timers, on mobile devices |
 | Off | |
 
-Power-off and restart are transitions of the power service, serialized with sleep transitions. The kernel quiesces devices in dependency order before invoking the platform primitive. A refusal before the platform accepts resumes the quiesced devices in reverse order and leaves the system in the power state it held when shutdown was requested. Once accepted, power-off or restart is the terminal transition of the kernel instance: it is recorded as a transition to Off, and no further power transition is admitted.
-
 Tarwin does not hibernate. Devices are required to sustain suspend-to-idle with low drain.
 
 ### 26.2 Wake
@@ -1224,11 +1207,11 @@ The kernel estimates each process's energy: CPU energy from the energy model and
 
 ### 27.1 Model
 
-A probe is an Embedded Swift module in the kernel-probe profile, attached to a kernel hook. Probes are how Tarwin is extended at run time: there are no loadable modules.
+A probe is a TIR module in the kernel-probe profile, attached to a kernel hook. Probes are how Tarwin is extended at run time: there are no loadable modules.
 
 ### 27.2 The kernel-probe profile
 
-1. Defined semantics only, compiled as Embedded Swift with strict concurrency checking; no assembly, target intrinsics, raw pointer conversion or unmanaged operations.
+1. Defined semantics only; managed trust class; no assembly, target intrinsics, raw pointer conversion or unmanaged instructions.
 2. No recursion. Loops must have a bound proven by the verifier, and the whole probe has a verified worst-case instruction count of at most 1,000,000.
 3. No heap. State lives in probe maps: arrays, hash tables, per-CPU arrays, and rings to user space, created as kernel objects with fixed capacities.
 4. Access only to the hook's context structure and to the helper functions the hook type allows.
@@ -1260,7 +1243,7 @@ No probe can change kernel state other than its maps, its rings and its verdict.
 
 ### 28.1 Logging
 
-The kernel logs through the system logging framework under subsystem `tessera.kernel`, with categories `boot`, `sched`, `vm`, `alloc`, `ipc`, `loader`, `security`, `device`, `block`, `trfs`, `net`, `gpu`, `hypervisor`, `power`, `thermal`, `probe`, `panic`, and the levels of LibTessera's `LogLevel`. Log lists set what is recorded per category; a disabled entry costs one compare. Kernel log entries reach the logger service through a ring.
+The kernel logs through the system logging framework under subsystem `tessera.kernel`, with categories `boot`, `sched`, `vm`, `alloc`, `ipc`, `loader`, `security`, `device`, `block`, `trfs`, `net`, `gpu`, `hypervisor`, `power`, `thermal`, `probe`, `panic`, and the levels of LibTessera's `LogLevel`. Log lists set what is recorded per category, as for Ember (Ember.md section 6.4); a disabled entry costs one compare. Kernel log entries reach the logger service through a ring.
 
 ### 28.2 Tracing
 
@@ -1286,9 +1269,7 @@ Debug images include a kernel debugger stub speaking the GDB remote protocol (us
 
 ### 29.1 Installing a train
 
-The update service downloads a train's boot set and system image delta, verifies them, applies the delta to a TRFS snapshot in the inactive slot, and marks the slot to boot next (section 6.5). A train is published with a boot set for each of the slots A and B, because a boot set is valid only in the slot its configuration names (section 6.3); the update service takes the one for the inactive slot and refuses any other before it writes anything.
-
-A delta extends one snapshot, its base. The inactive slot holds the train the system last ran from it or last installed into it, which need not be the train before the new one. The update service therefore asks for a train by the root of the snapshot the inactive slot holds, takes the train's whole system image when no delta from that snapshot is published, and refuses a delta whose base the inactive slot does not hold before it downloads the delta.
+The update service downloads a train's boot set and system image delta, verifies them, applies the delta to a TRFS snapshot in the inactive slot, and marks the slot to boot next (section 6.5).
 
 ### 29.2 Updates without a kernel change
 
@@ -1299,8 +1280,8 @@ Each train records whether its kernel and LibTessera's system-call table differ 
 When the kernel changed, Tarwin restarts without returning to firmware:
 
 1. Applications receive their termination lifecycle event and a deadline to save state.
-2. The kernel loads the new boot set into reserved memory, verifies it and its kernel image as `tarboot` does at a boot (section 6.2 rule 2), and extends PCR 12 with its hash.
-3. DeviceKit quiesces every device; the kernel stops every process, masks interrupts, parks secondary CPUs, installs the new kernel image at a freshly randomized virtual base and physical placement (sections 7.5 and 7.6), and jumps through a reserved trampoline into it with a boot information block equivalent to `tarboot`'s.
+2. The kernel loads the new boot set into reserved memory, verifies it, and extends PCR 12 with its hash.
+3. DeviceKit quiesces every device; the kernel stops every process, masks interrupts, parks secondary CPUs, and jumps through a reserved trampoline into the new kernel with a boot information block equivalent to `tarboot`'s.
 4. Target: from step 3 to the system services running again in ≤ 3 s on reference devices.
 
 A full reboot through firmware happens when the train updates firmware or `tarboot`.
@@ -1311,13 +1292,13 @@ A full reboot through firmware happens when the train updates firmware or `tarbo
 
 ### 30.1 Panics
 
-The kernel panics when an invariant is violated: an unexpected kernel fault, a failed internal assertion, a lock-order cycle on debug images, a kernel trap (`TARWIN-P` codes, section 35), memory corruption detected by tagging, the allocator or the kernel's stack protector (`TARWIN-P0003`), or the loss of `tessera.init` or of a system-critical process that is not restarted (section 30.2 rule 3). A panic stops other CPUs, writes the panic record (section 28.4), and reboots. Repeated panics on an unconfirmed slot exhaust its tries and fall back to the other slot.
+The kernel panics when an invariant is violated: an unexpected kernel fault, a failed internal assertion, a lock-order cycle on debug images, a kernel trap (`TARWIN-P` codes, section 35), memory corruption detected by tagging or the allocator, or the loss of a system-critical process. A panic stops other CPUs, writes the panic record (section 28.4), and reboots. Repeated panics on an unconfirmed slot exhaust its tries and fall back to the other slot.
 
 ### 30.2 Watchdogs
 
 1. The kernel services the platform's hardware watchdog (Arm generic watchdog, the chipset watchdog, or the SoC's), so a kernel that stops scheduling is reset.
 2. A soft-lockup detector flags a CPU that has not scheduled for 10 s; a hard-lockup detector using NMIs or pseudo-NMIs flags one that has not taken interrupts for 20 s. Both panic in release images.
-3. `tessera.init` watches the system-critical services, which are the processes of the system-critical band (section 13.10), and restarts them; a service that cannot be restarted panics the system (`TARWIN-P0005`). The loss of `tessera.init` itself panics at once, because nothing is left to restart it.
+3. `tessera.init` watches the system-critical services and restarts them; a service that cannot be restarted panics the system.
 
 ### 30.3 Recovery
 
@@ -1344,10 +1325,12 @@ Tarwin is LibTessera's native backend. Every LibTessera guarantee is enforced by
 | Grants and presence (section 14) | The Presence service; `Presence` handles are kernel objects whose rights never include `Transfer` or `Duplicate` |
 | Network (section 15) | Kernel endpoints (section 21) |
 | Device streams (section 16) | `Stream` objects: kernel-mediated rings between the service or driver producing the stream and the client, with rights and `OVERRUN` signaling enforced by the kernel |
-| GPU devices, buffers and fences (section 17) | LibTessera has none; they are DeviceKit's. Tarwin's part is below DeviceKit: GPU memory, `Fence` objects backing DeviceKit timeline tokens, and doorbells (section 22) |
+| GPU and fences (section 17) | `GpuDevice` objects bound to the GPU driver's context channel, and kernel fences (section 22) |
 | Power and thermal (section 18) | `WakeLock` objects, thermal and power state (section 26) |
-| Random (section 19) | A kernel ChaCha20 generator seeded from the hardware source and the boot seed and reseeded continuously; LibTessera keeps per-thread generators seeded from it and reseeds them when the kernel reports a virtual-machine generation change (snapshot restore) through the page of section 10.4 |
+| Random (section 19) | A kernel ChaCha20 generator seeded from the hardware source and the boot seed and reseeded continuously; LibTessera keeps per-thread generators seeded from it and reseeds them when the kernel reports a virtual-machine generation change (snapshot restore) |
 | Diagnostics (section 20) | Logging, tracing and crash reporting (section 28) |
+
+**Randomness in virtual machines.** Certified guests require a trusted generation that changes before any CPU resumes from a restored snapshot. An absent generation is not a physical-machine ID. Only a debug QEMU kernel, independently launched with migration and snapshot save/load disabled for its entire lifetime (`-no-migration` on a harness that enforces it), may use a fixed generation instead. The harness supplies a fresh, nonzero 128-bit ID per cold launch through the protected, debug-labelled TBIB. Neither a boot member nor the TBIB may select this policy. The ID identifies a launch; it contributes no entropy and replaces neither the boot seed nor the fresh hardware sample. A fixed ID is never a fallback for a missing live witness in a restorable or certified guest. Loss or change of the fixed ID invalidates the generator for that launch.
 
 ---
 
@@ -1394,7 +1377,7 @@ Tarwin is LibTessera's native backend. Every LibTessera guarantee is enforced by
 | --- | --- |
 | Objects and IPC | Every object type, right and signal; handle lifetime; channel, port, ring and synchronous-call semantics; cancellation; peer death |
 | System calls | Every call with valid and invalid arguments; continuous coverage-guided fuzzing of the system-call interface and of rings, on all three architectures |
-| Scheduling | Fairness within classes, precedence and starvation bounds, deadline admission and budgets, priority inheritance and donation, work intervals, placement on heterogeneous CPUs, kernel floating-point brackets and lazy extended-vector state, the targets of section 12.11 |
+| Scheduling | Fairness within classes, precedence and starvation bounds, deadline admission and budgets, priority inheritance and donation, work intervals, placement on heterogeneous CPUs, the targets of section 12.10 |
 | Memory | Copy-on-write, file mappings, compression, swap, purgeable memory, jetsam ordering and limits, large pages, tagging preservation, shared virtual addressing |
 | Allocator | Type isolation (no cross-type reuse), zeroing, tagging and quarantine, failure behavior |
 | Loader and code signing | Every relocation kind; tampered images, tampered pages after load, expired and revoked signatures, wrong trains, wrong targets |
@@ -1402,7 +1385,6 @@ Tarwin is LibTessera's native backend. Every LibTessera guarantee is enforced by
 | Devices | DMA isolation (devices cannot reach unmapped memory), interrupt delivery, driver restart under load with fault injection, hot-plug and surprise removal |
 | Storage | Crash consistency of TRFS through power-cut simulation; encryption paths; I/O QoS |
 | Network | packetdrill TCP suites, IPv6 conformance, offloads, filters, VPN tunnels |
-| GPU | Memory charging and aliasing, device-local aperture validation, fence export/wait/signal/cancellation/removal and QoS donation, doorbell attributes and revocation, GPU address-space validation, user-mode queue transport under fault injection, and KMetal presentation on the paravirtual GPU |
 | Hypervisor | Guest boots of Tessera, Linux, Android and Windows; architectural test suites for virtualization; device assignment; nested and confidential virtualization where hardware allows |
 | Power | 10,000 suspend-resume cycles per reference device; wake sources; thermal policy |
 | Boot and update | A/B fallback, rollback protection, recovery, soft reboot, updates without reboot |
@@ -1421,10 +1403,10 @@ Measured on the reference devices of each train against the latest stable mainli
 | File metadata operations (create, look up, rename, delete) | ≥ 0.95× the faster of ext4 and btrfs |
 | iperf3 TCP throughput; netperf TCP_RR; UDP packets per second | ≥ 0.95× Linux |
 | SPEC CPU 2017 rate and speed (same compiler and options) | ≥ 0.99× Linux |
-| Building the corpus of Tarwin's Swift packages with SwiftPM | ≥ 0.95× Linux |
+| Building the corpus of TIR packages with `tirc` | ≥ 0.95× Linux |
 | Guest kernel build in a virtual machine | ≥ 0.95× KVM |
 | Idle and video-playback power on battery devices | ≤ Linux |
-| Interactive targets | Section 12.11 |
+| Interactive targets | Section 12.10 |
 
 A gate missed on any architecture blocks the train.
 
@@ -1438,7 +1420,7 @@ Codes have the form `TARWIN-<AREA><NNNN>`.
 | --- | --- |
 | `TARWIN-K0001` | Kernel code in `@AnyContext` calls sleeping code or allocates with sleeping flags (build error) |
 | `TARWIN-K0002` | A kernel path's stack depth exceeds 80% of its stack (build error) |
-| `TARWIN-K0003` | `unsafe` block without an invariant comment (build error) |
+| `TARWIN-K0003` | Unsafe Swift operation without a documented invariant (build error) |
 | `TARWIN-S0001` | System call from outside LibTessera's code (process terminated) |
 | `TARWIN-S0002` | Code-signature failure at page-in (process terminated) |
 | `TARWIN-S0003` | Attempt to create a writable-and-executable mapping (refused) |
@@ -1454,7 +1436,7 @@ Codes have the form `TARWIN-<AREA><NNNN>`.
 | `TARWIN-H0001` | Hypervisor feature unavailable on this hardware |
 | `TARWIN-P0001` | Unexpected kernel fault |
 | `TARWIN-P0002` | Kernel assertion failed |
-| `TARWIN-P0003` | Kernel memory corruption detected (tag check, allocator check or stack-protector failure) |
+| `TARWIN-P0003` | Kernel memory corruption detected |
 | `TARWIN-P0004` | Lock-order cycle (debug images) |
 | `TARWIN-P0005` | System-critical process lost |
 | `TARWIN-P0006` | Lockup detected |
@@ -1478,9 +1460,7 @@ Tarwin is one Swift package tree, layered so that no package depends on a higher
 | 3 | `tarwin-ipc`, `tarwin-syscall`, `tarwin-loader`, `tarwin-security` |
 | 4 | `tarwin-device`, `tarwin-block`, `tarwin-net`, `tarwin-gpu`, `tarwin-power` |
 | 5 | `trfs` (TRFS.md), `tarwin-hv`, `tarwin-probe`, `tarwin-trace` |
-| Separate | `tarboot`, `tvmm`, LibTessera's native backend |
-
-A package this table does not name (for example the panic, update, kernel-image and process-creation packages) belongs to the lowest layer that is not below any package it depends on, MUST NOT be depended on by a package of a lower layer, and is recorded in `docs/decisions.md` with the section it implements. The composition that links the kernel image is above every layer and nothing depends on it. Dependencies of test targets are outside this rule.
+| Separate | `tarboot`, `tvmm`, LibTessera's native backend, `tarwin-arch-hosted` and `tarwin-task` (TarwinHosted.md) |
 
 ### 36.2 Milestones
 
@@ -1490,7 +1470,7 @@ A package this table does not name (for example the panic, update, kernel-image 
 | W1 | SMP; objects, handles, system calls; LibTessera native backend core; `tessera.init` | Object and IPC suites on QEMU |
 | W2 | Virtual memory complete, loader, code signing, processes and jobs | Memory and loader suites |
 | W3 | Synchronous IPC, port rings, work intervals, deadline class | IPC and scheduling suites |
-| W4 | Device access, DeviceKit manager, virtio drivers, the paravirtual GPU | Device suite; KMetal on the paravirtual GPU |
+| W4 | Device access, DeviceKit manager, virtio drivers, the paravirtual GPU | Device suite; Ember on the paravirtual GPU |
 | W5 | Block layer, TRFS, network stack | Storage and network suites |
 | W6 | Complete hardening, attestation, keys | Security suite |
 | W7 | Power and thermal | Power suite |
@@ -1516,7 +1496,7 @@ All fields little-endian, block aligned to 4,096 bytes.
 | 32 | `u64` RSDP physical address, or 0 |
 | 40 | `u64` device tree physical address, or 0 |
 | 48 | `u64` UEFI system table physical address, or 0 |
-| 56 | Framebuffer: `u64` physical base, `u32` width and `u32` height in pixels, `u32` stride (pixels from one line to the next, at least the width), `u32` format (0: red in a pixel's low byte; 1: blue in the low byte); pixels are 32 bits, green in the second byte, the top byte not shown. A base of 0 means no framebuffer, and the other four fields are then 0 |
+| 56 | Framebuffer: `u64` base, `u32` width, `u32` height, `u32` stride, `u32` format |
 | 80 | `u64` boot set physical address, `u64` boot set size |
 | 96 | `u8[64]` entropy seed |
 | 160 | `u64` TCG event log address, `u64` event log size |
@@ -1534,8 +1514,10 @@ All fields little-endian, block aligned to 4,096 bytes.
 | Null guard | `0` to `2^32` | `0` to `2^32` | `0` to `2^32` |
 | Images (randomized) | `2^32` to `2^43` | same | same |
 | Heap spans, stacks, mappings (randomized) | `2^43` to `2^46` | same | same |
-| GPU address space reservation (KMetal driver, randomized) | `2^46` to `2^47 − 2^36` | same | same |
+| GPU address space reservation (Ember, randomized) | `2^46` to `2^47 − 2^36` | same | same |
 | Kernel time page and LibTessera shared pages | Top 2^36 bytes of the user range | same | same |
+
+The intervals are half-open. On all three architectures the kernel chooses each image's load bias uniformly among at least 2^28 legal positions (section 13.9), using fresh kernel CSPRNG output. Count positions after applying the actual ELF alignment, page-rounded reservation size and existing reservations, not pages of an empty window. The entire reservation must fit; reserve under exclusive map ownership or retry against a new map snapshot. If fewer positions remain, fail the load rather than reducing entropy or spilling into the adjacent region.
 
 ### A.3 System-call registers
 
@@ -1553,17 +1535,11 @@ A ring pair lives in one Memory object:
 | 320 | Completion ring: the same four fields |
 | 4,096 | Request entries, then completion entries |
 
-Indices are free-running 32-bit counters: each increases by one for every entry, wraps modulo 2^32, and is reduced modulo the entry count to find its entry. The number of entries in use is the producer index minus the consumer index in 32-bit arithmetic and is never more than the entry count; a side that reads a peer index for which this does not hold, or which moved backwards by that arithmetic, treats the ring as invalid. A ring carries any number of entries over its life: reaching 2^32 ends nothing. A producer writes entries, then publishes the producer index with release ordering; a consumer reads the index with acquire ordering. A side signals the other through the ring's `Event` only when the other side's idle flag is set. Entry formats are defined per protocol: block (operation, flags, logical block, block count, buffer list by I/O virtual address, request identifier, QoS class), network (buffer address, length, offload flags, queue, packet identifier), file system (section A.5).
+Indices increase without wrapping and are reduced modulo the entry count. A producer writes entries, then publishes the producer index with release ordering; a consumer reads the index with acquire ordering. A side signals the other through the ring's `Event` only when the other side's idle flag is set. Entry formats are defined per protocol: block (operation, flags, logical block, block count, buffer list by I/O virtual address, request identifier, QoS class), network (buffer address, length, offload flags, queue, packet identifier), file system (section A.5).
 
 ### A.5 File-system ring protocol
 
-User-space file-system servers (section 20.5) receive requests and return completions over a ring pair, with operations: `lookup`, `getAttributes`, `setAttributes`, `read`, `write`, `create`, `remove`, `rename`, `readDirectory`, `link`, `symbolicLink`, `readLink`, `flush`, `sync`, `statFileSystem`, `watch`, `allocate`, `clone`, and the extended-attribute operations. Data moves through Memory objects shared with the kernel's file cache; servers never receive capabilities beyond the volume they serve. A `write` offset of `UInt64.max` is the server's atomic append position. A successful completion's byte count is produced output bytes for output-producing operations and consumed input bytes for `write`; error completions carry a zero count.
-
-A `rename` request names the directory holding the source name in `node` and the directory taking the destination name in `other`; the input share is the source name, one zero byte and the destination name; `offset` is the mode: 1 no-replace, 2 replace, 3 exchange. No-replace fails when the destination exists. Replace displaces an existing destination file or symbolic link atomically. Exchange swaps the inode identities of two existing file or symbolic-link names atomically. Replace and exchange never displace a directory, and a directory moves only to an absent destination. Mode 0 is invalid. A server whose backing file system cannot perform a mode answers unsupported rather than emulating it non-atomically, and a rename never leaves the namespace partially changed: the destination either keeps its prior state or the whole rename is applied.
-
-An `allocate` request names the file in `node` and the byte offset in `offset`; the input share is exactly twelve bytes: the length (u64 at 0) and the options (u32 at 8, the values of LibTessera's `AllocateOptions`: zero preallocates, bit 0 punches a hole, bit 1 zeroes the range; the rest are zero). Preallocation reserves backing for the range without changing the file's length; a punched hole reads as zeros and frees what backed it; a zeroed range reads as zeros whether or not its backing is freed. A server whose backing file system cannot perform an option answers unsupported rather than emulating it incorrectly; zeroing may be an ordinary write of zeros, because that is exactly its semantics. The completion's byte count is zero.
-
-A `clone` request names the destination file in `node` and the source file in `other`; it has no shares and its offset is zero. The destination's contents become the source's, as a copy the two files may share beneath the server where the backing file system can share one. Both nodes exist and are files; a server whose backing file system cannot clone answers unsupported, and the caller copies, exactly as File.clone rules already provide. The completion's byte count is zero.
+User-space file-system servers (section 20.5) receive requests and return completions over a ring pair, with operations: `lookup`, `getAttributes`, `setAttributes`, `read`, `write`, `create`, `remove`, `rename`, `readDirectory`, `link`, `symbolicLink`, `readLink`, `flush`, `sync`, `statFileSystem`, `watch`, and the extended-attribute operations. Data moves through Memory objects shared with the kernel's file cache; servers never receive capabilities beyond the volume they serve.
 
 ---
 
@@ -1572,8 +1548,7 @@ A `clone` request names the destination file in `node` and the source file in `o
 | Id | Decision | Reason |
 | --- | --- | --- |
 | TW-001 | Hybrid kernel: scheduler, memory, IPC, file system, network stack and hypervisor in the kernel; every device driver in user space | Linux-class performance for the hot paths, isolation and restartability for drivers |
-| TW-002 | Superseded by TW-023 | |
-| TW-023 | Written only in Swift, compiled as Embedded Swift with strict concurrency checking; supersedes TW-002 | Swift is the implementation language of the existing Tessera codebase; Embedded Swift gives the no-alloc, no-runtime kernel profile TIR was meant to provide |
+| TW-002 | Pure Swift: non-allocating Embedded Swift for critical paths, Embedded Swift for freestanding code, regular Swift for hosted code (section 8.1) | One source language without a hosted runtime or implicit allocation in paths that cannot support them; TIR's kernel verification and hardening remain mandatory |
 | TW-003 | Capability handles are the only authority; no user identities in the kernel | No ambient authority; matches LibTessera |
 | TW-004 | QoS classes with EEVDF inside, a deadline class with admission control, work intervals, energy-aware placement | Interactive responsiveness and battery life together |
 | TW-005 | 16 KiB pages on aarch64, 4 KiB on x64 and rv64, transparent large pages | Fewer TLB misses on aarch64; Tessera's long-term architecture |
@@ -1588,41 +1563,9 @@ A `clone` request names the destination file in `node` and the source file in `o
 | TW-014 | TCP/IP in the kernel; TLS, QUIC and VPN protocols in user space | Kernel fast paths for transport, user-space agility for protocols |
 | TW-015 | HVF-style hypervisor API with in-kernel interrupt controllers and timers; nested and confidential virtualization optional | Fast virtualization with user-space device models |
 | TW-016 | `tvmm` is the reference VMM; other operating systems, including Android, run only as virtual machines | No compatibility layers inside the kernel |
-| TW-017 | Probes are verified Embedded Swift compiled by the compile service and signed with the device key; no loadable modules | Safe extensibility for tracing and packet filtering |
+| TW-017 | Probes are verified TIR compiled by the compile service and signed with the device key; no loadable modules | Safe extensibility for tracing and packet filtering |
 | TW-018 | Updates without reboot when the kernel is unchanged; soft reboot otherwise | Weekly trains without weekly firmware reboots |
 | TW-019 | Suspend-to-idle and connected standby; no hibernation | Instant resume; no plaintext-adjacent memory images on disk |
 | TW-020 | Transparent driver restart with request replay | Driver crashes are invisible to applications |
 | TW-021 | ELF64 as the image container under the Tessera profile, with kernel-processed loader records | Standard tooling for debugging and symbols; no dynamic-linker semantics |
 | TW-022 | Performance gates against mainline Linux block a train | The 5% goal is enforced, not aspirational |
-| TW-024 | Packages beyond the table of section 36.1 take the lowest layer their dependencies allow; the kernel-image composition is above every layer; test-only dependencies are exempt | Sections 29 and 30 and the kernel link had no package in the table; the layering rule must still bind the packages that implement them |
-| TW-025 | `tessera.thread.realtime` (LibTessera's name) and `tessera.scheduling.realtime` are one entitlement; either name in a signed note grants the `Deadline` class | The two documents named the same authority differently; accepting both refuses no correctly signed image and grants nothing new |
-| TW-026 | Write and Execute together fail with `NotEntitled` for every process; `tessera.jit` is granted to no image | Section 7.4 and section 13.4 already exclude writable executable memory; LibTessera's interface names an entitlement for it, so the call's error is the one LibTessera documents for a missing entitlement |
-| TW-027 | A process terminated for an uncorrectable memory error reports `Crashed`, with `MemoryError` as the cause in its crash report | LibTessera's `ProcessInfo.terminationReason` has no `MemoryError` value; the crash report is where a cause beyond that enumeration is carried |
-| TW-028 | A stack-protector failure in the kernel panics with `TARWIN-P0003` | Section 25.2 requires the stack protector and section 30.1 a code for every kernel trap; a corrupted frame is memory corruption |
-| TW-029 | `tessera.network.raw` is a kernel-enforced entitlement: raw and ICMP `Endpoint.create` requires it, and only system images carry it | LibTessera's endpoint section names `tessera.network.raw` (raw and ICMP, system only) but section 21.3 and the "complete list" of section 25.4 omitted it, so the kernel enforced an entitlement its own specification did not have |
-| TW-030 | The image region of the user address space is `2^32` to `2^43`; heap spans, stacks and mappings take `2^43` to `2^46` | Section 13.9 requires 28 bits of entropy for images: 2^28 page-aligned positions span 2^42 bytes with 16 KiB pages and 2^40 bytes with 4 KiB pages, and neither fits the `2^32` to `2^40` region Appendix A.2 gave. `2^43` holds them with room for the images; the 30 bits of stacks and heap spans (2^44 bytes at 16 KiB) still fit above it |
-| TW-031 | The kernel has no `GpuDevice` object; section 31's row for GPU devices, buffers and fences names what section 22 provides to DeviceKit | LibTessera's section 17 states that LibTessera has no GPU type and no fence type, section 22.2 says the same of fences, and section 9.1's table of object types has no `GpuDevice`; the row of section 31 was the only place that named one |
-| TW-032 | `tessera.driver` is a kernel-enforced entitlement: creating a `Contiguous` memory object and setting a cache policy require it, and only images of profile `system` or `driver` carry it | LibTessera's memory section requires `tessera.driver` for both operations and lists it as system only, but section 25.4's complete list did not have it; drivers are the processes that need contiguous DMA buffers (section 13.3), so the profile `driver` is included |
-| TW-033 | Ring indices (Appendix A.4) are free-running 32-bit counters that wrap modulo 2^32; a ring has no limit on the entries it carries over its life | "Indices increase without wrapping" described indices that are not reduced to entry offsets when stored, but a `u32` cannot increase for ever and the text did not say what happens at 2^32. Read as an end of the ring, a queue that carries one million entries a second, which the storage and network gates of section 34.2 expect of fast devices, stops after 72 minutes, and no section defines how a ring is replaced. With at most 65,536 entries the 32-bit difference of the two indices is exact across the wrap, as in virtio and io_uring, so nothing is ambiguous |
-| TW-034 | The kernel draws the position of a mapping or reservation made with `hint` 0 and without `Fixed` (section 13.9); a nonzero `hint` is the lowest address the caller accepts | Section 13.9 gave the entropy and Appendix A.2 the region, but neither said who draws, and LibTessera gives `hint` no meaning beyond `Fixed`. The memory manager had left the draw to the caller and LibTessera to the kernel, so a map without a hint failed and no thread could reserve its stack. Drawing in the kernel keeps section 13.9 a kernel rule and needs no entropy in a process before its first stack exists |
-| TW-035 | A boot set is valid only in the slot its boot configuration names; a train is published with a boot set for each of the slots A and B, and the update service installs the one for the inactive slot (sections 6.3 and 29.1) | Section 6.3 puts the slot in the signed boot configuration and section 6.5 selects a slot from a protected variable, but nothing said how the two compose, and section 29.1 spoke of a train's one boot set installed into whichever slot is inactive. `tarboot` admits a set only in the slot it names, so that bytes signed for one boot path cannot authorize another; with one boot set for each train, the train could then never boot on the devices running from the slot it was built for, and fell back without a diagnostic. Signing the slot, rather than letting the transport choose, keeps a source from having the other slot's objects installed |
-| TW-036 | A driver's mapping of CPU-visible device-local memory into a client (section 22.1) is, with doorbell grants, an exception to the rule of section 19.3 that MMIO mappings are never shared with another process | Section 19.3 named doorbell grants as the only exception, while section 22.1 rule 1 has the driver map physical memory objects over its device's memory aperture into client processes, and Ember.md section 7 allows it inside the resizable-BAR window. The aperture is a range of the device slot like any other, so the two sections contradicted each other |
-| TW-037 | The `Process` handle a GPU or accelerator driver receives for charging (section 22.1) and doorbell grants (section 22.3) carries neither `Manage` nor `Inspect`, and the kernel requires neither | Sections 22.1 and 22.3 take a client's `Process` handle without naming a right. LibTessera's `Manage` on a process allows killing and suspending it and `Inspect` reading it, and DeviceKit.md section 18 gives a driver no access to other processes and no way to escalate through its clients; a kernel that asked for `Manage` would force DeviceKit to hand every GPU driver the power to kill its clients |
-| TW-038 | `tessera.power.wake` and `tessera.power.wakelock` are kernel-enforced entitlements: a timer armed as a wake source and `Power.scheduleWake` require the first, a `Cpu` or `Network` `WakeLock` the second | LibTessera's timer and power sections name both and the kernel's timer and power calls check them, but the "complete list" of section 25.4 had neither, so the note-to-mask translation the kernel enforces from had no place for them |
-| TW-039 | Section 15.2 covers `Sync.requeue` with the other wait-on-address calls: a moved waiter leaves the donation it made through the word it left, and a 32-bit waiter donates to the owner the target word names, read once at the move | LibTessera defines four wait-on-address calls and section 31 has Tarwin implement every one, but section 15.2 named three and did not say what priority inheritance does when a waiter changes words; without the rule a requeued waiter either keeps boosting a thread it no longer waits for or never boosts the holder of the lock it now waits for |
-| TW-040 | `Watch` objects are kernel objects of sections 20.4 and 20.5 with `Node` and `File`: a watch is made from a `Node` handle under its rights and reports nothing outside that node or, where the handle allows traversal, its subtree | Section 31 sends the Namespace domain's `Node`, `File` and `Watch` objects to section 20.4, LibTessera defines `Node.watch` and `Watch.read`, and Appendix A.5 gives file-system servers a `watch` operation, but sections 20.4 and 20.5 named only `Node` and `File`, so the capability rule that confines name resolution to a `Node` did not reach the notifications made from it |
-| TW-041 | A block device has one ring pair (section 19.5, Appendix A.4) per hardware queue, requests one way and completions the other; section 19.5 refers to section 20.1 for the block layer's rings | Section 20.1 said "block rings, one per hardware queue" while section 19.5 gives every kernel subsystem "one ring pair per hardware queue" and Appendix A.4 defines a pair as a request ring and a completion ring in one Memory object; read alone, section 20.1 gave a queue one ring and no path for completions. Section 19.5 sent the reader to section 20.2, which is the scheduling rule and names no ring |
-| TW-042 | The kernel reports a virtual-machine generation change by publishing the generation on a read-only page mapped into every process (section 10.4, a LibTessera shared page of Appendix A.2); a per-thread generator is seeded by a system call and checked against the page before each draw | Section 31 had LibTessera reseed its per-thread generators "when the kernel reports a virtual-machine generation change" and named no way for the kernel to report one, and section 10.4 listed no such path. A report that arrives as a signal or a message leaves a window in which two restored copies draw the same bytes, so the generators can only be guarded by a value read at each draw, which is what `tarwin-security` and LibTessera's random backend implement |
-| TW-043 | A system image delta extends one base snapshot; the update service asks for a train by the root of the snapshot its inactive slot holds, takes the whole system image when no delta from it is published, and refuses a delta with another base before downloading it (section 29.1) | Section 29.1 had the delta applied "to a TRFS snapshot in the inactive slot" without saying which snapshot a delta is from. The inactive slot does not hold the train before the new one: after an update by reboot it holds the train the system ran before the running one, after updates without reboot (section 29.2) the newest one, and a device that missed a train holds neither. A delta from the previous train alone then fails at a device's second update by reboot, and a delta is useless on a device whose inactive slot holds another snapshot, so the device has to say what it holds and has to have a whole image to fall back on |
-| TW-044 | The loss of a system-critical process panics only when the process is not restarted: `tessera.init` restarts the processes of the system-critical band, a service that cannot be restarted panics with `TARWIN-P0005`, and the loss of `tessera.init` itself panics at once (sections 30.1 and 30.2 rule 3) | Section 30.1 listed "the loss of a system-critical process" among the causes of a panic while section 30.2 rule 3 has `tessera.init` restart the system-critical services and panic only for one that cannot be restarted; read literally the first leaves nothing to restart. The term had one definition, the band of section 13.10, which rule 3 now cites. `tessera.init` has no supervisor, so its own loss cannot be answered by a restart |
-| TW-045 | A driver binds an interrupt to a port with `Object.waitAsync` on its `Interrupt` handle: the kernel's handler asserts `SIGNALED` on the object, the completion of section 18.2 rule 1 is the `Signal` completion of section 9.6, and `Interrupt.complete` clears the signal and unmasks (section 18.2 rule 1) | Rule 1 had the kernel post "to the port the driver bound it to" while section 19.2 gives a driver `Interrupt` handles and `Interrupt.complete` and no section or system call binds one to a port. Two readings had been built: a port and key fixed in the kernel when the interrupt object is made, with a packet kind of its own, and the signal of the object observed through the one call that already posts to ports. The second needs no call and no packet kind beyond section 9.6, lets a driver wait on an interrupt with either `Object.wait` or a port, and keeps the interrupt path to one atomic state and one signal word |
-| TW-046 | "Boot configuration" names only the signed member of a boot set (section 6.3: slot, flags, kernel options), which is what PCR 9 measures (section 6.4 rule 1); what the protected firmware variable holds (active slot, tries-remaining counter, success flag) is the slot state (sections 6.2 rule 2 and 6.5 rule 1) | Section 6.5 rule 1 called the protected variable "the boot configuration" too, and section 6.2 rule 2 had `tarboot` read "the boot configuration" before it selects a slot and loads the boot set that holds one. Read as one object, PCR 9 would measure a counter that changes at every attempt of an unconfirmed slot, and no attestation could expect its value. TW-035 already told the two apart ("the signed boot configuration", "a protected variable"), and `tarboot` implements them as two objects |
-| TW-047 | An image's sections are those of TVISA.md section 18.2 and `.tirload`, the section that holds the loader records of section 7.3 (section 7.1 rule 4) | Rule 4 limited an image to the sections of TVISA.md section 18.2, which does not list `.tirload`, while section 7.3 puts the loader's only inputs (rule 3) in a section of that name. Read literally, an image that follows rule 4 has no loader records and one that follows section 7.3 breaks rule 4; `tarwin-loader` and `tarboot` check an image's sections by name and both accept `.tirload` |
-| TW-048 | A doorbell mapping is write-only, uncached and never executable, and the kernel refuses the grant where it cannot enforce that: by the client's own translation, or by a device model beneath the kernel that receives every access to the page (section 22.3) | Section 22.3 required a write-only mapping and did not say what a kernel does on a processor whose user translation has no store-only page, which is every native process on aarch64, x64 and rv64; Ember.md section 29.4 already had platforms unable to enforce the attributes refuse the grant and named never-executable, which section 22.3 did not. `tarwin-gpu` decides it this way (`DoorbellEnforcement`) |
-| TW-049 | At a soft reboot the running kernel does for the next kernel what `tarboot` does at a boot: it verifies the boot set and its kernel image as `tarboot` does, applies the image's relative relocations, and chooses its virtual base and physical placement from fresh entropy (sections 7.5, 7.6 and 29.3) | Sections 7.5 and 7.6 gave relocation and address randomization to `tarboot` alone, and a soft reboot has no `tarboot`: section 29.3 had the kernel verify "it" and jump into "the new kernel" without saying who admits, relocates or places the image. Read literally, a soft-rebooted kernel either ran at the address of the one before it, so one disclosure outlived every update of a year of trains, or was entered as unrelocated file bytes; and an image `tarboot` would refuse for its train, CPU target or signer could be entered. `tarwin-update` implements the rule (`admitSoftRebootKernel`, `placeSoftRebootKernel`) |
-| TW-050 | The GPU API and its driver contract are KMetal's (Metal; the `MTL4Driver` protocols of `kios/KMetal/ARCHITECTURE.md`), not Ember's. Every reference of this document to Ember or to a section of `Ember.md` is replaced by KMetal or by the rule stated here; signed notes carry the exact KMetal entitlement names of section 25.4 | Direction of the project's owner ("Tarwin uses Metal drivers, not Ember", already HS-013 of `TarwinHosted.md`, and the later correction that the entitlement surface is KMetal too). `Ember.md` is superseded and no longer normative for this document. Earlier rows of this log that cite `Ember.md` (TW-036, TW-048) record what was read when they were written and are left as written |
-| TW-051 | The framebuffer description of the boot information block (Appendix A.1, offset 56) is a linear aperture of 32-bit pixels: the stride counts pixels, the format is 0 for red in the low byte and 1 for blue, green is the second byte, the top byte is not shown, and a base of 0 means there is none. `tarboot` describes a display only when it has exactly this layout (a UEFI graphics output mode of one of the two linear formats or of a bit-mask format with their masks; a device tree's `simple-framebuffer` of an `a8r8g8b8`, `x8r8g8b8`, `a8b8g8r8` or `x8b8g8r8` format) and otherwise describes none | A.1 named the five fields and nothing else, and the block is the interface between `tarboot` and every kernel of the train window (section 33): a kernel that read the stride in bytes or the format the other way round would draw the early console of section 6.7 and the splash of section 6.6 wrong on a display another kernel drew right. The values are those `tarwin-boot` and the hosted machine already read (decisions BO-082 and AH-067 of `docs/decisions.md`), which are the numbering of the UEFI graphics output protocol. A display in another layout is not described rather than given a third format, so no kernel of the window meets a value it does not know |
-| TW-052 | A file-system `rename` request carries its mode in the request's offset: 1 no-replace, 2 replace, 3 exchange, with 0 invalid. Replace displaces an existing destination file or symbolic link atomically, exchange swaps the inode identities of two existing file or symbolic-link names atomically, neither ever displaces a directory, and a directory moves only to an absent destination. A server whose backing file system cannot perform a mode answers unsupported rather than emulating it non-atomically (Appendix A.5) | Appendix A.5 named the operation and its shares but no mode: replace-on-existing was the only semantics, exchange was impossible, and no-replace was a kernel pre-check a racing server writer could defeat. Putting the mode in the existing offset field extends the protocol without a new record layout; server-side atomic enforcement is the only correct enforcement point because the server is the writer of its backing file system |
-| TW-053 | A file-system `allocate` request names the file in `node` and the byte offset in `offset`; the input share is exactly twelve bytes: the length (u64 at 0) and the options (u32 at 8, the values of LibTessera's `AllocateOptions`). Preallocation reserves backing without changing the file's length, a punched hole reads as zeros and frees what backed it, a zeroed range reads as zeros whether or not its backing is freed, and a server whose backing file system cannot perform an option answers unsupported rather than emulating it incorrectly (Appendix A.5) | Section 20.5 requires the same File semantics on server volumes as on TRFS, and `File.allocate` has no caller-copies escape the way clone does, but Appendix A.5 named no operation for it, so the capability was impossible over the wire. Putting the exact length and options on the request keeps backing behavior truthful: a filesystem that cannot reserve, punch or zero as asked reports that instead of silently changing persistence or space accounting |
-
-| TW-054 | Power-off and restart are power-service transitions serialized with sleep: devices are quiesced in dependency order, a refusal before platform acceptance resumes the quiesced devices in reverse order and leaves the system in the power state it held when shutdown was requested, and acceptance is terminal and recorded as a transition to Off (section 26.1) | Section 9.4 gives the `Power` resource shutdown and reboot authority and section 26.1 includes Off, but no section stated how power-off or restart composes with device power or the state machine. The kernel and LibTessera already implement one synchronous shutdown call (PW-116, PW-125); without the rule a platform refusal could be misreported as Off or an accepted shutdown could race another power transition |

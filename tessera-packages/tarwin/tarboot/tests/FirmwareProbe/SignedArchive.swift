@@ -8,7 +8,6 @@
   nonisolated(unsafe) private var sig = InlineArray<65536, UInt8>(repeating: 0)
   nonisolated(unsafe) private var polys = InlineArray<2048, Int32>(repeating: 0)
   nonisolated(unsafe) private var msg = InlineArray<1024, UInt8>(repeating: 0)
-  nonisolated(unsafe) private var chainScratch = InlineArray<65536, UInt8>(repeating: 0)
   nonisolated(unsafe) private var cv = InlineArray<54, BlakeCv>(
     repeating: .init(w0: 0, w1: 0, w2: 0, w3: 0, w4: 0, w5: 0, w6: 0, w7: 0))
 
@@ -30,9 +29,9 @@
         })
     else { return nil }
     #if arch(x86_64)
-      let machine = TarwinLoader.ElfMachine.x64
+      let machine = ElfMachine.x64
     #else
-      let machine = TarwinLoader.ElfMachine.aarch64
+      let machine = ElfMachine.aarch64
     #endif
     let policy = W0Policy(
       machine: machine, baselineSupported: baseline, trustedUTC: utc,
@@ -49,13 +48,11 @@
         withUnsafeMutableBytes(of: &cv) { h in
           withUnsafeMutableBytes(of: &polys) { p in
             withUnsafeMutableBytes(of: &msg) { m in
-              withUnsafeMutableBytes(of: &chainScratch) { cw in
-                authorizeQEMUStage0(
-                  archive: archive,
-                  signature: UnsafeRawBufferPointer(rebasing: UnsafeRawBufferPointer(s)[..<n]),
-                  enrollment: e, policy: policy, hashes: h.bindMemory(to: BlakeCv.self),
-                  polynomials: p.bindMemory(to: Int32.self), message: m, chainWork: cw)
-              }
+              authorizeQEMUStage0(
+                archive: archive,
+                signature: UnsafeRawBufferPointer(rebasing: UnsafeRawBufferPointer(s)[..<n]),
+                enrollment: e, policy: policy, hashes: h.bindMemory(to: BlakeCv.self),
+                polynomials: p.bindMemory(to: Int32.self), message: m)
             }
           }
         }

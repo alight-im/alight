@@ -4,19 +4,12 @@ import XCTest
 
 final class TarwinSyscallTests: XCTestCase {
   func testOnlyAssignedNumbersCanDispatch() {
-    XCTAssertFalse(TarwinCall.isAssigned(0))
-    XCTAssertFalse(TarwinCall.isAssigned(.max))
-    for assigned in [
-      TarwinCall.authorizationRequest, TarwinCall.watchRead,
-      TarwinCall.jobFreeze, TarwinCall.virtualMachineUnmap,
-      TarwinCall.deviceSlotAllocateVectors, TarwinCall.mmioRangeMap,
-    ] {
-      XCTAssertTrue(TarwinCall.isAssigned(assigned))
+    for ordinal in [0, 136, 65535, 65791, 65807, UInt64.max] {
+      XCTAssertFalse(TarwinCall.isAssigned(ordinal))
     }
-    XCTAssertFalse(TarwinCall.isAssigned(TarwinCall.watchRead + 1))
-    XCTAssertFalse(TarwinCall.isAssigned(TarwinCall.jobFreeze - 1))
-    XCTAssertFalse(TarwinCall.isAssigned(TarwinCall.deviceSlotAllocateVectors - 1))
-    XCTAssertFalse(TarwinCall.isAssigned(TarwinCall.mmioRangeMap + 1))
+    for ordinal in [1, 135, 65536, 65792, 65806] {
+      XCTAssertTrue(TarwinCall.isAssigned(UInt64(ordinal)))
+    }
   }
   func testDomainContracts() {
     XCTAssertTrue(syscallOriginAllowed(124, 4, 100, 128))
@@ -32,12 +25,4 @@ final class TarwinSyscallTests: XCTestCase {
     XCTAssertEqual(syscallStatus(0, 9), 0)
     XCTAssertEqual(syscallStatus(4, 1), 0x1_0000_0004)
   }
-  func testUserBufferRangeIsByteGranular() {
-    XCTAssertTrue(userBufferInRange(0x1001, 3, 0x1000, 0x2000))
-    XCTAssertTrue(userBufferInRange(0, 0, 0x1000, 0x2000))
-    XCTAssertFalse(userBufferInRange(0x1001, 0x1000, 0x1000, 0x2000))
-    XCTAssertFalse(userBufferInRange(0xfff, 1, 0x1000, 0x2000))
-    XCTAssertFalse(userBufferInRange(0x2000, 1, 0x1000, 0x2000))
-  }
-
 }

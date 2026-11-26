@@ -10,32 +10,16 @@ _start:
   mrs x1, mpidr_el1
   bl arm_smp_probe
   cbz w0, smp_probe_fail
-  cmp w0, #1
-  b.eq accepted
-  cmp w0, #2
-  b.eq unsupported
-  cmp w0, #10
-  b.lo smp_probe_fail
-  cmp w0, #22
-  b.hi smp_probe_fail
-  sub w2, w0, #10
-  adr x1, failure_table
-  ldr x1, [x1, x2, lsl #3]
-  b failed_result
-unsupported:
-  adr x1, refused
-  b accepted_print
-accepted:
   adr x1, ok
-accepted_print:
+  cmp w0, #1
+  b.eq 1f
+  cmp w0, #2
+  b.ne smp_probe_fail
+  adr x1, refused
+1:
   mov x0, #4
   hlt #0xf000
   adr x1, ok_exit
-  b finish
-failed_result:
-  mov x0, #4
-  hlt #0xf000
-  adr x1, bad_exit
   b finish
 .global smp_probe_fail
 smp_probe_fail:
@@ -98,22 +82,7 @@ print("""
 ok: .asciz "ARM-EL2-PSCI-TWO-CPU-PL031-CLOCK-PAGE-AND-OFF\\n"
 refused: .asciz "ARM-UNSUPPORTED-FIRMWARE-CPU-START-REFUSED\\n"
 bad: .asciz "ARM-SMP-CLOCK-FAILED\\n"
-""")
-let stages = [
-  "CPU-START-REJECTED", "SECONDARY-READY-TIMEOUT", "COUNTER-FREQUENCY-MISMATCH",
-  "PEER-STATE-OR-RESTART", "FIRST-RENDEZVOUS", "COUNTER-REGRESSION",
-  "SECOND-RENDEZVOUS", "TIME-PAGE-PUBLICATION", "TIME-PAGE-REPLY-TIMEOUT",
-  "TIME-PAGE-VALUES", "CPU-OFF", "PSCI-VERSION", "PEER-NOT-OFF",
-]
-for (index, stage) in stages.enumerated() {
-  print("bad\(index + 10): .asciz \"ARM-SMP-CLOCK-FAILED-\(index + 10)-\(stage)\\n\"")
-}
-print("""
 .balign 8
-failure_table:
-""")
-for code in 10...22 { print("  .quad bad\(code)") }
-print("""
 ok_exit: .quad 0x20026,0
 bad_exit: .quad 0x20026,1
 .bss

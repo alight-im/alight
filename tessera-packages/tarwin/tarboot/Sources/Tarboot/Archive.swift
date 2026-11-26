@@ -84,15 +84,6 @@ func archivePath<S: ByteSource>(_ s: S, start: UInt64, length: UInt64) -> Bool {
   return componentAllowed(s, start: component, length: end - component)
 }
 
-/// Whether one byte string is a valid TIRA member path: UTF-8 scalars only,
-/// nonempty components, no NUL or backslash, no drive-letter prefix and no
-/// `.` or `..` component. Producers use the same rule the archive scan
-/// enforces before writing a member rather than discovering a malformed
-/// archive only after its bytes exist.
-public func validBootArchivePath<N: ByteSource>(_ name: N) -> Bool {
-  name.byteCount() > 0 && archivePath(name, start: 0, length: name.byteCount())
-}
-
 func comparePaths<S: ByteSource, T: ByteSource>(
   _ a: S, pa: UInt64, na: UInt64, b: T, pb: UInt64, nb: UInt64
 ) -> Int32 {
@@ -109,43 +100,35 @@ func comparePaths<S: ByteSource, T: ByteSource>(
   return 0
 }
 
-struct BootArchiveEntry {
-  let pathOffset: UInt64
-  let pathLength: UInt64
-  let member: BootMember
-}
-
-/// Validate the complete archive once, visiting every member in sorted-path
-/// order. A visitor must not use a member unless this scan returns true:
-/// malformed later bytes invalidate every earlier match.
-func scanBootArchive<S: ByteSource>(_ src: S, visit: (BootArchiveEntry) -> Void) -> Bool {
+// A malformed later member invalidates earlier matches. A valid miss is
+// distinct from an invalid archive. Paths are compared as unsigned UTF-8.
+public func findBootMember<S: ByteSource, N: ByteSource>(_ src: S, name: N) -> BootMember {
   let end = src.byteCount()
   if end < 24 || little(src, at: 0, bytes: 8) != 0x0000_0001_4152_4954
     || little(src, at: 12, bytes: 4) != 0
   {
-    return false
+    return emptyMember()
   }
   let count = little(src, at: 8, bytes: 4)
   let table = little(src, at: 16, bytes: 8)
-  if table < 24 || table > end || count == 0 || count > (end - table) / 59 { return false }
+  if table < 24 || table > end || count == 0 || count > (end - table) / 59 { return emptyMember() }
   var pos = table
   var prev: UInt64 = 0
   var prevBytes: UInt64 = 0
-  var payloadEnd: UInt64 = 24
   var i: UInt64 = 0
+  var member = emptyMember()
   while i < count {
     let bytes = pathLength(src, pos: &pos)
     if bytes == 0 || bytes > end - pos || !archivePath(src, start: pos, length: bytes) {
-      return false
+      return emptyMember()
     }
     if i != 0 && comparePaths(src, pa: prev, na: prevBytes, b: src, pb: pos, nb: bytes) >= 0 {
-      return false
+      return emptyMember()
     }
-    let pathOffset = pos
     prev = pos
     prevBytes = bytes
     pos += bytes
-    if end - pos < 57 { return false }
+    if end - pos < 57 { return emptyMember() }
     let offset = little(src, at: pos, bytes: 8)
     let stored = little(src, at: pos + 8, bytes: 8)
     let size = little(src, at: pos + 16, bytes: 8)
@@ -153,36 +136,17 @@ func scanBootArchive<S: ByteSource>(_ src: S, visit: (BootArchiveEntry) -> Void)
     if offset < 24 || offset > table || stored > table - offset || codec > 1
       || (codec == 0 && stored != size) || (codec == 1 && stored == 0)
     {
-      return false
+      return emptyMember()
     }
-    // TIRA stores member payloads in the same bytewise order as the sorted
-    // directory. Holes are inert padding, but moving backwards is not the
-    // canonical independent-member layout even when the byte extents happen
-    // not to overlap.
-    guard offset >= payloadEnd else { return false }
-    payloadEnd = offset + stored
-    visit(BootArchiveEntry(
-      pathOffset: pathOffset, pathLength: bytes,
-      member: BootMember(
+    if comparePaths(src, pa: prev, na: bytes, b: name, pb: 0, nb: name.byteCount()) == 0 {
+      member = BootMember(
         validArchive: false, found: true, offset: offset, stored: stored, size: size,
-        compression: codec, digestAt: pos + 25)))
+        compression: codec, digestAt: pos + 25)
+    }
     pos += 57
     i += 1
   }
-  return pos == end
-}
-
-// A malformed later member invalidates earlier matches. A valid miss is
-// distinct from an invalid archive. Paths are compared as unsigned UTF-8.
-public func findBootMember<S: ByteSource, N: ByteSource>(_ src: S, name: N) -> BootMember {
-  var member = emptyMember()
-  guard scanBootArchive(src, visit: { entry in
-    if comparePaths(src, pa: entry.pathOffset, na: entry.pathLength,
-      b: name, pb: 0, nb: name.byteCount()) == 0
-    {
-      member = entry.member
-    }
-  }) else { return emptyMember() }
+  if pos != end { return emptyMember() }
   member.validArchive = true
   return member
 }

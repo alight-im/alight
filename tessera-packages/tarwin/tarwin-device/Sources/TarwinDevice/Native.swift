@@ -63,8 +63,7 @@ public func slotConfigCall(
   _ op: DeviceOperation, _ caller: UInt64, _ epoch: UInt64, _ resolvedKoid: UInt64,
   _ grant: borrowing PinnedIoHandle, _ slot: DeviceSlotState, _ offset: UInt64, _ width: UInt64,
   _ value: UInt64, _ policy: (UInt32, UInt32) -> ConfigPolicy,
-  _ read: (UInt32, UInt32) -> ConfigReply, _ write: (UInt32, UInt32, UInt32) -> Bool,
-  record: (DeviceRecordingPayload) -> Void = { _ in }
+  _ read: (UInt32, UInt32) -> ConfigReply, _ write: (UInt32, UInt32, UInt32) -> Bool
 ) -> ConfigReply {
   if op != .configRead && op != .configWrite { return .unsupported }
   if !grant.permits(op, resolvedKoid) || !slot.owns(caller, epoch) { return .denied }
@@ -73,19 +72,8 @@ public func slotConfigCall(
   }
   let o = UInt32(offset)
   let w = UInt32(width)
-  if op == .configRead {
-    let reply = read(o, w)
-    switch reply {
-    case .value(let value):
-      record(.configRead(offset: o, width: UInt8(w), value: value, outcome: .completed))
-    case .fault:
-      record(.configRead(offset: o, width: UInt8(w), value: 0, outcome: .faulted))
-    case .denied, .invalid, .unsupported:
-      break
-    }
-    return reply
-  }
-  if value > 0xffff_ffff || (o + w > 0x10 && o < 0x40) { return .denied }
+  if op == .configRead { return read(o, w) }
+  if value > 0xffff_ffff || o < 0x40 || o >= 0x100 { return .denied }
   let p = policy(o, w)
   if !p.plainReadWrite || p.writable == 0 { return .denied }
   switch read(o, w) {
@@ -93,11 +81,7 @@ public func slotConfigCall(
     if !pciConfigWriteAllowed(o, w, UInt32(value), p.writable, old, p.plainReadWrite) {
       return .denied
     }
-    if !write(o, w, UInt32(value)) {
-      record(.configWrite(offset: o, width: UInt8(w), value: UInt32(value), outcome: .uncertain))
-      return .fault
-    }
-    record(.configWrite(offset: o, width: UInt8(w), value: UInt32(value), outcome: .completed))
+    if !write(o, w, UInt32(value)) { return .fault }
     return .value(0)
   default: return .fault
   }

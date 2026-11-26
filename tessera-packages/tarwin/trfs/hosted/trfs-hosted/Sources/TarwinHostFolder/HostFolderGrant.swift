@@ -1,4 +1,3 @@
-#if os(macOS)
 import Darwin
 import Foundation
 
@@ -40,30 +39,3 @@ public final class HostFolderGrant: @unchecked Sendable {
   }
   deinit { end() }
 }
-#else
-import Foundation
-
-/// Linux has no security-scoped bookmark authority. The grant surface fails
-/// closed here; tarwind can still serve an explicitly supplied directory
-/// descriptor through `HostFolderVolume`.
-public enum HostFolderGrantError: Error {
-  case unsupportedHost
-}
-
-public final class HostFolderGrant: @unchecked Sendable {
-  public let url: URL
-  public private(set) var stale = true
-
-  public init(bookmark: Data) throws {
-    throw HostFolderGrantError.unsupportedHost
-  }
-
-  public static func bookmark(for url: URL, readOnly: Bool) throws -> Data {
-    throw HostFolderGrantError.unsupportedHost
-  }
-
-  public func directoryFD() -> Int32? { nil }
-  public func volume(readOnly: Bool) -> HostFolderVolume? { nil }
-  public func end() {}
-}
-#endif

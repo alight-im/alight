@@ -70,6 +70,9 @@ public enum TarwindAppTrust {
     guard target.withUnsafeBytes({ matchesW0Baseline($0, machine: ElfMachine.aarch64) }) else {
       throw TarwindSigningError.target
     }
+    #if !arch(arm64)
+    throw TarwindSigningError.target
+    #else
     let keys = try DebugKeys.load()
     let envelope = try bytes(layout.notes.signature)
     guard let signature = envelope.withUnsafeBytes({ HybridEnvelope($0, descriptor: 0..<$0.count) }) else {
@@ -98,6 +101,7 @@ public enum TarwindAppTrust {
     } }
     guard verified else { throw TarwindSigningError.signature }
     return TarwindAppIdentity(appID: appID, entitlements: Set(list))
+    #endif
   }
 }
 

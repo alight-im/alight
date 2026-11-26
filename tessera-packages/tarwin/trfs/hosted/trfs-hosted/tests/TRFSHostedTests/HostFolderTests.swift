@@ -1,20 +1,10 @@
-#if os(macOS)
 import Darwin
-#else
-import Glibc
-#endif
 import TRFS
 import TarwinDevice
 import TarwinFsWire
 import TarwinIPC
 import TarwinReadOnlyFS
 import XCTest
-
-#if os(macOS)
-private typealias ControlLength = socklen_t
-#else
-private typealias ControlLength = Int
-#endif
 
 @testable import TarwinHostFolder
 
@@ -66,11 +56,6 @@ final class HostFolderTests: XCTestCase {
     return (s, Array(shares.output.prefix(Int(n))))
   }
   func id(_ b: [UInt8]) -> UInt64 { b.reversed().reduce(0) { $0 << 8 | UInt64($1) } }
-  func withPathBytes<R>(_ bytes: [UInt8], _ body: (UnsafePointer<CChar>) -> R) -> R {
-    (bytes + [0]).withUnsafeBufferPointer {
-      $0.withMemoryRebound(to: CChar.self) { body($0.baseAddress!) }
-    }
-  }
   func lookup(_ parent: UInt64, _ name: String) -> UInt64? {
     let (s, b) = call(.lookup, parent, input: Array(name.utf8), out: 8)
     return s == .ok ? id(b) : nil
@@ -85,47 +70,14 @@ final class HostFolderTests: XCTestCase {
     XCTAssertEqual(attr, FsEntry(id: a, size: 5, directory: false, name: Array("a.txt".utf8)))
     let first = FsEntry(bytes: call(.readDirectory, docs, offset: 0, out: 300).1)
     XCTAssertEqual(first?.name, Array("a.txt".utf8))
-    let linkEntry = FsEntry(bytes: call(.readDirectory, docs, offset: 1, out: 300).1)
-    XCTAssertEqual(linkEntry?.name, Array("link".utf8))
-    XCTAssertEqual(linkEntry?.type, .symlink)
-    XCTAssertEqual(call(.readDirectory, docs, offset: 2, out: 300).1, [])
+    XCTAssertEqual(call(.readDirectory, docs, offset: 1, out: 300).1, [], "symlinks are hidden")
     XCTAssertEqual(call(.lookup, docs, input: Array("missing".utf8), out: 8).0, .notFound)
-  }
-
-  func testNonUTF8NamesRemainByteExact() throws {
-    let invalid: [UInt8] = [0xff, 0x80]
-    let full = Array(dir.utf8) + Array("/docs/".utf8) + invalid
-    let fd = withPathBytes(full) { open($0, O_WRONLY | O_CREAT | O_EXCL, 0o644) }
-    if fd < 0 {
-      // The byte-exactness premise needs a host that stores invalid UTF-8
-      // names; a host file system that refuses them at creation can never
-      // show one to the server, so there is nothing to test here.
-      throw XCTSkip("the host file system refuses invalid UTF-8 names")
-    }
-    close(fd)
-    let docs = try XCTUnwrap(lookup(1, "docs"))
-    XCTAssertEqual(call(.lookup, docs, input: invalid, out: 8).0, .ok)
-
-    var entry: FsEntry?
-    for offset in UInt64(0)..<8 {
-      let bytes = call(.readDirectory, docs, offset: offset, out: 300).1
-      if bytes.isEmpty { break }
-      if let candidate = FsEntry(bytes: bytes), candidate.name == invalid { entry = candidate }
-    }
-    XCTAssertNotNil(entry)
-    XCTAssertEqual(call(.remove, docs, input: invalid).0, .ok)
-    XCTAssertEqual(call(.lookup, docs, input: invalid, out: 8).0, .notFound)
   }
 
   func testNeverLeavesGrantedFolder() throws {
     let docs = try XCTUnwrap(lookup(1, "docs"))
-    let link = try XCTUnwrap(lookup(docs, "link"))
-    let escape = try XCTUnwrap(lookup(1, "escape"))
-    XCTAssertEqual(call(.read, link, out: 64).0, .denied)
-    XCTAssertEqual(call(.lookup, escape, input: Array("secret".utf8), out: 8).0, .notDirectory)
-    let target = call(.readLink, link, out: 4096)
-    XCTAssertEqual(target.0, .ok)
-    XCTAssertEqual(target.1, Array((outside + "/secret").utf8))
+    XCTAssertEqual(call(.lookup, docs, input: Array("link".utf8), out: 8).0, .denied)
+    XCTAssertEqual(call(.lookup, 1, input: Array("escape".utf8), out: 8).0, .denied)
     XCTAssertEqual(call(.lookup, docs, input: Array("..".utf8), out: 8).0, .invalid)
     XCTAssertEqual(call(.lookup, 1, input: Array("docs/a.txt".utf8), out: 8).0, .invalid)
     XCTAssertEqual(
@@ -139,93 +91,19 @@ final class HostFolderTests: XCTestCase {
     XCTAssertEqual(readFile(outside + "/secret"), "nope")
   }
 
-  func testSymbolicLinkCreateReadRenameRemove() throws {
-    let docs = try XCTUnwrap(lookup(1, "docs"))
-    let target = Array("../docs/a.txt".utf8)
-    let payload = Array("created".utf8) + [0] + target
-    let createdReply = call(.symbolicLink, docs, input: payload, out: 8)
-    XCTAssertEqual(createdReply.0, .ok)
-    let created = id(createdReply.1)
-    XCTAssertEqual(lookup(docs, "created"), created)
-    let attributes = FsEntry(bytes: call(.getAttributes, created, out: 300).1)
-    XCTAssertEqual(attributes?.type, .symlink)
-    XCTAssertEqual(attributes?.size, UInt64(target.count))
-    XCTAssertEqual(call(.readLink, created, out: 4096).1, target)
-    let short = call(.readLink, created, out: UInt32(target.count - 1))
-    XCTAssertEqual(short.0, .noSpace)
-    XCTAssertEqual(shares.output, [], "a short share never receives a target prefix")
-    XCTAssertEqual(call(.read, created, out: 64).0, .denied)
-    XCTAssertEqual(
-      call(.symbolicLink, docs, input: Array("empty".utf8) + [0], out: 8).0, .invalid)
-    XCTAssertEqual(
-      call(.symbolicLink, docs, input: Array("bad".utf8) + [0] + Array("a".utf8) + [0] + Array("b".utf8), out: 8).0,
-      .invalid)
-    let ro = try XCTUnwrap(HostFolderVolume(path: dir, readOnly: true))
-    let roDocs = try XCTUnwrap(
-      id(call(.lookup, 1, input: Array("docs".utf8), out: 8, on: ro).1))
-    XCTAssertEqual(
-      call(.symbolicLink, roDocs, input: payload, out: 8, on: ro).0, .readOnly)
-    XCTAssertEqual(
-      call(.rename, docs, other: 1, offset: 2, input: Array("created".utf8) + [0] + Array("moved".utf8)).0,
-      .ok)
-    XCTAssertEqual(call(.readLink, created, out: 4096).1, target, "the node follows rename")
-    XCTAssertEqual(call(.remove, 1, input: Array("moved".utf8)).0, .ok)
-    XCTAssertEqual(readFile(dir + "/docs/a.txt"), "alpha", "removing a link never opens its target")
-  }
-
-  func testSpecialFilesAreNotMisrepresentedAsFiles() throws {
-    let docs = try XCTUnwrap(lookup(1, "docs"))
-    XCTAssertEqual(mkfifo(dir + "/docs/pipe", 0o644), 0)
-    XCTAssertEqual(call(.lookup, docs, input: Array("pipe".utf8), out: 8).0, .denied)
-    var listed = false
-    for offset in UInt64(0)..<8 {
-      let bytes = call(.readDirectory, docs, offset: offset, out: 300).1
-      if bytes.isEmpty { break }
-      if FsEntry(bytes: bytes)?.name == Array("pipe".utf8) { listed = true }
-    }
-    XCTAssertFalse(listed)
-  }
-
   func testCreateWriteRenameRemove() throws {
     let (s, b) = call(.create, 1, offset: 2, input: Array("new".utf8), out: 8)
     XCTAssertEqual(s, .ok)
     let newDir = id(b)
     let f = id(call(.create, newDir, offset: 1, input: Array("f".utf8), out: 8).1)
     XCTAssertEqual(call(.create, newDir, offset: 1, input: Array("f".utf8), out: 8).0, .exists)
-    let written = Array("hello".utf8)
-    shares.input = written
-    let writeRecord = FsRecord(
-      op: .write, id: nextID, node: f, other: 0, offset: 0, input: 1, output: 0,
-      inputBytes: UInt32(written.count), outputBytes: 0)
-    nextID += 1
-    let writeResult = v.handle(writeRecord, shares: &shares)
-    XCTAssertEqual(writeResult.0, .ok)
-    XCTAssertEqual(writeResult.1, UInt32(written.count), "writes report consumed input bytes")
-    let suffix = Array(" world".utf8)
-    shares.input = suffix
-    let appendRecord = FsRecord(
-      op: .write, id: nextID, node: f, other: 0, offset: UInt64.max, input: 1, output: 0,
-      inputBytes: UInt32(suffix.count), outputBytes: 0)
-    nextID += 1
-    let appendResult = v.handle(appendRecord, shares: &shares)
-    XCTAssertEqual(appendResult.0, .ok)
-    XCTAssertEqual(appendResult.1, UInt32(suffix.count))
-    XCTAssertEqual(readFile(dir + "/new/f"), "hello world")
-    shares.input = []
-    let emptyRecord = FsRecord(
-      op: .write, id: nextID, node: f, other: 0, offset: UInt64.max, input: 0, output: 0,
-      inputBytes: 0, outputBytes: 0)
-    nextID += 1
-    let emptyResult = v.handle(emptyRecord, shares: &shares)
-    XCTAssertEqual(emptyResult.0, .ok)
-    XCTAssertEqual(emptyResult.1, 0)
-    XCTAssertEqual(readFile(dir + "/new/f"), "hello world")
+    XCTAssertEqual(call(.write, f, offset: 0, input: Array("hello world".utf8)).0, .ok)
     XCTAssertEqual(call(.setAttributes, f, offset: 5).0, .ok)
     XCTAssertEqual(call(.flush, f).0, .ok)
     XCTAssertEqual(readFile(dir + "/new/f"), "hello")
     let docs = try XCTUnwrap(lookup(1, "docs"))
     XCTAssertEqual(
-      call(.rename, newDir, other: docs, offset: 2, input: Array("f".utf8) + [0] + Array("g".utf8)).0, .ok)
+      call(.rename, newDir, other: docs, input: Array("f".utf8) + [0] + Array("g".utf8)).0, .ok)
     XCTAssertEqual(readFile(dir + "/docs/g"), "hello")
     XCTAssertEqual(call(.read, f, out: 16).1, Array("hello".utf8), "node follows rename")
     XCTAssertEqual(call(.remove, 1, input: Array("docs".utf8)).0, .notEmpty)
@@ -233,263 +111,7 @@ final class HostFolderTests: XCTestCase {
     XCTAssertEqual(call(.read, f, out: 16).0, .notFound)
     XCTAssertEqual(call(.remove, 1, input: Array("new".utf8)).0, .ok)
     XCTAssertEqual(call(.sync, 1).0, .ok)
-    let statistics = try XCTUnwrap(FsVolumeStatistics(bytes: call(.statFileSystem, 1, out: 64).1))
-    XCTAssertEqual(statistics.blockBytes.nonzeroBitCount, 1)
-    XCTAssertLessThanOrEqual(statistics.freeBlocks, statistics.totalBlocks)
-    XCTAssertLessThanOrEqual(statistics.availableBlocks, statistics.freeBlocks)
-    XCTAssertEqual(statistics.maxNameBytes, 255)
-    XCTAssertEqual(statistics.flags & FsVolumeStatistics.readOnly, 0)
-    XCTAssertEqual(call(.statFileSystem, 1, out: 16).0, .invalid)
-  }
-
-  /// The A.5 rename modes against a real file system: no-replace is atomic
-  /// (renameat2 or renameatxnp, never a check-then-act emulation), exchange
-  /// swaps the inode identities of two files, mode 0 is invalid, and
-  /// directories are never displaced.
-  func testClone() throws {
-    let source = id(call(.create, 1, offset: 1, input: Array("original".utf8), out: 8).1)
-    shares.input = Array("the quick brown fox".utf8)
-    var record = FsRecord(
-      op: .write, id: nextID, node: source, other: 0, offset: 0, input: 1, output: 0,
-      inputBytes: 19, outputBytes: 0)
-    nextID += 1
-    XCTAssertEqual(v.handle(record, shares: &shares).0, .ok)
-    let destination = id(call(.create, 1, offset: 1, input: Array("copy".utf8), out: 8).1)
-
-    // The destination's contents become the source's, or the host backing
-    // cannot clone and the answer is honestly unsupported.
-    let answer = call(.clone, destination, other: source).0
-    #if os(Linux)
-    if answer == .ok {
-      XCTAssertEqual(readFile(dir + "/copy"), "the quick brown fox")
-      // The clone is its own file from then on.
-      writeFile(dir + "/copy", "THE quick brown fox")
-      XCTAssertEqual(readFile(dir + "/original"), "the quick brown fox")
-    } else {
-      XCTAssertEqual(answer, .unsupported)
-    }
-    #else
-    XCTAssertEqual(answer, .unsupported)
-    #endif
-    // A directory is never cloned or cloned onto.
-    let docs = try XCTUnwrap(lookup(1, "docs"))
-    XCTAssertEqual(call(.clone, docs, other: source).0, .invalid)
-    XCTAssertEqual(call(.clone, destination, other: docs).0, .invalid)
-    // A read-only server refuses the change.
-    let ro = try XCTUnwrap(HostFolderVolume(path: dir, readOnly: true))
-    let roCopy = try XCTUnwrap(id(call(.lookup, 1, input: Array("copy".utf8), out: 8, on: ro).1))
-    let roOriginal = try XCTUnwrap(
-      id(call(.lookup, 1, input: Array("original".utf8), out: 8, on: ro).1))
-    XCTAssertEqual(call(.clone, roCopy, other: roOriginal, on: ro).0, .readOnly)
-  }
-
-  func testAllocate() throws {
-    let f = id(call(.create, 1, offset: 1, input: Array("data".utf8), out: 8).1)
-    shares.input = Array("0123456789abcdef".utf8)
-    var record = FsRecord(
-      op: .write, id: nextID, node: f, other: 0, offset: 0, input: 1, output: 0,
-      inputBytes: 16, outputBytes: 0)
-    nextID += 1
-    XCTAssertEqual(v.handle(record, shares: &shares).0, .ok)
-
-    func allocate(_ offset: UInt64, _ length: UInt64, _ options: UInt32) -> FsStatus {
-      var input = [UInt8]()
-      for index in 0..<8 { input.append(UInt8(truncatingIfNeeded: length >> (index * 8))) }
-      for index in 0..<4 { input.append(UInt8(truncatingIfNeeded: options >> (index * 8))) }
-      return call(.allocate, f, offset: offset, input: input).0
-    }
-    // A zeroed range reads as zeros and the length does not change.
-    #if os(Linux)
-    XCTAssertEqual(allocate(2, 4, 2), .ok)
-    XCTAssertEqual(readFile(dir + "/data"), "01\u{0}\u{0}\u{0}\u{0}6789abcdef")
-    // A punched hole reads as zeros.
-    XCTAssertEqual(allocate(10, 2, 1), .ok)
-    XCTAssertEqual(readFile(dir + "/data")?.count, 16)
-    // Preallocation succeeds and changes nothing observable.
-    XCTAssertEqual(allocate(0, 65536, 0), .ok)
-    XCTAssertEqual(readFile(dir + "/data")?.count, 16)
-    #else
-    XCTAssertEqual(allocate(2, 4, 2), .ok)
-    XCTAssertEqual(readFile(dir + "/data"), "01\u{0}\u{0}\u{0}\u{0}6789abcdef")
-    // macOS punches only exact filesystem-block ranges. Where the backing
-    // volume offers F_PUNCHHOLE the size is unchanged and surrounding bytes
-    // survive; where it does not the server truthfully answers unsupported.
-    XCTAssertEqual(call(.setAttributes, f, offset: 8192).0, .ok)
-    XCTAssertEqual(call(.write, f, offset: 4096, input: [120]).0, .ok)
-    XCTAssertEqual(call(.write, f, offset: 8191, input: [121]).0, .ok)
-    let punch = allocate(0, 4096, 1)
-    if punch == .ok {
-      let bytes = Array((readFile(dir + "/data") ?? "").utf8)
-      XCTAssertEqual(bytes.count, 8192)
-      XCTAssertTrue(bytes[..<4096].allSatisfy { $0 == 0 })
-      XCTAssertEqual(bytes[4096], 120)
-      XCTAssertEqual(bytes[8191], 121)
-    } else {
-      XCTAssertEqual(punch, .unsupported)
-    }
-    XCTAssertEqual(allocate(10, 2, 1), .unsupported)
-    XCTAssertEqual(allocate(0, 65536, 0), .unsupported)
-    #endif
-    // Both options at once, a zero length and a bad input size are invalid.
-    XCTAssertEqual(allocate(0, 4, 3), .invalid)
-    XCTAssertEqual(allocate(0, 0, 0), .invalid)
-    XCTAssertEqual(call(.allocate, f, offset: 0, input: [1, 2, 3]).0, .invalid)
-  }
-
-  func testRenameModes() throws {
-    let first = id(call(.create, 1, offset: 1, input: Array("first".utf8), out: 8).1)
-    shares.input = Array("one".utf8)
-    var record = FsRecord(
-      op: .write, id: nextID, node: first, other: 0, offset: 0, input: 1, output: 0,
-      inputBytes: 3, outputBytes: 0)
-    nextID += 1
-    XCTAssertEqual(v.handle(record, shares: &shares).0, .ok)
-    let second = id(call(.create, 1, offset: 1, input: Array("second".utf8), out: 8).1)
-    shares.input = Array("two".utf8)
-    record = FsRecord(
-      op: .write, id: nextID, node: second, other: 0, offset: 0, input: 1, output: 0,
-      inputBytes: 3, outputBytes: 0)
-    nextID += 1
-    XCTAssertEqual(v.handle(record, shares: &shares).0, .ok)
-    shares.input = []
-
-    // Mode 0 is invalid.
-    XCTAssertEqual(
-      call(.rename, 1, other: 1, offset: 0, input: Array("first".utf8) + [0] + Array("x".utf8)).0,
-      .invalid)
-    // No-replace onto an existing name fails; nothing changes.
-    XCTAssertEqual(
-      call(.rename, 1, other: 1, offset: 1, input: Array("first".utf8) + [0] + Array("second".utf8)).0,
-      .exists)
-    XCTAssertEqual(readFile(dir + "/first"), "one")
-    XCTAssertEqual(readFile(dir + "/second"), "two")
-    // No-replace onto an absent name moves.
-    XCTAssertEqual(
-      call(.rename, 1, other: 1, offset: 1, input: Array("first".utf8) + [0] + Array("moved".utf8)).0,
-      .ok)
-    XCTAssertEqual(readFile(dir + "/moved"), "one")
-    // Exchange swaps the two files: each name keeps its own node identity
-    // in the table, and the contents trade places.
-    XCTAssertEqual(
-      call(.rename, 1, other: 1, offset: 3, input: Array("moved".utf8) + [0] + Array("second".utf8)).0,
-      .ok)
-    XCTAssertEqual(readFile(dir + "/moved"), "two")
-    XCTAssertEqual(readFile(dir + "/second"), "one")
-    // Exchange needs both names.
-    XCTAssertEqual(
-      call(.rename, 1, other: 1, offset: 3, input: Array("moved".utf8) + [0] + Array("absent".utf8)).0,
-      .notFound)
-    // A directory is never displaced.
-    let sub = id(call(.create, 1, offset: 2, input: Array("sub".utf8), out: 8).1)
-    XCTAssertEqual(
-      call(.rename, 1, other: 1, offset: 2, input: Array("moved".utf8) + [0] + Array("sub".utf8)).0,
-      .unsupported)
-    XCTAssertEqual(
-      call(.rename, 1, other: 1, offset: 3, input: Array("sub".utf8) + [0] + Array("second".utf8)).0,
-      .unsupported)
-    XCTAssertEqual(
-      call(.rename, 1, other: 1, offset: 2, input: Array("sub".utf8) + [0] + Array("second".utf8)).0,
-      .unsupported)
-    // A directory moves to an absent destination.
-    XCTAssertEqual(
-      call(.rename, 1, other: 1, offset: 1, input: Array("sub".utf8) + [0] + Array("moved-dir".utf8)).0,
-      .ok)
-    XCTAssertEqual(call(.remove, 1, input: Array("moved-dir".utf8)).0, .ok)
-    XCTAssertEqual(call(.remove, 1, input: Array("moved".utf8)).0, .ok)
-    XCTAssertEqual(call(.remove, 1, input: Array("second".utf8)).0, .ok)
-    _ = sub
-  }
-
-  func testRenameModeCapabilityFailuresAreUnsupported() {
-    // macOS names ENOTSUP for a rename flag its backing filesystem cannot
-    // perform; Linux can use EOPNOTSUPP or the flag interface's EINVAL, and
-    // an absent syscall is ENOSYS. These are capability answers of the host,
-    // not media damage. Other errno values keep their exact meanings.
-    for error in [ENOTSUP, EOPNOTSUPP, ENOSYS, EINVAL] {
-      XCTAssertEqual(HostFolderVolume.renameModeStatus(error), .unsupported)
-    }
-    XCTAssertEqual(HostFolderVolume.renameModeStatus(EEXIST), .exists)
-    XCTAssertNil(HostFolderVolume.renameModeStatus(EPERM))
-  }
-
-  func testHardLinkCreatesASecondNameInsideTheGrant() throws {
-    let docs = try XCTUnwrap(lookup(1, "docs"))
-    let file = try XCTUnwrap(lookup(docs, "a.txt"))
-    XCTAssertEqual(call(.link, file, other: docs, input: Array("copy.txt".utf8)).0, .ok)
-    let copy = try XCTUnwrap(lookup(docs, "copy.txt"))
-    XCTAssertEqual(readFile(dir + "/docs/copy.txt"), "alpha")
-
-    shares.input = Array("ALPHA".utf8)
-    let writeRecord = FsRecord(
-      op: .write, id: nextID, node: copy, other: 0, offset: 0, input: 1, output: 0,
-      inputBytes: 5, outputBytes: 0)
-    nextID += 1
-    XCTAssertEqual(v.handle(writeRecord, shares: &shares).0, .ok)
-    XCTAssertEqual(readFile(dir + "/docs/a.txt"), "ALPHA", "both names are one file")
-
-    XCTAssertEqual(call(.link, file, other: docs, input: Array("copy.txt".utf8)).0, .exists)
-    XCTAssertEqual(call(.link, docs, other: docs, input: Array("dircopy".utf8)).0, .invalid)
-    let symlinkNode = try XCTUnwrap(lookup(docs, "link"))
-    XCTAssertEqual(call(.link, symlinkNode, other: docs, input: Array("linkcopy".utf8)).0, .invalid)
-    XCTAssertEqual(call(.link, file, other: file, input: Array("bad".utf8)).0, .notDirectory)
-    XCTAssertEqual(call(.link, file, other: docs, input: Array("bad/name".utf8)).0, .invalid)
-
-    let ro = try XCTUnwrap(HostFolderVolume(path: dir, readOnly: true))
-    let roDocs = try XCTUnwrap(id(call(.lookup, 1, input: Array("docs".utf8), out: 8, on: ro).1))
-    let roFile = try XCTUnwrap(id(call(.lookup, roDocs, input: Array("copy.txt".utf8), out: 8, on: ro).1))
-    XCTAssertEqual(
-      call(.link, roFile, other: roDocs, input: Array("ro-copy".utf8), on: ro).0, .readOnly)
-
-    XCTAssertEqual(call(.remove, docs, input: Array("a.txt".utf8)).0, .ok)
-    XCTAssertEqual(call(.read, file, out: 8).0, .notFound)
-    XCTAssertEqual(call(.read, copy, out: 8).1, Array("ALPHA".utf8), "the surviving name keeps the file")
-  }
-
-  func testXattrsRoundTrip() throws {
-    let docs = try XCTUnwrap(lookup(1, "docs"))
-    let file = try XCTUnwrap(lookup(docs, "a.txt"))
-    let xname = Array("user.tarwin".utf8)
-    let value: [UInt8] = [0, 1, 2, 0, 255]
-    let encoded = xname + [0] + value
-
-    XCTAssertEqual(call(.setXattr, file, input: encoded).0, .ok)
-    let got = call(.getXattr, file, input: xname, out: 64)
-    XCTAssertEqual(got.0, .ok)
-    XCTAssertEqual(got.1, value)
-
-    XCTAssertEqual(call(.getXattr, file, input: xname, out: 2).0, .noSpace)
-    XCTAssertEqual(shares.output, [], "a short share never receives a value prefix")
-
-    let list = call(.listXattr, file, out: 256)
-    XCTAssertEqual(list.0, .ok)
-    XCTAssertTrue(list.1.split(separator: 0, omittingEmptySubsequences: true).contains { Array($0) == xname })
-
-    let replacement: [UInt8] = [9, 8]
-    XCTAssertEqual(call(.setXattr, file, input: xname + [0] + replacement).0, .ok)
-    XCTAssertEqual(call(.getXattr, file, input: xname, out: 64).1, replacement)
-
-    let emptyName = Array("user.empty".utf8)
-    XCTAssertEqual(call(.setXattr, file, input: emptyName + [0]).0, .ok)
-    let empty = call(.getXattr, file, input: emptyName, out: 8)
-    XCTAssertEqual(empty.0, .ok)
-    XCTAssertEqual(empty.1, [])
-    XCTAssertEqual(call(.removeXattr, file, input: emptyName).0, .ok)
-
-    let rootName = Array("user.root".utf8)
-    XCTAssertEqual(call(.setXattr, HostFolderVolume.root, input: rootName + [0] + value).0, .ok)
-    XCTAssertEqual(call(.getXattr, HostFolderVolume.root, input: rootName, out: 64).1, value)
-    XCTAssertEqual(call(.removeXattr, HostFolderVolume.root, input: rootName).0, .ok)
-
-    XCTAssertEqual(call(.removeXattr, file, input: xname).0, .ok)
-    XCTAssertEqual(call(.getXattr, file, input: xname, out: 64).0, .notFound)
-    XCTAssertEqual(call(.getXattr, file, input: [], out: 64).0, .invalid)
-    XCTAssertEqual(call(.setXattr, file, input: value).0, .invalid)
-
-    let ro = try XCTUnwrap(HostFolderVolume(path: dir, readOnly: true))
-    let roDocs = try XCTUnwrap(id(call(.lookup, 1, input: Array("docs".utf8), out: 8, on: ro).1))
-    let roFile = try XCTUnwrap(id(call(.lookup, roDocs, input: Array("a.txt".utf8), out: 8, on: ro).1))
-    XCTAssertEqual(call(.setXattr, roFile, input: encoded, on: ro).0, .readOnly)
-    XCTAssertEqual(call(.listXattr, roFile, out: 256, on: ro).0, .ok)
+    XCTAssertEqual(call(.statFileSystem, 1, out: 16).1.count, 16)
   }
 
   func testReadOnlyGrant() throws {
@@ -497,9 +119,6 @@ final class HostFolderTests: XCTestCase {
     let docs = try XCTUnwrap(id(call(.lookup, 1, input: Array("docs".utf8), out: 8, on: ro).1))
     XCTAssertEqual(call(.create, docs, offset: 1, input: Array("x".utf8), out: 8, on: ro).0, .readOnly)
     XCTAssertEqual(call(.remove, docs, input: Array("a.txt".utf8), on: ro).0, .readOnly)
-    let statistics = try XCTUnwrap(
-      FsVolumeStatistics(bytes: call(.statFileSystem, 1, out: 64, on: ro).1))
-    XCTAssertEqual(statistics.flags & FsVolumeStatistics.readOnly, FsVolumeStatistics.readOnly)
     XCTAssertEqual(readFile(dir + "/docs/a.txt"), "alpha")
   }
 
@@ -507,11 +126,8 @@ final class HostFolderTests: XCTestCase {
     let raw = UnsafeMutableRawBufferPointer.allocate(byteCount: 12288, alignment: 4096)
     defer { raw.deallocate() }
     let m = IoRingMapping(initializing: raw, count: 64, stride: 64)!
-    let slots = UnsafeMutableBufferPointer<FsPendingSlot>.allocate(capacity: 80)
-    slots.initialize(repeating: FsPendingSlot())
-    defer { slots.deallocate() }
     var kernel = FsRingSession(
-      volume: 9, epoch: 17, slots: slots, requests: m.endpoint(completion: false, producer: true)!,
+      volume: 9, epoch: 17, limit: 80, requests: m.endpoint(completion: false, producer: true)!,
       replies: m.endpoint(completion: true, producer: false)!)!
     var server = HostFolderServer(
       volume: v, epoch: 17, requests: m.endpoint(completion: false, producer: false)!,
@@ -540,12 +156,7 @@ final class HostFolderTests: XCTestCase {
   /// The fd crosses a socket with SCM_RIGHTS, as it does over XPC.
   func testServesPassedDirectoryFD() throws {
     var sv: [Int32] = [0, 0]
-    #if os(macOS)
-    let socketType = SOCK_STREAM
-    #else
-    let socketType = Int32(SOCK_STREAM.rawValue)
-    #endif
-    XCTAssertEqual(socketpair(AF_UNIX, socketType, 0, &sv), 0)
+    XCTAssertEqual(socketpair(AF_UNIX, SOCK_STREAM, 0, &sv), 0)
     defer { close(sv[0]); close(sv[1]) }
     let sent = open(dir, O_RDONLY | O_DIRECTORY)
     XCTAssertTrue(sendFD(sent, on: sv[0]))
@@ -554,9 +165,7 @@ final class HostFolderTests: XCTestCase {
     let vol = try XCTUnwrap(HostFolderVolume(directoryFD: got, readOnly: true))
     let docs = try XCTUnwrap(lookupOn(vol, HostFolderVolume.root, "docs"))
     XCTAssertNotNil(lookupOn(vol, docs, "a.txt"))
-    let escape = try XCTUnwrap(lookupOn(vol, HostFolderVolume.root, "escape"))
-    XCTAssertEqual(
-      call(.lookup, escape, input: Array("secret".utf8), out: 8, on: vol).0, .notDirectory)
+    XCTAssertNil(lookupOn(vol, HostFolderVolume.root, "escape"))
     XCTAssertEqual(call(.create, docs, offset: 1, input: Array("n".utf8), out: 8, on: vol).0, .readOnly)
     let file = open(dir + "/docs/a.txt", O_RDONLY)
     XCTAssertNil(HostFolderVolume(directoryFD: file))
@@ -575,12 +184,10 @@ final class HostFolderTests: XCTestCase {
       return withUnsafeMutablePointer(to: &iov) { iovp in
         control.withUnsafeMutableBytes { cb in
           var m = msghdr(msg_name: nil, msg_namelen: 0, msg_iov: iovp, msg_iovlen: 1,
-            msg_control: cb.baseAddress, msg_controllen: ControlLength(space), msg_flags: 0)
+            msg_control: cb.baseAddress, msg_controllen: socklen_t(space), msg_flags: 0)
           let c = cb.baseAddress!.assumingMemoryBound(to: cmsghdr.self)
-          c.pointee = cmsghdr()
-          c.pointee.cmsg_len = ControlLength(MemoryLayout<cmsghdr>.size + 4)
-          c.pointee.cmsg_level = Int32(SOL_SOCKET)
-          c.pointee.cmsg_type = Int32(SCM_RIGHTS)
+          c.pointee = cmsghdr(cmsg_len: socklen_t(MemoryLayout<cmsghdr>.size + 4),
+            cmsg_level: SOL_SOCKET, cmsg_type: SCM_RIGHTS)
           (cb.baseAddress! + MemoryLayout<cmsghdr>.size).storeBytes(of: fd, as: Int32.self)
           return sendmsg(sock, &m, 0) == 1
         }
@@ -596,7 +203,7 @@ final class HostFolderTests: XCTestCase {
       return withUnsafeMutablePointer(to: &iov) { iovp in
         control.withUnsafeMutableBytes { cb -> Int32? in
           var m = msghdr(msg_name: nil, msg_namelen: 0, msg_iov: iovp, msg_iovlen: 1,
-            msg_control: cb.baseAddress, msg_controllen: ControlLength(space), msg_flags: 0)
+            msg_control: cb.baseAddress, msg_controllen: socklen_t(space), msg_flags: 0)
           guard recvmsg(sock, &m, 0) == 1 else { return nil }
           let c = cb.baseAddress!.assumingMemoryBound(to: cmsghdr.self)
           guard c.pointee.cmsg_type == SCM_RIGHTS else { return nil }

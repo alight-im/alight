@@ -26,8 +26,7 @@ for arch in "$@"; do
     d="$out/$arch"
     mkdir -p "$d/esp/EFI/BOOT"
     app="$d/esp/EFI/BOOT/BOOT$suffix.EFI"
-    flags=(-target "$triple" -enable-experimental-feature Embedded -enable-experimental-feature Extern
-           -enable-experimental-feature RawLayout -enable-experimental-feature Volatile -enable-builtin-module -wmo -O
+    flags=(-target "$triple" -enable-experimental-feature Embedded -wmo -O
            -Xfrontend -disable-stack-protector -parse-as-library -I "$d")
     if [[ $arch == x86_64 ]]; then flags+=(-D TARBOOT_EFI_PE_COFF); fi
     # Swift reference counting needs the A extension; keep the soft-float lp64 ABI.
@@ -38,9 +37,7 @@ for arch in "$@"; do
         "$bin/swiftc" "${flags[@]}" -no-allocations -module-name "$mod" -emit-module -emit-module-path "$d/$mod.swiftmodule" "$@"
     }
     for name in kcore/KCore tarwin-boot/TarwinBoot tarboot/Tarboot tarwin-object/TarwinObject tarwin-syscall/TarwinABI tarwin-syscall/TarwinSyscall; do
-        # Some modules keep sources in subfolders.
-        mapfile -t sources < <(find "$r/${name%/*}/Sources/${name#*/}" -name '*.swift' | sort)
-        module "${name#*/}" "${sources[@]}"
+        module "${name#*/}" "$r/${name%/*}/Sources/${name#*/}"/*.swift
     done
     # The TRFS GuestIO reader's modules, built as trfs/tests/GuestIO/check.sh does.
     reader() {
@@ -49,11 +46,9 @@ for arch in "$@"; do
         "$bin/swiftc" "${flags[@]}" -module-name "$mod" -emit-module -emit-module-path "$d/$mod.swiftmodule" "$@"
     }
     reader EarlyVolume "$r/trfs/Sources/TRFS"/{SnapshotVolume,ScopedLookup}.swift
-    reader TarwinIPC "$r/tarwin-ipc/Sources/TarwinIPC"/*.swift
-    reader TarwinIoCompletion "$r/tarwin-device/Sources/TarwinIoCompletion"/*.swift
+    reader TarwinIPC "$r/tarwin-ipc/Sources/TarwinIPC"/{Ring,RingEndpoint}.swift
     reader TarwinBlockWire "$r/tarwin-block/Sources/TarwinBlockWire/Records.swift"
-    # The whole device module: its files reference one another and none allocates.
-    module TarwinDevice "$r/tarwin-device/Sources/TarwinDevice"/*.swift
+    module TarwinDevice "$r/tarwin-device/Sources/TarwinDevice"/{PciWalk,Pci,Range,Mcfg,Native,Slot,ConfigCalls}.swift
     # The driver allocates its queue bookkeeping; Heap.swift backs it with loader
     # pages. The probe shares the package to reach the snapshot-limited submitBlock.
     "$bin/swiftc" "${flags[@]}" -module-name VirtioGuest -package-name VirtioGuest -emit-module -emit-module-path "$d/VirtioGuest.swiftmodule" \

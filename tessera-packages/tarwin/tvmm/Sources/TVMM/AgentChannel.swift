@@ -75,21 +75,16 @@ public struct AgentChannel {
 
   public mutating func input(
     bridge: AndroidBridge, surface: UInt64, grant: UInt64,
-    update: AndroidInputBatch, send: ([UInt8]) -> Bool
+    payload: [UInt8], send: ([UInt8]) -> Bool
   ) -> Bool {
     guard !disconnected, nextInput != .max,
       let window = bridge.windows.first(where: { $0.surface == surface && $0.app == app }),
       bridge.route(app, window.window, surface, epoch, .input, grant) != 0,
       let m = WindowMessage(
         operation: .input, epoch: epoch, sequence: nextInput,
-        window: window.window, token: grant, payload: update.payload)
+        window: window.window, token: grant, payload: payload)
     else { return false }
-    // A definite send failure is prepublication backpressure. Keep the input
-    // sequence position so the same complete update can be retried; consuming
-    // it would make the strict guest-side stream permanently reject the frame
-    // after the gap.
-    guard send(m.encode()) else { return false }
     nextInput += 1
-    return true
+    return send(m.encode())
   }
 }

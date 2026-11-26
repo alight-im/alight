@@ -1,4 +1,3 @@
-#if canImport(Metal)
 import Metal
 import MosaicMetal
 import TvGpuGuest
@@ -6,7 +5,7 @@ import XCTest
 
 final class SurfaceTests: XCTestCase {
   let grant = MosaicGrant(
-    client: 5, context: 44, compositor: 9, epoch: 7, surface: 19,
+    client: 5, compositor: 9, epoch: 7, surface: 19,
     width: 64, height: 48, chargedBytes: 12288)!
   let clearHex =
     "544d533101000100070000000000000001000000000000001300000000000000000000000000000015cd5b0700000000204080ff400000003000000000000000"
@@ -23,14 +22,7 @@ final class SurfaceTests: XCTestCase {
     desc.usage = [.renderTarget, .shaderRead]
     desc.storageMode = .shared
     let target = try XCTUnwrap(gpu.makeTexture(descriptor: desc))
-    let sourceDescriptor = MTLTextureDescriptor.texture2DDescriptor(
-      pixelFormat: .bgra8Unorm, width: 64,
-      height: 48, mipmapped: false)
-    sourceDescriptor.usage = [.shaderRead]
-    sourceDescriptor.storageMode = .shared
-    // A valid blit source is only read. It is not required to carry the
-    // render-target usage that a destination needs for clear.
-    let source = try XCTUnwrap(gpu.makeTexture(descriptor: sourceDescriptor))
+    let source = try XCTUnwrap(gpu.makeTexture(descriptor: desc))
     let copy = (0..<12288).map { UInt8(truncatingIfNeeded: $0 &* 37) }
     let region = MTLRegionMake2D(0, 0, 64, 48)
     copy.withUnsafeBytes {
@@ -39,8 +31,6 @@ final class SurfaceTests: XCTestCase {
         bytesPerRow: 256)
     }
     let driver = try XCTUnwrap(MetalSurfaceDevice(grant: grant, queue: q, target: target))
-    let sourceProof = try XCTUnwrap(
-      MosaicMetalSourceGrant(image: 73, client: 5, context: 44, epoch: 7, texture: source))
     var lane = MetalPresentationLane(grant)
     for (op, vector) in [(MetalSurfaceOp.clear(0xff80_4020), clearHex), (.blit(73), blitHex)] {
       let c = try XCTUnwrap(
@@ -49,9 +39,7 @@ final class SurfaceTests: XCTestCase {
           operation: op, canRead: { $0 == 73 }
         ) { b in
           XCTAssertEqual(hex(b), vector)
-          return driver.submit(bytes: b, by: 5, executionClock: { 3 }) {
-            $0 == 73 ? sourceProof : nil
-          }
+          return driver.submit(bytes: b, by: 5) { $0 == 73 ? source : nil }
         })
       XCTAssertFalse(lane.reusable)
       XCTAssertFalse(lane.complete(MosaicReceipt(.released, command: c).bytes))
@@ -83,9 +71,7 @@ final class SurfaceTests: XCTestCase {
       let released = try XCTUnwrap(driver.release(by: 9, epoch: 7, serial: c.serial))
       XCTAssertTrue(lane.complete(released.bytes))
       XCTAssertTrue(lane.reusable)
-      XCTAssertEqual(
-        driver.submit(bytes: c.bytes, by: 5, executionClock: { 3 }) { _ in sourceProof },
-        .notSubmitted)
+      XCTAssertEqual(driver.submit(bytes: c.bytes, by: 5) { _ in source }, .notSubmitted)
     }
   }
 
@@ -106,83 +92,13 @@ final class SurfaceTests: XCTestCase {
     XCTAssertTrue(lane.reusable)
     XCTAssertNil(
       MosaicGrant(
-        client: 5, context: 44, compositor: 9, epoch: 7, surface: 19, width: 64, height: 48,
+        client: 5, compositor: 9, epoch: 7, surface: 19, width: 64, height: 48,
         chargedBytes: 12287))
     XCTAssertNil(
       lane.present(
         by: 5, epoch: 7, now: 1, deadline: 8, operation: .clear(0), canRead: { _ in false },
         submit: { _ in .indeterminate }))
     XCTAssertFalse(lane.reusable)
-  }
-
-  func testExecutionAtTheDeadlineIsDefiniteNonSubmission() throws {
-    guard let gpu = MTLCreateSystemDefaultDevice() else { throw XCTSkip("Metal device required") }
-    let queue = try XCTUnwrap(gpu.makeCommandQueue())
-    let descriptor = MTLTextureDescriptor.texture2DDescriptor(
-      pixelFormat: .bgra8Unorm, width: 64, height: 48, mipmapped: false)
-    descriptor.usage = [.renderTarget, .shaderRead]
-    descriptor.storageMode = .shared
-    let target = try XCTUnwrap(gpu.makeTexture(descriptor: descriptor))
-    let sentinel = [UInt8](repeating: 0x5a, count: 12_288)
-    sentinel.withUnsafeBytes {
-      target.replace(
-        region: MTLRegionMake2D(0, 0, 64, 48), mipmapLevel: 0,
-        withBytes: $0.baseAddress!, bytesPerRow: 256)
-    }
-    let driver = try XCTUnwrap(MetalSurfaceDevice(grant: grant, queue: queue, target: target))
-    var lane = MetalPresentationLane(grant)
-    let presented = lane.present(
-      by: 5, epoch: 7, now: 3, deadline: 123_456_789, operation: .clear(0xff80_4020),
-      canRead: { _ in false }
-    ) { bytes in
-      driver.submit(bytes: bytes, by: 5, executionClock: { 123_456_789 }) { _ in nil }
-    }
-    XCTAssertNil(presented)
-    XCTAssertNil(driver.poll())
-    var pixels = [UInt8](repeating: 1, count: 12_288)
-    pixels.withUnsafeMutableBytes {
-      target.getBytes(
-        $0.baseAddress!, bytesPerRow: 256,
-        from: MTLRegionMake2D(0, 0, 64, 48), mipmapLevel: 0)
-    }
-    XCTAssertEqual(pixels, sentinel)
-  }
-
-  func testDeadlineExpiringDuringEncodingPreventsCommit() throws {
-    guard let gpu = MTLCreateSystemDefaultDevice() else { throw XCTSkip("Metal device required") }
-    let queue = try XCTUnwrap(gpu.makeCommandQueue())
-    let descriptor = MTLTextureDescriptor.texture2DDescriptor(
-      pixelFormat: .bgra8Unorm, width: 64, height: 48, mipmapped: false)
-    descriptor.usage = [.renderTarget, .shaderRead]
-    descriptor.storageMode = .shared
-    let target = try XCTUnwrap(gpu.makeTexture(descriptor: descriptor))
-    let sentinel = [UInt8](repeating: 0xa5, count: 12_288)
-    sentinel.withUnsafeBytes {
-      target.replace(
-        region: MTLRegionMake2D(0, 0, 64, 48), mipmapLevel: 0,
-        withBytes: $0.baseAddress!, bytesPerRow: 256)
-    }
-    let driver = try XCTUnwrap(MetalSurfaceDevice(grant: grant, queue: queue, target: target))
-    var lane = MetalPresentationLane(grant)
-    var clockCalls = 0
-    let presented = lane.present(
-      by: 5, epoch: 7, now: 3, deadline: 10, operation: .clear(0xff80_4020),
-      canRead: { _ in false }
-    ) { bytes in
-      driver.submit(bytes: bytes, by: 5, executionClock: {
-        clockCalls += 1
-        return clockCalls <= 2 ? 9 : 10
-      }) { _ in nil }
-    }
-    XCTAssertNil(presented)
-    XCTAssertNil(driver.poll())
-    var pixels = [UInt8](repeating: 1, count: 12_288)
-    pixels.withUnsafeMutableBytes {
-      target.getBytes(
-        $0.baseAddress!, bytesPerRow: 256,
-        from: MTLRegionMake2D(0, 0, 64, 48), mipmapLevel: 0)
-    }
-    XCTAssertEqual(pixels, sentinel)
   }
 
   func testMalformedCommandsAndStaleReceipts() throws {
@@ -208,4 +124,3 @@ final class SurfaceTests: XCTestCase {
     XCTAssertFalse(lane.reusable)
   }
 }
-#endif

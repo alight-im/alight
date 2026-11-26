@@ -52,15 +52,12 @@ public enum SyncTransportError: Error, Sendable, CustomStringConvertible {
   case connection(String)
   /// The host opened a stream to the link; sync never does.
   case unexpectedStream
-  /// The link has not yet received a welcome for its current session.
-  case notAuthenticated
 
   public var description: String {
     switch self {
     case .listener(let reason): "sync host failed: \(reason)"
     case .connection(let reason): "sync connection failed: \(reason)"
     case .unexpectedStream: "the sync host opened a stream"
-    case .notAuthenticated: "the sync connection is not authenticated"
     }
   }
 }

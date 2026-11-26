@@ -43,18 +43,6 @@ func archiveTests() -> Bool {
   var ok =
     member.validArchive && member.found && member.offset == 24 && member.stored == 1
     && member.size == 1 && member.digestAt == 53
-
-  // Payload extents are independent members in directory order. Sharing one
-  // byte, or laying later directory entries behind earlier payload bytes, is
-  // not a valid archive however consistent the directory otherwise is.
-  var overlapping = data
-  overlapping.set(87, value: 24)
-  if findBootMember(overlapping, name: name).validArchive { ok = false }
-  var backwards = data
-  backwards.set(28, value: 25)
-  backwards.set(87, value: 24)
-  if findBootMember(backwards, name: name).validArchive { ok = false }
-
   name.set(0, value: 99)
   let missing = findBootMember(data, name: name)
   if !missing.validArchive || missing.found { ok = false }

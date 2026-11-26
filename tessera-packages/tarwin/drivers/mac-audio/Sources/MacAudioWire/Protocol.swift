@@ -14,35 +14,8 @@ public enum AudioStreamState: Sendable { case closed, open, configured, running,
 
 public enum AudioWire {
   private static let clock = HostClock()
-  private static let timebase: (numerator: UInt64, denominator: UInt64) = {
-    var info = mach_timebase_info_data_t()
-    mach_timebase_info(&info)
-    return (UInt64(info.numer), UInt64(info.denom))
-  }()
   public static func nowNs() -> UInt64 {
     clock.monotonicNanos()
-  }
-  /// Convert an `AudioTimeStamp` host time, which is mach_absolute_time
-  /// ticks, into the wire's continuous-time nanosecond domain. Both counters
-  /// share one rate and their offset changes only when the machine sleeps,
-  /// so measuring it at use keeps a converted timestamp exact across sleep
-  /// without a stored epoch.
-  public static func hardwareNanos(hostTime ticks: UInt64) -> UInt64 {
-    let offset = mach_continuous_time() &- mach_absolute_time()
-    let continuous = ticks &+ offset
-    return timebase.denominator.dividingFullWidth(
-      continuous.multipliedFullWidth(by: timebase.numerator)).quotient
-  }
-  /// The wire timestamp paired with a position that counts a just-completed
-  /// batch: the hardware timestamp names the first frame of the batch at the
-  /// converter, so the position after the batch pairs with the batch end.
-  /// Falls back to the reception clock when the hardware timestamp is
-  /// invalid, matching the previous snapshot behavior for that case.
-  public static func batchEndNanos(hostTime ticks: UInt64, valid: Bool, frames: UInt32,
-    sampleRate: UInt32) -> UInt64 {
-    guard valid, sampleRate > 0 else { return nowNs() }
-    return hardwareNanos(hostTime: ticks)
-      &+ UInt64(frames) &* 1_000_000_000 / UInt64(sampleRate)
   }
   public static func send(_ channel: any HostedDeviceChannel, kind: UInt16, sequence: UInt64 = 0,
     timestampNs: UInt64? = nil, payloadSize: Int, fill: (UnsafeMutableRawBufferPointer) -> Void) {

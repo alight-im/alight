@@ -106,17 +106,14 @@ public actor Replica {
   /// Two stores open on one directory corrupt it, so an app that may open an
   /// account's replica again before the previous one is gone opens it here
   /// and closes it when done. A replica already open in another process makes
-  /// this call throw instead of waiting. Cancelling the task while it waits
-  /// abandons that wait rather than taking a turn the caller is no longer
-  /// there to use.
+  /// this call throw instead of waiting.
   ///
-  /// - Throws: `CancellationError` when cancelled while waiting; an opening
-  ///   error when another process has the directory open or its storage cannot
-  ///   be opened.
+  /// - Throws: When another process has the directory open or its storage
+  ///   cannot be opened.
   public static func open(
     directory: URL, functions: Functions, retention: ReplicaRetention = .exact
   ) async throws -> Replica {
-    try await DirectoryClaims.shared.claim(directory)
+    await DirectoryClaims.shared.claim(directory)
     do {
       return try Replica(claimed: directory, functions: functions, retention: retention)
     } catch {
@@ -390,41 +387,6 @@ public actor Replica {
     return version
   }
 
-  /// Removes every cached server row once, preserving the client identity,
-  /// the mutation queue, and the reset markers themselves.
-  ///
-  /// This is for a replica whose whole non-sync keyspace is a cache of the
-  /// server when a key-encoding migration has made the cached keys meaningless.
-  /// The sync prefix is text-only, so the raw sync records survive such a
-  /// migration; opening then restores the pending mutations' numeric-key
-  /// invariant. Held ranges are forgotten with the rows; subscriptions bring
-  /// the rows back from the server. The marker named `name` makes later calls
-  /// no-ops. Never call this for a replica that also owns device-local tables.
-  ///
-  /// Call it before subscribing or connecting. Calling it later clears the
-  /// local query state without producing change events for the removed rows.
-  public func resetServerCacheOnce(named name: String) async throws {
-    await beginTurn()
-    defer { endTurn() }
-    let markerKey = try KeyEncoder.encodeTuple([.text("s"), .text("cache-reset"), .text(name)])
-    guard try await database.readKey(markerKey) == nil else { return }
-    let syncPrefix = try KeyEncoder.encodeTuple([.text("s")])
-    let heldKey = try Self.syncKey(.text("held"))
-    var retained: [KeyValue] = []
-    for pair in try await database.allPairs() where pair.key.starts(with: syncPrefix) && pair.key != heldKey {
-      retained.append(pair)
-    }
-    retained.append(KeyValue(key: markerKey, value: Array(try ValueCodec.encode(.text(name)))))
-    try await database.replaceAll(with: retained)
-    held = []
-    stale = []
-    ready.removeAll(keepingCapacity: true)
-    lastResults.removeAll(keepingCapacity: true)
-    queryRanges.removeAll(keepingCapacity: true)
-    queryFailures.removeAll(keepingCapacity: true)
-    pendingKeys.removeAll(keepingCapacity: true)
-  }
-
   /// Keeps the device's `c` catalog local while translating synced catalogs to
   /// the reserved `sync-remote-catalog` keyspace for recorded functions.
   ///
@@ -444,7 +406,7 @@ public actor Replica {
     await beginTurn()
     defer { endTurn() }
     try await ensureLoaded()
-    return database.tables()
+    return await database.tables()
   }
 
   /// Reconciles a subscribed `List(Document)` into a local named table.
@@ -464,7 +426,7 @@ public actor Replica {
     guard let source = lastResults[query], case .list(let sourceRows) = source else {
       throw KwiftDBError.table("subscribed query is not a ready List(Document)")
     }
-    let localCatalog = database.tables()
+    let localCatalog = await database.tables()
     guard let currentTable = try await localCatalog.table(named: tableName) else {
       throw KwiftDBError.table("local mirror table does not exist: \(tableName)")
     }
@@ -548,7 +510,6 @@ public actor Replica {
     if let value = try await readValue(Self.syncKey(.text("held"))) { held = try Self.decodeRanges(value) }
     stale = held
     let prefix = try KeyEncoder.encodeTuple([.text("s"), .text("pending")])
-    var scanned: [(number: DatabaseUInt, mutation: PendingMutation)] = []
     for pair in try await database.scanKeys(from: prefix, to: DocumentCollection.upperBound(after: prefix)) {
       let tuple = try KeyDecoder.decodeTuple(pair.key)
       guard tuple.count == 3, case .number(let number) = tuple[2],
@@ -556,157 +517,9 @@ public actor Replica {
             case .text(let name)? = document["name"], let arguments = document["arguments"] else {
         throw KwiftDBError.corruptStorage("malformed pending sync mutation")
       }
-      scanned.append((try Self.unsigned(number), PendingMutation(name: name, arguments: arguments)))
-    }
-    if !scanned.isEmpty {
-      // Pending mutations are the contiguous suffix ending at nextMutation - 1.
-      // A replica whose numeric keys were written with another exponent shift
-      // decodes those suffixes at the wrong numbers; its raw key order is still
-      // the mutation order, so restore the invariant rather than refusing the
-      // server forever. Correctly encoded replicas already satisfy it.
-      var first = nextMutation
-      for _ in scanned {
-        guard !first.isZero else { throw KwiftDBError.corruptStorage("pending mutations precede the first mutation number") }
-        first = first.decremented()
-      }
-      guard !first.isZero else { throw KwiftDBError.corruptStorage("pending mutations precede the first mutation number") }
-      var normalized: [DatabaseUInt: PendingMutation] = [:]
-      var needsRewrite = false
-      for (index, item) in scanned.enumerated() {
-        let expected = first.adding(UInt64(index))
-        if item.number != expected { needsRewrite = true }
-        normalized[expected] = item.mutation
-      }
-      if needsRewrite {
-        var batch = WriteBatch()
-        for item in scanned { batch.delete(try Self.pendingKey(try Number(item.number.description))) }
-        for (number, mutation) in normalized.sorted(by: { $0.key < $1.key }) {
-          batch.put(Array(try ValueCodec.encode(.document(try Document([
-            DocumentField("name", .text(mutation.name)), DocumentField("arguments", mutation.arguments),
-          ])))), for: try Self.pendingKey(try Number(number.description)))
-        }
-        try await database.writeBatch(batch)
-      }
-      pending = normalized
+      pending[try Self.unsigned(number)] = PendingMutation(name: name, arguments: arguments)
     }
     loaded = true
-  }
-
-  /// Reconciles one server hold with the replica's stored rows. When the
-  /// hold's pairs and the storage scan have the same key order, the merge
-  /// streams both sides and retains only the differences it must write; the
-  /// whole stored range is never materialized beside the pairs the wire already
-  /// carries. An unordered or catalog-spanning hold uses the order-independent
-  /// form, preserving the protocol's behavior for peers that do not order pairs.
-  private func reconcileHold(
-    range: KeyRange,
-    storageRange: KeyRange,
-    pairs: [KeyValue]
-  ) async throws -> (operations: [WriteOperation], changed: [KeyRange], storedCount: Int) {
-    if !tableCatalogIsolation || CatalogKeySpace.translationPreservesOrder(in: range),
-       let ordered = try await reconcileOrderedHold(storageRange: storageRange, pairs: pairs) {
-      return ordered
-    }
-    return try await reconcileUnorderedHold(storageRange: storageRange, pairs: pairs)
-  }
-
-  /// The streaming hold merge. Its answer is nil when the supplied pairs are
-  /// not ordered, in which case its caller discards the partial difference and
-  /// reconciles order-independently.
-  private func reconcileOrderedHold(
-    storageRange: KeyRange,
-    pairs: [KeyValue]
-  ) async throws -> (operations: [WriteOperation], changed: [KeyRange], storedCount: Int)? {
-    let isolateCatalog = tableCatalogIsolation
-    var pairIndex = 0
-    var pairKey: [UInt8]?
-    if let first = pairs.first {
-      pairKey = isolateCatalog ? CatalogKeySpace.remoteKey(first.key) : first.key
-    }
-    var storedCount = 0
-    var ordered = true
-    var holdBatch = WriteBatch()
-    var holdChanged: [KeyRange] = []
-    try await database.scan(from: storageRange.start, to: storageRange.end) { item in
-      storedCount += 1
-      var matched = false
-      while pairIndex < pairs.count, let currentPairKey = pairKey {
-        let order = KeyOrder.compare(currentPairKey, item.key)
-        if order > 0 { break }
-        let pair = pairs[pairIndex]
-        if order == 0 {
-          matched = true
-          if pair.value != item.value {
-            holdBatch.put(pair.value, for: currentPairKey)
-            holdChanged.append(KeyRange(start: currentPairKey, end: currentPairKey + [0]))
-          }
-        } else {
-          holdBatch.put(pair.value, for: currentPairKey)
-          holdChanged.append(KeyRange(start: currentPairKey, end: currentPairKey + [0]))
-        }
-        pairIndex += 1
-        if pairIndex < pairs.count {
-          let nextKey = isolateCatalog ? CatalogKeySpace.remoteKey(pairs[pairIndex].key) : pairs[pairIndex].key
-          if KeyOrder.precedes(nextKey, currentPairKey) {
-            ordered = false
-            return false
-          }
-          pairKey = nextKey
-        } else {
-          pairKey = nil
-        }
-      }
-      if !matched {
-        holdBatch.delete(item.key)
-        holdChanged.append(KeyRange(start: item.key, end: item.key + [0]))
-      }
-      return true
-    }
-    while ordered, pairIndex < pairs.count, let currentPairKey = pairKey {
-      let pair = pairs[pairIndex]
-      holdBatch.put(pair.value, for: currentPairKey)
-      holdChanged.append(KeyRange(start: currentPairKey, end: currentPairKey + [0]))
-      pairIndex += 1
-      if pairIndex < pairs.count {
-        let nextKey = isolateCatalog ? CatalogKeySpace.remoteKey(pairs[pairIndex].key) : pairs[pairIndex].key
-        if KeyOrder.precedes(nextKey, currentPairKey) {
-          ordered = false
-        }
-        pairKey = nextKey
-      } else {
-        pairKey = nil
-      }
-    }
-    guard ordered else { return nil }
-    return (holdBatch.operations, holdChanged, storedCount)
-  }
-
-  /// The order-independent hold reconciliation used where key translation
-  /// can reorder a mixed catalog range or a peer did not send ordered pairs.
-  private func reconcileUnorderedHold(
-    storageRange: KeyRange,
-    pairs: [KeyValue]
-  ) async throws -> (operations: [WriteOperation], changed: [KeyRange], storedCount: Int) {
-    let isolateCatalog = tableCatalogIsolation
-    var storedCount = 0
-    var stored: [[UInt8]: [UInt8]] = [:]
-    try await database.scanEach(from: storageRange.start, to: storageRange.end) { item in
-      storedCount += 1
-      stored[item.key] = item.value
-    }
-    var holdBatch = WriteBatch()
-    var holdChanged: [KeyRange] = []
-    for pair in pairs {
-      let storageKey = isolateCatalog ? CatalogKeySpace.remoteKey(pair.key) : pair.key
-      if stored.removeValue(forKey: storageKey) == pair.value { continue }
-      holdBatch.put(pair.value, for: storageKey)
-      holdChanged.append(KeyRange(start: storageKey, end: storageKey + [0]))
-    }
-    for key in stored.keys {
-      holdBatch.delete(key)
-      holdChanged.append(KeyRange(start: key, end: key + [0]))
-    }
-    return (holdBatch.operations, holdChanged, storedCount)
   }
 
   private func applyTransition(
@@ -739,23 +552,27 @@ public actor Replica {
         // a reconnect re-runs no query whose rows did not move.
         let storageRange = tableCatalogIsolation ? CatalogKeySpace.remoteRange(range) : range
         let scanning = ContinuousClock.now
-        let reconciliation = try await reconcileHold(range: range, storageRange: storageRange, pairs: pairs)
-        for operation in reconciliation.operations {
-          switch operation {
-          case .put(let key, let value): batch.put(value, for: key)
-          case .delete(let key): batch.delete(key)
-          }
+        var stored: [[UInt8]: [UInt8]] = [:]
+        for item in try await database.scanKeys(from: storageRange.start, to: storageRange.end) {
+          stored[item.key] = item.value
         }
-        changed.append(contentsOf: reconciliation.changed)
-        note("hold-scan(stored=\(reconciliation.storedCount),sent=\(pairs.count))", since: scanning)
+        note("hold-scan(stored=\(stored.count),sent=\(pairs.count))", since: scanning)
+        for pair in pairs {
+          let storageKey = tableCatalogIsolation ? CatalogKeySpace.remoteKey(pair.key) : pair.key
+          if stored.removeValue(forKey: storageKey) == pair.value { continue }
+          batch.put(pair.value, for: storageKey)
+          changed.append(KeyRange(start: storageKey, end: storageKey + [0]))
+        }
+        for key in stored.keys {
+          batch.delete(key)
+          changed.append(KeyRange(start: key, end: key + [0]))
+        }
         holds.append(storageRange)
       case .release(let range):
         let storageRange = tableCatalogIsolation ? CatalogKeySpace.remoteRange(range) : range
         switch retention {
         case .exact:
-          try await database.scanEach(from: storageRange.start, to: storageRange.end) { item in
-            batch.delete(item.key)
-          }
+          for item in try await database.scanKeys(from: storageRange.start, to: storageRange.end) { batch.delete(item.key) }
         case .keepReleased:
           staleAdded.append(storageRange)
         }
@@ -774,9 +591,7 @@ public actor Replica {
       switch retention {
       case .exact:
         for range in Self.subtract(nextStale, nextHeld) {
-          try await database.scanEach(from: range.start, to: range.end) { item in
-            batch.delete(item.key)
-          }
+          for item in try await database.scanKeys(from: range.start, to: range.end) { batch.delete(item.key) }
         }
         nextStale = []
       case .keepReleased:
@@ -841,13 +656,7 @@ public actor Replica {
           guard let function = registry.mutation(named: mutation.name), function.speculative else { continue }
           let mark = try await run.mark()
           do { _ = try await function.run(run, caller, mutation.arguments) }
-          catch {
-            // Its writes do not show until the server answers; say why, or
-            // the wait has no explanation.
-            Self.logger.debug(
-              "speculative mutation failed locally", metadata: ["mutation": "\(mutation.name)", "error": "\(error)"])
-            try await run.rollback(to: mark)
-          }
+          catch { try await run.rollback(to: mark) }
         }
         let pendingWrites = KeyRanges.normalized(await run.heldOperations().map { KeyRange(start: $0.key, end: $0.key + [0]) })
         try await run.restrictWrites()
@@ -856,7 +665,6 @@ public actor Replica {
         var ranges: [Number: [KeyRange]] = [:]
         var reran: [String] = []
         var failures: [Number: String] = [:]
-        var unsynced: [Number: String] = [:]
         for (query, subscription) in subscriptionSnapshot {
           if let dirty, let known = knownRanges[query], let previous = old[query], !KeyRanges.overlap(known, dirty) {
             values[query] = previous
@@ -867,16 +675,11 @@ public actor Replica {
           reran.append(subscription.name)
           let start = await run.readCount()
           do { values[query] = try await function.run(run, caller, subscription.arguments) }
-          catch FunctionFailure.missingTable(let table) {
-            // The replica has not learned this table yet; the server's
-            // answer brings it.
-            unsynced[query] = "\(subscription.name): \(table) not synced yet"
-          } catch { failures[query] = "\(subscription.name): \(error)" }
+          catch { failures[query] = "\(subscription.name): \(error)" }
           ranges[query] = KeyRanges.normalized(await run.ranges(since: start))
         }
         return RefreshedView(
-          values: values, ranges: ranges, pendingWrites: pendingWrites, reran: reran, failures: failures,
-          unsynced: unsynced)
+          values: values, ranges: ranges, pendingWrites: pendingWrites, reran: reran, failures: failures)
       }
       guard case .success(let view) = result.outcome else { return }
       breakdown.append("queries=\(subscriptionSnapshot.count) reran=\(view.reran.joined(separator: ","))")
@@ -889,10 +692,7 @@ public actor Replica {
       for (query, failure) in view.failures where queryFailures[query] != failure {
         Self.logger.warning("local query failed", metadata: ["failure": "\(failure)"])
       }
-      for (query, waiting) in view.unsynced where queryFailures[query] != waiting {
-        Self.logger.debug("local query waits on the server", metadata: ["reason": "\(waiting)"])
-      }
-      queryFailures = view.failures.merging(view.unsynced) { failure, _ in failure }
+      queryFailures = view.failures
       for (query, value) in view.values where old[query] != value {
         events.append(.changed(query: query, value: value))
       }

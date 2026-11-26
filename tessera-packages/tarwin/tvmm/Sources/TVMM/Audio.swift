@@ -25,8 +25,7 @@ public struct PcmStream {
     if cmd.count < 8 || vword(cmd, 4, 4) != id { return 0x8001 }
     let op = vword(cmd, 0, 4)
     if op == 257 {
-      if cmd.count != 24
-        || !(state == .idle || state == .configured || state == .prepared)
+      if cmd.count != 24 || !(state == .idle || state == .configured || state == .stopped)
         || pending != 0
       {
         return 0x8001
@@ -34,9 +33,7 @@ public struct PcmStream {
       let bytes = vword(cmd, 8, 4)
       let step = vword(cmd, 12, 4)
       let channels = UInt64(cmd[20])
-      if channels < 1 || channels > 2 || cmd[21] != 5 || cmd[22] != 7 || cmd[23] != 0
-        || vword(cmd, 16, 4) != 0
-      {
+      if channels < 1 || channels > 2 || cmd[21] != 5 || cmd[22] != 7 || vword(cmd, 16, 4) != 0 {
         return 0x8002
       }
       if step == 0 || bytes < step || bytes > maxBuffer || bytes % step != 0
@@ -55,7 +52,7 @@ public struct PcmStream {
     let next: AudioState
     switch op {
     case 258:
-      if state != .configured && state != .prepared { return 0x8001 }
+      if state != .configured && state != .stopped && state != .prepared { return 0x8001 }
       next = AudioState.prepared
     case 259:
       if (state != .prepared && state != .stopped) || pending != 0 { return 0x8001 }
@@ -73,16 +70,12 @@ public struct PcmStream {
     state = next
     return 0x8000
   }
-  /// Pure admission check for one I/O message. The PCI frontend uses this
-  /// before touching the host service so definite backpressure or an I/O error
-  /// leaves both the stream accounting and the descriptor head uncommitted.
-  public func accepts(_ bytes: UInt64, _ rx: Bool, _ grantLive: Bool) -> Bool {
-    grantLive && rx == input && (state == .prepared || state == .started) && frame != 0
-      && bytes != 0 && bytes % frame == 0 && pending <= buffer && bytes <= buffer - pending
-  }
-
   public mutating func submit(_ bytes: UInt64, _ rx: Bool, _ grantLive: Bool) -> Bool {
-    guard accepts(bytes, rx, grantLive) else { return false }
+    if !grantLive || rx != input || (state != .prepared && state != .started) || frame == 0
+      || bytes == 0 || bytes % frame != 0 || bytes > buffer - pending
+    {
+      return false
+    }
     pending += bytes
     return true
   }

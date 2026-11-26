@@ -37,15 +37,14 @@ import Testing
   #expect(
     bridge.issue(HostGrant(token: 3, app: 11, epoch: 9, service: .input, handle: 300)) == true)
   var input: [UInt8] = []
-  let keyUpdate = try #require(AndroidInputMapping.key(30, pressed: true))
   let routed = host.input(
-    bridge: bridge, surface: 1107, grant: 3, update: keyUpdate,
+    bridge: bridge, surface: 1107, grant: 3, payload: [4, 5],
     send: {
       input = $0
       return true
     })
   #expect(routed)
-  #expect(guest.input(input, deliver: { $0 == 7 && $1 == keyUpdate }) == true)
+  #expect(guest.input(input, deliver: { $0 == 7 && $1 == [4, 5] }) == true)
   #expect(guest.input(input, deliver: { _, _ in true }) == false)
   #expect(request(.close))
   #expect(closed == [1107] && bridge.windows.count == 1 && bridge.windows[0].app == 12)

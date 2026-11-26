@@ -1,10 +1,8 @@
 import Foundation
 import XCTest
 import TarwinArchHosted
-import TarwinObjectCalls
 import TarwinSched
 import TarwinSyscall
-import TarwinTaskProtocol
 import TarwinTime
 @testable import TarwindKernel
 
@@ -33,7 +31,7 @@ final class KernelTests: XCTestCase {
   func testBootStagesPageAndShutdown() throws {
     let host = RecordingHost()
     let kernel = try boot(host)
-    XCTAssertEqual(host.stages, ["time", "objects", "memory", "syscalls", "storage", "network", "scheduler", "ready"])
+    XCTAssertEqual(host.stages, ["time", "objects", "syscalls", "storage", "network", "scheduler", "ready"])
     XCTAssertEqual(host.readyCount, 1)
     let id = kernel.createKernelProcess(name: "test")
     XCTAssertTrue(kernel.containsProcess(id))
@@ -54,66 +52,14 @@ final class KernelTests: XCTestCase {
     for qos in [SchedClass.idle, SchedClass.background] {
       guard case .background = hostedSchedulingPolicy(key(qos)) else { return XCTFail() }
     }
-    guard case .utility = hostedSchedulingPolicy(key(SchedClass.utility)) else { return XCTFail() }
-    guard case .default = hostedSchedulingPolicy(key(SchedClass.normal)) else { return XCTFail() }
-    guard case .userInitiated = hostedSchedulingPolicy(key(SchedClass.initiated)) else { return XCTFail() }
-    for qos in [SchedClass.interactive, SchedClass.deadline] {
+    for qos in [SchedClass.utility, SchedClass.normal] {
+      guard case .default = hostedSchedulingPolicy(key(qos)) else { return XCTFail() }
+    }
+    for qos in [SchedClass.initiated, SchedClass.interactive, SchedClass.deadline] {
       guard case .interactive = hostedSchedulingPolicy(key(qos)) else { return XCTFail() }
     }
     guard case .realtime(let period, let budget) = hostedSchedulingPolicy(key(SchedClass.deadline, budget: 10), periodNanos: 100) else { return XCTFail() }
     XCTAssertEqual(period, 100); XCTAssertEqual(budget, 10)
-  }
-  func testSpawnPolicyMapsWireQoS() {
-    guard case .background = hostedThreadSchedulingPolicy(0, threadID: 1) else { return XCTFail() }
-    guard case .utility = hostedThreadSchedulingPolicy(1, threadID: 1) else { return XCTFail() }
-    guard case .default = hostedThreadSchedulingPolicy(2, threadID: 1) else { return XCTFail() }
-    guard case .userInitiated = hostedThreadSchedulingPolicy(3, threadID: 1) else { return XCTFail() }
-    guard case .interactive = hostedThreadSchedulingPolicy(4, threadID: 1) else { return XCTFail() }
-    guard case .interactive = hostedThreadSchedulingPolicy(5, threadID: 1) else { return XCTFail() }
-  }
-  func testLiveSchedulingPreflightsAndCommitsOnlyAfterHostAcceptance() {
-    var heart = SchedulerHeart(now: 0, identity: 1, machine: HostedSchedulerMachine())
-    XCTAssertTrue(heart.create(id: 1, qos: SchedClass.normal))
-    XCTAssertNotNil(heart.wake(1, now: 0))
-    let tooLarge = ThreadOperation.setRealtime(period: 1_000, computation: 950, constraint: 1_000)
-    var calls = 0
-    XCTAssertEqual(applyHostedThreadScheduling(
-      &heart, threadID: 1, now: 0, operation: tooLarge
-    ) { _ in calls += 1; return .ok }, .denied)
-    XCTAssertEqual(calls, 0)
-    XCTAssertEqual(heart.cpu.deadlineUsedPpb, 0)
-
-    let realtime = ThreadOperation.setRealtime(period: 1_000, computation: 200, constraint: 500)
-    XCTAssertEqual(applyHostedThreadScheduling(
-      &heart, threadID: 1, now: 0, operation: realtime
-    ) { command in
-      guard case .setThreadPolicy(id: 1, policy: 1, periodNanos: 1_000,
-        computationNanos: 200, constraintNanos: 500) = command else {
-        XCTFail("realtime parameters were not forwarded")
-        return .denied
-      }
-      return .unsupported
-    }, .unsupported)
-    XCTAssertEqual(heart.cpu.deadlineUsedPpb, 0)
-    XCTAssertEqual(applyHostedThreadScheduling(
-      &heart, threadID: 1, now: 0, operation: realtime
-    ) { _ in .ok }, .ok)
-    XCTAssertEqual(heart.cpu.deadlineUsedPpb, 200_000_000)
-    XCTAssertEqual(applyHostedThreadScheduling(
-      &heart, threadID: 1, now: 0, operation: .setQos(1)
-    ) { _ in .denied }, .denied)
-    XCTAssertEqual(heart.cpu.deadlineUsedPpb, 200_000_000)
-    XCTAssertEqual(applyHostedThreadScheduling(
-      &heart, threadID: 1, now: 0, operation: .setQos(1)
-    ) { command in
-      guard case .setThreadPolicy(id: 1, policy: 5, periodNanos: 0,
-        computationNanos: 0, constraintNanos: 0) = command else {
-        XCTFail("utility policy was not forwarded")
-        return .denied
-      }
-      return .ok
-    }, .ok)
-    XCTAssertEqual(heart.cpu.deadlineUsedPpb, 0)
   }
   func testEmptyRegistryUnknownCallAndInvalidMemory() throws {
     let kernel = try boot(RecordingHost())
@@ -129,7 +75,7 @@ final class KernelTests: XCTestCase {
     XCTAssertEqual(invalid.code, 1)
     XCTAssertNil(kernel.allocateKernelBuffer(process: id, count: 0))
   }
-  func testHostThreadClassChangesRejectUnenforcedDeadline() throws {
+  func testHostThreadClassChangesApplyAndRejectInvalidRealtimeBudget() throws {
     final class Latch: @unchecked Sendable {
       let condition = NSCondition()
       var stopped = false
@@ -148,13 +94,8 @@ final class KernelTests: XCTestCase {
         classVirtualTime: 0, absoluteDeadline: 0, remainingBudget: 0, threadId: 1)
       XCTAssertNoThrow(try applyHostedSchedulingChange(key, to: thread))
     }
-    let exhausted = DispatchKey(qos: SchedClass.deadline, readySince: 0, virtualStart: 0,
-      virtualDeadline: 0, classVirtualTime: 0, absoluteDeadline: 100, remainingBudget: 0, threadId: 1)
-    XCTAssertNoThrow(try applyHostedSchedulingChange(exhausted, to: thread))
-    let deadline = DispatchKey(qos: SchedClass.deadline, readySince: 0, virtualStart: 0,
+    let invalid = DispatchKey(qos: SchedClass.deadline, readySince: 0, virtualStart: 0,
       virtualDeadline: 0, classVirtualTime: 0, absoluteDeadline: 100, remainingBudget: 100, threadId: 1)
-    XCTAssertThrowsError(try applyHostedSchedulingChange(deadline, to: thread, periodNanos: 1_000)) {
-      XCTAssertEqual($0 as? HostedSchedulingChangeError, .deadlineUnsupported)
-    }
+    XCTAssertThrowsError(try applyHostedSchedulingChange(invalid, to: thread, periodNanos: 10))
   }
 }

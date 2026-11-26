@@ -11,14 +11,6 @@ import Testing
       #expect(deadlineTicks(ns, frequency: hz) == expected)
     }
   }
-  let highRates: [UInt64] = [1_000_000_000_000, .max - 999_999_999]
-  let highTimes: [UInt64] = [1, 999_999_999, 1_000_000_001, .max]
-  for hz in highRates {
-    for ns in highTimes {
-      let exact = (UInt128(hz) * UInt128(ns) + 999_999_999) / 1_000_000_000
-      #expect(deadlineTicks(ns, frequency: hz) == UInt64(exactly: exact))
-    }
-  }
 }
 
 @Test func absoluteCompareSurvivesCounterRebase() throws {

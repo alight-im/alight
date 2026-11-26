@@ -6,7 +6,6 @@ import KCore
 import TarwinBlock
 import TarwinBlockWire
 import TarwinDevice
-import TarwinFirmware
 import TarwinIPC
 import TarwinIoCompletion
 import VirtioBlockService
@@ -15,57 +14,6 @@ import VirtioGuest
 struct Failure: Error, CustomStringConvertible {
   let description: String
   init(_ text: String) { description = text }
-}
-
-private func waitSpawnedChild(_ pid: pid_t) -> Int32 {
-  var status = Int32()
-  while waitpid(pid, &status, 0) == -1 && errno == EINTR {}
-  return status
-}
-
-/// Spawn a child with exactly the descriptors QEMU was handed by the test.
-/// Foundation.Process closes all non-standard descriptors on Darwin, which
-/// makes it unable to launch the tap-fd Ethernet backend. The private
-/// frame-passing descriptors are explicitly retained under CLOEXEC_DEFAULT;
-/// the test's pipe ends and every unrelated host descriptor are not.
-private func spawnQemuChild(
-  executable: String, arguments: [String], inheritedFds: [Int32],
-  inputFd: Int32?, outputFd: Int32?
-) throws -> pid_t {
-  var actions: posix_spawn_file_actions_t?
-  var attributes: posix_spawnattr_t?
-  guard posix_spawn_file_actions_init(&actions) == 0, posix_spawnattr_init(&attributes) == 0
-  else { throw Failure("Could not prepare QEMU spawn state") }
-  defer {
-    posix_spawn_file_actions_destroy(&actions)
-    posix_spawnattr_destroy(&attributes)
-  }
-  guard posix_spawnattr_setflags(&attributes, Int16(POSIX_SPAWN_CLOEXEC_DEFAULT)) == 0
-  else { throw Failure("Could not isolate QEMU descriptors") }
-  func action(_ result: Int32, _ text: String) throws {
-    guard result == 0 else { throw Failure("Could not prepare QEMU \(text): \(result)") }
-  }
-  for fd in inheritedFds {
-    try action(posix_spawn_file_actions_addinherit_np(&actions, fd), "inherited descriptor")
-  }
-  try action(
-    posix_spawn_file_actions_addopen(&actions, 0, "/dev/null", O_RDONLY, 0), "null input")
-  try action(
-    posix_spawn_file_actions_addopen(&actions, 1, "/dev/null", O_WRONLY, 0), "null output")
-  if let inputFd { try action(posix_spawn_file_actions_adddup2(&actions, inputFd, 0), "input pipe") }
-  if let outputFd { try action(posix_spawn_file_actions_adddup2(&actions, outputFd, 1), "output pipe") }
-  let words = [executable] + arguments
-  let environment = ProcessInfo.processInfo.environment.map { "\($0.key)=\($0.value)" }
-  var argv = words.map { strdup($0) } + [nil]
-  var env = environment.map { strdup($0) } + [nil]
-  defer {
-    for word in argv where word != nil { free(word) }
-    for word in env where word != nil { free(word) }
-  }
-  var pid = pid_t()
-  let result = posix_spawn(&pid, executable, &actions, &attributes, &argv, &env)
-  guard result == 0 else { throw Failure("Could not spawn QEMU: \(result)") }
-  return pid
 }
 
 private struct DeviceTreeBlob: ByteSource {
@@ -77,16 +25,11 @@ private struct DeviceTreeBlob: ByteSource {
 enum TestDisk { case virtio, nvme, ufs, usb }
 final class QTest {
   private let process = Process(), input = Pipe(), output = Pipe()
-  private var spawnedPid: pid_t?
   private var buffered = Data()
   private(set) var pciInterrupts: Set<UInt32> = []
   private(set) var pciNodes: [RegistryNode] = []
   private(set) var mmio: [DeviceRange] = []
   private(set) var error: Error?
-  /// A host-side device backend pump. QTest itself is synchronous, while a
-  /// software network backend still has to move frames whenever the test is
-  /// waiting on the model; every QTest round trip gives it another slice.
-  var ioPump: (() -> Void)?
 
   init(coldVirt binary: String, disk: URL, fwDma: Bool, platformRng: Bool,
        highMMIO: Bool = false, trace: URL? = nil) throws {
@@ -113,13 +56,8 @@ final class QTest {
   init(
     binary: String, machine: Machine, disk: URL, translated: Bool, neighbors: Bool,
     extraDevices: [String] = [], tcpFixture: Bool = false, listenerSocket: String? = nil,
-    storage: TestDisk = .virtio, unmap: Bool = false, qcow2: Bool = false,
-    blockQueueCount: UInt16 = 1, networkTapFdSets: [[Int32]]? = nil
+    storage: TestDisk = .virtio, unmap: Bool = false, qcow2: Bool = false
   ) throws {
-    if let networkTapFdSets {
-      guard networkTapFdSets.count == 2, networkTapFdSets.allSatisfy({ $0.count == 1 })
-      else { throw Failure("Software network backend needs one fd for each NIC") }
-    }
     process.executableURL = URL(fileURLWithPath: binary)
     process.arguments = [
       "-machine", machine == .x64 ? "q35" : "virt", "-accel", "qtest", "-m", "64M",
@@ -138,12 +76,10 @@ final class QTest {
         "ufs,id=ufs0,mcq=off", "-device", "ufs-lu,bus=ufs0,lun=2,drive=scratch",
       ]
     case .virtio:
-      var device =
+      process.arguments!.append(
         machine == .x64
-        ? "virtio-blk-pci,disable-legacy=on,addr=04.0,drive=scratch,iommu_platform=on"
-        : "virtio-blk-device,drive=scratch,iommu_platform=on"
-      if blockQueueCount > 1 { device += ",num-queues=\(blockQueueCount)" }
-      process.arguments!.append(device)
+          ? "virtio-blk-pci,disable-legacy=on,addr=04.0,drive=scratch,iommu_platform=on"
+          : "virtio-blk-device,drive=scratch,iommu_platform=on")
     }
     process.arguments! += extraDevices
     if translated {
@@ -154,19 +90,13 @@ final class QTest {
     for i in 0..<(neighbors ? 1 : 2) {
       let device =
         machine == .x64 ? "virtio-net-pci,disable-legacy=on,addr=0\(5+i).0" : "virtio-net-device"
-      let backend: String
-      if let networkTapFdSets {
-        backend = "tap,id=nic\(i),fds=\(networkTapFdSets[i][0])"
-      } else {
-        backend =
-          neighbors
+      process.arguments! += [
+        "-netdev",
+        neighbors
           ? "user,id=nic0,restrict=on,net=10.0.2.0/24,host=10.0.2.2,ipv6-net=fd00:23::/64,ipv6-host=fd00:23::2"
             + (tcpFixture ? ",guestfwd=tcp:10.0.2.100:4242-chardev:tcpfixture" : "")
             + (listenerSocket.map { ",hostfwd=unix:\($0)-10.0.2.15:4242" } ?? "")
-          : "hubport,id=nic\(i),hubid=1"
-      }
-      process.arguments! += [
-        "-netdev", backend,
+          : "hubport,id=nic\(i),hubid=1",
         "-device", device + ",netdev=nic\(i),iommu_platform=on,host_mtu=1500,mac=52:54:00:00:00:0\(i+1)",
       ]
     }
@@ -182,35 +112,18 @@ final class QTest {
       var args = process.arguments!
       args[1] += ",dumpdtb=" + tree.path
       dump.arguments = args
-      let status: Int32
-      if let networkTapFdSets {
-        let pid = try spawnQemuChild(
-          executable: process.executableURL!.path, arguments: args,
-          inheritedFds: networkTapFdSets.flatMap { $0 }, inputFd: nil, outputFd: nil)
-        status = waitSpawnedChild(pid)
-      } else {
-        dump.standardInput = FileHandle.nullDevice
-        dump.standardOutput = FileHandle.nullDevice
-        try dump.run()
-        dump.waitUntilExit()
-        status = Int32(dump.terminationStatus)
-      }
-      guard status == 0,
+      dump.standardInput = FileHandle.nullDevice
+      dump.standardOutput = FileHandle.nullDevice
+      try dump.run()
+      dump.waitUntilExit()
+      guard dump.terminationStatus == 0,
         let devices = firmwareVirtioMmio(DeviceTreeBlob(bytes: Array(try Data(contentsOf: tree))))
       else { throw Failure("Invalid firmware device tree") }
       mmio = devices.map(\.registers).sorted { $0.base < $1.base }
     }
     process.standardInput = input
     process.standardOutput = output
-    if let networkTapFdSets {
-      spawnedPid = try spawnQemuChild(
-        executable: binary, arguments: process.arguments!,
-        inheritedFds: networkTapFdSets.flatMap { $0 },
-        inputFd: input.fileHandleForReading.fileDescriptor,
-        outputFd: output.fileHandleForWriting.fileDescriptor)
-    } else {
-      try process.run()
-    }
+    try process.run()
     if machine == .x64 {
       do { pciNodes = try enumerateQ35(self) } catch {
         close()
@@ -226,12 +139,6 @@ final class QTest {
     return bdf
   }
   func close() {
-    if let pid = spawnedPid {
-      kill(pid, SIGTERM)
-      _ = waitSpawnedChild(pid)
-      spawnedPid = nil
-      return
-    }
     if process.isRunning { process.terminate() }
     process.waitUntilExit()
   }
@@ -256,7 +163,6 @@ final class QTest {
         }
         throw Failure("QTest rejected \(command): \(line)")
       }
-      ioPump?()
       var descriptor = pollfd(
         fd: output.fileHandleForReading.fileDescriptor, events: Int16(POLLIN), revents: 0)
       guard poll(&descriptor, 1, 5000) > 0 else { throw Failure("QTest timed out: \(command)") }
@@ -306,14 +212,12 @@ struct DeviceTransport {
   let features: UInt64
   let configBytes: UInt64, generation: () -> UInt32
   let config: (Int) -> UInt8
-  /// Writes one device configuration byte.
-  let writeConfig: (Int, UInt8) -> Void
   let notify: (Int) -> Void
   let acknowledge: () -> Void
 }
 func transport(
   _ q: QTest, _ machine: Machine, type: UInt16, instance: Int = 0,
-  supported: UInt64, queues: [QueueMemory]
+  supported: UInt32, queues: [QueueMemory]
 ) throws -> DeviceTransport {
   if machine == .x64 {
     return try pciTransport(q, type: type, instance: instance, supported: supported, queues: queues)
@@ -329,9 +233,7 @@ func transport(
   let expiry = ContinuousClock.now + .seconds(2)
   guard
     case .negotiated(let features) = negotiateMmio(
-      UInt32(type), supported, read, write,
-      deviceBitsForOffered: type == 1 ? { NetConfiguration.deviceBits(offered: $0) } : nil,
-      { .now >= expiry })
+      UInt32(type), supported, read, write, { .now >= expiry })
   else { throw q.error ?? Failure("MMIO feature negotiation failed") }
   for (index, mem) in queues.enumerated() {
     try q.require(installSplitQueue(UInt32(index), mem, read, write), "Queue installation failed")
@@ -340,7 +242,6 @@ func transport(
   return DeviceTransport(
     features: features, configBytes: window.length - 0x100, generation: { read(0xfc) },
     config: { UInt8(q.read("b", base + 0x100 + UInt64($0))) },
-    writeConfig: { q.write("b", base + 0x100 + UInt64($0), $1) },
     notify: { write(0x50, UInt32($0)) },
     acknowledge: {
       let irq = read(0x60)
@@ -362,16 +263,6 @@ struct TestClient: IoPorts, ~Copyable {
   }
   mutating func releasePort(_ id: UInt64) { references -= 1 }
   mutating func wakePort(_ id: UInt64, count: Int) { notifications += count }
-}
-
-func virtioBlockLimits(_ config: BlockConfiguration) throws -> BlockLimits {
-  guard
-    let limits = BlockLimits(
-      capacity: config.capacity, blockBytes: 512, maxVectors: config.maxSegments,
-      flush: config.features & 512 != 0, fua: false, discard: config.discard != nil,
-      zero: config.zero != nil, readOnly: config.features & 32 != 0)
-  else { throw Failure("Invalid virtio-blk scheduler limits") }
-  return limits
 }
 
 func testBlock(_ q: QTest, _ machine: Machine, _ dma: TranslatedDisk?, encrypted: Bool, intx: Bool)
@@ -400,7 +291,7 @@ func testBlock(_ q: QTest, _ machine: Machine, _ dma: TranslatedDisk?, encrypted
   let data: UInt64 = machine.ram + 0x111000
   let status: UInt64 = machine.ram + 0x112000
   let pattern = (0..<512).map { String(format: "%02x", ($0 ^ 0xa5) & 255) }.joined()
-  let channel = BlockChannel(limits: try virtioBlockLimits(config))
+  let channel = BlockChannel(capacity: capacity, blockBytes: 512)
   let list = machine.ram + 0x113000
   let scatter = dma == nil
   let firstBytes = scatter ? 193 : 512
@@ -557,246 +448,6 @@ func testBlock(_ q: QTest, _ machine: Machine, _ dma: TranslatedDisk?, encrypted
   try q.require(channel.notifications == ops.count, "Expected one wake per terminal packet")
 }
 
-private struct VirtioBlockMqLane {
-  let memory: QueueMemory
-  let header: UInt64, data: UInt64, status: UInt64, list: UInt64
-  let lba: UInt64
-}
-
-private func virtioBlockMqLanes(_ ram: UInt64) -> [VirtioBlockMqLane] {
-  [
-    VirtioBlockMqLane(
-      memory: QueueMemory(
-        count: 8, descriptors: ram + 0x100000, available: ram + 0x101000,
-        used: ram + 0x102000),
-      header: ram + 0x140000, data: ram + 0x141000, status: ram + 0x142000,
-      list: ram + 0x143000, lba: 7),
-    VirtioBlockMqLane(
-      memory: QueueMemory(
-        count: 8, descriptors: ram + 0x130000, available: ram + 0x131000,
-        used: ram + 0x132000),
-      header: ram + 0x150000, data: ram + 0x151000, status: ram + 0x152000,
-      list: ram + 0x153000, lba: 9),
-  ]
-}
-
-func virtioBlockMqPattern(_ lane: UInt32) -> Data {
-  let seed = lane == 0 ? 0xa5 : 0x3c
-  return Data((0..<512).map { UInt8(truncatingIfNeeded: ($0 ^ seed) & 255) })
-}
-
-private func virtioBlockMqHex(_ data: Data) -> String {
-  data.map { String(format: "%02x", $0) }.joined()
-}
-
-/// Publish one write or read on each hardware lane before notifying either
-/// device queue, so both kernel ring pairs and both virtio rings are live
-/// together. Completion order is not assumed: each used ring is polled until
-/// its own exact cookie completes.
-private func runBlockMqPhase(
-  _ q: QTest, transport: DeviceTransport, multi: inout VirtioBlockMultiQueue,
-  channel: BlockMultiChannel, config: BlockConfiguration, lanes: [VirtioBlockMqLane],
-  op: BlockOp, firstKey: UInt64
-) throws {
-  var operations: [(lane: UInt32, id: UInt64, key: UInt64, pending: PendingBlockIo)] = []
-  for index in lanes.indices {
-    let lane = UInt32(index)
-    let fixture = lanes[index]
-    let key = firstKey + UInt64(index)
-    if op == .write {
-      _ = q.send("write \(fixture.data) 512 0x" + virtioBlockMqHex(virtioBlockMqPattern(lane)))
-    } else {
-      _ = q.send("memset \(fixture.data) 512 0")
-    }
-    q.write("q", fixture.list, fixture.data)
-    q.write("l", fixture.list + 8, 512)
-    q.write("l", fixture.list + 12, 0)
-    let id = try channel.submit(
-      BlockCommand(op: op, lba: fixture.lba, blocks: 1, qos: .interactive, queue: lane),
-      key: key, payload: BlockPayload(list: fixture.list, vectors: 1))
-    var record = RingRecord()
-    try q.require(
-      channel.publish(queue: lane, record: &record) == id,
-      "Scheduler published the wrong operation on queue \(lane)")
-    guard
-      case .ready(let pending) = prepareBlockIo(
-        record, epoch: channel.epoch, queue: lane, config: config,
-        header: fixture.header, status: fixture.status, rangeBuffer: nil,
-        allows: { address, bytes, writable in
-          (address == fixture.list && bytes == 16 && !writable)
-            || (address == fixture.data && bytes == 512 && writable == (op == .read))
-        },
-        readVector: { address in
-          guard q.read("l", address + 12) == 0 else { return nil }
-          return BlockDmaVector(
-            address: q.read("q", address), bytes: UInt32(q.read("l", address + 8)))
-        })
-    else { throw q.error ?? Failure("Guest driver rejected queue \(lane) block request") }
-    operations.append((lane: lane, id: id, key: key, pending: pending))
-  }
-
-  for operation in operations {
-    let fixture = lanes[Int(operation.lane)]
-    let memory = fixture.memory
-    let submitted = multi.submit(
-      queue: operation.lane, operation.pending,
-      storeHeader: { address, kind, sector in
-        q.write("l", address, kind)
-        q.write("l", address + 4, 0)
-        q.write("q", address + 8, sector)
-      },
-      storeRange: { address, lba, count, flags in
-        q.write("q", address, lba)
-        q.write("l", address + 8, count)
-        q.write("l", address + 12, flags)
-      },
-      setStatus: { address, value in q.write("b", address, value) },
-      descriptor: { index, address, length, flags, next in
-        let slot = memory.descriptors + UInt64(index) * 16
-        q.write("q", slot, address)
-        q.write("l", slot + 8, length)
-        q.write("w", slot + 12, flags)
-        q.write("w", slot + 14, next)
-      },
-      putAvailable: { index, head in
-        q.write("w", memory.available + 4 + UInt64(index) * 2, head)
-      },
-      releaseAvailable: { index in q.write("w", memory.available + 2, index) })
-    try q.require(submitted, "Queue \(operation.lane) rejected its ring-pair request")
-  }
-  for operation in operations { transport.notify(Int(operation.lane)) }
-
-  var completions: [UInt32: BlockCompletion] = [:]
-  let deadline = ContinuousClock.now + .seconds(3)
-  while completions.count < operations.count {
-    for operation in operations where completions[operation.lane] == nil {
-      let memory = lanes[Int(operation.lane)].memory
-      if let done = multi.poll(
-        queue: operation.lane,
-        acquire: { UInt16(q.read("w", memory.used + 2)) },
-        head: { UInt32(q.read("l", memory.used + 4 + UInt64($0) * 8)) },
-        written: { UInt32(q.read("l", memory.used + 8 + UInt64($0) * 8)) },
-        readStatus: { UInt8(q.read("b", $0)) })
-      {
-        try q.require(
-          done.id == operation.id && done.queue == operation.lane,
-          "Used ring returned another lane's completion")
-        completions[operation.lane] = done
-      }
-    }
-    try q.require(!multi.broken, "Multi-queue virtio-blk composition broke")
-    try q.require(.now < deadline, "Multi-queue virtio-blk completion timed out")
-    usleep(200)
-  }
-
-  for operation in operations {
-    let done = completions[operation.lane]!
-    try channel.finish(done, id: operation.id, key: operation.key, bytes: 512) {
-      $0 == operation.id
-    }
-  }
-  if op == .read {
-    for operation in operations {
-      let fixture = lanes[Int(operation.lane)]
-      try q.require(
-        q.send("read \(fixture.data) 512") == "0x"
-          + virtioBlockMqHex(virtioBlockMqPattern(operation.lane)),
-        "Queue \(operation.lane) readback bytes differ")
-    }
-  }
-}
-
-func testBlockMultiQueue(_ q: QTest, _ machine: Machine) throws {
-  let lanes = virtioBlockMqLanes(machine.ram)
-  let transport = try transport(
-    q, machine, type: 2, supported: 0x6226 | virtioBlockMqFeature,
-    queues: lanes.map(\.memory))
-  guard
-    let config = BlockConfiguration.snapshot(
-      features: transport.features, configBytes: transport.configBytes,
-      generation: transport.generation, read: transport.config)
-  else { throw Failure("Invalid or changing multi-queue block configuration") }
-  try q.require(
-    config.features & virtioBlockMqFeature != 0 && config.queueCount >= 2,
-    "QEMU did not expose negotiated virtio-blk multi-queue")
-  guard
-    var multi = VirtioBlockMultiQueue(
-      configuration: config, chosen: 2, queueSizes: lanes.map { Int($0.memory.count) })
-  else { throw Failure("Invalid two-queue virtio-blk composition") }
-  for lane in 0..<UInt32(lanes.count) {
-    try q.require(multi.established(queue: lane), "Queue \(lane) establishment was not accepted")
-  }
-  try q.require(multi.enable(), "Multi-queue virtio-blk composition did not open")
-  let channel = BlockMultiChannel(limits: try virtioBlockLimits(config), queueCount: 2)
-
-  try runBlockMqPhase(
-    q, transport: transport, multi: &multi, channel: channel, config: config, lanes: lanes,
-    op: .write, firstKey: 1)
-  try runBlockMqPhase(
-    q, transport: transport, multi: &multi, channel: channel, config: config, lanes: lanes,
-    op: .read, firstKey: 11)
-
-  // A flush on hardware queue zero completes through queue zero's own A.4
-  // completion ring after both writers have retired. Virtio flush is device
-  // wide; running it on one lane also proves a zero-length command beside
-  // the multi-queue data path.
-  let fixture = lanes[0]
-  var record = RingRecord()
-  let id = try channel.submit(
-    BlockCommand(op: .flush, lba: 0, blocks: 0, qos: .interactive, queue: 0),
-    key: 21, payload: BlockPayload())
-  try q.require(
-    channel.publish(queue: 0, record: &record) == id, "Flush did not reach queue zero's ring")
-  guard
-    case .ready(let pending) = prepareBlockIo(
-      record, epoch: channel.epoch, queue: 0, config: config,
-      header: fixture.header, status: fixture.status, rangeBuffer: nil,
-      allows: { _, _, _ in false }, readVector: { _ in nil })
-  else { throw q.error ?? Failure("Guest driver rejected multi-queue flush") }
-  let memory = fixture.memory
-  let submitted = multi.submit(
-    queue: 0, pending,
-    storeHeader: { address, kind, sector in
-      q.write("l", address, kind)
-      q.write("l", address + 4, 0)
-      q.write("q", address + 8, sector)
-    },
-    storeRange: { address, lba, count, flags in
-      q.write("q", address, lba)
-      q.write("l", address + 8, count)
-      q.write("l", address + 12, flags)
-    },
-    setStatus: { address, value in q.write("b", address, value) },
-    descriptor: { index, address, length, flags, next in
-      let slot = memory.descriptors + UInt64(index) * 16
-      q.write("q", slot, address)
-      q.write("l", slot + 8, length)
-      q.write("w", slot + 12, flags)
-      q.write("w", slot + 14, next)
-    },
-    putAvailable: { index, head in
-      q.write("w", memory.available + 4 + UInt64(index) * 2, head)
-    },
-    releaseAvailable: { index in q.write("w", memory.available + 2, index) })
-  try q.require(submitted, "Queue zero rejected flush")
-  transport.notify(0)
-  let deadline = ContinuousClock.now + .seconds(3)
-  var flushDone: BlockCompletion?
-  while flushDone == nil {
-    flushDone = multi.poll(
-      queue: 0,
-      acquire: { UInt16(q.read("w", memory.used + 2)) },
-      head: { UInt32(q.read("l", memory.used + 4 + UInt64($0) * 8)) },
-      written: { UInt32(q.read("l", memory.used + 8 + UInt64($0) * 8)) },
-      readStatus: { UInt8(q.read("b", $0)) })
-    try q.require(!multi.broken, "Flush broke the multi-queue composition")
-    try q.require(.now < deadline, "Multi-queue flush timed out")
-    usleep(200)
-  }
-  try channel.finish(flushDone!, id: id, key: 21, bytes: 0) { $0 == id }
-  try q.require(channel.notifications == 5, "Expected one wake per multi-queue operation")
-}
-
 func run() throws {
   let encrypted = CommandLine.arguments.count == 3 && CommandLine.arguments[2] == "--vtd-xts"
   let translated =
@@ -806,9 +457,6 @@ func run() throws {
   let tcp = CommandLine.arguments.count == 3 && CommandLine.arguments[2] == "--tcp-receive"
   let listen = CommandLine.arguments.count == 3 && CommandLine.arguments[2] == "--tcp-listen"
   let intx = CommandLine.arguments.count == 3 && CommandLine.arguments[2] == "--intx"
-  let blockMQ = CommandLine.arguments.count == 3 && CommandLine.arguments[2] == "--block-mq"
-  let netTap = CommandLine.arguments.count == 3 && CommandLine.arguments[2] == "--net-tap"
-  let nvmeMQ = CommandLine.arguments.count == 3 && CommandLine.arguments[2] == "--nvme-mq"
   let nvme = CommandLine.arguments.count == 3 && ["--nvme", "--nvme-vtd", "--nvme-discard"].contains(CommandLine.arguments[2])
   let coldPCI = CommandLine.arguments.count == 3 && CommandLine.arguments[2] == "--cold-virt-pci"
   let signed = CommandLine.arguments.count == 3 && CommandLine.arguments[2] == "--trfs-signed-pcr11"
@@ -816,13 +464,12 @@ func run() throws {
   let trfs = measured || (CommandLine.arguments.count == 3 && CommandLine.arguments[2] == "--trfs-nvme-xts")
   let usb = CommandLine.arguments.count == 3 && CommandLine.arguments[2] == "--usb-vtd"
   let gpu = CommandLine.arguments.count == 3 && CommandLine.arguments[2] == "--gpu"
-  let input = CommandLine.arguments.count == 3 && CommandLine.arguments[2] == "--input"
   let udp6 = CommandLine.arguments.count == 3 && CommandLine.arguments[2] == "--udp6-padding"
   let ufs =
-    CommandLine.arguments.count == 3 && ["--ufs", "--ufs-vtd", "--ufs-provisioning"].contains(CommandLine.arguments[2])
+    CommandLine.arguments.count == 3 && ["--ufs", "--ufs-vtd"].contains(CommandLine.arguments[2])
   guard
     CommandLine.arguments.count == 2 || translated || neighbors || streams || tcp || listen || intx
-      || blockMQ || netTap || nvmeMQ || nvme || ufs || coldPCI || gpu || input || udp6 || usb || trfs,
+      || nvme || ufs || coldPCI || gpu || udp6 || usb || trfs,
     let machine = Machine(
       rawValue: URL(fileURLWithPath: CommandLine.arguments[1]).lastPathComponent)
   else {
@@ -831,7 +478,6 @@ func run() throws {
   guard !translated || machine == .x64 else { throw Failure("--vtd requires q35") }
   guard !intx || machine == .x64 else { throw Failure("--intx requires q35") }
   guard !nvme || machine == .x64 else { throw Failure("--nvme requires q35") }
-  guard !nvmeMQ || machine == .x64 else { throw Failure("--nvme-mq requires q35") }
   guard !ufs || machine == .x64 else { throw Failure("--ufs requires q35") }
   let disk = FileManager.default.temporaryDirectory.appendingPathComponent(
     UUID().uuidString + ".raw")
@@ -894,19 +540,10 @@ func run() throws {
     try testGPU(binary: CommandLine.arguments[1], disk: disk, machine: machine)
     return
   }
-  if input {
-    try testInput(binary: CommandLine.arguments[1], disk: disk, machine: machine)
-    return
-  }
   if ufs {
     try testUFS(
       binary: CommandLine.arguments[1], disk: disk,
-      translated: CommandLine.arguments[2] == "--ufs-vtd",
-      provisioning: CommandLine.arguments[2] == "--ufs-provisioning")
-    return
-  }
-  if nvmeMQ {
-    try testNVMeMultiQueue(binary: CommandLine.arguments[1], disk: disk)
+      translated: CommandLine.arguments[2] == "--ufs-vtd")
     return
   }
   if nvme {
@@ -941,36 +578,6 @@ func run() throws {
   }
   if streams {
     try testByteStreams(binary: CommandLine.arguments[1], disk: disk, machine: machine)
-    return
-  }
-  if netTap {
-    let bridge = try NetSocketBridge()
-    let q = try QTest(
-      binary: CommandLine.arguments[1], machine: machine, disk: disk, translated: false,
-      neighbors: false, networkTapFdSets: bridge.qemuFdSets)
-    bridge.closeQemuEnds()
-    q.ioPump = { bridge.pump() }
-    do {
-      defer { q.close() }
-      try testNetwork(q, machine)
-    }
-    return
-  }
-  if blockMQ {
-    let q = try QTest(
-      binary: CommandLine.arguments[1], machine: machine, disk: disk, translated: false,
-      neighbors: false, blockQueueCount: 2)
-    do {
-      defer { q.close() }
-      try testBlockMultiQueue(q, machine)
-    }
-    let contents = try Data(contentsOf: disk)
-    var expected = Data(repeating: 0x6c, count: 1 << 20)
-    for lane in 0..<UInt32(2) {
-      let offset = Int(lane == 0 ? 7 : 9) * 512
-      expected.replaceSubrange(offset..<offset + 512, with: virtioBlockMqPattern(lane))
-    }
-    guard contents == expected else { throw Failure("Multi-queue backing disk differs") }
     return
   }
   let q = try QTest(
@@ -1031,26 +638,16 @@ do {
       ? "PASS: IPv6 UDP across isolated NICs with two padding headers, peer address and guarded scatter receive"
       : CommandLine.arguments.last == "--gpu"
       ? "PASS: virtio-gpu fenced 2D scanout, all 3072 pixels matched QEMU display capture; backing retired"
-      : CommandLine.arguments.last == "--input"
-      ? "PASS: virtio-input inventory, QMP-injected KEY_A press/release and reverse-direction LED status queue completed exactly under QEMU"
-      : CommandLine.arguments.last == "--ufs-provisioning"
-      ? "PASS: q35 UFS transported NDOB WRITE SAME and one private-list UNMAP; SCSI traces matched and adjacent backing bytes survived"
       : CommandLine.arguments.last == "--ufs-vtd"
-      ? "PASS: q35 UFS translated command pages and directional scatter DMA; eleven page drains, read remap, both backing files verified"
+      ? "PASS: q35 UFS translated command pages and directional scatter DMA; nine page drains, read remap, both backing files verified"
       : CommandLine.arguments.last == "--ufs"
         ? "PASS: q35 UFS discovered LUs 1 and 2, stopped on invalid selection, verified LU 2 scatter write/FUA/flush/read and unchanged LU 1"
-        : CommandLine.arguments.last == "--net-tap"
-        ? "PASS: virtio-net frame exchange through private fd-backed Ethernet queues and both used rings"
-        : CommandLine.arguments.last == "--nvme-mq"
-          ? "PASS: two NVMe I/O queue pairs carried concurrent ring-pair write/read traffic, queue-zero flush and exact backing bytes"
         : CommandLine.arguments.last == "--nvme-discard"
           ? "PASS: q35 NVMe consumed one translated DSM range, completed discard and preserved every byte outside it"
         : CommandLine.arguments.last == "--nvme-vtd"
           ? "PASS: q35 NVMe translated queues and PRP list, eight directional data-page drains, remapped readback and disk verified"
         : CommandLine.arguments.last == "--nvme"
           ? "PASS: q35 NVMe four-page FUA write, three-block Write Zeroes, flush, guarded readback and backing-file check"
-          : CommandLine.arguments.last == "--block-mq"
-            ? "PASS: two virtio-blk hardware queues carried concurrent ring-pair write/read traffic and queue-zero flush under QEMU"
           : CommandLine.arguments.last == "--intx"
             ? "PASS: observed disk INTx, IOAPIC masking, Device notifications and handle-authorized rearm on q35"
             : CommandLine.arguments.last == "--tcp-receive"

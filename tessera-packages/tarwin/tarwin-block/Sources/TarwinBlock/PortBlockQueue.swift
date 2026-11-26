@@ -2,54 +2,11 @@ import TarwinBlockWire
 import TarwinIPC
 import TarwinIoCompletion
 
-/// Compatibility name for the unified fixed pending-operation slot.
-/// `BlockSlot` lives with the scheduler because scheduling and completion
-/// binding are one lifecycle; existing driver composition uses this name.
-public typealias BlockPortSlot = BlockSlot
-
-/// A block operation's place on its client's completion port. The port
-/// operation is reserved with the block operation's ID as its attachment, so
-/// the port's cancellation callback names the slot directly.
-struct BlockReservation: ~Copyable {
-  private let port: UInt64, token: PortOperation
-  init?<P: IoPorts & ~Copyable>(
-    port: UInt64, object: UInt64, key: UInt64, owner: OperationHandle?, operation: UInt64,
-    ports: inout P
-  ) {
-    guard port != 0, ports.retainPort(port) else { return nil }
-    var token: PortOperation?
-    ports.withLockedPort(port) {
-      token = $0.reserve(object: object, key: key, kind: 3, owner: owner, attachment: operation)
-    }
-    guard let token else {
-      ports.releasePort(port)
-      return nil
-    }
-    self.port = port
-    self.token = token
-  }
-  func matches(port: UInt64, operation: PortOperation) -> Bool {
-    self.port == port && token == operation
-  }
-  /// Consume exactly once, only after the backend's last buffer access.
-  /// The result closure is not run for a cancelled operation or closed port.
-  consuming func finish<P: IoPorts & ~Copyable>(
-    at now: UInt64, ports: inout P, result: () -> PortPacket
-  ) {
-    var wake = 0
-    ports.withLockedPort(port) { wake = $0.finish(token, at: now, result: result) }
-    if wake != 0 { ports.wakePort(port, count: wake) }
-    ports.releasePort(port)
-  }
-}
-
-/// The outcome of releasing the oldest terminal port-backed operation.
-/// `retry` names the same operation that must be retired again later; no
-/// pin, terminal status or port credit was dropped.
-public enum BlockTerminalRelease: Equatable {
-  case empty
-  case released(UInt64)
-  case retry(UInt64)
+public struct BlockPortSlot: ~Copyable {
+  fileprivate var id: UInt64 = 0, bytes: UInt64 = 0
+  fileprivate var reservation: IoReservation?
+  fileprivate var terminal: BlockStatus?, cancelling = false
+  public init() {}
 }
 
 /// One serialized scheduler per device, shared by clients of distinct ports.
@@ -61,91 +18,65 @@ public struct PortBlockQueue: ~Copyable {
   private var stopped = false
   public var epoch: UInt64 { requests.epoch }
   public init?(
-    limits: BlockLimits, queueCount: UInt32, depth: UInt32,
+    capacity: UInt64, blockBytes: UInt32, queueCount: UInt32, depth: UInt32,
     slots: UnsafeMutableBufferPointer<BlockPortSlot>
   ) {
-    guard queueCount > 0, depth > 0, !slots.isEmpty,
-      BlockQueue.indexable(slots: slots.count, queueCount: queueCount)
+    guard capacity > 0, blockBytes >= 512, blockBytes.nonzeroBitCount == 1,
+      queueCount > 0, depth > 0, !slots.isEmpty, slots.indices.allSatisfy({ slots[$0].id == 0 })
     else { return nil }
-    for index in 0..<slots.count where slots[index].id != 0 { return nil }
     self.slots = slots
-    self.blockBytes = limits.blockBytes
-    // The guards above prove the scheduler contract; the verified entry point
-    // avoids re-checking it through an optional inside this move-only initializer.
+    self.blockBytes = blockBytes
     requests = BlockQueue(
-      verifiedLimits: limits, queueCount: queueCount, pendingLimit: slots.count,
-      depth: depth, slots: slots)
+      capacity: capacity, queueCount: queueCount, pendingLimit: slots.count, depth: depth)
   }
-  /// Submit one client operation and reserve its completion before the
-  /// scheduler can expose it to the driver. `owner` is the operation-handle
-  /// identity through which the client submitted the work when one exists;
-  /// keeping it in the port reservation lets handle teardown cancellation
-  /// reach this block operation rather than only cancellation by key.
   public mutating func submit<P: IoPorts & ~Copyable>(
-    _ c: BlockCommand, object: UInt64, key: UInt64, owner: OperationHandle? = nil,
+    _ c: BlockCommand, object: UInt64, key: UInt64,
     port: UInt64, ports: inout P
   ) -> UInt64 {
-    guard requests.accepts(c), let i = requests.vacant else { return 0 }
-    let data = c.op == .read || c.op == .write || c.op == .fua || c.op == .atomic
-    let (n, overflow) = (data ? c.blocks : 0).multipliedReportingOverflow(by: UInt64(blockBytes))
-    guard !overflow else { return 0 }
-    let id = requests.enqueueAccepted(c, at: i)
-    guard id != 0 else { return 0 }
-    guard
-      let reservation = BlockReservation(
-        port: port, object: object, key: key, owner: owner, operation: id, ports: &ports)
-    else {
-      // The request was never exposed to the driver. Remove the scheduler
-      // state before resetting the unified slot; dropping a reservation is
-      // not a completion path and must not leak a port credit.
-      requests.vacate(at: i)
+    guard requests.accepts(c), let i = slots.indices.first(where: { slots[$0].id == 0 }) else {
       return 0
     }
+    let data = c.op == .read || c.op == .write || c.op == .fua || c.op == .atomic
+    let (n, overflow) = (data ? c.blocks : 0).multipliedReportingOverflow(by: UInt64(blockBytes))
+    guard !overflow,
+      let reservation = IoReservation(port: port, object: object, key: key, kind: 3, ports: &ports)
+    else { return 0 }
+    let id = requests.enqueueAccepted(c)
     slots[i].reservation = consume reservation
+    slots[i].id = id
     slots[i].bytes = n
     return id
   }
   public mutating func publish(
-    queue: UInt32, payload: (UInt64, UInt64) -> BlockPayload?, ring: inout RingEndpoint,
-    events: (BlockEvent) -> Void = { _ in }
+    queue: UInt32, payload: (UInt64, UInt64) -> BlockPayload?, ring: inout RingEndpoint
   ) -> BlockPublish {
     guard !stopped else { return .idle }
-    return requests.publish(queue: queue, payload: payload, ring: &ring, events: events)
+    return requests.publish(queue: queue, payload: payload, ring: &ring)
   }
   /// Snapshot the driver's reply once. Never drop a validated completion if
   /// invalidating mappings or releasing buffer pins later has to retry.
-  public mutating func receive(
-    queue: UInt32, record: borrowing RingRecord, events: (BlockEvent) -> Void = { _ in }
-  ) -> UInt64? {
-    guard let r = BlockCompletion(record: record) else { return nil }
-    guard r.epoch == epoch, r.queue == queue,
-      let at = requests.index(of: r.id), slots[at].terminal == nil,
+  public mutating func receive(queue: UInt32, record: borrowing RingRecord) -> UInt64? {
+    guard let r = BlockCompletion(record: record), r.epoch == epoch, r.queue == queue,
+      let i = slots.indices.first(where: { slots[$0].id == r.id }), slots[i].terminal == nil,
       let t = requests.lookup(r.id), t.state == .issued, t.command.queue == queue
     else { return nil }
-    let i = at
-    requests.accountCompletion(at: at)
-    // The device has finished the operation even though its pins, terminal
-    // status and port credit still belong to this slot until `release`.
-    // Leaving it scheduled would keep a hardware lane occupied and keep
-    // later overlapping work ordered behind a request no longer in flight.
-    requests.finishTerminal(at: i, status: r.status)
-    events(.completion(t, queue: queue, epoch: r.epoch, status: r.status))
+    slots[i].terminal = r.status
     return r.id
   }
 
   /// A cancellation worker (not the port lock callback) identifies the
   /// private reservation. Issued I/O must still complete or be drained.
   public mutating func cancel(port: UInt64, operation: PortOperation) -> UInt64? {
-    // The token carries the block operation it was reserved for, so the slot
-    // is found through the ID index; the whole token is then compared, which
-    // rejects a token left over from an operation whose ID no longer resolves.
-    guard let i = requests.index(of: operation.attachment),
-      slots[i].reservation?.matches(port: port, operation: operation) == true
+    guard
+      let i = slots.indices.first(where: {
+        slots[$0].reservation?.matches(port: port, operation: operation) == true
+      })
     else { return nil }
     let id = slots[i].id
     slots[i].cancelling = true
     if requests.lookup(id)?.state == .pending {
-      requests.finishTerminal(at: i, status: .ok)
+      requests.forget(id)
+      if slots[i].terminal == nil { slots[i].terminal = .ok }
     }
     return id
   }
@@ -155,12 +86,13 @@ public struct PortBlockQueue: ~Copyable {
   public mutating func release<P: IoPorts & ~Copyable>(
     id: UInt64, at now: UInt64, ports: inout P, retireBuffers: (UInt64) -> Bool
   ) -> Bool {
-    guard let at = requests.index(of: id),
-      let status = slots[at].terminal,
-      retireBuffers(id), let reservation = slots[at].reservation.take()
+    guard id != 0, let i = slots.indices.first(where: { slots[$0].id == id }),
+      let status = slots[i].terminal,
+      retireBuffers(id), let reservation = slots[i].reservation.take()
     else { return false }
-    let bytes = slots[at].bytes
-    requests.vacate(at: at)
+    let bytes = slots[i].bytes
+    requests.forget(id)
+    slots[i] = BlockPortSlot()
     reservation.finish(at: now, ports: &ports) {
       var packet = PortPacket()
       switch status {
@@ -180,43 +112,17 @@ public struct PortBlockQueue: ~Copyable {
     return true
   }
 
-  /// Release the oldest operation whose device work is terminal. This is
-  /// the drain a removal or end-of-queue path uses when it no longer has a
-  /// driver completion from which to learn each ID: the queue keeps terminal
-  /// slots linked in the order they became terminal, so one release costs the
-  /// retirement and port completion of that one operation, never a slab scan.
-  /// A failed buffer retirement leaves the same operation oldest for retry.
-  public mutating func releaseTerminal<P: IoPorts & ~Copyable>(
-    at now: UInt64, ports: inout P, retireBuffers: (UInt64) -> Bool
-  ) -> BlockTerminalRelease {
-    guard requests.firstTerminal >= 0 else { return .empty }
-    let at = Int(requests.firstTerminal)
-    let id = slots[at].id
-    guard id != 0 else { return .empty }
-    if release(id: id, at: now, ports: &ports, retireBuffers: retireBuffers) {
-      return .released(id)
-    }
-    return .retry(id)
-  }
-
   public mutating func stop() { stopped = true }
 
   /// Hold new publications from stop through drain. Only outstanding live
   /// work is replayed; old-epoch rings and terminal/cancelled work are not.
   public mutating func recover(removed: Bool, drainOldBackend: () -> Bool) -> Bool {
     guard stopped, !requests.offline, drainOldBackend() else { return false }
-    // Visit scheduled operations through the acceptance-order index, never
-    // the whole slab: empty capacity and operations whose terminal slots are
-    // already waiting only for buffer retirement do not make restart cost
-    // grow with unrelated device state.
-    var at = requests.oldest
-    while at >= 0 {
-      let i = Int(at)
-      let following = slots[i].after
+    for i in slots.indices where slots[i].id != 0 {
       if slots[i].terminal == nil && (removed || slots[i].cancelling) {
-        requests.finishTerminal(at: i, status: removed ? .removed : .ok)
+        slots[i].terminal = removed ? .removed : .ok
       }
-      at = following
+      if slots[i].terminal != nil { requests.forget(slots[i].id) }
     }
     if removed {
       requests.removeDevice { _ in }

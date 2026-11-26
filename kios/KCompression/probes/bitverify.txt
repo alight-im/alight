@@ -1,6 +1,0 @@
-pos0: t2[0:6]=ff0000010100 bitstream start candidates: []
-pos3: t2[0:6]=ff0000080800 bitstream start candidates: []
-lit2pos3: t2[0:6]=ff0008080000 bitstream start candidates: []
-pair34: t2[0:6]=ff0000181800 bitstream start candidates: []
-allzero: t2[0:6]=ff0000000000 bitstream start candidates: [(258, 32, 2)]
-lit2lit5: t2[0:6]=ff0001010000 bitstream start candidates: []

@@ -5,7 +5,7 @@
 func presentFrames(_ p: UnsafeMutableRawPointer) -> Bool {
   guard
     let grant = MosaicGrant(
-      client: 5, context: 44, compositor: 9, epoch: 7, surface: 19, width: 64,
+      client: 5, compositor: 9, epoch: 7, surface: 19, width: 64,
       height: 48, chargedBytes: 12288)
   else { return false }
   var lane = MetalPresentationLane(grant)

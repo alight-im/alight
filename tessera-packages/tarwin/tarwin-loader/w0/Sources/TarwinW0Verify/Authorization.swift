@@ -31,12 +31,8 @@ public struct W0Policy {
 public struct W0Kernel {
   public let bytes: UnsafeRawBufferPointer
   public let range: Range<Int>
-  public let image: TarwinLoader.InspectedImage
+  public let image: InspectedImage
   public let securityVersion: UInt64
-  /// Slot authenticated in this boot set's configuration.
-  public let slot: UInt8
-  /// BLAKE3 digest of the complete authenticated archive.
-  public let archiveDigest: BlakeCv
 }
 private struct Source: ByteSource {
   let raw: UnsafeRawBufferPointer
@@ -76,17 +72,17 @@ private func matches(_ cv: BlakeCv, _ b: UnsafeRawBufferPointer, _ p: Int) -> Bo
 func authenticated(
   _ envelope: UnsafeRawBufferPointer, _ enrolled: UnsafeRawBufferPointer,
   _ msg: UnsafeRawBufferPointer, _ stack: UnsafeMutableBufferPointer<BlakeCv>,
-  _ work: UnsafeMutableBufferPointer<Int32>, chainWork: UnsafeMutableRawBufferPointer,
-  at: Int64
+  _ work: UnsafeMutableBufferPointer<Int32>
 ) -> Bool {
   guard envelope.count <= 65536, let e = HybridEnvelope(envelope, descriptor: 0..<envelope.count),
-    let chain = bootSetDigest(view(envelope, e.chain), scratch: stack), matches(chain, enrolled, 20),
-    validatePinnedCertificateChain(
-      view(envelope, e.chain), enrollment: enrolled, chainWork: chainWork, polynomials: work, at: at)
+    let chain = bootSetDigest(view(envelope, e.chain), scratch: stack), matches(chain, enrolled, 20)
   else { return false }
-  return TarwinW0Verify.hybridSignatureVerification(
-    message: msg, envelope: envelope, ed25519Key: view(enrolled, 52..<84),
-    mldsa65Key: view(enrolled, 84..<2036), work: work) == .valid
+  return verifyEd25519(
+    key: view(enrolled, 52..<84), message: msg, signature: view(envelope, e.ed25519))
+    && verifyMLDSA65(
+      key: view(enrolled, 84..<2036), message: msg,
+      context: UnsafeRawBufferPointer(start: nil, count: 0), signature: view(envelope, e.mldsa65),
+      work: work)
 }
 func member(
   _ a: UnsafeRawBufferPointer, _ name: StaticString, _ stack: UnsafeMutableBufferPointer<BlakeCv>
@@ -104,12 +100,11 @@ func member(
 public func authorizeQEMUStage0(
   archive: UnsafeRawBufferPointer, signature: UnsafeRawBufferPointer,
   enrollment: UnsafeRawBufferPointer, policy: W0Policy, hashes: UnsafeMutableBufferPointer<BlakeCv>,
-  polynomials: UnsafeMutableBufferPointer<Int32>, message: UnsafeMutableRawBufferPointer,
-  chainWork: UnsafeMutableRawBufferPointer
+  polynomials: UnsafeMutableBufferPointer<Int32>, message: UnsafeMutableRawBufferPointer
 ) -> W0Kernel? {
   authorizedKernel(
     archive: archive, signature: signature, enrollment: enrollment, policy: policy,
-    hashes: hashes, polynomials: polynomials, message: message, chainWork: chainWork, members: 2)?.0
+    hashes: hashes, polynomials: polynomials, message: message, members: 2)?.0
 }
 
 func validPin(_ enrollment: UnsafeRawBufferPointer, utc: UInt64) -> Bool {
@@ -118,27 +113,25 @@ func validPin(_ enrollment: UnsafeRawBufferPointer, utc: UInt64) -> Bool {
 }
 
 func authenticatedImage(
-  _ file: UnsafeRawBufferPointer, _ image: TarwinLoader.InspectedImage,
+  _ file: UnsafeRawBufferPointer, _ image: InspectedImage,
   enrollment: UnsafeRawBufferPointer, hashes: UnsafeMutableBufferPointer<BlakeCv>,
-  polynomials: UnsafeMutableBufferPointer<Int32>, message: UnsafeMutableRawBufferPointer,
-  chainWork: UnsafeMutableRawBufferPointer, at: Int64
+  polynomials: UnsafeMutableBufferPointer<Int32>, message: UnsafeMutableRawBufferPointer
 ) -> Bool {
   guard let sig = image.notes.signature,
     let n = nativeSigningMessage(file, notes: image.notes, into: message)
   else { return false }
   return authenticated(
-    view(file, sig), enrollment, view(.init(message), 0..<n), hashes, polynomials,
-    chainWork: chainWork, at: at)
+    view(file, sig), enrollment, view(.init(message), 0..<n), hashes, polynomials)
 }
 
 func authorizedKernel(
   archive: UnsafeRawBufferPointer, signature: UnsafeRawBufferPointer,
   enrollment: UnsafeRawBufferPointer, policy: W0Policy, hashes: UnsafeMutableBufferPointer<BlakeCv>,
   polynomials: UnsafeMutableBufferPointer<Int32>, message: UnsafeMutableRawBufferPointer,
-  chainWork: UnsafeMutableRawBufferPointer, members: UInt32
+  members: UInt32
 ) -> (W0Kernel, Range<Int>)? {
   guard policy.debugEmulator, policy.baselineSupported, policy.slot <= 1,
-    let utc = policy.trustedUTC, utc <= UInt64(Int64.max), let floor = policy.securityFloor,
+    let utc = policy.trustedUTC, let floor = policy.securityFloor,
     validPin(enrollment, utc: utc),
     hashes.count >= 54, polynomials.count >= 2048, message.count >= 1024,
     archive.count >= 24, archive.count <= 64 * 1024 * 1024, word(archive, 8) == members,
@@ -149,9 +142,7 @@ func authorizedKernel(
   message[domain.count] = 0
   for i in 0..<32 { message[domain.count + 1 + i] = digestByte(digest, i) }
   let msg = UnsafeRawBufferPointer(message)
-  guard authenticated(
-      signature, enrollment, view(msg, 0..<domain.count + 33), hashes, polynomials,
-      chainWork: chainWork, at: Int64(utc)),
+  guard authenticated(signature, enrollment, view(msg, 0..<domain.count + 33), hashes, polynomials),
     let conf = member(archive, "boot.json", hashes), let range = member(archive, "kernel", hashes),
     !conf.overlaps(range),
     let settings = DebugBootConfig(view(archive, conf)), settings.slot == policy.slot,
@@ -164,11 +155,10 @@ func authorizedKernel(
       addressLimit: policy.addressLimit, scratch: hashes),
     authenticatedImage(
       kernel, image, enrollment: enrollment, hashes: hashes,
-      polynomials: polynomials, message: message, chainWork: chainWork, at: Int64(utc))
+      polynomials: polynomials, message: message)
   else { return nil }
   return (
     W0Kernel(
-      bytes: kernel, range: range, image: image, securityVersion: settings.securityVersion,
-      slot: settings.slot, archiveDigest: digest), conf
+      bytes: kernel, range: range, image: image, securityVersion: settings.securityVersion), conf
   )
 }

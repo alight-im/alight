@@ -4,9 +4,9 @@ import TarwinObject
 import TarwinSyscall
 
 private struct DatagramDestination {
-  let buffers: NetScatterStore, source: UnsafeMutableRawBufferPointer?
+  let buffers: NetScatter, source: UnsafeMutableRawBufferPointer?
   func copy(_ message: UdpMessage, interface: UInt32) -> (bytes: UInt64, flags: UInt64) {
-    var dest = buffers.scatter
+    var dest = buffers
     let n = min(dest.capacity, message.bytes.count)
     dest.copy(message.bytes.prefix(n))
     if let source {
@@ -45,7 +45,7 @@ public struct DatagramReceive: ~Copyable {
       flags & ~3 == 0
     else { return .unsupported }
     guard caller.exit == nil, permitted else { return .denied }
-    guard let dest = NetScatterStore(buffers, limit: maxVectors),
+    guard let dest = NetScatter(buffers, limit: maxVectors),
       call == TarwinCall.endpointReceiveFrom
         ? (source?.count == 32 && source?.baseAddress != nil) : source == nil
     else { return .invalid }
@@ -76,7 +76,7 @@ public struct DatagramReceive: ~Copyable {
     var targets: [DatagramDestination] = []
     var left = maxVectors
     for (i, v) in buffers.enumerated() {
-      guard let dest = NetScatterStore(v, limit: left) else { return .invalid }
+      guard let dest = NetScatter(v, limit: left) else { return .invalid }
       left -= v.count
       targets.append(
         DatagramDestination(
@@ -113,14 +113,14 @@ public struct DatagramReceive: ~Copyable {
         let message = mailbox.message(at: 0)
         (packet.result0, packet.aux) = target.copy(message, interface: mailbox.interface)
         packet.result1 = mailbox.receiveTimestamps ? message.receivedAt : 0
-        if !peek { mailbox.dequeue(deliveredBytes: Int(packet.result0)) }
+        if !peek { mailbox.dequeue() }
       case .many(let dest, let records):
         let n = min(dest.count, mailbox.count)
         for i in 0..<n {
           let result = dest[i].copy(mailbox.message(at: peek ? i : 0), interface: mailbox.interface)
           storeNetScalar(result.bytes, bytes: 8, at: i * 56 + 48, in: records)
           storeNetScalar(result.flags, bytes: 4, at: i * 56 + 12, in: records)
-          if !peek { mailbox.dequeue(deliveredBytes: Int(result.bytes)) }
+          if !peek { mailbox.dequeue() }
         }
         packet.result0 = UInt64(n)
       }

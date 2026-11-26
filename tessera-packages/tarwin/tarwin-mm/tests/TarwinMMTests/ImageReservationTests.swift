@@ -42,31 +42,3 @@ import Testing
     }
   }
 }
-
-/// Appendix A.2 (TW-030): the image region holds every position the loader
-/// can draw with the 28 bits of §13.9, at either page size, and ends where
-/// ordinary mappings begin.
-@Test func imageRegionHoldsEveryPositionOfTheImageDraw() {
-  for p: UInt64 in [4096, 16384] {
-    guard let highest = randomSlide(
-      requiredRandomEntropy(.executableImage), pageSize: p, random: .max)
-    else { Issue.record("no slide"); return }
-    let top = imageRegionBase + highest
-    var buffer = [Range<UInt64>](repeating: 0..<0, count: 2)
-    buffer.withUnsafeMutableBufferPointer { slots in
-      guard var map = ImageReservations(storage: slots, used: 0, pageSize: p, userBits: 47)
-      else { Issue.record("empty reservations rejected"); return }
-      let placed = map.reservePair(imageRegionBase..<imageRegionBase + p, top..<top + p)
-      #expect(placed && map.count == 2)
-    }
-    var crossing = [Range<UInt64>](repeating: 0..<0, count: 2)
-    crossing.withUnsafeMutableBufferPointer { slots in
-      guard var map = ImageReservations(storage: slots, used: 0, pageSize: p, userBits: 47)
-      else { Issue.record("empty reservations rejected"); return }
-      let edge = ordinaryMappingRegionBase
-      let across = map.reservePair(imageRegionBase..<imageRegionBase + p, edge - p..<edge + p)
-      let above = map.reservePair(imageRegionBase..<imageRegionBase + p, edge..<edge + p)
-      #expect(!across && !above && map.count == 0)
-    }
-  }
-}

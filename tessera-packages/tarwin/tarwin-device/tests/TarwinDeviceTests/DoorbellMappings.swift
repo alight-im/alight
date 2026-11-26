@@ -44,7 +44,7 @@ final class DoorbellMappingsTests: XCTestCase {
       slab.deallocate()
     }
     guard case .installed(let range) = caller.install(objects, rights: 528),
-      case .installed(let client) = caller.install(objects + 1, rights: 0)
+      case .installed(let client) = caller.install(objects + 1, rights: 512)
     else { return XCTFail() }
     var registry = HardwareRegistry(limit: 1)!
     var teardown = RangeTeardown()
@@ -121,9 +121,9 @@ final class DoorbellMappingsTests: XCTestCase {
       return n
     }
     let range = name(table.install(r, rights: 528))
-    // The client's handle carries neither Manage nor Inspect (TW-037).
-    let target = name(table.install(p, rights: 0))
+    let target = name(table.install(p, rights: 512))
     let weak = name(table.install(r, rights: 16))
+    let weakTarget = name(table.install(p, rights: 4))
     let slab = UnsafeMutableBufferPointer<DoorbellPage>.allocate(capacity: 2)
     slab.initialize(repeating: DoorbellPage(offset: 0))
     defer {
@@ -176,8 +176,7 @@ final class DoorbellMappingsTests: XCTestCase {
         }, retire: retire)
     }
     XCTAssertEqual(grant(weak, target, 0, .installed), .denied)
-    XCTAssertEqual(grant(target, target, 0, .installed), .wrongType)
-    XCTAssertEqual(grant(range, range, 0, .installed), .wrongType)
+    XCTAssertEqual(grant(range, weakTarget, 0, .installed), .denied)
     XCTAssertEqual(grant(range, target, 4096, .installed), .notDesignated)
     var obsolete = slot
     XCTAssertTrue(obsolete.revoke(false, { true }, { true }, { true }, { true }))
@@ -192,6 +191,7 @@ final class DoorbellMappingsTests: XCTestCase {
     XCTAssertEqual(grant(range, target, 8192, .needsRevocation), .mappingFailed)
     XCTAssertEqual(grant(range, target, 0, .installed), .unavailable)
     XCTAssertTrue(table.close(target, retire: retire))
+    XCTAssertTrue(table.close(weakTarget, retire: retire))
     XCTAssertEqual(p.pointee.release(), .stillLive)
     var synced = false
     var seen: [UInt64] = []

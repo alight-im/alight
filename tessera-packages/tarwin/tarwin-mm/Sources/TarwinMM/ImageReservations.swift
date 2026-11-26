@@ -2,15 +2,11 @@
 /// kernel storage and holds exclusive map access from selection through commit.
 /// A reservation excludes other placements; it neither installs nor grants pages.
 public struct ImageReservations: ~Copyable {
-  private let slots: RecordTable<Range<UInt64>>
+  private let slots: UnsafeMutableBufferPointer<Range<UInt64>>
   public let pageSize: UInt64
   private let userBits: UInt8
   public private(set) var count: Int
 
-  // Invariant: the storage passed in is the caller's: initialized for its
-  // whole count, kept allocated and reached through nothing else while this
-  // structure is used (the initializer's contract). It is kept as given, and
-  // anything written to it here is at positions inside its own count.
   public init?(
     storage: UnsafeMutableBufferPointer<Range<UInt64>>, used: Int,
     pageSize: UInt64, userBits: UInt8
@@ -20,24 +16,19 @@ public struct ImageReservations: ~Copyable {
     else { return nil }
     var end: UInt64 = 0
     for i in 0..<used {
-      let span = unsafe storage[i]
+      let span = storage[i]
       guard span.lowerBound >= end, Self.valid(span, pageSize, userBits) else { return nil }
       end = span.upperBound
     }
-    self.slots = unsafe RecordTable(storage)
+    self.slots = storage
     self.count = used
     self.pageSize = pageSize
     self.userBits = userBits
   }
 
   /// Borrow only until the next mutation, under the same exclusive ownership.
-  // Invariant: the unsafe values are the caller's pointers and buffers, valid
-  // for this call by its contract, or this structure's own storage and
-  // addresses inside it. They are formed, compared or handed on here, with
-  // any count attached no larger than the storage it describes; the callees
-  // answer for their own accesses.
   public var occupied: UnsafeBufferPointer<Range<UInt64>> {
-    unsafe UnsafeBufferPointer(start: slots.baseAddress, count: count)
+    UnsafeBufferPointer(start: slots.baseAddress, count: count)
   }
 
   private static func valid(_ span: Range<UInt64>, _ pageSize: UInt64, _ userBits: UInt8) -> Bool {

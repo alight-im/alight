@@ -7,8 +7,8 @@ d=$(mktemp -d)
 trap 'rm -rf "$d"' EXIT
 triple=riscv64-none-none-eabi
 flags=(-target "$triple" -enable-experimental-feature Embedded -enable-experimental-feature Extern
-  -enable-experimental-feature Volatile -enable-experimental-feature RawLayout
-  -no-allocations -enable-builtin-module -Osize -wmo -parse-as-library -swift-version 6 -Xfrontend -disable-stack-protector -I "$d")
+  -enable-experimental-feature Volatile
+  -no-allocations -Osize -wmo -parse-as-library -swift-version 6 -Xfrontend -disable-stack-protector -I "$d")
 topology=none
 modes=(single unsupported wrong-rate dual)
 boot_arg=plic
@@ -47,34 +47,34 @@ for mode in "${modes[@]}"; do
   if [[ $mode == dual ]]; then n=2; elif [[ $mode == unsupported ]]; then setting=off; fi
   cpu=(-cpu "rv64,sstc=$setting" -accel tcg -smp "$n" -m 128M -nodefaults)
   qemu-system-riscv64 -machine "virt,aia=$topology,dumpdtb=$d/virt.dtb" "${cpu[@]}" -display none
-  read_dt() { python3 "$here/../fdt.py" get -t x "$d/virt.dtb" "$@"; }
+  read_dt() { fdtget -t x "$d/virt.dtb" "$@"; }
   rtc=/soc/rtc@101000
   plic=/soc/interrupt-controller@c000000
   hart=$(read_dt /cpus/cpu@0/interrupt-controller phandle)
-  [[ $(python3 "$here/../fdt.py" get "$d/virt.dtb" "$rtc" compatible) == google,goldfish-rtc &&
+  [[ $(fdtget "$d/virt.dtb" "$rtc" compatible) == google,goldfish-rtc &&
      $(read_dt "$rtc" reg) == '0 101000 0 1000' ]]
   if [[ $topology == aplic-imsic ]]; then
     aplic=/soc/interrupt-controller@d000000
     imsic=/soc/interrupt-controller@28000000
     [[ $(read_dt "$rtc" interrupts) == 'b 4' &&
        $(read_dt "$rtc" interrupt-parent) == "$(read_dt "$aplic" phandle)" &&
-       $(python3 "$here/../fdt.py" get "$d/virt.dtb" "$aplic" compatible) == 'qemu,aplic riscv,aplic' &&
+       $(fdtget "$d/virt.dtb" "$aplic" compatible) == 'qemu,aplic riscv,aplic' &&
        $(read_dt "$aplic" reg) == '0 d000000 0 8000' &&
        $(read_dt "$aplic" riscv,num-sources) == 60 &&
        $(read_dt "$aplic" msi-parent) == "$(read_dt "$imsic" phandle)" &&
-       $(python3 "$here/../fdt.py" get "$d/virt.dtb" "$imsic" compatible) == 'qemu,imsics riscv,imsics' &&
+       $(fdtget "$d/virt.dtb" "$imsic" compatible) == 'qemu,imsics riscv,imsics' &&
        $(read_dt "$imsic" reg) == '0 28000000 0 1000' &&
        $(read_dt "$imsic" riscv,num-ids) == ff &&
        $(read_dt "$imsic" interrupts-extended) == "$hart 9" ]]
     if [[ $mode == no-ssaia ]]; then
-      read -ra extensions <<< "$(python3 "$here/../fdt.py" get "$d/virt.dtb" /cpus/cpu@0 riscv,isa-extensions)"
+      read -ra extensions <<< "$(fdtget "$d/virt.dtb" /cpus/cpu@0 riscv,isa-extensions)"
       kept=()
       for ext in "${extensions[@]}"; do if [[ $ext != ssaia ]]; then kept+=("$ext"); fi; done
       [[ ${#kept[@]} -lt ${#extensions[@]} ]]
-      python3 "$here/../fdt.py" put -t s "$d/virt.dtb" /cpus/cpu@0 riscv,isa-extensions "${kept[@]}"
+      fdtput -t s "$d/virt.dtb" /cpus/cpu@0 riscv,isa-extensions "${kept[@]}"
     elif [[ $mode == wrong-controller ]]; then
       # Route the RTC to the *machine* controller in the guest tree only.
-      python3 "$here/../fdt.py" put -t x "$d/virt.dtb" "$rtc" interrupt-parent "$(read_dt /soc/interrupt-controller@c000000 phandle)"
+      fdtput -t x "$d/virt.dtb" "$rtc" interrupt-parent "$(read_dt /soc/interrupt-controller@c000000 phandle)"
     fi
   else
     [[ $(read_dt "$rtc" interrupts) == b &&
@@ -83,8 +83,8 @@ for mode in "${modes[@]}"; do
     if [[ $n == 1 ]]; then [[ $(read_dt "$plic" interrupts-extended) == "$hart b $hart 9" ]]; fi
   fi
   if [[ $mode == wrong-rate ]]; then
-    freq=$(python3 "$here/../fdt.py" get -t u "$d/virt.dtb" /cpus timebase-frequency)
-    python3 "$here/../fdt.py" put -t u "$d/virt.dtb" /cpus timebase-frequency "$((freq * 2))"
+    freq=$(fdtget -t u "$d/virt.dtb" /cpus timebase-frequency)
+    fdtput -t u "$d/virt.dtb" /cpus timebase-frequency "$((freq * 2))"
   fi
   python3 -c 'import subprocess,sys; sys.exit(subprocess.run(sys.argv[1:], timeout=10).returncode)' \
     qemu-system-riscv64 -machine "virt,aia=$topology" "${cpu[@]}" -dtb "$d/virt.dtb" -rtc clock=vm \

@@ -1,4 +1,3 @@
-#if os(macOS)
 import Darwin
 import Foundation
 import TarwinArchHosted
@@ -52,8 +51,3 @@ guard value == 42, kernel.containsProcess(process) else { exit(26) }
 host.console("resumed faulting load; process survived")
 kernel.shutdown()
 exit(0)
-#else
-import Glibc
-
-exit(95)
-#endif

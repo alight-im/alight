@@ -14,13 +14,8 @@ struct NumberParts {
   var integerDigits: [UInt8] = []
   /// Whether the number has a nonzero fractional part.
   var hasFraction = false
-  /// Whether the integer part is too large for any supported integer type:
-  /// more than ``maximumIntegerDigits`` digits.
+  /// Whether the integer part is too large to track (more than 30 digits).
   var integerOverflow = false
-
-  /// The most digits a supported integer can have: `UInt128.max` and
-  /// `Int128.min` both have 39.
-  static let maximumIntegerDigits = 39
 
   /// Analyses `number`.
   init(_ number: Number) {
@@ -47,7 +42,7 @@ struct NumberParts {
     let point = whole.count + exponent
     var integer: [UInt8]
     if point >= digits.count {
-      if point > Self.maximumIntegerDigits {
+      if point > 30 {
         integerOverflow = true
         return
       }
@@ -135,9 +130,7 @@ extension ValueScalarDecodable where Self: FixedWidthInteger {
         } else if magnitude <= UInt64(Int64.max) {
           result = Self(exactly: -Int64(magnitude))
         } else {
-          // Below `Int64.min` but within 64 bits of magnitude: only a signed
-          // type wider than 64 bits (`Int128`) holds it.
-          result = Self.isSigned ? Self(exactly: magnitude).map { 0 - $0 } : nil
+          result = nil
         }
       } else {
         result = Self(exactly: magnitude)

@@ -3,7 +3,7 @@ import PackageDescription
 
 /// The AI SDK's release version, the same in its five packages. CI
 /// releases it when it names the current release week (RELEASES.md).
-let version: String = "26.12.1"
+let version: String = "26.10.4"
 
 let swiftSettings: [SwiftSetting] = [
   .enableUpcomingFeature("NonisolatedNonsendingByDefault"),
@@ -17,7 +17,7 @@ let errorCheck: [Target.PluginUsage] = [.plugin(name: "SwallowedErrorCheck", pac
 
 let package = Package(
   name: "AIOpenRouter",
-  platforms: [.macOS(.v26), .iOS(.v16), .tvOS(.v16), .watchOS(.v9)],
+  platforms: [.macOS(.v13), .iOS(.v16), .tvOS(.v16), .watchOS(.v9)],
   products: [.library(name: "AIOpenRouter", targets: ["AIOpenRouter"])],
   dependencies: [.package(path: "../ai-core"), .package(path: "../../model-board"), .package(path: "../openai"), .package(path: "../../swallowed-error-check")],
   targets: [

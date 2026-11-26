@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 import XCTest
 
@@ -7,8 +8,8 @@ import XCTest
 /// implementations, sector by sector with the TRFS tweak (LE sector index).
 final class EncryptedImageInteropTests: XCTestCase {
   static let key: [UInt8] =
-    sha256Bytes(Data("trfs-xref data key".utf8))
-    + sha256Bytes(Data("trfs-xref tweak key".utf8))
+    Array(SHA256.hash(data: Data("trfs-xref data key".utf8)))
+    + Array(SHA256.hash(data: Data("trfs-xref tweak key".utf8)))
   static let blocks = 32
   static let page0 = Data((0..<4096).map { UInt8(truncatingIfNeeded: $0 &* 7 &+ 3) })
   static let tail = Data((0..<1000).map { UInt8(truncatingIfNeeded: $0 &* 13 &+ 1) })
@@ -25,8 +26,8 @@ final class EncryptedImageInteropTests: XCTestCase {
   static var expect: [[String: Any]] {
     [
       ["path": "docs", "kind": "directory"],
-      ["path": "docs/report.bin", "kind": "file", "sha256": hex(sha256Bytes(fileBytes))],
-      ["path": "latest", "kind": "symlink", "sha256": hex(sha256Bytes(Data(link)))],
+      ["path": "docs/report.bin", "kind": "file", "sha256": hex(SHA256.hash(data: fileBytes))],
+      ["path": "latest", "kind": "symlink", "sha256": hex(SHA256.hash(data: Data(link)))],
     ]
   }
 
@@ -72,11 +73,9 @@ final class EncryptedImageInteropTests: XCTestCase {
     let pages = Pages()
     let disk = CipherDisk(pages.stage, image: sectors(ciphertext))
     var key = HostXts(Self.key)
-    let keyObject = key.keyObject
     return try withUnsafeMutablePointer(to: &key) { k in
       let media = try XCTUnwrap(
-        TrfsEncryptedMedia(io: disk, cipher: k, privatePage: pages.cache, ciphertext: pages.stage,
-          binding: disk.binding(keyObject: keyObject)))
+        TrfsEncryptedMedia(io: disk, cipher: k, privatePage: pages.cache, ciphertext: pages.stage))
       var v = TrfsVolume(media: media, scratch: pages.p[2])!
       guard v.mount(expected: root.digest) else { return false }
       guard case .directory(let dir) = v.lookup(1, name: Array("docs".utf8), in: root),
@@ -92,16 +91,14 @@ final class EncryptedImageInteropTests: XCTestCase {
     }
   }
 
-  func testTrfsCiphertextDecryptsWithPycaAndPython() throws {
+  func testTrfsCiphertextDecryptsWithPycaAndLibreSSL() throws {
     let ref = try Reference()
     let pages = Pages()
     let disk = CipherDisk(pages.stage, image: .init(repeating: Data(count: 4096), count: Self.blocks))
     var key = HostXts(Self.key)
-    let keyObject = key.keyObject
     let root: TrfsSnapshot = try withUnsafeMutablePointer(to: &key) { k in
       let media = try XCTUnwrap(
-        TrfsEncryptedMedia(io: disk, cipher: k, privatePage: pages.cache, ciphertext: pages.stage,
-          binding: disk.binding(keyObject: keyObject)))
+        TrfsEncryptedMedia(io: disk, cipher: k, privatePage: pages.cache, ciphertext: pages.stage))
       pages.p[3].initializeMemory(as: UInt8.self, repeating: 0)
       XCTAssertTrue(media.write(0, from: .init(pages.p[3])))
       XCTAssertTrue(media.write(1, from: .init(pages.p[3])))
@@ -110,8 +107,8 @@ final class EncryptedImageInteropTests: XCTestCase {
     }
     let cipher = image(disk.disk)
     let pyca = try external(ref, "pyca", "dec", cipher)
-    let pythonRef = try external(ref, "python", "dec", cipher)
-    XCTAssertEqual(pyca, pythonRef)
+    let libre = try external(ref, "libressl", "dec", cipher)
+    XCTAssertEqual(pyca, libre)
     let layout = try checkLayout(ref, pyca, root)
     print("layout check:", layout)
     let tail = try XCTUnwrap(
@@ -127,7 +124,7 @@ final class EncryptedImageInteropTests: XCTestCase {
     let (plain, root) = try plainImage()
     print("layout check:", try checkLayout(ref, plain, root))
     let pyca = try external(ref, "pyca", "enc", plain)
-    XCTAssertEqual(pyca, try external(ref, "python", "enc", plain))
+    XCTAssertEqual(pyca, try external(ref, "libressl", "enc", plain))
     XCTAssertTrue(try mountAndRead(pyca, root: root))
   }
 
@@ -139,9 +136,9 @@ final class EncryptedImageInteropTests: XCTestCase {
     let swappedKey = Array(Self.key[32...] + Self.key[..<32])
     let cases: [(String, Data)] = [
       ("tweak = sector + 1", try external(ref, "pyca", "enc", plain, tweak: "plus1")),
-      ("big-endian tweak", try external(ref, "python", "enc", plain, tweak: "be")),
+      ("big-endian tweak", try external(ref, "libressl", "enc", plain, tweak: "be")),
       ("key halves swapped", try external(ref, "pyca", "enc", plain, key: swappedKey)),
-      ("one tweak-key bit", try external(ref, "python", "enc", plain, key: flipped)),
+      ("one tweak-key bit", try external(ref, "libressl", "enc", plain, key: flipped)),
     ]
     for (name, c) in cases {
       XCTAssertFalse(try mountAndRead(c, root: root), name)
@@ -163,16 +160,14 @@ final class EncryptedImageInteropTests: XCTestCase {
     let ref = try Reference()
     for (zeroCipher, formats) in [(true, true), (false, false)] {
       let zeros = Data(count: 2 * 4096)
-      let anchors = zeroCipher ? try external(ref, "python", "enc", zeros) : zeros
+      let anchors = zeroCipher ? try external(ref, "libressl", "enc", zeros) : zeros
       let pages = Pages()
       let disk = CipherDisk(
         pages.stage, image: sectors(anchors) + .init(repeating: Data(count: 4096), count: 6))
       var key = HostXts(Self.key)
-      let keyObject = key.keyObject
       try withUnsafeMutablePointer(to: &key) { k in
         let media = try XCTUnwrap(
-          TrfsEncryptedMedia(io: disk, cipher: k, privatePage: pages.cache, ciphertext: pages.stage,
-          binding: disk.binding(keyObject: keyObject)))
+          TrfsEncryptedMedia(io: disk, cipher: k, privatePage: pages.cache, ciphertext: pages.stage))
         var v = TrfsVolume(media: media, scratch: pages.p[2])!
         XCTAssertEqual(v.formatBlank(), formats)
       }

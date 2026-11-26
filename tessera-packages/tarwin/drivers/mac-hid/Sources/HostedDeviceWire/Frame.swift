@@ -57,6 +57,4 @@ public enum HIDKind {
   public static let tablet: UInt16 = 3
   public static let gesture: UInt16 = 4
   public static let leds: UInt16 = 5
-  public static let consumer: UInt16 = 6
-  public static let touch: UInt16 = 7
 }

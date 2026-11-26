@@ -75,26 +75,4 @@ public struct GuestMSIX {
     entries[vector].pending = false
     return true
   }
-
-  /// Replace the whole table (a restored snapshot). Nothing is delivered:
-  /// a pending vector stays pending until the guest unmasks it or the
-  /// device signals again, as it was when the state was taken.
-  mutating func restore(
-    enabled: Bool, functionMasked: Bool,
-    entries restored: [(address: UInt64, data: UInt32, masked: Bool, pending: Bool)]
-  ) -> Bool {
-    guard restored.count == entries.count, restored.allSatisfy({ $0.address & 3 == 0 }) else {
-      return false
-    }
-    // A vector that could have been delivered would not be pending.
-    if enabled && !functionMasked, restored.contains(where: { $0.pending && !$0.masked }) {
-      return false
-    }
-    entries = restored.map {
-      Entry(address: $0.address, data: $0.data, masked: $0.masked, pending: $0.pending)
-    }
-    self.enabled = enabled
-    self.functionMasked = functionMasked
-    return true
-  }
 }

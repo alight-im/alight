@@ -1,4 +1,3 @@
-#if os(macOS)
 import Dispatch
 import Foundation
 
@@ -62,4 +61,3 @@ public struct HostPlatform: Sendable {
       memoryPressure: HostMemoryPressure(callback: onMemoryPressure), devices: HostDeviceRegistry())
   }
 }
-#endif

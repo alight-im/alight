@@ -1,4 +1,3 @@
-import CTarwinTaskGate
 import Darwin
 import TarwinTaskProtocol
 
@@ -6,9 +5,6 @@ struct TaskRuntime {
   private struct ThreadSlot {
     var id: UInt64 = 0
     var port: mach_port_t = 0
-    var reply: mach_port_t = 0
-    var pthread: pthread_t?
-    var scheduling = tarwin_task_scheduling_state()
   }
 
   static func snapshot(address: UInt64, size: UInt64) -> TaskCommandReply {
@@ -93,9 +89,7 @@ struct TaskRuntime {
         mach_task_self_, &address, length, 0, VM_FLAGS_FIXED | VM_FLAGS_OVERWRITE, 0, 0, 0,
         VM_PROT_NONE, VM_PROT_NONE, VM_INHERIT_NONE)
     case .createThread(let id, let entry, let argument, let stack, let tls):
-      guard id != 0, threadIndex(id) == nil,
-        Self.containsGuestByte(entry), Self.containsGuestByte(stack), Self.containsGuestByte(tls)
-      else { return KERN_INVALID_ARGUMENT }
+      guard id != 0, threadIndex(id) == nil else { return KERN_INVALID_ARGUMENT }
       guard let index = (0..<threads.count).first(where: { threads[$0].port == 0 }) else {
         return KERN_RESOURCE_SHORTAGE
       }
@@ -114,10 +108,6 @@ struct TaskRuntime {
       guard pthread_attr_setdetachstate(&attributes, PTHREAD_CREATE_DETACHED) == 0 else {
         return KERN_FAILURE
       }
-      // Overrides raise QoS but cannot lower the inherited pthread base.
-      guard pthread_attr_set_qos_class_np(&attributes, QOS_CLASS_BACKGROUND, 0) == 0 else {
-        return KERN_FAILURE
-      }
       // libSystem's Mach wrappers need Darwin thread-local state even on a guest thread.
       var pthread: pthread_t?
       guard pthread_create_suspended_np(&pthread, &attributes, { _ in nil }, nil) == 0,
@@ -134,12 +124,10 @@ struct TaskRuntime {
       }
       gate.register(index: index, thread: thread, id: id, tls: tls, reply: reply)
       registered = true
-      threads[index] = ThreadSlot(id: id, port: thread, reply: reply, pthread: pthread)
+      threads[index] = ThreadSlot(id: id, port: thread)
       return KERN_SUCCESS
     case .setThreadState(let id, let requested):
-      guard let index = threadIndex(id),
-        Self.containsGuestByte(requested.pc), Self.containsGuestByte(requested.stack)
-      else { return KERN_INVALID_ARGUMENT }
+      guard let index = threadIndex(id) else { return KERN_INVALID_ARGUMENT }
       var state = arm_thread_state64_t()
       withUnsafeMutableBytes(of: &state.__x) { destination in
         for i in 0..<29 { destination.storeBytes(of: requested.registers[i], toByteOffset: i * 8, as: UInt64.self) }
@@ -156,22 +144,6 @@ struct TaskRuntime {
     case .resumeThread(let id):
       guard let index = threadIndex(id) else { return KERN_INVALID_ARGUMENT }
       return thread_resume(threads[index].port)
-    case .terminateThread(let id):
-      guard let index = threadIndex(id) else { return KERN_INVALID_ARGUMENT }
-      let status = thread_terminate(threads[index].port)
-      if status == KERN_SUCCESS {
-        tarwin_task_release_policy(&threads[index].scheduling)
-        _ = mach_port_mod_refs(mach_task_self_, threads[index].reply, MACH_PORT_RIGHT_RECEIVE, -1)
-        threads[index] = ThreadSlot()
-        gate.unregister(index: index)
-      }
-      return status
-    case .setThreadPolicy(let id, let policy, let period, let computation, let constraint):
-      guard let index = threadIndex(id), let pthread = threads[index].pthread else {
-        return KERN_INVALID_ARGUMENT
-      }
-      return tarwin_task_apply_policy(
-        pthread, &threads[index].scheduling, policy, period, computation, constraint)
     case .terminate:
       return KERN_SUCCESS
     case .snapshot, .threadIdentity, .readMemory, .writeMemory:
@@ -186,10 +158,6 @@ struct TaskRuntime {
   private static func containsGuestPages(address: UInt64, length: UInt64) -> Bool {
     TaskWindow.contains(address: address, length: length)
       && address < TaskGatePage.address && length <= TaskGatePage.address - address
-  }
-
-  private static func containsGuestByte(_ address: UInt64) -> Bool {
-    address >= TaskWindow.base && address < TaskGatePage.address
   }
 
   private static func set(_ state: arm_thread_state64_t, on thread: mach_port_t) -> kern_return_t {

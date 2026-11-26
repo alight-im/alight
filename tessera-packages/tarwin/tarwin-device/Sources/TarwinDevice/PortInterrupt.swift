@@ -7,7 +7,6 @@ import TarwinIoCompletion
 public struct PortInterrupt: ~Copyable {
   public private(set) var line: DriverInterrupt
   private let object: UInt64, vector: UInt32
-  private var boundKey: UInt64 = 0
   private var pending: IoReservation?
   private(set) var revoking = false
   public init(object: UInt64, epoch: UInt64, vector: UInt32) {
@@ -25,15 +24,13 @@ public struct PortInterrupt: ~Copyable {
       let r = IoReservation(port: port, object: object, key: key, kind: 11, ports: &ports)
     else { return false }
     pending = consume r
-    boundKey = key
     if line.state == .delivered { return line.complete(epoch, unmask) }
     unmask()
     return true
   }
 
   public mutating func interrupt<P: IoPorts & ~Copyable>(
-    at now: UInt64, ports: inout P, acknowledgeAndMask: () -> Void,
-    record: (DeviceRecordingPayload) -> Void = { _ in }
+    at now: UInt64, ports: inout P, acknowledgeAndMask: () -> Void
   ) -> Bool {
     if revoking {
       acknowledgeAndMask()
@@ -53,7 +50,6 @@ public struct PortInterrupt: ~Copyable {
       line.revoke({})
       return false
     }
-    record(.interrupt(vector: v, object: object, key: boundKey, outcome: .completed))
     return true
   }
 

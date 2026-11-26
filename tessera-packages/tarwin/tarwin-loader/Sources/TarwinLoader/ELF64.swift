@@ -2,8 +2,6 @@
 public struct ImageNotes {
   public fileprivate(set) var buildID: Range<Int>?
   public fileprivate(set) var signature: Range<Int>?
-  var buildIDRecord: Range<Int>?
-  var signatureRecord: Range<Int>?
   public fileprivate(set) var entitlements: Range<Int>?
   public fileprivate(set) var train: Range<Int>?
   public fileprivate(set) var target: Range<Int>?
@@ -11,7 +9,7 @@ public struct ImageNotes {
   public fileprivate(set) var profile: Range<Int>?
 
   fileprivate mutating func capture(_ kind: UInt32, _ extent: Range<Int>) -> Bool {
-    guard (1...7).contains(kind) else { return false }
+    guard (1...7).contains(kind) else { return true }
     guard !extent.isEmpty else { return false }
     switch kind {
     case 1 where buildID == nil && extent.count == 32: buildID = extent
@@ -61,7 +59,6 @@ struct ELFReader {
     let end = extent.upperBound
     while pos < end {
       guard end - pos >= 12 else { return false }
-      let record = pos
       let names = Int(u32(pos))
       let size = Int(u32(pos + 4))
       let kind = u32(pos + 8)
@@ -69,16 +66,11 @@ struct ELFReader {
       let namePad = (names + 3) & ~3
       let descPad = (size + 3) & ~3
       guard namePad + descPad <= end - pos else { return false }
-      for i in (pos + names)..<(pos + namePad) where bytes[i] != 0 { return false }
-      let desc = pos + namePad
-      for i in (desc + size)..<(desc + descPad) where bytes[i] != 0 { return false }
-      let recordEnd = pos + namePad + descPad
       if names == 8 && u64(pos) == 0x0061_7265_7373_6554 {
+        let desc = pos + namePad
         guard notes.capture(kind, desc..<(desc + size)) else { return false }
-        if kind == 1 { notes.buildIDRecord = record..<recordEnd }
-        if kind == 2 { notes.signatureRecord = record..<recordEnd }
       }
-      pos = recordEnd
+      pos += namePad + descPad
     }
     return true
   }
@@ -104,8 +96,7 @@ func inspectLayout(
   _ bytes: UnsafeRawBufferPointer, target: UInt16, addressLimit: UInt64,
   finalized: Bool, requiresEntry: Bool, requiresLoaderRecords: Bool
 ) -> InspectedImage? {
-  guard bytes.count >= 64, relocationExtent(bytes.baseAddress, bytes.count) != nil else { return nil }
-  for index in 9..<16 where bytes[index] != 0 { return nil }
+  guard bytes.count >= 64 else { return nil }
   let r = ELFReader(bytes: bytes)
   let header = ImageHeader(
     magic: r.u32(0), wordClass: bytes[4], encoding: bytes[5], identVersion: bytes[6],
@@ -117,10 +108,6 @@ func inspectLayout(
   var mappedEntry = !requiresEntry && entry == 0
   var nextFilePage: UInt64 = 0
   var noteBudget = size
-  // Only the minimum note offset is needed at the end: every note must begin
-  // after the final rounded PT_LOAD file page, so the lowest one proves the
-  // whole set without building an input-sized array in the kernel loader.
-  var firstNoteOffset: UInt64?
   var notes = ImageNotes()
   var order = LoadOrder(afterLastPage: 0, seen: false)
   let start = Int(header.programOffset)
@@ -147,46 +134,23 @@ func inspectLayout(
         mappedEntry = true
       }
     case 4:
-      // IMAGE-WIRE places Tessera notes in non-loaded file bytes. Their
-      // program header therefore carries no image virtual address; a nonzero
-      // one is not an alternate placement or execution permission.
-      guard r.u64(at + 16) == 0, offset & 3 == 0,
-        imageContains(size, offset, length), length <= noteBudget,
+      guard offset & 3 == 0, imageContains(size, offset, length), length <= noteBudget,
         r.readNotes(Int(offset)..<Int(offset + length), &notes)
       else { return nil }
-      if let current = firstNoteOffset {
-        firstNoteOffset = min(current, offset)
-      } else {
-        firstNoteOffset = offset
-      }
       noteBudget -= length
     default: break
     }
   }
-  guard order.seen, mappedEntry, let buildIDRecord = notes.buildIDRecord,
-    let firstNoteOffset, firstNoteOffset >= nextFilePage,
-    UInt64(buildIDRecord.lowerBound) >= nextFilePage,
+  guard order.seen, mappedEntry, notes.buildID != nil,
     notes.entitlements != nil, notes.train != nil, notes.target != nil, notes.profile != nil,
-    finalized || notes.finalizer == nil, !finalized || notes.finalizer != nil
+    !finalized || notes.finalizer != nil
   else { return nil }
-  if let signatureRecord = notes.signatureRecord,
-    UInt64(signatureRecord.lowerBound) < nextFilePage
-  { return nil }
   let programs = start..<end
-  guard r.validSectionInventory(programs: programs) else { return nil }
-  let structural = InspectedImage(
-    entry: entry, notes: notes, programHeaders: programs, loaderRecords: nil)
-  // PT_GNU_RELRO is image structure, not a hint installation may reinterpret:
-  // malformed ordering, coverage or file displacement fails the same immutable
-  // image before signature admission or any loader record is consumed.
-  guard ImageRelroCursor(structural, file: bytes, addressLimit: addressLimit) != nil else {
-    return nil
-  }
   switch r.findMetadataSection(".tirload", programs: programs, unloaded: false) {
   case .invalid: return nil
   case .absent:
     guard !requiresLoaderRecords else { return nil }
-    return structural
+    return InspectedImage(entry: entry, notes: notes, programHeaders: programs, loaderRecords: nil)
   case .found(let extent):
     return InspectedImage(
       entry: entry, notes: notes, programHeaders: programs, loaderRecords: extent)

@@ -70,9 +70,7 @@ public struct KernelRandom: ~Copyable {
       for i in 0..<64 { buf[i] = bootSeed[i] }
       for i in 0..<32 { buf[64 + i] = hardware[i] }
       Self.suffix(.init(rebasing: buf[96...]), generation, policy)
-      let derived = deriveSmallBlakeKey(context: "Tarwin 1.0 kernel random boot", material: .init(buf))
-      volatileZeroBytes(buf)
-      return derived
+      return deriveSmallBlakeKey(context: "Tarwin 1.0 kernel random boot", material: .init(buf))
     }
     guard let cv else { return nil }
     stream = ChaChaStream(keyWords: Self.words(cv))
@@ -105,24 +103,17 @@ public struct KernelRandom: ~Copyable {
       stream.fill(.init(rebasing: buf[..<32]))
       for i in 0..<32 { buf[32 + i] = hardware[i] }
       Self.suffix(.init(rebasing: buf[64...]), generation, policy)
-      let derived = deriveSmallBlakeKey(context: "Tarwin 1.0 kernel random reseed", material: .init(buf))
-      volatileZeroBytes(buf)
-      return derived
+      return deriveSmallBlakeKey(context: "Tarwin 1.0 kernel random reseed", material: .init(buf))
     }
     guard let cv else {
       epoch = nil
       return false
     }
-    stream.erase()
     stream = ChaChaStream(keyWords: Self.words(cv))
     epoch = generation
     remainingBlocks = Self.blocksPerSample
     return true
   }
-  /// Produce output without blocking. The caller holds the kernel RNG lock;
-  /// reseeding is a separate sleepable operation, so filling the already
-  /// seeded stream is valid where interrupts are masked.
-  @_semantics("tarwin.context.any")
   public mutating func fill(_ output: UnsafeMutableRawBufferPointer, generation: RandomEpoch?)
     -> Bool
   {
@@ -130,7 +121,7 @@ public struct KernelRandom: ~Copyable {
       epoch = nil
       return false
     }
-    let blocks = stream.freshBlockCount(for: output.count)
+    let blocks = output.count / 32 + (output.count % 32 == 0 ? 0 : 1)
     guard blocks <= remainingBlocks else { return false }
     remainingBlocks -= blocks
     stream.fill(output)

@@ -40,9 +40,7 @@ internal struct SequencedBatch: Sendable, Equatable {
     let sequence = try reader.readVarint()
     let count = try reader.readLength()
     var operations: [WriteOperation] = []
-    // Each operation takes at least one byte: never reserve for more than the
-    // payload holds, whatever an untrusted count claims.
-    operations.reserveCapacity(min(count, data.count))
+    operations.reserveCapacity(count)
     for _ in 0..<count {
       switch try reader.readByte() {
       case 1:

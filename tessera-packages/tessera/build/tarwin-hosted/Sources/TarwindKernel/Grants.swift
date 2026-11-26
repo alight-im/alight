@@ -91,9 +91,7 @@ extension Tarwind {
         let header = state.arena.store(consume value)
         state.headers.append(header)
         defer { if header.pointee.release() == .destroy { state.retired.append(UnsafePointer(header)) } }
-        guard case .installed(let handle) = record.withHandlesWriter({ table in
-          table.install(UnsafePointer(header), rights: rights.rawValue)
-        })
+        guard case .installed(let handle) = record.table.pointee.install(UnsafePointer(header), rights: rights.rawValue)
         else { throw TarwindError.unavailable }
         record.namespaces[header.pointee.koid] = NamespaceGrant(volume: volume, path: path)
         return handle

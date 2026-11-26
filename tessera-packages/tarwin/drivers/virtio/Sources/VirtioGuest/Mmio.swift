@@ -23,9 +23,8 @@ public enum MmioFeatures: Equatable {
   case negotiated(UInt64)
 }
 public func negotiateMmio(
-  _ deviceId: UInt32, _ deviceBits: UInt64, _ read: (UInt32) -> UInt32,
-  _ write: (UInt32, UInt32) -> Void,
-  deviceBitsForOffered: ((UInt64) -> UInt64)? = nil, _ resetTimedOut: () -> Bool
+  _ deviceId: UInt32, _ deviceBits: UInt32, _ read: (UInt32) -> UInt32,
+  _ write: (UInt32, UInt32) -> Void, _ resetTimedOut: () -> Bool
 ) -> MmioFeatures {
   if deviceId == 0 || read(0) != 0x7472_6976 || read(4) != 2 || read(8) != deviceId {
     return .unavailable
@@ -38,9 +37,7 @@ public func negotiateMmio(
   let low = read(0x10)
   write(0x14, 1)
   let high = read(0x10)
-  let offered = (UInt64(high) << 32) | UInt64(low)
-  let features = isolatedSplitFeatures(
-    offered, deviceBitsForOffered.map { $0(offered) } ?? deviceBits)
+  let features = isolatedSplitFeatures((UInt64(high) << 32) | UInt64(low), deviceBits)
   if features == 0 {
     write(0x70, 0x83)
     return .unavailable

@@ -8,16 +8,6 @@ public enum SchedClass {
   public static let deadline: UInt8 = 6
 }
 
-@_semantics("tarwin.context.any")
-func starvationBound(_ qos: UInt8) -> UInt64 {
-  switch qos {
-  case SchedClass.normal: return 100_000_000
-  case SchedClass.utility: return 250_000_000
-  case SchedClass.background: return 1_000_000_000
-  default: return 0
-  }
-}
-
 public struct DispatchKey {
   public let qos: UInt8
   public let readySince: UInt64
@@ -28,21 +18,21 @@ public struct DispatchKey {
   public let remainingBudget: UInt64
   public let threadId: UInt64
 
-  @_semantics("tarwin.context.any")
   public func effective() -> UInt8 {
     if qos == SchedClass.deadline && remainingBudget == 0 { return SchedClass.interactive }
     return qos
   }
 
-  @_semantics("tarwin.context.any")
   public func starvationWait(_ now: UInt64) -> UInt64 {
-    let bound = starvationBound(qos)
-    if bound == 0 || now < readySince || now - readySince <= bound { return 0 }
-    // Oldest strictly violated bound first.
-    return now - readySince - bound
+    var bound: UInt64 = 0
+    if qos == SchedClass.normal { bound = 100_000_000 }
+    if qos == SchedClass.utility { bound = 250_000_000 }
+    if qos == SchedClass.background { bound = 1_000_000_000 }
+    if bound == 0 || now < readySince || now - readySince < bound { return 0 }
+    // Oldest violated bound first. Nonzero includes an exact-bound wait.
+    return now - readySince - bound + 1
   }
 
-  @_semantics("tarwin.context.any")
   public init(
     qos: UInt8, readySince: UInt64, virtualStart: UInt64, virtualDeadline: UInt64,
     classVirtualTime: UInt64, absoluteDeadline: UInt64, remainingBudget: UInt64, threadId: UInt64
@@ -60,15 +50,7 @@ public struct DispatchKey {
 
 // Strict ordering on runnable candidates on one CPU. The selected thread's
 // readySince resets after its quantum. Class clocks come from the run queue.
-@_semantics("tarwin.context.any")
 public func dispatchBefore(_ a: DispatchKey, _ b: DispatchKey, _ now: UInt64) -> Bool {
-  dispatchBefore(a, b, now, highestClass: max(a.effective(), b.effective()))
-}
-
-@_semantics("tarwin.context.any")
-func dispatchBefore(
-  _ a: DispatchKey, _ b: DispatchKey, _ now: UInt64, highestClass: UInt8
-) -> Bool {
   let aq = a.effective()
   let bq = b.effective()
   if aq == SchedClass.deadline || bq == SchedClass.deadline {
@@ -76,8 +58,8 @@ func dispatchBefore(
     if a.absoluteDeadline != b.absoluteDeadline { return a.absoluteDeadline < b.absoluteDeadline }
     return a.threadId < b.threadId
   }
-  let aw = aq < highestClass ? a.starvationWait(now) : 0
-  let bw = bq < highestClass ? b.starvationWait(now) : 0
+  let aw = a.starvationWait(now)
+  let bw = b.starvationWait(now)
   if aw != bw { return aw > bw }
   if aq != bq { return aq > bq }
   let ae = a.virtualStart <= a.classVirtualTime
@@ -91,7 +73,6 @@ func dispatchBefore(
 
 // Nanoseconds charged in a single 1–20 ms request, scaled by base weight 17.
 // Relative priorities −16…15 map monotonically to weights 1…32.
-@_semantics("tarwin.context.any")
 public func virtualSlice(_ sliceNs: UInt64, _ relativePriority: Int) -> UInt64 {
   if sliceNs < 1_000_000 || sliceNs > 20_000_000 { return 0 }
   if relativePriority < -16 || relativePriority > 15 { return 0 }

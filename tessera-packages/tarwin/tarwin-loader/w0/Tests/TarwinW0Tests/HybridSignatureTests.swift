@@ -19,34 +19,24 @@ final class HybridSignatureTests: XCTestCase {
     }
     let envelope = try Data(contentsOf: root.appendingPathComponent("BOOT.SIG"))
     var work = [Int32](repeating: 0, count: 2048)
-    func verifyResult(
-      _ message: Data, _ envelope: Data, _ key: Data, workspace: Int = 2048
-    ) -> TarwinW0Verify.HybridSignatureVerificationResult {
+    func verify(_ message: Data, _ envelope: Data, _ key: Data, workspace: Int = 2048) -> Bool {
       message.withUnsafeBytes { msg in envelope.withUnsafeBytes { sig in
         key.withUnsafeBytes { keys in work.withUnsafeMutableBufferPointer {
-          TarwinW0Verify.hybridSignatureVerification(message: msg, envelope: sig,
+          verifyHybridSignature(message: msg, envelope: sig,
             ed25519Key: .init(rebasing: keys[52..<84]),
             mldsa65Key: .init(rebasing: keys[84..<2036]),
             work: .init(start: $0.baseAddress, count: workspace))
         } }
       } }
     }
-    func verify(_ message: Data, _ envelope: Data, _ key: Data, workspace: Int = 2048) -> Bool {
-      verifyResult(message, envelope, key, workspace: workspace) == .valid
-    }
-    XCTAssertEqual(verifyResult(message, envelope, pin), .valid)
     XCTAssertTrue(verify(message, envelope, pin))
-    XCTAssertEqual(verifyResult(Data(), Data(), pin), .invalid)
     XCTAssertFalse(verify(Data(), Data(), pin))
-    XCTAssertEqual(verifyResult(message, envelope, pin, workspace: 0), .invalid)
     XCTAssertFalse(verify(message, envelope, pin, workspace: 0))
     var changed = message; changed[0] ^= 1
-    XCTAssertEqual(verifyResult(changed, envelope, pin), .signatureInvalid)
     XCTAssertFalse(verify(changed, envelope, pin))
     var wrongKey = pin; wrongKey[84] ^= 1
     XCTAssertFalse(verify(message, envelope, wrongKey))
     var changedSignature = envelope; changedSignature[changedSignature.count - 1] ^= 1
-    XCTAssertEqual(verifyResult(message, changedSignature, pin), .signatureInvalid)
     XCTAssertFalse(verify(message, changedSignature, pin))
   }
 }

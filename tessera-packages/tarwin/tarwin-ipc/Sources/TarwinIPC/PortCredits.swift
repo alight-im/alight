@@ -2,12 +2,6 @@
 // so a completion (including cancellation) never needs to allocate. The
 // shared completion ring has its own space; do not recycle the credit until
 // the record is published there or dequeued directly.
-/// A port's completion capacity accounting: reservations taken at
-/// submission time against the bounded capacity, so a completion —
-/// including a cancellation — never needs to allocate. A credit is not
-/// recycled until its record is published in the shared ring or dequeued
-/// directly, which is what makes a full completion ring hold completions
-/// in the kernel without losing any (Tarwin §10.5 rule 4).
 public struct PortCredits {
   public let capacity: UInt32
   public internal(set) var pending: UInt32

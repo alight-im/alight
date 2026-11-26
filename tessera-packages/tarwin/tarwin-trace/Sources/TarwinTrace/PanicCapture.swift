@@ -14,24 +14,21 @@ public protocol PanicSnapshots {
   func traceByte(_ offset: UInt64) -> UInt8
 }
 
-// TLV 5 is the twelve-byte TARWIN-P cause and is first. TLV 1: cpu:u32,
-// the capture status byte and any architecture register bytes; TLV 2:
-// cpu:u32, backtrace PCs:u64; TLVs 3 and 4: newest
-// log and trace bytes. Integers are little endian. Reserve record headers
-// for *every* CPU before obtaining payload data. A missing CPU snapshot
-// never becomes a successful all-CPU panic capture.
+// TLV 1: cpu:u32, register bytes; TLV 2: cpu:u32, backtrace PCs:u64;
+// TLVs 3 and 4: newest log and trace bytes. Integers are little endian.
+// Reserve record headers for *every* CPU before obtaining payload data. A
+// missing CPU snapshot never becomes a successful all-CPU panic capture.
 public func capturePanic(
-  _ cause: TarwinDiagnostic, _ snapshots: some PanicSnapshots, capacity: UInt64,
+  _ snapshots: some PanicSnapshots, capacity: UInt64,
   put: (UInt64, UInt8) -> Void, persist: () -> Void,
   mirrorCommitted: (UInt64) -> Bool
 ) -> PanicCaptureResult {
-  guard cause.area == .panic, cause.response == .panicKernel else { return .unavailable }
   let cpus = snapshots.cpuCount
   guard cpus > 0 && cpus <= 4096 else { return .unavailable }
   let limit = min(capacity, PanicLayout.maxBytes)
   let logs = snapshots.logBytes
   let traces = snapshots.traceBytes
-  var needed = PanicLayout.header + PanicLayout.causeRecordBytes + UInt64(cpus) * 18 + 10
+  var needed = PanicLayout.header + UInt64(cpus) * 18 + 10
   let tailMinimum = min(logs, 1) + min(traces, 1)
   guard needed + tailMinimum <= limit else { return .unavailable }
   var extraFrames: UInt64 = 0
@@ -39,16 +36,6 @@ public func capturePanic(
     let bytes = snapshots.registerByteCount(cpu: cpu)
     let frames = snapshots.frameCount(cpu: cpu)
     guard bytes > 0, frames <= 256 else { return .unavailable }
-    let status = snapshots.registerByte(cpu: cpu, offset: 0)
-    if status == PanicLayout.offlineStatus || status == PanicLayout.unresponsiveStatus {
-      guard bytes == 1 else { return .unavailable }
-    } else if status >= PanicLayout.capturedStopSourceLowest
-      && status <= PanicLayout.capturedStopSourceHighest
-    {
-      guard bytes > 1 else { return .unavailable }
-    } else {
-      return .unavailable
-    }
     let first = min(frames, 1)
     needed += UInt64(bytes) + UInt64(first) * 8
     extraFrames += UInt64(frames - first)
@@ -59,11 +46,7 @@ public func capturePanic(
   var assigned: UInt64 = 0
 
   var writer = PanicWriter(capacity: limit)
-  guard writer.begin(cpuCount: UInt64(cpus), put, persist),
-    writer.section(
-      PanicLayout.causeKind, PanicLayout.causeBytes,
-      { cause.codeByte($0) }, put)
-  else { return .unavailable }
+  guard writer.begin(put, persist) else { return .unavailable }
   for cpu in 0..<cpus {
     let registers = UInt64(snapshots.registerByteCount(cpu: cpu))
     guard

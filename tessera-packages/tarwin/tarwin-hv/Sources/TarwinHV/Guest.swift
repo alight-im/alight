@@ -1,52 +1,6 @@
-import TarwinHVNested
-
 // §23. Policy inputs come from kernel-owned objects and the intersection of host CPU capabilities.
 public enum HvError: Error {
-  case ok, accessDenied, featureUnavailable, invalid, limit, busy, wrongThread, outOfMemory
-}
-
-public enum GuestArchitecture {
-  case aarch64, x64, rv64
-}
-
-public enum GuestInterruptControllerKind {
-  case vGicv3Its, localApic, aiaImsic
-}
-
-/// The public shape of §23.3's create configuration. CPU-feature bits remain
-/// an architecture-specific host intersection; this type validates only facts
-/// that are independent of one CPU model. Admission compares the result with
-/// kernel-discovered capabilities, never with a VMM's claim.
-public struct VirtualMachineConfiguration {
-  public let architecture: GuestArchitecture
-  public let interruptController: GuestInterruptControllerKind
-  public let addressBits: UInt64
-  public let cpuFeatures: UInt64
-  public let nested: Bool
-  public let confidential: Bool
-
-  public init?(
-    architecture: GuestArchitecture,
-    interruptController: GuestInterruptControllerKind,
-    addressBits: UInt64,
-    cpuFeatures: UInt64,
-    nested: Bool,
-    confidential: Bool
-  ) {
-    guard addressBits != 0 && addressBits <= 63 else { return nil }
-    switch (architecture, interruptController) {
-    case (.aarch64, .vGicv3Its), (.x64, .localApic), (.rv64, .aiaImsic):
-      break
-    default:
-      return nil
-    }
-    self.architecture = architecture
-    self.interruptController = interruptController
-    self.addressBits = addressBits
-    self.cpuFeatures = cpuFeatures
-    self.nested = nested
-    self.confidential = confidential
-  }
+  case ok, accessDenied, featureUnavailable, invalid, limit, busy, wrongThread
 }
 
 public struct GuestCapabilities {
@@ -59,16 +13,11 @@ public struct GuestCapabilities {
   public let nestedConfidential: Bool
   public let addressBits: UInt64
   public let cpuFeatures: UInt64
-  /// The one nested-virtualization control architecture every processor
-  /// implements. It is nil when nesting is absent, unclassified, or not
-  /// uniform machine-wide; a machine admitted as nested through the composed
-  /// capability set always has one.
-  public let nestedArchitecture: NestedArchitecture?
 
   public init(
     stageTwo: Bool, interruptController: Bool, architecturalTimer: Bool, nested: Bool,
     confidential: Bool, attestation: Bool, nestedConfidential: Bool, addressBits: UInt64,
-    cpuFeatures: UInt64, nestedArchitecture: NestedArchitecture? = nil
+    cpuFeatures: UInt64
   ) {
     self.stageTwo = stageTwo
     self.interruptController = interruptController
@@ -79,7 +28,6 @@ public struct GuestCapabilities {
     self.nestedConfidential = nestedConfidential
     self.addressBits = addressBits
     self.cpuFeatures = cpuFeatures
-    self.nestedArchitecture = nestedArchitecture
   }
 }
 
@@ -99,28 +47,6 @@ public func admitGuest(
     return .featureUnavailable
   }
   return .ok
-}
-
-public func admitGuest(
-  _ host: GuestCapabilities, _ configuration: VirtualMachineConfiguration,
-  _ hasEntitlement: Bool, _ hasResource: Bool, _ liveMachines: UInt64
-) -> HvError {
-  // Validate the architecture's feature-group closure before asking whether
-  // the host intersection contains it. Unknown or half-formed groups are
-  // invalid input; well-formed but unavailable groups are feature evidence.
-  guard validGuestCPUFeatureWord(configuration.architecture, word: configuration.cpuFeatures)
-  else { return .invalid }
-  let admission = admitGuest(
-    host, configuration.addressBits, configuration.cpuFeatures, configuration.nested,
-    configuration.confidential, hasEntitlement, hasResource, liveMachines)
-  guard admission == .ok, configuration.nested else { return admission }
-  guard let nestedArchitecture = host.nestedArchitecture else { return .featureUnavailable }
-  switch (configuration.architecture, nestedArchitecture) {
-  case (.aarch64, .aarch64), (.x64, .x64VMX), (.x64, .x64SVM), (.rv64, .rv64):
-    return .ok
-  default:
-    return .featureUnavailable
-  }
 }
 
 public func admitAssignment(
@@ -171,22 +97,10 @@ public enum GuestExit {
   case mmio, portIo, hypercall, systemRegister, wait, exception, debug, shutdown, reset, canceled
 }
 public enum RunAction { case enter, cancel, deny, busy }
-/// `RunAction` for a vCPU whose in-kernel controller is consulted at entry.
-/// `block`: the guest is waiting for an interrupt and none is deliverable;
-/// the caller sleeps until `interruptArrived` or `requestExitEffect` says
-/// to wake it, then asks again.
-public enum IdleRunAction { case enter, cancel, deny, busy, block }
-/// What a caller of `requestExit` owes the vCPU's thread.
-public enum ExitRequestEffect { case latched, kick, wake }
 public struct VirtualCpuState {
   public let creator: UInt64
   public internal(set) var running: Bool = false
   public internal(set) var exitRequested: Bool = false
-  /// The last exit was wait-for-interrupt and the guest has not been
-  /// entered since.
-  public internal(set) var waiting: Bool = false
-  /// The creator is asleep inside `run` on a waiting guest.
-  public internal(set) var blocked: Bool = false
 
   public init(creator: UInt64) {
     self.creator = creator
@@ -209,64 +123,18 @@ public struct VirtualCpuState {
   }
   public mutating func finish(_ reason: GuestExit) -> GuestExit {
     running = false
-    waiting = reason == .wait
     if exitRequested {
       exitRequested = false
       return .canceled
     }
     return reason
   }
-
-  /// `begin` for a vCPU with an in-kernel interrupt controller.
-  /// `interruptPending` is the controller's answer, read under the same
-  /// lock, to "is anything deliverable to this vCPU now". A guest that
-  /// stopped at wait-for-interrupt is entered only when it is; otherwise
-  /// the creator blocks, so a VMM that re-enters an idle guest does not
-  /// spin. A cancellation leaves the guest waiting.
-  public mutating func begin(_ thread: UInt64, interruptPending: Bool) -> IdleRunAction {
-    if thread != creator { return .deny }
-    if running { return .busy }
-    blocked = false
-    if exitRequested {
-      exitRequested = false
-      return .cancel
-    }
-    if waiting && !interruptPending {
-      blocked = true
-      return .block
-    }
-    waiting = false
-    running = true
-    return .enter
-  }
-
-  /// The controller made an interrupt deliverable to this vCPU. True when
-  /// its creator is blocked and must be woken; the caller wakes it after
-  /// dropping the lock.
-  public mutating func interruptArrived() -> Bool {
-    let wake = blocked
-    blocked = false
-    return wake
-  }
-
-  /// `requestExit` for a vCPU that may be blocked rather than in the guest.
-  public mutating func requestExitEffect() -> ExitRequestEffect {
-    exitRequested = true
-    if running { return .kick }
-    if blocked {
-      blocked = false
-      return .wake
-    }
-    return .latched
-  }
 }
 
-/// Whether a machine holding `count` virtual CPUs may gain the one at
-/// `index`. The bound is section 32's 512 for each machine; the host's
-/// processor count is not one (HV-029): virtual CPUs are threads the
-/// scheduler shares the processors among.
-public func admitVcpu(_ index: UInt64, _ present: Bool, _ count: UInt64) -> HvError {
-  if index >= 512 || count >= 512 { return .limit }
+public func admitVcpu(_ index: UInt64, _ present: Bool, _ count: UInt64, _ hostCount: UInt64)
+  -> HvError
+{
+  if index >= 512 || count >= 512 || count >= hostCount { return .limit }
   if present { return .busy }
   return .ok
 }

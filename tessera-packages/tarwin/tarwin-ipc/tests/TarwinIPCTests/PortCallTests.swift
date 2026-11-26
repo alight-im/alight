@@ -1,4 +1,3 @@
-import Synchronization
 import TarwinABI
 import TarwinIPC
 import TarwinIPCObservers
@@ -11,7 +10,7 @@ private struct Notifications: PortRingWork {
   var accept = true, submitters: [UInt64] = []
   mutating func capture(
     process: UInt64, port: UInt64, record: borrowing RingRecord,
-    table: inout HandleTable, at now: UInt64, queue: inout CompletionPort
+    queue: inout CompletionPort
   ) -> Bool {
     guard accept, let op = queue.reserve(object: port, key: UInt64(record.words[0]), kind: 1)
     else { return false }
@@ -43,9 +42,6 @@ private final class PortFixture: PortNamespace {
   var entry: PortObject
   var work = Notifications()
   var creates = 0, reads = 0, fault = false
-  let ringMemory = UnsafeMutableRawBufferPointer.allocate(byteCount: 12_288, alignment: 4096)
-  var ringRequests: [PortRingCreate] = []
-  var descriptorWords: [UInt64] = [77, 0, 12_288, 64, 64, 0]
   let userRange: Range<UInt64> = 0x2000..<0x2040
   init() {
     let ids = KoidSource()
@@ -69,15 +65,6 @@ private final class PortFixture: PortNamespace {
     cells.deallocate()
     slab.deinitialize()
     slab.deallocate()
-    ringMemory.deallocate()
-  }
-  func createRingPort(_ request: PortRingCreate) -> CallResult {
-    ringRequests.append(request)
-    guard request.memory == 77 else { return CallResult(status: syscallStatus(2, 1)) }
-    return withNewPort { port, table in
-      port.publishWithFreshRing(
-        process: 22, memory: ringMemory, count: request.count, stride: request.stride, in: &table)
-    }
   }
   func withNewPort(_ body: (inout PortObject, inout HandleTable) -> CallResult) -> CallResult {
     creates += 1
@@ -93,15 +80,7 @@ private final class PortFixture: PortNamespace {
   }
   func readWords(from addr: UInt64, into dst: UnsafeMutableBufferPointer<UInt64>) -> Bool {
     reads += 1
-    guard addr == userRange.lowerBound else { return false }
-    if dst.count == 6 {
-      for i in dst.indices {
-        dst[i] = descriptorWords[i]
-        if fault && i == 4 { return false }
-      }
-      return true
-    }
-    guard dst.count == 8 else { return false }
+    guard addr == userRange.lowerBound, dst.count == 8 else { return false }
     let input: [UInt64] = [13, 0x3456_0123_0000_0007, 0xfe, 0x41_0000_0001, 0, 5, 6, .max]
     for i in dst.indices {
       dst[i] = input[i]
@@ -118,65 +97,11 @@ private final class PortFixture: PortNamespace {
   }
   func enter(_ name: UInt64, process: UInt64 = 22, deadline: UInt64 = .max) -> PortEnterDecision {
     entry.prepareEnter(
-      name: name, process: process, table: &table, deadline: deadline, now: 9, work: &work)
+      name: name, process: process, table: table, deadline: deadline, now: 9, work: &work)
   }
 }
 
 final class PortCallTests: XCTestCase {
-  func testPortCreateRingDescriptorValidationAndPublication() {
-    let f = PortFixture()
-    let valid: [UInt64] = [77, 0, 12_288, 64, 64, 0]
-    for (index, bad): (Int, UInt64) in [
-      (0, 0), (1, 1), (2, 12_287), (3, 63), (3, 96), (4, 128), (5, 1)
-    ] {
-      f.descriptorWords = valid
-      f.descriptorWords[index] = bad
-      XCTAssertEqual(f.call(TarwinCall.portCreate, 0x2000).code, 1)
-      XCTAssertTrue(f.ringRequests.isEmpty)
-    }
-    XCTAssertEqual(f.call(TarwinCall.portCreate, 0x2001).code, 1)
-    XCTAssertTrue(f.ringRequests.isEmpty)
-
-    for i in f.ringMemory.indices { f.ringMemory[i] = 0xa5 }
-    f.descriptorWords = valid
-    let created = f.call(TarwinCall.portCreate, 0x2000)
-    XCTAssertEqual(created.code, 0)
-    XCTAssertEqual(f.ringRequests, [PortRingCreate(memory: 77, offset: 0, length: 12_288, count: 64, stride: 64, flags: 0)!])
-    let cells = UnsafeMutableBufferPointer<Atomic<UInt32>>(
-      start: f.ringMemory.baseAddress!.bindMemory(to: Atomic<UInt32>.self, capacity: 3072),
-      count: 3072)
-    XCTAssertEqual(cells[0].load(ordering: .acquiring), RingFormat.magic)
-    XCTAssertEqual(cells[2].load(ordering: .acquiring), 64)
-    XCTAssertEqual(cells[3].load(ordering: .acquiring), 64)
-    XCTAssertEqual(f.enter(created.first), .wouldSleep)
-  }
-
-  func testInitializeFreshRingBindsWithoutTouchingRejectedMemory() {
-    let count: UInt32 = 64
-    let stride: UInt32 = 64
-    let byteCount = Int(RingFormat.records) + 2 * Int(count) * Int(stride)
-    let raw = UnsafeMutableRawBufferPointer.allocate(byteCount: byteCount, alignment: 4096)
-    defer { raw.deallocate() }
-    for i in raw.indices { raw[i] = 0xa5 }
-    let f = PortFixture()
-
-    XCTAssertFalse(f.entry.initializeFreshRing(process: 0, memory: raw, count: count, stride: stride))
-    XCTAssertEqual(raw[0], 0xa5)
-    XCTAssertFalse(f.entry.initializeFreshRing(process: 22, memory: raw, count: count, stride: 128))
-    XCTAssertEqual(raw[0], 0xa5)
-    XCTAssertTrue(f.entry.initializeFreshRing(process: 22, memory: raw, count: count, stride: stride))
-    let cells = UnsafeMutableBufferPointer<Atomic<UInt32>>(
-      start: raw.baseAddress!.bindMemory(to: Atomic<UInt32>.self, capacity: byteCount / 4),
-      count: byteCount / 4)
-    XCTAssertEqual(cells[0].load(ordering: .acquiring), RingFormat.magic)
-    XCTAssertEqual(cells[2].load(ordering: .acquiring), count)
-    XCTAssertEqual(cells[3].load(ordering: .acquiring), stride)
-    XCTAssertFalse(f.entry.initializeFreshRing(process: 22, memory: raw, count: count, stride: stride))
-
-    let name = f.call(TarwinCall.portCreate, 0).first
-    XCTAssertEqual(f.enter(name), .wouldSleep)
-  }
-
   func testBoundEnterAndEagerPublication() {
     let m = SharedMemory(stride: 64)
     let f = PortFixture()
@@ -318,11 +243,9 @@ final class PortCallTests: XCTestCase {
     f.fault = true
     XCTAssertEqual(f.call(TarwinCall.portPost, name, addr).code, 1)
     f.fault = false
-    let readsBeforeDenied = f.reads
     for (handle, code): (UInt64, UInt32) in [(other, 2), (wrong, 3), (reduced, 4)] {
       XCTAssertEqual(f.call(TarwinCall.portPost, handle, addr).code, code)
     }
-    XCTAssertEqual(f.reads, readsBeforeDenied)
     XCTAssertEqual(f.queue { $0.available }, 0)
     XCTAssertTrue(f.work.wake.isEmpty)
     for _ in 0..<2 { XCTAssertEqual(f.call(TarwinCall.portPost, name, addr).code, 0) }

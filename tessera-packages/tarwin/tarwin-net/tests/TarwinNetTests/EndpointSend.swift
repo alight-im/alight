@@ -72,8 +72,6 @@ func checkSend(
   XCTAssertEqual(stream.connection.unacknowledged, 0)
   XCTAssertEqual(pump(13, true), [7, 0, 255, 6])
   XCTAssertEqual(stream.connection.unacknowledged, 4)
-  // A send larger than the stream's send buffer is accepted only up to it.
-  XCTAssertTrue(stream.connection.setSendBufferLimit(1024))
   let room = stream.connection.outputRoom
   XCTAssertGreaterThan(room, 128)
   XCTAssertLessThan(room, mem.count)
@@ -88,20 +86,11 @@ func checkSend(
       true
     })
   XCTAssertEqual(pump(15, true), Array(mem.prefix(128)))
-  // The acknowledgment released buffered bytes, so the waiting send fits.
-  XCTAssertEqual(poll(&pending, true), .finished)
-  XCTAssertEqual(ports.port.take()?.result0, 2)
-  // Fill what is left, then a further send waits until the stream aborts.
-  guard case .ready(var filler) = begin(name, 0, [.init(mem)]) else { return XCTFail() }
-  XCTAssertEqual(poll(&filler, true), .finished)
-  XCTAssertEqual(ports.port.take()?.result0, UInt64(stream.connection.sendBufferLimit - room - 2))
-  guard case .ready(var blocked) = begin(name, 0, [first]) else { return XCTFail() }
-  XCTAssertEqual(poll(&blocked, true), .waiting)
-  XCTAssertNil(ports.port.take())
+  XCTAssertEqual(poll(&pending, true), .waiting)
   stream.connection.abort()
-  XCTAssertEqual(poll(&blocked, true), .finished)
-  XCTAssertEqual(poll(&blocked, true), .inactive)
+  XCTAssertEqual(poll(&pending, true), .finished)
+  XCTAssertEqual(poll(&pending, true), .inactive)
   XCTAssertEqual(ports.port.take()?.error, 61)
-  XCTAssertEqual(freed, 8)
+  XCTAssertEqual(freed, 6)
   XCTAssertEqual(ports.refs, 0)
 }

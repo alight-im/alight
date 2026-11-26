@@ -9,30 +9,20 @@ let package = Package(
     .library(name: "TarwinExFAT", targets: ["TarwinExFAT"]),
     .library(name: "TarwinArchive", targets: ["TarwinArchive"]),
     .library(name: "TarwinReadOnlyFS", targets: ["TarwinReadOnlyFS"]),
-    .library(name: "TarwinNetFS", targets: ["TarwinNetFS"]),
     .library(name: "TRFS", targets: ["TRFS"]),
-    .library(name: "TRFSBlock", targets: ["TRFSBlock"]),
-    .library(name: "TRFSCpuAes", targets: ["TRFSCpuAes"]),
-    .library(name: "TRFSKeys", targets: ["TRFSKeys"]),
   ],
   dependencies: [
     .package(path: "../tarwin-ipc"), .package(path: "../tarwin-mm"),
     .package(path: "../tarwin-device"), .package(path: "../tarwin-object"),
-    .package(path: "../tarwin-syscall"), .package(path: "../tarwin-block"),
-    .package(name: "TarwinBlockQos", path: "../tarwin-block/qos"),
-    .package(path: "../tarwin-security"),
+    .package(path: "../tarwin-syscall"),
   ],
   targets: [
     .target(
       name: "TarwinReadOnlyFS",
       dependencies: ["TarwinFsWire", .product(name: "TarwinIPC", package: "tarwin-ipc")]),
-    .target(name: "TarwinFAT", dependencies: ["TarwinReadOnlyFS", "TarwinFsWire"]),
-    .target(name: "TarwinExFAT", dependencies: ["TarwinReadOnlyFS", "TarwinFsWire"]),
+    .target(name: "TarwinFAT", dependencies: ["TarwinReadOnlyFS"]),
+    .target(name: "TarwinExFAT", dependencies: ["TarwinReadOnlyFS"]),
     .target(name: "TarwinArchive", dependencies: ["TarwinReadOnlyFS"]),
-    .target(name: "TarwinNetFS", dependencies: ["TarwinReadOnlyFS", "TarwinFsWire"]),
-    .testTarget(
-      name: "NetFSTests",
-      dependencies: ["TarwinNetFS", "TarwinReadOnlyFS", "TarwinFsWire"], path: "tests/NetFSTests"),
     .testTarget(
       name: "FATTests",
       dependencies: [
@@ -53,43 +43,11 @@ let package = Package(
         .product(name: "TarwinIoCompletion", package: "tarwin-device"),
         "TarwinFsWire", .product(name: "TarwinIPC", package: "tarwin-ipc"),
         .product(name: "TarwinMM", package: "tarwin-mm"),
-      ], swiftSettings: [.strictMemorySafety()]),
-    .target(name: "TRFSAesAsm"),
-    .target(
-      name: "TRFSCpuAes", dependencies: ["TRFS", "TRFSAesAsm"],
-      swiftSettings: [.enableExperimentalFeature("Extern"), .strictMemorySafety()]),
-    .target(
-      name: "TRFSKeys",
-      dependencies: [
-        "TRFS", "TRFSCpuAes", .product(name: "TarwinSecurity", package: "tarwin-security"),
-      ], swiftSettings: [.strictMemorySafety()]),
-    .testTarget(
-      name: "TRFSKeysTests",
-      dependencies: [
-        "TRFSKeys", "TRFS", "TRFSCpuAes",
-        .product(name: "TarwinSecurity", package: "tarwin-security"),
-      ], path: "tests/TRFSKeysTests"),
-    .target(
-      name: "TRFSBlock",
-      dependencies: [
-        "TRFS", .product(name: "TarwinBlock", package: "tarwin-block"),
-        .product(name: "TarwinBlockWire", package: "tarwin-block"),
-        .product(name: "TarwinBlockQos", package: "TarwinBlockQos"),
-        .product(name: "TarwinIPC", package: "tarwin-ipc"),
-      ], swiftSettings: [.strictMemorySafety()]),
-    .testTarget(
-      name: "TRFSBlockTests",
-      dependencies: [
-        "TRFSBlock", "TRFS", .product(name: "TarwinBlock", package: "tarwin-block"),
-        .product(name: "TarwinBlockWire", package: "tarwin-block"),
-        .product(name: "TarwinBlockQos", package: "TarwinBlockQos"),
-        .product(name: "TarwinIPC", package: "tarwin-ipc"),
-      ], path: "tests/TRFSBlockTests"),
+      ]),
     .testTarget(
       name: "TRFSTests",
       dependencies: [
-        "TRFS", "TRFSCpuAes", "TarwinFsWire",
-        .product(name: "TarwinDevice", package: "tarwin-device"),
+        "TRFS", "TarwinFsWire", .product(name: "TarwinDevice", package: "tarwin-device"),
         .product(name: "TarwinIPC", package: "tarwin-ipc"),
       ], path: "tests/TRFSTests"),
   ]

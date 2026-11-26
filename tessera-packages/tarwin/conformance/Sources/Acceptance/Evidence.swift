@@ -1,7 +1,7 @@
 import Foundation
 
 struct Reference {
-  enum Target: String { case physical, qemu, qemuSuite = "qemu-suite" }
+  enum Target: String { case physical, qemu }
   let target: Target
   let arch, serial, tarwin, linux: String
   let battery, nested, confidential: Bool
@@ -19,7 +19,7 @@ func safeID(_ id: String) -> Bool {
 
 private func validSiteID(_ id: String) -> Bool {
   safeID(id) && id.lowercased() != "collection.tsv"
-    && ![".plan.tsv", ".complete.tsv", ".definitions.tsv"].contains(where: { id.lowercased().hasSuffix($0) })
+    && ![".plan.tsv", ".complete.tsv"].contains(where: { id.lowercased().hasSuffix($0) })
 }
 
 func reference(_ line: String) -> Reference? {
@@ -62,44 +62,12 @@ func qemuReference(_ line: String) -> Reference? {
     nested: false, confidential: false, backend: nil, storage: nil)
 }
 
-// The full-suite emulator rehearsal is independent of the aarch64-only W0/W1
-// milestone archive. It has no battery or machine-role discovery, but nested
-// and confidential virtualization are optional machine features exactly as on
-// physical hardware. The operator-controlled emulator inventory therefore
-// declares those two yes/no capabilities; an x64 row then names the CPU model's
-// virtualization backend exactly as a physical row does. VMX and SVM are
-// mutually exclusive CPU models, so an unidentified row could never complete
-// both architectural suites.
-func qemuSuiteReference(_ line: String) -> Reference? {
-  let f = line.components(separatedBy: "\t")
-  guard (6...7).contains(f.count), f[0] == "qemu-suite", ["aarch64", "x64", "rv64"].contains(f[1]),
-    validSiteID(f[2]), safeID(f[3]),
-    f[4...5].allSatisfy({ $0 == "yes" || $0 == "no" }),
-    f.count == 6 ? f[1] != "x64" : f[1] == "x64" && ["vmx", "svm"].contains(f[6])
-  else { return nil }
-  return Reference(
-    target: .qemuSuite, arch: f[1], serial: f[2], tarwin: f[3], linux: "", battery: false,
-    nested: f[4] == "yes", confidential: f[5] == "yes", backend: f.count == 7 ? f[6] : nil,
-    storage: nil)
-}
-
 func captureExists(_ file: URL) -> Bool {
   guard file.resolvingSymlinksInPath().standardizedFileURL.path == file.path,
     let info = try? file.resourceValues(forKeys: [.fileSizeKey, .isRegularFileKey]),
     info.isRegularFile == true, let size = info.fileSize, size > 0
   else { return false }
   return file.pathExtension == "log" || size <= 2048
-}
-
-// The build column binds a result to the measured software. Only the Tarwin
-// rows carry the Tarwin build identifier. The hypervisor `bare-metal`
-// comparator is the nonvirtualized Linux workload on the same reference
-// machine: using the same Linux workload on both sides isolates virtualization
-// overhead instead of measuring a different userland. Every Linux, io_uring,
-// filesystem, KVM and bare-metal comparator therefore carries the inventory's
-// Linux build identifier.
-func evidenceBuild(_ ref: Reference, system: String) -> String {
-  system == "tarwin" ? ref.tarwin : ref.linux
 }
 
 func evidence(_ root: String, _ ref: Reference, _ key: String, _ system: String, _ trial: Int)
@@ -111,49 +79,26 @@ func evidence(_ root: String, _ ref: Reference, _ key: String, _ system: String,
   for ext in ["log", "tsv"] {
     guard captureExists(stem.appendingPathExtension(ext)) else { return nil }
   }
-  guard let text = try? String(contentsOf: stem.appendingPathExtension("tsv"), encoding: .utf8)
+  guard let line = try? String(contentsOf: stem.appendingPathExtension("tsv"), encoding: .utf8)
   else { return nil }
-  // Exactly one logical TSV record. A single terminal LF is conventional but
-  // optional; leading records, blank records and CR line endings are not.
-  var lines = text.components(separatedBy: "\n")
-  if lines.count == 2 && lines[1].isEmpty { lines.removeLast() }
-  guard lines.count == 1, !lines[0].contains("\r") else { return nil }
-  let fields = lines[0].components(separatedBy: "\t")
+  let fields = line.trimmingCharacters(in: .newlines).components(separatedBy: "\t")
   let binding = [
     "26.11.1", ref.target.rawValue, ref.arch, ref.serial, key, system,
-    evidenceBuild(ref, system: system), String(trial),
+    system == "tarwin" ? ref.tarwin : ref.linux, String(trial),
   ]
-  guard fields.count == 9, fields.prefix(8).elementsEqual(binding) else { return nil }
+  guard fields.count == 9, fields.dropLast().elementsEqual(binding) else { return nil }
   return fields.last
 }
 
-// Performance measurements carry a tenth field with the exact unit selected
-// by the controller's sealed definition. Without that binding the numeric
-// value is typeless: an adapter could report time-per-operation where the
-// budget requires operations-per-time and still produce a positive decimal
-// measurement. Scoring parses that decimal exactly after this unit binding.
-func measurementEvidence(
-  _ root: String, _ ref: Reference, _ key: String, _ system: String, _ trial: Int,
-  unit: String
-) -> String? {
-  let dir = URL(fileURLWithPath: root).standardizedFileURL.resolvingSymlinksInPath()
-  let stem = dir.appendingPathComponent(ref.serial).appendingPathComponent(key)
-    .appendingPathComponent("\(system)-\(trial)")
-  let file = stem.appendingPathExtension("tsv")
-  guard captureExists(stem.appendingPathExtension("log")), captureExists(file),
-    let text = try? String(contentsOf: file, encoding: .utf8)
-  else { return nil }
-  var lines = text.components(separatedBy: "\n")
-  if lines.count == 2 && lines[1].isEmpty { lines.removeLast() }
-  guard lines.count == 1, !lines[0].contains("\r") else { return nil }
-  let fields = lines[0].components(separatedBy: "\t")
-  let binding = [
-    "26.11.1", ref.target.rawValue, ref.arch, ref.serial, key, system,
-    evidenceBuild(ref, system: system), String(trial),
-  ]
-  guard fields.count == 10, fields.prefix(8).elementsEqual(binding), fields[9] == unit
-  else { return nil }
-  return fields[8]
+func positive(_ text: String) -> Double? {
+  guard let n = Double(text), n > 0, n.isFinite else { return nil }
+  return n
+}
+
+func geometricMean(_ values: [Double]) -> Double? {
+  guard values.count == 10, values.allSatisfy({ $0 > 0 && $0.isFinite }) else { return nil }
+  if values.allSatisfy({ $0 == values[0] }) { return values[0] }
+  return exp(values.map(log).reduce(0, +) / 10)
 }
 
 enum Verdict: String {
@@ -162,69 +107,21 @@ enum Verdict: String {
   case missing = "NOT VERIFIED"
 }
 
-func budgetVerdict(_ root: String, _ ref: Reference, _ budget: Budget, collection: UUID) -> Verdict {
-  let comparators =
-    budget.baseline == "best-fs"
-    ? ["linux-ext4", "linux-btrfs"]
-    : budget.baseline == "absolute" ? [] : [budget.baseline]
-  let systems = ["tarwin"] + comparators
-  guard ref.target == .physical,
-    let methodFacts = performanceMethodFacts(root: root, ref: ref, collection: collection)
-  else {
-    // Physical performance rows are meaningless apart from the sealed method
-    // artifacts. Scoring still reports this as missing evidence rather than a
-    // failed measurement because the contradiction-free method table itself
-    // is absent or malformed.
-    return .missing
+func budgetVerdict(_ root: String, _ ref: Reference, _ budget: Budget) -> Verdict {
+  func mean(_ system: String) -> Double? {
+    geometricMean(
+      (1...10).compactMap { evidence(root, ref, budget.name, system, $0).flatMap(positive) })
   }
-  guard let method = methodFacts[budget.name],
-    let machineProcessors = referenceLogicalCPUs(root: root, ref: ref, collection: collection)
-  else { return .missing }
-  var values: [String: [ExactDecimalMeasurement]] = [:]
-  var healths: [PerformanceHealth] = []
-  var missing = false
-  var methodFailed = false
-  for system in systems {
-    var measurements: [ExactDecimalMeasurement] = []
-    for trial in 1...10 {
-      guard
-        let text = measurementEvidence(root, ref, budget.name, system, trial, unit: budget.unit),
-        let value = exactPositiveMeasurement(text),
-        let health = performanceHealth(
-          root: root, ref: ref, key: budget.name, system: system, trial: trial,
-          unit: budget.unit, collection: collection)
-      else {
-        missing = true
-        continue
-      }
-      if !health.healthy(key: budget.name) || !method.matches(health)
-        || health.machineProcessors != machineProcessors
-      { methodFailed = true }
-      healths.append(health)
-      measurements.append(value)
-    }
-    values[system] = measurements
-  }
-  guard !missing else { return .missing }
-  guard !methodFailed, performanceSeriesConsistent(healths),
-    performanceSeriesHasIndependentExecutions(healths)
-  else { return .missed }
-  guard let measured = values["tarwin"] else { return .missing }
-  var baseline = [ExactDecimalMeasurement](repeating: .one, count: 10)
+  guard let measured = mean("tarwin") else { return .missing }
+  var baseline = 1.0
   if budget.baseline == "best-fs" {
-    guard let ext = values["linux-ext4"], let btrfs = values["linux-btrfs"],
-      let extProduct = exactMeasurementProduct(ext),
-      let btrfsProduct = exactMeasurementProduct(btrfs)
-    else { return .missing }
-    baseline =
-      ExactDecimalMeasurement.compare(extProduct, btrfsProduct) == .less ? btrfs : ext
+    guard let ext = mean("linux-ext4"), let btrfs = mean("linux-btrfs") else { return .missing }
+    baseline = max(ext, btrfs)
   } else if budget.baseline != "absolute" {
-    guard let value = values[budget.baseline] else { return .missing }
+    guard let value = mean(budget.baseline) else { return .missing }
     baseline = value
   }
-  guard let comparison = exactPerformanceComparison(
-    measured: measured, baseline: baseline, budget: budget)
-  else { return .missing }
-  print("  exact geometric mean comparison: \(comparison)")
-  return (budget.lower ? comparison != .greater : comparison != .less) ? .passed : .missed
+  print("  geometric mean \(measured); baseline \(baseline)")
+  let threshold = baseline * budget.limit
+  return (budget.lower ? measured <= threshold : measured >= threshold) ? .passed : .missed
 }

@@ -36,7 +36,7 @@ public func test(_ hart: UInt64, _ dtb: UInt, _ state: UnsafePointer<UInt64>) ->
     guard a.hardwareID == hart || b.hardwareID == hart, let hz = a.sstcFrequency,
       b.sstcFrequency == hz, let rate = corroborateTimebase(hz) else { return 2 }
     return checkTwoCPUs(boot: hart, peer: a.hardwareID == hart ? b.hardwareID : a.hardwareID,
-      rate: rate, stopped: rvHartIsStopped, start: startStoppedRvHart) == 1 ? 3 : 2
+      rate: rate, stopped: rvHartIsStopped, start: startStoppedRvHart) ? 3 : 2
     #endif
   }
   let cpu = cpus[0]

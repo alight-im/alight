@@ -76,7 +76,7 @@ final class GrantsTests: XCTestCase {
       let handle = try XCTUnwrap(kernel.grant(process: process,
         .namespace(volume: .data, path: "/", rights: [.read, .write])))
       kernel.state.lock.withLock {
-        guard case .accessDenied = kernel.state.processes[process]!.handleReader
+        guard case .accessDenied = kernel.state.processes[process]!.table.pointee.reader
           .pinWithinEpoch(handle, kind: TarwinKind.node, need: TarwindRights.create.rawValue)
         else { return XCTFail("write must not imply create") }
       }

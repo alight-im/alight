@@ -73,21 +73,7 @@ import Testing
   let inventory = root.appendingPathComponent("inventory")
   try Data(row.utf8).write(to: inventory)
   let archive = root.appendingPathComponent("legacy")
-  #expect(run([inventory.path, archive.path, try acceptanceTool("true")]) == 1)
+  #expect(run([inventory.path, archive.path, "/usr/bin/true"]) == 1)
   #expect(
     !FileManager.default.fileExists(atPath: archive.appendingPathComponent("board.plan.tsv").path))
-}
-
-@Test func nativeStorageDefinitionsSealEveryEnrolledTransportBehavior() throws {
-  let ref = try #require(
-    reference("physical\taarch64\tboard\ttrain\tlinux\tno\tno\tno\tstorage=nvme,virtio-blk"))
-  let text = requiredDefinitions(ref, run: UUID())
-  for key in samples(ref).map(\.key).filter({ $0.hasPrefix("storage.native.") }) {
-    let behavior = try #require(storageBehaviorName(key))
-    #expect(
-      text.contains(
-        "coverage\t" + key
-          + "\ttarwin-storage-health\tv1\tstorage-behavior:completed-passed\n"))
-    #expect(text.contains("storage-behavior\t" + behavior + "\trequired\n"))
-  }
 }

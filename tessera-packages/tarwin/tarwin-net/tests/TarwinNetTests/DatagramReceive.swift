@@ -110,7 +110,6 @@ func checkDatagram(
   XCTAssertEqual(Array(peer), expected)
   XCTAssertEqual(Array(mem[33..<41]), [0xce, 1, 0xce, 0xce, 0xce, 2, 3, 0xce])
   XCTAssertEqual(mailbox.count, 2)
-  XCTAssertEqual(mailbox.bytesReceived, 0)  // peeking is not delivery
   guard case .ready(var drain) = begin(name, 0, [empty], nil, TarwinCall.endpointReceive) else {
     return XCTFail()
   }
@@ -119,7 +118,6 @@ func checkDatagram(
   XCTAssertEqual(truncated?.result0, 0)
   XCTAssertEqual(truncated?.aux, 1)
   XCTAssertEqual(mailbox.bytesQueued, 0)
-  XCTAssertEqual(mailbox.bytesReceived, 0)  // zero copied bytes count as zero, not full payload
   XCTAssertEqual(input([7, 8]), .queued)
   mailbox.receiveTimestamps = false
   guard case .ready(var zero) = begin(name, 2, dest, nil, TarwinCall.endpointReceive) else {
@@ -138,7 +136,6 @@ func checkDatagram(
   XCTAssertEqual(s?.result0, 2)
   XCTAssertEqual(s?.aux, 0)
   XCTAssertEqual(mailbox.count, 0)
-  XCTAssertEqual(mailbox.bytesReceived, 2)
   checkBatch(
     caller: &caller, name: name, port: port, ports: &ports, object: object, mailbox: mailbox,
     expectedPeer: expected,

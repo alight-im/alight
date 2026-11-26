@@ -126,11 +126,8 @@ private struct _KtenKeyedDecodingContainer<Key: CodingKey>: KeyedDecodingContain
   }
 
   func superDecoder() throws -> any Decoder {
-    // Not `Key(stringValue: "super")`: most `CodingKeys` have no `super`
-    // case, and the encoder writes the field under the plain name.
-    let key = _KtenDecodingStringKey("super")
-    guard case .object(let fields) = decoder.value else { return decoder.child(.null, for: key) }
-    return decoder.child(fields[key.stringValue] ?? .null, for: key)
+    let key = Key(stringValue: "super")!
+    return decoder.child(field(for: key) ?? .null, for: key)
   }
 
   func superDecoder(forKey key: Key) throws -> any Decoder {
@@ -288,15 +285,6 @@ private extension KtenValue {
     case .object: "object"
     }
   }
-}
-
-private struct _KtenDecodingStringKey: CodingKey {
-  let stringValue: String
-  var intValue: Int? { nil }
-
-  init(_ value: String) { stringValue = value }
-  init?(stringValue: String) { self.init(stringValue) }
-  init?(intValue: Int) { return nil }
 }
 
 private struct _KtenDecodingIndexKey: CodingKey {

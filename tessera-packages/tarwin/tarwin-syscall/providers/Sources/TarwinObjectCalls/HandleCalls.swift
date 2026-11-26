@@ -4,18 +4,9 @@ import TarwinSyscall
 
 public protocol HandleRetirement {
   /// Enqueue final destruction; do not free storage until its epoch drains.
-  @_semantics("tarwin.context.any")
   mutating func retire(_ header: UnsafePointer<ObjectHeader>)
   /// Arrange cancellation for this removed name, even when duplicates exist.
-  @_semantics("tarwin.context.any")
   mutating func invalidate(_ name: UInt64)
-  /// Called exactly once when the final closeable handle to an object leaves
-  /// every table and in-transit transfer. The identity is a value copied before
-  /// the close dropped its object reference, so implementations never have to
-  /// dereference potentially retired storage. This one transition drives every
-  /// handle-owned lifecycle: job kill-on-close policy and object-specific peer
-  /// closure such as EventPair's PEER_CLOSED publication.
-  mutating func lastHandleClosed(koid: UInt64, kind: UInt32)
 }
 
 public protocol HandleCallContext {
@@ -23,11 +14,7 @@ public protocol HandleCallContext {
   var userRange: Range<UInt64> { get }
   /// Must resolve user faults and enforce user permissions. No table lock is held.
   mutating func readWords(from: UInt64, into: UnsafeMutableBufferPointer<UInt64>) -> Bool
-  /// Fault-recoverable unprivileged byte output. HandleInfo is a byte-granular
-  /// user buffer: the destination need not be eight-byte aligned. There is no
-  /// whole-word fallback: every composition must implement Tarwin §10.3's
-  /// user-permission-checked copy primitive directly.
-  mutating func writeBytes(to: UInt64, from: UnsafeRawBufferPointer) -> Bool
+  mutating func writeWords(to: UInt64, from: UnsafeBufferPointer<UInt64>) -> Bool
   mutating func withWriter<R>(_ body: (inout HandleTable, inout Retirement) -> R) -> R
   /// Hold the current process table's read epoch across body.
   mutating func withRead<R>(_ body: (HandleReadView, inout Retirement) -> R) -> R
@@ -45,49 +32,32 @@ public struct HandleCalls<C: HandleCallContext>: CallProvider {
     default: return nil
     }
   }
-  // Invariant: Buffers are kernel scratch, sliced only inside the size they
-  // were made with; a user address is never turned into a pointer and goes to
-  // the context's fault-recoverable copy.
   public mutating func copyUserWords(
     from address: UInt64, into dest: UnsafeMutableBufferPointer<UInt64>
   ) -> Bool {
-    return unsafe context.readWords(from: address, into: dest)
+    return context.readWords(from: address, into: dest)
   }
   private static func error(_ code: UInt32) -> CallResult {
     CallResult(status: syscallStatus(code, 1))
   }
 
-  // Invariant: An object header comes from a pinned handle, a held grant or a
-  // fresh mint and is alive for the whole use.
   private mutating func close(_ name: UInt64) -> Bool {
     context.withWriter { table, lifecycle in
-      let outcome = unsafe table.closeDetailed(
-        name,
-        invalidate: { lifecycle.invalidate($0) },
-        retire: { unsafe lifecycle.retire($0) })
-      guard outcome.closed else { return false }
-      if outcome.lastHandle {
-        lifecycle.lastHandleClosed(koid: outcome.koid, kind: outcome.kind)
-      }
+      guard table.close(name, retire: { lifecycle.retire($0) }) else { return false }
+      lifecycle.invalidate(name)
       return true
     }
   }
 
-  // Invariant: `words` holds exactly this call's argument count, checked before
-  // any word is read, so every index is inside it. An object header comes from
-  // a pinned handle, a held grant or a fresh mint and is alive for the whole
-  // use. Buffers are kernel scratch, sliced only inside the size they were made
-  // with; a user address is never turned into a pointer and goes to the
-  // context's fault-recoverable copy.
   public mutating func invoke(number: UInt64, words: UnsafeBufferPointer<UInt64>) -> CallResult {
     guard let count = argumentCount(for: number) else { return Self.error(10) }
     guard words.count == Int(count) else { return Self.error(1) }
-    let name = unsafe words[0]
+    let name = words[0]
     switch number {
     case TarwinCall.handleClose:
       return close(name) ? CallResult() : Self.error(2)
     case TarwinCall.handleCloseMany:
-      let count = unsafe words[1]
+      let count = words[1]
       let r = context.userRange
       if count == 0 { return CallResult() }
       guard count <= UInt64(UInt32.max),
@@ -97,14 +67,14 @@ public struct HandleCalls<C: HandleCallContext>: CallProvider {
         0, 0, 0, 0, 0, 0, 0, 0
       )
       return withUnsafeMutableBytes(of: &chunk) { raw in
-        let storage = unsafe raw.bindMemory(to: UInt64.self)
+        let storage = raw.bindMemory(to: UInt64.self)
         var done: UInt64 = 0
         var valid = true
         while done < count {
           let n = min(storage.count, Int(count - done))
-          let batch = unsafe UnsafeMutableBufferPointer(rebasing: storage[..<n])
-          guard unsafe context.readWords(from: name + done * 8, into: batch) else { return Self.error(1) }
-          for unsafe value in unsafe batch { if !close(value) { valid = false } }
+          let batch = UnsafeMutableBufferPointer(rebasing: storage[..<n])
+          guard context.readWords(from: name + done * 8, into: batch) else { return Self.error(1) }
+          for value in batch { if !close(value) { valid = false } }
           done += UInt64(n)
         }
         return valid ? CallResult() : Self.error(2)
@@ -112,7 +82,7 @@ public struct HandleCalls<C: HandleCallContext>: CallProvider {
     case TarwinCall.handleDuplicate, TarwinCall.handleReplace:
       return context.withWriter { table, lifecycle in
         let duplicate = number == TarwinCall.handleDuplicate
-        switch unsafe table.derive(name, rights: words[1], duplicate: duplicate) {
+        switch table.derive(name, rights: words[1], duplicate: duplicate) {
         case .invalidHandle: return Self.error(2)
         case .accessDenied: return Self.error(4)
         case .limit: return Self.error(33)
@@ -122,27 +92,21 @@ public struct HandleCalls<C: HandleCallContext>: CallProvider {
         }
       }
     default:
-      let address = unsafe words[1]
+      let address = words[1]
       let r = context.userRange
-      guard userBufferInRange(address, 32, r.lowerBound, r.upperBound) else {
+      guard syscallTailInRange(address, 32, r.lowerBound, r.upperBound) else {
         return Self.error(1)
       }
-      let info = context.withRead { view, lifecycle -> (kind: UInt64, rights: UInt64, koid: UInt64)? in
+      let info = context.withRead { view, lifecycle -> (UInt64, UInt64, UInt64, UInt64)? in
         guard case .found(let g) = view.pinWithinEpoch(name, kind: 0, need: 0) else { return nil }
-        let result = unsafe (UInt64(g.header.pointee.kind), g.rights, g.header.pointee.koid)
-        unsafe g.drop { unsafe lifecycle.retire($0) }
+        let result = (UInt64(g.header.pointee.kind), g.rights, g.header.pointee.koid, UInt64(0))
+        g.drop { lifecycle.retire($0) }
         return result
       }
-      guard let info else { return Self.error(2) }
-      // Serialize the four ABI words explicitly. In particular word zero is
-      // type u32 @0 plus reserved u32 @4; never rely on Swift tuple layout.
-      var wire = InlineArray<4, UInt64>(repeating: 0)
-      wire[0] = info.kind
-      wire[1] = info.rights
-      wire[2] = info.koid
-      wire[3] = 0
-      return withUnsafeBytes(of: &wire) { bytes in
-        unsafe context.writeBytes(to: address, from: bytes) ? CallResult() : Self.error(1)
+      guard var info else { return Self.error(2) }
+      return withUnsafeBytes(of: &info) { bytes in
+        context.writeWords(to: address, from: bytes.bindMemory(to: UInt64.self))
+          ? CallResult() : Self.error(1)
       }
     }
   }

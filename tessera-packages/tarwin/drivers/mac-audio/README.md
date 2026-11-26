@@ -103,13 +103,9 @@ values must fit u32):
 Carry the **whole dictionary** on a libxpc-capable transport, not just its
 `tw.shmem` value. Do not pass it to `XPCDeviceChannel.sendSharedMemory`, which
 would discard the endpoint/configuration metadata, or serialize it as Data.
-`XPCDeviceChannel.send(object:)` carries the dictionary through the channel's
-`tw.object` wrapper with its nested shmem intact; set the receiving channel's
-`onObject` to call `host.attach` synchronously. XPC message ordering then makes
-later open/configure/start frames reach the host only after the attach handler
-has run, and their status replies are the command-level acknowledgment.
-Foundation NSXPC `[String: Data]` alone cannot carry XPC shmem objects. No
-transport listener or service is installed by this package.
+Foundation NSXPC `[String: Data]` alone cannot carry XPC shmem objects; the app's
+transport adapter must provide a bulk-message path and attach acknowledgment.
+No transport listener or service is installed by this package.
 
 Stop, close, and completed drain release managed links on both sides. Explicit
 `host.detach(endpoint)` and `shutdown()` also stop hardware before dropping views.
@@ -150,13 +146,8 @@ outside Core Audio is installed. Call `shutdown()` before discarding the host.
 
 The render thread never performs XPC sends. A high-QoS 10 ms timer sends the
 latest position for each active endpoint, and reports xrun counter changes;
-normal scheduler jitter applies. Hardware callbacks timestamp each batch from
-the `AudioTimeStamp` host time, which names the batch's first frame at the
-converter; the published pair is the position after the batch with the
-continuous-time nanosecond instant its last frame reaches the converter, a
-sample-accurate synchronized clock pair rather than the callback's own
-scheduling instant. A callback whose stamp lacks a valid host time falls back
-to the reception clock. `flushPositions()` publishes
+normal scheduler jitter applies. Atomic position and timestamp are snapshots,
+not a sample-accurate synchronized clock pair. `flushPositions()` publishes
 immediately (also used by deterministic offline tests). `automaticPositions:
 false` is intended only for these tests. Hardware callbacks and offline tests
 share `AudioProcessor.render` / `capture`; missing playback data is always zero.
@@ -241,10 +232,7 @@ through the mapped PCM rings, not frame payloads.
 | 0xffff ping | either | empty |
 | 0xfffe pong | either | empty; echo ping sequence/timestamp |
 
-Position counts actual frames transferred (not silence inserted); its
-hostTimeNs is the hardware batch timestamp of the frame completing that count,
-converted into the continuous-time domain, so position and time form one
-synchronized clock pair. Latency is
+Position counts actual frames transferred (not silence inserted); latency is
 queued frames × 1e9 / sampleRate, excluding unmeasured hardware pipeline latency.
 Status: 0 success, 1 malformed/unknown kind, 2 configuration, 3 invalid state,
 4 Core Audio failure, 5 no device. Unknown endpoint or invalid outer frame is

@@ -54,11 +54,6 @@ private final class Bus: USBStoragePipes {
   func vpd(_ bytes: [UInt8], tag: UInt8) {
     data(bytes, tag: tag, residue: UInt8(255 - bytes.count))
   }
-  func reportOperation(sixteen: Bool, supported: Bool, tag: UInt8) {
-    var answer = [UInt8](repeating: 0, count: sixteen ? 20 : 14)
-    answer[1] = supported ? 3 : 0
-    data(answer, tag: tag)
-  }
 }
 final class BulkOnlyTests: XCTestCase {
   private func intf() throws -> BulkInterface {
@@ -92,7 +87,6 @@ final class BulkOnlyTests: XCTestCase {
     limits[23] = 8
     limits[27] = 1
     b.vpd(limits, tag: 8)
-    b.reportOperation(sixteen: true, supported: true, tag: 9)
     var disk = try USBDisk(pipes: b, interface: intf(), lun: 0)
     XCTAssertEqual(disk.maxDiscardBlocks, 8)
     let start = b.writes.count
@@ -100,73 +94,13 @@ final class BulkOnlyTests: XCTestCase {
       XCTAssertThrowsError(try disk.discard(lba: l, blocks: n))
     }
     XCTAssertEqual(b.writes.count, start)
-    b.csw(10)
+    b.csw(9)
     try disk.discard(lba: 0x1_0102_0304, blocks: 8)
     XCTAssertEqual(Array(b.writes[start][15..<25]), [0x42, 0, 0, 0, 0, 0, 0, 0, 24, 0])
     XCTAssertEqual(
       b.writes[start + 1],
       [0, 22, 0, 16, 0, 0, 0, 0, 0, 0, 0, 1, 1, 2, 3, 4, 0, 0, 0, 8, 0, 0, 0, 0])
   }
-  private func queueCapabilities(_ b: Bus, tags: (UInt8, UInt8, UInt8), maximumWriteSame: UInt64) {
-    b.vpd([0, 0, 0, 2, 0xb0, 0xb2], tag: tags.0)
-    b.vpd([0, 0xb2, 0, 4, 0, 0x80, 0, 0], tag: tags.1)
-    var limits = [UInt8](repeating: 0, count: 64)
-    limits[1] = 0xb0
-    limits[3] = 60
-    limits[23] = 8
-    limits[27] = 1
-    for index in 0..<8 {
-      limits[36 + index] = UInt8(truncatingIfNeeded: maximumWriteSame >> ((7 - index) * 8))
-    }
-    b.vpd(limits, tag: tags.2)
-  }
-
-  func testWriteSame16ZerosTheRangeWithOnePatternBlock() throws {
-    let b = Bus()
-    b.discovery(wide: true, version: 5)
-    queueCapabilities(b, tags: (6, 7, 8), maximumWriteSame: 8)
-    b.reportOperation(sixteen: true, supported: true, tag: 9)
-    var disk = try USBDisk(pipes: b, interface: intf(), lun: 0)
-    XCTAssertEqual(disk.maxZeroBlocks, 8)
-    let start = b.writes.count
-    for (lba, count): (UInt64, UInt32) in [(0, 0), (0, 9), (.max, 1), (disk.blocks - 1, 2)] {
-      XCTAssertThrowsError(try disk.zero(lba: lba, blocks: count))
-    }
-    XCTAssertEqual(b.writes.count, start)
-    b.csw(10)
-    try disk.zero(lba: 0x1_0102_0304, blocks: 8)
-    XCTAssertEqual(
-      Array(b.writes[start][15..<31]),
-      [0x93, 0, 0, 0, 0, 1, 1, 2, 3, 4, 0, 0, 0, 8, 0, 0])
-    XCTAssertEqual(b.writes[start + 1].count, 512)
-    XCTAssertTrue(b.writes[start + 1].allSatisfy { $0 == 0 })
-  }
-
-  func testWriteSame10IsTheFallbackAndPositiveSupportIsRequired() throws {
-    let b = Bus()
-    b.discovery(wide: true, version: 5)
-    queueCapabilities(b, tags: (6, 7, 8), maximumWriteSame: 4)
-    b.reportOperation(sixteen: true, supported: false, tag: 9)
-    b.reportOperation(sixteen: false, supported: true, tag: 10)
-    var disk = try USBDisk(pipes: b, interface: intf(), lun: 0)
-    XCTAssertEqual(disk.maxZeroBlocks, 4)
-    b.csw(11)
-    try disk.zero(lba: 7, blocks: 4)
-    let cdb = b.writes.count - 2
-    XCTAssertEqual(Array(b.writes[cdb][15..<25]), [0x41, 0, 0, 0, 0, 7, 0, 0, 4, 0])
-
-    let unsupported = Bus()
-    unsupported.discovery(wide: true, version: 5)
-    queueCapabilities(unsupported, tags: (6, 7, 8), maximumWriteSame: 4)
-    unsupported.reportOperation(sixteen: true, supported: false, tag: 9)
-    unsupported.reportOperation(sixteen: false, supported: false, tag: 10)
-    var plain = try USBDisk(pipes: unsupported, interface: intf(), lun: 0)
-    XCTAssertEqual(plain.maxZeroBlocks, 0)
-    let writes = unsupported.writes.count
-    XCTAssertThrowsError(try plain.zero(lba: 0, blocks: 1))
-    XCTAssertEqual(unsupported.writes.count, writes)
-  }
-
   func testMissingOrMalformedProvisioningNeverEnablesDiscard() throws {
     for fault in 0..<8 {
       let b = Bus()
@@ -181,13 +115,14 @@ final class BulkOnlyTests: XCTestCase {
           b.vpd(
             [0, fault == 2 ? 0 : 0xb2, 0, fault == 3 ? 5 : 4, 0, fault == 4 ? 0x40 : 0x80, 0, 0],
             tag: 6)
+        }
+        if fault > 4 {
           var limits = Array(repeating: UInt8(0), count: 28)
           limits[1] = 0xb0
           limits[3] = fault == 5 ? 12 : 24
           limits[23] = fault == 6 ? 0 : 8
           limits[27] = fault == 7 ? 0 : 1
           b.vpd(limits, tag: 7)
-          b.reportOperation(sixteen: true, supported: true, tag: 8)
         }
       }
       var disk = try USBDisk(pipes: b, interface: intf(), lun: 0)
@@ -327,23 +262,6 @@ final class BulkOnlyTests: XCTestCase {
     }
     XCTAssertTrue(grants.data.allSatisfy { $0 == 0x6b })
     XCTAssertEqual(b.writes.count, count)
-  }
-
-  func testServiceZeroNeedsNoPayloadVectors() throws {
-    let b = Bus()
-    b.discovery(wide: false, version: 5)
-    queueCapabilities(b, tags: (5, 6, 7), maximumWriteSame: 8)
-    b.reportOperation(sixteen: true, supported: true, tag: 8)
-    var service = try USBBlockService(USBDisk(pipes: b, interface: intf(), lun: 0), epoch: 2)
-    XCTAssertTrue(service.limits.zero)
-    let request = BlockRequest(
-      id: 17, epoch: 2, lba: 2, blocks: 8, queue: 0, op: .zero, qos: .standard,
-      payload: BlockPayload())!
-    b.csw(9)
-    XCTAssertEqual(service.execute(request.record(), grants: Grants())?.status, .ok)
-    let cdb = b.writes.count - 2
-    XCTAssertEqual(Array(b.writes[cdb][15..<31]), [0x93, 0, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0, 8, 0, 0])
-    XCTAssertEqual(b.writes[cdb + 1].count, 512)
   }
 
   func testFailedUSBReadDoesNotScatterPartialBytes() throws {

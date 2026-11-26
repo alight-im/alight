@@ -1,48 +1,7 @@
-// BASE machine identity/probe_extension and HSM hart_get_status/start/stop.
-// Never interpret sbiret.value if sbiret.error is nonzero. Successful
-// hart_stop cannot return.
+// BASE probe_extension and HSM hart_get_status/start/stop. Never interpret
+// sbiret.value if sbiret.error is nonzero. Successful hart_stop cannot return.
 print("""
 .text
-.global tarwin_sbi_model_identity
-tarwin_sbi_model_identity:
-  beqz a0, 1f
-  andi t0, a0, 7
-  bnez t0, 1f
-  addi sp, sp, -48
-  sd s0, 0(sp)
-  sd s1, 8(sp)
-  sd s2, 16(sp)
-  sd s3, 24(sp)
-  mv s0, a0
-  li a7, 16
-  li a6, 4
-  ecall
-  bnez a0, 2f
-  mv s1, a1
-  li a7, 16
-  li a6, 5
-  ecall
-  bnez a0, 2f
-  mv s2, a1
-  li a7, 16
-  li a6, 6
-  ecall
-  bnez a0, 2f
-  mv s3, a1
-  sd s1, 0(s0)
-  sd s2, 8(s0)
-  sd s3, 16(s0)
-  li a0, 1
-  j 3f
-2: li a0, 0
-3: ld s0, 0(sp)
-  ld s1, 8(sp)
-  ld s2, 16(sp)
-  ld s3, 24(sp)
-  addi sp, sp, 48
-  ret
-1: li a0, 0
-  ret
 .global tarwin_sbi_hsm_present
 tarwin_sbi_hsm_present:
   li a0, 0x48534d

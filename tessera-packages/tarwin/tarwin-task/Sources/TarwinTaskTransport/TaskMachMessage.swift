@@ -1,4 +1,3 @@
-#if os(macOS)
 import Darwin
 
 enum TaskMachMessage {
@@ -116,4 +115,3 @@ enum TaskMachMessage {
     _ = mach_port_mod_refs(mach_task_self_, port, MACH_PORT_RIGHT_RECEIVE, -1)
   }
 }
-#endif

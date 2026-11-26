@@ -1,12 +1,6 @@
 import TarwinDevice
 import XCTest
 
-#if canImport(Glibc)
-  import Glibc
-#elseif canImport(Darwin)
-  import Darwin
-#endif
-
 private struct Drains: GroupTeardown {
   var result = false, events: [String] = []
   mutating func maskInterrupts(group: UInt64) -> Bool {
@@ -94,11 +88,6 @@ final class RegistryTests: XCTestCase {
     XCTAssertFalse(r.permits(old, process: 3, node: 1))
     XCTAssertFalse(r.stage([a, a], reason: .orderly))
     XCTAssertFalse(r.stage([dev(2, 5, parent: 9)], reason: .orderly))
-    let noD0 = HardwareDevice(
-      location: .firmware(77), parent: nil, stable: StableDeviceID(high: 1, low: 77),
-      identity: 77, deviceClass: 0, group: 7, mmio: [], wiredInterrupts: 0,
-      powerStates: DevicePowerState.d1.bit, wakeCapable: false)
-    XCTAssertFalse(r.stage([noD0], reason: .orderly))
     XCTAssertTrue(r.stage([a, b], reason: .orderly))
     p.result = true
     XCTAssertTrue(r.commit(&p))
@@ -133,55 +122,5 @@ final class RegistryTests: XCTestCase {
       XCTAssertTrue(registry.commit(&teardown))
       XCTAssertFalse(registry.permits(lease, process: 4, node: node.id))
     }
-  }
-
-  private static func nanoseconds() -> UInt64 {
-    var time = timespec()
-    clock_gettime(CLOCK_MONOTONIC, &time)
-    return UInt64(time.tv_sec) &* 1_000_000_000 &+ UInt64(time.tv_nsec)
-  }
-
-  /// Hot-plug reconciliation holds the registry lock. At maximum registry
-  /// population a whole-chain replacement must cost linear validation,
-  /// indexing, revocation propagation and event construction — not a
-  /// complete-registry scan per device or descendant. The ratio allowance
-  /// includes the sort's logarithmic factor and debug allocator noise while
-  /// remaining far below the quadratic shape this regression test protects against.
-  func testReconciliationBenchmarkAtRegistryScale() {
-    func chain(_ count: UInt16) -> [HardwareDevice] {
-      (1...count).map { id in
-        HardwareDevice(
-          location: .pci(segment: 0, requester: id),
-          parent: id == 1 ? nil : .pci(segment: 0, requester: id - 1),
-          stable: StableDeviceID(high: 1, low: UInt64(id)), identity: UInt64(id), deviceClass: 0,
-          group: UInt64(1 + id % 64),
-          mmio: [
-            MmioAperture(
-              range: DeviceRange(base: UInt64(id) * 4096, length: 4096), frameBuffer: false)
-          ], wiredInterrupts: 1, powerStates: DevicePowerState.d0.bit, wakeCapable: false)
-      }
-    }
-    func measure(_ count: UInt16, iterations: Int) -> UInt64 {
-      var registry = HardwareRegistry(limit: 4096)!
-      var teardown = Drains(result: true)
-      let snapshot = chain(count)
-      XCTAssertTrue(registry.stage(snapshot, reason: .orderly))
-      XCTAssertTrue(registry.commit(&teardown))
-      let root = snapshot[0].location
-      let start = Self.nanoseconds()
-      for _ in 0..<iterations {
-        XCTAssertTrue(registry.stage(snapshot, replaced: [root], reason: .surprise))
-        XCTAssertTrue(registry.commit(&teardown))
-      }
-      return Self.nanoseconds() - start
-    }
-
-    let iterations = 32
-    let small = measure(512, iterations: iterations)
-    let large = measure(4096, iterations: iterations)
-    print("hardware registry reconciliation benchmark: \(small) ns small, \(large) ns large")
-    XCTAssertLessThanOrEqual(
-      large, small * 16 + 2_000_000,
-      "whole-chain replacement reconciliation grew toward a quadratic registry scan")
   }
 }

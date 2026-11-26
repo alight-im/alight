@@ -7,7 +7,7 @@ final class ModuleTests: XCTestCase {
   // code; the verification callback in the first test must refuse them.
   func envelope() -> [UInt8] {
     var bytes: [UInt8] = []
-    for _ in 0..<130 { bytes.append(0) }
+    for i in 0..<130 { bytes.append(0) }
     bytes[0] = 84
     bytes[1] = 86
     bytes[2] = 73

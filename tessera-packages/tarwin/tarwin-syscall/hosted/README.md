@@ -41,36 +41,3 @@ process. A verified trap handler must authorize the captured call registers
 before the matching Mach request can enter `TarwindKernel`. The authorization
 is single-use. The event loop calls `completeReady()` to consume ready kernel
 continuations and reply without making a gate worker wait.
-
-`HostedSystemCallGate` is the complete hosted composition. `boot` creates a
-kernel with verified rewrite, enrollment and trap-authorization hooks already
-installed; `spawn` creates the kernel exception send right, spawns the
-cooperating task host, registers its audited gate endpoint and transfers task
-lifetime to the kernel in that order. The service's receive workers are a
-pool sized to the host's active cores, as the hosted architecture requires.
-Every worker validates each Mach request it receives through the per-process
-single-use dispatcher and never parks for a blocked Tarwin thread. Ready
-continuations are pumped at the kernel tick while any wait is outstanding
-because the hosted kernel presently has no completion-ready wake edge; an
-idle service sleeps in its port set. A fault that is not a verified gate
-breakpoint falls through to ordinary process termination.
-A process-exit edge withdraws the dead task's registration automatically;
-`removeProcess` or `close` handles launch failure and shutdown ordering. Every
-path withdraws port-set membership, cancels unreplied send-once rights and
-removes verified trap enrollment exactly once.
-
-A gate answer is owed exactly once for every request the kernel accepted, on
-the send-once right the request carried. A client whose receive fails after
-its request was sent — a timeout, an interruption or a malformed arrival —
-must never use that receive port again: the late answer is indistinguishable
-on the wire from the next call's reply. `GateReplyPort` (`TarwinGateTransport`)
-is the per-thread owner enforcing the rule: it retires such a port, turning
-the late answer into dead-name noise, and allocates lazily on the next call.
-A failure of the send phase owes no answer and keeps the port; the receive
-phase is bit 14 of the `mach_msg` return, the stable mach encoding.
-
-`GateClient.send` and `GateClient.receive` are the split-phase form of the
-same wire exchange for a client whose run loop cannot block in the combined
-`GateClient.call`: a successful send owes exactly one later reply on the same
-send-once edge, and the independent receive applies the same reply validation
-and timeout ownership rule.

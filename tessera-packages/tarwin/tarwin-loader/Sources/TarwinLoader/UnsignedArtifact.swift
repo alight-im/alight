@@ -7,7 +7,7 @@ public struct UnsignedArtifact {
   public let section: Range<Int>
 }
 
-struct JSONNameBytes {
+private struct JSONNameBytes {
   let r: ELFReader
   var pos: Int
   let end: Int
@@ -139,42 +139,10 @@ extension ELFReader {
     default: return false
     }
     return bytes[at] == (scale == 0 ? 0 : 1) && bytes[at + 1] == scale
-      && targetFeatureClosureMatches(.init(rebasing: bytes[extent]), machine: machine)
   }
 }
 
-/// Size relocation-validation scratch in BlakeCv elements for one structurally
-/// accepted loader-record directory. The byte workspace is the larger of one
-/// UInt64 per Dispatch record when dispatch fields need candidate fallbacks or
-/// one UInt64 per decoded relative/authenticated/TLS relocation destination;
-/// those two phases reuse the same bytes. The 54-CV floor is the BLAKE3 tree
-/// stack needed by every representable input size.
-private func loaderInspectionScratchCount(
-  _ bytes: UnsafeRawBufferPointer, section: Range<Int>, directory dir: LoaderDirectory,
-  addressLimit: UInt64
-) -> Int? {
-  let dispatchBytes = dir[.dispatchFields].count == 0 ? 0 : 8 * Int(dir[.dispatch].count)
-  var decoded: UInt64 = 0
-  let r = ELFReader(bytes: bytes)
-  var c = WireCursor(
-    reader: r, pos: section.lowerBound + dir[.relative].bytes.lowerBound,
-    end: section.lowerBound + dir[.relative].bytes.upperBound)
-  var relr = RelativeCursor(anchorSeen: false, nextBase: 0, bits: 0, at: 0, imageSize: addressLimit)
-  while let h = c.take(8) {
-    guard relr.accept(r.u64(h)) else { return nil }
-    while relr.bits != 0 {
-      _ = relr.take()
-      decoded += 1
-    }
-  }
-  let writes = (decoded + UInt64(dir[.authenticated].count) + UInt64(dir[.tls].count)) * 8
-  guard writes <= UInt64(Int.max) else { return nil }
-  let needed = max(dispatchBytes, Int(writes))
-  let stride = MemoryLayout<BlakeCv>.stride
-  return max(54, (needed + stride - 1) / stride)
-}
-
-/// Size the caller's hash/relocation-validation workspace in BlakeCv elements. This
+/// Size the caller's hash/dispatch workspace in BlakeCv elements. This
 /// checks the directory's bounds, not the file's ID or semantic validity.
 public func unsignedInspectionScratchCount(
   _ bytes: UnsafeRawBufferPointer, machine: UInt16, addressLimit: UInt64,
@@ -185,33 +153,13 @@ public func unsignedInspectionScratchCount(
     image.notes.signature == nil, let section = image.loaderRecords,
     let dir = inspectLoaderRecords(.init(rebasing: bytes[section]), addressLimit: addressLimit)
   else { return nil }
-  return loaderInspectionScratchCount(
-    bytes, section: section, directory: dir, addressLimit: addressLimit)
-}
-
-/// Size the caller's signature-hash/relocation-validation workspace in BlakeCv
-/// elements for a signed native image. As with the unsigned form, this checks
-/// structure only: it does not authenticate either signature, validate the ID,
-/// admit the train or target, or authorize execution. Passing exactly this
-/// count to `inspectSigningCandidate`, `inspectSigningCandidateForCPU` or
-/// `inspectSigningCandidatePolicyForExecution` gives their validation enough fixed
-/// caller-owned storage without allocating in the kernel.
-public func signingInspectionScratchCount(
-  _ bytes: UnsafeRawBufferPointer, machine: UInt16, addressLimit: UInt64,
-  finalized: Bool, requiresEntry: Bool
-) -> Int? {
-  guard let image = inspectELF(bytes, target: machine, addressLimit: addressLimit,
-    finalized: finalized, requiresEntry: requiresEntry, requiresLoaderRecords: true),
-    let section = image.loaderRecords,
-    let dir = inspectLoaderRecords(.init(rebasing: bytes[section]), addressLimit: addressLimit)
-  else { return nil }
-  return loaderInspectionScratchCount(
-    bytes, section: section, directory: dir, addressLimit: addressLimit)
+  let size = dir[.dispatchFields].count == 0 ? 0 : 8 * Int(dir[.dispatch].count)
+  let stride = MemoryLayout<BlakeCv>.stride
+  return max(54, (size + stride - 1) / stride)
 }
 
 /// Scratch must be disjoint from the immutable file and sufficient for the
-/// image hash and the larger of one UInt64 per Dispatch record or per decoded
-/// relative/authenticated/TLS relocation destination (reused).
+/// image hash and, in TLD1 v2, one UInt64 per Dispatch record (reused).
 public func inspectUnsignedArtifact(
   _ bytes: UnsafeRawBufferPointer, machine: UInt16, addressLimit: UInt64,
   finalized: Bool, requiresEntry: Bool, scratch: UnsafeMutableBufferPointer<BlakeCv>
@@ -242,19 +190,9 @@ func parsedUnsignedArtifact(
   return (image, parsed.0, parsed.1, root)
 }
 
-/// Section 7.5 permits no loader-applied state but relative relocations in a
-/// kernel image: tarboot runs before the kernel's loader exists.
-func loaderRecordsPermitted(profile: UInt8, records: LoaderDirectory, gpuEntries: UInt32) -> Bool {
-  guard profile == 3 else { return true }
-  return records[.authenticated].count == 0 && records[.imports].count == 0
-    && records[.runtime].count == 0 && !records.hasDispatch && records[.tls].count == 0
-    && records[.features].count == 0 && gpuEntries == 0
-}
-
 func validatedMetadata(
   _ bytes: UnsafeRawBufferPointer, image: InspectedImage, machine: UInt16, addressLimit: UInt64,
-  finalized: Bool, root: BlakeCv, scratch: UnsafeMutableRawBufferPointer,
-  checksBuildIdentifier: Bool = true
+  finalized: Bool, root: BlakeCv, scratch: UnsafeMutableRawBufferPointer
 ) -> (LoaderDirectory, Range<Int>)? {
   guard let id = image.notes.buildID, let section = image.loaderRecords,
     let ent = image.notes.entitlements, let train = image.notes.train,
@@ -288,61 +226,28 @@ func validatedMetadata(
     let records = inspectLoaderRecords(
       UnsafeRawBufferPointer(rebasing: bytes[section]), addressLimit: addressLimit)
   else { return nil }
-  let gpuEntries = r.u32(section.lowerBound + records[.gpu].bytes.lowerBound)
-  guard loaderRecordsPermitted(profile: p, records: records, gpuEntries: gpuEntries),
+  guard !(p == 3 && records.hasDispatch),
     r.validImportSlots(image, directory: records, section: section, machine: machine, scratch: scratch)
   else {
     return nil
   }
-  func validPassThroughSection(_ name: StaticString) -> Bool {
-    switch r.findMetadataSection(name, programs: image.programHeaders, unloaded: true) {
-    case .invalid: return false
-    case .absent, .found: return true
-    }
-  }
-  guard validPassThroughSection(".tirdeps"), validPassThroughSection(".tirbridge"),
-    validPassThroughSection(".tirrt")
-  else { return nil }
-  switch r.findMetadataSection(".ridlmeta", programs: image.programHeaders, unloaded: true) {
-  case .invalid: return nil
-  case .absent: break
-  case .found(let metadata):
-    guard RIDLMetadata(bytes: .init(rebasing: bytes[metadata])).isValid else { return nil }
-  }
-  let count = gpuEntries
+  let count = r.u32(section.lowerBound + records[.gpu].bytes.lowerBound)
   switch r.findMetadataSection(".tirgpu", programs: image.programHeaders, unloaded: true) {
   case .invalid: return nil
   case .absent: guard count == 0 else { return nil }
   case .found(let gpu):
     let g = gpu.lowerBound
     guard !gpu.overlaps(section), gpu.count >= 16, r.u32(g) == 0x5550_4754,
+      r.u32(g + 8) == count,
       bytes[g + 4] == bytes[train.lowerBound + 3],
       bytes[g + 5] == bytes[train.lowerBound + 4],
-      bytes[g + 6] == bytes[train.lowerBound + 5], bytes[g + 7] == 0,
-      r.u32(g + 8) == count,
-      count != 0 || (r.u32(g + 12) == 0 && gpu.count == 16)
+      bytes[g + 6] == bytes[train.lowerBound + 5]
     else { return nil }
-    if count == 0 {
-      // No GPU entries can reference a binary, a code range or a line table.
-      // The empty container is therefore exactly the 16-byte header.
-      guard gpu.count == 16, r.u32(g + 8) == 0, r.u32(g + 12) == 0 else { return nil }
-    }
   }
-  guard !checksBuildIdentifier || buildIdentifierNote(bytes, id, records: root) else { return nil }
-  return (records, section)
-}
-
-/// Whether note 1 records exactly `root`, the digest computed over these
-/// bytes.  They differ when any digested byte changed after the identifier
-/// was written.
-func buildIdentifierNote(
-  _ bytes: UnsafeRawBufferPointer, _ id: Range<Int>, records root: BlakeCv
-) -> Bool {
-  guard id.count == 32, id.lowerBound >= 0, id.upperBound <= bytes.count else { return false }
-  let r = ELFReader(bytes: bytes)
   let pId = id.lowerBound
   let expected = BlakeCv(
     w0: r.u32(pId), w1: r.u32(pId + 4), w2: r.u32(pId + 8), w3: r.u32(pId + 12),
     w4: r.u32(pId + 16), w5: r.u32(pId + 20), w6: r.u32(pId + 24), w7: r.u32(pId + 28))
-  return root.matches(expected)
+  guard root.matches(expected) else { return nil }
+  return (records, section)
 }

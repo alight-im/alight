@@ -12,10 +12,7 @@ public struct DocumentCollection: Sendable {
   public let name: String
   private let session: any DatabaseSession
 
-  /// Creates a collection handle over any database session, as ``TableCatalog``
-  /// and ``DurableStreams`` already allow, so recorded runs and bounded-scan
-  /// sessions can serve collection operations.
-  public init(session: any DatabaseSession, name: String) {
+  internal init(session: any DatabaseSession, name: String) {
     self.session = session
     self.name = name
   }
@@ -52,36 +49,13 @@ public struct DocumentCollection: Sendable {
     let prefix = try Self.collectionPrefix(name)
     let end = try Self.upperBound(after: prefix)
     let rows = try await session.scanKeys(from: prefix, to: end)
-    return try rows.map { try Self.entry(for: $0, dropping: prefix.count) }
-  }
-
-  /// Reads at most `limit` documents in ascending key order, starting strictly
-  /// after `key` (or at the collection's first document when `key` is nil).
-  ///
-  /// The scan is bounded at the store: it stops once the page is full instead
-  /// of reading the whole collection and truncating it afterwards, so listing
-  /// a large collection one page at a time costs the page, not the collection.
-  /// Component encoding is prefix-free — no collection key is a proper prefix
-  /// of another — so the first key strictly after a stored key is that key
-  /// with a zero byte appended, and every later key compares above it.
-  public func documents(upTo limit: Int, after key: Value? = nil) async throws -> [DocumentEntry] {
-    let prefix = try Self.collectionPrefix(name)
-    let end = try Self.upperBound(after: prefix)
-    var start = prefix
-    if let key {
-      start = try Self.storageKey(collection: name, key: key) + [0]
+    return try rows.map { row in
+      guard case .document(let document) = try ValueCodec.decode(Data(row.value)) else {
+        throw KwiftDBError.corruptStorage("document collection contains a non-document value")
+      }
+      let keyBytes = Array(row.key.dropFirst(prefix.count))
+      return DocumentEntry(key: try KeyDecoder.decode(keyBytes), document: document)
     }
-    let rows = try await session.scanPrefix(from: start, to: end, count: limit)
-    return try rows.map { try Self.entry(for: $0, dropping: prefix.count) }
-  }
-
-  /// Decodes one scanned pair into its document and collection key.
-  private static func entry(for row: KeyValue, dropping prefixLength: Int) throws -> DocumentEntry {
-    guard case .document(let document) = try ValueCodec.decode(Data(row.value)) else {
-      throw KwiftDBError.corruptStorage("document collection contains a non-document value")
-    }
-    let keyBytes = Array(row.key.dropFirst(prefixLength))
-    return DocumentEntry(key: try KeyDecoder.decode(keyBytes), document: document)
   }
 
   /// Encodes a complete key for one collection document.

@@ -1,9 +1,3 @@
-private func validEventBuffer(_ bytes: UnsafeRawBufferPointer) -> Bool {
-  if bytes.isEmpty { return true }
-  guard let base = bytes.baseAddress else { return false }
-  return UInt(bytes.count) <= UInt.max - UInt(bitPattern: base)
-}
-
 /// Bounded TCG PC Client crypto-agile log. The first record has the legacy
 /// layout and describes the digest banks of the following Event2 records.
 public struct EventLogFormat {
@@ -23,7 +17,7 @@ public struct EventLogFormat {
   }
 
   public init?(_ log: UnsafeRawBufferPointer) {
-    guard log.count >= 61, validEventBuffer(log), u32(log, 0) == 0, u32(log, 4) == 3 else { return nil }
+    guard log.count >= 61, u32(log, 0) == 0, u32(log, 4) == 3 else { return nil }
     for i in 8..<28 where log[i] != 0 { return nil }
     let sig: StaticString = "Spec ID Event03"
     for i in 0..<15 where log[32 + i] != sig.utf8Start[i] { return nil }
@@ -54,8 +48,7 @@ public struct EventLogFormat {
   }
 
   public func event(_ bytes: UnsafeRawBufferPointer, at offset: Int) -> Entry? {
-    guard offset >= 0, bytes.count >= 12, validEventBuffer(bytes),
-      offset <= bytes.count - 12 else { return nil }
+    guard offset >= 0, bytes.count >= 12, offset <= bytes.count - 12 else { return nil }
     let pcr = u32(bytes, offset)
     let type = u32(bytes, offset + 4)
     let count = u32(bytes, offset + 8)
@@ -96,7 +89,7 @@ public struct EventLogFormat {
     _ final: UnsafeRawBufferPointer, baseline: UInt64,
     primary: UnsafeRawBufferPointer
   ) -> Range<Int>? {
-    guard final.count >= 16, validEventBuffer(final), u64(final, 0) == 1 else { return nil }
+    guard final.count >= 16, u64(final, 0) == 1 else { return nil }
     let total = u64(final, 8)
     guard baseline <= total, total <= UInt64((final.count - 16) / 12) else { return nil }
     var pos = 16
@@ -107,8 +100,7 @@ public struct EventLogFormat {
       if id < baseline { skip = pos }
     }
     if baseline != 0 {
-      guard primary.count >= firstEvent, validEventBuffer(primary),
-        skip - 16 <= primary.count - firstEvent else { return nil }
+      guard primary.count >= firstEvent, skip - 16 <= primary.count - firstEvent else { return nil }
       let suffix = primary.count - (skip - 16)
       var i = firstEvent
       while i < suffix {

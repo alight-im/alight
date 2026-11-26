@@ -5,7 +5,6 @@ public struct ArmInitialControlStack {
   // Check return addresses and push on calls. No explicit EL0 stores/pushes.
   public static let control: UInt64 = (1 << 10) | (1 << 5) | 1
 
-  @_semantics("tarwin.context.any")
   public init?(
     tables: borrowing ArmUserTranslation, shadow: Range<UInt64>, physical: UInt64,
     stackBytes: UInt64
@@ -17,7 +16,7 @@ public struct ArmInitialControlStack {
       stackBytes & (page - 1) == 0, shadow.lowerBound >= (1 << 43) + page,
       shadow.upperBound <= limit - page, (shadow.lowerBound | physical) & (page - 1) == 0,
       bytes == max(page, ((stackBytes / 8 + page - 1) / page) * page),
-      physical != 0, physical <= tables.format.physicalLimit - bytes,
+      physical != 0, physical <= (1 << 48) - bytes,
       tables.entryPage(shadow.lowerBound - page, is: .guardPage),
       tables.entryPage(shadow.upperBound, is: .guardPage)
     else { return nil }

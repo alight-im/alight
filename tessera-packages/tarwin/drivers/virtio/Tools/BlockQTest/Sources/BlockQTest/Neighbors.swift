@@ -18,10 +18,8 @@ func testNeighbors(
     q, machine, type: 1, supported: NetConfiguration.deviceBits, queues: [read, write])
   let mac = try activeTestMAC(nic)
   let rxHeader = base + 0x20000
-  let txHeader = base + 0x40000
-  let receiveSegmentation = NetReceiveSegmentationCapabilities(features: nic.features)
-  let rxMaximum: UInt32 = receiveSegmentation.receivesLargeFrames ? 65_550 : 1_514
-  let inbound = NetPacket(header: rxHeader, frame: rxHeader + 4096, bytes: rxMaximum)
+  let txHeader = base + 0x30000
+  let inbound = NetPacket(header: rxHeader, frame: rxHeader + 4096, bytes: 1514)
   var rx = SplitQueue()
   var tx = SplitQueue()
   var serial: UInt64 = 0
@@ -36,22 +34,16 @@ func testNeighbors(
     try q.require(done.cookie == serial && done.written == 0, "Unretired transmit")
   }
   func post() throws {
-    _ = q.send("memset \(inbound.frame) \(rxMaximum + 1) 0xcd")
-    try netSubmit(q, &rx, read, 42, inbound, true, maximum: rxMaximum)
+    _ = q.send("memset \(inbound.frame) 1515 0xcd")
+    try netSubmit(q, &rx, read, 42, inbound, true)
     nic.notify(0)
   }
   func take() throws -> [UInt8] {
     let used = try queueCompleted(q, &rx, read)
-    let headerBytes = (0..<12).map { UInt8(q.read("b", rxHeader + UInt64($0))) }
-    guard used.cookie == 42, let receiveHeader = NetReceiveHeader(bytes: headerBytes),
-      case .received(let n, _, _) = frameResult(
-        true, inbound.bytes, used.written, receiveHeader.flags, receiveHeader.gsoType,
-        checksumOffload: nic.features & virtioNetGuestChecksumFeature != 0,
-        receiveSegmentation: receiveSegmentation, segmentBytes: receiveHeader.segmentBytes,
-        bufferCount: receiveHeader.bufferCount,
-        receiveFrameByteAt: { offset in
-          UInt8(q.read("b", inbound.frame + UInt64(offset)))
-        })
+    guard used.cookie == 42,
+      case .received(let n) = frameResult(
+        true, inbound.bytes, used.written, UInt8(q.read("b", rxHeader)),
+        UInt8(q.read("b", rxHeader + 1)))
     else { throw Failure("Bad NIC receive") }
     let bytes = (0..<Int(n)).map { UInt8(q.read("b", inbound.frame + UInt64($0))) }
     try q.require(q.read("b", inbound.frame + UInt64(n)) == 0xcd, "Overwritten receive sentinel")

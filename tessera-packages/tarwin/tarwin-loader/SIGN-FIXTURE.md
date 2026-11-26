@@ -1,6 +1,6 @@
 # Disposable QEMU signing fixture
 
-Build `swift build -c release --product sign-fixture` on the Mac. The tool runs the `openssl` named by the `OPENSSL` environment variable, or the first one on `PATH` (tested with OpenSSL 3.6.5). Use only for the development W0 debug standard-installation emulator. No production keys, system trust store, release policy, or guest entry are involved. Commands never overwrite an output.
+Build `swift build -c release --product sign-fixture` on the Mac. The tool uses an absolute `OPENSSL` path (default: Homebrew openssl@3, tested with 3.6.5). Use only for the development W0 debug standard-installation emulator. No production keys, system trust store, release policy, or guest entry are involved. Commands never overwrite an output.
 
 ```sh
 umask 077

@@ -1,4 +1,3 @@
-#if os(macOS)
 import Darwin
 import Dispatch
 import Foundation
@@ -23,13 +22,9 @@ import Testing
   defer {
     TaskMachMessage.releaseSend(kernel.commandSend)
     TaskMachMessage.releaseReceive(kernel.gateReceive)
-    TaskMachMessage.releaseSend(kernel.taskControl)
   }
   #expect(child.commandReceive == kernel.commandSend)
   #expect(child.gateSend == kernel.gateReceive)
-  var taskPID: pid_t = 0
-  #expect(pid_for_task(kernel.taskControl, &taskPID) == KERN_SUCCESS)
-  #expect(taskPID == getpid())
 
   let finished = DispatchSemaphore(value: 0)
   DispatchQueue.global().async {
@@ -89,32 +84,6 @@ import Testing
   #expect(finished.wait(timeout: .now() + .seconds(1)) == .success)
 }
 
-@Test func requestedTerminationCanBeReapedWithoutBlocking() throws {
-  let child = try TaskSpawner.spawn(executable: builtExecutable("tarwin-task"))
-  defer {
-    if case .failure(let error) = child.terminateUnresponsive() {
-      Issue.record("unable to stop and reap test task: \(error)")
-    }
-  }
-  #expect(try child.reapIfExited().get() == false)
-  try child.requestTermination().get()
-  let deadline = DispatchTime.now() + .seconds(5)
-  var reaped = false
-  while DispatchTime.now() < deadline {
-    if try child.reapIfExited().get() {
-      reaped = true
-      break
-    }
-    usleep(1_000)
-  }
-  #expect(reaped)
-  if reaped {
-    #expect(try child.reapIfExited().get())
-    try child.requestTermination().get()
-    try child.terminateUnresponsive().get()
-  }
-}
-
 @Test func spawnedSandboxedTaskRunsLifecycleCommands() throws {
   let executable = try builtExecutable("tarwin-task")
   let child = try TaskSpawner.spawn(executable: executable)
@@ -166,39 +135,14 @@ import Testing
     == KERN_INVALID_ARGUMENT)
   #expect(try send(.unmap(address: TaskGatePage.address, length: length)) == KERN_INVALID_ARGUMENT)
 
-  #expect(try send(.createThread(id: 1, entry: 0, argument: 0, stack: stack, tls: data))
-    == KERN_INVALID_ARGUMENT)
-  #expect(try send(.createThread(
-    id: 1, entry: code, argument: 0, stack: TaskGatePage.address, tls: data))
-    == KERN_INVALID_ARGUMENT)
-  #expect(try send(.createThread(id: 1, entry: code, argument: 0, stack: stack, tls: 0))
-    == KERN_INVALID_ARGUMENT)
   let start = TaskCommand.createThread(id: 1, entry: code, argument: 0, stack: stack, tls: data)
   try #require(try send(start) == KERN_SUCCESS)
   #expect(try send(start) == KERN_INVALID_ARGUMENT)
-  #expect(try send(.setThreadPolicy(id: 1, policy: 1, periodNanos: 20_000_000,
-    computationNanos: 100_000, constraintNanos: 10_000_000)) == KERN_NOT_SUPPORTED)
-  #expect(try send(.setThreadPolicy(id: 1, policy: 2, periodNanos: 0,
-    computationNanos: 0, constraintNanos: 0)) == KERN_SUCCESS)
   let registers = InlineArray<31, UInt64>(repeating: 0)
   #expect(try send(.setThreadState(id: 1, state: TaskThreadState(
-    registers: registers, stack: stack, pc: TaskGatePage.address, cpsr: 0))) == KERN_INVALID_ARGUMENT)
-  #expect(try send(.setThreadState(id: 1, state: TaskThreadState(
-    registers: registers, stack: 0, pc: code, cpsr: 0))) == KERN_INVALID_ARGUMENT)
-  #expect(try send(.setThreadState(id: 1, state: TaskThreadState(
     registers: registers, stack: stack, pc: code, cpsr: 0))) == KERN_SUCCESS)
-  let identity = try child.threadIdentity(id: 1).get()
-  let before = try child.threadCpuTime(kernelThreadID: identity).get()
   #expect(try send(.resumeThread(id: 1)) == KERN_SUCCESS)
-  var observed = before
-  let deadline = DispatchTime.now() + .seconds(2)
-  while observed == before && DispatchTime.now() < deadline {
-    usleep(1_000)
-    observed = try child.threadCpuTime(kernelThreadID: identity).get()
-  }
-  #expect(observed > before)
   #expect(try send(.suspendThread(id: 1)) == KERN_SUCCESS)
-  #expect(try child.threadCpuTime(kernelThreadID: identity).get() >= observed)
   #expect(try send(.unmap(address: data, length: length)) == KERN_SUCCESS)
   #expect(try send(.terminate) == KERN_SUCCESS)
   var status: Int32 = -1
@@ -365,13 +309,6 @@ import Testing
   #expect(first != 0 && second != 0 && first != second)
   #expect(try task.threadIdentity(id: 1).get() == first)
   #expect(try task.threadIdentity(id: 2).get() == second)
-  let firstTime = try task.threadCpuTime(kernelThreadID: first).get()
-  let secondTime = try task.threadCpuTime(kernelThreadID: second).get()
-  #expect(try task.threadCpuTime(kernelThreadID: first).get() == firstTime)
-  #expect(try task.threadCpuTime(kernelThreadID: second).get() == secondTime)
-  #expect(throws: TaskTransportError.mach(KERN_NOT_FOUND)) {
-    try task.threadCpuTime(kernelThreadID: .max).get()
-  }
 }
 
 @Test func liveMemoryTransfersHonorCopyOnWriteAndReturnRangeErrors() throws {
@@ -463,47 +400,6 @@ private func builtExecutable(_ name: String) throws -> String {
   return executable
 }
 
-@Test func taskControlStopsTheCheckedInChild() throws {
-  let child = try TaskSpawner.spawn(executable: builtExecutable("tarwin-task"))
-  var reaped = false
-  defer {
-    if !reaped {
-      kill(child.pid, SIGKILL)
-      _ = waitpid(child.pid, nil, 0)
-    }
-  }
-  try child.terminateUnresponsive().get()
-  reaped = true
-  #expect(waitpid(child.pid, nil, WNOHANG) == -1)
-  #expect(errno == ECHILD)
-  try child.terminateUnresponsive().get()
-}
-
-@Test func taskControlFreezesThreadsBeforeFinalAccounting() throws {
-  let child = try TaskSpawner.spawn(executable: builtExecutable("tarwin-task"))
-  var reaped = false
-  defer {
-    if !reaped, case .failure(let error) = child.terminateUnresponsive() {
-      Issue.record("unable to terminate test task: \(error)")
-    }
-  }
-  let start = TaskWindow.base
-  let stack = start + TaskWindow.pageSize - 16
-  try #require(try child.command(
-    .createThread(id: 1, entry: start, argument: 0, stack: stack, tls: 0)).get().status == KERN_SUCCESS)
-  let identity = try child.threadIdentity(id: 1).get()
-  try child.suspendForTermination().get()
-  let snapshot = try child.threadCpuTime(kernelThreadID: identity).get()
-  if case .failure(.mach(let status)) = child.command(.resumeThread(id: 1), timeout: 50) {
-    #expect(status == MACH_RCV_TIMED_OUT)
-  } else {
-    Issue.record("suspended task unexpectedly answered a command")
-  }
-  #expect(try child.threadCpuTime(kernelThreadID: identity).get() == snapshot)
-  try child.terminateUnresponsive().get()
-  reaped = true
-}
-
 @Test func spawnedTaskChecksInAfterBootstrapTraffic() throws {
   let child = try TaskSpawner.spawn(executable: builtExecutable("TaskCheckInExample"))
   var reaped = false
@@ -520,4 +416,3 @@ private func builtExecutable(_ name: String) throws -> String {
   #expect(reaped)
   #expect(status == 0)
 }
-#endif

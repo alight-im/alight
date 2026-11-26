@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 import XCTest
 
@@ -9,8 +10,6 @@ private final class Disk: TrfsMedia {
   var stable, live: [Data]
   var cuts = [[Data]](), trace = false, refuseFlush = false
   var unreadable: UInt64?
-  var discards = [(first: UInt64, count: UInt64)]()
-  var discardResult = true
   init(_ cells: [Data] = Array(repeating: zero, count: 48)) {
     stable = cells
     live = cells
@@ -38,43 +37,9 @@ private final class Disk: TrfsMedia {
     stable = live
     return true
   }
-  func discard(_ first: UInt64, count: UInt64) -> Bool {
-    discards.append((first, count))
-    return discardResult
+  func sha256(_ b: UnsafeRawBufferPointer) -> TrfsDigest {
+    SHA256.hash(data: Data(b)).withUnsafeBytes { TrfsDigest($0)! }
   }
-}
-
-private func putLE(_ value: UInt64, into data: inout Data, at offset: Int) {
-  for index in 0..<8 { data[offset + index] = UInt8(truncatingIfNeeded: value >> (index * 8)) }
-}
-private func metadataRecord(
-  object: UInt64, key: UInt64 = 0, value: UInt64 = 0, tag: UInt8, subtype: UInt8 = 0,
-  name: [UInt8] = []
-) -> Data {
-  var record = Data(repeating: 0, count: 4096)
-  putLE(0x0001_0000_4e46_5254, into: &record, at: 0)
-  putLE(object, into: &record, at: 8)
-  putLE(key, into: &record, at: 16)
-  putLE(value, into: &record, at: 24)
-  record[112] = tag
-  record[113] = subtype
-  record[114] = UInt8(name.count)
-  record.replaceSubrange(128..<(128 + name.count), with: name)
-  return record
-}
-private func fixtureAnchor(
-  generation: UInt64, tail: UInt64, blocks: UInt64, headBlock: UInt64, headDigest: [UInt8]
-) -> Data {
-  var anchor = Data(repeating: 0, count: 4096)
-  putLE(0x0001_0000_5346_5254, into: &anchor, at: 0)
-  putLE(generation, into: &anchor, at: 8)
-  putLE(tail, into: &anchor, at: 16)
-  putLE(blocks, into: &anchor, at: 24)
-  putLE(headBlock, into: &anchor, at: 32)
-  anchor.replaceSubrange(40..<72, with: headDigest)
-  let checksum = TestSHA256.hash(Array(anchor[..<4064]))
-  anchor.replaceSubrange(4064..<4096, with: checksum)
-  return anchor
 }
 
 private final class Frames: TrfsSnapshotFrames {
@@ -96,56 +61,9 @@ final class SnapshotVolumeTests: XCTestCase {
   let a: [UInt8] = [97], b: [UInt8] = [98]
   let scratch = UnsafeMutableRawBufferPointer.allocate(byteCount: 4096, alignment: 8)
   let out = UnsafeMutableRawBufferPointer.allocate(byteCount: 4096, alignment: 8)
-  let walkBytes = UnsafeMutableRawBufferPointer.allocate(
-    byteCount: TrfsWalkStorage.byteCount, alignment: 8)
-  lazy var walk = TrfsWalkStorage(bytes: walkBytes)!
   deinit {
     scratch.deallocate()
     out.deallocate()
-    walkBytes.deallocate()
-  }
-
-  func testFormatterRequiresTwoReadableZeroAnchorsAndFreesOnlyTheVolumeBody() throws {
-    for slot in 0...1 {
-      var cells = Array(repeating: zero, count: 48)
-      cells[slot][173] = 1
-      let disk = Disk(cells)
-      var volume = TrfsVolume(media: disk, scratch: scratch)!
-      XCTAssertFalse(volume.formatBlank())
-      XCTAssertTrue(disk.discards.isEmpty)
-      XCTAssertEqual(disk.live[slot], cells[slot])
-      XCTAssertEqual(disk.live[1 - slot], zero)
-
-      let unreadable = Disk()
-      unreadable.unreadable = UInt64(slot)
-      let unreadableScratch = UnsafeMutableRawBufferPointer.allocate(byteCount: 4096, alignment: 8)
-      defer { unreadableScratch.deallocate() }
-      var refused = TrfsVolume(media: unreadable, scratch: unreadableScratch)!
-      XCTAssertFalse(refused.formatBlank())
-      XCTAssertTrue(unreadable.discards.isEmpty)
-      XCTAssertEqual(unreadable.live[slot], zero)
-    }
-
-    let disk = Disk()
-    var volume = TrfsVolume(media: disk, scratch: scratch)!
-    XCTAssertTrue(volume.formatBlank())
-    XCTAssertEqual(disk.discards.count, 1)
-    XCTAssertEqual(disk.discards.first?.first, 2)
-    XCTAssertEqual(disk.discards.first?.count, disk.blocks - 2)
-    XCTAssertEqual(disk.live[0], zero)
-    XCTAssertNotEqual(disk.live[1], zero)
-
-    // The formatting transaction is valid media state: a new mount selects the
-    // generation-one anchor, while a discard refusal does not prevent it.
-    var check = TrfsVolume(media: disk, scratch: out)!
-    XCTAssertTrue(check.mount())
-    let refusingDiscard = Disk()
-    refusingDiscard.discardResult = false
-    let separateScratch = UnsafeMutableRawBufferPointer.allocate(byteCount: 4096, alignment: 8)
-    defer { separateScratch.deallocate() }
-    var formatted = TrfsVolume(media: refusingDiscard, scratch: separateScratch)!
-    XCTAssertTrue(formatted.formatBlank())
-    XCTAssertEqual(refusingDiscard.discards.count, 1)
   }
 
   func testLinksStayRelativeToTheAuthorizedNodeAndSnapshot() throws {
@@ -160,65 +78,23 @@ final class SnapshotVolumeTests: XCTestCase {
     _ = try XCTUnwrap(v.createSymlink(dir, name: bytes("step"), target: bytes("./b")))
     let old = try XCTUnwrap(v.snapshot)
     let path = bytes("step/a")
-    XCTAssertEqual(v.resolve(from: dir, relative: path, followLinks: true, storage: walk, in: old), .found(file))
-    XCTAssertEqual(v.resolve(from: child, relative: a, followLinks: true, storage: walk, in: old), .escape)
-    XCTAssertEqual(v.resolve(from: child, relative: a, followLinks: false, storage: walk, in: old), .found(link))
-    XCTAssertEqual(v.resolve(from: dir, relative: path, followLinks: false, storage: walk, in: old), .notDirectory)
+    XCTAssertEqual(v.resolve(from: dir, relative: path, followLinks: true, in: old), .found(file))
+    XCTAssertEqual(v.resolve(from: child, relative: a, followLinks: true, in: old), .escape)
+    XCTAssertEqual(v.resolve(from: dir, relative: path, followLinks: false, in: old), .notDirectory)
     XCTAssertNil(v.length(link, in: old))
     XCTAssertTrue(v.moveFile(child, name: a, to: dir, as: bytes("moved")))
-    XCTAssertEqual(v.resolve(from: dir, relative: bytes("moved"), followLinks: true, storage: walk,
+    XCTAssertEqual(v.resolve(from: dir, relative: bytes("moved"), followLinks: true,
       in: v.snapshot!), .escape)
     XCTAssertTrue(v.unlinkFile(dir, name: bytes("moved")))
     XCTAssertEqual(v.lookup(dir, name: bytes("file"), in: v.snapshot!), .file(file))
     _ = try XCTUnwrap(v.createSymlink(child, name: a, target: a))
-    XCTAssertEqual(v.resolve(from: child, relative: a, followLinks: true, storage: walk, in: v.snapshot!), .loop)
+    XCTAssertEqual(v.resolve(from: child, relative: a, followLinks: true, in: v.snapshot!), .loop)
     XCTAssertTrue(v.branch(from: old))
     var pinned = TrfsVolume(media: disk, scratch: scratch)!
     XCTAssertTrue(pinned.mount(expected: old.digest))
-    XCTAssertEqual(pinned.resolve(from: dir, relative: path, followLinks: true, storage: walk, in: old),
+    XCTAssertEqual(pinned.resolve(from: dir, relative: path, followLinks: true, in: old),
       .found(file))
     XCTAssertNil(pinned.createSymlink(dir, name: bytes("another"), target: b))
-  }
-
-  func testDirectoryEnumerationUsesNewestEntriesWhiteoutsAndSnapshot() throws {
-    func bytes(_ s: String) -> [UInt8] { Array(s.utf8) }
-    let disk = Disk()
-    var v = TrfsVolume(media: disk, scratch: scratch)!
-    XCTAssertTrue(v.formatBlank())
-    let file = try XCTUnwrap(v.create(1, name: bytes("keep"), kind: .file))
-    let doomed = try XCTUnwrap(v.create(1, name: bytes("doomed"), kind: .file))
-    let directory = try XCTUnwrap(v.create(1, name: bytes("child"), kind: .directory))
-    let link = try XCTUnwrap(v.createSymlink(1, name: bytes("link"), target: bytes("keep")))
-    let before = try XCTUnwrap(v.snapshot)
-    let initial = try XCTUnwrap(v.entries(of: 1, in: before))
-    XCTAssertEqual(initial.count, 4)
-    XCTAssertEqual(
-      Set(initial.map(\.name)),
-      [bytes("link"), bytes("child"), bytes("doomed"), bytes("keep")])
-    XCTAssertTrue(initial.contains(TrfsDirectoryEntry(id: file, kind: .file, name: bytes("keep"))))
-    XCTAssertTrue(initial.contains(TrfsDirectoryEntry(id: doomed, kind: .file, name: bytes("doomed"))))
-    XCTAssertTrue(initial.contains(TrfsDirectoryEntry(
-      id: directory, kind: .directory, name: bytes("child"))))
-    XCTAssertTrue(initial.contains(TrfsDirectoryEntry(id: link, kind: .symlink, name: bytes("link"))))
-
-    XCTAssertTrue(v.unlinkFile(1, name: bytes("doomed")))
-    let after = try XCTUnwrap(v.snapshot)
-    let live = try XCTUnwrap(v.entries(of: 1, in: after))
-    XCTAssertEqual(live.count, 3)
-    XCTAssertFalse(live.contains(where: { $0.name == bytes("doomed") }))
-    XCTAssertEqual(try XCTUnwrap(v.entries(of: 1, in: before)).count, 4)
-
-    let replacement = try XCTUnwrap(v.create(1, name: bytes("replacement"), kind: .file))
-    XCTAssertTrue(v.moveFile(1, name: bytes("replacement"), to: 1, as: bytes("keep"), mode: .replace))
-    let replaced = try XCTUnwrap(v.entries(of: 1, in: try XCTUnwrap(v.snapshot)))
-    let keeps = replaced.filter { $0.name == bytes("keep") }
-    XCTAssertEqual(keeps.map(\.id), [replacement])
-    XCTAssertFalse(replaced.contains(where: { $0.name == bytes("replacement") }))
-
-    disk.unreadable = after.block
-    XCTAssertNil(v.entries(of: 1, in: after))
-    disk.unreadable = nil
-    XCTAssertNil(v.entries(of: file, in: after))
   }
 
   func testLinkCommitCrashCutsAndTargetIntegrity() throws {
@@ -238,7 +114,7 @@ final class SnapshotVolumeTests: XCTestCase {
     for cut in disk.cuts {
       var read = TrfsVolume(media: Disk(cut), scratch: scratch)!
       XCTAssertTrue(read.mount())
-      switch read.resolve(from: 1, relative: b, followLinks: true, storage: walk, in: read.snapshot!) {
+      switch read.resolve(from: 1, relative: b, followLinks: true, in: read.snapshot!) {
       case .found(file): present = true
       case .notFound: absent = true
       default: XCTFail("torn link")
@@ -246,7 +122,7 @@ final class SnapshotVolumeTests: XCTestCase {
     }
     XCTAssertTrue(absent && present)
     disk.live[Int(id - 1)][0] ^= 1
-    XCTAssertEqual(v.resolve(from: 1, relative: b, followLinks: true, storage: walk, in: root), .damaged)
+    XCTAssertEqual(v.resolve(from: 1, relative: b, followLinks: true, in: root), .damaged)
     XCTAssertEqual(v.lookup(1, name: a, in: root), .file(file))
   }
 
@@ -257,7 +133,7 @@ final class SnapshotVolumeTests: XCTestCase {
     let file = try XCTUnwrap(v.create(1, name: a, kind: .file))
     disk.trace = true
     XCTAssertTrue(v.moveFile(1, name: a, to: 1, as: b))
-    XCTAssertFalse(disk.cuts.isEmpty)
+    XCTAssertEqual(disk.cuts.count, 13)  // 3 writes with 3 cuts each, 2 barriers with 2 each
     var old = false
     var new = false
     for image in disk.cuts {
@@ -319,9 +195,6 @@ final class SnapshotVolumeTests: XCTestCase {
     let disk = Disk()
     var v = TrfsVolume(media: disk, scratch: scratch)!
     XCTAssertTrue(v.formatBlank())
-    // Written as a record chain without an index, so each name's newest
-    // record is its own sector and one name can be damaged alone.
-    v.chainOnly = true
     let second = try XCTUnwrap(v.create(1, name: b, kind: .file))
     XCTAssertTrue(Data([211]).withUnsafeBytes { v.writePage(second, index: 0, bytes: $0) })
     let first = try XCTUnwrap(v.create(1, name: a, kind: .file))
@@ -416,7 +289,7 @@ final class SnapshotVolumeTests: XCTestCase {
     d.trace = true
     XCTAssertTrue(
       Data(repeating: 33, count: 4096).withUnsafeBytes { v.writePage(file, index: 0, bytes: $0) })
-    XCTAssertFalse(d.cuts.isEmpty)
+    XCTAssertEqual(d.cuts.count, 16)
     for image in d.cuts {
       var r = TrfsVolume(media: Disk(image), scratch: scratch)!
       XCTAssertTrue(r.mount())
@@ -523,36 +396,6 @@ final class SnapshotVolumeTests: XCTestCase {
     }
   }
 
-  func testFailedWideFrameLoadScrubsEveryAuthenticatedPrefixBeforeReturn() throws {
-    let d = Disk()
-    var v = TrfsVolume(media: d, scratch: scratch)!
-    XCTAssertTrue(v.formatBlank())
-    let file = try XCTUnwrap(v.create(1, name: a, kind: .file))
-    XCTAssertTrue(Data(repeating: 0x5a, count: 4096).withUnsafeBytes {
-      v.writePage(file, index: 0, bytes: $0)
-    })
-    XCTAssertTrue(Data([1, 2, 3]).withUnsafeBytes { v.writePage(file, index: 1, bytes: $0) })
-    let root = try XCTUnwrap(v.snapshot)
-    let frames = Frames(file)
-    try withUnsafePointer(to: &v) { pointer in
-      let store = TrfsSnapshotStore(volume: pointer, root: root, frames: frames)
-      XCTAssertTrue(store.load(object: 99, offset: 0, valid: 4099, into: 0x4000))
-      XCTAssertTrue(frames.page[..<4096].allSatisfy { $0 == 0x5a })
-
-      // Corrupt the sector holding the second page's bytes. This makes the
-      // second authenticated page fail after the first page has already been
-      // copied into the 16 KiB frame.
-      let sector = try XCTUnwrap(
-        d.live.firstIndex {
-          $0.starts(with: [1, 2, 3]) && $0.dropFirst(3).allSatisfy { $0 == 0 }
-        })
-      d.live[sector][0] ^= 1
-      frames.page.initializeMemory(as: UInt8.self, repeating: 0xa5)
-      XCTAssertFalse(store.load(object: 99, offset: 0, valid: 4099, into: 0x4000))
-      XCTAssertTrue(frames.page.allSatisfy { $0 == 0 })
-    }
-  }
-
   func testSystemMountMeasuresOnlyTheVerifiedHeadAndNeverRetriesAnUncertainExtend() throws {
     let d = Disk()
     var v = TrfsVolume(media: d, scratch: scratch)!
@@ -638,64 +481,10 @@ final class SnapshotVolumeTests: XCTestCase {
     }
   }
 
-  func testMountRejectsAHeadHighWaterMarkThatMovesBackward() throws {
-    let emptyDigest = [UInt8](repeating: 0, count: 32)
-    var cells = Array(repeating: zero, count: 16)
-    cells[0] = fixtureAnchor(
-      generation: 2, tail: 5, blocks: 16, headBlock: 0, headDigest: emptyDigest)
-    cells[1] = fixtureAnchor(
-      generation: 1, tail: 10, blocks: 16, headBlock: 0, headDigest: emptyDigest)
-    var volume = TrfsVolume(media: Disk(cells), scratch: scratch)!
-    XCTAssertFalse(volume.mount())
-    XCTAssertNil(volume.snapshot)
-
-    // The newest anchor may keep or advance the append-only high-water mark;
-    // equality is how a branch republishes an old root without recycling.
-    cells[0] = fixtureAnchor(
-      generation: 2, tail: 10, blocks: 16, headBlock: 0, headDigest: emptyDigest)
-    var recovered = TrfsVolume(media: Disk(cells), scratch: scratch)!
-    XCTAssertTrue(recovered.mount())
-  }
-
-  func testMountRejectsRecordsThatUseObjectsBeforeTheirAllocationIndex() throws {
-    let malformed = [
-      metadataRecord(object: 99, tag: 2, subtype: 1),
-      metadataRecord(object: 99, tag: 1, name: a),
-      metadataRecord(object: 1, value: 99, tag: 1, name: a),
-      metadataRecord(object: 99, tag: 4),
-    ]
-    for record in malformed {
-      var cells = Array(repeating: zero, count: 8)
-      cells[2] = record
-      cells[1] = fixtureAnchor(
-        generation: 1, tail: 3, blocks: 8, headBlock: 2,
-        headDigest: TestSHA256.hash(Array(record)))
-      var volume = TrfsVolume(media: Disk(cells), scratch: scratch)!
-      XCTAssertFalse(volume.mount())
-      XCTAssertNil(volume.snapshot)
-    }
-
-    // The object used by a data-page record must likewise be older than the
-    // mapping; a valid data reference alone cannot make a future object real.
-    var data = metadataRecord(object: 99, tag: 3)
-    data.replaceSubrange(72..<80, with: [UInt8(2), 0, 0, 0, 0, 0, 0, 0])
-    let dataHash = TestSHA256.hash(Array(Data(repeating: 7, count: 4096)))
-    data.replaceSubrange(80..<112, with: dataHash)
-    var cells = Array(repeating: zero, count: 8)
-    cells[2] = Data(repeating: 7, count: 4096)
-    cells[3] = data
-    cells[1] = fixtureAnchor(
-      generation: 1, tail: 4, blocks: 8, headBlock: 3,
-      headDigest: TestSHA256.hash(Array(data)))
-    var volume = TrfsVolume(media: Disk(cells), scratch: scratch)!
-    XCTAssertFalse(volume.mount())
-  }
-
   func testCorruptionDoesNotReturnOrOverwriteUserBytes() throws {
     let d = Disk()
     var v = TrfsVolume(media: d, scratch: scratch)!
     XCTAssertTrue(v.formatBlank())
-    v.chainOnly = true  // a record chain alone: inode, name, blob, mapping, inode
     let id = try XCTUnwrap(v.create(1, name: b, kind: .file))
     XCTAssertTrue(Data([17]).withUnsafeBytes { v.writePage(id, index: 0, bytes: $0) })
     let root = v.snapshot!
@@ -741,156 +530,5 @@ final class SnapshotVolumeTests: XCTestCase {
     XCTAssertFalse(Data([33]).withUnsafeBytes { v.writePage(id, index: .max, bytes: $0) })
     XCTAssertFalse(Data([33]).withUnsafeBytes { v.writePage(id, index: 0, bytes: $0) })
     XCTAssertEqual(v.snapshot, before)
-
-    // Growing a file publishes metadata only. Once the append-only sectors
-    // are consumed, the resize itself reports capacity exhaustion rather
-    // than a generic publication failure, and the last length stands.
-    let tiny = Disk(Array(repeating: zero, count: 12))
-    var small = TrfsVolume(media: tiny, scratch: scratch)!
-    XCTAssertTrue(small.formatBlank())
-    let smallFile = try XCTUnwrap(small.create(1, name: a, kind: .file))
-    var size: UInt64 = 1
-    var result = small.resize(smallFile, to: size, limit: 4096, isUnmapped: { _ in true })
-    while result == .ok && size < 64 {
-      size += 1
-      result = small.resize(smallFile, to: size, limit: 4096, isUnmapped: { _ in true })
-    }
-    XCTAssertGreaterThan(size, 1)
-    XCTAssertEqual(result, .noSpace)
-    XCTAssertEqual(small.lastFailure, .spaceExhausted)
-    XCTAssertEqual(small.length(smallFile, in: try XCTUnwrap(small.snapshot)), size - 1)
-  }
-
-  func testRecursiveDirectoryRemovalPublishesOneCompleteWhiteoutSet() throws {
-    func bytes(_ s: String) -> [UInt8] { Array(s.utf8) }
-    let d = Disk()
-    var v = TrfsVolume(media: d, scratch: scratch)!
-    XCTAssertTrue(v.formatBlank())
-    let empty = try XCTUnwrap(v.create(1, name: bytes("empty"), kind: .directory))
-    XCTAssertTrue(v.unlinkDirectory(1, name: bytes("empty")))
-    XCTAssertEqual(v.lookup(1, name: bytes("empty"), in: v.snapshot!), .absent)
-
-    let dir = try XCTUnwrap(v.create(1, name: a, kind: .directory))
-    let child = try XCTUnwrap(v.create(dir, name: b, kind: .directory))
-    let file = try XCTUnwrap(v.create(child, name: bytes("file"), kind: .file))
-    let link = try XCTUnwrap(v.createSymlink(dir, name: bytes("link"), target: bytes("b/file")))
-    XCTAssertNotEqual(empty, dir)
-    let before = try XCTUnwrap(v.snapshot)
-    XCTAssertFalse(v.unlinkDirectory(1, name: a))
-    XCTAssertEqual(v.snapshot, before)
-    d.trace = true
-    XCTAssertTrue(v.unlinkDirectory(1, name: a, recursive: true))
-    let after = try XCTUnwrap(v.snapshot)
-    XCTAssertNotEqual(before, after)
-    XCTAssertEqual(v.lookup(1, name: a, in: after), .absent)
-    XCTAssertEqual(v.lookup(child, name: bytes("file"), in: before), .file(file))
-    XCTAssertEqual(v.lookup(dir, name: bytes("link"), in: before), .symlink(link))
-
-    var sawBefore = false, sawAfter = false
-    for cut in d.cuts {
-      var recovered = TrfsVolume(media: Disk(cut), scratch: scratch)!
-      XCTAssertTrue(recovered.mount())
-      let root = try XCTUnwrap(recovered.snapshot)
-      if root == before {
-        sawBefore = true
-        XCTAssertEqual(recovered.lookup(1, name: a, in: root), .directory(dir))
-        XCTAssertEqual(recovered.lookup(child, name: bytes("file"), in: root), .file(file))
-        XCTAssertEqual(recovered.lookup(dir, name: bytes("link"), in: root), .symlink(link))
-      } else {
-        XCTAssertEqual(root, after)
-        sawAfter = true
-        XCTAssertEqual(recovered.lookup(1, name: a, in: root), .absent)
-      }
-    }
-    XCTAssertTrue(sawBefore && sawAfter)
-    XCTAssertFalse(v.unlinkDirectory(1, name: a, recursive: true))
-  }
-
-  func testCloneSharesImmutablePagesWithoutDestinationBleedThroughOrLaterAliasing() throws {
-    func bytes(_ s: String) -> [UInt8] { Array(s.utf8) }
-    let d = Disk()
-    var v = TrfsVolume(media: d, scratch: scratch)!
-    XCTAssertTrue(v.formatBlank())
-    let source = try XCTUnwrap(v.create(1, name: bytes("source"), kind: .file))
-    let destination = try XCTUnwrap(v.create(1, name: bytes("destination"), kind: .file))
-    XCTAssertTrue(Data(repeating: 41, count: 4096).withUnsafeBytes {
-      v.writePage(source, index: 0, bytes: $0)
-    })
-    XCTAssertTrue(Data([7, 8, 9]).withUnsafeBytes { v.writePage(source, index: 2, bytes: $0) })
-    XCTAssertTrue(Data(repeating: 99, count: 4096).withUnsafeBytes {
-      v.writePage(destination, index: 1, bytes: $0)
-    })
-    let before = try XCTUnwrap(v.snapshot)
-    d.trace = true
-    XCTAssertTrue(v.cloneFile(destination, from: source))
-    d.trace = false
-    let cloned = try XCTUnwrap(v.snapshot)
-    XCTAssertEqual(v.length(destination, in: cloned), 8195)
-    for file in [source, destination] {
-      XCTAssertEqual(v.readPage(file, index: 0, in: cloned, into: out), 4096)
-      XCTAssertTrue(out.allSatisfy { $0 == 41 })
-      XCTAssertEqual(v.readPage(file, index: 1, in: cloned, into: out), 4096)
-      XCTAssertTrue(out.allSatisfy { $0 == 0 })
-      XCTAssertEqual(v.readPage(file, index: 2, in: cloned, into: out), 3)
-      XCTAssertEqual(Array(out[..<3]), [7, 8, 9])
-      XCTAssertTrue(out[3...].allSatisfy { $0 == 0 })
-    }
-    // Copy-on-write publication means later writes to either file never edit
-    // the shared immutable sectors seen by the other.
-    XCTAssertTrue(Data(repeating: 42, count: 4096).withUnsafeBytes {
-      v.writePage(source, index: 0, bytes: $0)
-    })
-    XCTAssertTrue(Data(repeating: 10, count: 4096).withUnsafeBytes {
-      v.writePage(destination, index: 2, bytes: $0)
-    })
-    XCTAssertEqual(v.readPage(destination, index: 0, in: v.snapshot!, into: out), 4096)
-    XCTAssertTrue(out.allSatisfy { $0 == 41 })
-    XCTAssertEqual(v.readPage(source, index: 2, in: v.snapshot!, into: out), 3)
-    XCTAssertEqual(Array(out[..<3]), [7, 8, 9])
-
-    var sawBefore = false, sawClone = false
-    for cut in d.cuts {
-      var recovered = TrfsVolume(media: Disk(cut), scratch: scratch)!
-      XCTAssertTrue(recovered.mount())
-      let root = try XCTUnwrap(recovered.snapshot)
-      if root == before {
-        sawBefore = true
-        XCTAssertEqual(recovered.readPage(destination, index: 1, in: root, into: out), 4096)
-        XCTAssertTrue(out.allSatisfy { $0 == 99 })
-      } else {
-        XCTAssertEqual(root, cloned)
-        sawClone = true
-        XCTAssertEqual(recovered.readPage(destination, index: 1, in: root, into: out), 4096)
-        XCTAssertTrue(out.allSatisfy { $0 == 0 })
-      }
-    }
-    XCTAssertTrue(sawBefore && sawClone)
-  }
-
-  func testCloneObservesTruncateBarrierButKeepsNewerPostBarrierPages() throws {
-    func bytes(_ s: String) -> [UInt8] { Array(s.utf8) }
-    let d = Disk()
-    var v = TrfsVolume(media: d, scratch: scratch)!
-    XCTAssertTrue(v.formatBlank())
-    let source = try XCTUnwrap(v.create(1, name: bytes("source"), kind: .file))
-    let destination = try XCTUnwrap(v.create(1, name: bytes("destination"), kind: .file))
-    for index in UInt64(0)...2 {
-      XCTAssertTrue(Data(repeating: UInt8(50 + index), count: 4096).withUnsafeBytes {
-        v.writePage(source, index: index, bytes: $0)
-      })
-    }
-    XCTAssertEqual(v.resize(source, to: 4096, limit: .max) { _ in true }, .ok)
-    XCTAssertEqual(v.resize(source, to: 12288, limit: .max) { _ in false }, .ok)
-    XCTAssertTrue(Data(repeating: 77, count: 4096).withUnsafeBytes {
-      v.writePage(source, index: 2, bytes: $0)
-    })
-    XCTAssertTrue(v.cloneFile(destination, from: source))
-    let root = try XCTUnwrap(v.snapshot)
-    XCTAssertEqual(v.readPage(destination, index: 0, in: root, into: out), 4096)
-    XCTAssertTrue(out.allSatisfy { $0 == 50 })
-    XCTAssertEqual(v.readPage(destination, index: 1, in: root, into: out), 4096)
-    XCTAssertTrue(out.allSatisfy { $0 == 0 })
-    XCTAssertEqual(v.readPage(destination, index: 2, in: root, into: out), 4096)
-    XCTAssertTrue(out.allSatisfy { $0 == 77 })
   }
 }

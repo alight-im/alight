@@ -40,9 +40,9 @@ func checkDatagramSend(
       peer: addr, maxVectors: 2, ports: &ports, permitted: true,
       resolve: { $0 == object ? box : nil }, retire: { _ in XCTFail() })
   }
-  func many(_ maxVectors: Int = 4, flags: UInt32 = 0) -> EndpointIoStart<DatagramSend> {
+  func many(_ maxVectors: Int = 4) -> EndpointIoStart<DatagramSend> {
     DatagramSend.beginMany(
-      call: TarwinCall.endpointSendMany, caller: caller, name: name, port: port, key: 77, flags: flags,
+      call: TarwinCall.endpointSendMany, caller: caller, name: name, port: port, key: 77, flags: 0,
       sources: [spans, [empty], [empty]], records: rows, maxMessages: 3, maxVectors: maxVectors,
       ports: &ports, permitted: true,
       resolve: { $0 == object ? box : nil }, retire: { _ in XCTFail() })
@@ -91,17 +91,9 @@ func checkDatagramSend(
         }), .published)
   }
   guard case .denied = begin(denied, 0, peer), case .invalid = begin(name, 0, nil),
-    case .ready(var corked) = begin(name, 2, peer),
-    case .invalid = begin(name, 0, peer, TarwinCall.endpointSend)
-  else { return XCTFail() }
-  XCTAssertEqual(poll(&corked), .finished)
-  XCTAssertEqual(ports.port.take()?.result0, 4)
-  XCTAssertEqual(box.egress.count, 0)
-  guard case .ready(var flush) = begin(name, 0, peer) else { return XCTFail() }
-  XCTAssertEqual(poll(&flush), .finished)
-  XCTAssertEqual(ports.port.take()?.result0, 4)
-  publish(1234, [1, 2, 4, 5, 1, 2, 4, 5])
-  guard case .ready(var connected) = begin(name, 1, nil, TarwinCall.endpointSend)
+    case .unsupported = begin(name, 2, peer),
+    case .invalid = begin(name, 0, peer, TarwinCall.endpointSend),
+    case .ready(var connected) = begin(name, 1, nil, TarwinCall.endpointSend)
   else { return XCTFail() }
   XCTAssertEqual(poll(&connected), .finished)
   XCTAssertEqual(ports.port.take()?.result0, 4)
@@ -167,50 +159,11 @@ func checkDatagramSend(
         return false
       }), .denied)
   XCTAssertEqual(box.egress.count, 0)
-  fill()
-  guard case .ready(var corkBatch) = many(flags: 2) else { return XCTFail() }
-  XCTAssertEqual(poll(&corkBatch), .finished)
-  XCTAssertEqual(ports.port.take()?.result0, 1)  // differing second port is outside the cork prefix
-  XCTAssertEqual(box.egress.count, 0)
-  guard case .ready(var flushBatch) = begin(name, 0, peer) else { return XCTFail() }
-  XCTAssertEqual(poll(&flushBatch), .finished)
-  XCTAssertEqual(ports.port.take()?.result0, 4)
-  publish(1234, [99, 2, 4, 5, 99, 2, 4, 5])
-  // A transmit time (the first span, NET-047) reaches the composition that
-  // said it publishes by one, and is refused where nothing would keep it.
-  let stamp = UnsafeMutableRawBufferPointer.allocate(byteCount: 8, alignment: 8)
-  defer { stamp.deallocate() }
-  func timed(_ at: UInt64, _ flags: UInt32 = 4, keeps: Bool = true) -> EndpointIoStart<DatagramSend> {
-    stamp.storeBytes(of: at.littleEndian, as: UInt64.self)
-    return DatagramSend.begin(
-      call: TarwinCall.endpointSendTo, caller: caller, name: name, port: port, key: 12,
-      flags: flags, sources: [UnsafeRawBufferPointer(stamp)] + spans, peer: peer, maxVectors: 3,
-      transmitTimes: keeps, ports: &ports, permitted: true,
-      resolve: { $0 == object ? box : nil }, retire: { _ in XCTFail() })
-  }
-  guard case .unsupported = timed(900, keeps: false), case .invalid = timed(900, 6),
-    case .ready(var late) = timed(5 + NetPump.transmitTimeHorizon + 1)
-  else { return XCTFail() }
-  XCTAssertEqual(poll(&late), .finished)
-  XCTAssertNotEqual(ports.port.take()?.error, 0)
-  XCTAssertEqual(box.egress.count, 0)
-  guard case .ready(var paced) = timed(900) else { return XCTFail() }
-  XCTAssertEqual(poll(&paced), .finished)
-  XCTAssertEqual(ports.port.take()?.result0, 4)
-  var departures: [UInt64] = []
-  XCTAssertEqual(
-    box.publish(interface: 5, epoch: 3, permit: { _, _ in true }) { _, ip, departure in
-      guard case .accepted(let d) = decodeUdp(ip) else { return false }
-      XCTAssertEqual(Array(ip[d.payload..<d.payload + d.length]), [99, 2, 4, 5])
-      departures.append(departure)
-      return true
-    }, .published)
-  XCTAssertEqual(departures, [900])
   guard case .ready(var dead) = begin(name, 0, peer) else { return XCTFail() }
   box.close()
   XCTAssertEqual(poll(&dead), .finished)
   XCTAssertEqual(ports.port.take()?.error, 23)
   XCTAssertEqual(box.egress.bytes, 0)
   XCTAssertEqual(ports.refs, 0)
-  XCTAssertEqual(released, 15)
+  XCTAssertEqual(released, 9)
 }

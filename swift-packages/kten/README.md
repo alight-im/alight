@@ -35,10 +35,7 @@ let restored = try KtenDecoder().decode(SavedNote.self, from: bytes)
 storage adapter work with the typed tree directly. The binary form adds a
 versioned header, stable tags for every value kind, network-order fixed-width
 numbers, and sorted object keys. A decoder rejects trailing bytes, invalid
-UTF-8, duplicate object keys, unknown tags, and excessive nesting. Because one
-value has exactly one encoding, a decoder also rejects non-canonical input no
-conforming encoder produces: object keys out of sorted order and lengths
-spelled with more varint bytes than the value needs.
+UTF-8, duplicate object keys, unknown tags, and excessive nesting.
 
 ## Declare a typed schema
 
@@ -54,29 +51,9 @@ struct SearchInput: Codable, Sendable, KtenSchemaProviding {
 }
 ```
 
-Schemas are a Swift enum, not text documents. Applications can validate values
-against them, derive UI forms, or translate them at a protocol boundary without
-changing the model's storage representation.
-
-```swift
-let schema: KtenSchema = .object(fields: [
-  KtenField("title", schema: .string),
-  KtenField("revision", schema: .integer),
-  KtenField("labels", schema: .array(.string), required: false),
-])
-try schema.validate(.object([
-  "title": .string("Plan"),
-  "revision": .unsigned(3),
-]))
-```
-
-Validation is deterministic and throws a typed `KtenSchemaValidationError`
-with the machine-readable field and index path of the first violation. Object
-fields are absent only when their key is absent; an explicit `.null` still has
-to satisfy the field schema. Use `.optional(...)` for a nullable value or
-`.null` for a required null sentinel. Unknown object fields are rejected unless
-the object schema explicitly allows additional fields. `accepts(_:)` is the
-Boolean form when the failure detail is not needed.
+Schemas are a Swift enum, not text documents. Applications can validate them,
+derive UI forms, or translate them at a protocol boundary without changing the
+model's storage representation.
 
 ## Value model
 

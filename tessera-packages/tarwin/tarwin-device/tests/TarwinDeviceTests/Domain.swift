@@ -52,8 +52,7 @@ final class DomainTests: XCTestCase {
           },
           drainAtcs: { _, a, _ in a != 8192 || allowAtc },
           drainWrites: { _, _, _ in true },
-          releaseReservation: { reservation in
-            guard case .memoryPin(let pin) = reservation else { return false }
+          releasePin: { pin in
             guard pin != 2 || allowRelease else { return false }
             unpinned.append(pin)
             return true
@@ -150,11 +149,7 @@ final class DomainTests: XCTestCase {
       let ok: (UInt64, UInt64, UInt64) -> Bool = { domain, addr, n in return true }
       let no: (UInt64, UInt64, UInt64) -> Bool = { domain, addr, n in return false }
       var released: UInt64 = 0
-      let releasePin: (DmaReservation) -> Bool = { reservation in
-        guard case .memoryPin(let pin) = reservation else { return false }
-        released = pin
-        return true
-      }
+      let releasePin: (UInt64) -> Bool = { id in released = id; return true }
       XCTAssertFalse(d.retire(1, ok, ok, no, ok, releasePin))
       XCTAssertTrue(d.create(handle, memory, slot, 9, 4096, read, 0, pin, mapped) == MapDma.retry)
       XCTAssertTrue(pins == 1 && released == 0)

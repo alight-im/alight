@@ -3,13 +3,10 @@ import XCTest
 
 final class NetConfigurationTests: XCTestCase {
   func testOnlyReadsNegotiatedFieldsAndRetriesTornSnapshot() {
-    XCTAssertEqual(NetConfiguration.deviceBits & virtioNetGuestChecksumFeature, 2)
-    // Bytes 8-9 are max_virtqueue_pairs now that the mask negotiates MQ;
-    // one pair is the valid single-queue evidence this fixture's machine has.
-    let b: [UInt8] = [2, 1, 2, 3, 4, 5, 1, 0, 1, 0, 0xdc, 5]
+    let b: [UInt8] = [2, 1, 2, 3, 4, 5, 1, 0, 0, 0, 0xdc, 5]
     var generation: UInt32 = 0
     let config = NetConfiguration.snapshot(
-      features: NetConfiguration.deviceBits, configBytes: 12,
+      features: UInt64(NetConfiguration.deviceBits), configBytes: 12,
       generation: { generation },
       read: { i in
         if i == 10 { generation = 1 }
@@ -18,7 +15,6 @@ final class NetConfigurationTests: XCTestCase {
     XCTAssertEqual(config?.mac, Array(b.prefix(6)))
     XCTAssertEqual(config?.mtu, 1500)
     XCTAssertEqual(config?.linkUp, true)
-    XCTAssertEqual(config?.queuePairs, 1)
     let mac = NetConfiguration.snapshot(
       features: 32, configBytes: 6, generation: { 1 },
       read: {
@@ -30,7 +26,7 @@ final class NetConfigurationTests: XCTestCase {
     XCTAssertNil(mac?.linkUp)
   }
   func testRejectsShortChangingAndInvalidSnapshots() {
-    let bits = NetConfiguration.deviceBits
+    let bits = UInt64(NetConfiguration.deviceBits)
     var g: UInt32 = 0
     XCTAssertNil(
       NetConfiguration.snapshot(

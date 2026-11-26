@@ -11,6 +11,12 @@ public typealias StreamStart<T: ~Copyable> = EndpointIoStart<T>
 protocol EndpointPayload {
   func acceptsIo(object: UInt64) -> Bool
 }
+extension TcpAcceptedStream: EndpointPayload {
+  func acceptsIo(object: UInt64) -> Bool {
+    connection.state != .idle && connection.state != .synSent && connection.state != .synReceived
+  }
+}
+typealias StreamGrant = EndpointGrant<TcpAcceptedStream>
 
 /// Bound to the caller's read epoch and the serialized network worker.
 /// A live credit owns the port, and the Endpoint grant pins its object.

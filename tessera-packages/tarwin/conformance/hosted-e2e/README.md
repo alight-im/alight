@@ -4,18 +4,8 @@ Run `sh ./check.sh` in this directory on Apple Silicon macOS 26 with Swift 6.2+
 and the neighboring Tarwin packages present. It builds **the real sandboxed
 tarwin-task executable**, boots TarwindKernel over a fresh disposable data disk
 and a repository-generated read-only TRFS system fixture, checks its known
-metadata root and exact ordered stage/measurement witness, receives the child's
-Mach check-in, terminates and reaps it. While the first kernel holds its
-data image, a concurrent boot of the same image must be refused with the
-media-lock error and a concurrent boot of an independent data image must
-succeed. Together those outcomes prove media exclusion, never a
-one-kernel-per-process limit. The preflight writes one authenticated data
-file, shuts down, reboots the same data image and reads that file back. It then
-damages both anchor slots of the committed data image and requires the next
-boot to refuse it without writing the volume: a damaged data disk fails
-closed, never silently reformatted over committed data. The script repeats
-the preflight with an absent system image and with both system anchors
-damaged; neither may pass.
+metadata root, receives the child's Mach check-in, terminates and reaps it.
+It repeats with an absent image and with both anchors damaged; neither may pass.
 The fixture pin is only for this preflight; it does not authorize a signed app.
 
 The separate unit tests exercise the proof code using a local TCP test peer
@@ -23,12 +13,6 @@ and an on-disk TRFS test volume. **No test client here is a guest app.**
 `hosted-io-e2e run` returns unavailable (69) until verified launch, guest
 file/network dispatch and exit are wired. A successful preflight, signer
 test or SDK source file is not guest I/O.
-
-The host-suite runner wires this script as `integration.hosted-io-preflight`.
-That entry is macOS boot, media-exclusion, warm-remount, damaged-data
-refusal and task-lifecycle development evidence; the `integration.hosted-io` SwiftPM
-entry remains the separate proof-code unit suite, and neither claims the
-unavailable guest application run.
 
 ## Signed application trial
 

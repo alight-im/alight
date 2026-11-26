@@ -9,7 +9,6 @@ private final class Backend: DmaCallPlatform {
   var memory: UnsafePointer<ObjectHeader>?
   var next: UInt64? = 0, samples = 0, pins = 0, allocations = 0, freed = 0
   var accept = true, quarantineID: UInt64?, mapped: [DmaAccess] = []
-  var recordings: [(lease: GroupLease, memory: UInt64, span: DmaSpan, iova: UInt64)] = []
   func size(of memory: UnsafePointer<ObjectHeader>) -> UInt64? {
     memory == self.memory ? 8192 : nil
   }
@@ -23,12 +22,8 @@ private final class Backend: DmaCallPlatform {
     pins += 1
     return UInt64(pins)
   }
-  var readable: [Bool] = []
-  func mapPinned(
-    domain: UInt64, address: UInt64, pin: UInt64, span: DmaSpan, memoryReadable: Bool
-  ) -> Bool {
+  func mapPinned(domain: UInt64, address: UInt64, pin: UInt64, span: DmaSpan) -> Bool {
     mapped.append(span.access)
-    readable.append(memoryReadable)
     return accept
   }
   func allocateBuffer(job: UInt64, domain: UInt64) -> UnsafePointer<ObjectHeader>? {
@@ -46,9 +41,6 @@ private final class Backend: DmaCallPlatform {
     freed += 1
   }
   func quarantine(domain: UInt64, mapping: UInt64) { quarantineID = mapping }
-  func recordDmaMap(lease: GroupLease, memory: UInt64, span: DmaSpan, iova: UInt64) {
-    recordings.append((lease, memory, span, iova))
-  }
 }
 private struct Teardown: GroupTeardown {
   func maskInterrupts(group: UInt64) -> Bool { true }
@@ -192,12 +184,10 @@ final class DmaCreateTests: XCTestCase {
     XCTAssertEqual(backend.pins, 0)
     let ok: (UInt64, UInt64, UInt64) -> Bool = { _, _, _ in true }
     var unpinned: [UInt64] = []
-    var unmapped: [(UInt64, UInt64)] = []
     func finish(_ buffer: UnsafePointer<ObjectHeader>) {
       XCTAssertTrue(
         c.domain.retireBuffer(
           buffer.pointee, detach: ok, invalidate: ok, drainAtcs: ok, drainWrites: ok,
-          recordUnmap: { unmapped.append(($0, $1)) },
           releasePin: { unpinned.append($0); return true })
       )
       backend.free(buffer)
@@ -210,13 +200,6 @@ final class DmaCreateTests: XCTestCase {
       XCTAssertEqual(r.code, 0)
       XCTAssertEqual(r.second, 0x10000)
       XCTAssertEqual(backend.mapped.last, access)
-      // Only a handle carrying read authority lets the backend make the
-      // pages device-readable; the write-only handle does not.
-      XCTAssertEqual(backend.readable.last, access != .deviceWrite)
-      XCTAssertEqual(backend.recordings.last?.lease, lease)
-      XCTAssertEqual(backend.recordings.last?.memory, (h + 4).pointee.koid)
-      XCTAssertEqual(backend.recordings.last?.span, DmaSpan(offset: 4096, bytes: 4096, access: access))
-      XCTAssertEqual(backend.recordings.last?.iova, 0x10000)
       guard
         case .found(let pin) = c.process.handleReader.pinWithinEpoch(
           r.first, kind: TarwinKind.dmaBuffer, need: 512)
@@ -236,7 +219,6 @@ final class DmaCreateTests: XCTestCase {
           c.domain.retireBuffer(
             header.pointee, detach: ok, invalidate: ok, drainAtcs: { _, _, _ in false },
             drainWrites: { _, _, _ in XCTFail(); return false },
-            recordUnmap: { _, _ in XCTFail() },
             releasePin: { _ in XCTFail(); return false }))
         XCTAssertEqual(c.domain.count, 1)
         finish(header)
@@ -249,10 +231,8 @@ final class DmaCreateTests: XCTestCase {
     XCTAssertEqual(c.domain.count, 1)
     backend.accept = true
     XCTAssertEqual(call(domain, read, 1).code, 24)
-    XCTAssertTrue(c.domain.retire(backend.quarantineID!, ok, ok, ok, ok) { reservation in
-      guard case .memoryPin(let pin) = reservation else { XCTFail(); return false }
-      unpinned.append(pin)
-      return true
+    XCTAssertTrue(c.domain.retire(backend.quarantineID!, ok, ok, ok, ok) {
+      unpinned.append($0); return true
     })
     backend.next = nil
     XCTAssertEqual(call(domain, read, 1).code, 24)
@@ -271,12 +251,5 @@ final class DmaCreateTests: XCTestCase {
     XCTAssertTrue(c.process.finishCleanup(tree: c.tree) { _ in })
     XCTAssertEqual(c.domain.count, 0)
     XCTAssertEqual(unpinned, [1, 2, 3, 4, 5])
-    XCTAssertEqual(unmapped.count, 4)
-    for event in unmapped.dropLast() {
-      XCTAssertEqual(event.0, 0x10000)
-      XCTAssertEqual(event.1, 4096)
-    }
-    XCTAssertEqual(unmapped.last?.0, 0x11000)
-    XCTAssertEqual(unmapped.last?.1, 4096)
   }
 }

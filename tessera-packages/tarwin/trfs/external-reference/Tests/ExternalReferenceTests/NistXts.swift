@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 import XCTest
 
@@ -42,7 +43,7 @@ let nistCases: [NistCase] = {
 final class NistXtsTests: XCTestCase {
   func testVectorFileIsTheRecordedNistOriginal() throws {
     let url = packageRoot.appendingPathComponent("vectors/XTSGenAES256-DataUnitSeqNo.rsp")
-    XCTAssertEqual(hex(sha256Bytes(try Data(contentsOf: url))),
+    XCTAssertEqual(hex(SHA256.hash(data: try Data(contentsOf: url))),
       "8b72c26e9a9405524e4139bba36619fff80e1ef3ef1f317bf36f5e968a133fd1")
     XCTAssertEqual(nistCases.count, 1000)
     XCTAssertEqual(nistCases.filter { $0.bits % 128 == 0 }.count, 600)
@@ -53,16 +54,6 @@ final class NistXtsTests: XCTestCase {
     for c in nistCases where c.bits % 128 == 0 {
       XCTAssertEqual(xtsSector(c.pt, key: c.key, tweak: c.unit, decrypt: false), c.ct)
       XCTAssertEqual(xtsSector(c.ct, key: c.key, tweak: c.unit, decrypt: true), c.pt)
-      checked += 1
-    }
-    XCTAssertEqual(checked, 600)
-  }
-
-  func testPortableKernelAesReproducesEveryWholeBlockNistVector() {
-    var checked = 0
-    for c in nistCases where c.bits % 128 == 0 {
-      XCTAssertEqual(xtsSectorPortable(c.pt, key: c.key, tweak: c.unit, decrypt: false), c.ct)
-      XCTAssertEqual(xtsSectorPortable(c.ct, key: c.key, tweak: c.unit, decrypt: true), c.pt)
       checked += 1
     }
     XCTAssertEqual(checked, 600)
@@ -101,7 +92,7 @@ final class NistXtsTests: XCTestCase {
     let out = try ref.run(["nist", packageRoot.appendingPathComponent("vectors/XTSGenAES256-DataUnitSeqNo.rsp").path])
     let r = try JSONSerialization.jsonObject(with: Data(out.utf8)) as! [String: [String: Int]]
     XCTAssertEqual(r["pyca"]?["passed"], 600)
-    XCTAssertEqual(r["python"]?["passed"], 600)
+    XCTAssertEqual(r["libressl"]?["passed"], 600)
     print("external references:", try ref.run(["version"]), out)
   }
 }

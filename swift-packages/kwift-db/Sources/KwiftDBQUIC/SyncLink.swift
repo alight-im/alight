@@ -47,7 +47,6 @@ public actor SyncLink {
   private let logger: Logger
   private var session: SyncLinkSession?
   private var running = false
-  private var authenticated = false
   private var reader = SyncFrameReader()
   /// Set when the link itself decides to end the session while reading.
   private var ending: SyncClose?
@@ -79,7 +78,6 @@ public actor SyncLink {
     defer { running = false }
     reader = SyncFrameReader()
     ending = nil
-    authenticated = false
 
     let opened: SyncLinkSession
     do {
@@ -108,7 +106,7 @@ public actor SyncLink {
     if ending == nil {
       let read = await withTaskGroup(of: SyncClose?.self) { group in
         group.addTask { await opened.read { bytes in await self.receive(bytes) } }
-        group.addTask { await Self.beat(on: opened, logger: self.logger); return nil }
+        group.addTask { await Self.beat(on: opened); return nil }
         // The heartbeat runs until cancelled, so the reader ends the session.
         var read = SyncClose.clean
         for await result in group {
@@ -121,11 +119,8 @@ public actor SyncLink {
       close = ending ?? (Task.isCancelled ? .clean : read)
     }
     session = nil
-    authenticated = false
     await opened.close(close)
-    do { try await replica.disconnect() } catch {
-      logger.warning("disconnecting replica failed", metadata: ["error": "\(error)"])
-    }
+    try? await replica.disconnect()
     eventSink.yield(.disconnected(close.reason))
   }
 
@@ -135,20 +130,10 @@ public actor SyncLink {
   /// its pings, so a quiet session would end at the idle timeout. The
   /// server's acknowledgement of each heartbeat keeps both ends' idle timers
   /// fresh.
-  private static func beat(on session: SyncLinkSession, logger: Logger) async {
-    let frame: ByteBuffer
-    do { frame = try SyncFrameCodec.buffer([.heartbeat]) } catch {
-      logger.warning("encoding sync heartbeat failed", metadata: ["error": "\(error)"])
-      return
-    }
+  private static func beat(on session: SyncLinkSession) async {
+    guard let frame = try? SyncFrameCodec.buffer([.heartbeat]) else { return }
     while true {
-      do { try await Task.sleep(for: SyncTLS.keepAliveInterval) } catch let cancellation as CancellationError {
-        logger.debug("sync heartbeat cancelled", metadata: ["error": "\(cancellation)"])
-        return
-      } catch {
-        logger.warning("sync heartbeat timer failed", metadata: ["error": "\(error)"])
-        return
-      }
+      do { try await Task.sleep(for: SyncTLS.keepAliveInterval) } catch { return }
       session.write(frame)
     }
   }
@@ -171,27 +156,14 @@ public actor SyncLink {
     }
   }
 
-  /// Opens an ephemeral stream on the welcomed connection for `operation`.
-  ///
-  /// The application must negotiate support through its sync functions
-  /// before calling this. Closing this stream does not close the sync session.
-  public func withTransientStream<Result: Sendable>(
-    _ operation: @escaping @Sendable (TransientStream) async throws -> Result
-  ) async throws -> Result {
-    guard authenticated, let session else { throw SyncTransportError.notAuthenticated }
-    return try await session.withTransientStream(operation)
-  }
-
   /// Hands a chunk's messages to the replica. Returns false once the session
   /// should stop reading.
   private func receive(_ bytes: ByteBuffer) async -> Bool {
     do {
       for message in try reader.append(Array(bytes.readableBytesView)) {
         for event in try await replica.receive(message) { eventSink.yield(.replica(event)) }
-        if case .welcome = message { authenticated = true }
         if case .refused = message {
           // The server ended the session; closing promptly frees it.
-          authenticated = false
           ending = .clean
           return false
         }

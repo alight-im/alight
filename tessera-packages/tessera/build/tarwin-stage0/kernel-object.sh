@@ -13,31 +13,16 @@ esac
 [[ ! -e $out ]]
 d=$(mktemp -d)
 trap 'rm -rf "$d"' EXIT
-flags=(-target "$triple" -enable-experimental-feature Embedded -enable-experimental-feature RawLayout -enable-builtin-module -no-allocations
+flags=(-target "$triple" -enable-experimental-feature Embedded -no-allocations
        -wmo -Osize -Xfrontend -disable-stack-protector -Xllvm -vectorize-slp=false
        -Xllvm -vectorize-loops=false -parse-as-library -I "$d")
 for opt in "${cpu[@]}"; do flags+=(-Xcc "$opt"); done
-compile_module() {
-    local module=$1
-    shift
+for src in "$root"/tarwin/{kcore,tarwin-boot,tarwin-mm,tarwin-time,tarwin-sched}/Sources/* \
+           "$here/../tarwin/Sources/TarwinBootstrap"; do
+    module=$(basename "$src")
     "$bin/swiftc" "${flags[@]}" -module-name "$module" -emit-module \
-        -emit-module-path "$d/$module.swiftmodule" "$@"
-}
-
-compile_module KCore "$root/tarwin/kcore/Sources/KCore"/*.swift
-compile_module TarwinBoot "$root/tarwin/tarwin-boot/Sources/TarwinBoot"/*.swift
-# Only the no-allocation boot-core half of memory management enters the W0
-# kernel. Pager, user-address-space and system-call composition files are
-# kernel-hosted code and are not part of this cold image.
-mm="$root/tarwin/tarwin-mm/Sources/TarwinMM"
-compile_module TarwinMM \
-    "$mm/Buddy.swift" "$mm/PageHealth.swift" "$mm/ReadQueuePins.swift" \
-    "$mm/Compressed.swift" "$mm/CompressedSegment.swift" "$mm/Zstd.swift" \
-    "$mm/BuddySet.swift" "$mm/AllocatorEntries.swift" "$mm/AllocatorStructure.swift" \
-    "$mm/PageFault.swift" "$mm/HeapZone.swift"
-compile_module TarwinTime "$root/tarwin/tarwin-time/Sources/TarwinTime"/*.swift
-compile_module TarwinSched "$root/tarwin/tarwin-sched/Sources/TarwinSched"/*.swift
-compile_module TarwinBootstrap "$here/../tarwin/Sources/TarwinBootstrap"/*.swift
+        -emit-module-path "$d/$module.swiftmodule" "$src"/*.swift
+done
 "$bin/swiftc" "${flags[@]}" -module-name Stage0Kernel -emit-ir "$here/Kernel/Entry.swift" \
     "$root/tarwin/tarboot/tests/FirmwareProbe/Memory.swift" -o "$d/kernel.ll"
 if [[ $triple == x86_64-unknown-none-elf ]]; then

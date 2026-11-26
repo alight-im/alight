@@ -13,12 +13,12 @@ private func checksum(_ data: [UInt8]) -> [UInt8] {
 }
 func wire(
   _ seq: UInt32, _ data: [UInt8], flags: UInt8 = 16, options: [UInt8] = [], v6: Bool = false,
-  ack: UInt32 = 5, window: UInt16 = 64, ae: Bool = false, ecn: UInt8 = 0
+  ack: UInt32 = 5, window: UInt16 = 64
 ) -> [UInt8] {
   let head = 20 + options.count
   precondition(head % 4 == 0)
   var tcp: [UInt8] =
-    [0, 80, 0x81, 0x44] + be(seq, 4) + be(ack, 4) + [UInt8(head / 4) << 4 | (ae ? 1 : 0), flags]
+    [0, 80, 0x81, 0x44] + be(seq, 4) + be(ack, 4) + [UInt8(head / 4) << 4, flags]
     + be(UInt32(window), 2) + [0, 0, 0, 0]
     + options + data
   let addr: [UInt8] =
@@ -28,8 +28,8 @@ func wire(
   let n = UInt32(tcp.count)
   let pseudo = addr + (v6 ? be(n, 4) + [0, 0, 0, 6] : [0, 6] + be(n, 2))
   tcp.replaceSubrange(16..<18, with: checksum(pseudo + tcp))
-  if v6 { return [0x60, ecn << 4, 0, 0] + be(n, 2) + [6, 64] + addr + tcp }
-  var ip: [UInt8] = [0x45, ecn] + be(n + 20, 2) + [0, 0, 0x40, 0, 64, 6, 0, 0] + addr
+  if v6 { return [0x60, 0, 0, 0] + be(n, 2) + [6, 64] + addr + tcp }
+  var ip: [UInt8] = [0x45, 0] + be(n + 20, 2) + [0, 0, 0x40, 0, 64, 6, 0, 0] + addr
   ip.replaceSubrange(10..<12, with: checksum(ip))
   return ip + tcp
 }
@@ -62,23 +62,6 @@ final class TcpReceiveTests: XCTestCase {
       tcpSegment(wire(1, [], options: sack))?.options.sacks,
       [SackBlock(left: 0xffff_fffe, right: 2)!])
   }
-  func testTcpEnvelopeAcceptsFramedIpv4Options() {
-    var raw = wire(0xdead_beef, [0, 1, 2], flags: 16)
-    raw[0] = 0x46
-    let total = Int(word(raw, 2)) + 4
-    raw[2] = UInt8(total >> 8)
-    raw[3] = UInt8(truncatingIfNeeded: total)
-    raw.insert(contentsOf: [1, 1, 0, 0], at: 20)
-    raw[10] = 0
-    raw[11] = 0
-    raw.replaceSubrange(10..<12, with: checksum(Array(raw[..<24])))
-    guard let segment = tcpSegment(raw) else {
-      return XCTFail("IPv4 options blocked TCP delivery")
-    }
-    XCTAssertEqual(segment.sequence, 0xdead_beef)
-    XCTAssertEqual(Array(segment.payload), [0, 1, 2])
-  }
-
   func testWrapFirstCopyWinsAndFinAtGap() {
     let base: UInt32 = 0xffff_fffc
     var w = TcpReceiveWindow(next: base, capacity: 12, maxGaps: 2, sackNegotiated: true)!
@@ -131,19 +114,6 @@ final class TcpReceiveTests: XCTestCase {
     XCTAssertEqual(w.read(upTo: 9) { Array($0) == [5, 6, 7] }, 3)
     XCTAssertTrue(w.atEnd)
   }
-
-  func testReceiverSwsWithholdsSmallWindowReopensUntilMssIncrement() {
-    var w = TcpReceiveWindow(next: 100, capacity: 8, sackNegotiated: false, swsMss: 3)!
-    _ = w.receive(tcpSegment(wire(100, Array(repeating: 7, count: 8)))!) { _ in true }
-    XCTAssertEqual(w.acknowledgement.window, 0)
-    XCTAssertEqual(w.read(upTo: 1) { _ in true }, 1)
-    XCTAssertEqual(w.acknowledgement.window, 0)
-    XCTAssertEqual(w.read(upTo: 1) { _ in true }, 1)
-    XCTAssertEqual(w.acknowledgement.window, 0)
-    XCTAssertEqual(w.read(upTo: 1) { _ in true }, 1)
-    XCTAssertEqual(w.acknowledgement.window, 3)
-  }
-
   func testOverlappingWindowMatchesIndependentFirstArrivalOracle() {
     let origin: UInt32 = 0xffff_ff8a
     var w = TcpReceiveWindow(next: origin, capacity: 24, maxGaps: 24, sackNegotiated: true)!

@@ -12,7 +12,7 @@ public protocol USBStoragePipes: AnyObject {
 
 public enum StorageError: Error, Equatable {
   case interface, lun, notReady, unsupported, bounds, readOnly, shortTransfer
-  case commandFailed, invalidStatus, malformed, transport, detached
+  case commandFailed, invalidStatus, transport, detached
 }
 
 /// Parse the active alternate setting from the device's configuration descriptor.
@@ -77,29 +77,13 @@ enum Transfer {
   case output([UInt8])
 }
 
-/// One serialized SCSI command transport below `USBDisk`. The transport owns
-/// how a command, its data phase and its status are carried; the disk driver
-/// owns only the SCSI command contract.
-protocol SCSICommandTransport {
-  var transferLimit: Int { get }
-  /// Sense bytes the transport itself already received with the last failed
-  /// command, or nil when a transport such as Bulk-Only has no autosense
-  /// channel. UAS carries them in its status information unit; reissuing
-  /// REQUEST SENSE after they were delivered can lose the unit attention or
-  /// media-change key they carried.
-  var automaticSense: [UInt8]? { get }
-  mutating func run(_ cdb: [UInt8], _ transfer: Transfer) throws -> [UInt8]
-}
-
-struct BulkOnly: SCSICommandTransport {
+struct BulkOnly: ~Copyable {
   let pipes: any USBStoragePipes
   let interface: BulkInterface
   let lun: UInt8
   private var tag: UInt32 = 0
   private(set) var stopped = false
   static var limit: Int { 1024 * 1024 }
-  var transferLimit: Int { Self.limit }
-  var automaticSense: [UInt8]? { nil }
 
   init(_ pipes: any USBStoragePipes, _ interface: BulkInterface, lun: UInt8) throws {
     // nil denotes only a control STALL; a transport failure is not LUN zero.

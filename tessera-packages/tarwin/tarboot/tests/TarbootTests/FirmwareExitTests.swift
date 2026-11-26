@@ -1,7 +1,7 @@
 import Tarboot
 import Testing
 
-#if arch(arm64) || (arch(x86_64) && TARBOOT_EFI_PE_COFF)
+#if arch(arm64)
   private typealias MapFunction =
     @convention(c) (
       UnsafeMutablePointer<UInt>, UnsafeMutableRawPointer, UnsafeMutablePointer<UInt>,
@@ -160,115 +160,11 @@ import Testing
           }
           #expect(trace.calls == calls)
         }
-        var shared = [FirmwareRegion](repeating: .empty, count: 2)
-        var trace = Trace(invalidUntil: 0, otherError: false)
-        withUnsafeMutablePointer(to: &trace) { image in
-          shared.withUnsafeMutableBufferPointer { view in
-            let raw = UnsafeMutableRawBufferPointer(view)
-            let before = Array(raw)
-            guard let fw = FirmwareBootServices(image: image, system: st.baseAddress!) else {
-              Issue.record("test tables failed header validation")
-              return
-            }
-            if case .preflightFailure = fw.finish(map: raw, into: &view) {} else {
-              Issue.record("aliased firmware buffers were accepted")
-            }
-            #expect(Array(raw) == before)
-          }
-        }
-        #expect(trace.calls == 0)
         st[119] ^= 1
         #expect(
           !FirmwareBootServices.valid(
             st.baseAddress!, signature: 0x5453_5953_2049_4249, minimum: 120))
       }
-    }
-  }
-#endif
-
-#if arch(arm64) || (arch(x86_64) && TARBOOT_EFI_PE_COFF)
-  private typealias ConsoleOutput = @convention(c) (UnsafeRawPointer, UnsafePointer<UInt16>) -> UInt
-
-  /// Build minimal valid firmware tables, optionally with a text console whose
-  /// OutputString appends what it is given after its two protocol words.
-  private func withConsoleFirmware(
-    console: Bool, status: UInt = 0, _ body: (borrowing FirmwareBootServices) -> Void
-  ) -> [UInt16] {
-    let map: MapFunction = { _, _, _, _, _ in 1 }
-    let exit: ExitFunction = { _, _ in 1 }
-    let output: ConsoleOutput = { this, text in
-      let state = UnsafeMutableRawPointer(mutating: this)
-      var used = state.load(fromByteOffset: 24, as: Int.self)
-      var index = 0
-      while text[index] != 0, used < 64 {
-        state.storeBytes(of: text[index], toByteOffset: 32 + used * 2, as: UInt16.self)
-        used += 1
-        index += 1
-      }
-      state.storeBytes(of: used, toByteOffset: 24, as: Int.self)
-      return state.load(fromByteOffset: 16, as: UInt.self)
-    }
-    var boot = [UInt64](repeating: 0, count: 30)
-    var system = [UInt64](repeating: 0, count: 15)
-    // Words: reset, OutputString, status to return, units used, then text.
-    var device = [UInt64](repeating: 0, count: 4 + 16)
-    var image: UInt = 0
-    device.withUnsafeMutableBytes { protocolBytes in
-      protocolBytes.storeBytes(of: output, toByteOffset: 8, as: ConsoleOutput.self)
-      protocolBytes.storeBytes(of: status, toByteOffset: 16, as: UInt.self)
-      boot.withUnsafeMutableBytes { services in
-        services.storeBytes(of: map, toByteOffset: 56, as: MapFunction.self)
-        services.storeBytes(of: exit, toByteOffset: 232, as: ExitFunction.self)
-        header(services, 0x5652_4553_544f_4f42)
-        system.withUnsafeMutableBytes { st in
-          if console {
-            st.storeBytes(
-              of: protocolBytes.baseAddress!, toByteOffset: 64, as: UnsafeMutableRawPointer.self)
-          }
-          st.storeBytes(
-            of: services.baseAddress!, toByteOffset: 96, as: UnsafeMutableRawPointer.self)
-          header(st, 0x5453_5953_2049_4249)
-          withUnsafePointer(to: &image) { handle in
-            guard let fw = FirmwareBootServices(image: handle, system: st.baseAddress!) else {
-              Issue.record("invalid test firmware")
-              return
-            }
-            body(fw)
-          }
-        }
-      }
-    }
-    return device.withUnsafeBytes { bytes in
-      let used = bytes.load(fromByteOffset: 24, as: Int.self)
-      return (0..<used).map { bytes.load(fromByteOffset: 32 + $0 * 2, as: UInt16.self) }
-    }
-  }
-
-  @Test func bootDiagnosticReachesTheFirmwareConsoleAsItsOwnLine() {
-    for diagnostic: BootDiagnostic in [
-      .bootSetSignatureInvalid, .bootSetBelowRollbackFloor, .slotTriesExhausted,
-      .mandatoryHardwareMissing,
-    ] {
-      var expected = [UInt16](repeating: 0, count: bootDiagnosticLineUnits)
-      let count = expected.withUnsafeMutableBufferPointer { writeBootDiagnostic(diagnostic, into: $0) }
-      let printed = withConsoleFirmware(console: true) { fw in
-        let reported = fw.report(diagnostic)
-        #expect(reported)
-      }
-      // Exactly the diagnostic's line reaches firmware, without its terminator.
-      #expect(count.map { Array(expected[..<($0 - 1)]) } == printed)
-    }
-  }
-
-  @Test func bootDiagnosticReportIsHonestAboutAnAbsentOrFailingConsole() {
-    let headless = withConsoleFirmware(console: false) { fw in
-      let reported = fw.report(.mandatoryHardwareMissing)
-      #expect(!reported)
-    }
-    #expect(headless.isEmpty)
-    _ = withConsoleFirmware(console: true, status: 0x8000_0000_0000_0007) { fw in
-      let reported = fw.report(.bootSetSignatureInvalid)
-      #expect(!reported)
     }
   }
 #endif

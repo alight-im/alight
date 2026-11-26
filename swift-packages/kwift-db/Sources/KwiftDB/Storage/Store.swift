@@ -19,39 +19,21 @@ import Foundation
 /// process.
 public actor Store {
   let directory: URL
-  let directoryLock: StoreDirectoryLock
+  private let directoryLock: StoreDirectoryLock
   var manifest: Manifest
   private var log: LogWriter
-  var memory: MemoryTable
+  private var memory: MemoryTable
   /// The logs that hold the memory table's writes, oldest first.
-  var memoryLogs: [DatabaseUInt]
+  private var memoryLogs: [DatabaseUInt]
   /// Full memory tables waiting to be written out, oldest first.
   var frozen: [FrozenMemory] = []
   var tables: [SortedTable]
-  /// Tables retired from the manifest whose files still have read-snapshot
-  /// pins. They close and disappear once the last reader releases them.
-  var retiringTables: [SortedTable] = []
   var cache = KeptBlocks()
-  /// Decoded blocks shared by scans, separate from point reads so a streaming
-  /// scan cannot evict the hot point-read set.
-  var scanCache = KeptBlocks(count: Tuning.cachedScanBlocks)
   private var closed = false
   /// Wakes the running ``maintain()``; nil when none runs.
   var maintenanceWake: AsyncStream<Void>.Continuation?
   /// Where each level's next compaction starts, so levels compact round-robin.
   var compactionPointers: [Int: [UInt8]] = [:]
-  /// Damaged tables by file number, found when opening, compacting or
-  /// scrubbing (``StorageDamage``).
-  var damage: [String: StorageDamage] = [:]
-  /// Damage found while opening, published to the first events subscriber.
-  var openingDamage: [StorageDamage] = []
-  /// Where ``storageEvents()`` delivers; nil until someone subscribes.
-  var eventContinuation: AsyncStream<StorageEvent>.Continuation?
-  /// The last table number a scrub read, so the scrub walks every table.
-  var scrubCursor: DatabaseUInt?
-  /// Whether a bulk rewrite (``rewrite(_:with:reportingEvery:progress:)``) is building
-  /// the store's new tables: writes, upkeep and checkpoints wait for it.
-  var rewriting = false
 
   /// Opens an existing database directory or creates a new one.
   ///
@@ -76,18 +58,6 @@ public actor Store {
       catch { throw KwiftDBError.io("could not create \(directory.path): \(error)") }
     }
     let directoryLock = try StoreDirectoryLock(directory: directory)
-    // A restore that did not finish leaves a mix of two databases' files.
-    let unfinishedRestore: URL?
-    do { unfinishedRestore = try Self.unfinishedRestore(in: directory) } catch {
-      try directoryLock.close()
-      throw error
-    }
-    if let unfinishedRestore {
-      try directoryLock.close()
-      throw KwiftDBError.corruptStorage(
-        "restoring checkpoint \(unfinishedRestore.path) into \(directory.path) did not finish; "
-          + "finish it with Store.restoreCheckpoint before opening the database")
-    }
 
     let manifestURL = directory.appendingPathComponent(ManifestFile.name, isDirectory: false)
     if !manager.fileExists(atPath: manifestURL.path) {
@@ -116,27 +86,11 @@ public actor Store {
 
     var recoveredManifest = try ManifestFile.load(from: directory)
     var recoveredTables: [SortedTable] = []
-    var foundDamage: [StorageDamage] = []
     do {
-      // A damaged table must not stop the database opening: one with an
-      // unreadable filter is read without it, and one that cannot be read at
-      // all stays in place as unavailable, so reads reaching its keys fail.
       for record in recoveredManifest.tables {
-        let url = Self.tableURL(directory, number: record.number)
-        guard FileManager.default.fileExists(atPath: url.path) else {
-          let reason = "table file \(url.lastPathComponent) is missing"
-          recoveredTables.append(.unavailable(record: record, reason: reason))
-          foundDamage.append(StorageDamage(record, kind: .unavailable, reason: reason))
-          continue
-        }
-        do {
-          let table = try SortedTable.open(record: record, at: url, toleratingFilter: true)
-          if let failure = table.filterFailure { foundDamage.append(StorageDamage(record, kind: .filter, reason: failure)) }
-          recoveredTables.append(table)
-        } catch KwiftDBError.corruptStorage(let reason) {
-          recoveredTables.append(.unavailable(record: record, reason: reason))
-          foundDamage.append(StorageDamage(record, kind: .unavailable, reason: reason))
-        }
+        recoveredTables.append(
+          try SortedTable.open(record: record, at: Self.tableURL(directory, number: record.number))
+        )
       }
     } catch {
       for table in recoveredTables { try? table.close() }
@@ -187,8 +141,6 @@ public actor Store {
     memory = recoveredMemory
     memoryLogs = logNumbers.isEmpty ? [recoveredManifest.log] : logNumbers
     tables = Self.newestFirst(recoveredTables)
-    damage = Dictionary(foundDamage.map { ($0.table, $0) }, uniquingKeysWith: { first, _ in first })
-    openingDamage = foundDamage
   }
 
   /// Reads the value visible for `key` at the current store sequence.
@@ -204,7 +156,7 @@ public actor Store {
       if let version = held.memory.find(key, at: snapshot) { return value(of: version) }
     }
     for table in tables where table.record.covers(key) {
-      if let version = try table.find(key, at: snapshot, cache: cache) {
+      if let version = try table.find(key, at: snapshot, cache: &cache) {
         return value(of: version)
       }
     }
@@ -221,9 +173,7 @@ public actor Store {
   ///
   /// Versions from memory and all overlapping sorted tables are merged by key
   /// ascending and sequence descending. Only the newest version at the read's
-  /// captured sequence is returned; tombstones are omitted. The merge streams
-  /// its sources, so the whole range's versions are never materialized beside
-  /// the result array this API inherently returns.
+  /// captured sequence is returned; tombstones are omitted.
   ///
   /// - Parameters:
   ///   - start: The inclusive lower key bound.
@@ -231,8 +181,29 @@ public actor Store {
   /// - Returns: Visible values in key order.
   /// - Throws: `KwiftDBError` if a relevant table block is corrupt or unreadable.
   public func scan(from start: [UInt8], to end: [UInt8]) throws -> [KeyValue] {
+    try ensureOpen()
+    guard start.lexicographicallyPrecedes(end) else { return [] }
+    let snapshot = manifest.lastSequence
+    var entries = memory.entries(from: start, to: end, at: snapshot)
+    for held in frozen { entries.append(contentsOf: held.memory.entries(from: start, to: end, at: snapshot)) }
+    for table in tables where table.record.overlaps(start, end) {
+      entries.append(contentsOf: try table.entries(from: start, to: end, cache: &cache))
+    }
+    entries.sort(by: Self.entryPrecedes)
+
     var result: [KeyValue] = []
-    try scanEach(from: start, to: end) { result.append($0) }
+    var index = 0
+    while index < entries.count {
+      let key = entries[index].key
+      var visible: Entry?
+      while index < entries.count && entries[index].key == key {
+        if visible == nil && entries[index].sequence <= snapshot { visible = entries[index] }
+        index += 1
+      }
+      if let visible, case .put(let value) = visible.version {
+        result.append(KeyValue(key: key, value: value))
+      }
+    }
     return result
   }
 
@@ -243,17 +214,12 @@ public actor Store {
   ///   order is wrong.
   public func verify() throws {
     try ensureOpen()
-    for table in tables { try table.validateBlocks(cache: scanCache) }
+    for table in tables { _ = try table.allEntries(cache: &cache) }
   }
 
   /// Materializes every key in the byte keyspace, used when installing a snapshot.
   public func allPairs() throws -> [KeyValue] {
-    var result: [KeyValue] = []
-    try scanUnbounded { pair in
-      result.append(pair)
-      return true
-    }
-    return result
+    try scan(from: [], to: [UInt8.max])
   }
 
   /// Replaces the visible keyspace with one snapshot batch.
@@ -274,18 +240,11 @@ public actor Store {
   /// `maintain()` runs.
   ///
   /// - Parameter batch: Ordered puts and deletes to commit atomically.
-  /// - Throws: `KwiftDBError.io` if the batch cannot be committed. Upkeep
-  ///   failures after the log is synchronized are reported separately.
+  /// - Throws: `KwiftDBError.io` if the log, manifest, or table files cannot be
+  ///   written; the log record is durable once its synchronization succeeds.
   public func write(_ batch: WriteBatch) throws {
     try ensureOpen()
-    try ensureNotRewriting()
     guard !batch.isEmpty else { return }
-    // Do not grow an already full memory table when its previous rotation
-    // failed. Any error here precedes the new batch's durable record.
-    if memory.bytes > Tuning.memoryTableBytes {
-      try freeze()
-      maintenanceWake?.yield()
-    }
     let sequenced = SequencedBatch(
       sequence: manifest.lastSequence.incremented(),
       operations: batch.operations
@@ -294,41 +253,21 @@ public actor Store {
     memory.insert(sequenced)
     manifest.lastSequence = sequenced.sequence
     if memory.bytes > Tuning.memoryTableBytes {
-      do {
-        try freeze()
-      } catch {
-        reportMaintenanceFailure(operation: "rotate the write-ahead log", error: error, retryAfterSeconds: 0)
-      }
-    }
-    guard !frozen.isEmpty else { return }
-    if let maintenanceWake {
-      maintenanceWake.yield()
-    } else {
-      do {
-        try maintainHere()
-      } catch {
-        reportMaintenanceFailure(operation: "maintain the committed store", error: error, retryAfterSeconds: 0)
-      }
+      try freeze()
+      if let maintenanceWake { maintenanceWake.yield() } else { try maintainHere() }
     }
   }
 
   /// Moves the memory table to the frozen list and starts a new log for the
   /// writes after it.
-  func freeze() throws {
+  private func freeze() throws {
     let number = manifest.takeFileNumber()
     let newLog = try LogWriter.create(at: Self.logURL(directory, number: number))
-    let previousLog = log
+    try log.close()
     frozen.append(FrozenMemory(memory: memory, logs: memoryLogs))
     log = newLog
     memory = MemoryTable()
     memoryLogs = [number]
-    do {
-      try previousLog.close()
-    } catch {
-      // The old log remains on disk until the frozen data is installed.
-      // Its descriptor no longer owns writes, even when close fails.
-      reportMaintenanceFailure(operation: "close the rotated write-ahead log", error: error, retryAfterSeconds: 0)
-    }
   }
 
   /// The first log any memory still needs, which the manifest records.
@@ -345,21 +284,10 @@ public actor Store {
   /// is safe.
   ///
   /// - Throws: The first close failure reported by Foundation.
-  public func close() async throws {
+  public func close() throws {
     guard !closed else { return }
-    // The rewrite is reading the tables; it ends, or fails, before closing.
-    try ensureNotRewriting()
     closed = true
-    // Read snapshots pin every table they use and finish outside this actor.
-    // Closing must not pull an immutable file from under one; the pins are
-    // short-lived scan/page lifetimes, so wait for them before closing files.
-    while tables.contains(where: { !$0.isIdleForClose }) || retiringTables.contains(where: { !$0.isIdleForClose }) {
-      try Task.checkCancellation()
-      try await Task.sleep(for: .milliseconds(1))
-    }
     var firstError: any Error?
-    do { try closeIdleRetiredTables() }
-    catch { if firstError == nil { firstError = error } }
     for table in tables {
       do { try table.close() }
       catch { if firstError == nil { firstError = error } }
@@ -369,12 +297,6 @@ public actor Store {
     do { try directoryLock.close() }
     catch { if firstError == nil { firstError = error } }
     if let firstError { throw firstError }
-  }
-
-  /// Refuses work that would change or copy the tables a bulk rewrite is
-  /// replacing.
-  func ensureNotRewriting() throws {
-    guard !rewriting else { throw KwiftDBError.io("the store is being rewritten in bulk; try again when the rewrite ends") }
   }
 
   func ensureOpen() throws {
@@ -392,6 +314,10 @@ public actor Store {
         try FileManager.default.removeItem(at: url)
       }
     } catch { throw KwiftDBError.io("could not remove \(url.path): \(error)") }
+  }
+
+  private static func entryPrecedes(_ lhs: Entry, _ rhs: Entry) -> Bool {
+    lhs.precedes(key: rhs.key, sequence: rhs.sequence)
   }
 
   private static func keyPrecedes(_ lhs: [UInt8], _ rhs: [UInt8]) -> Bool {

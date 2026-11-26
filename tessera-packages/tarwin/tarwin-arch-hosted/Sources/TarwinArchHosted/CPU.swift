@@ -1,43 +1,22 @@
-#if os(macOS)
 import CHostDarwin
 import Darwin
 import Foundation
 
 /// Tarwin scheduling intent translated to host QoS or time constraints.
 public enum HostSchedulingPolicy: Sendable {
-  case interactive, userInitiated, `default`, utility, background,
-    realtime(periodNanos: UInt64, computationNanos: UInt64, constraintNanos: UInt64)
+  case interactive, realtime(periodNanos: UInt64, computationNanos: UInt64), `default`, background
 
   func apply(to thread: pthread_t, state: inout th_scheduling_state) throws {
     let result: Int32
     switch self {
-    case .interactive: result = th_apply_policy(thread, &state, 0, 0, 0, 0)
-    case .userInitiated: result = th_apply_policy(thread, &state, 4, 0, 0, 0)
-    case .utility: result = th_apply_policy(thread, &state, 5, 0, 0, 0)
-    case .realtime(let period, let computation, let constraint):
-      guard computation > 0, constraint >= computation, period >= constraint else {
-        throw HostError("realtime budget", code: EINVAL)
-      }
-      result = th_apply_policy(thread, &state, 1, period, computation, constraint)
-    case .default: result = th_apply_policy(thread, &state, 2, 0, 0, 0)
-    case .background: result = th_apply_policy(thread, &state, 3, 0, 0, 0)
+    case .interactive: result = th_apply_policy(thread, &state, 0, 0, 0)
+    case .realtime(let period, let computation):
+      guard computation > 0, computation <= period else { throw HostError("realtime budget", code: EINVAL) }
+      result = th_apply_policy(thread, &state, 1, period, computation)
+    case .default: result = th_apply_policy(thread, &state, 2, 0, 0)
+    case .background: result = th_apply_policy(thread, &state, 3, 0, 0)
     }
     guard result == 0 else { throw HostError("thread scheduling policy", code: result) }
-  }
-}
-
-/// The realtime policy XNU currently holds for a worker, converted back to
-/// nanoseconds. Its values can differ by the host clock's conversion quantum;
-/// their ordering and realtime meaning are the kernel's.
-public struct HostTimeConstraint: Equatable, Sendable {
-  public let periodNanos: UInt64
-  public let computationNanos: UInt64
-  public let constraintNanos: UInt64
-
-  public init(periodNanos: UInt64, computationNanos: UInt64, constraintNanos: UInt64) {
-    self.periodNanos = periodNanos
-    self.computationNanos = computationNanos
-    self.constraintNanos = constraintNanos
   }
 }
 
@@ -111,32 +90,6 @@ public final class HostThread: @unchecked Sendable {
     try policy.apply(to: thread, state: &state.scheduling)
   }
 
-  /// Reads the realtime policy XNU currently holds for this worker, or nil
-  /// when this owner is not running the worker under one. XNU also reports
-  /// default constraint fields for ordinary threads, which are not a realtime
-  /// policy and are never surfaced here.
-  public func currentTimeConstraint() throws -> HostTimeConstraint? {
-    state.condition.lock()
-    defer { state.condition.unlock() }
-    guard !state.finished else { throw HostError("worker exited", code: ESRCH) }
-    guard state.scheduling.realtime != 0 else { return nil }
-    var period: UInt64 = 0
-    var computation: UInt64 = 0
-    var constraint: UInt64 = 0
-    let result = th_read_time_constraint(thread, &period, &computation, &constraint)
-    guard result == 0 else { throw HostError("thread time constraint", code: result) }
-    return HostTimeConstraint(
-      periodNanos: period, computationNanos: computation, constraintNanos: constraint)
-  }
-
-  /// Whether the calling thread is this live worker.
-  var isCurrent: Bool {
-    state.condition.lock()
-    let finished = state.finished
-    state.condition.unlock()
-    return !finished && pthread_equal(pthread_self(), thread) != 0
-  }
-
   /// Waits for body completion without retaining a joinable pthread resource.
   public func waitUntilFinished() {
     state.condition.lock()
@@ -164,4 +117,3 @@ public struct HostCPU: Sendable {
     return sysctlbyname(name, &value, &size, nil, 0) == 0 ? max(1, Int(value)) : fallback
   }
 }
-#endif

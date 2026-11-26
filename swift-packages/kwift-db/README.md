@@ -13,29 +13,16 @@ is the rule for both.
 | `KwiftDB` | The store (`Store`, `Database`), documents and tables (`TableCatalog`), durable streams (`DurableStreams`), registered functions, the sync server (`SyncServer`) and replicas (`Replica`), and replication across servers (`ReplicationNode`, `ReplicationCoordinator`). No networking, so it also builds for WebAssembly. |
 | `KwiftDBQUIC` | Sync and replication over QUIC bidirectional streams, on SwiftNIO QUIC. Its types need the 27 releases on Apple platforms. |
 
-KwiftDB runs on macOS 26, iOS 16 and Linux; `KwiftDBQUIC` needs macOS and
-iOS 27 on Apple platforms. Debug builds use SwiftPM's ordinary settings so
-the package remains consumable as a dependency; storage hot paths use memory
-comparisons and unsafe-buffer walks rather than whole-target optimization
-overrides.
-
-## Migrations and checkpoints
-
-`DatabaseMigrator` applies an app's numbered `DatabaseMigration`s to a
-database once each, in id order, all or nothing. It records each in a ledger
-under the catalog key `("c", "migration", <id>)`. Before a run it checks
-every stored block and takes a checkpoint (`Database.checkpoint(into:)`: sorted
-tables hard-linked, logs copied). When anything fails, or after a crash, it
-puts the checkpoint back (`Store.restoreCheckpoint`). `status()` reads the
-ledger, and `rehearse(log:)` runs the pending migrations on a throwaway copy.
-A directory whose restore did not finish refuses to open until the restore
-is run again.
+KwiftDB runs on macOS 13, iOS 16 and Linux; `KwiftDBQUIC` needs macOS and
+iOS 27 on Apple platforms. The storage engine is compiled with optimization
+in debug builds too, because apps under development read their replica on
+every screen.
 
 ## Add KwiftDB to a package
 
 ```swift
 dependencies: [
-  .package(url: "https://github.com/tessera-os/kwift-db.git", from: "26.12.1"),
+  .package(url: "https://github.com/tessera-os/kwift-db.git", from: "26.10.4"),
 ],
 targets: [
   .target(name: "MyApp", dependencies: [

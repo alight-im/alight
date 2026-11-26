@@ -14,11 +14,4 @@ tarwin_clock_ticks:
 tarwin_clock_hz:
   mrs x0, cntfrq_el0
   ret
-.globl tarwin_clock_physical_ticks
-tarwin_clock_physical_ticks:
-  dsb ishld
-  isb
-  mrs x0, cntpct_el0
-  isb
-  ret
 """)

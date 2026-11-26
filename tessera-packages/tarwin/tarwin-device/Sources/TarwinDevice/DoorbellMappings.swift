@@ -67,9 +67,7 @@ public struct DoorbellMappings: ~Copyable {
       return .unavailable
     }
     guard slot.owns(callerProcess, epoch) else { return .denied }
-    switch caller.pinWithinEpoch(
-      rangeName, kind: TarwinKind.mmioRange, need: TarwinRights.map | TarwinRights.manage)
-    {
+    switch caller.pinWithinEpoch(rangeName, kind: TarwinKind.mmioRange, need: 528) {
     case .accessDenied: return .denied
     case .invalidHandle: return .invalidHandle
     case .wrongType: return .wrongType
@@ -78,20 +76,11 @@ public struct DoorbellMappings: ~Copyable {
       r.drop(retire: retire)
       guard exact else { return .invalidHandle }
     }
-    var low = 0
-    var high = pages.count
-    while low < high {
-      let middle = low + (high - low) / 2
-      if pages[middle].offset < offset { low = middle + 1 } else { high = middle }
-    }
-    let i = low
+    var i = 0
+    while i < pages.count && pages[i].offset < offset { i += 1 }
     guard i < pages.count, pages[i].offset == offset else { return .notDesignated }
     guard pages[i].client == nil else { return .busy }
-    // The process handle names the client and carries no authority over it
-    // (Tarwin.md sections 22.1 rule 2 and 22.3, TW-037): no right is asked.
-    switch caller.pinWithinEpoch(
-      processName, kind: TarwinKind.process, need: 0)
-    {
+    switch caller.pinWithinEpoch(processName, kind: TarwinKind.process, need: 512) {
     case .accessDenied: return .denied
     case .invalidHandle: return .invalidHandle
     case .wrongType: return .wrongType

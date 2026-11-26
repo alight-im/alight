@@ -3,7 +3,7 @@ import TarwinSyscall
 import XCTest
 
 private struct Recorder: CallProvider {
-  var count: UInt32? = 2, entered = 0, copyOK = false
+  var count: UInt32 = 2, entered = 0, copyOK = false
   func argumentCount(for number: UInt64) -> UInt32? { count }
   mutating func copyUserWords(from address: UInt64, into dst: UnsafeMutableBufferPointer<UInt64>)
     -> Bool
@@ -63,30 +63,5 @@ final class Arm64TrapTests: XCTestCase {
     regs.removeLast()
     XCTAssertEqual(run(), .invalidKernelFrame)
     XCTAssertEqual(p.entered, 3)
-  }
-
-  func testUnassignedAndUnprovidedNumbersAreDistinct() {
-    var p = Recorder()
-    var regs = [UInt64](repeating: 0, count: 31)
-    var scratch = [UInt64](repeating: 0, count: 2)
-    func run() -> UInt64 {
-      regs.withUnsafeMutableBufferPointer { r in
-        scratch.withUnsafeMutableBufferPointer {
-          _ = dispatchArm64EL0(
-            esr: 0x5600_0000, spsr: 0, elr: 0x1004, gprs: r, libraryCode: 0x1000..<0x1004,
-            userRange: 0x2000..<0x2010, scratch: $0, provider: &p)
-        }
-      }
-      return regs[0]
-    }
-
-    regs[16] = TarwinCall.watchRead + 1
-    XCTAssertEqual(run(), syscallStatus(1, 1))
-    XCTAssertEqual(p.entered, 0)
-
-    regs[16] = TarwinCall.handleInfo
-    p.count = nil
-    XCTAssertEqual(run(), syscallStatus(10, 1))
-    XCTAssertEqual(p.entered, 0)
   }
 }

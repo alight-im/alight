@@ -70,7 +70,7 @@ final class SimultaneousOpenTests: XCTestCase {
     let path = TcpPath(
       local: [192, 0, 2, 2], remote: [192, 0, 2, 1],
       localPort: 33092, remotePort: 80, mtu: 1500)!
-    var c = TcpConnection(path: path, initialSequence: 4, receiveBytes: 32, retries: 1, control: .cubic)!
+    var c = TcpConnection(path: path, initialSequence: 4, receiveBytes: 32, retries: 1)!
     let syn = tcpSegment(wire(.max, [], flags: 2, ack: 19))!
     let final = tcpSegment(wire(0, [1, 2], flags: 17))!
     XCTAssertTrue(c.connect(at: 0) { _ in true })

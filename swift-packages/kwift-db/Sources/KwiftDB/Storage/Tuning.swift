@@ -9,22 +9,10 @@ internal enum Tuning {
   /// The size compaction cuts its output tables at, so a later compaction
   /// rewrites only the tables whose keys it overlaps.
   static let tableBytes = 2_097_152
-  /// Close a sorted-table data block once its entries reach thirty-two KiB.
-  /// Blocks are stored compressed, so a larger block costs little on disk and
-  /// shortens the index while giving compression more context.
-  static let blockBytes = 32_768
-  /// Keep the most recently checked blocks in the point-read cache: 64 MiB
-  /// of blocks. Decoded blocks hold each entry's bytes, so the count scales
-  /// down as ``blockBytes`` scales up to bound the memory the cache can hold.
-  /// At 256 (8 MiB) a store of a few hundred MiB missed on nearly every
-  /// point read, and decoding a whole block per lookup took over half of
-  /// Cairn's CPU.
+  /// Close a sorted-table data block once its entries reach four KiB.
+  static let blockBytes = 4_096
+  /// Keep the most recently checked 4 KiB blocks in the point-read cache.
   static let cachedBlocks = 2_048
-
-  /// Shared decoded-block cache for scans: large enough for the few index/data
-  /// blocks repeated narrow scans touch, small enough that a streaming scan
-  /// cannot monopolize memory the way a point-read-sized cache would.
-  static let cachedScanBlocks = 256
   /// Allocate ten filter bits for each distinct key in a table.
   static let filterBitsPerKey = 10
   /// Set seven Bloom-filter bits per distinct key.

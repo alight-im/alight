@@ -68,9 +68,7 @@ func checkRTCWake(_ hz: UInt32, state: UnsafePointer<UInt64>) -> Bool {
       var deferred = OneShotTimers(storage: .init(rebasing: buf[1...]), identity: 8, domain: .boot, wakesSystem: false),
       var clock = SystemClocks(frequency: UInt64(hz), counter: ticks()),
       let armed = clock.read(counter: ticks()),
-      wake.arm(
-        deadline: armed.boot + 30_000_000, at: armed, tolerance: .strict,
-        cookie: 1, wakeSource: true) != nil,
+      wake.arm(deadline: armed.boot + 30_000_000, at: armed, tolerance: .strict, cookie: 1) != nil,
       deferred.arm(deadline: armed.boot + 4_000_000, at: armed, tolerance: .strict, cookie: 2) != nil
     else { return false }
     // No periodic timer. Clear any old alarm and pending RTC level before

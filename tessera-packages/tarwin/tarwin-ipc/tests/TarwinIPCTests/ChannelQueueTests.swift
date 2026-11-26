@@ -4,18 +4,6 @@ import TarwinObject
 import TarwinSched
 import XCTest
 
-/// A transfer owner for messages that are all copied.
-private struct NoTransfers: ChannelPageTransfers {
-  var pageSize: UInt64 { 4096 }
-  mutating func captureCopyOnWrite(address: UInt64, byteCount: Int) -> ChannelCaptureResult {
-    .internalFailure
-  }
-  mutating func readCopyOnWrite(
-    _ token: UInt64, byteCount: Int, into output: UnsafeMutableRawBufferPointer
-  ) -> Bool { false }
-  mutating func releaseCopyOnWrite(_ token: UInt64) {}
-}
-
 private final class Pair {
   let lengths = UnsafeMutableBufferPointer<ChannelSize>.allocate(capacity: 2)
   let payload = UnsafeMutableRawBufferPointer.allocate(byteCount: 8, alignment: 8)
@@ -84,116 +72,6 @@ private final class Pair {
 }
 
 final class ChannelQueueTests: XCTestCase {
-  func testProductionSchedulerBridgeConformsToDirectSwitchBoundary() {
-    func require<CPU: DirectSwitchCPU & ~Copyable>(_: CPU.Type) {}
-    require(BootstrapCPU.self)
-  }
-
-  func testProductionSchedulerDirectRoundTripDonatesAndSwitchesBack() {
-    let pair = Pair()
-    withPair { q, _ in
-      let serviceHead = UnsafeMutablePointer<ObjectHeader>.allocate(capacity: 1)
-      serviceHead.initialize(
-        to: ObjectHeader(
-          source: KoidSource(), ownerJob: 1, kind: TarwinKind.service, maximumRights: 0)!)
-      defer {
-        XCTAssertEqual(serviceHead.pointee.release(), .destroy)
-        serviceHead.deinitialize(count: 1)
-        serviceHead.deallocate()
-      }
-      var cpu = BootstrapCPU(now: 0, identity: 1)
-      XCTAssertTrue(cpu.create(id: 1, qos: SchedClass.background))
-      XCTAssertTrue(cpu.create(id: 2, qos: SchedClass.interactive))
-      XCTAssertTrue(cpu.wake(1, now: 0))
-      XCTAssertEqual(cpu.select(now: 0), 1)
-
-      let bytes = UnsafeMutableRawBufferPointer.allocate(byteCount: 256, alignment: 8)
-      let names = UnsafeMutableBufferPointer<UInt64>.allocate(capacity: 8)
-      let sizes = UnsafeMutableBufferPointer<ChannelSize>.allocate(capacity: 2)
-      bytes.initializeMemory(as: UInt8.self, repeating: 0xcc)
-      names.initialize(repeating: 0)
-      sizes.initialize(repeating: ChannelSize())
-      defer {
-        bytes.deallocate()
-        names.deinitialize()
-        names.deallocate()
-        sizes.deinitialize()
-        sizes.deallocate()
-      }
-      func area(_ i: Int, _ table: borrowing HandleTable) -> ServiceArea {
-        ServiceArea(
-          bytes: .init(rebasing: bytes[i * 128..<(i + 1) * 128]),
-          names: .init(rebasing: names[i * 4..<(i + 1) * 4]), size: sizes.baseAddress! + i,
-          table: table)
-      }
-      guard let service = ServiceEnd(object: .init(serviceHead), pair: q, end: .b),
-        let wait = q.waitForRequest(service: service, into: area(1, pair.dst), cpu: &cpu, now: 0)
-      else { return XCTFail() }
-      XCTAssertTrue(cpu.wake(2, now: 0))
-      XCTAssertEqual(cpu.select(now: 0), 2)
-
-      var pending: DirectServiceCall<BootstrapCPU>?
-      pending = q.directCall(
-        service: service, from: .a, waiting: wait, transaction: 7, deadline: 20, now: 1, cpu: &cpu,
-        message: wireRequestMessage(7, byteCount: 64, fill: 29), replyTo: area(0, pair.src),
-        sender: &pair.src, receiver: &pair.dst, invalidate: { _ in XCTFail() })
-      guard var call = consume pending else { return XCTFail() }
-      XCTAssertEqual(cpu.running, 1)
-      XCTAssertEqual(cpu.charging, 2)
-      XCTAssertEqual(sizes[1].bytes, 64)
-      XCTAssertEqual(bytes[191], 29)
-      XCTAssertNil(q.peek(at: .b))
-
-      XCTAssertTrue(
-        call.reply(
-          transaction: 7, channel: &q, now: 2, cpu: &cpu,
-          message: wireReplyMessage(7, byteCount: 64, fill: 29), sender: &pair.dst,
-          receiver: &pair.src, invalidate: { _ in XCTFail() }))
-      XCTAssertEqual(call.state, .replied)
-      XCTAssertEqual(cpu.running, 2)
-      XCTAssertEqual(cpu.charging, 2)
-      XCTAssertEqual(sizes[0].bytes, 64)
-      XCTAssertEqual(bytes[63], 29)
-      XCTAssertNil(q.peek(at: .a))
-    }
-  }
-
-  /// Section 32 makes 1,024 messages the default depth and 65,536 the
-  /// optional upper bound. The queue itself is storage-agnostic: composition
-  /// chooses the default, while a larger fixed allocation must not be rejected
-  /// merely for crossing the default.
-  func testExtendedMessageCapacityOptionAcceptsMoreThanDefaultDepth() {
-    let count = ChannelQueue.defaultMessages + 1
-    let lengths = UnsafeMutableBufferPointer<ChannelSize>.allocate(capacity: count)
-    lengths.initialize(repeating: ChannelSize())
-    let payload = UnsafeMutableRawBufferPointer.allocate(byteCount: 1, alignment: 8)
-    payload.initializeMemory(as: UInt8.self, repeating: 0)
-    let grants = UnsafeMutableBufferPointer<ObjectGrant>.allocate(capacity: count * 64)
-    let cells = UnsafeMutableBufferPointer<HandleCell>.allocate(capacity: 1)
-    var table = HandleTable(storage: cells, salt: 4)!
-    guard var queue = ChannelQueue(lengths: lengths, bytes: payload, grants: grants) else {
-      return XCTFail("extended channel queue capacity was rejected")
-    }
-    let emptyBytes = UnsafeRawBufferPointer(start: nil, count: 0)
-    let emptyNames = UnsafeBufferPointer<UInt64>(start: nil, count: 0)
-    for _ in 0..<count {
-      XCTAssertEqual(
-        queue.write(emptyBytes, names: emptyNames, from: &table, invalidate: { _ in }, retire: { _ in }),
-        .ok)
-    }
-    XCTAssertEqual(
-      queue.write(emptyBytes, names: emptyNames, from: &table, invalidate: { _ in }, retire: { _ in }),
-      .shouldWait)
-    queue.closeReceiver { _ in XCTFail() }
-    table.drain { _ in XCTFail() }
-    cells.deinitialize()
-    cells.deallocate()
-    grants.deallocate()
-    payload.deallocate()
-    lengths.deinitialize()
-    lengths.deallocate()
-  }
-
   func testMoveCancelsOnlyOperationsUsingThatNameInThisProcess() {
     let p = Pair()
     let moved = p.name(6)
@@ -259,70 +137,27 @@ final class ChannelQueueTests: XCTestCase {
     }
     var q = ChannelPair(a: heads, b: heads + 1, toA: queue(0), toB: queue(1))!
     body(&q, heads)
-    q.close(.a, retire: { _ in XCTFail() }, notify: { _ in })
-    q.close(.b, retire: { _ in XCTFail() }, notify: { _ in })
+    q.close(.a) { _ in XCTFail() }
+    q.close(.b) { _ in XCTFail() }
   }
-  /// A message can be destroyed unread at the head of an end (a reply to a
-  /// call that was cancelled, Tarwin §16.5): the end stops being readable and
-  /// the room the message held is free again.
-  func testTheHeadMessageCanBeDiscardedUnread() {
-    let pair = Pair()
-    withPair { q, heads in
-      var none = NoTransfers()
-      XCTAssertFalse(q.isShut(at: .b))
-      XCTAssertFalse(
-        q.discardNext(at: .b, transfers: &none, retire: { _ in XCTFail() }, notify: { _ in }))
-      func send(_ byte: UInt8) -> ChannelStatus {
-        [byte].withUnsafeBytes {
-          q.send(
-            from: .a, $0, names: UnsafeBufferPointer(start: nil, count: 0), table: &pair.src,
-            invalidate: { _ in XCTFail() }, retire: { _ in XCTFail() }, notify: { _ in })
-        }
-      }
-      XCTAssertEqual(send(1), .ok)
-      var notified: [UInt64] = []
-      XCTAssertTrue(
-        q.discardNext(
-          at: .b, transfers: &none, retire: { _ in XCTFail() },
-          notify: { notified.append($0.pointee.koid) }))
-      XCTAssertEqual((heads + 1).pointee.signals & 1, 0)
-      XCTAssertTrue(notified.contains((heads + 1).pointee.koid))
-      XCTAssertNil(q.peek(at: .b))
-      // The room it held is free again.
-      XCTAssertEqual(send(2), .ok)
-      XCTAssertEqual(q.peek(at: .b)?.bytes, 1)
-      XCTAssertTrue(
-        q.discardNext(at: .b, transfers: &none, retire: { _ in XCTFail() }, notify: { _ in }))
-      // An end is shut once either side of it closed.
-      q.close(.a, retire: { _ in XCTFail() }, notify: { _ in })
-      XCTAssertTrue(q.isShut(at: .b))
-      XCTAssertTrue(q.isShut(at: .a))
-    }
-  }
-
   func testPairPublishesReadinessOnTheCorrectEnd() {
     let pair = Pair()
     withPair { q, heads in
-      var notified: [UInt64] = []
       XCTAssertEqual(heads.pointee.signals, 2)
       let a = pair.name(6)
       XCTAssertEqual(
         [a].withUnsafeBufferPointer { names in
           [UInt8(21)].withUnsafeBytes {
             q.send(
-              from: .a, $0, names: names, table: &pair.src, invalidate: { XCTAssertEqual($0, a) },
-              retire: { _ in XCTFail() }, notify: { notified.append($0.pointee.koid) })
+              from: .a, $0, names: names, table: &pair.src, invalidate: { XCTAssertEqual($0, a) }
+            ) { _ in XCTFail() }
           }
         }, .ok)
       XCTAssertEqual(heads.pointee.signals, 0)
       XCTAssertEqual((heads + 1).pointee.signals, 3)
-      // The write made end b readable and end a unwritable-in-practice:
-      // both transitions are reported through the notify hook exactly once.
-      XCTAssertEqual(notified, [heads.pointee.koid, (heads + 1).pointee.koid])
-      notified.removeAll()
       XCTAssertEqual(q.peek(at: .b)?.bytes, 1)
       XCTAssertNil(q.peek(at: .a))
-      q.close(.a, retire: { _ in XCTFail() }, notify: { _ in })
+      q.close(.a) { _ in XCTFail() }
       XCTAssertEqual((heads + 1).pointee.signals, 5)
       var size = ChannelSize()
       var name: UInt64 = 0
@@ -330,27 +165,22 @@ final class ChannelQueueTests: XCTestCase {
       let status = withUnsafeMutableBytes(of: &result) { data in
         withUnsafeMutablePointer(to: &name) {
           q.receive(
-            at: .b, into: data, names: .init(start: $0, count: 1), table: &pair.dst, size: &size,
-            notify: { notified.append($0.pointee.koid) })
+            at: .b, into: data, names: .init(start: $0, count: 1), table: &pair.dst, size: &size)
         }
       }
       XCTAssertEqual(status, .ok)
       XCTAssertEqual(result, 21)
       XCTAssertEqual((heads + 1).pointee.signals, 4)
-      // The receive emptied the queue and cleared readable on end b:
-      // exactly one notification, for end b alone.
-      XCTAssertEqual(notified, [(heads + 1).pointee.koid])
-      notified.removeAll()
       XCTAssertTrue(pair.dst.close(name) { _ in XCTFail() })
-      q.close(.b, retire: { _ in XCTFail() }, notify: { _ in })
+      q.close(.b) { _ in XCTFail() }
     }
   }
 
   func testInlineRoundTripNeverQueuesAndHandsEachGrantToTheRightTable() {
     let pair = Pair()
     withPair { q, _ in
-      var cpu = DirectSwitchHarness(now: 0, identity: 1)
-      for (i, qos) in [(1, UInt8(1)), (2, UInt8(5))] {
+      var cpu = BootstrapCPU(now: 0, identity: 1)
+      for (i, qos) in [(1, SchedClass.background), (2, SchedClass.interactive)] {
         XCTAssertTrue(cpu.create(id: UInt64(i), qos: qos))
       }
       XCTAssertTrue(cpu.wake(1, now: 0))
@@ -385,15 +215,15 @@ final class ChannelQueueTests: XCTestCase {
       func send(
         _ names: [UInt64], _ count: Int, _ end: ChannelEnd = .a,
         _ dst: ServiceArea? = nil
-      ) -> DirectServiceCall<DirectSwitchHarness>? {
-        var pending: DirectServiceCall<DirectSwitchHarness>?
+      ) -> DirectServiceCall? {
+        var pending: DirectServiceCall?
         names.withUnsafeBufferPointer { n in
-          let wire = wireRequestMessage(9, byteCount: max(count, 24), fill: 17)
-          pending = q.directCall(
-            from: end, waiting: wait, transaction: 9, deadline: 10, now: 2,
-            cpu: &cpu,
-            message: .init(bytes: wire.bytes, names: n), replyTo: dst ?? client,
-            sender: &pair.src, receiver: &pair.dst, invalidate: { XCTAssertEqual($0, source) })
+          [UInt8](repeating: 17, count: count).withUnsafeBytes { b in
+            pending = q.directCall(
+              from: end, waiting: wait, transaction: 9, deadline: 10, now: 2,
+              cpu: &cpu, message: .init(bytes: b, names: n), replyTo: dst ?? client,
+              sender: &pair.src, receiver: &pair.dst, invalidate: { XCTAssertEqual($0, source) })
+          }
         }
         return consume pending
       }
@@ -411,24 +241,23 @@ final class ChannelQueueTests: XCTestCase {
       guard var call = send([source], 128) else { return XCTFail() }
       XCTAssertEqual(size[1].bytes, 128)
       XCTAssertEqual(size[1].handles, 1)
-      XCTAssertTrue(bytes[152...].allSatisfy { $0 == 17 })
+      XCTAssertTrue(bytes[128...].allSatisfy { $0 == 17 })
       XCTAssertNil(q.peek(at: .b))
       XCTAssertFalse(pair.src.close(source) { _ in XCTFail() })
       XCTAssertNotEqual(names[4], source)
       XCTAssertEqual(cpu.running, 1)
       XCTAssertEqual(cpu.charging, 2)
-      let wireReply = wireReplyMessage(9, byteCount: 128, fill: 17)
       let reply = ServiceMessage(
-        bytes: wireReply.bytes,
+        bytes: .init(rebasing: UnsafeRawBufferPointer(bytes)[128...]),
         names: .init(start: names.baseAddress! + 4, count: 1))
       XCTAssertFalse(
         call.reply(
-          transaction: 8, channel: &q, now: 6, cpu: &cpu, message: reply,
+          transaction: 8, channel: q, now: 6, cpu: &cpu, message: reply,
           sender: &pair.dst, receiver: &pair.src, invalidate: { _ in XCTFail() }))
       XCTAssertEqual(bytes[0], 0xcc)
       XCTAssertTrue(
         call.reply(
-          transaction: 9, channel: &q, now: 7, cpu: &cpu, message: reply,
+          transaction: 9, channel: q, now: 7, cpu: &cpu, message: reply,
           sender: &pair.dst, receiver: &pair.src, invalidate: { XCTAssertEqual($0, names[4]) }))
       XCTAssertEqual(call.state, .replied)
       XCTAssertEqual(size[0].bytes, 128)
@@ -438,6 +267,8 @@ final class ChannelQueueTests: XCTestCase {
       XCTAssertNil(q.peek(at: .a))
       XCTAssertEqual(cpu.running, 2)
       XCTAssertFalse(call.cancel(peerClosed: true, now: 10, cpu: &cpu))
+      let empty = ServiceMessage(
+        bytes: .init(start: nil, count: 0), names: .init(start: nil, count: 0))
       for (n, terminal) in [ServiceState.timedOut, .cancelled, .peerClosed].enumerated() {
         let now = UInt64(20 + 4 * n)
         XCTAssertTrue(cpu.sleepRunning(now: now))
@@ -446,129 +277,24 @@ final class ChannelQueueTests: XCTestCase {
           cpu.wake(2, now: now), cpu.select(now: now) == 2,
           var pending = q.directCall(
             from: .a, waiting: next, transaction: 5, deadline: now + 2,
-            now: now, cpu: &cpu, message: wireRequestMessage(5), replyTo: client, sender: &pair.src,
+            now: now, cpu: &cpu, message: empty, replyTo: client, sender: &pair.src,
             receiver: &pair.dst, invalidate: { _ in XCTFail() })
         else { return XCTFail() }
-        if terminal == .timedOut {
-          XCTAssertTrue(pending.expire(now + 2, cpu: &cpu))
-        }
-        if terminal == .peerClosed { q.close(.b, retire: { _ in XCTFail() }, notify: { _ in }) }
+        if terminal == .peerClosed { q.close(.b) { _ in XCTFail() } }
         if terminal == .cancelled {
           XCTAssertTrue(pending.cancel(peerClosed: false, now: now + 1, cpu: &cpu))
         }
         XCTAssertFalse(
           pending.reply(
-            transaction: 5, channel: &q,
-            now: terminal == .timedOut ? now + 2 : now + 1, cpu: &cpu, message: wireReplyMessage(5),
+            transaction: 5, channel: q,
+            now: terminal == .timedOut ? now + 2 : now + 1, cpu: &cpu, message: empty,
             sender: &pair.dst, receiver: &pair.src, invalidate: { _ in XCTFail() }))
-        if terminal == .peerClosed {
-          // A late reply observes the closed transport but does not consume
-          // the call: the close owner's cancellation is the exactly-once winner.
-          XCTAssertEqual(pending.state, .serving)
-          XCTAssertTrue(pending.cancel(peerClosed: true, now: now + 1, cpu: &cpu))
-        }
         XCTAssertEqual(pending.state, terminal)
         XCTAssertEqual(size[0].bytes, 128, "late reply must not publish to the caller")
         XCTAssertEqual(cpu.running, 2)
       }
     }
   }
-  func testServiceObjectIsSchedulerIdentityWhileEndpointOwnsPeerClose() {
-    let pair = Pair()
-    withPair { q, heads in
-      let serviceHead = UnsafeMutablePointer<ObjectHeader>.allocate(capacity: 1)
-      serviceHead.initialize(
-        to: ObjectHeader(
-          source: KoidSource(), ownerJob: 1, kind: TarwinKind.service, maximumRights: 0)!)
-      defer {
-        XCTAssertEqual(serviceHead.pointee.release(), .destroy)
-        serviceHead.deinitialize(count: 1)
-        serviceHead.deallocate()
-      }
-      XCTAssertNil(ServiceEnd(object: .init(heads), pair: q, end: .b))
-      guard let service = ServiceEnd(object: .init(serviceHead), pair: q, end: .b) else {
-        return XCTFail("service binding failed")
-      }
-      XCTAssertTrue(service.bound(to: q))
-      XCTAssertEqual(service.endpoint, q.endpointKoid(.b))
-      XCTAssertNotEqual(service.service, q.endpointKoid(.b))
-
-      var cpu = DirectSwitchHarness(now: 0, identity: 1)
-      XCTAssertTrue(cpu.create(id: 1, qos: 1))
-      XCTAssertTrue(cpu.create(id: 2, qos: 5))
-      XCTAssertTrue(cpu.wake(1, now: 0))
-      XCTAssertEqual(cpu.select(now: 0), 1)
-      let bytes = UnsafeMutableRawBufferPointer.allocate(byteCount: 256, alignment: 8)
-      let names = UnsafeMutableBufferPointer<UInt64>.allocate(capacity: 8)
-      let size = UnsafeMutableBufferPointer<ChannelSize>.allocate(capacity: 2)
-      bytes.initializeMemory(as: UInt8.self, repeating: 0)
-      names.initialize(repeating: 0)
-      size.initialize(repeating: ChannelSize())
-      defer {
-        bytes.deallocate()
-        names.deinitialize()
-        names.deallocate()
-        size.deinitialize()
-        size.deallocate()
-      }
-      func area(_ i: Int, _ table: borrowing HandleTable) -> ServiceArea {
-        ServiceArea(
-          bytes: .init(rebasing: bytes[i * 128..<(i + 1) * 128]),
-          names: .init(rebasing: names[i * 4..<(i + 1) * 4]), size: size.baseAddress! + i,
-          table: table)
-      }
-      let server = area(1, pair.dst)
-      let client = area(0, pair.src)
-      guard let wait = q.waitForRequest(service: service, into: server, cpu: &cpu, now: 0) else {
-        return XCTFail("service receive did not park")
-      }
-      XCTAssertEqual(cpu.waitedService, service.service)
-      XCTAssertTrue(cpu.wake(2, now: 0))
-      XCTAssertEqual(cpu.select(now: 0), 2)
-      XCTAssertTrue(
-        q.directCall(
-          service: service, from: .b, waiting: wait, transaction: 1, deadline: .max, now: 1,
-          cpu: &cpu, message: wireRequestMessage(1), replyTo: client, sender: &pair.src,
-          receiver: &pair.dst,
-          invalidate: { _ in XCTFail() }) == nil)
-      guard var call = q.directCall(
-        service: service, from: .a, waiting: wait, transaction: 1, deadline: .max, now: 1,
-        cpu: &cpu, message: wireRequestMessage(1), replyTo: client, sender: &pair.src,
-        receiver: &pair.dst,
-        invalidate: { _ in XCTFail() })
-      else { return XCTFail("direct service call failed") }
-      XCTAssertNil(q.peek(at: .b))
-      XCTAssertEqual(cpu.running, 1)
-      XCTAssertEqual(cpu.charging, 2)
-      XCTAssertTrue(
-        call.reply(
-          transaction: 1, channel: &q, now: 2, cpu: &cpu, message: wireReplyMessage(1),
-          sender: &pair.dst, receiver: &pair.src, invalidate: { _ in XCTFail() }))
-      XCTAssertEqual(call.state, .replied)
-      XCTAssertEqual(cpu.running, 2)
-
-      XCTAssertTrue(cpu.sleepRunning(now: 3))
-      XCTAssertEqual(cpu.select(now: 3), 1)
-      guard let secondWait = q.waitForRequest(service: service, into: server, cpu: &cpu, now: 3),
-        cpu.wake(2, now: 3), cpu.select(now: 3) == 2,
-        var second = q.directCall(
-          service: service, from: .a, waiting: secondWait, transaction: 2, deadline: .max,
-          now: 3, cpu: &cpu, message: wireRequestMessage(2), replyTo: client, sender: &pair.src,
-          receiver: &pair.dst, invalidate: { _ in XCTFail() })
-      else { return XCTFail("second direct service call failed") }
-      q.close(.b, retire: { _ in XCTFail() }, notify: { _ in })
-      XCTAssertFalse(
-        second.reply(
-          transaction: 2, channel: &q, now: 4, cpu: &cpu, message: wireReplyMessage(2),
-          sender: &pair.dst, receiver: &pair.src, invalidate: { _ in XCTFail() }))
-      XCTAssertEqual(second.state, .serving)
-      XCTAssertEqual(cpu.running, 1)
-      XCTAssertTrue(second.cancel(peerClosed: true, now: 4, cpu: &cpu))
-      XCTAssertEqual(second.state, .peerClosed)
-      XCTAssertEqual(cpu.running, 2)
-    }
-  }
-
   func testFifoWrapBackpressureAndPeerDeath() {
     let p = Pair()
     XCTAssertEqual(p.read(8, 0).0, .shouldWait)

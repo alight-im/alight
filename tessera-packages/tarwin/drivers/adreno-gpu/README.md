@@ -35,16 +35,6 @@ only after `.released`. Timeout and cancellation never retire anything. After
 a lost device, every buffer named by an unretired job stays pinned and
 charged until a trusted drain of the whole slot.
 
-**Facts.** The published device facts carry everything the KMetal kernel
-contract's device facts require: the chip identity, DMA aperture and page, the
-on-chip tile memory (GMEM) extent in the GPU's own address space, and the
-always-on counter's frequency and meaningful bit width when the profile knows
-them. Every admitted Adreno has GMEM, so a profile that cannot say where it
-sits — or whose extent wraps — is malformed and refused before the platform is
-touched, as is a counter width outside 1...64. The ring, memstore and every
-client buffer are placed so they never overlap the GMEM extent, whether or not
-it intersects the DMA aperture the profile grants for client memory.
-
 **Counter.** `readCounter` reads `CP_ALWAYS_ON_COUNTER` only when the profile
 gives its frequency, and reports `.unsupported` otherwise; no host clock
 stands in for it.
@@ -57,10 +47,6 @@ Register offsets, bits and PM4 encodings come from Mesa (MIT,
 `swift test` runs against `FakeAdreno` in `tests/`, a host model that keeps a
 register file, executes the ring on a doorbell write and reports its own
 interrupts. The tests check the provider's logic (admission, ring encoding
-and wrap, validation, retirement order, quarantine, counters).
-`AdrenoScaleBenchmarkTests` polls completed timeline answers as unrelated
-live buffer history rises from 8 to 128 allocations and rejects cost growth:
-closed-buffer DMA retirement is tracked as its own work list rather than
-scanned out of the live buffer table on every timeline completion. The tests
-are not evidence about Adreno hardware, a native requester, a booted kernel
-or the hosted Metal driver; no S23+ was attached.
+and wrap, validation, retirement order, quarantine, counters). They are not
+evidence about Adreno hardware, a native requester, a booted kernel or the
+hosted Metal driver; no S23+ was attached.

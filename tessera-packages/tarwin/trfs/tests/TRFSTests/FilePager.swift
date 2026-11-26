@@ -58,18 +58,11 @@ final class FilePagerTests: XCTestCase {
           XCTAssertEqual(read.physical, second.physical)
           XCTAssertEqual(store.loads, 1)
           XCTAssertTrue(store.frames[read.physical]!.dropFirst(17).allSatisfy { $0 == 0 })
-          // Writer exclusion is atomic: another reader blocks upgrade, but
-          // after it leaves the sole read lease becomes writable without
-          // changing either token or frame.
-          XCTAssertEqual(a.upgradeFilePage(read.token).token, 0)
-          b.unpinFilePage(second.token, dirty: false)
-          let upgraded = a.upgradeFilePage(read.token)
-          XCTAssertEqual(upgraded.token, read.token)
-          XCTAssertEqual(upgraded.physical, read.physical)
+          a.unpinFilePage(read.token, dirty: true)
+          a.unpinFilePage(read.token, dirty: true)
           XCTAssertEqual(
             faultFilePage(&a, object: 8, size: 17, offset: 0, pageSize: 4096, write: true).token, 0)
-          a.unpinFilePage(read.token, dirty: false)
-          a.unpinFilePage(read.token, dirty: false)
+          b.unpinFilePage(second.token, dirty: false)
           XCTAssertTrue(a.flush(object: 8))
           let write = faultFilePage(&a, object: 8, size: 17, offset: 0, pageSize: 4096, write: true)
           XCTAssertNotEqual(write.token, 0)

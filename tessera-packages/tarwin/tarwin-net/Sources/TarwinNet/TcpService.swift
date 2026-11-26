@@ -4,28 +4,6 @@ public final class TcpAcceptedStream {
   public var connection: TcpConnection
   fileprivate init(_ c: consuming TcpConnection) { connection = consume c }
 }
-extension TcpAcceptedStream: EndpointPayload {
-  func acceptsIo(object: UInt64) -> Bool {
-    connection.state != .idle && connection.state != .synSent && connection.state != .synReceived
-  }
-}
-
-extension TcpAcceptedStream: StreamShutdownTarget {
-  public var endpointShutdownReadiness: StreamShutdownReadiness {
-    switch connection.state {
-    case .idle, .synSent, .synReceived, .closed: return .wrongState
-    case .reset: return .reset
-    case .timedOut: return .timedOut
-    default: return .ready
-    }
-  }
-
-  public func applyEndpointShutdown(_ how: StreamShutdown) {
-    connection.shutdown(how)
-  }
-}
-typealias StreamGrant = EndpointGrant<TcpAcceptedStream>
-
 public enum TcpServiceInput { case ignored, pending, full, ready, delivered }
 
 /// Completed handshakes stay in FIFO order, and continue to receive data

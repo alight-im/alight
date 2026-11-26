@@ -237,28 +237,6 @@ public actor ReplicationCoordinator {
     return (index, status.term)
   }
 
-  /// Ask a caught-up follower to campaign and wait until it leads a newer term.
-  /// Replication keeps the existing leader if the request can't reach its
-  /// target. Mutations may receive a retryable refusal during the handoff.
-  public func transferLeadership(to target: String) async throws {
-    let original = try await nodeGate.run {
-      let original = try await self.node.startLeadershipTransfer(to: target)
-      try await self.flush()
-      return original
-    }
-    let clock = ContinuousClock()
-    let deadline = clock.now.advanced(by: timeout)
-    while clock.now < deadline {
-      let status = await node.status()
-      if status.term > original, let leader = status.leader {
-        guard leader == target else { throw ReplicationError.unavailable }
-        return
-      }
-      try await clock.sleep(for: .milliseconds(50))
-    }
-    throw ReplicationError.timedOut
-  }
-
   /// Waits until this member is the leader and has applied every entry in its
   /// log, so a read it makes sees every committed write (spec section 9.4: the
   /// entry a new leader writes commits the earlier ones).
@@ -328,10 +306,6 @@ public actor ReplicationCoordinator {
         return nil
       }
       group.addTask {
-        // `Task.sleep` raises only CancellationError, when the stream has
-        // answered first and the group has cancelled this timer. Either end
-        // of the wait — elapsed or cancelled — is the timeout answer, so the
-        // error is expected and the task answers nil.
         try? await Task.sleep(for: timeout)
         return nil
       }

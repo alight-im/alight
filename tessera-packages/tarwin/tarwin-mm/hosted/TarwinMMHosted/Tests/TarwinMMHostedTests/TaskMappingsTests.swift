@@ -1,4 +1,3 @@
-#if os(macOS)
 import Darwin
 import Dispatch
 import Foundation
@@ -327,4 +326,3 @@ private final class ProbeBundleAnchor {}
   try space.unmap(address: address, size: 3 * page)
   #expect(space.footprint == 0)
 }
-#endif

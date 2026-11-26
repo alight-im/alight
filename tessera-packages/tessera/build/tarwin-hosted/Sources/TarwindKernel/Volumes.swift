@@ -1,8 +1,4 @@
-#if os(macOS)
 import Darwin
-#else
-import Glibc
-#endif
 import Foundation
 import TRFS
 import TRFSHosted

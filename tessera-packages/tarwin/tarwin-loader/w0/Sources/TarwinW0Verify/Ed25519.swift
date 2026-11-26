@@ -155,7 +155,7 @@ func verifyEd25519(
   guard below, let a = Point.decode(key), !a.same(.identity), let r = Point.decode(rbytes),
     withUnsafeBytes(of: order, { a.times($0).same(.identity) })
   else { return false }
-  var sha = CertificateSHA512()
+  var sha = SHA512()
   for b in rbytes { sha.put(b) }
   for b in key { sha.put(b) }
   for b in message { sha.put(b) }

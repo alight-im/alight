@@ -1,30 +1,12 @@
 import TarwinABI
-import TarwinObject
 import TarwinSyscall
 
 func doorbellError(_ code: UInt32) -> CallResult {
   CallResult(status: syscallStatus(code, 5))
 }
 
-/// The three arguments of a grant: the caller's names of the register range
-/// and of the client process, and the page's byte offset in the range.
 public struct DoorbellGrantQuery {
-  public let range: UInt64, target: UInt64, offset: UInt64
-
-  /// Pin the range the call names, in the caller's read epoch. The grant
-  /// needs Manage and Map.
-  public func pinRange(_ reader: HandleReadView) -> PinResult {
-    reader.pinWithinEpoch(
-      range, kind: TarwinKind.mmioRange, need: TarwinRights.map | TarwinRights.manage)
-  }
-  /// Pin the client's process. The handle names the client and carries no
-  /// authority over it (Tarwin.md sections 22.1 rule 2 and 22.3, TW-037):
-  /// no right is asked.
-  public func pinClient(_ reader: HandleReadView) -> PinResult {
-    reader.pinWithinEpoch(target, kind: TarwinKind.process, need: 0)
-  }
-  /// The byte offset of the page in the range.
-  public var pageOffset: UInt64 { offset }
+  let range: UInt64, target: UInt64, offset: UInt64
 }
 
 public protocol DoorbellCallContext {

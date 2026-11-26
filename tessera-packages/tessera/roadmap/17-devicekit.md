@@ -1176,15 +1176,10 @@ change. Backlight levels are 0 to 65535, scaled to the device's range.
  Suspend.inhibitors(out: Buffer) -> Result<U32, TesseraError>
 ```
 
-`state`: 1 Idle (suspend-to-idle), 2 ConnectedStandby. There are no Memory or
-Disk states: memory self-refresh is part of the platform's suspend-to-idle
-transition, and Tarwin does not hibernate. Connected standby is valid only on
-mobile hardware with its periodic maintenance wake and event wake sources
-armed. Every DeviceKit connection asserts `SUSPENDING` first. The completion
-(`Suspend`) arrives after resume: `result0` = time suspended, `result1` = the
-waking `EntryId` or 0. Errors: `Busy` when a wake source is active
-(`inhibitors` lists them by name), `Unsupported` for any other state or for
-connected standby on hardware that does not support it.
+`state`: 1 Idle (suspend-to-idle), 2 Memory, 3 Disk. Every DeviceKit connection
+asserts `SUSPENDING` first. The completion (`Suspend`) arrives after resume:
+`result0` = time suspended, `result1` = the waking `EntryId` or 0. Errors:
+`Busy` when a wake source is active (`inhibitors` lists them by name).
 
 ```
  WakeSource.create(name: String) -> Result<Ref, TesseraError>

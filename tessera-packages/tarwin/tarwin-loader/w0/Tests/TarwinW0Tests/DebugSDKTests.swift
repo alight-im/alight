@@ -9,8 +9,8 @@ final class DebugSDKTests: XCTestCase {
     let env = ProcessInfo.processInfo.environment
     guard let dir = env["TARWIN_DEBUG_W1_SET"], let keys = env["TARWIN_DEBUG_SDK_DIR"],
       let isa = env["TARWIN_DEBUG_W1_ISA"] else { throw XCTSkip("no external debug boot set") }
-    let machine = try XCTUnwrap(["aarch64": TarwinLoader.ElfMachine.aarch64, "rv64": TarwinLoader.ElfMachine.rv64,
-      "x64": TarwinLoader.ElfMachine.x64][isa])
+    let machine = try XCTUnwrap(["aarch64": ElfMachine.aarch64, "rv64": ElfMachine.rv64,
+      "x64": ElfMachine.x64][isa])
     func read(_ root: String, _ name: String) throws -> Data {
       try Data(contentsOf: URL(fileURLWithPath: root).appendingPathComponent(name))
     }
@@ -31,19 +31,17 @@ final class DebugSDKTests: XCTestCase {
           sdk.withUnsafeBytes { k in receipt.withUnsafeBytes { r in
             stack.withUnsafeMutableBufferPointer { h in work.withUnsafeMutableBufferPointer { w in
               msg.withUnsafeMutableBytes { m in
-                withChainWork { cw in
-                  withProvisionedDebugW1SDK(k, receipt: r, systemEnrollment: s, policy: policy,
-                    hashes: h, polynomials: w, message: m, chainWork: cw) { c in
+                withProvisionedDebugW1SDK(k, receipt: r, systemEnrollment: s, policy: policy,
+                  hashes: h, polynomials: w, message: m) { c in
                     guard let set = authorizeQEMUStage1(archive: ar, signature: sig, enrollment: b,
                       systemEnrollment: s, policy: policy, contract: c, hashes: h, polynomials: w,
-                      message: m, chainWork: cw), set.machine == machine, set.binding.typeTag == c.typeTag,
+                      message: m), set.machine == machine, set.binding.typeTag == c.typeTag,
                       let plan = set.addressPlan(for: machine, occupied: .init(start: nil, count: 0),
                         nextRandom: { UInt64.max }) else { return false }
-                    return !plan.processReservation.range.overlaps(plan.libraryReservation.range)
+                    return !plan.processReservation.overlaps(plan.libraryReservation)
                       && plan.sealReadOnly.contains(plan.slotAddress)
                       && plan.libraryCode.contains(plan.targetAddress)
                   } == true
-                }
               }
             } }
           } }
@@ -77,7 +75,7 @@ final class DebugSDKTests: XCTestCase {
     let now = UInt64(Date().timeIntervalSince1970)
     var stack = [BlakeCv](repeating: .init(w0: 0,w1: 0,w2: 0,w3: 0,w4: 0,w5: 0,w6: 0,w7: 0), count: 54)
     var work = [Int32](repeating: 0, count: 2048), msg = [UInt8](repeating: 0, count: 1024)
-    for (name, isa) in [("aarch64", TarwinLoader.ElfMachine.aarch64), ("x64", TarwinLoader.ElfMachine.x64), ("rv64", TarwinLoader.ElfMachine.rv64)] {
+    for (name, isa) in [("aarch64", ElfMachine.aarch64), ("x64", ElfMachine.x64), ("rv64", ElfMachine.rv64)] {
       let receipt = try read(name + ".receipt")
       func accepts(_ m: Data, _ s: Data, _ pin: Data, machine: UInt16 = isa, utc: UInt64? = now,
         debug: Bool = true) -> Bool {
@@ -87,10 +85,8 @@ final class DebugSDKTests: XCTestCase {
         return m.withUnsafeBytes { b in s.withUnsafeBytes { sig in pin.withUnsafeBytes { k in
           stack.withUnsafeMutableBufferPointer { h in work.withUnsafeMutableBufferPointer { w in
             msg.withUnsafeMutableBytes { out in
-              withChainWork { cw in
-                withProvisionedDebugW1SDK(b, receipt: sig, systemEnrollment: k, policy: policy,
-                  hashes: h, polynomials: w, message: out, chainWork: cw) { $0.isW1ProcessCurrent } == true
-              }
+              withProvisionedDebugW1SDK(b, receipt: sig, systemEnrollment: k, policy: policy,
+                hashes: h, polynomials: w, message: out) { $0.isW1ProcessCurrent } == true
             }
           } }
         } } }
@@ -100,7 +96,7 @@ final class DebugSDKTests: XCTestCase {
       XCTAssertFalse(accepts(meta, receipt, enrolled, utc: nil))
       XCTAssertFalse(accepts(meta, receipt, enrolled, utc: 0))
       XCTAssertFalse(accepts(meta, receipt, wrong))
-      XCTAssertFalse(accepts(meta, receipt, enrolled, machine: isa == TarwinLoader.ElfMachine.x64 ? TarwinLoader.ElfMachine.rv64 : TarwinLoader.ElfMachine.x64))
+      XCTAssertFalse(accepts(meta, receipt, enrolled, machine: isa == ElfMachine.x64 ? ElfMachine.rv64 : ElfMachine.x64))
       var altered = meta
       altered[47] ^= 1
       XCTAssertFalse(accepts(altered, receipt, enrolled))

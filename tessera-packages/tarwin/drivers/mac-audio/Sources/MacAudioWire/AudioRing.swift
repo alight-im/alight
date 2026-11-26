@@ -95,14 +95,6 @@ public final class AudioRing: @unchecked Sendable {
   public var availableFrames: Int { Int(min(UInt64(capacity), writeIndex &- readIndex)) }
   public var latencyNs: UInt64 { UInt64(availableFrames) * 1_000_000_000 / UInt64(configuration.sampleRate) }
 
-  /// Ring frames are interleaved and contiguous, so a copy is at most two
-  /// contiguous spans wrapping at the end of the ring rather than per-sample
-  /// positional arithmetic. One call per span; nothing allocates.
-  private func spans(start: Int, count: Int, _ body: (Int, Int, Int) -> Void) {
-    let first = min(count, capacity - start)
-    if first > 0 { body(start, 0, first) }
-    if first < count { body(0, first, count - first) }
-  }
   @discardableResult public func write(_ samples: UnsafeBufferPointer<Float>, frames: Int) -> Int {
     guard frames >= 0, frames <= samples.count / Int(configuration.channels) else { return 0 }
     let w = writeIndex, r = readIndex
@@ -110,19 +102,12 @@ public final class AudioRing: @unchecked Sendable {
     guard used <= UInt64(capacity) else { return 0 }
     let count = min(frames, capacity - Int(used))
     if count < frames { OSAtomicIncrement64Barrier(atomic(40)) }
-    if count > 0, let base = samples.baseAddress {
-      let channels = Int(configuration.channels)
-      spans(start: Int(w & UInt64(capacity - 1)), count: count) { ringStart, frameStart, frameCount in
-        let samplesInSpan = frameCount * channels
-        let destination = region.advanced(by: 64 + ringStart * channels * sampleBytes)
-        let source = base.advanced(by: frameStart * channels)
-        if configuration.format == .f32 {
-          destination.copyMemory(from: source, byteCount: samplesInSpan * 4)
-        } else {
-          for i in 0..<samplesInSpan {
-            destination.storeBytes(of: PCMConversion.toInt16(source[i]), toByteOffset: i * 2, as: Int16.self)
-          }
-        }
+    for frame in 0..<count {
+      for ch in 0..<Int(configuration.channels) {
+        let offset = 64 + (Int((w &+ UInt64(frame)) & UInt64(capacity-1)) * Int(configuration.channels) + ch) * sampleBytes
+        let value = samples[frame * Int(configuration.channels) + ch]
+        if configuration.format == .f32 { region.storeBytes(of: value, toByteOffset: offset, as: Float.self) }
+        else { region.storeBytes(of: PCMConversion.toInt16(value), toByteOffset: offset, as: Int16.self) }
       }
     }
     store(24, w &+ UInt64(count)); return count
@@ -134,23 +119,15 @@ public final class AudioRing: @unchecked Sendable {
     let available = w &- r
     let count = available <= UInt64(capacity) ? min(frames, Int(available)) : 0
     if count < frames { OSAtomicIncrement64Barrier(atomic(48)) }
-    if frames > 0, let base = samples.baseAddress {
-      let channels = Int(configuration.channels)
-      spans(start: Int(r & UInt64(capacity - 1)), count: count) { ringStart, frameStart, frameCount in
-        let samplesInSpan = frameCount * channels
-        let source = region.advanced(by: 64 + ringStart * channels * sampleBytes)
-        let destination = base.advanced(by: frameStart * channels)
-        if configuration.format == .f32 {
-          UnsafeMutableRawPointer(destination).copyMemory(from: source, byteCount: samplesInSpan * 4)
-        } else {
-          for i in 0..<samplesInSpan {
-            destination[i] = PCMConversion.toFloat(source.load(fromByteOffset: i * 2, as: Int16.self))
-          }
+    for frame in 0..<frames {
+      for ch in 0..<Int(configuration.channels) {
+        var value: Float = 0
+        if frame < count {
+          let offset = 64 + (Int((r &+ UInt64(frame)) & UInt64(capacity-1)) * Int(configuration.channels) + ch) * sampleBytes
+          value = configuration.format == .f32 ? region.load(fromByteOffset: offset, as: Float.self)
+            : PCMConversion.toFloat(region.load(fromByteOffset: offset, as: Int16.self))
         }
-      }
-      if count < frames {
-        UnsafeMutableRawPointer(base.advanced(by: count * channels))
-          .initializeMemory(as: UInt8.self, repeating: 0, count: (frames - count) * channels * 4)
+        samples[frame * Int(configuration.channels) + ch] = value
       }
     }
     store(32, r &+ UInt64(count)); return count

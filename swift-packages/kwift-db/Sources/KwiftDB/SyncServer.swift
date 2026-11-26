@@ -30,7 +30,6 @@ public actor SyncServer {
   let authenticate: Authenticate
   let replication: ReplicationCoordinator?
   var sessions: [UUID: ServerSession] = [:]
-  private var sessionReplacementHandlers: [UUID: @Sendable () -> Void] = [:]
   private var processing = false
   private var processingWaiters: [CheckedContinuation<Void, Never>] = []
   private let outboxContinuation: AsyncStream<UUID>.Continuation
@@ -91,10 +90,7 @@ public actor SyncServer {
 
       // A reconnect replaces any older in-process session for this client.
       let replaced = sessions.compactMap { $0.value.client == client ? $0.key : nil }
-      for id in replaced {
-        sessions.removeValue(forKey: id)
-        sessionReplacementHandlers.removeValue(forKey: id)?()
-      }
+      for id in replaced { sessions.removeValue(forKey: id) }
       let appliedKey = try Self.appliedKey(client)
       let applied = try await readNumber(appliedKey) ?? .zero
       let connection = UUID()
@@ -153,21 +149,10 @@ public actor SyncServer {
     return messages
   }
 
-  /// Registers a synchronous transport notification when this session is
-  /// replaced. Returns false if the session has ended or already has one.
-  public func onSessionReplaced(
-    _ connection: UUID, perform notify: @escaping @Sendable () -> Void
-  ) -> Bool {
-    guard sessions[connection] != nil, sessionReplacementHandlers[connection] == nil else { return false }
-    sessionReplacementHandlers[connection] = notify
-    return true
-  }
-
   /// Ends a session and releases its in-memory subscriptions.
   public func disconnect(_ connection: UUID) async {
     await acquireProcessing()
     sessions.removeValue(forKey: connection)
-    sessionReplacementHandlers.removeValue(forKey: connection)
     releaseProcessing()
   }
 
@@ -257,7 +242,7 @@ public actor SyncServer {
     let oldRanges = session.held
     let subscription = await runQuery(name: name, arguments: arguments, client: session.client, identity: session.identity)
     session.subscriptions[query] = ServerSubscription(name: name, arguments: arguments, ranges: subscription.ranges)
-    session.held = try Self.held(by: session.subscriptions)
+    session.held = Self.normalized(session.subscriptions.values.flatMap(\.ranges))
     sessions[connection] = session
     let changes = try await changes(from: oldRanges, to: session.held, writes: [], includePairs: true)
     let version = try await database.version()
@@ -269,7 +254,7 @@ public actor SyncServer {
     guard var session = sessions[connection] else { return }
     let oldRanges = session.held
     session.subscriptions.removeValue(forKey: query)
-    session.held = try Self.held(by: session.subscriptions)
+    session.held = Self.normalized(session.subscriptions.values.flatMap(\.ranges))
     sessions[connection] = session
     let changes = try await changes(from: oldRanges, to: session.held, writes: [], includePairs: true)
     let version = try await database.version()
@@ -292,8 +277,6 @@ public actor SyncServer {
       return
     }
     guard requestNumber == appliedNumber.incremented() else {
-      let version = try await database.version()
-      sessions[connection]?.outbox.append(.transition(version: version, applied: applied, changes: [], ready: [], results: []))
       sessions[connection]?.outbox.append(.refused(reason: "mutation out of order"))
       sessions[connection]?.closed = true
       return
@@ -359,10 +342,10 @@ public actor SyncServer {
         )
         session.subscriptions[query]?.ranges = evaluated.ranges
       }
-      let resultForSession = result.flatMap { $0.0 == connection ? ($0.1, $0.2) : nil }
+      session.held = Self.normalized(session.subscriptions.values.flatMap(\.ranges))
+      sessions[connection] = session
+        let resultForSession = result.flatMap { $0.0 == connection ? ($0.1, $0.2) : nil }
       do {
-        session.held = try Self.held(by: session.subscriptions)
-        sessions[connection] = session
         let changes = try await changes(from: oldRanges, to: session.held, writes: writes, includePairs: true)
         guard !changes.isEmpty || resultForSession != nil else { continue }
         let version = try await database.version()
@@ -426,19 +409,6 @@ public actor SyncServer {
   }
 
   static func normalized(_ ranges: [KeyRange]) -> [KeyRange] { KeyRanges.normalized(ranges) }
-
-  /// The ranges a session holds: what its subscriptions read, and every
-  /// table's definition (`("c", "table", …)`). Holding all the definitions
-  /// lets the replica's speculative mutations and local queries reach any
-  /// table, one no subscription has read yet included (empty on the device
-  /// until a subscription holds its rows). Without them, a mutation that
-  /// checked such a table failed locally and showed nothing until the
-  /// server answered.
-  static func held(by subscriptions: [Number: ServerSubscription]) throws -> [KeyRange] {
-    let definitions = try KeyEncoder.encodeTuple([.text("c"), .text("table")])
-    let allDefinitions = KeyRange(start: definitions, end: CatalogKeySpace.upperBound(definitions))
-    return normalized([allDefinitions] + subscriptions.values.flatMap(\.ranges))
-  }
 
   private static func subtract(_ ranges: [KeyRange], _ removed: [KeyRange]) -> [KeyRange] {
     KeyRanges.subtract(ranges, removed)

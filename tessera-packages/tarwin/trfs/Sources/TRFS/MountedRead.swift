@@ -41,7 +41,6 @@ public struct MountedRead: ~Copyable {
   /// writable, exact staging share and keeps both buffers valid until released.
   /// A zero-byte operation has no share. Serialize handle resolution and
   /// reservation with name invalidation; a read epoch alone is not a close lock.
-  // Invariant: file, port and staging storage stay pinned until terminal revocation; commits are bounded.
   public static func begin<P: IoPorts & ~Copyable>(
     call: UInt64, name: UInt64, port: UInt64, key: UInt64, offset: UInt64, length: UInt32,
     stage: FsShare?,
@@ -59,32 +58,32 @@ public struct MountedRead: ~Copyable {
         UInt64(length - 1) <= UInt64.max - s.offset
       else { return .invalid }
     }
-    switch table.pinWithinEpoch(name, kind: TarwinKind.file, need: TarwinRights.read) {
+    switch table.pinWithinEpoch(name, kind: TarwinKind.file, need: 4) {
     case .invalidHandle: return .invalidHandle
     case .wrongType: return .wrongType
     case .accessDenied: return .denied
     case .found(let f):
-      guard let payload = unsafe resolve(f.header), stage == nil || stage?.volume == payload.volume else {
-        unsafe f.drop(retire: retire)
+      guard let payload = resolve(f.header), stage == nil || stage?.volume == payload.volume else {
+        f.drop(retire: retire)
         return .unmounted
       }
-      switch table.pinWithinEpoch(port, kind: TarwinKind.port, need: TarwinRights.write) {
+      switch table.pinWithinEpoch(port, kind: TarwinKind.port, need: 8) {
       case .invalidHandle:
-        unsafe f.drop(retire: retire)
+        f.drop(retire: retire)
         return .invalidHandle
       case .wrongType:
-        unsafe f.drop(retire: retire)
+        f.drop(retire: retire)
         return .wrongType
       case .accessDenied:
-        unsafe f.drop(retire: retire)
+        f.drop(retire: retire)
         return .denied
       case .found(let p):
-        let reserved = unsafe IoReservation(
+        let reserved = IoReservation(
           port: p.header.pointee.koid, object: f.header.pointee.koid, key: key, kind: 3,
           owner: OperationHandle(process: caller.header.pointee.koid, name: name), ports: &ports)
-        unsafe p.drop(retire: retire)
+        p.drop(retire: retire)
         guard let reserved else {
-          unsafe f.drop(retire: retire)
+          f.drop(retire: retire)
           return .full
         }
         return .ready(MountedRead(payload, offset, stage, consume f, consume reserved))
@@ -110,21 +109,19 @@ public struct MountedRead: ~Copyable {
   }
   /// If the read never reached the server, a worker may retire its staging
   /// grant synchronously and return credit without consuming a forged reply.
-  // Invariant: file, port and staging storage stay pinned until terminal revocation; commits are bounded.
   @discardableResult public mutating func abandon<P: IoPorts & ~Copyable>(
     at now: UInt64, ports: inout P, drain: () -> Bool, release: () -> Void,
     retire: (UnsafePointer<ObjectHeader>) -> Void
   ) -> Bool {
     guard request == 0, credit != nil, drain() else { return false }
-    unsafe settle(
+    settle(
       status: nil, count: 0, now: now, ports: &ports, commit: { _, _ in false }, release: release,
-      retire: unsafe retire)
+      retire: retire)
     return true
   }
   /// Commit only the retired prefix; a closed port or cancellation skips
   /// commit entirely. Under the port lock commit must be bounded, nonfaulting,
   /// all-or-nothing and nonreentrant. Release both VM pins on every outcome.
-  // Invariant: file, port and staging storage stay pinned until terminal revocation; commits are bounded.
   @discardableResult public mutating func finish<P: IoPorts & ~Copyable>(
     _ done: FsReceipt, at now: UInt64, ports: inout P,
     commit: (UInt64, UInt32) -> Bool, release: () -> Void,
@@ -134,12 +131,11 @@ public struct MountedRead: ~Copyable {
       done.request == request,
       done.count <= share?.length ?? 0
     else { return false }
-    unsafe settle(
+    settle(
       status: done.status, count: done.count, now: now, ports: &ports, commit: commit,
       release: release, retire: retire)
     return true
   }
-  // Invariant: file, port and staging storage stay pinned until terminal revocation; commits are bounded.
   private mutating func settle<P: IoPorts & ~Copyable>(
     status: FsStatus?, count: UInt32, now: UInt64, ports: inout P,
     commit: (UInt64, UInt32) -> Bool, release: () -> Void,
@@ -167,6 +163,6 @@ public struct MountedRead: ~Copyable {
       return p
     }
     release()
-    unsafe pinned.take()!.drop(retire: retire)
+    pinned.take()!.drop(retire: retire)
   }
 }

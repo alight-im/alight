@@ -64,14 +64,8 @@ final class SigningTests: XCTestCase {
     defer { try? FileManager.default.removeItem(at: directory) }
     let input = directory.appendingPathComponent("input.elf"), output = directory.appendingPathComponent("signed.elf")
     try image.write(to: input)
-    let classProducts = Bundle(for: Self.self).bundleURL.deletingLastPathComponent()
-    let resourceProducts = Bundle.module.bundleURL.deletingLastPathComponent()
-    let signer = [classProducts, resourceProducts]
-      .map { $0.appendingPathComponent("tarwin-hosted-sign") }
-      .first { FileManager.default.isExecutableFile(atPath: $0.path) }
-      ?? classProducts.appendingPathComponent("tarwin-hosted-sign")
     let process = Process()
-    process.executableURL = signer
+    process.executableURL = Bundle(for: Self.self).bundleURL.deletingLastPathComponent().appendingPathComponent("tarwin-hosted-sign")
     process.arguments = ["--app-id", "org.tessera.conformance.hosted-io-client", "--entitlement", "tessera.network.client", input.path, output.path]
     let pipe = Pipe(); process.standardOutput = pipe; process.standardError = pipe
     try process.run(); process.waitUntilExit()

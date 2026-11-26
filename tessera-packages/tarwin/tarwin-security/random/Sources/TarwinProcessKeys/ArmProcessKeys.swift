@@ -1,5 +1,4 @@
 internal import Synchronization
-import TarwinArchAarch64
 import TarwinKernelRandom
 import TarwinObject
 import TarwinRandomCore
@@ -29,7 +28,6 @@ public struct ArmProcessKeys: ~Copyable {
         root: root, tree: tree,
         generate: {
           random.fill(UnsafeMutableRawBufferPointer(storage), generation: generation)
-            && ArmKernelPACKeyLayout.keyMaterialIsNonzero(UnsafeBufferPointer(storage))
         }), let generation
     else { return nil }
     self.member = child.member
@@ -84,24 +82,6 @@ public struct ArmProcessKeys: ~Copyable {
       child.gate(thread.header.pointee.koid, tree: tree) == .dispatch
     else { return false }
     return install(.init(bank))
-  }
-
-  /// Bind this process's pinned bank into one validated user frame for the
-  /// runnable thread's final return transition. The frame receives only the
-  /// bank's pinned kernel address, never key material. False writes nothing
-  /// when the bank is retired, restore evidence no longer matches, the thread
-  /// or root is not this process's dispatchable one, or the frame/bank shape
-  /// is not the architecture's exact first-entry contract.
-  public func bindUserFrame(
-    child: borrowing ProcessExecution, thread: borrowing ThreadExecution, root: UInt64,
-    tree: borrowing JobTree, current: () -> RandomEpoch?,
-    frame: UnsafeMutableRawBufferPointer
-  ) -> Bool {
-    withThreadKeys(
-      child: child, thread: thread, root: root, tree: tree, current: current
-    ) { keys in
-      unsafe bindArmUserPACKeyBank(keys, toFrame: frame)
-    }
   }
 
   /// Consume after architectural register retirement and outstanding borrows.

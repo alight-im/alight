@@ -27,19 +27,14 @@ public struct RandomCalls<C: KernelRandomCallContext>: CallProvider {
     else { return .init(status: syscallStatus(1, 1)) }
     var seed = InlineArray<32, UInt8>(repeating: 0)
     return withUnsafeMutableBytes(of: &seed) { bytes in
-      let result: CallResult
-      if let e = context.freshSeed(into: bytes), e.available {
-        if context.copyOut(to: words[0], from: .init(bytes)) {
-          let (lo, hi) = e.wireWords
-          result = .init(first: lo, second: hi)
-        } else {
-          result = .init(status: syscallStatus(1, 1))
-        }
-      } else {
-        result = .init(status: syscallStatus(23, 1))
+      guard let e = context.freshSeed(into: bytes), e.available else {
+        return .init(status: syscallStatus(23, 1))
       }
-      volatileZeroBytes(bytes)
-      return result
+      guard context.copyOut(to: words[0], from: .init(bytes)) else {
+        return .init(status: syscallStatus(1, 1))
+      }
+      let (lo, hi) = e.wireWords
+      return .init(first: lo, second: hi)
     }
   }
 }

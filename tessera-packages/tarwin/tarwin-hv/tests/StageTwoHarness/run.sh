@@ -2,21 +2,7 @@
 set -eu
 support=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 hv=$(cd "$support/../.." && pwd)
-if [ -n "${SWIFT_TOOLCHAIN:-}" ]; then
-  tc=$SWIFT_TOOLCHAIN
-else
-  swiftc_path=$(command -v swiftc) || {
-    echo 'swiftc is not on PATH; set SWIFT_TOOLCHAIN to a toolchain bin directory' >&2
-    exit 2
-  }
-  tc=$(CDPATH= cd -- "$(dirname -- "$swiftc_path")" && pwd)
-fi
-for tool in swift swiftc clang ld.lld; do
-  if [ ! -x "$tc/$tool" ]; then
-    echo "$tc/$tool is not executable; set SWIFT_TOOLCHAIN to a complete toolchain bin directory" >&2
-    exit 2
-  fi
-done
+tc=${SWIFT_TOOLCHAIN:-/Library/Developer/Toolchains/swift-latest.xctoolchain/usr/bin}
 out=$(mktemp -d)
 pid=
 trap 'if [ -n "$pid" ]; then kill "$pid" 2>/dev/null || :; wait "$pid" 2>/dev/null || :; fi; rm -rf "$out"' EXIT
@@ -25,19 +11,6 @@ isa=$1
 profile=${2:-probe}
 case "$isa:$profile" in arm:irq|rv64:irq|arm:kernel|rv64:kernel|x64:kernel|arm:metal|rv64:metal|x64:metal|arm:storage|rv64:storage|x64:storage|*:probe) ;; *) exit 2;; esac
 rvMachine=virt
-# QEMU exposed the pre-ratification hypervisor extension as x-h through 6.x
-# and the ratified extension as h from 7.0. Select the host emulator's spelling;
-# RV64_QEMU_CPU remains an explicit override for downstream or future QEMU builds.
-rvCpu=${RV64_QEMU_CPU:-}
-if [ -z "$rvCpu" ]; then
-  qemuVersion=$(qemu-system-riscv64 --version 2>/dev/null | sed -n 's/.*version \([0-9][0-9]*\)\.\([0-9][0-9]*\).*/\1 \2/p')
-  qemuMajor=${qemuVersion%% *}
-  if [ -n "$qemuMajor" ] && [ "$qemuMajor" -lt 7 ]; then
-    rvCpu='rv64,x-h=true'
-  else
-    rvCpu='rv64,h=true'
-  fi
-fi
 case "$isa" in
   arm)
     here="$hv/tests/ArmStageTwoProbe"
@@ -79,7 +52,7 @@ else
   "$tc/swift" "$here/Image.swift" > "$out/entry.s"
 fi
 "$tc/clang" -target "$arch" -march="$march" -c "$out/entry.s" -o "$out/entry.o"
-set -- "$@" -target "$arch" -wmo -O -no-allocations -parse-as-library -enable-experimental-feature Embedded -enable-builtin-module -Xfrontend -disable-stack-protector -Xfrontend -function-sections
+set -- "$@" -target "$arch" -wmo -O -no-allocations -parse-as-library -enable-experimental-feature Embedded -Xfrontend -disable-stack-protector -Xfrontend -function-sections
 for module in TarwinABI TarwinSyscall; do
   "$tc/swiftc" "$@" -module-name "$module" -I "$out" -emit-module -emit-module-path "$out/$module.swiftmodule" -c "$hv/../tarwin-syscall/Sources/$module/"*.swift -o "$out/$module.o"
 done
@@ -89,8 +62,7 @@ if [ "$profile" = kernel ] || [ "$profile" = metal ] || [ "$profile" = storage ]
 if [ "$profile" = metal ]; then set -- "$@" -D METAL_GUEST; fi
 if [ "$profile" = storage ]; then set -- "$@" -D STORAGE_GUEST "$hv/../tvmm/Sources/TVMM/ReadOnlyBlockGrant.swift"; fi
 if [ "${mode:-}" = vmx-build ]; then probe="$hv/tests/VMXStageTwoProbe/Probe.swift"; fi
-set -- "$@" "$hv/Sources/TarwinHV/"*.swift
-"$tc/swiftc" "$@" -module-name GuestStageTwoProbe -I "$out" -c "$support/Memory.swift" "$support/SVM.swift" "$support/WriteTracking.swift" "$support/IntegerCheck.swift" "$probe" -o "$out/probe.o"
+"$tc/swiftc" "$@" -module-name GuestStageTwoProbe -I "$out" -c "$hv/Sources/TarwinHV/"*.swift "$support/Memory.swift" "$support/SVM.swift" "$support/WriteTracking.swift" "$support/IntegerCheck.swift" "$probe" -o "$out/probe.o"
 "$tc/ld.lld" -T "$here/probe.ld" --gc-sections -o "$out/probe.elf" "$out/"*.o
 if [ "${mode:-}" = vmx-build ]; then
   if [ -n "${VMX_IMAGE:-}" ]; then cp "$out/probe.elf" "$VMX_IMAGE"; fi
@@ -106,7 +78,7 @@ else
 fi
 case "$arch" in
   aarch64*) qemu-system-aarch64 "$@" -machine virt,virtualization=on,gic-version=3 -cpu max > "$out/qemu.log" 2>&1 & ;;
-  riscv64*) qemu-system-riscv64 "$@" -machine "$rvMachine" -cpu "$rvCpu" > "$out/qemu.log" 2>&1 & ;;
+  riscv64*) qemu-system-riscv64 "$@" -machine "$rvMachine" -cpu rv64,h=true > "$out/qemu.log" 2>&1 & ;;
   x86_64*) qemu-system-x86_64 "$@" -machine q35 -cpu max,vendor=AuthenticAMD,svm=on,npt=on > "$out/qemu.log" 2>&1 & ;;
 esac
 pid=$!

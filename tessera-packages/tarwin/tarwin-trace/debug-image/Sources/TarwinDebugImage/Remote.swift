@@ -1,8 +1,7 @@
-// Debug-image-only, polled GDB RSP. Packet input decodes the protocol's
-// XOR-0x20 binary escape while validating the checksum over the transmitted
-// bytes. Unknown commands receive an empty reply. The platform owns the
-// bounded scratch page, verified debug boot state and exclusive transport.
-public enum RxState { case idle, data, escape, checkHigh, checkLow }
+// Debug-image-only, polled GDB RSP. ASCII inspection packets need no binary
+// escape decoding. Unknown commands receive an empty reply. The platform owns
+// the bounded scratch page, verified debug boot state and exclusive transport.
+public enum RxState { case idle, data, checkHigh, checkLow }
 public enum RxAction { case more, ack, reject, packet }
 func nibble(_ b: UInt8) -> UInt64 {
   if b >= 48 && b <= 57 { return UInt64(b) - 48 }
@@ -20,7 +19,7 @@ public struct PacketReader {
   public init() {}
 
   public mutating func receive(_ b: UInt8, _ save: (UInt64, UInt8) -> Void) -> RxAction {
-    if b == 36 && state != .escape {
+    if b == 36 {
       length = 0
       checksum = 0
       state = .data
@@ -33,11 +32,6 @@ public struct PacketReader {
         state = .checkHigh
         return .more
       }
-      if b == 125 {  // '}' introduces one XOR-0x20 binary byte
-        checksum = (checksum + UInt64(b)) & 255
-        state = .escape
-        return .more
-      }
       if length >= 4096 {
         state = .idle
         return .reject
@@ -45,18 +39,6 @@ public struct PacketReader {
       save(length, b)
       length += 1
       checksum = (checksum + UInt64(b)) & 255
-
-    case .escape:
-      state = .data
-      if length >= 4096 {
-        state = .idle
-        return .reject
-      }
-      // The RSP checksum covers the two transmitted bytes, while packet
-      // scratch receives the single decoded byte they represent.
-      checksum = (checksum + UInt64(b)) & 255
-      save(length, b ^ 0x20)
-      length += 1
 
     case .checkHigh:
       high = nibble(b)
@@ -75,25 +57,8 @@ public struct PacketReader {
     return .more
   }
 }
-public enum RemoteMachineState: UInt8, Sendable {
-  case disconnected = 0
-  case stopped = 1
-  case running = 2
-}
-
 public struct RemoteStop {
-  public internal(set) var state: RemoteMachineState = .disconnected
-  /// Why the machine is stopped. The initial synchronous debugger halt is a
-  /// trap; every later halt is the exact cause the composition reported.
-  public internal(set) var stopCause: DebugStopCause = .trap
-  /// The processor that raised a breakpoint or watchpoint stop cause. Zero
-  /// means no positive processor was named; on a one-processor target that
-  /// is the shorthand for its only processor.
-  var stopThread: UInt64 = 0
-  /// The next thread a thread-list request names; zero when the list ended.
-  var threadCursor: UInt64 = 0
-  public var stopped: Bool { state == .stopped }
-  public var running: Bool { state == .running }
+  public internal(set) var stopped: Bool = false
 
   public init() {}
 
@@ -101,75 +66,15 @@ public struct RemoteStop {
   public mutating func connect(
     _ verifiedDebug: Bool, _ exclusiveTransport: Bool, _ stopAll: () -> Bool
   ) -> Bool {
-    if state != .disconnected || !verifiedDebug || !exclusiveTransport { return false }
-    if stopAll() {
-      state = .stopped
-      stopCause = .trap
-      stopThread = 0
-      return true
-    }
-    return false
+    if stopped || !verifiedDebug || !exclusiveTransport { return false }
+    stopped = stopAll()
+    return stopped
   }
-
-  // A successful continue or step command makes the machine running until the
-  // composition reports the later all-CPU stop event. While this state holds,
-  // register, memory and breakpoint packet handlers must not touch the machine.
-  mutating func noteResumed() {
-    if state == .stopped { state = .running }
-  }
-
-  /// Record the synchronous all-CPU stop caused by a breakpoint, completion
-  /// of a step or another debug halt. False means the machine was not running
-  /// under this debugger session, so the event cannot belong to the protocol.
-  mutating func stopEvent(cause: DebugStopCause = .trap, thread: UInt64 = 0) -> Bool {
-    guard state == .running else { return false }
-    state = .stopped
-    stopCause = cause
-    stopThread = thread
-    return true
-  }
-
-  /// The processor a machine-wide `?` halt answer may name. Exact trap
-  /// evidence chooses its owner when one is known; on a one-processor target
-  /// an omitted owner is its only processor. No processor is invented for an
-  /// unowned exact cause on a multiprocessor target, while generic or
-  /// machine-wide stops keep the debugger's current processor.
-  func stopReportThread(currentThread: UInt64, threadCount: UInt64) -> UInt64 {
-    switch stopCause {
-    case .interrupt, .trap:
-      return currentThread
-    default:
-      if stopThread != 0 { return stopThread }
-      return threadCount == 1 ? currentThread : 0
-    }
-  }
-
-  /// The cause that may be reported for one processor. Breakpoint and
-  /// watchpoint causes are processor-local evidence: processors merely frozen
-  /// by the all-CPU stop are generic debug halts, while a protocol interrupt
-  /// is a machine-wide request and remains signal 2 for every processor.
-  func stopCause(for thread: UInt64, threadCount: UInt64) -> DebugStopCause {
-    switch stopCause {
-    case .interrupt, .trap:
-      return stopCause
-    default:
-      if stopThread == 0 { return threadCount == 1 ? stopCause : .trap }
-      return thread == stopThread ? stopCause : .trap
-    }
-  }
-
   public mutating func disconnect(_ resumeAll: () -> Void) {
-    // Detach has one active-session resume operation whether the machine is
-    // frozen or believed to be running. The latter can race a step that has
-    // already halted but whose stop event has not reached the transport; the
-    // composition's resume operation is therefore part of closeout and must
-    // be harmless for CPUs that are already running. Repeated closes are inert.
-    if state != .disconnected {
+    if stopped {
+      stopped = false
       resumeAll()
     }
-    state = .disconnected
-    stopCause = .trap
-    stopThread = 0
   }
 }
 public struct Reply {

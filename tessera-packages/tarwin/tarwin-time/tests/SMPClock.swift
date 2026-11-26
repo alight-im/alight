@@ -51,63 +51,58 @@ public func secondary(_ hart: UInt64, _ base: UnsafeMutableRawPointer) {
   }
 }
 
-/// Run the two-processor clock exchange. The result is 1 for success; every
-/// other value is a stable diagnostic stage for the probe boot wrapper. A
-/// timeout returns to that wrapper rather than branching around it: semihosting
-/// exit stops the whole diagnostic guest, so no mailbox storage can be retired
-/// underneath a late secondary.
 func checkTwoCPUs(
   boot: UInt64, peer: UInt64, rate: BootCounterRate, stopped: (UInt64) -> Bool,
   start: (UInt64, UInt64, UInt64, UInt64) -> Bool
-) -> UInt32 {
+) -> Bool {
   let base = mailbox()
   let count = Word.frequency.rawValue + 1
   let words = base.bindMemory(to: Atomic<UInt64>.self, capacity: count)
   for i in 0..<count { (words + i).initialize(to: Atomic(0)) }
   let x = Exchange(words: words)
   let entry = secondaryEntry(), opaque = UInt64(UInt(bitPattern: base))
-  guard start(peer, boot, entry, opaque) else { return 10 }
-  func awaitWord(_ w: Word, _ value: UInt64) -> Bool {
+  guard start(peer, boot, entry, opaque) else { return false }
+  // On timeout halt the entire diagnostic guest, never retire storage while
+  // the other hart might still be reading it.
+  func awaitWord(_ w: Word, _ value: UInt64) {
     let t = ticks()
     while x.get(w) != value {
       let now = ticks()
-      if now < t || now - t > rate.frequency { return false }
+      if now < t || now - t > rate.frequency { stopGuest() }
     }
-    return true
   }
-  guard awaitWord(.ready, 1) else { return 11 }
+  awaitWord(.ready, 1)
   #if arch(arm64)
-  guard x.get(.frequency) == rate.frequency else { return 12 }
+  guard x.get(.frequency) == rate.frequency else { return false }
   #endif
-  guard x.get(.hart) == peer, !stopped(peer), !start(peer, boot, entry, opaque) else { return 13 }
+  guard x.get(.hart) == peer, !stopped(peer), !start(peer, boot, entry, opaque) else { return false }
   func sample(_ i: UInt64) -> CounterRendezvous? {
     let before = ticks()
     x.set(.request, i)
-    guard awaitWord(.reply, i) else { return nil }
+    awaitWord(.reply, i)
     let remote = x.get(.tick), after = ticks()
     return CounterRendezvous(before: before, peer: remote, after: after, maximumSpan: rate.frequency / 100)
   }
-  guard let first = sample(1) else { return 14 }
+  guard let first = sample(1) else { return false }
   while true {
     let t = ticks()
-    guard t >= first.after else { return 15 }
+    guard t >= first.after else { return false }
     if t - first.after >= rate.frequency / 100 { break }
   }
-  guard let next = sample(2) else { return 16 }
-  guard next.follows(first, minimumTicks: rate.frequency / 100),
+  guard let next = sample(2), next.follows(first, minimumTicks: rate.frequency / 100),
     let clock = SystemClocks(frequency: rate.frequency, counter: first.before, utc: 9_000),
     let writer = TimePageWriter(freshPage: .init(start: base + pageSize, count: pageSize)),
-    writer.publish(clock), let earliest = clock.read(counter: ticks()) else { return 17 }
+    writer.publish(clock), let earliest = clock.read(counter: ticks()) else { return false }
   x.set(.request, 3)
-  guard awaitWord(.reply, 3) else { return 18 }
+  awaitWord(.reply, 3)
   let mono = x.get(.monotonic)
   guard let latest = clock.read(counter: ticks()), earliest.monotonic <= mono, mono <= latest.monotonic,
-    x.get(.boot) == mono, x.get(.utc) == mono + 9_000 else { return 19 }
+    x.get(.boot) == mono, x.get(.utc) == mono + 9_000 else { return false }
   let ending = ticks()
   while !stopped(peer) {
     let t = ticks()
-    guard t >= ending, t - ending <= rate.frequency else { return 20 }
+    guard t >= ending, t - ending <= rate.frequency else { return false }
   }
   words.deinitialize(count: count)
-  return 1
+  return true
 }

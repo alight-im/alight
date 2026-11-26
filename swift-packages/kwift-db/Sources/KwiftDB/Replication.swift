@@ -98,19 +98,6 @@ public struct ReplicationPersistentState: Sendable, Equatable {
   public var snapshot: ReplicationSnapshot?
 }
 
-/// The durable newest position of a replication log.
-///
-/// `members` and `membershipIndex` describe the newest membership entry still
-/// retained in the log, not membership inherited from the snapshot or the
-/// configured group. Keeping that distinction lets a truncation roll an
-/// uncommitted membership change back to the correct earlier state.
-struct ReplicationLogPosition: Sendable, Equatable {
-  var index: Number
-  var term: Number
-  var membershipIndex: Number?
-  var members: [Member]?
-}
-
 /// A peer-to-peer consensus or forwarding message.
 public enum ReplicationMessage: Sendable {
   /// Requests a vote for a candidate's term and log position.
@@ -125,8 +112,6 @@ public enum ReplicationMessage: Sendable {
   case install(term: Number, leader: String, index: Number, indexTerm: Number, members: [Member], offset: Number, pairs: [KeyValue], done: Bool)
   /// Acknowledges an installed snapshot.
   case installed(term: Number)
-  /// Asks a caught-up follower to stand for election in the next term.
-  case transfer(term: Number, index: Number)
   /// Forwards an application mutation to the known leader.
   case forward(batch: Data, notes: [Value])
   /// Answers a forwarded mutation after application or refusal.
@@ -159,8 +144,6 @@ public enum ReplicationMessage: Sendable {
       ]
     case .installed(let term):
       fields = [DocumentField("type", .text("installed")), DocumentField("term", .number(term))]
-    case .transfer(let term, let index):
-      fields = [DocumentField("type", .text("transfer")), DocumentField("term", .number(term)), DocumentField("index", .number(index))]
     case .forward(let batch, let notes):
       fields = [DocumentField("type", .text("forward")), DocumentField("batch", .bytes(Array(batch))), DocumentField("notes", .list(notes))]
     case .forwarded(let index, let failure):
@@ -216,9 +199,6 @@ public enum ReplicationMessage: Sendable {
     case "installed":
       try fields(document, ["type", "term"])
       return .installed(term: try number("term", document))
-    case "transfer":
-      try fields(document, ["type", "term", "index"])
-      return .transfer(term: try number("term", document), index: try number("index", document))
     case "forward":
       try fields(document, ["type", "batch", "notes"])
       guard case .bytes(let batch)? = document["batch"], case .list(let notes)? = document["notes"] else {
@@ -314,51 +294,6 @@ public actor ReplicationLog {
     return ReplicationPersistentState(term: term, vote: vote, snapshot: snapshot)
   }
 
-  /// Reads the durable newest log position, migrating an older log once when
-  /// its position was never stored.
-  ///
-  /// Logs written before positions were durable need one compatibility scan.
-  /// The scan's result is written back before it is returned, so later
-  /// restarts, elections and truncations read only this metadata record.
-  func position() async throws -> ReplicationLogPosition {
-    if let position = try await readPosition() { return position }
-
-    let snapshotValue = try await readValue(Self.stateKey("snapshot"))
-    let snapshot = try snapshotValue.map { try Self.decodeSnapshot($0) }
-    let afterSnapshot = snapshot?.index ?? .zero
-    let (start, end) = try suffixRange(after: afterSnapshot)
-    var tip: ReplicationEntry?
-    var membershipEntry: ReplicationEntry?
-    // The compatibility scan is linear once, but it does not materialize the
-    // log a second time in memory while looking for two positions.
-    try await database.scan(from: start, to: end) { row in
-      guard let entry = try Self.decodeEntryRow(row, after: afterSnapshot) else { return true }
-      tip = entry
-      if entry.members != nil { membershipEntry = entry }
-      return true
-    }
-    let position: ReplicationLogPosition
-    if let tip {
-      position = ReplicationLogPosition(
-        index: tip.index,
-        term: tip.term,
-        membershipIndex: membershipEntry?.index,
-        members: membershipEntry?.members
-      )
-    } else if let snapshot {
-      position = ReplicationLogPosition(index: snapshot.index, term: snapshot.term, membershipIndex: nil, members: nil)
-    } else {
-      // An empty log has no compatibility scan to amortize. Its first append
-      // or snapshot writes the position in that operation's own batch.
-      return ReplicationLogPosition(index: .zero, term: .zero, membershipIndex: nil, members: nil)
-    }
-
-    var batch = WriteBatch()
-    try putPosition(position, into: &batch)
-    try await database.writeBatch(batch)
-    return position
-  }
-
   /// Persists a new term and vote in one synced batch before messages are sent.
   public func store(term: Number, vote: String?) async throws {
     var batch = WriteBatch()
@@ -369,46 +304,8 @@ public actor ReplicationLog {
 
   /// Appends a log entry under its one-based index.
   public func append(_ entry: ReplicationEntry) async throws {
-    try await append(contentsOf: [entry])
-  }
-
-  /// Appends contiguous log entries as one durable batch.
-  ///
-  /// A follower must make an append durable before acknowledging it, but the
-  /// entries in one append share that acknowledgement: writing them together
-  /// costs one synchronized commit rather than one per entry. The durable tip
-  /// travels in the same batch, so recovery never rediscovers it by scanning
-  /// the retained log.
-  public func append(contentsOf entries: [ReplicationEntry]) async throws {
-    guard !entries.isEmpty else { return }
-    // A legacy log can meet its first new-format append before recovery has
-    // migrated its metadata. `position()` performs that one scan first; using
-    // the absent record as an empty log would rewind the durable tip and drop
-    // the retained membership.
-    let currentPosition = try await position()
-    var membershipIndex = currentPosition.membershipIndex
-    var members = currentPosition.members
-    var tip = entries[0]
-    for entry in entries {
-      if entry.index > tip.index { tip = entry }
-      if let entryMembers = entry.members {
-        membershipIndex = entry.index
-        members = entryMembers
-      }
-    }
-
-    let position: ReplicationLogPosition
-    if currentPosition.index > tip.index {
-      position = currentPosition
-    } else {
-      position = ReplicationLogPosition(index: tip.index, term: tip.term, membershipIndex: membershipIndex, members: members)
-    }
-
     var batch = WriteBatch()
-    for entry in entries {
-      batch.put(Array(try ValueCodec.encode(.document(Self.entryDocument(entry)))), for: try Self.entryKey(entry.index))
-    }
-    try putPosition(position, into: &batch)
+    batch.put(Array(try ValueCodec.encode(.document(Self.entryDocument(entry)))), for: try Self.entryKey(entry.index))
     try await database.writeBatch(batch)
   }
 
@@ -420,165 +317,44 @@ public actor ReplicationLog {
 
   /// Reads the retained suffix strictly after `index`, in numeric order.
   public func entries(after index: Number = .zero) async throws -> [ReplicationEntry] {
-    let (start, end) = try suffixRange(after: index)
-    let rows = try await database.scanKeys(from: start, to: end)
-    return try rows.compactMap { try Self.decodeEntryRow($0, after: index) }.sorted { $0.index < $1.index }
-  }
-
-  /// Reads the retained entries after `index` through `last`, in numeric order.
-  func entries(after index: Number, through last: Number) async throws -> [ReplicationEntry] {
-    guard last > index else { return [] }
-    let (start, _) = try suffixRange(after: index)
-    let end = try Self.entryKey(last) + [0]
-    let rows = try await database.scanKeys(from: start, to: end)
-    return try rows.compactMap { try Self.decodeEntryRow($0, after: index) }.sorted { $0.index < $1.index }
-  }
-
-  /// Reads the longest prefix of the retained suffix strictly after `index`
-  /// whose stored keys and values fit in `maximumBytes`.
-  ///
-  /// One entry larger than the budget is still returned whole: a log entry is
-  /// atomic, so splitting it would corrupt replication. The scan stops before
-  /// the first entry that does not fit rather than reading the unbounded tail.
-  func entries(after index: Number, maximumBytes: Int) async throws -> [ReplicationEntry] {
-    guard maximumBytes > 0 else { return [] }
-    let (start, end) = try suffixRange(after: index)
-    var entries: [ReplicationEntry] = []
-    var bytes = 0
-    try await database.scan(from: start, to: end) { row in
-      guard let entry = try Self.decodeEntryRow(row, after: index) else { return true }
-      let entryBytes = row.key.count + row.value.count
-      if !entries.isEmpty, bytes + entryBytes > maximumBytes { return false }
-      entries.append(entry)
-      bytes += entryBytes
-      return true
-    }
-    return entries
+    let prefix = try KeyEncoder.encodeTuple([.text("r"), .text("log")])
+    let rows = try await database.scanKeys(from: prefix, to: DocumentCollection.upperBound(after: prefix))
+    return try rows.compactMap { row in
+      let tuple = try KeyDecoder.decodeTuple(row.key)
+      guard tuple.count == 3, case .number(let number) = tuple[2], number > index else { return nil }
+      guard case .document(let value) = try ValueCodec.decode(Data(row.value)) else {
+        throw KwiftDBError.corruptStorage("replication entry value is not a document")
+      }
+      return try Self.decodeEntry(index: number, value: .document(value))
+    }.sorted { $0.index < $1.index }
   }
 
   /// Removes the entry at `index` and every later entry after a conflict.
-  ///
-  /// Membership rollback is the one place that still inspects retained entry
-  /// history: the truncated suffix can contain the newest membership entry,
-  /// and the replacement position has to name the membership before it. The
-  /// scan is confined to entries before the conflict and happens only on this
-  /// rare conflict path.
   public func truncate(from index: Number) async throws {
     let prefix = try KeyEncoder.encodeTuple([.text("r"), .text("log")])
-    let snapshotValue = try await readValue(Self.stateKey("snapshot"))
-    let snapshot = try snapshotValue.map { try Self.decodeSnapshot($0) }
-    let firstRetained = try snapshot.map { try Self.incremented($0.index) } ?? Number(1)
-
-    var tipEntry: ReplicationEntry?
-    var membershipIndex: Number?
-    var members: [Member]?
-    if firstRetained < index {
-      try await database.scan(from: try Self.entryKey(firstRetained), to: try Self.entryKey(index)) { row in
-        guard let entry = try Self.decodeEntryRow(row, after: .zero), entry.index < index else { return true }
-        tipEntry = entry
-        if let entryMembers = entry.members {
-          membershipIndex = entry.index
-          members = entryMembers
-        }
-        return true
-      }
-    }
-
-    let position: ReplicationLogPosition
-    if let tipEntry {
-      position = ReplicationLogPosition(index: tipEntry.index, term: tipEntry.term, membershipIndex: membershipIndex, members: members)
-    } else if let snapshot {
-      position = ReplicationLogPosition(index: snapshot.index, term: snapshot.term, membershipIndex: nil, members: nil)
-    } else {
-      position = ReplicationLogPosition(index: .zero, term: .zero, membershipIndex: nil, members: nil)
-    }
-
     var batch = WriteBatch()
-    try await database.scan(from: try Self.entryKey(index), to: DocumentCollection.upperBound(after: prefix)) { row in
+    for row in try await database.scanKeys(from: prefix, to: DocumentCollection.upperBound(after: prefix)) {
       let tuple = try KeyDecoder.decodeTuple(row.key)
       if tuple.count == 3, case .number(let number) = tuple[2], number >= index { batch.delete(row.key) }
-      return true
     }
-    try putPosition(position, into: &batch)
     try await database.writeBatch(batch)
   }
 
   /// Replaces the snapshot marker and drops entries included by that snapshot.
-  ///
-  /// This is compaction: entries after the snapshot stay retained and the
-  /// durable tip does not move. A membership entry compacted into the snapshot
-  /// stops being the log's retained membership record; recovery then inherits
-  /// the snapshot's membership exactly as a whole-log scan did.
   public func store(snapshot: ReplicationSnapshot) async throws {
     let value = try Self.snapshotValue(snapshot)
     var batch = WriteBatch()
     batch.put(Array(try ValueCodec.encode(value)), for: Self.stateKey("snapshot"))
-
-    // Compaction can also be the first new-format write to a legacy log.
-    // Migrate before moving the snapshot marker so a live tail after the
-    // snapshot keeps its durable tip instead of being mistaken for absent.
-    var position = try await position()
-    if snapshot.index >= position.index {
-      position = ReplicationLogPosition(index: snapshot.index, term: snapshot.term, membershipIndex: nil, members: nil)
-    } else if let membershipIndex = position.membershipIndex, membershipIndex <= snapshot.index {
-      position.membershipIndex = nil
-      position.members = nil
-    }
-    try putPosition(position, into: &batch)
-
     let prefix = try KeyEncoder.encodeTuple([.text("r"), .text("log")])
-    // The upper bound is immediately after the snapshot's own hypothetical
-    // entry key. Retained entries after it, including the live tail that can
-    // be arbitrarily large, are outside the scan rather than read and filtered.
-    let end = try Self.entryKey(snapshot.index) + [0]
-    try await database.scan(from: prefix, to: end) { row in
+    for row in try await database.scanKeys(from: prefix, to: DocumentCollection.upperBound(after: prefix)) {
       let tuple = try KeyDecoder.decodeTuple(row.key)
       if tuple.count == 3, case .number(let number) = tuple[2], number <= snapshot.index { batch.delete(row.key) }
-      return true
-    }
-    try await database.writeBatch(batch)
-  }
-
-  /// Installs a snapshot as the complete log, discarding every retained entry.
-  ///
-  /// Followers receiving a leader snapshot must not keep a divergent suffix
-  /// past the snapshot index. Deleting the suffix and writing the new position
-  /// in the same batch makes installation atomic across a crash.
-  public func install(snapshot: ReplicationSnapshot) async throws {
-    let value = try Self.snapshotValue(snapshot)
-    var batch = WriteBatch()
-    batch.put(Array(try ValueCodec.encode(value)), for: Self.stateKey("snapshot"))
-    try putPosition(ReplicationLogPosition(index: snapshot.index, term: snapshot.term, membershipIndex: nil, members: nil), into: &batch)
-    let prefix = try KeyEncoder.encodeTuple([.text("r"), .text("log")])
-    try await database.scan(from: prefix, to: DocumentCollection.upperBound(after: prefix)) { row in
-      batch.delete(row.key)
-      return true
     }
     try await database.writeBatch(batch)
   }
 
   /// Closes the replication log database.
   public func close() async throws { try await database.close() }
-
-  /// The ordered byte range holding entry records strictly after `index`.
-  private func suffixRange(after index: Number) throws -> (start: [UInt8], end: [UInt8]) {
-    let prefix = try KeyEncoder.encodeTuple([.text("r"), .text("log")])
-    // Same-arity tuple keys are never prefixes of one another, so appending a
-    // zero byte starts immediately after the hypothetical entry at `index`
-    // while still ordering before every later entry. Compacted entries in
-    // front of it are never opened.
-    return (try Self.entryKey(index) + [0], try DocumentCollection.upperBound(after: prefix))
-  }
-
-  /// Decodes one row when it is a live log entry after `index`.
-  private static func decodeEntryRow(_ row: KeyValue, after index: Number) throws -> ReplicationEntry? {
-    let tuple = try KeyDecoder.decodeTuple(row.key)
-    guard tuple.count == 3, case .number(let number) = tuple[2], number > index else { return nil }
-    guard case .document(let value) = try ValueCodec.decode(Data(row.value)) else {
-      throw KwiftDBError.corruptStorage("replication entry value is not a document")
-    }
-    return try decodeEntry(index: number, value: .document(value))
-  }
 
   private func readValue(_ key: [UInt8]) async throws -> Value? {
     guard let data = try await database.readKey(key) else { return nil }
@@ -591,65 +367,8 @@ public actor ReplicationLog {
     return number
   }
 
-  private func readPosition() async throws -> ReplicationLogPosition? {
-    guard let value = try await readValue(Self.stateKey("position")) else { return nil }
-    return try Self.decodePosition(value)
-  }
-
-  private func putPosition(_ position: ReplicationLogPosition, into batch: inout WriteBatch) throws {
-    batch.put(Array(try ValueCodec.encode(Self.positionValue(position))), for: Self.stateKey("position"))
-  }
-
-  private static func positionValue(_ position: ReplicationLogPosition) throws -> Value {
-    var fields = [
-      DocumentField("index", .number(position.index)),
-      DocumentField("term", .number(position.term)),
-    ]
-    if let membershipIndex = position.membershipIndex, let members = position.members {
-      fields.append(DocumentField("membershipIndex", .number(membershipIndex)))
-      fields.append(DocumentField("members", .list(try ReplicationMessage.memberValues(members))))
-    }
-    return .document(try Document(fields))
-  }
-
-  private static func decodePosition(_ value: Value) throws -> ReplicationLogPosition {
-    guard case .document(let document) = value, case .number(let index)? = document["index"],
-          case .number(let term)? = document["term"] else {
-      throw KwiftDBError.corruptStorage("malformed replication position")
-    }
-
-    let membershipIndex: Number?
-    if let indexValue = document["membershipIndex"] {
-      guard case .number(let number) = indexValue else {
-        throw KwiftDBError.corruptStorage("replication position membership index is not numeric")
-      }
-      membershipIndex = number
-    } else {
-      membershipIndex = nil
-    }
-
-    let members: [Member]?
-    if let membersValue = document["members"] {
-      guard case .list(let values) = membersValue else {
-        throw KwiftDBError.corruptStorage("replication position members are not a list")
-      }
-      members = try values.map(ReplicationMessage.member)
-    } else {
-      members = nil
-    }
-    guard (membershipIndex == nil) == (members == nil) else {
-      throw KwiftDBError.corruptStorage("replication position membership is incomplete")
-    }
-    return ReplicationLogPosition(index: index, term: term, membershipIndex: membershipIndex, members: members)
-  }
-
-  private static func incremented(_ number: Number) throws -> Number {
-    guard let text = number.unsignedIntegerText else { throw KwiftDBError.corruptStorage("replication counter is not unsigned") }
-    return try Number(DatabaseUInt(text).incremented().description)
-  }
-
   private static func stateKey(_ name: String) -> [UInt8] {
-    KeyEncoder.encodeTextTuple(["r", name])
+    (try? KeyEncoder.encodeTuple([.text("r"), .text(name)])) ?? []
   }
 
   private static func entryKey(_ index: Number) throws -> [UInt8] {

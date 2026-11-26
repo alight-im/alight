@@ -8,13 +8,8 @@ final class CatalogueTests: XCTestCase {
       contentsOf: Driver.packages.appendingPathComponent("tessera/roadmap/16-libtessera.md"),
       encoding: .utf8)
     let publicNames = try Catalogue.publicNames(in: doc)
-    XCTAssertFalse(publicNames.isEmpty)
-    XCTAssertEqual(Set(publicNames).count, publicNames.count)
-    XCTAssertTrue(publicNames.contains("File.read"))
-    XCTAssertTrue(publicNames.contains("File.write"))
-    let publicCalls = try Catalogue.number(publicNames, extensions: [])
-    XCTAssertEqual(publicCalls.map(\.number), (1...UInt64(publicNames.count)).map { $0 })
-    XCTAssertEqual(Set(publicCalls.map(\.symbol)).count, publicCalls.count)
+    XCTAssertEqual(Set(publicNames).count, 135)
+    XCTAssertTrue(Set(["File.read", "File.write", "Job.setPolicy"]).isSubset(of: publicNames))
     for (a, b) in [("Port (4)", "Port (5)"), ("Port.post,", "Port-post,")] {
       XCTAssertThrowsError(try Catalogue.publicNames(in: doc.replacingOccurrences(of: a, with: b)))
     }

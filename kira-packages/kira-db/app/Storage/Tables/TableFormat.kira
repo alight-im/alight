@@ -10,23 +10,12 @@ import Foundation
 
 /// SPEC section 5.5: the footer's four words, then the magic bytes.
 namespace TableFooter {
-    /// The magic bytes that end a KIRADB01 table, which this writer emits.
+    /// The magic bytes that end every table.
     let magic: [UN8] = "KIRADB01".utf8()
-    /// The magic bytes that end a KIRADB02 table: prefix-shared keys, codec-tagged
-    /// data blocks and separator index keys.
-    let magicDense: [UN8] = "KIRADB02".utf8()
     /// Filter offset and length, index offset and length.
     let words: UNumber = 4
     /// The size of a footer in bytes.
     let bytes: UNumber = TableFooter.words * BigEndian.wordBytes + TableFooter.magic.count
-}
-
-/// The codec tags a KIRADB02 data block's stored form starts with (SPEC 5.5).
-namespace StoredBlock {
-    /// The encoded block bytes follow the tag unchanged.
-    let tagRaw: UN8 = 0
-    /// The uncompressed length and one LZ4 raw block follow the tag.
-    let tagLZ4: UN8 = 1
 }
 
 /// Where a data block sits, and the last key it holds.
@@ -39,14 +28,12 @@ struct BlockHandle {
     let length: UNumber
 }
 
-/// Where the filter and index blocks sit, and whether the table is KIRADB02.
+/// Where the filter and index blocks sit.
 struct Footer {
     /// The filter block's offset and length.
     let filter: (UNumber, UNumber)
     /// The index block's offset and length.
     let index: (UNumber, UNumber)
-    /// Whether the table's data blocks and index use the KIRADB02 encoding.
-    let dense: Bool
 }
 
 /// Writing a table's parts into a byte array.
@@ -85,7 +72,7 @@ extend Array<UN8> {
         appendWord(UN32(filterLength))
         appendWord(UN32(indexOffset))
         appendWord(UN32(indexLength))
-        appendAll(footer.dense ? TableFooter.magicDense : TableFooter.magic)
+        appendAll(TableFooter.magic)
     }
 }
 
@@ -150,36 +137,6 @@ extend ByteCursor {
         return .Ok(entries)
     }
 
-    /// Reads one KIRADB02 entry, whose key keeps the prefix it shares with the
-    /// block's previous entry and stores only its suffix (SPEC section 5.5).
-    ///
-    /// # Errors
-    ///
-    /// Returns a decode failure when the entry is malformed.
-    function readEntryDense(borrow mut self, previous: borrow [UN8]) -> Result<Entry, DecodeFailure> {
-        let shared = try readVarint()
-        if shared > previous.count { return .Error(.Corrupt(offset)) }
-        let suffix = try readLengthPrefixed()
-        var key = byteRun(previous, 0, shared)
-        key.appendAll(suffix)
-        let sequence = try readVarint()
-        let version = try readVersion()
-        return .Ok(Entry { key: key, sequence: sequence, version: version })
-    }
-
-    /// Every KIRADB02 entry up to the cursor's end, each key continuing the
-    /// previous entry's key over their shared prefix.
-    function readEntriesDense(borrow mut self) -> Result<[Entry], DecodeFailure> {
-        var entries: [Entry] = []
-        var previous: [UN8] = []
-        while !atEnd() {
-            let entry = try readEntryDense(previous)
-            previous = copy entry.key
-            entries.append(entry)
-        }
-        return .Ok(entries)
-    }
-
     /// Reads block handles up to the cursor's end.
     ///
     /// # Errors
@@ -206,98 +163,12 @@ extend ByteCursor {
         let indexLength = try readWord()
         let start = offset
         let magic = try readBytes(TableFooter.magic.count)
-        if magic != TableFooter.magic && magic != TableFooter.magicDense { return .Error(.Corrupt(start)) }
+        if magic != TableFooter.magic { return .Error(.Corrupt(start)) }
         return .Ok(
             Footer {
                 filter: (Number(filterOffset), Number(filterLength)),
-                index: (Number(indexOffset), Number(indexLength)),
-                dense: magic == TableFooter.magicDense
+                index: (Number(indexOffset), Number(indexLength))
             }
         )
     }
-}
-
-/// The encoded block bytes inside a KIRADB02 stored block: past the codec tag,
-/// the raw bytes or the uncompressed length and one LZ4 raw block (SPEC 5.5).
-///
-/// # Errors
-///
-/// Returns a decode failure when the tag is unknown or the LZ4 block is malformed.
-function decodeStoredBlock(stored: borrow [UN8]) -> Result<[UN8], DecodeFailure> {
-    var cursor = ByteCursor { bytes: copy stored }
-    let tag = try cursor.readByte()
-    if tag == StoredBlock.tagRaw { return cursor.readBytes(stored.count - cursor.offset) }
-    if tag == StoredBlock.tagLZ4 {
-        let rawLength = try cursor.readVarint()
-        let compressed = try cursor.readBytes(stored.count - cursor.offset)
-        return lz4Block(compressed, rawLength)
-    }
-    return .Error(.UnknownTag(0))
-}
-
-/// One LZ4 raw block decoded to `rawLength` bytes (SPEC section 5.5). Each
-/// sequence is a token whose high bits count literals and whose low bits, past
-/// four, count a match copied from `distance` bytes back.
-///
-/// # Errors
-///
-/// Returns a decode failure when the block is truncated, runs past its
-/// uncompressed length, or decodes to a different length.
-function lz4Block(source: borrow [UN8], rawLength: UNumber) -> Result<[UN8], DecodeFailure> {
-    var cursor = ByteCursor { bytes: copy source }
-    var out: [UN8] = []
-    while !cursor.atEnd() {
-        let token = try cursor.readByte()
-        let literals = try lz4Length(cursor, Number(token >> 4))
-        let run = try cursor.readBytes(literals)
-        if out.count + literals > rawLength { return .Error(.Corrupt(cursor.offset)) }
-        out.appendAll(run)
-        if cursor.atEnd() { break }
-        let low = try cursor.readByte()
-        let high = try cursor.readByte()
-        let distance = Number(low) + Number(high) * 256
-        let length = try lz4Length(cursor, Number(token & 0x0f)) + 4
-        if distance == 0 || distance > out.count || out.count + length > rawLength {
-            return .Error(.Corrupt(cursor.offset))
-        }
-        let start = out.count - distance
-        for index in 0..length { out.append(out[start + index]) }
-    }
-    if out.count != rawLength { return .Error(.Corrupt(source.count)) }
-    return .Ok(out)
-}
-
-/// A length's extension bytes: a base of fifteen reads bytes of 255 until one
-/// byte below 255 ends the run.
-function lz4Length(cursor: borrow mut ByteCursor, base: UNumber) -> Result<UNumber, DecodeFailure> {
-    var length = base
-    if base == 15 {
-        while true {
-            let byte = try cursor.readByte()
-            length += Number(byte)
-            if byte != 255 { break }
-        }
-    }
-    return .Ok(length)
-}
-
-/// The ordering of the KIRADB02 key built from `shared` bytes of `previous`
-/// and the `count` bytes at `start` in `bytes`, against `key` — compared where
-/// it lies, without copying.
-function compareDenseKey(
-    previous: borrow [UN8],
-    shared: UNumber,
-    bytes: borrow [UN8],
-    start: UNumber,
-    count: UNumber,
-    key: borrow [UN8]
-) -> Ordering {
-    let total = shared + count
-    for index in 0..min(total, key.count) {
-        let left = index < shared ? previous[index] : bytes[start + index - shared]
-        let right = key[index]
-        if left < right { return .Less }
-        if left > right { return .Greater }
-    }
-    return compare(total, key.count)
 }

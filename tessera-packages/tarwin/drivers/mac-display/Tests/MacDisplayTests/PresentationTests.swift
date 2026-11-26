@@ -64,14 +64,14 @@ final class PresentationTests: XCTestCase {
     XCTAssertTrue(gpu.configure(mode, compositor: 7))
 
     let (grant, _) = try XCTUnwrap(gpu.register(
-      client: 3, context: 4, compositor: 7, epoch: 1, surface: 5, width: 24, height: 24, fence: probe))
+      client: 3, compositor: 7, epoch: 1, surface: 5, width: 24, height: 24, fence: probe))
     var lane = MetalPresentationLane(grant)
     let now = mach_absolute_time()
-    let deadline = max(now + 100_000_000, timing.deadline)
+    let deadline = max(now + 1, timing.deadline)
     let command = try XCTUnwrap(lane.present(
       by: 3, epoch: 1, now: now, deadline: deadline, operation: .clear(0xff1c_cb70),
       canRead: { _ in false },
-      submit: { gpu.submit($0, client: 3, context: 4, surface: 5, now: now, deadline: deadline) }))
+      submit: { gpu.submit($0, client: 3, surface: 5, now: now, deadline: deadline) }))
     let render = try await poll("Surface render did not complete") { gpu.pollRenders().first }
     XCTAssertEqual(render.phase, .rendered)
     XCTAssertTrue(lane.complete(render.bytes))

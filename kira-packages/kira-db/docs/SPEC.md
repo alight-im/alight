@@ -233,34 +233,13 @@ index block
 footer
 ```
 
-Two table formats exist, named by the footer's magic bytes. `KIRADB01` is the
-original encoding; `KIRADB02` is the dense encoding every new table uses. A
-reader accepts either and an old database opens unchanged.
+A data block holds versions until it passes `Tuning.blockBytes`. A version is
+written as: key length, key bytes, sequence, kind (1 put, 2 delete), and for
+a put value length and value bytes, all lengths and the sequence as
+variable-length numbers.
 
-A data block holds versions until it passes `Tuning.blockBytes`. In
-`KIRADB01`, a version is written as: key length, key bytes, sequence, kind
-(1 put, 2 delete), and for a put value length and value bytes, all lengths
-and the sequence as variable-length numbers. In `KIRADB02`, a version keeps
-only the part of its key past the prefix it shares with the block's previous
-version: shared prefix length, suffix length, suffix bytes, then sequence,
-kind, and value as before; the block's first version shares a prefix of zero.
-
-A `KIRADB01` data block is stored as written. A `KIRADB02` data block is
-stored as a codec tag byte and its payload: tag 0 stores the encoded block
-unchanged; tag 1 stores the uncompressed block length as a variable-length
-number followed by the block compressed as one LZ4 raw block. A block whose
-compressed form is no smaller is stored with tag 0.
-
-The index block holds, per data block: a block key as length and bytes, the
-block's offset and its stored length. In `KIRADB01` the block key is the
-block's last key. In `KIRADB02` it is a separator: the shortest byte string at
-or after the block's last key and strictly before the next block's first key,
-found by incrementing the first byte after the shared prefix where that stays
-below the next first key, or the last key itself when no shorter string
-separates; the last block instead shortens its own last key by incrementing
-its first byte below 255 and cutting there. A separator sorts where the last
-key did for the block lookup, and may equal a searched key the block does not
-hold, which only sends the scan one block further.
+The index block holds, per data block: the block's last key as length and
+bytes, its offset and its length.
 
 The filter block is a Bloom filter over every key in the table:
 `Tuning.filterBitsPerKey` bits per key, and never fewer than 64 bits, with
@@ -272,10 +251,10 @@ bits, eight per byte, low bit first.
 
 The footer is 24 bytes: filter offset, filter length, index offset, index
 length, as four-byte high-byte-first numbers, then the magic bytes
-`K I R A D B 0 1` or `K I R A D B 0 2`.
+`K I R A D B 0 1`.
 
 Every block (data, filter, index) is followed by its 4-byte CRC-32C, high
-byte first, over the stored bytes, which its length does not include.
+byte first, which its length does not include.
 
 An open table keeps its filter and index in memory and reads data blocks on
 demand. A store keeps up to `Tuning.cachedBlocks` data blocks its point
@@ -523,7 +502,6 @@ with `Text("s")`, which no function reaches:
 | `encode(Text("s"), Text("next-mutation"))` | replica | `Number(n)`: the next mutation number, from 1 |
 | `encode(Text("s"), Text("pending"), Number(n))` | replica | `{name: Text, arguments: Value}`: mutation `n`, not yet applied |
 | `encode(Text("s"), Text("held"))` | replica | `List` of `{start: Bytes, end: Bytes}`: the ranges the replica holds |
-| `encode(Text("s"), Text("cache-reset"), Text(name))` | replica | `Text(name)`: a one-time cache-reset marker |
 
 The server's version is its store's last sequence (section 5.1).
 
@@ -583,9 +561,7 @@ A `mutate` numbered `n` for a client whose last applied number is `a`:
 - with `n == a + 1`, runs. Its held writes, when it answers `Ok`, and the
   client's applied number `n` are written as one batch. An unknown name
   fails as `NoSuchFunction`;
-- with `n > a + 1`, first sends a `transition` at the current version with
-  no changes, readiness or results, so the replica knows `a`; then refuses
-  the session: `mutation out of order`.
+- with `n > a + 1`, refuses the session: `mutation out of order`.
 
 After every batch, every subscription whose ranges hold a key the batch
 wrote runs again. Then every session whose held ranges, writes or results
@@ -613,8 +589,7 @@ that fails holds no writes. A query's result is its run over the view.
 
 - `subscribe(name, arguments)` gives the query the next query id, from 1.
 - `mutate(name, arguments)` takes the next mutation number, stores the
-  pending mutation, and runs it over the view. Pending mutation numbers are
-  always the contiguous suffix ending at the next mutation number minus one.
+  pending mutation, and runs it over the view.
 - `connect(credentials)` starts a session: it sends `hello`, then
   `subscribe` for every subscription and `mutate` for every pending
   mutation, in number order.
@@ -634,13 +609,6 @@ queries still read released rows offline and before they are ready; a later
 `hold` of the range replaces them with the server's pairs. The cache is never
 trimmed.
 
-Separate from retention, a replica may offer an explicit, named, one-time
-cache reset for disaster recovery. It preserves the sync keys except `held`,
-removes every non-sync key, forgets the held and stale sets, and records the
-reset's marker key so it never runs twice. Such a reset is never implicit:
-calling it is the embedding application's decision, and subscriptions then
-hold the server's rows again.
-
 On `welcome`, a replica that had no client id stores the one given, and it
 stores the identity. The view runs as the caller of the stored client id and
 identity: 0 and `Null` before the first `welcome`. On a
@@ -651,12 +619,6 @@ same batch also removes the keys of the stale ranges outside the held set,
 and the stale set becomes empty; under `KeepReleased` it removes nothing and
 the stale set becomes its ranges outside the held set. Then the replica runs its remaining pending
 mutations again to rebuild the view.
-
-A replica refused with `mutation out of order` after receiving that
-transition renumbers its pending mutations, in order, after the transition's
-`applied`. Those mutations never reached the server that reports `applied`
-— its record may have gone back through a restore — so the next session sends
-them in the order that server can accept.
 
 A replica's subscriptions last for one open replica; queries are subscribed
 again when it is opened again.

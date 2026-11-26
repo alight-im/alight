@@ -21,15 +21,6 @@ public enum KtenError: Error, Sendable, Equatable {
   /// The binary input contains bytes after the root value.
   case trailingBytes
 
-  /// An object contains the same member name twice.
-  case duplicateKey(String)
-
-  /// An object's member names are not in the sorted order the format writes,
-  /// or a length uses more varint bytes than its value needs: the encoding is
-  /// one no conforming encoder produces, so the input is not a canonical
-  /// document of the value it decodes to.
-  case nonCanonicalEncoding
-
   /// A value exceeds Kten's maximum nesting depth.
   case nestingLimitExceeded
 

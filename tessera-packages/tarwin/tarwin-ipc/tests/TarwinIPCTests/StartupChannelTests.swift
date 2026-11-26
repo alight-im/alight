@@ -50,8 +50,8 @@ final class StartupChannelTests: XCTestCase {
     var staging = HandleTable(storage: .init(start: cells + 6, count: 2), salt: 3)!
     var pair = ChannelPair(a: .init(heads + 3), b: .init(heads + 4), toA: queue(0), toB: queue(1))!
     defer {
-      pair.close(.a, retire: { _ in XCTFail() }, notify: { _ in })
-      pair.close(.b, retire: { _ in XCTFail() }, notify: { _ in })
+      pair.close(.a) { _ in XCTFail() }
+      pair.close(.b) { _ in XCTFail() }
       staging.drain { _ in XCTFail() }
       _ = p.withHandles(tree: tree) { $0.drain { _ in XCTFail() } }
       _ = other.withHandles(tree: tree) { $0.drain { _ in XCTFail() } }

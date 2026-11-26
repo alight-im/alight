@@ -1,7 +1,5 @@
 // Virtio 1.3 §5.3. Single port, two queues, no multiport control messages,
-// size configuration or emergency-write register. Output ownership is atomic
-// at the host port boundary: a refused transmit consumes nothing and the
-// retained head retries the bytes copied before that first attempt.
+// size configuration or emergency-write register.
 public struct VirtioConsole {
   public let function: VirtioPCIFunction
   private let backend: ConsoleBackend
@@ -25,10 +23,7 @@ public struct VirtioConsole {
     return backend.kick(queue: queue, layout: function.common.queues[queue])
   }
 
-  static func transfer(
-    queue: Int, segments: [Segment], host: any ConsoleHost,
-    outputOverride: [UInt8]? = nil, snapshot: (([UInt8]) -> Void)? = nil
-  ) -> QueueTransfer {
+  static func transfer(queue: Int, segments: [Segment], host: any ConsoleHost) -> QueueTransfer {
     guard queue == 0 || queue == 1 else { return .invalid }
     var size: UInt64 = 0
     for span in segments {
@@ -45,15 +40,7 @@ public struct VirtioConsole {
         guard scatterDeviceReply(segments, bytes, host.writeByte) else { return .invalid }
         return .complete(UInt64(bytes.count))
       }
-      let bytes: [UInt8]
-      if let outputOverride {
-        guard UInt64(outputOverride.count) == size else { return .invalid }
-        bytes = outputOverride
-      } else {
-        guard let gathered = gatherDeviceRequest(segments, host.readByte) else { return .invalid }
-        bytes = gathered
-        snapshot?(gathered)
-      }
+      guard let bytes = gatherDeviceRequest(segments, host.readByte) else { return .invalid }
       return host.transmit(bytes) ? .complete(0) : .waitForHost
     }
   }
@@ -83,10 +70,6 @@ private final class ConsoleBackend: VirtioPCIBackend {
   let host: any ConsoleHost
   weak var function: VirtioPCIFunction?
   var pumps: [QueuePump?] = [nil, nil]
-  /// The exact output bytes of a transmit head retained behind port
-  /// backpressure. The driver still owns the uncompleted buffer and may
-  /// overwrite it, so the retry must not reinterpret guest memory.
-  var retainedOutput: [Int: [UInt8]] = [:]
   var master = false
   var ram: GuestAperture { host.ram }
 
@@ -100,10 +83,6 @@ private final class ConsoleBackend: VirtioPCIBackend {
   func reset() -> Bool {
     guard host.reset() else { return false }
     pumps = [nil, nil]
-    // Reset is the cancellation point of pre-transfer backpressure: the port
-    // never accepted these bytes, so their snapshots are dropped with the
-    // queue pumps rather than replayed into a new device epoch.
-    retainedOutput.removeAll()
     return true
   }
   func setBusMaster(_ enabled: Bool) -> Bool {
@@ -122,18 +101,7 @@ private final class ConsoleBackend: VirtioPCIBackend {
     var delivered = true
     let r = pump.notify(
       layout, in: ram, eventIndex: false, memory: host,
-      attempt: { segments in
-        var produced: [UInt8]?
-        let transfer = VirtioConsole.transfer(
-          queue: queue, segments: segments, host: host,
-          outputOverride: retainedOutput[queue], snapshot: { produced = $0 })
-        if transfer == .waitForHost {
-          if retainedOutput[queue] == nil { retainedOutput[queue] = produced }
-        } else {
-          retainedOutput[queue] = nil
-        }
-        return transfer
-      },
+      attempt: { VirtioConsole.transfer(queue: queue, segments: $0, host: host) },
       interrupt: { delivered = function.queueInterrupt(queue) })
     pumps[queue] = pump
     if r == .waiting || r == .reschedule {
@@ -145,26 +113,4 @@ private final class ConsoleBackend: VirtioPCIBackend {
   func setINTx(asserted: Bool) { host.setINTx(asserted: asserted) }
   func readConfig(offset: Int, width: Int) -> UInt64? { nil }
   func writeConfig(offset: Int, width: Int, value: UInt64) -> Bool { false }
-
-  func stoppedState() -> [UInt8]? {
-    guard stoppedMasterMatches(master, function: function) else { return nil }
-    return encodeQueues(pumps, master: master)
-  }
-  func restoreStoppedState(_ bytes: [UInt8], queues: [SplitQueueLayout]) -> Bool {
-    guard let state = decodeQueues(bytes, count: pumps.count, layouts: queues),
-      stoppedMasterMatches(state.master, function: function)
-    else { return false }
-    for (queue, position) in state.queues.enumerated() {
-      guard let position else { continue }
-      guard pin(queue: queue, layout: queues[queue]) else {
-        _ = reset()
-        return false
-      }
-      pumps[queue]?.nextAvail = position.nextAvail
-      pumps[queue]?.nextUsed = position.nextUsed
-      pumps[queue]?.broken = position.broken
-    }
-    // What the guest queued before the state was taken is served now.
-    return setBusMaster(state.master)
-  }
 }

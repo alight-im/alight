@@ -65,7 +65,7 @@ private let day: UInt64 = 86_400_000_000_000
     }
     let now = try #require(clock.read(counter: 0))
     // A fast smear can skip a nanosecond at a credit boundary.
-    let key = timers.arm(deadline: wall - 1, at: now, tolerance: .strict, cookie: 42, wakeSource: true)
+    let key = timers.arm(deadline: wall - 1, at: now, tolerance: .strict, cookie: 42)
     #expect(key != nil)
     #expect(timers.nextWake(clock: clock, counter: 0, preparingSleep: true) == .atBoot(counter))
     let early = try #require(reader.read { counter - 1 }), due = try #require(reader.read { counter })

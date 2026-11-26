@@ -6,40 +6,10 @@ import Foundation
 public protocol DatabaseSession: Sendable {
   /// Reads the current value for an already encoded storage key.
   func readKey(_ key: [UInt8]) async throws -> [UInt8]?
-  /// Reads many keys in one operation, answering one value per key in `keys` order.
-  ///
-  /// Storage-backed sessions implement this as one consistent batched read so
-  /// a page of point lookups does not pay one store round trip per key.
-  func readKeys(_ keys: [[UInt8]]) async throws -> [[UInt8]?]
   /// Reads visible pairs from the half-open byte range `[start, end)`.
   func scanKeys(from start: [UInt8], to end: [UInt8]) async throws -> [KeyValue]
-  /// Reads at most `count` visible pairs from the beginning of `[start, end)`.
-  ///
-  /// Implementations with a streaming store stop their scan when the page is
-  /// full, so a bounded page does not scan the rows after it.
-  func scanPrefix(from start: [UInt8], to end: [UInt8], count: Int) async throws -> [KeyValue]
   /// Commits a batch atomically.
   func writeBatch(_ batch: WriteBatch) async throws
-}
-
-extension DatabaseSession {
-  /// Compatibility implementation for sessions written before batched point
-  /// reads were part of the session surface. Storage-backed sessions implement
-  /// the requirement directly so the batch shares one consistent store read.
-  public func readKeys(_ keys: [[UInt8]]) async throws -> [[UInt8]?] {
-    var values: [[UInt8]?] = []
-    values.reserveCapacity(keys.count)
-    for key in keys { values.append(try await readKey(key)) }
-    return values
-  }
-
-  /// Compatibility implementation for sessions written before prefix scans
-  /// were part of the session surface. New storage-backed sessions implement
-  /// the requirement directly so the scan itself is bounded.
-  public func scanPrefix(from start: [UInt8], to end: [UInt8], count: Int) async throws -> [KeyValue] {
-    guard count > 0, start.lexicographicallyPrecedes(end) else { return [] }
-    return Array(try await scanKeys(from: start, to: end).prefix(count))
-  }
 }
 
 /// A durable KwiftDB database with document and table faces.
@@ -61,86 +31,13 @@ public actor Database: DatabaseSession {
   }
 
   /// Reads the bytes stored for an encoded storage key.
-  ///
-  /// The store actor supplies only a consistent immutable snapshot; decoding
-  /// and merging happen outside it, so reads do not queue behind writes or
-  /// other readers.
-  public nonisolated func readKey(_ key: [UInt8]) async throws -> [UInt8]? {
-    let snapshot = try await store.readSnapshot()
-    return try snapshot.get(key)
-  }
-
-  /// Reads many keys in one turn of the store, answering in `keys` order.
-  ///
-  /// A service that needs a page of records by key (a query's candidates,
-  /// a change feed's records) pays one actor hop for the page instead of one
-  /// per key, and every read sees the same committed state.
-  public nonisolated func readKeys(_ keys: [[UInt8]]) async throws -> [[UInt8]?] {
-    let snapshot = try await store.readSnapshot()
-    return try snapshot.getAll(keys)
-  }
-
-  /// Visits every visible pair in `[start, end)` in key order without
-  /// materializing the range, for passes over databases whose values are
-  /// large (``Store/scanEach(from:to:_:)``).
-  public nonisolated func scanEach(from start: [UInt8], to end: [UInt8], _ visit: sending (KeyValue) throws -> Void) async throws {
-    let snapshot = try await store.readSnapshot()
-    try snapshot.scanEach(from: start, to: end, visit)
-  }
-
-  /// Visits visible pairs in `[start, end)` in key order until `visit`
-  /// answers false (``Store/scan(from:to:visitingWhile:)``).
-  public nonisolated func scan(from start: [UInt8], to end: [UInt8], visitingWhile visit: sending (KeyValue) throws -> Bool) async throws {
-    let snapshot = try await store.readSnapshot()
-    try snapshot.scan(from: start, to: end, visitingWhile: visit)
-  }
-
-  /// Rewrites the database in bulk: the pairs of `ranges` go through
-  /// `rewriter`, every other pair is kept, and the result replaces every
-  /// table at once (``Store/rewrite(_:with:reportingEvery:progress:)``).
-  public func rewrite<R: StoreRewriter>(
-    _ ranges: [KeyRange], with rewriter: R, reportingEvery interval: Duration = .seconds(3),
-    progress: @Sendable (StoreRewriteProgress) -> Void = { _ in }
-  ) async throws -> (rewriter: R, summary: StoreRewriteSummary) {
-    try await store.rewrite(ranges, with: rewriter, reportingEvery: interval, progress: progress)
-  }
-
-  /// Runs a bulk rewrite's merge and decisions without writing anything
-  /// (``Store/surveyRewrite(_:with:reportingEvery:progress:)``).
-  public func surveyRewrite<R: StoreRewriter>(
-    _ ranges: [KeyRange], with rewriter: R, reportingEvery interval: Duration = .seconds(3),
-    progress: @Sendable (StoreRewriteProgress) -> Void = { _ in }
-  ) async throws -> (rewriter: R, summary: StoreRewriteSummary) {
-    try await store.surveyRewrite(ranges, with: rewriter, reportingEvery: interval, progress: progress)
+  public func readKey(_ key: [UInt8]) async throws -> [UInt8]? {
+    try await store.get(key)
   }
 
   /// Scans the encoded-key range `[start, end)` in byte order.
-  public nonisolated func scanKeys(from start: [UInt8], to end: [UInt8]) async throws -> [KeyValue] {
-    let snapshot = try await store.readSnapshot()
-    return try snapshot.scanPairs(from: start, to: end)
-  }
-
-  /// Reads at most `count` pairs from the beginning of `[start, end)`.
-  ///
-  /// The store scan stops as soon as the page is full. This is the live-store
-  /// counterpart of ``RecordedRun/scanPrefix(from:to:count:)``: the scan does
-  /// not continue through the rows after a bounded page.
-  public nonisolated func scanPrefix(from start: [UInt8], to end: [UInt8], count: Int) async throws -> [KeyValue] {
-    guard count > 0, start.lexicographicallyPrecedes(end) else { return [] }
-    let snapshot = try await store.readSnapshot()
-    var page: [KeyValue] = []
-    try snapshot.scan(from: start, to: end) { pair in
-      page.append(pair)
-      return page.count < count
-    }
-    return page
-  }
-
-  /// Captures the committed store state for an internal consumer that scans
-  /// it in pieces outside both actors. Replication pins the result while it
-  /// streams one consistent snapshot.
-  func storageSnapshot() async throws -> StoreReadSnapshot {
-    try await store.readSnapshot()
+  public func scanKeys(from start: [UInt8], to end: [UInt8]) async throws -> [KeyValue] {
+    try await store.scan(from: start, to: end)
   }
 
   /// Commits the supplied operations as one durable sequence.
@@ -163,15 +60,15 @@ public actor Database: DatabaseSession {
   ///
   /// Collections are logical namespaces. Their keys share the document prefix
   /// and remain disjoint from catalog, index, and synchronization records.
-  public nonisolated func collection(named name: String) -> DocumentCollection {
+  public func collection(named name: String) -> DocumentCollection {
     DocumentCollection(session: self, name: name)
   }
 
   /// Creates the catalog and query API for this database.
-  public nonisolated func tables() -> TableCatalog { TableCatalog(session: self) }
+  public func tables() -> TableCatalog { TableCatalog(session: self) }
 
   /// Creates the durable stream API for this database.
-  public nonisolated func streams() -> DurableStreams { DurableStreams(session: self) }
+  public func streams() -> DurableStreams { DurableStreams(session: self) }
 
   /// Runs a database operation against a repeatable, locally buffered view.
   ///
@@ -231,21 +128,6 @@ public actor Database: DatabaseSession {
 
   /// Reads all stored data once to check it (``Store/verify()``).
   public func verify() async throws { try await store.verify() }
-
-  /// Every damaged table the store knows of (``Store/knownDamage()``).
-  public func knownDamage() async -> [StorageDamage] { await store.knownDamage() }
-
-  /// Damage and failed upkeep as they happen (``Store/storageEvents()``).
-  public func storageEvents() async -> AsyncStream<StorageEvent> { await store.storageEvents() }
-
-  /// Reads every block of the next table (``Store/scrubNext()``).
-  public func scrubNext() async throws -> ScrubStep { try await store.scrubNext() }
-
-  /// Writes a consistent copy of the database's files into `destination`
-  /// (``Store/checkpoint(into:)``).
-  public func checkpoint(into destination: URL) async throws {
-    try await store.checkpoint(into: destination)
-  }
 }
 
 /// One half-open byte range observed during a recorded database run.
@@ -322,39 +204,13 @@ public actor RecordedRun: DatabaseSession {
   public func readKey(_ key: [UInt8]) async throws -> [UInt8]? {
     try ensureActive()
     let storageKey = isolateCatalog ? CatalogKeySpace.remoteKey(key) : key
-    recordPointRead(of: key)
+    let range = KeyRange(start: key, end: key + [0])
+    ranges.append(isolateCatalog ? CatalogKeySpace.remoteRange(range) : range)
     if let operation = held.operation(for: storageKey) {
       if case .put(_, let value) = operation { return value }
       return nil
     }
-    let snapshot = try await store.readSnapshot()
-    return try snapshot.get(storageKey)
-  }
-
-  /// Reads many keys against one committed snapshot, overlaying held writes.
-  ///
-  /// Every key still records its own invalidation range, but the committed
-  /// reads share one store snapshot instead of queueing one store turn each.
-  public func readKeys(_ keys: [[UInt8]]) async throws -> [[UInt8]?] {
-    try ensureActive()
-    guard !keys.isEmpty else { return [] }
-    let snapshot = try await store.readSnapshot()
-    var values: [[UInt8]?] = []
-    values.reserveCapacity(keys.count)
-    for key in keys {
-      let storageKey = isolateCatalog ? CatalogKeySpace.remoteKey(key) : key
-      recordPointRead(of: key)
-      if let operation = held.operation(for: storageKey) {
-        if case .put(_, let value) = operation {
-          values.append(value)
-        } else {
-          values.append(nil)
-        }
-      } else {
-        values.append(try snapshot.get(storageKey))
-      }
-    }
-    return values
+    return try await store.get(storageKey)
   }
 
   /// Scans a range and overlays all held puts and deletes on the store result.
@@ -364,9 +220,8 @@ public actor RecordedRun: DatabaseSession {
     let range = KeyRange(start: start, end: end)
     ranges.append(isolateCatalog ? CatalogKeySpace.remoteRange(range) : range)
     let storageRange = isolateCatalog ? CatalogKeySpace.remoteRange(range) : range
-    let snapshot = try await store.readSnapshot()
     var values = Dictionary(
-      uniqueKeysWithValues: try snapshot.scanPairs(from: storageRange.start, to: storageRange.end).map { (Data($0.key), $0.value) }
+      uniqueKeysWithValues: try await store.scan(from: storageRange.start, to: storageRange.end).map { (Data($0.key), $0.value) }
     )
     for operation in held.operations where operation.key.lexicographicallyPrecedes(storageRange.end)
       && !operation.key.lexicographicallyPrecedes(storageRange.start) {
@@ -386,47 +241,27 @@ public actor RecordedRun: DatabaseSession {
   /// keep that prefix current. A following insertion or deletion invalidates
   /// the page, but rows after the first `count` keys are not replicated.
   ///
-  /// The storage scan is merged with the pending writes as it streams and
-  /// stops as soon as the page is full, so pending writes later in the range
-  /// never make the page read unrequested committed rows.
+  /// The storage engine currently materializes the range on the server; the
+  /// bounded dependency here prevents unrequested rows from reaching replicas.
   public func scanPrefix(from start: [UInt8], to end: [UInt8], count: Int) async throws -> [KeyValue] {
     try ensureActive()
     guard count > 0, start.lexicographicallyPrecedes(end) else { return [] }
     let range = KeyRange(start: start, end: end)
     let storageRange = isolateCatalog ? CatalogKeySpace.remoteRange(range) : range
-    let overlapping = held.operations.filter {
-      KeyOrder.precedes($0.key, storageRange.end) && !KeyOrder.precedes($0.key, storageRange.start)
-    }.sorted { KeyOrder.precedes($0.key, $1.key) }
-    let snapshot = try await store.readSnapshot()
-    var page: [KeyValue] = []
-    var pendingIndex = 0
-    try snapshot.scan(from: storageRange.start, to: storageRange.end) { pair in
-      while pendingIndex < overlapping.count,
-            KeyOrder.precedes(overlapping[pendingIndex].key, pair.key) {
-        if case .put(let key, let value) = overlapping[pendingIndex] {
-          page.append(KeyValue(key: key, value: value))
-          guard page.count < count else { return false }
-        }
-        pendingIndex += 1
+    var values = Dictionary(
+      uniqueKeysWithValues: try await store.scan(from: storageRange.start, to: storageRange.end).map { (Data($0.key), $0.value) }
+    )
+    for operation in held.operations where operation.key.lexicographicallyPrecedes(storageRange.end)
+      && !operation.key.lexicographicallyPrecedes(storageRange.start) {
+      switch operation {
+      case .put(let key, let value): values[Data(key)] = value
+      case .delete(let key): values.removeValue(forKey: Data(key))
       }
-      if pendingIndex < overlapping.count, overlapping[pendingIndex].key == pair.key {
-        if case .put(_, let value) = overlapping[pendingIndex] {
-          page.append(KeyValue(key: pair.key, value: value))
-        }
-        pendingIndex += 1
-      } else {
-        page.append(pair)
-      }
-      return page.count < count
     }
-    while page.count < count, pendingIndex < overlapping.count {
-      if case .put(let key, let value) = overlapping[pendingIndex] {
-        page.append(KeyValue(key: key, value: value))
-      }
-      pendingIndex += 1
-    }
-    var scannedEnd = storageRange.end
-    if page.count == count, let last = page.last { scannedEnd = last.key + [0] }
+    let ordered = values.map { KeyValue(key: Array($0.key), value: $0.value) }
+      .sorted { $0.key.lexicographicallyPrecedes($1.key) }
+    let page = Array(ordered.prefix(count))
+    let scannedEnd = ordered.count >= count ? page[page.count - 1].key + [0] : storageRange.end
     ranges.append(KeyRange(start: storageRange.start, end: scannedEnd))
     return page.map { KeyValue(
       key: isolateCatalog ? CatalogKeySpace.localKey($0.key) : $0.key,
@@ -516,13 +351,6 @@ public actor RecordedRun: DatabaseSession {
   fileprivate func finish() -> (ranges: [KeyRange], batch: WriteBatch) {
     finished = true
     return (ranges, held)
-  }
-
-  /// Records the invalidation range of one public key, translating it when
-  /// this run is reading the remote catalog keyspace.
-  private func recordPointRead(of key: [UInt8]) {
-    let range = KeyRange(start: key, end: key + [0])
-    ranges.append(isolateCatalog ? CatalogKeySpace.remoteRange(range) : range)
   }
 
   private func ensureActive() throws {

@@ -30,15 +30,8 @@ final class PortInterruptTests: XCTestCase {
       var enabled = 0
       var masked = 0
       XCTAssertTrue(irq.arm(epoch: 2, port: 19, key: 8, ports: &ports) { enabled += 1 })
-      var interruptRecords: [DeviceRecordingPayload] = []
-      XCTAssertTrue(
-        irq.interrupt(at: 11, ports: &ports, acknowledgeAndMask: { masked += 1 }) {
-          interruptRecords.append($0)
-        })
+      XCTAssertTrue(irq.interrupt(at: 11, ports: &ports) { masked += 1 })
       XCTAssertEqual(masked, 1)
-      XCTAssertEqual(
-        interruptRecords,
-        [.interrupt(vector: 7, object: 33, key: 8, outcome: .completed)])
       XCTAssertFalse(irq.arm(epoch: 2, port: 19, key: 9, ports: &ports) { XCTFail() })
       let packet = ports.p.take()!
       XCTAssertEqual(packet.key, 8)

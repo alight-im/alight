@@ -11,9 +11,9 @@ public enum ReceiveProgress { case waiting, finished, inactive }
 /// The resolver may only look up the payload of the retained Endpoint.
 public struct EndpointReceive: ~Copyable {
   private var grant: StreamGrant
-  private let buffers: NetScatterStore, flags: UInt32
+  private let buffers: NetScatter, flags: UInt32
   private init(
-    _ buffers: NetScatterStore, _ flags: UInt32,
+    _ buffers: NetScatter, _ flags: UInt32,
     _ grant: consuming StreamGrant
   ) {
     self.grant = consume grant
@@ -30,7 +30,7 @@ public struct EndpointReceive: ~Copyable {
   ) -> ReceiveStart {
     guard call == TarwinCall.endpointReceive, flags & ~3 == 0 else { return .unsupported }
     guard permitted, caller.exit == nil else { return .denied }
-    guard let dest = NetScatterStore(buffers, limit: maxVectors), dest.capacity > 0 else {
+    guard let dest = NetScatter(buffers, limit: maxVectors), dest.capacity > 0 else {
       return .invalid
     }
     return StreamGrant.acquire(
@@ -59,7 +59,7 @@ public struct EndpointReceive: ~Copyable {
     if permitted && state != .reset && state != .timedOut && !s.connection.inputFinished {
       if available == 0 || (flags & 2 != 0 && available < buffers.capacity) { return .waiting }
     }
-    var dest = buffers.scatter
+    var dest = buffers
     let peek = flags & 1 != 0
     let limit = dest.capacity
     grant.finish(at: now, ports: &ports, releasePins: releasePins, retire: retire) {
@@ -73,9 +73,9 @@ public struct EndpointReceive: ~Copyable {
       } else {
         let n =
           peek
-          ? s.connection.peek(upTo: limit) { (piece: PacketBytes) in dest.copy(piece) }
-          : s.connection.read(upTo: limit) { (piece: PacketBytes) in
-            dest.copy(piece)
+          ? s.connection.peek(upTo: limit) { dest.copy($0) }
+          : s.connection.read(upTo: limit) {
+            dest.copy($0)
             return true
           }
         p.result0 = UInt64(n)

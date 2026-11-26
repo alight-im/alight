@@ -1,34 +1,8 @@
-import TarwinArchAarch64
 import TarwinKernelRandom
 import TarwinObject
 import TarwinProcessKeys
 import TarwinRandomCore
 import XCTest
-
-private func signerTestPrimitive(
-  _ keys: UnsafePointer<UInt64>, _ target: UInt64, _ modifier: UInt64
-) -> UInt64 {
-  return (UInt64(UInt(bitPattern: keys)) ^ target ^ modifier) | 1
-}
-
-private func signerTestEpoch(
-  _ state: UnsafeRawPointer, _ tag: UnsafeMutablePointer<UInt64>,
-  _ low: UnsafeMutablePointer<UInt64>, _ high: UnsafeMutablePointer<UInt64>
-) -> UInt8 {
-  let wire = state.assumingMemoryBound(to: ArmProcessEpochWire.self).pointee
-  tag.pointee = wire.tag
-  low.pointee = wire.low
-  high.pointee = wire.high
-  return 1
-}
-
-private func armTestLaunch(_ thread: inout ThreadExecution) {
-  let launch = ThreadLaunch(
-    entry: 0x0000_0001_0000_1000, argument: 0,
-    stackBase: 0x0000_7000_0000_0000, stackSize: 128 * 1024,
-    threadControlBlock: 0x0000_7000_0020_0000)!
-  precondition(thread.armLaunch(launch))
-}
 
 private func withChild(
   _ ids: borrowing KoidSource, _ tree: borrowing JobTree, _ root: UInt64,
@@ -102,7 +76,6 @@ final class ProcessKeyTests: XCTestCase {
                     source: ids, ownerJob: job.koid, kind: TarwinKind.thread, maximumRights: 0)!
                   withUnsafePointer(to: header) { h in
                     var t = ThreadExecution(header: h, process: child.member, job: tree.root)!
-                    armTestLaunch(&t)
                     withUnsafeMutablePointer(to: &t) { th in
                       XCTAssertEqual(
                         child.join(th, qos: 0, realtimeEntitled: false, tree: tree), .added)
@@ -229,7 +202,6 @@ final class ProcessKeyTests: XCTestCase {
                 source: ids, ownerJob: j.koid, kind: TarwinKind.thread, maximumRights: 0)!
               withUnsafePointer(to: th) { h in
                 var t = ThreadExecution(header: h, process: child.member, job: tree.root)!
-                armTestLaunch(&t)
                 withUnsafeMutablePointer(to: &t) { thread in
                   func canInstall() -> Bool {
                     keys.withThreadKeys(
@@ -268,192 +240,4 @@ final class ProcessKeyTests: XCTestCase {
       }
     }
   }
-
-  func testUserFrameBindingPublishesOnlyTheLiveBankAddress() {
-    let ids = KoidSource()
-    let job = ObjectHeader(source: ids, ownerJob: 0, kind: TarwinKind.job, maximumRights: 0)!
-    var nodes = [JobNode()]
-    var members = [JobMember()]
-    let limits = JobLimits(
-      processes: 1, threadsPerProcess: 2, handlesPerProcess: 4, footprint: 4096, cpuShare: 1,
-      maxQos: 1, jetsamBand: 1, ioRank: 1, entitlements: 0, denials: 0, killOnClose: false)
-    nodes.withUnsafeMutableBufferPointer { jobs in
-      members.withUnsafeMutableBufferPointer { slots in
-        let tree = JobTree(jobs: jobs, members: slots, root: job, limits: limits)!
-        let root: UInt64 = 0x4000
-        withChild(ids, tree, root) { child in
-          var storage = [UInt64](repeating: 0, count: 10)
-          storage.withUnsafeMutableBufferPointer { bank in
-            [UInt8](0..<96).withUnsafeBytes { seed in
-              let sample = UnsafeRawBufferPointer(rebasing: seed[64...])
-              var rng = KernelRandom(
-                policy: .certified, bootSeed: .init(rebasing: seed[..<64]), hardware: sample,
-                source: .physicalHardware, generation: .physical)!
-              guard
-                let keys = ArmProcessKeys(
-                  child: &child, root: root, tree: tree, storage: bank, random: &rng,
-                  generation: .physical)
-              else { return XCTFail() }
-              let threadHeader = ObjectHeader(
-                source: ids, ownerJob: job.koid, kind: TarwinKind.thread, maximumRights: 0)!
-              withUnsafePointer(to: threadHeader) { header in
-                var execution = ThreadExecution(
-                  header: header, process: child.member, job: tree.root)!
-                armTestLaunch(&execution)
-                withUnsafeMutablePointer(to: &execution) { thread in
-                  XCTAssertEqual(
-                    child.join(thread, qos: 0, realtimeEntitled: false, tree: tree), .added)
-                  XCTAssertTrue(child.start(threadHeader.koid, tree: tree))
-                  let frame = UnsafeMutableRawBufferPointer.allocate(
-                    byteCount: ArmTrapLayout.allocationSize, alignment: 16)
-                  defer { frame.deallocate() }
-                  for index in frame.indices { frame[index] = 0 }
-
-                  XCTAssertFalse(
-                    keys.bindUserFrame(
-                      child: child, thread: thread.pointee, root: root + 1, tree: tree,
-                      current: { .physical }, frame: frame))
-                  XCTAssertTrue(frame.allSatisfy { $0 == 0 })
-                  let short = UnsafeMutableRawBufferPointer(
-                    start: frame.baseAddress, count: ArmTrapLayout.size - 1)
-                  XCTAssertFalse(
-                    keys.bindUserFrame(
-                      child: child, thread: thread.pointee, root: root, tree: tree,
-                      current: { .physical }, frame: short))
-                  let underaligned = UnsafeMutableRawBufferPointer(
-                    start: frame.baseAddress.map { $0 + 8 }, count: ArmTrapLayout.size)
-                  XCTAssertFalse(
-                    keys.bindUserFrame(
-                      child: child, thread: thread.pointee, root: root, tree: tree,
-                      current: { .physical }, frame: underaligned))
-                  XCTAssertTrue(frame.allSatisfy { $0 == 0 })
-
-                  XCTAssertTrue(
-                    keys.bindUserFrame(
-                      child: child, thread: thread.pointee, root: root, tree: tree,
-                      current: { .physical }, frame: frame))
-                  let frameBase = frame.baseAddress!
-                  XCTAssertEqual(
-                    frameBase.load(fromByteOffset: ArmTrapLayout.userPACKeyBank, as: UInt64.self),
-                    UInt64(UInt(bitPattern: bank.baseAddress!)))
-                  for offset in 0..<ArmTrapLayout.allocationSize
-                  where !(ArmTrapLayout.userPACKeyBank..<(ArmTrapLayout.userPACKeyBank + 8))
-                    .contains(offset) {
-                    XCTAssertEqual(frame[offset], 0)
-                  }
-
-                  for index in frame.indices { frame[index] = 0 }
-                  XCTAssertFalse(
-                    keys.bindUserFrame(
-                      child: child, thread: thread.pointee, root: root, tree: tree,
-                      current: { nil }, frame: frame))
-                  XCTAssertFalse(
-                    keys.bindUserFrame(
-                      child: child, thread: thread.pointee, root: root, tree: tree,
-                      current: { .physical }, frame: frame))
-                  XCTAssertTrue(frame.allSatisfy { $0 == 0 })
-                }
-              }
-            }
-          }
-        }
-      }
-    }
-  }
-
-  func testProcessKeySignerUsesOnlyTheOwningLiveBank() {
-    let ids = KoidSource()
-    let job = ObjectHeader(source: ids, ownerJob: 0, kind: TarwinKind.job, maximumRights: 0)!
-    var nodes = [JobNode()]
-    var members = [JobMember()]
-    let limits = JobLimits(
-      processes: 1, threadsPerProcess: 2, handlesPerProcess: 4, footprint: 4096, cpuShare: 1,
-      maxQos: 1, jetsamBand: 1, ioRank: 1, entitlements: 0, denials: 0, killOnClose: false)
-    nodes.withUnsafeMutableBufferPointer { jobs in
-      members.withUnsafeMutableBufferPointer { slots in
-        let tree = JobTree(jobs: jobs, members: slots, root: job, limits: limits)!
-        let root: UInt64 = 0x4000
-        withUnsafePointer(to: tree) { treePointer in
-          withChild(ids, tree, root) { child in
-            var storage = [UInt64](repeating: 0, count: 10)
-            storage.withUnsafeMutableBufferPointer { bank in
-              [UInt8](0..<96).withUnsafeBytes { seed in
-                let sample = UnsafeRawBufferPointer(rebasing: seed[64...])
-                var rng = KernelRandom(
-                  policy: .certified, bootSeed: .init(rebasing: seed[..<64]), hardware: sample,
-                  source: .physicalHardware, generation: .physical)!
-                guard
-                  let keys = ArmProcessKeys(
-                    child: &child, root: root, tree: tree, storage: bank, random: &rng,
-                    generation: .physical)
-                else { return XCTFail() }
-                withUnsafePointer(to: child) { childPointer in
-                  withUnsafePointer(to: keys) { keysPointer in
-                    var wire = ArmProcessEpochWire(tag: 1)
-                    withUnsafeMutablePointer(to: &wire) { wirePointer in
-                      var signerContext = ArmProcessSignerContext(
-                        keys: UnsafeRawPointer(keysPointer),
-                        child: UnsafeRawPointer(childPointer),
-                        tree: UnsafeRawPointer(treePointer), root: root,
-                        epochState: UnsafeRawPointer(wirePointer),
-                        epochReader: signerTestEpoch,
-                        signPrimitive: signerTestPrimitive)
-                      var wrongRootContext = ArmProcessSignerContext(
-                        keys: UnsafeRawPointer(keysPointer),
-                        child: UnsafeRawPointer(childPointer),
-                        tree: UnsafeRawPointer(treePointer), root: root + 1,
-                        epochState: UnsafeRawPointer(wirePointer),
-                        epochReader: signerTestEpoch,
-                        signPrimitive: signerTestPrimitive)
-                      withUnsafePointer(to: &wrongRootContext) { wrongRootPointer in
-                        var wrongRootSigner = ArmProcessKeySigner(context: wrongRootPointer)
-                        XCTAssertNil(wrongRootSigner.sign(target: 0x1_0000_1000, modifier: 0x2200))
-                      }
-                      withUnsafePointer(to: &signerContext) { contextPointer in
-                        var signer = ArmProcessKeySigner(context: contextPointer)
-                        let target: UInt64 = 0x1_0000_1000
-                        let modifier: UInt64 = 0x2200
-                        XCTAssertEqual(
-                          signer.sign(target: target, modifier: modifier),
-                          (UInt64(UInt(bitPattern: bank.baseAddress!)) ^ target ^ modifier) | 1)
-                        // Relocation signing is per record and must not grow
-                        // superlinearly with the number of records in one
-                        // image. Measure the best batch so a shared-machine
-                        // interruption is not the result; the gate is far
-                        // above the constant-time borrow plus primitive call
-                        // and far below any scan or allocation per record.
-                        var best = UInt64.max
-                        var failed = 0
-                        for _ in 0..<3 {
-                          let start = DispatchTime.now().uptimeNanoseconds
-                          for i in 0..<2048 {
-                            if signer.sign(target: target + UInt64(i * 8), modifier: modifier) == nil {
-                              failed += 1
-                            }
-                          }
-                          best = min(best, DispatchTime.now().uptimeNanoseconds - start)
-                        }
-                        XCTAssertEqual(failed, 0)
-                        XCTAssertLessThan(best, 100_000_000, "2048 process-key signatures")
-                        XCTAssertNil(signer.sign(target: 0, modifier: modifier))
-                        wirePointer.pointee.tag = 0
-                        XCTAssertNil(signer.sign(target: target, modifier: modifier))
-                        wirePointer.pointee.tag = 1
-                        // A mismatched machine epoch is restore evidence: it retires
-                        // the bank rather than letting a later matching answer reuse it.
-                        XCTAssertNil(signer.sign(target: target, modifier: modifier))
-                        keys.retire()
-                        XCTAssertNil(signer.sign(target: target, modifier: modifier))
-                      }
-                    }
-                  }
-                }
-              }
-            }
-          }
-        }
-      }
-    }
-  }
-
 }

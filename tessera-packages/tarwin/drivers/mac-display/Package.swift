@@ -9,21 +9,13 @@ let package = Package(
     .executable(name: "mac-display-demo", targets: ["MacDisplayDemo"]),
   ],
   dependencies: [
-    .package(path: "../mac-hid"),
-    .package(path: "../mac-power"),
     .package(path: "../metal-gpu"),
     .package(path: "../tvgpu"),
     .package(path: "../../tarwin-gpu"),
   ],
   targets: [
     .target(
-      name: "MacDisplay",
-      dependencies: [
-        .product(name: "HostedDeviceWire", package: "mac-hid"),
-        .product(name: "HostedMetalGPU", package: "metal-gpu"),
-        .product(name: "MacHIDCapture", package: "mac-hid"),
-        .product(name: "MacPowerHost", package: "mac-power"),
-      ]),
+      name: "MacDisplay", dependencies: [.product(name: "HostedMetalGPU", package: "metal-gpu")]),
     .executableTarget(
       name: "MacDisplayDemo",
       dependencies: [
@@ -35,9 +27,6 @@ let package = Package(
       name: "MacDisplayTests",
       dependencies: [
         "MacDisplay", .product(name: "HostedMetalGPU", package: "metal-gpu"),
-        .product(name: "HostedDeviceWire", package: "mac-hid"),
-        .product(name: "MacHIDCapture", package: "mac-hid"),
-        .product(name: "MacHIDDriver", package: "mac-hid"),
         .product(name: "TvGpuGuest", package: "tvgpu"),
         .product(name: "TarwinGPU", package: "tarwin-gpu"),
       ]),

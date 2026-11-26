@@ -70,7 +70,7 @@ final class DatagramTests: XCTestCase {
     }
   }
 
-  func testIPv6ExtensionHeadersFollowRfc8200SkipAndValidation() {
+  func testOnlyOrderedPaddingWithinDeclaredIPv6PayloadIsAccepted() {
     func check(_ at: Int, _ value: UInt8, _ expected: UdpDecode) {
       var ip = darwinUDP
       ip[at] = value
@@ -80,28 +80,10 @@ final class DatagramTests: XCTestCase {
     check(41, 255, .invalid)
     check(43, 5, .invalid)
     check(44, 1, .invalid)
-    // Option type 5 has action bits 00: a host that does not implement it
-    // skips it and still delivers the transport payload (RFC 8200 §4.2).
-    var skippable = darwinUDP
-    skippable[42] = 5
-    guard case .accepted = decodeUdp(skippable) else {
-      return XCTFail("skippable unknown option blocked delivery")
-    }
-    // Action bits 01/10/11 require discard; demux must not reinterpret the
-    // packet as ordinary transport bytes.
-    check(42, 0x40, .unsupported)
-    check(42, 0x80, .unsupported)
-    check(42, 0xc0, .unsupported)
-    check(40, 0, .invalid)
-    // A second Destination Options header is legal in any position
-    // (RFC 8200 §4.1), so the datagram behind two of them is delivered.
-    var twice = darwinUDP
-    twice[6] = 60
-    guard case .accepted = decodeUdp(twice) else {
-      return XCTFail("repeated destination options blocked delivery")
-    }
-    // A Routing header that runs past the payload is malformed.
-    check(48, 43, .invalid)
+    check(42, 5, .unsupported)
+    check(40, 0, .unsupported)
+    check(6, 60, .unsupported)
+    check(48, 43, .unsupported)
     check(48, 44, .fragment)
     check(48, 50, .unsupported)
     check(64, 0, .invalid)
@@ -111,54 +93,6 @@ final class DatagramTests: XCTestCase {
     ip = darwinUDP
     ip[62...63] = [0, 0]
     XCTAssertEqual(decodeUdp(ip), .invalid)
-  }
-
-  private func udp4WithOptions(_ options: [UInt8]) -> [UInt8] {
-    var packet: [UInt8] = [
-      0x45, 0, 0, 31, 0, 0, 0x40, 0, 64, 17, 0x4e, 0x97, 192, 0, 2, 1, 198, 51, 100, 2,
-      4, 210, 0x16, 46, 0, 11, 0x34, 0x3e, 97, 98, 99, 0, 0,
-    ]
-    precondition(options.count % 4 == 0)
-    packet[0] = 0x40 | UInt8(5 + options.count / 4)
-    let total = Int(word(packet, 2)) + options.count
-    packet[2] = UInt8(total >> 8)
-    packet[3] = UInt8(truncatingIfNeeded: total)
-    packet.insert(contentsOf: options, at: 20)
-    packet[10] = 0
-    packet[11] = 0
-    let headerLength = Int(packet[0] & 15) * 4
-    let checksum = 0xffff ^ sumBytes(packet, 0, headerLength, 0)
-    packet[10] = UInt8(checksum >> 8)
-    packet[11] = UInt8(truncatingIfNeeded: checksum)
-    return packet
-  }
-
-  func testIpv4OptionsAreFramedSkippedAndSourceRoutesBounded() {
-    // RFC 1122 §3.2.1.8: options unknown to the transport are skipped, not
-    // delivery blockers. NOP/NOP/END padding is exactly framed.
-    let optionCases: [[UInt8]] = [[1, 1, 0, 0], [30, 4, 0xaa, 0xbb]]
-    for options in optionCases {
-      switch decodeUdp(udp4WithOptions(options)) {
-      case .accepted(let datagram):
-        XCTAssertEqual(datagram.payload, 32)
-        XCTAssertEqual(datagram.length, 3)
-      default:
-        XCTFail("valid IPv4 options \(options) blocked UDP delivery")
-      }
-    }
-    // A TLV claiming bytes beyond the header is malformed.
-    XCTAssertEqual(decodeUdp(udp4WithOptions([30, 8, 0, 0])), .invalid)
-    // A completed strict source route is at its final destination and may be
-    // delivered; an incomplete one is a forwarding instruction outside this
-    // host stack's profile.
-    let complete: [UInt8] = [137, 7, 8, 10, 0, 0, 1, 0]
-    guard case .accepted = decodeUdp(udp4WithOptions(complete)) else {
-      return XCTFail("completed source route was not accepted at final destination")
-    }
-    let incomplete: [UInt8] = [137, 7, 4, 10, 0, 0, 1, 0]
-    XCTAssertEqual(decodeUdp(udp4WithOptions(incomplete)), .unsupported)
-    let unalignedPointer: [UInt8] = [137, 7, 5, 10, 0, 0, 1, 0]
-    XCTAssertEqual(decodeUdp(udp4WithOptions(unalignedPointer)), .invalid)
   }
 
   func testBackgroundYieldsOnlyWhenCongestedAndPacedTrafficWaits() {

@@ -9,7 +9,4 @@ struct RefreshedView: Sendable {
   var reran: [String]
   /// Why each query that failed over the local view failed.
   var failures: [Number: String] = [:]
-  /// The queries that need a table the replica has not synced yet; they wait
-  /// on the server's answer, which is expected, not a failure.
-  var unsynced: [Number: String] = [:]
 }

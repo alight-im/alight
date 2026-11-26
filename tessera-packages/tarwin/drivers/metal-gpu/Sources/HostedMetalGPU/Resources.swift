@@ -1,4 +1,3 @@
-#if canImport(Metal)
 import IOSurface
 import Metal
 import TarwinGPU
@@ -75,4 +74,3 @@ enum MetalBacking {
     return device.makeTexture(descriptor: descriptor, iosurface: surface, plane: 0)
   }
 }
-#endif

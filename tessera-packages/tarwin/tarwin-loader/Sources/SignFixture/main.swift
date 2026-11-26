@@ -32,7 +32,9 @@ func main() throws {
   defer { try? fm.removeItem(at: temp) }
   let id = DevelopmentIdentity(
     dir: URL(fileURLWithPath: args[1]), temp: temp,
-    openssl: try hostOpenSSLURL())
+    openssl: URL(
+      fileURLWithPath: ProcessInfo.processInfo.environment["OPENSSL"]
+        ?? "/opt/homebrew/opt/openssl@3/bin/openssl"))
   if args[0] == "init" {
     try require(
       args.count == 2 && !fm.fileExists(atPath: id.dir.path), "identity directory must be new")
@@ -73,7 +75,7 @@ func main() throws {
       let file = try input(args[3 + i])
       return signing ? try addEnvelope(file, chain, machine: machine, user: roles[i]) : file
     }
-    try verifyUserPair(images[0], images[1], machine: machine, openssl: id.openssl)
+    try verifyUserPair(images[0], images[1], machine: machine)
     for i in 0..<2 {
       let (msg, env, span) = try signingParts(images[i], machine: machine,
         train: [26, 11, 1], tir: [26, 11, 2], user: roles[i])

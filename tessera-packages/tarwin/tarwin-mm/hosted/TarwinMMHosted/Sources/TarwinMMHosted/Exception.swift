@@ -1,4 +1,3 @@
-#if os(macOS)
 import Darwin
 import TarwinArchHosted
 
@@ -13,4 +12,3 @@ extension HostedAddressSpace {
     return .resume(exception.state)
   }
 }
-#endif

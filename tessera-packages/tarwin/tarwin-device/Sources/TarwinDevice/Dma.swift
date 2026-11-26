@@ -5,16 +5,12 @@ public enum DmaAddress: Equatable {
   case selected(UInt64)
 }
 
-#if !hasFeature(Embedded)
-  /// Hosted convenience for tests; the kernel passes its domain's interval
-  /// table through the indexed form below.
-  public func chooseDmaAddress(
-    _ aperture: DeviceRange, _ bytes: UInt64, _ pageSize: UInt64, _ randomWord: UInt64,
-    _ occupied: [DeviceRange]
-  ) -> DmaAddress {
-    chooseDmaAddress(aperture, bytes, pageSize, randomWord, occupied.count) { occupied[$0] }
-  }
-#endif
+public func chooseDmaAddress(
+  _ aperture: DeviceRange, _ bytes: UInt64, _ pageSize: UInt64, _ randomWord: UInt64,
+  _ occupied: [DeviceRange]
+) -> DmaAddress {
+  chooseDmaAddress(aperture, bytes, pageSize, randomWord, occupied.count) { occupied[$0] }
+}
 
 func chooseDmaAddress(
   _ aperture: DeviceRange, _ bytes: UInt64, _ pageSize: UInt64, _ randomWord: UInt64,

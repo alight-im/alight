@@ -1,5 +1,4 @@
 import Foundation
-import TarwinTaskTransport
 @_exported import TarwinABI
 import TarwinArchHosted
 import TarwinObject
@@ -35,10 +34,9 @@ public struct TarwindContinuationID: Hashable, Sendable {
 public struct TarwinCallRegisters {
   public var number: UInt64
   public var arguments: CallRegisters
-  public let threadID: TarwinThreadID
   public private(set) var result = CallResult()
-  public init(number: UInt64, arguments: CallRegisters = CallRegisters(), threadID: TarwinThreadID = 0) {
-    self.number = number; self.arguments = arguments; self.threadID = threadID
+  public init(number: UInt64, arguments: CallRegisters = CallRegisters()) {
+    self.number = number; self.arguments = arguments
   }
   mutating func complete(_ result: CallResult) {
     self.result = result
@@ -51,8 +49,6 @@ public struct TarwinCallRegisters {
 public enum CallOutcome {
   case completed(CallResult)
   case blocked(TarwindContinuationID)
-  /// Process.exit was accepted; the trap path must not resume the caller.
-  case stopped
 }
 
 /// Registered kernel-process memory; task memory needs a separate pinned-copy backend.
@@ -90,12 +86,6 @@ public final class Tarwind: @unchecked Sendable {
     return kernel
   }
   public func shutdown() { state.shutdown() }
-  /// Inject a host memory-pressure transition. On macOS the kernel's
-  /// HostMemoryPressure observer calls this same seam; Linux hosts use it
-  /// directly because Linux has no portable pressure source (HK-002).
-  public func injectHostMemoryPressure(_ level: HostPressureLevel) {
-    state.noteHostPressure(level)
-  }
   /// Creates a handle namespace without an OS task; quota exhaustion returns a non-live identity.
   public func createKernelProcess(name: String) -> TarwindProcessID { state.createProcess(name: name) }
   public func containsProcess(_ process: TarwindProcessID) -> Bool {
@@ -110,22 +100,6 @@ public final class Tarwind: @unchecked Sendable {
       return buffer
     }
   }
-  /// Bind a spawned task host to a kernel process. This is the execution edge
-  /// used by process launch; tests may attach a task explicitly before using
-  /// thread-spawning syscalls. On success the kernel owns termination and
-  /// reaping; the caller must not reap independently. If attachment fails,
-  /// the caller retains that responsibility.
-  public func attachHostedTask(process: TarwindProcessID, task: SpawnedTask) throws {
-    try state.lock.withLock {
-      guard !state.stopped, let record = state.processes[process] else { throw TarwindError.invalidProcess }
-      guard record.hosted == nil else { throw TarwindError.unavailable }
-      let hosted = try HostedTaskInstance(task: task) { _ in }
-      let token = try state.events.registerProcessExit(task.pid)
-      record.hosted = hosted
-      state.hostedProcessWatches[token] = HostedProcessWatch(process: process, task: task)
-    }
-  }
-
   /// Bind a cooperating task host's borrowed task port to its registered process.
   public func installExceptionPort(process: TarwindProcessID, task: UInt32,
     pager: (@Sendable (TarwindProcessID, HostException) throws -> HostExceptionDisposition?)? = nil) throws {

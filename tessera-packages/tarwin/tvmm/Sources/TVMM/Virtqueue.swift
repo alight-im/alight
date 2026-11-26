@@ -1,46 +1,12 @@
 // Virtio 1.3 §2.7: little-endian split descriptor table snapshotted from a single VM.
 // The caller pins each returned span in that VM's memory objects before submitting I/O.
-public struct GuestAperture: Sendable {
+public struct GuestAperture {
   public let base: UInt64
   public let length: UInt64
-  /// A window inside the aperture that is not part of it: guest RAM that
-  /// passes over a machine's device window (x64's, below 4 GiB) is one
-  /// aperture with that window left out. A length of zero is no gap.
-  public let gapBase: UInt64
-  public let gapLength: UInt64
 
   public init(base: UInt64, length: UInt64) {
     self.base = base
     self.length = length
-    gapBase = 0
-    gapLength = 0
-  }
-
-  /// An aperture without `gap`, which lies wholly inside it with part of
-  /// the aperture on each side. Nil for any other gap.
-  public init?(base: UInt64, length: UInt64, gap: GuestAperture) {
-    guard gap.gapLength == 0, gap.length != 0, gap.base > base,
-      length <= UInt64.max - base, gap.length <= UInt64.max - gap.base,
-      gap.base + gap.length < base + length
-    else { return nil }
-    self.base = base
-    self.length = length
-    gapBase = gap.base
-    gapLength = gap.length
-  }
-
-  /// The bytes of the aperture, without its gap.
-  public var size: UInt64 { length - gapLength }
-
-  /// The aperture's parts in ascending order, each without a gap: itself,
-  /// or what lies below and above its gap.
-  public var extents: [GuestAperture] {
-    guard gapLength != 0 else { return [self] }
-    let above = gapBase + gapLength
-    return [
-      GuestAperture(base: base, length: gapBase - base),
-      GuestAperture(base: above, length: base + length - above),
-    ]
   }
 }
 public struct Segment {
@@ -67,14 +33,8 @@ func vword(_ bytes: [UInt8], _ at: Int, _ width: Int) -> UInt64 {
 func containsSpan(_ ram: GuestAperture, _ address: UInt64, _ size: UInt64) -> Bool {
   if address < ram.base { return false }
   let offset = address - ram.base
-  guard offset <= ram.length && size <= ram.length - offset
+  return offset <= ram.length && size <= ram.length - offset
     && (size == 0 || size - 1 <= 0xffff_ffff_ffff_ffff - address)
-  else { return false }
-  // No part of the span is in the gap, and it does not pass over it.
-  if ram.gapLength != 0, address < ram.gapBase + ram.gapLength {
-    return address <= ram.gapBase && size <= ram.gapBase - address
-  }
-  return true
 }
 
 public func descriptorChain(

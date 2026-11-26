@@ -1,14 +1,12 @@
-#if canImport(Metal)
 import IOSurface
 import Metal
 import TvGpuGuest
 
 public final class HostedImportedSurface: Sendable {
-  public let client, context, surface, epoch: UInt64
+  public let client, surface, epoch: UInt64
 
-  init(client: UInt64, context: UInt64, surface: UInt64, epoch: UInt64) {
+  init(client: UInt64, surface: UInt64, epoch: UInt64) {
     self.client = client
-    self.context = context
     self.surface = surface
     self.epoch = epoch
   }
@@ -96,4 +94,3 @@ struct HostImportCopy {
     }
   }
 }
-#endif

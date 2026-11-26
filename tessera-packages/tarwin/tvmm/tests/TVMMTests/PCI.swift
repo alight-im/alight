@@ -37,7 +37,7 @@ class QueueTestRAM: PinnedQueueMemory {
       pin: { _, _ in
         pins += 1
         return true
-      }, reset: { true }, validateFeatures: { _ in true })
+      }, reset: { true })
   }
   #expect(write(20, 1, 1))
   #expect(write(20, 1, 3))
@@ -127,7 +127,7 @@ class QueueTestRAM: PinnedQueueMemory {
   func put(_ offset: Int, _ width: Int, _ value: UInt64) -> Bool {
     bus.write(
       offset: offset, width: width, value: value, ram: ram,
-      pin: { _, _ in true }, reset: { true }, validateFeatures: { _ in true })
+      pin: { _, _ in true }, reset: { true })
   }
   #expect(put(20, 1, 1))
   #expect(put(20, 1, 3))

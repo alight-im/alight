@@ -1,4 +1,3 @@
-#if canImport(Metal)
 import Metal
 import MosaicMetal
 import TvGpuGuest
@@ -18,7 +17,7 @@ final class CompositionTests: XCTestCase {
     func render(_ id: UInt64, _ color: UInt32, _ x: Int32, _ y: Int32) throws -> MosaicLayer {
       let g = try XCTUnwrap(
         MosaicGrant(
-          client: id + 10, context: 44, compositor: 99, epoch: 3, surface: id,
+          client: id + 10, compositor: 99, epoch: 3, surface: id,
           width: 64, height: 48, chargedBytes: 12288))
       let d = try XCTUnwrap(MetalSurfaceDevice(grant: g, queue: q, target: try texture(64, 48)))
       var lane = MetalPresentationLane(g)
@@ -26,7 +25,7 @@ final class CompositionTests: XCTestCase {
         lane.present(
           by: g.client, epoch: 3, now: 1, deadline: 100, operation: .clear(color),
           canRead: { _ in false }
-        ) { d.submit(bytes: $0, by: g.client, executionClock: { 1 }) { _ in nil } })
+        ) { d.submit(bytes: $0, by: g.client) { _ in nil } })
       let limit = ContinuousClock.now + .seconds(5)
       var r: MosaicReceipt?
       repeat {
@@ -89,4 +88,3 @@ final class CompositionTests: XCTestCase {
     XCTAssertNil(scene.hit(x: 44, y: 30))
   }
 }
-#endif

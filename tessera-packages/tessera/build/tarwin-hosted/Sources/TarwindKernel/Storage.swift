@@ -1,6 +1,5 @@
 import Foundation
 import TarwinABI
-import TarwinArchHosted
 import TarwinIPCChannels
 import TarwinNetHosted
 import TarwinObject
@@ -38,67 +37,24 @@ final class Arena {
 final class KernelProcess {
   let networkIdentity = UUID().uuidString
   var verifiedAppID: String?
-  /// nil means unrestricted kernel authority; a launched child carries the
-  /// derived set (parent intersection executable-declared) and can never
-  /// exceed its parent.
-  var launchEntitlements: Set<String>?
   var networkEntitlements = NetEntitlements()
   var networkAppID: String { verifiedAppID ?? networkIdentity }
   var network = HostedNetwork(policy: NetPolicy(rules: [NetRule(.deny)]))
   var hasNetworkGrant = false
   var deviceGrants: Set<String> = []
   var namespaces: [UInt64: NamespaceGrant] = [:]
-  /// Per-thread TLS base register values, keyed by the logical thread id the
-  /// gate carries. The architectural register install itself is trap/host
-  /// machinery; these records are the kernel's ownership of the value exactly
-  /// like address-space decision records are its ownership of mappings.
-  var tlsBases: [UInt64: UInt64] = [:]
   var networkDecisions: [TarwindNetDecision] = []
-  /// Latest memory-pressure notice the kernel sent this process, for the
-  /// lifecycle service's handoff. nil means none has been sent.
-  var lastPressureNotice: HostPressureLevel?
-  var hosted: HostedTaskInstance?
-  var hasRealtimeSchedulingGrant = false
-  /// tessera.power.wake grant record, same pattern as the realtime scheduling
-  /// grant: installed by grant machinery, consulted by the timer Wake flag.
-  var hasPowerWakeGrant = false
   let name: String
-  /// Object identity and spec lifecycle state. ProcessExecution owns the sole
-  /// handle namespace so launch startup authority and syscall-visible handles
-  /// cannot diverge.
-  let processHeader: UnsafeMutablePointer<ObjectHeader>
-  let execution: UnsafeMutablePointer<ProcessExecution>
-  /// The process's user address-space decision records, consumed by the
-  /// memory call surface. Present for every process, hosted task or not:
-  /// the records are decision metadata, not execution machinery.
-  let userSpace: UserSpaceBox?
+  let table: UnsafeMutablePointer<HandleTable>
   var buffers: [TarwindKernelBuffer] = []
-  init?(
-    name: String, arena: Arena, salt: UInt8,
-    processHeader: UnsafeMutablePointer<ObjectHeader>, job: JobKey, tree: borrowing JobTree
-  ) {
+  init(name: String, arena: Arena, salt: UInt8) {
     self.name = name
-    self.processHeader = processHeader
-    userSpace = UserSpaceBox()
     let cells = arena.uninitialized(HandleCell.self, count: 256)
+    table = arena.store(HandleTable(storage: cells, salt: salt)!)
     self.cells = cells
-    let threadSlots = arena.initialized(ThreadSlot(), count: 256)
-    guard let lifecycle = ProcessExecution(
-      header: UnsafePointer(processHeader), job: job, tree: tree,
-      slots: threadSlots, cells: cells, salt: salt,
-      initialMap: processHeader.pointee.koid)
-    else { return nil }
-    execution = arena.store(consume lifecycle)
   }
   private let cells: UnsafeMutableBufferPointer<HandleCell>
-  deinit { cells.deinitialize() }
-  func withHandles<R>(_ tree: borrowing JobTree, _ body: (inout HandleTable) -> R) -> R? {
-    execution.pointee.withHandles(tree: tree, body)
-  }
-  func withHandlesWriter<R>(_ body: (inout HandleTable) -> R) -> R {
-    execution.pointee.withHandlesWriter(body)
-  }
-  var handleReader: HandleReadView { execution.pointee.handleReader }
+  deinit { table.pointee.drain { _ in }; cells.deinitialize() }
   func span(_ address: UInt64, count: UInt64) -> UnsafeMutableRawBufferPointer? {
     if count == 0 { return .init(start: nil, count: 0) }
     for buffer in buffers where address >= buffer.address {
@@ -111,50 +67,18 @@ final class KernelProcess {
   }
 }
 
-final class HostedThreadRegistration {
-  let header: UnsafeMutablePointer<ObjectHeader>
-  let process: TarwindProcessID
-  var terminated = false
-  var exitCode: Int64?
-  /// Current scheduling decision records, mirroring what the heart enforces:
-  /// the base class and, for realtime threads, the admitted policy. Thread.info
-  /// reports these once the objectInfo topic is wired.
-  var qos: UInt32 = 0
-  var realtimePolicy: (period: UInt64, computation: UInt64, constraint: UInt64)?
-  /// CPU nanoseconds frozen after the machine thread stops. A missing sample
-  /// means the host died before its final accounting could be captured.
-  var finalCpuTime: UInt64?
-  /// The owning process object's koid, captured at registration: the process
-  /// record can be reaped while thread handles still borrow observer
-  /// authority, and Thread.info keeps reporting the identity regardless.
-  var processKoid: UInt64 = 0
-  init(header: UnsafeMutablePointer<ObjectHeader>, process: TarwindProcessID) {
-    self.header = header
-    self.process = process
-  }
-}
-
 final class PendingCall {
   let id: TarwindContinuationID
   let process: TarwindProcessID
-  let threadID: TarwinThreadID
   let ticket: SleepTicket
   let object: UnsafePointer<ObjectHeader>?
   let mask: UInt32
   let name: UInt64
-  let completionAddress: UInt64?
-  let completionCapacity: UInt32?
-  var isPortWait: Bool { completionAddress != nil }
-  /// Thread.sleep waits ride the address queue on a private never-woken key;
-  /// their timeout is the success path, unlike every other wait.
-  var isSleep = false
   var timer: TimerKey?
-  init(id: TarwindContinuationID, process: TarwindProcessID, threadID: TarwinThreadID,
-    ticket: SleepTicket, object: UnsafePointer<ObjectHeader>?, mask: UInt32, name: UInt64,
-    completionAddress: UInt64? = nil, completionCapacity: UInt32? = nil) {
-    self.id = id; self.process = process; self.threadID = threadID; self.ticket = ticket
+  init(id: TarwindContinuationID, process: TarwindProcessID, ticket: SleepTicket,
+    object: UnsafePointer<ObjectHeader>?, mask: UInt32, name: UInt64) {
+    self.id = id; self.process = process; self.ticket = ticket
     self.object = object; self.mask = mask; self.name = name
-    self.completionAddress = completionAddress; self.completionCapacity = completionCapacity
   }
 }
 

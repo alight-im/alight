@@ -17,7 +17,7 @@ public enum SystemImagePacker {
         let members = [(initPath, initImage), (libraryPath, libTessera)]
         let pageSize = HostedBlockDevice.blockBytes
         var entries: Set<String> = []
-        var pages: UInt64 = 0
+        var blocks: UInt64 = 2
         for (path, data) in members {
             guard !data.isEmpty else { throw Failure.emptyMember(path) }
             var prefix = ""
@@ -25,11 +25,10 @@ public enum SystemImagePacker {
                 prefix += "/" + component
                 entries.insert(prefix)
             }
-            pages += (UInt64(data.count) - 1) / UInt64(pageSize) + 1
+            let pages = (UInt64(data.count) - 1) / UInt64(pageSize) + 1
+            blocks += 3 * pages
         }
-        // TRFS states how many sectors this many creations and page writes
-        // can take; the record and index layout are not restated here.
-        let blocks = TrfsLayout.sectorBound(names: UInt64(entries.count), pages: pages)
+        blocks += 2 * UInt64(entries.count)
 
         let device = try HostedBlockDevice.create(path: image.path, blocks: blocks)
         var success = false

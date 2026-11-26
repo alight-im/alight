@@ -1,5 +1,5 @@
-// LibTessera §3.2 object types 0–16 (17–18 are reserved), then Tarwin §9.2
-// kernel types 19–32.
+// LibTessera §3.2, then Tarwin §9.2. 17–18 remain unallocated.
+// fence is a Tarwin-private kind, not a DeviceKit wire type.
 public enum TarwinKind {
   public static let none: UInt32 = 0
   public static let port: UInt32 = 1

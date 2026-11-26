@@ -27,33 +27,7 @@ print_ok:
   adr x1, ok_exit
   b exit
 failed:
-  cmp w0, #1
-  b.eq failed1
-  cmp w0, #2
-  b.eq failed2
-  cmp w0, #3
-  b.eq failed3
-  cmp w0, #4
-  b.eq failed4
-  cmp w0, #5
-  b.eq failed5
   adr x1, bad
-  b print_failed
-failed1:
-  adr x1, bad1
-  b print_failed
-failed2:
-  adr x1, bad2
-  b print_failed
-failed3:
-  adr x1, bad3
-  b print_failed
-failed4:
-  adr x1, bad4
-  b print_failed
-failed5:
-  adr x1, bad5
-print_failed:
   mov x0, #4
   hlt #0xf000
   adr x1, bad_exit
@@ -123,18 +97,13 @@ irq:
   eret
 ok: .asciz "\(watchdog ? "ARM-WATCHDOG-RESET-AND-REENTRY\\n" : "ARM-DEADLINE-PPI27-SLICE-AND-TICKLESS-IDLE\\nARM-TWO-TIMERS-ONE-IRQ\\n")"
 bad: .asciz "ARM-DEADLINE-FAILED\\n"
-bad1: .asciz "ARM-DEADLINE-FAILED-1-CONFIG\\n"
-bad2: .asciz "ARM-DEADLINE-FAILED-2-ARM\\n"
-bad3: .asciz "ARM-DEADLINE-FAILED-3-FIRST\\n"
-bad4: .asciz "ARM-DEADLINE-FAILED-4-SLICE\\n"
-bad5: .asciz "ARM-DEADLINE-FAILED-5-COALESCE\\n"
 .p2align 3
 ok_exit: .quad 0x20026,0
 bad_exit: .quad 0x20026,1
 .bss
 .balign 16
 state: .space 32
-.space 65536
+.space 16384
 stack_top:
 """)
 if watchdog {

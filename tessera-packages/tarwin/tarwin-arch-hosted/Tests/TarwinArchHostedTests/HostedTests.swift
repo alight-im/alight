@@ -1,31 +1,10 @@
-#if os(macOS)
 import Darwin
 import Dispatch
 import Foundation
-@testable import TarwinArchHosted
+import TarwinArchHosted
 import XCTest
 
 final class HostedTests: XCTestCase {
-  /// A nanosecond deadline becomes the first host tick that does not start
-  /// before it: exact ticks stay exact, and any fraction rounds up, so a
-  /// timer can never fire ahead of its deadline whatever the timebase.
-  func testTimerDeadlineConversionRoundsUpAndNeverEarly() {
-    var info = mach_timebase_info_data_t()
-    mach_timebase_info(&info)
-    let numer = UInt128(info.numer)
-    let denom = UInt128(info.denom)
-    let clock = HostClock()
-    let probes: [UInt64] = [0, 1, 2, 41, 42, 43, 124, 125, 126, 127, 1_000, 30_000_000,
-      1_000_000_000, 1_000_000_001, 4_000_000_000_000, UInt64.max - 1, .max]
-    for ns in probes {
-      let product = UInt128(ns) * denom
-      var expected = product / numer
-      if expected * numer != product { expected += 1 }
-      if expected > UInt128(UInt64.max) { expected = UInt128(UInt64.max) }
-      XCTAssertEqual(clock.ticks(ns), UInt64(truncatingIfNeeded: expected), "ns \(ns)")
-    }
-  }
-
   func testClock() {
     let clock = HostClock()
     XCTAssertGreaterThan(clock.counterFrequency, 0)
@@ -66,28 +45,6 @@ final class HostedTests: XCTestCase {
     }
     try queue.cancel(token)
     XCTAssertTrue(try queue.wait(timeoutNanos: 20_000_000).isEmpty)
-  }
-
-  /// A user event is the completion edge beneath hosted kernel work: a
-  /// signal is delivered without a message, signals already pending coalesce,
-  /// delivery resets the edge, and a cancelled edge cannot be signalled again.
-  func testUserEventSignalCoalescesAndResets() throws {
-    let queue = try HostEventQueue()
-    let token = try queue.registerUserEvent()
-    let timer = try queue.registerTimer(deadlineNanos: HostClock().absoluteNanos() + 3_600_000_000_000)
-    defer { try? queue.cancel(timer) }
-    XCTAssertThrowsError(try queue.signalUserEvent(timer))
-    XCTAssertTrue(try queue.wait(timeoutNanos: 0).isEmpty)
-    try queue.signalUserEvent(token)
-    try queue.signalUserEvent(token)
-    let events = try queue.wait(timeoutNanos: 1_000_000_000)
-    XCTAssertEqual(events.filter { $0.token == token }.count, 1)
-    XCTAssertEqual(events.first?.token, token)
-    XCTAssertEqual(events.first?.kind, .user)
-    XCTAssertEqual(events.first?.data, 0)
-    XCTAssertTrue(try queue.wait(timeoutNanos: 20_000_000).isEmpty)
-    try queue.cancel(token)
-    XCTAssertThrowsError(try queue.signalUserEvent(token))
   }
 
   func testPipeReadWriteAndErrors() throws {
@@ -165,139 +122,6 @@ final class HostedTests: XCTestCase {
     XCTAssertThrowsError(try queue.registerProcessExit(-1))
   }
 
-  /// A hosted task launch is exact before user code runs: no inherited file
-  /// descriptors, an empty environment, a bootstrap send right installed as
-  /// the child's special port, and an exit edge registered before resumption.
-  func testHostProcessLaunchBootstrapAndExit() throws {
-    var descriptors: [Int32] = [0, 0]
-    XCTAssertEqual(pipe(&descriptors), 0)
-    defer { close(descriptors[0]); close(descriptors[1]) }
-    let inheritedFD = fcntl(descriptors[0], F_DUPFD, 200)
-    guard inheritedFD >= 0 else { XCTFail("could not duplicate a descriptor"); return }
-    defer { close(inheritedFD) }
-    XCTAssertEqual(fcntl(inheritedFD, F_SETFD, 0), 0)
-
-    let binary = Bundle(for: HostedTests.self).bundleURL.deletingLastPathComponent()
-      .appendingPathComponent("HostedExceptionProbe")
-    let bootstrap = try HostPort.receive()
-    let bootstrapSend = try bootstrap.makeSend()
-    let process = try HostProcess.spawn(
-      executable: binary.path,
-      arguments: ["--hosted-launch-probe", String(inheritedFD), "941"],
-      bootstrapPort: bootstrapSend)
-    let queue = try HostEventQueue()
-    let exitToken = try process.registerExit(on: queue)
-    try process.resume()
-
-    let message = try HostMachTransport.receiveSimple(
-      on: bootstrap, maximumPayloadBytes: 0, timeoutMilliseconds: 2_000)
-    XCTAssertEqual(message.id, 941)
-    XCTAssertTrue(message.payload.isEmpty)
-    let events = try queue.wait(timeoutNanos: 2_000_000_000)
-    XCTAssertEqual(events.first?.token, exitToken)
-    XCTAssertEqual(events.first?.kind, .processExit)
-    let exit = try XCTUnwrap(process.reap())
-    XCTAssertEqual(exit.exitCode, 0)
-    XCTAssertNil(exit.terminatingSignal)
-    XCTAssertEqual(try process.reap()?.exitCode, 0)
-  }
-
-  /// Reaping is also the process's final accounting edge: the owner receives
-  /// the CPU time and resident high-water mark XNU returned with that exact
-  /// wait status, and repeating the nonblocking reap returns the cached edge
-  /// rather than consulting a reusable process number.
-  func testHostProcessExitResources() throws {
-    let binary = Bundle(for: HostedTests.self).bundleURL.deletingLastPathComponent()
-      .appendingPathComponent("HostedExceptionProbe")
-    let bootstrap = try HostPort.receive()
-    let bootstrapSend = try bootstrap.makeSend()
-    let process = try HostProcess.spawn(
-      executable: binary.path, arguments: ["--usage-probe"], bootstrapPort: bootstrapSend)
-    let queue = try HostEventQueue()
-    let exitToken = try process.registerExit(on: queue)
-    try process.resume()
-    let events = try queue.wait(timeoutNanos: 2_000_000_000)
-    XCTAssertEqual(events.first?.token, exitToken)
-    let exit = try XCTUnwrap(process.reap())
-    XCTAssertEqual(exit.exitCode, 0)
-    XCTAssertGreaterThan(exit.resources.userTimeNanoseconds, 0)
-    XCTAssertGreaterThanOrEqual(exit.resources.maximumResidentSetBytes, 2 * 1024 * 1024)
-    let cached = try XCTUnwrap(process.reap())
-    XCTAssertEqual(cached.rawStatus, exit.rawStatus)
-    XCTAssertEqual(cached.resources.userTimeNanoseconds, exit.resources.userTimeNanoseconds)
-    XCTAssertEqual(cached.resources.systemTimeNanoseconds, exit.resources.systemTimeNanoseconds)
-    XCTAssertEqual(cached.resources.maximumResidentSetBytes, exit.resources.maximumResidentSetBytes)
-  }
-
-  func testHostProcessTerminationAndValidation() throws {
-    let bootstrap = try HostPort.receive()
-    let bootstrapSend = try bootstrap.makeSend()
-    let process = try HostProcess.spawn(executable: "/usr/bin/true", bootstrapPort: bootstrapSend)
-    let queue = try HostEventQueue()
-    let exitToken = try process.registerExit(on: queue)
-    try process.terminate()
-    let events = try queue.wait(timeoutNanos: 2_000_000_000)
-    XCTAssertEqual(events.first?.token, exitToken)
-    let exit = try XCTUnwrap(process.reap())
-    XCTAssertEqual(exit.terminatingSignal, SIGKILL)
-    XCTAssertNil(exit.exitCode)
-    try process.terminate()
-    XCTAssertThrowsError(try process.registerExit(on: queue))
-
-    let receive = try HostPort.receive()
-    XCTAssertThrowsError(try HostProcess.spawn(
-      executable: "/usr/bin/true", bootstrapPort: receive))
-    XCTAssertThrowsError(try HostProcess.spawn(
-      executable: "/usr/bin/true", arguments: ["BAD\u{0}ARGUMENT"], bootstrapPort: bootstrapSend))
-    XCTAssertThrowsError(try HostProcess.spawn(
-      executable: "/usr/bin/true", bootstrapPort: bootstrapSend, exceptionPort: receive))
-    XCTAssertThrowsError(try HostProcess.spawn(
-      executable: "/usr/bin/true", bootstrapPort: bootstrapSend, exceptionPort: bootstrapSend,
-      exceptionMask: 0))
-  }
-
-  /// A task host's exception handler exists before its first user instruction:
-  /// the spawn itself installs the exception port, so a fault at the child's
-  /// entry reaches the parent handler rather than escaping through the window
-  /// a post-launch installation command would have.
-  func testHostProcessSpawnInstallsExceptionPortBeforeEntry() throws {
-    final class Sink: HostExceptionSink, @unchecked Sendable {
-      let fault = DispatchSemaphore(value: 0)
-      func handle(_ exception: HostException) -> HostExceptionDisposition {
-        guard exception.kind == .badAccess, exception.faultAddress == 0x1000,
-          exception.handlingError == KERN_SUCCESS
-        else { return .terminate }
-        fault.signal()
-        var resumed = exception.state
-        resumed.pc += 4
-        return .resume(resumed)
-      }
-      func taskTerminationFinished(_ exception: HostException, status: Int32) {}
-    }
-
-    let sink = Sink()
-    let exceptions = try HostExceptionPort(sink: sink)
-    try withExtendedLifetime(exceptions) {
-      let exceptionSend = try exceptions.makeSend()
-      let bootstrap = try HostPort.receive()
-      let bootstrapSend = try bootstrap.makeSend()
-      let binary = Bundle(for: HostedTests.self).bundleURL.deletingLastPathComponent()
-        .appendingPathComponent("HostedExceptionProbe")
-      let process = try HostProcess.spawn(
-        executable: binary.path, arguments: ["--fault-only"],
-        bootstrapPort: bootstrapSend, exceptionPort: exceptionSend)
-      let queue = try HostEventQueue()
-      let exitToken = try process.registerExit(on: queue)
-      try process.resume()
-      XCTAssertEqual(sink.fault.wait(timeout: .now() + 2), .success)
-      let events = try queue.wait(timeoutNanos: 2_000_000_000)
-      XCTAssertEqual(events.first?.token, exitToken)
-      let exit = try XCTUnwrap(process.reap())
-      XCTAssertEqual(exit.exitCode, 7)
-      XCTAssertNil(exit.terminatingSignal)
-    }
-  }
-
   func testWorkerPolicy() throws {
     let cpu = HostCPU()
     XCTAssertGreaterThan(cpu.logicalCount, 0)
@@ -310,77 +134,11 @@ final class HostedTests: XCTestCase {
     }
     defer { finish.signal(); worker.waitUntilFinished() }
     XCTAssertEqual(started.wait(timeout: .now() + 2), .success)
-    XCTAssertNil(try worker.currentTimeConstraint())
     try worker.apply(.interactive)
     try worker.apply(.default)
-    try worker.apply(.realtime(periodNanos: 10_000_000, computationNanos: 1_000_000, constraintNanos: 5_000_000))
-    let realtime = try XCTUnwrap(worker.currentTimeConstraint())
-    XCTAssertGreaterThanOrEqual(realtime.constraintNanos, realtime.computationNanos)
-    XCTAssertGreaterThan(realtime.periodNanos, realtime.constraintNanos)
+    try worker.apply(.realtime(periodNanos: 10_000_000, computationNanos: 1_000_000))
     try worker.apply(.background)
-    XCTAssertNil(try worker.currentTimeConstraint())
-    XCTAssertThrowsError(try worker.apply(.realtime(periodNanos: 1, computationNanos: 2, constraintNanos: 2)))
-    XCTAssertThrowsError(try worker.apply(.realtime(periodNanos: 2, computationNanos: 1, constraintNanos: 3)))
-  }
-
-  /// XNU's repeatable interval ordering is observable without asserting a
-  /// private errno value: a member can start, update and finish the same
-  /// instance, a repeated start is rejected, and a later instance can start.
-  /// The same operations outside membership are rejected rather than treated
-  /// as workload progress.
-  func testWorkIntervalLifecycleAndMembership() throws {
-    let interval = try HostWorkInterval(name: "tarwin.test.interval")
-    let clock = HostClock()
-    var ranBody = false
-    try interval.withMembership {
-      ranBody = true
-      let start = clock.absoluteNanos()
-      let futureStart = start + 20_000_000
-      XCTAssertThrowsError(try interval.start(startNanos: futureStart, deadlineNanos: futureStart + 10_000_000))
-      try interval.start(startNanos: start, deadlineNanos: start + 10_000_000)
-      XCTAssertThrowsError(try interval.start(startNanos: start, deadlineNanos: start + 10_000_000))
-      try interval.update(deadlineNanos: start + 20_000_000)
-      try interval.finish()
-      let nextStart = clock.absoluteNanos()
-      try interval.start(startNanos: nextStart, deadlineNanos: nextStart + 10_000_000)
-      try interval.finish()
-    }
-    XCTAssertTrue(ranBody)
-    XCTAssertThrowsError(try interval.finish())
-    XCTAssertThrowsError(try interval.update(deadlineNanos: 20))
-    XCTAssertThrowsError(try interval.start(startNanos: 20, deadlineNanos: 10))
-    interval.cancel()
-    XCTAssertTrue(interval.isCancelled)
-    XCTAssertThrowsError(try interval.withMembership {})
-  }
-
-  /// A membership is the calling thread's token, not ownership of the whole
-  /// owner: two participating threads can join independently and either one
-  /// can report progress for the shared interval.
-  func testWorkIntervalMembershipAcrossThreads() throws {
-    let interval = try HostWorkInterval(name: "tarwin.test.interval.threads")
-    let clock = HostClock()
-    let start = clock.absoluteNanos()
-    try interval.withMembership {
-      try interval.start(startNanos: start, deadlineNanos: start + 30_000_000)
-    }
-    let joined = DispatchSemaphore(value: 0)
-    let release = DispatchSemaphore(value: 0)
-    let worker = try HostCPU().startWorker(name: "tarwin.test.interval-member") {
-      do {
-        try interval.withMembership {
-          joined.signal()
-          release.wait()
-          try interval.finish()
-        }
-      } catch {
-        XCTFail("worker interval membership failed: \(error)")
-        joined.signal()
-      }
-    }
-    XCTAssertEqual(joined.wait(timeout: .now() + 2), .success)
-    release.signal()
-    worker.waitUntilFinished()
+    XCTAssertThrowsError(try worker.apply(.realtime(periodNanos: 1, computationNanos: 2)))
   }
 
   func testExceptionDeliveryAndResume() throws {
@@ -396,27 +154,6 @@ final class HostedTests: XCTestCase {
     XCTAssertNotEqual(result.status, 0, result.output)
     XCTAssertTrue(result.output.contains("faultAddress=0x1000"), result.output)
     XCTAssertFalse(result.output.contains("resumed after fault"), result.output)
-  }
-
-  func testRemoteExceptionTerminationCallback() throws {
-    let result = try exceptionProbe(arguments: ["--remote-terminate"])
-    XCTAssertEqual(result.status, 0, result.output)
-    XCTAssertEqual(result.reason, .exit, result.output)
-    XCTAssertTrue(result.output.contains("remote task termination confirmed"), result.output)
-  }
-
-  func testExceptionInstallationRestoresPreviousHandler() throws {
-    let result = try exceptionProbe(arguments: ["--restore"])
-    XCTAssertEqual(result.status, 0, result.output)
-    XCTAssertEqual(result.reason, .exit, result.output)
-    XCTAssertTrue(result.output.contains("exception port restoration confirmed"), result.output)
-  }
-
-  func testExceptionReleaseDrainsAcceptedFaults() throws {
-    let result = try exceptionProbe(arguments: ["--drain-release"])
-    XCTAssertEqual(result.status, 0, result.output)
-    XCTAssertEqual(result.reason, .exit, result.output)
-    XCTAssertTrue(result.output.contains("exception release drain confirmed"), result.output)
   }
 
   private func exceptionProbe(arguments: [String]) throws -> (status: Int32, reason: Process.TerminationReason, output: String) {
@@ -462,4 +199,3 @@ final class HostedTests: XCTestCase {
     } catch {}
   }
 }
-#endif

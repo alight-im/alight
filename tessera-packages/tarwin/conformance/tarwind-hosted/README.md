@@ -18,12 +18,11 @@ Corresponding **Tarwin.md section 34.1** suites:
 | --- | --- |
 | Object creation, attenuated rights, close, namespace isolation, signals, blocking waits, timeout/cancel, channel bytes and moved handles, peer closure | Objects and IPC |
 | ABI results, unknown calls and processes, malformed arguments, invalid registered-memory ranges, monotonic Time.read | System calls |
-| Memory-object-backed Sync.wait32/wait64 comparison, validation, deadline, cancellation, cross-mapping wake and requeue through the real gate and wait queues | System calls; Scheduling |
 | Crash registry removal, cancellation of the faulting process's calls, survival of another process, no kernel panic | Objects and IPC; System calls |
 | Scheduling-class mapping tests in the composition package | Scheduling (mapping only, not fairness/admission evidence) |
 | TRFS write/shutdown/remount/read, damaged disk refusal, verified read-only system mount and measurement refusal | File systems |
 | Shared-folder A.5 ring lookup/read, read-only refusal, descriptor ownership and unshare revocation | File systems |
-| Loopback TCP connect/echo, event queue completing a blocked Object.wait, endpoint close; scoped first-match network policy rules, duplicate-grant refusal, entitlement fallback denials and the exact ordered per-process decision journal with socket-creation evidence | Networking; Objects and IPC |
+| Loopback TCP connect/echo, event queue completing a blocked Object.wait, endpoint close | Networking; Objects and IPC |
 | Registered host-provider slot open and a usable Mach send right | Devices (hosted transport only) |
 
 The injection test exercises the crash transition; the composition package also

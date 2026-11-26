@@ -36,12 +36,10 @@ public final class MacPowerDriver {
     case PowerKind.sources:
       guard p.count >= 4 else { return }
       let count = Int(Wire.read(p,0,4))
-      let record = PowerSourceSample.recordSize
-      guard count > 0, count <= 32, p.count == 4 + record * count else { return }
+      guard count > 0, count <= 32, p.count == 4 + 32 * count else { return }
       var next: InlineArray<32,PowerSourceSample> = .init(repeating: .mains)
       for i in 0..<count {
-        guard let sample = PowerSourceSample(
-          UnsafeRawBufferPointer(rebasing: p[(4+i*record)..<(4+(i+1)*record)])) else { return }
+        guard let sample = PowerSourceSample(UnsafeRawBufferPointer(rebasing: p[(4+i*32)..<(36+i*32)])) else { return }
         for j in 0..<i where next[j].id == sample.id { return }
         next[i] = sample
       }
@@ -50,10 +48,10 @@ public final class MacPowerDriver {
       guard p.count == 8, let band = Self.thermalBand(rawValue: UInt32(Wire.read(p,0,4))),
         Wire.read(p,4,4) <= 1 else { return }
       thermalBand = band; lowPower = Wire.read(p,4,4) == 1
-    case PowerKind.sleep, PowerKind.wake, PowerKind.sleepCancelled, PowerKind.willPowerOn:
-      guard p.isEmpty, let event = PowerSystemEvent(kind: frame.kind) else { return }
+    case PowerKind.sleep, PowerKind.wake:
+      guard p.isEmpty else { return }
       latestTimestamp = frame.timestampNs
-      onSystemEvent?(event, frame.timestampNs)
+      onSystemEvent?(frame.kind == PowerKind.sleep ? .sleep : .wake, frame.timestampNs)
       return
     default: return
     }
@@ -75,8 +73,7 @@ public final class MacPowerDriver {
     else { state = 0 }
     guard let sample = PowerSample(percent: selected?.percent ?? .max, state: state, external: external,
       thermal: thermalBand, lowPower: lowPower, timeToEmpty: selected?.timeToEmpty ?? 0,
-      timeToFull: selected?.timeToFull ?? 0, drawMilliwatts: selected?.drawMilliwatts ?? 0,
-      cpuThrottle: 0, gpuThrottle: 0, updated: timestamp) else { return }
+      timeToFull: selected?.timeToFull ?? 0, drawMilliwatts: 0, cpuThrottle: 0, gpuThrottle: 0, updated: timestamp) else { return }
     let callback = onPublished
     _ = writer.publish(sample) { callback?() }
   }

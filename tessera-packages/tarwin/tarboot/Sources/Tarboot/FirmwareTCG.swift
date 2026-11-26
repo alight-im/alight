@@ -9,11 +9,6 @@
     @convention(c) (UnsafeRawPointer, UInt64, UInt64, UInt64, UnsafeRawPointer) -> UInt
   private typealias Capability = @convention(c) (UnsafeRawPointer, UnsafeMutableRawPointer) -> UInt
 
-  func validFirmwareMeasurement(_ bytes: UnsafeRawBufferPointer) -> Bool {
-    guard let base = bytes.baseAddress, !bytes.isEmpty else { return false }
-    return UInt(bytes.count) <= UInt.max - UInt(bitPattern: base)
-  }
-
   // UEFI TCG2 Protocol, physical identity addressing, before ExitBootServices.
   // The boot loader owns each referenced buffer for the whole firmware call.
   struct FirmwareTCG {
@@ -54,8 +49,7 @@
     // Packed EFI_TCG2_EVENT: total size, 14-byte version-1 header, payload.
     // Flags = 0: hash the whole supplied buffer as data, and log AND extend it.
     func measure(_ bytes: UnsafeRawBufferPointer, pcr: UInt8, label: StaticString) -> Bool {
-      guard validFirmwareMeasurement(bytes), let base = bytes.baseAddress,
-        label.utf8CodeUnitCount <= 32 else {
+      guard let base = bytes.baseAddress, !bytes.isEmpty, label.utf8CodeUnitCount <= 32 else {
         return false
       }
       let z: UInt64 = 0

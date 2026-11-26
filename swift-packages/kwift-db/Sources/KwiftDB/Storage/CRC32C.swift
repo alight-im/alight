@@ -36,16 +36,6 @@ internal enum CRC32C {
     }
   }
 
-  /// The running state before any byte, for ``advance(_:with:)``.
-  static let initialState: UInt32 = 0xffff_ffff
-
-  /// Advances a running checksum state by one byte; `~state` is the checksum
-  /// of every byte fed so far. Recovery uses it to test every possible block
-  /// end in one pass.
-  static func advance(_ state: UInt32, with byte: UInt8) -> UInt32 {
-    tables[Int((state ^ UInt32(byte)) & 0xff)] ^ (state >> 8)
-  }
-
   /// Table `k` (entries `256k ..< 256(k+1)`) advances a byte by `k` more
   /// bytes of zeros; table 0 is the classic byte table.
   private static let tables: [UInt32] = {

@@ -5,34 +5,6 @@ import KCore
 // or for DICE. The caller supplies the digest of the measured bytes.
 func measuredRegister(_ pcr: UInt32) -> Bool { return pcr >= 8 && pcr <= 12 }
 
-private struct MeasurementDigest: ByteSource {
-  let a, b, c, d: UInt64
-
-  init?<S: ByteSource>(_ source: S) {
-    guard source.byteCount() == 32 else { return nil }
-    a = little(source, at: 0, bytes: 8)
-    b = little(source, at: 8, bytes: 8)
-    c = little(source, at: 16, bytes: 8)
-    d = little(source, at: 24, bytes: 8)
-  }
-
-  @_semantics("tarwin.context.any")
-  func byteCount() -> UInt64 { 32 }
-
-  @_semantics("tarwin.context.any")
-  func byteAt(_ offset: UInt64) -> UInt8 {
-    precondition(offset < 32)
-    let word: UInt64
-    switch offset / 8 {
-    case 0: word = a
-    case 1: word = b
-    case 2: word = c
-    default: word = d
-    }
-    return UInt8(truncatingIfNeeded: word >> (8 * (offset & 7)))
-  }
-}
-
 func putField<B: ByteBuffer>(_ b: inout B, p: UInt64, bytes: UInt64, value: UInt64, big: Bool) {
   var i: UInt64 = 0
   while i < bytes {
@@ -42,14 +14,12 @@ func putField<B: ByteBuffer>(_ b: inout B, p: UInt64, bytes: UInt64, value: UInt
   }
 }
 
-/// Encode TPM2_PCR_Extend with an empty password authorization session.
-/// The PCR policy must permit that session at the current locality.
-/// The 32-byte digest is read before writing the command.
+// TPM2_PCR_Extend with an empty password authorization session. Only
+// works when the PCR policy permits that session at the current locality.
 public func encodePcrExtend<H: ByteSource, B: ByteBuffer>(
   _ pcr: UInt32, digest: H, command: inout B
 ) -> UInt64 {
-  guard measuredRegister(pcr), command.byteCount() >= 65,
-    let digest = MeasurementDigest(digest) else { return 0 }
+  if !measuredRegister(pcr) || digest.byteCount() != 32 || command.byteCount() < 65 { return 0 }
   putField(&command, p: 0, bytes: 2, value: 0x8002, big: true)
   putField(&command, p: 2, bytes: 4, value: 65, big: true)
   putField(&command, p: 6, bytes: 4, value: 0x182, big: true)
@@ -85,16 +55,19 @@ public func pcrExtendSucceeded<R: ByteSource>(_ reply: R) -> Bool {
   return validResponse(reply, received: reply.byteCount())
 }
 
-/// Stage a SHA-256 TCG_PCR_EVENT2 (EV_IPL) in unused log capacity.
-/// The event bytes must remain immutable and disjoint from the writable log.
-/// The 32-byte digest is read before the record is written.
+// Crypto-agile TCG_PCR_EVENT2 (EV_IPL). Stage in unused log capacity
+// before extending; publish the new end only on validated TPM success.
+// Firmware owns the Spec ID header and the existing log. A transport loss
+// after submission has unknown outcome: do not retry or continue boot.
 public func stagePcrEvent<H: ByteSource, E: ByteSource, B: ByteBuffer>(
   _ pcr: UInt32, digest: H, event: E, log: inout B, pos: UInt64
 ) -> UInt64 {
   let length = event.byteCount()
-  guard measuredRegister(pcr), length <= 0xffff_ffff,
-    pos <= log.byteCount(), 50 + length <= log.byteCount() - pos,
-    let digest = MeasurementDigest(digest) else { return 0 }
+  if !measuredRegister(pcr) || digest.byteCount() != 32 || length > 0xffff_ffff
+    || pos > log.byteCount() || 50 + length > log.byteCount() - pos
+  {
+    return 0
+  }
   putField(&log, p: pos, bytes: 4, value: UInt64(pcr), big: false)
   putField(&log, p: pos + 4, bytes: 4, value: 13, big: false)
   putField(&log, p: pos + 8, bytes: 4, value: 1, big: false)
@@ -138,47 +111,14 @@ public struct MeasurementLog {
     self.used = used
     self.stopped = stopped
   }
-
-  /// Ends the log: a measurement was taken, or may have been, that the log
-  /// cannot record. Nothing can be recorded behind it.
-  public mutating func stop() { stopped = true }
 }
 
-/// Record one SHA-256 event of a measurement no TPM holds: on a DICE
-/// platform the secure element has already taken the measurement into its
-/// compound device identifier, and the log is what tells the kernel and a
-/// verifier which measurements those were. The log keeps the TCG format and
-/// the register numbers a TPM platform uses, so one reader serves both.
-/// A stopped log cannot be continued.
-public func recordMeasurement<H: ByteSource, E: ByteSource, B: ByteBuffer>(
-  state: inout MeasurementLog, log: inout B, pcr: UInt32, digest: H, event: E
-) -> Bool {
-  if state.stopped { return false }
-  guard let digest = MeasurementDigest(digest) else {
-    state.stopped = true
-    return false
-  }
-  let end = stagePcrEvent(pcr, digest: digest, event: event, log: &log, pos: state.used)
-  if end == 0 {
-    state.stopped = true
-    return false
-  }
-  state.used = end
-  return true
-}
-
-/// Stage and extend one SHA-256 event. The caller serializes TPM access and
-/// log publication, and keeps the event, log and command buffers disjoint.
-/// This low-level operation does not replay the log or verify the live PCR.
-/// A stopped log cannot be continued, even if the transport later recovers.
+// Caller serializes TPM access and log publication (also across CPUs).
+// A stopped log cannot be continued, even if the transport later recovers.
 public func extendAndRecord<P: TpmPort, H: ByteSource, E: ByteSource, B: ByteBuffer>(
   _ port: inout P, state: inout MeasurementLog, log: inout B, pcr: UInt32, digest: H, event: E
 ) -> Bool {
   if state.stopped { return false }
-  guard let digest = MeasurementDigest(digest) else {
-    state.stopped = true
-    return false
-  }
   let end = stagePcrEvent(pcr, digest: digest, event: event, log: &log, pos: state.used)
   let size = encodePcrExtend(pcr, digest: digest, command: &port)
   if end == 0 || size == 0 {

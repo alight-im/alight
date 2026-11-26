@@ -1,16 +1,15 @@
 // Kernel-owned R/W bit masks are prepared from the enumerated function's
-// register layout (`PciConfigClassifier`, decision DV-106). Unclassified
-// registers are read-only. Whatever the classification says, nothing from
-// the BARs to the end of the standard header (0x10 to 0x3f: BARs, bus
-// numbers, the expansion ROM, bridge control, the interrupt line) is ever
-// raw-writable: a change there is always a slot operation or enumeration's.
+// register layout. Unclassified registers (in particular all capabilities)
+// are read-only. Only device-specific R/W registers may be opted in; a
+// change to the standard header is always mediated by a slot operation.
 public func pciConfigWriteAllowed(
   _ offset: UInt32, _ width: UInt32, _ requested: UInt32, _ writable: UInt32, _ oldValue: UInt32,
   _ plainReadWrite: Bool
 ) -> Bool {
   if width != 1 && width != 2 && width != 4 { return false }
-  if offset >= 4096 || offset % width != 0 { return false }
-  if offset + width > 0x10 && offset < 0x40 { return false }
+  if offset < 0x40 || offset >= 0x100 || offset % width != 0 { return false }
+  // Conventional capabilities also live below 0x100. A raw config write
+  // is never permitted there without a kernel-classified ordinary register.
   if !plainReadWrite || writable == 0 { return false }
   var mask: UInt32 = 0xffff_ffff
   if width == 1 { mask = 0xff }

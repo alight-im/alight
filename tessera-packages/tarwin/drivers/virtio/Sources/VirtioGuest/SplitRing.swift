@@ -21,10 +21,6 @@ struct Submission: Equatable {
   var live: Bool
   var cookie: UInt64
   var writable: UInt32
-  // Monotonic driver-local publication order. Available-ring positions and
-  // descriptor indices cannot reconstruct this after out-of-order completion
-  // or slot reuse; the block and network restart paths require the exact order.
-  var sequence: UInt64
 }
 public struct UsedBuffer: Equatable {
   public let cookie: UInt64
@@ -35,16 +31,6 @@ public struct UsedBuffer: Equatable {
     self.written = written
   }
 }
-/// How the owner treats a nonzero used length on a buffer that gave the
-/// device no writable segment. The length cannot describe memory written
-/// through that grant. Some independent device models use it as a consumed
-/// byte count instead; discarding it preserves the exact ownership evidence
-/// without accepting any bytes as input.
-enum ReadOnlyCompletionLengthPolicy: Equatable {
-  case reject
-  case discard
-}
-
 public enum UsedResult: Equatable {
   case empty
   case broken
@@ -56,7 +42,6 @@ public struct SplitQueue: Equatable {
   public internal(set) var consumed: UInt16 = 0
   public internal(set) var outstanding: Int = 0
   public internal(set) var broken: Bool = false
-  var nextSequence: UInt64 = 0
   var owners: [DescriptorOwner] = []
   var requests: [Submission] = []
 
@@ -65,7 +50,7 @@ public struct SplitQueue: Equatable {
     size = count
     for _ in 0..<count {
       owners.append(DescriptorOwner(used: false, head: -1, next: -1))
-      requests.append(Submission(live: false, cookie: 0, writable: 0, sequence: 0))
+      requests.append(Submission(live: false, cookie: 0, writable: 0))
     }
     return true
   }
@@ -75,9 +60,7 @@ public struct SplitQueue: Equatable {
     _ descriptor: (Int, UInt64, UInt32, UInt16, UInt16) -> Void,
     _ putAvailable: (Int, UInt16) -> Void, _ releaseAvailable: (UInt16) -> Void
   ) -> Bool {
-    if broken || size == 0 || parts.count == 0 || parts.count > size || nextSequence == .max {
-      return false
-    }
+    if broken || size == 0 || parts.count == 0 || parts.count > size { return false }
     var writable: UInt32 = 0
     var total: UInt64 = 0
     var sawWrite = false
@@ -113,9 +96,7 @@ public struct SplitQueue: Equatable {
       owners[slot] = DescriptorOwner(used: true, head: head, next: next)
       descriptor(slot, part.iova, part.length, flags, next < 0 ? UInt16(0) : UInt16(next))
     }
-    requests[head] = Submission(
-      live: true, cookie: cookie, writable: writable, sequence: nextSequence)
-    nextSequence += 1
+    requests[head] = Submission(live: true, cookie: cookie, writable: writable)
     outstanding += 1
     putAvailable(Int(published) % size, UInt16(head))
     published = (published &+ 1)
@@ -127,14 +108,6 @@ public struct SplitQueue: Equatable {
   // Never trust the device's descriptor chain when recycling ownership.
   public mutating func consume(
     _ acquireUsed: () -> UInt16, _ usedId: (Int) -> UInt32, _ usedLength: (Int) -> UInt32
-  ) -> UsedResult {
-    consume(
-      acquireUsed, usedId, usedLength, readOnlyLengthPolicy: .reject)
-  }
-
-  mutating func consume(
-    _ acquireUsed: () -> UInt16, _ usedId: (Int) -> UInt32, _ usedLength: (Int) -> UInt32,
-    readOnlyLengthPolicy: ReadOnlyCompletionLengthPolicy
   ) -> UsedResult {
     if broken || size == 0 { return .broken }
     let delta = (acquireUsed() &- consumed)
@@ -151,17 +124,10 @@ public struct SplitQueue: Equatable {
     }
     let head = Int(id)
     let request = requests[head]
-    var written = usedLength(ringSlot)
-    if !request.live {
+    let written = usedLength(ringSlot)
+    if !request.live || written > request.writable {
       broken = true
       return .broken
-    }
-    if written > request.writable {
-      guard readOnlyLengthPolicy == .discard, request.writable == 0 else {
-        broken = true
-        return .broken
-      }
-      written = 0
     }
     var slot = head
     while slot >= 0 {
@@ -179,51 +145,8 @@ public struct SplitQueue: Equatable {
   }
 }
 
-public func isolatedSplitFeatures(_ offered: UInt64, _ supportedDeviceBits: UInt64) -> UInt64 {
+public func isolatedSplitFeatures(_ offered: UInt64, _ supportedDeviceBits: UInt32) -> UInt64 {
   let mandatory: UInt64 = 0x3_0000_0000
   if (offered & mandatory) != mandatory { return 0 }
-  // Device-type features live in bits 0...23 and 50...63 of the two
-  // 32-bit words virtio transports expose. Bits 24...49 are transport or
-  // future-extension space and must never be acknowledged through a device
-  // driver's mask, however the high half still carries device features
-  // (virtio-net USO at 56 and GUEST_HDRLEN at 59, for example).
-  let deviceSpecific: UInt64 = 0xff_ffff | (UInt64.max << 50)
-  return mandatory | (offered & supportedDeviceBits & deviceSpecific)
-}
-
-public extension SplitQueue {
-  /// Every live cookie in exact original publication order, without changing
-  /// descriptor ownership. The result is nil when the queue's private metadata
-  /// cannot prove that order. Restart reconciliation uses this snapshot before
-  /// any pin is reclaimed; destructive retirement is a separate later step.
-  func liveCookiesInPublicationOrder() -> [UInt64]? {
-    guard size != 0 else { return [] }
-    var live: [(sequence: UInt64, cookie: UInt64)] = []
-    live.reserveCapacity(outstanding)
-    for head in 0..<size where requests[head].live {
-      live.append((requests[head].sequence, requests[head].cookie))
-    }
-    guard live.count == outstanding else { return nil }
-    live.sort { $0.sequence < $1.sequence }
-    for index in live.indices.dropFirst() where live[index - 1].sequence == live[index].sequence {
-      return nil
-    }
-    return live.map { $0.cookie }
-  }
-
-  /// Abandon the descriptor memory owned by a reset device while preserving
-  /// every live cookie in exact original publication order. The result is nil
-  /// when the queue's private metadata cannot prove that order; the caller
-  /// must fail the restart rather than guessing a request order. No pin is
-  /// forgotten or reused here: cookies name the owner-retained requests that
-  /// the subsystem must either republish (block) or reconcile as in-flight
-  /// loss before replacement (network).
-  mutating func retireForRestart() -> [UInt64]? {
-    guard let cookies = liveCookiesInPublicationOrder() else {
-      self = SplitQueue()
-      return nil
-    }
-    self = SplitQueue()
-    return cookies
-  }
+  return mandatory | (offered & UInt64(supportedDeviceBits) & 0xffffff)
 }

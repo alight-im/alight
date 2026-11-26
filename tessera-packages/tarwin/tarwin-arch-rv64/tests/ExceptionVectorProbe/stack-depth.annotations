@@ -1,7 +1,0 @@
-# Composition facts of the exception-vector probe for tests/check-stack-depth.sh.
-# The probe's boot code loads sp with its own stack top before any store.
-frame _start 0
-# The probe starts no secondary hart and no thread; a kernel composition
-# names its bootstrap and thread entry points here.
-calls tarwin_rv64_secondary_entry tarwin_kernel_bootstrap
-calls tarwin_rv64_thread_entry tarwin_kernel_bootstrap

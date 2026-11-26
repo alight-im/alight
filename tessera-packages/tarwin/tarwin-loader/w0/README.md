@@ -63,20 +63,15 @@ machine-specific receipt under the protected system pin and trusted clock.
 The accepted TIRA has four disjoint, uncompressed, hash-verified members:
 `boot.json`, `kernel`, `tessera.init` and `LibTessera`. Each native image has
 its own verified TSG1. The userspace subset has one file-backed RX load per
-image, no grants, TLS, runtime lookups, dispatch slots or initializer tables;
-init has one eager function import inside RELRO, and the framework has no
-entry or imports. A `.tirinit` table is outside the restricted intake rather
-than work the handoff may skip.
+image, no grants, TLS, runtime lookups or dispatch slots; init has one eager
+function import inside RELRO, and the framework has no entry or imports.
 The result borrows the same immutable member bytes, gives the exact RX
 intervals **as RVAs**, and resolves an import slot to a tagged export RVA.
 `archiveSHA256` covers the complete TIRA (excluding its detached signature);
 `configurationSHA256` covers exactly the authorized `boot.json` member, not
-reserialized JSON. `verifyFirmwareMeasurements` walks the protected log once,
-requires the ordered PCR 8 archive and PCR 9 configuration extend events to
-carry exactly those digests, applies the developer-mode statement rule and
-compares complete PCR 8/9 replays with live reads before returning the
-pre-init PCR 10 replay. `initSHA256` covers the entire signed init ELF, not
-its archive directory entry, BLAKE3 build ID or rounded code range.
+reserialized JSON. Compare them against the ordered firmware event records.
+`initSHA256` covers the entire signed init ELF, not its archive directory
+entry, BLAKE3 build ID or rounded code range.
 
 The separate debug `authorizeQEMUSystemRoot` profile requires those four
 members **and exactly one** uncompressed `system.trfs.root`. Ordinary W0/W1
@@ -103,67 +98,15 @@ framework positions for every init bias. A result gives the exact library
 RX bounds, slot VA, target VA, per-ISA slot format, and pages
 to seal. None is evidence that a mapping exists or a pointer is signed.
 
-Before entry, the kernel must still establish private mapping provenance and
-page-table protection, authenticate executable pages as required by the
-machine, enable CFI, seal RELRO, extend PCR 10 with `initSHA256` and publish
-the protected event log. Verification does none of those things itself.
-`set.measureInitForEntry(evidence:port:state:log:)` is the exact W1 PCR 10
-composition: it binds evidence returned by `verifyFirmwareMeasurements` to
-the published log prefix, derives the transaction from the authenticated
-`initSHA256`, measures the pinned init member through TarwinBoot's TPM event
-sequence, and appends one `tessera.init` event. A mismatch is refused before
-any TPM command or log mutation; a transaction failure stops the measurement
-log and is never retried for entry. Success returns an opaque
-`W1InitMeasurementProof` bound to the exact archive; copying the digest does
-not make one.
-`set.installUserImages(plan:processMemory:libraryMemory:signer:)` stages the
-two verified ELF members into exact, disjoint private reservations indexed by
-image RVA. It validates the plan, reservation sizes, overlap, RELRO slot and
-tagged target before the first write; a refusal leaves both reservations
-unchanged. It writes the eager import exactly once: raw on x64 and RV64, or
-signed through the caller's process-IA `StoragePointerSigner` with the plan's
-storage modifier on AArch64. The import is still private and RELRO remains
-unsealed. On x64 and RV64, `prepareCFIImportPage` remains the narrower helper
-for reconstructing one slot page when the platform composes pages itself. The
-checked thunk uses the full tag plus IBT or labelled LPAD; neither helper
-enables either. Seal RELRO read-only/non-executable with no writable aliases
-before entry.
-
-`captureUserExecutableSegments(processNodes:libraryNodes:)` captures the two
-verified RX segments for demand page-in. The caller supplies pinned, disjoint
-BLAKE3 witness-cache storage for each immutable ELF; construction recomputes
-each complete authenticated tree before a descriptor exists. A fault uses the
-descriptor's image RVA to select its file page and proof, verifies the exact
-private frame against the signed build identifier and only then zeroes bytes
-outside the segment. The capture neither installs a PTE nor grants entry.
-
-`segments.serveUserCodeFault(address:plan:processNodes:libraryNodes:witnesses:frame:)`
-answers one raw faulting user virtual address of the placed pair. The plan's
-reservations, never caller input, translate the address to an image-relative
-page; the same pinned witness caches must be supplied unchanged. A fault in
-neither reservation, a frame that is not exactly one machine page, witness
-scratch aliasing the frame, or a page outside the file-backed RX segment is
-refused with the frame byte-for-byte untouched, so a half-verified page can
-never be published. A frame that does not verify against the authenticated
-build identifier is `.verificationFailed`: discard it and terminate the
-process with CodeSignatureInvalid, never retrying through an unsigned
-mapping. On success the frame alone carries the verified page, file bytes up
-to the end of the segment and zeros beyond it, and the outcome names the
-exact page-aligned fault address and image; publishing it, installing the
-PTE and the entry handoff remain the caller's.
-
-`set.admitInitialUserEntry(plan:measurement:processProtections:bootstrapChannel:)`
-is the loader gate after staging, measurement, page protection and RELRO
-sealing. It requires the measurement proof returned for the same archive,
-revalidates the fixed-tag startup landing pad in the immutable signed init
-ELF, requires both restricted images to be initializer-free, checks exact
-one-byte-per-page protection evidence independent of the images, requires
-the entry page present/read/executable and nonwritable, requires every
-writable-import page sealed present/read-only/nonexecutable, and derives the
-exact LibTessera system-call interval at its placed base. Admission returns
-only the initial PC, bootstrap-channel argument, fixed type tag and
-system-call interval for the thread machine. It neither installs a PTE nor
-enters user mode.
+Before entry, the kernel must still verify and install pages from those
+bytes, establish private mapping provenance, authenticate the function
+pointer for the process and seal RELRO, extend PCR 10 with `initSHA256` and
+publish the protected event log. Verification does none of those things.
+On x64 and RV64, `prepareCFIImportPage` reconstructs the private slot page from
+the verified file and writes the raw export address. The checked thunk uses
+the full tag plus IBT or labelled LPAD; this helper does not enable either.
+Seal RELRO read-only/non-executable with no writable aliases before entry.
+Only the AArch64 slot is signed with the process IA key and storage modifier.
 
 `InteropW1` is **host test data, not a boot set for execution**. Its two
 fresh public pins, UUID, ABI hash, entry tag, export and stub bodies are

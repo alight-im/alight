@@ -35,30 +35,18 @@ public struct AdrenoProfile: @unchecked Sendable {
   public let gpuAddresses: DeviceRange
   public let page: UInt64
   public let ringBytes: UInt32
-  /// On-chip tile memory extent in the GPU's own address space, as the KMetal
-  /// kernel contract's device facts require. Every admitted Adreno has GMEM;
-  /// placements the provider chooses must never overlap it.
-  public let gmemBase: UInt64
-  public let gmemBytes: UInt64
   public let counterHz: UInt64?
-  /// Meaningful low bits of the always-on counter, when the profile knows
-  /// them. Reported through the facts so a client never treats wrapped or
-  /// fixed upper bits as elapsed time.
-  public let counterBits: Int?
 
   init(
     chipID: UInt64, domain: UInt64, gpuAddresses: DeviceRange, page: UInt64, ringBytes: UInt32,
-    gmemBase: UInt64, gmemBytes: UInt64, counterHz: UInt64?, counterBits: Int?
+    counterHz: UInt64?
   ) {
     self.chipID = chipID
     self.domain = domain
     self.gpuAddresses = gpuAddresses
     self.page = page
     self.ringBytes = ringBytes
-    self.gmemBase = gmemBase
-    self.gmemBytes = gmemBytes
     self.counterHz = counterHz
-    self.counterBits = counterBits
   }
 }
 

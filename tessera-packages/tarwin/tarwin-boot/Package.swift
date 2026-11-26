@@ -3,13 +3,11 @@ import PackageDescription
 
 let package = Package(
   name: "TarwinBoot",
-  platforms: [.macOS(.v26)],
+  platforms: [.macOS(.v13)],
   products: [.library(name: "TarwinBoot", targets: ["TarwinBoot"])],
   dependencies: [.package(path: "../kcore")],
   targets: [
-    .target(
-      name: "TarwinBoot", dependencies: [.product(name: "KCore", package: "kcore")],
-      swiftSettings: [.enableExperimentalFeature("Volatile")]),
+    .target(name: "TarwinBoot", dependencies: [.product(name: "KCore", package: "kcore")]),
     .testTarget(
       name: "TarwinBootTests", dependencies: ["TarwinBoot"], path: "tests/TarwinBootTests"),
   ]

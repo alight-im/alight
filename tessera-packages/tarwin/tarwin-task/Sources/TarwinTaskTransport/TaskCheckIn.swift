@@ -1,4 +1,3 @@
-#if os(macOS)
 import Darwin
 import TarwinTaskProtocol
 
@@ -27,12 +26,11 @@ public enum TaskCheckIn {
     }
     status = TaskMachMessage.withPacket { packet in
       TaskMachMessage.prepare(
-        packet, id: messageID, payloadBytes: byteCount, descriptors: 3,
+        packet, id: messageID, payloadBytes: byteCount, descriptors: 2,
         destination: bootstrap, disposition: MACH_MSG_TYPE_COPY_SEND)
       TaskMachMessage.putPort(packet, 0, command, MACH_MSG_TYPE_MAKE_SEND)
       TaskMachMessage.putPort(packet, 1, gate, MACH_MSG_TYPE_MOVE_RECEIVE)
-      TaskMachMessage.putPort(packet, 2, mach_task_self_, MACH_MSG_TYPE_COPY_SEND)
-      let offset = TaskMachMessage.payloadOffset(descriptors: 3)
+      let offset = TaskMachMessage.payloadOffset(descriptors: 2)
       packet.storeBytes(of: TaskCommand.version.littleEndian, toByteOffset: offset, as: UInt32.self)
       packet.storeBytes(of: UInt32(0), toByteOffset: offset + 4, as: UInt32.self)
       return TaskMachMessage.send(packet, timeout: timeout)
@@ -69,19 +67,16 @@ public enum TaskCheckIn {
           remaining = timeout - mach_msg_timeout_t(elapsed)
           continue
         }
-        var taskPID: pid_t = 0
-        guard let payload = TaskMachMessage.receivedPayload(packet, id: messageID, descriptors: 3),
+        guard let payload = TaskMachMessage.receivedPayload(packet, id: messageID, descriptors: 2),
           payload.count == byteCount,
           UInt64(littleEndian: payload.loadUnaligned(as: UInt64.self)) == UInt64(TaskCommand.version),
           let command = TaskMachMessage.port(packet, 0, MACH_MSG_TYPE_PORT_SEND),
-          let gate = TaskMachMessage.port(packet, 1, MACH_MSG_TYPE_PORT_RECEIVE),
-          let task = TaskMachMessage.port(packet, 2, MACH_MSG_TYPE_PORT_SEND),
-          pid_for_task(task, &taskPID) == KERN_SUCCESS, taskPID == pid
+          let gate = TaskMachMessage.port(packet, 1, MACH_MSG_TYPE_PORT_RECEIVE)
         else {
           mach_msg_destroy(header)
           return .failure(.invalidMessage)
         }
-        return .success(KernelTaskPorts(commandSend: command, gateReceive: gate, taskControl: task))
+        return .success(KernelTaskPorts(commandSend: command, gateReceive: gate))
       }
     }
   }
@@ -95,15 +90,11 @@ public struct TaskHostPorts: Sendable {
 struct KernelTaskPorts: Sendable {
   let commandSend: mach_port_t
   let gateReceive: mach_port_t
-  let taskControl: mach_port_t
 }
 
 public enum TaskTransportError: Error, Equatable {
   case mach(mach_msg_return_t)
   case spawn(Int32)
-  case childWait(Int32)
   case childExited(Int32)
   case invalidMessage
-  case unsupported
 }
-#endif

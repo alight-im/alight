@@ -1,3 +1,0 @@
-fulllen=58
-base: n=512
-zero38(0f): FAIL

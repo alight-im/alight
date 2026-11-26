@@ -49,53 +49,8 @@ func faultTests() -> Bool {
     ok = false
   }
   if demandZero(&dst, pageSize: 4096, tagged: false) || dst.byteAt(3) != 93 { ok = false }
-
-  let twoMiB = UInt64(2 * 1024 * 1024)
-  let taggedCompressed = resolveFault(
-    backing: .compressed, writable: false, executable: false,
-    frameTagged: true, objectTagged: true, tagCheckPassed: true,
-    architecture: .x64, largePageKind: .x64Page2MiB,
-    mappingBase: 0, mappingSize: 2 * twoMiB, largeBase: twoMiB,
-    populatedBytes: twoMiB, uniformPermissions: true)
-  if taggedCompressed != FaultResolution(action: .decompress, largePage: true) { ok = false }
-  let tagMismatch = resolveFault(
-    backing: .compressed, writable: false, executable: false,
-    frameTagged: true, objectTagged: true, tagCheckPassed: false,
-    architecture: .x64, largePageKind: .x64Page2MiB,
-    mappingBase: 0, mappingSize: 2 * twoMiB, largeBase: twoMiB,
-    populatedBytes: twoMiB, uniformPermissions: true)
-  if tagMismatch != FaultResolution(action: .exception, largePage: false) { ok = false }
-  let partialLarge = resolveFault(
-    backing: .demandZero, writable: false, executable: false,
-    frameTagged: false, objectTagged: false, tagCheckPassed: true,
-    architecture: .x64, largePageKind: .x64Page2MiB,
-    mappingBase: 0, mappingSize: 2 * twoMiB, largeBase: twoMiB,
-    populatedBytes: twoMiB - 4096, uniformPermissions: true)
-  if partialLarge != FaultResolution(action: .zeroFill, largePage: false) { ok = false }
-  let cowRead = resolveFault(
-    backing: .copyOnWrite, writable: false, executable: false,
-    frameTagged: false, objectTagged: false, tagCheckPassed: true,
-    architecture: .x64, largePageKind: .none,
-    mappingBase: 0, mappingSize: 0, largeBase: 0,
-    populatedBytes: 0, uniformPermissions: false)
-  if cowRead != FaultResolution(action: .mapResident, largePage: false) { ok = false }
   if !demandZero(&dst, pageSize: 4096, tagged: true) || dst.byteAt(3) != 0 || dst.byteAt(4223) != 0
     || src.byteAt(3) != 93
-  {
-    ok = false
-  }
-
-  if readAheadPages(pattern: .random, qos: .userInteractive, stridePages: 0, freePages: 64, reservePages: 0) != 0
-    || readAheadPages(pattern: .sequential, qos: .userInteractive, stridePages: 0, freePages: 64, reservePages: 0) != 8
-    || readAheadPages(pattern: .sequential, qos: .userInitiated, stridePages: 0, freePages: 64, reservePages: 0) != 6
-    || readAheadPages(pattern: .sequential, qos: .utility, stridePages: 0, freePages: 64, reservePages: 0) != 4
-    || readAheadPages(pattern: .sequential, qos: .background, stridePages: 0, freePages: 64, reservePages: 0) != 2
-    || readAheadPages(pattern: .strided, qos: .userInteractive, stridePages: 8, freePages: 64, reservePages: 0) != 4
-    || readAheadPages(pattern: .strided, qos: .utility, stridePages: 4, freePages: 64, reservePages: 0) != 2
-    || readAheadPages(pattern: .strided, qos: .background, stridePages: 1, freePages: 64, reservePages: 0) != 1
-    || readAheadPages(pattern: .strided, qos: .background, stridePages: 2, freePages: 64, reservePages: 0) != 0
-    || readAheadPages(pattern: .sequential, qos: .userInteractive, stridePages: 0, freePages: 5, reservePages: 4) != 1
-    || readAheadPages(pattern: .sequential, qos: .userInteractive, stridePages: 0, freePages: 4, reservePages: 4) != 0
   {
     ok = false
   }

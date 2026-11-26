@@ -7,10 +7,6 @@ public enum TaskCommand: Sendable {
   case setThreadState(id: UInt64, state: TaskThreadState)
   case suspendThread(id: UInt64)
   case resumeThread(id: UInt64)
-  case terminateThread(id: UInt64)
-  case setThreadPolicy(
-    id: UInt64, policy: UInt32, periodNanos: UInt64, computationNanos: UInt64,
-    constraintNanos: UInt64)
   case terminate
   case snapshot(address: UInt64, size: UInt64)
   case threadIdentity(id: UInt64)
@@ -25,8 +21,6 @@ public enum TaskCommand: Sendable {
     case setThreadState = 5
     case suspendThread = 6
     case resumeThread = 7
-    case terminateThread = 13
-    case setThreadPolicy = 14
     case terminate = 8
     case snapshot = 9
     case threadIdentity = 10
@@ -41,8 +35,7 @@ public enum TaskCommand: Sendable {
       case .unmap, .snapshot, .readMemory, .writeMemory: 24
       case .createThread: 48
       case .setThreadState: 288
-      case .suspendThread, .resumeThread, .threadIdentity, .terminateThread: 16
-      case .setThreadPolicy: 48
+      case .suspendThread, .resumeThread, .threadIdentity: 16
       case .terminate: 8
       }
     }
@@ -50,7 +43,7 @@ public enum TaskCommand: Sendable {
     public var carriesMemoryEntry: Bool { self == .map }
   }
 
-  public static let version: UInt32 = 3
+  public static let version: UInt32 = 1
   public static let messageID: Int32 = 0x5457_0101
   public static let maximumByteCount = 288
 
@@ -63,8 +56,6 @@ public enum TaskCommand: Sendable {
     case .setThreadState: .setThreadState
     case .suspendThread: .suspendThread
     case .resumeThread: .resumeThread
-    case .terminateThread: .terminateThread
-    case .setThreadPolicy: .setThreadPolicy
     case .terminate: .terminate
     case .snapshot: .snapshot
     case .threadIdentity: .threadIdentity
@@ -123,22 +114,6 @@ public enum TaskCommand: Sendable {
       self = .suspendThread(id: read64(bytes, 8))
     case .resumeThread:
       self = .resumeThread(id: read64(bytes, 8))
-    case .terminateThread:
-      self = .terminateThread(id: read64(bytes, 8))
-    case .setThreadPolicy:
-      let policy = read32(bytes, 16)
-      let period = read64(bytes, 24)
-      let computation = read64(bytes, 32)
-      let constraint = read64(bytes, 40)
-      guard read32(bytes, 20) == 0, policy <= 5 else { return nil }
-      if policy == 1 {
-        guard computation != 0, computation <= constraint, constraint <= period else { return nil }
-      } else {
-        guard period == 0, computation == 0, constraint == 0 else { return nil }
-      }
-      self = .setThreadPolicy(
-        id: read64(bytes, 8), policy: policy, periodNanos: period,
-        computationNanos: computation, constraintNanos: constraint)
     case .terminate:
       self = .terminate
     case .snapshot:
@@ -199,15 +174,8 @@ public enum TaskCommand: Sendable {
       write(state.pc, bytes, 272)
       write(state.cpsr, bytes, 280)
       write(UInt32(0), bytes, 284)
-    case .suspendThread(let id), .resumeThread(let id), .threadIdentity(let id), .terminateThread(let id):
+    case .suspendThread(let id), .resumeThread(let id), .threadIdentity(let id):
       write(id, bytes, 8)
-    case .setThreadPolicy(let id, let policy, let period, let computation, let constraint):
-      write(id, bytes, 8)
-      write(policy, bytes, 16)
-      write(UInt32(0), bytes, 20)
-      write(period, bytes, 24)
-      write(computation, bytes, 32)
-      write(constraint, bytes, 40)
     case .readMemory(let address, let size), .writeMemory(let address, .staged(let size)):
       guard size > 0, size <= TaskMemoryTransfer.maximumSize,
         opcode == .readMemory || size > TaskMemoryTransfer.inlineLimit

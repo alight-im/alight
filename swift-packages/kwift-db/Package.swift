@@ -3,7 +3,7 @@ import PackageDescription
 
 /// KwiftDB's release version. CI releases it when it names the current
 /// release week (RELEASES.md).
-let version: String = "26.12.1"
+let version: String = "26.10.4"
 
 /// Settings SwiftNIO QUIC's public API needs from code that uses it.
 /// Swift 6.4 language settings every target uses: approachable concurrency
@@ -23,9 +23,9 @@ let quicSettings: [SwiftSetting] = languageSettings + [
 
 let package = Package(
   name: "KwiftDB",
-  // SwiftNIO QUIC needs the 27 releases on Apple platforms, so every
-  // KwiftDBQUIC type is `@available(anyAppleOS 27, *)`.
-  platforms: [.iOS(.v16), .macOS(.v26)],
+  // The database runs on older systems. SwiftNIO QUIC needs the 27 releases on
+  // Apple platforms, so every KwiftDBQUIC type is `@available(anyAppleOS 27, *)`.
+  platforms: [.iOS(.v16), .macOS(.v13)],
   products: [
     .library(name: "KwiftDB", targets: ["KwiftDB"]),
     .library(name: "KwiftDBQUIC", targets: ["KwiftDBQUIC"]),
@@ -35,26 +35,17 @@ let package = Package(
     .package(url: "https://github.com/apple/swift-nio-quic.git", .upToNextMinor(from: "0.6.0")),
     .package(url: "https://github.com/apple/swift-nio-quic-helpers.git", .upToNextMinor(from: "0.1.1")),
     .package(url: "https://github.com/apple/swift-log.git", from: "1.12.1"),
-    // Test-only certificate generation uses the same X.509 stack SwiftNIO
-    // QUIC already resolves, declared directly so SwiftPM lets the test
-    // target import it.
-    .package(url: "https://github.com/apple/swift-asn1.git", from: "1.7.4"),
-    .package(url: "https://github.com/apple/swift-certificates.git", from: "1.21.1"),
-    .package(url: "https://github.com/apple/swift-crypto.git", from: "5.1.1"),
   ],
   targets: [
-    .target(name: "CKwiftDBFileLock"),
     // The database, its functions and the sync engines. No networking, so it
     // also builds for WebAssembly.
     .target(
       name: "KwiftDB",
-      dependencies: [
-        .target(name: "CKwiftDBFileLock", condition: .when(platforms: [.linux, .android])),
-        .product(name: "Logging", package: "swift-log"),
-      ],
-      // No unsafe optimization flags: they make the package unusable as a
-      // dependency. Storage hot paths use memcmp and unsafe buffers instead.
-      swiftSettings: languageSettings
+      dependencies: [.product(name: "Logging", package: "swift-log")],
+      // The storage engine is optimized in debug builds too: unoptimized, its
+      // generic byte comparisons and codecs run about 16 times slower, and
+      // apps under development read their replica on every screen.
+      swiftSettings: languageSettings + [.unsafeFlags(["-O"], .when(configuration: .debug))]
     ),
     // The sync engines over QUIC (spec section 8.6), on SwiftNIO.
     .target(
@@ -72,15 +63,8 @@ let package = Package(
     .testTarget(name: "KwiftDBTests", dependencies: ["KwiftDB"], swiftSettings: languageSettings),
     .testTarget(
       name: "KwiftDBQUICTests",
-      dependencies: [
-        "KwiftDB",
-        "KwiftDBQUIC",
-        .product(name: "Crypto", package: "swift-crypto"),
-        .product(name: "NIOCore", package: "swift-nio"),
-        .product(name: "NIOPosix", package: "swift-nio"),
-        .product(name: "SwiftASN1", package: "swift-asn1"),
-        .product(name: "X509", package: "swift-certificates"),
-      ],
+      dependencies: ["KwiftDB", "KwiftDBQUIC"],
+      resources: [.copy("Fixtures")],
       swiftSettings: quicSettings
     ),
   ],

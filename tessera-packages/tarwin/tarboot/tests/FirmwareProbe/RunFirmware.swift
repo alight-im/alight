@@ -1,8 +1,5 @@
-#if os(macOS)
-  import Darwin
-#elseif os(Linux)
-  import Glibc
-#endif
+import CryptoKit
+import Darwin
 import Foundation
 
 struct Failure: Error, CustomStringConvertible {
@@ -111,11 +108,7 @@ func check() throws {
   let rngEnabled = ProcessInfo.processInfo.environment["TARBOOT_TEST_RNG"] == "1"
   let endpoint = isolatedPCI ? ",iommu_platform=on,disable-legacy=on" : ""
   let rngArgs = rngEnabled ? ["-object", "rng-random,filename=/dev/urandom,id=entropy", "-device", "virtio-rng-pci,rng=entropy" + endpoint + (isolatedPCI ? ",addr=2" : "")] : []
-  let tpmDiagnostic = ProcessInfo.processInfo.environment["TARBOOT_TEST_TPM"] == "1"
-  // Boot entropy is TPM evidence even when the probe does not enable the TPM
-  // measurement diagnostic. Keep the unproven virtio RNG attached as an
-  // adversarial non-authority, but always give an entropy run a real TPM.
-  let tpmEnabled = tpmDiagnostic || rngEnabled
+  let tpmEnabled = ProcessInfo.processInfo.environment["TARBOOT_TEST_TPM"] == "1"
   let state = URL(fileURLWithPath: "/tmp/tarwin-tpm-" + UUID().uuidString)
   let socket = state.appendingPathComponent("ctrl").path
   let emulator = Process()
@@ -134,9 +127,9 @@ func check() throws {
       at: state, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
     if ProcessInfo.processInfo.environment["TARBOOT_TEST_FLOOR"] == "1" {
       let installer=Process()
-      installer.executableURL=URL(fileURLWithPath:"/usr/bin/env")
+      installer.executableURL=URL(fileURLWithPath:"/usr/bin/swift")
       let here=URL(fileURLWithPath:#filePath).deletingLastPathComponent()
-      installer.arguments=["swift",here.appendingPathComponent("ProvisionCounter.swift").path,state.path]
+      installer.arguments=[here.appendingPathComponent("ProvisionCounter.swift").path,state.path]
       try installer.run(); installer.waitUntilExit()
       guard installer.terminationStatus==0 else { throw Failure("disposable NV provisioning failed") }
     }
@@ -173,7 +166,7 @@ func check() throws {
   var fixedArgs: [String] = []
   if fixed {
     guard a == "aarch64", !restore, (!cold || fixedRNG), !ro, !multiple, !secure, !displayEnabled,
-      rngEnabled, gen == "0", generationArgs.isEmpty,
+      tpmEnabled == fixedRNG, rngEnabled, gen == "0", generationArgs.isEmpty,
       let binary = ProcessInfo.processInfo.environment["TARBOOT_FIXED_BINARY"], binary.hasPrefix("/") else {
       throw Failure("fixed ID requires an isolated cold debug machine")
     }
@@ -205,14 +198,9 @@ func check() throws {
   let signature = intake ? "file=" + sigPath : "string=not-a-signature"
   let evidenceArgs = (evidence ? ["-fw_cfg", "name=opt/org.tessera/tarwin/w1.sig," + signature] : [])
     + (extraPCI ? ["-device", "virtio-balloon-pci,addr=3,iommu_platform=on,disable-legacy=on"] : [])
-  // The repository's signed-boot fixture uses a deliberately short-lived test
-  // enrollment. Pin the emulated RTC inside that enrollment's validity window so
-  // the diagnostic verifies the signature path rather than wall-clock expiry.
-  let rtcBase = ProcessInfo.processInfo.environment["TARBOOT_TEST_SIGNATURE"] == nil
-    ? "base=utc" : "base=2026-11-21T05:06:53"
   process.arguments =
     (fixed ? [] : ["qemu-system-" + a]) + machine + tpmArgs + displayArgs + rngArgs + generationArgs + evidenceArgs + (mcaArgs + q35Args + fixedArgs) + [
-      "-m", "512", "-smp", multiple ? "4" : "1", "-display", "none", "-rtc", rtcBase,
+      "-m", "512", "-smp", multiple ? "4" : "1", "-display", "none", "-rtc", "base=utc",
       "-serial", "file:" + serial, "-monitor", "none", "-qmp", "stdio", "-nic", "none",
       "-drive", "if=pflash,format=raw,readonly=on,file=" + code, "-drive",
       "if=pflash,format=raw,file=" + d + "/vars.fd",
@@ -396,7 +384,7 @@ func check() throws {
         }
       }
     }
-    if tpmDiagnostic, let log = try? Data(contentsOf:URL(fileURLWithPath:serial)),
+    if tpmEnabled, let log = try? Data(contentsOf:URL(fileURLWithPath:serial)),
       log.range(of:Data("TARWIN-LOG-CAPTURE-FAILED".utf8)) != nil {
       throw Failure("\(a): failed to capture primary firmware log")
     }
@@ -433,7 +421,7 @@ func check() throws {
         captured = true
       }
     }
-    if tpmDiagnostic, let log = try? Data(contentsOf: URL(fileURLWithPath: serial)),
+    if tpmEnabled, let log = try? Data(contentsOf: URL(fileURLWithPath: serial)),
       log.range(of: Data("TARWIN-TCG2-NOT-FOUND".utf8)) != nil
     {
       throw Failure("\(a): UEFI reports EFI_NOT_FOUND for the TCG2 protocol")
@@ -515,7 +503,7 @@ func check() throws {
   if ProcessInfo.processInfo.environment["TARBOOT_TEST_SIGNATURE"] != nil {
     if cpuCheck == "x64-refusal" {
       let log = String(decoding: uart, as: UTF8.self)
-      let gaps = ["SHSTK","IBT","VPCLMULQDQ","INVTSC","TSC-DEADLINE","SUPERVISOR-PROTECTIONS","VIRTUALIZATION"].filter { log.contains("TARWIN-X64-MISSING-" + $0) }
+      let gaps = ["SHSTK","IBT","VPCLMULQDQ","INVTSC","TSC-DEADLINE"].filter { log.contains("TARWIN-X64-MISSING-" + $0) }
       guard !gaps.isEmpty, log.contains("TARWIN-X64-TARGET-REFUSED"),
         guestShutdown(try Data(contentsOf: URL(fileURLWithPath: monitor))) else { throw Failure("missing target refusal") }
       print("x86_64: signed W0 refused before kernel entry; guest CPUID lacks " + gaps.joined(separator: ", "))
@@ -539,7 +527,7 @@ func check() throws {
   }
   guard bootKernel ? captured : guestShutdown(try Data(contentsOf: URL(fileURLWithPath: monitor)))
     else { throw Failure("\(a): missing guest-initiated shutdown event") }
-  if rngEnabled { print("\(a): physical TBIB, TPM seed, randomized reservation and typed archive/map extents passed readback") }
+  if rngEnabled { print("\(a): physical TBIB, EFI RNG seed, randomized reservation and typed archive/map extents passed readback") }
   if multiple { print("\(a): enumerated four distinct enabled CPU hardware IDs from firmware; boot CPU only") }
   if ProcessInfo.processInfo.environment["TARBOOT_TEST_BOOT_HART"] == "1" {
     guard a == "riscv64", multiple, uart.range(of: Data("TARWIN-RV64-BOOT-HART-PROTOCOL".utf8)) != nil
@@ -570,7 +558,7 @@ func check() throws {
     }
     print("\(a): post-exit debug text matches QMP scanout")
   }
-  if tpmDiagnostic {
+  if tpmEnabled {
     let console = String(decoding: uart, as: UTF8.self)
     func pcr(_ label: String) throws -> Data {
       let matches = console.components(separatedBy: label)
@@ -591,7 +579,7 @@ func check() throws {
     for (i, payload) in [(8, archive), (9, config)] {
       let before = try pcr("TARWIN-PCR-BEFORE-\(i)=")
       let after = try pcr("TARWIN-PCR-AFTER-\(i)=")
-      guard hostSHA256(before + hostSHA256(payload)) == after
+      guard Data(SHA256.hash(data: before + Data(SHA256.hash(data: payload)))) == after
       else { throw Failure("SHA-256 replay failed at PCR \(i)") }
     }
     print("\(a): firmware TCG2 PCR 8 and PCR 9 match independent host replay")
@@ -624,12 +612,7 @@ func check() throws {
   )
 }
 
-@main
-enum RunFirmwareMain {
-  static func main() {
-    do { try check() } catch {
-      FileHandle.standardError.write(Data("\(error)\n".utf8))
-      exit(1)
-    }
-  }
+do { try check() } catch {
+  FileHandle.standardError.write(Data("\(error)\n".utf8))
+  exit(1)
 }

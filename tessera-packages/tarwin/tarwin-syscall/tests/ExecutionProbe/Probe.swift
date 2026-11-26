@@ -38,10 +38,9 @@ private struct Arena {
 }
 
 private struct Lifecycle: HandleRetirement {
-  var retired: UInt64 = 0, removed: UInt64 = 0, lastClosed: UInt64 = 0
+  var retired: UInt64 = 0, removed: UInt64 = 0
   mutating func retire(_ p: UnsafePointer<ObjectHeader>) { retired = p.pointee.koid }
   mutating func invalidate(_ name: UInt64) { removed = name }
-  mutating func lastHandleClosed(koid: UInt64, kind: UInt32) { lastClosed = koid }
 }
 private struct LocalContext: HandleCallContext {
   let table: UnsafeMutablePointer<HandleTable>
@@ -50,12 +49,12 @@ private struct LocalContext: HandleCallContext {
   var userRange: Range<UInt64> { 0..<0 }
   // No user mapping in this firmware test. Only register-only calls can work.
   func readWords(from: UInt64, into: UnsafeMutableBufferPointer<UInt64>) -> Bool { false }
-  func writeBytes(to: UInt64, from: UnsafeRawBufferPointer) -> Bool { false }
+  func writeWords(to: UInt64, from: UnsafeBufferPointer<UInt64>) -> Bool { false }
   mutating func withWriter<R>(_ body: (inout HandleTable, inout Lifecycle) -> R) -> R {
     body(&table.pointee, &life)
   }
   mutating func withRead<R>(_ body: (HandleReadView, inout Lifecycle) -> R) -> R {
-    epoch.pointee.withRead(slot: 0) { body(table.pointee.reader, &life) }
+    epoch.pointee.withRead { body(table.pointee.reader, &life) }
   }
 }
 private struct RegisterGate<P: CallProvider>: NativeGate {
@@ -134,11 +133,9 @@ private func selfHandle(_ process: inout ProcessExecution, tree: borrowing JobTr
 private struct PrivatePair: ChannelNamespace {
   let pair: UnsafeMutablePointer<ChannelPair>, table: UnsafeMutablePointer<HandleTable>
   mutating func withPair(
-    named: UInt64,
-    _ body: (inout ChannelPair, inout HandleTable, (UnsafePointer<ObjectHeader>) -> Void) ->
-      CallResult
+    named: UInt64, _ body: (inout ChannelPair, inout HandleTable) -> CallResult
   ) -> CallResult {
-    body(&pair.pointee, &table.pointee, { _ in })
+    body(&pair.pointee, &table.pointee)
   }
 }
 
@@ -185,7 +182,7 @@ private func queuedWrite(
         var gate = RegisterGate(
           calls: ChannelWriteCalls(
             space: PrivatePair(pair: qp, table: tp),
-            memory: memory, lifecycle: Lifecycle(), transfers: ChannelWriteNoPageTransfers()))
+            memory: memory, lifecycle: Lifecycle()))
         let r = NativeChannels.write(
           writer, bytes: .init(memory.b), names: .init(memory.h), gate: &gate)
         return r.status == 0 && gate.calls.lifecycle.removed == hp.pointee
@@ -198,8 +195,7 @@ private func queuedWrite(
   return sent && table.close(writer) { _ in }
     && withUnsafeMutablePointer(to: &name) {
       pair.receive(
-        at: .b, into: scratch, names: .init(start: $0, count: 1), table: &table, size: &size,
-        notify: { _ in })
+        at: .b, into: scratch, names: .init(start: $0, count: 1), table: &table, size: &size)
     } == .ok && size.handles == 1 && size.bytes == 1 && scratch[0] == 71 && name != old
 }
 
@@ -310,7 +306,7 @@ private func bootstrapChannel(
       == true,
     pair.entryName(token, child: process, tree: tree, initialMap: process.initialMap) == nil
   else { return false }
-  pair.close(.b, retire: { _ in }, notify: { _ in })
+  pair.close(.b, retire: { _ in })
   return heads.baseAddress!.pointee.release() == .destroy
     && (heads.baseAddress! + 1).pointee.release() == .destroy
 }
@@ -972,13 +968,10 @@ private func exercise(_ bytes: UnsafeMutableRawBufferPointer, _ challenge: UInt6
         }
       }) == .ok, size.bytes == 8, size.handles == 1, received != sent, output == challenge
   else { return false }
-  // One reader slot: the probe runs on the boot CPU only. It outlives the
-  // domain, which never leaves this closure.
-  var readers = EpochReaderSlot()
-  return withUnsafeMutablePointer(to: &readers) { slot -> Bool in
-  guard let epoch = EpochDomain(slots: .init(start: slot, count: 1)),
+  let epoch = EpochDomain()
+  guard
     case .found(let observed) = receiver.reader.pin(
-      received, kind: TarwinKind.event, need: 4, in: epoch, slot: 0)
+      received, kind: TarwinKind.event, need: 4, in: epoch)
   else { return false }
   let good = observed.rights == 7 && observed.header == UnsafePointer(hdr)
   observed.drop(retire: { _ in })
@@ -996,7 +989,6 @@ private func exercise(_ bytes: UnsafeMutableRawBufferPointer, _ challenge: UInt6
         return epoch.finishGracePeriod(ticket)
       }
     }
-  }
 }
 
 private func intervalDemand(_ arena: inout Arena, _ id: UInt64) -> Bool {

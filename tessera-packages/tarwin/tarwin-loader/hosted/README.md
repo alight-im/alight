@@ -24,27 +24,8 @@ For an executable with dependencies, call `loadGroup` with the admitted
 images in dependency-resolver order. The resolver gets the source image
 index and every image base before any mappings are installed, so it can
 bind against dependencies placed by that same transaction. The caller
-supplies dependency selection, RIDL matching, dispatch-member selection and
-per-process pointer signing. DISPATCH64 data fields are part of that input:
-the resolver receives `.dispatchFields` immediately after the dispatch table
-and must select the same virtual address for every field as for the dispatch
-slot the field references. On AArch64 each destination is signed separately;
-the signed slot word is never copied into a field. The group is returned in
-input order only after the batch maps.
-
-Admission validates the optional `.tirinit` table against the same immutable
-snapshot: a malformed table (wrong order, a zero or mismatched type tag, an
-entry that is not a tagged local landing pad of the image) refuses the
-image. `HostedVerifiedImage.initializers` carries the canonical
-`(priority, function index)` sequence copied out of the signed bytes, and
-each `HostedLoadedImage.initializers` gives the same records at their final
-virtual addresses once the batch is mapped: relocation writes, RELRO sealing
-and trap rewriting are complete before any initializer exists there, and a
-rolled-back load hands none out. The group invocation sequence is the
-concatenation in input order, dependencies first. The kernel runs it on the
-process main thread for a process image or on the loading thread for an
-image loaded later, with the checked indirect call each record's type tag
-requires; the loader does neither.
+supplies dependency selection, RIDL matching and per-process pointer
+signing. The group is returned in input order only after the batch maps.
 
 The task command transport is `HostedTaskCommandMappings`. Its exchange
 closure sends the frozen H2 command and the optional capability, waiting
@@ -92,36 +73,3 @@ fixtures, not an app-profile I/O fixture. Use a compiler/linker that emits
 the native image contract and the matching guest LibTessera SDK; the
 unsigned inspector described in that contract checks structure, not
 authorization.
-
-## Page-in against protected records
-
-`hosted/TarwinLoaderProtected` pages signed code in against the kernel's
-protected code-signing records (`HostedProtectedData` of
-`tarwin-security/hosted`). Name an admitted image with
-`nameImage(_:train:)`, call `markExecutable` once its relocated data is
-read-only, `pageIn` for every code page a fault brings in, and `unload`
-when the last mapping is gone. `pageIn` must run on a thread that executes
-for a CPU of the hosted machine.
-The rules are those of `../loader-kernel` (`TarwinLoaderKernel`), which
-implements them for any machine; this package forwards to it (decision
-LD-125).
-
-`HostedImageLoader(space:cache:codeSigning:)` does this for the images it
-loads (decision LD-124). Give it the kernel's `HostedProtectedData` and the
-running train in a `HostedCodeSigning`, and call its loads on a thread that
-executes for a CPU of the machine:
-
-- An image is one instance in the records per cache, shared by every task
-  that loads it; `HostedLoadedImage.codeSigning` names it.
-- The executable bytes a task maps are only the ones `pageIn` prepared, from
-  the snapshot that was authorized. A page that no longer hashes into the
-  signed tree marks the instance invalid and the load throws
-  `codeSignatureInvalid` with nothing mapped; an image whose build
-  identifier is not the digest of its bytes is `notSigned`; a full table or
-  a refused store is `codeSigningUnavailable`.
-- The instance stays in the records until every loader that mapped it has
-  been closed (`close()`, or the loader's deinitialization). An instance
-  marked invalid is not handed to another task; loading the image again
-  names a new one.
-
-`HostedImageLoader(space:cache:)` loads without the records.

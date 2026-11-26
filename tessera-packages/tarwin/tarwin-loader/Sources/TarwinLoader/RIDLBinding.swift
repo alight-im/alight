@@ -1,7 +1,7 @@
 /// Structural binding only. These RVAs are not pointers: authenticate both
 /// immutable images before placement; sign the resolved function pointer
 /// with the process keys on AArch64 and seal RELRO before starting the thread.
-public struct NativeFunctionBinding: Equatable {
+public struct NativeFunctionBinding {
   public let slotRVA, entryRVA: UInt64
   public let typeTag: UInt32
 }
@@ -29,9 +29,6 @@ public struct EarlyRIDLContract {
       UInt64(bigEndian: bytes.loadUnaligned(fromByteOffset: offset, as: UInt64.self))
     }
     return typeTag == 0x8b65_40d3 && uuid.count == 16 && textSHA256.count == 32
-      && relocationExtent(uuid.baseAddress, uuid.count) != nil
-      && relocationExtent(symbol.baseAddress, symbol.count) != nil
-      && relocationExtent(textSHA256.baseAddress, textSHA256.count) != nil
       && bytesMatch(symbol, .init(start: name.utf8Start, count: name.utf8CodeUnitCount))
       && word(uuid, 0) == 0x6f1b_36cb_ca46_4ed8 && word(uuid, 8) == 0x9885_486f_ccf2_a255
       && word(textSHA256, 0) == 0x9550_fe8c_d1b4_1327
@@ -119,25 +116,14 @@ extension ELFReader {
   }
 }
 
-/// Early RIDL binding outcome. `linkFailure` carries the exact
-/// `TIR-RT-0200` admission cause after both native images and their single
-/// import record are structurally valid but the required module, ABI, symbol,
-/// metadata or export cannot be bound. Malformed native-image evidence and
-/// violations of the restricted early boot-pair shape are `invalid` instead.
-public enum EarlyRIDLBindingResult: Equatable {
-  case bound(NativeFunctionBinding)
-  case invalid
-  case linkFailure
-}
-
-/// Inspect the restricted boot pair's exactly one eager RIDL function import.
+/// The restricted boot pair has exactly one eager RIDL function import.
 /// Module, UUID, symbol and tag come from the caller's validated TLD1 row,
 /// never from a path, a guessed RVA or the platform's symbol resolver.
-public func earlyRIDLBinding(
+public func inspectEarlyRIDLBinding(
   executable: UnsafeRawBufferPointer, framework: UnsafeRawBufferPointer,
   machine: UInt16, addressLimit: UInt64, scratch: UnsafeMutableBufferPointer<BlakeCv>,
   contract: EarlyRIDLContract? = nil
-) -> EarlyRIDLBindingResult {
+) -> NativeFunctionBinding? {
   guard
     let (caller, dir, section) = parsedSigningCandidate(
       executable, machine: machine,
@@ -145,64 +131,10 @@ public func earlyRIDLBinding(
     let lib = inspectSigningCandidate(
       framework, machine: machine, addressLimit: addressLimit,
       finalized: false, requiresEntry: false, scratch: scratch)
-  else { return .invalid }
-  return checkedRIDLBindingResult(
+  else { return nil }
+  return checkedRIDLBinding(
     executable: executable, framework: framework, caller: caller,
     dir: dir, section: section, lib: lib, machine: machine, contract: contract)
-}
-
-/// Optional compatibility wrapper over `earlyRIDLBinding`.
-public func inspectEarlyRIDLBinding(
-  executable: UnsafeRawBufferPointer, framework: UnsafeRawBufferPointer,
-  machine: UInt16, addressLimit: UInt64, scratch: UnsafeMutableBufferPointer<BlakeCv>,
-  contract: EarlyRIDLContract? = nil
-) -> NativeFunctionBinding? {
-  guard case .bound(let binding) = earlyRIDLBinding(
-    executable: executable, framework: framework, machine: machine,
-    addressLimit: addressLimit, scratch: scratch, contract: contract)
-  else { return nil }
-  return binding
-}
-
-func checkedRIDLBindingResult(
-  executable: UnsafeRawBufferPointer, framework: UnsafeRawBufferPointer, caller: InspectedImage,
-  dir: LoaderDirectory, section: Range<Int>, lib: InspectedImage, machine: UInt16,
-  contract: EarlyRIDLContract?
-) -> EarlyRIDLBindingResult {
-  guard let ep = caller.notes.profile, executable[ep.lowerBound] == 1,
-    executable[ep.lowerBound + 1] == 0, dir[.imports].count == 1, lib.entry == 0,
-    let fp = lib.notes.profile, framework[fp.lowerBound] == 1, framework[fp.lowerBound + 1] == 1
-  else { return .invalid }
-  let imp = dir[.imports].bytes
-  let a = ELFReader(bytes: executable)
-  let b = ELFReader(bytes: framework)
-  var c = WireCursor(
-    reader: a, pos: section.lowerBound + imp.lowerBound, end: section.lowerBound + imp.upperBound)
-  guard let h = c.take(30), let module = c.text(), let name = c.text(), c.pos == c.end
-  else { return .invalid }
-  guard a.u16(h + 8) == 0, a.nameEquals(module, "LibTessera"),
-    case .found(let metadata) = b.findMetadataSection(
-      ".ridlmeta", programs: lib.programHeaders, unloaded: true)
-  else { return .linkFailure }
-  let identity = RIDLIdentity(
-    name: .init(rebasing: executable[module]), uuid: .init(rebasing: executable[h + 10..<h + 26]))
-  let tag = a.u32(h + 26)
-  let symbol = UnsafeRawBufferPointer(rebasing: executable[name])
-  if let contract {
-    guard tag == contract.typeTag, bytesMatch(symbol, contract.symbol),
-      bytesMatch(identity.uuid, contract.uuid)
-    else { return .linkFailure }
-    if contract.isW1ProcessCurrent,
-      withW1SDKContract(.init(rebasing: framework[metadata]), { _ in true }) != true
-    { return .linkFailure }
-  }
-  guard
-    RIDLMetadata(bytes: .init(rebasing: framework[metadata])).supports(
-      identity, textSHA256: contract?.textSHA256),
-    let entry = b.exportedFunction(
-      symbol, tag: tag, machine: machine, programs: lib.programHeaders)
-  else { return .linkFailure }
-  return .bound(NativeFunctionBinding(slotRVA: a.u64(h), entryRVA: entry, typeTag: tag))
 }
 
 func checkedRIDLBinding(
@@ -210,9 +142,37 @@ func checkedRIDLBinding(
   dir: LoaderDirectory, section: Range<Int>, lib: InspectedImage, machine: UInt16,
   contract: EarlyRIDLContract?
 ) -> NativeFunctionBinding? {
-  guard case .bound(let binding) = checkedRIDLBindingResult(
-    executable: executable, framework: framework, caller: caller,
-    dir: dir, section: section, lib: lib, machine: machine, contract: contract)
+  guard let ep = caller.notes.profile, executable[ep.lowerBound] == 1,
+    executable[ep.lowerBound + 1] == 0, dir[.imports].count == 1, lib.entry == 0,
+    let fp = lib.notes.profile, framework[fp.lowerBound] == 1, framework[fp.lowerBound + 1] == 1
   else { return nil }
-  return binding
+  let imp = dir[.imports].bytes
+  let a = ELFReader(bytes: executable)
+  let b = ELFReader(bytes: framework)
+  var c = WireCursor(
+    reader: a, pos: section.lowerBound + imp.lowerBound, end: section.lowerBound + imp.upperBound)
+  guard let h = c.take(30), a.u16(h + 8) == 0, let module = c.text(), let name = c.text(),
+    c.pos == c.end, a.nameEquals(module, "LibTessera"),
+    case .found(let metadata) = b.findMetadataSection(
+      ".ridlmeta", programs: lib.programHeaders, unloaded: true)
+  else { return nil }
+  let identity = RIDLIdentity(
+    name: .init(rebasing: executable[module]), uuid: .init(rebasing: executable[h + 10..<h + 26]))
+  let tag = a.u32(h + 26)
+  let symbol = UnsafeRawBufferPointer(rebasing: executable[name])
+  if let contract {
+    guard tag == contract.typeTag, bytesMatch(symbol, contract.symbol),
+      bytesMatch(identity.uuid, contract.uuid)
+    else { return nil }
+    if contract.isW1ProcessCurrent,
+      withW1SDKContract(.init(rebasing: framework[metadata]), { _ in true }) != true
+    { return nil }
+  }
+  guard
+    RIDLMetadata(bytes: .init(rebasing: framework[metadata])).supports(
+      identity, textSHA256: contract?.textSHA256),
+    let entry = b.exportedFunction(
+      symbol, tag: tag, machine: machine, programs: lib.programHeaders)
+  else { return nil }
+  return NativeFunctionBinding(slotRVA: a.u64(h), entryRVA: entry, typeTag: tag)
 }

@@ -104,24 +104,15 @@ struct WireCursor {
     return reader.wireText(span) ? span : nil
   }
 
-  /// Validate one wire feature set and return its member count. The count is
-  /// semantic evidence: a featureless member is the dispatch default, while a
-  /// nonempty set is eligible only on a CPU independently known to have every
-  /// named feature.
-  mutating func featureSetCount() -> Int? {
-    guard let h = take(2) else { return nil }
-    let count = Int(reader.u16(h))
+  mutating func features() -> Bool {
+    guard let h = take(2) else { return false }
     var last: Range<Int>?
-    for _ in 0..<count {
-      guard let name = text() else { return nil }
-      if let last, !reader.precedes(last, name) { return nil }
+    for _ in 0..<Int(reader.u16(h)) {
+      guard let name = text() else { return false }
+      if let last, !reader.precedes(last, name) { return false }
       last = name
     }
-    return count
-  }
-
-  mutating func features() -> Bool {
-    featureSetCount() != nil
+    return true
   }
 
   private mutating func slot(_ limit: UInt64, width: UInt64 = 8) -> Bool {
@@ -162,22 +153,16 @@ struct WireCursor {
           text() != nil, text() != nil
         else { return false }
       case .runtime:
-        guard slot(limit), let h = take(2), knownRuntimeIdentifier(reader.u16(h)) else { return false }
+        guard slot(limit), take(2) != nil else { return false }
       case .dispatch:
         guard slot(limit), let h = take(6), Self.functionTag(reader.u32(h)) else { return false }
         let n = reader.u16(h + 4)
         guard n > 0 else { return false }
-        var hasFeaturelessDefault = false
         for _ in 0..<n {
           guard let p = take(8), reader.u64(p) < limit,
-            reader.u64(p) & 15 == 0, let featureCount = featureSetCount()
+            reader.u64(p) & 15 == 0, features()
           else { return false }
-          if featureCount == 0 { hasFeaturelessDefault = true }
         }
-        // IMAGE-WIRE makes the featureless default part of every dispatch
-        // record, not merely one valid selection outcome. Without it a CPU
-        // lacking the preferred optional features would have no defined member.
-        guard hasFeaturelessDefault else { return false }
       case .tls:
         guard slot(limit), take(8) != nil else { return false }
       case .gpu:
@@ -201,11 +186,7 @@ public func inspectLoaderRecords(_ section: UnsafeRawBufferPointer, addressLimit
   -> LoaderDirectory?
 {
   let r = ELFReader(bytes: section)
-  // A wrapping byte extent can never be a pinned immutable snapshot. Reject
-  // it before any header byte is touched; the input may be an adversarial
-  // address supplied to a conformance negative test.
-  guard relocationExtent(section.baseAddress, section.count) != nil,
-    section.count >= 144, r.u32(0) == 0x3144_4c54,
+  guard section.count >= 144, r.u32(0) == 0x3144_4c54,
     Int(r.u32(8)) == section.count, r.u32(12) == 0
   else { return nil }
   let n = Int(r.u16(6))

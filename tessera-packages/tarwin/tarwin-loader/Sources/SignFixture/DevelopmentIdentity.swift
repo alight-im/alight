@@ -4,22 +4,6 @@ import TarwinLoader
 enum Failure: Error { case invalid(String) }
 func require(_ valid: Bool, _ reason: String) throws { if !valid { throw Failure.invalid(reason) } }
 var fm: FileManager { FileManager.default }
-
-/// Resolve the host openssl through an explicit OPENSSL override or PATH.
-/// No machine-specific installation location is part of this source tree.
-func hostOpenSSLURL() throws -> URL {
-  let environment = ProcessInfo.processInfo.environment
-  if let explicit = environment["OPENSSL"], !explicit.isEmpty {
-    let url = URL(fileURLWithPath: explicit)
-    try require(fm.isExecutableFile(atPath: url.path), "OPENSSL is not executable")
-    return url
-  }
-  for directory in (environment["PATH"] ?? "").split(separator: ":", omittingEmptySubsequences: true) {
-    let url = URL(fileURLWithPath: String(directory)).appendingPathComponent("openssl")
-    if fm.isExecutableFile(atPath: url.path) { return url }
-  }
-  throw Failure.invalid("openssl not found on PATH")
-}
 let rootSubject = "/CN=Tarwin QEMU Development Only Root"
 let subject = "/CN=Tarwin QEMU Development Only W0"
 let algorithms = [("ed25519", "ED25519", 64), ("mldsa65", "ML-DSA-65", 3309)]

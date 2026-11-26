@@ -1,4 +1,3 @@
-#if os(macOS)
 import CHostDarwin
 import Darwin
 import Foundation
@@ -13,7 +12,7 @@ public struct HostEventToken: Hashable, Sendable {
 /// A readiness notification; Mach messages and descriptor bytes remain unread.
 public struct HostEvent: Sendable {
   /// The host mechanism which became ready.
-  public enum Kind: Sendable { case machPort, read, write, processExit, timer, user }
+  public enum Kind: Sendable { case machPort, read, write, processExit, timer }
   public let token: HostEventToken
   public let kind: Kind
   public let data: Int64
@@ -28,10 +27,6 @@ public final class HostEventQueue: @unchecked Sendable {
     let once: Bool
     let portSet: mach_port_t
   }
-  private struct RegistrationKey: Hashable {
-    let ident: UInt
-    let filter: Int16
-  }
   private struct RepeatingTimer {
     let interval: UInt64
     var deadline: UInt64
@@ -40,9 +35,6 @@ public final class HostEventQueue: @unchecked Sendable {
   private let lock = NSLock()
   private var next: UInt64 = 1
   private var registrations: [HostEventToken: Registration] = [:]
-  /// Reverse lookup for duplicate admission, so registering or cancelling a
-  /// registration never scans every registration in the queue.
-  private var registrationKeys: [RegistrationKey: HostEventToken] = [:]
 
   /// Creates an empty queue; descriptor exhaustion is reported to the caller.
   public init() throws {
@@ -87,34 +79,6 @@ public final class HostEventQueue: @unchecked Sendable {
     return try add(ident: UInt(pid), filter: Int16(EVFILT_PROC), kind: .processExit, flags: UInt32(NOTE_EXIT), once: true)
   }
 
-  /// Registers a manual completion edge. Signalling one wakes a waiter without
-  /// carrying a message or consuming kernel memory per signal; signals made
-  /// before delivery coalesce because the waiter is expected to drain every
-  /// completion that became ready. Delivery resets the edge, and cancellation
-  /// is the end of its lifetime.
-  public func registerUserEvent() throws -> HostEventToken {
-    try add(ident: nil, filter: Int16(EVFILT_USER), kind: .user)
-  }
-
-  /// Signals a registered manual completion edge. Concurrent callers race
-  /// with cancellation in the queue's serialization: the signal either lands
-  /// before cancellation or is refused after it. A token of another kind is
-  /// never signalled as a user event.
-  public func signalUserEvent(_ token: HostEventToken) throws {
-    lock.lock()
-    defer { lock.unlock() }
-    guard let entry = registrations[token] else { throw HostError("user event", code: ENOENT) }
-    guard entry.kind == .user else { throw HostError("user event", code: EINVAL) }
-    // A touch replaces the knote's user data unless the same token pointer is
-    // supplied again; losing it would make the delivered edge unidentifiable.
-    let udata = UnsafeMutableRawPointer(bitPattern: UInt(token.rawValue))
-    var change = KernelEvent(ident: entry.ident, filter: entry.filter,
-      flags: 0, fflags: UInt32(NOTE_TRIGGER), data: 0, udata: udata)
-    guard th_kevent(descriptor, &change, 1, nil, 0, nil) == 0 else {
-      throw HostError("user event signal", code: errno)
-    }
-  }
-
   /// Schedules an absolute awake-time deadline; an optional positive interval repeats thereafter.
   public func registerTimer(deadlineNanos: UInt64, repeatingNanos: UInt64? = nil) throws -> HostEventToken {
     if let interval = repeatingNanos, interval == 0 || interval > UInt64(Int.max) {
@@ -157,23 +121,19 @@ public final class HostEventQueue: @unchecked Sendable {
     }
     lock.lock()
     defer { lock.unlock() }
-    // One timebase capture for the whole batch: reading it is a host
-    // operation and its result cannot change within a process.
-    let clock = HostClock()
     var output: [HostEvent] = []
     for event in events.prefix(Int(count)) {
       let token = HostEventToken(rawValue: UInt64(UInt(bitPattern: event.udata)))
       guard let entry = registrations[token] else { continue }
       if event.flags & UInt16(EV_ERROR) != 0 { throw HostError("kevent event", code: Int32(event.data)) }
       var data = Int64(event.data)
-      if entry.kind == .user { data = 0 }
       if var timer = repeats[token] {
-        let now = clock.absoluteNanos()
+        let now = HostClock().absoluteNanos()
         let elapsed = now >= timer.deadline ? (now - timer.deadline) / timer.interval : 0
         let (count, countOverflow) = elapsed.addingReportingOverflow(1)
         let (advance, advanceOverflow) = count.multipliedReportingOverflow(by: timer.interval)
         let (deadline, deadlineOverflow) = timer.deadline.addingReportingOverflow(advance)
-        let ticks = clock.ticks(deadline)
+        let ticks = HostClock().ticks(deadline)
         guard !countOverflow, !advanceOverflow, !deadlineOverflow, ticks <= UInt64(Int.max) else {
           remove(token, entry)
           throw HostError("repeat timer overflow", code: EOVERFLOW)
@@ -200,23 +160,19 @@ public final class HostEventQueue: @unchecked Sendable {
     let token = HostEventToken(rawValue: next)
     next += 1
     let id = ident ?? UInt(token.rawValue)
-    let key = RegistrationKey(ident: id, filter: filter)
-    guard registrationKeys[key] == nil else {
+    guard !registrations.values.contains(where: { $0.ident == id && $0.filter == filter }) else {
       throw HostError("duplicate registration", code: EEXIST)
     }
     var change = KernelEvent(ident: id, filter: filter, flags: UInt16(EV_ADD | EV_ENABLE | (once ? EV_ONESHOT : EV_CLEAR)),
       fflags: flags, data: data, udata: UnsafeMutableRawPointer(bitPattern: UInt(token.rawValue)))
     guard th_kevent(descriptor, &change, 1, nil, 0, nil) == 0 else { throw HostError("kevent add", code: errno) }
     registrations[token] = Registration(ident: id, filter: filter, kind: kind, once: once, portSet: portSet)
-    registrationKeys[key] = token
     repeats[token] = repeating
     return token
   }
   private func remove(_ token: HostEventToken, _ entry: Registration) {
     registrations.removeValue(forKey: token)
-    registrationKeys.removeValue(forKey: RegistrationKey(ident: entry.ident, filter: entry.filter))
     repeats.removeValue(forKey: token)
     if entry.portSet != 0 { mach_port_mod_refs(mach_task_self_, entry.portSet, MACH_PORT_RIGHT_PORT_SET, -1) }
   }
 }
-#endif

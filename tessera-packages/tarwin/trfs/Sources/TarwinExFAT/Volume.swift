@@ -20,7 +20,6 @@ private func checkedName(_ words: [UInt16]) throws -> String {
 public struct ExFatVolume<M: VolumeMedia>: ReadOnlyVolume {
   public static var maxNameBytes: UInt32 { 255 }
   public let root: UInt64 = 1
-  public let geometry: ReadOnlyVolumeGeometry
   private let disk: ExDisk<M>, upper: [UInt16], nodes: [ExFatNode], children: [Component: UInt64],
     order: [UInt64: [UInt64]]
   public init(_ media: M) throws {
@@ -144,15 +143,6 @@ public struct ExFatVolume<M: VolumeMedia>: ReadOnlyVolume {
       let bit = c - 2
       guard bitmap[bit / 8] & (1 << (bit % 8)) != 0 else { throw VolumeError.invalidMedia }
     }
-    var freeClusters = 0
-    for bit in 0..<disk.clusters where bitmap[bit / 8] & (1 << (bit % 8)) == 0 {
-      freeClusters += 1
-    }
-    guard let geometry = ReadOnlyVolumeGeometry(
-      blockBytes: UInt64(disk.clusterBytes), totalBlocks: UInt64(disk.clusters),
-      freeBlocks: UInt64(freeClusters), totalNodes: UInt64(nodes.count))
-    else { throw VolumeError.invalidMedia }
-    self.geometry = geometry
     self.disk = disk
     self.upper = upper
     self.nodes = nodes

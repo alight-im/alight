@@ -52,8 +52,7 @@ public func runRVProbe(
           }
           system = rvSystemExit(
             cause: bank[33], hstatus: bank[36], pc: bank[32], stval: bank[34],
-            interruptPending: false, fetch: fetch,
-            allow: { csr, _ in csr == 0x180 }, readGPR: { bank[Int($0)] })
+            interruptPending: false, fetch: fetch, allowRead: { $0 == 0x180 })
           if let system { return system }
           access = RVMMIOAccess(
             cause: bank[33], hstatus: bank[36], stval: bank[34], htval: bank[35],

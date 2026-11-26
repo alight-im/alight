@@ -75,83 +75,37 @@ alive through Dispatch cancellation. Clock timestamps use
 
 ## Tessera.app integration
 
-H7 owns XPC service registration, listener acceptance, peer policy selection,
-and the AppKit event monitor. Construct `XPCDeviceChannel(serviceName:)`,
-`XPCDeviceChannel(endpoint:)`, or `XPCDeviceChannel(connection:)` only for a
-connection whose trust is established by the surrounding composition. A real
-cross-process listener must instead create the accepted connection first and
-wrap it with `XPCDeviceChannel(connection:requiring:)`; clients use
-`XPCDeviceChannel(serviceName:requiring:)` or
-`XPCDeviceChannel(endpoint:requiring:)`. Those failable wrappers install a
-`HostedXPCPeerRequirement` before activation and produce no channel when XPC
-refuses the requirement. Do not treat the connection as authenticated after
-that failure. The default service is `dev.tessera.tarwind.devices`; it is
-injectable. The channel takes over the connection's event handler and resumes it.
-Call `close()` when finished. Callbacks run on a user-interactive serial receive
-queue; configure them before traffic starts, and serialize sends from each
-producer. All buffers passed to callbacks are borrowed only for the duration of
-the call. Do not retain a `FrameView` or its payload beyond that call.
-
-`HostedXPCPeerRequirement` is the package's typed macOS peer-authentication
-boundary. `init(sameTeamSigningIdentifier:)` uses XPC's native same-team check;
-`init(platformSigningIdentifier:)` is for operating-system mediators only;
-`init(teamIdentifier:signingIdentifier:validationCategories:entitlements:)`
-builds an explicit lightweight code requirement. Its default validation
-categories match Apple's macOS team-identity peer requirement (development,
-TestFlight, App Store and Developer ID) and can be narrowed by the deployment.
-`init(lightweight:)` exposes typed signing identifier, team identifier,
-validation category, CD-hash, entitlement-query, system-volume, SIP-protection
-and init-process facts with `and`/`or`/`optional` composition. Repeated facts
-and operators use the LWCR array forms rather than being silently lost through
-XPC dictionary keys. Empty identifiers, empty collections, negative array
-indexes, empty hashes and NUL-containing strings are refused before reaching
-the kernel; no default entitlement is invented. H7 chooses the exact signing
-identifier, team and entitlement facts as trusted deployment policy. XPC checks
-the requirement on received messages and replies with
-`XPC_ERROR_PEER_CODE_SIGNING_REQUIREMENT` when a reply is expected; the channel
-classifies that and the other exported connection errors through
-`onConnectionEvent` so the host can tear down and reauthenticate rather than
-mistaking authentication loss for a malformed frame.
+H7 owns XPC service registration, listener acceptance, authentication, and the
+AppKit event monitor. Construct `XPCDeviceChannel(serviceName:)`,
+`XPCDeviceChannel(endpoint:)`, or `XPCDeviceChannel(connection:)` with an accepted
+connection. The default service is `dev.tessera.tarwind.devices`; it is injectable.
+The channel takes over the connection's event handler and resumes it. Call
+`close()` when finished. Callbacks run on a user-interactive serial receive queue;
+configure them before traffic starts, and serialize sends from each producer.
+All buffers passed to callbacks are borrowed only for the duration of the call.
+Do not retain a `FrameView` or its payload beyond that call.
 
 XPC messages are dictionaries: `tw.frame` is XPC data containing exactly one
 frame. `tw.shmem` is an XPC shared-memory object, sent via `sendSharedMemory` and
 delivered via `onSharedMemory`; the receiving family negotiates the region layout
-and lifetime. `tw.object` is a whole nested XPC dictionary, sent via
-`send(object:)` and delivered via `onObject`; family envelopes use it when their
-metadata must stay attached to a nested shmem object. Because XPC preserves
-message order on a connection, a receiver that handles `onObject` synchronously
-has applied that publication before it handles later frames. No pointer values
-are transmitted. XPC ping handling is independent of UI event processing and
-answers on the high-QoS receive queue in every family. No agent or service
-listener is installed by this package.
+and lifetime. No pointer values are transmitted. XPC ping handling is independent
+of UI event processing and answers on the high-QoS receive queue in every family.
+No agent or service listener is installed by this package.
 
 On the main actor create `HIDEventTranslator(channel:)`; call `setFocused(true)`
 only for the focused guest view. Forward its NSEvents using `translate`, providing
-the coordinate extent the guest treats as its window. When the event position has
-already been converted into that same coordinate system (for example a scanout
-view below the window origin), pass it as `location`; otherwise the event's
-`locationInWindow` is used. Call `setFocused(false)` on resign-key,
+the guest window-coordinate extent. Call `setFocused(false)` on resign-key,
 view removal, or disconnect *before* closing the channel. It emits all-released
-keyboard, pointer, tablet, and consumer-control reports and clears local held
-state. Translation
+keyboard, pointer, and tablet reports and clears local held state. Translation
 while unfocused is ignored. The translator does not consume or install a global
 event monitor. Forward received LED frames to `translator.receive` on the main
-actor (copy the borrowed frame before a queue hop). `MacKeyboardLEDController`
-is the matching physical-keyboard output side: construct/retain it on the main
-actor and call `apply` from `translator.onLEDs`. It tracks every HID keyboard
-(usage page 1, usage 6), including later hotplug, and writes the complete
-five-bit boot-keyboard bitmap to each writable Num/Caps/Scroll/Compose/Kana
-LED output or feature element. Bits 5...7 remain reserved and are ignored.
-New keyboards receive the current state when discovered; devices without LED
-elements are ordinary, while refused writes are counted in
-`writeFailureCount` and retried on the next state or rediscovery. There is no
-global macOS LED object, so each physical keyboard is written individually.
+actor (copy the borrowed frame before a queue hop), and handle `onLEDs` to reflect
+caps-lock (bit 1); this package does not modify global macOS keyboard LEDs.
 
 On the driver side retain `MacHIDDriver(channel:ring:)`. It installs the receive
 callback. One receive producer and one input-service consumer own the SPSC ring.
 Descriptors correspond to device IDs 1 keyboard, 2 relative pointer, 3 tablet,
-4 gestures, 6 consumer control, and 7 indirect multitouch; no report IDs are
-prepended. Deliver LED output via `setLEDs`.
+4 gestures; no report IDs are prepended. Deliver LED output via `setLEDs`.
 
 ## Frame wire format, version 1
 
@@ -186,8 +140,6 @@ pong echoes the ping's sequence and timestamp. The host should ping input every
 | 3 tablet | 13 bytes: flags u8, X u16, Y u16, pressure u16, tilt X i16, tilt Y i16, twist u16 |
 | 4 gesture | 17 bytes: type u8, delta X i32, delta Y i32, phase u32, momentum phase u32 |
 | 5 LEDs | 1 byte: standard boot-keyboard LED bitmap (Num/Caps/Scroll/Compose/Kana bits 0–4) |
-| 6 consumer | 2 bytes: little-endian bitmap of the 15 consumer controls below; bit 15 zero |
-| 7 touch | 53 bytes: ten fixed five-byte contact slots, scan time u16, present-contact count u8 |
 
 Keyboard modifier bits 0–7 mean left Control/Shift/Alt/GUI, right
 Control/Shift/Alt/GUI (usages E0–E7). Six-key overflow emits ErrorRollOver (1)
@@ -204,71 +156,11 @@ HID units (resetting remainders on unit changes). Each pointer frame produces a
 9-byte relative report and a 13-byte absolute tablet report with in-range set,
 zero pressure/tilt, and the normalized window coordinates.
 
-macOS 26 mouse cancellation means the missing mouse-up transitions will never
-arrive. The wire has no cancellation subtype: the translator clears every
-pressed host button and emits one zero-delta pointer frame at the cancellation
-position. A cancellation with no pressed buttons has no guest-visible transition
-and emits nothing.
-
-Tablet flags bit 0 is tip, bit 1 in-range, bit 2 the lower barrel switch
-(Button 1), bit 3 the upper barrel switch (Button 2), bit 4 inverted and
-bit 5 eraser; bits 6–7 are zero. macOS identifies the eraser end only in
-proximity events, so the translator preserves that inversion for subsequent
-points from the same proximity stream and reports inverted and eraser together.
-Pressure is 0…65535, tilt in signed degrees, twist 0…360 degrees. Forward
-tabletProximity as well as tabletPoint.
-Gesture types: 1 magnify, 2 rotate, 3 swipe, 4 smartMagnify, 5 force pressure.
-Deltas are signed
+Tablet flags bit 0 is tip, bit 1 in-range; pressure is 0…65535, tilt in signed
+degrees, twist 0…360 degrees. Forward tabletProximity as well as tabletPoint.
+Gesture types: 1 magnify, 2 rotate, 3 swipe, 4 smartMagnify. Deltas are signed
 16.16 (magnification factor delta, rotation degrees, or swipe X/Y respectively).
 SmartMagnify has no delta semantics. Phase fields contain NSEvent phase bits.
-System-defined subtype-8 special keys are consumer controls. `data1` carries
-the NX special key in its high half-word and the key state in the high byte of
-its low half-word; state `0x0a` is down. The report bitmap order is power,
-display brightness increment/decrement, keyboard illumination
-increment/decrement/toggle, mute, volume increment/decrement, play-or-pause,
-next/previous track, fast-forward, rewind and eject. Their HID Consumer-page
-usages are, in the same order, `0x30`, `0x6f`, `0x70`, `0x79`, `0x7a`,
-`0x35`, `0xe2`, `0xe9`, `0xea`, `0xcd`, `0xb5`, `0xb6`, `0xb3`, `0xb4` and
-`0xb8`; the report descriptor exposes those one-bit usages in that order.
-Repeated events that do not change a control's pressed state emit no report.
-Type 5 reinterprets the fields for Force Touch trackpad pressure gestures:
-delta X is the pressure magnitude in signed 16.16 (1.0 at a full stage-1 press),
-delta Y is the fractional stage transition in signed 16.16 (positive while
-approaching the next stage, negative while releasing the current one), the phase
-field carries the integer stage instead of phase bits, and momentum is zero.
-macOS exposes no constructor or event-tap posting path for pressure events, so
-this type has no offline or posted-event evidence: it is delivered only by real
-Force Touch hardware to the first responder, through the same 17-byte gesture
-encoding path the other subtypes use.
-
-Touch kind 7 is the indirect trackpad contact stream delivered to the focused
-scanout view's `touchesBegan/Moved/Ended/Cancelled` responder methods. It is a
-separate input device from pointer emulation. Each of the ten fixed slots uses
-five bytes: byte 0 bit 0 is HID Confidence, bit 1 is Tip Switch and bits 2...7
-are the contact identifier (1...10 while a touch owns the slot), followed by X
-and Y u16 in the touch surface's normalized 0…65535 coordinate space. This is
-the same flag order as Tarwin's native precision-touchpad translators. macOS
-measures indirect Y upward from the lower-left surface origin; the translator
-inverts it into Tarwin's digitizer top-down Y direction. Bytes 50...51 are the
-wrapping scan time in the descriptor's 100 µs units and byte 52 is the number
-of present contacts. Inactive slots are zero except that an end or cancellation
-first emits one tip-up snapshot in its old slot, regardless of whether the
-contact had been resting. Resting is not lifetime removal or tip removal: a
-thumb resting on the trackpad keeps its identity, contact ID and Tip Switch
-with Confidence clear, so a later active transition keeps the same slot. At
-most ten contacts are admitted; excess simultaneous contacts are ignored rather
-than overwriting live slots. `NSTouch.identity` values are compared with
-`isEqual` as AppKit requires, never by object address. Focus loss clears every
-slot and emits one empty snapshot. The public HID descriptor is a Touch Pad
-application collection whose report layout exactly matches these 53 bytes; X/Y
-are unitless because macOS exposes normalized indirect positions, not a trusted
-physical trackpad extent. Per-contact pressure and contact size are not
-invented because public AppKit does not supply them. Click, scroll and gesture
-semantics remain on the existing pointer and gesture devices. `NSTouch` has no
-public initializer and indirect touch events have no public event-tap posting
-path, so offline evidence exercises the same identity/phase contract through
-translator snapshots and scanout responder forwarding separately; only real
-trackpad hardware can produce AppKit's object-level end-to-end event stream.
 
 Reports and payloads have the same layout except the pointer conversion above.
 Driver rejects incorrect payload sizes and ignores unknown kinds.
@@ -279,8 +171,3 @@ indices publish complete records; full rings drop new records and increment
 `overruns`. The consumer should reset input state if it observes a gap/overrun.
 The frame codec, report builder and ring use no Foundation or steady-state heap
 allocation; AppKit/XPC adapters are regular Swift and may allocate.
-`HIDScaleBenchmarkTests` proves the ring push/pop round trip, overflow drops,
-pointer, keyboard, tablet, gesture, consumer-control and maximum-size touch
-translation, end-to-end ten-contact touch tracking, and malformed-frame
-rejection each cost the same after hundreds of thousands of
-operations: no scan, allocation or compaction may appear with input history.

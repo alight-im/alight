@@ -23,111 +23,15 @@ final class NeighborTests: XCTestCase {
       var other = right.address
       other[other.count - 1] = 8
       XCTAssertEqual(cache.resolve(other, now: 2), .unavailable)
-
-      // The retry deadline is when another solicitation is transmitted, not
-      // a point at which the first reply stops being evidence. A reply at
-      // that boundary completes the still-live resolution.
-      XCTAssertEqual(cache.service(now: 5), [.send(req)])
+      XCTAssertFalse(cache.confirm(ans, now: 5))  // timed out
+      XCTAssertEqual(cache.resolve(right.address, now: 5), .send(req))
       XCTAssertTrue(cache.confirm(ans, now: 6))
-      XCTAssertFalse(cache.confirm(ans, now: 7))  // already reachable; no replacement
+      XCTAssertFalse(cache.confirm(ans, now: 7))
       XCTAssertEqual(cache.resolve(right.address, now: 8), .resolved(b))
-      XCTAssertEqual(cache.state(of: right.address, now: 8), .reachable)
-    }
-  }
-
-  func testFailedResolutionConsumesItsAttemptBudget() throws {
-    for ip in ips {
-      let (left, right) = pair(ip)
-      var cache = NeighborTable(
-        interface: left, limit: 1, retryNs: 4, reachableNs: 12, attempts: 2)!
-      let req = try XCTUnwrap(left.probe(right.address))
-      XCTAssertEqual(cache.resolve(right.address, now: 1), .send(req))
-      XCTAssertEqual(cache.service(now: 5), [.send(req)])
-      XCTAssertEqual(cache.service(now: 9), [])
-      XCTAssertNil(cache.state(of: right.address, now: 9))
-      // Failure is not sticky: a later resolution starts a fresh bounded round.
-      XCTAssertEqual(cache.resolve(right.address, now: 10), .send(req))
-    }
-  }
-
-  func testNeighborUnreachabilityDetectionUsesDelayThenUnicastProbes() throws {
-    for ip in ips {
-      let (left, right) = pair(ip)
-      var cache = NeighborTable(
-        interface: left, limit: 1, retryNs: 4, reachableNs: 12, attempts: 2, delayNs: 5)!
-      let req = try XCTUnwrap(left.probe(right.address))
-      XCTAssertEqual(cache.resolve(right.address, now: 1), .send(req))
-      let ans = try XCTUnwrap(right.reply(req))
-      XCTAssertTrue(cache.confirm(ans, now: 2))
-      XCTAssertEqual(cache.nextDeadline(), 14)
-
-      // Reachability expiry does not invalidate the cached link address. The
-      // first new outbound use enters DELAY and still forwards with it.
-      XCTAssertEqual(cache.resolve(right.address, now: 15), .resolved(b))
-      XCTAssertEqual(cache.state(of: right.address, now: 15), .delay)
-      XCTAssertEqual(cache.resolve(right.address, now: 18), .resolved(b))
-
-      // When DELAY expires the probe is unicast to the cached neighbor, not
-      // a fresh broadcast/multicast resolution.
-      let probeSteps = cache.service(now: 20)
-      XCTAssertEqual(probeSteps.count, 1)
-      guard case .send(let refresh) = probeSteps[0] else {
-        return XCTFail("expected unicast refresh")
-      }
-      XCTAssertEqual(Array(refresh[0..<6]), b)
-      XCTAssertNotEqual(refresh, req)
-      if ip.count == 16 {
-        XCTAssertEqual(Array(refresh[38..<54]), right.address)
-      }
-      XCTAssertEqual(cache.state(of: right.address, now: 20), .probe)
-      XCTAssertEqual(cache.resolve(right.address, now: 21), .resolved(b))
-
-      // The solicited reply to that unicast probe restores REACHABLE.
-      let reply = try XCTUnwrap(right.reply(refresh))
-      XCTAssertTrue(cache.confirm(reply, now: 22))
-      XCTAssertEqual(cache.state(of: right.address, now: 22), .reachable)
-    }
-  }
-
-  func testNeighborProbeFailureRemovesOnlyAfterAttemptBudget() throws {
-    for ip in ips {
-      let (left, right) = pair(ip)
-      var cache = NeighborTable(
-        interface: left, limit: 1, retryNs: 4, reachableNs: 12, attempts: 2, delayNs: 5)!
-      let req = try XCTUnwrap(left.probe(right.address))
-      XCTAssertEqual(cache.resolve(right.address, now: 1), .send(req))
-      XCTAssertTrue(cache.confirm(try XCTUnwrap(right.reply(req)), now: 2))
-      XCTAssertEqual(cache.resolve(right.address, now: 15), .resolved(b))
-      guard case .send(let first)? = cache.service(now: 20).first else {
-        return XCTFail("expected first probe")
-      }
-      // A service tick before the retransmission deadline must leave the
-      // probe round intact; only deadline expiry consumes an attempt.
-      XCTAssertEqual(cache.service(now: 21), [])
-      XCTAssertEqual(cache.state(of: right.address, now: 21), .probe)
-      guard case .send(let second)? = cache.service(now: 24).first else {
-        return XCTFail("expected second probe")
-      }
-      XCTAssertEqual(first, second)
-      XCTAssertEqual(cache.service(now: 28), [])
-      XCTAssertNil(cache.state(of: right.address, now: 28))
-      XCTAssertEqual(cache.resolve(right.address, now: 29), .send(req))
-    }
-  }
-
-  func testUpperLayerForwardProgressConfirmsReachability() throws {
-    for ip in ips {
-      let (left, right) = pair(ip)
-      var cache = NeighborTable(
-        interface: left, limit: 1, retryNs: 4, reachableNs: 12, attempts: 2, delayNs: 5)!
-      XCTAssertEqual(cache.resolve(right.address, now: 1), .send(try XCTUnwrap(left.probe(right.address))))
-      XCTAssertTrue(cache.confirm(try XCTUnwrap(right.reply(try XCTUnwrap(left.probe(right.address)))), now: 2))
-      XCTAssertEqual(cache.resolve(right.address, now: 15), .resolved(b))
-      XCTAssertEqual(cache.state(of: right.address, now: 15), .delay)
-      XCTAssertTrue(cache.confirmReachability(right.address, now: 17))
-      XCTAssertEqual(cache.state(of: right.address, now: 17), .reachable)
-      XCTAssertEqual(cache.service(now: 20), [])
-      XCTAssertEqual(cache.nextDeadline(), 29)
+      XCTAssertEqual(cache.resolve(right.address, now: 18), .send(req))
+      XCTAssertEqual(cache.resolve(right.address, now: 17), .unavailable)
+      XCTAssertEqual(cache.resolve(right.address, now: 22), .send(req))
+      XCTAssertEqual(cache.resolve(right.address, now: 26), .unavailable)
     }
   }
   func checksum(_ frame: inout [UInt8]) {

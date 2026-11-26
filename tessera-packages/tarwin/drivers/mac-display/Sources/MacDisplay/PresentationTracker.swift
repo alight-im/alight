@@ -33,7 +33,6 @@ final class PresentationTracker {
     let id: HostedFrameID
     var gpuFinished = false
     var drawableDropped = false
-    var presentedTime: Double?
   }
 
   private var generation: UInt64?
@@ -67,15 +66,10 @@ final class PresentationTracker {
         finish(.discarded(id))
       } else {
         self.flight?.gpuFinished = true
-        if let time = self.flight?.presentedTime { finish(.presented(id, time: time)) }
       }
     case .drawablePresented(let time):
       if time.isFinite, time > 0, generation == id.generation, !flight.drawableDropped {
-        if flight.gpuFinished {
-          finish(.presented(id, time: time))
-        } else {
-          self.flight?.presentedTime = time
-        }
+        finish(.presented(id, time: time))
       } else if flight.gpuFinished {
         finish(.discarded(id))
       } else {

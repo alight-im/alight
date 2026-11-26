@@ -7,9 +7,6 @@ let package = Package(
   products: [
     .library(name: "TarwinIoCompletion", targets: ["TarwinIoCompletion"]),
     .library(name: "TarwinDevice", targets: ["TarwinDevice"]),
-    .library(name: "TarwinDeviceKit", targets: ["TarwinDeviceKit"]),
-    .library(name: "TarwinFirmware", targets: ["TarwinFirmware"]),
-    .library(name: "TarwinDeviceSimulation", targets: ["TarwinDeviceSimulation"]),
   ],
   dependencies: [
     .package(path: "../kcore"), .package(path: "../tarwin-boot"), .package(path: "../tarwin-ipc"),
@@ -24,29 +21,16 @@ let package = Package(
       name: "TarwinDevice",
       dependencies: [
         "TarwinIoCompletion", .product(name: "KCore", package: "kcore"),
+        .product(name: "TarwinBoot", package: "tarwin-boot"),
         .product(name: "TarwinIPC", package: "tarwin-ipc"),
         .product(name: "TarwinObject", package: "tarwin-object"),
         .product(name: "TarwinABI", package: "tarwin-syscall"),
         .product(name: "TarwinSyscall", package: "tarwin-syscall"),
-      ], swiftSettings: [.enableExperimentalFeature("SuppressedAssociatedTypes")]),
-    .target(
-      name: "TarwinFirmware",
-      dependencies: [
-        "TarwinDevice", .product(name: "KCore", package: "kcore"),
-        .product(name: "TarwinBoot", package: "tarwin-boot"),
       ]),
-    .target(
-      name: "TarwinDeviceKit",
-      dependencies: ["TarwinDevice"],
-      swiftSettings: [.enableExperimentalFeature("Volatile")]),
-    .target(
-      name: "TarwinDeviceSimulation",
-      dependencies: ["TarwinDevice", "TarwinDeviceKit"]),
     .testTarget(
       name: "TarwinDeviceTests",
       dependencies: [
-        "TarwinFirmware", "TarwinDevice", "TarwinDeviceKit", "TarwinDeviceSimulation", "TarwinIoCompletion",
-        .product(name: "KCore", package: "kcore"),
+        "TarwinDevice", "TarwinIoCompletion", .product(name: "KCore", package: "kcore"),
         .product(name: "TarwinIPC", package: "tarwin-ipc"),
       ], path: "tests/TarwinDeviceTests"),
   ]

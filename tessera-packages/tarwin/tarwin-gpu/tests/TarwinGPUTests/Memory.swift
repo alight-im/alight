@@ -2,10 +2,7 @@ import TarwinGPU
 import TarwinObject
 import XCTest
 
-func accounting(
-  entitlements: UInt64 = 0,
-  executableEntitlements: UInt64 = 0,
-  footprint: UInt64 = 16384,
+private func accounting(
   _ body: (
     inout ProcessExecution, inout HandleTable, inout JobTree, JobKey, ProcessKey,
     UnsafePointer<ObjectHeader>
@@ -14,8 +11,8 @@ func accounting(
   let ids = KoidSource()
   let policy = JobLimits(
     processes: 4, threadsPerProcess: 2, handlesPerProcess: 8,
-    footprint: footprint, cpuShare: 50, maxQos: 3, jetsamBand: 3, ioRank: 2,
-    entitlements: entitlements, denials: 0, killOnClose: false)
+    footprint: 16384, cpuShare: 50, maxQos: 3, jetsamBand: 3, ioRank: 2,
+    entitlements: 0, denials: 0, killOnClose: false)
   let root = ObjectHeader(source: ids, ownerJob: 0, kind: TarwinKind.job, maximumRights: 0)!
   let jobs = UnsafeMutableBufferPointer<JobNode>.allocate(capacity: 2)
   let members = UnsafeMutableBufferPointer<JobMember>.allocate(capacity: 2)
@@ -41,8 +38,7 @@ func accounting(
   let c = UnsafeMutableBufferPointer<HandleCell>.allocate(capacity: 1)
   let d = UnsafeMutableBufferPointer<HandleCell>.allocate(capacity: 4)
   var client = ProcessExecution(
-    header: h, job: child, tree: tree, slots: threads, cells: c, salt: 1,
-    executableEntitlements: executableEntitlements)!
+    header: h, job: child, tree: tree, slots: threads, cells: c, salt: 1)!
   let siblingKey = tree.attach(sibling.pointee, to: tree.root)!
   var driver = HandleTable(storage: d, salt: 2)!
   body(&client, &driver, &tree, child, siblingKey, UnsafePointer(sibling))
@@ -113,14 +109,11 @@ final class MemoryTests: XCTestCase {
       XCTAssertEqual(gpu.used, 0)
     }
   }
-  /// Section 22.1 rule 2 (TW-037): the handle names the client and needs no
-  /// right; what decides is that it is live and names the ledger's process.
-  func testOnlyLiveHandleForLedgerOwnerCanChargeAndNeedsNoRight() {
+  func testOnlyLiveManageHandleForLedgerOwnerCanCharge() {
     accounting { client, driver, tree, child, sibling, siblingHeader in
-      guard
-        case .installed(let wrong) = driver.install(
-          siblingHeader, rights: TarwinRights.manage | TarwinRights.inspect),
-        case .installed(let name) = driver.install(client.header, rights: 0)
+      guard case .installed(let wrong) = driver.install(siblingHeader, rights: 0x200),
+        case .installed(let inspect) = driver.install(client.header, rights: 0x100),
+        case .installed(let name) = driver.install(client.header, rights: 0x200)
       else { return XCTFail() }
       var gpu = GpuFootprint(member: client.member, limit: 100, objectLimit: 2)
       var other = GpuFootprint(member: sibling, limit: 100, objectLimit: 2)
@@ -133,6 +126,7 @@ final class MemoryTests: XCTestCase {
           retire: retire)
       }
       XCTAssertFalse(charge(wrong, 0))
+      XCTAssertFalse(charge(inspect, 0))
       XCTAssertFalse(charge(name, .max))
       XCTAssertEqual(tree.usage(child)?.footprint, 0)
       XCTAssertTrue(charge(name, 0))
@@ -150,7 +144,7 @@ final class MemoryTests: XCTestCase {
       XCTAssertTrue(gpu.release(&a, nonGpu: 0, tree: tree, isRetired: { _ in true }))
       XCTAssertFalse(charge(name, 0))  // Retired allocation cannot be resurrected.
       XCTAssertTrue(driver.close(name, retire: retire))
-      guard case .installed(let live) = driver.install(client.header, rights: 0) else {
+      guard case .installed(let live) = driver.install(client.header, rights: 0x200) else {
         return XCTFail()
       }
       XCTAssertNotEqual(live, name)
@@ -165,93 +159,6 @@ final class MemoryTests: XCTestCase {
           retire: retire))
       XCTAssertEqual(gpu.count, 0)
       XCTAssertEqual(tree.usage(tree.root)?.footprint, 0)
-    }
-  }
-
-  func testSystemMemoryBindingRequiresChargedExactDmaComposition() {
-    accounting { client, driver, tree, _, _, _ in
-      guard case .installed(let name) = driver.install(client.header, rights: 0x200) else {
-        return XCTFail()
-      }
-      let ids = KoidSource()
-      func object(_ kind: UInt32) -> UnsafeMutablePointer<ObjectHeader> {
-        let pointer = UnsafeMutablePointer<ObjectHeader>.allocate(capacity: 1)
-        pointer.initialize(
-          to: ObjectHeader(source: ids, ownerJob: 0, kind: kind, maximumRights: 0x300)!)
-        return pointer
-      }
-      let memory = object(TarwinKind.memory)
-      let otherMemory = object(TarwinKind.memory)
-      let buffer = object(TarwinKind.dmaBuffer)
-      let domain = object(TarwinKind.iommuDomain)
-      defer {
-        for pointer in [memory, otherMemory, buffer, domain] {
-          XCTAssertEqual(pointer.pointee.release(), .destroy)
-          pointer.deinitialize(count: 1)
-          pointer.deallocate()
-        }
-      }
-      guard let facts = GpuSystemMemoryMappingFacts(
-        mapping: 91, buffer: buffer.pointee.koid, memory: memory.pointee.koid,
-        domain: domain.pointee.koid, device: 55, offset: 4096, bytes: 8192,
-        ioAddress: 0x40_0000, access: .both)
-      else {
-        XCTFail("valid DMA facts rejected")
-        return
-      }
-      func validate(
-        _ allocation: borrowing GpuAllocation, memoryObject: UnsafePointer<ObjectHeader>,
-        memoryBytes: UInt64 = 12288, facts overrideFacts: GpuSystemMemoryMappingFacts? = nil
-      ) -> GpuSystemMemoryBinding? {
-        allocation.validateSystemBinding(
-          memory: memoryObject, memoryBytes: memoryBytes,
-          buffer: buffer, domain: domain, facts: overrideFacts ?? facts)
-      }
-
-      var allocation = GpuAllocation(id: 17, bytes: 8192, backing: .system)!
-      XCTAssertNil(validate(allocation, memoryObject: memory), "uncharged allocation accepted")
-      var gpu = GpuFootprint(member: client.member, limit: .max, objectLimit: 2)
-      let retire: (UnsafePointer<ObjectHeader>) -> Void = { _ in XCTFail() }
-      XCTAssertTrue(
-        gpu.charge(
-          &allocation, client: client, name: name, driver: driver.reader, nonGpu: 0,
-          tree: tree, retire: retire))
-      guard let binding = validate(allocation, memoryObject: memory) else {
-        XCTFail("charged exact DMA composition rejected")
-        return
-      }
-      XCTAssertEqual(binding.allocation, 17)
-      XCTAssertEqual(binding.mapping, 91)
-      XCTAssertEqual(binding.memory, memory.pointee.koid)
-      XCTAssertEqual(binding.buffer, buffer.pointee.koid)
-      XCTAssertEqual(binding.domain, domain.pointee.koid)
-      XCTAssertEqual(binding.device, 55)
-      XCTAssertEqual(binding.offset, 4096)
-      XCTAssertEqual(binding.bytes, 8192)
-      XCTAssertEqual(binding.ioAddress, 0x40_0000)
-      XCTAssertEqual(binding.access, .both)
-
-      XCTAssertNil(validate(allocation, memoryObject: client.header), "process object accepted")
-      XCTAssertNil(validate(allocation, memoryObject: otherMemory), "memory koid mismatch accepted")
-      XCTAssertNil(validate(allocation, memoryObject: memory, memoryBytes: 8192), "overrun accepted")
-      XCTAssertNil(validate(allocation, memoryObject: memory, memoryBytes: 0), "empty memory accepted")
-      guard let shortFacts = GpuSystemMemoryMappingFacts(
-        mapping: 92, buffer: buffer.pointee.koid, memory: memory.pointee.koid,
-        domain: domain.pointee.koid, device: 55, offset: 4096, bytes: 4096,
-        ioAddress: 0x40_0000, access: .deviceRead)
-      else { return XCTFail() }
-      XCTAssertNil(
-        validate(allocation, memoryObject: memory, facts: shortFacts),
-        "partial mapping accepted as the whole allocation")
-
-      var local = GpuAllocation(id: 18, bytes: 8192, backing: .deviceLocal)!
-      XCTAssertTrue(
-        gpu.charge(
-          &local, client: client, name: name, driver: driver.reader, nonGpu: 0,
-          tree: tree, retire: retire))
-      XCTAssertNil(validate(local, memoryObject: memory), "device-local allocation accepted")
-      XCTAssertTrue(gpu.release(&allocation, nonGpu: 0, tree: tree, isRetired: { $0 == 17 }))
-      XCTAssertNil(validate(allocation, memoryObject: memory), "retired allocation accepted")
     }
   }
 }

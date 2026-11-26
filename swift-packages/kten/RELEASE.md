@@ -1,7 +1,7 @@
-# 26.12.1
+# 26.11.2
 
 **Project:** Kten  
-**Release week:** 2026-12-01 – 2026-12-07
+**Release week:** 2026-11-09 – 2026-11-15
 
 ## Highlights
 

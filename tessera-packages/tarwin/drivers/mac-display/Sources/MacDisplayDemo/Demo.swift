@@ -30,11 +30,11 @@ private final class DemoFence: HostedFenceSink {
 
 @MainActor
 @main
-private final class Demo: NSObject, NSApplicationDelegate {
+private final class Demo: NSObject, NSApplicationDelegate, MacDisplayTransport {
   private let gpu: HostedMetalGPU
-  private let transport: MacDisplayGPUTransport
   private var output: MacDisplayOutput?
   private var window: NSWindow?
+  private var mode: HostedOutputMode?
   private var sceneGeneration: UInt64 = 0
   private var active: UInt64?
   private var placements: [HostedPlacement] = []
@@ -44,28 +44,19 @@ private final class Demo: NSObject, NSApplicationDelegate {
 
   static func main() {
     guard let device = MTLCreateSystemDefaultDevice(),
-      let gpu = HostedMetalGPU(device: device, accounting: DemoAccounting()),
-      let transport = MacDisplayGPUTransport(gpu: gpu, compositor: 7)
+      let gpu = HostedMetalGPU(device: device, accounting: DemoAccounting())
     else { print("A Metal device is required"); return }
     let app = NSApplication.shared
-    let demo = Demo(gpu: gpu, transport: transport)
+    let demo = Demo(gpu: gpu)
     app.setActivationPolicy(.regular)
     app.delegate = demo
     withExtendedLifetime(demo) { app.run() }
   }
 
-  init(gpu: HostedMetalGPU, transport: MacDisplayGPUTransport) {
-    self.gpu = gpu
-    self.transport = transport
-    super.init()
-    transport.timingHandler = { [weak self] update in self?.timing(update) }
-    transport.presentationHandler = { [weak self] result, accepted in
-      self?.presentationFinished(result, accepted: accepted)
-    }
-  }
+  init(gpu: HostedMetalGPU) { self.gpu = gpu }
 
   func applicationDidFinishLaunching(_ notification: Notification) {
-    guard let output = transport.makeOutput(id: 1) else { return }
+    guard let output = MacDisplayOutput(id: 1, device: gpu.device, transport: self) else { return }
     self.output = output
     let window = NSWindow(
       contentRect: NSRect(x: 0, y: 0, width: 720, height: 450),
@@ -81,24 +72,36 @@ private final class Demo: NSObject, NSApplicationDelegate {
 
   func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }
 
-  private func presentationFinished(_ result: HostedPresentation, accepted: Bool) {
-    if accepted, case .presented(let id, let time) = result {
+  func modeChanged(_ mode: HostedOutputMode) {
+    if gpu.configure(mode, compositor: 7) { self.mode = mode }
+  }
+
+  func outputRemoved(_ output: UInt64, generation: UInt64) {
+    gpu.removeOutput(output, generation: generation)
+    mode = nil
+  }
+
+  func presentationFinished(_ result: HostedPresentation) {
+    if gpu.finishPresentation(result), case .presented(let id, let time) = result {
       print("Presented generation \(id.generation), frame \(id.serial) at \(time)")
       sceneGeneration = id.generation
     }
     active = nil
   }
 
-  private func timing(_ update: MacDisplayTiming) {
+  func timing(_ update: MacDisplayTiming) {
     ready += gpu.pollRenders().filter { $0.phase == .rendered }.count
     if copying {
-      guard let result = transport.offerCompletedFrame(output: update.output) else { return }
+      guard let result = gpu.collect(output: update.output) else { return }
       copying = false
-      if result.frame == nil { active = nil }
+      if let frame = result.frame {
+        _ = output?.receive(frame)
+      } else {
+        active = nil
+      }
       return
     }
-    guard let mode = transport.mode(forOutput: update.output),
-      mode.generation == update.generation, mode.generation != sceneGeneration
+    guard let mode, mode.generation == update.generation, mode.generation != sceneGeneration
     else { return }
     if let generation = active {
       guard !placements.isEmpty, ready >= placements.count else { return }
@@ -113,7 +116,7 @@ private final class Demo: NSObject, NSApplicationDelegate {
       return
     }
     configuredSurfaces.removeAll {
-      gpu.retireSurface(client: $0.client, context: $0.context, surface: $0.surface, epoch: $0.epoch)
+      gpu.retireSurface(client: $0.client, surface: $0.surface, epoch: $0.epoch)
     }
     guard configuredSurfaces.isEmpty else { return }
     let now = mach_absolute_time()
@@ -128,7 +131,7 @@ private final class Demo: NSObject, NSApplicationDelegate {
     for (index, panel) in panels.enumerated() {
       let (x, y, w, h, color) = panel
       guard let (grant, _) = gpu.register(
-        client: 1, context: 4, compositor: 7, epoch: mode.generation, surface: UInt64(index + 1),
+        client: 1, compositor: 7, epoch: mode.generation, surface: UInt64(index + 1),
         width: UInt32(Double(mode.width) * w), height: UInt32(Double(mode.height) * h),
         fence: DemoFence())
       else { continue }
@@ -139,7 +142,7 @@ private final class Demo: NSObject, NSApplicationDelegate {
         operation: .clear(color), canRead: { _ in false },
         submit: {
           gpu.submit(
-            $0, client: grant.client, context: grant.context, surface: grant.surface, now: now, deadline: update.deadline)
+            $0, client: grant.client, surface: grant.surface, now: now, deadline: update.deadline)
         })
       {
         placements.append(

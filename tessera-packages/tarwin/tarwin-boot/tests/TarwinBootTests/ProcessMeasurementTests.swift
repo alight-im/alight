@@ -79,21 +79,6 @@ private struct SequencePort: TpmPort {
         if fault == 4 { result[19] = 12 }
         if fault == 5 { result[61] = 1 }
         if fault == 9 { result[22] ^= 1 }
-        if (17...23).contains(fault) {
-          let sha1 = [UInt8]([0, 4]) + [UInt8](repeating: 0x6a, count: 20)
-          let sha256 = [UInt8]([0, 11]) + expectedDigest
-          var digests = sha1 + sha256
-          var count: UInt8 = 2
-          if fault == 18 { digests = sha256 + sha256 }
-          if fault == 19 { digests = sha1; count = 1 }
-          if fault == 20 { digests = sha1 + [0, 11] + Array(expectedDigest.prefix(10)) }
-          if fault == 21 { count = 3 }
-          if fault == 22 { digests.append(0xff) }
-          if fault == 23 { digests[1] = 0xff }
-          let parameters = 4 + digests.count
-          result = [0x80, 2, 0, 0, 0, UInt8(24 + parameters), 0, 0, 0, 0,
-            0, 0, 0, UInt8(parameters), 0, 0, 0, count] + digests + auth + auth
-        }
       } else {
         result = [0x80, 2, 0, 0, 0, 19, 0, 0, 0, 0, 0, 0, 0, 0] + auth
         if fault == 2 { return 0 }
@@ -117,7 +102,7 @@ private struct SequencePort: TpmPort {
 
 @available(macOS 26, *)
 @Test func coldPCRReadRequiresTheRequestedBankIndexAndDigest() {
-  for index: UInt8 in [8, 9, 10, 11, 12] {
+  for index: UInt8 in [8, 9, 10] {
     for fault in [0, 8, 12] {
       var port = SequencePort(fault: fault, pcrMask: 1 << (index - 8))
       let match = matchesBootPCR(&port, index: index, expected: .init(repeating: 0x3c))
@@ -126,7 +111,7 @@ private struct SequencePort: TpmPort {
     }
   }
   var port = SequencePort(fault: 0)
-  for index: UInt8 in [0, 7, 13, 255] {
+  for index: UInt8 in [0, 7, 11, 255] {
     #expect(!matchesBootPCR(&port, index: index, expected: .init(repeating: 0)))
   }
   port.bytes = Array(repeating: 0, count: 61)
@@ -135,7 +120,7 @@ private struct SequencePort: TpmPort {
 }
 
 @available(macOS 26, *)
-@Test func measuresExactlyOneImageAndNeverPublishesAnAmbiguousEvent() throws {
+@Test func measuresExactlyOneImageAndNeverPublishesAnAmbiguousEvent() {
   let image = (0..<577).map { UInt8(truncatingIfNeeded: $0) }
   let spec =
     Array("Spec ID Event03".utf8) + [0] + [0, 0, 0, 0, 0, 2, 0, 2, 1, 0, 0, 0, 11, 0, 32, 0, 0]
@@ -143,24 +128,12 @@ private struct SequencePort: TpmPort {
   header[4] = 3
   header[28] = UInt8(spec.count)
   header += spec
-  let trusted = try #require(image.withUnsafeBytes { input in
-    header.withUnsafeBytes {
-      processMeasurementExpectation(image: input, log: $0, initialPCR: .init(repeating: 0x3c))
-    }
-  })
-  var shared = header + image + [UInt8](repeating: 0xa5, count: 100)
-  let sharedBefore = shared
-  var aliasState = MeasurementLog(used: UInt64(header.count), stopped: false)
-  var aliasPort = SequencePort(fault: 0)
-  #expect(!shared.withUnsafeMutableBytes { buffer in
-    measureEarlyProcess(
-      .init(rebasing: buffer[header.count..<header.count + image.count]),
-      expected: trusted, port: &aliasPort, state: &aliasState, log: buffer, label: "init probe")
-  })
-  #expect(aliasState.stopped && aliasState.used == header.count)
-  #expect(aliasPort.codes.isEmpty)
-  #expect(shared == sharedBefore)
-  for fault in Array(0...11) + Array(17...23) {
+  var digest = InlineArray<32, UInt8>(repeating: 0)
+  for i in 0..<32 { digest[i] = expectedDigest[i] }
+  let trusted = PCR10Expectation(
+    imageSHA256: digest, previousPCR: .init(repeating: 0x3c),
+    replayedPCR: replayedPCR)
+  for fault in 0...11 {
     var log = header + Array(repeating: UInt8(0xa5), count: fault == 6 ? 4 : 100)
     if fault == 7 { log[4] = 0 }
     let prefix = Array(log.prefix(header.count))
@@ -175,7 +148,7 @@ private struct SequencePort: TpmPort {
       }
     }
     let ok = run()
-    #expect(ok == (fault == 0 || fault == 17))
+    #expect(ok == (fault == 0))
     #expect(Array(log.prefix(header.count)) == prefix)
     if ok {
       #expect(port.codes == [0x17e, 0x186, 0x15c, 0x15c, 0x185, 0x17e])
@@ -183,26 +156,6 @@ private struct SequencePort: TpmPort {
       let event = log.withUnsafeBytes { EventLogFormat($0)?.event($0, at: header.count) }
       #expect(event?.pcr == 10 && event?.payload.upperBound == Int(state.used))
       if let e = event { #expect(Array(log[e.sha256..<e.sha256 + 32]) == expectedDigest) }
-
-      var unaligned = [UInt8](repeating: 0xa5, count: header.count + 104)
-      var secondPort = SequencePort(fault: 0)
-      var secondState = MeasurementLog(used: UInt64(header.count), stopped: false)
-      let unalignedOK = image.withUnsafeBytes { im in
-        unaligned.withUnsafeMutableBytes { buffer in
-          guard let base = buffer.baseAddress else { return false }
-          let offset = Int((4 - (UInt(bitPattern: base) + UInt(header.count)) % 4) % 4) + 1
-          let target = UnsafeMutableRawBufferPointer(rebasing: buffer[offset..<buffer.count])
-          for i in header.indices { target[i] = header[i] }
-          guard measureEarlyProcess(
-            im, expected: trusted, port: &secondPort, state: &secondState,
-            log: target, label: "init probe") else { return false }
-          let bytes = UnsafeRawBufferPointer(target)
-          guard let event = EventLogFormat(bytes)?.event(bytes, at: header.count) else { return false }
-          return event.pcr == 10 && event.payload.upperBound == Int(secondState.used)
-            && Array(bytes[event.sha256..<event.sha256 + 32]) == expectedDigest
-        }
-      }
-      #expect(unalignedOK)
     } else {
       #expect(state.stopped && state.used == header.count)
       let operations = port.codes
@@ -211,39 +164,5 @@ private struct SequencePort: TpmPort {
       if fault == 6 || fault == 7 { #expect(operations.isEmpty) }
       if fault == 8 { #expect(operations == [0x17e]) }
     }
-  }
-}
-
-@available(macOS 26, *)
-@Test func processMeasurementPreservesEveryActiveDigestBank() throws {
-  let image = (0..<577).map { UInt8(truncatingIfNeeded: $0) }
-  let spec = Array("Spec ID Event03".utf8) + [0]
-    + [0,0,0,0,0,2,0,2,2,0,0,0,4,0,20,0,11,0,32,0,0]
-  var log = [UInt8](repeating: 0, count: 32)
-  log[4] = 3
-  log[28] = UInt8(spec.count)
-  log += spec
-  let start = log.count
-  let expected = try #require(image.withUnsafeBytes { input in
-    log.withUnsafeBytes {
-      processMeasurementExpectation(image: input, log: $0, initialPCR: .init(repeating: 0x3c))
-    }
-  })
-  log += [UInt8](repeating: 0xa5, count: 128)
-  var state = MeasurementLog(used: UInt64(start), stopped: false)
-  var port = SequencePort(fault: 17)
-  try #require(image.withUnsafeBytes { input in
-    log.withUnsafeMutableBytes {
-      measureEarlyProcess(input, expected: expected, port: &port, state: &state, log: $0, label: "init")
-    }
-  })
-  try log.withUnsafeBytes { bytes in
-    let prefix = UnsafeRawBufferPointer(rebasing: bytes[..<Int(state.used)])
-    let format = try #require(EventLogFormat(prefix))
-    let event = try #require(format.event(prefix, at: start))
-    #expect(Array(prefix[start + 8..<start + 12]) == [2, 0, 0, 0])
-    #expect(Array(prefix[start + 12..<start + 14]) == [4, 0])
-    #expect(Array(prefix[start + 14..<start + 34]) == [UInt8](repeating: 0x6a, count: 20))
-    #expect(Array(prefix[event.sha256..<event.sha256 + 32]) == expectedDigest)
   }
 }

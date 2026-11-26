@@ -1,4 +1,3 @@
-#if os(macOS)
 import Darwin
 import Foundation
 import TarwinTaskProtocol
@@ -109,4 +108,3 @@ public struct HostedTaskCommandMappings: HostedTaskMappings, HostedLiveMemoryAcc
     }
   }
 }
-#endif

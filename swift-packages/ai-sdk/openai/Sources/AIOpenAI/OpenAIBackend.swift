@@ -473,7 +473,12 @@ private func decodeOpenAI(status: Int, body: Data, model: Model) throws -> Respo
       else { continue }
       let name = function["name"]?.stringValue ?? ""
       let arguments = function["arguments"]?.stringValue ?? "{}"
-      output.append(.call(ToolCall(id: call["id"]?.stringValue ?? "", name: name, arguments: arguments)))
+      let input: JSONValue
+      do { input = try JSONValue.parse(Data(arguments.utf8)) } catch {
+        throw AIError.malformed(
+          "Arguments for \(name) are not valid JSON: \(error.localizedDescription)")
+      }
+      output.append(.call(ToolCall(id: call["id"]?.stringValue ?? "", name: name, input: input)))
     }
   }
   let usage = openAIUsage(document["usage"])

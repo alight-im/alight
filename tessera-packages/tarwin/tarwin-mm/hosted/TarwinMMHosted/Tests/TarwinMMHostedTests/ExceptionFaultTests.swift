@@ -1,4 +1,3 @@
-#if os(macOS)
 import Darwin
 import Dispatch
 import Foundation
@@ -14,7 +13,6 @@ private final class ExceptionTestBundle {}
 
 private final class FaultSink: HostExceptionSink, @unchecked Sendable {
   let event = DispatchSemaphore(value: 0)
-  let termination = DispatchSemaphore(value: 0)
   let observed = Mutex<[HostException]>([])
   private let lock = NSLock()
   private var space: HostedAddressSpace?
@@ -27,20 +25,8 @@ private final class FaultSink: HostExceptionSink, @unchecked Sendable {
     observed.withLock { $0.append(exception) }
     defer { event.signal() }
     return lock.withLock {
-      guard let space else { return .terminate }
-      switch Result(catching: { try space.resumeAfterFileFault(exception) }) {
-      case .success(let disposition): return disposition ?? .terminate
-      case .failure(let error):
-        Issue.record("unable to handle file fault: \(error)")
-        return .terminate
-      }
+      return (try? space?.resumeAfterFileFault(exception)) ?? .terminate
     }
-  }
-
-  func taskTerminationFinished(_ exception: HostException, status: Int32) {
-    #expect(status == KERN_SUCCESS)
-    #expect(exception.handlingError == KERN_SUCCESS)
-    termination.signal()
   }
 }
 
@@ -80,7 +66,6 @@ private final class FaultSink: HostExceptionSink, @unchecked Sendable {
     stack: guardPage - 16, tls: stack)).get().status == KERN_SUCCESS)
   try #require(try child.command(.resumeThread(id: 1)).get().status == KERN_SUCCESS)
   try #require(sink.event.wait(timeout: .now() + .seconds(5)) == .success)
-  try #require(sink.termination.wait(timeout: .now() + .seconds(5)) == .success)
   let fault = try #require(sink.observed.withLock { $0.first })
   #expect(fault.kind == .badAccess)
   #expect(fault.faultAddress == guardPage)
@@ -174,4 +159,3 @@ private final class FaultSink: HostExceptionSink, @unchecked Sendable {
   } while DispatchTime.now() < deadline
   #expect(value == 42)
 }
-#endif

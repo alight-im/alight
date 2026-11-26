@@ -34,8 +34,8 @@ import Testing
   #expect(userRegion(0x1_0000_0000, length: 16384, pageSize: 16384, userBits: 47) == 1)
   for page: UInt64 in [4096, 16384] {
     for bits: UInt8 in [47, 56] {
-      let edge = ordinaryMappingRegionBase
-      #expect(userRegion(1 << 32, length: page, pageSize: page, userBits: bits) == 1)
+      let edge: UInt64 = 1 << 43
+      #expect(userRegion(1 << 40, length: page, pageSize: page, userBits: bits) == 1)
       #expect(userRegion(edge - page, length: page, pageSize: page, userBits: bits) == 1)
       #expect(userRegion(edge - page, length: 2 * page, pageSize: page, userBits: bits) == 0)
       #expect(userRegion(edge, length: page, pageSize: page, userBits: bits) == 2)

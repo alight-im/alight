@@ -34,38 +34,18 @@ public enum HostedJetsamResult: Equatable {
 public struct HostedPressureAddressSpace {
   public let id: UInt64
   public let band: UInt8
-  /// Kernel memory charged to the process beyond what its address space
-  /// holds (page tables, handles, objects, IPC buffers — §13.13). It is
-  /// part of the footprint jetsam limits and the victim order compares,
-  /// and of nothing reclamation can release.
-  public let additionalFootprint: UInt64
   public let limit: UInt64
   public let space: HostedAddressSpace
 
-  public init(
-    id: UInt64, band: UInt8, additionalFootprint: UInt64, limit: UInt64,
-    space: HostedAddressSpace
-  ) {
+  public init(id: UInt64, band: UInt8, limit: UInt64, space: HostedAddressSpace) {
     self.id = id
     self.band = band
-    self.additionalFootprint = additionalFootprint
     self.limit = limit
     self.space = space
   }
 
-  public init(id: UInt64, band: UInt8, limit: UInt64, space: HostedAddressSpace) {
-    self.init(id: id, band: band, additionalFootprint: 0, limit: limit, space: space)
-  }
-
-  /// §13.13: the memory the space holds plus the kernel memory charged to
-  /// the process.
-  public var footprint: UInt64 {
-    let sum = space.footprint.addingReportingOverflow(additionalFootprint)
-    return sum.overflow ? UInt64.max : sum.partialValue
-  }
-
   public var process: HostedPressureProcess {
-    HostedPressureProcess(id: id, band: band, footprint: footprint, limit: limit)
+    HostedPressureProcess(id: id, band: band, footprint: space.footprint, limit: limit)
   }
 }
 
@@ -93,8 +73,8 @@ public enum HostedJetsam {
     reclaimed: () throws -> Bool, terminate: (HostedJetsamEvent) throws -> Void
   ) rethrows -> HostedJetsamResult {
     guard level != .normal else { return .noAction }
-    let ordered = processes.filter { $0.id != 0 && $0.band < 6 }.sorted {
-      $0.band != $1.band ? $0.band < $1.band : $0.id < $1.id
+    let ordered = processes.filter { $0.id != 0 && $0.band <= 6 }.sorted {
+      $0.band != $1.band ? $0.band > $1.band : $0.id < $1.id
     }
     for process in ordered { signal(process.id, level) }
     let enough = try reclaimed()
@@ -109,8 +89,8 @@ public enum HostedJetsam {
   ) throws -> HostedJetsamResult {
     guard level != .normal else { return .noAction }
     let spaces = addressSpaces.filter { $0.id != 0 }
-    let eligible = spaces.filter { $0.band < 6 }.sorted {
-      $0.band != $1.band ? $0.band < $1.band : $0.id < $1.id
+    let eligible = spaces.filter { $0.band <= 6 }.sorted {
+      $0.band != $1.band ? $0.band > $1.band : $0.id < $1.id
     }
     for space in eligible { signal(space.id, level) }
     if try reclaimed() { return .noAction }

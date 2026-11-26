@@ -3,20 +3,12 @@ import PackageDescription
 
 let package = Package(
   name: "TarwinDebugImage",
-  platforms: [.macOS("26.0")],
-  products: [
-    .library(name: "TarwinDebugImage", targets: ["TarwinDebugImage"]),
-    .executable(name: "tarwin-dump-inspect", targets: ["tarwin-dump-inspect"]),
-  ],
+  products: [.library(name: "TarwinDebugImage", targets: ["TarwinDebugImage"])],
+  dependencies: [],
   targets: [
-    .target(name: "TarwinDebugImage"),
-    .target(name: "TarwinDumpInspect", dependencies: ["TarwinDebugImage"]),
-    .executableTarget(name: "tarwin-dump-inspect", dependencies: ["TarwinDumpInspect"]),
+    .target(name: "TarwinDebugImage", dependencies: []),
     .testTarget(
-      name: "TarwinDebugImageTests",
-      dependencies: [
-        "TarwinDebugImage", "TarwinDumpInspect",
-      ],
+      name: "TarwinDebugImageTests", dependencies: ["TarwinDebugImage"],
       path: "tests/TarwinDebugImageTests"),
   ]
 )

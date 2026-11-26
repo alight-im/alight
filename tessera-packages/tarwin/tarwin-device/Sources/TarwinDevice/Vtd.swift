@@ -11,7 +11,7 @@ public protocol VtdTableMemory: ~Copyable {
 /// pass-through, large-page, ATS, PRI, PASID or peer assignment support.
 public struct VtdDomain: ~Copyable {
   public let root: UInt64, id: UInt16
-  let maximum: UInt64
+  private let maximum: UInt64
   public init?<M: VtdTableMemory & ~Copyable>(id: UInt16, physicalBits: UInt8, memory: inout M) {
     guard id != 0, (32...52).contains(physicalBits) else { return nil }
     let maximum = (UInt64(1) << physicalBits) - 1
@@ -20,10 +20,10 @@ public struct VtdDomain: ~Copyable {
     self.id = id
     self.maximum = maximum
   }
-  static func page(_ p: UInt64, _ maximum: UInt64) -> Bool {
+  private static func page(_ p: UInt64, _ maximum: UInt64) -> Bool {
     p != 0 && (p & 4095) == 0 && p <= maximum - 4095
   }
-  func leaf<M: VtdTableMemory & ~Copyable>(_ iova: UInt64, create: Bool, memory: inout M)
+  private func leaf<M: VtdTableMemory & ~Copyable>(_ iova: UInt64, create: Bool, memory: inout M)
     -> UInt64?
   {
     guard iova != 0, iova & 4095 == 0, iova < (1 << 39) else { return nil }
@@ -45,27 +45,6 @@ public struct VtdDomain: ~Copyable {
       shift -= 9
     }
     return level + ((iova >> 12) & 511) * 8
-  }
-  /// What the domain holds at `iova`, read without changing anything. A
-  /// missing table on the way down is a vacant page; an entry of a shape
-  /// this domain never writes is damage.
-  public func leaf<M: VtdTableMemory & ~Copyable>(iova: UInt64, memory: inout M) -> DmaLeaf {
-    guard iova != 0, iova & 4095 == 0, iova < (1 << 39) else { return .damaged }
-    var level = root
-    var shift = 30
-    while shift > 12 {
-      guard let entry = memory.word(level + ((iova >> shift) & 511) * 8) else { return .damaged }
-      if entry == 0 { return .vacant }
-      let next = entry & ~UInt64(4095)
-      guard entry & 4095 == 3, Self.page(next, maximum) else { return .damaged }
-      level = next
-      shift -= 9
-    }
-    guard let word = memory.word(level + ((iova >> 12) & 511) * 8) else { return .damaged }
-    if word == 0 { return .vacant }
-    let frame = word & ~UInt64(3)
-    guard Self.page(frame, maximum) else { return .damaged }
-    return word & 3 != 0 ? .live(frame) : .detached(frame)
   }
   /// The slot/domain owner supplies only a currently pinned, authorized frame.
   /// An existing entry cannot be widened or overwritten. Do not reuse a

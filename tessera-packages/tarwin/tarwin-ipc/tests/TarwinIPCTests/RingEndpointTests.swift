@@ -7,15 +7,15 @@ final class SharedMemory: @unchecked Sendable {
   let raw: UnsafeMutableRawPointer
   let cells: UnsafeMutableBufferPointer<Atomic<UInt32>>
   var view: UnsafeBufferPointer<Atomic<UInt32>> { UnsafeBufferPointer(cells) }
-  init(stride: Int, count: UInt32 = 64) {
-    let bytes = 4096 + 2 * Int(count) * stride
+  init(stride: Int) {
+    let bytes = 4096 + 128 * stride
     raw = .allocate(byteCount: bytes, alignment: 4096)
     cells = .init(
       start: raw.bindMemory(to: Atomic<UInt32>.self, capacity: bytes / 4), count: bytes / 4)
     for i in cells.indices { cells.initializeElement(at: i, to: Atomic(0)) }
     cells[0].store(RingFormat.magic, ordering: .relaxed)
     cells[1].store(1, ordering: .relaxed)
-    cells[2].store(count, ordering: .relaxed)
+    cells[2].store(64, ordering: .relaxed)
     cells[3].store(UInt32(stride), ordering: .relaxed)
   }
   deinit {
@@ -52,40 +52,6 @@ final class RingEndpointTests: XCTestCase {
       XCTAssertEqual(r.words[0], 64)
       XCTAssertEqual(m.cells[16].load(ordering: .relaxed), 0)  // submission ring untouched
     }
-  }
-
-  func testRingEntryCountLimitsAreEnforcedBeforeInitialization() {
-    func storageBytes(_ count: UInt32) -> Int {
-      Int(RingFormat.records) + 2 * Int(count) * 64
-    }
-    let small = UnsafeMutableRawPointer.allocate(byteCount: storageBytes(32), alignment: 4096)
-    defer { small.deallocate() }
-    XCTAssertNil(
-      RingMapping(
-        initializing: UnsafeMutableRawBufferPointer(start: small, count: storageBytes(32)),
-        count: 32, stride: 64))
-
-    let oversized = UnsafeMutableRawPointer.allocate(byteCount: storageBytes(131_072), alignment: 4096)
-    defer { oversized.deallocate() }
-    XCTAssertNil(
-      RingMapping(
-        initializing: UnsafeMutableRawBufferPointer(start: oversized, count: storageBytes(131_072)),
-        count: 131_072, stride: 64))
-
-    let largest = UnsafeMutableRawPointer.allocate(byteCount: storageBytes(65_536), alignment: 4096)
-    defer { largest.deallocate() }
-    let mapping = RingMapping(
-      initializing: UnsafeMutableRawBufferPointer(start: largest, count: storageBytes(65_536)),
-      count: 65_536, stride: 64)
-    XCTAssertNotNil(mapping)
-    guard let mapping, var producer = mapping.endpoint(completion: false, producer: true),
-      var consumer = mapping.endpoint(completion: false, producer: false)
-    else { return XCTFail("largest legal ring did not attach") }
-    var record = RingRecord()
-    record.words[0] = 99
-    XCTAssertEqual(producer.push(record), .transferred(notifyPeer: false))
-    XCTAssertEqual(consumer.pop(into: &record), .transferred(notifyPeer: false))
-    XCTAssertEqual(record.words[0], 99)
   }
 
   func testJumpingPeerCursorPermanentlyFailsClosed() {

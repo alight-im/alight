@@ -6,7 +6,7 @@ import VirtioGuest
 // in the synthetic q35 PCI hole before handing the snapshot to the driver.
 // This harness never opens a host device or maps host PCI configuration.
 func pciTransport(
-  _ q: QTest, type: UInt16, instance: Int, supported: UInt64,
+  _ q: QTest, type: UInt16, instance: Int, supported: UInt32,
   queues: [QueueMemory]
 ) throws -> DeviceTransport {
   let bdf = try q.requester(type: type, instance: instance)
@@ -89,7 +89,7 @@ func assignTestBars(_ q: QTest, bdf: UInt16, identity: UInt32) throws -> (
   return (config, bars, sizes)
 }
 private func startVirtio(
-  _ q: QTest, type: UInt16, supported: UInt64, queues: [QueueMemory], bars: [UInt64],
+  _ q: QTest, type: UInt16, supported: UInt32, queues: [QueueMemory], bars: [UInt64],
   windows: TransportWindows
 ) throws -> DeviceTransport {
   let common = bars[Int(windows.common.bar)] + windows.common.offset
@@ -97,10 +97,7 @@ private func startVirtio(
   let read: (UInt32, UInt32) -> UInt32 = { UInt32(q.read(width($1), common + UInt64($0))) }
   let write: (UInt32, UInt32, UInt32) -> Void = { q.write(width($1), common + UInt64($0), $2) }
   let end = ContinuousClock.now + .seconds(2)
-  let netBits: ((UInt64) -> UInt64)? = type == 1
-    ? { NetConfiguration.deviceBits(offered: $0) } : nil
-  guard case .negotiated(let features) = negotiatePci(
-    supported, read, write, deviceBitsForOffered: netBits, { .now >= end })
+  guard case .negotiated(let features) = negotiatePci(supported, read, write, { .now >= end })
   else { throw q.error ?? Failure("PCI negotiation failed") }
   var notifications = [UInt64]()
   for (i, memory) in queues.enumerated() {
@@ -115,7 +112,6 @@ private func startVirtio(
   return DeviceTransport(
     features: features, configBytes: windows.config.length, generation: { read(21, 1) },
     config: { UInt8(q.read("b", cfgBase + UInt64($0))) },
-    writeConfig: { q.write("b", cfgBase + UInt64($0), $1) },
     notify: { q.write("w", notifications[$0], UInt16($0)) },
     acknowledge: { _ = q.read("b", isr) })
 }
@@ -153,8 +149,7 @@ func enumerateQ35(_ q: QTest) throws -> [RegistryNode] {
       location: location(p), parent: p.parent < 0 ? nil : location(functions[p.parent]),
       stable: StableDeviceID(high: 1, low: UInt64(p.bus << 8 | p.device << 3 | p.functionNumber)),
       identity: UInt64(p.identity), deviceClass: p.classRevision >> 8,
-      group: UInt64(p.bus << 8 | p.device << 3 | p.functionNumber) + 1, mmio: [],
-      wiredInterrupts: 0, powerStates: DevicePowerState.d0.bit, wakeCapable: false)
+      group: nil, mmio: [], wiredInterrupts: 0, powerStates: 0, wakeCapable: false)
   }
   var r = HardwareRegistry(limit: 4096)!
   var provider = InventoryOnly()

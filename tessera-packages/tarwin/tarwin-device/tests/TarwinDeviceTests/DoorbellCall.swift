@@ -137,7 +137,7 @@ final class DoorbellCallTests: XCTestCase {
       return n
     }
     let range = name(3, 528)
-    let target = name(2, 0)
+    let target = name(2, 512)
     let weak = name(3, 16)
     let other = name(4, 528)
     var provider = DoorbellGrantCall(caller)

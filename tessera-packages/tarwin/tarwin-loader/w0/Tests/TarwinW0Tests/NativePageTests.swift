@@ -13,19 +13,6 @@ func checkExecutablePages(_ kernel: W0Kernel, machine: UInt16) throws {
   func build(_ buffer: UnsafeMutableBufferPointer<BlakeCv>) -> NativePageIndex? {
     NativePageIndex(file: k, image: kernel.image, storage: buffer)
   }
-  let originalFile = Array(k)
-  let rawBase = try XCTUnwrap(k.baseAddress)
-  let alignment = MemoryLayout<BlakeCv>.alignment
-  let displacement = Int((UInt(alignment) - UInt(bitPattern: rawBase) % UInt(alignment)) % UInt(alignment))
-  let storageBytes = count * MemoryLayout<BlakeCv>.stride
-  guard displacement <= k.count, storageBytes <= k.count - displacement else {
-    XCTFail("fixture cannot hold the aliased cache")
-    return
-  }
-  let alias = UnsafeMutableRawPointer(mutating: rawBase).advanced(by: displacement)
-    .assumingMemoryBound(to: BlakeCv.self)
-  XCTAssertNil(build(UnsafeMutableBufferPointer(start: alias, count: count)))
-  XCTAssertEqual(Array(k), originalFile)
   let index = try nodes.withUnsafeMutableBufferPointer { b in
     XCTAssertNil(build(UnsafeMutableBufferPointer(rebasing: b.dropLast())))
     return try XCTUnwrap(build(b))
@@ -61,9 +48,6 @@ func checkExecutablePages(_ kernel: W0Kernel, machine: UInt16) throws {
       continue
     }
     let rx = try XCTUnwrap(descriptor)
-    let wrappingFile = UnsafeRawBufferPointer(start: UnsafeRawPointer(bitPattern: UInt.max - 3), count: k.count)
-    XCTAssertNil(NativeExecutableSegment(
-      file: wrappingFile, image: kernel.image, programHeader: at, index: index))
     XCTAssertNil(rx.fileOffset(pageRVA: rx.rva + 1))
     XCTAssertNil(rx.fileOffset(pageRVA: rx.rva + ((rx.fileBytes + size - 1) / size * size)))
     let start = u64(8)
@@ -72,50 +56,9 @@ func checkExecutablePages(_ kernel: W0Kernel, machine: UInt16) throws {
       pages += 1
       let used = try XCTUnwrap(emit(offset, capacity))
       XCTAssertGreaterThan(used, 0)
-      output = Array(repeating: 0xa5, count: capacity)
       XCTAssertNil(emit(offset, used - 1))
-      XCTAssertTrue(output.allSatisfy { $0 == 0xa5 })
       XCTAssertEqual(emit(offset, used), used)
-      if pages == 1 {
-        let before = nodes.withUnsafeBufferPointer { Array(UnsafeRawBufferPointer($0)) }
-        let aliasResult = nodes.withUnsafeMutableBufferPointer { storage in
-          index.witnesses(
-            offset: offset, pageSize: size, nodes: UnsafeBufferPointer(storage),
-            into: UnsafeMutableRawBufferPointer(storage))
-        }
-        XCTAssertNil(aliasResult)
-        XCTAssertEqual(nodes.withUnsafeBufferPointer { Array(UnsafeRawBufferPointer($0)) }, before)
-      }
-      var unaligned = [UInt8](repeating: 0, count: used + 4)
-      var scratchOffset = 0
-      let unalignedUsed = nodes.withUnsafeBufferPointer { n in
-        unaligned.withUnsafeMutableBytes { buffer in
-          guard let base = buffer.baseAddress else { return nil as Int? }
-          scratchOffset = Int((4 - UInt(bitPattern: base) % 4) % 4) + 1
-          return index.witnesses(
-            offset: offset, pageSize: size, nodes: n,
-            into: .init(rebasing: buffer[scratchOffset..<(scratchOffset + used)]))
-        }
-      }
-      XCTAssertEqual(unalignedUsed, used)
-      XCTAssertEqual(
-        Array(unaligned[scratchOffset..<(scratchOffset + used)]), Array(output.prefix(used)))
       var frame = Array(k[Int(offset)..<Int(offset + size)])
-      if pages == 1 {
-        let badFrame = UnsafeMutableBufferPointer(
-          start: UnsafeMutablePointer<UInt8>(bitPattern: UInt.max - 3), count: Int(size))
-        let badWitness = UnsafeBufferPointer(
-          start: UnsafePointer<UInt8>(bitPattern: UInt.max - 3), count: 32)
-        frame.withUnsafeBufferPointer {
-          XCTAssertFalse(verifyFilePage($0, badWitness, index.canonicalSize, offset, size, index.root))
-        }
-        output.withUnsafeBufferPointer {
-          let witnesses = UnsafeBufferPointer(rebasing: $0.prefix(used))
-          XCTAssertFalse(verifyFilePage(
-            UnsafeBufferPointer(badFrame), witnesses, index.canonicalSize, offset, size, index.root))
-          XCTAssertFalse(rx.prepare(pageRVA: rx.rva, frame: badFrame, witnesses: witnesses))
-        }
-      }
       func verify() -> Bool {
         frame.withUnsafeBufferPointer { f in
           output.withUnsafeBufferPointer {

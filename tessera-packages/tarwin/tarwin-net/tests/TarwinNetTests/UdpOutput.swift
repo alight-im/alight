@@ -19,38 +19,6 @@ final class UdpOutputTests: XCTestCase {
     XCTAssertTrue(udpOutput(route, [97, 98, 99, 100]) == OutputResult.tooLarge)
   }
 
-
-  func testV6DscpUsesTrafficClassFieldLayout() {
-    let source: [UInt8] = [0x20, 1, 0xd, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]
-    let destination: [UInt8] = [0x20, 1, 0xd, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2]
-    let route = UdpRoute(
-      family: .v6, source: source, destination: destination, sourcePort: 1234,
-      destinationPort: 5678, hops: 64, mtu: 1280, dscp: 46)
-    guard case .packet(let bytes) = udpOutput(route, [1]) else {
-      return XCTFail("no packet")
-    }
-    // DSCP 46 is traffic class 0xb8: high nibble in byte 0, low nibble in
-    // byte 1's high half. The ECN low bits stay zero for UDP here.
-    XCTAssertEqual(bytes[0] & 0x0f, 0x0b)
-    XCTAssertEqual(bytes[1], 0x80)
-  }
-
-  func testTcpPathCombinesDscpWithEcnInV6TrafficClass() {
-    let source: [UInt8] = [0x20, 1, 0xd, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]
-    let destination: [UInt8] = [0x20, 1, 0xd, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2]
-    guard let path = TcpPath(
-      local: source, remote: destination, localPort: 1234, remotePort: 5678, mtu: 1280,
-      hops: 42, dscp: 46)
-    else { return XCTFail("path rejected") }
-    let bytes = path.encode(1, 0, 2, 1024, [], [], mark: .ect1)
-    // DSCP 46 plus ECT(1) is traffic class 0xb9. The ECN bits remain
-    // visible to the congestion machinery rather than being overwritten.
-    XCTAssertEqual(bytes[0] & 0x0f, 0x0b)
-    XCTAssertEqual(bytes[1], 0x90)
-    XCTAssertEqual(bytes[7], 42)
-    XCTAssertEqual(ipEcn(bytes), .ect1)
-  }
-
   func testRegisteredReceiveRemainsPendingOnPolicyDenial() {
     let addr: [UInt8] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]
     let route = UdpRoute(

@@ -16,17 +16,10 @@ import TarwinBoot
         m.load(fromByteOffset: 16, as: UInt.self) >= 36,
         let info = m.load(fromByteOffset: 8, as: UnsafeRawPointer?.self),
         info.load(as: UInt32.self) == 0,
-        // Decision BO-082: a bit-mask mode whose masks are one of the two
-        // linear layouts is handed over as that layout.
-        let format = graphicsOutputPixelFormat(
-          info.load(fromByteOffset: 12, as: UInt32.self),
-          red: info.load(fromByteOffset: 16, as: UInt32.self),
-          green: info.load(fromByteOffset: 20, as: UInt32.self),
-          blue: info.load(fromByteOffset: 24, as: UInt32.self)),
         let mode = DisplayMode(width: info.load(fromByteOffset: 4, as: UInt32.self),
           height: info.load(fromByteOffset: 8, as: UInt32.self),
           stride: info.load(fromByteOffset: 32, as: UInt32.self),
-          format: format,
+          format: info.load(fromByteOffset: 12, as: UInt32.self),
           capacity: m.load(fromByteOffset: 32, as: UInt64.self))
       else { return nil }
       let base = m.load(fromByteOffset: 24, as: UInt64.self)

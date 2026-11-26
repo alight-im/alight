@@ -16,14 +16,7 @@ public struct AdrenoGPUFacts: Equatable, @unchecked Sendable {
   public let chipID: UInt64
   public let gpuAddresses: DeviceRange
   public let page: UInt64
-  /// On-chip tile memory extent in the GPU's own address space. Reported so a
-  /// client of the KMetal kernel contract can build its device facts; the
-  /// provider never places a ring, memstore or buffer inside it.
-  public let gmemBase: UInt64
-  public let gmemBytes: UInt64
   public let counterHz: UInt64?
-  /// Meaningful low bits of the always-on counter, if the profile knows them.
-  public let counterBits: Int?
 }
 
 public struct AdrenoGPUGrant: @unchecked Sendable {
@@ -82,11 +75,6 @@ public final class AdrenoGPUProvider: Sendable {
   private struct State {
     var buffers: [UInt64: Buffer] = [:]
     var fixed: [DmaRetirement] = []
-    /// Closed buffers whose DMA retirement has not released yet. Keeping this
-    /// work list separate means completion polling never scans unrelated live
-    /// buffers; entries leave it only when released or made unretirable by
-    /// device loss.
-    var retirementOrder: [UInt64] = []
     var nextHandle: UInt64 = 0
     var submitted: UInt64 = 0
     var completed: UInt64 = 0
@@ -113,32 +101,21 @@ public final class AdrenoGPUProvider: Sendable {
     let ringBytes = profile.ringBytes
     guard candidate.chipID == profile.chipID, profile.gpuAddresses.valid(), profile.page >= 4096,
       profile.page & (profile.page - 1) == 0, ringBytes >= 4096, ringBytes & (ringBytes - 1) == 0,
-      UInt64(ringBytes) % profile.page == 0, ringBytes / 8 <= 1 << 31,
-      // A profile that cannot say where the tile memory sits, or claims a
-      // counter width no register can have, is malformed: refuse it before
-      // touching the platform.
-      DeviceRange(base: profile.gmemBase, length: profile.gmemBytes).valid(),
-      profile.counterBits.map({ (1...64).contains($0) }) ?? true
+      UInt64(ringBytes) % profile.page == 0, ringBytes / 8 <= 1 << 31
     else { throw .invalidArgument }
     guard platform.mapRegisters(candidate.registers) else { throw .system(Self.EIO) }
     self.platform = platform
     self.profile = profile
     facts = AdrenoGPUFacts(
       chipID: profile.chipID, gpuAddresses: profile.gpuAddresses, page: profile.page,
-      gmemBase: profile.gmemBase, gmemBytes: profile.gmemBytes,
-      counterHz: profile.counterHz, counterBits: profile.counterBits)
+      counterHz: profile.counterHz)
     var fixed: [DmaRetirement] = []
-    // GMEM occupies its own extent of the GPU's address space; nothing the
-    // provider places may overlap it whether or not it intersects the DMA
-    // aperture the profile grants for client memory.
-    let gmem = DeviceRange(base: profile.gmemBase, length: profile.gmemBytes)
     let ringMap = try Self.map(
-      platform, profile, occupied: [gmem], bytes: UInt64(ringBytes), cache: .writeCombined,
+      platform, profile, occupied: [], bytes: UInt64(ringBytes), cache: .writeCombined,
       access: .deviceRead)
     fixed.append(ringMap.1)
     let storeMap = try Self.map(
-      platform, profile, occupied: [gmem, Self.range(ringMap.1)], bytes: profile.page,
-      cache: .uncached,
+      platform, profile, occupied: [Self.range(ringMap.1)], bytes: profile.page, cache: .uncached,
       access: .both)
     fixed.append(storeMap.1)
     ring = ringMap.0
@@ -210,8 +187,7 @@ public final class AdrenoGPUProvider: Sendable {
   }
 
   private func occupied(_ state: State) -> [DeviceRange] {
-    [DeviceRange(base: profile.gmemBase, length: profile.gmemBytes)]
-      + state.fixed.map(Self.range) + state.buffers.values.map { Self.range($0.retirement) }
+    state.fixed.map(Self.range) + state.buffers.values.map { Self.range($0.retirement) }
   }
 
   public func createBuffer(length: UInt64, cache: AdrenoCacheMode, gpuReadOnly: Bool)
@@ -243,34 +219,15 @@ public final class AdrenoGPUProvider: Sendable {
       guard var buffer = state.buffers[handle], !buffer.closed else { throw .unknownHandle }
       buffer.closed = true
       state.buffers[handle] = buffer
-      state.retirementOrder.append(handle)
       reap(&state)
     }
   }
 
   /// Retires closed buffers whose jobs are done. A step that fails leaves the
   /// buffer in place (phase kept, address reserved, charge held) for the next pass.
-  /// The walk covers only retirement work created by `closeBuffer`; live client
-  /// buffers are not retirement evidence and must not make every completed wait
-  /// cost proportional to how many allocations the session is keeping open.
   private func reap(_ state: inout State) {
-    var index = 0
-    while index < state.retirementOrder.count {
-      let handle = state.retirementOrder[index]
-      guard var buffer = state.buffers[handle], buffer.closed else {
-        removeRetirementCandidate(&state, at: index)
-        continue
-      }
-      if buffer.lastUse == .max {
-        // Device loss made retirement indeterminate; the trusted slot drain
-        // owns the still-charged storage now, so this is no longer retry work.
-        removeRetirementCandidate(&state, at: index)
-        continue
-      }
-      guard buffer.lastUse <= state.completed else {
-        index += 1
-        continue
-      }
+    for (handle, var buffer) in state.buffers
+    where buffer.closed && buffer.lastUse <= state.completed {
       let p = platform
       let released = buffer.retirement.retire(
         p.detach, p.invalidateIo, p.invalidateAtcs, p.drainWrites, p.releasePin)
@@ -278,21 +235,10 @@ public final class AdrenoGPUProvider: Sendable {
         state.buffers[handle] = nil
         p.closeMemory(buffer.memory.koid)
         p.refund(buffer.memory.koid, bytes: buffer.memory.bytes)
-        removeRetirementCandidate(&state, at: index)
       } else {
         state.buffers[handle] = buffer
-        index += 1
       }
     }
-  }
-
-  /// Retirement order is not semantic: independent DMA teardowns may finish in
-  /// any order, so removal swaps in the last pending candidate rather than
-  /// shifting the whole work list.
-  private func removeRetirementCandidate(_ state: inout State, at index: Int) {
-    let last = state.retirementOrder.count - 1
-    if index != last { state.retirementOrder.swapAt(index, last) }
-    state.retirementOrder.removeLast()
   }
 
   private func validate(_ job: AdrenoGPUJob, _ state: State) throws(AdrenoGPUStatus) {
@@ -384,14 +330,6 @@ public final class AdrenoGPUProvider: Sendable {
   private func quarantine(_ state: inout State) {
     for (handle, buffer) in state.buffers where buffer.lastUse > state.completed {
       state.buffers[handle]!.lastUse = .max
-    }
-    // Quarantined references can never become retirement evidence again. They
-    // remain in `buffers` as charged, pinned loss state for the trusted slot
-    // drain, but leave the retry work list so post-loss closes stay bounded.
-    let buffers = state.buffers
-    state.retirementOrder.removeAll { handle in
-      guard let buffer = buffers[handle] else { return true }
-      return buffer.lastUse == .max
     }
   }
 

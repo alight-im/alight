@@ -1,16 +1,6 @@
 import Foundation
 #if os(Windows)
 import WinSDK
-#elseif canImport(Darwin)
-import Darwin
-#elseif canImport(Glibc)
-import Glibc
-#elseif canImport(Musl)
-import Musl
-#elseif canImport(Bionic)
-import Bionic
-#elseif canImport(WASILibc)
-import WASILibc
 #endif
 
 /// The durable file inventory and last sequence number for one database.
@@ -143,9 +133,27 @@ internal enum ManifestFile {
   /// Writes and syncs a complete replacement manifest before installing it.
   static func store(_ manifest: Manifest, in directory: URL) throws {
     let current = directory.appendingPathComponent(name, isDirectory: false)
-    do { try DurableFile.store(Data(manifest.text().utf8), at: current) }
-    catch let error as KwiftDBError { throw error }
-    catch { throw KwiftDBError.io("could not store the manifest in \(directory.path): \(error)") }
+    let next = directory.appendingPathComponent(self.next, isDirectory: false)
+    let manager = FileManager.default
+    do {
+      if manager.fileExists(atPath: next.path) { try manager.removeItem(at: next) }
+      guard manager.createFile(atPath: next.path, contents: Data(manifest.text().utf8)) else {
+        throw KwiftDBError.io("could not create \(next.path)")
+      }
+      let file = try FileHandle(forUpdating: next)
+      try file.synchronize()
+      try file.close()
+      if manager.fileExists(atPath: current.path) {
+        _ = try manager.replaceItemAt(current, withItemAt: next)
+      } else {
+        try manager.moveItem(at: next, to: current)
+      }
+      try synchronizeDirectory(directory)
+    } catch let error as KwiftDBError {
+      throw error
+    } catch {
+      throw KwiftDBError.io("could not store the manifest in \(directory.path): \(error)")
+    }
   }
 }
 

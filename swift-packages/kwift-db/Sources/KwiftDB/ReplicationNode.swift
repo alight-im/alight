@@ -1,5 +1,4 @@
 import Foundation
-import Logging
 
 /// The current consensus role of one replication member.
 public enum ReplicationRole: Sendable, Equatable {
@@ -55,14 +54,6 @@ public enum ReplicationTuning {
   public static let election: Duration = .milliseconds(1_500)
   /// Base election timeout expressed in seconds for Foundation date arithmetic.
   public static let electionSeconds = 1.5
-  /// Largest key-plus-value content one snapshot piece carries, unless one
-  /// pair alone is larger. The piece format counts pairs in its offset; this
-  /// byte budget bounds the wire frame and scan memory instead.
-  static let snapshotChunkBytes = 256 * 1_024
-  /// Largest stored key-plus-value content one append carries, unless one
-  /// entry alone is larger. Entries are atomic, so the budget bounds the frame
-  /// without splitting an indivisible batch.
-  static let appendChunkBytes = 256 * 1_024
 }
 
 /// A single-member and Raft-style multi-member replication engine.
@@ -76,8 +67,6 @@ public actor ReplicationNode {
   private let group: Group
   private let database: Database
   private let log: ReplicationLog
-  private let writeAppliedBatch: @Sendable (WriteBatch) async throws -> Void
-  private let logger = Logger(label: "kwiftdb.replication")
   private var started = false
   private var role: ReplicationRole = .follower
   private var term = Number.zero
@@ -85,12 +74,9 @@ public actor ReplicationNode {
   private var snapshot: ReplicationSnapshot?
   private var members: [Member]
   private var knownLeader: String?
-  private var leadershipTransfer: (target: String, term: Number, until: Date)?
   private var lastIndex = Number.zero
   private var commitIndex = Number.zero
   private var appliedIndex = Number.zero
-  private var applyingEntries = false
-  private var applyRetry: (after: Date, delay: TimeInterval)?
   private var electionDeadline = Date.distantFuture
   private var lastHeartbeat = Date.distantPast
   private var votes: Set<String> = []
@@ -106,18 +92,8 @@ public actor ReplicationNode {
 
   /// Opens the primary database and this member's dedicated replication directory.
   public init(group: Group, database: Database, replicationDirectory: URL) throws {
-    try self.init(group: group, database: database, replicationDirectory: replicationDirectory) { batch in
-      try await database.writeBatch(batch)
-    }
-  }
-
-  init(
-    group: Group, database: Database, replicationDirectory: URL,
-    writeAppliedBatch: @escaping @Sendable (WriteBatch) async throws -> Void
-  ) throws {
     self.group = group
     self.database = database
-    self.writeAppliedBatch = writeAppliedBatch
     log = try ReplicationLog(directory: replicationDirectory)
     members = group.members
   }
@@ -130,13 +106,8 @@ public actor ReplicationNode {
     vote = state.vote
     snapshot = state.snapshot
     if let snapshot { members = snapshot.members }
-    // The log stores its tip in the same durable batches that append,
-    // truncate or compact entries. Recovery is therefore constant in the
-    // retained log's length; logs written before that metadata existed are
-    // migrated by `position()` with one compatibility scan.
-    let position = try await log.position()
-    lastIndex = position.index
-    members = position.members ?? members
+    let entries = try await log.entries(after: snapshot?.index ?? .zero)
+    lastIndex = entries.last?.index ?? snapshot?.index ?? .zero
     commitIndex = try await readAppliedIndex()
     appliedIndex = commitIndex
 
@@ -158,14 +129,6 @@ public actor ReplicationNode {
       knownLeader = group.me
       nextIndex[group.me] = try Self.incremented(lastIndex)
       matchIndex[group.me] = lastIndex
-      // A group of one holds a majority of every entry in its own log. A
-      // crash between appending an entry and applying it leaves that tail
-      // uncommitted; a lone leader writes nothing else to commit it, and
-      // every write waits for it in `awaitLeaderReady` until it times out.
-      if commitIndex < lastIndex {
-        commitIndex = lastIndex
-        try await applyCommittedEntries()
-      }
     } else {
       role = .follower
       resetElectionDeadline(from: date)
@@ -213,12 +176,10 @@ public actor ReplicationNode {
       if date.timeIntervalSince(lastHeartbeat) >= ReplicationTuning.heartbeatSeconds {
         for member in members where member.id != group.me { try await sendAppend(to: member.id, at: date) }
         lastHeartbeat = date
-        if let target = transferTarget(at: date) { sendTransfer(to: target) }
       }
     } else if date >= electionDeadline && lastIndex > .zero && members.contains(where: { $0.id == group.me }) {
       try await beginElection(at: date)
     }
-    try await retryCommittedEntries(at: date)
     return takeMessages()
   }
 
@@ -241,11 +202,6 @@ public actor ReplicationNode {
       try await handleInstall(from: sender, term: incomingTerm, leader: leader, index: index, indexTerm: indexTerm, members: newMembers, offset: offset, pairs: pairs, done: done, at: date)
     case .installed(let incomingTerm):
       try await handleInstalled(from: sender, term: incomingTerm, at: date)
-    case .transfer(let leaderTerm, let requiredIndex):
-      if role == .follower, knownLeader == sender, leaderTerm == term,
-         date < electionDeadline, appliedIndex == requiredIndex, lastIndex == requiredIndex {
-        try await beginElection(at: date)
-      }
     case .forward(let payload, let notes):
       try await handleForward(from: sender, payload: payload, notes: notes)
     case .forwarded(let index, let failure):
@@ -259,7 +215,6 @@ public actor ReplicationNode {
     try ensureStarted()
     guard !batch.isEmpty || !notes.isEmpty else { return .unavailable }
     if role == .leader {
-      guard transferTarget(at: Date()) == nil else { return .unavailable }
       let index = try await appendLocal(batch, notes: notes)
       if members.count == 1 {
         commitIndex = index
@@ -278,7 +233,6 @@ public actor ReplicationNode {
   public func changeMembers(_ newMembers: [Member]) async throws -> Number {
     try ensureStarted()
     guard role == .leader else { throw KwiftDBError.table("only the replication leader can change members") }
-    guard transferTarget(at: Date()) == nil else { throw ReplicationError.unavailable }
     guard !newMembers.isEmpty, Set(newMembers.map(\.id)).count == newMembers.count,
           newMembers.allSatisfy({ !$0.id.isEmpty }) else {
       throw KwiftDBError.invalidSchema("replication member ids must be unique and non-empty")
@@ -304,37 +258,6 @@ public actor ReplicationNode {
       for member in members where member.id != group.me { try await sendAppend(to: member.id, at: Date()) }
     }
     return index
-  }
-
-  /// Freeze mutations briefly and invite the chosen follower to campaign.
-  /// Only the election protocol can appoint the next leader.
-  func startLeadershipTransfer(to target: String, at date: Date = Date()) async throws -> Number {
-    try ensureStarted()
-    guard role == .leader else { throw ReplicationError.unavailable }
-    guard transferTarget(at: date) == nil else {
-      throw ReplicationError.refused("leadership transfer is already in progress")
-    }
-    guard target != group.me, members.contains(where: { $0.id == target }),
-          isLive(target, at: date), matchIndex[target] == lastIndex, appliedIndex == lastIndex else {
-      throw ReplicationError.refused("the target must hold the leader's committed log tip")
-    }
-    leadershipTransfer = (target, term, date.addingTimeInterval(2 * ReplicationTuning.electionSeconds))
-    // Give the target the latest commit before asking it to campaign.
-    try await sendAppend(to: target, at: date)
-    sendTransfer(to: target)
-    return term
-  }
-
-  private func transferTarget(at date: Date) -> String? {
-    guard let transfer = leadershipTransfer, role == .leader, transfer.term == term, date < transfer.until else {
-      leadershipTransfer = nil
-      return nil
-    }
-    return transfer.target
-  }
-
-  private func sendTransfer(to target: String) {
-    outgoing.append(PeerMessage(member: target, message: .transfer(term: term, index: lastIndex)))
   }
 
   /// Takes application notes and leader-election events since the previous drain.
@@ -441,9 +364,6 @@ public actor ReplicationNode {
     }
 
     var expectedIndex = try Self.incremented(previousIndex)
-    let lastIndexBeforeAppend = lastIndex
-    var truncated = false
-    var entriesToAppend: [ReplicationEntry] = []
     for incomingEntry in entries {
       guard incomingEntry.index == expectedIndex else {
         throw KwiftDBError.invalidEncoding("append entries are not contiguous")
@@ -451,31 +371,16 @@ public actor ReplicationNode {
       expectedIndex = try Self.incremented(expectedIndex)
       if let local = try await log.entry(at: incomingEntry.index) {
         if local.term != incomingEntry.term {
-          truncated = true
-          try await log.append(contentsOf: entriesToAppend)
-          entriesToAppend.removeAll(keepingCapacity: true)
           try await log.truncate(from: incomingEntry.index)
-          entriesToAppend.append(incomingEntry)
+          try await log.append(incomingEntry)
         }
       } else if incomingEntry.index > (snapshot?.index ?? .zero) {
-        entriesToAppend.append(incomingEntry)
+        try await log.append(incomingEntry)
       }
     }
-    try await log.append(contentsOf: entriesToAppend)
-    if truncated {
-      // A conflict can remove the entry that carried the current membership.
-      // `truncate` has already rolled the durable position back atomically;
-      // reading that record keeps even this rare path from scanning the log a
-      // second time in the consensus state machine.
-      let position = try await log.position()
-      lastIndex = position.index
-      members = position.members ?? snapshot?.members ?? group.members
-    } else if let accepted = entries.last {
-      if accepted.index > lastIndex { lastIndex = accepted.index }
-      for entry in entries where entry.index > lastIndexBeforeAppend && entry.index > (snapshot?.index ?? .zero) {
-        if let changedMembers = entry.members { members = changedMembers }
-      }
-    }
+    let retained = try await log.entries(after: snapshot?.index ?? .zero)
+    lastIndex = retained.last?.index ?? snapshot?.index ?? .zero
+    members = retained.last(where: { $0.members != nil })?.members ?? snapshot?.members ?? group.members
     let acceptedIndex = entries.last?.index ?? previousIndex
     let upperCommit = leaderCommit < acceptedIndex ? leaderCommit : acceptedIndex
     if upperCommit > commitIndex { commitIndex = upperCommit; try await applyCommittedEntries() }
@@ -498,25 +403,10 @@ public actor ReplicationNode {
     if success {
       if last > (matchIndex[sender] ?? .zero) { matchIndex[sender] = last }
       nextIndex[sender] = try Self.incremented(last)
-      let committedBefore = commitIndex
       try await advanceCommitIndex()
-      // A byte-bounded append can be only the first piece of a long suffix.
-      // Chain the next piece from the acknowledgement instead of waiting for
-      // the next heartbeat; when commit advanced, `advanceCommitIndex` already
-      // queued that piece with the newer commit index.
-      if commitIndex == committedBefore, let next = nextIndex[sender], next <= lastIndex {
-        try await sendAppend(to: sender, at: date)
-      }
     } else {
-      // The rejected append's previous entry conflicts, so the retry must
-      // start strictly before it. The follower's `last` alone is not enough:
-      // when its newest entries are from an older term, `last` is at or past
-      // the rejected index and the same append would be refused forever.
-      var next = try Self.incremented(min(last, lastIndex))
-      if let current = nextIndex[sender], current > (try Self.incremented(.zero)) {
-        next = min(next, try Self.decremented(current))
-      }
-      nextIndex[sender] = next
+      let backedUp = last < lastIndex ? last : lastIndex
+      nextIndex[sender] = try Self.incremented(backedUp)
       try await sendAppend(to: sender, at: date)
     }
   }
@@ -529,12 +419,10 @@ public actor ReplicationNode {
     resetElectionDeadline(from: date)
     guard leader == sender else { throw KwiftDBError.invalidEncoding("snapshot sender does not match its leader id") }
     let offsetValue = try Self.unsigned(offset)
-    if offsetValue.isZero {
-      installBuffer = SnapshotBuffer(leaderTerm: incoming, index: index, term: indexTerm, members: newMembers, pairs: [], nextOffset: .zero)
-    }
-    guard var buffer = installBuffer, buffer.leaderTerm == incoming, buffer.index == index,
-          buffer.term == indexTerm, buffer.members == newMembers, buffer.nextOffset == offsetValue else {
-      throw KwiftDBError.invalidEncoding("snapshot pieces are missing, inconsistent or out of order")
+    if offsetValue.isZero { installBuffer = SnapshotBuffer(index: index, term: indexTerm, members: newMembers, pairs: [], nextOffset: .zero) }
+    guard var buffer = installBuffer, buffer.index == index, buffer.term == indexTerm,
+          buffer.nextOffset == offsetValue else {
+      throw KwiftDBError.invalidEncoding("snapshot pieces are missing or out of order")
     }
     buffer.pairs.append(contentsOf: pairs)
     buffer.nextOffset = buffer.nextOffset.adding(UInt64(pairs.count))
@@ -550,8 +438,8 @@ public actor ReplicationNode {
     }
     snapshotPairs.sort { $0.key.lexicographicallyPrecedes($1.key) }
     try await database.replaceAll(with: snapshotPairs)
-    let replacement = ReplicationSnapshot(index: index, term: indexTerm, members: buffer.members)
-    try await log.install(snapshot: replacement)
+    let replacement = ReplicationSnapshot(index: index, term: indexTerm, members: newMembers)
+    try await log.store(snapshot: replacement)
     snapshot = replacement
     members = newMembers
     lastIndex = index
@@ -580,10 +468,6 @@ public actor ReplicationNode {
       }
       return
     }
-    guard transferTarget(at: Date()) == nil else {
-      outgoing.append(PeerMessage(member: sender, message: .forwarded(index: nil, failure: ReplicationError.unavailableText)))
-      return
-    }
     let batch = try WriteBatchCodec.decode(payload)
     let index = try await appendLocal(batch, notes: notes)
     pendingForwarders[index, default: []].append(sender)
@@ -607,56 +491,25 @@ public actor ReplicationNode {
   private func sendAppend(to member: String, at date: Date) async throws {
     guard let next = nextIndex[member] else { return }
     if let snapshot, next <= snapshot.index {
-      try await sendSnapshot(to: member)
+      let freshSnapshot = ReplicationSnapshot(index: appliedIndex, term: try await term(at: appliedIndex), members: members)
+      let pairs = try await database.allPairs()
+      try await log.store(snapshot: freshSnapshot)
+      self.snapshot = freshSnapshot
+      outgoing.append(PeerMessage(member: member, message: .install(
+        term: term, leader: group.me, index: freshSnapshot.index, indexTerm: freshSnapshot.term,
+        members: freshSnapshot.members, offset: .zero, pairs: pairs, done: true
+      )))
       return
     }
     let previousIndex = try Self.decremented(next)
     let previousTerm = try await term(at: previousIndex)
-    let entries = try await log.entries(after: previousIndex, maximumBytes: ReplicationTuning.appendChunkBytes)
+    let entries = try await log.entries(after: previousIndex)
     let live = members.filter { isLive($0.id, at: date) }.map(\.id)
     outgoing.append(PeerMessage(member: member, message: .append(
       term: term, leader: group.me, previousIndex: previousIndex, previousTerm: previousTerm,
       entries: entries, commit: commitIndex, live: live
     )))
     lastHeartbeat = date
-  }
-
-  /// Sends the consistent database state at one applied index as ordered,
-  /// byte-bounded snapshot pieces. Capturing the store snapshot can suspend,
-  /// so the applied index is checked again afterwards: if entries were applied
-  /// concurrently, the capture is discarded and retaken rather than pairing a
-  /// newer database image with an older log index.
-  private func sendSnapshot(to member: String) async throws {
-    let capture = try await consistentDatabaseSnapshot()
-    let freshSnapshot = ReplicationSnapshot(index: capture.index, term: try await term(at: capture.index), members: members)
-    try await log.store(snapshot: freshSnapshot)
-    snapshot = freshSnapshot
-
-    var start: [UInt8] = []
-    var offset = DatabaseUInt(0)
-    let snapshotTerm = term
-    while true {
-      let chunk = try capture.view.scanChunk(from: start, maximumBytes: ReplicationTuning.snapshotChunkBytes)
-      let done = chunk.nextStart == nil
-      outgoing.append(PeerMessage(member: member, message: .install(
-        term: snapshotTerm, leader: group.me, index: freshSnapshot.index, indexTerm: freshSnapshot.term,
-        members: freshSnapshot.members, offset: try Number(offset.description), pairs: chunk.pairs, done: done
-      )))
-      guard let nextStart = chunk.nextStart else { return }
-      offset = offset.adding(UInt64(chunk.pairs.count))
-      start = nextStart
-      // A large scan does not monopolise the state machine between pieces.
-      await Task.yield()
-    }
-  }
-
-  /// Captures a store snapshot known to belong to the returned applied index.
-  private func consistentDatabaseSnapshot() async throws -> (index: Number, view: StoreReadSnapshot) {
-    while true {
-      let index = appliedIndex
-      let view = try await database.storageSnapshot()
-      if appliedIndex == index { return (index, view) }
-    }
   }
 
   private func isLive(_ id: String, at date: Date) -> Bool {
@@ -666,50 +519,29 @@ public actor ReplicationNode {
   private func advanceCommitIndex() async throws {
     let start = try Self.incremented(commitIndex)
     if start > lastIndex { return }
-    let acknowledged = members.map { member in
-      member.id == group.me ? lastIndex : (matchIndex[member.id] ?? .zero)
-    }.sorted(by: >)
-    let majorityIndex = acknowledged[majority - 1]
-    if majorityIndex <= commitIndex { return }
     var candidate = commitIndex
-    // Every index through the majority-th highest acknowledgement necessarily
-    // has a majority, and no later index can have one. Reading only that
-    // prefix keeps a long replication tail out of every acknowledgement round.
-    for value in try await log.entries(after: commitIndex, through: majorityIndex) where value.term == term {
-      candidate = value.index
+    for value in try await log.entries(after: commitIndex) {
+      let acknowledgements = members.reduce(into: 0) { count, member in
+        let index = member.id == group.me ? lastIndex : (matchIndex[member.id] ?? .zero)
+        if index >= value.index { count += 1 }
+      }
+      if acknowledgements >= majority, value.term == term { candidate = value.index }
     }
     if candidate > commitIndex {
       commitIndex = candidate
       try await applyCommittedEntries()
+      let completedForwarding = pendingForwarders.keys.filter { $0 <= commitIndex }
+      for index in completedForwarding {
+        for member in pendingForwarders[index] ?? [] {
+          outgoing.append(PeerMessage(member: member, message: .forwarded(index: index, failure: nil)))
+        }
+        pendingForwarders.removeValue(forKey: index)
+      }
       for member in members where member.id != group.me { try await sendAppend(to: member.id, at: Date()) }
     }
   }
 
-  /// Applies a committed entry left pending by an earlier storage failure.
-  /// Adding or receiving a newer log entry is not required for recovery.
-  private func retryCommittedEntries(at date: Date) async throws {
-    guard appliedIndex < commitIndex, !applyingEntries else { return }
-    if let applyRetry, date < applyRetry.after { return }
-    do {
-      try await applyCommittedEntries()
-    } catch is CancellationError {
-      logger.debug("Retrying committed entries was cancelled")
-      throw CancellationError()
-    } catch {
-      let delay = applyRetry.map { min($0.delay * 2, 30) } ?? ReplicationTuning.heartbeatSeconds
-      applyRetry = (after: date.addingTimeInterval(delay), delay: delay)
-      logger.warning(
-        "Could not apply committed replication entries: \(error)",
-        metadata: [
-          "applied": "\(appliedIndex)", "commit": "\(commitIndex)", "retryAfterSeconds": "\(delay)",
-        ])
-    }
-  }
-
   private func applyCommittedEntries() async throws {
-    guard !applyingEntries else { return }
-    applyingEntries = true
-    defer { applyingEntries = false }
     while appliedIndex < commitIndex {
       let next = try Self.incremented(appliedIndex)
       guard let entry = try await log.entry(at: next) else {
@@ -718,17 +550,11 @@ public actor ReplicationNode {
       }
       var batch = try entry.writeBatch()
       batch.put(Array(try ValueCodec.encode(.number(next))), for: Self.appliedKey())
-      try await writeAppliedBatch(batch)
+      try await database.writeBatch(batch)
       appliedIndex = next
       events.append(.applied(entry))
       if let newMembers = entry.members { members = newMembers }
-      if let forwarded = pendingForwarders.removeValue(forKey: next) {
-        for member in forwarded {
-          outgoing.append(PeerMessage(member: member, message: .forwarded(index: next, failure: nil)))
-        }
-      }
     }
-    applyRetry = nil
     if !members.contains(where: { $0.id == group.me }) {
       role = .follower
       knownLeader = nil
@@ -736,12 +562,9 @@ public actor ReplicationNode {
   }
 
   private func lastPosition() async throws -> (index: Number, term: Number) {
-    // `lastIndex` is the node's newest log position on every path that writes
-    // one: recovery, append, truncation and snapshot installation keep it in
-    // step with the log. Elections and vote decisions must not reread the
-    // whole retained log to rediscover it; only the last entry's term is a
-    // point read away.
-    return (lastIndex, try await term(at: lastIndex))
+    if let last = try await log.entries(after: snapshot?.index ?? .zero).last { return (last.index, last.term) }
+    if let snapshot { return (snapshot.index, snapshot.term) }
+    return (.zero, .zero)
   }
 
   private func term(at index: Number) async throws -> Number {
@@ -765,7 +588,7 @@ public actor ReplicationNode {
   }
 
   private static func appliedKey() -> [UInt8] {
-    KeyEncoder.encodeTextTuple(["r", "applied"])
+    (try? KeyEncoder.encodeTuple([.text("r"), .text("applied")])) ?? []
   }
 
   private static func incremented(_ number: Number) throws -> Number {
@@ -801,7 +624,6 @@ public actor ReplicationNode {
 }
 
 private struct SnapshotBuffer {
-  let leaderTerm: Number
   let index: Number
   let term: Number
   let members: [Member]

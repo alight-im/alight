@@ -16,22 +16,11 @@ struct RegisterFixture: RegisterCallContext {
   var state = VirtualCpuState(creator: 7)
   var userRange: Range<UInt64> = 0x1000..<0x3000
   var readable = true, writable = true, secondPage = true, runAtPin = false
-  var lockStatus: HvError = .ok
   var revokeAtPin: UInt64 = 0
   #if !hasFeature(Embedded)
     var events: [RegisterEvent] = []
   #endif
   var retired = 0
-  /// Program-state slots (pc, flags); nil models a backing without them.
-  var program: UnsafeMutablePointer<UInt64>?
-  var programArchitecture = GuestProgramRegisters.Architecture.arm64
-  var completion = ExitCompletion()
-  /// x64 system save area (24 words); nil models another architecture.
-  var system: UnsafeMutablePointer<UInt64>?
-  /// x64 context storage: 24 words of set 4, 512 of set 6, then 512 the
-  /// fixture stages a write in; nil models a backing without the sets.
-  var context: UnsafeMutablePointer<UInt64>?
-  var apic: X64LocalApicRegisters?
   private mutating func event(_ id: RegisterEvent) {
     #if !hasFeature(Embedded)
       events.append(id)
@@ -49,102 +38,15 @@ struct RegisterFixture: RegisterCallContext {
   func integerCount(of object: UnsafePointer<ObjectHeader>) -> Int? {
     object == cpu ? bank.count : nil
   }
-  func offersRegisterSet(_ object: UnsafePointer<ObjectHeader>, set: UInt64) -> Bool {
-    precondition(object == cpu)
-    switch set {
-    case GuestRegisterSet.integer: return true
-    case GuestRegisterSet.program, GuestRegisterSet.completion: return program != nil
-    case GuestRegisterSet.system: return system != nil
-    case GuestRegisterSet.extended, GuestRegisterSet.vector: return context != nil
-    case GuestRegisterSet.interruptController: return context != nil && apic != nil
-    default: return false
-    }
-  }
   mutating func withStateLocked(
     _ object: UnsafePointer<ObjectHeader>,
     _ body: (VirtualCpuState, GuestIntegerRegisters) -> HvError
   ) -> HvError {
     precondition(object == cpu)
     event(.lock)
-    guard lockStatus == .ok else {
-      event(.unlock)
-      return lockStatus
-    }
     let result = body(state, bank)
     event(.unlock)
     return result
-  }
-  mutating func withProgramStateLocked(
-    _ object: UnsafePointer<ObjectHeader>,
-    _ body: (VirtualCpuState, GuestProgramRegisters, inout ExitCompletion) -> HvError
-  ) -> HvError {
-    precondition(object == cpu)
-    guard let program else { return .featureUnavailable }
-    event(.lock)
-    let result = body(
-      state,
-      GuestProgramRegisters(architecture: programArchitecture, pc: program, flags: program + 1),
-      &completion)
-    event(.unlock)
-    return result
-  }
-  mutating func withSystemStateLocked(
-    _ object: UnsafePointer<ObjectHeader>,
-    _ body: (VirtualCpuState, X64SystemRegisters) -> HvError
-  ) -> HvError {
-    precondition(object == cpu)
-    guard let system,
-      let registers = X64SystemRegisters(
-        words: system, cr4Allowed: 0x0037_07ff, physicalBits: 40)
-    else { return .featureUnavailable }
-    event(.lock)
-    let result = body(state, registers)
-    event(.unlock)
-    return result
-  }
-  mutating func transferContextState(
-    _ object: UnsafePointer<ObjectHeader>, set: UInt64, write: Bool, pin: Int
-  ) -> HvError {
-    precondition(object == cpu)
-    guard let context else { return .featureUnavailable }
-    event(.lock)
-    defer { event(.unlock) }
-    guard !state.running, !completion.owed else { return .busy }
-    let staging = UnsafeMutableBufferPointer(start: context + 536, count: pin)
-    if write {
-      event(.read)
-      for i in 0..<pin { staging[i] = memory[i] }
-    }
-    switch (set, write) {
-    case (GuestRegisterSet.extended, true):
-      guard
-        X64ExtendedRegisters.valid(
-          UnsafeBufferPointer(staging), physicalBits: 40, components: 7, rdtscp: true)
-      else { return .invalid }
-      for i in 0..<pin { context[i] = staging[i] }
-    case (GuestRegisterSet.extended, false):
-      for i in 0..<pin { staging[i] = context[i] }
-    case (GuestRegisterSet.interruptController, true):
-      guard let image = X64ApicState(UnsafeBufferPointer(staging)), apic?.restore(image) == true
-      else { return .invalid }
-    case (GuestRegisterSet.interruptController, false):
-      guard let apic else { return .featureUnavailable }
-      apic.capture().copy(into: staging)
-    case (GuestRegisterSet.vector, true):
-      guard
-        X64VectorState.valid(
-          UnsafeRawBufferPointer(staging), components: 7, areaBytes: 832, mxcsrMask: 0xffbf)
-      else { return .invalid }
-      for i in 0..<pin { context[24 + i] = staging[i] }
-    case (GuestRegisterSet.vector, false):
-      for i in 0..<pin { staging[i] = context[24 + i] }
-    default: return .featureUnavailable
-    }
-    if !write {
-      event(.write)
-      for i in 0..<pin { memory[i] = staging[i] }
-    }
-    return .ok
   }
   mutating func pinWords(at address: UInt64, count: Int, access: RegisterBufferAccess) -> Int? {
     event(access == .readFromCaller ? .pinInput : .pinOutput)
@@ -172,53 +74,8 @@ struct RegisterFixture: RegisterCallContext {
   mutating func unpin(_ pin: Int) { event(.unpin) }
 }
 
-// The integer fixture already implements the identical table, pin and retire
-// boundary needed by the machine-call provider. Its object operations fail
-// closed here; the embedded compile check needs the concrete call path, not a
-// virtual machine implementation.
-extension RegisterFixture: VirtualMachineCallContext {
-  mutating func createVirtualMachine(
-    _ configuration: VirtualMachineConfiguration
-  ) -> VirtualObjectCreateOutcome { .invalid }
-
-  mutating func mapVirtualMachine(
-    _ vm: UnsafePointer<ObjectHeader>, memoryName: UInt64, offset: UInt64,
-    length: UInt64, guestAddress: UInt64, permissions: UInt64
-  ) -> HvError { .invalid }
-
-  mutating func unmapVirtualMachine(
-    _ vm: UnsafePointer<ObjectHeader>, guestAddress: UInt64, length: UInt64
-  ) -> HvError { .invalid }
-
-  mutating func dirtyLogVirtualMachine(
-    _ vm: UnsafePointer<ObjectHeader>, guestAddress: UInt64, length: UInt64,
-    into words: UnsafeMutableBufferPointer<UInt64>
-  ) -> HvError { .invalid }
-
-  mutating func injectVirtualMachineInterrupt(
-    _ vm: UnsafePointer<ObjectHeader>, kind: UInt64,
-    first: UInt64, second: UInt64, third: UInt64
-  ) -> HvError { .invalid }
-
-  mutating func assignDeviceToVirtualMachine(
-    _ vm: UnsafePointer<ObjectHeader>, slotName: UInt64
-  ) -> HvError { .invalid }
-
-  mutating func createVirtualCpu(
-    _ vm: UnsafePointer<ObjectHeader>, index: UInt64
-  ) -> VirtualObjectCreateOutcome { .invalid }
-
-  mutating func runVirtualCpu(
-    _ cpu: UnsafePointer<ObjectHeader>
-  ) -> Result<ExitRecord, HvError> { .failure(.invalid) }
-
-  mutating func requestVirtualCpuExit(_ cpu: UnsafePointer<ObjectHeader>) -> HvError {
-    .invalid
-  }
-}
-
 #if hasFeature(Embedded)
-  // Force concrete specialization of the providers, dispatcher, and fixture
+  // Force concrete specialization of the provider, dispatcher, and fixture
   // under -no-allocations. These are harness-owned pointers, not user VAs.
   @_cdecl("tarwin_check_integer_call")
   func checkIntegerCall(_ fixture: UnsafeMutableRawPointer, _ name: UInt64, _ number: UInt64)
@@ -231,23 +88,6 @@ extension RegisterFixture: VirtualMachineCallContext {
         isa: .aarch64, savedPC: 0x8004, libraryCode: 0x8000..<0x9000,
         userRange: p.context.userRange, number: number,
         registers: CallRegisters(name, 0, 0x1ff8, UInt64(p.context.bank.count)), scratch: args,
-        provider: &p)
-      if case .returned(let r) = d { return r.status }
-      return UInt64.max
-    }
-  }
-
-  @_cdecl("tarwin_check_machine_call")
-  func checkMachineCall(_ fixture: UnsafeMutableRawPointer, _ name: UInt64, _ number: UInt64)
-    -> UInt64
-  {
-    let f = fixture.assumingMemoryBound(to: RegisterFixture.self)
-    var p = VirtualMachineCalls(f.pointee)
-    return withUnsafeTemporaryAllocation(of: UInt64.self, capacity: 8) { args in
-      let d = dispatchCall(
-        isa: .aarch64, savedPC: 0x8004, libraryCode: 0x8000..<0x9000,
-        userRange: p.context.userRange, number: number,
-        registers: CallRegisters(name, 0, 0x1ff8, 1, 0, 0), scratch: args,
         provider: &p)
       if case .returned(let r) = d { return r.status }
       return UInt64.max

@@ -62,8 +62,7 @@ private func stageImages(
   guard var host = ArmKernelTranslation(backing: hostBytes, physical: 0x500000, layout: layout),
     let reservation = W1ClockReservation(physical: clockPA, kernelVA: 0xffff800000000000, host: &host),
     let hostRoot = host.finish(), let clock = SystemClocks(frequency: 1234, counter: 0),
-    let clockPage = reservation.startMapped(
-      in: hostRoot, clock: clock, clockResource: 77, powerResource: 88, bytes: clockBytes)
+    let clockPage = reservation.startMapped(in: hostRoot, clock: clock, bytes: clockBytes)
   else { Issue.record("clock frame"); return }
   let set = try #require(
     verifyStage1(
@@ -156,8 +155,7 @@ private func stageImages(
     guard var alternate = ArmKernelTranslation(backing: alternateBytes, physical: reserved, layout: layout),
       let mapped = W1ClockReservation(physical: clockPA, kernelVA: 0xffff800000000000, host: &alternate),
       let finished = alternate.finish(),
-      let clockOwner = mapped.startMapped(
-        in: finished, clock: clock, clockResource: 77, powerResource: 88, bytes: clockBytes)
+      let clockOwner = mapped.startMapped(in: finished, clock: clock, bytes: clockBytes)
     else { Issue.record("overlapping host reservation setup"); return }
     ram.initializeMemory(as: UInt8.self, repeating: 0xaa)
     let refused = build(ram.count, clock: clockOwner) == nil

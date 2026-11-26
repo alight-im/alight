@@ -1,16 +1,14 @@
 # TRFS external-reference tests
 
-## No third-party format reference was found in the sources searched
+## No independent format reference was found in the sources searched
 
 TRFS v1 (`../TRFS.md`) is a new native format of this repository ("not an
 interpretation of btrfs, FAT or an earlier TRFS format"). The search below
-identified no third-party specification, implementation or corpus. No test here
-claims third-party conformance of the on-disk layout, records, anchors or
-snapshots. `tools/trfs_write.py` is a dependency-free second writer written
-from `TRFS.md`: it shares no code with the Swift writer and emits a fixed
-corpus of plaintext images. That is implementation diversity inside this
-repository, not an external authority; a third-party implementation or corpus
-with its own provenance remains missing.
+identified no independent specification, implementation or corpus. No test here
+claims external conformance of the on-disk layout, records, anchors or
+snapshots. What is missing for that: a second TRFS v1 implementation or an
+independently produced image corpus, written by someone working only from a
+published, versioned specification, with its own provenance.
 
 Searched (Cairn `tessera`, snapshots 3816-3831):
 
@@ -39,23 +37,17 @@ tweak key (IEEE 1619). That part has independent authorities:
 | --- | --- | --- |
 | NIST CAVP XTSGenAES256, "data unit seq no" | CAVS 11.0, 2011-03-15 | [NIST XTS vectors](https://csrc.nist.gov/CSRC/media/Projects/Cryptographic-Algorithm-Validation-Program/documents/aes/XTSTestVectors.zip), ZIP SHA-256 `67bb04b018182f65530596786e7783f817d2e56509bf3b1f066609b8e3e29c36` |
 | pyca/cryptography | 44.0.3, bundled OpenSSL 3.4.1 | PyPI, pinned in `run.sh` |
-
-The second implementation is the dependency-free Python AES-256/XTS in
-`tools/xts_ref.py`. Its tables are generated arithmetically from FIPS 197 and
-it shares no code with TRFS's Swift cipher or OpenSSL. It is implementation
-diversity for image exchange, not another external authority; the external
-authorities are the NIST vectors and pyca/cryptography. Unlike the earlier
-LibreSSL command-line leg, it runs identically on Linux and macOS.
+| LibreSSL `openssl enc -aes-256-xts` | 3.3.6 | `/usr/bin/openssl`, macOS 26 |
 
 Positive:
 
 - `XtsSector` reproduces all 600 whole-block NIST vectors, both directions;
-  pyca and the dependency-free Python implementation reproduce the same 600.
+  pyca and LibreSSL reproduce the same 600.
 - A volume written through `TrfsEncryptedMedia` decrypts with pyca and with
-  the Python implementation to the same bytes the plaintext writer produces.
-- A plaintext TRFS image encrypted by pyca and by the Python implementation
-  (identical outputs) mounts through `TrfsEncryptedMedia` and reads back a
-  directory, a sparse file with an EOF fragment and a symlink.
+  LibreSSL to the same bytes the plaintext writer produces.
+- A plaintext TRFS image encrypted by pyca and by LibreSSL (identical
+  outputs) mounts through `TrfsEncryptedMedia` and reads back a directory,
+  a sparse file with an EOF fragment and a symlink.
 - Only externally encrypted zero anchors format as blank.
 
 Negative:
@@ -68,59 +60,13 @@ Negative:
 - The 400 partial-block (ciphertext-stealing) vectors are outside the
   4096-byte data unit; `SectorPin` refuses partial-block units.
 
-`tools/xts_ref.py check` re-reads the decrypted image from `TRFS.md` through
-`tools/trfs_ref.py`, a dependency-free second implementation of the format's
-read side. It authenticates both anchors, walks the record chain, validates
-record and data references, parses the copy-on-write index tree with its
-levels, ordering and bounds, replays directory hash-key collision and gap
-marker state, truncate barriers and reserved extents, refuses cross-role
-reuse of a committed sector or authenticated reuse inside a reserved
-extent or a directory parent cycle (while allowing cloned pages and shared
-index nodes), and requires the index to answer exactly what the chain
-answers.
-
-`tools/xts_ref.py write-corpus` runs `tools/trfs_write.py`, the second write
-side. It emits two deterministic plaintext images and validates them with the
-reader before printing their root digests: a namespace image with a symlink,
-sparse EOF, no-replace, replacing and exchanging file renames, a directory
-rename, clone, truncation, unlink and reserved extent, and a wide image whose
-live page entries require an internal index node after a history of 140 page
-publications and a range-removing truncation. `IndependentWriterTests` mounts
-both images through the Swift implementation at their pinned digests and checks
-the namespace, the moved directory's parent, replaced and exchanged file bytes,
-shared clone pages, holes, EOF bytes, selected wide-file pages and deterministic
-regeneration. This is a second writer and corpus inside
-the repository, not the third-party reference whose absence the first section
-records.
-
-## 9P network protocol diversity
-
-`tools/ninep_ref.py` is a dependency-free second implementation of the
-9P2000 and 9P2000.L server side, written from the protocol descriptions and
-sharing no code with the Swift client, wire codec or volume. It serves real
-frames on its standard input/output: version negotiation (including the
-`unknown` fallback to base 9P2000), fid walk/clone/open/clunk discipline,
-base create/read/write/wstat and stat-record enumeration, and the 9P2000.L
-getattr/setattr/readdir/mkdir/lcreate/symlink/readlink/link/rename/
-renameat/unlinkat/statfs/fsync/xattrwalk/xattrcreate operations with Linux
-errno replies.
-
-`NinePInteropTests` spawns it as a subprocess and mounts `NinePVolume`
-through the exact byte stream of its pipes; nothing in the client, volume
-or server is stubbed. Both dialects are exercised end to end: positional
-I/O, rename modes, hard-link qid identity, opaque symlink targets, exact
-xattr replacement, the truthful unsupported surface of base 9P2000 and the
-Linux-dialect statfs/fsync operations. As with the format writer above,
-this is implementation diversity inside the repository for wire
-interoperability evidence, not interoperability with a third-party 9P
-server implementation such as QEMU's virtio-9p or the Linux v9fs client,
-which remains missing evidence.
+`tools/xts_ref.py check` re-reads the decrypted image from `TRFS.md` with
+Python's hashlib as a cross-check of layout and hashing. It is a second
+reading of our own spec, not an external reference.
 
 ## Running
 
     sh run.sh
 
 Without `TRFS_XREF_PYTHON` (set by `run.sh`) the external-implementation
-tests skip; they never pass silently. The 9P server implementation uses
-only the Python standard library, so its interop tests also run with the
-system `/usr/bin/python3` when the variable is unset.
+tests skip; they never pass silently.

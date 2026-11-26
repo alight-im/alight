@@ -2,27 +2,6 @@ import TarwinIPC
 import XCTest
 
 final class CompletionPortTests: XCTestCase {
-  /// Whoever is handed an operation by a cancellation or a rearm can route
-  /// it to its owner: the operation carries the object and the completion
-  /// kind it was reserved with.
-  func testAnOperationNamesItsSourceAndKind() {
-    var slab = [PortSlot](repeating: PortSlot(), count: 4)
-    slab.withUnsafeMutableBufferPointer {
-      var port = CompletionPort(storage: $0)!
-      let signal = port.reserve(object: 70, key: 1, kind: 1, repeating: true, attachment: 9)!
-      let timer = port.reserve(object: 80, key: 1, kind: 2)!
-      XCTAssertEqual([signal.source, timer.source], [70, 80])
-      XCTAssertNotEqual(signal.kind, timer.kind)
-      XCTAssertNotEqual(signal.completionKey, 0)
-      XCTAssertNotEqual(timer.completionKey, 0)
-      XCTAssertNotEqual(signal.completionKey, timer.completionKey)
-      var scheduled: [PortOperation] = []
-      XCTAssertEqual(port.cancelWithSource(key: 1) { _, op in scheduled.append(op) }, 2)
-      XCTAssertEqual(Set(scheduled.map(\.source)), [70, 80])
-      XCTAssertEqual(scheduled.first { $0.source == 70 }?.kind, signal.kind)
-      XCTAssertEqual(scheduled.first { $0.source == 70 }, signal)
-    }
-  }
   func testRingPulseNeedsRealConsumerAdvanceOnTheBoundMapping() {
     let m = SharedMemory(stride: 64)
     let other = SharedMemory(stride: 64)
@@ -140,98 +119,6 @@ final class CompletionPortTests: XCTestCase {
     }
   }
 
-  /// Keys 4 and 5 share a mixed bucket in an eight-slot slab. Finishing one
-  /// operation must unlink exactly that node; cancellation then sees only the
-  /// surviving exact key or exact owner, including after slot reuse.
-  func testCancellationIndexesSurviveFinishCollisionAndReuse() {
-    var slab = [PortSlot](repeating: PortSlot(), count: 8)
-    slab.withUnsafeMutableBufferPointer { storage in
-      var port = CompletionPort(storage: storage)!
-      let ownerA = OperationHandle(process: 10, name: 20)!
-      let ownerB = OperationHandle(process: 10, name: 21)!
-      let a = port.reserve(object: 10, key: 4, kind: 1, owner: ownerA)!
-      let b = port.reserve(object: 11, key: 5, kind: 2, owner: ownerB)!
-      let c = port.reserve(object: 12, key: 4, kind: 3, owner: ownerA)!
-      XCTAssertEqual(port.finish(a, at: 1) { PortPacket() }, 1)
-      XCTAssertEqual(port.take()?.key, 4)
-      var scheduled: [PortOperation] = []
-      XCTAssertEqual(port.cancel(key: 4) { scheduled.append($0) }, 1)
-      XCTAssertEqual(scheduled, [c])
-      XCTAssertEqual(
-        port.finish(c, at: 2) {
-          XCTFail("cancelled")
-          return PortPacket()
-        }, 1)
-      XCTAssertEqual(port.take()?.error, 26)
-      XCTAssertEqual(port.finish(b, at: 3) { PortPacket() }, 1)
-      XCTAssertEqual(port.take()?.key, 5)
-
-      let d = port.reserve(object: 20, key: 7, kind: 1, owner: ownerA)!
-      let e = port.reserve(object: 21, key: 7, kind: 2, owner: ownerB)!
-      scheduled.removeAll()
-      XCTAssertEqual(port.cancel(owner: ownerA) { scheduled.append($0) }, 1)
-      XCTAssertEqual(scheduled, [d])
-      XCTAssertEqual(
-        port.finish(d, at: 4) {
-          XCTFail("cancelled")
-          return PortPacket()
-        }, 1)
-      XCTAssertEqual(port.take()?.error, 26)
-      XCTAssertEqual(port.finish(e, at: 5) { PortPacket() }, 1)
-      XCTAssertEqual(port.take()?.error, 0)
-
-      // A backend destruction acknowledgement can arrive without a preceding
-      // Port.cancel. It must leave the cancellation index exactly as if the
-      // operation had been explicitly cancelled, even across slot reuse.
-      let x = port.reserve(object: 30, key: 6, kind: 1, owner: ownerA)!
-      let y = port.reserve(object: 31, key: 6, kind: 1, owner: ownerA)!
-      XCTAssertEqual(port.finishCancellation(x, at: 6, destroying: true), 1)
-      XCTAssertEqual(port.take()?.error, 26)
-      let z = port.reserve(object: 32, key: 6, kind: 1, owner: ownerA)!
-      scheduled.removeAll()
-      XCTAssertEqual(port.cancel(key: 6) { scheduled.append($0) }, 2)
-      XCTAssertEqual(scheduled, [y, z])
-    }
-  }
-
-  /// Each reservation made through a handle name is reported once, with the
-  /// slot it took; one that ended before it was reported, or was made
-  /// through no name, reports no owner, and a slot used again is reported
-  /// again.
-  func testReservationsThroughANameAreReportedOnce() {
-    var storage = [PortSlot](repeating: PortSlot(), count: 2)
-    storage.withUnsafeMutableBufferPointer { slab in
-      var port = CompletionPort(storage: slab)!
-      let a = OperationHandle(process: 1, name: 5)!
-      let b = OperationHandle(process: 1, name: 6)!
-      XCTAssertNil(port.takeNewOwner())
-      let first = port.reserve(object: 10, key: 1, kind: 1, owner: a)!
-      XCTAssertNotNil(port.reserve(object: 11, key: 2, kind: 1))
-      var reported = port.takeNewOwner()
-      XCTAssertEqual(reported?.owner, a)
-      XCTAssertNil(port.takeNewOwner())
-      guard let slot = reported?.slot else { return XCTFail() }
-
-      // Ended before anyone asked: the slot is reported, its owner is not.
-      XCTAssertEqual(port.finish(first, at: 1) { PortPacket() }, 1)
-      XCTAssertNotNil(port.take())
-      let second = port.reserve(object: 10, key: 3, kind: 1, owner: b)!
-      XCTAssertEqual(port.finish(second, at: 2) { PortPacket() }, 1)
-      reported = port.takeNewOwner()
-      XCTAssertEqual(reported?.slot, slot)
-      XCTAssertNil(reported?.owner)
-      XCTAssertNil(port.takeNewOwner())
-
-      // The slot's next reservation is reported with its own owner.
-      XCTAssertNotNil(port.take())
-      XCTAssertNotNil(port.reserve(object: 10, key: 4, kind: 1, owner: b))
-      reported = port.takeNewOwner()
-      XCTAssertEqual(reported?.slot, slot)
-      XCTAssertEqual(reported?.owner, b)
-      XCTAssertNil(port.takeNewOwner())
-    }
-  }
-
   func testCancelWaitsForProviderAndDoesNotInstallResults() {
     var slab = [PortSlot](repeating: PortSlot(), count: 3)
     slab.withUnsafeMutableBufferPointer { storage in
@@ -314,41 +201,4 @@ final class CompletionPortTests: XCTestCase {
       XCTAssertNil(port.publishNext(to: &p))
     }
   }
-
-  /// Closing a port disarms exactly the signal operations their backends
-  /// still own: pending and cancelling ones, not operations that already
-  /// finished and not other completion kinds. Completed packets are simply
-  /// discarded; the close itself never becomes backend cancellation.
-  func testCloseDisarmsExactlyTheLiveSignalOperations() {
-    var slab = [PortSlot](repeating: PortSlot(), count: 16)
-    slab.withUnsafeMutableBufferPointer { storage in
-      var port = CompletionPort(storage: storage)!
-      let finished = port.reserve(object: 10, key: 1, kind: 1)!
-      XCTAssertEqual(port.finish(finished, at: 1) { PortPacket() }, 1)
-      XCTAssertNotNil(port.take())
-
-      let pendingSignal = port.reserve(object: 11, key: 2, kind: 1, attachment: 21)!
-      let pendingTimer = port.reserve(object: 12, key: 3, kind: 2)!
-      let cancellingSignal = port.reserve(object: 13, key: 4, kind: 1, attachment: 23)!
-      var scheduled: [PortOperation] = []
-      XCTAssertEqual(port.cancel(key: 4) { scheduled.append($0) }, 1)
-      XCTAssertEqual(scheduled, [cancellingSignal])
-
-      var disarmed: [PortOperation] = []
-      var objects: [UInt64] = []
-      port.close { object, operation in
-        objects.append(object)
-        disarmed.append(operation)
-      }
-      XCTAssertEqual(Set(objects), [11, 13])
-      XCTAssertEqual(disarmed.count, 2)
-      XCTAssertTrue(disarmed.contains(pendingSignal))
-      XCTAssertTrue(disarmed.contains(cancellingSignal))
-      XCTAssertFalse(disarmed.contains(pendingTimer))
-      XCTAssertFalse(disarmed.contains(finished))
-      XCTAssertEqual(port.available, 0)
-      XCTAssertNil(port.take())
-    }
-  }
-
 }

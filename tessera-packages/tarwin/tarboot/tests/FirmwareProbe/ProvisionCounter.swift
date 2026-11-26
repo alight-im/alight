@@ -1,10 +1,6 @@
 // Offline provisioning for a new, isolated swtpm state directory only.
 // No network endpoints, device paths or preexisting TPMs are accepted.
-#if os(macOS)
-  import Darwin
-#elseif os(Linux)
-  import Glibc
-#endif
+import Darwin
 import Foundation
 
 struct Failure: Error {
@@ -17,12 +13,7 @@ func provision(_ dir: String) throws {
     throw Failure("nonempty state")
   }
   var fds = [Int32](repeating: -1, count: 2)
-  #if os(Linux)
-    let streamSocketType = Int32(SOCK_STREAM.rawValue)
-  #else
-    let streamSocketType = SOCK_STREAM
-  #endif
-  guard socketpair(AF_UNIX, streamSocketType, 0, &fds) == 0 else { throw Failure("socketpair") }
+  guard socketpair(AF_UNIX, SOCK_STREAM, 0, &fds) == 0 else { throw Failure("socketpair") }
   let host = FileHandle(fileDescriptor: fds[0], closeOnDealloc: true)
   let peer = FileHandle(fileDescriptor: fds[1], closeOnDealloc: true)
   var timeout = timeval(tv_sec: 5, tv_usec: 0)
