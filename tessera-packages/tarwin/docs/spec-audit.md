@@ -1993,6 +1993,27 @@ outside Appendix B's three-cell shape by the audit's unescaped-delimiter
 count, and 113 package decisions remain uncopied centrally. No status word
 changed. Changes 13660 and later remain for the next round.
 
+Round 92, at 13729: read the tarwin-affecting landed changes of 13694 to
+13729, excluding this audit's own landing at 13726, and folded them into the
+section entries. The substantive interval was 13699 (conformance tracking
+of `powerSleep`, QEMU behavior captures and additional hosted-suite
+coverage), 13706 (layout-exact hostile virtio transports), 13709 (LD-149
+late-loaded TLS in existing threads), 13714 (memory-safe timer-table
+storage), 13716 (E2E-005's exact rv64 stand-in boundary and removal of the
+malformed duplicate IM-042/E2E-004 row), 13717 (HV-033 register-set refusal
+order and exact exit target-register discipline) and 13721 (LT-059 exact
+positional file-call names). No roadmap text changed. Run here:
+`nice -n 10 swift test -j 2 --filter SVMExitFuzzTests` in
+`conformance/fuzz`, which built the affected package and passed 2 tests
+with 0 failures. No other test, probe, image or matrix was run. Central
+`docs/decisions.md` now has 2,462 decision-shaped rows and 2,453 distinct
+identifiers; the duplicate set is down to nine, 195 rows remain outside the
+simple three-cell shape by the audit's delimiter count, and 113 package
+decisions remain uncopied centrally. One evidence-hygiene defect remains:
+the e2e runner comment still says tarboot offers the platform stand-in for
+aarch64 only even though BO-092 added x64. No status word changed. Changes
+13730 and later remain for the next round.
+
 Round 91, at 13693: read the tarwin-affecting landed changes of 13660 to
 13692, excluding this audit's own landing at 13693, and folded them into the
 section entries. The substantive interval was 13665 (BO-092, the x64 UEFI
@@ -3087,6 +3108,19 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
 
 ### §6 Boot — Partial
 
+- Folded at 13729 (the change of 13716, E2E-005; read, not run): the
+  matrix part of the evidence-hygiene defect recorded at 13693 is corrected.
+  The rv64 UEFI boundary is now `tarboot-platform-stand-in-has-no-rv64-target`,
+  matching BO-092's aarch64/x64 owner target while retaining the exact rv64
+  probe; the stale aarch64-only wording no longer appears in the section 6
+  matrix. **Remaining evidence hygiene:** `conformance/e2e/run.sh:523` still
+  says tarboot itself offers the stand-in for aarch64 only, although the
+  owner target now includes x64. The same landing removed the malformed
+  duplicate IM-042 row that had embedded a second E2E-004 row, so the
+  central decision log has one IM-042 and one E2E-004. The boundary itself
+  remains open: no rv64 platform stand-in or UEFI recovery chain exists.
+  No status change.
+
 - Folded at 13693 (the change of 13665, BO-092; read, not run): tarboot's
   QEMU platform stand-in is now an owner PE32+ target for both aarch64 and
   x64, built by `tarboot/uefi/qemu/platform/build.sh` from the same source
@@ -3877,6 +3911,19 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
 
 ### §7 Images and the loader — Mechanism
 
+- Folded at 13729 (the change of 13709, LD-149; read, not run), §7.2 step
+  3's late-loaded static-TLS initialization. `ProcessLateTLS` now reads the
+  relocated template from the process's written copy-on-write image data
+  after binding, never from zeroed staging, validates layout, template,
+  alignment, control-block and destination overlap in pinned ordinal
+  storage, and writes each existing thread's block only in bounded chunks
+  through a `LateTLSUserWriter`. The installer invokes it after final
+  protections and before publishing the staged `StaticTLSLayout`; failure
+  unloads the image, unplaces it, reports `threadInitialization` and leaves
+  the layout unpublished. This is production-form loader-memory machinery,
+  but still hosted/package evidence rather than a linked kernel with a
+  thread registry and user-copy port. No status change.
+
 - Folded at 13568 (the change of 13351; read, not run):
   `testAnEntryOutsideExecutablePagesUndoesTheWholeLaunch` in
   `tarwin-loader/hosted/TarwinLoaderProtected/Tests/TarwinLoaderProtectedTests/ImageProcessLaunchTests.swift`
@@ -4380,6 +4427,13 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   failure path; §7's target loader gaps stand.
 
 ### §8 The Swift kernel profile — Partial
+
+- Folded at 13729 (the change of 13714; read, not run): `TimerTable` now
+  holds its fixed-capacity slots in `IPCPinnedSlab` rather than an
+  allocating owner, including the inline heap storage used for exact,
+  window-end and wake-end ordering. This continues the strict-memory-safety
+  conversion of kernel wait state; it is representation hygiene, not new
+  timer semantics or composition. No status change.
 
 - Folded at 13693 (the changes of 13671 and 13677; read, not run): queued
   service waits and port completion waits in `tarwin-ipc` now use explicit
@@ -10069,6 +10123,14 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
 
 ### §17 Time and timers — Partial
 
+- Folded at 13729 (the change of 13714; read, not run): the timer table's
+  fixed slots, free/object chains and five embedded heaps are now in
+  memory-safe pinned storage. The documented semantics remain the §17.1
+  monotonic/boot clock split, coalescing by window end, wake-source
+  accounting and completion reservation at arm time. No composed kernel is
+  shown calling `systemSlept`, reading `nextWakeBoot` or programming the
+  architectural comparator from this table. No status change.
+
 - Folded at 13659 (the change of 13618; read, not run): the native
   conformance guest gained `time.clock-page` and `time.timer-deadlines`.
   The first publishes and reads a time page while the machine's
@@ -11261,6 +11323,13 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   running §18.3/§23.1 path. Status unchanged.
 
 ### §19 Device access and the kernel side of DeviceKit — Partial
+
+- Folded at 13729 (the change of 13706; read, not run): the virtio hostile
+  device fuzz harness now parameterizes the exact MMIO and PCI register
+  layouts and access widths, judging transport accesses against the common
+  layout rather than one fixed MMIO map. This strengthens negative evidence
+  around device transport probing and queue installation; it adds no driver
+  mechanism and no new open defect. No status change.
 
 - Folded at 13659 (the change of 13573; read, not run): the AML
   interpreter's predefined `_OSI` interface query now answers `Ones` at the
@@ -14972,6 +15041,18 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
 
 ### §23 The hypervisor — Partial
 
+- Folded at 13729 (the change of 13717, HV-033; `SVMExitFuzzTests` run
+  here, 2 passed): vCPU register-set calls now
+  ask the backing whether the architecture and wired slots offer the set
+  before validating or pinning the caller's buffer, so unsupported-feature
+  refusal is object-determined and the order is handle errors, set
+  availability, then buffer shape. The fixed exit record also zeroes the
+  target-register word for every reason other than MMIO or system-register
+  access; consequently the earlier open `svm-exit` defect
+  `exception-target-register-nonzero` no longer appears in the fuzz ledger.
+  The `system-exit` defect `arm-malformed-esr-accepted` remains open. No
+  status change.
+
 - Folded at 13693 (the change of 13686, FZ-040; read, not run): the
   `system-exit` fuzz target mutates aarch64 ESR syndromes and rv64
   virtual-instruction trap state against an independent decode oracle,
@@ -16928,6 +17009,11 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   resource object before handles exist. Status unchanged.
 
 ### §26 Power and thermal management — Mechanism
+
+- Folded at 13729 (the change of 13699; read, not run): the acceptance
+  syscall inventory now tracks `powerSleep` at 67952. This is conformance
+  bookkeeping only; it neither implements sleep entry nor composes power
+  policy, clocks, wake sources and device recovery. No status change.
 
 - Folded at 13693 (the change of 13680; read, not run): the thermal
   throttle test expectation now matches the TS-148 class-band outcome in
@@ -20636,6 +20722,14 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
 
 ### §31 LibTessera on Tarwin — Partial
 
+- Folded at 13729 (the change of 13721, LT-059; read, not run): positional
+  file data methods are exported under the exact user-facing names
+  `fileReadAt` and `fileWriteAt`, while the train-private system-call
+  operations remain `fileRead` and `fileWrite`; no alternate user-facing
+  spelling is exported. Tests exercise the exported names through the
+  kernel decoders and namespace behavior. This is API naming conformance,
+  not new file-I/O mechanism. No status change.
+
 - Folded at 13659 (the change of 13628, LT-058; read, not run):
   `LibTesseraNative` now exposes the Launch resource service calls beside
   the process-creation calls. `launchNext` borrows the caller's output
@@ -21711,6 +21805,18 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
 
 ### §34 Conformance and performance — Gap
 
+- Folded at 13729 (the changes of 13699, 13706, 13709, 13716, 13717 and
+  13721; read except the targeted fuzz tests noted in section 23):
+  conformance bookkeeping now expects allocator, loader and boot
+  behavior captures in the QEMU suite, tracks `powerSleep`, and relates
+  native-RTC, NUMA-limit and hosted scheduling suites to their cases. The
+  virtio transport fuzz harness is layout-exact, late-loaded TLS has
+  production-form package machinery, the stale rv64 boundary label is fixed,
+  HV-033 closes the SVM target-register fuzz defect, and LibTessera file
+  calls use their contract names. These are narrow package and evidence
+  advances; the system-exit and virtio transmit-header defects remain open
+  and no e2e matrix or composed kernel ran. No status change.
+
 - Folded at 13693 (the changes of 13665, 13668, 13672, 13682 and 13686;
   read except the two `CounterTrack` tests noted in section 28): the x64
   platform stand-in is now owner-built, virtio-net receive TSO has driver
@@ -22769,6 +22875,15 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
 
 
 ### §38 Appendix B: decisions — Mechanism
+
+- Recounted at 13729. Since 13693 the central decision record added
+  E2E-005, HV-033, LD-149 and LT-059 and removed the malformed duplicate
+  IM-042/E2E-004 merge artifact. It now has 2,462 decision-shaped rows and
+  2,453 distinct identifiers; the duplicate set is down to nine
+  (`AR-045`, `EX-106`, `IM-037` through `IM-041`, `SY-001` and `SY-005`),
+  195 rows remain outside the simple three-cell shape by the audit's
+  delimiter count, and 113 package decisions remain uncopied centrally. No
+  status change.
 
 - Recounted at 13693. Since 13659 the central decision record added BO-092,
   DV-133, FZ-040 and OB-092 and removed none; it now has 2,459
