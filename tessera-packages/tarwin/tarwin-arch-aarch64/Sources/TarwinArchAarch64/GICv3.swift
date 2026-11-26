@@ -610,17 +610,62 @@ public struct ArmGICRedistributorTyper: Equatable, Sendable {
   @_semantics("tarwin.context.any")
   public var commonLPIAffinity: UInt8 { UInt8((rawValue >> 24) & 3) }
 
-  /// Architectural count of implemented PPIs: 16 normally, 48 or 64 when the
-  /// extended-PPI encodings are present. Other encodings are reserved and are
-  /// nil rather than silently rounded into a wrong register range.
+  /// Architectural count of implemented PPIs: 16 ordinarily, 48 or 80 when
+  /// the extended-PPI encodings are present. The count includes the ordinary
+  /// PPIs at INTIDs 16...31, so encoding 2 admits all sixty-four extended
+  /// PPIs at 1056...1119. Other encodings are reserved and are nil rather
+  /// than silently rounded into a wrong register range.
   @_semantics("tarwin.context.any")
   public var privatePeripheralInterruptCount: Int? {
     switch (rawValue >> 27) & 0x1f {
     case 0: return 16
     case 1: return 48
-    case 2: return 64
+    case 2: return 80
     default: return nil
     }
+  }
+}
+
+/// Zero-based bit position of one SGI, PPI or extended PPI in the
+/// redistributor's contiguous private-interrupt register files. SGIs and
+/// ordinary PPIs use their architectural INTID directly (bits 0...31); the
+/// extended PPIs follow them, so INTID 1056 is bit 32. That is why indices
+/// 1020...1023, special architectural INTIDs elsewhere, are never produced
+/// here: bit numbers are register indices, not architectural identifiers.
+@_semantics("tarwin.context.any")
+public func armGICPrivateRegisterBit(_ id: UInt32) -> (word: UInt32, mask: UInt32)? {
+  guard let kind = armGICInterruptClass(id) else { return nil }
+  switch kind {
+  case .sgi, .ppi:
+    return armGICZeroBasedIndexedBit(id)
+  case .extendedPPI:
+    return armGICZeroBasedIndexedBit(id - 1056 + 32)
+  case .spi, .extendedSPI, .lpi:
+    return nil
+  }
+}
+
+/// Whether `id` names private interrupt state implemented by the
+/// redistributor that reported `typer`. SGIs and ordinary PPIs exist on every
+/// conforming redistributor; extended PPIs exist only inside the count the
+/// architectural PPInum encoding reports. A reserved count encoding makes the
+/// redistributor's private-register evidence unusable as a whole, so even an
+/// ordinary PPI is refused rather than programmed through a misunderstood
+/// register file.
+@_semantics("tarwin.context.any")
+public func armGICPrivateInterruptImplemented(
+  _ id: UInt32, typer: ArmGICRedistributorTyper
+) -> Bool {
+  guard let count = typer.privatePeripheralInterruptCount,
+    let kind = armGICInterruptClass(id)
+  else { return false }
+  switch kind {
+  case .sgi, .ppi:
+    return true
+  case .extendedPPI:
+    return Int(id - 1056) < count - 16
+  case .spi, .extendedSPI, .lpi:
+    return false
   }
 }
 
@@ -1050,18 +1095,22 @@ public func armITSSynchronizeCommand(targetRedistributor: UInt64) -> ArmITSComma
       ArmGICRedistributorWaker.isAwake(read32(.waker))
     }
 
-    /// Make one SGI or PPI of this CPU a non-secure Group 1 interrupt: its
-    /// GICR_IGROUPR0 bit set and its GICR_IGRPMODR0 bit clear, read back.
-    /// Private interrupts reset to Group 0, which the CPU interface signals
-    /// as FIQ and `ICC_IAR1` never returns, so this precedes enabling. Only
-    /// the CPU that owns the redistributor programs it.
+    /// Make one implemented SGI, PPI or extended PPI of this CPU a
+    /// non-secure Group 1 interrupt: its GICR_IGROUPR bit set and its
+    /// GICR_IGRPMODR bit clear, read back. Private interrupts reset to
+    /// Group 0, which the CPU interface signals as FIQ and `ICC_IAR1` never
+    /// returns, so this precedes enabling. Only the CPU that owns the
+    /// redistributor programs it. The implemented-PPI evidence is read from
+    /// that same redistributor rather than assumed from the architectural
+    /// extended-PPI range.
     @_semantics("tarwin.context.any")
     public func assignPrivateToGroup1(_ id: UInt32) -> Bool {
-      guard let kind = armGICInterruptClass(id), kind == .sgi || kind == .ppi,
-        let bit = armGICIndexedBit(id), bit.word == 0
+      let typer = ArmGICRedistributorTyper(rawValue: read64(.typer))
+      guard armGICPrivateInterruptImplemented(id, typer: typer),
+        let bit = armGICPrivateRegisterBit(id)
       else { return false }
-      let group = sgiBase + 0x80
-      let modifier = sgiBase + 0xd00
+      let group = sgiBase + 0x80 + UInt64(bit.word) * 4
+      let modifier = sgiBase + 0xd00 + UInt64(bit.word) * 4
       mmioStore32(modifier, mmioLoad32(modifier) & ~bit.mask)
       mmioStore32(group, mmioLoad32(group) | bit.mask)
       return mmioLoad32(group) & bit.mask != 0
@@ -1069,8 +1118,9 @@ public func armITSSynchronizeCommand(targetRedistributor: UInt64) -> ArmITSComma
 
     @_semantics("tarwin.context.any")
     public func setPrivateEnabled(_ id: UInt32, enabled: Bool) -> Bool {
-      guard let kind = armGICInterruptClass(id), kind == .sgi || kind == .ppi || kind == .extendedPPI,
-        let bit = armGICIndexedBit(kind == .extendedPPI ? id - 1056 + 32 : id)
+      let typer = ArmGICRedistributorTyper(rawValue: read64(.typer))
+      guard armGICPrivateInterruptImplemented(id, typer: typer),
+        let bit = armGICPrivateRegisterBit(id)
       else { return false }
       let offset: UInt64 = enabled ? 0x100 : 0x180
       mmioStore32(sgiBase + offset + UInt64(bit.word) * 4, bit.mask)
@@ -1079,8 +1129,9 @@ public func armITSSynchronizeCommand(targetRedistributor: UInt64) -> ArmITSComma
 
     @_semantics("tarwin.context.any")
     public func writePrivatePriority(_ id: UInt32, _ priority: UInt8) -> Bool {
-      guard let offset = armGICPriorityOffset(for: id),
-        let kind = armGICInterruptClass(id), kind == .sgi || kind == .ppi || kind == .extendedPPI
+      let typer = ArmGICRedistributorTyper(rawValue: read64(.typer))
+      guard armGICPrivateInterruptImplemented(id, typer: typer),
+        let offset = armGICPriorityOffset(for: id)
       else { return false }
       mmioStore8(sgiBase + offset, priority)
       return true
