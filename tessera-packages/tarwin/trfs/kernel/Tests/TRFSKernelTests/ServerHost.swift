@@ -31,6 +31,11 @@ final class MemoryServer {
   var replies: RingEndpoint
   /// Every request the server was sent: what it could learn.
   var seen: [FsRecord] = []
+  /// The outstanding long-poll subscription, and event batches a test has
+  /// made happen outside the kernel's mediation. The server holds the poll
+  /// until a batch is queued.
+  var pendingWatch: FsRecord?
+  var eventPayloads: [[UInt8]] = []
   var gone = false
   var readOnly = false
   var syncs = 0
@@ -153,9 +158,14 @@ struct MemoryServerLink: FsServerLink {
     var granted: [UInt64: FsShare] = [:]
     var refused = 0
     var events: [FsEvent] = []
+    /// The kernel delivery point the composition wired for server-originated
+    /// watch facts. The link copies the borrowed wire name before calling it.
+    var watchEvent: ((UInt16, UInt64, UInt64, UInt16, [UInt8]) -> Void)?
+    var watchOverflow: (() -> Void)?
   }
   let server: MemoryServer
   let input: UnsafeMutableRawBufferPointer, output: UnsafeMutableRawBufferPointer
+  let watch: UnsafeMutableRawBufferPointer
   let state = State()
 
   func grant(_ share: FsShare) -> Bool {
@@ -169,12 +179,44 @@ struct MemoryServerLink: FsServerLink {
     return true
   }
   func notify() {}
+
+  private func write(_ bytes: [UInt8], for request: FsRecord) -> Bool {
+    guard let share = state.granted[request.output], share.writable,
+      bytes.count <= Int(share.length)
+    else { return false }
+    // The harness's fixed backings: 41 is the operation output stage, 42 the
+    // dedicated watch stage. Input shares are never written.
+    let target = share.backing == 42 ? watch : output
+    guard share.backing == 41 || share.backing == 42 else { return false }
+    for (index, byte) in bytes.enumerated() { target[index] = byte }
+    return true
+  }
+
+  private func reply(_ request: FsRecord, status: FsStatus, bytes: Int, count: UInt32?) -> Bool {
+    let reply = FsReply(
+      epoch: MemoryServer.epoch, id: request.id, status: status,
+      produced: status == .ok ? count ?? UInt32(bytes) : 0)!
+    guard case .transferred = server.replies.push(reply.record()) else { return false }
+    return true
+  }
+
   func wait() -> Bool {
     guard !server.gone else { return false }
+    if let pending = server.pendingWatch, !server.eventPayloads.isEmpty {
+      let bytes = server.eventPayloads.removeFirst()
+      guard write(bytes, for: pending), reply(pending, status: .ok, bytes: bytes.count, count: nil)
+      else { return false }
+      server.pendingWatch = nil
+      return true
+    }
     var wire = RingRecord()
     guard case .transferred = server.requests.pop(into: &wire), let r = FsRecord(record: wire)
     else { return true }
     server.seen.append(r)
+    if r.op == .watch {
+      server.pendingWatch = r
+      return true
+    }
     var sent: [UInt8] = []
     if r.input != 0 {
       guard let share = state.granted[r.input], !share.writable, share.length == r.inputBytes
@@ -185,22 +227,21 @@ struct MemoryServerLink: FsServerLink {
       sent = Array(UnsafeRawBufferPointer(rebasing: input[0..<Int(r.inputBytes)]))
     }
     var (status, bytes, count) = server.handle(r, input: sent)
-    if !bytes.isEmpty {
-      if let share = state.granted[r.output], share.writable, bytes.count <= Int(share.length) {
-        for (index, byte) in bytes.enumerated() { output[index] = byte }
-      } else {
-        state.refused += 1
-        status = .invalid
-        bytes = []
-      }
+    if !bytes.isEmpty, !write(bytes, for: r) {
+      state.refused += 1
+      status = .invalid
+      bytes = []
     }
-    let reply = FsReply(
-      epoch: MemoryServer.epoch, id: r.id, status: status,
-      produced: status == .ok ? count ?? UInt32(bytes.count) : 0)!
-    guard case .transferred = server.replies.push(reply.record()) else { return false }
-    return true
+    return reply(r, status: status, bytes: bytes.count, count: count)
   }
   func observe(_ event: FsEvent) { state.events.append(event) }
+  func watchEvent(
+    mask: UInt16, object: UInt64, node: UInt64, cookie: UInt16,
+    name: UnsafeBufferPointer<UInt8>
+  ) {
+    state.watchEvent?(mask, object, node, cookie, Array(name))
+  }
+  func watchOverflow() { state.watchOverflow?() }
 }
 
 extension CallHost {
@@ -223,13 +264,24 @@ extension CallHost {
     let server = MemoryServer(
       requests: ring.endpoint(completion: false, producer: false)!,
       replies: ring.endpoint(completion: true, producer: true)!)
-    let input = bytes(stage), output = bytes(stage)
-    let link = MemoryServerLink(server: server, input: input, output: output)
+    let input = bytes(stage), output = bytes(stage), watch = bytes(1024)
+    let link = MemoryServerLink(server: server, input: input, output: output, watch: watch)
+    link.state.watchEvent = { mask, object, node, cookie, name in
+      name.withUnsafeBufferPointer { bytes in
+        self.context().serverEvent(
+          volume: MemoryServer.volume, mount: MemoryServer.epoch, object: object,
+          event: UInt32(mask), node: node, cookie: cookie, name: bytes)
+      }
+    }
+    link.state.watchOverflow = {
+      self.context().serverOverflow(volume: MemoryServer.volume, mount: MemoryServer.epoch)
+    }
     let volume = ServerVolume(
       session: session, root: 1, link: link,
       input: FsStage(id: 1, backing: 40, offset: 0, bytes: input)!,
       output: FsStage(id: 2, backing: 41, offset: 0, bytes: output)!,
-      walk: TrfsWalkStorage(bytes: bytes(TrfsWalkStorage.byteCount))!)!
+      walk: TrfsWalkStorage(bytes: bytes(TrfsWalkStorage.byteCount))!,
+      watch: FsStage(id: 3, backing: 42, offset: 0, bytes: watch)!)!
     served = KernelServerMount(
       volume: volume,
       scratch: bytes(KernelServerMount<MemoryServerLink>.scratchBytes(bounce: bounce)))!

@@ -732,10 +732,14 @@ public struct KernelFileSpace: ~Copyable, @unchecked Sendable {
   }
 
   /// A change could not be routed to the watches above it: every recursive
-  /// watch of the mount reports an overrun, and its consumer rescans.
+  /// watch of the mount reports an overrun, and its consumer rescans. The
+  /// object the exact event concerned may be excluded: its recursive watches
+  /// already have that fact, while watches of every other directory cannot
+  /// learn whether it was their descendant.
   @_semantics("tarwin.context.any")
   public func overflowRecursive(
-    volume: UInt64, mount: UInt64, notify: (UnsafePointer<ObjectHeader>) -> Void
+    volume: UInt64, mount: UInt64, except object: UInt64? = nil,
+    notify: (UnsafePointer<ObjectHeader>) -> Void
   ) {
     gate.lock()
     defer { gate.unlock() }
@@ -745,6 +749,42 @@ public struct KernelFileSpace: ~Copyable, @unchecked Sendable {
       at = records[slot].recursiveNext
       let queue = records[slot].queue
       guard records[slot].volume == volume, records[slot].mount == mount, queue != -1,
+        records[slot].object != object, var watch = watchSlots[queue].watch.take()
+      else { continue }
+      watch.overflow()
+      watchSlots[queue].watch = consume watch
+      unsafe raise(slot, queue, notify)
+    }
+  }
+
+  /// A server-originated event (ST-078): the direct watches of `object`
+  /// receive exactly the fact the server reported. Recursive watches cannot
+  /// be walked without a parent chain, so they rescan instead.
+  @_semantics("tarwin.context.any")
+  public func postServerEvent(
+    volume: UInt64, mount: UInt64, object: UInt64, event: UInt32, node: UInt64, cookie: UInt16,
+    name: UnsafeBufferPointer<UInt8>, notify: (UnsafePointer<ObjectHeader>) -> Void
+  ) {
+    unsafe post(
+      volume: volume, mount: mount, object: object, event: event, node: node, cookie: cookie,
+      name: name, recursiveOnly: false, notify: notify)
+    guard recursiveCount != 0 else { return }
+    unsafe overflowRecursive(volume: volume, mount: mount, except: object, notify: notify)
+  }
+
+  /// A server lost events of one mount. Every Watch of the mount, direct or
+  /// recursive, must rescan: there is no remaining evidence about which
+  /// object each lost event concerned. This exceptional path scans the fixed
+  /// object slots; it never scans event history.
+  @_semantics("tarwin.context.any")
+  public func overflow(
+    volume: UInt64, mount: UInt64, notify: (UnsafePointer<ObjectHeader>) -> Void
+  ) {
+    gate.lock()
+    defer { gate.unlock() }
+    for slot in 0..<records.count {
+      let queue = records[slot].queue
+      guard queue != -1, records[slot].volume == volume, records[slot].mount == mount,
         var watch = watchSlots[queue].watch.take()
       else { continue }
       watch.overflow()

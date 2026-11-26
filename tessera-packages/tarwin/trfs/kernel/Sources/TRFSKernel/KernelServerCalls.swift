@@ -27,12 +27,34 @@ extension KernelFileContext {
     let files = unsafe self.files
     let bytes = unsafe UnsafeBufferPointer<UInt8>(
       start: name.baseAddress?.assumingMemoryBound(to: UInt8.self), count: name.count)
-    unsafe files.pointee.post(
+    unsafe files.pointee.postServerEvent(
       volume: view.volume, mount: view.mount, object: directory, event: event, node: node,
-      cookie: cookie, name: bytes, recursiveOnly: false, notify: { unsafe notify($0) })
-    guard unsafe files.pointee.recursiveCount != 0 else { return }
-    unsafe files.pointee.overflowRecursive(
-      volume: view.volume, mount: view.mount, notify: { unsafe notify($0) })
+      cookie: cookie, name: bytes, notify: { unsafe notify($0) })
+  }
+
+  /// Deliver one server-originated watch event to the file space. This is
+  /// the kernel end of `FsServerLink.watchEvent`: the composition's link
+  /// calls it with the mount it serves, while the server volume holds that
+  /// mount's lock, so the wire bytes are copied before the subscription is
+  /// re-armed. Direct watches of `object` receive the fact; recursive
+  /// watches rescan because the wire names no parent chain.
+  // Invariant: `files` is the pinned storage the initializer was promised.
+  @_semantics("tarwin.context.any")
+  public func serverEvent(
+    volume: UInt64, mount: UInt64, object: UInt64, event: UInt32, node: UInt64, cookie: UInt16,
+    name: UnsafeBufferPointer<UInt8>
+  ) {
+    unsafe files.pointee.postServerEvent(
+      volume: volume, mount: mount, object: object, event: event, node: node, cookie: cookie,
+      name: name, notify: { unsafe notify($0) })
+  }
+
+  /// Deliver a server watch overflow to every Watch of one mount. This is
+  /// the kernel end of `FsServerLink.watchOverflow`.
+  // Invariant: `files` is the pinned storage the initializer was promised.
+  @_semantics("tarwin.context.any")
+  public func serverOverflow(volume: UInt64, mount: UInt64) {
+    unsafe files.pointee.overflow(volume: volume, mount: mount, notify: { unsafe notify($0) })
   }
 
   /// A Node call on a server volume; nil when the handle names none.
