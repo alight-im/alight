@@ -165,6 +165,15 @@ arming, a firing timer wakes a thread asleep in `Port.wait`, and a timer
 written to a submission ring fires into the completion ring with no further
 entry. `Timer.setPeriodic`'s seven words reach the kernel through the
 argument block on x64.
+`PowerServiceKernelTests` runs the seventeen train-private power-service
+calls through the kernel's own `PowerServiceCalls` decoder on all three ISAs:
+wake-lock and wake-source listing records, thermal-zone registration, samples,
+removal and the packed thermal state, polling grants and their detail-carrying
+refusals, frequency ceilings, network wake patterns encoded and decoded through
+the fixed 288-byte wire record, source selection and enablement, unregistration,
+process-energy accounts and shutdown outcomes. The test context writes exactly
+one kernel wire record into each caller-owned buffer and records the words the
+production decoder understood.
 `ClockKernelTests` runs the Time row over the kernel's clocks
 (`TarwinTimeKernel`: `KernelClockSpace`, `KernelTimeContext`) and its
 `TimeCalls`, `TimeDetailsCalls` and `ClockCalls`, with the `Clock` resource
@@ -352,5 +361,5 @@ and with 64, a probe ring record read from a ring of 64 slots and of
 65,536, and a trace event of a disabled category and one written to a ring
 of 64 slots and of 65,536).
 
-Choices made where the specification is silent are LT-001 to LT-054 in
+Choices made where the specification is silent are LT-001 to LT-055 in
 `../docs/decisions.md`.
