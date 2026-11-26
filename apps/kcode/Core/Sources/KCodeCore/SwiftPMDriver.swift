@@ -240,6 +240,7 @@ public struct SwiftPMDriver: Sendable {
         arguments += ["-Xswiftc", "-I", "-Xswiftc", directory.path,
                       "-Xlinker", "-L", "-Xlinker", directory.path]
       }
+      arguments += try KiosClangModules.flags(for: kiosModules.directories)
     }
     arguments += request.extraSwiftFlags
     return Command(executable: try swiftExecutable(for: request), arguments: arguments)
@@ -297,6 +298,7 @@ public struct SwiftPMDriver: Sendable {
         arguments += ["-Xswiftc", "-I", "-Xswiftc", directory.path,
                       "-Xlinker", "-L", "-Xlinker", directory.path]
       }
+      arguments += try KiosClangModules.flags(for: kiosModules.directories)
     }
     arguments += request.extraSwiftFlags
     return Command(executable: try swiftExecutable(for: request), arguments: arguments)
@@ -335,6 +337,7 @@ public struct SwiftPMDriver: Sendable {
         arguments += ["-Xswiftc", "-I", "-Xswiftc", directory.path,
                       "-Xlinker", "-L", "-Xlinker", directory.path]
       }
+      arguments += try KiosClangModules.flags(for: kiosModules.directories)
     }
     arguments += request.extraSwiftFlags
     if !programArguments.isEmpty {
