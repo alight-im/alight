@@ -174,8 +174,16 @@ public struct KiosTree: Sendable {
       }
     }
     let built = umbrella.packages
-    try KiosClangModules.install(
-      packages: packages.filter { built.contains($0.lastPathComponent) }, into: modules)
+    let clangPackages = packages.filter { built.contains($0.lastPathComponent) }
+    try KiosClangModules.install(packages: clangPackages, into: modules)
+    try KiosClangModules.installGenerated(
+      packages: clangPackages,
+      scratchDirectory: driver.derivedData(for: request),
+      productsDirectory: bin,
+      buildSystem: buildSystem,
+      configuration: configuration,
+      destination: destination,
+      into: modules)
     let settings = sdk.appending(path: "SDKSettings.klist")
     if !FileManager.default.fileExists(atPath: settings.path) {
       let name = sdk.deletingPathExtension().lastPathComponent
