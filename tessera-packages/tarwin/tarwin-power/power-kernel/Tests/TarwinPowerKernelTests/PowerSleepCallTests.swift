@@ -201,6 +201,35 @@ final class PowerSleepCallTests: XCTestCase {
     XCTAssertEqual(result.first, 8, "refused, rollback unfinished")
   }
 
+  /// A degraded sleep is finished by the serialized recovery operation, not
+  /// by admitting a second cycle over a half-resumed plane. Recovery retries
+  /// only the unavailable provider, produces the state-machine finish once,
+  /// and then leaves the policy running.
+  func testSleepRecoveryCompletesTheRollbackBeforeAnotherCycle() {
+    let host = Host(userWords: 512)
+    let resources = Resources(host)
+    var service = Service(host, resources)
+    host.refuseSleepDevice = 1
+    host.unresumableSleepDevice = 0
+
+    let degraded = sleep(&service, mode: 0)
+    XCTAssertEqual(degraded.status, 0)
+    XCTAssertEqual(degraded.first, 8, "refused, rollback unfinished")
+    XCTAssertEqual(host.read { $0.sleepFinishes.count }, 0)
+
+    host.refuseSleepDevice = -1
+    host.unresumableSleepDevice = -1
+    let recovery = host.powerPolicy.pointee.recoverSleep(
+      machine: host.machine, power: UnsafePointer(host.power))
+    XCTAssertEqual(recovery, .deviceRefused)
+    XCTAssertEqual(host.read { $0.sleepFinishes.count }, 1)
+    XCTAssertEqual(host.read { $0.sleepLog }, [200, 0, 1, 100, 100, 300])
+
+    let retry = sleep(&service, mode: 0)
+    XCTAssertEqual(retry.status, 0)
+    XCTAssertEqual(retry.first, 0, "recovery returned the policy to running")
+  }
+
   /// The transition belongs to the `Power` resource holder.
   func testOnlyThePowerResourceHolderSleepsTheMachine() {
     let host = Host(userWords: 512)
