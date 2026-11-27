@@ -40,22 +40,28 @@ public struct ChannelWriteCalls<S: ChannelNamespace, M: ChannelUserInput, L: Han
       let names = span(words[3], count * 8, within: memory.userRange)
     else { return failure(1) }
     let bytes = length <= 65536 ? span(words[1], length, within: memory.userRange) : nil
+    // §9.3.2: prove the channel's type and Write right before copying user
+    // memory. Resolve again under the pair/table locks before acting.
+    let preflight = space.withPair(named: channel) { pair, table in
+      switch resolveEnd(channel, need: 1 << 3, pair: pair, table: table) {
+      case .denied(let code): return failure(code)
+      case .found: return CallResult()
+      }
+    }
+    guard preflight.status == 0 else { return preflight }
     return memory.withCaptured(names: names, bytes: bytes) { handles, data in
       guard handles.count == Int(count) else { return failure(1) }
       return space.withPair(named: channel) { pair, table in
         switch resolveEnd(channel, need: 1 << 3, pair: pair, table: table) {
         case .denied(let code): return failure(code)
         case .found(let end):
-          // Reject the sending endpoint itself, even under a duplicate name.
           for name in handles {
             switch table.reader.pinWithinEpoch(name, kind: 0, need: 2) {
             case .accessDenied: return failure(4)
             case .invalidHandle: return failure(2)
             case .wrongType: return failure(2)
             case .found(let grant):
-              let isSender = pair.end(of: grant.header) == end
               grant.drop { _ in preconditionFailure("lost locked transfer reference") }
-              if isSender { return failure(1) }
             }
           }
           if bytes != nil, let data, UInt64(data.count) == length {
