@@ -14,19 +14,19 @@
 set -eu
 here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 command -v qemu-system-aarch64 > /dev/null || {
-    echo "device restart guest: qemu-system-aarch64 is not on PATH" >&2; exit 1; }
+    echo "device restart guest: qemu-system-aarch64 is not on PATH" >&2; exit 2; }
 major=$(qemu-system-aarch64 --version | sed -n 's/^QEMU emulator version \([0-9][0-9]*\)\..*/\1/p')
 case $major in
-    ''|*[!0-9]*) echo "device restart guest: cannot read the QEMU version" >&2; exit 1 ;;
+    ''|*[!0-9]*) echo "device restart guest: cannot read the QEMU version" >&2; exit 2 ;;
 esac
 [ "$major" -ge 8 ] || {
     echo "device restart guest: QEMU $major has no SMMUv3 global bypass register; 8.0 or later is required" >&2
-    exit 1; }
+    exit 2; }
 scratch=$(mktemp -d)
 trap 'rm -rf "$scratch"' EXIT
 trap 'exit 1' HUP INT TERM
 case $scratch in
-    *[[:space:],]*) echo "device restart guest: the temporary directory's name cannot be passed to QEMU" >&2; exit 1 ;;
+    *[[:space:],]*) echo "device restart guest: the temporary directory's name cannot be passed to QEMU" >&2; exit 2 ;;
 esac
 # One mebibyte of zeros: the case reads blocks it has not written as zeros.
 dd if=/dev/zero of="$scratch/disk.img" bs=65536 count=16 2> /dev/null
