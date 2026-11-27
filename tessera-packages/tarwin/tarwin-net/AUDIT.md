@@ -457,8 +457,10 @@ its own reset; `TcpJoinResetTable`, a listener's unsent rejections found
 by tuple and chained by admission, NET-073) and `NetRxLanes` (the
 `InterfaceRxQueue` objects of a multi-queue receive bridge placed in the
 owner's lane storage, with their bridge-wide pin ownership index in owner
-words, NET-078) and `EndpointRingTable` (the endpoint operations taken
-from port rings and not yet completed, one inline record each with a keyed
+words, NET-078) and `TxBridge` (the copy-pool and referenced-pin transmit
+bridge over owner-supplied queue, pool, free-slot and pin storage, with no
+stored release closures, NET-093) and `EndpointRingTable` (the endpoint
+operations taken from port rings and not yet completed, one inline record each with a keyed
 ticket index and per-port chains in the owner's words, NET-079) and
 `TcpReferenceReleaseTable` (the source-release reports connections make
 and workers have not drained, one inline record each in reporting order
