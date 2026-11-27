@@ -2250,6 +2250,16 @@ The rest of the 14594-to-14781 interval, the 14097-to-14524 backlog and
 the older backlog remain for later rounds. No specification text changed
 and no status word changed.
 
+Round 104, at 14964: fold the one Tarwin-affecting change of 14949 to
+14964, the conformance acceptance-archive coverage repair of 14949
+(section 34). No file of the roadmap folder changed. Run here: nothing;
+the workspace's fuse mount is still being killed machine-wide by other
+agents' daemon-restart scripts, so the round is read-only evidence
+through `cairn cat` and `cairn entry`. Central `docs/decisions.md` did
+not change in the interval. No specification text changed and no status
+word changed. The 14594-to-14781 interval not yet folded, the
+14097-to-14524 backlog and the older backlog remain for later rounds.
+
 Line numbers
 are those of the sequence at which an entry was written. Method: every section of the specification
 was read, then each clause was searched for, ignoring letter case, in the
@@ -22706,6 +22716,15 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   status change.
 
 ### §34 Conformance and performance — Gap
+- Folded at 14964 (the change of 14949; read, not run): the acceptance
+  catalog's required-result keys now cover the behavior-health rows the
+  collection seals — boot/update, QEMU-suite, security, storage and time
+  health — so an archive missing a health row its case list implies is
+  incomplete evidence rather than a silent pass
+  (`conformance/Sources/Acceptance/Catalog.swift`). This repairs the
+  join between the case catalog and the AC-047/AC-048 health shape; the
+  standing suite gaps are unchanged. No status change.
+
 - Folded at 14905 (the changes of 14797, 14801, 14804 and 14822; read,
   nothing run here: the machine's Cairn daemon was killed by other agents'
   recovery scripts whenever a build was attempted, so no suite was
