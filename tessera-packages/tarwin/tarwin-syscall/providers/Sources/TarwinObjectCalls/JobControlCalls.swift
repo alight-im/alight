@@ -1,0 +1,195 @@
+import TarwinABI
+import TarwinObject
+import TarwinSyscall
+
+/// Kernel boundary for job control. The implementation owns the registry that
+/// maps each job object to its JobTree key, the object allocator that mints
+/// fresh job headers, and the scheduler queue that stops member processes.
+public protocol JobControlContext {
+  /// Resolve the user-supplied job handle under its table epoch, requiring
+  /// exact job type and the complete rights mask. Hold the tree, registry and
+  /// table locks across body. `stop` queues a termination kick for a member
+  /// process; it never re-enters the tree.
+  mutating func withJob<R>(
+    named: UInt64, need: UInt64,
+    _ body: (JobKey, inout JobTree, inout HandleTable, (ProcessKey) -> Void) -> R
+  ) -> ObjectLookup<R>
+  /// Mint a fresh, unpublished job object owned by the given job, outside the
+  /// tree and table locks. Nil when the object allocator is exhausted. The
+  /// object is not registered anywhere yet; a failed creation must return it
+  /// with unmint.
+  mutating func mintJob(ownerJob: UInt64) -> UnsafePointer<ObjectHeader>?
+  mutating func unmint(_ header: UnsafePointer<ObjectHeader>)
+  var userRange: Range<UInt64> { get }
+  /// Fault-recoverable copy of user memory, before acquiring locks.
+  mutating func readWords(from: UInt64, into: UnsafeMutableBufferPointer<UInt64>) -> Bool
+}
+
+private func jobError(_ code: UInt32) -> CallResult {
+  CallResult(status: syscallStatus(code, 1))
+}
+
+/// LibTessera §11.2 JobPolicy, 64 bytes. Fields absent from the public struct
+/// (entitlement ceiling, jetsam band, I/O rank, kill-on-close) are inherited
+/// from the effective policy of the parent or current job: this ABI can only
+/// tighten them.
+private struct JobPolicyWire {
+  var processes: UInt32 = 0
+  var threadsPerProcess: UInt32 = 0
+  var handlesPerProcess: UInt32 = 0
+  var footprint: UInt64 = 0
+  var cpuShare: UInt32 = 0
+  var maxQos: UInt32 = 0
+  var denials: UInt32 = 0
+
+  init?(words: UnsafeMutableBufferPointer<UInt64>) {
+    guard words.count == 8 else { return nil }
+    processes = UInt32(truncatingIfNeeded: words[0])
+    threadsPerProcess = UInt32(truncatingIfNeeded: words[0] >> 32)
+    handlesPerProcess = UInt32(truncatingIfNeeded: words[1])
+    footprint = words[2]
+    cpuShare = UInt32(truncatingIfNeeded: words[3])
+    maxQos = UInt32(truncatingIfNeeded: words[3] >> 32)
+    let flags = UInt32(truncatingIfNeeded: words[4])
+    guard flags & ~7 == 0 else { return nil }
+    denials = flags
+    guard maxQos <= 5, handlesPerProcess <= HandleLayout.maximumSlots else { return nil }
+  }
+
+  /// Resolve the two "0 = inherit" fields against the effective ceiling and
+  /// inherit every axis the wire cannot express, so the tree's tightening
+  /// equality compares only what the caller chose.
+  func limits(inheriting ceiling: JobLimits) -> JobLimits {
+    JobLimits(
+      processes: processes, threadsPerProcess: threadsPerProcess,
+      handlesPerProcess: handlesPerProcess,
+      footprint: footprint == 0 ? ceiling.footprint : footprint,
+      cpuShare: cpuShare == 0 ? ceiling.cpuShare : cpuShare,
+      maxQos: UInt8(maxQos), jetsamBand: ceiling.jetsamBand, ioRank: ceiling.ioRank,
+      entitlements: ceiling.entitlements,
+      denials: denials | ceiling.denials, killOnClose: ceiling.killOnClose)
+  }
+
+  /// True when every caller-chosen axis is at most the ceiling. A zero
+  /// memoryLimit or cpuShare inherits and never loosens. Loosening is
+  /// AccessDenied, per LibTessera §11.3.
+  func tightened(by ceiling: JobLimits) -> Bool {
+    processes <= ceiling.processes && threadsPerProcess <= ceiling.threadsPerProcess
+      && handlesPerProcess <= ceiling.handlesPerProcess
+      && (footprint == 0 || footprint <= ceiling.footprint)
+      && (cpuShare == 0 || cpuShare <= ceiling.cpuShare)
+      && maxQos <= ceiling.maxQos
+  }
+}
+
+private enum JobControlOutcome {
+  case ok, loose, failed, noSlots, installed(UInt64)
+}
+
+public struct JobControlCalls<C: JobControlContext>: CallProvider {
+  public var context: C
+  public init(context: C) { self.context = context }
+  public func argumentCount(for number: UInt64) -> UInt32? {
+    switch number {
+    case TarwinCall.jobCreate, TarwinCall.jobSetPolicy: 2
+    case TarwinCall.jobKill: 1
+    default: nil
+    }
+  }
+  public mutating func copyUserWords(
+    from address: UInt64, into destination: UnsafeMutableBufferPointer<UInt64>
+  ) -> Bool { false }
+
+  private mutating func decode(_ address: UInt64) -> JobPolicyWire? {
+    guard address & 7 == 0, context.userRange.contains(address),
+      64 <= context.userRange.upperBound - address
+    else { return nil }
+    var storage = [UInt64](repeating: 0, count: 8)
+    return storage.withUnsafeMutableBufferPointer { buffer in
+      guard context.readWords(from: address, into: buffer) else { return nil }
+      return JobPolicyWire(words: buffer)
+    }
+  }
+
+  public mutating func invoke(number: UInt64, words: UnsafeBufferPointer<UInt64>) -> CallResult {
+    guard let count = argumentCount(for: number) else { return jobError(10) }
+    guard words.count == Int(count) else { return jobError(1) }
+    // §9.3.2: prove the job's type and Manage right before copying user memory.
+    // The resolution also yields the parent's koid, needed to mint outside the
+    // locks for Job.create.
+    var ownerJob: UInt64 = 0
+    switch context.withJob(named: words[0], need: TarwinRights.manage) { key, _, _, _ in key.id } {
+    case .invalidHandle: return jobError(2)
+    case .wrongType: return jobError(3)
+    case .accessDenied: return jobError(4)
+    case .value(let id): ownerJob = id
+    }
+    if number == TarwinCall.jobKill {
+      switch context.withJob(named: words[0], need: TarwinRights.manage) { key, tree, _, stop in
+        guard tree.kill(key) else { return false }
+        tree.visitMembers(of: key) { stop($0) }
+        return true
+      } {
+      case .value(let ok): return ok ? CallResult() : jobError(23)
+      case .invalidHandle: return jobError(2)
+      case .wrongType: return jobError(3)
+      case .accessDenied: return jobError(4)
+      }
+    }
+    guard let wire = decode(words[1]) else { return jobError(1) }
+    if number == TarwinCall.jobSetPolicy {
+      switch context.withJob(named: words[0], need: TarwinRights.manage) { key, tree, _, _ in
+        guard let ceiling = tree.policy(key), wire.tightened(by: ceiling) else {
+          return JobControlOutcome.loose
+        }
+        return tree.tighten(key, to: wire.limits(inheriting: ceiling)) ? .ok : .failed
+      } {
+      case .value(.ok): return CallResult()
+      case .value(.loose): return jobError(4)
+      case .value(.failed), .value(.noSlots), .value(.installed): return jobError(23)
+      case .invalidHandle: return jobError(2)
+      case .wrongType: return jobError(3)
+      case .accessDenied: return jobError(4)
+      }
+    }
+    // Job.create. Minting allocates before the locks; the child is registered
+    // and published under them, and a full handle table or job registry rolls
+    // the mint back.
+    guard let header = context.mintJob(ownerJob: ownerJob) else { return jobError(30) }
+    let outcome = context.withJob(named: words[0], need: TarwinRights.manage) { key, tree, table, _ in
+      guard let ceiling = tree.policy(key), wire.tightened(by: ceiling) else {
+        return JobControlOutcome.loose
+      }
+      guard let child = tree.create(
+        header.pointee, under: key, policy: wire.limits(inheriting: ceiling))
+      else { return .noSlots }
+      switch table.install(header, rights: TarwinRights.defaultCreated) {
+      case .installed(let name): return .installed(name)
+      default:
+        _ = tree.remove(child)
+        return .noSlots
+      }
+    }
+    switch outcome {
+    case .value(.installed(let name)): return CallResult(first: name)
+    case .value(.loose):
+      context.unmint(header)
+      return jobError(4)
+    case .value(.noSlots):
+      context.unmint(header)
+      return jobError(33)
+    case .value(.ok), .value(.failed):
+      context.unmint(header)
+      return jobError(23)
+    case .invalidHandle:
+      context.unmint(header)
+      return jobError(2)
+    case .wrongType:
+      context.unmint(header)
+      return jobError(3)
+    case .accessDenied:
+      context.unmint(header)
+      return jobError(4)
+    }
+  }
+}

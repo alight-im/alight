@@ -74,6 +74,155 @@ import Testing
   }
 }
 
+@Test func userFaultCompositionRestoresAndPublishes() {
+  var objectSlots = [MemoryObjectRecord](repeating: MemoryObjectRecord(), count: 2)
+  var entrySlots = [MemoryObjectPage](repeating: MemoryObjectPage(), count: 6)
+  var pageSlots = [MemoryPageSlot](repeating: MemoryPageSlot(), count: 3)
+  let backing = UnsafeMutableRawPointer.allocate(byteCount: 3 * 4096, alignment: 4096)
+  defer { backing.deallocate() }
+  objectSlots.withUnsafeMutableBufferPointer { objects in
+    entrySlots.withUnsafeMutableBufferPointer { entries in
+      pageSlots.withUnsafeMutableBufferPointer { pages in
+        let bytes = UnsafeMutableRawBufferPointer(start: backing, count: 3 * 4096)
+        guard let memory = MemoryObjectSpace(
+          objects: objects, entries: entries, pages: pages, bytes: bytes,
+          pageCapacity: 3, pageSize: 4096),
+          let data = memory.create(kind: .anonymous, pages: 1)
+        else {
+          Issue.record("objects")
+          return
+        }
+        // Compressible uniform data, then compress the page out from under
+        // the mapping: the fault must restore it transparently.
+        let inputMemory = UnsafeMutablePointer<UInt8>.allocate(capacity: 4096)
+        defer { inputMemory.deallocate() }
+        for i in 0..<4096 { inputMemory[i] = 0x55 }
+        let written = memory.write(
+          data, offset: 0, from: UnsafeRawBufferPointer(start: inputMemory, count: 4096))
+        #expect(written)
+
+        var compressedBytes = [UInt8](repeating: 0, count: 4096)
+        var compressedSlots = [CompressedSlot](repeating: .init(), count: 2)
+        var swapSlots = [SwapSlot](repeating: SwapSlot(), count: 1)
+        let keyMemory = UnsafeMutablePointer<UInt8>.allocate(capacity: 32)
+        let nonceMemory = UnsafeMutablePointer<UInt8>.allocate(capacity: 24)
+        defer {
+          keyMemory.deallocate()
+          nonceMemory.deallocate()
+        }
+        for i in 0..<32 { keyMemory[i] = UInt8(i &+ 1) }
+        let keyBuffer = UnsafeMutableBufferPointer(start: keyMemory, count: 32)
+        guard let swapKey = BootSwapKey(key: keyBuffer) else {
+          Issue.record("key")
+          return
+        }
+        compressedBytes.withUnsafeMutableBufferPointer { poolStorage in
+          compressedSlots.withUnsafeMutableBufferPointer { slotBuffer in
+            swapSlots.withUnsafeMutableBufferPointer { swapSlotBuffer in
+              guard var pool = CompressedSegment(
+                identity: 61, storage: poolStorage, slots: slotBuffer)
+              else {
+                Issue.record("pool")
+                return
+              }
+              var ledger = SwapLedger(slots: swapSlotBuffer)
+              let scratchMemory = UnsafeMutablePointer<UInt8>.allocate(capacity: 4096)
+              let secondScratchMemory = UnsafeMutablePointer<UInt8>.allocate(capacity: 4096)
+              defer {
+                scratchMemory.deallocate()
+                secondScratchMemory.deallocate()
+              }
+              let scratch = UnsafeMutableBufferPointer(start: scratchMemory, count: 4096)
+              let secondScratch = UnsafeMutableBufferPointer(
+                start: secondScratchMemory, count: 4096)
+              let nonceScratch = UnsafeMutableBufferPointer(start: nonceMemory, count: 24)
+              var table = TestTable()
+              let compressed = memory.compressPage(
+                data, page: 0, tagged: false, scratch: scratch, pool: &pool, table: &table)
+              #expect(compressed)
+
+              var mappingSlots = [MappingRecord](repeating: MappingRecord(), count: 2)
+              var reservationSlots = [ReservationRecord](repeating: ReservationRecord(), count: 1)
+              mappingSlots.withUnsafeMutableBufferPointer { mappings in
+                reservationSlots.withUnsafeMutableBufferPointer { reservations in
+                  guard let user = UserAddressSpace(
+                    mappings: mappings, reservations: reservations, architecture: .x64,
+                    userBits: 47)
+                  else {
+                    Issue.record("user space")
+                    return
+                  }
+                  let dynamicBase = UInt64(1) << 42
+                  guard let base = user.map(
+                    space: memory, object: data, objectOffset: 0, size: 4096,
+                    fixedBase: nil, dynamicBase: dynamicBase, protection: .readWrite,
+                    executeRight: false)
+                  else {
+                    Issue.record("map")
+                    return
+                  }
+                  var swapImage = [UInt8](repeating: 0, count: 4096)
+
+                  // A write fault on the compressed page restores it and
+                  // publishes writable; the object data survives.
+                  let writeFault = swapImage.withUnsafeBufferPointer { image in
+                    user.resolveFault(
+                      space: memory, address: base, write: true, execute: false,
+                      frameScratch: scratch, compressedPool: &pool,
+                      ledger: &ledger, key: swapKey,
+                      swapInput: UnsafeRawBufferPointer(image),
+                      compressedScratch: secondScratch, nonceScratch: nonceScratch)
+                  }
+                  let backing = memory.faultBacking(data, page: 0)
+                  #expect(writeFault == .mapWritable && backing == .resident)
+                  let outputMemory = UnsafeMutablePointer<UInt8>.allocate(capacity: 4)
+                  defer { outputMemory.deallocate() }
+                  outputMemory[0] = 0
+                  let output = UnsafeMutableRawBufferPointer(start: outputMemory, count: 1)
+                  let readBack = memory.read(data, offset: 0, into: output)
+                  #expect(readBack && outputMemory[0] == 0x55)
+
+                  // A read fault publishes read-only.
+                  let readFault = swapImage.withUnsafeBufferPointer { image in
+                    user.resolveFault(
+                      space: memory, address: base + 128, write: false, execute: false,
+                      frameScratch: scratch, compressedPool: &pool,
+                      ledger: &ledger, key: swapKey,
+                      swapInput: UnsafeRawBufferPointer(image),
+                      compressedScratch: secondScratch, nonceScratch: nonceScratch)
+                  }
+                  #expect(readFault == .mapReadOnly)
+
+                  // Unmapped addresses and protection violations are
+                  // exceptions; execute faults on read-write data never
+                  // publish anything.
+                  let unmappedFault = swapImage.withUnsafeBufferPointer { image in
+                    user.resolveFault(
+                      space: memory, address: base + 8192, write: false, execute: false,
+                      frameScratch: scratch, compressedPool: &pool,
+                      ledger: &ledger, key: swapKey,
+                      swapInput: UnsafeRawBufferPointer(image),
+                      compressedScratch: secondScratch, nonceScratch: nonceScratch)
+                  }
+                  let executeFault = swapImage.withUnsafeBufferPointer { image in
+                    user.resolveFault(
+                      space: memory, address: base, write: false, execute: true,
+                      frameScratch: scratch, compressedPool: &pool,
+                      ledger: &ledger, key: swapKey,
+                      swapInput: UnsafeRawBufferPointer(image),
+                      compressedScratch: secondScratch, nonceScratch: nonceScratch)
+                  }
+                  #expect(unmappedFault == .exception && executeFault == .exception)
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
 @Test func largePagePromotionRules() {
   let twoMiB = UInt64(2 * 1024 * 1024)
   #expect(canPromoteLargePage(
