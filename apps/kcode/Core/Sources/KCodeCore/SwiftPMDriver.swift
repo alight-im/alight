@@ -825,6 +825,120 @@ public struct SwiftPMDriver: Sendable {
       .appending(path: reported.lastPathComponent + "-maccatalyst", directoryHint: .isDirectory)
   }
 
+  /// The products directories SwiftPM's established layouts give `request`,
+  /// derived from the build scratch directory rather than another SwiftPM
+  /// query. Swift Build is SwiftPM 6.4's default engine and uses capitalized
+  /// `out/Products/<Configuration>` folders, with platform variant suffixes
+  /// for the iOS-family layouts KCode has already validated. The native
+  /// engine uses lowercase `<triple>/<configuration>` for cross builds and
+  /// `<configuration>` for a host build; because native products triples are
+  /// spelled both with and without their OS version in existing build trees,
+  /// both spellings are candidates. Other layouts return no directory:
+  /// guessing one could remove an unrelated artifact.
+  func inferredProductsDirectories(for request: BuildRequest) -> [URL] {
+    let scratch = derivedData(for: request)
+    switch request.buildSystem ?? .swiftbuild {
+    case .swiftbuild:
+      let products = scratch.appending(path: "out/Products", directoryHint: .isDirectory)
+      let configuration = request.configuration.rawValue
+      guard let destination = request.destination else {
+        return [products.appending(path: configuration, directoryHint: .isDirectory)]
+      }
+      switch destination.platform {
+      case .macOS:
+        return [products.appending(path: configuration, directoryHint: .isDirectory)]
+      case .macCatalyst:
+        return [products.appending(path: configuration + "-maccatalyst", directoryHint: .isDirectory)]
+      case .iOS:
+        return [products.appending(path: configuration + "-iphoneos", directoryHint: .isDirectory)]
+      case .iOSSimulator:
+        return [products.appending(path: configuration + "-iphonesimulator", directoryHint: .isDirectory)]
+      case .tvOS, .tvOSSimulator, .watchOS, .watchOSSimulator, .visionOS, .visionOSSimulator:
+        return []
+      }
+    case .native:
+      let configuration = request.configuration.swiftPMValue
+      if let triple = request.destination?.targetTriple {
+        let versionless = KiosRuntimeEnvironment.versionlessTriple(triple)
+        let triples = triple == versionless ? [triple] : [triple, versionless]
+        return triples.map { triple in
+          scratch.appending(path: triple, directoryHint: .isDirectory)
+            .appending(path: configuration, directoryHint: .isDirectory)
+        }
+      }
+      return [scratch.appending(path: configuration, directoryHint: .isDirectory)]
+    case .xcode:
+      return []
+    }
+  }
+
+  /// The executable image names `request` can link. An explicit library
+  /// target links no executable. Executable products and whole-package
+  /// builds include both their target names and the product spelling:
+  /// SwiftPM can link an executable either as its target or under the
+  /// executable product's name, while absent candidates are benign to the
+  /// invalidation pass.
+  func executableNames(for request: BuildRequest, manifest: PackageManifest) -> [String] {
+    let executableTargets = manifest.targets.filter { $0.type == "executable" }
+    if let target = request.target {
+      guard executableTargets.contains(where: { $0.name == target }) else { return [] }
+      var names: Set<String> = [target]
+      for product in manifest.products where product.targets?.contains(target) == true {
+        names.insert(product.name)
+      }
+      return names.sorted()
+    }
+
+    var names: Set<String> = []
+    func addProduct(named product: String) {
+      guard let entry = manifest.products.first(where: { $0.name == product })
+      else { return }
+      let productTargets = Set(entry.targets ?? [])
+      let executables = executableTargets.filter { productTargets.contains($0.name) }
+      guard !executables.isEmpty else { return }
+      names.insert(product)
+      for target in executables {
+        names.insert(target.name)
+      }
+    }
+
+    if let product = request.product {
+      addProduct(named: product)
+    } else {
+      for target in executableTargets {
+        names.insert(target.name)
+      }
+      for product in manifest.products {
+        addProduct(named: product.name)
+      }
+    }
+    return names.sorted()
+  }
+
+  /// Removes executable images whose untracked KiOS archive inputs are newer
+  /// before a plain build. The products locations are inferred only for the
+  /// layouts in `inferredProductsDirectories(for:)`; when the layout is not
+  /// established, the build keeps SwiftPM's ordinary behavior rather than
+  /// deleting at a guessed path.
+  func invalidateKiosLinkedExecutables(
+    for request: BuildRequest,
+    manifest: PackageManifest,
+    linkerArchives: [URL]
+  ) throws {
+    guard request.kiosAliasing, !linkerArchives.isEmpty else { return }
+    let productsDirectories = inferredProductsDirectories(for: request)
+    guard !productsDirectories.isEmpty else { return }
+    for executableName in executableNames(for: request, manifest: manifest) {
+      for products in productsDirectories {
+        try KiosLinkedExecutableInvalidation.removeStaleExecutable(
+          named: executableName,
+          in: products,
+          linkerArchives: linkerArchives,
+          report: { console($0) })
+      }
+    }
+  }
+
   /// `swift package resolve` for the package.
   public func resolveDependencies(for request: BuildRequest) async throws {
     let command = try packageCommand(["resolve"], for: request)
@@ -1069,8 +1183,11 @@ public struct SwiftPMDriver: Sendable {
   /// Throws `KCodeError.commandFailed` on a nonzero exit.
   public func build(_ request: BuildRequest) async throws {
     try Self.requirePackage(at: request.package)
-    let command = try buildCommand(
-      for: request, kiosModules: try await resolvableKiosModules(for: request))
+    let manifest = try await manifest(for: request.package, using: request)
+    let kiosModules = try await resolvableKiosModules(for: request, manifest: manifest)
+    try invalidateKiosLinkedExecutables(
+      for: request, manifest: manifest, linkerArchives: kiosModules.linkerArchives)
+    let command = try buildCommand(for: request, kiosModules: kiosModules)
     console(command.display)
     let status = try await ProcessRunner.run(command) { console($0) }
     guard status == 0 else {
