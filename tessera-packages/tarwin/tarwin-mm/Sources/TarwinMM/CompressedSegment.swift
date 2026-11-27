@@ -1,10 +1,16 @@
 import KCore
 
+public enum CompressedCodec: UInt8, Equatable, Sendable {
+  case lz4Reclaim = 0
+  case zstdLevel1Background = 1
+}
+
 public struct CompressedSlot: IntrusiveNode {
   public var listLink = IntrusiveLink()
   fileprivate var serial: UInt64 = 0
   fileprivate var offset = 0, size = 0
   fileprivate var tagged = false
+  fileprivate var codec = CompressedCodec.lz4Reclaim
   public init() {}
 }
 
@@ -49,8 +55,23 @@ public struct CompressedSegment: ~Copyable {
     free = consume list
   }
 
+  private mutating func finishStore(_ result: BlockSize, tagged: Bool, codec: CompressedCodec)
+    -> CompressedPage?
+  {
+    guard result.ok, let i = free.popFirst() else { return nil }
+    serial += 1
+    slots[i].serial = serial
+    slots[i].offset = usedBytes
+    slots[i].size = Int(result.count)
+    slots[i].tagged = tagged
+    slots[i].codec = codec
+    usedBytes += Int(result.count)
+    return CompressedPage(segment: id, serial: serial, slot: i, storedBytes: result.count)
+  }
+
   /// The source is frozen under its object lock. Do not recycle its frame
   /// before installing the returned reference and draining all translations.
+  /// This is the reclaim-path LZ4 form.
   public mutating func store<S: ByteSource, H: MatchTable>(
     _ frame: S, tagged: Bool, table: inout H
   ) -> CompressedPage? {
@@ -60,14 +81,23 @@ public struct CompressedSegment: ~Copyable {
     let capacity = min(storage.count - usedBytes, storage.count - 1)
     var tail = SegmentBytes(bytes: .init(start: storage.baseAddress! + usedBytes, count: capacity))
     let result = compressPage(frame, output: &tail, table: &table)
-    guard result.ok, let i = free.popFirst() else { return nil }
-    serial += 1
-    slots[i].serial = serial
-    slots[i].offset = usedBytes
-    slots[i].size = Int(result.count)
-    slots[i].tagged = tagged
-    usedBytes += Int(result.count)
-    return CompressedPage(segment: id, serial: serial, slot: i, storedBytes: result.count)
+    return finishStore(result, tagged: tagged, codec: .lz4Reclaim)
+  }
+
+  /// Background-compaction zstd level 1 form. It is selected only when the
+  /// resulting frame fits below one resident page; otherwise the caller keeps
+  /// the older LZ4 block.
+  public mutating func storeZstd<S: ByteSource>(_ frame: S, tagged: Bool) -> CompressedPage? {
+    guard frame.byteCount() == frameBytes(UInt64(storage.count), tagged: tagged),
+      usedBytes < storage.count, serial != .max, free.first != nil else { return nil }
+    let capacity = min(storage.count - usedBytes, storage.count - 1)
+    var tail = SegmentBytes(bytes: .init(start: storage.baseAddress! + usedBytes, count: capacity))
+    let result = zstdLevel1Compress(frame, output: &tail)
+    return finishStore(result, tagged: tagged, codec: .zstdLevel1Background)
+  }
+
+  public func codec(_ ref: CompressedPage) -> CompressedCodec? {
+    slot(ref)?.codec
   }
 
   private func slot(_ ref: CompressedPage) -> CompressedSlot? {
@@ -84,7 +114,10 @@ public struct CompressedSegment: ~Copyable {
     let logical = frameBytes(UInt64(storage.count), tagged: tagged)
     guard frame.byteCount() == logical else { return false }
     let source = SegmentBytes(bytes: .init(start: storage.baseAddress! + s.offset, count: s.size))
-    return decompressPage(source, stored: UInt64(s.size), output: &frame, logical: logical)
+    if s.codec == .lz4Reclaim {
+      return decompressPage(source, stored: UInt64(s.size), output: &frame, logical: logical)
+    }
+    return zstdDecompress(source, stored: UInt64(s.size), output: &frame, logical: logical)
   }
 
   /// Called after the owner no longer references this block. Move the tail

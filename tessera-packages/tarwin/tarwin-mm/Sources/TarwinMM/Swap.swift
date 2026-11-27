@@ -1,0 +1,162 @@
+public enum SwapDeviceClass: UInt8, Equatable, Sendable {
+  case phone = 0
+  case tablet = 1
+  case console = 2
+  case homeDevice = 3
+  case laptop = 4
+  case desktop = 5
+  case server = 6
+}
+
+/// §13.7: swap exists only on laptops, desktops and servers. Every other form
+/// factor must retain memory in RAM or jetsam under pressure.
+public func swapAllowed(_ device: SwapDeviceClass) -> Bool {
+  device == .laptop || device == .desktop || device == .server
+}
+
+private func rotl(_ x: UInt32, _ n: UInt32) -> UInt32 { (x << n) | (x >> (32 - n)) }
+
+private func quarterRound(_ s: inout [UInt32], _ a: Int, _ b: Int, _ c: Int, _ d: Int) {
+  s[a] &+= s[b]
+  s[d] = rotl(s[d] ^ s[a], 16)
+  s[c] &+= s[d]
+  s[b] = rotl(s[b] ^ s[c], 12)
+  s[a] &+= s[b]
+  s[d] = rotl(s[d] ^ s[a], 8)
+  s[c] &+= s[d]
+  s[b] = rotl(s[b] ^ s[c], 7)
+}
+
+private func chachaRounds(_ input: [UInt32]) -> [UInt32] {
+  var x = input
+  for _ in 0..<10 {
+    quarterRound(&x, 0, 4, 8, 12)
+    quarterRound(&x, 1, 5, 9, 13)
+    quarterRound(&x, 2, 6, 10, 14)
+    quarterRound(&x, 3, 7, 11, 15)
+    quarterRound(&x, 0, 5, 10, 15)
+    quarterRound(&x, 1, 6, 11, 12)
+    quarterRound(&x, 2, 7, 8, 13)
+    quarterRound(&x, 3, 4, 9, 14)
+  }
+  return x
+}
+
+private func load32(_ bytes: UnsafeMutableBufferPointer<UInt8>, _ offset: Int) -> UInt32 {
+  UInt32(bytes[offset]) | (UInt32(bytes[offset + 1]) << 8)
+    | (UInt32(bytes[offset + 2]) << 16) | (UInt32(bytes[offset + 3]) << 24)
+}
+
+private func hchacha20(key: UnsafeMutableBufferPointer<UInt8>, nonce: UnsafeMutableBufferPointer<UInt8>)
+  -> [UInt32]
+{
+  var state: [UInt32] = [0x6170_7865, 0x3320_646e, 0x7962_2d32, 0x6b20_6574]
+  for i in 0..<8 { state.append(load32(key, i * 4)) }
+  for i in 0..<4 { state.append(load32(nonce, i * 4)) }
+  let x = chachaRounds(state)
+  return [x[0], x[1], x[2], x[3], x[12], x[13], x[14], x[15]]
+}
+
+
+/// Per-boot XChaCha20 swap key. The key bytes live only in caller-owned wired
+/// kernel memory; no operation copies them to output, swap metadata or a log.
+public struct BootSwapKey: ~Copyable {
+  private let key: UnsafeMutableBufferPointer<UInt8>
+
+  public init?(key: UnsafeMutableBufferPointer<UInt8>) {
+    guard key.count == 32 else { return nil }
+    self.key = key
+  }
+
+  private func subkey(_ nonce: UnsafeMutableBufferPointer<UInt8>) -> [UInt32]? {
+    guard nonce.count == 24 else { return nil }
+    return hchacha20(key: key, nonce: nonce)
+  }
+
+  /// Encrypt or decrypt one bounded segment in place. `counter` is unique for
+  /// the segment under this boot key and nonce; reuse would be a key-stream
+  /// reuse and is rejected by the swap ledger before this routine is called.
+  public borrowing func apply(
+    bytes: UnsafeMutableBufferPointer<UInt8>, nonce: UnsafeMutableBufferPointer<UInt8>, counter: UInt32
+  ) -> Bool {
+    guard let subkey = subkey(nonce), nonce.count == 24 else { return false }
+    var blockCounter = counter
+    var offset = 0
+    while offset < bytes.count {
+      guard blockCounter != .max || offset == bytes.count else { return false }
+      var state: [UInt32] = [0x6170_7865, 0x3320_646e, 0x7962_2d32, 0x6b20_6574]
+      state.append(contentsOf: subkey)
+      state.append(blockCounter)
+      state.append(0)
+      state.append(load32(nonce, 16))
+      state.append(load32(nonce, 20))
+      let mixed = chachaRounds(state)
+      let count = min(64, bytes.count - offset)
+      for i in 0..<count {
+        let word = mixed[i / 4] &+ state[i / 4]
+        bytes[offset + i] ^= UInt8((word >> UInt32((i % 4) * 8)) & 255)
+      }
+      offset += count
+      blockCounter &+= 1
+    }
+    return true
+  }
+}
+
+/// Encode the ledger's monotonic publication number as a 24-byte XChaCha
+/// nonce. The high bytes stay zero because the key itself is per-boot and the
+/// ledger never wraps or reuses a nonce.
+public func swapNonceBytes(_ nonce: UInt64, output: UnsafeMutableBufferPointer<UInt8>) -> Bool {
+  guard output.count == 24, nonce != 0 else { return false }
+  for i in 0..<24 { output[i] = 0 }
+  for i in 0..<8 { output[i] = UInt8((nonce >> UInt64(i * 8)) & 255) }
+  return true
+}
+
+public struct SwapSlot {
+  fileprivate var active = false
+  fileprivate var nonce: UInt64 = 0
+  fileprivate var counter: UInt32 = 0
+  fileprivate var compressedBytes = 0
+  fileprivate var logicalBytes = 0
+  fileprivate var tag: UInt8 = 0
+  public init() {}
+}
+
+/// Bounded ledger of swap publications. Nonces are monotonic for the boot key;
+/// failure to allocate a fresh nonce is fatal to further swapping, never a
+/// nonce reuse. The TRFS pager owns durability and physical placement.
+public struct SwapLedger: ~Copyable {
+  private let slots: UnsafeMutableBufferPointer<SwapSlot>
+  private var nextNonce: UInt64 = 1
+
+  public init(slots: UnsafeMutableBufferPointer<SwapSlot>) {
+    for i in slots.indices { slots[i] = SwapSlot() }
+    self.slots = slots
+  }
+
+  public mutating func publish(compressedBytes: Int, logicalBytes: Int, tag: UInt8) -> Int? {
+    guard compressedBytes > 0, logicalBytes > 0, nextNonce != 0,
+      let slot = slots.indices.first(where: { !slots[$0].active })
+    else { return nil }
+    slots[slot].active = true
+    slots[slot].nonce = nextNonce
+    slots[slot].counter = 1
+    slots[slot].compressedBytes = compressedBytes
+    slots[slot].logicalBytes = logicalBytes
+    slots[slot].tag = tag & 15
+    nextNonce &+= 1
+    return slot
+  }
+
+  public borrowing func nonce(_ slot: Int) -> UInt64? {
+    guard slots.indices.contains(slot), slots[slot].active else { return nil }
+    return slots[slot].nonce
+  }
+
+  public borrowing func retire(_ slot: Int) -> Bool {
+    guard slots.indices.contains(slot), slots[slot].active else { return false }
+    slots[slot] = SwapSlot()
+    return true
+  }
+}
