@@ -131,3 +131,99 @@ public struct NetQueuePairSteering: Equatable, Sendable {
     return true
   }
 }
+
+/// One configurable-RSS command. `unclassifiedQueue` and the indirection
+/// entries are zero-based receive queue numbers (the specification's encoded
+/// bits 1...16 of the receive virtqueue index). `maxTransmitQueues` is the
+/// count of transmit queues the driver may use, not a zero-based index.
+public struct NetRssConfiguration: Equatable, Sendable {
+  public let hashTypes: UInt32
+  public let unclassifiedQueue: UInt16
+  public let indirectionTable: [UInt16]
+  public let maxTransmitQueues: UInt32
+  public let hashKey: [UInt8]
+
+  public init(
+    hashTypes: UInt32, unclassifiedQueue: UInt16, indirectionTable: [UInt16],
+    maxTransmitQueues: UInt32, hashKey: [UInt8]
+  ) {
+    self.hashTypes = hashTypes
+    self.unclassifiedQueue = unclassifiedQueue
+    self.indirectionTable = indirectionTable
+    self.maxTransmitQueues = maxTransmitQueues
+    self.hashKey = hashKey
+  }
+}
+
+/// The exact command-specific data of VIRTIO_NET_CTRL_MQ_RSS_CONFIG, or nil
+/// when the driver may never send it: unsupported hash bits, a non-power-of-
+/// two or over-capacity indirection table, a queue outside the enabled set,
+/// an empty or over-capacity transmit count, or a key beyond the device
+/// capability. `receiveQueues` is the count of enabled receive queues the
+/// composition has configured; entries need not use all of them.
+public func netRssCommandBytes(
+  _ configuration: NetRssConfiguration, capabilities: NetRssCapabilities,
+  receiveQueues: UInt32, maxPairs: UInt32
+) -> [UInt8]? {
+  let entries = configuration.indirectionTable.count
+  guard capabilities.keyBytes >= 40, capabilities.indirectionEntries >= 128,
+    entries > 0, entries & (entries - 1) == 0,
+    entries <= Int(capabilities.indirectionEntries),
+    configuration.hashTypes & ~virtioNetHashTypes == 0,
+    configuration.hashTypes & ~capabilities.hashTypes == 0,
+    configuration.hashKey.count <= Int(capabilities.keyBytes),
+    receiveQueues >= 1, receiveQueues <= maxPairs,
+    maxPairs >= 1, maxPairs <= 0x8000,
+    configuration.maxTransmitQueues >= 1, configuration.maxTransmitQueues <= maxPairs,
+    UInt32(configuration.unclassifiedQueue) < receiveQueues,
+    configuration.indirectionTable.allSatisfy({ UInt32($0) < receiveQueues })
+  else { return nil }
+
+  var bytes: [UInt8] = []
+  bytes.reserveCapacity(11 + entries * 2 + configuration.hashKey.count)
+  func le16(_ value: UInt16) {
+    bytes.append(UInt8(truncatingIfNeeded: value))
+    bytes.append(UInt8(truncatingIfNeeded: value >> 8))
+  }
+  func le32(_ value: UInt32) {
+    for shift in stride(from: 0, through: 24, by: 8) {
+      bytes.append(UInt8(truncatingIfNeeded: value >> shift))
+    }
+  }
+  le32(configuration.hashTypes)
+  le16(UInt16(entries - 1))
+  le16(configuration.unclassifiedQueue)
+  for queue in configuration.indirectionTable { le16(queue) }
+  le16(UInt16(configuration.maxTransmitQueues))
+  bytes.append(UInt8(configuration.hashKey.count))
+  bytes.append(contentsOf: configuration.hashKey)
+  return bytes
+}
+
+/// Publish one VIRTIO_NET_CTRL_MQ_RSS_CONFIG command on the control queue.
+/// The header and command data are driver-readable descriptors and the
+/// acknowledgement is the one device-writable byte, as in VQ_PAIRS_SET.
+public func submitNetControlRssConfig(
+  _ queue: inout SplitQueue, _ cookie: UInt64, configuration: NetRssConfiguration,
+  capabilities: NetRssCapabilities, receiveQueues: UInt32, maxPairs: UInt32,
+  header: UInt64, data: UInt64, ack: UInt64,
+  _ writeHeader: (UInt64, [UInt8]) -> Void,
+  _ writeData: (UInt64, [UInt8]) -> Void,
+  _ descriptor: (Int, UInt64, UInt32, UInt16, UInt16) -> Void,
+  _ putAvailable: (Int, UInt16) -> Void, _ releaseAvailable: (UInt16) -> Void
+) -> Bool {
+  guard let bytes = netRssCommandBytes(
+    configuration, capabilities: capabilities, receiveQueues: receiveQueues, maxPairs: maxPairs),
+    validArea(header, 2, 1), validArea(data, UInt64(bytes.count), 1), validArea(ack, 1, 1),
+    distinctAreas(header, 2, data, UInt64(bytes.count)), distinctAreas(header, 2, ack, 1),
+    distinctAreas(data, UInt64(bytes.count), ack, 1)
+  else { return false }
+  writeHeader(header, [4, 1])  // VIRTIO_NET_CTRL_MQ, VIRTIO_NET_CTRL_MQ_RSS_CONFIG
+  writeData(data, bytes)
+  let parts = [
+    Segment(iova: header, length: 2, deviceWrites: false),
+    Segment(iova: data, length: UInt32(bytes.count), deviceWrites: false),
+    Segment(iova: ack, length: 1, deviceWrites: true),
+  ]
+  return queue.submit(cookie, parts, descriptor, putAvailable, releaseAvailable)
+}

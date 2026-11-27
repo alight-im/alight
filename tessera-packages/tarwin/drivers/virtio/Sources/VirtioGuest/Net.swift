@@ -21,29 +21,66 @@ public let virtioNetCtrlVqFeature: UInt64 = 1 << 17
 /// pair once the control queue selects them. Multiqueue is disabled by
 /// default, so negotiating it alone keeps the device on its first pair.
 public let virtioNetMqFeature: UInt64 = 1 << 22
+/// VIRTIO_NET_F_RSS: configurable receive-side scaling through the control
+/// virtqueue. It depends on CTRL_VQ, not on automatic-steering MQ.
+public let virtioNetRssFeature: UInt64 = 1 << 60
+
+// VIRTIO_NET_HASH_TYPE_* values offered in `supported_hash_types` and
+// selected in an RSS command.
+public let virtioNetHashTypeIPv4: UInt32 = 1
+public let virtioNetHashTypeTCPv4: UInt32 = 1 << 1
+public let virtioNetHashTypeUDPv4: UInt32 = 1 << 2
+public let virtioNetHashTypeIPv6: UInt32 = 1 << 3
+public let virtioNetHashTypeTCPv6: UInt32 = 1 << 4
+public let virtioNetHashTypeUDPv6: UInt32 = 1 << 5
+public let virtioNetHashTypeIPEx: UInt32 = 1 << 6
+public let virtioNetHashTypeTCPEx: UInt32 = 1 << 7
+public let virtioNetHashTypeUDPEx: UInt32 = 1 << 8
+public let virtioNetHashTypes: UInt32 = 0x1ff
+
+/// The RSS capabilities of one consistent configuration snapshot. Queue ids
+/// in RSS commands are zero-based receive queue numbers: bits 1...16 of the
+/// virtqueue index, so receiveq1 is 0 and receiveq4 is 3.
+public struct NetRssCapabilities: Equatable, Sendable {
+  public let keyBytes: UInt8
+  public let indirectionEntries: UInt16
+  public let hashTypes: UInt32
+
+  public init(keyBytes: UInt8, indirectionEntries: UInt16, hashTypes: UInt32) {
+    self.keyBytes = keyBytes
+    self.indirectionEntries = indirectionEntries
+    self.hashTypes = hashTypes
+  }
+}
 
 public struct NetConfiguration: Equatable {
   public static let deviceBits: UInt64 = virtioNetGuestHdrLenFeature | virtioNetHostUsoFeature
     | virtioNetGuestUso6Feature | virtioNetGuestUso4Feature
     | virtioNetHostEcnFeature | virtioNetHostTso6Feature | virtioNetHostTso4Feature | virtioNetGuestEcnFeature
     | virtioNetGuestTso6Feature | virtioNetGuestTso4Feature | virtioNetMqFeature
-    | virtioNetCtrlVqFeature | (1 << 16) | (1 << 5) | (1 << 3)
+    | virtioNetRssFeature | virtioNetCtrlVqFeature | (1 << 16) | (1 << 5) | (1 << 3)
     | virtioNetGuestChecksumFeature | virtioNetChecksumFeature
-  // STATUS, MAC, MTU, CTRL_VQ, MQ, checksums, TCP and UDP segmentation in
-  // both directions, exact header lengths
+  // STATUS, MAC, MTU, CTRL_VQ, MQ, RSS, checksums, TCP and UDP segmentation
+  // in both directions, exact header lengths
   public let mac: [UInt8], linkUp: Bool?, mtu: UInt16?
   /// The most transmit/receive queue pairs the device can use: the validated
-  /// `max_virtqueue_pairs` when multi-queue was negotiated, exactly one
+  /// `max_virtqueue_pairs` when MQ or RSS was negotiated, exactly one
   /// otherwise. Tarwin registers one network ring pair per hardware queue in
   /// use (Tarwin.md §21.4); the composition chooses how many pairs to create
   /// and steer to, never more than this count.
   public let queuePairs: UInt32
+  /// RSS capability evidence when VIRTIO_NET_F_RSS was negotiated.
+  public let rss: NetRssCapabilities?
 
-  public init(mac: [UInt8], linkUp: Bool?, mtu: UInt16?, queuePairs: UInt32 = 1) {
+  public init(
+    mac: [UInt8], linkUp: Bool?, mtu: UInt16?, queuePairs: UInt32 = 1,
+    rss: NetRssCapabilities? = nil
+  ) {
     self.mac = mac
     self.linkUp = linkUp
     self.mtu = mtu
     self.queuePairs = queuePairs
+    self.rss = rss
   }
 
   /// The net feature mask against one concrete offer. Virtio forbids taking
@@ -69,7 +106,7 @@ public struct NetConfiguration: Equatable {
     // Multi-queue depends on the control virtqueue: a device offering MQ
     // without CTRL_VQ is offering nothing the driver may take.
     if offered & virtioNetCtrlVqFeature == 0 {
-      bits &= ~virtioNetMqFeature
+      bits &= ~(virtioNetMqFeature | virtioNetRssFeature)
     }
     return bits
   }
@@ -81,25 +118,38 @@ public struct NetConfiguration: Equatable {
   ) -> Self? {
     let status = features & (1 << 16) != 0
     let hasMTU = features & 8 != 0
-    let mq = features & virtioNetMqFeature != 0
-    // Multi-queue's max_virtqueue_pairs ends at byte 10, after status and
-    // before mtu; RSS is never negotiated here, so MQ alone carries it.
+    let multiQueue = features & (virtioNetMqFeature | virtioNetRssFeature) != 0
+    let rssFeature = features & virtioNetRssFeature != 0
+    // max_virtqueue_pairs exists for either MQ or RSS. The RSS capability
+    // fields occupy the fixed configuration-layout bytes 17...23.
     guard features & 32 != 0,
-      configBytes >= (hasMTU ? 12 : mq ? 10 : status ? 8 : 6)
+      configBytes >= (rssFeature ? 24 : hasMTU ? 12 : multiQueue ? 10 : status ? 8 : 6)
     else { return nil }
     for _ in 0..<8 {
       let before = generation()
       let mac = (0..<6).map(read)
       let link: Bool? = status ? read(6) & 1 != 0 : nil
-      let pairs: UInt32 = mq ? UInt32(read(8)) | UInt32(read(9)) << 8 : 1
+      let pairs: UInt32 = multiQueue ? UInt32(read(8)) | UInt32(read(9)) << 8 : 1
       let mtu: UInt16? = hasMTU ? UInt16(read(10)) | UInt16(read(11)) << 8 : nil
+      let rss: NetRssCapabilities? =
+        if rssFeature {
+          NetRssCapabilities(
+            keyBytes: read(17),
+            indirectionEntries: UInt16(read(18)) | UInt16(read(19)) << 8,
+            hashTypes: UInt32(read(20)) | UInt32(read(21)) << 8 | UInt32(read(22)) << 16
+              | UInt32(read(23)) << 24)
+        } else {
+          nil
+        }
       guard before == generation() else { continue }
-      // A device offering multi-queue must report between 1 and 0x8000
-      // pairs; anything else is malformed rather than a smaller machine.
+      // A device offering multi-queue or RSS must report between 1 and
+      // 0x8000 pairs. RSS itself requires at least the specification's
+      // forty-byte key and 128-entry indirection table capacity.
       guard mac[0] & 1 == 0, mac.contains(where: { $0 != 0 }), mtu.map({ $0 >= 68 }) != false,
-        pairs >= 1, pairs <= 0x8000
+        pairs >= 1, pairs <= 0x8000,
+        rss.map({ $0.keyBytes >= 40 && $0.indirectionEntries >= 128 }) != false
       else { return nil }
-      return Self(mac: mac, linkUp: link, mtu: mtu, queuePairs: pairs)
+      return Self(mac: mac, linkUp: link, mtu: mtu, queuePairs: pairs, rss: rss)
     }
     return nil
   }
