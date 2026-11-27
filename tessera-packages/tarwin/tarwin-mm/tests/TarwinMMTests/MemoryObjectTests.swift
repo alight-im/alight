@@ -103,12 +103,20 @@ private func withMemorySpace(
 
 @Test func memoryObjectKindsAndContiguity() {
   withMemorySpace { space in
+    let purposelessPhysical = space.create(kind: .physical, pages: 1, physicalBase: 8192)
+    #expect(purposelessPhysical == nil)
+    let misusedContiguous = space.create(
+      kind: .contiguous, pages: 2, physicalBase: 1 << 20, physicalUse: .mmioRange)
+    #expect(misusedContiguous == nil)
     guard let contiguous = space.create(kind: .contiguous, pages: 2, physicalBase: 1 << 20),
-      let physical = space.create(kind: .physical, pages: 1, physicalBase: 8192)
+      let physical = space.create(
+        kind: .physical, pages: 1, physicalBase: 8192, physicalUse: .mmioRange)
     else {
       Issue.record("create kinds")
       return
     }
+    let physicalPurpose = space.physicalUse(physical)
+    #expect(physicalPurpose == .mmioRange)
     let contiguousClone = space.clone(contiguous)
     #expect(contiguousClone == nil)
     let physicalPolicy = space.info(physical)?.cachePolicy
