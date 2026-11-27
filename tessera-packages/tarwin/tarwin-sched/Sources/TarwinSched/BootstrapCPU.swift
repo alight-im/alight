@@ -15,15 +15,23 @@ public struct BootstrapCPU: ~Copyable {
     var virtualDeadline: UInt64 = 0
     var receiveEpoch: UInt64 = 0
     var executor: UInt8 = .max
+    var relativeDeadline: UInt64 = 0
+    var period: UInt64 = 0
+    var budgetCapacity: UInt64 = 0
+    var release: UInt64 = 0
+    var remainingBudget: UInt64 = 0
+    var reservation: UInt64 = 0
+    var deadlineArmed = false
   }
   private var slots = InlineArray<64, Slot>(repeating: Slot())
-  private var clocks = InlineArray<6, UInt64>(repeating: 0)
-  private var weights = InlineArray<6, UInt64>(repeating: 0)
+  private var clocks = InlineArray<7, UInt64>(repeating: 0)
+  private var weights = InlineArray<7, UInt64>(repeating: 0)
   private var active: Int? = nil
   private var starvationQuantum = false
   private var last: UInt64
   private let identity: UInt64
   private var receiveEpoch: UInt64 = 0
+  public private(set) var deadlineUsedPpb: UInt64 = 0
 
   /// Supply the stable, unique nonzero CPU identity for direct service calls.
   public init(now: UInt64, identity: UInt64 = 0) {
@@ -66,6 +74,36 @@ public struct BootstrapCPU: ~Copyable {
     return false
   }
 
+  /// Admit one real-time thread on this bootstrap CPU/cluster. The job
+  /// reservation totals are maintained by the job object across CPUs; this
+  /// early scheduler owns the one-CPU cluster total itself.
+  public mutating func createDeadline(
+    id: UInt64, budget: UInt64, period: UInt64, deadline: UInt64,
+    priority: Int = 0, slice: UInt64 = 3_000_000,
+    jobUsedPpb: UInt64, jobLimitPpb: UInt64, entitled: Bool
+  ) -> Bool {
+    let request = reservationPpb(budget, period, deadline)
+    guard id != 0, find(id) == nil, request != 0,
+      canAdmit(
+        request, deadlineUsedPpb, 1_000_000_000,
+        jobUsedPpb: jobUsedPpb, jobLimitPpb: jobLimitPpb, entitled: entitled),
+      virtualSlice(slice, priority) != 0
+    else { return false }
+    for i in slots.indices where slots[i].state == .free {
+      slots[i] = Slot(
+        id: id, state: .suspended, qos: SchedClass.deadline,
+        weight: UInt64(priority + 17), slice: slice)
+      slots[i].relativeDeadline = deadline
+      slots[i].period = period
+      slots[i].budgetCapacity = budget
+      slots[i].remainingBudget = budget
+      slots[i].reservation = request
+      deadlineUsedPpb += request
+      return true
+    }
+    return false
+  }
+
   private static func sum(_ a: UInt64, _ b: UInt64) -> UInt64 {
     let (v, overflow) = a.addingReportingOverflow(b)
     return overflow ? .max : v
@@ -84,8 +122,32 @@ public struct BootstrapCPU: ~Copyable {
     let elapsed = now - last
     let q = Int(slots[i].qos)
     clocks[q] = Self.sum(clocks[q], Self.scaled(elapsed, weights[q]))
+    if slots[i].qos == SchedClass.deadline { chargeDeadline(i, from: last, to: now) }
     slots[i].served = Self.sum(slots[i].served, elapsed)
     return true
+  }
+
+  private mutating func replenishDeadline(_ i: Int, at now: UInt64) {
+    guard slots[i].qos == SchedClass.deadline, slots[i].deadlineArmed,
+      slots[i].period != 0, now >= slots[i].release
+    else { return }
+    let elapsed = now - slots[i].release
+    guard elapsed >= slots[i].period else { return }
+    slots[i].release += elapsed / slots[i].period * slots[i].period
+    slots[i].remainingBudget = slots[i].budgetCapacity
+  }
+
+  private mutating func chargeDeadline(_ i: Int, from start: UInt64, to end: UInt64) {
+    var time = start
+    while time < end {
+      replenishDeadline(i, at: time)
+      let boundary = slots[i].release > .max - slots[i].period
+        ? .max : slots[i].release + slots[i].period
+      let step = boundary > time ? min(end - time, boundary - time) : end - time
+      let remaining = slots[i].remainingBudget
+      slots[i].remainingBudget = step >= remaining ? 0 : remaining - step
+      time += step
+    }
   }
 
   private mutating func request(_ i: Int, _ start: UInt64) {
@@ -104,6 +166,14 @@ public struct BootstrapCPU: ~Copyable {
   }
 
   private mutating func makeReady(_ i: Int, now: UInt64) {
+    if slots[i].qos == SchedClass.deadline {
+      if !slots[i].deadlineArmed {
+        slots[i].release = now
+        slots[i].remainingBudget = slots[i].budgetCapacity
+        slots[i].deadlineArmed = true
+      }
+      replenishDeadline(i, at: now)
+    }
     let q = Int(slots[i].qos)
     request(i, max(clocks[q], slots[i].virtualStart))
     slots[i].state = .ready
@@ -137,6 +207,7 @@ public struct BootstrapCPU: ~Copyable {
       active = nil
       starvationQuantum = false
     }
+    deadlineUsedPpb -= min(deadlineUsedPpb, slots[i].reservation)
     slots[i] = Slot()
     return true
   }
@@ -146,13 +217,19 @@ public struct BootstrapCPU: ~Copyable {
     return DispatchKey(
       qos: s.qos, readySince: s.readyAt, virtualStart: s.virtualStart,
       virtualDeadline: s.virtualDeadline, classVirtualTime: clocks[Int(s.qos)],
-      absoluteDeadline: 0, remainingBudget: 0, threadId: s.id)
+      absoluteDeadline: s.qos == SchedClass.deadline
+        ? Self.sum(s.release, s.relativeDeadline) : 0,
+      remainingBudget: s.qos == SchedClass.deadline ? s.remainingBudget : 0,
+      threadId: s.id)
   }
 
   /// Call on wake, block, yield or timer expiry; a preemption before the
   /// end of a request preserves the outstanding virtual deadline.
   public mutating func select(now: UInt64, yield: Bool = false) -> UInt64 {
     guard account(now) else { return running }
+    for i in slots.indices where slots[i].state == .ready || slots[i].state == .running {
+      replenishDeadline(i, at: now)
+    }
     if let i = active {
       if yield || slots[i].served >= slots[i].slice {
         deschedule(i, now: now)
@@ -182,7 +259,15 @@ public struct BootstrapCPU: ~Copyable {
     for j in slots.indices where slots[j].state == .ready {
       let since = now >= last ? now - last : 0
       let served = Self.sum(slots[i].served, since)
-      return Self.sum(now, slots[i].slice - min(slots[i].slice, served))
+      var end = Self.sum(now, slots[i].slice - min(slots[i].slice, served))
+      if slots[i].qos == SchedClass.deadline {
+        if slots[i].remainingBudget != 0 { end = min(end, Self.sum(now, slots[i].remainingBudget)) }
+        replenishDeadline(i, at: now)
+        let boundary = slots[i].release > .max - slots[i].period
+          ? .max : slots[i].release + slots[i].period
+        if boundary > now { end = min(end, boundary) }
+      }
+      return end
     }
     return nil
   }

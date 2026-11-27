@@ -27,12 +27,12 @@ public func reservationPpb(_ budget: UInt64, _ period: UInt64, _ deadline: UInt6
 // per full core. The caller holds the cluster and job accounting locks.
 public func canAdmit(
   _ request: UInt64, _ clusterUsed: UInt64, _ clusterCapacityPpb: UInt64,
-  _ jobUsed: UInt64, _ jobLimit: UInt64, _ entitled: Bool
+  jobUsedPpb: UInt64, jobLimitPpb: UInt64, entitled: Bool
 ) -> Bool {
   if !entitled || request == 0 || request > 1_000_000_000 { return false }
   let limit = clusterCapacityPpb / 10 * 9 + clusterCapacityPpb % 10 * 9 / 10
-  if clusterUsed > limit || jobUsed > jobLimit { return false }
-  return request <= limit - clusterUsed && request <= jobLimit - jobUsed
+  if clusterUsed > limit || jobUsedPpb > jobLimitPpb { return false }
+  return request <= limit - clusterUsed && request <= jobLimitPpb - jobUsedPpb
 }
 
 public struct PeriodBudget {
