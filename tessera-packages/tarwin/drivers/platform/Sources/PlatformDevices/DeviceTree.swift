@@ -35,6 +35,12 @@ private struct RawNode {
   var wake = false
   var clockFrequency: UInt32?
   var hidDescriptor: UInt32?
+  var spiMaxFrequency: UInt32?
+  var spiBitsPerWord: UInt32?
+  var spiClockPolarityHigh = false
+  var spiClockPhaseSecond = false
+  var spiChipSelectHigh = false
+  var spiThreeWire = false
   var clockCells: UInt32?
   var resetCells: UInt32?
   var powerDomainCells: UInt32?
@@ -51,6 +57,13 @@ private struct RawNode {
   var isI2CBus: Bool {
     let base = name.split(separator: "@", omittingEmptySubsequences: false).first ?? ""
     return (base == "i2c" || base.hasPrefix("i2c-")) && addressCells == 1 && sizeCells == 0
+  }
+
+  /// Whether this node is a SPI controller by the binding's naming rule:
+  /// the node is called `spi`, with an optional unit address or `-suffix`.
+  var isSPIBus: Bool {
+    let base = name.split(separator: "@", omittingEmptySubsequences: false).first ?? ""
+    return (base == "spi" || base.hasPrefix("spi-")) && addressCells == 1 && sizeCells == 0
   }
 }
 
@@ -239,6 +252,12 @@ public func deviceTreePlatformNodes(_ blob: [UInt8]) -> Result<[PlatformNode], D
       case "wakeup-source": nodes[current].wake = true
       case "clock-frequency": nodes[current].clockFrequency = cell()
       case "hid-descr-addr": nodes[current].hidDescriptor = cell()
+      case "spi-max-frequency": nodes[current].spiMaxFrequency = cell()
+      case "spi-bits-per-word": nodes[current].spiBitsPerWord = cell()
+      case "spi-cpol": nodes[current].spiClockPolarityHigh = true
+      case "spi-cpha": nodes[current].spiClockPhaseSecond = true
+      case "spi-cs-high": nodes[current].spiChipSelectHigh = true
+      case "spi-3wire": nodes[current].spiThreeWire = true
       case "#clock-cells": nodes[current].clockCells = cell()
       case "#reset-cells": nodes[current].resetCells = cell()
       case "#power-domain-cells": nodes[current].powerDomainCells = cell()
@@ -522,6 +541,23 @@ public func deviceTreePlatformNodes(_ blob: [UInt8]) -> Result<[PlatformNode], D
           .i2c(
             controller: nodes[parent].path, address: UInt16(address), tenBit: tenBit,
             hertz: nodes[parent].clockFrequency ?? 100_000))
+      }
+    }
+    if let parent = node.parent, nodes[parent].isSPIBus, let register = cells(node.register),
+      register.count == 1, register[0] <= UInt32(UInt16.max), let hertz = node.spiMaxFrequency,
+      hertz != 0, resources.count < PlatformLimits.resources
+    {
+      let dataBits = node.spiBitsPerWord ?? 8
+      if dataBits >= 4, dataBits <= 32 {
+        resources.append(
+          .spi(
+            controller: nodes[parent].path, chipSelect: UInt16(register[0]),
+            wireMode: node.spiThreeWire ? .threeWire : .fourWire,
+            devicePolarity: node.spiChipSelectHigh ? .activeHigh : .activeLow,
+            dataBits: UInt8(dataBits),
+            clockPhase: node.spiClockPhaseSecond ? .second : .first,
+            clockPolarity: node.spiClockPolarityHigh ? .startsHigh : .startsLow,
+            hertz: hertz))
       }
     }
     if let extended = cells(node.interruptsExtended), !extended.isEmpty {
