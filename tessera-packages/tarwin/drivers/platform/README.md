@@ -64,6 +64,9 @@ from, `acpi.wakeGpe` and `acpi.wakeGpeBlock` name the event, and
 malformed `_PRW` is a diagnostic and none of those detail properties is
 invented.
 
+`Timer` reads the machine host's monotonic 100 ns clock; a host with no
+trustworthy clock refuses the operator rather than inventing time.
+
 `Load` and `LoadTable` add a definition block while firmware runs, from a
 buffer, a field, an operation region or a table the host holds
 (`AMLHost.table`), and tell firmware whether it loaded. `Load` stores the

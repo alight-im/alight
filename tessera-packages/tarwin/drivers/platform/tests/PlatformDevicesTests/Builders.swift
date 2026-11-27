@@ -144,6 +144,7 @@ enum AML {
   static func unload(_ handle: Code) -> Code { [0x5b, 0x2a] + handle }
   static func stall(_ microseconds: UInt64) -> Code { [0x5b, 0x21] + integer(microseconds) }
   static func sleep(_ milliseconds: UInt64) -> Code { [0x5b, 0x22] + integer(milliseconds) }
+  static let timer: Code = [0x5b, 0x33]
   static func notify(_ object: String, _ value: UInt64) -> Code {
     [0x86] + path(object) + integer(value)
   }
