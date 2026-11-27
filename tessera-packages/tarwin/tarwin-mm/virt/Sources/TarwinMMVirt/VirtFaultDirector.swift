@@ -1,0 +1,600 @@
+import TarwinMM
+
+private enum VirtFaultTransactionState: UInt8 {
+  case awaitingRevocation = 1
+  case awaitingBacking = 2
+  case awaitingPublication = 3
+}
+
+/// Caller-owned storage of one in-flight CPU or device fault transaction.
+/// The fixed transaction table is what lets backing I/O leave and re-enter
+/// the serialized memory owner without allocating closure state or losing
+/// the exact fault classification.
+public struct VirtFaultTransactionRecord {
+  fileprivate var active = false
+  fileprivate var state = VirtFaultTransactionState.awaitingBacking
+  fileprivate var generation: UInt64 = 0
+  fileprivate var request = VirtFaultRequest(
+    consumer: .cpu(addressSpace: 0), address: 0, access: .read, origin: .user,
+    cause: .translation, userBits: 0, pageSize: 0)
+  fileprivate var backing = VirtBackingSnapshot(
+    identity: .inactive, kind: .hole, exclusive: false)
+  fileprivate var revocation = VirtRevocationScope.none
+  fileprivate var operation = VirtBackingOperation.none
+  fileprivate var publication = VirtPublication(permission: .readOnly, cachePolicy: .writeBack)
+  fileprivate var mutation: VirtBackingMutation? = nil
+  /// Reverse-index capacity owned by this transaction while the translation
+  /// owner is publishing. It is not a live relation until backing admission
+  /// and publication both succeed.
+  fileprivate var reservedShare: VirtShareHandle? = nil
+  /// Backing-ledger capacity and lease ownership proved before publication.
+  /// It does not count a consumer; the count moves only in finishPublication.
+  fileprivate var admissionHandoff: VirtHandoffHandle? = nil
+  fileprivate var freeNext = -1
+  public init() {}
+}
+
+public struct VirtFaultTransactionHandle: Equatable, Sendable {
+  public let slot: Int
+  fileprivate let generation: UInt64
+}
+
+public struct VirtFaultTransactionIndexState {
+  public fileprivate(set) var freeHead = -1
+  public fileprivate(set) var activeCount = 0
+  public init() {}
+}
+
+public enum VirtFaultStep: Equatable, Sendable {
+  /// Revoke the translations enumerated through `forEachRevocationTarget`.
+  /// The backing operation may start only after every one has been removed
+  /// and `finishRevocation` has proved the scoped reverse index empty.
+  case revokeTranslations(VirtBackingIdentity, VirtRevocationScope)
+  /// Run the backing operation under the memory object's backing ownership.
+  case restoreBacking(VirtBackingOperation, VirtBackingIdentity)
+  /// Publish exactly the faulting page's translation, then answer through
+  /// `finishPublication`. Large-page merging remains the translation owner's
+  /// separate decision after this base-page publication.
+  case publish(VirtBackingIdentity, VirtPublication)
+  case terminal(VirtFaultTerminal)
+  case completed
+}
+
+public enum VirtFaultStart: Equatable, Sendable {
+  case terminal(VirtFaultTerminal)
+  case transaction(VirtFaultTransactionHandle, VirtFaultStep)
+}
+
+public enum VirtBackingCompletion: Equatable, Sendable {
+  /// The operation did not alter backing ownership. For a file operation the
+  /// prior lease remains the lease; for anonymous resident memory there is no
+  /// lease to alter.
+  case resolvedUnchanged
+  /// The operation replaced backing with ordinary resident memory and no
+  /// pager lease survives on the object entry. The identity is the exact new
+  /// backing storage; it normally differs from the copy-on-write, compressed,
+  /// swap or demand-zero placeholder being replaced.
+  case resolvedWithoutLease(VirtBackingIdentity)
+  /// The pager supplied or upgraded exactly this lease for this exact backing.
+  case resolvedWithLease(VirtBackingIdentity, VirtPagerLease)
+  /// No frame was available. The mutation was not performed and the fault may
+  /// wait for reclamation; the old backing and lease are unchanged.
+  case noMemory
+  /// The backing operation failed before changing the object entry. The old
+  /// backing and lease are unchanged.
+  case failed
+}
+
+public struct VirtBackingAdvance: Equatable, Sendable {
+  public let step: VirtFaultStep
+  /// The storage handoff produced by a successful mutating backing operation.
+  /// A lease inside it may be unpinned now; the caller must not unpin before
+  /// this point even though it performed revocation earlier.
+  public let handoff: VirtBackingRelease?
+
+  public init(step: VirtFaultStep, handoff: VirtBackingRelease?) {
+    self.step = step
+    self.handoff = handoff
+  }
+}
+
+/// The fixed-capacity fault coordinator. It composes three pieces of exact
+/// state: the fault transaction, the reverse share index, and the backing
+/// handoff ledger. It deliberately does not look inside memory objects or
+/// write page-table entries: TarwinMM remains the backing authority and the
+/// architecture translation owner remains the publication authority. This
+/// director is the ordering proof between them.
+public struct VirtFaultDirector: ~Copyable {
+  private let transactions: VirtRecordTable<VirtFaultTransactionRecord>
+  private let transactionState: VirtRecordCell<VirtFaultTransactionIndexState>
+  public let shares: VirtShareIndex
+  public let handoffs: VirtHandoffLedger
+
+  // Invariant: the transaction storage passed in is the caller's: initialized
+  // for its whole count, kept allocated and reached through nothing else while
+  // this structure is used (the initializer's contract). The share and handoff
+  // indexes carry their own equivalent storage contracts.
+  public init(
+    transactions: UnsafeMutableBufferPointer<VirtFaultTransactionRecord>,
+    transactionState: UnsafeMutablePointer<VirtFaultTransactionIndexState>,
+    shares: consuming VirtShareIndex, handoffs: consuming VirtHandoffLedger
+  ) {
+    for slot in transactions.indices {
+      let generation = unsafe transactions[slot].generation
+      unsafe transactions[slot] = VirtFaultTransactionRecord()
+      unsafe transactions[slot].generation = generation
+      unsafe transactions[slot].freeNext = slot + 1 == transactions.count ? -1 : slot + 1
+    }
+    unsafe transactionState.pointee = VirtFaultTransactionIndexState()
+    unsafe transactionState.pointee.freeHead = transactions.isEmpty ? -1 : 0
+    self.transactions = unsafe VirtRecordTable(transactions)
+    self.transactionState = unsafe VirtRecordCell(transactionState)
+    self.shares = shares
+    self.handoffs = handoffs
+  }
+
+  private func valid(_ handle: VirtFaultTransactionHandle) -> Bool {
+    transactions.indices.contains(handle.slot) && transactions[handle.slot].active
+      && transactions[handle.slot].generation == handle.generation
+  }
+
+  private func handle(_ slot: Int) -> VirtFaultTransactionHandle {
+    VirtFaultTransactionHandle(slot: slot, generation: transactions[slot].generation)
+  }
+
+  private func releaseTransaction(_ slot: Int) {
+    let generation = transactions[slot].generation
+    transactions[slot] = VirtFaultTransactionRecord()
+    transactions[slot].generation = generation
+    transactions[slot].freeNext = transactionState.pointee.freeHead
+    transactionState.pointee.freeHead = slot
+    transactionState.pointee.activeCount -= 1
+  }
+
+  private func mutation(for operation: VirtBackingOperation) -> VirtBackingMutation? {
+    switch operation {
+    case .copyOnWrite: return .copyOnWrite
+    case .copyPrivateFile: return .privateFileCopy
+    case .pagerWriteUpgrade: return .fileWriteUpgrade
+    case .none, .zeroFill, .pagerRead, .decompress, .swapIn: return nil
+    }
+  }
+
+  private func backingFailureTerminal(_ request: VirtFaultRequest) -> VirtFaultTerminal {
+    let exception = VirtFaultException(kind: .backingFailure, address: request.address)
+    return request.origin == .kernelUserCopy ? .copyFault(exception) : .exception(exception)
+  }
+
+  private func transferFailure(_ identity: VirtBackingIdentity) -> VirtFaultTerminal {
+    guard handoffs.snapshot(of: identity) != nil else { return .configurationExhausted }
+    return .retry
+  }
+
+  /// Enter a decoded CPU or device fault. The mapping lookup is a snapshot
+  /// produced by the serialized address-space owner. If the plan mutates or
+  /// upgrades backing, handoff admission is closed before the first step is
+  /// returned, so no new consumer can be published while revocation is in
+  /// progress.
+  public borrowing func begin(
+    _ request: VirtFaultRequest, lookup: VirtMappingLookup
+  ) -> VirtFaultStart {
+    switch planVirtFault(request, lookup: lookup) {
+    case .terminal(let terminal):
+      return .terminal(terminal)
+    case .resolve(let plan):
+      let mutation = mutation(for: plan.operation)
+      if let mutation {
+        let status = handoffs.requestTransfer(
+          plan.backing.identity, kind: plan.backing.kind, lease: plan.backing.lease,
+          mutation: mutation)
+        switch status {
+        case .ready, .revokeRequired:
+          break
+        case .conflict:
+          return .terminal(.retry)
+        case .invalid:
+          return .terminal(transferFailure(plan.backing.identity))
+        }
+      }
+
+      let slot = transactionState.pointee.freeHead
+      guard slot >= 0, transactions.indices.contains(slot), !transactions[slot].active,
+        transactionState.pointee.activeCount < transactions.count,
+        transactions[slot].generation != .max
+      else {
+        if let mutation {
+          _ = handoffs.cancelTransfer(plan.backing.identity, mutation: mutation)
+        }
+        return .terminal(.configurationExhausted)
+      }
+      transactionState.pointee.freeHead = transactions[slot].freeNext
+      transactions[slot].freeNext = -1
+      transactions[slot].generation += 1
+      transactions[slot].active = true
+      transactions[slot].request = request
+      transactions[slot].backing = plan.backing
+      transactions[slot].revocation = plan.revocation
+      transactions[slot].operation = plan.operation
+      transactions[slot].publication = plan.publication
+      transactions[slot].mutation = mutation
+      transactions[slot].state = plan.revocation == .none ? .awaitingBacking : .awaitingRevocation
+      transactionState.pointee.activeCount += 1
+      let first: VirtFaultStep = plan.revocation == .none
+        ? .restoreBacking(plan.operation, plan.backing.identity)
+        : .revokeTranslations(plan.backing.identity, plan.revocation)
+      return .transaction(handle(slot), first)
+    }
+  }
+
+  /// The backing operation may proceed after the caller has invalidated every
+  /// translation enumerated for the transaction's scope. Completion is proved
+  /// through the reverse index rather than trusted to a count passed back by
+  /// the translation owner.
+  public borrowing func finishRevocation(
+    _ handle: VirtFaultTransactionHandle, complete: Bool
+  ) -> VirtFaultStep {
+    guard valid(handle), transactions[handle.slot].state == .awaitingRevocation else {
+      return .terminal(.tablesRefused)
+    }
+    let slot = handle.slot
+    let identity = transactions[slot].backing.identity
+    let scope = transactions[slot].revocation
+    if !complete {
+      if let mutation = transactions[slot].mutation {
+        _ = handoffs.cancelTransfer(identity, mutation: mutation)
+      }
+      releaseTransaction(slot)
+      return .terminal(.tablesRefused)
+    }
+    var remaining = 0
+    _ = shares.forEachRevocationTarget(identity, scope: scope) { _ in remaining += 1 }
+    guard remaining == 0 else {
+      if let mutation = transactions[slot].mutation {
+        _ = handoffs.cancelTransfer(identity, mutation: mutation)
+      }
+      releaseTransaction(slot)
+      return .terminal(.tablesRefused)
+    }
+    transactions[slot].state = .awaitingBacking
+    return .restoreBacking(transactions[slot].operation, identity)
+  }
+
+  private func terminalAfterFailedBacking(_ slot: Int, _ terminal: VirtFaultTerminal) -> VirtBackingAdvance {
+    if let mutation = transactions[slot].mutation {
+      _ = handoffs.cancelTransfer(transactions[slot].backing.identity, mutation: mutation)
+    }
+    releaseTransaction(slot)
+    return VirtBackingAdvance(step: .terminal(terminal), handoff: nil)
+  }
+
+  /// Record the result of the backing operation. The result's lease shape is
+  /// checked against the operation: a private copy cannot silently retain a
+  /// file lease, and a shared-file write cannot publish while still holding a
+  /// read-only lease. A successful mutation completes the old backing's
+  /// handoff before publication and returns exactly what may now be released.
+  public borrowing func finishBacking(
+    _ handle: VirtFaultTransactionHandle, completion: VirtBackingCompletion
+  ) -> VirtBackingAdvance {
+    guard valid(handle), transactions[handle.slot].state == .awaitingBacking else {
+      return VirtBackingAdvance(step: .terminal(.tablesRefused), handoff: nil)
+    }
+    let slot = handle.slot
+    let request = transactions[slot].request
+    switch completion {
+    case .noMemory:
+      return terminalAfterFailedBacking(slot, .waitForMemory)
+    case .failed:
+      return terminalAfterFailedBacking(slot, backingFailureTerminal(request))
+    case .resolvedUnchanged, .resolvedWithoutLease, .resolvedWithLease:
+      break
+    }
+
+    let operation = transactions[slot].operation
+    let old = transactions[slot].backing
+    var finalIdentity = old.identity
+    var finalLease = old.lease
+    var resultIsHonest = false
+    switch completion {
+    case .resolvedUnchanged:
+      switch operation {
+      case .none:
+        resultIsHonest = true
+      case .pagerRead:
+        resultIsHonest = old.lease != nil
+      case .pagerWriteUpgrade:
+        resultIsHonest = old.lease?.write == true
+      case .zeroFill, .copyOnWrite, .copyPrivateFile, .decompress, .swapIn:
+        resultIsHonest = false
+      }
+    case .resolvedWithoutLease(let replacement):
+      finalLease = nil
+      finalIdentity = replacement
+      switch operation {
+      case .zeroFill, .copyOnWrite, .copyPrivateFile, .decompress, .swapIn:
+        resultIsHonest = true
+      case .none:
+        // An operation that changed nothing cannot discard a pager lease.
+        resultIsHonest = old.lease == nil && replacement == old.identity
+      case .pagerRead, .pagerWriteUpgrade:
+        resultIsHonest = false
+      }
+    case .resolvedWithLease(let replacement, let lease):
+      guard lease.valid else { break }
+      finalLease = lease
+      finalIdentity = replacement
+      switch operation {
+      case .pagerRead:
+        resultIsHonest = true
+      case .pagerWriteUpgrade:
+        resultIsHonest = lease.write && replacement == old.identity
+      case .none:
+        // A no-op backing step does not create or replace lease ownership.
+        resultIsHonest = false
+      case .zeroFill, .copyOnWrite, .copyPrivateFile, .decompress, .swapIn:
+        resultIsHonest = false
+      }
+    case .noMemory, .failed:
+      resultIsHonest = false
+    }
+    // A completion may replace the storage key, never the logical object page
+    // whose fault is being resolved. Mutating copies must name replacement
+    // storage: reporting the old copy-on-write backing as the result would map
+    // the new writable translation back onto storage still owned by sharers.
+    if finalIdentity.object != old.identity.object || finalIdentity.page != old.identity.page
+      || !finalIdentity.valid
+    {
+      resultIsHonest = false
+    }
+    if (operation == .copyOnWrite || operation == .copyPrivateFile)
+      && finalIdentity == old.identity
+    {
+      resultIsHonest = false
+    }
+    guard resultIsHonest else {
+      return terminalAfterFailedBacking(slot, backingFailureTerminal(request))
+    }
+
+    var handoff: VirtBackingRelease? = nil
+    if let mutation = transactions[slot].mutation {
+      guard let completed = handoffs.completeTransfer(old.identity, mutation: mutation) else {
+        let request = transactions[slot].request
+        releaseTransaction(slot)
+        return VirtBackingAdvance(step: .terminal(backingFailureTerminal(request)), handoff: nil)
+      }
+      handoff = completed
+    }
+
+    var kind = old.kind
+    var exclusive = old.exclusive
+    switch operation {
+    case .zeroFill, .copyOnWrite, .copyPrivateFile:
+      kind = .resident
+      exclusive = true
+    case .decompress, .swapIn:
+      kind = .resident
+    case .none, .pagerRead, .pagerWriteUpgrade:
+      break
+    }
+    let finalBacking = VirtBackingSnapshot(
+      identity: finalIdentity, kind: kind, exclusive: exclusive, lease: finalLease,
+      cachePolicy: old.cachePolicy)
+    // Publication must already be representable in both ownership indexes.
+    // Once the translation owner is told to publish, a capacity failure could
+    // otherwise leave a live CPU or device translation that copy-on-write and
+    // backing transfer revocation cannot enumerate. The backing operation is
+    // complete at this point; refusing publication is a kernel configuration
+    // failure, not a silent fallback or an unindexed mapping.
+    guard let admission = handoffs.openForPublication(
+      finalBacking.identity, kind: finalBacking.kind, lease: finalBacking.lease)
+    else {
+      let failure = handoffAdmissionFailure(finalBacking.identity)
+      releaseTransaction(slot)
+      return VirtBackingAdvance(step: .terminal(failure), handoff: handoff)
+    }
+    let publication = transactions[slot].publication
+    let write = publication.permission == .writable
+    let execute = publication.permission == .executable
+    var reservation: VirtShareHandle? = nil
+    if shares.lookup(
+      finalBacking.identity, consumer: request.consumer, virtualAddress: request.pageBase) == nil
+    {
+      guard shares.canInsert(
+        finalBacking.identity, consumer: request.consumer, virtualAddress: request.pageBase),
+        let reserved = shares.reservePublication(
+          finalBacking.identity, consumer: request.consumer,
+          virtualAddress: request.pageBase, write: write, execute: execute)
+      else {
+        releaseTransaction(slot)
+        return VirtBackingAdvance(step: .terminal(.configurationExhausted), handoff: handoff)
+      }
+      reservation = reserved
+    }
+    transactions[slot].backing = finalBacking
+    transactions[slot].reservedShare = reservation
+    transactions[slot].admissionHandoff = admission
+    transactions[slot].state = .awaitingPublication
+    return VirtBackingAdvance(
+      step: .publish(finalBacking.identity, transactions[slot].publication), handoff: handoff)
+  }
+
+  private func handoffAdmissionFailure(_ identity: VirtBackingIdentity) -> VirtFaultTerminal {
+    if handoffs.snapshot(of: identity) == nil { return .configurationExhausted }
+    return .retry
+  }
+
+  /// Finish after the translation owner reports publication. Reverse-index
+  /// capacity was reserved before the translation owner received the publish
+  /// step, so success links the already-reserved relation and admits exactly
+  /// one backing consumer in one serialized finish. A failed publication
+  /// cancels only the reservation; it never removes another live relation.
+  public borrowing func finishPublication(
+    _ handle: VirtFaultTransactionHandle, published: Bool
+  ) -> VirtFaultStep {
+    guard valid(handle), transactions[handle.slot].state == .awaitingPublication else {
+      return .terminal(.tablesRefused)
+    }
+    let slot = handle.slot
+    let request = transactions[slot].request
+    let backing = transactions[slot].backing
+    let publication = transactions[slot].publication
+    let reservation = transactions[slot].reservedShare
+    if !published {
+      if let reservation { _ = shares.cancelPublicationReservation(reservation) }
+      releaseTransaction(slot)
+      return .terminal(.retry)
+    }
+
+    let write = publication.permission == .writable
+    let execute = publication.permission == .executable
+    let existing = shares.lookup(
+      backing.identity, consumer: request.consumer, virtualAddress: request.pageBase)
+    guard let handoffHandle = transactions[slot].admissionHandoff else {
+      if let reservation { _ = shares.cancelPublicationReservation(reservation) }
+      releaseTransaction(slot)
+      return .terminal(.tablesRefused)
+    }
+
+    if let existing {
+      // A repeat publication of the same relation is idempotent. A read-only
+      // relation upgraded to writable is not: the write-consumer count that
+      // gates later backing transfers must move with the translation bits.
+      if write && !existing.writePublished {
+        guard shares.setPermissions(existing.handle, write: true, execute: execute) else {
+          if let reservation { _ = shares.cancelPublicationReservation(reservation) }
+          releaseTransaction(slot)
+          return .terminal(.tablesRefused)
+        }
+        guard handoffs.markWritePublished(handoffHandle) else {
+          _ = shares.setPermissions(
+            existing.handle, write: existing.writePublished, execute: existing.executePublished)
+          if let reservation { _ = shares.cancelPublicationReservation(reservation) }
+          releaseTransaction(slot)
+          return .terminal(.tablesRefused)
+        }
+      } else if execute != existing.executePublished {
+        guard shares.setPermissions(existing.handle, write: existing.writePublished, execute: execute)
+        else {
+          if let reservation { _ = shares.cancelPublicationReservation(reservation) }
+          releaseTransaction(slot)
+          return .terminal(.tablesRefused)
+        }
+      }
+      if let reservation {
+        // The exact live relation already existed, so the capacity reserved
+        // for this transaction was not needed after all. It never represented
+        // a second consumer.
+        _ = shares.cancelPublicationReservation(reservation)
+      }
+    } else {
+      guard let reservation else {
+        releaseTransaction(slot)
+        return .terminal(.tablesRefused)
+      }
+      guard handoffs.publish(handoffHandle, write: write) else {
+        _ = shares.cancelPublicationReservation(reservation)
+        let failure = handoffAdmissionFailure(backing.identity)
+        releaseTransaction(slot)
+        return .terminal(failure)
+      }
+      guard shares.commitPublication(reservation) else {
+        // This is unreachable when the serialized caller uses the handle pair
+        // returned by one reservation. If a malformed integration reaches it,
+        // reverse both sides of admission rather than leaving them split.
+        _ = handoffs.unpublish(handoffHandle, write: write)
+        _ = shares.cancelPublicationReservation(reservation)
+        releaseTransaction(slot)
+        return .terminal(.tablesRefused)
+      }
+    }
+
+    releaseTransaction(slot)
+    return .completed
+  }
+
+  /// Enumerate the exact translations the caller must invalidate for a
+  /// revocation step. Device and CPU consumers are both present; their
+  /// invalidation mechanisms differ, but their backing ownership rule does not.
+  public borrowing func forEachRevocationTarget(
+    _ identity: VirtBackingIdentity, scope: VirtRevocationScope,
+    _ visit: (VirtShareEntry) -> Void
+  ) -> Int {
+    shares.forEachRevocationTarget(identity, scope: scope, visit)
+  }
+
+  /// Record one translation invalidation completed outside the fault machine.
+  /// The share relation is removed first, then exactly one backing consumer
+  /// is unpublished. Both happen in this one serialized call so a crash or
+  /// refusal cannot leave them counting different consumers.
+  public borrowing func completeRevokedTranslation(
+    _ share: VirtShareHandle
+  ) -> VirtTransferStatus? {
+    guard let removed = shares.remove(share) else { return nil }
+    guard handoffs.unpublishOne(removed.identity, write: removed.writePublished) else { return nil }
+    guard let snapshot = handoffs.snapshot(of: removed.identity) else { return .ready }
+    if snapshot.state == .readyForMutation { return .ready }
+    if snapshot.state == .transferRequested {
+      let remaining = snapshot.mutation == .fileWriteUpgrade ? snapshot.writeConsumers : snapshot.consumers
+      return remaining == 0 ? .ready : .revokeRequired(remaining)
+    }
+    return .ready
+  }
+
+  /// Forget one translation removed by unmap, protect or process teardown.
+  /// Unlike `completeRevokedTranslation` this is not tied to a backing
+  /// transfer, but the consumer-count ordering is the same.
+  public borrowing func forgetTranslation(_ share: VirtShareHandle) -> Bool {
+    guard let removed = shares.remove(share) else { return false }
+    return handoffs.unpublishOne(removed.identity, write: removed.writePublished)
+  }
+
+  /// Drop every indexed translation of a consumer after the caller has
+  /// invalidated the whole CPU context or device PASID. Returns the number of
+  /// backing consumers removed. The work is exactly that consumer's chain,
+  /// never unrelated mappings.
+  public borrowing func dropConsumer(_ consumer: VirtConsumer) -> Int {
+    var count = 0
+    while let removed = shares.removeFirst(consumer: consumer) {
+      if handoffs.unpublishOne(removed.identity, write: removed.writePublished) {
+        count += 1
+      }
+    }
+    return count
+  }
+
+  /// Start a backing mutation outside the fault path: compression, swap-out,
+  /// purge, decommit or destruction. The returned status names how many
+  /// relevant consumers still have to pass through `completeRevokedTranslation`.
+  public borrowing func beginBackingTransfer(
+    _ identity: VirtBackingIdentity, kind: VirtBackingKind, lease: VirtPagerLease?,
+    mutation: VirtBackingMutation
+  ) -> VirtTransferStatus {
+    handoffs.requestTransfer(identity, kind: kind, lease: lease, mutation: mutation)
+  }
+
+  public borrowing func cancelBackingTransfer(
+    _ identity: VirtBackingIdentity, mutation: VirtBackingMutation
+  ) -> Bool {
+    handoffs.cancelTransfer(identity, mutation: mutation)
+  }
+
+  /// Complete an out-of-fault mutation after its object backing has been
+  /// replaced or removed. The returned handoff is the first point at which
+  /// its lease may be unpinned or its frame reused.
+  public borrowing func completeBackingTransfer(
+    _ identity: VirtBackingIdentity, mutation: VirtBackingMutation
+  ) -> VirtBackingRelease? {
+    handoffs.completeTransfer(identity, mutation: mutation)
+  }
+
+  /// Close backing that was never published and is going away with its
+  /// object. Nonnil is proof that no translation consumer existed.
+  public borrowing func closeUnpublishedBacking(
+    _ identity: VirtBackingIdentity
+  ) -> VirtBackingRelease? {
+    handoffs.closeIfUnpublished(identity)
+  }
+
+  public borrowing func activeTransactions() -> Int {
+    transactionState.pointee.activeCount
+  }
+}

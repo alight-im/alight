@@ -1,0 +1,177 @@
+import KCore
+import TarwinMM
+
+/// A consumer of one translated page. The processor in an address space and
+/// a device context bound to that address space are different consumers even
+/// when they use the same page tables: revoking one never implies the other
+/// has dropped its cached translation (section 13.12).
+public enum VirtConsumerKind: UInt8, Equatable, Sendable {
+  case cpu = 1
+  case devicePageRequest = 2
+  case deviceTranslatedAccess = 3
+}
+
+public struct VirtConsumer: Equatable, Sendable {
+  public let kind: VirtConsumerKind
+  /// The process/address-space identity the binding or CPU context names.
+  public let addressSpace: UInt64
+  public let device: UInt64
+  public let pasid: UInt32
+
+  public init(kind: VirtConsumerKind, addressSpace: UInt64, device: UInt64, pasid: UInt32) {
+    self.kind = kind
+    self.addressSpace = addressSpace
+    self.device = device
+    self.pasid = pasid
+  }
+
+  public static func cpu(addressSpace: UInt64) -> VirtConsumer {
+    VirtConsumer(kind: .cpu, addressSpace: addressSpace, device: 0, pasid: 0)
+  }
+
+  public static func devicePageRequest(device: UInt64, pasid: UInt32, addressSpace: UInt64) -> VirtConsumer {
+    VirtConsumer(kind: .devicePageRequest, addressSpace: addressSpace, device: device, pasid: pasid)
+  }
+
+  public static func deviceTranslatedAccess(device: UInt64, pasid: UInt32, addressSpace: UInt64) -> VirtConsumer {
+    VirtConsumer(kind: .deviceTranslatedAccess, addressSpace: addressSpace, device: device, pasid: pasid)
+  }
+
+  /// Zero is never a live kernel identity. CPU consumers deliberately carry
+  /// no device tuple; device consumers must carry the whole tuple because an
+  /// invalidation for the wrong device or PASID is not evidence of revocation.
+  public var valid: Bool {
+    switch kind {
+    case .cpu:
+      return addressSpace != 0 && device == 0 && pasid == 0
+    case .devicePageRequest, .deviceTranslatedAccess:
+      return addressSpace != 0 && device != 0 && pasid != 0
+    }
+  }
+}
+
+/// Exact backing-storage identity supplied by the memory composition.
+/// `backing` is the coordination key: clone aliases in different object pages
+/// that share one copy-on-write frame must carry the same nonzero backing key,
+/// while a private copy, compressed representation, swap slot or replacement
+/// frame carries a different one. `object` and `page` record the logical entry
+/// the composition used to reach that storage; equality is deliberately the
+/// backing key alone because sharing and revocation are properties of storage,
+/// not of the object entry that happened to fault first.
+public struct VirtBackingIdentity: Equatable, Sendable {
+  public let backing: UInt64
+  public let object: UInt64
+  public let page: Int
+
+  public init(object: UInt64, page: Int, backing: UInt64) {
+    self.backing = backing
+    self.object = object
+    self.page = page
+  }
+
+  public static func == (left: VirtBackingIdentity, right: VirtBackingIdentity) -> Bool {
+    left.backing == right.backing
+  }
+
+  public var valid: Bool { backing != 0 && object != 0 && page >= 0 }
+  public static var inactive: VirtBackingIdentity {
+    VirtBackingIdentity(object: 0, page: -1, backing: 0)
+  }
+}
+
+/// Logical backing of one object page at the instant a fault is classified.
+/// This is a snapshot: the serialized memory owner may change the object
+/// after classification, and the transaction validates handoff state again
+/// before publication.
+public enum VirtBackingKind: UInt8, Equatable, Sendable {
+  case hole = 0
+  case demandZero = 1
+  case resident = 2
+  case copyOnWrite = 3
+  case fileShared = 4
+  case filePrivate = 5
+  case compressed = 6
+  case swapped = 7
+  case physical = 8
+  case contiguous = 9
+  case code = 10
+}
+
+/// The pager lease a file-backed page currently carries. It is backing
+/// ownership, not a translation consumer count. `write` means the pager has
+/// granted the exclusive writable lease; `dirty` means writeback owes the
+/// page to storage.
+public struct VirtPagerLease: Equatable, Sendable {
+  public let token: UInt64
+  public let physical: UInt64
+  public var write: Bool
+  public var dirty: Bool
+
+  public init(token: UInt64, physical: UInt64, write: Bool = false, dirty: Bool = false) {
+    self.token = token
+    self.physical = physical
+    self.write = write
+    self.dirty = dirty
+  }
+
+  public var valid: Bool { token != 0 && physical != 0 }
+}
+
+public struct VirtBackingSnapshot: Equatable, Sendable {
+  public let identity: VirtBackingIdentity
+  public let kind: VirtBackingKind
+  /// True when the object entry is the only owner of the frame. Copy-on-write
+  /// and file-private snapshots report false even when only one mapping is
+  /// presently visible; ownership, not lookup luck, decides whether a write
+  /// may be published without a copy.
+  public let exclusive: Bool
+  public let lease: VirtPagerLease?
+  public let cachePolicy: MemoryCachePolicy
+
+  public init(
+    identity: VirtBackingIdentity, kind: VirtBackingKind, exclusive: Bool,
+    lease: VirtPagerLease? = nil, cachePolicy: MemoryCachePolicy = .writeBack
+  ) {
+    self.identity = identity
+    self.kind = kind
+    self.exclusive = exclusive
+    self.lease = lease
+    self.cachePolicy = cachePolicy
+  }
+}
+
+/// Which mutation is asking for ownership of backing storage. The exact
+/// owner matters because cancellation and completion of one mutation must
+/// never finish another mutation's handoff.
+public enum VirtBackingMutation: UInt8, Equatable, Sendable {
+  case copyOnWrite = 1
+  case privateFileCopy = 2
+  case fileWriteUpgrade = 3
+  case compression = 4
+  case swapOut = 5
+  case decommit = 6
+  case objectDestruction = 7
+  case purge = 8
+  case cachePolicyChange = 9
+}
+
+/// The states of the backing-storage handoff ledger. `open` backing may gain
+/// translation consumers. Once a mutation asks for ownership no new consumer
+/// is admitted; when the consumers already published are all revoked the
+/// backing is `readyForMutation`. Only then may a copy, compressor, swapper,
+/// decommit or pager release touch or hand off the storage.
+public enum VirtBackingHandoffState: UInt8, Equatable, Sendable {
+  case open = 1
+  case transferRequested = 2
+  case readyForMutation = 3
+}
+
+public struct VirtBackingRelease: Equatable, Sendable {
+  public let identity: VirtBackingIdentity
+  public let lease: VirtPagerLease?
+
+  public init(identity: VirtBackingIdentity, lease: VirtPagerLease?) {
+    self.identity = identity
+    self.lease = lease
+  }
+}

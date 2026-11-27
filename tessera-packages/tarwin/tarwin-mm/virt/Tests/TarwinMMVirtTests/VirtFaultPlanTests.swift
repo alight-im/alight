@@ -1,0 +1,160 @@
+import TarwinMMVirt
+import XCTest
+
+final class VirtFaultPlanTests: XCTestCase {
+  private let backingID = VirtBackingIdentity(object: 71, page: 2, backing: 71002)
+  private let consumer = VirtConsumer.cpu(addressSpace: 9)
+
+  private func request(
+    access: VirtFaultAccess, origin: VirtFaultOrigin = .user,
+    cause: VirtFaultCause = .translation, address: UInt64 = 0x1000
+  ) -> VirtFaultRequest {
+    VirtFaultRequest(
+      consumer: consumer, address: address, access: access, origin: origin,
+      cause: cause, userBits: 47, pageSize: 4096)
+  }
+
+  private func mapping(
+    kind: VirtBackingKind, exclusive: Bool = false, write: Bool = true,
+    execute: Bool = false, lease: VirtPagerLease? = nil
+  ) -> VirtMappingLookup {
+    .mapping(
+      VirtMappingSnapshot(
+        base: 0x1000, size: 4096, readable: true, writable: write, executable: execute,
+        backing: VirtBackingSnapshot(
+          identity: backingID, kind: kind, exclusive: exclusive, lease: lease)))
+  }
+
+  func testCopyOnWriteWriteCopiesOnlyAfterEveryConsumerIsRevoked() {
+    let plan = planVirtFault(
+      request(access: .write), lookup: mapping(kind: .copyOnWrite))
+    guard case .resolve(let resolution) = plan else { return XCTFail("expected resolution") }
+    XCTAssertEqual(resolution.revocation, .allConsumers)
+    XCTAssertEqual(resolution.operation, .copyOnWrite)
+    XCTAssertEqual(resolution.publication.permission, .writable)
+  }
+
+  func testCopyOnWriteReadPublishesSharedFrameReadOnlyWithoutCopying() {
+    let plan = planVirtFault(
+      request(access: .read), lookup: mapping(kind: .copyOnWrite))
+    guard case .resolve(let resolution) = plan else { return XCTFail("expected resolution") }
+    XCTAssertEqual(resolution.revocation, .none)
+    XCTAssertEqual(resolution.operation, .none)
+    XCTAssertEqual(resolution.publication.permission, .readOnly)
+  }
+
+  func testExclusiveCopyOnWriteWriteUsesTheFrameWithoutCopying() {
+    let plan = planVirtFault(
+      request(access: .write), lookup: mapping(kind: .copyOnWrite, exclusive: true))
+    guard case .resolve(let resolution) = plan else { return XCTFail("expected resolution") }
+    XCTAssertEqual(resolution.revocation, .none)
+    XCTAssertEqual(resolution.operation, .none)
+    XCTAssertEqual(resolution.publication.permission, .writable)
+  }
+
+  func testDeviceAndContiguousMemoryWriteThroughRatherThanCopyOnWrite() {
+    for kind in [VirtBackingKind.physical, .contiguous] {
+      let plan = planVirtFault(
+        request(access: .write), lookup: mapping(kind: kind, exclusive: false))
+      guard case .resolve(let resolution) = plan else { return XCTFail("expected resolution") }
+      XCTAssertEqual(resolution.operation, .none)
+      XCTAssertEqual(resolution.revocation, .none)
+      XCTAssertEqual(resolution.publication.permission, .writable)
+    }
+  }
+
+  func testCodeBackingNeverPublishesWritable() {
+    let plan = planVirtFault(
+      request(access: .write), lookup: mapping(kind: .code, exclusive: true, write: true))
+    guard case .terminal(.exception(let exception)) = plan else {
+      return XCTFail("expected permission exception")
+    }
+    XCTAssertEqual(exception.kind, .permission)
+  }
+
+  func testPrivateFileWriteCopiesAfterEveryConsumerIsRevoked() {
+    let lease = VirtPagerLease(token: 4, physical: 0x8000)
+    let plan = planVirtFault(
+      request(access: .write), lookup: mapping(kind: .filePrivate, lease: lease))
+    guard case .resolve(let resolution) = plan else { return XCTFail("expected resolution") }
+    XCTAssertEqual(resolution.revocation, .allConsumers)
+    XCTAssertEqual(resolution.operation, .copyPrivateFile)
+  }
+
+  func testSharedFileWriteRevokesOnlyWritableConsumersBeforeLeaseUpgrade() {
+    let lease = VirtPagerLease(token: 4, physical: 0x8000)
+    let plan = planVirtFault(
+      request(access: .write), lookup: mapping(kind: .fileShared, lease: lease))
+    guard case .resolve(let resolution) = plan else { return XCTFail("expected resolution") }
+    XCTAssertEqual(resolution.revocation, .writableConsumers)
+    XCTAssertEqual(resolution.operation, .pagerWriteUpgrade)
+    XCTAssertEqual(resolution.publication.permission, .writable)
+  }
+
+  func testSharedFileWriteWithWritableLeasePublishesWithoutUpgradeOrRevocation() {
+    let lease = VirtPagerLease(token: 4, physical: 0x8000, write: true)
+    let plan = planVirtFault(
+      request(access: .write), lookup: mapping(kind: .fileShared, lease: lease))
+    guard case .resolve(let resolution) = plan else { return XCTFail("expected resolution") }
+    XCTAssertEqual(resolution.revocation, .none)
+    XCTAssertEqual(resolution.operation, .none)
+    XCTAssertEqual(resolution.publication.permission, .writable)
+  }
+
+  func testCompressedAndSwappedPagesRestoreRatherThanFabricateMemory() {
+    for (kind, operation) in [
+      (VirtBackingKind.compressed, VirtBackingOperation.decompress),
+      (.swapped, .swapIn),
+    ] {
+      let plan = planVirtFault(request(access: .read), lookup: mapping(kind: kind))
+      guard case .resolve(let resolution) = plan else { return XCTFail("expected resolution") }
+      XCTAssertEqual(resolution.operation, operation)
+      XCTAssertEqual(resolution.publication.permission, .readOnly)
+    }
+  }
+
+  func testTagCheckOfUserCopyIsCopyFaultNotMappingResolution() {
+    let plan = planVirtFault(
+      request(access: .read, origin: .kernelUserCopy, cause: .tagCheck),
+      lookup: mapping(kind: .resident, exclusive: true))
+    guard case .terminal(.copyFault(let exception)) = plan else {
+      return XCTFail("expected copy fault")
+    }
+    XCTAssertEqual(exception.kind, .tagCheck)
+  }
+
+  func testKernelAccessOutsideCopyPanicsBeforeLookup() {
+    let plan = planVirtFault(
+      request(access: .read, origin: .kernel), lookup: .unmapped)
+    XCTAssertEqual(plan, .terminal(.kernelPanic(.userAddressOutsideCopy)))
+  }
+
+  func testGuardHitNamesTheGuardingMapping() {
+    let plan = planVirtFault(
+      request(access: .read, address: 0xfff), lookup: .guardBelow(mappingBase: 0x1000))
+    guard case .terminal(.exception(let exception)) = plan else {
+      return XCTFail("expected exception")
+    }
+    XCTAssertEqual(exception.kind, .guardBelow)
+    XCTAssertEqual(exception.guardedMappingBase, 0x1000)
+  }
+
+  func testExecuteOfDataIsPermissionFailureEvenWhenMappingIsWritable() {
+    let plan = planVirtFault(
+      request(access: .execute), lookup: mapping(kind: .resident, exclusive: true, execute: true))
+    guard case .terminal(.exception(let exception)) = plan else {
+      return XCTFail("expected exception")
+    }
+    XCTAssertEqual(exception.kind, .permission)
+  }
+
+  func testDeviceRequestUsesTheSameBackingPlanAsCpu() {
+    let device = VirtConsumer.devicePageRequest(device: 4, pasid: 8, addressSpace: 9)
+    let deviceRequest = VirtFaultRequest(
+      consumer: device, address: 0x1000, access: .read, origin: .device,
+      cause: .translation, userBits: 47, pageSize: 4096)
+    let cpuPlan = planVirtFault(request(access: .read), lookup: mapping(kind: .compressed))
+    let devicePlan = planVirtFault(deviceRequest, lookup: mapping(kind: .compressed))
+    XCTAssertEqual(devicePlan, cpuPlan)
+  }
+}
