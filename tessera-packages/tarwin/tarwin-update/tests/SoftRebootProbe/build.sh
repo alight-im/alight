@@ -4,7 +4,7 @@
 # signed kernel image; the boot set that carries it; and the old kernel that
 # holds the boot set as its slot B. Kernel code is compiled as kernel code is
 # (Embedded Swift, no allocation, general-purpose registers only).
-#   build.sh <aarch64|x64|rv64> <output directory>
+#   build.sh <aarch64|x64|rv64> <output directory> [SwiftPM scratch]
 set -eu
 
 here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
@@ -12,6 +12,7 @@ package=$(CDPATH= cd -- "$here/../.." && pwd)
 tarwin=$(CDPATH= cd -- "$package/.." && pwd)
 isa=$1
 out=$2
+scratch=${3:-$out/swiftpm}
 
 case $isa in
   aarch64)
@@ -60,14 +61,16 @@ object TarwinUpdateDigest -package-name tarwin_update -emit-module \
   -emit-module-path "$out/TarwinUpdateDigest.swiftmodule" \
   "$package"/Sources/TarwinUpdateDigest/*.swift
 # The digest of the system-call table, stated as the package's build states it.
-nice -n 10 swift run -j 2 --package-path "$package" tarwin-call-table-digest \
+nice -n 10 swift run -j 2 --package-path "$package" \
+  --scratch-path "$scratch" tarwin-call-table-digest \
   "$tarwin/tarwin-syscall/Sources/TarwinSyscall/CallNumbers.swift" "$out/RunningCallTable.swift" \
   >"$out/table.log" 2>&1 || { cat "$out/table.log" >&2; exit 1; }
 object TarwinUpdateVersion -package-name tarwin_update -emit-module \
   -emit-module-path "$out/TarwinUpdateVersion.swiftmodule" \
   "$package"/Sources/TarwinUpdateVersion/*.swift
 # The train and its window, stated as the package's build states them.
-nice -n 10 swift run -j 2 --package-path "$package" tarwin-train-window \
+nice -n 10 swift run -j 2 --package-path "$package" \
+  --scratch-path "$scratch" tarwin-train-window \
   "$tarwin/TARWIN-CHANGES.md" "$out/RunningTrainWindow.swift" \
   >"$out/window.log" 2>&1 || { cat "$out/window.log" >&2; exit 1; }
 object TarwinUpdate -package-name tarwin_update -emit-module \
@@ -92,7 +95,8 @@ ld.lld --gc-sections -pie -z norelro -z max-page-size=16384 --no-dynamic-linker 
 # The train: the kernel image in slot B's signed boot set, the signed
 # manifest and the installation's trust state, each between two addresses of
 # a table.
-nice -n 10 swift run -j 2 --package-path "$package" tarwin-probe-train "$out/new.pie" "$out" \
+nice -n 10 swift run -j 2 --package-path "$package" \
+  --scratch-path "$scratch" tarwin-probe-train "$out/new.pie" "$out" \
   >"$out/train.log" 2>&1 || { cat "$out/train.log" >&2; exit 1; }
 {
   n=0
