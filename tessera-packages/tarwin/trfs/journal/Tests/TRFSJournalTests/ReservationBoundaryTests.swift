@@ -1,0 +1,167 @@
+import XCTest
+@testable import TRFSJournal
+
+final class TRFSJournalReservationBoundaryTests: XCTestCase {
+  func testReservedExtentPublicationIsAtomicAndMountBound() {
+    for cutAfterFlush in [false, true] {
+      withScratch { scratch in
+        let media = MemoryMedia(sectors: 8)
+        var format = TRFSJournalCommitter(media: media, scratch: scratch, mount: 1)!
+        XCTAssertTrue(format.formatBlank())
+        let power = TRFSJournalPowerCutMedia(base: media)
+        var committer = TRFSJournalCommitter(media: power, scratch: scratch, mount: 1)!
+        XCTAssertEqual(committer.recover(), .selected(format.anchor!))
+
+        XCTAssertTrue(committer.beginTransaction())
+        let lease = committer.reserveExtent(sectors: 2)!
+        XCTAssertEqual(lease.first, 2)
+        if cutAfterFlush { power.cutAfterFlush = 1 }
+        let committed = committer.commit(head: .empty)
+
+        var recovered = TRFSJournalCommitter(
+          media: media.reboot(), scratch: scratch, mount: 2)!
+        guard case .selected(let anchor) = recovered.recover() else {
+          return XCTFail("reservation cut made the volume unmountable")
+        }
+        if cutAfterFlush {
+          XCTAssertFalse(committed)
+          XCTAssertEqual(anchor.generation, 1)
+          XCTAssertEqual(anchor.firstUnused, 2)
+          XCTAssertFalse(recovered.sectors.admitsReservedWrite(2, lease: lease, mount: 2))
+        } else {
+          XCTAssertTrue(committed)
+          XCTAssertEqual(anchor.generation, 2)
+          XCTAssertEqual(anchor.firstUnused, 4)
+          // The reservation was bound to the mount that created it. A remount
+          // sees the committed high-water mark but not the old mount's lease.
+          XCTAssertFalse(recovered.sectors.admitsReservedWrite(2, lease: lease, mount: 2))
+        }
+        XCTAssertEqual(media.events.filter { $0 == "write:2" || $0 == "write:3" }, [])
+      }
+    }
+  }
+
+  func testCommittedExtentIsMutableForItsOwnMountAndLaterAllocationStaysAfterIt() {
+    withScratch { scratch in
+      let media = MemoryMedia(sectors: 8)
+      var committer = TRFSJournalCommitter(media: media, scratch: scratch, mount: 7)!
+      XCTAssertTrue(committer.formatBlank())
+      XCTAssertTrue(committer.beginTransaction())
+      let lease = committer.reserveExtent(sectors: 3)!
+      XCTAssertTrue(committer.commit(head: .empty))
+      XCTAssertTrue(committer.sectors.admitsReservedWrite(4, lease: lease, mount: 7))
+      XCTAssertFalse(committer.sectors.admitsReservedWrite(5, lease: lease, mount: 7))
+
+      // A branch that adds no sectors keeps the extent behind the high-water
+      // mark; later normal allocation still starts after the whole reservation.
+      XCTAssertTrue(committer.beginTransaction())
+      XCTAssertTrue(committer.commit(head: .empty))
+      XCTAssertEqual(committer.anchor?.firstUnused, 5)
+      XCTAssertTrue(committer.beginTransaction())
+      sectorBytes(91).withUnsafeBytes { XCTAssertEqual(committer.appendSector($0), 5) }
+    }
+  }
+
+  func testUncertainFlushCompletionFencesEvenThoughDataReachedStableStorage() {
+    withScratch { scratch in
+      let media = MemoryMedia(sectors: 8)
+      var format = TRFSJournalCommitter(media: media, scratch: scratch, mount: 1)!
+      XCTAssertTrue(format.formatBlank())
+      let power = TRFSJournalPowerCutMedia(base: media)
+      var committer = TRFSJournalCommitter(media: power, scratch: scratch, mount: 1)!
+      XCTAssertEqual(committer.recover(), .selected(format.anchor!))
+      power.failAfterFlush = 1
+
+      let bytes = sectorBytes(92)
+      XCTAssertTrue(committer.beginTransaction())
+      bytes.withUnsafeBytes { XCTAssertNotNil(committer.appendSector($0)) }
+      XCTAssertFalse(committer.commit(head: reference(to: bytes, sector: 2)))
+      XCTAssertTrue(committer.fenced)
+      XCTAssertEqual(media.stable[2], bytes)
+
+      var recovered = TRFSJournalCommitter(media: media.reboot(), scratch: scratch, mount: 2)!
+      guard case .selected(let anchor) = recovered.recover() else {
+        return XCTFail("uncertain flush made the volume unmountable")
+      }
+      XCTAssertEqual(anchor.generation, 1)
+      XCTAssertEqual(anchor.firstUnused, 2)
+    }
+  }
+
+  func testPowerCutInjectorCanLoseTheDurableWriteAnswerAfterWritingIt() {
+    withScratch { scratch in
+      let media = MemoryMedia(sectors: 8)
+      var format = TRFSJournalCommitter(media: media, scratch: scratch, mount: 1)!
+      XCTAssertTrue(format.formatBlank())
+      let power = TRFSJournalPowerCutMedia(base: media)
+      var committer = TRFSJournalCommitter(media: power, scratch: scratch, mount: 1)!
+      XCTAssertEqual(committer.recover(), .selected(format.anchor!))
+      power.failAfterDurableWrite = 1
+
+      let bytes = sectorBytes(93)
+      XCTAssertTrue(committer.beginTransaction())
+      bytes.withUnsafeBytes { XCTAssertNotNil(committer.appendSector($0)) }
+      XCTAssertFalse(committer.commit(head: reference(to: bytes, sector: 2)))
+      XCTAssertTrue(committer.fenced)
+
+      var recovered = TRFSJournalCommitter(media: media.reboot(), scratch: scratch, mount: 2)!
+      guard case .selected(let anchor) = recovered.recover() else {
+        return XCTFail("written uncertain anchor did not recover")
+      }
+      XCTAssertEqual(anchor.generation, 2)
+      XCTAssertEqual(anchor.firstUnused, 3)
+    }
+  }
+
+  func testReserveExtentRejectsZeroAndOutOfCapacityWithoutPartialAllocation() {
+    withScratch { scratch in
+      let media = MemoryMedia(sectors: 5)
+      var committer = TRFSJournalCommitter(media: media, scratch: scratch, mount: 1)!
+      XCTAssertTrue(committer.formatBlank())
+      XCTAssertTrue(committer.beginTransaction())
+      XCTAssertNil(committer.reserveExtent(sectors: 0))
+      XCTAssertEqual(committer.lastFailure, .invalidInput)
+      XCTAssertNil(committer.reserveExtent(sectors: 4))
+      XCTAssertEqual(committer.lastFailure, .volumeFull)
+      XCTAssertEqual(committer.sectors.proposedFirstUnused, 2)
+    }
+  }
+
+  func testCapacityExhaustionIsAnErrorNeverACommittedSectorOverwrite() {
+    withScratch { scratch in
+      let media = MemoryMedia(sectors: 4)
+      var committer = TRFSJournalCommitter(media: media, scratch: scratch, mount: 1)!
+      XCTAssertTrue(committer.formatBlank())
+      XCTAssertTrue(committer.beginTransaction())
+      sectorBytes(94).withUnsafeBytes { XCTAssertEqual(committer.appendSector($0), 2) }
+      sectorBytes(95).withUnsafeBytes { XCTAssertEqual(committer.appendSector($0), 3) }
+      sectorBytes(96).withUnsafeBytes { XCTAssertNil(committer.appendSector($0)) }
+      XCTAssertEqual(committer.lastFailure, .volumeFull)
+      XCTAssertTrue(committer.commit(head: reference(to: sectorBytes(95), sector: 3)))
+      XCTAssertEqual(committer.sectors.highWater, 4)
+
+      // Every data sector is now committed allocation. A further transaction
+      // is NoSpace rather than reuse of anything a snapshot can name.
+      XCTAssertFalse(committer.beginTransaction())
+      XCTAssertEqual(committer.lastFailure, .volumeFull)
+    }
+  }
+
+  func testGenerationExhaustionRefusesPublicationBeforeAnyWrite() {
+    withScratch { scratch in
+      let media = MemoryMedia(sectors: 8)
+      media.stable[1] = encodedAnchor(
+        TRFSJournalAnchor(
+          generation: UInt64.max, firstUnused: 2, volumeSectors: 8, head: .empty))
+      var committer = TRFSJournalCommitter(media: media, scratch: scratch, mount: 1)!
+      guard case .selected(let anchor) = committer.recover() else {
+        return XCTFail("maximum-generation fixture did not recover")
+      }
+      XCTAssertEqual(anchor.generation, UInt64.max)
+      XCTAssertTrue(committer.beginTransaction())
+      XCTAssertFalse(committer.commit(head: .empty))
+      XCTAssertEqual(committer.lastFailure, .generationExhausted)
+      XCTAssertEqual(media.events, [])
+    }
+  }
+}

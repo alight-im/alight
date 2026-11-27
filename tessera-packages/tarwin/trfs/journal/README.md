@@ -21,7 +21,8 @@ Implemented pieces:
   unreachable failed-transaction tail sectors and the bounded, mount-bound
   mutability of committed reserved extents;
 - deterministic power-cut injection before or after numbered writes, flushes
-  and durable writes.
+  and durable writes, including lost completions after a device operation may
+  have reached media.
 
 The package uses caller-owned storage and performs no heap allocation in its
 library target. It does not choose keys, encryption or a digest primitive for
@@ -35,3 +36,5 @@ writes, rewrite of uncommitted tail sectors, backward high-water rejection,
 reserved-extent bindings and scale behavior. `TRFSJournalScaleBenchmarkTests`
 shows recovery reads exactly two sectors independent of volume size/history
 and committed-sector admission cost does not scan history.
+`check-embedded.sh` compiles the library as allocation-free Embedded Swift for
+aarch64, x64 and rv64 without linking or booting a kernel.

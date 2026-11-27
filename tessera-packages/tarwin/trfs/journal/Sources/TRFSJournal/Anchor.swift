@@ -153,7 +153,6 @@ public enum TRFSJournalAnchors {
       return .malformed
     }
     var selected: TRFSJournalAnchor?
-    var sawOther = false
     for slot in UInt64(0)...1 {
       guard media.readSector(slot, into: scratch) else { return .mediaFailure }
       switch decode(UnsafeRawBufferPointer(scratch), slot: slot, volumeSectors: media.sectors) {
@@ -168,12 +167,10 @@ public enum TRFSJournalAnchors {
           let lower = anchor.generation > older.generation ? older : anchor
           guard higher.firstUnused >= lower.firstUnused else { return .malformed }
         }
-        sawOther = true
         if anchor.generation > (selected?.generation ?? 0) { selected = anchor }
       }
     }
     guard let anchor = selected else { return .blank }
-    guard sawOther else { return .blank }  // Unreachable; keeps the state machine explicit.
     guard anchor.head.isEmpty || verifyHead(anchor.head) else { return .headInvalid(anchor) }
     return .selected(anchor)
   }
