@@ -75,7 +75,7 @@ func main() throws {
       let file = try input(args[3 + i])
       return signing ? try addEnvelope(file, chain, machine: machine, user: roles[i]) : file
     }
-    try verifyUserPair(images[0], images[1], machine: machine)
+    try verifyUserPair(images[0], images[1], machine: machine, openssl: id.openssl)
     for i in 0..<2 {
       let (msg, env, span) = try signingParts(images[i], machine: machine,
         train: [26, 11, 1], tir: [26, 11, 2], user: roles[i])
