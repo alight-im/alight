@@ -12,6 +12,7 @@ records the exact stage each boot stops at.
     bash ./validate-section6.sh <work>             # the whole section 6 validation matrix
     bash ./validate-section6.sh <work> --print-plan --only=handoff x64
     bash ./check-composition-boundaries.sh <work>  # bootless kernel-artifact boundary check
+    bash ./check-w0-boundaries.sh <work>           # bootless signed-W0 artifact check
 
 `--only` may be repeated or take a comma-separated list. A selected boot
 still builds what it depends on (the signed W0 set for the guest boots, the
@@ -41,6 +42,14 @@ tarboot are outside this check because their boundaries also depend on the
 boot set and tarboot image. Its composition objects and evaluator live in
 `TARWIN_E2E_TOOLS` when a containing validation run sets one, so the run does
 not compile the same kernel twice.
+
+`check-w0-boundaries.sh` is the same freshness check for the signed W0 boot
+set. It first proves the host OpenSSL can generate ML-DSA-65 keys; without
+that requirement there is no artifact verdict. It then assembles each
+architecture's signed W0 set with the tree's producers. A failure of the
+producer is the `kernel-image-unbuildable` artifact fact (including rv64's
+absent producer), while success makes that recorded boundary stale until the
+QEMU boot establishes the new one.
 
 `validate-section6.sh` is the one-command matrix for the whole boot section.
 It snapshots the tree once, then runs the bootless composition check, the
