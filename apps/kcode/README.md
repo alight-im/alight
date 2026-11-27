@@ -143,16 +143,23 @@ and the aggregate `libKiosFrameworkSet.a` /
 `libKiosOpenSourceFoundation.a` archives join executable links when they
 are present.
 
-A destination build keeps host tools out of that target-only surface. KCode
-sets SwiftPM's `SWIFT_EXEC` to its own executable; the compiler proxy raises
+A build carrying a KiOS module set mediates compiler invocations through
+KCode itself (`SWIFT_EXEC`). In a destination build the compiler proxy raises
 same-platform versioned triples to the destination triple, strips the target
 module directories, their search paths and archives, the framework aliases,
 `KIOS_OPEN_SOURCE_FOUNDATION` and the target `FoundationNetworking`/
 `FoundationXML` imports from host macro/build-plugin compiles, and invokes
-the selected toolchain's real `swiftc`. That compiler
-is resolved through the selected `swift`'s own target information, so a
-launcher or queued `swift` cannot accidentally pair the build with an older
-`swiftc` elsewhere on `PATH`.
+the selected toolchain's real `swiftc`. That compiler is resolved through the
+selected `swift`'s own target information, so a launcher or queued `swift`
+cannot accidentally pair the build with an older `swiftc` elsewhere on
+`PATH`. The proxy also applies the small amount of module-specific dependency
+behavior Harmony's graph needs without rewriting dependency checkouts:
+`Atomics` does not receive the forced Foundation compatibility imports,
+`HarmonyApp` can still name the K geometry modules it imports directly,
+`Crypto` never aliases `CryptoKit` to itself, and Clerk targets receive the
+`CryptoKit=Crypto` fallback only when no other `CryptoKit` alias is active.
+A host module-set build uses the same proxy for those per-module rules; with
+no second destination there is nothing to strip.
 
 Apple framework imports are aliased to KiOS by default
 (`-module-alias SwiftUI=KwiftUI`, `UIKit=KUIKit`, …). An alias is emitted

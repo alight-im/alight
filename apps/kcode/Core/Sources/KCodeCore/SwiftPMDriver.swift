@@ -373,26 +373,27 @@ public struct SwiftPMDriver: Sendable {
     }
   }
 
-  /// Adds the compiler proxy to a SwiftPM command when the build plans both
-  /// destination and host compilations. Native-engine destination builds need
-  /// the proxy for their target-triple rewrite even without KiOS modules;
-  /// other build systems need it only when the command carries a target KiOS
-  /// module set host tools must not see.
+  /// Adds the compiler proxy to a SwiftPM command when the build needs
+  /// compiler-argument mediation. Native-engine destination builds need the
+  /// proxy for their target-triple rewrite even without KiOS modules; any
+  /// build carrying a KiOS module set needs it for host/target separation in
+  /// a cross build and for the per-module dependency behavior in every build.
   func commandWithCompilerProxy(
     _ command: Command,
     for request: BuildRequest,
     kiosModules: KiosModuleSet
   ) throws -> Command {
-    guard let targetTriple = request.destination?.targetTriple else { return command }
+    let targetTriple = request.destination?.targetTriple
     let carriesTargetModules = request.kiosAliasing && !kiosModules.directories.isEmpty
-    guard request.buildSystem == .native || carriesTargetModules else { return command }
+    guard carriesTargetModules || (targetTriple != nil && request.buildSystem == .native)
+    else { return command }
 
     let swift = try swiftExecutable(for: request)
     let realCompiler = try SwiftCompilerProxy.swiftCompiler(forSwift: swift)
     var command = command
     command.environment.merge(
       SwiftCompilerProxy.environment(
-        targetTriple: targetTriple,
+        targetTriple: targetTriple ?? "",
         moduleDirectories: kiosModules.directories,
         realCompiler: realCompiler,
         proxyExecutable: SwiftCompilerProxy.proxyExecutablePath()),
