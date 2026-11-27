@@ -100,7 +100,8 @@ public struct TaskLifecycleRegistry<Lock: KernelSleepLockBackend>: ~Copyable, @u
   // Invariant: The token range-checks before the pinned pool is read.
   @_semantics("tarwin.context.any")
   func isLive(_ token: LifecycleProcessToken) -> Bool {
-    guard token.slot >= 0, token.slot < unsafe records.count else { return false }
+    let count = unsafe records.count
+    guard token.slot >= 0, token.slot < count else { return false }
     let state = unsafe records[token.slot].state
     let generation = unsafe records[token.slot].generation
     return state == LifecycleProcessRecord.live && generation == token.generation
