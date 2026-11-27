@@ -17,7 +17,7 @@ public struct ArmInitialControlStack {
       stackBytes & (page - 1) == 0, shadow.lowerBound >= (1 << 43) + page,
       shadow.upperBound <= limit - page, (shadow.lowerBound | physical) & (page - 1) == 0,
       bytes == max(page, ((stackBytes / 8 + page - 1) / page) * page),
-      physical != 0, physical <= (1 << 48) - bytes,
+      physical != 0, physical <= tables.format.physicalLimit - bytes,
       tables.entryPage(shadow.lowerBound - page, is: .guardPage),
       tables.entryPage(shadow.upperBound, is: .guardPage)
     else { return nil }

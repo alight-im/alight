@@ -39,3 +39,26 @@ private enum Setup: CaseIterable {
   for setup in Setup.allCases { #expect(accepts(setup) == (setup == .valid)) }
   #expect(ArmInitialControlStack.control == 0x421)
 }
+
+@Test func firstControlStackBackingUsesTheSelectedPhysicalOutputWidth() {
+  let page: UInt64 = 16384
+  let va = (UInt64(1) << 43) + page
+  let physical: UInt64 = 1 << 48
+  func accepted(format: ArmDescriptorFormat) -> Bool {
+    let mem = UnsafeMutableRawBufferPointer.allocate(byteCount: 4 * 16384, alignment: 16)
+    defer { mem.deallocate() }
+    guard var tables = ArmUserTranslation(
+      backing: mem, physical: 0x80000, layout: .guarded, format: format)
+    else { return false }
+    let first = tables.insertControlPage(virtual: va, physical: physical)
+    let second = tables.insertControlPage(virtual: va + page, physical: physical + page)
+    guard first && second,
+      ArmInitialControlStack(
+        tables: tables, shadow: va..<va + 2 * page,
+        physical: physical, stackBytes: 9 * page) != nil
+    else { return false }
+    return true
+  }
+  #expect(accepted(format: .bits52))
+  #expect(!accepted(format: .bits48))
+}
