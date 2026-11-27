@@ -150,6 +150,69 @@ final class BootstrapTests: XCTestCase {
     XCTAssertEqual(cpu.select(now: 103_000_000), 2)
   }
 
+  func testWaitPropagationIsTransitiveTemporaryAndCycleSafe() {
+    var propagation = WaitPropagation()
+    XCTAssertEqual(
+      propagation.begin(
+        .mutex, waiter: 1, owner: 2,
+        waiterClass: SchedClass.interactive, ownerClass: SchedClass.background),
+      SchedClass.interactive)
+    XCTAssertEqual(
+      propagation.begin(
+        .waitOnAddress, waiter: 2, owner: 3,
+        waiterClass: SchedClass.background, ownerClass: SchedClass.utility),
+      SchedClass.interactive)
+    XCTAssertEqual(
+      propagation.propagatedClass(for: 3, baseClass: SchedClass.utility),
+      SchedClass.interactive)
+    XCTAssertNil(
+      propagation.begin(
+        .portCompletion, waiter: 3, owner: 3,
+        waiterClass: SchedClass.normal, ownerClass: SchedClass.normal))
+    XCTAssertTrue(propagation.end(.mutex, waiter: 1, owner: 2))
+    XCTAssertEqual(
+      propagation.propagatedClass(for: 3, baseClass: SchedClass.utility),
+      SchedClass.utility)
+    XCTAssertTrue(propagation.end(.waitOnAddress, waiter: 2, owner: 3))
+    XCTAssertEqual(
+      propagation.propagatedClass(for: 3, baseClass: SchedClass.utility),
+      SchedClass.utility)
+  }
+
+  func testDeadlineAdmissionBudgetExhaustionAndReplenishment() {
+    var cpu = BootstrapCPU(now: 0)
+    XCTAssertFalse(
+      cpu.createDeadline(
+        id: 2, budget: 1_000_000, period: 4_000_000, deadline: 2_000_000,
+        jobUsedPpb: 0, jobLimitPpb: 1_000_000_000, entitled: false))
+    XCTAssertFalse(
+      cpu.createDeadline(
+        id: 2, budget: 3_000_000, period: 4_000_000, deadline: 2_000_000,
+        jobUsedPpb: 0, jobLimitPpb: 1_000_000_000, entitled: true))
+    XCTAssertTrue(
+      cpu.createDeadline(
+        id: 2, budget: 1_000_000, period: 4_000_000, deadline: 2_000_000,
+        jobUsedPpb: 0, jobLimitPpb: 250_000_000, entitled: true))
+    XCTAssertEqual(cpu.deadlineUsedPpb, 250_000_000)
+    XCTAssertFalse(
+      cpu.createDeadline(
+        id: 3, budget: 2_800_000, period: 4_000_000, deadline: 4_000_000,
+        jobUsedPpb: 250_000_000, jobLimitPpb: 1_000_000_000, entitled: true))
+    XCTAssertFalse(
+      cpu.createDeadline(
+        id: 3, budget: 100_000, period: 4_000_000, deadline: 4_000_000,
+        jobUsedPpb: 250_000_000, jobLimitPpb: 250_000_000, entitled: true))
+    XCTAssertTrue(cpu.create(id: 1, qos: SchedClass.interactive))
+    XCTAssertTrue(cpu.wake(1, now: 0))
+    XCTAssertTrue(cpu.wake(2, now: 0))
+    XCTAssertEqual(cpu.select(now: 0), 2)
+    XCTAssertEqual(cpu.nextSliceEnd(now: 0), 1_000_000)
+    XCTAssertEqual(cpu.select(now: 1_000_000), 1)
+    XCTAssertEqual(cpu.select(now: 4_000_000), 2)
+    XCTAssertTrue(cpu.remove(2, now: 4_000_000))
+    XCTAssertEqual(cpu.deadlineUsedPpb, 0)
+  }
+
   func testCapacityIsAnExplicitBootLimitAndSlotsRecycle() {
     var cpu = BootstrapCPU(now: 0)
     XCTAssertFalse(cpu.create(id: 0, qos: SchedClass.normal))

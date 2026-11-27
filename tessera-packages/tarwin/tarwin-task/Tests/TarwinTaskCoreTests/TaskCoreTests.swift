@@ -1,0 +1,428 @@
+import TarwinTaskCore
+import Testing
+
+private func key(_ low: UInt64) -> ProcessKey128 { ProcessKey128(low: low, high: low + 1) }
+
+private func keys() -> ProcessKeySet {
+  ProcessKeySet(ia: key(11), ib: key(21), da: key(31), db: key(41), ga: key(51))
+}
+
+private func identity() -> ProcessIdentity {
+  ProcessIdentity(application: 7, process: 8, team: 9, signingSource: .tessera, developerMode: false)
+}
+
+private func launchContract(_ isa: TaskISA, channel: UInt64 = 55) -> ProcessLaunchContract {
+  let range = SyscallRange(first: 1, last: 200)!
+  return ProcessLaunchContract(
+    isa: isa, identity: identity(), entitlements: 0x33, entitlementCeiling: 0xff,
+    keys: keys(), memoryTagging: .disabled, vscale: 0, syscallRange: range,
+    bootstrapChannel: channel, startupHandles: 2)!
+}
+
+private func entryImage(_ isa: TaskISA) -> [UInt8] {
+  var bytes = [UInt8](repeating: 0, count: 32)
+  func put32(_ offset: Int, _ value: UInt32) {
+    bytes[offset] = UInt8(truncatingIfNeeded: value)
+    bytes[offset + 1] = UInt8(truncatingIfNeeded: value >> 8)
+    bytes[offset + 2] = UInt8(truncatingIfNeeded: value >> 16)
+    bytes[offset + 3] = UInt8(truncatingIfNeeded: value >> 24)
+  }
+  put32(12, FirstEntryValidation.tag)
+  switch isa {
+  case .aarch64: put32(16, 0xd503_245f)
+  case .x64:
+    bytes[11] = 0xb8
+    bytes[16] = 0xf3
+    bytes[17] = 0x0f
+    bytes[18] = 0x1e
+    bytes[19] = 0xfa
+  case .rv64: put32(16, 0xe764_3017)
+  }
+  return bytes
+}
+
+private func threadContract(_ isa: TaskISA, entry: UInt64 = 0x20_0000) -> ThreadCreateContract {
+  let page = isa.pageSize
+  let base = page * 16
+  let stackBytes = page * 8
+  let top = base + stackBytes
+  let sp = isa == .x64 ? top - 8 : top
+  let shadow = ThreadCreateContract.requiredShadowStackBytes(forStack: stackBytes, isa: isa)!
+  return ThreadCreateContract(
+    isa: isa, entry: entry, argument: 99, stackPointer: sp, tcb: page * 4,
+    userStackBase: base, userStackBytes: stackBytes, userGuardBytes: 64 * 1024,
+    userGuardBelow: true, shadowStackBytes: shadow, shadowGuardBelow: true,
+    shadowGuardAbove: true, kernelStackBytes: ThreadCreateContract.requiredKernelStackBytes(for: isa),
+    kernelGuardBelow: true, kernelShadowStackBytes: page)!
+}
+
+private func policy(
+  memory: UInt64 = 1_000_000,
+  processes: UInt32 = 8,
+  cpuPpb: UInt64 = 1_000_000_000,
+  cpuWindow: UInt64 = 1_000,
+  entitlements: UInt64 = .max,
+  kill: Bool = false
+) -> JobPolicy {
+  JobPolicy(
+    memoryLimit: memory, jetsamBand: 3, qosCeiling: 5, cpuLimitPpb: cpuPpb,
+    cpuWindowNS: cpuWindow, ioCeiling: 5, maximumProcesses: processes,
+    maximumThreadsPerProcess: 4, maximumHandlesPerProcess: 8,
+    entitlementCeiling: entitlements, killOnClose: kill)!
+}
+
+private func withJobTable(_ body: (inout JobTable) throws -> Void) throws {
+  var storage = [JobSlot](repeating: JobSlot(), count: 16)
+  try storage.withUnsafeMutableBufferPointer { buffer in
+    var table = JobTable(storage: buffer)
+    try body(&table)
+  }
+}
+
+@Test func firstEntryValidationUsesExactArchitecturalBytes() {
+  for isa in [TaskISA.aarch64, .x64, .rv64] {
+    var bytes = entryImage(isa)
+    #expect(bytes.withUnsafeBytes {
+      FirstEntryValidation.validate(isa: isa, executableRX: $0, entryOffset: 16)
+    })
+    bytes[19] ^= 1
+    #expect(bytes.withUnsafeBytes {
+      !FirstEntryValidation.validate(isa: isa, executableRX: $0, entryOffset: 16)
+    })
+    bytes = entryImage(isa)
+    #expect(bytes.withUnsafeBytes {
+      !FirstEntryValidation.validate(isa: isa, executableRX: $0, entryOffset: 8)
+    })
+    bytes[14] ^= 1
+    #expect(bytes.withUnsafeBytes {
+      !FirstEntryValidation.validate(isa: isa, executableRX: $0, entryOffset: 16)
+    })
+  }
+}
+
+@Test func firstEntryFramesCarryOnlyTheBootstrapAuthority() {
+  let aarch64 = AArch64FirstEntryFrame(
+    entry: 0x1000, channel: 55, stack: 0x2000, tcb: 0x3000,
+    processKeysInstalled: true, guardedControlStack: true)!
+  #expect(aarch64.generalRegisters[0] == 55)
+  for i in 1..<31 { #expect(aarch64.generalRegisters[i] == 0) }
+  #expect(AArch64FirstEntryFrame(
+    entry: 0x1000, channel: 0, stack: 0x2000, tcb: 0x3000,
+    processKeysInstalled: true, guardedControlStack: true) == nil)
+  #expect(AArch64FirstEntryFrame(
+    entry: 0x1000, channel: 55, stack: 0x2000, tcb: 0x3000,
+    processKeysInstalled: false, guardedControlStack: true) == nil)
+
+  let x64 = X64FirstEntryFrame(
+    entry: 0x1000, channel: 55, stack: 0x2008, tcb: 0x3000,
+    ibtActive: true, shadowStackActive: true)!
+  #expect(x64.rdi == 55 && x64.rsp == 0x2008 && x64.fsBase == 0x3000)
+  #expect(x64.zeroedGeneralRegisters && x64.zeroedFloatingPointAndVectorState)
+  #expect(X64FirstEntryFrame(
+    entry: 0x1000, channel: 55, stack: 0x2000, tcb: 0x3000,
+    ibtActive: true, shadowStackActive: true) == nil)
+
+  let rv = Rv64FirstEntryFrame(
+    entry: 0x1000, channel: 55, stack: 0x2000, tcb: 0x3000,
+    zicfilpActive: true, zicfissActive: true)!
+  #expect(rv.t2 == UInt64(bitPattern: Int64(Int32(bitPattern: 0xe764_3000))))
+  #expect(rv.zeroedGeneralRegisters && rv.zeroedFloatingPointAndVectorState)
+  #expect(Rv64FirstEntryFrame(
+    entry: 0x1000, channel: 55, stack: 0x2000, tcb: 0x3000,
+    zicfilpActive: false, zicfissActive: true) == nil)
+}
+
+@Test func launchValidationRunsBeforeMainThreadBecomesRunnable() {
+  for isa in [TaskISA.aarch64, .x64, .rv64] {
+    let contract = launchContract(isa)
+    let image = entryImage(isa)
+    let thread = threadContract(isa)
+    let valid = image.withUnsafeBytes {
+      ProcessLaunchValidation.validateMainThread(
+        contract: contract, executableRX: $0, entryOffset: 16,
+        entryAddress: 0x20_0000, mainThread: thread)
+    }
+    #expect(valid)
+    var started = thread
+    let didStart = started.start()
+    #expect(didStart)
+    let refused = image.withUnsafeBytes {
+      ProcessLaunchValidation.validateMainThread(
+        contract: contract, executableRX: $0, entryOffset: 16,
+        entryAddress: 0x20_0000, mainThread: started)
+    }
+    #expect(!refused)
+  }
+
+  let contract = launchContract(.x64)
+  let image = entryImage(.x64)
+  let thread = threadContract(.x64)
+  let frame = image.withUnsafeBytes {
+    ProcessLaunchValidation.x64Frame(
+      contract: contract, executableRX: $0, entryOffset: 16, entryAddress: 0x20_0000,
+      mainThread: thread, ibtActive: true, shadowStackActive: true)
+  }
+  #expect(frame?.rdi == contract.bootstrapChannel)
+  #expect(frame?.rsp == thread.stackPointer)
+  #expect(frame?.fsBase == thread.tcb)
+}
+
+@Test func threadCreateEnforcesStacksGuardsAlignmentAndSuspendedStart() {
+  for isa in [TaskISA.aarch64, .x64, .rv64] {
+    var thread = threadContract(isa)
+    #expect(thread.phase == .suspended)
+    #expect(thread.shadowStackBytes >= 16 * 1024)
+    #expect(thread.shadowStackBytes * 8 >= thread.userStackBytes)
+    #expect(thread.kernelStackBytes == (isa == .aarch64 ? 32 * 1024 : 24 * 1024))
+    #expect(thread.kernelShadowStackBytes != 0)
+    let firstStart = thread.start()
+    let secondStart = thread.start()
+    #expect(firstStart)
+    #expect(!secondStart)
+  }
+
+  let isa = TaskISA.x64
+  let good = threadContract(isa)
+  #expect(ThreadCreateContract(
+    isa: isa, entry: good.entry, argument: 0, stackPointer: good.stackPointer, tcb: good.tcb,
+    userStackBase: good.userStackBase, userStackBytes: good.userStackBytes,
+    userGuardBytes: 32 * 1024, userGuardBelow: true, shadowStackBytes: good.shadowStackBytes,
+    shadowGuardBelow: true, shadowGuardAbove: true, kernelStackBytes: good.kernelStackBytes,
+    kernelGuardBelow: true, kernelShadowStackBytes: 4096) == nil)
+  #expect(ThreadCreateContract(
+    isa: isa, entry: good.entry, argument: 0, stackPointer: good.stackPointer, tcb: good.tcb,
+    userStackBase: good.userStackBase, userStackBytes: good.userStackBytes,
+    userGuardBytes: good.userGuardBytes, userGuardBelow: false, shadowStackBytes: good.shadowStackBytes,
+    shadowGuardBelow: true, shadowGuardAbove: true, kernelStackBytes: good.kernelStackBytes,
+    kernelGuardBelow: true, kernelShadowStackBytes: 4096) == nil)
+  #expect(ThreadCreateContract(
+    isa: isa, entry: good.entry, argument: 0, stackPointer: good.stackPointer, tcb: good.tcb,
+    userStackBase: good.userStackBase, userStackBytes: good.userStackBytes,
+    userGuardBytes: good.userGuardBytes, userGuardBelow: true, shadowStackBytes: good.shadowStackBytes,
+    shadowGuardBelow: true, shadowGuardAbove: true, kernelStackBytes: good.kernelStackBytes,
+    kernelGuardBelow: true, kernelShadowStackBytes: 0) == nil)
+}
+
+@Test func jobTreeEnforcesInheritedCeilingsAndAccounting() throws {
+  try withJobTable { table in
+    let rootCreated = table.createRoot(id: 1, policy: policy(memory: 1_000, processes: 3, entitlements: 0xff))
+    let childCreated = table.createJob(parent: 1, id: 2, policy: policy(memory: 500, processes: 2, entitlements: 0x0f))
+    let tooMuchMemory = table.createJob(parent: 1, id: 3, policy: policy(memory: 1_001, processes: 2, entitlements: 0x0f))
+    let excessEntitlement = table.createJob(parent: 2, id: 4, policy: policy(memory: 500, processes: 2, entitlements: 0x10))
+    let narrowerGrandchild = table.createJob(parent: 2, id: 5, policy: policy(memory: 250, processes: 1, entitlements: 0x08))
+    #expect(rootCreated)
+    #expect(childCreated)
+    #expect(!tooMuchMemory)
+    #expect(!excessEntitlement)
+    #expect(narrowerGrandchild)
+    let descendant = table.isDescendant(2, of: 1)
+    let reverseDescendant = table.isDescendant(1, of: 2)
+    #expect(descendant)
+    #expect(!reverseDescendant)
+    let firstProcess = table.addProcess(to: 2, initialFootprint: 300)
+    let overMemory = table.addProcess(to: 2, initialFootprint: 201)
+    let grown = table.growFootprint(of: 2, by: 100)
+    let overgrown = table.growFootprint(of: 2, by: 101)
+    #expect(firstProcess)
+    #expect(!overMemory)
+    #expect(grown)
+    #expect(!overgrown)
+    let allowedEntitlements = table.allowsEntitlements(in: 2, entitlements: 0x0f)
+    let excessEntitlements = table.allowsEntitlements(in: 2, entitlements: 0x10)
+    let canCreateThread = table.canCreateThread(in: 2, existingThreadsInProcess: 3)
+    let tooManyThreads = table.canCreateThread(in: 2, existingThreadsInProcess: 4)
+    let canInstallHandle = table.canInstallHandle(in: 2, existingHandlesInProcess: 7)
+    let tooManyHandles = table.canInstallHandle(in: 2, existingHandlesInProcess: 8)
+    #expect(allowedEntitlements)
+    #expect(!excessEntitlements)
+    #expect(canCreateThread)
+    #expect(!tooManyThreads)
+    #expect(canInstallHandle)
+    #expect(!tooManyHandles)
+    let removed = table.removeProcess(from: 2, finalFootprint: 400)
+    let removeAgain = table.removeProcess(from: 2, finalFootprint: 1)
+    #expect(removed)
+    #expect(!removeAgain)
+  }
+}
+
+@Test func jobCpuLimitAppliesAcrossTheAncestorChain() throws {
+  try withJobTable { table in
+    let rootCreated = table.createRoot(id: 1, policy: policy(cpuPpb: 500_000_000, cpuWindow: 1_000))
+    let childCreated = table.createJob(parent: 1, id: 2, policy: policy(cpuPpb: 250_000_000, cpuWindow: 1_000))
+    let firstCharge = table.consumeCPU(in: 2, runtime: 250, now: 10)
+    let overcharge = table.consumeCPU(in: 2, runtime: 1, now: 11)
+    #expect(rootCreated)
+    #expect(childCreated)
+    #expect(firstCharge)
+    #expect(!overcharge)
+    let childUsedBeforeRollover = table.cpuUsedInCurrentWindow(of: 2, now: 11)
+    let nextWindowCharge = table.consumeCPU(in: 2, runtime: 250, now: 1_010)
+    let childUsedAfterRollover = table.cpuUsedInCurrentWindow(of: 2, now: 1_010)
+    let rootUsedAfterRollover = table.cpuUsedInCurrentWindow(of: 1, now: 1_010)
+    #expect(childUsedBeforeRollover == 250)
+    #expect(nextWindowCharge)
+    #expect(childUsedAfterRollover == 250)
+    #expect(rootUsedAfterRollover == 250)
+  }
+}
+
+@Test func jobFreezeStopsThreadsAtUserReturnUntilEveryAncestorThaws() throws {
+  try withJobTable { table in
+    let rootCreated = table.createRoot(id: 1, policy: policy())
+    let childCreated = table.createJob(parent: 1, id: 2, policy: policy())
+    #expect(rootCreated)
+    #expect(childCreated)
+    var freezeSlots = [JobFreezeSlot](repeating: JobFreezeSlot(), count: 4)
+    freezeSlots.withUnsafeMutableBufferPointer { buffer in
+      var controller = JobFreezeController(storage: buffer)
+      let added = controller.addThread(10, to: 2, in: table)
+      let entered = controller.enterKernel(10, in: table)
+      let frozeChild = controller.freeze(2, in: &table)
+      let stopped = controller.returnToUser(10, in: table)
+      let stoppedLocation = controller.location(of: 10)
+      let repeatedReturn = controller.returnToUser(10, in: table)
+      let frozenRank = table.reclamationRank(of: 2)
+      #expect(added)
+      #expect(entered)
+      #expect(frozeChild)
+      #expect(stopped == .stoppedByFreeze)
+      #expect(stoppedLocation == .stoppedAtUserReturn)
+      #expect(repeatedReturn == .invalid)
+      #expect(frozenRank == 0)
+
+      let frozeRoot = controller.freeze(1, in: &table)
+      let childThawReleased = controller.thaw(2, in: &table)
+      let stillStopped = controller.location(of: 10)
+      let rootThawReleased = controller.thaw(1, in: &table)
+      let releasedLocation = controller.location(of: 10)
+      let thawedRank = table.reclamationRank(of: 2)
+      #expect(frozeRoot)
+      #expect(childThawReleased == 0)
+      #expect(stillStopped == .stoppedAtUserReturn)
+      #expect(rootThawReleased == 1)
+      #expect(releasedLocation == .outsideKernel)
+      #expect(thawedRank == 1)
+    }
+  }
+}
+
+@Test func killOnCloseIsReportedOnlyWhenTheLastJobHandleCloses() throws {
+  try withJobTable { table in
+    let created = table.createRoot(id: 1, policy: policy(kill: true))
+    let duplicated = table.duplicateHandle(to: 1)
+    let firstClose = table.closeHandle(to: 1)
+    let lastClose = table.closeHandle(to: 1)
+    let closedAgain = table.closeHandle(to: 1)
+    #expect(created)
+    #expect(duplicated)
+    #expect(firstClose == .open)
+    #expect(lastClose == .killProcesses)
+    #expect(closedAgain == nil)
+  }
+  try withJobTable { table in
+    let created = table.createRoot(id: 1, policy: policy(kill: false))
+    let close = table.closeHandle(to: 1)
+    #expect(created)
+    #expect(close == .closedWithoutKill)
+  }
+}
+
+@Test func exceptionRoutingFollowsThreadProcessJobCrashHandlerOrder() {
+  var registers = [UInt64](repeating: 0, count: 31)
+  let backtrace: [UInt64] = [0x100, 0x200]
+  let ancestors: [UInt64] = [30, 40]
+  registers[0] = 0xaaaa
+  let outcome = registers.withUnsafeBufferPointer { regs in
+    backtrace.withUnsafeBufferPointer { trace in
+      ancestors.withUnsafeBufferPointer { jobs in
+        guard let message = ExceptionMessage(
+          kind: .forwardEdgeIntegrity, faultingAddress: 0xdead,
+          registers: regs, backtrace: trace)
+        else { return ExceptionResolution.processTerminated(recordCrashReport: false) }
+        #expect(message.runtimeCode == TIRRuntimeFault.forwardEdgeIntegrity)
+        var delivered: [UInt64] = []
+        let resolution = ExceptionRouter.route(
+          message, threadChannel: 10, processChannel: 20,
+          ancestorJobChannels: jobs, systemCrashHandler: 50
+        ) { channel, _ in
+          delivered.append(channel)
+          return channel == 30 ? .terminateThread : .unavailable
+        }
+        #expect(delivered == [10, 20, 30])
+        return resolution
+      }
+    }
+  }
+  #expect(outcome == .threadTerminated(channel: 30))
+
+  let unhandled = registers.withUnsafeBufferPointer { regs in
+    backtrace.withUnsafeBufferPointer { trace in
+      guard let message = ExceptionMessage(
+        kind: .tirTrap(code: 77), faultingAddress: 0, registers: regs, backtrace: trace)
+      else { return false }
+      let empty: [UInt64] = []
+      return empty.withUnsafeBufferPointer { jobs in
+        ExceptionRouter.route(
+          message, threadChannel: nil, processChannel: 0,
+          ancestorJobChannels: jobs, systemCrashHandler: nil
+        ) { _, _ in .unavailable } == .processTerminated(recordCrashReport: true)
+      }
+    }
+  }
+  #expect(unhandled)
+  #expect(SynchronousFaultKind.pointerAuthentication.runtimeCode == nil)
+  #expect(SynchronousFaultKind.controlFlow.runtimeCode == nil)
+  #expect(SynchronousFaultKind.tagCheck.runtimeCode == TIRRuntimeFault.tagCheck)
+}
+
+@Test func terminationIsOnceOnlyAndRequiresManageForKill() {
+  let resources = ProcessResourceSummary(
+    handlesToClose: 3, memoryBytesToRelease: 4096, observersToNotify: 2, job: 9)!
+  var process = ProcessTerminationContract(process: 7, initialThreads: 2)!
+  let firstExit = process.threadExited(resources: resources)
+  #expect(firstExit == .stillLive)
+  guard case .terminated(let effects) = process.threadExited(resources: resources) else {
+    Issue.record("last thread did not terminate process")
+    return
+  }
+  #expect(effects.reason == .lastThreadExited)
+  #expect(effects.handlesClosed == 3)
+  #expect(effects.memoryBytesReleased == 4096)
+  #expect(effects.observersTerminated == 2)
+  #expect(effects.jobAccountingUpdatedFor == 9)
+  let repeatedExit = process.exit(resources: resources)
+  let repeatedThreadExit = process.threadExited(resources: resources)
+  #expect(repeatedExit == nil)
+  #expect(repeatedThreadExit == .invalid)
+
+  var killed = ProcessTerminationContract(process: 8, initialThreads: 1)!
+  let unauthorizedKill = killed.kill(authorizedWithManage: false, resources: resources)
+  let authorizedKill = killed.kill(authorizedWithManage: true, resources: resources)
+  let repeatedJetsam = killed.jetsam(resources: resources)
+  #expect(unauthorizedKill == nil)
+  #expect(authorizedKill?.reason == .killedWithManage)
+  #expect(repeatedJetsam == nil)
+}
+
+@Test func lazyExtendedVectorStateIsPerThreadWhileBaseStateIsEager() {
+  var thread = ThreadRuntimeState(isa: .aarch64, tcb: 0x4000)!
+  #expect(thread.threadPointerValue() == 0x4000)
+  #expect(thread.saveMaskForSwitch().baseFloatingPointAndVector)
+  #expect(!thread.saveMaskForSwitch().sve)
+  let firstSVE = thread.firstUse(.sve)
+  let secondSVE = thread.firstUse(.sve)
+  let sveMask = thread.saveMaskForSwitch().sve
+  let unsupportedAMX = thread.firstUse(.amx)
+  #expect(firstSVE == .trapOnceAndEnable)
+  #expect(secondSVE == .alreadyEnabled)
+  #expect(sveMask)
+  #expect(unsupportedAMX == .unsupported)
+
+  var x64 = ThreadRuntimeState(isa: .x64, tcb: 0x4000)!
+  let firstAMX = x64.firstUse(.amx)
+  let unsupportedSVE = x64.firstUse(.sve)
+  #expect(firstAMX == .trapOnceAndEnable)
+  #expect(unsupportedSVE == .unsupported)
+  #expect(x64.saveMaskForSwitch().baseFloatingPointAndVector)
+}
