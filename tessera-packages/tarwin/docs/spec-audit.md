@@ -5711,9 +5711,15 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   (`tarwin-net/Sources/TarwinNet/ApplicationPolicy.swift:10`), `probe`
   (`tarwin-probe/Sources/TarwinProbe/ObjectAuthority.swift:44`) and
   `debug` (`tarwin-trace/Sources/TarwinTrace/ObjectAuthority.swift:22`);
-  no source constructs a `ResourceDirectory` outside tests, so no
-  resource is "created by the kernel at boot and given to `tessera.init`",
-  and no call checks `Launch`, `DeviceRoot`, `Namespace`, `Power`,
+  `KernelResourceSpace`
+  (`tarwin-syscall/providers/Sources/TarwinCallKernel/ResourceSpace.swift:23`)
+  now creates fixed-storage Resource objects, registers them before sealing
+  and unregisters one on final destruction through a bound
+  `KernelObjectSpace`. **Remaining gap:** no linked boot composition
+  constructs and binds that space, records the protected rights of section
+  25.2, or gives the handles to `tessera.init`, so no resource is yet
+  "created by the kernel at boot and given to `tessera.init`" in the kernel
+  image, and no call checks `Launch`, `DeviceRoot`, `Namespace`, `Power`,
   `Clock`, `Security` or `Hypervisor` through it.
   §9.5: see §25 (the entitlement functions are not called outside tests).
   §9.6: `SignalObserverSet` (`SignalObservers.swift:85`), one-shot and

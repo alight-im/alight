@@ -20,7 +20,6 @@ public enum ResourceRegistration {
   case wrongRights
   case duplicate
   case sealed
-  case tableFull
 }
 
 public struct ResourceSlot {
@@ -31,9 +30,12 @@ public struct ResourceSlot {
 }
 
 /// Boot-time singleton registry for Resource objects. KIDs are never reused,
-/// so an entry cannot authorize a later object. The registry is caller-storage
-/// only; object references and destruction remain with the normal object
-/// lifetime path, which must call remove when the final reference is dropped.
+/// so an entry cannot authorize a later object. Each kind has exactly its
+/// numbered slot, making authority checks constant-time and letting the
+/// destruction of one resource write no slot another resource uses. The
+/// registry is caller-storage only; object references and destruction remain
+/// with the normal object lifetime path, which must call remove when the
+/// final reference is dropped.
 public struct ResourceDirectory: ~Copyable {
   private let slots: PinnedSlab<ResourceSlot>
   private var sealed = false
@@ -68,40 +70,43 @@ public struct ResourceDirectory: ~Copyable {
     guard !sealed else { return .sealed }
     guard header.kind == TarwinKind.resource else { return .wrongType }
     guard header.maximumRights == Self.maximumRights else { return .wrongRights }
-    var free = -1
-    for i in slots.indices {
-      if slots[i].kind == kind { return .duplicate }
-      if free < 0 && slots[i].kind == nil { free = i }
-    }
-    guard free >= 0 else { return .tableFull }
-    slots[free].kind = kind
-    slots[free].koid = header.koid
+    let slot = Int(kind.rawValue)
+    if slots[slot].kind != nil { return .duplicate }
+    // One object must not answer as two resource kinds. The scan is the
+    // fixed boot table, never a cost that grows with objects or processes.
+    for i in slots.indices where slots[i].koid == header.koid { return .duplicate }
+    slots[slot].kind = kind
+    slots[slot].koid = header.koid
     return .created
   }
 
   @_semantics("tarwin.context.any")
   public mutating func seal() { sealed = true }
 
-  @_semantics("tarwin.context.any")
-  public func kind(of header: borrowing ObjectHeader) -> TarwinResourceKind? {
-    guard header.kind == TarwinKind.resource else { return nil }
-    for i in slots.indices where slots[i].koid == header.koid { return slots[i].kind }
-    return nil
-  }
-
   /// Authority check used by privileged syscall providers after type/rights
   /// resolution. The object identity is the authority; user integers are not.
   @_semantics("tarwin.context.any")
   public func authorizes(_ header: borrowing ObjectHeader, kind required: TarwinResourceKind) -> Bool {
-    kind(of: header) == required
+    guard header.kind == TarwinKind.resource else { return false }
+    let slot = Int(required.rawValue)
+    return slots[slot].kind == required && slots[slot].koid == header.koid
+  }
+
+  /// Diagnostic and destruction-path visibility: whether this exact,
+  /// never-reused object identity is still registered. This is not authority;
+  /// privileged operations must resolve the Resource handle and call
+  /// `authorizes` with its object.
+  @_semantics("tarwin.context.any")
+  public func registers(koid: UInt64, kind required: TarwinResourceKind) -> Bool {
+    let slot = Int(required.rawValue)
+    return slots[slot].kind == required && slots[slot].koid == koid
   }
 
   @_semantics("tarwin.context.any")
-  public mutating func remove(_ header: borrowing ObjectHeader) -> Bool {
-    for i in slots.indices where slots[i].koid == header.koid {
-      slots[i] = ResourceSlot()
-      return true
-    }
-    return false
+  public mutating func remove(_ header: borrowing ObjectHeader, kind: TarwinResourceKind) -> Bool {
+    let slot = Int(kind.rawValue)
+    guard slots[slot].koid == header.koid, slots[slot].kind == kind else { return false }
+    slots[slot] = ResourceSlot()
+    return true
   }
 }

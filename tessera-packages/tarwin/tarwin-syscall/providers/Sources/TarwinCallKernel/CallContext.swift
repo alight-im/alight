@@ -148,6 +148,9 @@ func destroyObject<M: CallMachine>(
     unsafe tasks.pointee.exceptions?.pointee.handlerClosed(koid: object.pointee.koid, machine: machine)
     if unsafe tasks.pointee.retire(object, machine: machine) { return }
   }
+  if let resources = unsafe space.pointee.resourceSpace,
+    unsafe resources.pointee.retire(object)
+  { return }
   unsafe machine.destroy(object)
 }
 

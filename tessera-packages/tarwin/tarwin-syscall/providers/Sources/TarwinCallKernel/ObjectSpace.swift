@@ -66,8 +66,10 @@ public struct KernelObjectSpace: ~Copyable, @unchecked Sendable {
   /// `Object.wait` sleepers, keyed by koid.
   public let objectWaits: UnsafePointer<AddressQueue>
   let koids: UnsafePointer<KoidSource>
-  // The address of the kernel's task space once `bind` has stored it, else 0.
+  // The addresses of the kernel's task and resource spaces once `bind` has
+  // stored them, else 0.
   private let taskSpace = Atomic<UInt>(0)
+  private let resources = Atomic<UInt>(0)
 
   private let slots: PinnedSlab<EventSlot>
   private let headers: PinnedSlab<ObjectHeader>
@@ -144,6 +146,22 @@ public struct KernelObjectSpace: ~Copyable, @unchecked Sendable {
     // pinned for the life of the space.
     @_semantics("tarwin.context.any")
     get { unsafe UnsafeMutablePointer(bitPattern: taskSpace.load(ordering: .acquiring)) }
+  }
+
+  /// Name the kernel's Resource creation space, once, before the first call
+  /// runs: a Resource object whose last reference goes is then unregistered
+  /// instead of falling through to machine-specific destruction (Tarwin §9.4).
+  // Invariant: The caller's promise: `resources` is pinned and outlives the
+  // space. Its address is stored, not followed.
+  @_semantics("tarwin.context.any")
+  public func bind(resources: UnsafePointer<KernelResourceSpace>) {
+    self.resources.store(UInt(bitPattern: resources), ordering: .releasing)
+  }
+
+  var resourceSpace: UnsafePointer<KernelResourceSpace>? {
+    // Invariant: As `tasks`.
+    @_semantics("tarwin.context.any")
+    get { unsafe UnsafePointer(bitPattern: resources.load(ordering: .acquiring)) }
   }
 
   /// Events and pairs that exist: created and not yet handed back to the pool.
