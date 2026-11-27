@@ -4,6 +4,24 @@
 /// architecturally visible argument; startup authority travels in the channel
 /// message, never in spare registers or memory of unknown provenance.
 public enum ProcessLaunchValidation {
+  /// Startup authority is conferred only by the Startup message on the exact
+  /// child-local channel named in the first-entry frame. A missing channel is
+  /// never valid because that channel is the sole initial handle. A missing
+  /// message confers zero other handles; the contract must record the number
+  /// actually conferred, not the number the launcher asked for. Channel
+  /// messages cannot carry more than 64 handles.
+  public static func validateStartupAuthority(
+    contract: ProcessLaunchContract,
+    channelInHandleTable: UInt64,
+    startupMessagePresent: Bool,
+    handlesInMessage: UInt32
+  ) -> Bool {
+    guard channelInHandleTable != 0, channelInHandleTable == contract.bootstrapChannel,
+      handlesInMessage <= 64
+    else { return false }
+    return (startupMessagePresent ? handlesInMessage : 0) == contract.startupHandles
+  }
+
   public static func validateMainThread(
     contract: ProcessLaunchContract,
     executableRX: UnsafeRawBufferPointer,
