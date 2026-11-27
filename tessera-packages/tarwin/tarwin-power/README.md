@@ -246,7 +246,9 @@ In `power-ports`, `swift test --filter TarwinPowerPortsTests` covers what
 each port admits, how it reads the architecture's answers and, with a waker
 and an idle loop on two threads, that no wake is lost; `sh
 check-embedded.sh` compiles each port for its target as non-allocating
-Embedded Swift and assembles the x64 idle routines; `sh
+Embedded Swift. HLT and port reads themselves are the architecture package's
+`x64HaltWait` and `x64PortWait` (PW-124), so the exception entry recognizes
+the waits the governor uses; `sh
 tests/HaltIdleProbe/run.sh` boots a small kernel on QEMU that enters HLT and
 port reads through `X64HaltIdlePort` and the idle entry path, emulated and
 under hardware virtualization. QEMU has no processor-control port that stops

@@ -23,15 +23,11 @@ let package = Package(
     .package(path: "../../tarwin-arch-rv64"),
   ],
   targets: [
-    // HLT and the processor-control port read, which Swift cannot state:
-    // empty in a hosted build.
-    .target(name: "TarwinPowerPortsX64Asm", dependencies: []),
     // The SBI calls of the rv64 frequency port: empty in a hosted build.
     .target(name: "TarwinPowerPortsRv64Asm", dependencies: []),
     .target(
       name: "TarwinPowerPorts",
       dependencies: [
-        "TarwinPowerPortsX64Asm",
         "TarwinPowerPortsRv64Asm",
         .product(name: "TarwinPower", package: "tarwin-power"),
         .product(name: "TarwinArchAarch64", package: "tarwin-arch-aarch64"),
