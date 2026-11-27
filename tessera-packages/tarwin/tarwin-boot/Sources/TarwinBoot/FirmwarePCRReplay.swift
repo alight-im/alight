@@ -1,0 +1,166 @@
+@available(macOS 26, *)
+private let sha256RoundConstants: InlineArray<64, UInt32> = [
+  0x428a_2f98, 0x7137_4491, 0xb5c0_fbcf, 0xe9b5_dba5,
+  0x3956_c25b, 0x59f1_11f1, 0x923f_82a4, 0xab1c_5ed5,
+  0xd807_aa98, 0x1283_5b01, 0x2431_85be, 0x550c_7dc3,
+  0x72be_5d74, 0x80de_b1fe, 0x9bdc_06a7, 0xc19b_f174,
+  0xe49b_69c1, 0xefbe_4786, 0x0fc1_9dc6, 0x240c_a1cc,
+  0x2de9_2c6f, 0x4a74_84aa, 0x5cb0_a9dc, 0x76f9_88da,
+  0x983e_5152, 0xa831_c66d, 0xb003_27c8, 0xbf59_7fc7,
+  0xc6e0_0bf3, 0xd5a7_9147, 0x06ca_6351, 0x1429_2967,
+  0x27b7_0a85, 0x2e1b_2138, 0x4d2c_6dfc, 0x5338_0d13,
+  0x650a_7354, 0x766a_0abb, 0x81c2_c92e, 0x9272_2c85,
+  0xa2bf_e8a1, 0xa81a_664b, 0xc24b_8b70, 0xc76c_51a3,
+  0xd192_e819, 0xd699_0624, 0xf40e_3585, 0x106a_a070,
+  0x19a4_c116, 0x1e37_6c08, 0x2748_774c, 0x34b0_bcb5,
+  0x391c_0cb3, 0x4ed8_aa4a, 0x5b9c_ca4f, 0x682e_6ff3,
+  0x748f_82ee, 0x78a5_636f, 0x84c8_7814, 0x8cc7_0208,
+  0x90be_fffa, 0xa450_6ceb, 0xbef9_a3f7, 0xc671_78f2,
+]
+
+@available(macOS 26, *)
+private func rotate(_ word: UInt32, _ count: Int) -> UInt32 {
+  (word >> count) | (word << (32 - count))
+}
+
+@available(macOS 26, *)
+func firmwareSHA256(_ bytes: UnsafeRawBufferPointer) -> InlineArray<32, UInt8> {
+  var state: InlineArray<8, UInt32> = [
+    0x6a09_e667, 0xbb67_ae85, 0x3c6e_f372, 0xa54f_f53a,
+    0x510e_527f, 0x9b05_688c, 0x1f83_d9ab, 0x5be0_cd19,
+  ]
+  let end = (bytes.count + 72) & ~63
+  let bits = UInt64(bytes.count) << 3
+  var schedule = InlineArray<16, UInt32>(repeating: 0)
+  for base in stride(from: 0, to: end, by: 64) {
+    for index in 0..<64 {
+      let at = base + index
+      let byte: UInt8
+      if at < bytes.count {
+        byte = bytes[at]
+      } else if at == bytes.count {
+        byte = 0x80
+      } else if at >= end - 8 {
+        byte = UInt8(truncatingIfNeeded: bits >> (8 * (end - 1 - at)))
+      } else {
+        byte = 0
+      }
+      schedule[index >> 2] = (schedule[index >> 2] << 8) | UInt32(byte)
+    }
+    var a = state[0]
+    var b = state[1]
+    var c = state[2]
+    var d = state[3]
+    var e = state[4]
+    var f = state[5]
+    var g = state[6]
+    var h = state[7]
+    for round in 0..<64 {
+      let slot = round & 15
+      if round >= 16 {
+        let x = schedule[(slot + 1) & 15]
+        let y = schedule[(slot + 14) & 15]
+        schedule[slot] =
+          schedule[slot] &+ (rotate(x, 7) ^ rotate(x, 18) ^ (x >> 3))
+          &+ schedule[(slot + 9) & 15]
+          &+ (rotate(y, 17) ^ rotate(y, 19) ^ (y >> 10))
+      }
+      let first =
+        h &+ (rotate(e, 6) ^ rotate(e, 11) ^ rotate(e, 25))
+        &+ ((e & f) ^ (~e & g)) &+ sha256RoundConstants[round] &+ schedule[slot]
+      let second =
+        (rotate(a, 2) ^ rotate(a, 13) ^ rotate(a, 22))
+        &+ ((a & b) ^ (a & c) ^ (b & c))
+      h = g
+      g = f
+      f = e
+      e = d &+ first
+      d = c
+      c = b
+      b = a
+      a = first &+ second
+    }
+    state[0] &+= a
+    state[1] &+= b
+    state[2] &+= c
+    state[3] &+= d
+    state[4] &+= e
+    state[5] &+= f
+    state[6] &+= g
+    state[7] &+= h
+  }
+  var digest = InlineArray<32, UInt8>(repeating: 0)
+  for i in 0..<32 {
+    digest[i] = UInt8(truncatingIfNeeded: state[i >> 2] >> (24 - 8 * (i & 3)))
+  }
+  return digest
+}
+
+@available(macOS 26, *)
+public func extendSHA256PCR(
+  previous: borrowing InlineArray<32, UInt8>, event: borrowing InlineArray<32, UInt8>
+) -> InlineArray<32, UInt8> {
+  var block = InlineArray<64, UInt8>(repeating: 0)
+  for i in 0..<32 {
+    block[i] = previous[i]
+    block[32 + i] = event[i]
+  }
+  return withUnsafeBytes(of: &block) { firmwareSHA256($0) }
+}
+
+/// Replay the complete copied firmware log for the fixed cold PC Client profile.
+/// Static PCRs 8 and 9 start at zero. The exact archive and configuration
+/// measurements must occur once, in order, before the successful exit event.
+@available(macOS 26, *)
+public func replayColdFirmwarePCRs(
+  _ bytes: UnsafeRawBufferPointer, archive: borrowing InlineArray<32, UInt8>,
+  configuration: borrowing InlineArray<32, UInt8>, dedicatedBanks: Bool
+) -> (archive: InlineArray<32, UInt8>, configuration: InlineArray<32, UInt8>)? {
+  guard let format = EventLogFormat(bytes) else { return nil }
+  let reset = InlineArray<32, UInt8>(repeating: 0)
+  var pcr8 = reset
+  var pcr9 = reset
+  var pos = format.firstEvent
+  var nextPCR: UInt32 = 8
+  var exitConfirmed = false
+  while pos < bytes.count {
+    guard let event = format.event(bytes, at: pos), event.pcr != 10 else { return nil }
+    func matches(_ label: StaticString) -> Bool {
+      guard label.utf8CodeUnitCount == event.payload.count else { return false }
+      for i in 0..<event.payload.count
+      where bytes[event.payload.lowerBound + i] != label.utf8Start[i] {
+        return false
+      }
+      return true
+    }
+    let isArchive = matches("Tarwin boot set")
+    let isConfiguration = matches("Tarwin boot configuration")
+    if dedicatedBanks && matches("Exit Boot Services Returned with Success") {
+      guard nextPCR == 10, !exitConfirmed, event.pcr == 5, event.type == 0x8000_0007
+      else { return nil }
+      exitConfirmed = true
+    }
+    if isArchive || isConfiguration {
+      guard event.type == 13, event.pcr == nextPCR, event.pcr == (isArchive ? 8 : 9)
+      else { return nil }
+      for i in 0..<32
+      where bytes[event.sha256 + i] != (isArchive ? archive[i] : configuration[i]) {
+        return nil
+      }
+      nextPCR += 1
+    }
+    if event.type != 3 && (event.pcr == 8 || event.pcr == 9) {
+      guard !dedicatedBanks || isArchive || isConfiguration else { return nil }
+      var digest = InlineArray<32, UInt8>(repeating: 0)
+      for i in 0..<32 { digest[i] = bytes[event.sha256 + i] }
+      if event.pcr == 8 {
+        pcr8 = extendSHA256PCR(previous: pcr8, event: digest)
+      } else {
+        pcr9 = extendSHA256PCR(previous: pcr9, event: digest)
+      }
+    }
+    pos = event.payload.upperBound
+  }
+  guard pos == bytes.count, nextPCR == 10, !dedicatedBanks || exitConfirmed else { return nil }
+  return (pcr8, pcr9)
+}
