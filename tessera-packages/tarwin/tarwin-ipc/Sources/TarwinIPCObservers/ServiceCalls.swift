@@ -205,19 +205,19 @@ public struct ServiceReceiveCalls<C: ServiceReceiveContext>: CallProvider {
   public mutating func invoke(number: UInt64, words: UnsafeBufferPointer<UInt64>) -> CallResult {
     guard number == TarwinCall.serviceReceive else { return serviceCallFailure(.unsupported) }
     guard words.count == 6 else { return serviceInvalid() }
-    if let failure = context.preflightReceive(channel: words[0]) {
+    if let failure = unsafe context.preflightReceive(channel: words[0]) {
       return serviceCallFailure(failure)
     }
-    let byteCapacity = words[2]
-    let handleCapacity = words[4]
+    let byteCapacity = unsafe words[2]
+    let handleCapacity = unsafe words[4]
     guard byteCapacity <= 65_536, handleCapacity <= 64,
-      handleCapacity == 0 || words[3] & 7 == 0,
-      userBufferInRange(
+      unsafe handleCapacity == 0 || words[3] & 7 == 0,
+      unsafe userBufferInRange(
         words[1], byteCapacity, context.userRange.lowerBound, context.userRange.upperBound),
-      userBufferInRange(
+      unsafe userBufferInRange(
         words[3], handleCapacity &* 8, context.userRange.lowerBound, context.userRange.upperBound)
     else { return serviceInvalid() }
-    switch context.receive(
+    switch unsafe context.receive(
       channel: words[0], request: words[1], requestCapacity: byteCapacity,
       requestHandles: words[3], requestHandleCapacity: UInt32(handleCapacity), deadline: words[5])
     {
@@ -276,26 +276,26 @@ public struct ServiceReplyCalls<C: ServiceReplyContext>: CallProvider {
   public mutating func invoke(number: UInt64, words: UnsafeBufferPointer<UInt64>) -> CallResult {
     guard number == TarwinCall.serviceReply else { return serviceCallFailure(.unsupported) }
     guard words.count == 6 else { return serviceInvalid() }
-    if let failure = context.preflightReply(channel: words[0]) {
+    if let failure = unsafe context.preflightReply(channel: words[0]) {
       return serviceCallFailure(failure)
     }
-    let wait = words[5] & ServiceReplyWait.flag != 0
-    let byteCapacity = wait ? words[3] >> 32 : 0
-    let handleCapacity = wait ? (words[5] & ~ServiceReplyWait.flag) >> 32 : 0
-    let responseCount = wait ? words[3] & 0xFFFF_FFFF : words[3]
-    let handleCount = wait ? words[5] & 0xFFFF_FFFF : words[5]
-    guard words[1] != 0, (24...65_536).contains(responseCount), handleCount <= 64,
+    let wait = unsafe words[5] & ServiceReplyWait.flag != 0
+    let byteCapacity = unsafe wait ? words[3] >> 32 : 0
+    let handleCapacity = unsafe wait ? (words[5] & ~ServiceReplyWait.flag) >> 32 : 0
+    let responseCount = unsafe wait ? words[3] & 0xFFFF_FFFF : words[3]
+    let handleCount = unsafe wait ? words[5] & 0xFFFF_FFFF : words[5]
+    guard unsafe words[1] != 0, (24...65_536).contains(responseCount), handleCount <= 64,
       byteCapacity <= 65_536, handleCapacity <= 64,
-      (handleCount == 0 && handleCapacity == 0) || words[4] & 7 == 0,
-      userBufferInRange(
+      unsafe (handleCount == 0 && handleCapacity == 0) || words[4] & 7 == 0,
+      unsafe userBufferInRange(
         words[2], max(responseCount, byteCapacity), context.userRange.lowerBound,
         context.userRange.upperBound),
-      userBufferInRange(
+      unsafe userBufferInRange(
         words[4], max(handleCount, handleCapacity) &* 8, context.userRange.lowerBound,
         context.userRange.upperBound)
     else { return serviceInvalid() }
     guard wait else {
-      switch context.reply(
+      switch unsafe context.reply(
         channel: words[0], transaction: words[1], response: words[2],
         responseCount: responseCount, responseHandles: words[4],
         responseHandleCount: UInt32(handleCount))
@@ -304,7 +304,7 @@ public struct ServiceReplyCalls<C: ServiceReplyContext>: CallProvider {
       case .failed(let error): return serviceCallFailure(error)
       }
     }
-    switch context.replyAndReceive(
+    switch unsafe context.replyAndReceive(
       channel: words[0], transaction: words[1], response: words[2],
       responseCount: responseCount, responseHandles: words[4],
       responseHandleCount: UInt32(handleCount), request: words[2],

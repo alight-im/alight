@@ -24,11 +24,11 @@ public struct WaitAsyncCalls<C: SignalCaller>: CallProvider {
     guard number == TarwinCall.objectWaitAsync else {
       return CallResult(status: syscallStatus(10, 1))
     }
-    guard words.count == 5, let mask = UInt32(exactly: words[1]), mask != 0,
-      let raw = UInt8(exactly: words[2]), let mode = SignalWaitMode(rawValue: raw)
+    guard words.count == 5, let mask = unsafe UInt32(exactly: words[1]), mask != 0,
+      let raw = unsafe UInt8(exactly: words[2]), let mode = SignalWaitMode(rawValue: raw)
     else { return CallResult(status: syscallStatus(1, 1)) }
-    let result = context.withObservers(source: words[0]) { process, table, observers, ports, now in
-      observers.arm(
+    let result = unsafe context.withObservers(source: words[0]) { process, table, observers, ports, now in
+      unsafe observers.arm(
         process: process, source: words[0], mask: mask, mode: mode,
         destination: words[3], key: words[4], table: table, at: now, ports: &ports)
     }

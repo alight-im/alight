@@ -81,26 +81,26 @@ public struct TimerCalls<C: TimerCaller>: CallProvider {
     switch number {
     case TarwinCall.timerCreate:
       // Clock must be Monotonic (0) or Boottime (1).
-      guard let clock = TimerClock(rawValue: words[0]) else { return timerError(1) }
-      return context.withNewTimer(clock: words[0]) { header, timers, table in
-        guard timers.register(header.pointee.koid, clock: clock) else { return timerError(30) }
-        switch table.install(header, rights: TarwinRights.defaultCreated) {
+      guard let clock = unsafe TimerClock(rawValue: words[0]) else { return timerError(1) }
+      return unsafe context.withNewTimer(clock: words[0]) { header, timers, table in
+        guard unsafe timers.register(header.pointee.koid, clock: clock) else { return timerError(30) }
+        switch unsafe table.install(header, rights: TarwinRights.defaultCreated) {
         case .installed(let name): return CallResult(first: name)
         default:
-          timers.free(header.pointee.koid)
+          unsafe timers.free(header.pointee.koid)
           return timerError(33)
         }
       }
     case TarwinCall.timerCancel:
-      let outcome = context.withTimers(source: words[0]) { process, table, timers, ports, now in
+      let outcome = unsafe context.withTimers(source: words[0]) { process, table, timers, ports, now in
         var object: UInt64 = 0
-        switch table.reader.pinWithinEpoch(words[0], kind: TarwinKind.timer, need: 8) {
+        switch unsafe table.reader.pinWithinEpoch(words[0], kind: TarwinKind.timer, need: 8) {
         case .invalidHandle: return CancelOutcome.invalidHandle
         case .wrongType: return .wrongType
         case .accessDenied: return .denied
         case .found(let ref):
-          object = ref.header.pointee.koid
-          ref.drop { _ in preconditionFailure("lost locked timer reference") }
+          object = unsafe ref.header.pointee.koid
+          unsafe ref.drop { _ in preconditionFailure("lost locked timer reference") }
         }
         guard let cancelled = timers.cancel(object, at: now, ports: &ports) else {
           return CancelOutcome.invalidHandle
@@ -116,17 +116,17 @@ public struct TimerCalls<C: TimerCaller>: CallProvider {
       }
     default:
       let periodic = number == TarwinCall.timerSetPeriodic
-      let first = words[1]
-      let slackOrPeriod = words[2]
-      let slack = words[periodic ? 3 : 2]
-      let options = words[periodic ? 4 : 3]
-      let destination = words[periodic ? 5 : 4]
-      let key = words[periodic ? 6 : 5]
+      let first = unsafe words[1]
+      let slackOrPeriod = unsafe words[2]
+      let slack = unsafe words[periodic ? 3 : 2]
+      let options = unsafe words[periodic ? 4 : 3]
+      let destination = unsafe words[periodic ? 5 : 4]
+      let key = unsafe words[periodic ? 6 : 5]
       // Only the Wake flag exists; period zero would fire unboundedly often.
       guard options & ~1 == 0, !periodic || slackOrPeriod != 0 else { return timerError(1) }
       let wakeEntitled = context.wakeEntitled
       let schedulingClass = context.callerSchedulingClass
-      let arm = context.withTimers(source: words[0]) { process, table, timers, ports, now in
+      let arm = unsafe context.withTimers(source: words[0]) { process, table, timers, ports, now in
         // Section 17.2 rule 1: the thread's class caps the slack a timer of
         // its may carry ("up to 1 ms for UserInteractive" and so on). A
         // stated slack is permission, so the cap never widens it, and a
@@ -140,7 +140,7 @@ public struct TimerCalls<C: TimerCaller>: CallProvider {
           let cap = timerTolerance(forSchedulingClass: schedulingClass).limit(interval: interval)
           effective = min(slack, cap)
         }
-        return timers.arm(
+        return unsafe timers.arm(
           process: process, source: words[0], first: first,
           period: periodic ? slackOrPeriod : 0, slack: effective,
           wake: options & 1 != 0, wakeEntitled: wakeEntitled,

@@ -35,7 +35,7 @@ extension PortWaitScheduler {
   public mutating func enrollWaiter(
     named name: UInt64, on port: UnsafePointer<ObjectHeader>, deadline: UInt64, now: UInt64
   ) -> Ticket? {
-    enrollWaiter(on: port, deadline: deadline, now: now)
+    unsafe enrollWaiter(on: port, deadline: deadline, now: now)
   }
   public mutating func passWake(_ ticket: Ticket) {}
 }
@@ -73,23 +73,23 @@ private func writeLittleEndian<T: FixedWidthInteger>(
 ) {
   var little = value.littleEndian
   withUnsafeBytes(of: &little) { bytes in
-    (base + offset).copyMemory(from: bytes.baseAddress!, byteCount: bytes.count)
+    unsafe (base + offset).copyMemory(from: bytes.baseAddress!, byteCount: bytes.count)
   }
 }
 
 /// Serialize LibTessera §5.2 explicitly; Swift object layout is not ABI.
 func writeCompletion(_ packet: PortPacket, at base: UnsafeMutableRawPointer) {
-  writeLittleEndian(packet.key, at: base, offset: 0)
-  writeLittleEndian(packet.error, at: base, offset: 8)
-  writeLittleEndian(packet.subsystem, at: base, offset: 12)
-  writeLittleEndian(packet.errorFlags, at: base, offset: 14)
-  writeLittleEndian(packet.detail, at: base, offset: 16)
-  writeLittleEndian(packet.kind, at: base, offset: 24)
-  writeLittleEndian(packet.flags, at: base, offset: 28)
-  writeLittleEndian(packet.result0, at: base, offset: 32)
-  writeLittleEndian(packet.result1, at: base, offset: 40)
-  writeLittleEndian(packet.aux, at: base, offset: 48)
-  writeLittleEndian(packet.timestamp, at: base, offset: 56)
+  unsafe writeLittleEndian(packet.key, at: base, offset: 0)
+  unsafe writeLittleEndian(packet.error, at: base, offset: 8)
+  unsafe writeLittleEndian(packet.subsystem, at: base, offset: 12)
+  unsafe writeLittleEndian(packet.errorFlags, at: base, offset: 14)
+  unsafe writeLittleEndian(packet.detail, at: base, offset: 16)
+  unsafe writeLittleEndian(packet.kind, at: base, offset: 24)
+  unsafe writeLittleEndian(packet.flags, at: base, offset: 28)
+  unsafe writeLittleEndian(packet.result0, at: base, offset: 32)
+  unsafe writeLittleEndian(packet.result1, at: base, offset: 40)
+  unsafe writeLittleEndian(packet.aux, at: base, offset: 48)
+  unsafe writeLittleEndian(packet.timestamp, at: base, offset: 56)
 }
 
 public enum SplitPortWaitCalls {
@@ -105,10 +105,10 @@ public enum SplitPortWaitCalls {
       .completed(portWaitFailure(code))
     }
     guard words.count == 4 else { return finish(1) }
-    let name = words[0]
-    let address = words[1]
-    guard let max = UInt32(exactly: words[2]), max != 0 else { return finish(1) }
-    let deadline = words[3]
+    let name = unsafe words[0]
+    let address = unsafe words[1]
+    guard let max = unsafe UInt32(exactly: words[2]), max != 0 else { return finish(1) }
+    let deadline = unsafe words[3]
     // §9.3.2: prove handle type and Wait authority before touching user
     // memory. Authorization is repeated under the final port/table locks;
     // this preflight only fixes error ordering and never substitutes for it.
@@ -122,7 +122,7 @@ public enum SplitPortWaitCalls {
       return finish(1)
     }
     var ticket: Scheduler.Ticket?
-    let result = memory.withWritableCompletions(output) { buffer in
+    let result = unsafe memory.withWritableCompletions(output) { buffer in
       guard buffer.count == Int(byteCount), let base = buffer.baseAddress else {
         return portWaitFailure(1)
       }
@@ -134,12 +134,12 @@ public enum SplitPortWaitCalls {
         // the ring; synchronous wait remains available on ringless ports.
         guard !entry.hasCompletionRing else { return portWaitFailure(22) }
         var count = 0
-        let id = entry.header.pointee.koid
+        let id = unsafe entry.header.pointee.koid
         entry.withQueue(notify: { work.portEvent($0) }) { queue in
           while count < Int(max),
             let packet = queue.take(rearm: { work.portEvent(.rearm(id, $0)) })
           {
-            writeCompletion(packet, at: base + count * 64)
+            unsafe writeCompletion(packet, at: base + count * 64)
             count += 1
           }
         }
@@ -147,7 +147,7 @@ public enum SplitPortWaitCalls {
         if deadline == 0 || (deadline != .max && now >= deadline) {
           return portWaitFailure(25)
         }
-        guard let enrolled = scheduler.enrollWaiter(
+        guard let enrolled = unsafe scheduler.enrollWaiter(
           named: name, on: entry.header, deadline: deadline, now: now)
         else { return portWaitFailure(30) }
         ticket = enrolled
@@ -181,7 +181,7 @@ public struct PortWaitCalls<Space: PortNamespace, Memory: PortWaitUserOutput,
     // The ticket of the wake this call has still to make use of.
     var woken: Scheduler.Ticket? = nil
     while true {
-      switch SplitPortWaitCalls.begin(
+      switch unsafe SplitPortWaitCalls.begin(
         space: &space, memory: &memory, scheduler: &scheduler, words: words)
       {
       case .completed(let result):

@@ -81,6 +81,7 @@ private func ringChannelResponseMoveError(_ move: ChannelResponseHandleMove) -> 
 /// consumed. Thus a write invalid as a channel message cannot destroy an
 /// unrelated live call, while every accepted response has exactly one winner
 /// among reply, deadline, user cancellation and peer close.
+@safe
 public struct RingChannelResponseExecutor<
   Lookup: RingChannelResponseLookup & ~Copyable,
   Memory: RingSubmissionMemory & ~Copyable,
@@ -104,7 +105,7 @@ public struct RingChannelResponseExecutor<
     ports: consuming Ports, events: consuming Events, wake: consuming Wake,
     backend: consuming Backend, handleScratch: UnsafeMutableBufferPointer<UInt64>
   ) {
-    guard handleScratch.count >= 64, handleScratch.baseAddress != nil else { return nil }
+    guard handleScratch.count >= 64, unsafe handleScratch.baseAddress != nil else { return nil }
     self.lookup = lookup
     self.memory = memory
     self.target = target
@@ -112,16 +113,16 @@ public struct RingChannelResponseExecutor<
     self.events = events
     self.wake = wake
     self.backend = backend
-    self.handleScratch = handleScratch
+    unsafe self.handleScratch = unsafe handleScratch
   }
 
   private static func discardHandles(
     names: UnsafeBufferPointer<UInt64>, table: inout HandleTable, events: inout Events
   ) -> ChannelResponseHandleMove {
-    dropChannelResponseHandles(
+    unsafe dropChannelResponseHandles(
       names: names, sender: &table,
       invalidate: { events.invalidateHandle($0) },
-      retire: { events.retireObject($0) })
+      retire: { unsafe events.retireObject($0) })
   }
 
   private static func finish(
@@ -136,7 +137,7 @@ public struct RingChannelResponseExecutor<
     _ pending: PendingChannelCall, names: UnsafeBufferPointer<UInt64>,
     table: inout HandleTable, events: inout Events, ports: inout Ports, at now: UInt64
   ) -> RingChannelResponseWriteStep {
-    let move = discardHandles(names: names, table: &table, events: &events)
+    let move = unsafe discardHandles(names: names, table: &table, events: &events)
     let error = ringChannelResponseMoveError(move) ?? .timeout
     let done = finish(
       pending, packet: ringChannelResponseTerminal(error), at: now, ports: &ports)
@@ -157,16 +158,16 @@ public struct RingChannelResponseExecutor<
     // installs result handles, so its transport handles are dropped rather
     // than requiring caller handle-output capacity. Byte capacity still
     // matters: the error reply is response payload until it is decoded.
-    let serviceErrorReply = byteCount == 40 && (memory.withReadableBytes(
+    let serviceErrorReply = unsafe byteCount == 40 && (memory.withReadableBytes(
       address: message.bytesAddress, count: byteCount
-    ) { serviceResponseError($0) != nil } ?? false)
+    ) { unsafe serviceResponseError($0) != nil } ?? false)
     let byteCapacityFits = UInt64(byteCount) <= response.byteCapacity
     let handleCapacityFits = serviceErrorReply
       || UInt64(handleCount) <= response.handleCapacity
     guard byteCapacityFits && handleCapacityFits,
       response.byteCapacity <= UInt64(Int.max), response.handleCapacity <= UInt64(Int.max)
     else {
-      let move = discardHandles(names: names, table: &table, events: &events)
+      let move = unsafe discardHandles(names: names, table: &table, events: &events)
       let moveError = ringChannelResponseMoveError(move)
       let packet = ringChannelResponseTerminal(
         moveError ?? .bufferTooSmall(requiredBytes: UInt64(byteCount)))
@@ -175,19 +176,19 @@ public struct RingChannelResponseExecutor<
         writeError: moveError?.code ?? 0, wakePort: done.port, wake: done.count)
     }
 
-    let delivery: RingChannelResponseTargetOpen? = memory.withReadableBytes(
+    let delivery: RingChannelResponseTargetOpen? = unsafe memory.withReadableBytes(
       address: message.bytesAddress, count: byteCount
     ) { source in
-      let opened: RingChannelResponseTargetOpen? = target.withResponseTarget(
+      let opened: RingChannelResponseTargetOpen? = unsafe target.withResponseTarget(
         process: response.process,
         bytesAddress: response.bytesAddress, byteCount: byteCount,
         handlesAddress: response.handlesAddress, handleCount: handleCount
       ) { outputBytes, outputHandles, receiverTable -> RingChannelResponseTargetOpen in
         guard outputBytes.count >= byteCount, outputHandles.count >= handleCount else { return .failed }
         if byteCount != 0 {
-          outputBytes.baseAddress!.copyMemory(from: source.baseAddress!, byteCount: byteCount)
+          unsafe outputBytes.baseAddress!.copyMemory(from: source.baseAddress!, byteCount: byteCount)
         }
-        let wireError = serviceResponseError(source)
+        let wireError = unsafe serviceResponseError(source)
         let hadSpace = response.process == process || receiverTable.freeCount >= handleCount
         let move: ChannelResponseHandleMove
         if response.process == process && wireError == nil {
@@ -195,19 +196,19 @@ public struct RingChannelResponseExecutor<
           // names is the net effect of removing and reinstalling them in one
           // serialized table critical section, without aliasing that table as
           // two independent writer objects.
-          for index in 0..<handleCount { outputHandles[index] = names[index] }
+          for index in 0..<handleCount { unsafe outputHandles[index] = unsafe names[index] }
           move = .installed(handleCount)
         } else if response.process == process {
-          move = dropChannelResponseHandles(
+          move = unsafe dropChannelResponseHandles(
             names: names, sender: &table,
             invalidate: { events.invalidateHandle($0) },
-            retire: { events.retireObject($0) })
+            retire: { unsafe events.retireObject($0) })
         } else {
-          move = moveChannelResponseHandles(
+          move = unsafe moveChannelResponseHandles(
             names: names, install: true, sender: &table, receiver: &receiverTable,
             output: outputHandles,
             invalidate: { events.invalidateHandle($0) },
-            retire: { events.retireObject($0) })
+            retire: { unsafe events.retireObject($0) })
         }
         return .delivery(
           RingChannelResponseDelivery(
@@ -219,7 +220,7 @@ public struct RingChannelResponseExecutor<
     guard let openedDelivery = delivery else {
       // The response bytes themselves faulted. That is a failed write by the
       // replying process as well as the call's terminal InvalidArgument.
-      let move = discardHandles(names: names, table: &table, events: &events)
+      let move = unsafe discardHandles(names: names, table: &table, events: &events)
       let moveError = ringChannelResponseMoveError(move)
       let done = finish(
         pending,
@@ -231,7 +232,7 @@ public struct RingChannelResponseExecutor<
       // Destination output could not be pinned. The server's write itself was
       // valid and is consumed; the caller receives the copy fault as its
       // terminal completion.
-      let move = discardHandles(names: names, table: &table, events: &events)
+      let move = unsafe discardHandles(names: names, table: &table, events: &events)
       let moveError = ringChannelResponseMoveError(move)
       let done = finish(
         pending,
@@ -281,9 +282,9 @@ public struct RingChannelResponseExecutor<
       var transaction: UInt64? = nil
       var headerFault = false
       if byteCount >= 24 {
-        let header: UInt64?? = memory.withReadableBytes(
+        let header: UInt64?? = unsafe memory.withReadableBytes(
           address: message.bytesAddress, count: 24
-        ) { serviceResponseTransaction($0) }
+        ) { unsafe serviceResponseTransaction($0) }
         if let header {
           transaction = header
         } else {
@@ -294,12 +295,12 @@ public struct RingChannelResponseExecutor<
         destinationCalls.wouldMatchResponse(transaction: candidate)
       else { return .ordinary }
 
-      guard ringChannelCopyHandles(
+      guard unsafe ringChannelCopyHandles(
         memory: &memory, scratch: handleScratch,
         address: message.handlesAddress, count: handleCount)
       else { return .consumed(writeError: 1, wakePort: 0, wake: 0) }
-      let names = UnsafeBufferPointer(start: handleScratch.baseAddress, count: handleCount)
-      switch validateChannelHandleNames(names, table: table) {
+      let names = unsafe UnsafeBufferPointer(start: handleScratch.baseAddress, count: handleCount)
+      switch unsafe validateChannelHandleNames(names, table: table) {
       case .allowed: break
       case .invalidHandle, .wrongType:
         return .consumed(writeError: 2, wakePort: 0, wake: 0)
@@ -311,10 +312,10 @@ public struct RingChannelResponseExecutor<
       case .none:
         return .ordinary
       case .expired(let pending):
-        return Self.finishExpired(
+        return unsafe Self.finishExpired(
           pending, names: names, table: &table, events: &events, ports: &ports, at: now)
       case .matched(let pending):
-        return Self.finishMatched(
+        return unsafe Self.finishMatched(
           pending, message: message, names: names, process: process,
           table: &table, memory: &memory, target: &target, events: &events,
           ports: &ports, at: now)

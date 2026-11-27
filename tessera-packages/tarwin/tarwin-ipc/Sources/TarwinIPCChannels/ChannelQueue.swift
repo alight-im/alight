@@ -41,6 +41,7 @@ public struct ChannelSize: Equatable {
 /// One FIFO for each direction of a channel pair. Hold the pair lock and
 /// the relevant process's table writer lock in kernel lock order. Buffers
 /// passed to read/write must already be pinned and disjoint from the queue.
+@safe
 public struct ChannelQueue: ~Copyable {
   public static var defaultMessages: Int { 1024 }
   public static var maxMessages: Int { 65_536 }
@@ -77,19 +78,19 @@ public struct ChannelQueue: ~Copyable {
     owners: UnsafeMutableBufferPointer<UInt64>? = nil, accounts: ChannelBufferAccounts? = nil
   ) {
     guard (1...Self.maxMessages).contains(lengths.count), (1...Self.maxBytes).contains(bytes.count),
-      grants.count == lengths.count * 64, lengths.baseAddress != nil, bytes.baseAddress != nil,
-      grants.baseAddress != nil,
-      transfers == nil
+      grants.count == lengths.count * 64, unsafe lengths.baseAddress != nil, unsafe bytes.baseAddress != nil,
+      unsafe grants.baseAddress != nil,
+      unsafe transfers == nil
         || (transfers!.count == lengths.count && transfers!.baseAddress != nil),
-      (owners == nil) == (accounts == nil),
-      owners == nil || (owners!.count == lengths.count && owners!.baseAddress != nil)
+      unsafe (owners == nil) == (accounts == nil),
+      unsafe owners == nil || (owners!.count == lengths.count && owners!.baseAddress != nil)
     else { return nil }
-    self.owners = owners
+    unsafe self.owners = unsafe owners
     self.accounts = accounts
-    self.lengths = lengths
-    self.payload = bytes
-    self.grants = grants
-    transferSlots = transfers
+    unsafe self.lengths = unsafe lengths
+    unsafe self.payload = unsafe bytes
+    unsafe self.grants = unsafe grants
+    unsafe transferSlots = unsafe transfers
   }
 
   /// A ring position after one step. Both operands of every step are below
@@ -101,9 +102,9 @@ public struct ChannelQueue: ~Copyable {
 
   public var readable: Bool { count != 0 && !receiverClosed }
   public var writable: Bool {
-    !senderClosed && !receiverClosed && count < lengths.count && usedBytes < payload.count
+    unsafe !senderClosed && !receiverClosed && count < lengths.count && usedBytes < payload.count
   }
-  public var nextSize: ChannelSize? { readable ? lengths[first] : nil }
+  public var nextSize: ChannelSize? { unsafe readable ? lengths[first] : nil }
 
   /// Transport-only preflight for one write. Handle validation remains a
   /// separate exact-batch operation; this answers whether the bounded queue
@@ -112,7 +113,7 @@ public struct ChannelQueue: ~Copyable {
     guard handleCount <= 64, channelMessageFits(UInt64(byteCount), UInt64(handleCount)),
       !senderClosed, !receiverClosed, writable
     else { return false }
-    return byteCount <= payload.count - usedBytes
+    return unsafe byteCount <= payload.count - usedBytes
   }
 
   public mutating func write(
@@ -120,7 +121,7 @@ public struct ChannelQueue: ~Copyable {
     from table: inout HandleTable, invalidate: (UInt64) -> Void,
     retire: (UnsafePointer<ObjectHeader>) -> Void
   ) -> ChannelStatus {
-    write(bytes, names: names, from: &table, kernelAuthority: false,
+    unsafe write(bytes, names: names, from: &table, kernelAuthority: false,
       invalidate: invalidate, retire: retire)
   }
 
@@ -132,7 +133,7 @@ public struct ChannelQueue: ~Copyable {
     from table: inout HandleTable, invalidate: (UInt64) -> Void,
     retire: (UnsafePointer<ObjectHeader>) -> Void
   ) -> ChannelStatus {
-    write(bytes, names: names, from: &table, kernelAuthority: true,
+    unsafe write(bytes, names: names, from: &table, kernelAuthority: true,
       invalidate: invalidate, retire: retire)
   }
 
@@ -149,28 +150,28 @@ public struct ChannelQueue: ~Copyable {
       status = .outOfRange
     } else if senderClosed || receiverClosed {
       status = .peerClosed
-    } else if !writable || bytes.count > payload.count - usedBytes {
+    } else if unsafe !writable || bytes.count > payload.count - usedBytes {
       status = .shouldWait
     } else {
       status = .ok
     }
-    let slot = wrapped(first + count, lengths.count)
+    let slot = unsafe wrapped(first + count, lengths.count)
     var n = 0
-    let result = kernelAuthority
+    let result = unsafe kernelAuthority
       ? table.moveForKernel(names, invalidate: invalidate) { (g: consuming ObjectGrant) in
         if status == .ok {
-          (grants.baseAddress! + slot * 64 + n).initialize(to: g)
+          unsafe (grants.baseAddress! + slot * 64 + n).initialize(to: g)
           n += 1
         } else {
-          g.drop(retire: retire)
+          unsafe g.drop(retire: retire)
         }
       }
-      : table.moveForChannel(names, invalidate: invalidate) { (g: consuming ObjectGrant) in
+      : unsafe table.moveForChannel(names, invalidate: invalidate) { (g: consuming ObjectGrant) in
         if status == .ok {
-          (grants.baseAddress! + slot * 64 + n).initialize(to: g)
+          unsafe (grants.baseAddress! + slot * 64 + n).initialize(to: g)
           n += 1
         } else {
-          g.drop(retire: retire)
+          unsafe g.drop(retire: retire)
         }
       }
     switch result {
@@ -180,19 +181,19 @@ public struct ChannelQueue: ~Copyable {
     }
     guard status == .ok else { return status }
     if bytes.count != 0 {
-      let at = wrapped(readOffset + storedBytes, payload.count)
-      let leading = min(bytes.count, payload.count - at)
-      (payload.baseAddress! + at).copyMemory(from: bytes.baseAddress!, byteCount: leading)
+      let at = unsafe wrapped(readOffset + storedBytes, payload.count)
+      let leading = unsafe min(bytes.count, payload.count - at)
+      unsafe (payload.baseAddress! + at).copyMemory(from: bytes.baseAddress!, byteCount: leading)
       if leading != bytes.count {
-        payload.baseAddress!.copyMemory(
+        unsafe payload.baseAddress!.copyMemory(
           from: bytes.baseAddress! + leading, byteCount: bytes.count - leading)
       }
     }
-    lengths[slot].bytes = bytes.count
-    lengths[slot].handles = n
-    transferSlots?[slot] = 0
-    if let owners, let accounts {
-      owners[slot] =
+    unsafe lengths[slot].bytes = bytes.count
+    unsafe lengths[slot].handles = n
+    unsafe transferSlots?[slot] = 0
+    if let owners = unsafe owners, let accounts {
+      unsafe owners[slot] =
         writer != 0 && bytes.count != 0 && accounts.charge(writer, bytes.count) ? writer : 0
     }
     storedBytes += bytes.count
@@ -222,13 +223,13 @@ public struct ChannelQueue: ~Copyable {
       status = .outOfRange
     } else if senderClosed || receiverClosed {
       status = .peerClosed
-    } else if !writable || byteCount > payload.count - usedBytes {
+    } else if unsafe !writable || byteCount > payload.count - usedBytes {
       status = .shouldWait
     } else {
       status = .ok
     }
-    if status == .ok && transferSlots == nil { status = .transferFailed }
-    let slot = wrapped(first + count, lengths.count)
+    if unsafe status == .ok && transferSlots == nil { status = .transferFailed }
+    let slot = unsafe wrapped(first + count, lengths.count)
     var token: UInt64 = 0
     if status == .ok {
       switch transfers.captureCopyOnWrite(address: address, byteCount: byteCount) {
@@ -243,12 +244,12 @@ public struct ChannelQueue: ~Copyable {
       }
     }
     var n = 0
-    let result = table.moveForChannel(names, invalidate: invalidate) { (g: consuming ObjectGrant) in
+    let result = unsafe table.moveForChannel(names, invalidate: invalidate) { (g: consuming ObjectGrant) in
       if status == .ok {
-        (grants.baseAddress! + slot * 64 + n).initialize(to: g)
+        unsafe (grants.baseAddress! + slot * 64 + n).initialize(to: g)
         n += 1
       } else {
-        g.drop(retire: retire)
+        unsafe g.drop(retire: retire)
       }
     }
     var moveAllowed = false
@@ -266,11 +267,11 @@ public struct ChannelQueue: ~Copyable {
     case .allowed: break
     }
     guard status == .ok else { return status }
-    lengths[slot].bytes = byteCount
-    lengths[slot].handles = n
-    transferSlots?[slot] = token
+    unsafe lengths[slot].bytes = byteCount
+    unsafe lengths[slot].handles = n
+    unsafe transferSlots?[slot] = token
     // The pages of a transfer are the memory manager's, not buffer bytes.
-    owners?[slot] = 0
+    unsafe owners?[slot] = 0
     usedBytes += byteCount
     count += 1
     return .ok
@@ -282,7 +283,7 @@ public struct ChannelQueue: ~Copyable {
     size: inout ChannelSize
   ) -> ChannelStatus {
     var none = NoChannelPageTransfers()
-    return read(into: bytes, names: names, to: &table, size: &size, transfers: &none)
+    return unsafe read(into: bytes, names: names, to: &table, size: &size, transfers: &none)
   }
 
   /// Dequeue one message. A copy-on-write payload is read before its handles
@@ -294,7 +295,7 @@ public struct ChannelQueue: ~Copyable {
     names: UnsafeMutableBufferPointer<UInt64>, to table: inout HandleTable,
     size: inout ChannelSize, transfers: inout Transfers
   ) -> ChannelStatus {
-    readIfValid(
+    unsafe readIfValid(
       into: bytes, names: names, to: &table, size: &size, transfers: &transfers,
       validate: { _ in true }).0
   }
@@ -319,26 +320,26 @@ public struct ChannelQueue: ~Copyable {
       return (.bufferTooSmall(bytes: next.bytes, handles: next.handles), false)
     }
     guard table.freeCount >= next.handles else { return (.handleLimit, false) }
-    let token = transferSlots?[first] ?? 0
+    let token = unsafe transferSlots?[first] ?? 0
     if next.bytes != 0 {
       if token == 0 {
-        let leading = min(next.bytes, payload.count - readOffset)
-        bytes.baseAddress!.copyMemory(from: payload.baseAddress! + readOffset, byteCount: leading)
+        let leading = unsafe min(next.bytes, payload.count - readOffset)
+        unsafe bytes.baseAddress!.copyMemory(from: payload.baseAddress! + readOffset, byteCount: leading)
         if leading != next.bytes {
-          (bytes.baseAddress! + leading).copyMemory(
+          unsafe (bytes.baseAddress! + leading).copyMemory(
             from: payload.baseAddress!, byteCount: next.bytes - leading)
         }
-      } else if !transfers.readCopyOnWrite(token, byteCount: next.bytes, into: bytes) {
+      } else if unsafe !transfers.readCopyOnWrite(token, byteCount: next.bytes, into: bytes) {
         return (.transferFailed, false)
       }
     }
-    guard validate(UnsafeRawBufferPointer(start: bytes.baseAddress, count: next.bytes)) else {
+    guard unsafe validate(UnsafeRawBufferPointer(start: bytes.baseAddress, count: next.bytes)) else {
       return (.ok, false)
     }
     for i in 0..<next.handles {
-      let g = (grants.baseAddress! + first * 64 + i).move()
+      let g = unsafe (grants.baseAddress! + first * 64 + i).move()
       switch table.installMoved(g) {
-      case .installed(let name): names[i] = name
+      case .installed(let name): unsafe names[i] = name
       case .limit: preconditionFailure("handle table lock or free count invariant violated")
       }
     }
@@ -361,15 +362,15 @@ public struct ChannelQueue: ~Copyable {
     guard let next = nextSize else { return nil }
     let wanted = min(next.bytes, bytes.count)
     guard wanted != 0 else { return 0 }
-    let token = transferSlots?[first] ?? 0
+    let token = unsafe transferSlots?[first] ?? 0
     if token == 0 {
-      let leading = min(wanted, payload.count - readOffset)
-      bytes.baseAddress!.copyMemory(from: payload.baseAddress! + readOffset, byteCount: leading)
+      let leading = unsafe min(wanted, payload.count - readOffset)
+      unsafe bytes.baseAddress!.copyMemory(from: payload.baseAddress! + readOffset, byteCount: leading)
       if leading != wanted {
-        (bytes.baseAddress! + leading).copyMemory(
+        unsafe (bytes.baseAddress! + leading).copyMemory(
           from: payload.baseAddress!, byteCount: wanted - leading)
       }
-    } else if !transfers.readCopyOnWrite(
+    } else if unsafe !transfers.readCopyOnWrite(
       token, byteCount: wanted,
       into: UnsafeMutableRawBufferPointer(start: bytes.baseAddress, count: wanted))
     {
@@ -385,25 +386,25 @@ public struct ChannelQueue: ~Copyable {
     transfers: inout Transfers, retire: (UnsafePointer<ObjectHeader>) -> Void
   ) -> Bool {
     guard readable else { return false }
-    if let token = transferSlots?[first], token != 0 {
+    if let token = unsafe transferSlots?[first], token != 0 {
       transfers.releaseCopyOnWrite(token)
     }
-    for i in 0..<lengths[first].handles {
-      (grants.baseAddress! + first * 64 + i).move().drop(retire: retire)
+    for i in unsafe 0..<lengths[first].handles {
+      unsafe (grants.baseAddress! + first * 64 + i).move().drop(retire: retire)
     }
     pop()
     return true
   }
 
   private mutating func pop() {
-    let n = lengths[first].bytes
+    let n = unsafe lengths[first].bytes
     usedBytes -= n
-    if (transferSlots?[first] ?? 0) == 0 {
-      if let owners, let accounts, owners[first] != 0 { accounts.release(owners[first], n) }
+    if unsafe (transferSlots?[first] ?? 0) == 0 {
+      if let owners = unsafe owners, let accounts, unsafe owners[first] != 0 { unsafe accounts.release(owners[first], n) }
       storedBytes -= n
-      readOffset = wrapped(readOffset + n, payload.count)
+      readOffset = unsafe wrapped(readOffset + n, payload.count)
     }
-    first = wrapped(first + 1, lengths.count)
+    first = unsafe wrapped(first + 1, lengths.count)
     count -= 1
   }
 
@@ -412,7 +413,7 @@ public struct ChannelQueue: ~Copyable {
 
   public mutating func closeReceiver(retire: (UnsafePointer<ObjectHeader>) -> Void) {
     var none = NoChannelPageTransfers()
-    closeReceiver(transfers: &none, retire: retire)
+    unsafe closeReceiver(transfers: &none, retire: retire)
   }
 
   /// Destroy every unread message. Copy-on-write captures are released with
@@ -422,11 +423,11 @@ public struct ChannelQueue: ~Copyable {
   ) {
     receiverClosed = true
     while count != 0 {
-      if let token = transferSlots?[first], token != 0 {
+      if let token = unsafe transferSlots?[first], token != 0 {
         transfers.releaseCopyOnWrite(token)
       }
-      for i in 0..<lengths[first].handles {
-        (grants.baseAddress! + first * 64 + i).move().drop(retire: retire)
+      for i in unsafe 0..<lengths[first].handles {
+        unsafe (grants.baseAddress! + first * 64 + i).move().drop(retire: retire)
       }
       pop()
     }

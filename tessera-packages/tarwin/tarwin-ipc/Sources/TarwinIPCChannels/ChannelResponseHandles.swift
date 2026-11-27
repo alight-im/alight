@@ -9,12 +9,12 @@ public func validateChannelHandleNames(
 ) -> HandleCheck {
   guard names.count <= 64 else { return .invalidHandle }
   for i in names.indices {
-    for j in 0..<i where names[i] == names[j] { return .invalidHandle }
-    switch table.reader.pinWithinEpoch(names[i], kind: 0, need: TarwinRights.transfer) {
+    for j in 0..<i where unsafe names[i] == names[j] { return .invalidHandle }
+    switch unsafe table.reader.pinWithinEpoch(names[i], kind: 0, need: TarwinRights.transfer) {
     case .invalidHandle: return .invalidHandle
     case .wrongType: return .invalidHandle
     case .accessDenied: return .accessDenied
-    case .found(let grant): grant.drop { _ in }
+    case .found(let grant): unsafe grant.drop { _ in }
     }
   }
   return .allowed
@@ -37,10 +37,10 @@ public func dropChannelResponseHandles(
 ) -> ChannelResponseHandleMove {
   guard names.count <= 64 else { return .invalidHandle }
   var index = 0
-  switch sender.moveForChannel(
+  switch unsafe sender.moveForChannel(
     names, invalidate: invalidate,
     take: { (grant: consuming ObjectGrant) in
-      grant.drop(retire: retire)
+      unsafe grant.drop(retire: retire)
       index += 1
     })
   {
@@ -72,16 +72,16 @@ public func moveChannelResponseHandles(
   guard names.count <= 64 else { return .invalidHandle }
   let deliver = install && output.count >= names.count && receiver.freeCount >= names.count
   var index = 0
-  switch sender.moveForChannel(
+  switch unsafe sender.moveForChannel(
     names, invalidate: invalidate,
     take: { (grant: consuming ObjectGrant) in
       if deliver {
         guard case .installed(let name) = receiver.installMoved(grant) else {
           preconditionFailure("receiver table changed under writer lock")
         }
-        output[index] = name
+        unsafe output[index] = name
       } else {
-        grant.drop(retire: retire)
+        unsafe grant.drop(retire: retire)
       }
       index += 1
     })

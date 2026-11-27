@@ -46,6 +46,7 @@ public enum QueuedCallReply: Equatable {
 /// The calling thread's pinned response output and the kernel word that
 /// records an inline delivery. All three stay pinned from the start of the
 /// call until its last `collect`.
+@safe
 public struct BlockingCallOutput {
   public let bytes: UnsafeMutableRawBufferPointer
   public let names: UnsafeMutableBufferPointer<UInt64>
@@ -58,29 +59,29 @@ public struct BlockingCallOutput {
     size: UnsafeMutablePointer<ChannelSize>,
     transit: UnsafeMutableBufferPointer<ObjectGrant>? = nil
   ) {
-    self.bytes = bytes
-    self.names = names
-    self.size = size
-    self.transit = transit
+    unsafe self.bytes = unsafe bytes
+    unsafe self.names = unsafe names
+    unsafe self.size = unsafe size
+    unsafe self.transit = unsafe transit
   }
 
   /// The part of the output a direct reply may be delivered into: the
   /// register-path shape of section 16.4 rule 3, or less when the caller
   /// offered less. A reply that does not fit there takes the channel path.
   func area(table: borrowing HandleTable) -> ServiceArea {
-    ServiceArea(
+    unsafe ServiceArea(
       bytes: UnsafeMutableRawBufferPointer(start: bytes.baseAddress, count: min(bytes.count, 128)),
       names: UnsafeMutableBufferPointer(start: names.baseAddress, count: min(names.count, 4)),
       size: size, table: table,
       transit: transit.map {
-        UnsafeMutableBufferPointer(start: $0.baseAddress, count: min(min($0.count, names.count), 4))
+        unsafe UnsafeMutableBufferPointer(start: $0.baseAddress, count: min(min($0.count, names.count), 4))
       })
   }
 }
 
 private func blockingCallWord(_ bytes: UnsafeRawBufferPointer) -> UInt64 {
   var value: UInt64 = 0
-  for index in 0..<8 { value |= UInt64(bytes[index]) << UInt64(index * 8) }
+  for index in 0..<8 { unsafe value |= UInt64(bytes[index]) << UInt64(index * 8) }
   return value
 }
 
@@ -125,7 +126,7 @@ public enum BlockingChannelCall<CPU: DirectSwitchCPU & ~Copyable> {
   ) -> BlockingCallStart {
     var transfers = NoServicePageTransfers()
     return withUnsafeMutablePointer(to: &receiver) {
-      start(
+      unsafe start(
         service: service, pair: &pair, from: end, caller: caller, deadline: deadline, now: now,
         cpu: &cpu, on: cpuIndex, waiters: &waiters, active: &active, parking: &parking,
         queued: &queued, message: message, output: output, sender: &sender, peer: $0,
@@ -147,7 +148,7 @@ public enum BlockingChannelCall<CPU: DirectSwitchCPU & ~Copyable> {
     notify: (UnsafePointer<ObjectHeader>) -> Void, direct: Bool = true
   ) -> BlockingCallStart {
     withUnsafeMutablePointer(to: &receiver) {
-      start(
+      unsafe start(
         service: service, pair: &pair, from: end, caller: caller, deadline: deadline, now: now,
         cpu: &cpu, on: cpuIndex, waiters: &waiters, active: &active, parking: &parking,
         queued: &queued, message: message, output: output, sender: &sender, peer: $0,
@@ -171,7 +172,7 @@ public enum BlockingChannelCall<CPU: DirectSwitchCPU & ~Copyable> {
     notify: (UnsafePointer<ObjectHeader>) -> Void, direct: Bool = true
   ) -> BlockingCallStart {
     var transfers = NoServicePageTransfers()
-    return start(
+    return unsafe start(
       service: service, pair: &pair, from: end, caller: caller, deadline: deadline, now: now,
       cpu: &cpu, on: cpuIndex, waiters: &waiters, active: &active, parking: &parking,
       queued: &queued, message: message, output: output, sender: &sender, peer: peer,
@@ -194,14 +195,14 @@ public enum BlockingChannelCall<CPU: DirectSwitchCPU & ~Copyable> {
     notify: (UnsafePointer<ObjectHeader>) -> Void, direct: Bool = true
   ) -> BlockingCallStart {
     guard caller != 0, message.byteCount >= 24 else { return .failed(code: 1) }
-    let transaction = blockingCallWord(message.bytes)
-    guard serviceRequestTransactionValid(message.bytes, transaction: transaction),
+    let transaction = unsafe blockingCallWord(message.bytes)
+    guard unsafe serviceRequestTransactionValid(message.bytes, transaction: transaction),
       queued.caller(service: service.service, transaction: transaction) == nil,
       !active.contains(service: service, transaction: transaction)
     else { return .failed(code: 1) }
     guard queued.count < queued.capacity else { return .failed(code: 24) }
-    output.size.pointee = ChannelSize()
-    let (submission, wake) = active.submitTracked(
+    unsafe output.size.pointee = ChannelSize()
+    let (submission, wake) = unsafe active.submitTracked(
       service: service, pair: &pair, from: end, transaction: transaction,
       deadline: deadline, now: now, cpu: &cpu, waiters: &waiters, message: message,
       replyTo: output.area(table: sender), sender: &sender, peer: peer,
@@ -241,14 +242,14 @@ public enum BlockingChannelCall<CPU: DirectSwitchCPU & ~Copyable> {
     output: BlockingCallOutput, table: inout HandleTable, transfers: inout Transfers,
     notify: (UnsafePointer<ObjectHeader>) -> Void
   ) -> BlockingCallCollect {
-    let inline = output.size.pointee
+    let inline = unsafe output.size.pointee
     if inline.bytes != 0 { return .reply(bytes: inline.bytes, handles: inline.handles) }
 
     var size = ChannelSize()
-    let (status, admitted) = pair.receiveIfValid(
+    let (status, admitted) = unsafe pair.receiveIfValid(
       at: end, into: output.bytes, names: output.names, table: &table, size: &size,
       transfers: &transfers,
-      validate: { serviceReplyTransactionValid($0, transaction: transaction) }, notify: notify)
+      validate: { unsafe serviceReplyTransactionValid($0, transaction: transaction) }, notify: unsafe notify)
     let headIsOther: Bool
     switch status {
     case .ok:
@@ -287,7 +288,7 @@ public enum BlockingChannelCall<CPU: DirectSwitchCPU & ~Copyable> {
     notify: (UnsafePointer<ObjectHeader>) -> Void
   ) -> BlockingCallCollect {
     var none = NoServicePageTransfers()
-    return collect(
+    return unsafe collect(
       pair: &pair, at: end, transaction: transaction, deadline: deadline, now: now,
       donated: donated, output: output, table: &table, transfers: &none, notify: notify)
   }
@@ -297,10 +298,10 @@ public enum BlockingChannelCall<CPU: DirectSwitchCPU & ~Copyable> {
     transfers: inout Transfers
   ) -> Bool {
     withUnsafeTemporaryAllocation(byteCount: 24, alignment: 8) { header in
-      guard let count = pair.peekPrefix(at: end, into: header, transfers: &transfers) else {
+      guard let count = unsafe pair.peekPrefix(at: end, into: header, transfers: &transfers) else {
         return false
       }
-      return serviceReplyTransactionValid(
+      return unsafe serviceReplyTransactionValid(
         UnsafeRawBufferPointer(start: header.baseAddress, count: count), transaction: transaction)
     }
   }
@@ -318,7 +319,7 @@ public enum BlockingChannelCall<CPU: DirectSwitchCPU & ~Copyable> {
     notify: (UnsafePointer<ObjectHeader>) -> Void
   ) -> QueuedCallReply {
     var transfers = NoServicePageTransfers()
-    return replyQueued(
+    return unsafe replyQueued(
       service: service, transaction: transaction, pair: &pair, queued: queued,
       message: message, sender: &sender, transfers: &transfers,
       invalidate: invalidate, retire: retire, notify: notify)
@@ -334,12 +335,12 @@ public enum BlockingChannelCall<CPU: DirectSwitchCPU & ~Copyable> {
     notify: (UnsafePointer<ObjectHeader>) -> Void
   ) -> QueuedCallReply {
     guard service.bound(to: pair),
-      serviceReplyTransactionValid(message.bytes, transaction: transaction)
+      unsafe serviceReplyTransactionValid(message.bytes, transaction: transaction)
     else { return .failed(.invalidArgument) }
     guard let caller = queued.caller(service: service.service, transaction: transaction) else {
       return .notWaiting
     }
-    switch pair.sendServiceMessage(
+    switch unsafe pair.sendServiceMessage(
       from: service.end, message: message, transfers: &transfers, table: &sender,
       invalidate: invalidate, retire: retire, notify: notify)
     {
