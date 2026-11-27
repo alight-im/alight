@@ -33,7 +33,7 @@ public enum ProbeLinkRefusal: Equatable, Sendable {
   case reach(section: String, offset: UInt64)
   /// A function of the text does not begin with the target's landing pad:
   /// the object was not compiled under the kernel target's forward-edge
-  /// hardening (PR-053), whatever its source or the compile flags said.
+  /// hardening (PR-056), whatever its source or the compile flags said.
   case hardening(section: String, offset: UInt64)
   /// The linked text is larger than a probe may be.
   case tooLarge
@@ -527,7 +527,7 @@ private struct Linker {
     }
   }
 
-  // MARK: Hardening audit (PR-053)
+  // MARK: Hardening audit (PR-056)
 
   /// Whether the four bytes at `at` in the linked text are the architecture's
   /// call-compatible landing pad. These are the same first instructions the

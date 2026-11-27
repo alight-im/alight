@@ -24,7 +24,7 @@ public func probeCompilerTarget(_ architecture: ProbeArchitecture) -> String {
 }
 
 /// The code model a probe is compiled under beyond the kernel profile's
-/// language (PR-044, PR-053). A hit runs on the kernel stack of whatever the
+/// language (PR-044, PR-056). A hit runs on the kernel stack of whatever the
 /// hook interrupted, with interrupts possibly enabled and no floating-point or
 /// vector state saved: the text may use neither a red zone below the stack
 /// pointer nor a floating-point or vector register. The target's forward-edge

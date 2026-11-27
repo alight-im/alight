@@ -16,7 +16,7 @@ private func refusal(_ result: ProbeLinkResult) -> ProbeLinkRefusal? {
 
 private let architectures: [ProbeArchitecture] = [.aarch64, .x64, .rv64]
 
-/// PR-053: a reached function without the target's landing pad is proof the
+/// PR-056: a reached function without the target's landing pad is proof the
 /// object was not compiled under the kernel target's forward-edge hardening,
 /// and the link refuses it wherever the pad is missing: in the entry, in a
 /// function the entry calls, or in one reached only through read-only data.

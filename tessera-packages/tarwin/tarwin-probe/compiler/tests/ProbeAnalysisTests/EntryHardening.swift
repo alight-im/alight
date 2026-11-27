@@ -64,7 +64,7 @@ import Testing
       architecture: .rv64, codeBytes: UInt64(rv64NonzeroLabel.count), entryOffset: 0,
       byte: { rv64NonzeroLabel[Int($0)] }))
   // Under the compressed-instruction code model even alignment is enough
-  // (PR-053): the same pad at an odd offset is not an instruction at all.
+  // (PR-056): the same pad at an odd offset is not an instruction at all.
   let rv64EvenLanding: [UInt8] = [0, 0, 0x17, 0, 0, 0, 0, 0]
   #expect(
     probeEntryLandingPadValid(
