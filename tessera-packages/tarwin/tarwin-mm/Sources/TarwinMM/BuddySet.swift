@@ -107,7 +107,7 @@ public struct LargeObjectAllocator: ~Copyable {
   private let memory: UnsafeMutableRawBufferPointer
   private let slots: UnsafeMutableBufferPointer<LargeAllocationSlot>
   private var tail = 0
-  private let pageSize: Int
+  public let pageSize: Int
   private let policy: HeapTagPolicy
   private let randomTag: (() -> UInt8)?
   private var epoch: UInt64 = 0

@@ -9,6 +9,12 @@ import Testing
   let seed = try #require(SystemClocks(frequency: 1_000_000_000, counter: 0))
   guard var owner = PublishedClocks(freshPage: bytes, clock: seed, clockResource: 77, powerResource: 88),
     let reader = TimePageReader(page: .init(bytes)) else { Issue.record("page"); return }
+  func rejectsSharedAuthority() -> Bool {
+    guard PublishedClocks(freshPage: bytes, clock: seed, clockResource: 77, powerResource: 77) == nil
+    else { return false }
+    return true
+  }
+  #expect(rejectsSharedAuthority())
   let seq = bytes.baseAddress!.assumingMemoryBound(to: Atomic<UInt64>.self)
   #expect(owner.update(.slewUTC(10), counter: 0) == false)
   #expect(owner.update(.resume(sleptNS: 3), counter: 0) == false)

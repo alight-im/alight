@@ -303,6 +303,93 @@ final class LoaderRecordTests: XCTestCase {
     XCTAssertFalse(accepts(), "invalid local landing pad")
   }
 
+
+  func testApplyPlainDispatchSelectionsIsAtomicAndUsesFirstEligibleCandidate() {
+    func emptyRecords() -> Records {
+      var r = Records()
+      for i in 0..<8 where i != 6 {
+        r.tables[i] = []
+        r.counts[i] = 0
+      }
+      return r
+    }
+    func run(
+      table: [UInt8], machine: UInt16, base: UInt64, trusted: [UInt8], scratchBytes: Int,
+      memory: inout [UInt8]
+    ) -> Bool {
+      table.withUnsafeBytes { raw in
+        guard let directory = inspectLoaderRecords(raw, addressLimit: 4096) else { return false }
+        return memory.withUnsafeMutableBytes { image in
+          trusted.withUnsafeBytes { features in
+            var workspace = [UInt8](repeating: 0, count: scratchBytes)
+            return workspace.withUnsafeMutableBytes {
+              applyPlainDispatchSelections(
+                directory, section: raw, memory: image, imageBase: base, machine: machine,
+                trustedFeatures: features, scratch: $0)
+            }
+          }
+        }
+      }
+    }
+    func word(_ memory: [UInt8], _ at: Int) -> [UInt8] {
+      Array(memory[at..<(at + 8)])
+    }
+
+    var r = emptyRecords()
+    r.tables.append(le(0x80, 8) + le(0x40, 8))
+    r.counts.append(1)
+    let tag = le(0xabcd_0001, 4)
+    let feature = recordText(Array("sve2".utf8))
+    r.tables[4] =
+      le(0x40, 8) + tag + le(2, 2)
+      + le(0x10, 8) + le(1, 2) + feature
+      + le(0x20, 8) + le(0, 2)
+    r.counts[4] = 1
+    let table = r.serialized()
+    let trustedFast = le(1, 2) + feature
+    let trustedNone = le(0, 2)
+    var memory = [UInt8](repeating: 0, count: 0x100)
+
+    XCTAssertTrue(run(
+      table: table, machine: ElfMachine.x64, base: 0x1000, trusted: trustedFast,
+      scratchBytes: 16, memory: &memory))
+    XCTAssertEqual(word(memory, 0x40), le(0x1010, 8), "first eligible candidate wins")
+    XCTAssertEqual(word(memory, 0x80), le(0x1010, 8), "dispatch field follows the same selection")
+
+    memory = [UInt8](repeating: 0, count: 0x100)
+    XCTAssertTrue(run(
+      table: table, machine: ElfMachine.rv64, base: 0x1000, trusted: trustedNone,
+      scratchBytes: 16, memory: &memory))
+    XCTAssertEqual(word(memory, 0x40), le(0x1020, 8), "featureless default is eligible")
+    XCTAssertEqual(word(memory, 0x80), le(0x1020, 8))
+
+    memory = [UInt8](repeating: 0, count: 0x100)
+    XCTAssertFalse(run(
+      table: table, machine: ElfMachine.aarch64, base: 0x1000, trusted: trustedFast,
+      scratchBytes: 16, memory: &memory))
+    XCTAssertFalse(run(
+      table: table, machine: 0xffff, base: 0x1000, trusted: trustedFast,
+      scratchBytes: 16, memory: &memory))
+    XCTAssertFalse(run(
+      table: table, machine: ElfMachine.x64, base: 0x1000, trusted: trustedFast,
+      scratchBytes: 15, memory: &memory))
+    XCTAssertTrue(memory.allSatisfy { $0 == 0 }, "machine and workspace refusals do not write")
+
+    func fallback(_ slot: UInt64, _ entry: UInt64) -> [UInt8] {
+      le(slot, 8) + tag + le(1, 2) + le(entry, 8) + le(0, 2)
+    }
+    var overflow = emptyRecords()
+    overflow.tables.append(le(0x80, 8) + le(0x40, 8))
+    overflow.counts.append(1)
+    overflow.tables[4] = fallback(0x40, 0x10) + fallback(0x48, 0x20)
+    overflow.counts[4] = 2
+    memory = [UInt8](repeating: 0, count: 0x100)
+    XCTAssertFalse(run(
+      table: overflow.serialized(), machine: ElfMachine.x64, base: UInt64.max - 0x10,
+      trusted: trustedNone, scratchBytes: 32, memory: &memory))
+    XCTAssertTrue(memory.allSatisfy { $0 == 0 }, "late arithmetic failure must not leave earlier writes")
+  }
+
   func testKernelProfilePermitsOnlyRelativeRelocations() throws {
     var kernel = Records()
     for i in 0..<8 where i != 0 && i != 6 {

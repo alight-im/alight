@@ -9,16 +9,19 @@ private func withArenaAndTable(
   let raw = UnsafeMutableRawBufferPointer(start: memory, count: 4096)
   var slabs = [HeapSlab](repeating: HeapSlab(), count: 2)
   var objectSlots = [AllocatorObject](repeating: AllocatorObject(), count: 8)
+  var chargeSlots = [JobChargeSlot](repeating: JobChargeSlot(), count: 4)
   slabs.withUnsafeMutableBufferPointer { slabBuffer in
     objectSlots.withUnsafeMutableBufferPointer { objectBuffer in
+      chargeSlots.withUnsafeMutableBufferPointer { chargeBuffer in
       guard var heap = HeapArena(storage: raw, metadata: slabBuffer, policy: .noHardwareTags),
         heap.provision(typeID: 77, sizeClass: 32, slots: 4)
       else {
         Issue.record("arena setup")
         return
       }
-      let table = AllocatorObjectTable(objects: objectBuffer)
-      body(&heap, table)
+        let table = AllocatorObjectTable(objects: objectBuffer, chargeSlots: chargeBuffer)
+        body(&heap, table)
+      }
     }
   }
 }
@@ -250,9 +253,11 @@ private func withArenaAndTable(
   var slabStorage = [HeapSlab](repeating: HeapSlab(), count: 2)
   var largeSlots = [LargeAllocationSlot](repeating: LargeAllocationSlot(), count: 3)
   var objectSlots = [AllocatorObject](repeating: AllocatorObject(), count: 8)
+  var chargeSlots = [JobChargeSlot](repeating: JobChargeSlot(), count: 4)
   slabStorage.withUnsafeMutableBufferPointer { slabs in
     largeSlots.withUnsafeMutableBufferPointer { largeSlotBuffer in
       objectSlots.withUnsafeMutableBufferPointer { objectBuffer in
+        chargeSlots.withUnsafeMutableBufferPointer { chargeBuffer in
         let smallRaw = UnsafeMutableRawBufferPointer(start: smallMemory, count: 8192)
         let largeRaw = UnsafeMutableRawBufferPointer(start: largeMemory, count: 256 * 1024)
         guard var heap = HeapArena(storage: smallRaw, metadata: slabs, policy: .noHardwareTags),
@@ -262,7 +267,7 @@ private func withArenaAndTable(
           Issue.record("routed allocator setup")
           return
         }
-        let table = AllocatorObjectTable(objects: objectBuffer)
+        let table = AllocatorObjectTable(objects: objectBuffer, chargeSlots: chargeBuffer)
         let tooLargeForSmallOnly = table.allocateRaw(
           size: 65537, alignment: 4096, typeID: 77, job: 9, heap: &heap, context: .anyContext)
         #expect(tooLargeForSmallOnly == nil)
@@ -273,8 +278,10 @@ private func withArenaAndTable(
           Issue.record("small routed allocation")
           return
         }
+        let smallCharge = table.charged(job: 9)
         let smallBackingLarge = table.usesLargeStorage(small)
         let smallHasLargeGuards = large.guardsValidate(small)
+        #expect(smallCharge == 32)
         #expect(smallBackingLarge == false)
         #expect(!smallHasLargeGuards)
         for i in 0..<10 { small.storeBytes(of: UInt8(70 + i), toByteOffset: i, as: UInt8.self) }
@@ -285,8 +292,10 @@ private func withArenaAndTable(
           Issue.record("grow across large boundary")
           return
         }
+        let grownCharge = table.charged(job: 9)
         let grownBackingLarge = table.usesLargeStorage(grown)
         let grownHasLargeGuards = large.guardsValidate(grown)
+        #expect(grownCharge == 77824)
         #expect(grownBackingLarge == true)
         #expect(grownHasLargeGuards)
         for i in 0..<10 {
@@ -301,13 +310,17 @@ private func withArenaAndTable(
           Issue.record("shrink across large boundary")
           return
         }
+        let shrunkCharge = table.charged(job: 9)
         let shrunkBackingLarge = table.usesLargeStorage(shrunk)
+        #expect(shrunkCharge == 32)
         #expect(shrunkBackingLarge == false)
         for i in 0..<10 {
           #expect(shrunk.load(fromByteOffset: i, as: UInt8.self) == UInt8(70 + i))
         }
         let shrunkFreed = table.free(shrunk, heap: &heap, large: &large)
+        let chargeAfterSmallFree = table.charged(job: 9)
         #expect(shrunkFreed)
+        #expect(chargeAfterSmallFree == 0)
 
         guard let counted = table.allocateCounted(
           size: 65537, alignment: 4096, descriptor: 101, typeID: 77, job: 9,
@@ -316,8 +329,10 @@ private func withArenaAndTable(
           Issue.record("counted large allocation")
           return
         }
+        let countedCharge = table.charged(job: 9)
         let countedBackingLarge = table.usesLargeStorage(counted)
         let countedRetained = table.retain(counted)
+        #expect(countedCharge == 77824)
         #expect(countedBackingLarge == true)
         #expect(countedRetained)
         var destroyed = 0
@@ -327,7 +342,10 @@ private func withArenaAndTable(
         #expect(firstRelease == .alive)
         #expect(finalRelease == .destroyed)
         #expect(destroyed == 1)
+        let chargeAfterLargeRelease = table.charged(job: 9)
         #expect(staleRelease == .invalid)
+        #expect(chargeAfterLargeRelease == 0)
+        }
       }
     }
   }
