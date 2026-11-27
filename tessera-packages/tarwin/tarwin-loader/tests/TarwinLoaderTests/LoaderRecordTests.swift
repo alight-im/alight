@@ -262,6 +262,19 @@ final class LoaderRecordTests: XCTestCase {
       XCTAssertFalse(accepts(), "overlap from table \(table)")
       records = pristine
     }
+    records.tables[1] = le(0xc000, 8) + tag
+    records.counts[1] = 1
+    XCTAssertTrue(accepts(), "writable file-backed data is a relocation destination")
+    records.tables[0] = le(0xc000, 8)
+    records.counts[0] = 1
+    XCTAssertFalse(accepts(16), "relative and authenticated writes overlap")
+    records.tables[0] = []
+    records.counts[0] = 0
+    records.tables[1] = le(0x4000, 8) + tag
+    XCTAssertFalse(accepts(), "executable memory is not relocatable data")
+    records.tables[1] = le(0xc008, 8) + tag
+    XCTAssertFalse(accepts(), "relocation needs a complete file-backed slot")
+    records = pristine
     for dest: UInt64 in [0x4000, 0x8010, 0x8028, 0xc000] {
       records.tables[8] = le(dest, 8) + slot
       XCTAssertFalse(accepts())
@@ -365,8 +378,11 @@ final class LoaderRecordTests: XCTestCase {
         }
         let i = InspectedImage(
           entry: 0, notes: ImageNotes(), programHeaders: 64..<232, loaderRecords: s)
-        return r.validImportSlots(i, directory: dir, section: s, machine: ElfMachine.aarch64,
-          scratch: .init(start: nil, count: 0))
+        var work = [UInt8](repeating: 0, count: 8)
+        return work.withUnsafeMutableBytes {
+          r.validImportSlots(i, directory: dir, section: s, machine: ElfMachine.aarch64,
+            scratch: $0)
+        }
       }
     }
     XCTAssertTrue(check())
@@ -444,8 +460,11 @@ final class LoaderRecordTests: XCTestCase {
         }
         let i = InspectedImage(
           entry: 0, notes: ImageNotes(), programHeaders: 64..<176, loaderRecords: s)
-        return r.validImportSlots(i, directory: dir, section: s, machine: ElfMachine.aarch64,
-          scratch: .init(start: nil, count: 0))
+        var work = [UInt8](repeating: 0, count: 8)
+        return work.withUnsafeMutableBytes {
+          r.validImportSlots(i, directory: dir, section: s, machine: ElfMachine.aarch64,
+            scratch: $0)
+        }
       }
     }
     XCTAssertTrue(check())
@@ -463,6 +482,10 @@ final class LoaderRecordTests: XCTestCase {
     file[0x410c] = 46
     set(0x4000 + 192 + 32, 3, 8)
     XCTAssertFalse(check(), "section bytes outnumber feature records")
+    set(0x4000 + 192 + 32, 2, 8)
+    records.tables[1] = le(0x8010, 8) + le(0xabcd_0001, 4)
+    records.counts[1] = 1
+    XCTAssertFalse(check(), "authenticated write overlaps a feature byte")
   }
 
   func testTruncatedOrExtendedRecords() {

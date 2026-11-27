@@ -146,26 +146,102 @@ extension ELFReader {
       }
     }
     let reserved = area.address..<(area.address + UInt64(area.file.count))
+    var writeCount = 0
+    func authorized(_ address: UInt64) -> Bool {
+      for h in stride(
+        from: image.programHeaders.lowerBound, to: image.programHeaders.upperBound, by: 56)
+      where u32(h) == 1 && u32(h + 4) == 6 {
+        let va = u64(h + 16)
+        let size = u64(h + 32)
+        guard address >= va else { continue }
+        if imageContains(size, address - va, 8) { return true }
+      }
+      return false
+    }
+    func storeWrite(_ address: UInt64) -> Bool {
+      guard writeCount < scratch.count / 8 else { return false }
+      scratch.storeBytes(of: address, toByteOffset: writeCount * 8, as: UInt64.self)
+      writeCount += 1
+      return true
+    }
     // No other table may alter the header or a slot (including via RELR).
+    // Relative, authenticated and TLS destinations must be file-backed
+    // writable data; their original bytes are inputs to the relocation.
     var relr = RelativeCursor(anchorSeen: false, nextBase: 0, bits: 0, at: 0, imageSize: .max)
     c = cursor(directory[.relative])
     while let h = c.take(8) {
       guard relr.accept(u64(h)) else { return false }
       while relr.bits != 0 {
         let address = relr.take()
-        if reserved.contains(address) || fieldConflict(address) { return false }
+        if reserved.contains(address) || fieldConflict(address) || !authorized(address)
+          || !storeWrite(address)
+        { return false }
       }
     }
     for k in 0..<3 {
       c = cursor(directory[k == 0 ? .authenticated : (k == 1 ? .tls : .features)])
       while c.pos < c.end {
         guard let h = c.take(8), !reserved.contains(u64(h)), !fieldConflict(u64(h)) else { return false }
+        if k != 2 {
+          guard authorized(u64(h)), storeWrite(u64(h)) else { return false }
+        }
         if k == 2 {
           guard c.text() != nil else { return false }
         } else {
           guard c.take(k == 0 ? 4 : 8) != nil else { return false }
         }
       }
+    }
+    func write(at index: Int) -> UInt64 {
+      scratch.loadUnaligned(fromByteOffset: index * 8, as: UInt64.self)
+    }
+    func put(_ value: UInt64, at index: Int) {
+      scratch.storeBytes(of: value, toByteOffset: index * 8, as: UInt64.self)
+    }
+    func siftDown(_ root: Int, _ count: Int) {
+      var at = root
+      while true {
+        let left = at * 2 + 1
+        guard left < count else { return }
+        var large = left
+        if left + 1 < count, write(at: left + 1) > write(at: left) { large = left + 1 }
+        guard write(at: large) > write(at: at) else { return }
+        let v = write(at: at)
+        put(write(at: large), at: at)
+        put(v, at: large)
+        at = large
+      }
+    }
+    var heap = writeCount / 2
+    while heap > 0 {
+      heap -= 1
+      siftDown(heap, writeCount)
+    }
+    var sorted = writeCount
+    while sorted > 1 {
+      sorted -= 1
+      let v = write(at: 0)
+      put(write(at: sorted), at: 0)
+      put(v, at: sorted)
+      siftDown(0, sorted)
+    }
+    if writeCount > 1 {
+      for i in 1..<writeCount where write(at: i - 1) == write(at: i) { return false }
+    }
+    func wordWritePresent(_ word: UInt64) -> Bool {
+      var lo = 0, hi = writeCount
+      while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        let v = write(at: mid)
+        if v == word { return true }
+        if v < word { lo = mid + 1 } else { hi = mid }
+      }
+      return false
+    }
+    c = cursor(features)
+    while c.pos < c.end {
+      guard let h = c.take(8), !wordWritePresent(u64(h) & ~UInt64(7)), c.text() != nil
+      else { return false }
     }
     return true
   }
