@@ -95,6 +95,21 @@ import Testing
       try writeLoaderCapture(root: root, ref: ref, key: key, collection: id)
     }
     try writeBootCapture(root: root, ref: ref, collection: id)
+    for key in memoryBehaviorNames.keys {
+      try writeMemoryCapture(root: root, ref: ref, key: key, collection: id)
+    }
+    for key in storageBehaviorNames.keys {
+      try writeStorageCapture(root: root, ref: ref, key: key, collection: id)
+    }
+    for key in securityBehaviorNames.keys {
+      try writeSecurityCapture(root: root, ref: ref, key: key, collection: id)
+    }
+    for key in timeBehaviorNames.keys {
+      try writeTimeCapture(root: root, ref: ref, key: key, collection: id)
+    }
+    for key in bootUpdateBehaviorNames.keys {
+      try writeBootUpdateCapture(root: root, ref: ref, key: key, collection: id)
+    }
     for diagnostic in diagnosticDefinitions {
       try makeDiagnosticCoverageCapture(
         root: root, ref: ref, key: diagnostic.key, collection: id)
