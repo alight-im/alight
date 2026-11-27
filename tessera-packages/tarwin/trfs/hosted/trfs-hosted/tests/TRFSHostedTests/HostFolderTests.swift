@@ -237,6 +237,39 @@ final class HostFolderTests: XCTestCase {
     XCTAssertEqual(call(.statFileSystem, 1, out: 16).0, .invalid)
   }
 
+  func testHardLinkCreatesASecondNameInsideTheGrant() throws {
+    let docs = try XCTUnwrap(lookup(1, "docs"))
+    let file = try XCTUnwrap(lookup(docs, "a.txt"))
+    XCTAssertEqual(call(.link, file, other: docs, input: Array("copy.txt".utf8)).0, .ok)
+    let copy = try XCTUnwrap(lookup(docs, "copy.txt"))
+    XCTAssertEqual(readFile(dir + "/docs/copy.txt"), "alpha")
+
+    shares.input = Array("ALPHA".utf8)
+    let writeRecord = FsRecord(
+      op: .write, id: nextID, node: copy, other: 0, offset: 0, input: 1, output: 0,
+      inputBytes: 5, outputBytes: 0)
+    nextID += 1
+    XCTAssertEqual(v.handle(writeRecord, shares: &shares).0, .ok)
+    XCTAssertEqual(readFile(dir + "/docs/a.txt"), "ALPHA", "both names are one file")
+
+    XCTAssertEqual(call(.link, file, other: docs, input: Array("copy.txt".utf8)).0, .exists)
+    XCTAssertEqual(call(.link, docs, other: docs, input: Array("dircopy".utf8)).0, .invalid)
+    let symlinkNode = try XCTUnwrap(lookup(docs, "link"))
+    XCTAssertEqual(call(.link, symlinkNode, other: docs, input: Array("linkcopy".utf8)).0, .invalid)
+    XCTAssertEqual(call(.link, file, other: file, input: Array("bad".utf8)).0, .notDirectory)
+    XCTAssertEqual(call(.link, file, other: docs, input: Array("bad/name".utf8)).0, .invalid)
+
+    let ro = try XCTUnwrap(HostFolderVolume(path: dir, readOnly: true))
+    let roDocs = try XCTUnwrap(id(call(.lookup, 1, input: Array("docs".utf8), out: 8, on: ro).1))
+    let roFile = try XCTUnwrap(id(call(.lookup, roDocs, input: Array("copy.txt".utf8), out: 8, on: ro).1))
+    XCTAssertEqual(
+      call(.link, roFile, other: roDocs, input: Array("ro-copy".utf8), on: ro).0, .readOnly)
+
+    XCTAssertEqual(call(.remove, docs, input: Array("a.txt".utf8)).0, .ok)
+    XCTAssertEqual(call(.read, file, out: 8).0, .notFound)
+    XCTAssertEqual(call(.read, copy, out: 8).1, Array("ALPHA".utf8), "the surviving name keeps the file")
+  }
+
   func testXattrsRoundTrip() throws {
     let docs = try XCTUnwrap(lookup(1, "docs"))
     let file = try XCTUnwrap(lookup(docs, "a.txt"))
