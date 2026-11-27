@@ -11,16 +11,19 @@ public enum ClockUpdate {
 public struct PublishedClocks: ~Copyable {
   private let writer: TimePageWriter
   private let clockResource: UInt64
+  private let powerResource: UInt64
   public private(set) var snapshot: SystemClocks?
 
   @unsafe public init?(
-    freshPage: UnsafeMutableRawBufferPointer, clock: SystemClocks, clockResource: UInt64
+    freshPage: UnsafeMutableRawBufferPointer, clock: SystemClocks, clockResource: UInt64,
+    powerResource: UInt64
   ) {
-    guard clockResource != 0, let writer = TimePageWriter(freshPage: freshPage),
+    guard clockResource != 0, powerResource != 0, let writer = TimePageWriter(freshPage: freshPage),
       writer.publish(clock)
     else { return nil }
     self.writer = consume writer
     self.clockResource = clockResource
+    self.powerResource = powerResource
     snapshot = clock
   }
 
@@ -33,7 +36,8 @@ public struct PublishedClocks: ~Copyable {
     switch change {
     case .stepUTC, .slewUTC, .leap:
       guard resource == clockResource else { return false }
-    case .suspend, .resume: break
+    case .suspend, .resume:
+      guard resource == powerResource else { return false }
     }
     let ok = switch change {
     case .stepUTC(let utc): next.stepUTC(to: utc, counter: counter)
