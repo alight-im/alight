@@ -35,13 +35,17 @@ import Testing
   var slotStorage = [SwapSlot](repeating: SwapSlot(), count: 2)
   slotStorage.withUnsafeMutableBufferPointer { slots in
     var ledger = SwapLedger(slots: slots)
-    guard let first = ledger.publish(compressedBytes: 100, logicalBytes: 4096, tag: 3),
+    guard let first = ledger.publish(compressedBytes: 100, logicalBytes: 4096 + 128, tagged: true),
       let nonceValue = ledger.nonce(first)
     else {
       Issue.record("publish")
       return
     }
     #expect(nonceValue == 1)
+    let metadata = ledger.metadata(first)
+    #expect(metadata?.compressedBytes == 100)
+    #expect(metadata?.logicalBytes == 4096 + 128)
+    #expect(metadata?.tagged == true)
     let retired = ledger.retire(first)
     #expect(retired)
     let secondRetire = ledger.retire(first)

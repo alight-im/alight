@@ -60,6 +60,23 @@ private func withMemorySpace(
     #expect(space.memoryTag(parent, page: 0, granule: 0) == 5)
     #expect(space.memoryTag(parent, page: 0, granule: 1) == 9)
     #expect(space.memoryTag(parent, page: 0, granule: 255) == 14)
+    inputMemory[0] = 88
+    let taggedWrite = space.writeTagged(
+      parent, offset: 0, tag: 5, from: UnsafeRawBufferPointer(start: inputMemory, count: 2))
+    inputMemory[0] = 99
+    let wrongTaggedWrite = space.writeTagged(
+      parent, offset: 0, tag: 6, from: UnsafeRawBufferPointer(start: inputMemory, count: 2))
+    let tagOutputMemory = UnsafeMutablePointer<UInt8>.allocate(capacity: 2)
+    defer { tagOutputMemory.deallocate() }
+    tagOutputMemory[0] = 0
+    tagOutputMemory[1] = 0
+    let tagOutput = UnsafeMutableRawBufferPointer(start: tagOutputMemory, count: 2)
+    let wrongTaggedRead = space.readTagged(parent, offset: 0, tag: 6, into: tagOutput)
+    #expect(taggedWrite && !wrongTaggedWrite && !wrongTaggedRead)
+    #expect(tagOutputMemory[0] == 0 && tagOutputMemory[1] == 0)
+    let taggedRead = space.readTagged(parent, offset: 0, tag: 5, into: tagOutput)
+    #expect(taggedRead)
+    #expect(tagOutputMemory[0] == 88 && tagOutputMemory[1] == 44)
     guard let clone = space.clone(parent) else {
       Issue.record("clone")
       return
