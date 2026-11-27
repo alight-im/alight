@@ -323,6 +323,29 @@ public struct ServerVolume<Link: FsServerLink>: ~Copyable {
     return true
   }
 
+  /// Stage one extended-attribute name. Unlike a path component it is an
+  /// opaque byte string to the namespace layer; zero is excluded because it
+  /// is the set operation's name/value separator and the list operation's
+  /// terminator.
+  private func stageXattrName(_ name: UnsafeRawBufferPointer, at: Int = 0) -> Bool {
+    guard name.count >= 1, at <= input.bytes.count, name.count <= input.bytes.count - at
+    else { return false }
+    for index in 0..<name.count where name[index] == 0 { return false }
+    for index in 0..<name.count { input.bytes[at + index] = name[index] }
+    return true
+  }
+
+  private mutating func damagedVolume() -> ServerVolumeError {
+    _ = disconnect()
+    return .damaged
+  }
+
+  /// One lookup result, ending the volume when the server broke the wire.
+  private mutating func lookupOutcome(_ result: MountedLookupResult) -> MountedLookupResult {
+    if result == .damaged { disconnect() }
+    return result
+  }
+
   // MARK: Names
 
   /// Resolve `relative` under the node `start` by the rule of section 20.4.
@@ -340,7 +363,7 @@ public struct ServerVolume<Link: FsServerLink>: ~Copyable {
     else { return .invalid }
     let link = self.link
     while true {
-      if let result = walking.result { return result }
+      if let result = walking.result { return lookupOutcome(result) }
       var seen: FsEvent?
       let outcome = walking.publish(to: &session, grant: { link.grant($0) }, events: { seen = $0 })
       if let seen { link.observe(seen) }
@@ -354,7 +377,7 @@ public struct ServerVolume<Link: FsServerLink>: ~Copyable {
         }
       case .rejected:
         // The walk ended without a request, or a grant was refused.
-        if let result = walking.result { return result }
+        if let result = walking.result { return lookupOutcome(result) }
         _ = link.revoke(input: input.id, output: output.id)
         disconnect()
         return .unmounted
@@ -383,7 +406,9 @@ public struct ServerVolume<Link: FsServerLink>: ~Copyable {
     switch call(.getAttributes, node: node, room: FsEntry.maximumNameBytes + 24) {
     case .failure(let error): return .failure(error)
     case .success(let count):
-      guard let entry = entry(count), entry.id == node else { return .failure(.damaged) }
+      guard let entry = entry(count), entry.id == node else {
+        return .failure(damagedVolume())
+      }
       return .success(
         MountedNode(volume: volume, epoch: epoch, node: node, type: entry.type, size: entry.size))
     }
@@ -401,7 +426,7 @@ public struct ServerVolume<Link: FsServerLink>: ~Copyable {
     case .success(0): return .success(nil)
     case .success(let count):
       guard let entry = entry(count), entry.id != 0, entry.nameCount >= 1 else {
-        return .failure(.damaged)
+        return .failure(damagedVolume())
       }
       return .success(entry)
     }
@@ -415,7 +440,7 @@ public struct ServerVolume<Link: FsServerLink>: ~Copyable {
     switch call(.create, node: parent, offset: directory ? 2 : 1, sent: name.count, room: 8) {
     case .failure(let error): return .failure(error)
     case .success(let count):
-      guard count == 8, word() != 0 else { return .failure(.damaged) }
+      guard count == 8, word() != 0 else { return .failure(damagedVolume()) }
       return .success(word())
     }
   }
@@ -521,6 +546,84 @@ public struct ServerVolume<Link: FsServerLink>: ~Copyable {
     return nil
   }
 
+  // MARK: Extended attributes
+
+  /// The exact value of the extended attribute `name` of `node`. The value
+  /// is opaque and may hold zero bytes. `value` must offer at least one
+  /// byte of output-share room even when the attribute's value is empty;
+  /// the answer is the produced byte count. Too small a buffer is the
+  /// server's `noSpace`, never a prefix.
+  public mutating func getXattr(
+    of node: UInt64, name: UnsafeRawBufferPointer, into value: UnsafeMutableRawBufferPointer
+  ) -> Result<Int, ServerVolumeError> {
+    guard value.count > 0, value.count <= output.bytes.count, stageXattrName(name)
+    else { return .failure(.invalid) }
+    switch call(.getXattr, node: node, sent: name.count, room: value.count) {
+    case .failure(let error): return .failure(error)
+    case .success(let count):
+      guard count <= value.count else { return .failure(damagedVolume()) }
+      for index in 0..<count { value[index] = output.bytes[index] }
+      return .success(count)
+    }
+  }
+
+  /// Create or replace the extended attribute `name` of `node` with the
+  /// opaque bytes `value`. The wire input is the name, one zero separator
+  /// and the exact value; the staging bytes are scrubbed when the request
+  /// ends because attribute values are not the server's to retain.
+  public mutating func setXattr(
+    on node: UInt64, name: UnsafeRawBufferPointer, value: UnsafeRawBufferPointer
+  ) -> ServerVolumeError? {
+    guard name.count < input.bytes.count,
+      value.count <= input.bytes.count - name.count - 1,
+      stageXattrName(name)
+    else { return .invalid }
+    input.bytes[name.count] = 0
+    for index in 0..<value.count { input.bytes[name.count + 1 + index] = value[index] }
+    let sent = name.count + 1 + value.count
+    defer { for index in 0..<sent { input.bytes[index] = 0 } }
+    if case .failure(let error) = call(.setXattr, node: node, sent: sent) { return error }
+    return nil
+  }
+
+  /// Remove the extended attribute `name` of `node`.
+  public mutating func removeXattr(
+    from node: UInt64, name: UnsafeRawBufferPointer
+  ) -> ServerVolumeError? {
+    guard stageXattrName(name) else { return .invalid }
+    let sent = name.count
+    defer { for index in 0..<sent { input.bytes[index] = 0 } }
+    if case .failure(let error) = call(.removeXattr, node: node, sent: sent) { return error }
+    return nil
+  }
+
+  /// Every extended-attribute name of `node`, each terminated by zero in
+  /// the exact order the server returned. An empty list produces zero
+  /// bytes. The wire stream is validated before any of it reaches the
+  /// caller: every name is nonempty and terminated.
+  public mutating func listXattrs(
+    of node: UInt64, into names: UnsafeMutableRawBufferPointer
+  ) -> Result<Int, ServerVolumeError> {
+    guard names.count > 0, names.count <= output.bytes.count else { return .failure(.invalid) }
+    switch call(.listXattr, node: node, room: names.count) {
+    case .failure(let error): return .failure(error)
+    case .success(let count):
+      guard count <= names.count else { return .failure(damagedVolume()) }
+      if count != 0 {
+        var at = 0
+        while at < count {
+          let start = at
+          while at < count, output.bytes[at] != 0 { at += 1 }
+          guard at < count, at != start else { return .failure(damagedVolume()) }
+          at += 1
+        }
+        guard at == count else { return .failure(damagedVolume()) }
+      }
+      for index in 0..<count { names[index] = output.bytes[index] }
+      return .success(count)
+    }
+  }
+
   /// Preallocate, punch a hole in or zero `length` bytes of the file `node`
   /// at `offset` (Appendix A.5, decision ST-084): the input share is the
   /// length and the options of LibTessera's `AllocateOptions`. A server
@@ -566,7 +669,7 @@ public struct ServerVolume<Link: FsServerLink>: ~Copyable {
         let found = FsVolumeStatistics(
           bytes: UnsafeBufferPointer(
             start: output.bytes.baseAddress?.assumingMemoryBound(to: UInt8.self), count: 64))
-      else { return .failure(.damaged) }
+      else { return .failure(damagedVolume()) }
       return .success(found)
     }
   }

@@ -20,6 +20,12 @@ private final class WatchServer {
   var payloads: [[UInt8]] = []
   var mode = Mode.events
   var seen: [TRFS.FsRecord] = []
+  var xattrs: [UInt64: [[UInt8]: [UInt8]]] = [:]
+  /// The node a lookup answers, including zero when a test makes the server
+  /// answer a malformed node number. Nil is an ordinary missing name.
+  var lookupNode: UInt64?
+  /// When set, the exact malformed or controlled list stream to return.
+  var listXattrBytes: [UInt8]?
 
   init(requests: consuming RingEndpoint, replies: consuming RingEndpoint) {
     self.requests = requests
@@ -46,6 +52,13 @@ private final class WatchServer {
     }
     for (index, byte) in bytes.enumerated() { buffer[index] = byte }
     return true
+  }
+
+  private func inputBytes(for request: TRFS.FsRecord, link: WatchServerLink) -> [UInt8]? {
+    guard request.input == 1, let share = link.granted[request.input], !share.writable,
+      share.length == request.inputBytes, Int(request.inputBytes) <= link.input.count
+    else { return nil }
+    return (0..<Int(request.inputBytes)).map { link.input[$0] }
   }
 
   private func finishWatch(_ request: TRFS.FsRecord, link: WatchServerLink) -> Bool {
@@ -83,6 +96,58 @@ private final class WatchServer {
       let bytes = entry.bytes()
       guard write(bytes, for: request, link: link) else { return false }
       return reply(request, status: .ok, produced: UInt32(bytes.count))
+    case .lookup:
+      guard let input = inputBytes(for: request, link: link), !input.isEmpty
+      else { return reply(request, status: .invalid, produced: 0) }
+      guard let id = lookupNode else { return reply(request, status: .notFound, produced: 0) }
+      var bytes = [UInt8](repeating: 0, count: 8)
+      for index in 0..<8 { bytes[index] = UInt8(truncatingIfNeeded: id >> (index * 8)) }
+      guard write(bytes, for: request, link: link) else { return false }
+      return reply(request, status: .ok, produced: UInt32(bytes.count))
+    case .getXattr:
+      guard let input = inputBytes(for: request, link: link), !input.isEmpty,
+        !input.contains(0)
+      else { return reply(request, status: .invalid, produced: 0) }
+      guard let value = xattrs[request.node]?[input] else {
+        return reply(request, status: .notFound, produced: 0)
+      }
+      guard value.count <= Int(request.outputBytes) else {
+        return reply(request, status: .noSpace, produced: 0)
+      }
+      guard write(value, for: request, link: link) else { return false }
+      return reply(request, status: .ok, produced: UInt32(value.count))
+    case .setXattr:
+      guard let input = inputBytes(for: request, link: link),
+        let separator = input.firstIndex(of: 0), separator != input.startIndex
+      else { return reply(request, status: .invalid, produced: 0) }
+      let name = Array(input[..<separator])
+      let value = Array(input[(separator + 1)...])
+      xattrs[request.node, default: [:]][name] = value
+      return reply(request, status: .ok, produced: 0)
+    case .listXattr:
+      let packed: [UInt8]
+      if let listXattrBytes {
+        packed = listXattrBytes
+      } else {
+        let names = (xattrs[request.node] ?? [:]).keys.sorted {
+          $0.lexicographicallyPrecedes($1)
+        }
+        packed = names.flatMap { $0 + [0] }
+      }
+      guard packed.count <= Int(request.outputBytes) else {
+        return reply(request, status: .noSpace, produced: 0)
+      }
+      guard write(packed, for: request, link: link) else { return false }
+      return reply(request, status: .ok, produced: UInt32(packed.count))
+    case .removeXattr:
+      guard let input = inputBytes(for: request, link: link), !input.isEmpty,
+        !input.contains(0)
+      else { return reply(request, status: .invalid, produced: 0) }
+      guard xattrs[request.node]?[input] != nil else {
+        return reply(request, status: .notFound, produced: 0)
+      }
+      xattrs[request.node]?[input] = nil
+      return reply(request, status: .ok, produced: 0)
     default:
       return reply(request, status: .unsupported, produced: 0)
     }
@@ -277,6 +342,163 @@ final class ServerWatchTests: XCTestCase {
       XCTAssertEqual(volume.sync(volume.root), .unmounted)
       XCTAssertTrue(volume.lost)
       XCTAssertEqual(volume.sync(volume.root), .unmounted)
+    }
+  }
+
+  /// The kernel mount speaks all four extended-attribute operations of
+  /// Appendix A.5: values are opaque bytes, lists are validated before
+  /// delivery, and set/remove input leaves nothing in the private stage.
+  func testServerXattrsRoundTripThroughKernelMount() throws {
+    try withServerVolume { volume, server, link in
+      let nameBytes = Array("user.tarwin".utf8)
+      let valueBytes: [UInt8] = [0, 1, 2, 0, 255]
+      let name = UnsafeMutableRawBufferPointer.allocate(byteCount: nameBytes.count, alignment: 1)
+      let value = UnsafeMutableRawBufferPointer.allocate(byteCount: valueBytes.count, alignment: 1)
+      let output = UnsafeMutableRawBufferPointer.allocate(byteCount: 64, alignment: 1)
+      defer {
+        name.deallocate()
+        value.deallocate()
+        output.deallocate()
+      }
+      for (index, byte) in nameBytes.enumerated() { name[index] = byte }
+      for (index, byte) in valueBytes.enumerated() { value[index] = byte }
+      output.initializeMemory(as: UInt8.self, repeating: 0xaa)
+
+      XCTAssertNil(
+        volume.setXattr(
+          on: 1, name: UnsafeRawBufferPointer(name), value: UnsafeRawBufferPointer(value)))
+      let setRecord = server.seen.last
+      XCTAssertEqual(setRecord?.op, .setXattr)
+      XCTAssertEqual(setRecord?.node, 1)
+      XCTAssertEqual(setRecord?.inputBytes, UInt32(nameBytes.count + 1 + valueBytes.count))
+      for index in 0..<(nameBytes.count + 1 + valueBytes.count) {
+        XCTAssertEqual(link.input[index], 0, "set input left at \(index)")
+      }
+
+      switch volume.getXattr(of: 1, name: UnsafeRawBufferPointer(name), into: output) {
+      case .failure(let error): XCTFail("getXattr failed: \(error)")
+      case .success(let count):
+        XCTAssertEqual(count, valueBytes.count)
+        XCTAssertEqual(Array(UnsafeRawBufferPointer(output).prefix(count)), valueBytes)
+      }
+      let getRecord = server.seen.last
+      XCTAssertEqual(getRecord?.op, .getXattr)
+      XCTAssertEqual(getRecord?.inputBytes, UInt32(nameBytes.count))
+      XCTAssertEqual(getRecord?.outputBytes, 64)
+
+      switch volume.listXattrs(of: 1, into: output) {
+      case .failure(let error): XCTFail("listXattrs failed: \(error)")
+      case .success(let count):
+        XCTAssertEqual(count, nameBytes.count + 1)
+        XCTAssertEqual(Array(UnsafeRawBufferPointer(output).prefix(count)), nameBytes + [0])
+      }
+
+      let small = UnsafeMutableRawBufferPointer.allocate(byteCount: 2, alignment: 1)
+      defer { small.deallocate() }
+      switch volume.getXattr(of: 1, name: UnsafeRawBufferPointer(name), into: small) {
+      case .failure(.status(.noSpace)): break
+      case .failure(let error): XCTFail("short value buffer: \(error)")
+      case .success(let count): XCTFail("short value buffer returned \(count)")
+      }
+
+      XCTAssertNil(
+        volume.removeXattr(from: 1, name: UnsafeRawBufferPointer(name)))
+      switch volume.getXattr(of: 1, name: UnsafeRawBufferPointer(name), into: output) {
+      case .failure(.status(.notFound)): break
+      case .failure(let error): XCTFail("removed attribute: \(error)")
+      case .success(let count): XCTFail("removed attribute returned \(count)")
+      }
+    }
+  }
+
+  /// A zero-length extended-attribute value is exact data, not absence.
+  func testServerXattrEmptyValueAndEmptyList() throws {
+    try withServerVolume { volume, _, _ in
+      let nameBytes = Array("user.empty".utf8)
+      let name = UnsafeMutableRawBufferPointer.allocate(byteCount: nameBytes.count, alignment: 1)
+      let output = UnsafeMutableRawBufferPointer.allocate(byteCount: 8, alignment: 1)
+      defer {
+        name.deallocate()
+        output.deallocate()
+      }
+      for (index, byte) in nameBytes.enumerated() { name[index] = byte }
+
+      XCTAssertNil(
+        volume.setXattr(
+          on: 1, name: UnsafeRawBufferPointer(name),
+          value: UnsafeRawBufferPointer(start: nil, count: 0)))
+      switch volume.getXattr(of: 1, name: UnsafeRawBufferPointer(name), into: output) {
+      case .failure(let error): XCTFail("empty value: \(error)")
+      case .success(let count): XCTAssertEqual(count, 0)
+      }
+      XCTAssertNil(volume.removeXattr(from: 1, name: UnsafeRawBufferPointer(name)))
+      switch volume.listXattrs(of: 1, into: output) {
+      case .failure(let error): XCTFail("empty list: \(error)")
+      case .success(let count): XCTAssertEqual(count, 0)
+      }
+    }
+  }
+
+  /// A malformed lookup answer is server damage too: the operation reports
+  /// the damage and the volume is ended before any later request.
+  func testMalformedLookupAnswerEndsTheVolume() throws {
+    try withServerVolume { volume, server, _ in
+      server.lookupNode = 0
+      let path = UnsafeMutableRawBufferPointer.allocate(byteCount: 1, alignment: 1)
+      defer { path.deallocate() }
+      path[0] = 120
+      XCTAssertEqual(
+        volume.lookup(from: 1, relative: UnsafeRawBufferPointer(path), followLinks: true),
+        .damaged)
+      XCTAssertTrue(volume.lost)
+      XCTAssertEqual(volume.sync(volume.root), .unmounted)
+    }
+  }
+
+  /// A malformed list is server damage and ends the volume; none of its
+  /// prefix is delivered as if it were a shorter valid list.
+  func testMalformedXattrListEndsTheVolume() throws {
+    try withServerVolume { volume, server, _ in
+      let output = UnsafeMutableRawBufferPointer.allocate(byteCount: 32, alignment: 1)
+      defer { output.deallocate() }
+      output.initializeMemory(as: UInt8.self, repeating: 0xaa)
+      server.listXattrBytes = Array("good".utf8) + [0] + Array("unterminated".utf8)
+      switch volume.listXattrs(of: 1, into: output) {
+      case .failure(.damaged): break
+      case .failure(let error): XCTFail("malformed list: \(error)")
+      case .success(let count): XCTFail("malformed list returned \(count)")
+      }
+      XCTAssertTrue(volume.lost)
+      XCTAssertTrue(output.allSatisfy { $0 == 0xaa })
+      XCTAssertEqual(volume.sync(volume.root), .unmounted)
+    }
+  }
+
+  /// Locally invalid extended-attribute names never reach the server.
+  func testInvalidXattrNameNeverReachesServer() throws {
+    try withServerVolume { volume, server, _ in
+      let output = UnsafeMutableRawBufferPointer.allocate(byteCount: 8, alignment: 1)
+      defer { output.deallocate() }
+      let bad: [UInt8] = [65, 0]
+      let empty = UnsafeRawBufferPointer(start: nil, count: 0)
+      bad.withUnsafeBytes { name in
+        switch volume.getXattr(of: 1, name: name, into: output) {
+        case .failure(.invalid): break
+        case .failure(let error): XCTFail("zero inside name: \(error)")
+        case .success(let count): XCTFail("zero inside name returned \(count)")
+        }
+        XCTAssertEqual(
+          volume.setXattr(on: 1, name: name, value: empty), .invalid)
+        XCTAssertEqual(volume.removeXattr(from: 1, name: name), .invalid)
+      }
+      switch volume.getXattr(of: 1, name: empty, into: output) {
+      case .failure(.invalid): break
+      case .failure(let error): XCTFail("empty name: \(error)")
+      case .success(let count): XCTFail("empty name returned \(count)")
+      }
+      XCTAssertFalse(server.seen.contains {
+        $0.op == .getXattr || $0.op == .setXattr || $0.op == .removeXattr
+      })
     }
   }
 }
