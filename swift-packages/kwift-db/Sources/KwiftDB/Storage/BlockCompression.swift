@@ -1,8 +1,12 @@
 import Foundation
 
 // KCode builds alias Compression to the KCompression module, whose pure-Swift
-// codec beats the system framework on every measured input.
-import Compression
+// codec beats the system framework on every measured input. Where no
+// Compression module exists (Linux), blocks are written raw and LZ4 blocks
+// written elsewhere are read with `LZ4BlockDecoder`.
+#if canImport(Compression)
+  import Compression
+#endif
 
 /// The stored form of a KIRADB02 data block: a codec tag and its payload.
 ///
@@ -19,6 +23,18 @@ internal enum BlockCompression {
 
   /// Encodes a finished data block for the table file.
   static func store(_ block: Data) -> Data {
+    #if canImport(Compression)
+      if let compressed = lz4(block) { return compressed }
+    #endif
+    var raw = Data()
+    raw.append(tagRaw)
+    raw.append(block)
+    return raw
+  }
+
+  #if canImport(Compression)
+  /// The LZ4 stored form, or nil when it would not be smaller than raw.
+  private static func lz4(_ block: Data) -> Data? {
     let source = Array(block)
     if source.count > 1 {
       var compressed = [UInt8](repeating: 0, count: source.count)
@@ -42,11 +58,9 @@ internal enum BlockCompression {
         return prefix
       }
     }
-    var raw = Data()
-    raw.append(tagRaw)
-    raw.append(block)
-    return raw
+    return nil
   }
+  #endif
 
   /// Recovers a data block's encoded bytes from its stored form.
   static func load(_ stored: Data) throws -> Data {
@@ -57,6 +71,12 @@ internal enum BlockCompression {
     case tagLZ4:
       let rawLength = try reader.readLength()
       let compressed = try reader.readBytes(count: stored.count - reader.offset)
+      #if !canImport(Compression)
+        guard let decoded = LZ4BlockDecoder.decode(Array(compressed), decodedLength: rawLength) else {
+          throw KwiftDBError.corruptStorage("compressed data block failed to decode")
+        }
+        return Data(decoded)
+      #else
       var decoded = [UInt8](repeating: 0, count: rawLength)
       let count = compressed.withUnsafeBufferPointer { input in
         decoded.withUnsafeMutableBufferPointer { output in
@@ -73,6 +93,7 @@ internal enum BlockCompression {
         throw KwiftDBError.corruptStorage("compressed data block failed to decode")
       }
       return Data(decoded)
+      #endif
     case let tag:
       throw KwiftDBError.corruptStorage("unknown data block codec tag \(tag)")
     }
