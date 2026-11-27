@@ -21,6 +21,51 @@ public struct KiosTree: Sendable {
   /// The framework packages in the tree, sorted by name.
   public var packages: [URL] { Self.packages(in: url) }
 
+  /// An Apple underscore-prefixed SwiftUI integration module. Apple ships
+  /// this API as a module separate from its framework, while the KiOS
+  /// framework module carries the implementation; the SDK umbrella can build
+  /// a small re-export module when the framework package does not already
+  /// ship one. These modules must not become `-module-alias` entries: the
+  /// compiler rejects two aliases with the same underlying module, and the
+  /// framework itself is already aliased.
+  struct AppleSwiftUIIntegrationModule: Sendable, Equatable {
+    /// The Apple module name source imports, such as `_PhotosUI_SwiftUI`.
+    var module: String
+    /// The KiOS product holding the implementation.
+    var frameworkProduct: String
+    /// The KiOS package providing `frameworkProduct`.
+    var frameworkPackage: String
+  }
+
+  /// The SwiftUI integration modules Harmony's dependency graph imports.
+  static let appleSwiftUIIntegrationModules: [AppleSwiftUIIntegrationModule] = [
+    AppleSwiftUIIntegrationModule(
+      module: "_AuthenticationServices_SwiftUI",
+      frameworkProduct: "KAuthenticationServices",
+      frameworkPackage: "KAuthenticationServices"),
+    AppleSwiftUIIntegrationModule(
+      module: "_PhotosUI_SwiftUI",
+      frameworkProduct: "KPhotosUI",
+      frameworkPackage: "KPhotosUI"),
+  ]
+
+  /// The integration modules missing from an umbrella graph whose included
+  /// products are `productsByPackage` (keyed by package directory name). A
+  /// module is generated only when its framework product is in the graph and
+  /// no included package already ships a product with the integration
+  /// module's name, as KAuthenticationServices presently does.
+  static func missingAppleSwiftUIIntegrationModules(
+    productsByPackage: [String: [String]]
+  ) -> [AppleSwiftUIIntegrationModule] {
+    appleSwiftUIIntegrationModules.filter { integration in
+      guard productsByPackage[integration.frameworkPackage]?.contains(integration.frameworkProduct) == true
+      else { return false }
+      return !productsByPackage.values.contains { products in
+        products.contains(integration.module)
+      }
+    }
+  }
+
   /// The packages whose target interface trees a built module set stages.
   /// Besides the built frameworks, open-source Foundation, its C shims and
   /// the other support packages the umbrella graph compiles live under
@@ -268,8 +313,9 @@ public struct KiosTree: Sendable {
   }
 
   /// Writes `<tree>/.kcode/sdk-umbrella/Package.swift`: one executable-free
-  /// package whose single target depends on every library product of every
-  /// framework package. Answers its directory and the packages it covers.
+  /// package whose umbrella target depends on every library product of every
+  /// framework package, plus any missing SwiftUI integration re-export
+  /// targets. Answers its directory and the packages it covers.
   func umbrellaPackage(using driver: SwiftPMDriver, excluding: Set<String> = []) async throws
     -> (directory: URL, packages: [String])
   {
@@ -278,6 +324,8 @@ public struct KiosTree: Sendable {
     try FileManager.default.createDirectory(at: sources, withIntermediateDirectories: true)
     var packageLines: [String] = []
     var productLines: [String] = []
+    var productsByPackage: [String: [String]] = [:]
+    var conditionsByPackage: [String: String] = [:]
     var names: [String] = []
     for package in packages where !excluding.contains(package.lastPathComponent) {
       let libraries = try await libraryProducts(of: package, using: driver)
@@ -289,11 +337,41 @@ public struct KiosTree: Sendable {
       let condition = try ProjectConfig.load(for: package)?.sdkPlatforms.map { platforms in
         ", condition: .when(platforms: [\(platforms.map { ".\($0)" }.joined(separator: ", "))])"
       } ?? ""
+      conditionsByPackage[identity] = condition
       for product in libraries {
         productLines.append("        .product(name: \"\(product)\", package: \"\(identity)\"\(condition)),")
       }
+      productsByPackage[identity] = libraries
       names.append(identity)
     }
+
+    let integrationModules = Self.missingAppleSwiftUIIntegrationModules(productsByPackage: productsByPackage)
+    let targetDependencyLines = productLines + integrationModules.map { "        \"\($0.module)\"," }
+    var targetBlocks = [
+      """
+          .target(
+            name: "KiOSSDK",
+            dependencies: [
+      \(targetDependencyLines.joined(separator: "\n"))
+            ]
+          )
+      """
+    ]
+    for integration in integrationModules {
+      let condition = conditionsByPackage[integration.frameworkPackage] ?? ""
+      targetBlocks.append(
+        """
+            .target(
+              name: "\(integration.module)",
+              dependencies: [
+                .product(
+                  name: "\(integration.frameworkProduct)", package: "\(integration.frameworkPackage)"\(condition))
+              ],
+              path: "Sources/\(integration.module)"
+            )
+        """)
+    }
+
     let manifest = """
       // swift-tools-version: 6.4
       // Generated by `kcode kios build`: builds the whole KiOS tree as one graph.
@@ -306,12 +384,7 @@ public struct KiosTree: Sendable {
       \(packageLines.joined(separator: "\n"))
         ],
         targets: [
-          .target(
-            name: "KiOSSDK",
-            dependencies: [
-      \(productLines.joined(separator: "\n"))
-            ]
-          )
+      \(targetBlocks.joined(separator: ",\n"))
         ]
       )
 
@@ -319,6 +392,24 @@ public struct KiosTree: Sendable {
     try Data(manifest.utf8).write(to: directory.appending(path: "Package.swift"))
     try Data("// Generated: the umbrella's only source; the SDK is its dependencies.\n".utf8)
       .write(to: sources.appending(path: "KiOSSDK.swift"))
+    for integration in Self.appleSwiftUIIntegrationModules {
+      let integrationSources = directory.appending(
+        path: "Sources/\(integration.module)", directoryHint: .isDirectory)
+      if integrationModules.contains(integration) {
+        try FileManager.default.createDirectory(at: integrationSources, withIntermediateDirectories: true)
+        try Data("""
+          // Generated: Apple ships this SwiftUI integration as a separate module,
+          // while KiOS keeps its API in the framework module re-exported here.
+          @_exported import \(integration.frameworkProduct)
+
+          """.utf8).write(to: integrationSources.appending(path: "Exports.swift"))
+      } else if FileManager.default.fileExists(atPath: integrationSources.path) {
+        // A framework that grows this product itself replaces the generated
+        // target; remove the stale generated source so the umbrella directory
+        // continues to describe exactly one implementation.
+        try FileManager.default.removeItem(at: integrationSources)
+      }
+    }
     return (directory, names)
   }
 

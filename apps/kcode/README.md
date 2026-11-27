@@ -84,7 +84,9 @@ line can still override: `Toolchain`, `SDK`, `Scheme`, `Configuration`,
 config's `KiOSTree`, or a `kios/` beside the package or any ancestor —
 and `kcode kios build --out <path>` builds every `K*` package and
 collects its `.swiftmodule`s into `<sdk>/usr/lib/kios` (writing an
-`SDKSettings.klist` when the SDK has none). C targets' public header
+`SDKSettings.klist` when the SDK has none), including generated re-export
+modules for Apple's underscore-prefixed SwiftUI integration surface when a
+framework package does not already ship one. C targets' public header
 trees and module maps go into the module set's `ClangModules` directory,
 including every vendored `ThirdParty` package's interface trees and the
 maps SwiftPM generates for C targets without a checked-in map; generated
@@ -186,10 +188,11 @@ no second destination there is nothing to strip.
 
 Apple framework imports are aliased to KiOS by default
 (`-module-alias SwiftUI=KwiftUI`, `UIKit=KUIKit`, …). Apple's
-underscore-prefixed SwiftUI integration modules are aliased to the K framework
-holding that API (`_AuthenticationServices_SwiftUI=KAuthenticationServices`,
-`_PhotosUI_SwiftUI=KPhotosUI`). An alias is emitted
-only when its K module is resolvable: declared in the package's
+underscore-prefixed SwiftUI integration modules are real modules rather than
+aliases: `kcode kios build` adds any missing `_AuthenticationServices_SwiftUI`
+or `_PhotosUI_SwiftUI` re-export target to the framework-set umbrella, since
+the compiler rejects two aliases sharing one underlying K module. An alias
+is emitted only when its K module is resolvable: declared in the package's
 dependency graph, found under `--kios-modules <dir>` (added to the
 compiler's and linker's search path), or shipped inside the resolved
 SDK or toolchain at `usr/lib/kios` — the directory KiOS carries its
