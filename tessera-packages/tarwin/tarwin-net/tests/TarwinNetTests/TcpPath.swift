@@ -187,16 +187,32 @@ final class TcpPathTests: XCTestCase {
         let headers = try XCTUnwrap(write(path, referenced: payload.count))
         XCTAssertEqual(headers.count, path.headerLength(optionBytes: 0))
         // The publisher adds the payload's sum to the field and complements.
-        var packet = headers + payload
-        let at = path.ip + 16
-        let partial = UInt32(headers[at]) << 8 | UInt32(headers[at + 1])
-        let value = 0xffff ^ sum(payload[...], partial)
-        packet[at] = UInt8(value >> 8)
-        packet[at + 1] = UInt8(value & 0xff)
+        var completedHeaders = headers
+        completedHeaders.withUnsafeMutableBytes { raw in
+          XCTAssertTrue(completeReferencedChecksum(raw, payloadSum: sum(payload[...])))
+        }
+        let packet = completedHeaders + payload
         let segment = try XCTUnwrap(packet.withPacketBytes { parseTcpSegment($0) })
         XCTAssertEqual(segment.payload.count, payload.count)
         XCTAssertEqual(packet, try XCTUnwrap(write(path, data: payload)))
       }
+    }
+  }
+
+  func testReferencedChecksumRefusesAHeaderItCannotProve() throws {
+    let good = try XCTUnwrap(write(v4, referenced: 1))
+    for cut in [0, 19, v4.ip + 19] {
+      var bad = Array(good[..<min(cut, good.count)])
+      let before = bad
+      bad.withUnsafeMutableBytes { raw in
+        XCTAssertFalse(completeReferencedChecksum(raw, payloadSum: 1))
+      }
+      XCTAssertEqual(bad, before)
+    }
+    var unknown = good
+    unknown[0] = 0x50
+    unknown.withUnsafeMutableBytes { raw in
+      XCTAssertFalse(completeReferencedChecksum(raw, payloadSum: 1))
     }
   }
 

@@ -154,6 +154,42 @@ public struct TcpPath: Equatable {
   }
 }
 
+/// Finish the TCP checksum of a segment whose payload is transmitted by
+/// reference. The checksum field already holds the folded, uncomplemented
+/// sum of the pseudo-header and the header bytes (`writeSegment` with
+/// `referencedBytes`); the referenced payload's folded sum joins it exactly
+/// once and the result is complemented in place. False, changing nothing,
+/// when the bytes are not at least one IPv4 or IPv6 TCP header. The payload
+/// sum may be in the 17-bit folded form `sumBytes` returns.
+@discardableResult
+func completeReferencedChecksum(
+  _ header: UnsafeMutableRawBufferPointer, payloadSum: UInt32
+) -> Bool {
+  guard header.count >= 20 else { return false }
+  let first = header.load(fromByteOffset: 0, as: UInt8.self)
+  let ip: Int
+  switch first >> 4 {
+  case 4:
+    ip = Int(first & 0x0f) * 4
+    guard ip >= 20 else { return false }
+  case 6:
+    ip = 40
+  default:
+    return false
+  }
+  guard header.count >= ip + 20 else { return false }
+  let high = header.load(fromByteOffset: ip + 16, as: UInt8.self)
+  let low = header.load(fromByteOffset: ip + 17, as: UInt8.self)
+  var sum = UInt32(high) << 8 | UInt32(low)
+  sum += (payloadSum & 0xffff) + (payloadSum >> 16)
+  sum = (sum & 0xffff) + (sum >> 16)
+  sum = (sum & 0xffff) + (sum >> 16)
+  let final = 0xffff ^ sum
+  header.storeBytes(of: UInt8(final >> 8), toByteOffset: ip + 16, as: UInt8.self)
+  header.storeBytes(of: UInt8(final & 0xff), toByteOffset: ip + 17, as: UInt8.self)
+  return true
+}
+
 /// One segment as a connection hands it to its transmit path: the bytes it
 /// wrote and what the transmit path must know to send them. A view like
 /// `PacketBytes`, valid for the length of the call it is given to.

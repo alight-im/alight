@@ -32,17 +32,13 @@ public struct StreamSendSource {
 }
 
 /// Add a payload sum to a header whose TCP checksum field holds the folded,
-/// not complemented sum of everything before the payload.
+/// not complemented sum of everything before the payload. The mutation is
+/// the kernel-profile primitive in TcpPath.swift; this array form is the
+/// hosted zero-copy bridge's adapter.
 func completeReferencedChecksum(_ header: inout [UInt8], payloadSum: UInt32) {
-  let ip = header[0] >> 4 == 4 ? Int(header[0] & 0x0f) * 4 : 40
-  guard header.count >= ip + 20 else { return }
-  var sum = (UInt32(header[ip + 16]) << 8 | UInt32(header[ip + 17])) + (payloadSum & 0xffff)
-    + (payloadSum >> 16)
-  sum = (sum & 0xffff) + (sum >> 16)
-  sum = (sum & 0xffff) + (sum >> 16)
-  let final = 0xffff ^ sum
-  header[ip + 16] = UInt8(final >> 8)
-  header[ip + 17] = UInt8(final & 0xff)
+  header.withUnsafeMutableBytes { raw in
+    _ = completeReferencedChecksum(raw, payloadSum: payloadSum)
+  }
 }
 
 extension NetWorker {
