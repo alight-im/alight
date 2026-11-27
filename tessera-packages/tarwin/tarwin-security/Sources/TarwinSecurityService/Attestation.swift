@@ -33,11 +33,6 @@ public struct AttestationMeasurementCatalog {
   }
 }
 
-public enum InstallationKind: Equatable {
-  case certified
-  case standard
-}
-
 public struct InstallationMode: Equatable {
   public let kind: InstallationKind
   public let developerMode: Bool
@@ -47,6 +42,17 @@ public struct InstallationMode: Equatable {
     self.kind = kind
     self.developerMode = developerMode
     self.debugImage = debugImage
+  }
+
+  /// The installation mode the boot chain measured (section 25.5 rule 3).
+  /// Secure Boot and soft reboot remain boot evidence for the kernel and
+  /// measurements; the attestation mode carries exactly the three facts
+  /// section 25.6 names: installation kind, developer mode and debug image.
+  public init(bootSecurity: BootSecurityState) {
+    self.init(
+      kind: bootSecurity.installationKind,
+      developerMode: bootSecurity.developerMode,
+      debugImage: bootSecurity.debugImage)
   }
 }
 

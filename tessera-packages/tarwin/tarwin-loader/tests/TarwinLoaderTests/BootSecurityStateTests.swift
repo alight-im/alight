@@ -37,4 +37,31 @@ final class BootSecurityStateTests: XCTestCase {
       XCTAssertNil(LoaderBootSecurityState(byte: 0x1f | bit))
     }
   }
+
+  func testSignerAdmissionUsesTheModeOfTheBootStateItWasGiven() {
+    let developerOff = LoaderSignerContext(
+      bootSecurity: LoaderBootSecurityState(byte: 8)!, deviceKeyIsThisDevice: true)
+    let developerOn = LoaderSignerContext(
+      bootSecurity: LoaderBootSecurityState(byte: 8 | 4)!, deviceKeyIsThisDevice: true)
+
+    XCTAssertFalse(
+      nativeImageSignerAdmission(
+        profile: 0, validatedFinalization: false, signerClass: .developer,
+        context: developerOff))
+    XCTAssertTrue(
+      nativeImageSignerAdmission(
+        profile: 0, validatedFinalization: false, signerClass: .developer,
+        context: developerOn))
+    XCTAssertTrue(
+      nativeImageSignerAdmission(
+        profile: 1, validatedFinalization: false, signerClass: .userPlatform,
+        context: developerOff))
+
+    let certified = LoaderSignerContext(
+      bootSecurity: LoaderBootSecurityState(byte: 4)!, deviceKeyIsThisDevice: true)
+    XCTAssertFalse(
+      nativeImageSignerAdmission(
+        profile: 1, validatedFinalization: false, signerClass: .userPlatform,
+        context: certified))
+  }
 }
