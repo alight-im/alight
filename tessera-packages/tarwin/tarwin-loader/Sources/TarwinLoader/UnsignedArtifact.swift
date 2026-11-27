@@ -142,7 +142,7 @@ extension ELFReader {
   }
 }
 
-/// Size the caller's hash/dispatch workspace in BlakeCv elements. This
+/// Size the caller's hash/relocation-validation workspace in BlakeCv elements. This
 /// checks the directory's bounds, not the file's ID or semantic validity.
 public func unsignedInspectionScratchCount(
   _ bytes: UnsafeRawBufferPointer, machine: UInt16, addressLimit: UInt64,
@@ -154,12 +154,29 @@ public func unsignedInspectionScratchCount(
     let dir = inspectLoaderRecords(.init(rebasing: bytes[section]), addressLimit: addressLimit)
   else { return nil }
   let size = dir[.dispatchFields].count == 0 ? 0 : 8 * Int(dir[.dispatch].count)
+  var decoded: UInt64 = 0
+  let r = ELFReader(bytes: bytes)
+  var c = WireCursor(
+    reader: r, pos: section.lowerBound + dir[.relative].bytes.lowerBound,
+    end: section.lowerBound + dir[.relative].bytes.upperBound)
+  var relr = RelativeCursor(anchorSeen: false, nextBase: 0, bits: 0, at: 0, imageSize: addressLimit)
+  while let h = c.take(8) {
+    guard relr.accept(r.u64(h)) else { return nil }
+    while relr.bits != 0 {
+      _ = relr.take()
+      decoded += 1
+    }
+  }
+  let writes = (decoded + UInt64(dir[.authenticated].count) + UInt64(dir[.tls].count)) * 8
+  guard writes <= UInt64(Int.max) else { return nil }
+  let needed = max(size, Int(writes))
   let stride = MemoryLayout<BlakeCv>.stride
-  return max(54, (size + stride - 1) / stride)
+  return max(54, (needed + stride - 1) / stride)
 }
 
 /// Scratch must be disjoint from the immutable file and sufficient for the
-/// image hash and, in TLD1 v2, one UInt64 per Dispatch record (reused).
+/// image hash and the larger of one UInt64 per Dispatch record or per decoded
+/// relative/authenticated/TLS relocation destination (reused).
 public func inspectUnsignedArtifact(
   _ bytes: UnsafeRawBufferPointer, machine: UInt16, addressLimit: UInt64,
   finalized: Bool, requiresEntry: Bool, scratch: UnsafeMutableBufferPointer<BlakeCv>
