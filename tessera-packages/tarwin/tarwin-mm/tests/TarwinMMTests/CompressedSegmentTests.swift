@@ -110,7 +110,7 @@ import Testing
         Issue.record("pool")
         return
       }
-      var frame = buffer(4096)
+      let frame = buffer(4096)
       var table = TestTable()
       guard let page = pool.store(frame, tagged: false, table: &table) else {
         Issue.record("store")
