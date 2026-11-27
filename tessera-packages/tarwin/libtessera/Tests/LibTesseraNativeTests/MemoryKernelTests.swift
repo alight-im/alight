@@ -388,6 +388,70 @@ private func failure<T>(
   }
 }
 
+@Test func launchInfoCreateURLWritesTheTypedURLIntoKernelMemory() throws {
+  for isa in everyISA {
+    let kernel = MemoryKernel()
+    var tessera = kernel.tessera(isa: isa)
+    var memory = Handle.invalid
+    let tool = bytes("tool")
+    let address = bytes("tessera://documents/π?x=1")
+    tool.withUnsafeBytes { toolRaw in
+      address.withUnsafeBytes { addressRaw in
+        let list = [UnsafeRawBufferPointer(toolRaw)]
+        list.withUnsafeBufferPointer { arguments in
+          memory = try! tessera.launchInfoCreateURL(address: addressRaw, arguments: arguments)
+        }
+      }
+    }
+    #expect(memory.isValid)
+
+    var stored = [UInt8](repeating: 0, count: 192)
+    try stored.withUnsafeMutableBytes { try tessera.memoryRead(memory, offset: 0, out: $0) }
+    let info = try stored.withUnsafeBytes { try LaunchInfo(bytes: $0) }
+    #expect(info.reason == LaunchInfo.Reason.url.rawValue)
+    var arguments: [String] = []
+    info.forEachArgument { arguments.append(string($0)) }
+    #expect(arguments == ["tool"])
+    #expect(info.url.map(string) == "tessera://documents/π?x=1")
+    #expect(info.intent == nil && info.workingDirectoryHint == nil)
+    #expect(info.locale.isEmpty)
+  }
+}
+
+@Test func launchInfoCreateURLRefusesMalformedInputBeforeEnteringTheKernel() throws {
+  for isa in everyISA {
+    let kernel = MemoryKernel()
+    var tessera = kernel.tessera(isa: isa)
+    let entries = kernel.entries
+    let noArguments = [UnsafeRawBufferPointer]()
+    noArguments.withUnsafeBufferPointer { arguments in
+      for invalid in [
+        [UInt8](),
+        bytes("tessera://has space"),
+        bytes("tessera://has\ttab"),
+        [0x74, 0xC0, 0x80],
+        [UInt8](repeating: 120, count: LaunchInfo.maximumArgumentBytes + 1),
+      ] {
+        invalid.withUnsafeBytes { raw in
+          #expect(
+            failure { try tessera.launchInfoCreateURL(address: raw, arguments: arguments) }?.code
+              == .invalidArgument)
+        }
+      }
+      let malformedArgument = [UInt8](repeating: 0xFF, count: 1)
+      malformedArgument.withUnsafeBytes { raw in
+        let list = [raw]
+        list.withUnsafeBufferPointer { badArguments in
+          #expect(
+            failure { try tessera.launchInfoCreate(reason: .helper, arguments: badArguments) }?.code
+              == .invalidArgument)
+        }
+      }
+    }
+    #expect(kernel.entries == entries)
+  }
+}
+
 @Test func launchInfoCreateRefusesOversizeBeforeEnteringTheKernel() throws {
   for isa in everyISA {
     let kernel = MemoryKernel()
