@@ -256,7 +256,10 @@ public struct MemoryObjectSpace: ~Copyable {
     kind: MemoryObjectKind, pages count: Int, physicalBase: UInt64? = nil,
     physicalUse: PhysicalMemoryUse? = nil
   ) -> MemoryObjectHandle? {
-    guard kind != .empty && kind != .clone, count >= 0, count <= pageCapacity,
+    // File objects are rejected here, not zero-filled: §13.3 binds their
+    // pages to the TRFS pager (§20.3), and until that integration exists a
+    // demand-zero file object would silently serve zeros as file content.
+    guard kind != .empty && kind != .clone && kind != .file, count >= 0, count <= pageCapacity,
       let slot = objects.indices.first(where: { objects[$0].kind == .empty }),
       objects[slot].generation != .max
     else { return nil }
@@ -949,6 +952,59 @@ public struct MemoryObjectSpace: ~Copyable {
       else { return .exception }
       return writable ? .mapWritable : .mapReadOnly
     }
+  }
+
+  /// §13.10.3 one reclamation step in mechanism order: purge volatile pages
+  /// first, then compress the coldest resident candidate, then swap the
+  /// coldest compressed candidate where the device class allows. A mechanism
+  /// whose operation fails — pinned volatile pages, a full compressed pool —
+  /// falls through to the next; the order is never skipped while an earlier
+  /// mechanism actually reclaims. `exhausted` is the exact precondition for
+  /// jetsam escalation. Scratch buffers follow the backing operations;
+  /// `frameScratch` must fit a full tagged logical frame.
+  public borrowing func reclaimStep<H: MatchTable>(
+    compressedPool pool: inout CompressedSegment,
+    ledger: inout SwapLedger, key: borrowing BootSwapKey,
+    device: SwapDeviceClass, coldThreshold: UInt8,
+    frameScratch: UnsafeMutableBufferPointer<UInt8>,
+    compressedScratch: UnsafeMutableBufferPointer<UInt8>,
+    swapOutput: UnsafeMutableBufferPointer<UInt8>,
+    nonceScratch: UnsafeMutableBufferPointer<UInt8>,
+    table: inout H
+  ) -> ReclaimMechanism {
+    if let victim = volatileReclaimCandidate(),
+      discardVolatile(victim, compressedPool: &pool, swapLedger: &ledger) > 0
+    {
+      return .purgeVolatile
+    }
+    if let candidate = compressionCandidate(coldThreshold: coldThreshold),
+      let object = objectIndex(candidate.handle)
+    {
+      let entry = entryIndex(object, page: candidate.page)
+      let resident = entries[entry].page
+      let tagged = resident >= 0 && !tagsZero(resident)
+      let logical = Int(frameBytes(UInt64(pageSize), tagged: tagged))
+      if frameScratch.count >= logical {
+        let frame = UnsafeMutableBufferPointer(start: frameScratch.baseAddress, count: logical)
+        if compressPage(
+          candidate.handle, page: candidate.page, tagged: tagged,
+          scratch: frame, pool: &pool, table: &table)
+        {
+          return .compress
+        }
+      }
+    }
+    if swapAllowed(device),
+      let candidate = swapCandidate(pool: pool, coldThreshold: coldThreshold),
+      swapOutCompressedPage(
+        candidate.handle, page: candidate.page,
+        ledger: &ledger, key: key, pool: &pool,
+        compressedScratch: compressedScratch, swapOutput: swapOutput,
+        nonceScratch: nonceScratch)
+    {
+      return .swap
+    }
+    return .exhausted
   }
 
   /// Opaque identity of one compressed entry, for §13.13 footprint
