@@ -301,6 +301,13 @@ CPU exception; the file pager is the case's own page cache, the swap device
 is a buffer, and no IOMMU is programmed. The §34.2 fault-latency budgets have
 no case.
 
+Each capture starts with the controller's `tarwin-memory-health` prefix. Its
+one behavior row records `completed-passed` only when both independent finite
+sequences of the case — the object-level exercise and the fault-entry
+exercise — reached their ends and every observation of those sequences held.
+An early exit is `incomplete`, or `failed-incomplete` once a failure has been
+observed; the raw observations follow the terminator.
+
 The Probes cases run the kernel's side of probe verification and hook
 dispatch:
 
