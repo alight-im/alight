@@ -71,6 +71,12 @@ struct KernelMemory: ~Copyable {
   /// The processor checks memory tags on kernel accesses (§14.3). Set by an
   /// architecture's startup once tagging is enabled on every processor.
   var heapTagging = false
+  #if arch(riscv64)
+    /// Machine-wide rv64 evidence: optional features every online hart has,
+    /// and the one architectural vector-register byte count they share.
+    var rvMachineOptionalFeatures: UInt64 = 0
+    var rvMachineVectorLengthBytes: UInt64 = 0
+  #endif
   #if arch(arm64)
     /// Machine-wide aarch64 evidence: optional features every online
     /// processor has, and the narrowest ASID and physical-address widths.

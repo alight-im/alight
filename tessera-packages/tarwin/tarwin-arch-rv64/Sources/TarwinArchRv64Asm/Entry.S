@@ -1542,6 +1542,21 @@ tarwin_sbi_model_identity:
 1:  li a0, 0
     ret
 
+/* Read the SBI specification version through BASE function 0. The value
+ * half of the SBI result is returned on complete success; zero denotes a
+ * transport failure or a pre-2.0 firmware version, both outside Tarwin's
+ * admission closure. */
+.globl tarwin_sbi_spec_version
+tarwin_sbi_spec_version:
+    li a7, 16
+    li a6, 0
+    ecall
+    bnez a0, 1f
+    mv a0, a1
+    ret
+1:  li a0, 0
+    ret
+
 .globl tarwin_sbi_hsm_present
 tarwin_sbi_hsm_present:
     li a0, 0x48534d
