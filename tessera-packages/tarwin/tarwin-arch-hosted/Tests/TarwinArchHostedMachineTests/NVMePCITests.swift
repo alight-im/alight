@@ -115,9 +115,9 @@ private final class NVMePCIRig {
     _ = load(0x1C)
   }
 
-  func createIOQueues(interrupts: Bool = true) {
+  func createIOQueues(interrupts: Bool = true, vector: UInt32 = 1) {
     submit(qid: 0, slot: 0, opcode: 0x05, cid: 10, prp1: iova(3),
-      dwords: [10: UInt32(1 | 63 << 16), 11: UInt32(1 << 16 | (interrupts ? 0x2 : 0))])
+      dwords: [10: UInt32(1 | 63 << 16), 11: UInt32(vector << 16 | (interrupts ? 0x2 : 0))])
     submit(qid: 0, slot: 1, opcode: 0x01, cid: 11, prp1: iova(2),
       dwords: [10: UInt32(1 | 63 << 16), 11: 1 << 16])
     ringSubmission(0, tail: 2)
@@ -259,9 +259,10 @@ final class NVMePCITests: XCTestCase {
     machine.run(cpu: 0) {
       machine.restoreInterrupts(0)
       XCTAssertTrue(machine.enableLine(2, target: 0, trigger: .level))
-      // No MSI-X: the pin is the way.
+      // No MSI-X: the pin is the way, and a pin-based completion queue's
+      // interrupt vector is zero as NVMe requires.
       rig.enable()
-      rig.createIOQueues()
+      rig.createIOQueues(vector: 0)
       // The admin queue's completions hold the pin too: consume them and
       // drain what they raised, so the pin starts quiet.
       rig.ringCompletionHead(0, head: 2)
@@ -295,6 +296,65 @@ final class NVMePCITests: XCTestCase {
       XCTAssertTrue(machine.completeLine(2, sequence: sequences.values.last!))
       machine.pollInterrupts()
       XCTAssertEqual(lines.count, before + 2, "consumed, the pin is down and the line is quiet")
+    }
+  }
+
+  func testInterruptMasksHoldThePinUntilUnmasked() throws {
+    let rig = try XCTUnwrap(NVMePCIRig(line: 2))
+    let machine = rig.machine
+    let lines = Recorder<Int>()
+    let sequences = Recorder<UInt64>()
+    machine.setInterruptHandler { interrupt in
+      if case .line(let line) = interrupt.source {
+        lines.append(line)
+        sequences.append(interrupt.sequence)
+      }
+    }
+    machine.run(cpu: 0) {
+      machine.restoreInterrupts(0)
+      XCTAssertTrue(machine.enableLine(2, target: 0, trigger: .level))
+      rig.enable()
+      rig.createIOQueues(vector: 0)
+      // Drain the admin completions' pin deliveries, as the level test
+      // does, so vector 0 is quiet before the I/O completion arrives.
+      rig.ringCompletionHead(0, head: 2)
+      var completed = 0
+      func drain() {
+        machine.pollInterrupts()
+        while completed < sequences.count {
+          _ = machine.completeLine(2, sequence: sequences.values[completed])
+          completed += 1
+          machine.pollInterrupts()
+        }
+      }
+      drain()
+      let before = lines.count
+
+      // Mask the I/O completion queue's vector before it completes. Both
+      // mask registers read the controller's current mask, not the value
+      // last written to either one.
+      rig.store(0x0C, 1)
+      XCTAssertEqual(rig.load(0x0C) & 0x1, 0x1)
+      XCTAssertEqual(rig.load(0x10) & 0x1, 0x1)
+      writeOneBlock(rig, slot: 0, cid: 1)
+      rig.settle()
+      machine.pollInterrupts()
+      XCTAssertEqual(lines.count, before, "a masked vector sets no interrupt status")
+      XCTAssertEqual(rig.completion(qid: 1, slot: 0).cid, 1,
+        "the completion is in memory whether or not its interrupt is masked")
+
+      // Unmasking the vector while its completion is still unacknowledged
+      // is itself the edge: the pin rises now, without another command.
+      rig.store(0x10, 1)
+      XCTAssertEqual(rig.load(0x0C) & 0x1, 0)
+      machine.pollInterrupts()
+      XCTAssertEqual(lines.count, before + 1, "unmasking asserts the still-unconsumed vector")
+      XCTAssertEqual(lines.values.last, 2)
+
+      rig.ringCompletionHead(1, head: 1)
+      XCTAssertTrue(machine.completeLine(2, sequence: sequences.values.last!))
+      machine.pollInterrupts()
+      XCTAssertEqual(lines.count, before + 1, "consumed, the interrupt is quiet")
     }
   }
 
