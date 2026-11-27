@@ -71,6 +71,87 @@ public struct PickerOptions: Sendable {
   }
 }
 
+/// One grant returned by `Grant.info` or a `Grant.list` vector (LibTessera.md
+/// section 14.2). `scopeDisplay` borrows the output buffer; it is not copied.
+/// Instant fields are nanoseconds in the representation section 2.4 gives `Instant`.
+public struct GrantRecord {
+  public let grantId: GrantId
+  public let requestId: UInt64
+  public let scopeDisplay: UnsafeRawBufferPointer
+  public let kind: NodeKind
+  public let rights: Rights
+  public let lifetime: GrantLifetime
+  public let issued: UInt64
+  public let expires: UInt64?
+  public let state: GrantState
+  public let targetProcessId: UInt64
+  public let auditRef: UInt64
+
+  /// The smallest encoding of one record: an empty scope and no expiry.
+  static let minimumByteCount = 96
+
+  init(cursor: inout WireValueCursor) throws(TesseraError) {
+    let low: UInt64 = try cursor.integer()
+    let high: UInt64 = try cursor.integer()
+    grantId = GrantId(low: low, high: high)
+    requestId = try cursor.integer()
+    scopeDisplay = try cursor.fieldBytes(utf8: true)
+    let kindWord: UInt32 = try cursor.integer()
+    guard let kind = NodeKind(rawValue: kindWord) else { throw TesseraError(.invalidArgument) }
+    self.kind = kind
+    rights = Rights(rawValue: try cursor.integer())
+    let lifetimeWord: UInt32 = try cursor.integer()
+    guard let lifetime = GrantLifetime(rawValue: lifetimeWord) else {
+      throw TesseraError(.invalidArgument)
+    }
+    self.lifetime = lifetime
+    issued = try cursor.integer()
+    expires = try cursor.presence() ? try cursor.integer() : nil
+    let stateWord: UInt32 = try cursor.integer()
+    guard let state = GrantState(rawValue: stateWord) else {
+      throw TesseraError(.invalidArgument)
+    }
+    self.state = state
+    targetProcessId = try cursor.integer()
+    auditRef = try cursor.integer()
+    try cursor.align()
+  }
+
+  /// A strict view of exactly the one record `Grant.info` wrote.
+  public init(wire bytes: UnsafeRawBufferPointer) throws(TesseraError) {
+    var cursor = WireValueCursor(bytes)
+    try self.init(cursor: &cursor)
+    guard cursor.atEnd else { throw TesseraError(.invalidArgument) }
+  }
+}
+
+/// Walks the `Vector<GrantRecord>` a `Grant.list` completion wrote. Each
+/// record is validated and decoded once, as it is reached; reaching the end
+/// also validates exact length. The walk never allocates and never reads
+/// outside the buffer.
+public struct GrantRecordList {
+  public let count: Int
+  private var cursor: WireValueCursor
+  private var returned = 0
+
+  public init(wire bytes: UnsafeRawBufferPointer) throws(TesseraError) {
+    var cursor = WireValueCursor(bytes)
+    count = try cursor.beginVector(minimumElementSize: GrantRecord.minimumByteCount)
+    self.cursor = cursor
+  }
+
+  public mutating func next() throws(TesseraError) -> GrantRecord? {
+    guard returned < count else {
+      try cursor.align()
+      guard cursor.atEnd else { throw TesseraError(.invalidArgument) }
+      return nil
+    }
+    let record = try GrantRecord(cursor: &cursor)
+    returned += 1
+    return record
+  }
+}
+
 extension LibTessera {
   /// Asks the user to grant `rights` on `target`. Completion kind `Grant`:
   /// result0 is the granted Node handle.
@@ -123,7 +204,8 @@ extension LibTessera {
     _ = try call(TarwinCall.grantRelease, grantId.low, grantId.high, port.raw, key)
   }
 
-  /// Writes the encoded `Vector<GrantRecord>`; result0 = bytes written.
+  /// Writes the encoded `Vector<GrantRecord>`; result0 = bytes written. Decode
+  /// the written prefix with `GrantRecordList`.
   public mutating func grantList(
     presence: Handle, out: UnsafeMutableRawBufferPointer, port: Handle, key: UInt64
   ) throws(TesseraError) {
@@ -132,6 +214,8 @@ extension LibTessera {
       key)
   }
 
+  /// Writes one encoded `GrantRecord`; result0 = bytes written. Decode the
+  /// written prefix with `GrantRecord(wire:)`.
   public mutating func grantInfo(
     grantId: GrantId, out: UnsafeMutableRawBufferPointer, port: Handle, key: UInt64
   ) throws(TesseraError) {

@@ -56,6 +56,37 @@ func measure(_ name: String, iterations: Int, _ body: (Int) -> Void) {
 
 func pad2(_ value: Int) -> String { value < 10 ? "0\(value)" : "\(value)" }
 
+/// Writes section-10.3 values without a channel-message header or its 64 KiB
+/// message limit; Grant.list and Device.list output is a plain vector in the
+/// caller's result buffer.
+struct BenchWireWriter {
+  private(set) var bytes: [UInt8] = []
+
+  mutating func align(_ alignment: Int = 8) {
+    while bytes.count % alignment != 0 { bytes.append(0) }
+  }
+
+  mutating func put(_ value: UInt64) {
+    align()
+    for shift in stride(from: 0, through: 56, by: 8) {
+      bytes.append(UInt8((value >> UInt64(shift)) & 0xff))
+    }
+  }
+
+  mutating func put(_ value: UInt32) {
+    align(4)
+    for shift in stride(from: 0, through: 24, by: 8) {
+      bytes.append(UInt8((value >> UInt32(shift)) & 0xff))
+    }
+  }
+
+  mutating func field(_ value: [UInt8]) {
+    put(UInt64(value.count))
+    bytes.append(contentsOf: value)
+    align()
+  }
+}
+
 extension String {
   func padding(_ width: Int) -> String {
     self + String(repeating: " ", count: max(1, width - count))
@@ -211,25 +242,19 @@ for count in [16, 1024] {
   let sensorName = Array("motion-sensor".utf8)
   let vendor = Array("Tessera".utf8)
   let capabilities = [UInt8](repeating: 3, count: 6)
-  var backing = [UInt8](repeating: 0, count: count * 112 + 64)
-  let length = backing.withUnsafeMutableBytes { raw -> Int in
-    var encoder = MessageEncoder(
-      bytes: raw, header: MessageHeader(transactionId: 0, ordinal: 0, version: 1))
-    encoder.beginVector(count: count)
-    for index in 0..<count {
-      encoder.put(UInt64(index + 1))
-      encoder.putEnum(DeviceClass.sensor.rawValue)
-      encoder.put(UInt32(SensorKind.accelerometer.rawValue))
-      sensorName.withUnsafeBytes { encoder.put(bytes: $0) }
-      vendor.withUnsafeBytes { encoder.put(bytes: $0) }
-      capabilities.withUnsafeBytes { encoder.put(bytes: $0) }
-      encoder.put(UInt32(1))
-      encoder.endVector()
-    }
-    encoder.endVector()
-    return (try? encoder.finish()) ?? 0
+  var writer = BenchWireWriter()
+  writer.put(UInt64(count))
+  for index in 0..<count {
+    writer.put(UInt64(index + 1))
+    writer.put(DeviceClass.sensor.rawValue)
+    writer.put(SensorKind.accelerometer.rawValue)
+    writer.field(sensorName)
+    writer.field(vendor)
+    writer.field(capabilities)
+    writer.put(UInt32(1))
+    writer.align()
   }
-  let vector = Array(backing[MessageHeader.byteCount..<length])
+  let vector = writer.bytes
   var decodedDevices: UInt64 = 0
   measure(
     "DeviceInfo vector parse, \(count) records",
@@ -243,6 +268,44 @@ for count in [16, 1024] {
     }
   }
   precondition(decodedDevices != 0)
+}
+
+// Grant.list likewise answers variable-length records. The walk validates
+// each record once and stays linear in the records actually carried.
+for count in [16, 1024] {
+  let scope = Array("Documents/project".utf8)
+  var writer = BenchWireWriter()
+  writer.put(UInt64(count))
+  for index in 0..<count {
+    writer.put(UInt64(index + 1))
+    writer.put(UInt64(0xA000 + UInt64(index)))
+    writer.put(UInt64(index + 10_000))
+    writer.field(scope)
+    writer.put(NodeKind.file.rawValue)
+    writer.put(Rights.read.rawValue | Rights.write.rawValue)
+    writer.put(GrantLifetime.session.rawValue)
+    writer.put(UInt64(1_000_000 + index))
+    writer.put(UInt64(1))
+    writer.put(UInt64(2_000_000 + index))
+    writer.put(GrantState.active.rawValue)
+    writer.put(UInt64(44))
+    writer.put(UInt64(0xA0D1_7 + UInt64(index)))
+    writer.align()
+  }
+  let vector = writer.bytes
+  var decodedGrants: UInt64 = 0
+  measure(
+    "GrantRecord vector parse, \(count) records",
+    iterations: count == 16 ? 200_000 : 2_000
+  ) { _ in
+    vector.withUnsafeBytes { raw in
+      guard var list = try? GrantRecordList(wire: raw) else { return }
+      while let record = try? list.next() {
+        decodedGrants &+= record.requestId &+ record.auditRef
+      }
+    }
+  }
+  precondition(decodedGrants != 0)
 }
 
 // Entitlement lookup up to the largest set one message-sized page holds: the cost grows
