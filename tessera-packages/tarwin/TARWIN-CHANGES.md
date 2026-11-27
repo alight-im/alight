@@ -10,6 +10,8 @@ Initial development train; not certified. See [coverage](docs/coverage.md).
 
 **Semantic changes:** None relative to a prior shipping Tarwin train.
 
+**Virtio-blk multi-queue evidence:** The virtio block driver reads the device's exact `num_queues` in its generation-consistent configuration snapshot when VIRTIO_BLK_F_MQ is negotiated (`BlockConfiguration.queueCount`, decision DV-136), refuses a zero count as malformed and never reads the bytes without the feature; the composition chooses how many of the exposed hardware queues to serve with one block ring pair each (Tarwin.md section 20.1).
+
 **Late-loaded static TLS:** `TarwinLoaderMemory` now initializes a late-loaded image's static-TLS block in every existing thread before publishing the block (TVISA.md section 19.2, decision LD-149). The copy reads the process's relocated copy-on-write image data and writes user memory only through the kernel's bounded user-copy path; failure unloads the image and leaves the TLS layout unpublished. The initial dependency closure now reserves the 64 KiB late-load surplus automatically before any initializer can run, and rollback preserves that surplus as process-lifetime state (decision LD-150).
 
 **Executable admission in the image provider:** `CatalogImageProvider.findExecutable` now judges a process executable through the kernel boundary, including the process's fixed `svec` scale, before pinning it (Tarwin.md section 7.2, decision LD-151). Refusals pin nothing and are not cached against the file; executable admission cost is independent of the number of frameworks installed in the train.
