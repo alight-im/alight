@@ -1,6 +1,12 @@
 import XCTest
 @testable import TvGpuGuest
 
+#if canImport(Glibc)
+  import Glibc
+#elseif canImport(Darwin)
+  import Darwin
+#endif
+
 private struct ControlRig: TvGpuInterfaceMachine {
   let ramBase: UInt64 = 0x1_0000_0000
   let ramBytes: UInt64 = 0x1000_0000
@@ -100,6 +106,12 @@ private func negotiation(
 }
 
 final class TvGpuControlClientTests: XCTestCase {
+  private static func nanoseconds() -> UInt64 {
+    var ts = timespec()
+    clock_gettime(CLOCK_MONOTONIC, &ts)
+    return UInt64(ts.tv_sec) &* 1_000_000_000 &+ UInt64(ts.tv_nsec)
+  }
+
   func testProbeAndNegotiationUseTheDeviceInterface() {
     withControl { client in
       XCTAssertEqual(client.probe.deviceEpoch, 3)
@@ -216,6 +228,54 @@ final class TvGpuControlClientTests: XCTestCase {
       client.withMmio { mmio in mmio.interface.completeTeardown(0) }
       XCTAssertEqual(client.laneStatus(0), .idle)
       XCTAssertFalse(client.resetLane(0), "an idle lane has no teardown to start")
+    }
+  }
+
+  /// Control negotiation, registration and reset are a fixed sequence of
+  /// direct-indexed register accesses. Repeating complete lane lifecycles at
+  /// scale must not make later operations scan prior lanes or registrations.
+  func testLifecycleCostDoesNotGrowAtScale() {
+    withControl(laneCount: 4) { client in
+      let iterations = 4000
+      let batch = 500
+      var batchTimes: [UInt64] = []
+      var failures = 0
+      var start = Self.nanoseconds()
+      let ramBase: UInt64 = 0x1_0000_0000
+      for iteration in 0..<iterations {
+        let lane = iteration % 4
+        guard let proof = negotiation(&client, lane: lane) else {
+          failures += 1
+          continue
+        }
+        if client.registerSurface(
+          lane: lane, negotiation: proof, compositor: 77,
+          id: UInt64(iteration + 1), base: ramBase + 0x1_0000,
+          bytes: 64 * 64 * 4, width: 64, height: 64) == nil
+        {
+          failures += 1
+        }
+        if !client.retireImage(lane: lane, id: UInt64(iteration + 1)) {
+          failures += 1
+        }
+        if !client.resetLane(lane) { failures += 1 }
+        client.withMmio { mmio in mmio.interface.completeTeardown(lane) }
+
+        if (iteration + 1) % batch == 0 {
+          let now = Self.nanoseconds()
+          batchTimes.append(now - start)
+          start = now
+        }
+      }
+      XCTAssertEqual(failures, 0, "every repeated control lifecycle completed")
+      XCTAssertEqual(batchTimes.count, iterations / batch)
+      if let first = batchTimes.first {
+        for (index, time) in batchTimes.enumerated() where index > 0 {
+          XCTAssertLessThanOrEqual(
+            time, first * 2 + 50_000,
+            "batch \(index) cost \(time) grew past first batch \(first)")
+        }
+      }
     }
   }
 }
