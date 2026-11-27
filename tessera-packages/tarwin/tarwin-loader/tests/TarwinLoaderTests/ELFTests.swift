@@ -188,11 +188,24 @@ final class ELFTests: XCTestCase {
       XCTAssertEqual(parsed.entry, 0x4100)
       XCTAssertNil(image.inspect(machine, finalized: true))
       XCTAssertNotNil(ImageFixture(machine, finalizer: true).inspect(machine, finalized: true))
+      XCTAssertNil(ImageFixture(machine, finalizer: true).inspect(machine))
       image.put(0, at: 24, width: 8)
       XCTAssertNotNil(image.inspect(machine, requiresEntry: false))
       XCTAssertNil(image.inspect(machine))
     }
   }
+  func testRejectsUnknownTesseraNoteType() {
+    var image = ImageFixture(ElfMachine.x64, finalizer: false)
+    let pos = image.bytes.count
+    image.bytes += [UInt8](repeating: 0, count: 24)
+    image.put(8, at: pos, width: 4)
+    image.put(1, at: pos + 4, width: 4)
+    image.put(8, at: pos + 8, width: 4)
+    image.bytes[(pos + 12)..<(pos + 20)] = Array("Tessera\0".utf8)[...]
+    image.put(UInt64(pos + 24 - 512), at: 152, width: 8)
+    XCTAssertNil(image.inspect(ElfMachine.x64))
+  }
+
   func testRejectsInvalidExtentsAndNotes() {
     let good = ImageFixture(ElfMachine.rv64, finalizer: true)
     for (at, value, width): (Int, UInt64, Int) in [
