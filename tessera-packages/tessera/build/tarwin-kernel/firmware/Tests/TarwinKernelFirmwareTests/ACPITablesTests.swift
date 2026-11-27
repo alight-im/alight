@@ -81,6 +81,32 @@ func madtBody(x2apic ids: [UInt32]) -> [UInt8] {
   return body
 }
 
+/// One ACPI multiprocessor-wakeup subtable body entry.
+func wakeupEntry(
+  mailbox: UInt64 = 0x1000, resetVector: UInt64 = 0, version: UInt16 = 1,
+  reserved: UInt32 = 0, declaredLength: UInt8 = 24
+) -> [UInt8] {
+  var entry: [UInt8] = [0x10, declaredLength]
+  for byte in 0..<2 { entry.append(UInt8(truncatingIfNeeded: version >> (byte * 8))) }
+  for byte in 0..<4 { entry.append(UInt8(truncatingIfNeeded: reserved >> (byte * 8))) }
+  for byte in 0..<8 { entry.append(UInt8(truncatingIfNeeded: mailbox >> (byte * 8))) }
+  for byte in 0..<8 { entry.append(UInt8(truncatingIfNeeded: resetVector >> (byte * 8))) }
+  return entry
+}
+
+/// A machine whose MADT carries `entries` after its x2APIC processor entries.
+func wakeupMachine(entries: [UInt8]) -> PhysicalMemory {
+  var memory = machine(memoryBytes: 8192)
+  let body = madtBody(x2apic: [0, 1]) + entries
+  writeTable(&memory, at: 0x200, signature: "APIC", body: body)
+  return memory
+}
+
+func parsedWakeupMailbox(_ memory: PhysicalMemory) -> ACPIWakeupMailbox? {
+  guard let madt = acpiMADT(rsdp: 0x10, in: memory) else { return nil }
+  return acpiWakeupMailbox(madt: madt, in: memory)
+}
+
 /// A machine in flat memory: RSDP at 0x10, the root directory at 0x100
 /// holding the MADT at 0x200.
 func machine(
@@ -201,8 +227,11 @@ struct Window: ByteSource {
     at += 0x100
   }
   for byte in 0..<8 { directory.append(UInt8(truncatingIfNeeded: UInt64(at) >> (byte * 8))) }
-  writeTable(&memory, at: at, signature: "APIC", body: madtBody(x2apic: [0]))
-  at += 0x100
+  var wakeEntries: [UInt8] = []
+  for _ in 0..<127 { wakeEntries += [0x7f, 8, 0, 0, 0, 0, 0, 0] }
+  wakeEntries += wakeupEntry(mailbox: 0x80000)
+  writeTable(&memory, at: at, signature: "APIC", body: madtBody(x2apic: [0]) + wakeEntries)
+  at += 0x500
   for byte in 0..<8 { directory.append(UInt8(truncatingIfNeeded: UInt64(at) >> (byte * 8))) }
   var resetBody = [UInt8](repeating: 0, count: 93)
   resetBody[77] = 4  // RESET_REG_SUP in the flags at table offset 112
@@ -217,7 +246,8 @@ struct Window: ByteSource {
   let started = ContinuousClock.now
   var rounds = 0
   while rounds < 200 {
-    guard acpiMADT(rsdp: 0x10, in: memory) != nil,
+    guard let madt = acpiMADT(rsdp: 0x10, in: memory),
+      acpiWakeupMailbox(madt: madt, in: memory)?.physical == 0x80000,
       acpiResetRegister(rsdp: 0x10, in: memory) != nil
     else {
       Issue.record("the large directory's tables were not found")
@@ -228,6 +258,38 @@ struct Window: ByteSource {
   let elapsed = ContinuousClock.now - started
   print("ACPI table lookup: 513-entry directory, \(rounds) MADT and reset walks in \(elapsed)")
   #expect(rounds == 200)
+}
+
+@Test func theMADTWakeupMailboxIsReadOnlyFromExactEvidence() {
+  let memory = wakeupMachine(entries: wakeupEntry(resetVector: 0x3000))
+  let mailbox = parsedWakeupMailbox(memory)
+  #expect(mailbox?.physical == 0x1000)
+  #expect(mailbox?.resetVector == 0x3000)
+
+  // Unrelated entries are walked by their own lengths.
+  let behind = wakeupMachine(entries: [0x7f, 8, 1, 2, 3, 4, 5, 6] + wakeupEntry())
+  #expect(parsedWakeupMailbox(behind)?.physical == 0x1000)
+}
+
+@Test func absentOrMalformedWakeupEvidenceIsRefused() {
+  #expect(parsedWakeupMailbox(wakeupMachine(entries: [])) == nil)
+  #expect(parsedWakeupMailbox(wakeupMachine(entries: wakeupEntry(version: 0))) == nil)
+  #expect(parsedWakeupMailbox(wakeupMachine(entries: wakeupEntry(version: 2))) == nil)
+  #expect(parsedWakeupMailbox(wakeupMachine(entries: wakeupEntry(reserved: 1))) == nil)
+  #expect(parsedWakeupMailbox(wakeupMachine(entries: wakeupEntry(mailbox: 0))) == nil)
+  #expect(parsedWakeupMailbox(wakeupMachine(entries: wakeupEntry(mailbox: 0x1001))) == nil)
+  #expect(parsedWakeupMailbox(wakeupMachine(entries: wakeupEntry(mailbox: 0x100000))) == nil)
+  #expect(parsedWakeupMailbox(wakeupMachine(entries: wakeupEntry(declaredLength: 23))) == nil)
+
+  // Malformed type-0x10 evidence is not skipped in favor of a later entry:
+  // the mechanism is absent rather than guessed from ambiguous firmware.
+  let malformedThenValid = wakeupEntry(version: 0) + wakeupEntry()
+  #expect(parsedWakeupMailbox(wakeupMachine(entries: malformedThenValid)) == nil)
+
+  // A corrupt MADT has no validated subtables at all.
+  var corrupt = wakeupMachine(entries: wakeupEntry())
+  corrupt.put(corrupt.byteAt(0x200) ^ 1, at: 0x200)
+  #expect(parsedWakeupMailbox(corrupt) == nil)
 }
 
 /// A machine whose root directory names one FADT at 0x300. The reset fields
