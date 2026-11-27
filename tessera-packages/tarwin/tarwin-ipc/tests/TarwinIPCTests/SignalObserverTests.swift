@@ -29,29 +29,31 @@ private final class ObserverPort: SignalPorts {
 
 private final class ObserverFixture {
   let headers = UnsafeMutableBufferPointer<ObjectHeader>.allocate(capacity: 3)
-  let cells = UnsafeMutableBufferPointer<HandleCell>.allocate(capacity: 5)
+  let cells = UnsafeMutableBufferPointer<HandleCell>.allocate(capacity: 6)
   let slab = UnsafeMutableBufferPointer<ObserverSlot>.allocate(capacity: 4)
   var table: HandleTable
   var observers: SignalObservers
   var ports: ObserverPort
-  let source, destination, reduced, duplicate, wrong: UInt64
+  let source, destination, reduced, duplicate, wrong, zeroDestination: UInt64
   init() {
     let ids = KoidSource()
     for (i, kind) in [TarwinKind.event, TarwinKind.port, TarwinKind.event].enumerated() {
+      let maximumRights: UInt64 = kind == TarwinKind.port ? 139 : 129
       (headers.baseAddress! + i).initialize(
-        to: ObjectHeader(source: ids, ownerJob: 1, kind: kind, maximumRights: 129)!)
+        to: ObjectHeader(source: ids, ownerJob: 1, kind: kind, maximumRights: maximumRights)!)
     }
     slab.initialize(repeating: ObserverSlot())
     observers = SignalObservers(object: .init(headers.baseAddress!), storage: slab)
     ports = ObserverPort(headers[1].koid)
     table = HandleTable(storage: cells, salt: 1)!
     guard case .installed(let a) = table.install(.init(headers.baseAddress!), rights: 129),
-      case .installed(let b) = table.install(.init(headers.baseAddress! + 1), rights: 0),
+      case .installed(let b) = table.install(.init(headers.baseAddress! + 1), rights: 8),
       case .installed(let c) = table.derive(a, rights: 0, duplicate: true),
       case .installed(let d) = table.derive(a, rights: 128, duplicate: true),
-      case .installed(let e) = table.install(.init(headers.baseAddress! + 2), rights: 128)
+      case .installed(let e) = table.install(.init(headers.baseAddress! + 2), rights: 128),
+      case .installed(let f) = table.install(.init(headers.baseAddress! + 1), rights: 0)
     else { fatalError() }
-    (source, destination, reduced, duplicate, wrong) = (a, b, c, d, e)
+    (source, destination, reduced, duplicate, wrong, zeroDestination) = (a, b, c, d, e, f)
   }
   deinit {
     observers.destroy(at: 90, ports: &ports)
@@ -113,6 +115,13 @@ final class SignalObserverTests: XCTestCase {
     XCTAssertEqual(f.take(7)?.key, 3)
     XCTAssertEqual(f.take(8)?.key, 3)  // still asserted after dequeue
     XCTAssertEqual(f.ports.port.available, 1)
+  }
+
+  func testDestinationPortRequiresWriteRight() {
+    let f = ObserverFixture()
+    XCTAssertEqual(f.arm(.once, 1, to: f.zeroDestination), .denied)
+    XCTAssertEqual(f.observers.count, 0)
+    XCTAssertEqual(f.ports.port.available, 0)
   }
 
   func testCancellationFollowsOriginalNameAndPortClosureDetaches() {
