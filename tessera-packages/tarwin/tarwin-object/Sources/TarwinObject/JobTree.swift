@@ -116,6 +116,15 @@ public struct JobTree: ~Copyable {
     }
     return true
   }
+  /// Resolve the live key of a registered job object by koid. Linear scan
+  /// under the tree lock; the object registry uses it to connect a handle's
+  /// pinned header with the tree. Nil for objects never registered or removed.
+  public func key(ofKoid id: UInt64) -> JobKey? {
+    for i in jobs.indices where jobs[i].id == id {
+      return JobKey(slot: i, generation: jobs[i].generation, id: id)
+    }
+    return nil
+  }
   public func policy(_ job: JobKey) -> JobLimits? {
     guard valid(job) else { return nil }
     var limits = jobs[job.slot].limits!

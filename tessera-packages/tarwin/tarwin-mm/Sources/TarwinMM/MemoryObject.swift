@@ -898,6 +898,59 @@ public struct MemoryObjectSpace: ~Copyable {
       found.page)
   }
 
+  /// §13.5 fault driver: resolve one logical page and report the translation
+  /// the architecture layer may publish. Backing state determines the
+  /// mechanism through `faultAction`: demand-zero and copy-on-write writes
+  /// materialize an exclusively owned frame, compressed pages decompress,
+  /// swapped pages decrypt and decompress through the ledger, and a read on
+  /// a clone-shared frame resolves read-only without copying. Restoration
+  /// failure is an exception, never a fallback to zero-filled data. Scratch
+  /// buffers are consumed only by the backing states that need them; an
+  /// undersized scratch fails the fault instead of corrupting the object.
+  public borrowing func resolveFault(
+    _ handle: MemoryObjectHandle, page: Int, writable: Bool,
+    frameScratch: UnsafeMutableBufferPointer<UInt8>,
+    compressedPool pool: inout CompressedSegment,
+    ledger: inout SwapLedger, key: borrowing BootSwapKey,
+    swapInput: UnsafeRawBufferPointer,
+    compressedScratch: UnsafeMutableBufferPointer<UInt8>,
+    nonceScratch: UnsafeMutableBufferPointer<UInt8>
+  ) -> ObjectFaultResolution {
+    guard let object = objectIndex(handle), page >= 0, page < objects[object].pages,
+      let backing = faultBacking(handle, page: page)
+    else { return .exception }
+    switch faultAction(backing, writable: writable, executable: false) {
+    case .exception, .filePage:
+      return .exception
+    case .zeroFill, .privateCopy:
+      return materialize(object, page: page) != nil ? .mapWritable : .exception
+    case .mapResident:
+      let entry = entries[entryIndex(object, page: page)]
+      guard entry.page >= 0 else { return .exception }
+      touch(entry.page)
+      if backing == .copyOnWrite || !writable { return .mapReadOnly }
+      return .mapWritable
+    case .decompress:
+      // The exact logical-frame size depends on the entry tag state, which
+      // the caller cannot know before resolving; slice the scratch here.
+      let tagged = entries[entryIndex(object, page: page)].compressedTagged
+      let logical = Int(frameBytes(UInt64(pageSize), tagged: tagged))
+      guard frameScratch.count >= logical else { return .exception }
+      let frame = UnsafeMutableBufferPointer(start: frameScratch.baseAddress, count: logical)
+      guard decompressPage(handle, page: page, scratch: frame, pool: &pool) else {
+        return .exception
+      }
+      return writable ? .mapWritable : .mapReadOnly
+    case .swapIn:
+      guard swapInPage(
+        handle, page: page, ledger: &ledger, key: key, swapInput: swapInput,
+        frameScratch: frameScratch, compressedScratch: compressedScratch,
+        nonceScratch: nonceScratch)
+      else { return .exception }
+      return writable ? .mapWritable : .mapReadOnly
+    }
+  }
+
   /// Opaque identity of one compressed entry, for §13.13 footprint
   /// accounting. A process integrator deduplicates these references across
   /// every object it owns and sums each distinct block's `storedBytes` once.
