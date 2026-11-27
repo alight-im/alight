@@ -262,6 +262,19 @@ struct ValueCodableTests {
     #expect(try roundTrip(Int64.min) == Int64.min)
     #expect(try roundTrip(UInt64.max) == UInt64.max)
     #expect(try roundTrip(Int8.min) == Int8.min)
+    if #available(macOS 15, iOS 18, *) {
+      // Below `Int64.min`, with a magnitude that still fits in 64 bits.
+      let belowInt64 = Int128(Int64.min) - 1
+      #expect(try roundTrip(belowInt64) == belowInt64)
+      #expect(try roundTrip(-Int128(UInt64.max)) == -Int128(UInt64.max))
+      #expect(try roundTrip(Int128.min) == Int128.min)
+      #expect(try roundTrip(Int128.max) == Int128.max)
+      #expect(try roundTrip(UInt128.max) == UInt128.max)
+      // One past `UInt128.max`: 39 digits, still too large.
+      #expect(throws: DecodingError.self) {
+        try ValueDecoder().decode(UInt128.self, from: number("340282366920938463463374607431768211456"))
+      }
+    }
     #expect(try ValueDecoder().decode(Int.self, from: number("12.0")) == 12)
     #expect(try ValueDecoder().decode(Int.self, from: number("1.2e2")) == 120)
 
