@@ -113,9 +113,9 @@ public struct KernelProbeSpace: ~Copyable, @unchecked Sendable {
   public static var cellBytes: Int { 64 }
   /// Where a ring map's memory holds the count written, the count read and
   /// the first record (PR-049).
-  public static var ringHeadOffset: Int { 0 }
-  public static var ringTailOffset: Int { 64 }
-  public static var ringSlotsOffset: Int { 128 }
+  public static var ringHeadOffset: Int { Int(ProbeRingMemoryLayout.headOffset) }
+  public static var ringTailOffset: Int { Int(ProbeRingMemoryLayout.tailOffset) }
+  public static var ringSlotsOffset: Int { Int(ProbeRingMemoryLayout.slotsOffset) }
   /// Where the text of a canonical image begins (PR-016).
   static var textOffset: Int { 0x1000 }
 
@@ -293,12 +293,11 @@ public struct KernelProbeSpace: ~Copyable, @unchecked Sendable {
       let owner = unsafe cell.initializeMemory(as: ProbeHashMap.self, to: map)
       unsafe bound = .hash(owner, key: machine.probeMapKey())
     case .ring:
-      guard let map = unsafe ProbeRingMap(shape: shape, byteQuota: policy.byteQuota, slots: slots)
+      guard let map = unsafe ProbeRingMap(shape: shape, byteQuota: policy.byteQuota, slots: slots),
+        unsafe resetProbeRingMemoryCursors(memory.bytes, shape: shape)
       else { return false }
-      let head = unsafe (base + Self.ringHeadOffset).initializeMemory(
-        as: Atomic<UInt64>.self, to: Atomic(0))
-      let tail = unsafe (base + Self.ringTailOffset).initializeMemory(
-        as: Atomic<UInt64>.self, to: Atomic(0))
+      let head = unsafe (base + Self.ringHeadOffset).assumingMemoryBound(to: Atomic<UInt64>.self)
+      let tail = unsafe (base + Self.ringTailOffset).assumingMemoryBound(to: Atomic<UInt64>.self)
       let owner = unsafe cell.initializeMemory(as: ProbeRingMap.self, to: map)
       unsafe bound = .ring(owner, head: UnsafePointer(head), tail: UnsafePointer(tail))
     }
