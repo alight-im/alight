@@ -55,6 +55,12 @@ public enum AMLError: Error, Equatable, Sendable {
   case regionRefused(String)
   /// The host could not perform a wait firmware asked for.
   case waitRefused
+  /// Firmware violated a mutex lifecycle rule, such as releasing a mutex
+  /// it does not hold.
+  case mutex
+  /// `Wait` on an unsignaled event with no finite timeout: the single
+  /// evaluation context can never be woken by another AML thread.
+  case wouldBlock
   /// The table is not a definition block or its checksum is wrong.
   case notADefinitionBlock
   /// The firmware executed `Fatal`.
@@ -239,7 +245,9 @@ enum AMLObject {
   case value(AMLValue)
   case method(table: Int, start: Int, end: Int, arguments: Int)
   case interfaceQuery
-  case scope, device, processor, powerResource, thermalZone, mutex, event
+  case scope, device, processor, powerResource, thermalZone
+  case mutex(syncLevel: UInt8, held: UInt32)
+  case event(pending: UInt32)
   case region(space: UInt8, base: UInt64, length: UInt64)
   /// A region over the bytes of a firmware table (`dataTables[index]`).
   case dataRegion(Int)
