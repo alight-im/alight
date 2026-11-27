@@ -13539,15 +13539,20 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
       `trfs/kernel/Tests/TRFSKernelTests/ServerVolumeCallTests.swift`
       (through the system calls). **Gaps:** the wire removes one name
       and names no parent in a change, so a recursive delete of a
-      non-empty directory, `Node.setAttributes`,
-      `File.allocate` and `File.clone` answer unsupported on a server
-      volume, and a recursive watch is told to rescan. Folded here
-      (ST-083, run here: `WritableFatTests.testRenameModes`,
+      non-empty directory, `Node.setAttributes` and `File.clone`
+      answer unsupported on a server volume, and a recursive watch is
+      told to rescan. Folded here (ST-083, run here:
+      `WritableFatTests.testRenameModes`,
       `ServerVolumeCallTests.testRenameModesOnAServerVolume` and
       `HostFolderTests.testRenameModes` pass): the wire carries a
       rename's mode in the request's offset, so no-replace, replace
       and exchange are the server's own atomic operations and an
-      exchange rename is one request rather than an emulation; changes a server
+      exchange rename is one request rather than an emulation. Folded
+      here (ST-084, run here: `HostFolderTests.testAllocate` and
+      `ServerVolumeCallTests.testAllocateOnAServerVolume` pass): the
+      wire carries `File.allocate` as one `allocate` request whose
+      twelve input bytes are the length and the options, so the
+      backing filesystem performs it or answers unsupported; changes a server
       makes by itself reach no watch (the wire's `watch` operation is
       not asked); the engine is synchronous under the mount's lock (the
       caller waits for the server), where `MountedRead`/`MountedWrite`
@@ -23804,6 +23809,7 @@ is the later reading.
 | 7358 | DeviceKit.md Appendix A.2, Appendix B | A form other than `present` matches an array-valued property when the whole value or any one of the array's own elements satisfies it; specificity counts the dictionary's keys (DK-D14). A.2 defined the forms over one value while section 5.2 allows arrays and `dt.compatible` and `acpi.cid` are lists; `tarwin-device` had chosen this reading (DV-109, `MatchForm.matches`) after comparing the whole property made a dictionary naming one `compatible` string match no node that carries two |
 | 7798 | §7.5, §7.6, §29.3 steps 2 and 3, Appendix B | At a soft reboot the running kernel verifies the boot set and its kernel image as `tarboot` does at a boot, applies the image's relative relocations and chooses its virtual base and physical placement from fresh entropy (TW-049). §7.5 and §7.6 gave relocation and randomization to `tarboot` alone and §29.3, which has no `tarboot`, said "verifies it" of the boot set and named no one who admits, relocates or places the kernel image; `tarwin-update` implements the rule (UP-047, `admitSoftRebootKernel`, `placeSoftRebootKernel`), though no soft reboot that runs calls it yet (section 29) |
 | 9368 | §1.2, §4.2, §9.5, §10.4, §12.4, §13.9, §13.12, §22.1 to §22.4, §24.3, §25.4, §28.1, §34.1, §36.2, A.2, Appendix B; DeviceKit.md; Ember.md | The GPU API and its driver contract are KMetal's (Metal, the `MTL4Driver` protocols of `kios/KMetal/ARCHITECTURE.md`), not Ember's (TW-050; DeviceKit.md DK-D15), by direction of the project's owner. Tarwin.md: 18 references to Ember or to a section of `Ember.md` replaced by KMetal or by the rule itself; the entitlement prefix `tessera.ember.*` kept as the signed name; TW-036 and TW-048 left as written. DeviceKit.md: 13 references replaced. Ember.md: marked superseded at its head, text kept. The numbered roadmap chapters (`07-graphics.md`, `17-devicekit.md` and nine more) and `TarwinHosted.md` still name Ember and are not this audit's to change; HS-013 of `TarwinHosted.md` already says the same. Open question 45. |
+| 15250 | Appendix A.5, Appendix B | An `allocate` request names the file in `node` and the byte offset in `offset`; the input share is exactly twelve bytes, the length (u64 at 0) and the options (u32 at 8, the values of LibTessera's `AllocateOptions`); preallocation reserves backing without changing the file's length, a punched hole reads as zeros and frees what backed it, a zeroed range reads as zeros whether or not its backing is freed, and a server whose backing filesystem cannot perform an option answers unsupported rather than emulating it incorrectly (TW-053). Section 20.5 requires the same File semantics on server volumes and File.allocate has no caller-copies escape the way clone does, but A.5 named no operation for it, so the capability was impossible over the wire; `ServerNamespace` and the host-folder server implement the corrected text (ST-084) |
 | 14415 | Appendix A.5, Appendix B | A `rename` request carries its mode in the request's offset: 1 no-replace, 2 replace, 3 exchange, 0 invalid; replace displaces an existing destination file or symbolic link atomically, exchange swaps two existing file or link names' inode identities atomically, neither displaces a directory, a directory moves only to an absent destination, and a server whose backing filesystem cannot perform a mode answers unsupported rather than emulating it non-atomically (TW-052). A.5 named the operation and its shares but no mode: the host syscall's replace-on-existing was the wire's only semantics, exchange was impossible, and no-replace was a kernel pre-check a racing writer could defeat; `ServerNamespace` and the host-folder, FAT and exFAT servers implement the corrected text (ST-083) |
 | 9663 | Appendix A.1 offset 56, Appendix B | The framebuffer description is a linear aperture of 32-bit pixels: stride in pixels, format 0 (red in the low byte) or 1 (blue), a base of 0 for none; `tarboot` describes a display only in that layout (TW-051, decision BO-082; open question 42) |
 

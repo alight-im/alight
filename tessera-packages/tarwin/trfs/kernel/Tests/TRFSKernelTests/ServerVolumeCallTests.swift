@@ -388,6 +388,35 @@ final class ServerVolumeCallTests: XCTestCase {
     XCTAssertEqual(read(&c, file.result0, 16, at: 0).1, Array("three".utf8))
   }
 
+  func testAllocateOnAServerVolume() throws {
+    let host = CallHost()
+    let server = host.serve()
+    server.add(1, "data", bytes: "0123456789abcdef")
+    var c = Caller(host)
+    let root = c.serverRoot()
+    let file = open(&c, lookup(&c, root, "data").result0, mode: TrfsOpenMode.read | TrfsOpenMode.write).result0
+
+    // A zeroed range reads as zeros inside the file.
+    XCTAssertEqual(c.submit(TarwinCall.fileAllocate, [file, 2, 4, 2]).error, 0)
+    XCTAssertEqual(read(&c, file, 8, at: 0).1, Array("01".utf8) + [0, 0, 0, 0] + Array("67".utf8))
+    // A punched hole reads the same on a server whose storage has no holes.
+    server.add(1, "punched", bytes: "0123456789")
+    let hole = open(&c, lookup(&c, root, "punched").result0, mode: TrfsOpenMode.read | TrfsOpenMode.write).result0
+    XCTAssertEqual(c.submit(TarwinCall.fileAllocate, [hole, 0, 3, 1]).error, 0)
+    XCTAssertEqual(read(&c, hole, 5, at: 0).1, [0, 0, 0] + Array("34".utf8))
+    // Preallocation changes nothing observable and the length stays.
+    XCTAssertEqual(c.submit(TarwinCall.fileAllocate, [file, 0, 4096, 0]).error, 0)
+    XCTAssertEqual(read(&c, file, 8, at: 0).1.count, 8)
+    // The server saw the request once per call, with the wire's encoding.
+    XCTAssertEqual(server.seen.filter { $0.op == .allocate }.count, 3)
+    XCTAssertEqual(server.seen.last { $0.op == .allocate }?.inputBytes, 12)
+    // Both hole and zero in one call is invalid; a read-only handle is
+    // refused before anything is submitted.
+    XCTAssertNotEqual(c.submit(TarwinCall.fileAllocate, [file, 0, 1, 3]).error, 0)
+    let reader = open(&c, lookup(&c, root, "data").result0, mode: TrfsOpenMode.read).result0
+    XCTAssertNotEqual(refusal(&c, TarwinCall.fileAllocate, [reader, 0, 1, 0]), 0)
+  }
+
   func testTheTwoKindsOfVolumeDoNotMix() throws {
     let host = CallHost()
     let server = host.serve()

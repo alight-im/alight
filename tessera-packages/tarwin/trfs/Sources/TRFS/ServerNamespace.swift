@@ -360,6 +360,27 @@ extension ServerVolume {
     return sync(file.object).map { error($0) }
   }
 
+  /// `File.allocate` on a server volume (decision ST-084): the rule is the
+  /// TRFS rule — Write, options of `AllocateOptions` with hole and zero
+  /// never combined, the range inside the composing limit — and the wire
+  /// operation is the server's to perform or refuse as unsupported.
+  public mutating func allocateFile(
+    file: TrfsFileCapability, offset: UInt64, length: UInt64, options: UInt32, limit: UInt64
+  ) -> TrfsNamespaceError? {
+    if let error = rules.valid(file: file) { return error }
+    guard file.rights & TrfsRights.write != 0 else { return .accessDenied }
+    guard options & ~TrfsAllocateOptions.mask == 0,
+      options & TrfsAllocateOptions.punchHole == 0
+        || options & TrfsAllocateOptions.zeroRange == 0
+    else { return .invalidArgument }
+    if length != 0 {
+      guard length <= UInt64.max - offset, offset + length <= limit else { return .outOfRange }
+    } else {
+      return nil
+    }
+    return allocate(file.object, at: offset, length: length, options: options).map { error($0) }
+  }
+
   public mutating func fileInfo(file: TrfsFileCapability)
     -> Result<TrfsFileInfo, TrfsNamespaceError>
   {

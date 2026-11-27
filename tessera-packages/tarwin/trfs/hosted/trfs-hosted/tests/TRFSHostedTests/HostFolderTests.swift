@@ -241,6 +241,43 @@ final class HostFolderTests: XCTestCase {
   /// (renameat2 or renameatxnp, never a check-then-act emulation), exchange
   /// swaps the inode identities of two files, mode 0 is invalid, and
   /// directories are never displaced.
+  func testAllocate() throws {
+    let f = id(call(.create, 1, offset: 1, input: Array("data".utf8), out: 8).1)
+    shares.input = Array("0123456789abcdef".utf8)
+    var record = FsRecord(
+      op: .write, id: nextID, node: f, other: 0, offset: 0, input: 1, output: 0,
+      inputBytes: 16, outputBytes: 0)
+    nextID += 1
+    XCTAssertEqual(v.handle(record, shares: &shares).0, .ok)
+
+    func allocate(_ offset: UInt64, _ length: UInt64, _ options: UInt32) -> FsStatus {
+      var input = [UInt8]()
+      for index in 0..<8 { input.append(UInt8(truncatingIfNeeded: length >> (index * 8))) }
+      for index in 0..<4 { input.append(UInt8(truncatingIfNeeded: options >> (index * 8))) }
+      return call(.allocate, f, offset: offset, input: input).0
+    }
+    // A zeroed range reads as zeros and the length does not change.
+    #if os(Linux)
+    XCTAssertEqual(allocate(2, 4, 2), .ok)
+    XCTAssertEqual(readFile(dir + "/data"), "01\u{0}\u{0}\u{0}\u{0}6789abcdef")
+    // A punched hole reads as zeros.
+    XCTAssertEqual(allocate(10, 2, 1), .ok)
+    XCTAssertEqual(readFile(dir + "/data")?.count, 16)
+    // Preallocation succeeds and changes nothing observable.
+    XCTAssertEqual(allocate(0, 65536, 0), .ok)
+    XCTAssertEqual(readFile(dir + "/data")?.count, 16)
+    #else
+    XCTAssertEqual(allocate(2, 4, 2), .ok)
+    XCTAssertEqual(readFile(dir + "/data"), "01\u{0}\u{0}\u{0}\u{0}6789abcdef")
+    XCTAssertEqual(allocate(10, 2, 1), .unsupported)
+    XCTAssertEqual(allocate(0, 65536, 0), .unsupported)
+    #endif
+    // Both options at once, a zero length and a bad input size are invalid.
+    XCTAssertEqual(allocate(0, 4, 3), .invalid)
+    XCTAssertEqual(allocate(0, 0, 0), .invalid)
+    XCTAssertEqual(call(.allocate, f, offset: 0, input: [1, 2, 3]).0, .invalid)
+  }
+
   func testRenameModes() throws {
     let first = id(call(.create, 1, offset: 1, input: Array("first".utf8), out: 8).1)
     shares.input = Array("one".utf8)
