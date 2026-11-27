@@ -42,7 +42,7 @@ boot() { # scenario name, slot A's set, [B's set], [recovery set]; TARBOOT_TPM p
   TARBOOT_PREBUILT=1 \
     TARBOOT_SET_B=${3:+$set/$3.TIR} TARBOOT_SIG_B=${3:+$set/$3.SIG} \
     TARBOOT_SET_RECOVERY=${4:+$set/$4.TIR} TARBOOT_SIG_RECOVERY=${4:+$set/$4.SIG} \
-    "$here/run.sh" "$set/$2.TIR" "$set/$2.SIG" "$utc" "$work" "$seconds" > "$work/console.slots"
+    sh "$here/run.sh" "$set/$2.TIR" "$set/$2.SIG" "$utc" "$work" "$seconds" > "$work/console.slots"
   grep -E '^(tarboot|TARWIN|BOOT-TEST|  slot=)' "$work/console.slots" || true
   tpm_offline "$work" state | tee "$work/state.slots"
 }

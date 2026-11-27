@@ -40,7 +40,7 @@ pack_set BOOT A 1
 utc=$(date +%s)
 bases=
 for round in 1 2; do
-  TARBOOT_PREBUILT=1 "$here/run.sh" "$set/BOOT.TIR" "$set/BOOT.SIG" "$utc" "$work" "$seconds" \
+  TARBOOT_PREBUILT=1 sh "$here/run.sh" "$set/BOOT.TIR" "$set/BOOT.SIG" "$utc" "$work" "$seconds" \
     > "$work/console.$round"
   cat "$work/console.$round"
   grep -q '^BOOT-TEST PASS' "$work/console.$round" || {
@@ -60,7 +60,7 @@ state() { sed -n 's/^ *security=0*\([0-9a-fA-F]\)[[:space:]]*$/\1/p' "$1" | tr -
 [ "$(state "$work/console.1")" = 1 ] || {
   echo "boot.sh: a release set under verified boot reported another security state" >&2; exit 1; }
 pack_set DEBUG A 1 "" '"debug"'
-TARBOOT_PREBUILT=1 TARBOOT_DEVELOPER_MODE=1 "$here/run.sh" "$set/DEBUG.TIR" "$set/DEBUG.SIG" \
+TARBOOT_PREBUILT=1 TARBOOT_DEVELOPER_MODE=1 sh "$here/run.sh" "$set/DEBUG.TIR" "$set/DEBUG.SIG" \
   "$utc" "$work" "$seconds" > "$work/console.debug"
 cat "$work/console.debug"
 grep -q '^BOOT-TEST PASS' "$work/console.debug" || {
@@ -77,7 +77,7 @@ if [ "$arch" = rv64 ]; then
   [ "$(integrity "$work/console.1")" = 0 ] || {
     echo "boot.sh: a chain that switched nothing on entered the kernel with integrity in force" >&2
     exit 1; }
-  TARBOOT_PREBUILT=1 TARBOOT_INTEGRITY=in-force "$here/run.sh" "$set/BOOT.TIR" "$set/BOOT.SIG" \
+  TARBOOT_PREBUILT=1 TARBOOT_INTEGRITY=in-force sh "$here/run.sh" "$set/BOOT.TIR" "$set/BOOT.SIG" \
     "$utc" "$work" "$seconds" > "$work/console.integrity"
   cat "$work/console.integrity"
   grep -q '^BOOT-TEST PASS' "$work/console.integrity" || {
@@ -95,7 +95,7 @@ fi
 word() { sed -n "s/^ *$1=0*\\([0-9a-fA-F]*\\)[[:space:]]*\$/\\1/p" "$2" | tr -d '\r'; }
 [ -n "$(word panic-region "$work/console.1")" ] && [ -z "$(word panic-record "$work/console.1")" ] || {
   echo "boot.sh: a first boot was not told of an empty panic record region" >&2; exit 1; }
-TARBOOT_PREBUILT=1 TARBOOT_PANIC_RESET=1 "$here/run.sh" "$set/BOOT.TIR" "$set/BOOT.SIG" \
+TARBOOT_PREBUILT=1 TARBOOT_PANIC_RESET=1 sh "$here/run.sh" "$set/BOOT.TIR" "$set/BOOT.SIG" \
   "$utc" "$work" "$seconds" > "$work/console.panic"
 cat "$work/console.panic"
 grep -q '^boot-test kernel: panic record committed, resetting' "$work/console.panic" &&
@@ -103,7 +103,7 @@ grep -q '^boot-test kernel: panic record committed, resetting' "$work/console.pa
   [ "$(grep -c '^BOOT-TEST PASS' "$work/console.panic")" = 1 ] &&
   ! grep -q '^BOOT-TEST FAIL' "$work/console.panic" || {
   echo "boot.sh: the boot after a panic was not handed the panic record" >&2; exit 1; }
-TARBOOT_PREBUILT=1 TARBOOT_PANIC_RECORD=none "$here/run.sh" "$set/BOOT.TIR" "$set/BOOT.SIG" \
+TARBOOT_PREBUILT=1 TARBOOT_PANIC_RECORD=none sh "$here/run.sh" "$set/BOOT.TIR" "$set/BOOT.SIG" \
   "$utc" "$work" "$seconds" > "$work/console.norecord"
 cat "$work/console.norecord"
 grep -q '^BOOT-TEST PASS' "$work/console.norecord" &&
@@ -119,7 +119,7 @@ echo "boot.sh: panic record handed to the boot after a reset"
   [ "$(printf '%d' "0x$(word framebuffer-height "$work/console.1")")" = 480 ] &&
   [ "$(printf '%d' "0x$(word framebuffer-stride "$work/console.1")")" = 640 ] || {
   echo "boot.sh: the kernel was not told of the chain's framebuffer" >&2; exit 1; }
-TARBOOT_PREBUILT=1 TARBOOT_FRAMEBUFFER=unreserved "$here/run.sh" "$set/BOOT.TIR" "$set/BOOT.SIG" \
+TARBOOT_PREBUILT=1 TARBOOT_FRAMEBUFFER=unreserved sh "$here/run.sh" "$set/BOOT.TIR" "$set/BOOT.SIG" \
   "$utc" "$work" "$seconds" > "$work/console.noframebuffer"
 cat "$work/console.noframebuffer"
 grep -q '^BOOT-TEST PASS' "$work/console.noframebuffer" &&
@@ -130,7 +130,7 @@ echo "boot.sh: the chain's framebuffer described to the kernel"
 # Section 6.6, the standard-installation bit (decision BO-077): the same set
 # on a chain that holds the set's root as the root the device's owner
 # enrolled, and no release root.
-TARBOOT_PREBUILT=1 TARBOOT_ROOT=platform "$here/run.sh" "$set/BOOT.TIR" "$set/BOOT.SIG" \
+TARBOOT_PREBUILT=1 TARBOOT_ROOT=platform sh "$here/run.sh" "$set/BOOT.TIR" "$set/BOOT.SIG" \
   "$utc" "$work" "$seconds" > "$work/console.platform"
 cat "$work/console.platform"
 grep -q '^BOOT-TEST PASS' "$work/console.platform" || {

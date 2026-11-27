@@ -66,7 +66,7 @@ case ${TARBOOT_ROOT:-release} in
 esac
 chain="python3 $here/soc_chain.py"
 . "$here/tpm.sh"
-[ "${TARBOOT_PREBUILT:-}" = 1 ] || "$here/../build.sh" "$arch" "$work/build"
+[ "${TARBOOT_PREBUILT:-}" = 1 ] || sh "$here/../build.sh" "$arch" "$work/build"
 
 # Factory: a TPM with Tarwin's two NV indices, slot A active.
 if [ "${TARBOOT_TPM:-}" != keep ]; then

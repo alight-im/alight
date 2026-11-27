@@ -65,7 +65,7 @@ if [ "$arch" = x64 ]; then
   module Tarboot -no-allocations "$here"/../Sources/Tarboot/*.swift \
     "$here"/../Sources/Tarboot/BootLoader/*.swift "$here"/../Sources/Tarboot/Signing/*.swift
 else
-  "$here/../build.sh" "$arch" "$build"
+  sh "$here/../build.sh" "$arch" "$build"
 fi
 # Like the payload on aarch64 and rv64, the kernel is entered with translation
 # off there: no unaligned access. x64 keeps its identity map on and has no such
