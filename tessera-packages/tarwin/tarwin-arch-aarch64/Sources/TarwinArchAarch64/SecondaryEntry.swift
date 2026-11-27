@@ -23,10 +23,16 @@ public enum ArmSecondaryEntryLayout {
     handoffPhysical: UInt64,
     stackTopPhysical: UInt64,
     keysPhysical: UInt64,
-    reserved1: UInt64 = 0
+    reserved1: UInt64 = 0,
+    format: ArmDescriptorFormat
   ) -> Bool {
-    handoffPhysical != 0 && handoffPhysical & UInt64(alignment - 1) == 0
-      && stackTopPhysical != 0 && stackTopPhysical & 15 == 0
+    let physicalLimit = format.physicalLimit
+    return handoffPhysical != 0
+      && handoffPhysical <= physicalLimit - UInt64(size)
+      && handoffPhysical & UInt64(alignment - 1) == 0
+      && stackTopPhysical != 0 && stackTopPhysical <= physicalLimit
+      && stackTopPhysical & 15 == 0
+      && keysPhysical <= physicalLimit - UInt64(ArmKernelPACKeyLayout.size)
       && ArmKernelPACKeyLayout.validateHandoff(keysPhysical: keysPhysical)
       && reserved1 == 0
   }
