@@ -73,6 +73,9 @@ extension Store {
   /// level's compaction, else nil.
   func nextJob() throws -> MaintenanceJob? {
     try ensureOpen()
+    // A bulk rewrite replaces every table when it ends; nothing is planned
+    // over the tables it is reading.
+    guard !rewriting else { return nil }
     if let oldest = frozen.first {
       return MaintenanceJob(work: .flush(oldest.memory), level: 0, numbers: [manifest.takeFileNumber()], directory: directory)
     }

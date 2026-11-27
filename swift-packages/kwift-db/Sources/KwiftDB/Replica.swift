@@ -723,7 +723,13 @@ public actor Replica {
           guard let function = registry.mutation(named: mutation.name), function.speculative else { continue }
           let mark = try await run.mark()
           do { _ = try await function.run(run, caller, mutation.arguments) }
-          catch { try await run.rollback(to: mark) }
+          catch {
+            // Its writes do not show until the server answers; say why, or
+            // the wait has no explanation.
+            Self.logger.debug(
+              "speculative mutation failed locally", metadata: ["mutation": "\(mutation.name)", "error": "\(error)"])
+            try await run.rollback(to: mark)
+          }
         }
         let pendingWrites = KeyRanges.normalized(await run.heldOperations().map { KeyRange(start: $0.key, end: $0.key + [0]) })
         try await run.restrictWrites()

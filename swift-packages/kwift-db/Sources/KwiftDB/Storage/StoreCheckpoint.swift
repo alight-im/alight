@@ -29,6 +29,7 @@ extension Store {
   ///   linked, copied, or synchronized.
   public func checkpoint(into destination: URL) throws {
     try ensureOpen()
+    try ensureNotRewriting()
     let manager = FileManager.default
     guard !manager.fileExists(atPath: destination.path) else {
       throw KwiftDBError.io("checkpoint destination already exists: \(destination.path)")
