@@ -974,6 +974,25 @@ public struct SchedulerHeart<Machine: SchedulerMachine>: ~Copyable {
     cpu.reclassify(id, qos: qos, now: now)
   }
 
+  /// Change a live thread's relative priority and requested slice without
+  /// switching. The caller dispatches after any related policy metadata is
+  /// committed, before releasing the scheduler lock.
+  @discardableResult
+  @_semantics("tarwin.context.any")
+  public mutating func setPriorityAndSlice(
+    _ id: UInt64, priority: Int, slice: UInt64, now: UInt64
+  ) -> Bool {
+    cpu.setPriorityAndSlice(id, priority: priority, slice: slice, now: now)
+  }
+
+  /// Preflight under the same scheduler lock and timestamp as the commit.
+  @_semantics("tarwin.context.any")
+  public mutating func canSetPriorityAndSlice(
+    _ id: UInt64, priority: Int, slice: UInt64, now: UInt64
+  ) -> Bool {
+    cpu.canSetPriorityAndSlice(id, priority: priority, slice: slice, now: now)
+  }
+
   /// Mutate the reservation without switching; dispatch after committing
   /// related policy metadata and before releasing the scheduler lock.
   @discardableResult

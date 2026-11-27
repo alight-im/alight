@@ -277,6 +277,30 @@ extension KernelScheduler {
     return outcome
   }
 
+  /// Change a thread's relative priority and requested slice within its QoS
+  /// class (section 12.2). Consumed virtual service is closed under the old
+  /// weight exactly, then the new weight and slice form the next request.
+  // Invariant: The storage, the processor indices and the thread's record
+  // are as this file's header states, used under the scheduler lock.
+  @_semantics("tarwin.context.any")
+  public func setPriorityAndSlice(
+    _ thread: UInt64, priority: Int, slice: UInt64
+  ) -> SchedulerDeadlineMutationOutcome {
+    let mask = enter()
+    let cpu = Platform.currentCPU()
+    guard let record = unsafe Platform.record(of: thread) else {
+      leave(mask)
+      return .rejected(.unknownThread)
+    }
+    let outcome = unsafe coordinator.pointee.setPriorityAndSlice(
+      thread: thread, resident: record.pointee.resident, priority: priority, slice: slice,
+      now: monotonic())
+    if case .reclassified(let at, _) = outcome { notify(at, from: cpu) }
+    settle(cpu)
+    leave(mask)
+    return outcome
+  }
+
   /// Move a thread into the deadline class, or change its reservation, when
   /// its cluster admits it (section 12.3).
   // Invariant: The storage, the processor indices and the thread's record

@@ -1079,4 +1079,66 @@ final class BootstrapTests: XCTestCase {
       XCTAssertEqual(cpu.select(now: 200_000_000), higherBlocks ? 2 : 1)
     }
   }
+
+  func testLivePriorityAndSliceChangesReorderEEVDFRequests() {
+    for change in [false, true] {
+      var cpu = BootstrapCPU(now: 0)
+      XCTAssertTrue(cpu.create(id: 1, qos: SchedClass.normal, priority: 15, slice: 3_000_000))
+      XCTAssertTrue(cpu.create(id: 2, qos: SchedClass.normal, priority: 0, slice: 3_000_000))
+      XCTAssertTrue(cpu.wake(1, now: 0))
+      XCTAssertTrue(cpu.wake(2, now: 0))
+      if change {
+        XCTAssertTrue(cpu.canSetPriorityAndSlice(1, priority: -16, slice: 3_000_000, now: 0))
+        XCTAssertTrue(cpu.setPriorityAndSlice(1, priority: -16, slice: 3_000_000, now: 0))
+      }
+      XCTAssertEqual(cpu.select(now: 0), change ? 2 : 1)
+    }
+
+    for change in [false, true] {
+      var cpu = BootstrapCPU(now: 0)
+      XCTAssertTrue(cpu.create(id: 1, qos: SchedClass.normal, priority: 0, slice: 1_000_000))
+      XCTAssertTrue(cpu.create(id: 2, qos: SchedClass.normal, priority: 0, slice: 3_000_000))
+      XCTAssertTrue(cpu.wake(1, now: 0))
+      XCTAssertTrue(cpu.wake(2, now: 0))
+      if change {
+        XCTAssertTrue(cpu.setPriorityAndSlice(1, priority: 0, slice: 20_000_000, now: 0))
+      }
+      XCTAssertEqual(cpu.select(now: 0), change ? 2 : 1)
+    }
+  }
+
+  func testPriorityAndSliceMutationRejectsInvalidRequestsAtomically() {
+    var cpu = BootstrapCPU(now: 10)
+    XCTAssertTrue(cpu.create(id: 1, qos: SchedClass.normal, priority: 0, slice: 3_000_000))
+    XCTAssertFalse(cpu.canSetPriorityAndSlice(1, priority: -17, slice: 3_000_000, now: 10))
+    XCTAssertFalse(cpu.canSetPriorityAndSlice(1, priority: 16, slice: 3_000_000, now: 10))
+    XCTAssertFalse(cpu.canSetPriorityAndSlice(1, priority: 0, slice: 999_999, now: 10))
+    XCTAssertFalse(cpu.canSetPriorityAndSlice(1, priority: 0, slice: 20_000_001, now: 10))
+    XCTAssertFalse(cpu.canSetPriorityAndSlice(2, priority: 0, slice: 3_000_000, now: 10))
+    XCTAssertFalse(cpu.canSetPriorityAndSlice(1, priority: 0, slice: 3_000_000, now: 9))
+    XCTAssertFalse(cpu.setPriorityAndSlice(1, priority: 16, slice: 3_000_000, now: 10))
+    XCTAssertTrue(cpu.wake(1, now: 10))
+    XCTAssertTrue(cpu.create(id: 2, qos: SchedClass.normal, priority: 0, slice: 3_000_000))
+    XCTAssertTrue(cpu.wake(2, now: 10))
+    XCTAssertEqual(cpu.select(now: 10), 1)
+  }
+
+  func testPriorityAndSliceMutationSurvivesMigration() {
+    var source = BootstrapCPU(now: 0, identity: 1)
+    var destination = BootstrapCPU(now: 0, identity: 2)
+    XCTAssertTrue(source.create(id: 1, qos: SchedClass.normal, priority: 15, slice: 3_000_000))
+    XCTAssertTrue(source.setPriorityAndSlice(1, priority: -16, slice: 3_000_000, now: 0))
+    guard let migration = source.migrationSnapshot(1, now: 0) else { return XCTFail() }
+    XCTAssertTrue(
+      destination.canImportMigration(
+        migration, now: 0, jobUsedPpb: 0, jobLimitPpb: 1_000_000_000, entitled: false))
+    XCTAssertTrue(source.exportMigration(migration, now: 0))
+    XCTAssertTrue(
+      destination.importMigration(
+        migration, now: 0, jobUsedPpb: 0, jobLimitPpb: 1_000_000_000, entitled: false))
+    XCTAssertTrue(destination.create(id: 2, qos: SchedClass.normal, priority: 0, slice: 3_000_000))
+    XCTAssertTrue(destination.wake(1, now: 0))
+    XCTAssertTrue(destination.wake(2, now: 0))
+    XCTAssertEqual(destination.select(now: 0), 2)
+  }
 }
