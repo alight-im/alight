@@ -72,6 +72,7 @@ public struct JobSlot {
   fileprivate var memory: UInt64 = 0
   fileprivate var handles: UInt32 = 0
   fileprivate var frozen = false
+  fileprivate var cpuWindowActive = false
   fileprivate var cpuWindowStart: UInt64 = 0
   fileprivate var cpuUsedInWindow: UInt64 = 0
 
@@ -298,7 +299,9 @@ public struct JobTable: ~Copyable {
     guard let policy = slots[i].policy, policy.cpuWindowNS != 0 else {
       return slots[i].cpuUsedInWindow
     }
-    if now < slots[i].cpuWindowStart || now - slots[i].cpuWindowStart >= policy.cpuWindowNS {
+    if !slots[i].cpuWindowActive || now < slots[i].cpuWindowStart
+      || now - slots[i].cpuWindowStart >= policy.cpuWindowNS
+    {
       return 0
     }
     return slots[i].cpuUsedInWindow
@@ -331,8 +334,10 @@ public struct JobTable: ~Copyable {
     else { return false }
     _ = ancestors(of: job) { i in
       if let policy = slots[i].policy, policy.cpuWindowNS != 0,
-        now < slots[i].cpuWindowStart || now - slots[i].cpuWindowStart >= policy.cpuWindowNS
+        !slots[i].cpuWindowActive || now < slots[i].cpuWindowStart
+          || now - slots[i].cpuWindowStart >= policy.cpuWindowNS
       {
+        slots[i].cpuWindowActive = true
         slots[i].cpuWindowStart = now
         slots[i].cpuUsedInWindow = 0
       }
@@ -345,7 +350,9 @@ public struct JobTable: ~Copyable {
   public func cpuUsedInCurrentWindow(of job: UInt64, now: UInt64) -> UInt64? {
     guard let i = index(of: job), live(i), let policy = slots[i].policy else { return nil }
     if policy.cpuWindowNS == 0 { return slots[i].cpuUsedInWindow }
-    if now < slots[i].cpuWindowStart || now - slots[i].cpuWindowStart >= policy.cpuWindowNS { return 0 }
+    if !slots[i].cpuWindowActive || now < slots[i].cpuWindowStart
+      || now - slots[i].cpuWindowStart >= policy.cpuWindowNS
+    { return 0 }
     return slots[i].cpuUsedInWindow
   }
 
