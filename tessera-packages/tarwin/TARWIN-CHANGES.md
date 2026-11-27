@@ -10,6 +10,8 @@ Initial development train; not certified. See [coverage](docs/coverage.md).
 
 **Semantic changes:** None relative to a prior shipping Tarwin train.
 
+**x64 processor admission is published machine-wide (section 5.1):** each CPU now publishes feature evidence only after its own exact x64.v3, CET, SMEP/SMAP/UMIP, x2APIC, invariant-TSC and VMX/SVM admission closure validates, and the boot refuses to establish the heap unless every online CPU has published. Secondary CPUs publish after the existing exact CPUID-feature uniformity check, before reporting online.
+
 **rv64 AIA platform evidence is part of kernel admission (section 5.1):** hart admission now also reduces the device tree through `treeRV64InterruptEvidence`, requiring exactly the hart-routed supervisor IMSIC interrupt file and an enabled APLIC wired domain whose messages reach that file. A hart with the ISA’s Ssaia bit but no usable IMSIC/APLIC pair no longer publishes feature evidence or comes online.
 
 **Measured compile-service code trees:** `SealedCodeIndex` measures a frozen compile-service Code object once into a pinned BLAKE3 tree, binds that root as the sealed digest, and emits exactly the sibling chaining values of one faulted page; `sealedCodeFramePageIn` hashes the private frame itself on every page-in before `SealedCodeObject` publishes or permanently invalidates it (Tarwin.md sections 7.4 and 25.3, decision LD-156). The measurement agrees with the published BLAKE3 vector and the canonical stream digest through odd-leaf promotion, wrong-position and tampered frames never publish, and the witness-generation benchmark shows page-in evidence does not scan the object.
