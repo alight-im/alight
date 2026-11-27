@@ -58,6 +58,9 @@ public struct ProcessExecution: ~Copyable {
   /// space. Never exported by Handle.info or confused with a local name.
   public let initialMap: UInt64?
   public let header: UnsafePointer<ObjectHeader>
+  /// Entitlements decoded from the executable's signed note. Effective use is
+  /// always intersected with the job ceiling; this value alone is not authority.
+  public let executableEntitlements: UInt64
   private let slots: UnsafeMutableBufferPointer<ThreadSlot>
   private var handles: HandleTable
   private var selfName: UInt64 = 0
@@ -68,7 +71,7 @@ public struct ProcessExecution: ~Copyable {
   public init?(
     header: UnsafePointer<ObjectHeader>, job: JobKey, tree: borrowing JobTree,
     slots: UnsafeMutableBufferPointer<ThreadSlot>, cells: UnsafeMutableBufferPointer<HandleCell>,
-    salt: UInt8, initialMap: UInt64? = nil
+    salt: UInt8, initialMap: UInt64? = nil, executableEntitlements: UInt64 = 0
   ) {
     guard initialMap != 0, !slots.isEmpty, let policy = tree.policy(job), cells.count > 0,
       cells.count <= Int(policy.handlesPerProcess)
@@ -84,6 +87,7 @@ public struct ProcessExecution: ~Copyable {
     self.job = job
     self.member = member
     self.initialMap = initialMap
+    self.executableEntitlements = executableEntitlements
     self.slots = slots
   }
   public var phase: ProcessPhase {
@@ -92,6 +96,18 @@ public struct ProcessExecution: ~Copyable {
     if exit != nil { return .stopping }
     if suspended { return .suspended }
     return started ? .running : .created
+  }
+
+  /// Tarwin §9.5: a process may use only the entitlement bits present in both
+  /// its signed executable note and every applicable job ceiling.
+  public func effectiveEntitlements(tree: borrowing JobTree) -> UInt64? {
+    guard let policy = tree.policy(job) else { return nil }
+    return TarwinEntitlement.effective(
+      executable: executableEntitlements, jobCeiling: policy.entitlements)
+  }
+  public func permitsEntitlement(_ required: UInt64, tree: borrowing JobTree) -> Bool {
+    guard let effective = effectiveEntitlements(tree: tree) else { return false }
+    return required != 0 && effective & required == required
   }
   private func thread(_ id: UInt64) -> UnsafeMutablePointer<ThreadExecution>? {
     for i in slots.indices {
@@ -134,7 +150,7 @@ public struct ProcessExecution: ~Copyable {
     else { return .invalidHandle }
     if handles.contains(selfName) { return .installed(selfName) }
     handles.tighten(to: limits.handlesPerProcess)
-    let result = handles.install(header, rights: (1 << 8) | (1 << 10))
+    let result = handles.install(header, rights: TarwinRights.inspect | TarwinRights.setProperty)
     if case .installed(let name) = result { selfName = name }
     return result
   }
@@ -215,7 +231,7 @@ public struct ProcessExecution: ~Copyable {
       t.pointee.finish(code)
       slots[i].thread = nil
       threadCount -= 1
-      _ = h.pointee.updateSignals(clear: 0, set: 1 << 4)
+      _ = h.pointee.updateSignals(clear: 0, set: TarwinSignal.terminated)
       notify(h)
       if h.pointee.release() == .destroy { retire(h) }
       if threadCount == 0 && exit == nil {
@@ -245,7 +261,7 @@ public struct ProcessExecution: ~Copyable {
     guard cleaning, !finished, tree.detach(member) else { return false }
     finished = true
     cleaning = false
-    _ = header.pointee.updateSignals(clear: 0, set: 1 << 4)
+    _ = header.pointee.updateSignals(clear: 0, set: TarwinSignal.terminated)
     notify(header)
     return true
   }

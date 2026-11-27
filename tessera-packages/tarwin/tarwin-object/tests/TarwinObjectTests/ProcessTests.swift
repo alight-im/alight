@@ -10,6 +10,7 @@ extension ProcessExecution {
 }
 
 private func fixture(
+  entitlements: UInt64 = 0,
   _ body: (
     inout ProcessExecution, borrowing JobTree, UnsafeMutablePointer<ThreadExecution>,
     UnsafeMutablePointer<ThreadExecution>
@@ -45,13 +46,14 @@ private func fixture(
     to: ObjectHeader(source: ids, ownerJob: 0, kind: TarwinKind.job, maximumRights: 0)!)
   let ceiling = JobLimits(
     processes: 2, threadsPerProcess: 2, handlesPerProcess: 32, footprint: 8192, cpuShare: 10,
-    maxQos: 5, jetsamBand: 3, ioRank: 2, entitlements: 0, denials: 0, killOnClose: false)
+    maxQos: 5, jetsamBand: 3, ioRank: 2, entitlements: .max, denials: 0, killOnClose: false)
   let tree = JobTree(jobs: jobs, members: members, root: root.pointee, limits: ceiling)!
   parent.initialize(
     to: ObjectHeader(
       source: ids, ownerJob: root.pointee.koid, kind: TarwinKind.process, maximumRights: 0x7ff)!)
   var p = ProcessExecution(
-    header: .init(parent), job: tree.root, tree: tree, slots: slots, cells: cells, salt: 33)!
+    header: .init(parent), job: tree.root, tree: tree, slots: slots, cells: cells, salt: 33,
+    executableEntitlements: entitlements)!
   for i in 0..<2 {
     let h = parent + 1 + i
     h.initialize(
@@ -219,4 +221,18 @@ final class ProcessTests: XCTestCase {
       XCTAssertTrue(p.finishCleanup(tree: tree, notify: { _ in }))
     }
   }
+  func testProcessEntitlementsAreExecutableIntersectedWithJobCeiling() {
+    let wanted = TarwinEntitlement.networkClient | TarwinEntitlement.schedulingRealtime
+    fixture(entitlements: wanted) { process, tree, _, _ in
+      XCTAssertEqual(process.effectiveEntitlements(tree: tree), wanted)
+      XCTAssertTrue(process.permitsEntitlement(TarwinEntitlement.networkClient, tree: tree))
+      var narrower = tree.policy(tree.root)!
+      narrower.entitlements = TarwinEntitlement.networkClient
+      XCTAssertTrue(tree.tighten(tree.root, to: narrower))
+      XCTAssertEqual(process.effectiveEntitlements(tree: tree), TarwinEntitlement.networkClient)
+      XCTAssertFalse(process.permitsEntitlement(TarwinEntitlement.schedulingRealtime, tree: tree))
+      XCTAssertFalse(process.permitsEntitlement(0, tree: tree))
+    }
+  }
+
 }

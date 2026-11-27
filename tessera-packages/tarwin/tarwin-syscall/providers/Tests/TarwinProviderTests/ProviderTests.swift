@@ -2,6 +2,7 @@ import XCTest
 import TarwinABI
 import TarwinKernelCalls
 import TarwinObject
+import TarwinObjectCalls
 import TarwinSync
 import TarwinSyncCalls
 import TarwinSyscall
@@ -98,6 +99,62 @@ private final class PairContext: ChannelCreateContext {
     cells.deinitialize(count: size); cells.deallocate()
     _ = a.pointee.release(); _ = b.pointee.release()
     a.deinitialize(count: 1); b.deinitialize(count: 1); a.deallocate(); b.deallocate()
+  }
+}
+
+private final class PropertyContext: ObjectPropertyContext {
+  let userRange: Range<UInt64> = 0x1000..<0x2000
+  var memory = [UInt8](repeating: 0, count: 0x1000)
+  var rights: UInt64 = TarwinRights.inspect | TarwinRights.setProperty
+  var fault = false
+  var infoPayload: [UInt8] = [1, 2, 3, 4]
+  let source = KoidSource()
+  let object = UnsafeMutablePointer<ObjectHeader>.allocate(capacity: 1)
+  init() {
+    object.initialize(to: ObjectHeader(
+      source: source, ownerJob: 1, kind: TarwinKind.event,
+      maximumRights: TarwinRights.defaultCreated)!)
+  }
+  deinit {
+    _ = object.pointee.release()
+    object.deinitialize(count: 1)
+    object.deallocate()
+  }
+  func readBytes(from address: UInt64, into dest: UnsafeMutableRawBufferPointer) -> Bool {
+    guard !fault, address >= userRange.lowerBound,
+      UInt64(dest.count) <= userRange.upperBound - address
+    else { return false }
+    let offset = Int(address - userRange.lowerBound)
+    for i in dest.indices { dest[i] = memory[offset + i] }
+    return true
+  }
+  func writeBytes(to address: UInt64, from bytes: UnsafeRawBufferPointer) -> Bool {
+    guard !fault, address >= userRange.lowerBound,
+      UInt64(bytes.count) <= userRange.upperBound - address
+    else { return false }
+    let offset = Int(address - userRange.lowerBound)
+    for i in bytes.indices { memory[offset + i] = bytes[i] }
+    return true
+  }
+  func withObject<R>(
+    named: UInt64, need: UInt64, _ body: (UnsafePointer<ObjectHeader>) -> R
+  ) -> ObjectLookup<R> {
+    guard named == 7 else { return .invalidHandle }
+    guard rights & need == need else { return .accessDenied }
+    return .value(body(UnsafePointer(object)))
+  }
+  func objectInfo(
+    named: UInt64, topic: UInt32, version: UInt32,
+    address: UInt64, bytesAvailable: UInt64
+  ) -> ObjectLookup<ObjectInfoOutcome> {
+    withObject(named: named, need: TarwinRights.inspect) { _ in
+      guard topic == 3, version == 1 else { return .unsupported }
+      let required = UInt64(infoPayload.count)
+      guard bytesAvailable >= required else { return .bufferTooSmall(required) }
+      return infoPayload.withUnsafeBytes {
+        writeBytes(to: address, from: $0) ? .written(required) : .fault
+      }
+    }
   }
 }
 
@@ -220,4 +277,67 @@ final class ProviderTests: XCTestCase {
     XCTAssertEqual(out.code, 33)
     XCTAssertEqual(small.table.count, 0)
   }
+  func testObjectSetNameValidatesUtf8RightsAndStoresBytes() {
+    let c = PropertyContext()
+    var calls = ObjectPropertyCalls(context: c)
+    Array("evt-é".utf8).withUnsafeBytes { bytes in
+      let offset = 0x1000
+      for i in bytes.indices { c.memory[i] = bytes[i] }
+      let r = [UInt64(7), UInt64(offset), UInt64(bytes.count)].withUnsafeBufferPointer {
+        calls.invoke(number: TarwinCall.objectSetName, words: $0)
+      }
+      XCTAssertEqual(r.code, 0)
+    }
+    var out = [UInt8](repeating: 0, count: 64)
+    let length = out.withUnsafeMutableBytes { c.object.pointee.copyDiagnosticName(into: $0) }
+    XCTAssertEqual(length, UInt64(Array("evt-é".utf8).count))
+    XCTAssertEqual(Array(out.prefix(Int(length))), Array("evt-é".utf8))
+    for i in 0..<2 { c.memory[i] = [0xc0, 0x80][i] }
+    let invalid = [UInt64(7), 0x1000, 2].withUnsafeBufferPointer {
+      calls.invoke(number: TarwinCall.objectSetName, words: $0)
+    }
+    XCTAssertEqual(invalid.code, 1)
+    c.rights &= ~TarwinRights.setProperty
+    let denied = [UInt64(7), 0x1000, 0].withUnsafeBufferPointer {
+      calls.invoke(number: TarwinCall.objectSetName, words: $0)
+    }
+    XCTAssertEqual(denied.code, 4)
+    let missing = [UInt64(8), 0x1000, 0].withUnsafeBufferPointer {
+      calls.invoke(number: TarwinCall.objectSetName, words: $0)
+    }
+    XCTAssertEqual(missing.code, 2)
+  }
+  func testObjectInfoWritesTopicAndReportsRequiredSize() {
+    let c = PropertyContext()
+    var calls = ObjectPropertyCalls(context: c)
+    let good = [UInt64(7), 3, 1, 0x1010, 4].withUnsafeBufferPointer {
+      calls.invoke(number: TarwinCall.objectInfo, words: $0)
+    }
+    XCTAssertEqual(good.code, 0)
+    XCTAssertEqual(good.first, 4)
+    XCTAssertEqual(Array(c.memory[0x10..<0x14]), [1, 2, 3, 4])
+    let small = [UInt64(7), 3, 1, 0x1010, 3].withUnsafeBufferPointer {
+      calls.invoke(number: TarwinCall.objectInfo, words: $0)
+    }
+    XCTAssertEqual(small.code, 7)
+    XCTAssertEqual(small.detail, 4)
+    let unsupported = [UInt64(7), 4, 1, 0x1010, 4].withUnsafeBufferPointer {
+      calls.invoke(number: TarwinCall.objectInfo, words: $0)
+    }
+    XCTAssertEqual(unsupported.code, 10)
+    let unalignedButValid = [UInt64(7), 3, 1, 0x1011, 4].withUnsafeBufferPointer {
+      calls.invoke(number: TarwinCall.objectInfo, words: $0)
+    }
+    XCTAssertEqual(unalignedButValid.code, 0)
+    let outside = [UInt64(7), 3, 1, 0x1ffd, 4].withUnsafeBufferPointer {
+      calls.invoke(number: TarwinCall.objectInfo, words: $0)
+    }
+    XCTAssertEqual(outside.code, 1)
+    c.rights &= ~TarwinRights.inspect
+    let denied = [UInt64(7), 3, 1, 0x1010, 4].withUnsafeBufferPointer {
+      calls.invoke(number: TarwinCall.objectInfo, words: $0)
+    }
+    XCTAssertEqual(denied.code, 4)
+  }
+
 }
