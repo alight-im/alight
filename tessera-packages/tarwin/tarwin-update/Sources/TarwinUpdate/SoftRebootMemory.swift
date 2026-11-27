@@ -26,7 +26,8 @@ public struct PhysicalExtent: Equatable, Sendable {
   }
 
   public func overlaps(_ other: PhysicalExtent) -> Bool {
-    length != 0 && other.length != 0 && base < other.end && other.base < end
+    length != 0 && other.length != 0 && !wraps && !other.wraps && base < other.end
+      && other.base < end
   }
 }
 
@@ -72,12 +73,20 @@ public struct SoftRebootLayout: Equatable, Sendable {
     let mask = pageSize - 1
     guard bootSetSize <= UInt64.max - mask else { return nil }
     // The block is 4096 bytes whatever the page size; the map follows it
-    // directly so one boot-information entry covers both.
-    let mapBytes = (4096 + mapEntries * 32 + mask) & ~mask
-    let tables = translationPages * pageSize
+    // directly so one boot-information entry covers both. Every rounded or
+    // multiplied size is checked: a composition's impossible page geometry
+    // is no layout, never a trapped kernel arithmetic overflow.
+    let mapPayload = 4096 + mapEntries * 32
+    guard mapPayload <= UInt64.max - mask else { return nil }
+    let mapBytes = (mapPayload + mask) & ~mask
+    let (tables, tablesOverflow) = translationPages.multipliedReportingOverflow(by: pageSize)
+    guard !tablesOverflow else { return nil }
     let set = (bootSetSize + mask) & ~mask
-    let fixed = pageSize + mapBytes + tables
-    guard fixed < reserved.length, set < reserved.length - fixed else { return nil }
+    let (withMap, mapOverflow) = pageSize.addingReportingOverflow(mapBytes)
+    let (fixed, fixedOverflow) = withMap.addingReportingOverflow(tables)
+    guard !mapOverflow, !fixedOverflow,
+      fixed < reserved.length, set < reserved.length - fixed
+    else { return nil }
     var at = reserved.base
     trampoline = PhysicalExtent(base: at, length: pageSize)
     at += pageSize
