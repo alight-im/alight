@@ -131,4 +131,155 @@ final class HandleTableTests: XCTestCase {
     XCTAssertEqual(pin.rights, 6)
     pin.drop { _ in XCTFail("table still owns object") }
   }
+
+  func testHostileRandomDerivationAndClosePreservesNamesRightsAndReferences() {
+    final class Box {
+      var state: UInt64 = 0x853c_49e6_748f_e9c5
+      var allowRetire = false
+      var premature: [UInt64] = []
+      var retired: [UInt64] = []
+      func random(_ bound: UInt64) -> UInt64 {
+        state ^= state << 13
+        state ^= state >> 7
+        state ^= state << 17
+        return bound == 0 ? 0 : state % bound
+      }
+    }
+    let box = Box()
+    let cellCount = 7
+    let objectCount = 5
+    let storage = UnsafeMutableBufferPointer<HandleCell>.allocate(capacity: cellCount)
+    var table = HandleTable(storage: storage, salt: 0x5a)!
+    let ids = KoidSource()
+    var objects: [UnsafeMutablePointer<ObjectHeader>] = []
+    var maximums: [UInt64] = []
+    for i in 0..<objectCount {
+      let maximum = UInt64(0x3ff) - UInt64(i * 17)
+      maximums.append(maximum)
+      objects.append(object(ids, kind: TarwinKind.port, rights: maximum))
+    }
+    var live: [UInt64: (object: Int, rights: UInt64)] = [:]
+    var stale: [UInt64] = []
+
+    func retire(_ header: UnsafePointer<ObjectHeader>) {
+      let koid = header.pointee.koid
+      if box.allowRetire { box.retired.append(koid) } else { box.premature.append(koid) }
+    }
+    func expectLookup(_ name: UInt64) {
+      switch table.reader.pinWithinEpoch(name, kind: 0, need: 0) {
+      case .invalidHandle:
+        XCTAssertNil(live[name], "live model handle missing from table")
+      case .wrongType:
+        XCTFail("kind-zero lookup cannot produce type failure")
+      case .accessDenied:
+        XCTFail("kind-zero lookup cannot produce rights failure")
+      case .found(let grant):
+        guard let model = live[name] else {
+          grant.drop(retire: retire)
+          XCTFail("stale handle revived")
+          return
+        }
+        XCTAssertEqual(grant.header, UnsafePointer(objects[model.object]))
+        XCTAssertEqual(grant.rights, model.rights)
+        grant.drop(retire: retire)
+      }
+    }
+
+    for step in 0..<1200 {
+      let choice = box.random(100)
+      if choice < 24 || live.isEmpty {
+        let objectIndex = Int(box.random(UInt64(objectCount)))
+        let requested = box.random(0x400)
+        let rightsLegal = (requested & maximums[objectIndex]) == requested
+        let hadFree = table.freeCount > 0
+        let result = table.install(objects[objectIndex], rights: requested)
+        if rightsLegal && hadFree {
+          let name = installed(result)
+          XCTAssertNil(live[name])
+          live[name] = (objectIndex, requested)
+        } else if !rightsLegal {
+          if case .accessDenied = result {} else { XCTFail("install escaped maximum rights") }
+        } else if case .limit = result {} else {
+          XCTFail("install result inconsistent with table capacity")
+        }
+      } else if choice < 50 {
+        let names = live.keys.sorted()
+        let source = names[Int(box.random(UInt64(names.count)))]
+        let model = live[source]!
+        let requested = box.random(3) == 0 ? UInt64.max : box.random(0x400)
+        let rights = requested == .max ? model.rights : requested
+        let rightsLegal = (model.rights & 1) != 0
+          && (requested == .max || (model.rights & requested) == requested)
+        let hadFree = table.freeCount > 0
+        let result = table.derive(source, rights: requested, duplicate: true)
+        if !rightsLegal {
+          if case .accessDenied = result {} else { XCTFail("duplicate expanded rights") }
+        } else if !hadFree {
+          if case .limit = result {} else { XCTFail("duplicate beat table capacity") }
+        } else {
+          let name = installed(result)
+          XCTAssertNil(live[name])
+          live[name] = (model.object, rights)
+        }
+      } else if choice < 72 {
+        let names = live.keys.sorted()
+        let source = names[Int(box.random(UInt64(names.count)))]
+        let model = live[source]!
+        let requested = box.random(0x400)
+        let subset = (model.rights & requested) == requested
+        let result = table.derive(source, rights: requested, duplicate: false)
+        if !subset || requested == .max {
+          if case .accessDenied = result {} else { XCTFail("replace expanded rights") }
+        } else {
+          let replacement = installed(result)
+          XCTAssertNotEqual(source, replacement)
+          live.removeValue(forKey: source)
+          stale.append(source)
+          XCTAssertNil(live[replacement])
+          live[replacement] = (model.object, requested)
+        }
+      } else if choice < 90 {
+        let names = live.keys.sorted()
+        let victim = names[Int(box.random(UInt64(names.count)))]
+        XCTAssertTrue(table.close(victim, retire: retire))
+        live.removeValue(forKey: victim)
+        stale.append(victim)
+        XCTAssertFalse(table.close(victim, retire: retire))
+      } else {
+        let victim = stale.isEmpty
+          ? UInt64(box.random(1 << 40))
+          : stale[Int(box.random(UInt64(stale.count)))]
+        XCTAssertFalse(table.close(victim, retire: retire))
+      }
+      XCTAssertEqual(table.count, live.count, "count diverged at step \(step)")
+      XCTAssertEqual(table.freeCount, cellCount - live.count, "free count diverged at step \(step)")
+      for name in live.keys {
+        XCTAssertTrue(table.contains(name))
+        expectLookup(name)
+      }
+      if step % 37 == 0 {
+        for name in stale.suffix(8) {
+          if case .invalidHandle = table.reader.pinWithinEpoch(name, kind: 0, need: 0) {
+          } else {
+            XCTFail("stale handle resolved")
+          }
+        }
+      }
+    }
+    table.drain(retire: retire)
+    XCTAssertTrue(box.premature.isEmpty, "objects retired while creator references remain")
+    box.allowRetire = true
+    for p in objects {
+      XCTAssertEqual(p.pointee.release(), .destroy)
+      retire(UnsafePointer(p))
+    }
+    XCTAssertEqual(box.retired.count, objectCount)
+    for p in objects {
+      p.deinitialize(count: 1)
+      p.deallocate()
+    }
+    storage.deinitialize()
+    storage.deallocate()
+  }
+
 }

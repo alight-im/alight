@@ -272,17 +272,17 @@ final class ProviderTests: XCTestCase {
   func testChannelCreationAndCapacityRollback() {
     let c = PairContext()
     var calls = ChannelCreateCalls(context: c)
-    let r = [UInt64(0)].withUnsafeBufferPointer { calls.invoke(number: TarwinCall.channelCreate, words: $0) }
+    let r = [UInt64]().withUnsafeBufferPointer { calls.invoke(number: TarwinCall.channelCreate, words: $0) }
     XCTAssertEqual(r.code, 0)
     XCTAssertNotEqual(r.first, r.second)
     XCTAssertEqual(c.table.count, 2)
-    for words: [UInt64] in [[], [1]] {
+    for words: [UInt64] in [[0], [1]] {
       let bad = words.withUnsafeBufferPointer { calls.invoke(number: TarwinCall.channelCreate, words: $0) }
       XCTAssertEqual(bad.code, 1)
     }
     let small = PairContext(capacity: 1)
     var limited = ChannelCreateCalls(context: small)
-    let out = [UInt64(0)].withUnsafeBufferPointer { limited.invoke(number: TarwinCall.channelCreate, words: $0) }
+    let out = [UInt64]().withUnsafeBufferPointer { limited.invoke(number: TarwinCall.channelCreate, words: $0) }
     XCTAssertEqual(out.code, 33)
     XCTAssertEqual(small.table.count, 0)
   }

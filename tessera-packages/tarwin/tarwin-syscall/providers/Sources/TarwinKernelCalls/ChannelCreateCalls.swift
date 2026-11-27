@@ -14,12 +14,12 @@ public struct ChannelCreateCalls<C: ChannelCreateContext>: CallProvider {
   public var context: C
   public init(context: C) { self.context = context }
   public func argumentCount(for number: UInt64) -> UInt32? {
-    number == TarwinCall.channelCreate ? 1 : nil
+    number == TarwinCall.channelCreate ? 0 : nil
   }
   public func copyUserWords(from: UInt64, into: UnsafeMutableBufferPointer<UInt64>) -> Bool { false }
   public mutating func invoke(number: UInt64, words: UnsafeBufferPointer<UInt64>) -> CallResult {
     guard number == TarwinCall.channelCreate else { return CallResult(status: syscallStatus(10, 1)) }
-    guard words.count == 1, words[0] == 0 else { return CallResult(status: syscallStatus(1, 1)) }
+    guard words.isEmpty else { return CallResult(status: syscallStatus(1, 1)) }
     return context.withNewChannel { a, b, table in
       guard a != b, a.pointee.kind == TarwinKind.channel, b.pointee.kind == TarwinKind.channel,
         a.pointee.ownerJob == b.pointee.ownerJob else {
