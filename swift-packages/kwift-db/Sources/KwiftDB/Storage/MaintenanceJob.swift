@@ -36,11 +36,21 @@ struct MaintenanceJob: Sendable {
     }
   }
 
+  /// The job's name in reports: `flush` or `compaction`.
+  var operationName: String {
+    switch work {
+    case .flush: "flush"
+    case .compact: "compaction"
+    }
+  }
+
   /// Runs ``run()`` off the caller's actor.
   @concurrent func runConcurrently() async throws -> [WrittenTable] { try run() }
 
   private func compact(_ inputs: [TableRecord], dropsDeletions: Bool) throws -> [WrittenTable] {
-    let tables = try inputs.map { try SortedTable.open(record: $0, at: Store.tableURL(directory, number: $0.number)) }
+    let tables = try inputs.map {
+      try SortedTable.open(record: $0, at: Store.tableURL(directory, number: $0.number), toleratingFilter: true)
+    }
     defer { for table in tables { try? table.close() } }
     var cursors = tables.map(TableCursor.init)
     var cache = KeptBlocks()
@@ -94,6 +104,7 @@ struct MaintenanceJob: Sendable {
   private func write(_ entries: [Entry], number: DatabaseUInt) throws -> WrittenTable {
     let url = Store.tableURL(directory, number: number)
     let artifact = try SortedTable.write(entries: entries, level: level, number: number, at: url)
+    try SortedTable.readBack(artifact.record, at: url)
     return WrittenTable(record: artifact.record, size: artifact.size)
   }
 }

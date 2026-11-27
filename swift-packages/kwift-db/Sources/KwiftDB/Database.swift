@@ -136,6 +136,15 @@ public actor Database: DatabaseSession {
   /// Reads all stored data once to check it (``Store/verify()``).
   public func verify() async throws { try await store.verify() }
 
+  /// Every damaged table the store knows of (``Store/knownDamage()``).
+  public func knownDamage() async -> [StorageDamage] { await store.knownDamage() }
+
+  /// Damage and failed upkeep as they happen (``Store/storageEvents()``).
+  public func storageEvents() async -> AsyncStream<StorageEvent> { await store.storageEvents() }
+
+  /// Reads every block of the next table (``Store/scrubNext()``).
+  public func scrubNext() async throws -> ScrubStep { try await store.scrubNext() }
+
   /// Writes a consistent copy of the database's files into `destination`
   /// (``Store/checkpoint(into:)``).
   public func checkpoint(into destination: URL) async throws {
