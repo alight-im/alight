@@ -2,7 +2,7 @@ import TarwinMM
 import Testing
 
 private func withArenaAndTable(
-  _ body: (inout HeapArena, borrowing AllocatorObjectTable) -> Void
+  _ body: (inout HeapArena, inout PerCPUCaches, borrowing AllocatorObjectTable) -> Void
 ) {
   let memory = UnsafeMutableRawPointer.allocate(byteCount: 4096, alignment: 4096)
   defer { memory.deallocate() }
@@ -10,27 +10,36 @@ private func withArenaAndTable(
   var slabs = [HeapSlab](repeating: HeapSlab(), count: 2)
   var objectSlots = [AllocatorObject](repeating: AllocatorObject(), count: 8)
   var chargeSlots = [JobChargeSlot](repeating: JobChargeSlot(), count: 4)
+  var lineStorage = [CacheLine](repeating: CacheLine(), count: 2)
+  var cacheObjectStorage = [UInt](repeating: 0, count: 8)
   slabs.withUnsafeMutableBufferPointer { slabBuffer in
     objectSlots.withUnsafeMutableBufferPointer { objectBuffer in
       chargeSlots.withUnsafeMutableBufferPointer { chargeBuffer in
-      guard var heap = HeapArena(storage: raw, metadata: slabBuffer, policy: .noHardwareTags),
-        heap.provision(typeID: 77, sizeClass: 32, slots: 4)
-      else {
-        Issue.record("arena setup")
-        return
-      }
-        let table = AllocatorObjectTable(objects: objectBuffer, chargeSlots: chargeBuffer)
-        body(&heap, table)
+        lineStorage.withUnsafeMutableBufferPointer { lines in
+          cacheObjectStorage.withUnsafeMutableBufferPointer { cacheObjects in
+            guard var heap = HeapArena(storage: raw, metadata: slabBuffer, policy: .noHardwareTags),
+              var cache = PerCPUCaches(
+                lines: lines, objects: cacheObjects, cpuCount: 1, linesPerCPU: 2,
+                capacityPerLine: 4),
+              heap.provision(typeID: 77, sizeClass: 32, slots: 4)
+            else {
+              Issue.record("arena setup")
+              return
+            }
+            let table = AllocatorObjectTable(objects: objectBuffer, chargeSlots: chargeBuffer)
+            body(&heap, &cache, table)
+          }
+        }
       }
     }
   }
 }
 
 @Test func allocatorCountedUniqueWeakAndRawEntries() {
-  withArenaAndTable { heap, table in
+  withArenaAndTable { heap, cache, table in
     guard let counted = table.allocateCounted(
       size: 24, alignment: 8, descriptor: 99, typeID: 77, job: 12,
-      heap: &heap, context: .anyContext)
+      heap: &heap, cpu: 0, cache: &cache, context: .anyContext)
     else {
       Issue.record("counted allocate")
       return
@@ -61,7 +70,7 @@ private func withArenaAndTable(
     #expect(staleRelease == .invalid)
     guard let unique = table.allocateUnique(
       size: 32, alignment: 8, descriptor: 100, typeID: 77, job: 12,
-      heap: &heap, context: .anyContext)
+      heap: &heap, cpu: 0, cache: &cache, context: .anyContext)
     else {
       Issue.record("unique allocate")
       return
@@ -76,16 +85,16 @@ private func withArenaAndTable(
 }
 
 @Test func allocatorReallocationZeroingAndContexts() {
-  withArenaAndTable { heap, table in
+  withArenaAndTable { heap, cache, table in
     guard let raw = table.allocateRaw(
-      size: 17, alignment: 8, typeID: 77, job: 9, heap: &heap, context: .anyContext)
+      size: 17, alignment: 8, typeID: 77, job: 9, heap: &heap, cpu: 0, cache: &cache, context: .anyContext)
     else {
       Issue.record("raw allocate")
       return
     }
     for i in 0..<10 { raw.storeBytes(of: UInt8(40 + i), toByteOffset: i, as: UInt8.self) }
     guard let grown = table.reallocate(
-      raw, size: 32, alignment: 8, heap: &heap, context: .anyContext)
+      raw, size: 32, alignment: 8, heap: &heap, cpu: 0, cache: &cache, context: .anyContext)
     else {
       Issue.record("reallocate")
       return
@@ -98,7 +107,7 @@ private func withArenaAndTable(
     }
     var reclaimCalls = 0
     let failed = table.allocateRaw(
-      size: 64, alignment: 64, typeID: 77, job: 9, heap: &heap, context: .anyContext,
+      size: 64, alignment: 64, typeID: 77, job: 9, heap: &heap, cpu: 0, cache: &cache, context: .anyContext,
       reclaim: {
         reclaimCalls += 1
         return true
@@ -107,6 +116,41 @@ private func withArenaAndTable(
     #expect(reclaimCalls == 0)
     let grownFreed = table.free(grown, heap: &heap)
     #expect(grownFreed)
+  }
+}
+
+@Test func allocatorEntriesUsePerCPUCacheBeforeZone() {
+  withArenaAndTable { heap, cache, table in
+    guard let first = table.allocateRaw(
+      size: 24, alignment: 8, typeID: 77, job: 9, heap: &heap, cpu: 0, cache: &cache,
+      context: .anyContext),
+      let second = table.allocateRaw(
+        size: 24, alignment: 8, typeID: 77, job: 9, heap: &heap, cpu: 0, cache: &cache,
+        context: .anyContext)
+    else {
+      Issue.record("initial cached entry allocations")
+      return
+    }
+    #expect(first != second)
+    let firstFreed = table.free(first, heap: &heap)
+    #expect(firstFreed)
+    guard let batch = heap.beginQuarantine() else {
+      Issue.record("entry cache quarantine batch")
+      return
+    }
+    let completed = heap.completeQuarantine(batch)
+    #expect(completed)
+    guard let third = table.allocateRaw(
+      size: 24, alignment: 8, typeID: 77, job: 9, heap: &heap, cpu: 0, cache: &cache,
+      context: .anyContext)
+    else {
+      Issue.record("cached entry allocation")
+      return
+    }
+    // Slots already behind the CPU cache must be consumed before the zone's
+    // quarantine-released slot. A direct zone allocation would reuse `first`.
+    #expect(third != first)
+    #expect(third != second)
   }
 }
 
@@ -254,6 +298,12 @@ private func withArenaAndTable(
   var largeSlots = [LargeAllocationSlot](repeating: LargeAllocationSlot(), count: 3)
   var objectSlots = [AllocatorObject](repeating: AllocatorObject(), count: 8)
   var chargeSlots = [JobChargeSlot](repeating: JobChargeSlot(), count: 4)
+  let cacheLines = UnsafeMutableBufferPointer<CacheLine>.allocate(capacity: 2)
+  let cacheObjects = UnsafeMutableBufferPointer<UInt>.allocate(capacity: 8)
+  defer {
+    cacheLines.deallocate()
+    cacheObjects.deallocate()
+  }
   slabStorage.withUnsafeMutableBufferPointer { slabs in
     largeSlots.withUnsafeMutableBufferPointer { largeSlotBuffer in
       objectSlots.withUnsafeMutableBufferPointer { objectBuffer in
@@ -261,6 +311,9 @@ private func withArenaAndTable(
         let smallRaw = UnsafeMutableRawBufferPointer(start: smallMemory, count: 8192)
         let largeRaw = UnsafeMutableRawBufferPointer(start: largeMemory, count: 256 * 1024)
         guard var heap = HeapArena(storage: smallRaw, metadata: slabs, policy: .noHardwareTags),
+          var cache = PerCPUCaches(
+            lines: cacheLines, objects: cacheObjects, cpuCount: 1, linesPerCPU: 2,
+            capacityPerLine: 4),
           heap.provision(typeID: 77, sizeClass: 32, slots: 4),
           var large = LargeObjectAllocator(memory: largeRaw, slots: largeSlotBuffer, pageSize: 4096)
         else {
@@ -269,10 +322,10 @@ private func withArenaAndTable(
         }
         let table = AllocatorObjectTable(objects: objectBuffer, chargeSlots: chargeBuffer)
         let tooLargeForSmallOnly = table.allocateRaw(
-          size: 65537, alignment: 4096, typeID: 77, job: 9, heap: &heap, context: .anyContext)
+          size: 65537, alignment: 4096, typeID: 77, job: 9, heap: &heap, cpu: 0, cache: &cache, context: .anyContext)
         #expect(tooLargeForSmallOnly == nil)
         guard let small = table.allocateRaw(
-          size: 32, alignment: 8, typeID: 77, job: 9, heap: &heap, large: &large,
+          size: 32, alignment: 8, typeID: 77, job: 9, heap: &heap, cpu: 0, cache: &cache, large: &large,
           context: .anyContext)
         else {
           Issue.record("small routed allocation")
@@ -286,7 +339,7 @@ private func withArenaAndTable(
         #expect(!smallHasLargeGuards)
         for i in 0..<10 { small.storeBytes(of: UInt8(70 + i), toByteOffset: i, as: UInt8.self) }
         guard let grown = table.reallocate(
-          small, size: 65537, alignment: 4096, heap: &heap, large: &large,
+          small, size: 65537, alignment: 4096, heap: &heap, cpu: 0, cache: &cache, large: &large,
           context: .anyContext)
         else {
           Issue.record("grow across large boundary")
@@ -305,7 +358,7 @@ private func withArenaAndTable(
           #expect(grown.load(fromByteOffset: i, as: UInt8.self) == 0)
         }
         guard let shrunk = table.reallocate(
-          grown, size: 32, alignment: 8, heap: &heap, large: &large, context: .anyContext)
+          grown, size: 32, alignment: 8, heap: &heap, cpu: 0, cache: &cache, large: &large, context: .anyContext)
         else {
           Issue.record("shrink across large boundary")
           return
@@ -324,7 +377,7 @@ private func withArenaAndTable(
 
         guard let counted = table.allocateCounted(
           size: 65537, alignment: 4096, descriptor: 101, typeID: 77, job: 9,
-          heap: &heap, large: &large, context: .anyContext)
+          heap: &heap, cpu: 0, cache: &cache, large: &large, context: .anyContext)
         else {
           Issue.record("counted large allocation")
           return
