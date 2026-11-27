@@ -2654,10 +2654,11 @@ tarwin_aarch64_tlbi_local_all:
     ret
 
 /* Stage-two TLB invalidation for the VM context currently installed in
- * VTTBR_EL2.  x0 is ArmStage2TlbiOp's raw value and x1 the operand produced
- * by armStage2TlbiOperand.  The barrier contract is the same as the stage-one
- * primitive: the leading DSB orders the page-table write before broadcast
- * invalidation and the trailing DSB waits for that invalidation to complete.
+ * VTTBR_EL2.  x0 is the raw value of ArmStage2TlbiOp or
+ * ArmStage2TlbiRangeOp and x1 the operand produced by the matching Swift
+ * encoder.  The barrier contract is the same as the stage-one primitive: the
+ * leading DSB orders the page-table write before broadcast invalidation and
+ * the trailing DSB waits for that invalidation to complete.
  */
 .balign 16
 .globl tarwin_aarch64_tlbi_stage2
@@ -2668,12 +2669,24 @@ tarwin_aarch64_tlbi_stage2:
     b.eq 1f
     cmp x0, #2
     b.eq 2f
+    cmp x0, #3
+    b.eq 3f
+    cmp x0, #4
+    b.eq 4f
+    cmp x0, #5
+    b.eq 5f
     mov w0, #0
     ret
 1:  tlbi ipas2e1is, x1
-    b 3f
+    b 6f
 2:  tlbi vmalls12e1is
-3:  dsb ish
+    b 6f
+3:  tlbi ipas2le1is, x1
+    b 6f
+4:  tlbi ripas2e1is, x1
+    b 6f
+5:  tlbi ripas2le1is, x1
+6:  dsb ish
     isb
     mov w0, #1
     ret
