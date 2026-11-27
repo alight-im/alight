@@ -1185,6 +1185,30 @@ let hostSuiteEntries: [HostSuiteEntry] = [
     additionalSuites: ["platform"],
     requirements: [.qemu]),
   HostSuiteEntry(
+    script: "probe.x64.kernel-debug", suite: "probes",
+    path: "tarwin-arch-x64/tests/KernelDebugProbe/run.sh",
+    relatedCases: ["trace.stop-all"],
+    additionalSuites: ["platform"],
+    requirements: [.qemu]),
+  HostSuiteEntry(
+    script: "probe.x64.kernel-debug-smp", suite: "probes",
+    path: "tarwin-arch-x64/tests/KernelDebugSMPProbe/run.sh",
+    relatedCases: ["trace.stop-all"],
+    additionalSuites: ["platform"],
+    requirements: [.qemu]),
+  HostSuiteEntry(
+    script: "probe.rv64.kernel-debug", suite: "probes",
+    path: "tarwin-arch-rv64/tests/KernelDebugProbe/run.sh",
+    relatedCases: ["trace.stop-all"],
+    additionalSuites: ["platform"],
+    requirements: [.qemu]),
+  HostSuiteEntry(
+    script: "probe.rv64.kernel-debug-smp", suite: "probes",
+    path: "tarwin-arch-rv64/tests/KernelDebugSMPProbe/run.sh",
+    relatedCases: ["trace.stop-all"],
+    additionalSuites: ["platform"],
+    requirements: [.qemu]),
+  HostSuiteEntry(
     script: "probe.aarch64.mte", suite: "memory",
     path: "tarwin-arch-aarch64/tests/MTEProbe/run.sh",
     relatedCases: ["memory.tags", "allocator.zero-tag-quarantine"],
