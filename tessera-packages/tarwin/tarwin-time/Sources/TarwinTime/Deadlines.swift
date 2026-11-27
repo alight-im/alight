@@ -6,8 +6,12 @@ public func deadlineTicks(_ ns: UInt64, frequency: UInt64) -> UInt64? {
   let seconds = ns / scale, fraction = ns % scale
   guard seconds <= .max / frequency else { return nil }
   let base = seconds * frequency
+  let high = fraction.multipliedReportingOverflow(by: frequency / scale)
+  guard !high.overflow else { return nil }
   let product = fraction * (frequency % scale)
-  let tail = fraction * (frequency / scale) + (product + scale - 1) / scale
+  let ceiling = (product + scale - 1) / scale
+  guard ceiling <= .max - high.partialValue else { return nil }
+  let tail = high.partialValue + ceiling
   return tail <= .max - base ? base + tail : nil
 }
 
