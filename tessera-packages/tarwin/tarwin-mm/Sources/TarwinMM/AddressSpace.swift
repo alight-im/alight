@@ -12,6 +12,37 @@ public enum MemoryArchitecture: UInt8, Equatable, Sendable {
   case rv64 = 2
 }
 
+/// §13.1 user-address widths. x64 uses 47 bits without LA57 and 56 bits with
+/// it; rv64 uses 47 bits for Sv48 and 56 bits for Sv57. The 16 KiB aarch64
+/// granule profile in the spec is four-level/47-bit only.
+public func validUserAddressWidth(_ architecture: MemoryArchitecture, userBits: UInt8) -> Bool {
+  switch architecture {
+  case .aarch64:
+    return userBits == 47
+  case .x64, .rv64:
+    return userBits == 47 || userBits == 56
+  }
+}
+
+/// Page-table depth implied by the §13.1 translation mode.
+public func addressTranslationLevels(_ architecture: MemoryArchitecture, userBits: UInt8) -> UInt8? {
+  guard validUserAddressWidth(architecture, userBits: userBits) else { return nil }
+  if architecture == .aarch64 || userBits == 47 { return 4 }
+  return 5
+}
+
+/// Canonical high-half kernel range for a translation width. User addresses
+/// occupy the low `2^userBits` bytes; the kernel range is the equally sized
+/// high canonical half. The architecture package performs sign-bit details;
+/// this predicate only accepts addresses wholly inside that kernel half.
+public func kernelAddressRangeContains(
+  _ architecture: MemoryArchitecture, userBits: UInt8, address: UInt64, length: UInt64
+) -> Bool {
+  guard validUserAddressWidth(architecture, userBits: userBits), length != 0 else { return false }
+  let lower = UInt64(0) &- (UInt64(1) << UInt64(userBits))
+  return address >= lower && length <= UInt64.max - address + 1
+}
+
 public struct MappingRecord {
   fileprivate var active = false
   fileprivate var base: UInt64 = 0
@@ -53,11 +84,10 @@ public struct UserAddressSpace: ~Copyable {
     reservations: UnsafeMutableBufferPointer<ReservationRecord>,
     architecture: MemoryArchitecture, userBits: UInt8
   ) {
-    guard !mappings.isEmpty, !reservations.isEmpty, userBits == 47 || userBits == 56 else {
-      return nil
-    }
+    guard !mappings.isEmpty, !reservations.isEmpty,
+      validUserAddressWidth(architecture, userBits: userBits)
+    else { return nil }
     let pageSize: UInt64 = architecture == .aarch64 ? 16384 : 4096
-    if architecture == .rv64 && userBits != 47 && userBits != 56 { return nil }
     for i in mappings.indices { mappings[i] = MappingRecord() }
     for i in reservations.indices { reservations[i] = ReservationRecord() }
     self.mappings = mappings

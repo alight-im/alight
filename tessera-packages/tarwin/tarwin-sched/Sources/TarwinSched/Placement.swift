@@ -101,3 +101,35 @@ public func selectOperatingPoint(
   }
   return best
 }
+
+/// Choose the wake-up CPU. Placement filtering is identical to operating-point
+/// selection. A CPU that can meet demand always beats one that cannot; when
+/// none can, the greatest-capacity CPU is the fallback.
+public func selectWakeCPU(
+  _ cpus: UnsafeBufferPointer<CpuOffer>,
+  required: UInt64, job: UInt64, qos: UInt8, demand: UInt32, haveEfficiency: Bool
+) -> Int? {
+  guard job != 0, (SchedClass.background...SchedClass.deadline).contains(qos) else { return nil }
+  var best: Int?
+  for i in cpus.indices {
+    let cpu = cpus[i]
+    guard cpu.capacity != 0, cpuEligible(cpu, required, job, qos, 0, haveEfficiency)
+    else { continue }
+    if let oldIndex = best {
+      let old = cpus[oldIndex]
+      let meets = cpu.capacity >= demand
+      let oldMeets = old.capacity >= demand
+      if meets != oldMeets {
+        if meets { best = i }
+        continue
+      }
+      if !meets && cpu.capacity != old.capacity {
+        if cpu.capacity > old.capacity { best = i }
+        continue
+      }
+      if !cpuBefore(cpu, old, qos) { continue }
+    }
+    best = i
+  }
+  return best
+}

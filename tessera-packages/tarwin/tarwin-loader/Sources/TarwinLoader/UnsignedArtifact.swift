@@ -207,6 +207,15 @@ func parsedUnsignedArtifact(
   return (image, parsed.0, parsed.1, root)
 }
 
+/// Section 7.5 permits no loader-applied state but relative relocations in a
+/// kernel image: tarboot runs before the kernel's loader exists.
+func loaderRecordsPermitted(profile: UInt8, records: LoaderDirectory, gpuEntries: UInt32) -> Bool {
+  guard profile == 3 else { return true }
+  return records[.authenticated].count == 0 && records[.imports].count == 0
+    && records[.runtime].count == 0 && !records.hasDispatch && records[.tls].count == 0
+    && records[.features].count == 0 && gpuEntries == 0
+}
+
 func validatedMetadata(
   _ bytes: UnsafeRawBufferPointer, image: InspectedImage, machine: UInt16, addressLimit: UInt64,
   finalized: Bool, root: BlakeCv, scratch: UnsafeMutableRawBufferPointer
@@ -243,12 +252,13 @@ func validatedMetadata(
     let records = inspectLoaderRecords(
       UnsafeRawBufferPointer(rebasing: bytes[section]), addressLimit: addressLimit)
   else { return nil }
-  guard !(p == 3 && records.hasDispatch),
+  let gpuEntries = r.u32(section.lowerBound + records[.gpu].bytes.lowerBound)
+  guard loaderRecordsPermitted(profile: p, records: records, gpuEntries: gpuEntries),
     r.validImportSlots(image, directory: records, section: section, machine: machine, scratch: scratch)
   else {
     return nil
   }
-  let count = r.u32(section.lowerBound + records[.gpu].bytes.lowerBound)
+  let count = gpuEntries
   switch r.findMetadataSection(".tirgpu", programs: image.programHeaders, unloaded: true) {
   case .invalid: return nil
   case .absent: guard count == 0 else { return nil }

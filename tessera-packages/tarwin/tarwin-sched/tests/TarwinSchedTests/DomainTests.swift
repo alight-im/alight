@@ -95,5 +95,52 @@ final class TarwinSchedTests: XCTestCase {
     XCTAssertEqual(queues.withUnsafeBufferPointer {
       busiestPullCandidate($0, cluster: nil, excluding: 0)
     }, 2)
+
+    let wakeCpus = [
+      CpuOffer(
+        online: true, features: 1, capacity: 500, energy: 4,
+        load: 1, efficiency: true, idle: false, thermalHeadroom: true,
+        runningSiblingJob: 0, isolatedSiblings: true),
+      CpuOffer(
+        online: true, features: 1, capacity: 900, energy: 3,
+        load: 2, efficiency: false, idle: false, thermalHeadroom: true,
+        runningSiblingJob: 0, isolatedSiblings: true),
+      CpuOffer(
+        online: true, features: 3, capacity: 1_000, energy: 5,
+        load: 3, efficiency: false, idle: true, thermalHeadroom: true,
+        runningSiblingJob: 0, isolatedSiblings: true),
+    ]
+    XCTAssertEqual(wakeCpus.withUnsafeBufferPointer {
+      selectWakeCPU(
+        $0, required: 1, job: 8, qos: SchedClass.interactive,
+        demand: 800, haveEfficiency: true)
+    }, 1)
+    XCTAssertEqual(wakeCpus.withUnsafeBufferPointer {
+      selectWakeCPU(
+        $0, required: 1, job: 8, qos: SchedClass.utility,
+        demand: 800, haveEfficiency: true)
+    }, 2)
+    XCTAssertEqual(wakeCpus.withUnsafeBufferPointer {
+      selectWakeCPU(
+        $0, required: 1, job: 8, qos: SchedClass.background,
+        demand: 400, haveEfficiency: true)
+    }, 0)
+    XCTAssertEqual(wakeCpus.withUnsafeBufferPointer {
+      selectWakeCPU(
+        $0, required: 3, job: 8, qos: SchedClass.interactive,
+        demand: 1_200, haveEfficiency: true)
+    }, 2)
+
+    let zeroCapacity = [
+      CpuOffer(
+        online: true, features: 1, capacity: 0, energy: 0,
+        load: 0, efficiency: true, idle: true, thermalHeadroom: true,
+        runningSiblingJob: 0, isolatedSiblings: false)
+    ]
+    XCTAssertNil(zeroCapacity.withUnsafeBufferPointer {
+      selectWakeCPU(
+        $0, required: 1, job: 8, qos: SchedClass.interactive,
+        demand: 0, haveEfficiency: true)
+    })
   }
 }
