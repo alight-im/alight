@@ -34,6 +34,20 @@ work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT HUP INT TERM
 
 archs=${TARWIN_GUEST_ARCHS:-aarch64 x64 rv64}
+command -v nice > /dev/null || { echo "$label: nice is not on PATH" >&2; exit 2; }
+command -v timeout > /dev/null || { echo "$label: timeout is not on PATH" >&2; exit 2; }
+# Preflight the emulator before spending the machine's time on a guest build:
+# an unavailable or unknown machine is missing harness evidence, never a
+# failed kernel assertion.
+for arch in $archs; do
+    case $arch in
+        aarch64) qemu=qemu-system-aarch64 ;;
+        x64) qemu=qemu-system-x86_64 ;;
+        rv64) qemu=qemu-system-riscv64 ;;
+        *) echo "$label: unknown architecture $arch" >&2; exit 2 ;;
+    esac
+    command -v "$qemu" > /dev/null || { echo "$label: $qemu is not on PATH" >&2; exit 2; }
+done
 # shellcheck disable=SC2086
 nice -n 10 sh "$here/build.sh" check "$work" $archs
 
@@ -58,7 +72,6 @@ for arch in $archs; do
         x64) qemu=qemu-system-x86_64; machine="-accel $x64accel -machine q35 -cpu max" ;;
         rv64) qemu=qemu-system-riscv64; machine="-accel tcg -machine virt${TARWIN_QEMU_RV64_CPU:+ -cpu $TARWIN_QEMU_RV64_CPU}" ;;
     esac
-    command -v "$qemu" > /dev/null || { echo "$label: $qemu is not on PATH" >&2; exit 1; }
     serial="$work/$arch.serial.log"
     # A script that attaches a debugger to the machine needs the image's
     # symbols while the machine runs.

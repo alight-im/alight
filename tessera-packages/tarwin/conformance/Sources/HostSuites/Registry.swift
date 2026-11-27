@@ -676,7 +676,7 @@ let hostSuiteEntries: [HostSuiteEntry] = [
       "limits.timers", "limits.virtual-machines", "limits.vcpus", "limits.probe-instructions",
       "limits.probe-map-entries",
     ],
-    requirements: [.qemu]),
+    requirements: [.qemu, .timeout]),
   HostSuiteEntry(
     script: "integration.qemu-objects-ipc-guest", suite: "objects-ipc",
     path: "conformance/check-objects-ipc-guest.sh",
@@ -684,7 +684,7 @@ let hostSuiteEntries: [HostSuiteEntry] = [
       "objects.types-rights-signals", "objects.handle-lifetime", "ipc.channel", "ipc.port",
       "ipc.ring", "ipc.call", "ipc.cancel", "ipc.peer-death",
     ],
-    requirements: [.qemu]),
+    requirements: [.qemu, .timeout]),
   HostSuiteEntry(
     script: "integration.qemu-scheduling-guest", suite: "scheduling",
     path: "conformance/check-scheduling-guest.sh",
@@ -694,19 +694,19 @@ let hostSuiteEntries: [HostSuiteEntry] = [
       "sched.kernel-floating-point", "sched.lazy-extended-vector",
       "time.clock-page", "time.timer-deadlines",
     ],
-    requirements: [.qemu]),
+    requirements: [.qemu, .timeout]),
   HostSuiteEntry(
     script: "integration.qemu-preemption-guest", suite: "scheduling",
     path: "conformance/check-preemption-guest.sh",
     relatedCases: ["sched.preemption-critical-section"],
-    requirements: [.qemu]),
+    requirements: [.qemu, .timeout]),
   HostSuiteEntry(
     script: "integration.qemu-allocator-guest", suite: "memory",
     path: "conformance/check-allocator-guest.sh",
     relatedCases: [
       "allocator.type-isolation", "allocator.zero-tag-quarantine", "allocator.failure",
     ],
-    requirements: [.qemu]),
+    requirements: [.qemu, .timeout]),
   HostSuiteEntry(
     script: "integration.qemu-probes-guest", suite: "probes",
     path: "conformance/check-probes-guest.sh",
@@ -718,11 +718,11 @@ let hostSuiteEntries: [HostSuiteEntry] = [
       "probes.hook.block-file", "probes.hook.packet", "probes.hook.endpoint",
       "probes.hook.audit",
     ],
-    requirements: [.qemu]),
+    requirements: [.qemu, .timeout]),
   HostSuiteEntry(
     script: "integration.qemu-loader-guest", suite: "loader-signing",
     path: "conformance/check-loader-guest.sh", relatedCases: loaderCases,
-    requirements: [.qemu]),
+    requirements: [.qemu, .timeout]),
   HostSuiteEntry(
     script: "integration.qemu-trace-guest", suite: "probes",
     path: "conformance/check-trace-guest.sh",
@@ -730,20 +730,20 @@ let hostSuiteEntries: [HostSuiteEntry] = [
       "trace.log-filter-ring", "trace.counters-ownership", "trace.per-cpu-events",
       "trace.user-ring", "trace.monotonic", "trace.counter-callchains",
     ],
-    requirements: [.qemu]),
+    requirements: [.qemu, .timeout]),
   HostSuiteEntry(
     script: "integration.qemu-devices-guest", suite: "devices",
     path: "conformance/check-devices-guest.sh",
     relatedCases: ["device.dma-isolation", "device.interrupts"],
-    requirements: [.qemu]),
+    requirements: [.qemu, .timeout]),
   HostSuiteEntry(
     script: "integration.qemu-device-restart-guest", suite: "devices",
     path: "conformance/check-device-restart-guest.sh",
-    relatedCases: ["device.restart-under-load"], requirements: [.qemu]),
+    relatedCases: ["device.restart-under-load"], requirements: [.qemu, .timeout]),
   HostSuiteEntry(
     script: "integration.qemu-device-hotplug-guest", suite: "devices",
     path: "conformance/check-device-hotplug-guest.sh",
-    relatedCases: ["device.hotplug-removal"], requirements: [.qemu]),
+    relatedCases: ["device.hotplug-removal"], requirements: [.qemu, .timeout]),
   HostSuiteEntry(
     script: "integration.qemu-memory-guest", suite: "memory",
     path: "conformance/check-memory-guest.sh",
@@ -751,7 +751,7 @@ let hostSuiteEntries: [HostSuiteEntry] = [
       "memory.cow", "memory.file", "memory.compression-swap", "memory.purge-jetsam",
       "memory.large-pages", "memory.tags", "memory.sva",
     ],
-    requirements: [.qemu]),
+    requirements: [.qemu, .timeout]),
   HostSuiteEntry(
     script: "integration.qemu-gpu-guest", suite: "gpu",
     path: "conformance/check-gpu-guest.sh",
@@ -760,20 +760,20 @@ let hostSuiteEntries: [HostSuiteEntry] = [
       "gpu.doorbell-revocation", "gpu.address-spaces", "gpu.user-mode-queues",
       "gpu.presentation-deadline", "device.kmetal-paravirtual-gpu",
     ],
-    requirements: [.qemu]),
+    requirements: [.qemu, .timeout]),
   HostSuiteEntry(
     script: "integration.qemu-power-guest", suite: "power",
     path: "conformance/check-power-guest.sh", relatedCases: powerCases,
-    requirements: [.qemu]),
+    requirements: [.qemu, .timeout]),
   HostSuiteEntry(
     script: "integration.qemu-boot-guest", suite: "boot-update",
     path: "conformance/check-boot-guest.sh", relatedCases: ["boot.ab-fallback"],
-    requirements: [.qemu]),
+    requirements: [.qemu, .timeout]),
   HostSuiteEntry(
     script: "integration.qemu-syscalls-guest", suite: "system-calls",
     path: "conformance/check-syscalls-guest.sh",
     relatedCases: ["syscall.valid-index", "syscall.invalid-index"],
-    requirements: [.qemu]),
+    requirements: [.qemu, .timeout]),
   HostSuiteEntry(
     script: "integration.qemu-storage", suite: "storage",
     path: "conformance/check-storage-guest.sh", relatedCases: ["storage.trfs-format-reference"] + qemuStageTwoCases,
@@ -786,7 +786,7 @@ let hostSuiteEntries: [HostSuiteEntry] = [
   HostSuiteEntry(
     script: "integration.qemu-dump-guest", suite: "probes",
     path: "conformance/check-dump-guest.sh",
-    relatedCases: ["trace.debug-dump"], requirements: [.qemu]),
+    relatedCases: ["trace.debug-dump"], requirements: [.qemu, .timeout]),
   HostSuiteEntry(
     script: "integration.qemu-stop-guest", suite: "probes",
     path: "conformance/check-stop-guest.sh",
