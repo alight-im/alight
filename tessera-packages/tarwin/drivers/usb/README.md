@@ -176,9 +176,34 @@ system. Stopping halts the controller (`XHCIController.halt()`) and
 withdraws the nodes; a removed controller is not touched.
 `manifestEntry` is the driver's manifest entry.
 
+## NativeUsbHost
+
+`NativeUsbHost` is the native driver-runtime implementation of
+`UsbHostEnvironment`. The portable `XHCIHostDriver` still sees only register,
+DMA, interrupt, clock and peer-ring abstractions; this target binds them to a
+driver process's kernel gate. Its constructor takes the exact register-aperture
+length from the DeviceRoot record that created the slot (DV-123) because the
+slot wire carries handles, not aperture geometry.
+
+The adapter maps the slot's single MMIO range with device-register attributes,
+acquires the slot's own IOMMU domain, and either uses its single wired interrupt
+or allocates one message-signalled vector when the slot exposes no wired lines.
+A USB DMA allocation is one device-shareable Memory object, mapped
+read/write in the driver and pinned once bidirectionally in the domain. Its
+contiguity is in IOVA space, which the IOMMU mapping supplies; scarce physical
+contiguity is not required. Interior
+reads and writes are bounded to that live allocation and releasing it closes the
+DMA buffer before unmapping and closing the Memory object, so §19.4's
+synchronous IOTLB/ATC invalidation completes before reuse. Input, sensor and
+client ring creation and wakeups are delegated to `NativeUsbPeers`, the
+family/session transport that owns service discovery; the kernel-resource
+adapter does not invent a second peer contract (PD-133).
+
 ## Tests
 
-`swift test --filter UsbHostTests`. `SimulationTests` and
+`swift test --filter NativeUsbHostTests` covers the native runtime adapter's
+exact kernel-call composition and DMA-access scaling. `swift test --filter
+UsbHostTests`. `SimulationTests` and
 `SimulationFuzzTests` run on the Swift model described below. `ControllerTests` drive QEMU's own xHCI
 controller and USB device models (hub, keyboard, mouse, tablet, mass
 storage) under the qtest accelerator, plugging devices and injecting input
