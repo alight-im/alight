@@ -13,7 +13,11 @@ populations live at once:
 | Ports | The maximum 65,536-slot completion port filled with pending operations, completed in reverse order, drained exactly once each; per-object submission order at full population; cancellation of half a full port by key |
 | Timers | The maximum 65,536-armed-timer process queue drained in exact deadline order; cancellation of half a full queue exact per key; arm/cancel/drain churn |
 | Threads | The per-process default 8,192 threads resident on one run queue, every one dispatched under EEVDF fairness with bounded dominance; removal never dispatched; sleep/wake churn; class precedence over thousands of background threads |
+| Threads at the maximum | The job-policy maximum of 65,536 threads per process resident on one run queue at once, all dispatched under fairness, half removed before dispatch and never run, sleep/wake exactness at 32,768 |
 | Mappings | 4,096 live mappings in one user address space, every one resolving by lookup, unmap/remap reuse exact, refusal at full population clean; churn at 2,048 |
+| Mappings at the maximum | The §32 maximum of 1,048,576 mappings in one address space sustained at once, lookup exact across the population, a quarter unmapped and remapped at exactly the vacated addresses, refusal clean at the exact boundary |
+| Processes | §32's system population of 1,048,576 processes accounted at once across 1,024 jobs, per-job and root-ceiling admission exact at the boundary, drain and repopulation leak-free; admission chains exact along a 256-deep tree |
+| Channel handles | The maximum 64 handles per message sustained across the default 1,024-message queue — 65,536 transfers in flight at once — sender consumption exact, untransferable and oversized batches moving nothing, the default queue filled and drained in order |
 | Connections | 2,000 channel pairs open at once, every one carrying verified round-trip traffic in both directions while the whole population stays open |
 
 These are host component evidence over the production kernel primitives
