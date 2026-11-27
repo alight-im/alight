@@ -432,6 +432,7 @@
     case .copyFixup(let resume):
       frame.storeBytes(of: resume, toByteOffset: X64TrapLayout.rip, as: UInt64.self)
     case .interrupt where vector == UInt64(timerVector):
+      watchdogTimerDuty(frame: UnsafeRawPointer(frame))
       timerInterrupt(number: vector)
       x64EndOfInterrupt()
     case .interrupt where vector == UInt64(X64KernelIPI.remoteCall.vector.unsafelyUnwrapped):

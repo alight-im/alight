@@ -44,6 +44,9 @@ struct KernelMemory: ~Copyable {
   /// Storage carved for the panic entries (Panic.swift).
   let panicStorage: UInt64
   let panicStorageBytes: Int
+  /// Storage carved for the watchdog entries (Watchdog.swift).
+  let watchdogStorage: UInt64
+  let watchdogStorageBytes: Int
   /// Storage carved for the scheduler stage (Scheduler.swift): the run
   /// queue and the scheduling state, uninitialized until that stage.
   let schedulerState: UInt64
@@ -290,6 +293,8 @@ func establishKernelMemory(
   needed += MetadataCarver.bytes(KernelStackSlot.self, count: processors * stackSlotsPerProcessor)
   guard let panicBytes = panicEntryStorageBytes(processors: processors) else { return nil }
   needed += MetadataCarver.bytes(UInt8.self, count: panicBytes)
+  guard let watchdogBytes = watchdogEntryStorageBytes(processors: processors) else { return nil }
+  needed += MetadataCarver.bytes(UInt8.self, count: watchdogBytes)
   let schedulerBytes = Int(schedulerStorageBytes(processors: processors))
   needed += MetadataCarver.bytes(UInt8.self, count: schedulerBytes) + 64
   guard let traceBytes = traceStorageBytes(processors: processors) else { return nil }
@@ -321,6 +326,7 @@ func establishKernelMemory(
     let regionIndex = carver.take(KernelAddressLayoutIndex.self, count: 1)?.baseAddress,
     let stackSlots = carver.take(KernelStackSlot.self, count: processors * stackSlotsPerProcessor),
     let panicStorage = carver.take(UInt8.self, count: panicBytes)?.baseAddress,
+    let watchdogStorage = carver.take(UInt8.self, count: watchdogBytes)?.baseAddress,
     let schedulerCarve = carver.take(UInt8.self, count: schedulerBytes + 64)?.baseAddress,
     let traceCarve = carver.take(UInt8.self, count: traceBytes + Int(page))?.baseAddress
   else { return nil }
@@ -412,6 +418,8 @@ func establishKernelMemory(
       frames: frames, regions: regions, stacks: stacks, inventory: inventory,
       processorCount: processors, panicStorage: UInt64(UInt(bitPattern: panicStorage)),
       panicStorageBytes: panicBytes,
+      watchdogStorage: UInt64(UInt(bitPattern: watchdogStorage)),
+      watchdogStorageBytes: watchdogBytes,
       schedulerState: schedulerState,
       traceStorage: traceStorage, traceStorageBytes: traceBytes))
   home.pointee.processors = table

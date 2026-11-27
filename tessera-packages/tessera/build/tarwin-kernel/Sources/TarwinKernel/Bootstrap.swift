@@ -299,6 +299,15 @@ func bootstrapAtVirtualBase() -> Never {
       entryStorage: memory.pointee.panicStorage, entryBytes: memory.pointee.panicStorageBytes,
       processors: memory.pointee.processorCount)
   else { archHalt() }
+  // The watchdog and lockup entries (Tarwin §30.2), before any other
+  // processor starts: the scheduler, idle and interrupt paths forward to
+  // them from the scheduling stage on.
+  guard
+    establishWatchdogPath(
+      entryStorage: memory.pointee.watchdogStorage,
+      entryBytes: memory.pointee.watchdogStorageBytes,
+      processors: memory.pointee.processorCount)
+  else { archHalt() }
   // Traps move to the placed exception stack and control block first, so a
   // fault on the new thread stack is taken on storage that is mapped.
   guard

@@ -6,6 +6,7 @@ import TarwinPanic
 import TarwinPanicEntry
 import TarwinTime
 import TarwinTrace
+import TarwinWatchdogEntry
 
 // The kernel's panic path (Tarwin §30.1, §28.4).
 //
@@ -293,9 +294,13 @@ public func panicPlatformCapture(_ cpu: UInt32, _ context: UnsafeRawPointer?) {
   }
 }
 
-/// No watchdog is armed by this composition.
+/// The panic path's one last service of the hardware watchdog, through the
+/// watchdog entries: a no-op where none is armed, which this composition
+/// with no watchdog hardware always is (Watchdog.swift).
 @_cdecl("tarwin_panic_platform_extend_watchdog")
-public func panicPlatformExtendWatchdog() {}
+public func panicPlatformExtendWatchdog() {
+  _ = tarwinWatchdogExtend()
+}
 
 /// The cause goes into the boot record page, where it is the tail of the
 /// kernel's log for the record and where an observer of memory finds it.
