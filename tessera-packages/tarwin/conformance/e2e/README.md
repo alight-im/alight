@@ -52,9 +52,9 @@ absent producer), while success makes that recorded boundary stale until the
 QEMU boot establishes the new one.
 
 `validate-section6.sh` is the one-command matrix for the whole boot section.
-It snapshots the tree once, then runs the bootless composition check, the
-boundary boots above, the handoff scenarios, the slot scenarios, the
-soft-reboot probe and the recovery boot-set probe for the selected
+It snapshots the tree once, then runs the bootless kernel and signed-W0
+artifact checks, the boundary boots above, the handoff scenarios, the slot
+scenarios, the soft-reboot probe and the recovery boot-set probe for the selected
 architectures. Its `--only` areas are `composition`, `boot-chain`, `handoff`,
 `slots`, `soft-reboot` and `recovery`;
 `--print-plan` prints the matrix rows selected without

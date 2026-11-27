@@ -80,6 +80,9 @@ import Testing
       "#!/bin/bash\nmkdir -p \"$1\"\nprintf '%s\\n' \"$2\" >\"$1/architecture\"\n",
       at: harness.appendingPathComponent("check-composition-boundaries.sh"))
     try write(
+      "#!/bin/bash\nmkdir -p \"$1\"\nprintf '%s\\n' \"$2\" >\"$1/w0-architecture\"\n",
+      at: harness.appendingPathComponent("check-w0-boundaries.sh"))
+    try write(
       "#!/bin/sh\n# tarwin-update mention in a comment is not a linked module\nmodules=\"\ntarwin-mm/Sources/TarwinMM\n\"\n",
       at: root.appendingPathComponent(
         "tessera-packages/tessera/build/tarwin-kernel/build-kernel.sh"))
@@ -126,9 +129,10 @@ import Testing
     let planResult = try run(arguments: ["--print-plan", "--only=composition", "aarch64"])
     #expect(planResult.status == 0)
     let planned = rows(planResult.output)
-    #expect(planned.count == 1)
+    #expect(planned.count == 2)
     #expect(planned[0][0] == "composition" && planned[0][1] == "kernel")
-    #expect(planned[0][3] == "run")
+    #expect(planned[1][0] == "composition" && planned[1][1] == "signed-w0")
+    #expect(planned.allSatisfy { $0[3] == "run" })
 
     let (script, output, cleanup) = try fixture()
     defer { try? cleanup() }
@@ -141,13 +145,18 @@ import Testing
     let report = try String(
       contentsOf: output.appendingPathComponent("section6-validation.tsv"), encoding: .utf8)
     let reportRows = rows(report).filter { $0.first?.hasPrefix("#") != true }
-    #expect(reportRows.count == 1)
+    #expect(reportRows.count == 2)
     #expect(reportRows[0][0] == "composition" && reportRows[0][1] == "kernel")
-    #expect(reportRows[0][3] == "passed")
+    #expect(reportRows[1][0] == "composition" && reportRows[1][1] == "signed-w0")
+    #expect(reportRows.allSatisfy { $0[3] == "passed" })
     let invocation = try String(
       contentsOf: output.appendingPathComponent(
         "steps/composition-kernel-aarch64/work/architecture"), encoding: .utf8)
     #expect(invocation.trimmingCharacters(in: .whitespacesAndNewlines) == "aarch64")
+    let w0Invocation = try String(
+      contentsOf: output.appendingPathComponent(
+        "steps/composition-signed-w0-aarch64/work/w0-architecture"), encoding: .utf8)
+    #expect(w0Invocation.trimmingCharacters(in: .whitespacesAndNewlines) == "aarch64")
   }
 
   @Test func anEmptyOrUnknownSelectionIsRefusedBeforeMachinesStart() throws {
