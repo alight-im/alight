@@ -41,9 +41,10 @@ public struct SegmentRecord {
   public var liveBytes: UInt32
   /// Compressed pages currently stored.
   public var pageCount: UInt32
-  /// The greatest block age the segment reported at the last aging epoch:
-  /// the segment-level coldness summary swap ordering reads, so that
-  /// ordering never walks blocks.
+  /// The smallest block age the segment reported at the last aging epoch —
+  /// the age of its coldest block, since ages decay by halving from 255 at
+  /// the last access: the segment-level coldness summary swap ordering
+  /// reads, so that ordering never walks blocks.
   public var coldestAge: UInt8
   /// Epoch at which the segment was last the victim of a compaction or
   /// swap-out attempt, so the compactor never churns one segment twice
@@ -222,14 +223,14 @@ public struct CompressedPoolDirectory: ~Copyable {
   }
 
   /// The swap victim in depth (section 13.7: the pool's coldest segments):
-  /// the active-or-sealed segment whose greatest block age is the largest,
+  /// the active-or-sealed segment whose coldest block's age is the smallest,
   /// ties breaking toward lower utilization — the colder half-empty segment
   /// is written before the equally cold full one, because what it costs in
   /// slot space it partly returns in RAM. Never a segment being compacted
   /// (its blocks are in motion) and never one already swapped.
   public borrowing func pickSwapVictim(thresholds: ColdnessThresholds) -> Int? {
     var victim = -1
-    var victimAge: UInt8 = 0
+    var victimAge: UInt8 = 255
     var victimUtil: UInt32 = UInt32.max
     for i in records.indices {
       let state = records[i].state
@@ -238,7 +239,7 @@ public struct CompressedPoolDirectory: ~Copyable {
       let age = records[i].coldestAge
       if !swapCandidate(age: age, thresholds: thresholds) { continue }
       let util = segmentUtilization(records[i])
-      if victim < 0 || age > victimAge || (age == victimAge && util < victimUtil) {
+      if victim < 0 || age < victimAge || (age == victimAge && util < victimUtil) {
         victim = i
         victimAge = age
         victimUtil = util
@@ -247,7 +248,8 @@ public struct CompressedPoolDirectory: ~Copyable {
     return victim < 0 ? nil : victim
   }
 
-  /// The aging epoch's report of one segment: its greatest block age.
+  /// The aging epoch's report of one segment: the age of its coldest block —
+  /// the smallest age in it, since coldness is a low age.
   public mutating func noteColdestAge(_ segment: Int, age: UInt8) {
     guard records.indices.contains(segment), records[segment].state != .free else { return }
     records[segment].coldestAge = age
