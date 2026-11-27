@@ -2172,6 +2172,35 @@ was started here. No specification or status word changed. The
 implementation changes of 14097 to 14570 other than 14506, 14508 and
 14526, and the older backlog named in round 96, remain for the next rounds.
 
+Round 100, begun at 14593 and finalized at 14724: fold the Tarwin-affecting landed changes of 14525 to
+14593 that rounds 98 and 99 had not already folded, excluding this audit's
+own landings at 14533, 14567 and 14577 and the changes outside the kernel
+tree. The substantive interval was 14535 (AA-082, LPA2-aware aarch64
+secondary-entry validation; section 6), 14558 (IM-053, relocation targets
+confined to mapped kernel-image extents; section 7), 14565 (OB-101, the
+debug network wire codec; section 28), 14571 (SE-067, capability-only
+security admission in the conformance guest; sections 25 and 34), 14572
+(AR-072, the rv64 kernel-debug SMP probe; sections 28 and 34), 14579
+(event-pair waits tested through port rings; section 16), 14588 (GP-079,
+exact tvgpu transport-memory ownership; section 22) and 14590 (the kernel
+composition README's IM-053 index). The most important new finding is not
+a missing feature but a composition break: the linked aarch64 kernel still
+calls `ArmSecondaryEntryLayout.validate` without the `format:` argument
+that change 14535 made mandatory. Run here, each filtered with `nice -n 10
+swift test -j 2`: `secondaryEntry` in `tarwin-arch-aarch64` (2 passed),
+`relocationOfCodeOrReadOnlyDataIsRefused` in `tarwin-image` (1 passed),
+`RingObjectTests.testEventPairWaitsSubmittedThroughTheRingCompleteInTheRing`
+in `tarwin-ipc/kernel` (1 passed), `testTransportMemoryOwnershipIsExactAcrossLanes`
+in `drivers/tvgpu` (1 passed), and the network-wire filters in
+`tarwin-trace/debug-image` (4 passed in two runs). Not run: the kernel image,
+the conformance guest, the rv64 kernel-debug SMP QEMU probe and every
+end-to-end matrix. Central decisions were recounted by script; section 38
+has the accounting. No specification text changed and no status word
+changed. The implementation changes of 14097 to 14524 other than those
+already folded, the whole 14594-to-14724 interval that arrived while this
+round was being written, and the older backlog named in round 96 remain
+for later rounds.
+
 Line numbers
 are those of the sequence at which an entry was written. Method: every section of the specification
 was read, then each clause was searched for, ignoring letter case, in the
@@ -3256,6 +3285,25 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
 
 ### §6 Boot — Partial
 
+- Folded at 14593 (the change of 14535, AA-082; `swift test --filter
+  secondaryEntry` run here, 2 passed), §6.7.
+  `ArmSecondaryEntryLayout.validate`
+  (`tarwin-arch-aarch64/Sources/TarwinArchAarch64/SecondaryEntry.swift:22`
+  to `:38`) now takes the translation descriptor format and validates the
+  handoff, stack top and machine-wide pointer-authentication key block
+  against that format's physical output limit. The tests
+  (`SecondaryEntryTests.swift:50` to `:75`) cover the 48-bit refusal,
+  the 52-bit LPA2 admission, the key-block extent and the stack top's
+  one-past-end boundary. **New composition defect:** the linked kernel's
+  aarch64 start path was not updated for the new required `format:`
+  argument — `tessera/build/tarwin-kernel/Sources/TarwinKernel/ArchAarch64.swift:586`
+  to `:589` still calls `ArmSecondaryEntryLayout.validate` with no such
+  argument, while the only definition requires it. The production kernel
+  composition therefore has a source-level type error against the current
+  architecture package; AA-082 is host-package mechanism evidence plus
+  probe call-site updates, not a compiling linked-kernel composition. No
+  kernel image rebuild is claimed. No status change.
+
 - Folded at 13808 (the changes of 13764 and 13796; read, not run), §6.7
   and §34 evidence hygiene. `TarwinKernelFirmware`
   (`tessera/build/tarwin-kernel/firmware/Sources/TarwinKernelFirmware/ACPITables.swift`)
@@ -4077,6 +4125,19 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
 
 ### §7 Images and the loader — Mechanism
 
+- Folded at 14593 (the change of 14558, IM-053; the focused linker test
+  run here, 1 passed), §7.5. `tarwin-image-link` now admits a relative
+  relocation target only inside the page-granularity memory extent of a
+  load, or exactly at the image end for linker boundary symbols
+  (`tarwin-image/Sources/TarwinImageLink/KernelImageLinker.swift:368` to
+  `:377`). The unmapped ELF-header page and alignment gaps between
+  protection classes are refused; the test of
+  `KernelImageLinkTests.swift:223` to `:240` covers both and the admitted
+  end boundary. This tightens the kernel-image conversion contract. It is
+  still host-side image-link evidence: the audit did not rebuild or boot a
+  kernel image here, and section 6 records an independent current type
+  error in the aarch64 kernel composition. No status change.
+
 - Folded at 13729 (the change of 13709, LD-149; read, not run), §7.2 step
   3's late-loaded static-TLS initialization. `ProcessLateTLS` now reads the
   relocated template from the process's written copy-on-write image data
@@ -4132,9 +4193,13 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   admission of a signed image, its refusals (altered content, altered
   signatures, unpinned root, expired, revoked, wrong train, wrong target),
   page-in verification with tampering after load, and both relocation kinds
-  (on aarch64 through `pacia`). The image is the aarch64 interop fixture on
-  every guest; the kernel paths that would call these entry points at
-  process creation are not part of it.
+  (on aarch64 through `pacia`). Each guest judges a signed image of its own
+  machine: aarch64 uses the interoperability boot-set image, while x64 and
+  rv64 use `probe-fixture` output written only after the kernel loader
+  admits it under a probe-only root (`tests/LoaderExecutionProbe/README.md:17`
+  to `:28`). The x64 and rv64 signer is therefore not independent of the
+  loader project, and the kernel paths that would call these entry points
+  at process creation are not part of the probe.
 - §7.2 step 3: RIDL link check `RIDLBinding.swift:123`; initializer order
   `ImageInitializers.swift:3`; sharing `ImageSharingCache.swift:9`.
 - §7.3: dispatch selection and GPU entries
@@ -9497,6 +9562,16 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
 
 ### §16 Inter-process communication — Mechanism
 
+- Folded at 14593 (the change of 14579; the focused ring-object test run
+  here, 1 passed), §16.2 with §10.5 rule 2. `RingObjectTests` now drives
+  event-pair waits submitted through a port ring: a user signal written
+  on one end and `PEER_CLOSED` produced by that end's close complete in
+  the ring through the other end, without a system call rearming either
+  wait (`tarwin-ipc/kernel/Tests/TarwinIPCKernelTests/RingObjectTests.swift:128`
+  to `:151`). This is stronger host evidence for the native ring object
+  path only; the change is a test, and no linked-kernel port or event-pair
+  composition changed. No status change.
+
 - Folded at 14096 (the changes of 14006 and 14096; the observer storage
   read, `ChannelWireFuzzTests` run here, 3 passed): the observer-list
   storage conversion described in section 8 does not change the queueing,
@@ -14650,6 +14725,23 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
 
 ### §22 GPU and accelerator support — Partial
 
+- Folded at 14593 (the change of 14588, GP-079; the focused device-interface
+  test run here, 1 passed), §22.12 with §22.8 rule 5. `TvGpuDeviceInterface`
+  now evaluates transport-memory ownership before publication or ring
+  zeroing: a negotiation ring may not overlap any live, quarantined or
+  draining lane's rings or registered image backing, and image backing may
+  not overlap ring memory or another lane's backing
+  (`drivers/tvgpu/Sources/TvGpuGuest/DeviceInterface.swift:473` to `:482`).
+  The ownership refusal happens before zeroing, so a refused negotiation
+  cannot corrupt memory it failed to claim; same-lane aliases remain
+  admissible while blit source/destination disjointness remains a command
+  admission rule (`drivers/tvgpu/Tests/TvGpuGuestTests/DeviceInterface.swift:367`
+  to `:417`). This implements the ownership clauses of
+  `tarwin-gpu/MosaicDisplay.md:222` to `:225` and `:263` to `:267` in host
+  package form. **Standing gaps:** no hosting machine or tvmm composition
+  exposes the register file, lane interrupts or DTSpec inventory, and this
+  is not a booted-guest W4 result. No status change.
+
 - Folded at 13808 (the changes of 13753 and 13803, GP-076; tests run here),
   §22.12. `TvGpuDeviceInterface`
   (`drivers/tvgpu/Sources/TvGpuGuest/DeviceInterface.swift:77` to `:123`)
@@ -16676,6 +16768,21 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
 
 ### §25 Security — Partial
 
+- Folded at 14593 (the change of 14571, SE-067; read, not run), §25.1
+  rule 1 and §25.9. The conformance guest gains `security.capability-only`
+  on each machine (`conformance/guest/Sources/GuestCases/Security.swift:41`
+  to `:132`): the production `sandboxAccessVerdict` admits a live handle
+  with the required family and rights, denies user identifiers, groups,
+  superuser, global file namespace, global network access, process
+  identifiers and shared mutable kernel state as authority, and refuses
+  malformed requests, unresolved objects, rights escapes, wrong object
+  families and insufficient rights. The strict health capture is
+  `tarwin-security-health` and `conformance/check-security-guest.sh`
+  scores the case. As its own comments state, this is architecture-independent
+  admission-predicate evidence only: it does not emulate a user process or
+  prove page-table, keyring, attestation or control-flow enforcement. No
+  status change.
+
 - Folded at 13568 (the changes of 13330 and 13394, GP-073; section 22's
   entry records the passed parity and driver tests), §25.4. The seven KMetal
   operation entitlements are exact individual signed names, not a wildcard
@@ -18672,6 +18779,28 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   measurement. Status unchanged.
 
 ### §28 Observability and debugging — Partial
+
+- Folded at 14593 (the changes of 14565 and 14572, OB-101 and AR-072;
+  host wire tests run here, the rv64 QEMU probe read but not run), §28.5.
+  `tarwin-trace/debug-image` gains the first wire layer of a polled
+  network debug transport: canonical Ethernet II, fixed-shape ARP,
+  unfragmented IPv4 and TCP readers/writers with checksums validated
+  before use and emitted on output (`Sources/TarwinDebugImage/NetworkWire.swift`).
+  VLAN encapsulation, fragments and unnegotiated TCP options are refused
+  rather than interpreted. The four host wire tests passed here in two
+  filtered runs; the frame-scale test printed 40.3 ns/payload byte on a
+  small frame and 18.0 on a large one on this shared host, scale evidence
+  for a one-pass parser rather than a stopped-machine requirement. This is
+  bounded host wire-codec evidence, not
+  a completed polled TCP endpoint or debugger composition. Separately,
+  `tarwin-arch-rv64/tests/KernelDebugSMPProbe/run.sh` starts a second
+  hart through SBI HSM into the production secondary entry and runs both
+  architectural environment-break encodings on each hart, with
+  classification, exact resumption and debugger frame mutation attributed
+  to the trapping hart. Because rv64 machine mode owns trigger state,
+  this is per-hart exception-machinery evidence rather than replicated
+  debug-register evidence. No debugger stub composition uses either piece.
+  No status change.
 
 - Folded at 14096 (the change of 14050, OB-097; read, not run): the same
   `HostedObservation` composition owns page-aligned per-CPU kernel trace
@@ -22228,6 +22357,18 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
 
 ### §34 Conformance and performance — Gap
 
+- Folded at 14593 (the changes of 14571 and 14572, SE-067 and AR-072;
+  read, neither QEMU script run here): the conformance guest now has a
+  Security case, `security.capability-only`, scored by
+  `conformance/check-security-guest.sh`, and the rv64 kernel-debug SMP
+  probe adds machine-wide debug evidence under `tarwin-arch-rv64/tests`.
+  The first is on-target evidence for the capability-only admission
+  predicate but explicitly not the hardware-attack or page-table portions
+  of the Security suite; the second is probe evidence for §28.5 and §5.1,
+  not a §34 reference-device pass. Neither closes the standing suite gap:
+  no reference-device suite, Linux comparison gate or composed-kernel
+  user-space boot exists. No status change.
+
 - Folded at 14570 (the change of 14526, LD-154; read, not run): the
   conformance guest's Loader and code-signing cases now judge a signed
   native image of the machine the guest boots on. On aarch64 that remains
@@ -23347,6 +23488,21 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
 
 
 ### §38 Appendix B: decisions — Mechanism
+
+- Recounted at 14724 after the audit workspace was synced forward from
+  14593. Central `docs/decisions.md` has 2,537 decision-shaped rows and
+  2,533 distinct identifiers, against 2,518 and 2,514 at 14524. Since
+  14524 it added AA-082, AA-083, AR-072, DV-138, FZ-042, FZ-043, GP-079,
+  IM-053, IM-054, LD-154, LD-155, LT-065, MM-236, NET-095, NET-096,
+  PW-125, SE-067, TS-157 and VM-074, and removed none. The duplicate identifier set
+  remains the four long-standing cases (`AR-045`, `EX-106`, `SY-001` and
+  `SY-005`); 199 rows are outside the simple three-cell shape by the
+  audit's delimiter count, and 124 of 516 distinct package decisions have
+  no central row. AA-077 remains absent centrally and from every package
+  decision file; FZ-042 is central but still has no package row. OB-101 is
+  package-only in `tarwin-trace/decisions.md`; SE-067, AR-072, GP-079,
+  IM-053 and AA-082 are central. This audit does not edit
+  `docs/decisions.md`. No status change.
 
 - Recounted at 14524. Central `docs/decisions.md` has 2,518
   decision-shaped rows and 2,514 distinct identifiers, against 2,507 and
