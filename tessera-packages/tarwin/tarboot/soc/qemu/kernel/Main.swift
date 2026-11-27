@@ -18,7 +18,8 @@ import TarwinBoot
 //   - the block register (x0, a1): a boot information block the kernel-side reader accepts, with a
 //     memory map that covers the block, the map, the boot set and the kernel;
 //   - the framebuffer the block describes, if any: a linear mode outside
-//     usable memory that holds what is drawn to it;
+//     usable memory that still holds tarboot's splash when the kernel is
+//     entered, and then holds what the kernel draws to it;
 //   - placement: the block's physical base is where this code runs, and its
 //     virtual base is what tarboot slid the image's one relocated slot by;
 //   - the 512-bit entropy seed is present, the event log is present, and the
@@ -381,6 +382,17 @@ func registersHoldTheLog(_ log: UnsafeRawBufferPointer, tpm base: UInt64) -> Boo
   }
 }
 
+/// Whether the framebuffer still holds the splash tarboot drew before
+/// boot-set verification. The checker is the same procedural-description
+/// code that drew it, so the machine check follows the splash rather than
+/// restating its tunable pixels here; the kernel writes to the display only
+/// after this check.
+func bootTestSplashHolds(base: UInt64, mode: DisplayMode) -> Bool {
+  guard let address = UnsafeRawPointer(bitPattern: UInt(base)) else { return false }
+  return bootSplashIsDrawn(
+    mapped: UnsafeRawBufferPointer(start: address, count: mode.byteCount), mode: mode)
+}
+
 @_cdecl("boottest_main")
 public func bootTestMain(
   _ tbib: UInt64, _ entry0: UInt64, _ entry1: UInt64, _ entry2: UInt64,
@@ -525,6 +537,9 @@ public func bootTestMain(
           }
         }
         check(!usable, "the framebuffer is no usable memory of the map")
+        check(
+          bootTestSplashHolds(base: display.base, mode: display.mode),
+          "the framebuffer holds tarboot's splash at kernel entry")
         // The last visible pixel holds what is drawn to it.
         let last = UnsafeMutablePointer<UInt32>(
           bitPattern: UInt(
