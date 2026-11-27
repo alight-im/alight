@@ -284,3 +284,37 @@ private final class TestUserTraceThreadRing {
   #expect(box.write(monotonic: 703) == .stored)
   #expect(view.head() == fullHead + 1 && view.dropped == 2)
 }
+
+@Test func userTraceServiceRingResumesAtPublishedTailAndNeverSkipsBackpressure() throws {
+  let box = try #require(TestUserTraceThreadRing(capacity: 64))
+  #expect(box.write(monotonic: 900) == .stored)
+  #expect(box.write(monotonic: 901) == .stored)
+  guard var service = UserTraceServiceRing(mapping: box.storage.buffer) else {
+    Issue.record("a canonical user trace ring did not compose its service end")
+    return
+  }
+  #expect(service.drain.consumed == 0)
+
+  #expect(service.step(sink: { _, _ in false }) == .backpressure)
+  #expect(service.view.tail() == 0 && service.drain.consumed == 0)
+  var seen: UInt64 = 0
+  #expect(service.step(sink: { _, record in
+    seen = record.header.monotonicNanos
+    return true
+  }) == .progress)
+  #expect(seen == 900 && service.view.tail() == 1)
+
+  // A replacement service starts where the shared tail says the predecessor
+  // finished, not at the oldest record still present in the ring.
+  guard var replacement = UserTraceServiceRing(mapping: box.storage.buffer) else {
+    Issue.record("a replacement service end did not compose")
+    return
+  }
+  #expect(replacement.drain.consumed == 1)
+  #expect(replacement.step(sink: { _, record in
+    seen = record.header.monotonicNanos
+    return true
+  }) == .progress)
+  #expect(seen == 901 && replacement.view.tail() == 2)
+  #expect(replacement.step(sink: { _, _ in true }) == .empty)
+}

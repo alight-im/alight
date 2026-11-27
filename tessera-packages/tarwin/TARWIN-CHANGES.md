@@ -104,7 +104,8 @@ The device, bad-call-origin and panic diagnostics their packages raise are logge
 section 35 reports. User trace events now have one composed producing boundary,
 `UserTraceThreadRing` (OB-099): after a thread runtime has its canonical TUTR Memory object,
 the same value binds the no-syscall producer to the ring's tail, slot publication and shared
-dropped-event count.
+dropped-event count. `UserTraceServiceRing` (OB-100) is the matching service end: it resumes
+at the published tail and never advances that tail across malformed or backpressured evidence.
 
 **Hypervisor interrupts:** Fixed nonallocating vGICv3 distributor/redistributor and ITS translation state now covers exact-affinity and deterministic 1-of-N SPI routing, per-CPU SGI/PPI state, LPI translation/acknowledgement/EOI and atomic ITS table transitions. x64 edge-triggered fixed and lowest-priority messages are decoded with reserved-field validation; APICv/AVIC posted-interrupt descriptors use the architectural vector map and outstanding-notification bit. Physical, broadcast, flat-logical and cluster-logical xAPIC destinations now select endpoints by architectural membership, including logical 0xff as the all-cluster broadcast; lowest-priority selection is verified under the controller lock, and hardware posting failure does not fall back through an uncertain ownership boundary. GICv3/ITS production routing remains composition work.
 

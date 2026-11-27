@@ -246,6 +246,38 @@ public enum UserTraceDrainResult: Equatable {
   case empty, progress, backpressure, invalid
 }
 
+/// The trace service's composed end of one mapped canonical user trace ring.
+/// The value binds the untrusted shared view to the service cursor and always
+/// resumes that cursor from the ring's published tail, as OB-091 requires of
+/// a replacement service. It owns no mapping and performs no system call; the
+/// service keeps the Memory object mapping alive for exactly the time it uses
+/// this value.
+public struct UserTraceServiceRing: ~Copyable {
+  public let view: UserTraceRingView
+  public private(set) var drain: UserTraceDrain
+
+  /// Take `mapping` as one canonical ring. Nil when its self-describing
+  /// header or geometry is not a version-1 user trace ring.
+  public init?(mapping: UnsafeMutableRawBufferPointer) {
+    guard let view = UserTraceRingView(mapping: mapping),
+      let drain = UserTraceDrain(capacity: view.capacity, consumed: view.tail())
+    else { return nil }
+    self.view = view
+    self.drain = drain
+  }
+
+  /// Take at most one record. Validation and sink backpressure are completed
+  /// before the shared tail moves, so malformed or undelivered evidence is
+  /// never skipped silently.
+  public mutating func step(
+    sink: (UInt64, borrowing UserTraceRecord) -> Bool
+  ) -> UserTraceDrainResult {
+    drain.step(
+      head: view.head(), copyByte: { view.copyByte($0, $1) }, sink: sink,
+      releaseTail: { view.releaseTail($0) })
+  }
+}
+
 /// The trace-service cursor for one per-thread user trace ring. Validation
 /// and output backpressure happen before the shared consumer tail moves:
 /// malformed or undelivered evidence can never be skipped silently. The drain

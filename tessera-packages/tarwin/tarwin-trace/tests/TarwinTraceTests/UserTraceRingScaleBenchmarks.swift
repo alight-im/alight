@@ -120,3 +120,42 @@ private func userTraceRingBenchmarkNanoseconds() -> UInt64 {
   // capacity or history from noise in an unoptimized test build.
   #expect(large <= small * 8 + 20_000)
 }
+
+/// Scale benchmark for the composed service end. A step acquires the head,
+/// copies and validates one fixed record, delivers it and publishes one tail;
+/// it must not scan prior records or cost more because the ring is large or
+/// has carried a long history.
+@Test func userTraceServiceStepCostDoesNotGrowWithRingCapacityOrHistory() throws {
+  func cost(capacity: UInt64, history: Int) throws -> Double {
+    let box = try #require(TestUserTraceRing(capacity: capacity))
+    guard var service = UserTraceServiceRing(mapping: box.storage.buffer) else {
+      Issue.record("the composed service ring did not initialize")
+      return .infinity
+    }
+    var tick: UInt64 = 0
+    for _ in 0..<history {
+      tick &+= 1
+      #expect(box.write(monotonic: tick) == .stored)
+      #expect(service.step(sink: { _, _ in true }) == .progress)
+    }
+    let batch = min(1024, Int(capacity))
+    var best = UInt64.max
+    var drained = 0
+    for _ in 0..<4 {
+      for _ in 0..<batch {
+        tick &+= 1
+        #expect(box.write(monotonic: tick) == .stored)
+      }
+      let start = userTraceRingBenchmarkNanoseconds()
+      while service.step(sink: { _, _ in true }) == .progress { drained += 1 }
+      best = min(best, userTraceRingBenchmarkNanoseconds() - start)
+    }
+    #expect(drained == batch * 4)
+    return Double(best) / Double(batch)
+  }
+
+  let small = try cost(capacity: 64, history: 0)
+  let large = try cost(capacity: 65_536, history: 20_000)
+  print("user trace service step: 64-record ring \(small) ns/record; 65,536-record ring after 20,000 records \(large) ns/record")
+  #expect(large <= small * 8 + 20_000)
+}
