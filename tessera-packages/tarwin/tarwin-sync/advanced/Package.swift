@@ -1,0 +1,29 @@
+// swift-tools-version: 6.2
+import PackageDescription
+
+// Advanced synchronization semantics of Tarwin section 15: starvation-bounded
+// sequence-lock reads, race-exact thread parking, two-phase wait-queue edge
+// handling, requeue classification and lock-order depth/witness analysis.
+// The package belongs to layer 2 with tarwin-sync; lower layers must not
+// depend on it, and nothing in it depends on a higher layer.
+let package = Package(
+  name: "TarwinSyncAdvanced",
+  platforms: [.macOS(.v15)],
+  products: [
+    .library(name: "TarwinSyncAdvanced", targets: ["TarwinSyncAdvanced"])
+  ],
+  dependencies: [.package(name: "TarwinSync", path: "..")],
+  targets: [
+    .target(
+      name: "TarwinSyncAdvanced",
+      dependencies: [.product(name: "TarwinSync", package: "TarwinSync")],
+      swiftSettings: [
+        .strictMemorySafety(), .define("TARWIN_LOCK_ORDER", .when(configuration: .debug))
+      ]),
+    .testTarget(
+      name: "TarwinSyncAdvancedTests",
+      dependencies: [
+        "TarwinSyncAdvanced", .product(name: "TarwinSync", package: "TarwinSync")
+      ]),
+  ]
+)
