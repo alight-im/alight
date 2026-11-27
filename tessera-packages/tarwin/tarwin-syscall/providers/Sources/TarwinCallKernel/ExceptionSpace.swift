@@ -245,12 +245,15 @@ public struct KernelExceptionSpace: ~Copyable, @unchecked Sendable {
 
   /// The crash reporter of the process, with a reference the caller
   /// releases, or nil.
+  // Invariant: The lane holds its handler's reference while bound, and the
+  // handler lookup keeps it alive while taking the caller's reference.
   @_semantics("tarwin.context.any")
   func reporter(ofProcess koid: UInt64) -> UnsafePointer<ObjectHeader>? {
     unsafe handler(tag: Self.reporterTag, subject: koid)
   }
 
   /// The record tag of a process's crash reporter; 1 to 4 are the lanes.
+  @_semantics("tarwin.context.any")
   private static var reporterTag: UInt8 { 5 }
 
   // Invariant: `handler` is an object the caller holds a reference to; the
@@ -364,6 +367,9 @@ public struct KernelExceptionSpace: ~Copyable, @unchecked Sendable {
   /// Whether the lane has a handler. Takes no reference: the answer is of
   /// the moment it was read. One load when no lane is bound anywhere, else
   /// one hashed lookup under the lock.
+  // Invariant: The lane array is the space's pinned storage; `slot` comes
+  // from its own index under the lock, and the optional handler address is
+  // only compared with nil here.
   @_semantics("tarwin.context.any")
   func isBound(_ destination: ExceptionDestination) -> Bool {
     guard boundLanes.load(ordering: .acquiring) != 0 else { return false }
@@ -371,7 +377,8 @@ public struct KernelExceptionSpace: ~Copyable, @unchecked Sendable {
     lock.lock()
     defer { lock.unlock() }
     let slot = findLane(tag, subject)
-    return unsafe slot != -1 && lanes[slot].handler != nil
+    guard slot != -1 else { return false }
+    return unsafe lanes[slot].handler != nil
   }
 
   // Invariant: As `handler(for:)`.
