@@ -171,4 +171,4 @@ What is not composed yet:
   in RAM only. On x64 the reset does not use the ACPI reset register, and
   the record's time is zero where CPUID does not state the TSC frequency.
 
-Decisions: IM-011 to IM-052 in `../../../tarwin/docs/decisions.md`.
+Decisions: IM-011 to IM-053 in `../../../tarwin/docs/decisions.md`.
