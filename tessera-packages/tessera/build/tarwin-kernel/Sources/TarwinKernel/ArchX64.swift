@@ -632,11 +632,37 @@
     }
   }
 
+  /// Whether the ACPI multiprocessor wakeup mailbox at `physical` is memory
+  /// firmware owns: one ACPI NVS extent of the handed-off memory map covers
+  /// its whole page. A mailbox anywhere else is never written (IM-056).
+  private func wakeupMailboxIsNVSMemory(
+    info: BootInfo, layout: KernelStartupLayout, physical: UInt64
+  ) -> Bool {
+    guard let direct = layout.directMapAddress(physical: 0) else { return false }
+    let memory = PhysicalBytes(base: direct, count: layout.directMapBytes)
+    return physicalMemoryMapCovers(
+      memory, mapAddress: info.mapAddress, mapCount: info.mapCount,
+      kind: PhysicalMemoryMapKind.acpiNVS.rawValue, physical: physical,
+      width: UInt64(X64ACPIWakeupMailbox.bytes))
+  }
+
+  /// Whether the mailbox is at Noop before the kernel's first use. ACPI
+  /// permits a next command only then; a nonzero boot-time command is not
+  /// evidence of a usable mechanism, so the composition uses the other
+  /// doorbell rather than overwriting firmware state (IM-056).
+  private func wakeupMailboxIsIdle(layout: KernelStartupLayout, physical: UInt64) -> Bool {
+    guard let virtual = layout.directMapAddress(physical: physical),
+      let command = x64MMIORead16(
+        address: virtual + UInt64(X64ACPIWakeupMailbox.commandOffset), la57: false)
+    else { return false }
+    return command == 0
+  }
+
   /// The processors the MADT describes, the boot processor first. The
   /// table keeps the boot processor alone when firmware names none this
   /// kernel can start: more than the composition holds, a list that omits
-  /// the boot processor, or no low memory for the start mechanism (the
-  /// memory stage's reservation frames, IM-051).
+  /// the boot processor, or no low memory for the trampoline and secondary
+  /// root both start mechanisms share (IM-051, IM-056).
   func archEnumerateProcessors(
     info: BootInfo, layout: KernelStartupLayout, into table: inout KernelProcessorTable
   ) {
@@ -644,8 +670,7 @@
     table.count = 1
     table.hardwareIDs[0] = boot
     guard info.rsdp != 0,
-      let direct = layout.directMapAddress(physical: 0),
-      table.x64TrampolinePhysical != 0, table.x64SecondaryRootPhysical != 0
+      let direct = layout.directMapAddress(physical: 0)
     else {
       table.count = 1
       return
@@ -654,6 +679,19 @@
     guard let madt = acpiMADT(rsdp: info.rsdp, in: memory),
       let madtVirtual = layout.directMapAddress(physical: madt.physical),
       madt.length <= layout.directMapBytes - madt.physical
+    else { return }
+    var wakeupMailbox: UInt64 = 0
+    if let mailbox = acpiWakeupMailbox(madt: madt, in: memory),
+      wakeupMailboxIsNVSMemory(info: info, layout: layout, physical: mailbox.physical),
+      wakeupMailboxIsIdle(layout: layout, physical: mailbox.physical)
+    {
+      wakeupMailbox = mailbox.physical
+    }
+    // The copied trampoline and secondary root are the same transition
+    // mechanism whichever doorbell starts the processor; without their
+    // architecturally constrained frames there is no start to offer the
+    // mailbox (IM-051).
+    guard table.x64TrampolinePhysical != 0, table.x64SecondaryRootPhysical != 0
     else { return }
     let window = PhysicalBytes(base: madtVirtual, count: madt.length)
     var scratch = InlineArray<64, FirmwareProcessor>(repeating: .empty)
@@ -671,6 +709,7 @@
         next += 1
       }
       table.count = found
+      table.x64WakeupMailboxPhysical = wakeupMailbox
       guard let bootWords = targetFeatureWords() else {
         table.count = 1
         return
@@ -800,23 +839,73 @@
     while schedulerMonotonicNow() &- started < ns { relaxProcessor() }
   }
 
+  /// Ask firmware to wake one processor through the ACPI mailbox at
+  /// `mailboxPhysical`. True means firmware acknowledged the request by
+  /// zeroing its command; false before the request is written means it was
+  /// never sent, while false after it means the machine is in an unknown
+  /// state and the caller must refuse the boot rather than try the other
+  /// mechanism (IM-056).
+  private func requestACPIWakeup(
+    layout: KernelStartupLayout, mailboxPhysical: UInt64, apicID: UInt32,
+    trampolinePhysical: UInt64, acpiEntryOffset: UInt64
+  ) -> Bool {
+    // ACPI's constraint is that the wakeup vector's code be contained in
+    // one physical page below 1 MiB (or in the mailbox's OS area), not that
+    // the entry itself be page aligned. The trampoline's ACPI entry is
+    // inside its copied page by construction; the architecture package's
+    // optional serializer is stricter than ACPI here, so the composition
+    // writes the layout's architectural fields directly.
+    guard trampolinePhysical != 0, trampolinePhysical & 4095 == 0,
+      trampolinePhysical < 1 << 20, acpiEntryOffset < 4096,
+      let mailboxVirtual = layout.directMapAddress(physical: mailboxPhysical)
+    else { return false }
+    let entryPhysical = trampolinePhysical + acpiEntryOffset
+    let commandAddress = mailboxVirtual + UInt64(X64ACPIWakeupMailbox.commandOffset)
+    // Only a mailbox already at Noop may be written. Each scalar store is
+    // the architecture's volatile MMIO instruction, so firmware sees the
+    // fields exactly in this order and the command indisputably last.
+    guard let initial = x64MMIORead16(address: commandAddress, la57: false),
+      initial == 0,
+      x64MMIOWrite16(address: mailboxVirtual + 2, value: 0, la57: false),
+      x64MMIOWrite32(
+        address: mailboxVirtual + UInt64(X64ACPIWakeupMailbox.apicIDOffset),
+        value: apicID, la57: false),
+      x64MMIOWrite64(
+        address: mailboxVirtual + UInt64(X64ACPIWakeupMailbox.wakeupVectorOffset),
+        value: entryPhysical, la57: false),
+      x64MMIOWrite16(
+        address: commandAddress, value: X64ACPIWakeupMailbox.commandWake, la57: false)
+    else { return false }
+    x64MMIOOrder()
+    let started = schedulerMonotonicNow()
+    while true {
+      guard let command = x64MMIORead16(address: commandAddress, la57: false)
+      else { return false }
+      if command == 0 { return true }
+      guard schedulerMonotonicNow() &- started < processorStartNanoseconds else { return false }
+      relaxProcessor()
+    }
+  }
+
   /// Copy the trampoline template into the processor's start page, publish
-  /// the boot fields and send INIT-SIPI-SIPI. True means the commands
-  /// were sent, not that the processor is online; the caller's wait for
-  /// the online report is the protocol's proof (IM-052).
+  /// the boot fields and start the processor through the machine's ACPI
+  /// mailbox when it has one, INIT-SIPI-SIPI otherwise. True means the
+  /// request was accepted, not that the processor is online; the caller's
+  /// wait for the online report is the protocol's proof (IM-052, IM-056).
   func archStartProcessor(
     _ record: UnsafeMutablePointer<BootRecord>, layout: KernelStartupLayout,
     _ placement: ProcessorPlacement
   ) -> Bool {
     guard let memory = UnsafeMutablePointer<KernelMemory>(bitPattern: UInt(record.pointee.memory)),
-      let controls = processorStartControls()
+      let controls = processorStartControls(), placement.hardwareID <= UInt64(UInt32.max)
     else { return false }
     let page = layout.architecture.pageBytes
     let trampolinePhysical = memory.pointee.processors.x64TrampolinePhysical
+    let templateDescription = x64APTrampolineTemplate()
     guard trampolinePhysical != 0,
       let trampolineVirtual = layout.directMapAddress(physical: trampolinePhysical),
       let target = UnsafeMutableRawPointer(bitPattern: UInt(trampolineVirtual)),
-      let template = UnsafeRawPointer(bitPattern: UInt(x64APTrampolineTemplate().imageVirtualAddress))
+      let template = UnsafeRawPointer(bitPattern: UInt(templateDescription.imageVirtualAddress))
     else { return false }
     let token = archMaskInterrupts()
     // The secondary root is rebuilt for every start: it copies the
@@ -835,22 +924,30 @@
       stackTop: placement.threadStackTop, perCPUBase: placement.controlBlock,
       entry: secondaryEntryAddress(kernelSecondaryStart), cpuID: placement.hardwareID, la57: false,
       secondaryEntry: x64SecondaryHighHalfEntry())
-    guard published,
-      let startup = X64StartupIPIs(
-        trampolinePhysical: trampolinePhysical, destination: UInt32(truncatingIfNeeded: placement.hardwareID))
-    else {
+    guard published else {
       archRestoreInterrupts(token)
       return false
     }
     // The publication is a release: the target reads the page only after
-    // the SIPI reaches it.
+    // firmware or the SIPI reaches it.
     memory.pointee.processors.x64ThreadStackTops[placement.index] = placement.threadStackTop
     memory.pointee.processors.x64ExceptionStackTops[placement.index] = placement.exceptionStackTop
     memory.pointee.processors.x64ShadowTokens[placement.index] = shadowToken
     // The mask was the memory authorities': the page tables and the buddy
-    // are published, and the handshake itself waits ten milliseconds,
-    // which no processor holds its interrupts masked for.
+    // are published, and either handshake waits, which no processor holds
+    // its interrupts masked for.
     archRestoreInterrupts(token)
+    let mailbox = memory.pointee.processors.x64WakeupMailboxPhysical
+    if mailbox != 0 {
+      return requestACPIWakeup(
+        layout: layout, mailboxPhysical: mailbox,
+        apicID: UInt32(truncatingIfNeeded: placement.hardwareID),
+        trampolinePhysical: trampolinePhysical, acpiEntryOffset: templateDescription.acpiEntryOffset)
+    }
+    guard
+      let startup = X64StartupIPIs(
+        trampolinePhysical: trampolinePhysical, destination: UInt32(truncatingIfNeeded: placement.hardwareID))
+    else { return false }
     x64SendInterruptCommand(startup.initAssertCommand)
     busyWait(nanoseconds: 10_000_000)
     x64SendInterruptCommand(startup.startupCommand)
