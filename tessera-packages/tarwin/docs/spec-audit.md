@@ -2152,6 +2152,19 @@ conformance guest and every QEMU probe. No status
 word changed. The implementation changes of 14097 to 14524, and the older
 backlog named in round 96, remain for the next rounds.
 
+Round 98, at 14533: fold the Tarwin-update change of 14506 into section 33
+and record the allocate verification read after round 97 was written. The
+change is UP-061 and is recorded in the section entry below. Read, not run:
+the filtered `ChangeLogWindowTests` build was started here and stopped
+before completion because the shared machine was already carrying many
+Swift compilations, so no test result is claimed. The earlier allocate
+check did complete after the round-97 text was written:
+`nice -n 10 swift test -j 2 --filter testAllocateOnAServerVolume` in
+`trfs/kernel` passed `ServerVolumeCallTests.testAllocateOnAServerVolume`.
+No specification or status word changed. The implementation changes of
+14097 to 14533 other than 14506 and 14508, and the older backlog named in
+round 96, remain for the next rounds.
+
 Line numbers
 are those of the sequence at which an entry was written. Method: every section of the specification
 was read, then each clause was searched for, ignoring letter case, in the
@@ -22155,6 +22168,29 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
     (searched for by name in every `.sh`, `.swift` and `.md` file
     under `tessera-packages`: the package's own sources, README and
     decisions only).
+
+- Folded at 14533 (the change of 14506, UP-061; read, not run):
+  `newestChangeLogTrain`
+  (`tarwin-update/Sources/TarwinUpdateVersion/ChangeLog.swift:153`) uses
+  §33.6's single ordering when the build does not name a train. Once the
+  second recorded train is older than the first, the first is answered
+  without reading the trains below it; when the second is newer, the log is
+  read to its end because an oldest-first log's answer is its last entry.
+  The function is used by `tarwin-train-window`
+  (`Sources/tarwin-train-window/main.swift:54`), whose generated
+  `runningTrainWindow` is still derived by UP-039's
+  `changeLogTrainWindow`; `checkChangeLog` remains the whole-log
+  conformance judgement. The behavior tests are `ChangeLogWindowTests` in
+  `tests/TarwinUpdateTests/TrainWindowSourceTests.swift`, and the benchmark
+  measures newest-train lookup and window derivation for newest-first and
+  oldest-first logs of 52 and 3,400 entries
+  (`Sources/tarwin-update-bench/main.swift:412` to `:424`). This closes the
+  history-long newest-train scan for a conforming newest-first release log
+  in the build tool. It does not close the section's standing gaps: the linked
+  kernel still admits a one-train history, the recovery kernel does the
+  same, no train build signs with the real `TARWIN-CHANGES.md`, and the
+  conformance judgement is not run by the kernel or boot-set build. No
+  status change.
 
 ### §34 Conformance and performance — Gap
 
