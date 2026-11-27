@@ -10,6 +10,14 @@ public enum MemoryObjectKind: UInt8, Equatable, Sendable {
   case code = 6
 }
 
+/// The only clients permitted to create physical memory objects. The handle
+/// type determines which DeviceKit or firmware owner may consume it; anonymous
+/// RAM and DMA-contiguous memory never use this authority.
+public enum PhysicalMemoryUse: UInt8, Equatable, Sendable {
+  case mmioRange = 1
+  case firmwareTable = 2
+}
+
 public enum MemoryCachePolicy: UInt8, Equatable, Sendable {
   case writeBack = 0
   case writeCombining = 1
@@ -32,6 +40,7 @@ public struct MemoryObjectRecord {
   fileprivate var pages = 0
   fileprivate var generation: UInt64 = 0
   fileprivate var physicalBase: UInt64 = 0
+  fileprivate var physicalUse = PhysicalMemoryUse.mmioRange
   fileprivate var cachePolicy = MemoryCachePolicy.writeBack
   fileprivate var purge = PurgeState(isVolatile: false, lost: false)
   fileprivate var sealed = false
@@ -149,7 +158,8 @@ public struct MemoryObjectSpace: ~Copyable {
   }
 
   public borrowing func create(
-    kind: MemoryObjectKind, pages count: Int, physicalBase: UInt64 = 0
+    kind: MemoryObjectKind, pages count: Int, physicalBase: UInt64 = 0,
+    physicalUse: PhysicalMemoryUse? = nil
   ) -> MemoryObjectHandle? {
     guard kind != .empty && kind != .clone, count >= 0, count <= pageCapacity,
       let slot = objects.indices.first(where: { objects[$0].kind == .empty }),
@@ -157,6 +167,11 @@ public struct MemoryObjectSpace: ~Copyable {
     else { return nil }
     if kind == .physical || kind == .contiguous {
       guard physicalBase != 0, alignedTo(physicalBase, alignment: UInt64(pageSize)) else { return nil }
+      if kind == .physical {
+        guard physicalUse != nil else { return nil }
+      } else {
+        guard physicalUse == nil else { return nil }
+      }
       if kind == .contiguous {
         let byteCount = UInt64(count) * UInt64(pageSize)
         guard count != 0,
@@ -164,11 +179,12 @@ public struct MemoryObjectSpace: ~Copyable {
           alignedTo(physicalBase, alignment: UInt64(pageSize) << UInt64(order))
         else { return nil }
       }
-    } else if physicalBase != 0 { return nil }
+    } else if physicalBase != 0 || physicalUse != nil { return nil }
     objects[slot].kind = kind
     objects[slot].pages = count
     objects[slot].generation += 1
     objects[slot].physicalBase = physicalBase
+    objects[slot].physicalUse = physicalUse ?? .mmioRange
     objects[slot].cachePolicy = kind == .physical ? .device : .writeBack
     objects[slot].purge = PurgeState(isVolatile: false, lost: false)
     objects[slot].sealed = false
@@ -211,6 +227,11 @@ public struct MemoryObjectSpace: ~Copyable {
       objects[object].kind, objects[object].pages, objects[object].cachePolicy,
       objects[object].sealed, objects[object].purge.isVolatile, objects[object].physicalBase
     )
+  }
+
+  public borrowing func physicalUse(_ handle: MemoryObjectHandle) -> PhysicalMemoryUse? {
+    guard let object = objectIndex(handle), objects[object].kind == .physical else { return nil }
+    return objects[object].physicalUse
   }
 
   public borrowing func clone(_ parent: MemoryObjectHandle) -> MemoryObjectHandle? {
