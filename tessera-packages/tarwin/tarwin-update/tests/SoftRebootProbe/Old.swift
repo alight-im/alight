@@ -161,7 +161,7 @@ struct OldKernel: SoftRebootPlatform {
     return true
   }
 
-  mutating func prepareHandoff(bootSet: UnsafeRawBufferPointer) -> SoftRebootHandoff? {
+  mutating func prepareHandoff(bootSet: UnsafeRawBufferPointer, options: UInt64) -> SoftRebootHandoff? {
     guard !refusePlacement, let admitted else { return nil }
     // A new seed: the old one stirred with the clock. The third draw places
     // the kernel and is not handed on.
@@ -215,7 +215,7 @@ struct OldKernel: SoftRebootPlatform {
         length: ((probe_image_end() + pageSize - 1) & ~(pageSize - 1))
           - (probe_image_start() & ~(pageSize - 1))),
       kernelVirtual: placed.virtualBase, pageSize: pageSize,
-      options: carried.options, logAddress: logAddress, logSize: measurements.logUsed,
+      options: options, logAddress: logAddress, logSize: measurements.logUsed,
       entropy: entropy)
   }
   var jump: SoftRebootJump? = nil

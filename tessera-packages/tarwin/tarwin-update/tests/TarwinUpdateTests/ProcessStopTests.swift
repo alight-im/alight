@@ -114,8 +114,8 @@ private struct KernelPlatform: SoftRebootPlatform, ~Copyable {
     for thread in threadsOnParkedCPUs { _ = kernel.call(thread) }
     return model.parkSecondaryCPUs()
   }
-  mutating func prepareHandoff(bootSet: UnsafeRawBufferPointer) -> SoftRebootHandoff? {
-    model.prepareHandoff(bootSet: bootSet)
+  mutating func prepareHandoff(bootSet: UnsafeRawBufferPointer, options: UInt64) -> SoftRebootHandoff? {
+    model.prepareHandoff(bootSet: bootSet, options: options)
   }
   mutating func enterKernel(blockAddress: UInt64, quiesceStarted: UInt64) {
     model.enterKernel(blockAddress: blockAddress, quiesceStarted: quiesceStarted)

@@ -344,10 +344,14 @@ struct ModelAuthority: SoftRebootAuthority {
   static func sign(_ manifest: [UInt8]) -> [UInt8] { bytes(of: digest(manifest + [0x4b])) }
 
   static func bootSet(
-    securityVersion: UInt64, systemRoot: Digest256, slot: BootSlot = .b, body: [UInt8]
+    securityVersion: UInt64, systemRoot: Digest256, slot: BootSlot = .b,
+    kernelOptions: UInt64 = 0, debugImage: Bool = false, body: [UInt8]
   ) -> [UInt8] {
     var result = (0..<8).map { UInt8(truncatingIfNeeded: securityVersion >> ($0 * 8)) }
-    result += bytes(of: systemRoot) + [slot.rawValue] + body
+    result += bytes(of: systemRoot) + [slot.rawValue]
+    result += (0..<8).map { UInt8(truncatingIfNeeded: kernelOptions >> ($0 * 8)) }
+    result.append(debugImage ? 1 : 0)
+    result += body
     return result
   }
 
@@ -361,13 +365,17 @@ struct ModelAuthority: SoftRebootAuthority {
 
   func authenticateBootSet(_ bootSet: BootSetObjects) -> BootSetClaims? {
     let all = Array(bootSet.archive)
-    guard all.count >= 41, Array(bootSet.signature) == ModelAuthority.signBootSet(all),
+    guard all.count >= 50, Array(bootSet.signature) == ModelAuthority.signBootSet(all),
       let slot = BootSlot(rawValue: all[40])
     else { return nil }
     var version: UInt64 = 0
     for i in 0..<8 { version |= UInt64(all[i]) << (UInt64(i) * 8) }
+    var options: UInt64 = 0
+    for i in 0..<8 { options |= UInt64(all[41 + i]) << (UInt64(i) * 8) }
     let root = all.withUnsafeBytes { Digest256($0, at: 8) }
-    return BootSetClaims(securityVersion: version, systemRoot: root, slot: slot)
+    return BootSetClaims(
+      securityVersion: version, systemRoot: root, slot: slot, kernelOptions: options,
+      debugImage: all[49] != 0)
   }
 
   func securityFloor() -> UInt64 { floor }
@@ -437,7 +445,8 @@ struct TrainFixture {
 
 func makeFixture(
   trains: [TarwinTrainVersion] = trainSequence(3), kernelChanged: Bool = true,
-  firmwareChanged: Bool = false, tarbootChanged: Bool = false, securityVersion: UInt64 = 7
+  firmwareChanged: Bool = false, tarbootChanged: Bool = false, securityVersion: UInt64 = 7,
+  bootKernelOptions: UInt64 = 4, bootDebugImage: Bool = false
 ) -> TrainFixture {
   let baseDisk = RamDisk(blocks: systemVolumeBlocks)
   let base = withVolume(baseDisk, populateBase)
@@ -446,6 +455,7 @@ func makeFixture(
   let delta = packDelta(base: baseDisk, target: targetDisk)!
   let bootSet = ModelAuthority.bootSet(
     securityVersion: securityVersion, systemRoot: target,
+    kernelOptions: bootKernelOptions, debugImage: bootDebugImage,
     body: (0..<999).map { UInt8(truncatingIfNeeded: $0 &* 31) })
   let bootSetSignature = ModelAuthority.signBootSet(bootSet)
   let runningKernel = digest("kernel of the running train")
