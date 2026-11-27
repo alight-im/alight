@@ -149,6 +149,30 @@ struct DatabaseMigratorTests {
     #expect(!FileManager.default.fileExists(atPath: fixture.checkpoints.appending(path: "RUN-IN-PROGRESS").path))
   }
 
+  @Test("an abandoned interrupted run keeps the writes made after it, and the next open migrates afresh")
+  func abandonedRunKeepsLaterWrites() async throws {
+    let fixture = Fixture()
+    defer { fixture.remove() }
+    let database = try Database(directory: fixture.directory)
+    try await Self.seed(database)
+    let checkpoint = fixture.checkpoints.appending(path: "000000000000001-before-1")
+    try FileManager.default.createDirectory(at: fixture.checkpoints, withIntermediateDirectories: true)
+    try await database.checkpoint(into: checkpoint)
+    try Data(checkpoint.lastPathComponent.utf8).write(to: fixture.checkpoints.appending(path: "RUN-IN-PROGRESS"))
+    // The run stopped before writing; the server went on writing.
+    try await Self.put("kept", "written later", in: database)
+    try await database.close()
+
+    let runs = RunCounter()
+    let migrator = try fixture.migrator([Self.migration(1, runs)])
+    #expect(try migrator.abandonInterruptedRun { _ in }?.lastPathComponent == checkpoint.lastPathComponent)
+    #expect(try migrator.abandonInterruptedRun { _ in } == nil)
+    let reopened = try await migrator.open { _ in }
+    #expect(try await Self.value("kept", in: reopened) == "written later")
+    try await reopened.close()
+    #expect(await runs.order == [1])
+  }
+
   @Test("a database migrated by a newer build is refused")
   func unknownAppliedRefused() async throws {
     let fixture = Fixture()

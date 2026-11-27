@@ -10,15 +10,45 @@ internal struct MemoryTable: Sendable {
   private(set) var bytes = 0
 
   /// Inserts every operation in one committed batch at its assigned sequence.
+  ///
+  /// A batch of more than one operation is sorted and merged into the table
+  /// in one pass, so a batch of `b` operations into `n` entries costs
+  /// `n + b log b` rather than the `b * n` of inserting one at a time: a
+  /// bulk rewrite of a large keyspace commits batches of tens of thousands.
   mutating func insert(_ batch: SequencedBatch) {
-    for operation in batch.operations {
+    let incoming = batch.operations.enumerated().map { position, operation in
       switch operation {
       case .put(let key, let value):
-        insert(Entry(key: key, sequence: batch.sequence, version: .put(value)))
+        (position, Entry(key: key, sequence: batch.sequence, version: .put(value)))
       case .delete(let key):
-        insert(Entry(key: key, sequence: batch.sequence, version: .delete))
+        (position, Entry(key: key, sequence: batch.sequence, version: .delete))
       }
     }
+    guard incoming.count > 1 else {
+      for (_, entry) in incoming { insert(entry) }
+      return
+    }
+    // One sequence for the whole batch: of two operations on one key, the
+    // later goes first, as inserting them in order would place it.
+    let sorted = incoming.sorted { left, right in
+      let order = KeyOrder.compare(left.1.key, right.1.key)
+      return order != 0 ? order < 0 : left.0 > right.0
+    }.map(\.1)
+    for entry in sorted { bytes += entry.key.count + entry.version.valueByteCount + Tuning.entryOverhead }
+    // The batch's sequence is above every entry's already here, so on equal
+    // keys the batch's entries come first.
+    var merged: [Entry] = []
+    merged.reserveCapacity(entries.count + sorted.count)
+    var existing = entries.startIndex
+    for entry in sorted {
+      while existing < entries.endIndex, KeyOrder.compare(entries[existing].key, entry.key) < 0 {
+        merged.append(entries[existing])
+        existing += 1
+      }
+      merged.append(entry)
+    }
+    merged.append(contentsOf: entries[existing...])
+    entries = merged
   }
 
   /// Inserts one version at its sorted position.

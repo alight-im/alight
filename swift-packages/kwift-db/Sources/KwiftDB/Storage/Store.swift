@@ -19,7 +19,7 @@ import Foundation
 /// process.
 public actor Store {
   let directory: URL
-  private let directoryLock: StoreDirectoryLock
+  let directoryLock: StoreDirectoryLock
   var manifest: Manifest
   private var log: LogWriter
   var memory: MemoryTable
@@ -43,6 +43,9 @@ public actor Store {
   var eventContinuation: AsyncStream<StorageEvent>.Continuation?
   /// The last table number a scrub read, so the scrub walks every table.
   var scrubCursor: DatabaseUInt?
+  /// Whether a bulk rewrite (``rewrite(_:with:reportingEvery:progress:)``) is building
+  /// the store's new tables: writes, upkeep and checkpoints wait for it.
+  var rewriting = false
 
   /// Opens an existing database directory or creates a new one.
   ///
@@ -283,6 +286,7 @@ public actor Store {
   ///   written; the log record is durable once its synchronization succeeds.
   public func write(_ batch: WriteBatch) throws {
     try ensureOpen()
+    try ensureNotRewriting()
     guard !batch.isEmpty else { return }
     let sequenced = SequencedBatch(
       sequence: manifest.lastSequence.incremented(),
@@ -299,7 +303,7 @@ public actor Store {
 
   /// Moves the memory table to the frozen list and starts a new log for the
   /// writes after it.
-  private func freeze() throws {
+  func freeze() throws {
     let number = manifest.takeFileNumber()
     let newLog = try LogWriter.create(at: Self.logURL(directory, number: number))
     try log.close()
@@ -325,6 +329,8 @@ public actor Store {
   /// - Throws: The first close failure reported by Foundation.
   public func close() throws {
     guard !closed else { return }
+    // The rewrite is reading the tables; it ends, or fails, before closing.
+    try ensureNotRewriting()
     closed = true
     var firstError: any Error?
     for table in tables {
@@ -336,6 +342,12 @@ public actor Store {
     do { try directoryLock.close() }
     catch { if firstError == nil { firstError = error } }
     if let firstError { throw firstError }
+  }
+
+  /// Refuses work that would change or copy the tables a bulk rewrite is
+  /// replacing.
+  func ensureNotRewriting() throws {
+    guard !rewriting else { throw KwiftDBError.io("the store is being rewritten in bulk; try again when the rewrite ends") }
   }
 
   func ensureOpen() throws {
