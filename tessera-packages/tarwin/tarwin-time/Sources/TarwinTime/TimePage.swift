@@ -76,7 +76,7 @@ public struct TimePageReader {
       let before = get(.sequence)
       if before == 0 || before & 1 != 0 { continue }
       let header = get(.header)
-      if header & ~13 != version || header & 12 == 12 {
+      if header & ~15 != version || header & 12 == 12 || header & 2 != 0 {
         if before == get(.sequence) { return nil }
         continue
       }
@@ -93,6 +93,7 @@ public struct TimePageReader {
       clock.utcBoot = anchor
       clock.utcBase = header & 1 == 1 ? utc : nil
       clock.correction = Int64(bitPattern: correction)
+      clock.suspended = header & 2 != 0
       if header & 12 != 0 {
         guard header & 1 == 1, smearStart <= .max - LeapSmear.duration else { return nil }
         clock.smear = LeapSmear(start: smearStart, leap: header & 4 != 0 ? .insertion : .deletion)
