@@ -801,23 +801,74 @@ public struct MemoryObjectSpace: ~Copyable {
     return nil
   }
 
-  /// First compressed page eligible for swap-out: privately held compressed
-  /// blocks only, matching `swapOutCompressedPage`. §13.7 swaps the coldest
-  /// compressed segments; within this fixed model the scan order is the
-  /// segment publication order of the caller's pool.
-  public borrowing func swapCandidate(pool: borrowing CompressedSegment) -> (
-    handle: MemoryObjectHandle, page: Int
-  )? {
+  /// Coldest compressed page eligible for swap-out: privately held compressed
+  /// blocks whose access age is at most `coldThreshold`, matching
+  /// `swapOutCompressedPage`. §13.7 swaps the compressed pool's coldest
+  /// segments, so warm blocks are never swap candidates.
+  public borrowing func swapCandidate(
+    pool: borrowing CompressedSegment, coldThreshold: UInt8
+  ) -> (handle: MemoryObjectHandle, page: Int)? {
+    var best: (object: Int, page: Int, age: UInt8)? = nil
     for object in objects.indices {
       if objects[object].kind != .anonymous && objects[object].kind != .clone { continue }
       for page in 0..<objects[object].pages {
         let entry = entries[entryIndex(object, page: page)]
-        if let compressed = entry.compressed, pool.references(compressed) == 1 {
-          return (MemoryObjectHandle(slot: object, generation: objects[object].generation), page)
-        }
+        guard let compressed = entry.compressed, pool.references(compressed) == 1,
+          let age = pool.accessAge(compressed), age <= coldThreshold
+        else { continue }
+        if best == nil || age < best!.age { best = (object, page, age) }
       }
     }
-    return nil
+    guard let found = best else { return nil }
+    return (MemoryObjectHandle(slot: found.object, generation: objects[found.object].generation),
+      found.page)
+  }
+
+  /// Recompress one compressed page's block with the background zstd codec.
+  /// The object's reference converts in place: the pool atomically drops the
+  /// old lz4 reference only after publishing the replacement, so a failure
+  /// keeps the original compressed representation intact. Clone-shared blocks
+  /// convert only this object's reference; other sharers keep valid
+  /// references to the old block.
+  public borrowing func recompressCompressedPage(
+    _ handle: MemoryObjectHandle, page: Int,
+    pool: inout CompressedSegment, scratch: UnsafeMutableBufferPointer<UInt8>
+  ) -> Bool {
+    guard let object = objectIndex(handle), page >= 0, page < objects[object].pages else {
+      return false
+    }
+    let entry = entryIndex(object, page: page)
+    guard let compressed = entries[entry].compressed,
+      scratch.count == Int(frameBytes(UInt64(pageSize), tagged: entries[entry].compressedTagged))
+    else { return false }
+    var frame = ScratchFrameBuffer(bytes: scratch)
+    guard let replacement = pool.recompressZstd(compressed, scratch: &frame) else { return false }
+    entries[entry].compressed = replacement
+    return true
+  }
+
+  /// Coldest zstd recompression candidate across the space: a compressed page
+  /// whose block is a cold reclaim-path block in the caller's pool. Returns
+  /// the object handle and page index so the background compactor can call
+  /// `recompressCompressedPage`.
+  public borrowing func zstdRecompressionCandidate(
+    pool: borrowing CompressedSegment, coldThreshold: UInt8
+  ) -> (handle: MemoryObjectHandle, page: Int)? {
+    var best: (object: Int, page: Int, age: UInt8)? = nil
+    for object in objects.indices {
+      if objects[object].kind != .anonymous && objects[object].kind != .clone { continue }
+      for page in 0..<objects[object].pages {
+        let entry = entries[entryIndex(object, page: page)]
+        guard let compressed = entry.compressed,
+          pool.isZstdRecompressCandidate(compressed, coldThreshold: coldThreshold),
+          let age = pool.accessAge(compressed)
+        else { continue }
+        if best == nil || age < best!.age { best = (object, page, age) }
+      }
+    }
+    guard let found = best else { return nil }
+    return (MemoryObjectHandle(slot: found.object, generation: objects[found.object].generation),
+      found.page)
   }
 
   /// Coldest compression candidate across the space: an exclusively owned,

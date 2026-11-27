@@ -1,0 +1,167 @@
+import TarwinABI
+import TarwinIPC
+import TarwinObject
+import TarwinSyscall
+
+/// Terminal result of parking a waiter previously enrolled under the port lock.
+public enum PortWaitEnd {
+  case woken, timeout, cancelled
+}
+
+/// The implementation owns the waiter slots and their timers. Enrollment is
+/// always under the observed port's lock, so a completion cannot post between
+/// the empty-queue check and enrollment. A successful ticket is consumed by
+/// park exactly once; the header reference stays alive until that consumption.
+public protocol PortWaitScheduler {
+  associatedtype Ticket
+  mutating func enrollWaiter(
+    on port: UnsafePointer<ObjectHeader>, deadline: UInt64, now: UInt64
+  ) -> Ticket?
+  mutating func parkWaiter(_ ticket: Ticket) -> PortWaitEnd
+}
+
+/// Pin the writable completion array before taking port or table locks. The
+/// body receives a nonfaulting kernel alias of exactly the requested bytes.
+public protocol PortWaitUserOutput {
+  var userRange: Range<UInt64> { get }
+  mutating func withWritableCompletions(
+    _ bytes: Range<UInt64>,
+    _ body: (UnsafeMutableRawBufferPointer) -> CallResult
+  ) -> CallResult?
+}
+
+public enum PortWaitBegin<Ticket> {
+  case completed(CallResult)
+  case blocked(Ticket)
+}
+
+private func portWaitFailure(_ code: UInt32) -> CallResult {
+  CallResult(status: syscallStatus(code, 1))
+}
+
+private func portSpan(_ address: UInt64, _ count: UInt64, within range: Range<UInt64>)
+  -> Range<UInt64>?
+{
+  guard count != 0, address & 7 == 0, range.contains(address),
+    count <= range.upperBound - address
+  else { return nil }
+  return address..<(address + count)
+}
+
+private func writeLittleEndian<T: FixedWidthInteger>(
+  _ value: T, at base: UnsafeMutableRawPointer, offset: Int
+) {
+  var little = value.littleEndian
+  withUnsafeBytes(of: &little) { bytes in
+    (base + offset).copyMemory(from: bytes.baseAddress!, byteCount: bytes.count)
+  }
+}
+
+/// Serialize LibTessera §5.2 explicitly; Swift object layout is not ABI.
+func writeCompletion(_ packet: PortPacket, at base: UnsafeMutableRawPointer) {
+  writeLittleEndian(packet.key, at: base, offset: 0)
+  writeLittleEndian(packet.error, at: base, offset: 8)
+  writeLittleEndian(packet.subsystem, at: base, offset: 12)
+  writeLittleEndian(packet.errorFlags, at: base, offset: 14)
+  writeLittleEndian(packet.detail, at: base, offset: 16)
+  writeLittleEndian(packet.kind, at: base, offset: 24)
+  writeLittleEndian(packet.flags, at: base, offset: 28)
+  writeLittleEndian(packet.result0, at: base, offset: 32)
+  writeLittleEndian(packet.result1, at: base, offset: 40)
+  writeLittleEndian(packet.aux, at: base, offset: 48)
+  writeLittleEndian(packet.timestamp, at: base, offset: 56)
+}
+
+public enum SplitPortWaitCalls {
+  /// Validate, pin, authorize and dequeue. A blocked result is already
+  /// enrolled; the caller must park it without dropping the waiter.
+  public static func begin<Space: PortNamespace, Memory: PortWaitUserOutput,
+    Scheduler: PortWaitScheduler
+  >(
+    space: inout Space, memory: inout Memory, scheduler: inout Scheduler,
+    words: UnsafeBufferPointer<UInt64>
+  ) -> PortWaitBegin<Scheduler.Ticket> {
+    func finish(_ code: UInt32) -> PortWaitBegin<Scheduler.Ticket> {
+      .completed(portWaitFailure(code))
+    }
+    guard words.count == 4 else { return finish(1) }
+    let name = words[0]
+    let address = words[1]
+    guard let max = UInt32(exactly: words[2]), max != 0 else { return finish(1) }
+    let deadline = words[3]
+    let byteCount = UInt64(max) * 64
+    guard let output = portSpan(address, byteCount, within: memory.userRange) else {
+      return finish(1)
+    }
+    var ticket: Scheduler.Ticket?
+    let result = memory.withWritableCompletions(output) { buffer in
+      guard buffer.count == Int(byteCount), let base = buffer.baseAddress else {
+        return portWaitFailure(1)
+      }
+      return space.withPort(named: name) { entry, table, work, now in
+        let auth = entry.authorize(name, need: 1 << 7, table: table)
+        guard auth == 0 else { return portWaitFailure(auth) }
+        // Ring ownership is exclusive: consuming a published ring record here
+        // would corrupt the shared-memory consumer's ordering. Ring users use
+        // the ring; synchronous wait remains available on ringless ports.
+        guard !entry.hasCompletionRing else { return portWaitFailure(22) }
+        var count = 0
+        let id = entry.header.pointee.koid
+        entry.withQueue(notify: { work.portEvent($0) }) { queue in
+          while count < Int(max),
+            let packet = queue.take(rearm: { work.portEvent(.rearm(id, $0)) })
+          {
+            writeCompletion(packet, at: base + count * 64)
+            count += 1
+          }
+        }
+        if count != 0 { return CallResult(first: UInt64(count)) }
+        if deadline == 0 || (deadline != .max && now >= deadline) {
+          return portWaitFailure(25)
+        }
+        guard let enrolled = scheduler.enrollWaiter(
+          on: entry.header, deadline: deadline, now: now)
+        else { return portWaitFailure(30) }
+        ticket = enrolled
+        return CallResult()
+      }
+    } ?? portWaitFailure(1)
+    if let ticket { return .blocked(ticket) }
+    return .completed(result)
+  }
+}
+
+/// Blocking Port.wait provider. The split form is available for trap
+/// architectures whose thread switch must happen outside the syscall frame.
+public struct PortWaitCalls<Space: PortNamespace, Memory: PortWaitUserOutput,
+  Scheduler: PortWaitScheduler
+>: CallProvider {
+  public var space: Space, memory: Memory, scheduler: Scheduler
+  public init(space: Space, memory: Memory, scheduler: Scheduler) {
+    self.space = space
+    self.memory = memory
+    self.scheduler = scheduler
+  }
+  public func argumentCount(for number: UInt64) -> UInt32? {
+    number == TarwinCall.portWait ? 4 : nil
+  }
+  public func copyUserWords(from: UInt64, into: UnsafeMutableBufferPointer<UInt64>) -> Bool {
+    false
+  }
+  public mutating func invoke(number: UInt64, words: UnsafeBufferPointer<UInt64>) -> CallResult {
+    guard number == TarwinCall.portWait else { return portWaitFailure(10) }
+    while true {
+      switch SplitPortWaitCalls.begin(
+        space: &space, memory: &memory, scheduler: &scheduler, words: words)
+      {
+      case .completed(let result): return result
+      case .blocked(let ticket):
+        switch scheduler.parkWaiter(ticket) {
+        case .woken: continue
+        case .timeout: return portWaitFailure(25)
+        case .cancelled: return portWaitFailure(26)
+        }
+      }
+    }
+  }
+}
