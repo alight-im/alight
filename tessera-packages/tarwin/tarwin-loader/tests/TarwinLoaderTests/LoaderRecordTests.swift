@@ -388,6 +388,83 @@ final class LoaderRecordTests: XCTestCase {
     XCTAssertFalse(check(), "PT_TLS file bytes exceed memory bytes")
   }
 
+  func testFeatureRecordsCoverExactlyTirfeatInByteOrder() {
+    var records = Records()
+    for i in 0..<8 where i != 6 {
+      records.tables[i] = []
+      records.counts[i] = 0
+    }
+    records.tables[7] = le(0x8010, 8) + recordText([65]) + le(0x8011, 8) + recordText([66])
+    records.counts[7] = 2
+
+    var file = [UInt8](repeating: 0, count: 0x4300)
+    func set(_ at: Int, _ v: UInt64, _ n: Int) { file[at..<(at + n)] = le(v, n)[...] }
+    set(40, 0x4000, 8)
+    set(58, 64, 2)
+    set(60, 4, 2)
+    set(62, 1, 2)
+    let names = Array("\0.tirimport\0.tirfeat\0".utf8)
+    file[0x4100..<(0x4100 + names.count)] = names[...]
+    set(0x4000 + 64 + 4, 3, 4)
+    set(0x4000 + 64 + 24, 0x4100, 8)
+    set(0x4000 + 64 + 32, UInt64(names.count), 8)
+    set(0x4000 + 128, 1, 4)
+    set(0x4000 + 128 + 4, 1, 4)
+    set(0x4000 + 128 + 8, 3, 8)
+    set(0x4000 + 128 + 16, 0x8000, 8)
+    set(0x4000 + 128 + 24, 0x2000, 8)
+    set(0x4000 + 128 + 32, 16, 8)
+    set(0x4000 + 192, 12, 4)
+    set(0x4000 + 192 + 4, 1, 4)
+    set(0x4000 + 192 + 8, 3, 8)
+    set(0x4000 + 192 + 16, 0x8010, 8)
+    set(0x4000 + 192 + 24, 0x2010, 8)
+    set(0x4000 + 192 + 32, 2, 8)
+    for (i, k, fl, o, v, n, alignment): (Int, UInt64, UInt64, UInt64, UInt64, UInt64, UInt64) in [
+      (0, 1, 6, 0x2000, 0x8000, 0x100, 0x1000),
+      (1, 0x6474_e552, 4, 0x2000, 0x8000, 0x100, 1),
+    ] {
+      let h = 64 + i * 56
+      set(h, k, 4)
+      set(h + 4, fl, 4)
+      set(h + 8, o, 8)
+      set(h + 16, v, 8)
+      set(h + 32, n, 8)
+      set(h + 40, n, 8)
+      set(h + 48, alignment, 8)
+    }
+
+    func check() -> Bool {
+      let bytes = file + records.serialized()
+      return bytes.withUnsafeBytes { b in
+        let r = ELFReader(bytes: b)
+        let s = file.count..<b.count
+        guard let dir = inspectLoaderRecords(.init(rebasing: b[s]), addressLimit: 0x10000) else {
+          return false
+        }
+        let i = InspectedImage(
+          entry: 0, notes: ImageNotes(), programHeaders: 64..<176, loaderRecords: s)
+        return r.validImportSlots(i, directory: dir, section: s, machine: ElfMachine.aarch64,
+          scratch: .init(start: nil, count: 0))
+      }
+    }
+    XCTAssertTrue(check())
+
+    records.tables[7] = le(0x8011, 8) + recordText([66]) + le(0x8010, 8) + recordText([65])
+    XCTAssertFalse(check(), "records are not in .tirfeat byte order")
+    records.tables[7] = le(0x8010, 8) + recordText([65])
+    records.counts[7] = 1
+    XCTAssertFalse(check(), "one .tirfeat byte has no record")
+    records.tables[7] = le(0x8010, 8) + recordText([65]) + le(0x8011, 8) + recordText([66])
+    records.counts[7] = 2
+
+    file[0x410c] = 88
+    XCTAssertFalse(check(), "feature records without .tirfeat")
+    file[0x410c] = 46
+    set(0x4000 + 192 + 32, 3, 8)
+    XCTAssertFalse(check(), "section bytes outnumber feature records")
+  }
+
   func testTruncatedOrExtendedRecords() {
     for i in 0..<8 {
       let original = Records()

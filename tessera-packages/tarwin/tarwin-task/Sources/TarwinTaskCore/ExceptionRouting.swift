@@ -52,7 +52,7 @@ public struct ExceptionMessage {
     registers: UnsafeBufferPointer<UInt64>,
     backtrace: UnsafeBufferPointer<UInt64>
   ) {
-    guard !registers.isEmpty else { return nil }
+    guard !registers.isEmpty, !backtrace.isEmpty else { return nil }
     if case .tirTrap(let code) = kind, code == 0 { return nil }
     self.kind = kind
     runtimeCode = kind.runtimeCode
