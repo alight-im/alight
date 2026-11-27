@@ -20,6 +20,10 @@ public enum FunctionFailure: Error, Sendable, Equatable, LocalizedError {
   case database(String)
   /// The table schema or row operation failed.
   case table(String)
+  /// The function needs a table this database's catalog does not have. On
+  /// the server that is a real failure; on a replica it means the table has
+  /// not synced yet, so the query waits on the server's answer.
+  case missingTable(String)
   /// The function refused this caller or argument set.
   case refused(String)
   /// No function with the requested name was registered.
@@ -30,6 +34,7 @@ public enum FunctionFailure: Error, Sendable, Equatable, LocalizedError {
     switch self {
     case .database(let reason): "Database: \(reason)"
     case .table(let reason): "Table: \(reason)"
+    case .missingTable(let name): "Table: there is no \(name) table"
     case .refused(let reason): reason
     case .noSuchFunction(let name): "NoSuchFunction: \(name)"
     }

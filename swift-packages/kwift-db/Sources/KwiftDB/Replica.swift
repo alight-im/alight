@@ -732,6 +732,7 @@ public actor Replica {
         var ranges: [Number: [KeyRange]] = [:]
         var reran: [String] = []
         var failures: [Number: String] = [:]
+        var unsynced: [Number: String] = [:]
         for (query, subscription) in subscriptionSnapshot {
           if let dirty, let known = knownRanges[query], let previous = old[query], !KeyRanges.overlap(known, dirty) {
             values[query] = previous
@@ -742,11 +743,16 @@ public actor Replica {
           reran.append(subscription.name)
           let start = await run.readCount()
           do { values[query] = try await function.run(run, caller, subscription.arguments) }
-          catch { failures[query] = "\(subscription.name): \(error)" }
+          catch FunctionFailure.missingTable(let table) {
+            // The replica has not learned this table yet; the server's
+            // answer brings it.
+            unsynced[query] = "\(subscription.name): \(table) not synced yet"
+          } catch { failures[query] = "\(subscription.name): \(error)" }
           ranges[query] = KeyRanges.normalized(await run.ranges(since: start))
         }
         return RefreshedView(
-          values: values, ranges: ranges, pendingWrites: pendingWrites, reran: reran, failures: failures)
+          values: values, ranges: ranges, pendingWrites: pendingWrites, reran: reran, failures: failures,
+          unsynced: unsynced)
       }
       guard case .success(let view) = result.outcome else { return }
       breakdown.append("queries=\(subscriptionSnapshot.count) reran=\(view.reran.joined(separator: ","))")
@@ -759,7 +765,10 @@ public actor Replica {
       for (query, failure) in view.failures where queryFailures[query] != failure {
         Self.logger.warning("local query failed", metadata: ["failure": "\(failure)"])
       }
-      queryFailures = view.failures
+      for (query, waiting) in view.unsynced where queryFailures[query] != waiting {
+        Self.logger.debug("local query waits on the server", metadata: ["reason": "\(waiting)"])
+      }
+      queryFailures = view.failures.merging(view.unsynced) { failure, _ in failure }
       for (query, value) in view.values where old[query] != value {
         events.append(.changed(query: query, value: value))
       }
