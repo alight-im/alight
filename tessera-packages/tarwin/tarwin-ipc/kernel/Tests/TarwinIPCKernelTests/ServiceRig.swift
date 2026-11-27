@@ -101,7 +101,7 @@ final class ServiceRig: @unchecked Sendable {
         locals: slab(KernelServiceLocal<BootstrapCPU>.self, count),
         workHeads: slab(Int.self, count),
         bindingSlots: slab(ServiceBindingSlot.self, bindings),
-        bindingObjects: slab(ObjectHeader.self, bindings),
+        bindingObjects: slab(ServiceBindingObjectStorage.self, bindings),
         work: slab(KernelServiceWork.self, bindings),
         parkSlots: slab(ServiceParkSlot.self, bindings),
         servingSlots: slab(ServiceParkSlot.self, bindings),
