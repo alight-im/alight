@@ -6,12 +6,12 @@ import TarwinSecurity
 // kernel's loader and its signature, train, target and revocation admission
 // run on the machine over a signed native image the guest carries as data.
 //
-// The image is the signed initial process of the loader's interoperability
-// boot set, an aarch64 image, and the trust store is one pinned root
-// certificate. On x64 and rv64 the same loader code judges that aarch64
-// image; only the relocation case uses the running machine's own form. No
-// process is created and no page table is written: a page-in here is the
-// loader's check of a frame the case owns.
+// The image is a signed executable of the machine the guest runs on: the
+// signed initial process of the loader's interoperability boot set on
+// aarch64, and the loader probe fixture of the machine on x64 or rv64. The
+// trust store is one pinned root certificate. No process is created and no
+// page table is written: a page-in here is the loader's check of a frame the
+// case owns.
 
 @_silgen_name("guest_loader_image") nonisolated(unsafe) private var fixtureImage: UInt8
 @_silgen_name("guest_loader_image_end") nonisolated(unsafe) private var fixtureImageEnd: UInt8
@@ -37,11 +37,33 @@ import TarwinSecurity
   }
 #endif
 
-/// The instant and train the fixture was signed for, and the CPU features its
-/// target names. These describe the fixture, not the loader.
+/// The instant and train the fixture was signed for, its machine, the CPU
+/// features its target names, one of those features to withhold, the fixed
+/// vector scale a process of its target has, and the two machines it is not.
+/// These describe the fixture, not the loader.
 private let fixtureInstant: Int64 = 1_795_243_200
+#if arch(arm64)
+private let fixtureMachine = ElfMachine.aarch64
 private let fixtureFeatures: StaticString =
   "bti crc dotprod fcma flagm flagm2 fp16 frintts jscvt lse lse2 pauth rcpc rcpc2 rdm sb ssbs"
+private let fixtureLackedFeature: StaticString = "pauth"
+private let fixtureVScale: UInt8? = 1
+private let fixtureOtherMachines = (ElfMachine.x64, ElfMachine.rv64)
+#elseif arch(x86_64)
+private let fixtureMachine = ElfMachine.x64
+private let fixtureFeatures: StaticString =
+  "aes avx avx2 bmi1 bmi2 cx16 erms f16c fma ibt lahf_sahf lzcnt movbe pclmul popcnt rdrand rdseed shstk sse3 sse4_1 sse4_2 ssse3 vaes vpclmulqdq xsave"
+private let fixtureLackedFeature: StaticString = "shstk"
+private let fixtureVScale: UInt8? = 2
+private let fixtureOtherMachines = (ElfMachine.aarch64, ElfMachine.rv64)
+#else
+private let fixtureMachine = ElfMachine.rv64
+private let fixtureFeatures: StaticString =
+  "supm v zawrs zba zbb zbs zcb zcmop zfa zfhmin zicbom zicbop zicboz zicfilp zicfiss zicond zihintntl zihintpause zimop zvbb zvfhmin zvkt"
+private let fixtureLackedFeature: StaticString = "zicfilp"
+private let fixtureVScale: UInt8? = nil
+private let fixtureOtherMachines = (ElfMachine.aarch64, ElfMachine.x64)
+#endif
 
 private func span(_ start: UnsafePointer<UInt8>, _ end: UnsafePointer<UInt8>)
   -> UnsafeRawBufferPointer
@@ -185,11 +207,11 @@ private struct Judge {
     let pinned = span(&fixtureRoot, &fixtureRootEnd)
     guard
       let inspected = inspectELF(
-        image, target: ElfMachine.aarch64, addressLimit: UInt64.max, finalized: false,
+        image, target: fixtureMachine, addressLimit: UInt64.max, finalized: false,
         requiresEntry: true),
       let sizes = nativeImageAuthenticationBufferSizes(image, image: inspected),
       let scratchCount = signingInspectionScratchCount(
-        image, machine: ElfMachine.aarch64, addressLimit: UInt64.max, finalized: false,
+        image, machine: fixtureMachine, addressLimit: UInt64.max, finalized: false,
         requiresEntry: true),
       let entitlements = inspected.notes.entitlements,
       let identifier = inspected.notes.buildID,
@@ -246,7 +268,7 @@ private struct Judge {
   /// A chain is anchored only when its root certificate is byte for byte
   /// the pinned one.
   func admit(
-    _ image: UnsafeRawBufferPointer, machine: UInt16 = ElfMachine.aarch64,
+    _ image: UnsafeRawBufferPointer, machine: UInt16 = fixtureMachine,
     features: UnsafeRawBufferPointer? = nil, revocations: UnsafeRawBufferPointer? = nil,
     root: UnsafeRawBufferPointer? = nil,
     year: UInt8 = 26, month: UInt8 = 11, week: UInt8 = 1, at: Int64 = fixtureInstant,
@@ -259,7 +281,7 @@ private struct Judge {
     let admission = nativeImageExecutionAdmission(
       image, machine: machine, addressLimit: UInt64.max, finalized: false, requiresEntry: true,
       architectureBaselineSupported: true, trustedFeatures: features ?? self.features,
-      processVScale: 1, authorizedEntitlements: policy, currentTrain: train,
+      processVScale: fixtureVScale, authorizedEntitlements: policy, currentTrain: train,
       revocations: list, at: at,
       signerContext: LoaderSignerContext(
         installationKind: .certified, deviceKeyIsThisDevice: true, developerMode: false),
@@ -447,7 +469,7 @@ private func executableAnswer(
   _ trust: borrowing KernelImageTrust, _ file: UnsafeRawBufferPointer,
   _ memory: inout JudgementBlocks
 ) -> TrustAnswer {
-  switch trust.judgeExecutable(file, processVScale: 1, finalization: nil, memory: &memory) {
+  switch trust.judgeExecutable(file, processVScale: fixtureVScale, finalization: nil, memory: &memory) {
   case .none: return .unknown
   case .some(.admitted): return .admitted
   case .some(.refused): return .refused
@@ -482,7 +504,7 @@ private func catalogLoad(
       guard
         let built = work.built
           ?? buildCatalogImage(
-            image, file: work.file, machine: ElfMachine.aarch64,
+            image, file: work.file, machine: fixtureMachine,
             storage: ImageCatalogStorage(pageNodes: nodes, exports: nil), token: 1)
       else {
         _ = catalog.abandon(hold)
@@ -527,7 +549,7 @@ private func trustState(_ context: inout Observations, _ judge: inout Judge) -> 
   }
   guard
     var trust = KernelImageTrust(
-      machine: ElfMachine.aarch64, addressLimit: UInt64.max, trustedFeatures: judge.features,
+      machine: fixtureMachine, addressLimit: UInt64.max, trustedFeatures: judge.features,
       architectureBaselineSupported: true, authorizedEntitlements: judge.policy,
       installationKind: .standard, train: train, revocations: judge.noRevocations,
       developerMode: false, now: fixtureInstant, store: store)
@@ -537,7 +559,7 @@ private func trustState(_ context: inout Observations, _ judge: inout Judge) -> 
   }
   guard
     var certified = KernelImageTrust(
-      machine: ElfMachine.aarch64, addressLimit: UInt64.max, trustedFeatures: judge.features,
+      machine: fixtureMachine, addressLimit: UInt64.max, trustedFeatures: judge.features,
       architectureBaselineSupported: true, authorizedEntitlements: judge.policy,
       installationKind: .certified, train: train, revocations: judge.noRevocations,
       developerMode: false, now: fixtureInstant, store: otherStore)
@@ -696,7 +718,7 @@ private func trainAndTarget(_ context: inout Observations, _ judge: inout Judge)
     judge.admit(judge.pristine, year: 26, month: 10, week: 1) == .builtForAnotherTrain,
     "an image built for a later train than the running one is refused")
   let reduced = judge.storage.bytes(512)
-  let reducedBytes = featureSet(fixtureFeatures, without: "pauth", into: reduced)
+  let reducedBytes = featureSet(fixtureFeatures, without: fixtureLackedFeature, into: reduced)
   context.expect(
     judge.admit(
       judge.pristine, features: UnsafeRawBufferPointer(rebasing: reduced[0..<reducedBytes]))
@@ -707,11 +729,11 @@ private func trainAndTarget(_ context: inout Observations, _ judge: inout Judge)
     judge.admit(judge.pristine, features: UnsafeRawBufferPointer(none)) == .unsupportedCPUFeature,
     "a CPU with none of the target's features is refused")
   context.expect(
-    judge.admit(judge.pristine, machine: ElfMachine.x64) == .invalid,
-    "the image is refused as an x64 image")
+    judge.admit(judge.pristine, machine: fixtureOtherMachines.0) == .invalid,
+    "the image is refused as an image of the first other architecture")
   context.expect(
-    judge.admit(judge.pristine, machine: ElfMachine.rv64) == .invalid,
-    "the image is refused as an rv64 image")
+    judge.admit(judge.pristine, machine: fixtureOtherMachines.1) == .invalid,
+    "the image is refused as an image of the second other architecture")
   // A signature failure outranks every later cause.
   context.expect(
     judge.admit(judge.flipped(judge.codeOffset), year: 40, month: 1, week: 1) == .signatureInvalid,

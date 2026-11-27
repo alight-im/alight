@@ -132,6 +132,20 @@ if [ ! -s "$loader_fixture/loader-image.elf" ] || [ ! -s "$loader_fixture/loader
         "$loader_fixture/loader-image.elf" "$loader_fixture/loader-root.der"
 fi
 
+# x64 and rv64 carry an image of their own machine. The loader package's
+# probe-fixture host tool lays each out and signs it with the probe-only
+# identity, and writes nothing the kernel loader does not itself admit.
+probe_fixture_scratch="$work/probe-fixture-build"
+probe_fixture_tool="$probe_fixture_scratch/release/probe-fixture"
+if [ ! -x "$probe_fixture_tool" ] \
+    || newer "$probe_fixture_tool" "$root/tarwin-loader/Sources" "$root/tarwin-loader/Package.swift" \
+        "$root/tarwin-security/Sources" "$here/build.sh"; then
+    rm -rf "$probe_fixture_scratch"
+    "$nicecmd" -n 10 swift build --package-path "$root/tarwin-loader" \
+        --scratch-path "$probe_fixture_scratch" -c release -j 2 \
+        --product probe-fixture >&2
+fi
+
 # The Probes cases enter compiled probes: the probe compiler, built for this
 # host, verifies and links probes/*.swift for each architecture below.
 probe_compiler="$root/tarwin-probe/compiler"
@@ -289,8 +303,17 @@ drivers/virtio/Sources/VirtioBlockService" ;;
         -o "$dir/GuestMain.o"
     # shellcheck disable=SC2086
     "$nicecmd" -n 10 "$clang" -target "$target" $asmflags -c "$here/boot/$arch.S" -o "$dir/boot.o"
+    arch_loader_fixture="$dir/loader-fixture"
+    mkdir -p "$arch_loader_fixture"
+    if [ "$arch" = aarch64 ]; then
+        cp "$loader_fixture/loader-image.elf" "$loader_fixture/loader-root.der" \
+            "$arch_loader_fixture/"
+    else
+        "$probe_fixture_tool" "$arch" "$arch_loader_fixture/loader-image.elf" \
+            "$arch_loader_fixture/loader-root.der" >&2
+    fi
     # shellcheck disable=SC2086
-    "$nicecmd" -n 10 "$clang" -target "$target" $asmflags -I "$loader_fixture" \
+    "$nicecmd" -n 10 "$clang" -target "$target" $asmflags -I "$arch_loader_fixture" \
         -c "$here/boot/loader-fixture.S" -o "$dir/loader-fixture.o"
     probe_image tally scheduler "$here/probes/tally.swift" \
         --map array:64:8 --map percpu:8:8 --map hash:64:24 --map ring:64:24
