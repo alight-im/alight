@@ -34,8 +34,8 @@ output=$(CDPATH= cd -- "$output" && pwd)
 # Compose from one state of the tree, as the boot run does.
 snapshot_scenario_exec check-composition-boundaries.sh "$output" "$output" "${architectures[@]}"
 
-kernel=$output/kernel
-tools=$output/tools
+tools=${TARWIN_E2E_TOOLS:-$output/tools}
+kernel=$tools/kernel
 mkdir -p "$kernel" "$tools"
 
 echo "building the evaluator"
@@ -61,11 +61,13 @@ for arch in "${architectures[@]}"; do
         variant=${pair#*:}
         echo "$arch $configuration: composing the kernel artifact"
         if [[ -n $variant ]]; then
-            built=$(bash "$here/compose-kernel.sh" "$arch" "$kernel" "$tools" "$variant")
+            built=$(bash "$here/compose-kernel.sh" "$arch" "$kernel" "$tools" "$variant" \
+                2>"$output/$arch-$configuration-compose.log")
         else
-            built=$(bash "$here/compose-kernel.sh" "$arch" "$kernel" "$tools")
+            built=$(bash "$here/compose-kernel.sh" "$arch" "$kernel" "$tools" \
+                2>"$output/$arch-$configuration-compose.log")
         fi \
-            || { echo "check-composition-boundaries.sh: no verdict for $arch $configuration" >&2; exit 2; }
+            || { cat "$output/$arch-$configuration-compose.log" >&2; echo "check-composition-boundaries.sh: no verdict for $arch $configuration" >&2; exit 2; }
         echo "$arch $configuration: $built"
         checks+=("$arch:$configuration:$built")
     done

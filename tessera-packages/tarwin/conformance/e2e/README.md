@@ -38,7 +38,9 @@ whose artifact fact that composition decides. It does not infer a new boot
 boundary: when a kernel that was unbuildable now composes, the check fails
 until the QEMU boot is run and the new boundary recorded. Chains through
 tarboot are outside this check because their boundaries also depend on the
-boot set and tarboot image.
+boot set and tarboot image. Its composition objects and evaluator live in
+`TARWIN_E2E_TOOLS` when a containing validation run sets one, so the run does
+not compile the same kernel twice.
 
 `validate-section6.sh` is the one-command matrix for the whole boot section.
 It snapshots the tree once, then runs the boundary boots above, the handoff
