@@ -13,6 +13,7 @@ let package = Package(
     .library(name: "TarwinUpdateProcesses", targets: ["TarwinUpdateProcesses"]),
     .library(name: "TarwinUpdateLive", targets: ["TarwinUpdateLive"]),
     .library(name: "TarwinUpdateNet", targets: ["TarwinUpdateNet"]),
+    .library(name: "TarwinUpdateFiles", targets: ["TarwinUpdateFiles"]),
   ],
   dependencies: [
     .package(path: "../kcore"), .package(path: "../tarwin-boot"), .package(path: "../trfs"),
@@ -98,6 +99,14 @@ let package = Package(
         "TarwinUpdate", .product(name: "LibTesseraNative", package: "libtessera"),
         .product(name: "LibTesseraTarwin", package: "LibTesseraTarwin"),
       ]),
+    // §29.1: the update service's download backing over a LibTessera file.
+    // User-space, like the network transport.
+    .target(
+      name: "TarwinUpdateFiles",
+      dependencies: [
+        "TarwinUpdate", .product(name: "LibTesseraNative", package: "libtessera"),
+        .product(name: "LibTesseraTarwin", package: "LibTesseraTarwin"),
+      ]),
     // Hosted: soft reboot on the hosted machine, and its arrival.
     .target(
       name: "TarwinUpdateHosted",
@@ -136,7 +145,7 @@ let package = Package(
         "TarwinUpdate", "TarwinUpdateAuthority", "TarwinTrainSigning", "TarwinUpdateHosted",
         "TarwinTrainPublish",
         "TarwinUpdateDevices", "TarwinUpdateDrivers", "TarwinUpdateProcesses", "TarwinUpdateLive",
-        "TarwinUpdateNet", "TarwinKernelImageFixture",
+        "TarwinUpdateNet", "TarwinUpdateFiles", "TarwinKernelImageFixture",
         .product(name: "LibTesseraNative", package: "libtessera"),
         .product(name: "LibTesseraTarwin", package: "LibTesseraTarwin"),
         .product(name: "TarwinABI", package: "tarwin-syscall"),
@@ -188,7 +197,7 @@ let package = Package(
         "TarwinUpdate", "TarwinUpdateAuthority", "TarwinTrainSigning", "TarwinCallTableSource",
         "TarwinTrainPublish",
         "TarwinUpdateHosted", "TarwinUpdateDevices", "TarwinUpdateDrivers",
-        "TarwinUpdateProcesses", "TarwinUpdateLive", "TarwinUpdateNet",
+        "TarwinUpdateProcesses", "TarwinUpdateLive", "TarwinUpdateNet", "TarwinUpdateFiles",
         .product(name: "LibTesseraNative", package: "libtessera"),
         .product(name: "LibTesseraTarwin", package: "LibTesseraTarwin"),
         .product(name: "TarwinABI", package: "tarwin-syscall"),
