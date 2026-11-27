@@ -129,3 +129,58 @@ import Testing
   }
 }
 
+
+@Test func backgroundCompactorCandidatesReflectCompressedAge() {
+  var backing = [UInt8](repeating: 0, count: 4096)
+  var slots = [CompressedSlot](repeating: .init(), count: 3)
+  backing.withUnsafeMutableBufferPointer { bytes in
+    slots.withUnsafeMutableBufferPointer { meta in
+      guard var pool = CompressedSegment(identity: 71, storage: bytes, slots: meta) else {
+        Issue.record("pool")
+        return
+      }
+      var frame = buffer(4096)
+      for i in frame.data.indices { frame.data[i] = 0x31 }
+      var table = TestTable()
+      guard let page = pool.store(frame, tagged: false, table: &table) else {
+        Issue.record("store")
+        return
+      }
+      // Freshly compressed blocks are hot.
+      #expect(pool.recompressCandidate(coldThreshold: 31) == nil)
+
+      // Three aging epochs cool the block.
+      pool.ageCompressedBlocks()
+      pool.ageCompressedBlocks()
+      pool.ageCompressedBlocks()
+      guard let candidate = pool.recompressCandidate(coldThreshold: 31) else {
+        Issue.record("cold candidate missing")
+        return
+      }
+      #expect(candidate == page)
+
+      // A successful restore is use: the block turns hot again.
+      var output = buffer(4096)
+      let restored = pool.restore(page, into: &output, tagged: false)
+      #expect(restored)
+      #expect(pool.recompressCandidate(coldThreshold: 31) == nil)
+
+      // Aging cools it once more, and zstd blocks never become candidates.
+      pool.ageCompressedBlocks()
+      pool.ageCompressedBlocks()
+      pool.ageCompressedBlocks()
+      #expect(pool.recompressCandidate(coldThreshold: 31) == page)
+      var scratch = buffer(4096)
+      guard let zstd = pool.recompressZstd(page, scratch: &scratch) else {
+        Issue.record("recompress")
+        return
+      }
+      pool.ageCompressedBlocks()
+      pool.ageCompressedBlocks()
+      pool.ageCompressedBlocks()
+      #expect(pool.recompressCandidate(coldThreshold: 255) == nil)
+      let discarded = pool.discard(zstd)
+      #expect(discarded)
+    }
+  }
+}
