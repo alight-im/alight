@@ -1,4 +1,39 @@
 # Tarwin specification audit
+Round 105, at 15123: finish the unaudited implementation changes of
+14594 to 14781. Rounds 101 to 103 had already folded 14597, 14702,
+14724, 14753, 14756 and 14767; 14673, 14692 and 14772 carried their own
+audit entries; 14734 and 14780 were audit-only landings. The fourteen
+remaining Tarwin-affecting changes are folded here: 14598 (TS-157,
+pinned lazy-vector storage; section 12), 14611 and 14672 (FZ-042 and
+FZ-043, network-filter negative fuzzing; sections 21, 27 and 34), 14616
+(PW-125, terminal shutdown state recording; section 26), 14633 (the
+UFS-dump decision correction only; section 28), 14638 (DV-138, ACPI
+`_DSD` properties; section 19), 14643 (LT-065, strict launch-info
+decoding; section 31), 14656 (Secure-Boot chain stand-in validation,
+including rv64's external-firmware chain; sections 6 and 34), 14662
+(IM-054, the x64 ACPI reset register in the panic path; section 30),
+14681 (LD-155, one boot-security-state decoder for image trust and
+attestation; section 25), 14745 (AC-047, sealed storage behavior health;
+section 34), 14754 (packetdrill Fast Open options; section 21), 14762
+(composed-kernel boundary freshness; section 34) and 14773 (SE-068,
+one-gate clearing of protected translation-table pages; section 25).
+With those folds the 14594-to-14781 implementation interval is complete.
+The 14097-to-14524 backlog and the older backlog named in round 96
+remain, as do the Tarwin-affecting changes of 15006 to 15123 (15009,
+15010, 15014, 15020, 15027, 15028, 15029, 15038, 15061, 15064, 15065,
+15073, 15082, 15106, 15108, 15114 and 15118); 14965 to 15005 had no Tarwin implementation change other
+than the audit landings. Run here: nothing; every fold is read-only
+source evidence. No status word changed.
+This round also corrects the specification. Section 26.1 now states the
+power-off/restart transition whose call the kernel already implements,
+with TW-054 in Appendix B: section 9.4 gave the `Power` resource
+shutdown and reboot authority, and PW-116/PW-125 cite section 26 for
+the transition, but no normative sentence composed it with device power
+or the state machine. The missing Appendix-B row TW-052 is restored;
+the A.5 rename text it decided was present while its decision row had
+been lost from the end of the table. The correction ledger row for
+TW-054 is for the next audit round, when its landing sequence is known.
+
 Round 103, at 14948: fold the Tarwin-affecting landed changes of 14782 to
 14948, excluding this audit's own landing at 14815. Every entry of the
 interval was listed with `cairn entry`; the twenty-one that touch the
@@ -4201,6 +4236,23 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   admission code did not change, the script was not run here, and no new
   target boot resulted. Status unchanged.
 
+- Folded at 15123 (the change of 14656; read, the boot chain not run),
+  §6.1/§6.2 Secure-Boot chain evidence. `TarbootConsole` now treats the
+  platform stand-in's report as separate harness evidence and rejects a
+  `secure-uefi` evaluation in which tarboot started without that report,
+  because identical tarboot lines otherwise cannot distinguish the
+  measured chain from firmware starting tarboot directly
+  (`conformance/e2e/Sources/BootChainEvidence/TarbootConsole.swift:99`
+  to `:117`; enforced in
+  `Sources/tarwin-boot-e2e/main.swift:301` to `:309`). The rv64 chain is
+  explicit harness truth: QEMU ships no enforcing RISC-V EDK II here, so
+  `SECURE_FIRMWARE_RV64` and its variable-store template must be
+  supplied or the chain is recorded as not started
+  (`conformance/e2e/run.sh:521` to `:530`, `:555` to `:579`). **Gaps:**
+  this sharpens evidence collection but boots nothing by itself; no
+  rv64 Secure-Boot firmware was present in this workspace, the recorded
+  boundary remains composition-unbuildable, and the boot-set/target gaps
+  of section 6 stand.
 ### §7 Images and the loader — Mechanism
 
 - Folded at 14593 (the change of 14558, IM-053; the focused linker test
@@ -8191,6 +8243,25 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   section's ≤50 µs and ≤20 µs targets. No reference-device run and no
   production kernel composition exists. Status unchanged.
 
+- Folded at 15123 (TS-157, the change of 14598; read, tests not run),
+  §12.10 rule 3's storage behind lazy vector state. `LazyVectorAreaPlan`
+  lays out aligned fixed slots in caller-pinned memory
+  (`tarwin-sched/ports/Sources/TarwinSchedPorts/LazyVectorAreas.swift:9`
+  to `:62`); `LazyVectorUnitBank` keeps its whole-bank state in pinned
+  storage, assigns a distinct slot only at `prepareArea` first use,
+  makes the context-switch `area` lookup allocation-free, clears recycled
+  memory, fails closed at capacity and releases exactly at thread
+  teardown (`:101` to `:351`); `LazyVectorAreas` composes the independent
+  SVE, SME and AMX banks (`:355` onward). The aarch64 and x64 ports now
+  forward permanent thread removal to those banks
+  (`ArmLazyVectors.swift:298` to `:303`; `X64LazyTiles.swift:140` to
+  `:145`). `LazyVectorAreaTests` covers alignment, corrupt backing,
+  capacity, high and interleaved thread koids, exact lifetime indexing
+  and zeroing before reuse. **Gaps:** outside tests no kernel composition
+  constructs these banks or calls the release hook, the storage capacity
+  is a composition input rather than a target-proven limit, and the
+  linked-kernel lazy-vector/composition gaps of the section stand.
+  Status unchanged.
 ### §13 Virtual memory — Mechanism
 
 - Folded at 14781 (the change of 14724, AA-083; filtered host tests run
@@ -13448,6 +13519,23 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   driver-restart client exercised the path, and §19.6's transparent replay
   remains uncomposed. Status unchanged.
 
+- Folded at 15123 (DV-138, the change of 14638; read, tests not run),
+  §19.1's firmware-described device inventory. ACPI `_DSD` device
+  properties are decoded into typed integers, strings, buffers, nested
+  packages and live-namespace references while preserving key bytes and
+  order (`tarwin-device/Sources/TarwinFirmware/AcpiDeviceProperties.swift:1`
+  to `:102`); only the Device Properties UUID is interpreted, other
+  well-formed UUID data is ignored, and a malformed outer shape,
+  duplicate or empty key, unresolvable reference or excessive nesting
+  faults the device description rather than letting a driver match
+  partial evidence. `AcpiDevice.properties` carries the result
+  (`AcpiDevices.swift:41` to `:42`) and `describe` faults the entry when
+  `_DSD` cannot be decoded (`:393` to `:399`). The fixture covers scalar,
+  buffer, nested-package and self-reference properties and a malformed
+  `_DSD` (`tests/TarwinDeviceTests/AcpiDevices.swift:95` to `:130`).
+  **Gaps:** no linked kernel composes the ACPI inventory, DeviceKit does
+  not yet consume these properties in a running driver match, and the
+  section's enumeration/composition gaps stand. Status unchanged.
 ### §20 Storage — Partial
 - Folded at 14905 (the change of 14767, ST-085; read, not run): the
   A.5 `clone` request names the destination file in `node` and the source
@@ -14965,6 +15053,32 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   transmit path, and the §21.6 performance targets remain unmeasured.
   Status unchanged.
 
+- Folded at 15123 (FZ-042 and FZ-043, the changes of 14611 and 14672;
+  read, targets not run), §21.3's packet-filter boundary. `net-filter`
+  treats malformed traffic as a hook hit and checks `PacketFilterContext`
+  and `EndpointFilterContext` reads against an independent bounded
+  network-order oracle: only widths 1, 2, 4 and 8 wholly inside the
+  packet succeed, scalar context lanes are exact and packet memory is
+  unchanged (`conformance/fuzz/Sources/NetFuzz/NetFilterFuzz.swift:1` to
+  `:217`). `net-filter-chain` drives attach/detach scripts with zero,
+  duplicate, cross-direction, missing and boundary-filling tokens against
+  an independent token lattice, then drains every live hook and requires
+  both directional counts to return to zero
+  (`NetFilterChainFuzz.swift:1` to `:200`). Both are registered in the
+  fuzz catalogue (`conformance/fuzz/README.md:15` to `:16`).
+- Folded at 15123 (the packetdrill Fast Open change of 14754; read, not
+  run), §21.1 TCP evidence. The packetdrill model now carries RFC 7413
+  cookie requests and cookies separately from raw option bytes: `FO`
+  parses as a request, a hexadecimal cookie of the RFC's valid lengths
+  becomes a semantic assertion, an invalid length remains only wire
+  bytes, and outbound segments must match the script
+  (`tarwin-net/tests/TarwinNetTests/Packetdrill.swift:140` to `:206`,
+  `:305` to `:309`, `:516` to `:523`). Tests cover a listener answering
+  a request with an issued cookie and preservation of an invalid wire
+  length (`:580` to `:611`). **Gaps:** these are host harnesses over
+  package state machines, not a conformance pass; the network stack is
+  still absent from the linked kernel, no live packet filter or TCP Fast
+  Open exchange ran on a target, and §21 remains Partial.
 ### §22 GPU and accelerator support — Partial
 - Folded at 14948 (the change of 14927, GP-080; read, not run): the host
   binding of a live `tessera.tvgpu` lane resolves only exact byte spans
@@ -17746,6 +17860,39 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   composition creates resources through it and no consumer resolves a
   resource object before handles exist. Status unchanged.
 
+- Folded at 15123 (SE-068, the change of 14773; read, tests not run),
+  §25.2/§25.2.1 protected translation tables.
+  `KernelProtectedData.clearProtectedPageTablePage` zeros one
+  region-local table page through one masked per-CPU writable-alias open
+  (`tarwin-security/security-kernel/Sources/TarwinSecurityKernel/ProtectedData.swift:385`
+  to `:428`). The operation is confined to the named protected page,
+  refuses invalid indexes and keeps an alias-close failure fatal; zero
+  needs no target-role lookup because it is the non-present encoding on
+  every architecture. The test fills words in two pages, clears only the
+  first and proves the second unchanged
+  (`ProtectedPageTableTests.swift:176` to `:205`), and the benchmark is
+  the required scale evidence. **Gap:** at 15074 the only callers found
+  are tests and the benchmark; no memory-manager production path or
+  kernel composition uses the gate to initialize a table page. The
+  protected-data composition gap stands.
+- Folded at 15123 (LD-155, the change of 14681; read, tests not run),
+  §25.3, §25.5 and §25.6's shared boot facts. Appendix A.1's security
+  byte now has one canonical decoder, `TarwinSecurity.BootSecurityState`
+  (`tarwin-security/Sources/TarwinSecurity/BootSecurityState.swift:1` to
+  `:49`): bits 0 to 4 are Secure Boot, debug image, developer mode,
+  standard installation and soft reboot, and reserved bits 5 to 7 refuse
+  the state. The loader's names are aliases of it, `LoaderSignerContext`
+  and `KernelImageTrust` take the whole measured state rather than
+  separately read booleans (`tarwin-loader/Sources/TarwinLoader/SignerAdmission.swift:60`
+  to `:70`; `KernelImageTrust.swift:219` to `:241`), and attestation's
+  `InstallationMode` takes exactly installation kind, developer mode and
+  debug image from the same value
+  (`tarwin-security/Sources/TarwinSecurityService/Attestation.swift:46`
+  to `:57`). Tests cover independent bits, reserved-bit refusal, signer
+  admission and the attestation mode. **Gaps:** this removes a decoder
+  divergence hazard; it does not prove that a production kernel writes,
+  reads or attests the byte in a linked boot, and the signer/attestation
+  composition gaps stand. Status unchanged.
 ### §26 Power and thermal management — Mechanism
 
 - Folded at 14096 (the change of 14010, PW-122; read, not run), §26.4
@@ -18584,6 +18731,21 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   `powerSleep`, and no linked kernel or target enters either state. PW-118
   is a package-only decision row (section 38). Status unchanged.
 
+- Folded at 15123 (PW-125, the change of 14616; read, tests not run),
+  §26.1's transition to Off and the shutdown path the new TW-054 text
+  now states. `KernelPowerPolicySpace.shutdown` invokes the machine
+  requirement `powerShutdownAccepted` only for `.finished(.accepted)`,
+  after platform acceptance and while the power-policy lock is still
+  held (`tarwin-power/power-kernel/Sources/TarwinPowerKernel/KernelPowerPolicySpace.swift:235`
+  to `:249`); refusals and unfinished rollbacks produce no Off record.
+  The composition records `SystemPowerStateMachine.powerOff`, including
+  a shutdown accepted from connected standby's maintenance phase, and
+  the transition is terminal to later shutdown calls
+  (`power-kernel/Tests/TarwinPowerKernelTests/PowerShutdownCallTests.swift:1`
+  to `:187`). Device quiesce remains dependent-before-provider and
+  rollback reverse-order. **Gaps:** the only machine behind the hook is
+  the package test host; no production power service, board power plane
+  or linked kernel performs the transition. Status unchanged.
 ### §27 Probes — Partial
 
 - Folded at 14096 (the change of 14050, OB-097; read, not run):
@@ -19085,6 +19247,14 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   service; no kernel composition attaches one of these signed images, and
   the §27.4 rule 3 hook-hit overhead still has no native target
   measurement. Status unchanged.
+
+- Folded at 15123 (FZ-042 and FZ-043, the changes of 14611 and 14672;
+  read, targets not run), the network-hook rows of §27.3. The fuzz
+  evidence recorded in section 21 proves the packet-helper boundary the
+  network hooks expose: bounded big-endian reads, exact scalar context,
+  immutable packet memory and exact attachment lifetime. It does not
+  exercise probe verification, attachment authority or a kernel hook
+  site; those gaps of this section stand unchanged.
 
 ### §28 Observability and debugging — Partial
 - Folded at 14948 (the change of 14946; read, not run): the debug
@@ -19928,6 +20098,13 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   here; and network transport, release-image exclusion and physical-CPU
   evidence still stand. The status stays Partial.
 
+- Folded at 15123 (the decision-only change of 14633; read), §28.4's
+  evidence record rather than new implementation. OB-067 no longer says
+  the UFS polled dump writer is untested against QEMU's `ufs` device; it
+  now points at OB-068's target evidence, with controllers needing
+  vendor link setup still unserved. The OB-068 implementation evidence
+  itself was already folded at 5684 and stands; nothing in source or
+  target behavior changed here.
 ### §29 Updates and soft reboot — Mechanism
 - Folded at 14905 (the change of 14874, UP-062; read, not run): the
   update service's download backing over storage is now
@@ -21585,6 +21762,23 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   platform integration in the linked kernel still needs composition
   evidence. §30 stays Partial.
 
+- Folded at 15123 (IM-054, the change of 14662; read, tests not run),
+  §30.1's reset after the panic record. The x64 composition validates
+  the FADT reset register through `acpiResetRegister`: table chain and
+  checksum, revision and length, the present flag, exactly one byte-wide
+  byte-access register in system memory or system I/O, and no other
+  address space (`tessera/build/tarwin-kernel/firmware/Sources/TarwinKernelFirmware/ACPITables.swift:201`
+  to `:234`). During memory-stage setup a system-memory reset register
+  is accepted only when it is outside ordinary usable memory ownership
+  and is mapped once as device registers; a system-I/O register is kept
+  as a port number (`tessera/build/tarwin-kernel/Sources/TarwinKernel/Panic.swift:246`
+  to `:296`). The panic reset writes the validated byte before falling
+  back to the legacy reset control and keyboard-controller sequence
+  (`Panic.swift:414` to `:433`; `ArchX64.swift:507` to `:515`). Host
+  tests build and corrupt the ACPI table chain. **Gaps:** no panic or
+  reset was run on x64 hardware or QEMU here, machines without the FADT
+  register still use the legacy sequence, and the panic path's other
+  composition gaps stand.
 ### §31 LibTessera on Tarwin — Partial
 - Folded at 14905 (the changes of 14753 and 14890, LT-066 and LT-067;
   read, not run): LibTessera's native wire decoding now validates every
@@ -22300,6 +22494,21 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   train service, application or linked kernel exercises either surface.
   Status unchanged.
 
+- Folded at 15123 (LT-065, the change of 14643; read, tests not run),
+  §31's launch startup surface. `LaunchInfo(bytes:)` is now a strict
+  borrowing view of the untrusted launch Memory: the object stays within
+  the cross-backend 64 KiB bound, the vector within 512 arguments of at
+  most 4,096 bytes, every String field is valid wire UTF-8, intent stays
+  opaque, and a present URL is nonempty and control-free
+  (`libtessera/Sources/LibTesseraNative/Startup.swift:80` to `:157`).
+  `launchInfoCreateURL` writes the typed URL field rather than adding it
+  to the argument vector and uses the same bounds (`:170` to `:245`).
+  The tests cover maximum bounds, Unicode, opaque intent, malformed
+  strings, invalid URLs and oversized objects
+  (`Tests/LibTesseraNativeTests/FastPathTests.swift:306` to `:350`).
+  **Gaps:** host library evidence only; no production launcher/kernel
+  composition is shown exchanging launch memory, and §31's other native
+  composition gaps stand.
 ### §32 Limits — Partial
 
 - Enforced in source: handles (`tarwin-object/Sources/TarwinObject/Handle.swift:2`),
@@ -23681,6 +23890,30 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   these are diagnostic signals rather than proof or refutation of §12.9.
   Section 34 remains Gap: no section suite passes on aarch64, x64 and rv64.
 
+- Folded at 15123 (the conformance changes of 14611, 14672, 14745,
+  14754 and 14762; read, nothing run), §34.1's negative and finite-suite
+  evidence. `net-filter` and `net-filter-chain` are registered fuzz
+  targets with the exact failure vocabularies recorded in section 21.
+  Packetdrill Fast Open scripts now have semantic cookie coverage. The
+  three native Storage cases write one strict, collection-bound
+  `tarwin-storage-health` row before their raw observations; completion
+  is split into `completed-passed`, `completed-failed`,
+  `failed-incomplete` and `incomplete`, so a truncated transcript cannot
+  pass (`conformance/guest/Sources/GuestCases/Storage.swift:528` to
+  `:559`), the acceptance collector seals the behavior population
+  (`conformance/Sources/Acceptance/Collect.swift:138` to `:142`), and
+  `StorageHealth.swift` verifies exactly one behavior row against the
+  collection, architecture and build. `CompositionConsistency` adds a
+  bootless artifact-freshness oracle for direct kernel configurations:
+  a composition that no longer builds contradicts a booted boundary, a
+  composition that now builds makes an unbuildable boundary stale until
+  QEMU establishes the new one, and the partial marker must follow the
+  composition outcome (`conformance/e2e/Sources/BootChainEvidence/CompositionConsistency.swift:1`
+  to `:64`; `check-composition-boundaries.sh`). **Gaps:** these are
+  harness correctness improvements only; no fuzz target, packetdrill
+  corpus, QEMU guest, storage case or composition check was run here,
+  and no section suite passes on aarch64, x64 and rv64. Section 34
+  remains Gap.
 ### §35 Diagnostics — Partial
 
 - Folded at 13568 (the change of 13372, OB-089; read, not run): boot
