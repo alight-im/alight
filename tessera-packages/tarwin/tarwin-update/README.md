@@ -7,7 +7,7 @@ is a generic protocol.
 
 | File | Holds |
 | --- | --- |
-| `Sources/TarwinUpdateVersion/Versioning.swift` | §33: train ordering and `YY.M.W` text, the 52-train boot-block window and admission, the twelve-version Driver API window and blocking-driver report, LibTessera/system-call admission, hypervisor-domain availability. |
+| `Sources/TarwinUpdateVersion/Versioning.swift` | §33: train ordering and `YY.M.W` text, the 52-train boot-block window and admission, the twelve-version Driver API window and blocking-driver report, LibTessera/system-call admission, hypervisor-domain availability, including the four-year direct window of a deprecated declaration and its resolution through the compatibility shim (UP-064). |
 | `Sources/TarwinUpdateVersion/ChangeLog.swift` | §33.6: validator for `TARWIN-CHANGES.md`. §33.4: the train window the log gives a train (`changeLogTrainWindow`, UP-039). `TarwinUpdate` re-exports the module. |
 | `Plugins/RunningTrain`, `Sources/tarwin-train-window` | §33.1, §33.4: the build step that generates `runningTrainWindow`, the trains `TARWIN-CHANGES.md` records ending at the train being built, in every build of `TarwinUpdate`; `--print` prints the window for release tooling (UP-039). |
 | `Sources/TarwinUpdate/RunningTrain.swift` | §33.1, §33.4: the train this build is and the admission of the block its kernel was entered with. |
