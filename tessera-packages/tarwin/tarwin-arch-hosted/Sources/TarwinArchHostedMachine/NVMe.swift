@@ -307,18 +307,24 @@ public final class HostedNVMeController: HostedDeviceRegisters, @unchecked Senda
     lock.withLock { resetLocked() }
   }
 
-  private func resetLocked() {
+  /// A controller-level reset. `controllerReset` is the CC.EN falling
+  /// reset alone, the one reset in which NVMe preserves the Admin Queue
+  /// registers AQA, ASQ and ACQ while resetting the queues they describe.
+  private func resetLocked(controllerReset: Bool = false) {
     enabled = false
     ready = false
     faulted = false
     transitionAt = nil
     configuration = 0
     shutdownState = 0
-    adminAttributes = 0
-    adminSQ = 0
-    adminCQ = 0
+    if !controllerReset {
+      adminAttributes = 0
+      adminSQ = 0
+      adminCQ = 0
+    }
     interruptMask = 0
     interruptStatus = 0
+    subsystemResetOccurred = false
     for index in queues.indices { queues[index] = NVMeQueueState() }
     executing.removeAll()
     interruptRaised.removeAll()
@@ -450,7 +456,7 @@ public final class HostedNVMeController: HostedDeviceRegisters, @unchecked Senda
       admin.cqInterrupts = true
       queues[0] = admin
     } else if !wantsEnabled, wasEnabled {
-      resetLocked()
+      resetLocked(controllerReset: true)
     }
     if wantsEnabled, shutdownNotice != 0, shutdownState == 0 {
       // A normal shutdown completes what executes before it is done; an

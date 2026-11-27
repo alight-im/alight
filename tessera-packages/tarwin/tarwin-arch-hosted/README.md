@@ -623,7 +623,9 @@ the code it would run on hardware in its host tests:
   the pin is their level, and MSI messages go on rising, unmasking and
   partial-acknowledgement edges. `CC.EN` falling, an NVM subsystem reset
   write or a reset of the function clears every queue and keeps the
-  medium. `mediumByte` and `mediumBlocks` are the manufacturer's view a
+  medium; NVMe's one register exception is honored too, so the CC.EN
+  reset preserves AQA, ASQ and ACQ while the other resets clear them.
+  `mediumByte` and `mediumBlocks` are the manufacturer's view a
   test checks against.
 - Serial port (sections 4, 6 and 28.5, `SerialPort.swift`): a 16550A
   behind eight byte-wide registers, mapped with `mapDeviceMemory` like any

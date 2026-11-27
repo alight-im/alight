@@ -433,7 +433,7 @@ final class NVMeTests: XCTestCase {
       "no data reached the block")
   }
 
-  func testAFunctionResetClearsTheQueuesButKeepsTheMedium() throws {
+  func testANVMSubsystemResetClearsTheQueuesAndAdminRegistersButKeepsTheMedium() throws {
     let rig = try XCTUnwrap(NVMeRig())
     rig.enable()
     XCTAssertTrue(createIOQueues(rig))
@@ -447,12 +447,47 @@ final class NVMeTests: XCTestCase {
     rig.store(0x20, 0x4E56_4D65)
     XCTAssertEqual(rig.load(0x1C) & 1, 0, "not ready after the reset")
     XCTAssertNotEqual(rig.load(0x1C) & 0x10, 0, "the occurrence is latched")
+    XCTAssertEqual(rig.load(0x24), 0, "AQA is reset")
+    XCTAssertEqual(rig.load(0x28), 0, "ASQ is reset")
+    XCTAssertEqual(rig.load(0x30), 0, "ACQ is reset")
     rig.store(0x1C, 0x10)
     XCTAssertEqual(rig.load(0x1C) & 0x10, 0, "cleared by writing one")
     XCTAssertEqual(rig.controller.mediumBlocks(nsid: 1), 1, "the medium survives")
     // The queues are gone: enable again and the ring state starts over.
     rig.enable()
     XCTAssertTrue(rig.ready)
+  }
+
+  func testAControllerResetPreservesTheAdminQueueRegisters() throws {
+    let rig = try XCTUnwrap(NVMeRig())
+    rig.enable()
+    let attributes = rig.load(0x24)
+    let submission = rig.load(0x28)
+    let completion = rig.load(0x30)
+    XCTAssertNotEqual(attributes, 0)
+    XCTAssertNotEqual(submission, 0)
+    XCTAssertNotEqual(completion, 0)
+
+    // CC.EN falling is a controller reset: the queues reset, but AQA,
+    // ASQ and ACQ do not. The host may therefore re-enable without
+    // programming them again.
+    rig.store(0x14, 0)
+    XCTAssertFalse(rig.ready)
+    XCTAssertEqual(rig.load(0x24), attributes)
+    XCTAssertEqual(rig.load(0x28), submission)
+    XCTAssertEqual(rig.load(0x30), completion)
+    rig.store(0x14, 1 | 6 << 16 | 4 << 20)
+    _ = rig.machine.advanceCounter(by: 600)
+    XCTAssertTrue(rig.ready)
+
+    // The reset admin queue is live at its preserved addresses: an
+    // identify command at slot zero completes there.
+    rig.submit(qid: 0, slot: 0, opcode: 0x06, cid: 9, nsid: 1, prp1: rig.iova(4),
+      dwords: [10: 1])
+    rig.ringSubmission(0, tail: 1)
+    rig.settle()
+    XCTAssertEqual(rig.completion(qid: 0, slot: 0).cid, 9)
+    XCTAssertEqual(rig.completion(qid: 0, slot: 0).status, HostedNVMeStatus.success)
   }
 
   func testCommandCostDoesNotGrowWithTheMedium() throws {
