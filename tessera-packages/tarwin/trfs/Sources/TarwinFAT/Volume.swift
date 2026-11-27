@@ -22,27 +22,43 @@ private func read<M: FatMedia>(_ media: M, _ offset: Int, _ bytes: Int) throws -
   else { throw FatError.io }
   return b
 }
-private func legal(_ c: UInt8) -> Bool {
-  c >= 33 && c <= 126 && !"\"*+,./:;<=>?[\\]|".utf8.contains(c)
+/// The display string of a stored UTF-16 name, or media damage when it is
+/// not a name the file-system wire can carry.
+private func displayName(_ units: [UInt16]) throws -> String {
+  guard let bytes = fatDisplay(units) else { throw FatError.invalidMedia }
+  return String(decoding: bytes, as: UTF8.self)
 }
-private func canonical(_ bytes: [UInt8]) throws -> String {
-  guard (1...12).contains(bytes.count) else { throw FatError.invalidName }
-  let parts = bytes.split(separator: 46, omittingEmptySubsequences: false)
-  guard parts.count <= 2, (1...8).contains(parts[0].count),
-    parts.count == 1 || (1...3).contains(parts[1].count),
-    parts.allSatisfy({ $0.allSatisfy(legal) })
-  else { throw FatError.invalidName }
-  return String(decoding: bytes.map { (97...122).contains($0) ? $0 - 32 : $0 }, as: UTF8.self)
+private func foldedKey(_ units: [UInt16]) -> String {
+  String(decoding: fatKey(units), as: UTF16.self)
+}
+/// The case-folded key a wire lookup uses. A separator, control byte,
+/// dot-only name or malformed UTF-8 remains invalid; characters FAT cannot
+/// create simply do not fold onto a stored key.
+private func lookupKey(_ name: [UInt8]) throws -> String {
+  guard let units = fatUnits(name), fatDisplay(units) != nil else {
+    throw FatError.invalidName
+  }
+  return foldedKey(units)
 }
 
-/// FAT16 and FAT32 with ASCII short filenames; metadata is verified before exposing
-/// the root. Directory indices contain only discovered nodes, not raw sectors.
+/// VFAT long-name assembly state. It belongs to one whole directory scan:
+/// the entries of one set may cross a cluster boundary even though every
+/// single 32-byte entry stays inside one cluster.
+private struct LongNameScan {
+  var long: [UInt16] = [], expect = 0, sum: UInt8 = 0
+}
+
+/// FAT16 and FAT32 with VFAT long filenames; metadata is verified before
+/// exposing the root. Directory indices contain only discovered nodes, not
+/// raw sectors. Lookup uses the format's case-insensitive Unicode comparison
+/// and accepts either the long name or its short alias, as the writable
+/// server does.
 public struct FatVolume<M: FatMedia>: ReadOnlyVolume {
-  public static var maxNameBytes: UInt32 { 12 }
+  public static var maxNameBytes: UInt32 { 255 }
   public let root: UInt64 = 1
   public let geometry: ReadOnlyVolumeGeometry
   private let media: M, clusterBytes: Int, dataStart: Int, nodes: [FatNode],
-    children: [UInt64: [String: UInt64]]
+    children: [UInt64: [String: UInt64]], aliases: [UInt64: [String: UInt64]]
   private let order: [UInt64: [UInt64]]
   public init(_ media: M) throws {
     let b = try read(media, 0, 512)
@@ -115,30 +131,69 @@ public struct FatVolume<M: FatMedia>: ReadOnlyVolume {
         chain: wide ? try chain(word(b, 44, 4)) : [])
     ]
     var byParent: [UInt64: [String: UInt64]] = [:]
+    var byAlias: [UInt64: [String: UInt64]] = [:]
     var order: [UInt64: [UInt64]] = [:]
     var scanned = 0
-    func scan(_ directory: FatNode, _ bytes: [UInt8]) throws -> Bool {
+    /// Scans one cluster of a directory. `state` belongs to the whole
+    /// directory, since one long-name entry set may cross a cluster boundary.
+    func scan(_ directory: FatNode, _ bytes: [UInt8], _ state: inout LongNameScan) throws -> Bool {
       for p in stride(from: 0, to: bytes.count, by: 32) {
         scanned += 1
         guard scanned <= 1_048_576 else { throw FatError.tooLarge }
         if bytes[p] == 0 { return false }
-        let attr = bytes[p + 11]
-        if bytes[p] == 0xe5 || attr == 0x0f || attr & 8 != 0 { continue }
-        func part(_ start: Int, _ len: Int) -> [UInt8] {
-          var end = start + len
-          while end > start && bytes[p + end - 1] == 32 { end -= 1 }
-          return Array(bytes[(p + start)..<(p + end)])
+        if bytes[p] == 0xe5 {
+          state.expect = 0
+          continue
         }
-        let base = part(0, 8)
-        let ext = part(8, 3)
-        if ext.isEmpty && (base == [46] || base == [46, 46]) { continue }
-        let name = try canonical(base + (ext.isEmpty ? [] : [46] + ext))
+        let attr = bytes[p + 11]
+        if attr & 0x3f == 0x0f {
+          guard bytes[p + 12] == 0, bytes[p + 26] == 0, bytes[p + 27] == 0 else {
+            throw FatError.invalidMedia
+          }
+          let part = Int(bytes[p] & 0x3f)
+          if bytes[p] & 0x40 != 0, (1...20).contains(part) {
+            state.expect = part
+            state.sum = bytes[p + 13]
+            state.long = [UInt16](repeating: 0xffff, count: part * 13)
+          } else if state.expect == 0 || part != state.expect || bytes[p + 13] != state.sum {
+            state.expect = 0
+            continue
+          }
+          for (offset, at) in [1, 3, 5, 7, 9, 14, 16, 18, 20, 22, 24, 28, 30].enumerated() {
+            state.long[(part - 1) * 13 + offset] = UInt16(bytes[p + at]) | UInt16(bytes[p + at + 1]) << 8
+          }
+          state.expect = part - 1
+          if state.expect == 0 { state.expect = -1 }
+          continue
+        }
+        // A short entry owns the long-name entries before it only when they
+        // all arrived in descending order and their checksum is its own.
+        let complete = state.expect == -1 && state.sum == fatShortSum(bytes[p..<(p + 11)])
+        state.expect = 0
+        if attr & 8 != 0 { continue }
+        if bytes[p] == 0x2e {
+          let rest = bytes[(p + 1)..<(p + 11)]
+          if rest.allSatisfy({ $0 == 0x20 })
+            || (bytes[p + 1] == 0x2e && rest.dropFirst().allSatisfy({ $0 == 0x20 }))
+          { continue }
+        }
+        guard let aliasUnits = fatShortUnits(bytes[p..<(p + 13)]) else {
+          throw FatError.invalidMedia
+        }
+        var units = aliasUnits
+        if complete {
+          var count = state.long.count
+          if let end = state.long.firstIndex(of: 0) { count = end }
+          units = Array(state.long[..<count])
+        }
+        let name = try displayName(units)
+        let key = foldedKey(units), aliasKey = foldedKey(aliasUnits)
         let isDir = attr & 16 != 0
         let size = word(bytes, p + 28, 4)
         let hi = word(bytes, p + 20, 2)
         let cluster = (hi << 16) | word(bytes, p + 26, 2)
         guard attr & 0xc0 == 0, wide || hi == 0, index.count < 65536,
-          byParent[directory.id]?[name] == nil,
+          byParent[directory.id]?[key] == nil,
           !isDir || size == 0
         else { throw FatError.invalidMedia }
         let ids = cluster == 0 ? [] : try chain(cluster)
@@ -147,19 +202,26 @@ public struct FatVolume<M: FatMedia>: ReadOnlyVolume {
         }
         let id = UInt64(index.count + 1)
         order[directory.id, default: []].append(id)
-        byParent[directory.id, default: [:]][name] = id
+        byParent[directory.id, default: [:]][key] = id
+        if aliasKey != key, byAlias[directory.id]?[aliasKey] == nil {
+          byAlias[directory.id, default: [:]][aliasKey] = id
+        }
         index.append(FatNode(id: id, name: name, size: size, directory: isDir, chain: ids))
       }
       return true
     }
-    if !wide { _ = try scan(index[0], read(media, rootSector * sector, entries * 32)) }
+    if !wide {
+      var state = LongNameScan()
+      _ = try scan(index[0], read(media, rootSector * sector, entries * 32), &state)
+    }
     var i = wide ? 0 : 1
     while i < index.count {
       let node = index[i]
       i += 1
       if node.directory {
+        var state = LongNameScan()
         for c in node.chain {
-          if try !scan(node, read(media, data + (c - 2) * cb, cb)) { break }
+          if try !scan(node, read(media, data + (c - 2) * cb, cb), &state) { break }
         }
       }
     }
@@ -175,6 +237,7 @@ public struct FatVolume<M: FatMedia>: ReadOnlyVolume {
     self.dataStart = data
     self.nodes = index
     self.children = byParent
+    self.aliases = byAlias
     self.order = order
   }
   public func node(_ id: UInt64) throws -> FatNode {
@@ -183,8 +246,9 @@ public struct FatVolume<M: FatMedia>: ReadOnlyVolume {
   }
   public func lookup(parent: UInt64, name: [UInt8]) throws -> UInt64 {
     guard try node(parent).directory else { throw FatError.notDirectory }
-    let key = try canonical(name)
-    guard let id = children[parent]?[key] else { throw FatError.notFound }
+    let key = try lookupKey(name)
+    if let id = children[parent]?[key] { return id }
+    guard let id = aliases[parent]?[key] else { throw FatError.notFound }
     return id
   }
   public func entry(parent: UInt64, index: UInt64) throws -> FatNode? {
