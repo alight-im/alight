@@ -57,3 +57,66 @@ private func userTraceRingBenchmarkNanoseconds() -> UInt64 {
   // from noise in an unoptimized test build.
   #expect(large <= small * 8 + 20_000)
 }
+
+/// Scale benchmark for the composed thread end of a canonical user trace
+/// ring. One write validates the fixed operation shape, copies one fixed
+/// 256-byte record, reads the shared tail once and publishes the head once;
+/// it must not scan the ring or cost more because the ring is large or has
+/// carried a long history.
+@Test func userTraceThreadWriteCostDoesNotGrowWithRingCapacityOrHistory() {
+  func write(_ ring: inout UserTraceThreadRing, _ tick: UInt64) -> UserTraceWriteResult {
+    ring.write(
+      enabled: true, currentThread: 9, { tick }, .counter, tick, 0,
+      3, { UInt8(97 + Int($0)) }, 4, { UInt8(110 + Int($0)) }, 0, { _ in 0 })
+  }
+  func cost(capacity: UInt64, history: Int) -> Double {
+    guard let bytes = UserTraceRingLayout.regionBytes(capacity: capacity) else {
+      Issue.record("valid ring geometry was refused")
+      return .infinity
+    }
+    let storage = RingStorage(bytes: bytes)
+    guard var ring = UserTraceThreadRing(region: storage.buffer, capacity: capacity, thread: 9),
+      let view = UserTraceRingView(mapping: storage.buffer)
+    else {
+      Issue.record("the composed thread ring did not initialize")
+      return .infinity
+    }
+    var tick: UInt64 = 0
+    for _ in 0..<history {
+      tick &+= 1
+      if write(&ring, tick) != .stored {
+        view.releaseTail(view.head())
+        if write(&ring, tick) != .stored {
+          Issue.record("a released ring stayed full")
+          return .infinity
+        }
+      }
+      if view.head() - view.tail() == capacity { view.releaseTail(view.head()) }
+    }
+    let batch = min(1024, Int(capacity))
+    var best = UInt64.max
+    for _ in 0..<4 {
+      view.releaseTail(view.head())
+      let start = userTraceRingBenchmarkNanoseconds()
+      for _ in 0..<batch {
+        tick &+= 1
+        if write(&ring, tick) != .stored { best = 0 }
+      }
+      let elapsed = userTraceRingBenchmarkNanoseconds() - start
+      if best != 0 { best = min(best, elapsed) }
+    }
+    if best == 0 || best == UInt64.max {
+      Issue.record("a ring with a released tail refused writes")
+      return .infinity
+    }
+    return Double(best) / Double(batch)
+  }
+
+  let small = cost(capacity: 64, history: 0)
+  let large = cost(capacity: 65_536, history: 20_000)
+  print("user trace thread write: 64-record ring \(small) ns/write; 65,536-record ring after 20,000 writes \(large) ns/write")
+  // Both paths copy the same fixed record and perform the same two atomic
+  // cursor operations. The shared-machine allowance distinguishes a scan of
+  // capacity or history from noise in an unoptimized test build.
+  #expect(large <= small * 8 + 20_000)
+}
