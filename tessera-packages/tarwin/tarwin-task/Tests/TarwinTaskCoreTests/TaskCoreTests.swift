@@ -158,7 +158,9 @@ private func withJobTable(_ body: (inout JobTable) throws -> Void) throws {
     let valid = image.withUnsafeBytes {
       ProcessLaunchValidation.validateMainThread(
         contract: contract, executableRX: $0, entryOffset: 16,
-        entryAddress: 0x20_0000, mainThread: thread)
+        entryAddress: 0x20_0000, mainThread: thread,
+        channelInHandleTable: contract.bootstrapChannel,
+        startupMessagePresent: true, handlesInMessage: contract.startupHandles)
     }
     #expect(valid)
     var started = thread
@@ -167,7 +169,9 @@ private func withJobTable(_ body: (inout JobTable) throws -> Void) throws {
     let refused = image.withUnsafeBytes {
       ProcessLaunchValidation.validateMainThread(
         contract: contract, executableRX: $0, entryOffset: 16,
-        entryAddress: 0x20_0000, mainThread: started)
+        entryAddress: 0x20_0000, mainThread: started,
+        channelInHandleTable: contract.bootstrapChannel,
+        startupMessagePresent: true, handlesInMessage: contract.startupHandles)
     }
     #expect(!refused)
   }
@@ -178,11 +182,21 @@ private func withJobTable(_ body: (inout JobTable) throws -> Void) throws {
   let frame = image.withUnsafeBytes {
     ProcessLaunchValidation.x64Frame(
       contract: contract, executableRX: $0, entryOffset: 16, entryAddress: 0x20_0000,
-      mainThread: thread, ibtActive: true, shadowStackActive: true)
+      mainThread: thread, channelInHandleTable: contract.bootstrapChannel,
+      startupMessagePresent: true, handlesInMessage: contract.startupHandles,
+      ibtActive: true, shadowStackActive: true)
   }
   #expect(frame?.rdi == contract.bootstrapChannel)
   #expect(frame?.rsp == thread.stackPointer)
   #expect(frame?.fsBase == thread.tcb)
+  let noAuthorityFrame = image.withUnsafeBytes {
+    ProcessLaunchValidation.x64Frame(
+      contract: contract, executableRX: $0, entryOffset: 16, entryAddress: 0x20_0000,
+      mainThread: thread, channelInHandleTable: contract.bootstrapChannel,
+      startupMessagePresent: false, handlesInMessage: contract.startupHandles,
+      ibtActive: true, shadowStackActive: true)
+  }
+  #expect(noAuthorityFrame == nil)
 }
 
 @Test func startupAuthorityRequiresChannelAndStartupMessage() {
