@@ -199,6 +199,9 @@ public struct GuestDomain {
 /// guest driver. Arrays stay sorted so snapshot equality and host-table
 /// generation do not depend on command history order.
 public struct VirtioIommuDomainState {
+  /// Whether every access of this domain's endpoints is identity-translated
+  /// (virtio-iommu BYPASS_CONFIG). A bypass domain never carries MAP entries.
+  public let bypass: Bool
   public internal(set) var endpoints: [UInt32]
   /// Canonical probe properties keyed by endpoint. Attachment admits exactly
   /// matching property sets into one domain, so the first endpoint's list is
@@ -209,15 +212,18 @@ public struct VirtioIommuDomainState {
   public internal(set) var endpointMmioApertures: [UInt32: [VirtioIommuMemoryAperture]] = [:]
   public internal(set) var translations: GuestDomain
 
-  public init(id: UInt32, pageSize: UInt64, maxMappings: Int, ram: GuestAperture) {
+  public init(id: UInt32, pageSize: UInt64, maxMappings: Int, ram: GuestAperture, bypass: Bool = false) {
+    self.bypass = bypass
     endpoints = []
     translations = GuestDomain(
       id: UInt64(id), pageSize: pageSize, maxMappings: maxMappings, ram: ram)
   }
 }
 
-/// The control-plane state of one virtio-iommu. tvmm never offers bypass:
-/// unattached endpoints have no DMA authority. Every mutation is prepared as
+/// The control-plane state of one virtio-iommu. BYPASS_CONFIG is offered
+/// with unattached bypass initially off; bypass authority enters only through
+/// the guest-visible configuration byte or an explicitly attached bypass
+/// domain. Every mutation is prepared as
 /// a complete snapshot and installed through the host IOMMU callback before
 /// it becomes visible here; a definite false answer leaves the prior snapshot
 /// intact and retryable.
@@ -278,7 +284,7 @@ public struct VirtioIommuMachine {
   }
 
   private mutating func attach(
-    _ request: [UInt8], endpointExists: (UInt32) -> Bool,
+    _ request: [UInt8], bypassConfigNegotiated: Bool, endpointExists: (UInt32) -> Bool,
     reservedMemory: (UInt32) -> [VirtioIommuReservedMemory],
     mmioApertures: (UInt32) -> [VirtioIommuMemoryAperture],
     install: ([VirtioIommuDomainState]) -> Bool
@@ -286,8 +292,10 @@ public struct VirtioIommuMachine {
     let domain = UInt32(vword(request, 4, 4))
     let endpoint = UInt32(vword(request, 8, 4))
     let flags = vword(request, 12, 4)
-    // tvmm does not offer BYPASS_CONFIG. Until it does, no attach flag exists.
-    guard flags == 0 else { return 4 }
+    // VIRTIO_IOMMU_ATTACH_F_BYPASS is the only defined flag and exists only
+    // once BYPASS_CONFIG is negotiated.
+    guard flags & ~1 == 0, flags == 0 || bypassConfigNegotiated else { return 4 }
+    let wantsBypass = flags & 1 != 0
     for byte in request[16..<20] where byte != 0 { return 4 }
     guard domain >= domainStart, domain <= domainEnd else { return 5 }
     guard endpointExists(endpoint) else { return 6 }
@@ -314,6 +322,7 @@ public struct VirtioIommuMachine {
       }
     }
     if let index = next.firstIndex(where: { $0.translations.id == UInt64(domain) }) {
+      guard next[index].bypass == wantsBypass else { return 4 }
       guard !next[index].endpoints.contains(endpoint), next[index].endpoints.count < 256 else {
         return 8
       }
@@ -329,7 +338,8 @@ public struct VirtioIommuMachine {
     } else {
       guard next.count < 64 else { return 8 }
       var created = VirtioIommuDomainState(
-        id: domain, pageSize: pageSize, maxMappings: maxMappingsPerDomain, ram: ram)
+        id: domain, pageSize: pageSize, maxMappings: maxMappingsPerDomain, ram: ram,
+        bypass: wantsBypass)
       created.endpoints.append(endpoint)
       created.endpointReservations[endpoint] = properties
       created.endpointMmioApertures[endpoint] = apertures
@@ -370,6 +380,7 @@ public struct VirtioIommuMachine {
   /// attach/detach/map/unmap snapshot.
   public mutating func command(
     _ request: [UInt8], mapUnmapNegotiated: Bool, mmioNegotiated: Bool = false,
+    bypassConfigNegotiated: Bool = false,
     endpointExists: (UInt32) -> Bool,
     reservedMemory: (UInt32) -> [VirtioIommuReservedMemory] = { _ in [] },
     mmioApertures: (UInt32) -> [VirtioIommuMemoryAperture] = { _ in [] },
@@ -389,8 +400,8 @@ public struct VirtioIommuMachine {
     switch type {
     case 1:
       return attach(
-        request, endpointExists: endpointExists, reservedMemory: reservedMemory,
-        mmioApertures: mmioApertures, install: install)
+        request, bypassConfigNegotiated: bypassConfigNegotiated, endpointExists: endpointExists,
+        reservedMemory: reservedMemory, mmioApertures: mmioApertures, install: install)
     case 2:
       return detach(request, endpointExists: endpointExists, install: install)
     case 3, 4:
@@ -398,6 +409,9 @@ public struct VirtioIommuMachine {
       let domain = UInt32(vword(request, 4, 4))
       guard domain >= domainStart, domain <= domainEnd else { return 5 }
       guard let index = domainIndex(domain) else { return 6 }
+      // MAP and UNMAP are invalid on a bypass domain: identity translation
+      // is the domain's whole meaning, not a mapping to edit.
+      guard !domains[index].bypass else { return 4 }
       let start = vword(request, 8, 8)
       let end = vword(request, 16, 8)
       guard start >= inputStart, end <= inputEnd else { return 5 }
@@ -483,8 +497,8 @@ public struct VirtioIommuFault: Equatable, Sendable {
   }
 }
 
-// Virtio 1.3 §5.13. One request queue and one event queue. Bypass is not
-// advertised: unattached endpoints have no DMA authority. PROBE is advertised
+// Virtio 1.3 §5.13. One request queue and one event queue. BYPASS_CONFIG is
+// advertised with unattached endpoints initially outside bypass mode. PROBE is advertised
 // with the fixed 512-byte property window used by the reference virtio
 // implementation; MMIO mappings are advertised and accepted only inside exact
 // machine-authorized page-granular apertures. Faults enter only through
@@ -509,7 +523,7 @@ public struct VirtioIOMMU {
     else { return nil }
     let backend = IommuBackend(host, machine: machine)
     var config: [UInt8] = []
-    for _ in 0..<36 { config.append(0) }
+    for _ in 0..<40 { config.append(0) }
     Self.putConfig(&config, 0, pageSize, 8)
     Self.putConfig(&config, 8, inputStart, 8)
     Self.putConfig(&config, 16, inputEnd, 8)
@@ -520,9 +534,9 @@ public struct VirtioIOMMU {
     guard
       let function = VirtioPCIFunction(
         device: 23, classCode: 0xff0000,
-        features: (1 << 32) | 1 | 2 | 4 | 16 | 32,
+        features: (1 << 32) | 1 | 2 | 4 | 16 | 32 | 64,
         queues: [queueSize, queueSize], vectors: vectors,
-        configLength: 36, backend: backend)
+        configLength: 40, backend: backend)
     else { return nil }
     self.backend = backend
     self.function = function
@@ -558,7 +572,8 @@ public struct VirtioIOMMU {
 
   static func transfer(
     segments: [Segment], host: any IommuHost, machine: inout VirtioIommuMachine,
-    mapUnmapNegotiated: Bool, probeNegotiated: Bool = false, mmioNegotiated: Bool = false
+    mapUnmapNegotiated: Bool, probeNegotiated: Bool = false, mmioNegotiated: Bool = false,
+    bypassConfigNegotiated: Bool = false
   ) -> QueueTransfer {
     var writable = false
     var writableSpace: UInt64 = 0
@@ -594,6 +609,7 @@ public struct VirtioIOMMU {
       guard writableSpace >= 4,
         let status = machine.command(
           request, mapUnmapNegotiated: mapUnmapNegotiated, mmioNegotiated: mmioNegotiated,
+          bypassConfigNegotiated: bypassConfigNegotiated,
           endpointExists: host.endpointExists, reservedMemory: host.reservedMemory(for:),
           mmioApertures: host.mmioApertures(for:), install: host.installTranslations)
       else { return .complete(0) }
@@ -655,6 +671,7 @@ private final class IommuBackend: VirtioPCIBackend {
   var mapUnmapNegotiated = false
   var probeNegotiated = false
   var mmioNegotiated = false
+  var bypassConfigNegotiated = false
   var ram: GuestAperture { host.ram }
 
   init(_ host: any IommuHost, machine: VirtioIommuMachine) {
@@ -686,6 +703,7 @@ private final class IommuBackend: VirtioPCIBackend {
     mapUnmapNegotiated = false
     probeNegotiated = false
     mmioNegotiated = false
+    bypassConfigNegotiated = false
     return true
   }
 
@@ -703,6 +721,7 @@ private final class IommuBackend: VirtioPCIBackend {
     mapUnmapNegotiated = accepted & 4 != 0
     probeNegotiated = accepted & 16 != 0
     mmioNegotiated = accepted & 32 != 0
+    bypassConfigNegotiated = accepted & 64 != 0
     // A fault that arrived before DRIVER_OK was kept: the driver's event
     // buffers are the device's to use from now.
     let ready = function?.common.transport.ready() ?? false
@@ -723,7 +742,7 @@ private final class IommuBackend: VirtioPCIBackend {
         VirtioIOMMU.transfer(
           segments: $0, host: host, machine: &machine,
           mapUnmapNegotiated: mapUnmapNegotiated, probeNegotiated: probeNegotiated,
-          mmioNegotiated: mmioNegotiated)
+          mmioNegotiated: mmioNegotiated, bypassConfigNegotiated: bypassConfigNegotiated)
       },
       interrupt: { delivered = function.queueInterrupt(0) })
     requestPump = pump
@@ -802,5 +821,11 @@ private final class IommuBackend: VirtioPCIBackend {
     return value
   }
 
-  func writeConfig(offset: Int, width: Int, value: UInt64) -> Bool { false }
+  func writeConfig(offset: Int, width: Int, value: UInt64) -> Bool {
+    // BYPASS_CONFIG makes exactly one configuration byte writable. Its value
+    // is architectural only as zero or one; other fields remain immutable.
+    guard bypassConfigNegotiated, offset == 36, width == 1, value <= 1 else { return false }
+    configuration[36] = UInt8(value)
+    return true
+  }
 }
