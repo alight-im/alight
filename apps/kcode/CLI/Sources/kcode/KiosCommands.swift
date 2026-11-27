@@ -117,6 +117,11 @@ struct KiosBuild: AsyncParsableCommand {
   var excluded: [String] = []
 
   @Option(
+    name: .customLong("only"),
+    help: "Build only this framework package and the KiOS packages it depends on (repeat for more).")
+  var included: [String] = []
+
+  @Option(
     help: "Where the build is headed, as an xcodebuild -destination specifier (default: the host). A cross build's modules land in usr/lib/kios/<triple>.")
   var destination: String?
 
@@ -130,14 +135,20 @@ struct KiosBuild: AsyncParsableCommand {
     let buildDestination = try destination.map(Destination.init(specifier:))
     let flags = swiftFlags.flatMap { ["-Xswiftc", $0] } + cFlags.flatMap { ["-Xcc", $0] }
     let target = buildDestination?.targetTriple ?? "the host"
-    print("Building \(tree.packages.count) packages (\(configuration.rawValue), \(target)) from \(tree.url.path) into \(sdk.path)")
-    let unknown = excluded.filter { name in !tree.packages.contains { $0.lastPathComponent == name } }
+    let selection = included.isEmpty ? "\(tree.packages.count) packages" : "\(Set(included).count) requested packages"
+    print("Building \(selection) (\(configuration.rawValue), \(target)) from \(tree.url.path) into \(sdk.path)")
+    let unknown = (excluded + included).filter { name in !tree.packages.contains { $0.lastPathComponent == name } }
     guard unknown.isEmpty else {
       throw ValidationError("not packages of the tree: \(unknown.joined(separator: ", "))")
     }
+    let contradictory = Set(excluded).intersection(Set(included))
+    guard contradictory.isEmpty else {
+      throw ValidationError("packages cannot be both included and excluded: \(contradictory.sorted().joined(separator: ", "))")
+    }
     let built = try await tree.build(
       into: sdk, using: driver, configuration: configuration, buildSystem: parsedBuildSystem,
-      toolchain: toolchain, extraSwiftFlags: flags, excluding: Set(excluded), destination: buildDestination)
+      toolchain: toolchain, extraSwiftFlags: flags, excluding: Set(excluded),
+      including: included.isEmpty ? nil : Set(included), destination: buildDestination)
     print("Built \(built.count) packages; SDK at \(sdk.path)")
   }
 }
