@@ -9,7 +9,7 @@ public struct ImageNotes {
   public fileprivate(set) var profile: Range<Int>?
 
   fileprivate mutating func capture(_ kind: UInt32, _ extent: Range<Int>) -> Bool {
-    guard (1...7).contains(kind) else { return true }
+    guard (1...7).contains(kind) else { return false }
     guard !extent.isEmpty else { return false }
     switch kind {
     case 1 where buildID == nil && extent.count == 32: buildID = extent
@@ -143,7 +143,7 @@ func inspectLayout(
   }
   guard order.seen, mappedEntry, notes.buildID != nil,
     notes.entitlements != nil, notes.train != nil, notes.target != nil, notes.profile != nil,
-    !finalized || notes.finalizer != nil
+    finalized || notes.finalizer == nil, !finalized || notes.finalizer != nil
   else { return nil }
   let programs = start..<end
   switch r.findMetadataSection(".tirload", programs: programs, unloaded: false) {
