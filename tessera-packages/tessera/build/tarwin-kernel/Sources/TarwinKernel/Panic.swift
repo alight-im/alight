@@ -1,5 +1,6 @@
 import TarwinBoot
 import TarwinImage
+import TarwinKernelFirmware
 import TarwinMM
 import TarwinPanic
 import TarwinPanicEntry
@@ -35,6 +36,12 @@ struct PanicComposition {
   /// first-thread and exception stacks, then the placed ones.
   var stacks: (UInt64, UInt64, UInt64, UInt64, UInt64, UInt64, UInt64, UInt64) =
     (0, 0, 0, 0, 0, 0, 0, 0)
+  /// The validated x64 ACPI reset register: 0 for none, 1 for a
+  /// memory-mapped byte at `resetAddress` (already a device-mapping virtual
+  /// address) and 2 for a system-I/O port at `resetAddress`.
+  var resetSpace: UInt8 = 0
+  var resetValue: UInt8 = 0
+  var resetAddress: UInt64 = 0
   /// The cause the panic sequence published, as it encoded it.
   var cause: (UInt64, UInt64, UInt64, UInt64, UInt64, UInt64, UInt64, UInt64) =
     (0, 0, 0, 0, 0, 0, 0, 0)
@@ -87,6 +94,58 @@ func establishPanicPath(
     storage.exceptionStackTop, placed.threadStackBase, placed.threadStackTop,
     placed.exceptionStackBase, placed.exceptionStackTop
   )
+  #if arch(x86_64)
+    // Firmware's explicit reset mechanism. A system-memory register is a
+    // device register, not direct-map memory: map it once here, while the
+    // allocator and table storage exist, so the panic path itself only
+    // writes one byte. If the register is absent, malformed or cannot be
+    // mapped, the architecture's legacy reset sequence remains.
+    if info.rsdp != 0, let direct = layout.directMapAddress(physical: 0),
+      let directBase = UnsafePointer<UInt8>(bitPattern: UInt(direct)),
+      let reset = acpiResetRegister(
+        rsdp: info.rsdp, in: DirectMappedBytes(base: directBase, count: layout.directMapBytes))
+    {
+      switch reset.space {
+      case .systemIO:
+        state.resetSpace = 2
+        state.resetAddress = reset.address
+        state.resetValue = reset.value
+      case .systemMemory:
+        // The register must be MMIO, never memory the map hands to the
+        // allocator or retains for firmware or the boot. Firmware normally
+        // describes its aperture as reserved or leaves it in a hole; any
+        // other ownership refuses the register rather than letting a panic
+        // write corrupt memory.
+        var covered = false
+        var coveredKind = PhysicalMemoryMapKind.reserved.rawValue
+        if let mapVirtual = layout.directMapAddress(physical: info.mapAddress),
+          let map = UnsafeRawPointer(bitPattern: UInt(mapVirtual))
+        {
+          var index = 0
+          while index < Int(info.mapCount) {
+            let base = UInt64(
+              littleEndian: map.loadUnaligned(fromByteOffset: index * 32, as: UInt64.self))
+            let length = UInt64(
+              littleEndian: map.loadUnaligned(fromByteOffset: index * 32 + 8, as: UInt64.self))
+            if reset.address >= base && reset.address - base < length {
+              covered = true
+              coveredKind = UInt32(
+                littleEndian: map.loadUnaligned(fromByteOffset: index * 32 + 16, as: UInt32.self))
+              break
+            }
+            index += 1
+          }
+        }
+        if !covered || coveredKind == PhysicalMemoryMapKind.reserved.rawValue,
+          let mapped = mapDeviceRegisters(record, physical: reset.address, bytes: 1)
+        {
+          state.resetSpace = 1
+          state.resetAddress = mapped
+          state.resetValue = reset.value
+        }
+      }
+    }
+  #endif
   if let mapVirtual = layout.directMapAddress(physical: info.mapAddress),
     let map = UnsafeRawPointer(bitPattern: UInt(mapVirtual))
   {
@@ -344,9 +403,25 @@ public func panicPlatformWriteRecord(_ cause: UnsafePointer<UInt8>, _ count: Int
 @_cdecl("tarwin_panic_platform_write_kernel_dump")
 public func panicPlatformWriteKernelDump() -> Bool { false }
 
-/// Warm reset through firmware; returns if firmware refuses.
+/// Warm reset through firmware; returns if firmware refuses. x64 uses the
+/// validated ACPI reset register first when the memory stage established
+/// one; the architecture's legacy reset sequence remains the fallback.
 @_cdecl("tarwin_panic_platform_reset")
-public func panicPlatformReset() { archReset() }
+public func panicPlatformReset() {
+  #if arch(x86_64)
+    if let state = panicComposition() {
+      switch state.pointee.resetSpace {
+      case 1:
+        store8(state.pointee.resetAddress, UInt32(state.pointee.resetValue))
+      case 2:
+        portWrite8(UInt32(state.pointee.resetAddress), UInt32(state.pointee.resetValue))
+      default:
+        break
+      }
+    }
+  #endif
+  archReset()
+}
 
 @_cdecl("tarwin_panic_platform_halt")
 public func panicPlatformHalt() { stopProcessor() }
