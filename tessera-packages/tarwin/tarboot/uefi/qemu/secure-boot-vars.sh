@@ -32,10 +32,12 @@ umask 077
 openssl req -new -x509 -newkey rsa:2048 -keyout "$out/db.key" -out "$out/db.crt" \
   -nodes -days 3650 -subj "/CN=tarboot-qemu-test-db/" 2>/dev/null
 guid=$(python3 -c 'import uuid; print(uuid.uuid4())')
-virt-fw-vars -i "$template" --add-db "$guid" "$out/db.crt" -o "$out/vars.fd" >&2
 # The store the test hands to firmware must enforce Secure Boot already:
-# tarboot refuses a machine whose Secure Boot is off, so a template that
-# merely allows it is not enough.
+# tarboot refuses a machine whose Secure Boot is off. Templates formatted
+# before edk2 made the variable's absence mean enabled carry it explicitly;
+# newer ones do not, so the script writes it either way.
+virt-fw-vars -i "$template" --add-db "$guid" "$out/db.crt" --set-true SecureBootEnable \
+  -o "$out/vars.fd" >&2
 virt-fw-vars -i "$out/vars.fd" -p 2>/dev/null | grep -q 'SecureBootEnable *: bool: ON' || {
   echo "secure-boot-vars.sh: $template does not enforce Secure Boot" >&2
   echo "secure-boot-vars.sh: use the AAVMF_VARS.ms.fd of a qemu-efi-aarch64 package" >&2
