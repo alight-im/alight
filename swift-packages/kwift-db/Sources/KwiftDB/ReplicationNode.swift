@@ -405,8 +405,15 @@ public actor ReplicationNode {
       nextIndex[sender] = try Self.incremented(last)
       try await advanceCommitIndex()
     } else {
-      let backedUp = last < lastIndex ? last : lastIndex
-      nextIndex[sender] = try Self.incremented(backedUp)
+      // The rejected append's previous entry conflicts, so the retry must
+      // start strictly before it. The follower's `last` alone is not enough:
+      // when its newest entries are from an older term, `last` is at or past
+      // the rejected index and the same append would be refused forever.
+      var next = try Self.incremented(min(last, lastIndex))
+      if let current = nextIndex[sender], current > (try Self.incremented(.zero)) {
+        next = min(next, try Self.decremented(current))
+      }
+      nextIndex[sender] = next
       try await sendAppend(to: sender, at: date)
     }
   }

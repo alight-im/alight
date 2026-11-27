@@ -165,7 +165,11 @@ private struct ValueReader {
   /// Converts a collection length only after checking it fits this process.
   private mutating func readCount() throws -> Int {
     let length = try readVarint()
-    guard length <= UInt64(Int.max) else { throw KwiftDBError.invalidEncoding("collection is too large") }
+    // Every element takes at least one byte: a count past what is left is
+    // malformed, and reserving for it would trap on untrusted input.
+    guard length <= UInt64(data.count - offset) else {
+      throw KwiftDBError.invalidEncoding("collection is larger than its input")
+    }
     return Int(length)
   }
 

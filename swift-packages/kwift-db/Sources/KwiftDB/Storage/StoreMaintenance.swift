@@ -111,9 +111,12 @@ extension Store {
     var proposed = manifest
     var retiredTables: [SortedTable] = []
     var retiredLogs: [DatabaseUInt] = []
+    var flushed: FrozenMemory?
     switch job.work {
     case .flush:
-      retiredLogs = frozen.removeFirst().logs
+      let memory = frozen.removeFirst()
+      flushed = memory
+      retiredLogs = memory.logs
     case .compact(let inputs, _):
       let numbers = Set(inputs.map(\.number))
       retiredTables = tables.filter { numbers.contains($0.record.number) }
@@ -121,7 +124,16 @@ extension Store {
     }
     proposed.tables = Self.sortedRecords(proposed.tables + written.map(\.record))
     proposed.log = firstLiveLog
-    try ManifestFile.store(proposed, in: directory)
+    do {
+      try ManifestFile.store(proposed, in: directory)
+    } catch {
+      // Not installed: the flushed memory still holds the only copy of its
+      // writes (its table is about to be discarded), so it goes back for
+      // the next flush to retry.
+      if let flushed { frozen.insert(flushed, at: 0) }
+      for table in opened { try? table.close() }
+      throw error
+    }
     manifest = proposed
     let retiredNumbers = Set(retiredTables.map(\.record.number))
     tables = Self.newestFirst(tables.filter { !retiredNumbers.contains($0.record.number) } + opened)
