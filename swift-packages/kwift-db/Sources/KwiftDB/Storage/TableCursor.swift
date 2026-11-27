@@ -9,6 +9,8 @@ struct TableCursor {
 
   /// The entry under the cursor, or nil past the last one.
   mutating func current(cache: inout KeptBlocks) throws -> Entry? {
+    // An unavailable table has no blocks to walk; its keys must not read as absent.
+    if let error = table.unavailableError() { throw error }
     while index >= entries.count {
       guard block < table.blockCount else { return nil }
       entries = try table.entries(inBlock: block, cache: &cache)

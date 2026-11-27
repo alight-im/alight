@@ -59,7 +59,7 @@ struct StoreSalvageTests {
     #expect(try Store.damagedTables(in: checkpoint).map(\.number) == [number])
   }
 
-  @Test("a corrupt filter block stops the database opening, and salvage loses nothing")
+  @Test("a corrupt filter block is salvaged with nothing lost")
   func salvageCorruptFilter() async throws {
     let root = FileManager.default.temporaryDirectory.appending(path: "salvage-\(UUID().uuidString)")
     defer { Self.remove(root) }
@@ -76,7 +76,10 @@ struct StoreSalvageTests {
     let footer = bytes.suffix(24)
     let filterOffset = footer.prefix(4).reduce(0) { $0 << 8 | Int($1) }
     try Self.flip(byteAt: filterOffset + 2, in: tableURL)
-    #expect(throws: KwiftDBError.self) { _ = try Database(directory: root) }
+    // The database still opens: the table is read without its filter.
+    let opened = try Database(directory: root)
+    #expect(await opened.knownDamage().map(\.kind) == [.filter])
+    try await opened.close()
 
     let found = try Store.damagedTables(in: root)
     #expect(found.map(\.number) == [number])
@@ -114,7 +117,10 @@ struct StoreSalvageTests {
     let zeroEnd = indexOffset + indexLength - min(indexLength / 4, 200)
     bytes.replaceSubrange(zeroStart..<zeroEnd, with: Data(count: zeroEnd - zeroStart))
     try bytes.write(to: tableURL)
-    #expect(throws: KwiftDBError.self) { _ = try Database(directory: root) }
+    // The database still opens, with the table unavailable until salvaged.
+    let opened = try Database(directory: root)
+    #expect(await opened.knownDamage().map(\.kind) == [.unavailable])
+    try await opened.close()
 
     let found = try #require(try Store.damagedTables(in: root).first)
     #expect(found.number == number)

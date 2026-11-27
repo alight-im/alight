@@ -9,7 +9,12 @@ import Foundation
 internal final class SortedTable {
   let record: TableRecord
   let size: UInt64
-  private let file: StorageFile
+  /// Nil only for an unavailable table, which has no readable file.
+  private let file: StorageFile?
+  /// Why the table cannot be read at all (its footer or index is
+  /// unreadable), for a table the store keeps in place so reads that reach
+  /// its keys fail instead of skipping them.
+  let unavailable: String?
   /// Nil only for a table opened for salvage whose filter block is
   /// unreadable: every key may then be in it.
   private let filter: BloomFilter?
@@ -19,9 +24,10 @@ internal final class SortedTable {
   private let format: TableCodec.Format
 
   private init(
-    record: TableRecord, size: UInt64, file: StorageFile, filter: BloomFilter?, filterFailure: String? = nil,
-    handles: [BlockHandle], format: TableCodec.Format
+    record: TableRecord, size: UInt64, file: StorageFile?, filter: BloomFilter?, filterFailure: String? = nil,
+    handles: [BlockHandle], format: TableCodec.Format, unavailable: String? = nil
   ) {
+    self.unavailable = unavailable
     self.record = record
     self.size = size
     self.file = file
@@ -186,12 +192,46 @@ internal final class SortedTable {
     }
   }
 
+  /// A table that cannot be read, kept in its level so every read reaching
+  /// its keys fails rather than silently missing them.
+  static func unavailable(record: TableRecord, reason: String) -> SortedTable {
+    SortedTable(record: record, size: 0, file: nil, filter: nil, handles: [], format: .v2, unavailable: reason)
+  }
+
+  /// The error every read of an unavailable table throws.
+  func unavailableError() -> KwiftDBError? {
+    unavailable.map { KwiftDBError.corruptStorage("table \(record.number) is damaged and its keys cannot be read: \($0)") }
+  }
+
+  /// Opens a table just written and checks every block's checksum, so a
+  /// table the disk did not store faithfully never enters the manifest.
+  /// Opening checks the footer, filter and index; the data blocks are read
+  /// raw and checked without being decoded, which keeps the read-back cheap
+  /// next to the writes it runs beside.
+  ///
+  /// - Throws: `KwiftDBError.corruptStorage` naming the table when a block
+  ///   fails its checksum.
+  static func readBack(_ record: TableRecord, at url: URL) throws {
+    let table = try open(record: record, at: url)
+    do {
+      guard let file = table.file else { throw KwiftDBError.corruptStorage("table \(record.number) has no file") }
+      for handle in table.handles {
+        _ = try readCheckedBlock(file, offset: handle.offset, length: handle.length)
+      }
+    } catch {
+      try table.close()
+      throw KwiftDBError.corruptStorage("table \(record.number) failed its read-back after writing: \(error)")
+    }
+    try table.close()
+  }
+
   /// Returns the newest version of `key` visible at `snapshot`.
   func find(
     _ key: [UInt8],
     at snapshot: DatabaseUInt,
     cache: inout KeptBlocks
   ) throws -> Version? {
+    if let error = unavailableError() { throw error }
     if let filter, !filter.mayContain(key) { return nil }
     var index = firstBlock(whoseLastKeyIsAtLeast: key)
     while index < handles.count {
@@ -214,6 +254,7 @@ internal final class SortedTable {
     cache: inout KeptBlocks
   ) throws -> [Entry] {
     guard start.lexicographicallyPrecedes(end) else { return [] }
+    if let error = unavailableError() { throw error }
     var result: [Entry] = []
     var index = firstBlock(whoseLastKeyIsAtLeast: start)
     while index < handles.count {
@@ -234,7 +275,8 @@ internal final class SortedTable {
 
   /// Reads one data block's entries in table order, for merges that stream.
   func entries(inBlock number: Int, cache: inout KeptBlocks) throws -> [Entry] {
-    try readEntries(in: number, cache: &cache)
+    if let error = unavailableError() { throw error }
+    return try readEntries(in: number, cache: &cache)
   }
 
   /// The last key of data block `number`, inclusive: with the previous
@@ -243,6 +285,7 @@ internal final class SortedTable {
 
   /// Reads every entry in table order.
   func allEntries(cache: inout KeptBlocks) throws -> [Entry] {
+    if let error = unavailableError() { throw error }
     var result: [Entry] = []
     for index in handles.indices {
       result.append(contentsOf: try readEntries(in: index, cache: &cache))
@@ -251,7 +294,7 @@ internal final class SortedTable {
   }
 
   /// Closes the table's read handle after it leaves the manifest.
-  func close() throws { try file.close() }
+  func close() throws { try file?.close() }
 
   private func firstBlock(whoseLastKeyIsAtLeast key: [UInt8]) -> Int {
     var lower = 0
@@ -268,7 +311,8 @@ internal final class SortedTable {
   }
 
   private func readEntries(in number: Int, cache: inout KeptBlocks) throws -> [Entry] {
-    try cache.entries(table: record.number, number: number, handle: handles[number], file: file, format: format)
+    guard let file else { throw unavailableError() ?? KwiftDBError.corruptStorage("table \(record.number) has no file") }
+    return try cache.entries(table: record.number, number: number, handle: handles[number], file: file, format: format)
   }
 
   /// The index of the first entry in `entries` whose key is not before `key`.

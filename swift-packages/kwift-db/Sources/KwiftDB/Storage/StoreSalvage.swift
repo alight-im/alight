@@ -59,6 +59,7 @@ extension Store {
       if !kept.isEmpty {
         let newNumber = manifest.takeFileNumber()
         let written = try SortedTable.write(entries: kept, level: record.level, number: newNumber, at: tableURL(directory, number: newNumber))
+        try SortedTable.readBack(written.record, at: tableURL(directory, number: newNumber))
         manifest.tables.append(written.record)
       }
       manifest.tables = sortedRecords(manifest.tables)
