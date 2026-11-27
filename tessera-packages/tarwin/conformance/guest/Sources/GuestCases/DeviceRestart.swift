@@ -1193,10 +1193,15 @@
     context.capture.note("slowest-restart-milliseconds", slowest)
     context.capture.note("run-nanoseconds", elapsed)
     context.capture.note("operation-nanoseconds", elapsed / UInt64(totalOperations))
+  context.completeBehavior()
   }
 
   func deviceRestartCases() -> [GuestCase] {
-    [GuestCase("device.restart-under-load") { context in restartUnderLoad(&context) }]
+    [GuestCase("device.restart-under-load") { context in
+      measuredCaseBehavior(
+        &context, rowKind: "device-behavior", health: "tarwin-device-health",
+        behavior: "restart-under-load-with-fault-injection", restartUnderLoad)
+    }]
   }
 
 #else
