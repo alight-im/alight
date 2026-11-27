@@ -37,6 +37,13 @@ public struct AgentConfiguration: Sendable {
   /// public address the device can't see on its own interfaces, such as
   /// an EC2 Elastic IP. Local interface addresses are added automatically.
   public var publicEndpoints: [Endpoint]
+  /// Resolvers Magic DNS may forward to beyond the enrollment's own
+  /// upstreams — the nameservers the host had before the resolver
+  /// integration pointed everything at Magic DNS. They are the upstreams
+  /// of last resort: an enrollment whose upstreams are empty or wrong must
+  /// never cost the host ordinary resolution, because the mesh itself
+  /// depends on that resolution for rendezvous.
+  public var fallbackUpstreams: [Endpoint] = []
   /// The ACS key authority this device's credentials come from. Present
   /// when the device holds an ACS enrollment (in the state directory):
   /// transport pair keys rotate hourly through the authority, and the
@@ -277,8 +284,11 @@ public actor MeshAgent {
     }
 
     let registry = NameRegistry()
-    let upstreams = enrollment.config.dns.upstreams.map {
+    var upstreams = enrollment.config.dns.upstreams.map {
       Endpoint(host: $0, port: 53)
+    }
+    for fallback in configuration.fallbackUpstreams where !upstreams.contains(fallback) {
+      upstreams.append(fallback)
     }
     let dns = MagicDNSServer(registry: registry, upstreams: upstreams)
     try await dns.bind(
