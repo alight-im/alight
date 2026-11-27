@@ -295,3 +295,112 @@ private func withMemorySpace(
   }
 }
 
+
+@Test func compressedMemoryObjectsCloneResolveAndReleaseSafely() {
+  withMemorySpace { space in
+    var compressedBytes = [UInt8](repeating: 0, count: 4096)
+    var compressedSlots = [CompressedSlot](repeating: .init(), count: 4)
+    compressedBytes.withUnsafeMutableBufferPointer { poolStorage in
+      compressedSlots.withUnsafeMutableBufferPointer { slotBuffer in
+        guard var pool = CompressedSegment(identity: 23, storage: poolStorage, slots: slotBuffer) else {
+          Issue.record("compressed pool")
+          return
+        }
+        guard let object = space.create(kind: .anonymous, pages: 2) else {
+          Issue.record("create compressed object")
+          return
+        }
+        let inputMemory = UnsafeMutablePointer<UInt8>.allocate(capacity: 4096)
+        defer { inputMemory.deallocate() }
+        for i in 0..<4096 { inputMemory[i] = 0x61 }
+        let input = UnsafeRawBufferPointer(start: inputMemory, count: 4096)
+        let initialWrite = space.write(object, offset: 0, from: input)
+        let tagSet = space.setMemoryTag(object, page: 0, granule: 0, tag: 5)
+        #expect(initialWrite && tagSet)
+
+        let scratchMemory = UnsafeMutablePointer<UInt8>.allocate(capacity: 4224)
+        defer { scratchMemory.deallocate() }
+        let scratch = UnsafeMutableBufferPointer(start: scratchMemory, count: 4224)
+        var table = TestTable()
+        let compressed = space.compressPage(
+          object, page: 0, tagged: true, scratch: scratch, pool: &pool, table: &table)
+        let compressedState = space.pageCompressed(object, page: 0)
+        let residentState = space.pageDebugState(object, page: 0)?.resident
+        #expect(compressed && compressedState == true && residentState == false)
+
+        let outputMemory = UnsafeMutablePointer<UInt8>.allocate(capacity: 16)
+        defer { outputMemory.deallocate() }
+        for i in 0..<16 { outputMemory[i] = 0 }
+        let output = UnsafeMutableRawBufferPointer(start: outputMemory, count: 16)
+        let unresolvedRead = space.read(object, offset: 0, into: output)
+        let unresolvedWrite = space.write(object, offset: 0, from: input)
+        let unresolvedPin = space.pin(object, pageRange: 0..<1)
+        let unresolvedDecommit = space.decommit(object, pageRange: 0..<1)
+        #expect(!unresolvedRead && !unresolvedWrite && !unresolvedPin && !unresolvedDecommit)
+
+        let plainClone = space.clone(object)
+        #expect(plainClone == nil)
+        guard let clone = space.clone(object, compressedPool: &pool) else {
+          Issue.record("compressed clone")
+          return
+        }
+        let cloneCompressed = space.pageCompressed(clone, page: 0)
+        let originalDestroyed = space.destroy(object, compressedPool: &pool)
+        #expect(cloneCompressed == true && originalDestroyed)
+
+        let restored = space.decompressPage(clone, page: 0, scratch: scratch, pool: &pool)
+        let restoredState = space.pageCompressed(clone, page: 0)
+        outputMemory[0] = 0
+        let restoredRead = space.read(clone, offset: 0, into: output)
+        let restoredTag = space.memoryTag(clone, page: 0, granule: 0)
+        #expect(restored && restoredState == false && restoredRead)
+        #expect(outputMemory[0] == 0x61 && restoredTag == 5)
+
+        let recompressed = space.compressPage(
+          clone, page: 0, tagged: true, scratch: scratch, pool: &pool, table: &table)
+        outputMemory[0] = 0
+        let transparentRead = space.read(
+          clone, offset: 0, into: output, scratch: scratch, compressedPool: &pool)
+        #expect(recompressed && transparentRead && outputMemory[0] == 0x61)
+
+        inputMemory[0] = 0x62
+        let transparentWrite = space.write(
+          clone, offset: 0, from: UnsafeRawBufferPointer(start: inputMemory, count: 1),
+          scratch: scratch, compressedPool: &pool)
+        outputMemory[0] = 0
+        let writtenRead = space.read(clone, offset: 0, into: output)
+        #expect(transparentWrite && writtenRead && outputMemory[0] == 0x62)
+
+        let pinned = space.pin(
+          clone, pageRange: 0..<1, scratch: scratch, compressedPool: &pool)
+        let unpinned = space.unpin(clone, pageRange: 0..<1)
+        #expect(pinned && unpinned)
+
+        let compressedForDecommit = space.compressPage(
+          clone, page: 0, tagged: true, scratch: scratch, pool: &pool, table: &table)
+        let compressedDecommit = space.decommit(clone, pageRange: 0..<1, compressedPool: &pool)
+        outputMemory[0] = 0xaa
+        let decommittedRead = space.read(clone, offset: 0, into: output)
+        #expect(compressedForDecommit && compressedDecommit)
+        #expect(decommittedRead && outputMemory[0] == 0)
+
+        inputMemory[0] = 0x62
+        let rewrite = space.write(
+          clone, offset: 0, from: UnsafeRawBufferPointer(start: inputMemory, count: 1))
+        let untaggedScratch = UnsafeMutableBufferPointer(start: scratchMemory, count: 4096)
+        let compressedForVolatile = space.compressPage(
+          clone, page: 0, tagged: false, scratch: untaggedScratch, pool: &pool, table: &table)
+        let volatileMarked = space.markPurgeable(clone, volatile: true)
+        let volatileDiscarded = space.discardVolatile(clone, compressedPool: &pool)
+        let volatileSurvived = space.markPurgeable(clone, volatile: false)
+        #expect(rewrite)
+        #expect(compressedForVolatile)
+        #expect(volatileMarked == true)
+        #expect(volatileDiscarded == 1 && volatileSurvived == false)
+
+        let destroyedClone = space.destroy(clone, compressedPool: &pool)
+        #expect(destroyedClone)
+      }
+    }
+  }
+}
