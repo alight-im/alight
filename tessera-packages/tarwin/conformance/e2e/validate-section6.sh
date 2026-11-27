@@ -76,7 +76,7 @@ recovery	soc	aarch64	run	recovery-boot-set-probe
 recovery	soc	rv64	run	recovery-boot-set-probe
 recovery	uefi	aarch64	boundary	recovery-boot-set-probe-has-no-uefi-chain
 recovery	uefi	rv64	boundary	recovery-boot-set-probe-has-no-uefi-chain
-recovery	uefi	x64	boundary	recovery-boot-set-kernel-has-no-x64-entry
+recovery	uefi	x64	boundary	recovery-boot-set-probe-has-no-complete-x64-chain
 MATRIX
 }
 
@@ -110,33 +110,68 @@ case_target_listed() {  # <file> <target>
     grep -Eq "^[[:space:]]*([[:alnum:]_-]+[[:space:]]*\\|[[:space:]]*)*$2([[:space:]]*\\|[[:space:]]*[[:alnum:]_-]+)*[[:space:]]*\\)" "$1"
 }
 
+# Whether the recovery kernel has an x64 entry: 0 when it does, 1 while it
+# does not, 2 when the source evidence needed for the answer is absent.
+recovery_kernel_has_x64_entry() {  # <build.sh> <x64 Entry.S>
+    local build=$1 entry=$2
+    [[ -f $build ]] || return 2
+    if case_target_listed "$build" x64 || [[ -f $entry ]]; then
+        return 0
+    fi
+    return 1
+}
+
+# Whether the recovery boot-set probe has a UEFI chain: 0 when it does, 1
+# while it does not, 2 when the source evidence needed for the answer is
+# absent.
+recovery_probe_has_uefi_chain() {  # <run.sh> <probe directory>
+    local runner=$1 directory=$2 candidate
+    [[ -f $runner ]] || return 2
+    if grep -Eq '(^|[[:space:](|])uefi\)' "$runner"; then
+        return 0
+    fi
+    for candidate in "$directory"/*[Uu][Ee][Ff][Ii]*; do
+        [[ -e $candidate ]] && return 0
+    done
+    return 1
+}
+
 # Whether the implementation boundary a matrix row records is still the
-# tree's boundary: 0 while it is, 1 when the tree shows the missing piece,
-# 2 when the evidence itself is absent. These probes are source-level
-# capability probes only; they build nothing and never substitute harness
-# code for tarboot's test kernel or platform stand-in.
+# tree's boundary: 0 while it is, 1 when the tree shows every missing piece
+# the row depends on, 2 when the evidence itself is absent. These probes are
+# source-level capability probes only; they build nothing and never substitute
+# harness code for tarboot's test kernel or platform stand-in.
 boundary_current() {  # <detail>
-    local detail=$1 tarboot recovery_build recovery_x64 recovery_run recovery_dir candidate
-    tarboot=$here/../../tarboot
+    local detail=$1 recovery_build recovery_x64 recovery_run recovery_dir
+    local kernel_state chain_state
     recovery_build=$here/../../tarwin-panic/recovery/RecoveryBootSet/build.sh
     recovery_x64=$here/../../tarwin-panic/recovery/RecoveryBootSet/x64/Entry.S
     recovery_run=$here/../../tarwin-panic/recovery/RecoveryBootSet/run.sh
     recovery_dir=$here/../../tarwin-panic/recovery/RecoveryBootSet
     case "$detail" in
-        recovery-boot-set-kernel-has-no-x64-entry)
-            [[ -f $recovery_build ]] || return 2
-            if case_target_listed "$recovery_build" x64 || [[ -f $recovery_x64 ]]; then
-                return 1
-            fi
-            ;;
         recovery-boot-set-probe-has-no-uefi-chain)
-            [[ -f $recovery_run ]] || return 2
-            if grep -Eq '(^|[[:space:](|])uefi\)' "$recovery_run"; then
+            chain_state=0
+            recovery_probe_has_uefi_chain "$recovery_run" "$recovery_dir" || chain_state=$?
+            case "$chain_state" in
+                0) return 1;;
+                1) return 0;;
+                *) return 2;;
+            esac
+            ;;
+        recovery-boot-set-probe-has-no-complete-x64-chain)
+            # The x64 UEFI recovery boot needs both capabilities. Implementing
+            # only one does not make the recorded boundary stale: the chain
+            # still cannot be built or booted.
+            kernel_state=0
+            chain_state=0
+            recovery_kernel_has_x64_entry "$recovery_build" "$recovery_x64" || kernel_state=$?
+            recovery_probe_has_uefi_chain "$recovery_run" "$recovery_dir" || chain_state=$?
+            if ((kernel_state == 2 || chain_state == 2)); then
+                return 2
+            fi
+            if ((kernel_state == 0 && chain_state == 0)); then
                 return 1
             fi
-            for candidate in "$recovery_dir"/*[Uu][Ee][Ff][Ii]*; do
-                [[ -e $candidate ]] && return 1
-            done
             ;;
         *) return 2;;
     esac

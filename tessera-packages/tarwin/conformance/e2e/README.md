@@ -40,15 +40,16 @@ starting a machine. Every row ends in `<work>/section6-validation.tsv` as
 `passed`, `failed`, `no-verdict` or `implementation-boundary`. The current
 boundary causes are exact implementation boundaries, not skips:
 the UEFI recovery boot-set probe cannot be built because the recovery
-probe has only the raw-payload chain, and the x64 recovery boot-set probe
-cannot be built because the recovery kernel has no x64 entry. The
+probe has only the raw-payload chain; on x64 it also needs the recovery
+kernel's missing x64 entry before its chain can be complete. The
 validator exits 1 when a runnable owner suite contradicts the implementation,
 2 when tools, firmware or the tree prevented a verdict, and 0 when every
 runnable validation passed with the boundaries recorded. A boundary is not a
 permanent skip: before recording one the validator checks the tree's own
-capability evidence (the recovery probe's chains and kernel entries). Once that
-evidence appears, the row fails as `boundary-no-longer-exact` until the
-scenario is implemented and the matrix is updated in the same change.
+capability evidence (the recovery probe's chains and kernel entries). Once
+every capability a row needs appears, the row fails as
+`boundary-no-longer-exact` until the scenario is implemented and the matrix
+is updated in the same change.
 
 ## What runs
 
@@ -143,11 +144,11 @@ For each architecture `run.sh`:
      section 5.2 asks for and has firmware itself verify, load and start the
      application. On x64 the same unmodified stand-in builds as a PE32+
      application; no QEMU-emulated processor passes section 5.1 behind it,
-     while the host-processor chain may. rv64 has no stand-in, and QEMU ships no EDK II
-     with Secure Boot for its
-     RISC-V machine: `SECURE_FIRMWARE_RV64` and `SECURE_FIRMWARE_RV64_VARS`
-     name one, and without them the boot is not started
-     (`secure-firmware-unavailable`).
+     while the host-processor chain may. The rv64 stand-in uses the same
+     flat PE32+ form as tarboot's rv64 application, but QEMU ships no EDK II
+     with Secure Boot for its RISC-V machine: `SECURE_FIRMWARE_RV64` and
+     `SECURE_FIRMWARE_RV64_VARS` name one, and without them the boot is not
+     started (`secure-firmware-unavailable`).
    tarboot announces each step on the console and refuses with a section 35
    code (`TARWIN-Bnnnn`). After it installs the kernel it prints nothing more,
    so `observed-qemu.sh` stands in for the runner's QEMU and gives the
@@ -242,10 +243,10 @@ serial line repairs a damaged slot, restores it from its train, erases only
 after the credential is confirmed, reinstalls both slots and restarts. What
 changed is checked in the machine's memory through QEMU's monitor, not by
 trusting the host tool's output. The UEFI chains are exact implementation
-boundaries: the probe has no UEFI chain on aarch64, rv64 still lacks
-tarboot's platform stand-in, and x64 also has no recovery-kernel entry, so
-there is no x64 recovery chain to boot. The matrix rechecks that capability
-evidence before recording the boundaries.
+boundaries: the probe has no UEFI chain on any architecture, and x64 also
+has no recovery-kernel entry, so neither piece alone completes the x64
+recovery chain. The matrix rechecks all of that capability evidence before
+recording the boundaries.
 
 The guest decides nothing: every verdict is tarboot's (`firmwareBootMode`,
 `meetsFirmwareMinimum`, `locateTables`, `memoryMapSnapshot`,
