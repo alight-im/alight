@@ -410,6 +410,12 @@ for count in [52, 3_400] {
   let entries = text.split(separator: "## ", omittingEmptySubsequences: false).dropFirst().map { "## " + $0 }
   let newestFirst = Array(("# Tarwin changes\n\n" + entries.reversed().joined()).utf8)
   let newest = bytes.withUnsafeBytes { newestChangeLogTrain($0)! }
+  measure("newest train of a newest-first log of \(count) entries", units: 1, unit: "lookup") {
+    newestFirst.withUnsafeBytes { newestChangeLogTrain($0)!.year == 0 ? 0 : 1 }
+  }
+  measure("newest train of an oldest-first log of \(count) entries", units: count, unit: "entry") {
+    bytes.withUnsafeBytes { newestChangeLogTrain($0)!.year == 0 ? 0 : 1 }
+  }
   measure("train window from a newest-first log of \(count) entries", units: 1, unit: "window") {
     newestFirst.withUnsafeBytes { UInt64(changeLogTrainWindow($0, endingAt: newest)!.count) }
   }
@@ -691,7 +697,7 @@ do {
     var store = JournaledTrainDownloadStore(staging: staging, backing: backing)
     var written: UInt64 = 0
     for i in 0..<1000 {
-      record[0] = UInt8(i)
+      record[0] = UInt8(truncatingIfNeeded: i)
       precondition(store.storeRecord(UnsafeRawBufferPointer(record)))
       written += 1
     }
