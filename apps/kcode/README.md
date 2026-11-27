@@ -67,7 +67,9 @@ UIKit serves scenes only to a process started from a `.app`. After the
 selection is resolved, KCode builds the executable with SwiftPM, copies it
 into `<derived-data>/Applications/<name>.app/Contents/MacOS/<name>` with
 the scene application metadata, and starts that bundled executable instead
-of the bare products-directory executable.
+of the bare products-directory executable. `kcode run --dry-run` prints the
+SwiftPM build command, the staging location as a comment and the exact
+bundled executable invocation, including its path.
 
 ## Project config — kcode.klist
 
