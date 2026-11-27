@@ -28,6 +28,10 @@ final class PowerShutdownCallTests: XCTestCase {
     XCTAssertEqual(result.first, 0, "accepted")
     XCTAssertEqual(host.read { $0.shutdownLog }, [0, 1, 2, 200])
     XCTAssertEqual(host.read { $0.platformShutdowns }, [.powerOff])
+    XCTAssertEqual(
+      host.read { $0.powerEvents },
+      [PowerStateEvent(boot: 1_000, from: .running, to: .off, phase: .none, cause: .request)])
+    XCTAssertEqual(host.read { $0.powerState.pointee.state }, .off)
   }
 
   /// Restart is the same transition with the other kind handed to the
@@ -41,6 +45,7 @@ final class PowerShutdownCallTests: XCTestCase {
     XCTAssertEqual(result.status, 0)
     XCTAssertEqual(result.first, 0, "accepted")
     XCTAssertEqual(host.read { $0.platformShutdowns }, [.restart])
+    XCTAssertEqual(host.read { $0.powerState.pointee.state }, .off)
   }
 
   /// §26.4: a device that refuses stops the shutdown where it stands; the
@@ -58,6 +63,8 @@ final class PowerShutdownCallTests: XCTestCase {
     XCTAssertEqual(result.first, 1, "device refused")
     XCTAssertEqual(host.read { $0.shutdownLog }, [0, 1, 100])
     XCTAssertEqual(host.read { $0.platformShutdowns }, [], "the platform never ran")
+    XCTAssertEqual(host.read { $0.powerEvents }, [], "a refused shutdown never leaves Running")
+    XCTAssertEqual(host.read { $0.powerState.pointee.state }, .running)
 
     host.refuseShutdownDevice = -1
     let retry = shutdown(&service, kind: 0)
@@ -78,6 +85,7 @@ final class PowerShutdownCallTests: XCTestCase {
     XCTAssertEqual(result.status, 0)
     XCTAssertEqual(result.first, 2, "platform refused")
     XCTAssertEqual(host.read { $0.shutdownLog }, [0, 1, 2, 200, 102, 101, 100])
+    XCTAssertEqual(host.read { $0.powerEvents }, [], "a pre-effect refusal never leaves Running")
   }
 
   /// A rollback that cannot restore a provider is the degraded answer, not
@@ -118,6 +126,25 @@ final class PowerShutdownCallTests: XCTestCase {
     let retry = shutdown(&service, kind: 0)
     XCTAssertEqual(retry.status, 0)
     XCTAssertEqual(retry.first, 0, "recovery returned the policy to running")
+  }
+
+  /// Connected standby's maintenance interval is already awake: an accepted
+  /// shutdown there is still recorded as leaving the standby state for Off.
+  func testShutdownDuringStandbyMaintenanceIsRecordedAsOff() {
+    let host = Host(userWords: 512, standby: true)
+    let resources = Resources(host)
+    var service = Service(host, resources)
+    XCTAssertNotNil(host.powerState.pointee.beginSleep(.connectedStandby, at: 1_000))
+    XCTAssertNotNil(host.powerState.pointee.finishSleep(.wake(.timer), at: 1_001))
+    host.boot = 1_002
+
+    let result = shutdown(&service, kind: 0)
+    XCTAssertEqual(result.status, 0)
+    XCTAssertEqual(result.first, 0, "accepted")
+    let events = host.read { $0.powerEvents }
+    XCTAssertEqual(events.last?.from, .connectedStandby)
+    XCTAssertEqual(events.last?.to, .off)
+    XCTAssertEqual(host.read { $0.powerState.pointee.state }, .off)
   }
 
   /// §26.4's exclusion: once a shutdown is accepted nothing else — not even
