@@ -1,19 +1,26 @@
 # Tarwin specification audit
-Round 107, second increment, at 15365: complete the Tarwin implementation
-changes of 15273 to 15321 (15317 was this audit's own landing). They are
-15284 (IP-095 to IP-097, boot services; sections 6 and 16), 15288 (signed
-boot options through soft reboot; sections 6 and 33), 15292 (Thread.exit
-stops the caller; section 10), 15293 (RC-014 to RC-016, reclamation-plan
-execution; section 13), 15298 (IM-057, no kernel unwind tables; sections
-7 and 8), 15300 (loader linkage validation; section 7), 15301 (VM-077,
-tvmm measured-boot event logs; sections 6 and 24), 15302 (hosted
-scheduling depth; section 34), 15308 (TRFS journal boundary conformance;
-section 20), 15309 (SPI and UART enumeration; section 19), 15310 (TS-160,
-clock publisher resource authority; section 17), 15311 (the process
-creation lifecycle edge; section 11) and 15321 (AA-085, aarch64 global
-stage-one invalidation; section 18). This increment also corrects the
-first increment's mistaken attribution of that lifecycle edge to 15260.
-Sequences from 15322 remain unaudited. Run here: nothing; every fold is
+Round 108, first increment, at 15432: complete the Tarwin implementation
+changes of 15322 to 15403 (15404 was this audit's own landing). They are
+15329 and 15341 (rv64 processor and AIA admission; section 5), 15332
+(hosted IPC conformance depth; section 34), 15333 (x64 boot checks over
+the composed processors; sections 6 and 34), 15340 (kcore atomic-ordering
+parity; section 15), 15345 and 15401 (boot-configuration admission
+evidence and its conflict resolution; sections 6, 34 and 38), 15347
+(deep timekeeping; section 17), 15357 (x64 processor-admission
+publication; section 5), 15362 (SPI/UART enumeration documentation;
+section 19), 15363 (read-only VFAT long names; section 20), 15369
+(virtio block; section 24), 15374 (measured device-tree overlays on
+UEFI; section 6), 15375 (attestation and measured-boot verification;
+sections 6 and 25), 15376 (shared-virtual GPU user queues; section 22),
+15388 (sealed-code measurement decision renumbering; section 38), 15390
+(fixed scheduler CPU-accounting binding; section 12), 15392 (exact
+architecture trap entries; section 10), 15394 (shared probe-ring memory;
+section 27), 15397 (virtio-iommu bypass domains; section 24), 15398
+(ICMPv6 error packet paths; section 21), 15400 (lifecycle footprint
+ceilings; section 11) and 15402 (further massive-scale conformance;
+sections 32 and 34). The other sequences of 15322 to 15403, plus 15405
+to 15408, have no Tarwin implementation change in their landed paths.
+Sequences from 15409 remain unaudited. Run here: nothing; every fold is
 read-only source evidence. No status word changed. No specification text
 changed.
 
@@ -2905,6 +2912,22 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
 
 ### §5 Hardware requirements — Partial
 
+- Folded at 15432 (the changes of 15329, 15341 and 15357; read, not
+  run), §5.1. rv64 evidence now validates the RVA23 user and supervisor
+  closures, exact hypervisor/Sstc/Svpbmt/Svinval/Svnapot/Sv48,
+  Zicfiss/Zicfilp, AIA and SBI 2.0 facts in one fail-closed snapshot
+  (`tarwin-arch-rv64/Sources/TarwinArchRv64/ProcessorFeatures.swift:1`
+  to `:170`). Every hart publishes its own evidence before it may come
+  online; the machine-wide gate refuses unpublished evidence, intersects
+  optional features and requires one valid uniform vector length
+  (`tessera/build/tarwin-kernel/Sources/TarwinKernel/ArchRv64.swift:845`
+  to `:898`). x64 likewise publishes only after validating its exact
+  x64.v3/CET/x2APIC/counter/hypervisor closure, with
+  `archPrepareMemoryTagging` proving every online processor published
+  before heap use (`ArchX64.swift:620` to `:643`). This is real
+  linked-kernel enforcement, still not physical heterogeneous-fleet
+  evidence. No status change.
+
 - Folded at 15319 (the change of 15241; read, not run), §5.1 x64. The
   linked kernel's `enableProcessorFeatures` now reads CPUID and the VMX
   capability MSRs on the processor being enabled, requires the x64.v3
@@ -3473,6 +3496,21 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   composed entropy fill. Status unchanged.
 
 ### §6 Boot — Partial
+
+- Folded at 15432 (the changes of 15333, 15345/15401 and 15374; read,
+  not run), §6.3, §6.4, §6.6 and §6.7. Boot-configuration admission now
+  has an end-to-end scenario driver over tarboot's owner scripts
+  (`conformance/e2e/boot-config-scenarios.sh`); the 15401 resolution was
+  decision-record-only and is in §38. Raw payload and UEFI share one
+  measured-overlay point: authenticated overlays are applied in boot-set
+  order into the canonical tree copy, bounded by the same fixed 64 KiB
+  room, with refusal before handoff (`tarboot/Sources/Tarboot/DeviceTreeOverlayStorage.swift:1`
+  to `:35`). The QEMU boot check hands aarch64/rv64 the emulator's own
+  device tree, runs rv64 as an AIA machine, documents x64 host-CPU
+  admission and includes the composed processor population in the stage
+  being checked (`tessera/build/tarwin-kernel/boot-check.sh:301` to
+  `:446`). This is improved boot evidence in emulation/host scripts,
+  not the full physical-fleet gate. No status change.
 
 - Folded at 15365 (the changes of 15284, 15288 and 15301; read, not
   run), §6.1, §6.3 and §6.4. `tarwin-ipc/services` gives early service
@@ -6423,6 +6461,17 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
 
 ### §10 System calls — Mechanism
 
+- Folded at 15432 (the change of 15392; read, not run), §10.1 and
+  §10.2. Exact dispatch now has architecture trap entries: aarch64
+  accepts only the exact EL0 `svc #0` shape and 31-register frame,
+  validates library-origin exceptions, preserves non-result registers
+  and carries stop/bad-origin outcomes; x64 consumes the architectural
+  `syscall` frame and returns the four contract result words
+  (`tarwin-syscall/edge/Sources/TarwinSyscallEdge/ExactTraps.swift:1` to
+  `:69`, `:416` onward). **Composition gap:** no production caller
+  outside the edge package was found, so these exact entries are not
+  wired into live architecture vectors. No status change.
+
 - Folded at 15365 (the change of 15292; read, not run), §10.4. Exact
   dispatch now returns `.stopCaller` after a successful `Thread.exit` as
   well as `Process.exit`, so the trap composition switches off the exiting
@@ -7107,6 +7156,18 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
 
 ### §11 Processes, jobs and threads — Mechanism
 
+- Folded at 15432 (the change of 15400; read, not run), §11.2, §11.5
+  and §13.3. `LifecycleMachine` wraps a memory/call machine: standing
+  kicks queue lifecycle work without sleeping and still reach the base
+  scheduler, admitted termination retires pressure and releases memory
+  exactly once while rollback falls back to the base machine, first
+  thread preparation is the pre-publication admission edge, and footprint
+  reports enter lifecycle/jetsam/job accounting
+  (`tarwin-task/lifecycle/Sources/TarwinTaskLifecycle/LifecycleMachine.swift:23`
+  to `:55`, `:420` to `:468`). No production instantiation outside the
+  package was found, so footprint ceilings are mechanism rather than live
+  kernel behavior. No status change.
+
 - Folded at 15365 (the change of 15311; read, not run), §11.2 and
   §11.5. This is the actual landing of the process-creation edge that the
   first increment mistakenly attributed to 15260: create the task-space
@@ -7694,6 +7755,16 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   only at 13194 (section 38).
 
 ### §12 Scheduling — Mechanism
+- Folded at 15432 (the change of 15390; read, not run), §12.10 and
+  §17.1. CPU accounting now has a fixed-storage exact-match binding:
+  caller-pinned thread/process clocks are indexed by mixed kernel thread
+  identity in a power-of-two bucket table, invalid geometry fails closed
+  and dispatch lookup does not scan the maximum thread population
+  (`tarwin-sched/Sources/TarwinSched/CPUAccountingDirectory.swift:12` to
+  `:49`, `:278` to `:341`). No non-test production machine was found
+  registering live clocks with `FixedCPUAccountingBinding`. No status
+  change.
+
 - Folded at 14948 (the change of 14935, TS-158; read, not run):
   permanent removal from the scheduler is now the lazy-unit storage
   lifetime boundary — `SchedulerMachine.releaseExtendedVectors(thread:)`
@@ -9738,6 +9809,14 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
 
 ### §15 Synchronization — Mechanism
 
+- Folded at 15432 (the change of 15340; read, not run), §15.1. kcore
+  now exposes relaxed/acquire/seq-cst loads and stores plus release,
+  acq_rel and seq-cst exchange/compare-exchange forms for both word
+  widths (`kcore/Sources/KCore/Atomics.swift:24` to `:95`, `:172` to
+  `:240`). This fills ordering parity in the primitive vocabulary but
+  adds no synchronization composition or linked-kernel caller. No
+  status change.
+
 - Folded at 15225 (the change of 15199; read, not run), §15.2 evidence.
   The `sync-wait-address` target drives hostile widths, alignments,
   physical words, owners, deadlines, stale tickets, object-wait collisions
@@ -10945,6 +11024,18 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   reference-device latency gaps stand. Status unchanged.
 
 ### §17 Time and timers — Partial
+
+- Folded at 15432 (the change of 15347; read, not run), §17.2. The
+  `tarwin-time/deep` package implements deep deadline publication and
+  tickless one-shot comparator state: sources publish coalesced earliest
+  windows in Monotonic or Boot time, `unavailable` is not a deadline,
+  CPU-time deadlines become Monotonic through continuous-execution
+  checkpoints, and replanning distinguishes fire-now, exact armed,
+  clock-unreadable and programming-refused outcomes
+  (`tarwin-time/deep/Sources/TarwinTimeDeep/DeadlineCenter.swift:1` to
+  `:45`; `Tickless.swift:1` to `:56`, `:308` to `:354`). No production
+  owner outside the package/tests was found, so timer objects, scheduler
+  sleep queues and idle entry do not yet use it. No status change.
 
 - Folded at 15365 (the change of 15310, TS-160; read, not run), §17.1.
   The W1 clock publisher now receives the object identities of the Clock
@@ -13922,6 +14013,15 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   section's enumeration/composition gaps stand. Status unchanged.
 ### §20 Storage — Partial
 
+- Folded at 15432 (the change of 15363; read, not run), §20.2. The
+  read-only FAT implementation now assembles VFAT long names across a
+  whole directory scan, exposes only wire-representable display names,
+  performs case-folded Unicode lookup and accepts either long name or
+  short alias (`trfs/Sources/TarwinFAT/Volume.swift:381` to `:418`).
+  This narrows FAT evidence but remains read-only host/server mechanism
+  outside the TRFS namespace, key and block-device composition. No
+  status change.
+
 - Folded at 15365 (the change of 15308; read, not run), §20.3. The TRFS
   journal's uncertain durable-write rule and boundary behavior are now
   pinned by malformed-anchor and reservation-boundary tests, and
@@ -14485,6 +14585,15 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   rescans, as ST-078 records. Status unchanged.
 
 ### §21 Networking — Partial
+
+- Folded at 15432 (the change of 15398; read, not run), §21.1 and
+  §21.2. ICMPv6 errors now validate checksum, decode the four error
+  families exactly, walk bounded quoted extension chains, avoid inventing
+  ports on non-first fragments and recover TCP/UDP attribution only when
+  the quoted transport prefix exists (`tarwin-net/ipv6/Sources/TarwinNetIPv6/ICMPv6.swift:225`
+  to `:313`). This is packet mechanism; it does not resolve the
+  second-source-of-truth duplication of the IPv6 package. No status
+  change.
 
 - Folded at 15319 (the changes of 15266 and 15267, NET-099; read, not
   run), §21.1 and §21.2. Referenced TCP payload transmission now has the
@@ -15531,6 +15640,15 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   still absent from the linked kernel, no live packet filter or TCP Fast
   Open exchange ran on a target, and §21 remains Partial.
 ### §22 GPU and accelerator support — Partial
+
+- Folded at 15432 (the change of 15376; read, not run), §22.4 and
+  §22.5. Shared-virtual user queues now validate power-of-two 64..65,536
+  rings with 64/128-byte slots, separate submission from completion use,
+  carry exact Memory/DmaBuffer/IOMMU or CPU-visible aperture proofs,
+  require submission doorbells and expire with ring/context/process/slot
+  epochs (`tarwin-gpu/Sources/TarwinGPU/UserQueue.swift:1` to `:88`,
+  `:200` to `:259`). No production GPU driver composition was found
+  publishing such a queue. No status change.
 
 - Folded at 15319 (the change of 15271, GP-082; read, not run), §22.8
   and §22.10. A valid command that reaches a negotiated `tessera.tvgpu`
@@ -16799,6 +16917,18 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
 
 ### §24 The reference virtual machine monitor — Partial
 
+- Folded at 15432 (the changes of 15369 and 15397; read, not run),
+  §24.3. tvmm now models virtio-blk features and request types including
+  flush, discard, write-zeroes, secure erase, lifetime and multi-queue
+  (`tvmm/devices/Sources/TVMMDevices/Block.swift:1` to `:72`). Its
+  virtio-iommu has negotiated bypass authority: unattached bypass starts
+  off, bypass domains never carry MAP entries, endpoint attachment must
+  match a domain's bypass mode, MAP/UNMAP there is invalid, and moving an
+  endpoint drops reservation/MMIO facts (`tvmm/Sources/TVMM/Iommu.swift:197`
+  to `:225`, `:287` to `:350`, `:409` to `:430`). Both remain device-model
+  mechanism, with no live guest service use or physical-machine evidence.
+  No status change.
+
 - Folded at 15365 (the change of 15301, VM-077; read, not run), §24.1
   and §6.4. tvmm's direct-boot measurements are published as a bounded
   TCG crypto-agile event log in the x64 firmware-table extent; the
@@ -17691,6 +17821,19 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   mechanism-level. Status unchanged.
 
 ### §25 Security — Partial
+- Folded at 15432 (the change of 15375; read, not run), §25.1 and
+  §6.4. `tarwin-security/attest` verifies measured boot as ordered
+  evidence: PCRs 8 through 12 accept only their assigned measurements,
+  boot-set/configuration events are unique and ordered, developer mode
+  is explicit, PCR 10/11 chains count early processes and snapshots
+  exactly, soft reboot starts a new epoch, malformed trailing bytes
+  invalidate the log and live PCR comparison is fail-closed
+  (`tarwin-security/attest/Sources/TarwinAttest/BootMeasurementVerification.swift:1`
+  to `:37`, `:76` onward). `verifyTarbootMeasurementHandoff` is a
+  module-originated proof accepting no kernel measurement before handoff
+  (`AttestationState.swift:91` to `:157`). No production boot-chain
+  caller was found. No status change.
+
 - Folded at 14948 (the change of 14926; read, not run): page-table entry
   validation (`tarwin-security/Sources/TarwinSecurity/PageTableEntryValidation.swift`)
   now decodes AArch64 UXN as user access — an executable-at-user check
@@ -19268,6 +19411,16 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   the package test host; no production power service, board power plane
   or linked kernel performs the transition. Status unchanged.
 ### §27 Probes — Partial
+
+- Folded at 15432 (the change of 15394; read, not run), §27.2. Probe
+  rings now have one authoritative shared-memory layout and consumer:
+  byte 0 producer head, byte 64 consumer tail, records at byte 128,
+  power-of-two sequence reduction, attach-time cursor reset plus exact
+  record clearing, and tail publication only after a complete record is
+  accepted (`tarwin-probe/Sources/TarwinProbe/RingMemory.swift:1` to
+  `:56`, `:475` onward). This remains package-local evidence; no live
+  probe service or kernel attach path outside tests consumes it. No
+  status change.
 
 - Folded at 14096 (the change of 14050, OB-097; read, not run):
   `HostedObservation`
@@ -23043,6 +23196,16 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   composition gaps stand.
 ### §32 Limits — Partial
 
+- Folded at 15432 (the change of 15402; read, not run). Massive-scale
+  host evidence now covers 65,536 in-flight transferred handles across a
+  full channel queue, the full 1,048,576-mapping population, hundreds of
+  thousands of live object headers under churn, 1,048,576 accounted
+  processes across a wide job tree and the full 65,536-thread per-process
+  population under fairness (`conformance/scale/tests/ScaleConformanceTests/*Scale.swift`).
+  These are population tests over production primitives but remain host
+  component evidence; composed-kernel behavior at those populations is
+  still unproven. No status change.
+
 - Folded at 15319 (the change of 15265, AC-048; read, not run). The new
   massive-scale package sustains §32 populations rather than only testing
   admission boundaries: full 65,536 and 1,048,576 handle tables, full
@@ -23470,6 +23633,18 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   status change.
 
 ### §34 Conformance and performance — Gap
+
+- Folded at 15432 (the changes of 15332, 15333, 15345 and 15402; read,
+  not run). Hosted IPC conformance now drives production ring ordering,
+  capacity, idle notifications, wrong-side refusal, hostile cursors and
+  completion-port/channel response-deadline-cancellation-close exactly
+  once (`tarwin-arch-hosted/conformance/Sources/HostedConformance/IPCSuite.swift:6`
+  to `:70`; `ChannelSuite.swift:76` to `:140`). Boot checks include the
+  composed processors, boot-configuration scenarios exercise section-6
+  admission end to end, and massive-scale evidence expands as in §32.
+  These remain explicitly host/emulated component evidence; no §34
+  on-target acceptance keys, physical-fleet evidence or Linux performance
+  gate landed. No status change.
 
 - Folded at 15365 (the change of 15302; read, not run). Hosted
   scheduling conformance now covers priority inheritance/donation through
@@ -24701,6 +24876,20 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
 
 
 ### §38 Appendix B: decisions — Mechanism
+
+- Rechecked at 15432. Some rows lost in round 107 are present again
+  (TL-003, AC-048 and GP-082 are at `docs/decisions.md:2600`, `:2624`
+  and `:2625` at this reading), but RC-014, RC-015, RC-016, IP-095,
+  IP-096, IP-097, IM-057, VM-077, TS-160 and PD-134 remain absent; the
+  file has 2,633 lines. New corruption also appeared: LD-157 and a
+  second sealed-code-measurement LD-156 row sit at lines 7 and 8 before
+  the normal table body, while the original module-linking LD-156 row
+  remains at line 2623. The duplicate scan now reports LD-156 as well as
+  long-standing AR-045, EX-106, SY-001 and SY-005. 15388 renumbered the
+  sealed-code decision and 15401 resolved boot-configuration decision
+  text, but neither repairs the absent rows or malformed leading rows.
+  This audit does not edit `docs/decisions.md`; implementation owners
+  must repair it.
 
 - Rechecked at 15365 after syncing past conflict resolutions. **The
   central decision record was cut again.** At 15319 it had 2,641 lines;
