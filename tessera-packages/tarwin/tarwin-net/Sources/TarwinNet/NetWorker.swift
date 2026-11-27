@@ -1238,16 +1238,27 @@ public final class NetWorker {
   /// bridge. Keys are grouped transmit pin tokens, never queue pins. The
   /// independent class box is intentional: bridge completion closures may
   /// retain it without retaining the worker that owns the bridge.
+  private struct ReferencedTransmit {
+    let vectors: [NetDmaVector]
+    /// The contiguous transport-plus-IP header: the only part of a
+    /// zero-copy packet the worker itself materialized. Link resolution
+    /// reads its addresses from here while the DMA vectors carry the wire.
+    let packet: [UInt8]
+  }
   private final class ReferencedTransmitVectors {
-    var lists: [UInt64: [NetDmaVector]] = [:]
+    var lists: [UInt64: ReferencedTransmit] = [:]
   }
   private let referencedTransmitVectorLists = ReferencedTransmitVectors()
 
   public func referencedTransmitVectors(pin: UInt64) -> [NetDmaVector]? {
-    referencedTransmitVectorLists.lists[pin]
+    referencedTransmitVectorLists.lists[pin]?.vectors
   }
-  func registerReferencedTransmit(pin: UInt64, vectors: [NetDmaVector]) {
-    referencedTransmitVectorLists.lists[pin] = vectors
+  public func referencedTransmitPacket(pin: UInt64) -> [UInt8]? {
+    referencedTransmitVectorLists.lists[pin]?.packet
+  }
+  func registerReferencedTransmit(pin: UInt64, vectors: [NetDmaVector], packet: [UInt8]) {
+    referencedTransmitVectorLists.lists[pin] = ReferencedTransmit(
+      vectors: vectors, packet: packet)
   }
   /// Removes one registered list without retaining the worker.
   func referencedTransmitForgetter() -> (UInt64) -> Void {
@@ -2412,7 +2423,7 @@ public final class NetWorker {
       offset: scatter.listOffset, bytes: UInt32(frameBytes), notBefore: schedule.notBefore,
       background: backgroundEndpoints.contains(koid), offloads: pump.udpChecksumOffload ? 1 : 0, segmentSize: 0,
       scatterVectors: UInt32(scatter.vectors.count))
-    referencedTransmitVectorLists.lists[scatter.token] = scatter.vectors
+    registerReferencedTransmit(pin: scatter.token, vectors: scatter.vectors, packet: header)
     let vectorLists = referencedTransmitVectorLists
     let published = bridge.publishReferenced(packet, pin: scatter.token) { token, disposition in
       vectorLists.lists[token] = nil
@@ -3263,7 +3274,7 @@ public final class NetWorker {
     //    leapfrog the interface scheduler.
     while true {
       if loopback, let bridge {
-        _ = bridge.drain(at: now, congested: false) { bytes, _ in
+        _ = bridge.drain(at: now, congested: false) { bytes, _, _, _, _ in
           // The bridge-owned byte view ends with this synchronous transmit
           // callback. Loopback reinjection owns an Array copy, exactly as
           // the direct software path always did.

@@ -96,7 +96,7 @@ final class StreamZeroCopyTests: XCTestCase {
     var progress = true
     while progress {
       progress = false
-      if bridge.drain(at: now, congested: false, transmit: { bytes, _ in
+      if bridge.drain(at: now, congested: false, transmit: { bytes, _, _, _, _ in
         packets.append(Array(bytes))
         return true
       }) > 0 { progress = true }
@@ -107,7 +107,7 @@ final class StreamZeroCopyTests: XCTestCase {
           resolved = memory?.pins[pin]
           return worker.referencedTransmitVectors(pin: pin)
         },
-        transmit: { vectors, _ in
+        transmit: { vectors, _, _, _, _ in
           guard let memory, let pin = resolved,
             vectors.count == 2, Int(vectors[0].bytes) == pin.header.count,
             Int(vectors[1].bytes) == pin.count
@@ -438,16 +438,16 @@ final class StreamZeroCopyTests: XCTestCase {
         { queued += 1 }
         worker.runPass(at: now)
         var progressed = false
-        _ = bridge.drain(at: now + 1_000_000_000, congested: false) { _, _ in true }
+        _ = bridge.drain(at: now + 1_000_000_000, congested: false) { _, _, _, _, _ in true }
         _ = bridge.drainScatter(
           at: now + 1_000_000_000, congested: false,
           readVectors: { worker.referencedTransmitVectors(pin: $0) },
-          transmit: { vectors, _ in
+          transmit: { vectors, _, _, _, _ in
             received += Int(vectors[1].bytes)
             progressed = true
             return true
           })
-        _ = bridge.drain(at: now + 1_000_000_000, congested: false) { _, _ in true }
+        _ = bridge.drain(at: now + 1_000_000_000, congested: false) { _, _, _, _, _ in true }
         if progressed {
           worker.deliver(wire(71, [], ack: 1001 &+ UInt32(truncatingIfNeeded: received), window: 60000))
         }

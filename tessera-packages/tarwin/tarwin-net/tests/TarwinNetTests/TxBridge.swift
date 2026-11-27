@@ -51,13 +51,13 @@ final class TxBridgeTests: XCTestCase {
   private func publishCopy(
     _ bridge: inout TxBridge, _ bytes: [UInt8], flow: UInt64, notBefore: UInt64 = 0,
     background: Bool = false, tcpSegmentSize: UInt32 = 0, offloads: UInt32 = 0,
-    segmentSize: UInt32 = 0
+    segmentSize: UInt32 = 0, vlanTag: UInt16 = 0
   ) -> Bool {
     bytes.withUnsafeBytes {
       bridge.publishCopy(
         process: 100, flow: flow, bytes: PacketBytes($0), notBefore: notBefore,
         background: background, tcpSegmentSize: tcpSegmentSize,
-        offloads: offloads, segmentSize: segmentSize)
+        offloads: offloads, segmentSize: segmentSize, vlanTag: vlanTag)
     }
   }
 
@@ -67,10 +67,10 @@ final class TxBridgeTests: XCTestCase {
       XCTAssertTrue(publishCopy(&bridge, payload, flow: 1, notBefore: 50))
       XCTAssertEqual(bridge.nextDeparture(), 50)
       XCTAssertEqual(
-        bridge.drain(at: 49, congested: false) { _, _ in true }, 0)
+        bridge.drain(at: 49, congested: false) { _, _, _, _, _ in true }, 0)
       var out: [[UInt8]] = []
       XCTAssertEqual(
-        bridge.drain(at: 50, congested: false) { bytes, _ in
+        bridge.drain(at: 50, congested: false) { bytes, _, _, _, _ in
           out.append(Array(bytes))
           return true
         }, 1)
@@ -83,15 +83,53 @@ final class TxBridgeTests: XCTestCase {
     withBridge(slots: 1) { bridge in
       XCTAssertTrue(publishCopy(&bridge, [1], flow: 1))
       XCTAssertFalse(publishCopy(&bridge, [2], flow: 1))
-      XCTAssertEqual(bridge.drain(at: 0, congested: false) { _, _ in true }, 1)
+      XCTAssertEqual(bridge.drain(at: 0, congested: false) { _, _, _, _, _ in true }, 1)
       XCTAssertTrue(publishCopy(&bridge, [2], flow: 1))
       var out: [UInt8] = []
       XCTAssertEqual(
-        bridge.drain(at: 0, congested: false) { bytes, _ in
+        bridge.drain(at: 0, congested: false) { bytes, _, _, _, _ in
           out = Array(bytes)
           return true
         }, 1)
       XCTAssertEqual(out, [2])
+    }
+  }
+
+  func testDrainSuppliesTheExactOffloadMetadata() {
+    withBridge { bridge in
+      XCTAssertTrue(
+        publishCopy(
+          &bridge, [1, 2, 3], flow: 1, offloads: netFrameOffloadVlan | 2, segmentSize: 1460,
+          vlanTag: 0xa064))
+      var copyMetadata: (offloads: UInt32, segmentSize: UInt32, vlanTag: UInt16)?
+      XCTAssertEqual(
+        bridge.drain(at: 0, congested: false) { _, _, offloads, segmentSize, vlanTag in
+          copyMetadata = (offloads, segmentSize, vlanTag)
+          return true
+        }, 1)
+      XCTAssertEqual(copyMetadata?.offloads, netFrameOffloadVlan | 2)
+      XCTAssertEqual(copyMetadata?.segmentSize, 1460)
+      XCTAssertEqual(copyMetadata?.vlanTag, 0xa064)
+
+      let packet = TxPacket(
+        process: 100, flow: 2, memory: 7, offset: 4096, bytes: 100,
+        notBefore: 0, background: false, offloads: netFrameOffloadVlan | 1, segmentSize: 0,
+        scatterVectors: 2, vlanTag: 0x2065)
+      XCTAssertTrue(bridge.publishReferenced(packet, pin: 77))
+      let vectors = [NetDmaVector(address: 0x1000, bytes: 40), NetDmaVector(address: 0x2000, bytes: 60)]
+      var scatterMetadata: (offloads: UInt32, segmentSize: UInt32, vlanTag: UInt16)?
+      vectors.withUnsafeBufferPointer { list in
+        XCTAssertEqual(
+          bridge.drainScatter(
+            at: 0, congested: false, readVectors: { _ in list },
+            transmit: { _, _, offloads, segmentSize, vlanTag in
+              scatterMetadata = (offloads, segmentSize, vlanTag)
+              return true
+            }), 1)
+      }
+      XCTAssertEqual(scatterMetadata?.offloads, netFrameOffloadVlan | 1)
+      XCTAssertEqual(scatterMetadata?.segmentSize, 0)
+      XCTAssertEqual(scatterMetadata?.vlanTag, 0x2065)
     }
   }
 
@@ -115,7 +153,7 @@ final class TxBridgeTests: XCTestCase {
         at: 0, congested: false,
         read: { pin in pin == 42 ? UnsafeRawBufferPointer(pinned) : nil },
         release: { pin, disposition in released.append((pin, disposition)) }
-      ) { bytes, _ in
+      ) { bytes, _, _, _, _ in
         if bytes.count == payload.count && bytes.baseAddress == UnsafeRawBufferPointer(pinned).baseAddress {
           sawReferencedMemory = true
         }
@@ -142,7 +180,7 @@ final class TxBridgeTests: XCTestCase {
           bridge.drainScatter(
             at: 0, congested: false,
             readVectors: { _ in vectors },
-            transmit: { _, _ in true }),
+            transmit: { _, _, _, _, _ in true }),
           0)
       }
       var released: [UInt64] = []
@@ -153,7 +191,7 @@ final class TxBridgeTests: XCTestCase {
             at: 0, congested: false,
             readVectors: { _ in vectors },
             release: { pin, _ in released.append(pin) },
-            transmit: { given, flow in
+            transmit: { given, flow, _, _, _ in
               transmitted += given.reduce(0) { $0 + Int($1.bytes) }
               XCTAssertEqual(flow, 1)
               return true
@@ -215,7 +253,7 @@ final class TxBridgeTests: XCTestCase {
           for iteration in 0..<rounds {
             let flow = UInt64(1_000_000 + iteration + round)
             if !publishCopy(&bridge, [UInt8(iteration & 0xff)], flow: flow) { failures += 1 }
-            if bridge.drain(at: 0, congested: false, transmit: { _, _ in true }) != 1 {
+            if bridge.drain(at: 0, congested: false, transmit: { _, _, _, _, _ in true }) != 1 {
               failures += 1
             }
           }
@@ -246,7 +284,7 @@ final class TxBridgeTests: XCTestCase {
       XCTAssertTrue(publishCopy(&bridge, [UInt8](repeating: 2, count: 1520), flow: 2))
       var order: [UInt64] = []
       XCTAssertEqual(
-        bridge.drain(at: 0, congested: false) { _, flow in
+        bridge.drain(at: 0, congested: false) { _, flow, _, _, _ in
           order.append(flow)
           return true
         }, 2)
