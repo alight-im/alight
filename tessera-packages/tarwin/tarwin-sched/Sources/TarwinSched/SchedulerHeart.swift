@@ -82,6 +82,15 @@ public protocol SchedulerMachine {
   /// the thread's mask is then unchanged. The default refuses.
   @_semantics("tarwin.context.any")
   mutating func enableExtendedVector(_ unit: ExtendedVectorUnit, thread: UInt64, mask: UInt8) -> Bool
+  /// Release every lazy-unit resource of a thread the scheduler has removed
+  /// for good. Called once, after the queue removal and after the final
+  /// machine-frame transition when the removed thread was running. Migration
+  /// is not removal: export/import carries the mask and the resources stay
+  /// with the thread. The scheduler never saves or restores the removed
+  /// thread's units after this call, so an implementation may recycle their
+  /// pinned storage; it must not refuse or wait. The default releases nothing.
+  @_semantics("tarwin.context.any")
+  mutating func releaseExtendedVectors(thread: UInt64)
   /// Observe one committed scheduler event (sections 27.3 and 28.2). Called
   /// on the owning CPU under the run-queue serialization, after the queue
   /// state changed; implementations forward to the CPU's trace ring and to
@@ -109,6 +118,9 @@ extension SchedulerMachine {
   public mutating func enableExtendedVector(
     _ unit: ExtendedVectorUnit, thread: UInt64, mask: UInt8
   ) -> Bool { false }
+
+  @_semantics("tarwin.context.any")
+  public mutating func releaseExtendedVectors(thread: UInt64) {}
 
   @_semantics("tarwin.context.any")
   public mutating func schedulerEvent(_ event: SchedulerEvent) {}
@@ -596,9 +608,15 @@ public struct SchedulerHeart<Machine: SchedulerMachine>: ~Copyable {
     let oldCharging = cpu.charging
     let wasRunning = old == id
     guard cpu.remove(id, now: now) else { return nil }
-    guard wasRunning else { return steady() }
-    let next = cpu.select(now: now)
-    return performSwitch(from: old, charging: oldCharging, to: next, at: now)
+    let transition: SchedulerSwitch
+    if wasRunning {
+      let next = cpu.select(now: now)
+      transition = performSwitch(from: old, charging: oldCharging, to: next, at: now)
+    } else {
+      transition = steady()
+    }
+    machine.releaseExtendedVectors(thread: id)
+    return transition
   }
 
   /// First donor-side ready thread in dispatcher order, or nil when no
