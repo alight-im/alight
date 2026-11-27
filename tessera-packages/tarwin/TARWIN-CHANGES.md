@@ -10,6 +10,8 @@ Initial development train; not certified. See [coverage](docs/coverage.md).
 
 **Semantic changes:** None relative to a prior shipping Tarwin train.
 
+**Protected translation-table page clearing:** `KernelProtectedData.clearProtectedPageTablePage` initializes one protected translation-table page through a single open of the page's per-CPU writable alias instead of hundreds of independently gated entry writes (Tarwin.md section 25.2.1, decision SE-068). Every store remains inside the validated gate, neighboring protected pages are untouched, invalid region indexes write nothing, and the benchmark shows whole-page clearing is independent of the protected region's size.
+
 **aarch64 cache-policy correction:** `.device` translations now use the Device-nGnRE memory type named by Tarwin section 19.3, and `.uncached` ordinary RAM uses normal non-cacheable memory rather than a device type (section 13.3, decision AA-083). Write-combining and uncached share AArch64's weakest merger-tolerant normal memory type while keeping distinct MAIR indexes, so exact cache-policy mutation evidence is preserved.
 
 **Virtio-net multi-queue steering:** The virtio network driver negotiates CTRL_VQ and multi-queue, reads the device's validated `max_virtqueue_pairs` in its generation-consistent configuration snapshot (`NetConfiguration.queuePairs`) and carries the exact VIRTIO_NET_CTRL_MQ_VQ_PAIRS_SET command contract: `NetQueuePairSteering` applies the specification's transmit-queue ordering keyed on the placed command, accepts only the one acknowledgement byte, and breaks closed on malformed evidence (decision DV-137). The composition owns queue-pair creation and mapping the per-hardware-queue network ring pairs; RSS remains unimplemented.

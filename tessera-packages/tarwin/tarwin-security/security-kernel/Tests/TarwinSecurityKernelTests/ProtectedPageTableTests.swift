@@ -171,6 +171,40 @@ final class KernelProtectedPageTableTests: XCTestCase {
     }
   }
 
+  func testClearingOneTablePageZerosOnlyThatPageThroughOneGate() throws {
+    let fixture = try XCTUnwrap(Fixture(pageTablePages: 2))
+    let (port, data) = (fixture.port, fixture.data)
+    let entry = x64Entry(address: 0x4000_0000, writable: true, user: true)
+    port.run(cpu: 0) {
+      XCTAssertEqual(
+        data.writeProtectedPageTableEntry(
+          0, value: entry, architecture: .x64, depthFromLeaf: 0, space: .user,
+          targetRole: { _, _ in .anonymous }),
+        .written)
+      XCTAssertEqual(
+        data.writeProtectedPageTableEntry(
+          511, value: entry, architecture: .x64, depthFromLeaf: 0, space: .user,
+          targetRole: { _, _ in .anonymous }),
+        .written)
+      XCTAssertEqual(
+        data.writeProtectedPageTableEntry(
+          512, value: entry, architecture: .x64, depthFromLeaf: 0, space: .user,
+          targetRole: { _, _ in .anonymous }),
+        .written)
+
+      XCTAssertEqual(data.clearProtectedPageTablePage(0), .written)
+      for word in 0..<512 {
+        XCTAssertEqual(data.readPageTableEntry(word), 0)
+      }
+      XCTAssertEqual(data.readPageTableEntry(512), entry)
+      XCTAssertEqual(data.clearProtectedPageTablePage(2), .invalid)
+      XCTAssertEqual(data.readPageTableEntry(512), entry)
+      XCTAssertFalse(port.interruptsMasked)
+      XCTAssertFalse(port.aliasOpen)
+    }
+    XCTAssertEqual(port.refusedStores, 0)
+  }
+
   func testANestedProtectedStoreFromTheRoleLookupIsRefusedBusy() throws {
     let fixture = try XCTUnwrap(Fixture(pageTablePages: 1))
     let (port, data) = (fixture.port, fixture.data)
