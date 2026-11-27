@@ -172,6 +172,44 @@ func sumBytes(_ bytes: PacketBytes, _ start: Int, _ length: Int, _ initial: UInt
   return (sum & 0xffff) + (sum >> 16)
 }
 
+/// Internet checksum accumulation over the logical concatenation of spans
+/// that need not share an alignment boundary. RFC 1071's odd byte is the
+/// high half of a word whose low half is the next nonempty span's first
+/// byte; summing each span independently would move that byte to the wrong
+/// half of the checksum word. The spans themselves stay where they are:
+/// callers feed views of pinned or ring memory and nothing here copies.
+public struct ConcatenatedChecksum {
+  private var sum: UInt32 = 0
+  private var carriedHigh: UInt8?
+
+  public init() {}
+
+  /// Add one span in wire order. Empty spans have no byte order and therefore
+  /// neither consume nor change a carried high byte.
+  public mutating func add(_ bytes: PacketBytes) {
+    var index = 0
+    if let high = carriedHigh, !bytes.isEmpty {
+      sum += UInt32(high) << 8 | UInt32(bytes[0])
+      sum = (sum & 0xffff) + (sum >> 16)
+      carriedHigh = nil
+      index = 1
+    }
+    while index + 1 < bytes.count {
+      sum += UInt32(bytes[index]) << 8 | UInt32(bytes[index + 1])
+      sum = (sum & 0xffff) + (sum >> 16)
+      index += 2
+    }
+    if index < bytes.count { carriedHigh = bytes[index] }
+  }
+
+  /// The folded accumulation, including a final odd byte padded with zero.
+  public var folded: UInt32 {
+    var result = sum
+    if let high = carriedHigh { result += UInt32(high) << 8 }
+    return (result & 0xffff) + (result >> 16)
+  }
+}
+
 /// An IPv4 or IPv6 address held inline, in network byte order.
 public struct NetAddress: Hashable, Sendable {
   /// Bytes 0..<8 in `high` and 8..<16 in `low`, most significant first. An
