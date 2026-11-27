@@ -313,6 +313,7 @@ public struct ArmLazyVectors<Hardware: ArmLazyVectorHardware, Storage: LazyVecto
       // not this thread's, and put them back.
       guard hardware.saveSVE(area), scrubAboveOrdinary(area), hardware.restoreSVE(area) else {
         publish(before)
+        stateLost = true
         return false
       }
       return true
@@ -326,6 +327,7 @@ public struct ArmLazyVectors<Hardware: ArmLazyVectorHardware, Storage: LazyVecto
         !hardware.setStatusControl(ArmSMEStatusControl(rawValue: 0))
       {
         publish(before)
+        stateLost = true
         return false
       }
       keepStatus(0, area)

@@ -138,8 +138,13 @@ public struct X64LazyTiles<Hardware: X64LazyTileHardware, Storage: LazyVectorSto
   public mutating func enable(_ unit: ExtendedVectorUnit, thread: UInt64, mask: UInt8) -> Bool {
     guard unit == .amx, let area = area(thread), clearHeader(area) else { return false }
     // The tiles are in their initial state by this type's rule; disarming
-    // the trap is the whole of a first use.
-    return publish(mask)
+    // the trap is the whole of a first use. A control the processor refuses
+    // leaves the lazy-state boundary unknown, exactly as it does on a switch.
+    guard publish(mask) else {
+      stateLost = true
+      return false
+    }
+    return true
   }
 
   /// A save writes only its components' bits of the image's header, and a
