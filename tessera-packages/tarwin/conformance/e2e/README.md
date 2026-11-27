@@ -43,10 +43,11 @@ boot set and tarboot image. Its composition objects and evaluator live in
 not compile the same kernel twice.
 
 `validate-section6.sh` is the one-command matrix for the whole boot section.
-It snapshots the tree once, then runs the boundary boots above, the handoff
-scenarios, the slot scenarios, the soft-reboot probe and the recovery
-boot-set probe for the selected architectures. Its `--only` areas are
-`boot-chain`, `handoff`, `slots`, `soft-reboot` and `recovery`;
+It snapshots the tree once, then runs the bootless composition check, the
+boundary boots above, the handoff scenarios, the slot scenarios, the
+soft-reboot probe and the recovery boot-set probe for the selected
+architectures. Its `--only` areas are `composition`, `boot-chain`, `handoff`,
+`slots`, `soft-reboot` and `recovery`;
 `--print-plan` prints the matrix rows selected without
 starting a machine. Every row ends in `<work>/section6-validation.tsv` as
 `passed`, `failed`, `no-verdict` or `implementation-boundary`. The current
