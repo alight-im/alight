@@ -53,6 +53,13 @@ private func withMemorySpace(
     let input = UnsafeRawBufferPointer(start: inputMemory, count: 4100)
     let firstWrite = space.write(parent, offset: 0, from: input)
     #expect(firstWrite)
+    let firstTagSet = space.setMemoryTag(parent, page: 0, granule: 0, tag: 5)
+    let secondTagSet = space.setMemoryTag(parent, page: 0, granule: 1, tag: 9)
+    let lastTagSet = space.setMemoryTag(parent, page: 0, granule: 255, tag: 14)
+    #expect(firstTagSet && secondTagSet && lastTagSet)
+    #expect(space.memoryTag(parent, page: 0, granule: 0) == 5)
+    #expect(space.memoryTag(parent, page: 0, granule: 1) == 9)
+    #expect(space.memoryTag(parent, page: 0, granule: 255) == 14)
     guard let clone = space.clone(parent) else {
       Issue.record("clone")
       return
@@ -78,6 +85,15 @@ private func withMemorySpace(
       clone, offset: 4099, into: UnsafeMutableRawBufferPointer(start: outputMemory, count: 1))
     #expect(tailRead)
     #expect(outputMemory[0] == 77)
+    let copiedTag = space.memoryTag(clone, page: 0, granule: 0)
+    let retaggedParent = space.setMemoryTag(parent, page: 0, granule: 0, tag: 7)
+    let parentTagAfterCopy = space.memoryTag(parent, page: 0, granule: 0)
+    let cloneTagAfterCopy = space.memoryTag(clone, page: 0, granule: 0)
+    #expect(copiedTag == 5 && retaggedParent)
+    #expect(parentTagAfterCopy == 7 && cloneTagAfterCopy == 5)
+    let holeTagSet = space.setMemoryTag(clone, page: 2, granule: 0, tag: 3)
+    let invalidTag = space.memoryTag(clone, page: 0, granule: 256)
+    #expect(!holeTagSet && invalidTag == nil)
     let cowShared = space.pageDebugState(clone, page: 0)?.shared
     let tailShared = space.pageDebugState(clone, page: 1)?.shared
     #expect(cowShared == false)

@@ -56,7 +56,7 @@ public struct MemoryPageSlot {
   fileprivate var references = 0
   fileprivate var pins = 0
   fileprivate var dirty = false
-  fileprivate var tag: UInt8 = 0
+  fileprivate var tags = InlineArray<512, UInt8>(repeating: 0)
   public init() {}
 }
 
@@ -155,6 +155,10 @@ public struct MemoryObjectSpace: ~Copyable {
     pagePointer(page).initializeMemory(as: UInt8.self, repeating: 0, count: pageSize)
   }
 
+  private func clearTags(_ page: Int) {
+    for byte in 0..<(pageSize / 32) { pages[page].tags[byte] = 0 }
+  }
+
   private func pageReserved(_ page: Int) -> Bool {
     guard let contiguousReserve else { return false }
     return contiguousReserve[page / 64] & (UInt64(1) << UInt64(page % 64)) != 0
@@ -179,6 +183,7 @@ public struct MemoryObjectSpace: ~Copyable {
     pages[page].references = 1
     pages[page].pins = 0
     pages[page].dirty = false
+    clearTags(page)
     zeroPage(page)
     return page
   }
@@ -194,6 +199,7 @@ public struct MemoryObjectSpace: ~Copyable {
           pages[page].references = 1
           pages[page].pins = 0
           pages[page].dirty = false
+          clearTags(page)
           zeroPage(page)
         }
         return start
@@ -209,7 +215,10 @@ public struct MemoryObjectSpace: ~Copyable {
     if pages[page].references == 0 {
       pages[page].pins = 0
       pages[page].dirty = false
-      if !pagePhysical(page) { zeroPage(page) }
+      if !pagePhysical(page) {
+        clearTags(page)
+        zeroPage(page)
+      }
     }
   }
 
@@ -349,7 +358,7 @@ public struct MemoryObjectSpace: ~Copyable {
     if pages[old].references == 1 { return old }
     guard let copy = allocatePage() else { return nil }
     pagePointer(copy).copyMemory(from: pagePointer(old), byteCount: pageSize)
-    pages[copy].tag = pages[old].tag
+    pages[copy].tags = pages[old].tags
     pages[copy].pins = 0
     pages[copy].dirty = false
     pages[old].references -= 1
@@ -543,6 +552,38 @@ public struct MemoryObjectSpace: ~Copyable {
     guard let object = objectIndex(handle) else { return false }
     objects[object].sealed = true
     return true
+  }
+
+  /// Architecture memory tags belong to the resident backing page, not to an
+  /// object entry. They are packed four bits per 16-byte granule, even granule
+  /// low nibble first; only the first `pageSize / 32` bytes are meaningful.
+  public borrowing func setMemoryTag(
+    _ handle: MemoryObjectHandle, page: Int, granule: Int, tag: UInt8
+  ) -> Bool {
+    guard let object = objectIndex(handle), page >= 0, page < objects[object].pages,
+      granule >= 0, granule < pageSize / 16
+    else { return false }
+    let slot = entries[entryIndex(object, page: page)].page
+    guard slot >= 0 else { return false }
+    let byte = granule / 2
+    let low = granule % 2 == 0
+    let masked = tag & 15
+    if low {
+      pages[slot].tags[byte] = (pages[slot].tags[byte] & 0xf0) | masked
+    } else {
+      pages[slot].tags[byte] = (pages[slot].tags[byte] & 0x0f) | (masked << 4)
+    }
+    return true
+  }
+
+  public borrowing func memoryTag(_ handle: MemoryObjectHandle, page: Int, granule: Int) -> UInt8? {
+    guard let object = objectIndex(handle), page >= 0, page < objects[object].pages,
+      granule >= 0, granule < pageSize / 16
+    else { return nil }
+    let slot = entries[entryIndex(object, page: page)].page
+    guard slot >= 0 else { return nil }
+    let byte = pages[slot].tags[granule / 2]
+    return granule % 2 == 0 ? byte & 15 : byte >> 4
   }
 
   public borrowing func pageDebugState(_ handle: MemoryObjectHandle, page: Int) -> (
