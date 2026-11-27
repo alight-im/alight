@@ -4,7 +4,8 @@ import KCodeCore
 
 /// `kcode bundle`: builds a product and assembles a `.app` — executable
 /// in `Contents/MacOS`, `Info.klist` (the package's own or synthesized)
-/// in `Contents`, resources in `Contents/Resources`.
+/// and the platform `Info.plist` in `Contents`, resources in
+/// `Contents/Resources`.
 struct AppBundle: AsyncParsableCommand {
   static let configuration = CommandConfiguration(
     commandName: "bundle",
@@ -16,10 +17,10 @@ struct AppBundle: AsyncParsableCommand {
   @Option(help: "The bundle's name (default: the product's).")
   var name: String?
 
-  @Option(help: "Bundle identifier (default: kcode.<name>).")
+  @Option(help: "Bundle identifier (default: Info.klist, then kcode.<name>).")
   var identifier: String?
 
-  @Option(help: "Version string (default: 1.0).")
+  @Option(help: "Version string (default: Info.klist, then 1.0).")
   var version: String?
 
   @Option(help: "Where the .app goes (default: the package directory).")

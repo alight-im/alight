@@ -29,7 +29,7 @@ kcode list [--json]                  # the package's products and targets
 kcode clean
 kcode build --dry-run                # print the swift command, don't run it
 kcode new <name> [--type app]        # package init; app type ships Info.klist
-kcode bundle                         # build + assemble <product>.app (Contents/MacOS + Info.klist)
+kcode bundle                         # build + assemble <product>.app (Contents/MacOS + Info.klist/Info.plist)
 kcode deps|resolve|update            # swift package dependency passthroughs
 kcode doctor                         # report toolchain/SDK/kios/PATH resolution
 ```
