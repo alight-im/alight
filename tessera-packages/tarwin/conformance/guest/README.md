@@ -308,6 +308,13 @@ exercise — reached their ends and every observation of those sequences held.
 An early exit is `incomplete`, or `failed-incomplete` once a failure has been
 observed; the raw observations follow the terminator.
 
+The native Time cases use the controller's `tarwin-time-health` prefix in the
+same way. The case writes its observations into a raw capture first; the
+wrapper then emits the binding rows and one behavior row before the
+terminator and places those raw observations after it. `completed-passed`
+means the finite clock-page or timer-deadline sequence reached its end and
+every observation held.
+
 The Probes cases run the kernel's side of probe verification and hook
 dispatch:
 
