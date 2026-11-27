@@ -459,11 +459,12 @@ final class Host: @unchecked Sendable {
   func fault(
     _ process: UnsafeMutablePointer<ProcessCallState>, _ address: UInt64,
     _ access: PageFaultAccess = .read, origin: PageFaultOrigin = .user,
-    cause: PageFaultCause = .translation
+    cause: PageFaultCause = .translation, fileReadAhead: FileReadAheadContext? = nil
   ) -> PageFaultDisposition {
     memory.pointee.pageFault(
       PageFault(address: address, access: access, origin: origin, cause: cause),
-      in: process.pointee.initialMap ?? 0, translations: translations
+      in: process.pointee.initialMap ?? 0, translations: translations,
+      fileReadAhead: fileReadAhead
     ) { device, pasid, base, size in
       machine().invalidateDeviceTranslations(device: device, pasid: pasid, base: base, size: size)
     }

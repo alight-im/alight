@@ -8103,7 +8103,9 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   `setCachePolicy`, seal and purgeable state in `MemoryCalls.swift`,
   since 2635 `tarwin-mm/calls/Sources/TarwinMMCalls/MemoryCalls.swift`);
   §13.4 rule 3 reservations `AddressSpace.swift:800`; §13.5 read-ahead
-  `FaultPolicy.swift:66` (`readAheadPages`); §13.6 the two codecs chosen by
+  `FaultPolicy.swift:66` (`readAheadPages`), with QoS context forwarded
+  through the native fault entry `KernelMemorySpace.swift:829` since
+  MM-234; §13.6 the two codecs chosen by
   path `FaultPolicy.swift:104`, `CompressedSegment.swift:5`, tags as part of
   the compressed frame `FaultPolicy.swift:107`; §13.7 device classes
   `Swap.swift:1` and the per-boot key `Swap.swift:74`; §13.10 bands, levels,
