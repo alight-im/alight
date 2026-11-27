@@ -26,20 +26,18 @@ public final class NetTxBridge {
   private let pool: UnsafeMutableRawBufferPointer
   private let slotBytes: Int, slotCount: Int
   private var free: [Int]
-  /// pool-slot index per outstanding pin token.
-  private var slotOfPin: [UInt64: Int] = [:]
-  /// flow identity per pin, for the transmit handoff.
-  private var flowOfPin: [UInt64: UInt64] = [:]
-  /// Offload request of pool packets that have one, for the link drain.
-  private var requestOfPin: [UInt64: (offloads: UInt32, segmentSize: UInt32)] = [:]
-  private struct ReferencedPin {
-    let external: UInt64, flow: UInt64, scatterVectors: UInt32
-    let released: (UInt64, TxDisposition) -> Void
-  }
+  /// What every outstanding bridge pin token names, in the allocation-free
+  /// table (NET-092). The hosted bridge owns its words; a kernel composition
+  /// sizes and uses the table directly.
+  private var pinWords: [UInt64]
+  /// Release callbacks of referenced pins. The closure itself is hosted
+  /// composition state; every identity and fast-path metadata fact is in
+  /// `pinWords`.
+  private var releases: [
+    UInt64: (external: UInt64, released: (UInt64, TxDisposition) -> Void)
+  ] = [:]
   /// Queue tokens are bridge-owned; caller pin identifiers occupy a
   /// separate namespace and may numerically match a pool token.
-  private var pins: [UInt64: ReferencedPin] = [:]
-  private var externalPins: Set<UInt64> = []
   private var nextPin: UInt64 = 0
   /// QoS/policy attribution for enqueued packets: composition maps the pump
   /// connection id (zero for datagrams) to the owning process koid.
@@ -50,9 +48,17 @@ public final class NetTxBridge {
     slots: Int, slotBytes: Int, queuePackets: Int, queueFlows: Int,
     attribute: @escaping (UInt64) -> UInt64
   ) {
-    guard slots > 0, slotBytes >= 128, queuePackets > 0, queueFlows > 0 else { return nil }
+    guard slots > 0, slotBytes >= 128, queuePackets > 0, queueFlows > 0,
+      let pinWordCount = TxPinTable.storageWords(capacity: queuePackets)
+    else { return nil }
+    var pinWords = [UInt64](repeating: 0, count: pinWordCount)
+    let formatted = pinWords.withUnsafeMutableBufferPointer {
+      TxPinTable(formatting: $0, capacity: queuePackets) != nil
+    }
+    guard formatted else { return nil }
     self.slotBytes = slotBytes
     slotCount = slots
+    self.pinWords = pinWords
     pool = UnsafeMutableRawBufferPointer.allocate(byteCount: slots * slotBytes, alignment: 4096)
     free = Array((0..<slots).reversed())
     packets = UnsafeMutableBufferPointer<TxSlot>.allocate(capacity: queuePackets)
@@ -63,12 +69,27 @@ public final class NetTxBridge {
     self.attribute = attribute
   }
 
+  private func withPins<R>(_ body: (TxPinTable) -> R) -> R {
+    pinWords.withUnsafeMutableBufferPointer { body(TxPinTable(attaching: $0)!) }
+  }
+
+  /// Complete one outstanding bridge pin: copy-pool memory returns to the
+  /// free-slot stack; referenced memory reports back to its owner exactly
+  /// once.
+  private func completePin(_ pin: UInt64, disposition: TxDisposition) {
+    guard let entry = withPins({ $0.remove(pin) }) else { return }
+    if let slot = entry.poolSlot { free.append(slot) }
+    if entry.kind == .referenced, let release = releases.removeValue(forKey: pin) {
+      release.released(release.external, disposition)
+    }
+  }
+
   deinit {
     // Dispatch is synchronous, so no device mapping survives a drain call.
     // Withdraw queued packets before returning their pins to their owners.
     box.queue.stop()
     _ = box.queue.recover(removed: true, drainOldDomain: { true }) { _, _, _ in }
-    let outstanding = Array(pins.values)
+    let outstanding = Array(releases.values)
     packets.deinitialize()
     packets.deallocate()
     flows.deinitialize()
@@ -117,9 +138,11 @@ public final class NetTxBridge {
         guard nextPin < .max else { return 0 }
         nextPin += 1
         let pinToken = nextPin
-        self.slotOfPin[pinToken] = slot
-        self.flowOfPin[pinToken] = egress.flow
-        if offloads != 0 { self.requestOfPin[pinToken] = (offloads, segmentSize) }
+        guard self.withPins({
+          $0.insertPool(
+            token: pinToken, slot: slot, flow: egress.flow,
+            offloads: offloads, segmentSize: segmentSize)
+        }) else { return 0 }
         return pinToken
       })
     if key == 0 {
@@ -145,17 +168,22 @@ public final class NetTxBridge {
     _ packet: TxPacket, pin: UInt64,
     released: @escaping (UInt64, TxDisposition) -> Void
   ) -> Bool {
-    guard pin != 0, !externalPins.contains(pin) else { return false }
+    guard pin != 0, !withPins({ $0.containsExternal(pin) }) else { return false }
     let key = box.queue.enqueue(
       packet,
       allowed: { _, _ in true },
       pin: { _, _, _, _ in
         guard nextPin < .max else { return 0 }
         nextPin += 1
-        pins[nextPin] = ReferencedPin(
-          external: pin, flow: packet.flow, scatterVectors: packet.scatterVectors, released: released)
-        externalPins.insert(pin)
-        return nextPin
+        let token = nextPin
+        guard self.withPins({
+          $0.insertReferenced(
+            token: token, external: pin, flow: packet.flow,
+            scatterVectors: packet.scatterVectors,
+            offloads: packet.offloads, segmentSize: packet.segmentSize)
+        }) else { return 0 }
+        releases[token] = (pin, released)
+        return token
       })
     return key != 0
   }
@@ -192,18 +220,16 @@ public final class NetTxBridge {
       // rather than stuck in the published-but-incomplete state.
       let dispatched = box.queue.dispatch(now: now, congested: congested) { e, k, pin, n in
         let bytes: UnsafeRawBufferPointer
-        let flow: UInt64
-        if let slot = slotOfPin[pin], let f = flowOfPin[pin] {
+        guard let entry = withPins({ $0.entry(pin) }) else { return false }
+        if let slot = entry.poolSlot {
           bytes = UnsafeRawBufferPointer(
             rebasing: pool[slot * slotBytes..<slot * slotBytes + Int(n)])
-          flow = f
-        } else if let entry = pins[pin], entry.scatterVectors == 0,
+        } else if entry.kind == .referenced, entry.scatterVectors == 0,
           let referenced = read?(entry.external), referenced.count == Int(n)
         {
           bytes = referenced
-          flow = entry.flow
         } else { return false }
-        guard transmit(bytes, flow) else { return false }
+        guard transmit(bytes, entry.flow) else { return false }
         key = k
         epoch = e
         return true
@@ -211,15 +237,7 @@ public final class NetTxBridge {
       guard dispatched else { break }
       sent += 1
       _ = box.queue.complete(epoch: epoch, key: key) { _, pin, disposition in
-        if let slot = self.slotOfPin.removeValue(forKey: pin) {
-          self.free.append(slot)
-        }
-        self.flowOfPin.removeValue(forKey: pin)
-        self.requestOfPin.removeValue(forKey: pin)
-        if let entry = self.pins.removeValue(forKey: pin) {
-          self.externalPins.remove(entry.external)
-          entry.released(entry.external, disposition)
-        }
+        self.completePin(pin, disposition: disposition)
       }
     }
     return sent
@@ -244,26 +262,23 @@ public final class NetTxBridge {
       var epoch: UInt64 = 0
       let dispatched = box.queue.dispatch(now: now, congested: congested) { e, k, pin, n in
         let bytes: UnsafeRawBufferPointer
-        let flow: UInt64
-        if let slot = slotOfPin[pin], let f = flowOfPin[pin] {
+        guard let entry = withPins({ $0.entry(pin) }) else { return false }
+        if let slot = entry.poolSlot {
           bytes = UnsafeRawBufferPointer(
             rebasing: pool[slot * slotBytes..<slot * slotBytes + Int(n)])
-          flow = f
-        } else if let entry = pins[pin], entry.scatterVectors == 0,
+        } else if entry.kind == .referenced, entry.scatterVectors == 0,
           let referenced = read?(entry.external), referenced.count == Int(n)
         {
           bytes = referenced
-          flow = entry.flow
         } else { return false }
-        let request = requestOfPin[pin]
         switch link.output(
-          Array(bytes), offloads: request?.offloads ?? 0,
-          segmentSize: request?.segmentSize ?? 0, at: now, emit: emit)
+          Array(bytes), offloads: entry.offloads,
+          segmentSize: entry.segmentSize, at: now, emit: emit)
         {
         case .backpressure:
           return false
         case .unreachable(let reason):
-          unreachable(flow, reason)
+          unreachable(entry.flow, reason)
         case .sent, .queued, .malformed:
           break
         }
@@ -274,15 +289,7 @@ public final class NetTxBridge {
       guard dispatched else { break }
       sent += 1
       _ = box.queue.complete(epoch: epoch, key: key) { _, pin, disposition in
-        if let slot = self.slotOfPin.removeValue(forKey: pin) {
-          self.free.append(slot)
-        }
-        self.flowOfPin.removeValue(forKey: pin)
-        self.requestOfPin.removeValue(forKey: pin)
-        if let entry = self.pins.removeValue(forKey: pin) {
-          self.externalPins.remove(entry.external)
-          entry.released(entry.external, disposition)
-        }
+        self.completePin(pin, disposition: disposition)
       }
     }
     return sent
@@ -304,7 +311,8 @@ public final class NetTxBridge {
       var key: UInt64 = 0
       var epoch: UInt64 = 0
       let dispatched = box.queue.dispatch(now: now, congested: congested) { e, k, pin, n in
-        guard let entry = pins[pin], entry.scatterVectors != 0,
+        guard let entry = withPins({ $0.entry(pin) }), entry.kind == .referenced,
+          entry.scatterVectors != 0,
           let vectors = readVectors(entry.external), vectors.count == Int(entry.scatterVectors)
         else { return false }
         var total: UInt64 = 0
@@ -328,15 +336,7 @@ public final class NetTxBridge {
       guard dispatched else { break }
       sent += 1
       _ = box.queue.complete(epoch: epoch, key: key) { _, pin, disposition in
-        if let slot = self.slotOfPin.removeValue(forKey: pin) {
-          self.free.append(slot)
-        }
-        self.flowOfPin.removeValue(forKey: pin)
-        self.requestOfPin.removeValue(forKey: pin)
-        if let entry = self.pins.removeValue(forKey: pin) {
-          self.externalPins.remove(entry.external)
-          entry.released(entry.external, disposition)
-        }
+        self.completePin(pin, disposition: disposition)
       }
     }
     return sent

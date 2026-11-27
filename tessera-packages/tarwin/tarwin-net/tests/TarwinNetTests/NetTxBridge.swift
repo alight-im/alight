@@ -308,6 +308,34 @@ final class NetTxBridgeZeroCopyTests: XCTestCase {
     })
   }
 
+  func testReferencedPacketKeepsItsOffloadRequestThroughTheEthernetDrain() {
+    let b = bridge()
+    var packetBytes = [UInt8](repeating: 0, count: 20)
+    packetBytes[0] = 0x45
+    packetBytes[12..<16] = [10, 0, 0, 2]
+    packetBytes[16..<20] = [224, 0, 0, 1]
+    let pinned = UnsafeMutableRawBufferPointer.allocate(byteCount: packetBytes.count, alignment: 1)
+    defer { pinned.deallocate() }
+    packetBytes.withUnsafeBytes { pinned.copyMemory(from: $0) }
+    let packet = TxPacket(
+      process: 100, flow: 8, memory: 7, offset: 4096, bytes: UInt32(packetBytes.count),
+      notBefore: 0, background: false, offloads: 2, segmentSize: 1460)
+    XCTAssertTrue(b.publishReferenced(packet, pin: 42) { _, _ in })
+    let link = EthernetLink(mac: [2, 0, 0, 0, 0, 1])!
+    var emitted: [LinkFrame] = []
+    XCTAssertEqual(
+      b.drain(
+        at: 0, congested: false, link: link,
+        read: { pin in pin == 42 ? UnsafeRawBufferPointer(pinned) : nil },
+        emit: { frame in
+          emitted.append(frame)
+          return true
+        }), 1)
+    XCTAssertEqual(emitted.count, 1)
+    XCTAssertEqual(emitted[0].offloads, 2)
+    XCTAssertEqual(emitted[0].segmentSize, 1460)
+  }
+
   func testScatterPacketDrainsAsVectorsWithoutPayloadAccess() {
     let b = bridge()
     let packet = TxPacket(
