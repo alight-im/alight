@@ -179,9 +179,43 @@ public func emitMigrationStateFrames(
   deviceState: (Int) -> [UInt8]?,
   emit: (MigrationStateFrame, [UInt8]) -> Bool
 ) -> Bool {
-  guard cpuCount > 0, cpuCount <= 512, firstSequence != .max else { return false }
-  var sequence = firstSequence
+  emitMigrationStateFramesResuming(
+    epoch: epoch,
+    firstSequence: firstSequence,
+    firstObject: 0,
+    cpuCount: cpuCount,
+    requiredDevices: requiredDevices,
+    cpuState: cpuState,
+    deviceState: deviceState,
+    emit: emit)
+}
 
+/// Emit the unaccepted suffix of one state stream after transport
+/// backpressure or reconnection. Object order remains CPUs in index order,
+/// required devices in ascending bit order, then finish. `firstObject` is the
+/// count of object frames in that order already accepted by the destination —
+/// not a byte count and not the last accepted sequence — so the object carried
+/// by `firstSequence` is unambiguous. A finished stream has no suffix and is
+/// accepted as already complete. Skipping uses only the fixed CPU bound and
+/// the 64-bit device mask; no migration-history collection is materialized.
+public func emitMigrationStateFramesResuming(
+  epoch: UInt64,
+  firstSequence: UInt64,
+  firstObject: Int,
+  cpuCount: Int,
+  requiredDevices: UInt64,
+  cpuState: (Int) -> [UInt8]?,
+  deviceState: (Int) -> [UInt8]?,
+  emit: (MigrationStateFrame, [UInt8]) -> Bool
+) -> Bool {
+  guard cpuCount > 0, cpuCount <= 512, firstSequence != .max, firstObject >= 0
+  else { return false }
+  let deviceFrames = requiredDevices.nonzeroBitCount
+  let objectFrames = cpuCount + deviceFrames + 1
+  guard firstObject <= objectFrames else { return false }
+  if firstObject == objectFrames { return true }
+
+  var sequence = firstSequence
   func send(_ content: MigrationStateFrameContent) -> Bool {
     let frame = MigrationStateFrame(epoch: epoch, sequence: sequence, content: content)
     guard let encoded = encodeMigrationStateFrame(frame), emit(frame, encoded),
@@ -191,12 +225,19 @@ public func emitMigrationStateFrames(
     return true
   }
 
-  for index in 0..<cpuCount {
-    guard let payload = cpuState(index), send(.cpu(index: UInt16(index), payload: payload))
-    else { return false }
+  if firstObject < cpuCount {
+    for index in firstObject..<cpuCount {
+      guard let payload = cpuState(index), send(.cpu(index: UInt16(index), payload: payload))
+      else { return false }
+    }
   }
 
   var devices = requiredDevices
+  if firstObject > cpuCount {
+    let skippedDevices = firstObject - cpuCount
+    guard skippedDevices <= deviceFrames else { return false }
+    for _ in 0..<skippedDevices { devices &= devices - 1 }
+  }
   while devices != 0 {
     let bit = devices.trailingZeroBitCount
     devices &= devices - 1
@@ -206,15 +247,15 @@ public func emitMigrationStateFrames(
   return send(.finish)
 }
 
-/// The receiving half of the migration state stream. CPU coverage is a fixed
-/// 512-bit architectural bitmap and device coverage the machine's 64-bit
-/// required mask; neither grows with stream or migration-history length.
-/// Validation of the complete frame happens before its one application
-/// callback. A false answer is required to be definite pre-application
-/// backpressure; the sequence position is retained for retransmission. A
-/// duplicate object record is a protocol violation even when its bytes are
-/// identical, because snapshots and migrations have exactly one owner for
-/// each stopped object.
+/// The receiving half of the migration state stream. The canonical object
+/// order is enforced as well as stream order: every CPU index once in
+/// ascending order, then every required device bit once in ascending order,
+/// then finish. Validation of the complete frame happens before its one
+/// application callback. A false answer is required to be definite
+/// pre-application backpressure; the sequence position is retained for
+/// retransmission. A duplicate, reordered or unrequired object record is a
+/// protocol violation even when its bytes are otherwise valid, because
+/// snapshots and migrations have exactly one owner for each stopped object.
 public struct MigrationStateReceiver: Sendable {
   public let epoch: UInt64
   public let cpuCount: Int
@@ -223,23 +264,19 @@ public struct MigrationStateReceiver: Sendable {
   public private(set) var acceptedCpus: Int = 0
   public private(set) var acceptedDevices: UInt64 = 0
   public private(set) var finished = false
-  private var coveredCpus: [UInt64]
+
+  /// Count of canonical object frames accepted, including the terminal frame.
+  /// With `nextSequence` this is the retransmission frontier passed to
+  /// `emitMigrationStateFramesResuming` after a reconnect.
+  public var acceptedObjectCount: Int {
+    acceptedCpus + acceptedDevices.nonzeroBitCount + (finished ? 1 : 0)
+  }
 
   public init?(epoch: UInt64, cpuCount: Int, requiredDevices: UInt64) {
     guard cpuCount > 0, cpuCount <= 512 else { return nil }
     self.epoch = epoch
     self.cpuCount = cpuCount
     self.requiredDevices = requiredDevices
-    coveredCpus = [UInt64](repeating: 0, count: (cpuCount + 63) / 64)
-  }
-
-  private func cpuCovered(_ index: Int) -> Bool {
-    coveredCpus[index / 64] & (UInt64(1) << UInt64(index % 64)) != 0
-  }
-
-  private mutating func coverCpu(_ index: Int) {
-    coveredCpus[index / 64] |= UInt64(1) << UInt64(index % 64)
-    acceptedCpus += 1
   }
 
   public mutating func accept(
@@ -252,17 +289,19 @@ public struct MigrationStateReceiver: Sendable {
     switch frame.content {
     case .cpu(let index, let payload):
       let cpu = Int(index)
-      guard cpu < cpuCount, !cpuCovered(cpu),
+      guard cpu == acceptedCpus, acceptedDevices == 0,
         migrationStatePayloadValid(payload, cpu: true)
       else { return false }
       guard apply(frame.content) else { return false }
-      coverCpu(cpu)
+      acceptedCpus += 1
     case .device(let index, let payload):
-      guard index < 64, migrationStatePayloadValid(payload, cpu: false) else { return false }
-      let bit = UInt64(1) << UInt64(index)
-      guard requiredDevices & bit != 0, acceptedDevices & bit == 0 else { return false }
+      guard index < 64, acceptedCpus == cpuCount,
+        migrationStatePayloadValid(payload, cpu: false)
+      else { return false }
+      let remaining = requiredDevices & ~acceptedDevices
+      guard remaining != 0, Int(index) == remaining.trailingZeroBitCount else { return false }
       guard apply(frame.content) else { return false }
-      acceptedDevices |= bit
+      acceptedDevices |= UInt64(1) << UInt64(index)
     case .finish:
       guard acceptedCpus == cpuCount, acceptedDevices == requiredDevices else { return false }
       guard apply(frame.content) else { return false }
