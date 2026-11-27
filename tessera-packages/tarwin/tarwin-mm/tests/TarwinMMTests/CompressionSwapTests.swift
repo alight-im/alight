@@ -35,7 +35,7 @@ import Testing
   var slotStorage = [SwapSlot](repeating: SwapSlot(), count: 2)
   slotStorage.withUnsafeMutableBufferPointer { slots in
     var ledger = SwapLedger(slots: slots)
-    guard let first = ledger.publish(compressedBytes: 100, logicalBytes: 4096 + 128, tagged: true),
+    guard let first = ledger.publish(compressedBytes: 100, logicalBytes: 4096 + 128, tagged: true, codec: .lz4Reclaim),
       let nonceValue = ledger.nonce(first)
     else {
       Issue.record("publish")
@@ -46,6 +46,12 @@ import Testing
     #expect(metadata?.compressedBytes == 100)
     #expect(metadata?.logicalBytes == 4096 + 128)
     #expect(metadata?.tagged == true)
+    #expect(metadata?.codec == .lz4Reclaim)
+    let retained = ledger.retainSlot(first)
+    #expect(retained)
+    let firstRetire = ledger.retire(first)
+    let stillActiveAfterSharedDrop = ledger.metadata(first) != nil
+    #expect(firstRetire && stillActiveAfterSharedDrop)
     let retired = ledger.retire(first)
     #expect(retired)
     let secondRetire = ledger.retire(first)
@@ -111,7 +117,7 @@ import Testing
       swapImage.withUnsafeMutableBufferPointer { image in
         swapWriteFrame(
           ledger: &ledger, key: swapKey, compressed: UnsafeRawBufferPointer(plain),
-          logicalBytes: 4096 + 128, tagged: true, swapOutput: image,
+          logicalBytes: 4096 + 128, tagged: true, codec: .lz4Reclaim, swapOutput: image,
           nonceScratch: nonceScratch)
       }
     }
@@ -132,6 +138,7 @@ import Testing
     }
     #expect(metadata?.logicalBytes == 4096 + 128)
     #expect(metadata?.tagged == true)
+    #expect(metadata?.codec == .lz4Reclaim)
     #expect((0..<100).allSatisfy { readBack[$0] == plaintext[$0] })
 
     // Reading never retires: the frame survives until re-publication succeeds.
@@ -155,10 +162,12 @@ import Testing
         imageB.withUnsafeMutableBufferPointer { b in
           let first = swapWriteFrame(
             ledger: &ledger, key: swapKey, compressed: UnsafeRawBufferPointer(plain),
-            logicalBytes: 4096, tagged: false, swapOutput: a, nonceScratch: nonceScratch)
+            logicalBytes: 4096, tagged: false, codec: .lz4Reclaim, swapOutput: a,
+            nonceScratch: nonceScratch)
           let second = swapWriteFrame(
             ledger: &ledger, key: swapKey, compressed: UnsafeRawBufferPointer(plain),
-            logicalBytes: 4096, tagged: false, swapOutput: b, nonceScratch: nonceScratch)
+            logicalBytes: 4096, tagged: false, codec: .lz4Reclaim, swapOutput: b,
+            nonceScratch: nonceScratch)
           return first != nil && second != nil
         }
       }
@@ -172,14 +181,16 @@ import Testing
       swapImage.withUnsafeMutableBufferPointer { image in
         swapWriteFrame(
           ledger: &ledger, key: swapKey, compressed: UnsafeRawBufferPointer(plain),
-          logicalBytes: 4000, tagged: false, swapOutput: image, nonceScratch: nonceScratch)
+          logicalBytes: 4000, tagged: false, codec: .lz4Reclaim, swapOutput: image,
+          nonceScratch: nonceScratch)
       }
     }
     let badLength = plaintext.withUnsafeBufferPointer { plain in
       tiny.withUnsafeMutableBufferPointer { image in
         swapWriteFrame(
           ledger: &ledger, key: swapKey, compressed: UnsafeRawBufferPointer(plain),
-          logicalBytes: 4096, tagged: false, swapOutput: image, nonceScratch: nonceScratch)
+          logicalBytes: 4096, tagged: false, codec: .lz4Reclaim, swapOutput: image,
+          nonceScratch: nonceScratch)
       }
     }
     #expect(badLogical == nil && badLength == nil)
