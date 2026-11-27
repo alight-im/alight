@@ -28,7 +28,7 @@ private func tarwinEntropy(virtual: UInt64 = 5, physical: UInt64 = 9) -> TvmmTar
     physicalDraw: physical)!
 }
 
-private func tarwinAcpi(cpus: Int = 1) throws -> [UInt8] {
+private func tarwinAcpi(cpus: Int = 1, bootSet: [UInt8] = [1]) throws -> [UInt8] {
   let host = try #require(MachineCpuGeometry(sockets: 1, coresPerSocket: 8, threadsPerCore: 1))
   let guest = try #require(
     MachineCpuGeometry(sockets: 1, coresPerSocket: cpus, threadsPerCore: 1))
@@ -37,12 +37,16 @@ private func tarwinAcpi(cpus: Int = 1) throws -> [UInt8] {
       architecture: .x64, hostCount: 8, hostGeometry: host, hostCommonFeatures: 0,
       geometry: guest, bootCount: 1, selectedFeatures: 0))
   let power = try #require(TvmmX64PowerControl(sleepControlPort: 0x600, resetPort: 0x604))
+  let logBytes = try #require(TvmmTarwinBootMeasurements.tcgEventLogByteCount(bootSet: bootSet))
   return try #require(
     TvmmX64Acpi.compose(
       base: TvmmTarwinX64Boot.firmwareTables.base,
-      capacity: TvmmTarwinX64Boot.firmwareTables.length, topology: topology,
+      capacity: TvmmTarwinX64Boot.firmwareTables.length / 2, topology: topology,
       ecam: GuestAperture(base: 0xe000_0000, length: 1 << 20),
-      pciMemory: GuestAperture(base: 0xe010_0000, length: 0x0ff0_0000), power: power)
+      pciMemory: GuestAperture(base: 0xe010_0000, length: 0x0ff0_0000), power: power,
+      tpm: TvmmTpmWindow.aperture,
+      tpmEventLog: GuestAperture(
+        base: TvmmTarwinX64Boot.eventLog.base, length: UInt64(logBytes)))
   ).bytes
 }
 
@@ -76,8 +80,8 @@ private final class SparseBootMemory: TvmmBootMemoryWriter {
 @Test(.enabled(if: tarwinKernelPath != nil))
 func tarwinGuestPlacementKeepsTheKernelInRamClearOfEveryOtherExtent() throws {
   let kernel = try tarwinKernel()
-  let acpi = try tarwinAcpi()
   let bootSet = [UInt8](repeating: 0x5a, count: 3 * 4096 + 17)
+  let acpi = try tarwinAcpi(bootSet: bootSet)
   let ram = GuestAperture(base: 0, length: 96 << 20)
   var bases = Set<UInt64>()
   var positions = Set<UInt64>()
@@ -107,6 +111,12 @@ func tarwinGuestPlacementKeepsTheKernelInRamClearOfEveryOtherExtent() throws {
     let info = installed.handoff.info
     #expect(validBootInfo(info))
     #expect(info.rsdp == TvmmTarwinX64Boot.firmwareTables.base && info.deviceTree == 0)
+    #expect(info.logAddress == TvmmTarwinX64Boot.eventLog.base)
+    #expect(info.logSize == UInt64(composed.eventLog.count))
+    let logOffset = Int(TvmmTarwinX64Boot.eventLog.base - TvmmTarwinX64Boot.firmwareTables.base)
+    #expect(
+      Array(image.deviceTreeBytes[logOffset..<logOffset + composed.eventLog.count])
+        == composed.eventLog)
     #expect(info.kernelPhysical == image.kernel.base)
     #expect(info.kernelVirtual == composed.kernel.virtualBase)
     #expect(installed.entryState == .x64(rdi: installed.handoff.address))
@@ -137,8 +147,8 @@ func tarwinGuestPlacementKeepsTheKernelInRamClearOfEveryOtherExtent() throws {
 @Test(.enabled(if: tarwinKernelPath != nil))
 func tarwinGuestWithRamAboveTheDeviceWindowBootsBelowItAndIsToldOfAllItsRam() throws {
   let kernel = try tarwinKernel()
-  let acpi = try tarwinAcpi()
   let bootSet = [UInt8](repeating: 0x5a, count: 3 * 4096 + 17)
+  let acpi = try tarwinAcpi(bootSet: bootSet)
   let window = GuestAperture(base: 0xe000_0000, length: 0x2000_0000)
   let above: UInt64 = 1 << 30
   let ram = try #require(

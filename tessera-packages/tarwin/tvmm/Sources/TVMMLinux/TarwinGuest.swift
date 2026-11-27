@@ -97,10 +97,16 @@ public enum TarwinGuest {
     return HostMachine.run(machine, gate: gate) { parts in
       let tables = TvmmTarwinX64Boot.firmwareTables
       guard
+        let logBytes = TvmmTarwinBootMeasurements.tcgEventLogByteCount(
+          bootSet: configuration.bootSet),
+        UInt64(logBytes) <= TvmmTarwinX64Boot.eventLog.length,
         let acpi = TvmmX64Acpi.compose(
-          base: tables.base, capacity: tables.length, topology: parts.topology,
+          base: tables.base, capacity: tables.length / 2, topology: parts.topology,
           ecam: HostMachine.ecam, pciMemory: HostMachine.pciMemory,
-          pciWindow: parts.pciWindow, power: parts.power, tpm: TvmmTpmWindow.aperture, events: true)
+          pciWindow: parts.pciWindow, power: parts.power, tpm: TvmmTpmWindow.aperture,
+          tpmEventLog: GuestAperture(
+            base: TvmmTarwinX64Boot.eventLog.base, length: UInt64(logBytes)),
+          events: true)
       else { return .failure(.layout) }
       guard
         let boot = TvmmTarwinX64Boot.compose(
@@ -117,7 +123,7 @@ public enum TarwinGuest {
         return .success(
           HostMachineEntry(
             entry: installed.kernelEntry, state: installed.entryState, system: installed.system,
-            measurements: TvmmTarwinBootMeasurements.of(bootSet: configuration.bootSet)))
+            measurements: boot.measurements))
       }
     }
   }

@@ -102,32 +102,61 @@ public enum LinuxGuest {
     machine.control = configuration.control
     machine.restore = configuration.restore
     return HostMachine.run(machine, gate: gate) { parts in
-      // Firmware description and the boot image.
+      // Firmware description and the boot image. What a boot loader measures
+      // of a Linux boot, on the PCRs section 6.4 gives what is loaded and
+      // how it is configured: the kernel image, then the initial RAM disk
+      // when there is one, into PCR 8; the command line into PCR 9.
+      var planned: [(measurement: TvmmBootMeasurement, label: [UInt8])] = [
+        (
+          TvmmBootMeasurement(pcr: 8, measuring: configuration.kernel),
+          Array("Linux kernel".utf8)
+        )
+      ]
+      if !configuration.initrd.isEmpty {
+        planned.append(
+          (
+            TvmmBootMeasurement(pcr: 8, measuring: configuration.initrd),
+            Array("Linux initrd".utf8)
+          ))
+      }
+      planned.append(
+        (
+          TvmmBootMeasurement(pcr: 9, measuring: Array(configuration.commandLine.utf8)),
+          Array("Linux command line".utf8)
+        ))
+      let measurements = planned.map(\.measurement)
+
+      // The events with which those PCR extensions are described in the
+      // machine's TCG log. Their labels name the object, never its bytes.
+      var entries: [TvmmTcgMeasurement] = []
+      for plan in planned {
+        guard let entry = TvmmTcgMeasurement(
+          pcr: plan.measurement.pcr, digest: plan.measurement.digest, event: plan.label)
+        else { return .failure(.layout) }
+        entries.append(entry)
+      }
+      guard let logBytes = TvmmTcgEventLog.compose(entries),
+        UInt64(logBytes.count) <= TvmmLinuxBoot.eventLog.length
+      else { return .failure(.layout) }
+      let eventLog = GuestAperture(
+        base: TvmmLinuxBoot.eventLog.base, length: UInt64(logBytes.count))
+
       let ecam = HostMachine.ecam
       guard
         let acpi = TvmmX64Acpi.compose(
-          base: TvmmLinuxBoot.firmwareTables.base, capacity: TvmmLinuxBoot.firmwareTables.length,
+          base: TvmmLinuxBoot.firmwareTables.base, capacity: TvmmLinuxBoot.firmwareTables.length / 2,
           topology: parts.topology, ecam: ecam, pciMemory: HostMachine.pciMemory,
-          pciWindow: parts.pciWindow, power: parts.power, tpm: TvmmTpmWindow.aperture, events: true),
+          pciWindow: parts.pciWindow, power: parts.power, tpm: TvmmTpmWindow.aperture,
+          tpmEventLog: eventLog, events: true),
         let boot = TvmmLinuxBoot.compose(
           image: image, initrd: configuration.initrd,
           commandLine: Array(configuration.commandLine.utf8), ram: parts.ram.aperture,
           acpi: acpi.bytes,
-          reserved: [ecam])
+          reserved: [ecam], eventLogBytes: logBytes)
       else { return .failure(.layout) }
       for write in boot.writes {
         guard parts.ram.write(write.address, write.bytes[...]) else { return .failure(.layout) }
       }
-      // What a boot loader measures of a Linux boot, on the PCRs section
-      // 6.4 gives what is loaded and how it is configured: the kernel
-      // image, then the initial RAM disk when there is one, into PCR 8;
-      // the command line into PCR 9.
-      var measurements = [TvmmBootMeasurement(pcr: 8, measuring: configuration.kernel)]
-      if !configuration.initrd.isEmpty {
-        measurements.append(TvmmBootMeasurement(pcr: 8, measuring: configuration.initrd))
-      }
-      measurements.append(
-        TvmmBootMeasurement(pcr: 9, measuring: Array(configuration.commandLine.utf8)))
       // The Linux 64-bit entry takes the boot parameters in RSI.
       return .success(
         HostMachineEntry(
