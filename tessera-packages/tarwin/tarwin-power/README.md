@@ -255,8 +255,12 @@ under hardware virtualization. QEMU has no processor-control port that stops
 its CPU, so the probe shows everything around such a read and not the stop
 itself. The other ports have not been run on a machine through this
 package (the MWAIT entry under `X64IdlePort` has its own probe in
-`tarwin-arch-x64`), and the conformance guest still enters idle through its
-own helpers.
+`tarwin-arch-x64`). The conformance guest's `power.10000-cycles` enters
+the suspend idle state through the kernel's own entry path
+(`CPUIdleStateSet.enterIdle` over a machine `IdleEntryPort`, with the
+states the port cannot enter withdrawn before the first cycle, PW-126), so
+the on-target run exercises withdrawal, residency accounting and the
+architectural fallback exactly as the kernel runs them.
 
 ### Cluster frequency hardware (§26.4 rule 1, §12.7 rule 1)
 
