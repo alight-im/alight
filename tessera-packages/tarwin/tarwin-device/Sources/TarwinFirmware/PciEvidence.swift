@@ -76,6 +76,10 @@ public struct PciFunctionEvidence: Equatable {
   public let interruptPin: UInt8
   /// `DevicePowerState` bits the function itself supports.
   public let powerStates: UInt8
+  /// The validated PCI Power Management capability evidence, including its
+  /// offset and PME states. Nil means the capability list or version was
+  /// malformed; `powerStates` then fails closed to D0 rather than guessing.
+  public let powerFacts: PciPowerFacts?
   /// The function can signal PME from some state.
   public let wakeCapable: Bool
   /// The ACS capability register, nil when the function has none.
@@ -92,7 +96,8 @@ public struct PciFunctionEvidence: Equatable {
     function: PciFunction, segment: UInt16, subsystem: UInt32 = 0, isBridge: Bool = false,
     secondaryBus: UInt8? = nil, portType: PciPortType, bars: [PciMemoryBar] = [],
     interruptPin: UInt8 = 0, powerStates: UInt8 = DevicePowerState.d0.bit,
-    wakeCapable: Bool = false, acsCapability: UInt16? = nil, acsControl: UInt16 = 0,
+    powerFacts: PciPowerFacts? = nil, wakeCapable: Bool = false, acsCapability: UInt16? = nil,
+    acsControl: UInt16 = 0,
     securityCapabilities: PciConfigSecurityCapabilityList? = PciConfigSecurityCapabilityList()
   ) {
     self.function = function
@@ -104,6 +109,7 @@ public struct PciFunctionEvidence: Equatable {
     self.bars = bars
     self.interruptPin = interruptPin
     self.powerStates = powerStates
+    self.powerFacts = powerFacts
     self.wakeCapable = wakeCapable
     self.acsCapability = acsCapability
     self.acsControl = acsControl
@@ -198,8 +204,16 @@ public func probePciFunction<A: PciEnumerationAccess>(
     write(&access, 0x04, command)
   }
 
-  var powerStates = DevicePowerState.d0.bit
-  var wake = false
+  // Power evidence is validated by the kernel module's one parser. This
+  // scan still reads the same bounded capability chain for the PCI Express
+  // port type, but never interprets power bytes itself: a malformed chain or
+  // unknown PM version leaves `powerFacts` nil and the exposed states at D0.
+  let powerFacts = PciPowerFacts.discover { offset in
+    let word = read(&access, offset)
+    return word == 0xffff_ffff ? nil : word
+  }
+  let powerStates = powerFacts?.busSupported ?? DevicePowerState.d0.bit
+  let wake = powerFacts.map { $0.pmeSupport != 0 } ?? false
   var portType = PciPortType.conventional
   if status & 0x10 != 0, status != 0xffff {
     var pointer = read(&access, 0x34) & 0xfc
@@ -207,14 +221,7 @@ public func probePciFunction<A: PciEnumerationAccess>(
     while pointer >= 0x40, steps < 48 {
       let word = read(&access, pointer)
       if word == 0xffff_ffff { break }
-      let id = word & 0xff
-      if id == 0x01 {
-        let capabilities = word >> 16
-        powerStates |= DevicePowerState.d3hot.bit
-        if capabilities & (1 << 9) != 0 { powerStates |= DevicePowerState.d1.bit }
-        if capabilities & (1 << 10) != 0 { powerStates |= DevicePowerState.d2.bit }
-        wake = capabilities >> 11 != 0
-      } else if id == 0x10 {
+      if word & 0xff == 0x10 {
         switch (word >> 20) & 0xf {
         case 0: portType = .endpoint
         case 1: portType = .legacyEndpoint
@@ -266,8 +273,8 @@ public func probePciFunction<A: PciEnumerationAccess>(
   return PciFunctionEvidence(
     function: function, segment: segment, subsystem: subsystem, isBridge: header == 1,
     secondaryBus: secondary, portType: portType, bars: bars, interruptPin: pin,
-    powerStates: powerStates, wakeCapable: wake, acsCapability: acsCapability,
-    acsControl: acsControl, securityCapabilities: security)
+    powerStates: powerStates, powerFacts: powerFacts, wakeCapable: wake,
+    acsCapability: acsCapability, acsControl: acsControl, securityCapabilities: security)
 }
 
 /// The IOMMU groups of one host bridge's functions (section 19.2: a slot is
