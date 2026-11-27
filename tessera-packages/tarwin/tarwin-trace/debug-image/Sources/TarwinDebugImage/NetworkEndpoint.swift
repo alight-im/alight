@@ -174,6 +174,14 @@ public struct DebugNetworkEndpoint: ~Copyable {
     disconnect: () -> Void,
     emitFrame: (UInt64, (UInt64) -> UInt8) -> Void
   ) {
+    // Output can also be produced between receives (notably by an
+    // asynchronous stop reply). The same no-truncation rule applies there.
+    if stream.overflowed {
+      if connected { reportDisconnect(disconnect) }
+      stream.removeAll()
+      sendReset(emitFrame: emitFrame)
+      return
+    }
     if hasInFlight, now &- inFlightAt >= configuration.retransmitNanoseconds {
       guard inFlightRetries < Self.maximumRetries else {
         if connected { reportDisconnect(disconnect) }
@@ -198,8 +206,14 @@ public struct DebugNetworkEndpoint: ~Copyable {
   ) {
     switch phase {
     case .established, .closeWait:
-      finPending = true
-      drainOutput(now: now, stream: &stream, emitFrame: emitFrame)
+      // Detach does not make an overlarge partially written reply valid.
+      if stream.overflowed {
+        stream.removeAll()
+        sendReset(emitFrame: emitFrame)
+      } else {
+        finPending = true
+        drainOutput(now: now, stream: &stream, emitFrame: emitFrame)
+      }
     case .synReceived:
       resetState()
     case .listen, .lastAck:
