@@ -20,7 +20,7 @@ func testNeighbors(
   let rxHeader = base + 0x20000
   let txHeader = base + 0x40000
   let receiveSegmentation = NetReceiveSegmentationCapabilities(features: nic.features)
-  let rxMaximum: UInt32 = receiveSegmentation.tcp4 || receiveSegmentation.tcp6 ? 65_550 : 1_514
+  let rxMaximum: UInt32 = receiveSegmentation.receivesLargeFrames ? 65_550 : 1_514
   let inbound = NetPacket(header: rxHeader, frame: rxHeader + 4096, bytes: rxMaximum)
   var rx = SplitQueue()
   var tx = SplitQueue()
@@ -48,7 +48,10 @@ func testNeighbors(
         true, inbound.bytes, used.written, receiveHeader.flags, receiveHeader.gsoType,
         checksumOffload: nic.features & virtioNetGuestChecksumFeature != 0,
         receiveSegmentation: receiveSegmentation, segmentBytes: receiveHeader.segmentBytes,
-        bufferCount: receiveHeader.bufferCount)
+        bufferCount: receiveHeader.bufferCount,
+        receiveFrameByteAt: { offset in
+          UInt8(q.read("b", inbound.frame + UInt64(offset)))
+        })
     else { throw Failure("Bad NIC receive") }
     let bytes = (0..<Int(n)).map { UInt8(q.read("b", inbound.frame + UInt64($0))) }
     try q.require(q.read("b", inbound.frame + UInt64(n)) == 0xcd, "Overwritten receive sentinel")

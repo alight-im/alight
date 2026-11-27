@@ -8,7 +8,8 @@ public struct PendingNetFrame {
 
   public func complete(
     cookie: UInt64, written: UInt32, flags: UInt8, gso: UInt8,
-    segmentBytes: UInt16 = 0, bufferCount: UInt16 = 1
+    segmentBytes: UInt16 = 0, bufferCount: UInt16 = 1,
+    receiveFrameByteAt: ((Int) -> UInt8?)? = nil
   ) -> NetFrameDone? {
     guard cookie == request.id else { return nil }
     let count: UInt32
@@ -17,7 +18,8 @@ public struct PendingNetFrame {
     switch frameResult(
       request.direction == .receive, request.bytes, written, flags, gso,
       checksumOffload: receiveChecksum, receiveSegmentation: receiveSegmentation,
-      segmentBytes: segmentBytes, bufferCount: bufferCount)
+      segmentBytes: segmentBytes, bufferCount: bufferCount,
+      receiveFrameByteAt: receiveFrameByteAt)
     {
     case .sent: count = request.bytes
     case .received(let n, let reported, let segment):
@@ -35,11 +37,13 @@ public struct PendingNetFrame {
   /// header exists in this negotiation: hash-report extension bytes are not
   /// present because HASH_REPORT is not negotiated.
   public func complete(
-    cookie: UInt64, written: UInt32, receiveHeader header: NetReceiveHeader
+    cookie: UInt64, written: UInt32, receiveHeader header: NetReceiveHeader,
+    receiveFrameByteAt: ((Int) -> UInt8?)? = nil
   ) -> NetFrameDone? {
     complete(
       cookie: cookie, written: written, flags: header.flags, gso: header.gsoType,
-      segmentBytes: header.segmentBytes, bufferCount: header.bufferCount)
+      segmentBytes: header.segmentBytes, bufferCount: header.bufferCount,
+      receiveFrameByteAt: receiveFrameByteAt)
   }
 }
 private func netAreasOverlap(_ a: UInt64, _ aBytes: UInt64, _ b: UInt64, _ bBytes: UInt64)
