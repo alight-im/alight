@@ -5,6 +5,8 @@
   import TarwinBoot
   import TarwinImage
   import TarwinPanic
+  import TarwinKernelFirmware
+  import KCore
 
   /// Four-level entries from the architecture package's encoders.
   struct ArchTables: KernelTableEncoding {
@@ -285,7 +287,11 @@
   /// snapshot order: CPUID leaves 0, 80000000h, 1, 7, 80000001h, 80000007h,
   /// Dh and 8000000Ah. The virtualization capability words stay zero:
   /// nothing here launches a guest.
-  private func targetFeatures() -> X64TargetFeatures? {
+  /// The fixed eight-leaf CPUID snapshot of the calling processor, in the
+  /// order `X64TargetFeatures` decodes. Secondary processors are compared
+  /// against the boot processor's snapshot: a machine whose processors
+  /// differ in a feature the kernel uses is unsupported (IM-039).
+  private func targetFeatureWords() -> InlineArray<36, UInt64>? {
     var words = InlineArray<36, UInt64>(repeating: 0)
     let leaves: InlineArray<8, UInt32> = [
       0, 0x8000_0000, 1, 7, 0x8000_0001, 0x8000_0007, 0xd, 0x8000_000a,
@@ -298,6 +304,11 @@
       else { continue }
       for register in 0..<4 { words[index * 4 + register] = UInt64(row[register]) }
     }
+    return words
+  }
+
+  private func targetFeatures() -> X64TargetFeatures? {
+    guard var words = targetFeatureWords() else { return nil }
     return withUnsafeBytes(of: &words) { bytes in
       X64TargetFeatures(bytes.bindMemory(to: UInt64.self))
     }
@@ -576,5 +587,331 @@
   func archPublishProcessorEvidence(_ index: Int) -> Bool { index >= 0 }
 
   func archPrepareMemoryTagging() -> Bool { true }
+
+  // MARK: The processors stage (Processors.swift, Tarwin §6.7)
+
+  /// The control block this processor's traps use.
+  @_semantics("tarwin.context.any")
+  func archControlBlock() -> UInt64 { x64PerCPUBase() }
+
+  /// The boot processor's own x2APIC identifier: leaf 0xB's or 1F's EDX
+  /// where the processor enumerates the leaf, leaf 1's initial APIC
+  /// identifier otherwise. Nil when neither is available — a machine the
+  /// kernel cannot enumerate processors of degrades to its boot processor
+  /// (IM-039).
+  @_semantics("tarwin.context.any")
+  private func bootProcessorAPICID() -> UInt64? {
+    guard let basic = cpuid(0, 0) else { return nil }
+    if basic[0] >= 0x1f, let leaf = cpuid(0x1f, 0), leaf[1] != 0 { return UInt64(leaf[3]) }
+    if basic[0] >= 0xb, let leaf = cpuid(0xb, 0), leaf[1] != 0 { return UInt64(leaf[3]) }
+    guard basic[0] >= 1, let leaf = cpuid(1, 0) else { return nil }
+    return UInt64((leaf[1] >> 24) & 0xff)
+  }
+
+  /// Physical memory read through the direct map, indexed by physical
+  /// address. ACPI tables are read this way exactly as the device tree is
+  /// on the other architectures (IM-050).
+  private struct PhysicalBytes: ByteSource {
+    let base: UInt64
+    let count: UInt64
+    @_semantics("tarwin.context.any")
+    func byteCount() -> UInt64 { count }
+    @_semantics("tarwin.context.any")
+    func byteAt(_ offset: UInt64) -> UInt8 {
+      // Invariant: the caller reads only through the direct map, which the
+      // memory stage sized to cover every extent of the firmware memory
+      // map, so an offset within `count` is backed by physical memory.
+      guard offset < count, let byte = UnsafePointer<UInt8>(bitPattern: UInt(base &+ offset))
+      else { return 0 }
+      return byte.pointee
+    }
+  }
+
+  /// The processors the MADT describes, the boot processor first. The
+  /// table keeps the boot processor alone when firmware names none this
+  /// kernel can start: more than the composition holds, a list that omits
+  /// the boot processor, or no low memory for the start mechanism (the
+  /// memory stage's reservation frames, IM-051).
+  func archEnumerateProcessors(
+    info: BootInfo, layout: KernelStartupLayout, into table: inout KernelProcessorTable
+  ) {
+    guard let boot = bootProcessorAPICID() else { return }
+    table.count = 1
+    table.hardwareIDs[0] = boot
+    guard info.rsdp != 0,
+      let direct = layout.directMapAddress(physical: 0),
+      table.x64TrampolinePhysical != 0, table.x64SecondaryRootPhysical != 0
+    else {
+      table.count = 1
+      return
+    }
+    let memory = PhysicalBytes(base: direct, count: layout.directMapBytes)
+    guard let madt = acpiMADT(rsdp: info.rsdp, in: memory),
+      let madtVirtual = layout.directMapAddress(physical: madt.physical),
+      madt.length <= layout.directMapBytes - madt.physical
+    else { return }
+    let window = PhysicalBytes(base: madtVirtual, count: madt.length)
+    var scratch = InlineArray<64, FirmwareProcessor>(repeating: .empty)
+    withUnsafeMutableBytes(of: &scratch) { bytes in
+      let storage = bytes.bindMemory(to: FirmwareProcessor.self)
+      guard let found = madtProcessors(window, family: .x64, into: storage), found > 1,
+        found <= composedProcessorLimit
+      else { return }
+      var holdsBoot = false
+      for index in 0..<found where storage[index].hardwareID == boot { holdsBoot = true }
+      guard holdsBoot else { return }
+      var next = 1
+      for index in 0..<found where storage[index].hardwareID != boot {
+        table.hardwareIDs[next] = storage[index].hardwareID
+        next += 1
+      }
+      table.count = found
+      guard let bootWords = targetFeatureWords() else {
+        table.count = 1
+        return
+      }
+      for word in 0..<36 { table.x64BootFeatures[word] = bootWords[word] }
+    }
+  }
+
+  /// The secondary root: one frame below 4 GiB holding a copy of the
+  /// kernel root's upper half and an identity mapping of the trampoline
+  /// page in its lower half. A started processor runs the trampoline's
+  /// transition under it and switches to the kernel's real root with its
+  /// first upper-half instruction, so the copy is rebuilt before every
+  /// start and never outlives the boot it serves (IM-052).
+  /// Returns false when the frames or tables cannot be established.
+  private func buildSecondaryRoot(
+    _ record: UnsafeMutablePointer<BootRecord>, memory: UnsafeMutablePointer<KernelMemory>,
+    layout: KernelStartupLayout
+  ) -> Bool {
+    let page = layout.architecture.pageBytes
+    let rootFrame = memory.pointee.processors.x64SecondaryRootPhysical
+    let trampoline = memory.pointee.processors.x64TrampolinePhysical
+    guard rootFrame != 0, trampoline != 0, rootFrame & (page - 1) == 0,
+      rootFrame < UInt64(1) << 32, trampoline < UInt64(1) << 20, trampoline & (page - 1) == 0,
+      let rootVirtual = layout.directMapAddress(physical: rootFrame),
+      let rootWords = UnsafeMutablePointer<UInt64>(bitPattern: UInt(rootVirtual)),
+      let realVirtual = layout.directMapAddress(physical: record.pointee.root),
+      let realWords = UnsafePointer<UInt64>(bitPattern: UInt(realVirtual))
+    else { return false }
+    rootWords.initialize(repeating: 0, count: 512)
+    // The kernel half is the boot root's own upper entries: the direct
+    // map, the startup ranges and the image are exactly as the boot
+    // processor translates them.
+    for index in 256..<512 { rootWords[index] = realWords[index] }
+    // The lower half holds only the trampoline's identity mapping. The
+    // chain is PML4 slot, PDPT slot, PD slot, PT leaf, each intermediate
+    // frame one zeroed page of the ordinary allocator; the leaf is
+    // present, writable and executable, as the real-mode transition
+    // demands (IM-052).
+    let tables = ArchTables()
+    let shifts: InlineArray<4, UInt64> = [39, 30, 21, 12]
+    var tablePhysical = rootFrame
+    var level = 0
+    while level < 3 {
+      guard let tableVirtual = layout.directMapAddress(physical: tablePhysical),
+        let tableWords = UnsafeMutablePointer<UInt64>(bitPattern: UInt(tableVirtual))
+      else { return false }
+      let slot = Int((trampoline >> shifts[level]) & 0x1ff)
+      guard tableWords[slot] & 1 == 0,
+        let frame = allocateTableFrame(memory)
+      else { return false }
+      // Zero the frame before it is linked: no stale translation ever
+      // names memory it does not own.
+      guard let frameVirtual = layout.directMapAddress(physical: frame),
+        let frameWords = UnsafeMutablePointer<UInt64>(bitPattern: UInt(frameVirtual))
+      else { return false }
+      frameWords.initialize(repeating: 0, count: 512)
+      tableWords[slot] = tables.table(frame)
+      tablePhysical = frame
+      level += 1
+    }
+    guard let ptVirtual = layout.directMapAddress(physical: tablePhysical),
+      let ptWords = UnsafeMutablePointer<UInt64>(bitPattern: UInt(ptVirtual))
+    else { return false }
+    let slot = Int((trampoline >> shifts[3]) & 0x1ff)
+    guard ptWords[slot] & 1 == 0 else { return false }
+    ptWords[slot] = trampoline | 1 | (1 << 1)
+    return true
+  }
+
+  /// One zeroed frame for the transition tables, through the ordinary
+  /// buddy. Called with interrupts masked, as every use of the memory
+  /// authorities is.
+  private func allocateTableFrame(_ memory: UnsafeMutablePointer<KernelMemory>) -> UInt64? {
+    let frame = memory.pointee.frames.allocate(cpu: 0, order: 0)
+    guard frame.ok else { return nil }
+    return frame.address
+  }
+
+  /// The kernel's own CR0, CR4 and EFER as the boot processor runs them:
+  /// what the trampoline programs before paging, so the started processor
+  /// never executes a byte in a regime the kernel did not choose (IM-052).
+  private func processorStartControls() -> (cr0: UInt64, cr4: UInt64, efer: UInt64)? {
+    let cr0 = x64ReadControl0()
+    let cr4 = x64ReadControl4()
+    // The long-mode-enable bit is set; the active bit is hardware's alone:
+    // the trampoline writes EFER before it enables paging, and LMA may not
+    // be written.
+    let efer = x64MSR(X64MSRNumber.efer) & ~X64EFER.lma
+    guard cr0 & X64CR0.tarwinRequired == X64CR0.tarwinRequired,
+      cr0 & X64CR0.tarwinForbidden == 0,
+      cr4 & X64CR4.osfxsr != 0, efer & X64EFER.lme != 0, efer & X64EFER.lma == 0
+    else { return nil }
+    return (cr0, cr4, efer)
+  }
+
+  /// Nothing is mapped at its physical address for an x64 start beyond
+  /// what the trampoline's own copy and the secondary root carry: the
+  /// whole transition runs inside the copied page, so there is no window
+  /// to open or close (IM-052). The reservation frames are checked here
+  /// instead: a machine without them degrades in enumeration, so reaching
+  /// this point without them is a boot refusal.
+  func archBeginProcessorStart(
+    _ record: UnsafeMutablePointer<BootRecord>, layout: KernelStartupLayout
+  ) -> Bool {
+    guard let memory = UnsafeMutablePointer<KernelMemory>(bitPattern: UInt(record.pointee.memory)),
+      memory.pointee.processors.x64TrampolinePhysical != 0,
+      memory.pointee.processors.x64SecondaryRootPhysical != 0,
+      x64APTrampolineTemplate().bytes == 4096
+    else { return false }
+    return true
+  }
+
+  func archEndProcessorStart(
+    _ record: UnsafeMutablePointer<BootRecord>, layout: KernelStartupLayout
+  ) -> Bool {
+    // The trampoline page and the secondary root stay allocated out of
+    // every allocator for the boot's lifetime; nothing was mapped at a
+    // physical address, so nothing is removed.
+    true
+  }
+
+  /// Nanoseconds the INIT-SIPI-SIPI protocol waits: 10 ms after INIT and
+  /// 200 microseconds after each SIPI, the MP-specification handshake.
+  private func busyWait(nanoseconds ns: UInt64) {
+    let started = schedulerMonotonicNow()
+    while schedulerMonotonicNow() &- started < ns { relaxProcessor() }
+  }
+
+  /// Copy the trampoline template into the processor's start page, publish
+  /// the boot fields and send INIT-SIPI-SIPI. True means the commands
+  /// were sent, not that the processor is online; the caller's wait for
+  /// the online report is the protocol's proof (IM-052).
+  func archStartProcessor(
+    _ record: UnsafeMutablePointer<BootRecord>, layout: KernelStartupLayout,
+    _ placement: ProcessorPlacement
+  ) -> Bool {
+    guard let memory = UnsafeMutablePointer<KernelMemory>(bitPattern: UInt(record.pointee.memory)),
+      let controls = processorStartControls()
+    else { return false }
+    let page = layout.architecture.pageBytes
+    let trampolinePhysical = memory.pointee.processors.x64TrampolinePhysical
+    guard trampolinePhysical != 0,
+      let trampolineVirtual = layout.directMapAddress(physical: trampolinePhysical),
+      let target = UnsafeMutableRawPointer(bitPattern: UInt(trampolineVirtual)),
+      let template = UnsafeRawPointer(bitPattern: UInt(x64APTrampolineTemplate().imageVirtualAddress))
+    else { return false }
+    let token = archMaskInterrupts()
+    // The secondary root is rebuilt for every start: it copies the
+    // kernel half as it stands now.
+    guard buildSecondaryRoot(record, memory: memory, layout: layout) else {
+      archRestoreInterrupts(token)
+      return false
+    }
+    target.copyMemory(from: template, byteCount: Int(page))
+    let shadowToken = placement.threadStackTop + page - 16
+    let published = X64APTrampoline.encode(
+      into: UnsafeMutableRawBufferPointer(start: target, count: X64APTrampoline.bytes),
+      cr0: controls.cr0, cr3: memory.pointee.processors.x64SecondaryRootPhysical,
+      cr4: controls.cr4, efer: controls.efer,
+      supervisorCET: X64SupervisorCET.tarwinKernel, shadowToken: shadowToken,
+      stackTop: placement.threadStackTop, perCPUBase: placement.controlBlock,
+      entry: secondaryEntryAddress(kernelSecondaryStart), cpuID: placement.hardwareID, la57: false,
+      secondaryEntry: x64SecondaryHighHalfEntry())
+    guard published,
+      let startup = X64StartupIPIs(
+        trampolinePhysical: trampolinePhysical, destination: UInt32(truncatingIfNeeded: placement.hardwareID))
+    else {
+      archRestoreInterrupts(token)
+      return false
+    }
+    // The publication is a release: the target reads the page only after
+    // the SIPI reaches it.
+    memory.pointee.processors.x64ThreadStackTops[placement.index] = placement.threadStackTop
+    memory.pointee.processors.x64ExceptionStackTops[placement.index] = placement.exceptionStackTop
+    memory.pointee.processors.x64ShadowTokens[placement.index] = shadowToken
+    // The mask was the memory authorities': the page tables and the buddy
+    // are published, and the handshake itself waits ten milliseconds,
+    // which no processor holds its interrupts masked for.
+    archRestoreInterrupts(token)
+    x64SendInterruptCommand(startup.initAssertCommand)
+    busyWait(nanoseconds: 10_000_000)
+    x64SendInterruptCommand(startup.startupCommand)
+    busyWait(nanoseconds: 200_000)
+    x64SendInterruptCommand(startup.startupCommand)
+    busyWait(nanoseconds: 200_000)
+    return true
+  }
+
+  private typealias SecondaryEntry = @convention(c) (UInt64) -> Void
+  private func secondaryEntryAddress(_ entry: SecondaryEntry) -> UInt64 {
+    UInt64(UInt(bitPattern: unsafeBitCast(entry, to: UnsafeRawPointer.self)))
+  }
+
+  /// A started processor's first composition code, entered from the
+  /// architecture's high-half entry with its published x2APIC identifier
+  /// in `cpu`, on its idle stack, interrupts masked and its control block
+  /// in the GS base. It switches to the kernel's own root before anything
+  /// else: the secondary root it arrived on is a transition artifact
+  /// (IM-052).
+  @_cdecl("tarwin_kernel_secondary_start")
+  public func kernelSecondaryStart(_ cpu: UInt64) {
+    guard let record = bootRecord() else { archHalt() }
+    x64WriteControl3(record.pointee.root)
+    guard let memory = UnsafeMutablePointer<KernelMemory>(bitPattern: UInt(record.pointee.memory)),
+      let layout = record.pointee.layout
+    else { archHalt() }
+    var index = 0
+    var probe = 1
+    while probe < memory.pointee.processors.count {
+      if memory.pointee.processors.hardwareIDs[probe] == cpu { index = probe }
+      probe += 1
+    }
+    guard index != 0,
+      archControlBlock() == layout.base(.perCPU) + UInt64(index) * perCPUSlotBytes,
+      memory.pointee.processors.x64ThreadStackTops[index] != 0,
+      let ownWords = targetFeatureWords()
+    else { archHalt() }
+    // A secondary that differs from the boot processor in a feature the
+    // kernel uses never comes online: the boot processor's wait for it
+    // refuses the boot, as the spec's unsupported-processor rule demands
+    // (IM-039).
+    var featureMatch = true
+    for word in 0..<36 where memory.pointee.processors.x64BootFeatures[word] != ownWords[word] {
+      featureMatch = false
+    }
+    guard featureMatch,
+      enableProcessorFeatures(),
+      archInstallTraps(
+        block: archControlBlock(),
+        exceptionStackTop: memory.pointee.processors.x64ExceptionStackTops[index],
+        threadStackTop: memory.pointee.processors.x64ThreadStackTops[index],
+        shadowStack: 0, shadowStackTop: 0),
+      archStartTimer(info: record.pointee.info, layout: layout),
+      reportProcessorOnline(index)
+    else { archHalt() }
+    // This code becomes the idle thread of the processor's own run
+    // queue; a queue that cannot start leaves the processor stopped and
+    // the boot processor's wait for its first thread refuses the boot.
+    runProcessorScheduler()
+    archHalt()
+  }
+
+  /// Ask every other processor to stop (the panic path, Panic.swift): the
+  /// broadcast NMI, which a processor takes however it masked interrupts.
+  @_semantics("tarwin.context.any")
+  func archRequestStop() { _ = x64BroadcastStop() }
 
 #endif

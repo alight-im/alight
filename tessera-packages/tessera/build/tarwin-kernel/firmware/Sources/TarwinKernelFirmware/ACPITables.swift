@@ -16,6 +16,7 @@ public struct ACPITable: Equatable, Sendable {
   /// Whether the table's own checksum holds. A root directory whose
   /// checksum fails has no children; a child's checksum failure makes the
   /// child absent.
+  @_semantics("tarwin.context.any")
   public init(physical: UInt64, length: UInt64) {
     self.physical = physical
     self.length = length

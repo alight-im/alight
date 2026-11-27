@@ -187,6 +187,7 @@ tarwin-power/Sources/TarwinPower
 trfs/Sources/TarwinFsWire
 trfs/Sources/TRFS
 tarwin-image/Sources/TarwinImage
+../tessera/build/tarwin-kernel/firmware/Sources/TarwinKernelFirmware
 ../tessera/build/tarwin-kernel/Sources/TarwinKernel
 "
 
