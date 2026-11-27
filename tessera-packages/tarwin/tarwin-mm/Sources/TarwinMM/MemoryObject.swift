@@ -64,12 +64,14 @@ public struct MemoryPageSlot {
 /// Object records, per-object page entries and page bytes are separate, so a
 /// dangling payload pointer never carries object metadata or a reference count.
 /// The object capacity is fixed when the space is constructed; resize changes
-/// only the visible length inside that capacity.
+/// only the visible length inside that capacity. The contiguous-reserve bitmap
+/// is fixed at boot and borrowed read-only for the space's lifetime.
 public struct MemoryObjectSpace: ~Copyable {
   private let objects: UnsafeMutableBufferPointer<MemoryObjectRecord>
   private let entries: UnsafeMutableBufferPointer<MemoryObjectPage>
   private let pages: UnsafeMutableBufferPointer<MemoryPageSlot>
   private let bytes: UnsafeMutableRawBufferPointer
+  private let contiguousReserve: UnsafeBufferPointer<UInt64>?
   public let pageCapacity: Int
   public let pageSize: Int
 
@@ -78,7 +80,8 @@ public struct MemoryObjectSpace: ~Copyable {
     entries: UnsafeMutableBufferPointer<MemoryObjectPage>,
     pages: UnsafeMutableBufferPointer<MemoryPageSlot>,
     bytes: UnsafeMutableRawBufferPointer,
-    pageCapacity: Int, pageSize: Int
+    pageCapacity: Int, pageSize: Int,
+    contiguousReserve: UnsafeBufferPointer<UInt64>? = nil
   ) {
     guard objects.count > 0, pageCapacity > 0, pageCapacity <= 4096,
       entries.count == objects.count * pageCapacity,
@@ -86,6 +89,15 @@ public struct MemoryObjectSpace: ~Copyable {
       bytes.count == pages.count * pageSize,
       UInt(bitPattern: bytes.baseAddress) % UInt(pageSize) == 0
     else { return nil }
+    if let contiguousReserve {
+      let words = (pages.count + 63) / 64
+      guard contiguousReserve.count == words else { return nil }
+      let used = pages.count % 64
+      if used != 0 {
+        let valid = (UInt64(1) << UInt64(used)) - 1
+        guard contiguousReserve[words - 1] & ~valid == 0 else { return nil }
+      }
+    }
     for i in objects.indices { objects[i] = MemoryObjectRecord() }
     for i in entries.indices { entries[i] = MemoryObjectPage() }
     for i in pages.indices { pages[i] = MemoryPageSlot() }
@@ -94,6 +106,7 @@ public struct MemoryObjectSpace: ~Copyable {
     self.entries = entries
     self.pages = pages
     self.bytes = bytes
+    self.contiguousReserve = contiguousReserve
     self.pageCapacity = pageCapacity
     self.pageSize = pageSize
   }
@@ -118,8 +131,14 @@ public struct MemoryObjectSpace: ~Copyable {
     pagePointer(page).initializeMemory(as: UInt8.self, repeating: 0, count: pageSize)
   }
 
+  private func pageReserved(_ page: Int) -> Bool {
+    guard let contiguousReserve else { return false }
+    return contiguousReserve[page / 64] & (UInt64(1) << UInt64(page % 64)) != 0
+  }
+
   private func allocatePage() -> Int? {
-    guard let page = pages.indices.first(where: { pages[$0].references == 0 }) else { return nil }
+    guard let page = pages.indices.first(where: { pages[$0].references == 0 && !pageReserved($0) })
+    else { return nil }
     pages[page].references = 1
     pages[page].pins = 0
     pages[page].dirty = false
@@ -132,7 +151,7 @@ public struct MemoryObjectSpace: ~Copyable {
     var start = 0
     while start <= pages.count - count {
       var end = start
-      while end < start + count && pages[end].references == 0 { end += 1 }
+      while end < start + count && pages[end].references == 0 && pageReserved(end) { end += 1 }
       if end == start + count {
         for page in start..<start + count {
           pages[page].references = 1
