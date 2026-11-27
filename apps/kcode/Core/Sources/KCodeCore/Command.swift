@@ -10,6 +10,9 @@ public struct Command: Sendable, Equatable {
   public var directory: URL?
   /// Variables added to (or replacing ones in) the inherited environment.
   public var environment: [String: String]
+  /// Variables removed from the inherited environment before `environment`
+  /// is applied.
+  public var environmentRemovals: Set<String>
   /// Whether the program shares the caller's terminal instead of having its
   /// output captured line by line.
   public var inheritsTerminal: Bool
@@ -20,12 +23,14 @@ public struct Command: Sendable, Equatable {
     arguments: [String] = [],
     directory: URL? = nil,
     environment: [String: String] = [:],
+    environmentRemovals: Set<String> = [],
     inheritsTerminal: Bool = false
   ) {
     self.executable = executable
     self.arguments = arguments
     self.directory = directory
     self.environment = environment
+    self.environmentRemovals = environmentRemovals
     self.inheritsTerminal = inheritsTerminal
   }
 

@@ -373,6 +373,33 @@ public struct SwiftPMDriver: Sendable {
     }
   }
 
+  /// Adds the compiler proxy to a SwiftPM command when the build plans both
+  /// destination and host compilations. Native-engine destination builds need
+  /// the proxy for their target-triple rewrite even without KiOS modules;
+  /// other build systems need it only when the command carries a target KiOS
+  /// module set host tools must not see.
+  func commandWithCompilerProxy(
+    _ command: Command,
+    for request: BuildRequest,
+    kiosModules: KiosModuleSet
+  ) throws -> Command {
+    guard let targetTriple = request.destination?.targetTriple else { return command }
+    let carriesTargetModules = request.kiosAliasing && !kiosModules.directories.isEmpty
+    guard request.buildSystem == .native || carriesTargetModules else { return command }
+
+    let swift = try swiftExecutable(for: request)
+    let realCompiler = try SwiftCompilerProxy.swiftCompiler(forSwift: swift)
+    var command = command
+    command.environment.merge(
+      SwiftCompilerProxy.environment(
+        targetTriple: targetTriple,
+        moduleDirectories: kiosModules.directories,
+        realCompiler: realCompiler,
+        proxyExecutable: SwiftCompilerProxy.proxyExecutablePath()),
+      uniquingKeysWith: { _, new in new })
+    return command
+  }
+
   /// KiOS compile and link support flags shared by build, test and run.
   static func kiosSupportFlags(kiosModules: KiosModuleSet, destination: Destination?) -> [String] {
     var flags = macroPluginFlags(kiosModules.macroPlugins)
@@ -429,7 +456,9 @@ public struct SwiftPMDriver: Sendable {
       arguments += Self.kiosSupportFlags(kiosModules: kiosModules, destination: request.destination)
     }
     arguments += request.extraSwiftFlags
-    return Command(executable: try swiftExecutable(for: request), arguments: arguments)
+    return try commandWithCompilerProxy(
+      Command(executable: try swiftExecutable(for: request), arguments: arguments),
+      for: request, kiosModules: kiosModules)
   }
 
   /// The flags an SDK adds when it is a sysroot: `-sdk` for swiftc and
@@ -492,7 +521,9 @@ public struct SwiftPMDriver: Sendable {
       arguments += Self.kiosSupportFlags(kiosModules: kiosModules, destination: request.destination)
     }
     arguments += request.extraSwiftFlags
-    return Command(executable: try swiftExecutable(for: request), arguments: arguments)
+    return try commandWithCompilerProxy(
+      Command(executable: try swiftExecutable(for: request), arguments: arguments),
+      for: request, kiosModules: kiosModules)
   }
 
   /// The `swift run` command for `request`: a build's flags (minus
@@ -541,9 +572,11 @@ public struct SwiftPMDriver: Sendable {
     }
     // The program gets the terminal: stdin works and output is not
     // captured.
-    return Command(
-      executable: try swiftExecutable(for: request),
-      arguments: arguments, inheritsTerminal: true)
+    return try commandWithCompilerProxy(
+      Command(
+        executable: try swiftExecutable(for: request),
+        arguments: arguments, inheritsTerminal: true),
+      for: request, kiosModules: kiosModules)
   }
 
   /// A `swift package <verb>` command for `request`'s package — the
@@ -641,10 +674,10 @@ public struct SwiftPMDriver: Sendable {
   /// their existing headless behavior rather than failing on Apple-only
   /// windowing sources.
   static func hostBridgeIsAvailable(for destination: Destination?) -> Bool {
+    #if canImport(Darwin)
     if let triple = destination?.targetTriple {
       return triple.contains("-apple-")
     }
-    #if canImport(Darwin)
     return true
     #else
     return false
@@ -665,7 +698,9 @@ public struct SwiftPMDriver: Sendable {
     bridge.destination = request.destination
     bridge.buildSystem = request.buildSystem
     bridge.toolchain = request.toolchain
-    bridge.derivedData = request.derivedData
+    if let derivedData = request.derivedData {
+      bridge.derivedData = derivedData.appending(path: "KiosHostBridge", directoryHint: .isDirectory)
+    }
     bridge.automaticallyResolveDependencies = request.automaticallyResolveDependencies
     bridge.kiosAliasing = false
     return bridge

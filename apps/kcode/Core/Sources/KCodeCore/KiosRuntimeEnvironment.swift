@@ -15,6 +15,7 @@ struct KiosRuntimeEnvironment: Sendable, Equatable {
   /// in `products`. `kiosTree` is nil when no KiOS source tree is visible.
   init(
     kiosTree: URL?, products: URL,
+    destination: Destination? = nil,
     environment: [String: String] = ProcessInfo.processInfo.environment
   ) throws {
     var variables: [String: String] = [:]
@@ -23,7 +24,7 @@ struct KiosRuntimeEnvironment: Sendable, Equatable {
     }
     if environment["KIOS_HOST_BRIDGE"]?.isEmpty != false,
        let kiosTree,
-       let bridge = try Self.hostBridge(in: kiosTree) {
+       let bridge = try Self.hostBridge(in: kiosTree, destination: destination) {
       variables["KIOS_HOST_BRIDGE"] = bridge.path
     }
     self.variables = variables
@@ -35,22 +36,49 @@ struct KiosRuntimeEnvironment: Sendable, Equatable {
   /// `.build/native-xcode/<triple>/debug`. Triple directories are limited
   /// to this process's operating system and, when Swift knows it,
   /// architecture, so a tree containing several hosts' artifacts cannot
-  /// hand the process a library it cannot load.
-  static func hostBridge(in tree: URL) throws -> URL? {
+  /// hand the process a library it cannot load. An explicit destination
+  /// accepts only products laid out for that destination: a flat host
+  /// `.build/debug` library is not loadable in a Mac Catalyst or simulator
+  /// process merely because both use dylibs.
+  static func hostBridge(in tree: URL, destination: Destination? = nil) throws -> URL? {
     let scratch = tree.appending(
       path: "Tools/KiosHostBridge/.build", directoryHint: .isDirectory)
     var candidates: [URL] = []
-    for products in [
-      scratch.appending(path: "debug", directoryHint: .isDirectory),
-      scratch.appending(path: "out/Products/Debug", directoryHint: .isDirectory),
-    ] {
-      candidates.append(libraryCandidate(in: products))
+    let destinationTriple = destination?.targetTriple
+    if destinationTriple == nil || destination?.platform == .macOS {
+      for products in [
+        scratch.appending(path: "debug", directoryHint: .isDirectory),
+        scratch.appending(path: "out/Products/Debug", directoryHint: .isDirectory),
+      ] {
+        candidates.append(libraryCandidate(in: products))
+      }
+    }
+
+    if let destinationTriple {
+      let versionless = versionlessTriple(destinationTriple)
+      let tripleDirectories = destinationTriple == versionless ? [destinationTriple] : [destinationTriple, versionless]
+      for triple in tripleDirectories {
+        candidates.append(
+          libraryCandidate(
+            in: scratch
+              .appending(path: triple, directoryHint: .isDirectory)
+              .appending(path: "debug", directoryHint: .isDirectory)))
+      }
+      if destinationTriple.hasSuffix("-macabi") {
+        candidates.append(
+          libraryCandidate(
+            in: scratch.appending(path: "out/Products/Debug-maccatalyst", directoryHint: .isDirectory)))
+      }
     }
 
     let nativeXcode = scratch.appending(path: "native-xcode", directoryHint: .isDirectory)
     if FileManager.default.fileExists(atPath: nativeXcode.path) {
       for triple in try FileManager.default.contentsOfDirectory(atPath: nativeXcode.path).sorted() {
         guard tripleMatchesHost(triple) else { continue }
+        if let destinationTriple {
+          let versionless = versionlessTriple(destinationTriple)
+          guard triple == destinationTriple || triple == versionless else { continue }
+        }
         candidates.append(
           libraryCandidate(
             in: nativeXcode
@@ -75,6 +103,14 @@ struct KiosRuntimeEnvironment: Sendable, Equatable {
         return left.modified > right.modified
       }
       .first?.url
+  }
+
+  /// The products-directory spelling the harness uses for a versioned
+  /// target triple: OS version numbers are removed, while architecture text
+  /// such as `arm64` is significant and stays intact.
+  static func versionlessTriple(_ triple: String) -> String {
+    triple.replacingOccurrences(
+      of: #"[0-9]+(\.[0-9]+)+"#, with: "", options: .regularExpression)
   }
 
   /// Whether a `native-xcode` products triple belongs to the operating
@@ -104,7 +140,7 @@ struct KiosRuntimeEnvironment: Sendable, Equatable {
   /// library's spelling is part of the platform's binary surface, so this
   /// chooses exactly the library this process can load rather than picking
   /// a newer artifact built for another platform.
-  private static func libraryCandidate(in products: URL) -> URL {
+  static func libraryCandidate(in products: URL) -> URL {
     #if os(Windows)
     return products.appending(path: "KiosHostBridge.dll")
     #elseif canImport(Darwin)
