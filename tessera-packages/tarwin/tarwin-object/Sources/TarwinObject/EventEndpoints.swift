@@ -17,8 +17,8 @@ public struct EventNames {
 /// until the pair is retired and read epochs drain, without a cross-reference
 /// between the two objects that would keep either end alive.
 public struct EventEndpoints: ~Copyable {
-  public static var writableSignals: UInt32 { 0xff00_0008 }
-  public static var initialRights: UInt64 { 0x7cf }
+  public static var writableSignals: UInt32 { TarwinSignal.userMask | TarwinSignal.signaled }
+  public static var initialRights: UInt64 { TarwinRights.defaultCreated }
   private let first: UnsafePointer<ObjectHeader>, second: UnsafePointer<ObjectHeader>?
   private var published = false, firstClosed = false, secondClosed = false
   public var paired: Bool { second != nil }
@@ -89,7 +89,7 @@ public struct EventEndpoints: ~Copyable {
         return .wrongType
       }
       guard published, h == first || h == second else { return .invalidHandle }
-      guard rights & (1 << 6) != 0 else { return .denied }
+      guard rights & TarwinRights.signal != 0 else { return .denied }
       guard (set | clear) & ~Self.writableSignals == 0 else { return .invalidMask }
       guard h == first ? !firstClosed : !secondClosed else { return .invalidHandle }
       let target = h == first ? second ?? first : first
@@ -119,7 +119,7 @@ public struct EventEndpoints: ~Copyable {
       return
     }
     if let survivor, !survivor.pointee.released {
-      _ = survivor.pointee.updateSignals(clear: 0, set: 1 << 2)
+      _ = survivor.pointee.updateSignals(clear: 0, set: TarwinSignal.peerClosed)
       notify(survivor)
     }
   }

@@ -42,7 +42,7 @@ public struct HandleSlot {
     if koid != 0 || generation == 0 || generation > HandleLayout.lastGeneration { return false }
     if newKoid == 0 || !objectKindAllocated(newKind) { return false }
     if (grant & ceiling) != grant || grant >> 32 != 0 { return false }
-    if newKind == TarwinKind.presence && (grant & 3) != 0 { return false }
+    if newKind == TarwinKind.presence && (grant & (TarwinRights.duplicate | TarwinRights.transfer)) != 0 { return false }
     koid = newKoid
     kind = newKind
     rights = grant
