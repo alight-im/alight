@@ -94,7 +94,13 @@
     let cetShadow = structured[2] & (1 << 7) != 0
     let cetTracking = structured[3] & (1 << 20) != 0
     let control0 = x64ReadControl0()
-    guard xsave, avx, smep, smap, umip, cetShadow, cetTracking,
+    // CPUID and the VMX capability MSRs are read on the processor being
+    // enabled, never paired across processors. The whole x64.v3 baseline,
+    // CET, SMEP/SMAP/UMIP, x2APIC, the invariant counter and one exact
+    // VMX/EPT or SVM/NPT interface are Tarwin admission, not optional boot
+    // conveniences (Tarwin §5.1).
+    guard let target = targetFeatures(), xsave, avx, smep, smap, umip, cetShadow, cetTracking,
+      target.mandatoryComplete(hypervisor: hypervisorEvidence(target)),
       control0 & X64CR0.tarwinRequired == X64CR0.tarwinRequired,
       control0 & X64CR0.tarwinForbidden == 0
     else { return false }
@@ -312,6 +318,30 @@
     return withUnsafeBytes(of: &words) { bytes in
       X64TargetFeatures(bytes.bindMemory(to: UInt64.self))
     }
+  }
+
+  /// Hypervisor admission evidence of the calling processor. VMX capability
+  /// MSRs are architectural when CPUID enumerates VMX; without that bit they
+  /// are never read. SVM's NPT and AVIC facts are CPUID leaf 8000000Ah:EDX,
+  /// zero when the leaf is absent. A processor with neither complete interface
+  /// does not satisfy §5.1 even though the kernel itself never launches a VM.
+  private func hypervisorEvidence(_ target: X64TargetFeatures) -> X64HypervisorEvidence {
+    var pinBased: UInt64 = 0
+    var primary: UInt64 = 0
+    var secondary: UInt64 = 0
+    var eptVPID: UInt64 = 0
+    if target.vmx {
+      pinBased = x64MSR(X64MSRNumber.vmxPinBasedControls)
+      primary = x64MSR(X64MSRNumber.vmxPrimaryControls)
+      secondary = x64MSR(X64MSRNumber.vmxSecondaryControls)
+      eptVPID = x64MSR(X64MSRNumber.vmxEPTVPIDCapability)
+    }
+    var svmEDX: UInt64 = 0
+    if target.svm, let svm = cpuid(0x8000_000a, 0) { svmEDX = UInt64(svm[3]) }
+    return X64HypervisorEvidence(
+      vmxCPUID: target.vmx, pinBasedControls: pinBased, primaryControls: primary,
+      secondaryControls: secondary, eptVpidCapability: eptVPID,
+      svmCPUID: target.svm, svmFeaturesEDX: svmEDX)
   }
 
   /// The local APIC in x2APIC mode with every local input masked except the

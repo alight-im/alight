@@ -8,6 +8,10 @@ public enum X64MSRNumber {
   public static let gsBase: UInt32 = 0xc000_0101
   public static let kernelGSBase: UInt32 = 0xc000_0102
   public static let tscDeadline: UInt32 = 0x6e0
+  public static let vmxPinBasedControls: UInt32 = 0x481
+  public static let vmxPrimaryControls: UInt32 = 0x482
+  public static let vmxSecondaryControls: UInt32 = 0x48b
+  public static let vmxEPTVPIDCapability: UInt32 = 0x48c
 }
 
 public enum X64EFER {
