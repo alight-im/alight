@@ -16,7 +16,9 @@ private func launchContract(_ isa: TaskISA, channel: UInt64 = 55) -> ProcessLaun
   return ProcessLaunchContract(
     isa: isa, identity: identity(), entitlements: 0x33, entitlementCeiling: 0xff,
     keys: keys(), memoryTagging: .disabled, vscale: 0, syscallRange: range,
-    bootstrapChannel: channel, startupHandles: 2)!
+    bootstrapChannel: channel, startupHandles: 2,
+    launchResource: 77, addressSpace: 61, handleTable: 62,
+    processHandle: 63, launcherChannel: 64)!
 }
 
 private func entryImage(_ isa: TaskISA) -> [UInt8] {
@@ -130,6 +132,22 @@ private func withJobTable(_ body: (inout JobTable) throws -> Void) throws {
   #expect(Rv64FirstEntryFrame(
     entry: 0x1000, channel: 55, stack: 0x2000, tcb: 0x3000,
     zicfilpActive: false, zicfissActive: true) == nil)
+}
+
+@Test func launchRequiresLaunchResourceAndFreshKernelObjects() {
+  let range = SyscallRange(first: 1, last: 200)!
+  #expect(ProcessLaunchContract(
+    isa: .x64, identity: identity(), entitlements: 0x33, entitlementCeiling: 0xff,
+    keys: keys(), memoryTagging: .disabled, vscale: 0, syscallRange: range,
+    bootstrapChannel: 55, startupHandles: 2,
+    launchResource: 0, addressSpace: 61, handleTable: 62,
+    processHandle: 63, launcherChannel: 64) == nil)
+  #expect(ProcessLaunchContract(
+    isa: .x64, identity: identity(), entitlements: 0x33, entitlementCeiling: 0xff,
+    keys: keys(), memoryTagging: .disabled, vscale: 0, syscallRange: range,
+    bootstrapChannel: 55, startupHandles: 2,
+    launchResource: 77, addressSpace: 0, handleTable: 62,
+    processHandle: 63, launcherChannel: 64) == nil)
 }
 
 @Test func launchValidationRunsBeforeMainThreadBecomesRunnable() {
@@ -333,6 +351,14 @@ private func withJobTable(_ body: (inout JobTable) throws -> Void) throws {
   let backtrace: [UInt64] = [0x100, 0x200]
   let ancestors: [UInt64] = [30, 40]
   registers[0] = 0xaaaa
+  let emptyBacktrace: [UInt64] = []
+  let rejectsEmptyBacktrace = registers.withUnsafeBufferPointer { regs in
+    emptyBacktrace.withUnsafeBufferPointer { trace in
+      ExceptionMessage(
+        kind: .controlFlow, faultingAddress: 0, registers: regs, backtrace: trace) == nil
+    }
+  }
+  #expect(rejectsEmptyBacktrace)
   let outcome = registers.withUnsafeBufferPointer { regs in
     backtrace.withUnsafeBufferPointer { trace in
       ancestors.withUnsafeBufferPointer { jobs in
