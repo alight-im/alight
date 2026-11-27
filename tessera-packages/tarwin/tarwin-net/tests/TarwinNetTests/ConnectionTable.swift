@@ -14,8 +14,9 @@ final class ConnectionTableTests: XCTestCase {
     let id = table.insert(connection(port: 5000))
     XCTAssertNotNil(id)
     XCTAssertEqual(table.count, 1)
-    let tuple = TcpTuple(local: [192, 0, 2, 2], remote: [192, 0, 2, 1], localPort: 80,
-      remotePort: 5000)
+    let tuple = TcpTuple(
+      local: NetAddress([192, 0, 2, 2])!, remote: NetAddress([192, 0, 2, 1])!,
+      localPort: 80, remotePort: 5000)
     XCTAssertEqual(table.find(tuple), id)
     let flow = TcpFlow(
       local: NetAddress([192, 0, 2, 2])!, remote: NetAddress([192, 0, 2, 1])!,
