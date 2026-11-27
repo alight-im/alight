@@ -21,9 +21,11 @@ import TarwinSyscall
 ///   registry.
 ///
 /// Processes the kernel chooses not to admit (kernel-internal ones, or a
-/// process whose creation failed before its first thread preparation) fall
-/// back to the base machine's termination hook, preserving the call layer's
-/// invariant that every process's initial address space is released.
+/// process whose creation failed before its first thread preparation) use the
+/// registry's unadmitted-image fallback, preserving the call layer's invariant
+/// that every process's initial address space is released exactly once. The
+/// base machine's own termination hook is therefore not part of the composed
+/// machine: lifecycle is the owner of that edge for every process.
 ///
 /// The registry and task space are pinned for the kernel's life. The base
 /// machine is copied into each call context just as it would be without this
@@ -80,13 +82,13 @@ public struct LifecycleMachine<Base: MemoryCallMachine, Lock: KernelSleepLockBac
   public func park(_ ticket: SleepTicket) -> WaitEnd { base.park(ticket) }
 
   @_semantics("tarwin.context.any")
-  public func destroy(_ header: UnsafePointer<ObjectHeader>) { base.destroy(header) }
+  public func destroy(_ header: UnsafePointer<ObjectHeader>) { unsafe base.destroy(header) }
 
   public func objectInfo(
     _ object: UnsafePointer<ObjectHeader>, version: UInt32, address: UInt64,
     bytesAvailable: UInt64
   ) -> ObjectInfoOutcome {
-    base.objectInfo(object, version: version, address: address, bytesAvailable: bytesAvailable)
+    unsafe base.objectInfo(object, version: version, address: address, bytesAvailable: bytesAvailable)
   }
 
   @_semantics("tarwin.context.any")
@@ -101,7 +103,7 @@ public struct LifecycleMachine<Base: MemoryCallMachine, Lock: KernelSleepLockBac
 
   @_semantics("tarwin.context.any")
   public func signalsChanged(_ object: UnsafePointer<ObjectHeader>) {
-    base.signalsChanged(object)
+    unsafe base.signalsChanged(object)
   }
 
   /// A kick is level state. Queue the lifecycle half without sleeping, then
@@ -110,24 +112,23 @@ public struct LifecycleMachine<Base: MemoryCallMachine, Lock: KernelSleepLockBac
   @_semantics("tarwin.context.any")
   public func kick(process: UnsafeMutablePointer<ProcessCallState>) {
     _ = unsafe registry.pointee.queueStandingSync(for: process)
-    base.kick(process: process)
+    unsafe base.kick(process: process)
   }
 
   @_semantics("tarwin.context.any")
   public func stop(thread: UInt64, of process: UnsafeMutablePointer<ProcessCallState>) {
-    base.stop(thread: thread, of: process)
+    unsafe base.stop(thread: thread, of: process)
   }
 
   public func exitCurrentThread(code: Int64) { base.exitCurrentThread(code: code) }
 
   /// The final task-space edge. For an admitted process the registry performs
   /// the exactly-once memory release and pressure retirement. For one outside
-  /// the lifecycle registry (including rollback before first admission) the
-  /// base machine remains responsible for its initial address space.
+  /// the lifecycle registry (including rollback before first admission) its
+  /// unadmitted-image fallback releases the prepared address space directly.
   @_semantics("tarwin.context.any")
   public func terminated(process: UnsafeMutablePointer<ProcessCallState>) {
-    if unsafe registry.pointee.terminated(process: process) { return }
-    base.terminated(process: process)
+    _ = unsafe registry.pointee.terminatedReleasingUnadmittedImage(process: process)
   }
 
   /// The first machine preparation of a thread in a process is the latest
@@ -152,16 +153,16 @@ public struct LifecycleMachine<Base: MemoryCallMachine, Lock: KernelSleepLockBac
         }
       }
     }
-    return base.prepareThread(thread, launch: launch, of: process)
+    return unsafe base.prepareThread(thread, launch: launch, of: process)
   }
 
   public func discardThread(_ thread: UInt64, of process: UnsafeMutablePointer<ProcessCallState>) {
-    base.discardThread(thread, of: process)
+    unsafe base.discardThread(thread, of: process)
   }
 
   @_semantics("tarwin.context.any")
   public func started(thread: UInt64, of process: UnsafeMutablePointer<ProcessCallState>) {
-    base.started(thread: thread, of: process)
+    unsafe base.started(thread: thread, of: process)
   }
 
   @_semantics("tarwin.context.any")
@@ -169,12 +170,12 @@ public struct LifecycleMachine<Base: MemoryCallMachine, Lock: KernelSleepLockBac
     _ policy: ThreadPolicy, toThread thread: UInt64,
     of process: UnsafeMutablePointer<ProcessCallState>
   ) -> ThreadApplyResult {
-    base.apply(policy, toThread: thread, of: process)
+    unsafe base.apply(policy, toThread: thread, of: process)
   }
 
   @_semantics("tarwin.context.any")
   public func entitlements(of process: UnsafeMutablePointer<ProcessCallState>) -> UInt64 {
-    base.entitlements(of: process)
+    unsafe base.entitlements(of: process)
   }
 
   @_semantics("tarwin.context.any")
@@ -182,7 +183,7 @@ public struct LifecycleMachine<Base: MemoryCallMachine, Lock: KernelSleepLockBac
 
   @_semantics("tarwin.context.sleepable")
   public func acquireFileBacking(_ header: UnsafePointer<ObjectHeader>) -> MemoryFileBacking? {
-    base.acquireFileBacking(header)
+    unsafe base.acquireFileBacking(header)
   }
 
   @_semantics("tarwin.context.sleepable")
@@ -218,7 +219,7 @@ extension LifecycleMachine: ProcessLaunchMachine where Base: ProcessLaunchMachin
   public func prepareProcess(
     executable: UnsafePointer<ObjectHeader>, identity: ProcessIdentity, stackSize: UInt64
   ) -> ProcessPreparation {
-    base.prepareProcess(executable: executable, identity: identity, stackSize: stackSize)
+    unsafe base.prepareProcess(executable: executable, identity: identity, stackSize: stackSize)
   }
 
   public func discardProcess(_ image: ProcessImage) {
@@ -235,7 +236,7 @@ extension LifecycleMachine: ThreadControlMachine where Base: ThreadControlMachin
 extension LifecycleMachine: TaskUsageMachine where Base: TaskUsageMachine {
   @_semantics("tarwin.context.any")
   public func usage(ofProcess process: UnsafeMutablePointer<ProcessCallState>) -> ProcessUsage {
-    base.usage(ofProcess: process)
+    unsafe base.usage(ofProcess: process)
   }
 
   @_semantics("tarwin.context.any")
@@ -243,11 +244,11 @@ extension LifecycleMachine: TaskUsageMachine where Base: TaskUsageMachine {
     ofThread thread: UnsafePointer<ObjectHeader>,
     of process: UnsafeMutablePointer<ProcessCallState>
   ) -> UInt64 {
-    base.cpuTime(ofThread: thread, of: process)
+    unsafe base.cpuTime(ofThread: thread, of: process)
   }
 
   @_semantics("tarwin.context.any")
   public func cpuTime(ofJob job: UnsafePointer<ObjectHeader>) -> UInt64 {
-    base.cpuTime(ofJob: job)
+    unsafe base.cpuTime(ofJob: job)
   }
 }

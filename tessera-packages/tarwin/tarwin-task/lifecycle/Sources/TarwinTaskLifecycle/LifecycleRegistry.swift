@@ -805,7 +805,7 @@ public struct TaskLifecycleRegistry<Lock: KernelSleepLockBackend>: ~Copyable, @u
       guard let violation = unsafe takeFootprintViolation() else { break }
       result.popped += 1
       gate.lock()
-      let live = isLive(violation.token)
+      let live = unsafe isLive(violation.token)
       let currentFootprint = live ? unsafe records[violation.token.slot].footprint : 0
       gate.unlock()
       guard live else {
