@@ -12,6 +12,18 @@ public enum KernelResourceCreation {
   case exhausted
 }
 
+/// The outcome of installing the ten boot Resource objects in the first
+/// process's handle table.
+public enum KernelResourceBootSetOutcome: Equatable {
+  case installed
+  case invalidArgument
+  case duplicate
+  case sealed
+  case exhausted
+  case limit
+  case installFailed
+}
+
 /// Boot-time creation and destruction of the ten singleton Resource objects
 /// (Tarwin §9.4). The object layer's directory is only evidence of which
 /// singleton a live Resource object is; the object and its handles remain the
@@ -95,6 +107,109 @@ public struct KernelResourceSpace: ~Copyable, @unchecked Sendable {
     _ = unsafe header.pointee.release()
   }
 
+  /// Create all ten Resource objects, give the first process closeable
+  /// Transfer+Inspect handles to them, drop the kernel's creator references,
+  /// and seal the directory. `handles` receives one handle per resource-kind
+  /// ordinal. The table must belong to the boot process and its writer lock
+  /// must be held; the capability bit is the authority throughout, never a
+  /// user-supplied kind integer.
+  ///
+  /// Capacity is checked before creation so the ordinary failure is clean.
+  /// A later creation or installation failure is a boot failure: every object
+  /// this operation made is destroyed and unregistered, while the fixed slots
+  /// remain spent and are never reused.
+  // Invariant: Resource headers made here are constructed only by `create`,
+  // no address escapes before its handle-table publication, and the table is
+  // the caller's locked pinned storage as `HandleTable.install` requires.
+  @_semantics("tarwin.context.any")
+  public mutating func createAndInstallBootSet(
+    ownerJob: UInt64, into table: inout HandleTable,
+    handles output: UnsafeMutableBufferPointer<UInt64>
+  ) -> KernelResourceBootSetOutcome {
+    let count = TarwinResourceKind.kindCount
+    guard output.count == count else { return .invalidArgument }
+    for i in 0..<count { unsafe output[i] = 0 }
+    guard table.freeCount >= count else { return .limit }
+
+    var createdMask: UInt32 = 0
+    for raw in 0..<UInt32(count) {
+      guard let kind = TarwinResourceKind(rawValue: raw) else { return .invalidArgument }
+      switch unsafe create(kind: kind, ownerJob: ownerJob) {
+      case .created:
+        createdMask |= UInt32(1) << raw
+      case .duplicate:
+        destroyCreated(createdMask)
+        return .duplicate
+      case .sealed:
+        destroyCreated(createdMask)
+        return .sealed
+      case .exhausted:
+        destroyCreated(createdMask)
+        return .exhausted
+      }
+    }
+
+    for raw in 0..<UInt32(count) {
+      let slot = Int(raw)
+      let header = unsafe UnsafePointer(headers.address(slot))
+      switch unsafe table.install(header, rights: ResourceDirectory.maximumRights) {
+      case .installed(let name):
+        unsafe output[slot] = name
+        dropCreatorReference(slot)
+      case .invalidHandle, .accessDenied, .limit:
+        unsafe rollbackInstalled(table: &table, handles: output, before: slot)
+        destroyCreated(createdMask, from: raw)
+        return .installFailed
+      }
+    }
+
+    seal()
+    return .installed
+  }
+
+  /// Drop the creation reference of a resource whose storage came from this
+  /// space. When it is the final reference, fixed-slot retirement unregisters
+  /// the singleton here rather than depending on machine-specific destruction.
+  // Invariant: `slot` is a resource-kind ordinal whose header this space
+  // initialized; the caller owns exactly the creator reference being dropped.
+  @_semantics("tarwin.context.any")
+  private func dropCreatorReference(_ slot: Int) {
+    let header = unsafe UnsafePointer(headers.address(slot))
+    if unsafe header.pointee.release() == .destroy { _ = unsafe retire(header) }
+  }
+
+  /// Destroy unpublished creator-held objects in `mask`. A bit is a resource
+  /// kind ordinal; bits below `first` may already have been installed and so
+  /// are omitted when rolling installation back.
+  // Invariant: Every bit in the range named by the arguments is one `create`
+  // successfully initialized and whose creator reference has not been dropped.
+  @_semantics("tarwin.context.any")
+  private func destroyCreated(_ mask: UInt32, from first: UInt32 = 0) {
+    for raw in first..<UInt32(TarwinResourceKind.kindCount) {
+      if mask & (UInt32(1) << raw) != 0 { dropCreatorReference(Int(raw)) }
+    }
+  }
+
+  /// Close the boot handles installed before `end`, zeroing their outputs.
+  /// Because their creator references were dropped after publication, each
+  /// close is the object's final release and retires its fixed slot.
+  // Invariant: `output` elements before `end` are either zero or closeable
+  // names this operation installed in the locked table.
+  @_semantics("tarwin.context.any")
+  private func rollbackInstalled(
+    table: inout HandleTable, handles output: UnsafeMutableBufferPointer<UInt64>, before end: Int
+  ) {
+    for slot in 0..<end {
+      let name = unsafe output[slot]
+      unsafe output[slot] = 0
+      if name != 0 {
+        _ = unsafe table.close(name) { header in
+          _ = unsafe retire(header)
+        }
+      }
+    }
+  }
+
   /// Seal the registry when boot has created and distributed the resources.
   // Invariant: `directory` is the pinned registry the initializer was
   // promised, and sealing is one of the boot phase's serialized operations.
@@ -114,7 +229,13 @@ public struct KernelResourceSpace: ~Copyable, @unchecked Sendable {
     guard let slot = unsafe headers.slot(of: UnsafeRawPointer(header)),
       let kind = TarwinResourceKind(rawValue: UInt32(slot))
     else { return false }
-    _ = unsafe directory.pointee.remove(header.pointee, kind: kind)
-    return true
+    // A pointer can merely lie inside fixed storage that was never published,
+    // and destruction itself is unique. Authority evidence must still name
+    // this exact never-reused koid; otherwise the header is not this space's
+    // live singleton and the caller keeps ownership of its destruction.
+    guard attempted & (UInt32(1) << UInt32(slot)) != 0,
+      unsafe directory.pointee.registers(koid: header.pointee.koid, kind: kind)
+    else { return false }
+    return unsafe directory.pointee.remove(header.pointee, kind: kind)
   }
 }
