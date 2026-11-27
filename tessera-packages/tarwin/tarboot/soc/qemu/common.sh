@@ -24,7 +24,10 @@ case $arch in
     machine_flags= assemble= ;;
   *) echo "common.sh: no test kernel for $arch" >&2; exit 2 ;;
 esac
-openssl=${OPENSSL:-openssl}
+# Resolve the provider once: the signing fixture wants an executable it can
+# name, which a bare word depending on the caller's working directory is not.
+openssl=$(command -v "${OPENSSL:-openssl}") || {
+  echo "common.sh: no openssl on PATH (set OPENSSL)" >&2; exit 2; }
 swiftc=${EMBEDDED_SWIFTC:-$(command -v swiftc)}
 mkdir -p "$work"
 work=$(cd "$work" && pwd)
