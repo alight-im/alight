@@ -15,6 +15,11 @@ public enum ArmTlbiOp: UInt8, Equatable, Sendable {
   case aside1is = 3
   /// Everything: only when no narrower form is exact.
   case vmalle1is = 4
+  /// One page in every ASID, all levels. Kernel-half translations are global,
+  /// so an ASID-tagged form would not name them exactly.
+  case vaae1is = 7
+  /// One page in every ASID, leaf level only.
+  case vaale1is = 8
 }
 
 /// Width-validated stage-one operand construction. `armTlbiOperand` is the
@@ -41,6 +46,10 @@ public enum ArmTlbiRangeOp: UInt8, Equatable, Sendable {
   case rvae1is = 5
   /// A contiguous range, leaf level only.
   case rvale1is = 6
+  /// A contiguous range in every ASID, all levels of the walk.
+  case rvaae1is = 9
+  /// A contiguous range in every ASID, leaf level only.
+  case rvaale1is = 10
 }
 
 /// True when `va` is a canonical address of Tarwin's fixed 48-bit non-LPA2
@@ -86,7 +95,36 @@ public func armTlbiOperand(
     // The field holds VA[55:12], which covers both input sizes.
     guard armStage1CanonicalAddress(va, format: format), va & 16383 == 0 else { return nil }
     return (UInt64(asid) << 48) | ((va >> 12) & ((UInt64(1) << 44) - 1))
+  case .vaae1is, .vaale1is:
+    // VAA operations match every ASID. Their operand's ASID field is zero:
+    // accepting a nonzero field would make the same architectural operation
+    // depend on a bit the architecture does not use.
+    guard asid == 0, armStage1CanonicalAddress(va, format: format), va & 16383 == 0
+    else { return nil }
+    return (va >> 12) & ((UInt64(1) << 44) - 1)
   }
+}
+
+/// True when the nonempty half-open interval `[start, end)` lies entirely in
+/// one canonical stage-one input half. `end` is the ordinary UInt64 exclusive
+/// bound; zero therefore means 2^64 and is valid only as the end of the upper
+/// half. Crossing the noncanonical hole or wrapping into the lower half is
+/// never a contiguous translation range and fails closed.
+@_semantics("tarwin.context.any")
+public func armStage1CanonicalRange(start: UInt64, end: UInt64, format: ArmDescriptorFormat) -> Bool {
+  // TTBR0 stays a 48-bit user input in both formats; only TTBR1 widens to
+  // 52 bits under FEAT_LPA2.
+  let lowerHalfSize = UInt64(1) << 48
+  let upperHalfSize: UInt64 = format == .bits48 ? UInt64(1) << 48 : UInt64(1) << 52
+  let upperBase = UInt64(0) &- upperHalfSize
+  guard end &- start != 0,
+    armStage1CanonicalAddress(start, format: format),
+    armStage1CanonicalAddress(end &- 1, format: format)
+  else { return false }
+  if start < lowerHalfSize {
+    return end != 0 && end <= lowerHalfSize && start < end
+  }
+  return start >= upperBase && (end == 0 || end > start)
 }
 
 /// Number of 16 KiB pages covered by one range-TLBI encoding. SCALE selects
@@ -98,8 +136,8 @@ public func armTlbiRangePageCount(scale: UInt8, num: UInt8) -> UInt64? {
   return (UInt64(num) + 1) << (UInt64(scale) * 5 + 1)
 }
 
-/// FEAT_TLBIRANGE register operand for Tarwin's 16 KiB, 48-bit, non-LPA2
-/// user translation regime. The fields are ASID[63:48], TG=2[47:46],
+/// FEAT_TLBIRANGE register operand for Tarwin's 16 KiB stage-one translation
+/// regimes. The fields are ASID[63:48], TG=2[47:46],
 /// SCALE[45:44], NUM[43:39], TTL=0[38:37] and BADDR[36:0]. TTL zero is the
 /// architected no-level-hint form, matching the single-page operations.
 /// BADDR is the 16 KiB page number in the 48-bit format. Under FEAT_LPA2
@@ -112,17 +150,23 @@ public func armTlbiRangeOperand(
   _ op: ArmTlbiRangeOp, va: UInt64, asid: UInt16, asidBits: UInt8,
   scale: UInt8, num: UInt8, format: ArmDescriptorFormat = .bits48
 ) -> UInt64? {
-  // The instruction-op distinction does not change the operand. Keeping the
-  // operation typed here prevents a caller from accidentally publishing a
-  // range operand through the single-page assembly selector.
-  _ = op
+  // The instruction-op distinction does not change the BADDR encoding, but
+  // VAA forms have a zero-ASID validation rule. Keeping the operation typed
+  // here prevents a caller from accidentally publishing a range operand
+  // through the single-page assembly selector.
   guard armASIDWidthValid(asidBits), armASIDValid(asid, bits: asidBits),
     let pageCount = armTlbiRangePageCount(scale: scale, num: num),
     va & 16383 == 0
   else { return nil }
+  // VAA range operations match every ASID and carry a zero ASID field. Their
+  // input range must still lie in exactly one canonical stage-one half; BADDR
+  // truncates to the architectural field, whose top sign bit distinguishes
+  // the upper half rather than aliasing it onto user addresses.
+  let allASIDs = op == .rvaae1is || op == .rvaale1is
   let byteCount = pageCount << 14
-  let inputLimit = UInt64(1) << 48
-  guard va < inputLimit, byteCount <= inputLimit - va else { return nil }
+  guard !allASIDs || asid == 0,
+    armStage1CanonicalRange(start: va, end: va &+ byteCount, format: format)
+  else { return nil }
   let baseAddress: UInt64
   switch format {
   case .bits48: baseAddress = va >> 14
@@ -130,12 +174,16 @@ public func armTlbiRangeOperand(
     guard va & 0xffff == 0 else { return nil }
     baseAddress = va >> 16
   }
-  guard baseAddress < UInt64(1) << 37 else { return nil }
+  // BADDR is exactly the low 37 bits of this shifted base. Canonicality
+  // proved above that bit 36 is the half's sign bit and that every higher
+  // bit is its extension, so the truncation cannot alias upper-half kernel
+  // addresses onto lower-half user addresses.
+  let encodedBase = baseAddress & ((UInt64(1) << 37) - 1)
   return UInt64(asid) << 48
     | UInt64(2) << 46
     | UInt64(scale) << 44
     | UInt64(num) << 39
-    | baseAddress
+    | encodedBase
 }
 
 /// One bounded step in a multi-instruction invalidation plan. Range
@@ -148,13 +196,15 @@ public enum ArmTlbiInvalidationStep: Equatable, Sendable {
     scale: UInt8, num: UInt8, operand: UInt64)
 }
 
-/// Fixed-storage iterative decomposition of a contiguous user range into
-/// exact broadcast invalidations. The plan never allocates
-/// and never rounds outside the requested `[startVA, endVA)` interval. It is
-/// a local construction only: the memory-management composition still owns
-/// shootdown membership and ordering around page-table writes. Feature
-/// evidence selects the optional range encoding or the mandatory single-page
-/// fallback; neither form ever rounds outside the requested interval.
+/// Fixed-storage iterative decomposition of a contiguous canonical stage-one
+/// range into exact broadcast invalidations. The plan never allocates and
+/// never rounds outside the requested `[startVA, endVA)` interval. Lower-half
+/// ranges use the ASID forms; upper-half ranges use the all-ASID forms because
+/// Tarwin's kernel translations are global. It is a local construction only:
+/// the memory-management composition still owns shootdown membership and
+/// ordering around page-table writes. Feature evidence selects the optional
+/// range encoding or the mandatory single-page fallback; neither form ever
+/// rounds outside the requested interval.
 public struct ArmTlbiInvalidationPlan: Sendable {
   public private(set) var nextVirtualAddress: UInt64
   public let endVirtualAddress: UInt64
@@ -163,15 +213,22 @@ public struct ArmTlbiInvalidationPlan: Sendable {
   public let leafOnly: Bool
   public let rangeInstructionsAvailable: Bool
   public let format: ArmDescriptorFormat
+  /// Whether the steps are VAA/RVAA operations matching every ASID. This is
+  /// derived from the canonical half rather than trusted as independent input.
+  public let usesAllASIDs: Bool
 
   @_semantics("tarwin.context.any")
   public init?(
     startVA: UInt64, endVA: UInt64, asid: UInt16, asidBits: UInt8,
     leafOnly: Bool, rangeInstructionsAvailable: Bool, format: ArmDescriptorFormat = .bits48
   ) {
-    guard startVA < endVA, startVA & 16383 == 0, endVA & 16383 == 0,
-      endVA <= UInt64(1) << 48,
-      armASIDWidthValid(asidBits), armASIDValid(asid, bits: asidBits)
+    let upperHalfSize: UInt64 = format == .bits48 ? UInt64(1) << 48 : UInt64(1) << 52
+    let upperBase = UInt64(0) &- upperHalfSize
+    let upperHalf = startVA >= upperBase
+    guard startVA & 16383 == 0, endVA & 16383 == 0,
+      armStage1CanonicalRange(start: startVA, end: endVA, format: format),
+      armASIDWidthValid(asidBits), armASIDValid(asid, bits: asidBits),
+      !upperHalf || asid == 0
     else { return nil }
     nextVirtualAddress = startVA
     self.endVirtualAddress = endVA
@@ -180,6 +237,7 @@ public struct ArmTlbiInvalidationPlan: Sendable {
     self.leafOnly = leafOnly
     self.rangeInstructionsAvailable = rangeInstructionsAvailable
     self.format = format
+    usesAllASIDs = upperHalf
   }
 
   /// Construct the plan directly from machine-wide optional-feature evidence.
@@ -200,7 +258,7 @@ public struct ArmTlbiInvalidationPlan: Sendable {
   }
 
   @_semantics("tarwin.context.any")
-  public var isFinished: Bool { nextVirtualAddress >= endVirtualAddress }
+  public var isFinished: Bool { nextVirtualAddress == endVirtualAddress }
 
   /// Produce the next exact invalidation. The largest encodable aligned-free
   /// range is selected first; the architectural encoding does not require the
@@ -211,9 +269,19 @@ public struct ArmTlbiInvalidationPlan: Sendable {
   public mutating func nextStep() -> ArmTlbiInvalidationStep? {
     guard !isFinished else { return nil }
     let va = nextVirtualAddress
-    let remainingPages = (endVirtualAddress - va) >> 14
-    let singleOp: ArmTlbiOp = leafOnly ? .vale1is : .vae1is
-    let rangeOp: ArmTlbiRangeOp = leafOnly ? .rvale1is : .rvae1is
+    let remainingPages = (endVirtualAddress &- va) >> 14
+    let singleOp: ArmTlbiOp = switch (usesAllASIDs, leafOnly) {
+    case (true, true): .vaale1is
+    case (true, false): .vaae1is
+    case (false, true): .vale1is
+    case (false, false): .vae1is
+    }
+    let rangeOp: ArmTlbiRangeOp = switch (usesAllASIDs, leafOnly) {
+    case (true, true): .rvaale1is
+    case (true, false): .rvaae1is
+    case (false, true): .rvale1is
+    case (false, false): .rvae1is
+    }
 
     if rangeInstructionsAvailable, remainingPages != 1,
       format == .bits48 || va & 0xffff == 0
@@ -230,7 +298,7 @@ public struct ArmTlbiInvalidationPlan: Sendable {
               rangeOp, va: va, asid: asid, asidBits: asidBits,
               scale: unsignedScale, num: num, format: format)
           {
-            nextVirtualAddress = va + (pageCount << 14)
+            nextVirtualAddress = va &+ (pageCount << 14)
             return .range(
               operation: rangeOp, virtualAddress: va, pageCount: pageCount,
               scale: unsignedScale, num: num, operand: operand)
@@ -244,7 +312,7 @@ public struct ArmTlbiInvalidationPlan: Sendable {
       let operand = armTlbiOperandForASIDWidth(
         singleOp, va: va, asid: asid, asidBits: asidBits, format: format)
     else { return nil }
-    nextVirtualAddress = va + 16384
+    nextVirtualAddress = va &+ 16384
     return .single(operation: singleOp, virtualAddress: va, operand: operand)
   }
 }

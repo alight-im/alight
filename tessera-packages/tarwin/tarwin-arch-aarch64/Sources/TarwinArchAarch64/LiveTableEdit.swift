@@ -123,6 +123,11 @@ public func armLiveEditInvalidation(
     armStage1CanonicalAddress(virtual, format: format)
   else { return nil }
   let start = virtual & ~(span - 1)
+  // The span of the top half's last entry ends at 2^64; the wrapped zero is
+  // that end. Prove that alignment did not cross the noncanonical hole before
+  // publishing it as a contiguous invalidation range.
+  let end = start &+ span
+  guard armStage1CanonicalRange(start: start, end: end, format: format) else { return nil }
   let pages = span >> 14
   // One range instruction covers at most 2^21 pages (SCALE 3, NUM 31), and
   // the exact decomposition of an aligned power-of-two span needs no more
@@ -131,9 +136,7 @@ public func armLiveEditInvalidation(
   if instructions > armLiveEditMaximumInvalidations {
     return global ? .everything : .addressSpace
   }
-  // The span of the top half's last entry ends at 2^64; the wrapped zero is
-  // that end.
-  return .pages(start: start, end: start &+ span, leafOnly: leafOnly)
+  return .pages(start: start, end: end, leafOnly: leafOnly)
 }
 
 /// One action of a live edit, in the order they must happen.
