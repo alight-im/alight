@@ -2175,6 +2175,19 @@ already folded, the whole 14594-to-14724 interval that arrived while this
 round was being written, and the older backlog named in round 96 remain
 for later rounds.
 
+Round 101, at 14737: fold the two endpoint-networking changes of the
+14594-to-14737 interval, 14597 (NET-095) and 14702 (NET-096), into
+section 21. Run here, filtered with `nice -n 10 swift test -j 2 --filter
+'ConcatenatedChecksum|ConcatenatedSpanChecksum|EndpointShutdown'` in
+`tarwin-net`: 6 passed (4 endpoint-shutdown tests and 2 concatenated
+checksum tests). Not run: the kernel-profile script, a network guest, a
+linked kernel and every end-to-end matrix. The MM-236 contiguous-buddy
+change of 14673 already carries an audit entry written by that change;
+this round neither re-tested nor duplicated it. The rest of the
+14594-to-14737 interval, the 14097-to-14524 backlog and the older backlog
+remain for later rounds. No specification text changed and no status word
+changed.
+
 Line numbers
 are those of the sequence at which an entry was written. Method: every section of the specification
 was read, then each clause was searched for, ignoring letter case, in the
@@ -13792,6 +13805,33 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   rescans, as ST-078 records. Status unchanged.
 
 ### §21 Networking — Partial
+
+- Folded at 14737 (the changes of 14597 and 14702, NET-095 and NET-096;
+  filtered host tests run here, 6 passed), §21.2. Zero-copy UDP checksum
+  evidence now treats the payload as the logical concatenation of its
+  scatter spans: `ConcatenatedChecksum` carries an odd final byte across
+  empty and nonempty span boundaries in wire order and folds only at the
+  end (`tarwin-net/Sources/TarwinNet/NetBytes.swift:181` to `:208`), while
+  the endpoint fallback feeds those spans without summing each one as an
+  independent datagram (`EndpointZeroCopy.swift:21` to `:60`). The tests
+  cover odd and empty boundaries, equivalence with one checksum over the
+  concatenated bytes, and failure when a span cannot be read
+  (`tests/TarwinNetTests/EndpointZeroCopy.swift:312` to `:357`). This
+  removes a real mis-checksum of the zero-copy gather path; the hosted
+  fallback still copies because it has no direct user-memory checksum
+  primitive. NET-096 then makes endpoint shutdown kernel-profile
+  mechanism: `EndpointShutdown` validates the endpoint handle and the
+  exact read/write rights of the requested half close, while transport
+  state is hidden behind `StreamShutdownTarget` rather than a hosted
+  concrete class (`Sources/TarwinNet/EndpointShutdown.swift:20` to `:72`).
+  `EndpointShutdown` is in `check-kernel-profile.sh:14`; its host tests
+  reject malformed how words, wrong handles and missing rights, complete
+  pending receive/send operations honestly, propagate FIN and reach
+  TIME_WAIT across all three call ISAs
+  (`tests/TarwinNetTests/EndpointShutdown.swift:23` to `:128`).
+  **Standing gaps:** no linked kernel composes these endpoint providers,
+  the worker and interface remain outside the kernel profile, and §21.6's
+  target measurements do not exist. No status change.
 
 - Folded at 14096 (the change of 14059, DV-135; read, not run), §21.4's
   UDP segmentation offload. The virtio-net guest driver now negotiates
