@@ -17,7 +17,9 @@ public struct CompressedSlot: IntrusiveNode {
 
 /// A kernel-private backing reference, not a user handle. Never reuse a
 /// segment identity, even when reinitializing the same physical frame.
-public struct CompressedPage {
+/// Equality is the deduplication key for footprint accounting: clone-shared
+/// blocks count once per process no matter how many entries reference them.
+public struct CompressedPage: Equatable {
   fileprivate let segment, serial: UInt64
   fileprivate let slot: Int
   public let storedBytes: UInt64

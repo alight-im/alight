@@ -75,6 +75,65 @@ private final class QueueContext: WaitCallContext, ObjectWaitParkContext {
   }
 }
 
+private final class RandomTestContext: RandomCallContext {
+  var memory = [UInt8](repeating: 0, count: 0x2000)
+  var seed: UInt8 = 0
+  var failRandom = false
+  var failWrite = false
+  var userRange: Range<UInt64> { 0x1000..<0x2000 }
+  func randomBytes(into buffer: UnsafeMutableRawBufferPointer) -> Bool {
+    guard !failRandom else { return false }
+    for i in buffer.indices {
+      buffer[i] = seed &+ UInt8(i)
+    }
+    seed &+= UInt8(buffer.count)
+    return true
+  }
+  func writeBytes(to address: UInt64, from bytes: UnsafeRawBufferPointer) -> Bool {
+    guard !failWrite else { return false }
+    for i in bytes.indices { memory[Int(address) + i] = bytes[i] }
+    return true
+  }
+}
+
+private final class ProcessControlTestContext: ProcessControlContext {
+  let fixture: ThreadCurrentFixture
+  let name: UInt64
+  var stops: [UInt64] = []
+  init(fixture: ThreadCurrentFixture, name: UInt64) {
+    self.fixture = fixture
+    self.name = name
+  }
+  func withProcess<R>(
+    named: UInt64, need: UInt64,
+    _ body: (inout ProcessExecution, borrowing JobTree, (UInt64) -> Void) -> R
+  ) -> ObjectLookup<R> {
+    guard named == name else { return .invalidHandle }
+    switch fixture.process.pointee.handleReader.pinWithinEpoch(
+      named, kind: TarwinKind.process, need: need)
+    {
+    case .invalidHandle: return .invalidHandle
+    case .wrongType: return .wrongType
+    case .accessDenied: return .accessDenied
+    case .found(let grant):
+      guard grant.header == fixture.process.pointee.header else {
+        grant.drop { _ in }
+        return .invalidHandle
+      }
+      let value = body(&fixture.process.pointee, fixture.tree.pointee, { self.stops.append($0) })
+      grant.drop { _ in }
+      return .value(value)
+    }
+  }
+}
+
+private func installControlProcessHandle(_ f: ThreadCurrentFixture, rights: UInt64) -> UInt64 {
+  guard case .installed(let name)? = f.process.pointee.withHandles(tree: f.tree.pointee, {
+    $0.install(f.process.pointee.header, rights: rights)
+  }) else { fatalError("process handle") }
+  return name
+}
+
 private final class ThreadLookupContext: ThreadObjectContext {
   let header: UnsafeMutablePointer<ObjectHeader> = .allocate(capacity: 1)
   var name: UInt64 = 7
@@ -449,6 +508,80 @@ final class ProviderTests: XCTestCase {
     XCTAssertEqual(badUTF8.code, 1)
     XCTAssertEqual(c.events, ["resolve", "read"])
   }
+  func testRandomFillChunksExactlyAndValidatesUserRange() {
+    let c = RandomTestContext()
+    var calls = RandomCalls(context: c)
+    let good = [UInt64(0x1010), 150].withUnsafeBufferPointer {
+      calls.invoke(number: TarwinCall.randomFill, words: $0)
+    }
+    XCTAssertEqual(good.code, 0)
+    XCTAssertEqual(Array(c.memory[0x1010..<0x1010 + 150]), (0..<150).map { UInt8($0) })
+    let zero = [UInt64(0), 0].withUnsafeBufferPointer {
+      calls.invoke(number: TarwinCall.randomFill, words: $0)
+    }
+    XCTAssertEqual(zero.code, 0)
+    for words: [UInt64] in [[], [0x1000], [0xfff, 1], [0x1fff, 2], [0x1000, 1, 0]] {
+      let bad = words.withUnsafeBufferPointer {
+        calls.invoke(number: TarwinCall.randomFill, words: $0)
+      }
+      XCTAssertEqual(bad.code, 1)
+    }
+    c.failWrite = true
+    let writeFault = [UInt64(0x1000), 1].withUnsafeBufferPointer {
+      calls.invoke(number: TarwinCall.randomFill, words: $0)
+    }
+    XCTAssertEqual(writeFault.code, 1)
+    c.failWrite = false
+    c.failRandom = true
+    let unavailable = [UInt64(0x1000), 1].withUnsafeBufferPointer {
+      calls.invoke(number: TarwinCall.randomFill, words: $0)
+    }
+    XCTAssertEqual(unavailable.code, 23)
+  }
+
+  func testProcessControlRequiresManageAndDrivesTaskLifecycle() {
+    let f = ThreadCurrentFixture()
+    let name = installControlProcessHandle(f, rights: TarwinRights.manage)
+    let context = ProcessControlTestContext(fixture: f, name: name)
+    var calls = ProcessControlCalls(context: context)
+    let suspended = [name].withUnsafeBufferPointer {
+      calls.invoke(number: TarwinCall.processSuspend, words: $0)
+    }
+    XCTAssertEqual(suspended.code, 0)
+    XCTAssertEqual(f.process.pointee.phase, .suspended)
+    let resumed = [name].withUnsafeBufferPointer {
+      calls.invoke(number: TarwinCall.processResume, words: $0)
+    }
+    XCTAssertEqual(resumed.code, 0)
+    XCTAssertEqual(f.process.pointee.phase, .created)
+    let killed = [name].withUnsafeBufferPointer {
+      calls.invoke(number: TarwinCall.processKill, words: $0)
+    }
+    XCTAssertEqual(killed.code, 0)
+    XCTAssertEqual(f.process.pointee.exit, TaskExit(.killed, code: 0))
+    XCTAssertEqual(context.stops, [f.threadID])
+    for words: [UInt64] in [[], [name, 0]] {
+      let bad = words.withUnsafeBufferPointer {
+        calls.invoke(number: TarwinCall.processKill, words: $0)
+      }
+      XCTAssertEqual(bad.code, 1)
+    }
+    let missing = [name + 1].withUnsafeBufferPointer {
+      calls.invoke(number: TarwinCall.processKill, words: $0)
+    }
+    XCTAssertEqual(missing.code, 2)
+
+    let deniedFixture = ThreadCurrentFixture()
+    let deniedName = installControlProcessHandle(deniedFixture, rights: TarwinRights.inspect)
+    var deniedCalls = ProcessControlCalls(
+      context: ProcessControlTestContext(fixture: deniedFixture, name: deniedName))
+    let denied = [deniedName].withUnsafeBufferPointer {
+      deniedCalls.invoke(number: TarwinCall.processSuspend, words: $0)
+    }
+    XCTAssertEqual(denied.code, 4)
+    XCTAssertEqual(deniedFixture.process.pointee.phase, .created)
+  }
+
   func testThreadIdReturnsObjectIdentityAndRejectsBadNames() {
     let c = ThreadLookupContext()
     var calls = ThreadCalls(context: c)
