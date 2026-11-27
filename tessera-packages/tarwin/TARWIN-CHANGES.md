@@ -10,6 +10,8 @@ Initial development train; not certified. See [coverage](docs/coverage.md).
 
 **Semantic changes:** None relative to a prior shipping Tarwin train.
 
+**aarch64 cache-policy correction:** `.device` translations now use the Device-nGnRE memory type named by Tarwin section 19.3, and `.uncached` ordinary RAM uses normal non-cacheable memory rather than a device type (section 13.3, decision AA-083). Write-combining and uncached share AArch64's weakest merger-tolerant normal memory type while keeping distinct MAIR indexes, so exact cache-policy mutation evidence is preserved.
+
 **Virtio-net multi-queue steering:** The virtio network driver negotiates CTRL_VQ and multi-queue, reads the device's validated `max_virtqueue_pairs` in its generation-consistent configuration snapshot (`NetConfiguration.queuePairs`) and carries the exact VIRTIO_NET_CTRL_MQ_VQ_PAIRS_SET command contract: `NetQueuePairSteering` applies the specification's transmit-queue ordering keyed on the placed command, accepts only the one acknowledgement byte, and breaks closed on malformed evidence (decision DV-137). The composition owns queue-pair creation and mapping the per-hardware-queue network ring pairs; RSS remains unimplemented.
 
 **Virtio-blk multi-queue evidence:** The virtio block driver reads the device's exact `num_queues` in its generation-consistent configuration snapshot when VIRTIO_BLK_F_MQ is negotiated (`BlockConfiguration.queueCount`, decision DV-136), refuses a zero count as malformed and never reads the bytes without the feature; the composition chooses how many of the exposed hardware queues to serve with one block ring pair each (Tarwin.md section 20.1).

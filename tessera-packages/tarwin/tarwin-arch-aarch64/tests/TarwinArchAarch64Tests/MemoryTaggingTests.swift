@@ -151,8 +151,8 @@ import Testing
 }
 
 @Test func taggedMemoryAttributesAndLeavesAreDistinct() {
-  #expect(armCacheMair == 0x0000_0000_0444_00ff)
-  #expect(armTaggedCacheMair == 0x0000_00f0_0444_00ff)
+  #expect(armCacheMair == 0x0000_0000_4444_04ff)
+  #expect(armTaggedCacheMair == 0x0000_00f0_4444_04ff)
   #expect(armTaggedMemoryAttrIndex == 4)
 
   let page = try! #require(requireNonZero(armUserTaggedPage(0x100_0000, write: true, execute: false, lpa2: false)))
