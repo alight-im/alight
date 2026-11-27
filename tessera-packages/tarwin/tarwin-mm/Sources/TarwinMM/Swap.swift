@@ -187,3 +187,56 @@ public struct SwapLedger: ~Copyable {
     return true
   }
 }
+
+/// §13.7 write-out of one compressed frame. The compressed payload is copied
+/// into the caller's swap-file image and encrypted in place under the frame's
+/// unique publication nonce; plaintext never reaches the swap image. The
+/// logical byte count must be a valid page/tag frame size so restored frames
+/// cannot carry truncated or invented tag state. On failure nothing is
+/// published and the output contents are indeterminate.
+public func swapWriteFrame(
+  ledger: inout SwapLedger, key: borrowing BootSwapKey,
+  compressed: UnsafeRawBufferPointer, logicalBytes: Int, tagged: Bool,
+  swapOutput: UnsafeMutableBufferPointer<UInt8>,
+  nonceScratch: UnsafeMutableBufferPointer<UInt8>
+) -> Int? {
+  let validLogical = logicalBytes == Int(frameBytes(4096, tagged: tagged))
+    || logicalBytes == Int(frameBytes(16384, tagged: tagged))
+  guard compressed.count > 0, validLogical,
+    swapOutput.count == compressed.count, nonceScratch.count == 24,
+    let slot = ledger.publish(
+      compressedBytes: compressed.count, logicalBytes: logicalBytes, tagged: tagged),
+    let nonceValue = ledger.nonce(slot)
+  else { return nil }
+  UnsafeMutableRawBufferPointer(start: swapOutput.baseAddress, count: swapOutput.count).copyMemory(from: compressed)
+  guard swapNonceBytes(nonceValue, output: nonceScratch),
+    key.apply(bytes: swapOutput, nonce: nonceScratch, counter: 1)
+  else {
+    _ = ledger.retire(slot)
+    return nil
+  }
+  return slot
+}
+
+/// §13.7 read-back of one swapped compressed frame. The ciphertext is copied
+/// out of the swap image and decrypted in the caller's output. The slot stays
+/// active: the caller retires it only after the restored frame is safely
+/// resident or re-published in the compressed pool, so a decompression or
+/// memory-shortage failure never loses the only copy. Returns the logical
+/// frame size and tag state recorded at publication.
+public func swapReadFrame(
+  ledger: borrowing SwapLedger, key: borrowing BootSwapKey, slot: Int,
+  swapInput: UnsafeRawBufferPointer, output: UnsafeMutableBufferPointer<UInt8>,
+  nonceScratch: UnsafeMutableBufferPointer<UInt8>
+) -> (logicalBytes: Int, tagged: Bool)? {
+  guard let metadata = ledger.metadata(slot),
+    let nonceValue = ledger.nonce(slot),
+    metadata.compressedBytes == swapInput.count,
+    swapInput.count == output.count, output.count > 0,
+    nonceScratch.count == 24,
+    swapNonceBytes(nonceValue, output: nonceScratch)
+  else { return nil }
+  UnsafeMutableRawBufferPointer(start: output.baseAddress, count: output.count).copyMemory(from: swapInput)
+  guard key.apply(bytes: output, nonce: nonceScratch, counter: 1) else { return nil }
+  return (metadata.logicalBytes, metadata.tagged)
+}
