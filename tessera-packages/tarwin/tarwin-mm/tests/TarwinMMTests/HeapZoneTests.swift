@@ -67,9 +67,9 @@ import Testing
   let memory = UnsafeMutableRawBufferPointer(start: p + 1, count: 2047)
   var slabs = [HeapSlab](repeating: HeapSlab(), count: 2)
   slabs.withUnsafeMutableBufferPointer { meta in
-    let tagged = HeapArena(storage: memory, metadata: meta, policy: .synchronousMTE)
-    let rejected = tagged == nil
-    #expect(rejected)
+    let missingRandomness = HeapArena(storage: memory, metadata: meta, policy: .synchronousMTE)
+    let missingRejected = missingRandomness == nil
+    #expect(missingRejected)
     guard var heap = HeapArena(storage: memory, metadata: meta, policy: .noHardwareTags) else {
       Issue.record("small arena setup")
       return
@@ -92,3 +92,47 @@ import Testing
     }
   }
 }
+
+@Test func mteHeapTagsAreRandomizedRetaggedAndChecked() {
+  let memory = UnsafeMutableRawPointer.allocate(byteCount: 1024, alignment: 1024)
+  defer { memory.deallocate() }
+  let raw = UnsafeMutableRawBufferPointer(start: memory, count: 1024)
+  var slabs = [HeapSlab](repeating: HeapSlab(), count: 1)
+  slabs.withUnsafeMutableBufferPointer { meta in
+    let draws: [UInt8] = [5, 7, 9]
+    var index = 0
+    guard var heap = HeapArena(
+      storage: raw, metadata: meta, policy: .synchronousMTE,
+      randomTag: {
+        defer { index += 1 }
+        return draws[min(index, draws.count - 1)]
+      }),
+      heap.provision(typeID: 77, sizeClass: 32, slots: 1)
+    else {
+      Issue.record("tagged heap setup")
+      return
+    }
+    guard let first = heap.allocate(size: 20, alignment: 16, typeID: 77) else {
+      Issue.record("tagged allocation")
+      return
+    }
+    let firstBits = UInt(bitPattern: first)
+    #expect(HeapTags.tagOf(firstBits) == 5)
+    let untagged = UnsafeMutableRawPointer(bitPattern: HeapTags.untag(firstBits))!
+    #expect(UnsafeRawBufferPointer(start: untagged, count: 32).allSatisfy { $0 == 0 })
+    let firstRelease = heap.free(first)
+    let repeatedRelease = heap.free(first)
+    #expect(firstRelease && !repeatedRelease)
+    guard let second = heap.allocate(size: 20, alignment: 16, typeID: 77) else {
+      Issue.record("tagged reuse")
+      return
+    }
+    let secondBits = UInt(bitPattern: second)
+    #expect(HeapTags.untag(secondBits) == HeapTags.untag(firstBits))
+    #expect(HeapTags.tagOf(secondBits) == 7)
+    let staleRelease = heap.free(first)
+    let secondRelease = heap.free(second)
+    #expect(!staleRelease && secondRelease)
+  }
+}
+

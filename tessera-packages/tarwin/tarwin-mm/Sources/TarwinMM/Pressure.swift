@@ -70,3 +70,95 @@ public func makeNonvolatile(_ state: inout PurgeState) -> Bool {
   state.lost = false
   return survived
 }
+
+public enum MemoryPressureLevel: UInt8, Equatable, Sendable {
+  case warning = 1
+  case critical = 2
+}
+
+/// Delivery order for one pressure level: cached first, then suspended,
+/// background, audio/media, visible and foreground. System-critical processes
+/// are outside pressure signalling. The level travels with the notice; this
+/// ordering is the kernel-side normative part, while LibTessera performs the
+/// user-space delivery.
+public func pressureSignalRank(_ band: UInt8) -> UInt8? {
+  guard (1...6).contains(band) else { return nil }
+  return 6 - band
+}
+
+public enum JetsamReason: UInt8, Equatable, Sendable {
+  case memoryPressure = 1
+  case footprintLimit = 2
+}
+
+public enum JetsamAction: Equatable, Sendable {
+  case none
+  case terminate(UInt64)
+  case panicMisconfigured
+}
+
+/// Called only after purge/compression/swap reclamation has failed to keep
+/// free memory above the critical threshold. System-critical candidates are
+/// invisible to selectVictim; therefore no victim at the critical threshold
+/// means the memory configuration itself is impossible and must panic.
+public func jetsamAction(
+  freeMemory: UInt64, criticalThreshold: UInt64, victim: PressureCandidate
+) -> JetsamAction {
+  guard freeMemory < criticalThreshold else { return .none }
+  if victim.koid != 0 { return .terminate(victim.koid) }
+  return .panicMisconfigured
+}
+
+public struct JetsamEvent: Equatable, Sendable {
+  public internal(set) var serial: UInt64
+  public internal(set) var koid: UInt64
+  public internal(set) var band: UInt8
+  public internal(set) var bytes: UInt64
+  public internal(set) var reason: JetsamReason
+
+  public init() {
+    serial = 0
+    koid = 0
+    band = 0
+    bytes = 0
+    reason = .memoryPressure
+  }
+}
+
+/// Bounded caller-owned jetsam evidence. Serials are monotonic and never
+/// rewritten when the table fills; failure to record is explicit rather than
+/// destroying older evidence.
+public struct JetsamEventLedger: ~Copyable {
+  private let entries: UnsafeMutableBufferPointer<JetsamEvent>
+  private var used = 0
+  private var nextSerial: UInt64 = 1
+
+  public init(entries: UnsafeMutableBufferPointer<JetsamEvent>) {
+    for i in entries.indices { entries[i] = JetsamEvent() }
+    self.entries = entries
+  }
+
+  public mutating func record(
+    koid: UInt64, band: UInt8, bytes: UInt64, reason: JetsamReason
+  ) -> UInt64? {
+    guard koid != 0, band > 0, band <= 6, used < entries.count, nextSerial != 0
+    else { return nil }
+    let serial = nextSerial
+    entries[used].serial = serial
+    entries[used].koid = koid
+    entries[used].band = band
+    entries[used].bytes = bytes
+    entries[used].reason = reason
+    used += 1
+    nextSerial = serial == .max ? 0 : serial + 1
+    return serial
+  }
+
+  public borrowing func event(_ serial: UInt64) -> JetsamEvent? {
+    for i in 0..<used where entries[i].serial == serial { return entries[i] }
+    return nil
+  }
+
+  public borrowing func count() -> Int { used }
+}
+

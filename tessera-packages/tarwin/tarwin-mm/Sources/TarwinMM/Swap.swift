@@ -16,7 +16,7 @@ public func swapAllowed(_ device: SwapDeviceClass) -> Bool {
 
 private func rotl(_ x: UInt32, _ n: UInt32) -> UInt32 { (x << n) | (x >> (32 - n)) }
 
-private func quarterRound(_ s: inout [UInt32], _ a: Int, _ b: Int, _ c: Int, _ d: Int) {
+private func quarterRound(_ s: inout InlineArray<16, UInt32>, _ a: Int, _ b: Int, _ c: Int, _ d: Int) {
   s[a] &+= s[b]
   s[d] = rotl(s[d] ^ s[a], 16)
   s[c] &+= s[d]
@@ -27,7 +27,7 @@ private func quarterRound(_ s: inout [UInt32], _ a: Int, _ b: Int, _ c: Int, _ d
   s[b] = rotl(s[b] ^ s[c], 7)
 }
 
-private func chachaRounds(_ input: [UInt32]) -> [UInt32] {
+private func chachaRounds(_ input: InlineArray<16, UInt32>) -> InlineArray<16, UInt32> {
   var x = input
   for _ in 0..<10 {
     quarterRound(&x, 0, 4, 8, 12)
@@ -48,13 +48,26 @@ private func load32(_ bytes: UnsafeMutableBufferPointer<UInt8>, _ offset: Int) -
 }
 
 private func hchacha20(key: UnsafeMutableBufferPointer<UInt8>, nonce: UnsafeMutableBufferPointer<UInt8>)
-  -> [UInt32]
+  -> InlineArray<8, UInt32>
 {
-  var state: [UInt32] = [0x6170_7865, 0x3320_646e, 0x7962_2d32, 0x6b20_6574]
-  for i in 0..<8 { state.append(load32(key, i * 4)) }
-  for i in 0..<4 { state.append(load32(nonce, i * 4)) }
+  var state = InlineArray<16, UInt32>(repeating: 0)
+  state[0] = 0x6170_7865
+  state[1] = 0x3320_646e
+  state[2] = 0x7962_2d32
+  state[3] = 0x6b20_6574
+  for i in 0..<8 { state[4 + i] = load32(key, i * 4) }
+  for i in 0..<4 { state[12 + i] = load32(nonce, i * 4) }
   let x = chachaRounds(state)
-  return [x[0], x[1], x[2], x[3], x[12], x[13], x[14], x[15]]
+  var output = InlineArray<8, UInt32>(repeating: 0)
+  output[0] = x[0]
+  output[1] = x[1]
+  output[2] = x[2]
+  output[3] = x[3]
+  output[4] = x[12]
+  output[5] = x[13]
+  output[6] = x[14]
+  output[7] = x[15]
+  return output
 }
 
 
@@ -68,7 +81,7 @@ public struct BootSwapKey: ~Copyable {
     self.key = key
   }
 
-  private func subkey(_ nonce: UnsafeMutableBufferPointer<UInt8>) -> [UInt32]? {
+  private func subkey(_ nonce: UnsafeMutableBufferPointer<UInt8>) -> InlineArray<8, UInt32>? {
     guard nonce.count == 24 else { return nil }
     return hchacha20(key: key, nonce: nonce)
   }
@@ -84,12 +97,16 @@ public struct BootSwapKey: ~Copyable {
     var offset = 0
     while offset < bytes.count {
       guard blockCounter != .max || offset == bytes.count else { return false }
-      var state: [UInt32] = [0x6170_7865, 0x3320_646e, 0x7962_2d32, 0x6b20_6574]
-      state.append(contentsOf: subkey)
-      state.append(blockCounter)
-      state.append(0)
-      state.append(load32(nonce, 16))
-      state.append(load32(nonce, 20))
+      var state = InlineArray<16, UInt32>(repeating: 0)
+      state[0] = 0x6170_7865
+      state[1] = 0x3320_646e
+      state[2] = 0x7962_2d32
+      state[3] = 0x6b20_6574
+      for i in 0..<8 { state[4 + i] = subkey[i] }
+      state[12] = blockCounter
+      state[13] = 0
+      state[14] = load32(nonce, 16)
+      state[15] = load32(nonce, 20)
       let mixed = chachaRounds(state)
       let count = min(64, bytes.count - offset)
       for i in 0..<count {

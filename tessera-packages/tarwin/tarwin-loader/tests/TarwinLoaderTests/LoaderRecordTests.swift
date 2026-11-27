@@ -488,6 +488,69 @@ final class LoaderRecordTests: XCTestCase {
     XCTAssertFalse(check(), "authenticated write overlaps a feature byte")
   }
 
+  func testApplyRelativeRelocationsIsRebasedAndAtomic() throws {
+    var records = Records()
+    for i in 0..<8 where i != 6 {
+      records.tables[i] = []
+      records.counts[i] = 0
+    }
+    records.tables[0] = le(0x20, 8) + le(7, 8)
+    records.counts[0] = 2
+    let serialized = records.serialized()
+    let directory = try XCTUnwrap(serialized.withUnsafeBytes {
+      inspectLoaderRecords($0, addressLimit: 0x100)
+    })
+    var memory = [UInt8](repeating: 0, count: 0x100)
+    func put(_ value: UInt64, _ at: Int) { memory[at..<(at + 8)] = le(value, 8)[...] }
+    func word(_ at: Int) -> UInt64 {
+      var value: UInt64 = 0
+      for i in 0..<8 { value |= UInt64(memory[at + i]) << UInt64(i * 8) }
+      return value
+    }
+    put(1, 0x20)
+    put(2, 0x28)
+    put(3, 0x30)
+    let applied = serialized.withUnsafeBytes { section in
+      memory.withUnsafeMutableBytes { memory in
+        applyRelativeRelocations(
+          directory, section: section, memory: memory, imageBase: 0x1000)
+      }
+    }
+    XCTAssertTrue(applied)
+    XCTAssertEqual(word(0x20), 0x1001)
+    XCTAssertEqual(word(0x28), 0x1002)
+    XCTAssertEqual(word(0x30), 0x1003)
+
+    memory = [UInt8](repeating: 0, count: 0x100)
+    put(1, 0x20)
+    put(2, 0x28)
+    put(UInt64.max, 0x30)
+    let overflow = serialized.withUnsafeBytes { section in
+      memory.withUnsafeMutableBytes { memory in
+        applyRelativeRelocations(
+          directory, section: section, memory: memory, imageBase: 0x1000)
+      }
+    }
+    XCTAssertFalse(overflow)
+    XCTAssertEqual(word(0x20), 1, "late overflow must not leave earlier writes behind")
+    XCTAssertEqual(word(0x28), 2)
+    XCTAssertEqual(word(0x30), UInt64.max)
+
+    records.tables[0] = le(0x100, 8)
+    records.counts[0] = 1
+    let outside = records.serialized()
+    let outsideDirectory = try XCTUnwrap(outside.withUnsafeBytes {
+      inspectLoaderRecords($0, addressLimit: UInt64.max)
+    })
+    let outOfRange = outside.withUnsafeBytes { section in
+      memory.withUnsafeMutableBytes { memory in
+        applyRelativeRelocations(
+          outsideDirectory, section: section, memory: memory, imageBase: 0x1000)
+      }
+    }
+    XCTAssertFalse(outOfRange)
+  }
+
   func testTruncatedOrExtendedRecords() {
     for i in 0..<8 {
       let original = Records()
