@@ -58,6 +58,12 @@ final class TvGpuDeviceLaneBindingTests: XCTestCase {
     let surface: TvGpuInterfaceImage
   }
 
+  private struct OpenedPreSurface: ~Copyable {
+    let ram: BindingRam
+    var guest: TvGpuGuestEndpoint
+    var service: TvGpuPreSurfaceServiceLane<BindingInterrupt>
+  }
+
   private func open(surfaceOffset: Int = 0x10_000, surfaceBytes: UInt64 = 4096) -> Opened? {
     guard let ram = BindingRam(), let negotiation = tvGpuTestNegotiation(),
       let commandBytes = TvGpuTransportLayout.commandBytes(capacity: negotiation.commandCapacity),
@@ -90,6 +96,152 @@ final class TvGpuDeviceLaneBindingTests: XCTestCase {
       memory: { base, count in ram.span(base: base, count: count) })
     else { return nil }
     return Opened(ram: ram, guest: consume guest, service: consume service, surface: surface)
+  }
+
+  private func openPreSurface(wire: [UInt8], extraWire: [UInt8]? = nil) -> OpenedPreSurface? {
+    guard let ram = BindingRam(), let negotiation = tvGpuTestNegotiation(),
+      let commandBytes = TvGpuTransportLayout.commandBytes(capacity: negotiation.commandCapacity),
+      let receiptBytes = TvGpuTransportLayout.receiptBytes(capacity: negotiation.receiptCapacity)
+    else { return nil }
+    let commandBase = ram.ramBase + 0x1000
+    let receiptBase = ram.ramBase + 0x8000
+    let commandMemory = ram.buffer(offset: 0x1000, count: commandBytes)
+    let receiptMemory = ram.buffer(offset: 0x8000, count: receiptBytes)
+    guard var guest = TvGpuGuestEndpoint.initialize(
+      commandMemory: commandMemory, receiptMemory: receiptMemory,
+      negotiation: negotiation)
+    else { return nil }
+    var wrote = TvGpuRingWrite.malformed
+    wire.withUnsafeBytes { bytes in wrote = guest.submitCommand(bytes) }
+    guard wrote == .written else { return nil }
+    if let extraWire {
+      extraWire.withUnsafeBytes { bytes in wrote = guest.submitCommand(bytes) }
+      guard wrote == .written else { return nil }
+    }
+    let commandScratch = ram.memory.advanced(by: 0x28_000)
+    let completionScratch = ram.memory.advanced(by: 0x28_040)
+    guard let service = TvGpuDeviceLaneBinding.openPreSurfaceServiceLane(
+      negotiation: negotiation,
+      commandRingBase: commandBase,
+      receiptRingBase: receiptBase,
+      pageBytes: 4096,
+      commandScratch: UnsafeMutableRawBufferPointer(start: commandScratch, count: 64),
+      completionScratch: UnsafeMutableRawBufferPointer(start: completionScratch, count: 64),
+      interrupt: BindingInterrupt(),
+      memory: { base, count in ram.span(base: base, count: count) })
+    else { return nil }
+    return OpenedPreSurface(ram: ram, guest: consume guest, service: consume service)
+  }
+
+  private func preSurfaceGrant(surface: UInt64 = 19) -> MosaicGrant? {
+    MosaicGrant(
+      client: 5, context: 44, compositor: 9, epoch: 7, surface: surface,
+      width: 4, height: 4, chargedBytes: 4096)
+  }
+
+  func testPreSurfaceCommandIsFailedExactlyWithoutExecution() {
+    guard let grant = preSurfaceGrant() else { return XCTFail("grant rejected") }
+    let wire = bindingClear(grant: grant, serial: 31, color: 0xff20_1040)
+    guard var opened = openPreSurface(wire: wire) else {
+      return XCTFail("pre-surface binding rejected canonical ring work")
+    }
+    _ = opened.service.accessDoorbell(.store, offset: 0, bytes: 4)
+    let poll = opened.service.service()
+    XCTAssertTrue(poll.consumedEdge)
+    XCTAssertEqual(poll.command, .rejected)
+    XCTAssertEqual(poll.completion, .published)
+    XCTAssertTrue(opened.service.isQuarantined)
+    XCTAssertEqual(opened.service.withInterrupt { $0.raises }, 1)
+
+    var receiptBytes = [UInt8](repeating: 0, count: 64)
+    let read = receiptBytes.withUnsafeMutableBytes { opened.guest.pollReceipt(into: $0) }
+    XCTAssertEqual(read, .copied)
+    let receipt = receiptBytes.withUnsafeBytes { MosaicReceipt(slotBuffer: $0) }
+    XCTAssertEqual(receipt?.phase, .failed)
+    XCTAssertEqual(receipt?.epoch, grant.epoch)
+    XCTAssertEqual(receipt?.serial, 31)
+    XCTAssertEqual(receipt?.surface, grant.surface)
+    XCTAssertEqual(opened.service.service().command, .empty)
+  }
+
+  func testPreSurfaceCommandWithAWrongLaneEpochIsTransportCorruption() {
+    guard let grant = preSurfaceGrant() else { return XCTFail("grant rejected") }
+    var wire = bindingClear(grant: grant, serial: 35, color: 0xff20_1040)
+    put(9, bytes: 8, at: 8, into: &wire)
+    guard var opened = openPreSurface(wire: wire) else {
+      return XCTFail("pre-surface binding rejected ring work")
+    }
+    let poll = opened.service.service()
+    XCTAssertEqual(poll.command, .transportFault)
+    XCTAssertEqual(poll.completion, .transportFault)
+    var receiptBytes = [UInt8](repeating: 0, count: 64)
+    XCTAssertEqual(
+      receiptBytes.withUnsafeMutableBytes { opened.guest.pollReceipt(into: $0) }, .empty)
+  }
+
+  func testPreSurfaceDoorbellViolationStillFailsTheRingedCommandExactly() {
+    guard let grant = preSurfaceGrant() else { return XCTFail("grant rejected") }
+    let wire = bindingClear(grant: grant, serial: 37, color: 0xff20_1040)
+    guard var opened = openPreSurface(wire: wire) else {
+      return XCTFail("pre-surface binding rejected ring work")
+    }
+    XCTAssertEqual(opened.service.accessDoorbell(.store, offset: 4, bytes: 4), .violation)
+    XCTAssertTrue(opened.service.isQuarantined)
+    XCTAssertEqual(opened.service.pendingCompletion, nil)
+    XCTAssertEqual(opened.service.withInterrupt { $0.raises }, 1)
+    var receiptBytes = [UInt8](repeating: 0, count: 64)
+    XCTAssertEqual(
+      receiptBytes.withUnsafeMutableBytes { opened.guest.pollReceipt(into: $0) }, .copied)
+    let receipt = receiptBytes.withUnsafeBytes { MosaicReceipt(slotBuffer: $0) }
+    XCTAssertEqual(receipt?.phase, .failed)
+    XCTAssertEqual(receipt?.serial, 37)
+  }
+
+  func testMalformedPreSurfaceBytesAreTransportCorruptionWithoutAReceipt() {
+    guard var opened = openPreSurface(wire: [UInt8](repeating: 0, count: 64)) else {
+      return XCTFail("pre-surface binding rejected ring work")
+    }
+    let poll = opened.service.service()
+    XCTAssertEqual(poll.command, .transportFault)
+    XCTAssertEqual(poll.completion, .transportFault)
+    XCTAssertTrue(opened.service.isQuarantined)
+    XCTAssertEqual(opened.service.withInterrupt { $0.raises }, 0)
+    var receiptBytes = [UInt8](repeating: 0, count: 64)
+    let read = receiptBytes.withUnsafeMutableBytes { opened.guest.pollReceipt(into: $0) }
+    XCTAssertEqual(read, .empty)
+  }
+
+  func testPreSurfaceFailureConsumesOnlyTheFirstCommand() {
+    guard let grant = preSurfaceGrant() else { return XCTFail("grant rejected") }
+    let first = bindingClear(grant: grant, serial: 41, color: 0xff00_00ff)
+    let second = bindingClear(grant: grant, serial: 42, color: 0xff00_ff00)
+    guard var opened = openPreSurface(wire: first, extraWire: second) else {
+      return XCTFail("pre-surface binding rejected two commands")
+    }
+    XCTAssertEqual(opened.service.service().command, .rejected)
+    XCTAssertTrue(opened.service.isQuarantined)
+    XCTAssertEqual(opened.service.service().command, .empty)
+    var receiptBytes = [UInt8](repeating: 0, count: 64)
+    XCTAssertEqual(
+      receiptBytes.withUnsafeMutableBytes { opened.guest.pollReceipt(into: $0) }, .copied)
+    XCTAssertEqual(
+      receiptBytes.withUnsafeMutableBytes { opened.guest.pollReceipt(into: $0) }, .empty)
+  }
+
+  func testPreSurfaceRevokeFailsARingedCommandWithoutExecutingIt() {
+    guard let grant = preSurfaceGrant() else { return XCTFail("grant rejected") }
+    let wire = bindingClear(grant: grant, serial: 51, color: 0xff00_00ff)
+    guard var opened = openPreSurface(wire: wire) else {
+      return XCTFail("pre-surface binding rejected ring work")
+    }
+    XCTAssertEqual(opened.service.revoke(), .published)
+    XCTAssertFalse(opened.service.doorbellOpen)
+    XCTAssertEqual(opened.service.withInterrupt { $0.raises }, 1)
+    var receiptBytes = [UInt8](repeating: 0, count: 64)
+    XCTAssertEqual(
+      receiptBytes.withUnsafeMutableBytes { opened.guest.pollReceipt(into: $0) }, .copied)
+    let receipt = receiptBytes.withUnsafeBytes { MosaicReceipt(slotBuffer: $0) }
+    XCTAssertEqual(receipt?.serial, 51)
   }
 
   func testBindingOpensExactRegisteredMemoryAndPresents() {

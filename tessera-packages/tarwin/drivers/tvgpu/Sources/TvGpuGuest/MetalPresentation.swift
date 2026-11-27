@@ -111,6 +111,43 @@ public struct MetalSurfaceCommand: Equatable, Sendable {
   }
 }
 
+/// The exact frame identity of a copied wire command before any trusted
+/// grant is known. This is not command admission: it only distinguishes a
+/// well-formed profile-1 command from transport corruption so the device can
+/// give the named frame exact failure ownership when no surface registration
+/// exists. Geometry and operation authority still require the trusted grant.
+struct TvGpuWireCommand: Equatable, Sendable {
+  let epoch, serial, surface: UInt64
+
+  init?(buffer b: UnsafeRawBufferPointer) {
+    guard b.count == 64, getWord(b, 0, 4) == 0x3153_4d54, getWord(b, 4, 2) == 1,
+      getWord(b, 60, 4) == 0
+    else { return nil }
+    let epoch = getWord(b, 8, 8)
+    let serial = getWord(b, 16, 8)
+    let surface = getWord(b, 24, 8)
+    let deadline = getWord(b, 40, 8)
+    let width = getWord(b, 52, 4)
+    let height = getWord(b, 56, 4)
+    let image = getWord(b, 32, 8)
+    let color = getWord(b, 48, 4)
+    guard epoch != 0, serial != 0, surface != 0, deadline != 0,
+      width >= 1, width <= 16_384, height >= 1, height <= 16_384
+    else { return nil }
+    switch getWord(b, 6, 2) {
+    case 1:
+      guard image == 0 else { return nil }
+    case 2:
+      guard image != 0, color == 0 else { return nil }
+    default:
+      return nil
+    }
+    self.epoch = epoch
+    self.serial = serial
+    self.surface = surface
+  }
+}
+
 public enum MosaicPhase: UInt16, Sendable {
   case rendered = 1
   case released = 2
@@ -124,6 +161,19 @@ public struct MosaicReceipt: Equatable, Sendable {
     epoch = command.epoch
     serial = command.serial
     surface = command.surface
+  }
+
+  /// Internal construction for the device-side failure path that has already
+  /// validated a copied wire command but has no trusted grant from which a
+  /// `MetalSurfaceCommand` can be formed. Clients cannot use this to mint
+  /// completion authority: it is not public, and the value remains only wire
+  /// evidence until release-published by the device endpoint.
+  init?(phase: MosaicPhase, epoch: UInt64, serial: UInt64, surface: UInt64) {
+    guard epoch != 0, serial != 0, surface != 0 else { return nil }
+    self.phase = phase
+    self.epoch = epoch
+    self.serial = serial
+    self.surface = surface
   }
   #if !hasFeature(Embedded)
     public var bytes: [UInt8] {
