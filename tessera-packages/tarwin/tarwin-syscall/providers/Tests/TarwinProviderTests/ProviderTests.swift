@@ -108,6 +108,7 @@ private final class PropertyContext: ObjectPropertyContext {
   var rights: UInt64 = TarwinRights.inspect | TarwinRights.setProperty
   var fault = false
   var infoPayload: [UInt8] = [1, 2, 3, 4]
+  var events: [String] = []
   let source = KoidSource()
   let object = UnsafeMutablePointer<ObjectHeader>.allocate(capacity: 1)
   init() {
@@ -121,6 +122,7 @@ private final class PropertyContext: ObjectPropertyContext {
     object.deallocate()
   }
   func readBytes(from address: UInt64, into dest: UnsafeMutableRawBufferPointer) -> Bool {
+    events.append("read")
     guard !fault, address >= userRange.lowerBound,
       UInt64(dest.count) <= userRange.upperBound - address
     else { return false }
@@ -136,9 +138,16 @@ private final class PropertyContext: ObjectPropertyContext {
     for i in bytes.indices { memory[offset + i] = bytes[i] }
     return true
   }
+  func checkObject(named: UInt64, need: UInt64) -> ObjectLookup<Void> {
+    events.append("resolve")
+    guard named == 7 else { return .invalidHandle }
+    guard rights & need == need else { return .accessDenied }
+    return .value(())
+  }
   func withObject<R>(
     named: UInt64, need: UInt64, _ body: (UnsafePointer<ObjectHeader>) -> R
   ) -> ObjectLookup<R> {
+    events.append("resolve")
     guard named == 7 else { return .invalidHandle }
     guard rights & need == need else { return .accessDenied }
     return .value(body(UnsafePointer(object)))
@@ -306,6 +315,20 @@ final class ProviderTests: XCTestCase {
       calls.invoke(number: TarwinCall.objectSetName, words: $0)
     }
     XCTAssertEqual(missing.code, 2)
+    c.events = []
+    c.memory[0] = 0xc0; c.memory[1] = 0x80
+    let deniedBeforeCopy = [UInt64(7), 0x1000, 2].withUnsafeBufferPointer {
+      calls.invoke(number: TarwinCall.objectSetName, words: $0)
+    }
+    XCTAssertEqual(deniedBeforeCopy.code, 4)
+    XCTAssertEqual(c.events, ["resolve"])
+    c.rights |= TarwinRights.setProperty
+    c.events = []
+    let badUTF8 = [UInt64(7), 0x1000, 2].withUnsafeBufferPointer {
+      calls.invoke(number: TarwinCall.objectSetName, words: $0)
+    }
+    XCTAssertEqual(badUTF8.code, 1)
+    XCTAssertEqual(c.events, ["resolve", "read"])
   }
   func testObjectInfoWritesTopicAndReportsRequiredSize() {
     let c = PropertyContext()

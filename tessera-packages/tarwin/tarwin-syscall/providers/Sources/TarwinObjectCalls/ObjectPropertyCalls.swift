@@ -25,6 +25,7 @@ public protocol ObjectPropertyContext {
   mutating func writeBytes(to: UInt64, from: UnsafeRawBufferPointer) -> Bool
   /// Resolve under the table read epoch and pin the object for body. `need`
   /// is the complete generic-rights mask required by the call.
+  mutating func checkObject(named: UInt64, need: UInt64) -> ObjectLookup<Void>
   mutating func withObject<R>(
     named: UInt64, need: UInt64, _ body: (UnsafePointer<ObjectHeader>) -> R
   ) -> ObjectLookup<R>
@@ -74,15 +75,23 @@ public struct ObjectPropertyCalls<C: ObjectPropertyContext>: CallProvider {
     else { return Self.error(1) }
     var storage: (UInt64, UInt64, UInt64, UInt64, UInt64, UInt64, UInt64, UInt64) =
       (0, 0, 0, 0, 0, 0, 0, 0)
+    // §9.3.2: resolve rights before any user-memory access.
+    let precheck = context.checkObject(named: name, need: TarwinRights.setProperty)
+    if case .value = precheck {} else {
+      switch precheck {
+      case .invalidHandle: return Self.error(2)
+      case .wrongType: return Self.error(3)
+      case .accessDenied: return Self.error(4)
+      case .value: preconditionFailure()
+      }
+    }
     let valid = withUnsafeMutableBytes(of: &storage) { raw -> Bool in
       let exact = UnsafeMutableRawBufferPointer(rebasing: raw[..<Int(count)])
       guard count == 0 || context.readBytes(from: address, into: exact) else { return false }
       return validUTF8(UnsafeRawBufferPointer(exact))
     }
     guard valid else { return Self.error(1) }
-    let lookup: ObjectLookup<Void> = context.withObject(
-      named: name, need: TarwinRights.setProperty
-    ) { object in
+    let lookup: ObjectLookup<Void> = context.withObject(named: name, need: TarwinRights.setProperty) { object in
       withUnsafeBytes(of: storage) { raw in
         object.pointee.setDiagnosticName(UnsafeRawBufferPointer(rebasing: raw[..<Int(count)]))
       }

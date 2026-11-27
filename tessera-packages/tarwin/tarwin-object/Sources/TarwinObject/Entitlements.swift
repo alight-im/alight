@@ -11,6 +11,8 @@ public enum TarwinEntitlement {
   public static let schedulingRealtime: UInt64 = 1 << 6
   public static let memoryExtendedLimit: UInt64 = 1 << 7
   public static let specifiedMask: UInt64 = 0xff
+  public static let emberMask: UInt64 = 0xffff_ffff_0000_0000
+  public static let validMask: UInt64 = specifiedMask | emberMask
 
   /// Ember entitlements are queried by GPU drivers rather than interpreted by
   /// the kernel. The upper 32 bits keep them distinct from kernel gates.
@@ -21,12 +23,12 @@ public enum TarwinEntitlement {
 
   /// A process's effective set is the intersection required by Tarwin §9.5.
   public static func effective(executable: UInt64, jobCeiling: UInt64) -> UInt64 {
-    executable & jobCeiling
+    executable & jobCeiling & validMask
   }
 
   /// Every required bit must survive the executable/job intersection. A zero
   /// requirement is rejected so a caller cannot accidentally omit a check.
   public static func permits(required: UInt64, executable: UInt64, jobCeiling: UInt64) -> Bool {
-    required != 0 && effective(executable: executable, jobCeiling: jobCeiling) & required == required
+    required != 0 && (effective(executable: executable, jobCeiling: jobCeiling) & required) == required
   }
 }
