@@ -26,7 +26,7 @@ import VirtioFuzz
 public func fuzzDrivers() -> [FuzzDriver] {
   [
     FuzzDriver(ImageFuzz.self), FuzzDriver(ImagePagingFuzz.self),
-    FuzzDriver(SyscallEntryFuzz.self), FuzzDriver(MemoryCallFuzz.self), FuzzDriver(NetFuzz.self), FuzzDriver(TcpStreamFuzz.self), FuzzDriver(FileSystemFuzz.self), FuzzDriver(HypervisorFuzz.self), FuzzDriver(VMXGuestFuzz.self), FuzzDriver(SVMExitFuzz.self), FuzzDriver(SystemExitFuzz.self), FuzzDriver(DirtyBitmapFuzz.self), FuzzDriver(RingPeerFuzz.self),
+    FuzzDriver(SyscallEntryFuzz.self), FuzzDriver(MemoryCallFuzz.self), FuzzDriver(NetFuzz.self), FuzzDriver(TcpStreamFuzz.self), FuzzDriver(NetFilterFuzz.self), FuzzDriver(FileSystemFuzz.self), FuzzDriver(HypervisorFuzz.self), FuzzDriver(VMXGuestFuzz.self), FuzzDriver(SVMExitFuzz.self), FuzzDriver(SystemExitFuzz.self), FuzzDriver(DirtyBitmapFuzz.self), FuzzDriver(RingPeerFuzz.self),
     FuzzDriver(HardeningFuzz.self), FuzzDriver(PanicFuzz.self), FuzzDriver(ProbeFuzz.self), FuzzDriver(ProbeVerifierFuzz.self), FuzzDriver(BootFuzz.self),
     FuzzDriver(UpdateFuzz.self), FuzzDriver(AcpiFuzz.self), FuzzDriver(PciConfigFuzz.self),
     FuzzDriver(HidFuzz.self), FuzzDriver(InputRingFuzz.self), FuzzDriver(VirtioGuestFuzz.self),
