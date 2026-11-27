@@ -100,6 +100,15 @@ public struct ChannelReceiveCalls<Space: ChannelNamespace, Memory: ChannelUserOu
       let names = span(words[3], nameCount * 8, within: memory.userRange),
       !bytes.overlaps(names)
     else { return failure(1) }
+    // §9.3.2: prove the channel's type and Read right before pinning or
+    // resolving writable user pages. access resolves again under the locks.
+    let preflight = space.withPair(named: name) { pair, table in
+      switch resolveEnd(name, need: 1 << 2, pair: pair, table: table) {
+      case .denied(let code): return failure(code)
+      case .found: return CallResult()
+      }
+    }
+    guard preflight.status == 0 else { return preflight }
     return memory.withWritable(bytes: bytes, names: names) { b, h in
       guard b.count == Int(byteCount), h.count == Int(nameCount) else { return failure(1) }
       return Self.access(name, space: &space, output: (b, h))
