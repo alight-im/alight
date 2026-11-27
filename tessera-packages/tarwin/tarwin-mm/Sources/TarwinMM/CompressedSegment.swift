@@ -12,6 +12,7 @@ public struct CompressedSlot: IntrusiveNode {
   fileprivate var tagged = false
   fileprivate var codec = CompressedCodec.lz4Reclaim
   fileprivate var references: UInt32 = 0
+  fileprivate var accessAge: UInt8 = 0
   public init() {}
 }
 
@@ -69,6 +70,7 @@ public struct CompressedSegment: ~Copyable {
     slots[i].tagged = tagged
     slots[i].codec = codec
     slots[i].references = 1
+    slots[i].accessAge = 255
     usedBytes += Int(result.count)
     return CompressedPage(segment: id, serial: serial, slot: i, storedBytes: result.count)
   }
@@ -150,10 +152,41 @@ public struct CompressedSegment: ~Copyable {
     let logical = frameBytes(UInt64(storage.count), tagged: tagged)
     guard frame.byteCount() == logical else { return false }
     let source = SegmentBytes(bytes: .init(start: storage.baseAddress! + s.offset, count: s.size))
+    let restored: Bool
     if s.codec == .lz4Reclaim {
-      return decompressPage(source, stored: UInt64(s.size), output: &frame, logical: logical)
+      restored = decompressPage(source, stored: UInt64(s.size), output: &frame, logical: logical)
+    } else {
+      restored = zstdDecompress(source, stored: UInt64(s.size), output: &frame, logical: logical)
     }
-    return zstdDecompress(source, stored: UInt64(s.size), output: &frame, logical: logical)
+    // A successful restore is use of the data: the block turns hot for the
+    // background compactor even when other referencers keep it compressed.
+    if restored { slots[ref.slot].accessAge = 255 }
+    return restored
+  }
+
+  /// §13.6 long-unused tracking for the background compactor: the same
+  /// saturating-halving aging as resident frames. The aging scan runs on the
+  /// reclamation epoch; swap write-out is not use and never refreshes age.
+  public borrowing func ageCompressedBlocks() {
+    for i in slots.indices where slots[i].references != 0 {
+      slots[i].accessAge >>= 1
+    }
+  }
+
+  /// Coldest reclaim-path block eligible for zstd recompression. zstd blocks
+  /// already carry the background codec and never recompress again.
+  public borrowing func recompressCandidate(coldThreshold: UInt8) -> CompressedPage? {
+    var best: (slot: Int, age: UInt8)? = nil
+    for i in slots.indices
+    where slots[i].references != 0 && slots[i].codec == .lz4Reclaim
+      && slots[i].accessAge <= coldThreshold
+    {
+      if best == nil || slots[i].accessAge < best!.age { best = (i, slots[i].accessAge) }
+    }
+    guard let found = best else { return nil }
+    return CompressedPage(
+      segment: id, serial: slots[found.slot].serial, slot: found.slot,
+      storedBytes: UInt64(slots[found.slot].size))
   }
 
   /// Compressed blocks are immutable, so object clones may share one block.

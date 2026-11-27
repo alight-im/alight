@@ -508,6 +508,35 @@ final class ProviderTests: XCTestCase {
     XCTAssertEqual(badUTF8.code, 1)
     XCTAssertEqual(c.events, ["resolve", "read"])
   }
+  func testDebugBreakAndAttachmentReport() {
+    final class Context: DebugCallContext {
+      var attached = false
+      var breaks = 0
+      func breakIntoDebugger() { breaks += 1 }
+      func debuggerAttached() -> Bool { attached }
+    }
+    let c = Context()
+    var calls = DebugCalls(context: c)
+    let brk = [UInt64]().withUnsafeBufferPointer {
+      calls.invoke(number: TarwinCall.debugBreak, words: $0)
+    }
+    XCTAssertEqual(brk.code, 0)
+    XCTAssertEqual(c.breaks, 1)
+    let unattached = [UInt64]().withUnsafeBufferPointer {
+      calls.invoke(number: TarwinCall.debugIsAttached, words: $0)
+    }
+    XCTAssertEqual(unattached.first, 0)
+    c.attached = true
+    let attached = [UInt64]().withUnsafeBufferPointer {
+      calls.invoke(number: TarwinCall.debugIsAttached, words: $0)
+    }
+    XCTAssertEqual(attached.first, 1)
+    let bad = [UInt64(1)].withUnsafeBufferPointer {
+      calls.invoke(number: TarwinCall.debugBreak, words: $0)
+    }
+    XCTAssertEqual(bad.code, 1)
+  }
+
   func testRandomFillChunksExactlyAndValidatesUserRange() {
     let c = RandomTestContext()
     var calls = RandomCalls(context: c)

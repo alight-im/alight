@@ -162,3 +162,23 @@ public struct JetsamEventLedger: ~Copyable {
   public borrowing func count() -> Int { used }
 }
 
+public enum ReclaimMechanism: UInt8, Equatable, Sendable {
+  case purgeVolatile = 0
+  case compress = 1
+  case swap = 2
+  case exhausted = 3
+}
+
+/// §13.10.3 reclamation order: purging first, then compression, then swap
+/// where the device class allows it. `exhausted` is the exact precondition
+/// for jetsam escalation; the caller must not skip ahead while an earlier
+/// mechanism can still reclaim memory.
+public func reclaimMechanism(
+  volatileAvailable: Bool, compressibleAvailable: Bool, swappableAvailable: Bool,
+  device: SwapDeviceClass
+) -> ReclaimMechanism {
+  if volatileAvailable { return .purgeVolatile }
+  if compressibleAvailable { return .compress }
+  if swappableAvailable && swapAllowed(device) { return .swap }
+  return .exhausted
+}

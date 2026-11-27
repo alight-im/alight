@@ -785,6 +785,41 @@ public struct MemoryObjectSpace: ~Copyable {
     return true
   }
 
+  /// First object with volatile pages eligible for reclamation. The purge
+  /// step of §13.10 runs before compression, so the reclaim scan finds any
+  /// volatile object that still holds memory in any backing state.
+  public borrowing func volatileReclaimCandidate() -> MemoryObjectHandle? {
+    for object in objects.indices {
+      if objects[object].kind == .empty || !objects[object].purge.isVolatile { continue }
+      for page in 0..<objects[object].pages {
+        let entry = entries[entryIndex(object, page: page)]
+        if entry.page >= 0 || entry.compressed != nil || entry.swapSlot >= 0 {
+          return MemoryObjectHandle(slot: object, generation: objects[object].generation)
+        }
+      }
+    }
+    return nil
+  }
+
+  /// First compressed page eligible for swap-out: privately held compressed
+  /// blocks only, matching `swapOutCompressedPage`. §13.7 swaps the coldest
+  /// compressed segments; within this fixed model the scan order is the
+  /// segment publication order of the caller's pool.
+  public borrowing func swapCandidate(pool: borrowing CompressedSegment) -> (
+    handle: MemoryObjectHandle, page: Int
+  )? {
+    for object in objects.indices {
+      if objects[object].kind != .anonymous && objects[object].kind != .clone { continue }
+      for page in 0..<objects[object].pages {
+        let entry = entries[entryIndex(object, page: page)]
+        if let compressed = entry.compressed, pool.references(compressed) == 1 {
+          return (MemoryObjectHandle(slot: object, generation: objects[object].generation), page)
+        }
+      }
+    }
+    return nil
+  }
+
   /// Coldest compression candidate across the space: an exclusively owned,
   /// unpinned resident page of an anonymous or clone object whose access age
   /// is at most `coldThreshold`. Shared, pinned, compressed, swapped,
