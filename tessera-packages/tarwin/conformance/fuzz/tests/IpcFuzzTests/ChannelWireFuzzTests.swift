@@ -49,3 +49,37 @@ import Testing
   }
   #expect(checked > 0)
 }
+
+@Test func serviceCallSeedsExposeNoDefects() {
+  for seed in ServiceCallFuzz.seeds() {
+    let evaluation = ServiceCallFuzz.evaluate(seed)
+    #expect(evaluation.failures.isEmpty, Comment(rawValue: "\(evaluation.failures)"))
+  }
+}
+
+@Test func serviceCallSeedsReachLifecyclePaths() {
+  var sawValidRequest = false
+  var sawReceive = false
+  var sawReply = false
+  for seed in ServiceCallFuzz.seeds() {
+    let evaluation = ServiceCallFuzz.evaluate(seed)
+    sawValidRequest = sawValidRequest || evaluation.edges.contains("wire:valid-request")
+    sawReceive = sawReceive || evaluation.edges.contains("receive:accepted")
+    sawReply = sawReply || evaluation.edges.contains("reply:accepted")
+  }
+  #expect(sawValidRequest)
+  #expect(sawReceive)
+  #expect(sawReply)
+}
+
+@Test func serviceCallMutatedSeedsExposeNoDefects() {
+  var random = FuzzRandom(seed: 0x5e27_1cec_a117)
+  for seed in ServiceCallFuzz.seeds() {
+    for mutation in FuzzMutation.allCases {
+      var bytes = seed
+      mutate(&bytes, mutation, other: seed, limit: ServiceCallFuzz.maximumInputBytes, random: &random)
+      let evaluation = ServiceCallFuzz.evaluate(bytes)
+      #expect(evaluation.failures.isEmpty, Comment(rawValue: "\(mutation): \(evaluation.failures)"))
+    }
+  }
+}
