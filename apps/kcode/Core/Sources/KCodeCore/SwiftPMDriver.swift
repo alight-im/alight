@@ -935,17 +935,33 @@ public struct SwiftPMDriver: Sendable {
     let manifest = try await manifest(for: request.package, using: request)
     let runRequest = try runRequest(for: request, manifest: manifest)
     let kiosModules = try await resolvableKiosModules(for: runRequest, manifest: manifest)
+    var productsBeforeBuild: URL?
+    if !kiosModules.linkerArchives.isEmpty {
+      productsBeforeBuild = try await binPath(for: runRequest)
+    }
 
     if Self.usesMacCatalystRunBundle(for: runRequest) {
       let plan = try macCatalystRunPlan(
         for: runRequest, arguments: programArguments, kiosModules: kiosModules)
+      if let productsBeforeBuild {
+        try KiosLinkedExecutableInvalidation.removeStaleExecutable(
+          named: plan.executableName,
+          in: productsBeforeBuild,
+          linkerArchives: kiosModules.linkerArchives,
+          report: { console($0) })
+      }
       console(plan.buildCommand.display)
       let buildStatus = try await ProcessRunner.run(plan.buildCommand) { console($0) }
       guard buildStatus == 0 else {
         throw KCodeError.commandFailed(command: plan.buildCommand.display, status: buildStatus)
       }
 
-      let products = try await binPath(for: runRequest)
+      let products: URL
+      if let productsBeforeBuild {
+        products = productsBeforeBuild
+      } else {
+        products = try await binPath(for: runRequest)
+      }
       let builtExecutable = products.appending(path: plan.executableName)
       guard FileManager.default.isExecutableFile(atPath: builtExecutable.path) else {
         throw KCodeError.artifactMissing("the executable `\(plan.executableName)` at \(builtExecutable.path)")
@@ -966,11 +982,24 @@ public struct SwiftPMDriver: Sendable {
       return
     }
 
+    if let productsBeforeBuild,
+       let executableName = runRequest.product ?? runRequest.target {
+      try KiosLinkedExecutableInvalidation.removeStaleExecutable(
+        named: executableName,
+        in: productsBeforeBuild,
+        linkerArchives: kiosModules.linkerArchives,
+        report: { console($0) })
+    }
     var command = try runCommand(
       for: runRequest, arguments: programArguments,
       kiosModules: kiosModules)
     if kiosTree(for: runRequest) != nil {
-      let products = try await binPath(for: runRequest)
+      let products: URL
+      if let productsBeforeBuild {
+        products = productsBeforeBuild
+      } else {
+        products = try await binPath(for: runRequest)
+      }
       try await addKiosRuntimeEnvironment(to: &command, for: runRequest, products: products)
     }
     console(command.display)
