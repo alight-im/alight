@@ -75,6 +75,20 @@ final class RxCompletionRetriesTests: XCTestCase {
     }
   }
 
+  func testRemoveAllForgetsEveryRetry() {
+    withTable(queues: 2, slotsPerQueue: 2) { table in
+      XCTAssertTrue(table.insert(0, id: 1))
+      XCTAssertTrue(table.insert(1, id: 1))
+      XCTAssertEqual(table.count, 2)
+      table.removeAll()
+      XCTAssertEqual(table.count, 0)
+      XCTAssertFalse(table.contains(0, id: 1))
+      XCTAssertFalse(table.contains(1, id: 1))
+      XCTAssertTrue(table.insert(0, id: 2))
+      XCTAssertTrue(table.insert(1, id: 2))
+    }
+  }
+
   func testFormattingRejectsBadGeometryAndShortStorage() {
     XCTAssertNil(RxCompletionRetries.storageWords(queues: 0, slotsPerQueue: 1))
     XCTAssertNil(RxCompletionRetries.storageWords(queues: 1, slotsPerQueue: 0))
