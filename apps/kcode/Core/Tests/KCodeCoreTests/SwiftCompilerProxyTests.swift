@@ -225,6 +225,101 @@ struct SwiftCompilerProxyTests {
     #expect(!host.contains("CryptoKit=Crypto"))
   }
 
+  @Test func dependencyCompilesReceiveTheirMissingCoreFoundationAndSecurityImports() {
+    let x509 = SwiftCompilerProxy.transformArguments(
+      [
+        "-module-name", "X509",
+        "-target", "arm64-apple-ios27.0-macabi",
+        "-DKIOS_OPEN_SOURCE_FOUNDATION",
+        "-module-alias", "Security=KSecurity",
+      ],
+      targetTriple: "arm64-apple-ios27.0-macabi",
+      moduleDirectories: [targetModuleDirectory()])
+
+    #expect(Array(x509.suffix(8)) == [
+      "-Xfrontend", "-import-module", "-Xfrontend", "CoreFoundation",
+      "-Xfrontend", "-import-module", "-Xfrontend", "Security",
+    ])
+
+    let swiftTLS = SwiftCompilerProxy.transformArguments(
+      [
+        "-module-name", "SwiftTLS",
+        "-target", "arm64-apple-ios27.0-macabi",
+        "-DKIOS_OPEN_SOURCE_FOUNDATION",
+        "-module-alias", "Security=KSecurity",
+      ],
+      targetTriple: "arm64-apple-ios27.0-macabi",
+      moduleDirectories: [targetModuleDirectory()])
+    #expect(Array(swiftTLS.suffix(4)) == ["-Xfrontend", "-import-module", "-Xfrontend", "Security"])
+
+    let nioQUIC = SwiftCompilerProxy.transformArguments(
+      [
+        "-module-name", "NIOQUIC",
+        "-target", "arm64-apple-ios27.0-macabi",
+        "-DKIOS_OPEN_SOURCE_FOUNDATION",
+      ],
+      targetTriple: "arm64-apple-ios27.0-macabi",
+      moduleDirectories: [targetModuleDirectory()])
+    #expect(Array(nioQUIC.suffix(4)) == ["-Xfrontend", "-import-module", "-Xfrontend", "CoreFoundation"])
+  }
+
+  @Test func dependencyImportsRequireTheModuleSurfaceAndAreNotDuplicated() {
+    let appleSecurity = SwiftCompilerProxy.transformArguments(
+      [
+        "-module-name", "SwiftTLS",
+        "-target", "arm64-apple-ios27.0-macabi",
+        "-DKIOS_OPEN_SOURCE_FOUNDATION",
+      ],
+      targetTriple: "arm64-apple-ios27.0-macabi",
+      moduleDirectories: [targetModuleDirectory()])
+    #expect(Array(appleSecurity.suffix(4)) == ["-Xfrontend", "-import-module", "-Xfrontend", "Security"])
+
+    let noSecurityModule = SwiftCompilerProxy.transformArguments(
+      [
+        "-module-name", "SwiftTLS",
+        "-target", "x86_64-unknown-linux-gnu",
+        "-DKIOS_OPEN_SOURCE_FOUNDATION",
+      ],
+      targetTriple: "x86_64-unknown-linux-gnu",
+      moduleDirectories: [targetModuleDirectory()])
+    #expect(!noSecurityModule.contains("Security"))
+
+    let existingImport = SwiftCompilerProxy.transformArguments(
+      [
+        "-module-name", "SwiftNetwork",
+        "-target", "arm64-apple-ios27.0-macabi",
+        "-Xfrontend", "-import-module", "-Xfrontend", "Security",
+        "-module-alias", "Security=KSecurity",
+      ],
+      targetTriple: "arm64-apple-ios27.0-macabi",
+      moduleDirectories: [targetModuleDirectory()])
+    #expect(existingImport.filter { $0 == "Security" }.count == 1)
+
+    let noOpenSourceFoundation = SwiftCompilerProxy.transformArguments(
+      [
+        "-module-name", "ClerkKit",
+        "-target", "arm64-apple-ios27.0-macabi",
+      ],
+      targetTriple: "arm64-apple-ios27.0-macabi",
+      moduleDirectories: [targetModuleDirectory()])
+    #expect(!noOpenSourceFoundation.contains("CoreFoundation"))
+  }
+
+  @Test func hostCompilesDoNotReceiveTargetDependencyImports() {
+    let transformed = SwiftCompilerProxy.transformArguments(
+      [
+        "-module-name", "SwiftTLS",
+        "-target", "arm64-apple-macosx26.0",
+        "-DKIOS_OPEN_SOURCE_FOUNDATION",
+        "-module-alias", "Security=KSecurity",
+      ],
+      targetTriple: "arm64-apple-ios27.0-macabi",
+      moduleDirectories: [targetModuleDirectory()])
+
+    #expect(!transformed.contains("Security"))
+    #expect(!transformed.contains("Security=KSecurity"))
+  }
+
   @Test func destinationCompilationWithoutAKiosModuleSetDoesNotInjectDependencyAliases() {
     let transformed = SwiftCompilerProxy.transformArguments(
       [
