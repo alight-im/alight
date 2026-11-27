@@ -4,7 +4,7 @@ import Testing
 
 @Suite("swift run command construction")
 struct RunCommandTests {
-  @Test func executableFollowsSwiftPMOptionsAndPrecedesProgramArguments() throws {
+  @Test func executableFollowsSwiftPMOptionsAndProgramArgumentsFollowDirectly() throws {
     let package = FileManager.default.temporaryDirectory
       .appending(path: "kcode-run-command-\(UUID().uuidString)", directoryHint: .isDirectory)
     var request = BuildRequest(package: package)
@@ -26,8 +26,7 @@ struct RunCommandTests {
       let index = try #require(arguments.firstIndex(of: option))
       #expect(index < executable)
     }
-    let separator = try #require(arguments.firstIndex(of: "--"))
-    #expect(executable < separator)
-    #expect(arguments[separator + 1] == "--program-argument")
+    #expect(!arguments[executable...].contains("--"))
+    #expect(arguments[executable + 1] == "--program-argument")
   }
 }
