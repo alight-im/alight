@@ -2130,6 +2130,28 @@ This audit does not edit `docs/decisions.md`. No test was run; this was a
 read-only audit of the specification and record files. No status word
 changed. Changes 14431 and later remain for the next round.
 
+Round 97, at 14524: a second narrow specification-correction and
+decision-record audit, still not a fold of the implementation backlog into
+the section entries. The specification change of 14508 added the Appendix
+A.5 `allocate` request and named TW-053, but did not add the Appendix B row;
+this audit adds the row to `Tarwin.md`. Its correction-ledger row named
+15250, the changeset request number, where the landing sequence is 14508;
+the row is corrected here. The central decision record was compared by row
+identifier against 14430: 2,518 decision-shaped rows and 2,514 distinct
+identifiers at 14524, against 2,507 and 2,503 at 14430. Eleven identifiers
+were added (AA-079, AR-071, AX-071, AX-072, GP-078, PW-124, ST-084, UP-058,
+UP-060, UP-061 and VM-073) and none removed, so the AA-079, AX-071, UP-058
+and UP-060 rows round 96 found cut are central again. AA-077 and FZ-042
+still have no central or package decision row. The duplicate set remains
+the four long-standing cases, 191 rows are outside the simple three-cell
+shape, and 123 distinct package decisions have no central row. Run here:
+`nice -n 10 swift test -j 2 --filter RenameModes` in `trfs`, which passed
+`WritableFatTests.testRenameModes` (the filter matched no test in three
+other suites). Not run here: the allocate suites, the kernel image, the
+conformance guest and every QEMU probe. No status
+word changed. The implementation changes of 14097 to 14524, and the older
+backlog named in round 96, remain for the next rounds.
+
 Line numbers
 are those of the sequence at which an entry was written. Method: every section of the specification
 was read, then each clause was searched for, ignoring letter case, in the
@@ -23233,6 +23255,19 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
 
 ### §38 Appendix B: decisions — Mechanism
 
+- Recounted at 14524. Central `docs/decisions.md` has 2,518
+  decision-shaped rows and 2,514 distinct identifiers, against 2,507 and
+  2,503 at 14430. The duplicate identifier set remains the four
+  long-standing cases (`AR-045`, `EX-106`, `SY-001` and `SY-005`); 191 rows
+  are outside the simple three-cell shape by the audit's delimiter count,
+  and 123 distinct package decisions have no central row. Since 14430 the
+  central file added AA-079, AR-071, AX-071, AX-072, GP-078, PW-124,
+  ST-084, UP-058, UP-060, UP-061 and VM-073 and removed none. This repairs
+  four of the six rows round 96 found cut at 14253: AA-079, AX-071, UP-058
+  and UP-060 are central again. AA-077 and FZ-042 remain absent centrally
+  and from every package decision file, recoverable only from history.
+  This audit does not edit `docs/decisions.md`. No status change.
+
 - Recounted at 14430. Central `docs/decisions.md` has 2,507
   decision-shaped rows and 2,503 distinct identifiers, against 2,483 and
   2,479 at 14096. The duplicate identifier set remains the four
@@ -23809,7 +23844,7 @@ is the later reading.
 | 7358 | DeviceKit.md Appendix A.2, Appendix B | A form other than `present` matches an array-valued property when the whole value or any one of the array's own elements satisfies it; specificity counts the dictionary's keys (DK-D14). A.2 defined the forms over one value while section 5.2 allows arrays and `dt.compatible` and `acpi.cid` are lists; `tarwin-device` had chosen this reading (DV-109, `MatchForm.matches`) after comparing the whole property made a dictionary naming one `compatible` string match no node that carries two |
 | 7798 | §7.5, §7.6, §29.3 steps 2 and 3, Appendix B | At a soft reboot the running kernel verifies the boot set and its kernel image as `tarboot` does at a boot, applies the image's relative relocations and chooses its virtual base and physical placement from fresh entropy (TW-049). §7.5 and §7.6 gave relocation and randomization to `tarboot` alone and §29.3, which has no `tarboot`, said "verifies it" of the boot set and named no one who admits, relocates or places the kernel image; `tarwin-update` implements the rule (UP-047, `admitSoftRebootKernel`, `placeSoftRebootKernel`), though no soft reboot that runs calls it yet (section 29) |
 | 9368 | §1.2, §4.2, §9.5, §10.4, §12.4, §13.9, §13.12, §22.1 to §22.4, §24.3, §25.4, §28.1, §34.1, §36.2, A.2, Appendix B; DeviceKit.md; Ember.md | The GPU API and its driver contract are KMetal's (Metal, the `MTL4Driver` protocols of `kios/KMetal/ARCHITECTURE.md`), not Ember's (TW-050; DeviceKit.md DK-D15), by direction of the project's owner. Tarwin.md: 18 references to Ember or to a section of `Ember.md` replaced by KMetal or by the rule itself; the entitlement prefix `tessera.ember.*` kept as the signed name; TW-036 and TW-048 left as written. DeviceKit.md: 13 references replaced. Ember.md: marked superseded at its head, text kept. The numbered roadmap chapters (`07-graphics.md`, `17-devicekit.md` and nine more) and `TarwinHosted.md` still name Ember and are not this audit's to change; HS-013 of `TarwinHosted.md` already says the same. Open question 45. |
-| 15250 | Appendix A.5, Appendix B | An `allocate` request names the file in `node` and the byte offset in `offset`; the input share is exactly twelve bytes, the length (u64 at 0) and the options (u32 at 8, the values of LibTessera's `AllocateOptions`); preallocation reserves backing without changing the file's length, a punched hole reads as zeros and frees what backed it, a zeroed range reads as zeros whether or not its backing is freed, and a server whose backing filesystem cannot perform an option answers unsupported rather than emulating it incorrectly (TW-053). Section 20.5 requires the same File semantics on server volumes and File.allocate has no caller-copies escape the way clone does, but A.5 named no operation for it, so the capability was impossible over the wire; `ServerNamespace` and the host-folder server implement the corrected text (ST-084) |
+| 14508 | Appendix A.5, Appendix B | An `allocate` request names the file in `node` and the byte offset in `offset`; the input share is exactly twelve bytes, the length (u64 at 0) and the options (u32 at 8, the values of LibTessera's `AllocateOptions`); preallocation reserves backing without changing the file's length, a punched hole reads as zeros and frees what backed it, a zeroed range reads as zeros whether or not its backing is freed, and a server whose backing filesystem cannot perform an option answers unsupported rather than emulating it incorrectly (TW-053). Section 20.5 requires the same File semantics on server volumes and File.allocate has no caller-copies escape the way clone does, but A.5 named no operation for it, so the capability was impossible over the wire; `ServerNamespace` and the host-folder server implement the corrected text (ST-084) |
 | 14415 | Appendix A.5, Appendix B | A `rename` request carries its mode in the request's offset: 1 no-replace, 2 replace, 3 exchange, 0 invalid; replace displaces an existing destination file or symbolic link atomically, exchange swaps two existing file or link names' inode identities atomically, neither displaces a directory, a directory moves only to an absent destination, and a server whose backing filesystem cannot perform a mode answers unsupported rather than emulating it non-atomically (TW-052). A.5 named the operation and its shares but no mode: the host syscall's replace-on-existing was the wire's only semantics, exchange was impossible, and no-replace was a kernel pre-check a racing writer could defeat; `ServerNamespace` and the host-folder, FAT and exFAT servers implement the corrected text (ST-083) |
 | 9663 | Appendix A.1 offset 56, Appendix B | The framebuffer description is a linear aperture of 32-bit pixels: stride in pixels, format 0 (red in the low byte) or 1 (blue), a base of 0 for none; `tarboot` describes a display only in that layout (TW-051, decision BO-082; open question 42) |
 
