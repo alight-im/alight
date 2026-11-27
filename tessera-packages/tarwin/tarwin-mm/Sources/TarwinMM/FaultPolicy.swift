@@ -93,3 +93,36 @@ public func taggedFrameFaultValid(
 ) -> Bool {
   frameTagged == objectTagged && tagCheckPassed
 }
+
+public struct FaultResolution: Equatable, Sendable {
+  public let action: FaultAction
+  public let largePage: Bool
+
+  public init(action: FaultAction, largePage: Bool) {
+    self.action = action
+    self.largePage = largePage
+  }
+}
+
+/// Compose the §13.5 fault policy before the architecture layer installs a
+/// translation. Memory-tag validation is part of resolution, and large-page
+/// publication is permitted only for a resolvable fault whose surrounding
+/// mapping satisfies the transparent-promotion predicate.
+public func resolveFault(
+  backing: FaultBacking?, writable: Bool, executable: Bool,
+  frameTagged: Bool, objectTagged: Bool, tagCheckPassed: Bool,
+  architecture: MemoryArchitecture, largePageKind: LargePageKind,
+  mappingBase: UInt64, mappingSize: UInt64, largeBase: UInt64,
+  populatedBytes: UInt64, uniformPermissions: Bool
+) -> FaultResolution {
+  let action = faultAction(backing, writable: writable, executable: executable)
+  guard action != .exception,
+    taggedFrameFaultValid(
+      frameTagged: frameTagged, objectTagged: objectTagged, tagCheckPassed: tagCheckPassed)
+  else { return FaultResolution(action: .exception, largePage: false) }
+  let large = canPromoteLargePage(
+    architecture: architecture, kind: largePageKind, mappingBase: mappingBase,
+    mappingSize: mappingSize, largeBase: largeBase, populatedBytes: populatedBytes,
+    uniformPermissions: uniformPermissions)
+  return FaultResolution(action: action, largePage: large)
+}

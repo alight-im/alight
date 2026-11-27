@@ -94,6 +94,8 @@ private func withMemorySpace(
     #expect(!sealedWrite)
     let sealedResize = space.resize(parent, pages: 2)
     #expect(!sealedResize)
+    let sealedCommit = space.commit(parent, pageRange: 2..<3)
+    #expect(!sealedCommit)
     let destroyed = space.destroy(clone)
     #expect(destroyed)
   }

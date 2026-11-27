@@ -332,7 +332,7 @@ public struct MemoryObjectSpace: ~Copyable {
   }
 
   public borrowing func commit(_ handle: MemoryObjectHandle, pageRange: Range<Int>) -> Bool {
-    guard let object = objectIndex(handle), pageRange.lowerBound >= 0,
+    guard let object = objectIndex(handle), !objects[object].sealed, pageRange.lowerBound >= 0,
       pageRange.upperBound <= objects[object].pages, pageRange.lowerBound < pageRange.upperBound
     else { return false }
     var needed = 0
