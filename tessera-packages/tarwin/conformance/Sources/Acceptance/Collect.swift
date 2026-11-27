@@ -145,6 +145,11 @@ func requiredDefinitions(_ ref: Reference, run: UUID) -> String {
       "coverage\t\(key)\ttarwin-time-health\tv1\ttime-behavior:completed-passed")
     lines.append(["time-behavior", behavior, "required"].joined(separator: "\t"))
   }
+  for (key, behavior) in bootUpdateBehaviorNames.sorted(by: { $0.key < $1.key }) where required.contains(key) {
+    lines.append(
+      "coverage\t\(key)\ttarwin-boot-update-health\tv1\tboot-update-behavior:completed-passed")
+    lines.append(["boot-update-behavior", behavior, "required"].joined(separator: "\t"))
+  }
   for limit in limitRequirements where required.contains(limit.key) {
     lines.append("limit\t" + limit.row)
     lines.append(limitEvidenceRow(limit))
