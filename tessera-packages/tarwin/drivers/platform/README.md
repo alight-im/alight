@@ -10,7 +10,7 @@ with `dt.*` or `acpi.*` properties and the resources each device was given.
 | `deviceTreePlatformNodes` | Reads a flattened device tree: every enabled node with a `compatible`, its register blocks translated through each ancestor's `ranges` to CPU addresses, its interrupt specifiers split by the controller's `#interrupt-cells` and translated through `interrupt-map` nexus nodes, and the power-plane services and lines firmware points at |
 | `AMLNamespace` | Loads DSDT and SSDT definition blocks and evaluates objects: an AML interpreter with operation-region, index and buffer fields |
 | `acpiPlatformNodes` | Walks the namespace as ACPI initialization does (`_INI`, `_STA`) and describes each present device from `_HID`, `_CID`, `_UID`, `_ADR`, `_CRS` and `_PRW` |
-| `acpiResources` | Decodes a resource template into memory blocks, port blocks, interrupts, I2C connections (`I2cSerialBus`) and interrupts that are a GPIO controller's pin (`GpioInt`) |
+| `acpiResources` | Decodes a resource template into memory blocks, port blocks, interrupts, I2C, SPI and UART serial-bus connections (`I2cSerialBus`, `SpiSerialBus`, `UartSerialBus`) and interrupts that are a GPIO controller's pin (`GpioInt`) |
 | `platformInventory` | Composes either source into a `PlatformInventory`, indexed by path, parent and identity |
 
 A node's identities are ordered most specific first (each `compatible`
@@ -33,6 +33,12 @@ HID over I2C device (`PNP0C50`, `hid-over-i2c`),
 `PlatformNode.hidDescriptorRegister` is the register its HID descriptor is
 read from: function 1 of the device's `_DSM`, or `hid-descr-addr`
 (decision PD-039). This is what `drivers/i2c-hid` needs from firmware.
+
+A device behind a SPI or UART controller carries `.spi` or `.uart` the same
+way: the controller's firmware path and everything the driver needs to speak
+to it — chip select, wire mode, signaling and clock for SPI (ACPI
+`SpiSerialBus`; in a device tree, `reg` under a node named `spi` with the
+`spi-*` properties), line settings for UART (decision PD-134).
 
 A device-tree node also carries `dependencies`: clocks, resets, power
 domains, interconnect paths, regulator supplies, GPIO lines and pin-control
