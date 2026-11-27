@@ -24,6 +24,7 @@ public enum FsOp: UInt16, Equatable {
   case listXattr = 19
   case removeXattr = 20
   case allocate = 21
+  case clone = 22
 }
 
 public enum FsShareRequirement: UInt8, Equatable {
@@ -84,6 +85,8 @@ public func fsOperationShape(_ op: FsOp) -> FsOperationShape {
     return .init(input: .required, output: .required, producesOutput: true)
   case .setXattr, .removeXattr, .allocate:
     return .init(input: .required, output: .forbidden, producesOutput: false)
+  case .clone:
+    return .init(input: .forbidden, output: .forbidden, producesOutput: false)
   case .listXattr:
     return .init(input: .forbidden, output: .required, producesOutput: true)
   }
@@ -181,7 +184,7 @@ extension FsRecord {
     let out = get(r, 12)
     let n = r.words[14]
     let m = r.words[15]
-    guard id != 0, node != 0, (other != 0) == (op == .rename || op == .link),
+    guard id != 0, node != 0, (other != 0) == (op == .rename || op == .link || op == .clone),
       (input == 0) == (n == 0), (out == 0) == (m == 0), input == 0 || input != out,
       op != .read || m == 0 || UInt64(m - 1) <= .max - off,
       op != .write || n == 0 || off == .max || UInt64(n - 1) <= .max - off

@@ -241,6 +241,43 @@ final class HostFolderTests: XCTestCase {
   /// (renameat2 or renameatxnp, never a check-then-act emulation), exchange
   /// swaps the inode identities of two files, mode 0 is invalid, and
   /// directories are never displaced.
+  func testClone() throws {
+    let source = id(call(.create, 1, offset: 1, input: Array("original".utf8), out: 8).1)
+    shares.input = Array("the quick brown fox".utf8)
+    var record = FsRecord(
+      op: .write, id: nextID, node: source, other: 0, offset: 0, input: 1, output: 0,
+      inputBytes: 19, outputBytes: 0)
+    nextID += 1
+    XCTAssertEqual(v.handle(record, shares: &shares).0, .ok)
+    let destination = id(call(.create, 1, offset: 1, input: Array("copy".utf8), out: 8).1)
+
+    // The destination's contents become the source's, or the host backing
+    // cannot clone and the answer is honestly unsupported.
+    let answer = call(.clone, destination, other: source).0
+    #if os(Linux)
+    if answer == .ok {
+      XCTAssertEqual(readFile(dir + "/copy"), "the quick brown fox")
+      // The clone is its own file from then on.
+      writeFile(dir + "/copy", "THE quick brown fox")
+      XCTAssertEqual(readFile(dir + "/original"), "the quick brown fox")
+    } else {
+      XCTAssertEqual(answer, .unsupported)
+    }
+    #else
+    XCTAssertEqual(answer, .unsupported)
+    #endif
+    // A directory is never cloned or cloned onto.
+    let docs = try XCTUnwrap(lookup(1, "docs"))
+    XCTAssertEqual(call(.clone, docs, other: source).0, .invalid)
+    XCTAssertEqual(call(.clone, destination, other: docs).0, .invalid)
+    // A read-only server refuses the change.
+    let ro = try XCTUnwrap(HostFolderVolume(path: dir, readOnly: true))
+    let roCopy = try XCTUnwrap(id(call(.lookup, 1, input: Array("copy".utf8), out: 8, on: ro).1))
+    let roOriginal = try XCTUnwrap(
+      id(call(.lookup, 1, input: Array("original".utf8), out: 8, on: ro).1))
+    XCTAssertEqual(call(.clone, roCopy, other: roOriginal, on: ro).0, .readOnly)
+  }
+
   func testAllocate() throws {
     let f = id(call(.create, 1, offset: 1, input: Array("data".utf8), out: 8).1)
     shares.input = Array("0123456789abcdef".utf8)
