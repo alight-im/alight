@@ -51,6 +51,17 @@ same triple when no compatible library is already present. It starts the
 program with `KIOS_HOST_BRIDGE` naming that library. Explicit environment
 variables with those names always win.
 
+`swift run` itself needs an executable target, while a package can keep an
+app entry point in a library target for a bundling tool. `kcode run`
+therefore resolves the selection through the manifest before invoking
+SwiftPM: an executable selection is used unchanged, the package's one
+executable is the default, and a library target or product selects the
+executable whose sibling-target dependency graph reaches the target nearest
+to that entry point. This maps an iOS-style app-entry target onto the
+app's runnable executable instead of a helper executable that merely shares
+a deep support target. Ambiguous packages ask for `--scheme`, `--product`
+or `--target`.
+
 ## Project config — kcode.klist
 
 A `kcode.klist` beside `Package.swift` sets project defaults a command
