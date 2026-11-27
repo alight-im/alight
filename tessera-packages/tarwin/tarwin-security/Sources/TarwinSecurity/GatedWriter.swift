@@ -1,0 +1,74 @@
+public enum ProtectedWriteTarget {
+  case pageTableEntry
+  case codeSigningState
+  case entitlementRecord
+  case handleRights
+}
+
+public enum GatedWriteOutcome: Equatable {
+  case written
+  case busy
+  case invalid
+  case aliasOpenFailed
+  case writeFailed
+  case aliasCloseFailed
+}
+
+/// Validate a protected write before the writable alias is used. Page-table
+/// validation uses the page's protected role, never the requested mapping.
+/// Handle rights and entitlements may only narrow through this path; initial
+/// minting is a different protected operation. Code-signing state has no
+/// generic layout here, so its owner supplies exact validation.
+public func protectedWriteAllowed(
+  _ target: ProtectedWriteTarget, role: PageRole, mapping: MappingRights,
+  oldRights: UInt64 = 0, newRights: UInt64 = 0, codeStateValid: Bool = false
+) -> Bool {
+  switch target {
+  case .pageTableEntry:
+    return mappingAllowed(role, mapping)
+  case .handleRights, .entitlementRecord:
+    return protectedRightsMayNarrow(oldRights, newRights)
+  case .codeSigningState:
+    return codeStateValid
+  }
+}
+
+/// One non-reentrant writer. The architecture supplies the interrupt mask,
+/// per-CPU writable alias and its close. Validation and the write happen only
+/// after masking and opening the alias. Failure to close the alias is never
+/// reported as a successful write; the platform must treat that as fatal and
+/// keep the page quarantined.
+public struct GatedWriter {
+  private var busy = false
+
+  public init() {}
+
+  public mutating func write(
+    validate: () -> Bool,
+    maskInterrupts: () -> Void,
+    openAlias: () -> Bool,
+    writeBytes: () -> Bool,
+    closeAlias: () -> Bool,
+    unmaskInterrupts: () -> Void
+  ) -> GatedWriteOutcome {
+    if busy { return .busy }
+    busy = true
+    maskInterrupts()
+    var outcome: GatedWriteOutcome
+    if !openAlias() {
+      outcome = .aliasOpenFailed
+    } else {
+      if !validate() {
+        outcome = .invalid
+      } else if !writeBytes() {
+        outcome = .writeFailed
+      } else {
+        outcome = .written
+      }
+      if !closeAlias() { outcome = .aliasCloseFailed }
+    }
+    unmaskInterrupts()
+    busy = false
+    return outcome
+  }
+}

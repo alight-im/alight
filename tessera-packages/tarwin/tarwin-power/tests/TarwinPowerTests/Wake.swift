@@ -27,3 +27,35 @@ final class WakeTests: XCTestCase {
     XCTAssertTrue(!emptyMask.matches([0]))
   }
 }
+
+final class WakeSourceRegistryTests: XCTestCase {
+  func testAttributedWakeSourcesAndPatternValidation() {
+    var registry = WakeSourceRegistry(limit: 2)
+    let timer = registry.register(owner: 7, device: 2, kind: .timer, pattern: nil)
+    XCTAssertNotEqual(timer, 0)
+    XCTAssertEqual(
+      registry.activate(id: timer),
+      WakeEvent(source: timer, owner: 7, device: 2, cause: .timer))
+    XCTAssertNil(registry.activate(id: timer, packet: [0]))
+
+    let badNetwork = registry.register(
+      owner: 8, device: 3, kind: .networkPattern,
+      pattern: WakePattern(offset: 0, data: [], mask: []))
+    XCTAssertEqual(badNetwork, 0)
+    let network = registry.register(
+      owner: 8, device: 3, kind: .networkPattern,
+      pattern: WakePattern(offset: 1, data: [0xa0], mask: [0xf0]))
+    XCTAssertNotEqual(network, 0)
+    XCTAssertNil(registry.activate(id: network, packet: [0, 0xb0]))
+    XCTAssertEqual(
+      registry.activate(id: network, packet: [0, 0xaf]),
+      WakeEvent(source: network, owner: 8, device: 3, cause: .networkPattern))
+
+    XCTAssertTrue(registry.setEnabled(owner: 8, id: network, enabled: false))
+    XCTAssertNil(registry.activate(id: network, packet: [0, 0xaf]))
+    XCTAssertFalse(registry.unregister(owner: 7, id: network))
+    XCTAssertTrue(registry.unregister(owner: 8, id: network))
+    registry.dropProcess(7)
+    XCTAssertNil(registry.activate(id: timer))
+  }
+}

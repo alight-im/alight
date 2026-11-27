@@ -1,4 +1,4 @@
-public enum DatagramAdmission { case ignored, denied, full, queued }
+public enum DatagramAdmission { case ignored, denied, full, queued, reassembling }
 
 struct UdpMessage {
   let bytes: [UInt8], source: [UInt8], sourcePort: UInt16, receivedAt: UInt64
