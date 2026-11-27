@@ -22,9 +22,9 @@ public actor Store {
   private let directoryLock: StoreDirectoryLock
   var manifest: Manifest
   private var log: LogWriter
-  private var memory: MemoryTable
+  var memory: MemoryTable
   /// The logs that hold the memory table's writes, oldest first.
-  private var memoryLogs: [DatabaseUInt]
+  var memoryLogs: [DatabaseUInt]
   /// Full memory tables waiting to be written out, oldest first.
   var frozen: [FrozenMemory] = []
   var tables: [SortedTable]
@@ -58,6 +58,18 @@ public actor Store {
       catch { throw KwiftDBError.io("could not create \(directory.path): \(error)") }
     }
     let directoryLock = try StoreDirectoryLock(directory: directory)
+    // A restore that did not finish leaves a mix of two databases' files.
+    let unfinishedRestore: URL?
+    do { unfinishedRestore = try Self.unfinishedRestore(in: directory) } catch {
+      try directoryLock.close()
+      throw error
+    }
+    if let unfinishedRestore {
+      try directoryLock.close()
+      throw KwiftDBError.corruptStorage(
+        "restoring checkpoint \(unfinishedRestore.path) into \(directory.path) did not finish; "
+          + "finish it with Store.restoreCheckpoint before opening the database")
+    }
 
     let manifestURL = directory.appendingPathComponent(ManifestFile.name, isDirectory: false)
     if !manager.fileExists(atPath: manifestURL.path) {

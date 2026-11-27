@@ -18,6 +18,18 @@ iOS 27 on Apple platforms. The storage engine is compiled with optimization
 in debug builds too, because apps under development read their replica on
 every screen.
 
+## Migrations and checkpoints
+
+`DatabaseMigrator` applies an app's numbered `DatabaseMigration`s to a
+database once each, in id order, all or nothing. It records each in a ledger
+under the catalog key `("c", "migration", <id>)`. Before a run it checks
+every stored block and takes a checkpoint (`Database.checkpoint(into:)`: sorted
+tables hard-linked, logs copied). When anything fails, or after a crash, it
+puts the checkpoint back (`Store.restoreCheckpoint`). `status()` reads the
+ledger, and `rehearse(log:)` runs the pending migrations on a throwaway copy.
+A directory whose restore did not finish refuses to open until the restore
+is run again.
+
 ## Add KwiftDB to a package
 
 ```swift
