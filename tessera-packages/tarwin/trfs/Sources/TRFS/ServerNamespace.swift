@@ -222,7 +222,10 @@ extension ServerVolume {
   }
 
   /// Rename inside the volume (`TrfsNamespace.rename`); answers the node
-  /// that moved. The wire has no exchange of two names.
+  /// that moved. The mode reaches the server in the request's offset
+  /// (decision ST-083): the server enforces no-replace, replace and
+  /// exchange atomically, so the checks here authorize the call and answer
+  /// cheap failures, and the server's answer is the truth of the change.
   public mutating func rename(
     fromDirectory: TrfsNodeCapability, fromName: UnsafeRawBufferPointer,
     toDirectory: TrfsNodeCapability, toName: UnsafeRawBufferPointer, mode: TrfsRenameMode
@@ -255,12 +258,15 @@ extension ServerVolume {
       guard displaced.node != root else { return .failure(.protectedNode) }
       if mode == .noReplace { return .failure(.alreadyExists) }
       if toDirectory.rights & TrfsRights.delete == 0 { return .failure(.accessDenied) }
-      if displaced.type == .directory || source.type == .directory || mode == .exchange {
+      // Replace and exchange never displace a directory, and a directory
+      // moves only to an absent destination (Appendix A.5).
+      if displaced.type == .directory || source.type == .directory {
         return .failure(.unsupported)
       }
     }
     if let failure = rename(
-      from: fromDirectory.object, name: fromName, to: toDirectory.object, newName: toName)
+      from: fromDirectory.object, name: fromName, to: toDirectory.object, newName: toName,
+      mode: mode)
     {
       return .failure(error(failure))
     }

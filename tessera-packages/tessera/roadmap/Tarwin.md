@@ -1557,6 +1557,8 @@ Indices are free-running 32-bit counters: each increases by one for every entry,
 
 User-space file-system servers (section 20.5) receive requests and return completions over a ring pair, with operations: `lookup`, `getAttributes`, `setAttributes`, `read`, `write`, `create`, `remove`, `rename`, `readDirectory`, `link`, `symbolicLink`, `readLink`, `flush`, `sync`, `statFileSystem`, `watch`, and the extended-attribute operations. Data moves through Memory objects shared with the kernel's file cache; servers never receive capabilities beyond the volume they serve. A `write` offset of `UInt64.max` is the server's atomic append position. A successful completion's byte count is produced output bytes for output-producing operations and consumed input bytes for `write`; error completions carry a zero count.
 
+A `rename` request names the directory holding the source name in `node` and the directory taking the destination name in `other`; the input share is the source name, one zero byte and the destination name; `offset` is the mode: 1 no-replace, 2 replace, 3 exchange. No-replace fails when the destination exists. Replace displaces an existing destination file or symbolic link atomically. Exchange swaps the inode identities of two existing file or symbolic-link names atomically. Replace and exchange never displace a directory, and a directory moves only to an absent destination. Mode 0 is invalid. A server whose backing file system cannot perform a mode answers unsupported rather than emulating it non-atomically, and a rename never leaves the namespace partially changed: the destination either keeps its prior state or the whole rename is applied.
+
 ---
 
 ## 38. Appendix B: decision log

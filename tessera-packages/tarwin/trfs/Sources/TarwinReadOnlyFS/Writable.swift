@@ -31,7 +31,12 @@ public protocol WritableVolume: AnyObject {
   func resize(_ id: UInt64, to size: UInt64) throws
   func create(parent: UInt64, name: [UInt8], directory: Bool) throws -> UInt64
   func remove(parent: UInt64, name: [UInt8]) throws
-  func rename(parent: UInt64, name: [UInt8], to destination: UInt64, newName: [UInt8]) throws
+  /// `mode` is the A.5 rename mode the request carries. Because one server
+  /// answers one request at a time and owns its medium exclusively, a mode
+  /// enforced inside the request is atomic for the volume.
+  func rename(
+    parent: UInt64, name: [UInt8], to destination: UInt64, newName: [UInt8], mode: FsRenameMode
+  ) throws
   func sync() throws
   func statistics() throws -> FsVolumeStatistics
 }
@@ -127,12 +132,17 @@ public struct WritableRequestHandler<V: WritableVolume>: FsRequestHandler {
       try volume.remove(parent: r.node, name: input(r, &shares))
       return 0
     case .rename:
-      try require(r.output == 0 && r.offset == 0 && r.other != 0)
+      // The offset is the A.5 mode. Neither writable format of this
+      // handler can exchange two names without a partial-change window on
+      // a power cut, so exchange is unsupported here rather than emulated.
+      try require(r.output == 0 && r.other != 0)
+      guard let mode = FsRenameMode(rawValue: r.offset) else { throw FsFailure(.invalid) }
+      if mode == .exchange { throw FsFailure(.unsupported) }
       let names = try input(r, &shares)
       guard let cut = names.firstIndex(of: 0) else { throw FsFailure(.invalid) }
       try volume.rename(
         parent: r.node, name: Array(names[..<cut]), to: r.other,
-        newName: Array(names[(cut + 1)...]))
+        newName: Array(names[(cut + 1)...]), mode: mode)
       return 0
     case .flush, .sync:
       try require(r.input == 0 && r.output == 0 && r.offset == 0)

@@ -195,12 +195,15 @@ final class WritableExFatTests: XCTestCase {
     let full = try m.make(root, "full", directory: true).get()
     _ = try m.make(full, "occupant").get()
     let empty = try m.make(root, "empty", directory: true).get()
-    XCTAssertNotNil(m.rename(root, "plain file", root, "empty"))
-    XCTAssertNotNil(m.rename(root, "empty", root, "plain file"))
-    XCTAssertEqual(m.rename(root, "empty", root, "full"), .status(.notEmpty))
-    XCTAssertNil(m.rename(root, "full", root, "empty"))
-    XCTAssertEqual(m.node("empty"), full)
+    // Replace never displaces a directory and a directory moves only to an
+    // absent destination (Appendix A.5), so every one of these is refused
+    // and nothing changes.
+    XCTAssertEqual(m.rename(root, "plain file", root, "empty"), .status(.unsupported))
+    XCTAssertEqual(m.rename(root, "empty", root, "plain file"), .status(.unsupported))
+    XCTAssertEqual(m.rename(root, "empty", root, "full"), .status(.unsupported))
+    XCTAssertEqual(m.rename(root, "full", root, "empty"), .status(.unsupported))
     XCTAssertEqual(m.names(full), ["occupant"])
+    XCTAssertNotNil(m.node("empty"))
     _ = empty
     // A moved directory is found where it went, with what it held.
     XCTAssertNil(m.rename(a, "b", root, "b moved"))

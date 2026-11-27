@@ -346,6 +346,48 @@ final class ServerVolumeCallTests: XCTestCase {
     }
   }
 
+  /// Rename modes over the wire (decision ST-083): no-replace is enforced
+  /// by the server, replace displaces a file, and an exchange swaps the
+  /// inode identities of two files in one request.
+  func testRenameModesOnAServerVolume() throws {
+    let host = CallHost()
+    let server = host.serve()
+    server.add(1, "first", bytes: "one")
+    server.add(1, "second", bytes: "two")
+    var c = Caller(host)
+    let root = c.serverRoot()
+
+    // No-replace onto an existing name fails and nothing changes.
+    XCTAssertEqual(rename(&c, root, "first", root, "second", flags: 0).error, 21)
+    XCTAssertEqual(server.text("first"), "one")
+    XCTAssertEqual(server.text("second"), "two")
+    // No-replace onto an absent name moves.
+    XCTAssertEqual(rename(&c, root, "first", root, "moved", flags: 0).error, 0)
+    XCTAssertEqual(server.text("moved"), "one")
+    XCTAssertNil(server.node("first"))
+    // Replace displaces the destination file.
+    XCTAssertEqual(rename(&c, root, "moved", root, "second", flags: 1).error, 0)
+    XCTAssertEqual(server.text("second"), "one")
+    XCTAssertNil(server.node("moved"))
+    // Exchange swaps the two files under their names in one request.
+    server.add(1, "third", bytes: "three")
+    let before = server.seen.filter { $0.op == .rename }.count
+    XCTAssertEqual(rename(&c, root, "second", root, "third", flags: 2).error, 0)
+    XCTAssertEqual(server.text("second"), "three")
+    XCTAssertEqual(server.text("third"), "one")
+    XCTAssertEqual(
+      server.seen.filter { $0.op == .rename }.count, before + 1,
+      "one atomic exchange, not two renames")
+    XCTAssertEqual(
+      server.seen.last { $0.op == .rename }?.offset, 3, "the wire carries the exchange mode")
+    // Exchange needs both names to exist.
+    XCTAssertEqual(rename(&c, root, "second", root, "absent", flags: 2).error, 20)
+    // The names' nodes resolve to the exchanged contents.
+    let second = lookup(&c, root, "second")
+    let file = open(&c, second.result0, mode: TrfsOpenMode.read)
+    XCTAssertEqual(read(&c, file.result0, 16, at: 0).1, Array("three".utf8))
+  }
+
   func testTheTwoKindsOfVolumeDoNotMix() throws {
     let host = CallHost()
     let server = host.serve()

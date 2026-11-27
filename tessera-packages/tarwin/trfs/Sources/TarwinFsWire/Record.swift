@@ -104,6 +104,20 @@ public func fsRequestShapeValid(_ record: FsRecord) -> Bool {
     && shareAllowed(shape.output, record.output, record.outputBytes)
 }
 
+/// The mode of a `rename` request, carried in its offset (Appendix A.5):
+/// no-replace fails when the destination exists, replace displaces an
+/// existing destination file or symbolic link atomically, and exchange
+/// swaps the inode identities of two existing file or symbolic-link names
+/// atomically. Replace and exchange never displace a directory, a directory
+/// moves only to an absent destination, and mode 0 is invalid. A server
+/// whose backing file system cannot perform a mode answers unsupported
+/// rather than emulating it non-atomically.
+public enum FsRenameMode: UInt64, Equatable {
+  case noReplace = 1
+  case replace = 2
+  case exchange = 3
+}
+
 /// A write offset of UInt64.max is the protocol's atomic append position.
 public struct FsRecord: Equatable {
   public let op: FsOp
