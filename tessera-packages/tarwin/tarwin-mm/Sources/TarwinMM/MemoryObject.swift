@@ -546,6 +546,50 @@ public struct MemoryObjectSpace: ~Copyable {
     return discarded
   }
 
+
+  private func memoryTagsValid(_ object: Int, offset: Int, count: Int, tag: UInt8) -> Bool {
+    guard validRange(object, offset: offset, count: count) else { return false }
+    if count == 0 { return true }
+    let end = offset + count
+    var position = offset
+    while position < end {
+      let page = position / pageSize
+      let slot = entries[entryIndex(object, page: page)].page
+      guard slot >= 0 else { return false }
+      let granule = (position % pageSize) / 16
+      let byte = pages[slot].tags[granule / 2]
+      let actual = granule % 2 == 0 ? byte & 15 : byte >> 4
+      guard actual == tag & 15 else { return false }
+      let next = (position & ~15) + 16
+      position = min(next, end)
+    }
+    return true
+  }
+
+  /// Kernel copy from a user-tagged object. Every touched granule is checked
+  /// before any byte is copied; a mismatch copies nothing.
+  public borrowing func readTagged(
+    _ handle: MemoryObjectHandle, offset: Int, tag: UInt8,
+    into output: UnsafeMutableRawBufferPointer
+  ) -> Bool {
+    guard let object = objectIndex(handle),
+      memoryTagsValid(object, offset: offset, count: output.count, tag: tag)
+    else { return false }
+    return read(handle, offset: offset, into: output)
+  }
+
+  /// Kernel copy to a user-tagged object. Every touched granule is checked
+  /// before any byte is written; a mismatch writes nothing.
+  public borrowing func writeTagged(
+    _ handle: MemoryObjectHandle, offset: Int, tag: UInt8,
+    from input: UnsafeRawBufferPointer
+  ) -> Bool {
+    guard let object = objectIndex(handle),
+      memoryTagsValid(object, offset: offset, count: input.count, tag: tag)
+    else { return false }
+    return write(handle, offset: offset, from: input)
+  }
+
   /// Seal the object's contents and shape. Code objects must be sealed before
   /// any execute mapping; sealing never makes non-code memory executable.
   public borrowing func seal(_ handle: MemoryObjectHandle) -> Bool {
