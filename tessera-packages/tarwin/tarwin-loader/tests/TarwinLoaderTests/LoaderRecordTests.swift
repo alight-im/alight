@@ -314,6 +314,80 @@ final class LoaderRecordTests: XCTestCase {
     } })
   }
 
+  func testTLSRecordsRequireAndFitWithinTLSBlock() {
+    var records = Records()
+    for i in 0..<8 where i != 6 {
+      records.tables[i] = []
+      records.counts[i] = 0
+    }
+    records.tables[5] = le(0x8080, 8) + le(0x10, 8)
+    records.counts[5] = 1
+
+    var file = [UInt8](repeating: 0, count: 0x4200)
+    func set(_ at: Int, _ v: UInt64, _ n: Int) { file[at..<(at + n)] = le(v, n)[...] }
+    set(40, 0x4000, 8)
+    set(58, 64, 2)
+    set(60, 3, 2)
+    set(62, 1, 2)
+    let names = Array("\0.tirimport\0".utf8)
+    file[0x4100..<(0x4100 + names.count)] = names[...]
+    set(0x4000 + 64 + 4, 3, 4)
+    set(0x4000 + 64 + 24, 0x4100, 8)
+    set(0x4000 + 64 + 32, UInt64(names.count), 8)
+    set(0x4000 + 128, 1, 4)
+    set(0x4000 + 128 + 4, 1, 4)
+    set(0x4000 + 128 + 8, 3, 8)
+    set(0x4000 + 128 + 16, 0x8000, 8)
+    set(0x4000 + 128 + 24, 0x2000, 8)
+    set(0x4000 + 128 + 32, 16, 8)
+    for (i, k, fl, o, v, n, alignment): (Int, UInt64, UInt64, UInt64, UInt64, UInt64, UInt64) in [
+      (0, 1, 6, 0x2000, 0x8000, 0x100, 0x1000),
+      (1, 0x6474_e552, 4, 0x2000, 0x8000, 0x100, 1),
+      (2, 7, 4, 0x3000, 0x9000, 0x20, 8),
+    ] {
+      let h = 64 + i * 56
+      set(h, k, 4)
+      set(h + 4, fl, 4)
+      set(h + 8, o, 8)
+      set(h + 16, v, 8)
+      set(h + 32, n, 8)
+      set(h + 40, n, 8)
+      set(h + 48, alignment, 8)
+    }
+
+    func check() -> Bool {
+      let bytes = file + records.serialized()
+      return bytes.withUnsafeBytes { b in
+        let r = ELFReader(bytes: b)
+        let s = file.count..<b.count
+        guard let dir = inspectLoaderRecords(.init(rebasing: b[s]), addressLimit: 0x10000) else {
+          return false
+        }
+        let i = InspectedImage(
+          entry: 0, notes: ImageNotes(), programHeaders: 64..<232, loaderRecords: s)
+        return r.validImportSlots(i, directory: dir, section: s, machine: ElfMachine.aarch64,
+          scratch: .init(start: nil, count: 0))
+      }
+    }
+    XCTAssertTrue(check())
+
+    let tlsHeader = 64 + 2 * 56
+    let originalType = Array(file[tlsHeader..<tlsHeader + 4])
+    file[tlsHeader..<tlsHeader + 4] = le(0, 4)[...]
+    XCTAssertFalse(check(), "TLS record without a PT_TLS block")
+    file[tlsHeader..<tlsHeader + 4] = originalType[...]
+
+    records.tables[5] = le(0x8080, 8) + le(0x20, 8)
+    XCTAssertFalse(check(), "TLS symbol offset at the end of the block")
+    records.tables[5] = le(0x8080, 8) + le(0x10, 8)
+
+    set(tlsHeader + 48, 3, 8)
+    XCTAssertFalse(check(), "PT_TLS alignment is not a power of two")
+    set(tlsHeader + 48, 8, 8)
+    set(tlsHeader + 40, 0x10, 8)
+    XCTAssertFalse(check(), "PT_TLS file bytes exceed memory bytes")
+  }
+
   func testTruncatedOrExtendedRecords() {
     for i in 0..<8 {
       let original = Records()

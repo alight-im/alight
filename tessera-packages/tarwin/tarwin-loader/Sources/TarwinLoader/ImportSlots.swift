@@ -14,6 +14,32 @@ extension ELFReader {
     guard !hasFields || (dispatch.count > 0 && Int(dispatch.count) <= scratch.count / 8)
     else { return false }
     let total = UInt64(imports.count) + UInt64(runtime.count) + UInt64(dispatch.count)
+    func cursor(_ t: LoaderTable) -> WireCursor {
+      WireCursor(
+        reader: self, pos: section.lowerBound + t.bytes.lowerBound,
+        end: section.lowerBound + t.bytes.upperBound)
+    }
+    var tlsMemoryBytes: UInt64?
+    for h in stride(
+      from: image.programHeaders.lowerBound, to: image.programHeaders.upperBound, by: 56)
+    where u32(h) == 7 {
+      let file = u64(h + 8), va = u64(h + 16), size = u64(h + 32), mem = u64(h + 40)
+      let alignment = u64(h + 48)
+      guard tlsMemoryBytes == nil, mem != 0, size <= mem,
+        imageContains(UInt64(bytes.count), file, size), imageContains(UInt64.max, va, mem),
+        alignment.nonzeroBitCount == 1
+      else { return false }
+      tlsMemoryBytes = mem
+    }
+    let tls = directory[.tls]
+    if let tlsMemoryBytes {
+      var c = cursor(tls)
+      while c.pos < c.end {
+        guard let h = c.take(16), u64(h + 8) < tlsMemoryBytes else { return false }
+      }
+    } else {
+      guard tls.count == 0 else { return false }
+    }
     let area: ELFSection
     switch findSection(".tirimport", programs: image.programHeaders, use: .relro) {
     case .invalid: return false
@@ -31,11 +57,6 @@ extension ELFReader {
     else { return false }
     for p in stride(from: start + 16, to: area.file.upperBound, by: 8) where u64(p) != 0 {
       return false
-    }
-    func cursor(_ t: LoaderTable) -> WireCursor {
-      WireCursor(
-        reader: self, pos: section.lowerBound + t.bytes.lowerBound,
-        end: section.lowerBound + t.bytes.upperBound)
     }
     let slots = area.address + 16
     let run = slots + 8 * functions
