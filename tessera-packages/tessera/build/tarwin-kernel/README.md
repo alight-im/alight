@@ -23,11 +23,11 @@ image per architecture (Tarwin §7.5), and the kernel's bootstrap from the
 | `Sources/TarwinKernel/Observation.swift` | The kernel log ring and per-CPU trace rings (§28.1, §28.2) in frames of the direct map, kept unattended (they hold their newest records, OB-073) while no service reads them; log lines of the stages, context-switch, interrupt and wake-up trace events timed by the scheduler's Monotonic clock; their tails for the panic record (§28.4). |
 | `Sources/TarwinKernel/Panic.swift` | The panic path (§30.1, §28.4): the `tarwin_panic_platform_*` symbols `tarwin-panic`'s entries call. Registers and a frame-pointer backtrace of the panicking processor from its trap frame or from the processor as it runs; the record written by `tarwin-trace`'s capture into the memory map's panic-record extent through the direct map; the previous kernel's cause published at boot; reset through firmware (PSCI `SYSTEM_RESET` on aarch64, the validated FADT reset register with the reset-control fallback on x64, SBI system reset on rv64). |
 | `Sources/TarwinKernelAsm/Platform.S` | The leaf routines that path needs and neither Swift nor the architecture packages provide: a snapshot of the caller's registers, interrupt masking, the wait and relax instructions, the firmware call, the x64 time-stamp counter and port write. |
-| `boot-check.sh` | Stages an image with `tarwin-image-stage` and boots it under QEMU; passes when the kernel publishes the processors stage without taking an exception (aarch64 and rv64 run with four processors, `BOOT_PROCESSORS` to change it; on rv64 the staging code is the SBI firmware that starts them and the machine has AIA with an interrupt file per hart); `panic`, `preempt`, `observe`, `guard` and `shootdown` boot the probe variants. On aarch64 and rv64 the kernel is handed the emulated machine's own device tree. |
+| `boot-check.sh` | Stages an image with `tarwin-image-stage` and boots it under QEMU; passes when the kernel publishes the processors stage without taking an exception (each architecture runs with four processors, `BOOT_PROCESSORS` to change it; on rv64 the staging code is the SBI firmware that starts them and the machine has AIA with an interrupt file per hart); `panic`, `preempt`, `observe`, `guard`, `shootdown` and `lockup` boot the probe variants. On aarch64 and rv64 the kernel is handed the emulated machine's own device tree. |
 
 ```
 ./build-kernel.sh <aarch64|x64|rv64> <output-directory> [train Y.M.W]
-./boot-check.sh   <aarch64|x64|rv64> <output-directory> [seed|-] [panic|preempt|observe|guard|shootdown]
+./boot-check.sh   <aarch64|x64|rv64> <output-directory> [seed|-] [panic|preempt|observe|guard|shootdown|lockup]
 ```
 
 `boot-check.sh … preempt` boots the preemption-probe variant
