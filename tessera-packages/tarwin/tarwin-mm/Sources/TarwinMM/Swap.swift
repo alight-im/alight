@@ -137,6 +137,8 @@ public struct SwapSlot {
   fileprivate var compressedBytes = 0
   fileprivate var logicalBytes = 0
   fileprivate var tagged = false
+  fileprivate var codec = CompressedCodec.lz4Reclaim
+  fileprivate var references: UInt32 = 0
   public init() {}
 }
 
@@ -152,7 +154,13 @@ public struct SwapLedger: ~Copyable {
     self.slots = slots
   }
 
-  public mutating func publish(compressedBytes: Int, logicalBytes: Int, tagged: Bool) -> Int? {
+  /// Publication records the codec because raw LZ4 blocks carry neither a
+  /// magic nor a logical size: restoration cannot identify or bounds-check a
+  /// frame without this metadata. References begin at one; object clones
+  /// retain the slot exactly like a compressed block.
+  public mutating func publish(
+    compressedBytes: Int, logicalBytes: Int, tagged: Bool, codec: CompressedCodec
+  ) -> Int? {
     guard compressedBytes > 0, logicalBytes > 0, nextNonce != 0,
       let slot = slots.indices.first(where: { !slots[$0].active })
     else { return nil }
@@ -162,8 +170,18 @@ public struct SwapLedger: ~Copyable {
     slots[slot].compressedBytes = compressedBytes
     slots[slot].logicalBytes = logicalBytes
     slots[slot].tagged = tagged
+    slots[slot].codec = codec
+    slots[slot].references = 1
     nextNonce &+= 1
     return slot
+  }
+
+  public mutating func retainSlot(_ slot: Int) -> Bool {
+    guard slots.indices.contains(slot), slots[slot].active,
+      slots[slot].references != 0, slots[slot].references != .max
+    else { return false }
+    slots[slot].references += 1
+    return true
   }
 
   public borrowing func nonce(_ slot: Int) -> UInt64? {
@@ -175,15 +193,21 @@ public struct SwapLedger: ~Copyable {
   /// The encrypted payload is the compressed frame itself; no separate or
   /// truncated tag copy exists in swap metadata.
   public borrowing func metadata(_ slot: Int) -> (
-    compressedBytes: Int, logicalBytes: Int, tagged: Bool
+    compressedBytes: Int, logicalBytes: Int, tagged: Bool, codec: CompressedCodec
   )? {
     guard slots.indices.contains(slot), slots[slot].active else { return nil }
-    return (slots[slot].compressedBytes, slots[slot].logicalBytes, slots[slot].tagged)
+    return (slots[slot].compressedBytes, slots[slot].logicalBytes, slots[slot].tagged,
+      slots[slot].codec)
   }
 
+  /// Drop one reference. The slot is retired only after the final reference,
+  /// so clone-shared swapped pages survive any single owner's destruction.
+  /// The ciphertext is never re-encrypted or moved by retirement.
   public borrowing func retire(_ slot: Int) -> Bool {
-    guard slots.indices.contains(slot), slots[slot].active else { return false }
-    slots[slot] = SwapSlot()
+    guard slots.indices.contains(slot), slots[slot].active, slots[slot].references != 0
+    else { return false }
+    slots[slot].references -= 1
+    if slots[slot].references == 0 { slots[slot] = SwapSlot() }
     return true
   }
 }
@@ -197,6 +221,7 @@ public struct SwapLedger: ~Copyable {
 public func swapWriteFrame(
   ledger: inout SwapLedger, key: borrowing BootSwapKey,
   compressed: UnsafeRawBufferPointer, logicalBytes: Int, tagged: Bool,
+  codec: CompressedCodec,
   swapOutput: UnsafeMutableBufferPointer<UInt8>,
   nonceScratch: UnsafeMutableBufferPointer<UInt8>
 ) -> Int? {
@@ -205,7 +230,8 @@ public func swapWriteFrame(
   guard compressed.count > 0, validLogical,
     swapOutput.count == compressed.count, nonceScratch.count == 24,
     let slot = ledger.publish(
-      compressedBytes: compressed.count, logicalBytes: logicalBytes, tagged: tagged),
+      compressedBytes: compressed.count, logicalBytes: logicalBytes, tagged: tagged,
+      codec: codec),
     let nonceValue = ledger.nonce(slot)
   else { return nil }
   UnsafeMutableRawBufferPointer(start: swapOutput.baseAddress, count: swapOutput.count).copyMemory(from: compressed)
@@ -228,7 +254,7 @@ public func swapReadFrame(
   ledger: borrowing SwapLedger, key: borrowing BootSwapKey, slot: Int,
   swapInput: UnsafeRawBufferPointer, output: UnsafeMutableBufferPointer<UInt8>,
   nonceScratch: UnsafeMutableBufferPointer<UInt8>
-) -> (logicalBytes: Int, tagged: Bool)? {
+) -> (logicalBytes: Int, tagged: Bool, codec: CompressedCodec)? {
   guard let metadata = ledger.metadata(slot),
     let nonceValue = ledger.nonce(slot),
     metadata.compressedBytes == swapInput.count,
@@ -238,5 +264,5 @@ public func swapReadFrame(
   else { return nil }
   UnsafeMutableRawBufferPointer(start: output.baseAddress, count: output.count).copyMemory(from: swapInput)
   guard key.apply(bytes: output, nonce: nonceScratch, counter: 1) else { return nil }
-  return (metadata.logicalBytes, metadata.tagged)
+  return (metadata.logicalBytes, metadata.tagged, metadata.codec)
 }

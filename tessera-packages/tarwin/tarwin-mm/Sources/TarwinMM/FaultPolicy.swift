@@ -4,6 +4,7 @@ public enum FaultBacking: UInt8, Equatable, Sendable {
   case file = 2
   case compressed = 3
   case swapped = 4
+  case resident = 5
 }
 
 public enum FaultAction: UInt8, Equatable, Sendable {
@@ -13,6 +14,7 @@ public enum FaultAction: UInt8, Equatable, Sendable {
   case filePage = 3
   case decompress = 4
   case swapIn = 5
+  case mapResident = 6
 }
 
 /// Ordered fault resolution: backing storage state determines the mechanism;
@@ -23,10 +25,11 @@ public func faultAction(_ backing: FaultBacking?, writable: Bool, executable: Bo
   guard let backing else { return .exception }
   switch backing {
   case .demandZero: return .zeroFill
-  case .copyOnWrite: return writable ? .privateCopy : .exception
+  case .copyOnWrite: return writable ? .privateCopy : .mapResident
   case .file: return .filePage
   case .compressed: return .decompress
   case .swapped: return .swapIn
+  case .resident: return .mapResident
   }
 }
 

@@ -58,7 +58,7 @@ private func fixture(
     let h = parent + 1 + i
     h.initialize(
       to: ObjectHeader(
-        source: ids, ownerJob: root.pointee.koid, kind: TarwinKind.thread, maximumRights: 0)!)
+        source: ids, ownerJob: root.pointee.koid, kind: TarwinKind.thread, maximumRights: 0x700)!)
     (records.baseAddress! + i).initialize(
       to: ThreadExecution(header: .init(h), process: p.member, job: tree.root)!)
   }
@@ -93,6 +93,42 @@ final class ProcessTests: XCTestCase {
       XCTAssertTrue(process.finishCleanup(tree: tree, notify: { _ in }))
     }
   }
+  func testCurrentThreadHandleIsPermanentPerThread() {
+    fixture { process, tree, a, b in
+      XCTAssertEqual(process.join(a, qos: 0, realtimeEntitled: false, tree: tree), .added)
+      XCTAssertEqual(process.join(b, qos: 0, realtimeEntitled: false, tree: tree), .added)
+      let id = a.pointee.header.pointee.koid
+      let other = b.pointee.header.pointee.koid
+      guard case .installed(let name) = process.currentThreadHandle(id, tree: tree),
+        case .installed(let again) = process.currentThreadHandle(id, tree: tree),
+        case .installed(let peer) = process.currentThreadHandle(other, tree: tree)
+      else { return XCTFail() }
+      XCTAssertEqual(name, again)
+      XCTAssertNotEqual(name, peer)
+      guard case .found(let grant) = process.handleReader.pinWithinEpoch(
+        name, kind: TarwinKind.thread, need: 0)
+      else { return XCTFail() }
+      XCTAssertEqual(grant.header, a.pointee.header)
+      XCTAssertEqual(grant.rights, 0x700)
+      grant.drop { _ in XCTFail() }
+      XCTAssertEqual(process.withHandles(tree: tree) { $0.count }, 2)
+      let closed = process.withHandles(tree: tree) { $0.close(name) { _ in XCTFail() } }
+      XCTAssertEqual(closed, false)
+      guard case .invalidHandle = process.withHandles(tree: tree, {
+        $0.derive(name, rights: 0x700, duplicate: false)
+      }) else { return XCTFail() }
+      guard case .installed(let same) = process.currentThreadHandle(id, tree: tree)
+      else { return XCTFail() }
+      XCTAssertEqual(name, same)
+      XCTAssertEqual(process.withHandles(tree: tree) { $0.count }, 2)
+      XCTAssertTrue(
+        process.requestExit(TaskExit(.exited, code: 0), tree: tree, stop: { _ in }))
+      guard case .invalidHandle = process.currentThreadHandle(id, tree: tree) else {
+        return XCTFail()
+      }
+    }
+  }
+
   func testSuspendAndAncestorFreezeCannotWakeBlockedOrUnstartedThread() {
     fixture { p, tree, a, b in
       let id = a.pointee.header.pointee.koid

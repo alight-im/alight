@@ -17,6 +17,7 @@ public struct HandleCell: ~Copyable {
   fileprivate let object = Atomic<UnsafeRawPointer?>(nil)
   fileprivate let rights = Atomic<UInt64>(0)
   fileprivate var generation: UInt64 = 1
+  fileprivate var borrowed = false
   fileprivate var next: Int
   fileprivate init(next: Int) { self.next = next }
 }
@@ -113,13 +114,14 @@ public struct HandleTable: ~Copyable {
     return c.pointee.published.load(ordering: .sequentiallyConsistent) == name ? c : nil
   }
 
-  private mutating func publish(_ grant: consuming ObjectGrant) -> UInt64 {
+  private mutating func publish(_ grant: consuming ObjectGrant, borrowed: Bool = false) -> UInt64 {
     let i = first
     let c = cells.baseAddress! + i
     first = c.pointee.next
     unused -= 1
     count += 1
     let name = UInt64(salt) << 56 | c.pointee.generation << 20 | UInt64(i)
+    c.pointee.borrowed = borrowed
     c.pointee.object.store(UnsafeRawPointer(grant.header), ordering: .sequentiallyConsistent)
     c.pointee.rights.store(grant.rights, ordering: .sequentiallyConsistent)
     c.pointee.published.store(name, ordering: .sequentiallyConsistent)
@@ -130,10 +132,23 @@ public struct HandleTable: ~Copyable {
   public mutating func install(_ header: UnsafePointer<ObjectHeader>, rights: UInt64)
     -> HandleMutation
   {
+    installNamed(header, rights: rights, borrowed: false)
+  }
+
+  /// Borrowed kernel-issued names are drained only with the process table.
+  mutating func installBorrowed(_ header: UnsafePointer<ObjectHeader>, rights: UInt64)
+    -> HandleMutation
+  {
+    installNamed(header, rights: rights, borrowed: true)
+  }
+
+  private mutating func installNamed(
+    _ header: UnsafePointer<ObjectHeader>, rights: UInt64, borrowed: Bool
+  ) -> HandleMutation {
     guard rights & header.pointee.maximumRights == rights else { return .accessDenied }
     guard freeCount > 0 else { return .limit }
     guard header.pointee.retainIfLive() else { return .invalidHandle }
-    return .installed(publish(ObjectGrant(header: header, rights: rights)))
+    return .installed(publish(ObjectGrant(header: header, rights: rights), borrowed: borrowed))
   }
 
   private func snapshot(_ c: UnsafeMutablePointer<HandleCell>) -> (
@@ -151,6 +166,7 @@ public struct HandleTable: ~Copyable {
     c.pointee.published.store(0, ordering: .sequentiallyConsistent)
     c.pointee.object.store(nil, ordering: .sequentiallyConsistent)
     c.pointee.rights.store(0, ordering: .sequentiallyConsistent)
+    c.pointee.borrowed = false
     count -= 1
     if c.pointee.generation != HandleLayout.lastGeneration {
       c.pointee.generation += 1
@@ -168,13 +184,14 @@ public struct HandleTable: ~Copyable {
 
   public mutating func close(_ name: UInt64, retire: (UnsafePointer<ObjectHeader>) -> Void) -> Bool
   {
-    guard let c = live(name) else { return false }
+    guard let c = live(name), !c.pointee.borrowed else { return false }
     remove(c, index: Int(handleIndex(name))).drop(retire: retire)
     return true
   }
 
   public mutating func derive(_ name: UInt64, rights: UInt64, duplicate: Bool) -> HandleMutation {
     guard let c = live(name) else { return .invalidHandle }
+    guard duplicate || !c.pointee.borrowed else { return .invalidHandle }
     let source = snapshot(c)
     guard handleMayDerive(source.rights, rights, duplicate) else { return .accessDenied }
     let reduced = rights == UInt64.max ? source.rights : rights
