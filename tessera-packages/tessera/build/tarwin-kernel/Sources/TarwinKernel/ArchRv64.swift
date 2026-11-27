@@ -817,9 +817,10 @@
 
   /// Decode the calling hart's discovery snapshot from the verified boot
   /// chain's device tree, the firmware's SBI version and the hart's own
-  /// architectural vector length. The extension facts are firmware evidence;
-  /// the vector length is read on the hart being admitted, never copied from
-  /// another hart.
+  /// architectural vector length, together with the platform evidence that
+  /// an IMSIC file and an APLIC wired domain deliver to that hart. The
+  /// extension facts are firmware evidence; the vector length is read on the
+  /// hart being admitted, never copied from another hart.
   private func processorFeatures(
     info: BootInfo, layout: KernelStartupLayout, hart: UInt64
   ) -> RvProcessorFeatures? {
@@ -833,7 +834,11 @@
         tree, hardwareID: hart, sbiVersion: sbiVersion, vlenb: rv64VectorLengthBytes(),
         into: buffer)
       else { return nil }
-      return RvProcessorFeatures(UnsafeBufferPointer(buffer))
+      let interrupts = treeRV64InterruptEvidence(tree, hardwareID: hart)
+      guard interrupts.interruptFile, interrupts.wiredDomain,
+        let features = RvProcessorFeatures(UnsafeBufferPointer(buffer))
+      else { return nil }
+      return features
     }
   }
 
