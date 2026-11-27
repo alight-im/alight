@@ -99,8 +99,11 @@ public struct X64LazyTiles<Hardware: X64LazyTileHardware, Storage: LazyVectorSto
   }
 
   @_semantics("tarwin.context.any")
-  private mutating func area(_ thread: UInt64) -> LazyVectorArea? {
-    guard let area = storage.area(of: .amx, thread: thread),
+  private mutating func area(_ thread: UInt64, firstUse: Bool = false) -> LazyVectorArea? {
+    let found = firstUse
+      ? storage.prepareArea(of: .amx, thread: thread)
+      : storage.area(of: .amx, thread: thread)
+    guard let area = found,
       layout.validStorage(address: area.address, count: area.count)
     else { return nil }
     return area
@@ -136,7 +139,7 @@ public struct X64LazyTiles<Hardware: X64LazyTileHardware, Storage: LazyVectorSto
 
   @_semantics("tarwin.context.any")
   public mutating func enable(_ unit: ExtendedVectorUnit, thread: UInt64, mask: UInt8) -> Bool {
-    guard unit == .amx, let area = area(thread), clearHeader(area) else { return false }
+    guard unit == .amx, let area = area(thread, firstUse: true), clearHeader(area) else { return false }
     // The tiles are in their initial state by this type's rule; disarming
     // the trap is the whole of a first use. A control the processor refuses
     // leaves the lazy-state boundary unknown, exactly as it does on a switch.

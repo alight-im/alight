@@ -150,9 +150,14 @@ public struct ArmLazyVectors<Hardware: ArmLazyVectorHardware, Storage: LazyVecto
   }
 
   @_semantics("tarwin.context.any")
-  private mutating func area(_ unit: ExtendedVectorUnit, _ thread: UInt64) -> LazyVectorArea? {
-    guard let bytes = lengths.areaBytes(of: unit),
-      let area = storage.area(of: unit, thread: thread),
+  private mutating func area(
+    _ unit: ExtendedVectorUnit, _ thread: UInt64, firstUse: Bool = false
+  ) -> LazyVectorArea? {
+    guard let bytes = lengths.areaBytes(of: unit) else { return nil }
+    let found = firstUse
+      ? storage.prepareArea(of: unit, thread: thread)
+      : storage.area(of: unit, thread: thread)
+    guard let area = found,
       area.address != 0,
       area.address & UInt64(ArmLazyVectorLengths.areaAlignment - 1) == 0,
       area.count >= bytes
@@ -297,7 +302,7 @@ public struct ArmLazyVectors<Hardware: ArmLazyVectorHardware, Storage: LazyVecto
     case .amx:
       return false
     case .sve:
-      guard let area = area(.sve, thread) else { return false }
+      guard let area = area(.sve, thread, firstUse: true) else { return false }
       if before & ExtendedVectorUnit.sme.bit != 0 {
         // In streaming mode the registers are the streaming ones and an
         // SVE trap is not a first use of anything.
@@ -318,7 +323,7 @@ public struct ArmLazyVectors<Hardware: ArmLazyVectorHardware, Storage: LazyVecto
       }
       return true
     case .sme:
-      guard let area = area(.sme, thread), images(area) != nil else { return false }
+      guard let area = area(.sme, thread, firstUse: true), images(area) != nil else { return false }
       publish(mask)
       // SVCR is zero here by this type's rule, and with both bits clear
       // the unit holds no state: entering streaming mode and turning ZA on
