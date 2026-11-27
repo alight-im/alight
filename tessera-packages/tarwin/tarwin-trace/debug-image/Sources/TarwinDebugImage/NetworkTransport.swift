@@ -27,6 +27,12 @@ public struct DebugNetworkPacketScratch: ~Copyable {
 /// stream order, emitted packet bytes enter the endpoint's fixed output stream,
 /// and a protocol detach starts the TCP close only after that output has been
 /// queued. All machine operations remain caller-supplied composition facts.
+/// The result is true exactly when a protocol interrupt byte arrived while the
+/// debugger owned a running machine. Stopping that machine is deliberately not
+/// done here: the polling processor's stop-board operation is architecture
+/// composition, and the later all-CPU stop is published through
+/// `machineStoppedDebugNetworkTransport`.
+@discardableResult
 public func receiveDebugNetworkTransportFrame(
   length: UInt64,
   byte: (UInt64) -> UInt8,
@@ -56,7 +62,8 @@ public func receiveDebugNetworkTransportFrame(
   registerSpan: (UInt64) -> (offset: UInt64, bytes: UInt64)? = { _ in nil },
   selectRunThread: (UInt64) -> Bool = { _ in true },
   emitFrame: (UInt64, (UInt64) -> UInt8) -> Void
-) {
+) -> Bool {
+  var interruptRequested = false
   endpoint.receiveFrame(
     length: length, byte: byte, now: now, stream: &stream,
     connect: {
@@ -68,7 +75,7 @@ public func receiveDebugNetworkTransportFrame(
       transport.disconnect(resumeAll: resumeAll)
     },
     receiveByte: { input, output in
-      _ = transport.receive(
+      let result = transport.receive(
         input,
         savePacketByte: { scratch.save($0, $1) },
         packetByte: { scratch.byte($0) },
@@ -90,6 +97,7 @@ public func receiveDebugNetworkTransportFrame(
         selectRunThread: selectRunThread,
         resumeAll: resumeAll,
         send: { output.write($0) })
+      if case .some(.interrupted) = result { interruptRequested = true }
     },
     emitFrame: emitFrame)
 
@@ -98,6 +106,7 @@ public func receiveDebugNetworkTransportFrame(
   if !transport.connected, endpoint.connected {
     endpoint.close(now: now, stream: &stream, emitFrame: emitFrame)
   }
+  return interruptRequested
 }
 
 /// Poll retransmission and asynchronously produced output. A TCP failure that
