@@ -607,7 +607,19 @@ public struct MemorySyncCalls<C: MemoryCallContext>: CallProvider {
   private func placeDynamically(
     hint: UInt64, fit: (borrowing UserAddressSpace, UInt64, UInt64) -> UInt64?
   ) -> UInt64? {
-    if hint != 0 { return context.withCallerSpace { fit($0, hint, .max) } }
+    if hint != 0 {
+      // Appendix A.2 gives Memory mappings and reservations the ordinary
+      // region alone. A hint is only the lowest byte the caller accepts: the
+      // floor is the first page at or after it, clamped upward to the
+      // ordinary region. A hint at or beyond its end accepts none of it.
+      let pageSize = UInt64(context.memory.objects.pageSize)
+      guard hint <= UInt64.max - (pageSize - 1) else { return nil }
+      let pageFloor = (hint + pageSize - 1) & ~(pageSize - 1)
+      guard pageFloor < ordinaryMappingRegionEnd else { return nil }
+      return context.withCallerSpace {
+        fit($0, max(pageFloor, ordinaryMappingRegionBase), ordinaryMappingRegionEnd)
+      }
+    }
     guard let draw = context.drawPlacementEntropy(),
       let slide = randomSlide(
         requiredRandomEntropy(.heapSpan), pageSize: UInt64(context.memory.objects.pageSize),

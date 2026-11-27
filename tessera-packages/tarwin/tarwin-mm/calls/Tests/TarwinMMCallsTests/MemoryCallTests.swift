@@ -851,6 +851,62 @@ final class MemoryCallTests: XCTestCase {
     XCTAssertEqual(context.placementDraws.count, 1)
   }
 
+  /// A nonzero hint is the lowest address the caller accepts, not permission
+  /// to use another class of Appendix A.2 address space: mappings and
+  /// reservations still belong to the ordinary region alone.
+  func testHintedPlacementStaysInsideTheOrdinaryMappingRegion() {
+    let storage = HarnessStorage()
+    guard let context = storage.makeContext() else {
+      XCTFail("context")
+      return
+    }
+    var provider = MemorySyncCalls(context)
+    let page = UInt64(context.memory.objects.pageSize)
+    let created = invoke(&provider, TarwinCall.memoryCreate, [page, 0])
+    XCTAssertEqual(created.status, 0)
+
+    // A floor in the image region can be satisfied by the first ordinary
+    // address above it.
+    let lowMap = invoke(
+      &provider, TarwinCall.memoryMap, [created.first, 0, page, 1, 0, imageRegionBase])
+    XCTAssertEqual(lowMap.status, 0)
+    XCTAssertEqual(lowMap.first, ordinaryMappingRegionBase)
+    XCTAssertEqual(
+      userRegion(lowMap.first, length: page, pageSize: page, userBits: 47), 2)
+
+    // The hint is the lowest byte accepted, not itself a required page
+    // boundary: the first whole page at or after it is the floor.
+    let unalignedMap = invoke(
+      &provider, TarwinCall.memoryMap,
+      [created.first, 0, page, 1, 0, ordinaryMappingRegionBase + page + 1])
+    XCTAssertEqual(unalignedMap.status, 0)
+    XCTAssertEqual(unalignedMap.first, ordinaryMappingRegionBase + 2 * page)
+
+    // The GPU reservation and kernel shared pages are not backing store a
+    // Memory call can take, whatever the caller's floor.
+    let gpuHint = UInt64(1) << 46
+    XCTAssertEqual(userRegion(gpuHint, length: page, pageSize: page, userBits: 47), 3)
+    XCTAssertEqual(
+      invoke(&provider, TarwinCall.memoryMap, [created.first, 0, page, 1, 0, gpuHint]).status,
+      syscallStatus(30, 1))
+    XCTAssertEqual(
+      invoke(&provider, TarwinCall.memoryReserve, [page, page, gpuHint]).status,
+      syscallStatus(30, 1))
+    let sharedHint = (UInt64(1) << 47) - page
+    XCTAssertEqual(userRegion(sharedHint, length: page, pageSize: page, userBits: 47), 4)
+    XCTAssertEqual(
+      invoke(&provider, TarwinCall.memoryReserve, [page, page, sharedHint]).status,
+      syscallStatus(30, 1))
+
+    // The same floor rule applies to reservations below the ordinary region:
+    // they are placed in it, at or after the floor, never in the image region.
+    let lowReserve = invoke(&provider, TarwinCall.memoryReserve, [page, page, imageRegionBase])
+    XCTAssertEqual(lowReserve.status, 0)
+    XCTAssertGreaterThanOrEqual(lowReserve.first, ordinaryMappingRegionBase)
+    XCTAssertEqual(
+      userRegion(lowReserve.first, length: page, pageSize: page, userBits: 47), 2)
+  }
+
   /// When nothing is free from the drawn point to the end of the region the
   /// mapping takes the first gap of the region instead of failing.
   func testPlacementWrapsToTheStartOfTheRegionWhenTheRestIsTaken() {
