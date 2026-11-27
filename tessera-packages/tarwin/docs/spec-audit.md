@@ -2165,6 +2165,13 @@ No specification or status word changed. The implementation changes of
 14097 to 14533 other than 14506 and 14508, and the older backlog named in
 round 96, remain for the next rounds.
 
+Round 99, at 14570: fold the conformance-guest change of 14526 into section
+34. The change is LD-154 and is recorded in the section entry below. Read,
+not run: no QEMU conformance guest, loader execution probe or host suite
+was started here. No specification or status word changed. The
+implementation changes of 14097 to 14570 other than 14506, 14508 and
+14526, and the older backlog named in round 96, remain for the next rounds.
+
 Line numbers
 are those of the sequence at which an entry was written. Method: every section of the specification
 was read, then each clause was searched for, ignoring letter case, in the
@@ -22194,6 +22201,21 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
 
 ### §34 Conformance and performance — Gap
 
+- Folded at 14570 (the change of 14526, LD-154; read, not run): the
+  conformance guest's Loader and code-signing cases now judge a signed
+  native image of the machine the guest boots on. On aarch64 that remains
+  the loader interoperability boot set's signed initial process; on x64 and
+  rv64 `tarwin-loader`'s `probe-fixture` host tool writes the machine's
+  signed fixture at guest-build time only after the kernel loader admits it
+  under its pinned root, and `build.sh` links the selected image and root
+  certificate into the guest (`conformance/guest/README.md:379` to `:385`,
+  `guest/boot/loader-fixture.S`). The cases pin that certificate as their
+  only trust anchor. This removes the previous cross-architecture-image
+  substitution from the guest evidence. It does not make the x64 or rv64
+  signer independent of the loader project, does not supply a process or
+  pager for page-in, and does not make the QEMU guest the reference-device
+  or composed-kernel suite §34 requires. No status change.
+
 - Folded at 14096 (the changes of 13995 and 14096; `ChannelWireFuzzTests`
   run here, 3 passed; the rest read, not run): the QEMU guest harness now
   preflights `nice`, `timeout` and the architecture's emulator before
@@ -22302,11 +22324,19 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   three machines when LD-147 was written) and six Trace cases (see §28;
   `check-trace-guest.sh`, AC-033) on the three machines. Neither script
   was run to a result here at 2679 (see section 28).
-  What the Loader cases do not show, by AC-032's
-  own statement: the one signed image they judge is an aarch64 image, so
-  x64 and rv64 run the admission code over it and no signed image of their
-  own target; a page-in is the loader's verification of a frame the case
-  owns, with no process or pager. The loader execution probe
+  What the Loader cases did not show before 14526, by AC-032's
+  own statement, was admission of a signed image of the machine under test:
+  the one signed image was aarch64, so x64 and rv64 ran the admission code
+  over it and no signed image of their own target. LD-154 closes that
+  target-form limitation in the guest: the cases now run over a signed
+  native image of the machine the guest runs on, aarch64 still using the
+  interoperability boot-set image and x64 and rv64 using the signed
+  probe fixture written at guest-build time only after the kernel loader
+  admits it under its pinned root (`conformance/guest/README.md:379` to
+  `:385`, `guest/boot/loader-fixture.S`, decision LD-154). The fixture is
+  probe-only signed test data, so this is not an independent signer for
+  x64 or rv64; a page-in remains the loader's verification of a frame the
+  case owns, with no process or pager. The loader execution probe
   (`tarwin-loader/tests/LoaderExecutionProbe`, outside the guest) does
   judge a signed image of each machine's own target since LD-128: all
   three ISAs ran to their final line on QEMU with the x64 and rv64 images
