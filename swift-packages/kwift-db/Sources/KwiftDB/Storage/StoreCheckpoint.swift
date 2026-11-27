@@ -54,6 +54,43 @@ extension Store {
     try synchronizeDirectory(destination.deletingLastPathComponent())
   }
 
+  /// Writes a checkpoint of the database in `directory`, which no store may
+  /// have open: the same files ``checkpoint(into:)`` copies, read from the
+  /// manifest on disk. Works when a table cannot be opened, because no table
+  /// is opened.
+  ///
+  /// - Throws: `KwiftDBError.io` when the directory is open elsewhere,
+  ///   `destination` exists, or a file cannot be linked or copied.
+  public static func checkpoint(closedDirectory directory: URL, into destination: URL) throws {
+    let lock = try StoreDirectoryLock(directory: directory)
+    do {
+      let manager = FileManager.default
+      guard !manager.fileExists(atPath: destination.path) else {
+        throw KwiftDBError.io("checkpoint destination already exists: \(destination.path)")
+      }
+      let manifest = try ManifestFile.load(from: directory)
+      let partial = destination.deletingLastPathComponent()
+        .appending(path: destination.lastPathComponent + ".partial", directoryHint: .isDirectory)
+      try removeItemIfPresent(partial)
+      try createDirectory(partial)
+      for table in manifest.tables {
+        try linkOrCopy(tableURL(directory, number: table.number), to: tableURL(partial, number: table.number))
+      }
+      for number in try liveLogs(in: directory, from: manifest.log) {
+        try copySynchronized(logURL(directory, number: number), to: logURL(partial, number: number))
+      }
+      try ManifestFile.store(manifest, in: partial)
+      try moveItem(partial, to: destination)
+      try synchronizeDirectory(destination.deletingLastPathComponent())
+    } catch let checkpointError {
+      do { try lock.close() } catch let closeError {
+        throw KwiftDBError.io("\(checkpointError); and releasing the lock on \(directory.path) failed: \(closeError)")
+      }
+      throw checkpointError
+    }
+    try lock.close()
+  }
+
   /// Replaces the database in `directory` with the checkpoint at `checkpoint`.
   ///
   /// Every store file in `directory` (`MANIFEST` and the numbered logs and

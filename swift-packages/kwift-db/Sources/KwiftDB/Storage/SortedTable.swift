@@ -10,21 +10,34 @@ internal final class SortedTable {
   let record: TableRecord
   let size: UInt64
   private let file: StorageFile
-  private let filter: BloomFilter
+  /// Nil only for a table opened for salvage whose filter block is
+  /// unreadable: every key may then be in it.
+  private let filter: BloomFilter?
+  /// Why the filter block could not be read, for a table opened for salvage.
+  let filterFailure: String?
   private let handles: [BlockHandle]
   private let format: TableCodec.Format
 
-  private init(record: TableRecord, size: UInt64, file: StorageFile, filter: BloomFilter, handles: [BlockHandle], format: TableCodec.Format) {
+  private init(
+    record: TableRecord, size: UInt64, file: StorageFile, filter: BloomFilter?, filterFailure: String? = nil,
+    handles: [BlockHandle], format: TableCodec.Format
+  ) {
     self.record = record
     self.size = size
     self.file = file
     self.filter = filter
+    self.filterFailure = filterFailure
     self.handles = handles
     self.format = format
   }
 
   /// Opens a table and reads the footer, filter, and block index.
-  static func open(record: TableRecord, at url: URL) throws -> SortedTable {
+  ///
+  /// With `toleratingFilter`, a filter block that fails its checksum or does
+  /// not decode leaves the table without a filter (``filterFailure`` says
+  /// why) instead of failing the open: salvage reads such a table's data
+  /// blocks, whose own checksums still guard them.
+  static func open(record: TableRecord, at url: URL, toleratingFilter: Bool = false) throws -> SortedTable {
     let file = try StorageFile.openForReading(at: url)
     do {
       let size = try file.size()
@@ -48,8 +61,14 @@ internal final class SortedTable {
       guard filterEnd == indexOffset, indexEnd == footerOffset else {
         throw KwiftDBError.corruptStorage("table footer ranges are inconsistent")
       }
-      let filterData = try readCheckedBlock(file, offset: filterOffset, length: filterLength)
-      let filter = try BloomFilter.decode(filterData)
+      var filter: BloomFilter?
+      var filterFailure: String?
+      do {
+        filter = try BloomFilter.decode(try readCheckedBlock(file, offset: filterOffset, length: filterLength))
+      } catch let error as KwiftDBError {
+        guard toleratingFilter, case .corruptStorage = error else { throw error }
+        filterFailure = "filter block: \(error)"
+      }
       let indexData = try readCheckedBlock(file, offset: indexOffset, length: indexLength)
       var indexReader = BinaryReader(indexData)
       var handles: [BlockHandle] = []
@@ -66,7 +85,8 @@ internal final class SortedTable {
           throw KwiftDBError.corruptStorage("table index keys are out of order")
         }
       }
-      return SortedTable(record: record, size: size, file: file, filter: filter, handles: handles, format: format)
+      return SortedTable(
+        record: record, size: size, file: file, filter: filter, filterFailure: filterFailure, handles: handles, format: format)
     } catch {
       try? file.close()
       throw error
@@ -172,7 +192,7 @@ internal final class SortedTable {
     at snapshot: DatabaseUInt,
     cache: inout KeptBlocks
   ) throws -> Version? {
-    guard filter.mayContain(key) else { return nil }
+    if let filter, !filter.mayContain(key) { return nil }
     var index = firstBlock(whoseLastKeyIsAtLeast: key)
     while index < handles.count {
       let handle = handles[index]
@@ -216,6 +236,10 @@ internal final class SortedTable {
   func entries(inBlock number: Int, cache: inout KeptBlocks) throws -> [Entry] {
     try readEntries(in: number, cache: &cache)
   }
+
+  /// The last key of data block `number`, inclusive: with the previous
+  /// block's, it bounds the keys the block holds.
+  func lastKey(ofBlock number: Int) -> [UInt8] { handles[number].lastKey }
 
   /// Reads every entry in table order.
   func allEntries(cache: inout KeptBlocks) throws -> [Entry] {
