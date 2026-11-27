@@ -247,7 +247,7 @@ private func tarwinRoot() -> URL {
   let required: Set<String> = [
     "gpu.memory-charging", "gpu.device-local-aperture", "gpu.fences",
     "gpu.doorbell-revocation", "gpu.address-spaces", "gpu.user-mode-queues",
-    "gpu.presentation-deadline",
+    "gpu.presentation-deadline", "gpu.device-interface",
   ]
   let entries = hostSuiteEntries(suite: "gpu")
   #expect(entries.contains { $0.id == "device.gpu" })
