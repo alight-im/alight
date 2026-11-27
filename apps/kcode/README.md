@@ -182,7 +182,10 @@ A host module-set build uses the same proxy for those per-module rules; with
 no second destination there is nothing to strip.
 
 Apple framework imports are aliased to KiOS by default
-(`-module-alias SwiftUI=KwiftUI`, `UIKit=KUIKit`, …). An alias is emitted
+(`-module-alias SwiftUI=KwiftUI`, `UIKit=KUIKit`, …). Apple's
+underscore-prefixed SwiftUI integration modules are aliased to the K framework
+holding that API (`_AuthenticationServices_SwiftUI=KAuthenticationServices`,
+`_PhotosUI_SwiftUI=KPhotosUI`). An alias is emitted
 only when its K module is resolvable: declared in the package's
 dependency graph, found under `--kios-modules <dir>` (added to the
 compiler's and linker's search path), or shipped inside the resolved
