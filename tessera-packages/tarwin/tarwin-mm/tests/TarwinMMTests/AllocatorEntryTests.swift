@@ -239,6 +239,100 @@ private func withArenaAndTable(
   }
 }
 
+
+@Test func allocatorEntriesRouteLargeAllocationsAndReallocations() {
+  let smallMemory = UnsafeMutableRawPointer.allocate(byteCount: 8192, alignment: 4096)
+  let largeMemory = UnsafeMutableRawPointer.allocate(byteCount: 256 * 1024, alignment: 4096)
+  defer {
+    smallMemory.deallocate()
+    largeMemory.deallocate()
+  }
+  var slabStorage = [HeapSlab](repeating: HeapSlab(), count: 2)
+  var largeSlots = [LargeAllocationSlot](repeating: LargeAllocationSlot(), count: 3)
+  var objectSlots = [AllocatorObject](repeating: AllocatorObject(), count: 8)
+  slabStorage.withUnsafeMutableBufferPointer { slabs in
+    largeSlots.withUnsafeMutableBufferPointer { largeSlotBuffer in
+      objectSlots.withUnsafeMutableBufferPointer { objectBuffer in
+        let smallRaw = UnsafeMutableRawBufferPointer(start: smallMemory, count: 8192)
+        let largeRaw = UnsafeMutableRawBufferPointer(start: largeMemory, count: 256 * 1024)
+        guard var heap = HeapArena(storage: smallRaw, metadata: slabs, policy: .noHardwareTags),
+          heap.provision(typeID: 77, sizeClass: 32, slots: 4),
+          var large = LargeObjectAllocator(memory: largeRaw, slots: largeSlotBuffer, pageSize: 4096)
+        else {
+          Issue.record("routed allocator setup")
+          return
+        }
+        let table = AllocatorObjectTable(objects: objectBuffer)
+        let tooLargeForSmallOnly = table.allocateRaw(
+          size: 65537, alignment: 4096, typeID: 77, job: 9, heap: &heap, context: .anyContext)
+        #expect(tooLargeForSmallOnly == nil)
+        guard let small = table.allocateRaw(
+          size: 32, alignment: 8, typeID: 77, job: 9, heap: &heap, large: &large,
+          context: .anyContext)
+        else {
+          Issue.record("small routed allocation")
+          return
+        }
+        let smallBackingLarge = table.usesLargeStorage(small)
+        let smallHasLargeGuards = large.guardsValidate(small)
+        #expect(smallBackingLarge == false)
+        #expect(!smallHasLargeGuards)
+        for i in 0..<10 { small.storeBytes(of: UInt8(70 + i), toByteOffset: i, as: UInt8.self) }
+        guard let grown = table.reallocate(
+          small, size: 65537, alignment: 4096, heap: &heap, large: &large,
+          context: .anyContext)
+        else {
+          Issue.record("grow across large boundary")
+          return
+        }
+        let grownBackingLarge = table.usesLargeStorage(grown)
+        let grownHasLargeGuards = large.guardsValidate(grown)
+        #expect(grownBackingLarge == true)
+        #expect(grownHasLargeGuards)
+        for i in 0..<10 {
+          #expect(grown.load(fromByteOffset: i, as: UInt8.self) == UInt8(70 + i))
+        }
+        for i in 10..<64 {
+          #expect(grown.load(fromByteOffset: i, as: UInt8.self) == 0)
+        }
+        guard let shrunk = table.reallocate(
+          grown, size: 32, alignment: 8, heap: &heap, large: &large, context: .anyContext)
+        else {
+          Issue.record("shrink across large boundary")
+          return
+        }
+        let shrunkBackingLarge = table.usesLargeStorage(shrunk)
+        #expect(shrunkBackingLarge == false)
+        for i in 0..<10 {
+          #expect(shrunk.load(fromByteOffset: i, as: UInt8.self) == UInt8(70 + i))
+        }
+        let shrunkFreed = table.free(shrunk, heap: &heap, large: &large)
+        #expect(shrunkFreed)
+
+        guard let counted = table.allocateCounted(
+          size: 65537, alignment: 4096, descriptor: 101, typeID: 77, job: 9,
+          heap: &heap, large: &large, context: .anyContext)
+        else {
+          Issue.record("counted large allocation")
+          return
+        }
+        let countedBackingLarge = table.usesLargeStorage(counted)
+        let countedRetained = table.retain(counted)
+        #expect(countedBackingLarge == true)
+        #expect(countedRetained)
+        var destroyed = 0
+        let firstRelease = table.release(counted, heap: &heap, large: &large, destroy: { _ in destroyed += 1 })
+        let finalRelease = table.release(counted, heap: &heap, large: &large, destroy: { _ in destroyed += 1 })
+        let staleRelease = table.release(counted, heap: &heap, large: &large)
+        #expect(firstRelease == .alive)
+        #expect(finalRelease == .destroyed)
+        #expect(destroyed == 1)
+        #expect(staleRelease == .invalid)
+      }
+    }
+  }
+}
+
 @Test func largeMteAllocationsAreTaggedAndRetagged() {
   let memory = UnsafeMutableRawPointer.allocate(byteCount: 160 * 1024, alignment: 4096)
   defer { memory.deallocate() }
