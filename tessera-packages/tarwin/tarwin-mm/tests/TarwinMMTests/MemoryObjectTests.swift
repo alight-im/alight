@@ -2,7 +2,7 @@ import TarwinMM
 import Testing
 
 private func withMemorySpace(
-  objectCount: Int = 6, pageCapacity: Int = 4, pageSlots: Int = 8,
+  objectCount: Int = 6, pageCapacity: Int = 4, pageSlots: Int = 9,
   _ body: (borrowing MemoryObjectSpace) -> Void
 ) {
   var objectSlots = [MemoryObjectRecord](repeating: MemoryObjectRecord(), count: objectCount)
@@ -12,21 +12,27 @@ private func withMemorySpace(
   for page in max(0, pageSlots - 2)..<pageSlots {
     reserveWords[page / 64] |= UInt64(1) << UInt64(page % 64)
   }
+  var physicalWords = [UInt64](repeating: 0, count: (pageSlots + 63) / 64)
+  let physicalPage = pageSlots - 3
+  physicalWords[physicalPage / 64] |= UInt64(1) << UInt64(physicalPage % 64)
   let backing = UnsafeMutableRawPointer.allocate(byteCount: pageSlots * 4096, alignment: 4096)
   defer { backing.deallocate() }
   objectSlots.withUnsafeMutableBufferPointer { objects in
     entrySlots.withUnsafeMutableBufferPointer { entries in
       pages.withUnsafeMutableBufferPointer { pageBuffer in
         reserveWords.withUnsafeBufferPointer { reserve in
-          let bytes = UnsafeMutableRawBufferPointer(start: backing, count: pageSlots * 4096)
-          guard let space = MemoryObjectSpace(
-            objects: objects, entries: entries, pages: pageBuffer, bytes: bytes,
-            pageCapacity: pageCapacity, pageSize: 4096, contiguousReserve: reserve)
-          else {
-            Issue.record("memory object space setup")
-            return
+          physicalWords.withUnsafeBufferPointer { physicalMemory in
+            let bytes = UnsafeMutableRawBufferPointer(start: backing, count: pageSlots * 4096)
+            guard let space = MemoryObjectSpace(
+              objects: objects, entries: entries, pages: pageBuffer, bytes: bytes,
+              pageCapacity: pageCapacity, pageSize: 4096, contiguousReserve: reserve,
+              physicalMemory: physicalMemory)
+            else {
+              Issue.record("memory object space setup")
+              return
+            }
+            body(space)
           }
-          body(space)
         }
       }
     }
@@ -110,37 +116,69 @@ private func withMemorySpace(
 @Test func memoryObjectKindsAndContiguity() {
   withMemorySpace { space in
     guard let ordinaryFirst = space.create(kind: .anonymous, pages: 3),
-      let ordinarySecond = space.create(kind: .anonymous, pages: 3)
+      let ordinarySecond = space.create(kind: .anonymous, pages: 2)
     else {
       Issue.record("ordinary reserve pressure")
       return
     }
     let firstCommitted = space.commit(ordinaryFirst, pageRange: 0..<3)
-    let secondCommitted = space.commit(ordinarySecond, pageRange: 0..<3)
+    let secondCommitted = space.commit(ordinarySecond, pageRange: 0..<2)
     #expect(firstCommitted && secondCommitted)
-    guard let ordinaryOverflow = space.create(kind: .anonymous, pages: 1) else {
+    guard let ordinaryOverflow = space.create(kind: .anonymous, pages: 2) else {
       Issue.record("ordinary overflow object")
       return
     }
-    let overflowCommitted = space.commit(ordinaryOverflow, pageRange: 0..<1)
+    let overflowCommitted = space.commit(ordinaryOverflow, pageRange: 0..<2)
+    let firstOverflowState = space.pageDebugState(ordinaryOverflow, page: 0)
+    let secondOverflowState = space.pageDebugState(ordinaryOverflow, page: 1)
+    let overflowPin = space.pin(ordinaryOverflow, pageRange: 0..<2)
     let overflowDestroyed = space.destroy(ordinaryOverflow)
     #expect(!overflowCommitted && overflowDestroyed)
-    let purposelessPhysical = space.create(kind: .physical, pages: 1, physicalBase: 8192)
+    #expect(firstOverflowState?.resident == false && secondOverflowState?.resident == false)
+    #expect(!overflowPin)
+    let physicalBase = UInt64(6 * 4096)
+    let purposelessPhysical = space.create(kind: .physical, pages: 1, physicalBase: physicalBase)
     #expect(purposelessPhysical == nil)
+    let unmarkedPhysical = space.create(
+      kind: .physical, pages: 1, physicalBase: 4096, physicalUse: .mmioRange)
+    let outsidePhysical = space.create(
+      kind: .physical, pages: 1, physicalBase: UInt64(9 * 4096), physicalUse: .mmioRange)
+    let unalignedPhysical = space.create(
+      kind: .physical, pages: 1, physicalBase: physicalBase + 1, physicalUse: .mmioRange)
+    #expect(unmarkedPhysical == nil && outsidePhysical == nil && unalignedPhysical == nil)
     let misusedContiguous = space.create(
       kind: .contiguous, pages: 2, physicalBase: 1 << 20, physicalUse: .mmioRange)
     #expect(misusedContiguous == nil)
     guard let contiguous = space.create(kind: .contiguous, pages: 2, physicalBase: 1 << 20),
       let physical = space.create(
-        kind: .physical, pages: 1, physicalBase: 8192, physicalUse: .mmioRange)
+        kind: .physical, pages: 1, physicalBase: physicalBase, physicalUse: .mmioRange)
     else {
       Issue.record("create kinds")
       return
     }
+    let overlappingPhysical = space.create(
+      kind: .physical, pages: 1, physicalBase: physicalBase, physicalUse: .firmwareTable)
+    #expect(overlappingPhysical == nil)
     let physicalPurpose = space.physicalUse(physical)
     #expect(physicalPurpose == .mmioRange)
+    let physicalResident = space.pageDebugState(physical, page: 0)?.resident
+    let physicalResize = space.resize(physical, pages: 2)
+    let physicalDecommit = space.decommit(physical, pageRange: 0..<1)
+    let physicalCommit = space.commit(physical, pageRange: 0..<1)
+    #expect(physicalResident == true)
+    #expect(!physicalResize && !physicalDecommit)
+    #expect(physicalCommit)
     let contiguousClone = space.clone(contiguous)
     #expect(contiguousClone == nil)
+    let physicalByte = UnsafeMutablePointer<UInt8>.allocate(capacity: 1)
+    defer { physicalByte.deallocate() }
+    physicalByte[0] = 0x5a
+    let physicalWrite = space.write(
+      physical, offset: 0, from: UnsafeRawBufferPointer(start: physicalByte, count: 1))
+    physicalByte[0] = 0
+    let physicalRead = space.read(
+      physical, offset: 0, into: UnsafeMutableRawBufferPointer(start: physicalByte, count: 1))
+    #expect(physicalWrite && physicalRead && physicalByte[0] == 0x5a)
     let physicalPolicy = space.info(physical)?.cachePolicy
     #expect(physicalPolicy == .device)
     let physicalWriteBack = space.setCachePolicy(physical, policy: .writeBack)
@@ -158,5 +196,69 @@ private func withMemorySpace(
     #expect(contiguousDestroyed)
     let physicalDestroyed = space.destroy(physical)
     #expect(physicalDestroyed)
+    guard let recreatedPhysical = space.create(
+      kind: .physical, pages: 1, physicalBase: physicalBase, physicalUse: .mmioRange)
+    else {
+      Issue.record("recreate physical")
+      return
+    }
+    physicalByte[0] = 0
+    let preservedRead = space.read(
+      recreatedPhysical, offset: 0,
+      into: UnsafeMutableRawBufferPointer(start: physicalByte, count: 1))
+    #expect(preservedRead && physicalByte[0] == 0x5a)
+    let recreatedDestroyed = space.destroy(recreatedPhysical)
+    #expect(recreatedDestroyed)
   }
 }
+
+@Test func memoryObjectBitmapsAreValidated() {
+  var objectSlots = [MemoryObjectRecord](repeating: MemoryObjectRecord(), count: 1)
+  var entrySlots = [MemoryObjectPage](repeating: MemoryObjectPage(), count: 4)
+  var pages = [MemoryPageSlot](repeating: MemoryPageSlot(), count: 4)
+  let backing = UnsafeMutableRawPointer.allocate(byteCount: 4 * 4096, alignment: 4096)
+  defer { backing.deallocate() }
+
+  objectSlots.withUnsafeMutableBufferPointer { objects in
+    entrySlots.withUnsafeMutableBufferPointer { entries in
+      pages.withUnsafeMutableBufferPointer { pageBuffer in
+        let bytes = UnsafeMutableRawBufferPointer(start: backing, count: 4 * 4096)
+        func spaceExists(
+          reserve: UnsafeBufferPointer<UInt64>?, physical: UnsafeBufferPointer<UInt64>?
+        ) -> Bool {
+          MemoryObjectSpace(
+            objects: objects, entries: entries, pages: pageBuffer, bytes: bytes,
+            pageCapacity: 4, pageSize: 4096, contiguousReserve: reserve,
+            physicalMemory: physical) != nil
+        }
+        func rejectedSingle(_ words: [UInt64], physical: Bool) -> Bool {
+          words.withUnsafeBufferPointer { bitmap in
+            physical
+              ? !spaceExists(reserve: nil, physical: bitmap)
+              : !spaceExists(reserve: bitmap, physical: nil)
+          }
+        }
+
+        let longRejected = rejectedSingle([0, 0], physical: false)
+        let tailRejected = rejectedSingle([UInt64(1) << 4], physical: true)
+        let overlappingReserve = [UInt64(1)]
+        let overlappingPhysical = [UInt64(1)]
+        let overlapRejected = overlappingReserve.withUnsafeBufferPointer { reserve in
+          overlappingPhysical.withUnsafeBufferPointer { physical in
+            !spaceExists(reserve: reserve, physical: physical)
+          }
+        }
+        let disjointReserve = [UInt64(1)]
+        let disjointPhysical = [UInt64(2)]
+        let disjointAccepted = disjointReserve.withUnsafeBufferPointer { reserve in
+          disjointPhysical.withUnsafeBufferPointer { physical in
+            spaceExists(reserve: reserve, physical: physical)
+          }
+        }
+        #expect(longRejected && tailRejected && overlapRejected)
+        #expect(disjointAccepted)
+      }
+    }
+  }
+}
+
