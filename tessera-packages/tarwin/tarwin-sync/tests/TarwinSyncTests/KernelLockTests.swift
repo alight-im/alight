@@ -1,0 +1,327 @@
+import XCTest
+@testable import TarwinSync
+
+final class KernelLockTests: XCTestCase {
+  func testLockOrderValidationRecordsEdgesAndRefusesCycles() {
+    let edges = UnsafeMutableBufferPointer<UInt8>.allocate(capacity: 4)
+    let depths = UnsafeMutableBufferPointer<UInt8>.allocate(capacity: 2)
+    let stacks = UnsafeMutableBufferPointer<UInt8>.allocate(capacity: 4)
+    edges.initialize(repeating: 0)
+    depths.initialize(repeating: 0)
+    stacks.initialize(repeating: 0)
+    defer {
+      edges.deinitialize()
+      edges.deallocate()
+      depths.deinitialize()
+      depths.deallocate()
+      stacks.deinitialize()
+      stacks.deallocate()
+    }
+    guard let order = LockOrderValidator(
+      edges: edges, depths: depths, stacks: stacks, classCount: 2, threadCount: 2)
+    else { return XCTFail("validator setup") }
+
+    XCTAssertTrue(order.enter(thread: 0, class: 0))
+    XCTAssertTrue(order.enter(thread: 0, class: 1))
+    XCTAssertTrue(order.enter(thread: 1, class: 1))
+    XCTAssertFalse(order.enter(thread: 1, class: 0))
+    XCTAssertTrue(order.exit(thread: 1, class: 1))
+    XCTAssertTrue(order.exit(thread: 0, class: 1))
+    XCTAssertTrue(order.exit(thread: 0, class: 0))
+    XCTAssertEqual(order.heldDepth(thread: 0), 0)
+  }
+
+  private func withMutex(_ body: (borrowing KernelMutex) -> Void) {
+    let waiters = UnsafeMutableBufferPointer<MutexWaiter>.allocate(capacity: 4)
+    let head = UnsafeMutablePointer<Int>.allocate(capacity: 1)
+    let tail = UnsafeMutablePointer<Int>.allocate(capacity: 1)
+    waiters.initialize(repeating: MutexWaiter())
+    head.initialize(to: -1)
+    tail.initialize(to: -1)
+    defer {
+      waiters.deinitialize()
+      waiters.deallocate()
+      head.deinitialize(count: 1)
+      head.deallocate()
+      tail.deinitialize(count: 1)
+      tail.deallocate()
+    }
+    guard let mutex = KernelMutex(waiters: waiters, head: head, tail: tail) else {
+      return XCTFail("mutex setup")
+    }
+    body(mutex)
+  }
+
+  func testMutexHandsOffInFIFOOrderAndInheritsHighestWaiter() {
+    withMutex { mutex in
+      XCTAssertEqual(
+        mutex.lock(thread: 1, context: 101, precedence: 5, spinLimit: 0), .acquired)
+
+      var ticket2: MutexTicket?
+      var ticket3: MutexTicket?
+      switch mutex.lock(thread: 2, context: 202, precedence: 5, spinLimit: 0) {
+      case .queued(let ticket, let donation):
+        ticket2 = ticket
+        XCTAssertNil(donation)
+      default: XCTFail("second thread did not queue")
+      }
+      switch mutex.lock(thread: 3, context: 303, precedence: 9, spinLimit: 0) {
+      case .queued(let ticket, let donation):
+        ticket3 = ticket
+        XCTAssertEqual(donation, MutexDonation(owner: 1, context: 303, precedence: 9))
+      default: XCTFail("third thread did not queue")
+      }
+      guard let first = ticket2, let second = ticket3 else { return }
+      XCTAssertEqual(mutex.currentInheritedContext(), 303)
+
+      switch mutex.unlock(thread: 1) {
+      case .handedOff(let handoff):
+        XCTAssertEqual(handoff.thread, 2)
+        XCTAssertEqual(handoff.context, 202)
+        XCTAssertEqual(handoff.inheritedPrecedence, 9)
+        XCTAssertEqual(handoff.inheritedContext, 303)
+      default: XCTFail("missing FIFO handoff")
+      }
+      XCTAssertFalse(mutex.cancel(first))
+      XCTAssertTrue(mutex.cancel(second))
+      XCTAssertEqual(mutex.unlock(thread: 1), .invalid)
+      XCTAssertEqual(mutex.unlock(thread: 2), .unlocked)
+    }
+  }
+
+  private func withRwLock(_ body: (borrowing KernelRwLock) -> Void) {
+    let state = UnsafeMutablePointer<RwLockState>.allocate(capacity: 1)
+    let readers = UnsafeMutableBufferPointer<RwReader>.allocate(capacity: 2)
+    let waiters = UnsafeMutableBufferPointer<RwWaiter>.allocate(capacity: 4)
+    state.initialize(to: RwLockState())
+    readers.initialize(repeating: RwReader())
+    waiters.initialize(repeating: RwWaiter())
+    defer {
+      state.deinitialize(count: 1)
+      state.deallocate()
+      readers.deinitialize()
+      readers.deallocate()
+      waiters.deinitialize()
+      waiters.deallocate()
+    }
+    guard let lock = KernelRwLock(state: state, readers: readers, waiters: waiters) else {
+      return XCTFail("rwlock setup")
+    }
+    body(lock)
+  }
+
+  func testRwLockPrefersWriterAndThenWakesQueuedReaders() {
+    withRwLock { lock in
+      XCTAssertEqual(lock.readLock(thread: 1, context: 101, precedence: 4), .acquired)
+      XCTAssertEqual(lock.readLock(thread: 2, context: 202, precedence: 5), .acquired)
+
+      var donations: [RwDonation] = []
+      switch lock.writeLock(thread: 3, context: 303, precedence: 8, donate: { donations.append($0) }) {
+      case .queued: break
+      default: XCTFail("writer did not queue")
+      }
+      XCTAssertEqual(donations, [
+        RwDonation(owner: 1, context: 303, precedence: 8),
+        RwDonation(owner: 2, context: 303, precedence: 8),
+      ])
+
+      switch lock.readLock(thread: 4, context: 404, precedence: 3) {
+      case .queued: break
+      default: XCTFail("reader bypassed waiting writer")
+      }
+
+      var wakes: [RwWake] = []
+      XCTAssertEqual(lock.unlockRead(thread: 1, wake: { wakes.append($0) }), .unlocked)
+      XCTAssertTrue(wakes.isEmpty)
+      XCTAssertEqual(lock.unlockRead(thread: 2, wake: { wakes.append($0) }), .handedOff)
+      XCTAssertEqual(wakes, [RwWake(kind: .write, thread: 3, context: 303)])
+
+      wakes.removeAll()
+      XCTAssertEqual(lock.unlockWrite(thread: 3, wake: { wakes.append($0) }), .handedOff)
+      XCTAssertEqual(wakes, [RwWake(kind: .read, thread: 4, context: 404)])
+      XCTAssertEqual(lock.unlockRead(thread: 4), .unlocked)
+    }
+  }
+
+  private func withWaitQueue(_ body: (borrowing KernelWaitQueue) -> Void) {
+    let sleepers = UnsafeMutableBufferPointer<WaitQueueSleeper>.allocate(capacity: 3)
+    let head = UnsafeMutablePointer<Int>.allocate(capacity: 1)
+    let tail = UnsafeMutablePointer<Int>.allocate(capacity: 1)
+    sleepers.initialize(repeating: WaitQueueSleeper())
+    head.initialize(to: -1)
+    tail.initialize(to: -1)
+    defer {
+      sleepers.deinitialize()
+      sleepers.deallocate()
+      head.deinitialize(count: 1)
+      head.deallocate()
+      tail.deinitialize(count: 1)
+      tail.deallocate()
+    }
+    guard let queue = KernelWaitQueue(sleepers: sleepers, head: head, tail: tail) else {
+      return XCTFail("wait queue setup")
+    }
+    body(queue)
+  }
+
+  func testWaitQueueIsFIFOAndTicketsAreNotReused() {
+    withWaitQueue { queue in
+      guard let first = queue.prepare(thread: 1, context: 101),
+        let second = queue.prepare(thread: 2, context: 202)
+      else { return XCTFail("waiters did not queue") }
+      XCTAssertTrue(queue.cancel(first))
+      XCTAssertFalse(queue.cancel(first))
+      guard let third = queue.prepare(thread: 3, context: 303) else {
+        return XCTFail("slot was not reusable")
+      }
+      XCTAssertNotEqual(first, third)
+
+      var wakes: [WaitWake] = []
+      XCTAssertEqual(queue.wake(count: 1, ready: { wakes.append($0) }), 1)
+      XCTAssertEqual(wakes.map(\.thread), [2])
+      XCTAssertFalse(queue.cancel(second))
+      XCTAssertEqual(queue.wake(count: .max, ready: { wakes.append($0) }), 1)
+      XCTAssertEqual(wakes.map(\.thread), [2, 3])
+    }
+  }
+
+  private func withCompletion(_ body: (borrowing KernelCompletion) -> Void) {
+    let sleepers = UnsafeMutableBufferPointer<WaitQueueSleeper>.allocate(capacity: 3)
+    let head = UnsafeMutablePointer<Int>.allocate(capacity: 1)
+    let tail = UnsafeMutablePointer<Int>.allocate(capacity: 1)
+    sleepers.initialize(repeating: WaitQueueSleeper())
+    head.initialize(to: -1)
+    tail.initialize(to: -1)
+    defer {
+      sleepers.deinitialize()
+      sleepers.deallocate()
+      head.deinitialize(count: 1)
+      head.deallocate()
+      tail.deinitialize(count: 1)
+      tail.deallocate()
+    }
+    guard let queue = KernelWaitQueue(sleepers: sleepers, head: head, tail: tail) else {
+      return XCTFail("wait queue setup")
+    }
+    let completion = KernelCompletion(queue: consume queue)
+    body(completion)
+  }
+
+  func testCompletionWakesEveryWaiterAndStaysComplete() {
+    withCompletion { completion in
+      guard case .queued(let first) = completion.wait(thread: 1, context: 101) else {
+        return XCTFail("first completion waiter missing")
+      }
+      guard case .queued = completion.wait(thread: 2, context: 202) else {
+        return XCTFail("second completion waiter missing")
+      }
+      var wakes: [WaitWake] = []
+      XCTAssertEqual(completion.complete(ready: { wakes.append($0) }), 2)
+      XCTAssertEqual(wakes.map(\.thread), [1, 2])
+      XCTAssertFalse(completion.cancel(first))
+      XCTAssertEqual(completion.wait(thread: 3, context: 303), .alreadyComplete)
+    }
+  }
+
+  func testSeqLockInvalidatesReadsAcrossWritePublication() {
+    let lock = KernelSeqLock()
+    guard let begin = lock.readBegin() else { return XCTFail("initial sequence odd") }
+    lock.writeBegin()
+    XCTAssertNil(lock.readBegin())
+    lock.writeEnd()
+    XCTAssertFalse(lock.readValidate(begin))
+    guard let after = lock.readBegin() else { return XCTFail("final sequence odd") }
+    XCTAssertTrue(lock.readValidate(after))
+    XCTAssertEqual(lock.read { 41 + 1 }, 42)
+  }
+
+  private func withAddressQueue(_ body: (borrowing AddressQueue) -> Void) {
+    let buckets = UnsafeMutableBufferPointer<AddressBucket>.allocate(capacity: 1)
+    let sleepers = UnsafeMutableBufferPointer<AddressSleeper>.allocate(capacity: 3)
+    for i in buckets.indices {
+      buckets.baseAddress!.advanced(by: i).initialize(to: AddressBucket())
+    }
+    for i in sleepers.indices {
+      sleepers.baseAddress!.advanced(by: i).initialize(to: AddressSleeper())
+    }
+    defer {
+      for i in buckets.indices {
+        buckets.baseAddress!.advanced(by: i).deinitialize(count: 1)
+      }
+      for i in sleepers.indices {
+        sleepers.baseAddress!.advanced(by: i).deinitialize(count: 1)
+      }
+      buckets.deallocate()
+      sleepers.deallocate()
+    }
+    guard let queue = AddressQueue(buckets: buckets, sleepers: sleepers, pageBytes: 4096) else {
+      return XCTFail("address queue setup")
+    }
+    body(queue)
+  }
+
+  func testAddressQueueWakeTimeoutAndRequeueUseExactPhysicalKeys() {
+    let first = WaitAddress(frame: 7, offset: 0)
+    let colliding = WaitAddress(frame: 9, offset: 8)
+    let target = WaitAddress(frame: 11, offset: 4)
+    withAddressQueue { queue in
+      var blocked: [(slot: Int, owner: UInt64)] = []
+      var ready: [(slot: Int, reason: WaitEnd)] = []
+      var moved = 0
+      let change: (AddressChange) -> Void = { event in
+        switch event {
+        case .block(let ticket, _, let owner): blocked.append((ticket.slot, owner))
+        case .ready(let ticket, _, _, let reason): ready.append((ticket.slot, reason))
+        case .move: moved += 1
+        }
+      }
+      switch queue.arm(
+        slot: 0, key: first, width: 4, expected: 5, deadline: .max, owner: 19,
+        load: { 6 }, now: { 0 }, change: change)
+      {
+      case .badState: break
+      default: XCTFail("changed physical word armed a waiter")
+      }
+
+      var firstTicket: SleepTicket?
+      switch queue.arm(
+        slot: 0, key: first, width: 4, expected: 5, deadline: .max, owner: 19,
+        load: { 5 }, now: { 0 }, change: change)
+      {
+      case .blocked(let ticket): firstTicket = ticket
+      default: XCTFail("first waiter did not block")
+      }
+      guard case .blocked = queue.arm(
+        slot: 1, key: colliding, width: 8, expected: 7, deadline: .max,
+        load: { 7 }, now: { 0 }, change: change)
+      else { return XCTFail("colliding waiter did not block") }
+      XCTAssertEqual(blocked.map(\.owner), [19, 0])
+
+      XCTAssertEqual(queue.wake(first, count: 1, change: change), 1)
+      XCTAssertEqual(ready.map(\.slot), [0])
+      XCTAssertEqual(ready.map(\.reason), [.woken])
+      if let firstTicket { XCTAssertFalse(queue.finish(firstTicket, reason: .timeout, change: change)) }
+
+      guard case .blocked(let requeueTicket) = queue.arm(
+        slot: 0, key: first, width: 4, expected: 5, deadline: .max, owner: 19,
+        load: { 5 }, now: { 0 }, change: change)
+      else { return XCTFail("requeue waiter did not block") }
+      let result = queue.requeue(from: first, wake: 0, to: target, move: 1, newOwner: 23, change: change)
+      XCTAssertEqual(result?.woken, 0)
+      XCTAssertEqual(result?.moved, 1)
+      XCTAssertEqual(moved, 1)
+      XCTAssertEqual(queue.wake(first, count: 1, change: change), 0)
+      XCTAssertEqual(queue.wake(target, count: 1, change: change), 1)
+      XCTAssertFalse(queue.finish(requeueTicket, reason: .cancelled, change: change))
+
+      guard case .blocked(let timeoutTicket) = queue.arm(
+        slot: 0, key: first, width: 4, expected: 5, deadline: .max,
+        load: { 5 }, now: { 0 }, change: change)
+      else { return XCTFail("timeout waiter did not block") }
+      XCTAssertTrue(queue.finish(timeoutTicket, reason: .timeout, change: change))
+      XCTAssertFalse(queue.finish(timeoutTicket, reason: .timeout, change: change))
+      XCTAssertTrue(ready.contains { $0.slot == 0 && $0.reason == .timeout })
+    }
+  }
+
+}

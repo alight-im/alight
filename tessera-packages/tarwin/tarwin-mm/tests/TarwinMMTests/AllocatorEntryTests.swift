@@ -1,0 +1,229 @@
+import TarwinMM
+import Testing
+
+private func withArenaAndTable(
+  _ body: (inout HeapArena, borrowing AllocatorObjectTable) -> Void
+) {
+  let memory = UnsafeMutableRawPointer.allocate(byteCount: 4096, alignment: 4096)
+  defer { memory.deallocate() }
+  let raw = UnsafeMutableRawBufferPointer(start: memory, count: 4096)
+  var slabs = [HeapSlab](repeating: HeapSlab(), count: 2)
+  var objectSlots = [AllocatorObject](repeating: AllocatorObject(), count: 8)
+  slabs.withUnsafeMutableBufferPointer { slabBuffer in
+    objectSlots.withUnsafeMutableBufferPointer { objectBuffer in
+      guard var heap = HeapArena(storage: raw, metadata: slabBuffer, policy: .noHardwareTags),
+        heap.provision(typeID: 77, sizeClass: 32, slots: 4)
+      else {
+        Issue.record("arena setup")
+        return
+      }
+      let table = AllocatorObjectTable(objects: objectBuffer)
+      body(&heap, table)
+    }
+  }
+}
+
+@Test func allocatorCountedUniqueWeakAndRawEntries() {
+  withArenaAndTable { heap, table in
+    guard let counted = table.allocateCounted(
+      size: 24, alignment: 8, descriptor: 99, typeID: 77, job: 12,
+      heap: &heap, context: .anyContext)
+    else {
+      Issue.record("counted allocate")
+      return
+    }
+    #expect(UnsafeRawBufferPointer(start: counted, count: 24).allSatisfy { $0 == 0 })
+    counted.storeBytes(of: 0x5a, toByteOffset: 0, as: UInt8.self)
+    let retained = table.retain(counted)
+    #expect(retained)
+    guard let weak = table.weakNew(counted) else {
+      Issue.record("weak new")
+      return
+    }
+    let weakLoaded = table.weakLoad(weak)
+    #expect(weakLoaded == counted)
+    var destroyed = 0
+    let releaseAlive = table.release(counted, heap: &heap, destroy: { _ in destroyed += 1 })
+    #expect(releaseAlive == .alive)
+    let releaseAliveAgain = table.release(counted, heap: &heap, destroy: { _ in destroyed += 1 })
+    #expect(releaseAliveAgain == .alive)
+    let releaseDestroyed = table.release(counted, heap: &heap, destroy: { _ in destroyed += 1 })
+    #expect(releaseDestroyed == .destroyed)
+    #expect(destroyed == 1)
+    let deadWeak = table.weakLoad(weak)
+    #expect(deadWeak == nil)
+    let weakReleased = table.weakRelease(weak)
+    #expect(weakReleased)
+    let staleRelease = table.release(counted, heap: &heap)
+    #expect(staleRelease == .invalid)
+    guard let unique = table.allocateUnique(
+      size: 32, alignment: 8, descriptor: 100, typeID: 77, job: 12,
+      heap: &heap, context: .anyContext)
+    else {
+      Issue.record("unique allocate")
+      return
+    }
+    let uniqueRetain = table.retain(unique)
+    #expect(!uniqueRetain)
+    let uniqueFreed = table.free(unique, heap: &heap)
+    #expect(uniqueFreed)
+    let uniqueDoubleFree = table.free(unique, heap: &heap)
+    #expect(!uniqueDoubleFree)
+  }
+}
+
+@Test func allocatorReallocationZeroingAndContexts() {
+  withArenaAndTable { heap, table in
+    guard let raw = table.allocateRaw(
+      size: 17, alignment: 8, typeID: 77, job: 9, heap: &heap, context: .anyContext)
+    else {
+      Issue.record("raw allocate")
+      return
+    }
+    for i in 0..<10 { raw.storeBytes(of: UInt8(40 + i), toByteOffset: i, as: UInt8.self) }
+    guard let grown = table.reallocate(
+      raw, size: 32, alignment: 8, heap: &heap, context: .anyContext)
+    else {
+      Issue.record("reallocate")
+      return
+    }
+    for i in 0..<10 {
+      #expect(grown.load(fromByteOffset: i, as: UInt8.self) == UInt8(40 + i))
+    }
+    for i in 10..<32 {
+      #expect(grown.load(fromByteOffset: i, as: UInt8.self) == 0)
+    }
+    var reclaimCalls = 0
+    let failed = table.allocateRaw(
+      size: 64, alignment: 64, typeID: 77, job: 9, heap: &heap, context: .anyContext,
+      reclaim: {
+        reclaimCalls += 1
+        return true
+      })
+    #expect(failed == nil)
+    #expect(reclaimCalls == 0)
+    let grownFreed = table.free(grown, heap: &heap)
+    #expect(grownFreed)
+  }
+}
+
+@Test func allocatorStructureRules() {
+  let layout = largeAllocationLayout(size: 65537, alignment: 4096, pageSize: 4096)
+  #expect(layout?.alignedBytes == 69632)
+  #expect(layout?.totalBytes == 77824)
+  #expect(largeAllocationLayout(size: 65536, alignment: 4096, pageSize: 4096) == nil)
+  #expect(contiguousOrder(bytes: 1, pageSize: 4096) == 0)
+  #expect(contiguousOrder(bytes: 5 * 4096, pageSize: 4096) == 3)
+  #expect(contiguousOrder(bytes: 65 * 4096, pageSize: 4096) == nil)
+  #expect(allocatorTypeBucket(77) != 0)
+  let tagged = HeapTags.tag(0x1234, tag: 7, mode: .synchronousMTE)
+  #expect(HeapTags.tagOf(tagged) == 7)
+  #expect(HeapTags.untag(tagged) == 0x1234)
+  #expect(HeapTags.check(tagged, expected: 7, mode: .synchronousMTE))
+  #expect(!HeapTags.check(tagged, expected: 8, mode: .synchronousMTE))
+  #expect(HeapTags.retagged(7, random: 7) == 6)
+  #expect(HeapTags.retagged(7, random: 3) == 3)
+
+  var lineStorage = [CacheLine](repeating: CacheLine(), count: 2)
+  var objectStorage = [UInt](repeating: 0, count: 4)
+  lineStorage.withUnsafeMutableBufferPointer { lines in
+    objectStorage.withUnsafeMutableBufferPointer { objects in
+      guard let cache = PerCPUCaches(
+        lines: lines, objects: objects, cpuCount: 1, linesPerCPU: 2, capacityPerLine: 2)
+      else {
+        Issue.record("cache setup")
+        return
+      }
+      let pushFirst = cache.push(cpu: 0, typeID: 77, sizeClass: 64, pointer: 1000)
+      #expect(pushFirst)
+      let pushSecond = cache.push(cpu: 0, typeID: 77, sizeClass: 64, pointer: 1064)
+      #expect(pushSecond)
+      let pushFull = cache.push(cpu: 0, typeID: 77, sizeClass: 64, pointer: 1128)
+      #expect(!pushFull)
+      let popped = cache.pop(cpu: 0, typeID: 77, sizeClass: 64)
+      #expect(popped == 1064)
+      var flushed: [UInt] = []
+      let flushedCount = cache.flush(cpu: 0, typeID: 77, sizeClass: 64, body: { flushed.append($0) })
+      #expect(flushedCount == 1)
+      #expect(flushed == [1000])
+      let emptyPop = cache.pop(cpu: 0, typeID: 77, sizeClass: 64)
+      #expect(emptyPop == nil)
+    }
+  }
+}
+
+@Test func perCPUBuddyReserveAndLargeGuardedAllocations() {
+  var arenaStorage = [
+    makeArena(0x100000, pageSize: 4096, usable: .max),
+    makeArena(0x140000, pageSize: 4096, usable: .max),
+    makeArena(0x180000, pageSize: 4096, usable: .max),
+  ]
+  var assignmentStorage = [ArenaAssignment](repeating: ArenaAssignment(), count: 3)
+  arenaStorage.withUnsafeMutableBufferPointer { arenas in
+    assignmentStorage.withUnsafeMutableBufferPointer { assignments in
+      guard let buddy = PerCPUBuddySet(arenas: arenas, assignments: assignments, cpuCount: 2)
+      else {
+        Issue.record("buddy setup")
+        return
+      }
+      let assigned0 = buddy.assign(0, cpu: 0, use: .ordinary)
+      #expect(assigned0)
+      let assigned1 = buddy.assign(1, cpu: 1, use: .ordinary)
+      #expect(assigned1)
+      let assigned2 = buddy.assign(2, cpu: 0, use: .contiguousReserve)
+      #expect(assigned2)
+      let local = buddy.allocate(cpu: 0, order: 0)
+      #expect(local.ok)
+      #expect(local.address == 0x100000)
+      let localFreed = buddy.free(address: local.address, order: 0)
+      #expect(localFreed)
+      let big0 = buddy.allocate(cpu: 0, order: 6)
+      let big1 = buddy.allocate(cpu: 1, order: 6)
+      #expect(big0.ok && big1.ok)
+      let ordinaryExhausted = buddy.allocate(cpu: 0, order: 6)
+      #expect(!ordinaryExhausted.ok)
+      let contiguous = buddy.allocateContiguous(cpu: 0, order: 6)
+      #expect(contiguous.ok)
+      #expect(contiguous.address == 0x180000)
+      let big0Freed = buddy.free(address: big0.address, order: 6)
+      #expect(big0Freed)
+      let big1Freed = buddy.free(address: big1.address, order: 6)
+      #expect(big1Freed)
+      let contiguousFreed = buddy.free(address: contiguous.address, order: 6)
+      #expect(contiguousFreed)
+    }
+  }
+
+  let memory = UnsafeMutableRawPointer.allocate(byteCount: 256 * 1024, alignment: 4096)
+  defer { memory.deallocate() }
+  var slotStorage = [LargeAllocationSlot](repeating: LargeAllocationSlot(), count: 3)
+  slotStorage.withUnsafeMutableBufferPointer { slots in
+    let raw = UnsafeMutableRawBufferPointer(start: memory, count: 256 * 1024)
+    guard var large = LargeObjectAllocator(memory: raw, slots: slots, pageSize: 4096) else {
+      Issue.record("large allocator setup")
+      return
+    }
+    guard let first = large.allocate(size: 65537, alignment: 4096, typeID: 91) else {
+      Issue.record("large allocation")
+      return
+    }
+    #expect(UInt(bitPattern: first) % 4096 == 0)
+    #expect(UnsafeRawBufferPointer(start: first, count: 128).allSatisfy { $0 == 0 })
+    let validGuard = large.guardsValidate(first)
+    #expect(validGuard)
+    let firstFreed = large.free(first)
+    #expect(firstFreed)
+    guard let sameType = large.allocate(size: 65537, alignment: 4096, typeID: 91),
+      let otherType = large.allocate(size: 65537, alignment: 4096, typeID: 92)
+    else {
+      Issue.record("large reallocation")
+      return
+    }
+    #expect(sameType == first)
+    #expect(otherType != first)
+    let sameTypeFreed = large.free(sameType)
+    #expect(sameTypeFreed)
+    let otherTypeFreed = large.free(otherType)
+    #expect(otherTypeFreed)
+  }
+}

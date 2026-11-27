@@ -151,32 +151,63 @@ final class BootstrapTests: XCTestCase {
   }
 
   func testWaitPropagationIsTransitiveTemporaryAndCycleSafe() {
-    var propagation = WaitPropagation()
-    XCTAssertEqual(
-      propagation.begin(
-        .mutex, waiter: 1, owner: 2,
-        waiterClass: SchedClass.interactive, ownerClass: SchedClass.background),
-      SchedClass.interactive)
-    XCTAssertEqual(
-      propagation.begin(
-        .waitOnAddress, waiter: 2, owner: 3,
-        waiterClass: SchedClass.background, ownerClass: SchedClass.utility),
-      SchedClass.interactive)
-    XCTAssertEqual(
-      propagation.propagatedClass(for: 3, baseClass: SchedClass.utility),
-      SchedClass.interactive)
-    XCTAssertNil(
-      propagation.begin(
-        .portCompletion, waiter: 3, owner: 3,
-        waiterClass: SchedClass.normal, ownerClass: SchedClass.normal))
-    XCTAssertTrue(propagation.end(.mutex, waiter: 1, owner: 2))
-    XCTAssertEqual(
-      propagation.propagatedClass(for: 3, baseClass: SchedClass.utility),
-      SchedClass.utility)
-    XCTAssertTrue(propagation.end(.waitOnAddress, waiter: 2, owner: 3))
-    XCTAssertEqual(
-      propagation.propagatedClass(for: 3, baseClass: SchedClass.utility),
-      SchedClass.utility)
+    var slots = [WaitPropagationSlot](repeating: WaitPropagationSlot(), count: 4)
+    slots.withUnsafeMutableBufferPointer { storage in
+      let propagation = WaitPropagation(storage: storage)
+      XCTAssertEqual(
+        propagation.begin(
+          .mutex, waiter: 1, owner: 2,
+          waiterClass: SchedClass.interactive, ownerClass: SchedClass.background),
+        SchedClass.interactive)
+      XCTAssertEqual(
+        propagation.begin(
+          .waitOnAddress, waiter: 2, owner: 3,
+          waiterClass: SchedClass.background, ownerClass: SchedClass.utility),
+        SchedClass.interactive)
+      XCTAssertEqual(
+        propagation.propagatedClass(for: 3, baseClass: SchedClass.utility),
+        SchedClass.interactive)
+      XCTAssertNil(
+        propagation.begin(
+          .portCompletion, waiter: 3, owner: 3,
+          waiterClass: SchedClass.normal, ownerClass: SchedClass.normal))
+      XCTAssertTrue(propagation.end(.mutex, waiter: 1, owner: 2))
+      XCTAssertEqual(
+        propagation.propagatedClass(for: 3, baseClass: SchedClass.utility),
+        SchedClass.utility)
+      XCTAssertTrue(propagation.end(.waitOnAddress, waiter: 2, owner: 3))
+      XCTAssertEqual(
+        propagation.propagatedClass(for: 3, baseClass: SchedClass.utility),
+        SchedClass.utility)
+    }
+  }
+
+  func testWaitPropagationCyclesAndSingleWaiterReplacementStayBounded() {
+    var slots = [WaitPropagationSlot](repeating: WaitPropagationSlot(), count: 3)
+    slots.withUnsafeMutableBufferPointer { storage in
+      let propagation = WaitPropagation(storage: storage)
+      XCTAssertEqual(
+        propagation.begin(
+          .mutex, waiter: 1, owner: 2,
+          waiterClass: SchedClass.interactive, ownerClass: SchedClass.normal),
+        SchedClass.interactive)
+      XCTAssertNotNil(
+        propagation.begin(
+          .mutex, waiter: 2, owner: 1,
+          waiterClass: SchedClass.utility, ownerClass: SchedClass.interactive))
+      XCTAssertEqual(
+        propagation.propagatedClass(for: 1, baseClass: SchedClass.background),
+        SchedClass.interactive)
+      XCTAssertNotNil(
+        propagation.begin(
+          .portCompletion, waiter: 1, owner: 3,
+          waiterClass: SchedClass.normal, ownerClass: SchedClass.background))
+      XCTAssertTrue(propagation.end(.portCompletion, waiter: 1, owner: 3))
+      XCTAssertFalse(propagation.end(.mutex, waiter: 1, owner: 2))
+      XCTAssertEqual(
+        propagation.propagatedClass(for: 2, baseClass: SchedClass.background),
+        SchedClass.background)
+    }
   }
 
   func testDeadlineAdmissionBudgetExhaustionAndReplenishment() {

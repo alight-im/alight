@@ -1,0 +1,50 @@
+import Synchronization
+
+/// Read-mostly sequence lock. Writers serialize with an integral spinlock and
+/// publish odd/even sequence numbers; readers never write or block and retry
+/// when the sequence changed or was odd.
+public struct KernelSeqLock: ~Copyable, Sendable {
+  private let sequence = Atomic<UInt64>(0)
+  private let writerGate = KernelSpinLock()
+
+  public init() {}
+
+  public borrowing func writeBegin() {
+    writerGate.lock()
+    let value = sequence.load(ordering: .acquiring)
+    sequence.store(value &+ 1, ordering: .releasing)
+  }
+
+  public borrowing func writeEnd() {
+    let value = sequence.load(ordering: .acquiring)
+    sequence.store(value &+ 1, ordering: .releasing)
+    writerGate.unlock()
+  }
+
+  public borrowing func withWrite<R: ~Copyable>(_ body: () throws -> R) rethrows -> R {
+    writeBegin()
+    defer { writeEnd() }
+    return try body()
+  }
+
+  /// Returns nil while a writer is publishing.
+  public borrowing func readBegin() -> UInt64? {
+    let value = sequence.load(ordering: .acquiring)
+    return value & 1 == 0 ? value : nil
+  }
+
+  public borrowing func readValidate(_ begin: UInt64) -> Bool {
+    begin & 1 == 0 && sequence.load(ordering: .acquiring) == begin
+  }
+
+  /// Execute a read retry loop. The body must copy out every field it uses;
+  /// it must not retain references into the protected data.
+  public borrowing func read<R: Equatable>(_ body: () -> R) -> R {
+    while true {
+      if let begin = readBegin() {
+        let value = body()
+        if readValidate(begin) { return value }
+      }
+    }
+  }
+}
