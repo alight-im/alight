@@ -46,6 +46,7 @@ public struct ThreadCreateContract: Equatable, Sendable {
     guard userStackBase % page == 0, userStackBytes != 0, userStackBytes % page == 0,
       userStackBytes <= UInt64.max - userStackBase,
       userGuardBytes >= 64 * 1024, userGuardBytes % page == 0, userGuardBelow,
+      userStackBase >= userGuardBytes,
       shadowStackBytes == Self.requiredShadowStackBytes(forStack: userStackBytes, isa: isa),
       shadowGuardBelow, shadowGuardAbove,
       kernelStackBytes == Self.requiredKernelStackBytes(for: isa), kernelGuardBelow,

@@ -96,3 +96,24 @@ import Testing
   #expect(largePageSize(.rv64, kind: .rv64Napot64KiB) == 65536)
   #expect(randomSlide(30, pageSize: 4096, random: 3) == 3 * 4096)
 }
+
+@Test func architectureTranslationWidthsAndKernelHighHalf() {
+  #expect(validUserAddressWidth(.aarch64, userBits: 47))
+  #expect(!validUserAddressWidth(.aarch64, userBits: 56))
+  #expect(validUserAddressWidth(.x64, userBits: 47))
+  #expect(validUserAddressWidth(.x64, userBits: 56))
+  #expect(validUserAddressWidth(.rv64, userBits: 47))
+  #expect(validUserAddressWidth(.rv64, userBits: 56))
+  #expect(addressTranslationLevels(.aarch64, userBits: 47) == 4)
+  #expect(addressTranslationLevels(.x64, userBits: 47) == 4)
+  #expect(addressTranslationLevels(.x64, userBits: 56) == 5)
+  #expect(addressTranslationLevels(.rv64, userBits: 56) == 5)
+  #expect(addressTranslationLevels(.aarch64, userBits: 56) == nil)
+
+  let kernel47 = UInt64(0) &- (UInt64(1) << 47)
+  #expect(kernelAddressRangeContains(.x64, userBits: 47, address: kernel47, length: 4096))
+  #expect(!kernelAddressRangeContains(.x64, userBits: 47, address: kernel47 - 4096, length: 4096))
+  #expect(!kernelAddressRangeContains(
+    .x64, userBits: 47, address: UInt64.max - 2048, length: 4096))
+  #expect(!kernelAddressRangeContains(.aarch64, userBits: 56, address: kernel47, length: 4096))
+}
