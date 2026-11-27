@@ -23,6 +23,9 @@ struct StaticLink {
   var zeroFillBytes: UInt64 = 20000
   var relocations: [Relocation]? = nil
   var extraSection: (name: String, flags: UInt64)? = nil
+  /// Where `extraSection` goes; after the dynamic-loader apparatus unless a
+  /// test needs it inside a real protection class.
+  var extraSectionAddress: UInt64? = nil
   var entryOffset: UInt64 = 16
   var codeFlags: UInt64 = 6
 
@@ -96,7 +99,8 @@ struct StaticLink {
     add(".bss", type: 8, flags: 3, address: zeroFillAt, content: [], size: zeroFillBytes)
     if let extraSection {
       add(
-        extraSection.name, type: 1, flags: extraSection.flags, address: dynamicAt + 4 * page,
+        extraSection.name, type: 1, flags: extraSection.flags,
+        address: extraSectionAddress ?? dynamicAt + 4 * page,
         content: [1, 2, 3, 4])
     }
     var table: [UInt8] = []
