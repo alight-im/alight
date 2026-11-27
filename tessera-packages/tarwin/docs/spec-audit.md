@@ -15978,6 +15978,25 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
 
 ### §24 The reference virtual machine monitor — Partial
 
+- VM-075 (`tvmm` migration-source host tests run, 5 passed), §24.4 live
+  migration. `MigrationSourceTransfer`
+  (`tvmm/Sources/TVMM/MigrationTransfer.swift`) now composes the memory and
+  stopped-state emitters with Checkpoint's ownership machine: initial precopy
+  starts while the guest runs and retries from the contiguous accepted-page
+  frontier rather than restarting the image, iterative dirty passes are the
+  embedder's convergence policy, terminal stop emits the final dirty bitmap
+  before exactly one memory-finish frame, then stopped CPU/device records
+  resume at the VM-074 object frontier, and capture/prepare/commit/retire/
+  abort advance only on their required evidence. Behavioral tests run the
+  streams into real memory/state receivers through prepare, commit and
+  retire; interruption tests prove initial-memory and stopped-state retries
+  occupy the exact next sequence without duplicating an accepted object, and
+  a benchmark shows repeated one-page dirty passes do not grow with pass
+  history. **Gaps:** this is still source-side composition over callbacks,
+  not a host-to-host migration: no machine backend supplies the evidence and
+  payload closures, no destination machine installs the opaque records, no
+  confidential connection or control protocol carries verification/fencing,
+  and TRFS placement is absent. No status change.
 - Folded at 14475 (VM-074; `tvmm` migration-state host tests run, 7
   passed), §24.4 live migration. The stopped-state stream can now resume
   after transport backpressure or reconnection from the destination's next
