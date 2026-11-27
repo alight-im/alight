@@ -1,0 +1,139 @@
+import TarwinIPCServices
+import XCTest
+
+/// The registry's behavior: once-per-name registration, exact discovery by
+/// name, endpoint and process, generation-checked withdrawal and exactly-once
+/// endpoint consumption.
+final class BootServiceTableTests: XCTestCase {
+
+  func testRegisterAndDiscoverByNameEndpointAndProcess() {
+    let storage = TableStorage(count: 8)
+    defer { storage.destroy() }
+    var table = storage.makeTable()
+
+    let initName = nameBytes("tessera.init")
+    let outcome = table.register(name: initName, process: 101, endpoint: 202)
+    guard case .registered(let registration) = outcome else {
+      return XCTFail("registration failed: \(outcome)")
+    }
+    XCTAssertEqual(registration.process, 101)
+    XCTAssertEqual(registration.endpoint, 202)
+    XCTAssertEqual(table.count, 1)
+
+    XCTAssertEqual(table.lookup(name: initName)?.process, 101)
+    XCTAssertEqual(table.lookupEndpoint(202)?.process, 101)
+    XCTAssertEqual(table.lookupProcess(101)?.endpoint, 202)
+    XCTAssertNil(table.lookupEndpoint(203))
+    XCTAssertNil(table.lookupProcess(100))
+  }
+
+  func testDuplicateNamesAreRefused() {
+    let storage = TableStorage(count: 8)
+    defer { storage.destroy() }
+    var table = storage.makeTable()
+    let name = nameBytes("devicekit.manager")
+    _ = table.register(name: name, process: 1, endpoint: 2)
+    XCTAssertEqual(table.register(name: name, process: 3, endpoint: 4), .duplicate)
+    // A different service at the same hash bucket is unaffected: register a
+    // second service and find both.
+    let other = nameBytes("tessera.init")
+    guard case .registered = table.register(name: other, process: 3, endpoint: 4) else {
+      return XCTFail("second service refused")
+    }
+    XCTAssertEqual(table.lookup(name: name)?.process, 1)
+    XCTAssertEqual(table.lookup(name: other)?.process, 3)
+  }
+
+  func testMalformedNamesNeverRegister() {
+    let storage = TableStorage(count: 4)
+    defer { storage.destroy() }
+    var table = storage.makeTable()
+    for bad in ["", ".init", "init.", "tes..init", "Tessera.init", "tes sera", "tessera_init"] {
+      let name = nameBytes(bad)
+      XCTAssertEqual(
+        table.register(name: name, process: 1, endpoint: 2), .invalidName, "name \(bad)")
+      XCTAssertNil(table.lookup(name: name))
+    }
+    // Zero object identifiers are not a service.
+    let good = nameBytes("tessera.init")
+    XCTAssertEqual(table.register(name: good, process: 0, endpoint: 2), .invalidName)
+    XCTAssertEqual(table.register(name: good, process: 1, endpoint: 0), .invalidName)
+    XCTAssertEqual(table.count, 0)
+  }
+
+  func testCapacityIsExactAndSlotsReuse() {
+    let storage = TableStorage(count: 2)
+    defer { storage.destroy() }
+    var table = storage.makeTable()
+    let a = nameBytes("a.service")
+    let b = nameBytes("b.service")
+    let c = nameBytes("c.service")
+    guard case .registered(let first) = table.register(name: a, process: 1, endpoint: 11) else {
+      return XCTFail()
+    }
+    guard case .registered = table.register(name: b, process: 2, endpoint: 22) else {
+      return XCTFail()
+    }
+    XCTAssertEqual(table.register(name: c, process: 3, endpoint: 33), .noSpace)
+
+    // Withdrawal frees exactly one slot; the freed slot's generation moves,
+    // so the stale token can never withdraw the registration that reuses it.
+    XCTAssertTrue(table.withdraw(token: first.token))
+    XCTAssertFalse(table.withdraw(token: first.token))
+    XCTAssertNil(table.lookup(name: a))
+    XCTAssertNil(table.lookupEndpoint(11))
+    XCTAssertNil(table.lookupProcess(1))
+    guard case .registered(let third) = table.register(name: c, process: 3, endpoint: 33) else {
+      return XCTFail("freed slot did not register")
+    }
+    XCTAssertFalse(table.withdraw(token: first.token), "stale token withdrew a live service")
+    XCTAssertEqual(table.lookup(name: c)?.endpoint, 33)
+    XCTAssertTrue(table.withdraw(token: third.token))
+  }
+
+  func testConsumeEndpointIsExactlyOnceAndKeepsTheProcess() {
+    let storage = TableStorage(count: 4)
+    defer { storage.destroy() }
+    var table = storage.makeTable()
+    let name = nameBytes("tessera.init")
+    guard case .registered(let registration) = table.register(name: name, process: 5, endpoint: 50)
+    else { return XCTFail() }
+
+    XCTAssertTrue(table.consumeEndpoint(token: registration.token))
+    XCTAssertFalse(table.consumeEndpoint(token: registration.token), "consumed twice")
+    // The end is gone from discovery; the service's process stays registered.
+    XCTAssertNil(table.lookupEndpoint(50))
+    XCTAssertEqual(table.lookup(name: name)?.endpoint, 0)
+    XCTAssertEqual(table.lookupProcess(5)?.process, 5)
+    // Withdrawal still works and never writes the consumed endpoint's chain.
+    XCTAssertTrue(table.withdraw(token: registration.token))
+    XCTAssertNil(table.lookupProcess(5))
+  }
+
+  func testManyCollidingNamesStayExact() {
+    let storage = TableStorage(count: 32)
+    defer { storage.destroy() }
+    var table = storage.makeTable()
+    // Twenty names sharing length and prefix: their chains are long, their
+    // discovery exact, and withdrawal of the middle one breaks nothing.
+    var tokens: [UInt64] = []
+    var names: [UnsafeRawBufferPointer] = []
+    for index in 0..<20 {
+      let name = nameBytes("boot.service.number.\(index)")
+      names.append(name)
+      guard case .registered(let registration) = table.register(
+        name: name, process: UInt64(100 + index), endpoint: UInt64(200 + index))
+      else { return XCTFail("registration \(index) refused") }
+      tokens.append(registration.token)
+    }
+    for index in 0..<20 {
+      XCTAssertEqual(table.lookup(name: names[index])?.process, UInt64(100 + index))
+      XCTAssertEqual(table.lookupEndpoint(UInt64(200 + index))?.process, UInt64(100 + index))
+    }
+    XCTAssertTrue(table.withdraw(token: tokens[10]))
+    XCTAssertNil(table.lookup(name: names[10]))
+    for index in [0, 5, 9, 11, 19] {
+      XCTAssertEqual(table.lookup(name: names[index])?.process, UInt64(100 + index))
+    }
+  }
+}
