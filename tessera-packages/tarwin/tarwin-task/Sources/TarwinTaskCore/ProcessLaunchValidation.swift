@@ -27,11 +27,17 @@ public enum ProcessLaunchValidation {
     executableRX: UnsafeRawBufferPointer,
     entryOffset: Int,
     entryAddress: UInt64,
-    mainThread: ThreadCreateContract
+    mainThread: ThreadCreateContract,
+    channelInHandleTable: UInt64,
+    startupMessagePresent: Bool,
+    handlesInMessage: UInt32
   ) -> Bool {
     guard mainThread.phase == .suspended, mainThread.isa == contract.isa,
       mainThread.entry == entryAddress,
-      FirstEntryValidation.validate(isa: contract.isa, executableRX: executableRX, entryOffset: entryOffset)
+      FirstEntryValidation.validate(isa: contract.isa, executableRX: executableRX, entryOffset: entryOffset),
+      validateStartupAuthority(
+        contract: contract, channelInHandleTable: channelInHandleTable,
+        startupMessagePresent: startupMessagePresent, handlesInMessage: handlesInMessage)
     else { return false }
     return true
   }
@@ -42,13 +48,18 @@ public enum ProcessLaunchValidation {
     entryOffset: Int,
     entryAddress: UInt64,
     mainThread: ThreadCreateContract,
+    channelInHandleTable: UInt64,
+    startupMessagePresent: Bool,
+    handlesInMessage: UInt32,
     processKeysInstalled: Bool,
     guardedControlStack: Bool
   ) -> AArch64FirstEntryFrame? {
     guard contract.isa == .aarch64,
       validateMainThread(
         contract: contract, executableRX: executableRX, entryOffset: entryOffset,
-        entryAddress: entryAddress, mainThread: mainThread)
+        entryAddress: entryAddress, mainThread: mainThread,
+        channelInHandleTable: channelInHandleTable,
+        startupMessagePresent: startupMessagePresent, handlesInMessage: handlesInMessage)
     else { return nil }
     return AArch64FirstEntryFrame(
       entry: entryAddress, channel: contract.bootstrapChannel,
@@ -63,13 +74,18 @@ public enum ProcessLaunchValidation {
     entryOffset: Int,
     entryAddress: UInt64,
     mainThread: ThreadCreateContract,
+    channelInHandleTable: UInt64,
+    startupMessagePresent: Bool,
+    handlesInMessage: UInt32,
     ibtActive: Bool,
     shadowStackActive: Bool
   ) -> X64FirstEntryFrame? {
     guard contract.isa == .x64,
       validateMainThread(
         contract: contract, executableRX: executableRX, entryOffset: entryOffset,
-        entryAddress: entryAddress, mainThread: mainThread)
+        entryAddress: entryAddress, mainThread: mainThread,
+        channelInHandleTable: channelInHandleTable,
+        startupMessagePresent: startupMessagePresent, handlesInMessage: handlesInMessage)
     else { return nil }
     return X64FirstEntryFrame(
       entry: entryAddress, channel: contract.bootstrapChannel,
@@ -83,13 +99,18 @@ public enum ProcessLaunchValidation {
     entryOffset: Int,
     entryAddress: UInt64,
     mainThread: ThreadCreateContract,
+    channelInHandleTable: UInt64,
+    startupMessagePresent: Bool,
+    handlesInMessage: UInt32,
     zicfilpActive: Bool,
     zicfissActive: Bool
   ) -> Rv64FirstEntryFrame? {
     guard contract.isa == .rv64,
       validateMainThread(
         contract: contract, executableRX: executableRX, entryOffset: entryOffset,
-        entryAddress: entryAddress, mainThread: mainThread)
+        entryAddress: entryAddress, mainThread: mainThread,
+        channelInHandleTable: channelInHandleTable,
+        startupMessagePresent: startupMessagePresent, handlesInMessage: handlesInMessage)
     else { return nil }
     return Rv64FirstEntryFrame(
       entry: entryAddress, channel: contract.bootstrapChannel,

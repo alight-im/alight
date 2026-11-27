@@ -136,3 +136,91 @@ import Testing
   }
 }
 
+
+@Test func perCPUCacheFrontsSmallZonesAfterQuarantine() {
+  let memory = UnsafeMutableRawPointer.allocate(byteCount: 4096, alignment: 4096)
+  defer { memory.deallocate() }
+  let raw = UnsafeMutableRawBufferPointer(start: memory, count: 4096)
+  var slabs = [HeapSlab](repeating: HeapSlab(), count: 1)
+  var lineStorage = [CacheLine](repeating: CacheLine(), count: 1)
+  var objectStorage = [UInt](repeating: 0, count: 4)
+  slabs.withUnsafeMutableBufferPointer { meta in
+    lineStorage.withUnsafeMutableBufferPointer { lines in
+      objectStorage.withUnsafeMutableBufferPointer { objects in
+        guard var arena = HeapArena(storage: raw, metadata: meta, policy: .noHardwareTags),
+          var cache = PerCPUCaches(
+            lines: lines, objects: objects, cpuCount: 1, linesPerCPU: 1, capacityPerLine: 4),
+          arena.provision(typeID: 111, sizeClass: 32, slots: 2),
+          let first = arena.allocate(size: 25, alignment: 16, typeID: 111),
+          let second = arena.allocate(size: 25, alignment: 16, typeID: 111)
+        else {
+          Issue.record("cached zone setup")
+          return
+        }
+        for i in 0..<32 { first.storeBytes(of: UInt8(0xcc), toByteOffset: i, as: UInt8.self) }
+        let released = arena.free(first)
+        let secondReleased = arena.free(second)
+        let tooEarly = arena.allocateCached(
+          size: 25, alignment: 16, typeID: 111, cpu: 0, cache: &cache)
+        guard let batch = arena.beginQuarantine() else {
+          Issue.record("cached quarantine batch")
+          return
+        }
+        let completed = arena.completeQuarantine(batch)
+        let cachedFirst = arena.allocateCached(
+          size: 25, alignment: 16, typeID: 111, cpu: 0, cache: &cache)
+        let bypass = arena.allocate(size: 25, alignment: 16, typeID: 111)
+        let cachedSecond = arena.allocateCached(
+          size: 25, alignment: 16, typeID: 111, cpu: 0, cache: &cache)
+        let exhausted = arena.allocateCached(
+          size: 25, alignment: 16, typeID: 111, cpu: 0, cache: &cache)
+        #expect(released && secondReleased && tooEarly == nil && completed)
+        let pairInEitherOrder = (cachedFirst == first && cachedSecond == second)
+          || (cachedFirst == second && cachedSecond == first)
+        #expect(pairInEitherOrder && bypass == nil && exhausted == nil)
+        if let cachedSecond {
+          #expect(UnsafeRawBufferPointer(start: cachedSecond, count: 32).allSatisfy { $0 == 0 })
+        }
+      }
+    }
+  }
+}
+
+@Test func mteSmallCacheKeepsOwnedSlotsOutOfZoneReuse() {
+  let memory = UnsafeMutableRawPointer.allocate(byteCount: 1024, alignment: 1024)
+  defer { memory.deallocate() }
+  let raw = UnsafeMutableRawBufferPointer(start: memory, count: 1024)
+  var slabs = [HeapSlab](repeating: HeapSlab(), count: 1)
+  var lineStorage = [CacheLine](repeating: CacheLine(), count: 1)
+  var objectStorage = [UInt](repeating: 0, count: 2)
+  slabs.withUnsafeMutableBufferPointer { meta in
+    lineStorage.withUnsafeMutableBufferPointer { lines in
+      objectStorage.withUnsafeMutableBufferPointer { objects in
+        let draws: [UInt8] = [5, 7, 9]
+        var index = 0
+        guard var arena = HeapArena(
+          storage: raw, metadata: meta, policy: .synchronousMTE,
+          randomTag: {
+            defer { index += 1 }
+            return draws[min(index, draws.count - 1)]
+          }),
+          var cache = PerCPUCaches(
+            lines: lines, objects: objects, cpuCount: 1, linesPerCPU: 1, capacityPerLine: 2),
+          arena.provision(typeID: 77, sizeClass: 32, slots: 1),
+          let first = arena.allocate(size: 20, alignment: 16, typeID: 77)
+        else {
+          Issue.record("tagged cache setup")
+          return
+        }
+        let released = arena.free(first)
+        let cached = arena.allocateCached(size: 20, alignment: 16, typeID: 77, cpu: 0, cache: &cache)
+        let bypass = arena.allocate(size: 20, alignment: 16, typeID: 77)
+        #expect(released && cached != nil && bypass == nil)
+        if let cached {
+          #expect(HeapTags.untag(UInt(bitPattern: cached)) == HeapTags.untag(UInt(bitPattern: first)))
+          #expect(HeapTags.tagOf(UInt(bitPattern: cached)) == 7)
+        }
+      }
+    }
+  }
+}
