@@ -72,6 +72,7 @@ public struct MemoryObjectSpace: ~Copyable {
   private let pages: UnsafeMutableBufferPointer<MemoryPageSlot>
   private let bytes: UnsafeMutableRawBufferPointer
   private let contiguousReserve: UnsafeBufferPointer<UInt64>?
+  private let physicalMemory: UnsafeBufferPointer<UInt64>?
   public let pageCapacity: Int
   public let pageSize: Int
 
@@ -81,7 +82,8 @@ public struct MemoryObjectSpace: ~Copyable {
     pages: UnsafeMutableBufferPointer<MemoryPageSlot>,
     bytes: UnsafeMutableRawBufferPointer,
     pageCapacity: Int, pageSize: Int,
-    contiguousReserve: UnsafeBufferPointer<UInt64>? = nil
+    contiguousReserve: UnsafeBufferPointer<UInt64>? = nil,
+    physicalMemory: UnsafeBufferPointer<UInt64>? = nil
   ) {
     guard objects.count > 0, pageCapacity > 0, pageCapacity <= 4096,
       entries.count == objects.count * pageCapacity,
@@ -90,25 +92,47 @@ public struct MemoryObjectSpace: ~Copyable {
       UInt(bitPattern: bytes.baseAddress) % UInt(pageSize) == 0
     else { return nil }
     if let contiguousReserve {
-      let words = (pages.count + 63) / 64
-      guard contiguousReserve.count == words else { return nil }
-      let used = pages.count % 64
-      if used != 0 {
-        let valid = (UInt64(1) << UInt64(used)) - 1
-        guard contiguousReserve[words - 1] & ~valid == 0 else { return nil }
+      guard Self.validPageBitmap(contiguousReserve, pages: pages.count) else { return nil }
+    }
+    if let physicalMemory {
+      guard Self.validPageBitmap(physicalMemory, pages: pages.count) else { return nil }
+    }
+    if let contiguousReserve, let physicalMemory {
+      for word in contiguousReserve.indices {
+        guard contiguousReserve[word] & physicalMemory[word] == 0 else { return nil }
       }
     }
     for i in objects.indices { objects[i] = MemoryObjectRecord() }
     for i in entries.indices { entries[i] = MemoryObjectPage() }
     for i in pages.indices { pages[i] = MemoryPageSlot() }
-    for i in bytes.indices { bytes[i] = 0 }
+    for page in pages.indices {
+      let physical = physicalMemory.map {
+        $0[page / 64] & (UInt64(1) << UInt64(page % 64)) != 0
+      } ?? false
+      if !physical {
+        let start = page * pageSize
+        for byte in start..<start + pageSize { bytes[byte] = 0 }
+      }
+    }
     self.objects = objects
     self.entries = entries
     self.pages = pages
     self.bytes = bytes
     self.contiguousReserve = contiguousReserve
+    self.physicalMemory = physicalMemory
     self.pageCapacity = pageCapacity
     self.pageSize = pageSize
+  }
+
+  private static func validPageBitmap(_ bitmap: UnsafeBufferPointer<UInt64>, pages: Int) -> Bool {
+    let words = (pages + 63) / 64
+    guard bitmap.count == words else { return false }
+    let used = pages % 64
+    if used != 0 {
+      let valid = (UInt64(1) << UInt64(used)) - 1
+      guard bitmap[words - 1] & ~valid == 0 else { return false }
+    }
+    return true
   }
 
   private func objectIndex(_ handle: MemoryObjectHandle) -> Int? {
@@ -136,8 +160,21 @@ public struct MemoryObjectSpace: ~Copyable {
     return contiguousReserve[page / 64] & (UInt64(1) << UInt64(page % 64)) != 0
   }
 
+  private func pagePhysical(_ page: Int) -> Bool {
+    guard let physicalMemory else { return false }
+    return physicalMemory[page / 64] & (UInt64(1) << UInt64(page % 64)) != 0
+  }
+
+  private func pageOrdinary(_ page: Int) -> Bool {
+    !pageReserved(page) && !pagePhysical(page)
+  }
+
+  private func ordinaryFreeCount() -> Int {
+    pages.indices.reduce(0) { $0 + (pages[$1].references == 0 && pageOrdinary($1) ? 1 : 0) }
+  }
+
   private func allocatePage() -> Int? {
-    guard let page = pages.indices.first(where: { pages[$0].references == 0 && !pageReserved($0) })
+    guard let page = pages.indices.first(where: { pages[$0].references == 0 && pageOrdinary($0) })
     else { return nil }
     pages[page].references = 1
     pages[page].pins = 0
@@ -151,7 +188,7 @@ public struct MemoryObjectSpace: ~Copyable {
     var start = 0
     while start <= pages.count - count {
       var end = start
-      while end < start + count && pages[end].references == 0 && pageReserved(end) { end += 1 }
+      while end < start + count && pages[end].references == 0 && pageReserved(end) && !pagePhysical(end) { end += 1 }
       if end == start + count {
         for page in start..<start + count {
           pages[page].references = 1
@@ -172,22 +209,30 @@ public struct MemoryObjectSpace: ~Copyable {
     if pages[page].references == 0 {
       pages[page].pins = 0
       pages[page].dirty = false
-      zeroPage(page)
+      if !pagePhysical(page) { zeroPage(page) }
     }
   }
 
   public borrowing func create(
-    kind: MemoryObjectKind, pages count: Int, physicalBase: UInt64 = 0,
+    kind: MemoryObjectKind, pages count: Int, physicalBase: UInt64? = nil,
     physicalUse: PhysicalMemoryUse? = nil
   ) -> MemoryObjectHandle? {
     guard kind != .empty && kind != .clone, count >= 0, count <= pageCapacity,
       let slot = objects.indices.first(where: { objects[$0].kind == .empty }),
       objects[slot].generation != .max
     else { return nil }
+    var physicalFirstPage = -1
     if kind == .physical || kind == .contiguous {
-      guard physicalBase != 0, alignedTo(physicalBase, alignment: UInt64(pageSize)) else { return nil }
+      guard let physicalBase, alignedTo(physicalBase, alignment: UInt64(pageSize)) else { return nil }
       if kind == .physical {
-        guard physicalUse != nil else { return nil }
+        guard physicalUse != nil, count != 0 else { return nil }
+        let first = physicalBase / UInt64(pageSize)
+        guard first <= UInt64(Int.max), count <= pages.count else { return nil }
+        physicalFirstPage = Int(first)
+        guard physicalFirstPage <= pages.count - count else { return nil }
+        for page in physicalFirstPage..<physicalFirstPage + count {
+          guard pagePhysical(page), pages[page].references == 0 else { return nil }
+        }
       } else {
         guard physicalUse == nil else { return nil }
       }
@@ -198,11 +243,11 @@ public struct MemoryObjectSpace: ~Copyable {
           alignedTo(physicalBase, alignment: UInt64(pageSize) << UInt64(order))
         else { return nil }
       }
-    } else if physicalBase != 0 || physicalUse != nil { return nil }
+    } else if physicalBase != nil || physicalUse != nil { return nil }
     objects[slot].kind = kind
     objects[slot].pages = count
     objects[slot].generation += 1
-    objects[slot].physicalBase = physicalBase
+    objects[slot].physicalBase = physicalBase ?? 0
     objects[slot].physicalUse = physicalUse
     objects[slot].cachePolicy = kind == .physical ? .device : .writeBack
     objects[slot].purge = PurgeState(isVolatile: false, lost: false)
@@ -214,6 +259,14 @@ public struct MemoryObjectSpace: ~Copyable {
       }
       for page in 0..<count {
         entries[entryIndex(slot, page: page)].page = base + page
+      }
+    } else if kind == .physical {
+      for page in 0..<count {
+        let backing = physicalFirstPage + page
+        pages[backing].references = 1
+        pages[backing].pins = 0
+        pages[backing].dirty = false
+        entries[entryIndex(slot, page: page)].page = backing
       }
     }
     return MemoryObjectHandle(slot: slot, generation: objects[slot].generation)
@@ -352,7 +405,7 @@ public struct MemoryObjectSpace: ~Copyable {
   public borrowing func resize(_ handle: MemoryObjectHandle, pages count: Int) -> Bool {
     guard let object = objectIndex(handle), !objects[object].sealed,
       count >= 0, count <= pageCapacity,
-      objects[object].kind != .contiguous
+      objects[object].kind != .contiguous, objects[object].kind != .physical
     else { return false }
     if count < objects[object].pages {
       for page in count..<objects[object].pages {
@@ -379,7 +432,7 @@ public struct MemoryObjectSpace: ~Copyable {
     for page in pageRange where entries[entryIndex(object, page: page)].page < 0 {
       needed += 1
     }
-    let free = pages.indices.reduce(0) { $0 + (pages[$1].references == 0 ? 1 : 0) }
+    let free = ordinaryFreeCount()
     guard free >= needed else { return false }
     for page in pageRange where entries[entryIndex(object, page: page)].page < 0 {
       guard let allocated = allocatePage() else { return false }
@@ -390,7 +443,7 @@ public struct MemoryObjectSpace: ~Copyable {
 
   public borrowing func decommit(_ handle: MemoryObjectHandle, pageRange: Range<Int>) -> Bool {
     guard let object = objectIndex(handle), !objects[object].sealed,
-      objects[object].kind != .contiguous,
+      objects[object].kind != .contiguous, objects[object].kind != .physical,
       pageRange.lowerBound >= 0, pageRange.upperBound <= objects[object].pages,
       pageRange.lowerBound < pageRange.upperBound
     else { return false }
@@ -420,7 +473,7 @@ public struct MemoryObjectSpace: ~Copyable {
         needed += 1
       }
     }
-    let free = pages.indices.reduce(0) { $0 + (pages[$1].references == 0 ? 1 : 0) }
+    let free = ordinaryFreeCount()
     guard free >= needed else { return false }
     for page in pageRange {
       guard let slot = materialize(object, page: page), pages[slot].pins != .max else {
