@@ -8,6 +8,7 @@ import Foundation
 //   tarwin-boot-e2e tarboot <architecture> <configuration> <build outcome> <console capture|-> <kernel stage> [<ledger>] [--record]
 //   tarwin-boot-e2e tarboot-state <console capture>
 //   tarwin-boot-e2e ledger-check <ledger> <architecture>:<configuration>...
+//   tarwin-boot-e2e composition-check <ledger> <architecture>:<configuration>:<build outcome>...
 //   tarwin-boot-e2e staged-kernel <architecture> <configuration> <build outcome> <kernel stage> <exceptions> [<ledger>] [--record]
 //   tarwin-boot-e2e kernel-probe <architecture> <configuration> <build outcome> <preempt|panic|observe|guard|shootdown> <kernel stage> <previous panic word> <panic tails word> <exceptions> [<ledger>] [--record]
 //   tarwin-boot-e2e kernel-stage <monitor socket> <scratch file> <ram base> <ram bytes> [--quit]
@@ -117,6 +118,56 @@ func ledgerCheck(_ arguments: [String]) -> Never {
   }
   print("every selected boot is recorded")
   exit(0)
+}
+
+/// Check the composition outcomes a bootless artifact run established against
+/// the direct-kernel entries of the ledger. This never boots anything and
+/// therefore never advances a boundary itself: when a composition that was
+/// unbuildable now builds, the run fails until the QEMU boot is performed and
+/// the new boundary is recorded in the same change.
+func compositionCheck(_ arguments: [String]) -> Never {
+  guard arguments.count >= 2, let bytes = FileManager.default.contents(atPath: arguments[0])
+  else { fail("usage: composition-check <ledger> <architecture>:<configuration>:<build outcome>...") }
+  let ledger: BoundaryLedger
+  do { ledger = try BoundaryLedger(text: String(decoding: bytes, as: UTF8.self)) } catch {
+    fail("malformed ledger " + arguments[0] + ": \(error)")
+  }
+  var failures = 0
+  for argument in arguments.dropFirst() {
+    let parts = argument.split(separator: ":", omittingEmptySubsequences: false)
+    guard parts.count == 3, let architecture = Architecture(rawValue: String(parts[0])),
+      let build = BuildOutcome(rawValue: String(parts[2]))
+    else { fail("usage: composition-check <ledger> <architecture>:<configuration>:<build outcome>...") }
+    let key = BoundaryLedger.Key(architecture: architecture, configuration: String(parts[1]))
+    let consistency: CompositionConsistency
+    do { consistency = try ledger.compositionConsistency(for: key, build: build) } catch {
+      fail("composition-check: \(key.configuration) is not a direct kernel configuration")
+    }
+    let name = key.architecture.rawValue + " " + key.configuration
+    switch consistency {
+    case .agrees:
+      print(name + ": composition evidence agrees with the recorded boundary")
+    case .unrecorded:
+      print(name + ": UNRECORDED: the ledger has no entry for this boot")
+      failures += 1
+    case .compositionRegressed(let recorded):
+      print(name + ": REGRESSED: the composition no longer builds; the ledger records " + describe(recorded))
+      failures += 1
+    case .compositionBoundaryStale(let recorded, let build):
+      print(
+        name + ": STALE: the composition is " + build.rawValue
+          + "; the ledger still records " + describe(recorded)
+          + ". Boot it under QEMU and record the new boundary")
+      failures += 1
+    case .partialMarkerMissing(let recorded):
+      print(name + ": INCONSISTENT: a partial composition's partial marker is missing from " + describe(recorded))
+      failures += 1
+    case .partialMarkerStale(let recorded):
+      print(name + ": INCONSISTENT: a complete composition is recorded with the partial marker in " + describe(recorded))
+      failures += 1
+    }
+  }
+  exit(failures == 0 ? 0 : 1)
 }
 
 func evaluate(_ arguments: [String]) -> Never {
@@ -365,11 +416,12 @@ case "kernel-entry": kernelEntry(Array(arguments.dropFirst()))
 case "tarboot": tarboot(Array(arguments.dropFirst()))
 case "tarboot-state": tarbootState(Array(arguments.dropFirst()))
 case "ledger-check": ledgerCheck(Array(arguments.dropFirst()))
+case "composition-check": compositionCheck(Array(arguments.dropFirst()))
 case "staged-kernel": stagedKernel(Array(arguments.dropFirst()))
 case "kernel-probe": kernelProbe(Array(arguments.dropFirst()))
 case "kernel-stage": kernelStage(Array(arguments.dropFirst()))
 case "counter": programCounter(Array(arguments.dropFirst()))
 case "end-machine": endMachine(Array(arguments.dropFirst()))
 case "benchmark": benchmark(Array(arguments.dropFirst()))
-default: fail("usage: tarwin-boot-e2e evaluate|kernel-entry|tarboot|tarboot-state|ledger-check|staged-kernel|kernel-probe|kernel-stage|counter|end-machine|benchmark …")
+default: fail("usage: tarwin-boot-e2e evaluate|kernel-entry|tarboot|tarboot-state|ledger-check|composition-check|staged-kernel|kernel-probe|kernel-stage|counter|end-machine|benchmark …")
 }
