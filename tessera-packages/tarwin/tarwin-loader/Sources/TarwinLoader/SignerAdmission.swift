@@ -1,7 +1,7 @@
 import TarwinSecurity
 
 /// Installation kind established independently by boot measurement and enrollment.
-public enum LoaderInstallationKind {
+public enum LoaderInstallationKind: Sendable {
   case certified
   case standard
 }
