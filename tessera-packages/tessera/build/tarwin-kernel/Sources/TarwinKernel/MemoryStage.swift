@@ -373,11 +373,14 @@ func establishKernelMemory(
       assignments: UnsafeMutableBufferPointer(rebasing: assignments[0..<inventory.arenaCount]),
       listHeads: heads, cpuAvailability: availability, cpuCount: processors)
   else { return nil }
-  // Every leaf serves ordinary allocation, spread over the processors in
-  // address order so each starts with a contiguous share.
+  // The highest-address leaves form the boot contiguous reserve (MM-237);
+  // all lower leaves serve ordinary allocation. Both classes are spread over
+  // the processors in address order so each starts with a contiguous share.
+  let reserveCount = bootContiguousReserveLeafCount(arenaCount: inventory.arenaCount)
   for arena in 0..<inventory.arenaCount {
     let cpu = Int(UInt64(arena) * UInt64(processors) / UInt64(inventory.arenaCount))
-    guard frames.assign(arena, cpu: cpu, use: .ordinary) else { return nil }
+    let use: ArenaUse = arena + reserveCount >= inventory.arenaCount ? .contiguousReserve : .ordinary
+    guard frames.assign(arena, cpu: cpu, use: use) else { return nil }
   }
 
   // The kernel half (Tarwin §7.6, §13.14): the four startup ranges with the

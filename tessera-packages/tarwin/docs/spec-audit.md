@@ -8784,9 +8784,17 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   inspects ordinary or fragmented reserve leaves as candidates
   (`BuddySet.swift`). Tests `ContiguousBuddyTests.swift` cover aligned
   placement, fragmentation, exact-order free, 4 KiB and 16 KiB leaves,
-  and independence from unrelated ordinary memory. **Gap unchanged in
-  composition:** the linked kernel still assigns every leaf `.ordinary`,
-  so no boot-sized reserve exists there for this mechanism to use.
+  and independence from unrelated ordinary memory. Since MM-237 the
+  linked kernel's memory stage reserves the highest-address suffix of
+  buddy leaves — one leaf in sixteen, at least one where ordinary memory
+  remains — as `.contiguousReserve` and assigns only lower leaves to the
+  ordinary class (`tessera/build/tarwin-kernel/Sources/TarwinKernel/MemoryStage.swift`,
+  `bootContiguousReserveLeafCount` in `BuddySet.swift`). The sizing and
+  class separation are covered by
+  `bootReserveSizingKeepsOrdinaryMemoryAndServesContiguousAllocation`.
+  **Gap that remains:** no production kernel path yet calls
+  `allocateContiguous`, so the reserve exists at boot but no linked
+  device or heap operation consumes it.
 - §14.2 ("Virtual address ranges given to a zone are never reused by another
   zone"): small zones only ever gain slabs (`HeapZone.swift` `provision`;
   no slab is returned or re-typed), and a retired large-object range is
@@ -9074,10 +9082,11 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
     machine. `armHeapTagPlatform` and `armStartKernelHeapTagging` are
     still called by the probe only.
   - §14.4 "per-CPU page lists; contiguous allocations come from
-    reserved regions sized at boot": unchanged gap in the linked
-    kernel. `composedProcessorCount` is 1 (`MemoryStage.swift:61`,
-    used at `:130`) and every arena is assigned `.ordinary` (`:245`);
-    nothing assigns `.contiguousReserve`. "larger than 64 KiB are
+    reserved regions sized at boot": the first half is superseded by
+    MM-237 above — the linked memory stage now assigns the
+    highest-address leaf suffix `.contiguousReserve` — while the use
+    gap remains because nothing in the linked kernel calls
+    `allocateContiguous`. "larger than 64 KiB are
     mapped individually with guard pages": `AllocatorEntries.swift:337`
     (size or alignment above 65536), observed on target by
     `allocator.failure`.
