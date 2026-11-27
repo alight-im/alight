@@ -18,7 +18,8 @@ public struct PublishedClocks: ~Copyable {
     freshPage: UnsafeMutableRawBufferPointer, clock: SystemClocks, clockResource: UInt64,
     powerResource: UInt64
   ) {
-    guard clockResource != 0, powerResource != 0, let writer = TimePageWriter(freshPage: freshPage),
+    guard clockResource != 0, powerResource != 0, clockResource != powerResource,
+      let writer = TimePageWriter(freshPage: freshPage),
       writer.publish(clock)
     else { return nil }
     self.writer = consume writer

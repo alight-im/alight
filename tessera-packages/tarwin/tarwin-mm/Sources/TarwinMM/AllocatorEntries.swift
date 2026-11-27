@@ -1,3 +1,5 @@
+import KCore
+
 public enum AllocatorContext: Equatable, Sendable {
   case sleepable
   case anyContext
@@ -19,6 +21,7 @@ public struct AllocatorObject {
   fileprivate var typeID: UInt64 = 0
   fileprivate var descriptor: UInt64 = 0
   fileprivate var job: UInt64 = 0
+  fileprivate var chargeBytes: UInt64 = 0
   fileprivate var large = false
   fileprivate var strong: UInt32 = 0
   fileprivate var weak: UInt32 = 0
@@ -45,10 +48,44 @@ public enum AllocatorReleaseResult: Equatable {
 /// it and never waits.
 public struct AllocatorObjectTable: ~Copyable {
   private let objects: UnsafeMutableBufferPointer<AllocatorObject>
+  private let ledger: JobMemoryLedger
 
-  public init(objects: UnsafeMutableBufferPointer<AllocatorObject>) {
+  /// The charge table is part of the allocator entry implementation, not an
+  /// optional observer: every live allocation carries an exact job charge.
+  public init(
+    objects: UnsafeMutableBufferPointer<AllocatorObject>,
+    chargeSlots: UnsafeMutableBufferPointer<JobChargeSlot>
+  ) {
     for i in objects.indices { objects[i] = AllocatorObject() }
     self.objects = objects
+    self.ledger = JobMemoryLedger(slots: chargeSlots)
+  }
+
+  public borrowing func charged(job: UInt64) -> UInt64 {
+    ledger.charged(job: job)
+  }
+
+  private func smallChargeBytes(size: Int, alignment: Int) -> UInt64? {
+    guard size > 0, size <= 65536, alignment > 0, alignment <= 65536,
+      isPowerOfTwo(UInt64(alignment))
+    else { return nil }
+    var stride = UInt64(max(16, alignment))
+    while stride < UInt64(size) { stride <<= 1 }
+    return stride
+  }
+
+  private func chargeBytes(size: Int, alignment: Int, largeBacking: Bool, largePageSize: Int)
+    -> UInt64?
+  {
+    if !largeBacking { return smallChargeBytes(size: size, alignment: alignment) }
+    guard size > 0, let layout = largeAllocationLayout(
+      size: UInt64(size), alignment: UInt64(alignment), pageSize: UInt64(largePageSize))
+    else { return nil }
+    return layout.totalBytes
+  }
+
+  private func uncharge(_ slot: Int) {
+    _ = ledger.uncharge(job: objects[slot].job, bytes: objects[slot].chargeBytes)
   }
 
   private func slotIndex(_ ptr: UnsafeMutableRawPointer) -> Int? {
@@ -65,20 +102,26 @@ public struct AllocatorObjectTable: ~Copyable {
   private func allocate(
     kind: AllocatorObjectKind, size: Int, alignment: Int, descriptor: UInt64,
     typeID: UInt64, job: UInt64, context: AllocatorContext, largeBacking: Bool,
-    allocateBytes: (Int, Int, UInt64) -> UnsafeMutableRawPointer?,
+    chargeBytes: UInt64, allocateBytes: (Int, Int, UInt64) -> UnsafeMutableRawPointer?,
+    freeBytes: (UnsafeMutableRawPointer) -> Bool,
     reclaim: () -> Bool
   ) -> UnsafeMutableRawPointer? {
-    guard typeID != 0, job != 0, size > 0, let slot = emptySlot(),
+    guard typeID != 0, job != 0, size > 0, chargeBytes != 0, let slot = emptySlot(),
       objects[slot].generation != .max
     else { return nil }
     while true {
       if let ptr = allocateBytes(size, alignment, typeID) {
+        guard ledger.charge(job: job, bytes: chargeBytes) else {
+          _ = freeBytes(ptr)
+          return nil
+        }
         objects[slot].kind = kind
         objects[slot].pointer = UInt(bitPattern: ptr)
         objects[slot].size = size
         objects[slot].typeID = typeID
         objects[slot].descriptor = descriptor
         objects[slot].job = job
+        objects[slot].chargeBytes = chargeBytes
         objects[slot].large = largeBacking
         objects[slot].strong = 1
         objects[slot].weak = 0
@@ -94,12 +137,16 @@ public struct AllocatorObjectTable: ~Copyable {
     typeID: UInt64, job: UInt64, heap: inout HeapArena, context: AllocatorContext,
     reclaim: () -> Bool
   ) -> UnsafeMutableRawPointer? {
-    allocate(
+    guard let charge = smallChargeBytes(size: size, alignment: alignment) else { return nil }
+    return allocate(
       kind: kind, size: size, alignment: alignment, descriptor: descriptor,
       typeID: typeID, job: job, context: context, largeBacking: false,
+      chargeBytes: charge,
       allocateBytes: { size, alignment, typeID in
         heap.allocate(size: size, alignment: alignment, typeID: typeID)
-      }, reclaim: reclaim)
+      },
+      freeBytes: { ptr in heap.free(ptr) },
+      reclaim: reclaim)
   }
 
   /// Route every heap entry through the §14.4 size boundary: allocations
@@ -111,13 +158,22 @@ public struct AllocatorObjectTable: ~Copyable {
     reclaim: () -> Bool
   ) -> UnsafeMutableRawPointer? {
     let useLarge = size > 65536
+    guard let charge = chargeBytes(
+      size: size, alignment: alignment, largeBacking: useLarge, largePageSize: large.pageSize)
+    else { return nil }
     return allocate(
       kind: kind, size: size, alignment: alignment, descriptor: descriptor,
       typeID: typeID, job: job, context: context, largeBacking: useLarge,
+      chargeBytes: charge,
       allocateBytes: { size, alignment, typeID in
         if useLarge { return large.allocate(size: size, alignment: alignment, typeID: typeID) }
         return heap.allocate(size: size, alignment: alignment, typeID: typeID)
-      }, reclaim: reclaim)
+      },
+      freeBytes: { ptr in
+        if useLarge { return large.free(ptr) }
+        return heap.free(ptr)
+      },
+      reclaim: reclaim)
   }
 
   public borrowing func allocateRaw(
@@ -221,6 +277,7 @@ public struct AllocatorObjectTable: ~Copyable {
     guard let i = slotIndex(ptr), objects[i].kind == .raw || objects[i].kind == .unique,
       objects[i].strong != 0, heap.free(ptr)
     else { return false }
+    uncharge(i)
     objects[i] = AllocatorObject()
     return true
   }
@@ -233,6 +290,7 @@ public struct AllocatorObjectTable: ~Copyable {
     else { return false }
     let freed = objects[i].large ? large.free(ptr) : heap.free(ptr)
     guard freed else { return false }
+    uncharge(i)
     objects[i] = AllocatorObject()
     return true
   }
@@ -259,6 +317,7 @@ public struct AllocatorObjectTable: ~Copyable {
     guard objects[i].strong == 0 else { return .alive }
     destroy(ptr)
     guard heap.free(ptr) else { return .invalid }
+    uncharge(i)
     if objects[i].weak == 0 { objects[i] = AllocatorObject() }
     return .destroyed
   }
@@ -275,6 +334,7 @@ public struct AllocatorObjectTable: ~Copyable {
     destroy(ptr)
     let freed = objects[i].large ? large.free(ptr) : heap.free(ptr)
     guard freed else { return .invalid }
+    uncharge(i)
     if objects[i].weak == 0 { objects[i] = AllocatorObject() }
     return .destroyed
   }
