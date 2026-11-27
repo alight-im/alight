@@ -1,3 +1,4 @@
+import Foundation
 import KCore
 import Testing
 
@@ -51,6 +52,96 @@ private final class FakeSleepLockBackend: KernelSleepLockBackend, @unchecked Sen
   }
 }
 
+/// A small hosted wait-on-address scheduler used to prove the multi-waiter
+/// wake chain. It implements the atomicity contract with one condition lock:
+/// the word is compared and the thread is queued while no wake can intervene.
+/// A timeout is test evidence of a missed wake; it forcibly releases and
+/// broadcasts only so the broken implementation cannot leak threads into the
+/// rest of the test process.
+private final class ConditionSleepLockBackend: KernelSleepLockBackend, @unchecked Sendable {
+  private let condition = NSCondition()
+  private var tokens: [ObjectIdentifier: UInt32] = [:]
+  private var nextToken: UInt32 = 1
+  private var queued32 = 0
+  private var timeouts = 0
+  private var acquisitions = 0
+
+  private func locked<R>(_ body: () -> R) -> R {
+    condition.lock()
+    defer { condition.unlock() }
+    return body()
+  }
+
+  func currentOwnerToken() -> UInt32? {
+    locked {
+      let thread = ObjectIdentifier(Thread.current)
+      if let token = tokens[thread] { return token }
+      guard nextToken & 0x8000_0000 == 0 else { return nil }
+      let token = nextToken
+      nextToken += 1
+      tokens[thread] = token
+      return token
+    }
+  }
+
+  func ownerCanSpin(_ ownerToken: UInt32) -> Bool { false }
+  func spinPause() {}
+
+  func wait32(wordAddress: UInt, expected: UInt32, ownerToken: UInt32) -> Bool {
+    let word = UnsafeMutablePointer<UInt32>(bitPattern: wordAddress)!
+    condition.lock()
+    guard word.pointee == expected else {
+      condition.unlock()
+      return false
+    }
+    queued32 += 1
+    let signalled = condition.wait(until: Date().addingTimeInterval(2))
+    queued32 -= 1
+    if !signalled {
+      timeouts += 1
+      word.pointee = 0
+      condition.broadcast()
+    }
+    condition.unlock()
+    return true
+  }
+
+  func wait64(wordAddress: UInt, expected: UInt64) -> Bool { false }
+
+  func wake(wordAddress: UInt, count: UInt32) -> UInt32 {
+    locked {
+      if count == UInt32.max {
+        condition.broadcast()
+        return UInt32(queued32)
+      }
+      var woken: UInt32 = 0
+      while woken < count && woken < queued32 {
+        condition.signal()
+        woken += 1
+      }
+      return woken
+    }
+  }
+
+  func waitForQueued32(_ target: Int, timeout: TimeInterval) -> Bool {
+    let deadline = Date().addingTimeInterval(timeout)
+    while Date() < deadline {
+      if locked({ queued32 >= target }) { return true }
+      Thread.sleep(forTimeInterval: 0.001)
+    }
+    return locked({ queued32 >= target })
+  }
+
+  func noteAcquisition() { locked { acquisitions += 1 } }
+  func acquisitionCount() -> Int { locked({ acquisitions }) }
+  func timeoutCount() -> Int { locked({ timeouts }) }
+}
+
+private final class MutexBox<Backend: KernelSleepLockBackend>: @unchecked Sendable {
+  let mutex: KernelMutex<Backend>
+  init(backend: Backend) { mutex = KernelMutex(backend: backend) }
+}
+
 @Test func kernelMutexUncontendedLockTryLockAndUnlockUseOwnerWord() {
   let backend = FakeSleepLockBackend()
   let mutex = KernelMutex(backend: backend)
@@ -84,22 +175,29 @@ private final class FakeSleepLockBackend: KernelSleepLockBackend, @unchecked Sen
   mutex.unlock()
 }
 
-@Test func kernelMutexAcquisitionKeepsWaiterDemandVisibleToUnlock() {
-  let backend = FakeSleepLockBackend()
-  backend.clearOnWaitPreservesWaiters = true
-  let mutex = KernelMutex(backend: backend)
-  func lockMutex() -> Bool { mutex.lock() }
-  #expect(lockMutex())
+@Test func kernelMutexWakeChainReachesEveryQueuedWaiter() {
+  let backend = ConditionSleepLockBackend()
+  let box = MutexBox(backend: backend)
+  func lockBox() -> Bool { box.mutex.lock() }
+  #expect(lockBox())
 
-  backend.token = 9
-  #expect(lockMutex())
-  #expect(backend.waits.count == 1)
-  mutex.unlock()
-  // The first waiter acquired while another waiter could still be queued.
-  // Clearing the demand bit in the acquisition word would make this unlock
-  // wake nobody and strand that waiter.
-  #expect(backend.wakeCalls.count == 1)
-  #expect(backend.wakeCalls[0].count == 1)
+  let finished = DispatchGroup()
+  for _ in 0..<2 {
+    finished.enter()
+    Thread {
+      defer { finished.leave() }
+      if box.mutex.lock() {
+        backend.noteAcquisition()
+        box.mutex.unlock()
+      }
+    }.start()
+  }
+
+  #expect(backend.waitForQueued32(2, timeout: 2))
+  box.mutex.unlock()
+  #expect(finished.wait(timeout: .now() + .seconds(3)) == .success)
+  #expect(backend.timeoutCount() == 0)
+  #expect(backend.acquisitionCount() == 2)
 }
 
 @Test func kernelMutexAdaptiveSpinIsBoundedByOwnerRunnability() {
