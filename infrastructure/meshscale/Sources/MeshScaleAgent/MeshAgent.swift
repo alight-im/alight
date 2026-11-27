@@ -234,12 +234,30 @@ public actor MeshAgent {
       }
     }
     if enrollment != nil {
-      do {
-        try await bringUp()
-      } catch {
-        // Keep the daemon alive — the IPC surface can still fix it.
-        #log(.error, "initial bring-up failed", in: "meshscale.agent") {
-          "error" => "\(error)"
+      // Bring-up is retried with backoff instead of failing once: a daemon
+      // that boots before its mesh control plane is reachable must still
+      // come up on its own — there is no operator to ask over IPC, and the
+      // rendezvous being down at boot time is the normal case during fleet
+      // recovery, not an exceptional one.
+      Task { [weak self] in
+        guard let self else { return }
+        var delay: UInt64 = 5
+        while !Task.isCancelled {
+          do {
+            try await self.bringUp()
+            return
+          } catch {
+            #log(.error, "bring-up failed; retrying", in: "meshscale.agent") {
+              "error" => "\(error)"
+              "retryInSeconds" => "\(delay)"
+            }
+            // A failed bring-up may leave the engine bound and magic DNS
+            // listening; tear the partial state down before retrying so the
+            // next attempt starts clean.
+            await self.bringDown()
+            try? await Task.sleep(nanoseconds: delay * 1_000_000_000)
+            delay = min(delay * 2, 300)
+          }
         }
       }
     }
