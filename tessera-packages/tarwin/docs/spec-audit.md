@@ -2061,6 +2061,24 @@ some, but at 13808 the central file still lacks 24 identifiers it had at
 introduced. Section 38 has the exact accounting. No status word changed.
 Changes 13809 and later remain for the next round.
 
+Round 94, at 13992: a narrow decision-record audit, not a fold of the
+implementation changes of 13809 to 13992 into their sections; those changes
+remain for later rounds. Read central `docs/decisions.md` at 13914 through
+13916, at 13982 and 13983 and at 13992, the entries of 13870, 13915, 13916
+and 13983, and the package decision files. By 13992 the duplicate LT-056 and
+LT-057 rows are gone, and DV-133, LD-149 and LT-058 through LT-060 are
+central again. UP-058 remains package-only and AA-077 remains lost. The new
+defect is worse: the tarwin-update change of 13983, while adding UP-060,
+dropped the central rows of AA-079, AX-071, E2E-006, FZ-040, FZ-041, OB-093,
+OB-094, OB-095 and PW-121. Of these only PW-121 survives in a package
+decision file; the other eight are recoverable only from history. At 13992
+the central file has 2,466 decision-shaped rows and 2,462 distinct
+identifiers, only the four long-standing duplicates, 189 rows outside the
+simple three-cell shape, and 125 distinct package decisions without a central
+row. Section 38 has the accounting. No roadmap text changed and no tests
+were run; this was a read-only audit of decision files. No status word
+changed.
+
 Line numbers
 are those of the sequence at which an entry was written. Method: every section of the specification
 was read, then each clause was searched for, ignoring letter case, in the
@@ -23046,6 +23064,29 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
 
 
 ### §38 Appendix B: decisions — Mechanism
+
+- Recounted at 13992. Central `docs/decisions.md` has 2,466
+  decision-shaped rows and 2,462 distinct identifiers. The duplicate
+  identifier set is the four long-standing cases (`AR-045`, `EX-106`,
+  `SY-001` and `SY-005`); the duplicate LT-056 and LT-057 rows present at
+  13915 are gone. A delimiter count finds 189 rows outside the simple
+  three-cell shape, and 125 distinct package decisions have no central
+  row. Some of round 93's damage was repaired: DV-133, LD-149 and LT-058
+  through LT-060 are central again, while UP-058 survives only in
+  `tarwin-update/decisions.md` and AA-077 is still recoverable only from
+  history. **The record was cut yet again at 13983.** That tarwin-update
+  change added UP-060 but dropped AA-079, AX-071, E2E-006, FZ-040,
+  FZ-041, OB-093, OB-094, OB-095 and PW-121 from the central file. Only
+  PW-121 survives in a package decision file
+  (`tarwin-power/decisions.md`); the other eight rows have no package
+  copy. This means the central record now lacks the decision evidence for
+  landed mechanism in aarch64 kernel-stack and exception-topology
+  validation (AA-079), the x64 kernel-debug execution probe (AX-071),
+  end-to-end soft-reboot boundary validation (E2E-006), two fuzz targets
+  (FZ-040 and FZ-041) and the probe instruction meter's hosted
+  composition (OB-093 to OB-095), evidence which existed centrally before
+  13983. This audit does not edit `docs/decisions.md`; repair is the
+  implementation owners' work. No status change.
 
 - Recounted at 13808. Central `docs/decisions.md` has 2,442
   decision-shaped rows and 2,438 distinct identifiers; the duplicate
