@@ -70,7 +70,7 @@ public struct SignalObservers: ~Copyable {
       guard same else { return .invalidHandle }
     }
     let port: UInt64
-    switch table.reader.pinWithinEpoch(destination, kind: TarwinKind.port, need: 0) {
+    switch table.reader.pinWithinEpoch(destination, kind: TarwinKind.port, need: 8) {
     case .invalidHandle: return .invalidHandle
     case .wrongType: return .wrongType
     case .accessDenied: return .denied
