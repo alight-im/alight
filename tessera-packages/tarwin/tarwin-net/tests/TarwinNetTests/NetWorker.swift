@@ -676,6 +676,26 @@ final class NetWorkerEndpointTests: XCTestCase {
     { XCTAssertEqual(error, .invalidTuple) } else { XCTFail("cross-family wildcard connected") }
   }
 
+  func testIpv6SourceSelectionPrefersTemporaryAddress() {
+    let worker = makeWorker()
+    let stable: [UInt8] = [0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2]
+    let temporary: [UInt8] = [0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 3]
+    let remote: [UInt8] = [0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]
+    worker.updateInterfaceAddresses([
+      InterfaceAddress(family: .v6, bytes: stable, prefixLength: 64)!,
+      InterfaceAddress(family: .v6, bytes: temporary, prefixLength: 64, temporary: true)!
+    ])
+    XCTAssertEqual(worker.sourceAddress(forRemote: remote, at: 1), temporary)
+
+    worker.updateInterfaceAddresses([
+      InterfaceAddress(family: .v6, bytes: stable, prefixLength: 64)!,
+      InterfaceAddress(
+        family: .v6, bytes: temporary, prefixLength: 64, validUntil: 100,
+        preferredUntil: 0, temporary: true)!
+    ])
+    XCTAssertEqual(worker.sourceAddress(forRemote: remote, at: 1), stable)
+  }
+
   func testLinkLocalConnectPrefersLinkLocalSource() {
     let worker = makeWorker()
     worker.updateInterfaceAddresses([

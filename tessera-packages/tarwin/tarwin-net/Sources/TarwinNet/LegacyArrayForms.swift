@@ -1887,12 +1887,12 @@ extension InterfaceName {
 extension InterfaceAddress {
   public init?(
     family: IpFamily, bytes: [UInt8], prefixLength: UInt8,
-    validUntil: UInt64? = nil, preferredUntil: UInt64? = nil
+    validUntil: UInt64? = nil, preferredUntil: UInt64? = nil, temporary: Bool = false
   ) {
     guard let address = NetAddress(bytes), address.family == family else { return nil }
     self.init(
       address: address, prefixLength: prefixLength, validUntil: validUntil,
-      preferredUntil: preferredUntil)
+      preferredUntil: preferredUntil, temporary: temporary)
   }
 
   public var bytes: [UInt8] { address.bytes }
