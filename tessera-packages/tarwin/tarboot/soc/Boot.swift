@@ -24,7 +24,7 @@ let payloadTrain = (year: UInt8(26), month: UInt8(11), week: UInt8(1))
 
 /// Bytes the handed-over device tree can grow by when the boot set's
 /// overlays are merged; also the largest overlay accepted (BO-070).
-let deviceTreeOverlayRoom = 65536
+let deviceTreeOverlayRoom = bootDeviceTreeOverlayRoom
 
 /// The positions section 7.6 draws the kernel's virtual base from: those of
 /// a Tarwin kernel for this architecture.
