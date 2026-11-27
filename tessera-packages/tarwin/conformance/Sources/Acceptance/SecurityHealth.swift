@@ -4,7 +4,19 @@ import Foundation
 // the case's complete finite sequence of admission observations ran and
 // whether every observation held.
 let securityBehaviorNames = [
-  "security.capability-only": "capability-only"
+  "security.control-flow": "return-oriented-and-jump-oriented-attacks",
+  "security.shadow-stack": "shadow-stack-violation",
+  "security.user-memory": "user-memory-access-from-kernel",
+  "security.gated-writer": "page-table-tampering-through-gated-writer",
+  "security.speculation-cpu-model": "speculative-execution-per-cpu-model",
+  "security.capability-only": "capability-only",
+  "security.measured-firmware": "measured-firmware",
+  "security.cpu-admission": "cpu-admission",
+  "security.return-control-flow": "return-control-flow-enforcement",
+  "security.indirect-control-flow": "indirect-control-flow-enforcement",
+  "security.code-pointer-integrity": "code-pointer-substitution",
+  "security.attestation-challenge": "attestation-challenge",
+  "security.key-isolation": "key-isolation",
 ]
 
 func securityCoverageHealth(

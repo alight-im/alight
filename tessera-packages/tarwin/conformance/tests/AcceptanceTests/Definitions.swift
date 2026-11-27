@@ -165,7 +165,7 @@ import Testing
   #expect(text.contains("coverage\tobjects.types-rights-signals\ttarwin-object-coverage\tv1\tobject-type:defined-pass|reserved-rejected,object-right:enforced,object-signal:observed\n"))
   #expect(text.contains("coverage\tsyscall.valid-index\ttarwin-syscall-coverage\tv1\tcall:valid-executed\n"))
   #expect(text.contains("coverage\tsyscall.invalid-index\ttarwin-syscall-coverage\tv1\tcall:invalid-rejected\n"))
-  #expect(!text.contains("budget\t"))
+  #expect(!text.components(separatedBy: "\n").contains { $0.hasPrefix("budget\t") })
 }
 
 @Test func physicalDefinitionsBindLimitsBudgetsAndUnits() throws {

@@ -140,11 +140,33 @@ func requiredDefinitions(_ ref: Reference, run: UUID) -> String {
       "coverage\t\(key)\ttarwin-storage-health\tv1\tstorage-behavior:completed-passed")
     lines.append(["storage-behavior", behavior, "required"].joined(separator: "\t"))
   }
-  for (key, behavior) in securityBehaviorNames.sorted(by: { $0.key < $1.key }) where required.contains(key) {
-    lines.append(
-      "coverage\t\(key)\ttarwin-security-health\tv1\tsecurity-behavior:completed-passed")
-    lines.append(["security-behavior", behavior, "required"].joined(separator: "\t"))
-  }
+  appendBehaviorDefinitions(
+    lines: &lines, required: required, names: securityBehaviorNames,
+    rowKind: "security-behavior", health: "tarwin-security-health")
+  appendBehaviorDefinitions(
+    lines: &lines, required: required, names: objectIPCBehaviorNames,
+    rowKind: "object-ipc-behavior", health: "tarwin-object-ipc-health")
+  appendBehaviorDefinitions(
+    lines: &lines, required: required, names: schedulingBehaviorNames,
+    rowKind: "scheduling-behavior", health: "tarwin-scheduling-health")
+  appendBehaviorDefinitions(
+    lines: &lines, required: required, names: deviceBehaviorNames,
+    rowKind: "device-behavior", health: "tarwin-device-health")
+  appendBehaviorDefinitions(
+    lines: &lines, required: required, names: gpuBehaviorNames,
+    rowKind: "gpu-behavior", health: "tarwin-gpu-health")
+  appendBehaviorDefinitions(
+    lines: &lines, required: required, names: networkBehaviorNames,
+    rowKind: "network-behavior", health: "tarwin-network-health")
+  appendBehaviorDefinitions(
+    lines: &lines, required: required, names: hypervisorBehaviorNames,
+    rowKind: "hypervisor-behavior", health: "tarwin-hypervisor-health")
+  appendBehaviorDefinitions(
+    lines: &lines, required: required, names: powerBehaviorNames,
+    rowKind: "power-behavior", health: "tarwin-power-health")
+  appendBehaviorDefinitions(
+    lines: &lines, required: required, names: probeBehaviorNames,
+    rowKind: "probe-behavior", health: "tarwin-probe-health")
   for (key, behavior) in loaderBehaviorNames.sorted(by: { $0.key < $1.key }) where required.contains(key) {
     lines.append(
       "coverage\t\(key)\ttarwin-loader-health\tv1\tloader-behavior:completed-passed")
