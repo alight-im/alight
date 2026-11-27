@@ -122,7 +122,14 @@ final class DirectSwitchBenchmarkTests: XCTestCase {
 
   private static let unrelatedCount = 48
   private static let iterations = 4000
-  private static let batch = 500
+  // Small batches: the scale gate compares the fastest batch of each half of
+  // a run (steadyEnds), and a preemption only ever adds time, so each halve's
+  // fastest batch is the closest estimate of the operation's real cost. The
+  // estimate is only as good as the number of batches it is taken over: with
+  // two batches a half, one quiet window in the wrong half fails a run on a
+  // heavily shared host although nothing grew. One hundred round trips still
+  // dwarf the two clock reads of a batch boundary.
+  private static let batch = 100
 
   /// Run complete §16.4 round trips on `cpu` and return the time of each
   /// batch. One iteration: the server parks in Service.receive, the client's
