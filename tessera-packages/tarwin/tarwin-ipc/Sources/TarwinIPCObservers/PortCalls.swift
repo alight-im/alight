@@ -22,6 +22,8 @@ public struct PortObject: ~Copyable {
     self.queue = queue
   }
 
+  var hasCompletionRing: Bool { rings != nil }
+
   fileprivate mutating func publish(in table: inout HandleTable) -> CallResult {
     guard !published, !queue.closed else { return portError(23) }
     switch table.install(header, rights: Self.initialRights) {
@@ -62,7 +64,7 @@ public struct PortObject: ~Copyable {
       deadline: deadline, now: now, work: &work)
   }
 
-  fileprivate func authorize(_ name: UInt64, need: UInt64, table: borrowing HandleTable) -> UInt32 {
+  func authorize(_ name: UInt64, need: UInt64, table: borrowing HandleTable) -> UInt32 {
     switch table.reader.pinWithinEpoch(name, kind: TarwinKind.port, need: need) {
     case .invalidHandle: return 2
     case .wrongType: return 3
