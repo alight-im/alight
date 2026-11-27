@@ -128,7 +128,10 @@ func busyWait(nanoseconds wait: UInt64) {
   }
 
   /// INIT, then two start-up messages naming the page the stub was copied
-  /// to. The stub counts in real mode for as long as it runs.
+  /// to. INIT is an assert of a level-triggered interrupt (`0xc500` in the
+  /// interrupt command register); writing it as edge-triggered leaves whether
+  /// the application processor resets at all to the emulator. The stub counts
+  /// in real mode for as long as it runs.
   func startSecondary() -> Bool {
     setState(.secondary, 1)
     let stub = memory(probe_ap_stub(), Int(probe_ap_stub_end() - probe_ap_stub()))
@@ -137,7 +140,7 @@ func busyWait(nanoseconds wait: UInt64) {
     probe_write32(counterAddress, 0)
     let apic: UInt64 = 0xfee0_0000
     probe_write32(apic + 0x310, 1 << 24)
-    probe_write32(apic + 0x300, 0x4500)
+    probe_write32(apic + 0x300, 0xc500)
     busyWait(nanoseconds: 10_000_000)
     for _ in 0..<2 {
       probe_write32(apic + 0x310, 1 << 24)
@@ -147,13 +150,19 @@ func busyWait(nanoseconds wait: UInt64) {
     return counterAdvances()
   }
 
-  /// INIT returns an application processor to wait-for-SIPI.
+  /// INIT returns an application processor to wait-for-SIPI. The reset is
+  /// acted on when the emulated processor runs, which a loaded host may not
+  /// schedule at once; a processor that does not count for the quiet window
+  /// within a second is held.
   func parkSecondary() -> Bool {
     let apic: UInt64 = 0xfee0_0000
     probe_write32(apic + 0x310, 1 << 24)
-    probe_write32(apic + 0x300, 0x4500)
-    busyWait(nanoseconds: 2_000_000)
-    return !counterAdvances(within: 50_000_000)
+    probe_write32(apic + 0x300, 0xc500)
+    let start = nanoseconds()
+    while nanoseconds() &- start < 1_000_000_000 {
+      if !counterAdvances(within: 50_000_000) { return true }
+    }
+    return false
   }
 
   func secondaryHeld() -> Bool { !counterAdvances(within: 50_000_000) }
