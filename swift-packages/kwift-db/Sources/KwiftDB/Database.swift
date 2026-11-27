@@ -35,6 +35,13 @@ public actor Database: DatabaseSession {
     try await store.get(key)
   }
 
+  /// Visits every visible pair in `[start, end)` in key order without
+  /// materializing the range, for passes over databases whose values are
+  /// large (``Store/scanEach(from:to:_:)``).
+  public func scanEach(from start: [UInt8], to end: [UInt8], _ visit: sending (KeyValue) throws -> Void) async throws {
+    try await store.scanEach(from: start, to: end, visit)
+  }
+
   /// Scans the encoded-key range `[start, end)` in byte order.
   public func scanKeys(from start: [UInt8], to end: [UInt8]) async throws -> [KeyValue] {
     try await store.scan(from: start, to: end)
@@ -128,6 +135,12 @@ public actor Database: DatabaseSession {
 
   /// Reads all stored data once to check it (``Store/verify()``).
   public func verify() async throws { try await store.verify() }
+
+  /// Writes a consistent copy of the database's files into `destination`
+  /// (``Store/checkpoint(into:)``).
+  public func checkpoint(into destination: URL) async throws {
+    try await store.checkpoint(into: destination)
+  }
 }
 
 /// One half-open byte range observed during a recorded database run.
