@@ -135,6 +135,11 @@ func requiredDefinitions(_ ref: Reference, run: UUID) -> String {
       "coverage\t\(key)\ttarwin-memory-health\tv1\tmemory-behavior:completed-passed")
     lines.append(["memory-behavior", behavior, "required"].joined(separator: "\t"))
   }
+  for (key, behavior) in storageBehaviorNames.sorted(by: { $0.key < $1.key }) where required.contains(key) {
+    lines.append(
+      "coverage\t\(key)\ttarwin-storage-health\tv1\tstorage-behavior:completed-passed")
+    lines.append(["storage-behavior", behavior, "required"].joined(separator: "\t"))
+  }
   for (key, behavior) in loaderBehaviorNames.sorted(by: { $0.key < $1.key }) where required.contains(key) {
     lines.append(
       "coverage\t\(key)\ttarwin-loader-health\tv1\tloader-behavior:completed-passed")

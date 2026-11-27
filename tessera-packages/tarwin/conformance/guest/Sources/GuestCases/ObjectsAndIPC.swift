@@ -56,14 +56,18 @@ struct Observations {
   }
 }
 
-/// Runs a case body between two readings of the heap.
-func measured(_ context: inout CaseContext, _ body: (inout Observations) -> Void) {
+/// Runs a case body between two readings of the heap. The observations are
+/// returned for suites that also certify whether their finite sequence
+/// completed; reporting and the heap comparison stay in this one place.
+@discardableResult
+func measured(_ context: inout CaseContext, _ body: (inout Observations) -> Void) -> Observations {
   let heap = HeapMark()
   var checks = Observations()
   body(&checks)
   let restored = heap.restored
   checks.report(&context)
   context.expect(restored, "the heap returned to its starting state")
+  return checks
 }
 
 private func makeObject(_ ids: borrowing KoidSource, kind: UInt32, rights: UInt64)
