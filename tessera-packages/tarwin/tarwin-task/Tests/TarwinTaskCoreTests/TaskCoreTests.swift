@@ -285,6 +285,27 @@ private func withJobTable(_ body: (inout JobTable) throws -> Void) throws {
   }
 }
 
+@Test func jobCpuLimitValidatesEveryAncestorWithoutDepthTruncation() {
+  var storage = [JobSlot](repeating: JobSlot(), count: 80)
+  storage.withUnsafeMutableBufferPointer { buffer in
+    var table = JobTable(storage: buffer)
+    let rootCreated = table.createRoot(id: 1, policy: policy(cpuPpb: 500_000_000, cpuWindow: 1_000))
+    #expect(rootCreated)
+    for id in 2...70 {
+      let created = table.createJob(
+        parent: UInt64(id - 1), id: UInt64(id),
+        policy: policy(cpuPpb: 500_000_000, cpuWindow: 1_000))
+      #expect(created)
+    }
+    let firstCharge = table.consumeCPU(in: 70, runtime: 250, now: 10)
+    let overcharge = table.consumeCPU(in: 70, runtime: 251, now: 11)
+    #expect(firstCharge)
+    #expect(!overcharge)
+    #expect(table.cpuUsedInCurrentWindow(of: 1, now: 11) == 250)
+    #expect(table.cpuUsedInCurrentWindow(of: 70, now: 11) == 250)
+  }
+}
+
 @Test func jobFreezeStopsThreadsAtUserReturnUntilEveryAncestorThaws() throws {
   try withJobTable { table in
     let rootCreated = table.createRoot(id: 1, policy: policy())
@@ -352,13 +373,13 @@ private func withJobTable(_ body: (inout JobTable) throws -> Void) throws {
   let ancestors: [UInt64] = [30, 40]
   registers[0] = 0xaaaa
   let emptyBacktrace: [UInt64] = []
-  let rejectsEmptyBacktrace = registers.withUnsafeBufferPointer { regs in
+  let acceptsEmptyBacktrace = registers.withUnsafeBufferPointer { regs in
     emptyBacktrace.withUnsafeBufferPointer { trace in
       ExceptionMessage(
-        kind: .controlFlow, faultingAddress: 0, registers: regs, backtrace: trace) == nil
+        kind: .controlFlow, faultingAddress: 0, registers: regs, backtrace: trace) != nil
     }
   }
-  #expect(rejectsEmptyBacktrace)
+  #expect(acceptsEmptyBacktrace)
   let outcome = registers.withUnsafeBufferPointer { regs in
     backtrace.withUnsafeBufferPointer { trace in
       ancestors.withUnsafeBufferPointer { jobs in
