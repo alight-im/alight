@@ -27,6 +27,7 @@ let package = Package(
     .library(name: "PowerFuzz", targets: ["PowerFuzz"]),
     .library(name: "ObjectFuzz", targets: ["ObjectFuzz"]),
     .library(name: "IpcFuzz", targets: ["IpcFuzz"]),
+    .library(name: "SyncFuzz", targets: ["SyncFuzz"]),
     .library(name: "FuzzTargets", targets: ["FuzzTargets"]),
     .executable(name: "tarwin-fuzz", targets: ["tarwin-fuzz"]),
   ],
@@ -59,6 +60,7 @@ let package = Package(
     .package(path: "../../drivers/tvgpu"),
     .package(path: "../../tarwin-probe/compiler"),
     .package(path: "../../tarwin-power"),
+    .package(path: "../../tarwin-sync"),
   ],
   targets: [
     .target(name: "FuzzCore"),
@@ -150,9 +152,11 @@ let package = Package(
       dependencies: ["FuzzCore", .product(name: "TarwinIPC", package: "tarwin-ipc"),
         .product(name: "TarwinIPCChannels", package: "tarwin-ipc"),
         .product(name: "TarwinObject", package: "tarwin-object")]),
+    .target(name: "SyncFuzz",
+      dependencies: ["FuzzCore", .product(name: "TarwinSync", package: "tarwin-sync")]),
     .target(name: "FuzzTargets",
       dependencies: ["FuzzCore", "ImageFuzz", "SyscallEntryFuzz", "MemoryFuzz", "NetFuzz", "FileSystemFuzz",
-        "HypervisorFuzz", "RingPeerFuzz", "HardeningFuzz", "PanicFuzz", "ProbeFuzz", "BootFuzz", "UpdateFuzz", "FirmwareFuzz", "InputFuzz", "VirtioFuzz", "UsbFuzz", "NvmeFuzz", "TvmmFuzz", "GpuFuzz", "PowerFuzz", "ObjectFuzz", "IpcFuzz"]),
+        "HypervisorFuzz", "RingPeerFuzz", "HardeningFuzz", "PanicFuzz", "ProbeFuzz", "BootFuzz", "UpdateFuzz", "FirmwareFuzz", "InputFuzz", "VirtioFuzz", "UsbFuzz", "NvmeFuzz", "TvmmFuzz", "GpuFuzz", "PowerFuzz", "ObjectFuzz", "IpcFuzz", "SyncFuzz"]),
     .executableTarget(name: "tarwin-fuzz", dependencies: ["FuzzCore", "FuzzTargets"]),
     .testTarget(name: "FuzzCoreTests", dependencies: ["FuzzCore"], path: "tests/FuzzCoreTests"),
     .testTarget(
@@ -203,4 +207,6 @@ let package = Package(
       path: "tests/ObjectFuzzTests"),
     .testTarget(name: "IpcFuzzTests", dependencies: ["FuzzCore", "IpcFuzz"],
       path: "tests/IpcFuzzTests"),
+    .testTarget(name: "SyncFuzzTests", dependencies: ["FuzzCore", "SyncFuzz"],
+      path: "tests/SyncFuzzTests"),
   ])
