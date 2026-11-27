@@ -45,6 +45,14 @@ control methods (ACPI 6.4 section 9.18), which the driver's process gives it
 as a `ClockFirmware` through `ClockSlot.firmware` (`PlatformClocks` in
 `drivers/platform` implements it over the AML namespace). Decision PD-084.
 
+On the native kernel the same methods travel through
+`DeviceSlot.firmwareCall` as the device's fixed scalar service table
+(decision PD-132): one service per method, with the fixed sixteen-byte time
+buffer of `_GRT` and `_SRT` packed little-endian into two words. No memory
+reference crosses the driver boundary. `NativeClockSlot` implements that
+wire in `NativeClockFirmware`; x64 CMOS I/O ports still fail closed because
+the kernel slot contract grants no port block.
+
 - A device that reports no real time (`_GCP` bit 2) is refused: wake timers
   alone are not a clock.
 - Firmware keeps local time with a zone. It is read as UTC through the zone
