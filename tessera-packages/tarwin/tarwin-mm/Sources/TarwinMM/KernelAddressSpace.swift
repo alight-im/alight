@@ -33,11 +33,16 @@ public struct KernelAddressLayout: ~Copyable {
   }
 
   public borrowing func install(
-    kind: KernelRegionKind, base: UInt64, size: UInt64, randomSlide: UInt64
+    kind: KernelRegionKind, base: UInt64, size: UInt64, randomSlide: UInt64?
   ) -> Bool {
     guard size != 0, validExtent(base, length: size),
       let slot = regions.indices.first(where: { !regions[$0].active })
     else { return false }
+    for i in regions.indices where regions[i].active {
+      if base < regions[i].base + regions[i].size && regions[i].base < base + size {
+        return false
+      }
+    }
     var writable = true
     var executable = false
     switch kind {
@@ -45,7 +50,7 @@ public struct KernelAddressLayout: ~Copyable {
       writable = true
       executable = false
     case .kernelStack, .perCPU, .allocator:
-      guard randomSlide != 0 else { return false }
+      guard randomSlide != nil else { return false }
     case .code:
       writable = false
       executable = true
@@ -59,7 +64,7 @@ public struct KernelAddressLayout: ~Copyable {
     regions[slot].size = size
     regions[slot].writable = writable
     regions[slot].executable = executable
-    regions[slot].randomSlide = randomSlide
+    regions[slot].randomSlide = randomSlide ?? 0
     return true
   }
 

@@ -11,6 +11,11 @@ public struct HeapSlab {
   fileprivate var live: UInt64 = 0
   fileprivate var pending: UInt64 = 0
   fileprivate var draining: UInt64 = 0
+  fileprivate var tagged: UInt64 = 0
+  fileprivate var tags0: UInt64 = 0
+  fileprivate var tags1: UInt64 = 0
+  fileprivate var tags2: UInt64 = 0
+  fileprivate var tags3: UInt64 = 0
   public init() {}
 }
 
@@ -34,6 +39,8 @@ public struct HeapArena: ~Copyable {
   private var used = 0
   private var epoch: UInt64 = 0
   private var inFlight = false
+  private let policy: HeapTagPolicy
+  private let randomTag: (() -> UInt8)?
 
   /// Both mappings are exclusively owned for the arena lifetime, never shared
   /// with users or other arenas. Storage stays bound to this allocator and its
@@ -42,11 +49,13 @@ public struct HeapArena: ~Copyable {
   /// Select policy from admitted CPU features; never substitute quarantine on MTE.
   @unsafe public init?(
     storage: UnsafeMutableRawBufferPointer,
-    metadata: UnsafeMutableBufferPointer<HeapSlab>, policy: HeapTagPolicy
+    metadata: UnsafeMutableBufferPointer<HeapSlab>, policy: HeapTagPolicy,
+    randomTag: (() -> UInt8)? = nil
   ) {
-    guard case .noHardwareTags = policy, let base = storage.baseAddress,
+    guard let base = storage.baseAddress,
       let m = metadata.baseAddress, metadata.count > 0, metadata.count <= 4096, storage.count >= 16
     else { return nil }
+    if policy == .synchronousMTE && randomTag == nil { return nil }
     let p = UInt(bitPattern: base)
     let q = UInt(bitPattern: m)
     let n = UInt(storage.count)
@@ -55,6 +64,8 @@ public struct HeapArena: ~Copyable {
     bytes = storage
     slabs = metadata
     tail = p
+    self.policy = policy
+    self.randomTag = randomTag
   }
 
   /// The complete TIR typeid is the bucket key: no two distinct keys share a
@@ -80,6 +91,33 @@ public struct HeapArena: ~Copyable {
     return true
   }
 
+  private func tagWord(_ slot: Int) -> Int { slot / 16 }
+  private func tagShift(_ slot: Int) -> Int { (slot % 16) * 4 }
+
+  private func readTag(_ slab: Int, slot: Int) -> UInt8 {
+    let shift = tagShift(slot)
+    let word: UInt64
+    switch tagWord(slot) {
+    case 0: word = slabs[slab].tags0
+    case 1: word = slabs[slab].tags1
+    case 2: word = slabs[slab].tags2
+    default: word = slabs[slab].tags3
+    }
+    return UInt8((word >> shift) & 15)
+  }
+
+  private func writeTag(_ slab: Int, slot: Int, tag: UInt8) {
+    let shift = tagShift(slot)
+    let mask = UInt64(15) << shift
+    let value = UInt64(tag & 15) << shift
+    switch tagWord(slot) {
+    case 0: slabs[slab].tags0 = (slabs[slab].tags0 & ~mask) | value
+    case 1: slabs[slab].tags1 = (slabs[slab].tags1 & ~mask) | value
+    case 2: slabs[slab].tags2 = (slabs[slab].tags2 & ~mask) | value
+    default: slabs[slab].tags3 = (slabs[slab].tags3 & ~mask) | value
+    }
+  }
+
   /// AnyContext fast path for the boot CPU or an exclusively locked arena.
   /// Never wait or provision on the allocation path. The caller performs job
   /// charging and must not publish the object until initialization completes.
@@ -95,11 +133,23 @@ public struct HeapArena: ~Copyable {
     where slabs[i].sizeClass == stride && slabs[i].typeID == typeID && slabs[i].ready != 0 {
       let slot = slabs[i].ready.trailingZeroBitCount
       let bit: UInt64 = 1 << slot
-      let ptr = UnsafeMutableRawPointer(bitPattern: slabs[i].start + UInt(slot) * stride)!
+      let untagged = UnsafeMutableRawPointer(bitPattern: slabs[i].start + UInt(slot) * stride)!
       slabs[i].ready &= ~bit
       slabs[i].live |= bit
-      clear(ptr, count: Int(stride))
-      return ptr
+      clear(untagged, count: Int(stride))
+      if policy == .synchronousMTE {
+        guard let randomTag else { return nil }
+        if slabs[i].tagged & bit == 0 {
+          let drawn = randomTag() & 15
+          writeTag(i, slot: slot, tag: drawn)
+          slabs[i].tagged |= bit
+        }
+        let taggedValue = HeapTags.tag(
+          UInt(bitPattern: untagged), tag: readTag(i, slot: slot), mode: .synchronousMTE)
+        guard let tagged = UnsafeMutableRawPointer(bitPattern: taggedValue) else { return nil }
+        return tagged
+      }
+      return untagged
     }
     return nil
   }
@@ -107,16 +157,29 @@ public struct HeapArena: ~Copyable {
   /// Only a live, exact slot start can be returned. The client has already
   /// destroyed/deinitialized the object and excluded all further accesses.
   @unsafe public mutating func free(_ ptr: UnsafeMutableRawPointer) -> Bool {
-    let p = UInt(bitPattern: ptr)
+    let presented = UInt(bitPattern: ptr)
+    let p = policy == .synchronousMTE ? HeapTags.untag(presented) : presented
     for i in 0..<used where p >= slabs[i].start {
       let stride = slabs[i].sizeClass
       let offset = p - slabs[i].start
       if offset >= UInt(slabs[i].slots) * stride { continue }
       guard offset & (stride - 1) == 0 else { return false }
-      let bit = UInt64(1) << (offset / stride)
+      let slot = Int(offset / stride)
+      let bit = UInt64(1) << slot
       guard slabs[i].live & bit != 0 else { return false }
+      guard let untagged = UnsafeMutableRawPointer(bitPattern: p) else { return false }
+      if policy == .synchronousMTE {
+        guard let randomTag,
+          HeapTags.check(presented, expected: readTag(i, slot: slot), mode: .synchronousMTE)
+        else { return false }
+        slabs[i].live &= ~bit
+        clear(untagged, count: Int(stride))
+        writeTag(i, slot: slot, tag: HeapTags.retagged(readTag(i, slot: slot), random: randomTag()))
+        slabs[i].ready |= bit
+        return true
+      }
       slabs[i].live &= ~bit
-      clear(ptr, count: Int(stride))
+      clear(untagged, count: Int(stride))
       slabs[i].pending |= bit
       return true
     }

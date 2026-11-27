@@ -59,3 +59,41 @@ public struct RelativeCursor {
     self.imageSize = imageSize
   }
 }
+
+/// Apply a validated relative table to the exclusive, private memory image
+/// starting at its load bias. `section` must be the same immutable TLD1 bytes
+/// that produced `directory`. The first pass checks every slot, original word
+/// and addition before any write; on false the caller must discard the image.
+public func applyRelativeRelocations(
+  _ directory: LoaderDirectory, section: UnsafeRawBufferPointer,
+  memory: UnsafeMutableRawBufferPointer, imageBase: UInt64
+) -> Bool {
+  let table = directory[.relative]
+  guard table.bytes.lowerBound >= 0, table.bytes.upperBound <= section.count,
+    table.bytes.count == Int(table.count) * 8
+  else { return false }
+  let reader = ELFReader(bytes: section)
+  func pass(_ write: Bool) -> Bool {
+    var cursor = WireCursor(reader: reader, pos: table.bytes.lowerBound, end: table.bytes.upperBound)
+    var relr = RelativeCursor(
+      anchorSeen: false, nextBase: 0, bits: 0, at: 0, imageSize: UInt64(memory.count))
+    while let h = cursor.take(8) {
+      guard relr.accept(reader.u64(h)) else { return false }
+      while relr.bits != 0 {
+        let slot = relr.take()
+        guard imageContains(UInt64(memory.count), slot, 8) else { return false }
+        let at = Int(slot)
+        let current = UInt64(littleEndian: memory.loadUnaligned(fromByteOffset: at, as: UInt64.self))
+        guard current <= UInt64.max - imageBase else { return false }
+        if write {
+          let relocated = current + imageBase
+          for byte in 0..<8 {
+            memory[at + byte] = UInt8(truncatingIfNeeded: relocated >> UInt64(byte * 8))
+          }
+        }
+      }
+    }
+    return cursor.pos == cursor.end
+  }
+  return pass(false) && pass(true)
+}

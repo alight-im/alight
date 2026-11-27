@@ -87,6 +87,10 @@ public struct LargeAllocationSlot {
   fileprivate var totalBytes = 0
   fileprivate var payloadBytes = 0
   fileprivate var generation: UInt64 = 0
+  fileprivate var pending = false
+  fileprivate var draining = false
+  fileprivate var tagged = false
+  fileprivate var tag: UInt8 = 0
   public init() {}
 }
 
@@ -94,22 +98,35 @@ public struct LargeAllocationSlot {
 /// A retired range is reusable only for the same complete typeid, preserving
 /// type isolation even after every page is freed. Guard bytes are never part
 /// of the returned payload extent.
+public struct LargeQuarantineBatch {
+  fileprivate let owner: UInt
+  fileprivate let serial: UInt64
+}
+
 public struct LargeObjectAllocator: ~Copyable {
   private let memory: UnsafeMutableRawBufferPointer
   private let slots: UnsafeMutableBufferPointer<LargeAllocationSlot>
   private var tail = 0
   private let pageSize: Int
+  private let policy: HeapTagPolicy
+  private let randomTag: (() -> UInt8)?
+  private var epoch: UInt64 = 0
+  private var inFlight = false
 
   public init?(memory: UnsafeMutableRawBufferPointer,
-    slots: UnsafeMutableBufferPointer<LargeAllocationSlot>, pageSize: Int)
+    slots: UnsafeMutableBufferPointer<LargeAllocationSlot>, pageSize: Int,
+    policy: HeapTagPolicy = .noHardwareTags, randomTag: (() -> UInt8)? = nil)
   {
     guard !slots.isEmpty, pageSize == 4096 || pageSize == 16384,
       let base = memory.baseAddress, UInt(bitPattern: base) % UInt(pageSize) == 0
     else { return nil }
+    if policy == .synchronousMTE && randomTag == nil { return nil }
     for i in slots.indices { slots[i] = LargeAllocationSlot() }
     self.memory = memory
     self.slots = slots
     self.pageSize = pageSize
+    self.policy = policy
+    self.randomTag = randomTag
   }
 
   public mutating func allocate(size: Int, alignment: Int, typeID: UInt64) -> UnsafeMutableRawPointer? {
@@ -119,8 +136,8 @@ public struct LargeObjectAllocator: ~Copyable {
     let needed = Int(layout.totalBytes)
     var selected = -1
     for i in slots.indices {
-      if slots[i].everUsed && !slots[i].active && slots[i].typeID == typeID
-        && slots[i].totalBytes == needed
+      if slots[i].everUsed && !slots[i].active && !slots[i].pending && !slots[i].draining
+        && slots[i].typeID == typeID && slots[i].totalBytes == needed
       {
         selected = i
         break
@@ -143,27 +160,75 @@ public struct LargeObjectAllocator: ~Copyable {
     slots[selected].generation += 1
     let payload = memory.baseAddress! + slots[selected].offset + pageSize
     payload.initializeMemory(as: UInt8.self, repeating: 0, count: Int(layout.alignedBytes))
+    if policy == .synchronousMTE {
+      guard let randomTag else { return nil }
+      if !slots[selected].tagged {
+        slots[selected].tag = randomTag() & 15
+        slots[selected].tagged = true
+      }
+      let taggedValue = HeapTags.tag(
+        UInt(bitPattern: payload), tag: slots[selected].tag, mode: .synchronousMTE)
+      guard let tagged = UnsafeMutableRawPointer(bitPattern: taggedValue) else { return nil }
+      return tagged
+    }
     return payload
   }
 
   public borrowing func free(_ ptr: UnsafeMutableRawPointer) -> Bool {
     let base = UInt(bitPattern: memory.baseAddress!)
-    let value = UInt(bitPattern: ptr)
+    let presented = UInt(bitPattern: ptr)
+    let value = policy == .synchronousMTE ? HeapTags.untag(presented) : presented
     guard value >= base else { return false }
     let displacement = Int(value - base)
     for i in slots.indices where slots[i].active {
       if displacement == slots[i].offset + pageSize {
+        guard let payload = UnsafeMutableRawPointer(bitPattern: value) else { return false }
+        if policy == .synchronousMTE {
+          guard let randomTag,
+            HeapTags.check(presented, expected: slots[i].tag, mode: .synchronousMTE)
+          else { return false }
+          slots[i].tag = HeapTags.retagged(slots[i].tag, random: randomTag())
+        } else {
+          slots[i].pending = true
+        }
         slots[i].active = false
-        ptr.initializeMemory(as: UInt8.self, repeating: 0, count: slots[i].totalBytes - 2 * pageSize)
+        payload.initializeMemory(as: UInt8.self, repeating: 0, count: slots[i].totalBytes - 2 * pageSize)
         return true
       }
     }
     return false
   }
 
+  /// Freeze the current non-MTE large-free batch. Later frees join the next
+  /// batch and can never be released early by this ticket.
+  public mutating func beginQuarantine() -> LargeQuarantineBatch? {
+    guard policy == .noHardwareTags, !inFlight, epoch < .max else { return nil }
+    var any = false
+    for i in slots.indices where slots[i].pending {
+      slots[i].pending = false
+      slots[i].draining = true
+      any = true
+    }
+    guard any else { return nil }
+    inFlight = true
+    epoch += 1
+    return LargeQuarantineBatch(owner: UInt(bitPattern: slots.baseAddress!), serial: epoch)
+  }
+
+  public mutating func completeQuarantine(_ ticket: LargeQuarantineBatch) -> Bool {
+    guard inFlight, epoch == ticket.serial, ticket.owner == UInt(bitPattern: slots.baseAddress!)
+    else { return false }
+    for i in slots.indices where slots[i].draining {
+      slots[i].draining = false
+    }
+    inFlight = false
+    return true
+  }
+
   public borrowing func guardsValidate(_ ptr: UnsafeMutableRawPointer) -> Bool {
     let base = UInt(bitPattern: memory.baseAddress!)
-    let value = UInt(bitPattern: ptr)
+    let presented = UInt(bitPattern: ptr)
+    let value = policy == .synchronousMTE ? HeapTags.untag(presented) : presented
     guard value >= base else { return false }
     let displacement = Int(value - base)
     for i in slots.indices where slots[i].active {

@@ -335,21 +335,15 @@ public struct MemoryObjectSpace: ~Copyable {
     guard let object = objectIndex(handle), pageRange.lowerBound >= 0,
       pageRange.upperBound <= objects[object].pages, pageRange.lowerBound < pageRange.upperBound
     else { return false }
-    var prepared: [Int] = []
-    for page in pageRange {
-      if entries[entryIndex(object, page: page)].page < 0 {
-        guard let allocated = allocatePage() else {
-          for earlier in prepared.reversed() {
-            let entry = entryIndex(object, page: earlier)
-            let allocatedEarlier = entries[entry].page
-            entries[entry] = MemoryObjectPage()
-            if allocatedEarlier >= 0 { releasePage(allocatedEarlier) }
-          }
-          return false
-        }
-        entries[entryIndex(object, page: page)].page = allocated
-        prepared.append(page)
-      }
+    var needed = 0
+    for page in pageRange where entries[entryIndex(object, page: page)].page < 0 {
+      needed += 1
+    }
+    let free = pages.indices.reduce(0) { $0 + (pages[$1].references == 0 ? 1 : 0) }
+    guard free >= needed else { return false }
+    for page in pageRange where entries[entryIndex(object, page: page)].page < 0 {
+      guard let allocated = allocatePage() else { return false }
+      entries[entryIndex(object, page: page)].page = allocated
     }
     return true
   }
@@ -376,14 +370,23 @@ public struct MemoryObjectSpace: ~Copyable {
     guard let object = objectIndex(handle), pageRange.lowerBound >= 0,
       pageRange.upperBound <= objects[object].pages, pageRange.lowerBound < pageRange.upperBound
     else { return false }
-    var pinned: [Int] = []
+    var needed = 0
+    for page in pageRange {
+      let entry = entries[entryIndex(object, page: page)].page
+      if entry >= 0 {
+        if pages[entry].references == 1 && pages[entry].pins == .max { return false }
+        if pages[entry].references > 1 { needed += 1 }
+      } else {
+        needed += 1
+      }
+    }
+    let free = pages.indices.reduce(0) { $0 + (pages[$1].references == 0 ? 1 : 0) }
+    guard free >= needed else { return false }
     for page in pageRange {
       guard let slot = materialize(object, page: page), pages[slot].pins != .max else {
-        for slot in pinned.reversed() { pages[slot].pins -= 1 }
         return false
       }
       pages[slot].pins += 1
-      pinned.append(slot)
     }
     return true
   }
