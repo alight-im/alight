@@ -6,8 +6,13 @@ public API.
 
 - `TRFSHosted`: `HostedTrfsDisk.openData` mounts the data volume from
   `<Disks>/<name>.trfs`. A missing image is created sparse and formatted
-  with `formatBlank()`; an existing image is only mounted and never
-  reformatted, so a damaged disk fails instead of losing data.
+  with `formatBlank()` at a private staging name in the same directory,
+  then published with an atomic no-replace rename and a directory sync;
+  a loser of a first-start race joins the winner's volume, and a stale
+  staging image is reclaimed only while its creator's lock is provably
+  gone, so an interrupted creation never leaves a partial final image.
+  An existing image is only mounted and never reformatted, so a damaged
+  disk fails instead of losing data.
   `openSystem` mounts the signed system volume read-only through
   `mountSystem(bootSetRoot:measure:)` and fails closed. Each live volume
   has its own 4096-byte scratch page, and `withVolume` serializes access.
