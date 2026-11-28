@@ -187,3 +187,76 @@ private func sequenceOf(_ message: [UInt8]) -> UInt64 {
   #expect(fixture.queueCount == 0)
   fixture.teardown()
 }
+
+@Test func maximumSizeChannelMessagesFillThePayloadBudgetExactly() {
+  // §32's 65,536-byte message maximum is transport behavior, not only an
+  // admission predicate: 64 such messages exactly consume the 4 MiB queue
+  // payload budget, every byte framed and returned as its own message.
+  let messageSize = 65_536
+  let messageCount = 64
+  let fixture = QueueFixture(lengthsCount: messageCount, byteCount: 4 * 1024 * 1024)
+  var written = 0
+  while written < messageCount {
+    let status = fixture.write(sequencedMessage(UInt64(written), size: messageSize))
+    guard status == .ok else { break }
+    written += 1
+  }
+  #expect(written == messageCount)
+  #expect(fixture.queueCount == messageCount)
+  #expect(!fixture.queueWritable)
+
+  // One byte beyond the message maximum is out of range and moves nothing,
+  // even when the queue is also full.
+  let countBeforeRefusal = fixture.queueCount
+  #expect(fixture.write(sequencedMessage(999, size: messageSize + 1)) == .outOfRange)
+  #expect(fixture.queueCount == countBeforeRefusal)
+
+  var readBack = 0
+  var payloadFailures = 0
+  while readBack < messageCount {
+    let (status, data, byteCount) = fixture.read(messageSize)
+    if status != .ok || byteCount != messageSize { payloadFailures += 1 }
+    if data.count == messageSize {
+      if sequenceOf(data) != UInt64(readBack) { payloadFailures += 1 }
+      if data[8] != UInt8(truncatingIfNeeded: UInt64(readBack) &+ 8) { payloadFailures += 1 }
+      if data[messageSize / 2] != UInt8(truncatingIfNeeded: UInt64(readBack) &+ UInt64(messageSize / 2)) {
+        payloadFailures += 1
+      }
+      if data[messageSize - 1] != UInt8(truncatingIfNeeded: UInt64(readBack) &+ UInt64(messageSize - 1)) {
+        payloadFailures += 1
+      }
+    }
+    readBack += 1
+  }
+  #expect(payloadFailures == 0)
+  #expect(fixture.queueCount == 0)
+  fixture.teardown()
+}
+
+@Test func defaultChannelQueueSustainsItsConfiguredPopulation() {
+  // The composition's default 1,024-message queue is a real population of
+  // the same fixed-capacity transport: fill it exactly, probe the refusal,
+  // and drain it in order.
+  let messageCount = ChannelQueue.defaultMessages
+  let fixture = QueueFixture(lengthsCount: messageCount, byteCount: messageCount * 32)
+  var written = 0
+  while written < messageCount {
+    guard fixture.write(sequencedMessage(UInt64(written), size: 32)) == .ok else { break }
+    written += 1
+  }
+  #expect(written == messageCount)
+  #expect(fixture.queueCount == messageCount)
+  #expect(fixture.write(sequencedMessage(UInt64(messageCount), size: 32)) == .shouldWait)
+  var readBack = 0
+  var orderFailures = 0
+  while fixture.queueReadable {
+    let (status, data, byteCount) = fixture.read(32)
+    if status != .ok || byteCount != 32 || sequenceOf(data) != UInt64(readBack) {
+      orderFailures += 1
+    }
+    readBack += 1
+  }
+  #expect(orderFailures == 0)
+  #expect(readBack == messageCount)
+  fixture.teardown()
+}
