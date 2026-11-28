@@ -148,3 +148,128 @@ import Testing
   base.deinitialize(count: count)
   base.deallocate()
 }
+
+private enum KindPinOutcome: Equatable {
+  case found, wrongType, accessDenied, invalidHandle
+}
+
+private func kindPinOutcome(
+  _ reader: HandleReadView, _ name: UInt64, kind: UInt32, need: UInt64
+) -> KindPinOutcome {
+  switch reader.pinWithinEpoch(name, kind: kind, need: need) {
+  case .found(let grant):
+    _ = grant.drop { _ in }
+    return .found
+  case .wrongType: return .wrongType
+  case .accessDenied: return .accessDenied
+  case .invalidHandle: return .invalidHandle
+  }
+}
+
+@Test func everyObjectKindAtScaleKeepsHandleKindAndRightsExact() {
+  // Every allocated object kind of §9, thousands of instances of each, live
+  // behind handles in one table at once. Lookup must apply the object's own
+  // kind and the handle's narrowed rights to every member of the population.
+  let kinds: [UInt32] = Array(1...16) + Array(19...32)
+  let perKind = 2_048
+  let count = kinds.count * perKind
+  let slots = Int(HandleLayout.defaultSlots)
+  #expect(count < slots)
+
+  let koids = KoidSource()
+  let base = UnsafeMutablePointer<ObjectHeader>.allocate(capacity: count)
+  var constructed = 0
+  defer {
+    base.deinitialize(count: constructed)
+    base.deallocate()
+  }
+  var maximumRights = [UInt64](repeating: 0, count: count)
+  var constructionFailures = 0
+  for (kindIndex, kind) in kinds.enumerated() {
+    for member in 0..<perKind {
+      let index = kindIndex * perKind + member
+      var maximum = TarwinRights.genericMask
+      if kind == TarwinKind.presence {
+        maximum &= ~(TarwinRights.duplicate | TarwinRights.transfer)
+      }
+      guard
+        let header = ObjectHeader(
+          source: koids, ownerJob: UInt64(1 + kindIndex), kind: kind,
+          maximumRights: maximum)
+      else {
+        constructionFailures += 1
+        continue
+      }
+      base.advanced(by: index).initialize(to: header)
+      maximumRights[index] = maximum
+      constructed += 1
+    }
+  }
+  #expect(constructionFailures == 0)
+  #expect(constructed == count)
+
+  let cells = UnsafeMutableBufferPointer<HandleCell>.allocate(capacity: slots)
+  var table = HandleTable(storage: cells, salt: 24)!
+  var names = [UInt64](repeating: 0, count: count)
+  var installFailures = 0
+  for index in 0..<count {
+    let rights = maximumRights[index] & ~TarwinRights.grant
+    guard
+      case .installed(let name) = table.install(
+        UnsafePointer(base.advanced(by: index)), rights: rights)
+    else {
+      installFailures += 1
+      continue
+    }
+    names[index] = name
+  }
+  #expect(installFailures == 0)
+  #expect(table.count == count)
+
+  // The exact-kind lookup of every live handle succeeds with rights the
+  // handle carries. The wrong-kind and missing-right views are checked over
+  // a dense stride of the same population.
+  let reader = table.reader
+  var exactFailures = 0
+  for index in 0..<count {
+    let kind = kinds[index / perKind]
+    if kindPinOutcome(reader, names[index], kind: kind, need: TarwinRights.read | TarwinRights.write)
+      != .found
+    {
+      exactFailures += 1
+    }
+  }
+  #expect(exactFailures == 0)
+
+  var negativeFailures = 0
+  for index in stride(from: 0, to: count, by: 97) {
+    let kind = kinds[index / perKind]
+    let wrongKind = kind == TarwinKind.port ? TarwinKind.event : TarwinKind.port
+    if kindPinOutcome(reader, names[index], kind: wrongKind, need: 0) != .wrongType {
+      negativeFailures += 1
+    }
+    if kindPinOutcome(reader, names[index], kind: kind, need: TarwinRights.grant)
+      != .accessDenied
+    {
+      negativeFailures += 1
+    }
+  }
+  #expect(negativeFailures == 0)
+
+  // Drain removes the whole mixed-kind population exactly once. Constructor
+  // references then destroy every object exactly once; no kind's ownership
+  // path leaks or double-drops its reference.
+  table.drain { _ in Issue.record("retired beneath a live constructor reference") }
+  #expect(table.count == 0)
+  #expect(table.freeCount == slots)
+  for index in stride(from: 0, to: count, by: 997) {
+    #expect(kindPinOutcome(reader, names[index], kind: 0, need: 0) == .invalidHandle)
+  }
+  var destroyed = 0
+  for index in 0..<count where base.advanced(by: index).pointee.release() == .destroy {
+    destroyed += 1
+  }
+  #expect(destroyed == count)
+  cells.deinitialize()
+  cells.deallocate()
+}
