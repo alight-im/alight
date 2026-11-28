@@ -1,0 +1,147 @@
+/// MPTCP session composition (RFC 8684): the object above the subflows
+/// that owns the session's keys, tokens and data planes. One session is
+/// born when a connection negotiates MP_CAPABLE; it correlates every later
+/// MP_JOIN — passive through the token lookup it hands to listeners,
+/// active through the join handshakes it mints — and tracks the subflow
+/// set by wire tuple and address identifier.
+///
+/// Data-plane scheduling across subflows is deliberately NOT here yet:
+/// the first subflow runs the linear plane inside TcpConnection, and the
+/// session takes over mapping arithmetic when the scheduler integration
+/// lands. This type is the registry and cryptographic correlation root
+/// that integration builds on.
+public struct MpSession {
+  /// One subflow's identity within the session.
+  public struct Subflow: Equatable {
+    /// Wire tuple identity: interface epoch-qualified 5-tuple hash is the
+    /// composition's business — here the tuple itself, exactly as the
+    /// listener/connector produced it.
+    public let local: [UInt8], remote: [UInt8]
+    public let localPort: UInt16, remotePort: UInt16
+    /// Address identifiers from the join exchange, nil on the first
+    /// subflow (which has none — RFC 8684 §3.4.1 implicit addressing).
+    public let localAddressId: UInt8?, remoteAddressId: UInt8?
+    /// True when this host initiated the join.
+    public let active: Bool
+  }
+
+  public enum Role { case initiator, responder }
+
+  public let role: Role
+  public let localKey: UInt64, peerKey: UInt64
+  private var nonceCounter: UInt64
+  private var nextAddressId: UInt8 = 1
+  private(set) var subflows: [Subflow] = []
+
+  public init(role: Role, localKey: UInt64, peerKey: UInt64, entropy: UInt64) {
+    self.role = role
+    self.localKey = localKey
+    self.peerKey = peerKey
+    nonceCounter = entropy
+  }
+
+  /// The token remote peers use to join this session, per RFC 8684 §3.1:
+  /// the most significant 32 bits of the SHA-256 of this host's key.
+  public var receiverToken: UInt32 {
+    TarwinNet.mptcpToken(localKey, sha256: TarwinNet.sha256)
+  }
+  public var localIdsn: UInt64 {
+    TarwinNet.mptcpIdsn(localKey, sha256: TarwinNet.sha256)
+  }
+  public var peerIdsn: UInt64 {
+    TarwinNet.mptcpIdsn(peerKey, sha256: TarwinNet.sha256)
+  }
+
+  /// Token lookup closure in the exact shape TcpListener's multipathJoin
+  /// parameter consumes. Composition binds one listener per accepting
+  /// address; all of them may share the session registry this closure
+  /// exposes. Validates token/key consistency by construction — the token
+  /// is derived from the key, never stored independently.
+  public func joinLookup() -> (UInt32) -> (localKey: UInt64, peerKey: UInt64)? {
+    let token = receiverToken, localKey = self.localKey, peerKey = self.peerKey
+    return { candidate in
+      candidate == token ? (localKey: localKey, peerKey: peerKey) : nil
+    }
+  }
+
+  /// Draw fresh nonce material for one join attempt. Monotonic mixing of
+  /// the injected entropy keeps nonces unpredictable across the session
+  /// without composition needing a random source per call — the entropy
+  /// seed must itself be cryptographic quality.
+  public mutating func drawNonce() -> UInt32 {
+    nonceCounter = nonceCounter &+ 0x9e37_79b9_7f4a_7c15
+    var z = nonceCounter
+    z = (z ^ (z >> 30)) &* 0xbf58_476d_1ce4_e5b9
+    z = (z ^ (z >> 27)) &* 0x94d0_49bb_1331_11eb
+    z = z ^ (z >> 31)
+    return UInt32(truncatingIfNeeded: z ^ (z >> 32))
+  }
+
+  /// Mint the active half of a join onto a new path. The address id is
+  /// session-scoped and unique per local address the host advertises.
+  public mutating func joinInitiator(backup: Bool = false) -> (handshake: MpJoinHandshake, addressId: UInt8) {
+    let id = nextAddressId
+    nextAddressId = nextAddressId &+ 1
+    return (
+      MpJoinHandshake(
+        localKey: localKey, peerKey: peerKey, peerToken: peerToken, nonce: drawNonce(),
+        addressId: id, backup: backup),
+      id
+    )
+  }
+  /// The token the peer joins against — derived from its key.
+  public var peerToken: UInt32 {
+    TarwinNet.mptcpToken(peerKey, sha256: TarwinNet.sha256)
+  }
+
+  /// Register one established subflow. Duplicates by exact tuple are
+  /// idempotent — retransmitted handshakes and listener re-admission must
+  /// not multiply identity.
+  @discardableResult
+  public mutating func attach(_ subflow: Subflow) -> Bool {
+    guard !subflows.contains(where: {
+      $0.local == subflow.local && $0.remote == subflow.remote
+        && $0.localPort == subflow.localPort && $0.remotePort == subflow.remotePort
+    }) else { return false }
+    subflows.append(subflow)
+    return true
+  }
+  /// Detach by exact tuple — subflow failure, MP_RST, or close.
+  @discardableResult
+  public mutating func detach(local: [UInt8], remote: [UInt8], localPort: UInt16, remotePort: UInt16) -> Bool {
+    let before = subflows.count
+    subflows.removeAll {
+      $0.local == local && $0.remote == remote && $0.localPort == localPort
+        && $0.remotePort == remotePort
+    }
+    return subflows.count != before
+  }
+  public var subflowCount: Int { subflows.count }
+}
+
+/// Registry for hosts holding multiple sessions: the token-indexed lookup
+/// listeners actually consume. One host may serve many multipath sessions
+/// on the same port; the registry fans the token out to the right one.
+public struct MpSessionRegistry {
+  private var entries: [UInt32: (localKey: UInt64, peerKey: UInt64)] = [:]
+  public init() {}
+  /// Register a session's token binding. False when the token collides —
+  /// the session cannot be joined on this host until the collision
+  /// resolves (RFC 8684 §3.2 leaves the host free to refuse).
+  @discardableResult
+  public mutating func register(_ session: MpSession) -> Bool {
+    let token = session.receiverToken
+    guard entries[token] == nil else { return false }
+    entries[token] = (localKey: session.localKey, peerKey: session.peerKey)
+    return true
+  }
+  public mutating func unregister(_ session: MpSession) {
+    entries.removeValue(forKey: session.receiverToken)
+  }
+  /// The lookup closure in listener shape.
+  public func lookup() -> (UInt32) -> (localKey: UInt64, peerKey: UInt64)? {
+    let table = entries
+    return { token in table[token] }
+  }
+  public var count: Int { entries.count }
+}
