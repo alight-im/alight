@@ -184,6 +184,15 @@ public struct TcpConnection: ~Copyable {
   /// quiet time before the first probe, `interval` the spacing of later
   /// probes, `count` the unanswered probes before the connection dies.
   public var keepalive: (idle: UInt64, interval: UInt64, count: Int)?
+  /// The §15.2 NoDelay knob at mechanism level: when false, the 200 ms
+  /// small-write cork never arms and every committed write is pump-eligible
+  /// immediately. Default true — corking is the spec'd behavior.
+  public var corkSmallWrites = true
+  /// RFC 5482 TCP_USER_TIMEOUT at mechanism level (§15.2 TcpUserTimeout):
+  /// the ceiling in nanoseconds on anything — data, SYN, FIN — remaining
+  /// unacknowledged. Nil (the default) means no ceiling: the retry budget
+  /// alone bounds the connection, as before.
+  public var userTimeout: UInt64?
   /// Time of the last admitted input segment; probes measure idleness from
   /// any sign of peer life, never from our own output.
   private var lastInput: UInt64 = 0
@@ -903,7 +912,7 @@ public struct TcpConnection: ~Copyable {
     output.append(contentsOf: bytes)
     if flags & 2 == 0 || flags & 1 != 0 || output.count == outputLimit {
       corkUntil = nil
-    } else if fresh {
+    } else if fresh, corkSmallWrites {
       corkUntil = tcpLater(now, 200_000_000)
     }
   }
@@ -916,6 +925,17 @@ public struct TcpConnection: ~Copyable {
   /// Egress policy, pacing and challenge-ACK rate limiting precede publication.
   @discardableResult public mutating func pump(at now: UInt64, emit: ([UInt8]) -> Bool) -> Bool {
     guard stamp(now) else { return false }
+    // RFC 5482: unacknowledged output outlived the user timeout. Checked
+    // before any retransmission — death is death, and the retry budget does
+    // not extend a ceiling the application set.
+    if let timeout = userTimeout, let first = flights.first,
+      now >= tcpLater(first.first, timeout), state != .closed, state != .reset,
+      state != .timedOut
+    {
+      abort()
+      state = .timedOut
+      return false
+    }
     if state == .timeWait, now >= expires {
       state = .closed
       ackPending = false

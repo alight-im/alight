@@ -37,9 +37,11 @@ Composition wiring over existing mechanism:
 - datagram: `DatagramSend`/`DatagramReceive`/batch (exists)
 - connect: `TcpConnection` active open + UDP default-peer binding
   (mechanism exists; connect completion plumbing is new)
-- options → mechanism map (AUDIT.md finding 13): NoDelay controls cork,
-  KeepAlive×4 → `TcpConnection.keepalive` (landed), Ttl/HopLimit → egress,
-  Multicast* exist, ReceiveTimestamps exist, TcpUserTimeout → retry budget,
+- options → mechanism map (AUDIT.md finding 13): NoDelay →
+  `TcpConnection.corkSmallWrites` (landed), KeepAlive×4 →
+  `TcpConnection.keepalive` (landed), TcpUserTimeout →
+  `TcpConnection.userTimeout` (landed, RFC 5482 ceiling), Ttl/HopLimit →
+  egress, Multicast* exist, ReceiveTimestamps exist,
   BindToInterface → route constraint, Broadcast → UDP flag + route check,
   DualStack/IpV6Only/ReuseAddress → binding table policy
 - entitlement checks at create/bind/listen per §21.3
