@@ -432,12 +432,30 @@ public func linkKernelImage(
     throw .layout("no room for the program headers below the code")
   }
 
+  // Note 4 is admission metadata, not three uninterpreted bytes: the
+  // producer applies the same train rule the loader will apply when the
+  // build train is the device train. An impossible calendar version, an
+  // already expired image, a kernel whose TIR version is not its train, or
+  // an expiry beyond the role's TIR window never leaves the linker.
+  let trainDescriptor = metadata.trainDescriptor()
+  guard
+    let buildTrain = LoaderTrainVersion(
+      year: metadata.buildTrain.year, month: metadata.buildTrain.month,
+      week: metadata.buildTrain.week)
+  else { throw .metadata("build train is not a valid train calendar version") }
+  let trainAdmission = trainDescriptor.withUnsafeBytes { note in
+    trainNoteAdmission(note, profile: metadata.role.profileDescriptor[0], current: buildTrain)
+  }
+  guard trainAdmission == .admitted else {
+    throw .metadata("train, TIR version and expiry are not admissible for the image role")
+  }
+
   // Non-loaded metadata after the last loaded file page: notes, `.tirload`,
   // section names and the section table.
   var notes = note(1, [UInt8](repeating: 0, count: 32))
   let buildIDAt = out.count + notes.count - 32
   notes += note(3, Array("[]".utf8))
-  notes += note(4, metadata.trainDescriptor())
+  notes += note(4, trainDescriptor)
   notes += note(5, try metadata.targetDescriptor())
   notes += note(7, metadata.role.profileDescriptor)
   let notesAt = out.count
