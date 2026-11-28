@@ -6,8 +6,13 @@ import TarwinSyscall
 /// Resolve the candidate pair in the caller's namespace and hold the pair
 /// lock and caller's table writer lock in kernel order across the body.
 public protocol ChannelNamespace {
+  /// notify forwards object-signal mutations to the waiter registry; the
+  /// implementation supplies it because the registry is kernel assembly
+  /// state the providers never see. It runs under the pair lock.
   mutating func withPair(
-    named: UInt64, _ body: (inout ChannelPair, inout HandleTable) -> CallResult
+    named: UInt64,
+    _ body: (inout ChannelPair, inout HandleTable, (UnsafePointer<ObjectHeader>) -> Void) ->
+      CallResult
   ) -> CallResult
 }
 
@@ -102,7 +107,7 @@ public struct ChannelReceiveCalls<Space: ChannelNamespace, Memory: ChannelUserOu
     else { return failure(1) }
     // §9.3.2: prove the channel's type and Read right before pinning or
     // resolving writable user pages. access resolves again under the locks.
-    let preflight = space.withPair(named: name) { pair, table in
+    let preflight = space.withPair(named: name) { pair, table, notify in
       switch resolveEnd(name, need: 1 << 2, pair: pair, table: table) {
       case .denied(let code): return failure(code)
       case .found: return CallResult()
@@ -119,14 +124,14 @@ public struct ChannelReceiveCalls<Space: ChannelNamespace, Memory: ChannelUserOu
     _ name: UInt64, space: inout Space,
     output: (UnsafeMutableRawBufferPointer, UnsafeMutableBufferPointer<UInt64>)?
   ) -> CallResult {
-    space.withPair(named: name) { pair, table in
+    space.withPair(named: name) { pair, table, notify in
       switch resolveEnd(name, need: 1 << 2, pair: pair, table: table) {
       case .denied(let code): return failure(code)
       case .found(let end):
         var size = ChannelSize()
         let result: ChannelStatus
         if let (bytes, names) = output {
-          result = pair.receive(at: end, into: bytes, names: names, table: &table, size: &size)
+          result = pair.receive(at: end, into: bytes, names: names, table: &table, size: &size, notify: notify)
         } else {
           result = pair.peek(at: end, size: &size)
         }
