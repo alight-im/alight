@@ -995,7 +995,7 @@ final class ProviderTests: XCTestCase {
     XCTAssertEqual(invoke([77]).status, 0)
     XCTAssertEqual(calls.context.names, [77])
     for (lookup, code) in [
-      (CrashReporterLookup.notEntitled, UInt32(4)),
+      (CrashReporterLookup.notEntitled, UInt32(5)),
       (.accessDenied, 4),
       (.invalidHandle, 2),
       (.wrongType, 3),
@@ -1169,7 +1169,7 @@ final class ProviderTests: XCTestCase {
     XCTAssertEqual(calls.context.wakes[0].2, 9)
     XCTAssertEqual(calls.context.wakes[0].3, 7)
     for (outcome, code) in [
-      (PowerOutcome.notEntitled, UInt32(4)),
+      (PowerOutcome.notEntitled, UInt32(5)),
       (.accessDenied, 4),
       (.invalidHandle, 2),
       (.wrongType, 3),
@@ -1336,11 +1336,11 @@ final class ProviderTests: XCTestCase {
 
     // Outcome mapping: quota, memory, entitlement.
     calls.context.outcome = .quotaExceeded
-    XCTAssertEqual(invoke([0x4000, 0, 0x1000]).code, 33)
+    XCTAssertEqual(invoke([0x4000, 0, 0x1000]).code, 32)
     calls.context.outcome = .outOfMemory
     XCTAssertEqual(invoke([0x4000, 0, 0x1000]).code, 30)
     calls.context.outcome = .notEntitled
-    XCTAssertEqual(invoke([0x4000, 0, 0x1000]).code, 4)
+    XCTAssertEqual(invoke([0x4000, 0, 0x1000]).code, 5)
     calls.context.outcome = .invalidArgument
     XCTAssertEqual(invoke([0x4000, 0, 0x1000]).code, 1)
     // Unknown numbers are Unsupported.
