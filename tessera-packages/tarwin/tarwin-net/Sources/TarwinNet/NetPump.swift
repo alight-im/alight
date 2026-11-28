@@ -29,6 +29,17 @@ public final class NetPump {
   private var timers = TimerQueue()
   private var pacers: [UInt64: FlowPacer] = [:]
   private var background: Set<UInt64> = []
+  /// Class-boxed because TcpListener is noncopyable (same constraint as
+  /// ConnectionTable's slots).
+  private final class ListenerBox {
+    var listener: TcpListener
+    init(_ listener: consuming TcpListener) { self.listener = listener }
+  }
+  private var listeners: [UInt64: ListenerBox] = [:]
+  private var nextListenerOrdinal: UInt64 = 0
+  /// Listener ids carry the top bit so they can never collide with
+  /// connection-table ids (generation occupies at most bits 32...62).
+  private static var listenerBit: UInt64 { 0x8000_0000_0000_0000 }
 
   public init(capacity: Int) {
     table = ConnectionTable(capacity: capacity)
@@ -166,7 +177,11 @@ public final class NetPump {
   /// deadline order.
   public func expire(at now: UInt64, publish: (NetEgress) -> Bool) {
     for id in timers.expire(now: now) {
-      pump(id, at: now, publish: publish)
+      if NetPump.isListener(id) {
+        pumpListener(id, at: now, publish: publish)
+      } else {
+        pump(id, at: now, publish: publish)
+      }
     }
   }
 
@@ -201,6 +216,93 @@ public final class NetPump {
     } ?? false
     rearm(id)
     return result
+  }
+
+  // MARK: - Listener integration
+
+  /// Register a listener. The id shares the timer registry and the pacing
+  /// infrastructure with connections but is disjoint from connection ids.
+  public func addListener(_ listener: consuming TcpListener) -> UInt64 {
+    nextListenerOrdinal &+= 1
+    let id = NetPump.listenerBit | nextListenerOrdinal
+    listeners[id] = ListenerBox(consume listener)
+    pacers[id] = FlowPacer()
+    rearmListener(id)
+    return id
+  }
+
+  public func removeListener(_ id: UInt64) {
+    listeners[id] = nil
+    pacers[id] = nil
+    timers.disarm(id)
+  }
+
+  private func rearmListener(_ id: UInt64) {
+    guard let box = listeners[id] else { return }
+    if let deadline = box.listener.nextDeadline {
+      timers.arm(id, at: deadline)
+    } else {
+      timers.disarm(id)
+    }
+  }
+
+  private static func isListener(_ id: UInt64) -> Bool { id & listenerBit != 0 }
+
+  private func flow(of path: TcpPath) -> UInt64 {
+    flowKey(
+      family: path.local.count == 4 ? .v4 : .v6, source: path.local,
+      destination: path.remote, sourcePort: path.localPort,
+      destinationPort: path.remotePort, transportProtocol: 6)
+  }
+
+  /// Listener timer cycle: retransmitted SYN/ACKs route through the same
+  /// paced egress as connection output.
+  @discardableResult
+  public func pumpListener(_ id: UInt64, at now: UInt64, publish: (NetEgress) -> Bool) -> Bool {
+    guard let box = listeners[id] else { return false }
+    box.listener.pump(at: now) { path, bytes in
+      self.emitPacket(id, now, self.flow(of: path), false, bytes, publish)
+    }
+    rearmListener(id)
+    return true
+  }
+
+  /// Inbound demux for segments that matched no connection: offer to each
+  /// listener in registration order. Promotion inserts the established
+  /// connection into the table and reports its id through `accept` — the
+  /// endpoint accept queue is composition above this layer. `initial` is
+  /// the caller's unpredictable-ISS entropy source.
+  @discardableResult
+  public func inputListening(
+    _ segment: TcpSegment, path: TcpPath, interface: UInt64, epoch: UInt64, at now: UInt64,
+    permit: (TcpSegment) -> Bool, initial: () -> (UInt32, UInt32?), canPromote: () -> Bool,
+    accept: (UInt64) -> Void, publish: (NetEgress) -> Bool
+  ) -> Bool {
+    for (id, box) in listeners.sorted(by: { $0.key < $1.key }) {
+      let result = box.listener.input(
+        segment, path: path, interface: interface, epoch: epoch, at: now,
+        permit: permit, initial: initial, canPromote: canPromote,
+        emit: { p, bytes in
+          self.emitPacket(id, now, self.flow(of: p), false, bytes, publish)
+        })
+      rearmListener(id)
+      switch consume result {
+      case .ignored:
+        continue
+      case .pending:
+        return true
+      case .full:
+        return true
+      case .established(let connection):
+        if let connectionId = table.insert(consume connection) {
+          pacers[connectionId] = FlowPacer()
+          rearm(connectionId)
+          accept(connectionId)
+        }
+        return true
+      }
+    }
+    return false
   }
 
   /// RFC 1122 §4.2.3.9/4.2.4 and RFC 1191/4443: what an ICMP error did to
