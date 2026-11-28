@@ -728,6 +728,23 @@ public struct EndpointSyncCalls<C: EndpointCallContext>: CallProvider {
         return CallResult()
       }
     }
+    if words[1] == 12 || words[1] == 13 {
+      // MulticastTtl(12): u32 hop count 0...255. MulticastLoop(13): u32
+      // boolean. Both datagram-only, both live on the mailbox binding.
+      guard let raw = context.copyIn(address: words[2], bytes: Int(words[3])), raw.count >= 4
+      else { return endpointCallError(1) }
+      let value = UInt32(raw[0]) | UInt32(raw[1]) << 8 | UInt32(raw[2]) << 16
+        | UInt32(raw[3]) << 24
+      if words[1] == 12, value > 255 { return endpointCallError(1) }
+      let worker = context.worker
+      return withEndpoint(words[0], need: 8) { koid in
+        guard case .datagram? = worker.binding(of: koid) else { return endpointCallError(23) }
+        let applied =
+          words[1] == 12
+          ? worker.setMulticastTtl(koid, UInt8(value)) : worker.setMulticastLoop(koid, value != 0)
+        return applied ? CallResult() : endpointCallError(2)
+      }
+    }
     if words[1] == 15 {
       // ReceiveTimestamps: u32 boolean, both endpoint kinds.
       guard let raw = context.copyIn(address: words[2], bytes: Int(words[3])), raw.count >= 4
@@ -742,9 +759,24 @@ public struct EndpointSyncCalls<C: EndpointCallContext>: CallProvider {
     guard let raw = context.copyIn(address: words[2], bytes: Int(words[3])) else {
       return endpointCallError(1)
     }
-    guard let parsed = decodeOptionValue(UInt32(words[1]), raw) else { return endpointCallError(10) }
     let ctx = context
     let worker = ctx.worker
+    // KeepAlive knobs: 1 enables with the accumulated parameters, 2/3/4
+    // set idle/interval/count in seconds and count. §15.3 values are u32.
+    if (1...4).contains(words[1]), raw.count >= 4 {
+      let value = UInt32(raw[0]) | UInt32(raw[1]) << 8 | UInt32(raw[2]) << 16
+        | UInt32(raw[3]) << 24
+      return withEndpoint(words[0], need: 8) { koid in
+        switch worker.setKeepAliveKnob(koid, knob: UInt32(words[1]), value: value) {
+        case .none: return CallResult()
+        case .denied: return endpointCallError(4)
+        case .wrongState: return endpointCallError(23)
+        case .invalidTuple: return endpointCallError(1)
+        case .unknownEndpoint, .tableFull: return endpointCallError(2)
+        }
+      }
+    }
+    guard let parsed = decodeOptionValue(UInt32(words[1]), raw) else { return endpointCallError(10) }
     return withEndpoint(words[0], need: 8) { koid in
       switch worker.setEndpointOption(koid, parsed) {
       case .none: return CallResult()
