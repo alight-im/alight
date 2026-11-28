@@ -60,7 +60,7 @@ public struct TcpListener: ~Copyable {
   }
   public init?(
     serverEntitled: Bool, local: [UInt8], port: UInt16, interface: UInt64, epoch: UInt64,
-    backlog: Int, receiveBytes: Int, control: TcpControlLaw = .cubic
+    backlog: Int, receiveBytes: Int, control: TcpControlLaw = .bbr
   ) {
     guard serverEntitled, local.count == 4 || local.count == 16, port != 0, interface != 0,
       epoch != 0,
