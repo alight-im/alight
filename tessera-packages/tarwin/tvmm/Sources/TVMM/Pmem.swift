@@ -205,13 +205,14 @@ private final class PmemBackend: VirtioPCIBackend {
   // generation that started it; carrying the device-visible bit without that
   // generation would complete or drop the wrong flush after restore (VM-066).
   func stoppedState() -> [UInt8]? {
-    guard !flushActive else { return nil }
+    guard !flushActive, stoppedMasterMatches(master, function: function) else { return nil }
     return encodeQueues([pump], master: master)
   }
 
   func restoreStoppedState(_ bytes: [UInt8], queues: [SplitQueueLayout]) -> Bool {
     guard !flushActive, pump == nil,
-      let decoded = decodeQueues(bytes, count: 1, layouts: queues)
+      let decoded = decodeQueues(bytes, count: 1, layouts: queues),
+      stoppedMasterMatches(decoded.master, function: function)
     else { return false }
     transportStateDidChange()
     if let position = decoded.queues[0] {
