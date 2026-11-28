@@ -408,6 +408,67 @@ public final class NetWorker {
     for option in pending { _ = applyOption(option, to: connection) }
   }
 
+  // MARK: - datagram endpoints (WORKER.md step 6)
+
+  /// endpointBind + datagram creation composition: a datagram endpoint is
+  /// born bound — UDP has no unbound-then-connect lifecycle in this
+  /// composition; endpointConnect on a datagram endpoint fixes the default
+  /// peer instead (below). `process` is the owning process koid for
+  /// receive registration attribution.
+  @discardableResult
+  public func bindDatagramEndpoint(
+    _ koid: UInt64, process: UInt64, local: [UInt8], port: UInt16, packets: Int, bytes: Int,
+    entitlements: UInt64
+  ) -> EndpointError? {
+    guard case .unbound? = endpoints[koid] else {
+      return endpoints[koid] == nil ? .unknownEndpoint : .wrongState
+    }
+    let unrestricted = entitlements & Self.networkClient != 0
+      || entitlements & Self.networkServer != 0
+    guard unrestricted || Self.isLocalOnlyTuple(local) else { return .denied }
+    let family: IpFamily = local.count == 16 ? .v6 : .v4
+    var binding = UdpEndpoint(process: process, family: family, port: port, limit: packets)
+    binding.local = local
+    guard
+      let mailbox = UdpMailbox(
+        koid: koid, binding: binding, interface: interface, epoch: epoch,
+        packets: packets, bytes: bytes)
+    else { return .invalidTuple }
+    pump.addMailbox(mailbox)
+    endpoints[koid] = .datagram
+    return nil
+  }
+
+  /// endpointSendTo composition: paced datagram egress through the pump.
+  /// The route's source tuple comes from the endpoint binding — endpoints
+  /// never spoof source addresses in this composition.
+  @discardableResult
+  public func sendDatagramTo(
+    _ koid: UInt64, destination: [UInt8], destinationPort: UInt16, payload: [UInt8],
+    hops: UInt8, at now: UInt64, background: Bool = false
+  ) -> EndpointError? {
+    guard case .datagram? = endpoints[koid] else {
+      return endpoints[koid] == nil ? .unknownEndpoint : .wrongState
+    }
+    guard let mailbox = pumpMailbox(koid) else { return .unknownEndpoint }
+    let local = mailbox.binding.local
+    guard !local.isEmpty else { return .invalidTuple }
+    let route = UdpRoute(
+      family: local.count == 4 ? .v4 : .v6, source: local, destination: destination,
+      sourcePort: mailbox.binding.port, destinationPort: destinationPort, hops: hops, mtu: 1500)
+    guard case .packet = pump.sendDatagram(route, payload, at: now, background: background,
+      publish: { self.publishEgress($0) })
+    else { return .invalidTuple }
+    return nil
+  }
+
+  /// Live mailbox accessor for the receive seam — EndpointReceive
+  /// operations resolve the endpoint's mailbox through this and drive
+  /// their own registered-receive delivery.
+  public func pumpMailbox(_ koid: UInt64) -> UdpMailbox? {
+    pump.mailbox(koid)
+  }
+
   // MARK: - endpoint info (WORKER.md §6)
 
   /// §15 endpoint state as the info topic reports it.

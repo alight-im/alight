@@ -398,3 +398,84 @@ final class NetWorkerOptionTests: XCTestCase {
     XCTAssertEqual(info?.bytesSent, 0)
   }
 }
+
+// MARK: - datagram endpoints (WORKER.md step 6)
+
+final class NetWorkerDatagramTests: XCTestCase {
+  private let clientBits: UInt64 = 1 << 1
+
+  private func makeWorker() -> NetWorker {
+    NetWorker(capacity: 8, interface: 1, epoch: 1, entropy: { (77, nil) })
+  }
+
+  func testBindDatagramAndSendTo() {
+    let worker = makeWorker()
+    _ = worker.createEndpoint(koid: 30)
+    XCTAssertNil(
+      worker.bindDatagramEndpoint(
+        30, process: 7, local: [10, 0, 0, 1], port: 5000, packets: 4, bytes: 8192,
+        entitlements: clientBits))
+    guard case .datagram? = worker.binding(of: 30) else {
+      return XCTFail("not a datagram binding")
+    }
+    XCTAssertNil(
+      worker.sendDatagramTo(
+        30, destination: [10, 0, 0, 2], destinationPort: 6000, payload: [1, 2, 3],
+        hops: 64, at: 0))
+    let egress = worker.drainDriver()
+    XCTAssertEqual(egress.count, 1)
+    // the packet carries the endpoint's source tuple, never a spoofed one
+    let packet = egress[0].bytes
+    XCTAssertEqual(Array(packet[12..<16]), [10, 0, 0, 1])  // v4 source
+    XCTAssertEqual(Array(packet[16..<20]), [10, 0, 0, 2])  // destination
+  }
+
+  func testDatagramLocalOnlyEntitlement() {
+    let worker = makeWorker()
+    _ = worker.createEndpoint(koid: 31)
+    XCTAssertEqual(
+      worker.bindDatagramEndpoint(
+        31, process: 7, local: [8, 8, 8, 8], port: 5000, packets: 4, bytes: 8192,
+        entitlements: 1 << 3),
+      .denied)
+    XCTAssertNil(
+      worker.bindDatagramEndpoint(
+        31, process: 7, local: [239, 0, 0, 1], port: 5000, packets: 4, bytes: 8192,
+        entitlements: 1 << 3))
+  }
+
+  func testStreamEndpointRejectsDatagramOperations() {
+    let worker = makeWorker()
+    _ = worker.createEndpoint(koid: 32)
+    guard
+      case .success = worker.connectEndpoint(
+        32, remote: [10, 0, 0, 2], remotePort: 80, localPort: 9997,
+        initialSequence: 1000, receiveBytes: 4096, retries: 3,
+        entitlements: clientBits, at: 0)
+    else { return XCTFail("connect refused") }
+    XCTAssertEqual(
+      worker.sendDatagramTo(
+        32, destination: [10, 0, 0, 2], destinationPort: 6000, payload: [1],
+        hops: 64, at: 0),
+      .wrongState)
+  }
+
+  func testInboundDatagramReachesMailbox() {
+    let worker = makeWorker()
+    _ = worker.createEndpoint(koid: 33)
+    XCTAssertNil(
+      worker.bindDatagramEndpoint(
+        33, process: 7, local: [10, 0, 0, 1], port: 5000, packets: 4, bytes: 8192,
+        entitlements: clientBits))
+    // inbound UDP frame: 10.0.0.2:6000 → 10.0.0.1:5000, payload 3 bytes
+    let route = UdpRoute(
+      family: .v4, source: [10, 0, 0, 2], destination: [10, 0, 0, 1],
+      sourcePort: 6000, destinationPort: 5000, hops: 64, mtu: 1500)
+    guard case .packet(let frame) = udpOutput(route, [5, 6, 7]) else {
+      return XCTFail("no datagram encoded")
+    }
+    worker.deliver(frame)
+    worker.runPass(at: 1)
+    XCTAssertEqual(worker.pumpMailbox(33)?.count, 1)
+  }
+}
