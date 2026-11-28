@@ -120,8 +120,11 @@ public func validateLinkImage(
     let writeCount = linkValidationWriteEntryCount(
       directory, section: section, reservationBytes: reservationBytes),
     writeCount <= writeScratch.count,
-    validateLoaderWriteSet(
-      directory, section: section, imageSize: reservationBytes, scratch: writeScratch)
+    // An empty write set is trivially disjoint; the core validator must not
+    // be asked to sort and scan zero entries.
+    writeCount == 0
+      || validateLoaderWriteSet(
+        directory, section: section, imageSize: reservationBytes, scratch: writeScratch)
   else { return nil }
   // `validateLoaderWriteSet` leaves the destinations sorted. Its disjointness
   // proof covers overlap; this pass proves the destination's segment class.
