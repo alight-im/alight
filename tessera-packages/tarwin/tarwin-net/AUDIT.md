@@ -1,0 +1,116 @@
+# tarwin-net adversarial audit vs Tarwin.md §21 and LibTessera.md §15
+
+Audited at workspace seq 432, suite 186/186. Verdicts are against the spec
+text; "gap" means absent or partial in tarwin-net, "boundary" means a
+deliberately documented mechanism/composition split. Ordered by severity
+within each section.
+
+## §21.1 Stack
+
+### Real divergences from the spec text
+
+1. **No ICMPv6/ICMP error or echo processing anywhere in the package.** The
+   spec lists "ICMPv6 and ICMP" as kernel-implemented. Nothing consumes ICMP
+   destination-unreachable, time-exceeded, packet-too-big or echo messages.
+   Consequences beyond the missing surface:
+   - No path-MTU discovery feedback: TCP clips to `path.mss` supplied by the
+     caller and never revises it downward on ICMP too-big, because those
+     messages are never parsed.
+   - No error propagation to endpoints (`ConnectionRefused`/`Unreachable`
+     completions in the §15 surface have no in-stack source).
+   - No ping. Neighbor discovery and group membership emit ICMPv6-family
+     messages but do not share an ICMP layer.
+2. **Urgent data is not processed.** RFC 9293 includes the urgent pointer in
+   the base protocol; `TcpReceive` routes it "to the owner" and nothing
+   implements it — no out-of-band indication, no urgent-mode sequencing. TCP
+   in the spec is "RFC 9293 with …", so this is a divergence, not a boundary,
+   unless the spec is amended.
+3. **TCP keepalive is absent.** RFC 9293 does not mandate it, but the §15
+   endpoint options (KeepAlive/Idle/Interval/Count) are spec surface with no
+   backing mechanism.
+4. **BBRv3 is not the default congestion control.** Spec: "BBRv3 by default,
+   CUBIC selectable." Reality: cubic is the default and only wired control
+   law beside opt-in Prague; `BbrControl` exists as a model but drives
+   nothing — it is not wired to pacing enforcement and cannot be selected
+   through `TcpControlLaw`. This inverts the spec's default.
+
+### Boundaries that stand (documented, deliberate)
+
+5. Neighbor discovery is resolution-only: no neighbor-unreachability
+   detection state machine, no RFC 7217 identifiers, no temporary addresses.
+6. IGMPv2/MLDv1 only: no v3/v2 source filtering, no querier election, no
+   multicast routing.
+7. UDP GSO/GRO (`UdpOffload`) is mechanism-only: neither segmentation nor
+   coalescing is integrated into the endpoint send/receive path or the
+   interface ring negotiation.
+8. MPTCP v1: full mechanism surface landed (MP_CAPABLE, MP_JOIN+HMAC, DSS,
+   data planes, LIA coupled CC, ADD_ADDR/REMOVE_ADDR/MP_PRIO/MP_TCPRST/
+   MP_FAIL/MP_FASTCLOSE, infinite-mapping fallback) but zero composition —
+   `TcpConnection` neither negotiates MP_CAPABLE nor carries DSS options.
+   Parked pending composition ownership.
+9. RACK-TLP is integrated, but timestamp freshness is not tracked when
+   feeding AccECN feedback (conservative: feedback on pure duplicate ACKs is
+   ignored). Prague alpha may lag on dupack-heavy loss patterns.
+10. No SYN-data / TCP Fast Open. No packetdrill conformance. Loopback target
+    (≤ 8 µs round trip) unmeasured — no loopback interface exists in the
+    package at all.
+
+## §21.2 Endpoints — zero copy
+
+11. **No zero-copy transmit.** Spec: "Sends of large buffers pin pages and
+    transmit without copying." Both `EndpointSend` (stream) and the UDP send
+    path copy into bounded kernel staging/egress storage and complete the
+    Net operation at copy time. The copying is deliberate backpressure
+    design, but there is no large-buffer pin-and-transmit path at any size.
+    This is the largest structural gap against §21.2.
+12. Receive is closer: `EndpointReceive`/`DatagramReceive` fill pinned
+    scatter buffers directly, but "buffers registered in advance, which the
+    network stack fills directly" implies a registered-buffer ring the stack
+    completes out of order; the implementation fills only in-order
+    completions of posted operations. Semantics may satisfy the spec; the
+    registration model does not exist as such.
+
+## §21.3 Policy / LibTessera §15 surface
+
+13. Endpoint options with no mechanism behind them (spec §15.2 enum):
+    NoDelay (cork exists but is not option-controlled), KeepAlive×4,
+    ReceiveBuffer/SendBuffer sizing, Ttl/HopLimit on streams, Broadcast,
+    Linger, TcpUserTimeout, TypeOfService, BindToInterface, ReceiveErrorQueue,
+    TcpFastOpen, IpV6Only/DualStack (no IPv4-mapped support anywhere),
+    ReuseAddress. Multicast options, receive timestamps and UDP cork exist.
+14. UDP broadcast send is not implemented (no Broadcast option, no
+    limited-broadcast route handling).
+15. `EndpointInfo` topic (state, byte counters) not implemented; byte
+    counters do not exist in the connection.
+16. Entitlement checks are per-operation in the syscall layer that exists
+    (accept); the full client/server/local/raw matrix is composition-layer.
+    VPN tunnel endpoints and packet-filter probes are out of scope for this
+    package by design.
+
+## §21.4 Interfaces and drivers
+
+17. Ring-pair-per-hardware-queue exists; RSS is structural (multiple pairs)
+    but no RSS hash/steering logic exists — input demux is single-stream.
+18. Hardware offload negotiation (checksum, TSO, receive coalescing, VLAN)
+    is not enumerated in the interface capability model; checksum is
+    software-always in the wire codecs, TSO/GRO mechanism (`UdpOffload`) is
+    disconnected from driver capabilities.
+
+## §21.5 Queueing
+
+19. Fair queuing per flow with virtual-time finish tags, `notBefore`
+    pacing, and background-yields-on-congestion all exist and are tested.
+    **But congestion control does not set departure times**: cubic/prague
+    produce a window, not a pacing rate, and BBRv3 (the control law whose
+    model includes rate) is unwired — so pacing enforcement is caller-policy
+    with no in-stack source of departure times. QUIC's per-packet transmit
+    time maps onto `notBefore` and needs nothing further.
+20. QoS is a boolean background flag per packet; "carries the QoS of the
+    thread that created it" is composition-layer attribution, correctly out
+    of scope here.
+
+## Doc staleness found and fixed in this pass
+
+- README claimed RACK-TLP/SACK retransmission unimplemented (integrated
+  since), claimed no ECN/MPTCP (both landed), and described cubic as the
+  only control law. Corrected.
