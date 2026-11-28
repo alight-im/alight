@@ -222,6 +222,27 @@ void tarwin_aarch64_write_dbgwvr(uint64_t index, uint64_t value);
 uint64_t tarwin_aarch64_read_dbgwcr(uint64_t index);
 void tarwin_aarch64_write_dbgwcr(uint64_t index, uint64_t value);
 
+/* PMUv3 hard-lockup counter registers.  Indexed counter accesses use direct
+ * PMEVCNTRn/PMEVTYPERn encodings so watchdog ownership never depends on or
+ * changes profiling's indirect selection register. */
+uint64_t tarwin_aarch64_pmu_read_pmcr(void);
+void tarwin_aarch64_pmu_write_pmcr(uint64_t value);
+uint64_t tarwin_aarch64_pmu_read_pmceid0(void);
+uint64_t tarwin_aarch64_pmu_read_pmuserenr(void);
+void tarwin_aarch64_pmu_write_pmuserenr(uint64_t value);
+uint64_t tarwin_aarch64_pmu_read_pmevcntr(uint64_t index);
+void tarwin_aarch64_pmu_write_pmevcntr(uint64_t index, uint64_t value);
+uint64_t tarwin_aarch64_pmu_read_pmevtyper(uint64_t index);
+void tarwin_aarch64_pmu_write_pmevtyper(uint64_t index, uint64_t value);
+uint64_t tarwin_aarch64_pmu_read_pmcntenset(void);
+void tarwin_aarch64_pmu_write_pmcntenset(uint64_t bits);
+void tarwin_aarch64_pmu_write_pmcntenclr(uint64_t bits);
+uint64_t tarwin_aarch64_pmu_read_pmintenset(void);
+void tarwin_aarch64_pmu_write_pmintenset(uint64_t bits);
+void tarwin_aarch64_pmu_write_pmintenclr(uint64_t bits);
+uint64_t tarwin_aarch64_pmu_read_pmovsclr(void);
+void tarwin_aarch64_pmu_write_pmovsclr(uint64_t bits);
+
 /* Cache maintenance for rare control-memory publication.  The primitive
  * cleans the line containing the kernel virtual address to the point of
  * coherency and completes with a system barrier. */
