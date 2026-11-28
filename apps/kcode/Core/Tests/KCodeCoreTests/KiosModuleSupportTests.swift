@@ -134,8 +134,10 @@ struct KiosModuleSupportTests {
     let bin = toolchain.appending(path: "usr/bin", directoryHint: .isDirectory)
     try FileManager.default.createDirectory(at: bin, withIntermediateDirectories: true)
     let swift = bin.appending(path: "swift")
+    let invocations = root.appending(path: "manifest-invocations")
     try Data(#"""
       #!/bin/sh
+      printf 'x\n' >> '\#(invocations.path)'
       printf '%s\n' '{"name":"KToolchainProbe","products":[{"name":"ToolchainSelectedProduct","targets":["ToolchainSelectedProduct"]}],"targets":[{"name":"ToolchainSelectedProduct","type":"regular"}],"dependencies":[]}'
 
       """#.utf8).write(to: swift)
@@ -143,9 +145,12 @@ struct KiosModuleSupportTests {
 
     let tree = try #require(KiosTree(at: root))
     let umbrella = try await tree.umbrellaPackage(
-      using: SwiftPMDriver(console: .quiet), toolchain: toolchain.path)
+      using: SwiftPMDriver(console: .quiet), including: ["KToolchainProbe"], toolchain: toolchain.path)
     let manifest = try String(contentsOf: umbrella.directory.appending(path: "Package.swift"), encoding: .utf8)
     #expect(manifest.contains(".product(name: \"ToolchainSelectedProduct\", package: \"KToolchainProbe\")"))
+    let invocationCount = try String(contentsOf: invocations, encoding: .utf8)
+      .split(separator: "\n").count
+    #expect(invocationCount == 1)
   }
 
   @Test func umbrellaPackageSelectionIncludesTheKiosDependencyClosure() async throws {
