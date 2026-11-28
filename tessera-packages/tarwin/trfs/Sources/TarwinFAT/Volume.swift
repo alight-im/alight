@@ -48,7 +48,7 @@ private struct LongNameScan {
   var long: [UInt16] = [], expect = 0, sum: UInt8 = 0
 }
 
-/// FAT16 and FAT32 with VFAT long filenames; metadata is verified before
+/// FAT12, FAT16 and FAT32 with VFAT long filenames; metadata is verified before
 /// exposing the root. Directory indices contain only discovered nodes, not
 /// raw sectors. Lookup uses the format's case-insensitive Unicode comparison
 /// and accepts either the long name or its short alias, as the writable
@@ -86,9 +86,13 @@ public struct FatVolume<M: FatMedia>: ReadOnlyVolume {
     let cb = spc * sector
     let data = first * sector
     let wide = clusters >= 65525
-    let width = wide ? 4 : 2
+    let twelve = clusters < 4085
+    guard clusters > 0 else { throw FatError.invalidMedia }
     guard clusters <= 1_048_576 else { throw FatError.tooLarge }
-    guard (clusters + 2) * width <= fatSectors * sector else {
+    let tableEntries = clusters + 2
+    let tableBytes =
+      wide ? tableEntries * 4 : twelve ? (tableEntries * 3 + 1) / 2 : tableEntries * 2
+    guard tableBytes <= fatSectors * sector else {
       throw FatError.invalidMedia
     }
     let flags = wide ? word(b, 40, 2) : 0
@@ -98,18 +102,31 @@ public struct FatVolume<M: FatMedia>: ReadOnlyVolume {
       guard entries == 0, small == 0, fat16Sectors == 0, word(b, 42, 2) == 0,
         flags & 0xff70 == 0, active < copies
       else { throw FatError.invalidMedia }
-    } else if !(4085...65518).contains(clusters) || entries == 0 || fat16Sectors == 0 {
-      throw FatError.invalidMedia
+    } else {
+      guard entries != 0, fat16Sectors != 0,
+        twelve || (4085...65518).contains(clusters)
+      else { throw FatError.invalidMedia }
     }
-    let mask = wide ? 0x0fff_ffff : 0xffff
-    let fat = try read(media, (reserved + active * fatSectors) * sector, (clusters + 2) * width)
-    func entry(_ id: Int) -> Int { word(fat, id * width, width) & mask }
+    let mask = wide ? 0x0fff_ffff : twelve ? 0xfff : 0xffff
+    let fat = try read(media, (reserved + active * fatSectors) * sector, tableBytes)
+    func rawEntry(_ table: [UInt8], _ id: Int) -> Int {
+      if wide { return word(table, id * 4, 4) & mask }
+      if twelve {
+        // A FAT12 entry is twelve bits at a nibble boundary: even entries
+        // are the low twelve bits of their 16-bit pair and odd entries the
+        // high twelve. The two entries packed in three bytes are inseparable.
+        let pair = word(table, id * 3 / 2, 2)
+        return (id & 1) == 0 ? pair & 0xfff : pair >> 4
+      }
+      return word(table, id * 2, 2) & mask
+    }
+    func entry(_ id: Int) -> Int { rawEntry(fat, id) }
     guard entry(0) == (mask & ~255) | Int(b[21]), entry(1) == mask else {
       throw FatError.invalidMedia
     }
     if mirrored && copies == 2 {
       let mirror = try read(media, (reserved + fatSectors) * sector, fat.count)
-      for i in 0..<(clusters + 2) where entry(i) != word(mirror, i * width, width) & mask {
+      for i in 0..<(clusters + 2) where entry(i) != rawEntry(mirror, i) {
         throw FatError.invalidMedia
       }
     }

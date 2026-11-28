@@ -130,6 +130,58 @@ private func boundaryLongNameSample() -> Media {
   return m
 }
 
+/// A small FAT12 image whose file chain uses entries on both nibble
+/// parities: 2 → 3 → 4. The two allocation-table copies are independently
+/// packed, as they are on media.
+private func fat12Sample() -> Media {
+  let root12 = 25 * 512
+  let first12 = 26 * 512
+  var b = [UInt8](repeating: 0, count: 4000 * 512)
+  func put(_ at: Int, _ value: Int, _ bytes: Int) {
+    for index in 0..<bytes {
+      b[at + index] = UInt8(truncatingIfNeeded: value >> (index * 8))
+    }
+  }
+  b[510] = 0x55
+  b[511] = 0xaa
+  put(11, 512, 2)
+  b[13] = 1
+  put(14, 1, 2)
+  b[16] = 2
+  put(17, 16, 2)
+  put(19, 4000, 2)
+  b[21] = 0xf8
+  put(22, 12, 2)
+  var m = Media(data: b)
+  func fat12(_ cluster: Int, _ value: Int) {
+    for table in [512, 13 * 512] {
+      let at = table + cluster * 3 / 2
+      if (cluster & 1) == 0 {
+        m.data[at] = UInt8(value & 0xff)
+        m.data[at + 1] = (m.data[at + 1] & 0xf0) | UInt8((value >> 8) & 0x0f)
+      } else {
+        m.data[at] = (m.data[at] & 0x0f) | UInt8((value & 0x0f) << 4)
+        m.data[at + 1] = UInt8((value >> 4) & 0xff)
+      }
+    }
+  }
+  fat12(0, 0xff8)
+  fat12(1, 0xfff)
+  fat12(2, 3)
+  fat12(3, 4)
+  fat12(4, 0xfff)
+  m.data.replaceSubrange(root12..<(root12 + 11), with: "README  TXT".utf8)
+  m.data[root12 + 11] = 0x20
+  m.data[root12 + 26] = 2
+  m.data[root12 + 28] = 6
+  m.data[root12 + 29] = 4
+  m.data[first12 + 511] = 44
+  m.data[first12 + 512] = 55
+  m.data[first12 + 1023] = 66
+  m.data.replaceSubrange((first12 + 1024)..<(first12 + 1030), with: [1, 2, 3, 4, 5, 6])
+  return m
+}
+
 final class VolumeTests: XCTestCase {
   func testFragmentedReadStopsAtEndAndRejectsPaths() throws {
     let v = try FatVolume(sample())
@@ -141,6 +193,18 @@ final class VolumeTests: XCTestCase {
     XCTAssertEqual(try v.bytes(node: file, offset: .max, count: 1), [])
     XCTAssertThrowsError(try v.bytes(node: file, offset: 0, count: 1 << 21))
   }
+  func testFat12PackedEntriesFollowEvenAndOddClusterLinks() throws {
+    let v = try FatVolume(fat12Sample())
+    let file = try v.lookup(parent: v.root, name: Array("readme.txt".utf8))
+    XCTAssertEqual(try v.bytes(node: file, offset: 511, count: 2), [44, 55])
+    XCTAssertEqual(try v.bytes(node: file, offset: 1023, count: 2), [66, 1])
+    XCTAssertEqual(try v.bytes(node: file, offset: 1024, count: 6), [1, 2, 3, 4, 5, 6])
+
+    var brokenMirror = fat12Sample()
+    brokenMirror.data[13 * 512 + 4] ^= 0x10
+    XCTAssertThrowsError(try FatVolume(brokenMirror))
+  }
+
   func testLongUnicodeNamesFoldAndShortAliasesStayReachable() throws {
     let v = try FatVolume(longNameSample())
     let exact = "Ångström Notes.txt"
@@ -198,6 +262,22 @@ final class VolumeTests: XCTestCase {
     crossed.data[root + 32] = 65
     XCTAssertThrowsError(try FatVolume(crossed))
   }
+  func testDosfsFormattedFAT12Image() throws {
+    let tools = try FatTools(["mkfs.fat", "mcopy"])
+    defer { tools.remove() }
+    let image = try tools.format("fat12", ["-F", "12"], kibibytes: 1440)
+    let source = tools.path("original")
+    let data = Data((0..<9216).map { UInt8(truncatingIfNeeded: $0 * 17) })
+    try data.write(to: URL(fileURLWithPath: source))
+    let (status, out) = try tools.run("mcopy", ["-i", image, source, "::/NOTES.TXT"])
+    guard status == 0 else {
+      throw XCTSkip("mcopy failed: \(String(decoding: out, as: UTF8.self))")
+    }
+    let v = try FatVolume(Media(data: Array(try Data(contentsOf: URL(fileURLWithPath: image)))))
+    let file = try v.lookup(parent: v.root, name: Array("notes.txt".utf8))
+    XCTAssertEqual(try v.bytes(node: file, offset: 0, count: 10000), Array(data))
+  }
+
   func testMtoolsFormattedImage() throws { try mtoolsImage(wide: false) }
   func testMtoolsFormattedFAT32Image() throws { try mtoolsImage(wide: true) }
   private func mtoolsImage(wide: Bool) throws {
