@@ -342,7 +342,7 @@ public func tcpWriteSegment(
     at += 1
   }
   if payload.count > 0 {
-    output.baseAddress!.advanced(by: dataOffset).assign(from: payload.baseAddress!, count: payload.count)
+    output.baseAddress!.advanced(by: dataOffset).update(from: payload.baseAddress!, count: payload.count)
   }
   return dataOffset + payload.count
 }

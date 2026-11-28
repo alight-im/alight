@@ -220,4 +220,68 @@ final class TcpConnectionLifecycleTests: XCTestCase {
     XCTAssertEqual(read, 8)
     XCTAssertEqual(output, first + second)
   }
+
+  func testRetransmissionTimeoutRepairsHandshakeSyn() {
+    let harness = ConnectionHarness(iss: 1_000)
+    _ = harness.capture { emit in
+      XCTAssertTrue(harness.core.openActive(now: 1_000, emit: emit))
+    }
+    guard case let .retransmissionTimeout(deadline) = harness.core.lossTimer(now: 1_000)
+    else { return XCTFail("SYN did not arm a retransmission timer") }
+    let retransmitted = harness.capture { emit in
+      _ = harness.core.timer(.retransmissionTimeout(deadline: deadline), now: deadline, emit: emit)
+    }
+    XCTAssertEqual(harness.core.state, .synSent)
+    XCTAssertTrue(retransmitted.contains {
+      $0.transmit.flags.contains(.syn) && $0.transmit.sequence == TcpSequenceNumber(1_000)
+    })
+  }
+
+  func testUserTimeoutClosesConnectionWithUnacknowledgedData() {
+    let harness = ConnectionHarness(iss: 1_000) { configuration in
+      configuration.userTimeout = 500
+    }
+    _ = harness.capture { emit in _ = harness.core.openActive(now: 0, emit: emit) }
+    let synAckBytes = wireSegment(sequence: 5_000, acknowledgment: 1_001, flags: [.syn, .ack])
+    _ = withView(synAckBytes) { view in
+      harness.capture { emit in _ = harness.core.input(view, ipMark: nil, now: 1, emit: emit) }
+    }
+    let payload: [UInt8] = [1, 2, 3]
+    _ = payload.withUnsafeBufferPointer { bytes in
+      harness.capture { emit in _ = harness.core.send(bytes, now: 2, emit: emit) }
+    }
+    guard let deadline = harness.core.userTimeoutTimer()
+    else { return XCTFail("unacknowledged data did not arm the user timeout") }
+    let events = harness.core.userTimeoutExpired(now: deadline)
+    XCTAssertTrue(events.timedOut)
+    XCTAssertEqual(harness.core.state, .closed)
+  }
+
+  func testKeepaliveProbesConsumeNoSequenceSpaceAndEventuallyTimeOut() {
+    let harness = ConnectionHarness(iss: 1_000) { configuration in
+      configuration.keepalive = TcpKeepaliveConfiguration(idle: 10, interval: 5, count: 1)
+    }
+    _ = harness.capture { emit in _ = harness.core.openActive(now: 0, emit: emit) }
+    let synAckBytes = wireSegment(sequence: 5_000, acknowledgment: 1_001, flags: [.syn, .ack])
+    _ = withView(synAckBytes) { view in
+      harness.capture { emit in _ = harness.core.input(view, ipMark: nil, now: 1, emit: emit) }
+    }
+    guard let firstDeadline = harness.core.keepaliveTimer()
+    else { return XCTFail("keep-alive did not arm") }
+    let probe = harness.capture { emit in
+      _ = harness.core.keepaliveExpired(now: firstDeadline, emit: emit)
+    }
+    XCTAssertEqual(probe.count, 1)
+    XCTAssertEqual(probe[0].payload.count, 0)
+    XCTAssertEqual(probe[0].transmit.sequence, TcpSequenceNumber(1_000))
+    XCTAssertEqual(probe[0].transmit.acknowledgment, TcpSequenceNumber(5_001))
+
+    guard let secondDeadline = harness.core.keepaliveTimer()
+    else { return XCTFail("keep-alive did not arm its interval") }
+    let events = harness.capture { emit in
+      harness.core.keepaliveExpired(now: secondDeadline, emit: emit)
+    }
+    XCTAssertTrue(events.isEmpty)
+    XCTAssertEqual(harness.core.state, .closed)
+  }
 }

@@ -98,9 +98,11 @@ final class TcpControlTests: XCTestCase {
       XCTAssertEqual(covered, 100)
       XCTAssertEqual(table.outstandingUnits, 100)
 
-      XCTAssertNil(table.detectRackLosses(
+      let detection = table.detectRackLosses(
         deliveredSent: 2_000, deliveredEnd: TcpSequenceNumber(300),
-        roundTripTime: 100, reorderingWindow: 0, now: 2_101))
+        roundTripTime: 100, reorderingWindow: 0, now: 2_101)
+      XCTAssertEqual(detection.newlyLostUnits, 100)
+      XCTAssertEqual(detection.newlyLostFlights, 1)
       guard let lost = table.firstLost() else { return XCTFail("RACK did not mark the earlier flight lost") }
       XCTAssertEqual(lost.flight.sequence, TcpSequenceNumber(100))
       XCTAssertTrue(table.noteRetransmission(index: lost.index, now: 3_000, timestamp: nil))
