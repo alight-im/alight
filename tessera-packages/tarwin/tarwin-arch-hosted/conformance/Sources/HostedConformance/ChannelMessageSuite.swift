@@ -441,39 +441,33 @@ private func channelCopyOnWriteOwnershipHold() -> Bool {
   return empty.status == .shouldWait
 }
 
-/// `objects.channel-message-semantics`: bounded FIFO transport, byte quota,
-/// exact handle transfer, validation without consumption, peer-close drain
-/// and copy-on-write ownership through the production channel pair.
+/// `ipc.channel`: bounded FIFO transport, byte quota, exact handle
+/// transfer, validation without consumption, peer-close drain and
+/// copy-on-write ownership through the production channel pair.
 func makeChannelMessageCase() -> HostedCase {
   HostedCase(
-    key: "objects.channel-message-semantics", suite: HostedSuiteName.objectsIPC,
+    key: "ipc.channel", suite: HostedSuiteName.objectsIPC,
     title: "channel FIFO, handles, peer close and copy-on-write messages"
   ) { context in
     guard let outcome = context.onCPU(0, {
       () -> HostedCaseOutcome in
-      var rows: [String] = []
       var failures: [String] = []
-      ipcEvidence(
-        &rows, &failures, behavior: "fifo-byte-quota-wrap-and-signals",
-        passed: channelFIFOByteQuotaAndSignalsHold(),
-        detail: "ordering, quota, wrap or signal state wrong", family: "channel-message")
-      ipcEvidence(
-        &rows, &failures, behavior: "handles-move-exactly-once-atomically",
-        passed: channelHandlesMoveExactlyOnceAndAtomicallyHold(),
-        detail: "handle transfer moved partially or not exactly once", family: "channel-message")
-      ipcEvidence(
-        &rows, &failures, behavior: "validation-and-peer-close-drain",
-        passed: channelValidationAndPeerCloseDrainHold(),
-        detail: "admission consumed input or peer close did not drain", family: "channel-message")
-      ipcEvidence(
-        &rows, &failures, behavior: "copy-on-write-snapshot-exactly-once",
-        passed: channelCopyOnWriteOwnershipHold(),
-        detail: "snapshot bytes, queue ownership or release wrong", family: "channel-message")
-      if failures.isEmpty {
+      if !channelFIFOByteQuotaAndSignalsHold() { failures.append("fifo-byte-quota-wrap-and-signals") }
+      if !channelHandlesMoveExactlyOnceAndAtomicallyHold() {
+        failures.append("handles-move-exactly-once-atomically")
+      }
+      if !channelValidationAndPeerCloseDrainHold() { failures.append("validation-and-peer-close-drain") }
+      if !channelCopyOnWriteOwnershipHold() { failures.append("copy-on-write-snapshot-exactly-once") }
+      let passed = failures.isEmpty && context.machine.frameFaultCount == 0
+      let rows = [
+        "object-ipc-behavior\tchannel-semantics\t\(passed ? "completed-passed" : "completed-failed")"
+      ]
+      if passed {
         return .passed(
           "FIFO quota, exact handle motion, validation, peer-close drain and copy-on-write ownership held",
           rows: rows)
       }
+      if context.machine.frameFaultCount != 0 { failures.append("machine-frame-faults") }
       return .failed(failures.joined(separator: ","), rows: rows)
     })
     else { return .notVerified("the machine refused the cpu entry") }
