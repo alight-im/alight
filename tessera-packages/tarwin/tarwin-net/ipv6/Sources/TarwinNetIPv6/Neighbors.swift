@@ -415,10 +415,8 @@ public struct NeighborCache {
     return index.flow(of: id)?.local
   }
 
-  /// Put `slot` at the end of the stale list; it has no deadline there.
-  private func goStale(_ slot: Int) {
-    timers.disarm(UInt64(slot))
-    setState(slot, .stale)
+  /// Put `slot` at the end of the stale list without changing its state.
+  private func appendStaleList(_ slot: Int) {
     let e = entry(slot)
     words[e + 2] = words[2]
     words[e + 3] = 0
@@ -426,6 +424,13 @@ public struct NeighborCache {
       words[entry(Int(words[2]) - 1) + 3] = UInt64(slot + 1)
     }
     words[2] = UInt64(slot + 1)
+  }
+
+  /// Put `slot` at the end of the stale list; it has no deadline there.
+  private func goStale(_ slot: Int) {
+    timers.disarm(UInt64(slot))
+    setState(slot, .stale)
+    appendStaleList(slot)
   }
 
   /// Take a STALE `slot` off the stale list.
@@ -599,6 +604,33 @@ public struct NeighborCache {
   /// pending deadline. STALE has no timer until traffic uses it, exactly
   /// as RFC 4861 specifies.
   public func nextDeadline() -> UInt64? { timers.nextDeadline() }
+
+  /// Install link-address evidence that is not a solicited reachability
+  /// confirmation, such as the target link-layer option of a validated
+  /// ICMPv6 Redirect. RFC 4861 uses that evidence as address resolution,
+  /// not as proof of bidirectional reachability: a new or changed mapping
+  /// becomes STALE, while an unchanged stronger state is left alone. False,
+  /// changing nothing, for an unusable neighbor or link address, a backward
+  /// clock, or a full cache with nothing it may evict.
+  @discardableResult
+  public func learn(_ ip: NetAddress, mac peer: LinkAddress, now: UInt64) -> Bool {
+    guard now >= words[0], usable(ip, now: now), peer.isUnicast, peer != link.mac else {
+      return false
+    }
+    words[0] = now
+    if let slot = slot(of: ip) {
+      if mac(slot) == peer { return true }
+      if state(slot) != .stale { goStale(slot) }
+      words[entry(slot)] = peer.value | Self.hasMac | 2 << 48  // STALE, no probes sent
+      return true
+    }
+    if index.count == limit { guard evict(now: now) else { return false } }
+    guard let id = index.insert(key(ip)), let slot = index.slot(of: id) else { return false }
+    words[entry(slot)] = peer.value | Self.hasMac | 2 << 48  // STALE, no probes sent
+    words[entry(slot) + 1] = 0
+    appendStaleList(slot)
+    return true
+  }
 
   /// A wire-level solicited reply confirms reachability. Confirmations
   /// are accepted only while resolution or probing is outstanding; an
