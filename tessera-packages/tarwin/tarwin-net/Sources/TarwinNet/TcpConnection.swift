@@ -193,6 +193,11 @@ public struct TcpConnection: ~Copyable {
   /// unacknowledged. Nil (the default) means no ceiling: the retry budget
   /// alone bounds the connection, as before.
   public var userTimeout: UInt64?
+  /// EndpointInfo counters (§15.2): application-level payload bytes.
+  /// bytesSent counts what write/enqueue accepted from the application —
+  /// retransmission never inflates it; bytesReceived counts what read
+  /// delivered. FIN/SYN carry no payload and count nothing.
+  public private(set) var bytesSent: UInt64 = 0, bytesReceived: UInt64 = 0
   /// Time of the last admitted input segment; probes measure idleness from
   /// any sign of peer life, never from our own output.
   private var lastInput: UInt64 = 0
@@ -412,10 +417,12 @@ public struct TcpConnection: ~Copyable {
     if peerWindow == 0, payload > 0, let byte = bytes.first {
       deferred = .byte(byte)
       updatePersist(now)
+      bytesSent += 1
       return 1
     }
     let n = min(sendAllowance, payload, bytes.count)
     guard n > 0, start(0x18, Array(bytes.prefix(n)), now, emit) else { return 0 }
+    bytesSent += UInt64(n)
     return n
   }
   public mutating func finish(at now: UInt64, emit: ([UInt8]) -> Bool) -> Bool {
@@ -451,6 +458,7 @@ public struct TcpConnection: ~Copyable {
     guard state != .reset, state != .timedOut else { return 0 }
     let n = rx.read(upTo: upTo, copy: copy)
     if n > 0 && !rx.acknowledgement.finished { ackPending = true }
+    bytesReceived += UInt64(n)
     return n
   }
   private mutating func sample(_ elapsed: UInt64) {
@@ -910,6 +918,7 @@ public struct TcpConnection: ~Copyable {
     if bytes.isEmpty { return }
     let fresh = output.isEmpty
     output.append(contentsOf: bytes)
+    bytesSent += UInt64(bytes.count)
     if flags & 2 == 0 || flags & 1 != 0 || output.count == outputLimit {
       corkUntil = nil
     } else if fresh, corkSmallWrites {
