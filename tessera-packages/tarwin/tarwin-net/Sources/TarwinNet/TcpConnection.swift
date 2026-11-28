@@ -250,6 +250,11 @@ public struct TcpConnection: ~Copyable {
   private var multipath: MpHandshake?
   /// Passive-side negotiation when accepted through a multipath listener.
   private var mpPassive: MpResponder?
+  /// Validated passive join admission, when this connection is a joined
+  /// subflow. Composition reads the peer's backup request and address id
+  /// for session bookkeeping; arming stays composition-driven because the
+  /// session's IDSNs live above the connection.
+  private var mpJoinPassive: MpJoinResponder?
   /// Active MP_JOIN machine when this connection is a new subflow of an
   /// existing session. Mutually exclusive with MP_CAPABLE negotiation.
   private var mpJoin: MpJoinHandshake?
@@ -331,9 +336,11 @@ public struct TcpConnection: ~Copyable {
   init?(
     accepted path: TcpPath, localNext: UInt32, peer: TcpPeerSyn, capacity: Int,
     timestampOffset: UInt32?, now: UInt64, control: TcpControlLaw = .bbr,
-    multipathResponder: MpResponder? = nil
+    multipathResponder: MpResponder? = nil,
+    multipathJoinResponder: MpJoinResponder? = nil
   ) {
     mpPassive = multipathResponder
+    mpJoinPassive = multipathJoinResponder
     mpSendBase = localNext
     mpRecvBase = peer.sequence &+ 1
     if control == .prague { prague = PragueControl(initialCwndSegments: 2) }
@@ -672,6 +679,14 @@ public struct TcpConnection: ~Copyable {
   }
   /// Join handshake outcome for composition/tests.
   public var multipathJoinOutcome: MpJoinHandshake.Outcome? { mpJoin?.outcome }
+  /// Passive join admission: the peer's backup request from its MP_JOIN
+  /// SYN, nil when this is not a joined subflow or the join never
+  /// validated. Composition feeds it to the session scheduler — the
+  /// sender asked that we prefer other subflows for data we send.
+  public var multipathJoinPeerBackup: Bool? {
+    guard let mpJoinPassive, mpJoinPassive.outcome == .joined else { return nil }
+    return mpJoinPassive.peerBackup
+  }
 
   /// Install a scheduler-assigned mapping and switch the connection to
   /// session mode: emission from here on consults the table only. Must

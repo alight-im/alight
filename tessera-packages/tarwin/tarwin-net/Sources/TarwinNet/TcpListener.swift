@@ -181,7 +181,8 @@ public struct TcpListener: ~Copyable {
         var c = TcpConnection(
           accepted: path, localNext: p.ack, peer: e.peer, capacity: capacity,
           timestampOffset: e.offset, now: now, control: control,
-          multipathResponder: responder), c.input(p, at: now, admit: { _ in true })
+          multipathResponder: responder, multipathJoinResponder: joinResponder),
+        c.input(p, at: now, admit: { _ in true })
       else { return .ignored }
       entries.remove(at: i)
       return .established(c)

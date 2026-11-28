@@ -279,6 +279,10 @@ public struct MpJoinResponder {
   private let nonce: UInt32, addressId: UInt8, backup: Bool
   private var peerNonce: UInt32?
   private var peerAddressId: UInt8 = 0
+  /// The initiator's backup request from the SYN: it asks that this
+  /// subflow be treated as backup for data WE send (RFC 8684 §3.2).
+  /// Composition feeds it to the session scheduler at attach time.
+  public private(set) var peerBackup = false
 
   /// Keys come from the session registry entry the receiver token resolved
   /// to — composition validates token/key consistency at lookup time, so
@@ -305,6 +309,7 @@ public struct MpJoinResponder {
     }
     self.peerNonce = peerNonce
     peerAddressId = join.addressId
+    peerBackup = join.backup
   }
 
   /// MP_JOIN body for the SYN/ACK: this host's truncated HMAC proof and
