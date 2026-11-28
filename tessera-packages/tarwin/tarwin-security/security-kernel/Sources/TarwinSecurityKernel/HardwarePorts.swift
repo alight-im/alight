@@ -55,7 +55,8 @@ public struct ProtectedAliasSlot {
   /// The page-aligned address the entry translates. No other CPU's alias
   /// and nothing else is mapped there.
   let address: UInt
-  /// One more than the open page of the run; zero when closed.
+  /// One more than the open page of the run; zero when closed, and -1 when
+  /// a failed open or close leaves the mechanism in uncertain state.
   var open: Int
 
   public init(entry: UnsafeMutablePointer<UInt64>, address: UInt) {
@@ -130,15 +131,27 @@ public struct AliasProtectedMemoryPort<Hardware: ProtectedAliasHardware>: Protec
     else { return false }
     let page = word / pageWordCount
     slot.pointee.entry.pointee = hardware.writableLeaf(physical: frames[page])
-    guard hardware.aliasPublished(address: slot.pointee.address) else {
-      slot.pointee.entry.pointee = 0
-      // Whatever this CPU may have cached is removed before anything else
-      // runs here; when even that fails the alias counts as left open.
-      if !hardware.aliasWithdrawn(address: slot.pointee.address) { slot.pointee.open = page + 1 }
-      return false
-    }
+    guard hardware.aliasPublished(address: slot.pointee.address) else { return false }
     slot.pointee.open = page + 1
     return true
+  }
+
+  public func settleOpenFailure(forWord word: Int) -> Bool {
+    guard word >= 0, word < wordCount, let slot = slot() else { return true }
+    // A positive page belongs to an outer write whose open succeeded; the
+    // failed nested open never changed it. A negative marker is itself the
+    // uncertain state, so this failure did nothing to settle it.
+    guard slot.pointee.open == 0 else { return slot.pointee.open > 0 }
+    // If no valid entry remains, the failed open never reached translation
+    // hardware in a way it has to withdraw.
+    guard slot.pointee.entry.pointee != 0 else { return true }
+    slot.pointee.entry.pointee = 0
+    if hardware.aliasWithdrawn(address: slot.pointee.address) { return true }
+    // The unknown translation must never become a usable writable alias by
+    // accident: no positive open page means `store` can never pass for it,
+    // while a later close can still retry the withdrawal.
+    slot.pointee.open = -1
+    return false
   }
 
   public func store(_ word: Int, _ value: UInt64) -> Bool {
@@ -164,8 +177,9 @@ public struct AliasProtectedMemoryPort<Hardware: ProtectedAliasHardware>: Protec
 /// A protection key or permission overlay that refuses kernel writes to the
 /// protected pages until the calling CPU lifts it.
 public protocol ProtectionKeyHardware: ProtectedPortProcessor {
-  /// Let the calling CPU, and no other, write the protected pages. False,
-  /// with writes still refused, when the register did not take the value.
+  /// Let the calling CPU, and no other, write the protected pages. False
+  /// when the port cannot prove writes are still refused; settling the
+  /// failed open decides whether that uncertainty is fatal.
   func openWrites() -> Bool
   /// Refuse the calling CPU's writes to the protected pages again. False
   /// when they may still be allowed.
@@ -178,7 +192,8 @@ public struct KeyedProtectedMemoryPort<Hardware: ProtectionKeyHardware>: Protect
   public let wordCount: Int
   /// The run through its only mapping, which the key guards.
   private let words: UnsafeMutablePointer<UInt64>
-  /// Per CPU, one more than the open page of the run; zero when closed.
+  /// Per CPU, one more than the open page of the run; zero when closed,
+  /// and -1 when a failed open or close leaves the key in uncertain state.
   private let open: UnsafeMutableBufferPointer<Int>
 
   /// A port over `pageCount` pages at `words`. `open` (uninitialized, one
@@ -223,12 +238,19 @@ public struct KeyedProtectedMemoryPort<Hardware: ProtectionKeyHardware>: Protect
 
   public func openAlias(forWord word: Int) -> Bool {
     guard word >= 0, word < wordCount, let cpu = cpu(), open[cpu] == 0 else { return false }
-    guard hardware.openWrites() else {
-      if !hardware.closeWrites() { open[cpu] = word / pageWordCount + 1 }
-      return false
-    }
+    guard hardware.openWrites() else { return false }
     open[cpu] = word / pageWordCount + 1
     return true
+  }
+
+  public func settleOpenFailure(forWord word: Int) -> Bool {
+    guard word >= 0, word < wordCount, let cpu = cpu() else { return true }
+    // As in the alias port, a positive page belongs to an outer write and
+    // must not be closed here; a negative marker is still uncertain.
+    guard open[cpu] == 0 else { return open[cpu] > 0 }
+    if hardware.closeWrites() { return true }
+    open[cpu] = -1
+    return false
   }
 
   public func store(_ word: Int, _ value: UInt64) -> Bool {
