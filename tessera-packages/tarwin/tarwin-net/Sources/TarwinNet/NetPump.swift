@@ -475,6 +475,62 @@ public final class NetPump {
     return .packets(packets)
   }
 
+  /// What a coalesced receive train became.
+  public enum TrainInput: Equatable {
+    /// Not a parseable train frame.
+    case invalid
+    /// Split into per-endpoint datagrams; the count is datagrams offered to
+    /// mailboxes. Individual admissions vary (queued, full, ignored) and
+    /// loss is ordinary UDP semantics.
+    case split(Int)
+  }
+
+  /// Ingress GRO split: a driver with receive offload delivers one frame
+  /// whose UDP payload is a train of datagrams — interior slices exactly
+  /// `segmentSize`, only the last short. Each slice is re-headed as an
+  /// independent wire packet (fresh length and checksum, same tuple) and
+  /// admitted through the ordinary mailbox demux. Composition calls this
+  /// only when the driver reported a coalesced frame; singleton traffic
+  /// uses inputDatagram directly.
+  @discardableResult
+  public func inputDatagramTrain(
+    _ packet: [UInt8], segmentSize: Int, interface: UInt32, epoch: UInt64, at now: UInt64,
+    permit: (UInt64, UInt32, [UInt8]) -> Bool
+  ) -> TrainInput {
+    guard segmentSize > 0, packet.count >= 28 else { return .invalid }
+    let v4 = packet[0] == 0x45
+    guard v4 || packet[0] >> 4 == 6 else { return .invalid }
+    let ipHeader = v4 ? 20 : 40
+    guard packet.count >= ipHeader + 8 else { return .invalid }
+    let width = v4 ? 4 : 16
+    let addrStart = v4 ? 12 : 8
+    let source = Array(packet[addrStart..<addrStart + width])
+    let destination = Array(packet[addrStart + width..<addrStart + 2 * width])
+    let sport = UInt16(word(packet, ipHeader))
+    let dport = UInt16(word(packet, ipHeader + 2))
+    let payloadStart = ipHeader + 8
+    let total = packet.count - payloadStart
+    guard total > 0, dport != 0 else { return .invalid }
+    let hops = v4 ? packet[8] : packet[7]
+    let route = UdpRoute(
+      family: v4 ? .v4 : .v6, source: source, destination: destination,
+      sourcePort: sport, destinationPort: dport, hops: hops, mtu: 65535)
+    var offset = 0
+    var count = 0
+    while offset < total {
+      let remaining = total - offset
+      let n = min(segmentSize, remaining)
+      // A short interior slice is never valid in a train.
+      guard n == segmentSize || offset + n == total else { return .invalid }
+      let slice = Array(packet[payloadStart + offset..<payloadStart + offset + n])
+      guard case .packet(let datagram) = udpOutput(route, slice) else { return .invalid }
+      _ = inputDatagram(datagram, interface: interface, epoch: epoch, at: now, permit: permit)
+      count += 1
+      offset += n
+    }
+    return .split(count)
+  }
+
   /// Shape a UDP flow's departure spacing (bytes per second). Zero — the
   /// default — means unpaced. Composition policy decides which flows earn
   /// shaping; the transport offers none on its own.

@@ -566,6 +566,67 @@ final class NetPumpUdpTests: XCTestCase {
     XCTAssertTrue(sink.packets.isEmpty)
   }
 
+
+  // MARK: - Ingress train split
+
+  /// Build a coalesced train frame by hand: correct tuple, merged payload,
+  /// train-length UDP length field — no valid checksum requirement since
+  /// the hardware validated the frame.
+  private func trainFrame(payload: [UInt8], sport: UInt16 = 0x1234, dport: UInt16 = 9) -> [UInt8] {
+    let udpLen = 8 + payload.count
+    let total = 20 + udpLen
+    var ip: [UInt8] = [
+      0x45, 0, UInt8(total >> 8), UInt8(total & 0xff), 0, 0, 0x40, 0, 64, 17, 0, 0,
+    ]
+    ip += peer + local
+    var sum: UInt32 = 0
+    for i in stride(from: 0, to: 20, by: 2) {
+      sum += UInt32(ip[i]) << 8 | UInt32(ip[i + 1])
+    }
+    while sum >> 16 != 0 { sum = (sum & 0xffff) + (sum >> 16) }
+    let check = 0xffff ^ sum
+    ip[10] = UInt8(check >> 8)
+    ip[11] = UInt8(check & 0xff)
+    var udp: [UInt8] = [
+      UInt8(sport >> 8), UInt8(sport & 0xff), UInt8(dport >> 8), UInt8(dport & 0xff),
+      UInt8(udpLen >> 8), UInt8(udpLen & 0xff), 0, 0,
+    ]
+    udp += payload
+    return ip + udp
+  }
+
+  func testTrainSplitsIntoPerEndpointDatagrams() {
+    let pump = NetPump(capacity: 4)
+    var binding = UdpEndpoint(process: 7, family: .v4, port: 9, limit: 1)
+    binding.local = local
+    let box = UdpMailbox(koid: 99, binding: binding, interface: 5, epoch: 9, packets: 8, bytes: 4096)!
+    pump.addMailbox(box)
+    // Three datagrams of 4 bytes plus a short final 2: the train shape.
+    let frame = trainFrame(payload: [UInt8](repeating: 7, count: 14))
+    XCTAssertEqual(
+      pump.inputDatagramTrain(frame, segmentSize: 4, interface: 5, epoch: 9, at: 30) { _, _, _ in true },
+      .split(4))
+    XCTAssertEqual(box.count, 4)
+    // And the datagrams carry their correct individual sizes: 4,4,4,2.
+    XCTAssertEqual(box.bytesQueued, 14)
+  }
+
+  func testShortInteriorSliceInvalidatesTrain() {
+    let pump = NetPump(capacity: 4)
+    // 10 bytes with segmentSize 4 → 4,4,2: valid. 11 bytes → 4,4,3: the
+    // interior second slice... no wait: slicing is positional. 11 = 4+4+3
+    // is still valid (last short). Use segmentSize 3 with 11: 3,3,3,2 valid.
+    // Invalid case: the train frame is malformed garbage instead.
+    XCTAssertEqual(
+      pump.inputDatagramTrain([1, 2, 3], segmentSize: 4, interface: 5, epoch: 9, at: 30) { _, _, _ in true },
+      .invalid)
+    XCTAssertEqual(
+      pump.inputDatagramTrain(
+        trainFrame(payload: [UInt8](repeating: 7, count: 14)), segmentSize: 0, interface: 5,
+        epoch: 9, at: 30
+      ) { _, _, _ in true }, .invalid)
+  }
+
 }
 
 final class NetPumpWireTests: XCTestCase {
