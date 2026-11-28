@@ -999,6 +999,11 @@ let hostSuiteEntries: [HostSuiteEntry] = [
     relatedCases: ["train.kernel-profile"],
     requirements: [.qemu]),
   HostSuiteEntry(
+    script: "probe.rv64.user-mode-entry", suite: "platform",
+    path: "tarwin-arch-rv64/tests/UserModeEntryProbe/run.sh",
+    relatedCases: ["train.kernel-profile"],
+    requirements: [.qemu]),
+  HostSuiteEntry(
     script: "probe.rv64.live-translation", suite: "memory",
     path: "tarwin-arch-rv64/tests/LiveTranslationProbe/run.sh",
     relatedCases: ["memory.large-pages"],
@@ -1040,6 +1045,11 @@ let hostSuiteEntries: [HostSuiteEntry] = [
   HostSuiteEntry(
     script: "probe.x64.kernel-entry", suite: "platform",
     path: "tarwin-arch-x64/tests/KernelEntryProbe/run.sh",
+    relatedCases: ["train.kernel-profile"],
+    requirements: [.qemu]),
+  HostSuiteEntry(
+    script: "probe.x64.syscall-entry", suite: "platform",
+    path: "tarwin-arch-x64/tests/SyscallEntryProbe/run.sh",
     relatedCases: ["train.kernel-profile"],
     requirements: [.qemu]),
   HostSuiteEntry(
