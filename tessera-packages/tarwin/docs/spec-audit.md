@@ -1,4 +1,18 @@
 # Tarwin specification audit
+Round 111, at 15580: fold the Tarwin-affecting landed changes of 15558
+to 15579 (15557 and 15580 were this audit's own landings). They are 15559
+(the lock-order live depth audit; section 15), 15561 (every subsystem
+test target wired into the host conformance registry; section 34), 15570
+(scheduler energy-coordinator composition tests; section 12), 15571 (the
+tvmm block writeback configuration; section 24), 15572 (the per-process
+system-call range through the call layer, EX-199; section 10), 15575
+(fault containment during driver-restart startup; section 19) and 15576
+(the architectural deadline adapters; section 17). The other sequences of
+the interval have no Tarwin implementation change in their landed paths.
+Sequences from 15581 remain unaudited. Run here: nothing; every fold is
+read-only source evidence. No status word changed. No specification text
+changed.
+
 Round 110, at 15557: fold the Tarwin-affecting landed changes of 15527
 to 15556 (15557 is this round's own landing of round 109). They are 15527
 (verified probe loading; section 27), 15534 (block QoS queue submission;
@@ -6540,6 +6554,13 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
 
 ### §10 System calls — Mechanism
 
+- Folded at 15580 (the change of 15572, EX-199; read, not run), §10.1.
+  The call layer now carries the per-process system-call range: process
+  creation admits the range and the call context enforces it
+  (`tarwin-syscall/providers/Sources/TarwinCallKernel/ProcessCreation.swift`,
+  `CallContext.swift`). Host-tested composition; no linked kernel
+  dispatches through it. No status change.
+
 - Folded at 15557 (the change of 15545; read, not run), §10.1. The
   syscall edge package now pins completion error exactness: completion
   wire kinds form one closed enumeration with exact issue reporting
@@ -7851,6 +7872,12 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   only at 13194 (section 38).
 
 ### §12 Scheduling — Mechanism
+
+- Folded at 15580 (the change of 15570; read, not run), §12.6 evidence.
+  The energy coordinator's composition tests now cover thermal-pressure
+  ordering, escalation and recovery
+  (`tarwin-sched/energy/Tests/TarwinSchedEnergyTests/EnergyCoordinatorTests.swift`).
+  Test evidence only; no mechanism changed. No status change.
 
 - Folded at 15557 (the change of 15549; read, not run), §12.6 with
   §26.4. The kernel-composed scheduler itself now reacts to thermal
@@ -9952,6 +9979,12 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
 
 ### §15 Synchronization — Mechanism
 
+- Folded at 15580 (the change of 15559; read, not run), §15.1. The
+  advanced package's lock-order depth tracking now audits live depth
+  (`tarwin-sync/advanced/Sources/TarwinSyncAdvanced/LockOrderDepth.swift`).
+  The standing gap — no kernel image records an order, nothing outside
+  tests installs the validator — is unchanged. No status change.
+
 - Folded at 15526 (the changes of 15439, 15475 and 15520; read, not
   run), §15.1 and §15.2. The new `tarwin-sync/advanced` package holds
   the bounded-reader seqlock — a retry-bounded read that falls back to
@@ -11207,6 +11240,12 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   reference-device latency gaps stand. Status unchanged.
 
 ### §17 Time and timers — Partial
+
+- Folded at 15580 (the change of 15576; read, not run), §17.1. The
+  deep-timekeeping package gains the architectural deadline adapters
+  (`tarwin-time/deep/Sources/TarwinTimeDeep/ArchitectureTimers.swift`),
+  binding the lane mechanism to the per-architecture timer hardware
+  shapes. Host-tested mechanism. No status change.
 
 - Folded at 15526 (the change of 15507; read, not run), §17.1. The
   deep-timekeeping package gains per-CPU timer lanes with exact keys,
@@ -12476,6 +12515,13 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   running §18.3/§23.1 path. Status unchanged.
 
 ### §19 Device access and the kernel side of DeviceKit — Partial
+
+- Folded at 15580 (the change of 15575; read, not run), §19.2. The
+  driver-restart orchestrator now contains faults raised during restart
+  startup, so a faulting driver does not take the restart composition
+  with it
+  (`tarwin-device/restart/Sources/TarwinDeviceRestart/Orchestrator.swift`).
+  Host tests only. No status change.
 
 - Folded at 15526 (the changes of 15457, 15506 and 15515; read, not
   run), §19.2. PCI power management is the PCI half of
@@ -17151,6 +17197,11 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   remain unproven end to end.
 
 ### §24 The reference virtual machine monitor — Partial
+
+- Folded at 15580 (the change of 15571; read, not run), §24.2. The tvmm
+  virtio-block model gains writeback configuration
+  (`tvmm/devices/Sources/TVMMDevices/Block.swift`). Host-tested
+  device-model composition. No status change.
 
 - Folded at 15557 (the change of 15554; read, not run), §24.2. tvmm's
   device models gain virtio-input
@@ -23927,6 +23978,13 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   status change.
 
 ### §34 Conformance and performance — Gap
+
+- Folded at 15580 (the change of 15561; read, not run). Every subsystem
+  test target is now wired into the host conformance registry
+  (`conformance/Sources/HostSuites/Registry.swift`), so the host suites
+  enumerate the subsystem evidence rather than a hand-picked subset.
+  Host-side evidence only; the reference-device gate stands unmet. No
+  status change.
 
 - Folded at 15526 (the changes of 15461, 15462, 15463, 15481, 15501,
   15523, 15451 and 15503; read, not run). The conformance guest's
