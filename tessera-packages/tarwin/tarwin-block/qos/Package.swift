@@ -14,13 +14,18 @@ let package = Package(
   products: [
     .library(name: "TarwinBlockQos", targets: ["TarwinBlockQos"])
   ],
-  dependencies: [.package(name: "TarwinBlock", path: "..")],
+  dependencies: [
+    .package(name: "TarwinBlock", path: ".."),
+    .package(name: "tarwin-device", path: "../../tarwin-device"),
+    .package(name: "tarwin-ipc", path: "../../tarwin-ipc"),
+  ],
   targets: [
     .target(
       name: "TarwinBlockQos",
       dependencies: [
         .product(name: "TarwinBlock", package: "TarwinBlock"),
         .product(name: "TarwinBlockWire", package: "TarwinBlock"),
+        .product(name: "TarwinIoCompletion", package: "tarwin-device"),
       ], swiftSettings: [.strictMemorySafety()]),
     .testTarget(
       name: "TarwinBlockQosTests",
@@ -28,5 +33,7 @@ let package = Package(
         "TarwinBlockQos",
         .product(name: "TarwinBlock", package: "TarwinBlock"),
         .product(name: "TarwinBlockWire", package: "TarwinBlock"),
+        .product(name: "TarwinIoCompletion", package: "tarwin-device"),
+        .product(name: "TarwinIPC", package: "tarwin-ipc"),
       ], path: "Tests/TarwinBlockQosTests"),
   ])
