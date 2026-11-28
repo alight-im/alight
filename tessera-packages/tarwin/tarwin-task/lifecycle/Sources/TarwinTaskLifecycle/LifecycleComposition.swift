@@ -59,7 +59,7 @@ public enum LifecycleTerminationDisposition: Equatable, Sendable {
   case unowned
 }
 
-public protocol LifecyclePolicyConsumer {
+public protocol LifecyclePolicyConsumer: ~Copyable {
   @_semantics("tarwin.context.any")
   mutating func apply(_ policy: LifecycleProcessPolicy, process: UInt64)
   @_semantics("tarwin.context.any")

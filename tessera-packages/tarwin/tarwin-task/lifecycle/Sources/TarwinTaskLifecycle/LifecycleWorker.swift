@@ -17,6 +17,15 @@ public struct LifecycleWorkerReport: Sendable, Equatable {
   }
 }
 
+/// The policy consumer of a worker whose kernel has no scheduler/I/O
+/// projection listener. This is explicit rather than a missing consumer:
+/// composition tests and bootstrap fragments use it, while a full kernel
+/// passes its real consumer to the consumer-taking rounds below.
+private struct LifecycleDroppedPolicyConsumer: LifecyclePolicyConsumer {
+  mutating func apply(_ policy: LifecycleProcessPolicy, process: UInt64) {}
+  mutating func remove(process: UInt64) {}
+}
+
 /// The sleepable worker edge of task lifecycle composition. Interrupts and
 /// call paths only enqueue level state; this worker is the one place that
 /// drains standing projections, resolves deferred job-footprint violations
@@ -45,15 +54,19 @@ where Machine.MemoryLock == Lock {
     unsafe self.machine = machine
   }
 
-  /// Run one round. `maximum` bounds each intrusive queue independently;
+  /// Run one round, publishing every standing projection the drain applies
+  /// to `consumer`. `maximum` bounds each intrusive queue independently;
   /// memory settle itself is the memory manager's pending-work edge. Memory
   /// teardown completions reach the registry through
   /// `MemoryCallMachine.addressSpaceReleased` rather than a return count.
   @_semantics("tarwin.context.sleepable")
   @discardableResult
-  public mutating func run(maximum: Int) -> LifecycleWorkerReport {
+  public mutating func run<Consumer: LifecyclePolicyConsumer>(
+    maximum: Int, consumer: inout Consumer
+  ) -> LifecycleWorkerReport {
     var report = LifecycleWorkerReport()
-    report.standing = unsafe registry.pointee.drainStandingKicks(tasks: tasks, maximum: maximum)
+    report.standing = unsafe registry.pointee.drainStandingKicks(
+      tasks: tasks, maximum: maximum, consumer: &consumer)
     report.footprintViolations = unsafe registry.pointee.drainFootprintViolations(
       tasks: tasks, maximum: maximum, machine: machine)
     unsafe KernelMemorySpace<Lock>.settle(memory, machine: machine)
@@ -61,25 +74,44 @@ where Machine.MemoryLock == Lock {
     return report
   }
 
-  /// Run rounds until no lifecycle-owned work remains or `maximumRounds` is
-  /// exhausted. The round cap is part of the worker contract: there is no
-  /// hidden unbounded loop in the kernel composition.
+  /// Run one round without a policy listener. This preserves the bootstrap
+  /// form of the worker; production composition uses the consumer-taking
+  /// round so scheduler and I/O state cannot silently diverge from the
+  /// standing lifecycle applies to memory pressure.
   @_semantics("tarwin.context.sleepable")
   @discardableResult
-  public mutating func runUntilIdle(maximum: Int, maximumRounds: Int) -> LifecycleWorkerReport {
+  public mutating func run(maximum: Int) -> LifecycleWorkerReport {
+    var dropped = LifecycleDroppedPolicyConsumer()
+    return unsafe run(maximum: maximum, consumer: &dropped)
+  }
+
+  private mutating func accumulate(
+    _ round: LifecycleWorkerReport, into total: inout LifecycleWorkerReport
+  ) {
+    total.memorySettlePasses += round.memorySettlePasses
+    total.standing.popped += round.standing.popped
+    total.standing.applied += round.standing.applied
+    total.standing.missing += round.standing.missing
+    total.footprintViolations.popped += round.footprintViolations.popped
+    total.footprintViolations.resolved += round.footprintViolations.resolved
+    total.footprintViolations.terminationRequested += round.footprintViolations.terminationRequested
+    total.footprintViolations.missing += round.footprintViolations.missing
+  }
+
+  /// Run consumer-publishing rounds until no lifecycle-owned work remains or
+  /// `maximumRounds` is exhausted. The round cap is part of the worker
+  /// contract: there is no hidden unbounded loop in the kernel composition.
+  @_semantics("tarwin.context.sleepable")
+  @discardableResult
+  public mutating func runUntilIdle<Consumer: LifecyclePolicyConsumer>(
+    maximum: Int, maximumRounds: Int, consumer: inout Consumer
+  ) -> LifecycleWorkerReport {
     var total = LifecycleWorkerReport()
     var rounds = 0
     while rounds < maximumRounds {
-      let round = unsafe run(maximum: maximum)
+      let round = unsafe run(maximum: maximum, consumer: &consumer)
       rounds += 1
-      total.memorySettlePasses += 1
-      total.standing.popped += round.standing.popped
-      total.standing.applied += round.standing.applied
-      total.standing.missing += round.standing.missing
-      total.footprintViolations.popped += round.footprintViolations.popped
-      total.footprintViolations.resolved += round.footprintViolations.resolved
-      total.footprintViolations.terminationRequested += round.footprintViolations.terminationRequested
-      total.footprintViolations.missing += round.footprintViolations.missing
+      unsafe accumulate(round, into: &total)
       if !(round.standing.remaining || round.footprintViolations.remaining) {
         total.standing.remaining = false
         total.footprintViolations.remaining = false
@@ -89,5 +121,15 @@ where Machine.MemoryLock == Lock {
     total.standing.remaining = unsafe registry.pointee.hasStandingKicks()
     total.footprintViolations.remaining = unsafe registry.pointee.hasFootprintViolations()
     return total
+  }
+
+  /// The no-listener form of `runUntilIdle`, for bootstrap fragments that
+  /// deliberately have no scheduler/I/O projection.
+  @_semantics("tarwin.context.sleepable")
+  @discardableResult
+  public mutating func runUntilIdle(maximum: Int, maximumRounds: Int) -> LifecycleWorkerReport {
+    var dropped = LifecycleDroppedPolicyConsumer()
+    return unsafe runUntilIdle(
+      maximum: maximum, maximumRounds: maximumRounds, consumer: &dropped)
   }
 }
