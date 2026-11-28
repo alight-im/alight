@@ -62,6 +62,21 @@ public struct EdgeWake: Equatable, Sendable {
   }
 }
 
+public enum EdgeWaitTimedPrepareResult: Equatable {
+  /// Same admission edge as `EdgeWaitPrepareResult.queued`: both condition
+  /// samples were false and the deadline had not fired when the block became
+  /// visible to timeout, cancellation and wake.
+  case queued(EdgeWaitTicket)
+  /// The condition won before commit. Its snapshot is the satisfying sample.
+  case satisfied(UInt64)
+  /// The deadline was already reached before insertion, or was reached before
+  /// the insertion became a committed scheduler block. Any insertion made
+  /// while racing the clock was retracted privately.
+  case timeout
+  case full
+  case invalid
+}
+
 public enum EdgeWaitEnd: Equatable, Sendable {
   case timeout
   case cancelled
@@ -231,6 +246,61 @@ public struct KernelEdgeWaitQueue: ~Copyable {
       _ = detach(slot, state: .ended)
       sleepers[slot].snapshot = second
       return .satisfied(second)
+    }
+    return .queued(EdgeWaitTicket(slot: slot, serial: sleepers[slot].serial))
+  }
+
+  /// Admit a waiter with a monotonic-clock deadline. `deadline == UInt64.max`
+  /// is the infinite deadline; otherwise `now() >= deadline` means the timeout
+  /// edge has fired. The clock is sampled before insertion and again before
+  /// commit, so a deadline that fires while the queue gate is held retracts
+  /// the private insertion rather than manufacturing a queued ticket whose
+  /// timer somehow completes before the scheduler has committed its block.
+  ///
+  /// Completion evidence has priority inside the commit critical section: the
+  /// second condition sample runs before the second clock sample. Thus a
+  /// satisfying publication observed there completes even if the clock has
+  /// also reached the deadline; when both edges are already folded into one
+  /// bounded arming section, reporting the satisfied condition is the safer
+  /// edge than discarding it. If the deadline had already fired at the first
+  /// clock sample, admission returns `.timeout` before insertion and never
+  /// waits for a later publication.
+  ///
+  /// `now` must be bounded, non-sleeping and non-locking, and must be the
+  /// same monotonic clock the scheduler's timer uses. Once `.queued` is
+  /// returned, the timer uses `finish(_:as:)`; the queue gate then gives the
+  /// usual exactly-once race against wake and cancellation.
+  @_semantics("tarwin.context.any")
+  public borrowing func prepareTimed(
+    thread: UInt64,
+    context: UInt64,
+    selector: UInt64 = 0,
+    deadline: UInt64,
+    now: () -> UInt64,
+    sample: () -> UInt64?
+  ) -> EdgeWaitTimedPrepareResult {
+    guard thread != 0, context != 0 else { return .invalid }
+    gate.lock()
+    defer { gate.unlock() }
+
+    if let first = sample() { return .satisfied(first) }
+    if deadline != .max, now() >= deadline { return .timeout }
+    guard let slot = takeFreeSlot() else { return .full }
+    sleepers[slot].thread = thread
+    sleepers[slot].context = context
+    sleepers[slot].selector = selector
+    sleepers[slot].snapshot = 0
+    sleepers[slot].state = EdgeWaitState.queued.rawValue
+    append(slot)
+
+    if let second = sample() {
+      _ = detach(slot, state: .ended)
+      sleepers[slot].snapshot = second
+      return .satisfied(second)
+    }
+    if deadline != .max, now() >= deadline {
+      _ = detach(slot, state: .ended)
+      return .timeout
     }
     return .queued(EdgeWaitTicket(slot: slot, serial: sleepers[slot].serial))
   }
