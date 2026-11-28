@@ -73,6 +73,10 @@ public struct BlockQueue: Equatable {
   public internal(set) var offline: Bool = false
   public internal(set) var count: Int = 0
   public internal(set) var entries: [BlockTicket] = []
+  /// §20.2 adaptive throttle accounting: decayed blocks completed per side.
+  /// Foreground is UserInitiated and above — the classes that bypass.
+  public internal(set) var bandwidthForeground: UInt64 = 0
+  public internal(set) var bandwidthBackground: UInt64 = 0
 
   func accepts(_ cmd: BlockCommand) -> Bool {
     if offline || cmd.queue >= queueCount || depth == 0 || count >= pendingLimit
@@ -100,8 +104,29 @@ public struct BlockQueue: Equatable {
     return lastId
   }
 
+  /// Device-wide foreground presence: pending or issued work at UserInitiated
+  /// or above on any hardware queue. Bandwidth belongs to the device, not to
+  /// one queue.
+  private func foregroundActive() -> Bool {
+    for index in 0..<count
+      where priority(entries[index].command.qos) >= priority(.initiated) {
+      return true
+    }
+    return false
+  }
+  /// §20.2: while foreground I/O exists, Background is throttled to a share
+  /// of device bandwidth — a floor of one eighth of completed blocks. With
+  /// no foreground the share rises unchecked; the decaying counters keep the
+  /// measurement recent rather than lifetime-average.
+  private func backgroundThrottled() -> Bool {
+    guard foregroundActive() else { return false }
+    let total = bandwidthForeground + bandwidthBackground
+    guard total > 0 else { return false }
+    return bandwidthBackground * 8 >= total
+  }
   private func next(_ queue: UInt32) -> Int? {
     if offline || queue >= queueCount { return nil }
+    let throttled = backgroundThrottled()
     var active: UInt32 = 0
     var lowInFlight = false
     for index in 0..<count {
@@ -119,6 +144,7 @@ public struct BlockQueue: Equatable {
       if t.command.queue != queue || t.state != .pending { continue }
       let qos = priority(t.command.qos)
       if qos < priority(.interactive) && lowInFlight { continue }
+      if t.command.qos == .background && throttled { continue }
       var blocked = false
       for earlier in 0..<at {
         if conflicts(entries[earlier].command, t.command)
@@ -191,6 +217,20 @@ public struct BlockQueue: Equatable {
     guard !offline, sourceEpoch == epoch, let t = lookup(id), t.command.queue == queue,
       t.state == .issued
     else { return false }
+    if t.command.blocks > 0 {
+      if t.command.qos == .background {
+        bandwidthBackground &+= t.command.blocks
+      } else if priority(t.command.qos) >= priority(.initiated) {
+        bandwidthForeground &+= t.command.blocks
+      }
+      // Decaying window: halve both sides past 2^32 total blocks, keeping
+      // the share measurement recent and the arithmetic inside 64 bits.
+      let total = bandwidthForeground + bandwidthBackground
+      if total >= 1 << 32 {
+        bandwidthForeground /= 2
+        bandwidthBackground /= 2
+      }
+    }
     forget(id)
     return true
   }
