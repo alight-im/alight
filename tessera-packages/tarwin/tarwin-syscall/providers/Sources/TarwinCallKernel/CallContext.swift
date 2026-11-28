@@ -40,6 +40,23 @@ public struct ProcessCallState: ~Copyable {
   /// outside the range — any instruction, when none was recorded — ends the
   /// process with `TARWIN-S0001` instead of reaching a provider.
   public internal(set) var systemCallRange: Range<UInt64>?
+
+  /// Record the process's LibTessera system-call range (Tarwin §10.1).
+  /// `Process.create` does it from the image's record; a composition calls
+  /// this itself for a process it makes without the Launcher call — the
+  /// first process of the boot — before the process's first trap. The range
+  /// is write-once: a process's LibTessera mapping does not move for its
+  /// lifetime, so a second recording is refused and the first stands.
+  /// False when a range was already recorded.
+  // Invariant: `self` is the caller's pinned process state. Written before
+  // the process runs, so no ordering with the trap entry's reads is needed.
+  @_semantics("tarwin.context.any")
+  @discardableResult
+  public mutating func recordSystemCallRange(_ range: Range<UInt64>) -> Bool {
+    if systemCallRange != nil { return false }
+    systemCallRange = range
+    return true
+  }
   /// The `Process.launch` requests of this process the Launcher has not
   /// answered yet (the launch space bounds them per process).
   public let pendingLaunches = Atomic<UInt32>(0)
