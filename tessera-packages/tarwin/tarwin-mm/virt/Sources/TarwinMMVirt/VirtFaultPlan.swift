@@ -55,6 +55,10 @@ public struct VirtFaultRequest: Equatable, Sendable {
   /// Base page size of the address space, used only to prove the page base a
   /// publication completion names is the faulting page.
   public let pageSize: UInt64
+  /// Architecture whose fault entry decoded this request. Large-page sizes and
+  /// user-width rules are architecture-specific even when two architectures
+  /// share a base page size.
+  public let architecture: MemoryArchitecture
   /// Device-binding evidence for a PRI/ATS request. CPU and kernel-copy
   /// requests carry none; device requests must carry a snapshot naming the
   /// same consumer.
@@ -63,7 +67,7 @@ public struct VirtFaultRequest: Equatable, Sendable {
   public init(
     consumer: VirtConsumer, address: UInt64, access: VirtFaultAccess,
     origin: VirtFaultOrigin, cause: VirtFaultCause, userBits: UInt8, pageSize: UInt64,
-    deviceBinding: VirtDeviceBindingSnapshot? = nil
+    architecture: MemoryArchitecture, deviceBinding: VirtDeviceBindingSnapshot? = nil
   ) {
     self.consumer = consumer
     self.address = address
@@ -72,12 +76,13 @@ public struct VirtFaultRequest: Equatable, Sendable {
     self.cause = cause
     self.userBits = userBits
     self.pageSize = pageSize
+    self.architecture = architecture
     self.deviceBinding = deviceBinding
   }
 
   public var valid: Bool {
-    guard consumer.valid, userBits > 0, userBits < 64,
-      pageSize == 4096 || pageSize == 16384,
+    guard consumer.valid, validUserAddressWidth(architecture, userBits: userBits),
+      pageSize == (architecture == .aarch64 ? 16384 : 4096),
       (origin == .device) == (consumer.kind != .cpu)
     else { return false }
     if origin == .device {
@@ -437,7 +442,21 @@ private func virtLargePageSize(
   case .hole, .physical, .contiguous, .code:
     return nil
   }
-  guard let evidence = mapping.largePage, evidence.aligned, evidence.fullyPopulated,
+  guard let evidence = mapping.largePage else { return nil }
+  let architectureSupportsSize: Bool
+  switch request.architecture {
+  case .aarch64:
+    architectureSupportsSize = evidence.size == 2 * 1024 * 1024
+      || evidence.size == 32 * 1024 * 1024
+  case .x64:
+    architectureSupportsSize = evidence.size == 2 * 1024 * 1024
+      || evidence.size == 1024 * 1024 * 1024
+  case .rv64:
+    architectureSupportsSize = evidence.size == 64 * 1024
+      || evidence.size == 2 * 1024 * 1024 || evidence.size == 1024 * 1024 * 1024
+  }
+  guard evidence.aligned, evidence.fullyPopulated,
+    architectureSupportsSize,
     evidence.size > request.pageSize, evidence.size % request.pageSize == 0,
     evidence.size & (evidence.size - 1) == 0
   else { return nil }
