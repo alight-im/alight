@@ -2199,3 +2199,136 @@ final class EndpointMulticastLoopTests: XCTestCase {
     XCTAssertNil(ctx.completions.first(where: { $0.key == 951 }))
   }
 }
+
+// MARK: - multicast replication
+
+final class EndpointMulticastReplicationTests: XCTestCase {
+  private func netAddress(_ family: UInt32, _ port: UInt16, _ bytes: [UInt8]) -> [UInt8] {
+    var out = [UInt8](repeating: 0, count: 32)
+    out[0] = UInt8(family)
+    out[4] = UInt8(port & 0xff)
+    out[5] = UInt8(port >> 8)
+    for (i, b) in bytes.enumerated() { out[8 + i] = b }
+    return out
+  }
+
+  private func vector(_ spans: [(UInt64, Int)]) -> [UInt8] {
+    var out: [UInt8] = []
+    for (address, length) in spans {
+      for j in 0..<8 { out.append(UInt8((address >> UInt64(j * 8)) & 0xff)) }
+      for j in 0..<8 { out.append(UInt8((UInt64(length) >> UInt64(j * 8)) & 0xff)) }
+      out.append(contentsOf: [UInt8](repeating: 0, count: 8))
+    }
+    return out
+  }
+
+  private func u32le(_ value: UInt32) -> [UInt8] {
+    [UInt8(value & 0xff), UInt8((value >> 8) & 0xff), UInt8((value >> 16) & 0xff), UInt8((value >> 24) & 0xff)]
+  }
+
+  func testGroupDatagramReplicatesToEveryJoinedEndpoint() {
+    let ctx = MockContext()
+    ctx.setup()
+    ctx.entitlements = (1 << 1) | (1 << 2)
+    var provider = EndpointSyncCalls(ctx)
+    func invoke(_ number: UInt64, _ words: [UInt64]) -> CallResult {
+      words.withUnsafeBufferPointer { provider.invoke(number: number, words: $0) }
+    }
+    // two listeners sharing :9500 through ReuseAddress (create bit0),
+    // both joined to 239.7.7.7
+    var endpoints: [UInt64] = []
+    for i: UInt64 in 0..<2 {
+      let endpoint = invoke(TarwinCall.endpointCreate, [0, 1, 1])
+      ctx.userMemory[0x1100 + i * 0x100] = netAddress(0, 9500, [])
+      XCTAssertEqual(invoke(TarwinCall.endpointBind, [endpoint.first, 0x1100 + i * 0x100]).status, 0)
+      ctx.userMemory[0x2000 + i * 0x100] = netAddress(0, 0, [239, 7, 7, 7]) + u32le(1)
+      XCTAssertEqual(invoke(TarwinCall.endpointSetOption, [endpoint.first, 10, 0x2000 + i * 0x100, 36]).status, 0)
+      endpoints.append(endpoint.first)
+    }
+    // both post receives
+    for (i, endpoint) in endpoints.enumerated() {
+      ctx.userMemory[0x5000 + UInt64(i) * 0x100] = [UInt8](repeating: 0, count: 64)
+      ctx.userMemory[0x5100 + UInt64(i) * 0x100] = [UInt8](repeating: 0, count: 32)
+      ctx.userMemory[0x6000 + UInt64(i) * 0x100] = vector([(0x5000 + UInt64(i) * 0x100, 48)])
+      _ = invoke(TarwinCall.endpointReceiveFrom, [endpoint, 0x6000 + UInt64(i) * 0x100, 1, 0x5100 + UInt64(i) * 0x100, 0, 55, 960 + UInt64(i)])
+    }
+    // sender on its own port transmits to the group
+    let sender = invoke(TarwinCall.endpointCreate, [0, 1, 0])
+    ctx.userMemory[0x1300] = netAddress(0, 9501, [])
+    _ = invoke(TarwinCall.endpointBind, [sender.first, 0x1300])
+    let payload = Array("replicate me".utf8)
+    ctx.userMemory[0x7000] = payload
+    ctx.userMemory[0x7200] = vector([(0x7000, payload.count)])
+    ctx.userMemory[0x3000] = netAddress(0, 9500, [239, 7, 7, 7])
+    _ = invoke(TarwinCall.endpointSendTo, [sender.first, 0x7200, 1, 0x3000, 0, 55, 969])
+    for tick: UInt64 in 1...20 {
+      ctx.worker.runPass(at: tick)
+      for frame in ctx.worker.drainDriver() {
+        _ = ctx.worker.pump.publishLoopback(frame.bytes)
+      }
+    }
+    // BOTH receives complete with the payload — replication, not
+    // first-match-wins.
+    for i: UInt64 in 0..<2 {
+      guard let completion = ctx.completions.first(where: { $0.key == 960 + i }) else {
+        return XCTFail("endpoint \(i) never received the group copy")
+      }
+      XCTAssertEqual(completion.error, 0)
+      XCTAssertEqual(
+        Array(ctx.userMemory[0x5000 + i * 0x100]!.prefix(payload.count)), payload)
+    }
+  }
+}
+
+// MARK: - Port.cancel integration surface
+
+final class EndpointCancelTests: XCTestCase {
+  func testCancelOperationsCompletesCancelled() {
+    let ctx = MockContext()
+    ctx.setup()
+    ctx.entitlements = (1 << 1) | (1 << 2)
+    var provider = EndpointSyncCalls(ctx)
+    func invoke(_ number: UInt64, _ words: [UInt64]) -> CallResult {
+      words.withUnsafeBufferPointer { provider.invoke(number: number, words: $0) }
+    }
+    let pair = { () -> (UInt64, UInt64) in
+      let listener = invoke(TarwinCall.endpointCreate, [0, 0, 0])
+      var na = [UInt8](repeating: 0, count: 32)
+      na[4] = 80
+      na[8] = 127; na[11] = 1
+      ctx.userMemory[0x1000] = na
+      _ = invoke(TarwinCall.endpointBind, [listener.first, 0x1000])
+      _ = invoke(TarwinCall.endpointListen, [listener.first, 8])
+      ctx.userMemory[0x3000] = [UInt8](repeating: 0, count: 32)
+      _ = invoke(TarwinCall.endpointAccept, [listener.first, 0x3000, 55, 77])
+      let client = invoke(TarwinCall.endpointCreate, [0, 0, 0])
+      ctx.userMemory[0x2000] = na
+      _ = invoke(TarwinCall.endpointConnect, [client.first, 0x2000, 55, 98])
+      for tick: UInt64 in 1...15 {
+        ctx.worker.runPass(at: tick)
+        for frame in ctx.worker.drainDriver() { _ = ctx.worker.pump.publishLoopback(frame.bytes) }
+      }
+      return (client.first, ctx.lastChildHandle)
+    }()
+    ctx.completions.removeAll()
+    // server posts a receive that will never be satisfied
+    ctx.userMemory[0x5000] = [UInt8](repeating: 0, count: 64)
+    var vector: [UInt8] = []
+    for j in 0..<8 { vector.append(UInt8((UInt64(0x5000) >> UInt64(j * 8)) & 0xff)) }
+    for j in 0..<8 { vector.append(UInt8((UInt64(32) >> UInt64(j * 8)) & 0xff)) }
+    vector.append(contentsOf: [UInt8](repeating: 0, count: 8))
+    ctx.userMemory[0x6000] = vector
+    _ = invoke(TarwinCall.endpointReceive, [pair.1, 0x6000, 1, 0, 55, 555])
+    // a non-matching key cancels nothing
+    ctx.worker.cancelOperations(port: 55, key: 556)
+    ctx.worker.runPass(at: 20)
+    XCTAssertTrue(ctx.completions.isEmpty)
+    // the matching (port, key) cancels: completion carries Cancelled 26
+    ctx.worker.cancelOperations(port: 55, key: 555)
+    XCTAssertEqual(ctx.completions.count, 1)
+    XCTAssertEqual(ctx.completions.first?.error, 26 | (6 << 32))
+    // and the operation is gone — no repeat completion on later passes
+    ctx.worker.runPass(at: 21)
+    XCTAssertEqual(ctx.completions.count, 1)
+  }
+}
