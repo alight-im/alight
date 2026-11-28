@@ -854,6 +854,17 @@ public struct TcpConnection: ~Copyable {
   }
   /// RFC 9438 admission: the lesser of the peer window and the congestion
   /// window bounds what may be outstanding, minus what already is.
+  /// Congestion-window pacing rate in bytes per second: the window the
+  /// control law currently admits over the smoothed RTT. Zero means no
+  /// estimate yet (no RTT sample) — the pacer treats it as disarmed rather
+  /// than inventing a rate. Headroom policy belongs to the control law and
+  /// is not applied here.
+  public var pacingBytesPerSecond: UInt64 {
+    guard let srtt, srtt > 0 else { return 0 }
+    let segments = prague != nil ? max(1, prague!.cwndSegmentsX1024 / 1024) : max(1, cubic.segments)
+    return pacingRate(windowBytes: UInt64(segments) * UInt64(max(1, outputLimit)), srttNanos: srtt)
+  }
+
   var sendAllowance: Int {
     max(0, min(peerWindow, congestionBytes) - congestionInflight)
   }

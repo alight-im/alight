@@ -77,7 +77,13 @@ wiring new) and PMTUD feeding `path.mss` downward.
    NetInterface.swift. The loopback packet path itself belongs to the
    pump/timer runtime — loopback transmit is input reinjection, which needs
    the step-2 demux to exist.
-2. Pump/timer runtime + pacing enforcement (unblocks BBRv3 wiring)
+2. Pump/timer runtime + pacing enforcement (unblocks BBRv3 wiring) —
+   IN PROGRESS: TimerQueue (deadline registry), ConnectionTable (noncopyable
+   connection slab, generation-checked ids), NetPump (paced egress: all
+   emission — connect/write/finish/pump — routes through one pacer;
+   timer-driven cycles; reversed-tuple input demux) landed.
+   Remaining: control-law rate computation feeding setRate, listener/UDP
+   integration into the same cycle, interface queue publication.
 3. Endpoint connect plumbing + option map
 4. ICMP error demux + PMTUD
 5. UDP offload integration (capabilities-gated)
