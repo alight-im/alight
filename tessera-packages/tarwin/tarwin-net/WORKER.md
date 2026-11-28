@@ -1,0 +1,156 @@
+# tarwin-net worker composition — design
+
+Continuation of COMPOSITION.md. Lane ownership: same composition lane.
+Spec sources: Tarwin.md §21 (endpoints, policy, queueing), §10 (syscall
+conventions), LibTessera §15 (endpoint semantics). Harness precedent:
+drivers/virtio/Tools/BlockQTest AcceptInterop — endpoint objects are kernel
+objects, streams resolve through object identity, operations submit through
+port rings and complete asynchronously.
+
+## 1. What the worker is
+
+One serialized network task per interface generation inside `tarwind`
+(HS-001: the network stack runs in the kernel process, not a daemon). The
+worker owns:
+
+- `NetPump` — connection table, timers, session/pipe state, listener scan
+- `NetTxBridge` per interface — egress publication onto driver rings
+- `NetInterface` registry — epochs, offloads, link state
+- endpoint object table — kernel object identity → live binding
+- the syscall provider implementing endpoint* calls
+
+Nothing in the worker takes a lock: the task's serialization IS the
+synchronization, matching the mechanism layer's caller-serializes
+convention. Syscall handlers never block; they submit state into the
+worker's queues and the task loop completes operations asynchronously
+through port rings.
+
+## 2. Object model
+
+### 2.1 Endpoint objects
+
+`TarwinKind.endpoint` objects come in three binding states:
+
+1. **unbound** — fresh from `endpointCreate`; options settable, nothing else
+2. **bound listener** — after `endpointListen`; owns a `TcpService`-level
+   listener registration inside the pump (tuple + interface + epoch)
+3. **stream** — either an outbound connection (`endpointConnect`) or an
+   accepted inbound stream (`endpointAccept` completion). Owns a pump
+   connection id or an MPTCP session id.
+
+Datagram endpoints (UDP) bind a `UdpMailbox`; `endpointSendTo/ReceiveFrom`
+and the Many variants operate on those. The object header's koid is the
+identity key throughout — handle resolution gives the object pointer, the
+worker table maps object koid → binding.
+
+### 2.2 Stream identity for accept
+
+`endpointAccept` completes by handing the caller a NEW endpoint object
+(AcceptInterop precedent: the completion carries a handle to a freshly
+minted child endpoint object). The worker creates the object at promotion
+time — when the listener's half-open completes — and the accept operation's
+`resolve` closure maps object identity to the live `TcpAcceptedStream`.
+Object creation is worker business because only the worker knows when
+promotion happens.
+
+## 3. Syscall surface
+
+Provider shape follows tarwin-device precedent: `TarwinNetCalls` implementing
+`CallProvider`, registered in the kernel dispatch table.
+
+| call | shape | authority |
+| --- | --- | --- |
+| endpointCreate | sync: mint object, install handle in caller | `tessera.network.client` or `.server` or `.local` per flags |
+| endpointBind | sync: fix local tuple on unbound endpoint | object rights |
+| endpointListen | sync: register listener in pump | `tessera.network.server` |
+| endpointConnect | async: complete when handshake finishes/fails | `tessera.network.client` |
+| endpointAccept | async: complete at next promotion | server + listener |
+| endpointSend/SendMany/SendTo | async stream ops (EndpointSend exists) | stream rights |
+| endpointReceive*/Many/From | async stream ops (EndpointReceive exists) | stream rights |
+| endpointShutdown | sync direction teardown (EndpointShutdown exists) | stream rights |
+| endpointSetOption/GetOption | sync: option → mechanism map | object rights |
+
+Async operations pin caller buffers, submit through the caller's port ring
+and complete exactly once — withdraw semantics already implemented in the
+Endpoint* operation types. The worker's task loop is what polls them:
+`poll(at:ports:…)` runs inside the loop, never in the syscall handler.
+
+### 3.1 Entitlement checks (§21.3)
+
+Entitlements live in the job tree (`JobLimits.entitlements` bitmap in the
+test harness). The provider reads the caller's entitlement bits at
+create/bind/listen/connect time and nowhere else — authority is object
+rights after creation. `tessera.network.local` covers link-local and
+multicast-only endpoints: a `.local`-created endpoint that later connects
+or binds a non-local address is denied at that point (recheck at bind/
+connect because locality is a property of the tuple, not the object).
+Exact bit assignments come from the entitlement catalogue — if the
+catalogue has no network bits yet, this lane adds them.
+
+### 3.2 Option map (COMPOSITION.md §2, mechanism side landed)
+
+endpointSetOption keys → mechanism calls: NoDelay → corkSmallWrites,
+KeepAlive×4 → keepalive, TcpUserTimeout → userTimeout, Ttl/HopLimit →
+egress hops, ReceiveTimestamps, BindToInterface → route constraint,
+Broadcast → UDP flag, DualStack/IpV6Only/ReuseAddress → binding policy.
+GetOption reflects current values. Unknown keys → Unsupported.
+
+## 4. Task loop
+
+One pass of the serialized loop:
+
+1. **ingress**: drain driver RX rings (or loopback queue) →
+   `inputWire`/`inputDatagram` → reassembly → demux; ICMP errors feed PMTUD
+2. **timers**: expire timer wheel — retransmission, persist, TLP,
+   keepalive, cork deadlines, session service
+3. **operations**: poll every outstanding async operation (accept/connect/
+   send/receive) against current stream state; completions post to caller
+   port rings
+4. **egress**: pump connections/sessions/UDP through paced publish into
+   `NetTxBridge`; bridge drains onto driver rings honoring departure times
+5. **loopback**: `drainLoopback` until empty — looped frames re-enter
+   ingress within the same pass (≤ 8 µs loopback target forbids a
+   cross-pass hop)
+
+The loop runs on wake sources: RX ring notification, timer expiry, new
+syscall submission, loopback publication. Between wakes the task sleeps —
+no polling.
+
+## 5. MPTCP in the worker
+
+Sessions already live in the pump with automatic adoption. The worker's
+only additions: `endpointConnect` with multipath flags keys the connection
+with a caller-supplied or generated key; accepted capable streams adopt
+sessions without endpoint involvement (already true); joined subflows never
+surface as endpoints — they are internal subflow connections of the
+session's endpoint. EndpointInfo (through `handleInfo` or the option
+surface) reports session state: subflow count, per-subflow tuples,
+data-level bytes.
+
+## 6. EndpointInfo state mapping
+
+State enum: unbound / bound / listening / connecting / established /
+closing / closed + bytesSent/bytesReceived (already on TcpConnection) +
+session subflow summary when multipath. Surfaced through the info call
+the object system routes here.
+
+## 7. Implementation order
+
+1. **Design validation harness**: worker harness mirroring AcceptInterop
+   but driving through a worker object — proves the loop shape before
+   kernel wiring. `NetWorker` type in tarwin-net: pump + bridge +
+   endpoint table + operation queues + one `runPass` implementing §4.
+2. **endpointCreate/Bind/Listen/Connect synchronous surface** in the
+   worker table, with entitlement checks.
+3. **Accept operation integration**: worker mints child objects at
+   promotion, EndpointAccept polls in the loop.
+4. **Send/Receive/Shutdown integration**: stream resolution through the
+   endpoint table, operations polled in the loop.
+5. **Options + EndpointInfo.**
+6. **Datagram endpoints** (SendTo/ReceiveFrom/Many).
+7. Kernel registration: TarwinNetCalls provider + dispatch table entry —
+   the seam where tarwind picks it up. This step is integration with the
+   kernel composition, owned here only up to the provider interface.
+
+Each step is one changeset with harness proof. Steps 1–6 are pure
+tarwin-net; step 7 touches tarwin-syscall registration.
