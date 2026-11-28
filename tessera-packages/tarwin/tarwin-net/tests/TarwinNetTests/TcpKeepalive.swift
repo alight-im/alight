@@ -84,3 +84,51 @@ final class TcpKeepaliveTests: XCTestCase {
     for p in out { XCTAssertNotEqual(p.sequence, d.unaMinusOne) }
   }
 }
+
+final class TcpUrgentTests: XCTestCase {
+  private func opened() -> TcpConnection {
+    let syn = tcpSegment(wire(70, [], flags: 18, ack: UInt32.max, window: 32))!
+    let path = TcpPath(
+      local: syn.destination, remote: syn.source, localPort: syn.destinationPort,
+      remotePort: syn.sourcePort, mtu: 1500)!
+    var c = TcpConnection(path: path, initialSequence: .max - 1, receiveBytes: 64, retries: 1)!
+    XCTAssertTrue(c.connect(at: 0) { _ in true })
+    XCTAssertTrue(c.input(syn, at: 1) { _ in true })
+    XCTAssertTrue(c.pump(at: 1) { _ in true })
+    return c
+  }
+
+  func testUrgentMarkedBytesArriveInStream() {
+    var c = opened()
+    // URG(0x20)+PSH(0x8)+ACK(0x10) = 0x38, payload "abc".
+    XCTAssertTrue(
+      c.input(tcpSegment(wire(71, [97, 98, 99], flags: 0x38, ack: UInt32.max, window: 32))!, at: 5) {
+        _ in true
+      })
+    var got: [UInt8] = []
+    XCTAssertEqual(
+      c.read(upTo: 64) { slice in
+        got += slice
+        return true
+      }, 3)
+    XCTAssertEqual(got, [97, 98, 99])
+  }
+
+  func testUrgentBytesKeepSequencePositionsOfSurroundingStream() {
+    var c = opened()
+    // Normal byte, then urgent-marked byte contiguous after it: the stream
+    // must read both in order with no gap — urgent consumes sequence space
+    // exactly like ordinary data.
+    XCTAssertTrue(
+      c.input(tcpSegment(wire(71, [65], flags: 0x18, ack: UInt32.max, window: 32))!, at: 5) { _ in true })
+    XCTAssertTrue(
+      c.input(tcpSegment(wire(72, [66], flags: 0x38, ack: UInt32.max, window: 32))!, at: 6) { _ in true })
+    var got: [UInt8] = []
+    XCTAssertEqual(
+      c.read(upTo: 64) { slice in
+        got += slice
+        return true
+      }, 2)
+    XCTAssertEqual(got, [65, 66])
+  }
+}
