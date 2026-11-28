@@ -1,0 +1,508 @@
+import TarwinTime
+
+/// Cancellation identity of one timer in a deep per-CPU lane. The domain is
+/// part of the key: the Monotonic and Boot queues have independent backing
+/// and generation spaces even when their slot indices happen to agree.
+public struct DeepTimerKey {
+  public let domain: DeepDeadlineDomain
+  public let timer: TimerKey
+
+  @_semantics("tarwin.context.any")
+  public init(domain: DeepDeadlineDomain, timer: TimerKey) {
+    self.domain = domain
+    self.timer = timer
+  }
+}
+
+/// One complete expiry drained by a lane, with the clock the timer was armed
+/// on. Port composition needs the domain to interpret `firedAt`; the expiry
+/// record itself intentionally carries no hidden queue identity.
+public struct DeepTimerExpiration: Equatable, Sendable {
+  public let domain: DeepDeadlineDomain
+  public let expiration: TimerExpiration
+
+  @_semantics("tarwin.context.any")
+  public init(domain: DeepDeadlineDomain, expiration: TimerExpiration) {
+    self.domain = domain
+    self.expiration = expiration
+  }
+}
+
+/// The result of one bounded comparator-interrupt service pass. `update` is
+/// the state of the architectural comparator after the batch. When it is
+/// `.fireNow` the lane still has a closed window; the interrupt owner drains
+/// another bounded batch rather than looping without a bound inside the IRQ.
+public struct DeepTimerInterruptResult: Equatable, Sendable {
+  public let drained: Int
+  public let update: DeepTicklessUpdate
+
+  @_semantics("tarwin.context.any")
+  public init(drained: Int, update: DeepTicklessUpdate) {
+    self.drained = drained
+    self.update = update
+  }
+}
+
+/// Nonzero owner identities of the three fixed-storage objects in one lane.
+/// They are kernel-private cancellation/registration identities, never
+/// handles. Distinctness makes a key from the wrong queue fail even if a
+/// composition accidentally routes around `DeepTimerKey.domain`.
+public struct DeepTimerLaneIdentities: Equatable, Sendable {
+  public let monotonicQueue, bootQueue, center: UInt64
+
+  @_semantics("tarwin.context.any")
+  public init?(monotonicQueue: UInt64, bootQueue: UInt64, center: UInt64) {
+    guard monotonicQueue != 0, bootQueue != 0, center != 0,
+      monotonicQueue != bootQueue, monotonicQueue != center, bootQueue != center
+    else { return nil }
+    self.monotonicQueue = monotonicQueue
+    self.bootQueue = bootQueue
+    self.center = center
+  }
+}
+
+/// Invert the awake-time conversion `OneShotTimers.nextWake` makes, using
+/// the same clock sample that produced the plan. Boot plans are already in
+/// the source domain. A Monotonic plan is the current Boot instant plus the
+/// time until the Monotonic window closes; subtracting the sample's sleep
+/// offset therefore recovers the source-domain window end. A closed window
+/// is clamped to the current Monotonic instant, exactly as the conversion
+/// was clamped to current Boot. Overflow is unavailable evidence, never a
+/// withdrawn or fabricated deadline.
+@_semantics("tarwin.context.any")
+public func deepTimerLanePublication(
+  _ plan: TimerWakePlan, domain: DeepDeadlineDomain, at now: SystemTime
+) -> DeepDeadlinePublication {
+  switch plan {
+  case .none: return .none
+  case .unavailable: return .unavailable
+  case .atBoot(let boot):
+    switch domain {
+    case .boot: return .windowEnd(boot)
+    case .monotonic:
+      guard now.boot >= now.monotonic else { return .unavailable }
+      if boot <= now.boot { return .windowEnd(now.monotonic) }
+      let delta = boot - now.boot
+      guard delta <= .max - now.monotonic else { return .unavailable }
+      return .windowEnd(now.monotonic + delta)
+    }
+  }
+}
+
+/// One CPU's native deep-timer lane: the architectural comparator, one
+/// Monotonic timer queue, one Boot timer queue, and the cross-subsystem
+/// deadline center those queues publish into.
+///
+/// This is the composition section 17.2 needs beneath the scheduler and
+/// timer-object owners. The queues own individual timer coalescing; the
+/// center owns only their earliest closing windows and windows published by
+/// other per-CPU subsystems; the tickless state machine owns exactly one
+/// one-shot architectural compare. Every mutation refreshes the publication
+/// from the same serialized lane state, so arming, cancellation, draining,
+/// interrupt entry and idle entry cannot disagree about which window the
+/// comparator represents.
+///
+/// The center may have more slots than the two the lane registers for its
+/// own queues. Scheduler sleep queues, timer-object shards and accounting
+/// owners register those additional sources through this lane, keeping one
+/// serialization domain and one comparator per CPU.
+@safe
+public struct DeepTimerLane: ~Copyable {
+  private var monotonicTimers: OneShotTimers
+  private var bootTimers: OneShotTimers
+  private var center: DeepDeadlineCenter
+  private var tickless: DeepTicklessCPU
+  private let monotonicSource, bootSource: DeepDeadlineKey
+
+  /// Construct a lane over storage its caller pinned for the lane's whole
+  /// lifetime. `wakesSystem` is the lane's wake-source capability; individual
+  /// timers still carry explicit wake marks exactly as section 17.2 rule 2
+  /// requires. Failure initializes nothing and leaves all storage with its
+  /// caller.
+  // Invariant: all three backing buffers are stored only after their own
+  // initializers validate them. The caller of this `@unsafe` initializer
+  // vouches that they are pinned, disjoint and exclusively owned by the lane
+  // for its lifetime.
+  @_semantics("tarwin.context.any")
+  @unsafe public init?(
+    monotonicStorage: UnsafeMutableBufferPointer<TimerSlot>,
+    bootStorage: UnsafeMutableBufferPointer<TimerSlot>,
+    centerStorage: UnsafeMutableBufferPointer<DeepDeadlineSlot>,
+    identities: DeepTimerLaneIdentities,
+    wakesSystem: Bool
+  ) {
+    guard centerStorage.count >= 2,
+      let monotonicTimers = unsafe OneShotTimers(
+        storage: monotonicStorage, identity: identities.monotonicQueue,
+        domain: .monotonic, wakesSystem: wakesSystem),
+      let bootTimers = unsafe OneShotTimers(
+        storage: bootStorage, identity: identities.bootQueue,
+        domain: .boot, wakesSystem: wakesSystem),
+      var center = unsafe DeepDeadlineCenter(
+        storage: centerStorage, identity: identities.center),
+      let monotonicSource = center.register(token: 1, domain: .monotonic),
+      let bootSource = center.register(token: 2, domain: .boot)
+    else { return nil }
+    self.monotonicTimers = consume monotonicTimers
+    self.bootTimers = consume bootTimers
+    self.center = consume center
+    tickless = DeepTicklessCPU()
+    self.monotonicSource = monotonicSource
+    self.bootSource = bootSource
+  }
+
+  /// The number of live timers in both lane-owned queues. Additional center
+  /// registrations are sources, not individual timers, and are not included.
+  @_semantics("tarwin.context.any")
+  public var timerCount: Int { monotonicTimers.count + bootTimers.count }
+
+  /// Whether any source registered in the lane's center currently cannot
+  /// prove its next instant. Idle policy treats this as a zero-length idle
+  /// prediction even when a concrete comparator program exists.
+  @_semantics("tarwin.context.any")
+  public var hasUnavailableDeadlineEvidence: Bool { center.hasUnavailable }
+
+  /// The center's earliest closing window, carried to Boot time. Exposed for
+  /// idle-duration prediction and diagnostics; comparator programming still
+  /// goes through `replanComparator` so local one-shot state is maintained.
+  @_semantics("tarwin.context.any")
+  public func nextDeadline(at now: SystemTime) -> DeepNextDeadline? {
+    center.next(at: now)
+  }
+
+  /// Register another subsystem's per-CPU deadline source. Tokens 1 and 2
+  /// name the lane's own Monotonic and Boot queue publications in heap
+  /// tie-breaking and diagnostics; other owners choose distinct stable
+  /// nonzero tokens for auditability.
+  @_semantics("tarwin.context.any")
+  public mutating func registerDeadlineSource(
+    token: UInt64, domain: DeepDeadlineDomain
+  ) -> DeepDeadlineKey? {
+    center.register(token: token, domain: domain)
+  }
+
+  /// Publish another subsystem's already coalesced earliest window. The
+  /// caller republishes under the lane serialization immediately after the
+  /// subsystem operation that changed that window.
+  @_semantics("tarwin.context.any")
+  @discardableResult
+  public mutating func publishDeadlineSource(
+    _ key: DeepDeadlineKey, publication: DeepDeadlinePublication
+  ) -> Bool {
+    center.publish(key, publication: publication)
+  }
+
+  /// Withdraw another subsystem's registration after its owner has drained
+  /// or transferred every timer behind it.
+  @_semantics("tarwin.context.any")
+  @discardableResult
+  public mutating func unregisterDeadlineSource(_ key: DeepDeadlineKey) -> Bool {
+    center.unregister(key)
+  }
+
+  @_semantics("tarwin.context.any")
+  private func sourceKey(_ domain: DeepDeadlineDomain) -> DeepDeadlineKey {
+    domain == .boot ? bootSource : monotonicSource
+  }
+
+  /// Recompute one lane-owned queue's center publication after a mutation.
+  /// The queue and the conversion use the same counter sample. Since this
+  /// lane owns both objects, failure to republish is impossible while their
+  /// storage lifetime invariant holds; the result is still fail-closed in
+  /// the publication value (`unavailable`) rather than a dropped timer.
+  @_semantics("tarwin.context.any")
+  private mutating func republish(
+    _ domain: DeepDeadlineDomain, clock: SystemClocks, counter: UInt64, now: SystemTime
+  ) {
+    let plan = domain == .boot
+      ? bootTimers.nextWake(clock: clock, counter: counter, preparingSleep: false)
+      : monotonicTimers.nextWake(clock: clock, counter: counter, preparingSleep: false)
+    _ = center.publish(
+      sourceKey(domain), publication: deepTimerLanePublication(plan, domain: domain, at: now))
+  }
+
+  /// Recompute both lane-owned queue publications after resume, hardware
+  /// loss or any serialized clock transition. A clock that cannot be sampled
+  /// marks both sources unavailable rather than leaving stale concrete
+  /// windows in idle evidence.
+  @_semantics("tarwin.context.any")
+  @discardableResult
+  public mutating func refreshPublications(clock: SystemClocks, counter: UInt64) -> Bool {
+    guard let now = clock.read(counter: counter) else {
+      _ = center.publish(monotonicSource, publication: .unavailable)
+      _ = center.publish(bootSource, publication: .unavailable)
+      return false
+    }
+    republish(.monotonic, clock: clock, counter: counter, now: now)
+    republish(.boot, clock: clock, counter: counter, now: now)
+    return true
+  }
+
+  /// Arm a one-shot timer on one of the lane's clocks. `deadline` is in that
+  /// clock's nanoseconds. The queue applies the explicit-or-class slack cap
+  /// and the lane immediately publishes the resulting earliest window end.
+  // Invariant: queue storage lifetime and key ownership are those of the
+  // initializer; `TimerKey` validation remains inside `OneShotTimers`.
+  @_semantics("tarwin.context.any")
+  public mutating func arm(
+    on domain: DeepDeadlineDomain, deadline: UInt64, clock: SystemClocks, counter: UInt64,
+    tolerance: TimerTolerance, slack: UInt64? = nil, cookie: UInt64, wakeSource: Bool? = nil
+  ) -> DeepTimerKey? {
+    guard let now = clock.read(counter: counter) else { return nil }
+    let key: TimerKey?
+    switch domain {
+    case .monotonic:
+      key = monotonicTimers.arm(
+        deadline: deadline, at: now, tolerance: tolerance, slack: slack, cookie: cookie,
+        wakeSource: wakeSource)
+    case .boot:
+      key = bootTimers.arm(
+        deadline: deadline, at: now, tolerance: tolerance, slack: slack, cookie: cookie,
+        wakeSource: wakeSource)
+    }
+    guard let key else { return nil }
+    republish(domain, clock: clock, counter: counter, now: now)
+    return DeepTimerKey(domain: domain, timer: key)
+  }
+
+  /// Arm a periodic timer with exact phase `first + n * period`. Missed
+  /// periods collapse into one expiration count; they never become interrupt
+  /// loops in this lane.
+  @_semantics("tarwin.context.any")
+  public mutating func armPeriodic(
+    on domain: DeepDeadlineDomain, first: UInt64, period: UInt64,
+    clock: SystemClocks, counter: UInt64, tolerance: TimerTolerance,
+    slack: UInt64? = nil, cookie: UInt64, wakeSource: Bool? = nil
+  ) -> DeepTimerKey? {
+    guard let now = clock.read(counter: counter) else { return nil }
+    let key: TimerKey?
+    switch domain {
+    case .monotonic:
+      key = monotonicTimers.armPeriodic(
+        first: first, period: period, at: now, tolerance: tolerance, slack: slack,
+        cookie: cookie, wakeSource: wakeSource)
+    case .boot:
+      key = bootTimers.armPeriodic(
+        first: first, period: period, at: now, tolerance: tolerance, slack: slack,
+        cookie: cookie, wakeSource: wakeSource)
+    }
+    guard let key else { return nil }
+    republish(domain, clock: clock, counter: counter, now: now)
+    return DeepTimerKey(domain: domain, timer: key)
+  }
+
+  /// Change a live one-shot deadline without consuming another timer slot
+  /// or invalidating its key.
+  @_semantics("tarwin.context.any")
+  @discardableResult
+  public mutating func rearm(
+    _ key: DeepTimerKey, deadline: UInt64, clock: SystemClocks, counter: UInt64,
+    tolerance: TimerTolerance, slack: UInt64? = nil, wakeSource: Bool? = nil
+  ) -> Bool {
+    guard let now = clock.read(counter: counter) else { return false }
+    let changed = switch key.domain {
+    case .monotonic:
+      monotonicTimers.rearm(
+        key.timer, deadline: deadline, at: now, tolerance: tolerance, slack: slack,
+        wakeSource: wakeSource)
+    case .boot:
+      bootTimers.rearm(
+        key.timer, deadline: deadline, at: now, tolerance: tolerance, slack: slack,
+        wakeSource: wakeSource)
+    }
+    guard changed else { return false }
+    republish(key.domain, clock: clock, counter: counter, now: now)
+    return true
+  }
+
+  /// Replace a live arming with a periodic phase while preserving the timer
+  /// object's key and wake mark.
+  @_semantics("tarwin.context.any")
+  @discardableResult
+  public mutating func rearmPeriodic(
+    _ key: DeepTimerKey, first: UInt64, period: UInt64,
+    clock: SystemClocks, counter: UInt64, tolerance: TimerTolerance,
+    slack: UInt64? = nil, wakeSource: Bool? = nil
+  ) -> Bool {
+    guard let now = clock.read(counter: counter) else { return false }
+    let changed = switch key.domain {
+    case .monotonic:
+      monotonicTimers.rearmPeriodic(
+        key.timer, first: first, period: period, at: now, tolerance: tolerance,
+        slack: slack, wakeSource: wakeSource)
+    case .boot:
+      bootTimers.rearmPeriodic(
+        key.timer, first: first, period: period, at: now, tolerance: tolerance,
+        slack: slack, wakeSource: wakeSource)
+    }
+    guard changed else { return false }
+    republish(key.domain, clock: clock, counter: counter, now: now)
+    return true
+  }
+
+  /// Cancel a live timer and immediately remove or repair its queue's
+  /// publication. A wrong-domain or reused key fails inside the owning queue;
+  /// the domain wrapper prevents one queue's index generation from being
+  /// interpreted as the other's.
+  @_semantics("tarwin.context.any")
+  @discardableResult
+  public mutating func cancel(
+    _ key: DeepTimerKey, clock: SystemClocks, counter: UInt64
+  ) -> Bool {
+    guard let now = clock.read(counter: counter) else { return false }
+    let changed = switch key.domain {
+    case .monotonic: monotonicTimers.cancel(key.timer)
+    case .boot: bootTimers.cancel(key.timer)
+    }
+    guard changed else { return false }
+    republish(key.domain, clock: clock, counter: counter, now: now)
+    return true
+  }
+
+  /// Change only the timer's system-wake mark. The lane's capability is
+  /// queue-wide; the mark remains per timer as the specification requires.
+  @_semantics("tarwin.context.any")
+  @discardableResult
+  public mutating func setWakeSource(
+    _ key: DeepTimerKey, _ marked: Bool, clock: SystemClocks, counter: UInt64
+  ) -> Bool {
+    guard let now = clock.read(counter: counter) else { return false }
+    let changed = switch key.domain {
+    case .monotonic: monotonicTimers.setWakeSource(key.timer, marked)
+    case .boot: bootTimers.setWakeSource(key.timer, marked)
+    }
+    guard changed else { return false }
+    republish(key.domain, clock: clock, counter: counter, now: now)
+    return true
+  }
+
+  /// Fold both lane-owned queues into system-sleep admission. The composer
+  /// calls this while holding the same serialization as arming and draining,
+  /// after draining all due timers. Other centers/sources are included by
+  /// their owners in the same `SystemSleepTimers` value.
+  @_semantics("tarwin.context.any")
+  public func includeSleepTimers(
+    in folded: inout SystemSleepTimers, clock: SystemClocks, counter: UInt64
+  ) {
+    folded.include(monotonicTimers, clock: clock, counter: counter)
+    folded.include(bootTimers, clock: clock, counter: counter)
+  }
+
+  /// Drain due lane-owned timers into caller storage, bounded exactly by
+  /// that storage. The two clock domains alternate one expiry at a time.
+  /// Cross-clock deadline ordering is not meaningful to a consumer (the
+  /// instants are on different clocks), while alternation is what prevents
+  /// a large backlog on one clock from starving the other inside repeated
+  /// bounded interrupt batches. Each queue still drains its own exact
+  /// deadlines in order and retests its clock, so early delivery remains
+  /// impossible across sleep or clock correction.
+  ///
+  /// Draining deliberately reads the queues rather than interpreting the
+  /// center root as a dispatcher key. The center also aggregates sources
+  /// owned by the scheduler, timer-object and accounting subsystems; those
+  /// owners drain themselves. Using its root here would let an undrained
+  /// external source block this lane's independent queues.
+  ///
+  /// The sample is read once for the batch. A timer that becomes due only
+  /// because time advanced during the batch is left for the comparator or a
+  /// following batch, preserving a bounded interrupt window.
+  // Invariant: writes only below `output.count`. The caller of this
+  // `@unsafe` function vouches that the whole output buffer is writable.
+  @_semantics("tarwin.context.any")
+  @unsafe public mutating func takeExpirationBatch(
+    clock: SystemClocks, counter: UInt64,
+    into output: UnsafeMutableBufferPointer<DeepTimerExpiration>
+  ) -> Int {
+    guard let now = clock.read(counter: counter) else { return 0 }
+    var written = 0
+    var monotonicEmpty = false
+    var bootEmpty = false
+    while written < output.count, !monotonicEmpty || !bootEmpty {
+      var progressed = false
+      if !monotonicEmpty {
+        if let expiration = monotonicTimers.takeExpiration(at: now) {
+          unsafe output[written] = DeepTimerExpiration(domain: .monotonic, expiration: expiration)
+          written += 1
+          progressed = true
+        } else {
+          monotonicEmpty = true
+        }
+      }
+      if written < output.count, !bootEmpty {
+        if let expiration = bootTimers.takeExpiration(at: now) {
+          unsafe output[written] = DeepTimerExpiration(domain: .boot, expiration: expiration)
+          written += 1
+          progressed = true
+        } else {
+          bootEmpty = true
+        }
+      }
+      guard progressed else { break }
+    }
+    if written != 0 {
+      republish(.monotonic, clock: clock, counter: counter, now: now)
+      republish(.boot, clock: clock, counter: counter, now: now)
+    }
+    return written
+  }
+
+  /// Reprogram this lane's architectural comparator from the center. The
+  /// hardware implementation is the CPU-local generic timer, TSC-deadline
+  /// or Sstc port. There is no periodic tick state in the lane.
+  @_semantics("tarwin.context.any")
+  @discardableResult
+  public mutating func replanComparator<Hardware: DeepDeadlineTimerHardware>(
+    clock: SystemClocks, hardware: inout Hardware
+  ) -> DeepTicklessUpdate {
+    tickless.replan(clock: clock, center: center, hardware: &hardware)
+  }
+
+  /// Consume the architectural one-shot interrupt, drain a bounded expiry
+  /// batch, and reprogram the comparator from the post-drain center. The
+  /// caller supplies storage for at most one interrupt-window batch. If the
+  /// result is `.fireNow`, more closed windows remain; the owner invokes the
+  /// next bounded batch before re-enabling a long idle state.
+  // Invariant: writes only below `output.count`, through
+  // `takeExpirationBatch`; the caller vouches the output storage is writable.
+  @_semantics("tarwin.context.any")
+  @unsafe public mutating func serviceComparatorInterrupt<Hardware: DeepDeadlineTimerHardware>(
+    clock: SystemClocks, hardware: inout Hardware,
+    into output: UnsafeMutableBufferPointer<DeepTimerExpiration>
+  ) -> DeepTimerInterruptResult {
+    tickless.noteComparatorFired()
+    let counter = hardware.readCounter()
+    let drained = unsafe takeExpirationBatch(clock: clock, counter: counter, into: output)
+    let update = replanComparator(clock: clock, hardware: &hardware)
+    return DeepTimerInterruptResult(drained: drained, update: update)
+  }
+
+  /// The firing interrupt consumed the comparator even when the owner is
+  /// not draining through `serviceComparatorInterrupt` (for example because
+  /// a higher-priority machine transition is aborting the batch).
+  @_semantics("tarwin.context.any")
+  public mutating func noteComparatorFired() {
+    tickless.noteComparatorFired()
+  }
+
+  /// Suspend, CPU offline or hardware reset destroyed the comparator's
+  /// program. Timer publications survive; the next replan programs them in
+  /// the new counter epoch.
+  @_semantics("tarwin.context.any")
+  public mutating func noteComparatorHardwareLost() {
+    tickless.noteHardwareLost()
+  }
+
+  /// Disarm the comparator when the owning CPU is going away. The center
+  /// and queues remain intact for resume or migration composition.
+  @_semantics("tarwin.context.any")
+  @discardableResult
+  public mutating func disarmComparator<Hardware: DeepDeadlineTimerHardware>(
+    hardware: inout Hardware
+  ) -> Bool {
+    tickless.disarm(hardware: &hardware)
+  }
+
+  /// The compare word this lane believes is currently programmed.
+  @_semantics("tarwin.context.any")
+  public var programmedComparator: UInt64? { tickless.programmed }
+}
