@@ -24,7 +24,6 @@ import Foundation
 // covered package is dirty — the safe side of "careful".
 
 let macos: Set<String> = ["macos"]
-let macosIos: Set<String> = ["macos", "ios"]
 let macosLinux: Set<String> = ["macos", "linux"]
 let all: Set<String> = ["macos", "ios", "linux"]
 
@@ -37,33 +36,20 @@ let excludedSegments: Set<String> = [".build", "checkouts", "ThirdParty",
                                      "third-party", "xtool", ".xtool-tmp"]
 let fixtureSegments: Set<String> = ["Tests", "Apps", "Fixtures"]
 
-// Harmony keeps the platform split its own CI had.
-let harmonyPlatforms: [String: Set<String>] = [
-    "apps/harmony-swift/Core": all,
-    "apps/harmony-swift/Server": macosLinux,
-    "apps/harmony-swift/App": macosIos,
-    "apps/harmony-swift/Plugins/Wire": macosIos,
-]
-
 let linuxInfra: Set<String> = [
     "infrastructure/cairn-swift",
     "infrastructure/meshscale",
-    "infrastructure/tessera-cloud-services",
 ]
 
 // Packages whose executable products are worth keeping as binaries: built
 // release-mode on every push that dirties them (Actions artifacts from the
 // `binaries-*` jobs), and buildable by release.yml for a tagged release.
 // `macos` products build on xcode-27; `linux` products in the Swift container.
+// This script is published with the open-source mirror, so it names only
+// packages that mirror carries; projects mirrored separately keep their own
+// release metadata out of this table.
 let releaseProducts: [String: [String: [String]]] = [
-    "apps/harmony-swift/Server": [
-        "macos": ["harmonyd", "harmony-keyscan"],
-        "linux": ["harmonyd"],
-    ],
-    "apps/harmony-swift/Tools": ["macos": ["harmony", "harmony-migrate"]],
-    "apps/harmony-swift/App": ["macos": ["harmony-tunnel"]],
     "apps/kcode/CLI": ["macos": ["kcode"]],
-    "apps/project-matter-swift": ["macos": ["Matter"]],
     "infrastructure/cairn-swift": [
         "macos": ["cairnd", "cairn", "cairn-bench", "cairn-file-provider"],
         "linux": ["cairn", "cairnd", "cairn-bench"],
@@ -74,13 +60,6 @@ let releaseProducts: [String: [String: [String]]] = [
         "linux": ["meshscaled", "meshscale", "meshscale-management",
                   "meshscale-signal", "meshscale-relay"],
     ],
-    "infrastructure/tessera-cloud-services": [
-        "macos": ["tcsd", "tcshostd", "tcs-console", "tcs", "tcsdnsd"],
-        "linux": ["tcsd", "tcshostd", "tcs", "tcsdnsd"],
-    ],
-    "languages/klf-swift": ["macos": ["tirc", "klf"], "linux": ["tirc", "klf"]],
-    "languages/kwift": ["macos": ["swift-klf"], "linux": ["swift-klf"]],
-    "languages/swift": ["macos": ["swift-klf"], "linux": ["swift-klf"]],
 ]
 
 let linuxRunners: [[String: String]] = [
@@ -89,8 +68,8 @@ let linuxRunners: [[String: String]] = [
 ]
 
 let pruneDirs: Set<String> = [".git", ".build", "checkouts", "node_modules",
-                              "DerivedData", ".harmony-build", "xtool",
-                              ".xtool-tmp", "xcuserdata"]
+                              "DerivedData", "xtool", ".xtool-tmp",
+                              "xcuserdata"]
 
 func groups(_ pattern: String, in text: String) -> [String] {
     guard let expression = try? NSRegularExpression(pattern: pattern) else {
@@ -134,7 +113,7 @@ func coveredPlatforms(_ path: String) -> Set<String>? {
     switch parts[0] {
     case "kios": return macos
     case "swift-packages": return all
-    case "apps": return harmonyPlatforms[path] ?? macos
+    case "apps": return macos
     case "infrastructure": return linuxInfra.contains(path) ? macosLinux : macos
     case "languages": return macosLinux
     case "tessera-packages": return macos

@@ -1,6 +1,6 @@
-# Map of Tessera
+# Map of Alight
 
-What this mirror of the Tessera monorepo holds. The monorepo lives in Cairn;
+What this mirror of the Alight monorepo holds. The monorepo lives in Cairn;
 this mirror publishes the folders in `GITHUB_MIRROR_ALLOW_LIST.txt`.
 
 | Folder | Holds |
@@ -15,9 +15,10 @@ this mirror publishes the folders in `GITHUB_MIRROR_ALLOW_LIST.txt`.
 
 Files at the top:
 
-- `.github/workflows/`: CI — `ci.yml` builds and tests the Swift packages a push
-  dirties (`.github/scripts/detect_dirty.swift` walks the local package graph);
-  `release.yml` makes a tagged binary release of one package on demand.
+- `.github/workflows/`: the mirror's CI — `ci.yml` builds and tests the
+  published Swift packages a push dirties (`.github/scripts/detect_dirty.swift`
+  walks the mirror's package graph); `release.yml` makes a tagged binary
+  release of one published package on demand.
 - `AGENTS.md`: rules for every agent working here.
 - `README.md`: what is here and how to build it.
 - `GITHUB_MIRROR_ALLOW_LIST.txt`: what this mirror publishes.
