@@ -384,3 +384,60 @@ func wireInvalidUTF8Offset(_ bytes: UnsafeRawBufferPointer) -> Int? {
 func wireValidUTF8(_ bytes: UnsafeRawBufferPointer) -> Bool {
   wireInvalidUTF8Offset(bytes) == nil
 }
+
+/// Length of the longest well-formed UTF-8 prefix of `bytes` no longer than
+/// `maximumCount`, or nil when a malformed sequence begins inside that
+/// prefix. A scalar split by the byte limit is left out whole rather than
+/// transmitted as malformed UTF-8; bytes after the limit are not inspected.
+func wireUTF8PrefixCount(_ bytes: UnsafeRawBufferPointer, maximumCount: Int) -> Int? {
+  let limit = min(bytes.count, maximumCount)
+  var index = 0
+  var accepted = 0
+  while index < limit {
+    let first = bytes[index]
+    if first < 0x80 {
+      index += 1
+      accepted = index
+      continue
+    }
+    let continuationCount: Int
+    var code: UInt32
+    let minimum: UInt32
+    switch first {
+    case 0xC2...0xDF:
+      continuationCount = 1
+      code = UInt32(first & 0x1F)
+      minimum = 0x80
+    case 0xE0...0xEF:
+      continuationCount = 2
+      code = UInt32(first & 0x0F)
+      minimum = 0x800
+    case 0xF0...0xF4:
+      continuationCount = 3
+      code = UInt32(first & 0x07)
+      minimum = 0x1_0000
+    default:
+      return nil
+    }
+    let end = index + continuationCount + 1
+    // The scalar is split by the byte limit: it is not part of the prefix,
+    // and bytes beyond that limit are irrelevant to what is sent.
+    if end > limit {
+      // A scalar cut off by the caller's buffer end is malformed input; one
+      // cut only by the transmission limit is left out whole.
+      if end > bytes.count { return nil }
+      break
+    }
+    for continuation in 1...continuationCount {
+      let byte = bytes[index + continuation]
+      guard byte & 0xC0 == 0x80 else { return nil }
+      code = (code << 6) | UInt32(byte & 0x3F)
+    }
+    guard code >= minimum, !(0xD800...0xDFFF).contains(code), code <= 0x10_FFFF else {
+      return nil
+    }
+    index = end
+    accepted = end
+  }
+  return accepted
+}

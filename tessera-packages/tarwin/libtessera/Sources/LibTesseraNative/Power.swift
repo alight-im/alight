@@ -117,6 +117,7 @@ extension LibTessera {
     kind: WakeLockKind, reason: UnsafeRawBufferPointer, timeout: UInt64, port: Handle, key: UInt64
   ) throws(TesseraError) {
     guard reason.count <= 64 else { throw TesseraError(.nameTooLong) }
+    guard wireValidUTF8(reason) else { throw TesseraError(.invalidArgument) }
     _ = try call(
       TarwinCall.wakeLockAcquire, UInt64(kind.rawValue), address(reason.baseAddress),
       UInt64(reason.count), timeout, port.raw, key)
