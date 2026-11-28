@@ -36,7 +36,7 @@ Composition wiring over existing mechanism:
 - stream I/O: `EndpointSend`/`EndpointReceive`/`EndpointShutdown` (exists)
 - datagram: `DatagramSend`/`DatagramReceive`/batch (exists)
 - connect: `TcpConnection` active open + UDP default-peer binding
-  (mechanism exists; connect completion plumbing is new)
+  (mechanism exists; completion plumbing landed as NetPump transition drain)
 - options → mechanism map (AUDIT.md finding 13): NoDelay →
   `TcpConnection.corkSmallWrites` (landed), KeepAlive×4 →
   `TcpConnection.keepalive` (landed), TcpUserTimeout →
