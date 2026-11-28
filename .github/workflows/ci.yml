@@ -30,8 +30,8 @@ jobs:
     runs-on: ubuntu-24.04
     container: swift:6.4.2-noble
     outputs:
-      linux: ${{ steps.dirty.outputs.linux }}
-      binaries-linux: ${{ steps.dirty.outputs.binaries-linux }}
+      linux: ${{ steps.matrix.outputs.linux }}
+      binaries-linux: ${{ steps.matrix.outputs.binaries-linux }}
     steps:
       - uses: actions/checkout@v4
       - name: Fetch the base of the push
@@ -47,6 +47,118 @@ jobs:
           BEFORE: ${{ github.event.before || github.event.pull_request.base.sha }}
           AFTER: ${{ github.sha }}
         run: swift .github/scripts/detect_dirty.swift --before "$BEFORE" --after "$AFTER"
+      - id: matrix
+        name: Keep only packages this mirror can build
+        env:
+          MATRIX_LINUX: ${{ steps.dirty.outputs.linux }}
+          MATRIX_BINARIES_LINUX: ${{ steps.dirty.outputs.binaries-linux }}
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          import posixpath
+          import re
+
+          dependency_pattern = re.compile(
+              r'\.package\s*\(\s*'
+              r'(?:name:\s*"[^"]*"\s*,\s*)?path:\s*"([^"]+)"'
+          )
+          dependency_cache = {}
+
+          def resolve(package, relative):
+              parts = []
+              for component in (package + '/' + relative).split('/'):
+                  if component == '.':
+                      continue
+                  if component == '..':
+                      if parts:
+                          parts.pop()
+                  else:
+                      parts.append(component)
+              return '/'.join(parts)
+
+          def local_dependencies(package):
+              if package in dependency_cache:
+                  return dependency_cache[package]
+              try:
+                  with open(os.path.join(package, 'Package.swift'),
+                            encoding='utf-8') as manifest:
+                      contents = manifest.read()
+              except OSError:
+                  dependency_cache[package] = []
+                  return []
+              dependencies = []
+              for relative in dependency_pattern.findall(contents):
+                  # SwiftPM evaluates interpolated manifest paths when it runs the
+                  # manifest, so they are not statically knowable checkout paths.
+                  if '\\(' in relative:
+                      continue
+                  dependencies.append(resolve(package, relative))
+              dependency_cache[package] = dependencies
+              return dependencies
+
+          def missing_dependencies(package):
+              missing = set()
+              seen = set()
+              stack = [package]
+              while stack:
+                  current = stack.pop()
+                  if current in seen:
+                      continue
+                  seen.add(current)
+                  if not os.path.isfile(posixpath.join(current, 'Package.swift')):
+                      missing.add(current)
+                      continue
+                  stack.extend(local_dependencies(current))
+              return sorted(missing)
+
+          matrices = {
+              'linux': json.loads(os.environ.get('MATRIX_LINUX') or '[]'),
+              'binaries-linux': json.loads(
+                  os.environ.get('MATRIX_BINARIES_LINUX') or '[]'),
+          }
+          omitted = {}
+          for name, entries in matrices.items():
+              complete = []
+              for entry in entries:
+                  missing = missing_dependencies(entry.get('path', ''))
+                  if missing:
+                      omitted[entry.get('path', '')] = missing
+                  else:
+                      complete.append(entry)
+              matrices[name] = complete
+
+          output_lines = []
+          for name, entries in matrices.items():
+              encoded = json.dumps(entries, separators=(',', ':'))
+              output_lines.append(f'{name}={encoded}')
+          output_text = '\n'.join(output_lines) + '\n'
+          if 'GITHUB_OUTPUT' in os.environ:
+              with open(os.environ['GITHUB_OUTPUT'], 'a', encoding='utf-8') as output:
+                  output.write(output_text)
+          else:
+              print(output_text, end='')
+
+          if omitted:
+              lines = [
+                  "## Packages outside this mirror's buildable closure",
+                  '',
+                  'These matrices omit a package only when the checkout does not contain',
+                  'its transitive local dependency closure, so SwiftPM would fail before',
+                  'compiling it. This happens on mirrors that intentionally omit private',
+                  'package trees; the complete Cairn checkout is unaffected.',
+                  '',
+              ]
+              for package in sorted(omitted):
+                  missing = '`, `'.join(omitted[package])
+                  lines.append(f'- `{package}`: missing `{missing}`')
+              report = '\n'.join(lines) + '\n'
+              print(report, end='')
+              if 'GITHUB_STEP_SUMMARY' in os.environ:
+                  with open(os.environ['GITHUB_STEP_SUMMARY'], 'a',
+                            encoding='utf-8') as summary:
+                      summary.write(report + '\n')
+          PY
 
   linux:
     name: Linux ${{ matrix.pkg.name }} (${{ matrix.pkg.arch }})
