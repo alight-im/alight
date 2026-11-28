@@ -78,9 +78,23 @@ public struct EndpointSyncCalls<C: EndpointCallContext>: CallProvider {
     }
   }
 
+  /// Tail-copy for calls whose arguments spill past the ISA's register
+  /// capacity (sendTo/receiveFrom on x64: 7 words, 6 registers). Bytes
+  /// come through the context's fault-recoverable copy like every other
+  /// user-memory read — no direct pointer construction, §10.3 holds.
   public mutating func copyUserWords(
     from address: UInt64, into words: UnsafeMutableBufferPointer<UInt64>
-  ) -> Bool { false }
+  ) -> Bool {
+    guard let bytes = context.copyIn(address: address, bytes: words.count * 8) else {
+      return false
+    }
+    for i in 0..<words.count {
+      var value: UInt64 = 0
+      for j in 0..<8 { value |= UInt64(bytes[i * 8 + j]) << UInt64(j * 8) }
+      words[i] = value
+    }
+    return true
+  }
 
   /// Pin the endpoint object of words[0] with the needed rights, run the
   /// body against its koid, drop the pin.
@@ -683,6 +697,22 @@ public struct EndpointSyncCalls<C: EndpointCallContext>: CallProvider {
   /// per §15.3 unless the option is an address or string; the composed
   /// subset (NoDelay/KeepAlive family/TcpUserTimeout) is u32-shaped.
   private mutating func setOption(_ words: UnsafeBufferPointer<UInt64>) -> CallResult {
+    // MulticastJoin(10)/MulticastLeave(11): address-shaped, NetAddress +
+    // interface u32 per §15.3. Datagram endpoints only.
+    if words[1] == 10 || words[1] == 11 {
+      guard let raw = context.copyIn(address: words[2], bytes: 36),
+        let address = decodeNetAddress(Array(raw.prefix(32)))
+      else { return endpointCallError(1) }
+      let ctx = context
+      let worker = ctx.worker
+      return withEndpoint(words[0], need: 8) { koid in
+        guard case .datagram? = worker.binding(of: koid) else { return endpointCallError(23) }
+        let joined =
+          words[1] == 10
+          ? worker.joinGroup(koid, address.address) : worker.leaveGroup(koid, address.address)
+        return joined ? CallResult() : endpointCallError(1)
+      }
+    }
     guard let raw = context.copyIn(address: words[2], bytes: Int(words[3])) else {
       return endpointCallError(1)
     }
