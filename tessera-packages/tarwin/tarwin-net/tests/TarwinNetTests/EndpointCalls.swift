@@ -2089,3 +2089,113 @@ final class EndpointDatagramInfoTests: XCTestCase {
     XCTAssertEqual(Array(after[56..<60]), [127, 0, 0, 1])
   }
 }
+
+// MARK: - multicast loop enforcement
+
+final class EndpointMulticastLoopTests: XCTestCase {
+  private func netAddress(_ family: UInt32, _ port: UInt16, _ bytes: [UInt8]) -> [UInt8] {
+    var out = [UInt8](repeating: 0, count: 32)
+    out[0] = UInt8(family)
+    out[4] = UInt8(port & 0xff)
+    out[5] = UInt8(port >> 8)
+    for (i, b) in bytes.enumerated() { out[8 + i] = b }
+    return out
+  }
+
+  private func vector(_ spans: [(UInt64, Int)]) -> [UInt8] {
+    var out: [UInt8] = []
+    for (address, length) in spans {
+      for j in 0..<8 { out.append(UInt8((address >> UInt64(j * 8)) & 0xff)) }
+      for j in 0..<8 { out.append(UInt8((UInt64(length) >> UInt64(j * 8)) & 0xff)) }
+      out.append(contentsOf: [UInt8](repeating: 0, count: 8))
+    }
+    return out
+  }
+
+  private func u32le(_ value: UInt32) -> [UInt8] {
+    [UInt8(value & 0xff), UInt8((value >> 8) & 0xff), UInt8((value >> 16) & 0xff), UInt8((value >> 24) & 0xff)]
+  }
+
+  private func setup(
+    _ ctx: MockContext, _ provider: inout EndpointSyncCalls<MockContext>, loop: Bool
+  ) -> UInt64 {
+    func invoke(_ number: UInt64, _ words: [UInt64]) -> CallResult {
+      words.withUnsafeBufferPointer { provider.invoke(number: number, words: $0) }
+    }
+    let endpoint = invoke(TarwinCall.endpointCreate, [0, 1, 0])
+    ctx.userMemory[0x1100] = netAddress(0, 9400, [])
+    XCTAssertEqual(invoke(TarwinCall.endpointBind, [endpoint.first, 0x1100]).status, 0)
+    // join 239.5.5.5 — address-shaped: NetAddress + interface u32
+    ctx.userMemory[0x2000] = netAddress(0, 0, [239, 5, 5, 5]) + u32le(1)
+    XCTAssertEqual(invoke(TarwinCall.endpointSetOption, [endpoint.first, 10, 0x2000, 36]).status, 0)
+    if !loop {
+      ctx.userMemory[0x2100] = u32le(0)
+      XCTAssertEqual(invoke(TarwinCall.endpointSetOption, [endpoint.first, 13, 0x2100, 4]).status, 0)
+    }
+    return endpoint.first
+  }
+
+  private func sendToGroup(
+    _ ctx: MockContext, _ provider: inout EndpointSyncCalls<MockContext>, _ endpoint: UInt64
+  ) {
+    func invoke(_ number: UInt64, _ words: [UInt64]) -> CallResult {
+      words.withUnsafeBufferPointer { provider.invoke(number: number, words: $0) }
+    }
+    let payload = Array("mc loop".utf8)
+    ctx.userMemory[0x7000] = payload
+    ctx.userMemory[0x7200] = vector([(0x7000, payload.count)])
+    ctx.userMemory[0x3000] = netAddress(0, 9400, [239, 5, 5, 5])
+    _ = invoke(TarwinCall.endpointSendTo, [endpoint, 0x7200, 1, 0x3000, 0, 55, 950])
+  }
+
+  private func drive(_ ctx: MockContext, _ ticks: ClosedRange<UInt64>) {
+    for tick in ticks {
+      ctx.worker.runPass(at: tick)
+      for frame in ctx.worker.drainDriver() {
+        _ = ctx.worker.pump.publishLoopback(frame.bytes)
+      }
+    }
+  }
+
+  func testLoopEnabledReceivesOwnMulticastCopy() {
+    let ctx = MockContext()
+    ctx.setup()
+    ctx.entitlements = (1 << 1) | (1 << 2)
+    var provider = EndpointSyncCalls(ctx)
+    func invoke(_ number: UInt64, _ words: [UInt64]) -> CallResult {
+      words.withUnsafeBufferPointer { provider.invoke(number: number, words: $0) }
+    }
+    let endpoint = setup(ctx, &provider, loop: true)
+    ctx.userMemory[0x5000] = [UInt8](repeating: 0, count: 64)
+    ctx.userMemory[0x5100] = [UInt8](repeating: 0, count: 32)
+    ctx.userMemory[0x6000] = vector([(0x5000, 48)])
+    _ = invoke(TarwinCall.endpointReceiveFrom, [endpoint, 0x6000, 1, 0x5100, 0, 55, 951])
+    sendToGroup(ctx, &provider, endpoint)
+    drive(ctx, 1...20)
+    guard let completion = ctx.completions.first(where: { $0.key == 951 }) else {
+      return XCTFail("looped multicast copy never arrived")
+    }
+    XCTAssertEqual(completion.error, 0)
+    XCTAssertEqual(Array(ctx.userMemory[0x5000]!.prefix(7)), Array("mc loop".utf8))
+  }
+
+  func testLoopDisabledSuppressesOwnMulticastCopy() {
+    let ctx = MockContext()
+    ctx.setup()
+    ctx.entitlements = (1 << 1) | (1 << 2)
+    var provider = EndpointSyncCalls(ctx)
+    func invoke(_ number: UInt64, _ words: [UInt64]) -> CallResult {
+      words.withUnsafeBufferPointer { provider.invoke(number: number, words: $0) }
+    }
+    let endpoint = setup(ctx, &provider, loop: false)
+    ctx.userMemory[0x5000] = [UInt8](repeating: 0, count: 64)
+    ctx.userMemory[0x5100] = [UInt8](repeating: 0, count: 32)
+    ctx.userMemory[0x6000] = vector([(0x5000, 48)])
+    _ = invoke(TarwinCall.endpointReceiveFrom, [endpoint, 0x6000, 1, 0x5100, 0, 55, 951])
+    sendToGroup(ctx, &provider, endpoint)
+    drive(ctx, 1...20)
+    // the receive must NOT complete — the only traffic is the endpoint's
+    // own looped copy, which loop=0 suppresses.
+    XCTAssertNil(ctx.completions.first(where: { $0.key == 951 }))
+  }
+}

@@ -821,11 +821,12 @@ public final class NetPump {
   @discardableResult
   public func inputDatagram(
     _ ip: [UInt8], interface: UInt32, epoch: UInt64, at now: UInt64,
-    permit: (UInt64, UInt32, [UInt8]) -> Bool
+    permit: (UInt64, UInt32, [UInt8]) -> Bool, looped: Bool = false
   ) -> DatagramAdmission {
     for koid in mailboxOrder {
       guard let mailbox = mailboxes[koid] else { continue }
-      let result = mailbox.input(ip, interface: interface, epoch: epoch, at: now, permit: permit)
+      let result = mailbox.input(
+        ip, interface: interface, epoch: epoch, at: now, permit: permit, looped: looped)
       if result != .ignored { return result }
     }
     return .ignored
@@ -1126,6 +1127,14 @@ public final class NetPump {
     publish: (NetEgress) -> Bool
   ) -> WireInput? {
     guard packet.count >= ipHeader + 8 else { return nil }
+    // RFC 1122 §3.2.2: no ICMP error ever answers a multicast or broadcast
+    // destination — the error would storm every listener's sender.
+    if v6 {
+      guard packet.count >= 40 else { return nil }
+      if packet[24] == 0xff { return nil }
+    } else if packet[16] & 0xf0 == 224 || packet[16] == 255 {
+      return nil
+    }
     let udpLength = Int(packet[ipHeader + 4]) << 8 | Int(packet[ipHeader + 5])
     guard udpLength >= 8, ipHeader + udpLength <= packet.count else { return nil }
     let width = v6 ? 16 : 4
@@ -1201,7 +1210,7 @@ public final class NetPump {
       _ = inputWire(
         frame, interface: interface, epoch: epoch, mtu: mtu, at: now,
         permit: permit, initial: initial, canPromote: canPromote, accept: accept,
-        datagramPermit: datagramPermit, publish: publish)
+        datagramPermit: datagramPermit, publish: publish, looped: true)
       count += 1
     }
     return count
@@ -1217,7 +1226,7 @@ public final class NetPump {
     _ packet: [UInt8], interface: UInt32, epoch: UInt64, mtu: Int, at now: UInt64,
     permit: (TcpSegment) -> Bool, initial: () -> (UInt32, UInt32?), canPromote: () -> Bool,
     accept: (UInt64, UInt64) -> Void, datagramPermit: (UInt64, UInt32, [UInt8]) -> Bool,
-    publish: (NetEgress) -> Bool
+    publish: (NetEgress) -> Bool, looped: Bool = false
   ) -> WireInput {
     var packet = packet
     switch reassembler.input(packet, at: now) {
@@ -1279,7 +1288,8 @@ public final class NetPump {
       }
       return .undeliverable
     case 17:
-      let admission = inputDatagram(packet, interface: interface, epoch: epoch, at: now, permit: datagramPermit)
+      let admission = inputDatagram(
+        packet, interface: interface, epoch: epoch, at: now, permit: datagramPermit, looped: looped)
       // A valid datagram nothing claimed gets a port-unreachable, rate
       // limited, when the UDP header itself decodes. Anything malformed
       // drops silently as the wire requires.
