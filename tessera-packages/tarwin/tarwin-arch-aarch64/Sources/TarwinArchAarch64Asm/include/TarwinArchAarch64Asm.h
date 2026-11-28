@@ -227,6 +227,13 @@ void tarwin_aarch64_write_dbgwcr(uint64_t index, uint64_t value);
  * coherency and completes with a system barrier. */
 void tarwin_aarch64_cache_clean_poc(uint64_t address);
 
+/* Local instruction-cache synchronization for [base, base + byteCount), a
+ * nonempty representable range validated by the caller.  The primitive cleans
+ * the touched data lines to the point of unification, invalidates the matching
+ * instruction lines and completes the inner-shareable barriers and ISB before
+ * returning.  Cross-processor stop/restart discipline is composition work. */
+void tarwin_aarch64_instruction_cache_sync(uint64_t base, uint64_t byteCount);
+
 /* Volatile memory-mapped I/O.  Each width is exactly one architected access;
  * the primitives carry system-domain ordering barriers at their boundaries. */
 uint8_t tarwin_aarch64_mmio_load8(uint64_t address);

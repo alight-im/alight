@@ -59,6 +59,7 @@ for symbol in \
   tarwin_aarch64_rndrrs_checked \
   tarwin_aarch64_smccc_call \
   tarwin_aarch64_cache_clean_poc \
+  tarwin_aarch64_instruction_cache_sync \
   tarwin_aarch64_read_id_aa64dfr0 \
   tarwin_aarch64_read_mdscr \
   tarwin_aarch64_write_mdscr \
@@ -396,6 +397,18 @@ printf '%s\n' "$gicinit" | grep -Eiq 'mrs[[:space:]]+x10,[[:space:]]*ICC_PMR_EL1
 cacheclean=$(llvm-objdump -d "$out/Entry.o" | sed -n '/<tarwin_aarch64_cache_clean_poc>:/,/^$/p')
 printf '%s\n' "$cacheclean" | grep -Eiq 'dc[[:space:]]+cvac,[[:space:]]*x0'
 test "$(printf '%s\n' "$cacheclean" | grep -cE 'dsb[[:space:]]+sy')" -eq 2
+
+# Written instructions become executable only through the architecture's
+# data-clean/instruction-invalidate sequence. The primitive reads CTR_EL0
+# rather than assuming one cache-line size, uses both cache-maintenance
+# operations, completes each phase in the inner-shareable domain and finishes
+# with instruction synchronization.
+icachesync=$(llvm-objdump -d "$out/Entry.o" | sed -n '/<tarwin_aarch64_instruction_cache_sync>:/,/^$/p')
+printf '%s\n' "$icachesync" | grep -Eiq 'mrs[[:space:]]+x2,[[:space:]]*ctr_el0'
+printf '%s\n' "$icachesync" | grep -Eiq 'dc[[:space:]]+cvau,[[:space:]]*x4'
+printf '%s\n' "$icachesync" | grep -Eiq 'ic[[:space:]]+ivau,[[:space:]]*x4'
+test "$(printf '%s\n' "$icachesync" | grep -cE 'dsb[[:space:]]+ish')" -eq 2
+printf '%s\n' "$icachesync" | grep -Eiq '^[[:space:]]+[0-9a-f]+:[[:space:]].*[[:space:]]isb$'
 
 # CPACR_EL1, not CPTR_EL2, is the lower-exception-level lazy floating-point
 # and vector trap control used for user threads in the VHE host regime.
