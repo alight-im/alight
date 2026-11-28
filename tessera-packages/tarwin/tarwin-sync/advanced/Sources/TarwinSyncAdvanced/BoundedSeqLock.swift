@@ -33,6 +33,50 @@ public enum SeqLockProbe<Value>: Sendable where Value: Sendable {
   case unstable(retries: UInt32)
 }
 
+/// Architecture-neutral bounded backoff for a sequence-lock retry.
+///
+/// The kernel's architecture port supplies the pause primitive (a bounded
+/// spin-loop hint such as aarch64 `yield`/x64 `pause`, or a no-op where no
+/// hint exists); this type only chooses how many times that primitive is
+/// invoked for one lost read. Delays grow exponentially from one invocation
+/// up to a caller-chosen cap. A caller resets the value when starting a new
+/// independent retry sequence; the convenience read forms use a fresh value.
+/// No jitter is added inside the kernel primitive: the callers that need
+/// jitter already own a CPU or thread ordinal from which to derive it, while
+/// the retry path itself remains deterministic and analyzable.
+public struct SeqLockRetryBackoff: Equatable, Sendable {
+  public private(set) var invocations: UInt32
+  public let maximumInvocations: UInt32
+
+  @_semantics("tarwin.context.any")
+  public init(maximumInvocations: UInt32 = 64) {
+    // Zero cannot mean "never pause": the operation has already lost a sequence
+    // attempt and the caller asked for a shaped retry. Clamp it to the
+    // smallest bounded pause rather than trapping in a kernel primitive.
+    self.maximumInvocations = maximumInvocations == 0 ? 1 : maximumInvocations
+    invocations = 1
+  }
+
+  /// Run one backoff pause and grow the next one, saturating at the cap.
+  /// The closure is invoked exactly once even when the cap is one; it receives
+  /// the number of architecture pause iterations to execute.
+  @_semantics("tarwin.context.any")
+  public mutating func pause(_ pause: (UInt32) -> Void) {
+    pause(invocations)
+    guard invocations < maximumInvocations else { return }
+    if invocations > maximumInvocations / 2 {
+      invocations = maximumInvocations
+    } else {
+      invocations &*= 2
+    }
+  }
+
+  @_semantics("tarwin.context.any")
+  public mutating func reset() {
+    invocations = 1
+  }
+}
+
 /// Read-mostly sequence lock with a bounded-reader completion rule.
 ///
 /// `KernelSeqLock` states the seqlock primitive: writers serialize, publish an
@@ -63,22 +107,27 @@ public struct KernelBoundedSeqLock: ~Copyable, Sendable {
   @_semantics("tarwin.context.any")
   public init() {}
 
-  /// Begin the serialized write section. The odd store is release-ordered so
-  /// a reader that observes it cannot use data from before the writer entry as
-  /// a snapshot of the write section.
+  /// Begin the serialized write section. The odd store is sequentially
+  /// consistent because the publication edge must order both ways here: data
+  /// mutation after it must not become visible to a reader that still saw the
+  /// preceding even sequence, while the store itself remains ordered with the
+  /// writer-gate acquisition.
   @_semantics("tarwin.context.any")
   public borrowing func writeBegin() {
     writerGate.lock()
     let value = sequence.load(ordering: .acquiring)
-    sequence.store(value &+ 1, ordering: .releasing)
+    assert(value & 1 == 0)
+    sequence.store(value &+ 1, ordering: .sequentiallyConsistent)
   }
 
   /// End the serialized write section. Publication of the even sequence is
-  /// ordered before the gate release; a fallback reader that subsequently
-  /// takes the gate cannot observe a half-published sequence.
+  /// ordered after every data mutation of the section and before the gate
+  /// release; a fallback reader that subsequently takes the gate cannot
+  /// observe a half-published sequence.
   @_semantics("tarwin.context.any")
   public borrowing func writeEnd() {
     let value = sequence.load(ordering: .acquiring)
+    assert(value & 1 == 1)
     sequence.store(value &+ 1, ordering: .releasing)
     writerGate.unlock()
   }
@@ -97,7 +146,8 @@ public struct KernelBoundedSeqLock: ~Copyable, Sendable {
   public borrowing func writeBeginInterrupts(mask: () -> UInt64) -> SpinInterruptTicket {
     let ticket = writerGate.lockInterrupts(mask: mask)
     let value = sequence.load(ordering: .acquiring)
-    sequence.store(value &+ 1, ordering: .releasing)
+    assert(value & 1 == 0)
+    sequence.store(value &+ 1, ordering: .sequentiallyConsistent)
     return ticket
   }
 
@@ -106,6 +156,7 @@ public struct KernelBoundedSeqLock: ~Copyable, Sendable {
     _ ticket: SpinInterruptTicket, restore: (UInt64) -> Void
   ) {
     let value = sequence.load(ordering: .acquiring)
+    assert(value & 1 == 1)
     sequence.store(value &+ 1, ordering: .releasing)
     writerGate.unlockInterrupts(ticket, restore: restore)
   }
@@ -172,6 +223,65 @@ public struct KernelBoundedSeqLock: ~Copyable, Sendable {
       assert(readValidate(begin))
       return SeqLockRead(value: value, path: .locked, retries: retries)
     }
+  }
+
+  /// The bounded read with architecture-supplied backoff between lost
+  /// sequence attempts. `pause` is invoked only after a loss, never on the
+  /// uncontended fast path; it must be bounded, non-sleeping and appropriate
+  /// for the calling context (the architecture's spin hint or a no-op). The
+  /// retry count semantics are identical to `read(retryLimit:copy:)`.
+  @_semantics("tarwin.context.any")
+  public borrowing func read<Value: Sendable>(
+    retryLimit: UInt32,
+    backoff maximumInvocations: UInt32,
+    pause: (UInt32) -> Void,
+    copy body: () -> Value
+  ) -> SeqLockRead<Value> {
+    var retries: UInt32 = 0
+    var backoff = SeqLockRetryBackoff(maximumInvocations: maximumInvocations)
+    while retries < retryLimit {
+      if let begin = readBegin() {
+        let value = body()
+        if readValidate(begin) {
+          return SeqLockRead(value: value, path: .sequence, retries: retries)
+        }
+      }
+      retries &+= 1
+      if retries < retryLimit { backoff.pause(pause) }
+    }
+
+    return withReaderExclusion {
+      let begin = sequence.load(ordering: .acquiring)
+      assert(begin & 1 == 0)
+      let value = body()
+      assert(readValidate(begin))
+      return SeqLockRead(value: value, path: .locked, retries: retries)
+    }
+  }
+
+  /// The backoff form of `probe` for callers that refuse the writer-excluding
+  /// fallback. The retry bound and result are unchanged; only the waits
+  /// between losses are shaped.
+  @_semantics("tarwin.context.any")
+  public borrowing func probe<Value: Sendable>(
+    retryLimit: UInt32,
+    backoff maximumInvocations: UInt32,
+    pause: (UInt32) -> Void,
+    copy body: () -> Value
+  ) -> SeqLockProbe<Value> {
+    var retries: UInt32 = 0
+    var backoff = SeqLockRetryBackoff(maximumInvocations: maximumInvocations)
+    while retries < retryLimit {
+      if let begin = readBegin() {
+        let value = body()
+        if readValidate(begin) {
+          return .read(SeqLockRead(value: value, path: .sequence, retries: retries))
+        }
+      }
+      retries &+= 1
+      if retries < retryLimit { backoff.pause(pause) }
+    }
+    return .unstable(retries: retries)
   }
 
   /// The bounded read without its liveness fallback. This is for an operation
