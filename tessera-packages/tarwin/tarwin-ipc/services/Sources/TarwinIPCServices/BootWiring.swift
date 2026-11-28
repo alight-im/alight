@@ -121,8 +121,8 @@ public enum BootWiring {
     // everything it references is already placed, and a cycle — a
     // self-reference included, whose own bit never leaves the unplaced
     // set — strands its members forever.
-    let masks = referenceMasks(services)
-    if selectOrder(services.count, masks: masks, into: nil) == nil {
+    let masks = unsafe referenceMasks(services)
+    if unsafe selectOrder(services.count, masks: masks, into: nil) == nil {
       return .cyclic
     }
     return .valid
@@ -212,7 +212,7 @@ public enum BootWiring {
     }
     // The same selection the validator's cycle proof runs: a validated
     // wiring always orders, an unvalidated one answers false here.
-    return selectOrder(services.count, masks: referenceMasks(services), into: order) != nil
+    return unsafe selectOrder(services.count, masks: referenceMasks(services), into: order) != nil
   }
 }
 
