@@ -91,3 +91,89 @@ extension MpHandshake.Outcome {
     return false
   }
 }
+
+/// Passive side of the same negotiation: the listener's answer machine.
+/// receiveSyn captures the initiator's proposal, synAckOptionBody emits
+/// this host's key under exactly one shared crypto algorithm, and
+/// receiveAck validates the third segment's echo of both keys. Fallback
+/// mirrors the initiator: anything missing or invalid is plain TCP.
+public struct MpResponder {
+  public private(set) var outcome = MpHandshake.Outcome.proposed
+  public let localKey: UInt64
+  private var synFlags: UInt8?
+  private var peerKey: UInt64?
+
+  /// nil key means the listener does not speak multipath: outcome stays
+  /// proposed and every emission is nil, which encodes no option at all.
+  public init?(key: UInt64?) {
+    guard let key else { return nil }
+    localKey = key
+  }
+
+  /// Capture the SYN's MP_CAPABLE body. Absent/invalid means the connection
+  /// will be plain TCP regardless of what the SYN/ACK carries — do not
+  /// answer multipath to a host that cannot continue it.
+  public mutating func receiveSyn(_ body: ArraySlice<UInt8>?) {
+    guard outcome == .proposed else { return }
+    guard let body, let offer = MpCapable.decode(body), offer.version == 1,
+      offer.senderKey == nil, offer.receiverKey == nil,
+      offer.flags & MpCapable.flagHmacSha256 != 0
+    else {
+      outcome = .fallback
+      return
+    }
+    synFlags = offer.flags
+  }
+
+  /// MP_CAPABLE body for the SYN/ACK: this host's key, HMAC-SHA256 chosen,
+  /// checksum bit when either side requires it.
+  public func synAckOptionBody() -> [UInt8]? {
+    guard let synFlags, outcome == .proposed else { return nil }
+    var flags = MpCapable.flagHmacSha256
+    if synFlags & MpCapable.flagChecksum != 0 { flags |= MpCapable.flagChecksum }
+    return MpCapable(
+      version: 1, flags: flags, senderKey: localKey, receiverKey: nil, dataLevelLength: nil
+    ).encode(role: .synAck, checksum: false)
+  }
+
+  /// Validate the final ACK's echo: both keys present, the receiver key
+  /// exactly ours, flags consistent with the negotiation. Anything else
+  /// falls back — the connection is plain TCP from here.
+  public mutating func receiveAck(_ body: ArraySlice<UInt8>?) {
+    guard outcome == .proposed, synFlags != nil else { return }
+    guard let body, let confirm = MpCapable.decode(body),
+      confirm.senderKey != nil, confirm.receiverKey == localKey,
+      let synFlags,
+      let negotiated = MpCapableNegotiation.ackFlags(syn: synFlags, synAck: synAckFlags),
+      confirm.flags == negotiated
+    else {
+      outcome = .fallback
+      return
+    }
+    peerKey = confirm.senderKey
+    outcome = .capable(checksum: MpCapableNegotiation.checksumRequired(ackFlags: negotiated))
+  }
+
+  private var synAckFlags: UInt8 {
+    var flags = MpCapable.flagHmacSha256
+    if let synFlags, synFlags & MpCapable.flagChecksum != 0 { flags |= MpCapable.flagChecksum }
+    return flags
+  }
+
+  public var localIdsn: UInt64? {
+    guard case .capable = outcome else { return nil }
+    return TarwinNet.mptcpIdsn(localKey, sha256: TarwinNet.sha256)
+  }
+  public var peerIdsn: UInt64? {
+    guard case .capable = outcome, let peerKey else { return nil }
+    return TarwinNet.mptcpIdsn(peerKey, sha256: TarwinNet.sha256)
+  }
+  public var localToken: UInt32? {
+    guard case .capable = outcome else { return nil }
+    return TarwinNet.mptcpToken(localKey, sha256: TarwinNet.sha256)
+  }
+  public var peerToken: UInt32? {
+    guard case .capable = outcome, let peerKey else { return nil }
+    return TarwinNet.mptcpToken(peerKey, sha256: TarwinNet.sha256)
+  }
+}
