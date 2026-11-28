@@ -25,6 +25,10 @@ call by its call number. The second kind goes to
 `PortRingAsyncCallBackend` in `Sources/TarwinIPCObservers/RingExecution.swift`,
 which the package that owns the call implements; the record layout is
 `PortCallSubmission` in `Sources/TarwinIPC/PortSubmissions.swift`.
+`PortRingAsyncCallTable` (`RingAsyncCalls.swift`) joins those independent
+owners at boot: fixed caller-pinned slots route one call number to one pinned
+backend context through a non-capturing C adapter, without allocation or a
+ring-turn scan of unrelated operations.
 
 `Channel.call` is one system call with two forms (`ChannelCalls` in
 `Sources/TarwinIPCObservers/BlockingChannelCalls.swift`). With a completion
