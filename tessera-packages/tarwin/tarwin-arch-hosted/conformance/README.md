@@ -35,11 +35,12 @@ Implemented suites so far:
 | --- | --- |
 | `objects.types-rights-signals` | The sealed object type, generic right and signal population through production allocation, enforcement and observer paths |
 | `objects.handle-lifetime` | Install, duplicate-right enforcement, attenuation, close invalidation, double-close refusal |
-| `objects.ring-semantics` | Shared-ring ordering, payload integrity, capacity, idle-notification edges, wrong-side refusal, geometry capture and hostile-peer failure |
-| `objects.port-completion-semantics` | Per-object completion order, post provenance, repeating credits, deferred-work ownership, completion-ring backpressure and close invalidation |
+| `ipc.port` | Per-object completion order, post provenance, repeating credits, deferred-work process ownership, completion-ring backpressure and close invalidation |
+| `ipc.ring` | Shared-ring ordering and payload integrity at multiple strides, capacity and idle-notification edges, wrong-side refusal, geometry capture and permanent hostile-peer failure |
+| `ipc.call` | Service-wire routing, transaction matching, service-call state, direct switch and caller-context accounting |
+| `ipc.cancel` | Asynchronous Channel.call cancellation and deadline completion ownership exactly once, including response matching |
+| `ipc.peer-death` | Peer close consumes every outstanding asynchronous channel call exactly once as PeerClosed and leaves no transaction reusable |
 | `objects.channel-message-semantics` | Bounded channel FIFO, byte quota, exact handle transfer, admission validation, peer-close draining, signals and copy-on-write snapshots |
-| `objects.channel-completion-cancel-close` | Asynchronous Channel.call completion ownership across cancellation, deadline order, response matching and peer death |
-| `objects.synchronous-call-semantics` | Service-wire routing, transaction matching, service-call state, direct switch and caller-context accounting |
 | `syscalls.dispatch-origin-arguments` | LibTessera origin enforcement, assigned-number and signature refusals, x64 argument tails, observer pairing, process-exit handoff and ISA result discipline |
 | `syscalls.user-copy-fault-isolation` | Byte-granular copies, argument-word alignment and endianness, range preflight, failed-input zeroing and primitive-backed dispatcher composition |
 | `sched.precedence-starvation` | Class precedence both directions, idle class last, no lockout of ready work |
@@ -50,6 +51,8 @@ Implemented suites so far:
 | `sched.work-interval` | Owner-only interval control, membership capacity, epoch-bound charging and completion, deadline-risk boost and capacity-scaled accounting |
 | `sched.heterogeneous-placement` | Background/utility core confinement, ISA feature and sibling-isolation filters, energy-aware wake selection and thermal frequency ceilings |
 | `sched.preemption-critical-section` | Exact 20 µs preemption-off boundary, nested windows as one outermost section, invalid exits and permanent clock-failure closure |
+| `time.clock-page` | Shared-page architectural addresses, frame validation, seqlocked publication, suspended-clock refusal and monotonic/boot split across sleep |
+| `time.timer-deadlines` | Upward comparator conversion, exact deadline ordering, generation-checked cancellation, periodic phase accounting, CPU-clock identity binding and monotonic wake sleep refusal |
 | `sched.deadline-admission-budget` | Feasible admission, overcommit refusal, unentitled refusal, deadline precedence |
 
 Build and test with the usual capped commands, for example

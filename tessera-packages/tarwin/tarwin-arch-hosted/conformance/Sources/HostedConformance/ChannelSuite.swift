@@ -139,35 +139,51 @@ private func channelPeerCloseExactlyOnce() -> Bool {
   return true
 }
 
-/// `objects.channel-completion-cancel-close`: asynchronous Channel.call
-/// completion ownership across cancellation, deadline, response matching and
-/// peer death, through the production transaction table and completion port.
+/// `ipc.cancel`: asynchronous Channel.call cancellation and deadline
+/// ownership through the production transaction table and completion port.
 func makeChannelCompletionCase() -> HostedCase {
   HostedCase(
-    key: "objects.channel-completion-cancel-close", suite: HostedSuiteName.objectsIPC,
-    title: "channel completion cancellation, deadlines and peer death"
+    key: "ipc.cancel", suite: HostedSuiteName.objectsIPC,
+    title: "channel completion cancellation and deadline ownership"
   ) { context in
     guard let outcome = context.onCPU(0, {
       () -> HostedCaseOutcome in
-      var rows: [String] = []
       var failures: [String] = []
-      ipcEvidence(
-        &rows, &failures, behavior: "cancellation-completion-exactly-once",
-        passed: channelCancellationExactlyOnce(),
-        detail: "cancellation did not own the only completion", family: "channel-completion")
-      ipcEvidence(
-        &rows, &failures, behavior: "deadline-and-response-exactly-once",
-        passed: channelDeadlineAndResponseExactlyOnce(),
-        detail: "deadline order or response consumption wrong", family: "channel-completion")
-      ipcEvidence(
-        &rows, &failures, behavior: "peer-close-completion-exactly-once",
-        passed: channelPeerCloseExactlyOnce(),
-        detail: "peer close missed or repeated a completion", family: "channel-completion")
-      if failures.isEmpty {
-        return .passed(
-          "cancellation, deadline ordering, response matching and peer close each owned completions exactly once",
-          rows: rows)
+      if !channelCancellationExactlyOnce() { failures.append("cancellation-exactly-once") }
+      if !channelDeadlineAndResponseExactlyOnce() { failures.append("deadline-and-response-exactly-once") }
+      let passed = failures.isEmpty && context.machine.frameFaultCount == 0
+      let rows = [
+        "object-ipc-behavior\tcancellation\t\(passed ? "completed-passed" : "completed-failed")"
+      ]
+      if passed {
+        return .passed("cancellation and deadline ordering owned every completion exactly once", rows: rows)
       }
+      if context.machine.frameFaultCount != 0 { failures.append("machine-frame-faults") }
+      return .failed(failures.joined(separator: ","), rows: rows)
+    })
+    else { return .notVerified("the machine refused the cpu entry") }
+    return outcome
+  }
+}
+
+/// `ipc.peer-death`: peer close consumes every outstanding asynchronous
+/// channel call independently, publishes PeerClosed exactly once and leaves
+/// no transaction alive for a later response or close to consume again.
+func makeChannelPeerDeathCase() -> HostedCase {
+  HostedCase(
+    key: "ipc.peer-death", suite: HostedSuiteName.objectsIPC,
+    title: "channel peer-death completion ownership"
+  ) { context in
+    guard let outcome = context.onCPU(0, {
+      () -> HostedCaseOutcome in
+      var failures: [String] = []
+      if !channelPeerCloseExactlyOnce() { failures.append("peer-close-exactly-once") }
+      let passed = failures.isEmpty && context.machine.frameFaultCount == 0
+      let rows = [
+        "object-ipc-behavior\tpeer-death\t\(passed ? "completed-passed" : "completed-failed")"
+      ]
+      if passed { return .passed("peer close owned every completion exactly once", rows: rows) }
+      if context.machine.frameFaultCount != 0 { failures.append("machine-frame-faults") }
       return .failed(failures.joined(separator: ","), rows: rows)
     })
     else { return .notVerified("the machine refused the cpu entry") }

@@ -22,10 +22,11 @@ public func hostedSuites() -> [HostedSuite] {
       cases: [
         makeObjectPopulationCase(),
         makeHandleLifetimeCase(),
-        makeRingSemanticsCase(),
         makePortCompletionCase(),
+        makeRingSemanticsCase(),
         makeChannelMessageCase(),
         makeChannelCompletionCase(),
+        makeChannelPeerDeathCase(),
         makeSynchronousCallCase(),
       ]),
     HostedSuite(
@@ -37,6 +38,9 @@ public func hostedSuites() -> [HostedSuite] {
     HostedSuite(
       name: HostedSuiteName.scheduling,
       cases: schedulingCases()),
+    HostedSuite(
+      name: "time",
+      cases: timeCases()),
   ]
 }
 
