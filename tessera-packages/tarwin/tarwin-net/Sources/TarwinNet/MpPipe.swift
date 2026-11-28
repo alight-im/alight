@@ -67,6 +67,13 @@ public struct MpPipe {
   /// first subflow, whose linear plane is wire-equivalent; register it
   /// with `first: true` and the pipe treats its events as session input
   /// anyway once it converts.
+  /// Mint a join handshake from the session's own nonce stream and
+  /// address numbering — the session is pipe-owned, so the mint lives
+  /// here rather than letting composition copy-mutate-replace.
+  public mutating func mintJoin(backup: Bool = false) -> MpJoinHandshake {
+    session.joinInitiator(backup: backup).handshake
+  }
+
   public mutating func addSubflow(_ id: UInt64, mss: UInt64, first: Bool = false) {
     scheduler.addSubflow(id, mss: mss)
     integrity[id] = MpSubflowIntegrity(role: first ? .initial : .joined)
