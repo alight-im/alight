@@ -1,4 +1,34 @@
 # Tarwin specification audit
+Round 112, at 15604: fold the Tarwin-affecting landed changes of 15581
+to 15602 (15584 was this audit's own landing of round 111; nothing
+Tarwin-affecting landed at 15603 or 15604, which are kwift-language
+changes). They are 15582 (the hosted channel-message conformance case;
+sections 16 and 34), 15583 (the block QoS queue-submission scale
+benchmark; section 20), 15587 (the boot-option test target wired into
+the host conformance registry; section 34), 15590 (the TS-161 to TS-166
+decision renumber; no rule change), 15593 (mapping-epoch proof at
+backing completion and the storage-handoff/authority-mutation split,
+MM-240 and MM-241; section 13), 15594 (the connected-standby
+conformance guest case; sections 26 and 34), 15595 (strict memory
+safety markers in the IPC boot services; section 16), 15601 (batch
+closure symbol resolution in the loader; section 7) and 15602 (PCI
+power/reset control serialization; section 19). The other sequences of
+the interval have no Tarwin implementation change in their landed
+paths. Sequences from 15603 remain unaudited. Run here: nothing; every
+fold is read-only source evidence. No status word changed. No
+specification text changed.
+Evidence-base defect noted, not fixed here (`decisions.md` is the
+implementers' file, not this audit's): at 15604 the file carries
+duplicate decision identifiers — DV-143 now names both the PCI
+power/reset serialization of 15602 (line 2626) and the earlier
+transparent-restart containment decision (line 2661); AR-045, RC-014
+and SY-001 each name two different decisions; and EX-106 and SY-005
+appear as verbatim duplicated rows (lines 646/664 and 598/600), the
+merge-loss pattern the editing notes of this file describe. The TS-161
+renumber of 15590 fixed exactly this class of defect for one
+identifier; the rest stand, and citations of the colliding identifiers
+are ambiguous until an implementer renumbers them.
+
 Round 111, at 15580: fold the Tarwin-affecting landed changes of 15558
 to 15579 (15557 and 15580 were this audit's own landings). They are 15559
 (the lock-order live depth audit; section 15), 15561 (every subsystem
@@ -4518,6 +4548,20 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   of section 6 stand.
 ### §7 Images and the loader — Mechanism
 
+- Folded at 15604 (the change of 15601; read, not run), §7.2 step 3.
+  `resolveLinkClosure` is the batch form of import binding for a whole
+  dependency-ordered closure: each framework image binds in the order
+  `planModuleDependencyOrder` proved, one pass over its import records
+  against the modules already bound, so resolution never costs the
+  product of images and imports; duplicate module names, missing export
+  indices and wrong metadata are closed outcomes, and on every result
+  but `.resolved` the call has withdrawn everything it reserved, newest
+  first, leaving the module table as it was
+  (`tarwin-loader/linking/Sources/TarwinLoaderLinking/LinkClosureResolution.swift:70`).
+  Package mechanism with host tests
+  (`Tests/TarwinLoaderLinkingTests/LinkClosureResolutionTests.swift`);
+  no process creation composes it. No status change.
+
 - Folded at 15365 (the changes of 15298 and 15300; read, not run),
   §7.2 and §7.5. `validateLinkImage` now ties loader records back to the
   same admitted immutable file, proves the complete relocation write set
@@ -8749,6 +8793,27 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   Status unchanged.
 ### §13 Virtual memory — Mechanism
 
+- Folded at 15604 (the change of 15593, MM-240 and MM-241; read, not
+  run), §13.3 and §13.5. The virtual-memory fault director now carries
+  a nonzero mapping epoch per transaction: backing completion must
+  present the current epoch before a publish step is returned, and a
+  changed epoch ends the fault in retry — the backing operation's real
+  handoff completes and remains releaseable, but no translation is
+  reserved or published into a mapping that was unmapped, protected or
+  replaced while the I/O was outstanding
+  (`tarwin-mm/virt/Sources/TarwinMMVirt/VirtFaultDirector.swift:381` to
+  `:388`). Translation publication and `finishPublication` are one
+  serialized critical section with unmap/protect teardown, which is
+  what makes the generation proof sufficient. MM-241 divides backing
+  mutations into storage handoffs (copy-on-write, private-file copy,
+  compression, swap-out, decommit, destruction, purge — the old backing
+  epoch closes) and authority-only mutations (a shared-file write
+  upgrade or a cache-policy change reopens the same backing epoch and
+  never makes its lease releaseable; write upgrades revoke only
+  writable consumers, cache-policy changes every consumer). Host tests
+  only; the fault director is still uncomposed into the linked kernel.
+  No status change.
+
 - Folded at 15526 (the changes of 15433, 15483, 15504, 15450 and 15496;
   read, not run), §13.3, §13.8 and §13.10. The new `tarwin-mm/virt`
   package is the virtual-memory fault coordinator: a fixed transaction
@@ -10346,6 +10411,22 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
     periods are still driven only on demand.
 
 ### §16 Inter-process communication — Mechanism
+
+- Folded at 15604 (the changes of 15582 and 15595; read, not run),
+  §16.1 and §16.4. The hosted conformance registry gains the
+  channel-message case: it drives `TarwinIPCChannels`' production pair
+  and queue over hosted memory — FIFO and byte backpressure, exact
+  handle motion, admission validation, peer-close draining, signals and
+  the large-message copy-on-write boundary with a memory-manager-shaped
+  snapshot owner
+  (`tarwin-arch-hosted/conformance/Sources/HostedConformance/ChannelMessageSuite.swift`).
+  In the boot-service package the strict memory safety markers of
+  Swift's `-strict-memory-safety` checking now annotate the unsafe
+  buffer uses of `BootWiring`, `EarlyServiceBoot` and `StartupWrite`,
+  and `BootServiceNames` requires both end bytes of a service name to
+  differ from `0x2E` in one condition
+  (`tarwin-ipc/services/Sources/TarwinIPCServices/BootServiceNames.swift:36`).
+  Host evidence only. No status change.
 
 - Folded at 15557 (the change of 15547; read, not run), §16. Early
   service boot gains its chain driver: ordered startup outcomes and
@@ -12516,6 +12597,23 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
 
 ### §19 Device access and the kernel side of DeviceKit — Partial
 
+- Folded at 15604 (the change of 15602, the PCI DV-143; read, not
+  run), §19.2. PCI slot power and reset are now mutually exclusive at
+  the serialized controllers: `KernelDeviceContext` refuses a power
+  call with `busy` while the slot's reset controller is pending and a
+  reset while the power controller has a pending target, controller
+  state authoritative because a power transition can still be in its
+  power-domain phase before the first bus write; `PciFunctionControl`
+  is the single PCI endpoint composition behind
+  `DeviceCallMachine.controlHardware`, adding the hardware-sequence
+  exclusion as defense in depth
+  (`tarwin-device/Sources/TarwinDevice/PciControl.swift`,
+  `tarwin-device/kernel/Sources/TarwinDeviceKernel/KernelDeviceContext.swift`).
+  Host tests only. Note: the decision row landed as DV-143, an
+  identifier the file already carries for the transparent-restart
+  containment decision — the duplication is recorded in this round's
+  header. No status change.
+
 - Folded at 15580 (the change of 15575; read, not run), §19.2. The
   driver-restart orchestrator now contains faults raised during restart
   startup, so a faulting driver does not take the restart composition
@@ -14265,6 +14363,17 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   not yet consume these properties in a running driver match, and the
   section's enumeration/composition gaps stand. Status unchanged.
 ### §20 Storage — Partial
+
+- Folded at 15604 (the change of 15583; read, not run), §20. The whole
+  public block QoS submission path — resolve, stamp, enqueue, dispatch,
+  complete — now has its scale benchmark: 160,000 iterations against a
+  device whose live scheduler occupancy is held constant, so any growth
+  across the run is cost the submission history itself added
+  (`tarwin-block/qos/Tests/TarwinBlockQosTests/ScaleBenchmarks.swift`,
+  `testQueueSubmissionCostDoesNotGrowWithSubmissionHistory`). This is
+  the measurement the performance rule requires of the submission path
+  of 15534; host benchmark evidence only, not run here. No status
+  change.
 
 - Folded at 15557 (the change of 15534; read, not run), §20. Block QoS
   enforcement reaches queue submission: issued and stamped commands are
@@ -18858,6 +18967,20 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   reads or attests the byte in a linked boot, and the signer/attestation
   composition gaps stand. Status unchanged.
 ### §26 Power and thermal management — Mechanism
+
+- Folded at 15604 (the change of 15594; read, not run), §26.1. The
+  conformance guest's power suite lands the connected-standby case
+  itself: the same suspend machine offered as a mobile platform with
+  `connectedStandbySupported`, a `StandbyPolicy` maintenance budget and
+  spurious limit, entries counted on idle-phase entry by request or
+  maintenance-done, maintenance wakes on the timer, exactly one exit to
+  Running, and the residency and trace counters captured for the strict
+  behavior-health envelope
+  (`conformance/guest/Sources/GuestCases/Power.swift:404` to `:570`,
+  the `power.connected-standby` case at `:570`). Round 109's fold of
+  15461/15462 anticipated this case; it is the change of 15594 that
+  lands it. Guest-harness evidence; no platform power driver stands
+  behind it in a kernel. No status change.
 
 - Folded at 15526 (the changes of 15514, 15413, 15461 and 15462; read,
   not run), §26.4. The new `tarwin-power/thermal` package propagates
@@ -23978,6 +24101,20 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   status change.
 
 ### §34 Conformance and performance — Gap
+
+- Folded at 15604 (the changes of 15582, 15587 and 15594; read, not
+  run). The hosted conformance registry gains the channel-message suite
+  (the §16 entry: `ChannelMessageSuite.swift`, wired at
+  `tarwin-arch-hosted/conformance/Sources/HostedConformance/Registry.swift:27`);
+  the host conformance registry wires the `tarwin-image/bootopts` test
+  target as `image.boot-options` in the boot-update suite
+  (`conformance/Sources/HostSuites/Registry.swift:1728`); and the
+  acceptance catalog carries `power.connected-standby` with its
+  behavior-health envelope
+  (`conformance/Sources/Acceptance/Section34BehaviorHealth.swift:87`,
+  the guest case itself in the §26 entry). All of it is host-side and
+  guest-harness evidence: the §34 gate's reference-device suites and
+  Linux-comparison measurements stand unmet. No status change.
 
 - Folded at 15580 (the change of 15561; read, not run). Every subsystem
   test target is now wired into the host conformance registry
