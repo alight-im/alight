@@ -38,6 +38,8 @@ public struct XcodebuildRequest: Sendable, Equatable {
   public var derivedData: URL?
   /// `-toolchain`: an installed toolchain identifier or path.
   public var toolchain: String?
+  /// `-jobs`: the maximum number of concurrent SwiftPM build jobs.
+  public var jobs: Int?
   /// `-only-testing:` identifiers, joined for `swift test --filter`.
   public var testFilter: String?
   /// `-skip-testing:` identifiers, joined for `swift test --skip`.
@@ -72,6 +74,7 @@ public struct XcodebuildRequest: Sendable, Equatable {
     sdk = nil
     derivedData = nil
     toolchain = nil
+    jobs = nil
     testFilter = nil
     testSkip = nil
     coverage = false
@@ -139,6 +142,11 @@ public struct XcodebuildRequest: Sendable, Equatable {
         case "-derivedDataPath": derivedData = URL(fileURLWithPath: value)
         case "-resultBundlePath": resultBundle = URL(fileURLWithPath: value)
         case "-toolchain": toolchain = value
+        case "-jobs":
+          guard let count = Int(value), count > 0 else {
+            throw KCodeError.invalidArgument("-jobs must be a positive integer, not `\(value)`")
+          }
+          jobs = count
         default:
           settings[option] = value
         }
@@ -175,6 +183,7 @@ public struct XcodebuildRequest: Sendable, Equatable {
     request.destination = destination
     request.derivedData = derivedData
     request.toolchain = toolchain
+    request.jobs = jobs
     request.sdk = sdk
     request.codeCoverage = coverage
     request.resultBundle = resultBundle
