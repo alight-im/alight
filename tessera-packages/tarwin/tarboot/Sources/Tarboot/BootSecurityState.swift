@@ -27,12 +27,47 @@ public func bootFlagBit(
   return 0
 }
 
+/// Bit numbers of this train's command-option assignment (Appendix A.1
+/// offset 200, decision BO-095): bit 0 suppresses the boot splash, bit 1
+/// suppresses the kernel's early console, bit 2 keeps that console past the
+/// display handoff, bit 3 is the verbose bootstrap log and bit 4 the
+/// extended startup checks. Bits 2 and 3 are valid only with the debug-image
+/// security bit, which the kernel proves from the same handoff; every bit at
+/// or above 5 is unassigned and invalid in the handoff rather than ignored.
+public enum BootCommandOptionBit: UInt8 {
+  case suppressBootSplash = 0
+  case suppressEarlyConsole = 1
+  case keepEarlyConsole = 2
+  case verboseBootstrapLog = 3
+  case extendedStartupChecks = 4
+}
+
+/// Mask of every command-option bit train 26.11.1 assigns: the largest
+/// allowance a signature of this train can grant, because the kernel has no
+/// meaning for any other bit. This mirror is exactly the kernel-side
+/// assignment of `tarwin-image/bootopts`, which tarboot cannot import
+/// without cycling the boot/image package graph (decision BO-095); the two
+/// sides are held equal as they are for the section 7.6 position set.
+public let bootCommandOptionAssignmentMask: UInt64 = (1 << 5) - 1
+
 /// The kernel command options a boot set's signature allows (section 6.3,
 /// Appendix A.1 offset 200), as the `allowedKernelOptions` mask of
-/// `parseBootConfiguration`. Option bits are defined per train; this train
-/// defines none, so every signature allows none and a boot configuration
-/// naming an option is refused (decision BO-077).
-public func allowedBootKernelOptions(signer: BootSignerClass?) -> UInt64 { 0 }
+/// `parseBootConfiguration`.
+///
+/// The two classes that sign boot sets (release key, user-enrolled platform
+/// key, as with the `debug` flag of `bootFlagBit`) allow every assigned
+/// option: the effects that expose kernel internals are valid only with the
+/// debug-image security bit, which the same classes' debug flag alone can
+/// produce and the kernel re-proves from the handoff. A signature of any
+/// other class, or no verified signature, allows no option, and no signature
+/// can allow a bit the train does not assign (decision BO-095, superseding
+/// the zero-option placeholder of BO-077).
+public func allowedBootKernelOptions(signer: BootSignerClass?) -> UInt64 {
+  switch signer {
+  case .tesseraRelease?, .userPlatform?: return bootCommandOptionAssignmentMask
+  case .device?, .developer?, nil: return 0
+  }
+}
 
 /// Whether a boot set verified under `signer` makes this boot one of a
 /// standard installation (section 25.5 rule 2): the user's enrolled platform

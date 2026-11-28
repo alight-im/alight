@@ -155,7 +155,7 @@ private func withSoCKernelBootResult(
                             driverNames: drivers,
                             scratch: scratch,
                             digestScratch: &digestScratch,
-                            allowedKernelOptions: allowedBootKernelOptions(signer: signer),
+                            allowedKernelOptions: { allowedBootKernelOptions(signer: signer) },
                             flagBit: { bootFlagBit($0, signer: verified) },
                             archiveSignature: { bytes in
                               events.append("signature")
@@ -503,7 +503,8 @@ private func soCSecurityState(
   for signer in [BootSignerClass.developer, .device, nil] as [BootSignerClass?] {
     #expect(soCSecurityState(configuration: debug, signer: signer, initial: 1) == nil)
   }
-  // A flag this train does not define, and any kernel option.
+  // A flag this train does not define, and a command-option bit the train
+  // does not assign (decision BO-095: bits 0 through 4 are the assignment).
   for signer in [BootSignerClass.tesseraRelease, .userPlatform] {
     #expect(
       soCSecurityState(
@@ -511,6 +512,37 @@ private func soCSecurityState(
         == nil)
     #expect(
       soCSecurityState(
+        configuration: soCBootConfiguration(options: "5"), signer: signer, initial: 1) == nil)
+  }
+  // Classes that never sign boot sets allow no option, however harmless.
+  for signer in [BootSignerClass.developer, .device, nil] as [BootSignerClass?] {
+    #expect(
+      soCSecurityState(
         configuration: soCBootConfiguration(options: "0"), signer: signer, initial: 1) == nil)
   }
+}
+
+@Test func soCKernelBootHandsTheSignedOffCommandOptionsToTheKernel() {
+  // Train 26.11.1's whole assignment is admissible under the two boot-set
+  // signing classes, and the filtered word reaches the block at offset 200
+  // exactly as the configuration asked (decision BO-095).
+  let fixture = SoCPreparationFixture(
+    configuration: soCBootConfiguration(options: "0,1,2,3,4"))
+  var events: [String] = []
+  var memory: [UInt8] = []
+  var prepared = false
+  withSoCKernelBootResult(
+    fixture, initialBootInfo: soCInitialBootInfo(), signer: .tesseraRelease,
+    events: &events, memory: &memory
+  ) { result in
+    if case .prepared = result { prepared = true }
+  }
+  #expect(prepared)
+  guard memory.count > 0x22000 + 208 else { return }
+  var word: UInt64 = 0
+  for index in 0..<8 {
+    word |= UInt64(memory[0x22000 + 200 + index]) << (8 * index)
+  }
+  #expect(word == 0x1f)
+  #expect(word == bootCommandOptionAssignmentMask)
 }

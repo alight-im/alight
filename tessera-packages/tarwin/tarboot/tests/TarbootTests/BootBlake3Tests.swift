@@ -88,7 +88,7 @@ final class BootBlake3Tests: XCTestCase {
               driverNames: drivers,
               scratch: bytes,
               digestScratch: &scratch,
-              allowedKernelOptions: 0,
+              allowedKernelOptions: { 0 },
               flagBit: { _ in nil },
               archiveSignature: { $0.byteCount() == archive.byteCount() })
           }
@@ -115,7 +115,7 @@ final class BootBlake3Tests: XCTestCase {
               driverNames: drivers,
               scratch: bytes,
               digestScratch: &scratch,
-              allowedKernelOptions: 0,
+              allowedKernelOptions: { 0 },
               flagBit: { _ in nil },
               archiveSignature: { _ in true })
           }
