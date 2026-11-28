@@ -29,6 +29,7 @@ let package = Package(
     .library(name: "IpcFuzz", targets: ["IpcFuzz"]),
     .library(name: "SyncFuzz", targets: ["SyncFuzz"]),
     .library(name: "JournalFuzz", targets: ["JournalFuzz"]),
+    .library(name: "SyscallDispatchFuzz", targets: ["SyscallDispatchFuzz"]),
     .library(name: "FuzzTargets", targets: ["FuzzTargets"]),
     .executable(name: "tarwin-fuzz", targets: ["tarwin-fuzz"]),
   ],
@@ -158,9 +159,12 @@ let package = Package(
       dependencies: ["FuzzCore", .product(name: "TarwinSync", package: "tarwin-sync")]),
     .target(name: "JournalFuzz",
       dependencies: ["FuzzCore", .product(name: "TRFSJournal", package: "TRFSJournal")]),
+    .target(name: "SyscallDispatchFuzz",
+      dependencies: ["FuzzCore", .product(name: "TarwinABI", package: "tarwin-syscall"),
+        .product(name: "TarwinSyscall", package: "tarwin-syscall")]),
     .target(name: "FuzzTargets",
       dependencies: ["FuzzCore", "ImageFuzz", "SyscallEntryFuzz", "MemoryFuzz", "NetFuzz", "FileSystemFuzz",
-        "HypervisorFuzz", "RingPeerFuzz", "HardeningFuzz", "PanicFuzz", "ProbeFuzz", "BootFuzz", "UpdateFuzz", "FirmwareFuzz", "InputFuzz", "VirtioFuzz", "UsbFuzz", "NvmeFuzz", "TvmmFuzz", "GpuFuzz", "PowerFuzz", "ObjectFuzz", "IpcFuzz", "SyncFuzz", "JournalFuzz"]),
+        "HypervisorFuzz", "RingPeerFuzz", "HardeningFuzz", "PanicFuzz", "ProbeFuzz", "BootFuzz", "UpdateFuzz", "FirmwareFuzz", "InputFuzz", "VirtioFuzz", "UsbFuzz", "NvmeFuzz", "TvmmFuzz", "GpuFuzz", "PowerFuzz", "ObjectFuzz", "IpcFuzz", "SyncFuzz", "JournalFuzz", "SyscallDispatchFuzz"]),
     .executableTarget(name: "tarwin-fuzz", dependencies: ["FuzzCore", "FuzzTargets"]),
     .testTarget(name: "FuzzCoreTests", dependencies: ["FuzzCore"], path: "tests/FuzzCoreTests"),
     .testTarget(
@@ -215,4 +219,6 @@ let package = Package(
       path: "tests/SyncFuzzTests"),
     .testTarget(name: "JournalFuzzTests", dependencies: ["FuzzCore", "JournalFuzz"],
       path: "tests/JournalFuzzTests"),
+    .testTarget(name: "SyscallDispatchFuzzTests", dependencies: ["FuzzCore", "SyscallDispatchFuzz"],
+      path: "tests/SyscallDispatchFuzzTests"),
   ])
