@@ -338,6 +338,9 @@ public final class NetWorker {
       return endpoints[koid] == nil ? .failure(.unknownEndpoint) : .failure(.wrongState)
     }
     let local = boundTuples[koid]?.local ?? remote
+    // the ephemeral tuple is a real claim: without one, concurrent
+    // connects can collide on (local, port) and the table drops one.
+    guard !portConflict(koid, local: local, port: localPort) else { return .failure(.addressInUse) }
     guard
       let path = TcpPath(
         local: local, remote: remote, localPort: localPort, remotePort: remotePort, mtu: 1500)
@@ -350,6 +353,10 @@ public final class NetWorker {
     guard let id = pump.add(consume connection) else { return .failure(.tableFull) }
     pump.connect(id, at: now) { self.publishEgress($0) }
     endpoints[koid] = .stream(connection: id, session: nil)
+    if boundTuples[koid] == nil {
+      boundTuples[koid] = (local, localPort)
+    }
+    claimPort(koid, local: local, port: localPort)
     applyPendingOptions(koid, to: id)
     return .success(id)
   }
