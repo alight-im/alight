@@ -49,6 +49,11 @@ public final class NetPump {
   /// Fragment reassembly in front of protocol demux. Bounded; expiry rides
   /// the input path and the pump's timer cycle.
   private var reassembler = IpReassembler()!
+  /// ICMP error generation rate limiter (RFC 1122/4443 both require one):
+  /// token bucket, one error per refill interval, burst of capacity.
+  /// Composition tunes both; the interval is in the pump's timebase.
+  public var icmpErrorCapacity = 8, icmpErrorRefill: UInt64 = 1_000_000_000
+  private var icmpTokens = 8, icmpLastRefill: UInt64 = 0
   private var listeners: [UInt64: ListenerBox] = [:]
   private var nextListenerOrdinal: UInt64 = 0
   /// Listener ids carry the top bit so they can never collide with
@@ -570,6 +575,56 @@ public final class NetPump {
     case reassemblyFull
   }
 
+  /// UDP port-unreachable generation for the wire path: validates the
+  /// datagram header and checksum before spending a rate-limited token.
+  /// Returns .undeliverable when a token published the error, nil when the
+  /// input was malformed (silent drop) or the limiter declined (silent, as
+  /// limiting requires). The error itself is paced like everything else.
+  private func udpPortUnreachable(
+    _ packet: [UInt8], ipHeader: Int, v6: Bool, at now: UInt64,
+    publish: (NetEgress) -> Bool
+  ) -> WireInput? {
+    guard packet.count >= ipHeader + 8 else { return nil }
+    let udpLength = Int(packet[ipHeader + 4]) << 8 | Int(packet[ipHeader + 5])
+    guard udpLength >= 8, ipHeader + udpLength <= packet.count else { return nil }
+    let width = v6 ? 16 : 4
+    let a0 = v6 ? 8 : 12
+    var pseudo = sumBytes(packet, a0, width * 2, 0) + UInt32(udpLength) + 17
+    var sum = sumBytes(packet, ipHeader, udpLength, 0)
+    sum += (pseudo & 0xffff) + (pseudo >> 16)
+    while sum >> 16 != 0 { sum = (sum & 0xffff) + (sum >> 16) }
+    // v6 mandates the checksum; v4 may omit it (field zero) — then there is
+    // nothing to validate. A present checksum must fold to 0xffff.
+    let field = Int(packet[ipHeader + 6]) << 8 | Int(packet[ipHeader + 7])
+    if field != 0 {
+      guard sum == 0xffff else { return nil }
+    } else if v6 { return nil }
+    if icmpTokens == 0 {
+      // Refill lazily: elapsed intervals since the last spend.
+      let elapsed = now &- icmpLastRefill
+      let refill = icmpErrorRefill == 0 ? icmpErrorCapacity : Int(elapsed / icmpErrorRefill)
+      if refill > 0 {
+        icmpTokens = min(icmpErrorCapacity, refill)
+        icmpLastRefill = now
+      }
+    }
+    guard icmpTokens > 0 else { return .undeliverable }
+    guard let reply = icmpErrorPacket(offending: packet, kind: .portUnreachable, hops: 64)
+    else { return nil }
+    icmpTokens -= 1
+    icmpLastRefill = icmpLastRefill == 0 ? now : icmpLastRefill
+    let flow = flowKey(
+      family: v6 ? .v6 : .v4,
+      source: Array(packet[a0 + width..<a0 + width * 2]),
+      destination: Array(packet[a0..<a0 + width]),
+      sourcePort: 0, destinationPort: 0, transportProtocol: v6 ? 58 : 1)
+    var pacer = udpPacers[flow] ?? FlowPacer()
+    let notBefore = pacer.schedule(bytes: UInt32(reply.count), now: now)
+    udpPacers[flow] = pacer
+    _ = publish(NetEgress(connection: 0, bytes: reply, notBefore: notBefore, flow: flow, background: false))
+    return .undeliverable
+  }
+
   /// One raw IP packet (no Ethernet) into the demux chain: TCP connections
   /// first, listeners on tuple miss, UDP mailboxes, ICMP errors. TCP input
   /// admission is `permit`; listener promotion needs the same entropy and
@@ -615,7 +670,16 @@ public final class NetPump {
         publish: publish)
       return listening ? .listener : .undeliverable
     case 17:
-      return .datagram(inputDatagram(packet, interface: interface, epoch: epoch, at: now, permit: datagramPermit))
+      let admission = inputDatagram(packet, interface: interface, epoch: epoch, at: now, permit: datagramPermit)
+      // A valid datagram nothing claimed gets a port-unreachable, rate
+      // limited, when the UDP header itself decodes. Anything malformed
+      // drops silently as the wire requires.
+      if admission == .ignored, let error = udpPortUnreachable(
+        packet, ipHeader: ipHeader, v6: !v4, at: now, publish: publish)
+      {
+        return error
+      }
+      return .datagram(admission)
     case 1, 58:
       guard packet.count > ipHeader else { return .malformed }
       let v6 = proto == 58
