@@ -67,6 +67,7 @@ public struct EndpointSyncCalls<C: EndpointCallContext>: CallProvider {
     case TarwinCall.endpointBind, TarwinCall.endpointListen: return 2
     case TarwinCall.endpointSetOption, TarwinCall.endpointGetOption: return 4
     case TarwinCall.endpointConnect: return 4
+    case TarwinCall.endpointAccept: return 4
     default: return nil
     }
   }
@@ -101,6 +102,7 @@ public struct EndpointSyncCalls<C: EndpointCallContext>: CallProvider {
     case TarwinCall.endpointSetOption: return setOption(words)
     case TarwinCall.endpointGetOption: return getOption(words)
     case TarwinCall.endpointConnect: return connect(words)
+    case TarwinCall.endpointAccept: return accept(words)
     default: return endpointCallError(10)
     }
   }
@@ -215,6 +217,52 @@ public struct EndpointSyncCalls<C: EndpointCallContext>: CallProvider {
         }))
         return CallResult()
       }
+    }
+  }
+
+  /// Endpoint.accept(endpoint, peer*, port, key) — asynchronous per §15.3:
+  /// completion carries the new endpoint's handle in result0 and fills
+  /// out_peer before posting. The worker mints the child object at match
+  /// time — only the worker knows when promotion happens (WORKER.md §2.2).
+  /// Register layout: endpoint, peer out-pointer, port handle, key.
+  private mutating func accept(_ words: UnsafeBufferPointer<UInt64>) -> CallResult {
+    let ctx = context
+    let worker = ctx.worker
+    let peerOut = words[1], port = words[2], key = words[3]
+    return withEndpoint(words[0], need: 8) { koid in
+      guard case .listener(let pumpListener)? = worker.binding(of: koid) else {
+        return endpointCallError(23)
+      }
+      worker.submit(NetWorker.Operation(poll: { _ in
+        guard let connection = worker.takePromotion(forListener: pumpListener) else {
+          return false
+        }
+        // child object carries the stream binding; rights mirror the
+        // listener's stream needs (read+write+manage).
+        guard let minted = ctx.mintEndpoint(rights: 15) else {
+          ctx.postCompletion(
+            port: port, key: key, error: syscallStatus(28, 6), result0: 0, result1: 0)
+          return true
+        }
+        guard worker.createEndpoint(koid: minted.koid) else {
+          ctx.postCompletion(
+            port: port, key: key, error: syscallStatus(28, 6), result0: 0, result1: 0)
+          return true
+        }
+        worker.rebindStream(minted.koid, connection: connection)
+        // out_peer: the promoted connection's remote tuple, §15.2 layout.
+        if let path = worker.pump.withConnectionAccess(connection, { $0.path }) {
+          var peer = [UInt8](repeating: 0, count: 32)
+          peer[0] = UInt8(path.remote.count == 4 ? 0 : 1)
+          peer[4] = UInt8(path.remotePort & 0xff)
+          peer[5] = UInt8(path.remotePort >> 8)
+          for (i, b) in path.remote.enumerated() { peer[8 + i] = b }
+          _ = ctx.copyOut(address: peerOut, bytes: peer)
+        }
+        ctx.postCompletion(port: port, key: key, error: 0, result0: minted.handle, result1: 0)
+        return true
+      }))
+      return CallResult()
     }
   }
 

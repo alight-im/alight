@@ -85,6 +85,13 @@ public final class NetWorker {
     endpoints[koid] = binding
   }
 
+  /// Bind a freshly minted accepted-stream object to its promoted
+  /// connection — the accept completion path of WORKER.md §2.2.
+  public func rebindStream(_ koid: UInt64, connection: UInt64) {
+    endpoints[koid] = .stream(connection: connection, session: nil)
+    adoptSession(for: koid)
+  }
+
   /// Submit one asynchronous operation. Polled once per pass in FIFO
   /// order until its closure reports completion.
   public func submit(_ operation: Operation) {

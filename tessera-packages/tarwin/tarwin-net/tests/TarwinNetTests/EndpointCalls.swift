@@ -56,12 +56,15 @@ private final class MockContext: EndpointCallContext {
     return true
   }
 
+  var lastChildKoid: UInt64?, lastChildHandle: UInt64 = 0
   func mintEndpoint(rights: UInt64) -> (koid: UInt64, handle: UInt64)? {
     let header = UnsafeMutablePointer<ObjectHeader>.allocate(capacity: 1)
     header.initialize(to: ObjectHeader(source: ids, ownerJob: 0, kind: TarwinKind.endpoint, maximumRights: 15)!)
     headers.append(header)
     objects[header.pointee.koid] = UnsafePointer(header)
     guard let name = installHandle(UnsafePointer(header), rights: rights) else { return nil }
+    lastChildKoid = header.pointee.koid
+    lastChildHandle = name
     return (header.pointee.koid, name)
   }
 
@@ -258,6 +261,90 @@ final class EndpointConnectTests: XCTestCase {
     ctx.userMemory[0x2000] = netAddress(0, 80, [8, 8, 8, 8])
     let connected = invoke(&provider, TarwinCall.endpointConnect, [client.first, 0x2000, 55, 99])
     XCTAssertNotEqual(connected.status, 0)
+    XCTAssertTrue(ctx.completions.isEmpty)
+  }
+}
+
+// MARK: - accept completion (WORKER.md step 7, child minting)
+
+final class EndpointAcceptProviderTests: XCTestCase {
+  private func netAddress(_ family: UInt32, _ port: UInt16, _ bytes: [UInt8]) -> [UInt8] {
+    var out = [UInt8](repeating: 0, count: 32)
+    out[0] = UInt8(family & 0xff)
+    out[4] = UInt8(port & 0xff)
+    out[5] = UInt8(port >> 8)
+    for (i, b) in bytes.enumerated() { out[8 + i] = b }
+    return out
+  }
+
+  private func invoke(
+    _ provider: inout EndpointSyncCalls<MockContext>, _ number: UInt64, _ words: [UInt64]
+  ) -> CallResult {
+    words.withUnsafeBufferPointer { provider.invoke(number: number, words: $0) }
+  }
+
+  private func route(_ worker: NetWorker) {
+    for egress in worker.drainDriver() {
+      _ = worker.pump.publishLoopback(egress.bytes)
+    }
+  }
+
+  func testAcceptMintsChildWithStreamBinding() {
+    let ctx = MockContext()
+    ctx.setup()
+    ctx.entitlements = (1 << 1) | (1 << 2)
+    var provider = EndpointSyncCalls(ctx)
+    // listener
+    let server = invoke(&provider, TarwinCall.endpointCreate, [0, 0, 0])
+    ctx.userMemory[0x1000] = netAddress(0, 80, [127, 0, 0, 1])
+    _ = invoke(&provider, TarwinCall.endpointBind, [server.first, 0x1000])
+    _ = invoke(&provider, TarwinCall.endpointListen, [server.first, 8])
+    // submit accept BEFORE any connection — completion waits
+    ctx.userMemory[0x3000] = [UInt8](repeating: 0xcd, count: 32)
+    _ = invoke(&provider, TarwinCall.endpointAccept, [server.first, 0x3000, 55, 77])
+    // client connects through the provider as well
+    let client = invoke(&provider, TarwinCall.endpointCreate, [0, 0, 0])
+    ctx.userMemory[0x2000] = netAddress(0, 80, [127, 0, 0, 1])
+    _ = invoke(&provider, TarwinCall.endpointConnect, [client.first, 0x2000, 55, 98])
+    for tick: UInt64 in 1...15 {
+      ctx.worker.runPass(at: tick)
+      route(ctx.worker)
+    }
+    // two completions: accept(key 77) and connect(key 98)
+    XCTAssertEqual(ctx.completions.count, 2)
+    guard let acceptCompletion = ctx.completions.first(where: { $0.key == 77 }) else {
+      return XCTFail("no accept completion")
+    }
+    XCTAssertEqual(acceptCompletion.error, 0)
+    // out_peer filled: v4 family, the client's ephemeral port
+    let peer = ctx.userMemory[0x3000]!
+    XCTAssertEqual(peer[0], 0)  // v4
+    XCTAssertEqual(Array(peer[8..<12]), [127, 0, 0, 1])
+    XCTAssertNotEqual(peer[4] == 0 && peer[5] == 0, true)  // nonzero port
+    // the minted child handle pins as a live endpoint object, and the
+    // worker binds it to the promoted stream
+    switch ctx.pinCaller({
+      $0.pinWithinEpoch(acceptCompletion.error == 0 ? ctx.lastChildHandle : 0, kind: TarwinKind.endpoint, need: 4)
+    }) {
+    case .found(let grant):
+      grant.drop { _ in }
+    default:
+      XCTFail("child handle does not pin")
+    }
+    guard let childKoid = ctx.lastChildKoid,
+      case .stream? = ctx.worker.binding(of: childKoid)
+    else { return XCTFail("child not bound as stream") }
+  }
+
+  func testAcceptOnNonListenerIsBadState() {
+    let ctx = MockContext()
+    ctx.setup()
+    ctx.entitlements = (1 << 1) | (1 << 2)
+    var provider = EndpointSyncCalls(ctx)
+    let created = invoke(&provider, TarwinCall.endpointCreate, [0, 0, 0])
+    ctx.userMemory[0x3000] = [UInt8](repeating: 0, count: 32)
+    let result = invoke(&provider, TarwinCall.endpointAccept, [created.first, 0x3000, 55, 77])
+    XCTAssertNotEqual(result.status, 0)
     XCTAssertTrue(ctx.completions.isEmpty)
   }
 }
