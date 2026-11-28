@@ -84,6 +84,7 @@ let hypervisorBehaviorNames = Dictionary(
   })
 
 let powerBehaviorNames = [
+  "power.connected-standby": "connected-standby",
   "power.wake": "wake-sources",
   "power.thermal": "thermal-policy",
 ]
