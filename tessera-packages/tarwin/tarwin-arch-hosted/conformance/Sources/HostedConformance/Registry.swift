@@ -29,6 +29,11 @@ public func hostedSuites() -> [HostedSuite] {
         makeSynchronousCallCase(),
       ]),
     HostedSuite(
+      name: HostedSuiteName.systemCalls,
+      cases: [
+        makeSystemCallDispatchCase(),
+      ]),
+    HostedSuite(
       name: HostedSuiteName.scheduling,
       cases: schedulingCases()),
   ]
