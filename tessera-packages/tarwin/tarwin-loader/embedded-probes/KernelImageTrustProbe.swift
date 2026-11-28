@@ -30,6 +30,11 @@ func kernelImageTrustProbe(
   if case .enrolled = trust.pointee.enroll(root: bytes, as: .developer, advancing: &catalog.pointee) {
     total += 1
   }
+  if case .enrolled = trust.pointee.enrollPinnedRoot(
+    root: bytes, as: .developer, copyingWith: &memory.pointee, advancing: &catalog.pointee)
+  {
+    total += 1
+  }
   if case .changed = trust.pointee.withdraw(root: bytes, advancing: &catalog.pointee) { total += 1 }
   if case .admitted? = trust.pointee.judgeShared(
     bytes, finalization: nil, memory: &memory.pointee)
