@@ -45,7 +45,8 @@ Composition wiring over existing mechanism:
   BindToInterface → route constraint, Broadcast → UDP flag + route check,
   DualStack/IpV6Only/ReuseAddress → binding table policy
 - entitlement checks at create/bind/listen per §21.3
-- `EndpointInfo` topic: state enum + byte counters (new per-connection fields)
+- `EndpointInfo` topic: byte counters landed (`TcpConnection.bytesSent/bytesReceived`,
+  application-level payload); state enum mapping and topic struct are endpoint plumbing
 
 ## 3. Pacing enforcement
 

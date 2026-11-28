@@ -96,4 +96,40 @@ final class TcpOptionsTests: XCTestCase {
     XCTAssertNotEqual(c.state, .timedOut)
   }
 
+  // MARK: - EndpointInfo byte counters
+
+  func testByteCountersTrackApplicationPayload() {
+    var c = opened()
+    XCTAssertEqual(c.bytesSent, 0)
+    XCTAssertEqual(c.bytesReceived, 0)
+    func emit(_ b: [UInt8]) -> Bool { true }
+    // Direct write path counts the accepted prefix.
+    XCTAssertEqual(c.write([UInt8](repeating: 7, count: 100)[...], at: 2, emit: emit), 100)
+    XCTAssertEqual(c.bytesSent, 100)
+    // Buffered commit path counts too.
+    c.enqueueOutput([UInt8](repeating: 8, count: 50), flags: 0, at: 3)
+    XCTAssertEqual(c.bytesSent, 150)
+    // Inbound payload delivered through read counts on the receive side.
+    // Peer sequence 71 (post-SYN); 40 bytes of payload.
+    let data = tcpSegment(wire(71, [UInt8](repeating: 9, count: 40), flags: 16, ack: 1101, window: 60000))!
+    XCTAssertTrue(c.input(data, at: 4) { _ in true })
+    var total = 0
+    let n = c.read(upTo: 4096) { bytes in
+      total += bytes.count
+      return true
+    }
+    XCTAssertEqual(n, 40)
+    XCTAssertEqual(c.bytesReceived, 40)
+  }
+
+  func testUnreadsOrDiscardedInputDoesNotCount() {
+    var c = opened()
+    func emit(_ b: [UInt8]) -> Bool { true }
+    // Input that is never read counts nothing.
+    let data = tcpSegment(wire(71, [UInt8](repeating: 9, count: 30), flags: 16, ack: 1001, window: 60000))!
+    XCTAssertTrue(c.input(data, at: 4) { _ in true })
+    XCTAssertEqual(c.bytesReceived, 0)
+    _ = emit
+  }
+
 }
