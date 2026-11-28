@@ -75,6 +75,9 @@ public enum KernelHandoffRejection: UInt8, Equatable, Sendable, Error {
   /// RSDP, device tree or UEFI system table is nonzero inside memory the map
   /// hands to the kernel allocator as usable.
   case firmwareTableInUsableMemory = 16
+  /// A UEFI handoff carries only half of its RSDP/system-table pair, or a
+  /// flattened device-tree address violates the format's 8-byte alignment.
+  case malformedFirmwareTable = 17
 }
 
 /// The result of the complete structural admission of one handoff.
@@ -218,6 +221,13 @@ public func validateKernelHandoffStructure(
 
   guard let framebufferBytes = handoffFramebufferBytes(info)
   else { return .failure(.malformedFramebuffer) }
+
+  // BO-037: a UEFI handoff is the RSDP and system-table pair, never one
+  // without the other. BO-015: a flattened device tree's physical address
+  // carries the format's required 8-byte alignment.
+  guard (info.rsdp == 0) == (info.uefiTable == 0),
+    info.deviceTree == 0 || info.deviceTree & 7 == 0
+  else { return .failure(.malformedFirmwareTable) }
 
   let debugImage = info.security & 2 != 0
   let decoded = decodeKernelBootOptions(info.options, debugImage: debugImage)

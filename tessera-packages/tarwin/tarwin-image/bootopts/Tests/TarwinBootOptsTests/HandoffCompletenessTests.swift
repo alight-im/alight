@@ -201,6 +201,22 @@ private func validate(
     #expect(validate(info, regions) == .failure(.firmwareTableInUsableMemory))
   }
 
+  @Test func firmwareTableIdentityAndAlignmentAreStructural() {
+    var info = handoffInfo()
+    info.deviceTree += 1
+    #expect(validate(info, handoffRegions()) == .failure(.malformedFirmwareTable))
+
+    info = handoffInfo()
+    info.deviceTree = 0
+    info.rsdp = 0x2_2000
+    #expect(validate(info, handoffRegions()) == .failure(.malformedFirmwareTable))
+
+    info.uefiTable = 0x2_2100
+    if case .failure(let rejection) = validate(info, handoffRegions()) {
+      Issue.record("a complete aligned UEFI table pair was rejected: \(rejection)")
+    }
+  }
+
   @Test func unsortedOverlappingOrUnknownMemoryMapEntriesAreMalformed() {
     var regions = handoffRegions()
     regions.swapAt(0, 1)
