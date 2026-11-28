@@ -3,7 +3,7 @@ import PackageDescription
 
 let package = Package(
   name: "Tarboot",
-  platforms: [.macOS(.v13)],
+  platforms: [.macOS(.v26)],
   products: [
     .library(name: "Tarboot", targets: ["Tarboot"]),
     .library(name: "TarbootSet", targets: ["TarbootSet"]),
