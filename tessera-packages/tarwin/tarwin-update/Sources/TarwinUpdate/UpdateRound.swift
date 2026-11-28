@@ -12,6 +12,10 @@ import TarwinBoot
 public protocol TrainDownloadStore: ~Copyable {
   /// Make `range` of the staging memory durable. False when it is not.
   mutating func storeStaged(_ range: Range<Int>) -> Bool
+  /// Copy `range` of the durable staging bytes back into the staging memory.
+  /// A store whose staging memory is itself the durable bytes may answer true
+  /// without copying; every other store restores exactly the range asked for.
+  mutating func loadStaged(_ range: Range<Int>) -> Bool
   /// Durably replace the record with `record`, whole or not at all as far
   /// as the store can; a torn record is found by its own digest.
   mutating func storeRecord(_ record: UnsafeRawBufferPointer) -> Bool
@@ -57,16 +61,35 @@ extension TrainInstallRefusal {
 
 /// The download a run of the update service begins with: the one the store
 /// has a record of, continued (`TrainDownload.init(staging:resuming:authority:)`),
-/// or a new one. Nil when `staging` cannot hold a manifest and its signature
-/// or `record` is smaller than `trainDownloadCheckpointBytes`.
+/// or a new one. Before the record is interpreted the store restores the
+/// signed manifest prefix it authenticates; once the continued record's sizes
+/// are known, the prefix of the artifact under way is restored as well. Bytes
+/// after that prefix are not part of the stored progress and are not read.
+/// Nil when `staging` cannot hold a manifest and its signature or `record` is
+/// smaller than `trainDownloadCheckpointBytes`. A store that cannot restore
+/// what its record names gives a new download rather than resuming from bytes
+/// it did not produce.
 public func storedTrainDownload<K: TrainDownloadStore & ~Copyable, A: TrainAuthority>(
   staging: UnsafeMutableRawBufferPointer, store: inout K,
   record: UnsafeMutableRawBufferPointer, authority: borrowing A
 ) -> TrainDownload? {
   guard record.count >= trainDownloadCheckpointBytes else { return nil }
   guard store.loadRecord(into: record) else { return TrainDownload(staging: staging) }
-  return TrainDownload(
-    staging: staging, resuming: UnsafeRawBufferPointer(record), authority: authority)
+  let authenticatedBytes = trainManifestBytes + trainSignatureCapacity
+  guard staging.count > authenticatedBytes,
+    store.loadStaged(0..<authenticatedBytes)
+  else { return TrainDownload(staging: staging) }
+  guard
+    let download = TrainDownload(
+      staging: staging, resuming: UnsafeRawBufferPointer(record), authority: authority)
+  else { return TrainDownload(staging: staging) }
+  let persisted = download.persistedPrefixBytes
+  if persisted > authenticatedBytes,
+    !store.loadStaged(authenticatedBytes..<persisted)
+  {
+    return TrainDownload(staging: staging)
+  }
+  return download
 }
 
 /// Store what the download staged since it was last stored, then the record

@@ -11,6 +11,8 @@ final class ModelDownloadStore: TrainDownloadStore {
   var record: [UInt8]?
   /// Stores of staged bytes still accepted before one fails; nil for all.
   var stagedStoresBeforeFailure: Int?
+  /// Ranges a run of the service restored from the durable staging bytes.
+  var loads: [Range<Int>] = []
 
   init(_ staging: Staging) {
     memory = staging.memory
@@ -23,6 +25,13 @@ final class ModelDownloadStore: TrainDownloadStore {
       stagedStoresBeforeFailure = left - 1
     }
     for index in range { file[index] = memory[index] }
+    return true
+  }
+
+  func loadStaged(_ range: Range<Int>) -> Bool {
+    guard range.lowerBound >= 0, range.upperBound <= memory.count else { return false }
+    loads.append(range)
+    for index in range { memory[index] = file[index] }
     return true
   }
 
@@ -39,10 +48,11 @@ final class ModelDownloadStore: TrainDownloadStore {
 
   func discardRecord() { record = nil }
 
-  /// The staging memory the next run of the service maps: the file.
+  /// The next run of the service gets empty memory; `storedTrainDownload`
+  /// restores the prefix its record covers from the durable staging bytes.
   func afterPowerCut() -> (Staging, ModelDownloadStore) {
     let staging = Staging(file.count)
-    staging.memory.copyBytes(from: file)
+    staging.memory.initializeMemory(as: UInt8.self, repeating: 0xa5)
     let store = ModelDownloadStore(staging)
     store.file = file
     store.record = record
@@ -176,6 +186,34 @@ final class RoundWorld {
       #expect(device.world.root(of: .b) == fixture.targetRoot)
     }
     #expect(cuts > 8)
+  }
+
+  @Test func aRestartRestoresOnlyThePrefixTheRecordCovers() {
+    let fixture = makeFixture()
+    let device = RoundWorld(fixture)
+    var first = ModelTransport(fixture)
+    first.most = 300
+    first.readsBeforeDrop = 8
+    guard case .waiting(.bootSet, let offset) = device.round(&first) else {
+      Issue.record("the transfer did not stop inside the boot set")
+      return
+    }
+    let stored = device.store.file
+    device.restartService()
+    let prefix = device.download.persistedPrefixBytes
+    #expect(prefix == trainManifestBytes + trainSignatureCapacity + Int(offset))
+    #expect(prefix < device.staging.memory.count)
+    #expect(Array(device.staging.memory[0..<prefix]) == Array(stored[0..<prefix]))
+    var afterPrefixUnchanged = true
+    for index in prefix..<device.staging.memory.count where device.staging.memory[index] != 0xa5 {
+      afterPrefixUnchanged = false
+    }
+    #expect(afterPrefixUnchanged)
+    #expect(device.store.loads.allSatisfy { $0.upperBound <= prefix })
+    var second = ModelTransport(fixture)
+    #expect(device.round(&second) == .finished(.installed(slot: .b, path: .softReboot)))
+    #expect(second.requests.first?.artifact == .bootSet)
+    #expect(second.requests.first?.offset == offset)
   }
 
   @Test func aRecordIsStoredOnlyAfterTheBytesItSpeaksOf() {
