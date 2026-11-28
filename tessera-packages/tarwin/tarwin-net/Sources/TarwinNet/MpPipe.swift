@@ -243,6 +243,16 @@ public struct MpPipe {
         removeSubflow(id)
       }
     }
+    // Send-plane acknowledgment: the subflow's DSS processing already
+    // tracked the peer's data-ack position — the scheduler frees send
+    // buffer and settles inflight from exactly that, and the subflow's
+    // own TCP acknowledgments settle the per-chunk half of the
+    // both-levels rule. Pipe-owned end to end, same ownership as the
+    // receive-window drain above.
+    for dsn in connection.drainMultipathSubflowAcked() {
+      scheduler.chunkAcknowledged(dsn: dsn, subflow: id)
+    }
+    scheduler.dataAck(connection.multipathDataAcked)
     connection.overrideDataAck(plane.dataAck)
   }
 

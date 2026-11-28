@@ -243,6 +243,31 @@ final class MpPipeTests: XCTestCase {
     XCTAssertTrue(pipe.isBackup(1))
   }
 
+  func testInboundDataAckFreesSendBuffer() {
+    guard var c = openExternal() else { return XCTFail("no connection") }
+    var pipe = makePipe()
+    pipe.addSubflow(1, mss: 1000)
+    XCTAssertTrue(pipe.write([UInt8](repeating: 7, count: 100)[...]))
+    let bufferedBefore = pipe.bufferedBytes
+    XCTAssertGreaterThan(bufferedBefore, 0)
+    _ = pipe.service(subflow: 1, connection: &c, at: 3, limit: 1000) { _ in true }
+    // peer's answer: a pure ACK whose DSS data-ack covers the chunk
+    let clientIdsn = mptcpIdsn(clientKey, sha256: TarwinNet.sha256)
+    let dss = DssOption(
+      dataAck: clientIdsn &+ 100, dataSequence: nil, subflowSequence: nil,
+      dataLevelLength: nil, checksum: nil, dataFin: false)
+    let body = dss.encode(ack64: true, dsn64: true)
+    var options: [UInt8] = [30, UInt8(2 + body.count)] + body
+    while options.count % 4 != 0 { options.append(1) }
+    // ack the subflow sequence too — the data left the connection's
+    // retransmission state as well
+    let segment = tcpSegment(
+      wire(71, [], flags: 16, options: options, ack: 1101, window: 60000))!
+    XCTAssertTrue(c.input(segment, at: 5) { _ in true })
+    pipe.input(subflow: 1, connection: &c)
+    XCTAssertLessThan(pipe.bufferedBytes, bufferedBefore)
+  }
+
   func testControlEventsSurfaceTyped() {
     guard var c = openExternal() else { return XCTFail("no connection") }
     var pipe = makePipe()
