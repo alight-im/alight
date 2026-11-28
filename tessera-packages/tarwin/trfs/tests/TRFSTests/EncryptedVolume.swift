@@ -1,29 +1,120 @@
-import CommonCrypto
-import CryptoKit
 import Foundation
 import XCTest
 
 @testable import TRFS
 
 // Test-only fixed keys. Production resolves a retained key object instead.
+// Pure-Swift AES-256 block cipher for the test cipher only. Production uses
+// the CPU's AES instructions through the kernel cipher binding.
+private enum TestAES256 {
+  static func xtime(_ x: UInt8) -> UInt8 { (x << 1) ^ (x & 0x80 != 0 ? 0x1b : 0) }
+  static func mul(_ a: UInt8, _ b: UInt8) -> UInt8 {
+    var r = UInt8(0), x = a, y = b
+    for _ in 0..<8 {
+      if y & 1 != 0 { r ^= x }
+      x = xtime(x)
+      y >>= 1
+    }
+    return r
+  }
+  static func inverse(_ x: UInt8) -> UInt8 {
+    if x == 0 { return 0 }
+    var i = UInt8(1)
+    while true {
+      if mul(x, i) == 1 { return i }
+      if i == UInt8.max { return 0 }
+      i += 1
+    }
+  }
+  static func rotate(_ x: UInt8, _ n: UInt8) -> UInt8 { (x << n) | (x >> (8 - n)) }
+  static let sbox: [UInt8] = (0...255).map { i in
+    let x = inverse(UInt8(i))
+    return x ^ rotate(x, 1) ^ rotate(x, 2) ^ rotate(x, 3) ^ rotate(x, 4) ^ 0x63
+  }
+  static let invsbox: [UInt8] = {
+    var t = [UInt8](repeating: 0, count: 256)
+    for i in 0...255 { t[Int(sbox[i])] = UInt8(i) }
+    return t
+  }()
+  static func expand(_ key: [UInt8]) -> [[UInt8]] {
+    var w = [[UInt8]](repeating: [0, 0, 0, 0], count: 60)
+    for i in 0..<8 { w[i] = [key[4 * i], key[4 * i + 1], key[4 * i + 2], key[4 * i + 3]] }
+    let rcon: [UInt8] = [1, 2, 4, 8, 16, 32, 64]
+    for i in 8..<60 {
+      var t = w[i - 1]
+      if i % 8 == 0 {
+        t = [t[1], t[2], t[3], t[0]].map { sbox[Int($0)] }
+        t[0] ^= rcon[i / 8 - 1]
+      } else if i % 8 == 4 {
+        t = t.map { sbox[Int($0)] }
+      }
+      w[i] = (0..<4).map { w[i - 8][$0] ^ t[$0] }
+    }
+    return w
+  }
+  static func addRound(_ s: inout [UInt8], _ w: [[UInt8]], _ r: Int) {
+    for c in 0..<4 { for i in 0..<4 { s[4 * c + i] ^= w[4 * r + c][i] } }
+  }
+  static func shiftRows(_ s: inout [UInt8], inv: Bool) {
+    var t = s
+    for r in 1..<4 {
+      for c in 0..<4 {
+        t[4 * c + r] = s[4 * ((c + (inv ? 4 - r : r)) % 4) + r]
+      }
+    }
+    s = t
+  }
+  static func mixColumns(_ s: inout [UInt8], inv: Bool) {
+    for c in 0..<4 {
+      let col = (0..<4).map { s[4 * c + $0] }
+      let k: [UInt8] = inv ? [14, 11, 13, 9] : [2, 3, 1, 1]
+      for r in 0..<4 {
+        s[4 * c + r] = mul(k[(0 - r + 4) % 4], col[0]) ^ mul(k[(1 - r + 4) % 4], col[1])
+          ^ mul(k[(2 - r + 4) % 4], col[2]) ^ mul(k[(3 - r + 4) % 4], col[3])
+      }
+    }
+  }
+  static func crypt(_ input: [UInt8], key: [UInt8], decrypt: Bool) -> [UInt8] {
+    let w = expand(key)
+    var s = input
+    if decrypt {
+      addRound(&s, w, 14)
+      for r in stride(from: 13, through: 1, by: -1) {
+        shiftRows(&s, inv: true)
+        for i in 0..<16 { s[i] = invsbox[Int(s[i])] }
+        addRound(&s, w, r)
+        mixColumns(&s, inv: true)
+      }
+      shiftRows(&s, inv: true)
+      for i in 0..<16 { s[i] = invsbox[Int(s[i])] }
+      addRound(&s, w, 0)
+    } else {
+      addRound(&s, w, 0)
+      for r in 1..<14 {
+        for i in 0..<16 { s[i] = sbox[Int(s[i])] }
+        shiftRows(&s, inv: false)
+        mixColumns(&s, inv: false)
+        addRound(&s, w, r)
+      }
+      for i in 0..<16 { s[i] = sbox[Int(s[i])] }
+      shiftRows(&s, inv: false)
+      addRound(&s, w, 14)
+    }
+    return s
+  }
+}
 private struct HostAES: XtsCipher {
   let keyObject: UInt64 = 123
   func aes(_ b: CipherBlock, keyByte: UInt8, decrypt: Bool) -> CipherBlock? {
     var source = (b.low.littleEndian, b.high.littleEndian)
     var result = (UInt64(0), UInt64(0))
-    var n = 0
     let key = [UInt8](repeating: keyByte, count: 32)
-    let status = withUnsafeBytes(of: &source) { s in
+    withUnsafeBytes(of: &source) { s in
       withUnsafeMutableBytes(of: &result) { d in
-        key.withUnsafeBytes { k in
-          CCCrypt(
-            CCOperation(decrypt ? kCCDecrypt : kCCEncrypt), CCAlgorithm(kCCAlgorithmAES),
-            CCOptions(kCCOptionECBMode), k.baseAddress, k.count, nil, s.baseAddress, 16,
-            d.baseAddress, 16, &n)
-        }
+        let out = TestAES256.crypt(Array(s), key: key, decrypt: decrypt)
+        d.copyMemory(from: UnsafeRawBufferPointer(start: out, count: 16))
       }
     }
-    guard status == kCCSuccess, n == 16 else { return nil }
     return CipherBlock(low: .init(littleEndian: result.0), high: .init(littleEndian: result.1))
   }
   func data(_ b: CipherBlock, decrypt: Bool) -> CipherBlock? {
@@ -51,7 +142,7 @@ private final class CipherDisk: TrfsRetiredBlockIO {
     b.initializeMemory(as: UInt8.self, repeating: 0)
   }
   func sha256(_ b: UnsafeRawBufferPointer) -> TrfsDigest {
-    SHA256.hash(data: Data(b)).withUnsafeBytes { TrfsDigest($0)! }
+    TestSHA256.hash([UInt8](b)).withUnsafeBytes { TrfsDigest($0)! }
   }
 }
 final class EncryptedVolumeTests: XCTestCase {
