@@ -42,7 +42,7 @@ final class RevocationPerformanceTests: XCTestCase {
       XCTAssertEqual(set.armedCount(), capacity - 1)
 
       var completions: UInt64 = 0
-      measure {
+      measureKernelOperations {
         for iteration in 0..<1024 {
           guard case .armed(let ticket) = set.begin(
             operation: UInt64(iteration), handleOwner: 77, handle: 1000,
@@ -77,7 +77,7 @@ final class RevocationPerformanceTests: XCTestCase {
       }
 
       var revoked: UInt64 = 0
-      measure {
+      measureKernelOperations {
         for iteration in 0..<512 {
           let handle = (UInt64(1) << 63) + UInt64(iteration)
           guard case .armed = set.begin(
@@ -113,7 +113,7 @@ final class RevocationPerformanceTests: XCTestCase {
       }
 
       var revoked: UInt64 = 0
-      measure {
+      measureKernelOperations {
         for iteration in 0..<512 {
           let handle = (UInt64(1) << 62) + UInt64(iteration)
           guard case .armed = set.begin(
@@ -141,7 +141,7 @@ final class RevocationPerformanceTests: XCTestCase {
     let capacity = 4096
     withPerformanceRevocationSet(capacity: capacity, buckets: 256) { set in
       var drained: UInt64 = 0
-      measure {
+      measureKernelOperations {
         for i in 0..<capacity {
           guard case .armed = set.begin(
             operation: UInt64(i), handleOwner: 77, handle: 100,
@@ -177,7 +177,7 @@ final class RevocationPerformanceTests: XCTestCase {
     XCTAssertEqual(router.activeRouteCount, capacity - 1)
 
     var closed: UInt64 = 0
-    measure {
+    measureKernelOperations {
       for iteration in 0..<512 {
         let handle = (UInt64(1) << 61) + UInt64(iteration)
         guard case .admitted = router.begin(owner: 77, handle: handle, objectKoid: 900)

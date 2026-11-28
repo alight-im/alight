@@ -15,7 +15,7 @@ final class ExceptionBacktracePerformanceTests: XCTestCase {
     var outputStorage = [UInt64](repeating: 0, count: frames)
     outputStorage.withUnsafeMutableBufferPointer { output in
       var walked = 0
-      measure {
+      measureKernelOperations {
         for _ in 0..<10 {
           let result = collectFramePointerBacktrace(
             layout: .recordAtPointer, initialFramePointer: base, userRange: userRange,

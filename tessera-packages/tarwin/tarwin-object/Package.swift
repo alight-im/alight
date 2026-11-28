@@ -2,7 +2,7 @@
 import PackageDescription
 
 let package = Package(
-  name: "TarwinObject", platforms: [.macOS(.v15)],
+  name: "TarwinObject", platforms: [.macOS(.v26)],
   products: [
     .library(name: "TarwinObject", targets: ["TarwinObject"]),
     .executable(name: "object-coverage", targets: ["object-coverage"]),

@@ -87,7 +87,7 @@ final class JobTreePerformanceTests: XCTestCase {
     withLargeJobPopulation { tree, target, _ in
       var visited = 0
       var wrongRound = false
-      measure {
+      measureKernelOperations {
         for _ in 0..<1024 {
           var round = 0
           tree.visitMembers(of: target) { _ in round &+= 1 }
@@ -110,7 +110,7 @@ final class JobTreePerformanceTests: XCTestCase {
       var hits = 0
       var wrongLookup = false
       var state: UInt64 = 0x9e37_79b9_7f4a_7c15
-      measure {
+      measureKernelOperations {
         for _ in 0..<4096 {
           state ^= state << 13
           state ^= state >> 7
