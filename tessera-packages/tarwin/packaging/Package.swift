@@ -7,6 +7,7 @@ let package = Package(
   products: [
     .library(name: "TarwinPackaging", targets: ["TarwinPackaging"]),
     .executable(name: "tarwin-package-check", targets: ["tarwin-package-check"]),
+    .executable(name: "tarwin-package-pack", targets: ["tarwin-package-pack"]),
   ],
   dependencies: [
     .package(path: "../tarboot"),
@@ -31,6 +32,12 @@ let package = Package(
         .product(name: "Tarboot", package: "tarboot"),
         .product(name: "TarwinUpdate", package: "tarwin-update"),
         .product(name: "TarwinUpdateAuthority", package: "tarwin-update"),
+      ]),
+    .executableTarget(
+      name: "tarwin-package-pack",
+      dependencies: [
+        "TarwinPackaging",
+        .product(name: "TarwinUpdate", package: "tarwin-update"),
       ]),
     .testTarget(
       name: "TarwinPackagingTests",
