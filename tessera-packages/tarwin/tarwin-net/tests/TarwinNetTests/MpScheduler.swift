@@ -180,6 +180,87 @@ final class MpSchedulerTests: XCTestCase {
     XCTAssertFalse(scheduler.isBackup(2))
   }
 
+  func testTcpRstEmissionCarriesReason() {
+    guard var c = openExternal() else { return XCTFail("no connection") }
+    var emitted: TcpSegment?
+    XCTAssertTrue(c.sendTcpRst(transient: true, reason: MpTcpRst.reasonLackOfResources, at: 3) {
+      emitted = tcpSegment($0)
+      return true
+    })
+    guard let emitted,
+      let mp = emitted.options.multipath.first(where: { $0.subtype == 8 }),
+      let rst = MpTcpRst.decode(mp.body)
+    else { return XCTFail("no mp_tcprst on wire") }
+    XCTAssertTrue(rst.transient)
+    XCTAssertEqual(rst.reason, MpTcpRst.reasonLackOfResources)
+  }
+
+  func testInboundTcpRstSurfaces() {
+    guard var c = openExternal() else { return XCTFail("no connection") }
+    let body = MpTcpRst(transient: false, reason: MpTcpRst.reasonAdministrativelyProhibited).encode()
+    var options: [UInt8] = [30, UInt8(2 + body.count)] + body
+    while options.count % 4 != 0 { options.append(1) }
+    let segment = tcpSegment(
+      wire(71, [], flags: 16, options: options, ack: 1001, window: 60000))!
+    XCTAssertTrue(c.input(segment, at: 5) { _ in true })
+    let events = c.drainTcpRst()
+    XCTAssertEqual(events.count, 1)
+    XCTAssertFalse(events[0].transient)
+    XCTAssertEqual(events[0].reason, MpTcpRst.reasonAdministrativelyProhibited)
+    XCTAssertTrue(c.drainTcpRst().isEmpty)
+  }
+
+  func testAddAddrRoundTrips() {
+    guard var c = openExternal() else { return XCTFail("no connection") }
+    // emit an ADD_ADDR for a secondary v4 address with HMAC proof
+    let hmac = mpAddAddrHmac(
+      ownKey: clientKey, peerKey: serverKey, addressId: 2, address: [198, 51, 100, 5],
+      port: nil, sha256: TarwinNet.sha256)
+    let addr = MpAddAddr(
+      echoing: false, addressId: 2, address: [198, 51, 100, 5], port: nil, truncatedHmac: hmac)
+    var emitted: TcpSegment?
+    XCTAssertTrue(c.sendMultipathControl(body: addr.encode()) {
+      emitted = tcpSegment($0)
+      return true
+    })
+    guard let emitted,
+      let mp = emitted.options.multipath.first(where: { $0.subtype == 3 }),
+      let decoded = MpAddAddr.decode(mp.body)
+    else { return XCTFail("no add_addr on wire") }
+    XCTAssertEqual(decoded.addressId, 2)
+    XCTAssertEqual(decoded.address, [198, 51, 100, 5])
+    XCTAssertEqual(decoded.truncatedHmac, hmac)
+    // inbound echo: drains as a control event
+    let echo = MpAddAddr(
+      echoing: true, addressId: 2, address: [198, 51, 100, 5], port: nil, truncatedHmac: [])
+    var options: [UInt8] = [30, UInt8(2 + echo.encode().count)] + echo.encode()
+    while options.count % 4 != 0 { options.append(1) }
+    let segment = tcpSegment(wire(71, [], flags: 16, options: options, ack: 1001, window: 60000))!
+    XCTAssertTrue(c.input(segment, at: 5) { _ in true })
+    let events = c.drainMultipathControl()
+    XCTAssertEqual(events.count, 1)
+    XCTAssertEqual(events[0].subtype, 3)
+    XCTAssertNotNil(MpAddAddr.decode(events[0].body[...]))
+    XCTAssertTrue(c.drainMultipathControl().isEmpty)
+  }
+
+  func testPrioAndFastCloseSurface() {
+    guard var c = openExternal() else { return XCTFail("no connection") }
+    let prio = MpPrio(backup: true).encode()
+    var options: [UInt8] = []
+    for body in [prio, MpRemoveAddr(addressIds: [4, 5]).encode()] {
+      options += [30, UInt8(2 + body.count)] + body
+    }
+    while options.count % 4 != 0 { options.append(1) }
+    let segment = tcpSegment(wire(71, [], flags: 16, options: options, ack: 1001, window: 60000))!
+    XCTAssertTrue(c.input(segment, at: 5) { _ in true })
+    let events = c.drainMultipathControl()
+    XCTAssertEqual(events.count, 2)
+    XCTAssertEqual(events[0].subtype, 5)
+    XCTAssertEqual(events[1].subtype, 4)
+    XCTAssertEqual(MpRemoveAddr.decode(events[1].body[...])?.addressIds, [4, 5])
+  }
+
   func testInboundNonLinearMappingSurfaces() {
     guard var c = openExternal() else { return XCTFail("no connection") }
     // peer schedules nonlinearly: subflow seq 71 carries connection

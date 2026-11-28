@@ -50,11 +50,20 @@ within each section.
 7. UDP GSO/GRO (`UdpOffload`) is mechanism-only: neither segmentation nor
    coalescing is integrated into the endpoint send/receive path or the
    interface ring negotiation.
-8. MPTCP v1: full mechanism surface landed (MP_CAPABLE, MP_JOIN+HMAC, DSS,
-   data planes, LIA coupled CC, ADD_ADDR/REMOVE_ADDR/MP_PRIO/MP_TCPRST/
-   MP_FAIL/MP_FASTCLOSE, infinite-mapping fallback) but zero composition —
-   `TcpConnection` neither negotiates MP_CAPABLE nor carries DSS options.
-   Parked pending composition ownership.
+8. MPTCP v1: composed through the session layer. MP_CAPABLE negotiates on
+   active and passive opens with silent fallback; the DSS data plane runs
+   on the first subflow with table-driven mappings (retransmissions
+   rebind), DATA_FIN lifecycle, and windowed 32/64-bit expansion. MP_JOIN
+   handshakes validate HMAC both directions on active and passive sides;
+   `MpSession`/`MpSessionRegistry` correlate tokens to keys. `MpScheduler`
+   binds the send plane to subflows with scheduler-assigned nonlinear
+   mappings verified on wire, RFC 6356 LIA coupled windows driving
+   window-aware subflow selection, and MP_PRIO backup enforcement.
+   MP_TCPRST and the subtype 3–7 control surface (ADD_ADDR HMAC,
+   REMOVE_ADDR, MP_PRIO, MP_FAIL, MP_FASTCLOSE) emit and drain. Remaining:
+   pump-level session wiring (endpoint writes through the scheduler,
+   joined-subflow attachment), MP_FAIL/MP_FASTCLOSE policy semantics, and
+   infinite-mapping fallback.
 9. RACK-TLP is integrated, but timestamp freshness is not tracked when
    feeding AccECN feedback (conservative: feedback on pure duplicate ACKs is
    ignored). Prague alpha may lag on dupack-heavy loss patterns.
