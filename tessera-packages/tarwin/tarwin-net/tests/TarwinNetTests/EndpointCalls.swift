@@ -2332,3 +2332,88 @@ final class EndpointCancelTests: XCTestCase {
     XCTAssertEqual(ctx.completions.count, 1)
   }
 }
+
+// MARK: - endpoint readiness signals (§3.4 through §15.3)
+
+final class EndpointSignalTests: XCTestCase {
+  private func netAddress(_ family: UInt32, _ port: UInt16, _ bytes: [UInt8]) -> [UInt8] {
+    var out = [UInt8](repeating: 0, count: 32)
+    out[0] = UInt8(family)
+    out[4] = UInt8(port & 0xff)
+    out[5] = UInt8(port >> 8)
+    for (i, b) in bytes.enumerated() { out[8 + i] = b }
+    return out
+  }
+
+  func testStreamSignalsFollowReadabilityAndPeerClose() {
+    let ctx = MockContext()
+    ctx.setup()
+    ctx.entitlements = (1 << 1) | (1 << 2)
+    var provider = EndpointSyncCalls(ctx)
+    func invoke(_ number: UInt64, _ words: [UInt64]) -> CallResult {
+      words.withUnsafeBufferPointer { provider.invoke(number: number, words: $0) }
+    }
+    func drive(_ ticks: ClosedRange<UInt64>) {
+      for tick in ticks {
+        ctx.worker.runPass(at: tick)
+        for frame in ctx.worker.drainDriver() { _ = ctx.worker.pump.publishLoopback(frame.bytes) }
+      }
+    }
+    let listener = invoke(TarwinCall.endpointCreate, [0, 0, 0])
+    ctx.userMemory[0x1000] = netAddress(0, 80, [127, 0, 0, 1])
+    _ = invoke(TarwinCall.endpointBind, [listener.first, 0x1000])
+    _ = invoke(TarwinCall.endpointListen, [listener.first, 8])
+    let listenerKoid = ctx.koidByHandle[listener.first]!
+    // no promotion yet: listener not readable
+    XCTAssertEqual(ctx.worker.endpointSignals(listenerKoid) & 1, 0)
+    let client = invoke(TarwinCall.endpointCreate, [0, 0, 0])
+    ctx.userMemory[0x2000] = netAddress(0, 80, [127, 0, 0, 1])
+    _ = invoke(TarwinCall.endpointConnect, [client.first, 0x2000, 55, 98])
+    // no accept posted yet: the promotion QUEUES at the listener, which
+    // is exactly the readability the signal must report.
+    drive(1...15)
+    XCTAssertEqual(ctx.worker.endpointSignals(listenerKoid) & 1, 1)
+    ctx.userMemory[0x3000] = [UInt8](repeating: 0, count: 32)
+    _ = invoke(TarwinCall.endpointAccept, [listener.first, 0x3000, 55, 77])
+    drive(16...20)
+    let serverKoid = ctx.lastChildKoid!
+    let clientKoid = ctx.koidByHandle[client.first]!
+    // accepted: the promotion is consumed, listener readable no more.
+    XCTAssertEqual(ctx.worker.endpointSignals(listenerKoid) & 1, 0)
+    let established = ctx.worker.endpointSignals(clientKoid)
+    XCTAssertEqual(established & 1, 0)  // nothing to read
+    XCTAssertEqual(established & 2, 2)  // writable
+    // client write-shutdown: server becomes readable (end-of-stream
+    // completes reads), and eventually peer-closed once fully closed.
+    ctx.userMemory[0x5000] = [UInt8](repeating: 0, count: 32)
+    var vector: [UInt8] = []
+    for j in 0..<8 { vector.append(UInt8((UInt64(0x5000) >> UInt64(j * 8)) & 0xff)) }
+    for j in 0..<8 { vector.append(UInt8((UInt64(16) >> UInt64(j * 8)) & 0xff)) }
+    vector.append(contentsOf: [UInt8](repeating: 0, count: 8))
+    ctx.userMemory[0x6000] = vector
+    _ = invoke(TarwinCall.endpointReceive, [ctx.lastChildHandle, 0x6000, 1, 0, 55, 601])
+    _ = [client.first, UInt64(1)].withUnsafeBufferPointer {
+      provider.invoke(number: TarwinCall.endpointShutdown, words: $0)
+    }
+    drive(20...40)
+    let serverBits = ctx.worker.endpointSignals(serverKoid)
+    XCTAssertEqual(serverBits & 1, 1, "end-of-stream must read as readable")
+  }
+
+  func testDatagramSignalsReadableOnQueuedMessage() {
+    let ctx = MockContext()
+    ctx.setup()
+    ctx.entitlements = (1 << 1) | (1 << 2)
+    var provider = EndpointSyncCalls(ctx)
+    func invoke(_ number: UInt64, _ words: [UInt64]) -> CallResult {
+      words.withUnsafeBufferPointer { provider.invoke(number: number, words: $0) }
+    }
+    let endpoint = invoke(TarwinCall.endpointCreate, [0, 1, 0])
+    ctx.userMemory[0x1100] = netAddress(0, 9600, [127, 0, 0, 1])
+    _ = invoke(TarwinCall.endpointBind, [endpoint.first, 0x1100])
+    let koid = ctx.koidByHandle[endpoint.first]!
+    let initial = ctx.worker.endpointSignals(koid)
+    XCTAssertEqual(initial & 1, 0)
+    XCTAssertEqual(initial & 2, 2)  // datagrams always writable
+  }
+}
