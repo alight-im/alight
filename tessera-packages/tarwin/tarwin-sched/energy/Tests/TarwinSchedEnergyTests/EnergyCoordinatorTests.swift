@@ -58,19 +58,20 @@ private final class CoordinatorFixture {
     return [domain]
   }
 
-  init() {
+  init(firstCapacity: UInt32 = 1_000, secondCapacity: UInt32 = 1_000) {
     cells = .allocate(capacity: SchedulerPlacementBoard.cellCount(cpus: cpuCount)!)
     board = SchedulerPlacementBoard(storage: cells, cpus: cpuCount)!
     hearts = UnsafeMutablePointer<SchedulerHeart<CoordinatorMachine>>.allocate(capacity: cpuCount)
     let referenceMemory = UnsafeMutablePointer<SchedulerCPUReference<CoordinatorMachine>>.allocate(
       capacity: cpuCount)
     references = UnsafeMutableBufferPointer(start: referenceMemory, count: cpuCount)
+    let capacities = [firstCapacity, secondCapacity]
     for i in 0..<cpuCount {
       hearts.advanced(by: i).initialize(
         to: SchedulerHeart(now: 0, identity: UInt64(i + 1), machine: CoordinatorMachine()))
       referenceMemory.advanced(by: i).initialize(
         to: SchedulerCPUReference(
-          heart: hearts.advanced(by: i), cluster: 0, features: .max, capacity: 1_000,
+          heart: hearts.advanced(by: i), cluster: 0, features: .max, capacity: capacities[i],
           energy: 10, efficiency: false, isolatedSiblings: false))
     }
   }
@@ -100,12 +101,13 @@ private func testLadder() -> ThermalResponseLadder? {
 }
 
 private final class CoordinatorHarness {
-  let fixture = CoordinatorFixture()
+  let fixture: CoordinatorFixture
   let statesMemory: UnsafeMutableBufferPointer<EnergyClusterState>
   let domainsMemory: UnsafeMutableBufferPointer<ClusterFrequencyDomain>
   let pointsMemory: UnsafeMutableBufferPointer<FrequencyPoint>
 
-  init?() {
+  init?(fixture: CoordinatorFixture = CoordinatorFixture()) {
+    self.fixture = fixture
     statesMemory = .allocate(capacity: 1)
     domainsMemory = .allocate(capacity: 1)
     pointsMemory = .allocate(capacity: 3)
@@ -298,6 +300,152 @@ final class EnergyCoordinatorTests: XCTestCase {
       let after = energy.placementEnvironment(cluster: 0, online: true, runningSiblingJob: 0)
       XCTAssertFalse(after.thermalHeadroom)
       XCTAssertTrue(after.online)
+    }
+  }
+
+  func testCapacityWeightedUtilizationFollowsMachineCapacityShare() throws {
+    for (cpu, expected) in [(0, UInt32(200_000_000)), (1, UInt32(800_000_000))] {
+      let fixture = CoordinatorFixture(firstCapacity: 250_000_000, secondCapacity: 1_000_000_000)
+      XCTAssertTrue(fixture.hearts.advanced(by: cpu).pointee.create(id: 1, qos: SchedClass.normal))
+      XCTAssertEqual(fixture.hearts.advanced(by: cpu).pointee.wake(1, now: 0), .leftIdle(to: 1))
+      var samples = [SchedulerCPUUtilizationSample?](repeating: nil, count: fixture.cpuCount)
+      let heads: [UInt16] = [0]
+      let next: [UInt16] = [1, UInt16.max]
+      let measured = samples.withUnsafeMutableBufferPointer { samples in
+        heads.withUnsafeBufferPointer { heads in
+          next.withUnsafeBufferPointer { next in
+            measureCapacityWeightedClusterUtilizationPpb(
+              cpus: UnsafeBufferPointer(rebasing: fixture.references[..<fixture.cpuCount]),
+              cluster: 0, now: 1_000, samples: samples,
+              clusterHeads: heads, nextCPU: next)
+          }
+        }
+      }
+      XCTAssertEqual(measured, expected)
+    }
+  }
+
+  func testMalformedWeightedMembershipConsumesNoPublishedSamples() throws {
+    let fixture = CoordinatorFixture(firstCapacity: 250_000_000, secondCapacity: 1_000_000_000)
+    XCTAssertTrue(fixture.hearts.advanced(by: 0).pointee.create(id: 1, qos: SchedClass.normal))
+    XCTAssertEqual(fixture.hearts.advanced(by: 0).pointee.wake(1, now: 0), .leftIdle(to: 1))
+    var samples = [SchedulerCPUUtilizationSample?](repeating: nil, count: fixture.cpuCount)
+    let heads: [UInt16] = [0]
+    // CPU zero points back to itself: the chain never terminates.
+    let next: [UInt16] = [0, UInt16.max]
+    let measured = samples.withUnsafeMutableBufferPointer { samples in
+      heads.withUnsafeBufferPointer { heads in
+        next.withUnsafeBufferPointer { next in
+          measureCapacityWeightedClusterUtilizationPpb(
+            cpus: UnsafeBufferPointer(rebasing: fixture.references[..<fixture.cpuCount]),
+            cluster: 0, now: 1_000, samples: samples,
+            clusterHeads: heads, nextCPU: next)
+        }
+      }
+    }
+    XCTAssertNil(measured)
+    XCTAssertTrue(samples.allSatisfy { $0 == nil })
+  }
+
+  func testCapacityWeightedFrequencyPassDoesNotRaiseFrequencyForOnlyASmallCPU() throws {
+    let fixture = CoordinatorFixture(firstCapacity: 250_000_000, secondCapacity: 1_000_000_000)
+    let harness = try XCTUnwrap(CoordinatorHarness(fixture: fixture))
+    var hardware = RecordingHardware()
+    XCTAssertTrue(fixture.hearts.advanced(by: 0).pointee.create(id: 1, qos: SchedClass.normal))
+    XCTAssertEqual(fixture.hearts.advanced(by: 0).pointee.wake(1, now: 0), .leftIdle(to: 1))
+    try harness.withCoordinator { energy, smp in
+      var samples = [SchedulerCPUUtilizationSample?](repeating: nil, count: fixture.cpuCount)
+      let heads: [UInt16] = [0]
+      let next: [UInt16] = [1, UInt16.max]
+      let policy = try noBoost()
+      let step = samples.withUnsafeMutableBufferPointer { samples in
+        heads.withUnsafeBufferPointer { heads in
+          next.withUnsafeBufferPointer { next in
+            energy.runCapacityWeightedFrequencyPass(
+              scheduler: smp,
+              cpus: UnsafeBufferPointer(rebasing: fixture.references[..<fixture.cpuCount]),
+              cluster: 0, now: 1_000, utilizationSamples: samples,
+              clusterHeads: heads, nextCPU: next,
+              workIntervalPpb: 0, boostPolicy: policy, hardware: &hardware)
+          }
+        }
+      }
+      XCTAssertNotNil(step)
+      // One busy small CPU is one fifth of this heterogeneous cluster's
+      // invariant work capacity. It therefore fits the energy-cheapest
+      // coordinated point, where an unweighted one-of-two measurement would
+      // demand half the machine and require a faster point.
+      XCTAssertEqual(hardware.requests.first?.hz, 500_000_000)
+      let reaction = try XCTUnwrap(energy.reaction(cluster: 0))
+      XCTAssertTrue(reaction.frequencyEnforced)
+      XCTAssertTrue(reaction.placementHeadroom)
+    }
+  }
+
+  func testCapacityWeightedThermalPressureUsesTheSameUtilizationDefinition() throws {
+    let fixture = CoordinatorFixture(firstCapacity: 250_000_000, secondCapacity: 1_000_000_000)
+    let harness = try XCTUnwrap(CoordinatorHarness(fixture: fixture))
+    var hardware = RecordingHardware()
+    XCTAssertTrue(fixture.hearts.advanced(by: 0).pointee.create(id: 1, qos: SchedClass.normal))
+    XCTAssertEqual(fixture.hearts.advanced(by: 0).pointee.wake(1, now: 0), .leftIdle(to: 1))
+    try harness.withCoordinator { energy, smp in
+      var samples = [SchedulerCPUUtilizationSample?](repeating: nil, count: fixture.cpuCount)
+      let heads: [UInt16] = [0]
+      let next: [UInt16] = [1, UInt16.max]
+      let policy = try noBoost()
+      let outcome = samples.withUnsafeMutableBufferPointer { samples in
+        heads.withUnsafeBufferPointer { heads in
+          next.withUnsafeBufferPointer { next in
+            energy.applyCapacityWeightedThermalPressure(
+              scheduler: smp,
+              cpus: UnsafeBufferPointer(rebasing: fixture.references[..<fixture.cpuCount]),
+              cluster: 0, pressure: .serious, now: 1_000,
+              utilizationSamples: samples, clusterHeads: heads, nextCPU: next,
+              workIntervalPpb: 0, boostPolicy: policy,
+              hardware: &hardware, reschedule: { _ in })
+          }
+        }
+      }
+      let result = try XCTUnwrap(outcome)
+      XCTAssertNotNil(result.throttleStep)
+      // Serious leaves the cheapest point below its frequency ceiling. The
+      // small CPU's capacity-weighted demand fits there; unweighted demand
+      // would have selected the faster middle point.
+      XCTAssertEqual(hardware.requests.first?.hz, 500_000_000)
+      XCTAssertEqual(result.reaction.level, .serious)
+      XCTAssertTrue(result.reaction.frequencyEnforced)
+    }
+  }
+
+  func testCapacityWeightedThermalPressureKeepsCeilingWhenMeasurementIsInvalid() throws {
+    let harness = try XCTUnwrap(CoordinatorHarness())
+    var hardware = RecordingHardware()
+    try harness.withCoordinator { energy, smp in
+      var samples = [SchedulerCPUUtilizationSample?](repeating: nil, count: 2)
+      let heads: [UInt16] = [0]
+      // A cyclic membership chain is invalid utilization evidence. It must
+      // not prevent the thermal frequency ceiling from being enforced.
+      let next: [UInt16] = [0, UInt16.max]
+      let policy = try noBoost()
+      let outcome = samples.withUnsafeMutableBufferPointer { samples in
+        heads.withUnsafeBufferPointer { heads in
+          next.withUnsafeBufferPointer { next in
+            energy.applyCapacityWeightedThermalPressure(
+              scheduler: smp,
+              cpus: UnsafeBufferPointer(rebasing: harness.fixture.references[..<2]),
+              cluster: 0, pressure: .serious, now: 1_000,
+              utilizationSamples: samples, clusterHeads: heads, nextCPU: next,
+              workIntervalPpb: 0, boostPolicy: policy,
+              hardware: &hardware, reschedule: { _ in })
+          }
+        }
+      }
+      let result = try XCTUnwrap(outcome)
+      // Serious caps the 2 GHz domain at 1 GHz. With no usable selection the
+      // control still chooses the fastest coordinated point under that cap.
+      XCTAssertEqual(hardware.requests.first?.hz, 1_000_000_000)
+      XCTAssertTrue(result.reaction.frequencyEnforced)
+      XCTAssertNotNil(result.throttleStep)
     }
   }
 

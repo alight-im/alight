@@ -5,6 +5,11 @@ import TarwinSched
 /// as the run queues and frequency hardware it joins.
 public struct EnergyClusterState: Equatable, Sendable {
   public var frequencyControl = ClusterFrequencyControl()
+  /// Governor history for the capacity-weighted frequency pass. It is
+  /// separate from tarwin-sched's unweighted governor because a composition
+  /// must use exactly one utilization definition for a cluster; heterogeneous
+  /// frequency domains use this one.
+  public var capacityWeightedGovernor = ClusterFrequencyGovernor()
   public private(set) var reaction: ClusterThermalReaction
 
   @_semantics("tarwin.context.any")
@@ -212,6 +217,72 @@ public struct SchedulerEnergyCoordinator: ~Copyable, @unchecked Sendable {
     return step
   }
 
+  /// Run one frequency pass using exact capacity-weighted utilization. This
+  /// is the section 12.7 pass for a frequency domain whose member CPUs have
+  /// different machine-reference capacities: a busy small CPU demands only
+  /// its share of the cluster's invariant work capacity, while a busy big CPU
+  /// demands its larger share. The membership chains are those left by a
+  /// successful performance-state coordination build, so the pass costs in
+  /// proportion to this cluster's CPUs, never to unrelated CPUs in the
+  /// machine.
+  ///
+  /// Utilization history lives in `capacityWeightedGovernor`, not in the
+  /// unweighted governor embedded in `frequencyControl`. A composition must
+  /// choose one of the two frequency-pass kinds for a cluster and use it
+  /// consistently; both share the same hardware control and thermal ceiling,
+  /// and this pass republishes enforcement evidence exactly as the other
+  /// does.
+  // Invariant: Combines the validated state/point slicing of
+  // `runFrequencyPass` with the chain and sample invariants of
+  // `measureCapacityWeightedClusterUtilizationPpb`. The caller keeps every
+  // buffer pinned and serialized under the scheduler composition lock.
+  @discardableResult
+  @_semantics("tarwin.context.any")
+  public borrowing func runCapacityWeightedFrequencyPass<Machine: SchedulerMachine, Hardware: SchedulerFrequencyHardware>(
+    scheduler: borrowing SchedulerSMPCoordinator<Machine>,
+    cpus: UnsafeBufferPointer<SchedulerCPUReference<Machine>>, cluster: UInt32, now: UInt64,
+    utilizationSamples: UnsafeMutableBufferPointer<SchedulerCPUUtilizationSample?>,
+    clusterHeads: UnsafeBufferPointer<UInt16>, nextCPU: UnsafeBufferPointer<UInt16>,
+    workIntervalPpb: UInt32, boostPolicy: FrequencyBoostPolicy,
+    hardware: inout Hardware
+  ) -> ClusterFrequencyStep? {
+    guard cluster < UInt32(clusterCount), let stateBase = unsafe states.baseAddress else {
+      return nil
+    }
+    let domain = unsafe domains[Int(cluster)]
+    guard let clusterPoints = unsafe coordinatedFrequencyPoints(domain, in: points) else {
+      return nil
+    }
+    let state = unsafe stateBase.advanced(by: Int(cluster))
+    let ceiling = unsafe state.pointee.reaction.frequencyCeilingHz
+    // Compute the QoS input before consuming the utilization window, matching
+    // tarwin-sched's transactional ordering: an unknown running class leaves
+    // the complete measurement available to the next pass. As in
+    // `runClusterFrequencyPass`, a nil selection is not a failed frequency
+    // pass: the control still keeps an existing request inside the ceiling
+    // or lowers it to the fastest point the ceiling admits.
+    var selection: Int?
+    if let boost = scheduler.runningFrequencyBoost(cluster: cluster, now: now, policy: boostPolicy),
+      let utilization = unsafe measureCapacityWeightedClusterUtilizationPpb(
+        cpus: cpus, cluster: cluster, now: now, samples: utilizationSamples,
+        clusterHeads: clusterHeads, nextCPU: nextCPU)
+    {
+      selection = unsafe state.pointee.capacityWeightedGovernor.updateMeasured(
+        utilizationSamplePpb: utilization, qosBoostPpb: boost,
+        workIntervalPpb: workIntervalPpb, points: clusterPoints, thermalCeilingHz: ceiling)
+    } else {
+      selection = nil
+    }
+    let step = unsafe state.pointee.frequencyControl.apply(
+      selection: selection, cluster: cluster, now: now, points: clusterPoints,
+      thermalCeilingHz: ceiling, hardware: &hardware)
+    let enforced = unsafe frequencyEnforcementEvidence(
+      state: state, points: clusterPoints, ceilingHz: ceiling, now: now)
+    let reaction = unsafe state.pointee.reaction.withFrequencyEnforcement(enforced)
+    unsafe state.pointee.apply(reaction)
+    return step
+  }
+
   /// React to one pressure report for one cluster. The new ceiling is stored
   /// before any frequency selection, the frequency hardware pass runs next,
   /// and only after the frequency step's positive evidence has been evaluated are
@@ -259,6 +330,66 @@ public struct SchedulerEnergyCoordinator: ~Copyable, @unchecked Sendable {
         scheduler: scheduler, cluster: cluster, now: now,
         utilizationSamples: utilizationSamples, workIntervalPpb: workIntervalPpb,
         boostPolicy: boostPolicy, hardware: &hardware)
+      else { return nil }
+      finalFrequencyStep = step
+      let enforced = unsafe state.pointee.reaction.frequencyEnforced
+      if enforced || enforcementLevel == .nominal || enforcementLevel == .critical { break }
+      let next = thermalNextEnforcementPressure(after: enforcementLevel)
+      if next == enforcementLevel { break }
+      enforcementLevel = next
+    }
+    guard let frequencyStep = finalFrequencyStep else { return nil }
+    let finalReaction = unsafe state.pointee.reaction
+    let throttleStep = scheduler.applyThermalThrottle(
+      cluster: cluster, policy: finalReaction.throttlePolicy, now: now,
+      reschedule: reschedule)
+    return ThermalPressureOutcome(
+      reaction: finalReaction, frequencyStep: frequencyStep, throttleStep: throttleStep)
+  }
+
+  /// React to one pressure report using exact capacity-weighted utilization
+  /// in every frequency pass. This is the thermal entry point a composition
+  /// with a heterogeneous frequency domain must use: calling the unweighted
+  /// thermal reaction first would consume the same accounting windows with
+  /// the wrong utilization definition. The section 26.4 ordering, positive
+  /// evidence escalation and constant-work bound are exactly those of
+  /// `applyThermalPressure`.
+  // Invariant: Combines the state and throttle invariants of
+  // `applyThermalPressure` with the chain/sample invariants of
+  // `runCapacityWeightedFrequencyPass`; the caller pins all buffers under the
+  // same composition serialization.
+  @discardableResult
+  @_semantics("tarwin.context.any")
+  public borrowing func applyCapacityWeightedThermalPressure<Machine: SchedulerMachine, Hardware: SchedulerFrequencyHardware>(
+    scheduler: borrowing SchedulerSMPCoordinator<Machine>,
+    cpus: UnsafeBufferPointer<SchedulerCPUReference<Machine>>, cluster: UInt32,
+    pressure: ThermalPressureLevel, now: UInt64,
+    utilizationSamples: UnsafeMutableBufferPointer<SchedulerCPUUtilizationSample?>,
+    clusterHeads: UnsafeBufferPointer<UInt16>, nextCPU: UnsafeBufferPointer<UInt16>,
+    workIntervalPpb: UInt32, boostPolicy: FrequencyBoostPolicy,
+    hardware: inout Hardware,
+    reschedule: (_ cpu: Int) -> Void
+  ) -> ThermalPressureOutcome? {
+    guard cluster < UInt32(clusterCount), let stateBase = unsafe states.baseAddress else {
+      return nil
+    }
+    let domain = unsafe domains[Int(cluster)]
+    let state = unsafe stateBase.advanced(by: Int(cluster))
+    var enforcementLevel = pressure
+    var finalFrequencyStep: ClusterFrequencyStep?
+    while true {
+      guard let reaction = clusterThermalReaction(
+        level: enforcementLevel, ladder: ladder,
+        maximumFrequencyHz: domain.maximumFrequencyHz, windowNS: throttleWindowNS,
+        measuredLevel: pressure)
+      else { return nil }
+      unsafe state.pointee.apply(reaction)
+      guard let step = unsafe runCapacityWeightedFrequencyPass(
+        scheduler: scheduler, cpus: cpus, cluster: cluster, now: now,
+        utilizationSamples: utilizationSamples,
+        clusterHeads: clusterHeads, nextCPU: nextCPU,
+        workIntervalPpb: workIntervalPpb, boostPolicy: boostPolicy,
+        hardware: &hardware)
       else { return nil }
       finalFrequencyStep = step
       let enforced = unsafe state.pointee.reaction.frequencyEnforced
