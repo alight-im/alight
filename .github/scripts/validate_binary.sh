@@ -25,8 +25,9 @@ case "$platform" in
     macos-arm64)
         # Thin Mach-O arm64: magic cf fa ed fe (0xfeedfacf little-endian)
         # with cputype arm64 (0x0100000c little-endian) at offset 4.
-        # Universal binaries (ca fe ba be big-endian) are accepted as-is:
-        # SwiftPM release builds are thin, so fat files need no arch proof.
+        # Universal binaries (ca fe ba be, or ca fe ba bf for 64-bit
+        # offsets) must contain an arm64 slice; a fat file is not proof of
+        # any particular architecture by itself.
         case "$magic" in
             cffaedfe)
                 cputype=$(od -An -tx1 -j4 -N4 "$file" | tr -d ' \n')
@@ -35,7 +36,33 @@ case "$platform" in
                     exit 1
                 fi
                 ;;
-            cafebabe) ;;
+            cafebabe|cafebabf)
+                entry_size=20
+                [ "$magic" = cafebabe ] || entry_size=32
+                count_hex=$(od -An -tx1 -j4 -N4 "$file" | tr -d ' \n')
+                if [ "${#count_hex}" -ne 8 ]; then
+                    echo "$file: truncated fat Mach-O header" >&2
+                    exit 1
+                fi
+                count=$((16#$count_hex))
+                if [ "$count" -lt 1 ] || [ "$count" -gt 64 ]; then
+                    echo "$file: implausible fat Mach-O slice count $count" >&2
+                    exit 1
+                fi
+                found=0
+                for ((index = 0; index < count; index++)); do
+                    arch_offset=$((8 + index * entry_size))
+                    cputype=$(od -An -tx1 -j"$arch_offset" -N4 "$file" | tr -d ' \n')
+                    if [ "$cputype" = "0100000c" ]; then
+                        found=1
+                        break
+                    fi
+                done
+                if [ "$found" -ne 1 ]; then
+                    echo "$file: fat Mach-O contains no arm64 slice" >&2
+                    exit 1
+                fi
+                ;;
             *)
                 echo "$file: not a Mach-O binary (magic $magic)" >&2
                 exit 1
