@@ -44,6 +44,15 @@ public struct UdpEndpoint: Equatable {
   /// widens delivery: a datagram whose destination is a joined group
   /// matches even when the local binding names a unicast address.
   public internal(set) var groups: [[UInt8]] = []
+  /// IP_MULTICAST_TTL / IPV6_MULTICAST_HOPS: hop limit for multicast
+  /// egress, overriding whatever the route supplies. Default 1 keeps
+  /// multicast on the local link until widened.
+  public var multicastTtl: UInt8 = 1
+  /// IP_MULTICAST_LOOP / IPV6_MULTICAST_LOOP: whether the interface returns
+  /// this endpoint's own multicast transmissions to the receive path.
+  /// Enforcement happens at the interface's loopback decision; the endpoint
+  /// only records the choice. Default true, the socket-standard default.
+  public var multicastLoop = true
   public internal(set) var receives: [RegisteredReceive] = []
   public internal(set) var first: Int = 0
   public internal(set) var count: Int = 0
@@ -104,6 +113,15 @@ public struct UdpEndpoint: Equatable {
       && (interfaceId == 0 || interfaceId == iface) && (peerPort == 0 || peerPort == d.sourcePort)
       && addressMatches(bytes, start, width, peer)
       && localMatch
+  }
+  /// Hop limit for a datagram to `destination` when the route offers
+  /// `routeHops`: multicast destinations use the endpoint's option,
+  /// unicast uses the route's value unchanged.
+  public func effectiveHops(destination: [UInt8], routeHops: UInt8) -> UInt8 {
+    guard !destination.isEmpty else { return routeHops }
+    let multicast =
+      family == .v4 ? destination[0] & 0xf0 == 0xe0 : destination[0] == 0xff
+    return multicast ? multicastTtl : routeHops
   }
   /// Join a multicast group. The address must be multicast for the endpoint
   /// family — 224/4 for IPv4, ff00/8 for IPv6 — and joins are idempotent.

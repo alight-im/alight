@@ -64,6 +64,26 @@ final class MulticastTests: XCTestCase {
     // A unicast datagram to the bound address still matches while joined.
     XCTAssertTrue(matches(e, packet(to: [192, 0, 2, 2], v6: false)))
   }
+  func testMulticastTtlOverridesRouteHops() {
+    var e = endpoint(false)
+    // Default multicast TTL is 1 regardless of the route's unicast hops.
+    XCTAssertEqual(e.effectiveHops(destination: v4group, routeHops: 64), 1)
+    // Unicast keeps the route value.
+    XCTAssertEqual(e.effectiveHops(destination: [192, 0, 2, 9], routeHops: 64), 64)
+    e.multicastTtl = 8
+    XCTAssertEqual(e.effectiveHops(destination: v4group, routeHops: 64), 8)
+    XCTAssertEqual(e.effectiveHops(destination: [192, 0, 2, 9], routeHops: 64), 64)
+    // IPv6 same shape.
+    var e6 = endpoint(true)
+    XCTAssertEqual(e6.effectiveHops(destination: v6group, routeHops: 64), 1)
+    e6.multicastTtl = 32
+    XCTAssertEqual(e6.effectiveHops(destination: v6group, routeHops: 64), 32)
+    XCTAssertEqual(
+      e6.effectiveHops(destination: [0xfe, 0x80] + Array(repeating: 0, count: 13) + [9], routeHops: 64), 64)
+    // Loop flag defaults to the socket-standard true.
+    XCTAssertTrue(e.multicastLoop)
+    XCTAssertTrue(e6.multicastLoop)
+  }
   func testUnboundEndpointAlsoRequiresMembership() {
     // An endpoint with no local binding matches any unicast destination,
     // but multicast always requires the join: it is the receiver's only

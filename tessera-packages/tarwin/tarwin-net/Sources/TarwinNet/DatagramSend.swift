@@ -122,7 +122,7 @@ public struct DatagramSend: ~Copyable {
           err = 64
           break
         }
-        let r: UdpRoute
+        var r: UdpRoute
         switch route(binding.process, box.interface, box.epoch, peer) {
         case .route(let value): r = value
         case .denied:
@@ -131,6 +131,15 @@ public struct DatagramSend: ~Copyable {
         case .unreachable:
           err = 62
           break planning
+        }
+        // Multicast egress uses the endpoint's hop option, not the route's
+        // unicast-oriented default: IP_MULTICAST_TTL applies per socket.
+        let hops = binding.effectiveHops(destination: peer.address, routeHops: r.hops)
+        if hops != r.hops {
+          r = UdpRoute(
+            family: r.family, source: r.source, destination: r.destination,
+            sourcePort: r.sourcePort, destinationPort: r.destinationPort,
+            hops: hops, mtu: r.mtu)
         }
         guard r.family == binding.family, r.source.count == width, r.sourcePort == binding.port,
           binding.local.isEmpty || r.source == binding.local, r.destination == peer.address,
