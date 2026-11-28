@@ -91,6 +91,63 @@ final class BootWiringTests: XCTestCase {
         ])
       ]
     } body: { XCTAssertEqual(BootWiring.validate($0), .cyclic) }
+
+    // A cycle longer than a self-reference is refused at validation, not
+    // left for the start order to trip over: a two-service reference loop
+    // can never be ordered, so it is no wiring.
+    withServices { storage in
+      [
+        storage.service("a.service", [
+          BootWiringEntry(tag: 4096, kind: .servicePeer, operand: 1)
+        ]),
+        storage.service("b.service", [
+          BootWiringEntry(tag: 4097, kind: .servicePeer, operand: 0)
+        ]),
+      ]
+    } body: { services in
+      XCTAssertEqual(BootWiring.validate(services), .cyclic)
+    }
+
+    // A three-service ring with an acyclic member is still cyclic: the
+    // ring strands itself even though one service could place. Each peer
+    // end is referenced exactly once, so the verdict is the cycle's and
+    // not a shared peer's.
+    withServices { storage in
+      [
+        storage.service("a.service", [
+          BootWiringEntry(tag: 4096, kind: .servicePeer, operand: 1)
+        ]),
+        storage.service("b.service", [
+          BootWiringEntry(tag: 4097, kind: .servicePeer, operand: 2)
+        ]),
+        storage.service("c.service", [
+          BootWiringEntry(tag: 4098, kind: .servicePeer, operand: 0)
+        ]),
+        storage.service("d.service", []),
+      ]
+    } body: { services in
+      XCTAssertEqual(BootWiring.validate(services), .cyclic)
+    }
+
+    // An acyclic chain of the same shape validates: the proof is exact
+    // about placeability, not about whether references exist at all.
+    withServices { storage in
+      [
+        storage.service("a.service", [
+          BootWiringEntry(tag: 4096, kind: .servicePeer, operand: 1)
+        ]),
+        storage.service("b.service", [
+          BootWiringEntry(tag: 4097, kind: .servicePeer, operand: 2)
+        ]),
+        storage.service("c.service", []),
+      ]
+    } body: { services in
+      XCTAssertEqual(BootWiring.validate(services), .valid)
+      let order = UnsafeMutableBufferPointer<Int>.allocate(capacity: services.count)
+      defer { order.deallocate() }
+      // A validated wiring always orders.
+      XCTAssertTrue(BootWiring.startOrder(services, into: order))
+    }
   }
 
   func testStartOrderPlacesReferencesFirst() {
