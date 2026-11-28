@@ -63,6 +63,20 @@ public final class NetPump {
   private var icmpTokens = 8, icmpLastRefill: UInt64 = 0
   private var listeners: [UInt64: ListenerBox] = [:]
   private var nextListenerOrdinal: UInt64 = 0
+  /// MPTCP session state: the pipe owns scheduling/reassembly, the pump
+  /// owns the subflow↔connection binding. Session ids are their own
+  /// namespace — composition addresses sessions through the session
+  /// surface, never through connection ids.
+  private final class SessionBox {
+    var pipe: MpPipe
+    /// (subflowId, connectionId) pairs in attach order.
+    var subflows: [(subflow: UInt64, connection: UInt64)] = []
+    init(_ pipe: MpPipe) { self.pipe = pipe }
+  }
+  private var sessions: [UInt64: SessionBox] = [:]
+  /// connectionId → (session, subflow) for input post-processing.
+  private var connectionSession: [UInt64: (session: UInt64, subflow: UInt64)] = [:]
+  private var nextSessionOrdinal: UInt64 = 0
   /// Listener ids carry the top bit so they can never collide with
   /// connection-table ids (generation occupies at most bits 32...62).
   private static var listenerBit: UInt64 { 0x8000_0000_0000_0000 }
@@ -256,10 +270,127 @@ public final class NetPump {
       remotePort: segment.sourcePort)
     guard let id = table.find(tuple) else { return false }
     let result = table.withConnection(id) { conn in
-      conn.input(segment, at: now, admit: admit)
+      let accepted = conn.input(segment, at: now, admit: admit)
+      // Session subflows: every input drains mapping/control events into
+      // the session pipe and pushes the plane's acknowledgment position
+      // back down — the ordering contract MpPipe.input defines. From here
+      // the connection's receive window belongs to the pipe; endpoints
+      // read the session, never the connection.
+      if accepted, let binding = connectionSession[id], let box = sessions[binding.session] {
+        box.pipe.input(subflow: binding.subflow, connection: &conn)
+      }
+      return accepted
     } ?? false
     rearm(id)
     return result
+  }
+
+  // MARK: - MPTCP session integration
+
+  /// Register a session: creates its pipe and returns the session id.
+  /// Subflow connections attach with `attachSubflow`; data moves through
+  /// the writeSession/readSession/serviceSession surface.
+  public func addSession(_ session: MpSession) -> UInt64 {
+    nextSessionOrdinal &+= 1
+    sessions[nextSessionOrdinal] = SessionBox(MpPipe(session: session))
+    return nextSessionOrdinal
+  }
+
+  public func removeSession(_ session: UInt64) {
+    guard let box = sessions.removeValue(forKey: session) else { return }
+    for entry in box.subflows { connectionSession[entry.connection] = nil }
+  }
+
+  /// Bind one established, scheduler-armed connection as a session
+  /// subflow. The connection must already be in the table and armed
+  /// (installScheduler / armJoinedSubflow) — the pipe assumes the wire
+  /// contract, it does not create it.
+  @discardableResult
+  public func attachSubflow(session: UInt64, connection id: UInt64, subflow: UInt64, mss: UInt64) -> Bool {
+    guard let box = sessions[session], table.withConnection(id, { _ in true }) == true,
+      connectionSession[id] == nil
+    else { return false }
+    box.pipe.addSubflow(subflow, mss: mss)
+    box.subflows.append((subflow: subflow, connection: id))
+    connectionSession[id] = (session: session, subflow: subflow)
+    return true
+  }
+
+  /// Detach one subflow: scheduling stops, pending assignments die with
+  /// it (same semantics as the pipe's MP_TCPRST handling).
+  @discardableResult
+  public func detachSubflow(session: UInt64, connection id: UInt64) -> Bool {
+    guard let box = sessions[session], let binding = connectionSession[id],
+      binding.session == session
+    else { return false }
+    box.pipe.removeSubflow(binding.subflow)
+    box.subflows.removeAll { $0.connection == id }
+    connectionSession[id] = nil
+    return true
+  }
+
+  /// Endpoint surface: append connection-level bytes to the session's
+  /// send buffer. False after fin/fast-close.
+  @discardableResult
+  public func writeSession(_ session: UInt64, _ bytes: ArraySlice<UInt8>) -> Bool {
+    sessions[session]?.pipe.write(bytes) ?? false
+  }
+
+  /// Ordered connection-level bytes for the endpoint.
+  public func readSession(_ session: UInt64, upTo limit: Int) -> [UInt8] {
+    sessions[session]?.pipe.read(upTo: limit) ?? []
+  }
+  public func sessionReadable(_ session: UInt64) -> Int {
+    sessions[session]?.pipe.readableBytes ?? 0
+  }
+
+  /// Drive session data onto every subflow: each grant moves through the
+  /// owning connection's paced egress exactly like connection-level
+  /// writes. Returns total bytes moved this cycle. Composition calls
+  /// this on writable notifications, after input batches (acks open
+  /// windows) and on timer cycles — it is cheap when nothing is pending.
+  @discardableResult
+  public func serviceSession(_ session: UInt64, at now: UInt64, publish: (NetEgress) -> Bool) -> Int {
+    guard let box = sessions[session] else { return 0 }
+    var moved = 0
+    for entry in box.subflows {
+      guard let ctx = egressContext(entry.connection) else { continue }
+      let n = table.withConnection(entry.connection) { conn in
+        box.pipe.service(subflow: entry.subflow, connection: &conn, at: now, limit: 1 << 20) { wire in
+          self.emitPacket(entry.connection, now, ctx.flow, ctx.background, wire, publish)
+        }
+      } ?? 0
+      if n > 0 {
+        moved += n
+        rearm(entry.connection)
+      }
+    }
+    return moved
+  }
+
+  /// Typed session control events (fast-close, resets, address
+  /// advertisements) in wire order across all subflows.
+  public func drainSessionControl(_ session: UInt64) -> [MpPipe.ControlEvent] {
+    sessions[session]?.pipe.drainControl() ?? []
+  }
+
+  /// Emit MP_FASTCLOSE on every subflow of the session. Composition then
+  /// tears the subflows down with ordinary close machinery.
+  @discardableResult
+  public func fastcloseSession(_ session: UInt64, at now: UInt64, publish: (NetEgress) -> Bool) -> Bool {
+    guard let box = sessions[session] else { return false }
+    var any = false
+    for entry in box.subflows {
+      guard let ctx = egressContext(entry.connection) else { continue }
+      let sent = table.withConnection(entry.connection) { conn in
+        box.pipe.fastclose(subflow: entry.subflow, connection: &conn) { wire in
+          self.emitPacket(entry.connection, now, ctx.flow, ctx.background, wire, publish)
+        }
+      } ?? false
+      if sent { any = true }
+      rearm(entry.connection)
+    }
+    return any
   }
 
   // MARK: - Listener integration
