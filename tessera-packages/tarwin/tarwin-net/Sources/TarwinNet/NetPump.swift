@@ -457,4 +457,76 @@ public final class NetPump {
     udpPacers[flow] = pacer
   }
 
+  // MARK: - Wire-level input pipeline
+
+  /// What one inbound wire packet became. Packets carrying IP options,
+  /// fragments or IPv6 extension headers never reach here — reassembly and
+  /// extension-header processing are earlier composition stages.
+  public enum WireInput: Equatable {
+    /// Matched an established connection.
+    case connection
+    /// Matched a listener — half-open admission or a completed handshake.
+    case listener
+    /// ICMP error demux outcome, including .noConnection.
+    case icmpError(IcmpErrorDisposition)
+    /// UDP mailbox admission outcome, including .ignored.
+    case datagram(DatagramAdmission)
+    /// Valid packet nothing consumed: no connection, listener or mailbox.
+    case undeliverable
+    /// Failed decode or checksum — dropped silently as the wire requires.
+    case malformed
+  }
+
+  /// One raw IP packet (no Ethernet) into the demux chain: TCP connections
+  /// first, listeners on tuple miss, UDP mailboxes, ICMP errors. TCP input
+  /// admission is `permit`; listener promotion needs the same entropy and
+  /// accept plumbing as inputListening. Non-error ICMP (echo) and unknown
+  /// protocols are undeliverable here — a ping service is separate policy.
+  @discardableResult
+  public func inputWire(
+    _ packet: [UInt8], interface: UInt32, epoch: UInt64, mtu: Int, at now: UInt64,
+    permit: (TcpSegment) -> Bool, initial: () -> (UInt32, UInt32?), canPromote: () -> Bool,
+    accept: (UInt64) -> Void, datagramPermit: (UInt64, UInt32, [UInt8]) -> Bool,
+    publish: (NetEgress) -> Bool
+  ) -> WireInput {
+    guard packet.count >= 20 else { return .malformed }
+    let v4 = packet[0] == 0x45
+    guard v4 || packet[0] >> 4 == 6 else { return .malformed }
+    let ipHeader = v4 ? 20 : 40
+    let proto = v4 ? packet[9] : packet[6]
+    switch proto {
+    case 6:
+      guard let segment = tcpSegment(packet) else { return .malformed }
+      if input(segment, at: now, admit: permit) { return .connection }
+      guard
+        let path = TcpPath(
+          local: segment.destination, remote: segment.source,
+          localPort: segment.destinationPort, remotePort: segment.sourcePort, mtu: mtu)
+      else { return .undeliverable }
+      let listening = inputListening(
+        segment, path: path, interface: UInt64(interface), epoch: epoch, at: now,
+        permit: permit, initial: initial, canPromote: canPromote, accept: accept,
+        publish: publish)
+      return listening ? .listener : .undeliverable
+    case 17:
+      return .datagram(inputDatagram(packet, interface: interface, epoch: epoch, at: now, permit: datagramPermit))
+    case 1, 58:
+      guard packet.count > ipHeader else { return .malformed }
+      let v6 = proto == 58
+      var source: [UInt8] = [], destination: [UInt8] = []
+      if v6 {
+        guard packet.count >= 40 else { return .malformed }
+        source = Array(packet[8..<24])
+        destination = Array(packet[24..<40])
+      }
+      guard
+        let (error, _) = icmpError(
+          Array(packet[ipHeader...]), v6: v6, v6Source: source, v6Destination: destination)
+      else { return .malformed }
+      return .icmpError(inputIcmpError(error, at: now))
+    default:
+      return .undeliverable
+    }
+  }
+
 }

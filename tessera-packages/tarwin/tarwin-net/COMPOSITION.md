@@ -68,10 +68,10 @@ departure-time enforcement. Design:
 
 Single serialized network task per interface generation (matches the
 mechanism layer's caller-serializes convention). Input path: RX ring →
-checksum/protocol demux → reassembly (`IpReassembler`) → ICMP (`Icmp`) /
-TCP (`TcpConnection.input`) / UDP (`UdpInput`) / ICMPv6-ND (`Neighbors`) —
-with ICMP errors demuxed to endpoints by embedded tuple (mechanism landed,
-wiring new) and PMTUD feeding `path.mss` downward.
+checksum/protocol demux → reassembly (`IpReassembler`) → the landed
+`NetPump.inputWire` chain: TCP connections first, listeners on tuple miss,
+UDP mailboxes, ICMP errors by embedded tuple feeding PMTUD downward.
+ICMPv6-ND (`Neighbors`) sits beside this chain as before.
 
 ## 5. Implementation order
 
