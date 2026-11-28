@@ -1,8 +1,8 @@
 /// Multipath TCP v1 (RFC 8684) wire mechanics: the MP_CAPABLE handshake
 /// option, key/token/IDSN derivation and the DSS data-sequence mapping.
 /// The hash primitive is caller-injected — the kernel crypto engine owns
-/// SHA-256; these types own only the wire-exact mathematics. MP_JOIN,
-/// ADD_ADDR and the coupled congestion control are not yet implemented.
+/// SHA-256; these types own only the wire-exact mathematics. ADD_ADDR and
+/// the coupled congestion control are not yet implemented.
 
 /// SHA-256 derivations per RFC 8684 §3.1: the key hashes in network byte
 /// order, the token is the most significant 32 bits, the IDSN the least
@@ -244,5 +244,118 @@ public struct DssOption: Equatable {
     return DssOption(
       dataAck: ack, dataSequence: dsn, subflowSequence: ssn, dataLevelLength: length,
       checksum: sum, dataFin: flags & DssOption.flagDataFin != 0)
+  }
+}
+
+// MARK: - MP_JOIN (RFC 8684 §3.2)
+
+/// HMAC-SHA256 over concatenated keying material per RFC 8684 §3.2: the
+/// sender's HMAC key is its own key followed by the peer's, the message
+/// its own nonce followed by the peer's — so one function serves both
+/// hosts, each passing its own material first. Returns the full 32-octet
+/// HMAC; the wire truncates to the leftmost 64 bits on the SYN/ACK and
+/// 160 bits on the ACK. Keys and nonces serialize big-endian.
+public func mpJoinHmac(
+  ownKey: UInt64, peerKey: UInt64, ownNonce: UInt32, peerNonce: UInt32,
+  sha256: ([UInt8]) -> [UInt8]
+) -> [UInt8] {
+  func be64(_ v: UInt64) -> [UInt8] {
+    stride(from: 56, through: 0, by: -8).map { UInt8(truncatingIfNeeded: v >> $0) }
+  }
+  func be32(_ v: UInt32) -> [UInt8] {
+    stride(from: 24, through: 0, by: -8).map { UInt8(truncatingIfNeeded: v >> $0) }
+  }
+  // RFC 2104: keys shorter than the 64-octet block zero-pad; these keys
+  // are 16 octets, so no key hashing branch is reachable, but the padding
+  // is written for what it is.
+  var keyBlock = [UInt8](repeating: 0, count: 64)
+  for (i, b) in (be64(ownKey) + be64(peerKey)).enumerated() { keyBlock[i] = b }
+  let ipad = keyBlock.map { $0 ^ 0x36 }
+  let opad = keyBlock.map { $0 ^ 0x5c }
+  let inner = sha256(ipad + be32(ownNonce) + be32(peerNonce))
+  guard inner.count == 32 else { return [] }
+  return sha256(opad + inner)
+}
+
+public enum MpJoinRole {
+  case syn, synAck, ack
+}
+
+/// The MP_JOIN option (RFC 8684 Figures 5–7). Subtype 1. The SYN carries
+/// the receiver's token and the sender's nonce; the SYN/ACK the
+/// responder's 64-bit truncated HMAC and nonce; the ACK the initiator's
+/// 160-bit truncated HMAC and nothing else — no address ID, no backup
+/// bit, and a fully reserved second octet.
+public struct MpJoin: Equatable {
+  public let backup: Bool
+  public let addressId: UInt8
+  public let receiverToken: UInt32?
+  public let senderNonce: UInt32?
+  public let truncatedHmac: [UInt8]
+
+  public init(
+    backup: Bool, addressId: UInt8, receiverToken: UInt32?, senderNonce: UInt32?,
+    truncatedHmac: [UInt8]
+  ) {
+    self.backup = backup
+    self.addressId = addressId
+    self.receiverToken = receiverToken
+    self.senderNonce = senderNonce
+    self.truncatedHmac = truncatedHmac
+  }
+
+  /// Encode the option body (excluding kind/length). Wire totals with
+  /// kind/length: SYN 12, SYN/ACK 16, ACK 24.
+  public func encode(role: MpJoinRole) -> [UInt8] {
+    func be32(_ v: UInt32) -> [UInt8] {
+      stride(from: 24, through: 0, by: -8).map { UInt8(truncatingIfNeeded: v >> $0) }
+    }
+    switch role {
+    case .syn:
+      var body: [UInt8] = [0x10 | (backup ? 1 : 0), addressId]
+      if let receiverToken { body += be32(receiverToken) }
+      if let senderNonce { body += be32(senderNonce) }
+      return body
+    case .synAck:
+      var body: [UInt8] = [0x10 | (backup ? 1 : 0), addressId]
+      body += truncatedHmac
+      if let senderNonce { body += be32(senderNonce) }
+      return body
+    case .ack:
+      return [0x10, 0] + truncatedHmac
+    }
+  }
+
+  /// Decode one option body. Returns nil on any wire violation: wrong
+  /// length for every role, subtype other than 1, nonzero reserved bits,
+  /// or an HMAC width inconsistent with the role the length implies.
+  /// Lengths are role-discriminating: 10 is always a SYN, 14 a SYN/ACK,
+  /// 22 an ACK.
+  public static func decode(_ body: ArraySlice<UInt8>) -> MpJoin? {
+    let b = Array(body)
+    guard b.count == 10 || b.count == 14 || b.count == 22 else { return nil }
+    guard b[0] & 0xf0 == 0x10 else { return nil }
+    if b.count == 22 {
+      // ACK form: reserved twelve bits must be zero.
+      guard b[0] & 0x0f == 0, b[1] == 0 else { return nil }
+      return MpJoin(
+        backup: false, addressId: 0, receiverToken: nil, senderNonce: nil,
+        truncatedHmac: Array(b[2..<22]))
+    }
+    // SYN and SYN/ACK: three reserved bits above the backup bit.
+    guard b[0] & 0x0e == 0 else { return nil }
+    func be32(_ at: Int) -> UInt32 {
+      var v: UInt32 = 0
+      for i in at..<at + 4 { v = v << 8 | UInt32(b[i]) }
+      return v
+    }
+    if b.count == 10 {
+      return MpJoin(
+        backup: b[0] & 1 != 0, addressId: b[1], receiverToken: be32(2),
+        senderNonce: be32(6), truncatedHmac: [])
+    }
+    return MpJoin(
+      backup: b[0] & 1 != 0, addressId: b[1], receiverToken: nil,
+      senderNonce: be32(10), truncatedHmac: Array(b[2..<10]))
   }
 }
