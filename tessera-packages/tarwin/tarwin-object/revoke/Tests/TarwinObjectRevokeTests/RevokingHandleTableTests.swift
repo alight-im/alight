@@ -1,0 +1,295 @@
+import TarwinObject
+import XCTest
+@testable import TarwinObjectRevoke
+
+private func testObject(
+  _ source: borrowing KoidSource, kind: UInt32 = TarwinKind.port,
+  rights: UInt64 = TarwinRights.defaultCreated
+) -> UnsafeMutablePointer<ObjectHeader> {
+  let pointer = UnsafeMutablePointer<ObjectHeader>.allocate(capacity: 1)
+  pointer.initialize(to: ObjectHeader(source: source, ownerJob: 1, kind: kind, maximumRights: rights)!)
+  return pointer
+}
+
+private func installedName(_ result: HandleMutation) -> UInt64? {
+  if case .installed(let name) = result { return name }
+  return nil
+}
+
+private final class RecordingLifecycle: ObjectRevocationLifecycle {
+  enum Event: Equatable {
+    case retired
+    case closed(process: UInt64, name: UInt64, processExit: Bool)
+    case downgraded(process: UInt64, name: UInt64, rights: UInt64)
+    case transferred(process: UInt64, name: UInt64)
+    case lastHandle(koid: UInt64, kind: UInt32)
+  }
+
+  var events: [Event] = []
+
+  func retireObject(_ header: UnsafePointer<ObjectHeader>) {
+    events.append(.retired)
+  }
+
+  func handleClosed(process: UInt64, name: UInt64, processExit: Bool) {
+    events.append(.closed(process: process, name: name, processExit: processExit))
+  }
+
+  func handleDowngraded(process: UInt64, name: UInt64, revokedRights: UInt64) {
+    events.append(.downgraded(process: process, name: name, rights: revokedRights))
+  }
+
+  func handleTransferred(process: UInt64, name: UInt64) {
+    events.append(.transferred(process: process, name: name))
+  }
+
+  func lastHandleClosed(koid: UInt64, kind: UInt32) {
+    events.append(.lastHandle(koid: koid, kind: kind))
+  }
+}
+
+final class RevokingHandleTableTests: XCTestCase {
+  func testClosePropagatesExactHandleWithdrawalBeforeRetirement() {
+    let storage = UnsafeMutableBufferPointer<HandleCell>.allocate(capacity: 2)
+    var table = RevokingHandleTable(storage: storage, salt: 0x31, process: 77)!
+    let ids = KoidSource()
+    let object = testObject(ids)
+    var lifecycle = RecordingLifecycle()
+    defer {
+      storage.deinitialize()
+      storage.deallocate()
+      object.deinitialize(count: 1)
+      object.deallocate()
+    }
+
+    guard let name = installedName(table.install(object, rights: TarwinRights.read))
+    else { return XCTFail("install") }
+    XCTAssertEqual(object.pointee.release(), .stillLive)
+    let outcome = table.closeDetailed(name, lifecycle: &lifecycle)
+    XCTAssertTrue(outcome.closed)
+    XCTAssertTrue(outcome.lastHandle)
+    XCTAssertEqual(lifecycle.events, [
+      .closed(process: 77, name: name, processExit: false),
+      .retired,
+      .lastHandle(koid: outcome.koid, kind: TarwinKind.port),
+    ])
+  }
+
+  func testDuplicateDoesNotRevokeAndReplacementUsesOnlyTheDowngradeLane() {
+    let storage = UnsafeMutableBufferPointer<HandleCell>.allocate(capacity: 4)
+    var table = RevokingHandleTable(storage: storage, salt: 0x32, process: 78)!
+    let ids = KoidSource()
+    let object = testObject(ids)
+    var lifecycle = RecordingLifecycle()
+    defer {
+      storage.deinitialize()
+      storage.deallocate()
+      object.deinitialize(count: 1)
+      object.deallocate()
+    }
+
+    let full = TarwinRights.duplicate | TarwinRights.read | TarwinRights.write
+    guard let original = installedName(table.install(object, rights: full))
+    else { return XCTFail("install") }
+    XCTAssertEqual(object.pointee.release(), .stillLive)
+    guard installedName(table.duplicate(original, rights: TarwinRights.same)) != nil
+    else { return XCTFail("duplicate") }
+    XCTAssertTrue(lifecycle.events.isEmpty)
+
+    guard let replacement = installedName(table.replace(
+      original, rights: TarwinRights.read, lifecycle: &lifecycle))
+    else { return XCTFail("replace") }
+    XCTAssertNotEqual(original, replacement)
+    XCTAssertEqual(lifecycle.events, [
+      .downgraded(
+        process: 78, name: original,
+        rights: TarwinRights.duplicate | TarwinRights.write),
+    ])
+    if case .invalidHandle = table.reader.pinWithinEpoch(original, kind: 0, need: 0) {
+    } else {
+      XCTFail("replaced name remained live")
+    }
+    if case .found(let pin) = table.reader.pinWithinEpoch(
+      replacement, kind: TarwinKind.port, need: TarwinRights.read)
+    {
+      pin.drop { _ in XCTFail("the table still owns the object") }
+    } else {
+      XCTFail("replacement missing")
+    }
+
+    table.drain(lifecycle: &lifecycle)
+    XCTAssertEqual(table.count, 0)
+    XCTAssertTrue(lifecycle.events.contains(.retired))
+  }
+
+  func testTransferReportsAdmissionWithdrawalWithoutCloseRevocation() {
+    let sourceStorage = UnsafeMutableBufferPointer<HandleCell>.allocate(capacity: 2)
+    let receiverStorage = UnsafeMutableBufferPointer<HandleCell>.allocate(capacity: 2)
+    var source = RevokingHandleTable(storage: sourceStorage, salt: 0x41, process: 81)!
+    var receiver = RevokingHandleTable(storage: receiverStorage, salt: 0x42, process: 82)!
+    let ids = KoidSource()
+    let object = testObject(ids)
+    var lifecycle = RecordingLifecycle()
+    defer {
+      receiver.drain(lifecycle: &lifecycle)
+      source.drain(lifecycle: &lifecycle)
+      sourceStorage.deinitialize()
+      sourceStorage.deallocate()
+      receiverStorage.deinitialize()
+      receiverStorage.deallocate()
+      object.deinitialize(count: 1)
+      object.deallocate()
+    }
+
+    let rights = TarwinRights.transfer | TarwinRights.read
+    guard let name = installedName(source.install(object, rights: rights))
+    else { return XCTFail("install") }
+    XCTAssertEqual(object.pointee.release(), .stillLive)
+
+    var received: UInt64 = 0
+    [name].withUnsafeBufferPointer { names in
+      let result = source.moveForChannel(names, lifecycle: &lifecycle) { grant in
+        switch receiver.installMoved(grant) {
+        case .installed(let installed): received = installed
+        case .limit(let returned):
+          returned.drop { _ in XCTFail("receiver unexpectedly owns the final reference") }
+        }
+      }
+      XCTAssertEqual(result, .allowed)
+    }
+    XCTAssertNotEqual(received, 0)
+    XCTAssertEqual(lifecycle.events, [.transferred(process: 81, name: name)])
+    if case .invalidHandle = source.reader.pinWithinEpoch(name, kind: 0, need: 0) {
+    } else {
+      XCTFail("transferred name remained live in the source")
+    }
+    if case .found(let pin) = receiver.reader.pinWithinEpoch(
+      received, kind: TarwinKind.port, need: TarwinRights.read)
+    {
+      pin.drop { _ in XCTFail("receiver table still owns the object") }
+    } else {
+      XCTFail("receiver missing moved handle")
+    }
+  }
+
+  func testCloseManyContinuesPastInvalidNamesAndRevokesEveryValidOne() {
+    let storage = UnsafeMutableBufferPointer<HandleCell>.allocate(capacity: 3)
+    var table = RevokingHandleTable(storage: storage, salt: 0x61, process: 97)!
+    let ids = KoidSource()
+    let object = testObject(ids)
+    var lifecycle = RecordingLifecycle()
+    defer {
+      storage.deinitialize()
+      storage.deallocate()
+      object.deinitialize(count: 1)
+      object.deallocate()
+    }
+
+    let rights = TarwinRights.duplicate | TarwinRights.read
+    guard let first = installedName(table.install(object, rights: rights)),
+      let second = installedName(table.duplicate(first, rights: TarwinRights.same))
+    else { return XCTFail("install") }
+    XCTAssertEqual(object.pointee.release(), .stillLive)
+
+    let allClosed = [first, 0, second].withUnsafeBufferPointer { names in
+      table.closeMany(names, lifecycle: &lifecycle)
+    }
+    XCTAssertFalse(allClosed)
+    XCTAssertEqual(table.count, 0)
+    XCTAssertTrue(lifecycle.events.contains(.closed(process: 97, name: first, processExit: false)))
+    XCTAssertTrue(lifecycle.events.contains(.closed(process: 97, name: second, processExit: false)))
+    XCTAssertEqual(
+      lifecycle.events.filter { if case .retired = $0 { return true }; return false }.count, 1)
+  }
+
+  func testLaunchMoveIsAtomicBehindAdmissionAndUsesTransferWithdrawal() {
+    let sourceStorage = UnsafeMutableBufferPointer<HandleCell>.allocate(capacity: 2)
+    let receiverStorage = UnsafeMutableBufferPointer<HandleCell>.allocate(capacity: 2)
+    var source = RevokingHandleTable(storage: sourceStorage, salt: 0x62, process: 98)!
+    var receiver = RevokingHandleTable(storage: receiverStorage, salt: 0x63, process: 99)!
+    let ids = KoidSource()
+    let object = testObject(ids)
+    var lifecycle = RecordingLifecycle()
+    defer {
+      receiver.drain(lifecycle: &lifecycle)
+      source.drain(lifecycle: &lifecycle)
+      sourceStorage.deinitialize()
+      sourceStorage.deallocate()
+      receiverStorage.deinitialize()
+      receiverStorage.deallocate()
+      object.deinitialize(count: 1)
+      object.deallocate()
+    }
+
+    let rights = TarwinRights.transfer | TarwinRights.read
+    guard let name = installedName(source.install(object, rights: rights))
+    else { return XCTFail("install") }
+    XCTAssertEqual(object.pointee.release(), .stillLive)
+
+    var moved = false
+    [name].withUnsafeBufferPointer { names in
+      XCTAssertEqual(
+        source.moveForLaunch(names, lifecycle: &lifecycle, admit: { false }) { _, grant in
+          moved = true
+          grant.drop { _ in }
+        },
+        .accessDenied)
+    }
+    XCTAssertFalse(moved)
+    XCTAssertTrue(lifecycle.events.isEmpty)
+    if case .found(let pin) = source.reader.pinWithinEpoch(name, kind: 0, need: 0) {
+      pin.drop { _ in XCTFail("source table still owns the object") }
+    } else {
+      XCTFail("refused launch move consumed the handle")
+    }
+
+    var received: UInt64 = 0
+    [name].withUnsafeBufferPointer { names in
+      XCTAssertEqual(
+        source.moveForLaunch(names, lifecycle: &lifecycle) { index, grant in
+          XCTAssertEqual(index, 0)
+          switch receiver.installMoved(grant) {
+          case .installed(let installed): received = installed
+          case .limit(let returned): returned.drop { _ in }
+          }
+        },
+        .allowed)
+    }
+    XCTAssertNotEqual(received, 0)
+    XCTAssertEqual(lifecycle.events, [.transferred(process: 98, name: name)])
+  }
+
+  func testProcessDrainUsesCloseRevocationForEveryLiveNameAndReportsLastHandleOnce() {
+    let storage = UnsafeMutableBufferPointer<HandleCell>.allocate(capacity: 3)
+    var table = RevokingHandleTable(storage: storage, salt: 0x51, process: 91)!
+    let ids = KoidSource()
+    let object = testObject(ids)
+    var lifecycle = RecordingLifecycle()
+    defer {
+      storage.deinitialize()
+      storage.deallocate()
+      object.deinitialize(count: 1)
+      object.deallocate()
+    }
+
+    let rights = TarwinRights.duplicate | TarwinRights.read
+    guard let first = installedName(table.install(object, rights: rights))
+    else { return XCTFail("install") }
+    XCTAssertEqual(object.pointee.release(), .stillLive)
+    guard let second = installedName(table.duplicate(first, rights: TarwinRights.same))
+    else { return XCTFail("duplicate") }
+
+    table.drain(lifecycle: &lifecycle)
+    let closes = lifecycle.events.compactMap { event -> RecordingLifecycle.Event? in
+      if case .closed = event { return event }
+      return nil
+    }
+    XCTAssertEqual(closes.count, 2)
+    XCTAssertTrue(lifecycle.events.contains(.closed(process: 91, name: first, processExit: true)))
+    XCTAssertTrue(lifecycle.events.contains(.closed(process: 91, name: second, processExit: true)))
+    XCTAssertEqual(
+      lifecycle.events.filter { if case .retired = $0 { return true }; return false }.count, 1)
+    XCTAssertEqual(
+      lifecycle.events.filter { if case .lastHandle = $0 { return true }; return false }.count, 1)
+  }
+}
