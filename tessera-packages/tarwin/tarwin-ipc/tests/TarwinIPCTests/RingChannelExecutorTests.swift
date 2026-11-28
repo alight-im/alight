@@ -398,7 +398,7 @@ final class RingChannelExecutorTests: XCTestCase {
       bytesAddress: fixture.userBase + 128, byteCount: 8,
       handlesAddress: fixture.userBase + 192, handleCount: 0)
     let iterations = 2000
-    let batch = 250
+    let batch = 100
     var batchTimes: [UInt64] = []
     var failures = 0
     var start = nanoseconds()

@@ -71,7 +71,7 @@ final class OperationScaleBenchmarkTests: XCTestCase {
     defer { queue.closeReceiver { _ in XCTFail() } }
 
     let iterations = 4000
-    let batch = 500
+    let batch = 200
     var batchTimes: [UInt64] = []
     var failures = 0
     let message = [UInt8](repeating: 0x33, count: 64)
@@ -109,7 +109,7 @@ final class OperationScaleBenchmarkTests: XCTestCase {
   func testPortCompletionCostDoesNotGrowAtScale() {
     var slab = [PortSlot](repeating: PortSlot(), count: 64)
     let iterations = 4000
-    let batch = 500
+    let batch = 200
     var batchTimes: [UInt64] = []
     var failures = 0
     slab.withUnsafeMutableBufferPointer { storage in
@@ -224,7 +224,7 @@ final class OperationScaleBenchmarkTests: XCTestCase {
     var producer = RingEndpoint(fresh: memory.view, completion: true, producer: true)!
     var consumer = RingEndpoint(fresh: memory.view, completion: true, producer: false)!
     let iterations = 4000
-    let batch = 500
+    let batch = 200
     var batchTimes: [UInt64] = []
     var failures = 0
     var outgoing = RingRecord()
@@ -260,7 +260,7 @@ final class OperationScaleBenchmarkTests: XCTestCase {
       argument0: 100, argument1: 7, argument2: 50, argument3: 1
     ).record()
     let iterations = 4000
-    let batch = 500
+    let batch = 200
     var batchTimes: [UInt64] = []
     var failures = 0
     var checksum: UInt64 = 0
