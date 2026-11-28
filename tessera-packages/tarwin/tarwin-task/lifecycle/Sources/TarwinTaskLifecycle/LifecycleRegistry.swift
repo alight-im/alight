@@ -343,19 +343,28 @@ public struct TaskLifecycleRegistry<Lock: KernelSleepLockBackend>: ~Copyable, @u
     gate.lock()
     unsafe records[slot].pressure = pressureToken
     unsafe records[slot].state = LifecycleProcessRecord.live
+    // Creation is itself a standing edge: scheduler and I/O consumers must
+    // receive the admitted process's initial projection even if its job
+    // never changes again. Reuse the collapsed kick chain rather than a
+    // separate creation event; draining it rereads the current standing,
+    // so a freeze or policy change that races admission is the state that
+    // is published.
+    if !(unsafe records[slot].standingQueued) {
+      unsafe records[slot].standingQueued = true
+      unsafe records[slot].nextStanding = standingHead
+      standingHead = slot
+    }
     gate.unlock()
     liveCount.wrappingAdd(1, ordering: .releasing)
     return .success(LifecycleProcessToken(slot: slot, generation: generation))
   }
 
-  /// Serialize freeze/thaw publication. The newest desired state is reread
-  /// after the sleeping mutex is acquired, so two racing applications cannot
-  /// finish in the wrong order; a later one may redundantly apply the same
-  /// state, but may not leave the older one behind.
+  /// Publish the frozen-memory half while `memoryTurn` is already held.
+  /// The newest desired state is reread here, never the value the caller
+  /// happened to snapshot before another standing application ran.
+  // Invariant: `memoryTurn` is held by the caller.
   @_semantics("tarwin.context.sleepable")
-  private mutating func applyFrozenMark(slot: Int, generation: UInt32, map: UInt64) -> Bool {
-    guard memoryTurn.lock() else { return false }
-    defer { memoryTurn.unlock() }
+  private mutating func applyFrozenMarkUnderTurn(slot: Int, generation: UInt32, map: UInt64) -> Bool {
     gate.lock()
     let wanted = unsafe records[slot].standing?.gate == .frozen
     let sameGeneration = unsafe records[slot].generation == generation
@@ -365,11 +374,22 @@ public struct TaskLifecycleRegistry<Lock: KernelSleepLockBackend>: ~Copyable, @u
     return unsafe memory.pointee.setFrozen(wanted, ofAddressSpace: map) != nil
   }
 
-  /// Apply a standing read after a task-space kick. Memory and pressure are
-  /// updated here; the returned value is the exact projection scheduler and
-  /// I/O queues consume.
+  /// Serialize freeze/thaw publication for admission, when no standing
+  /// application is already holding the publication turn.
   @_semantics("tarwin.context.sleepable")
-  public mutating func applyStanding(
+  private mutating func applyFrozenMark(slot: Int, generation: UInt32, map: UInt64) -> Bool {
+    guard memoryTurn.lock() else { return false }
+    defer { memoryTurn.unlock() }
+    return applyFrozenMarkUnderTurn(slot: slot, generation: generation, map: map)
+  }
+
+  /// Apply a standing while the publication turn is held. Memory pressure
+  /// and frozen-memory state are downstream of the same level-state edge;
+  /// serializing both together prevents two processors from publishing the
+  /// band and the reclamation mark in opposite orders.
+  // Invariant: `memoryTurn` is held by the caller.
+  @_semantics("tarwin.context.sleepable")
+  private mutating func applyStandingUnderTurn(
     _ standing: ProcessStanding, of token: LifecycleProcessToken
   ) -> LifecycleStandingApplication? {
     gate.lock()
@@ -389,11 +409,41 @@ public struct TaskLifecycleRegistry<Lock: KernelSleepLockBackend>: ~Copyable, @u
     }
     var memoryApplied = true
     if hasMap, previous?.gate != standing.gate, previous?.gate == .frozen || standing.gate == .frozen {
-      memoryApplied = applyFrozenMark(slot: slot, generation: token.generation, map: map)
+      memoryApplied = applyFrozenMarkUnderTurn(slot: slot, generation: token.generation, map: map)
     }
     return LifecycleStandingApplication(
       process: koid, previous: previous, current: standing,
       memoryMarkApplied: memoryApplied, pressureBandApplied: bandApplied)
+  }
+
+  /// Apply a standing supplied by a caller that has already read it. New
+  /// composition code uses `applyCurrentStanding`, which rereads the level
+  /// state inside the publication turn; this entry point remains for hosts
+  /// whose task-space edge deliberately hands a standing through.
+  @_semantics("tarwin.context.sleepable")
+  public mutating func applyStanding(
+    _ standing: ProcessStanding, of token: LifecycleProcessToken
+  ) -> LifecycleStandingApplication? {
+    guard memoryTurn.lock() else { return nil }
+    defer { memoryTurn.unlock() }
+    return applyStandingUnderTurn(standing, of: token)
+  }
+
+  /// Reread the current standing inside the publication turn and apply that
+  /// state. This is the exact level-state edge: a worker whose kick was
+  /// ordered before a job mutation either publishes first, or rereads the
+  /// mutated standing after it; it can never publish its older snapshot
+  /// behind the newer one.
+  // Invariant: `process` and `tasks` are the pinned objects of the task space.
+  @_semantics("tarwin.context.sleepable")
+  mutating func applyCurrentStanding(
+    of token: LifecycleProcessToken, process: UnsafeMutablePointer<ProcessCallState>,
+    tasks: UnsafeMutablePointer<KernelTaskSpace>
+  ) -> LifecycleStandingApplication? {
+    guard memoryTurn.lock() else { return nil }
+    defer { memoryTurn.unlock() }
+    guard let standing = unsafe tasks.pointee.standing(of: process) else { return nil }
+    return applyStandingUnderTurn(standing, of: token)
   }
 
   /// The total footprint cannot wrap: a process at the representable ceiling
@@ -460,19 +510,18 @@ public struct TaskLifecycleRegistry<Lock: KernelSleepLockBackend>: ~Copyable, @u
     unsafe token(forKoid: process.pointee.koid)
   }
 
-  /// Read the current standing after a task-space kick and apply it to this
-  /// generation. The kick itself may collapse or arrive late: the standing is
-  /// level state, so rereading it is exact.
+  /// Apply the current standing after a task-space kick to this generation.
+  /// The kick itself may collapse or arrive late: the standing is level
+  /// state, so it is reread inside the publication turn rather than copied
+  /// through the caller's possibly older snapshot.
   // Invariant: `process` and `tasks` are the pinned objects of the task space.
   @_semantics("tarwin.context.sleepable")
   public mutating func synchronizeStanding(
     of process: UnsafeMutablePointer<ProcessCallState>,
     tasks: UnsafeMutablePointer<KernelTaskSpace>
   ) -> LifecycleStandingApplication? {
-    guard let token = unsafe token(ofProcess: process),
-      let standing = unsafe tasks.pointee.standing(of: process)
-    else { return nil }
-    return applyStanding(standing, of: token)
+    guard let token = unsafe token(ofProcess: process) else { return nil }
+    return unsafe applyCurrentStanding(of: token, process: process, tasks: tasks)
   }
 
   /// Queue one standing synchronization for `process`. Callable from the
@@ -991,11 +1040,7 @@ public struct TaskLifecycleRegistry<Lock: KernelSleepLockBackend>: ~Copyable, @u
     while result.popped < maximum {
       guard let kick = unsafe takeStandingKick() else { break }
       result.popped += 1
-      guard let standing = unsafe tasks.pointee.standing(of: kick.process) else {
-        result.missing += 1
-        continue
-      }
-      if unsafe applyStanding(standing, of: kick.token) != nil {
+      if unsafe applyCurrentStanding(of: kick.token, process: kick.process, tasks: tasks) != nil {
         result.applied += 1
       } else {
         result.missing += 1
