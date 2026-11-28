@@ -789,14 +789,38 @@ public struct EndpointSyncCalls<C: EndpointCallContext>: CallProvider {
   }
 
   /// Endpoint.getOption — result value0 is the byte count written.
+  /// u32-shaped options encode little-endian; the composed set covers
+  /// everything setOption accepts — a settable-but-ungettable option is a
+  /// spec inconsistency.
   private mutating func getOption(_ words: UnsafeBufferPointer<UInt64>) -> CallResult {
     let ctx = context
     let worker = ctx.worker
+    func u32le(_ value: UInt32) -> [UInt8] {
+      [
+        UInt8(value & 0xff), UInt8((value >> 8) & 0xff), UInt8((value >> 16) & 0xff),
+        UInt8((value >> 24) & 0xff),
+      ]
+    }
     return withEndpoint(words[0], need: 4) { koid in
-      guard let key = optionKey(UInt32(words[1])),
-        let current = worker.endpointOption(koid, matching: key),
-        let encoded = encodeOptionValue(current)
-      else { return endpointCallError(10) }
+      let encoded: [UInt8]?
+      switch words[1] {
+      case 7, 8:
+        encoded = u32le(UInt32(worker.hopLimit(koid)))
+      case 12:
+        guard let mailbox = worker.pumpMailbox(koid) else { return endpointCallError(23) }
+        encoded = u32le(UInt32(mailbox.binding.multicastTtl))
+      case 13:
+        guard let mailbox = worker.pumpMailbox(koid) else { return endpointCallError(23) }
+        encoded = u32le(mailbox.binding.multicastLoop ? 1 : 0)
+      case 15:
+        encoded = u32le(worker.receiveTimestamps(koid) ? 1 : 0)
+      default:
+        guard let key = optionKey(UInt32(words[1])),
+          let current = worker.endpointOption(koid, matching: key)
+        else { return endpointCallError(10) }
+        encoded = encodeOptionValue(current)
+      }
+      guard let encoded else { return endpointCallError(10) }
       guard words[3] >= UInt64(encoded.count),
         ctx.copyOut(address: words[2], bytes: encoded)
       else { return endpointCallError(1) }
