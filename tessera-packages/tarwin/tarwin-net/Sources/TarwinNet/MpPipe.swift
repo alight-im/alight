@@ -144,6 +144,14 @@ public struct MpPipe {
       chunk.installed = true
       pending[id] = chunk
     }
+    // Standalone fin: no payload rides, so the DATA_FIN travels on the
+    // subflow's TCP FIN instead — the mapping table entry the assignment
+    // installed is exactly what the FIN segment's DSS emission looks up.
+    if chunk.payload.isEmpty, chunk.mapping.dataFin {
+      guard connection.finish(at: now, emit: emit) else { return 0 }
+      pending.removeValue(forKey: id)
+      return 0
+    }
     let written = connection.write(chunk.payload[...], at: now, emit: emit)
     if written == chunk.payload.count {
       pending.removeValue(forKey: id)

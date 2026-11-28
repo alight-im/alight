@@ -503,3 +503,88 @@ final class NetPumpAutoServiceTests: XCTestCase {
     })
   }
 }
+
+// MARK: - fin lifecycle
+
+final class NetPumpSessionFinTests: XCTestCase {
+  private let clientKey: UInt64 = 0x1111_2222_3333_4444
+  private let serverKey: UInt64 = 0xaaaa_bbbb_cccc_dddd
+  private var serverIdsn: UInt64 { mptcpIdsn(serverKey, sha256: TarwinNet.sha256) }
+
+  private func boundSession(_ pump: NetPump) -> (id: UInt64, session: UInt64)? {
+    let path = TcpPath(
+      local: [192, 0, 2, 2], remote: [192, 0, 2, 1], localPort: 0x8144, remotePort: 80,
+      mtu: 1500)!
+    guard let conn = TcpConnection(
+      path: path, initialSequence: 1000, receiveBytes: 65536, retries: 3,
+      multipathKey: clientKey)
+    else { return nil }
+    guard let id = pump.add(conn) else { return nil }
+    let sink = Sink()
+    pump.connect(id, at: 0) { e in sink.publish(e) }
+    let body = MpCapable(
+      version: 1, flags: MpCapable.flagHmacSha256, senderKey: serverKey, receiverKey: nil,
+      dataLevelLength: nil
+    ).encode(role: .synAck, checksum: false)
+    var options: [UInt8] = [2, 4, 5, 0xb4, 30, UInt8(2 + body.count)] + body
+    while options.count % 4 != 0 { options.append(1) }
+    let synAck = tcpSegment(wire(70, [], flags: 18, options: options, ack: 1001, window: 60000))!
+    XCTAssertTrue(pump.input(synAck, at: 1))
+    guard let session = pump.sessionFor(connection: id) else { return nil }
+    return (id, session)
+  }
+
+  func testFinishSessionEmitsDataFinMappingOnWire() {
+    let pump = NetPump(capacity: 4)
+    pump.automaticSessions = true
+    guard let (id, session) = boundSession(pump) else { return XCTFail("no session") }
+    XCTAssertTrue(pump.writeSession(session, [UInt8](repeating: 5, count: 40)[...]))
+    XCTAssertTrue(pump.finishSession(session))
+    let sink = Sink()
+    _ = pump.pump(id, at: 5) { e in sink.publish(e) }
+    // some frame carries a DSS mapping whose data-level length exceeds
+    // its payload by exactly one — the fin position
+    var finSeen = false
+    for packet in sink.packets {
+      guard let segment = tcpSegment(packet.bytes) else { continue }
+      for opt in segment.options.multipath where opt.subtype == 2 {
+        if let dss = DssOption.decode(opt.body[...], checksumNegotiated: false),
+          let length = dss.dataLevelLength
+        {
+          if Int(length) == segment.payload.count + 1 { finSeen = true }
+        }
+      }
+    }
+    XCTAssertTrue(finSeen)
+  }
+
+  func testInboundDataFinCompletesSession() {
+    let pump = NetPump(capacity: 4)
+    pump.automaticSessions = true
+    guard let (_, session) = boundSession(pump) else { return XCTFail("no session") }
+    XCTAssertFalse(pump.sessionFinished(session))
+    // data then fin: positions 0..10 data, position 10 the fin
+    let dssData = DssOption(
+      dataAck: nil, dataSequence: serverIdsn, subflowSequence: 71,
+      dataLevelLength: 10, checksum: nil, dataFin: false)
+    var body = dssData.encode(ack64: false, dsn64: true)
+    var options: [UInt8] = [30, UInt8(2 + body.count)] + body
+    while options.count % 4 != 0 { options.append(1) }
+    let dataSeg = tcpSegment(
+      wire(71, [UInt8](repeating: 1, count: 10), flags: 16, options: options, ack: 1001, window: 60000))!
+    XCTAssertTrue(pump.input(dataSeg, at: 5))
+    XCTAssertFalse(pump.sessionFinished(session))
+    let dssFin = DssOption(
+      dataAck: nil, dataSequence: serverIdsn &+ 10, subflowSequence: 81,
+      dataLevelLength: 1, checksum: nil, dataFin: true)
+    body = dssFin.encode(ack64: false, dsn64: true)
+    options = [30, UInt8(2 + body.count)] + body
+    while options.count % 4 != 0 { options.append(1) }
+    // the TCP-level FIN consumes one subflow sequence position
+    let finSeg = tcpSegment(
+      wire(81, [], flags: 17, options: options, ack: 1001, window: 60000))!
+    XCTAssertTrue(pump.input(finSeg, at: 6))
+    XCTAssertEqual(pump.sessionReadable(session), 10)
+    XCTAssertTrue(pump.sessionFinished(session))
+  }
+}
