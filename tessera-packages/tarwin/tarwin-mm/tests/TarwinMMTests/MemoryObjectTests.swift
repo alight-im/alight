@@ -1277,6 +1277,8 @@ private func withMemorySpace(
           // Uniform-byte pages keep verification exact: expected[p] is the
           // byte every sample of page p must hold, zero for a hole.
           var expected: [UInt8] = [0, 0, 0, 0]
+          var volatileOn = false
+          var purgeLost = false
           var rngState: UInt64 = 0x853c49e6748fea9b
           func nextRandom() -> UInt64 {
             rngState = rngState &* 6364136223846793005 &+ 1442695040888963407
@@ -1285,7 +1287,7 @@ private func withMemorySpace(
 
           var stepsRun = 0
           for step in 0..<400 {
-            let choice = nextRandom() % 9
+            let choice = nextRandom() % 10
             let page = Int(nextRandom() % 4)
             switch choice {
             case 0:
@@ -1329,11 +1331,17 @@ private func withMemorySpace(
                 #expect(destroyedClone)
               }
             case 5:
-              _ = space.reclaimStep(
+              let mechanism = space.reclaimStep(
                 compressedPool: &pool, ledger: &ledger, key: swapKey,
                 device: .laptop, coldThreshold: 200,
                 frameScratch: frameScratch, compressedScratch: compressedScratch,
                 swapOutput: sink, nonceScratch: nonceScratch, table: &table)
+              // A purge reverts every volatile page to a demand-zero hole in
+              // every backing state; the survival cross-check observes it.
+              if mechanism == .purgeVolatile && volatileOn {
+                for i in 0..<4 { expected[i] = 0 }
+                purgeLost = true
+              }
             case 6:
               // Backing-transparent pin cycle: restoration, pin and unpin
               // must leave the content model untouched.
@@ -1351,6 +1359,19 @@ private func withMemorySpace(
               // lz4: ownership converts in place, content is invariant.
               _ = space.recompressCompressedPage(
                 object, page: page, pool: &pool, scratch: untaggedScratch)
+            case 8:
+              if volatileOn {
+                // Survival must exactly match whether a purge was observed
+                // since the object was marked volatile.
+                let survived = space.markPurgeable(object, volatile: false)
+                #expect(survived == !purgeLost)
+                volatileOn = false
+                purgeLost = false
+              } else {
+                let marked = space.markPurgeable(object, volatile: true)
+                #expect(marked == true)
+                volatileOn = true
+              }
             default:
               space.ageResidentPages()
               pool.ageCompressedBlocks()
@@ -1546,6 +1567,218 @@ private func withMemorySpace(
           let destroyed = space.destroy(object, compressedPool: &pool, swapLedger: &ledger)
           #expect(destroyed)
         }
+      }
+    }
+  }
+}
+
+@Test func sixteenKiBPageObjectsCompressSwapAndCloneEndToEnd() {
+  var objectSlots = [MemoryObjectRecord](repeating: MemoryObjectRecord(), count: 3)
+  var entrySlots = [MemoryObjectPage](repeating: MemoryObjectPage(), count: 6)
+  var pageSlots = [MemoryPageSlot](repeating: MemoryPageSlot(), count: 4)
+  let backing = UnsafeMutableRawPointer.allocate(byteCount: 4 * 16384, alignment: 16384)
+  defer { backing.deallocate() }
+  objectSlots.withUnsafeMutableBufferPointer { objects in
+    entrySlots.withUnsafeMutableBufferPointer { entries in
+      pageSlots.withUnsafeMutableBufferPointer { pageBuffer in
+        let bytes = UnsafeMutableRawBufferPointer(start: backing, count: 4 * 16384)
+        guard let space = MemoryObjectSpace(
+          objects: objects, entries: entries, pages: pageBuffer, bytes: bytes,
+          pageCapacity: 2, pageSize: 16384)
+        else {
+          Issue.record("16 KiB space")
+          return
+        }
+        guard let object = space.create(kind: .anonymous, pages: 1) else {
+          Issue.record("create")
+          return
+        }
+        let inputMemory = UnsafeMutablePointer<UInt8>.allocate(capacity: 16384)
+        defer { inputMemory.deallocate() }
+        for i in 0..<16384 { inputMemory[i] = 0x2e }
+        let written = space.write(
+          object, offset: 0, from: UnsafeRawBufferPointer(start: inputMemory, count: 16384))
+        var tagsOk = written
+        for granule in [0, 511, 1023] {
+          tagsOk = space.setMemoryTag(object, page: 0, granule: granule, tag: 11) && tagsOk
+        }
+        #expect(tagsOk)
+
+        var compressedBytes = [UInt8](repeating: 0, count: 16384)
+        var compressedSlots = [CompressedSlot](repeating: .init(), count: 3)
+        var swapSlots = [SwapSlot](repeating: SwapSlot(), count: 3)
+        let keyMemory = UnsafeMutablePointer<UInt8>.allocate(capacity: 32)
+        let nonceMemory = UnsafeMutablePointer<UInt8>.allocate(capacity: 24)
+        let scratchMemory = UnsafeMutablePointer<UInt8>.allocate(capacity: 16896)
+        let secondScratchMemory = UnsafeMutablePointer<UInt8>.allocate(capacity: 16896)
+        let storeMemory = UnsafeMutablePointer<UInt8>.allocate(capacity: 3 * 16896)
+        defer {
+          keyMemory.deallocate()
+          nonceMemory.deallocate()
+          scratchMemory.deallocate()
+          secondScratchMemory.deallocate()
+          storeMemory.deallocate()
+        }
+        for i in 0..<32 { keyMemory[i] = UInt8(truncatingIfNeeded: i &* 3 &+ 5) }
+        for i in 0..<(3 * 16896) { storeMemory[i] = 0 }
+        let keyBuffer = UnsafeMutableBufferPointer(start: keyMemory, count: 32)
+        guard let swapKey = BootSwapKey(key: keyBuffer) else {
+          Issue.record("key")
+          return
+        }
+        compressedBytes.withUnsafeMutableBufferPointer { poolStorage in
+          compressedSlots.withUnsafeMutableBufferPointer { slotBuffer in
+            swapSlots.withUnsafeMutableBufferPointer { swapSlotBuffer in
+              guard var pool = CompressedSegment(
+                identity: 131, storage: poolStorage, slots: slotBuffer)
+              else {
+                Issue.record("16 KiB pool")
+                return
+              }
+              var ledger = SwapLedger(slots: swapSlotBuffer)
+              let frameScratch = UnsafeMutableBufferPointer(start: scratchMemory, count: 16896)
+              let compressedScratch = UnsafeMutableBufferPointer(
+                start: secondScratchMemory, count: 16896)
+              let nonceScratch = UnsafeMutableBufferPointer(start: nonceMemory, count: 24)
+              let sink: SwapFrameSink = { slot in
+                slot >= 0 && slot < 3
+                  ? UnsafeMutableBufferPointer(start: storeMemory + slot * 16896, count: 16896)
+                  : nil
+              }
+              let source: SwapFrameSource = { slot in
+                slot >= 0 && slot < 3
+                  ? UnsafeRawBufferPointer(start: storeMemory + slot * 16896, count: 16896) : nil
+              }
+
+              var table = TestTable()
+              let compressed = space.compressPage(
+                object, page: 0, tagged: true, scratch: frameScratch, pool: &pool, table: &table)
+              #expect(compressed)
+
+              // Clone survival after owner destruction, then swap the clone
+              // page out and restore it through the transparent read.
+              guard let clone = space.clone(object, compressedPool: &pool) else {
+                Issue.record("clone")
+                return
+              }
+              let originalDestroyed = space.destroy(object, compressedPool: &pool)
+              #expect(originalDestroyed)
+              let swappedOut = space.swapOutCompressedPage(
+                clone, page: 0, ledger: &ledger, key: swapKey, pool: &pool,
+                compressedScratch: compressedScratch, swapOutput: sink,
+                nonceScratch: nonceScratch)
+              #expect(swappedOut)
+
+              let outputMemory = UnsafeMutablePointer<UInt8>.allocate(capacity: 16384)
+              defer { outputMemory.deallocate() }
+              for i in 0..<16384 { outputMemory[i] = 0 }
+              let output = UnsafeMutableRawBufferPointer(start: outputMemory, count: 16384)
+              let fullRead = space.read(
+                clone, offset: 0, into: output,
+                frameScratch: frameScratch, compressedPool: &pool,
+                ledger: &ledger, key: swapKey, swapInput: source,
+                compressedScratch: compressedScratch, nonceScratch: nonceScratch)
+              #expect(fullRead)
+              #expect(outputMemory[0] == 0x2e && outputMemory[16383] == 0x2e)
+              for granule in [0, 511, 1023] {
+                let tag = space.memoryTag(clone, page: 0, granule: granule)
+                #expect(tag == 11)
+              }
+              let destroyedClone = space.destroy(clone, compressedPool: &pool, swapLedger: &ledger)
+              #expect(destroyedClone)
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+@Test func cloneChainsPreserveBackingAcrossGenerations() {
+  withMemorySpace { space in
+    var compressedBytes = [UInt8](repeating: 0, count: 4096)
+    var compressedSlots = [CompressedSlot](repeating: .init(), count: 4)
+    compressedBytes.withUnsafeMutableBufferPointer { poolStorage in
+      compressedSlots.withUnsafeMutableBufferPointer { slotBuffer in
+        guard var pool = CompressedSegment(identity: 139, storage: poolStorage, slots: slotBuffer)
+        else {
+          Issue.record("pool")
+          return
+        }
+        guard let original = space.create(kind: .anonymous, pages: 2) else {
+          Issue.record("create")
+          return
+        }
+        let inputMemory = UnsafeMutablePointer<UInt8>.allocate(capacity: 8192)
+        defer { inputMemory.deallocate() }
+        for i in 0..<4096 { inputMemory[i] = 0x5a }
+        for i in 4096..<8192 { inputMemory[i] = 0x6b }
+        let written = space.write(
+          original, offset: 0, from: UnsafeRawBufferPointer(start: inputMemory, count: 8192))
+        #expect(written)
+
+        // Page 0 compressed before cloning; page 1 stays a shared resident
+        // frame. Both backing states cross two clone generations.
+        let scratchMemory = UnsafeMutablePointer<UInt8>.allocate(capacity: 4224)
+        defer { scratchMemory.deallocate() }
+        let untaggedScratch = UnsafeMutableBufferPointer(start: scratchMemory, count: 4096)
+        var table = TestTable()
+        let compressed = space.compressPage(
+          original, page: 0, tagged: false, scratch: untaggedScratch, pool: &pool, table: &table)
+        #expect(compressed)
+
+        guard let first = space.clone(original, compressedPool: &pool),
+          let second = space.clone(first, compressedPool: &pool)
+        else {
+          Issue.record("clone chain")
+          return
+        }
+        // Destroying the middle of the chain must not disturb either backing
+        // state visible to the grandchild.
+        let firstDestroyed = space.destroy(first, compressedPool: &pool)
+        #expect(firstDestroyed)
+
+        let outputMemory = UnsafeMutablePointer<UInt8>.allocate(capacity: 8192)
+        defer { outputMemory.deallocate() }
+        for i in 0..<8192 { outputMemory[i] = 0 }
+        let output = UnsafeMutableRawBufferPointer(start: outputMemory, count: 8192)
+        let scratch2Memory = UnsafeMutablePointer<UInt8>.allocate(capacity: 4224)
+        defer { scratch2Memory.deallocate() }
+        // Read through the compressed-only transparent variant: page 0 needs
+        // decompression, page 1 is a plain shared frame.
+        let chainRead = space.read(
+          second, offset: 0, into: output, scratch: untaggedScratch, compressedPool: &pool)
+        #expect(chainRead)
+        #expect(outputMemory[0] == 0x5a && outputMemory[4095] == 0x5a)
+        #expect(outputMemory[4096] == 0x6b && outputMemory[8191] == 0x6b)
+
+        // A write to the grandchild copy-on-write materializes both pages:
+        // the original object content is unchanged.
+        inputMemory[0] = 0x7c
+        let cowWrite = space.write(
+          second, offset: 0, from: UnsafeRawBufferPointer(start: inputMemory, count: 1),
+          scratch: untaggedScratch, compressedPool: &pool)
+        #expect(cowWrite)
+        outputMemory[0] = 0
+        let originalSample = UnsafeMutableRawBufferPointer(start: outputMemory, count: 1)
+        let originalRead = space.read(
+          original, offset: 0, into: originalSample,
+          scratch: untaggedScratch, compressedPool: &pool)
+        #expect(originalRead && outputMemory[0] == 0x5a)
+
+        // Destroying the original leaves the grandchild fully intact.
+        let originalDestroyed = space.destroy(original, compressedPool: &pool)
+        #expect(originalDestroyed)
+        for i in 0..<8192 { outputMemory[i] = 0 }
+        let finalRead = space.read(
+          second, offset: 0, into: output, scratch: untaggedScratch, compressedPool: &pool)
+        #expect(finalRead)
+        #expect(outputMemory[0] == 0x7c && outputMemory[1] == 0x5a)
+        #expect(outputMemory[4096] == 0x6b && outputMemory[8191] == 0x6b)
+
+        let secondDestroyed = space.destroy(second, compressedPool: &pool)
+        #expect(secondDestroyed)
+        #expect(pool.usedBytes == 0)
       }
     }
   }
