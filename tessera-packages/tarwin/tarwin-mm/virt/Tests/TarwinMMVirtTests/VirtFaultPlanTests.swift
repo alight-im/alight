@@ -23,7 +23,7 @@ final class VirtFaultPlanTests: XCTestCase {
       VirtMappingSnapshot(
         base: 0x1000, size: 4096, readable: true, writable: write, executable: execute,
         backing: VirtBackingSnapshot(
-          identity: backingID, kind: kind, exclusive: exclusive, lease: lease)))
+          identity: backingID, kind: kind, exclusive: exclusive, lease: lease), mappingEpoch: 1))
   }
 
   func testCopyOnWriteWriteCopiesOnlyAfterEveryConsumerIsRevoked() {
@@ -114,6 +114,29 @@ final class VirtFaultPlanTests: XCTestCase {
     }
   }
 
+  func testMalformedBackingEvidenceFailsBeforePublication() {
+    let invalidLease = VirtPagerLease(token: 0, physical: 0x8000)
+    let leasePlan = planVirtFault(
+      request(access: .read), lookup: mapping(kind: .fileShared, lease: invalidLease))
+    guard case .terminal(.exception(let leaseException)) = leasePlan else {
+      return XCTFail("invalid pager lease must not resolve")
+    }
+    XCTAssertEqual(leaseException.kind, .backingFailure)
+
+    for kind in [VirtBackingKind.fileShared, .filePrivate, .physical, .contiguous, .code] {
+      let taggedLookup = VirtMappingLookup.mapping(
+        VirtMappingSnapshot(
+          base: 0x1000, size: 4096, readable: true, writable: true, executable: false,
+          backing: VirtBackingSnapshot(
+            identity: backingID, kind: kind, exclusive: false, tagged: true), mappingEpoch: 1))
+      let plan = planVirtFault(request(access: .read), lookup: taggedLookup)
+      guard case .terminal(.exception(let exception)) = plan else {
+        return XCTFail("non-heap backing must not carry memory tags")
+      }
+      XCTAssertEqual(exception.kind, .backingFailure)
+    }
+  }
+
   func testLargePageEvidenceProducesOnlyAMergeHintForEligibleBacking() {
     func largeLookup(
       kind: VirtBackingKind, aligned: Bool = true, populated: Bool = true
@@ -124,7 +147,7 @@ final class VirtFaultPlanTests: XCTestCase {
           executable: false,
           backing: VirtBackingSnapshot(identity: backingID, kind: kind, exclusive: true),
           largePage: VirtLargePageEvidence(
-            size: 0x20_0000, aligned: aligned, fullyPopulated: populated)))
+            size: 0x20_0000, aligned: aligned, fullyPopulated: populated), mappingEpoch: 1))
     }
 
     let eligible = planVirtFault(
@@ -188,7 +211,7 @@ final class VirtFaultPlanTests: XCTestCase {
           base: 0x20_0000, size: 0x20_0000, readable: true, writable: true,
           executable: false,
           backing: VirtBackingSnapshot(identity: backingID, kind: .resident, exclusive: true),
-          largePage: VirtLargePageEvidence(size: size, aligned: true, fullyPopulated: true)))
+          largePage: VirtLargePageEvidence(size: size, aligned: true, fullyPopulated: true), mappingEpoch: 1))
     }
     func plan(
       architecture: MemoryArchitecture, userBits: UInt8, pageSize: UInt64, size: UInt64
