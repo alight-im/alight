@@ -1,0 +1,117 @@
+/// The stage-one translation a guest hypervisor selected for an inner guest.
+/// The packed configuration word is deliberately architecture-neutral in
+/// shape so the register page has one layout on every port:
+///
+/// - bits 0...7: virtual-address bits on aarch64, levels on x64 and rv64
+/// - bits 8...15: physical-address bits
+/// - bit 16: hardware access-flag/accessed-and-dirty updates
+/// - bit 17: aarch64 dirty-bit management, x64 CR0.WP, rv64 SUM
+/// - bit 18: aarch64 WXN, x64 NXE, rv64 reserved-zero
+/// - bit 19: x64 SMEP, otherwise reserved-zero
+/// - bit 20: x64 SMAP, otherwise reserved-zero
+/// - bits 21...28: aarch64 translation-granule shift (12 or 14),
+///   reserved-zero on x64 and rv64
+///
+/// Every bit not named here is reserved and must be zero. This packing is a
+/// Tarwin nested-virtualization contract, not a hardware descriptor format.
+public enum NestedStageOneDescription: Equatable, Sendable {
+  case arm(configuration: ArmStageOneConfiguration, rootIntermediateAddress: UInt64)
+  case x64(configuration: X64StageOneConfiguration, rootIntermediateAddress: UInt64)
+  case rv64(configuration: RVStageOneConfiguration, rootIntermediateAddress: UInt64)
+
+  public var rootIntermediateAddress: UInt64 {
+    switch self {
+    case .arm(_, let root), .x64(_, let root), .rv64(_, let root): root
+    }
+  }
+
+  public var mode: UInt64 {
+    switch self {
+    case .arm: 1
+    case .x64: 2
+    case .rv64: 3
+    }
+  }
+
+  public var packedConfiguration: UInt64 {
+    switch self {
+    case .arm(let configuration, _):
+      var value = UInt64(configuration.virtualBits) | UInt64(configuration.physicalBits) << 8
+      if configuration.accessFlagUpdate { value |= 1 << 16 }
+      if configuration.dirtyBitManagement { value |= 1 << 17 }
+      if configuration.writeExecuteNever { value |= 1 << 18 }
+      value |= UInt64(configuration.granuleShift) << 21
+      return value
+    case .x64(let configuration, _):
+      var value = UInt64(configuration.levels) | UInt64(configuration.physicalBits) << 8
+      if configuration.accessAndDirtyBits { value |= 1 << 16 }
+      if configuration.writeProtect { value |= 1 << 17 }
+      if configuration.nxe { value |= 1 << 18 }
+      if configuration.smep { value |= 1 << 19 }
+      if configuration.smap { value |= 1 << 20 }
+      return value
+    case .rv64(let configuration, _):
+      var value = UInt64(configuration.levels) | UInt64(configuration.physicalBits) << 8
+      if configuration.accessAndDirtyBits { value |= 1 << 16 }
+      if configuration.supervisorUserMemoryAccess { value |= 1 << 17 }
+      return value
+    }
+  }
+
+  public init?(mode: UInt64, packedConfiguration: UInt64, rootIntermediateAddress: UInt64) {
+    let first = UInt8(truncatingIfNeeded: packedConfiguration)
+    let physical = UInt8(truncatingIfNeeded: packedConfiguration >> 8)
+    let flag = { (bit: UInt64) in packedConfiguration & (1 << bit) != 0 }
+    switch mode {
+    case 1:
+      guard packedConfiguration >> 29 == 0 else { return nil }
+      let configuration = ArmStageOneConfiguration(
+        virtualBits: first, physicalBits: physical,
+        granuleShift: UInt8(truncatingIfNeeded: packedConfiguration >> 21),
+        accessFlagUpdate: flag(16), dirtyBitManagement: flag(17),
+        writeExecuteNever: flag(18))
+      guard configuration.valid else { return nil }
+      self = .arm(configuration: configuration, rootIntermediateAddress: rootIntermediateAddress)
+    case 2:
+      guard packedConfiguration >> 21 == 0 else { return nil }
+      let configuration = X64StageOneConfiguration(
+        levels: first, physicalBits: physical, nxe: flag(18),
+        writeProtect: flag(17), smep: flag(19), smap: flag(20),
+        accessAndDirtyBits: flag(16))
+      guard configuration.valid else { return nil }
+      self = .x64(configuration: configuration, rootIntermediateAddress: rootIntermediateAddress)
+    case 3:
+      guard packedConfiguration >> 18 == 0 else { return nil }
+      let configuration = RVStageOneConfiguration(
+        levels: first, physicalBits: physical,
+        supervisorUserMemoryAccess: flag(17), accessAndDirtyBits: flag(16))
+      guard configuration.valid else { return nil }
+      self = .rv64(configuration: configuration, rootIntermediateAddress: rootIntermediateAddress)
+    default:
+      return nil
+    }
+  }
+
+  public func translate<M: NestedPhysicalMemory, S: NestedStageTwoSpace>(
+    virtualAddress: UInt64,
+    operation: NestedMemoryOperation,
+    privilege: NestedPrivilege,
+    stage2: S,
+    memory: M
+  ) -> NestedTranslation {
+    switch self {
+    case .arm(let configuration, let root):
+      return ArmStageOneWalker(configuration: configuration).translate(
+        virtualAddress: virtualAddress, rootIntermediateAddress: root,
+        operation: operation, privilege: privilege, stage2: stage2, memory: memory)
+    case .x64(let configuration, let root):
+      return X64StageOneWalker(configuration: configuration).translate(
+        virtualAddress: virtualAddress, rootIntermediateAddress: root,
+        operation: operation, privilege: privilege, stage2: stage2, memory: memory)
+    case .rv64(let configuration, let root):
+      return RVStageOneWalker(configuration: configuration).translate(
+        virtualAddress: virtualAddress, rootIntermediateAddress: root,
+        operation: operation, privilege: privilege, stage2: stage2, memory: memory)
+    }
+  }
+}
