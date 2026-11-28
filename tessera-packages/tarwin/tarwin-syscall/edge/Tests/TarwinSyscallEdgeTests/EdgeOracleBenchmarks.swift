@@ -113,4 +113,27 @@ extension EdgeOracleBenchmarks {
     }
     XCTAssertEqual(accepted, iterations * 10)
   }
+
+  func testVectorStateEdgeBenchmark() {
+    let iterations = 300_000
+    let before = (0..<128).map { UInt8(truncatingIfNeeded: $0 &* 41 &+ 7) }
+    var clean = 0
+    reportOracleBest("vectorStateEdges", iterations: iterations) {
+      for index in 0..<iterations {
+        let frameClean = before.withUnsafeBytes { old in
+          before.withUnsafeBytes { new in
+            vectorFramePreservationIssue(before: old, after: new) == nil
+          }
+        }
+        var state = ThreadExtendedVectorState()
+        let unit = ExtendedVectorUnit.allCases[index % ExtendedVectorUnit.allCases.count]
+        _ = state.use(unit)
+        let plan = ThreadVectorSwitchPlan(threadState: state)
+        if frameClean && vectorSwitchPlanIssue(expectedThreadState: state, produced: plan) == nil {
+          clean += 1
+        }
+      }
+    }
+    XCTAssertEqual(clean, iterations * 5)
+  }
 }
