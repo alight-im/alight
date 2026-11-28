@@ -369,6 +369,7 @@ public struct TcpConnection: ~Copyable {
     state = .established
     clock = now
     cubic = CubicControl(initialSegments: 2)!
+    armPassiveMultipath()
   }
   public var readable: Int { state == .reset || state == .timedOut ? 0 : rx.readable }
   public var endOfInput: Bool { readShut || rx.atEnd }
@@ -488,6 +489,21 @@ public struct TcpConnection: ~Copyable {
     mpPlane = MpReceivePlane(idsn: peerIdsn)
     if multipath != nil { mpRecvBase = p.sequence &+ 1 }
   }
+  /// Passive arming runs in the accepted init, not at establish — accepted
+  /// connections are born established and never pass through it. The
+  /// responder validated the third ACK before admission, so the outcome
+  /// is already final here.
+  private mutating func armPassiveMultipath() {
+    guard let mpPassive, case .capable(let checksum) = mpPassive.outcome,
+      mpSendIdsn == 0, let localIdsn = mpPassive.localIdsn, let peerIdsn = mpPassive.peerIdsn
+    else { return }
+    mpSendIdsn = localIdsn
+    mpRecvIdsn = peerIdsn
+    mpChecksum = checksum
+    mpRecvTip = peerIdsn
+    mpSendAcked = localIdsn
+    mpPlane = MpReceivePlane(idsn: peerIdsn)
+  }
   /// Connection-level sequence of a subflow position, linear on the first
   /// subflow. nil when not capable.
   private func mpDsn(forSubflowSeq seq: UInt32) -> UInt64? {
@@ -603,6 +619,7 @@ public struct TcpConnection: ~Copyable {
   /// flowed linearly.
   @discardableResult
   mutating func installScheduler() -> Bool {
+    print("DBG install: idsn \(mpSendIdsn) mappings \(mpMappings.count) ext \(mpExternalMappings)")
     guard mpSendIdsn != 0, mpMappings.isEmpty, !mpExternalMappings else { return false }
     mpExternalMappings = true
     return true
