@@ -3,7 +3,7 @@ import PackageDescription
 
 let package = Package(
   name: "KCore",
-  platforms: [.macOS(.v13)],
+  platforms: [.macOS(.v26)],
   products: [
     .library(name: "KCore", targets: ["KCore"]),
     .library(name: "KernelProfileCheck", targets: ["KernelProfileCheck"]),
