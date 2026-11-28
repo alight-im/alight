@@ -24,7 +24,7 @@ final class NetPumpMulticastTests: XCTestCase {
     pump.inputWire(
       packet, interface: 5, epoch: 1, mtu: 1500, at: 1000,
       permit: { _ in true }, initial: { (0, nil) }, canPromote: { false },
-      accept: { _ in }, datagramPermit: { _, _, _ in true },
+      accept: { _, _ in }, datagramPermit: { _, _, _ in true },
       publish: { emitted.append($0.bytes); return true })
   }
 
