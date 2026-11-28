@@ -292,6 +292,16 @@ public struct DeepDeadlineCenter: ~Copyable {
     }
   }
 
+  /// The clock base of a live registration, or nil for a foreign/reused key.
+  /// Owners use this to fail closed when a projection helper requires a
+  /// particular center domain; the key remains kernel-private either way.
+  // Invariant: as `publish`.
+  @_semantics("tarwin.context.any")
+  public func domain(of key: DeepDeadlineKey) -> DeepDeadlineDomain? {
+    guard owns(key) else { return nil }
+    return unsafe slots[key.index].domain
+  }
+
   /// Remove the registration and any publication it holds. Later use of the
   /// old key fails because the slot generation advances on reuse.
   // Invariant: as `publish`.
