@@ -278,11 +278,33 @@ for (package, manifest) in manifests {
 }
 
 if let releaseInfo = releaseInfoPath {
-    guard let products = releaseProducts[releaseInfo] else {
-        FileHandle.standardError.write(Data(
-            "\(releaseInfo) has no release products (not in releaseProducts)\n"
-                .utf8))
+    func releaseError(_ message: String) -> Never {
+        FileHandle.standardError.write(Data((message + "\n").utf8))
         exit(1)
+    }
+    guard let products = releaseProducts[releaseInfo] else {
+        releaseError(
+            "\(releaseInfo) has no release products (not in releaseProducts)")
+    }
+    let manifestPath = (root as NSString)
+        .appendingPathComponent("\(releaseInfo)/Package.swift")
+    guard FileManager.default.fileExists(atPath: manifestPath) else {
+        releaseError("\(releaseInfo) has no Package.swift in this checkout")
+    }
+    // A release tag is `<package-word>-<numeric version>`, e.g.
+    // `meshscale-26.11.4`. Refusing a malformed tag here — before any
+    // builder starts — keeps a typo from burning the whole matrix only to
+    // fail when the release is created.
+    if let tag = option("--tag") {
+        let shape = "^[A-Za-z0-9][A-Za-z0-9._-]*" +
+            "-[0-9]+\\.[0-9]+(\\.[0-9]+)?(-[A-Za-z0-9.]+)?$"
+        let range = NSRange(tag.startIndex..., in: tag)
+        let matches = (try? NSRegularExpression(pattern: shape))?
+            .firstMatch(in: tag, range: range) != nil
+        if !matches {
+            releaseError(
+                "tag '\(tag)' is not <package>-<major>.<minor>[.patch]")
+        }
     }
     let base: [String: Any] = [
         "name": names[releaseInfo] ?? releaseInfo,
