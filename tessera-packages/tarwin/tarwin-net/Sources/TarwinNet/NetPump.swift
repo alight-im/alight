@@ -295,6 +295,12 @@ public final class NetPump {
     table.withConnection(id) { $0.state }
   }
 
+  /// True when the connection's reset originated in an ICMP hard error
+  /// during SYN-SENT — the Unreachable connect-completion case (§15.3).
+  public func unreachableAborted(of id: UInt64) -> Bool {
+    table.withConnection(id) { $0.unreachableAbort } ?? false
+  }
+
   /// Inbound segment demux: route by reversed tuple, then re-arm. The
   /// segment belongs to a connection when source matches the connection's
   /// remote and vice versa — exactly TcpPath.matches inverted into a key.
@@ -741,7 +747,7 @@ public final class NetPump {
       case .networkUnreachable, .hostUnreachable, .protocolUnreachable, .portUnreachable,
         .administrativelyProhibited:
         if conn.state == .synSent {
-          conn.abort()
+          conn.abort(unreachable: true)
           return .aborted
         }
         return .soft
