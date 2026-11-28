@@ -137,13 +137,22 @@ public struct TRFSJournalCommittedSectors {
     return sector >= start && sector < transactionNext && sector >= 2 && sector < volumeSectors
   }
 
-  /// Reserved extent sectors are mutable only after the extent's transaction
-  /// committed (its end is at or below highWater), only inside exact bounds,
-  /// and only for the mount incarnation named by the lease.
-  public func admitsReservedWrite(
+  /// Reserved extent sectors are accessible only after the extent's
+  /// transaction committed (its end is at or below highWater), only inside
+  /// exact bounds, and only for the mount incarnation named by the lease.
+  public func admitsReservedAccess(
     _ sector: UInt64, lease: TRFSJournalExtentLease, mount: UInt64
   ) -> Bool {
     lease.wellFormed && lease.mount == mount && lease.end <= highWater && lease.contains(sector)
+  }
+
+  /// The write form of reserved-extent admission. Reads and writes have the
+  /// same mount, bounds and commit predicates; the spelling keeps media write
+  /// call sites explicit about mutation.
+  public func admitsReservedWrite(
+    _ sector: UInt64, lease: TRFSJournalExtentLease, mount: UInt64
+  ) -> Bool {
+    admitsReservedAccess(sector, lease: lease, mount: mount)
   }
 
   /// The generic overwrite rule used by media composition before an in-place

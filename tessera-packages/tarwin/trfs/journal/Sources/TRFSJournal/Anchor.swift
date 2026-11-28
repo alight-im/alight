@@ -9,6 +9,17 @@ public struct TRFSJournalReference: Equatable {
     self.digest = digest
   }
 
+  /// Make the reference that authenticates one complete plaintext sector.
+  /// TRFS fixes SHA-256 as the reference digest; callers outside the journal
+  /// must not have to duplicate the primitive to name the sector they append.
+  public init?(sector: UInt64, plaintext: UnsafeRawBufferPointer) {
+    guard plaintext.count == TRFSJournalAnchors.sectorBytes, plaintext.baseAddress != nil else {
+      return nil
+    }
+    self.sector = sector
+    self.digest = TRFSJournalSHA256.hash(plaintext)
+  }
+
   init(_ bytes: UnsafeRawBufferPointer, at: Int) {
     sector = bytes.journalWord(at)
     digest = TRFSJournalDigest(UnsafeRawBufferPointer(rebasing: bytes[(at + 8)..<(at + 40)]))!
