@@ -1021,3 +1021,182 @@ final class EndpointManyProviderTests: XCTestCase {
     XCTAssertEqual(Int(writtenReceive[20]) | Int(writtenReceive[21]) << 8, 9101)
   }
 }
+
+// MARK: - trap-level dispatch integration
+
+final class EndpointDispatchTests: XCTestCase {
+  private func netAddress(_ family: UInt32, _ port: UInt16, _ bytes: [UInt8]) -> [UInt8] {
+    var out = [UInt8](repeating: 0, count: 32)
+    out[0] = UInt8(family)
+    out[4] = UInt8(port & 0xff)
+    out[5] = UInt8(port >> 8)
+    for (i, b) in bytes.enumerated() { out[8 + i] = b }
+    return out
+  }
+
+  private func vector(_ spans: [(UInt64, Int)]) -> [UInt8] {
+    var out: [UInt8] = []
+    for (address, length) in spans {
+      for j in 0..<8 { out.append(UInt8((address >> UInt64(j * 8)) & 0xff)) }
+      for j in 0..<8 { out.append(UInt8((UInt64(length) >> UInt64(j * 8)) & 0xff)) }
+      out.append(contentsOf: [UInt8](repeating: 0, count: 8))
+    }
+    return out
+  }
+
+  /// Drive one call through the real trap path: origin gate, register
+  /// window, tail copy, provider. `savedPC` inside libraryCode passes the
+  /// origin gate; outside it must terminate.
+  private func trap(
+    _ provider: inout EndpointSyncCalls<MockContext>,
+    _ number: UInt64, _ words: [UInt64], isa: CallISA = .x64,
+    tail: (address: UInt64, words: [UInt64])? = nil, badOrigin: Bool = false
+  ) -> DispatchResult {
+    var registers = CallRegisters()
+    // dispatchCall fills registers[..<capacity-1] with leading words and
+    // reads the tail pointer from registers[capacity-1] when words spill.
+    let capacity = isa == .x64 ? 6 : isa == .rv64 ? 7 : 8
+    let direct = min(words.count, capacity - 1)
+    for i in 0..<direct { registers[i] = words[i] }
+    if words.count > capacity - 1, let tail {
+      registers[capacity - 1] = tail.address
+    }
+    var scratch = [UInt64](repeating: 0, count: 8)
+    return scratch.withUnsafeMutableBufferPointer {
+      dispatchCall(
+        isa: isa, savedPC: badOrigin ? 0x9000 : 0x1000 + isa.instructionWidth,
+        libraryCode: 0x1000..<0x2000, userRange: 0..<UInt64.max,
+        number: number, registers: registers, scratch: $0, provider: &provider)
+    }
+  }
+
+  func testCreateThroughTrapPath() {
+    let ctx = MockContext()
+    ctx.setup()
+    ctx.entitlements = (1 << 1) | (1 << 2)
+    var provider = EndpointSyncCalls(ctx)
+    guard case .returned(let result) = trap(&provider, TarwinCall.endpointCreate, [0, 0, 0])
+    else { return XCTFail("not returned") }
+    XCTAssertEqual(result.status, 0)
+    XCTAssertNotEqual(result.first, 0)
+    // every ISA accepts the same call
+    for isa: CallISA in [.aarch64, .x64, .rv64] {
+      guard case .returned(let r) = trap(&provider, TarwinCall.endpointCreate, [0, 1, 0], isa: isa)
+      else { return XCTFail("not returned on \(isa)") }
+      XCTAssertEqual(r.status, 0)
+    }
+  }
+
+  func testBadOriginTerminates() {
+    let ctx = MockContext()
+    ctx.setup()
+    ctx.entitlements = (1 << 1) | (1 << 2)
+    var provider = EndpointSyncCalls(ctx)
+    guard case .terminateBadOrigin = trap(
+      &provider, TarwinCall.endpointCreate, [0, 0, 0], badOrigin: true)
+    else { return XCTFail("bad origin not terminated") }
+  }
+
+  func testSendToTailCopyOnX64() {
+    // x64 carries 6 argument registers; sendTo needs 7 words, so the last
+    // spills into user memory — the tail-copy path. Proves copyUserWords.
+    let ctx = MockContext()
+    ctx.setup()
+    ctx.entitlements = (1 << 1) | (1 << 2)
+    var provider = EndpointSyncCalls(ctx)
+    guard case .returned(let created) = trap(&provider, TarwinCall.endpointCreate, [0, 1, 0])
+    else { return XCTFail("create failed") }
+    ctx.userMemory[0x1000] = netAddress(0, 9200, [127, 0, 0, 1])
+    _ = trap(&provider, TarwinCall.endpointBind, [created.first, 0x1000])
+
+    ctx.userMemory[0x7000] = [1, 2, 3]
+    ctx.userMemory[0x7200] = vector([(0x7000, 3)])
+    ctx.userMemory[0x2000] = netAddress(0, 9200, [127, 0, 0, 1])
+    // 7 words: endpoint, vector, count, address, flags, port, key. x64
+    // takes capacity-1 = 5 into registers; words 5+6 (port, key) spill
+    // into tail memory at 0x9000.
+    var tailBytes: [UInt8] = []
+    for word: UInt64 in [55, 4242] {
+      for j in 0..<8 { tailBytes.append(UInt8((word >> UInt64(j * 8)) & 0xff)) }
+    }
+    ctx.userMemory[0x9000] = tailBytes
+    let words: [UInt64] = [created.first, 0x7200, 1, 0x2000, 0, 55, 0]
+    guard case .returned(let submitted) = trap(
+      &provider, TarwinCall.endpointSendTo, words, isa: .x64, tail: (0x9000, [4242]))
+    else { return XCTFail("sendTo not returned") }
+    XCTAssertEqual(submitted.status, 0)
+    // the completion must carry the tail-supplied key, not the register zero
+    for tick: UInt64 in 1...10 {
+      ctx.worker.runPass(at: tick)
+      for frame in ctx.worker.drainDriver() {
+        _ = ctx.worker.pump.publishLoopback(frame.bytes)
+      }
+    }
+    guard let completion = ctx.completions.first(where: { $0.key == 4242 }) else {
+      return XCTFail("no completion with tail-copied key — tail words never arrived")
+    }
+    XCTAssertEqual(completion.error, 0)
+    XCTAssertEqual(completion.result0, 3)
+  }
+
+  func testUnassignedNumberRejectedBeforeProvider() {
+    let ctx = MockContext()
+    ctx.setup()
+    var provider = EndpointSyncCalls(ctx)
+    guard case .returned(let result) = trap(&provider, 9999, []) else {
+      return XCTFail("not returned")
+    }
+    XCTAssertNotEqual(result.status, 0)
+  }
+}
+
+// MARK: - multicast options through the seam
+
+final class EndpointMulticastTests: XCTestCase {
+  private func netAddress(_ family: UInt32, _ port: UInt16, _ bytes: [UInt8]) -> [UInt8] {
+    var out = [UInt8](repeating: 0, count: 32)
+    out[0] = UInt8(family)
+    out[4] = UInt8(port & 0xff)
+    out[5] = UInt8(port >> 8)
+    for (i, b) in bytes.enumerated() { out[8 + i] = b }
+    return out
+  }
+
+  func testJoinLeaveThroughSetOption() {
+    let ctx = MockContext()
+    ctx.setup()
+    ctx.entitlements = (1 << 1) | (1 << 2)
+    var provider = EndpointSyncCalls(ctx)
+    func invoke(_ number: UInt64, _ words: [UInt64]) -> CallResult {
+      words.withUnsafeBufferPointer { provider.invoke(number: number, words: $0) }
+    }
+    let udp = invoke(TarwinCall.endpointCreate, [0, 1, 0])
+    ctx.userMemory[0x1000] = netAddress(0, 9300, [127, 0, 0, 1])
+    _ = invoke(TarwinCall.endpointBind, [udp.first, 0x1000])
+    // join 224.0.0.1: NetAddress + interface u32
+    ctx.userMemory[0x2000] = netAddress(0, 0, [224, 0, 0, 1]) + [1, 0, 0, 0]
+    let join = invoke(TarwinCall.endpointSetOption, [udp.first, 10, 0x2000, 36])
+    XCTAssertEqual(join.status, 0)
+    // membership visible in the mailbox binding
+    let koid = ctx.koidByHandle[udp.first]!
+    XCTAssertTrue(ctx.worker.pumpMailbox(koid)?.binding.groups.contains([224, 0, 0, 1]) ?? false)
+    // leave
+    let leave = invoke(TarwinCall.endpointSetOption, [udp.first, 11, 0x2000, 36])
+    XCTAssertEqual(leave.status, 0)
+    XCTAssertFalse(ctx.worker.pumpMailbox(koid)?.binding.groups.contains([224, 0, 0, 1]) ?? true)
+  }
+
+  func testJoinOnStreamEndpointRejected() {
+    let ctx = MockContext()
+    ctx.setup()
+    ctx.entitlements = (1 << 1) | (1 << 2)
+    var provider = EndpointSyncCalls(ctx)
+    func invoke(_ number: UInt64, _ words: [UInt64]) -> CallResult {
+      words.withUnsafeBufferPointer { provider.invoke(number: number, words: $0) }
+    }
+    let tcp = invoke(TarwinCall.endpointCreate, [0, 0, 0])
+    ctx.userMemory[0x2000] = netAddress(0, 0, [224, 0, 0, 1]) + [1, 0, 0, 0]
+    let result = invoke(TarwinCall.endpointSetOption, [tcp.first, 10, 0x2000, 36])
+    XCTAssertNotEqual(result.status, 0)
+  }
+}

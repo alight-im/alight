@@ -584,6 +584,19 @@ public final class NetWorker {
     return nil
   }
 
+  /// Endpoint multicast membership: the pump owns wire-side IGMP/MLD
+  /// reporting; this composes the endpoint state the §15.2 MulticastJoin/
+  /// MulticastLeave options mutate.
+  @discardableResult
+  public func joinGroup(_ koid: UInt64, _ group: [UInt8]) -> Bool {
+    pumpMailbox(koid)?.joinGroup(group) ?? false
+  }
+
+  @discardableResult
+  public func leaveGroup(_ koid: UInt64, _ group: [UInt8]) -> Bool {
+    pumpMailbox(koid)?.leaveGroup(group) ?? false
+  }
+
   /// Copy and dequeue the oldest queued datagram, atomically inside the
   /// worker's serialization — a peek-then-pop pair would admit a race if
   /// the seam ever split them across passes.
