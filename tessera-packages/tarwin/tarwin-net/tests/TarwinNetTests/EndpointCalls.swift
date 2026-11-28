@@ -1,0 +1,193 @@
+import XCTest
+import TarwinABI
+import TarwinObject
+import TarwinSyscall
+
+@testable import TarwinNet
+
+/// Harness context: real object headers and a real handle table, user
+/// memory emulated by a flat byte dictionary. The provider under test
+/// decodes arguments, gates entitlements and drives the worker exactly as
+/// the kernel composition will.
+private final class MockContext: EndpointCallContext {
+  let worker = NetWorker(capacity: 8, interface: 1, epoch: 1, entropy: { (77, nil) })
+  var entitlements: UInt64 = 0
+  var userMemory: [UInt64: [UInt8]] = [:]
+  // object storage: headers pinned for the harness lifetime
+  var headers: [UnsafeMutablePointer<ObjectHeader>] = []
+  var ids = KoidSource()
+  var cellStorage: UnsafeMutableBufferPointer<HandleCell>?
+  // The table is noncopyable and stateful (its free list lives in the
+  // value) — it must persist, so it lives in unmanaged storage.
+  var tablePtr: UnsafeMutablePointer<HandleTable>?
+  // object koid → header pointer, for minting
+  var objects: [UInt64: UnsafePointer<ObjectHeader>] = [:]
+
+  func setup() {
+    let cells = UnsafeMutableBufferPointer<HandleCell>.allocate(capacity: 16)
+    cellStorage = cells
+    guard let table = HandleTable(storage: cells, salt: 11) else { return }
+    let p = UnsafeMutablePointer<HandleTable>.allocate(capacity: 1)
+    p.initialize(to: consume table)
+    tablePtr = p
+  }
+
+  func pinCaller(_ visit: (HandleReadView) -> PinResult) -> PinResult {
+    guard let table = tablePtr else { fatalError("no table") }
+    return visit(table.pointee.reader)
+  }
+
+  func installHandle(_ header: UnsafePointer<ObjectHeader>, rights: UInt64) -> UInt64? {
+    guard let table = tablePtr,
+      case .installed(let name) = table.pointee.install(header, rights: rights)
+    else { return nil }
+    return name
+  }
+
+  func callerEntitlements() -> UInt64 { entitlements }
+
+  func copyIn(address: UInt64, bytes: Int) -> [UInt8]? {
+    guard let flat = userMemory[address], flat.count >= bytes else { return nil }
+    return Array(flat.prefix(bytes))
+  }
+
+  func copyOut(address: UInt64, bytes: [UInt8]) -> Bool {
+    userMemory[address] = bytes
+    return true
+  }
+
+  func mintEndpoint(rights: UInt64) -> (koid: UInt64, handle: UInt64)? {
+    let header = UnsafeMutablePointer<ObjectHeader>.allocate(capacity: 1)
+    header.initialize(to: ObjectHeader(source: ids, ownerJob: 0, kind: TarwinKind.endpoint, maximumRights: 15)!)
+    headers.append(header)
+    objects[header.pointee.koid] = UnsafePointer(header)
+    guard let name = installHandle(UnsafePointer(header), rights: rights) else { return nil }
+    return (header.pointee.koid, name)
+  }
+
+  func retire(_ object: UnsafePointer<ObjectHeader>) {}
+}
+
+final class EndpointCallsTests: XCTestCase {
+  private func netAddress(_ family: UInt32, _ port: UInt16, _ bytes: [UInt8]) -> [UInt8] {
+    var out = [UInt8](repeating: 0, count: 32)
+    out[0] = UInt8(family & 0xff)
+    out[4] = UInt8(port & 0xff)
+    out[5] = UInt8(port >> 8)
+    for (i, b) in bytes.enumerated() { out[8 + i] = b }
+    return out
+  }
+
+  private func invoke(
+    _ provider: inout EndpointSyncCalls<MockContext>, _ number: UInt64, _ words: [UInt64]
+  ) -> CallResult {
+    words.withUnsafeBufferPointer { provider.invoke(number: number, words: $0) }
+  }
+
+  func testProbePinRoundtrip() {
+    let ctx = MockContext()
+    ctx.setup()
+    let header = UnsafeMutablePointer<ObjectHeader>.allocate(capacity: 1)
+    header.initialize(
+      to: ObjectHeader(source: ctx.ids, ownerJob: 0, kind: TarwinKind.endpoint, maximumRights: 15)!)
+    ctx.headers.append(header)
+    guard let name = ctx.installHandle(UnsafePointer(header), rights: 15)
+    else { return XCTFail("no install") }
+    switch ctx.pinCaller({ $0.pinWithinEpoch(name, kind: TarwinKind.endpoint, need: 8) }) {
+    case .found(let grant):
+      grant.drop { _ in }
+    case .invalidHandle: XCTFail("invalidHandle")
+    case .wrongType: XCTFail("wrongType")
+    case .accessDenied: XCTFail("accessDenied")
+    }
+  }
+
+  func testCreateRequiresNetworkEntitlement() {
+    let ctx = MockContext()
+    ctx.setup()
+    var provider = EndpointSyncCalls(ctx)
+    // no entitlements: refused
+    var result = invoke(&provider, TarwinCall.endpointCreate, [0, 0, 0])
+    XCTAssertNotEqual(result.status, 0)
+    // client bit: admitted, handle in value0
+    ctx.entitlements = 1 << 1
+    result = invoke(&provider, TarwinCall.endpointCreate, [0, 0, 0])
+    XCTAssertEqual(result.status, 0)
+    XCTAssertNotEqual(result.first, 0)
+    // unsupported family refused
+    result = invoke(&provider, TarwinCall.endpointCreate, [9, 0, 0])
+    XCTAssertNotEqual(result.status, 0)
+  }
+
+  func testBindListenFlowThroughProvider() {
+    let ctx = MockContext()
+    ctx.setup()
+    ctx.entitlements = (1 << 1) | (1 << 2)
+    var provider = EndpointSyncCalls(ctx)
+    let created = invoke(&provider, TarwinCall.endpointCreate, [0, 0, 0])
+    XCTAssertEqual(created.status, 0)
+    let handle = created.first
+    // bind: address pointer in user memory
+    ctx.userMemory[0x1000] = netAddress(0, 80, [10, 0, 0, 1])
+    let bound = invoke(&provider, TarwinCall.endpointBind, [handle, 0x1000])
+    XCTAssertEqual(bound.status, 0)
+    // listen on the bound tuple
+    let listened = invoke(&provider, TarwinCall.endpointListen, [handle, 8])
+    XCTAssertEqual(listened.status, 0)
+    // the worker bound a listener
+    guard let koid = ctx.objects.keys.first, case .listener? = ctx.worker.binding(of: koid)
+    else { return XCTFail("no listener binding") }
+  }
+
+  func testListenWithoutServerEntitlementDenied() {
+    let ctx = MockContext()
+    ctx.setup()
+    ctx.entitlements = 1 << 1  // client only
+    var provider = EndpointSyncCalls(ctx)
+    let created = invoke(&provider, TarwinCall.endpointCreate, [0, 0, 0])
+    let handle = created.first
+    ctx.userMemory[0x1000] = netAddress(0, 80, [10, 0, 0, 1])
+    _ = invoke(&provider, TarwinCall.endpointBind, [handle, 0x1000])
+    let listened = invoke(&provider, TarwinCall.endpointListen, [handle, 8])
+    XCTAssertNotEqual(listened.status, 0)
+  }
+
+  func testSetGetOptionRoundtrip() {
+    let ctx = MockContext()
+    ctx.setup()
+    ctx.entitlements = 1 << 1
+    var provider = EndpointSyncCalls(ctx)
+    let created = invoke(&provider, TarwinCall.endpointCreate, [0, 0, 0])
+    let handle = created.first
+    // setOption NoDelay(0) = 1
+    ctx.userMemory[0x2000] = [1, 0, 0, 0]
+    let set = invoke(&provider, TarwinCall.endpointSetOption, [handle, 0, 0x2000, 4])
+    XCTAssertEqual(set.status, 0)
+    // getOption reads it back
+    ctx.userMemory[0x3000] = [0, 0, 0, 0]
+    let got = invoke(&provider, TarwinCall.endpointGetOption, [handle, 0, 0x3000, 4])
+    XCTAssertEqual(got.status, 0)
+    XCTAssertEqual(got.first, 4)
+    XCTAssertEqual(ctx.userMemory[0x3000], [1, 0, 0, 0])
+    // unknown option number is Unsupported
+    let bad = invoke(&provider, TarwinCall.endpointSetOption, [handle, 99, 0x2000, 4])
+    XCTAssertNotEqual(bad.status, 0)
+  }
+
+  func testWrongHandleTypeRejected() {
+    let ctx = MockContext()
+    ctx.setup()
+    ctx.entitlements = 1 << 1
+    var provider = EndpointSyncCalls(ctx)
+    // a port object, not an endpoint
+    let header = UnsafeMutablePointer<ObjectHeader>.allocate(capacity: 1)
+    header.initialize(
+      to: ObjectHeader(source: ctx.ids, ownerJob: 0, kind: TarwinKind.port, maximumRights: 15)!)
+    ctx.headers.append(header)
+    guard let name = ctx.installHandle(UnsafePointer(header), rights: 15)
+    else { return XCTFail("no install") }
+    ctx.userMemory[0x1000] = netAddress(0, 80, [10, 0, 0, 1])
+    let result = invoke(&provider, TarwinCall.endpointBind, [name, 0x1000])
+    XCTAssertNotEqual(result.status, 0)
+  }
+}
