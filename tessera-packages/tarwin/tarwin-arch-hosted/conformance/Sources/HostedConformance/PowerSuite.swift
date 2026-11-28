@@ -214,11 +214,12 @@ func makePowerConnectedStandbyCase() -> HostedCase {
     behavior: "connected-standby", mode: .connectedStandby, cycles: 40)
 }
 
-/// The power cases in catalog order. Wake sources and thermal policy are
-/// wired separately as their production mechanisms are composed here.
+/// The power cases in catalog order.
 func powerCases() -> [HostedCase] {
   [
     makePower10000CyclesCase(),
     makePowerConnectedStandbyCase(),
+    makePowerWakeCase(),
+    makePowerThermalCase(),
   ]
 }
