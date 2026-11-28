@@ -3,12 +3,15 @@
 // 6.3 FADT, so tarboot rightly refuses the machine (TARWIN-B0004) before it
 // does anything else. This program is what firmware starts instead: it
 // raises the two reported versions to UEFI 2.10 and ACPI 6.5, keeping the
-// system table's CRC and the FADT's checksum valid, then loads and starts
-// `\EFI\TARWIN\TARBOOT.EFI` from the volume it came from, through firmware's
-// own LoadImage, so Secure Boot still decides whether tarboot runs.
+// system table's CRC and the FADT's checksum valid, and publishes a small
+// supplemental flattened device tree as conforming firmware may. It then
+// loads and starts `\EFI\TARWIN\TARBOOT.EFI` from the volume it came from,
+// through firmware's own LoadImage, so Secure Boot still decides whether
+// tarboot runs. The tree makes the QEMU runner prove decision BO-095's UEFI
+// overlay merge instead of leaving it compile-only evidence.
 //
-// Nothing else is changed, and nothing here is part of tarboot: on a machine
-// whose firmware meets section 5.2, firmware starts tarboot itself.
+// Nothing here is part of tarboot: on a machine whose firmware meets section
+// 5.2, firmware starts tarboot itself.
 
 public typealias Status = UInt
 let unsupported = (UInt(1) << 63) | 3
@@ -31,6 +34,43 @@ func guid(
   bytes[14] = d.6
   bytes[15] = d.7
   return bytes
+}
+
+/// A version-17 flattened tree holding only the empty root node. QEMU's
+/// machine description remains ACPI; this is the supplemental tree section
+/// 6.3's overlays may alter. One loader-data page carries it, and the page is
+/// deliberately never freed: the tree must remain owned and resident after
+/// tarboot exits boot services.
+func installPlatformDeviceTree(_ boot: UnsafeRawPointer) -> Bool {
+  typealias AllocatePages =
+    @convention(c) (UInt32, UInt32, UInt, UnsafeMutablePointer<UInt64>) -> Status
+  typealias InstallConfigurationTable =
+    @convention(c) (UnsafeRawPointer, UnsafeRawPointer) -> Status
+  guard let allocatePages = boot.load(fromByteOffset: 40, as: AllocatePages?.self),
+    let installTable = boot.load(fromByteOffset: 184, as: InstallConfigurationTable?.self)
+  else { return false }
+  let tree: InlineArray<72, UInt8> = [
+    0xd0, 0x0d, 0xfe, 0xed, 0x00, 0x00, 0x00, 0x48,
+    0x00, 0x00, 0x00, 0x38, 0x00, 0x00, 0x00, 0x48,
+    0x00, 0x00, 0x00, 0x28, 0x00, 0x00, 0x00, 0x11,
+    0x00, 0x00, 0x00, 0x10, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x09,
+  ]
+  var address: UInt64 = 0
+  // AllocateAnyPages, EfiLoaderData, one page.
+  guard allocatePages(0, 2, 1, &address) == 0,
+    let base = UnsafeMutableRawPointer(bitPattern: UInt(address))
+  else { return false }
+  for index in 0..<tree.count {
+    base.storeBytes(of: tree[index], toByteOffset: index, as: UInt8.self)
+  }
+  var deviceTreeTable = guid(
+    0xb1b6_21d5, 0xf19c, 0x41a5, (0x83, 0x0b, 0xd9, 0x15, 0x2c, 0x69, 0xaa, 0xe0))
+  return withUnsafePointer(to: &deviceTreeTable) { installTable($0, UnsafeRawPointer(base)) == 0 }
 }
 
 func say(_ system: UnsafeRawPointer, _ text: StaticString) {
@@ -97,6 +137,7 @@ public func efiMain(_ image: UnsafeRawPointer?, _ system: UnsafeMutableRawPointe
   typealias StartImage =
     @convention(c) (UnsafeRawPointer, UnsafeMutablePointer<UInt>?, UnsafeMutableRawPointer?)
     -> Status
+  guard installPlatformDeviceTree(boot) else { return unsupported }
   guard let handleProtocol = boot.load(fromByteOffset: 152, as: HandleProtocol?.self),
     let loadImage = boot.load(fromByteOffset: 200, as: LoadImage?.self),
     let startImage = boot.load(fromByteOffset: 208, as: StartImage?.self),
