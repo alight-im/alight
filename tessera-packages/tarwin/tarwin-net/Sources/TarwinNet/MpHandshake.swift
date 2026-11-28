@@ -208,6 +208,11 @@ public struct MpJoinHandshake {
   public private(set) var outcome = Outcome.proposed
   public let addressId: UInt8, backup: Bool
   private let localKey: UInt64, peerKey: UInt64, peerToken: UInt32, nonce: UInt32
+  /// Session keys the join was minted from — composition correlates the
+  /// validated subflow to its session through exactly this.
+  public var sessionKeys: (localKey: UInt64, peerKey: UInt64) {
+    (localKey: localKey, peerKey: peerKey)
+  }
   private var responderHmac: [UInt8]?
 
   /// peerKey/peerToken come from the first subflow: the token validates

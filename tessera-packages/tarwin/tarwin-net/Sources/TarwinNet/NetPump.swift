@@ -139,6 +139,7 @@ public final class NetPump {
     if let (_, _, current) = state, let previous = states[id], previous != current {
       transitions.append((id, previous, current))
       states[id] = current
+      if current == .established, automaticSessions { adoptMultipath(connectionId: id) }
     }
     if let (deadline, _, _) = state, let deadline {
       timers.arm(id, at: deadline)
@@ -204,6 +205,13 @@ public final class NetPump {
       }
     } ?? false
     rearm(id)
+    // Session subflows: every pump cycle services the session too.
+    // Acknowledgments just opened windows and retransmission state just
+    // settled — waiting for composition to notice would strand data the
+    // scheduler already holds. Cheap when nothing is pending.
+    if let binding = connectionSession[id] {
+      _ = serviceSession(binding.session, at: now, publish: publish)
+    }
     return progressed
   }
 
@@ -255,6 +263,13 @@ public final class NetPump {
       } else {
         pump(id, at: now, publish: publish)
       }
+    }
+    // Sessions carry their own pending state: bytes written to the pipe
+    // arm no connection timer, so a pure deadline scan would strand them
+    // on an otherwise-idle subflow. Service is a cheap no-op when the
+    // scheduler holds nothing — correctness beats precision here.
+    for sessionId in sessions.keys {
+      _ = serviceSession(sessionId, at: now, publish: publish)
     }
   }
 
@@ -415,17 +430,20 @@ public final class NetPump {
     return any
   }
 
-  /// Passive multipath adoption: inspect a freshly accepted connection
-  /// and wire it into session structure. Capable first subflows birth
-  /// their session; validated joins arm against the existing session's
-  /// IDSNs and attach as the next subflow number. Anything plain or
-  /// unvalidated is left alone — plain TCP needs no session.
+  /// Multipath adoption: inspect a connection whose negotiation finished
+  /// and wire it into session structure, whichever role it played.
+  /// Capable first subflows birth their session; validated joins arm
+  /// against the existing session's IDSNs and attach as the next subflow
+  /// number. Idempotent — bound connections return immediately. Anything
+  /// plain or unvalidated is left alone: plain TCP needs no session.
   private func adoptMultipath(connectionId: UInt64) {
+    guard connectionSession[connectionId] == nil else { return }
     let info = table.withConnection(connectionId) { conn in
       (
         keys: conn.multipathSessionKeys,
         joinKeys: conn.multipathJoinSessionKeys,
         backup: conn.multipathJoinPeerBackup,
+        passive: conn.multipathIsPassive,
         mss: conn.effectiveMss
       )
     }
@@ -437,8 +455,13 @@ public final class NetPump {
       {
         let localIdsn = box.pipe.session.localIdsn
         let peerIdsn = box.pipe.session.peerIdsn
+        let passive = info.passive
         let armed = table.withConnection(connectionId) { conn in
-          conn.armJoinedPassive(localIdsn: localIdsn, peerIdsn: peerIdsn) && conn.installScheduler()
+          let arm =
+            passive
+            ? conn.armJoinedPassive(localIdsn: localIdsn, peerIdsn: peerIdsn)
+            : conn.armJoinedSubflow(localIdsn: localIdsn, peerIdsn: peerIdsn)
+          return arm && conn.installScheduler()
         } ?? false
         guard armed else { return }
         let nextSubflow = (box.subflows.map { $0.subflow }.max() ?? 0) + 1
@@ -446,7 +469,9 @@ public final class NetPump {
           session: sessionId, connection: connectionId, subflow: nextSubflow,
           mss: UInt64(max(1, info.mss)))
         {
-          if info.backup == true {
+          // The backup bit is the JOINING host's request about data the
+          // OTHER side sends — it binds the receiver's scheduler only.
+          if passive, info.backup == true {
             sessions[sessionId]?.pipe.setBackup(nextSubflow, true)
           }
         }
@@ -456,8 +481,8 @@ public final class NetPump {
     }
     if let keys = info.keys {
       let session = MpSession(
-        role: .responder, localKey: keys.localKey, peerKey: keys.peerKey,
-        entropy: sessionEntropy())
+        role: info.passive ? .responder : .initiator, localKey: keys.localKey,
+        peerKey: keys.peerKey, entropy: sessionEntropy())
       let sessionId = addSession(session)
       let armed = table.withConnection(connectionId) { conn in
         conn.installScheduler()
@@ -467,6 +492,7 @@ public final class NetPump {
         session: sessionId, connection: connectionId, subflow: 1, mss: UInt64(max(1, info.mss)))
     }
   }
+
 
   // MARK: - Listener integration
 

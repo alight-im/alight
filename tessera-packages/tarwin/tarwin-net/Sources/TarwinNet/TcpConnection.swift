@@ -650,13 +650,21 @@ public struct TcpConnection: ~Copyable {
   public var multipathSessionKeys: (localKey: UInt64, peerKey: UInt64)? {
     multipath?.sessionKeys ?? mpPassive?.sessionKeys
   }
+  /// True when this connection is the passive side of a multipath
+  /// negotiation (accepted through a listener).
+  public var multipathIsPassive: Bool { mpPassive != nil || mpJoinPassive != nil }
   /// Joined-subflow session keys from the validated passive join, nil for
   /// first subflows and non-multipath connections. Joined subflows share
   /// the session's keys — this is how composition correlates them to the
   /// existing session object.
   public var multipathJoinSessionKeys: (localKey: UInt64, peerKey: UInt64)? {
-    guard let mpJoinPassive, mpJoinPassive.outcome == .joined else { return nil }
-    return (localKey: mpJoinPassive.localKey, peerKey: mpJoinPassive.peerKey)
+    if let mpJoinPassive, mpJoinPassive.outcome == .joined {
+      return (localKey: mpJoinPassive.localKey, peerKey: mpJoinPassive.peerKey)
+    }
+    if let mpJoin, case .joined = mpJoin.outcome {
+      return mpJoin.sessionKeys
+    }
+    return nil
   }
   /// The handshake's key derivations once negotiated; composition feeds
   /// these to the token/idsn-indexed session layer.
