@@ -1676,6 +1676,9 @@ let hostSuiteEntries: [HostSuiteEntry] = [
     "network.ipv6", suite: "network", package: "tarwin-net/ipv6",
     filter: "TarwinNetIPv6Tests", relatedCases: ["net.ipv6"]),
   HostSuiteEntry(
+    "network.tcp-core", suite: "network", package: "tarwin-net/tcp",
+    filter: "TarwinTCPTests", relatedCases: ["net.packetdrill"]),
+  HostSuiteEntry(
     "power.thermal-propagation", suite: "power", package: "tarwin-power/thermal",
     filter: "TarwinThermalTests", relatedCases: ["power.thermal"]),
   HostSuiteEntry(
