@@ -340,7 +340,7 @@ public final class NetPump {
     guard let box = sessions[session], table.withConnection(id, { _ in true }) == true,
       connectionSession[id] == nil
     else { return false }
-    box.pipe.addSubflow(subflow, mss: mss)
+    box.pipe.addSubflow(subflow, mss: mss, first: subflow == 1)
     box.subflows.append((subflow: subflow, connection: id))
     connectionSession[id] = (session: session, subflow: subflow)
     return true
@@ -424,6 +424,81 @@ public final class NetPump {
   /// connection ids, sessions are the data surface.
   public func sessionFor(connection id: UInt64) -> UInt64? {
     connectionSession[id]?.session
+  }
+
+  /// Emit one multipath control body on every subflow of the session.
+  /// Shared transport for the address-management and priority signals.
+  @discardableResult
+  private func emitSessionControl(
+    _ session: UInt64, body: [UInt8], at now: UInt64, publish: (NetEgress) -> Bool
+  ) -> Bool {
+    guard let box = sessions[session] else { return false }
+    var any = false
+    for entry in box.subflows {
+      guard let ctx = egressContext(entry.connection) else { continue }
+      let sent = table.withConnection(entry.connection) { conn in
+        conn.sendMultipathControl(body: body) { wire in
+          self.emitPacket(entry.connection, now, ctx.flow, ctx.background, wire, publish)
+        }
+      } ?? false
+      if sent { any = true }
+      rearm(entry.connection)
+    }
+    return any
+  }
+
+  /// Advertise one local address to the session peer (RFC 8684 §3.4.1):
+  /// ADD_ADDR with the HMAC proof over id/address/port, emitted on every
+  /// subflow. The address id is session-scoped — composition allocates
+  /// from the session's own numbering and keeps it stable for removal.
+  @discardableResult
+  public func advertiseAddress(
+    session: UInt64, id: UInt8, address: [UInt8], port: UInt16?, at now: UInt64,
+    publish: (NetEgress) -> Bool
+  ) -> Bool {
+    guard let box = sessions[session] else { return false }
+    let keys = (localKey: box.pipe.session.localKey, peerKey: box.pipe.session.peerKey)
+    let hmac = mpAddAddrHmac(
+      ownKey: keys.localKey, peerKey: keys.peerKey, addressId: id, address: address, port: port,
+      sha256: TarwinNet.sha256)
+    let body = MpAddAddr(
+      echoing: false, addressId: id, address: address, port: port, truncatedHmac: hmac
+    ).encode()
+    return emitSessionControl(session, body: body, at: now, publish: publish)
+  }
+
+  /// Tell the peer how to treat one subflow for data IT sends (RFC 8684
+  /// §3.3.4): MP_PRIO emitted on the subflow itself. Composition's policy
+  /// decides which subflows are backup — the pump only carries the signal.
+  @discardableResult
+  public func markSubflowPriority(
+    session: UInt64, subflow: UInt64, backup: Bool, at now: UInt64,
+    publish: (NetEgress) -> Bool
+  ) -> Bool {
+    guard let box = sessions[session],
+      let entry = box.subflows.first(where: { $0.subflow == subflow }),
+      let ctx = egressContext(entry.connection)
+    else { return false }
+    let body = MpPrio(backup: backup).encode()
+    let sent = table.withConnection(entry.connection) { conn in
+      conn.sendMultipathControl(body: body) { wire in
+        self.emitPacket(entry.connection, now, ctx.flow, ctx.background, wire, publish)
+      }
+    } ?? false
+    rearm(entry.connection)
+    return sent
+  }
+
+  /// Withdraw addresses (RFC 8684 §3.4.2): REMOVE_ADDR carries no proof —
+  /// the ids themselves are the whole option. Subflows using a removed
+  /// address die by the peer's MP_TCPRST or ordinary close, not here.
+  @discardableResult
+  public func removeAddress(
+    session: UInt64, ids: [UInt8], at now: UInt64, publish: (NetEgress) -> Bool
+  ) -> Bool {
+    guard !ids.isEmpty else { return false }
+    return emitSessionControl(
+      session, body: MpRemoveAddr(addressIds: ids).encode(), at: now, publish: publish)
   }
 
   /// Emit MP_FASTCLOSE on every subflow of the session. Composition then

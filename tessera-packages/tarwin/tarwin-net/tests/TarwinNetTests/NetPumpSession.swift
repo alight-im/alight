@@ -588,3 +588,88 @@ final class NetPumpSessionFinTests: XCTestCase {
     XCTAssertTrue(pump.sessionFinished(session))
   }
 }
+
+// MARK: - address management
+
+final class NetPumpAddressTests: XCTestCase {
+  private let clientKey: UInt64 = 0x1111_2222_3333_4444
+  private let serverKey: UInt64 = 0xaaaa_bbbb_cccc_dddd
+
+  private func boundSession(_ pump: NetPump) -> (id: UInt64, session: UInt64)? {
+    let path = TcpPath(
+      local: [192, 0, 2, 2], remote: [192, 0, 2, 1], localPort: 0x8144, remotePort: 80,
+      mtu: 1500)!
+    guard let conn = TcpConnection(
+      path: path, initialSequence: 1000, receiveBytes: 65536, retries: 3,
+      multipathKey: clientKey)
+    else { return nil }
+    guard let id = pump.add(conn) else { return nil }
+    let sink = Sink()
+    pump.connect(id, at: 0) { e in sink.publish(e) }
+    let body = MpCapable(
+      version: 1, flags: MpCapable.flagHmacSha256, senderKey: serverKey, receiverKey: nil,
+      dataLevelLength: nil
+    ).encode(role: .synAck, checksum: false)
+    var options: [UInt8] = [2, 4, 5, 0xb4, 30, UInt8(2 + body.count)] + body
+    while options.count % 4 != 0 { options.append(1) }
+    let synAck = tcpSegment(wire(70, [], flags: 18, options: options, ack: 1001, window: 60000))!
+    XCTAssertTrue(pump.input(synAck, at: 1))
+    guard let session = pump.sessionFor(connection: id) else { return nil }
+    return (id, session)
+  }
+
+  func testAdvertiseAddressEmitsHmacProvenAddAddr() {
+    let pump = NetPump(capacity: 4)
+    pump.automaticSessions = true
+    guard let (_, session) = boundSession(pump) else { return XCTFail("no session") }
+    let sink = Sink()
+    XCTAssertTrue(
+      pump.advertiseAddress(session: session, id: 3, address: [192, 0, 2, 99], port: nil, at: 5) {
+        e in sink.publish(e)
+      })
+    guard let packet = sink.packets.first, let segment = tcpSegment(packet.bytes),
+      let opt = segment.options.multipath.first(where: { $0.subtype == 3 }),
+      let decoded = MpAddAddr.decode(opt.body[...])
+    else { return XCTFail("no ADD_ADDR on wire") }
+    XCTAssertEqual(decoded.addressId, 3)
+    XCTAssertEqual(decoded.address, [192, 0, 2, 99])
+    XCTAssertNil(decoded.port)
+    XCTAssertFalse(decoded.echoing)
+    // the proof validates exactly as the peer would validate it
+    let expect = mpAddAddrHmac(
+      ownKey: clientKey, peerKey: serverKey, addressId: 3, address: [192, 0, 2, 99], port: nil,
+      sha256: TarwinNet.sha256)
+    XCTAssertEqual(decoded.truncatedHmac, expect)
+  }
+
+  func testRemoveAddressEmitsIds() {
+    let pump = NetPump(capacity: 4)
+    pump.automaticSessions = true
+    guard let (_, session) = boundSession(pump) else { return XCTFail("no session") }
+    let sink = Sink()
+    XCTAssertTrue(pump.removeAddress(session: session, ids: [3, 4], at: 5) { e in sink.publish(e) })
+    guard let packet = sink.packets.first, let segment = tcpSegment(packet.bytes),
+      let opt = segment.options.multipath.first(where: { $0.subtype == 4 }),
+      let decoded = MpRemoveAddr.decode(opt.body[...])
+    else { return XCTFail("no REMOVE_ADDR on wire") }
+    XCTAssertEqual(decoded.addressIds, [3, 4])
+  }
+}
+
+extension NetPumpAddressTests {
+  func testMarkSubflowPriorityEmitsPrioOnThatSubflow() {
+    let pump = NetPump(capacity: 4)
+    pump.automaticSessions = true
+    guard let (_, session) = boundSession(pump) else { return XCTFail("no session") }
+    let sink = Sink()
+    XCTAssertTrue(
+      pump.markSubflowPriority(session: session, subflow: 1, backup: true, at: 5) {
+        e in sink.publish(e)
+      })
+    guard let packet = sink.packets.first, let segment = tcpSegment(packet.bytes),
+      let opt = segment.options.multipath.first(where: { $0.subtype == 5 }),
+      let decoded = MpPrio.decode(opt.body[...])
+    else { return XCTFail("no MP_PRIO on wire") }
+    XCTAssertTrue(decoded.backup)
+  }
+}
