@@ -101,6 +101,36 @@ public struct KernelLogRingView: @unchecked Sendable {
   }
 }
 
+/// The logger service's composed end of the mapped canonical kernel log
+/// ring. The value binds the untrusted shared view to the service cursor and
+/// always resumes that cursor from the ring's published tail, so a
+/// replacement logger does not replay entries its predecessor released. It
+/// owns no mapping; the service keeps the Memory object mapping alive for
+/// exactly the time it uses this value.
+public struct KernelLogServiceRing: ~Copyable {
+  public let view: KernelLogRingView
+  public private(set) var drain: KernelLogDrain
+
+  /// Take `mapping` as the canonical kernel log ring. Nil when its
+  /// self-describing header or geometry is not a version-1 log ring.
+  public init?(mapping: UnsafeMutableRawBufferPointer) {
+    guard let view = KernelLogRingView(mapping: mapping),
+      let drain = KernelLogDrain(capacity: view.capacity, consumed: view.tail())
+    else { return nil }
+    self.view = view
+    self.drain = drain
+  }
+
+  /// Take at most one entry. Validation and sink backpressure are completed
+  /// before the shared tail moves, so malformed or undelivered evidence is
+  /// never skipped silently.
+  public mutating func step(sink: (borrowing KernelLogEntry) -> Bool) -> KernelLogDrainResult {
+    drain.step(
+      head: view.head(), copyByte: { view.copyByte($0, $1) }, sink: sink,
+      releaseTail: { view.releaseTail($0) })
+  }
+}
+
 public enum KernelLogWriteResult: Equatable, Sendable {
   /// The log list does not record this category and level.
   case filtered
