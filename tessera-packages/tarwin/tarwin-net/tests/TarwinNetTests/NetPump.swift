@@ -672,6 +672,75 @@ final class NetPumpWireTests: XCTestCase {
     XCTAssertEqual(wireInput(pump, packet, at: 5), .icmpError(.mtuReduced(460)))
   }
 
+
+  // MARK: - Fragment reassembly in the wire path
+
+  private func fragment4(_ packet: [UInt8], sizes: [Int]) -> [[UInt8]] {
+    var out: [[UInt8]] = []
+    var offset = 0
+    for (i, size) in sizes.enumerated() {
+      var f = Array(packet[0..<20])
+      let last = i == sizes.count - 1
+      let end = last ? packet.count - 20 : offset + size
+      f.append(contentsOf: packet[20 + offset..<20 + end])
+      putWord(&f, 2, UInt32(f.count))
+      putWord(&f, 6, UInt32((offset / 8) | (last ? 0 : 0x2000)))
+      putWord(&f, 10, 0)
+      putWord(&f, 10, 0xffff ^ sumBytes(f, 0, 20, 0))
+      out.append(f)
+      offset = end
+    }
+    return out
+  }
+
+  func testFragmentedDatagramReassemblesIntoMailbox() {
+    let pump = NetPump(capacity: 4)
+    var binding = UdpEndpoint(process: 7, family: .v4, port: 9, limit: 1)
+    binding.local = local
+    let box = UdpMailbox(koid: 99, binding: binding, interface: 5, epoch: 9, packets: 2, bytes: 4096)!
+    pump.addMailbox(box)
+    // A 200-byte datagram fragmented into two pieces — offsets must be
+    // 8-aligned, so 96 + rest.
+    let inbound = UdpRoute(
+      family: .v4, source: peer, destination: local, sourcePort: 0x1234, destinationPort: 9,
+      hops: 64, mtu: 1500)
+    guard case .packet(let ip) = udpOutput(inbound, [UInt8](repeating: 3, count: 200))
+    else { return XCTFail() }
+    // Give both fragments the same nonzero identification.
+    var tagged = ip
+    tagged[4] = 0xab
+    tagged[5] = 0xcd
+    // Recompute the header checksum after tagging.
+    tagged[10] = 0
+    tagged[11] = 0
+    var sum: UInt32 = 0
+    for i in stride(from: 0, to: 20, by: 2) {
+      sum += UInt32(tagged[i]) << 8 | UInt32(tagged[i + 1])
+    }
+    while sum >> 16 != 0 { sum = (sum & 0xffff) + (sum >> 16) }
+    let check = 0xffff ^ sum
+    tagged[10] = UInt8(check >> 8)
+    tagged[11] = UInt8(check & 0xff)
+    let fragments = fragment4(tagged, sizes: [96, 0])
+    XCTAssertEqual(fragments.count, 2)
+    XCTAssertEqual(wireInput(pump, fragments[0], at: 10), .fragmentBuffered)
+    XCTAssertEqual(box.count, 0)
+    // Completing fragment: the datagram reassembles and demuxes in one pass.
+    XCTAssertEqual(wireInput(pump, fragments[1], at: 11), .datagram(.queued))
+    XCTAssertEqual(box.count, 1)
+  }
+
+  func testUnfragmentedTrafficUnaffected() {
+    let pump = NetPump(capacity: 4)
+    let id = pump.add(connection())!
+    let sink = BoxSink()
+    pump.connect(id, at: 0) { e in sink.publish(e) }
+    let syn = tcpSegment(wire(70, [], flags: 18, ack: 1001, window: 64))!
+    XCTAssertTrue(pump.input(syn, at: 1))
+    let ack = wire(71, [], flags: 16, ack: 1001, window: 64)
+    XCTAssertEqual(wireInput(pump, ack, at: 2), .connection)
+  }
+
   func testUnknownProtocolUndeliverableGarbageMalformed() {
     let pump = NetPump(capacity: 4)
     let gre = v4Wrap(47, [0, 0, 0, 0], src: peer, dst: local)
