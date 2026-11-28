@@ -761,6 +761,10 @@ public final class NetPump {
     mailboxes[mailbox.koid] = mailbox
   }
 
+  /// Live lookup for composition seams resolving endpoint objects to
+  /// their mailboxes.
+  public func mailbox(_ koid: UInt64) -> UdpMailbox? { mailboxes[koid] }
+
   public func removeMailbox(_ koid: UInt64) {
     mailboxes[koid] = nil
     mailboxOrder.removeAll { $0 == koid }
