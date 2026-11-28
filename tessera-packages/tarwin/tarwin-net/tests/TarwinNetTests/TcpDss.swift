@@ -1,0 +1,160 @@
+import XCTest
+
+@testable import TarwinNet
+
+final class TcpDssTests: XCTestCase {
+  private let clientKey: UInt64 = 0x1111_2222_3333_4444
+  private let serverKey: UInt64 = 0xaaaa_bbbb_cccc_dddd
+  private var clientIdsn: UInt64 { mptcpIdsn(clientKey, sha256: TarwinNet.sha256) }
+  private var serverIdsn: UInt64 { mptcpIdsn(serverKey, sha256: TarwinNet.sha256) }
+
+  private final class Box {
+    var connection: TcpConnection?
+    var captured: [[UInt8]] = []
+  }
+  private func mpOption(_ body: [UInt8]) -> [UInt8] {
+    [30, UInt8(2 + body.count)] + body
+  }
+  /// Established client connection: handshake with honest server, third ACK sent.
+  private func open(_ box: Box) {
+    let synAckBody = MpCapable(
+      version: 1, flags: MpCapable.flagHmacSha256, senderKey: serverKey, receiverKey: nil,
+      dataLevelLength: nil
+    ).encode(role: .synAck, checksum: false)
+    var options: [UInt8] = [2, 4, 5, 0xb4]
+    options += mpOption(synAckBody)
+    while options.count % 4 != 0 { options.append(1) }
+    let synAckBytes = wire(70, [], flags: 18, options: options, ack: 1001, window: 60000)
+    let synAck = tcpSegment(synAckBytes)!
+    let path = TcpPath(
+      local: synAck.destination, remote: synAck.source, localPort: synAck.destinationPort,
+      remotePort: synAck.sourcePort, mtu: 1500)!
+    box.connection = TcpConnection(
+      path: path, initialSequence: 1000, receiveBytes: 65536, retries: 3,
+      multipathKey: clientKey)!
+    XCTAssertTrue(box.connection?.connect(at: 0) { _ in true } == true)
+    XCTAssertTrue(box.connection?.input(synAck, at: 1) { _ in true } == true)
+    // absorb the handshake third ack
+    _ = box.connection?.pump(at: 2) { _ in true }
+  }
+
+  func testDataSegmentsCarryLinearMapping() {
+    let box = Box()
+    open(box)
+    XCTAssertEqual(box.connection?.multipathOutcome, .capable(checksum: false))
+    var segments: [TcpSegment] = []
+    let written = box.connection?.write([UInt8](repeating: 7, count: 100)[...], at: 3) {
+      segments.append(tcpSegment($0)!)
+      return true
+    }
+    XCTAssertEqual(written, 100)
+    XCTAssertFalse(segments.isEmpty)
+    let first = segments[0]
+    guard let mp = first.options.multipath.first(where: { $0.subtype == 2 }),
+      let dss = DssOption.decode(mp.body, checksumNegotiated: false)
+    else { return XCTFail("no DSS on data segment") }
+    // linear mapping: first payload byte is subflow seq 1001, dsn = client idsn
+    XCTAssertEqual(dss.subflowSequence, 1001)
+    XCTAssertEqual(dss.dataSequence, clientIdsn)
+    XCTAssertEqual(dss.dataLevelLength, UInt16(first.payload.count))
+    // data ack rides along, starting at the peer idsn
+    XCTAssertEqual(dss.dataAck, serverIdsn)
+  }
+
+  func testMappingAdvancesWithSubflowSequence() {
+    let box = Box()
+    open(box)
+    var segments: [TcpSegment] = []
+    _ = box.connection?.write([UInt8](repeating: 7, count: 100)[...], at: 3) {
+      segments.append(tcpSegment($0)!)
+      return true
+    }
+    _ = box.connection?.write([UInt8](repeating: 8, count: 100)[...], at: 4) {
+      segments.append(tcpSegment($0)!)
+      return true
+    }
+    XCTAssertEqual(segments.count, 2)
+    guard let second = segments.last,
+      let mp = second.options.multipath.first(where: { $0.subtype == 2 }),
+      let dss = DssOption.decode(mp.body, checksumNegotiated: false)
+    else { return XCTFail() }
+    XCTAssertEqual(dss.dataSequence, clientIdsn &+ 100)
+  }
+
+  func testIncomingMappingAdvancesDataAck() {
+    let box = Box()
+    open(box)
+    // server sends 50 bytes at its first data position with linear DSS:
+    // subflow seq 71 (syn consumed 70+1), dsn = server idsn
+    let dss = DssOption(
+      dataAck: clientIdsn, dataSequence: serverIdsn, subflowSequence: 71,
+      dataLevelLength: 50, checksum: nil, dataFin: false)
+    let body = dss.encode(ack64: false, dsn64: false)
+    var options = mpOption(body)
+    while options.count % 4 != 0 { options.append(1) }
+    let payload = [UInt8](repeating: 9, count: 50)
+    let segment = tcpSegment(wire(71, payload, flags: 16, options: options, ack: 1001, window: 60000))!
+    XCTAssertTrue(box.connection?.input(segment, at: 5) { _ in true } == true)
+    XCTAssertEqual(box.connection?.multipathDataAckSent, serverIdsn &+ 50)
+    // the peer's data ack of our first byte positions is captured
+    XCTAssertEqual(box.connection?.multipathDataAcked, clientIdsn)
+  }
+
+  func testNonLinearMappingIgnored() {
+    let box = Box()
+    open(box)
+    // mapping with wrong ssn (not the segment's sequence) is ignored
+    let dss = DssOption(
+      dataAck: clientIdsn, dataSequence: serverIdsn, subflowSequence: 999,
+      dataLevelLength: 50, checksum: nil, dataFin: false)
+    let body = dss.encode(ack64: false, dsn64: false)
+    var options = mpOption(body)
+    while options.count % 4 != 0 { options.append(1) }
+    let segment = tcpSegment(
+      wire(71, [UInt8](repeating: 9, count: 50), flags: 16, options: options, ack: 1001, window: 60000))!
+    XCTAssertTrue(box.connection?.input(segment, at: 5) { _ in true } == true)
+    XCTAssertEqual(box.connection?.multipathDataAckSent, serverIdsn)
+  }
+
+  func testRetransmissionCarriesSameMapping() {
+    let box = Box()
+    open(box)
+    var first: TcpSegment?
+    _ = box.connection?.write([UInt8](repeating: 7, count: 100)[...], at: 3) {
+      first = tcpSegment($0)
+      return true
+    }
+    // force retransmission: pump past the rto without any ack
+    var second: TcpSegment?
+    _ = box.connection?.pump(at: 5_000_000_000) {
+      second = tcpSegment($0)
+      return true
+    }
+    guard let first, let second else { return XCTFail("no retransmission") }
+    func mapping(_ s: TcpSegment) -> DssOption? {
+      guard let mp = s.options.multipath.first(where: { $0.subtype == 2 }) else { return nil }
+      return DssOption.decode(mp.body, checksumNegotiated: false)
+    }
+    XCTAssertEqual(mapping(first)?.dataSequence, mapping(second)?.dataSequence)
+    XCTAssertEqual(mapping(first)?.subflowSequence, mapping(second)?.subflowSequence)
+  }
+
+  func testPlainTcpCarriesNoDss() {
+    // no multipath key: ordinary connection has no DSS anywhere
+    let synAckBytes = wire(70, [], flags: 18, options: [2, 4, 5, 0xb4], ack: 1001, window: 60000)
+    let synAck = tcpSegment(synAckBytes)!
+    let path = TcpPath(
+      local: synAck.destination, remote: synAck.source, localPort: synAck.destinationPort,
+      remotePort: synAck.sourcePort, mtu: 1500)!
+    var c = TcpConnection(path: path, initialSequence: 1000, receiveBytes: 65536, retries: 3)!
+    XCTAssertTrue(c.connect(at: 0) { _ in true })
+    XCTAssertTrue(c.input(synAck, at: 1) { _ in true })
+    var captured: TcpSegment?
+    _ = c.write([UInt8](repeating: 7, count: 100)[...], at: 3) {
+      captured = tcpSegment($0)
+      return true
+    }
+    XCTAssertNotNil(captured)
+    XCTAssertTrue(captured?.options.multipath.isEmpty == true)
+  }
+}

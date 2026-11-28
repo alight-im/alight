@@ -250,6 +250,18 @@ public struct TcpConnection: ~Copyable {
   private var multipath: MpHandshake?
   /// Passive-side negotiation when accepted through a multipath listener.
   private var mpPassive: MpResponder?
+  /// DSS single-subflow data plane (RFC 8684 §3.3). On the first subflow
+  /// connection-level order is the subflow's own order, so mappings are
+  /// linear: dsn = idsn + (seq - dataBase). The session scheduler takes
+  /// over this arithmetic when MP_JOIN adds subflows — the wire image the
+  /// peer sees is identical either way.
+  private var mpSendBase: UInt32 = 0, mpRecvBase: UInt32 = 0
+  /// Next expected connection position on receive, and the highest the
+  /// peer has data-acknowledged on send. Both start at the respective
+  /// IDSns once negotiation completes.
+  private var mpRecvTip: UInt64 = 0, mpSendAcked: UInt64 = 0
+  private var mpSendIdsn: UInt64 = 0, mpRecvIdsn: UInt64 = 0
+  private var mpChecksum = false
   /// The negotiated MP_CAPABLE ACK option is owed once, on the first pure
   /// ACK after the handshake completes.
   private var mpAckOwed = false
@@ -265,6 +277,7 @@ public struct TcpConnection: ~Copyable {
     if control == .prague { prague = PragueControl(initialCwndSegments: 2) }
     if control == .bbr { bbr = BbrControl(mss: max(1, path.mss)) }
     if let multipathKey { multipath = MpHandshake(key: multipathKey) }
+    mpSendBase = initialSequence &+ 1
     roundSeq = initialSequence
     self.path = path
     next = initialSequence
@@ -286,6 +299,8 @@ public struct TcpConnection: ~Copyable {
     multipathResponder: MpResponder? = nil
   ) {
     mpPassive = multipathResponder
+    mpSendBase = localNext
+    mpRecvBase = peer.sequence &+ 1
     if control == .prague { prague = PragueControl(initialCwndSegments: 2) }
     if control == .bbr { bbr = BbrControl(mss: max(1, path.mss)) }
     roundSeq = localNext
@@ -410,6 +425,13 @@ public struct TcpConnection: ~Copyable {
       let body = multipath?.ackOptionBody()
     {
       opts += [30, UInt8(2 + body.count)] + body
+    } else if mpSendIdsn != 0, flags & 2 == 0,
+      let dss = dssBytes(seq: seq, payloadBytes: data.count)
+    {
+      // DSS rides data and pure control segments alike: the data ack must
+      // flow even when there is nothing to map. Option room is bounded —
+      // the 40-byte option ceiling rarely binds with timestamps present.
+      if opts.count + dss.count <= 40 { opts += dss }
     }
     // Post-handshake: ACE rides every segment in AccECN mode, and L4S data
     // leaves as ECT(1). Pure control segments carry the field too — CE
@@ -420,11 +442,94 @@ public struct TcpConnection: ~Copyable {
       seq, ack.next, flags | ecnFlags, min(65535, ack.window >> receiveShift), opts, data,
       ae: accurate && ace & 4 != 0, mark: accurate ? .ect1 : nil)
   }
+  /// Fix the data-plane constants once negotiation completed. Idempotent.
+  private mutating func armMultipath(_ p: TcpSegment) {
+    let outcome = multipath?.outcome ?? mpPassive?.outcome
+    guard case .capable(let checksum) = outcome else { return }
+    guard mpSendIdsn == 0 else { return }
+    let localIdsn = multipath?.localIdsn ?? mpPassive?.localIdsn
+    let peerIdsn = multipath?.peerIdsn ?? mpPassive?.peerIdsn
+    guard let localIdsn, let peerIdsn else { return }
+    mpSendIdsn = localIdsn
+    mpRecvIdsn = peerIdsn
+    mpChecksum = checksum
+    mpRecvTip = peerIdsn
+    mpSendAcked = localIdsn
+    if multipath != nil { mpRecvBase = p.sequence &+ 1 }
+  }
+  /// Connection-level sequence of a subflow position, linear on the first
+  /// subflow. nil when not capable.
+  private func mpDsn(forSubflowSeq seq: UInt32) -> UInt64? {
+    guard mpSendIdsn != 0 else { return nil }
+    return mpSendIdsn &+ UInt64(seq &- mpSendBase)
+  }
+  /// The DSS option bytes for an outgoing segment: mapping when it carries
+  /// payload, always the current data acknowledgment. nil when the data
+  /// plane is not armed.
+  private func dssBytes(seq: UInt32, payloadBytes: Int) -> [UInt8]? {
+    guard mpSendIdsn != 0 else { return nil }
+    let mapping = payloadBytes > 0
+    let dss = DssOption(
+      dataAck: mpRecvTip,
+      dataSequence: mapping ? mpDsn(forSubflowSeq: seq) : nil,
+      subflowSequence: mapping ? seq : nil,
+      dataLevelLength: mapping ? UInt16(payloadBytes) : nil,
+      checksum: nil, dataFin: false)
+    // 64-bit widths once either space outgrows 32 bits; 32-bit otherwise.
+    let ack64 = mpRecvTip > UInt64(UInt32.max)
+    let dsn64 = (mpDsn(forSubflowSeq: seq) ?? 0) > UInt64(UInt32.max)
+    let body = dss.encode(ack64: ack64, dsn64: dsn64)
+    return [30, UInt8(2 + body.count)] + body
+  }
+  /// Parse and apply the peer's DSS: advance our send acknowledgment and
+  /// validate the receive mapping's linearity. False on a wire violation
+  /// the connection cannot continue — composition treats it as fallback
+  /// input, never a reset (RFC 8684 leaves the fallback decision open;
+  /// continuing as plain TCP on the same subflow is the safe reading for
+  /// the first-subflow case).
+  /// Widen a 32-bit wire value against a reference position: the high bits
+  /// of the reference complete it, wrapping at the half-space boundary as
+  /// in TCP sequence arithmetic.
+  private func expandDss32(_ wire: UInt64, reference: UInt64) -> UInt64 {
+    var v = (reference & ~UInt64(0xffff_ffff)) | (wire & 0xffff_ffff)
+    if v > reference, v - reference > 0x8000_0000 { v = v &- 0x1_0000_0000 }
+    else if reference > v, reference - v > 0x8000_0000 { v = v &+ 0x1_0000_0000 }
+    return v
+  }
+  private mutating func inputDss(_ p: TcpSegment) {
+    guard mpSendIdsn != 0 else { return }
+    guard let mp = p.options.multipath.first(where: { $0.subtype == 2 }) else { return }
+    guard let dss = DssOption.decode(mp.body, checksumNegotiated: mpChecksum) else { return }
+    // Widths come from the flags octet; 32-bit values widen against the
+    // positions they acknowledge or map.
+    let flags = mp.body.count > 1 ? mp.body[mp.body.index(mp.body.startIndex, offsetBy: 1)] : 0
+    if let ack = dss.dataAck {
+      let full = flags & DssOption.flagAck64 != 0 ? ack : expandDss32(ack, reference: mpSendAcked)
+      if full >= mpSendAcked { mpSendAcked = full }
+    }
+    guard let dsn = dss.dataSequence, let ssn = dss.subflowSequence else { return }
+    // Linearity check: the mapping must be the linear one of the first
+    // subflow. A nonlinear mapping means the peer is scheduling across
+    // subflows we do not have — out of scope for this plane, ignored.
+    guard ssn == p.sequence else { return }
+    let expected = mpRecvIdsn &+ UInt64(ssn &- mpRecvBase)
+    let fullDsn = flags & DssOption.flagDsn64 != 0 ? dsn : expandDss32(dsn, reference: expected)
+    guard fullDsn == expected else { return }
+    guard let length = dss.dataLevelLength else { return }
+    // The connection tip advances only for bytes the subflow accepted in
+    // order: drops, PAWS rejects and overlaps never data-acknowledge.
+    guard delta(p.sequence, rx.acknowledgement.next) == 0 else { return }
+    if expected == mpRecvTip { mpRecvTip = mpRecvTip &+ UInt64(length) }
+  }
+
   /// Negotiated multipath state, nil when the endpoint never asked.
   public var multipathOutcome: MpHandshake.Outcome? { multipath?.outcome ?? mpPassive?.outcome }
   /// The handshake's key derivations once negotiated; composition feeds
   /// these to the token/idsn-indexed session layer.
   public var multipathHandshake: MpHandshake? { multipath }
+  /// Data-plane counters for composition/tests: connection positions.
+  public var multipathDataAckSent: UInt64 { mpRecvTip }
+  public var multipathDataAcked: UInt64 { mpSendAcked }
 
   private var localTimestamp: UInt32? {
     timestampOffset.map { $0 &+ UInt32(truncatingIfNeeded: clock / 1_000_000) }
@@ -542,6 +647,7 @@ public struct TcpConnection: ~Copyable {
   }
   private mutating func establish(_ p: TcpSegment) {
     if let f = flights.first, f.retries > 0 { rto = max(rto, 3_000_000_000) }
+    armMultipath(p)
     una = next
     wl1 = p.sequence
     wl2 = p.ack
@@ -711,6 +817,7 @@ public struct TcpConnection: ~Copyable {
       recent = stamp
       recentAt = now
     }
+    inputDss(p)
     if advance == 0, len == 0, p.ack == una, una != next, !flights.isEmpty, peerWindow > 0 {
       // RFC 5681 duplicate acknowledgment. The third one fast-retransmits
       // the oldest outstanding flight at the next pump and opens recovery.
