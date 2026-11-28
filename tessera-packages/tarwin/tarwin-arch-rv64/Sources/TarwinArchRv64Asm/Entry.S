@@ -1691,6 +1691,33 @@ tarwin_sbi_hsm_stop:
     ecall
     ret
 
+/* SBI 2.0 SRST, the machine's terminal shutdown/reset transition. The
+ * probe is BASE probe_extension for the ASCII extension word SRST. The
+ * reset call itself is intentionally a thin exact ECALL: a successful
+ * shutdown or reboot does not return to this kernel instance, while a
+ * failure returns the SBI error word unchanged for the power machine's
+ * recovery path. The fence makes the caller's device-quiescing stores
+ * visible to firmware before the request; dependency ordering and hart
+ * stopping are power-composition work. */
+.globl tarwin_sbi_srst_present
+tarwin_sbi_srst_present:
+    li a0, 0x53525354             /* SRST */
+    li a7, 16                     /* SBI base */
+    li a6, 3                      /* probe_extension */
+    ecall
+    seqz a0, a0
+    snez a1, a1
+    and a0, a0, a1
+    ret
+
+.globl tarwin_sbi_system_reset
+tarwin_sbi_system_reset:
+    fence rw, rw
+    li a7, 0x53525354             /* SRST */
+    li a6, 0                      /* sbi_system_reset */
+    ecall
+    ret
+
 /* Firmware idle states (Tarwin sections 12.7 and 26.1; decision AR-061).
  *
  * SBI HSM hart_suspend puts the calling hart in a state the platform
