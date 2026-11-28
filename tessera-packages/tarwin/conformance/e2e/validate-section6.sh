@@ -2,8 +2,8 @@
 # Run the section 6 end-to-end validations as one matrix on one snapshot of
 # the tree: the bootless kernel and signed-W0 artifact checks, the boot-boundary
 # boots of run.sh, tarboot's section 6.2/6.6 handoff scenarios, the section
-# 6.3/6.5 slot scenarios, the soft-reboot probe of section 6.4 rule 3, and
-# the recovery boot-set probe of section 6.5 rule 4.
+# 6.3 configuration admission and slot scenarios, the soft-reboot probe of
+# section 6.4 rule 3, and the recovery boot-set probe of section 6.5 rule 4.
 #
 #   validate-section6.sh <work directory> [--print-plan] [--only=<area>[,<area>...]] [aarch64|x64|rv64]...
 #
@@ -67,6 +67,9 @@ boot-chain	qemu	x64	run	boundary-boots
 boot-chain	qemu	rv64	run	boundary-boots
 boot-config	soc	aarch64	run	tarboot-boot-path-test-kernel
 boot-config	soc	rv64	run	tarboot-boot-path-test-kernel
+boot-config	uefi	aarch64	run	tarboot-boot-path-test-kernel
+boot-config	uefi	x64	run	tarboot-boot-path-test-kernel
+boot-config	uefi	rv64	run	tarboot-boot-path-test-kernel
 handoff	soc	aarch64	run	tarboot-boot-path-test-kernel
 handoff	soc	rv64	run	tarboot-boot-path-test-kernel
 handoff	uefi	aarch64	run	tarboot-boot-path-test-kernel
