@@ -498,6 +498,9 @@ public struct SwiftPMDriver: Sendable {
       arguments += ["--target", target]
     }
     arguments += ["--scratch-path", derivedData(for: request).path]
+    if request.indexStoreDisabled {
+      arguments.append("--disable-index-store")
+    }
     if !request.automaticallyResolveDependencies {
       arguments += Self.resolutionPinningFlags
     }
@@ -564,6 +567,9 @@ public struct SwiftPMDriver: Sendable {
       arguments += ["--enable-code-coverage"]
     }
     arguments += ["--scratch-path", derivedData(for: request).path]
+    if request.indexStoreDisabled {
+      arguments.append("--disable-index-store")
+    }
     if !request.automaticallyResolveDependencies {
       arguments += Self.resolutionPinningFlags
     }
@@ -702,6 +708,9 @@ public struct SwiftPMDriver: Sendable {
     }
     arguments += try Self.jobCountFlags(request.jobs)
     arguments += ["--scratch-path", derivedData(for: request).path]
+    if request.indexStoreDisabled {
+      arguments.append("--disable-index-store")
+    }
     if !request.automaticallyResolveDependencies {
       arguments += Self.resolutionPinningFlags
     }
@@ -845,6 +854,9 @@ public struct SwiftPMDriver: Sendable {
       arguments += ["--build-system", buildSystem.rawValue]
     }
     arguments += ["--scratch-path", derivedData(for: request).path]
+    if request.indexStoreDisabled {
+      arguments.append("--disable-index-store")
+    }
     if !request.automaticallyResolveDependencies {
       arguments += Self.resolutionPinningFlags
     }

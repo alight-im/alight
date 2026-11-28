@@ -41,6 +41,11 @@ public struct BuildRequest: Sendable {
   /// pipeline-owned packages can opt in when they have no meaningful pins
   /// file to protect.
   public var automaticallyResolveDependencies: Bool
+  /// Whether SwiftPM writes its index store. Pipeline-owned framework-set
+  /// builds disable it: their products are intermediate SDK input rather than
+  /// a workspace an editor indexes, and the store is a large artifact on
+  /// shared hosts.
+  public var indexStoreDisabled: Bool
   /// The toolchain to build with: a name or identifier in the toolchains
   /// directory, a path to a toolchain bundle, `default`/`latest`, or nil
   /// for the ambient resolution (`KCODE_TOOLCHAIN` → `KCODE_SWIFT` →
@@ -76,6 +81,7 @@ public struct BuildRequest: Sendable {
     jobs = nil
     derivedData = nil
     automaticallyResolveDependencies = false
+    indexStoreDisabled = false
     toolchain = nil
     customAliases = [:]
     codeCoverage = false
