@@ -203,6 +203,7 @@ public struct VirtioBlockDevice: Equatable, Sendable {
     supportsSecureErase: Bool = false,
     supportsLifetime: Bool = false,
     geometry: Bool = false,
+    supportsConfigurationWriteback: Bool = true,
     commonFeatures: UInt64 = VirtioFeature.ringIndirectDescriptor | VirtioFeature.ringEventIndex
   ) {
     var features = commonFeatures
@@ -218,6 +219,7 @@ public struct VirtioBlockDevice: Equatable, Sendable {
     if configuration.queueCount > 1 { features |= VirtioBlockFeature.multiQueue }
     if supportsSecureErase { features |= VirtioBlockFeature.secureErase }
     if supportsLifetime { features |= VirtioBlockFeature.lifetime }
+    if supportsConfigurationWriteback { features |= VirtioBlockFeature.configurationWriteback }
     self.state = VirtioDeviceState(offeredFeatures: features)
     self.queues = [SplitVirtqueue](repeating: SplitVirtqueue(), count: Int(configuration.queueCount))
     self.configuration = configuration
@@ -306,7 +308,7 @@ public struct VirtioBlockDevice: Equatable, Sendable {
   /// write covering that byte behaves exactly like a byte write.
   public mutating func writeConfiguration(at offset: Int, bytes: [UInt8]) {
     guard state.acceptedFeatures & VirtioBlockFeature.configurationWriteback != 0 else { return }
-    guard offset <= 32, offset + bytes.count > 32, bytes.count > 0 else { return }
+    guard offset >= 0, offset <= 32, offset + bytes.count > 32, bytes.count > 0 else { return }
     let value = bytes[32 - offset]
     guard value <= 1 else { return }
     writeback = value
