@@ -1761,3 +1761,74 @@ final class EndpointCloseCancellationTests: XCTestCase {
     XCTAssertTrue(ctx.completions.isEmpty)
   }
 }
+
+// MARK: - bind conflict detection (AddressInUse)
+
+final class EndpointBindConflictTests: XCTestCase {
+  private func netAddress(_ family: UInt32, _ port: UInt16, _ bytes: [UInt8]) -> [UInt8] {
+    var out = [UInt8](repeating: 0, count: 32)
+    out[0] = UInt8(family)
+    out[4] = UInt8(port & 0xff)
+    out[5] = UInt8(port >> 8)
+    for (i, b) in bytes.enumerated() { out[8 + i] = b }
+    return out
+  }
+
+  func testConflictingBindRefused() {
+    let ctx = MockContext()
+    ctx.setup()
+    ctx.entitlements = (1 << 1) | (1 << 2)
+    var provider = EndpointSyncCalls(ctx)
+    func invoke(_ number: UInt64, _ words: [UInt64]) -> CallResult {
+      words.withUnsafeBufferPointer { provider.invoke(number: number, words: $0) }
+    }
+    let first = invoke(TarwinCall.endpointCreate, [0, 1, 0])
+    ctx.userMemory[0x1000] = netAddress(0, 9990, [127, 0, 0, 1])
+    XCTAssertEqual(invoke(TarwinCall.endpointBind, [first.first, 0x1000]).status, 0)
+    // second endpoint same port: AddressInUse = 63 subsystem 6
+    let second = invoke(TarwinCall.endpointCreate, [0, 1, 0])
+    let conflict = invoke(TarwinCall.endpointBind, [second.first, 0x1000])
+    XCTAssertEqual(conflict.status, 63 | (6 << 32))
+    // different port fine
+    ctx.userMemory[0x1100] = netAddress(0, 9991, [127, 0, 0, 1])
+    XCTAssertEqual(invoke(TarwinCall.endpointBind, [second.first, 0x1100]).status, 0)
+  }
+
+  func testReuseAddressPermitsSharingWhenBothSet() {
+    let ctx = MockContext()
+    ctx.setup()
+    ctx.entitlements = (1 << 1) | (1 << 2)
+    var provider = EndpointSyncCalls(ctx)
+    func invoke(_ number: UInt64, _ words: [UInt64]) -> CallResult {
+      words.withUnsafeBufferPointer { provider.invoke(number: number, words: $0) }
+    }
+    // both endpoints created with ReuseAddress (options bit0)
+    let first = invoke(TarwinCall.endpointCreate, [0, 1, 1])
+    ctx.userMemory[0x1000] = netAddress(0, 9992, [127, 0, 0, 1])
+    XCTAssertEqual(invoke(TarwinCall.endpointBind, [first.first, 0x1000]).status, 0)
+    let second = invoke(TarwinCall.endpointCreate, [0, 1, 1])
+    XCTAssertEqual(invoke(TarwinCall.endpointBind, [second.first, 0x1000]).status, 0)
+    // but sharer against non-reuse holder still conflicts
+    let third = invoke(TarwinCall.endpointCreate, [0, 1, 0])
+    ctx.userMemory[0x1100] = netAddress(0, 9993, [127, 0, 0, 1])
+    XCTAssertEqual(invoke(TarwinCall.endpointBind, [third.first, 0x1100]).status, 0)
+    let fourth = invoke(TarwinCall.endpointCreate, [0, 1, 1])
+    XCTAssertEqual(invoke(TarwinCall.endpointBind, [fourth.first, 0x1100]).status, 63 | (6 << 32))
+  }
+
+  func testDestroyReleasesPort() {
+    let ctx = MockContext()
+    ctx.setup()
+    ctx.entitlements = (1 << 1) | (1 << 2)
+    var provider = EndpointSyncCalls(ctx)
+    func invoke(_ number: UInt64, _ words: [UInt64]) -> CallResult {
+      words.withUnsafeBufferPointer { provider.invoke(number: number, words: $0) }
+    }
+    let first = invoke(TarwinCall.endpointCreate, [0, 1, 0])
+    ctx.userMemory[0x1000] = netAddress(0, 9994, [127, 0, 0, 1])
+    XCTAssertEqual(invoke(TarwinCall.endpointBind, [first.first, 0x1000]).status, 0)
+    ctx.worker.destroyEndpoint(koid: ctx.koidByHandle[first.first]!)
+    let second = invoke(TarwinCall.endpointCreate, [0, 1, 0])
+    XCTAssertEqual(invoke(TarwinCall.endpointBind, [second.first, 0x1000]).status, 0)
+  }
+}
