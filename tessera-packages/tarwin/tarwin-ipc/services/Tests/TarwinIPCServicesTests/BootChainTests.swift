@@ -114,6 +114,35 @@ final class BootChainTests: XCTestCase {
     XCTAssertNil(fixture.table.lookupEndpoint(initMessage.handles[2]))
   }
 
+  func testRegistryTooSmallStartsNothing() {
+    let storage = TableStorage(count: 2)
+    defer { storage.destroy() }
+    var table = storage.makeTable()
+    var fixture = Fixture()
+    defer { fixture.storage.destroy() }
+    let services = fixture.wiring()
+    defer { services.deallocate() }
+    let (order, scratch, tags, handles) = fixture.buffers()
+    defer {
+      order.deallocate()
+      scratch.deallocate()
+      tags.deallocate()
+      handles.deallocate()
+    }
+
+    let harness = BootHarness()
+    var machine = harness
+    let outcome = BootChain.run(
+      wiring: UnsafeBufferPointer(services), registry: &table, machine: &machine,
+      process: { index in UInt64(100 + index) },
+      identity: { _ in harness.makeIdentity() },
+      objects: objects,
+      order: order, scratch: scratch, tags: tags, handles: handles)
+    XCTAssertEqual(outcome, .failed(.insufficientRegistry(required: 3, available: 2)))
+    XCTAssertEqual(table.count, 0)
+    XCTAssertTrue(harness.pairs.isEmpty, "a service started before the capacity proof")
+  }
+
   func testInvalidWiringStartsNothing() {
     var fixture = Fixture()
     defer { fixture.storage.destroy() }
