@@ -78,6 +78,20 @@ final class SuiteExecutionTests: XCTestCase {
       })
   }
 
+  func testUserCopyFaultIsolationHolds() {
+    let result = run("syscalls.user-copy-fault-isolation")
+    XCTAssertEqual(
+      result.outcome.status, .pass, "user copies wrong: \(result.outcome.summary)")
+    XCTAssertTrue(
+      result.outcome.rows.contains {
+        $0.hasPrefix("system-calls\trange-preflight-and-input-zeroing\tcompleted-passed")
+      })
+    XCTAssertTrue(
+      result.outcome.rows.contains {
+        $0.hasPrefix("system-calls\tprovider-composed-tail-copy\tcompleted-passed")
+      })
+  }
+
   func testChannelMessageSemanticsHold() {
     let result = run("objects.channel-message-semantics")
     XCTAssertEqual(
