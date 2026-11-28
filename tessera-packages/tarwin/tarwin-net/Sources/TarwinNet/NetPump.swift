@@ -442,6 +442,35 @@ public final class NetPump {
     return .packet(bytes)
   }
 
+  /// Segmented UDP egress for payloads beyond one MTU: the software
+  /// fallback for interfaces without udpSegmentation offload (composition
+  /// checks the capability bit and calls this only then — with the offload
+  /// the driver takes one jumbo frame instead, which this layer does not
+  /// encode). Each segment is an independently valid wire packet, paced
+  /// through the same flow state as singletons.
+  @discardableResult
+  public func sendDatagramTrain(
+    _ route: UdpRoute, _ payload: [UInt8], segmentSize: Int, at now: UInt64,
+    background: Bool = false, publish: (NetEgress) -> Bool
+  ) -> SegmentationResult {
+    guard case .packets(let packets) = udpSegmentedOutput(route, payload, segmentSize: segmentSize)
+    else { return .invalid }
+    let flow = flowKey(
+      family: route.family, source: route.source, destination: route.destination,
+      sourcePort: route.sourcePort, destinationPort: route.destinationPort,
+      transportProtocol: 17)
+    var pacer = udpPacers[flow] ?? FlowPacer()
+    for bytes in packets {
+      let notBefore = pacer.schedule(bytes: UInt32(bytes.count), now: now)
+      // Same drop semantics as singletons: publication refusal loses the
+      // segment, the train is not atomic — UDP reliability is the client's.
+      _ = publish(
+        NetEgress(connection: 0, bytes: bytes, notBefore: notBefore, flow: flow, background: background))
+    }
+    udpPacers[flow] = pacer
+    return .packets(packets)
+  }
+
   /// Shape a UDP flow's departure spacing (bytes per second). Zero — the
   /// default — means unpaced. Composition policy decides which flows earn
   /// shaping; the transport offers none on its own.
