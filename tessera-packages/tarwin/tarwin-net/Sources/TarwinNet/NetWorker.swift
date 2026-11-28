@@ -245,6 +245,7 @@ public final class NetWorker {
     guard let id = pump.add(consume connection) else { return .failure(.tableFull) }
     pump.connect(id, at: now) { self.publishEgress($0) }
     endpoints[koid] = .stream(connection: id, session: nil)
+    applyPendingOptions(koid, to: id)
     return .success(id)
   }
 
@@ -306,6 +307,167 @@ public final class NetWorker {
     guard case .stream(let connection, let session)? = endpoints[koid] else { return false }
     if let session { return pump.finishSession(session) }
     return pump.finish(connection, at: now) { self.publishEgress($0) }
+  }
+
+  // MARK: - endpoint options (WORKER.md §3.2)
+
+  /// The §15.2 option keys with mechanism backing. Values are validated
+  /// at set time; unknown keys never reach here — the syscall seam maps
+  /// them to Unsupported first.
+  public enum EndpointOption: Equatable {
+    /// NoDelay: true disables corking (corkSmallWrites = false).
+    case noDelay(Bool)
+    /// KeepAlive with idle/interval/count in nanoseconds and probe count.
+    case keepAlive(idle: UInt64, interval: UInt64, count: Int)
+    /// RFC 5482 user timeout ceiling in nanoseconds; 0 clears.
+    case userTimeout(UInt64)
+
+    static let noDelayKey = "NoDelay"
+    static let keepAliveKey = "KeepAlive"
+    static let userTimeoutKey = "TcpUserTimeout"
+
+    var key: String {
+      switch self {
+      case .noDelay: return EndpointOption.noDelayKey
+      case .keepAlive: return EndpointOption.keepAliveKey
+      case .userTimeout: return EndpointOption.userTimeoutKey
+      }
+    }
+  }
+
+  /// Options set on an unbound endpoint, applied when the stream or
+  /// listener initiates — socket semantics: options precede connect.
+  private var pendingOptions: [UInt64: [EndpointOption]] = [:]
+
+  /// endpointSetOption composition. Unbound endpoints accumulate; stream
+  /// endpoints apply live. Listener-bound endpoints reject — listener
+  /// options are fixed at listen time in this composition.
+  @discardableResult
+  public func setEndpointOption(_ koid: UInt64, _ option: EndpointOption) -> EndpointError? {
+    guard let binding = endpoints[koid] else { return .unknownEndpoint }
+    switch binding {
+    case .unbound:
+      pendingOptions[koid, default: []].append(option)
+      return nil
+    case .stream(let connection, _):
+      return applyOption(option, to: connection)
+    case .listener, .datagram:
+      return .wrongState
+    }
+  }
+
+  /// endpointGetOption composition: reflects the live value for streams,
+  /// the pending value for unbound endpoints (last-set wins).
+  public func endpointOption(_ koid: UInt64, matching key: String) -> EndpointOption? {
+    guard let binding = endpoints[koid] else { return nil }
+    switch binding {
+    case .unbound:
+      return pendingOptions[koid]?.last(where: { $0.key == key })
+    case .stream(let connection, _):
+      return pump.withConnectionAccess(connection) { c in
+        switch key {
+        case EndpointOption.noDelayKey:
+          return .noDelay(!c.corkSmallWrites)
+        case EndpointOption.keepAliveKey:
+          if let ka = c.keepalive { return .keepAlive(idle: ka.idle, interval: ka.interval, count: ka.count) }
+          return nil
+        case EndpointOption.userTimeoutKey:
+          return c.userTimeout.map { .userTimeout($0) }
+        default:
+          return nil
+        }
+      } ?? nil
+    case .listener, .datagram:
+      return nil
+    }
+  }
+
+  /// Apply one option to a live connection.
+  private func applyOption(_ option: EndpointOption, to connection: UInt64) -> EndpointError? {
+    guard pump.withConnectionAccess(connection, { _ in true }) != nil else {
+      return .unknownEndpoint
+    }
+    _ = pump.withConnectionAccess(connection) { c in
+      switch option {
+      case .noDelay(let on):
+        c.corkSmallWrites = !on
+      case .keepAlive(let idle, let interval, let count):
+        c.keepalive = count > 0 ? (idle: idle, interval: interval, count: count) : nil
+      case .userTimeout(let ceiling):
+        c.userTimeout = ceiling > 0 ? ceiling : nil
+      }
+    }
+    pump.rearm(connection)
+    return nil
+  }
+
+  /// Drain pending options into a newly initiated connection. Called by
+  /// connectEndpoint after the pump insert.
+  private func applyPendingOptions(_ koid: UInt64, to connection: UInt64) {
+    guard let pending = pendingOptions.removeValue(forKey: koid) else { return }
+    for option in pending { _ = applyOption(option, to: connection) }
+  }
+
+  // MARK: - endpoint info (WORKER.md §6)
+
+  /// §15 endpoint state as the info topic reports it.
+  public enum EndpointState: Equatable {
+    case unbound
+    case bound
+    case listening
+    case connecting
+    case established
+    case closing
+    case closed
+  }
+
+  /// Info snapshot: state plus application-level byte counters and the
+  /// multipath subflow count when a session adopted the stream.
+  public struct EndpointInfoSnapshot: Equatable {
+    public let state: EndpointState
+    public let bytesSent: UInt64
+    public let bytesReceived: UInt64
+    public let subflows: Int
+  }
+
+  /// EndpointInfo composition. Counters come from the connection
+  /// mechanism; state maps TcpState onto the endpoint enum.
+  public func endpointInfo(of koid: UInt64) -> EndpointInfoSnapshot? {
+    guard let binding = endpoints[koid] else { return nil }
+    switch binding {
+    case .unbound:
+      return EndpointInfoSnapshot(
+        state: boundTuples[koid] != nil ? .bound : .unbound,
+        bytesSent: 0, bytesReceived: 0, subflows: 0)
+    case .listener:
+      return EndpointInfoSnapshot(state: .listening, bytesSent: 0, bytesReceived: 0, subflows: 0)
+    case .datagram:
+      return EndpointInfoSnapshot(state: .bound, bytesSent: 0, bytesReceived: 0, subflows: 0)
+    case .stream(let connection, let session):
+      guard
+        let (tcpState, sent, received) = pump.withConnectionAccess(connection, { c in
+          (c.state, c.bytesSent, c.bytesReceived)
+        })
+      else {
+        return EndpointInfoSnapshot(state: .closed, bytesSent: 0, bytesReceived: 0, subflows: 0)
+      }
+      let state: EndpointState
+      switch tcpState {
+      case .synSent, .synReceived:
+        state = .connecting
+      case .established:
+        state = .established
+      case .finWait1, .finWait2, .closeWait, .closing, .lastAck, .timeWait:
+        state = .closing
+      case .closed, .reset, .timedOut:
+        state = .closed
+      case .idle:
+        state = .connecting
+      }
+      return EndpointInfoSnapshot(
+        state: state, bytesSent: sent, bytesReceived: received,
+        subflows: session != nil ? 1 : 0)
+    }
   }
 
   // MARK: - the loop pass

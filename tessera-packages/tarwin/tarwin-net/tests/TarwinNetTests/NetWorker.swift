@@ -320,3 +320,81 @@ final class NetWorkerStreamTests: XCTestCase {
     XCTAssertNotEqual(worker.pump.state(of: connection), .established)
   }
 }
+
+// MARK: - options and info (WORKER.md step 5)
+
+final class NetWorkerOptionTests: XCTestCase {
+  private let clientBits: UInt64 = 1 << 1
+
+  private func makeWorker() -> NetWorker {
+    NetWorker(capacity: 8, interface: 1, epoch: 1, entropy: { (77, nil) })
+  }
+
+  func testPendingOptionsApplyAtConnect() {
+    let worker = makeWorker()
+    _ = worker.createEndpoint(koid: 1)
+    // socket semantics: options precede connect
+    XCTAssertNil(worker.setEndpointOption(1, .noDelay(true)))
+    XCTAssertNil(worker.setEndpointOption(1, .userTimeout(5_000_000)))
+    XCTAssertNil(worker.setEndpointOption(1, .keepAlive(idle: 100, interval: 50, count: 3)))
+    guard
+      case .success(let id) = worker.connectEndpoint(
+        1, remote: [10, 0, 0, 2], remotePort: 80, localPort: 9999,
+        initialSequence: 1000, receiveBytes: 4096, retries: 3,
+        entitlements: clientBits, at: 0)
+    else { return XCTFail("connect refused") }
+    // applied live on the connection
+    let applied = worker.pump.withConnectionAccess(id) { c in
+      (!c.corkSmallWrites, c.userTimeout, c.keepalive?.count)
+    }
+    XCTAssertEqual(applied?.0, true)
+    XCTAssertEqual(applied?.1, 5_000_000)
+    XCTAssertEqual(applied?.2, 3)
+  }
+
+  func testLiveOptionSetAndGet() {
+    let worker = makeWorker()
+    _ = worker.createEndpoint(koid: 2)
+    guard
+      case .success = worker.connectEndpoint(
+        2, remote: [10, 0, 0, 2], remotePort: 80, localPort: 9998,
+        initialSequence: 1000, receiveBytes: 4096, retries: 3,
+        entitlements: clientBits, at: 0)
+    else { return XCTFail("connect refused") }
+    // default: corking on → NoDelay false
+    XCTAssertEqual(worker.endpointOption(2, matching: "NoDelay"), .noDelay(false))
+    XCTAssertNil(worker.setEndpointOption(2, .noDelay(true)))
+    XCTAssertEqual(worker.endpointOption(2, matching: "NoDelay"), .noDelay(true))
+    XCTAssertNil(worker.setEndpointOption(2, .userTimeout(7_000)))
+    XCTAssertEqual(worker.endpointOption(2, matching: "TcpUserTimeout"), .userTimeout(7_000))
+    // clearing the timeout reads back absent
+    XCTAssertNil(worker.setEndpointOption(2, .userTimeout(0)))
+    XCTAssertNil(worker.endpointOption(2, matching: "TcpUserTimeout"))
+  }
+
+  func testListenerRejectsStreamOptions() {
+    let worker = makeWorker()
+    _ = worker.createEndpoint(koid: 3)
+    _ = worker.listenEndpoint(
+      3, local: [10, 0, 0, 1], port: 80, backlog: 4, receiveBytes: 4096,
+      entitlements: 1 << 2)
+    XCTAssertEqual(worker.setEndpointOption(3, .noDelay(true)), .wrongState)
+  }
+
+  func testEndpointInfoStateMapping() {
+    let worker = makeWorker()
+    _ = worker.createEndpoint(koid: 4)
+    XCTAssertEqual(worker.endpointInfo(of: 4)?.state, .unbound)
+    _ = worker.bindEndpoint(4, local: [10, 0, 0, 5], port: 5000, entitlements: clientBits)
+    XCTAssertEqual(worker.endpointInfo(of: 4)?.state, .bound)
+    guard
+      case .success = worker.connectEndpoint(
+        4, remote: [10, 0, 0, 2], remotePort: 80, localPort: 5000,
+        initialSequence: 1000, receiveBytes: 4096, retries: 3,
+        entitlements: clientBits, at: 0)
+    else { return XCTFail("connect refused") }
+    let info = worker.endpointInfo(of: 4)
+    XCTAssertEqual(info?.state, .connecting)  // synSent before any answer
+    XCTAssertEqual(info?.bytesSent, 0)
+  }
+}
