@@ -13,6 +13,9 @@ public struct LifecycleProcessRecord: IntrusiveTreeNode {
   static var reserved: UInt8 { 1 }
   static var live: UInt8 { 2 }
   static var retired: UInt8 { 3 }
+  static var addressNone: UInt8 { 0 }
+  static var addressMap: UInt8 { 1 }
+  static var addressMemorySlot: UInt8 { 2 }
 
   var state: UInt8 = LifecycleProcessRecord.free
   var generation: UInt32 = 1
@@ -20,7 +23,17 @@ public struct LifecycleProcessRecord: IntrusiveTreeNode {
   var process: UInt = 0
   var map: UInt64 = 0
   var hasMap = false
+  /// Which index `addressNodes[slot]` is attached to while the address space
+  /// exists: the footprint-report index keyed by its generationed name, then
+  /// the teardown-completion index keyed by its memory-manager slot.
+  var addressIndexState: UInt8 = LifecycleProcessRecord.addressNone
+  /// The memory manager has been asked to tear the address space down and
+  /// its completion has not come back through `addressSpaceReleased`.
   var memoryReleaseQueued = false
+  /// Pressure retirement is the completion edge of lifecycle retirement. It
+  /// is separate from `state` because memory teardown can finish while the
+  /// pressure token is being retired on another processor.
+  var pressureRetired = false
   var pressure: PressureProcessToken? = nil
   /// The last total footprint published to pressure and job accounting:
   /// memory plus the non-memory terms, saturated at `UInt64.max`.
@@ -146,37 +159,52 @@ public struct TaskLifecycleRegistry<Lock: KernelSleepLockBackend>: ~Copyable, @u
   let pressure: UnsafeMutablePointer<KernelMemoryPressure<Lock>>
   let records: UnsafeMutableBufferPointer<LifecycleProcessRecord>
   let addressNodes: UnsafeMutableBufferPointer<LifecycleAddressNode>
+  let memorySlotNodes: UnsafeMutableBufferPointer<LifecycleAddressNode>
   let gate = KernelSpinLock()
+  private let backend: Lock
   private let memoryTurn: KCore.KernelMutex<Lock>
+  /// Retirements and memory-teardown completions. Jetsam termination waits
+  /// on this generation rather than scanning or spinning on process state.
+  private let lifecycleChanges = KernelAtomicUInt64(0)
   var index: IntrusiveTree<LifecycleProcessRecord>
   var addressIndex: IntrusiveTree<LifecycleAddressNode>
+  var memorySlotIndex: IntrusiveTree<LifecycleAddressNode>
   private var freeHead = -1
   var standingHead = -1
   var footprintViolationHead = -1
   private let liveCount = Atomic<Int>(0)
 
-  /// `memory`, `pressure`, `records` and `addressNodes` are pinned for the
-  /// kernel's life; the node buffers are initialized empty, have equal counts
-  /// and are used by nothing else.
+  /// `memory`, `pressure`, `records` and the node buffers are pinned for
+  /// the kernel's life; the buffers are initialized empty, have equal counts
+  /// and are used by nothing else. `addressNodes` keys a live address space
+  /// by the memory manager's generationed name; `memorySlotNodes` keys one
+  /// queued teardown by the memory-manager slot whose completion lifecycle
+  /// must wait for.
   // Invariant: The caller's promise above, taken once.
   @_semantics("tarwin.context.any")
   public init?(
     memory: UnsafeMutablePointer<KernelMemorySpace<Lock>>,
     pressure: UnsafeMutablePointer<KernelMemoryPressure<Lock>>,
     records: UnsafeMutableBufferPointer<LifecycleProcessRecord>,
-    addressNodes: UnsafeMutableBufferPointer<LifecycleAddressNode>, backend: Lock
+    addressNodes: UnsafeMutableBufferPointer<LifecycleAddressNode>,
+    memorySlotNodes: UnsafeMutableBufferPointer<LifecycleAddressNode>, backend: Lock
   ) {
     guard !records.isEmpty, records.count == addressNodes.count,
+      records.count == memorySlotNodes.count,
       let tree = unsafe IntrusiveTree(nodes: records),
-      let addresses = unsafe IntrusiveTree(nodes: addressNodes)
+      let addresses = unsafe IntrusiveTree(nodes: addressNodes),
+      let memorySlots = unsafe IntrusiveTree(nodes: memorySlotNodes)
     else { return nil }
     unsafe self.memory = memory
     unsafe self.pressure = pressure
     unsafe self.records = records
     unsafe self.addressNodes = addressNodes
+    unsafe self.memorySlotNodes = memorySlotNodes
+    self.backend = backend
     memoryTurn = KCore.KernelMutex(backend: backend)
     index = tree
     addressIndex = addresses
+    memorySlotIndex = memorySlots
     for i in records.indices {
       unsafe records[i].nextFree = i + 1 == records.count ? -1 : i + 1
     }
@@ -199,9 +227,15 @@ public struct TaskLifecycleRegistry<Lock: KernelSleepLockBackend>: ~Copyable, @u
   @_semantics("tarwin.context.any")
   mutating func recycleLocked(_ slot: Int) {
     _ = index.remove(slot)
-    if unsafe records[slot].hasMap {
+    switch unsafe records[slot].addressIndexState {
+    case LifecycleProcessRecord.addressMap:
       _ = addressIndex.remove(slot)
       unsafe addressNodes[slot].map = 0
+    case LifecycleProcessRecord.addressMemorySlot:
+      _ = memorySlotIndex.remove(slot)
+      unsafe memorySlotNodes[slot].map = 0
+    default:
+      break
     }
     // A standing-chain entry is slot state, not process state. If one is
     // still queued it stays queued through recycling; draining it rereads the
@@ -217,7 +251,9 @@ public struct TaskLifecycleRegistry<Lock: KernelSleepLockBackend>: ~Copyable, @u
     unsafe records[slot].process = 0
     unsafe records[slot].map = 0
     unsafe records[slot].hasMap = false
+    unsafe records[slot].addressIndexState = LifecycleProcessRecord.addressNone
     unsafe records[slot].memoryReleaseQueued = false
+    unsafe records[slot].pressureRetired = false
     unsafe records[slot].pressure = nil
     unsafe records[slot].footprint = 0
     unsafe records[slot].memoryFootprint = 0
@@ -266,6 +302,9 @@ public struct TaskLifecycleRegistry<Lock: KernelSleepLockBackend>: ~Copyable, @u
     unsafe records[slot].process = UInt(bitPattern: process)
     unsafe records[slot].map = map ?? 0
     unsafe records[slot].hasMap = map != nil
+    unsafe records[slot].addressIndexState = LifecycleProcessRecord.addressNone
+    unsafe records[slot].memoryReleaseQueued = false
+    unsafe records[slot].pressureRetired = false
     unsafe records[slot].footprint = footprint
     unsafe records[slot].memoryFootprint = footprint
     unsafe records[slot].externalFootprint = 0
@@ -283,6 +322,7 @@ public struct TaskLifecycleRegistry<Lock: KernelSleepLockBackend>: ~Copyable, @u
         gate.unlock()
         return .failure(.duplicateAddressSpace)
       }
+      unsafe records[slot].addressIndexState = LifecycleProcessRecord.addressMap
     }
     let generation = unsafe records[slot].generation
     gate.unlock()
@@ -670,20 +710,106 @@ public struct TaskLifecycleRegistry<Lock: KernelSleepLockBackend>: ~Copyable, @u
     return unsafe pressure.pointee.setFootprint(pressureToken, to: bytes)
   }
 
-  /// Queue exactly one address-space teardown for this generation. Repeated
-  /// termination callbacks and stale tokens cannot release a later process's
-  /// address space.
+  @_semantics("tarwin.context.any")
+  private func noteLifecycleChange() {
+    _ = lifecycleChanges.wrappingAddSeqCst(1)
+    _ = unsafe backend.wake(wordAddress: lifecycleChanges.waitQueueAddress, count: UInt32.max)
+  }
+
+  /// Move the record's address node out of the footprint-report index and
+  /// into the teardown-completion index. Under `gate`; false leaves every
+  /// index as it was.
+  // Invariant: The record is live, has `map` and is not already queued.
+  @_semantics("tarwin.context.any")
+  private mutating func moveAddressNodeToTeardownLocked(
+    slot: Int, map: UInt64, memorySlot: Int
+  ) -> Bool {
+    guard unsafe records[slot].addressIndexState == LifecycleProcessRecord.addressMap
+    else { return false }
+    _ = addressIndex.remove(slot)
+    unsafe addressNodes[slot].map = 0
+    unsafe memorySlotNodes[slot].map = UInt64(memorySlot)
+    guard memorySlotIndex.insert(slot) else {
+      unsafe addressNodes[slot].map = map
+      _ = addressIndex.insert(slot)
+      return false
+    }
+    unsafe records[slot].addressIndexState = LifecycleProcessRecord.addressMemorySlot
+    return true
+  }
+
+  /// Queue exactly one address-space teardown for this generation. The live
+  /// memory-manager slot is proved before the release is queued, and the
+  /// record keeps that slot in a second AVL index until the memory manager's
+  /// completion comes back. Repeated termination callbacks and stale tokens
+  /// cannot release a later process's address space.
   @_semantics("tarwin.context.any")
   @discardableResult
   public mutating func releaseMemory(of token: LifecycleProcessToken) -> Bool {
     gate.lock()
     guard isLive(token), unsafe records[token.slot].hasMap,
-      !(unsafe records[token.slot].memoryReleaseQueued)
+      !(unsafe records[token.slot].memoryReleaseQueued),
+      unsafe records[token.slot].addressIndexState == LifecycleProcessRecord.addressMap
     else { gate.unlock(); return false }
-    unsafe records[token.slot].memoryReleaseQueued = true
     let map = unsafe records[token.slot].map
     gate.unlock()
-    return unsafe memory.pointee.releaseAddressSpace(map)
+
+    guard let memorySlot = unsafe memory.pointee.slot(ofAddressSpace: map) else { return false }
+    gate.lock()
+    guard isLive(token), unsafe records[token.slot].hasMap,
+      !(unsafe records[token.slot].memoryReleaseQueued),
+      unsafe records[token.slot].map == map,
+      moveAddressNodeToTeardownLocked(slot: token.slot, map: map, memorySlot: memorySlot)
+    else {
+      gate.unlock()
+      return false
+    }
+    unsafe records[token.slot].memorySlot = memorySlot
+    unsafe records[token.slot].memoryReleaseQueued = true
+    gate.unlock()
+
+    if unsafe memory.pointee.releaseAddressSpace(map) { return true }
+
+    // The slot was proved live immediately above, so a refusal is an
+    // inconsistent memory-manager edge rather than a successful release.
+    // Back the index transition out; a concurrent retirement may already be
+    // waiting on the bit, so it must be cleared even when the process is no
+    // longer live. If recycling beat this rollback there is nothing to repair.
+    gate.lock()
+    if unsafe records[token.slot].generation == token.generation,
+      unsafe records[token.slot].memoryReleaseQueued,
+      unsafe records[token.slot].addressIndexState == LifecycleProcessRecord.addressMemorySlot
+    {
+      _ = memorySlotIndex.remove(token.slot)
+      unsafe memorySlotNodes[token.slot].map = 0
+      unsafe records[token.slot].memoryReleaseQueued = false
+      if unsafe records[token.slot].state == LifecycleProcessRecord.live {
+        unsafe addressNodes[token.slot].map = map
+        _ = addressIndex.insert(token.slot)
+        unsafe records[token.slot].addressIndexState = LifecycleProcessRecord.addressMap
+      } else {
+        unsafe records[token.slot].addressIndexState = LifecycleProcessRecord.addressNone
+      }
+    }
+    gate.unlock()
+    return false
+  }
+
+  /// The live generation and pinned task-space process `koid` names, for a
+  /// host that must wait for exactly the termination it starts.
+  @_semantics("tarwin.context.any")
+  public mutating func terminationTarget(
+    forKoid koid: UInt64
+  ) -> (token: LifecycleProcessToken, process: UnsafeMutablePointer<ProcessCallState>)? {
+    gate.lock()
+    guard let slot = index.find(koid), unsafe records[slot].state == LifecycleProcessRecord.live
+    else { gate.unlock(); return nil }
+    let generation = unsafe records[slot].generation
+    let address = unsafe records[slot].process
+    gate.unlock()
+    guard address != 0, let process = unsafe UnsafeMutablePointer<ProcessCallState>(bitPattern: address)
+    else { return nil }
+    return unsafe (LifecycleProcessToken(slot: slot, generation: generation), process)
   }
 
   /// Jetsam bridge: prove the koid names a live process in this generation,
@@ -695,20 +821,108 @@ public struct TaskLifecycleRegistry<Lock: KernelSleepLockBackend>: ~Copyable, @u
   public mutating func terminateForMemory<M: CallMachine>(
     _ koid: UInt64, reason: JetsamReason, tasks: UnsafeMutablePointer<KernelTaskSpace>, machine: M
   ) -> Bool {
-    gate.lock()
-    guard let slot = index.find(koid), unsafe records[slot].state == LifecycleProcessRecord.live
-    else { gate.unlock(); return false }
-    let address = unsafe records[slot].process
-    gate.unlock()
-    guard address != 0, let process = unsafe UnsafeMutablePointer<ProcessCallState>(bitPattern: address)
-    else { return false }
+    guard let target = unsafe terminationTarget(forKoid: koid) else { return false }
     return unsafe tasks.pointee.terminate(
-      process, cause: TaskExit(.outOfMemory, code: Int64(reason.rawValue)), machine: machine)
+      target.process, cause: TaskExit(.outOfMemory, code: Int64(reason.rawValue)), machine: machine)
   }
 
-  /// Retire pressure membership and recycle the record exactly once. This is
-  /// called after the task layer's §11.5 handle/observer/job ordering; memory
-  /// release is separately queued by `releaseMemory` or `terminated`.
+  /// Whether pressure retirement has completed for this exact generation.
+  /// A generation mismatch is complete: the slot has already been recycled.
+  // Invariant: The token range-checks before the pinned pool is read.
+  @_semantics("tarwin.context.any")
+  func retirementCompleteLocked(_ token: LifecycleProcessToken) -> Bool {
+    let count = unsafe records.count
+    guard token.slot >= 0, token.slot < count else { return true }
+    guard unsafe records[token.slot].generation == token.generation else { return true }
+    return unsafe records[token.slot].pressureRetired
+  }
+
+  /// Whether the exact generation's pressure retirement and queued memory
+  /// teardown have both completed.
+  // Invariant: The token range-checks before the pinned pool is read.
+  @_semantics("tarwin.context.any")
+  func memoryTeardownCompleteLocked(_ token: LifecycleProcessToken) -> Bool {
+    let count = unsafe records.count
+    guard token.slot >= 0, token.slot < count else { return true }
+    guard unsafe records[token.slot].generation == token.generation else { return true }
+    return unsafe records[token.slot].pressureRetired
+      && (!(unsafe records[token.slot].hasMap) || !(unsafe records[token.slot].memoryReleaseQueued))
+  }
+
+  @_semantics("tarwin.context.any")
+  public mutating func memoryTeardownComplete(of token: LifecycleProcessToken) -> Bool {
+    gate.lock()
+    defer { gate.unlock() }
+    return memoryTeardownCompleteLocked(token)
+  }
+
+  /// Sleep until the process whose termination was accepted has finished
+  /// lifecycle retirement. The generation word is read before the condition,
+  /// so a completion between the two makes the wait word stale and cannot be
+  /// slept through.
+  @_semantics("tarwin.context.sleepable")
+  public mutating func waitForRetirement(of token: LifecycleProcessToken) {
+    while true {
+      let seen = lifecycleChanges.loadSeqCst()
+      gate.lock()
+      let complete = retirementCompleteLocked(token)
+      gate.unlock()
+      if complete { return }
+      _ = unsafe backend.wait64(wordAddress: lifecycleChanges.waitQueueAddress, expected: seen)
+    }
+  }
+
+  /// Sleep until both retirement and the exact address-space teardown of this
+  /// generation have completed. Callers that own the memory-settle edge run
+  /// that settle before waiting here.
+  @_semantics("tarwin.context.sleepable")
+  public mutating func waitForMemoryTeardown(of token: LifecycleProcessToken) {
+    while true {
+      let seen = lifecycleChanges.loadSeqCst()
+      gate.lock()
+      let complete = memoryTeardownCompleteLocked(token)
+      gate.unlock()
+      if complete { return }
+      _ = unsafe backend.wait64(wordAddress: lifecycleChanges.waitQueueAddress, expected: seen)
+    }
+  }
+
+  /// The memory manager completed the teardown of its address-space slot.
+  /// The completion index resolves the lifecycle record in O(log processes);
+  /// no process scan is ever needed. True when the completion belonged to a
+  /// lifecycle record. A completion for a still-live record only clears the
+  /// memory half; retirement finishes the record. One for a retired record
+  /// whose pressure edge is done recycles the fixed slot here.
+  @_semantics("tarwin.context.any")
+  @discardableResult
+  public mutating func addressSpaceReleased(slot memorySlot: Int) -> Bool {
+    guard memorySlot >= 0 else { return false }
+    gate.lock()
+    guard let slot = memorySlotIndex.find(UInt64(memorySlot)) else {
+      gate.unlock()
+      return false
+    }
+    _ = memorySlotIndex.remove(slot)
+    unsafe memorySlotNodes[slot].map = 0
+    unsafe records[slot].addressIndexState = LifecycleProcessRecord.addressNone
+    unsafe records[slot].memoryReleaseQueued = false
+    unsafe records[slot].hasMap = false
+    unsafe records[slot].map = 0
+    let retiredState = unsafe records[slot].state == LifecycleProcessRecord.retired
+    let pressureDone = unsafe records[slot].pressureRetired
+    let recycle = retiredState && pressureDone
+    if recycle { recycleLocked(slot) }
+    gate.unlock()
+    noteLifecycleChange()
+    return true
+  }
+
+  /// Retire pressure membership exactly once, then recycle the record when
+  /// the memory-teardown half is also done. This is called after the task
+  /// layer's §11.5 handle/observer/job ordering; memory release is separately
+  /// queued by `releaseMemory` or `terminated`. The record stays in retired
+  /// state while a queued address-space teardown is outstanding, so a jetsam
+  /// host can prove the memory is gone rather than merely queued.
   @_semantics("tarwin.context.any")
   @discardableResult
   public mutating func retire(_ token: LifecycleProcessToken) -> Bool {
@@ -721,9 +935,13 @@ public struct TaskLifecycleRegistry<Lock: KernelSleepLockBackend>: ~Copyable, @u
     if let pressureToken { _ = unsafe pressure.pointee.retire(pressureToken) }
     gate.lock()
     guard unsafe records[slot].generation == token.generation else { gate.unlock(); return true }
-    recycleLocked(slot)
+    unsafe records[slot].pressureRetired = true
+    let hasMemoryMap = unsafe records[slot].hasMap
+    let releaseQueued = unsafe records[slot].memoryReleaseQueued
+    if !(hasMemoryMap && releaseQueued) { recycleLocked(slot) }
     gate.unlock()
     liveCount.wrappingSubtract(1, ordering: .releasing)
+    noteLifecycleChange()
     return true
   }
 
