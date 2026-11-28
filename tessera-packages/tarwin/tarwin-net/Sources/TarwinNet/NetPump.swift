@@ -668,7 +668,21 @@ public final class NetPump {
         segment, path: path, interface: UInt64(interface), epoch: epoch, at: now,
         permit: permit, initial: initial, canPromote: canPromote, accept: accept,
         publish: publish)
-      return listening ? .listener : .undeliverable
+      if listening { return .listener }
+      // No connection, no listener: RFC 793 §3.4 reset, paced like all
+      // egress. tcpResetPacket itself declines resets in response to resets.
+      if let reply = tcpResetPacket(segment, hops: 64) {
+        let flow = flowKey(
+          family: segment.family, source: segment.destination, destination: segment.source,
+          sourcePort: segment.destinationPort, destinationPort: segment.sourcePort,
+          transportProtocol: 6)
+        var pacer = udpPacers[flow] ?? FlowPacer()
+        let notBefore = pacer.schedule(bytes: UInt32(reply.count), now: now)
+        udpPacers[flow] = pacer
+        _ = publish(
+          NetEgress(connection: 0, bytes: reply, notBefore: notBefore, flow: flow, background: false))
+      }
+      return .undeliverable
     case 17:
       let admission = inputDatagram(packet, interface: interface, epoch: epoch, at: now, permit: datagramPermit)
       // A valid datagram nothing claimed gets a port-unreachable, rate
