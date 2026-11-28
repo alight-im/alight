@@ -1935,3 +1935,75 @@ final class EndpointConnectErrorTests: XCTestCase {
     _ = connection
   }
 }
+
+// MARK: - UDP ICMP error propagation
+
+final class EndpointDatagramErrorTests: XCTestCase {
+  private func netAddress(_ family: UInt32, _ port: UInt16, _ bytes: [UInt8]) -> [UInt8] {
+    var out = [UInt8](repeating: 0, count: 32)
+    out[0] = UInt8(family)
+    out[4] = UInt8(port & 0xff)
+    out[5] = UInt8(port >> 8)
+    for (i, b) in bytes.enumerated() { out[8 + i] = b }
+    return out
+  }
+
+  private func vector(_ spans: [(UInt64, Int)]) -> [UInt8] {
+    var out: [UInt8] = []
+    for (address, length) in spans {
+      for j in 0..<8 { out.append(UInt8((address >> UInt64(j * 8)) & 0xff)) }
+      for j in 0..<8 { out.append(UInt8((UInt64(length) >> UInt64(j * 8)) & 0xff)) }
+      out.append(contentsOf: [UInt8](repeating: 0, count: 8))
+    }
+    return out
+  }
+
+  func testDeadPortDatagramSurfacesUnreachableAtNextOperation() {
+    let ctx = MockContext()
+    ctx.setup()
+    ctx.entitlements = (1 << 1) | (1 << 2)
+    var provider = EndpointSyncCalls(ctx)
+    func invoke(_ number: UInt64, _ words: [UInt64]) -> CallResult {
+      words.withUnsafeBufferPointer { provider.invoke(number: number, words: $0) }
+    }
+    func pass(_ tick: UInt64) {
+      ctx.worker.runPass(at: tick)
+      for frame in ctx.worker.drainDriver() {
+        _ = ctx.worker.pump.publishLoopback(frame.bytes)
+      }
+    }
+    // sender bound to :9200; nothing listens on :9299
+    let sender = invoke(TarwinCall.endpointCreate, [0, 1, 0])
+    ctx.userMemory[0x1100] = netAddress(0, 9200, [127, 0, 0, 1])
+    XCTAssertEqual(invoke(TarwinCall.endpointBind, [sender.first, 0x1100]).status, 0)
+    let payload = Array("probe".utf8)
+    ctx.userMemory[0x7000] = payload
+    ctx.userMemory[0x7200] = vector([(0x7000, payload.count)])
+    ctx.userMemory[0x2000] = netAddress(0, 9299, [127, 0, 0, 1])
+    _ = invoke(TarwinCall.endpointSendTo, [sender.first, 0x7200, 1, 0x2000, 0, 55, 901])
+    // the send completes fine — the error is asynchronous; the looped
+    // datagram hits no mailbox and the stack answers port-unreachable,
+    // which loopback returns into error demux.
+    for tick: UInt64 in 1...20 { pass(tick) }
+    guard ctx.completions.first(where: { $0.key == 901 }) != nil else {
+      return XCTFail("no send completion")
+    }
+    XCTAssertEqual(ctx.completions.first(where: { $0.key == 901 })?.error, 0)
+    // the next operation consumes the recorded error once
+    ctx.userMemory[0x5000] = [UInt8](repeating: 0, count: 64)
+    ctx.userMemory[0x5100] = [UInt8](repeating: 0, count: 32)
+    ctx.userMemory[0x6000] = vector([(0x5000, 48)])
+    _ = invoke(TarwinCall.endpointReceiveFrom, [sender.first, 0x6000, 1, 0x5100, 0, 55, 902])
+    for tick: UInt64 in 21...30 { pass(tick) }
+    guard let errored = ctx.completions.first(where: { $0.key == 902 }) else {
+      return XCTFail("no receive completion")
+    }
+    XCTAssertEqual(errored.error, 62 | (6 << 32))
+    // consumed once: a following operation does not see it again — this
+    // receive simply pends (no completion within the driven passes).
+    ctx.completions.removeAll()
+    _ = invoke(TarwinCall.endpointReceiveFrom, [sender.first, 0x6000, 1, 0x5100, 0, 55, 903])
+    for tick: UInt64 in 31...40 { pass(tick) }
+    XCTAssertTrue(ctx.completions.isEmpty)
+  }
+}
