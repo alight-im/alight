@@ -151,12 +151,25 @@ public func pcrDigestIsZero(_ digest: InlineArray<32, UInt8>) -> Bool {
 }
 
 /// The one TPMS_PCR_SELECTION Tarwin attestation accepts: the SHA-256 bank,
-/// two selection bytes, PCRs 8 through 12 and no others.
+/// PCRs 8 through 12 and no others.
+///
+/// The input is the selection's exact wire representation: big-endian hash
+/// algorithm, `sizeofSelect`, then that many selection bytes. PCR 12 needs
+/// only two selection bytes, but TPMs may represent the same selection with
+/// zero padding bytes. Padding is representation, not policy; every padding
+/// bit must be clear and the byte string must end exactly at `sizeofSelect`.
 public func validTarwinPCRSelection(_ selection: UnsafeRawBufferPointer) -> Bool {
-  selection.count == 5
-    && selection[0] == 0x00 && selection[1] == 0x0b
-    && selection[2] == 0x02
-    && selection[3] == 0x00 && selection[4] == 0x1f
+  guard selection.count >= 5,
+    selection[0] == 0x00 && selection[1] == 0x0b
+  else { return false }
+  let selectionBytes = Int(selection[2])
+  guard selectionBytes >= 2, selection.count == 3 + selectionBytes,
+    selection[3] == 0x00 && selection[4] == 0x1f
+  else { return false }
+  for index in 2..<selectionBytes where selection[3 + index] != 0 {
+    return false
+  }
+  return true
 }
 
 /// Validate a complete PCR 8-through-12 snapshot against independently
