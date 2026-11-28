@@ -303,36 +303,40 @@ public struct EndpointSyncCalls<C: EndpointCallContext>: CallProvider {
       let vector = context.copyIn(address: words[1], bytes: Int(count) * 24)
     else { return endpointCallError(1) }
     guard let spans = decodeBufferVector(vector, count: Int(count)) else { return endpointCallError(1) }
-    // copy contents now — faults surface synchronously at submission.
-    var payload: [UInt8] = []
-    for span in spans {
-      guard span.length > 0 else { continue }
-      guard let bytes = context.copyIn(address: span.address, bytes: span.length) else {
-        return endpointCallError(1)
-      }
-      payload.append(contentsOf: bytes)
-    }
+    let total = UInt64(spans.reduce(0) { $0 + $1.length })
     let ctx = context
     let worker = ctx.worker
     let port = words[4], key = words[5]
     return withEndpoint(words[0], need: 8) { koid in
       guard case .stream? = worker.binding(of: koid) else { return endpointCallError(23) }
-      if payload.isEmpty {
+      if total == 0 {
         // an all-empty vector owns zero bytes trivially.
         ctx.postCompletion(port: port, key: key, error: 0, result0: 0, result1: 0, aux: 0)
         return CallResult()
       }
-      let box = SendRemainder(payload)
-      let total = UInt64(payload.count)
+      // pin-path shape: the operation retains span references, not bytes.
+      // Memory copies just-in-time as the stream accepts it — the §2.4
+      // contract (caller memory valid and unmodified until completion) is
+      // exercised for real: a fault or tear mid-operation surfaces as an
+      // error completion, exactly like a pin invalidation would.
+      let box = SendSpans(spans: spans)
       worker.submit(NetWorker.Operation(poll: { now in
-        var written = 0
-        while written < box.bytes.count {
-          let n = worker.writeStream(koid, box.bytes[written...], at: now)
+        while let span = box.spans.first {
+          guard let bytes = ctx.copyIn(address: span.address, bytes: span.length) else {
+            ctx.postCompletion(
+              port: port, key: key, error: syscallStatus(1, 6), result0: 0, result1: 0, aux: 0)
+            return true
+          }
+          let n = worker.writeStream(koid, bytes[...], at: now)
           if n == 0 { break }
-          written += n
+          if n == span.length {
+            box.spans.removeFirst()
+          } else {
+            box.spans[0] = (span.address + UInt64(n), span.length - n)
+            break
+          }
         }
-        if written > 0 { box.bytes = Array(box.bytes.dropFirst(written)) }
-        if box.bytes.isEmpty {
+        if box.spans.isEmpty {
           ctx.postCompletion(port: port, key: key, error: 0, result0: total, result1: 0, aux: 0)
           return true
         }
@@ -720,11 +724,14 @@ private struct ManyInbox {
   let spans: [(address: UInt64, length: Int)], capacity: Int, recordOffset: Int
 }
 
-/// In-flight send remainder: the poll closure is escaping, so the
-/// unwritten suffix lives in a box it can mutate across passes.
-final class SendRemainder {
-  var bytes: [UInt8]
-  init(_ bytes: [UInt8]) { self.bytes = bytes }
+/// In-flight send spans: the poll closure is escaping, so the unconsumed
+/// vector suffix lives in a box it can mutate across passes. The operation
+/// holds references, not bytes — the pin-path shape.
+final class SendSpans {
+  var spans: [(address: UInt64, length: Int)]
+  init(spans: [(address: UInt64, length: Int)]) {
+    self.spans = spans.filter { $0.length > 0 }
+  }
 }
 
 /// Decode a §2.1 Buffer vector: stride 24, address u64 @0, length in the
