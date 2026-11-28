@@ -57,6 +57,22 @@ public enum ParkFinish: Equatable {
   case invalid
 }
 
+/// Owner-side completion of one parked wake. `edge` is the wait queue's exact
+/// consumption state; `tokenConsumed` says whether this path won the atomic
+/// consumption of the coalesced unpark token. A false token answer after a
+/// consumed wake means a racing terminal path consumed it first, never that
+/// the notification was lost.
+public struct ParkWakeConsumption: Equatable, Sendable {
+  public let edge: EdgeWakeConsumeResult
+  public let tokenConsumed: Bool
+
+  @_semantics("tarwin.context.any")
+  public init(edge: EdgeWakeConsumeResult, tokenConsumed: Bool) {
+    self.edge = edge
+    self.tokenConsumed = tokenConsumed
+  }
+}
+
 /// Race-exact per-thread parking over one edge wait queue.
 ///
 /// The parker implements the kernel side of park/unpark without turning every
@@ -168,14 +184,28 @@ public struct ThreadParker: ~Copyable {
     return ParkUnparkOutcome(tokenWasPresent: present, woken: woken)
   }
 
-  /// Consume the token evidence after the scheduler has resumed a woken owner.
-  /// True means this terminal path consumed it. False means another terminal
-  /// path (for example a timeout that had already observed the winning wake)
-  /// consumed it first; the compare-exchange is what makes that race idempotent,
-  /// so false is not a second notification and is not by itself corruption.
+  /// Consume both halves of the wake after the scheduler has resumed the
+  /// owner. The edge ticket's slot must not become another wait before this
+  /// edge, and the unpark token must be consumed exactly once. Splitting those
+  /// consumes would either leak the fixed queue slot or leave a completed
+  /// notification indistinguishable from one belonging to the next park.
+  ///
+  /// `.alreadyConsumed` still participates in token consumption: it proves the
+  /// wake existed and a duplicate owner-side terminal path may be completing
+  /// the token half. `.stale` does not, because after re-arming the ticket can
+  /// no longer prove that this token belongs to its own wake rather than to
+  /// the successor park.
   @_semantics("tarwin.context.any")
-  public borrowing func completeWake() -> Bool {
-    consumeToken()
+  public borrowing func consumeWake(_ ticket: ParkTicket) -> ParkWakeConsumption {
+    let edge = queue.consumeWake(ticket.edge)
+    let consumedToken: Bool
+    switch edge {
+    case .consumed, .alreadyConsumed:
+      consumedToken = consumeToken()
+    case .notWoken, .stale, .invalid:
+      consumedToken = false
+    }
+    return ParkWakeConsumption(edge: edge, tokenConsumed: consumedToken)
   }
 
   /// Resolve a deadline or cancellation for a live ticket. The edge queue's
