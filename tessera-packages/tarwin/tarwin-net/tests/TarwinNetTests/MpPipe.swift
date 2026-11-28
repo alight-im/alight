@@ -102,6 +102,49 @@ final class MpPipeTests: XCTestCase {
     XCTAssertEqual(dss.dataAck, serverIdsn &+ 50)
   }
 
+  func testOutOfOrderMappingsReassembleOrdered() {
+    guard var c = openExternal() else { return XCTFail("no connection") }
+    var pipe = makePipe()
+    pipe.addSubflow(1, mss: 1000)
+    // peer schedules non-contiguously: the second segment carries the
+    // LATER connection positions first (as happens when a fast subflow
+    // overtakes a slow one). TCP on this subflow is in-order, so we feed
+    // them in subflow order but with a connection-level gap first.
+    let first100 = [UInt8](repeating: 1, count: 100)
+    // positions 100..200 arrive before positions 0..100 — the plane must
+    // hold them and emit nothing until the gap fills
+    feedInbound(&c, seq: 71, dsn: serverIdsn &+ 100, payload: first100, at: 5)
+    pipe.input(subflow: 1, connection: &c)
+    XCTAssertEqual(pipe.readableBytes, 0)
+    // now the missing prefix arrives (in subflow order behind — but on a
+    // real second subflow it would be the other connection; the plane
+    // only sees positions)
+    let head = [UInt8](repeating: 2, count: 100)
+    feedInbound(&c, seq: 171, dsn: serverIdsn, payload: head, at: 6)
+    pipe.input(subflow: 1, connection: &c)
+    XCTAssertEqual(pipe.readableBytes, 200)
+    let out = pipe.read(upTo: 200)
+    XCTAssertEqual(Array(out.prefix(100)), head)
+    XCTAssertEqual(Array(out.suffix(100)), first100)
+    XCTAssertEqual(pipe.dataAckPosition, serverIdsn &+ 200)
+  }
+
+  func testDuplicateMappingIgnored() {
+    guard var c = openExternal() else { return XCTFail("no connection") }
+    var pipe = makePipe()
+    pipe.addSubflow(1, mss: 1000)
+    let payload = [UInt8](repeating: 9, count: 50)
+    feedInbound(&c, seq: 71, dsn: serverIdsn, payload: payload, at: 5)
+    pipe.input(subflow: 1, connection: &c)
+    XCTAssertEqual(pipe.readableBytes, 50)
+    // retransmitted copy: in-order gate drops it before the plane — the
+    // stream neither duplicates nor desynchronizes
+    feedInbound(&c, seq: 71, dsn: serverIdsn, payload: payload, at: 6)
+    pipe.input(subflow: 1, connection: &c)
+    XCTAssertEqual(pipe.readableBytes, 50)
+    XCTAssertEqual(pipe.dataAckPosition, serverIdsn &+ 50)
+  }
+
   func testControlEventsSurfaceTyped() {
     guard var c = openExternal() else { return XCTFail("no connection") }
     var pipe = makePipe()
