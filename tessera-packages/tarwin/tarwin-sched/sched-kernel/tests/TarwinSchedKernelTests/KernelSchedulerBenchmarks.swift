@@ -336,6 +336,26 @@ final class KernelSchedulerBenchmarks: XCTestCase {
     XCTAssertGreaterThan(FlatPlatform.state.frequencyRequests, 0)
   }
 
+  /// One thermal reaction beside the thread limit's worth of residents. The
+  /// operation touches the cluster's four run queues and frequency governor,
+  /// never the resident threads.
+  func testThermalReactionBenchmarkAtThreadLimit() {
+    let scheduler = filled()
+    let points = UnsafeMutableBufferPointer<FrequencyPoint>.allocate(capacity: 2)
+    points.initializeElement(at: 0, to: FrequencyPoint(hz: 1_000_000_000, capacity: 500, energy: 1))
+    points.initializeElement(at: 1, to: FrequencyPoint(hz: 2_000_000_000, capacity: 1_000, energy: 2))
+    FlatPlatform.state.points = points
+    let policies = [
+      ThermalThrottlePolicy(windowNS: 1_000_000, backgroundCapPpb: 0),
+      ThermalThrottlePolicy(windowNS: 1_000_000, backgroundCapPpb: 500_000_000),
+    ]
+    measure {
+      for round in 0..<256 {
+        XCTAssertNotNil(scheduler.applyThermalReaction(cluster: 0, policy: policies[round & 1]))
+      }
+    }
+  }
+
   /// Applying and clearing one interval's boost beside the thread limit's
   /// worth of residents. The operation visits the interval's one member,
   /// never the unrelated residents or processors.

@@ -618,6 +618,55 @@ final class KernelSchedulerTests: XCTestCase {
     XCTAssertTrue(world.frequencyRequests.allSatisfy { $0.cluster == 0 })
   }
 
+  /// Section 26.4 with section 12.1: the kernel scheduler's thermal reaction
+  /// caps frequency and then installs the cluster's class runtime policy in
+  /// one operation. Invalid input changes nothing.
+  func testThermalReactionCapsFrequencyAndInstallsClassPolicy() {
+    let low: UInt64 = 1_000_000_000
+    let high: UInt64 = 2_000_000_000
+    let world = HostWorld(
+      cpus: 2,
+      frequencyPoints: [
+        FrequencyPoint(hz: low, capacity: 600, energy: 1),
+        FrequencyPoint(hz: high, capacity: 1_000, energy: 3),
+      ])
+    let stop = Atomic<Bool>(false)
+    let result = Mutex<(capped: Bool, complete: Bool, invalidUnchanged: Bool, unknownRefused: Bool)>(
+      (false, false, false, false))
+    world.boot { world in
+      let scheduler = world.scheduler!
+      world.spawn(2, qos: SchedClass.interactive) { world in
+        _ = world.spin { stop.load(ordering: .relaxed) }
+      }
+      XCTAssertTrue(scheduler.reviewFrequency(clusterOf: 0))
+      XCTAssertTrue(world.spin { world.frequencyRequests.last?.hz == high })
+      world.thermalCeilingHz = low
+      let policy = ThermalThrottlePolicy(windowNS: 1_000_000, backgroundCapPpb: 0)
+      guard let step = scheduler.applyThermalReaction(cluster: 0, policy: policy) else {
+        return XCTFail("thermal reaction refused a valid cluster")
+      }
+      let capped = world.frequencyRequests.last?.hz == low
+      let requests = world.frequencyRequests.count
+      let invalid = scheduler.applyThermalReaction(
+        cluster: 0, policy: ThermalThrottlePolicy(windowNS: 0, backgroundCapPpb: 0))
+      let unknown = scheduler.applyThermalReaction(cluster: 1, policy: policy)
+      result.withLock {
+        $0 = (
+          capped, step.throttle.complete,
+          invalid == nil && world.frequencyRequests.count == requests,
+          unknown == nil)
+      }
+      stop.store(true, ordering: .relaxed)
+      world.done.signal()
+    }
+    XCTAssertTrue(world.finish())
+    let seen = result.withLock { $0 }
+    XCTAssertTrue(seen.capped)
+    XCTAssertTrue(seen.complete)
+    XCTAssertTrue(seen.invalidUnchanged)
+    XCTAssertTrue(seen.unknownRefused)
+  }
+
   /// Section 12.9: sleepers due together are woken a bounded number to an
   /// interrupt, and all of them are woken.
   func testSleepersDueTogetherAreAllWokenInBoundedInterrupts() {
