@@ -589,7 +589,7 @@
       let words = UnsafeMutablePointer<UInt64>(bitPattern: UInt(placement.startPage)),
       ArmSecondaryEntryLayout.validate(
         handoffPhysical: placement.startPagePhysical, stackTopPhysical: stackTop,
-        keysPhysical: keys, reserved1: 0),
+        keysPhysical: keys, reserved1: 0, format: configuration.format),
       let client = ArmPSCIClient()
     else { return false }
     words[ArmSecondaryEntryLayout.stackTop / 8] = stackTop
