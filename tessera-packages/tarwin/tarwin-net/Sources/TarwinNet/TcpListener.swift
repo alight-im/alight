@@ -6,6 +6,9 @@ struct TcpPeerSyn {
   let mark: IpEcn
   /// The SYN's MP_CAPABLE body exactly as offered, for responder validation.
   let mpSynBody: [UInt8]?
+  /// The SYN's MP_JOIN body when present — a new subflow for an existing
+  /// session rather than a new connection.
+  let mpJoinSynBody: [UInt8]?
   init(_ p: TcpSegment) {
     sequence = p.sequence
     window = p.window
@@ -16,6 +19,7 @@ struct TcpPeerSyn {
     ace = aceValue(ae: p.ae, cwr: p.flags & 0x80 != 0, ece: p.flags & 0x40 != 0)
     mark = p.ecn
     mpSynBody = p.options.multipath.first(where: { $0.subtype == 0 }).map { Array($0.body) }
+    mpJoinSynBody = p.options.multipath.first(where: { $0.subtype == 1 }).map { Array($0.body) }
   }
   /// When the server is AccECN-capable and the SYN requested it, the
   /// SYN/ACK answers with the Table 2 reflection of the SYN's IP-ECN field.
@@ -43,11 +47,12 @@ private struct HalfOpen {
   var retryAt: UInt64, rto: UInt64 = 1_000_000_000, sent = false
   var accurate = false
   var mpResponder: MpResponder?
+  var mpJoinResponder: MpJoinResponder?
   func response(_ capacity: Int, now: UInt64) -> [UInt8] {
     let ts = offset.map { $0 &+ UInt32(truncatingIfNeeded: now / 1_000_000) }
     return peer.reply(
       path: path, sequence: sequence, capacity: capacity, stamp: ts, accurate: accurate,
-      mpBody: mpResponder?.synAckOptionBody())
+      mpBody: mpResponder?.synAckOptionBody() ?? mpJoinResponder?.synAckOptionBody())
   }
 }
 public enum TcpListenInput: ~Copyable {
@@ -72,10 +77,19 @@ public struct TcpListener: ~Copyable {
   /// offering MP_CAPABLE are answered as plain TCP. The closure must draw
   /// fresh unpredictable key material per call (same entropy class as ISS).
   private let multipathKeys: (() -> UInt64)?
+  /// Session registry for MP_JOIN passive admission: resolve a receiver
+  /// token to the session's keys, and draw fresh nonce material. nil
+  /// disables joining — MP_JOIN SYNs are noise like any other unknown
+  /// option. The lookup must validate token/key consistency itself.
+  private let multipathJoin:
+    (lookup: (UInt32) -> (localKey: UInt64, peerKey: UInt64)?, nonce: () -> UInt32, addressId: UInt8)?
   public init?(
     serverEntitled: Bool, local: [UInt8], port: UInt16, interface: UInt64, epoch: UInt64,
     backlog: Int, receiveBytes: Int, control: TcpControlLaw = .bbr,
-    multipathKeys: (() -> UInt64)? = nil
+    multipathKeys: (() -> UInt64)? = nil,
+    multipathJoin: (
+      lookup: (UInt32) -> (localKey: UInt64, peerKey: UInt64)?, nonce: () -> UInt32, addressId: UInt8
+    )? = nil
   ) {
     guard serverEntitled, local.count == 4 || local.count == 16, port != 0, interface != 0,
       epoch != 0,
@@ -89,6 +103,7 @@ public struct TcpListener: ~Copyable {
     capacity = receiveBytes
     self.control = control
     self.multipathKeys = multipathKeys
+    self.multipathJoin = multipathJoin
     entries.reserveCapacity(backlog)
   }
   public mutating func close() {
@@ -152,6 +167,16 @@ public struct TcpListener: ~Copyable {
         let body = p.options.multipath.first(where: { $0.subtype == 0 })?.body
         responder?.receiveAck(body)
       }
+      var joinResponder = e.mpJoinResponder
+      if joinResponder != nil {
+        let body = p.options.multipath.first(where: { $0.subtype == 1 })?.body
+        joinResponder?.receiveAck(body)
+        // A failed proof never admits: the subflow simply does not exist.
+        if joinResponder?.outcome == .failed {
+          entries.remove(at: i)
+          return .ignored
+        }
+      }
       guard
         var c = TcpConnection(
           accepted: path, localNext: p.ack, peer: e.peer, capacity: capacity,
@@ -164,14 +189,29 @@ public struct TcpListener: ~Copyable {
     guard p.flags & 0x3f == 2, p.payload.isEmpty else { return .ignored }
     guard entries.count < limit else { return .full }
     let (iss, ts) = initial()
-    var responder = multipathKeys.flatMap { MpResponder(key: $0()) }
     let syn = TcpPeerSyn(p)
-    responder?.receiveSyn(syn.mpSynBody?[...])
+    var responder: MpResponder?
+    var joinResponder: MpJoinResponder?
+    if syn.mpJoinSynBody != nil, let join = multipathJoin,
+      let body = syn.mpJoinSynBody,
+      let token = MpJoin.decode(body[...])?.receiverToken,
+      let keys = join.lookup(token)
+    {
+      var jr = MpJoinResponder(
+        localKey: keys.localKey, peerKey: keys.peerKey, nonce: join.nonce(),
+        addressId: join.addressId)
+      jr.receiveSyn(syn.mpJoinSynBody?[...])
+      joinResponder = jr
+    } else {
+      responder = multipathKeys.flatMap { MpResponder(key: $0()) }
+      responder?.receiveSyn(syn.mpSynBody?[...])
+    }
     entries.append(
       HalfOpen(
         path: path, peer: syn, sequence: iss,
         offset: p.options.timestamp == nil ? nil : ts, expires: tcpLater(now, 60_000_000_000),
-        retryAt: now, accurate: control == .prague, mpResponder: responder))
+        retryAt: now, accurate: control == .prague, mpResponder: responder,
+        mpJoinResponder: joinResponder))
     reply(entries.count - 1, now: now, emit: emit)
     return .pending
   }
