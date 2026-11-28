@@ -26,6 +26,7 @@ public func guestCases() -> [GuestCase] {
   cases.append(contentsOf: deviceHotPlugCases())
   cases.append(contentsOf: bootAndUpdateCases())
   cases.append(contentsOf: systemCallCases())
+  cases.append(contentsOf: networkCases())
   cases.append(contentsOf: storageCases())
   return cases
 }
