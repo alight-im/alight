@@ -11,6 +11,9 @@ struct HubState {
   let statusEndpoint: UInt8?
   let statusBytes: Int
   let selfPowered: Bool
+  /// The hub controller electronics' own greatest draw, from the hub
+  /// descriptor. It is a lower bound on the hub configuration's internal draw.
+  let controllerMilliamps: UInt32
   /// Whether this hub's ports report USB 3 port status.
   let superSpeed: Bool
   var children: [UInt8: UInt8] = [:]
@@ -115,7 +118,7 @@ extension XHCIController {
         ? UsbHostLimits.usb3PortMilliamps : UsbHostLimits.usb2PortMilliamps
       let info = try enumerate(
         rootPort: port, route: 0, path: [port], speed: speed, translator: nil, parent: nil,
-        budget: budget, &events)
+        upstreamPower: budget, budget: budget, &events)
       rootSlots[port] = info.slot
     } catch {
       guard !dead else { throw error }
@@ -198,8 +201,8 @@ extension XHCIController {
 
   func enumerate(
     rootPort: UInt8, route: UInt32, path: [UInt8], speed: UsbSpeed,
-    translator: (slot: UInt8, port: UInt8)?, parent: UInt8?, budget: UInt32,
-    _ events: inout [UsbBusEvent]
+    translator: (slot: UInt8, port: UInt8)?, parent: UInt8?, upstreamPower: UInt32,
+    budget: UInt32, _ events: inout [UsbBusEvent]
   ) throws(DriverError) -> UsbDeviceInfo {
     guard let portPath = UsbPortPath(bytes: path) else {
       throw .unsupported("device is deeper than the USB topology allows")
@@ -212,7 +215,7 @@ extension XHCIController {
     let input = try memory.allocate(bytes: 4096).get()
     let slot = Slot(
       id: id, rootPort: rootPort, route: route, path: path, speed: speed, translator: translator,
-      parent: parent, context: context, input: input)
+      parent: parent, context: context, input: input, upstreamPowerMilliamps: upstreamPower)
     slots[id] = slot
     do throws(DriverError) {
       try memory.write(
@@ -281,6 +284,8 @@ extension XHCIController {
       }
 
       slot.configuration = configuration
+      slot.powerMilliamps = usbConfigurationRequiredMilliamps(
+        encodedMaxPower: configuration.encodedMaxPower, speed: speed)
       slot.functions = Self.functionInterfaces(
         raw[configuration.configurationValue]!, configuration)
       // Tell the controller about the endpoints, then the device.
@@ -320,6 +325,7 @@ extension XHCIController {
         isHub: isHub, linkPower: slot.link.enabled, node: node,
         interfaces: usbInterfaceNodeDescriptions(
           device: descriptor, speed: speed, configuration: configuration))
+      chargeUpstreamPower(slot)
       slot.published = true
       events.append(.attached(info))
       if isHub { hubsToScan.insert(id) }
@@ -473,6 +479,8 @@ extension XHCIController {
   }
 
   func remove(_ slot: Slot) throws(DriverError) {
+    if slot.powerChargedUpstream { releaseUpstreamPower(slot) }
+    hubDownstreamPowerMilliamps[slot.id] = nil
     slots[slot.id] = nil
     hubsToScan.remove(slot.id)
     resetsWanted.remove(slot.id)
@@ -509,7 +517,8 @@ extension XHCIController {
     }
     slot.hub = HubState(
       ports: ports, statusEndpoint: endpoint?.address, statusBytes: Int(ports) / 8 + 1,
-      selfPowered: status[0] & 1 != 0, superSpeed: superSpeed)
+      selfPowered: status[0] & 1 != 0, controllerMilliamps: UInt32(descriptor[6]),
+      superSpeed: superSpeed)
 
     // The controller routes through hubs by what the slot context says.
     let think = UInt32(descriptor[3] >> 5 & 3)
@@ -608,6 +617,50 @@ extension XHCIController {
     }
   }
 
+  /// Charges this device's own configuration draw to every bus-powered hub
+  /// it passes through. USB hub descriptors exclude power for external
+  /// downstream ports, so each descendant's configuration is accounted
+  /// individually; a self-powered hub is where upstream charging stops.
+  private func chargeUpstreamPower(_ slot: Slot) {
+    var ancestorID = slot.parent
+    while let id = ancestorID, let ancestor = slots[id], let hub = ancestor.hub {
+      guard !hub.selfPowered else { break }
+      hubDownstreamPowerMilliamps[id, default: 0] += slot.powerMilliamps
+      ancestorID = ancestor.parent
+    }
+    slot.powerChargedUpstream = true
+  }
+
+  private func releaseUpstreamPower(_ slot: Slot) {
+    var ancestorID = slot.parent
+    while let id = ancestorID, let ancestor = slots[id], let hub = ancestor.hub {
+      guard !hub.selfPowered else { break }
+      if let charged = hubDownstreamPowerMilliamps[id], charged >= slot.powerMilliamps {
+        hubDownstreamPowerMilliamps[id] = charged - slot.powerMilliamps
+      }
+      ancestorID = ancestor.parent
+    }
+    slot.powerChargedUpstream = false
+  }
+
+  /// Milliamps available for a new device on one port of `slot`'s hub. A
+  /// self-powered hub supplies every port itself. A bus-powered hub may pass
+  /// no more through its upstream port than that port supplies: subtract the
+  /// hub's internal draw (its configuration draw, with the hub-controller
+  /// descriptor current as a lower bound) and the configurations already
+  /// chosen below it. A downstream port still has its unit-load cap no matter
+  /// how little the other ports draw. Removal releases the charge, so power
+  /// becomes available again.
+  private func downstreamPowerAllowance(_ slot: Slot, hub: HubState, portLimit: UInt32) -> UInt32 {
+    guard !hub.selfPowered else { return portLimit }
+    let internalDraw = max(slot.powerMilliamps, hub.controllerMilliamps)
+    guard internalDraw < slot.upstreamPowerMilliamps else { return 0 }
+    let pool = slot.upstreamPowerMilliamps - internalDraw
+    let used = hubDownstreamPowerMilliamps[slot.id] ?? 0
+    guard used < pool else { return 0 }
+    return min(portLimit, pool - used)
+  }
+
   private func enumerateHubPort(
     _ slot: Slot, _ hub: HubState, _ port: UInt8, forceReset: Bool,
     _ events: inout [UsbBusEvent]
@@ -645,14 +698,15 @@ extension XHCIController {
     var translator = slot.translator
     if slot.speed == .high, speed == .low || speed == .full { translator = (slot.id, port) }
     if speed == .high || speed.usesSuperSpeedEndpointCompanions { translator = nil }
-    let unit: UInt32 = hub.superSpeed ? 150 : UsbHostLimits.busPoweredHubPortMilliamps
-    let budget =
-      hub.selfPowered
-      ? (hub.superSpeed ? UsbHostLimits.usb3PortMilliamps : UsbHostLimits.usb2PortMilliamps) : unit
+    let full: UInt32 = hub.superSpeed ? UsbHostLimits.usb3PortMilliamps : UsbHostLimits.usb2PortMilliamps
+    let unit: UInt32 =
+      hub.superSpeed ? UsbHostLimits.usb3BusPoweredHubPortMilliamps : UsbHostLimits.busPoweredHubPortMilliamps
+    let upstream = hub.selfPowered ? full : unit
+    let budget = downstreamPowerAllowance(slot, hub: hub, portLimit: upstream)
     // Route string: one nibble per hub tier, ports above 15 saturate.
     let route = slot.route | UInt32(min(port, 15)) << UInt32(4 * (slot.path.count - 1))
     return try enumerate(
       rootPort: slot.rootPort, route: route, path: slot.path + [port], speed: speed,
-      translator: translator, parent: slot.id, budget: budget, &events)
+      translator: translator, parent: slot.id, upstreamPower: upstream, budget: budget, &events)
   }
 }
