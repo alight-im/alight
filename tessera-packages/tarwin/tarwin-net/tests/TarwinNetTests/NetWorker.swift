@@ -506,3 +506,39 @@ final class NetWorkerDatagramTests: XCTestCase {
     XCTAssertEqual(worker.pumpMailbox(33)?.count, 1)
   }
 }
+
+// MARK: - readiness signal rendering
+
+final class NetWorkerSignalTests: XCTestCase {
+  private let client: UInt64 = 1 << 1, server: UInt64 = 1 << 2
+
+  func testSignalSinkReportsTransitionsOncePerChange() {
+    let worker = NetWorker(capacity: 8, interface: 1, epoch: 1, entropy: { (0x1234_5678, nil) })
+    var reports: [(UInt64, UInt32)] = []
+    worker.signalSink = { reports.append(($0, $1)) }
+    _ = worker.createEndpoint(koid: 50)
+    _ = worker.connectEndpoint(
+      50, remote: [127, 0, 0, 1], remotePort: 80, localPort: 9871, initialSequence: 1000,
+      receiveBytes: 4096, retries: 3, entitlements: client | server, at: 0)
+    func drive(_ ticks: ClosedRange<UInt64>) {
+      for tick in ticks {
+        worker.runPass(at: tick)
+        for frame in worker.drainDriver() { _ = worker.pump.publishLoopback(frame.bytes) }
+      }
+    }
+    drive(1...4)
+    // the endpoint reported at least once (synSent zero-bits then, once
+    // the loopback listener answers, whatever the handshake reaches).
+    XCTAssertFalse(reports.isEmpty)
+    XCTAssertTrue(reports.allSatisfy { $0.0 == 50 })
+    // no repeated identical reports — the sink fires on CHANGE only.
+    let bits = reports.map { $0.1 }
+    for i in 1..<bits.count {
+      XCTAssertNotEqual(bits[i], bits[i - 1], "repeat report without a transition")
+    }
+    // quiet passes report nothing new
+    let count = reports.count
+    drive(5...8)
+    XCTAssertEqual(reports.count, count)
+  }
+}

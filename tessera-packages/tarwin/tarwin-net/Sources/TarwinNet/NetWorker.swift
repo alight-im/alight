@@ -115,6 +115,7 @@ public final class NetWorker {
     endpoints[koid] = nil
     endpointMeta[koid] = nil
     boundTuples[koid] = nil
+    lastSignaled[koid] = nil
     readShutEndpoints.remove(koid)
     timestampEndpoints.remove(koid)
     hopLimits[koid] = nil
@@ -978,6 +979,14 @@ public final class NetWorker {
   ///
   /// `permit`/`datagramPermit` are the packet-filter probes of §21.3.2;
   /// the worker itself is policy-free.
+  /// Readiness rendering hook (§3.4/§15.3): the object-layer integration
+  /// sets this once — after each pass, endpoints whose computed signals
+  /// changed since the last rendering report (koid, bits) through it.
+  /// Headers update under the object observer lock in the sink, never
+  /// here: the worker stays object-layer-free.
+  public var signalSink: ((UInt64, UInt32) -> Void)?
+  private var lastSignaled: [UInt64: UInt32] = [:]
+
   /// Time of the latest pass — providers time their emissions from it.
   public private(set) var clock: UInt64 = 0
 
@@ -1015,6 +1024,19 @@ public final class NetWorker {
         interface: interface, epoch: epoch, mtu: 1500, at: now,
         permit: permit, initial: entropy, canPromote: { true },
         accept: { self.promotions.append((connection: $0, listener: $1)) }, datagramPermit: datagramPermit, publish: publish)
+    }
+
+    // 5. readiness: endpoints whose signals moved report through the
+    //    sink. Delivery after loopback so one pass settles input before
+    //    anyone observes it.
+    if let signalSink {
+      for (koid, _) in endpoints {
+        let bits = endpointSignals(koid)
+        if lastSignaled[koid] != bits {
+          lastSignaled[koid] = bits
+          signalSink(koid, bits)
+        }
+      }
     }
   }
 
