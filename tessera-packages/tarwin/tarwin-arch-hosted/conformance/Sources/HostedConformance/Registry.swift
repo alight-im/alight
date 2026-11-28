@@ -24,6 +24,7 @@ public func hostedSuites() -> [HostedSuite] {
         makeHandleLifetimeCase(),
         makeRingSemanticsCase(),
         makePortCompletionCase(),
+        makeChannelMessageCase(),
         makeChannelCompletionCase(),
         makeSynchronousCallCase(),
       ]),

@@ -31,6 +31,7 @@ let package = Package(
         .product(name: "TarwinArchHostedMachine", package: "tarwin-arch-hosted"),
         .product(name: "TarwinArchHostedSched", package: "kernel-ports"),
         .product(name: "TarwinIPC", package: "tarwin-ipc"),
+        .product(name: "TarwinIPCChannels", package: "tarwin-ipc"),
         .product(name: "TarwinObject", package: "tarwin-object"),
         .product(name: "TarwinSched", package: "tarwin-sched"),
         .product(name: "KCore", package: "kcore"),
