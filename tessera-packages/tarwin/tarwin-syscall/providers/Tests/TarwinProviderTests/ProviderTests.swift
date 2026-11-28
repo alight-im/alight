@@ -1703,6 +1703,143 @@ final class ProviderTests: XCTestCase {
       XCTAssertEqual(invoke(TarwinCall.fileResize, [11, 1, 22, 33]).code, code)
     }
   }
+  func testEndpointIoWirePreflightAndOutcomeMapping() {
+    final class Context: EndpointIoContext {
+      var preflightOutcome: EndpointIoOutcome? = nil
+      var createOutcome: EndpointIoOutcome = .created
+      var createHandle: UInt64 = 77
+      var stateOutcome: EndpointIoOutcome = .submitted
+      var asyncOutcome: EndpointIoOutcome = .submitted
+      var preflights: [(UInt64, UInt64, UInt64)] = []
+      var creates: [(UInt32, UInt32, UInt64)] = []
+      var states: [(UInt64, [UInt64])] = []
+      var asyncs: [(UInt64, [UInt64])] = []
+      let userRange: Range<UInt64> = 0x1000..<0x10000
+      func preflight(endpoint: UInt64, need: UInt64, port: UInt64) -> EndpointIoOutcome? {
+        preflights.append((endpoint, need, port))
+        return preflightOutcome
+      }
+      func create(family: UInt32, proto: UInt32, options: UInt64) -> (EndpointIoOutcome, UInt64) {
+        creates.append((family, proto, options))
+        return (createOutcome, createHandle)
+      }
+      func state(number: UInt64, words: UnsafeBufferPointer<UInt64>) -> EndpointIoOutcome {
+        states.append((number, Array(words)))
+        return stateOutcome
+      }
+      func async(number: UInt64, words: UnsafeBufferPointer<UInt64>) -> EndpointIoOutcome {
+        asyncs.append((number, Array(words)))
+        return asyncOutcome
+      }
+      func spanInRange(_ address: UInt64, _ count: UInt64) -> Bool {
+        count == 0
+          || (address >= userRange.lowerBound && count <= userRange.upperBound - address)
+      }
+    }
+    var calls = EndpointIoCalls(context: Context())
+    func invoke(_ number: UInt64, _ words: [UInt64]) -> CallResult {
+      words.withUnsafeBufferPointer { calls.invoke(number: number, words: $0) }
+    }
+    XCTAssertEqual(calls.argumentCount(for: TarwinCall.endpointCreate), 3)
+    XCTAssertEqual(calls.argumentCount(for: TarwinCall.endpointAccept), 4)
+    XCTAssertEqual(calls.argumentCount(for: TarwinCall.endpointSendTo), 7)
+    XCTAssertEqual(calls.argumentCount(for: TarwinCall.endpointSend), 6)
+    XCTAssertEqual(calls.argumentCount(for: TarwinCall.endpointShutdown), 2)
+    XCTAssertEqual(calls.argumentCount(for: TarwinCall.endpointGetOption), 4)
+    XCTAssertNil(calls.argumentCount(for: TarwinCall.fileRead))
+
+    // Arity and unknown numbers.
+    XCTAssertEqual(invoke(TarwinCall.endpointCreate, []).code, 1)
+    XCTAssertEqual(invoke(TarwinCall.fileRead, [1, 2, 3]).code, 10)
+
+    // Create validation: family 0-1, protocol 0-3, options bits 0-1,
+    // DualStack only on Ipv6. Handle arrives in the first result register.
+    XCTAssertEqual(invoke(TarwinCall.endpointCreate, [2, 0, 0]).code, 1)
+    XCTAssertEqual(invoke(TarwinCall.endpointCreate, [0, 4, 0]).code, 1)
+    XCTAssertEqual(invoke(TarwinCall.endpointCreate, [0, 0, 4]).code, 1)
+    XCTAssertEqual(invoke(TarwinCall.endpointCreate, [0, 0, 2]).code, 1)
+    let made = invoke(TarwinCall.endpointCreate, [1, 0, 2])
+    XCTAssertEqual(made.status, 0)
+    XCTAssertEqual(made.first, 77)
+    XCTAssertEqual(calls.context.creates.last?.0, 1)
+    XCTAssertEqual(calls.context.creates.last?.1, 0)
+    XCTAssertEqual(calls.context.creates.last?.2, 2)
+    calls.context.createOutcome = .notEntitled
+    XCTAssertEqual(invoke(TarwinCall.endpointCreate, [0, 0, 0]).code, 5)
+    calls.context.createOutcome = .created
+
+    // Synchronous state calls: preflight ordering with no port, validation.
+    XCTAssertEqual(invoke(TarwinCall.endpointBind, [11, 0x2000]).status, 0)
+    XCTAssertEqual(calls.context.preflights.last?.0, 11)
+    XCTAssertEqual(calls.context.preflights.last?.1, 8)
+    XCTAssertEqual(calls.context.preflights.last?.2, 0)
+    XCTAssertEqual(invoke(TarwinCall.endpointBind, [11, 0xFFF0]).code, 1)
+    XCTAssertEqual(invoke(TarwinCall.endpointListen, [11, UInt64(UInt32.max) + 1]).code, 1)
+    XCTAssertEqual(invoke(TarwinCall.endpointListen, [11, 128]).status, 0)
+    XCTAssertEqual(invoke(TarwinCall.endpointShutdown, [11, 3]).code, 1)
+    XCTAssertEqual(invoke(TarwinCall.endpointShutdown, [11, 2]).status, 0)
+    XCTAssertEqual(calls.context.states.count, 3)
+    calls.context.preflightOutcome = .accessDenied
+    XCTAssertEqual(invoke(TarwinCall.endpointBind, [11, 0x2000]).code, 4)
+    calls.context.preflightOutcome = nil
+    XCTAssertEqual(calls.context.states.count, 3)
+
+    // Options: value caps, range-checked buffers, Manage for set, Inspect
+    // for get.
+    XCTAssertEqual(invoke(TarwinCall.endpointSetOption, [11, 22, 0x2000, 4]).code, 1)
+    XCTAssertEqual(invoke(TarwinCall.endpointSetOption, [11, 0, 0xFFF8, 16]).code, 1)
+    XCTAssertEqual(invoke(TarwinCall.endpointSetOption, [11, 0, 0x2000, 4]).status, 0)
+    XCTAssertEqual(calls.context.preflights.last?.1, 512)
+    XCTAssertEqual(invoke(TarwinCall.endpointGetOption, [11, 5, 0x2000, 4]).status, 0)
+    XCTAssertEqual(calls.context.preflights.last?.1, 256)
+    XCTAssertEqual(invoke(TarwinCall.endpointSetOption, [11, 0, 0, 0]).status, 0)
+
+    // Accept and connect: address spans, port preflight.
+    XCTAssertEqual(invoke(TarwinCall.endpointAccept, [11, 0x2000, 22, 33]).status, 0)
+    XCTAssertEqual(calls.context.preflights.last?.1, 4)
+    XCTAssertEqual(calls.context.preflights.last?.2, 22)
+    XCTAssertEqual(invoke(TarwinCall.endpointAccept, [11, 0xFFF0, 22, 33]).code, 1)
+    XCTAssertEqual(invoke(TarwinCall.endpointConnect, [11, 0x2000, 22, 33]).status, 0)
+    XCTAssertEqual(calls.context.preflights.last?.1, 8)
+    XCTAssertEqual(invoke(TarwinCall.endpointConnect, [11, 0xFFF0, 22, 33]).code, 1)
+
+    // Scatter send/receive: cap, range, flags bits 0-1.
+    XCTAssertEqual(invoke(TarwinCall.endpointSend, [11, 0x2000, 1025, 0, 22, 33]).code, 1)
+    XCTAssertEqual(invoke(TarwinCall.endpointSend, [11, 0xFFF8, 2, 0, 22, 33]).code, 1)
+    XCTAssertEqual(invoke(TarwinCall.endpointSend, [11, 0x2000, 2, 4, 22, 33]).code, 1)
+    XCTAssertEqual(invoke(TarwinCall.endpointSend, [11, 0x2000, 2, 3, 22, 33]).status, 0)
+    XCTAssertEqual(calls.context.preflights.last?.1, 8)
+    XCTAssertEqual(invoke(TarwinCall.endpointReceive, [11, 0x2000, 2, 1, 22, 33]).status, 0)
+    XCTAssertEqual(calls.context.preflights.last?.1, 4)
+
+    // Datagram batches use 56-byte entries.
+    XCTAssertEqual(invoke(TarwinCall.endpointSendMany, [11, 0x2000, 2, 0, 22, 33]).status, 0)
+    XCTAssertEqual(invoke(TarwinCall.endpointSendMany, [11, 0xFFF0, 2, 0, 22, 33]).code, 1)
+    XCTAssertEqual(invoke(TarwinCall.endpointReceiveMany, [11, 0x2000, 1, 0, 22, 33]).status, 0)
+
+    // Addressed datagrams validate the address span too.
+    XCTAssertEqual(invoke(TarwinCall.endpointSendTo, [11, 0x2000, 1, 0x3000, 0, 22, 33]).status, 0)
+    XCTAssertEqual(invoke(TarwinCall.endpointSendTo, [11, 0x2000, 1, 0xFFF0, 0, 22, 33]).code, 1)
+    XCTAssertEqual(invoke(TarwinCall.endpointReceiveFrom, [11, 0x2000, 1, 0x3000, 1, 22, 33]).status, 0)
+    XCTAssertEqual(calls.context.preflights.last?.1, 4)
+
+    // Words pass through unmodified for the boundary.
+    XCTAssertEqual(invoke(TarwinCall.endpointSend, [11, 0x2000, 2, 1, 22, 33]).status, 0)
+    let last = calls.context.asyncs.last!
+    XCTAssertEqual(last.0, TarwinCall.endpointSend)
+    XCTAssertEqual(last.1, [11, 0x2000, 2, 1, 22, 33])
+
+    // Outcome mapping.
+    calls.context.asyncOutcome = .badState
+    XCTAssertEqual(invoke(TarwinCall.endpointSend, [11, 0x2000, 2, 1, 22, 33]).code, 20)
+    calls.context.asyncOutcome = .quotaExceeded
+    XCTAssertEqual(invoke(TarwinCall.endpointSend, [11, 0x2000, 2, 1, 22, 33]).code, 32)
+    calls.context.asyncOutcome = .notEntitled
+    XCTAssertEqual(invoke(TarwinCall.endpointSend, [11, 0x2000, 2, 1, 22, 33]).code, 5)
+    calls.context.asyncOutcome = .unsupported
+    XCTAssertEqual(invoke(TarwinCall.endpointSend, [11, 0x2000, 2, 1, 22, 33]).code, 10)
+  }
+
 }
 
 
