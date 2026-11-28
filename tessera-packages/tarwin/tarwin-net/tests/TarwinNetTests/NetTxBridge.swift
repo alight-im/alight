@@ -94,3 +94,70 @@ final class NetTxBridgeTests: XCTestCase {
     XCTAssertFalse(b.publish(egress([1], connection: 1, flow: 1)))
   }
 }
+
+final class NetTxBridgeZeroCopyTests: XCTestCase {
+  private func bridge() -> NetTxBridge {
+    NetTxBridge(slots: 2, slotBytes: 2048, queuePackets: 8, queueFlows: 4) { _ in 100 }!
+  }
+  private func packet(flow: UInt64, bytes: UInt32 = 100, notBefore: UInt64 = 0) -> TxPacket {
+    TxPacket(process: 100, flow: flow, memory: 7, offset: 4096, bytes: bytes,
+      notBefore: notBefore, background: false)
+  }
+
+  func testReferencedPacketDrainsWithoutPoolConsumption() {
+    let b = bridge()
+    let payload: [UInt8] = Array(repeating: 0x5a, count: 100)
+    var released: [(UInt64, TxDisposition)] = []
+    XCTAssertTrue(b.publishReferenced(packet(flow: 1), pin: 42) { pin, d in
+      released.append((pin, d))
+    })
+    // pool slots untouched: both still free for copy-mode publishes
+    XCTAssertTrue(b.publish(NetEgress(connection: 1, bytes: [1], notBefore: 0, flow: 2, background: false)))
+    XCTAssertTrue(b.publish(NetEgress(connection: 1, bytes: [2], notBefore: 0, flow: 3, background: false)))
+    var out: [[UInt8]] = []
+    let sent = b.drain(at: 0, congested: false, read: { pin in
+      pin == 42 ? payload[...] : nil
+    }) { bytes, _ in
+      out.append(Array(bytes))
+      return true
+    }
+    XCTAssertEqual(sent, 3)
+    XCTAssertTrue(out.contains(payload))
+    // completion reported the pin back to its owner
+    XCTAssertEqual(released.count, 1)
+    XCTAssertEqual(released[0].0, 42)
+  }
+
+  func testReferencedWithoutReaderStaysQueued() {
+    let b = bridge()
+    XCTAssertTrue(b.publishReferenced(packet(flow: 1), pin: 42) { _, _ in })
+    var released = 0
+    // no reader: nothing dispatches, nothing is lost
+    XCTAssertEqual(b.drain(at: 0, congested: false) { _, _ in true }, 0)
+    // with a reader the same packet transmits
+    XCTAssertEqual(b.drain(at: 0, congested: false, read: { _ in [9][...] }) { _, _ in true }, 1)
+    _ = released
+  }
+
+  func testZeroPinRejected() {
+    let b = bridge()
+    XCTAssertFalse(b.publishReferenced(packet(flow: 1), pin: 0) { _, _ in })
+  }
+
+  func testReferencedObeysDepartureTimes() {
+    let b = bridge()
+    XCTAssertTrue(b.publishReferenced(packet(flow: 1, notBefore: 500), pin: 42) { _, _ in })
+    XCTAssertEqual(b.drain(at: 499, congested: false, read: { _ in [1][...] }) { _, _ in true }, 0)
+    XCTAssertEqual(b.drain(at: 500, congested: false, read: { _ in [1][...] }) { _, _ in true }, 1)
+  }
+
+  func testQueueFullReleasesOwnershipBackToCaller() {
+    // queuePackets 1: second referenced enqueue fails and must not retain
+    // the pin — the caller still owns the memory
+    let b = NetTxBridge(slots: 1, slotBytes: 2048, queuePackets: 1, queueFlows: 4) { _ in 100 }!
+    XCTAssertTrue(b.publishReferenced(packet(flow: 1), pin: 42) { _, _ in })
+    XCTAssertFalse(b.publishReferenced(packet(flow: 2), pin: 43) { _, _ in
+      XCTFail("release must not fire for a packet never enqueued")
+    })
+  }
+}
