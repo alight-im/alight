@@ -446,7 +446,13 @@ public struct MemoryObjectSpace: ~Copyable {
         retainedSwap = true
       }
       if sourceEntry.page >= 0 {
-        guard pages[sourceEntry.page].references != .max else {
+        // A pinned frame is wired for DMA by its owner. Cloning it would
+        // share the pin count with an object that never took the pin, and
+        // the clone unpin path could then drop the owner wiring while the
+        // device is still using the frame. Clone fails closed instead.
+        guard pages[sourceEntry.page].references != .max,
+          pages[sourceEntry.page].pins == 0
+        else {
           if let compressed = retainedCompressed { _ = dropCompressed(compressed) }
           if retainedSwap { _ = dropSwap(sourceEntry.swapSlot) }
           rollbackClone(slot, before: page, dropCompressed: dropCompressed, dropSwap: dropSwap)

@@ -261,6 +261,46 @@ private func withMemorySpace(
   }
 }
 
+@Test func cloneRejectsPinnedFrames() {
+  withMemorySpace { space in
+    guard let object = space.create(kind: .anonymous, pages: 1) else {
+      Issue.record("create")
+      return
+    }
+    let byte = UnsafeMutablePointer<UInt8>.allocate(capacity: 1)
+    defer { byte.deallocate() }
+    byte[0] = 1
+    let written = space.write(object, offset: 0, from: UnsafeRawBufferPointer(start: byte, count: 1))
+    #expect(written)
+
+    // Unpinned objects clone freely.
+    let unpinnedClone = space.clone(object)
+    #expect(unpinnedClone != nil)
+    if let unpinnedClone {
+      let destroyed = space.destroy(unpinnedClone)
+      #expect(destroyed)
+    }
+
+    // A pinned frame is wired for DMA by its owner; sharing its pin count
+    // with a clone that never took the pin would let the clone drop the
+    // owner wiring. Clone fails closed until the pin is released.
+    let pinned = space.pin(object, pageRange: 0..<1)
+    #expect(pinned)
+    let pinnedClone = space.clone(object)
+    #expect(pinnedClone == nil)
+    let unpinned = space.unpin(object, pageRange: 0..<1)
+    #expect(unpinned)
+    let cloneAfterUnpin = space.clone(object)
+    #expect(cloneAfterUnpin != nil)
+    if let cloneAfterUnpin {
+      let destroyedClone = space.destroy(cloneAfterUnpin)
+      #expect(destroyedClone)
+    }
+    let destroyed = space.destroy(object)
+    #expect(destroyed)
+  }
+}
+
 @Test func memoryObjectBitmapsAreValidated() {
   var objectSlots = [MemoryObjectRecord](repeating: MemoryObjectRecord(), count: 1)
   var entrySlots = [MemoryObjectPage](repeating: MemoryObjectPage(), count: 4)
