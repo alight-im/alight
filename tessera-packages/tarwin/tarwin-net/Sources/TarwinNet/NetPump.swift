@@ -40,6 +40,13 @@ public final class NetPump {
   /// composition's rendering of these transitions.
   private var states: [UInt64: TcpState] = [:]
   private var transitions: [(id: UInt64, from: TcpState, to: TcpState)] = []
+  /// Loopback reinjection queue: frames published onto a loopback
+  /// interface return as input on the next cycle, per the interface
+  /// kind's contract (driverless, no rings — input reinjection IS the
+  /// transmit path). Composition routes them back through inputWire,
+  /// which is the only correct re-entry: demux, reassembly and listener
+  /// scan all apply to looped traffic exactly as to wire traffic.
+  private var loopbackQueue: [[UInt8]] = []
   /// Registered UDP mailboxes by koid, scanned in input-demux order.
   private var mailboxes: [UInt64: UdpMailbox] = [:]
   private var mailboxOrder: [UInt64] = []
@@ -1115,6 +1122,43 @@ public final class NetPump {
   /// accept plumbing as inputListening. Non-error ICMP (echo) and unknown
   /// protocols are undeliverable here — a ping service is separate policy.
   @discardableResult
+  /// Queue one frame for loopback reinjection. Composition calls this
+  /// instead of ring publication whenever the egress interface is
+  /// loopback-kind. Unbounded by design of the caller's serialization:
+  /// the queue drains completely on the very next drainLoopback in the
+  /// same task turn, so memory never accumulates across turns.
+  public func publishLoopback(_ frame: [UInt8]) -> Bool {
+    loopbackQueue.append(frame)
+    return true
+  }
+
+  /// Drain looped frames back through the wire input chain. Returns the
+  /// count reinjected. Looped egress produced BY the reinjection (a
+  /// loopback-hosted service answering) re-queues and is delivered on
+  /// the next drain call — composition drives drains until empty within
+  /// one task turn, so no frame starves.
+  @discardableResult
+  public func drainLoopback(
+    interface: UInt32, epoch: UInt64, mtu: Int, at now: UInt64,
+    permit: (TcpSegment) -> Bool, initial: () -> (UInt32, UInt32?), canPromote: () -> Bool,
+    accept: (UInt64) -> Void, datagramPermit: (UInt64, UInt32, [UInt8]) -> Bool,
+    publish: (NetEgress) -> Bool
+  ) -> Int {
+    var count = 0
+    while !loopbackQueue.isEmpty {
+      // One frame per inputWire call; egress produced mid-drain requeues
+      // at the tail and is picked up by this same loop when composition
+      // routes it here — recursion bounded by the wire's own logic.
+      let frame = loopbackQueue.removeFirst()
+      _ = inputWire(
+        frame, interface: interface, epoch: epoch, mtu: mtu, at: now,
+        permit: permit, initial: initial, canPromote: canPromote, accept: accept,
+        datagramPermit: datagramPermit, publish: publish)
+      count += 1
+    }
+    return count
+  }
+
   public func inputWire(
     _ packet: [UInt8], interface: UInt32, epoch: UInt64, mtu: Int, at now: UInt64,
     permit: (TcpSegment) -> Bool, initial: () -> (UInt32, UInt32?), canPromote: () -> Bool,

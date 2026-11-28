@@ -89,7 +89,7 @@ ICMPv6-ND (`Neighbors`) sits beside this chain as before.
    listeners integrate into the same cycle — registration, paced SYN/ACK
    egress, deadline-driven retransmission through the shared timer queue,
    promotion inserting established connections into the table with accept
-   notification. UDP integrated: mailbox registration and input demux, paced datagram egress with per-flow shaping. Remaining: interface queue publication.
+   notification. UDP integrated: mailbox registration and input demux, paced datagram egress with per-flow shaping. Interface queue publication proven: pump egress publishes onto NetTxBridge and the queue scheduler drains wire frames honoring departure times, pool-full backpressure reaching the pump closure (NetTxBridgePumpTests). MPTCP composition landed ahead of order (item 7): session adoption, pipe data plane, scheduler, FASTCLOSE/TCPRST/PRIO/ADD_ADDR lifecycle, checksums, loopback reinjection — all pump-level and wire-proven.
 3. Endpoint connect plumbing + option map
 4. ~~ICMP error demux + PMTUD~~ done (NetPump.inputIcmpError, reduceMtu)
 5. UDP offload integration (capabilities-gated)
