@@ -89,11 +89,13 @@ public struct CubicControl: Equatable {
   public mutating func acknowledge(scaledAcked acked: UInt64, rtt: UInt64, now: UInt64) {
     guard acked > 0 else { return }
     if window < threshold {
-      // Slow start: one segment per acknowledged segment.
-      if window > UInt64.max / 2 - acked {
+      // RFC 5681 slow start: the window grows by at most one segment per
+      // incoming acknowledgment, however much new data it covers.
+      let growth = min(acked, Self.scale)
+      if window > UInt64.max / 2 - growth {
         window = UInt64.max / 2
       } else {
-        window += acked
+        window += growth
       }
       return
     }
@@ -142,6 +144,13 @@ public struct CubicControl: Equatable {
   mutating func installMaximumForTest(_ scaledMaximum: UInt64) {
     maximum = scaledMaximum
     kScaled = Self.scaledK(scaledMaximum)
+  }
+
+  /// Retransmission timeout: RFC 5681 drops the window to one segment while
+  /// the threshold still follows the congestion-law reduction.
+  public mutating func timeout(now: UInt64) {
+    congestion(now: now)
+    window = Self.scale
   }
 
   /// Sender left recovery without a further loss: restart the epoch clock
