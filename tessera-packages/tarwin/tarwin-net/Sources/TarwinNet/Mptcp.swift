@@ -1,0 +1,248 @@
+/// Multipath TCP v1 (RFC 8684) wire mechanics: the MP_CAPABLE handshake
+/// option, key/token/IDSN derivation and the DSS data-sequence mapping.
+/// The hash primitive is caller-injected — the kernel crypto engine owns
+/// SHA-256; these types own only the wire-exact mathematics. MP_JOIN,
+/// ADD_ADDR and the coupled congestion control are not yet implemented.
+
+/// SHA-256 derivations per RFC 8684 §3.1: the key hashes in network byte
+/// order, the token is the most significant 32 bits, the IDSN the least
+/// significant 64 bits of the same digest.
+public func mptcpToken(_ key: UInt64, sha256: ([UInt8]) -> [UInt8]) -> UInt32 {
+  var bytes: [UInt8] = []
+  for shift in stride(from: 56, through: 0, by: -8) {
+    bytes.append(UInt8(truncatingIfNeeded: key >> shift))
+  }
+  let digest = sha256(bytes)
+  guard digest.count == 32 else { return 0 }
+  return UInt32(digest[0]) << 24 | UInt32(digest[1]) << 16 | UInt32(digest[2]) << 8
+    | UInt32(digest[3])
+}
+public func mptcpIdsn(_ key: UInt64, sha256: ([UInt8]) -> [UInt8]) -> UInt64 {
+  var bytes: [UInt8] = []
+  for shift in stride(from: 56, through: 0, by: -8) {
+    bytes.append(UInt8(truncatingIfNeeded: key >> shift))
+  }
+  let digest = sha256(bytes)
+  guard digest.count == 32 else { return 0 }
+  var idsn: UInt64 = 0
+  for i in 24..<32 { idsn = idsn << 8 | UInt64(digest[i]) }
+  return idsn
+}
+
+/// The MP_CAPABLE option (RFC 8684 Figure 4). Version is the low nibble of
+/// the third octet with subtype 0x0 above it; the flags octet carries
+/// A (checksum required, 0x80), B (extensibility, 0x40 — must be zero),
+/// C (no subflows to source, 0x20) and the crypto bits D–H, of which only
+/// H (HMAC-SHA256, 0x01) is assigned.
+public struct MpCapable: Equatable {
+  public static let flagChecksum: UInt8 = 0x80
+  public static let flagExtensibility: UInt8 = 0x40
+  public static let flagNoSubflowsToSource: UInt8 = 0x20
+  public static let flagHmacSha256: UInt8 = 0x01
+
+  public let version: UInt8
+  public let flags: UInt8
+  public let senderKey: UInt64?
+  public let receiverKey: UInt64?
+  public let dataLevelLength: UInt16?
+
+  public init(version: UInt8, flags: UInt8, senderKey: UInt64?, receiverKey: UInt64?,
+    dataLevelLength: UInt16?)
+  {
+    self.version = version
+    self.flags = flags
+    self.senderKey = senderKey
+    self.receiverKey = receiverKey
+    self.dataLevelLength = dataLevelLength
+  }
+
+  /// Encode the option body (excluding kind/length) for the given packet
+  /// role. Wire lengths: SYN 2 body octets (total 4), SYN/ACK 10 (12),
+  /// ACK 18 (20), first-data ACK 20 or 22 (22/24 with checksum).
+  public func encode(role: MpCapableRole, checksum: Bool) -> [UInt8] {
+    var body: [UInt8] = [0x00 | (version & 0x0f), flags]
+    func putKey(_ key: UInt64) {
+      for shift in stride(from: 56, through: 0, by: -8) {
+        body.append(UInt8(truncatingIfNeeded: key >> shift))
+      }
+    }
+    switch role {
+    case .syn: break
+    case .synAck:
+      if let senderKey { putKey(senderKey) }
+    case .ack, .ackWithData:
+      if let senderKey { putKey(senderKey) }
+      if let receiverKey { putKey(receiverKey) }
+      if role == .ackWithData, let dataLevelLength {
+        body.append(UInt8(dataLevelLength >> 8))
+        body.append(UInt8(truncatingIfNeeded: dataLevelLength))
+        if checksum { body += [0, 0] }
+      }
+    }
+    return body
+  }
+
+  /// Decode one option body. Returns nil on any wire violation: B=1, no
+  /// crypto algorithm, trailing garbage, or a length inconsistent with the
+  /// keys present.
+  public static func decode(_ body: ArraySlice<UInt8>) -> MpCapable? {
+    let b = Array(body)
+    guard b.count == 2 || b.count == 10 || b.count == 18 || b.count == 20 || b.count == 22,
+      b.count >= 2
+    else { return nil }
+    let version = b[0] & 0x0f
+    let flags = b[1]
+    // B=1 silently falls back per §3.1; crypto must name an algorithm.
+    guard flags & flagExtensibility == 0, flags & 0x1f != 0 else { return nil }
+    func key(_ at: Int) -> UInt64 {
+      var k: UInt64 = 0
+      for i in at..<at + 8 { k = k << 8 | UInt64(b[i]) }
+      return k
+    }
+    var sender: UInt64?
+    var receiver: UInt64?
+    var length: UInt16?
+    if b.count >= 10 { sender = key(2) }
+    if b.count >= 18 { receiver = key(10) }
+    if b.count >= 20 {
+      length = UInt16(b[18]) << 8 | UInt16(b[19])
+      if b.count == 22 {
+        // Checksum octets: any value is wire-valid; integrity is the
+        // receiver's comparison, not a parse concern.
+      }
+    }
+    return MpCapable(
+      version: version, flags: flags, senderKey: sender, receiverKey: receiver,
+      dataLevelLength: length)
+  }
+}
+public enum MpCapableRole {
+  case syn, synAck, ack, ackWithData
+}
+
+/// Handshake negotiation semantics (RFC 8684 §3.1): checksums are used if
+/// either host requires them — the initiator adopts the responder's A bit
+/// on the final ACK. Crypto: the responder picks exactly one bit from the
+/// initiator's proposal; zero or several bits means fallback.
+public enum MpCapableNegotiation {
+  /// The flags the initiator's final ACK must carry given its own SYN
+  /// proposal and the responder's SYN/ACK. nil = fall back to plain TCP.
+  public static func ackFlags(syn: UInt8, synAck: UInt8) -> UInt8? {
+    // Extensibility or version compromise is handled by the caller's
+    // decode; here validate crypto intersection: exactly one shared bit.
+    let proposed = syn & 0x1f
+    let chosen = synAck & 0x1f
+    guard chosen != 0, chosen & (chosen - 1) == 0, chosen & proposed == chosen else { return nil }
+    // Checksum required if either demanded it.
+    var flags = chosen
+    if syn & MpCapable.flagChecksum != 0 || synAck & MpCapable.flagChecksum != 0 {
+      flags |= MpCapable.flagChecksum
+    }
+    flags |= syn & MpCapable.flagNoSubflowsToSource
+    return flags
+  }
+  /// True when checksums cover data on this connection.
+  public static func checksumRequired(ackFlags flags: UInt8) -> Bool {
+    flags & MpCapable.flagChecksum != 0
+  }
+}
+
+/// The DSS option (RFC 8684 Figure 9). Flags: A Data ACK present, a 8-octet
+/// ACK, M mapping present, m 8-octet DSN, F data FIN. Wire order: Data ACK,
+/// DSN, subflow sequence number, data-level length, checksum.
+public struct DssOption: Equatable {
+  public static let flagAckPresent: UInt8 = 0x01
+  public static let flagAck64: UInt8 = 0x02
+  public static let flagMappingPresent: UInt8 = 0x04
+  public static let flagDsn64: UInt8 = 0x08
+  public static let flagDataFin: UInt8 = 0x10
+
+  public let dataAck: UInt64?
+  public let dataSequence: UInt64?
+  public let subflowSequence: UInt32?
+  public let dataLevelLength: UInt16?
+  public let checksum: UInt16?
+  public let dataFin: Bool
+
+  public init(dataAck: UInt64?, dataSequence: UInt64?, subflowSequence: UInt32?,
+    dataLevelLength: UInt16?, checksum: UInt16?, dataFin: Bool)
+  {
+    self.dataAck = dataAck
+    self.dataSequence = dataSequence
+    self.subflowSequence = subflowSequence
+    self.dataLevelLength = dataLevelLength
+    self.checksum = checksum
+    self.dataFin = dataFin
+  }
+
+  /// Widths on the wire: 32-bit values are the low 32 bits unless the
+  /// corresponding 64-bit flag is negotiated — the sender chooses per
+  /// packet, with 64-bit mandatory once the space exceeds 32 bits.
+  public func encode(ack64: Bool, dsn64: Bool) -> [UInt8] {
+    var flags: UInt8 = 0
+    if dataAck != nil { flags |= DssOption.flagAckPresent | (ack64 ? DssOption.flagAck64 : 0) }
+    if dataSequence != nil {
+      flags |= DssOption.flagMappingPresent | (dsn64 ? DssOption.flagDsn64 : 0)
+    }
+    if dataFin { flags |= DssOption.flagDataFin }
+    var body: [UInt8] = [0x20, flags]  // subtype 0x2 in the high nibble
+    func put(_ value: UInt64, _ bytes: Int) {
+      for shift in stride(from: (bytes - 1) * 8, through: 0, by: -8) {
+        body.append(UInt8(truncatingIfNeeded: value >> shift))
+      }
+    }
+    if let dataAck { put(dataAck, ack64 ? 8 : 4) }
+    if let dataSequence {
+      put(dataSequence, dsn64 ? 8 : 4)
+      put(UInt64(subflowSequence ?? 0), 4)
+      put(UInt64(dataLevelLength ?? 0), 2)
+      if let checksum { put(UInt64(checksum), 2) }
+    }
+    return body
+  }
+
+  /// Decode one DSS body (the two octets after kind/length included).
+  /// `checksumNegotiated` decides whether the two final octets of a
+  /// mapping parse as a checksum or the option is malformed. nil on any
+  /// inconsistency: truncated fields, flags without content, padding.
+  public static func decode(_ body: ArraySlice<UInt8>, checksumNegotiated: Bool) -> DssOption? {
+    let b = Array(body)
+    guard b.count >= 2, b[0] & 0xf0 == 0x20 else { return nil }
+    let flags = b[1]
+    // Reserved bits above F must be zero.
+    guard flags & 0xe0 == 0 else { return nil }
+    var at = 2
+    func take(_ n: Int) -> UInt64? {
+      guard at + n <= b.count else { return nil }
+      var v: UInt64 = 0
+      for i in at..<at + n { v = v << 8 | UInt64(b[i]) }
+      at += n
+      return v
+    }
+    var ack: UInt64?
+    if flags & DssOption.flagAckPresent != 0 {
+      guard let v = take(flags & DssOption.flagAck64 != 0 ? 8 : 4) else { return nil }
+      ack = v
+    }
+    var dsn: UInt64?
+    var ssn: UInt32?
+    var length: UInt16?
+    var sum: UInt16?
+    if flags & DssOption.flagMappingPresent != 0 {
+      guard let d = take(flags & DssOption.flagDsn64 != 0 ? 8 : 4),
+        let s = take(4), let l = take(2)
+      else { return nil }
+      dsn = d
+      ssn = UInt32(s)
+      length = UInt16(l)
+      if checksumNegotiated {
+        guard let c = take(2) else { return nil }
+        sum = UInt16(c)
+      }
+    }
+    guard at == b.count else { return nil }
+    return DssOption(
+      dataAck: ack, dataSequence: dsn, subflowSequence: ssn, dataLevelLength: length,
+      checksum: sum, dataFin: flags & DssOption.flagDataFin != 0)
+  }
+}
