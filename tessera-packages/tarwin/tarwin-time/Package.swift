@@ -3,7 +3,7 @@ import PackageDescription
 
 let package = Package(
   name: "TarwinTime",
-  platforms: [.macOS(.v13)],
+  platforms: [.macOS(.v26)],
   products: [.library(name: "TarwinTime", targets: ["TarwinTime"])],
   dependencies: [],
   targets: [

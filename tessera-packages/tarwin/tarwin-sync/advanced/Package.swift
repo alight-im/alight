@@ -8,7 +8,7 @@ import PackageDescription
 // depend on it, and nothing in it depends on a higher layer.
 let package = Package(
   name: "TarwinSyncAdvanced",
-  platforms: [.macOS(.v15)],
+  platforms: [.macOS(.v26)],
   products: [
     .library(name: "TarwinSyncAdvanced", targets: ["TarwinSyncAdvanced"])
   ],
