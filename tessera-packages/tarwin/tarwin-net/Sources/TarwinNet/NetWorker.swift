@@ -115,6 +115,10 @@ public final class NetWorker {
     keepAliveParams[koid] = nil
     dscpMarks[koid] = nil
     broadcastEndpoints.remove(koid)
+    reuseEndpoints.remove(koid)
+    for (key, holder) in boundPorts where holder == koid {
+      boundPorts[key] = nil
+    }
     var remaining: [Operation] = []
     for operation in operations {
       if operation.endpoint == koid {
@@ -198,6 +202,7 @@ public final class NetWorker {
     case denied
     case invalidTuple
     case tableFull
+    case addressInUse
   }
 
   /// True for link-local or multicast destinations — the only tuples a
@@ -230,7 +235,9 @@ public final class NetWorker {
     let unrestricted = entitlements & Self.networkClient != 0
       || entitlements & Self.networkServer != 0
     guard unrestricted || Self.isLocalOnlyTuple(local) else { return .denied }
+    guard !portConflict(koid, local: local, port: port) else { return .addressInUse }
     boundTuples[koid] = (local, port)
+    claimPort(koid, local: local, port: port)
     return nil
   }
 
@@ -243,6 +250,34 @@ public final class NetWorker {
 
   /// Bound local tuple per endpoint koid, fixed by bindEndpoint.
   private var boundTuples: [UInt64: (local: [UInt8], port: UInt16)] = [:]
+
+  /// Port ownership for conflict detection: (family-width, port) → koid.
+  /// §15.2 ReuseAddress permits sharing a port already bound with the
+  /// same option — the socket-standard SO_REUSEADDR contract for UDP;
+  /// listeners never share in this composition.
+  private var boundPorts: [[UInt8]: UInt64] = [:]
+  private var reuseEndpoints: Set<UInt64> = []
+
+  public func setReuseAddress(_ koid: UInt64, _ reuse: Bool) {
+    if reuse { reuseEndpoints.insert(koid) } else { reuseEndpoints.remove(koid) }
+  }
+
+  /// Conflict key: width prefix + local address + port — distinct local
+  /// addresses never conflict even on the same port, matching socket
+  /// semantics (SO_REUSEADDR governs same-tuple sharing only).
+  private func portKey(_ local: [UInt8], _ port: UInt16) -> [UInt8] {
+    [UInt8(local.count)] + local + [UInt8(port & 0xff), UInt8(port >> 8)]
+  }
+
+  /// Sharing requires the option on BOTH endpoints.
+  func portConflict(_ koid: UInt64, local: [UInt8], port: UInt16) -> Bool {
+    guard let holder = boundPorts[portKey(local, port)], holder != koid else { return false }
+    return !(reuseEndpoints.contains(koid) && reuseEndpoints.contains(holder))
+  }
+
+  func claimPort(_ koid: UInt64, local: [UInt8], port: UInt16) {
+    boundPorts[portKey(local, port)] = koid
+  }
 
   /// The bound tuple of one endpoint, for the listen composition.
   public func boundTuple(of koid: UInt64) -> (local: [UInt8], port: UInt16)? {
@@ -612,6 +647,7 @@ public final class NetWorker {
     let unrestricted = entitlements & Self.networkClient != 0
       || entitlements & Self.networkServer != 0
     guard unrestricted || Self.isLocalOnlyTuple(local) else { return .denied }
+    guard !portConflict(koid, local: local, port: port) else { return .addressInUse }
     let family: IpFamily = local.count == 16 ? .v6 : .v4
     var binding = UdpEndpoint(process: process, family: family, port: port, limit: packets)
     binding.local = local
@@ -621,6 +657,8 @@ public final class NetWorker {
         packets: packets, bytes: bytes)
     else { return .invalidTuple }
     pump.addMailbox(mailbox)
+    boundTuples[koid] = (local, port)
+    claimPort(koid, local: local, port: port)
     endpoints[koid] = .datagram
     return nil
   }
