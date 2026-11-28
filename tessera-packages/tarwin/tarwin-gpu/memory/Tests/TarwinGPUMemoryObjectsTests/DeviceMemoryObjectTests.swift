@@ -119,6 +119,92 @@ final class DeviceMemoryObjectTests: XCTestCase {
     }
   }
 
+  func testRegisteredPhysicalObjectPublishesAsOneKernelComposition() {
+    let harness = GpuMemoryObjectsHarness(objects: 1, frames: 32, physicalPages: 8...15)
+    let storage = tableStorage()
+    defer {
+      storage.deinitialize()
+      storage.deallocate()
+    }
+    guard var table = DeviceMemoryTable(storage: storage, aperture: aperture()!, device: device)
+    else { return XCTFail() }
+    let allocator = TestDeviceMemoryObjectAllocator(harness: harness)
+
+    guard let published = GpuDeviceMemoryObjects.createRegisteredPublished(
+      composition: &harness.memory, table: &table,
+      base: apertureBase, bytes: objectBytes, cpuVisible: true,
+      maximumRights: 0x1234, allocator: allocator)
+    else { return XCTFail("registered physical object did not publish") }
+    defer { harness.releaseHeader(UnsafeMutablePointer(mutating: published.memory)!) }
+
+    XCTAssertEqual(published.koid, published.memory.pointee.koid)
+    XCTAssertEqual(published.memory.pointee.maximumRights, 0x1234)
+    XCTAssertEqual(harness.memory.object(forKoid: published.koid), published.object)
+    XCTAssertEqual(harness.memory.koid(forObject: published.object), published.koid)
+    XCTAssertNotNil(table.lookup(base: apertureBase, bytes: objectBytes))
+    XCTAssertTrue(
+      GpuDeviceMemoryObjects.exactPhysicalObject(
+        published.object, memory: published.memory, composition: harness.memory,
+        base: apertureBase, bytes: objectBytes))
+    XCTAssertEqual(allocator.discarded, 0)
+  }
+
+  func testPublicationMintFailureRollsBackEveryPiece() {
+    let harness = GpuMemoryObjectsHarness(objects: 1, frames: 32, physicalPages: 8...15)
+    let storage = tableStorage()
+    defer {
+      storage.deinitialize()
+      storage.deallocate()
+    }
+    guard var table = DeviceMemoryTable(storage: storage, aperture: aperture()!, device: device)
+    else { return XCTFail() }
+    let allocator = TestDeviceMemoryObjectAllocator(harness: harness)
+    allocator.failNextMint = true
+
+    XCTAssertNil(
+      GpuDeviceMemoryObjects.createRegisteredPublished(
+        composition: &harness.memory, table: &table,
+        base: apertureBase, bytes: objectBytes, cpuVisible: true,
+        maximumRights: 0x300, allocator: allocator))
+    XCTAssertNil(table.lookup(base: apertureBase, bytes: objectBytes))
+    XCTAssertEqual(allocator.discarded, 0)
+
+    guard let retry = GpuDeviceMemoryObjects.createRegisteredPublished(
+      composition: &harness.memory, table: &table,
+      base: apertureBase, bytes: objectBytes, cpuVisible: true,
+      maximumRights: 0x300, allocator: allocator)
+    else { return XCTFail("mint failure leaked the object or binding reservation") }
+    harness.releaseHeader(UnsafeMutablePointer(mutating: retry.memory)!)
+  }
+
+  func testPublicationRegistrationFailureDiscardsMintedHeaderAndRetriesCleanly() {
+    let harness = GpuMemoryObjectsHarness(objects: 1, frames: 32, physicalPages: 8...15)
+    let storage = tableStorage()
+    defer {
+      storage.deinitialize()
+      storage.deallocate()
+    }
+    guard var table = DeviceMemoryTable(storage: storage, aperture: aperture()!, device: device)
+    else { return XCTFail() }
+    XCTAssertTrue(table.register(base: apertureBase, bytes: objectBytes, cpuVisible: false))
+    let allocator = TestDeviceMemoryObjectAllocator(harness: harness)
+
+    XCTAssertNil(
+      GpuDeviceMemoryObjects.createRegisteredPublished(
+        composition: &harness.memory, table: &table,
+        base: apertureBase, bytes: objectBytes, cpuVisible: true,
+        maximumRights: 0x300, allocator: allocator))
+    XCTAssertEqual(allocator.discarded, 1)
+    XCTAssertTrue(table.unregister(base: apertureBase, bytes: objectBytes))
+
+    guard let retry = GpuDeviceMemoryObjects.createRegisteredPublished(
+      composition: &harness.memory, table: &table,
+      base: apertureBase, bytes: objectBytes, cpuVisible: true,
+      maximumRights: 0x300, allocator: allocator)
+    else { return XCTFail("registration failure leaked the object or binding reservation") }
+    harness.releaseHeader(UnsafeMutablePointer(mutating: retry.memory)!)
+  }
+
   func testWrongMemoryObjectCannotBindAsTheApertureObject() {
     gpuMemoryAccounting { client, driver, tree in
       guard case .installed(let name) = driver.install(client.header, rights: 0) else {

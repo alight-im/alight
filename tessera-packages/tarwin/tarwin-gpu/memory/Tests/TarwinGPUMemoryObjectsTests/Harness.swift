@@ -1,4 +1,5 @@
 import TarwinGPU
+import TarwinGPUMemoryObjects
 import TarwinMM
 import TarwinObject
 import XCTest
@@ -49,13 +50,13 @@ final class GpuMemoryObjectsHarness {
     _modify { yield &composition.pointee }
   }
 
-  func header(_ kind: UInt32) -> UnsafeMutablePointer<ObjectHeader> {
+  func header(_ kind: UInt32, maximumRights: UInt64 = 0x300) -> UnsafeMutablePointer<ObjectHeader> {
     nextHeader += 1
     let ids = KoidSource()
     let pointer = UnsafeMutablePointer<ObjectHeader>.allocate(capacity: 1)
     for _ in 1..<nextHeader { _ = ids.issue() }
     pointer.initialize(
-      to: ObjectHeader(source: ids, ownerJob: 0, kind: kind, maximumRights: 0x300)!)
+      to: ObjectHeader(source: ids, ownerJob: 0, kind: kind, maximumRights: maximumRights)!)
     return pointer
   }
 
@@ -79,6 +80,32 @@ final class GpuMemoryObjectsHarness {
     let header = header(TarwinKind.memory)
     XCTAssertTrue(memory.bind(koid: header.pointee.koid, object: object, options: 0))
     return header
+  }
+}
+
+/// Test allocator for the transactional device-memory composition. It uses
+/// the harness' deterministic koid sequence and records every unpublished
+/// header consumed by rollback.
+final class TestDeviceMemoryObjectAllocator: GpuDeviceMemoryObjectAllocator {
+  let harness: GpuMemoryObjectsHarness
+  var failNextMint = false
+  private(set) var discarded = 0
+
+  init(harness: GpuMemoryObjectsHarness) {
+    self.harness = harness
+  }
+
+  func mintMemory(maximumRights: UInt64) -> UnsafePointer<ObjectHeader>? {
+    if failNextMint {
+      failNextMint = false
+      return nil
+    }
+    return UnsafePointer(harness.header(TarwinKind.memory, maximumRights: maximumRights))
+  }
+
+  func discardMintedMemory(_ memory: UnsafePointer<ObjectHeader>) {
+    discarded += 1
+    harness.releaseHeader(UnsafeMutablePointer(mutating: memory)!)
   }
 }
 

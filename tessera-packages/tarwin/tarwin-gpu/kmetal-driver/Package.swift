@@ -1,4 +1,4 @@
-// swift-tools-version: 6.0
+// swift-tools-version: 6.2
 import PackageDescription
 
 // The Tarwin side of KMetal's driver contract (Tarwin.md section 22,
@@ -6,7 +6,7 @@ import PackageDescription
 // written against. Nothing here imports a Kios framework.
 let package = Package(
   name: "TarwinKMetal",
-  platforms: [.macOS(.v13)],
+  platforms: [.macOS(.v26)],
   products: [
     .library(name: "TarwinKMetal", targets: ["TarwinKMetal"]),
     .library(name: "TarwinKMetalTvGpu", targets: ["TarwinKMetalTvGpu"]),
