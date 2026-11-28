@@ -240,14 +240,22 @@ public struct EndpointSyncCalls<C: EndpointCallContext>: CallProvider {
         }))
         return CallResult()
       }
-      // local port: ephemeral selection is composition policy — the worker
-      // picks deterministically from the koid for now; a real ephemeral
-      // allocator is the network service's business.
-      let localPort = UInt16(0xc000 + (koid % 0x3fff))
-      let result = worker.connectEndpoint(
-        koid, remote: address.address, remotePort: address.port, localPort: localPort,
-        initialSequence: UInt32(truncatingIfNeeded: koid &* 2_654_435_761),
-        receiveBytes: 65536, retries: 5, entitlements: entitlements, at: 0)
+      // ephemeral selection scans upward from a koid-derived position —
+      // composition policy here, mechanism (conflict detection) in the
+      // worker. Exhaustion is theoretically possible, practically not.
+      var result: Result<UInt64, NetWorker.EndpointError> = .failure(.tableFull)
+      var attempted = false
+      for offset: UInt64 in 0..<0x3fff {
+        let localPort = UInt16(0xc000 + (koid &+ offset) % 0x3fff)
+        result = worker.connectEndpoint(
+          koid, remote: address.address, remotePort: address.port, localPort: localPort,
+          initialSequence: UInt32(truncatingIfNeeded: koid &* 2_654_435_761 &+ UInt64(localPort)),
+          receiveBytes: 65536, retries: 5, entitlements: entitlements, at: 0)
+        if case .failure(.addressInUse) = result { continue }
+        attempted = true
+        break
+      }
+      guard attempted else { return endpointCallError(63) }
       switch result {
       case .failure(let error):
         switch error {

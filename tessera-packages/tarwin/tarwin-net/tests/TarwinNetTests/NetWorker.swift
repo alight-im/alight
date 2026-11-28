@@ -147,6 +147,33 @@ final class NetWorkerEndpointTests: XCTestCase {
     XCTAssertFalse(worker.drainDriver().isEmpty)
   }
 
+  func testConnectClaimsEphemeralTuple() {
+    let worker = makeWorker()
+    _ = worker.createEndpoint(koid: 10)
+    _ = worker.createEndpoint(koid: 11)
+    // first connect claims (127.0.0.1, 9999)
+    guard
+      case .success = worker.connectEndpoint(
+        10, remote: [127, 0, 0, 1], remotePort: 80, localPort: 9999, initialSequence: 1000,
+        receiveBytes: 4096, retries: 3, entitlements: client, at: 0)
+    else { return XCTFail("first connect refused") }
+    // second connect on the identical tuple conflicts — before the claim
+    // composition both silently shared the ephemeral port and the
+    // connection table dropped one.
+    guard
+      case .failure(let error) = worker.connectEndpoint(
+        11, remote: [127, 0, 0, 1], remotePort: 80, localPort: 9999, initialSequence: 2000,
+        receiveBytes: 4096, retries: 3, entitlements: client, at: 0)
+    else { return XCTFail("conflicting connect admitted") }
+    XCTAssertEqual(error, .addressInUse)
+    // a different ephemeral port connects fine
+    guard
+      case .success = worker.connectEndpoint(
+        11, remote: [127, 0, 0, 1], remotePort: 80, localPort: 9998, initialSequence: 2000,
+        receiveBytes: 4096, retries: 3, entitlements: client, at: 0)
+    else { return XCTFail("distinct-port connect refused") }
+  }
+
   func testLocalOnlyBindRestrictedToLocalTuples() {
     let worker = makeWorker()
     _ = worker.createEndpoint(koid: 3)
