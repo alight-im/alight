@@ -113,6 +113,19 @@ final class DeepCPUAccountingTests: XCTestCase {
             XCTAssertEqual(
               lane.nextDeadline(at: now),
               DeepNextDeadline(domain: .monotonic, windowEnd: 1_200, boot: 2_200, due: false))
+
+            let wrongDomain = try XCTUnwrap(lane.registerDeadlineSource(token: 41, domain: .boot))
+            XCTAssertFalse(
+              deepPublishThreadCPUAccounting(
+                lane: &lane, source: wrongDomain, queue: queue, consumedCPUTime: 100, at: now))
+            XCTAssertFalse(
+              deepPublishProcessCPUAccounting(
+                lane: &lane, source: wrongDomain, queue: queue,
+                sample: ProcessCPUAccountingSample(nanoseconds: 100, activeConsumers: 1),
+                at: now))
+            XCTAssertEqual(
+              lane.nextDeadline(at: now),
+              DeepNextDeadline(domain: .monotonic, windowEnd: 1_200, boot: 2_200, due: false))
           }
         }
       }
