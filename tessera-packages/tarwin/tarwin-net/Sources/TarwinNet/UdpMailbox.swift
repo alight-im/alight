@@ -71,11 +71,22 @@ public final class UdpMailbox: EndpointPayload {
   /// one queue slot. Never retain padding or the input driver's frame storage.
   public func input(
     _ ip: [UInt8], interface: UInt32, epoch: UInt64, at now: UInt64,
-    permit: (UInt64, UInt32, [UInt8]) -> Bool
+    permit: (UInt64, UInt32, [UInt8]) -> Bool, looped: Bool = false
   ) -> DatagramAdmission {
     guard !closed, self.interface == interface, self.epoch == epoch,
       case .accepted(let d) = decodeUdp(ip), binding.matches(d, ip, UInt64(interface))
     else { return .ignored }
+    // IP_MULTICAST_LOOP enforcement: a looped multicast copy whose source
+    // port is this endpoint's own suppresses delivery here when the
+    // endpoint disabled loop. The looped signal is what makes this exact —
+    // wire frames can carry the same source port from a genuine peer and
+    // must never be suppressed; only the interface's own reflection can.
+    if looped, !binding.multicastLoop, d.sourcePort == binding.port {
+      let v4 = ip[0] >> 4 == 4
+      let multicast =
+        v4 ? ip[16] & 0xf0 == 224 : ip[24] == 0xff
+      if multicast { return .ignored }
+    }
     guard permit(binding.process, interface, ip) else { return .denied }
     guard count < slots.count, d.length <= byteLimit - bytesQueued else { return .full }
     let source = d.family == .v4 ? 12..<16 : 8..<24
