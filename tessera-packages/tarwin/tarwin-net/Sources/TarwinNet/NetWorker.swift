@@ -777,10 +777,18 @@ public final class NetWorker {
     if destination == [255, 255, 255, 255], !broadcastEndpoints.contains(koid) {
       return .denied
     }
+    // multicast destinations take the endpoint's multicastTtl, not the
+    // unicast hop limit — the socket-standard split (IP_MULTICAST_TTL
+    // defaults 1, confining multicast to the local link until widened).
+    let multicast =
+      destination.count == 4
+      ? destination[0] & 0xf0 == 224
+      : destination.count == 16 && destination[0] == 0xff
+    let effectiveHops = multicast ? mailbox.binding.multicastTtl : hops
     let route = UdpRoute(
       family: local.count == 4 ? .v4 : .v6, source: local, destination: destination,
-      sourcePort: mailbox.binding.port, destinationPort: destinationPort, hops: hops, mtu: 1500,
-      dscp: dscpMarks[koid] ?? 0)
+      sourcePort: mailbox.binding.port, destinationPort: destinationPort, hops: effectiveHops,
+      mtu: 1500, dscp: dscpMarks[koid] ?? 0)
     guard case .packet = pump.sendDatagram(route, payload, at: now, background: background,
       publish: { self.publishEgress($0) })
     else { return .invalidTuple }
