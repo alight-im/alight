@@ -17,13 +17,21 @@ Implemented pieces:
 - ordered publication: transaction sectors, terminal flush, durable write of
   the other anchor, acknowledgement;
 - writer fencing after a failed or uncertain flush/anchor publication;
-- append-only committed-sector admission, including rewrite of only
-  unreachable failed-transaction tail sectors and the bounded, mount-bound
-  in-place I/O of committed reserved extents (which remains available to a
-  writer fenced by a later failed publication, as TRFS requires);
-- deterministic power-cut injection before or after numbered writes, flushes
-  and durable writes, including lost completions after a device operation may
-  have reached media.
+- append-only committed-sector admission, including in-place revision of an
+  index node only inside the active transaction's unreachable append run,
+  rewrite of only unreachable failed-transaction tail sectors, and the bounded,
+  mount-bound in-place I/O of committed reserved extents (which remains
+  available to a writer fenced by a later failed publication, as TRFS
+  requires);
+- authenticated demand reads that validate the backward-reference bound and
+  scrub the whole output page on media failure or digest mismatch, so a failed
+  read cannot disclose even a prefix;
+- mount-and-generation mutation epochs for writeback state, so forking the
+  same digest or reopening after an uncertain flush cannot revive an old
+  mutable writer;
+- deterministic power-cut injection before, during or after numbered writes,
+  flushes and durable writes, including torn sector prefixes and lost
+  completions after a device operation may have reached media.
 
 The package uses caller-owned storage and performs no heap allocation in its
 library target. It does not choose keys, encryption or a digest primitive for
