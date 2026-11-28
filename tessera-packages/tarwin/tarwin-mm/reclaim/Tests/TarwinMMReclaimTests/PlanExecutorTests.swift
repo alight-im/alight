@@ -35,23 +35,25 @@ private func availability(
   #expect(outcome.produced == 8)
 }
 
-@Test func executorDoesNotReplanInsideAPass() {
+@Test func executorInheritsUnderproductionDownTheLadderWithoutOvershoot() {
   let plan = planReclaimPass(
     goal: 10, availability: availability(purge: 6, evict: 6, compress: 6))
   var calls: [(ReclaimRung, UInt64)] = []
   let outcome = executePlan(plan: plan) { rung, pages in
     calls.append((rung, pages))
-    // Purge underproduces because its pages are pinned. The pass still asks
-    // eviction only for the plan's assignment: inherited debt belongs to the
-    // next pass's fresh availability snapshot, not improvisation under lock.
+    // Purge underproduces because its pages are pinned. The same serialized
+    // pass still observes strict order: eviction is tried next, and compression
+    // is asked only for the deficit those cheaper rungs left.
     return rung == .purgeVolatile ? 1 : pages
   }
-  #expect(calls.count == 2)
+  #expect(calls.count == 3)
   #expect(calls[0].0 == .purgeVolatile)
   #expect(calls[0].1 == 6)
   #expect(calls[1].0 == .evictCleanFile)
-  #expect(calls[1].1 == 4)
-  #expect(outcome.produced == 5)
+  #expect(calls[1].1 == 6)
+  #expect(calls[2].0 == .compressAnonymous)
+  #expect(calls[2].1 == 3)
+  #expect(outcome.produced == 10)
 }
 
 @Test func executorClampsAMechanismThatOverreports() {
