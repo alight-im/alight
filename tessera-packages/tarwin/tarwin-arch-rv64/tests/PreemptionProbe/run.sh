@@ -26,4 +26,4 @@ if [ "$status" -ne 0 ]; then
 fi
 grep -Fx 'RV64-PREEMPTION' "$out/qemu.log" >/dev/null
 
-echo "rv64 preemption: timer and system-call thread work on kernel and user threads passed"
+echo "rv64 preemption: user-copy fault recovery, timer and system-call thread work passed"

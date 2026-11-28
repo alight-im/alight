@@ -11,10 +11,13 @@
 // themselves: every one of them finishing, with every register it held
 // intact, is the evidence.
 //
-// Before any thread exists, the boot thread checks that a kcore
-// interrupt-masking spin lock over sstatus.SIE holds a due timer interrupt
-// off for the whole critical section and no longer, and that kernel code
-// with interrupts off is not given thread work.
+// Before any thread exists, the boot thread runs the real user-copy loops
+// across a translated user hole. Their load and store page faults enter this
+// trap path, decode through rvMemoryFault as exact kernel-copy accesses,
+// resume at the assembly fixups and return failure with sstatus.SUM closed.
+// It then checks that a kcore interrupt-masking spin lock over sstatus.SIE
+// holds a due timer interrupt off for the whole critical section and no
+// longer, and that kernel code with interrupts off is not given thread work.
 //
 // A nonzero result of `probe_main`, or the argument of `probe_fail`, is a
 // failure number, printed by Boot.S as two letters ('a' is 0): the high and
@@ -34,6 +37,11 @@ func fail(_ code: UInt64) -> Never {
 @_extern(c, "probe_exception_shadow_top") func exceptionShadowTop() -> UInt64
 @_extern(c, "probe_words_address") func wordsAddress() -> UInt64
 @_extern(c, "probe_user_words_address") func userWordsAddress() -> UInt64
+@_extern(c, "probe_copy_fault_words_address") func copyFaultWordsAddress() -> UInt64
+@_extern(c, "probe_copy_buffers_address") func copyBuffersAddress() -> UInt64
+@_extern(c, "probe_user_copy_buffers_address") func userCopyBuffersAddress() -> UInt64
+@_extern(c, "probe_user_mapped_bytes") func userMappedBytes() -> UInt64
+@_extern(c, "tarwin_rv64_read_sstatus") func readSStatus() -> UInt64
 @_extern(c, "probe_user_code_address") func userCodeAddress() -> UInt64
 @_extern(c, "probe_user_stack_top") func userStackTop() -> UInt64
 @_extern(c, "probe_worker_address") func workerAddress() -> UInt64
@@ -49,6 +57,9 @@ func registerSoak(_ counter: UInt64, _ seed: UInt64, _ iterations: UInt64) -> UI
 let timerCause = RvTrapCause.supervisorTimerInterrupt.rawValue
 let breakpointCause: UInt64 = 3
 let userCallCause: UInt64 = Rv64TrapLayout.ecallFromU
+let loadPageFaultCause = RvTrapCause.loadPageFault.rawValue
+let storePageFaultCause = RvTrapCause.storePageFault.rawValue
+let userAliasBase: UInt64 = 0x1_0000_0000
 
 let stackBytes: UInt64 = 32768
 let userThread: UInt64 = 3
@@ -70,6 +81,9 @@ nonisolated(unsafe) var userPreemptions: UInt64 = 0
 nonisolated(unsafe) var systemCalls: UInt64 = 0
 nonisolated(unsafe) var userDone = false
 nonisolated(unsafe) var kernelTrapWork: UInt64 = 0
+nonisolated(unsafe) var copyFaultTraps: UInt64 = 0
+nonisolated(unsafe) var firstCopyFaultAddress: UInt64 = 0
+nonisolated(unsafe) var secondCopyFaultAddress: UInt64 = 0
 
 /// Words shared with the assembly loops: word `index` is thread `index`'s
 /// counter and word `4 + index` its result (1 passed, 2 failed).
@@ -107,6 +121,26 @@ func runsOnStack(top: UInt64) -> Bool {
   return sp < top && sp >= top - stackBytes
 }
 
+/// The populated access/fixup boundary, decoded through the package's exact
+/// stream contract on every use. Word storage stays owned by Boot.S.
+func currentCopyFaults() -> RvExpectedUserCopyFaults? {
+  guard let base = unsafe UnsafeMutablePointer<UInt64>(bitPattern: UInt(copyFaultWordsAddress()))
+  else { return nil }
+  let words = unsafe UnsafeBufferPointer(
+    start: base, count: RvExpectedUserCopyFaults.populatedWordCount)
+  return RvExpectedUserCopyFaults(populatedWords: words)
+}
+
+/// Ask the linked assembly for every access/fixup address before the first
+/// copy may fault.
+func populateCopyFaultTable() -> Bool {
+  guard let base = unsafe UnsafeMutablePointer<UInt64>(bitPattern: UInt(copyFaultWordsAddress()))
+  else { return false }
+  let words = unsafe UnsafeMutableBufferPointer(
+    start: base, count: RvExpectedUserCopyFaults.populatedWordCount)
+  return unsafe rvPopulateExpectedUserCopyFaults(into: words) && currentCopyFaults() != nil
+}
+
 /// Runs on the per-CPU exception stack. It may not switch threads there, so
 /// it asks for thread work and returns.
 @_cdecl("tarwin_rv64_exception_dispatch")
@@ -127,6 +161,24 @@ func dispatch(_ frame: UInt64) {
     guard !fromUser, !scheduling else { fail(0x24) }
     store(frame, Rv64TrapLayout.sepc, load(frame, Rv64TrapLayout.sepc) &+ 4)
     unsafe rv64RequestThreadWork()
+  case loadPageFaultCause, storePageFaultCause:
+    guard !fromUser, let copyFaults = currentCopyFaults(),
+      let fault = rvMemoryFault(
+        cause: RvTrapCause(rawValue: cause), trapValue: load(frame, Rv64TrapLayout.stval),
+        exceptionPC: load(frame, Rv64TrapLayout.sepc), fromUser: fromUser,
+        copyFaults: copyFaults, leaf: nil),
+      fault.origin == .kernelUserCopy, fault.copyFixup != 0
+    else {
+      reportUnexpected(cause, load(frame, Rv64TrapLayout.sepc))
+      while true {}
+    }
+    if copyFaultTraps == 0 {
+      firstCopyFaultAddress = fault.address
+    } else if copyFaultTraps == 1 {
+      secondCopyFaultAddress = fault.address
+    }
+    copyFaultTraps &+= 1
+    store(frame, Rv64TrapLayout.sepc, fault.copyFixup)
   default:
     reportUnexpected(cause, load(frame, Rv64TrapLayout.sepc))
     while true {}
@@ -232,6 +284,64 @@ func enterUser(_ index: UInt64) -> Never {
   unsafe enterRv64UserFrame(frame: frame, exceptionTop: exceptionStackTop())
 }
 
+func copyPattern(_ index: Int) -> UInt64 { 0x5a5a_5a00 + UInt64(index) * 0x101 }
+
+func rawMutableBuffer(_ address: UInt64, _ count: Int) -> UnsafeMutableRawBufferPointer? {
+  guard let base = unsafe UnsafeMutableRawPointer(bitPattern: UInt(address)) else { return nil }
+  return unsafe UnsafeMutableRawBufferPointer(start: base, count: count)
+}
+
+func rawBuffer(_ address: UInt64, _ count: Int) -> UnsafeRawBufferPointer? {
+  guard let base = unsafe UnsafeRawPointer(bitPattern: UInt(address)) else { return nil }
+  return unsafe UnsafeRawBufferPointer(start: base, count: count)
+}
+
+/// Exercise the real copy loops through Sv48 user translations before any
+/// thread starts. Valid aliases copy exactly; copies crossing the end of the
+/// user alias fault in the middle, enter the production trap object, decode
+/// as kernel user-copy faults through `rvMemoryFault`, resume at the exact
+/// fixup and return failure with sstatus.SUM closed again.
+func checkUserCopyFaultRecovery() -> UInt64 {
+  let kernel = copyBuffersAddress()
+  let user = userCopyBuffersAddress()
+  let mapped = userMappedBytes()
+  guard mapped == 16 * 1024 * 1024, user >= userAliasBase,
+    user + 128 <= userAliasBase + mapped
+  else { return 0x40 }
+  // The process range is larger than the populated translation span, exactly
+  // as a user address space with unmapped holes is. Validation is therefore
+  // not what makes these copies fail; the walker and fault fixup are.
+  let userRange = userAliasBase..<(userAliasBase + 3 * mapped)
+  for index in 0..<16 { store(kernel, index * 8, copyPattern(index)) }
+
+  guard let copyIn = rawMutableBuffer(kernel + 64, 32),
+    unsafe rvCopyFromUser(userSource: user, range: userRange, into: copyIn)
+  else { return 0x41 }
+  for index in 0..<4 where load(kernel + 64, index * 8) != copyPattern(index) { return 0x42 }
+
+  guard let copyOutSource = rawBuffer(kernel + 64, 32),
+    unsafe rvCopyToUser(userDestination: user + 32, range: userRange, from: copyOutSource)
+  else { return 0x43 }
+  for index in 0..<4 where load(kernel, (index + 4) * 8) != copyPattern(index) { return 0x44 }
+
+  let mappedEnd = userAliasBase + mapped
+  let edge = mappedEnd - 4
+  var traps = copyFaultTraps
+  guard let faultDestination = rawMutableBuffer(kernel + 100, 16),
+    unsafe !rvCopyFromUser(userSource: edge, range: userRange, into: faultDestination),
+    copyFaultTraps == traps + 1, firstCopyFaultAddress == mappedEnd,
+    readSStatus() & Rv64TrapLayout.sstatusSUM == 0
+  else { return 0x45 }
+
+  traps = copyFaultTraps
+  guard let faultSource = rawBuffer(kernel + 4, 16),
+    unsafe !rvCopyToUser(userDestination: edge, range: userRange, from: faultSource),
+    copyFaultTraps == traps + 1, secondCopyFaultAddress == mappedEnd,
+    readSStatus() & Rv64TrapLayout.sstatusSUM == 0
+  else { return 0x46 }
+  return 0
+}
+
 func spinUntil(_ limit: UInt64, _ done: () -> Bool) -> Bool {
   var spins: UInt64 = 0
   while !done() {
@@ -259,6 +369,9 @@ func main() -> UInt64 {
     // per-CPU one only for an entry from user mode.
     rv64WriteShadowStackPointer(shadowStackPointer(0))
   else { return 0x02 }
+  guard populateCopyFaultTable() else { return 0x03 }
+  let copyFaultResult = checkUserCopyFaultRecovery()
+  guard copyFaultResult == 0 else { return copyFaultResult }
   stopTimer()
   rv64EnableInterruptSources(Rv64InterruptEnable.timer)
 
