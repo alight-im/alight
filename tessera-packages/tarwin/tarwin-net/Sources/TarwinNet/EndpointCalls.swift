@@ -30,7 +30,9 @@ public protocol EndpointCallContext: AnyObject {
   /// is re-resolved by the kernel side; the provider passes exactly the
   /// words the caller supplied. `error` is the subsystem-6 status, zero on
   /// success.
-  func postCompletion(port: UInt64, key: UInt64, error: UInt64, result0: UInt64, result1: UInt64)
+  func postCompletion(
+    port: UInt64, key: UInt64, error: UInt64, result0: UInt64, result1: UInt64, aux: UInt64
+  )
 }
 
 /// Decode helper: NetAddress (§15.2, 32 bytes) copied in from user memory.
@@ -69,6 +71,8 @@ public struct EndpointSyncCalls<C: EndpointCallContext>: CallProvider {
     case TarwinCall.endpointConnect: return 4
     case TarwinCall.endpointAccept: return 4
     case TarwinCall.endpointSend, TarwinCall.endpointReceive: return 6
+    case TarwinCall.endpointShutdown: return 2
+    case TarwinCall.endpointSendTo, TarwinCall.endpointReceiveFrom: return 7
     default: return nil
     }
   }
@@ -106,6 +110,9 @@ public struct EndpointSyncCalls<C: EndpointCallContext>: CallProvider {
     case TarwinCall.endpointAccept: return accept(words)
     case TarwinCall.endpointSend: return send(words)
     case TarwinCall.endpointReceive: return receive(words)
+    case TarwinCall.endpointShutdown: return shutdown(words)
+    case TarwinCall.endpointSendTo: return sendTo(words)
+    case TarwinCall.endpointReceiveFrom: return receiveFrom(words)
     default: return endpointCallError(10)
     }
   }
@@ -120,7 +127,9 @@ public struct EndpointSyncCalls<C: EndpointCallContext>: CallProvider {
     let anyNetwork = entitlements & (NetWorker.networkClient | NetWorker.networkServer | (1 << 3))
     guard anyNetwork != 0 else { return endpointCallError(4) }
     guard let minted = context.mintEndpoint(rights: 15) else { return endpointCallError(28) }
-    guard context.worker.createEndpoint(koid: minted.koid) else { return endpointCallError(28) }
+    guard context.worker.createEndpoint(
+      koid: minted.koid, family: UInt32(family), proto: UInt32(proto))
+    else { return endpointCallError(28) }
     return CallResult(first: minted.handle)
   }
 
@@ -132,9 +141,16 @@ public struct EndpointSyncCalls<C: EndpointCallContext>: CallProvider {
     let ctx = context
     let worker = ctx.worker, entitlements = ctx.callerEntitlements()
     return withEndpoint(words[0], need: 8) { koid in
-      switch worker.bindEndpoint(
-        koid, local: address.address, port: address.port, entitlements: entitlements)
-      {
+      let result: NetWorker.EndpointError?
+      if worker.endpointProtocol(koid) == 1 {
+        result = worker.bindDatagramEndpoint(
+          koid, process: koid, local: address.address, port: address.port,
+          packets: 64, bytes: 1 << 20, entitlements: entitlements)
+      } else {
+        result = worker.bindEndpoint(
+          koid, local: address.address, port: address.port, entitlements: entitlements)
+      }
+      switch result {
       case .none: return CallResult()
       case .denied: return endpointCallError(4)
       case .wrongState: return endpointCallError(23)
@@ -204,15 +220,15 @@ public struct EndpointSyncCalls<C: EndpointCallContext>: CallProvider {
         // established (success) or closed/reset/timedOut (failure).
         worker.submit(NetWorker.Operation(poll: { _ in
           guard let state = worker.pump.state(of: connection) else {
-            ctx.postCompletion(port: port, key: key, error: syscallStatus(61, 6), result0: 0, result1: 0)
+            ctx.postCompletion(port: port, key: key, error: syscallStatus(61, 6), result0: 0, result1: 0, aux: 0)
             return true
           }
           switch state {
           case .established:
-            ctx.postCompletion(port: port, key: key, error: 0, result0: 0, result1: 0)
+            ctx.postCompletion(port: port, key: key, error: 0, result0: 0, result1: 0, aux: 0)
             return true
           case .closed, .reset, .timedOut:
-            ctx.postCompletion(port: port, key: key, error: syscallStatus(61, 6), result0: 0, result1: 0)
+            ctx.postCompletion(port: port, key: key, error: syscallStatus(61, 6), result0: 0, result1: 0, aux: 0)
             return true
           default:
             return false
@@ -244,12 +260,12 @@ public struct EndpointSyncCalls<C: EndpointCallContext>: CallProvider {
         // listener's stream needs (read+write+manage).
         guard let minted = ctx.mintEndpoint(rights: 15) else {
           ctx.postCompletion(
-            port: port, key: key, error: syscallStatus(28, 6), result0: 0, result1: 0)
+            port: port, key: key, error: syscallStatus(28, 6), result0: 0, result1: 0, aux: 0)
           return true
         }
         guard worker.createEndpoint(koid: minted.koid) else {
           ctx.postCompletion(
-            port: port, key: key, error: syscallStatus(28, 6), result0: 0, result1: 0)
+            port: port, key: key, error: syscallStatus(28, 6), result0: 0, result1: 0, aux: 0)
           return true
         }
         worker.rebindStream(minted.koid, connection: connection)
@@ -262,7 +278,7 @@ public struct EndpointSyncCalls<C: EndpointCallContext>: CallProvider {
           for (i, b) in path.remote.enumerated() { peer[8 + i] = b }
           _ = ctx.copyOut(address: peerOut, bytes: peer)
         }
-        ctx.postCompletion(port: port, key: key, error: 0, result0: minted.handle, result1: 0)
+        ctx.postCompletion(port: port, key: key, error: 0, result0: minted.handle, result1: 0, aux: 0)
         return true
       }))
       return CallResult()
@@ -300,7 +316,7 @@ public struct EndpointSyncCalls<C: EndpointCallContext>: CallProvider {
       guard case .stream? = worker.binding(of: koid) else { return endpointCallError(23) }
       if payload.isEmpty {
         // an all-empty vector owns zero bytes trivially.
-        ctx.postCompletion(port: port, key: key, error: 0, result0: 0, result1: 0)
+        ctx.postCompletion(port: port, key: key, error: 0, result0: 0, result1: 0, aux: 0)
         return CallResult()
       }
       let box = SendRemainder(payload)
@@ -314,15 +330,15 @@ public struct EndpointSyncCalls<C: EndpointCallContext>: CallProvider {
         }
         if written > 0 { box.bytes = Array(box.bytes.dropFirst(written)) }
         if box.bytes.isEmpty {
-          ctx.postCompletion(port: port, key: key, error: 0, result0: total, result1: 0)
+          ctx.postCompletion(port: port, key: key, error: 0, result0: total, result1: 0, aux: 0)
           return true
         }
         switch worker.streamState(koid) {
         case .reset, .timedOut:
-          ctx.postCompletion(port: port, key: key, error: syscallStatus(61, 6), result0: 0, result1: 0)
+          ctx.postCompletion(port: port, key: key, error: syscallStatus(61, 6), result0: 0, result1: 0, aux: 0)
           return true
         case .closed, .none:
-          ctx.postCompletion(port: port, key: key, error: syscallStatus(27, 6), result0: 0, result1: 0)
+          ctx.postCompletion(port: port, key: key, error: syscallStatus(27, 6), result0: 0, result1: 0, aux: 0)
           return true
         default:
           return false
@@ -356,10 +372,11 @@ public struct EndpointSyncCalls<C: EndpointCallContext>: CallProvider {
       worker.submit(NetWorker.Operation(poll: { now in
         let readable = worker.streamReadable(koid)
         let state = worker.streamState(koid)
+        let readShut = worker.readShutEndpoints.contains(koid)
         let closedQuietly: Bool
         switch state {
         case .reset, .timedOut:
-          ctx.postCompletion(port: port, key: key, error: syscallStatus(61, 6), result0: 0, result1: 0)
+          ctx.postCompletion(port: port, key: key, error: syscallStatus(61, 6), result0: 0, result1: 0, aux: 0)
           return true
         case .closeWait, .lastAck, .closed, .timeWait:
           closedQuietly = readable == 0
@@ -367,7 +384,12 @@ public struct EndpointSyncCalls<C: EndpointCallContext>: CallProvider {
           closedQuietly = false
         }
         let enough = waitAll ? readable >= capacity : readable > 0
-        guard enough || closedQuietly else { return false }
+        guard enough || closedQuietly || readShut else { return false }
+        if readShut, !enough {
+          // local read shutdown: end-of-stream regardless of wire state.
+          ctx.postCompletion(port: port, key: key, error: 0, result0: 0, result1: 0, aux: 0)
+          return true
+        }
         let bytes = worker.readStream(koid, upTo: capacity, at: now)
         // scatter into the vector in order, skipping zero-length spans.
         var offset = 0
@@ -381,11 +403,125 @@ public struct EndpointSyncCalls<C: EndpointCallContext>: CallProvider {
           offset += n
         }
         if !copied {
-          ctx.postCompletion(port: port, key: key, error: syscallStatus(1, 6), result0: 0, result1: 0)
+          ctx.postCompletion(port: port, key: key, error: syscallStatus(1, 6), result0: 0, result1: 0, aux: 0)
         } else {
           ctx.postCompletion(
-            port: port, key: key, error: 0, result0: UInt64(bytes.count), result1: 0)
+            port: port, key: key, error: 0, result0: UInt64(bytes.count), result1: 0, aux: 0)
         }
+        return true
+      }))
+      return CallResult()
+    }
+  }
+
+  /// Endpoint.shutdown(endpoint, how) — synchronous per §15.3. Write
+  /// shutdown emits the stream's FIN through the worker; read shutdown is
+  /// purely local state (TCP has no wire signal for it) tracked so pending
+  /// and future receives complete zero. Rights follow the EndpointShutdown
+  /// precedent: read shutdown needs read (4), write needs write (8).
+  private mutating func shutdown(_ words: UnsafeBufferPointer<UInt64>) -> CallResult {
+    let how = words[1]
+    guard how <= 2 else { return endpointCallError(1) }
+    let need: UInt64 = how == 0 ? 4 : how == 1 ? 8 : 12
+    let ctx = context
+    let worker = ctx.worker
+    return withEndpoint(words[0], need: need) { koid in
+      guard case .stream? = worker.binding(of: koid) else { return endpointCallError(23) }
+      if how != 0 { worker.finishStream(koid, at: worker.clock) }
+      if how != 1 { worker.shutRead(koid) }
+      return CallResult()
+    }
+  }
+
+  /// Endpoint.sendTo(endpoint, buffers*, count, address*, flags, port, key).
+  /// Copy-mode: payload copies at submission. UDP hand-off is nonblocking,
+  /// so the operation completes on its first poll with result0 = bytes the
+  /// egress owns. TRUNCATED never applies to sends.
+  private mutating func sendTo(_ words: UnsafeBufferPointer<UInt64>) -> CallResult {
+    let count = words[2], flags = words[4]
+    guard count >= 1, count <= 64, flags & ~3 == 0 else { return endpointCallError(1) }
+    guard count <= UInt64(Int.max / 24),
+      let vector = context.copyIn(address: words[1], bytes: Int(count) * 24),
+      let spans = decodeBufferVector(vector, count: Int(count)),
+      let rawAddress = context.copyIn(address: words[3], bytes: 32),
+      let address = decodeNetAddress(rawAddress)
+    else { return endpointCallError(1) }
+    var payload: [UInt8] = []
+    for span in spans where span.length > 0 {
+      guard let bytes = context.copyIn(address: span.address, bytes: span.length) else {
+        return endpointCallError(1)
+      }
+      payload.append(contentsOf: bytes)
+    }
+    guard payload.count <= 65527 else { return endpointCallError(1) }
+    let ctx = context
+    let worker = ctx.worker
+    let port = words[5], key = words[6]
+    return withEndpoint(words[0], need: 8) { koid in
+      guard case .datagram? = worker.binding(of: koid) else { return endpointCallError(23) }
+      worker.submit(NetWorker.Operation(poll: { _ in
+        let failure = worker.sendDatagramTo(
+          koid, destination: address.address, destinationPort: address.port,
+          payload: payload, hops: 64, at: worker.clock)
+        if let failure {
+          let code: UInt32 = failure == .denied ? 4 : 1
+          ctx.postCompletion(
+            port: port, key: key, error: syscallStatus(code, 6), result0: 0, result1: 0, aux: 0)
+        } else {
+          ctx.postCompletion(
+            port: port, key: key, error: 0, result0: UInt64(payload.count), result1: 0, aux: 0)
+        }
+        return true
+      }))
+      return CallResult()
+    }
+  }
+
+  /// Endpoint.receiveFrom(endpoint, buffers*, count, source*, flags, port,
+  /// key). Completion copies the oldest queued datagram into the vector,
+  /// truncating at vector capacity with aux bit0 set per §15.3, fills the
+  /// source NetAddress out-pointer, result0 = bytes transferred (the
+  /// truncated count, matching the datagram receiver precedent).
+  private mutating func receiveFrom(_ words: UnsafeBufferPointer<UInt64>) -> CallResult {
+    let count = words[2], flags = words[4]
+    guard count >= 1, count <= 64, flags & ~3 == 0 else { return endpointCallError(1) }
+    if flags & 1 != 0 { return endpointCallError(10) }  // Peek: Unsupported
+    guard count <= UInt64(Int.max / 24),
+      let vector = context.copyIn(address: words[1], bytes: Int(count) * 24),
+      let spans = decodeBufferVector(vector, count: Int(count))
+    else { return endpointCallError(1) }
+    let capacity = spans.reduce(0) { $0 + $1.length }
+    let ctx = context
+    let worker = ctx.worker
+    let sourceOut = words[3], port = words[5], key = words[6]
+    return withEndpoint(words[0], need: 4) { koid in
+      guard case .datagram? = worker.binding(of: koid) else { return endpointCallError(23) }
+      worker.submit(NetWorker.Operation(poll: { _ in
+        guard let mailbox = worker.pumpMailbox(koid), mailbox.count > 0 else { return false }
+        let message = worker.readMailboxMessage(koid)
+        guard let message else { return false }
+        let transferred = min(capacity, message.bytes.count)
+        var offset = 0
+        for span in spans where span.length > 0 && offset < transferred {
+          let n = min(span.length, transferred - offset)
+          guard ctx.copyOut(
+            address: span.address, bytes: Array(message.bytes[offset..<offset + n]))
+          else {
+            ctx.postCompletion(
+              port: port, key: key, error: syscallStatus(1, 6), result0: 0, result1: 0, aux: 0)
+            return true
+          }
+          offset += n
+        }
+        var source = [UInt8](repeating: 0, count: 32)
+        source[0] = message.source.count == 4 ? 0 : 1
+        source[4] = UInt8(message.sourcePort & 0xff)
+        source[5] = UInt8(message.sourcePort >> 8)
+        for (i, b) in message.source.enumerated() { source[8 + i] = b }
+        _ = ctx.copyOut(address: sourceOut, bytes: source)
+        let truncated: UInt64 = transferred < message.bytes.count ? 1 : 0
+        ctx.postCompletion(
+          port: port, key: key, error: 0, result0: UInt64(transferred), result1: 0, aux: truncated)
         return true
       }))
       return CallResult()
