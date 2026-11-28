@@ -1724,6 +1724,10 @@ let hostSuiteEntries: [HostSuiteEntry] = [
       "tvmm.console", "tvmm.block-multiqueue", "tvmm.net-nat-bridge", "tvmm.rng",
       "tvmm.balloon", "tvmm.pmem",
     ]),
+  HostSuiteEntry(
+    "image.boot-options", suite: "boot-update", package: "tarwin-image/bootopts",
+    filter: "TarwinBootOptsTests", relatedCases: bootCases,
+    additionalSuites: ["loader-signing"]),
 ]
 
 func hostSuiteEntrySuites(_ entry: HostSuiteEntry) -> [String] {
