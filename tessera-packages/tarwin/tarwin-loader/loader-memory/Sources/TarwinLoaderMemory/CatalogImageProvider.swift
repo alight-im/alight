@@ -1,5 +1,6 @@
 import TarwinLoader
 import TarwinLoaderKernel
+import TarwinLoaderLinking
 import TarwinMM
 import TarwinSecurity
 
@@ -9,8 +10,8 @@ import TarwinSecurity
 //
 //   find     the module's framework is opened in the catalog. The first
 //            load of an image in an epoch judges it (steps 1 and 2) outside
-//            the catalog's lock and builds what every process shares of it,
-//            its page index and export index; every other load takes the
+//            the catalog's lock and builds what every process shares of it:
+//            its page index, export index and linkage proof. Every other load takes the
 //            stored answer. The one check that is the process's own, its
 //            `svec` scale, is made on the shared answer. Then what this
 //            process alone needs of the image is pinned in one block.
@@ -108,6 +109,8 @@ public protocol ImageLoadKernel: ImageJudgementMemory {
 /// catalog's token for the state is the block's address.
 struct CatalogBuiltHeader {
   var byteCount: Int
+  /// The whole-image linkage proof of the image this block shares.
+  var validatedLink: LinkValidatedImage?
 }
 
 /// The head of a block pinned for one image of one process; the resources'
@@ -262,15 +265,26 @@ public struct CatalogImageProvider<Kernel: ImageLoadKernel>: ProcessImageProvide
     return built != nil
   }
 
-  /// The page index and, for a framework, the export index of an admitted
-  /// image, in a block of their own. Nil with `lastShortage` set when
+  /// The page index, linkage proof and, for a framework, the export index of
+  /// an admitted image, in a block of their own. Nil with `lastShortage` set when
   /// there is no memory; nil without when the image cannot be built.
   private mutating func build(
     _ image: InspectedImage, file: UnsafeRawBufferPointer, framework: Bool
   ) -> ImageCatalogBuilt? {
-    guard let need = imageCatalogRequirement(image, file: file, framework: framework) else {
-      return nil
-    }
+    guard let need = imageCatalogRequirement(image, file: file, framework: framework),
+      let reservation = imageReservationRequirement(image, file: file, machine: kernel.machine),
+      let recordRange = image.loaderRecords,
+      recordRange.lowerBound >= 0, recordRange.lowerBound <= recordRange.upperBound,
+      recordRange.upperBound <= file.count
+    else { return nil }
+    let section = UnsafeRawBufferPointer(rebasing: file[recordRange])
+    guard
+      let directory = inspectLoaderRecords(section, addressLimit: reservation.bytes),
+      let writeCount = linkValidationWriteEntryCount(
+        directory, section: section, reservationBytes: reservation.bytes),
+      writeCount <= Int.max / MemoryLayout<LoaderWriteDestination>.stride
+    else { return nil }
+    let writeScratchBytes = writeCount * MemoryLayout<LoaderWriteDestination>.stride
     var layout = BlockLayout()
     _ = layout.take(CatalogBuiltHeader.self, 1)
     let nodes = layout.take(BlakeCv.self, need.pageNodes)
@@ -283,8 +297,44 @@ public struct CatalogImageProvider<Kernel: ImageLoadKernel>: ProcessImageProvide
       lastShortage = .memory
       return nil
     }
+
+    // The block is not the image's yet: before its header and indexes are
+    // initialized its bytes are this call's validation scratch whenever they
+    // are large enough. Only an exceptionally write-dense image needs a
+    // separate temporary block.
+    let scratchBlock: UnsafeMutableRawBufferPointer
+    if writeScratchBytes <= block.count {
+      scratchBlock = block
+    } else {
+      let allocatedScratch = kernel.allocate(byteCount: writeScratchBytes)
+      if let scratch = allocatedScratch,
+        scratch.count >= writeScratchBytes, scratch.baseAddress != nil
+      {
+        scratchBlock = scratch
+      } else {
+        if let allocatedScratch { kernel.free(allocatedScratch) }
+        kernel.free(block)
+        lastShortage = .memory
+        return nil
+      }
+    }
+    let writeScratch = UnsafeMutableBufferPointer<LoaderWriteDestination>(
+      start: scratchBlock.baseAddress!.assumingMemoryBound(to: LoaderWriteDestination.self),
+      count: writeCount)
+    let validatedLink = validateLinkImage(
+      image, file: file, machine: kernel.machine, reservationBytes: reservation.bytes,
+      writeScratch: writeScratch)
+    if writeScratchBytes <= block.count {
+      for at in 0..<writeScratchBytes { scratchBlock[at] = 0 }
+    } else {
+      kernel.free(scratchBlock)
+    }
+    guard let validatedLink else {
+      kernel.free(block)
+      return nil
+    }
     block.baseAddress!.bindMemory(to: CatalogBuiltHeader.self, capacity: 1)
-      .initialize(to: CatalogBuiltHeader(byteCount: block.count))
+      .initialize(to: CatalogBuiltHeader(byteCount: block.count, validatedLink: validatedLink))
     // The block is zeroed, which is a chaining value's initial state.
     let pageNodes = UnsafeMutableBufferPointer(
       start: (block.baseAddress! + nodes).bindMemory(to: BlakeCv.self, capacity: need.pageNodes),
@@ -365,7 +415,11 @@ public struct CatalogImageProvider<Kernel: ImageLoadKernel>: ProcessImageProvide
       let directory = inspectLoaderRecords(
         UnsafeRawBufferPointer(rebasing: file[range]), addressLimit: need.bytes),
       let scratchBytes = kernel.binderScratchByteCount(image, file: file, directory: directory),
-      scratchBytes >= 0
+      scratchBytes >= 0,
+      let builtStart = UnsafeMutableRawPointer(bitPattern: UInt(built.token)),
+      let validatedLink = builtStart.assumingMemoryBound(to: CatalogBuiltHeader.self)
+        .pointee.validatedLink,
+      validatedLink.reservationBytes == need.bytes
     else { return nil }
     let bytes = Int(need.bytes)
     let pages = bytes / Int(page)
@@ -402,7 +456,7 @@ public struct CatalogImageProvider<Kernel: ImageLoadKernel>: ProcessImageProvide
       staging: raw(block, staging, bytes),
       data: typed(block, data, 1, ImageProcessData()).baseAddress!,
       machine: kernel.imageMachine(file: file, code: built.code),
-      token: UInt64(UInt(bitPattern: start)))
+      validatedLink: validatedLink, token: UInt64(UInt(bitPattern: start)))
   }
 
   private func header(_ resources: ProcessImageResources<Machine>)
