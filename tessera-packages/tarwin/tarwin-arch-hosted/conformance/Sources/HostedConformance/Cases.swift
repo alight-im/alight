@@ -70,16 +70,29 @@ public struct HostedCase: Sendable {
   /// How many virtual CPUs the machine is booted with; cases that place or
   /// migrate threads need more than one.
   public let cpuCount: Int
+  /// Interrupt lines and message vectors the machine is booted with.
+  public let lineCount: Int
+  public let messageVectorCount: Int
+  /// Where the machine's invariant counter comes from. Manual time is the
+  /// default because most kernel behavior is deterministic evidence; a case
+  /// whose behavior is a real suspend, wake or latency interaction names the
+  /// host counter explicitly.
+  public let counter: HostedCounterKind
   public let body: @Sendable (HostedCaseContext) -> HostedCaseOutcome
 
   public init(
     key: String, suite: String, title: String, cpuCount: Int = 1,
+    lineCount: Int = 0, messageVectorCount: Int = 0,
+    counter: HostedCounterKind = .manual(start: 1_000),
     body: @escaping @Sendable (HostedCaseContext) -> HostedCaseOutcome
   ) {
     self.key = key
     self.suite = suite
     self.title = title
     self.cpuCount = cpuCount
+    self.lineCount = lineCount
+    self.messageVectorCount = messageVectorCount
+    self.counter = counter
     self.body = body
   }
 }
@@ -92,4 +105,5 @@ public enum HostedSuiteName {
   public static let memory = "memory"
   public static let allocator = "allocator"
   public static let time = "time"
+  public static let power = "power"
 }
