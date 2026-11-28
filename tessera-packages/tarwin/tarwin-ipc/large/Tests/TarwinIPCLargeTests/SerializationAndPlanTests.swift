@@ -77,9 +77,14 @@ private struct ProbeAsyncCaller: ChannelCallCaller {
 
 private struct ProbeBlockingCaller: BlockingChannelCallCaller {
   var userRange: Range<UInt64> { 4096..<8192 }
+  var witness: SerializationWitness? = nil
+  var start: BlockingCallStart = .failed(code: 23)
+  var wake: BlockingCallWake = .cancelled
+  var collect: BlockingCallCollect = .failed(code: 23, detail: 0)
   var starts = 0
   var parks = 0
   var ends = 0
+  var parkSawUnserialized = false
 
   mutating func authorizeChannel(_ name: UInt64) -> UInt32 { 0 }
 
@@ -87,16 +92,17 @@ private struct ProbeBlockingCaller: BlockingChannelCallCaller {
     channel: UInt64, parameters: ChannelCallParameters, deadline: UInt64
   ) -> BlockingCallStart {
     starts += 1
-    return .failed(code: 23)
+    return start
   }
 
   mutating func parkCaller(_ wait: BlockingCallWait) -> BlockingCallWake {
     parks += 1
-    return .cancelled
+    parkSawUnserialized = witness?.depth == 0
+    return wake
   }
 
   mutating func collectCall(_ wait: BlockingCallWait) -> BlockingCallCollect {
-    .failed(code: 23, detail: 0)
+    collect
   }
 
   mutating func endCall(_ wait: BlockingCallWait) { ends += 1 }
@@ -290,6 +296,37 @@ final class SerializationAndPlanTests: XCTestCase {
     XCTAssertEqual(provider.blocking.starts, 1)
     XCTAssertEqual(provider.blocking.parks, 0)
     XCTAssertEqual(witness.entries, 1)
+    XCTAssertEqual(witness.depth, 0)
+  }
+
+  func testBlockingParkIsNeverInsideMemorySerialization() {
+    let witness = SerializationWitness()
+    let transfers = ProbeTransfers()
+    let write = ChannelWriteCalls(
+      space: ProbeChannelNamespace(), memory: ProbeUserInput(),
+      lifecycle: ProbeLifecycle(), transfers: transfers)
+    let receive = LargeChannelReceiveCalls(
+      space: ProbeChannelNamespace(), memory: ProbeUserOutput(), transfers: transfers)
+    let bytes = LargeChannelCalls(write: write, receive: receive, serialization: witness)
+    let blocking = ProbeBlockingCaller(
+      witness: witness, start: .blocked(transaction: 44, wake: .none),
+      wake: .timeout, collect: .pending)
+    var provider = LargeIPCCalls(
+      bytes: bytes, asynchronous: ProbeAsyncCaller(), blocking: blocking,
+      serialization: witness)
+    let words: [UInt64] = [1, 4096, 24, 0, 0, 4224, 128, 0, 0, UInt64.max, 0, 0]
+    let result = words.withUnsafeBufferPointer {
+      provider.invoke(number: TarwinCall.channelCall, words: $0)
+    }
+
+    XCTAssertNotEqual(result.status, 0)
+    XCTAssertEqual(provider.blocking.starts, 1)
+    XCTAssertEqual(provider.blocking.parks, 1)
+    XCTAssertEqual(provider.blocking.ends, 1)
+    XCTAssertTrue(provider.blocking.parkSawUnserialized)
+    // Start, collect and end touch pins or captures and are serialized; the
+    // sleep itself is not.
+    XCTAssertEqual(witness.entries, 3)
     XCTAssertEqual(witness.depth, 0)
   }
 
