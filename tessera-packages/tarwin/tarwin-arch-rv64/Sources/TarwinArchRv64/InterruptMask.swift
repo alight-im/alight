@@ -3,10 +3,14 @@ import KCore
 /// sstatus.SIE, the sie register and the two instructions an idle or
 /// spinning hart executes (Tarwin sections 8.6 and 18).
 public enum Rv64InterruptEnable {
-  /// Supervisor software, timer and external interrupts in sie and sip.
+  /// Supervisor software, timer, external and local counter-overflow
+  /// interrupts in sie and sip. Architecturally counter-overflow is maskable,
+  /// but Tarwin assigns it to the pseudo-NMI band: the ordinary kernel mask
+  /// never clears its sie bit; only a full sstatus.SIE mask holds it back.
   public static let software: UInt64 = 1 << 1
   public static let timer: UInt64 = 1 << 5
   public static let external: UInt64 = 1 << 9
+  public static let counterOverflow: UInt64 = 1 << 13
 }
 
 #if arch(riscv64) && os(none) && hasFeature(Embedded) && hasFeature(Extern)

@@ -160,7 +160,7 @@ python3 - "$root/Sources/TarwinArchRv64Asm/Entry.S" <<'PY'
 import sys
 text = open(sys.argv[1]).read()
 start = text.index('tarwin_sbi_model_identity:')
-end = text.index('.globl tarwin_sbi_hsm_present', start)
+end = text.index('.globl tarwin_sbi_spec_version', start)
 body = [line.split('#')[0].strip() for line in text[start:end].splitlines()]
 body = [line for line in body if line and not line.endswith(':')]
 try:
@@ -176,6 +176,40 @@ stores = [body.index('sd s1, 0(s0)'), body.index('sd s2, 8(s0)'), body.index('sd
 if stores != sorted(stores) or stores[0] < ecalls[-1]:
     raise SystemExit('machine identity writes output before complete SBI success')
 PY
+# The SBI PMU hard-lockup wrappers name the PMU extension and the exact
+# function IDs whose return conventions the Swift boundary relies on.
+python3 - "$root/Sources/TarwinArchRv64Asm/Entry.S" <<'PY'
+import sys
+text = open(sys.argv[1]).read()
+functions = [
+    ('tarwin_sbi_pmu_num_counters', 0),
+    ('tarwin_sbi_pmu_counter_info', 1),
+    ('tarwin_sbi_pmu_config_matching', 2),
+    ('tarwin_sbi_pmu_counter_start', 3),
+    ('tarwin_sbi_pmu_counter_stop', 4),
+]
+for symbol, fid in functions:
+    start = text.index(symbol + ':')
+    end = text.index('.globl ', start + len(symbol) + 1)
+    body = [line.split('#')[0].strip() for line in text[start:end].splitlines()]
+    body = [line for line in body if line and not line.endswith(':')]
+    try:
+        extension = body.index('li a7, 0x504d55')
+        selector = body.index('li a6, ' + str(fid))
+        call = body.index('ecall')
+    except ValueError as error:
+        raise SystemExit(symbol + ' does not make exactly its named SBI PMU call') from error
+    if not extension < selector < call or body.count('ecall') != 1:
+        raise SystemExit(symbol + ' orders its SBI PMU operands incorrectly')
+start = text.index('tarwin_sbi_pmu_present:')
+end = text.index('.globl tarwin_sbi_pmu_num_counters', start)
+probe = [line.split('#')[0].strip() for line in text[start:end].splitlines()]
+if not any(line.startswith('li a0, 0x504d55') for line in probe) \
+    or not any(line.startswith('li a6, 3') for line in probe) or probe.count('ecall') != 1:
+    raise SystemExit('the PMU presence probe is not the BASE extension probe of PMU')
+PY
+grep -Eq 'csrr[[:space:]]+a0, *(scountovf|0xda0|3488)' "$out/disassembly"
+grep -Eq '(csrc[[:space:]]+sip, *a0|csrrc[[:space:]]+zero, *(sip|0x144|324), *a0)' "$out/disassembly"
 # Both IMSIC indirect-window accesses mask SIE while borrowing siselect and
 # restore the caller's original sstatus rather than enabling interrupts blindly.
 test "$(grep -c 'csrrci t1, sstatus, 2' "$root/Sources/TarwinArchRv64Asm/Entry.S")" -ge 2
@@ -220,7 +254,33 @@ test "$(grep -c 'li t5, 0x6600' "$root/Sources/TarwinArchRv64Asm/Entry.S")" -ge 
 # the one sequence is expanded in each. tests/ControlFlowProbe executes it,
 # and tests/FirmwareIdleProbe the resume entry's.
 test "$(grep -cx '    TARWIN_RV64_ENABLE_SUPERVISOR_CFI' "$root/Sources/TarwinArchRv64Asm/Entry.S")" -eq 3
+test "$(grep -cx '    TARWIN_RV64_REQUIRE_SUPERVISOR_CFI' "$root/Sources/TarwinArchRv64Asm/Entry.S")" -eq 3
 test "$(grep -Ec 'csrs[[:space:]]+senvcfg' "$out/disassembly")" -ge 4
+# Every entry proves both supervisor CFI mechanisms after requesting them,
+# and the trap observer is state-transparent even though its proof
+# deliberately raises a software-check exception.
+python3 - "$root/Sources/TarwinArchRv64Asm/Entry.S" <<'PY'
+import sys
+text = open(sys.argv[1]).read()
+macro = text[text.index('.macro TARWIN_RV64_REQUIRE_SUPERVISOR_CFI'):]
+macro = macro[:macro.index('.endm')]
+for line in (
+    'mv s2, a0',
+    'mv s3, a1',
+    'call tarwin_rv64_supervisor_cfi_state',
+    'mv a0, s2',
+    'mv a1, s3',
+    'li t1, 3',
+    'bne t0, t1, tarwin_rv64_bad_boot',
+):
+    if line not in macro:
+        raise SystemExit('rv64 supervisor CFI admission proof is incomplete: ' + line)
+observer = text[text.index('tarwin_rv64_supervisor_cfi_state:'):]
+observer = observer[:observer.index('.size tarwin_rv64_supervisor_cfi_state')]
+for line in ('csrr t2, stval', 'csrw stval, t2'):
+    if line not in observer:
+        raise SystemExit('rv64 CFI observer does not preserve stval')
+PY
 # The suspend path pushes the return address it keeps and checks it on both
 # ways back: when firmware returns and when the hart is restarted.
 suspend=$(sed -n '/<tarwin_rv64_hart_suspend>:/,/<tarwin_imsic_read>:/p' "$out/disassembly")

@@ -178,6 +178,23 @@
 99:
 .endm
 
+/* Section 5.1 makes both supervisor CFI mechanisms mandatory hardware, not
+   optional conveniences: after the enable request the entry itself proves
+   them before any kernel code that a missing enforcement could endanger.
+   The observer is architecture code in this same object, needs no stack and
+   restores the trap controls it borrows. a0 and a1 (the architectural boot
+   or handoff arguments) survive in s2/s3; failure is terminal before the
+   hart has a kernel stack. */
+.macro TARWIN_RV64_REQUIRE_SUPERVISOR_CFI
+    mv s2, a0
+    mv s3, a1
+    call tarwin_rv64_supervisor_cfi_state
+    mv t0, a0
+    mv a0, s2
+    mv a1, s3
+    li t1, 3
+    bne t0, t1, tarwin_rv64_bad_boot
+.endm
 
 .section .text.tarwin_rv64_entry,"ax",@progbits
 .balign 16
@@ -197,6 +214,7 @@ tarwin_rv64_kernel_entry:
     li t0, 0x40000
     csrc sstatus, t0
     TARWIN_RV64_ENABLE_SUPERVISOR_CFI
+    TARWIN_RV64_REQUIRE_SUPERVISOR_CFI
     /* With shadow stacks in force the hart has one before the first
        function that could push: ssp is a register of this mode exactly
        when senvcfg.SSE reads one. */
@@ -257,6 +275,7 @@ tarwin_rv64_secondary_entry:
     li t0, 0x40000
     csrc sstatus, t0
     TARWIN_RV64_ENABLE_SUPERVISOR_CFI
+    TARWIN_RV64_REQUIRE_SUPERVISOR_CFI
     csrr t0, satp
     bnez t0, tarwin_rv64_bad_boot
     beqz a1, tarwin_rv64_bad_boot
@@ -1369,6 +1388,21 @@ tarwin_rv64_set_sie:
 tarwin_rv64_clear_sie:
     csrc sie, a0
     ret
+.globl tarwin_rv64_read_sip
+tarwin_rv64_read_sip:
+    csrr a0, sip
+    ret
+.globl tarwin_rv64_clear_sip
+tarwin_rv64_clear_sip:
+    csrc sip, a0
+    ret
+/* Sscofpmf's supervisor overflow summary. The counter enables that make an
+ * hpmcounter visible also make its scountovf bit visible; composition refuses
+ * a firmware PMU that cannot produce the architected evidence. */
+.globl tarwin_rv64_read_scountovf
+tarwin_rv64_read_scountovf:
+    csrr a0, scountovf
+    ret
 /* Clear the sie bits in a0 and return sie as it was, in one instruction, so
    an interrupt between a read and a clear cannot change what is restored. */
 .globl tarwin_rv64_take_sie
@@ -1445,7 +1479,7 @@ tarwin_rv64_ssamoswapd:
    is a software-check exception (cause 18, stval 2) exactly when they are
    enforced; stvec points at this routine for those two instructions.
    Shadow stacks: senvcfg.SSE holds a one only when menvcfg.SSE is set.
-   sstatus, stvec and senvcfg are left as found. */
+   sstatus, stvec, sepc, scause, stval and senvcfg are left as found. */
 .globl tarwin_rv64_supervisor_cfi_state
 .type tarwin_rv64_supervisor_cfi_state,@function
 tarwin_rv64_supervisor_cfi_state:
@@ -1456,6 +1490,7 @@ tarwin_rv64_supervisor_cfi_state:
     csrr t3, stvec
     csrr t5, sepc
     csrr t6, scause
+    csrr t2, stval
     la t1, 2f
     csrw stvec, t1
     li a0, 0
@@ -1474,6 +1509,7 @@ tarwin_rv64_supervisor_cfi_state:
 3:  csrw stvec, t3
     csrw sepc, t5
     csrw scause, t6
+    csrw stval, t2
     csrw sstatus, t0               /* also clears the expected-landing-pad state the trap saved */
     csrr t1, senvcfg
     li t4, 8
@@ -1555,6 +1591,69 @@ tarwin_sbi_spec_version:
     mv a0, a1
     ret
 1:  li a0, 0
+    ret
+
+/* SBI PMU wrappers for the hard-lockup counter. Functions whose value half
+ * matters return that value on complete success and a fixed failure value
+ * otherwise; start and stop return the SBI error word unchanged. The value
+ * failures are unambiguous here: counter_info zero names no counter CSR, and
+ * no hart has logical counter index or counter count -1. */
+.globl tarwin_sbi_pmu_present
+tarwin_sbi_pmu_present:
+    li a0, 0x504d55              /* PMU */
+    li a7, 16                    /* SBI base */
+    li a6, 3                     /* probe_extension */
+    ecall
+    seqz a0, a0
+    snez a1, a1
+    and a0, a0, a1
+    ret
+
+.globl tarwin_sbi_pmu_num_counters
+tarwin_sbi_pmu_num_counters:
+    li a7, 0x504d55
+    li a6, 0
+    ecall
+    bnez a0, 1f
+    mv a0, a1
+    ret
+1:  li a0, -1
+    ret
+
+.globl tarwin_sbi_pmu_counter_info
+tarwin_sbi_pmu_counter_info:
+    li a7, 0x504d55
+    li a6, 1
+    ecall
+    bnez a0, 1f
+    mv a0, a1
+    ret
+1:  li a0, 0
+    ret
+
+.globl tarwin_sbi_pmu_config_matching
+tarwin_sbi_pmu_config_matching:
+    li a7, 0x504d55
+    li a6, 2
+    ecall
+    bnez a0, 1f
+    mv a0, a1
+    ret
+1:  li a0, -1
+    ret
+
+.globl tarwin_sbi_pmu_counter_start
+tarwin_sbi_pmu_counter_start:
+    li a7, 0x504d55
+    li a6, 3
+    ecall
+    ret
+
+.globl tarwin_sbi_pmu_counter_stop
+tarwin_sbi_pmu_counter_stop:
+    li a7, 0x504d55
+    li a6, 4
+    ecall
     ret
 
 .globl tarwin_sbi_hsm_present
@@ -1837,6 +1936,7 @@ tarwin_rv64_suspend_resume_entry:
     li t0, 0x40000
     csrc sstatus, t0
     TARWIN_RV64_ENABLE_SUPERVISOR_CFI
+    TARWIN_RV64_REQUIRE_SUPERVISOR_CFI
     csrr t0, satp
     bnez t0, tarwin_rv64_bad_boot
     beqz a1, tarwin_rv64_bad_boot

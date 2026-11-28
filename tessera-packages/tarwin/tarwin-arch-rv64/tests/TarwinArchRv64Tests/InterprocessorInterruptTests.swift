@@ -149,7 +149,9 @@ private func installed(pending: UInt64 = 0, enable: UInt64 = 0) -> InterruptFile
     var file = installed()
     file.write(RvIMSIC.thresholdSelect, outer)
     let masked = RvOrdinaryInterruptMask.threshold(whileMasked: outer)
-    let token = RvOrdinaryInterruptMask.token(threshold: outer, enabledSources: sources)
+    let global = outer == 1 ? 0 : Rv64SStatus.sie
+    let token = RvOrdinaryInterruptMask.token(
+      threshold: outer, enabledSources: sources, globalInterrupts: global)
     file.write(RvIMSIC.thresholdSelect, masked)
     for ipi in all { file.signal(ipi.message) }
     let taken = file.claim().flatMap { RvKernelIPI(acknowledged: $0) }
@@ -158,6 +160,7 @@ private func installed(pending: UInt64 = 0, enable: UInt64 = 0) -> InterruptFile
     // Restoring gives back exactly the outer state.
     #expect(RvOrdinaryInterruptMask.threshold(restoring: token) == outer)
     #expect(RvOrdinaryInterruptMask.sources(restoring: token) == sources)
+    #expect(RvOrdinaryInterruptMask.globalInterrupts(restoring: token) == global)
   }
   // The external enable is never one of the held sources: stop needs it.
   #expect(RvOrdinaryInterruptMask.heldSources & Rv64InterruptEnable.external == 0)
@@ -173,10 +176,12 @@ private func installed(pending: UInt64 = 0, enable: UInt64 = 0) -> InterruptFile
     for i in 0..<1_000_000 {
       let outer = UInt64(i & 63)
       let token = RvOrdinaryInterruptMask.token(
-        threshold: outer, enabledSources: UInt64(i) & RvOrdinaryInterruptMask.heldSources)
+        threshold: outer, enabledSources: UInt64(i) & RvOrdinaryInterruptMask.heldSources,
+        globalInterrupts: i & 1 == 0 ? Rv64SStatus.sie : 0)
       sum &+= RvOrdinaryInterruptMask.threshold(whileMasked: outer)
       sum &+= RvOrdinaryInterruptMask.threshold(restoring: token)
       sum &+= RvOrdinaryInterruptMask.sources(restoring: token)
+      sum &+= RvOrdinaryInterruptMask.globalInterrupts(restoring: token)
     }
   }
   #expect(sum != 0)
