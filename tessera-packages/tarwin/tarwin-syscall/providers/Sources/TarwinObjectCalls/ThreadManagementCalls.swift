@@ -11,12 +11,13 @@ public enum ThreadOperation: Equatable {
 }
 
 /// Semantic result of applying an operation under the task lock. Denied
-/// covers a qos above the job cap, Realtime without tessera.thread.realtime
-/// and any other policy refusal; badState covers a thread that already
-/// terminated or never started.
+/// covers a qos above the job cap and other policy refusals; notEntitled
+/// covers Realtime without tessera.thread.realtime; badState covers a thread
+/// that already terminated or never started.
 public enum ThreadApplyResult: Equatable {
   case ok
   case denied
+  case notEntitled
   case badState
 }
 
@@ -59,6 +60,7 @@ public struct ThreadManagementCalls<C: ThreadManagementContext>: CallProvider {
     switch lookup {
     case .applied(.ok): return CallResult()
     case .applied(.denied): return error(4)
+    case .applied(.notEntitled): return error(5)
     case .applied(.badState): return error(23)
     case .invalidHandle: return error(2)
     case .wrongType: return error(3)
