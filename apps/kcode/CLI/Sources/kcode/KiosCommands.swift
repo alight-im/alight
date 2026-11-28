@@ -145,20 +145,25 @@ struct KiosBuild: AsyncParsableCommand {
     }
     let flags = swiftFlags.flatMap { ["-Xswiftc", $0] } + cFlags.flatMap { ["-Xcc", $0] }
     let target = buildDestination?.targetTriple ?? "the host"
-    let selection = included.isEmpty ? "\(tree.packages.count) packages" : "\(Set(included).count) requested packages"
-    print("Building \(selection) (\(configuration.rawValue), \(target)) from \(tree.url.path) into \(sdk.path)")
-    let unknown = (excluded + included).filter { name in !tree.packages.contains { $0.lastPathComponent == name } }
+    let excludedNames = Set(excluded)
+    let includedNames = included.isEmpty ? nil : Set(included)
+    let incompleteNames = try tree.incompletePackageDirectories().map(\.lastPathComponent)
+    let knownNames = Set(tree.packages.map(\.lastPathComponent) + incompleteNames)
+    let unknown = (excluded + included).filter { name in !knownNames.contains(name) }
     guard unknown.isEmpty else {
       throw ValidationError("not packages of the tree: \(unknown.joined(separator: ", "))")
     }
-    let contradictory = Set(excluded).intersection(Set(included))
+    let contradictory = excludedNames.intersection(Set(included))
     guard contradictory.isEmpty else {
       throw ValidationError("packages cannot be both included and excluded: \(contradictory.sorted().joined(separator: ", "))")
     }
+    try tree.requireCompletePackagesForBuild(excluding: excludedNames, including: includedNames)
+    let selection = included.isEmpty ? "\(tree.packages.count) packages" : "\(Set(included).count) requested packages"
+    print("Building \(selection) (\(configuration.rawValue), \(target)) from \(tree.url.path) into \(sdk.path)")
     let built = try await tree.build(
       into: sdk, using: driver, configuration: configuration, buildSystem: parsedBuildSystem,
-      toolchain: toolchain, extraSwiftFlags: flags, excluding: Set(excluded),
-      including: included.isEmpty ? nil : Set(included), jobs: jobCount, destination: buildDestination)
+      toolchain: toolchain, extraSwiftFlags: flags, excluding: excludedNames,
+      including: includedNames, jobs: jobCount, destination: buildDestination)
     print("Built \(built.count) packages; SDK at \(sdk.path)")
   }
 }

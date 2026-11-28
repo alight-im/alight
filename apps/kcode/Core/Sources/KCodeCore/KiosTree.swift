@@ -208,6 +208,7 @@ public struct KiosTree: Sendable {
     including: Set<String>? = nil,
     jobs: Int? = nil, destination: Destination? = nil
   ) async throws -> [String] {
+    try requireCompletePackagesForBuild(excluding: excluding, including: including)
     let modules = Self.kiosModuleDirectory(in: sdk, for: destination)
     let umbrella = try await umbrellaPackage(
       using: driver, excluding: excluding, including: including, toolchain: toolchain)
