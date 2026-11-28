@@ -19,7 +19,8 @@ import PackageDescription
 // - `TarwinArchHostedSyscall`: hosted user memory as tarwin-syscall's
 //   fault-recoverable `UserCopyPrimitive` (section 10.3).
 // - `TarwinArchHostedBoot`: the hosted root of trust's register window as
-//   tarwin-boot's `TPMFIFORegisters` (section 5.2).
+//   tarwin-boot's `TPMFIFORegisters`, and the machine entropy instruction as
+//   the boot information block's seeded hardware entropy (section 5.2).
 // - `TarwinArchHostedDevice`: the hosted PCI Express hierarchy as
 //   tarwin-device's enumeration access, with the bus walk and function probe
 //   of section 19.1 running over it.
