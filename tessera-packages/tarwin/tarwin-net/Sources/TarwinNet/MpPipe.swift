@@ -27,6 +27,11 @@ public struct MpPipe {
   /// Ordered reassembly output waiting for the endpoint.
   private var readable: [UInt8] = []
   private var finDelivered = false
+  /// Session fast-close: once either direction fires, the pipe carries
+  /// no more data (RFC 8684 §3.5). Emission is per-subflow through the
+  /// composition's connections; teardown of the subflows themselves is
+  /// the composition's close machinery.
+  public private(set) var fastClosed = false
   /// Typed control events drained from subflows, in wire order.
   public enum ControlEvent: Equatable {
     /// Peer advertises an address (HMAC-validated shape — composition
@@ -40,6 +45,10 @@ public struct MpPipe {
     case fastClose
     /// Infinite-mapping fallback signal (RFC 8684 §3.7).
     case fail
+    /// Peer reset one subflow at multipath level (RFC 8684 §3.6). The
+    /// pipe drops non-transient resets from scheduling immediately;
+    /// transient ones surface for composition policy.
+    case subflowReset(id: UInt64, transient: Bool, reason: UInt8)
   }
   private(set) var controlEvents: [ControlEvent] = []
 
@@ -67,13 +76,30 @@ public struct MpPipe {
 
   // MARK: endpoint surface
 
-  /// Append connection-level data. False after the fin.
+  /// Append connection-level data. False after the fin or fast-close.
   @discardableResult
   public mutating func write<C: Collection>(_ data: C) -> Bool where C.Element == UInt8 {
-    scheduler.write(data)
+    guard !fastClosed else { return false }
+    return scheduler.write(data)
   }
   @discardableResult
   public mutating func writeFin() -> Bool { scheduler.writeFin() }
+
+  /// Emit MP_FASTCLOSE on one subflow, carrying the session peer's key
+  /// as RFC 8684 §3.5 requires. Composition calls this for every active
+  /// subflow, then tears the subflows down with its ordinary close
+  /// machinery — the pipe's part is the option emission plus refusing
+  /// all further session data. Idempotent per pipe: repeat calls on
+  /// other subflows still emit, but once closed no data moves.
+  @discardableResult
+  public mutating func fastclose(
+    subflow id: UInt64, connection: inout TcpConnection, emit: ([UInt8]) -> Bool
+  ) -> Bool {
+    let body = MpFastClose(receiverKey: session.peerKey).encode()
+    let sent = connection.sendMultipathControl(body: body, emit: emit)
+    if sent { fastClosed = true }
+    return sent
+  }
   /// Ordered connection-level bytes for the endpoint, first-copy-wins.
   public mutating func read(upTo limit: Int) -> [UInt8] {
     let n = min(limit, readable.count)
@@ -183,8 +209,23 @@ public struct MpPipe {
           controlEvents.append(.priority(backup: decoded.backup))
         }
       case 6: controlEvents.append(.fail)
-      case 7: controlEvents.append(.fastClose)
+      case 7:
+        // The option carries the key WE declared — a forged key never
+        // closes the session (RFC 8684 §3.5).
+        if let decoded = MpFastClose.decode(event.body[...]), decoded.receiverKey == session.localKey {
+          fastClosed = true
+          controlEvents.append(.fastClose)
+        }
       default: break
+      }
+    }
+    for rst in connection.drainTcpRst() {
+      controlEvents.append(.subflowReset(id: id, transient: rst.transient, reason: rst.reason))
+      if !rst.transient {
+        // Dead at multipath level: stop scheduling onto it. Any pending
+        // assignment is invalid — the peer will never map it.
+        pending.removeValue(forKey: id)
+        removeSubflow(id)
       }
     }
     connection.overrideDataAck(plane.dataAck)
