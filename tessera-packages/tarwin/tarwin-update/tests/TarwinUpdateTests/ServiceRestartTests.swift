@@ -44,13 +44,17 @@ private func makeRestart(
     var snapshots = LiveSnapshots(bootRoot: base)
     var retired = RetiredSnapshots()
     for service in 0..<3 {
-      #expect(manager.adoptRunningService(service, binding: snapshots.bindNewProcess()))
+      let adopted = manager.adoptRunningService(service, binding: snapshots.bindNewProcess())
+      #expect(adopted)
     }
     #expect(snapshots.activate(target) == .activated(retired: nil))
 
-    #expect(manager.restartServices(&snapshots, retired: &retired))
-    #expect(manager.control.stops == [2, 1, 0])
-    #expect(manager.control.starts == [0, 1, 2])
+    let restarted = manager.restartServices(&snapshots, retired: &retired)
+    #expect(restarted)
+    let stops = manager.control.stops
+    let starts = manager.control.starts
+    #expect(stops == [2, 1, 0])
+    #expect(starts == [0, 1, 2])
     for service in 0..<3 {
       let binding = manager.binding(of: service)
       #expect(binding != nil)
@@ -71,16 +75,23 @@ private func makeRestart(
     var snapshots = LiveSnapshots(bootRoot: base)
     var retired = RetiredSnapshots()
     for service in 0..<3 {
-      #expect(manager.adoptRunningService(service, binding: snapshots.bindNewProcess()))
+      let adopted = manager.adoptRunningService(service, binding: snapshots.bindNewProcess())
+      #expect(adopted)
     }
     #expect(snapshots.activate(target) == .activated(retired: nil))
 
-    #expect(!manager.restartServices(&snapshots, retired: &retired))
-    #expect(manager.control.stops == [2, 1, 0])
-    #expect(manager.control.starts == [0, 2])
-    #expect(manager.binding(of: 1).flatMap { snapshots.root(of: $0) } == base)
-    #expect(manager.binding(of: 0).flatMap { snapshots.root(of: $0) } == target)
-    #expect(manager.binding(of: 2).flatMap { snapshots.root(of: $0) } == target)
+    let restarted = manager.restartServices(&snapshots, retired: &retired)
+    #expect(!restarted)
+    let stops = manager.control.stops
+    let starts = manager.control.starts
+    #expect(stops == [2, 1, 0])
+    #expect(starts == [0, 2])
+    let one = manager.binding(of: 1)
+    #expect(one.flatMap { snapshots.root(of: $0) } == base)
+    let zero = manager.binding(of: 0)
+    #expect(zero.flatMap { snapshots.root(of: $0) } == target)
+    let two = manager.binding(of: 2)
+    #expect(two.flatMap { snapshots.root(of: $0) } == target)
     #expect(retired.count == 0)
   }
 
@@ -95,16 +106,23 @@ private func makeRestart(
     var snapshots = LiveSnapshots(bootRoot: base)
     var retired = RetiredSnapshots()
     for service in 0..<3 {
-      #expect(manager.adoptRunningService(service, binding: snapshots.bindNewProcess()))
+      let adopted = manager.adoptRunningService(service, binding: snapshots.bindNewProcess())
+      #expect(adopted)
     }
     #expect(snapshots.activate(target) == .activated(retired: nil))
 
-    #expect(!manager.restartServices(&snapshots, retired: &retired))
-    #expect(manager.control.starts == [0, 1, 2])
-    #expect(manager.serviceState(of: 1) == .stopped)
-    #expect(manager.binding(of: 1) == nil)
-    #expect(manager.binding(of: 0).flatMap { snapshots.root(of: $0) } == target)
-    #expect(manager.binding(of: 2).flatMap { snapshots.root(of: $0) } == target)
+    let restarted = manager.restartServices(&snapshots, retired: &retired)
+    #expect(!restarted)
+    let starts = manager.control.starts
+    #expect(starts == [0, 1, 2])
+    let state = manager.serviceState(of: 1)
+    #expect(state == .stopped)
+    let lost = manager.binding(of: 1)
+    #expect(lost == nil)
+    let zero = manager.binding(of: 0)
+    #expect(zero.flatMap { snapshots.root(of: $0) } == target)
+    let two = manager.binding(of: 2)
+    #expect(two.flatMap { snapshots.root(of: $0) } == target)
     #expect(retired.count == 1)
     #expect(retired[0] == base)
   }
@@ -117,13 +135,17 @@ private func makeRestart(
     var manager = makeRestart(services: 1, memory: memory)!
     var snapshots = LiveSnapshots(bootRoot: root)
     let binding = snapshots.bindNewProcess()
-    #expect(manager.adoptRunningService(0, binding: binding))
-    #expect(!manager.adoptRunningService(0, binding: snapshots.bindNewProcess()))
-    #expect(!manager.adoptRunningService(1, binding: snapshots.bindNewProcess()))
+    let adopted = manager.adoptRunningService(0, binding: binding)
+    #expect(adopted)
+    let duplicate = manager.adoptRunningService(0, binding: snapshots.bindNewProcess())
+    #expect(!duplicate)
+    let unknown = manager.adoptRunningService(1, binding: snapshots.bindNewProcess())
+    #expect(!unknown)
     // The one adopted service restarts normally even while the processes
     // whose adoption was rejected keep their own live uses of the snapshot.
     var retired = RetiredSnapshots()
-    #expect(manager.restartServices(&snapshots, retired: &retired))
+    let restarted = manager.restartServices(&snapshots, retired: &retired)
+    #expect(restarted)
     #expect(snapshots.root(of: binding) == root)
   }
 }
