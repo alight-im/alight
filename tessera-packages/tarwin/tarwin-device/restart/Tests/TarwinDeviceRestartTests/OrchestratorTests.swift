@@ -118,6 +118,34 @@ final class OrchestratorTests: XCTestCase {
     XCTAssertEqual(completion.outageMilliseconds, 130)
   }
 
+  func testAStartingReplacementRemainsInsideWatchdogAndDmaContainment() {
+    var orchestrator = testOrchestrator()
+    let first = GroupLease(node: 10, group: 70, process: 900, epoch: 1)
+    _ = orchestrator.driverTerminated(lease: first, at: 0)
+    _ = orchestrator.containmentFinished(group: 70, epoch: 1, at: 10)
+    let replacement = GroupLease(node: 10, group: 70, process: 901, epoch: 2)
+    XCTAssertTrue(orchestrator.replacementLeaseCreated(replacement))
+
+    let hung = orchestrator.watchdogHung(lease: replacement, at: 20)
+    XCTAssertTrue(hung.contains(.terminateProcess(replacement)))
+    XCTAssertTrue(hung.contains(.containDevice(replacement, cause: .hung)))
+    XCTAssertEqual(orchestrator.state, .containing)
+  }
+
+  func testAStartingReplacementDmaFaultWithdrawsItsExactLease() {
+    var orchestrator = testOrchestrator()
+    let first = GroupLease(node: 10, group: 70, process: 900, epoch: 1)
+    _ = orchestrator.driverTerminated(lease: first, at: 0)
+    _ = orchestrator.containmentFinished(group: 70, epoch: 1, at: 10)
+    let replacement = GroupLease(node: 10, group: 70, process: 901, epoch: 2)
+    XCTAssertTrue(orchestrator.replacementLeaseCreated(replacement))
+
+    let fault = orchestrator.dmaFaultObserved(group: 70, at: 20)
+    XCTAssertTrue(fault.contains(.withdrawLease(replacement)))
+    XCTAssertTrue(fault.contains(.terminateProcess(replacement)))
+    XCTAssertTrue(fault.contains(.containDevice(replacement, cause: .dmaFault)))
+  }
+
   func testFiveFailuresInsideTheWindowAbandonTheKernelRestartAndFailTheBinding() {
     var orchestrator = testOrchestrator()
     let lease = GroupLease(node: 10, group: 70, process: 900, epoch: 1)
