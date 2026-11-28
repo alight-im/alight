@@ -126,6 +126,40 @@ struct SDKStoreTests {
     #expect(settings.contains { $0.0 == "PLATFORM_NAME" && $0.1 == "Mac Catalyst" })
   }
 
+  @Test func installedKiosOverlayAppliesAutomatically() throws {
+    let fixture = try Fixture()
+    let url = try fixture.addSDK(
+      "KiOS.sdk", canonicalName: "kios", moduleOverlay: true,
+      kiosModules: ["KIOKit"])
+    let driver = SwiftPMDriver(sdkStore: fixture.store, console: .quiet)
+    let request = BuildRequest(package: URL(fileURLWithPath: "/tmp/p"))
+
+    #expect(try driver.sdk(for: request, environment: [:])?.url == url)
+    let directories = try driver.kiosModuleDirectories(for: request)
+    #expect(directories.map(\.path).contains(url.appending(path: "usr/lib/kios").path))
+  }
+
+  @Test func explicitSDKAndNoKiosBeatAutomaticOverlay() throws {
+    let fixture = try Fixture()
+    try fixture.addSDK("KiOS.sdk", canonicalName: "kios", moduleOverlay: true)
+    let explicit = try fixture.addSDK(
+      "Explicit.sdk", canonicalName: "explicit", platformName: "iphoneos",
+      moduleOverlay: false)
+    let driver = SwiftPMDriver(sdkStore: fixture.store, console: .quiet)
+
+    var named = BuildRequest(package: URL(fileURLWithPath: "/tmp/p"))
+    named.sdk = "explicit"
+    #expect(try driver.sdk(for: named, environment: [:])?.url == explicit)
+
+    let environmentNamed = BuildRequest(package: URL(fileURLWithPath: "/tmp/p"))
+    #expect(try driver.sdk(
+      for: environmentNamed, environment: ["KCODE_SDK": "explicit"])?.url == explicit)
+
+    var disabled = BuildRequest(package: URL(fileURLWithPath: "/tmp/p"))
+    disabled.kiosAliasing = false
+    #expect(try driver.sdk(for: disabled, environment: [:]) == nil)
+  }
+
   @Test func sysrootSDKStillSuppliesSDKFlags() throws {
     let fixture = try Fixture()
     let url = try fixture.addSDK(
