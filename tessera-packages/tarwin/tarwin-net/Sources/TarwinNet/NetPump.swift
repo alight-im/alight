@@ -413,6 +413,25 @@ public final class NetPump {
     return moved
   }
 
+  /// Mint and connect a joined subflow for the session (initiator side):
+  /// the connection enters the table with its join handshake already
+  /// loaded; composition then connects it like any other. Adoption into
+  /// the session fires automatically when the handshake validates —
+  /// provided the session already exists locally. Returns the new
+  /// connection id, nil when the session is unknown or the table full.
+  public func joinSubflow(
+    session: UInt64, path: TcpPath, initialSequence: UInt32, receiveBytes: Int,
+    backup: Bool = false
+  ) -> UInt64? {
+    guard let box = sessions[session] else { return nil }
+    let machine = box.pipe.mintJoin(backup: backup)
+    guard let conn = TcpConnection(
+      path: path, initialSequence: initialSequence, receiveBytes: receiveBytes, retries: 5,
+      multipathJoin: machine)
+    else { return nil }
+    return add(consume conn)
+  }
+
   /// Typed session control events (fast-close, resets, address
   /// advertisements) in wire order across all subflows.
   public func drainSessionControl(_ session: UInt64) -> [MpPipe.ControlEvent] {
