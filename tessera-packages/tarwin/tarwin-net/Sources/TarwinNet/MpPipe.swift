@@ -17,6 +17,13 @@ public struct MpPipe {
   public private(set) var session: MpSession
   private var scheduler: MpScheduler
   private var plane: MpReceivePlane
+  /// Assignments consumed from the plane but not yet fully written into
+  /// their subflow. TcpConnection.write has cork semantics — it refuses
+  /// while output is pending — so a service cycle can meet a full pipe.
+  /// The mapping stays installed in the connection (keyed at `next`) and
+  /// the exact slice retries on the next service call; nothing is ever
+  /// written twice and nothing is lost.
+  private var pending: [UInt64: (mapping: MpMapping, payload: [UInt8], installed: Bool)] = [:]
   /// Ordered reassembly output waiting for the endpoint.
   private var readable: [UInt8] = []
   private var finDelivered = false
@@ -88,18 +95,43 @@ public struct MpPipe {
     subflow id: UInt64, connection: inout TcpConnection, at now: UInt64,
     limit: Int, emit: ([UInt8]) -> Bool
   ) -> Int {
-    guard let (mapping, payload) = scheduler.assignment(subflow: id, limit: limit)
-    else { return 0 }
-    guard connection.assignMapping(dsn: mapping.dsn, payloadBytes: payload.count, fin: mapping.dataFin)
-    else { return 0 }
-    let written = connection.write(payload, at: now, emit: emit)
-    if written < payload.count {
-      // Partial writes corrupt the mapping binding; composition must size
-      // limits by effective MSS. Treat as subflow failure evidence — the
-      // chunk returns to the schedulable set.
-      scheduler.subflowFailed(id)
-      scheduler.addSubflow(id, mss: UInt64(limit))
+    if pending[id] == nil {
+      // Size by what the connection can fully take this cycle: partial
+      // writes corrupt the mapping binding, so the grant never exceeds
+      // the writable allowance.
+      let room = min(limit, connection.writableBytes)
+      guard room > 0 else { return 0 }
+      guard let (mapping, payload) = scheduler.assignment(subflow: id, limit: room)
+      else { return 0 }
+      pending[id] = (mapping, Array(payload), false)
     }
+    guard var chunk = pending[id] else { return 0 }
+    if !chunk.installed {
+      guard connection.assignMapping(
+        dsn: chunk.mapping.dsn, payloadBytes: chunk.payload.count, fin: chunk.mapping.dataFin)
+      else {
+        pending.removeValue(forKey: id)
+        return 0
+      }
+      chunk.installed = true
+      pending[id] = chunk
+    }
+    let written = connection.write(chunk.payload[...], at: now, emit: emit)
+    if written == chunk.payload.count {
+      pending.removeValue(forKey: id)
+      return written
+    }
+    if written == 0 {
+      // Corked: output pending or window closed. The exact slice retries
+      // next service — the binding never corrupts.
+      return 0
+    }
+    // A partial write corrupts the mapping binding irrecoverably: the
+    // subflow cannot continue this session. Composition must size limits
+    // by effective MSS and window so this never happens; when it does,
+    // the honest answer is subflow failure, not silent skew.
+    pending.removeValue(forKey: id)
+    scheduler.subflowFailed(id)
     return written
   }
 
