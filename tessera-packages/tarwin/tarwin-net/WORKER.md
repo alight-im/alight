@@ -232,3 +232,33 @@ REMAINING:
   tarwin-net. Everything the registration needs is now composed:
   the provider seam, the signal sink, the cancellation surface and
   the pass loop are the complete integration surface.
+
+## Kernel registration survey (sequence 706)
+
+Registration target located: `tessera-packages/tessera/build/tarwin-hosted`
+(TarwindKernel, macOS-hosted kernel composition). Findings:
+
+- `Sources/TarwindKernel/Calls.swift` is the syscall registration point:
+  `KernelCalls` composes HandleCalls, EventCalls, ChannelCreate/Write/Receive,
+  TimeCalls, ObjectWait/SplitWait through `dispatchCall`. Endpoint providers
+  are NOT yet composed there. `CallContext` already implements the exact
+  surface EndpointCallContext needs: process memory spans (`readWords`/
+  `writeWords`/`process.span`), `withWriter`/`withRead` handle-table access,
+  object-header minting (`newHeader`/`dropCreator`), and blocked-call
+  continuations (`change(.block)` → PendingCall with optional timer).
+- `Sources/TarwindKernel/Network.swift` is the existing hosted network
+  shortcut (H4): one BSD socket per endpoint, readiness through object-header
+  signals with the same bit layout (readable=1, writable=2, closed=4) the
+  worker's `endpointSignals` computes. Registration must decide how the
+  native NetWorker stack and the BSD-socket shortcut coexist or replace.
+- Everything the provider seam needs exists kernel-side; the missing piece is
+  an EndpointCallContext adapter over CallContext plus composition of
+  EndpointSyncCalls/EndpointAsyncCalls into KernelCalls, a NetWorker pass
+  driver in the kernel run loop, and signal-sink → `notify(header)` wiring.
+
+Workspace blocker: `tessera-packages/tessera` is outside the storage-net
+workspace scope, and newly mounted workspaces do not materialize under the
+Linux cairnd (empty root even after daemon restart). Reading via `cairn cat`
+works; writing kernel-side files requires a workspace that can fetch
+`tessera-packages/tessera/build` — needs host/orchestrator attention or a
+working mount.
