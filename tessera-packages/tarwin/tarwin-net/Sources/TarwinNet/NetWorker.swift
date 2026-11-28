@@ -461,6 +461,13 @@ public final class NetWorker {
         state = 1
         local = (tuple.local, tuple.port)
       }
+      // a UDP-connected endpoint exposes its fixed peer, and the socket
+      // semantic of a fixed peer is the closest thing UDP has to
+      // Connected — the info state reflects it.
+      if let mailbox = pumpMailbox(koid), !mailbox.binding.peer.isEmpty || mailbox.binding.peerPort != 0 {
+        peer = (mailbox.binding.peer, mailbox.binding.peerPort)
+        state = 4
+      }
     case .stream(let connection, _):
       switch pump.state(of: connection) {
       case .synSent, .synReceived: state = 3
