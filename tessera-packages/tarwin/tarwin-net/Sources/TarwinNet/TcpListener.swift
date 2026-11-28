@@ -52,6 +52,12 @@ public struct TcpListener: ~Copyable {
     capacity: Int, control: TcpControlLaw
   private var entries: [HalfOpen] = [], clock: UInt64 = 0, closed = false
   public var pending: Int { entries.count }
+  /// The earliest instant pump() would do work: a half-open's retry or its
+  /// expiry. Nil when idle or closed — mirror of TcpConnection.nextDeadline.
+  public var nextDeadline: UInt64? {
+    guard !closed, !entries.isEmpty else { return nil }
+    return entries.map { min($0.retryAt, $0.expires) }.min()
+  }
   public init?(
     serverEntitled: Bool, local: [UInt8], port: UInt16, interface: UInt64, epoch: UInt64,
     backlog: Int, receiveBytes: Int, control: TcpControlLaw = .cubic

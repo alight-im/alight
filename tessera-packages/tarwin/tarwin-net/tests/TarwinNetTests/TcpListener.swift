@@ -76,6 +76,39 @@ final class TcpListenerTests: XCTestCase {
     l.close()
     XCTAssertEqual(inject(32, 65_000_000_000), "ignored")
   }
+  func testNextDeadlineTracksRetryAndExpiry() {
+    let port: UInt16 = 712
+    var l = TcpListener(
+      serverEntitled: true, local: local, port: port, interface: 7, epoch: 9, backlog: 2,
+      receiveBytes: 64)!
+    // Idle: no work owed.
+    XCTAssertNil(l.nextDeadline)
+    func inject(_ remote: UInt16, _ time: UInt64) {
+      let out = TcpPath(local: local, remote: peer, localPort: port, remotePort: remote, mtu: 1500)!
+      let back = TcpPath(
+        local: peer, remote: local, localPort: remote, remotePort: port, mtu: 1500)!
+      let packet = tcpSegment(back.encode(10, 0, 2, 4, [], []))!
+      _ = l.input(
+        packet, path: out, interface: 7, epoch: 9, at: time, permit: { _ in true },
+        initial: { (77, nil) }, canPromote: { true }, emit: { _, _ in true })
+    }
+    inject(30, 1_000)
+    // Admitted at t=1000: first retry one second out, expiry sixty — the
+    // retry is the deadline.
+    XCTAssertEqual(l.nextDeadline, 1_000 + 1_000_000_000)
+    // After the retry fires the backoff doubles: pump at the deadline re-arms.
+    l.pump(at: 1_000 + 1_000_000_000) { _, _ in true }
+    XCTAssertEqual(l.nextDeadline, 1_000 + 3_000_000_000)
+    // Expiry outlasts retries: once the entry is gone the listener is idle.
+    l.pump(at: 1_000 + 60_000_000_000) { _, _ in true }
+    XCTAssertNil(l.nextDeadline)
+    // Closed listeners never owe work.
+    inject(31, 61_000_000_000)
+    XCTAssertNotNil(l.nextDeadline)
+    l.close()
+    XCTAssertNil(l.nextDeadline)
+  }
+
   func testThirdAckPromotionDataAndFinAfterPaws() {
     for v6 in [false, true] {
       let opts: [UInt8] = [2, 4, 0x04, 0x00, 4, 2, 3, 3, 3, 1, 8, 10, 0, 0, 0, 7, 0, 0, 0, 0]

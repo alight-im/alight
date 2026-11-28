@@ -82,10 +82,13 @@ wiring new) and PMTUD feeding `path.mss` downward.
    connection slab, generation-checked ids), NetPump (paced egress: all
    emission — connect/write/finish/pump — routes through one pacer;
    timer-driven cycles; reversed-tuple input demux) landed.
-   Remaining: control-law rate computation feeding setRate, listener/UDP
-   integration into the same cycle, interface queue publication.
+   Done since: control-law rate computation feeds setRate through rearm;
+   listeners integrate into the same cycle — registration, paced SYN/ACK
+   egress, deadline-driven retransmission through the shared timer queue,
+   promotion inserting established connections into the table with accept
+   notification. Remaining: UDP integration, interface queue publication.
 3. Endpoint connect plumbing + option map
-4. ICMP error demux + PMTUD
+4. ~~ICMP error demux + PMTUD~~ done (NetPump.inputIcmpError, reduceMtu)
 5. UDP offload integration (capabilities-gated)
 6. RSS input steering
 7. MPTCP composition (largest; has its own design round)

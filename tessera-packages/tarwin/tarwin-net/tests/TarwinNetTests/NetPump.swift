@@ -260,3 +260,109 @@ final class NetPumpIcmpTests: XCTestCase {
       pump.inputIcmpError(icmpError(kind: .hostUnreachable, sport: 9999), at: 5), .noConnection)
   }
 }
+
+final class NetPumpListenerTests: XCTestCase {
+  private let local: [UInt8] = [192, 0, 2, 2], peer: [UInt8] = [192, 0, 2, 1]
+  private let port: UInt16 = 8080, remotePort: UInt16 = 0x9000
+
+  private func listener() -> TcpListener {
+    TcpListener(
+      serverEntitled: true, local: local, port: port, interface: 7, epoch: 9, backlog: 4,
+      receiveBytes: 64)!
+  }
+
+  private func syn(_ seq: UInt32, ack: UInt32 = 0, flags: UInt8 = 2) -> TcpSegment {
+    let back = TcpPath(
+      local: peer, remote: local, localPort: remotePort, remotePort: port, mtu: 1500)!
+    return tcpSegment(back.encode(seq, ack, flags, 4, [], []))!
+  }
+
+  private func outPath() -> TcpPath {
+    TcpPath(local: local, remote: peer, localPort: port, remotePort: remotePort, mtu: 1500)!
+  }
+
+  func testSynProducesPacedListenerEgress() {
+    let pump = NetPump(capacity: 4)
+    let id = pump.addListener(listener())
+    XCTAssertNotEqual(id, 0)
+    let sink = BoxSink()
+    let accepted = NSMutableArray()
+    let handled = pump.inputListening(
+      syn(500), path: outPath(), interface: 7, epoch: 9, at: 100,
+      permit: { _ in true }, initial: { (77, nil) }, canPromote: { true },
+      accept: { accepted.add($0) }, publish: { e in sink.publish(e) })
+    XCTAssertTrue(handled)
+    XCTAssertEqual(sink.packets.count, 1)  // the SYN/ACK
+    XCTAssertEqual(sink.packets[0].connection, id)  // owned by the listener
+    XCTAssertNotEqual(sink.packets[0].flow, 0)
+    XCTAssertEqual(sink.packets[0].notBefore, 100)  // unpaced: no rate
+    XCTAssertTrue(accepted.count == 0)  // half-open only
+  }
+
+  func testCompletedHandshakeInsertsConnectionAndAccepts() {
+    let pump = NetPump(capacity: 4)
+    _ = pump.addListener(listener())
+    let sink = BoxSink()
+    var acceptedId: UInt64?
+    // SYN seq 500; listener ISS 77. Completing ACK: seq 501, ack 78.
+    _ = pump.inputListening(
+      syn(500), path: outPath(), interface: 7, epoch: 9, at: 100,
+      permit: { _ in true }, initial: { (77, nil) }, canPromote: { true },
+      accept: { acceptedId = $0 }, publish: { e in sink.publish(e) })
+    _ = pump.inputListening(
+      syn(501, ack: 78, flags: 16), path: outPath(), interface: 7, epoch: 9, at: 200,
+      permit: { _ in true }, initial: { (77, nil) }, canPromote: { true },
+      accept: { acceptedId = $0 }, publish: { e in sink.publish(e) })
+    XCTAssertNotNil(acceptedId)
+    // The promoted connection lives in the table, established.
+    XCTAssertEqual(pump.state(of: acceptedId!), .established)
+    // And input demux by tuple now reaches it as an ordinary connection.
+    let data = syn(501, ack: 78, flags: 16)
+    XCTAssertTrue(pump.input(data, at: 201))
+  }
+
+  func testListenerDeadlineDrivesSynAckRetransmission() {
+    let pump = NetPump(capacity: 4)
+    _ = pump.addListener(listener())
+    let sink = BoxSink()
+    _ = pump.inputListening(
+      syn(500), path: outPath(), interface: 7, epoch: 9, at: 100,
+      permit: { _ in true }, initial: { (77, nil) }, canPromote: { true },
+      accept: { _ in }, publish: { e in sink.publish(e) })
+    XCTAssertEqual(sink.packets.count, 1)
+    // The listener armed a retry deadline one second out.
+    let deadline = pump.nextDeadline()
+    XCTAssertEqual(deadline, 100 + 1_000_000_000)
+    // expire() routes the listener id to the listener pump, retransmitting.
+    pump.expire(at: 100 + 1_000_000_000) { e in sink.publish(e) }
+    XCTAssertEqual(sink.packets.count, 2)
+    // Backoff doubled: next deadline two seconds further on.
+    XCTAssertEqual(pump.nextDeadline(), 100 + 3_000_000_000)
+  }
+
+  func testNonMatchingSegmentPassesThrough() {
+    let pump = NetPump(capacity: 4)
+    _ = pump.addListener(listener())
+    let sink = BoxSink()
+    // RST flag set: not a SYN, listener ignores it.
+    let rst = syn(500, flags: 4)
+    let handled = pump.inputListening(
+      rst, path: outPath(), interface: 7, epoch: 9, at: 100,
+      permit: { _ in true }, initial: { (77, nil) }, canPromote: { true },
+      accept: { _ in }, publish: { e in sink.publish(e) })
+    XCTAssertFalse(handled)
+    XCTAssertTrue(sink.packets.isEmpty)
+  }
+
+  func testRemovedListenerStopsAnswering() {
+    let pump = NetPump(capacity: 4)
+    let id = pump.addListener(listener())
+    pump.removeListener(id)
+    let sink = BoxSink()
+    let handled = pump.inputListening(
+      syn(500), path: outPath(), interface: 7, epoch: 9, at: 100,
+      permit: { _ in true }, initial: { (77, nil) }, canPromote: { true },
+      accept: { _ in }, publish: { e in sink.publish(e) })
+    XCTAssertFalse(handled)
+  }
+}
