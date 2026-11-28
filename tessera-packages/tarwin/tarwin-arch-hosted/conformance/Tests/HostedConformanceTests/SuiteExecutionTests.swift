@@ -280,6 +280,38 @@ final class SuiteExecutionTests: XCTestCase {
     XCTAssertEqual(result.outcome.status, .pass, "timers wrong: \(result.outcome.summary)")
   }
 
+  func testHostedSecurityUserMemoryHolds() {
+    let result = run("hosted.security.user-memory")
+    XCTAssertTrue(
+      result.outcome.status == .pass && result.outcome.rows.contains {
+        $0 == "security-behavior\tuser-memory-access-from-kernel\tcompleted-passed"
+      }, "user-memory mechanism wrong: \(result.outcome.summary)")
+  }
+
+  func testHostedSecurityControlFlowHolds() {
+    let result = run("hosted.security.control-flow")
+    XCTAssertTrue(
+      result.outcome.status == .pass && result.outcome.rows.contains {
+        $0 == "security-behavior\treturn-oriented-and-jump-oriented-attacks\tcompleted-passed"
+      }, "control-flow mechanism wrong: \(result.outcome.summary)")
+  }
+
+  func testHostedSecurityShadowStackHolds() {
+    let result = run("hosted.security.shadow-stack")
+    XCTAssertTrue(
+      result.outcome.status == .pass && result.outcome.rows.contains {
+        $0 == "security-behavior\tshadow-stack-violation\tcompleted-passed"
+      }, "shadow-stack mechanism wrong: \(result.outcome.summary)")
+  }
+
+  func testHostedSecuritySpeculationHolds() {
+    let result = run("hosted.security.speculation")
+    XCTAssertTrue(
+      result.outcome.status == .pass && result.outcome.rows.contains {
+        $0 == "security-behavior\tspeculative-execution-per-cpu-model\tcompleted-passed"
+      }, "speculation mechanism wrong: \(result.outcome.summary)")
+  }
+
   func testConnectedStandbyCyclesHold() {
     let result = run("power.connected-standby")
     XCTAssertEqual(
