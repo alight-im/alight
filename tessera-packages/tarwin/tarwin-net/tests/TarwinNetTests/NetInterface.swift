@@ -1,0 +1,133 @@
+import XCTest
+
+@testable import TarwinNet
+
+final class NetInterfaceTests: XCTestCase {
+  private let mac: [UInt8] = [0x02, 0, 0, 0, 0, 1]
+
+  func testHardwareShapeValidation() {
+    XCTAssertNotNil(
+      NetInterface(
+        index: 1, kind: .hardware, hardwareAddress: mac, mtuRange: 68...9000, queueCount: 4))
+    // No hardware address, no queues, bad MTU floor all rejected.
+    XCTAssertNil(
+      NetInterface(index: 1, kind: .hardware, hardwareAddress: [], mtuRange: 68...9000,
+        queueCount: 4))
+    XCTAssertNil(
+      NetInterface(index: 1, kind: .hardware, hardwareAddress: mac, mtuRange: 68...9000,
+        queueCount: 0))
+    XCTAssertNil(
+      NetInterface(index: 1, kind: .hardware, hardwareAddress: mac, mtuRange: 20...9000,
+        queueCount: 4))
+  }
+
+  func testLoopbackShapeAndLink() {
+    let lo = NetInterface(index: 0, kind: .loopback, mtuRange: 68...65535, queueCount: 0)
+    XCTAssertNotNil(lo)
+    XCTAssertEqual(lo?.link, .up)  // loopback link is always up
+    XCTAssertEqual(lo?.hardwareAddress, [])
+    // Loopback must not carry a hardware address or rings.
+    XCTAssertNil(
+      NetInterface(index: 0, kind: .loopback, hardwareAddress: mac, mtuRange: 68...65535,
+        queueCount: 0))
+    XCTAssertNil(
+      NetInterface(index: 0, kind: .loopback, mtuRange: 68...65535, queueCount: 1))
+  }
+
+  func testLoopbackLinkCannotBeForcedDown() {
+    var lo = NetInterface(index: 0, kind: .loopback, mtuRange: 68...65535, queueCount: 0)!
+    lo.setLink(.down, speed: 0)
+    XCTAssertEqual(lo.link, .up)
+  }
+
+  func testHardwareLinkAndSpeed() {
+    var n = NetInterface(
+      index: 1, kind: .hardware, hardwareAddress: mac, mtuRange: 68...9000, queueCount: 2)!
+    XCTAssertEqual(n.link, .down)
+    n.setLink(.up, speed: 100_000_000_000)
+    XCTAssertEqual(n.link, .up)
+    XCTAssertEqual(n.speed, 100_000_000_000)
+  }
+
+  func testEpochBumpPreservesStats() {
+    var n = NetInterface(
+      index: 1, kind: .hardware, hardwareAddress: mac, mtuRange: 68...9000, queueCount: 1)!
+    XCTAssertEqual(n.epoch, 1)
+    n.transmitted(bytes: 100)
+    n.received(bytes: 200)
+    n.restart()
+    XCTAssertEqual(n.epoch, 2)
+    XCTAssertEqual(n.stats.txBytes, 100)
+    XCTAssertEqual(n.stats.rxPackets, 1)
+  }
+
+  func testAddressValidation() {
+    XCTAssertNotNil(InterfaceAddress(family: .v4, bytes: [10, 0, 0, 1], prefixLength: 24))
+    XCTAssertNil(InterfaceAddress(family: .v4, bytes: [10, 0, 0], prefixLength: 24))
+    XCTAssertNil(InterfaceAddress(family: .v4, bytes: [10, 0, 0, 1], prefixLength: 33))
+    // Preferred may not outlive valid.
+    XCTAssertNil(
+      InterfaceAddress(
+        family: .v4, bytes: [10, 0, 0, 1], prefixLength: 24, validUntil: 100,
+        preferredUntil: 200))
+  }
+
+  func testAssignRefreshExpiryAndLimit() {
+    var n = NetInterface(
+      index: 1, kind: .hardware, hardwareAddress: mac, mtuRange: 68...9000, queueCount: 1,
+      addressLimit: 2)!
+    let a = InterfaceAddress(
+      family: .v4, bytes: [10, 0, 0, 1], prefixLength: 24, validUntil: 1000)!
+    XCTAssertTrue(n.assign(a, at: 0))
+    // Refresh same address does not consume a slot.
+    let a2 = InterfaceAddress(family: .v4, bytes: [10, 0, 0, 1], prefixLength: 24)!
+    XCTAssertTrue(n.assign(a2, at: 1))
+    XCTAssertEqual(n.addresses.count, 1)
+    XCTAssertNil(n.addresses[0].validUntil)  // refreshed lifetimes replaced
+    let b = InterfaceAddress(family: .v4, bytes: [10, 0, 0, 2], prefixLength: 24)!
+    XCTAssertTrue(n.assign(b, at: 1))
+    // Limit enforced.
+    let c = InterfaceAddress(family: .v4, bytes: [10, 0, 0, 3], prefixLength: 24)!
+    XCTAssertFalse(n.assign(c, at: 1))
+    // Expiry reclaims lazily: the infinite-lifetime refresh of `a` stays, the
+    // unexpired b stays, nothing expired here — but a short-lived one does.
+    var m = NetInterface(
+      index: 2, kind: .hardware, hardwareAddress: mac, mtuRange: 68...9000, queueCount: 1,
+      addressLimit: 1)!
+    let short = InterfaceAddress(
+      family: .v4, bytes: [10, 0, 0, 9], prefixLength: 24, validUntil: 10)!
+    XCTAssertTrue(m.assign(short, at: 0))
+    // At time 20 the expired entry is reclaimed before the limit check.
+    XCTAssertTrue(m.assign(c, at: 20))
+    XCTAssertEqual(m.addresses.count, 1)
+    XCTAssertEqual(m.addresses[0].bytes, [10, 0, 0, 3])
+  }
+
+  func testSourceAddressPrefersValidPreferred() {
+    var n = NetInterface(
+      index: 1, kind: .hardware, hardwareAddress: mac, mtuRange: 68...9000, queueCount: 1)!
+    let deprecated = InterfaceAddress(
+      family: .v4, bytes: [10, 0, 0, 5], prefixLength: 24, validUntil: 1000, preferredUntil: 5)!
+    let current = InterfaceAddress(family: .v4, bytes: [10, 0, 0, 6], prefixLength: 24)!
+    XCTAssertTrue(n.assign(deprecated, at: 0))
+    XCTAssertTrue(n.assign(current, at: 0))
+    XCTAssertEqual(n.sourceAddress(family: .v4, at: 10), [10, 0, 0, 6])
+    XCTAssertNil(n.sourceAddress(family: .v6, at: 0))
+  }
+
+  func testUnassign() {
+    var n = NetInterface(
+      index: 1, kind: .hardware, hardwareAddress: mac, mtuRange: 68...9000, queueCount: 1)!
+    _ = n.assign(InterfaceAddress(family: .v4, bytes: [10, 0, 0, 1], prefixLength: 24)!, at: 0)
+    n.unassign(family: .v4, bytes: [10, 0, 0, 1])
+    XCTAssertTrue(n.addresses.isEmpty)
+  }
+
+  func testOffloadBits() {
+    let o: InterfaceOffloads = [.checksum, .udpSegmentation]
+    XCTAssertTrue(o.contains(.checksum))
+    XCTAssertTrue(o.contains(.udpSegmentation))
+    XCTAssertFalse(o.contains(.tcpSegmentation))
+    XCTAssertEqual(InterfaceOffloads.vlan.rawValue, 16)
+  }
+}

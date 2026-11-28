@@ -72,7 +72,11 @@ wiring new) and PMTUD feeding `path.mss` downward.
 
 ## 5. Implementation order
 
-1. Interface object + loopback + offload capability struct
+1. ~~Interface object + loopback + offload capability struct~~ LANDED:
+   `NetInterface` (object model, epochs, lifetimes, stats, loopback kind) in
+   NetInterface.swift. The loopback packet path itself belongs to the
+   pump/timer runtime — loopback transmit is input reinjection, which needs
+   the step-2 demux to exist.
 2. Pump/timer runtime + pacing enforcement (unblocks BBRv3 wiring)
 3. Endpoint connect plumbing + option map
 4. ICMP error demux + PMTUD
