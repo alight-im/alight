@@ -1,0 +1,189 @@
+/// The session pipe: one MPTCP session's data path, binding scheduler,
+/// receive plane and subflow connections into a single ordered stream.
+/// Subflow TcpConnections stay owned by the pump/endpoint composition —
+/// the pipe coordinates them through `inout` service points, in the same
+/// serialized style as NetPump. One pipe per session, keyed by tuple at
+/// composition level.
+///
+/// Usage protocol per subflow, all inside the composition's serialization:
+/// - after `connection.input(segment)`: `input(subflow:connection:)`
+///   drains mapping/control events into the session receive plane and
+///   pushes the plane's acknowledgment position back down.
+/// - when the subflow is writable: `service(subflow:connection:now:write:)`
+///   moves scheduler assignments into the connection. The write closure
+///   is the connection's own emit — the pipe never touches the wire.
+/// - endpoint writes go to `write`, reads come from `read`.
+public struct MpPipe {
+  public private(set) var session: MpSession
+  private var scheduler: MpScheduler
+  private var plane: MpReceivePlane
+  /// Ordered reassembly output waiting for the endpoint.
+  private var readable: [UInt8] = []
+  private var finDelivered = false
+  /// Typed control events drained from subflows, in wire order.
+  public enum ControlEvent: Equatable {
+    /// Peer advertises an address (HMAC-validated shape — composition
+    /// still verifies the proof against session keys before use).
+    case addressAdded(id: UInt8, address: [UInt8], port: UInt16?, echo: Bool)
+    case addressRemoved(ids: [UInt8])
+    /// Peer re-marked the subflow backup/primary.
+    case priority(backup: Bool)
+    /// Peer asks to close the session fast — the pipe is finished once
+    /// composition acts; surfacing is the pipe's whole policy.
+    case fastClose
+    /// Infinite-mapping fallback signal (RFC 8684 §3.7).
+    case fail
+  }
+  private(set) var controlEvents: [ControlEvent] = []
+
+  public init(session: MpSession) {
+    self.session = session
+    scheduler = MpScheduler(idsn: session.localIdsn)
+    plane = MpReceivePlane(idsn: session.peerIdsn)
+  }
+
+  /// Register one established subflow. Composition must already have put
+  /// the connection into scheduler mode (installScheduler) — except the
+  /// first subflow, whose linear plane is wire-equivalent; register it
+  /// with `first: true` and the pipe treats its events as session input
+  /// anyway once it converts.
+  public mutating func addSubflow(_ id: UInt64, mss: UInt64) {
+    scheduler.addSubflow(id, mss: mss)
+  }
+  public mutating func removeSubflow(_ id: UInt64) {
+    scheduler.removeSubflow(id)
+    scheduler.subflowFailed(id)
+  }
+  public mutating func setBackup(_ id: UInt64, _ isBackup: Bool) {
+    scheduler.setBackup(id, isBackup)
+  }
+
+  // MARK: endpoint surface
+
+  /// Append connection-level data. False after the fin.
+  @discardableResult
+  public mutating func write<C: Collection>(_ data: C) -> Bool where C.Element == UInt8 {
+    scheduler.write(data)
+  }
+  @discardableResult
+  public mutating func writeFin() -> Bool { scheduler.writeFin() }
+  /// Ordered connection-level bytes for the endpoint, first-copy-wins.
+  public mutating func read(upTo limit: Int) -> [UInt8] {
+    let n = min(limit, readable.count)
+    let out = Array(readable.prefix(n))
+    readable.removeFirst(n)
+    return out
+  }
+  public var readableBytes: Int { readable.count }
+  public var finished: Bool { finDelivered }
+
+  // MARK: subflow service points
+
+  /// Move scheduler assignments into one subflow connection. The write
+  /// closure must be the connection's write emit; the pipe assigns the
+  /// mapping first, then writes exactly the assigned slice — the contract
+  /// the connection's external mode depends on. Returns bytes moved.
+  @discardableResult
+  public mutating func service(
+    subflow id: UInt64, connection: inout TcpConnection, at now: UInt64,
+    limit: Int, emit: ([UInt8]) -> Bool
+  ) -> Int {
+    guard let (mapping, payload) = scheduler.assignment(subflow: id, limit: limit)
+    else { return 0 }
+    guard connection.assignMapping(dsn: mapping.dsn, payloadBytes: payload.count, fin: mapping.dataFin)
+    else { return 0 }
+    let written = connection.write(payload, at: now, emit: emit)
+    if written < payload.count {
+      // Partial writes corrupt the mapping binding; composition must size
+      // limits by effective MSS. Treat as subflow failure evidence — the
+      // chunk returns to the schedulable set.
+      scheduler.subflowFailed(id)
+      scheduler.addSubflow(id, mss: UInt64(limit))
+    }
+    return written
+  }
+
+  /// Post-input bookkeeping for one subflow: drain the connection's
+  /// multipath events into the session plane together with the payload
+  /// bytes they carried, then push the plane's acknowledgment position
+  /// back down. Session-mode subflows are pipe-owned end to end — the
+  /// endpoint never reads the connection directly, so the pipe draining
+  /// the subflow receive window is correct ownership, not a shortcut.
+  /// Call after every `connection.input` on a session subflow.
+  public mutating func input(subflow id: UInt64, connection: inout TcpConnection) {
+    for event in connection.drainMultipathInbound() {
+      let payloadLength = max(0, Int(event.length) - (event.fin ? 1 : 0))
+      var bytes: [UInt8] = []
+      if payloadLength > 0 {
+        _ = connection.read(upTo: payloadLength) { slice in
+          bytes.append(contentsOf: slice)
+          return true
+        }
+      }
+      // A short read means the events and the byte stream diverged —
+      // a wire violation the plane tolerates by position, never by count.
+      let length = min(bytes.count, payloadLength)
+      var emitted: [UInt8] = []
+      var copy = plane
+      let completed = copy.receive(
+        dsn: event.dsn, payload: bytes.prefix(length)[...], dataFin: event.fin,
+        capacity: 1 << 20
+      ) { emitted.append(contentsOf: $0) }
+      plane = copy
+      readable.append(contentsOf: emitted)
+      if completed { finDelivered = true }
+    }
+    for event in connection.drainMultipathControl() {
+      switch event.subtype {
+      case 3:
+        if let decoded = MpAddAddr.decode(event.body[...]) {
+          controlEvents.append(
+            .addressAdded(
+              id: decoded.addressId, address: decoded.address, port: decoded.port,
+              echo: decoded.echoing))
+        }
+      case 4:
+        if let decoded = MpRemoveAddr.decode(event.body[...]) {
+          controlEvents.append(.addressRemoved(ids: decoded.addressIds))
+        }
+      case 5:
+        if let decoded = MpPrio.decode(event.body[...]) {
+          controlEvents.append(.priority(backup: decoded.backup))
+        }
+      case 6: controlEvents.append(.fail)
+      case 7: controlEvents.append(.fastClose)
+      default: break
+      }
+    }
+    connection.overrideDataAck(plane.dataAck)
+  }
+
+  /// Drain typed control events. Composition decides policy — joining
+  /// new addresses, acting on fast-close — the pipe only surfaces truth.
+  public mutating func drainControl() -> [ControlEvent] {
+    let out = controlEvents
+    controlEvents.removeAll()
+    return out
+  }
+
+  /// Acknowledgment progress reported by any subflow's inbound DSS.
+  public mutating func dataAck(_ value: UInt64) {
+    scheduler.dataAck(value)
+  }
+  public mutating func chunkAcknowledged(dsn: UInt64, subflow: UInt64) {
+    scheduler.chunkAcknowledged(dsn: dsn, subflow: subflow)
+  }
+  /// The coupled-congestion event hooks, forwarded from subflow TCP.
+  public mutating func congestion(_ id: UInt64) { scheduler.subflowCongestion(id) }
+  public mutating func recoveryEnd(_ id: UInt64) { scheduler.subflowRecoveryEnd(id) }
+  public mutating func timeout(_ id: UInt64) { scheduler.subflowTimeout(id) }
+  public mutating func rtt(_ id: UInt64, nanoseconds: UInt64) {
+    scheduler.subflowRtt(id, nanoseconds: nanoseconds)
+  }
+  public mutating func acknowledged(_ id: UInt64, bytes: UInt64) {
+    scheduler.subflowAcknowledged(id, bytes: bytes)
+  }
+  public func coupledCwnd(_ id: UInt64) -> UInt64? { scheduler.coupledCwnd(id) }
+  public var bufferedBytes: Int { scheduler.bufferedBytes }
+  public var dataAckPosition: UInt64 { plane.dataAck }
+}
