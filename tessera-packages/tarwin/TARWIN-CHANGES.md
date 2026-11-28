@@ -10,6 +10,8 @@ Initial development train; not certified. See [coverage](docs/coverage.md).
 
 **Semantic changes:** None relative to a prior shipping Tarwin train.
 
+**Batch closure symbol resolution:** `TarwinLoaderLinking` gains `resolveLinkClosure`, the batch eager-binding step for a dependency-ordered image closure (Tarwin.md section 7.2 step 3, decision LD-159). Each image's imports resolve once against the process module table before the image is bound, already loaded modules are reused without rebinding, and every refusal withdraws the batch's reservations newest first; successful handles are returned by image index so a later installation failure can roll back exactly the same bindings. Linkage validation also admits a relocation-free image's empty write set instead of rejecting it for having no destinations to sort.
+
 **x64 processor admission is published machine-wide (section 5.1):** each CPU now publishes feature evidence only after its own exact x64.v3, CET, SMEP/SMAP/UMIP, x2APIC, invariant-TSC and VMX/SVM admission closure validates, and the boot refuses to establish the heap unless every online CPU has published. Secondary CPUs publish after the existing exact CPUID-feature uniformity check, before reporting online.
 
 **rv64 AIA platform evidence is part of kernel admission (section 5.1):** hart admission now also reduces the device tree through `treeRV64InterruptEvidence`, requiring exactly the hart-routed supervisor IMSIC interrupt file and an enabled APLIC wired domain whose messages reach that file. A hart with the ISA’s Ssaia bit but no usable IMSIC/APLIC pair no longer publishes feature evidence or comes online.
