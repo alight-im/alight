@@ -1439,3 +1439,54 @@ final class EndpointKeepAliveKnobTests: XCTestCase {
     XCTAssertEqual(offCount, 0)
   }
 }
+
+// MARK: - getOption coverage symmetry
+
+final class EndpointGetOptionCoverageTests: XCTestCase {
+  private func netAddress(_ family: UInt32, _ port: UInt16, _ bytes: [UInt8]) -> [UInt8] {
+    var out = [UInt8](repeating: 0, count: 32)
+    out[0] = UInt8(family)
+    out[4] = UInt8(port & 0xff)
+    out[5] = UInt8(port >> 8)
+    for (i, b) in bytes.enumerated() { out[8 + i] = b }
+    return out
+  }
+
+  func testSetGetRoundtripForComposedOptions() {
+    let ctx = MockContext()
+    ctx.setup()
+    ctx.entitlements = (1 << 1) | (1 << 2)
+    var provider = EndpointSyncCalls(ctx)
+    func invoke(_ number: UInt64, _ words: [UInt64]) -> CallResult {
+      words.withUnsafeBufferPointer { provider.invoke(number: number, words: $0) }
+    }
+    let udp = invoke(TarwinCall.endpointCreate, [0, 1, 0])
+    ctx.userMemory[0x1000] = netAddress(0, 9700, [127, 0, 0, 1])
+    _ = invoke(TarwinCall.endpointBind, [udp.first, 0x1000])
+    // Ttl 42 → gettable
+    ctx.userMemory[0x1100] = [42, 0, 0, 0]
+    _ = invoke(TarwinCall.endpointSetOption, [udp.first, 7, 0x1100, 4])
+    ctx.userMemory[0x1200] = [UInt8](repeating: 0, count: 8)
+    let got = invoke(TarwinCall.endpointGetOption, [udp.first, 7, 0x1200, 4])
+    XCTAssertEqual(got.status, 0)
+    XCTAssertEqual(ctx.userMemory[0x1200]?[0], 42)
+    // MulticastTtl 9 → gettable
+    ctx.userMemory[0x1100] = [9, 0, 0, 0]
+    _ = invoke(TarwinCall.endpointSetOption, [udp.first, 12, 0x1100, 4])
+    ctx.userMemory[0x1200] = [UInt8](repeating: 0, count: 8)
+    _ = invoke(TarwinCall.endpointGetOption, [udp.first, 12, 0x1200, 4])
+    XCTAssertEqual(ctx.userMemory[0x1200]?[0], 9)
+    // MulticastLoop off → gettable
+    ctx.userMemory[0x1100] = [0, 0, 0, 0]
+    _ = invoke(TarwinCall.endpointSetOption, [udp.first, 13, 0x1100, 4])
+    ctx.userMemory[0x1200] = [UInt8](repeating: 0, count: 8)
+    _ = invoke(TarwinCall.endpointGetOption, [udp.first, 13, 0x1200, 4])
+    XCTAssertEqual(ctx.userMemory[0x1200]?[0], 0)
+    // ReceiveTimestamps on → gettable
+    ctx.userMemory[0x1100] = [1, 0, 0, 0]
+    _ = invoke(TarwinCall.endpointSetOption, [udp.first, 15, 0x1100, 4])
+    ctx.userMemory[0x1200] = [UInt8](repeating: 0, count: 8)
+    _ = invoke(TarwinCall.endpointGetOption, [udp.first, 15, 0x1200, 4])
+    XCTAssertEqual(ctx.userMemory[0x1200]?[0], 1)
+  }
+}
