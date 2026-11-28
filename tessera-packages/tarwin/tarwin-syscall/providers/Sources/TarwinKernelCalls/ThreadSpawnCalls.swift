@@ -1,0 +1,80 @@
+import TarwinABI
+import TarwinSyscall
+
+public enum ThreadSpawnOutcome {
+  case spawned(UInt64)
+  case invalidArgument
+  case outOfMemory
+  case quotaExceeded
+  case notEntitled
+}
+
+/// Kernel boundary for Thread.spawn. The implementation owns machine-context
+/// setup, the run queue, the job thread quota and the realtime entitlement;
+/// the provider validates the wire shape and copies the options struct and
+/// name through the fault-recoverable user accessors.
+public protocol ThreadSpawnContext {
+  var userRange: Range<UInt64> { get }
+  mutating func readBytes(from: UInt64, into: UnsafeMutableRawBufferPointer) -> Bool
+  /// Create a thread that starts at entry(argument) with the validated
+  /// options and make it runnable. When detached, no handle is returned and
+  /// the outcome carries 0.
+  mutating func spawn(
+    entry: UInt64, argument: UInt64, stackSize: UInt64, guardSize: UInt64,
+    qos: UInt32, detached: Bool, name: UnsafeRawBufferPointer
+  ) -> ThreadSpawnOutcome
+}
+
+/// Thread.spawn is synchronous: the thread runs immediately. The wire shape
+/// is (entry, argument, options pointer); the 40-byte ThreadOptions struct
+/// carries the sizes, qos, flags and the name buffer pair.
+public struct ThreadSpawnCalls<C: ThreadSpawnContext>: CallProvider {
+  public var context: C
+  public init(context: C) { self.context = context }
+  public func argumentCount(for number: UInt64) -> UInt32? {
+    number == TarwinCall.threadSpawn ? 3 : nil
+  }
+  public func copyUserWords(from: UInt64, into: UnsafeMutableBufferPointer<UInt64>) -> Bool { false }
+
+  private static func error(_ code: UInt32) -> CallResult {
+    CallResult(status: syscallStatus(code, 1))
+  }
+
+  public mutating func invoke(number: UInt64, words: UnsafeBufferPointer<UInt64>) -> CallResult {
+    guard number == TarwinCall.threadSpawn else { return Self.error(10) }
+    guard words.count == 3, words[0] != 0 else { return Self.error(1) }
+    let optionsAddress = words[2]
+    guard userBufferInRange(
+      optionsAddress, 40, context.userRange.lowerBound, context.userRange.upperBound)
+    else { return Self.error(1) }
+    var storage: (UInt64, UInt64, UInt64, UInt64, UInt64) = (0, 0, 0, 0, 0)
+    let copied = withUnsafeMutableBytes(of: &storage) { raw in
+      context.readBytes(from: optionsAddress, into: raw)
+    }
+    guard copied else { return Self.error(1) }
+    let qos = UInt32(truncatingIfNeeded: storage.2)
+    let flags = UInt32(truncatingIfNeeded: storage.2 >> 32)
+    guard qos <= 5, flags & ~1 == 0 else { return Self.error(1) }
+    let nameAddress = storage.3
+    let nameCount = storage.4
+    guard nameCount <= 64,
+      userBufferInRange(nameAddress, nameCount, context.userRange.lowerBound, context.userRange.upperBound)
+    else { return Self.error(1) }
+    var nameStorage: (UInt64, UInt64, UInt64, UInt64, UInt64, UInt64, UInt64, UInt64) =
+      (0, 0, 0, 0, 0, 0, 0, 0)
+    return withUnsafeMutableBytes(of: &nameStorage) { raw in
+      let scratch = UnsafeMutableRawBufferPointer(rebasing: raw[..<Int(nameCount)])
+      guard context.readBytes(from: nameAddress, into: scratch) else { return Self.error(1) }
+      switch context.spawn(
+        entry: words[0], argument: words[1], stackSize: storage.0, guardSize: storage.1,
+        qos: qos, detached: flags & 1 != 0, name: UnsafeRawBufferPointer(scratch)
+      ) {
+      case .spawned(let handle): return CallResult(first: handle)
+      case .invalidArgument: return Self.error(1)
+      case .outOfMemory: return Self.error(30)
+      case .quotaExceeded: return Self.error(33)
+      case .notEntitled: return Self.error(4)
+      }
+    }
+  }
+}
