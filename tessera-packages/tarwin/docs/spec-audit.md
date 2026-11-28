@@ -1,4 +1,18 @@
 # Tarwin specification audit
+Round 110, at 15557: fold the Tarwin-affecting landed changes of 15527
+to 15556 (15557 is this round's own landing of round 109). They are 15527
+(verified probe loading; section 27), 15534 (block QoS queue submission;
+section 20), 15543 (boot-configuration admission validated on UEFI
+chains; sections 6 and 34), 15545 (syscall completion error exactness;
+section 10), 15547 (IPC boot services: chain driver, death attribution
+and cycle-exact validation; sections 6 and 16), 15549 (thermal reaction
+in the kernel-composed scheduler; sections 12 and 26), 15553 (kernel
+boot options and handoff depth; section 6) and 15554 (the tvmm
+virtio-input model; section 24). The other sequences of the interval
+have no Tarwin implementation change in their landed paths. Sequences
+from 15558 remain unaudited. Run here: nothing; every fold is read-only
+source evidence. No status word changed. No specification text changed.
+
 Round 109, at 15526: complete the implementation interval of 15409 to
 15526, which round 108's first increment left unaudited. Its
 Tarwin-affecting changes are 15409 (the lifecycle termination fallback;
@@ -3536,6 +3550,21 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
 
 ### §6 Boot — Partial
 
+- Folded at 15557 (the changes of 15543, 15553 and 15547; read, not
+  run), §6.1, §6.3 and §6.4. The boot-configuration admission scenarios
+  are now validated on the UEFI chains as well
+  (`conformance/e2e/boot-config-scenarios.sh`, `validate-section6.sh`),
+  extending the end-to-end driver of 15365 onto the enforcing chain.
+  The new `tarwin-image/bootopts` package reads the kernel handoff in
+  depth: the command-option bit assignments with their debug-only facts
+  (`tarwin-image/bootopts/Sources/TarwinBootOpts/KernelOptionBits.swift:25`
+  to `:65`) and a handoff-completeness reader. 15547 gives early service
+  boot its chain driver: ordered startup with exact failure outcomes
+  (`tarwin-ipc/services/Sources/TarwinIPCServices/BootChain.swift:8` to
+  `:48`), death attribution and cycle-exact validation of the wiring.
+  Host-tested mechanism and script evidence; no chain was executed here.
+  No status change.
+
 - Folded at 15526 (the change of 15464; read, not run), the §6.4
   handoff. `tarboot`'s UEFI kernel boot now reserves the panic-record
   region through the firmware composition before the handoff map is
@@ -6511,6 +6540,12 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
 
 ### §10 System calls — Mechanism
 
+- Folded at 15557 (the change of 15545; read, not run), §10.1. The
+  syscall edge package now pins completion error exactness: completion
+  wire kinds form one closed enumeration with exact issue reporting
+  (`tarwin-syscall/edge/Sources/TarwinSyscallEdge/CompletionExactness.swift:5`
+  to `:28`), benchmarked. Host tests only. No status change.
+
 - Folded at 15432 (the change of 15392; read, not run), §10.1 and
   §10.2. Exact dispatch now has architecture trap entries: aarch64
   accepts only the exact EL0 `svc #0` shape and 31-register frame,
@@ -7816,6 +7851,17 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   only at 13194 (section 38).
 
 ### §12 Scheduling — Mechanism
+
+- Folded at 15557 (the change of 15549; read, not run), §12.6 with
+  §26.4. The kernel-composed scheduler itself now reacts to thermal
+  pressure: a reaction step records what one pressure report did, the
+  cluster's frequency ceiling read from the platform and the newer
+  ceiling applied
+  (`tarwin-sched/sched-kernel/Sources/TarwinSchedKernel/Clusters.swift:45`,
+  `:169`), with benchmarks. This is the first thermal mechanism inside
+  the kernel scheduler composition rather than a host-only package; the
+  composition is still not reached from the linked kernel image's idle
+  boot processor. No status change.
 
 - Folded at 15526 (the changes of 15413 and 15513; read, not run),
   §12.6 with §26.4. The new `tarwin-sched/energy` package joins the
@@ -10267,6 +10313,14 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
     periods are still driven only on demand.
 
 ### §16 Inter-process communication — Mechanism
+
+- Folded at 15557 (the change of 15547; read, not run), §16. Early
+  service boot gains its chain driver: ordered startup outcomes and
+  failures as closed enumerations
+  (`tarwin-ipc/services/Sources/TarwinIPCServices/BootChain.swift:8` to
+  `:48`), death attribution of a boot service
+  (`BootServiceDeath.swift`) and cycle-exact wiring validation.
+  Host-tested composition only. No status change.
 
 - Folded at 15526 (the changes of 15425, 15451 and 15503; read, not
   run), §16.1. The new `tarwin-ipc/large` package composes the complete
@@ -14166,6 +14220,13 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   section's enumeration/composition gaps stand. Status unchanged.
 ### §20 Storage — Partial
 
+- Folded at 15557 (the change of 15534; read, not run), §20. Block QoS
+  enforcement reaches queue submission: issued and stamped commands are
+  resolved at the submission point itself
+  (`tarwin-block/qos/Sources/TarwinBlockQos/Submission.swift:14` to
+  `:31`), closing the gap between stamping a command and enqueuing
+  another. Host tests only. No status change.
+
 - Folded at 15526 (the changes of 15414, 15428 and 15511; read, not
   run), §20. QoS enforcement reaches the command level: the class is
   applied to the whole command in one step so an integration cannot
@@ -17091,6 +17152,11 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
 
 ### §24 The reference virtual machine monitor — Partial
 
+- Folded at 15557 (the change of 15554; read, not run), §24.2. tvmm's
+  device models gain virtio-input
+  (`tvmm/devices/Sources/TVMMDevices/Input.swift`). Host-tested
+  device-model composition. No status change.
+
 - Folded at 15526 (the changes of 15447 and 15516; read, not run),
   §24.2. tvmm's device models gain the virtio-balloon — feature bits
   through free-page hinting and reporting exactly as virtio 1.3
@@ -19605,6 +19671,14 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   the package test host; no production power service, board power plane
   or linked kernel performs the transition. Status unchanged.
 ### §27 Probes — Partial
+
+- Folded at 15557 (the change of 15527; read, not run), §27. The new
+  `tarwin-probe/verified` package loads probes under verification: a
+  verified probe image, wire admission outcomes and the attach-wire
+  admission itself against a verification-trust boundary
+  (`tarwin-probe/verified/Sources/TarwinProbeVerified/Admission.swift:15`
+  to `:62`). Host-tested admission mechanism; the standing hook-site
+  gap is unchanged. No status change.
 
 - Folded at 15432 (the change of 15394; read, not run), §27.2. Probe
   rings now have one authoritative shared-memory layout and consumer:
