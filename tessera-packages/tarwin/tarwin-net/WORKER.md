@@ -352,6 +352,24 @@ make fixed-capacity conversion exact rather than a regression:
   one full-size segment (link MTU + headers + maximum TCP option space).
   A fixed scratch of that size is exact; emission never exceeds it because
   `writeSegment` clips to MSS and the option space is bounded.
+- **Flight records need a count cap, and the cap is backpressure, never
+  failure.** One-byte writes with NoDelay can make flights arbitrarily
+  small, so a byte budget alone does not bound the record count. The
+  conversion caps flight records per connection (128: at MSS granularity
+  that is 187 KB in flight, beyond the default 1 MiB send budget's useful
+  window at any bandwidth-delay product the budget serves). When the
+  records are full the connection simply does not emit further segments
+  until acknowledgments free some — exactly the backpressure a full send
+  buffer already applies, and deadlock-free because records exist only for
+  unacked flights, so outstanding records guarantee an acknowledgment or a
+  retransmission timeout that frees them. The hosted unbounded growth has
+  the same worst-case memory lazily; the kernel form makes it fixed.
+- **Byte storage sizes exactly at the send budget per ring.** Output owned
+  bytes plus flight owned bytes never exceed `sendBufferLimit` together,
+  but either can independently approach it (everything written and unacked
+  versus nothing written yet), so each ring's byte storage is the budget;
+  the sum overprovisions by at most one budget and a shared arena is a
+  later refinement, not a first-conversion risk.
 - **SYN/FIN control units and `deferred` are already inline.**
 
 Design: connection storage becomes one owner-supplied slab whose layout
