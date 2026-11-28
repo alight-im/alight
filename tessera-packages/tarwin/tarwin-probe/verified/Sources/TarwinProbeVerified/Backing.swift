@@ -46,6 +46,13 @@ public struct ProbeVerifiedPinSlot {
 // page, and the memory pin keeps the object's bytes stable until the matching
 // unpin. A port must not call back into the backing store.
 public protocol ProbeVerifiedBackingPorts {
+  /// Make the just-written instruction bytes of `text` visible to instruction
+  /// fetch on every CPU that can enter the probe. On x64 this is the
+  /// architecture's coherent no-op; on AArch64 it is the required data-cache
+  /// clean and instruction-cache invalidate sequence with its barriers, and
+  /// on rv64 the required local/remote `fence.i` composition. False means the
+  /// port cannot prove fetch coherence and the text must remain unsealed.
+  func synchronizeVerifiedProbeInstructions(_ text: UnsafeMutableRawBufferPointer) -> Bool
   func makeVerifiedProbeTextExecutable(_ text: UnsafeMutableRawBufferPointer) -> Bool
   func makeVerifiedProbeTextWritable(_ text: UnsafeMutableRawBufferPointer)
   func makeVerifiedProbeVectorReadOnly(_ page: UnsafeMutableRawBufferPointer) -> Bool
@@ -246,7 +253,13 @@ public struct ProbeVerifiedBackingStore<Ports: ProbeVerifiedBackingPorts>:
     guard let slot = unsafe reserveRange(
       unsafe text, sealingState: ProbeVerifiedRangeState.textSealing)
     else { return false }
-    guard unsafe ports.makeVerifiedProbeTextExecutable(text) else {
+    // Fetch coherence is part of the write-to-execute transition. The bytes
+    // were copied and validated while writable; if the architecture cannot
+    // prove every CPU will fetch those exact bytes, no permission change may
+    // make them a candidate probe entry.
+    guard unsafe ports.synchronizeVerifiedProbeInstructions(text),
+      unsafe ports.makeVerifiedProbeTextExecutable(text)
+    else {
       releaseRangeReservation(slot)
       return false
     }
