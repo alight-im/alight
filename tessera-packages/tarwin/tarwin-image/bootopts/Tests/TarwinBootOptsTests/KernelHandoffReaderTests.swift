@@ -1,0 +1,84 @@
+import TarwinBoot
+import TarwinBootOpts
+import TarwinImage
+import Testing
+
+private func wireHandoff(_ info: BootInfo, _ regions: [PhysicalRegion]) -> ([UInt8], [UInt8]) {
+  var copy = info
+  copy.mapCount = UInt64(regions.count)
+  var block = [UInt8](repeating: 0, count: 4096)
+  for offset in 0..<4096 {
+    block[offset] = bootInfoByte(copy, offset: UInt64(offset))
+  }
+  var map = [UInt8](repeating: 0, count: regions.count * 32)
+  for (index, region) in regions.enumerated() {
+    for offset in 0..<32 {
+      map[index * 32 + offset] = regionByte(region, offset: UInt64(offset))
+    }
+  }
+  return (block, map)
+}
+
+private func readWire(
+  _ info: BootInfo, _ regions: [PhysicalRegion]
+) -> Result<KernelHandoff, KernelHandoffRejection> {
+  let (block, map) = wireHandoff(info, regions)
+  let history = [TarwinTrainVersion.current]
+  return block.withUnsafeBytes { blockBytes in
+    map.withUnsafeBytes { mapBytes in
+      history.withUnsafeBufferPointer { trains in
+        unsafe readKernelHandoff(
+          block: blockBytes, at: testBlockAddress,
+          map: mapBytes, at: 0x2_1000,
+          geometry: testGeometry(),
+          currentTrain: .current, trainHistory: trains)
+      }
+    }
+  }
+}
+
+@Suite struct KernelHandoffReaderTests {
+  @Test func aWireHandoffReadsThroughByteAndDepthValidation() {
+    switch readWire(handoffInfo(), handoffRegions()) {
+    case .success(let handoff):
+      #expect(handoff.boot.kernelPhysical == 0x5_0000)
+      #expect(handoff.admission.kernelVirtualPosition == 7)
+    case .failure(let rejection):
+      Issue.record("wire handoff rejected: \(rejection)")
+    }
+  }
+
+  @Test func depthValidationAppliesAfterTheWireDecode() {
+    var info = handoffInfo()
+    info.options = UInt64(1) << kernelCommandOptionAssignedCount
+    switch readWire(info, handoffRegions()) {
+    case .success:
+      Issue.record("an unassigned command option survived handoff admission")
+    case .failure(let rejection):
+      #expect(rejection == .unassignedCommandOption)
+    }
+  }
+
+  @Test func byteLevelReservedDamageIsStillRejectedBeforeDepthValidation() {
+    var (block, map) = wireHandoff(handoffInfo(), handoffRegions())
+    // Offset 216 begins the reserved tail of revision 1.
+    block[216] = 1
+    let history = [TarwinTrainVersion.current]
+    let result = block.withUnsafeBytes { blockBytes in
+      map.withUnsafeBytes { mapBytes in
+        history.withUnsafeBufferPointer { trains in
+          unsafe readKernelHandoff(
+            block: blockBytes, at: testBlockAddress,
+            map: mapBytes, at: 0x2_1000,
+            geometry: testGeometry(),
+            currentTrain: .current, trainHistory: trains)
+        }
+      }
+    }
+    if case .failure(let rejection) = result {
+      #expect(rejection == .invalidBootInformation)
+    } else {
+      Issue.record("a block with a nonzero reserved byte was admitted")
+    }
+  }
+}
