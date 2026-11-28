@@ -76,9 +76,26 @@ public final class NetWorker {
     return true
   }
 
+  /// §15.2 protocol the endpoint was created with — bind branches on it.
+  public func endpointProtocol(_ koid: UInt64) -> UInt32? {
+    endpointMeta[koid]?.proto
+  }
+
+  /// Read-shut endpoints: purely local — TCP carries no read-shutdown
+  /// wire signal. Pending and future receives observe end-of-stream.
+  public private(set) var readShutEndpoints: Set<UInt64> = []
+
+  /// Mark the endpoint's read side shut (endpointShutdown how=Read).
+  public func shutRead(_ koid: UInt64) {
+    readShutEndpoints.insert(koid)
+  }
+
   /// Drop the binding when the endpoint object is destroyed.
   public func destroyEndpoint(koid: UInt64) {
     endpoints[koid] = nil
+    endpointMeta[koid] = nil
+    boundTuples[koid] = nil
+    readShutEndpoints.remove(koid)
   }
 
   /// Current binding of one endpoint object.
@@ -567,6 +584,17 @@ public final class NetWorker {
     return nil
   }
 
+  /// Copy and dequeue the oldest queued datagram, atomically inside the
+  /// worker's serialization — a peek-then-pop pair would admit a race if
+  /// the seam ever split them across passes.
+  public func readMailboxMessage(_ koid: UInt64) -> (bytes: [UInt8], source: [UInt8], sourcePort: UInt16)? {
+    guard let mailbox = pumpMailbox(koid), mailbox.count > 0 else { return nil }
+    let message = mailbox.message(at: 0)
+    let copy = (message.bytes, message.source, message.sourcePort)
+    mailbox.dequeue()
+    return copy
+  }
+
   /// Live mailbox accessor for the receive seam — EndpointReceive
   /// operations resolve the endpoint's mailbox through this and drive
   /// their own registered-receive delivery.
@@ -644,11 +672,15 @@ public final class NetWorker {
   ///
   /// `permit`/`datagramPermit` are the packet-filter probes of §21.3.2;
   /// the worker itself is policy-free.
+  /// Time of the latest pass — providers time their emissions from it.
+  public private(set) var clock: UInt64 = 0
+
   public func runPass(
     at now: UInt64,
     permit: (TcpSegment) -> Bool = { _ in true },
     datagramPermit: (UInt64, UInt32, [UInt8]) -> Bool = { _, _, _ in true }
   ) {
+    clock = now
     let publish = publishEgress
 
     // 1. ingress: every queued frame through the wire chain.
