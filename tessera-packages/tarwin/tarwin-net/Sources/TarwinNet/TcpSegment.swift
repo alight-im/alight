@@ -11,6 +11,10 @@ public struct TcpOptions {
   public fileprivate(set) var mss: UInt16?, scale: UInt8?, sackPermitted = false,
     sacks: [SackBlock] = []
   public fileprivate(set) var timestamp: UInt32?, timestampEcho: UInt32?
+  /// Multipath options (kind 30) as (subtype, body) pairs in wire order.
+  /// Bodies start at the subtype octet itself — exactly what the per-subtype
+  /// decoders (MpCapable.decode, MpJoin.decode, DssOption.decode) consume.
+  public fileprivate(set) var multipath: [(subtype: UInt8, body: ArraySlice<UInt8>)] = []
 }
 public struct TcpSegment {
   public let family: IpFamily, source: [UInt8], destination: [UInt8], sourcePort: UInt16,
@@ -105,6 +109,10 @@ public func tcpSegment(_ b: [UInt8]) -> TcpSegment? {
       guard n == 10, opt.timestamp == nil else { return nil }
       opt.timestamp = tcpLong(b, at + 2)
       opt.timestampEcho = tcpLong(b, at + 6)
+    case 30:
+      // RFC 8684: subtype is the high nibble of the first body octet.
+      guard n >= 3 else { return nil }
+      opt.multipath.append((b[at + 2] >> 4, b[at + 2..<at + n]))
     default: break
     }
     at += n
