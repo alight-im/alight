@@ -68,6 +68,7 @@ public struct EndpointSyncCalls<C: EndpointCallContext>: CallProvider {
     case TarwinCall.endpointSetOption, TarwinCall.endpointGetOption: return 4
     case TarwinCall.endpointConnect: return 4
     case TarwinCall.endpointAccept: return 4
+    case TarwinCall.endpointSend, TarwinCall.endpointReceive: return 6
     default: return nil
     }
   }
@@ -103,6 +104,8 @@ public struct EndpointSyncCalls<C: EndpointCallContext>: CallProvider {
     case TarwinCall.endpointGetOption: return getOption(words)
     case TarwinCall.endpointConnect: return connect(words)
     case TarwinCall.endpointAccept: return accept(words)
+    case TarwinCall.endpointSend: return send(words)
+    case TarwinCall.endpointReceive: return receive(words)
     default: return endpointCallError(10)
     }
   }
@@ -266,6 +269,129 @@ public struct EndpointSyncCalls<C: EndpointCallContext>: CallProvider {
     }
   }
 
+  /// Endpoint.send(endpoint, buffers*, bufferCount, flags, port, key) —
+  /// asynchronous. Copy-mode v1: the provider copies buffer contents at
+  /// submission (§2.4 requires only that caller memory stay valid until
+  /// completion — copying early is stricter, never observable). Completion
+  /// carries result0 = bytes the stream owns; the stream owning a prefix
+  /// is exactly the memory-independent completion §15.3 defines. Push/More
+  /// map onto the connection's existing cork behaviour: small writes cork
+  /// by default and NoDelay uncorks, so neither flag changes correctness.
+  private mutating func send(_ words: UnsafeBufferPointer<UInt64>) -> CallResult {
+    let count = words[2], flags = words[3]
+    guard count >= 1, count <= 64, flags & ~3 == 0 else { return endpointCallError(1) }
+    guard count <= UInt64(Int.max / 24),
+      let vector = context.copyIn(address: words[1], bytes: Int(count) * 24)
+    else { return endpointCallError(1) }
+    guard let spans = decodeBufferVector(vector, count: Int(count)) else { return endpointCallError(1) }
+    // copy contents now — faults surface synchronously at submission.
+    var payload: [UInt8] = []
+    for span in spans {
+      guard span.length > 0 else { continue }
+      guard let bytes = context.copyIn(address: span.address, bytes: span.length) else {
+        return endpointCallError(1)
+      }
+      payload.append(contentsOf: bytes)
+    }
+    let ctx = context
+    let worker = ctx.worker
+    let port = words[4], key = words[5]
+    return withEndpoint(words[0], need: 8) { koid in
+      guard case .stream? = worker.binding(of: koid) else { return endpointCallError(23) }
+      if payload.isEmpty {
+        // an all-empty vector owns zero bytes trivially.
+        ctx.postCompletion(port: port, key: key, error: 0, result0: 0, result1: 0)
+        return CallResult()
+      }
+      let box = SendRemainder(payload)
+      let total = UInt64(payload.count)
+      worker.submit(NetWorker.Operation(poll: { now in
+        var written = 0
+        while written < box.bytes.count {
+          let n = worker.writeStream(koid, box.bytes[written...], at: now)
+          if n == 0 { break }
+          written += n
+        }
+        if written > 0 { box.bytes = Array(box.bytes.dropFirst(written)) }
+        if box.bytes.isEmpty {
+          ctx.postCompletion(port: port, key: key, error: 0, result0: total, result1: 0)
+          return true
+        }
+        switch worker.streamState(koid) {
+        case .reset, .timedOut:
+          ctx.postCompletion(port: port, key: key, error: syscallStatus(61, 6), result0: 0, result1: 0)
+          return true
+        case .closed, .none:
+          ctx.postCompletion(port: port, key: key, error: syscallStatus(27, 6), result0: 0, result1: 0)
+          return true
+        default:
+          return false
+        }
+      }))
+      return CallResult()
+    }
+  }
+
+  /// Endpoint.receive(endpoint, buffers*, bufferCount, flags, port, key).
+  /// Copy-mode v1: bytes land in caller memory at completion. Peek is
+  /// mechanism the connection does not expose; it is Unsupported rather
+  /// than silently consuming. WaitAll holds the operation until the full
+  /// vector capacity is readable; without it any readable byte completes.
+  /// A completing read of zero bytes on a stream is orderly close (§15.3).
+  private mutating func receive(_ words: UnsafeBufferPointer<UInt64>) -> CallResult {
+    let count = words[2], flags = words[3]
+    guard count >= 1, count <= 64, flags & ~3 == 0 else { return endpointCallError(1) }
+    if flags & 1 != 0 { return endpointCallError(10) }  // Peek: Unsupported
+    guard count <= UInt64(Int.max / 24),
+      let vector = context.copyIn(address: words[1], bytes: Int(count) * 24)
+    else { return endpointCallError(1) }
+    guard let spans = decodeBufferVector(vector, count: Int(count)) else { return endpointCallError(1) }
+    let waitAll = flags & 2 != 0
+    let capacity = spans.reduce(0) { $0 + $1.length }
+    let ctx = context
+    let worker = ctx.worker
+    let port = words[4], key = words[5]
+    return withEndpoint(words[0], need: 4) { koid in
+      guard case .stream? = worker.binding(of: koid) else { return endpointCallError(23) }
+      worker.submit(NetWorker.Operation(poll: { now in
+        let readable = worker.streamReadable(koid)
+        let state = worker.streamState(koid)
+        let closedQuietly: Bool
+        switch state {
+        case .reset, .timedOut:
+          ctx.postCompletion(port: port, key: key, error: syscallStatus(61, 6), result0: 0, result1: 0)
+          return true
+        case .closeWait, .lastAck, .closed, .timeWait:
+          closedQuietly = readable == 0
+        default:
+          closedQuietly = false
+        }
+        let enough = waitAll ? readable >= capacity : readable > 0
+        guard enough || closedQuietly else { return false }
+        let bytes = worker.readStream(koid, upTo: capacity, at: now)
+        // scatter into the vector in order, skipping zero-length spans.
+        var offset = 0
+        var copied = true
+        for span in spans where span.length > 0 && offset < bytes.count {
+          let n = min(span.length, bytes.count - offset)
+          if !ctx.copyOut(address: span.address, bytes: Array(bytes[offset..<offset + n])) {
+            copied = false
+            break
+          }
+          offset += n
+        }
+        if !copied {
+          ctx.postCompletion(port: port, key: key, error: syscallStatus(1, 6), result0: 0, result1: 0)
+        } else {
+          ctx.postCompletion(
+            port: port, key: key, error: 0, result0: UInt64(bytes.count), result1: 0)
+        }
+        return true
+      }))
+      return CallResult()
+    }
+  }
+
   /// Endpoint.setOption(endpoint, option, value*, length). Values are u32
   /// per §15.3 unless the option is an address or string; the composed
   /// subset (NoDelay/KeepAlive family/TcpUserTimeout) is u32-shaped.
@@ -302,6 +428,39 @@ public struct EndpointSyncCalls<C: EndpointCallContext>: CallProvider {
       return CallResult(first: UInt64(encoded.count))
     }
   }
+}
+
+/// In-flight send remainder: the poll closure is escaping, so the
+/// unwritten suffix lives in a box it can mutate across passes.
+final class SendRemainder {
+  var bytes: [UInt8]
+  init(_ bytes: [UInt8]) { self.bytes = bytes }
+}
+
+/// Decode a §2.1 Buffer vector: stride 24, address u64 @0, length in the
+/// low eight bytes of the UNumber @8. Rejects wild lengths rather than
+/// truncating silently — the copy that follows must cover exact spans.
+func decodeBufferVector(_ bytes: [UInt8], count: Int) -> [(address: UInt64, length: Int)]? {
+  guard bytes.count >= count * 24 else { return nil }
+  var spans: [(UInt64, Int)] = []
+  var total: UInt64 = 0
+  for i in 0..<count {
+    let base = i * 24
+    var address: UInt64 = 0
+    for j in 0..<8 { address |= UInt64(bytes[base + j]) << UInt64(j * 8) }
+    var length: UInt64 = 0
+    for j in 0..<8 { length |= UInt64(bytes[base + 8 + j]) << UInt64(j * 8) }
+    // the upper half of UNumber must be zero: lengths beyond 2^64 do not
+    // exist, and a nonzero high word means the caller passed something
+    // other than a Buffer vector.
+    guard bytes[(base + 16)..<(base + 24)].allSatisfy({ $0 == 0 }) else { return nil }
+    guard length <= UInt64(Int.max), length <= 1 << 30 else { return nil }
+    total &+= length
+    guard total <= 1 << 31 else { return nil }
+    if length > 0, address == 0 { return nil }
+    spans.append((address, Int(length)))
+  }
+  return spans
 }
 
 /// §15.2 option number → worker key, for the composed subset.
