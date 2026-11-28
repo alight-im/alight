@@ -108,6 +108,11 @@ func tcpSynOptions(_ path: TcpPath, sack: Bool, shift: UInt8?, timestamp: UInt32
 public enum TcpControlLaw: Equatable {
   case cubic
   case prague
+  /// BBRv3 (draft-cardwell-ccwg-bbr): model-based bandwidth×RTT control.
+  /// Requires pacing enforcement — composing without it breaks the model's
+  /// core assumption. Spec default per §21.1 once composition validates it;
+  /// selectable now, cubic remains the constructor default during staging.
+  case bbr
 }
 
 public enum TcpState: Equatable {
@@ -121,6 +126,11 @@ private struct Flight {
   var lastSent: UInt64, stamp: UInt32?
   var probed = false
   var sacked = false
+  /// BBRv3 rate-sample stamps at first transmission: the connection's
+  /// delivery counter then, and whether the send drained the application
+  /// bubble (BBR never raises its bandwidth estimate on bubble samples).
+  var deliveredAtFirst: UInt64 = 0
+  var appLimited = false
   /// RACK declared this flight lost; a retransmission is owed.
   var lost = false
   /// Sequence space occupied: payload plus one each for SYN and FIN.
@@ -212,6 +222,15 @@ public struct TcpConnection: ~Copyable {
   /// handshake confirms AccECN on both half-connections.
   private var prague: PragueControl?
   private var accurate = false
+  /// BBRv3 model when selected; the delivery counter feeding its rate
+  /// samples counts sequence space confirmed delivered (cumulative ack or
+  /// SACK), each flight at most once.
+  private var bbr: BbrControl?
+  private var deliveredTotal: UInt64 = 0
+  /// Loss bytes proven since the last BBR sample, drained per acknowledgment.
+  private var newlyLost: UInt64 = 0
+  /// The newest delivery this input produced, for the rate sample.
+  private var sampleDelivery: (flight: Flight, now: UInt64)?
   private var ecnRx = AccEcnReceiver()
   private var ecnTx = AccEcnSender()
   /// The IP-ECN field that arrived on the SYN/ACK, for the Table 3
@@ -236,6 +255,7 @@ public struct TcpConnection: ~Copyable {
       let window = TcpReceiveWindow(next: 0, capacity: receiveBytes, sackNegotiated: false)
     else { return nil }
     if control == .prague { prague = PragueControl(initialCwndSegments: 2) }
+    if control == .bbr { bbr = BbrControl(mss: max(1, path.mss)) }
     roundSeq = initialSequence
     self.path = path
     next = initialSequence
@@ -256,6 +276,7 @@ public struct TcpConnection: ~Copyable {
     timestampOffset: UInt32?, now: UInt64, control: TcpControlLaw = .cubic
   ) {
     if control == .prague { prague = PragueControl(initialCwndSegments: 2) }
+    if control == .bbr { bbr = BbrControl(mss: max(1, path.mss)) }
     roundSeq = localNext
     // Server side of Table 2: an AccECN SYN (1,1,1) answered in kind puts
     // both half-connections in AccECN mode. CE on the SYN never counts
@@ -394,9 +415,12 @@ public struct TcpConnection: ~Copyable {
     _ flags: UInt8, _ bytes: [UInt8], _ now: UInt64, _ emit: ([UInt8]) -> Bool
   ) -> Bool {
     guard publish(next, flags, bytes, emit) else { return false }
-    flights.append(Flight(
+    var flight = Flight(
       sequence: next, data: bytes, flags: flags, deadline: tcpLater(now, rto), first: now,
-      lastSent: now, stamp: localTimestamp))
+      lastSent: now, stamp: localTimestamp)
+    flight.deliveredAtFirst = deliveredTotal
+    flight.appLimited = output.isEmpty
+    flights.append(flight)
     next = next &+ UInt32(bytes.count + (flags & 3 != 0 ? 1 : 0))
     ackPending = false
     return true
@@ -662,7 +686,7 @@ public struct TcpConnection: ~Copyable {
       if dupAcks == 3, recoveryPoint == 0 {
         if prague != nil {
           prague?.onLoss()
-        } else {
+        } else if bbr == nil {
           cubic.congestion(now: now)
         }
         recoveryPoint = next
@@ -711,7 +735,7 @@ public struct TcpConnection: ~Copyable {
           prague?.onAck(
             ackedBytes: Int64(advance), ceBytes: ceBytes, mss: Int64(mss),
             srtt: (srtt ?? 1_000_000_000) / 1_000_000, roundEnd: roundEnd)
-        } else {
+        } else if bbr == nil {
           cubic.acknowledge(
             scaledAcked: UInt64(advance) * CubicControl.scale / UInt64(mss),
             rtt: srtt ?? 1_000_000_000, now: now)
@@ -728,6 +752,10 @@ public struct TcpConnection: ~Copyable {
           acknowledged(f, p.options.timestampEcho, now)
           rackDeliver(f)
           if f.flags & 1 != 0 { finAcked = true }
+          // BBRv3: sequence space confirmed delivered, counted once — a
+          // flight SACK already marked is not counted again here.
+          if !f.sacked { deliveredTotal &+= UInt64(f.length) }
+          recordDelivery(f, now: now)
           flights.removeFirst()
         } else {
           let trim = delta(una, f.sequence)
@@ -736,6 +764,10 @@ public struct TcpConnection: ~Copyable {
             g.data.removeFirst(min(trim, g.data.count))
             g.sequence = una
             g.deadline = tcpLater(now, rto)
+            if !g.sacked {
+              deliveredTotal &+= UInt64(trim)
+              g.deliveredAtFirst &+= UInt64(trim)
+            }
             flights[0] = g
           }
           break
@@ -765,7 +797,9 @@ public struct TcpConnection: ~Copyable {
           if delta(f.sequence, block.right) < 0, delta(end, block.left) > 0 {
             if !flights[i].sacked {
               flights[i].sacked = true
+              deliveredTotal &+= UInt64(f.length)
               rackDeliver(f)
+              recordDelivery(f, now: now)
             }
           }
         }
@@ -798,10 +832,53 @@ public struct TcpConnection: ~Copyable {
         }
       }
     }
+    if var model = bbr {
+      // Round trips are counted in the acknowledgment stream: an ACK for
+      // data sent after the round began ends it.
+      if advance > 0, delta(p.ack, roundSeq) >= 0 {
+        roundSeq = next
+        model.endRound(now: now)
+      }
+      if let (flight, _) = sampleDelivery {
+        sampleDelivery = nil
+        let interval = now > flight.first ? now - flight.first : 0
+        let delivered = deliveredTotal &- flight.deliveredAtFirst
+        // Scaled bytes/second in overflow-safe integer order: millisecond
+        // resolution is fine for a control law whose RTTs are milliseconds.
+        let scaledBandwidth: UInt64 =
+          interval > 0 && delivered > 0
+          ? delivered * BbrControl.scale * 1_000_000 / max(1, interval / 1_000_000)
+          : 0
+        let lost = newlyLost
+        newlyLost = 0
+        model.acknowledge(
+          BbrControl.Sample(
+            scaledBandwidth: scaledBandwidth, deliveredBytes: delivered,
+            lostBytes: lost, inflightBytes: UInt64(max(0, congestionInflight)),
+            rtt: srtt ?? max(1, interval), appLimited: flight.appLimited, now: now))
+      } else if newlyLost > 0 {
+        // Loss-only acknowledgment: the model still needs the signal.
+        model.acknowledge(
+          BbrControl.Sample(
+            scaledBandwidth: 0, deliveredBytes: 0, lostBytes: newlyLost,
+            inflightBytes: UInt64(max(0, congestionInflight)),
+            rtt: srtt ?? 1_000_000, appLimited: false, now: now))
+        newlyLost = 0
+      }
+      bbr = model
+    }
     return true
   }
   /// RFC 8985 step 2: record the newest delivery. Retransmitted deliveries
   /// carry their latest send time so reordering comparisons stay ordered.
+  /// BBRv3: remember the newest delivery of this acknowledgment so the
+  /// input tail can build one rate sample per ACK. Cheap overwrite — the
+  /// newest stamp carries the best information.
+  private mutating func recordDelivery(_ f: Flight, now: UInt64) {
+    guard bbr != nil else { return }
+    sampleDelivery = (f, now)
+  }
+
   private mutating func rackDeliver(_ f: Flight) {
     let end = f.sequence &+ UInt32(f.length)
     if delta(end, rackDelivered) > 0 {
@@ -830,10 +907,11 @@ public struct TcpConnection: ~Copyable {
         || (f.lastSent == rackAdvanced && delta(end, rackDelivered) < 0)
       guard before, now >= f.lastSent, now - f.lastSent > reoWnd else { continue }
       flights[i].lost = true
+      newlyLost &+= UInt64(f.length)
       if recoveryPoint == 0 {
         if prague != nil {
           prague?.onLoss()
-        } else {
+        } else if bbr == nil {
           cubic.congestion(now: now)
         }
         recoveryPoint = next
@@ -878,6 +956,7 @@ public struct TcpConnection: ~Copyable {
   }
   /// Congestion window in bytes.
   var congestionBytes: Int {
+    if let bbr { return bbr.congestionBytes }
     let segments = prague != nil ? max(1, prague!.cwndSegmentsX1024 / 1024) : max(1, cubic.segments)
     return segments * max(1, effectiveMss - (recent == nil ? 0 : 12))
   }
@@ -898,6 +977,7 @@ public struct TcpConnection: ~Copyable {
   /// than inventing a rate. Headroom policy belongs to the control law and
   /// is not applied here.
   public var pacingBytesPerSecond: UInt64 {
+    if let bbr { return bbr.pacingRate / BbrControl.scale }
     guard let srtt, srtt > 0 else { return 0 }
     let segments = prague != nil ? max(1, prague!.cwndSegmentsX1024 / 1024) : max(1, cubic.segments)
     return pacingRate(windowBytes: UInt64(segments) * UInt64(max(1, outputLimit)), srttNanos: srtt)
@@ -1046,7 +1126,12 @@ public struct TcpConnection: ~Copyable {
       if prague != nil {
         prague?.onTimeout()
       } else {
-        cubic.timeout(now: now)
+        if var model = bbr {
+          model.timeout(inflight: UInt64(max(0, congestionInflight)))
+          bbr = model
+        } else {
+          cubic.timeout(now: now)
+        }
       }
       probeDeadline = nil
       ackPending = false
