@@ -184,6 +184,66 @@ private struct PrecaptureTransfers: ChannelPageTransfers {
   }
 }
 
+private struct OwnerProbeTransfers: ChannelPageTransfers {
+  var captures = 0
+  var releases: [UInt64] = []
+  var pageSize: UInt64 { 4096 }
+
+  mutating func captureCopyOnWrite(address: UInt64, byteCount: Int) -> ChannelCaptureResult {
+    captures += 1
+    return .captured(UInt64(100 + captures))
+  }
+
+  mutating func readCopyOnWrite(
+    _ token: UInt64, byteCount: Int, into output: UnsafeMutableRawBufferPointer
+  ) -> Bool { false }
+
+  mutating func releaseCopyOnWrite(_ token: UInt64) {
+    releases.append(token)
+  }
+}
+
+private struct PrecaptureBlockingCaller: BlockingChannelCallCaller, LargeMessageTransferCarrier {
+  var transfers: LargeMessagePrecapturingTransfers<OwnerProbeTransfers>
+  let witness: SerializationWitness
+  var starts = 0
+  var startDepth = -1
+  var consumed: ChannelCaptureResult?
+
+  var userRange: Range<UInt64> { 4096..<(64 * 1024) }
+
+  mutating func authorizeChannel(_ name: UInt64) -> UInt32 { 0 }
+
+  mutating func startCall(
+    channel: UInt64, parameters: ChannelCallParameters, deadline: UInt64
+  ) -> BlockingCallStart {
+    starts += 1
+    startDepth = witness.depth
+    consumed = transfers.captureCopyOnWrite(
+      address: parameters.requestAddress, byteCount: Int(parameters.requestByteCount))
+    return .failed(code: 23)
+  }
+
+  mutating func parkCaller(_ wait: BlockingCallWait) -> BlockingCallWake { .cancelled }
+  mutating func collectCall(_ wait: BlockingCallWait) -> BlockingCallCollect {
+    .failed(code: 23, detail: 0)
+  }
+  mutating func endCall(_ wait: BlockingCallWait) {}
+}
+
+private func makeLargePrecaptureState() -> UnsafeMutablePointer<LargeMessageTransferPrecaptureState> {
+  let state = UnsafeMutablePointer<LargeMessageTransferPrecaptureState>.allocate(capacity: 1)
+  unsafe state.initialize(to: LargeMessageTransferPrecaptureState())
+  return unsafe state
+}
+
+private func destroyLargePrecaptureState(
+  _ state: UnsafeMutablePointer<LargeMessageTransferPrecaptureState>
+) {
+  unsafe state.deinitialize(count: 1)
+  unsafe state.deallocate()
+}
+
 final class SerializationAndPlanTests: XCTestCase {
   func testProviderRunsInsideMemorySerialization() {
     let witness = SerializationWitness()
@@ -435,6 +495,75 @@ final class SerializationAndPlanTests: XCTestCase {
     XCTAssertEqual(transfers.captures, 0)
     XCTAssertEqual(transfers.releases, 0)
     XCTAssertEqual(witness.entries, 0)
+  }
+
+  func testPersistentPrecaptureCopiesShareOneConsumption() {
+    let witness = SerializationWitness()
+    let state = makeLargePrecaptureState()
+    defer { destroyLargePrecaptureState(state) }
+    var owner = unsafe LargeMessagePrecapturingTransfers(
+      base: OwnerProbeTransfers(), state: state)
+
+    XCTAssertEqual(
+      owner.prepareLargeMessageCapture(
+        address: 4096, byteCount: 16 * 1024, serialization: witness),
+      .captured(101))
+    var copy = owner
+    XCTAssertEqual(
+      copy.captureCopyOnWrite(address: 4096, byteCount: 16 * 1024), .captured(101))
+    owner.finishLargeMessageCapture(serialization: witness)
+
+    XCTAssertEqual(owner.base.captures, 1)
+    XCTAssertEqual(owner.base.releases, [])
+    XCTAssertEqual(witness.entries, 1)
+  }
+
+  func testPersistentPrecaptureReleasesAnUnusedCapture() {
+    let witness = SerializationWitness()
+    let state = makeLargePrecaptureState()
+    defer { destroyLargePrecaptureState(state) }
+    var owner = unsafe LargeMessagePrecapturingTransfers(
+      base: OwnerProbeTransfers(), state: state)
+
+    XCTAssertEqual(
+      owner.prepareLargeMessageCapture(
+        address: 4096, byteCount: 16 * 1024, serialization: witness),
+      .captured(101))
+    owner.finishLargeMessageCapture(serialization: witness)
+
+    XCTAssertEqual(owner.base.captures, 1)
+    XCTAssertEqual(owner.base.releases, [101])
+    XCTAssertEqual(witness.entries, 2)
+    XCTAssertEqual(witness.depth, 0)
+  }
+
+  func testBlockingStartConsumesPrecaptureOutsideMemorySerialization() {
+    let witness = SerializationWitness()
+    let state = makeLargePrecaptureState()
+    defer { destroyLargePrecaptureState(state) }
+    let owner = unsafe LargeMessagePrecapturingTransfers(
+      base: OwnerProbeTransfers(), state: state)
+    let caller = PrecaptureBlockingCaller(transfers: owner, witness: witness)
+    var wrapper = PrecapturedLargeBlockingChannelCallCaller(
+      context: caller, serialization: witness)
+    guard
+      let parameters = ChannelCallParameters(
+        requestAddress: 4096, requestByteCount: 16 * 1024,
+        requestHandlesAddress: 0, requestHandleCount: 0,
+        responseAddress: 8192, responseByteCapacity: 128,
+        responseHandlesAddress: 0, responseHandleCapacity: 0)
+    else { return XCTFail("valid call dimensions must build") }
+
+    let started = wrapper.startCall(channel: 1, parameters: parameters, deadline: 0)
+
+    XCTAssertEqual(started, .failed(code: 23))
+    XCTAssertEqual(wrapper.context.starts, 1)
+    XCTAssertEqual(wrapper.context.startDepth, 0)
+    XCTAssertEqual(wrapper.context.consumed, .captured(101))
+    XCTAssertEqual(wrapper.context.transfers.base.captures, 1)
+    XCTAssertEqual(wrapper.context.transfers.base.releases, [])
+    XCTAssertEqual(witness.entries, 1)
+    XCTAssertEqual(witness.depth, 0)
   }
 
   func testCaptureTableGeometryCoversEveryQueueSlotWithoutAllocation() {
