@@ -12,16 +12,59 @@ run_script() {
     shift
     first=$(sed -n '1p' "$script")
     case $first in
-        *bash*) bash "$script" "$@" ;;
-        *) sh "$script" "$@" ;;
-    esac && return
+        *bash*) interpreter=bash ;;
+        *) interpreter=sh ;;
+    esac
+    set +e
+    "$interpreter" "$script" "$@"
+    status=$?
+    set -e
     # 77 is the probes' own skip verdict: the host cannot execute the probe
     # (no KVM, a missing accelerator), so it is reported rather than failed.
-    if [ $? -eq 77 ]; then
+    if [ "$status" -eq 77 ]; then
         echo "$script: not run on this host (exit 77)" >&2
         return 0
     fi
-    return 1
+    [ "$status" -eq 0 ]
+}
+
+have() { command -v "$1" >/dev/null 2>&1; }
+
+# Every execution probe boots its kernel image under one ISA's QEMU system
+# emulator. The emulator is machine-local harness equipment: a host without
+# it cannot execute the probe at all, so the probe is reported rather than
+# failed, exactly the verdict a probe itself gives for a processor feature
+# the machine lacks. `timeout` is the probes' own watchdog and equally
+# machine-local (GNU coreutils or a BSD port).
+run_probe() {
+    qemu=$1
+    script=$2
+    shift 2
+    if ! have "$qemu" || ! have timeout; then
+        echo "$script: not run on this host ($qemu or timeout is not on PATH)" >&2
+        return 0
+    fi
+    run_script "$script" "$@"
+}
+
+# Several execution probes take the architectures to run as arguments and
+# default to all three; run each on the ISAs this host's emulators cover
+# rather than failing the run on the first missing machine.
+guest_archs=""
+if have qemu-system-aarch64; then guest_archs="$guest_archs aarch64"; fi
+if have qemu-system-x86_64; then guest_archs="$guest_archs x64"; fi
+if have qemu-system-riscv64; then guest_archs="$guest_archs rv64"; fi
+guest_archs=${guest_archs# }
+
+run_multiarch_probe() {
+    script=$1
+    if [ -z "$guest_archs" ] || ! have timeout; then
+        echo "$script: not run on this host (no QEMU system emulator or timeout is on PATH)" >&2
+        return 0
+    fi
+    # The architecture list is a deliberate word split: one argument per ISA.
+    # shellcheck disable=SC2086
+    run_script "$script" $guest_archs
 }
 
 run_script "$root/kcore/tests/check-kernel-profile.sh"
@@ -49,82 +92,103 @@ run_script "$root/tarwin-arch-x64/tests/check-embedded.sh"
 run_script "$root/tarwin-arch-rv64/tests/check-embedded.sh"
 run_script "$root/tarwin-arch-aarch64/tests/check-embedded-typecheck.sh"
 run_script "$root/tarwin-arch-aarch64/tests/check-stack-depth.sh"
-run_script "$root/tarwin-arch-aarch64/tests/MemoryRoutinesProbe/run.sh"
-run_script "$root/tarwin-arch-aarch64/tests/PreemptionProbe/run.sh"
-run_script "$root/tarwin-arch-aarch64/tests/IPIProbe/run.sh"
-run_script "$root/tarwin-arch-aarch64/tests/ShootdownProbe/run.sh"
-run_script "$root/tarwin-arch-aarch64/tests/LPIProbe/run.sh"
-run_script "$root/tarwin-arch-aarch64/tests/EntropyProbe/run.sh"
-run_script "$root/tarwin-arch-aarch64/tests/FirmwareIdleProbe/run.sh"
-run_script "$root/tarwin-arch-aarch64/tests/KernelDebugProbe/run.sh"
-run_script "$root/tarwin-arch-aarch64/tests/KernelDebugSMPProbe/run.sh"
-run_script "$root/tarwin-arch-aarch64/tests/ContextSwitchProbe/run.sh"
-run_script "$root/tarwin-arch-aarch64/tests/ControlFlowProbe/run.sh"
-run_script "$root/tarwin-arch-aarch64/tests/ExceptionVectorProbe/run.sh"
-run_script "$root/tarwin-arch-aarch64/tests/GICInterruptProbe/run.sh"
-run_script "$root/tarwin-arch-aarch64/tests/KernelEntryProbe/run.sh"
-run_script "$root/tarwin-arch-aarch64/tests/KernelFloatingPointProbe/run.sh"
-run_script "$root/tarwin-arch-aarch64/tests/KernelShadowStackProbe/run.sh"
-run_script "$root/tarwin-arch-aarch64/tests/LPA2TranslationProbe/run.sh"
-run_script "$root/tarwin-arch-aarch64/tests/LiveTranslationProbe/run.sh"
-run_script "$root/tarwin-arch-aarch64/tests/MTEProbe/run.sh"
-run_script "$root/tarwin-arch-aarch64/tests/SMEStateProbe/run.sh"
-run_script "$root/tarwin-arch-aarch64/tests/SVEStateProbe/run.sh"
-run_script "$root/tarwin-arch-aarch64/tests/SecondaryEntryProbe/run.sh"
-run_script "$root/tarwin-arch-aarch64/tests/SpeculationEntryProbe/run.sh"
-run_script "$root/tarwin-arch-aarch64/tests/TLBIRangeProbe/run.sh"
-run_script "$root/tarwin-arch-aarch64/tests/UserCopyProbe/run.sh"
+run_probe qemu-system-aarch64 "$root/tarwin-arch-aarch64/tests/MemoryRoutinesProbe/run.sh"
+run_probe qemu-system-aarch64 "$root/tarwin-arch-aarch64/tests/PreemptionProbe/run.sh"
+run_probe qemu-system-aarch64 "$root/tarwin-arch-aarch64/tests/IPIProbe/run.sh"
+run_probe qemu-system-aarch64 "$root/tarwin-arch-aarch64/tests/ShootdownProbe/run.sh"
+run_probe qemu-system-aarch64 "$root/tarwin-arch-aarch64/tests/LPIProbe/run.sh"
+run_probe qemu-system-aarch64 "$root/tarwin-arch-aarch64/tests/EntropyProbe/run.sh"
+run_probe qemu-system-aarch64 "$root/tarwin-arch-aarch64/tests/FirmwareIdleProbe/run.sh"
+run_probe qemu-system-aarch64 "$root/tarwin-arch-aarch64/tests/KernelDebugProbe/run.sh"
+run_probe qemu-system-aarch64 "$root/tarwin-arch-aarch64/tests/KernelDebugSMPProbe/run.sh"
+run_probe qemu-system-aarch64 "$root/tarwin-arch-aarch64/tests/ContextSwitchProbe/run.sh"
+run_probe qemu-system-aarch64 "$root/tarwin-arch-aarch64/tests/ControlFlowProbe/run.sh"
+run_probe qemu-system-aarch64 "$root/tarwin-arch-aarch64/tests/ExceptionVectorProbe/run.sh"
+run_probe qemu-system-aarch64 "$root/tarwin-arch-aarch64/tests/GICInterruptProbe/run.sh"
+run_probe qemu-system-aarch64 "$root/tarwin-arch-aarch64/tests/KernelEntryProbe/run.sh"
+run_probe qemu-system-aarch64 "$root/tarwin-arch-aarch64/tests/KernelFloatingPointProbe/run.sh"
+run_probe qemu-system-aarch64 "$root/tarwin-arch-aarch64/tests/KernelShadowStackProbe/run.sh"
+run_probe qemu-system-aarch64 "$root/tarwin-arch-aarch64/tests/LPA2TranslationProbe/run.sh"
+run_probe qemu-system-aarch64 "$root/tarwin-arch-aarch64/tests/LiveTranslationProbe/run.sh"
+run_probe qemu-system-aarch64 "$root/tarwin-arch-aarch64/tests/MTEProbe/run.sh"
+run_probe qemu-system-aarch64 "$root/tarwin-arch-aarch64/tests/SMEStateProbe/run.sh"
+run_probe qemu-system-aarch64 "$root/tarwin-arch-aarch64/tests/SVEStateProbe/run.sh"
+run_probe qemu-system-aarch64 "$root/tarwin-arch-aarch64/tests/SecondaryEntryProbe/run.sh"
+run_probe qemu-system-aarch64 "$root/tarwin-arch-aarch64/tests/SpeculationEntryProbe/run.sh"
+run_probe qemu-system-aarch64 "$root/tarwin-arch-aarch64/tests/TLBIRangeProbe/run.sh"
+run_probe qemu-system-aarch64 "$root/tarwin-arch-aarch64/tests/UserCopyProbe/run.sh"
 run_script "$root/tarwin-arch-rv64/tests/check-stack-depth.sh"
 run_script "$root/tarwin-arch-x64/tests/check-stack-depth.sh"
-run_script "$root/tarwin-arch-rv64/tests/MemoryRoutinesProbe/run.sh"
-run_script "$root/tarwin-arch-rv64/tests/ContextSwitchProbe/run.sh"
-run_script "$root/tarwin-arch-rv64/tests/ControlFlowProbe/run.sh"
-run_script "$root/tarwin-arch-rv64/tests/GuestEntryProbe/run.sh"
-run_script "$root/tarwin-arch-rv64/tests/LiveTranslationProbe/run.sh"
-run_script "$root/tarwin-arch-rv64/tests/PreemptionProbe/run.sh"
-run_script "$root/tarwin-arch-rv64/tests/IPIProbe/run.sh"
-run_script "$root/tarwin-arch-rv64/tests/ShootdownProbe/run.sh"
-run_script "$root/tarwin-arch-x64/tests/MemoryRoutinesProbe/run.sh"
-run_script "$root/tarwin-arch-x64/tests/GuestEntryProbe/run.sh"
-run_script "$root/tarwin-arch-x64/tests/LiveTranslationProbe/run.sh"
-run_script "$root/tarwin-arch-x64/tests/PreemptionProbe/run.sh"
-run_script "$root/tarwin-arch-x64/tests/IPIProbe/run.sh"
-run_script "$root/tarwin-arch-x64/tests/KernelDebugProbe/run.sh"
-run_script "$root/tarwin-arch-x64/tests/KernelDebugSMPProbe/run.sh"
-run_script "$root/tarwin-arch-rv64/tests/KernelDebugProbe/run.sh"
-run_script "$root/tarwin-arch-rv64/tests/KernelDebugSMPProbe/run.sh"
-run_script "$root/tarwin-arch-x64/tests/ShootdownProbe/run.sh"
-run_script "$root/tarwin-arch-x64/tests/MachineCheckProbe/run.sh"
-run_script "$root/tarwin-arch-x64/tests/ContextSwitchProbe/run.sh"
-run_script "$root/tarwin-arch-x64/tests/ExceptionVectorProbe/run.sh"
-run_script "$root/tarwin-arch-x64/tests/KernelEntryProbe/run.sh"
-run_script "$root/tarwin-arch-x64/tests/UserCopyProbe/run.sh"
-run_script "$root/tarwin-arch-x64/tests/SyscallEntryProbe/run.sh"
-run_script "$root/tarwin-arch-rv64/tests/ExceptionVectorProbe/run.sh"
-run_script "$root/tarwin-arch-rv64/tests/KernelEntryProbe/run.sh"
-run_script "$root/tarwin-arch-rv64/tests/UserCopyProbe/run.sh"
-run_script "$root/tarwin-arch-rv64/tests/UserModeEntryProbe/run.sh"
-run_script "$root/tarwin-arch-x64/tests/ControlFlowProbe/run.sh"
-run_script "$root/tarwin-arch-x64/tests/FiveLevelPagingProbe/run.sh"
-run_script "$root/tarwin-arch-x64/tests/HardwareEntropyProbe/run.sh"
-run_script "$root/tarwin-arch-x64/tests/IdleWaitProbe/run.sh"
-run_script "$root/tarwin-arch-x64/tests/KernelFloatingPointProbe/run.sh"
-run_script "$root/tarwin-arch-x64/tests/MonitorWaitProbe/run.sh"
-run_script "$root/tarwin-arch-x64/tests/ProcessorIdentityProbe/run.sh"
-run_script "$root/tarwin-arch-x64/tests/SpeculationEntryProbe/run.sh"
-run_script "$root/tarwin-arch-rv64/tests/EntropyProbe/run.sh"
-run_script "$root/tarwin-arch-rv64/tests/FirmwareIdleProbe/run.sh"
-run_script "$root/tarwin-arch-rv64/tests/KernelFloatingPointProbe/run.sh"
-run_script "$root/tarwin-arch-rv64/tests/MachineIdentityProbe/run.sh"
-run_script "$root/tarwin-arch-rv64/tests/SpeculationEntryProbe/run.sh"
+run_probe qemu-system-riscv64 "$root/tarwin-arch-rv64/tests/MemoryRoutinesProbe/run.sh"
+run_probe qemu-system-riscv64 "$root/tarwin-arch-rv64/tests/ContextSwitchProbe/run.sh"
+run_probe qemu-system-riscv64 "$root/tarwin-arch-rv64/tests/ControlFlowProbe/run.sh"
+run_probe qemu-system-riscv64 "$root/tarwin-arch-rv64/tests/GuestEntryProbe/run.sh"
+run_probe qemu-system-riscv64 "$root/tarwin-arch-rv64/tests/LiveTranslationProbe/run.sh"
+run_probe qemu-system-riscv64 "$root/tarwin-arch-rv64/tests/PreemptionProbe/run.sh"
+run_probe qemu-system-riscv64 "$root/tarwin-arch-rv64/tests/IPIProbe/run.sh"
+run_probe qemu-system-riscv64 "$root/tarwin-arch-rv64/tests/ShootdownProbe/run.sh"
+run_probe qemu-system-x86_64 "$root/tarwin-arch-x64/tests/MemoryRoutinesProbe/run.sh"
+run_probe qemu-system-x86_64 "$root/tarwin-arch-x64/tests/GuestEntryProbe/run.sh"
+run_probe qemu-system-x86_64 "$root/tarwin-arch-x64/tests/LiveTranslationProbe/run.sh"
+run_probe qemu-system-x86_64 "$root/tarwin-arch-x64/tests/PreemptionProbe/run.sh"
+run_probe qemu-system-x86_64 "$root/tarwin-arch-x64/tests/IPIProbe/run.sh"
+run_probe qemu-system-x86_64 "$root/tarwin-arch-x64/tests/KernelDebugProbe/run.sh"
+run_probe qemu-system-x86_64 "$root/tarwin-arch-x64/tests/KernelDebugSMPProbe/run.sh"
+run_probe qemu-system-riscv64 "$root/tarwin-arch-rv64/tests/KernelDebugProbe/run.sh"
+run_probe qemu-system-riscv64 "$root/tarwin-arch-rv64/tests/KernelDebugSMPProbe/run.sh"
+run_probe qemu-system-x86_64 "$root/tarwin-arch-x64/tests/ShootdownProbe/run.sh"
+run_probe qemu-system-x86_64 "$root/tarwin-arch-x64/tests/MachineCheckProbe/run.sh"
+run_probe qemu-system-x86_64 "$root/tarwin-arch-x64/tests/ContextSwitchProbe/run.sh"
+run_probe qemu-system-x86_64 "$root/tarwin-arch-x64/tests/ExceptionVectorProbe/run.sh"
+run_probe qemu-system-x86_64 "$root/tarwin-arch-x64/tests/KernelEntryProbe/run.sh"
+run_probe qemu-system-x86_64 "$root/tarwin-arch-x64/tests/UserCopyProbe/run.sh"
+run_probe qemu-system-x86_64 "$root/tarwin-arch-x64/tests/SyscallEntryProbe/run.sh"
+run_probe qemu-system-riscv64 "$root/tarwin-arch-rv64/tests/ExceptionVectorProbe/run.sh"
+run_probe qemu-system-riscv64 "$root/tarwin-arch-rv64/tests/KernelEntryProbe/run.sh"
+run_probe qemu-system-riscv64 "$root/tarwin-arch-rv64/tests/UserCopyProbe/run.sh"
+run_probe qemu-system-riscv64 "$root/tarwin-arch-rv64/tests/UserModeEntryProbe/run.sh"
+run_probe qemu-system-x86_64 "$root/tarwin-arch-x64/tests/ControlFlowProbe/run.sh"
+run_probe qemu-system-x86_64 "$root/tarwin-arch-x64/tests/FiveLevelPagingProbe/run.sh"
+run_probe qemu-system-x86_64 "$root/tarwin-arch-x64/tests/HardwareEntropyProbe/run.sh"
+run_probe qemu-system-x86_64 "$root/tarwin-arch-x64/tests/IdleWaitProbe/run.sh"
+run_probe qemu-system-x86_64 "$root/tarwin-arch-x64/tests/KernelFloatingPointProbe/run.sh"
+run_probe qemu-system-x86_64 "$root/tarwin-arch-x64/tests/MonitorWaitProbe/run.sh"
+run_probe qemu-system-x86_64 "$root/tarwin-arch-x64/tests/ProcessorIdentityProbe/run.sh"
+run_probe qemu-system-x86_64 "$root/tarwin-arch-x64/tests/SpeculationEntryProbe/run.sh"
+run_probe qemu-system-riscv64 "$root/tarwin-arch-rv64/tests/EntropyProbe/run.sh"
+run_probe qemu-system-riscv64 "$root/tarwin-arch-rv64/tests/FirmwareIdleProbe/run.sh"
+run_probe qemu-system-riscv64 "$root/tarwin-arch-rv64/tests/KernelFloatingPointProbe/run.sh"
+run_probe qemu-system-riscv64 "$root/tarwin-arch-rv64/tests/MachineIdentityProbe/run.sh"
+run_probe qemu-system-riscv64 "$root/tarwin-arch-rv64/tests/SpeculationEntryProbe/run.sh"
 
-run_script "$root/tarwin-loader/tests/LoaderExecutionProbe/run.sh"
-run_script "$root/tarwin-sched/tests/Aarch64SchedulingProbe/run.sh"
-run_script "$root/tarwin-sched/tests/Aarch64SMPSchedulingProbe/run.sh"
-run_script "$root/tarwin-sched/tests/X64SchedulingProbe/run.sh"
-run_script "$root/tarwin-sched/tests/X64SMPSchedulingProbe/run.sh"
-run_script "$root/tarwin-sched/tests/Rv64SchedulingProbe/run.sh"
-run_script "$root/tarwin-sched/tests/Rv64SMPSchedulingProbe/run.sh"
+# Memory-management, security, syscall, panic, probe-toolchain, counter and
+# hypervisor execution probes: the remaining portable probes of the tree,
+# each booting its composed kernel under the ISA's emulator.
+run_probe qemu-system-aarch64 "$root/tarwin-mm/ports/tests/LargeRangeProbe/run.sh"
+run_probe qemu-system-riscv64 "$root/tarwin-mm/ports/tests/LargeRangeProbeRv64/run.sh"
+run_probe qemu-system-x86_64 "$root/tarwin-mm/ports/tests/LargeRangeProbeX64/run.sh"
+run_probe qemu-system-aarch64 "$root/tarwin-mm/ports/tests/TaggedHeapProbe/run.sh"
+run_probe qemu-system-aarch64 "$root/tarwin-mm/ports/tests/UserTranslationsProbe/run.sh"
+run_probe qemu-system-riscv64 "$root/tarwin-mm/ports/tests/UserTranslationsProbeRv64/run.sh"
+run_probe qemu-system-x86_64 "$root/tarwin-mm/ports/tests/UserTranslationsProbeX64/run.sh"
+run_multiarch_probe "$root/tarwin-security/tests/SecurityExecutionProbe/run.sh"
+run_probe qemu-system-x86_64 "$root/tarwin-security/tests/SpeculationExecutionProbe/run.sh"
+run_multiarch_probe "$root/tarwin-syscall/tests/UserTrapProbe/run.sh"
+run_multiarch_probe "$root/tarwin-probe/tests/NativeHitProbe/run.sh"
+run_multiarch_probe "$root/tarwin-panic/tests/LivePanicProbe/run.sh"
+run_probe qemu-system-aarch64 "$root/tarwin-trace/counters/tests/Aarch64CounterProbe/run.sh"
+run_probe qemu-system-aarch64 "$root/tarwin-hv/tests/ArmStageTwoProbe/run.sh"
+run_probe qemu-system-riscv64 "$root/tarwin-hv/tests/RVStageTwoProbe/run.sh"
+run_probe qemu-system-x86_64 "$root/tarwin-hv/tests/X64StageTwoProbe/run.sh"
+run_multiarch_probe "$root/tarwin-update/tests/SoftRebootProbe/run.sh"
+
+run_multiarch_probe "$root/tarwin-loader/tests/LoaderExecutionProbe/run.sh"
+run_probe qemu-system-aarch64 "$root/tarwin-sched/tests/Aarch64SchedulingProbe/run.sh"
+run_probe qemu-system-aarch64 "$root/tarwin-sched/tests/Aarch64SMPSchedulingProbe/run.sh"
+run_probe qemu-system-x86_64 "$root/tarwin-sched/tests/X64SchedulingProbe/run.sh"
+run_probe qemu-system-x86_64 "$root/tarwin-sched/tests/X64SMPSchedulingProbe/run.sh"
+run_probe qemu-system-riscv64 "$root/tarwin-sched/tests/Rv64SchedulingProbe/run.sh"
+run_probe qemu-system-riscv64 "$root/tarwin-sched/tests/Rv64SMPSchedulingProbe/run.sh"
 
 for pkg in kcore tarboot tarwin-boot tarwin-arch-aarch64 tarwin-arch-x64 tarwin-arch-rv64 tarwin-arch-hosted tarwin-loader tarwin-mm tarwin-time tarwin-sched; do
     swift test --package-path "$root/$pkg" --scratch-path "$out/host-$pkg"
@@ -133,19 +197,32 @@ swift test --package-path "$root/../tessera/build/tarwin" --scratch-path "$out/h
 
 # Boot TarwinBoot's measured slot-selection and fallback behavior in the
 # three-ISA conformance guest. This is a real boot of the guest image under
-# QEMU; it is not a claim that a production kernel image boots yet.
-run_script "$root/conformance/check-boot-guest.sh"
+# QEMU; it is not a claim that a production kernel image boots yet. The guest
+# plan's TARWIN_GUEST_ARCHS limits the run to the machines this host's
+# emulators cover; with none there is no machine to boot on at all.
+if [ -n "$guest_archs" ] && have timeout && have nice; then
+    ( export TARWIN_GUEST_ARCHS="$guest_archs"; run_script "$root/conformance/check-boot-guest.sh" )
+else
+    echo "conformance/check-boot-guest.sh: not run on this host (no QEMU system emulator is on PATH)" >&2
+fi
 
 # Boot-chain integration: compose the kernel and its probe variants plus the
 # signed W0 boot set for every accepted architecture, check their artifact
 # facts against the boot ledger and boot the chain under QEMU as far as the
 # tree implements it. A boot that stops anywhere but its recorded boundary
 # fails here; a chain the tree cannot yet build or boot is the ledger's
-# recorded implementation boundary, not a regression. The remaining section 6
-# areas — boot-configuration admission, firmware handoff, slot scenarios, the
-# soft-reboot and recovery probes and CPU bring-up — are boot-tests.sh's
-# default matrix.
-run_script "$root/boot-tests.sh" --only=composition,boot-chain
+# recorded implementation boundary, not a regression. The composition area is
+# host artifact checks and runs everywhere; the boot-chain area boots under
+# QEMU, so a host without the emulators runs composition only. The remaining
+# section 6 areas — boot-configuration admission, firmware handoff, slot
+# scenarios, the soft-reboot and recovery probes and CPU bring-up — are
+# boot-tests.sh's default matrix.
+if [ -n "$guest_archs" ]; then
+    run_script "$root/boot-tests.sh" --only=composition,boot-chain
+else
+    echo "boot-tests.sh boot-chain: not run on this host (no QEMU system emulator is on PATH)" >&2
+    run_script "$root/boot-tests.sh" --only=composition
+fi
 
 # The hosted composition and sandboxed task preflight are macOS integration
 # paths. They boot Tarwind in user mode, exercise its syscall gate and start
@@ -188,16 +265,23 @@ if [ -n "${EMBEDDED_SWIFTC:-}" ]; then
         done
         echo "$target: built W1 in Embedded mode; separately compiled platform and composition source roots without allocations"
     done
-    run_script "$root/tarwin-time/tests/ArmDeadlineProbe/run.sh"
-    run_script "$root/tarwin-time/tests/ArmClockSMPProbe/run.sh"
-    run_script "$root/tarwin-time/tests/X64DeadlineProbe/run.sh"
-    run_script "$root/tarwin-time/tests/X64ReferenceTimerProbe/run.sh"
-    run_script "$root/tarwin-time/tests/RvDeadlineProbe/run.sh"
-    run_script "$root/tarboot/tests/VHEProbe/run.sh"
+    run_probe qemu-system-aarch64 "$root/tarwin-time/tests/ArmDeadlineProbe/run.sh"
+    run_probe qemu-system-aarch64 "$root/tarwin-time/tests/ArmClockSMPProbe/run.sh"
+    run_probe qemu-system-x86_64 "$root/tarwin-time/tests/X64DeadlineProbe/run.sh"
+    run_probe qemu-system-x86_64 "$root/tarwin-time/tests/X64ReferenceTimerProbe/run.sh"
+    run_probe qemu-system-riscv64 "$root/tarwin-time/tests/RvDeadlineProbe/run.sh"
+    run_probe qemu-system-aarch64 "$root/tarboot/tests/VHEProbe/run.sh"
 fi
 
-# tarboot's FirmwareProbe and the x64/rv64 transfer probes are deliberately
-# not wired here: they hard-require machine-local firmware images
-# (QEMU_FIRMWARE, EDK2_CODE/EDK2_VARS, built edk2 BaseTools) that no
-# portable default exists for, so they run where a developer sets that
-# environment up rather than in every platform-tests invocation.
+# Deliberately not wired here:
+#
+# - tarboot's FirmwareProbe, the x64/rv64 transfer probes, tarwin-syscall's
+#   ExecutionProbe, tarwin-device's FirmwarePCI probe and the virtio guest
+#   controller probe hard-require machine-local firmware images
+#   (QEMU_FIRMWARE, EDK2_CODE/EDK2_VARS, built edk2 BaseTools) that no
+#   portable default exists for, so they run where a developer sets that
+#   environment up rather than in every platform-tests invocation.
+# - tarwin-hv's StageTwoHarness is the parameterized monitor harness behind
+#   conformance/check-guest-entry.sh, whose full matrix additionally needs
+#   Bochs for the VMX/EPT diagnostic; the portable stage-two probes of each
+#   ISA are wired above instead.
