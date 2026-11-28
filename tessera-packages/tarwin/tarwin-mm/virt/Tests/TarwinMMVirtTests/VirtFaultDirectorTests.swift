@@ -126,7 +126,7 @@ final class VirtFaultDirectorTests: XCTestCase {
         return XCTFail("successful copy must publish the replacement backing")
       }
       XCTAssertEqual(publication.permission, .writable)
-      XCTAssertEqual(director.finishPublication(transaction, published: true, pageBase: 0x1000, consumer: consumer), .completed)
+      XCTAssertEqual(director.finishPublication(transaction, published: true, pageBase: 0x1000, consumer: consumer, permission: .writable), .completed)
       XCTAssertEqual(director.activeTransactions(), 0)
 
       let published = director.shares.lookup(
@@ -167,7 +167,7 @@ final class VirtFaultDirectorTests: XCTestCase {
       let advanced = director.finishBacking(
         transaction, completion: .resolvedWithLease(backingID, writableLease, tags: false), mappingEpoch: 1)
       XCTAssertNil(advanced.handoff?.lease)
-      XCTAssertEqual(director.finishPublication(transaction, published: true, pageBase: 0x1000, consumer: consumer), .completed)
+      XCTAssertEqual(director.finishPublication(transaction, published: true, pageBase: 0x1000, consumer: consumer, permission: .writable), .completed)
 
       let snapshot = director.handoffs.snapshot(of: backingID)
       XCTAssertEqual(snapshot?.consumers, 2)
@@ -336,7 +336,7 @@ final class VirtFaultDirectorTests: XCTestCase {
       guard case .publish(backingID, _) = advanced.step else {
         return XCTFail("backing success must reach publication")
       }
-      XCTAssertEqual(director.finishPublication(transaction, published: false, pageBase: 0x1000, consumer: consumer), .terminal(.retry))
+      XCTAssertEqual(director.finishPublication(transaction, published: false, pageBase: 0x1000, consumer: consumer, permission: .writable), .terminal(.retry))
       XCTAssertNil(director.shares.lookup(backingID, consumer: consumer, virtualAddress: 0x1000))
       // The fault was the epoch's only admission and it never became a
       // consumer: withdrawing it closes the empty record rather than leaking
@@ -486,7 +486,7 @@ final class VirtFaultDirectorTests: XCTestCase {
       guard case .publish(backingID, _) = advanced.step else {
         return XCTFail("backing success must still reach the publication offer")
       }
-      XCTAssertEqual(director.finishPublication(transaction, published: true, pageBase: 0x1000, consumer: consumer), .terminal(.retry))
+      XCTAssertEqual(director.finishPublication(transaction, published: true, pageBase: 0x1000, consumer: consumer, permission: .readOnly), .terminal(.retry))
       XCTAssertNil(director.shares.lookup(backingID, consumer: consumer, virtualAddress: 0x1000))
       XCTAssertEqual(director.activeTransactions(), 0)
 
@@ -516,7 +516,7 @@ final class VirtFaultDirectorTests: XCTestCase {
       guard case .publish(backingID, _) = advanced.step else {
         return XCTFail("backing success must reach the publication offer")
       }
-      XCTAssertEqual(director.finishPublication(transaction, published: true, pageBase: 0x1000, consumer: consumer), .terminal(.retry))
+      XCTAssertEqual(director.finishPublication(transaction, published: true, pageBase: 0x1000, consumer: consumer, permission: .readOnly), .terminal(.retry))
       XCTAssertNil(director.shares.lookup(backingID, consumer: consumer, virtualAddress: 0x1000))
 
       // The admission withdrawn with the straggler must not have disturbed
@@ -544,7 +544,7 @@ final class VirtFaultDirectorTests: XCTestCase {
 
       XCTAssertTrue(director.backingOperationStarted(second))
       _ = director.finishBacking(second, completion: .resolvedUnchanged, mappingEpoch: 1)
-      XCTAssertEqual(director.finishPublication(second, published: false, pageBase: 0x1000, consumer: consumer), .terminal(.retry))
+      XCTAssertEqual(director.finishPublication(second, published: false, pageBase: 0x1000, consumer: consumer, permission: .readOnly), .terminal(.retry))
       // The first fault still holds the epoch open: the empty-check must not
       // close a record another in-flight fault is about to publish through.
       XCTAssertEqual(director.handoffs.snapshot(of: backingID)?.admissions, 1)
@@ -554,7 +554,7 @@ final class VirtFaultDirectorTests: XCTestCase {
       guard case .publish(backingID, _) = advanced.step else {
         return XCTFail("backing success must reach publication")
       }
-      XCTAssertEqual(director.finishPublication(first, published: true, pageBase: 0x1000, consumer: consumer), .completed)
+      XCTAssertEqual(director.finishPublication(first, published: true, pageBase: 0x1000, consumer: consumer, permission: .readOnly), .completed)
       XCTAssertEqual(director.handoffs.snapshot(of: backingID)?.consumers, 1)
       XCTAssertEqual(director.handoffs.snapshot(of: backingID)?.admissions, 0)
     }
@@ -580,7 +580,7 @@ final class VirtFaultDirectorTests: XCTestCase {
       else { return XCTFail("code read must reach backing") }
       XCTAssertTrue(director.backingOperationStarted(readFault))
       _ = director.finishBacking(readFault, completion: .resolvedUnchanged, mappingEpoch: 1)
-      XCTAssertEqual(director.finishPublication(readFault, published: true, pageBase: 0x1000, consumer: consumer), .completed)
+      XCTAssertEqual(director.finishPublication(readFault, published: true, pageBase: 0x1000, consumer: consumer, permission: .readOnly), .completed)
       XCTAssertEqual(director.handoffs.snapshot(of: backingID)?.executeConsumers, 0)
 
       // Executing the same page re-faults because the published translation
@@ -592,7 +592,7 @@ final class VirtFaultDirectorTests: XCTestCase {
       else { return XCTFail("code execute must reach backing") }
       XCTAssertTrue(director.backingOperationStarted(executeFault))
       _ = director.finishBacking(executeFault, completion: .resolvedUnchanged, mappingEpoch: 1)
-      XCTAssertEqual(director.finishPublication(executeFault, published: true, pageBase: 0x1000, consumer: consumer), .completed)
+      XCTAssertEqual(director.finishPublication(executeFault, published: true, pageBase: 0x1000, consumer: consumer, permission: .executable), .completed)
 
       let snapshot = director.handoffs.snapshot(of: backingID)
       XCTAssertEqual(snapshot?.consumers, 1)
@@ -617,7 +617,7 @@ final class VirtFaultDirectorTests: XCTestCase {
       XCTAssertTrue(director.backingOperationStarted(readFault))
       _ = director.finishBacking(readFault, completion: .resolvedUnchanged, mappingEpoch: 1)
       XCTAssertEqual(
-        director.finishPublication(readFault, published: true, pageBase: 0x1000, consumer: consumer), .terminal(.tablesRefused))
+        director.finishPublication(readFault, published: true, pageBase: 0x1000, consumer: consumer, permission: .readOnly), .terminal(.tablesRefused))
       let snapshot = director.handoffs.snapshot(of: backingID)
       XCTAssertEqual(snapshot?.consumers, 1)
       XCTAssertEqual(snapshot?.executeConsumers, 1)
@@ -726,7 +726,7 @@ final class VirtFaultDirectorTests: XCTestCase {
       // one translation while counting another.
       XCTAssertEqual(
         director.finishPublication(
-          transaction, published: true, pageBase: 0x2000, consumer: consumer),
+          transaction, published: true, pageBase: 0x2000, consumer: consumer, permission: .readOnly),
         .terminal(.tablesRefused))
       XCTAssertNil(director.shares.lookup(backingID, consumer: consumer, virtualAddress: 0x1000))
       XCTAssertNil(director.shares.lookup(backingID, consumer: consumer, virtualAddress: 0x2000))
@@ -744,7 +744,7 @@ final class VirtFaultDirectorTests: XCTestCase {
       _ = director.finishBacking(transaction, completion: .resolvedUnchanged, mappingEpoch: 1)
       XCTAssertEqual(
         director.finishPublication(
-          transaction, published: true, pageBase: 0x1000, consumer: .cpu(addressSpace: 11)),
+          transaction, published: true, pageBase: 0x1000, consumer: .cpu(addressSpace: 11), permission: .readOnly),
         .terminal(.tablesRefused))
       XCTAssertNil(director.shares.lookup(backingID, consumer: consumer, virtualAddress: 0x1000))
       XCTAssertEqual(director.activeTransactions(), 0)
@@ -791,6 +791,34 @@ final class VirtFaultDirectorTests: XCTestCase {
       XCTAssertEqual(snapshot?.writeConsumers, 1)
       XCTAssertNotNil(director.shares.lookup(backingID, consumer: consumer, virtualAddress: 0x1000))
       XCTAssertNotNil(director.shares.lookup(backingID, consumer: consumer, virtualAddress: 0x3000))
+    }
+  }
+
+  func testPublicationProofWithMoreAuthorityThanTheStepIsNeverIndexed() {
+    withDirector { director in
+      let share = admit(director, kind: .copyOnWrite, virtualAddress: 0x3000, write: false)
+      guard case .transaction(let transaction, _) = director.begin(
+        request(access: .write), lookup: mapping(kind: .copyOnWrite))
+      else { return XCTFail("expected transaction") }
+      XCTAssertEqual(director.completeRevokedTranslation(share), .ready)
+      _ = director.finishRevocation(transaction, complete: true)
+      let copiedID = VirtBackingIdentity(object: 71, page: 2, backing: 85002)
+      XCTAssertTrue(director.backingOperationStarted(transaction))
+      let advanced = director.finishBacking(
+        transaction, completion: .resolvedWithoutLease(copiedID, tags: false), mappingEpoch: 1)
+      guard case .publish = advanced.step else { return XCTFail("expected publish") }
+
+      // A translation whose access bits are not the step's is not the
+      // resolution's publication in either direction: authority the index
+      // does not count escapes its revocation class, and authority withheld
+      // means the operation completed for a translation that never happened.
+      XCTAssertEqual(
+        director.finishPublication(
+          transaction, published: true, pageBase: 0x1000, consumer: consumer,
+          permission: .readOnly),
+        .terminal(.tablesRefused))
+      XCTAssertNil(director.shares.lookup(copiedID, consumer: consumer, virtualAddress: 0x1000))
+      XCTAssertNil(director.handoffs.snapshot(of: copiedID))
     }
   }
 }
