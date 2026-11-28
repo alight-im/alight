@@ -1248,7 +1248,109 @@ final class ProviderTests: XCTestCase {
         calls.invoke(number: TarwinCall.powerRead, words: $0)
       }.code, 10)
   }
+  func testThreadSpawnWireValidationAndOutcomeMapping() {
+    final class Context: ThreadSpawnContext {
+      let userRange: Range<UInt64> = 0x1000..<0x10000
+      var memory = [UInt8](repeating: 0, count: 0xF000)
+      var faultReads = false
+      var outcome: ThreadSpawnOutcome = .spawned(77)
+      var calls: [(UInt64, UInt64, UInt64, UInt64, UInt32, Bool, String)] = []
+      func readBytes(from address: UInt64, into bytes: UnsafeMutableRawBufferPointer) -> Bool {
+        if faultReads { return false }
+        let offset = Int(address - userRange.lowerBound)
+        for i in 0..<bytes.count { bytes[i] = memory[offset + i] }
+        return true
+      }
+      func spawn(
+        entry: UInt64, argument: UInt64, stackSize: UInt64, guardSize: UInt64,
+        qos: UInt32, detached: Bool, name: UnsafeRawBufferPointer
+      ) -> ThreadSpawnOutcome {
+        calls.append((entry, argument, stackSize, guardSize, qos, detached,
+          String(decoding: UnsafeBufferPointer(
+            start: name.baseAddress?.assumingMemoryBound(to: UInt8.self), count: name.count), as: UTF8.self)))
+        return outcome
+      }
+      func writeOptions(
+        stackSize: UInt64 = 0, guardSize: UInt64 = 0, qos: UInt32 = 2, flags: UInt32 = 0,
+        nameAddress: UInt64 = 0x2000, nameCount: UInt64 = 4, at address: UInt64 = 0x1000
+      ) {
+        let offset = Int(address - userRange.lowerBound)
+        var fields: (UInt64, UInt64, UInt64, UInt64, UInt64) =
+          (stackSize, guardSize, UInt64(qos) | UInt64(flags) << 32, nameAddress, nameCount)
+        withUnsafeBytes(of: &fields) { raw in
+          for i in 0..<40 { memory[offset + i] = raw[i] }
+        }
+        let nameOffset = Int(0x2000 - userRange.lowerBound)
+        for (i, b) in "main".utf8.enumerated() { memory[nameOffset + i] = b }
+      }
+    }
+    var calls = ThreadSpawnCalls(context: Context())
+    calls.context.writeOptions()
+    func invoke(_ words: [UInt64]) -> CallResult {
+      words.withUnsafeBufferPointer { calls.invoke(number: TarwinCall.threadSpawn, words: $0) }
+    }
+    XCTAssertEqual(calls.argumentCount(for: TarwinCall.threadSpawn), 3)
+    XCTAssertNil(calls.argumentCount(for: TarwinCall.threadSpawn + 1))
+
+    // Arity, null entry, options range, and copy faults are InvalidArgument.
+    XCTAssertEqual(invoke([]).code, 1)
+    XCTAssertEqual(invoke([0, 0, 0x1000]).code, 1)
+    XCTAssertEqual(invoke([0x4000, 9, 0x800]).code, 1)
+    XCTAssertEqual(invoke([0x4000, 9, 0xFFF0]).code, 1)
+    calls.context.faultReads = true
+    XCTAssertEqual(invoke([0x4000, 9, 0x1000]).code, 1)
+    calls.context.faultReads = false
+    XCTAssertTrue(calls.context.calls.isEmpty)
+
+    // qos and flags validation.
+    calls.context.writeOptions(qos: 6)
+    XCTAssertEqual(invoke([0x4000, 9, 0x1000]).code, 1)
+    calls.context.writeOptions(flags: 2)
+    XCTAssertEqual(invoke([0x4000, 9, 0x1000]).code, 1)
+    calls.context.writeOptions(nameCount: 65)
+    XCTAssertEqual(invoke([0x4000, 9, 0x1000]).code, 1)
+    calls.context.writeOptions(nameAddress: 0xFFF8, nameCount: 9)
+    XCTAssertEqual(invoke([0x4000, 9, 0x1000]).code, 1)
+    XCTAssertTrue(calls.context.calls.isEmpty)
+
+    // A valid spawn passes every field through, including the name bytes.
+    calls.context.writeOptions(stackSize: 65536, guardSize: 16384, qos: 4)
+    let r = invoke([0x4000, 9, 0x1000])
+    XCTAssertEqual(r.status, 0)
+    XCTAssertEqual(r.first, 77)
+    XCTAssertEqual(calls.context.calls.count, 1)
+    let got = calls.context.calls[0]
+    XCTAssertEqual(got.0, 0x4000)
+    XCTAssertEqual(got.1, 9)
+    XCTAssertEqual(got.2, 65536)
+    XCTAssertEqual(got.3, 16384)
+    XCTAssertEqual(got.4, 4)
+    XCTAssertFalse(got.5)
+    XCTAssertEqual(got.6, "main")
+
+    // DETACHED and an empty name are valid.
+    calls.context.writeOptions(flags: 1, nameCount: 0)
+    XCTAssertEqual(invoke([0x4000, 0, 0x1000]).first, 77)
+    XCTAssertTrue(calls.context.calls[1].5)
+    XCTAssertEqual(calls.context.calls[1].6, "")
+
+    // Outcome mapping: quota, memory, entitlement.
+    calls.context.outcome = .quotaExceeded
+    XCTAssertEqual(invoke([0x4000, 0, 0x1000]).code, 33)
+    calls.context.outcome = .outOfMemory
+    XCTAssertEqual(invoke([0x4000, 0, 0x1000]).code, 30)
+    calls.context.outcome = .notEntitled
+    XCTAssertEqual(invoke([0x4000, 0, 0x1000]).code, 4)
+    calls.context.outcome = .invalidArgument
+    XCTAssertEqual(invoke([0x4000, 0, 0x1000]).code, 1)
+    // Unknown numbers are Unsupported.
+    XCTAssertEqual(
+      [UInt64(0)].withUnsafeBufferPointer {
+        calls.invoke(number: TarwinCall.threadYield, words: $0)
+      }.code, 10)
+  }
 }
+
 
 
 
