@@ -284,6 +284,30 @@ public struct TcpConnection: ~Copyable {
     return rx.peek(upTo: upTo, copy: copy)
   }
   public var unacknowledged: UInt32 { next &- una }
+  /// The earliest time at which pump() can produce new work, for the
+  /// composition runtime's timer registry. Deliberately conservative: a
+  /// spurious early wakeup costs one idempotent pump, a missed deadline
+  /// stalls the connection, so anything uncertain is included. Immediate
+  /// work (output drain, pending ACK) is not a deadline — the runtime pumps
+  /// on the events that create it.
+  public var nextDeadline: UInt64? {
+    var best: UInt64?
+    func consider(_ t: UInt64?) {
+      guard let t else { return }
+      if best == nil || t < best! { best = t }
+    }
+    if state == .timeWait { consider(expires) }
+    if let f = flights.first { consider(f.deadline) }
+    consider(persist?.deadline)
+    consider(probeDeadline)
+    consider(corkUntil)
+    if let ka = keepalive, ka.count > 0, ka.interval > 0,
+      state == .established || state == .closeWait
+    {
+      consider(keepaliveProbeDue ?? tcpLater(lastInput, ka.idle))
+    }
+    return best
+  }
   /// Sequence a keep-alive probe carries: one octet below SND.UNA (RFC 1122
   /// §4.2.3.6). Internal; tests and composition verification use it.
   var unaMinusOne: UInt32 { una &- 1 }
