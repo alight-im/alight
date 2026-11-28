@@ -13,6 +13,17 @@ public final class UdpMailbox: EndpointPayload {
   var egress: DatagramEgress
   public var receiveTimestamps = false
   public private(set) var closed = false, count = 0, bytesQueued = 0
+  /// The most recent ICMP hard error quoting this endpoint's traffic.
+  /// Socket semantics: the next operation consumes it — take semantics,
+  /// never a queue (RFC 1122 §4.1.3.3 asynchronous errors are merged).
+  public private(set) var icmpError: (kind: IcmpErrorKind, at: UInt64)?
+  public func recordIcmpError(_ kind: IcmpErrorKind, at now: UInt64) {
+    icmpError = (kind, now)
+  }
+  public func takeIcmpError() -> IcmpErrorKind? {
+    defer { icmpError = nil }
+    return icmpError?.kind
+  }
   private var slots: [UdpMessage?], head = 0
   public init?(
     koid: UInt64, binding: UdpEndpoint, interface: UInt32, epoch: UInt64, packets: Int, bytes: Int

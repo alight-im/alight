@@ -572,6 +572,13 @@ public struct EndpointSyncCalls<C: EndpointCallContext>: CallProvider {
           ctx.postCompletion(
             port: port, key: key, error: syscallStatus(26, 6), result0: 0, result1: 0, aux: 0)
         }, poll: { _ in
+        if worker.takeDatagramError(koid) != nil {
+          // an ICMP hard error from earlier traffic surfaces at the next
+          // operation, consumed once — the send itself does not happen.
+          ctx.postCompletion(
+            port: port, key: key, error: syscallStatus(62, 6), result0: 0, result1: 0, aux: 0)
+          return true
+        }
         let failure = worker.sendDatagramTo(
           koid, destination: address.address, destinationPort: address.port,
           payload: payload, hops: worker.hopLimit(koid), at: worker.clock)
@@ -612,6 +619,11 @@ public struct EndpointSyncCalls<C: EndpointCallContext>: CallProvider {
           ctx.postCompletion(
             port: port, key: key, error: syscallStatus(26, 6), result0: 0, result1: 0, aux: 0)
         }, poll: { _ in
+        if worker.takeDatagramError(koid) != nil {
+          ctx.postCompletion(
+            port: port, key: key, error: syscallStatus(62, 6), result0: 0, result1: 0, aux: 0)
+          return true
+        }
         guard let mailbox = worker.pumpMailbox(koid), mailbox.count > 0 else { return false }
         let message = worker.readMailboxMessage(koid)
         guard let message else { return false }

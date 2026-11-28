@@ -370,6 +370,13 @@ public final class NetWorker {
     return session ?? nil
   }
 
+  /// Consume a pending ICMP hard error on a datagram endpoint, if any.
+  /// Take semantics: the next operation after the error consumes it once.
+  public func takeDatagramError(_ koid: UInt64) -> IcmpErrorKind? {
+    guard case .datagram? = endpoints[koid] else { return nil }
+    return pump.mailboxError(koid)
+  }
+
   /// Rebind a stream endpoint to its adopted session. Called when the
   /// pump's automatic adoption attaches one — the worker learns adoption
   /// lazily through this surface rather than tracking pump internals.

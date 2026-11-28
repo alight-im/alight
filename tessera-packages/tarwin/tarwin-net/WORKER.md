@@ -169,13 +169,40 @@ A real protocol bug fell out of the accept debugging: owed ACKs (the
 handshake-completing one above all) stranded when no unrelated timer
 pressure existed — inputWire now pumps connections in-pass after input.
 
+Update at sequence 683 — the copy-mode ceiling is reached, deliberately:
+
+- sendMany/receiveMany landed (56-byte Datagram records, flat-memory
+  harness upgraded because copyIn/copyOut need contiguous addressing).
+- pin/zero-copy analysis closed: §2.4 makes caller-memory stability the
+  CALLER's contract, so pinning machinery is unnecessary — what matters
+  is WHEN bytes cross the boundary. Stream send defers the copy to write
+  time (span references retained, copied just-in-time as the stream
+  accepts them, mid-operation copy faults surface as error completions);
+  receive already scatters directly into user memory at completion;
+  datagrams emit-or-drop at submission so deferred copy is meaningless.
+  True zero-copy would need scatter-gather wire emission referencing
+  user pages — driver-level territory this stack's pool-based emission
+  does not have, and a performance path, not a correctness one.
+- close-cancellation per §2.4: destroyEndpoint cancels in-flight
+  operations with Cancelled (26).
+- bind conflicts: (local, port) tuple claims, ReuseAddress sharing,
+  listener conflicts, AddressInUse (63).
+- connect completion distinguishes ConnectionRefused (60) /
+  Unreachable (62, ICMP hard error in SYN-SENT) / Timeout (25).
+- ICMP hard errors propagate to UDP endpoints: error demux matches
+  mailboxes by quoted tuple, the endpoint consumes the error once at
+  its next operation (socket-standard take semantics).
+- option surface complete as the backend allows: NoDelay, KeepAlive
+  (+idle/interval/count), ReuseAddress, Ttl/HopLimit, Broadcast gate,
+  MulticastJoin/Leave/Ttl/Loop, ReceiveTimestamps, TcpUserTimeout,
+  TypeOfService, UDP connect. ReceiveBuffer/SendBuffer stay Unsupported
+  honestly — window scaling is fixed at handshake, resizing is
+  mechanism the backend lacks; Linger, BindToInterface, TcpFastOpen,
+  ReceiveErrorQueue, DualStack likewise (no mechanism).
+
 REMAINING:
-- sendMany/receiveMany batched datagram providers (56-byte Datagram
-  records; mechanism exists in DatagramSend.beginMany)
-- pin/zero-copy upgrade for send/receive (copy-mode is correct; pinning
-  is the §2.4 performance path)
 - tarwind/kernel registration of the provider against real process
   execution, handle tables and port rings — integration outside tarwin-net
-
-Update at sequence 654: sendTo/receiveFrom landed with proto-aware bind
-branching and TRUNCATED aux; Peek remains Unsupported throughout.
+- waitAsync readiness (READABLE/WRITABLE) is tarwin-object territory:
+  endpoint objects must participate in the object-level signal model,
+  spec-level design needed before wiring.

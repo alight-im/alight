@@ -240,7 +240,10 @@ final class NetPumpIcmpTests: XCTestCase {
     let pump = NetPump(capacity: 4)
     let id = pump.add(connection())!
     established(pump, id)
-    XCTAssertEqual(pump.inputIcmpError(icmpError(kind: .hostUnreachable, proto: 17), at: 5), .notTcp)
+    // UDP errors demux to mailboxes now — with none matching, noMailbox;
+    // genuinely foreign protocols still cannot demux at all.
+    XCTAssertEqual(pump.inputIcmpError(icmpError(kind: .hostUnreachable, proto: 17), at: 5), .noMailbox)
+    XCTAssertEqual(pump.inputIcmpError(icmpError(kind: .hostUnreachable, proto: 47), at: 5), .notTcp)
   }
 
   func testErrorWithoutPortsCannotDemux() {
