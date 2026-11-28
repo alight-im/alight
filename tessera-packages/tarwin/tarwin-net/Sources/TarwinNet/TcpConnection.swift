@@ -250,6 +250,10 @@ public struct TcpConnection: ~Copyable {
   private var multipath: MpHandshake?
   /// Passive-side negotiation when accepted through a multipath listener.
   private var mpPassive: MpResponder?
+  /// Active MP_JOIN machine when this connection is a new subflow of an
+  /// existing session. Mutually exclusive with MP_CAPABLE negotiation.
+  private var mpJoin: MpJoinHandshake?
+  private var mpJoinAckOwed = false
   /// DSS single-subflow data plane (RFC 8684 §3.3). On the first subflow
   /// connection-level order is the subflow's own order, so mappings are
   /// linear: dsn = idsn + (seq - dataBase). The session scheduler takes
@@ -299,7 +303,7 @@ public struct TcpConnection: ~Copyable {
   public init?(
     path: TcpPath, initialSequence: UInt32, receiveBytes: Int, retries: Int = 5,
     timestampOffset: UInt32? = nil, control: TcpControlLaw = .bbr,
-    multipathKey: UInt64? = nil
+    multipathKey: UInt64? = nil, multipathJoin: MpJoinHandshake? = nil
   ) {
     guard (1...1_048_576).contains(receiveBytes), (1...12).contains(retries),
       let window = TcpReceiveWindow(next: 0, capacity: receiveBytes, sackNegotiated: false)
@@ -307,6 +311,7 @@ public struct TcpConnection: ~Copyable {
     if control == .prague { prague = PragueControl(initialCwndSegments: 2) }
     if control == .bbr { bbr = BbrControl(mss: max(1, path.mss)) }
     if let multipathKey { multipath = MpHandshake(key: multipathKey) }
+    mpJoin = multipathJoin
     mpSendBase = initialSequence &+ 1
     roundSeq = initialSequence
     self.path = path
@@ -380,6 +385,17 @@ public struct TcpConnection: ~Copyable {
     return rx.peek(upTo: upTo, copy: copy)
   }
   public var unacknowledged: UInt32 { next &- una }
+  /// Bytes a write() would accept right now: zero when corked, shut, or
+  /// the congestion/peer windows close. Session composition sizes chunk
+  /// assignments by this so writes always consume their full slice —
+  /// partial writes corrupt DSS mapping bindings.
+  public var writableBytes: Int {
+    guard !writeShut, output.isEmpty, state == .established || state == .closeWait,
+      deferred == nil
+    else { return 0 }
+    let payload = effectiveMss - (recent == nil ? 0 : 12)
+    return max(0, min(sendAllowance, payload))
+  }
   /// The earliest time at which pump() can produce new work, for the
   /// composition runtime's timer registry. Deliberately conservative: a
   /// spurious early wakeup costs one idempotent pump, a missed deadline
@@ -443,6 +459,10 @@ public struct TcpConnection: ~Copyable {
         let body = multipath.synOptionBody()
         options += [30, UInt8(2 + body.count)] + body
       }
+      if let mpJoin, mpJoin.outcome == .proposed {
+        let body = mpJoin.synOptionBody()
+        options += [30, UInt8(2 + body.count)] + body
+      }
       return path.encode(
         seq, 0, 2 | ecnFlags, UInt32(min(65535, capacity)), options, [], ae: prague != nil)
     }
@@ -454,6 +474,10 @@ public struct TcpConnection: ~Copyable {
     // (RFC 8684 §3.1: reliably, with both keys).
     if mpAckOwed, data.isEmpty, flags & 0x3f == 16,
       let body = multipath?.ackOptionBody()
+    {
+      opts += [30, UInt8(2 + body.count)] + body
+    } else if mpJoinAckOwed, data.isEmpty, flags & 0x3f == 16,
+      let body = mpJoin?.ackOptionBody()
     {
       opts += [30, UInt8(2 + body.count)] + body
     } else if mpSendIdsn != 0, flags & 2 == 0,
@@ -571,10 +595,14 @@ public struct TcpConnection: ~Copyable {
     }
     guard let dsn = dss.dataSequence, let ssn = dss.subflowSequence else { return }
     if mpExternalMappings {
-      // Session mode: ordering is the session plane's business. Record
-      // the mapping exactly as wired; composition feeds it alongside the
-      // payload this segment carries.
+      // Session mode: cross-subflow ordering is the session plane's
+      // business, but within the subflow only bytes accepted exactly in
+      // order surface — duplicates, drops and PAWS rejects would
+      // desynchronize the event stream from the receive window the
+      // composition drains. Retransmitted-in-order data surfaces when it
+      // genuinely arrives, never twice.
       guard let length = dss.dataLevelLength else { return }
+      guard delta(p.sequence, rx.acknowledgement.next) == 0 else { return }
       let fullDsn = flags & DssOption.flagDsn64 != 0 ? dsn : expandDss32(dsn, reference: mpDataAckOverride ?? mpRecvTip)
       mpInbound.append((dsn: fullDsn, ssn: ssn, length: length, fin: dss.dataFin))
       return
@@ -612,6 +640,39 @@ public struct TcpConnection: ~Copyable {
   /// The handshake's key derivations once negotiated; composition feeds
   /// these to the token/idsn-indexed session layer.
   public var multipathHandshake: MpHandshake? { multipath }
+  /// Arm the data plane for a joined subflow: the session's IDSns come
+  /// from the original MP_CAPABLE exchange, not from anything this
+  /// subflow negotiated. Composition calls this right after the join
+  /// handshake completes, before any data flows.
+  @discardableResult
+  mutating func armJoinedSubflow(localIdsn: UInt64, peerIdsn: UInt64) -> Bool {
+    guard mpSendIdsn == 0, mpJoin != nil else { return false }
+    guard case .joined = mpJoin?.outcome else { return false }
+    mpSendIdsn = localIdsn
+    mpRecvIdsn = peerIdsn
+    mpChecksum = false
+    mpRecvTip = peerIdsn
+    mpSendAcked = localIdsn
+    mpPlane = MpReceivePlane(idsn: peerIdsn)
+    return true
+  }
+  /// Passive-side arming of a joined subflow: the listener validated the
+  /// join proof before admission; composition knows the admission was a
+  /// join from the SYN it demultiplexed and supplies session IDSns.
+  @discardableResult
+  mutating func armJoinedPassive(localIdsn: UInt64, peerIdsn: UInt64) -> Bool {
+    guard mpSendIdsn == 0 else { return false }
+    mpSendIdsn = localIdsn
+    mpRecvIdsn = peerIdsn
+    mpChecksum = false
+    mpRecvTip = peerIdsn
+    mpSendAcked = localIdsn
+    mpPlane = MpReceivePlane(idsn: peerIdsn)
+    return true
+  }
+  /// Join handshake outcome for composition/tests.
+  public var multipathJoinOutcome: MpJoinHandshake.Outcome? { mpJoin?.outcome }
+
   /// Install a scheduler-assigned mapping and switch the connection to
   /// session mode: emission from here on consults the table only. Must
   /// happen before any data emission; the first subflow never needs this.
@@ -619,7 +680,6 @@ public struct TcpConnection: ~Copyable {
   /// flowed linearly.
   @discardableResult
   mutating func installScheduler() -> Bool {
-    print("DBG install: idsn \(mpSendIdsn) mappings \(mpMappings.count) ext \(mpExternalMappings)")
     guard mpSendIdsn != 0, mpMappings.isEmpty, !mpExternalMappings else { return false }
     mpExternalMappings = true
     return true
@@ -707,6 +767,7 @@ public struct TcpConnection: ~Copyable {
     // pure ACK of the SYN/ACK. Later segments carry the live counter.
     if handshakeAcePending, flags & 0x3f == 16, bytes.isEmpty { handshakeAcePending = false }
     if mpAckOwed, flags & 0x3f == 16, bytes.isEmpty { mpAckOwed = false }
+    if mpJoinAckOwed, flags & 0x3f == 16, bytes.isEmpty { mpJoinAckOwed = false }
     return true
   }
   private mutating func start(
@@ -867,6 +928,11 @@ public struct TcpConnection: ~Copyable {
           let body = p.options.multipath.first(where: { $0.subtype == 0 })?.body
           multipath?.receiveSynAck(body)
           if multipath?.ackOptionBody() != nil { mpAckOwed = true }
+        }
+        if mpJoin != nil {
+          let body = p.options.multipath.first(where: { $0.subtype == 1 })?.body
+          mpJoin?.receiveSynAck(body)
+          if mpJoin?.ackOptionBody() != nil { mpJoinAckOwed = true }
         }
         acknowledged(f, p.options.timestampEcho, now)
         // RFC 9768 Table 2: the SYN/ACK's three flags decide the feedback
