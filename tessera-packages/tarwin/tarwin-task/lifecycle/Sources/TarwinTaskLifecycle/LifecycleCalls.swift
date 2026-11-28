@@ -10,23 +10,26 @@ import TarwinSyscall
 /// composition from accidentally routing half of creation, control or
 /// teardown to a stale provider while the other half uses the task context.
 ///
-/// Native composition has two context shapes: `KernelTaskContext` carries the
-/// calling process and task-space edges, while the object context carries the
-/// caller's handle-table lookup used by `Thread.id`. Keeping them as separate
-/// generic inputs preserves that boundary instead of falsely requiring one
-/// context type to implement both. Neither context shares mutable wire state
-/// through this wrapper.
+/// Native composition has three context shapes: `KernelTaskContext` carries
+/// the calling process and task-space edges, the object context carries the
+/// caller's handle-table lookup used by `Thread.id`, and the launch context
+/// carries the kernel-owned asynchronous launch space of `Process.launch`.
+/// Keeping them as separate generic inputs preserves those boundaries instead
+/// of falsely requiring one context type to implement all three. No context
+/// shares mutable wire state through this wrapper.
 public struct LifecycleCalls<
   TaskContext: CurrentProcessContext & ExitingProcessContext & ProcessControlContext
     & ProcessCreationContext & JobControlContext & CurrentThreadContext
     & ThreadExitContext & ThreadCreationContext & ThreadManagementContext & ThreadControlContext
     & ThreadSpawnContext,
-  ObjectContext: ThreadObjectContext
+  ObjectContext: ThreadObjectContext,
+  LaunchContext: ProcessLaunchContext
 >: CallProvider {
   private var processCurrent: ProcessCurrentCalls<TaskContext>
   private var processExit: ProcessExitCalls<TaskContext>
   private var processControl: ProcessControlCalls<TaskContext>
   private var processCreation: ProcessCreationCalls<TaskContext>
+  private var processLaunch: ProcessLaunchCalls<LaunchContext>
   private var jobControl: JobControlCalls<TaskContext>
   private var threadCurrent: ThreadCurrentCalls<TaskContext>
   private var threadObject: ThreadCalls<ObjectContext>
@@ -37,11 +40,12 @@ public struct LifecycleCalls<
   private var threadSpawn: ThreadSpawnCalls<TaskContext>
 
   @_semantics("tarwin.context.any")
-  public init(task: TaskContext, object: ObjectContext) {
+  public init(task: TaskContext, object: ObjectContext, launch: LaunchContext) {
     processCurrent = ProcessCurrentCalls(context: task)
     processExit = ProcessExitCalls(context: task)
     processControl = ProcessControlCalls(context: task)
     processCreation = ProcessCreationCalls(context: task)
+    processLaunch = ProcessLaunchCalls(context: launch)
     jobControl = JobControlCalls(context: task)
     threadCurrent = ThreadCurrentCalls(context: task)
     threadObject = ThreadCalls(context: object)
@@ -59,14 +63,15 @@ public struct LifecycleCalls<
     if processExit.argumentCount(for: number) != nil { found = 2; count += 1 }
     if processControl.argumentCount(for: number) != nil { found = 3; count += 1 }
     if processCreation.argumentCount(for: number) != nil { found = 4; count += 1 }
-    if jobControl.argumentCount(for: number) != nil { found = 5; count += 1 }
-    if threadCurrent.argumentCount(for: number) != nil { found = 6; count += 1 }
-    if threadObject.argumentCount(for: number) != nil { found = 7; count += 1 }
-    if threadExit.argumentCount(for: number) != nil { found = 8; count += 1 }
-    if threadCreation.argumentCount(for: number) != nil { found = 9; count += 1 }
-    if threadManagement.argumentCount(for: number) != nil { found = 10; count += 1 }
-    if threadControl.argumentCount(for: number) != nil { found = 11; count += 1 }
-    if threadSpawn.argumentCount(for: number) != nil { found = 12; count += 1 }
+    if processLaunch.argumentCount(for: number) != nil { found = 5; count += 1 }
+    if jobControl.argumentCount(for: number) != nil { found = 6; count += 1 }
+    if threadCurrent.argumentCount(for: number) != nil { found = 7; count += 1 }
+    if threadObject.argumentCount(for: number) != nil { found = 8; count += 1 }
+    if threadExit.argumentCount(for: number) != nil { found = 9; count += 1 }
+    if threadCreation.argumentCount(for: number) != nil { found = 10; count += 1 }
+    if threadManagement.argumentCount(for: number) != nil { found = 11; count += 1 }
+    if threadControl.argumentCount(for: number) != nil { found = 12; count += 1 }
+    if threadSpawn.argumentCount(for: number) != nil { found = 13; count += 1 }
     return count == 1 ? found : 0
   }
 
@@ -76,14 +81,15 @@ public struct LifecycleCalls<
     case 2: return processExit.argumentCount(for: number)
     case 3: return processControl.argumentCount(for: number)
     case 4: return processCreation.argumentCount(for: number)
-    case 5: return jobControl.argumentCount(for: number)
-    case 6: return threadCurrent.argumentCount(for: number)
-    case 7: return threadObject.argumentCount(for: number)
-    case 8: return threadExit.argumentCount(for: number)
-    case 9: return threadCreation.argumentCount(for: number)
-    case 10: return threadManagement.argumentCount(for: number)
-    case 11: return threadControl.argumentCount(for: number)
-    case 12: return threadSpawn.argumentCount(for: number)
+    case 5: return processLaunch.argumentCount(for: number)
+    case 6: return jobControl.argumentCount(for: number)
+    case 7: return threadCurrent.argumentCount(for: number)
+    case 8: return threadObject.argumentCount(for: number)
+    case 9: return threadExit.argumentCount(for: number)
+    case 10: return threadCreation.argumentCount(for: number)
+    case 11: return threadManagement.argumentCount(for: number)
+    case 12: return threadControl.argumentCount(for: number)
+    case 13: return threadSpawn.argumentCount(for: number)
     default: return nil
     }
   }
@@ -106,14 +112,15 @@ public struct LifecycleCalls<
     case 2: return unsafe processExit.copyUserWords(number: number, from: address, into: destination)
     case 3: return unsafe processControl.copyUserWords(number: number, from: address, into: destination)
     case 4: return unsafe processCreation.copyUserWords(number: number, from: address, into: destination)
-    case 5: return unsafe jobControl.copyUserWords(number: number, from: address, into: destination)
-    case 6: return unsafe threadCurrent.copyUserWords(number: number, from: address, into: destination)
-    case 7: return unsafe threadObject.copyUserWords(number: number, from: address, into: destination)
-    case 8: return unsafe threadExit.copyUserWords(number: number, from: address, into: destination)
-    case 9: return unsafe threadCreation.copyUserWords(number: number, from: address, into: destination)
-    case 10: return unsafe threadManagement.copyUserWords(number: number, from: address, into: destination)
-    case 11: return unsafe threadControl.copyUserWords(number: number, from: address, into: destination)
-    case 12: return unsafe threadSpawn.copyUserWords(number: number, from: address, into: destination)
+    case 5: return unsafe processLaunch.copyUserWords(number: number, from: address, into: destination)
+    case 6: return unsafe jobControl.copyUserWords(number: number, from: address, into: destination)
+    case 7: return unsafe threadCurrent.copyUserWords(number: number, from: address, into: destination)
+    case 8: return unsafe threadObject.copyUserWords(number: number, from: address, into: destination)
+    case 9: return unsafe threadExit.copyUserWords(number: number, from: address, into: destination)
+    case 10: return unsafe threadCreation.copyUserWords(number: number, from: address, into: destination)
+    case 11: return unsafe threadManagement.copyUserWords(number: number, from: address, into: destination)
+    case 12: return unsafe threadControl.copyUserWords(number: number, from: address, into: destination)
+    case 13: return unsafe threadSpawn.copyUserWords(number: number, from: address, into: destination)
     default: return false
     }
   }
@@ -126,14 +133,15 @@ public struct LifecycleCalls<
     case 2: return unsafe processExit.invoke(number: number, words: words)
     case 3: return unsafe processControl.invoke(number: number, words: words)
     case 4: return unsafe processCreation.invoke(number: number, words: words)
-    case 5: return unsafe jobControl.invoke(number: number, words: words)
-    case 6: return unsafe threadCurrent.invoke(number: number, words: words)
-    case 7: return unsafe threadObject.invoke(number: number, words: words)
-    case 8: return unsafe threadExit.invoke(number: number, words: words)
-    case 9: return unsafe threadCreation.invoke(number: number, words: words)
-    case 10: return unsafe threadManagement.invoke(number: number, words: words)
-    case 11: return unsafe threadControl.invoke(number: number, words: words)
-    case 12: return unsafe threadSpawn.invoke(number: number, words: words)
+    case 5: return unsafe processLaunch.invoke(number: number, words: words)
+    case 6: return unsafe jobControl.invoke(number: number, words: words)
+    case 7: return unsafe threadCurrent.invoke(number: number, words: words)
+    case 8: return unsafe threadObject.invoke(number: number, words: words)
+    case 9: return unsafe threadExit.invoke(number: number, words: words)
+    case 10: return unsafe threadCreation.invoke(number: number, words: words)
+    case 11: return unsafe threadManagement.invoke(number: number, words: words)
+    case 12: return unsafe threadControl.invoke(number: number, words: words)
+    case 13: return unsafe threadSpawn.invoke(number: number, words: words)
     default: return CallResult(status: syscallStatus(10, 1))
     }
   }
