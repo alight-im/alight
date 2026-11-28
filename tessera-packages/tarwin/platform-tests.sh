@@ -14,7 +14,14 @@ run_script() {
     case $first in
         *bash*) bash "$script" "$@" ;;
         *) sh "$script" "$@" ;;
-    esac
+    esac && return
+    # 77 is the probes' own skip verdict: the host cannot execute the probe
+    # (no KVM, a missing accelerator), so it is reported rather than failed.
+    if [ $? -eq 77 ]; then
+        echo "$script: not run on this host (exit 77)" >&2
+        return 0
+    fi
+    return 1
 }
 
 run_script "$root/kcore/tests/check-kernel-profile.sh"
@@ -22,12 +29,14 @@ run_script "$root/tarwin-arch-aarch64/tests/check-kernel-profile.sh"
 run_script "$root/tarwin-arch-x64/tests/check-kernel-profile.sh"
 run_script "$root/tarwin-arch-rv64/tests/check-kernel-profile.sh"
 run_script "$root/tarwin-time/tests/check-kernel-profile.sh"
+run_script "$root/tarwin-mm/tests/check-kernel-profile.sh"
 run_script "$root/tarwin-sched/tests/check-kernel-profile.sh"
 run_script "$root/tarwin-arch-aarch64/tests/check-entry-assembly.sh"
 run_script "$root/tarwin-arch-x64/tests/check-entry-assembly.sh"
 run_script "$root/tarwin-arch-rv64/tests/check-entry-assembly.sh"
 run_script "$root/tarwin-arch-x64/tests/check-embedded.sh"
 run_script "$root/tarwin-arch-rv64/tests/check-embedded.sh"
+run_script "$root/tarwin-arch-aarch64/tests/check-embedded-typecheck.sh"
 run_script "$root/tarwin-arch-aarch64/tests/check-stack-depth.sh"
 run_script "$root/tarwin-arch-aarch64/tests/MemoryRoutinesProbe/run.sh"
 run_script "$root/tarwin-arch-aarch64/tests/PreemptionProbe/run.sh"
@@ -38,6 +47,22 @@ run_script "$root/tarwin-arch-aarch64/tests/EntropyProbe/run.sh"
 run_script "$root/tarwin-arch-aarch64/tests/FirmwareIdleProbe/run.sh"
 run_script "$root/tarwin-arch-aarch64/tests/KernelDebugProbe/run.sh"
 run_script "$root/tarwin-arch-aarch64/tests/KernelDebugSMPProbe/run.sh"
+run_script "$root/tarwin-arch-aarch64/tests/ContextSwitchProbe/run.sh"
+run_script "$root/tarwin-arch-aarch64/tests/ControlFlowProbe/run.sh"
+run_script "$root/tarwin-arch-aarch64/tests/ExceptionVectorProbe/run.sh"
+run_script "$root/tarwin-arch-aarch64/tests/GICInterruptProbe/run.sh"
+run_script "$root/tarwin-arch-aarch64/tests/KernelEntryProbe/run.sh"
+run_script "$root/tarwin-arch-aarch64/tests/KernelFloatingPointProbe/run.sh"
+run_script "$root/tarwin-arch-aarch64/tests/KernelShadowStackProbe/run.sh"
+run_script "$root/tarwin-arch-aarch64/tests/LPA2TranslationProbe/run.sh"
+run_script "$root/tarwin-arch-aarch64/tests/LiveTranslationProbe/run.sh"
+run_script "$root/tarwin-arch-aarch64/tests/MTEProbe/run.sh"
+run_script "$root/tarwin-arch-aarch64/tests/SMEStateProbe/run.sh"
+run_script "$root/tarwin-arch-aarch64/tests/SVEStateProbe/run.sh"
+run_script "$root/tarwin-arch-aarch64/tests/SecondaryEntryProbe/run.sh"
+run_script "$root/tarwin-arch-aarch64/tests/SpeculationEntryProbe/run.sh"
+run_script "$root/tarwin-arch-aarch64/tests/TLBIRangeProbe/run.sh"
+run_script "$root/tarwin-arch-aarch64/tests/UserCopyProbe/run.sh"
 run_script "$root/tarwin-arch-rv64/tests/check-stack-depth.sh"
 run_script "$root/tarwin-arch-x64/tests/check-stack-depth.sh"
 run_script "$root/tarwin-arch-rv64/tests/MemoryRoutinesProbe/run.sh"
@@ -66,6 +91,7 @@ run_script "$root/tarwin-arch-x64/tests/UserCopyProbe/run.sh"
 run_script "$root/tarwin-arch-rv64/tests/ExceptionVectorProbe/run.sh"
 run_script "$root/tarwin-arch-rv64/tests/KernelEntryProbe/run.sh"
 run_script "$root/tarwin-arch-rv64/tests/UserCopyProbe/run.sh"
+run_script "$root/tarwin-arch-rv64/tests/UserModeEntryProbe/run.sh"
 run_script "$root/tarwin-arch-x64/tests/ControlFlowProbe/run.sh"
 run_script "$root/tarwin-arch-x64/tests/FiveLevelPagingProbe/run.sh"
 run_script "$root/tarwin-arch-x64/tests/HardwareEntropyProbe/run.sh"
@@ -79,6 +105,14 @@ run_script "$root/tarwin-arch-rv64/tests/FirmwareIdleProbe/run.sh"
 run_script "$root/tarwin-arch-rv64/tests/KernelFloatingPointProbe/run.sh"
 run_script "$root/tarwin-arch-rv64/tests/MachineIdentityProbe/run.sh"
 run_script "$root/tarwin-arch-rv64/tests/SpeculationEntryProbe/run.sh"
+
+run_script "$root/tarwin-loader/tests/LoaderExecutionProbe/run.sh"
+run_script "$root/tarwin-sched/tests/Aarch64SchedulingProbe/run.sh"
+run_script "$root/tarwin-sched/tests/Aarch64SMPSchedulingProbe/run.sh"
+run_script "$root/tarwin-sched/tests/X64SchedulingProbe/run.sh"
+run_script "$root/tarwin-sched/tests/X64SMPSchedulingProbe/run.sh"
+run_script "$root/tarwin-sched/tests/Rv64SchedulingProbe/run.sh"
+run_script "$root/tarwin-sched/tests/Rv64SMPSchedulingProbe/run.sh"
 
 for pkg in kcore tarboot tarwin-boot tarwin-arch-aarch64 tarwin-arch-x64 tarwin-arch-rv64 tarwin-arch-hosted tarwin-loader tarwin-mm tarwin-time tarwin-sched; do
     swift test --package-path "$root/$pkg" --scratch-path "$out/host-$pkg"
@@ -142,4 +176,16 @@ if [ -n "${EMBEDDED_SWIFTC:-}" ]; then
         done
         echo "$target: built W1 in Embedded mode; separately compiled platform and composition source roots without allocations"
     done
+    run_script "$root/tarwin-time/tests/ArmDeadlineProbe/run.sh"
+    run_script "$root/tarwin-time/tests/ArmClockSMPProbe/run.sh"
+    run_script "$root/tarwin-time/tests/X64DeadlineProbe/run.sh"
+    run_script "$root/tarwin-time/tests/X64ReferenceTimerProbe/run.sh"
+    run_script "$root/tarwin-time/tests/RvDeadlineProbe/run.sh"
+    run_script "$root/tarboot/tests/VHEProbe/run.sh"
 fi
+
+# tarboot's FirmwareProbe and the x64/rv64 transfer probes are deliberately
+# not wired here: they hard-require machine-local firmware images
+# (QEMU_FIRMWARE, EDK2_CODE/EDK2_VARS, built edk2 BaseTools) that no
+# portable default exists for, so they run where a developer sets that
+# environment up rather than in every platform-tests invocation.
