@@ -23,7 +23,9 @@ public func ipEcn(_ packet: [UInt8]) -> IpEcn? {
   }
   if packet[0] >> 4 == 6 {
     guard packet.count >= 40 else { return nil }
-    return IpEcn(rawValue: ((packet[0] & 0x0f) << 2 | packet[1] >> 6) & 3)
+    // Traffic class low nibble is byte 1's high nibble; ECN is its low two
+    // bits — byte 1 bits 4-5.
+    return IpEcn(rawValue: (packet[1] >> 4) & 3)
   }
   return nil
 }

@@ -1,5 +1,9 @@
 struct TcpPeerSyn {
   let sequence: UInt32, window: UInt16, mss: UInt16?, scale: UInt8?, timestamp: UInt32?, sack: Bool
+  /// The SYN's three ECN flag bits as one ACE-shaped value and its IP-ECN
+  /// field — RFC 9768 Table 2 server inputs.
+  let ace: UInt8
+  let mark: IpEcn
   init(_ p: TcpSegment) {
     sequence = p.sequence
     window = p.window
@@ -7,21 +11,33 @@ struct TcpPeerSyn {
     scale = p.options.scale
     timestamp = p.options.timestamp
     sack = p.options.sackPermitted
+    ace = aceValue(ae: p.ae, cwr: p.flags & 0x80 != 0, ece: p.flags & 0x40 != 0)
+    mark = p.ecn
   }
-  func reply(path: TcpPath, sequence local: UInt32, capacity: Int, stamp: UInt32?) -> [UInt8] {
-    path.encode(
-      local, sequence &+ 1, 18, UInt32(min(capacity, 65535)),
+  /// When the server is AccECN-capable and the SYN requested it, the
+  /// SYN/ACK answers with the Table 2 reflection of the SYN's IP-ECN field.
+  func reply(
+    path: TcpPath, sequence local: UInt32, capacity: Int, stamp: UInt32?, accurate: Bool = false
+  ) -> [UInt8] {
+    let answer = accurate ? AccEcnNegotiation.serverAnswer(synAce: ace, synMark: mark, accurate: true) : 0
+    let offer = accurate && ace == 0b111
+    let ecnFlags: UInt8 =
+      offer ? (answer & 2 != 0 ? TcpEcnBit.cwr : 0) | (answer & 1 != 0 ? TcpEcnBit.ece : 0) : 0
+    return path.encode(
+      local, sequence &+ 1, 18 | ecnFlags, UInt32(min(capacity, 65535)),
       tcpSynOptions(
         path, sack: sack, shift: scale == nil ? nil : tcpWindowShift(capacity),
-        timestamp: timestamp == nil ? nil : stamp, echo: timestamp ?? 0), [])
+        timestamp: timestamp == nil ? nil : stamp, echo: timestamp ?? 0), [],
+      ae: offer && answer & 4 != 0)
   }
 }
 private struct HalfOpen {
   let path: TcpPath, peer: TcpPeerSyn, sequence: UInt32, offset: UInt32?, expires: UInt64
   var retryAt: UInt64, rto: UInt64 = 1_000_000_000, sent = false
+  var accurate = false
   func response(_ capacity: Int, now: UInt64) -> [UInt8] {
     let ts = offset.map { $0 &+ UInt32(truncatingIfNeeded: now / 1_000_000) }
-    return peer.reply(path: path, sequence: sequence, capacity: capacity, stamp: ts)
+    return peer.reply(path: path, sequence: sequence, capacity: capacity, stamp: ts, accurate: accurate)
   }
 }
 public enum TcpListenInput: ~Copyable {
@@ -33,12 +49,12 @@ public enum TcpListenInput: ~Copyable {
 /// and epoch. Serialize with established-connection demux and accept queues.
 public struct TcpListener: ~Copyable {
   private let local: [UInt8], port: UInt16, interface: UInt64, epoch: UInt64, limit: Int,
-    capacity: Int
+    capacity: Int, control: TcpControlLaw
   private var entries: [HalfOpen] = [], clock: UInt64 = 0, closed = false
   public var pending: Int { entries.count }
   public init?(
     serverEntitled: Bool, local: [UInt8], port: UInt16, interface: UInt64, epoch: UInt64,
-    backlog: Int, receiveBytes: Int
+    backlog: Int, receiveBytes: Int, control: TcpControlLaw = .cubic
   ) {
     guard serverEntitled, local.count == 4 || local.count == 16, port != 0, interface != 0,
       epoch != 0,
@@ -50,6 +66,7 @@ public struct TcpListener: ~Copyable {
     self.epoch = epoch
     limit = backlog
     capacity = receiveBytes
+    self.control = control
     entries.reserveCapacity(backlog)
   }
   public mutating func close() {
@@ -111,7 +128,7 @@ public struct TcpListener: ~Copyable {
       guard
         var c = TcpConnection(
           accepted: path, localNext: p.ack, peer: e.peer, capacity: capacity,
-          timestampOffset: e.offset, now: now), c.input(p, at: now, admit: { _ in true })
+          timestampOffset: e.offset, now: now, control: control), c.input(p, at: now, admit: { _ in true })
       else { return .ignored }
       entries.remove(at: i)
       return .established(c)
@@ -123,7 +140,7 @@ public struct TcpListener: ~Copyable {
       HalfOpen(
         path: path, peer: TcpPeerSyn(p), sequence: iss,
         offset: p.options.timestamp == nil ? nil : ts, expires: tcpLater(now, 60_000_000_000),
-        retryAt: now))
+        retryAt: now, accurate: control == .prague))
     reply(entries.count - 1, now: now, emit: emit)
     return .pending
   }
