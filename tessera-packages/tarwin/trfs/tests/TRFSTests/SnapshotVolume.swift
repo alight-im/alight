@@ -1,4 +1,3 @@
-import CryptoKit
 import Foundation
 import XCTest
 
@@ -38,7 +37,7 @@ private final class Disk: TrfsMedia {
     return true
   }
   func sha256(_ b: UnsafeRawBufferPointer) -> TrfsDigest {
-    SHA256.hash(data: Data(b)).withUnsafeBytes { TrfsDigest($0)! }
+    TestSHA256.hash([UInt8](b)).withUnsafeBytes { TrfsDigest($0)! }
   }
 }
 
