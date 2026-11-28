@@ -1,0 +1,204 @@
+import XCTest
+
+@testable import TarwinNet
+
+final class MpSchedulerTests: XCTestCase {
+  private let clientKey: UInt64 = 0x1111_2222_3333_4444
+  private let serverKey: UInt64 = 0xaaaa_bbbb_cccc_dddd
+  private var clientIdsn: UInt64 { mptcpIdsn(clientKey, sha256: TarwinNet.sha256) }
+
+  /// A capable client connection in scheduler (external mapping) mode.
+  private func openExternal() -> TcpConnection? {
+    let synAckBody = MpCapable(
+      version: 1, flags: MpCapable.flagHmacSha256, senderKey: serverKey, receiverKey: nil,
+      dataLevelLength: nil
+    ).encode(role: .synAck, checksum: false)
+    var options: [UInt8] = [2, 4, 5, 0xb4, 30, UInt8(2 + synAckBody.count)] + synAckBody
+    while options.count % 4 != 0 { options.append(1) }
+    let synAckBytes = wire(70, [], flags: 18, options: options, ack: 1001, window: 60000)
+    guard let synAck = tcpSegment(synAckBytes),
+      let path = TcpPath(
+        local: synAck.destination, remote: synAck.source, localPort: synAck.destinationPort,
+        remotePort: synAck.sourcePort, mtu: 1500),
+      var c = TcpConnection(
+        path: path, initialSequence: 1000, receiveBytes: 65536, retries: 3,
+        multipathKey: clientKey)
+    else { return nil }
+    guard (c.connect(at: 0) { _ in true }), (c.input(synAck, at: 1) { _ in true }) else {
+      return nil
+    }
+    _ = c.pump(at: 2) { _ in true }
+    guard c.installScheduler() else { return nil }
+    return c
+  }
+
+  func testSchedulerAssignmentLandsOnWire() {
+    guard var c = openExternal() else { return XCTFail("no connection") }
+    var scheduler = MpScheduler(idsn: clientIdsn)
+    XCTAssertTrue(scheduler.write([UInt8](repeating: 7, count: 200)[...]))
+    guard let (mapping, payload) = scheduler.assignment(subflow: 1, limit: 100)
+    else { return XCTFail("no assignment") }
+    XCTAssertEqual(mapping.dsn, clientIdsn)
+    XCTAssertEqual(mapping.payloadBytes, 100)
+    XCTAssertTrue(c.assignMapping(dsn: mapping.dsn, payloadBytes: payload.count, fin: false))
+    var segments: [TcpSegment] = []
+    let written = c.write(payload, at: 3) {
+      segments.append(tcpSegment($0)!)
+      return true
+    }
+    XCTAssertEqual(written, 100)
+    guard let first = segments.first,
+      let mp = first.options.multipath.first(where: { $0.subtype == 2 }),
+      let dss = DssOption.decode(mp.body, checksumNegotiated: false)
+    else { return XCTFail("no DSS") }
+    XCTAssertEqual(dss.dataSequence, clientIdsn)
+    XCTAssertEqual(dss.subflowSequence, 1001)
+  }
+
+  func testNonLinearMappingOnSecondWrite() {
+    guard var c = openExternal() else { return XCTFail("no connection") }
+    var scheduler = MpScheduler(idsn: clientIdsn)
+    XCTAssertTrue(scheduler.write([UInt8](repeating: 7, count: 300)[...]))
+    _ = scheduler.assignment(subflow: 2, limit: 200)
+    guard let (mapping, payload) = scheduler.assignment(subflow: 1, limit: 100)
+    else { return XCTFail() }
+    XCTAssertEqual(mapping.dsn, clientIdsn &+ 200)
+    XCTAssertTrue(c.assignMapping(dsn: mapping.dsn, payloadBytes: payload.count, fin: false))
+    var emitted: TcpSegment?
+    _ = c.write(payload, at: 3) {
+      emitted = tcpSegment($0)
+      return true
+    }
+    guard let emitted,
+      let mp = emitted.options.multipath.first(where: { $0.subtype == 2 }),
+      let dss = DssOption.decode(mp.body, checksumNegotiated: false)
+    else { return XCTFail() }
+    XCTAssertEqual(dss.dataSequence, clientIdsn &+ 200)
+    XCTAssertEqual(dss.subflowSequence, 1001)
+  }
+
+  func testRetransmissionRebindsSameNonLinearMapping() {
+    guard var c = openExternal() else { return XCTFail("no connection") }
+    var scheduler = MpScheduler(idsn: clientIdsn)
+    XCTAssertTrue(scheduler.write([UInt8](repeating: 7, count: 100)[...]))
+    guard let (mapping, payload) = scheduler.assignment(subflow: 1, limit: 100)
+    else { return XCTFail() }
+    XCTAssertTrue(c.assignMapping(dsn: mapping.dsn, payloadBytes: payload.count, fin: false))
+    var first: TcpSegment?
+    _ = c.write(payload, at: 3) {
+      first = tcpSegment($0)
+      return true
+    }
+    var second: TcpSegment?
+    _ = c.pump(at: 5_000_000_000) {
+      second = tcpSegment($0)
+      return true
+    }
+    guard let first, let second else { return XCTFail("no retransmission") }
+    func mappingOf(_ s: TcpSegment) -> (UInt64?, UInt32?) {
+      guard let mp = s.options.multipath.first(where: { $0.subtype == 2 }),
+        let dss = DssOption.decode(mp.body, checksumNegotiated: false)
+      else { return (nil, nil) }
+      return (dss.dataSequence, dss.subflowSequence)
+    }
+    XCTAssertEqual(mappingOf(first).0, mappingOf(second).0)
+    XCTAssertEqual(mappingOf(first).1, mappingOf(second).1)
+  }
+
+  func testInboundNonLinearMappingSurfaces() {
+    guard var c = openExternal() else { return XCTFail("no connection") }
+    // peer schedules nonlinearly: subflow seq 71 carries connection
+    // position idsn+500 — session mode must surface it, not reject it
+    let serverIdsn = mptcpIdsn(serverKey, sha256: TarwinNet.sha256)
+    let dss = DssOption(
+      dataAck: nil, dataSequence: serverIdsn &+ 500, subflowSequence: 71,
+      dataLevelLength: 50, checksum: nil, dataFin: false)
+    let body = dss.encode(ack64: false, dsn64: false)
+    var options: [UInt8] = [30, UInt8(2 + body.count)] + body
+    while options.count % 4 != 0 { options.append(1) }
+    let segment = tcpSegment(
+      wire(71, [UInt8](repeating: 9, count: 50), flags: 16, options: options, ack: 1001, window: 60000))!
+    XCTAssertTrue(c.input(segment, at: 5) { _ in true })
+    let events = c.drainMultipathInbound()
+    XCTAssertEqual(events.count, 1)
+    XCTAssertEqual(events[0].ssn, 71)
+    XCTAssertEqual(events[0].length, 50)
+    // low-32 wire value expands against the acknowledgment reference
+    XCTAssertEqual(events[0].dsn, serverIdsn &+ 500)
+    XCTAssertTrue(c.drainMultipathInbound().isEmpty)
+  }
+
+  func testDataAckOverrideReachesWire() {
+    guard var c = openExternal() else { return XCTFail("no connection") }
+    let serverIdsn = mptcpIdsn(serverKey, sha256: TarwinNet.sha256)
+    c.overrideDataAck(serverIdsn &+ 750)
+    var emitted: TcpSegment?
+    _ = c.write([UInt8](repeating: 1, count: 10)[...], at: 3) {
+      emitted = tcpSegment($0)
+      return true
+    }
+    // note: write without assignment — external mode emits no mapping,
+    // but the data ack rides regardless
+    guard let emitted,
+      let mp = emitted.options.multipath.first(where: { $0.subtype == 2 }),
+      let dss = DssOption.decode(mp.body, checksumNegotiated: false)
+    else { return XCTFail("no dss") }
+    XCTAssertEqual(dss.dataAck, serverIdsn &+ 750)
+  }
+
+  func testLinearModeSurfacesNoEvents() {
+    // ordinary first-subflow connection: linear plane, no event surface
+    let synAckBody = MpCapable(
+      version: 1, flags: MpCapable.flagHmacSha256, senderKey: serverKey, receiverKey: nil,
+      dataLevelLength: nil
+    ).encode(role: .synAck, checksum: false)
+    var options: [UInt8] = [2, 4, 5, 0xb4, 30, UInt8(2 + synAckBody.count)] + synAckBody
+    while options.count % 4 != 0 { options.append(1) }
+    let synAckBytes = wire(70, [], flags: 18, options: options, ack: 1001, window: 60000)
+    guard let synAck = tcpSegment(synAckBytes),
+      let path = TcpPath(
+        local: synAck.destination, remote: synAck.source, localPort: synAck.destinationPort,
+        remotePort: synAck.sourcePort, mtu: 1500),
+      var c = TcpConnection(
+        path: path, initialSequence: 1000, receiveBytes: 65536, retries: 3,
+        multipathKey: clientKey)
+    else { return XCTFail() }
+    XCTAssertTrue(c.connect(at: 0) { _ in true })
+    XCTAssertTrue(c.input(synAck, at: 1) { _ in true })
+    let serverIdsn = mptcpIdsn(serverKey, sha256: TarwinNet.sha256)
+    let dss = DssOption(
+      dataAck: nil, dataSequence: serverIdsn, subflowSequence: 71,
+      dataLevelLength: 50, checksum: nil, dataFin: false)
+    let body = dss.encode(ack64: false, dsn64: false)
+    var optBytes: [UInt8] = [30, UInt8(2 + body.count)] + body
+    while optBytes.count % 4 != 0 { optBytes.append(1) }
+    let segment = tcpSegment(
+      wire(71, [UInt8](repeating: 9, count: 50), flags: 16, options: optBytes, ack: 1001, window: 60000))!
+    XCTAssertTrue(c.input(segment, at: 5) { _ in true })
+    XCTAssertTrue(c.drainMultipathInbound().isEmpty)
+    XCTAssertEqual(c.multipathDataAckSent, serverIdsn &+ 50)
+  }
+
+  func testDataAckFreesSchedulerBuffer() {
+    var scheduler = MpScheduler(idsn: clientIdsn)
+    XCTAssertTrue(scheduler.write([UInt8](repeating: 7, count: 100)[...]))
+    guard let (mapping, _) = scheduler.assignment(subflow: 1, limit: 100) else { return XCTFail() }
+    XCTAssertEqual(scheduler.bufferedBytes, 100)
+    scheduler.chunkAcknowledged(dsn: mapping.dsn, subflow: 1)
+    XCTAssertEqual(scheduler.bufferedBytes, 100)
+    XCTAssertTrue(scheduler.dataAck(clientIdsn &+ 100))
+    XCTAssertEqual(scheduler.bufferedBytes, 0)
+    XCTAssertNil(scheduler.unacknowledgedTip)
+  }
+
+  func testFailedSubflowReturnsDataSchedulable() {
+    var scheduler = MpScheduler(idsn: clientIdsn)
+    XCTAssertTrue(scheduler.write([UInt8](repeating: 7, count: 200)[...]))
+    guard let first = scheduler.assignment(subflow: 1, limit: 100) else { return XCTFail() }
+    XCTAssertEqual(first.mapping.dsn, clientIdsn)
+    _ = scheduler.assignment(subflow: 2, limit: 100)
+    scheduler.subflowFailed(1)
+    guard let again = scheduler.assignment(subflow: 2, limit: 100) else { return XCTFail() }
+    XCTAssertEqual(again.mapping.dsn, clientIdsn)
+  }
+}

@@ -275,6 +275,13 @@ public struct TcpConnection: ~Copyable {
   /// Session mode: mappings arrive from the scheduler instead of being
   /// derived linearly. Set once by composition before data flows.
   private var mpExternalMappings = false
+  /// Inbound mapping events for the session's receive plane, drained by
+  /// composition after input(). Only collected in session mode — the
+  /// first-subflow linear plane handles everything internally.
+  private var mpInbound: [(dsn: UInt64, ssn: UInt32, length: UInt16, fin: Bool)] = []
+  /// Session-plane acknowledgment position overriding the connection's
+  /// own when the session reassembles across subflows.
+  private var mpDataAckOverride: UInt64?
   private var mpSendIdsn: UInt64 = 0, mpRecvIdsn: UInt64 = 0
   private var mpChecksum = false
   /// The negotiated MP_CAPABLE ACK option is owed once, on the first pure
@@ -487,17 +494,19 @@ public struct TcpConnection: ~Copyable {
     // The table is authoritative: first-subflow entries are linear because
     // start() made them so, not because the wire format cares.
     let entry = mpMappings.first { $0.ssn == seq }
-    let mapping = payloadBytes > 0 || fin
-    if mapping, entry == nil, mpExternalMappings { return nil }
+    // Session mode never guesses: no table entry means no mapping — but
+    // the data acknowledgment rides regardless.
+    let mapping = (payloadBytes > 0 || fin) && !(mpExternalMappings && entry == nil)
     let dsn = entry?.dsn ?? (mapping ? mpDsn(forSubflowSeq: seq) : nil)
+    let ackNow = mpDataAckOverride ?? mpRecvTip
     let dss = DssOption(
-      dataAck: mpRecvTip,
+      dataAck: ackNow,
       dataSequence: mapping ? dsn : nil,
       subflowSequence: mapping ? seq : nil,
       dataLevelLength: mapping ? UInt16(payloadBytes + (fin ? 1 : 0)) : nil,
       checksum: nil, dataFin: fin)
     // 64-bit widths once either space outgrows 32 bits; 32-bit otherwise.
-    let ack64 = mpRecvTip > UInt64(UInt32.max)
+    let ack64 = ackNow > UInt64(UInt32.max)
     let dsn64 = (dsn ?? 0) > UInt64(UInt32.max)
     let body = dss.encode(ack64: ack64, dsn64: dsn64)
     return [30, UInt8(2 + body.count)] + body
@@ -529,6 +538,15 @@ public struct TcpConnection: ~Copyable {
       if full >= mpSendAcked { mpSendAcked = full }
     }
     guard let dsn = dss.dataSequence, let ssn = dss.subflowSequence else { return }
+    if mpExternalMappings {
+      // Session mode: ordering is the session plane's business. Record
+      // the mapping exactly as wired; composition feeds it alongside the
+      // payload this segment carries.
+      guard let length = dss.dataLevelLength else { return }
+      let fullDsn = flags & DssOption.flagDsn64 != 0 ? dsn : expandDss32(dsn, reference: mpDataAckOverride ?? mpRecvTip)
+      mpInbound.append((dsn: fullDsn, ssn: ssn, length: length, fin: dss.dataFin))
+      return
+    }
     // Linearity check: the mapping must be the linear one of the first
     // subflow. A nonlinear mapping means the peer is scheduling across
     // subflows we do not have — out of scope for this plane, ignored.
@@ -582,6 +600,20 @@ public struct TcpConnection: ~Copyable {
     mpMappings.append(
       (ssn: next, dsn: dsn, length: UInt32(payloadBytes + (fin ? 1 : 0)), fin: fin))
     return true
+  }
+
+  /// Drain inbound mapping events (session mode only). Composition feeds
+  /// these — with the payload bytes the segment carried — into the
+  /// session's receive plane.
+  mutating func drainMultipathInbound() -> [(dsn: UInt64, ssn: UInt32, length: UInt16, fin: Bool)] {
+    let out = mpInbound
+    mpInbound.removeAll()
+    return out
+  }
+  /// Override the data acknowledgment emitted in DSS: the session plane's
+  /// reassembly position. Session mode only.
+  mutating func overrideDataAck(_ value: UInt64) {
+    if mpExternalMappings { mpDataAckOverride = value }
   }
 
   /// Data-plane counters for composition/tests: connection positions.
