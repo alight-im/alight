@@ -90,6 +90,17 @@ swift test --package-path "$root/../tessera/build/tarwin" --scratch-path "$out/h
 # QEMU; it is not a claim that a production kernel image boots yet.
 run_script "$root/conformance/check-boot-guest.sh"
 
+# Boot-chain integration: compose the kernel and its probe variants plus the
+# signed W0 boot set for every accepted architecture, check their artifact
+# facts against the boot ledger and boot the chain under QEMU as far as the
+# tree implements it. A boot that stops anywhere but its recorded boundary
+# fails here; a chain the tree cannot yet build or boot is the ledger's
+# recorded implementation boundary, not a regression. The remaining section 6
+# areas — boot-configuration admission, firmware handoff, slot scenarios, the
+# soft-reboot and recovery probes and CPU bring-up — are boot-tests.sh's
+# default matrix.
+run_script "$root/boot-tests.sh" --only=composition,boot-chain
+
 # The hosted composition and sandboxed task preflight are macOS integration
 # paths. They boot Tarwind in user mode, exercise its syscall gate and start
 # the real tarwin-task executable; they are not native-boot evidence.
