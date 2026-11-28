@@ -9,17 +9,15 @@ within each section.
 
 ### Real divergences from the spec text
 
-1. **No ICMPv6/ICMP error or echo processing anywhere in the package.** The
-   spec lists "ICMPv6 and ICMP" as kernel-implemented. Nothing consumes ICMP
-   destination-unreachable, time-exceeded, packet-too-big or echo messages.
-   Consequences beyond the missing surface:
-   - No path-MTU discovery feedback: TCP clips to `path.mss` supplied by the
-     caller and never revises it downward on ICMP too-big, because those
-     messages are never parsed.
-   - No error propagation to endpoints (`ConnectionRefused`/`Unreachable`
-     completions in the §15 surface have no in-stack source).
-   - No ping. Neighbor discovery and group membership emit ICMPv6-family
-     messages but do not share an ICMP layer.
+1. **ICMP mechanism exists but is not integrated.** The spec lists "ICMPv6
+   and ICMP" as kernel-implemented. `Icmp` now provides the mechanism: error
+   decode with original-packet tuple extraction both families, echo codec,
+   error generation, checksum-validated against independent vectors. Nothing
+   consumes it: no input demux feeds received errors to endpoints, TCP never
+   revises `path.mss` on packet-too-big (no PMTUD), no error generation is
+   wired to UDP port-unreachable or TCP resets, no ping service exists.
+   Neighbor discovery and group membership emit ICMPv6-family messages but do
+   not share this layer.
 2. **Urgent data is not processed.** RFC 9293 includes the urgent pointer in
    the base protocol; `TcpReceive` routes it "to the owner" and nothing
    implements it — no out-of-band indication, no urgent-mode sequencing. TCP
