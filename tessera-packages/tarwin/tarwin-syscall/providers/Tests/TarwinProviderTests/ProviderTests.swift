@@ -1566,7 +1566,145 @@ final class ProviderTests: XCTestCase {
         calls.invoke(number: TarwinCall.processLaunch, words: $0)
       }.code, 10)
   }
+  func testFileIoWirePreflightAndOutcomeMapping() {
+    final class Context: FileIoContext {
+      let userRange: Range<UInt64> = 0x1000..<0x10000
+      var preflightOutcome: FileIoOutcome? = nil
+      var ioOutcome: FileIoOutcome = .submitted
+      var controlOutcome: FileIoOutcome = .submitted
+      var infoOutcome: FileIoOutcome = .submitted
+      var preflights: [(UInt64, UInt64, UInt64)] = []
+      var ios: [(UInt64, UInt64, UInt64, UInt32, Bool, UInt64, UInt64)] = []
+      var memIos: [(UInt64, UInt64, UInt64, UInt64, UInt64, Bool, UInt64, UInt64)] = []
+      var controls: [(UInt64, [UInt64])] = []
+      var infos: [(UInt64, UInt64)] = []
+      func preflight(file: UInt64, need: UInt64, port: UInt64) -> FileIoOutcome? {
+        preflights.append((file, need, port))
+        return preflightOutcome
+      }
+      func io(
+        file: UInt64, offset: UInt64, buffers: UInt64, bufferCount: UInt32,
+        write: Bool, port: UInt64, key: UInt64
+      ) -> FileIoOutcome {
+        ios.append((file, offset, buffers, bufferCount, write, port, key))
+        return ioOutcome
+      }
+      func ioMemory(
+        file: UInt64, offset: UInt64, memory: UInt64, memoryOffset: UInt64,
+        length: UInt64, write: Bool, port: UInt64, key: UInt64
+      ) -> FileIoOutcome {
+        memIos.append((file, offset, memory, memoryOffset, length, write, port, key))
+        return ioOutcome
+      }
+      func control(number: UInt64, words: UnsafeBufferPointer<UInt64>) -> FileIoOutcome {
+        controls.append((number, Array(words)))
+        return controlOutcome
+      }
+      func info(file: UInt64, into address: UInt64) -> FileIoOutcome {
+        infos.append((file, address))
+        return infoOutcome
+      }
+      func spanInRange(_ address: UInt64, _ count: UInt64) -> Bool {
+        count == 0
+          || (address >= userRange.lowerBound && count <= userRange.upperBound - address)
+      }
+    }
+    var calls = FileIoCalls(context: Context())
+    func invoke(_ number: UInt64, _ words: [UInt64]) -> CallResult {
+      words.withUnsafeBufferPointer { calls.invoke(number: number, words: $0) }
+    }
+    XCTAssertEqual(calls.argumentCount(for: TarwinCall.fileRead), 6)
+    XCTAssertEqual(calls.argumentCount(for: TarwinCall.fileWriteMemory), 7)
+    XCTAssertEqual(calls.argumentCount(for: TarwinCall.fileUnlock), 3)
+    XCTAssertEqual(calls.argumentCount(for: TarwinCall.fileInfo), 2)
+    XCTAssertNil(calls.argumentCount(for: TarwinCall.fileOpen))
+
+    // Arity and unknown numbers.
+    XCTAssertEqual(invoke(TarwinCall.fileRead, []).code, 1)
+    XCTAssertEqual(invoke(TarwinCall.fileOpen, [1, 2, 3, 4]).code, 10)
+
+    // Preflight ordering and rights: read needs Read(4), write needs Write(8).
+    XCTAssertEqual(invoke(TarwinCall.fileRead, [11, 0, 0x2000, 2, 22, 33]).status, 0)
+    XCTAssertEqual(calls.context.preflights.last?.0, 11)
+    XCTAssertEqual(calls.context.preflights.last?.1, 4)
+    XCTAssertEqual(calls.context.preflights.last?.2, 22)
+    XCTAssertEqual(invoke(TarwinCall.fileWrite, [11, 0, 0x2000, 2, 22, 33]).status, 0)
+    XCTAssertEqual(calls.context.preflights.last?.1, 8)
+    calls.context.preflightOutcome = .accessDenied
+    XCTAssertEqual(invoke(TarwinCall.fileRead, [11, 0, 0x2000, 2, 22, 33]).code, 4)
+    calls.context.preflightOutcome = nil
+    XCTAssertEqual(calls.context.ios.count, 2)
+
+    // Scatter array validation: cap and range.
+    XCTAssertEqual(invoke(TarwinCall.fileRead, [11, 0, 0x2000, 1025, 22, 33]).code, 1)
+    XCTAssertEqual(invoke(TarwinCall.fileRead, [11, 0, 0xFFF8, 2, 22, 33]).code, 1)
+    XCTAssertEqual(calls.context.ios.count, 2)
+    // Zero count at any pointer passes the range check and reaches the boundary.
+    XCTAssertEqual(invoke(TarwinCall.fileRead, [11, 0, 0, 0, 22, 33]).status, 0)
+
+    // Io fields pass through in order; append marker preserved.
+    XCTAssertEqual(invoke(TarwinCall.fileWrite, [11, UInt64.max, 0x2000, 3, 22, 33]).status, 0)
+    let io = calls.context.ios.last!
+    XCTAssertEqual(io.0, 11)
+    XCTAssertEqual(io.1, UInt64.max)
+    XCTAssertEqual(io.2, 0x2000)
+    XCTAssertEqual(io.3, 3)
+    XCTAssertTrue(io.4)
+    XCTAssertEqual(io.5, 22)
+    XCTAssertEqual(io.6, 33)
+
+    // Memory I/O wire shape.
+    XCTAssertEqual(invoke(TarwinCall.fileReadMemory, [11, 99, 44, 8, 4096, 22, 33]).status, 0)
+    let mem = calls.context.memIos.last!
+    XCTAssertEqual(mem.0, 11)
+    XCTAssertEqual(mem.1, 99)
+    XCTAssertEqual(mem.2, 44)
+    XCTAssertEqual(mem.3, 8)
+    XCTAssertEqual(mem.4, 4096)
+    XCTAssertFalse(mem.5)
+    XCTAssertEqual(mem.6, 22)
+    XCTAssertEqual(mem.7, 33)
+    // readMemory preflights the file with Read, writeMemory with Write.
+    XCTAssertEqual(calls.context.preflights.last?.1, 4)
+    XCTAssertEqual(invoke(TarwinCall.fileWriteMemory, [11, 0, 44, 0, 1, 22, 33]).status, 0)
+    XCTAssertEqual(calls.context.preflights.last?.1, 8)
+
+    // Control calls: sync options validation, allocate flags, lock mode.
+    XCTAssertEqual(invoke(TarwinCall.fileSync, [11, 2, 22, 33]).code, 1)
+    XCTAssertEqual(invoke(TarwinCall.fileSync, [11, 1, 22, 33]).status, 0)
+    XCTAssertEqual(invoke(TarwinCall.fileAllocate, [11, 0, 4096, 4, 22, 33]).code, 1)
+    XCTAssertEqual(invoke(TarwinCall.fileAllocate, [11, 0, 4096, 3, 22, 33]).status, 0)
+    XCTAssertEqual(invoke(TarwinCall.fileLock, [11, 0, 0, 2, 22, 33]).code, 1)
+    XCTAssertEqual(invoke(TarwinCall.fileLock, [11, 0, 0, 1, 22, 33]).status, 0)
+    XCTAssertEqual(invoke(TarwinCall.fileResize, [11, 8192, 22, 33]).status, 0)
+    XCTAssertEqual(invoke(TarwinCall.fileClone, [11, 55, 22, 33]).status, 0)
+    XCTAssertEqual(invoke(TarwinCall.fileUnlock, [11, 0, 4096]).status, 0)
+    // Resize/clone/allocate preflight Write; sync/lock/unlock need no right bit.
+    XCTAssertEqual(calls.context.controls.count, 6)
+    XCTAssertEqual(calls.context.controls[5].0, TarwinCall.fileUnlock)
+
+    // Info: range validation then boundary write.
+    XCTAssertEqual(invoke(TarwinCall.fileInfo, [11, 0xFFF0]).code, 1)
+    XCTAssertEqual(invoke(TarwinCall.fileInfo, [11, 0x2000]).status, 0)
+    XCTAssertEqual(calls.context.infos.last?.0, 11)
+    XCTAssertEqual(calls.context.infos.last?.1, 0x2000)
+
+    // Outcome mapping.
+    for (failure, code) in [(FileIoOutcome.invalidArgument, UInt32(1)), (.invalidHandle, 2),
+        (.wrongType, 3), (.accessDenied, 4), (.outOfRange, 6), (.busy, 22),
+        (.cancelled, 26), (.noSpace, 31), (.quotaExceeded, 32), (.unsupported, 10),
+        (.internalError, 90)] {
+      calls.context.ioOutcome = failure
+      XCTAssertEqual(invoke(TarwinCall.fileRead, [11, 0, 0x2000, 1, 22, 33]).code, code)
+    }
+    calls.context.ioOutcome = .submitted
+    for (failure, code) in [(FileIoOutcome.busy, UInt32(22)), (.unsupported, 10), (.invalidHandle, 2)] {
+      calls.context.controlOutcome = failure
+      XCTAssertEqual(invoke(TarwinCall.fileResize, [11, 1, 22, 33]).code, code)
+    }
+  }
 }
+
 
 
 
