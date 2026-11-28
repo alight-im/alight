@@ -40,6 +40,10 @@ public struct UdpEndpoint: Equatable {
   public var peer: [UInt8] = []
   public var peerPort: UInt16 = 0
   public var interfaceId: UInt64 = 0
+  /// Multicast groups joined on this endpoint, in join order. Membership
+  /// widens delivery: a datagram whose destination is a joined group
+  /// matches even when the local binding names a unicast address.
+  public internal(set) var groups: [[UInt8]] = []
   public internal(set) var receives: [RegisteredReceive] = []
   public internal(set) var first: Int = 0
   public internal(set) var count: Int = 0
@@ -86,10 +90,40 @@ public struct UdpEndpoint: Equatable {
   func matches(_ d: Datagram, _ bytes: [UInt8], _ iface: UInt64) -> Bool {
     let width = d.family == .v4 ? 4 : 16
     let start = d.family == .v4 ? 12 : 8
+    let destination = Array(bytes[(start + width)..<(start + 2 * width)])
+    let multicast =
+      d.family == .v4 ? destination[0] & 0xf0 == 0xe0 : destination[0] == 0xff
+    // Multicast delivery always requires membership, bound or not: the
+    // group join is the receiver's only declaration of interest, matching
+    // IP_ADD_MEMBERSHIP semantics. Unicast falls to the local binding.
+    let localMatch =
+      multicast
+      ? groups.contains(destination)
+      : addressMatches(bytes, start + width, width, local) || groups.contains(destination)
     return d.family == family && d.destinationPort == port
       && (interfaceId == 0 || interfaceId == iface) && (peerPort == 0 || peerPort == d.sourcePort)
       && addressMatches(bytes, start, width, peer)
-      && addressMatches(bytes, start + width, width, local)
+      && localMatch
+  }
+  /// Join a multicast group. The address must be multicast for the endpoint
+  /// family — 224/4 for IPv4, ff00/8 for IPv6 — and joins are idempotent.
+  /// The owner reports membership on the wire (IGMP/MLD) separately.
+  @discardableResult public mutating func join(_ group: [UInt8]) -> Bool {
+    let width = family == .v4 ? 4 : 16
+    guard group.count == width, !closed else { return false }
+    let multicast =
+      family == .v4 ? group[0] & 0xf0 == 0xe0 : group[0] == 0xff
+    guard multicast else { return false }
+    if groups.contains(group) { return true }
+    guard groups.count < 64 else { return false }
+    groups.append(group)
+    return true
+  }
+  /// Leave a joined group. Leaving a group never joined is a no-op success.
+  @discardableResult public mutating func leave(_ group: [UInt8]) -> Bool {
+    guard let i = groups.firstIndex(of: group) else { return true }
+    groups.remove(at: i)
+    return true
   }
 
   public mutating func shutdown(_ cancel: (RegisteredReceive) -> Void) {
