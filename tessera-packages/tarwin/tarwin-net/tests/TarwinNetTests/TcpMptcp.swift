@@ -1,0 +1,218 @@
+import XCTest
+
+@testable import TarwinNet
+
+final class TcpMptcpTests: XCTestCase {
+  private let responderKey: UInt64 = 0xaaaa_bbbb_cccc_dddd
+  private func mpSynAck() -> [UInt8] {
+    // SYN/ACK with MSS + MP_CAPABLE (responder key)
+    let body = MpCapable(
+      version: 1, flags: MpCapable.flagHmacSha256, senderKey: responderKey, receiverKey: nil,
+      dataLevelLength: nil
+    ).encode(role: .synAck, checksum: false)
+    var options: [UInt8] = [2, 4, 5, 0xb4]
+    options += [30, UInt8(2 + body.count)] + body
+    // pad to 4-byte alignment: 4 + 12 = 16 already aligned
+    return wire(70, [], flags: 18, options: options, ack: 1001, window: 60000)
+  }
+  private final class Box {
+    var connection: TcpConnection?
+    var synOut: [UInt8] = []
+  }
+  private func open(_ box: Box, multipathKey: UInt64?) {
+    let synAckBytes = mpSynAck()
+    let synAck = tcpSegment(synAckBytes)!
+    let path = TcpPath(
+      local: synAck.destination, remote: synAck.source, localPort: synAck.destinationPort,
+      remotePort: synAck.sourcePort, mtu: 1500)!
+    box.connection = TcpConnection(
+      path: path, initialSequence: 1000, receiveBytes: 4096, retries: 3,
+      multipathKey: multipathKey)!
+    XCTAssertTrue(box.connection?.connect(at: 0) { box.synOut = $0; return true } == true)
+    XCTAssertTrue(box.connection?.input(synAck, at: 1) { _ in true } == true)
+  }
+
+  func testSynCarriesMpCapableWhenNegotiating() {
+    let box = Box()
+    open(box, multipathKey: 0x1111_2222_3333_4444)
+    guard let syn = tcpSegment(box.synOut) else { return XCTFail("syn decode") }
+    XCTAssertEqual(syn.options.multipath.count, 1)
+    XCTAssertEqual(syn.options.multipath[0].subtype, 0)
+    let capable = MpCapable.decode(syn.options.multipath[0].body)
+    XCTAssertEqual(capable?.version, 1)
+    XCTAssertNotNil(capable)
+  }
+
+  func testHandshakeNegotiatesAndThirdAckCarriesBothKeys() {
+    let box = Box()
+    open(box, multipathKey: 0x1111_2222_3333_4444)
+    guard box.connection != nil else { return XCTFail() }
+    XCTAssertEqual(box.connection?.multipathOutcome, .capable(checksum: false))
+    // the pure ACK completing the handshake carries the negotiated option
+    var ackOut: [UInt8] = []
+    XCTAssertTrue(box.connection?.pump(at: 2) { ackOut = $0; return true } == true)
+    guard !ackOut.isEmpty, let ack = tcpSegment(ackOut) else {
+      return XCTFail("no handshake ack emitted")
+    }
+    let mp = ack.options.multipath.first(where: { $0.subtype == 0 })
+    XCTAssertNotNil(mp)
+    guard let body = mp?.body, let capable = MpCapable.decode(body) else {
+      return XCTFail("no MP_CAPABLE in third ack")
+    }
+    XCTAssertEqual(capable.senderKey, 0x1111_2222_3333_4444)
+    XCTAssertEqual(capable.receiverKey, responderKey)
+    // exactly one such option, exactly once: a later pure ack carries none
+    var later: [[UInt8]] = []
+    _ = box.connection?.pump(at: 3) { later.append($0); return true }
+    for bytes in later {
+      if let seg = tcpSegment(bytes) {
+        XCTAssertTrue(seg.options.multipath.isEmpty)
+      }
+    }
+  }
+
+  func testNoMultipathKeyNoOptionsAnywhere() {
+    let box = Box()
+    open(box, multipathKey: nil)
+    guard box.connection != nil else { return XCTFail() }
+    guard let syn = tcpSegment(box.synOut) else { return XCTFail() }
+    XCTAssertTrue(syn.options.multipath.isEmpty)
+    XCTAssertNil(box.connection?.multipathOutcome)
+    var ackOut: [UInt8] = []
+    _ = box.connection?.pump(at: 2) { ackOut = $0; return true }
+    if !ackOut.isEmpty, let ack = tcpSegment(ackOut) {
+      XCTAssertTrue(ack.options.multipath.isEmpty)
+    }
+  }
+
+  func testPlainSynAckAnswerFallsBackSilently() {
+    // responder answers without MP_CAPABLE: fallback, connection still works
+    let synAckBytes = wire(70, [], flags: 18, options: [2, 4, 5, 0xb4], ack: 1001, window: 60000)
+    let synAck = tcpSegment(synAckBytes)!
+    let path = TcpPath(
+      local: synAck.destination, remote: synAck.source, localPort: synAck.destinationPort,
+      remotePort: synAck.sourcePort, mtu: 1500)!
+    var c = TcpConnection(
+      path: path, initialSequence: 1000, receiveBytes: 4096, retries: 3,
+      multipathKey: 0x1111_2222_3333_4444)!
+    XCTAssertTrue(c.connect(at: 0) { _ in true })
+    XCTAssertTrue(c.input(synAck, at: 1) { _ in true })
+    XCTAssertEqual(c.multipathOutcome, .fallback)
+    // data still flows as plain TCP
+    var sent = 0
+    let n = c.write([UInt8](repeating: 7, count: 1460)[...], at: 2) { _ in sent += 1; return true }
+    XCTAssertEqual(n, 1460)
+    XCTAssertEqual(sent, 1)
+  }
+}
+
+final class TcpMptcpPassiveTests: XCTestCase {
+  private let local: [UInt8] = [192, 0, 2, 2], peer: [UInt8] = [192, 0, 2, 1]
+  private let port: UInt16 = 713
+  private let initiatorKey: UInt64 = 0x1111_2222_3333_4444
+  private let responderKey: UInt64 = 0xaaaa_bbbb_cccc_dddd
+
+  private func mpOption(_ body: [UInt8]) -> [UInt8] {
+    [30, UInt8(2 + body.count)] + body
+  }
+  private func synOption() -> [UInt8] {
+    let body = MpCapable(
+      version: 1, flags: MpCapable.flagHmacSha256, senderKey: nil, receiverKey: nil,
+      dataLevelLength: nil
+    ).encode(role: .syn, checksum: false)
+    return mpOption(body)
+  }
+  private func listener(multipath: Bool) -> TcpListener {
+    TcpListener(
+      serverEntitled: true, local: local, port: port, interface: 7, epoch: 9, backlog: 4,
+      receiveBytes: 4096,
+      multipathKeys: multipath ? { [responderKey] in responderKey } : nil)!
+  }
+  private func paths() -> (TcpPath, TcpPath) {
+    (
+      TcpPath(local: local, remote: peer, localPort: port, remotePort: 30, mtu: 1500)!,
+      TcpPath(local: peer, remote: local, localPort: 30, remotePort: port, mtu: 1500)!
+    )
+  }
+  private func input(
+    _ l: inout TcpListener, _ packet: TcpSegment, path: TcpPath, at now: UInt64,
+    emitted: inout [[UInt8]]
+  ) -> Bool {
+    if case .established = l.input(
+      packet, path: path, interface: 7, epoch: 9, at: now, permit: { _ in true },
+      initial: { (77, nil) }, canPromote: { true },
+      emit: { _, b in emitted.append(b); return true })
+    {
+      return true
+    }
+    return false
+  }
+
+  func testSynAckAnswersMpCapableWithResponderKey() {
+    var l = listener(multipath: true)
+    let (out, back) = paths()
+    var emitted: [[UInt8]] = []
+    let syn = tcpSegment(back.encode(10, 0, 2, 4096, synOption(), []))!
+    XCTAssertFalse(input(&l, syn, path: out, at: 1, emitted: &emitted))
+    XCTAssertEqual(emitted.count, 1)
+    guard let synAck = tcpSegment(emitted[0]) else { return XCTFail() }
+    let mp = synAck.options.multipath.first(where: { $0.subtype == 0 })
+    XCTAssertNotNil(mp)
+    guard let body = mp?.body, let capable = MpCapable.decode(body) else {
+      return XCTFail("no MP_CAPABLE in SYN/ACK")
+    }
+    XCTAssertEqual(capable.senderKey, responderKey)
+    XCTAssertNil(capable.receiverKey)
+  }
+
+  func testEstablishedConnectionNegotiatesCapable() {
+    var l = listener(multipath: true)
+    let (out, back) = paths()
+    var emitted: [[UInt8]] = []
+    let syn = tcpSegment(back.encode(10, 0, 2, 4096, synOption(), []))!
+    _ = input(&l, syn, path: out, at: 1, emitted: &emitted)
+    // third ACK: both keys, negotiated flags
+    let ackBody = MpCapable(
+      version: 1, flags: MpCapable.flagHmacSha256, senderKey: initiatorKey,
+      receiverKey: responderKey, dataLevelLength: nil
+    ).encode(role: .ack, checksum: false)
+    let ack = tcpSegment(back.encode(11, 78, 16, 4096, mpOption(ackBody), []))!
+    XCTAssertTrue(input(&l, ack, path: out, at: 2, emitted: &emitted))
+  }
+
+  func testPlainSynGetsPlainSynAck() {
+    var l = listener(multipath: true)
+    let (out, back) = paths()
+    var emitted: [[UInt8]] = []
+    let syn = tcpSegment(back.encode(10, 0, 2, 4096, [], []))!
+    XCTAssertFalse(input(&l, syn, path: out, at: 1, emitted: &emitted))
+    guard let synAck = tcpSegment(emitted[0]) else { return XCTFail() }
+    XCTAssertTrue(synAck.options.multipath.isEmpty)
+  }
+
+  func testDisabledListenerNeverAnswersMultipath() {
+    var l = listener(multipath: false)
+    let (out, back) = paths()
+    var emitted: [[UInt8]] = []
+    let syn = tcpSegment(back.encode(10, 0, 2, 4096, synOption(), []))!
+    XCTAssertFalse(input(&l, syn, path: out, at: 1, emitted: &emitted))
+    guard let synAck = tcpSegment(emitted[0]) else { return XCTFail() }
+    XCTAssertTrue(synAck.options.multipath.isEmpty)
+  }
+
+  func testAckWithWrongReceiverKeyFallsBackButPromotes() {
+    var l = listener(multipath: true)
+    let (out, back) = paths()
+    var emitted: [[UInt8]] = []
+    let syn = tcpSegment(back.encode(10, 0, 2, 4096, synOption(), []))!
+    _ = input(&l, syn, path: out, at: 1, emitted: &emitted)
+    // wrong receiver key echo: negotiation fails, but the TCP connection
+    // itself still promotes (fallback is plain TCP, not a reset)
+    let badAck = MpCapable(
+      version: 1, flags: MpCapable.flagHmacSha256, senderKey: initiatorKey,
+      receiverKey: 0xdead, dataLevelLength: nil
+    ).encode(role: .ack, checksum: false)
+    let ack = tcpSegment(back.encode(11, 78, 16, 4096, mpOption(badAck), []))!
+    XCTAssertTrue(input(&l, ack, path: out, at: 2, emitted: &emitted))
+  }
+}

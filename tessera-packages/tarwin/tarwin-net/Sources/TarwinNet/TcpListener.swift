@@ -4,6 +4,8 @@ struct TcpPeerSyn {
   /// field — RFC 9768 Table 2 server inputs.
   let ace: UInt8
   let mark: IpEcn
+  /// The SYN's MP_CAPABLE body exactly as offered, for responder validation.
+  let mpSynBody: [UInt8]?
   init(_ p: TcpSegment) {
     sequence = p.sequence
     window = p.window
@@ -13,21 +15,26 @@ struct TcpPeerSyn {
     sack = p.options.sackPermitted
     ace = aceValue(ae: p.ae, cwr: p.flags & 0x80 != 0, ece: p.flags & 0x40 != 0)
     mark = p.ecn
+    mpSynBody = p.options.multipath.first(where: { $0.subtype == 0 }).map { Array($0.body) }
   }
   /// When the server is AccECN-capable and the SYN requested it, the
   /// SYN/ACK answers with the Table 2 reflection of the SYN's IP-ECN field.
   func reply(
-    path: TcpPath, sequence local: UInt32, capacity: Int, stamp: UInt32?, accurate: Bool = false
+    path: TcpPath, sequence local: UInt32, capacity: Int, stamp: UInt32?, accurate: Bool = false,
+    mpBody: [UInt8]? = nil
   ) -> [UInt8] {
     let answer = accurate ? AccEcnNegotiation.serverAnswer(synAce: ace, synMark: mark, accurate: true) : 0
     let offer = accurate && ace == 0b111
     let ecnFlags: UInt8 =
       offer ? (answer & 2 != 0 ? TcpEcnBit.cwr : 0) | (answer & 1 != 0 ? TcpEcnBit.ece : 0) : 0
+    var options = tcpSynOptions(
+      path, sack: sack, shift: scale == nil ? nil : tcpWindowShift(capacity),
+      timestamp: timestamp == nil ? nil : stamp, echo: timestamp ?? 0)
+    if let mpBody {
+      options += [30, UInt8(2 + mpBody.count)] + mpBody
+    }
     return path.encode(
-      local, sequence &+ 1, 18 | ecnFlags, UInt32(min(capacity, 65535)),
-      tcpSynOptions(
-        path, sack: sack, shift: scale == nil ? nil : tcpWindowShift(capacity),
-        timestamp: timestamp == nil ? nil : stamp, echo: timestamp ?? 0), [],
+      local, sequence &+ 1, 18 | ecnFlags, UInt32(min(capacity, 65535)), options, [],
       ae: offer && answer & 4 != 0)
   }
 }
@@ -35,9 +42,12 @@ private struct HalfOpen {
   let path: TcpPath, peer: TcpPeerSyn, sequence: UInt32, offset: UInt32?, expires: UInt64
   var retryAt: UInt64, rto: UInt64 = 1_000_000_000, sent = false
   var accurate = false
+  var mpResponder: MpResponder?
   func response(_ capacity: Int, now: UInt64) -> [UInt8] {
     let ts = offset.map { $0 &+ UInt32(truncatingIfNeeded: now / 1_000_000) }
-    return peer.reply(path: path, sequence: sequence, capacity: capacity, stamp: ts, accurate: accurate)
+    return peer.reply(
+      path: path, sequence: sequence, capacity: capacity, stamp: ts, accurate: accurate,
+      mpBody: mpResponder?.synAckOptionBody())
   }
 }
 public enum TcpListenInput: ~Copyable {
@@ -58,9 +68,14 @@ public struct TcpListener: ~Copyable {
     guard !closed, !entries.isEmpty else { return nil }
     return entries.map { min($0.retryAt, $0.expires) }.min()
   }
+  /// Per-connection responder keys. nil disables multipath entirely — SYNs
+  /// offering MP_CAPABLE are answered as plain TCP. The closure must draw
+  /// fresh unpredictable key material per call (same entropy class as ISS).
+  private let multipathKeys: (() -> UInt64)?
   public init?(
     serverEntitled: Bool, local: [UInt8], port: UInt16, interface: UInt64, epoch: UInt64,
-    backlog: Int, receiveBytes: Int, control: TcpControlLaw = .bbr
+    backlog: Int, receiveBytes: Int, control: TcpControlLaw = .bbr,
+    multipathKeys: (() -> UInt64)? = nil
   ) {
     guard serverEntitled, local.count == 4 || local.count == 16, port != 0, interface != 0,
       epoch != 0,
@@ -73,6 +88,7 @@ public struct TcpListener: ~Copyable {
     limit = backlog
     capacity = receiveBytes
     self.control = control
+    self.multipathKeys = multipathKeys
     entries.reserveCapacity(backlog)
   }
   public mutating func close() {
@@ -131,10 +147,16 @@ public struct TcpListener: ~Copyable {
         else { return .ignored }
       }
       guard canPromote() else { return .full }
+      var responder = e.mpResponder
+      if responder != nil {
+        let body = p.options.multipath.first(where: { $0.subtype == 0 })?.body
+        responder?.receiveAck(body)
+      }
       guard
         var c = TcpConnection(
           accepted: path, localNext: p.ack, peer: e.peer, capacity: capacity,
-          timestampOffset: e.offset, now: now, control: control), c.input(p, at: now, admit: { _ in true })
+          timestampOffset: e.offset, now: now, control: control,
+          multipathResponder: responder), c.input(p, at: now, admit: { _ in true })
       else { return .ignored }
       entries.remove(at: i)
       return .established(c)
@@ -142,11 +164,14 @@ public struct TcpListener: ~Copyable {
     guard p.flags & 0x3f == 2, p.payload.isEmpty else { return .ignored }
     guard entries.count < limit else { return .full }
     let (iss, ts) = initial()
+    var responder = multipathKeys.flatMap { MpResponder(key: $0()) }
+    let syn = TcpPeerSyn(p)
+    responder?.receiveSyn(syn.mpSynBody?[...])
     entries.append(
       HalfOpen(
-        path: path, peer: TcpPeerSyn(p), sequence: iss,
+        path: path, peer: syn, sequence: iss,
         offset: p.options.timestamp == nil ? nil : ts, expires: tcpLater(now, 60_000_000_000),
-        retryAt: now, accurate: control == .prague))
+        retryAt: now, accurate: control == .prague, mpResponder: responder))
     reply(entries.count - 1, now: now, emit: emit)
     return .pending
   }
