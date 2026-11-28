@@ -78,7 +78,7 @@ public struct VirtioGPU {
       guard let command = gatherDeviceRequest(segments, host.readByte) else { return .invalid }
       let reply: [UInt8]
       if queue == 1 {
-        guard let cursor = cursorReply(command, controller: controller, host: host) else {
+        guard let cursor = cursorReply(command, controller: &controller, host: host) else {
           return .invalid
         }
         reply = cursor
@@ -112,7 +112,7 @@ public struct VirtioGPU {
 /// fields exactly as virtio requires. Host cursor operations are synchronous
 /// and ownership stays with the VM-scoped display service.
 private func cursorReply(
-  _ command: [UInt8], controller: DisplayController, host: any VirtioGPUHost
+  _ command: [UInt8], controller: inout DisplayController, host: any VirtioGPUHost
 ) -> [UInt8]? {
   guard command.count >= 24 else { return nil }
   guard command.count == 56,
@@ -129,7 +129,9 @@ private func cursorReply(
   let x = vword(command, 28, 4)
   let y = vword(command, 32, 4)
   if operation == 0x301 {
-    return gpuReply(host.moveCursor(surface, x: x, y: y) ? 0x1100 : 0x1200, command)
+    let moved = host.moveCursor(surface, x: x, y: y)
+    if moved { controller.hostDisplayStateCommitted = true }
+    return gpuReply(moved ? 0x1100 : 0x1200, command)
   }
   guard vword(command, 52, 4) == 0 else { return gpuReply(0x1205, command) }
   let resource = vword(command, 40, 4)
@@ -139,6 +141,7 @@ private func cursorReply(
   let updated = host.updateCursor(
     surface, image: image.image, x: x, y: y,
     hotX: vword(command, 44, 4), hotY: vword(command, 48, 4))
+  if updated { controller.hostDisplayStateCommitted = true }
   return gpuReply(updated ? 0x1100 : 0x1200, command)
 }
 
@@ -260,6 +263,50 @@ private final class GpuBackend: VirtioPCIBackend {
     guard offset == 4, width == 4, value <= UInt64(UInt32.max) else { return false }
     events &= ~UInt32(value)
     return true
+  }
+
+  // The host display service's half is not part of a queue record: an
+  // image's pixels are copies a guest can diverge from their backing memory
+  // after every transfer, so no later device state reconstructs them, and a
+  // committed scanout or cursor position is the service's state alone. The
+  // exact conservative boundary, as for sound (VM-067), is the machine on
+  // which the service can hold nothing: no image exists and no scanout or
+  // cursor command has committed. The record then carries the transport
+  // queues and the pending display-information events, which are the whole
+  // guest-visible state of such a device.
+  func stoppedState() -> [UInt8]? {
+    guard controller.images.isEmpty, !controller.hostDisplayStateCommitted,
+      stoppedMasterMatches(master, function: function)
+    else { return nil }
+    var out = StateWriter()
+    out.put(counted: encodeQueues(pumps, master: master))
+    out.put(UInt64(events), 4)
+    return out.bytes
+  }
+
+  func restoreStoppedState(_ bytes: [UInt8], queues: [SplitQueueLayout]) -> Bool {
+    var input = StateReader(bytes)
+    let positions = input.counted()
+    let recordedEvents = input.take(4)
+    // Only the display-information bit exists in this profile's events; a
+    // record carrying any other bit is not one this device could produce.
+    guard input.finished, recordedEvents & ~1 == 0, controller.images.isEmpty,
+      !controller.hostDisplayStateCommitted, pumps.allSatisfy({ $0 == nil }),
+      let decoded = decodeQueues(positions, count: 2, layouts: queues),
+      stoppedMasterMatches(decoded.master, function: function)
+    else { return false }
+    for (queue, position) in decoded.queues.enumerated() {
+      guard let position else { continue }
+      guard pin(queue: queue, layout: queues[queue]) else {
+        _ = reset()
+        return false
+      }
+      pumps[queue]?.nextAvail = position.nextAvail
+      pumps[queue]?.nextUsed = position.nextUsed
+      pumps[queue]?.broken = position.broken
+    }
+    events = UInt32(truncatingIfNeeded: recordedEvents)
+    return setBusMaster(decoded.master)
   }
 
   func inject(message: UInt64, data: UInt32) -> Bool {
