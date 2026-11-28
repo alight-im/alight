@@ -177,3 +177,84 @@ public struct MpResponder {
     return TarwinNet.mptcpToken(peerKey, sha256: TarwinNet.sha256)
   }
 }
+
+/// MP_JOIN initiation for an additional subflow (RFC 8684 §3.2): the
+/// initiator proves the session keys without re-exchanging them. The SYN
+/// carries the peer token (from the first subflow's negotiation) and a
+/// fresh nonce; the SYN/ACK HMAC proves the responder holds both keys;
+/// the final ACK carries the initiator's own proof. HMAC comparison is
+/// exact-wire — anything else is failure, and unlike MP_CAPABLE a failed
+/// join is a closed subflow, not a fallback: the RST is the caller's.
+public struct MpJoinHandshake {
+  public enum Outcome: Equatable {
+    case proposed
+    /// Authenticated: both sides proved key possession, nonces exchanged.
+    case joined(peerNonce: UInt32)
+    /// Authentication failed or the peer does not join: close the subflow.
+    case failed
+  }
+  public private(set) var outcome = Outcome.proposed
+  public let addressId: UInt8, backup: Bool
+  private let localKey: UInt64, peerKey: UInt64, peerToken: UInt32, nonce: UInt32
+  private var responderHmac: [UInt8]?
+
+  /// peerKey/peerToken come from the first subflow: the token validates
+  /// against the key exactly — composition must not mix sessions.
+  public init(
+    localKey: UInt64, peerKey: UInt64, peerToken: UInt32, nonce: UInt32,
+    addressId: UInt8, backup: Bool = false
+  ) {
+    self.localKey = localKey
+    self.peerKey = peerKey
+    self.peerToken = peerToken
+    self.nonce = nonce
+    self.addressId = addressId
+    self.backup = backup
+  }
+
+  public func synOptionBody() -> [UInt8] {
+    MpJoin(
+      backup: backup, addressId: addressId, receiverToken: peerToken, senderNonce: nonce,
+      truncatedHmac: []
+    ).encode(role: .syn)
+  }
+
+  /// Validate the SYN/ACK: the truncated HMAC must be exactly the proof
+  /// over both keys and nonces in the responder's order (key-B, key-A,
+  /// nonce-B, nonce-A per RFC 8684 §3.2). The responder's nonce is captured
+  /// for the ACK's own proof.
+  public mutating func receiveSynAck(_ body: ArraySlice<UInt8>?) {
+    guard outcome == .proposed else { return }
+    guard let body, let reply = MpJoin.decode(body), reply.truncatedHmac.count == 8,
+      let peerNonce = reply.senderNonce
+    else {
+      outcome = .failed
+      return
+    }
+    // Responder proof: HMAC(key=(B,A), msg=(nonce-B, nonce-A)) — here the
+    // responder is key-B/own and we are key-A/peer from its perspective.
+    let expect = mpJoinHmac(
+      ownKey: peerKey, peerKey: localKey, ownNonce: peerNonce, peerNonce: nonce,
+      sha256: TarwinNet.sha256)
+    guard expect.count >= 8, Array(expect[0..<8]) == reply.truncatedHmac else {
+      outcome = .failed
+      return
+    }
+    responderHmac = reply.truncatedHmac
+    outcome = .joined(peerNonce: peerNonce)
+  }
+
+  /// The final ACK: HMAC(key=(A,B), msg=(nonce-A, nonce-B)) truncated to
+  /// 160 bits — the initiator's proof.
+  public func ackOptionBody() -> [UInt8]? {
+    guard case .joined(let peerNonce) = outcome else { return nil }
+    let hmac = mpJoinHmac(
+      ownKey: localKey, peerKey: peerKey, ownNonce: nonce, peerNonce: peerNonce,
+      sha256: TarwinNet.sha256)
+    guard hmac.count >= 20 else { return nil }
+    return MpJoin(
+      backup: false, addressId: 0, receiverToken: nil, senderNonce: nil,
+      truncatedHmac: Array(hmac[0..<20])
+    ).encode(role: .ack)
+  }
+}
