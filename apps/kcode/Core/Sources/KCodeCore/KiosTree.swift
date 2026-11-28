@@ -209,7 +209,6 @@ public struct KiosTree: Sendable {
     jobs: Int? = nil, destination: Destination? = nil
   ) async throws -> [String] {
     let modules = Self.kiosModuleDirectory(in: sdk, for: destination)
-    try FileManager.default.createDirectory(at: modules, withIntermediateDirectories: true)
     let umbrella = try await umbrellaPackage(
       using: driver, excluding: excluding, including: including, toolchain: toolchain)
     var request = BuildRequest(package: umbrella.directory, configuration: configuration)
@@ -242,6 +241,11 @@ public struct KiosTree: Sendable {
     driver.console("Building \(umbrella.packages.count) packages as one graph")
     try await driver.build(request)
     let bin = try await driver.binPath(for: request)
+    // A compile that fails before this point must not leave an empty module
+    // directory behind: downstream builds would otherwise see an overlay-shaped
+    // SDK that cannot satisfy any Apple-framework replacement and silently
+    // compile against the platform modules instead.
+    try FileManager.default.createDirectory(at: modules, withIntermediateDirectories: true)
     for pattern in ["Modules", "."] {
       let source = pattern == "." ? bin : bin.appending(path: pattern, directoryHint: .isDirectory)
       guard FileManager.default.fileExists(atPath: source.path) else { continue }
