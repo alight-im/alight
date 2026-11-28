@@ -257,6 +257,23 @@ public struct MpPipe {
       }
     }
     if var machine = integrity[id] {
+      let failures = connection.drainMultipathChecksumFailures()
+      for _ in 0..<failures {
+        // RFC 8684 §3.7: contiguous single-subflow failure falls back;
+        // multi-subflow means MP_FAIL toward the peer. The position is
+        // the plane's current tip — exact DSN precision is the peer's
+        // retransmission problem, not the decision's.
+        switch machine.checksumFailure(at: plane.dataAck, singleSubflowContiguous: integrity.count == 1) {
+        case .none, .dssConfirmed:
+          break
+        case .infiniteMappingFallback, .sendFail:
+          controlEvents.append(.fail)
+        case .resetMiddleboxInterference:
+          controlEvents.append(.subflowReset(id: id, transient: false, reason: 1))
+          pending.removeValue(forKey: id)
+          removeSubflow(id)
+        }
+      }
       for fact in connection.drainMultipathAckFacts() {
         switch machine.acknowledgment(hasDataAck: fact.hasDataAck, forData: fact.forData) {
         case .none, .dssConfirmed:

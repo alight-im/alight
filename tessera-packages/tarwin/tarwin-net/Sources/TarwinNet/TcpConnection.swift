@@ -488,7 +488,7 @@ public struct TcpConnection: ~Copyable {
     {
       opts += [30, UInt8(2 + body.count)] + body
     } else if mpSendIdsn != 0, flags & 2 == 0,
-      let dss = dssBytes(seq: seq, payloadBytes: data.count, fin: flags & 1 != 0)
+      let dss = dssBytes(seq: seq, payloadBytes: data.count, fin: flags & 1 != 0, payload: data)
     {
       // DSS rides data and pure control segments alike: the data ack must
       // flow even when there is nothing to map. Option room is bounded —
@@ -544,7 +544,7 @@ public struct TcpConnection: ~Copyable {
   /// The DSS option bytes for an outgoing segment: mapping when it carries
   /// payload, always the current data acknowledgment. nil when the data
   /// plane is not armed.
-  private func dssBytes(seq: UInt32, payloadBytes: Int, fin: Bool = false) -> [UInt8]? {
+  private func dssBytes(seq: UInt32, payloadBytes: Int, fin: Bool = false, payload: [UInt8] = []) -> [UInt8]? {
     guard mpSendIdsn != 0 else { return nil }
     // The table is authoritative: first-subflow entries are linear because
     // start() made them so, not because the wire format cares.
@@ -560,12 +560,21 @@ public struct TcpConnection: ~Copyable {
     let length = entry.map { Int($0.length) } ?? (payloadBytes + (fin ? 1 : 0))
     let dataFin = entry?.fin ?? fin
     let ackNow = mpDataAckOverride ?? mpRecvTip
+    // RFC 8684 §3.3.1: when negotiated, every mapping carries the checksum
+    // of its pseudo-header and covered payload. Mappings never span
+    // segments in this implementation — the emitted payload IS the
+    // covered range, retransmissions included.
+    let checksum: UInt16? =
+      mpChecksum && mapping
+      ? mpDssChecksum(
+        dsn: dsn ?? 0, subflowSequence: seq, dataLevelLength: UInt16(length), payload: payload)
+      : nil
     let dss = DssOption(
       dataAck: ackNow,
       dataSequence: mapping ? dsn : nil,
       subflowSequence: mapping ? seq : nil,
       dataLevelLength: mapping ? UInt16(length) : nil,
-      checksum: nil, dataFin: mapping ? dataFin : false)
+      checksum: checksum, dataFin: mapping ? dataFin : false)
     // 64-bit widths once either space outgrows 32 bits; 32-bit otherwise.
     let ack64 = ackNow > UInt64(UInt32.max)
     let dsn64 = (dsn ?? 0) > UInt64(UInt32.max)
@@ -599,6 +608,24 @@ public struct TcpConnection: ~Copyable {
     }
     guard let mp = p.options.multipath.first(where: { $0.subtype == 2 }) else { return }
     guard let dss = DssOption.decode(mp.body, checksumNegotiated: mpChecksum) else { return }
+    // RFC 8684 §3.3.1: a checksum mismatch means middlebox corruption —
+    // the mapping must not ingest, and the failure surfaces for the
+    // session's fallback machine. The peer never gets a data ack for
+    // corrupt space, so honest peers retransmit; the MP_FAIL decision
+    // itself is the integrity machine's.
+    if mpChecksum, let dsn = dss.dataSequence, let ssn = dss.subflowSequence,
+      let length = dss.dataLevelLength, let wired = dss.checksum
+    {
+      let flags0 = mp.body.count > 1 ? mp.body[mp.body.index(mp.body.startIndex, offsetBy: 1)] : 0
+      let fullDsn =
+        flags0 & DssOption.flagDsn64 != 0 ? dsn : expandDss32(dsn, reference: mpRecvTip)
+      let expect = mpDssChecksum(
+        dsn: fullDsn, subflowSequence: ssn, dataLevelLength: length, payload: Array(p.payload))
+      if wired != expect {
+        mpChecksumFailures += 1
+        return
+      }
+    }
     // Widths come from the flags octet; 32-bit values widen against the
     // positions they acknowledge or map.
     let flags = mp.body.count > 1 ? mp.body[mp.body.index(mp.body.startIndex, offsetBy: 1)] : 0
@@ -739,6 +766,14 @@ public struct TcpConnection: ~Copyable {
   }
 
   private var mpAckFacts: [(hasDataAck: Bool, forData: Bool)] = []
+  /// Count of inbound DSS checksum failures since the last drain.
+  private var mpChecksumFailures = 0
+  /// Drain checksum failure count for the session integrity machine.
+  mutating func drainMultipathChecksumFailures() -> Int {
+    let out = mpChecksumFailures
+    mpChecksumFailures = 0
+    return out
+  }
   /// Drain acknowledgment facts for the fallback integrity machine.
   mutating func drainMultipathAckFacts() -> [(hasDataAck: Bool, forData: Bool)] {
     let out = mpAckFacts
