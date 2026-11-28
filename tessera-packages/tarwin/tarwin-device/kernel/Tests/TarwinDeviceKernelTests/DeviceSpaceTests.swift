@@ -495,6 +495,25 @@ final class DeviceSpaceTests: XCTestCase {
     XCTAssertEqual(driver.call(TarwinCall.deviceSlotReset, [slot, 1]).status, status(24))
     XCTAssertEqual(driver.call(TarwinCall.deviceSlotReset, [slot, 1]).status, 0)
     XCTAssertEqual(host.board.resetsStarted[node], 1)
+
+    // The two operations also exclude each other across asynchronous
+    // completion. A reset in flight keeps a power transition off the bus.
+    host.board.resetPolls[node] = 1
+    XCTAssertEqual(driver.call(TarwinCall.deviceSlotReset, [slot, 1]).status, status(24))
+    let powerWrites = host.board.powerWrites
+    XCTAssertEqual(driver.call(TarwinCall.deviceSlotSetPowerState, [slot, 3]).status, status(22))
+    XCTAssertEqual(host.board.powerWrites, powerWrites)
+    XCTAssertEqual(driver.call(TarwinCall.deviceSlotReset, [slot, 1]).status, 0)
+
+    // A power transition in flight blocks a reset even before its first
+    // completed write: the power-domain phase belongs to the same operation.
+    host.board.powerPolls[node] = 1
+    XCTAssertEqual(driver.call(TarwinCall.deviceSlotSetPowerState, [slot, 3]).status, status(24))
+    let resets = host.board.resetsStarted[node] ?? 0
+    XCTAssertEqual(driver.call(TarwinCall.deviceSlotReset, [slot, 1]).status, status(22))
+    XCTAssertEqual(host.board.resetsStarted[node], resets)
+    XCTAssertEqual(driver.call(TarwinCall.deviceSlotSetPowerState, [slot, 3]).status, 0)
+    XCTAssertEqual(driver.call(TarwinCall.deviceSlotReset, [slot, 1]).status, 0)
   }
 
   func testADeviceThatLeftTheMachineFaultsWithoutTouchingHardware() {

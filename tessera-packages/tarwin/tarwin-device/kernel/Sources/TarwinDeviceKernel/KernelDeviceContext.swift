@@ -333,9 +333,13 @@ extension KernelDeviceContext: SlotPowerContext {
       DeviceControlReply
   ) -> DeviceControlReply {
     let machine = calls.machine
-    return unsafe devices.pointee.withSlot(header) { lease, state, node, power, _ in
+    return unsafe devices.pointee.withSlot(header) { lease, state, node, power, reset in
       // A device that does not report D0 has no power states to move between.
       guard var controller = power else { return .completion(.unsupported) }
+      // Power and reset serialize across their asynchronous completion: a
+      // reset that is still in flight owns the function's configuration
+      // header, so no logical power transition may begin or continue.
+      guard reset.pending == nil else { return .completion(.busy) }
       var hardware = machine.controlHardware(of: node)
       let reply = visit(lease.epoch, state, node.device.powerStates, &controller, &hardware)
       power = controller
@@ -352,7 +356,11 @@ extension KernelDeviceContext: SlotResetContext {
       DeviceControlReply
   ) -> DeviceControlReply {
     let machine = calls.machine
-    return unsafe devices.pointee.withSlot(header) { lease, state, node, _, reset in
+    return unsafe devices.pointee.withSlot(header) { lease, state, node, power, reset in
+      // A pending logical power transition can be in its power-domain phase
+      // before the first bus write, so hardware evidence alone is too late.
+      // The serialized controllers are the exclusion evidence.
+      guard power?.pendingTarget == nil else { return .completion(.busy) }
       var hardware = machine.controlHardware(of: node)
       return visit(lease.epoch, state, &reset, &hardware)
     } ?? .fault
