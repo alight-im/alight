@@ -543,7 +543,7 @@ let elsewhere: [UInt64: UInt32] = [
   TarwinCall.handleClose: 1, TarwinCall.handleDuplicate: 2, TarwinCall.syncWait32: 3,
   TarwinCall.syncWake: 2, TarwinCall.timerSet: 6, TarwinCall.timerSetPeriodic: 7,
   TarwinCall.jobCreate: 2, TarwinCall.grantRequest: 8, TarwinCall.portWait: 4,
-  TarwinCall.objectSetName: 3, TarwinCall.memoryMap: 6,
+  TarwinCall.objectSetName: 3, TarwinCall.memoryMap: 6, TarwinCall.memoryProtect: 3,
 ]
 
 @Test func handleAndTimerCallsSendTheirWordsInOrder() throws {
@@ -582,13 +582,36 @@ let elsewhere: [UInt64: UInt32] = [
   }
 }
 
-@Test func writableExecutableMappingsNeverReachTheKernel() throws {
+@Test func writableExecutableProtectionIsTheKernelsEntitlementDecision() throws {
   try onEveryISA(raw: elsewhere) { tessera, seen in
-    refused {
+    seen.rawResult = CallResult(
+      status: UInt64(ErrorCode.notEntitled.rawValue) | 1 << 32, detail: 0x99)
+    let protection: Protection = [.read, .write, .execute]
+    var mapped: TesseraError?
+    do {
       _ = try tessera.memoryMap(
-        Handle(raw: 0x31), offset: 0, length: 1 << 16, protection: [.read, .write, .execute])
+        Handle(raw: 0x31), offset: 0, length: 1 << 16, protection: protection)
+    } catch let error as TesseraError { mapped = error } catch {
+      Issue.record("unexpected error \(error)")
     }
-    #expect(seen.raw.isEmpty)
+    #expect(mapped?.code == .notEntitled && mapped?.detail == 0x99)
+    #expect(seen.raw.count == 1)
+    #expect(seen.raw[0].number == TarwinCall.memoryMap)
+    #expect(
+      seen.raw[0].words == [
+        0x31, 0, 1 << 16, UInt64(protection.rawValue), 0, 0,
+      ])
+
+    var protected: TesseraError?
+    do {
+      try tessera.memoryProtect(base: 0x2000, length: 0x3000, protection: protection)
+    } catch let error as TesseraError { protected = error } catch {
+      Issue.record("unexpected error \(error)")
+    }
+    #expect(protected?.code == .notEntitled && protected?.detail == 0x99)
+    #expect(seen.raw.count == 2)
+    #expect(seen.raw[1].number == TarwinCall.memoryProtect)
+    #expect(seen.raw[1].words == [0x2000, 0x3000, UInt64(protection.rawValue)])
   }
 }
 
