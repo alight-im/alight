@@ -10,8 +10,8 @@ public struct EnergyClusterState: Equatable, Sendable {
   @_semantics("tarwin.context.any")
   public init() {
     reaction = ClusterThermalReaction(
-      level: .nominal, frequencyCeilingPpb: 1_000_000_000,
-      frequencyCeilingHz: UInt64.max, throttlePolicy: nil, placementHeadroom: true)
+      level: .nominal, measuredLevel: .nominal, frequencyCeilingPpb: 1_000_000_000,
+      frequencyCeilingHz: UInt64.max, throttlePolicy: nil, frequencyEnforced: false)
   }
 
   @_semantics("tarwin.context.any")
@@ -90,8 +90,12 @@ public struct SchedulerEnergyCoordinator: ~Copyable, @unchecked Sendable {
       let start = Int(domain.pointOffset)
       let end = start + Int(domain.pointCount)
       for point in start..<end {
-        guard unsafe points[point].hz != 0, points[point].capacity != 0 else { return nil }
-        if point != start, unsafe points[point - 1].hz >= points[point].hz { return nil }
+        guard unsafe points[point].hz != 0, unsafe points[point].capacity != 0 else { return nil }
+        if point != start {
+          let previousHz = unsafe points[point - 1].hz
+          let currentHz = unsafe points[point].hz
+          guard previousHz < currentHz else { return nil }
+        }
       }
       guard unsafe points[end - 1].hz == domain.maximumFrequencyHz else { return nil }
     }
@@ -100,7 +104,18 @@ public struct SchedulerEnergyCoordinator: ~Copyable, @unchecked Sendable {
     unsafe self.points = unsafe points
     self.ladder = ladder
     self.throttleWindowNS = throttleWindowNS
-    for index in states.indices { unsafe states[index] = EnergyClusterState() }
+    for index in states.indices {
+      var state = EnergyClusterState()
+      // A validated ladder's nominal rung is exactly full frequency with no
+      // runtime cap, so its ceiling is the domain maximum itself. Evidence is
+      // absent until the first accepted frequency point is observed.
+      state.apply(ClusterThermalReaction(
+        level: .nominal, measuredLevel: .nominal,
+        frequencyCeilingPpb: 1_000_000_000,
+        frequencyCeilingHz: unsafe domains[index].maximumFrequencyHz,
+        throttlePolicy: nil, frequencyEnforced: false))
+      unsafe states[index] = state
+    }
   }
 
   // Invariant: Reads only the count of the validated state buffer.
@@ -138,10 +153,31 @@ public struct SchedulerEnergyCoordinator: ~Copyable, @unchecked Sendable {
       runningSiblingJob: runningSiblingJob)
   }
 
+  /// Positive evidence that the cluster is at or below `ceilingHz` at `now`.
+  /// The accepted point must be one of the coordinated points, already in
+  /// effect, and no faster than the ceiling. A request attempt or refusal is
+  /// not evidence; neither is firmware's unknown pre-boot operating point.
+  // Invariant: `requestedPoint` is checked against the slice's count before
+  // the point is read. `state` is the validated pinned per-cluster slot.
+  @_semantics("tarwin.context.any")
+  private borrowing func frequencyEnforcementEvidence(
+    state: UnsafeMutablePointer<EnergyClusterState>,
+    points: UnsafeBufferPointer<FrequencyPoint>, ceilingHz: UInt64, now: UInt64
+  ) -> Bool {
+    guard let requested = unsafe state.pointee.frequencyControl.requestedPoint,
+      requested >= 0, requested < points.count,
+      unsafe state.pointee.frequencyControl.effectiveAt <= now
+    else { return false }
+    return unsafe points[requested].hz <= ceilingHz
+  }
+
   /// Run one frequency pass under the cluster's current thermal ceiling.
   /// Utilization measurement, QoS boost and work-interval demand remain
   /// tarwin-sched's; this composition supplies the validated coordinated
-  /// operating-point slice and the per-cluster control state.
+  /// operating-point slice and the per-cluster control state. The pass then
+  /// republishes frequency-enforcement evidence atomically with the reaction
+  /// under the same composition lock, so placement headroom is never derived
+  /// from a merely attempted frequency request.
   // Invariant: The state buffer was validated at initialization. Its base
   // address is advanced only by a cluster index below its count, and the
   // domain's point range was checked against `points` before either buffer
@@ -161,19 +197,29 @@ public struct SchedulerEnergyCoordinator: ~Copyable, @unchecked Sendable {
     guard let clusterPoints = unsafe coordinatedFrequencyPoints(domain, in: points) else {
       return nil
     }
-    let state = stateBase.advanced(by: Int(cluster))
-    return unsafe scheduler.runClusterFrequencyPass(
+    let state = unsafe stateBase.advanced(by: Int(cluster))
+    let ceiling = unsafe state.pointee.reaction.frequencyCeilingHz
+    let step = unsafe scheduler.runClusterFrequencyPass(
       cluster: cluster, now: now, utilizationSamples: utilizationSamples,
       workIntervalPpb: workIntervalPpb, points: clusterPoints,
-      thermalCeilingHz: state.pointee.reaction.frequencyCeilingHz,
+      thermalCeilingHz: ceiling,
       boostPolicy: boostPolicy, control: &state.pointee.frequencyControl,
       hardware: &hardware)
+    let enforced = unsafe frequencyEnforcementEvidence(
+      state: state, points: clusterPoints, ceilingHz: ceiling, now: now)
+    let reaction = unsafe state.pointee.reaction.withFrequencyEnforcement(enforced)
+    unsafe state.pointee.apply(reaction)
+    return step
   }
 
   /// React to one pressure report for one cluster. The new ceiling is stored
   /// before any frequency selection, the frequency hardware pass runs next,
-  /// and only after it are Background/Utility/UserInitiated runtime caps
-  /// installed in the cluster's run queues. The same ordering is used when
+  /// and only after the frequency step's positive evidence has been evaluated are
+  /// Background/Utility/UserInitiated runtime caps installed in the cluster's
+  /// run queues. When the evidence is absent, enforcement escalates one step
+  /// of section 26.4's order and the frequency pass runs again at the lower
+  /// ceiling; escalation is bounded by Critical and never changes the
+  /// measured, process-visible pressure. The same ordering is used when
   /// pressure recovers: raising frequency while the old class caps are still
   /// enforced can never exceed the old thermal permissions, and removing the
   /// caps then restores work without a second frequency request.
@@ -183,7 +229,8 @@ public struct SchedulerEnergyCoordinator: ~Copyable, @unchecked Sendable {
   /// or local-redispatch action required by tarwin-sched's cluster throttle.
   // Invariant: Combines the buffer use of `runFrequencyPass` with the
   // scheduler's `applyThermalThrottle` contract. The state mutation happens
-  // only through the validated per-cluster slot.
+  // only through the validated per-cluster slot. Escalation is bounded by the
+  // four-value pressure enum, so the loop is constant-work.
   @discardableResult
   @_semantics("tarwin.context.any")
   public borrowing func applyThermalPressure<Machine: SchedulerMachine, Hardware: SchedulerFrequencyHardware>(
@@ -198,21 +245,34 @@ public struct SchedulerEnergyCoordinator: ~Copyable, @unchecked Sendable {
       return nil
     }
     let domain = unsafe domains[Int(cluster)]
-    guard let reaction = clusterThermalReaction(
-      level: pressure, ladder: ladder, maximumFrequencyHz: domain.maximumFrequencyHz,
-      windowNS: throttleWindowNS)
-    else { return nil }
-    let state = stateBase.advanced(by: Int(cluster))
-    unsafe state.pointee.apply(reaction)
-    guard let frequencyStep = unsafe runFrequencyPass(
-      scheduler: scheduler, cluster: cluster, now: now,
-      utilizationSamples: utilizationSamples, workIntervalPpb: workIntervalPpb,
-      boostPolicy: boostPolicy, hardware: &hardware)
-    else { return nil }
-    let throttleStep = unsafe scheduler.applyThermalThrottle(
-      cluster: cluster, policy: reaction.throttlePolicy, now: now,
+    let state = unsafe stateBase.advanced(by: Int(cluster))
+    var enforcementLevel = pressure
+    var finalFrequencyStep: ClusterFrequencyStep?
+    while true {
+      guard let reaction = clusterThermalReaction(
+        level: enforcementLevel, ladder: ladder,
+        maximumFrequencyHz: domain.maximumFrequencyHz, windowNS: throttleWindowNS,
+        measuredLevel: pressure)
+      else { return nil }
+      unsafe state.pointee.apply(reaction)
+      guard let step = unsafe runFrequencyPass(
+        scheduler: scheduler, cluster: cluster, now: now,
+        utilizationSamples: utilizationSamples, workIntervalPpb: workIntervalPpb,
+        boostPolicy: boostPolicy, hardware: &hardware)
+      else { return nil }
+      finalFrequencyStep = step
+      let enforced = unsafe state.pointee.reaction.frequencyEnforced
+      if enforced || enforcementLevel == .nominal || enforcementLevel == .critical { break }
+      let next = thermalNextEnforcementPressure(after: enforcementLevel)
+      if next == enforcementLevel { break }
+      enforcementLevel = next
+    }
+    guard let frequencyStep = finalFrequencyStep else { return nil }
+    let finalReaction = unsafe state.pointee.reaction
+    let throttleStep = scheduler.applyThermalThrottle(
+      cluster: cluster, policy: finalReaction.throttlePolicy, now: now,
       reschedule: reschedule)
     return ThermalPressureOutcome(
-      reaction: reaction, frequencyStep: frequencyStep, throttleStep: throttleStep)
+      reaction: finalReaction, frequencyStep: frequencyStep, throttleStep: throttleStep)
   }
 }
