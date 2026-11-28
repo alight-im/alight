@@ -63,6 +63,7 @@ private final class MockContext: EndpointCallContext {
     headers.append(header)
     objects[header.pointee.koid] = UnsafePointer(header)
     guard let name = installHandle(UnsafePointer(header), rights: rights) else { return nil }
+    koidByHandle[name] = header.pointee.koid
     lastChildKoid = header.pointee.koid
     lastChildHandle = name
     return (header.pointee.koid, name)
@@ -70,9 +71,10 @@ private final class MockContext: EndpointCallContext {
 
   func retire(_ object: UnsafePointer<ObjectHeader>) {}
 
-  var completions: [(port: UInt64, key: UInt64, error: UInt64)] = []
+  var koidByHandle: [UInt64: UInt64] = [:]
+  var completions: [(port: UInt64, key: UInt64, error: UInt64, result0: UInt64)] = []
   func postCompletion(port: UInt64, key: UInt64, error: UInt64, result0: UInt64, result1: UInt64) {
-    completions.append((port, key, error))
+    completions.append((port, key, error, result0))
   }
 }
 
@@ -346,5 +348,178 @@ final class EndpointAcceptProviderTests: XCTestCase {
     let result = invoke(&provider, TarwinCall.endpointAccept, [created.first, 0x3000, 55, 77])
     XCTAssertNotEqual(result.status, 0)
     XCTAssertTrue(ctx.completions.isEmpty)
+  }
+}
+
+// MARK: - stream send/receive providers (copy-mode v1)
+
+final class EndpointStreamIoTests: XCTestCase {
+  private func netAddress(_ family: UInt32, _ port: UInt16, _ bytes: [UInt8]) -> [UInt8] {
+    var out = [UInt8](repeating: 0, count: 32)
+    out[0] = UInt8(family)
+    out[4] = UInt8(port & 0xff)
+    out[5] = UInt8(port >> 8)
+    for (i, b) in bytes.enumerated() { out[8 + i] = b }
+    return out
+  }
+
+  private func invoke(
+    _ provider: inout EndpointSyncCalls<MockContext>, _ number: UInt64, _ words: [UInt64]
+  ) -> CallResult {
+    words.withUnsafeBufferPointer { provider.invoke(number: number, words: $0) }
+  }
+
+  private func route(_ worker: NetWorker) {
+    for frame in worker.drainDriver() {
+      _ = worker.pump.publishLoopback(frame.bytes)
+    }
+  }
+
+  /// Encode a §2.1 Buffer vector: stride 24, address @0, length low-half @8.
+  private func vector(_ spans: [(UInt64, Int)]) -> [UInt8] {
+    var out: [UInt8] = []
+    for (address, length) in spans {
+      for j in 0..<8 { out.append(UInt8((address >> UInt64(j * 8)) & 0xff)) }
+      for j in 0..<8 { out.append(UInt8((UInt64(length) >> UInt64(j * 8)) & 0xff)) }
+      out.append(contentsOf: [UInt8](repeating: 0, count: 8))
+    }
+    return out
+  }
+
+  /// Establish a client/server stream pair entirely through the providers
+  /// and return both endpoint handles.
+  private func establishedPair(
+    _ provider: inout EndpointSyncCalls<MockContext>, _ ctx: MockContext
+  ) -> (client: UInt64, server: UInt64) {
+    let listener = invoke(&provider, TarwinCall.endpointCreate, [0, 0, 0])
+    ctx.userMemory[0x1000] = netAddress(0, 80, [127, 0, 0, 1])
+    _ = invoke(&provider, TarwinCall.endpointBind, [listener.first, 0x1000])
+    _ = invoke(&provider, TarwinCall.endpointListen, [listener.first, 8])
+    ctx.userMemory[0x3000] = [UInt8](repeating: 0, count: 32)
+    _ = invoke(&provider, TarwinCall.endpointAccept, [listener.first, 0x3000, 55, 77])
+    let client = invoke(&provider, TarwinCall.endpointCreate, [0, 0, 0])
+    ctx.userMemory[0x2000] = netAddress(0, 80, [127, 0, 0, 1])
+    _ = invoke(&provider, TarwinCall.endpointConnect, [client.first, 0x2000, 55, 98])
+    for tick: UInt64 in 1...15 {
+      ctx.worker.runPass(at: tick)
+      route(ctx.worker)
+    }
+    return (client.first, ctx.lastChildHandle)
+  }
+
+  func testSendReceiveAcrossEstablishedPair() {
+    let ctx = MockContext()
+    ctx.setup()
+    ctx.entitlements = (1 << 1) | (1 << 2)
+    var provider = EndpointSyncCalls(ctx)
+    let pair = establishedPair(&provider, ctx)
+    XCTAssertEqual(ctx.completions.count, 2)
+    ctx.completions.removeAll()
+
+    // receive submitted first on the server side: must wait for data
+    ctx.userMemory[0x5000] = [UInt8](repeating: 0, count: 64)
+    ctx.userMemory[0x6000] = vector([(0x5000, 32)])
+    let sub = invoke(&provider, TarwinCall.endpointReceive, [pair.server, 0x6000, 1, 0, 55, 201])
+    XCTAssertEqual(sub.status, 0)
+    // client sends "hello wire" split across two vector spans
+    let message = Array("hello wire".utf8)
+    ctx.userMemory[0x7000] = Array(message.prefix(5))
+    ctx.userMemory[0x7100] = Array(message.dropFirst(5))
+    ctx.userMemory[0x7200] = vector([(0x7000, 5), (0x7100, message.count - 5)])
+    let ssub = invoke(&provider, TarwinCall.endpointSend, [pair.client, 0x7200, 2, 0, 55, 202])
+    XCTAssertEqual(ssub.status, 0)
+
+    for tick: UInt64 in 20...40 {
+      ctx.worker.runPass(at: tick)
+      route(ctx.worker)
+    }
+    XCTAssertEqual(ctx.completions.count, 2)
+    guard let sendCompletion = ctx.completions.first(where: { $0.key == 202 }),
+      let receiveCompletion = ctx.completions.first(where: { $0.key == 201 })
+    else { return XCTFail("missing completions: \(ctx.completions)") }
+    XCTAssertEqual(sendCompletion.error, 0)
+    XCTAssertEqual(sendCompletion.result0, UInt64(message.count))
+    XCTAssertEqual(receiveCompletion.error, 0)
+    XCTAssertEqual(receiveCompletion.result0, UInt64(message.count))
+    // vector-copy reassembly: both spans concatenated in order
+    XCTAssertEqual(Array(ctx.userMemory[0x5000]!.prefix(message.count)), message)
+  }
+
+  func testReverseDirectionAndWaitAll() {
+    let ctx = MockContext()
+    ctx.setup()
+    ctx.entitlements = (1 << 1) | (1 << 2)
+    var provider = EndpointSyncCalls(ctx)
+    let pair = establishedPair(&provider, ctx)
+    ctx.completions.removeAll()
+
+    // WaitAll receive of exactly the server's reply length: completes only
+    // when the full capacity is readable.
+    ctx.userMemory[0x5000] = [UInt8](repeating: 0, count: 64)
+    ctx.userMemory[0x6000] = vector([(0x5000, 12)])
+    _ = invoke(&provider, TarwinCall.endpointReceive, [pair.client, 0x6000, 1, 2, 55, 301])
+    // server replies "pong pong!!" (12 bytes)
+    let reply = Array("pong pong!!".utf8) + [UInt8]("!".utf8)
+    ctx.userMemory[0x7000] = reply
+    ctx.userMemory[0x7200] = vector([(0x7000, reply.count)])
+    _ = invoke(&provider, TarwinCall.endpointSend, [pair.server, 0x7200, 1, 0, 55, 302])
+    for tick: UInt64 in 20...45 {
+      ctx.worker.runPass(at: tick)
+      route(ctx.worker)
+    }
+    guard let receiveCompletion = ctx.completions.first(where: { $0.key == 301 }) else {
+      return XCTFail("no receive completion")
+    }
+    XCTAssertEqual(receiveCompletion.error, 0)
+    XCTAssertEqual(receiveCompletion.result0, 12)
+    XCTAssertEqual(Array(ctx.userMemory[0x5000]!.prefix(12)), Array(reply.prefix(12)))
+  }
+
+  func testSendOnUnboundEndpointIsBadState() {
+    let ctx = MockContext()
+    ctx.setup()
+    ctx.entitlements = (1 << 1) | (1 << 2)
+    var provider = EndpointSyncCalls(ctx)
+    let created = invoke(&provider, TarwinCall.endpointCreate, [0, 0, 0])
+    ctx.userMemory[0x7000] = [1, 2, 3]
+    ctx.userMemory[0x7200] = vector([(0x7000, 3)])
+    let result = invoke(&provider, TarwinCall.endpointSend, [created.first, 0x7200, 1, 0, 55, 401])
+    XCTAssertNotEqual(result.status, 0)
+  }
+
+  func testReceivePeekUnsupported() {
+    let ctx = MockContext()
+    ctx.setup()
+    ctx.entitlements = (1 << 1) | (1 << 2)
+    var provider = EndpointSyncCalls(ctx)
+    let pair = establishedPair(&provider, ctx)
+    ctx.userMemory[0x6000] = vector([(0x5000, 8)])
+    let result = invoke(&provider, TarwinCall.endpointReceive, [pair.client, 0x6000, 1, 1, 55, 402])
+    XCTAssertNotEqual(result.status, 0)
+  }
+
+  func testReceiveCompletesZeroOnOrderlyClose() {
+    let ctx = MockContext()
+    ctx.setup()
+    ctx.entitlements = (1 << 1) | (1 << 2)
+    var provider = EndpointSyncCalls(ctx)
+    let pair = establishedPair(&provider, ctx)
+    ctx.completions.removeAll()
+
+    ctx.userMemory[0x5000] = [UInt8](repeating: 0, count: 32)
+    ctx.userMemory[0x6000] = vector([(0x5000, 16)])
+    _ = invoke(&provider, TarwinCall.endpointReceive, [pair.server, 0x6000, 1, 0, 55, 501])
+    // client finishes its sending side: orderly close propagates
+    guard let clientKoid = ctx.koidByHandle[pair.client] else { return XCTFail("no client koid") }
+    XCTAssertTrue(ctx.worker.finishStream(clientKoid, at: 50))
+    for tick: UInt64 in 51...70 {
+      ctx.worker.runPass(at: tick)
+      route(ctx.worker)
+    }
+    guard let completion = ctx.completions.first(where: { $0.key == 501 }) else {
+      return XCTFail("no close completion")
+    }
+    XCTAssertEqual(completion.error, 0)
+    XCTAssertEqual(completion.result0, 0)
   }
 }
