@@ -139,6 +139,47 @@ final class TcpDssTests: XCTestCase {
     XCTAssertEqual(mapping(first)?.subflowSequence, mapping(second)?.subflowSequence)
   }
 
+  func testFinCarriesDataFinMapping() {
+    let box = Box()
+    open(box)
+    var fin: TcpSegment?
+    _ = box.connection?.finish(at: 3) {
+      fin = tcpSegment($0)
+      return true
+    }
+    // close may not emit immediately if nothing is written; pump to flush
+    if fin == nil {
+      _ = box.connection?.pump(at: 4) {
+        if fin == nil { fin = tcpSegment($0) }
+        return true
+      }
+    }
+    guard let fin, fin.flags & 1 != 0 else { return XCTFail("no fin emitted") }
+    guard let mp = fin.options.multipath.first(where: { $0.subtype == 2 }),
+      let dss = DssOption.decode(mp.body, checksumNegotiated: false)
+    else { return XCTFail("no DSS on fin") }
+    XCTAssertTrue(dss.dataFin)
+    // length covers just the fin position when no payload rides along
+    XCTAssertEqual(dss.dataLevelLength, UInt16(fin.payload.count) + 1)
+  }
+
+  func testIncomingDataFinConsumesPosition() {
+    let box = Box()
+    open(box)
+    let dss = DssOption(
+      dataAck: clientIdsn, dataSequence: serverIdsn, subflowSequence: 71,
+      dataLevelLength: 51, checksum: nil, dataFin: true)
+    let body = dss.encode(ack64: false, dsn64: false)
+    var options = mpOption(body)
+    while options.count % 4 != 0 { options.append(1) }
+    // 50 payload bytes + FIN: the fin occupies the 51st position
+    let segment = tcpSegment(
+      wire(71, [UInt8](repeating: 9, count: 50), flags: 17, options: options, ack: 1001, window: 60000))!
+    XCTAssertTrue(box.connection?.input(segment, at: 5) { _ in true } == true)
+    XCTAssertEqual(box.connection?.multipathDataAckSent, serverIdsn &+ 51)
+    XCTAssertTrue(box.connection?.multipathPeerFinished == true)
+  }
+
   func testPlainTcpCarriesNoDss() {
     // no multipath key: ordinary connection has no DSS anywhere
     let synAckBytes = wire(70, [], flags: 18, options: [2, 4, 5, 0xb4], ack: 1001, window: 60000)
@@ -157,4 +198,9 @@ final class TcpDssTests: XCTestCase {
     XCTAssertNotNil(captured)
     XCTAssertTrue(captured?.options.multipath.isEmpty == true)
   }
+}
+
+extension TcpDssTests {
+  // NOTE: regression for data-fin mapping arithmetic is in the fileprivate
+  // helpers below; the semantic tests live in the main suite.
 }

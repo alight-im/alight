@@ -260,6 +260,7 @@ public struct TcpConnection: ~Copyable {
   /// peer has data-acknowledged on send. Both start at the respective
   /// IDSns once negotiation completes.
   private var mpRecvTip: UInt64 = 0, mpSendAcked: UInt64 = 0
+  private var mpPeerFin = false
   private var mpSendIdsn: UInt64 = 0, mpRecvIdsn: UInt64 = 0
   private var mpChecksum = false
   /// The negotiated MP_CAPABLE ACK option is owed once, on the first pure
@@ -426,7 +427,7 @@ public struct TcpConnection: ~Copyable {
     {
       opts += [30, UInt8(2 + body.count)] + body
     } else if mpSendIdsn != 0, flags & 2 == 0,
-      let dss = dssBytes(seq: seq, payloadBytes: data.count)
+      let dss = dssBytes(seq: seq, payloadBytes: data.count, fin: flags & 1 != 0)
     {
       // DSS rides data and pure control segments alike: the data ack must
       // flow even when there is nothing to map. Option room is bounded —
@@ -466,15 +467,15 @@ public struct TcpConnection: ~Copyable {
   /// The DSS option bytes for an outgoing segment: mapping when it carries
   /// payload, always the current data acknowledgment. nil when the data
   /// plane is not armed.
-  private func dssBytes(seq: UInt32, payloadBytes: Int) -> [UInt8]? {
+  private func dssBytes(seq: UInt32, payloadBytes: Int, fin: Bool = false) -> [UInt8]? {
     guard mpSendIdsn != 0 else { return nil }
     let mapping = payloadBytes > 0
     let dss = DssOption(
       dataAck: mpRecvTip,
-      dataSequence: mapping ? mpDsn(forSubflowSeq: seq) : nil,
-      subflowSequence: mapping ? seq : nil,
-      dataLevelLength: mapping ? UInt16(payloadBytes) : nil,
-      checksum: nil, dataFin: false)
+      dataSequence: mapping || fin ? mpDsn(forSubflowSeq: seq) : nil,
+      subflowSequence: mapping || fin ? seq : nil,
+      dataLevelLength: mapping || fin ? UInt16(payloadBytes + (fin ? 1 : 0)) : nil,
+      checksum: nil, dataFin: fin)
     // 64-bit widths once either space outgrows 32 bits; 32-bit otherwise.
     let ack64 = mpRecvTip > UInt64(UInt32.max)
     let dsn64 = (mpDsn(forSubflowSeq: seq) ?? 0) > UInt64(UInt32.max)
@@ -519,7 +520,12 @@ public struct TcpConnection: ~Copyable {
     // The connection tip advances only for bytes the subflow accepted in
     // order: drops, PAWS rejects and overlaps never data-acknowledge.
     guard delta(p.sequence, rx.acknowledgement.next) == 0 else { return }
-    if expected == mpRecvTip { mpRecvTip = mpRecvTip &+ UInt64(length) }
+    if expected == mpRecvTip {
+      mpRecvTip = mpRecvTip &+ UInt64(length)
+      // DATA_FIN consumes one connection position beyond the payload,
+      // mirroring the subflow FIN it rides (RFC 8684 §3.3).
+      if dss.dataFin, !mpPeerFin { mpPeerFin = true }
+    }
   }
 
   /// Negotiated multipath state, nil when the endpoint never asked.
@@ -530,6 +536,7 @@ public struct TcpConnection: ~Copyable {
   /// Data-plane counters for composition/tests: connection positions.
   public var multipathDataAckSent: UInt64 { mpRecvTip }
   public var multipathDataAcked: UInt64 { mpSendAcked }
+  public var multipathPeerFinished: Bool { mpPeerFin }
 
   private var localTimestamp: UInt32? {
     timestampOffset.map { $0 &+ UInt32(truncatingIfNeeded: clock / 1_000_000) }
