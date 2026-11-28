@@ -107,6 +107,8 @@ private struct Flight {
   var lastSent: UInt64, stamp: UInt32?
   var probed = false
   var sacked = false
+  /// RACK declared this flight lost; a retransmission is owed.
+  var lost = false
   /// Sequence space occupied: payload plus one each for SYN and FIN.
   var length: Int { data.count + (flags & 3 != 0 ? 1 : 0) }
 }
@@ -151,6 +153,14 @@ public struct TcpConnection: ~Copyable {
   private var cubic: CubicControl
   /// Consecutive duplicate acknowledgments for fast retransmit.
   private var dupAcks = 0
+  /// RFC 8985 RACK state: send time and end sequence of the most recently
+  /// delivered flight, plus the minimum round-trip time the reordering
+  /// window derives from.
+  private var rackAdvanced: UInt64 = 0, rackDelivered: UInt32 = 0
+  private var minRtt: UInt64 = 0
+  /// RFC 8985 TLP probe timeout; nil disarms until the next new-data
+  /// acknowledgment rearms it. Never armed while the persist timer runs.
+  private var probeDeadline: UInt64?
   /// SND.NXT at the last fast retransmit; acknowledgments beyond it end
   /// fast recovery. Zero when not in recovery.
   private var recoveryPoint: UInt32 = 0
@@ -333,6 +343,7 @@ public struct TcpConnection: ~Copyable {
   }
   private mutating func sample(_ elapsed: UInt64) {
     let r = min(elapsed, 60_000_000_000)
+    if minRtt == 0 || r < minRtt { minRtt = r }
     if let s = srtt {
       rttvar = (3 * rttvar + (r > s ? r - s : s - r)) / 4
       srtt = (7 * s + r) / 8
@@ -533,6 +544,7 @@ public struct TcpConnection: ~Copyable {
         let end = f.sequence &+ UInt32(f.length)
         if delta(end, una) <= 0 {
           acknowledged(f, p.options.timestampEcho, now)
+          rackDeliver(f)
           if f.flags & 1 != 0 { finAcked = true }
           flights.removeFirst()
         } else {
@@ -560,6 +572,35 @@ public struct TcpConnection: ~Copyable {
         }
       }
     }
+    if !p.options.sacks.isEmpty, !flights.isEmpty {
+      // RFC 8985 step 1: SACK blocks are deliveries. First block is the
+      // most recent; all of them mark sequence space proven received.
+      for block in p.options.sacks {
+        for i in flights.indices {
+          let f = flights[i]
+          let end = f.sequence &+ UInt32(f.length)
+          // Strict interior overlap: the block covers some of this flight.
+          if delta(f.sequence, block.right) < 0, delta(end, block.left) > 0 {
+            if !flights[i].sacked {
+              flights[i].sacked = true
+              rackDeliver(f)
+            }
+          }
+        }
+      }
+    }
+    rackScan(now)
+    if advance > 0 {
+      // TLP: quiet spells end here; the probe timeout rearms against the
+      // next silence. RFC 8985 PTO is max(2 x SRTT, 10 ms) and must stay
+      // below the retransmission timeout.
+      if !flights.isEmpty {
+        let base = srtt ?? rto / 2
+        probeDeadline = tcpLater(now, max(10_000_000, min(2 * base, rto)))
+      } else {
+        probeDeadline = nil
+      }
+    }
     updatePersist(now)
     if len > 0 {
       _ = rx.receive(p) { _ in true }
@@ -576,6 +617,42 @@ public struct TcpConnection: ~Copyable {
       }
     }
     return true
+  }
+  /// RFC 8985 step 2: record the newest delivery. Retransmitted deliveries
+  /// carry their latest send time so reordering comparisons stay ordered.
+  private mutating func rackDeliver(_ f: Flight) {
+    let end = f.sequence &+ UInt32(f.length)
+    if delta(end, rackDelivered) > 0 {
+      rackDelivered = end
+      rackAdvanced = f.lastSent
+    } else if end == rackDelivered, f.lastSent > rackAdvanced {
+      rackAdvanced = f.lastSent
+    }
+  }
+  /// RFC 8985 step 3-4: a flight is lost when a flight sent after it has
+  /// been delivered and it has now been outstanding longer than the
+  /// reordering window. The window is a quarter of the minimum RTT. Entry
+  /// into recovery is one congestion response per episode, as with fast
+  /// retransmit.
+  private mutating func rackScan(_ now: UInt64) {
+    guard minRtt > 0, !flights.isEmpty else { return }
+    let reoWnd = minRtt / 4
+    for i in flights.indices {
+      let f = flights[i]
+      if f.sacked || f.lost { continue }
+      // RFC 8985 step 3 ordering: strictly earlier transmission, or the
+      // same transmission instant with strictly earlier sequence space.
+      // Batched sends share a timestamp and stay distinguishable.
+      let end = f.sequence &+ UInt32(f.length)
+      let before = f.lastSent < rackAdvanced
+        || (f.lastSent == rackAdvanced && delta(end, rackDelivered) < 0)
+      guard before, now >= f.lastSent, now - f.lastSent > reoWnd else { continue }
+      flights[i].lost = true
+      if recoveryPoint == 0 {
+        cubic.congestion(now: now)
+        recoveryPoint = next
+      }
+    }
   }
   // Keep the timer independent of loss recovery. A responsive receiver may
   // keep its window closed indefinitely. Its replies do not restart the clock.
@@ -602,10 +679,17 @@ public struct TcpConnection: ~Copyable {
   }
   /// Bytes of sequence space sent but not yet cumulatively acknowledged.
   var inFlightBytes: Int { Int(next &- una) }
+  /// Bytes still consuming congestion-window budget: outstanding flights
+  /// minus what SACK proved delivered and what RACK declared lost.
+  var congestionInflight: Int {
+    var n = 0
+    for f in flights where !f.sacked && !f.lost { n += f.length }
+    return n
+  }
   /// RFC 9438 admission: the lesser of the peer window and the congestion
   /// window bounds what may be outstanding, minus what already is.
   var sendAllowance: Int {
-    max(0, min(peerWindow, congestionBytes) - inFlightBytes)
+    max(0, min(peerWindow, congestionBytes) - congestionInflight)
   }
   var outputRoom: Int {
     // Once publication starts, drain this backing store before extending it.
@@ -680,6 +764,44 @@ public struct TcpConnection: ~Copyable {
       ackPending = false
       return true
     }
+    // RFC 8985 loss repair: RACK-declared flights rejoin the congestion
+    // budget as they retransmit, so the same admission math bounds repair
+    // and new data. Sequence order is flight order.
+    var rackProgress = false
+    for i in flights.indices {
+      let f = flights[i]
+      if !f.lost { continue }
+      if f.length > sendAllowance { break }
+      guard publish(f.sequence, f.flags, f.data, emit) else { return rackProgress }
+      var g = f
+      g.lost = false
+      g.lastSent = now
+      g.deadline = tcpLater(now, rto)
+      flights[i] = g
+      rackProgress = true
+    }
+    if rackProgress { return true }
+    if let probe = probeDeadline, now >= probe, persist == nil, !flights.isEmpty,
+      let head = flights.first, now < head.deadline
+    {
+      // RFC 8985 TLP: the timeout fired before any retransmission deadline,
+      // so loss is uncertain rather than sure. Prefer new data when the
+      // drain below can publish it; otherwise resend the tail flight to
+      // force an acknowledgment that feeds RACK.
+      probeDeadline = nil
+      if output.isEmpty || sendAllowance <= 0 {
+        guard let last = flights.last,
+          publish(last.sequence, last.flags, last.data, emit)
+        else { return false }
+        var g = last
+        let stamp = localTimestamp
+        g.stamp = stamp == g.stamp ? nil : stamp
+        g.lastSent = now
+        flights[flights.count - 1] = g
+        ackPending = false
+        return true
+      }
+    }
     if persist == nil, var f = flights.first, now >= f.deadline {
       if f.retries >= retryLimit {
         abort()
@@ -695,6 +817,7 @@ public struct TcpConnection: ~Copyable {
       f.deadline = tcpLater(now, rto)
       flights[0] = f
       cubic.timeout(now: now)
+      probeDeadline = nil
       ackPending = false
       return true
     }
