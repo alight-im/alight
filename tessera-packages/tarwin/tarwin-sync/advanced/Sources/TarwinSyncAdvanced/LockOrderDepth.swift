@@ -61,6 +61,39 @@ public enum LockOrderDepthResult: Equatable {
 /// still being populated is a snapshot of monotonic edges and may omit a later
 /// chain; use it for diagnostics or at a quiescent debug checkpoint when an
 /// exact high-water depth is required.
+
+public struct LockOrderLiveDepthReport: Equatable, Sendable {
+  public let contextCount: Int
+  public let depthLimit: Int
+  /// Deepest held-stack depth observed, zero when no context holds a class.
+  public let maxDepth: Int
+  /// First context at `maxDepth`, or -1 when every context is empty.
+  public let deepestContext: Int
+  /// Number of contexts whose held stack is exactly full. A nonzero value
+  /// means the next classed acquisition there is refused as `.depthExceeded`
+  /// even when the class order itself is valid.
+  public let contextsAtLimit: Int
+  public let totalHeld: UInt64
+
+  @_semantics("tarwin.context.any")
+  public init(
+    contextCount: Int, depthLimit: Int, maxDepth: Int, deepestContext: Int,
+    contextsAtLimit: Int, totalHeld: UInt64
+  ) {
+    self.contextCount = contextCount
+    self.depthLimit = depthLimit
+    self.maxDepth = maxDepth
+    self.deepestContext = deepestContext
+    self.contextsAtLimit = contextsAtLimit
+    self.totalHeld = totalHeld
+  }
+}
+
+public enum LockOrderLiveDepthAudit: Equatable {
+  case report(LockOrderLiveDepthReport)
+  case insufficientStorage
+}
+
 public enum LockOrderDepth {
   /// Reconstruct one shortest recorded cycle witness for the validator refusal
   /// "taking `acquiring` while `held` is innermost was refused". The attempted
@@ -251,4 +284,54 @@ public enum LockOrderDepth {
         classCount: classCount, edgeCount: edgeCount,
         chainNodes: Int(bestLength), chainPathNodes: written))
   }
+  /// Audit the live held depth of every context at a stopped debug checkpoint
+  /// (for example after the panic sequence has stopped the other CPUs, or in
+  /// a test after all worker threads have joined). The validator's held
+  /// stacks are deliberately unowned per-context storage: scanning them while
+  /// another context enters or leaves a lock would be a data race, so this is
+  /// not a concurrent hot-path sampler.
+  ///
+  /// When `depths` is supplied it must have one word per context and receives
+  /// every context's depth in context order. The scan is O(contextCount),
+  /// allocation-free and does not inspect the order matrix; its cost is the
+  /// answer it returns rather than a scan of class pairs.
+  // Invariant: The caller promises the optional buffer is initialized, pinned
+  // for the call and not touched concurrently; no pointer is retained.
+  @_semantics("tarwin.context.any")
+  public static func auditHeldDepths(
+    validator: borrowing LockOrderValidator,
+    depths: UnsafeMutableBufferPointer<UInt16>?
+  ) -> LockOrderLiveDepthAudit {
+    if let depths = unsafe depths, depths.count < validator.contextCount {
+      return .insufficientStorage
+    }
+    let output: AdvancedPinnedSlab<UInt16>?
+    if let depths = unsafe depths {
+      output = unsafe AdvancedPinnedSlab(depths)
+    } else {
+      output = nil
+    }
+
+    var maxDepth = 0
+    var deepestContext = -1
+    var atLimit = 0
+    var total: UInt64 = 0
+    for context in 0..<validator.contextCount {
+      // Every context in the range is valid, so nil cannot occur here.
+      let depth = validator.heldDepth(context: context) ?? 0
+      if let output { output[context] = UInt16(truncatingIfNeeded: depth) }
+      total &+= UInt64(depth)
+      if depth > maxDepth {
+        maxDepth = depth
+        deepestContext = context
+      }
+      if depth == validator.depthLimit { atLimit &+= 1 }
+    }
+    return .report(
+      LockOrderLiveDepthReport(
+        contextCount: validator.contextCount, depthLimit: validator.depthLimit,
+        maxDepth: maxDepth, deepestContext: deepestContext,
+        contextsAtLimit: atLimit, totalHeld: total))
+  }
+
 }
