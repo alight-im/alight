@@ -401,7 +401,7 @@ public func predictedIdleDuration(now: UInt64, nextWakeAt: UInt64?) -> UInt64 {
 /// suspended threads. An empty CPU has no constraint; an unknown class fails
 /// closed with zero tolerance.
 @_semantics("tarwin.context.any")
-public func idleWakeLatencyTolerance<Machine: SchedulerMachine>(
+public func idleWakeLatencyTolerance<Machine: SchedulerMachine & ~Copyable>(
   heart: inout SchedulerHeart<Machine>, policy: IdleLatencyPolicy
 ) -> UInt64 {
   var sawResident = false
@@ -426,7 +426,7 @@ public func idleWakeLatencyTolerance<Machine: SchedulerMachine>(
 // Invariant: Passes the caller's `states` buffer on unchanged;
 // `selectIdleState` reads it only through its own indices.
 @_semantics("tarwin.context.any")
-public func idleGovernorPlan<Machine: SchedulerMachine>(
+public func idleGovernorPlan<Machine: SchedulerMachine & ~Copyable>(
   heart: inout SchedulerHeart<Machine>, now: UInt64, nextWakeAt: UInt64?,
   states: UnsafeBufferPointer<IdleState>, latencyPolicy: IdleLatencyPolicy
 ) -> IdleGovernorPlan {
@@ -445,7 +445,7 @@ public func idleGovernorPlan<Machine: SchedulerMachine>(
 // `selectIdleState` reads it only through its own indices.
 @discardableResult
 @_semantics("tarwin.context.any")
-public func prepareIdleGovernor<Machine: SchedulerMachine>(
+public func prepareIdleGovernor<Machine: SchedulerMachine & ~Copyable>(
   heart: inout SchedulerHeart<Machine>, now: UInt64, nextWakeAt: UInt64?,
   states: UnsafeBufferPointer<IdleState>, latencyPolicy: IdleLatencyPolicy
 ) -> IdleGovernorPlan {
@@ -525,7 +525,7 @@ public struct IdleGovernorWakeComposition: Equatable, Sendable {
 // `selectIdleState` reads it only through its own indices.
 @discardableResult
 @_semantics("tarwin.context.any")
-public func prepareIdleGovernor<Machine: SchedulerMachine>(
+public func prepareIdleGovernor<Machine: SchedulerMachine & ~Copyable>(
   heart: inout SchedulerHeart<Machine>, now: UInt64, timerWake: TimerWakePlan,
   time: SystemTime, states: UnsafeBufferPointer<IdleState>, latencyPolicy: IdleLatencyPolicy
 ) -> IdleGovernorWakeComposition {

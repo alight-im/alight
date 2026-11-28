@@ -131,7 +131,7 @@ private func weightedUtilizationPpb(numerator: Wide192, denominator: Wide192) ->
 // walk is bounded by the CPU count, so no repeated or cyclic member can make
 // it unbounded. Output sample writes are only to validated CPU positions.
 @_semantics("tarwin.context.any")
-public func measureCapacityWeightedClusterUtilizationPpb<Machine: SchedulerMachine>(
+public func measureCapacityWeightedClusterUtilizationPpb<Machine: SchedulerMachine & ~Copyable>(
   cpus: UnsafeBufferPointer<SchedulerCPUReference<Machine>>, cluster: UInt32, now: UInt64,
   samples: UnsafeMutableBufferPointer<SchedulerCPUUtilizationSample?>,
   clusterHeads: UnsafeBufferPointer<UInt16>, nextCPU: UnsafeBufferPointer<UInt16>

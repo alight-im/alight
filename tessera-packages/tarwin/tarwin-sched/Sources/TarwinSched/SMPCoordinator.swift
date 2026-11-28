@@ -20,7 +20,7 @@ public struct SchedulerCPUEnvironment: Equatable, Sendable {
 /// that caller-owned-memory boundary; all mutation is serialized by the
 /// caller's scheduler composition lock.
 @safe
-public struct SchedulerCPUReference<Machine: SchedulerMachine>: @unchecked Sendable {
+public struct SchedulerCPUReference<Machine: SchedulerMachine & ~Copyable>: @unchecked Sendable {
   public let heart: UnsafeMutablePointer<SchedulerHeart<Machine>>
   public let cluster: UInt32
   public let features: UInt64
@@ -170,7 +170,7 @@ public enum SchedulerDeadlineMutationOutcome: Equatable, Sendable {
 /// sleeping thread changes CPU; false must mean the frame ownership was left
 /// unchanged. Suspended threads have no machine frame to migrate.
 @safe
-public struct SchedulerSMPCoordinator<Machine: SchedulerMachine>: ~Copyable, @unchecked Sendable {
+public struct SchedulerSMPCoordinator<Machine: SchedulerMachine & ~Copyable>: ~Copyable, @unchecked Sendable {
   /// Section 32's machine-wide logical CPU ceiling. Cluster identifiers are
   /// normalized compactly as `0..<c` for the machine's `c` non-empty clusters
   /// (never more than its logical CPUs or the same ceiling). Fixed chain heads

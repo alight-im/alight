@@ -25,7 +25,7 @@ public struct SchedulerClusterThrottleStep: Equatable, Sendable {
   public var complete: Bool { refused == 0 }
 }
 
-extension SchedulerSMPCoordinator {
+extension SchedulerSMPCoordinator where Machine: ~Copyable {
   /// Give every CPU of `cluster` the class caps `policy`, nil for none. The
   /// caps are installed on each run queue here; a CPU's registers are
   /// switched only by that CPU, so each CPU whose caps changed is passed to
