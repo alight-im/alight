@@ -175,6 +175,8 @@ public struct DeepDeadlineCenter: ~Copyable {
   @_semantics("tarwin.context.any")
   private func count(boot: Bool) -> Int { boot ? bootCount : monotonicCount }
 
+  // Invariant: as `at`. `index` is a live slot whose positions are maintained
+  // only by the heap operations serialized with this center.
   @_semantics("tarwin.context.any")
   private func position(of index: Int, boot: Bool) -> Int {
     unsafe boot ? slots[index].bootPosition : slots[index].monotonicPosition
