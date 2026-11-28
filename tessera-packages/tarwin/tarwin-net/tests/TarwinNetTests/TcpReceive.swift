@@ -13,12 +13,12 @@ private func checksum(_ data: [UInt8]) -> [UInt8] {
 }
 func wire(
   _ seq: UInt32, _ data: [UInt8], flags: UInt8 = 16, options: [UInt8] = [], v6: Bool = false,
-  ack: UInt32 = 5, window: UInt16 = 64
+  ack: UInt32 = 5, window: UInt16 = 64, ae: Bool = false, ecn: UInt8 = 0
 ) -> [UInt8] {
   let head = 20 + options.count
   precondition(head % 4 == 0)
   var tcp: [UInt8] =
-    [0, 80, 0x81, 0x44] + be(seq, 4) + be(ack, 4) + [UInt8(head / 4) << 4, flags]
+    [0, 80, 0x81, 0x44] + be(seq, 4) + be(ack, 4) + [UInt8(head / 4) << 4 | (ae ? 1 : 0), flags]
     + be(UInt32(window), 2) + [0, 0, 0, 0]
     + options + data
   let addr: [UInt8] =
@@ -28,8 +28,8 @@ func wire(
   let n = UInt32(tcp.count)
   let pseudo = addr + (v6 ? be(n, 4) + [0, 0, 0, 6] : [0, 6] + be(n, 2))
   tcp.replaceSubrange(16..<18, with: checksum(pseudo + tcp))
-  if v6 { return [0x60, 0, 0, 0] + be(n, 2) + [6, 64] + addr + tcp }
-  var ip: [UInt8] = [0x45, 0] + be(n + 20, 2) + [0, 0, 0x40, 0, 64, 6, 0, 0] + addr
+  if v6 { return [0x60, ecn << 4, 0, 0] + be(n, 2) + [6, 64] + addr + tcp }
+  var ip: [UInt8] = [0x45, ecn] + be(n + 20, 2) + [0, 0, 0x40, 0, 64, 6, 0, 0] + addr
   ip.replaceSubrange(10..<12, with: checksum(ip))
   return ip + tcp
 }
