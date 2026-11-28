@@ -252,15 +252,25 @@ for package in packageDirs {
 }
 
 var deps: [String: Set<String>] = [:]
+var unresolvedDeps: [String: Set<String>] = [:]
 for (package, manifest) in manifests {
     var packageDeps: Set<String> = []
+    var missing: Set<String> = []
     for relative in groups(
         "\\.package\\s*\\(\\s*(?:name:\\s*\"[^\"]*\"\\s*,\\s*)?path:\\s*\"([^\"]+)\"",
         in: manifest) {
+        // SwiftPM evaluates interpolated manifest paths when it runs the
+        // manifest, so they are not statically knowable checkout paths.
+        if relative.contains("\\(") { continue }
         let resolved = resolvePath(package, relative)
-        if known.contains(resolved) { packageDeps.insert(resolved) }
+        if known.contains(resolved) {
+            packageDeps.insert(resolved)
+        } else {
+            missing.insert(resolved)
+        }
     }
     deps[package] = packageDeps
+    unresolvedDeps[package] = missing
 }
 
 if let releaseInfo = releaseInfoPath {
@@ -300,6 +310,24 @@ if let releaseInfo = releaseInfoPath {
     }
     if !mirrorPublished {
         releaseError("\(releaseInfo) is not published to the GitHub mirror")
+    }
+    // A release is only as publishable as its local dependency closure. The
+    // mirror omits private packages, so a missing path dependency must fail
+    // the plan here rather than after a release matrix has started.
+    var dependencyQueue = [releaseInfo]
+    var dependenciesSeen: Set<String> = []
+    var missingReleaseDeps: Set<String> = []
+    while let package = dependencyQueue.popLast() {
+        for dependency in deps[package] ?? [] {
+            if dependenciesSeen.insert(dependency).inserted {
+                dependencyQueue.append(dependency)
+            }
+        }
+        missingReleaseDeps.formUnion(unresolvedDeps[package] ?? [])
+    }
+    if !missingReleaseDeps.isEmpty {
+        releaseError("\(releaseInfo) has local dependencies missing from " +
+            "this checkout: " + missingReleaseDeps.sorted().joined(separator: ", "))
     }
     // A release tag is `<package-word>-<numeric version>`, e.g.
     // `meshscale-26.11.4`. Refusing a malformed tag here — before any

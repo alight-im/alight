@@ -12,8 +12,8 @@ name: Release
 #
 # Reliability rules baked in here:
 # - the plan job refuses unknown packages, malformed tags and tags that
-#   already exist, so a bad invocation fails in seconds instead of after
-#   the whole build matrix has run;
+#   conflict with another commit, so a bad invocation fails in seconds instead
+#   of after the whole build matrix has run;
 # - binaries are staged from SwiftPM's own `--show-bin-path`, never by
 #   searching `.build`, so a stale or wrong-architecture artifact can never
 #   be picked up;
@@ -192,6 +192,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ inputs.tag }}
           PKG: ${{ inputs.package }}
+          EXPECTED_ARTIFACTS: ${{ needs.plan.outputs.artifacts }}
         run: |
           set -euo pipefail
           # Check again after the build matrix: the tag must not have moved
@@ -202,6 +203,16 @@ jobs:
             # uploading. Re-running at the same commit replaces every
             # generated asset instead of being permanently blocked by the tag.
             echo "release $TAG exists; replacing its generated assets"
+            while IFS= read -r asset; do
+              case "$asset" in
+                checksums.txt) continue ;;
+              esac
+              if ! jq -e --arg asset "$asset" 'index($asset) != null' \
+                  <<<"$EXPECTED_ARTIFACTS" >/dev/null; then
+                echo "release $TAG has unexpected asset $asset; leaving the release unchanged" >&2
+                exit 1
+              fi
+            done < <(gh release view "$TAG" --json assets --jq '.assets[].name')
             gh release upload "$TAG" dist/* --clobber
           elif [ -f "$PKG/RELEASE.md" ]; then
             gh release create "$TAG" --target "$GITHUB_SHA" --title "$TAG" \
