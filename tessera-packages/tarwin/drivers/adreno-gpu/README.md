@@ -35,6 +35,16 @@ only after `.released`. Timeout and cancellation never retire anything. After
 a lost device, every buffer named by an unretired job stays pinned and
 charged until a trusted drain of the whole slot.
 
+**Facts.** The published device facts carry everything the KMetal kernel
+contract's device facts require: the chip identity, DMA aperture and page, the
+on-chip tile memory (GMEM) extent in the GPU's own address space, and the
+always-on counter's frequency and meaningful bit width when the profile knows
+them. Every admitted Adreno has GMEM, so a profile that cannot say where it
+sits — or whose extent wraps — is malformed and refused before the platform is
+touched, as is a counter width outside 1...64. The ring, memstore and every
+client buffer are placed so they never overlap the GMEM extent, whether or not
+it intersects the DMA aperture the profile grants for client memory.
+
 **Counter.** `readCounter` reads `CP_ALWAYS_ON_COUNTER` only when the profile
 gives its frequency, and reports `.unsupported` otherwise; no host clock
 stands in for it.

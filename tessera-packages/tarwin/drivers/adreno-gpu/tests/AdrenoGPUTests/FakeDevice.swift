@@ -192,9 +192,14 @@ func s23PlusNode(identity: UInt64 = AdrenoDiscovery.adreno740, bytes: UInt64 = 1
     wiredInterrupts: interrupts, powerStates: 2, wakeCapable: false)
 }
 
-func testProfile(ringBytes: UInt32 = 16384, counterHz: UInt64? = 19_200_000) -> AdrenoProfile {
+func testProfile(
+  ringBytes: UInt32 = 16384, apertureLength: UInt64 = 1 << 22,
+  gmemBase: UInt64 = 0, gmemBytes: UInt64 = 3 * 1024 * 1024,
+  counterHz: UInt64? = 19_200_000, counterBits: Int? = 64
+) -> AdrenoProfile {
   AdrenoProfile(
     chipID: AdrenoDiscovery.adreno740, domain: 77,
-    gpuAddresses: DeviceRange(base: 0x1_0000_0000, length: 1 << 22), page: 4096,
-    ringBytes: ringBytes, counterHz: counterHz)
+    gpuAddresses: DeviceRange(base: 0x1_0000_0000, length: apertureLength), page: 4096,
+    ringBytes: ringBytes, gmemBase: gmemBase, gmemBytes: gmemBytes,
+    counterHz: counterHz, counterBits: counterBits)
 }
