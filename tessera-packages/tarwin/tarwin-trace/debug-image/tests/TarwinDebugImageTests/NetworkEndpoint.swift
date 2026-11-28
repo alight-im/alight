@@ -180,7 +180,7 @@ private final class EndpointHarness {
     configuration: DebugNetworkConfiguration(
       localMAC: endpointLocalMAC, localIPv4: endpointLocalIP, port: endpointPort,
       initialSequence: 5000, retransmitNanoseconds: 200))
-  var stream = DebugNetworkStreamBuffer()
+  var stream = DebugOutputBuffer()
   var emitted: [[UInt8]] = []
   var received: [UInt8] = []
   var connects = 0
@@ -425,18 +425,18 @@ func networkEndpointOutputOverflowResetsRatherThanTruncatesAReply() {
 
 @Test
 func networkStreamBufferStaysLinearWhenFullAndErasesConsumedOutput() {
-  var buffer = DebugNetworkStreamBuffer()
-  for index in 0..<Int(DebugNetworkStreamBuffer.capacity) {
+  var buffer = DebugOutputBuffer()
+  for index in 0..<Int(DebugOutputBuffer.capacity) {
     buffer.write(UInt8(index & 0xff))
   }
-  #expect(buffer.count == DebugNetworkStreamBuffer.capacity)
+  #expect(buffer.count == DebugOutputBuffer.capacity)
   buffer.write(99)
   let overflowed = buffer.overflowed
   #expect(overflowed)
-  buffer.dropFirst(DebugNetworkStreamBuffer.capacity - 16)
+  buffer.dropFirst(DebugOutputBuffer.capacity - 16)
   #expect(buffer.count == 16)
   for index in 0..<16 {
-    #expect(buffer.byte(UInt64(index)) == UInt8((Int(DebugNetworkStreamBuffer.capacity) - 16 + index) & 0xff))
+    #expect(buffer.byte(UInt64(index)) == UInt8((Int(DebugOutputBuffer.capacity) - 16 + index) & 0xff))
   }
   buffer.removeAll()
   #expect(buffer.count == 0)
@@ -662,7 +662,7 @@ func networkEndpointPolledOutputOverflowResetsBeforeAnyTruncatedByteIsSent() {
   let harness = EndpointHarness()
   harness.handshake()
   harness.emitted.removeAll()
-  for _ in 0...DebugNetworkStreamBuffer.capacity { harness.stream.write(83) }
+  for _ in 0...DebugOutputBuffer.capacity { harness.stream.write(83) }
   harness.poll(now: 0)
   #expect(harness.endpoint.phase == .listen)
   #expect(harness.disconnects == 1)
@@ -681,7 +681,7 @@ func networkEndpointCloseWithOverflowedOutputResetsInsteadOfFinishingTruncatedBy
   let harness = EndpointHarness()
   harness.handshake()
   harness.emitted.removeAll()
-  for _ in 0...DebugNetworkStreamBuffer.capacity { harness.stream.write(68) }
+  for _ in 0...DebugOutputBuffer.capacity { harness.stream.write(68) }
   harness.close()
   #expect(harness.endpoint.phase == .listen)
   #expect(harness.disconnects == 0)
@@ -700,8 +700,8 @@ private final class NetworkTransportRig {
       localMAC: endpointLocalMAC, localIPv4: endpointLocalIP, port: endpointPort,
       initialSequence: 5000, retransmitNanoseconds: 200))
   var transport = DebugTransport()
-  var stream = DebugNetworkStreamBuffer()
-  var scratch = DebugNetworkPacketScratch()
+  var stream = DebugOutputBuffer()
+  var scratch = DebugPacketScratch()
   var emitted: [[UInt8]] = []
   var registers: [UInt8] = [0xab, 0xcd]
   var stops = 0
