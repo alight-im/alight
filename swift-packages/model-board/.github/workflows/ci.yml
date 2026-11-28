@@ -1,7 +1,9 @@
 name: CI
 
 # ModelBoard built on macOS 27, the iOS 27 simulator and Linux. It has no
-# test target of its own: the AI SDK's tests exercise it.
+# test target of its own: the AI SDK's tests exercise it. The checker it
+# applies to its targets is a path dependency, so both repositories are
+# checked out in the monorepo layout.
 
 on:
   push:
@@ -22,9 +24,16 @@ jobs:
     runs-on: xcode-27
     steps:
       - uses: actions/checkout@v4
+        with:
+          path: swift-packages/model-board
+      - uses: actions/checkout@v4
+        with:
+          repository: tessera-os/swallowed-error-check
+          path: swift-packages/swallowed-error-check
       - name: Use the newest Xcode 27
         run: sudo xcode-select -s "$(ls -d /Applications/Xcode_27*.app | sort -V | tail -1)"
       - name: Build
+        working-directory: swift-packages/model-board
         run: swift build
 
   ios:
@@ -32,9 +41,16 @@ jobs:
     runs-on: xcode-27
     steps:
       - uses: actions/checkout@v4
+        with:
+          path: swift-packages/model-board
+      - uses: actions/checkout@v4
+        with:
+          repository: tessera-os/swallowed-error-check
+          path: swift-packages/swallowed-error-check
       - name: Use the newest Xcode 27
         run: sudo xcode-select -s "$(ls -d /Applications/Xcode_27*.app | sort -V | tail -1)"
       - name: Build for the iOS simulator
+        working-directory: swift-packages/model-board
         run: swift build --sdk "$(xcrun --sdk iphonesimulator --show-sdk-path)" --triple arm64-apple-ios27.0-simulator
 
   linux:
@@ -47,5 +63,12 @@ jobs:
         runner: [ubuntu-24.04, ubuntu-24.04-arm]
     steps:
       - uses: actions/checkout@v4
+        with:
+          path: swift-packages/model-board
+      - uses: actions/checkout@v4
+        with:
+          repository: tessera-os/swallowed-error-check
+          path: swift-packages/swallowed-error-check
       - name: Build
+        working-directory: swift-packages/model-board
         run: swift build
