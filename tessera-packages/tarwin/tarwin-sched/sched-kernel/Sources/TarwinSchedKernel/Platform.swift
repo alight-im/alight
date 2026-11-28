@@ -47,6 +47,17 @@ public enum KernelSchedulerFault: UInt8, Equatable, Sendable {
   case threadRecordMissing
 }
 
+/// What programming the processor's wake source did. `programmed` carries
+/// the earliest wake evidence in Monotonic nanoseconds for idle prediction,
+/// or nil when no concrete or uncertain source needs one. `unavailable` means
+/// a live wake could not be represented, and `refused` means the comparator
+/// or deadline-center composition refused the required program.
+public enum KernelSchedulerWakeResult: Equatable, Sendable {
+  case programmed(UInt64?)
+  case unavailable
+  case refused
+}
+
 /// The boundary under the scheduler: one processor's counter, interrupt
 /// mask, timer and register switch, the interrupt that tells another
 /// processor its run queue changed, and the scheduler's record in each
@@ -77,9 +88,24 @@ public protocol KernelSchedulerPlatform {
   static func currentCPU() -> Int
 
   /// Program this processor's one-shot timer for a Monotonic time, or turn
-  /// it off. False when the timer cannot do it.
+  /// it off. False when the timer cannot do it. A composition that programs
+  /// through `programWake` still supplies this for the default legacy
+  /// implementation.
   @_semantics("tarwin.context.any")
   static func setDeadline(_ monotonic: UInt64?) -> Bool
+
+  /// Publish or program this processor's wake after the scheduler-owned
+  /// windows changed. `schedulerWake` already contains the run queue's next
+  /// slice end, any cluster pass this processor carries and this processor's
+  /// thread-sleep queue. Timer objects are deliberately outside that value:
+  /// a deep timekeeping composition keeps them as their own deadline source,
+  /// while the default implementation queries them itself and preserves the
+  /// direct-comparator composition by folding the two together and calling
+  /// `setDeadline`.
+  @_semantics("tarwin.context.any")
+  static func programWake(
+    on cpu: Int, schedulerWake: SchedulerWakeProgramming, at now: SystemTime
+  ) -> KernelSchedulerWakeResult
 
   /// Switch this processor's registers from one thread to another; thread
   /// zero is the processor's idle context. Returns in the context of
@@ -208,6 +234,27 @@ public protocol KernelSchedulerPlatform {
 }
 
 extension KernelSchedulerPlatform {
+  @_semantics("tarwin.context.any")
+  public static func programWake(
+    on cpu: Int, schedulerWake: SchedulerWakeProgramming, at now: SystemTime
+  ) -> KernelSchedulerWakeResult {
+    let objectWake = monotonicWakeProgramming(timerObjectsWake(on: cpu, at: now), at: now)
+    var schedulerDeadline: UInt64?
+    var objectDeadline: UInt64?
+    if case .atMonotonic(let deadline) = schedulerWake { schedulerDeadline = deadline }
+    if case .atMonotonic(let deadline) = objectWake { objectDeadline = deadline }
+    if schedulerWake == .unavailable || objectWake == .unavailable { return .unavailable }
+    let programmed: UInt64?
+    switch (schedulerDeadline, objectDeadline) {
+    case (nil, nil): programmed = nil
+    case (let a?, nil): programmed = a
+    case (nil, let b?): programmed = b
+    case (let a?, let b?): programmed = min(a, b)
+    }
+    guard setDeadline(programmed) else { return .refused }
+    return .programmed(programmed)
+  }
+
   @_semantics("tarwin.context.any")
   public static func workIntervalThreadExited(_ thread: UInt64) {}
 
@@ -366,7 +413,8 @@ public struct KernelSchedulerProcessor {
   /// the next processor of that cluster or -1. Written at composition.
   var cluster: Int = 0
   var nextInCluster: Int = -1
-  /// What the processor's timer was last programmed for; nil while off.
+  /// The earliest wake evidence idle prediction may use; nil when neither a
+  /// concrete deadline nor uncertain evidence constrains the idle state.
   public internal(set) var programmedDeadline: UInt64?
   /// Waits for an interrupt, and those the governor gave an idle state.
   public internal(set) var idleWaits: UInt64 = 0

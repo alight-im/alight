@@ -4,8 +4,9 @@ import PackageDescription
 // The scheduler as a kernel runs it (Tarwin.md sections 12 and 17.2): every
 // processor's run queue, timer queue and one-shot timer, the placement
 // coordinator and the deadline ledger behind the scheduler lock, over the
-// boundary an architecture and the thread objects fill in. It is a package
-// of its own because the lock is kcore's, which TarwinSched does not
+// boundary an architecture and the thread objects fill in, plus the
+// scheduler's deadline-center publication for deep timekeeping. It is a
+// package of its own because the lock is kcore's, which TarwinSched does not
 // import. Its tests run it with host threads as processors, and
 // `check-embedded.sh` holds it to the kernel profile for the three
 // targets; the QEMU multiprocessor scheduling probes under `../tests` run it
@@ -17,6 +18,7 @@ let package = Package(
   dependencies: [
     .package(path: ".."),
     .package(path: "../../tarwin-time"),
+    .package(name: "TarwinTimeDeep", path: "../../tarwin-time/deep"),
     .package(path: "../../kcore"),
   ],
   targets: [
@@ -25,12 +27,16 @@ let package = Package(
       dependencies: [
         .product(name: "TarwinSched", package: "tarwin-sched"),
         .product(name: "TarwinTime", package: "tarwin-time"),
+        .product(name: "TarwinTimeDeep", package: "TarwinTimeDeep"),
         .product(name: "KCore", package: "kcore"),
       ],
       swiftSettings: [.strictMemorySafety(), .enableExperimentalFeature("RawLayout")]),
     .testTarget(
       name: "TarwinSchedKernelTests",
-      dependencies: ["TarwinSchedKernel"],
+      dependencies: [
+        "TarwinSchedKernel",
+        .product(name: "TarwinTimeDeep", package: "TarwinTimeDeep"),
+      ],
       path: "tests/TarwinSchedKernelTests"),
   ],
   swiftLanguageModes: [.v6])
