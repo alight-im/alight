@@ -99,6 +99,8 @@ public final class NetWorker {
     timestampEndpoints.remove(koid)
     hopLimits[koid] = nil
     keepAliveParams[koid] = nil
+    dscpMarks[koid] = nil
+    broadcastEndpoints.remove(koid)
   }
 
   /// Current binding of one endpoint object.
@@ -614,9 +616,13 @@ public final class NetWorker {
     guard let mailbox = pumpMailbox(koid) else { return .unknownEndpoint }
     let local = mailbox.binding.local
     guard !local.isEmpty else { return .invalidTuple }
+    if destination == [255, 255, 255, 255], !broadcastEndpoints.contains(koid) {
+      return .denied
+    }
     let route = UdpRoute(
       family: local.count == 4 ? .v4 : .v6, source: local, destination: destination,
-      sourcePort: mailbox.binding.port, destinationPort: destinationPort, hops: hops, mtu: 1500)
+      sourcePort: mailbox.binding.port, destinationPort: destinationPort, hops: hops, mtu: 1500,
+      dscp: dscpMarks[koid] ?? 0)
     guard case .packet = pump.sendDatagram(route, payload, at: now, background: background,
       publish: { self.publishEgress($0) })
     else { return .invalidTuple }
@@ -647,6 +653,30 @@ public final class NetWorker {
     let copy = (message.bytes, message.source, message.sourcePort, message.receivedAt)
     mailbox.dequeue()
     return copy
+  }
+
+  /// §15.2 Broadcast per endpoint: limited-broadcast destinations
+  /// (255.255.255.255) refuse egress unless enabled — the socket-standard
+  /// SO_BROADCAST gate. Multicast is not broadcast and never gated.
+  private var broadcastEndpoints: Set<UInt64> = []
+
+  public func setBroadcastAllowed(_ koid: UInt64, _ allowed: Bool) {
+    if allowed { broadcastEndpoints.insert(koid) } else { broadcastEndpoints.remove(koid) }
+  }
+
+  public func broadcastAllowed(_ koid: UInt64) -> Bool {
+    broadcastEndpoints.contains(koid)
+  }
+
+  /// §15.2 TypeOfService per endpoint — DSCP marking for datagram egress.
+  private var dscpMarks: [UInt64: UInt8] = [:]
+
+  public func setDscp(_ koid: UInt64, _ dscp: UInt8) {
+    dscpMarks[koid] = dscp
+  }
+
+  public func dscp(_ koid: UInt64) -> UInt8 {
+    dscpMarks[koid] ?? 0
   }
 
   /// §15.2 Ttl/HopLimit per endpoint — the datagram send path reads it

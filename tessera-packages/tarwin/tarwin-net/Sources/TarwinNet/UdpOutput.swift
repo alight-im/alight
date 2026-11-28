@@ -6,10 +6,13 @@ public struct UdpRoute: Equatable {
   public let destinationPort: UInt16
   public let hops: UInt8
   public let mtu: UInt32
+  /// DSCP/Traffic-Class marking for the emitted header (§15.2
+  /// TypeOfService). Zero default preserves pre-option wire behaviour.
+  public let dscp: UInt8
 
   public init(
     family: IpFamily, source: [UInt8], destination: [UInt8], sourcePort: UInt16,
-    destinationPort: UInt16, hops: UInt8, mtu: UInt32
+    destinationPort: UInt16, hops: UInt8, mtu: UInt32, dscp: UInt8 = 0
   ) {
     self.family = family
     self.source = source
@@ -18,6 +21,7 @@ public struct UdpRoute: Equatable {
     self.destinationPort = destinationPort
     self.hops = hops
     self.mtu = mtu
+    self.dscp = dscp
   }
 }
 public enum OutputResult: Equatable {
@@ -49,13 +53,15 @@ public func udpOutput(_ route: UdpRoute, _ payload: [UInt8]) -> OutputResult {
   var start: Int = 8
   if v4 {
     bytes[0] = 0x45
+    bytes[1] = route.dscp << 2
     putWord(&bytes, 2, UInt32(total))
     bytes[6] = 0x40
     bytes[8] = route.hops
     bytes[9] = 17
     start = 12
   } else {
-    bytes[0] = 0x60
+    bytes[0] = 0x60 | (route.dscp >> 4)
+    bytes[1] = route.dscp << 4
     putWord(&bytes, 4, UInt32(udp))
     bytes[6] = 17
     bytes[7] = route.hops
