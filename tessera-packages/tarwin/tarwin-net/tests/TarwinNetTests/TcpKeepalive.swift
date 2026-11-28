@@ -8,7 +8,7 @@ final class TcpKeepaliveTests: XCTestCase {
     let path = TcpPath(
       local: syn.destination, remote: syn.source, localPort: syn.destinationPort,
       remotePort: syn.sourcePort, mtu: 1500)!
-    var c = TcpConnection(path: path, initialSequence: .max - 1, receiveBytes: 64, retries: 1)!
+    var c = TcpConnection(path: path, initialSequence: .max - 1, receiveBytes: 64, retries: 1, control: .cubic)!
     XCTAssertTrue(c.connect(at: 0) { _ in true })
     XCTAssertTrue(c.input(syn, at: 1) { _ in true })
     XCTAssertTrue(c.pump(at: 1) { _ in true })
@@ -91,7 +91,7 @@ final class TcpUrgentTests: XCTestCase {
     let path = TcpPath(
       local: syn.destination, remote: syn.source, localPort: syn.destinationPort,
       remotePort: syn.sourcePort, mtu: 1500)!
-    var c = TcpConnection(path: path, initialSequence: .max - 1, receiveBytes: 64, retries: 1)!
+    var c = TcpConnection(path: path, initialSequence: .max - 1, receiveBytes: 64, retries: 1, control: .cubic)!
     XCTAssertTrue(c.connect(at: 0) { _ in true })
     XCTAssertTrue(c.input(syn, at: 1) { _ in true })
     XCTAssertTrue(c.pump(at: 1) { _ in true })

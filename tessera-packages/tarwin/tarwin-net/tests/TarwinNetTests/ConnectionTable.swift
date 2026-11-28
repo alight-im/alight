@@ -6,7 +6,7 @@ final class ConnectionTableTests: XCTestCase {
   private func connection(port: UInt16) -> TcpConnection {
     let path = TcpPath(
       local: [192, 0, 2, 2], remote: [192, 0, 2, 1], localPort: 80, remotePort: port, mtu: 1500)!
-    return TcpConnection(path: path, initialSequence: 1000, receiveBytes: 64, retries: 1)!
+    return TcpConnection(path: path, initialSequence: 1000, receiveBytes: 64, retries: 1, control: .cubic)!
   }
 
   func testInsertFindRemove() {

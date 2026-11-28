@@ -17,7 +17,7 @@ final class NetPumpTests: XCTestCase {
     let path = TcpPath(
       local: [192, 0, 2, 2], remote: [192, 0, 2, 1], localPort: 0x8144, remotePort: 80,
       mtu: 1500)!
-    return TcpConnection(path: path, initialSequence: 1000, receiveBytes: 64, retries: 3)!
+    return TcpConnection(path: path, initialSequence: 1000, receiveBytes: 64, retries: 3, control: .cubic)!
   }
 
   private func established(_ pump: NetPump, _ id: UInt64) {
@@ -112,7 +112,7 @@ final class NetPumpRateTests: XCTestCase {
     let path = TcpPath(
       local: [192, 0, 2, 2], remote: [192, 0, 2, 1], localPort: 0x8144, remotePort: 80,
       mtu: 1500)!
-    return TcpConnection(path: path, initialSequence: 1000, receiveBytes: 64, retries: 3)!
+    return TcpConnection(path: path, initialSequence: 1000, receiveBytes: 64, retries: 3, control: .cubic)!
   }
 
   func testHandshakeSampleYieldsNonzeroRate() {
@@ -156,7 +156,7 @@ final class NetPumpIcmpTests: XCTestCase {
     let path = TcpPath(
       local: [192, 0, 2, 2], remote: [192, 0, 2, 1], localPort: 0x8144, remotePort: 80,
       mtu: 1500)!
-    return TcpConnection(path: path, initialSequence: 1000, receiveBytes: 64, retries: 3)!
+    return TcpConnection(path: path, initialSequence: 1000, receiveBytes: 64, retries: 3, control: .cubic)!
   }
 
   private func established(_ pump: NetPump, _ id: UInt64) {
@@ -372,7 +372,7 @@ final class NetPumpTransitionTests: XCTestCase {
     let path = TcpPath(
       local: [192, 0, 2, 2], remote: [192, 0, 2, 1], localPort: 0x8144, remotePort: 80,
       mtu: 1500)!
-    return TcpConnection(path: path, initialSequence: 1000, receiveBytes: 64, retries: 3)!
+    return TcpConnection(path: path, initialSequence: 1000, receiveBytes: 64, retries: 3, control: .cubic)!
   }
 
   func testConnectAndHandshakeTransitionsDrainInOrder() {
@@ -635,7 +635,7 @@ final class NetPumpWireTests: XCTestCase {
   private func connection() -> TcpConnection {
     let path = TcpPath(
       local: local, remote: peer, localPort: 0x8144, remotePort: 80, mtu: 1500)!
-    return TcpConnection(path: path, initialSequence: 1000, receiveBytes: 64, retries: 3)!
+    return TcpConnection(path: path, initialSequence: 1000, receiveBytes: 64, retries: 3, control: .cubic)!
   }
 
   private func wireInput(
