@@ -869,6 +869,7 @@ final class ProviderTests: XCTestCase {
     // Every boundary outcome maps to its wire error.
     for (lookup, code) in [
       (ThreadApplyLookup.applied(.denied), UInt32(4)),
+      (ThreadApplyLookup.applied(.notEntitled), UInt32(5)),
       (.applied(.badState), 23),
       (.invalidHandle, 2),
       (.wrongType, 3),
