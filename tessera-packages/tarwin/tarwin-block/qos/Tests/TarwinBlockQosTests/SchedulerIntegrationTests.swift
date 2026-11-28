@@ -51,9 +51,9 @@ final class SchedulerIntegrationTests: XCTestCase {
     let queued = q.enqueue(cmd(.read, 100, 1, .background, 0))
     XCTAssertNotEqual(queued, 0)
     XCTAssertEqual(q.dispatch(0), 0)
-    let threading = ModelThreading(
+    var threading = ModelThreading(
       effective: BlockThreadClass.interactive, ceiling: BlockThreadClass.deadline)
-    let stamped = BlockQosEnforcement.stampedClass(requested: nil, threading: threading)
+    let stamped = BlockQosEnforcement.stampedClass(requested: nil, threading: &threading)
     XCTAssertEqual(stamped, .interactive)
     let read = q.enqueue(cmd(.read, 200, 1, stamped!, 0))
     XCTAssertEqual(q.dispatch(0), read)
@@ -69,10 +69,10 @@ final class SchedulerIntegrationTests: XCTestCase {
     var q = makeQueue(slab, count: 16)
     let low = q.enqueue(cmd(.write, 0, 4, .utility, 0))
     XCTAssertEqual(q.dispatch(0), low)
-    let threading = ModelThreading(
+    var threading = ModelThreading(
       effective: BlockThreadClass.interactive, ceiling: BlockThreadClass.utility)
     let stamped = BlockQosEnforcement.stampedClass(
-      requested: .interactive, threading: threading)
+      requested: .interactive, threading: &threading)
     XCTAssertEqual(stamped, .utility)
     let capped = q.enqueue(cmd(.read, 200, 1, stamped!, 0))
     XCTAssertNotEqual(capped, 0)
@@ -100,10 +100,10 @@ final class SchedulerIntegrationTests: XCTestCase {
     var q = makeQueue(slab, count: 16)
     let low = q.enqueue(cmd(.write, 0, 4, .background, 0))
     XCTAssertEqual(q.dispatch(0), low)
-    let threading = ModelThreading(
+    var threading = ModelThreading(
       effective: BlockThreadClass.interactive, ceiling: BlockThreadClass.deadline)
     let stamped = BlockQosEnforcement.stampedClass(
-      requested: .background, threading: threading)
+      requested: .background, threading: &threading)
     XCTAssertEqual(stamped, .background)
     let tenant = q.enqueue(cmd(.read, 200, 1, stamped!, 0))
     XCTAssertNotEqual(tenant, 0)
@@ -120,12 +120,12 @@ final class SchedulerIntegrationTests: XCTestCase {
     // uncapped initiated thread's one.
     let slab = QosTestSlotSlab(count: 16)
     var q = makeQueue(slab, count: 16)
-    let cappedThread = ModelThreading(
+    var cappedThread = ModelThreading(
       effective: BlockThreadClass.interactive, ceiling: BlockThreadClass.utility)
-    let plainThread = ModelThreading(
+    var plainThread = ModelThreading(
       effective: BlockThreadClass.initiated, ceiling: BlockThreadClass.deadline)
-    let cappedClass = BlockQosIssuer.issuerClass(cappedThread)
-    let plainClass = BlockQosIssuer.issuerClass(plainThread)
+    let cappedClass = BlockQosIssuer.issuerClass(&cappedThread)
+    let plainClass = BlockQosIssuer.issuerClass(&plainThread)
     XCTAssertEqual(cappedClass, .utility)
     XCTAssertEqual(plainClass, .initiated)
     let capped = q.enqueue(cmd(.read, 100, 1, cappedClass!, 0))

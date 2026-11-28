@@ -26,7 +26,12 @@ the one place the class is chosen:
   (section 11.1). The pair is read at submission, never cached, because
   donation changes the effective class while the thread runs; it is one
   snapshot because a class and ceiling read at different moments need
-  never have coexisted.
+  never have coexisted. Reporting takes mutable access to the composition
+  adapter because producing the current class can first fold scheduler
+  accounting or inheritance into the running thread's state. It also lets
+  Embedded Swift borrow inline machine slots in place; a safe move-only
+  adapter must not have to drop that accounting or reproduce it through
+  unsafe interior state.
 - `BlockQosIssuer.issuerClass` is the resolution `TrfsBlockLink.issuer()`
   reports for the kernel's own block client: the thread's effective class
   lowered to the job ceiling, nil where no thread exists (the boot path),
@@ -78,4 +83,6 @@ kernel's thread scheduler, job objects or a concrete port implementation:
 the composition implements `BlockQosThreading` over its scheduler and job
 tree and supplies the `IoPorts` implementation it already serializes. Both
 protocols accept move-only adapters because those implementations usually
-live inside the machine's lock hierarchy.
+live inside the machine's lock hierarchy; the threading report is read
+through the same exclusive mutable access rather than pretending scheduler
+accounting is a copyable, side-effect-free snapshot.

@@ -18,10 +18,10 @@ extension BlockQosSubmission {
   /// failure), never the threadless case.
   public static func stamped<T: BlockQosThreading & ~Copyable, P: IoPorts & ~Copyable>(
     _ queue: inout PortBlockQueue, _ command: BlockCommand, requested: IoQos?,
-    object: UInt64, key: UInt64, port: UInt64, ports: inout P, threading: borrowing T
+    object: UInt64, key: UInt64, port: UInt64, ports: inout P, threading: inout T
   ) -> UInt64? {
     guard let stamped = BlockQosCommands.stamped(
-      command, requested: requested, threading: threading)
+      command, requested: requested, threading: &threading)
     else { return nil }
     return queue.submit(stamped, object: object, key: key, port: port, ports: &ports)
   }
@@ -31,10 +31,10 @@ extension BlockQosSubmission {
   /// state use the overload above.
   public static func stamped<T: BlockQosThreading & ~Copyable, P: IoPorts & ~Copyable>(
     _ queue: inout PortBlockQueue, _ command: BlockCommand,
-    object: UInt64, key: UInt64, port: UInt64, ports: inout P, threading: borrowing T
+    object: UInt64, key: UInt64, port: UInt64, ports: inout P, threading: inout T
   ) -> UInt64? {
     stamped(
       &queue, command, requested: command.qos, object: object, key: key, port: port,
-      ports: &ports, threading: threading)
+      ports: &ports, threading: &threading)
   }
 }

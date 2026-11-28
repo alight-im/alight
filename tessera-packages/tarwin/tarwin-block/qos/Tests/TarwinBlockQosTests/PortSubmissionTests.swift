@@ -70,12 +70,12 @@ final class PortSubmissionTests: XCTestCase {
     let portSlab = QosTestPortSlab(count: 2)
     var q = makeQueue(queueSlab)
     var ports = makePorts(portSlab)
-    let threading = ModelThreading(
+    var threading = ModelThreading(
       effective: BlockThreadClass.interactive, ceiling: BlockThreadClass.deadline)
 
     let result = BlockQosSubmission.stamped(
       &q, cmd(0, .background), requested: nil,
-      object: 9, key: 11, port: 7, ports: &ports, threading: threading)
+      object: 9, key: 11, port: 7, ports: &ports, threading: &threading)
     XCTAssertNotEqual(result ?? 0, 0)
     XCTAssertEqual(ports.retained, 1)
   }
@@ -85,13 +85,13 @@ final class PortSubmissionTests: XCTestCase {
     let portSlab = QosTestPortSlab(count: 2)
     var q = makeQueue(queueSlab)
     var ports = makePorts(portSlab)
-    let threading = ModelThreading(
+    var threading = ModelThreading(
       effective: nil, ceiling: BlockThreadClass.deadline)
 
     XCTAssertNil(
       BlockQosSubmission.stamped(
         &q, cmd(0, .interactive), requested: nil,
-        object: 9, key: 11, port: 7, ports: &ports, threading: threading))
+        object: 9, key: 11, port: 7, ports: &ports, threading: &threading))
     XCTAssertEqual(ports.retained, 0)
   }
 
@@ -100,12 +100,12 @@ final class PortSubmissionTests: XCTestCase {
     let portSlab = QosTestPortSlab(count: 2)
     var q = makeQueue(queueSlab)
     var ports = makePorts(portSlab)
-    let threading = ModelThreading(
+    var threading = ModelThreading(
       effective: BlockThreadClass.interactive, ceiling: BlockThreadClass.deadline)
 
     let result = BlockQosSubmission.stamped(
       &q, cmd(4096, .interactive), requested: nil,
-      object: 9, key: 11, port: 7, ports: &ports, threading: threading)
+      object: 9, key: 11, port: 7, ports: &ports, threading: &threading)
     guard case .some(0) = result else {
       XCTFail("stamped port-queue refusal was \(String(describing: result))")
       return
@@ -118,12 +118,12 @@ final class PortSubmissionTests: XCTestCase {
     let portSlab = QosTestPortSlab(count: 2)
     var q = makeQueue(queueSlab)
     var ports = makePorts(portSlab)
-    let threading = ModelThreading(
+    var threading = ModelThreading(
       effective: BlockThreadClass.interactive, ceiling: BlockThreadClass.deadline)
 
     let result = BlockQosSubmission.stamped(
       &q, cmd(0, .background),
-      object: 9, key: 11, port: 7, ports: &ports, threading: threading)
+      object: 9, key: 11, port: 7, ports: &ports, threading: &threading)
     XCTAssertNotEqual(result ?? 0, 0)
     XCTAssertEqual(ports.retained, 1)
   }

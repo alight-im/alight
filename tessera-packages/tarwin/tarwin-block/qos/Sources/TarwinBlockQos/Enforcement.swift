@@ -44,7 +44,7 @@ public enum BlockQosEnforcement {
   /// boundary and stamps nothing. Only the kernel's own block client has a
   /// volume-link fallback class.
   public static func stampedClass<T: BlockQosThreading & ~Copyable>(
-    requested: IoQos?, threading: borrowing T
+    requested: IoQos?, threading: inout T
   ) -> IoQos? {
     guard let report = threading.threadReport() else { return nil }
     return stampedClass(
