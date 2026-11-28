@@ -48,6 +48,10 @@
 .equ TARWIN_X64_FRAME_VECTOR, 168
 .equ TARWIN_X64_FRAME_CR2, 176
 .equ TARWIN_X64_FRAME_FROM_USER, 184
+.equ TARWIN_X64_FRAME_FRED, 192
+.equ TARWIN_X64_FRAME_FRED_EVENT_INFO, 200
+.equ TARWIN_X64_FRAME_FRED_EVENT_DATA, 208
+.equ TARWIN_X64_FRAME_FRED_CS, 216
 .equ TARWIN_X64_FRAME_XSAVE, 256
 .equ TARWIN_X64_FRAME_IRET, 1280
 .equ TARWIN_X64_FRAME_ALLOC, 1408
@@ -1601,6 +1605,48 @@ tarwin_x64_isr\n:
     TARWIN_X64_ISR_NOERROR \n
 .endr
 
+
+/* FRED event entry.  Both architectural entry points land here; hardware
+ * chooses the page-aligned user entry or the kernel entry exactly 256 bytes
+ * later.  Delivery has already formed the eight-word architectural frame at
+ * RSP and, for a user event, performed the GS-base transition.  Push a
+ * legacy-shaped input frame without touching a general register, using the
+ * complete SS/event-information word as a distinguishable vector word; the
+ * common entry decodes it after saving the interrupted registers.
+ */
+.section .text.tarwin_x64_fred_entry, "ax", @progbits
+.balign 4096
+.globl tarwin_x64_fred_entrypoint_user
+.type tarwin_x64_fred_entrypoint_user, @function
+tarwin_x64_fred_entrypoint_user:
+    jmp tarwin_x64_fred_common
+.org tarwin_x64_fred_entrypoint_user + 256, 0xf1
+.globl tarwin_x64_fred_entrypoint_kernel
+.type tarwin_x64_fred_entrypoint_kernel, @function
+tarwin_x64_fred_entrypoint_kernel:
+    jmp tarwin_x64_fred_common
+
+.balign 16
+.type tarwin_x64_fred_common, @function
+tarwin_x64_fred_common:
+    pushq 40(%rsp)                 /* SS and event information */
+    pushq 40(%rsp)                 /* interrupted RSP */
+    pushq 40(%rsp)                 /* RFLAGS */
+    pushq 40(%rsp)                 /* CS and auxiliary information */
+    pushq 40(%rsp)                 /* RIP */
+    pushq 40(%rsp)                 /* error code */
+    pushq 88(%rsp)                 /* complete SS word: FRED evidence */
+    jmp tarwin_x64_exception_common
+
+.section .text.tarwin_x64_entry, "ax", @progbits
+
+.balign 16
+.globl tarwin_x64_fred_entrypoint_user_address
+.type tarwin_x64_fred_entrypoint_user_address, @function
+tarwin_x64_fred_entrypoint_user_address:
+    lea tarwin_x64_fred_entrypoint_user(%rip), %rax
+    ret
+
 /* SYSCALL entry.  Tarwin returns through the complete frame/IRET path rather
  * than SYSRET so every non-result register is preserved exactly.  The user
  * SS/CS facts are composition-owned because the GDT layout is a boot decision.
@@ -1667,6 +1713,9 @@ tarwin_x64_exception_common:
     test $3, %eax
     je 1f
     mov $1, %r15d
+    mov 40(%r12), %rax
+    cmp $0x200, %rax
+    jae 1f                         /* FRED delivery already established kernel GS */
     cmpq $TARWIN_X64_SYSCALL_VECTOR, 40(%r12)
     je 1f                         /* syscall entry already performed swapgs */
     swapgs
@@ -1708,9 +1757,43 @@ tarwin_x64_exception_common:
     mov 32(%r12), %rax
     mov %rax, TARWIN_X64_FRAME_R15(%rsp)
 
-    mov 40(%r12), %rax            /* vector */
+    /* A legacy vector is at most the architecture-internal syscall value
+     * 256.  FRED's placeholder is the complete SS/event-information word,
+     * whose type bits make it larger; decode vector 1 of type OTHER in long
+     * mode as Tarwin's architectural syscall event and retain the complete
+     * event evidence for dispatch and the matching ERETU/ERETS return.
+     */
+    mov 40(%r12), %rax
+    cmp $0x200, %rax
+    jae 40f
     mov %rax, TARWIN_X64_FRAME_VECTOR(%rsp)
-    mov 48(%r12), %rax            /* error */
+    movq $0, TARWIN_X64_FRAME_FRED(%rsp)
+    movq $0, TARWIN_X64_FRAME_FRED_EVENT_INFO(%rsp)
+    movq $0, TARWIN_X64_FRAME_FRED_EVENT_DATA(%rsp)
+    movq $0, TARWIN_X64_FRAME_FRED_CS(%rsp)
+    jmp 41f
+40: mov %rax, %rbx
+    shr $32, %rbx
+    movzbl %bl, %ebx
+    mov 136(%r12), %rcx           /* FRED SS/event information */
+    mov %rcx, %rdx
+    shr $48, %rdx
+    and $0xf, %edx
+    cmp $7, %edx                  /* EVENT_TYPE_OTHER */
+    jne 42f
+    cmp $1, %ebx                  /* FRED syscall vector */
+    jne 42f
+    bt $57, %rcx                  /* long-mode event */
+    jnc 42f
+    mov $TARWIN_X64_SYSCALL_VECTOR, %ebx
+42: mov %rbx, TARWIN_X64_FRAME_VECTOR(%rsp)
+    movq $1, TARWIN_X64_FRAME_FRED(%rsp)
+    mov %rcx, TARWIN_X64_FRAME_FRED_EVENT_INFO(%rsp)
+    mov 144(%r12), %rdx           /* FRED event data */
+    mov %rdx, TARWIN_X64_FRAME_FRED_EVENT_DATA(%rsp)
+    mov 112(%r12), %rdx           /* FRED CS and auxiliary information */
+    mov %rdx, TARWIN_X64_FRAME_FRED_CS(%rsp)
+41: mov 48(%r12), %rax            /* error */
     mov %rax, TARWIN_X64_FRAME_ERROR(%rsp)
     mov 56(%r12), %rax            /* RIP */
     /* An idle wait that takes its interrupt enables interrupts with STI
@@ -1732,7 +1815,8 @@ tarwin_x64_exception_common:
     jne 31f
     lea tarwin_x64_monitor_wait_resume(%rip), %rax
 31: mov %rax, TARWIN_X64_FRAME_RIP(%rsp)
-    mov 64(%r12), %rax            /* CS */
+    mov 64(%r12), %rax            /* CS selector; FRED auxiliaries stay separate */
+    movzwl %ax, %eax
     mov %rax, TARWIN_X64_FRAME_CS(%rsp)
     mov 72(%r12), %rax            /* RFLAGS */
     mov %rax, TARWIN_X64_FRAME_RFLAGS(%rsp)
@@ -1744,10 +1828,17 @@ tarwin_x64_exception_common:
      */
     mov 80(%r12), %rax            /* interrupted RSP */
     mov %rax, TARWIN_X64_FRAME_RSP(%rsp)
-    mov 88(%r12), %rax            /* interrupted SS */
+    mov 88(%r12), %rax            /* interrupted SS selector */
+    movzwl %ax, %eax
     mov %rax, TARWIN_X64_FRAME_SS(%rsp)
-    mov %cr2, %rax
-    mov %rax, TARWIN_X64_FRAME_CR2(%rsp)
+    cmpq $1, TARWIN_X64_FRAME_FRED(%rsp)
+    jne 50f
+    cmpq $14, TARWIN_X64_FRAME_VECTOR(%rsp)
+    jne 50f
+    mov TARWIN_X64_FRAME_FRED_EVENT_DATA(%rsp), %rax
+    jmp 51f
+50: mov %cr2, %rax
+51: mov %rax, TARWIN_X64_FRAME_CR2(%rsp)
     mov 0(%r12), %rax
     mov %rax, TARWIN_X64_FRAME_RAX(%rsp)
 
@@ -1846,10 +1937,30 @@ tarwin_x64_exception_common:
     je 32f
     wrssq %rcx, 8(%rax)
 32:
-    /* Construct the architectural IRET frame in the tail of our frame before
-     * any register restore can overwrite the source values.
+    /* Construct the architectural return frame in the tail of our frame
+     * before any register restore can overwrite the source values.  FRED
+     * uses the exact eight-word delivery shape, with zero in its reserved
+     * word; legacy delivery uses the five-word IRET shape.
      */
+    cmpq $1, TARWIN_X64_FRAME_FRED(%rsp)
+    jne 33f
+    mov TARWIN_X64_FRAME_ERROR(%rsp), %rax
+    mov %rax, TARWIN_X64_FRAME_IRET(%rsp)
     mov TARWIN_X64_FRAME_RIP(%rsp), %rax
+    mov %rax, TARWIN_X64_FRAME_IRET + 8(%rsp)
+    mov TARWIN_X64_FRAME_FRED_CS(%rsp), %rax
+    mov %rax, TARWIN_X64_FRAME_IRET + 16(%rsp)
+    mov TARWIN_X64_FRAME_RFLAGS(%rsp), %rax
+    mov %rax, TARWIN_X64_FRAME_IRET + 24(%rsp)
+    mov TARWIN_X64_FRAME_RSP(%rsp), %rax
+    mov %rax, TARWIN_X64_FRAME_IRET + 32(%rsp)
+    mov TARWIN_X64_FRAME_FRED_EVENT_INFO(%rsp), %rax
+    mov %rax, TARWIN_X64_FRAME_IRET + 40(%rsp)
+    mov TARWIN_X64_FRAME_FRED_EVENT_DATA(%rsp), %rax
+    mov %rax, TARWIN_X64_FRAME_IRET + 48(%rsp)
+    movq $0, TARWIN_X64_FRAME_IRET + 56(%rsp)
+    jmp 34f
+33: mov TARWIN_X64_FRAME_RIP(%rsp), %rax
     mov %rax, TARWIN_X64_FRAME_IRET(%rsp)
     mov TARWIN_X64_FRAME_CS(%rsp), %rax
     mov %rax, TARWIN_X64_FRAME_IRET + 8(%rsp)
@@ -1859,6 +1970,7 @@ tarwin_x64_exception_common:
     mov %rax, TARWIN_X64_FRAME_IRET + 24(%rsp)
     mov TARWIN_X64_FRAME_SS(%rsp), %rax
     mov %rax, TARWIN_X64_FRAME_IRET + 32(%rsp)
+34:
 
     cmpq $0, TARWIN_X64_FRAME_FROM_USER(%rsp)
     je 4f
@@ -1868,6 +1980,8 @@ tarwin_x64_exception_common:
     xor %edx, %edx
     xrstor64 TARWIN_X64_FRAME_XSAVE(%rsp)
 
+    cmpq $1, TARWIN_X64_FRAME_FRED(%rsp)
+    je 5f                         /* ERETU performs the GS transition */
     mov TARWIN_X64_FRAME_FROM_USER(%rsp), %rax
     test %rax, %rax
     je 5f
@@ -1887,7 +2001,14 @@ tarwin_x64_exception_common:
     mov TARWIN_X64_FRAME_R14(%rsp), %r14
     mov TARWIN_X64_FRAME_R15(%rsp), %r15
     mov TARWIN_X64_FRAME_RAX(%rsp), %rax
+    cmpq $1, TARWIN_X64_FRAME_FRED(%rsp)
+    jne 60f
     lea TARWIN_X64_FRAME_IRET(%rsp), %rsp
+    testq $3, 16(%rsp)
+    jnz 61f
+    .byte 0xf2, 0x0f, 0x01, 0xca  /* ERETS */
+61: .byte 0xf3, 0x0f, 0x01, 0xca  /* ERETU */
+60: lea TARWIN_X64_FRAME_IRET(%rsp), %rsp
     iretq
 
 /* Apply this CPU's user-to-kernel mitigations.  rbx is the nonzero
@@ -2083,6 +2204,16 @@ tarwin_x64_iret_frame:
     mov %rdi, %rsp
     /* FROM_USER was checked to be one above: this is always a user return. */
     TARWIN_X64_SPECULATION_EXIT
+
+    /* IRET remains the legacy-mode transition.  Once CR4.FRED is active
+     * SWAPGS is architecturally undefined, so synthesize the valid initial
+     * user FRED frame instead: stack level zero, wait-for-endbranch user
+     * control flow, long mode, the SYSCALL software event and no event data.  ERETU
+     * then establishes the complete user context, including the GS transition.
+     */
+    mov %cr4, %rax
+    bt $32, %rax                    /* CR4.FRED */
+    jc 20f
     mov TARWIN_X64_FRAME_FROM_USER(%rsp), %rax
     test %rax, %rax
     je 2f
@@ -2097,7 +2228,33 @@ tarwin_x64_iret_frame:
     mov %rax, TARWIN_X64_FRAME_IRET + 24(%rsp)
     mov TARWIN_X64_FRAME_SS(%rsp), %rax
     mov %rax, TARWIN_X64_FRAME_IRET + 32(%rsp)
-    mov $7, %eax
+    jmp 21f
+20: movq $1, TARWIN_X64_FRAME_FRED(%rsp)
+    mov TARWIN_X64_FRAME_CS(%rsp), %rax
+    or $(1 << 18), %rax             /* waiting for ENDBR */
+    mov %rax, TARWIN_X64_FRAME_FRED_CS(%rsp)
+    movabsq $0x2207000100020000, %rax
+    or TARWIN_X64_FRAME_SS(%rsp), %rax
+    /* type OTHER, vector one, length two, software-event and long mode:
+     * the architectural encoding of the 64-bit SYSCALL transition this
+     * frame logically represents. */
+    mov %rax, TARWIN_X64_FRAME_FRED_EVENT_INFO(%rsp)
+    movq $0, TARWIN_X64_FRAME_FRED_EVENT_DATA(%rsp)
+    mov TARWIN_X64_FRAME_ERROR(%rsp), %rax
+    mov %rax, TARWIN_X64_FRAME_IRET(%rsp)
+    mov TARWIN_X64_FRAME_RIP(%rsp), %rax
+    mov %rax, TARWIN_X64_FRAME_IRET + 8(%rsp)
+    mov TARWIN_X64_FRAME_FRED_CS(%rsp), %rax
+    mov %rax, TARWIN_X64_FRAME_IRET + 16(%rsp)
+    mov TARWIN_X64_FRAME_RFLAGS(%rsp), %rax
+    mov %rax, TARWIN_X64_FRAME_IRET + 24(%rsp)
+    mov TARWIN_X64_FRAME_RSP(%rsp), %rax
+    mov %rax, TARWIN_X64_FRAME_IRET + 32(%rsp)
+    mov TARWIN_X64_FRAME_FRED_EVENT_INFO(%rsp), %rax
+    mov %rax, TARWIN_X64_FRAME_IRET + 40(%rsp)
+    movq $0, TARWIN_X64_FRAME_IRET + 48(%rsp)
+    movq $0, TARWIN_X64_FRAME_IRET + 56(%rsp)
+21: mov $7, %eax
     xor %edx, %edx
     xrstor64 TARWIN_X64_FRAME_XSAVE(%rsp)
     mov TARWIN_X64_FRAME_RBX(%rsp), %rbx
@@ -2115,7 +2272,14 @@ tarwin_x64_iret_frame:
     mov TARWIN_X64_FRAME_R14(%rsp), %r14
     mov TARWIN_X64_FRAME_R15(%rsp), %r15
     mov TARWIN_X64_FRAME_RAX(%rsp), %rax
+    cmpq $1, TARWIN_X64_FRAME_FRED(%rsp)
+    jne 22f
     lea TARWIN_X64_FRAME_IRET(%rsp), %rsp
+    testq $3, 16(%rsp)
+    jnz 23f
+    .byte 0xf2, 0x0f, 0x01, 0xca  /* ERETS */
+23: .byte 0xf3, 0x0f, 0x01, 0xca  /* ERETU */
+22: lea TARWIN_X64_FRAME_IRET(%rsp), %rsp
     iretq
 
 

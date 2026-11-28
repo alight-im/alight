@@ -36,6 +36,9 @@ for symbol in \
   tarwin_x64_xsave_mask \
   tarwin_x64_xrstor_mask \
   tarwin_x64_syscall_entry \
+  tarwin_x64_fred_entrypoint_user \
+  tarwin_x64_fred_entrypoint_kernel \
+  tarwin_x64_fred_entrypoint_user_address \
   tarwin_x64_iret_frame \
   tarwin_x64_vector_stub_base \
   tarwin_x64_user_load8 \
@@ -152,10 +155,41 @@ PY
 # Every fixed-stride trampoline is exactly sixteen bytes: base+0x10 lands on
 # the second trampoline, and the first private stub is after all 256 entries.
 llvm-objdump -d "$out/Entry.o" >"$out/disassembly"
-llvm-nm --defined-only "$out/Entry.o" | awk '
-  / tarwin_x64_vector_stub_base$/ { base=strtonum("0x" $1) }
-  / tarwin_x64_isr0$/ { isr=strtonum("0x" $1) }
-  END { if (base + 4096 != isr) exit 1 }'
+python3 - "$defined" <<'PY'
+import sys
+symbols = {}
+for line in open(sys.argv[1]):
+    parts = line.split()
+    if len(parts) >= 3:
+        symbols[parts[2]] = int(parts[0], 16)
+if symbols['tarwin_x64_vector_stub_base'] + 4096 != symbols['tarwin_x64_isr0']:
+    raise SystemExit('vector stubs are not at their architectural stride')
+PY
+
+# FRED's architectural user entry is exactly 256 bytes before its kernel
+# entry, and both ERET forms are encoded at return boundaries even where an
+# assembler does not yet know their mnemonics.
+python3 - "$defined" "$root/Sources/TarwinArchX64Asm/Entry.S" <<'PY'
+import sys
+symbols = {}
+for line in open(sys.argv[1]):
+    parts = line.split()
+    if len(parts) >= 3:
+        symbols[parts[2]] = int(parts[0], 16)
+user = symbols.get('tarwin_x64_fred_entrypoint_user')
+kernel = symbols.get('tarwin_x64_fred_entrypoint_kernel')
+if user is None or kernel is None or kernel - user != 256:
+    raise SystemExit('FRED kernel entry is not exactly user entry + 256')
+text = open(sys.argv[2]).read()
+for encoding in ('0xf2, 0x0f, 0x01, 0xca', '0xf3, 0x0f, 0x01, 0xca'):
+    if encoding not in text:
+        raise SystemExit('missing FRED return encoding ' + encoding)
+for required in (
+    'pushq 40(%rsp)', 'pushq 88(%rsp)', 'movabsq $0x2207000100020000, %rax',
+    'cmp $0x200, %rax', 'bt $32, %rax'):
+    if required not in text:
+        raise SystemExit('missing FRED entry/return primitive ' + required)
+PY
 
 # IBT landing pads cover every trampoline target and exported indirect entry.
 test "$(grep -c endbr64 "$out/disassembly")" -ge 258
