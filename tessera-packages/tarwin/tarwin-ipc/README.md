@@ -440,6 +440,23 @@ Cancelled. Completions carry what the calls return: byte and handle counts
 in the two result words, and for BufferTooSmall the bytes the message needs
 in the detail word and its handles in the second result word.
 
+A copy-on-write payload follows the same operation boundary as a synchronous
+large message. The drain prepares its capture before pinning and entering the
+channel pair, the channel commit consumes that capture exactly once, and the
+operation finish releases the preparation state even when the write was
+cancelled or the queue refused it. `ChannelPageTransfers` therefore has an
+operation-scoped preparation boundary as well as its token operations; owners
+whose captures cannot sleep use the empty default.
+
+The memory manager composition for this boundary lives in `large/`:
+`SerializedLargeMessagePrecapturingTransfers` carries the memory serialization
+inside the transfer owner, `SerializedLargePortEnterCaller` runs a whole
+`Port.enter` (including its channel drain) under that serialization while
+leaving the caller's park outside it, and `SerializedLargeRingPollMachine`
+does the same for one dedicated polling CPU's turn and drain. A serialization
+refusal is internal failure and never falls back to locking memory below the
+IPC locks.
+
 A port holds at most its capacity of parked operations; further records
 stay in the submission ring until completions are read. A caller that may
 not sleep takes its turn again after draining, so its own operations are

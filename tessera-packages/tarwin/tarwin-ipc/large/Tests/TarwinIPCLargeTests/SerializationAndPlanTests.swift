@@ -108,6 +108,71 @@ private struct ProbeBlockingCaller: BlockingChannelCallCaller {
   mutating func endCall(_ wait: BlockingCallWait) { ends += 1 }
 }
 
+private struct ProbeRingWork: PortRingWork {
+  mutating func capture(
+    process: UInt64, port: UInt64, record: borrowing RingRecord,
+    table: inout HandleTable, at now: UInt64, queue: inout CompletionPort
+  ) -> Bool { true }
+  mutating func portEvent(_ event: PortQueueEvent) {}
+  mutating func wakeOne(port: UInt64) {}
+  mutating func scheduleCancel(port: UInt64, source: UInt64, operation: PortOperation) {}
+}
+
+private struct ProbeEnterScheduler: PortWaitScheduler {
+  mutating func enrollWaiter(
+    on port: UnsafePointer<ObjectHeader>, deadline: UInt64, now: UInt64
+  ) -> Int? { 1 }
+  mutating func parkWaiter(_ ticket: Int) -> PortWaitEnd { .woken }
+}
+
+private struct ProbePortEnterCaller: PortEnterCaller {
+  typealias Work = ProbeRingWork
+  typealias Scheduler = ProbeEnterScheduler
+
+  let witness: SerializationWitness
+  var withPorts = 0
+  var sawSerialized = false
+  var parkDepth = -1
+
+  mutating func withPort(
+    named name: UInt64,
+    _ body: (
+      inout PortObject, inout HandleTable, UInt64, inout ProbeRingWork,
+      inout ProbeEnterScheduler, UInt64
+    ) -> PortEnterOutcome<Int>
+  ) -> PortEnterOutcome<Int> {
+    withPorts += 1
+    sawSerialized = witness.depth == 1
+    return .completed(CallResult(first: 33))
+  }
+
+  mutating func park(_ ticket: Int) -> PortWaitEnd {
+    parkDepth = witness.depth
+    return .woken
+  }
+}
+
+private struct ProbeRingPollMachine: RingPollMachine {
+  typealias Work = ProbeRingWork
+
+  let witness: SerializationWitness
+  var polls = 0
+  var sawSerialized = false
+
+  mutating func withDirectory<R>(_ body: (inout RingPollDirectory) -> R) -> R {
+    fatalError("this probe never enters the polling directory")
+  }
+
+  mutating func withPolledPort(
+    _ port: UInt64, process: UInt64,
+    _ body: (inout PortObject, inout HandleTable, inout ProbeRingWork, UInt64) -> RingPollTurn
+  ) -> RingPollTurn? {
+    polls += 1
+    sawSerialized = witness.depth == 1
+    return RingPollTurn(decision: .wouldSleep, consumed: 0)
+  }
+}
+
 private struct ProbeChannelNamespace: ChannelNamespace {
   mutating func withPair(
     named: UInt64,
@@ -267,6 +332,101 @@ final class SerializationAndPlanTests: XCTestCase {
     let result = provider.invoke(number: 7, words: empty)
     XCTAssertNotEqual(result.status, 0)
     XCTAssertEqual(provider.provider.invocations, 0)
+  }
+
+  func testPortEnterRunsInsideMemorySerializationButParkDoesNot() {
+    let witness = SerializationWitness()
+    var caller = SerializedLargePortEnterCaller(
+      context: ProbePortEnterCaller(witness: witness), serialization: witness)
+
+    let outcome = caller.withPort(named: 1) { _, _, _, _, _, _ in
+      fatalError("the probe does not run the ring body")
+    }
+
+    guard case .completed(let result) = outcome else { return XCTFail("the probe completes") }
+    XCTAssertEqual(result.first, 33)
+    XCTAssertTrue(caller.context.sawSerialized)
+    _ = caller.park(1)
+    XCTAssertEqual(caller.context.parkDepth, 0)
+    XCTAssertEqual(witness.entries, 1)
+  }
+
+  func testPortEnterSerializationRefusalDoesNotInvokeThePort() {
+    let witness = SerializationWitness()
+    witness.refuses = true
+    var caller = SerializedLargePortEnterCaller(
+      context: ProbePortEnterCaller(witness: witness), serialization: witness)
+
+    let outcome = caller.withPort(named: 1) { _, _, _, _, _, _ in
+      fatalError("the probe does not run the ring body")
+    }
+
+    guard case .completed(let result) = outcome else { return XCTFail("refusal completes in place") }
+    XCTAssertNotEqual(result.status, 0)
+    XCTAssertEqual(caller.context.withPorts, 0)
+  }
+
+  func testRingPollingTurnRunsInsideMemorySerialization() {
+    let witness = SerializationWitness()
+    var machine = SerializedLargeRingPollMachine(
+      machine: ProbeRingPollMachine(witness: witness), serialization: witness)
+
+    let turn = machine.withPolledPort(7, process: 8) { _, _, _, _ in
+      fatalError("the probe does not run the ring body")
+    }
+
+    XCTAssertEqual(turn, RingPollTurn(decision: .wouldSleep, consumed: 0))
+    XCTAssertTrue(machine.machine.sawSerialized)
+    XCTAssertEqual(witness.entries, 1)
+    XCTAssertEqual(witness.depth, 0)
+  }
+
+  func testRingPollingSerializationRefusalFailsTheTurnClosed() {
+    let witness = SerializationWitness()
+    witness.refuses = true
+    var machine = SerializedLargeRingPollMachine(
+      machine: ProbeRingPollMachine(witness: witness), serialization: witness)
+
+    let turn = machine.withPolledPort(7, process: 8) { _, _, _, _ in
+      RingPollTurn(decision: .ready, consumed: 1)
+    }
+
+    XCTAssertEqual(turn, RingPollTurn(decision: .error(90), consumed: 0))
+    XCTAssertEqual(machine.machine.polls, 0)
+  }
+
+  func testSerializedTransferOwnerPreparesThroughTheChannelHook() {
+    let witness = SerializationWitness()
+    let state = makeLargePrecaptureState()
+    defer { destroyLargePrecaptureState(state) }
+    var owner = unsafe SerializedLargeMessagePrecapturingTransfers(
+      base: OwnerProbeTransfers(), state: state, serialization: witness)
+
+    owner.prepareChannelCapture(address: 4096, byteCount: 16 * 1024)
+    var copy = owner
+    let consumed = copy.captureCopyOnWrite(address: 4096, byteCount: 16 * 1024)
+    owner.finishChannelCapture()
+
+    XCTAssertEqual(consumed, .captured(101))
+    XCTAssertEqual(owner.base.captures, 1)
+    XCTAssertEqual(owner.base.releases, [])
+    XCTAssertEqual(witness.entries, 1)
+  }
+
+  func testSerializedTransferOwnerReleasesAnUnusedHookCapture() {
+    let witness = SerializationWitness()
+    let state = makeLargePrecaptureState()
+    defer { destroyLargePrecaptureState(state) }
+    var owner = unsafe SerializedLargeMessagePrecapturingTransfers(
+      base: OwnerProbeTransfers(), state: state, serialization: witness)
+
+    owner.prepareChannelCapture(address: 4096, byteCount: 16 * 1024)
+    owner.finishChannelCapture()
+
+    XCTAssertEqual(owner.base.captures, 1)
+    XCTAssertEqual(owner.base.releases, [101])
+    XCTAssertEqual(witness.entries, 2)
+    XCTAssertEqual(witness.depth, 0)
   }
 
   func testPayloadPathChoosesChannelCopySnapshotAndMemoryObject() {

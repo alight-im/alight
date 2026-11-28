@@ -41,6 +41,25 @@ public protocol ChannelPageTransfers: ~Copyable {
   /// Release one capture exactly once. This runs after the message was read
   /// or while its receiver is being destroyed.
   mutating func releaseCopyOnWrite(_ token: UInt64)
+
+  /// Prepare the capture of `[address, address + byteCount)` before the
+  /// operation that will consume it enters channel, port or service locks.
+  /// The memory manager's capture can revoke translations, allocate backing
+  /// or copy fallback bytes and therefore sleep; the later consumption of a
+  /// prepared capture cannot. Owners without a sleeping capture path do
+  /// nothing here.
+  mutating func prepareChannelCapture(address: UInt64, byteCount: Int)
+
+  /// Finish the operation-scoped preparation begun by
+  /// `prepareChannelCapture`, releasing a capture the operation did not
+  /// consume. Exactly-once consumption is the owner's contract even when a
+  /// context copies the owner inside the operation.
+  mutating func finishChannelCapture()
+}
+
+extension ChannelPageTransfers {
+  public mutating func prepareChannelCapture(address: UInt64, byteCount: Int) {}
+  public mutating func finishChannelCapture() {}
 }
 
 /// Tarwin §16.1's large-message fast path. The size threshold is fixed by
