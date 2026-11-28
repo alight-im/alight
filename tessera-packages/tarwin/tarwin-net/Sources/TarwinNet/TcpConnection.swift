@@ -550,16 +550,22 @@ public struct TcpConnection: ~Copyable {
     // start() made them so, not because the wire format cares.
     let entry = mpMappings.first { $0.ssn == seq }
     // Session mode never guesses: no table entry means no mapping — but
-    // the data acknowledgment rides regardless.
+    // the data acknowledgment rides regardless. The table entry is
+    // authoritative for length and fin when present: a DATA_FIN riding
+    // a data chunk is the entry's truth, not the segment's TCP flags —
+    // write() emits data frames without the FIN flag even when the chunk
+    // carries the connection-level fin.
     let mapping = (payloadBytes > 0 || fin) && !(mpExternalMappings && entry == nil)
     let dsn = entry?.dsn ?? (mapping ? mpDsn(forSubflowSeq: seq) : nil)
+    let length = entry.map { Int($0.length) } ?? (payloadBytes + (fin ? 1 : 0))
+    let dataFin = entry?.fin ?? fin
     let ackNow = mpDataAckOverride ?? mpRecvTip
     let dss = DssOption(
       dataAck: ackNow,
       dataSequence: mapping ? dsn : nil,
       subflowSequence: mapping ? seq : nil,
-      dataLevelLength: mapping ? UInt16(payloadBytes + (fin ? 1 : 0)) : nil,
-      checksum: nil, dataFin: fin)
+      dataLevelLength: mapping ? UInt16(length) : nil,
+      checksum: nil, dataFin: mapping ? dataFin : false)
     // 64-bit widths once either space outgrows 32 bits; 32-bit otherwise.
     let ack64 = ackNow > UInt64(UInt32.max)
     let dsn64 = (dsn ?? 0) > UInt64(UInt32.max)
