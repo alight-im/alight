@@ -64,10 +64,15 @@ public final class NetWorker {
   /// Bind a freshly created endpoint object. False when the koid is
   /// already bound — object identity is unique by construction, so a
   /// collision means a kernel object-table bug, not user error.
+  /// §15.2 family/protocol declared at endpointCreate. Defaults keep the
+  /// pre-topic surface source-compatible; the provider always passes them.
+  private var endpointMeta: [UInt64: (family: UInt32, proto: UInt32)] = [:]
+
   @discardableResult
-  public func createEndpoint(koid: UInt64) -> Bool {
+  public func createEndpoint(koid: UInt64, family: UInt32 = 0, proto: UInt32 = 0) -> Bool {
     guard endpoints[koid] == nil else { return false }
     endpoints[koid] = .unbound
+    endpointMeta[koid] = (family, proto)
     return true
   }
 
@@ -330,6 +335,75 @@ public final class NetWorker {
     guard case .stream(let connection, let session)? = endpoints[koid] else { return 0 }
     if let session { return pump.sessionReadable(session) }
     return pump.withConnectionAccess(connection) { $0.readable } ?? 0
+  }
+
+  /// The §15.2 EndpointInfo topic, 96 bytes little-endian: family u32 @0,
+  /// protocol u32 @4, state u32 @8, reserved @12, local NetAddress @16,
+  /// peer NetAddress @48, bytesSent u64 @80, bytesReceived u64 @88.
+  /// State maps the composition's binding plus the connection's TCP state:
+  /// synSent/synReceived are Connecting, every live established-phase
+  /// state is Connected (half-closes included — the topic has no half-close
+  /// granularity), terminal states are Closed. Session-bound streams report
+  /// the leading subflow's byte counters: subflow aggregation is pipe
+  /// business the session surface does not yet total.
+  public func endpointInfo(_ koid: UInt64) -> [UInt8]? {
+    guard let binding = endpoints[koid] else { return nil }
+    let meta = endpointMeta[koid] ?? (0, 0)
+    var state: UInt32 = 0
+    var local: (bytes: [UInt8], port: UInt16) = ([], 0)
+    var peer: (bytes: [UInt8], port: UInt16) = ([], 0)
+    var sent: UInt64 = 0, received: UInt64 = 0
+    switch binding {
+    case .unbound:
+      if let tuple = boundTuples[koid] {
+        state = 1
+        local = (tuple.local, tuple.port)
+      }
+    case .listener:
+      state = 2
+      if let tuple = boundTuples[koid] { local = (tuple.local, tuple.port) }
+    case .datagram:
+      if let tuple = boundTuples[koid] {
+        state = 1
+        local = (tuple.local, tuple.port)
+      }
+    case .stream(let connection, _):
+      switch pump.state(of: connection) {
+      case .synSent, .synReceived: state = 3
+      case .established, .closeWait, .finWait1, .finWait2, .closing, .lastAck, .timeWait: state = 4
+      case .closed, .reset, .timedOut, .idle, .none: state = 5
+      }
+      _ = pump.withConnectionAccess(connection) { c in
+        local = (c.path.local, c.path.localPort)
+        peer = (c.path.remote, c.path.remotePort)
+        sent = c.bytesSent
+        received = c.bytesReceived
+      }
+    }
+    func netAddress(_ tuple: (bytes: [UInt8], port: UInt16)) -> [UInt8] {
+      var out = [UInt8](repeating: 0, count: 32)
+      guard !tuple.bytes.isEmpty else { return out }
+      out[0] = tuple.bytes.count == 4 ? 0 : 1
+      out[4] = UInt8(tuple.port & 0xff)
+      out[5] = UInt8(tuple.port >> 8)
+      for (i, b) in tuple.bytes.enumerated() { out[8 + i] = b }
+      return out
+    }
+    var info = [UInt8](repeating: 0, count: 96)
+    func u32(_ at: Int, _ value: UInt32) {
+      for j in 0..<4 { info[at + j] = UInt8((value >> UInt32(j * 8)) & 0xff) }
+    }
+    func u64(_ at: Int, _ value: UInt64) {
+      for j in 0..<8 { info[at + j] = UInt8((value >> UInt64(j * 8)) & 0xff) }
+    }
+    u32(0, meta.family)
+    u32(4, meta.proto)
+    u32(8, state)
+    info.replaceSubrange(16..<48, with: netAddress(local))
+    info.replaceSubrange(48..<80, with: netAddress(peer))
+    u64(80, sent)
+    u64(88, received)
+    return info
   }
 
   /// Finish the sending side of a stream endpoint.
