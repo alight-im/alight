@@ -57,18 +57,103 @@ public struct LargeChannelCalls<
     guard argumentCount(for: number) != nil else {
       return CallResult(status: syscallStatus(10, 1))
     }
-    var write = self.write
+    if number == TarwinCall.channelWrite {
+      guard words.count == 5 else { return CallResult(status: syscallStatus(1, 1)) }
+      return unsafe invokeWrite(words: words)
+    }
+
     var receive = self.receive
     guard
       let result = serialization.largeMessageSerialized({
-        if number == TarwinCall.channelWrite {
-          return unsafe write.invoke(number: number, words: words)
-        }
-        return unsafe receive.invoke(number: number, words: words)
+        unsafe receive.invoke(number: number, words: words)
       })
     else { return largeMessageSerializationFailure() }
-    self.write = write
     self.receive = receive
+    return result
+  }
+
+  /// `Channel.write` with the sleeping part of a §16.1 capture outside every
+  /// object lock. The upstream provider deliberately captures at the queue's
+  /// atomic commit point; this composition prepares exactly that capture
+  /// first, after the Write-right preflight the system-call ordering rules
+  /// require, then lets the provider consume it once under the channel lock.
+  /// A refusal, close or full queue leaves the preparation to
+  /// `largeMessageWithPrecapture`, which releases it after the operation
+  /// rather than while the caller is inside the channel commit.
+  private mutating func invokeWrite(words: UnsafeBufferPointer<UInt64>) -> CallResult {
+    var write = self.write
+
+    // Keep the upstream wire refusal order before the extra preflight: the
+    // handle-count and user-span checks are arithmetic only, while anything
+    // that can read or revoke payload bytes waits until after Write rights
+    // are proved. A bad byte span is not captured here; ChannelWriteCalls
+    // applies its exact failed-write handle-consumption rule below.
+    let length = unsafe words[2]
+    let handleCount = unsafe words[4]
+    guard handleCount <= 64 else {
+      self.write = write
+      return CallResult(status: syscallStatus(6, 1))
+    }
+    guard handleCount == 0 || (unsafe words[3]) & 7 == 0,
+      largeChannelSpan(
+        unsafe words[3], handleCount * 8, within: write.memory.userRange) != nil
+    else {
+      self.write = write
+      return CallResult(status: syscallStatus(1, 1))
+    }
+    let byteSpan = length <= 65_536
+      ? largeChannelSpan(unsafe words[1], length, within: write.memory.userRange)
+      : nil
+
+    // §9.3.2: prove the object and its Write right before the capture reads
+    // or revokes user memory. ChannelWriteCalls repeats the resolution under
+    // the table lock before moving anything; this first resolution is the
+    // authorization boundary only, so a close racing it cannot consume the
+    // prepared capture: the second resolution fails and the capture is
+    // released unused.
+    var authorizationSpace = write.space
+    let preflight = unsafe authorizationSpace.withPair(named: unsafe words[0]) { pair, table, _ in
+      switch largeResolveEnd(unsafe words[0], need: TarwinRights.write, pair: pair, table: table) {
+      case .denied(let code): return CallResult(status: syscallStatus(code, 1))
+      case .found: return CallResult()
+      }
+    }
+    write.space = authorizationSpace
+    guard preflight.status == 0 else {
+      self.write = write
+      return preflight
+    }
+
+    // The provider rejects an over-limit count before asking for a capture,
+    // so the conversion here is only a prefilter for the preparatory path. A
+    // span already rejected above is ineligible rather than pre-faulted here.
+    let byteCount = byteSpan != nil && length <= UInt64(Int.max) ? Int(length) : 0
+    var transfers = write.transfers
+    let result = largeMessageWithPrecapture(
+      address: unsafe words[1], byteCount: byteCount,
+      transfers: &transfers, serialization: serialization
+    ) { prepared in
+      var preparedWrite = ChannelWriteCalls<
+        Space, Input, Lifecycle, LargeMessagePrecapturedTransfers<Transfers>
+      >(
+        space: write.space, memory: write.memory, lifecycle: write.lifecycle,
+        transfers: prepared)
+      let outcome: CallResult
+      if let serialized = serialization.largeMessageSerialized({
+        unsafe preparedWrite.invoke(number: TarwinCall.channelWrite, words: words)
+      }) {
+        outcome = serialized
+      } else {
+        outcome = largeMessageSerializationFailure()
+      }
+      prepared = preparedWrite.transfers
+      write.space = preparedWrite.space
+      write.memory = preparedWrite.memory
+      write.lifecycle = preparedWrite.lifecycle
+      return outcome
+    }
+    write.transfers = transfers
+    self.write = write
     return result
   }
 }
