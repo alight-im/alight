@@ -537,7 +537,7 @@ public struct TcpConnection: ~Copyable {
         establish(p)
         return true
       }
-      guard f.flags == 18, p.flags & 0x30 == 16, p.sequence == seq,
+      guard f.flags == 18, p.flags & 0x10 == 0x10, p.sequence == seq,
         p.payload.count + (p.flags & 1 != 0 ? 1 : 0) <= min(capacity, 65535)
       else { return false }
       // The peer may have established on our SYN-ACK. Its final ACK can
@@ -583,7 +583,11 @@ public struct TcpConnection: ~Copyable {
       ackPending = true
       return true
     }
-    guard p.flags & 0x30 == 0x10 else { return false }
+    // URG is not masked: in-stream composition semantics (RFC 9293 urgent
+    // processing with no out-of-band surface) treat urgent-marked bytes as
+    // ordinary sequence space; the pointer itself is advisory-only and the
+    // wire codec does not even surface it.
+    guard p.flags & 0x10 == 0x10 else { return false }
     // RFC 9768 §3.2: every CE-marked Acceptable segment counts, control
     // packets and retransmissions included. SYN-bearing segments returned
     // above, so everything reaching here is countable.
