@@ -99,6 +99,115 @@ final class ReclaimScaleBenchmarkTests: XCTestCase {
   }
 
   /// Populate object memory with independently owned compressed pages and
+  /// measure one owner-aware recompression batch of exactly 32 conversions.
+  /// Creation, compression and aging are outside the timed region; the batch
+  /// itself must cost the owner references it converts, never the compressed
+  /// history that happens to exist elsewhere in the pool.
+  private func measureObjectRecompressionBatch(population: Int, shards: Int) -> Double {
+    var best = UInt64.max
+    for _ in 0..<3 {
+      var objectSlots = [MemoryObjectRecord](repeating: MemoryObjectRecord(), count: population)
+      var entrySlots = [MemoryObjectPage](repeating: MemoryObjectPage(), count: population)
+      var pageSlots = [MemoryPageSlot](repeating: MemoryPageSlot(), count: 4)
+      var memoryIndex = MemoryObjectSpaceIndex()
+      let backingMemory = UnsafeMutableRawPointer.allocate(byteCount: 4 * 4096, alignment: 4096)
+      defer { backingMemory.deallocate() }
+      var elapsed: UInt64?
+      var converted: UInt32 = 0
+      objectSlots.withUnsafeMutableBufferPointer { objects in
+        entrySlots.withUnsafeMutableBufferPointer { entries in
+          pageSlots.withUnsafeMutableBufferPointer { pages in
+            let bytes = UnsafeMutableRawBufferPointer(start: backingMemory, count: 4 * 4096)
+            guard let space = MemoryObjectSpace(
+              objects: objects, entries: entries, pages: pages, bytes: bytes,
+              index: &memoryIndex, pageCapacity: 1, pageSize: 4096)
+            else {
+              XCTFail("object space")
+              return
+            }
+            var storage = [UInt8](repeating: 0, count: shards * 4096)
+            var slots = [CompressedSlot](repeating: CompressedSlot(), count: shards * 64)
+            var shardRecords = [CompressedSegmentShard](
+              repeating: CompressedSegmentShard(), count: shards)
+            var positions = [Int](repeating: 0, count: shards)
+            storage.withUnsafeMutableBufferPointer { storageBuffer in
+              slots.withUnsafeMutableBufferPointer { slotBuffer in
+                shardRecords.withUnsafeMutableBufferPointer { shardBuffer in
+                  positions.withUnsafeMutableBufferPointer { positionBuffer in
+                    guard
+                      var pool = CompressedSegment(
+                        identity: 11100 + UInt64(shards), storage: storageBuffer,
+                        slots: slotBuffer, shards: shardBuffer,
+                        shardPositions: positionBuffer)
+                    else {
+                      XCTFail("compressed pool")
+                      return
+                    }
+                    var table = ReclaimTestTable()
+                    var scratchArray = [UInt8](repeating: 0, count: 4096)
+                    let populated = scratchArray.withUnsafeMutableBufferPointer { scratch -> Bool in
+                      for index in 0..<population {
+                        guard let object = space.create(kind: .anonymous, pages: 1)
+                        else {
+                          XCTFail("object creation")
+                          return false
+                        }
+                        var byte = UInt8(index & 0xff)
+                        let written = withUnsafeBytes(of: &byte) {
+                          space.write(object, offset: 0, from: $0)
+                        }
+                        guard written else {
+                          XCTFail("object write")
+                          return false
+                        }
+                        guard space.compressPage(
+                          object, page: 0, tagged: false, scratch: scratch,
+                          pool: &pool, table: &table)
+                        else {
+                          XCTFail("object compression")
+                          return false
+                        }
+                      }
+                      return true
+                    }
+                    guard populated else { return }
+                    for _ in 0..<6 { pool.ageCompressedBlocks() }
+
+                    var workspace = ZstdWorkspace()
+                    scratchArray.withUnsafeMutableBufferPointer { scratch in
+                      let start = Self.nanoseconds()
+                      let report = executeObjectRecompressionBatch(
+                        space: space, pool: &pool,
+                        coldThreshold: machineColdnessThresholds().coldest,
+                        blocks: recompressionExecutionLimit(), scratch: scratch,
+                        table: &table, workspace: &workspace)
+                      elapsed = Self.nanoseconds() - start
+                      converted = report.recompressed
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+      guard let elapsed, converted == recompressionExecutionLimit() else { return .infinity }
+      best = min(best, elapsed)
+    }
+    return Double(best)
+  }
+
+  func testOwnerAwareRecompressionBatchCostDoesNotGrowWithUnrelatedCompressedMemory() {
+    _ = measureObjectRecompressionBatch(population: 100, shards: 4)
+    let small = measureObjectRecompressionBatch(population: 100, shards: 4)
+    let large = measureObjectRecompressionBatch(population: 400, shards: 16)
+    print(
+      "owner-aware recompression batch of 32: \(small) ns beside 100 compressed pages, "
+        + "\(large) ns beside 400")
+    XCTAssertLessThan(large, small * 6)
+  }
+
+  /// Populate object memory with independently owned compressed pages and
   /// measure one owner-aware batch of exactly 32 complete conversions. Object
   /// creation, compression and aging are outside the timed region. Physical
   /// backing is deliberately small because compression releases each resident
