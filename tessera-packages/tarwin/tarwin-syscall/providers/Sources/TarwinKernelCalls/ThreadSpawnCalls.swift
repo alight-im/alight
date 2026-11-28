@@ -72,8 +72,8 @@ public struct ThreadSpawnCalls<C: ThreadSpawnContext>: CallProvider {
       case .spawned(let handle): return CallResult(first: handle)
       case .invalidArgument: return Self.error(1)
       case .outOfMemory: return Self.error(30)
-      case .quotaExceeded: return Self.error(33)
-      case .notEntitled: return Self.error(4)
+      case .quotaExceeded: return Self.error(32)
+      case .notEntitled: return Self.error(5)
       }
     }
   }

@@ -55,7 +55,8 @@ public struct PowerCalls<C: PowerCallContext>: CallProvider {
   private static func map(_ outcome: PowerOutcome) -> CallResult {
     switch outcome {
     case .ok(let first): return CallResult(first: first)
-    case .notEntitled, .accessDenied: return error(4)
+    case .accessDenied: return error(4)
+    case .notEntitled: return error(5)
     case .invalidHandle: return error(2)
     case .wrongType: return error(3)
     case .limit: return error(33)
