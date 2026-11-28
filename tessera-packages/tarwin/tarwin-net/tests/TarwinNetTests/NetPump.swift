@@ -366,3 +366,60 @@ final class NetPumpListenerTests: XCTestCase {
     XCTAssertFalse(handled)
   }
 }
+
+final class NetPumpTransitionTests: XCTestCase {
+  private func connection() -> TcpConnection {
+    let path = TcpPath(
+      local: [192, 0, 2, 2], remote: [192, 0, 2, 1], localPort: 0x8144, remotePort: 80,
+      mtu: 1500)!
+    return TcpConnection(path: path, initialSequence: 1000, receiveBytes: 64, retries: 3)!
+  }
+
+  func testConnectAndHandshakeTransitionsDrainInOrder() {
+    let pump = NetPump(capacity: 4)
+    let id = pump.add(connection())!
+    XCTAssertTrue(pump.drainTransitions().isEmpty)
+    let sink = BoxSink()
+    pump.connect(id, at: 0) { e in sink.publish(e) }
+    // idle → synSent is a completion-worthy transition.
+    let first = pump.drainTransitions()
+    XCTAssertEqual(first.count, 1)
+    XCTAssertEqual(first[0].from, .idle)
+    XCTAssertEqual(first[0].to, .synSent)
+    let syn = tcpSegment(wire(70, [], flags: 18, ack: 1001, window: 64))!
+    XCTAssertTrue(pump.input(syn, at: 1))
+    let drained = pump.drainTransitions()
+    XCTAssertEqual(drained.count, 1)
+    XCTAssertEqual(drained[0].id, id)
+    XCTAssertEqual(drained[0].from, .synSent)
+    XCTAssertEqual(drained[0].to, .established)
+    // Draining is destructive.
+    XCTAssertTrue(pump.drainTransitions().isEmpty)
+  }
+
+  func testIcmpAbortSurfacesAsResetTransition() {
+    let pump = NetPump(capacity: 4)
+    let id = pump.add(connection())!
+    let sink = BoxSink()
+    pump.connect(id, at: 0) { e in sink.publish(e) }
+    _ = pump.drainTransitions()
+    let error = IcmpError(
+      family: .v4, kind: .hostUnreachable, originalFamily: .v4, originalProtocol: 6,
+      originalSource: [192, 0, 2, 2], originalDestination: [192, 0, 2, 1],
+      sourcePort: 0x8144, destinationPort: 80)
+    XCTAssertEqual(pump.inputIcmpError(error, at: 3), .aborted)
+    // Connect failure rendering: synSent → reset is exactly what the
+    // endpoint completion needs for ConnectionRefused.
+    let reset = pump.drainTransitions()
+    XCTAssertEqual(reset.count, 1)
+    XCTAssertEqual(reset[0].from, .synSent)
+    XCTAssertEqual(reset[0].to, .reset)
+  }
+
+  func testRemovalSilencesFurtherTransitions() {
+    let pump = NetPump(capacity: 4)
+    let id = pump.add(connection())!
+    pump.remove(id)
+    XCTAssertTrue(pump.drainTransitions().isEmpty)
+  }
+}

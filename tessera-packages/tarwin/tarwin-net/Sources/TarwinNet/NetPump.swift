@@ -35,6 +35,11 @@ public final class NetPump {
     var listener: TcpListener
     init(_ listener: consuming TcpListener) { self.listener = listener }
   }
+  /// Last-reported state per connection, for transition notification.
+  /// Endpoint completions (§15 connect/accept) and waitAsync signals are
+  /// composition's rendering of these transitions.
+  private var states: [UInt64: TcpState] = [:]
+  private var transitions: [(id: UInt64, from: TcpState, to: TcpState)] = []
   private var listeners: [UInt64: ListenerBox] = [:]
   private var nextListenerOrdinal: UInt64 = 0
   /// Listener ids carry the top bit so they can never collide with
@@ -51,6 +56,7 @@ public final class NetPump {
     guard let id = table.insert(consume connection) else { return nil }
     pacers[id] = FlowPacer()
     if background { self.background.insert(id) }
+    states[id] = table.withConnection(id) { $0.state }
     rearm(id)
     return id
   }
@@ -60,6 +66,7 @@ public final class NetPump {
     _ = table.remove(id)
     pacers[id] = nil
     background.remove(id)
+    states[id] = nil
     timers.disarm(id)
   }
 
@@ -75,9 +82,15 @@ public final class NetPump {
     // One synchronization point for everything the connection knows: the
     // deadline registry and the control law's current pacing rate both
     // refresh here, so no caller can update one and forget the other.
-    let state = table.withConnection(id) { ($0.nextDeadline, $0.pacingBytesPerSecond) }
-    if let (_, rate) = state { pacers[id]?.setRate(rate) }
-    if let (deadline, _) = state, let deadline {
+    let state = table.withConnection(id) {
+      ($0.nextDeadline, $0.pacingBytesPerSecond, $0.state)
+    }
+    if let (_, rate, _) = state { pacers[id]?.setRate(rate) }
+    if let (_, _, current) = state, let previous = states[id], previous != current {
+      transitions.append((id, previous, current))
+      states[id] = current
+    }
+    if let (deadline, _, _) = state, let deadline {
       timers.arm(id, at: deadline)
     } else {
       timers.disarm(id)
@@ -87,6 +100,15 @@ public final class NetPump {
   /// The earliest deadline across all connections — the runtime's next
   /// wakeup, or nil when nothing is pending.
   public func nextDeadline() -> UInt64? { timers.nextDeadline() }
+
+  /// Drain pending state transitions in order. Composition renders these as
+  /// endpoint completions: connect completing (.synSent → .established or
+  /// .reset/.timedOut), peer close (.established → .closeWait) and so on.
+  public func drainTransitions() -> [(id: UInt64, from: TcpState, to: TcpState)] {
+    let out = transitions
+    transitions = []
+    return out
+  }
 
   private func tuple(of id: UInt64) -> TcpTuple? {
     table.withConnection(id) { TcpTuple(path: $0.path) }
@@ -296,6 +318,7 @@ public final class NetPump {
       case .established(let connection):
         if let connectionId = table.insert(consume connection) {
           pacers[connectionId] = FlowPacer()
+          states[connectionId] = table.withConnection(connectionId) { $0.state }
           rearm(connectionId)
           accept(connectionId)
         }
