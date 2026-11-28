@@ -73,6 +73,7 @@ public struct EndpointSyncCalls<C: EndpointCallContext>: CallProvider {
     case TarwinCall.endpointSend, TarwinCall.endpointReceive: return 6
     case TarwinCall.endpointShutdown: return 2
     case TarwinCall.endpointSendTo, TarwinCall.endpointReceiveFrom: return 7
+    case TarwinCall.endpointSendMany, TarwinCall.endpointReceiveMany: return 6
     default: return nil
     }
   }
@@ -113,6 +114,8 @@ public struct EndpointSyncCalls<C: EndpointCallContext>: CallProvider {
     case TarwinCall.endpointShutdown: return shutdown(words)
     case TarwinCall.endpointSendTo: return sendTo(words)
     case TarwinCall.endpointReceiveFrom: return receiveFrom(words)
+    case TarwinCall.endpointSendMany: return sendMany(words)
+    case TarwinCall.endpointReceiveMany: return receiveMany(words)
     default: return endpointCallError(10)
     }
   }
@@ -528,6 +531,150 @@ public struct EndpointSyncCalls<C: EndpointCallContext>: CallProvider {
     }
   }
 
+  /// Endpoint.sendMany(endpoint, messages*, count, flags, port, key).
+  /// §15.3 batched datagram send. Each record is the 56-byte Datagram:
+  /// buffers pointer @0, bufferCount u32 @8, flags u32 @12, NetAddress
+  /// destination @16, transferred u64 @48 written back at completion.
+  /// Copy-mode: every payload copies at submission. UDP hand-off cannot
+  /// partially block, so the first poll sends all records and completes
+  /// with result0 = messages the egress owns.
+  private mutating func sendMany(_ words: UnsafeBufferPointer<UInt64>) -> CallResult {
+    let count = words[2], flags = words[3]
+    guard count >= 1, count <= 256, flags & ~3 == 0 else { return endpointCallError(1) }
+    guard count <= UInt64(Int.max / 56),
+      let records = context.copyIn(address: words[1], bytes: Int(count) * 56)
+    else { return endpointCallError(1) }
+    var messages: [ManyOutgoing] = []
+    for i in 0..<Int(count) {
+      let base = i * 56
+      var buffersPtr: UInt64 = 0
+      for j in 0..<8 { buffersPtr |= UInt64(records[base + j]) << UInt64(j * 8) }
+      let vectorCount = UInt64(records[base + 8]) | UInt64(records[base + 9]) << 8
+        | UInt64(records[base + 10]) << 16 | UInt64(records[base + 11]) << 24
+      guard vectorCount >= 1, vectorCount <= 64,
+        let vector = context.copyIn(address: buffersPtr, bytes: Int(vectorCount) * 24),
+        let spans = decodeBufferVector(vector, count: Int(vectorCount))
+      else { return endpointCallError(1) }
+      var payload: [UInt8] = []
+      for span in spans where span.length > 0 {
+        guard let bytes = context.copyIn(address: span.address, bytes: span.length) else {
+          return endpointCallError(1)
+        }
+        payload.append(contentsOf: bytes)
+      }
+      guard payload.count <= 65527 else { return endpointCallError(1) }
+      guard let address = decodeNetAddress(Array(records[base + 16..<base + 48])) else {
+        return endpointCallError(1)
+      }
+      messages.append(
+        ManyOutgoing(
+          destination: address.address, port: address.port, payload: payload, recordOffset: base))
+    }
+    let ctx = context
+    let worker = ctx.worker
+    let recordsAddress = words[1], port = words[4], key = words[5]
+    return withEndpoint(words[0], need: 8) { koid in
+      guard case .datagram? = worker.binding(of: koid) else { return endpointCallError(23) }
+      worker.submit(NetWorker.Operation(poll: { _ in
+        var completed: UInt64 = 0
+        for message in messages {
+          let failure = worker.sendDatagramTo(
+            koid, destination: message.destination, destinationPort: message.port,
+            payload: message.payload, hops: 64, at: worker.clock)
+          guard failure == nil else { continue }
+          completed += 1
+          var transferred = [UInt8](repeating: 0, count: 8)
+          for j in 0..<8 {
+            transferred[j] = UInt8((UInt64(message.payload.count) >> UInt64(j * 8)) & 0xff)
+          }
+          _ = ctx.copyOut(
+            address: recordsAddress + UInt64(message.recordOffset) + 48, bytes: transferred)
+        }
+        ctx.postCompletion(
+          port: port, key: key, error: 0, result0: completed, result1: 0, aux: 0)
+        return true
+      }))
+      return CallResult()
+    }
+  }
+
+  /// Endpoint.receiveMany(endpoint, messages*, count, flags, port, key).
+  /// Completion drains up to `count` queued datagrams: each record gets
+  /// bytes scattered into its vector (truncated at capacity, flags bit0
+  /// set in the record per §15.3), source NetAddress @16, transferred @48.
+  /// result0 = messages filled. Empty queue holds the operation.
+  private mutating func receiveMany(_ words: UnsafeBufferPointer<UInt64>) -> CallResult {
+    let count = words[2], flags = words[3]
+    guard count >= 1, count <= 256, flags & ~3 == 0 else { return endpointCallError(1) }
+    if flags & 1 != 0 { return endpointCallError(10) }  // Peek: Unsupported
+    guard count <= UInt64(Int.max / 56),
+      let records = context.copyIn(address: words[1], bytes: Int(count) * 56)
+    else { return endpointCallError(1) }
+    var slots: [ManyInbox] = []
+    for i in 0..<Int(count) {
+      let base = i * 56
+      var buffersPtr: UInt64 = 0
+      for j in 0..<8 { buffersPtr |= UInt64(records[base + j]) << UInt64(j * 8) }
+      let vectorCount = UInt64(records[base + 8]) | UInt64(records[base + 9]) << 8
+        | UInt64(records[base + 10]) << 16 | UInt64(records[base + 11]) << 24
+      guard vectorCount >= 1, vectorCount <= 64,
+        let vector = context.copyIn(address: buffersPtr, bytes: Int(vectorCount) * 24),
+        let spans = decodeBufferVector(vector, count: Int(vectorCount))
+      else { return endpointCallError(1) }
+      slots.append(
+        ManyInbox(
+          spans: spans, capacity: spans.reduce(0) { $0 + $1.length }, recordOffset: base))
+    }
+    let ctx = context
+    let worker = ctx.worker
+    let recordsAddress = words[1], port = words[4], key = words[5]
+    return withEndpoint(words[0], need: 4) { koid in
+      guard case .datagram? = worker.binding(of: koid) else { return endpointCallError(23) }
+      worker.submit(NetWorker.Operation(poll: { _ in
+        guard let mailbox = worker.pumpMailbox(koid), mailbox.count > 0 else { return false }
+        var filled: UInt64 = 0
+        for slot in slots {
+          guard let message = worker.readMailboxMessage(koid) else { break }
+          let transferred = min(slot.capacity, message.bytes.count)
+          var offset = 0
+          for span in slot.spans where span.length > 0 && offset < transferred {
+            let n = min(span.length, transferred - offset)
+            guard ctx.copyOut(
+              address: span.address, bytes: Array(message.bytes[offset..<offset + n]))
+            else {
+              ctx.postCompletion(
+                port: port, key: key, error: syscallStatus(1, 6), result0: 0, result1: 0, aux: 0)
+              return true
+            }
+            offset += n
+          }
+          // record writeback: flags bit0 TRUNCATED @12, source @16, transferred @48.
+          var source = [UInt8](repeating: 0, count: 32)
+          source[0] = message.source.count == 4 ? 0 : 1
+          source[4] = UInt8(message.sourcePort & 0xff)
+          source[5] = UInt8(message.sourcePort >> 8)
+          for (i, b) in message.source.enumerated() { source[8 + i] = b }
+          _ = ctx.copyOut(
+            address: recordsAddress + UInt64(slot.recordOffset) + 16, bytes: source)
+          var truncated = [UInt8](repeating: 0, count: 4)
+          if transferred < message.bytes.count { truncated[0] = 1 }
+          _ = ctx.copyOut(
+            address: recordsAddress + UInt64(slot.recordOffset) + 12, bytes: truncated)
+          var countBytes = [UInt8](repeating: 0, count: 8)
+          for j in 0..<8 {
+            countBytes[j] = UInt8((UInt64(transferred) >> UInt64(j * 8)) & 0xff)
+          }
+          _ = ctx.copyOut(
+            address: recordsAddress + UInt64(slot.recordOffset) + 48, bytes: countBytes)
+          filled += 1
+        }
+        ctx.postCompletion(port: port, key: key, error: 0, result0: filled, result1: 0, aux: 0)
+        return true
+      }))
+      return CallResult()
+    }
+  }
+
   /// Endpoint.setOption(endpoint, option, value*, length). Values are u32
   /// per §15.3 unless the option is an address or string; the composed
   /// subset (NoDelay/KeepAlive family/TcpUserTimeout) is u32-shaped.
@@ -564,6 +711,13 @@ public struct EndpointSyncCalls<C: EndpointCallContext>: CallProvider {
       return CallResult(first: UInt64(encoded.count))
     }
   }
+}
+
+private struct ManyOutgoing {
+  let destination: [UInt8], port: UInt16, payload: [UInt8], recordOffset: Int
+}
+private struct ManyInbox {
+  let spans: [(address: UInt64, length: Int)], capacity: Int, recordOffset: Int
 }
 
 /// In-flight send remainder: the poll closure is escaping, so the
