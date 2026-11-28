@@ -191,12 +191,12 @@ public struct TVISAGuestState: Equatable, Sendable {
   public static let spuriousInterrupt: UInt64 = 1023
 
   public var hasPendingListInterrupt: Bool {
-    for entry in listRegisters where entry.isPending { return true }
+    for index in listRegisters.indices where listRegisters[index].isPending { return true }
     return false
   }
 
   public var listRegistersEmpty: Bool {
-    for entry in listRegisters where entry != .empty { return false }
+    for index in listRegisters.indices where listRegisters[index] != .empty { return false }
     return true
   }
 
