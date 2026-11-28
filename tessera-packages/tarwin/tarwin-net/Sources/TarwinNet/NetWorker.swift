@@ -303,6 +303,13 @@ public final class NetWorker {
     if let bound = boundTuples[koid], bound.local != local || bound.port != port {
       return .invalidTuple
     }
+    // two listeners on one tuple is a conflict even when neither bind
+    // claimed it — bindless listen is valid in this composition.
+    guard !portConflict(koid, local: local, port: port) else { return .addressInUse }
+    if boundTuples[koid] == nil {
+      boundTuples[koid] = (local, port)
+      claimPort(koid, local: local, port: port)
+    }
     guard
       let listener = TcpListener(
         serverEntitled: true, local: local, port: port, interface: UInt64(interface),
