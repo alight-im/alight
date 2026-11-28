@@ -529,6 +529,38 @@ public struct MemoryObjectSpace: ~Copyable {
     return copy
   }
 
+  /// Restore every compressed or swapped page in a range to residency.
+  /// Demand-zero holes stay holes: restoration never materializes zero pages
+  /// the caller did not ask for. Frame scratch is sliced per page because tag
+  /// state — and therefore exact logical frame size — varies across entries.
+  private func resolveBackingPages(
+    _ object: Int, pageRange: Range<Int>,
+    frameScratch: UnsafeMutableBufferPointer<UInt8>,
+    pool: inout CompressedSegment,
+    ledger: inout SwapLedger, key: borrowing BootSwapKey,
+    swapInput: UnsafeRawBufferPointer,
+    compressedScratch: UnsafeMutableBufferPointer<UInt8>,
+    nonceScratch: UnsafeMutableBufferPointer<UInt8>
+  ) -> Bool {
+    let handle = MemoryObjectHandle(slot: object, generation: objects[object].generation)
+    for page in pageRange {
+      let entry = entries[entryIndex(object, page: page)]
+      if entry.compressed != nil {
+        let logical = Int(frameBytes(UInt64(pageSize), tagged: entry.compressedTagged))
+        guard frameScratch.count >= logical else { return false }
+        let frame = UnsafeMutableBufferPointer(start: frameScratch.baseAddress, count: logical)
+        guard decompressPage(handle, page: page, scratch: frame, pool: &pool) else { return false }
+      } else if entry.swapSlot >= 0 {
+        guard swapInPage(
+          handle, page: page, ledger: &ledger, key: key, swapInput: swapInput,
+          frameScratch: frameScratch, compressedScratch: compressedScratch,
+          nonceScratch: nonceScratch)
+        else { return false }
+      }
+    }
+    return true
+  }
+
   private func validRange(_ object: Int, offset: Int, count: Int) -> Bool {
     count >= 0 && offset >= 0 && offset <= objects[object].pages * pageSize
       && count <= objects[object].pages * pageSize - offset
@@ -1092,6 +1124,81 @@ public struct MemoryObjectSpace: ~Copyable {
       index += amount
     }
     return true
+  }
+
+  /// Fully backing-transparent kernel read: compressed and swapped pages in
+  /// the byte range are restored to residency first, then the ordinary copy
+  /// runs. Demand-zero holes still read as zero without materializing. Any
+  /// restoration failure copies nothing.
+  public borrowing func read(
+    _ handle: MemoryObjectHandle, offset: Int, into output: UnsafeMutableRawBufferPointer,
+    frameScratch: UnsafeMutableBufferPointer<UInt8>,
+    compressedPool pool: inout CompressedSegment,
+    ledger: inout SwapLedger, key: borrowing BootSwapKey,
+    swapInput: UnsafeRawBufferPointer,
+    compressedScratch: UnsafeMutableBufferPointer<UInt8>,
+    nonceScratch: UnsafeMutableBufferPointer<UInt8>
+  ) -> Bool {
+    guard let object = objectIndex(handle), validRange(object, offset: offset, count: output.count)
+    else { return false }
+    if output.count != 0 {
+      let first = offset / pageSize
+      let last = (offset + output.count - 1) / pageSize
+      guard resolveBackingPages(
+        object, pageRange: first..<(last + 1), frameScratch: frameScratch, pool: &pool,
+        ledger: &ledger, key: key, swapInput: swapInput,
+        compressedScratch: compressedScratch, nonceScratch: nonceScratch)
+      else { return false }
+    }
+    return read(handle, offset: offset, into: output)
+  }
+
+  /// Fully backing-transparent kernel write. Compressed and swapped pages
+  /// are restored before copy-on-write materialization, so no backing state
+  /// is ever mistaken for a demand-zero hole.
+  public borrowing func write(
+    _ handle: MemoryObjectHandle, offset: Int, from input: UnsafeRawBufferPointer,
+    frameScratch: UnsafeMutableBufferPointer<UInt8>,
+    compressedPool pool: inout CompressedSegment,
+    ledger: inout SwapLedger, key: borrowing BootSwapKey,
+    swapInput: UnsafeRawBufferPointer,
+    compressedScratch: UnsafeMutableBufferPointer<UInt8>,
+    nonceScratch: UnsafeMutableBufferPointer<UInt8>
+  ) -> Bool {
+    guard let object = objectIndex(handle), validRange(object, offset: offset, count: input.count)
+    else { return false }
+    if input.count != 0 {
+      let first = offset / pageSize
+      let last = (offset + input.count - 1) / pageSize
+      guard resolveBackingPages(
+        object, pageRange: first..<(last + 1), frameScratch: frameScratch, pool: &pool,
+        ledger: &ledger, key: key, swapInput: swapInput,
+        compressedScratch: compressedScratch, nonceScratch: nonceScratch)
+      else { return false }
+    }
+    return write(handle, offset: offset, from: input)
+  }
+
+  /// Fully backing-transparent pin: compressed and swapped pages in the
+  /// range are restored before pinning, so a DMA pin never fails on backing
+  /// state the caller cannot observe.
+  public borrowing func pin(
+    _ handle: MemoryObjectHandle, pageRange: Range<Int>,
+    frameScratch: UnsafeMutableBufferPointer<UInt8>,
+    compressedPool pool: inout CompressedSegment,
+    ledger: inout SwapLedger, key: borrowing BootSwapKey,
+    swapInput: UnsafeRawBufferPointer,
+    compressedScratch: UnsafeMutableBufferPointer<UInt8>,
+    nonceScratch: UnsafeMutableBufferPointer<UInt8>
+  ) -> Bool {
+    guard let object = objectIndex(handle), pageRange.lowerBound >= 0,
+      pageRange.upperBound <= objects[object].pages, pageRange.lowerBound < pageRange.upperBound,
+      resolveBackingPages(
+        object, pageRange: pageRange, frameScratch: frameScratch, pool: &pool,
+        ledger: &ledger, key: key, swapInput: swapInput,
+        compressedScratch: compressedScratch, nonceScratch: nonceScratch)
+    else { return false }
+    return pin(handle, pageRange: pageRange)
   }
 
   /// Fault-transparent kernel read: restore compressed pages in the byte

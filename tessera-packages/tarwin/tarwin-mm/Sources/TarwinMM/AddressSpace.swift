@@ -166,7 +166,10 @@ public struct UserAddressSpace: ~Copyable {
     _ space: borrowing MemoryObjectSpace, object: MemoryObjectHandle, offset: UInt64,
     size: UInt64, protection: MemoryProtection, executeRight: Bool
   ) -> Bool {
-    guard let info = space.info(object), alignedTo(offset, alignment: pageSize),
+    // One architecture has exactly one page size: object and address space
+    // must agree, or offset and alignment arithmetic diverges silently.
+    guard space.pageSize == Int(pageSize),
+      let info = space.info(object), alignedTo(offset, alignment: pageSize),
       alignedTo(size, alignment: pageSize), offset <= UInt64(info.pages * space.pageSize),
       size <= UInt64(info.pages * space.pageSize) - offset
     else { return false }
@@ -254,7 +257,9 @@ public struct UserAddressSpace: ~Copyable {
     compressedScratch: UnsafeMutableBufferPointer<UInt8>,
     nonceScratch: UnsafeMutableBufferPointer<UInt8>
   ) -> ObjectFaultResolution {
-    guard let info = lookup(address, write: write, execute: execute) else { return .exception }
+    guard space.pageSize == Int(pageSize),
+      let info = lookup(address, write: write, execute: execute)
+    else { return .exception }
     let page = Int(info.objectOffset / UInt64(space.pageSize))
     let writable = write && info.protection == .readWrite
     return space.resolveFault(
