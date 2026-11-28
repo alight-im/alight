@@ -1,0 +1,122 @@
+import TarwinABI
+import TarwinObject
+import TarwinSyscall
+
+/// Kernel boundary for timer calls. The implementation owns timer object
+/// minting, the caller's process identity and table, the monotonic clock and
+/// the entitlement check. Handle publication happens inside withNewTimer,
+/// with the object and table locks held exactly as for ports.
+public protocol TimerCaller {
+  associatedtype Ports: SignalPorts
+  /// Allocate and charge a fresh timer object of the given clock, then hold
+  /// the registry and table locks until publication commits or rolls back.
+  /// The body registers the object in the shared timer table and publishes
+  /// its handle.
+  mutating func withNewTimer(
+    clock: UInt64,
+    _ body: (UnsafePointer<ObjectHeader>, inout TimerTable, inout HandleTable) -> CallResult
+  ) -> CallResult
+  /// Hold the caller's table writer lock, the timer table lock and the clock
+  /// across the body. The first operand is the caller process's KOID, the
+  /// last the kernel monotonic time.
+  mutating func withTimers<R>(
+    _ body: (UInt64, borrowing HandleTable, inout TimerTable, inout Ports, UInt64) -> R
+  ) -> R
+  /// tessera.power.wake, intersected with the job ceiling.
+  var wakeEntitled: Bool { get }
+}
+
+private enum CancelOutcome { case invalidHandle, wrongType, denied, cancelled, idle }
+
+private func timerError(_ code: UInt32) -> CallResult {
+  CallResult(status: syscallStatus(code, 1))
+}
+
+public struct TimerCalls<C: TimerCaller>: CallProvider {
+  public var context: C
+  public init(context: C) { self.context = context }
+  public func argumentCount(for number: UInt64) -> UInt32? {
+    switch number {
+    case TarwinCall.timerCreate, TarwinCall.timerCancel: return 1
+    case TarwinCall.timerSet: return 6
+    case TarwinCall.timerSetPeriodic: return 7
+    default: return nil
+    }
+  }
+  public func copyUserWords(from: UInt64, into: UnsafeMutableBufferPointer<UInt64>) -> Bool {
+    false
+  }
+
+  private static func result(_ arm: TimerArmResult) -> CallResult {
+    switch arm {
+    case .armed: return CallResult()
+    case .invalidArgument: return timerError(1)
+    case .invalidHandle: return timerError(2)
+    case .wrongType: return timerError(3)
+    case .denied: return timerError(4)
+    case .notEntitled: return timerError(5)
+    case .limit: return timerError(33)
+    }
+  }
+
+  public mutating func invoke(number: UInt64, words: UnsafeBufferPointer<UInt64>) -> CallResult {
+    guard let count = argumentCount(for: number) else { return timerError(10) }
+    guard words.count == Int(count) else { return timerError(1) }
+    switch number {
+    case TarwinCall.timerCreate:
+      // Clock must be Monotonic (0) or Boottime (1).
+      guard words[0] <= 1 else { return timerError(1) }
+      return context.withNewTimer(clock: words[0]) { header, timers, table in
+        guard timers.register(header.pointee.koid) else { return timerError(30) }
+        switch table.install(header, rights: TarwinRights.defaultCreated) {
+        case .installed(let name): return CallResult(first: name)
+        default:
+          timers.free(header.pointee.koid)
+          return timerError(33)
+        }
+      }
+    case TarwinCall.timerCancel:
+      let outcome = context.withTimers { process, table, timers, ports, now in
+        var object: UInt64 = 0
+        switch table.reader.pinWithinEpoch(words[0], kind: TarwinKind.timer, need: 8) {
+        case .invalidHandle: return CancelOutcome.invalidHandle
+        case .wrongType: return .wrongType
+        case .accessDenied: return .denied
+        case .found(let ref):
+          object = ref.header.pointee.koid
+          ref.drop { _ in preconditionFailure("lost locked timer reference") }
+        }
+        guard let cancelled = timers.cancel(object, at: now, ports: &ports) else {
+          return CancelOutcome.invalidHandle
+        }
+        return cancelled ? .cancelled : .idle
+      }
+      switch outcome {
+      case .cancelled: return CallResult(first: 1)
+      case .idle: return CallResult()
+      case .invalidHandle: return timerError(2)
+      case .wrongType: return timerError(3)
+      case .denied: return timerError(4)
+      }
+    default:
+      let periodic = number == TarwinCall.timerSetPeriodic
+      let first = words[1]
+      let slackOrPeriod = words[2]
+      let slack = words[periodic ? 3 : 2]
+      let options = words[periodic ? 4 : 3]
+      let destination = words[periodic ? 5 : 4]
+      let key = words[periodic ? 6 : 5]
+      // Only the Wake flag exists; period zero would fire unboundedly often.
+      guard options & ~1 == 0, !periodic || slackOrPeriod != 0 else { return timerError(1) }
+      let wakeEntitled = context.wakeEntitled
+      let arm = context.withTimers { process, table, timers, ports, now in
+        timers.arm(
+          process: process, source: words[0], first: first,
+          period: periodic ? slackOrPeriod : 0, wake: options & 1 != 0,
+          wakeEntitled: wakeEntitled, destination: destination, key: key,
+          table: table, at: now, ports: &ports)
+      }
+      return Self.result(arm)
+    }
+  }
+}
