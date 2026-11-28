@@ -145,6 +145,92 @@ final class MpPipeTests: XCTestCase {
     XCTAssertEqual(pipe.dataAckPosition, serverIdsn &+ 50)
   }
 
+  /// Feed a control-only inbound segment carrying one multipath option body.
+  private func feedControl(_ c: inout TcpConnection, body: [UInt8], at: UInt64) {
+    var options: [UInt8] = [30, UInt8(2 + body.count)] + body
+    while options.count % 4 != 0 { options.append(1) }
+    let segment = tcpSegment(
+      wire(71, [], flags: 16, options: options, ack: 1001, window: 60000))!
+    _ = c.input(segment, at: at) { _ in true }
+  }
+
+  func testFastcloseEmissionCarriesPeerKeyAndClosesPipe() {
+    guard var c = openExternal() else { return XCTFail("no connection") }
+    var pipe = makePipe()
+    pipe.addSubflow(1, mss: 1000)
+    var frames: [[UInt8]] = []
+    XCTAssertTrue(pipe.fastclose(subflow: 1, connection: &c) { frame in
+      frames.append(frame)
+      return true
+    })
+    XCTAssertTrue(pipe.fastClosed)
+    XCTAssertFalse(pipe.write([1, 2, 3][...]))
+    // wire proof: kind-30 option, subtype 7, the PEER's key
+    guard let frame = frames.first, let segment = tcpSegment(frame),
+      let opt = segment.options.multipath.first(where: { $0.subtype == 7 }),
+      let decoded = MpFastClose.decode(opt.body[...])
+    else { return XCTFail("no fastclose on wire") }
+    XCTAssertEqual(decoded.receiverKey, serverKey)
+  }
+
+  func testInboundFastcloseWithCorrectKeyClosesPipe() {
+    guard var c = openExternal() else { return XCTFail("no connection") }
+    var pipe = makePipe()
+    pipe.addSubflow(1, mss: 1000)
+    // peer's fastclose carries OUR key — the one we declared in MP_CAPABLE
+    feedControl(&c, body: MpFastClose(receiverKey: clientKey).encode(), at: 5)
+    pipe.input(subflow: 1, connection: &c)
+    XCTAssertTrue(pipe.fastClosed)
+    XCTAssertEqual(pipe.drainControl(), [.fastClose])
+    XCTAssertFalse(pipe.write([1][...]))
+  }
+
+  func testInboundFastcloseForgedKeyDropped() {
+    guard var c = openExternal() else { return XCTFail("no connection") }
+    var pipe = makePipe()
+    pipe.addSubflow(1, mss: 1000)
+    feedControl(&c, body: MpFastClose(receiverKey: 0xdead_beef).encode(), at: 5)
+    pipe.input(subflow: 1, connection: &c)
+    XCTAssertFalse(pipe.fastClosed)
+    XCTAssertTrue(pipe.drainControl().isEmpty)
+    XCTAssertTrue(pipe.write([1][...]))
+  }
+
+  func testNonTransientTcpRstDropsSubflowFromScheduling() {
+    guard var c = openExternal() else { return XCTFail("no connection") }
+    var pipe = makePipe()
+    pipe.addSubflow(1, mss: 1000)
+    feedControl(&c, body: MpTcpRst(transient: false, reason: 2).encode(), at: 5)
+    pipe.input(subflow: 1, connection: &c)
+    XCTAssertEqual(pipe.drainControl(), [.subflowReset(id: 1, transient: false, reason: 2)])
+    // subflow dead at multipath level: scheduling grants nothing on it
+    XCTAssertTrue(pipe.write([UInt8](repeating: 1, count: 100)[...]))
+    var moved = 0
+    _ = pipe.service(subflow: 1, connection: &c, at: 6, limit: 1000) { _ in
+      moved += 1
+      return true
+    }
+    XCTAssertEqual(moved, 0)
+  }
+
+  func testTransientTcpRstKeepsSubflow() {
+    guard var c = openExternal() else { return XCTFail("no connection") }
+    var pipe = makePipe()
+    pipe.addSubflow(1, mss: 1000)
+    feedControl(&c, body: MpTcpRst(transient: true, reason: 1).encode(), at: 5)
+    pipe.input(subflow: 1, connection: &c)
+    XCTAssertEqual(pipe.drainControl(), [.subflowReset(id: 1, transient: true, reason: 1)])
+    // transient: still schedulable
+    XCTAssertTrue(pipe.write([UInt8](repeating: 1, count: 100)[...]))
+    var emitted = 0
+    let moved = pipe.service(subflow: 1, connection: &c, at: 6, limit: 1000) { _ in
+      emitted += 1
+      return true
+    }
+    XCTAssertGreaterThan(moved, 0)
+    XCTAssertEqual(emitted, 1)
+  }
+
   func testControlEventsSurfaceTyped() {
     guard var c = openExternal() else { return XCTFail("no connection") }
     var pipe = makePipe()

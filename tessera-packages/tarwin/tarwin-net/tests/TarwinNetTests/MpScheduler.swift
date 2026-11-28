@@ -35,6 +35,8 @@ final class MpSchedulerTests: XCTestCase {
   func testSchedulerAssignmentLandsOnWire() {
     guard var c = openExternal() else { return XCTFail("no connection") }
     var scheduler = MpScheduler(idsn: clientIdsn)
+    scheduler.addSubflow(1, mss: 1000)
+    scheduler.addSubflow(2, mss: 1000)
     XCTAssertTrue(scheduler.write([UInt8](repeating: 7, count: 200)[...]))
     guard let (mapping, payload) = scheduler.assignment(subflow: 1, limit: 100)
     else { return XCTFail("no assignment") }
@@ -58,6 +60,8 @@ final class MpSchedulerTests: XCTestCase {
   func testNonLinearMappingOnSecondWrite() {
     guard var c = openExternal() else { return XCTFail("no connection") }
     var scheduler = MpScheduler(idsn: clientIdsn)
+    scheduler.addSubflow(1, mss: 1000)
+    scheduler.addSubflow(2, mss: 1000)
     XCTAssertTrue(scheduler.write([UInt8](repeating: 7, count: 300)[...]))
     _ = scheduler.assignment(subflow: 2, limit: 200)
     guard let (mapping, payload) = scheduler.assignment(subflow: 1, limit: 100)
@@ -80,6 +84,8 @@ final class MpSchedulerTests: XCTestCase {
   func testRetransmissionRebindsSameNonLinearMapping() {
     guard var c = openExternal() else { return XCTFail("no connection") }
     var scheduler = MpScheduler(idsn: clientIdsn)
+    scheduler.addSubflow(1, mss: 1000)
+    scheduler.addSubflow(2, mss: 1000)
     XCTAssertTrue(scheduler.write([UInt8](repeating: 7, count: 100)[...]))
     guard let (mapping, payload) = scheduler.assignment(subflow: 1, limit: 100)
     else { return XCTFail() }
@@ -148,6 +154,7 @@ final class MpSchedulerTests: XCTestCase {
   func testCongestionCollapseThenRecovery() {
     var scheduler = MpScheduler(idsn: clientIdsn)
     scheduler.addSubflow(1, mss: 1000)
+    scheduler.addSubflow(2, mss: 1000)
     for _ in 0..<8 { scheduler.subflowAcknowledged(1, bytes: 1000) }
     scheduler.subflowCongestion(1)
     // inflation on recovery entry: window above the halved threshold
@@ -337,6 +344,8 @@ final class MpSchedulerTests: XCTestCase {
 
   func testDataAckFreesSchedulerBuffer() {
     var scheduler = MpScheduler(idsn: clientIdsn)
+    scheduler.addSubflow(1, mss: 1000)
+    scheduler.addSubflow(2, mss: 1000)
     XCTAssertTrue(scheduler.write([UInt8](repeating: 7, count: 100)[...]))
     guard let (mapping, _) = scheduler.assignment(subflow: 1, limit: 100) else { return XCTFail() }
     XCTAssertEqual(scheduler.bufferedBytes, 100)
@@ -349,6 +358,8 @@ final class MpSchedulerTests: XCTestCase {
 
   func testFailedSubflowReturnsDataSchedulable() {
     var scheduler = MpScheduler(idsn: clientIdsn)
+    scheduler.addSubflow(1, mss: 1000)
+    scheduler.addSubflow(2, mss: 1000)
     XCTAssertTrue(scheduler.write([UInt8](repeating: 7, count: 200)[...]))
     guard let first = scheduler.assignment(subflow: 1, limit: 100) else { return XCTFail() }
     XCTAssertEqual(first.mapping.dsn, clientIdsn)
