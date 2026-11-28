@@ -127,6 +127,10 @@ pack_configuration OPTIONS '{"flags":[],"kernelOptions":[0],"securityVersion":1,
 pack_configuration ORDER '{"kernelOptions":[],"flags":[],"securityVersion":1,"slot":"A"}'
 pack_configuration UNKNOWN '{"flags":["unknown"],"kernelOptions":[],"securityVersion":1,"slot":"A"}'
 pack_configuration DUPLICATE '{"flags":["debug","debug"],"kernelOptions":[],"securityVersion":1,"slot":"A"}'
+pack_configuration EXTRA '{"extra":0,"flags":[],"kernelOptions":[],"securityVersion":1,"slot":"A"}'
+pack_configuration WHITESPACE '{"flags": [],"kernelOptions":[],"securityVersion":1,"slot":"A"}'
+pack_configuration VERSION_ZERO '{"flags":[],"kernelOptions":[],"securityVersion":01,"slot":"A"}'
+pack_configuration SLOT_CASE '{"flags":[],"kernelOptions":[],"securityVersion":1,"slot":"a"}'
 
 utc=$(date +%s)
 state_dir=$factory
@@ -256,5 +260,9 @@ refused_as_configuration OPTIONS 'a kernel option no signature allows' || failur
 refused_as_configuration ORDER 'a noncanonical member order' || failures=$((failures + 1))
 refused_as_configuration UNKNOWN 'a flag no signature allows' || failures=$((failures + 1))
 refused_as_configuration DUPLICATE 'a repeated flag' || failures=$((failures + 1))
+refused_as_configuration EXTRA 'a member outside the closed configuration object' || failures=$((failures + 1))
+refused_as_configuration WHITESPACE 'whitespace outside the canonical spelling' || failures=$((failures + 1))
+refused_as_configuration VERSION_ZERO 'a noncanonical security-version integer' || failures=$((failures + 1))
+refused_as_configuration SLOT_CASE 'a noncanonical slot spelling' || failures=$((failures + 1))
 ((failures == 0)) || { echo "boot-config-scenarios.sh: $failures checks failed" >&2; exit 1; }
 echo "boot-config-scenarios.sh: section 6.3 boot-configuration admission held"
