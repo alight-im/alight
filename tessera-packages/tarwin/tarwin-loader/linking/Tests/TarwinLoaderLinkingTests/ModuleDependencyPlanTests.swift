@@ -117,9 +117,16 @@ final class ModuleDependencyPlanTests: XCTestCase {
     let planned = planGraph([
       ("", [("A", "first"), ("A", "second")], false),
       ("A", [], false),
-    ])
+    ], edgeCapacity: 1)
     XCTAssertEqual(planned.result, .planned(edgeCount: 1))
     XCTAssertEqual(planned.edges[0], LoaderDependencyEdge(dependent: 0, dependency: 1))
+  }
+
+  func testSelfImportIsADependencyCycle() {
+    let planned = planGraph([
+      ("A", [("A", "object")], false)
+    ])
+    XCTAssertEqual(planned.result, .cyclic)
   }
 
   func testMissingModuleRefusesTheWholeClosure() {

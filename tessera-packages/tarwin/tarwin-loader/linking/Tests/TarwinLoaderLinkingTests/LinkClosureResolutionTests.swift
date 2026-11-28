@@ -267,13 +267,21 @@ final class LinkClosureResolutionTests: XCTestCase {
     // The module table records the name bytes by reference: they stay
     // allocated for the rest of the test process, as a process's pinned
     // module names would in the kernel.
-    var elements = zip(images, pinnedNames).map { element, name in
+    let elements = zip(images, pinnedNames).map { element, name in
       LinkClosureImage(
         validated: element.image.validated!,
         name: UnsafeRawBufferPointer(start: name.baseAddress, count: element.name.utf8.count),
         exports: element.image.exports, base: element.base)
     }
-    var steps = images.indices.map { index in
+    // These fixtures have no framework-to-framework edges: every nonempty
+    // framework precedes the empty-named root in dependency order, while the
+    // image array itself remains the planner's strictly name-ordered input.
+    let steps = images.indices.sorted { left, right in
+      let leftRoot = images[left].name.isEmpty
+      let rightRoot = images[right].name.isEmpty
+      if leftRoot != rightRoot { return !leftRoot && rightRoot }
+      return left < right
+    }.map { index in
       LoaderImageLoadStep(image: UInt32(index), reuseExisting: images[index].reuse)
     }
     let counts = elements.map { element -> Int in
@@ -323,13 +331,13 @@ final class LinkClosureResolutionTests: XCTestCase {
     guard framework.validated != nil, root.validated != nil, framework.exports != nil
     else { return }
     let modules = Modules(capacity: 4)
-    // Dependency order: the framework first, the root second. Names sort
-    // "framework" before the empty-root order used for planning; the steps
-    // index the images array as given.
+    // The image array is the planner's name-ordered input: the empty root
+    // first, then "framework". Dependency order still binds the framework
+    // first through the steps the helper builds.
     let (result, lists) = resolve(
       images: [
-        (framework, "framework", 0x4000_0000, false),
         (root, "", 0x8000_0000, false),
+        (framework, "framework", 0x4000_0000, false),
       ], modules: modules)
     XCTAssertEqual(result, .resolved)
     guard let object = frameworkFixture.objects["object"] else {
@@ -337,7 +345,7 @@ final class LinkClosureResolutionTests: XCTestCase {
       return
     }
     // The root's one import is the object at the framework's load bias.
-    XCTAssertEqual(lists[1], [0x4000_0000 + object])
+    XCTAssertEqual(lists[0], [0x4000_0000 + object])
     if case .loaded(let base) = modules.state("framework") {
       XCTAssertEqual(base, 0x4000_0000)
     } else {
@@ -359,14 +367,14 @@ final class LinkClosureResolutionTests: XCTestCase {
     let modules = Modules(capacity: 4)
     let (result, _) = resolve(
       images: [
-        (framework, "framework", 0x4000_0000, false),
         (root, "", 0x8000_0000, false),
+        (framework, "framework", 0x4000_0000, false),
       ], modules: modules)
     guard case .linkFailure(let image, let failure) = result else {
       XCTFail("a missing symbol resolved")
       return
     }
-    XCTAssertEqual(image, 1)
+    XCTAssertEqual(image, 0)
     XCTAssertEqual(failure.cause, .symbolMissing)
     if case .absent = modules.state("framework") {} else {
       XCTFail("the framework stayed bound after the refusal")
@@ -416,6 +424,29 @@ final class LinkClosureResolutionTests: XCTestCase {
     }
   }
 
+  func testImagesOutsideModuleNameOrderAreInvalid() {
+    let frameworkFixture = ClosureFixture(imports: [], exports: ["object"])
+    let rootFixture = ClosureFixture(
+      imports: [(ClosureFixture.rwSlot(0), "framework", "object")])
+    let framework = PinnedClosureImage(
+      fixture: frameworkFixture, reservationBytes: reservationBytes)
+    let root = PinnedClosureImage(fixture: rootFixture, reservationBytes: reservationBytes)
+    guard framework.validated != nil, root.validated != nil else {
+      XCTFail("fixtures do not validate")
+      return
+    }
+    let modules = Modules(capacity: 4)
+    let (result, _) = resolve(
+      images: [
+        (framework, "framework", 0x4000_0000, false),
+        (root, "", 0x8000_0000, false),
+      ], modules: modules)
+    XCTAssertEqual(result, .invalid)
+    if case .absent = modules.state("framework") {} else {
+      XCTFail("a module was bound for an unordered closure")
+    }
+  }
+
   func testAlreadyLoadedModuleIsNotBoundAgain() {
     let frameworkFixture = ClosureFixture(imports: [], exports: ["object"])
     let rootFixture = ClosureFixture(
@@ -436,14 +467,14 @@ final class LinkClosureResolutionTests: XCTestCase {
     // root resolves against the bound module without any new binding.
     let (result, lists) = resolve(
       images: [
-        (framework, "framework", 0x4000_0000, true),
         (root, "", 0x8000_0000, false),
+        (framework, "framework", 0x4000_0000, true),
       ], modules: modules)
     XCTAssertEqual(result, .resolved)
     guard let object = frameworkFixture.objects["object"] else {
       XCTFail("fixture has no object")
       return
     }
-    XCTAssertEqual(lists[1], [0x4000_0000 + object])
+    XCTAssertEqual(lists[0], [0x4000_0000 + object])
   }
 }
