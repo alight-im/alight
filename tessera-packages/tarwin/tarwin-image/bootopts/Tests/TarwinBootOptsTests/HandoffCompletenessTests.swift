@@ -20,7 +20,7 @@ func handoffInfo() -> BootInfo {
   info.month = train.month
   info.week = train.week
   info.mapAddress = 0x2_1000
-  info.deviceTree = 0x2_2000
+  info.deviceTree = 0x3_0000
   info.bootSet = 0x4_0000
   info.bootSetSize = 0x5000
   info.entropy0 = 1
@@ -32,6 +32,7 @@ func handoffInfo() -> BootInfo {
 func handoffRegions(framebuffer: Bool = false, panic: Bool = false) -> [PhysicalRegion] {
   var regions = [
     PhysicalRegion(base: 0x2_0000, length: 0x3000, kind: 8, attributes: 0),
+    PhysicalRegion(base: 0x3_0000, length: 0x1000, kind: 1, attributes: 0),
     PhysicalRegion(base: 0x4_0000, length: 0x5000, kind: 7, attributes: 0),
     PhysicalRegion(base: 0x5_0000, length: testImageBytes, kind: 1, attributes: 0),
   ]
@@ -208,12 +209,40 @@ private func validate(
 
     info = handoffInfo()
     info.deviceTree = 0
-    info.rsdp = 0x2_2000
+    info.rsdp = 0x3_0000
     #expect(validate(info, handoffRegions()) == .failure(.malformedFirmwareTable))
 
-    info.uefiTable = 0x2_2100
+    info.uefiTable = 0x3_0100
     if case .failure(let rejection) = validate(info, handoffRegions()) {
       Issue.record("a complete aligned UEFI table pair was rejected: \(rejection)")
+    }
+
+    info.rsdp += 8
+    #expect(validate(info, handoffRegions()) == .failure(.malformedFirmwareTable))
+    info.rsdp -= 8
+    info.uefiTable += 4
+    #expect(validate(info, handoffRegions()) == .failure(.malformedFirmwareTable))
+  }
+
+  @Test func firmwareTablesNeedReadableUnownedBackingForTheirStructuralPrefix() {
+    var info = handoffInfo()
+    info.deviceTree = 0x3_0ff8
+    #expect(validate(info, handoffRegions()) == .failure(.uncoveredFirmwareTable))
+
+    info = handoffInfo()
+    info.deviceTree = 0x8_0000
+    var regions = handoffRegions()
+    regions.append(PhysicalRegion(base: 0x8_0000, length: 0x1000, kind: 10, attributes: 0))
+    #expect(validate(info, regions) == .failure(.uncoveredFirmwareTable))
+
+    regions = handoffRegions()
+    regions.append(PhysicalRegion(base: 0x8_0000, length: 0x1000, kind: 2, attributes: 0))
+    #expect(validate(info, regions) == .failure(.uncoveredFirmwareTable))
+
+    regions = handoffRegions()
+    regions.append(PhysicalRegion(base: 0x8_0000, length: 0x1000, kind: 3, attributes: 0))
+    if case .failure(let rejection) = validate(info, regions) {
+      Issue.record("firmware-runtime-data backing was rejected: \(rejection)")
     }
   }
 
@@ -235,7 +264,8 @@ private func validate(
 
   @Test func handoffValidationReadsEveryMemoryMapEntryOnce() {
     var regions = [
-      PhysicalRegion(base: 0x2_0000, length: 0x2_0000, kind: 8, attributes: 0),
+      PhysicalRegion(base: 0x2_0000, length: 0x1_0000, kind: 8, attributes: 0),
+      PhysicalRegion(base: 0x3_0000, length: 0x1000, kind: 1, attributes: 0),
       PhysicalRegion(base: 0x4_0000, length: 0x5000, kind: 7, attributes: 0),
       PhysicalRegion(base: 0x5_0000, length: testImageBytes, kind: 1, attributes: 0),
     ]
@@ -263,14 +293,14 @@ private func validate(
 
   @Test func requiredOwnershipCoverageIsComplete() {
     var regions = handoffRegions()
-    regions[2] = PhysicalRegion(base: 0x5_0000, length: testImageBytes / 2, kind: 1, attributes: 0)
+    regions[3] = PhysicalRegion(base: 0x5_0000, length: testImageBytes / 2, kind: 1, attributes: 0)
     #expect(validate(handoffInfo(), regions) == .failure(.kernelMemoryNotReserved))
 
     // Split or merged reserved descriptors still prove the exact kernel
     // bytes are not allocator memory; exact isolation is the producer's
     // proof, not a wire-layout requirement the kernel can enforce.
     regions = handoffRegions()
-    regions[2] = PhysicalRegion(base: 0x5_0000, length: testImageBytes / 2, kind: 1, attributes: 0)
+    regions[3] = PhysicalRegion(base: 0x5_0000, length: testImageBytes / 2, kind: 1, attributes: 0)
     regions.append(
       PhysicalRegion(
         base: 0x5_0000 + testImageBytes / 2, length: testImageBytes / 2, kind: 1, attributes: 0))
@@ -279,14 +309,14 @@ private func validate(
     }
 
     regions = handoffRegions()
-    regions[2] = PhysicalRegion(
+    regions[3] = PhysicalRegion(
       base: 0x4_f000, length: testImageBytes + 0x1000, kind: 1, attributes: 0)
     if case .failure(let rejection) = validate(handoffInfo(), regions) {
       Issue.record("merged reserved kernel coverage rejected: \(rejection)")
     }
 
     regions = handoffRegions()
-    regions[1] = PhysicalRegion(base: 0x4_0000, length: 0x1000, kind: 7, attributes: 0)
+    regions[2] = PhysicalRegion(base: 0x4_0000, length: 0x1000, kind: 7, attributes: 0)
     #expect(validate(handoffInfo(), regions) == .failure(.uncoveredBootSet))
   }
 }
