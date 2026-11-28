@@ -231,6 +231,18 @@ final class MpPipeTests: XCTestCase {
     XCTAssertEqual(emitted, 1)
   }
 
+  func testInboundPrioAppliesBackupToScheduling() {
+    guard var c = openExternal() else { return XCTFail("no connection") }
+    var pipe = makePipe()
+    pipe.addSubflow(1, mss: 1000)
+    feedControl(&c, body: MpPrio(backup: true).encode(), at: 5)
+    pipe.input(subflow: 1, connection: &c)
+    // the event still surfaces for observability
+    XCTAssertTrue(pipe.drainControl().contains(.priority(backup: true)))
+    // the marking took: scheduler sees subflow 1 as backup
+    XCTAssertTrue(pipe.isBackup(1))
+  }
+
   func testControlEventsSurfaceTyped() {
     guard var c = openExternal() else { return XCTFail("no connection") }
     var pipe = makePipe()
