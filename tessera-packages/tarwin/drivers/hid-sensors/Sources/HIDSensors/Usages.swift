@@ -14,9 +14,12 @@ public enum SensorKind: UInt32, Equatable, Hashable, Sendable {
   case ambientLight = 4
   case proximity = 5
   case gravity = 6
+  case linearAcceleration = 7
   case rotationVector = 8
+  case stepCounter = 9
   case temperature = 11
   case humidity = 12
+  case hinge = 14
 }
 
 /// The shape of one sample (LibTessera.md 16.2, `sampleFormat`).
@@ -38,9 +41,11 @@ public enum SensorSampleFormat: UInt32, Equatable, Sendable {
 extension SensorKind {
   public var format: SensorSampleFormat {
     switch self {
-    case .accelerometer, .gyroscope, .magnetometer, .gravity: return .vector3F32
+    case .accelerometer, .gyroscope, .magnetometer, .gravity, .linearAcceleration:
+      return .vector3F32
     case .rotationVector: return .quaternionF32
-    case .barometer, .ambientLight, .proximity, .temperature, .humidity: return .scalarF32
+    case .barometer, .ambientLight, .proximity, .temperature, .humidity, .stepCounter, .hinge:
+      return .scalarF32
     }
   }
 }
@@ -59,8 +64,11 @@ enum SensorUsage {
   static let accelerometer3D: UInt16 = 0x73
   static let gyrometer3D: UInt16 = 0x76
   static let gravityVector: UInt16 = 0x7b
+  static let linearAccelerometer: UInt16 = 0x7c
   static let compass3D: UInt16 = 0x83
   static let deviceOrientation: UInt16 = 0x8a
+  static let pedometer: UInt16 = 0xb4
+  static let hingeAngleSensor: UInt16 = 0xe4
 
   // Common fields of an input report.
   static let state: UInt16 = 0x201
@@ -89,6 +97,8 @@ enum SensorUsage {
   static let humanPresence: UInt16 = 0x4b1
   static let humanProximityRange: UInt16 = 0x4b2
   static let illuminance: UInt16 = 0x4d1
+  static let stepCount: UInt16 = 0x594
+  static let hingeAngle: UInt16 = 0x5e1
 
   // A data field's usage with a modifier in its top four bits names a
   // property of that field.
@@ -121,6 +131,8 @@ enum SensorUsage {
 /// a measurement.
 enum SensorUnit {
   static let unspecified: UInt32 = 0x00
+  static let radian: UInt32 = 0x12
+  static let degrees: UInt32 = 0x14
   // The names are the ones the HID Sensor Usages tables give the
   // encodings, which is what a hub's firmware was written against. Where
   // a name disagrees with what HID 1.11 section 6.2.2.7 makes of the same
@@ -138,4 +150,6 @@ enum SensorUnit {
   static let milligauss: UInt32 = 0xe101
   static let gauss: UInt32 = 0x00f0_e101
   static let lux: UInt32 = 0x0100_00e1
+  static let kelvin: UInt32 = 0x0100_0100
+  static let fahrenheit: UInt32 = 0x0300_0100
 }

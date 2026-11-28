@@ -7,10 +7,11 @@ import TarwinDeviceKit
 
 /// What a sensor declares of itself (DeviceKit.md 13.3 item 2: ranges,
 /// resolution, rates and its hardware FIFO). Values are in the unit of the
-/// kind's samples: m/s² (accelerometer, gravity), rad/s (gyroscope), µT
-/// (magnetometer), hPa (barometer), lux (ambient light), cm (proximity),
-/// °C (temperature), percent (humidity); a rotation vector is a unit
-/// quaternion (x, y, z, w).
+/// kind's samples: m/s² (accelerometer, gravity, linear acceleration),
+/// rad/s (gyroscope), µT (magnetometer), hPa (barometer), lux (ambient
+/// light), cm (proximity), °C (temperature), percent (humidity), steps
+/// (step counter), radians (hinge); a rotation vector is a unit quaternion
+/// (x, y, z, w).
 public struct SensorInfo: Equatable, Sendable {
   /// The sensor's index in its hub: what `configure` takes and samples carry.
   public let index: Int

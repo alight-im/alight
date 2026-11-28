@@ -33,9 +33,16 @@ carry a hub.
 
 Kinds served: accelerometer, gyroscope, magnetometer, barometer, ambient
 light (illuminance), proximity (a range, or presence only), gravity,
-rotation vector (device orientation as a quaternion), temperature and
-humidity. Samples are single-precision values in m/s², rad/s, µT, hPa,
-lux, cm, °C and percent.
+linear acceleration, step counter (a pedometer's count of steps since its
+reset), hinge (the interior angle of a foldable's two panels), rotation
+vector (device orientation as a quaternion), temperature and humidity.
+Samples are single-precision values in m/s², rad/s, µT, hPa, lux, cm, °C,
+percent, steps and radians; a hinge in degrees, as the usage tables write
+it, is radians here, as every angular quantity is. Temperatures in kelvin
+or degrees Fahrenheit are shifted into degrees Celsius at any unit
+exponent, and a resolution, being a width rather than a value, is scaled
+but never shifted. A step count in a unit that is not a plain count is
+not served.
 
 A sensor that stamps its own samples has them placed on the system clock
 by those stamps, so the samples of a batch are as far apart as they were
@@ -62,8 +69,8 @@ real hardware.
 - The bus bindings: `drivers/i2c-hid` (`I2CHIDSensorDevice`) and
   `drivers/usb` (`UsbHIDSensorDriver`) hand a hub to this package and
   register `SensorsFamily`.
-- Hinge angle (a vendor-defined custom sensor), inclinometers, linear
-  acceleration, step counters, the colour channels of a light sensor,
-  temperature in kelvin.
+- Inclinometers (the sensor service has no kind for a tilt meter), step
+  detectors, activity and device-position sensors, heart rate, the colour
+  channels of a light sensor.
 - The sensor service's side: permissions and rate limits for applications
   (DeviceKit.md 13.3 item 4).
