@@ -28,17 +28,39 @@ public struct DeepTimerExpiration: Equatable, Sendable {
   }
 }
 
-/// The result of one bounded comparator-interrupt service pass. `update` is
-/// the state of the architectural comparator after the batch. When it is
-/// `.fireNow` the lane still has a closed window; the interrupt owner drains
-/// another bounded batch rather than looping without a bound inside the IRQ.
+/// The deadline evidence sampled immediately after comparator-interrupt
+/// entry, before any queue in the batch was drained. `source` identifies
+/// which lane or external registration formed the center root, so the
+/// interrupt owner can dispatch the batch to that owner instead of scanning
+/// every subsystem. It is nil only when the clock cannot be sampled or no
+/// concrete deadline remains.
+public struct DeepTimerInterruptBatch: Equatable, Sendable {
+  public let drained: Int
+  public let deadline: DeepNextDeadline?
+  public let counter: UInt64
+
+  @_semantics("tarwin.context.any")
+  public init(drained: Int, deadline: DeepNextDeadline?, counter: UInt64) {
+    self.drained = drained
+    self.deadline = deadline
+    self.counter = counter
+  }
+}
+
+/// The result of one bounded comparator-interrupt service pass. `deadline`
+/// is the pre-drain center root and routing evidence; `update` is the state
+/// of the architectural comparator after the batch. When it is `.fireNow`
+/// the lane still has a closed window; the interrupt owner drains another
+/// bounded batch rather than looping without a bound inside the IRQ.
 public struct DeepTimerInterruptResult: Equatable, Sendable {
   public let drained: Int
+  public let deadline: DeepNextDeadline?
   public let update: DeepTicklessUpdate
 
   @_semantics("tarwin.context.any")
-  public init(drained: Int, update: DeepTicklessUpdate) {
+  public init(drained: Int, deadline: DeepNextDeadline?, update: DeepTicklessUpdate) {
     self.drained = drained
+    self.deadline = deadline
     self.update = update
   }
 }
@@ -185,6 +207,15 @@ public struct DeepTimerLane: ~Copyable {
   @_semantics("tarwin.context.any")
   public func nextDeadline(at now: SystemTime) -> DeepNextDeadline? {
     center.next(at: now)
+  }
+
+  /// The registration through which one lane-owned queue publishes. The
+  /// interrupt owner compares the pre-drain root against this key to tell a
+  /// lane queue batch from a batch belonging to an external subsystem. The
+  /// key remains valid for the lane's whole life and must not be unregistered.
+  @_semantics("tarwin.context.any")
+  public func laneQueueSource(_ domain: DeepDeadlineDomain) -> DeepDeadlineKey {
+    sourceKey(domain)
   }
 
   /// Register another subsystem's per-CPU deadline source. Tokens 1 and 2
@@ -599,23 +630,65 @@ public struct DeepTimerLane: ~Copyable {
     tickless.replan(clock: clock, center: center, hardware: &hardware)
   }
 
-  /// Consume the architectural one-shot interrupt, drain a bounded expiry
-  /// batch, and reprogram the comparator from the post-drain center. The
-  /// caller supplies storage for at most one interrupt-window batch. If the
-  /// result is `.fireNow`, more closed windows remain; the owner invokes the
-  /// next bounded batch before re-enabling a long idle state.
+  /// Consume the architectural one-shot interrupt and drain a bounded batch
+  /// of the lane-owned queues, deliberately without reprogramming yet. The
+  /// result carries the pre-drain center root: its `source` is the routing
+  /// key of the subsystem whose owner must drain next. Owners of external
+  /// UTC, scheduler, timer-object or accounting queues use that key, drain
+  /// their own bounded batch, republish through this lane under the same
+  /// serialization, and only then call `finishComparatorInterrupt`. Splitting
+  /// the pass this way keeps one comparator and one bounded interrupt window
+  /// without scanning every subsystem or requiring the lane to know their
+  /// concrete queue types.
   // Invariant: writes only below `output.count`, through
   // `takeExpirationBatch`; the caller vouches the output storage is writable.
+  @_semantics("tarwin.context.any")
+  @unsafe public mutating func beginComparatorInterrupt<Hardware: DeepDeadlineTimerHardware>(
+    clock: SystemClocks, hardware: inout Hardware,
+    into output: UnsafeMutableBufferPointer<DeepTimerExpiration>
+  ) -> DeepTimerInterruptBatch {
+    tickless.noteComparatorFired()
+    let counter = hardware.readCounter()
+    let deadline: DeepNextDeadline?
+    if let now = clock.read(counter: counter) {
+      deadline = center.next(at: now)
+    } else {
+      deadline = nil
+    }
+    let drained = unsafe takeExpirationBatch(clock: clock, counter: counter, into: output)
+    return DeepTimerInterruptBatch(drained: drained, deadline: deadline, counter: counter)
+  }
+
+  /// Finish a split comparator-interrupt pass after every external owner
+  /// implicated by `DeepTimerInterruptBatch.deadline` has drained and
+  /// republished. This is also the correct finish when no external source
+  /// was implicated: the lane-owned batch has already republished its queues.
+  @_semantics("tarwin.context.any")
+  @discardableResult
+  public mutating func finishComparatorInterrupt<Hardware: DeepDeadlineTimerHardware>(
+    clock: SystemClocks, hardware: inout Hardware
+  ) -> DeepTicklessUpdate {
+    replanComparator(clock: clock, hardware: &hardware)
+  }
+
+  /// Consume the architectural one-shot interrupt, drain a bounded expiry
+  /// batch, and reprogram the comparator from the post-drain center. This is
+  /// the complete service form for a lane with no external batch to drain in
+  /// between. A composition with external sources uses `beginComparatorInterrupt`
+  /// and `finishComparatorInterrupt` around their bounded drains instead.
+  /// If the result is `.fireNow`, more closed windows remain; the owner
+  /// invokes the next bounded batch before re-enabling a long idle state.
+  // Invariant: writes only below `output.count`, through
+  // `beginComparatorInterrupt`; the caller vouches the output storage is writable.
   @_semantics("tarwin.context.any")
   @unsafe public mutating func serviceComparatorInterrupt<Hardware: DeepDeadlineTimerHardware>(
     clock: SystemClocks, hardware: inout Hardware,
     into output: UnsafeMutableBufferPointer<DeepTimerExpiration>
   ) -> DeepTimerInterruptResult {
-    tickless.noteComparatorFired()
-    let counter = hardware.readCounter()
-    let drained = unsafe takeExpirationBatch(clock: clock, counter: counter, into: output)
-    let update = replanComparator(clock: clock, hardware: &hardware)
-    return DeepTimerInterruptResult(drained: drained, update: update)
+    let batch = unsafe beginComparatorInterrupt(clock: clock, hardware: &hardware, into: output)
+    let update = finishComparatorInterrupt(clock: clock, hardware: &hardware)
+    return DeepTimerInterruptResult(
+      drained: batch.drained, deadline: batch.deadline, update: update)
   }
 
   /// The firing interrupt consumed the comparator even when the owner is
