@@ -71,4 +71,37 @@ final class RunnerTests: XCTestCase {
       XCTAssertGreaterThanOrEqual(kase.messageVectorCount, 0)
     }
   }
+
+  func testChildReportRoundTripPreservesTheExactOutcome() {
+    let kase = HostedCase(key: "test.child", suite: "test", title: "t") { _ in
+      .passed("unreachable")
+    }
+    let rows = ["row\twith\ttabs", "row with spaces and symbols !?=+"]
+    let result = HostedCaseResult(
+      kase: kase,
+      outcome: .passed("summary with\nnewline", rows: rows),
+      durationMicroseconds: 987)
+    guard let parsed = parseHostedChildReport(renderHostedChildReport(result), kase: kase) else {
+      XCTFail("the child report did not parse")
+      return
+    }
+    XCTAssertEqual(
+      (
+        parsed.outcome.status, parsed.outcome.summary, parsed.outcome.rows,
+        parsed.durationMicroseconds
+      ),
+      (.pass, "summary with\nnewline", rows, 987))
+  }
+
+  func testMalformedChildReportIsRefused() {
+    let kase = HostedCase(key: "test.child", suite: "test", title: "t") { _ in
+      .passed("unreachable")
+    }
+    let result = HostedCaseResult(kase: kase, outcome: .passed("fine"), durationMicroseconds: 1)
+    XCTAssertNil(
+      parseHostedChildReport(
+        renderHostedChildReport(result).replacingOccurrences(
+          of: "end\thosted-conformance-child\n", with: ""),
+        kase: kase))
+  }
 }
