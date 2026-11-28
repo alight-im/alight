@@ -1490,3 +1490,133 @@ final class EndpointGetOptionCoverageTests: XCTestCase {
     XCTAssertEqual(ctx.userMemory[0x1200]?[0], 1)
   }
 }
+
+// MARK: - TypeOfService option
+
+final class EndpointTosTests: XCTestCase {
+  private func netAddress(_ family: UInt32, _ port: UInt16, _ bytes: [UInt8]) -> [UInt8] {
+    var out = [UInt8](repeating: 0, count: 32)
+    out[0] = UInt8(family)
+    out[4] = UInt8(port & 0xff)
+    out[5] = UInt8(port >> 8)
+    for (i, b) in bytes.enumerated() { out[8 + i] = b }
+    return out
+  }
+
+  private func vector(_ spans: [(UInt64, Int)]) -> [UInt8] {
+    var out: [UInt8] = []
+    for (address, length) in spans {
+      for j in 0..<8 { out.append(UInt8((address >> UInt64(j * 8)) & 0xff)) }
+      for j in 0..<8 { out.append(UInt8((UInt64(length) >> UInt64(j * 8)) & 0xff)) }
+      out.append(contentsOf: [UInt8](repeating: 0, count: 8))
+    }
+    return out
+  }
+
+  func testDscpReachesWireHeader() {
+    let ctx = MockContext()
+    ctx.setup()
+    ctx.entitlements = (1 << 1) | (1 << 2)
+    var provider = EndpointSyncCalls(ctx)
+    func invoke(_ number: UInt64, _ words: [UInt64]) -> CallResult {
+      words.withUnsafeBufferPointer { provider.invoke(number: number, words: $0) }
+    }
+    let sender = invoke(TarwinCall.endpointCreate, [0, 1, 0])
+    ctx.userMemory[0x1200] = netAddress(0, 9800, [127, 0, 0, 1])
+    _ = invoke(TarwinCall.endpointBind, [sender.first, 0x1200])
+    // DSCP 46 (EF) — wire byte should be 46<<2 = 184
+    ctx.userMemory[0x1100] = [46, 0, 0, 0]
+    XCTAssertEqual(invoke(TarwinCall.endpointSetOption, [sender.first, 17, 0x1100, 4]).status, 0)
+    ctx.userMemory[0x7000] = [1]
+    ctx.userMemory[0x7200] = vector([(0x7000, 1)])
+    ctx.userMemory[0x2000] = netAddress(0, 9800, [127, 0, 0, 1])
+    _ = invoke(TarwinCall.endpointSendTo, [sender.first, 0x7200, 1, 0x2000, 0, 55, 702])
+    ctx.worker.runPass(at: 1)
+    let frames = ctx.worker.drainDriver()
+    guard let frame = frames.first else { return XCTFail("no frame emitted") }
+    XCTAssertEqual(frame.bytes[1], 184)  // IPv4 TOS byte: DSCP<<2
+    // getOption reflects
+    ctx.userMemory[0x1300] = [UInt8](repeating: 0, count: 8)
+    _ = invoke(TarwinCall.endpointGetOption, [sender.first, 17, 0x1300, 4])
+    XCTAssertEqual(ctx.userMemory[0x1300]?[0], 46)
+    // out-of-range rejected
+    ctx.userMemory[0x1100] = [64, 0, 0, 0]
+    XCTAssertNotEqual(invoke(TarwinCall.endpointSetOption, [sender.first, 17, 0x1100, 4]).status, 0)
+  }
+}
+
+// MARK: - Broadcast gate
+
+final class EndpointBroadcastTests: XCTestCase {
+  private func netAddress(_ family: UInt32, _ port: UInt16, _ bytes: [UInt8]) -> [UInt8] {
+    var out = [UInt8](repeating: 0, count: 32)
+    out[0] = UInt8(family)
+    out[4] = UInt8(port & 0xff)
+    out[5] = UInt8(port >> 8)
+    for (i, b) in bytes.enumerated() { out[8 + i] = b }
+    return out
+  }
+
+  private func vector(_ spans: [(UInt64, Int)]) -> [UInt8] {
+    var out: [UInt8] = []
+    for (address, length) in spans {
+      for j in 0..<8 { out.append(UInt8((address >> UInt64(j * 8)) & 0xff)) }
+      for j in 0..<8 { out.append(UInt8((UInt64(length) >> UInt64(j * 8)) & 0xff)) }
+      out.append(contentsOf: [UInt8](repeating: 0, count: 8))
+    }
+    return out
+  }
+
+  func testBroadcastRefusedWithoutOptionAllowedWith() {
+    let ctx = MockContext()
+    ctx.setup()
+    ctx.entitlements = (1 << 1) | (1 << 2)
+    var provider = EndpointSyncCalls(ctx)
+    func invoke(_ number: UInt64, _ words: [UInt64]) -> CallResult {
+      words.withUnsafeBufferPointer { provider.invoke(number: number, words: $0) }
+    }
+    func pass(_ tick: UInt64) {
+      ctx.worker.runPass(at: tick)
+      for frame in ctx.worker.drainDriver() {
+        _ = ctx.worker.pump.publishLoopback(frame.bytes)
+      }
+    }
+    let sender = invoke(TarwinCall.endpointCreate, [0, 1, 0])
+    ctx.userMemory[0x1200] = netAddress(0, 9900, [127, 0, 0, 1])
+    _ = invoke(TarwinCall.endpointBind, [sender.first, 0x1200])
+    ctx.userMemory[0x7000] = [1]
+    ctx.userMemory[0x7200] = vector([(0x7000, 1)])
+    ctx.userMemory[0x2000] = netAddress(0, 9900, [255, 255, 255, 255])
+    // without the option: completion carries an error
+    _ = invoke(TarwinCall.endpointSendTo, [sender.first, 0x7200, 1, 0x2000, 0, 55, 801])
+    for tick: UInt64 in 1...5 { pass(tick) }
+    guard let refused = ctx.completions.first(where: { $0.key == 801 }) else {
+      return XCTFail("no completion")
+    }
+    XCTAssertNotEqual(refused.error, 0)
+    // enable broadcast, resubmit: completes cleanly
+    ctx.userMemory[0x1100] = [1, 0, 0, 0]
+    XCTAssertEqual(invoke(TarwinCall.endpointSetOption, [sender.first, 9, 0x1100, 4]).status, 0)
+    _ = invoke(TarwinCall.endpointSendTo, [sender.first, 0x7200, 1, 0x2000, 0, 55, 802])
+    for tick: UInt64 in 6...12 { pass(tick) }
+    guard let allowed = ctx.completions.first(where: { $0.key == 802 }) else {
+      return XCTFail("no completion")
+    }
+    XCTAssertEqual(allowed.error, 0)
+    // getOption reflects
+    ctx.userMemory[0x1300] = [UInt8](repeating: 0, count: 8)
+    _ = invoke(TarwinCall.endpointGetOption, [sender.first, 9, 0x1300, 4])
+    XCTAssertEqual(ctx.userMemory[0x1300]?[0], 1)
+    // multicast never gated: 224.0.0.1 with broadcast still off on a fresh endpoint
+    let plain = invoke(TarwinCall.endpointCreate, [0, 1, 0])
+    ctx.userMemory[0x1400] = netAddress(0, 9901, [127, 0, 0, 1])
+    _ = invoke(TarwinCall.endpointBind, [plain.first, 0x1400])
+    ctx.userMemory[0x2100] = netAddress(0, 9900, [224, 0, 0, 1])
+    _ = invoke(TarwinCall.endpointSendTo, [plain.first, 0x7200, 1, 0x2100, 0, 55, 803])
+    for tick: UInt64 in 13...20 { pass(tick) }
+    guard let multicast = ctx.completions.first(where: { $0.key == 803 }) else {
+      return XCTFail("no multicast completion")
+    }
+    XCTAssertEqual(multicast.error, 0)
+  }
+}
