@@ -483,7 +483,7 @@ public struct EndpointSyncCalls<C: EndpointCallContext>: CallProvider {
       worker.submit(NetWorker.Operation(poll: { _ in
         let failure = worker.sendDatagramTo(
           koid, destination: address.address, destinationPort: address.port,
-          payload: payload, hops: 64, at: worker.clock)
+          payload: payload, hops: worker.hopLimit(koid), at: worker.clock)
         if let failure {
           let code: UInt32 = failure == .denied ? 4 : 1
           ctx.postCompletion(
@@ -541,8 +541,10 @@ public struct EndpointSyncCalls<C: EndpointCallContext>: CallProvider {
         for (i, b) in message.source.enumerated() { source[8 + i] = b }
         _ = ctx.copyOut(address: sourceOut, bytes: source)
         let truncated: UInt64 = transferred < message.bytes.count ? 1 : 0
+        let timestamp: UInt64 = worker.receiveTimestamps(koid) ? message.receivedAt : 0
         ctx.postCompletion(
-          port: port, key: key, error: 0, result0: UInt64(transferred), result1: 0, aux: truncated)
+          port: port, key: key, error: 0, result0: UInt64(transferred), result1: timestamp,
+          aux: truncated)
         return true
       }))
       return CallResult()
@@ -598,7 +600,7 @@ public struct EndpointSyncCalls<C: EndpointCallContext>: CallProvider {
         for message in messages {
           let failure = worker.sendDatagramTo(
             koid, destination: message.destination, destinationPort: message.port,
-            payload: message.payload, hops: 64, at: worker.clock)
+            payload: message.payload, hops: worker.hopLimit(koid), at: worker.clock)
           guard failure == nil else { continue }
           completed += 1
           var transferred = [UInt8](repeating: 0, count: 8)
@@ -711,6 +713,30 @@ public struct EndpointSyncCalls<C: EndpointCallContext>: CallProvider {
           words[1] == 10
           ? worker.joinGroup(koid, address.address) : worker.leaveGroup(koid, address.address)
         return joined ? CallResult() : endpointCallError(1)
+      }
+    }
+    if words[1] == 7 || words[1] == 8 {
+      // Ttl/HopLimit: u32 hop count 1...255.
+      guard let raw = context.copyIn(address: words[2], bytes: Int(words[3])), raw.count >= 4
+      else { return endpointCallError(1) }
+      let value = UInt32(raw[0]) | UInt32(raw[1]) << 8 | UInt32(raw[2]) << 16
+        | UInt32(raw[3]) << 24
+      guard value >= 1, value <= 255 else { return endpointCallError(1) }
+      let worker = context.worker
+      return withEndpoint(words[0], need: 8) { koid in
+        worker.setHopLimit(koid, UInt8(value))
+        return CallResult()
+      }
+    }
+    if words[1] == 15 {
+      // ReceiveTimestamps: u32 boolean, both endpoint kinds.
+      guard let raw = context.copyIn(address: words[2], bytes: Int(words[3])), raw.count >= 4
+      else { return endpointCallError(1) }
+      let enabled = raw[0] != 0 || raw[1] != 0 || raw[2] != 0 || raw[3] != 0
+      let worker = context.worker
+      return withEndpoint(words[0], need: 8) { koid in
+        worker.setReceiveTimestamps(koid, enabled)
+        return CallResult()
       }
     }
     guard let raw = context.copyIn(address: words[2], bytes: Int(words[3])) else {
