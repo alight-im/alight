@@ -1840,6 +1840,269 @@ final class ProviderTests: XCTestCase {
     XCTAssertEqual(invoke(TarwinCall.endpointSend, [11, 0x2000, 2, 1, 22, 33]).code, 10)
   }
 
+  func testNamespaceWirePreflightAndOutcomeMapping() {
+    final class Context: NamespaceContext {
+      var preflightOutcome: NamespaceOutcome? = nil
+      var forwardOutcome: NamespaceOutcome = .submitted
+      var watchOutcome: NamespaceOutcome? = nil
+      var watchHandle: UInt64 = 88
+      var watchReadOutcome: NamespaceOutcome? = nil
+      var watchReadSize: UInt64 = 64
+      var preflights: [(UInt64, UInt64, UInt64, UInt64)] = []
+      var forwards: [(UInt64, [UInt64])] = []
+      var watches: [(UInt64, UInt64)] = []
+      var watchReads: [(UInt64, UInt64, UInt64)] = []
+      let userRange: Range<UInt64> = 0x1000..<0x10000
+      func preflight(handle: UInt64, kind: UInt64, need: UInt64, port: UInt64) -> NamespaceOutcome? {
+        preflights.append((handle, kind, need, port))
+        return preflightOutcome
+      }
+      func forward(number: UInt64, words: UnsafeBufferPointer<UInt64>) -> NamespaceOutcome {
+        forwards.append((number, Array(words)))
+        return forwardOutcome
+      }
+      func watch(node: UInt64, mask: UInt64) -> (NamespaceOutcome?, UInt64) {
+        watches.append((node, mask))
+        return (watchOutcome, watchHandle)
+      }
+      func watchRead(watch: UInt64, out: UInt64, outBytes: UInt64) -> (NamespaceOutcome?, UInt64) {
+        watchReads.append((watch, out, outBytes))
+        return (watchReadOutcome, watchReadSize)
+      }
+      func spanInRange(_ address: UInt64, _ count: UInt64) -> Bool {
+        count == 0
+          || (address >= userRange.lowerBound && count <= userRange.upperBound - address)
+      }
+    }
+    var calls = NamespaceCalls(context: Context())
+    func invoke(_ number: UInt64, _ words: [UInt64]) -> CallResult {
+      words.withUnsafeBufferPointer { calls.invoke(number: number, words: $0) }
+    }
+    XCTAssertEqual(calls.argumentCount(for: TarwinCall.nodeLookup), 6)
+    XCTAssertEqual(calls.argumentCount(for: TarwinCall.nodeCreate), 8)
+    XCTAssertEqual(calls.argumentCount(for: TarwinCall.nodeRename), 9)
+    XCTAssertEqual(calls.argumentCount(for: TarwinCall.nodeWatch), 2)
+    XCTAssertEqual(calls.argumentCount(for: TarwinCall.watchRead), 3)
+    XCTAssertEqual(calls.argumentCount(for: TarwinCall.fileOpen), 4)
+    XCTAssertNil(calls.argumentCount(for: TarwinCall.endpointCreate))
+
+    // Arity and unknown numbers.
+    XCTAssertEqual(invoke(TarwinCall.nodeLookup, []).code, 1)
+    XCTAssertEqual(invoke(TarwinCall.endpointCreate, [1, 2, 3]).code, 10)
+
+    // Lookup: type-only preflight (Traverse is path-dependent), path range
+    // and the 4 KiB cap.
+    XCTAssertEqual(invoke(TarwinCall.nodeLookup, [11, 0x2000, 5, 0, 22, 33]).status, 0)
+    XCTAssertEqual(calls.context.preflights.last?.0, 11)
+    XCTAssertEqual(calls.context.preflights.last?.1, 11)
+    XCTAssertEqual(calls.context.preflights.last?.2, 0)
+    XCTAssertEqual(calls.context.preflights.last?.3, 22)
+    XCTAssertEqual(invoke(TarwinCall.nodeLookup, [11, 0x2000, 4097, 0, 22, 33]).code, 1)
+    XCTAssertEqual(invoke(TarwinCall.nodeLookup, [11, 0xFFF8, 16, 0, 22, 33]).code, 1)
+    XCTAssertEqual(invoke(TarwinCall.nodeLookup, [11, 0, 0, 0, 22, 33]).status, 0)
+
+    // List/create/delete rights.
+    XCTAssertEqual(invoke(TarwinCall.nodeList, [11, 0, 0x2000, 256, 22, 33]).status, 0)
+    XCTAssertEqual(calls.context.preflights.last?.2, 2048)
+    XCTAssertEqual(invoke(TarwinCall.nodeCreate, [11, 0x2000, 3, 0, 0, 0, 22, 33]).status, 0)
+    XCTAssertEqual(calls.context.preflights.last?.2, 4096)
+    XCTAssertEqual(invoke(TarwinCall.nodeCreate, [11, 0x2000, 3, 2, 0, 0, 22, 33]).code, 1)
+    XCTAssertEqual(invoke(TarwinCall.nodeCreate, [11, 0x2000, 3, 0, 4, 0, 22, 33]).code, 1)
+    XCTAssertEqual(invoke(TarwinCall.nodeCreate, [11, 0x2000, 256, 0, 0, 0, 22, 33]).code, 1)
+    XCTAssertEqual(invoke(TarwinCall.nodeDelete, [11, 0x2000, 3, 0, 22, 33]).status, 0)
+    XCTAssertEqual(calls.context.preflights.last?.2, 8192)
+    XCTAssertEqual(invoke(TarwinCall.nodeDelete, [11, 0x2000, 3, 4, 22, 33]).code, 1)
+
+    // Rename preflights both directories before touching paths.
+    XCTAssertEqual(
+      invoke(TarwinCall.nodeRename, [11, 0x2000, 3, 12, 0x3000, 4, 1, 22, 33]).status, 0)
+    XCTAssertEqual(calls.context.preflights.count >= 2, true)
+    let first = calls.context.preflights[calls.context.preflights.count - 2]
+    let second = calls.context.preflights.last!
+    XCTAssertEqual(first.0, 11)
+    XCTAssertEqual(first.2, 8192)
+    XCTAssertEqual(second.0, 12)
+    XCTAssertEqual(second.2, 4096)
+    XCTAssertEqual(
+      invoke(TarwinCall.nodeRename, [11, 0x2000, 3, 12, 0x3000, 4, 4, 22, 33]).code, 1)
+
+    // Info/displayPath need Inspect; setAttributes needs SetProperty|Write.
+    XCTAssertEqual(invoke(TarwinCall.nodeInfo, [11, 0x2000, 128, 22, 33]).status, 0)
+    XCTAssertEqual(calls.context.preflights.last?.2, 256)
+    XCTAssertEqual(invoke(TarwinCall.nodeInfo, [11, 0xFFF0, 128, 22, 33]).code, 1)
+    XCTAssertEqual(invoke(TarwinCall.nodeSetAttributes, [11, 0x2000, 22, 33]).status, 0)
+    XCTAssertEqual(calls.context.preflights.last?.2, 1032)
+    XCTAssertEqual(invoke(TarwinCall.nodeSetAttributes, [11, 0xFFF0, 22, 33]).code, 1)
+
+    // SharedContainer.open preflights only the port (zero handle).
+    XCTAssertEqual(invoke(TarwinCall.sharedContainerOpen, [0x2000, 9, 0, 22, 33]).status, 0)
+    XCTAssertEqual(calls.context.preflights.last?.0, 0)
+    XCTAssertEqual(calls.context.preflights.last?.1, 0)
+    XCTAssertEqual(calls.context.preflights.last?.3, 22)
+    XCTAssertEqual(invoke(TarwinCall.sharedContainerOpen, [0x2000, 4097, 0, 22, 33]).code, 1)
+
+    // File.open derives its preflight rights from the mode bits.
+    XCTAssertEqual(invoke(TarwinCall.fileOpen, [11, 0x3F + 1, 22, 33]).code, 1)
+    XCTAssertEqual(invoke(TarwinCall.fileOpen, [11, 1, 22, 33]).status, 0)
+    XCTAssertEqual(calls.context.preflights.last?.2, 4)
+    XCTAssertEqual(invoke(TarwinCall.fileOpen, [11, 2, 22, 33]).status, 0)
+    XCTAssertEqual(calls.context.preflights.last?.2, 8)
+    XCTAssertEqual(invoke(TarwinCall.fileOpen, [11, 5, 22, 33]).status, 0)
+    XCTAssertEqual(calls.context.preflights.last?.2, 12)
+    XCTAssertEqual(invoke(TarwinCall.fileOpen, [11, 0, 22, 33]).status, 0)
+    XCTAssertEqual(calls.context.preflights.last?.2, 0)
+
+    // Node.watch: mask validation, synchronous handle return.
+    XCTAssertEqual(invoke(TarwinCall.nodeWatch, [11, 0x200]).code, 1)
+    let w = invoke(TarwinCall.nodeWatch, [11, 0x11F])
+    XCTAssertEqual(w.status, 0)
+    XCTAssertEqual(w.first, 88)
+    XCTAssertEqual(calls.context.watches.last?.0, 11)
+    XCTAssertEqual(calls.context.watches.last?.1, 0x11F)
+    calls.context.watchOutcome = .accessDenied
+    XCTAssertEqual(invoke(TarwinCall.nodeWatch, [11, 1]).code, 4)
+    calls.context.watchOutcome = nil
+
+    // Watch.read: watch kind preflight with Read, synchronous size return.
+    XCTAssertEqual(invoke(TarwinCall.watchRead, [88, 0xFFF0, 64]).code, 1)
+    let rd = invoke(TarwinCall.watchRead, [88, 0x2000, 256])
+    XCTAssertEqual(rd.status, 0)
+    XCTAssertEqual(rd.first, 64)
+    XCTAssertEqual(calls.context.preflights.last?.1, 12)
+    XCTAssertEqual(calls.context.preflights.last?.2, 4)
+    calls.context.watchReadOutcome = .overrun
+    XCTAssertEqual(invoke(TarwinCall.watchRead, [88, 0x2000, 256]).code, 73)
+    calls.context.watchReadOutcome = nil
+
+    // Words pass through unmodified; outcome mapping.
+    XCTAssertEqual(invoke(TarwinCall.nodeLookup, [11, 0x2000, 5, 0, 22, 33]).status, 0)
+    let last = calls.context.forwards.last!
+    XCTAssertEqual(last.0, TarwinCall.nodeLookup)
+    XCTAssertEqual(last.1, [11, 0x2000, 5, 0, 22, 33])
+    calls.context.forwardOutcome = .notFound
+    XCTAssertEqual(invoke(TarwinCall.nodeLookup, [11, 0x2000, 5, 0, 22, 33]).code, 20)
+    calls.context.forwardOutcome = .alreadyExists
+    XCTAssertEqual(invoke(TarwinCall.nodeLookup, [11, 0x2000, 5, 0, 22, 33]).code, 21)
+    calls.context.forwardOutcome = .protectedNode
+    XCTAssertEqual(invoke(TarwinCall.nodeLookup, [11, 0x2000, 5, 0, 22, 33]).code, 43)
+    calls.context.forwardOutcome = .invalidPath
+    XCTAssertEqual(invoke(TarwinCall.nodeLookup, [11, 0x2000, 5, 0, 22, 33]).code, 9)
+  }
+
+  func testStreamWirePreflightAndOutcomeMapping() {
+    final class Context: StreamContext {
+      var preflightOutcome: StreamOutcome? = nil
+      var forwardOutcome: StreamOutcome = .submitted
+      var bufferOutcome: StreamOutcome? = nil
+      var bufferHandle: UInt64 = 99
+      var preflights: [(UInt64, UInt64, UInt64)] = []
+      var forwards: [(UInt64, [UInt64])] = []
+      var buffers: [(UInt64, UInt64)] = []
+      let userRange: Range<UInt64> = 0x1000..<0x10000
+      func preflight(stream: UInt64, need: UInt64, port: UInt64) -> StreamOutcome? {
+        preflights.append((stream, need, port))
+        return preflightOutcome
+      }
+      func forward(number: UInt64, words: UnsafeBufferPointer<UInt64>) -> StreamOutcome {
+        forwards.append((number, Array(words)))
+        return forwardOutcome
+      }
+      func buffer(stream: UInt64, index: UInt64) -> (StreamOutcome?, UInt64) {
+        buffers.append((stream, index))
+        return (bufferOutcome, bufferHandle)
+      }
+      func spanInRange(_ address: UInt64, _ count: UInt64) -> Bool {
+        count == 0
+          || (address >= userRange.lowerBound && count <= userRange.upperBound - address)
+      }
+    }
+    var calls = StreamCalls(context: Context())
+    func invoke(_ number: UInt64, _ words: [UInt64]) -> CallResult {
+      words.withUnsafeBufferPointer { calls.invoke(number: number, words: $0) }
+    }
+    XCTAssertEqual(calls.argumentCount(for: TarwinCall.deviceList), 5)
+    XCTAssertEqual(calls.argumentCount(for: TarwinCall.streamOpen), 3)
+    XCTAssertEqual(calls.argumentCount(for: TarwinCall.streamBuffer), 2)
+    XCTAssertEqual(calls.argumentCount(for: TarwinCall.streamEnqueue), 5)
+    XCTAssertEqual(calls.argumentCount(for: TarwinCall.streamReconfigure), 4)
+    XCTAssertEqual(calls.argumentCount(for: TarwinCall.streamControl), 8)
+    XCTAssertNil(calls.argumentCount(for: TarwinCall.nodeLookup))
+
+    // Arity and unknown numbers.
+    XCTAssertEqual(invoke(TarwinCall.streamOpen, []).code, 1)
+    XCTAssertEqual(invoke(TarwinCall.nodeLookup, [1, 2, 3]).code, 10)
+
+    // Device.list: class validation, port-only preflight, output span.
+    XCTAssertEqual(invoke(TarwinCall.deviceList, [5, 0x2000, 256, 22, 33]).code, 1)
+    XCTAssertEqual(invoke(TarwinCall.deviceList, [2, 0x2000, 256, 22, 33]).status, 0)
+    XCTAssertEqual(calls.context.preflights.last?.0, 0)
+    XCTAssertEqual(calls.context.preflights.last?.2, 22)
+    XCTAssertEqual(invoke(TarwinCall.deviceList, [2, 0xFFF0, 256, 22, 33]).code, 1)
+
+    // Stream.open: port-only preflight, 96-byte descriptor span.
+    XCTAssertEqual(invoke(TarwinCall.streamOpen, [0x2000, 22, 33]).status, 0)
+    XCTAssertEqual(calls.context.preflights.last?.0, 0)
+    XCTAssertEqual(invoke(TarwinCall.streamOpen, [0xFFF0, 22, 33]).code, 1)
+
+    // Stream.buffer: synchronous, Inspect, handle in first register.
+    let b = invoke(TarwinCall.streamBuffer, [11, 3])
+    XCTAssertEqual(b.status, 0)
+    XCTAssertEqual(b.first, 99)
+    XCTAssertEqual(calls.context.preflights.last?.0, 11)
+    XCTAssertEqual(calls.context.preflights.last?.1, 256)
+    XCTAssertEqual(calls.context.preflights.last?.2, 0)
+    XCTAssertEqual(calls.context.buffers.last?.0, 11)
+    XCTAssertEqual(calls.context.buffers.last?.1, 3)
+    calls.context.bufferOutcome = .outOfRange
+    XCTAssertEqual(invoke(TarwinCall.streamBuffer, [11, 32]).code, 6)
+    calls.context.bufferOutcome = nil
+
+    // Enqueue: type-only preflight (direction-dependent rights), packet span.
+    XCTAssertEqual(invoke(TarwinCall.streamEnqueue, [11, 2, 0x2000, 22, 33]).status, 0)
+    XCTAssertEqual(calls.context.preflights.last?.1, 0)
+    XCTAssertEqual(calls.context.preflights.last?.2, 22)
+    XCTAssertEqual(invoke(TarwinCall.streamEnqueue, [11, 2, 0xFFF0, 22, 33]).code, 1)
+
+    // Start/stop/flush: Write.
+    XCTAssertEqual(invoke(TarwinCall.streamStart, [11, 22, 33]).status, 0)
+    XCTAssertEqual(calls.context.preflights.last?.1, 8)
+    XCTAssertEqual(invoke(TarwinCall.streamStop, [11, 22, 33]).status, 0)
+    XCTAssertEqual(invoke(TarwinCall.streamFlush, [11, 22, 33]).status, 0)
+
+    // Reconfigure: Manage, descriptor span.
+    XCTAssertEqual(invoke(TarwinCall.streamReconfigure, [11, 0x2000, 22, 33]).status, 0)
+    XCTAssertEqual(calls.context.preflights.last?.1, 512)
+    XCTAssertEqual(invoke(TarwinCall.streamReconfigure, [11, 0xFFF0, 22, 33]).code, 1)
+
+    // Control: Write, optional in/out spans.
+    XCTAssertEqual(invoke(TarwinCall.streamControl, [11, 7, 0x2000, 8, 0x3000, 8, 22, 33]).status, 0)
+    XCTAssertEqual(calls.context.preflights.last?.1, 8)
+    XCTAssertEqual(invoke(TarwinCall.streamControl, [11, 7, 0xFFF8, 16, 0, 0, 22, 33]).code, 1)
+    XCTAssertEqual(invoke(TarwinCall.streamControl, [11, 7, 0, 0, 0xFFF8, 16, 22, 33]).code, 1)
+    XCTAssertEqual(invoke(TarwinCall.streamControl, [11, 7, 0, 0, 0, 0, 22, 33]).status, 0)
+
+    // Preflight denial precedes all validation.
+    calls.context.preflightOutcome = .accessDenied
+    XCTAssertEqual(invoke(TarwinCall.streamStart, [11, 22, 33]).code, 4)
+    calls.context.preflightOutcome = nil
+
+    // Words pass through unmodified; outcome mapping.
+    XCTAssertEqual(invoke(TarwinCall.streamStart, [11, 22, 33]).status, 0)
+    let last = calls.context.forwards.last!
+    XCTAssertEqual(last.0, TarwinCall.streamStart)
+    XCTAssertEqual(last.1, [11, 22, 33])
+    calls.context.forwardOutcome = .deviceLost
+    XCTAssertEqual(invoke(TarwinCall.streamStart, [11, 22, 33]).code, 70)
+    calls.context.forwardOutcome = .deviceBusy
+    XCTAssertEqual(invoke(TarwinCall.streamStart, [11, 22, 33]).code, 71)
+    calls.context.forwardOutcome = .formatUnsupported
+    XCTAssertEqual(invoke(TarwinCall.streamStart, [11, 22, 33]).code, 72)
+    calls.context.forwardOutcome = .userDenied
+    XCTAssertEqual(invoke(TarwinCall.streamStart, [11, 22, 33]).code, 53)
+    calls.context.forwardOutcome = .badState
+    XCTAssertEqual(invoke(TarwinCall.streamStart, [11, 22, 33]).code, 23)
+  }
+
 }
 
 
