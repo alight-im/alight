@@ -389,15 +389,15 @@ public struct MpTcpRst: Equatable {
     self.transient = transient
     self.reason = reason
   }
-  /// The option body: two octets.
+  /// The option body: two octets, subtype 0x8 per the Table 2 registry.
   public func encode() -> [UInt8] {
-    [0x20 | (transient ? 1 : 0), reason]
+    [0x80 | (transient ? 1 : 0), reason]
   }
   /// Decode one option body. Reserved flag bits are ignored on receipt
   /// per §3.6; the subtype nibble is not.
   public static func decode(_ body: ArraySlice<UInt8>) -> MpTcpRst? {
     let b = Array(body)
-    guard b.count == 2, b[0] & 0xf0 == 0x20 else { return nil }
+    guard b.count == 2, b[0] & 0xf0 == 0x80 else { return nil }
     return MpTcpRst(transient: b[0] & 1 != 0, reason: b[1])
   }
 }
@@ -511,5 +511,160 @@ public struct MpRemoveAddr: Equatable {
     let b = Array(body)
     guard b.count >= 2, b[0] == 0x40 else { return nil }
     return MpRemoveAddr(addressIds: Array(b[1...]))
+  }
+}
+
+// MARK: - MP_FAIL / MP_FASTCLOSE / fallback integrity
+
+/// The MP_FAIL option (RFC 8684 §3.7, Figure 16): subtype 0x6, twelve
+/// reserved bits, then the FULL 64-bit data sequence number of the start
+/// of the segment whose checksum failed — the width is mandatory even
+/// when 32-bit DSS values are in use.
+public struct MpFail: Equatable {
+  public let dataSequence: UInt64
+  public init(dataSequence: UInt64) {
+    self.dataSequence = dataSequence
+  }
+  public func encode() -> [UInt8] {
+    var body: [UInt8] = [0x60, 0]
+    for shift in stride(from: 56, through: 0, by: -8) {
+      body.append(UInt8(truncatingIfNeeded: dataSequence >> shift))
+    }
+    return body
+  }
+  public static func decode(_ body: ArraySlice<UInt8>) -> MpFail? {
+    let b = Array(body)
+    guard b.count == 10, b[0] == 0x60, b[1] == 0 else { return nil }
+    var dsn: UInt64 = 0
+    for i in 2..<10 { dsn = dsn << 8 | UInt64(b[i]) }
+    return MpFail(dataSequence: dsn)
+  }
+}
+
+/// The MP_FASTCLOSE option (RFC 8684 §3.5, Figure 14): subtype 0x7,
+/// twelve reserved bits, then the option receiver's key — the key the
+/// receiver of this packet declared in the MP_CAPABLE handshake.
+public struct MpFastClose: Equatable {
+  public let receiverKey: UInt64
+  public init(receiverKey: UInt64) {
+    self.receiverKey = receiverKey
+  }
+  public func encode() -> [UInt8] {
+    var body: [UInt8] = [0x70, 0]
+    for shift in stride(from: 56, through: 0, by: -8) {
+      body.append(UInt8(truncatingIfNeeded: receiverKey >> shift))
+    }
+    return body
+  }
+  public static func decode(_ body: ArraySlice<UInt8>) -> MpFastClose? {
+    let b = Array(body)
+    guard b.count == 10, b[0] == 0x70, b[1] == 0 else { return nil }
+    var key: UInt64 = 0
+    for i in 2..<10 { key = key << 8 | UInt64(b[i]) }
+    return MpFastClose(receiverKey: key)
+  }
+}
+
+/// The DSS checksum of RFC 8684 §3.3.1: the standard TCP checksum over
+/// the pseudo-header of Figure 10 — the 64-bit DSN irrespective of wire
+/// width, the 32-bit subflow sequence, the data-level length and two
+/// zero octets — followed by the covered payload. Additive per the RFC:
+/// segment checksums may be summed before adding the pseudo-header's.
+public func mpDssChecksum(
+  dsn: UInt64, subflowSequence: UInt32, dataLevelLength: UInt16, payload: [UInt8]
+) -> UInt16 {
+  var bytes: [UInt8] = []
+  for shift in stride(from: 56, through: 0, by: -8) {
+    bytes.append(UInt8(truncatingIfNeeded: dsn >> shift))
+  }
+  for shift in stride(from: 24, through: 0, by: -8) {
+    bytes.append(UInt8(truncatingIfNeeded: subflowSequence >> shift))
+  }
+  bytes.append(UInt8(dataLevelLength >> 8))
+  bytes.append(UInt8(truncatingIfNeeded: dataLevelLength))
+  bytes += [0, 0]
+  bytes += payload
+  var sum: UInt32 = 0
+  for i in stride(from: 0, to: bytes.count - bytes.count % 2, by: 2) {
+    sum += UInt32(bytes[i]) << 8 | UInt32(bytes[i + 1])
+  }
+  if bytes.count % 2 != 0 { sum += UInt32(bytes[bytes.count - 1]) << 8 }
+  while sum > 0xffff { sum = (sum >> 16) + (sum & 0xffff) }
+  return UInt16(~sum & 0xffff)
+}
+
+/// The fallback decisions a subflow integrity state machine emits, per
+/// RFC 8684 §3.7.
+public enum MpFallbackDecision: Equatable {
+  /// Nothing yet — keep sending a DSS option with every segment.
+  case none
+  /// A data ACK inside DSS confirmed both directions pass options; the
+  /// DSS-per-segment mandate lifts.
+  case dssConfirmed
+  /// The path drops options on regular packets. On the initial subflow
+  /// the connection drops to regular TCP behind one final infinite
+  /// mapping; on a joined subflow the subflow dies.
+  case infiniteMappingFallback
+  case resetMiddleboxInterference
+  /// A checksum failure: discard everything from this DSN onward, never
+  /// data-acknowledge it, and answer with MP_FAIL. The single-subflow
+  /// contiguous case instead falls back with an infinite mapping.
+  case sendFail(dataSequence: UInt64)
+}
+
+/// Per-subflow integrity state for the fallback rules of RFC 8684 §3.7.
+/// The composition layer feeds acknowledgments and checksum outcomes;
+/// the machine decides. Transitions fire once — after a fallback or a
+/// reset decision the subflow is no longer running MPTCP, so later
+/// events are meaningless.
+public struct MpSubflowIntegrity {
+  public enum Role {
+    case initial, joined
+  }
+  private let role: Role
+  private var confirmed = false
+  private var closed = false
+  public init(role: Role) {
+    self.role = role
+  }
+  /// Until confirmation, every segment must carry DSS.
+  public var dssMandatory: Bool { !confirmed && !closed }
+  /// A data acknowledgment arrived. `hasDataAck` is whether it carried
+  /// a DSS data ACK; `forData` distinguishes acks of payload from the
+  /// bare handshake. Returns the decision, if any.
+  public mutating func acknowledgment(hasDataAck: Bool, forData: Bool) -> MpFallbackDecision {
+    guard !closed else { return .none }
+    if hasDataAck {
+      if !confirmed {
+        confirmed = true
+        return .dssConfirmed
+      }
+      return .none
+    }
+    // An ACK without any DSS is evidence only before confirmation —
+    // afterwards the peer may legitimately thin out its DSS frequency,
+    // and mid-operation breakage is the unmapped-data case instead.
+    guard !confirmed, forData else { return .none }
+    closed = true
+    return role == .initial ? .infiniteMappingFallback : .resetMiddleboxInterference
+  }
+  /// A DSS checksum failed on this subflow. singleSubflow selects the
+  /// §3.7 special case: contiguous in-flight data on the only subflow
+  /// falls back rather than dies — the decision still carries the DSN
+  /// so the receiver discards correctly first.
+  public mutating func checksumFailure(
+    at dsn: UInt64, singleSubflowContiguous: Bool
+  ) -> MpFallbackDecision {
+    guard !closed else { return .none }
+    closed = true
+    if singleSubflowContiguous, role == .initial { return .infiniteMappingFallback }
+    return .sendFail(dataSequence: dsn)
+  }
+  /// Unmapped data filled a receive window with no mapping in sight:
+  /// the subflow is broken mid-operation.
+  public mutating func unmappedDataExhausted() -> MpFallbackDecision {
+    guard !closed else { return .none }
+    closed = true
+    return .resetMiddleboxInterference
   }
 }
