@@ -72,6 +72,22 @@ final class SubmissionTests: XCTestCase {
     XCTAssertEqual(q.dispatch(0), id)
   }
 
+  func testClientSubmissionOfARefusedCommandIsNotConfusedWithNoThread() {
+    let slab = QosTestSlotSlab(count: 16)
+    var q = makeQueue(slab)
+    let threading = ModelThreading(
+      effective: BlockThreadClass.interactive, ceiling: BlockThreadClass.deadline)
+    // Beyond the device's capacity: the command is stamped and offered, and
+    // the scheduler's ordinary zero refusal comes back as a present result.
+    // Only the unauthenticated threadless boundary is nil.
+    let result = BlockQosSubmission.stamped(
+      &q, cmd(.read, 4096, 1, .interactive), requested: nil, threading: threading)
+    guard case .some(0) = result else {
+      XCTFail("stamped device refusal was \(String(describing: result))")
+      return
+    }
+  }
+
   func testThreadlessClientSubmissionEntersNothing() {
     let slab = QosTestSlotSlab(count: 16)
     var q = makeQueue(slab)
