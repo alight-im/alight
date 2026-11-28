@@ -470,11 +470,11 @@ private let healthy = [
 
   private func probe(
     _ probe: KernelProbe, _ stage: KernelStage?, panic: UInt64? = 0, tails: UInt64? = nil,
-    exceptions: Int = 0, build: BuildOutcome = .complete
+    digits: UInt64? = nil, exceptions: Int = 0, build: BuildOutcome = .complete
   ) -> ChainResult {
     kernelProbeResult(
       build: build, probe: probe, stage: stage, previousPanic: panic, tails: tails,
-      exceptions: exceptions)
+      panicDigits: digits, exceptions: exceptions)
   }
 
   /// The observations of a probe that did what it is built to do.
@@ -488,6 +488,10 @@ private let healthy = [
     case .observe:
       return probe(
         .observe, .preempted, panic: panicCodePrefix, tails: tails(1, 5, 7, 9), exceptions: 2,
+        build: build)
+    case .lockup:
+      return probe(
+        .lockup, .processors, panic: panicCodePrefix, digits: hardLockupPanicDigits,
         build: build)
     }
   }
@@ -560,6 +564,31 @@ private let healthy = [
     // It runs no threads to preempt: the preempted stage does not stand in
     // for remote reads on every processor.
     #expect(probe(.shootdown, .preempted, panic: panicCodePrefix, exceptions: 1) == localOnly)
+  }
+
+  @Test func aHardLockupIsCreditedOnlyWithItsOwnPanicRecord() {
+    let passed = passing(.lockup)
+    // No record at all is the panic record mechanism failing; a record of
+    // another cause, an unreadable digit word or a boot that did not reach
+    // the end of the composition is not evidence that the detector fired.
+    let noRecord = probe(.lockup, .processors, panic: 0, digits: hardLockupPanicDigits)
+    let otherPanic = probe(.lockup, .processors, panic: panicCodePrefix, digits: 0)
+    let unreadableDigits = probe(.lockup, .processors, panic: panicCodePrefix, digits: nil)
+    let wrongStage = probe(
+      .lockup, .preempted, panic: panicCodePrefix, digits: hardLockupPanicDigits)
+    for failed in [noRecord, otherPanic, unreadableDigits, wrongStage] {
+      #expect(failed.boundary == passed.boundary)
+      #expect(failed.reasons != passed.reasons)
+    }
+    #expect(noRecord.reasons != otherPanic.reasons)
+    #expect(otherPanic == unreadableDigits)
+    #expect(otherPanic == wrongStage)
+    // A detector panic is not a fault the probe itself has to take: timer
+    // interrupts and the panic path do not count against it.
+    #expect(
+      probe(
+        .lockup, .processors, panic: panicCodePrefix, digits: hardLockupPanicDigits,
+        exceptions: 2) == passed)
   }
 
   @Test func anObservationIsCreditedOnlyWithItsLogAndBothTraces() {

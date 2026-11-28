@@ -45,6 +45,18 @@ import Testing
         == .partialMarkerMissing(from: withoutMarker))
   }
 
+  @Test func everyKernelProbeIsDirectCompositionEvidence() throws {
+    for configuration in [
+      "preempt-probe", "panic-probe", "observe-probe", "guard-probe", "shootdown-probe",
+      "lockup-probe",
+    ] {
+      let probeKey = BoundaryLedger.Key(architecture: .aarch64, configuration: configuration)
+      #expect(
+        try ledger(unbuildable, configuration: configuration).compositionConsistency(
+          for: probeKey, build: .kernelUnbuildable) == .agrees)
+    }
+  }
+
   @Test func chainsThroughTarbootAreNotDirectCompositionEvidence() throws {
     var chainLedger = BoundaryLedger()
     let chainKey = BoundaryLedger.Key(architecture: .aarch64, configuration: "soc-chain")

@@ -91,11 +91,12 @@ import Testing
     let compositions = try String(
       contentsOf: shared.appendingPathComponent("compositions"), encoding: .utf8)
     let rows = compositions.split(separator: "\n").map(String.init)
-    #expect(rows.count == 6)
+    #expect(rows.count == 7)
     #expect(rows.allSatisfy { $0.contains(shared.appendingPathComponent("kernel").path) })
     let evaluated = try String(contentsOf: root.appendingPathComponent("evaluator-arguments"), encoding: .utf8)
     #expect(evaluated.contains("composition-check"))
     #expect(evaluated.contains("aarch64:staged-kernel:kernel-unbuildable"))
     #expect(evaluated.contains("aarch64:shootdown-probe:kernel-unbuildable"))
+    #expect(evaluated.contains("aarch64:lockup-probe:kernel-unbuildable"))
   }
 }

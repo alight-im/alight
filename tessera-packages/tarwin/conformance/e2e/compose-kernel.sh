@@ -2,17 +2,19 @@
 # Build the composed Tarwin kernel image for one architecture with the tree's
 # own composition (`tessera/build/tarwin-kernel/build-kernel.sh`):
 #
-#   compose-kernel.sh <aarch64|x64|rv64> <output directory> <tool build directory> [probe|preempt|observe|guard|shootdown]
+#   compose-kernel.sh <aarch64|x64|rv64> <output directory> <tool build directory> [probe|preempt|observe|guard|shootdown|lockup]
 #
-# With `probe`, `preempt`, `observe`, `guard` or `shootdown` the image is
-# that conformance variant of the composition (`TARWIN_KERNEL_FAULT_PROBE`,
-# `TARWIN_KERNEL_PREEMPT_PROBE`, `TARWIN_KERNEL_OBSERVE_PROBE`,
-# `TARWIN_KERNEL_GUARD_PROBE`, `TARWIN_KERNEL_SHOOTDOWN_PROBE`): the same
+# With `probe`, `preempt`, `observe`, `guard`, `shootdown` or `lockup` the
+# image is that conformance variant of the composition
+# (`TARWIN_KERNEL_FAULT_PROBE`, `TARWIN_KERNEL_PREEMPT_PROBE`,
+# `TARWIN_KERNEL_OBSERVE_PROBE`, `TARWIN_KERNEL_GUARD_PROBE`,
+# `TARWIN_KERNEL_SHOOTDOWN_PROBE`, `TARWIN_KERNEL_LOCKUP_PROBE`): the same
 # kernel packages around a composition that provokes one kernel fault, runs
 # two threads that never yield, traces those two threads and then faults,
-# writes one byte past a large allocation, or reads one across every
-# processor and again after it is freed. Its names end in `-probe`,
-# `-preempt`, `-observe`, `-guard` or `-shootdown`.
+# writes one byte past a large allocation, reads one across every processor
+# and again after it is freed, or wedges one processor with its interrupts
+# masked. Its names end in `-probe`, `-preempt`, `-observe`, `-guard`,
+# `-shootdown` or `-lockup`.
 #
 # Leaves `tarwin-kernel-<arch>.img` (unsigned kernel image) and `.elf` in the
 # output directory and prints one word:
@@ -29,7 +31,7 @@ set -euo pipefail
 
 here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 packages=$(CDPATH= cd -- "$here/../../.." && pwd)
-usage="usage: compose-kernel.sh <aarch64|x64|rv64> <output directory> <tool build directory> [probe|preempt|observe|guard|shootdown]"
+usage="usage: compose-kernel.sh <aarch64|x64|rv64> <output directory> <tool build directory> [probe|preempt|observe|guard|shootdown|lockup]"
 arch=${1:?$usage}
 output=${2:?$usage}
 tools=${3:?$usage}
@@ -41,6 +43,7 @@ case "${4:-}" in
     observe) name=$arch-observe variant=(TARWIN_KERNEL_OBSERVE_PROBE=1);;
     guard) name=$arch-guard variant=(TARWIN_KERNEL_GUARD_PROBE=1);;
     shootdown) name=$arch-shootdown variant=(TARWIN_KERNEL_SHOOTDOWN_PROBE=1);;
+    lockup) name=$arch-lockup variant=(TARWIN_KERNEL_LOCKUP_PROBE=1);;
     *) echo "$usage" >&2; exit 2;;
 esac
 . "$here/toolchain.sh"

@@ -143,6 +143,9 @@ public enum BoundaryReason: String, CaseIterable, Sendable, Comparable {
   /// tails did not hold its log entries ending in the cause and records of
   /// both trace classes (sections 28.1, 28.2 and 28.4).
   case panicTailsUnrecovered = "panic-tails-unrecovered"
+  /// The lockup probe's boot after the reset did not publish the hard-lockup
+  /// panic the wedged processor had to cause (section 30.2 item 2).
+  case hardLockupUnobserved = "hard-lockup-unobserved"
   /// The shootdown probe finished the composition's stages, and memory of
   /// the heap's large range was not read on every processor through the
   /// remote-call mechanism before it was freed (section 18.3).

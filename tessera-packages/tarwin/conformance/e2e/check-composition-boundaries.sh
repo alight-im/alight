@@ -4,7 +4,7 @@
 #
 #   check-composition-boundaries.sh <work directory> [aarch64|x64|rv64]...
 #
-# For each architecture the base composition and its five probe variants are
+# For each architecture the base composition and its six probe variants are
 # composed with the tree's own composition. The evaluator then checks every
 # direct-kernel ledger entry whose whole artifact fact that is. This never
 # advances a boundary: when a composition that was unbuildable now builds,
@@ -53,6 +53,7 @@ pairs=(
     "observe-probe:observe"
     "guard-probe:guard"
     "shootdown-probe:shootdown"
+    "lockup-probe:lockup"
 )
 checks=()
 for arch in "${architectures[@]}"; do
