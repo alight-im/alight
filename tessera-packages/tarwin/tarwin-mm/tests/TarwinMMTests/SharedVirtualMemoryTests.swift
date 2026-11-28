@@ -125,3 +125,147 @@ import Testing
     }
   }
 }
+@Test func devicePageRequestsRestoreCompressedBackingLikeCpuFaults() {
+  var objectSlots = [MemoryObjectRecord](repeating: MemoryObjectRecord(), count: 1)
+  var entrySlots = [MemoryObjectPage](repeating: MemoryObjectPage(), count: 2)
+  var pageSlots = [MemoryPageSlot](repeating: MemoryPageSlot(), count: 3)
+  let backing = UnsafeMutableRawPointer.allocate(byteCount: 3 * 4096, alignment: 4096)
+  defer { backing.deallocate() }
+  objectSlots.withUnsafeMutableBufferPointer { objects in
+    entrySlots.withUnsafeMutableBufferPointer { entries in
+      pageSlots.withUnsafeMutableBufferPointer { pages in
+        let bytes = UnsafeMutableRawBufferPointer(start: backing, count: 3 * 4096)
+        guard let memory = MemoryObjectSpace(
+          objects: objects, entries: entries, pages: pages, bytes: bytes,
+          pageCapacity: 2, pageSize: 4096),
+          let data = memory.create(kind: .anonymous, pages: 1)
+        else {
+          Issue.record("objects")
+          return
+        }
+        let inputMemory = UnsafeMutablePointer<UInt8>.allocate(capacity: 4096)
+        defer { inputMemory.deallocate() }
+        for i in 0..<4096 { inputMemory[i] = 0x4d }
+        let written = memory.write(
+          data, offset: 0, from: UnsafeRawBufferPointer(start: inputMemory, count: 4096))
+        #expect(written)
+
+        var compressedBytes = [UInt8](repeating: 0, count: 4096)
+        var compressedSlots = [CompressedSlot](repeating: .init(), count: 2)
+        var swapSlots = [SwapSlot](repeating: SwapSlot(), count: 1)
+        let keyMemory = UnsafeMutablePointer<UInt8>.allocate(capacity: 32)
+        let nonceMemory = UnsafeMutablePointer<UInt8>.allocate(capacity: 24)
+        let scratchMemory = UnsafeMutablePointer<UInt8>.allocate(capacity: 4096)
+        let secondScratchMemory = UnsafeMutablePointer<UInt8>.allocate(capacity: 4096)
+        defer {
+          keyMemory.deallocate()
+          nonceMemory.deallocate()
+          scratchMemory.deallocate()
+          secondScratchMemory.deallocate()
+        }
+        for i in 0..<32 { keyMemory[i] = UInt8(truncatingIfNeeded: i &* 5 &+ 3) }
+        let keyBuffer = UnsafeMutableBufferPointer(start: keyMemory, count: 32)
+        guard let swapKey = BootSwapKey(key: keyBuffer) else {
+          Issue.record("key")
+          return
+        }
+        compressedBytes.withUnsafeMutableBufferPointer { poolStorage in
+          compressedSlots.withUnsafeMutableBufferPointer { slotBuffer in
+            swapSlots.withUnsafeMutableBufferPointer { swapSlotBuffer in
+              guard var pool = CompressedSegment(
+                identity: 149, storage: poolStorage, slots: slotBuffer)
+              else {
+                Issue.record("pool")
+                return
+              }
+              var ledger = SwapLedger(slots: swapSlotBuffer)
+              let scratch = UnsafeMutableBufferPointer(start: scratchMemory, count: 4096)
+              let compressedScratch = UnsafeMutableBufferPointer(
+                start: secondScratchMemory, count: 4096)
+              let nonceScratch = UnsafeMutableBufferPointer(start: nonceMemory, count: 24)
+              var table2 = TestTable()
+              let compressed = memory.compressPage(
+                data, page: 0, tagged: false, scratch: scratch, pool: &pool, table: &table2)
+              #expect(compressed)
+
+              var mappingSlots = [MappingRecord](repeating: MappingRecord(), count: 1)
+              var reservationSlots = [ReservationRecord](repeating: ReservationRecord(), count: 1)
+              var bindingSlots = [SharedVirtualBinding](repeating: SharedVirtualBinding(), count: 1)
+              mappingSlots.withUnsafeMutableBufferPointer { mappings in
+                reservationSlots.withUnsafeMutableBufferPointer { reservations in
+                  bindingSlots.withUnsafeMutableBufferPointer { bindingBuffer in
+                    guard let user = UserAddressSpace(
+                      mappings: mappings, reservations: reservations, architecture: .x64,
+                      userBits: 47)
+                    else {
+                      Issue.record("user space")
+                      return
+                    }
+                    let table = SharedVirtualAddressingTable(bindings: bindingBuffer)
+                    let base = UInt64(1) << 42
+                    let mapped = user.map(
+                      space: memory, object: data, objectOffset: 0, size: 4096,
+                      fixedBase: nil, dynamicBase: base, protection: .readWrite,
+                      executeRight: false)
+                    #expect(mapped == base)
+                    guard table.bind(device: 9, pasid: 4, process: 77) != nil else {
+                      Issue.record("bind")
+                      return
+                    }
+                    let source: SwapFrameSource = { _ in nil }
+
+                    // A device read fault on the compressed page decompresses
+                    // it and publishes read-only, exactly like a CPU fault.
+                    let deviceRead = table.serviceFault(
+                      DevicePageRequest(
+                        kind: .pageRequestInterface, device: 9, pasid: 4, process: 77,
+                        address: base + 64, write: false, execute: false),
+                      userSpace: user, space: memory,
+                      frameScratch: scratch, compressedPool: &pool,
+                      ledger: &ledger, key: swapKey, swapInput: source,
+                      compressedScratch: compressedScratch, nonceScratch: nonceScratch)
+                    let backingNow = memory.faultBacking(data, page: 0)
+                    #expect(deviceRead == .mapReadOnly && backingNow == .resident)
+
+                    // A device write fault publishes writable on the
+                    // exclusively owned frame.
+                    let deviceWrite = table.serviceFault(
+                      DevicePageRequest(
+                        kind: .addressTranslationServices, device: 9, pasid: 4, process: 77,
+                        address: base + 64, write: true, execute: false),
+                      userSpace: user, space: memory,
+                      frameScratch: scratch, compressedPool: &pool,
+                      ledger: &ledger, key: swapKey, swapInput: source,
+                      compressedScratch: compressedScratch, nonceScratch: nonceScratch)
+                    #expect(deviceWrite == .mapWritable)
+
+                    // Wrong process identity or an unbound device is an
+                    // exception and never a translation.
+                    let wrongProcess = table.serviceFault(
+                      DevicePageRequest(
+                        kind: .pageRequestInterface, device: 9, pasid: 4, process: 78,
+                        address: base, write: false, execute: false),
+                      userSpace: user, space: memory,
+                      frameScratch: scratch, compressedPool: &pool,
+                      ledger: &ledger, key: swapKey, swapInput: source,
+                      compressedScratch: compressedScratch, nonceScratch: nonceScratch)
+                    let unbound = table.serviceFault(
+                      DevicePageRequest(
+                        kind: .pageRequestInterface, device: 3, pasid: 4, process: 77,
+                        address: base, write: false, execute: false),
+                      userSpace: user, space: memory,
+                      frameScratch: scratch, compressedPool: &pool,
+                      ledger: &ledger, key: swapKey, swapInput: source,
+                      compressedScratch: compressedScratch, nonceScratch: nonceScratch)
+                    #expect(wrongProcess == .exception && unbound == .exception)
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}
+

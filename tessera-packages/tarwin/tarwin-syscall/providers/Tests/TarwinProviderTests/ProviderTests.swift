@@ -880,7 +880,137 @@ final class ProviderTests: XCTestCase {
     // Unknown numbers are Unsupported.
     XCTAssertEqual(invoke(TarwinCall.threadId, [7]).code, 10)
   }
+  func testLogWriteValidationCapsFaultsAndPassThrough() {
+    final class Context: LogCallContext {
+      let userRange: Range<UInt64> = 0x1000..<0x20000
+      var memory = [UInt8](repeating: 0, count: 0x10000)
+      var faultAt: UInt64? = nil
+      var records: [(UInt32, [UInt8], [UInt8], [UInt8])] = []
+      func readBytes(from address: UInt64, into bytes: UnsafeMutableRawBufferPointer) -> Bool {
+        if let faultAt, address + UInt64(bytes.count) > faultAt { return false }
+        let offset = Int(address - userRange.lowerBound)
+        for i in 0..<bytes.count { bytes[i] = memory[offset + i] }
+        return true
+      }
+      func appendRecord(
+        level: UInt32, subsystem: UnsafeRawBufferPointer, category: UnsafeRawBufferPointer,
+        message: UnsafeRawBufferPointer
+      ) {
+        records.append((level, Array(subsystem), Array(category), Array(message)))
+      }
+    }
+    var calls = LogCalls(context: Context())
+    func invoke(_ words: [UInt64]) -> CallResult {
+      words.withUnsafeBufferPointer { calls.invoke(number: TarwinCall.logWrite, words: $0) }
+    }
+    XCTAssertEqual(calls.argumentCount(for: TarwinCall.logWrite), 7)
+    XCTAssertNil(calls.argumentCount(for: TarwinCall.traceBegin))
+    // Seed user memory: subsystem at 0x1000, category at 0x1100, message at 0x1200.
+    calls.context.memory.replaceSubrange(0..<3, with: [UInt8](repeating: 65, count: 3))
+    calls.context.memory.replaceSubrange(0x100..<0x102, with: [UInt8](repeating: 66, count: 2))
+    calls.context.memory.replaceSubrange(0x200..<0x205, with: [UInt8](repeating: 67, count: 5))
+    let valid: [UInt64] = [3, 0x1000, 3, 0x1100, 2, 0x1200, 5]
+
+    // Arity, level range, size caps and user-range are rejected before any copy.
+    XCTAssertEqual(invoke([3]).code, 1)
+    XCTAssertEqual(invoke([7, 0x1000, 3, 0x1100, 2, 0x1200, 5]).code, 1)
+    XCTAssertEqual(invoke([3, 0x1000, 65, 0x1100, 2, 0x1200, 5]).code, 1)
+    XCTAssertEqual(invoke([3, 0x1000, 3, 0x1100, 65, 0x1200, 5]).code, 1)
+    XCTAssertEqual(invoke([3, 0x1000, 3, 0x1100, 2, 0x1200, 4097]).code, 1)
+    XCTAssertEqual(invoke([3, 0x800, 3, 0x1100, 2, 0x1200, 5]).code, 1)
+    XCTAssertEqual(invoke([3, 0x1FFF0, 64, 0x1100, 2, 0x1200, 5]).code, 1)
+    XCTAssertTrue(calls.context.records.isEmpty)
+
+    // A faulting read is InvalidArgument even when the range is valid.
+    calls.context.faultAt = 0x1204
+    XCTAssertEqual(invoke(valid).code, 1)
+    calls.context.faultAt = nil
+
+    // The valid record passes through verbatim.
+    XCTAssertEqual(invoke(valid).status, 0)
+    XCTAssertEqual(calls.context.records.count, 1)
+    let record = calls.context.records[0]
+    XCTAssertEqual(record.0, 3)
+    XCTAssertEqual(record.1, [65, 65, 65])
+    XCTAssertEqual(record.2, [66, 66])
+    XCTAssertEqual(record.3, [67, 67, 67, 67, 67])
+
+    // Empty fields are accepted, including a zero-length message at the edge
+    // of the user range, and maximum-length fields fit exactly.
+    XCTAssertEqual(invoke([0, 0x1000, 0, 0x1100, 0, 0x20000, 0]).status, 0)
+    XCTAssertEqual(invoke([6, 0x1000, 64, 0x1100, 64, 0x1200, 4096]).status, 0)
+    XCTAssertEqual(calls.context.records.count, 3)
+    XCTAssertTrue(calls.context.records[1].1.isEmpty)
+    XCTAssertTrue(calls.context.records[1].3.isEmpty)
+    XCTAssertEqual(calls.context.records[2].1.count, 64)
+    XCTAssertEqual(calls.context.records[2].3.count, 4096)
+    // Unknown numbers are Unsupported.
+    XCTAssertEqual(
+      [UInt64(0)].withUnsafeBufferPointer {
+        calls.invoke(number: TarwinCall.traceBegin, words: $0)
+      }.code, 10)
+  }
+  func testThreadExitArityAndCodePassThrough() {
+    final class Context: ThreadExitContext {
+      var exits: [Int64] = []
+      func exitCurrentThread(code: Int64) { exits.append(code) }
+    }
+    var calls = ThreadExitCalls(context: Context())
+    func invoke(_ words: [UInt64]) -> CallResult {
+      words.withUnsafeBufferPointer { calls.invoke(number: TarwinCall.threadExit, words: $0) }
+    }
+    XCTAssertEqual(calls.argumentCount(for: TarwinCall.threadExit), 1)
+    XCTAssertNil(calls.argumentCount(for: TarwinCall.threadKill))
+    XCTAssertEqual(invoke([]).code, 1)
+    XCTAssertEqual(invoke([1, 2]).code, 1)
+    XCTAssertTrue(calls.context.exits.isEmpty)
+    // The code is a bit-pattern pass-through, including negative values.
+    XCTAssertEqual(invoke([UInt64(bitPattern: Int64(-1))]).status, 0)
+    XCTAssertEqual(invoke([42]).status, 0)
+    XCTAssertEqual(calls.context.exits, [-1, 42])
+    XCTAssertEqual(
+      [UInt64(0)].withUnsafeBufferPointer {
+        calls.invoke(number: TarwinCall.threadKill, words: $0)
+      }.code, 10)
+  }
+
+  func testCrashReporterArityAndOutcomeMapping() {
+    final class Context: CrashReporterContext {
+      var names: [UInt64] = []
+      var next: CrashReporterLookup = .registered
+      func registerCrashReporter(named: UInt64) -> CrashReporterLookup {
+        names.append(named)
+        return next
+      }
+    }
+    var calls = CrashReporterCalls(context: Context())
+    func invoke(_ words: [UInt64]) -> CallResult {
+      words.withUnsafeBufferPointer { calls.invoke(number: TarwinCall.crashSetReporter, words: $0) }
+    }
+    XCTAssertEqual(calls.argumentCount(for: TarwinCall.crashSetReporter), 1)
+    XCTAssertNil(calls.argumentCount(for: TarwinCall.debugBreak))
+    XCTAssertEqual(invoke([]).code, 1)
+    XCTAssertEqual(invoke([1, 2]).code, 1)
+    XCTAssertTrue(calls.context.names.isEmpty)
+    XCTAssertEqual(invoke([77]).status, 0)
+    XCTAssertEqual(calls.context.names, [77])
+    for (lookup, code) in [
+      (CrashReporterLookup.notEntitled, UInt32(4)),
+      (.accessDenied, 4),
+      (.invalidHandle, 2),
+      (.wrongType, 3),
+    ] {
+      calls.context.next = lookup
+      XCTAssertEqual(invoke([77]).code, code)
+    }
+    XCTAssertEqual(
+      [UInt64(0)].withUnsafeBufferPointer {
+        calls.invoke(number: TarwinCall.debugBreak, words: $0)
+      }.code, 10)
+  }
 }
+
+
 
 
 
