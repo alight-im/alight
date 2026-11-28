@@ -75,6 +75,12 @@ public struct MpHandshake {
     guard case .capable = outcome, let peerKey else { return nil }
     return TarwinNet.mptcpIdsn(peerKey, sha256: TarwinNet.sha256)
   }
+  /// Session-construction material once capable: both keys exactly as
+  /// negotiated. nil before the SYN/ACK validates.
+  public var sessionKeys: (localKey: UInt64, peerKey: UInt64)? {
+    guard case .capable = outcome, let peerKey else { return nil }
+    return (localKey: localKey, peerKey: peerKey)
+  }
   public var localToken: UInt32? {
     guard case .capable = outcome else { return nil }
     return TarwinNet.mptcpToken(localKey, sha256: TarwinNet.sha256)
@@ -175,6 +181,12 @@ public struct MpResponder {
   public var peerToken: UInt32? {
     guard case .capable = outcome, let peerKey else { return nil }
     return TarwinNet.mptcpToken(peerKey, sha256: TarwinNet.sha256)
+  }
+  /// Session-construction material once capable: both keys exactly as
+  /// negotiated. nil before the third handshake segment validates.
+  public var sessionKeys: (localKey: UInt64, peerKey: UInt64)? {
+    guard case .capable = outcome, let peerKey else { return nil }
+    return (localKey: localKey, peerKey: peerKey)
   }
 }
 

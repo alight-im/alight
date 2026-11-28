@@ -644,6 +644,20 @@ public struct TcpConnection: ~Copyable {
 
   /// Negotiated multipath state, nil when the endpoint never asked.
   public var multipathOutcome: MpHandshake.Outcome? { multipath?.outcome ?? mpPassive?.outcome }
+  /// Both session keys once MP_CAPABLE validated, whichever role this
+  /// connection played. Composition builds MpSession from exactly this —
+  /// never from separately tracked material that could diverge.
+  public var multipathSessionKeys: (localKey: UInt64, peerKey: UInt64)? {
+    multipath?.sessionKeys ?? mpPassive?.sessionKeys
+  }
+  /// Joined-subflow session keys from the validated passive join, nil for
+  /// first subflows and non-multipath connections. Joined subflows share
+  /// the session's keys — this is how composition correlates them to the
+  /// existing session object.
+  public var multipathJoinSessionKeys: (localKey: UInt64, peerKey: UInt64)? {
+    guard let mpJoinPassive, mpJoinPassive.outcome == .joined else { return nil }
+    return (localKey: mpJoinPassive.localKey, peerKey: mpJoinPassive.peerKey)
+  }
   /// The handshake's key derivations once negotiated; composition feeds
   /// these to the token/idsn-indexed session layer.
   public var multipathHandshake: MpHandshake? { multipath }

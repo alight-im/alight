@@ -60,6 +60,21 @@ public final class NetPump {
   /// Whether echo requests are answered (the ping service). Composition's
   /// policy knob; default on per the ICMP host requirements.
   public var echoAnswers = true
+  /// Entropy source for session creation (join nonces). Composition must
+  /// inject cryptographic-quality material — the default is a counter
+  /// correct only for single-host testing.
+  public var sessionEntropy: () -> UInt64 = {
+    var counter: UInt64 = 0x243f_6a88_85a3_08d3
+    return {
+      counter &+= 0x9e37_79b9_7f4a_7c15
+      return counter
+    }
+  }()
+  /// When true, accepted multipath connections adopt automatically:
+  /// capable first subflows create their session, validated joins attach
+  /// to the existing one. Endpoint integration drives everything through
+  /// this; manual session management (tests) leaves it off.
+  public var automaticSessions = false
   private var icmpTokens = 8, icmpLastRefill: UInt64 = 0
   private var listeners: [UInt64: ListenerBox] = [:]
   private var nextListenerOrdinal: UInt64 = 0
@@ -374,6 +389,13 @@ public final class NetPump {
     sessions[session]?.pipe.drainControl() ?? []
   }
 
+  /// The session a connection is bound to, nil for plain connections.
+  /// Composition needs this when adoption is automatic: accept() reports
+  /// connection ids, sessions are the data surface.
+  public func sessionFor(connection id: UInt64) -> UInt64? {
+    connectionSession[id]?.session
+  }
+
   /// Emit MP_FASTCLOSE on every subflow of the session. Composition then
   /// tears the subflows down with ordinary close machinery.
   @discardableResult
@@ -391,6 +413,59 @@ public final class NetPump {
       rearm(entry.connection)
     }
     return any
+  }
+
+  /// Passive multipath adoption: inspect a freshly accepted connection
+  /// and wire it into session structure. Capable first subflows birth
+  /// their session; validated joins arm against the existing session's
+  /// IDSNs and attach as the next subflow number. Anything plain or
+  /// unvalidated is left alone — plain TCP needs no session.
+  private func adoptMultipath(connectionId: UInt64) {
+    let info = table.withConnection(connectionId) { conn in
+      (
+        keys: conn.multipathSessionKeys,
+        joinKeys: conn.multipathJoinSessionKeys,
+        backup: conn.multipathJoinPeerBackup,
+        mss: conn.effectiveMss
+      )
+    }
+    guard let info else { return }
+    if let joinKeys = info.joinKeys {
+      // Joined subflow: correlate to the session with the same key pair.
+      for (sessionId, box) in sessions where box.pipe.session.localKey == joinKeys.localKey
+        && box.pipe.session.peerKey == joinKeys.peerKey
+      {
+        let localIdsn = box.pipe.session.localIdsn
+        let peerIdsn = box.pipe.session.peerIdsn
+        let armed = table.withConnection(connectionId) { conn in
+          conn.armJoinedPassive(localIdsn: localIdsn, peerIdsn: peerIdsn) && conn.installScheduler()
+        } ?? false
+        guard armed else { return }
+        let nextSubflow = (box.subflows.map { $0.subflow }.max() ?? 0) + 1
+        if attachSubflow(
+          session: sessionId, connection: connectionId, subflow: nextSubflow,
+          mss: UInt64(max(1, info.mss)))
+        {
+          if info.backup == true {
+            sessions[sessionId]?.pipe.setBackup(nextSubflow, true)
+          }
+        }
+        return
+      }
+      return
+    }
+    if let keys = info.keys {
+      let session = MpSession(
+        role: .responder, localKey: keys.localKey, peerKey: keys.peerKey,
+        entropy: sessionEntropy())
+      let sessionId = addSession(session)
+      let armed = table.withConnection(connectionId) { conn in
+        conn.installScheduler()
+      } ?? false
+      guard armed else { return }
+      _ = attachSubflow(
+        session: sessionId, connection: connectionId, subflow: 1, mss: UInt64(max(1, info.mss)))
+    }
   }
 
   // MARK: - Listener integration
@@ -472,6 +547,7 @@ public final class NetPump {
         if let connectionId = table.insert(consume connection) {
           pacers[connectionId] = FlowPacer()
           states[connectionId] = table.withConnection(connectionId) { $0.state }
+          if automaticSessions { adoptMultipath(connectionId: connectionId) }
           rearm(connectionId)
           accept(connectionId)
         }
