@@ -34,6 +34,7 @@ let package = Package(
         .product(name: "TarwinCallKernel", package: "TarwinProviders"),
         .product(name: "TarwinObjectCalls", package: "TarwinProviders"),
         .product(name: "TarwinSyncCalls", package: "TarwinProviders"),
+        .product(name: "TarwinSecurity", package: "TarwinSecurity"),
         .product(name: "TarwinObject", package: "tarwin-object"),
         .product(name: "TarwinSync", package: "tarwin-sync"),
         .product(name: "TarwinSyscall", package: "TarwinSyscall"),

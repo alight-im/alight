@@ -284,5 +284,5 @@ public func probeBlake3(
 public func probeBlake3(
   _ bytes: UnsafeRawBufferPointer, scratch: inout ProbeBlake3Scratch
 ) -> ProbeBuildIdentifier? {
-  probeBlake3(length: UInt64(bytes.count), byte: { bytes[Int($0)] }, scratch: &scratch)
+  probeBlake3(length: UInt64(bytes.count), byte: { unsafe bytes[Int($0)] }, scratch: &scratch)
 }
