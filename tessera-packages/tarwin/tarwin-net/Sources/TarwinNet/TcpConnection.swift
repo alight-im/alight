@@ -175,6 +175,15 @@ public struct TcpConnection: ~Copyable {
   /// RFC 8985 TLP probe timeout; nil disarms until the next new-data
   /// acknowledgment rearms it. Never armed while the persist timer runs.
   private var probeDeadline: UInt64?
+  /// RFC 1122 §4.2.3.6 keep-alive configuration in nanoseconds; nil (the
+  /// default) disables probes entirely, as the RFC requires. `idle` is the
+  /// quiet time before the first probe, `interval` the spacing of later
+  /// probes, `count` the unanswered probes before the connection dies.
+  public var keepalive: (idle: UInt64, interval: UInt64, count: Int)?
+  /// Time of the last admitted input segment; probes measure idleness from
+  /// any sign of peer life, never from our own output.
+  private var lastInput: UInt64 = 0
+  private var keepaliveUnanswered = 0, keepaliveProbeDue: UInt64?
   /// SND.NXT at the last fast retransmit; acknowledgments beyond it end
   /// fast recovery. Zero when not in recovery.
   private var recoveryPoint: UInt32 = 0
@@ -275,6 +284,9 @@ public struct TcpConnection: ~Copyable {
     return rx.peek(upTo: upTo, copy: copy)
   }
   public var unacknowledged: UInt32 { next &- una }
+  /// Sequence a keep-alive probe carries: one octet below SND.UNA (RFC 1122
+  /// §4.2.3.6). Internal; tests and composition verification use it.
+  var unaMinusOne: UInt32 { una &- 1 }
   /// Policy revocation or interface removal cancels the connection locally.
   public mutating func abort() {
     output = []
@@ -446,6 +458,9 @@ public struct TcpConnection: ~Copyable {
     guard path.matches(p), state != .idle, state != .closed, state != .timedOut, state != .reset,
       admit(p), stamp(now)
     else { return false }
+    lastInput = now
+    keepaliveUnanswered = 0
+    keepaliveProbeDue = nil
     if state == .synSent {
       let ack = p.flags & 16 != 0
       guard !ack || p.ack == next else { return false }
@@ -976,11 +991,36 @@ public struct TcpConnection: ~Copyable {
     {
       return finish(at: now, emit: emit)
     }
+    if let r = keepaliveProbe(at: now, emit: emit) { return r }
     guard ackPending, publish(next, 16, [], emit) else { return false }
     ackPending = false
     return true
   }
   /// Reentered when a scheduled fast retransmit finds nothing outstanding.
+  /// RFC 1122 §4.2.3.6: a probe is a bare acknowledgment one octet below
+  /// SND.UNA — stale enough that a live peer must answer with a fresh ACK
+  /// and a half-open peer must reset, without consuming sequence space.
+  /// Probes run only while nothing is owed in either direction: a busy or
+  /// retransmitting connection is already bounded by its own timers.
+  private mutating func keepaliveProbe(at now: UInt64, emit: ([UInt8]) -> Bool) -> Bool? {
+    guard let ka = keepalive, ka.count > 0, ka.interval > 0,
+      state == .established || state == .closeWait,
+      flights.isEmpty, deferred == nil, persist == nil, output.isEmpty
+    else { return nil }
+    guard now - lastInput >= ka.idle else { return nil }
+    let due = keepaliveProbeDue ?? lastInput &+ ka.idle
+    guard now >= due else { return nil }
+    if keepaliveUnanswered >= ka.count {
+      abort()
+      state = .timedOut
+      return false
+    }
+    guard publish(una &- 1, 16, [], emit) else { return false }
+    keepaliveUnanswered += 1
+    keepaliveProbeDue = tcpLater(now, ka.interval)
+    ackPending = false
+    return true
+  }
   private mutating func pumpTail(at now: UInt64, emit: ([UInt8]) -> Bool) -> Bool {
     guard ackPending, publish(next, 16, [], emit) else { return false }
     ackPending = false
