@@ -253,7 +253,7 @@ public struct UserAddressSpace: ~Copyable {
     frameScratch: UnsafeMutableBufferPointer<UInt8>,
     compressedPool pool: inout CompressedSegment,
     ledger: inout SwapLedger, key: borrowing BootSwapKey,
-    swapInput: UnsafeRawBufferPointer,
+    swapInput: SwapFrameSource,
     compressedScratch: UnsafeMutableBufferPointer<UInt8>,
     nonceScratch: UnsafeMutableBufferPointer<UInt8>
   ) -> ObjectFaultResolution {

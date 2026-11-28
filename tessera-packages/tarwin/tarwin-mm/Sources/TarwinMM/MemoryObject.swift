@@ -538,7 +538,7 @@ public struct MemoryObjectSpace: ~Copyable {
     frameScratch: UnsafeMutableBufferPointer<UInt8>,
     pool: inout CompressedSegment,
     ledger: inout SwapLedger, key: borrowing BootSwapKey,
-    swapInput: UnsafeRawBufferPointer,
+    swapInput: SwapFrameSource,
     compressedScratch: UnsafeMutableBufferPointer<UInt8>,
     nonceScratch: UnsafeMutableBufferPointer<UInt8>
   ) -> Bool {
@@ -551,8 +551,9 @@ public struct MemoryObjectSpace: ~Copyable {
         let frame = UnsafeMutableBufferPointer(start: frameScratch.baseAddress, count: logical)
         guard decompressPage(handle, page: page, scratch: frame, pool: &pool) else { return false }
       } else if entry.swapSlot >= 0 {
+        guard let backing = swapInput(entry.swapSlot) else { return false }
         guard swapInPage(
-          handle, page: page, ledger: &ledger, key: key, swapInput: swapInput,
+          handle, page: page, ledger: &ledger, key: key, swapInput: backing,
           frameScratch: frameScratch, compressedScratch: compressedScratch,
           nonceScratch: nonceScratch)
         else { return false }
@@ -686,7 +687,7 @@ public struct MemoryObjectSpace: ~Copyable {
     ledger: inout SwapLedger, key: borrowing BootSwapKey,
     pool: inout CompressedSegment,
     compressedScratch: UnsafeMutableBufferPointer<UInt8>,
-    swapOutput: UnsafeMutableBufferPointer<UInt8>,
+    swapOutput: SwapFrameSink,
     nonceScratch: UnsafeMutableBufferPointer<UInt8>
   ) -> Bool {
     guard let object = objectIndex(handle), page >= 0, page < objects[object].pages else {
@@ -699,14 +700,13 @@ public struct MemoryObjectSpace: ~Copyable {
     let stored = Int(compressed.storedBytes)
     let tagged = entries[entry].compressedTagged
     let logical = Int(frameBytes(UInt64(pageSize), tagged: tagged))
-    guard compressedScratch.count >= stored, swapOutput.count >= stored else { return false }
+    guard compressedScratch.count >= stored else { return false }
     let source = UnsafeMutableBufferPointer(start: compressedScratch.baseAddress, count: stored)
-    let image = UnsafeMutableBufferPointer(start: swapOutput.baseAddress, count: stored)
     guard pool.copyStoredBytes(compressed, into: source) else { return false }
     guard let slot = swapWriteFrame(
       ledger: &ledger, key: key, compressed: UnsafeRawBufferPointer(source),
       logicalBytes: logical, tagged: tagged, codec: codec,
-      swapOutput: image, nonceScratch: nonceScratch),
+      swapOutput: swapOutput, nonceScratch: nonceScratch),
       let nonce = ledger.nonce(slot)
     else { return false }
     guard pool.discard(compressed) else {
@@ -947,7 +947,7 @@ public struct MemoryObjectSpace: ~Copyable {
     frameScratch: UnsafeMutableBufferPointer<UInt8>,
     compressedPool pool: inout CompressedSegment,
     ledger: inout SwapLedger, key: borrowing BootSwapKey,
-    swapInput: UnsafeRawBufferPointer,
+    swapInput: SwapFrameSource,
     compressedScratch: UnsafeMutableBufferPointer<UInt8>,
     nonceScratch: UnsafeMutableBufferPointer<UInt8>
   ) -> ObjectFaultResolution {
@@ -977,8 +977,10 @@ public struct MemoryObjectSpace: ~Copyable {
       }
       return writable ? .mapWritable : .mapReadOnly
     case .swapIn:
+      let slot = entries[entryIndex(object, page: page)].swapSlot
+      guard slot >= 0, let backing = swapInput(slot) else { return .exception }
       guard swapInPage(
-        handle, page: page, ledger: &ledger, key: key, swapInput: swapInput,
+        handle, page: page, ledger: &ledger, key: key, swapInput: backing,
         frameScratch: frameScratch, compressedScratch: compressedScratch,
         nonceScratch: nonceScratch)
       else { return .exception }
@@ -1000,7 +1002,7 @@ public struct MemoryObjectSpace: ~Copyable {
     device: SwapDeviceClass, coldThreshold: UInt8,
     frameScratch: UnsafeMutableBufferPointer<UInt8>,
     compressedScratch: UnsafeMutableBufferPointer<UInt8>,
-    swapOutput: UnsafeMutableBufferPointer<UInt8>,
+    swapOutput: SwapFrameSink,
     nonceScratch: UnsafeMutableBufferPointer<UInt8>,
     table: inout H
   ) -> ReclaimMechanism {
@@ -1135,7 +1137,7 @@ public struct MemoryObjectSpace: ~Copyable {
     frameScratch: UnsafeMutableBufferPointer<UInt8>,
     compressedPool pool: inout CompressedSegment,
     ledger: inout SwapLedger, key: borrowing BootSwapKey,
-    swapInput: UnsafeRawBufferPointer,
+    swapInput: SwapFrameSource,
     compressedScratch: UnsafeMutableBufferPointer<UInt8>,
     nonceScratch: UnsafeMutableBufferPointer<UInt8>
   ) -> Bool {
@@ -1161,7 +1163,7 @@ public struct MemoryObjectSpace: ~Copyable {
     frameScratch: UnsafeMutableBufferPointer<UInt8>,
     compressedPool pool: inout CompressedSegment,
     ledger: inout SwapLedger, key: borrowing BootSwapKey,
-    swapInput: UnsafeRawBufferPointer,
+    swapInput: SwapFrameSource,
     compressedScratch: UnsafeMutableBufferPointer<UInt8>,
     nonceScratch: UnsafeMutableBufferPointer<UInt8>
   ) -> Bool {
@@ -1187,7 +1189,7 @@ public struct MemoryObjectSpace: ~Copyable {
     frameScratch: UnsafeMutableBufferPointer<UInt8>,
     compressedPool pool: inout CompressedSegment,
     ledger: inout SwapLedger, key: borrowing BootSwapKey,
-    swapInput: UnsafeRawBufferPointer,
+    swapInput: SwapFrameSource,
     compressedScratch: UnsafeMutableBufferPointer<UInt8>,
     nonceScratch: UnsafeMutableBufferPointer<UInt8>
   ) -> Bool {

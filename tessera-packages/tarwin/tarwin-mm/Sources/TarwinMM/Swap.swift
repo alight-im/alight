@@ -222,21 +222,26 @@ public func swapWriteFrame(
   ledger: inout SwapLedger, key: borrowing BootSwapKey,
   compressed: UnsafeRawBufferPointer, logicalBytes: Int, tagged: Bool,
   codec: CompressedCodec,
-  swapOutput: UnsafeMutableBufferPointer<UInt8>,
+  swapOutput: SwapFrameSink,
   nonceScratch: UnsafeMutableBufferPointer<UInt8>
 ) -> Int? {
   let validLogical = logicalBytes == Int(frameBytes(4096, tagged: tagged))
     || logicalBytes == Int(frameBytes(16384, tagged: tagged))
   guard compressed.count > 0, validLogical,
-    swapOutput.count == compressed.count, nonceScratch.count == 24,
+    nonceScratch.count == 24,
     let slot = ledger.publish(
       compressedBytes: compressed.count, logicalBytes: logicalBytes, tagged: tagged,
       codec: codec),
-    let nonceValue = ledger.nonce(slot)
+    let nonceValue = ledger.nonce(slot),
+    let output = swapOutput(slot),
+    output.count >= compressed.count
   else { return nil }
-  UnsafeMutableRawBufferPointer(start: swapOutput.baseAddress, count: swapOutput.count).copyMemory(from: compressed)
+  // Fixed-stride backing slots are larger than most frames; exactly the
+  // compressed bytes are copied and encrypted, the stride tail is untouched.
+  let frame = UnsafeMutableBufferPointer(start: output.baseAddress, count: compressed.count)
+  UnsafeMutableRawBufferPointer(start: frame.baseAddress, count: frame.count).copyMemory(from: compressed)
   guard swapNonceBytes(nonceValue, output: nonceScratch),
-    key.apply(bytes: swapOutput, nonce: nonceScratch, counter: 1)
+    key.apply(bytes: frame, nonce: nonceScratch, counter: 1)
   else {
     _ = ledger.retire(slot)
     return nil
@@ -266,3 +271,18 @@ public func swapReadFrame(
   guard key.apply(bytes: output, nonce: nonceScratch, counter: 1) else { return nil }
   return (metadata.logicalBytes, metadata.tagged, metadata.codec)
 }
+
+/// Slot-indexed swap backing store access for restoration compositions. Each
+/// swap slot owns an independent location in the swap file, so multi-page
+/// restoration cannot share one buffer across slots: the closure returns the
+/// ciphertext bytes for exactly the requested slot, or nil when the slot has
+/// no readable backing. The returned buffer must stay valid for the duration
+/// of the calling operation.
+public typealias SwapFrameSource = (_ slot: Int) -> UnsafeRawBufferPointer?
+
+/// Slot-indexed swap backing store access for write-out compositions: the
+/// closure returns the writable ciphertext location for exactly the allocated
+/// slot, or nil when the backing store cannot hold it. Write-out allocates
+/// the ledger slot before asking, so the backing store never stages bytes
+/// outside the slot they belong to.
+public typealias SwapFrameSink = (_ slot: Int) -> UnsafeMutableBufferPointer<UInt8>?
