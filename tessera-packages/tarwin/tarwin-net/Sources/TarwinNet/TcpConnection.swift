@@ -106,6 +106,9 @@ private struct Flight {
     retries: Int = 0
   var lastSent: UInt64, stamp: UInt32?
   var probed = false
+  var sacked = false
+  /// Sequence space occupied: payload plus one each for SYN and FIN.
+  var length: Int { data.count + (flags & 3 != 0 ? 1 : 0) }
 }
 private enum DeferredSend {
   case byte(UInt8)
@@ -132,7 +135,7 @@ public struct TcpConnection: ~Copyable {
   private let capacity: Int, retryLimit: Int
   private var next: UInt32, una: UInt32, wl1: UInt32 = 0, wl2: UInt32 = 0, peerWindow = 0,
     peerMss = 0
-  private var rx: TcpReceiveWindow, flight: Flight?, ackPending = false, clock: UInt64 = 0,
+  private var rx: TcpReceiveWindow, flights: [Flight] = [], ackPending = false, clock: UInt64 = 0,
     expires: UInt64 = 0
   private var rto: UInt64 = 1_000_000_000, srtt: UInt64?, rttvar: UInt64 = 0
   private var deferred: DeferredSend?, persist: PersistTimer?
@@ -143,6 +146,16 @@ public struct TcpConnection: ~Copyable {
   private let timestampOffset: UInt32?, offeredShift: UInt8
   private var recent: UInt32?, recentAt: UInt64 = 0, lastAckSent: UInt32 = 0
   private var sendShift: UInt8 = 0, receiveShift: UInt8 = 0, maxPeerWindow = 0
+  /// RFC 9438 congestion law. Bytes in flight are measured in sequence space;
+  /// the window is the law's segment count times the effective peer MSS.
+  private var cubic: CubicControl
+  /// Consecutive duplicate acknowledgments for fast retransmit.
+  private var dupAcks = 0
+  /// SND.NXT at the last fast retransmit; acknowledgments beyond it end
+  /// fast recovery. Zero when not in recovery.
+  private var recoveryPoint: UInt32 = 0
+  /// Fast retransmit scheduled for the next pump.
+  private var retransmitNeeded = false
   /// Supply a private per-connection timestamp offset to offer timestamps.
   public init?(
     path: TcpPath, initialSequence: UInt32, receiveBytes: Int, retries: Int = 5,
@@ -159,6 +172,9 @@ public struct TcpConnection: ~Copyable {
     self.timestampOffset = timestampOffset
     offeredShift = tcpWindowShift(receiveBytes)
     rx = window
+    // RFC 5681 initial window of two segments is the conservative floor the
+    // law supports; loss reduces it from there.
+    cubic = CubicControl(initialSegments: 2)!
   }
   // Called only after the bounded listener validates the third handshake
   // segment. No full-sized receive buffer is allocated for the initial SYN.
@@ -193,6 +209,7 @@ public struct TcpConnection: ~Copyable {
     recentAt = now
     state = .established
     clock = now
+    cubic = CubicControl(initialSegments: 2)!
   }
   public var readable: Int { state == .reset || state == .timedOut ? 0 : rx.readable }
   public var endOfInput: Bool { readShut || rx.atEnd }
@@ -207,7 +224,7 @@ public struct TcpConnection: ~Copyable {
   public mutating func abort() {
     output = []
     corkUntil = nil
-    flight = nil
+    flights.removeAll()
     crossed = nil
     deferred = nil
     persist = nil
@@ -249,10 +266,10 @@ public struct TcpConnection: ~Copyable {
   private mutating func start(
     _ flags: UInt8, _ bytes: [UInt8], _ now: UInt64, _ emit: ([UInt8]) -> Bool
   ) -> Bool {
-    guard flight == nil, publish(next, flags, bytes, emit) else { return false }
-    flight = Flight(
+    guard publish(next, flags, bytes, emit) else { return false }
+    flights.append(Flight(
       sequence: next, data: bytes, flags: flags, deadline: tcpLater(now, rto), first: now,
-      lastSent: now, stamp: localTimestamp)
+      lastSent: now, stamp: localTimestamp))
     next = next &+ UInt32(bytes.count + (flags & 3 != 0 ? 1 : 0))
     ackPending = false
     return true
@@ -266,7 +283,7 @@ public struct TcpConnection: ~Copyable {
   public mutating func write(_ bytes: ArraySlice<UInt8>, at now: UInt64, emit: ([UInt8]) -> Bool)
     -> Int
   {
-    guard !writeShut, output.isEmpty, state == .established || state == .closeWait, flight == nil,
+    guard !writeShut, output.isEmpty, state == .established || state == .closeWait,
       deferred == nil, stamp(now)
     else { return 0 }
     let payload = min(peerMss, path.mss) - (recent == nil ? 0 : 12)
@@ -275,7 +292,7 @@ public struct TcpConnection: ~Copyable {
       updatePersist(now)
       return 1
     }
-    let n = min(peerWindow, payload, bytes.count)
+    let n = min(sendAllowance, payload, bytes.count)
     guard n > 0, start(0x18, Array(bytes.prefix(n)), now, emit) else { return 0 }
     return n
   }
@@ -284,7 +301,7 @@ public struct TcpConnection: ~Copyable {
       corkUntil = nil
       return false
     }
-    guard state == .established || state == .closeWait, flight == nil, deferred == nil, stamp(now)
+    guard state == .established || state == .closeWait, deferred == nil, stamp(now)
     else { return false }
     if peerWindow == 0 {
       deferred = .fin
@@ -340,11 +357,11 @@ public struct TcpConnection: ~Copyable {
     }
   }
   private mutating func establish(_ p: TcpSegment) {
-    if let f = flight, f.retries > 0 { rto = max(rto, 3_000_000_000) }
+    if let f = flights.first, f.retries > 0 { rto = max(rto, 3_000_000_000) }
     una = next
     wl1 = p.sequence
     wl2 = p.ack
-    flight = nil
+    flights.removeAll()
     crossed = nil
     state = .established
     ackPending = p.flags & 2 != 0
@@ -363,7 +380,7 @@ public struct TcpConnection: ~Copyable {
         abort()
         return true
       }
-      guard p.flags & 0x3f == (ack ? 18 : 2), p.payload.isEmpty, let f = flight,
+      guard p.flags & 0x3f == (ack ? 18 : 2), p.payload.isEmpty, let f = flights.first,
         let w = TcpReceiveWindow(
           next: p.sequence &+ 1, capacity: p.options.scale == nil ? min(capacity, 65535) : capacity,
           sackNegotiated: p.options.sackPermitted)
@@ -391,7 +408,7 @@ public struct TcpConnection: ~Copyable {
       return true
     }
     if state == .synReceived {
-      guard let peer = crossed, let f = flight else { return false }
+      guard let peer = crossed, let f = flights.first else { return false }
       let seq = peer.sequence &+ 1
       if p.flags & 4 != 0 {
         guard p.sequence == seq, p.flags & 16 == 0 || p.ack == next else { return false }
@@ -482,28 +499,65 @@ public struct TcpConnection: ~Copyable {
       recent = stamp
       recentAt = now
     }
-    if advance > 0, var f = flight {
+    if advance == 0, len == 0, p.ack == una, una != next, !flights.isEmpty, peerWindow > 0 {
+      // RFC 5681 duplicate acknowledgment. The third one fast-retransmits
+      // the oldest outstanding flight at the next pump and opens recovery.
+      // Zero-window replies are persist-probe answers, not loss evidence:
+      // the persist timer owns retransmission while the window is closed.
+      dupAcks += 1
+      if dupAcks == 3, recoveryPoint == 0 {
+        cubic.congestion(now: now)
+        recoveryPoint = next
+        retransmitNeeded = true
+      }
+    }
+    if advance > 0 {
+      if recoveryPoint != 0, delta(p.ack, recoveryPoint) > 0 {
+        recoveryPoint = 0
+        dupAcks = 0
+        cubic.resume(now: now)
+      }
+      if recoveryPoint == 0 {
+        // Growth credit in scaled segments for the newly acknowledged bytes.
+        let mss = max(1, min(peerMss, path.mss) - (recent == nil ? 0 : 12))
+        cubic.acknowledge(
+          scaledAcked: UInt64(advance) * CubicControl.scale / UInt64(mss),
+          rtt: srtt ?? 1_000_000_000, now: now)
+        dupAcks = 0
+      }
+    }
+    if advance > 0, !flights.isEmpty {
       una = p.ack
-      if una == next {
-        acknowledged(f, p.options.timestampEcho, now)
-        flight = nil
-        if f.flags & 1 != 0 {
-          if state == .finWait1 {
-            state = .finWait2
-          } else if state == .closing {
-            timeWait(now)
-          } else if state == .lastAck {
-            state = .closed
-            persist = nil
-            ackPending = false
-            return true
+      var finAcked = false
+      while let f = flights.first {
+        let end = f.sequence &+ UInt32(f.length)
+        if delta(end, una) <= 0 {
+          acknowledged(f, p.options.timestampEcho, now)
+          if f.flags & 1 != 0 { finAcked = true }
+          flights.removeFirst()
+        } else {
+          let trim = delta(una, f.sequence)
+          if trim > 0 {
+            var g = f
+            g.data.removeFirst(min(trim, g.data.count))
+            g.sequence = una
+            g.deadline = tcpLater(now, rto)
+            flights[0] = g
           }
+          break
         }
-      } else {
-        f.data.removeFirst(advance)
-        f.sequence = una
-        f.deadline = tcpLater(now, rto)
-        flight = f
+      }
+      if finAcked {
+        if state == .finWait1 {
+          state = .finWait2
+        } else if state == .closing {
+          timeWait(now)
+        } else if state == .lastAck {
+          state = .closed
+          persist = nil
+          ackPending = false
+          return true
+        }
       }
     }
     updatePersist(now)
@@ -526,12 +580,12 @@ public struct TcpConnection: ~Copyable {
   // Keep the timer independent of loss recovery. A responsive receiver may
   // keep its window closed indefinitely. Its replies do not restart the clock.
   private mutating func updatePersist(_ now: UInt64) {
-    if peerWindow == 0 && (flight != nil || deferred != nil) {
+    if peerWindow == 0 && (!flights.isEmpty || deferred != nil) {
       if persist == nil { persist = PersistTimer(deadline: tcpLater(now, rto), interval: rto) }
     } else {
-      if persist != nil, peerWindow > 0, flight?.probed == true {
-        flight?.deadline = now
-        flight?.retries = 0
+      if persist != nil, peerWindow > 0, flights.first?.probed == true {
+        flights[0].deadline = now
+        flights[0].retries = 0
       }
       persist = nil
     }
@@ -542,6 +596,17 @@ public struct TcpConnection: ~Copyable {
     return true
   }
   var outputLimit: Int { max(0, min(peerMss, path.mss) - (recent == nil ? 0 : 12)) }
+  /// Congestion window in bytes.
+  var congestionBytes: Int {
+    max(1, cubic.segments) * max(1, min(peerMss, path.mss) - (recent == nil ? 0 : 12))
+  }
+  /// Bytes of sequence space sent but not yet cumulatively acknowledged.
+  var inFlightBytes: Int { Int(next &- una) }
+  /// RFC 9438 admission: the lesser of the peer window and the congestion
+  /// window bounds what may be outstanding, minus what already is.
+  var sendAllowance: Int {
+    max(0, min(peerWindow, congestionBytes) - inFlightBytes)
+  }
   var outputRoom: Int {
     // Once publication starts, drain this backing store before extending it.
     output.startIndex == 0 ? max(0, outputLimit - output.count) : 0
@@ -573,13 +638,13 @@ public struct TcpConnection: ~Copyable {
       state = .closed
       ackPending = false
     }
-    if state == .synReceived, var f = flight, f.flags == 2 {
+    if state == .synReceived, var f = flights.first, f.flags == 2 {
       // A crossed SYN changes the response, not SND.NXT. Keep the same
       // outstanding sequence position even if publication has to retry.
       guard publish(f.sequence, 18, [], emit) else { return false }
       f.flags = 18
       f.deadline = tcpLater(now, rto)
-      flight = f
+      flights[0] = f
       return true
     }
     if var timer = persist, now >= timer.deadline {
@@ -588,13 +653,13 @@ public struct TcpConnection: ~Copyable {
         state = .timedOut
         return false
       }
-      if let f = flight {
+      if let f = flights.first {
         // Never resend an entire old flight through a newly closed window.
         guard publish(f.sequence, f.flags, Array(f.data.prefix(1)), emit) else { return false }
       } else if !sendDeferred(now, emit) {
         return false
       }
-      flight?.probed = true
+      if !flights.isEmpty { flights[0].probed = true }
       ackPending = false
       timer.interval = min(60_000_000_000, timer.interval * 2)
       timer.deadline = tcpLater(now, timer.interval)
@@ -603,7 +668,19 @@ public struct TcpConnection: ~Copyable {
       return true
     }
     if peerWindow > 0, deferred != nil { return sendDeferred(now, emit) }
-    if persist == nil, var f = flight, now >= f.deadline {
+    if retransmitNeeded {
+      // Fast retransmit: one resend of the oldest outstanding flight, no
+      // backoff, no retry-count cost.
+      guard let f = flights.first else {
+        retransmitNeeded = false
+        return pumpTail(at: now, emit: emit)
+      }
+      guard publish(f.sequence, f.flags, f.data, emit) else { return false }
+      retransmitNeeded = false
+      ackPending = false
+      return true
+    }
+    if persist == nil, var f = flights.first, now >= f.deadline {
       if f.retries >= retryLimit {
         abort()
         state = .timedOut
@@ -616,27 +693,45 @@ public struct TcpConnection: ~Copyable {
       f.retries += 1
       rto = min(60_000_000_000, rto * 2)
       f.deadline = tcpLater(now, rto)
-      flight = f
+      flights[0] = f
+      cubic.timeout(now: now)
       ackPending = false
       return true
     }
-    if flight == nil, deferred == nil, let first = output.first, now >= (corkUntil ?? 0) {
+    if deferred == nil, let first = output.first, now >= (corkUntil ?? 0) {
       if peerWindow == 0 {
         deferred = .byte(first)
         consumeOutput(1)
         updatePersist(now)
       } else {
-        let n = min(peerWindow, output.count)
-        guard start(0x18, Array(output.prefix(n)), now, emit) else { return false }
-        consumeOutput(n)
-        return true
+        // Pipeline: drain as much of the backing store as the lesser of the
+        // peer and congestion windows admits, in per-segment flights.
+        let payload = max(1, outputLimit)
+        var progressed = false
+        while !output.isEmpty {
+          let allowance = min(sendAllowance, payload)
+          let n = min(allowance, output.count)
+          guard n > 0 else { break }
+          guard start(0x18, Array(output.prefix(n)), now, emit) else {
+            return progressed
+          }
+          consumeOutput(n)
+          progressed = true
+        }
+        if progressed { return true }
       }
     }
-    if writeShut, output.isEmpty, flight == nil, deferred == nil,
+    if writeShut, output.isEmpty, flights.isEmpty, deferred == nil,
       state == .established || state == .closeWait
     {
       return finish(at: now, emit: emit)
     }
+    guard ackPending, publish(next, 16, [], emit) else { return false }
+    ackPending = false
+    return true
+  }
+  /// Reentered when a scheduled fast retransmit finds nothing outstanding.
+  private mutating func pumpTail(at now: UInt64, emit: ([UInt8]) -> Bool) -> Bool {
     guard ackPending, publish(next, 16, [], emit) else { return false }
     ackPending = false
     return true
