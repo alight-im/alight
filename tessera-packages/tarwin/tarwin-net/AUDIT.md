@@ -487,7 +487,10 @@ the hosted conformances beside their classes, NET-082), `EndpointShutdown`
 (`FlowPacerTable`: rate and next-departure words for the flows the pump
 paces, keyed in owner-supplied storage, NET-084) and `TcpStates`
 (`TcpStateTable`: the pump's last rendered state of each live connection,
-keyed in owner-supplied storage, NET-085).
+keyed in owner-supplied storage, NET-085) and `Pings` (`PingTracker`: the
+outstanding ping echo requests chained in emission order with their keyed
+sequence index, and the bounded ring of completed outcomes that overwrites
+its oldest undrained entry only when the owner stops draining, NET-104).
 
 Not converted: every other file of `Sources/TarwinNet`. The heaviest are
 the pump and the worker (classes holding dictionaries and arrays of
