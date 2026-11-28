@@ -34,7 +34,7 @@ struct ProfileLink: TrfsBlockLink, ~Copyable {
     }
   }
   mutating func fault(queue: UInt32) { profileFault(queue) }
-  func issuer() -> IoQos? {
+  mutating func issuer() -> IoQos? {
     IoQos(threadQos: profileThreadQos(), ioCeiling: profileIoCeiling())
   }
 }
