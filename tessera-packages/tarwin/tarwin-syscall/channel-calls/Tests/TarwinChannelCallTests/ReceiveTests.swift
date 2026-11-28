@@ -35,8 +35,8 @@ private final class PairOwner: ChannelNamespace {
     pair = ChannelPair(a: .init(heads), b: .init(heads + 1), toA: fifo(0), toB: fifo(1))!
   }
   deinit {
-    pair.close(.a) { _ in XCTFail() }
-    pair.close(.b) { _ in XCTFail() }
+    pair.close(.a, retire: { _ in XCTFail() }, notify: { _ in })
+    pair.close(.b, retire: { _ in XCTFail() }, notify: { _ in })
     table.drain { _ in XCTFail() }
     for i in 0..<4 { XCTAssertEqual((heads + i).pointee.release(), .destroy) }
     cells.deinitialize()
@@ -56,10 +56,13 @@ private final class PairOwner: ChannelNamespace {
     }
     return name
   }
-  func withPair(named: UInt64, _ body: (inout ChannelPair, inout HandleTable) -> CallResult)
-    -> CallResult
-  {
-    body(&pair, &table)
+  var notified: [UInt64] = []
+  func withPair(
+    named: UInt64,
+    _ body: (inout ChannelPair, inout HandleTable, (UnsafePointer<ObjectHeader>) -> Void) ->
+      CallResult
+  ) -> CallResult {
+    body(&pair, &table) { [self] in notified.append($0.pointee.koid) }
   }
 }
 
@@ -143,7 +146,7 @@ final class WriteTests: XCTestCase {
     XCTAssertEqual(owner.pair.peek(at: .b)?.handles, 1)
     let full = owner.install(2, rights: 6)
     XCTAssertEqual(send(writer, [full]), 24)
-    owner.pair.close(.b) { _ in XCTFail() }
+    owner.pair.close(.b, retire: { _ in XCTFail() }, notify: { _ in })
     let closed = owner.install(2, rights: 6)
     XCTAssertEqual(send(writer, [closed]), 27)
     XCTAssertEqual(calls.lifecycle.removed, [first, second, accepted, full, closed])
@@ -205,7 +208,7 @@ final class ReceiveTests: XCTestCase {
     XCTAssertEqual(memory.calls, 0)
     let name = owner.install(1, rights: 4)
     XCTAssertEqual(peek(name), 24)
-    owner.pair.close(.a) { _ in XCTFail() }
+    owner.pair.close(.a, retire: { _ in XCTFail() }, notify: { _ in })
     XCTAssertEqual(peek(name), 27)
     XCTAssertTrue(owner.table.close(name) { _ in XCTFail() })
     XCTAssertEqual(peek(name), 2)
@@ -221,11 +224,12 @@ final class ReceiveTests: XCTestCase {
       [grant].withUnsafeBufferPointer { handles in
         owner.pair.send(
           from: .a, data, names: handles, table: &owner.table,
-          invalidate: { XCTAssertEqual($0, grant) }, retire: { _ in XCTFail() })
+          invalidate: { XCTAssertEqual($0, grant) }, retire: { _ in XCTFail() },
+          notify: { _ in })
       }
     }
     XCTAssertEqual(sent, .ok)
-    owner.pair.close(.a) { _ in XCTFail() }
+    owner.pair.close(.a, retire: { _ in XCTFail() }, notify: { _ in })
     var calls = ChannelReceiveCalls(space: owner, memory: memory)
     func read(_ b: UInt64, _ n: UInt64, _ h: UInt64, _ k: UInt64) -> CallResult {
       [channel, b, n, h, k].withUnsafeBufferPointer {

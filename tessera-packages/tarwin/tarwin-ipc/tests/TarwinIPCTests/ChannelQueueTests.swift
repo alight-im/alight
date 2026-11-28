@@ -137,27 +137,32 @@ final class ChannelQueueTests: XCTestCase {
     }
     var q = ChannelPair(a: heads, b: heads + 1, toA: queue(0), toB: queue(1))!
     body(&q, heads)
-    q.close(.a) { _ in XCTFail() }
-    q.close(.b) { _ in XCTFail() }
+    q.close(.a, retire: { _ in XCTFail() }, notify: { _ in })
+    q.close(.b, retire: { _ in XCTFail() }, notify: { _ in })
   }
   func testPairPublishesReadinessOnTheCorrectEnd() {
     let pair = Pair()
     withPair { q, heads in
+      var notified: [UInt64] = []
       XCTAssertEqual(heads.pointee.signals, 2)
       let a = pair.name(6)
       XCTAssertEqual(
         [a].withUnsafeBufferPointer { names in
           [UInt8(21)].withUnsafeBytes {
             q.send(
-              from: .a, $0, names: names, table: &pair.src, invalidate: { XCTAssertEqual($0, a) }
-            ) { _ in XCTFail() }
+              from: .a, $0, names: names, table: &pair.src, invalidate: { XCTAssertEqual($0, a) },
+              retire: { _ in XCTFail() }, notify: { notified.append($0.pointee.koid) })
           }
         }, .ok)
       XCTAssertEqual(heads.pointee.signals, 0)
       XCTAssertEqual((heads + 1).pointee.signals, 3)
+      // The write made end b readable and end a unwritable-in-practice:
+      // both transitions are reported through the notify hook exactly once.
+      XCTAssertEqual(notified, [heads.pointee.koid, (heads + 1).pointee.koid])
+      notified.removeAll()
       XCTAssertEqual(q.peek(at: .b)?.bytes, 1)
       XCTAssertNil(q.peek(at: .a))
-      q.close(.a) { _ in XCTFail() }
+      q.close(.a, retire: { _ in XCTFail() }, notify: { _ in })
       XCTAssertEqual((heads + 1).pointee.signals, 5)
       var size = ChannelSize()
       var name: UInt64 = 0
@@ -165,14 +170,19 @@ final class ChannelQueueTests: XCTestCase {
       let status = withUnsafeMutableBytes(of: &result) { data in
         withUnsafeMutablePointer(to: &name) {
           q.receive(
-            at: .b, into: data, names: .init(start: $0, count: 1), table: &pair.dst, size: &size)
+            at: .b, into: data, names: .init(start: $0, count: 1), table: &pair.dst, size: &size,
+            notify: { notified.append($0.pointee.koid) })
         }
       }
       XCTAssertEqual(status, .ok)
       XCTAssertEqual(result, 21)
       XCTAssertEqual((heads + 1).pointee.signals, 4)
+      // The receive emptied the queue and cleared readable on end b:
+      // exactly one notification, for end b alone.
+      XCTAssertEqual(notified, [(heads + 1).pointee.koid])
+      notified.removeAll()
       XCTAssertTrue(pair.dst.close(name) { _ in XCTFail() })
-      q.close(.b) { _ in XCTFail() }
+      q.close(.b, retire: { _ in XCTFail() }, notify: { _ in })
     }
   }
 
@@ -280,7 +290,7 @@ final class ChannelQueueTests: XCTestCase {
             now: now, cpu: &cpu, message: empty, replyTo: client, sender: &pair.src,
             receiver: &pair.dst, invalidate: { _ in XCTFail() })
         else { return XCTFail() }
-        if terminal == .peerClosed { q.close(.b) { _ in XCTFail() } }
+        if terminal == .peerClosed { q.close(.b, retire: { _ in XCTFail() }, notify: { _ in }) }
         if terminal == .cancelled {
           XCTAssertTrue(pending.cancel(peerClosed: false, now: now + 1, cpu: &cpu))
         }

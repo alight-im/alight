@@ -42,7 +42,7 @@ public struct ChannelWriteCalls<S: ChannelNamespace, M: ChannelUserInput, L: Han
     let bytes = length <= 65536 ? span(words[1], length, within: memory.userRange) : nil
     // §9.3.2: prove the channel's type and Write right before copying user
     // memory. Resolve again under the pair/table locks before acting.
-    let preflight = space.withPair(named: channel) { pair, table in
+    let preflight = space.withPair(named: channel) { pair, table, notify in
       switch resolveEnd(channel, need: 1 << 3, pair: pair, table: table) {
       case .denied(let code): return failure(code)
       case .found: return CallResult()
@@ -51,7 +51,7 @@ public struct ChannelWriteCalls<S: ChannelNamespace, M: ChannelUserInput, L: Han
     guard preflight.status == 0 else { return preflight }
     return memory.withCaptured(names: names, bytes: bytes) { handles, data in
       guard handles.count == Int(count) else { return failure(1) }
-      return space.withPair(named: channel) { pair, table in
+      return space.withPair(named: channel) { pair, table, notify in
         switch resolveEnd(channel, need: 1 << 3, pair: pair, table: table) {
         case .denied(let code): return failure(code)
         case .found(let end):
@@ -68,7 +68,8 @@ public struct ChannelWriteCalls<S: ChannelNamespace, M: ChannelUserInput, L: Han
             return channelResult(
               pair.send(
                 from: end, data, names: handles, table: &table,
-                invalidate: { lifecycle.invalidate($0) }, retire: { lifecycle.retire($0) }))
+                invalidate: { lifecycle.invalidate($0) }, retire: { lifecycle.retire($0) },
+                notify: notify))
           }
           // Even a failed write consumes transferable handles, but never
           // part of an invalid list. moveForChannel rechecks duplicates.
