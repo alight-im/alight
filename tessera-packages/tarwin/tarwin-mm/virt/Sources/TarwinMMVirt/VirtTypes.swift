@@ -159,6 +159,25 @@ public enum VirtBackingMutation: UInt8, Equatable, Sendable {
   case objectDestruction = 7
   case purge = 8
   case cachePolicyChange = 9
+  /// Authority-only memory-protection changes. They do not move backing
+  /// storage, but no already published translation may retain access the
+  /// protection change withdraws (section 13.4).
+  case protectToNone = 10
+  case protectToRead = 11
+  case protectToReadWrite = 12
+  case protectToReadExecute = 13
+}
+
+/// The backing mutation exactly corresponding to a memory protection. The
+/// mapping owner still performs its own object-right validation; this is the
+/// revocation class of the change once that validation has passed.
+public func virtProtectionMutation(_ protection: MemoryProtection) -> VirtBackingMutation {
+  switch protection {
+  case .none: return .protectToNone
+  case .read: return .protectToRead
+  case .readWrite: return .protectToReadWrite
+  case .readExecute: return .protectToReadExecute
+  }
 }
 
 
@@ -172,8 +191,32 @@ public func virtBackingMutationHandsOffStorage(_ mutation: VirtBackingMutation) 
   case .copyOnWrite, .privateFileCopy, .compression, .swapOut, .decommit,
     .objectDestruction, .purge:
     return true
-  case .fileWriteUpgrade, .cachePolicyChange:
+  case .fileWriteUpgrade, .cachePolicyChange, .protectToNone, .protectToRead,
+    .protectToReadWrite, .protectToReadExecute:
     return false
+  }
+}
+
+/// Translation consumers whose access a mutation must prove gone before the
+/// mutation runs. Storage replacement needs every consumer, even read-only
+/// ones, because the frame itself may be reused. Authority-only changes need
+/// only the authorities being withdrawn: a shared-file write upgrade or a
+/// change to read-execute withdraws write authority, a change to read-write
+/// withdraws execute authority, and a change to read withdraws both. Tarwin's
+/// W^X rule makes those authorities disjoint in one live translation.
+public func virtBackingMutationRevocationScope(
+  _ mutation: VirtBackingMutation
+) -> VirtRevocationScope {
+  switch mutation {
+  case .copyOnWrite, .privateFileCopy, .compression, .swapOut, .decommit,
+    .objectDestruction, .purge, .cachePolicyChange, .protectToNone:
+    return .allConsumers
+  case .fileWriteUpgrade, .protectToReadExecute:
+    return .writableConsumers
+  case .protectToReadWrite:
+    return .executeConsumers
+  case .protectToRead:
+    return .writableOrExecuteConsumers
   }
 }
 

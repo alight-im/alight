@@ -580,7 +580,14 @@ public struct VirtFaultDirector: ~Copyable {
       // relation upgraded to writable is not: the write-consumer count that
       // gates later backing transfers must move with the translation bits.
       if write && !existing.writePublished {
-        guard shares.setPermissions(existing.handle, write: true, execute: execute) else {
+        // Read-to-write upgrade is the only repeatable in-place transition
+        // this machine may account for. A previously executable relation
+        // belongs to an older protection epoch and must have been revoked by
+        // the protection change; folding it into a write count here would
+        // conceal a missing revocation.
+        guard !existing.executePublished,
+          shares.setPermissions(existing.handle, write: true, execute: execute)
+        else {
           if let reservation { _ = shares.cancelPublicationReservation(reservation) }
           releaseTransaction(slot)
           return .terminal(.tablesRefused)
@@ -593,8 +600,24 @@ public struct VirtFaultDirector: ~Copyable {
           return .terminal(.tablesRefused)
         }
       } else if execute != existing.executePublished {
-        guard shares.setPermissions(existing.handle, write: existing.writePublished, execute: execute)
+        // The only repeatable in-place execute transition is the upgrade of a
+        // read-only relation on a read-execute mapping: the read fault of a
+        // code page publishes read-only, and a later execute of the same page
+        // re-faults because the translation lacked the execute bit. The
+        // reverse cannot be a fault outcome — an executable translation never
+        // faults for read — so a downgrade here means a protection change's
+        // revocation was skipped, which is an integration failure rather than
+        // a state this machine may silently recount.
+        guard execute, !existing.executePublished,
+          shares.setPermissions(existing.handle, write: existing.writePublished, execute: true)
         else {
+          if let reservation { _ = shares.cancelPublicationReservation(reservation) }
+          releaseTransaction(slot)
+          return .terminal(.tablesRefused)
+        }
+        guard handoffs.markExecutePublished(handoffHandle) else {
+          _ = shares.setPermissions(
+            existing.handle, write: existing.writePublished, execute: existing.executePublished)
           if let reservation { _ = shares.cancelPublicationReservation(reservation) }
           releaseTransaction(slot)
           return .terminal(.tablesRefused)
@@ -611,7 +634,7 @@ public struct VirtFaultDirector: ~Copyable {
         releaseTransaction(slot)
         return .terminal(.tablesRefused)
       }
-      guard handoffs.publish(handoffHandle, write: write) else {
+      guard handoffs.publish(handoffHandle, write: write, execute: execute) else {
         // Publication is refused when the admission's backing epoch closed
         // or entered a transfer while the fault was in flight. That is a lost
         // race, never a configuration failure: the access retries as a fresh
@@ -630,7 +653,7 @@ public struct VirtFaultDirector: ~Copyable {
         // reverse both sides of admission rather than leaving them split. The
         // publish conversion already consumed the admission, so unpublishing
         // the consumer leaves nothing further to withdraw.
-        _ = handoffs.unpublish(handoffHandle, write: write)
+        _ = handoffs.unpublish(handoffHandle, write: write, execute: execute)
         _ = shares.cancelPublicationReservation(reservation)
         releaseTransaction(slot)
         return .terminal(.tablesRefused)
@@ -686,11 +709,25 @@ public struct VirtFaultDirector: ~Copyable {
     _ share: VirtShareHandle
   ) -> VirtTransferStatus? {
     guard let removed = shares.remove(share) else { return nil }
-    guard handoffs.unpublishOne(removed.identity, write: removed.writePublished) else { return nil }
+    guard handoffs.unpublishOne(
+      removed.identity, write: removed.writePublished, execute: removed.executePublished)
+    else { return nil }
     guard let snapshot = handoffs.snapshot(of: removed.identity) else { return .ready }
     if snapshot.state == .readyForMutation { return .ready }
     if snapshot.state == .transferRequested {
-      let remaining = snapshot.mutation == .fileWriteUpgrade ? snapshot.writeConsumers : snapshot.consumers
+      // The drain count is scoped exactly like the ledger's own readiness:
+      // an authority-only mutation is not entitled to wait for consumers
+      // whose access it does not withdraw, and a storage mutation is not
+      // done while any consumer remains.
+      let scope = snapshot.mutation.map(virtBackingMutationRevocationScope) ?? .allConsumers
+      let remaining =
+        switch scope {
+        case .none: 0
+        case .allConsumers: snapshot.consumers
+        case .writableConsumers: snapshot.writeConsumers
+        case .executeConsumers: snapshot.executeConsumers
+        case .writableOrExecuteConsumers: snapshot.writeConsumers + snapshot.executeConsumers
+        }
       return remaining == 0 ? .ready : .revokeRequired(remaining)
     }
     return .ready
@@ -701,7 +738,8 @@ public struct VirtFaultDirector: ~Copyable {
   /// transfer, but the consumer-count ordering is the same.
   public borrowing func forgetTranslation(_ share: VirtShareHandle) -> Bool {
     guard let removed = shares.remove(share) else { return false }
-    return handoffs.unpublishOne(removed.identity, write: removed.writePublished)
+    return handoffs.unpublishOne(
+      removed.identity, write: removed.writePublished, execute: removed.executePublished)
   }
 
   /// Drop every indexed translation of a consumer after the caller has
@@ -711,7 +749,9 @@ public struct VirtFaultDirector: ~Copyable {
   public borrowing func dropConsumer(_ consumer: VirtConsumer) -> Int {
     var count = 0
     while let removed = shares.removeFirst(consumer: consumer) {
-      if handoffs.unpublishOne(removed.identity, write: removed.writePublished) {
+      if handoffs.unpublishOne(
+        removed.identity, write: removed.writePublished, execute: removed.executePublished)
+      {
         count += 1
       }
     }
