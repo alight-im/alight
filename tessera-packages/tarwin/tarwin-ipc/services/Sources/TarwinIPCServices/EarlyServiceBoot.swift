@@ -125,6 +125,15 @@ public enum EarlyServiceBoot {
       authority: { _ in true },
       transport: &writer)
     guard case .written = outcome else {
+      // Every transport failure before publication moved nothing. The peer
+      // endpoints the resolution consumed are therefore still the kernel's;
+      // put them back into discovery before reporting the failed write, so
+      // the whole boot step remains atomic rather than losing the services
+      // this one was meant to reach.
+      unsafe BootWiringResolution.restoreConsumedEndpoints(
+        service: service, wiring: services, registry: &table,
+        handles: UnsafeBufferPointer(start: handles.baseAddress, count: count),
+        entries: count)
       machine.closeKernelEnd(pair.peer)
       return .writeFailed
     }

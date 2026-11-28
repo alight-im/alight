@@ -151,6 +151,48 @@ final class EarlyBootTests: XCTestCase {
     XCTAssertEqual(machine.closed.count, 1)
   }
 
+  func testWriteFailureRestoresConsumedPeerEndpoints() {
+    var fixture = Fixture()
+    defer { fixture.storage.destroy() }
+    let services = fixture.wiring()
+    defer { services.deallocate() }
+    let (scratch, tags, handles) = fixture.scratchBuffers()
+    defer {
+      scratch.deallocate()
+      tags.deallocate()
+      handles.deallocate()
+    }
+
+    var machine = fixture.harness
+    let identity = machine.makeIdentity()
+    let manager = EarlyServiceBoot.start(
+      service: 0, wiring: UnsafeBufferPointer(services), registry: &fixture.table,
+      machine: &machine, process: 100, identity: identity,
+      objects: { ordinal in ordinal == 1 ? 501 : nil },
+      scratch: scratch, tags: tags, handles: handles)
+    XCTAssertEqual(manager, .ready)
+    guard let managerRegistration = fixture.table.lookup(name: fixture.names[0]) else {
+      return XCTFail("manager not registered")
+    }
+
+    // The reservation fails after init's resolution consumed the manager's
+    // peer end but before anything published. That end never left the
+    // kernel, so rollback must make it discoverable again exactly as it was.
+    machine.failReserve = true
+    let initial = EarlyServiceBoot.start(
+      service: 1, wiring: UnsafeBufferPointer(services), registry: &fixture.table,
+      machine: &machine, process: 200, identity: identity,
+      objects: { ordinal in ordinal == 0 ? 500 : nil },
+      scratch: scratch, tags: tags, handles: handles)
+    XCTAssertEqual(initial, .writeFailed)
+    XCTAssertEqual(
+      fixture.table.lookupEndpoint(managerRegistration.endpoint)?.process,
+      managerRegistration.process)
+    XCTAssertEqual(fixture.table.lookup(name: fixture.names[0])?.endpoint, managerRegistration.endpoint)
+    XCTAssertNil(fixture.table.lookup(name: fixture.names[1]))
+    XCTAssertNil(machine.published[machine.pairs[1].peer], "the failed write published")
+  }
+
   func testChannelExhaustionIsExact() {
     var fixture = Fixture()
     defer { fixture.storage.destroy() }

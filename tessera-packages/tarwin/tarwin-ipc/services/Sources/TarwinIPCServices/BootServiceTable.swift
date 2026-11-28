@@ -13,9 +13,15 @@ public struct BootServiceSlot {
   var active = false
   /// The kernel object identifiers of the service's process and of the
   /// bootstrap channel end the kernel wrote its startup message through.
-  /// Both are nonzero while the registration is active.
+  /// The process is nonzero while the registration is active; the endpoint
+  /// becomes zero when its consumer takes it, with `consumedEndpoint`
+  /// keeping the exact end until withdrawal or an unpublished-write rollback.
   var process: UInt64 = 0
   var endpoint: UInt64 = 0
+  /// The endpoint whose consumption has not either been rolled back or made
+  /// unreachable by withdrawal. Keeping it is what makes rollback exact: a
+  /// caller cannot turn a consumed end into a different endpoint.
+  var consumedEndpoint: UInt64 = 0
   var nameLength = 0
   var name = InlineArray<64, UInt8>(repeating: 0)
   // Chain links, -1 ends a chain. The head of each chain lives in the
@@ -182,6 +188,7 @@ public struct BootServiceTable {
     slots[index].active = true
     slots[index].process = process
     slots[index].endpoint = endpoint
+    slots[index].consumedEndpoint = 0
     slots[index].nameLength = name.count
     for byte in 0..<64 {
       slots[index].name[byte] = unsafe byte < name.count ? name[byte] : 0
@@ -318,7 +325,40 @@ public struct BootServiceTable {
     slots[index].endpointBucket = -1
     slots[index].endpointPrevious = -1
     slots[index].endpointNext = -1
+    slots[index].consumedEndpoint = slot.endpoint
     slots[index].endpoint = 0
+    return true
+  }
+
+  /// Put back an endpoint consumed by a startup resolution whose write then
+  /// failed before publication. This is not a second use of the endpoint and
+  /// it is never a way to take back an endpoint that a startup message did
+  /// publish: the transport's failures before `publish` move nothing, so the
+  /// kernel still owns the end and discovery must still be able to find it.
+  /// True only when the live generation-checked registration is in the
+  /// consumed state and no other registration holds the endpoint.
+  @_semantics("tarwin.context.any")
+  @discardableResult
+  public mutating func restoreConsumedEndpoint(token: UInt64, endpoint: UInt64) -> Bool {
+    guard endpoint != 0 else { return false }
+    let low = token & 0xffff_ffff
+    guard low >= 1, low <= UInt64(slots.count) else { return false }
+    let index = Int(low - 1)
+    let generation = UInt32(token >> 32)
+    let slot = slots[index]
+    guard slot.active, slot.generation == generation, slot.endpoint == 0,
+      slot.consumedEndpoint == endpoint, lookupEndpoint(endpoint) == nil
+    else { return false }
+
+    let chain = bucket(ofKoid: endpoint)
+    let head = unsafe Int(endpointBuckets[chain])
+    slots[index].endpoint = endpoint
+    slots[index].endpointBucket = chain
+    slots[index].endpointPrevious = -1
+    slots[index].endpointNext = head
+    slots[index].consumedEndpoint = 0
+    if head >= 0 { slots[head].endpointPrevious = index }
+    unsafe endpointBuckets[chain] = Int32(index)
     return true
   }
 
@@ -380,6 +420,7 @@ public struct BootServiceTable {
     slots[index].active = false
     slots[index].process = 0
     slots[index].endpoint = 0
+    slots[index].consumedEndpoint = 0
     slots[index].nameLength = 0
     slots[index].nextFree = freeHead
     freeHead = index

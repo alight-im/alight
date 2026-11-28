@@ -152,13 +152,13 @@ final class BootWiringTests: XCTestCase {
 
   func testStartOrderPlacesReferencesFirst() {
     withServices { storage in
-      // init references devicekit.manager and the storage driver; the
-      // manager references the storage driver. Whatever the listing order,
-      // the storage driver must start before both.
+      // init references devicekit.manager and the manager references the
+      // storage driver. Whatever the listing order, the storage driver must
+      // start before both. The graph is a chain because one service peer end
+      // has exactly one consumer; a diamond would be invalid wiring.
       [
         storage.service("tessera.init", [
-          BootWiringEntry(tag: 4096, kind: .servicePeer, operand: 1),
-          BootWiringEntry(tag: 4097, kind: .servicePeer, operand: 2),
+          BootWiringEntry(tag: 4096, kind: .servicePeer, operand: 1)
         ]),
         storage.service("devicekit.manager", [
           BootWiringEntry(tag: 4096, kind: .servicePeer, operand: 2)
@@ -173,6 +173,59 @@ final class BootWiringTests: XCTestCase {
       XCTAssertLessThan(positions[2], positions[1], "driver before manager")
       XCTAssertLessThan(positions[2], positions[0], "driver before init")
       XCTAssertLessThan(positions[1], positions[0], "manager before init")
+    }
+  }
+
+  func testStartOrderRefusesAnUnvalidatedReferenceItCannotRepresent() {
+    withServices { storage in
+      [
+        storage.service("tessera.init", [
+          // Outside every wiring this small, and outside even the one-word
+          // dependency mask. Ordering must validate rather than drop the
+          // reference and report a startable service.
+          BootWiringEntry(tag: 4096, kind: .servicePeer, operand: 64)
+        ])
+      ]
+    } body: { services in
+      let order = UnsafeMutableBufferPointer<Int>.allocate(capacity: services.count)
+      defer { order.deallocate() }
+      XCTAssertFalse(BootWiring.startOrder(services, into: order))
+    }
+  }
+
+  func testResolutionCapturesKernelObjectsExactlyOnce() {
+    let storage = TableStorage(count: 8)
+    defer { storage.destroy() }
+    var table = storage.makeTable()
+
+    withServices { storage in
+      [
+        storage.service("tessera.init", [
+          BootWiringEntry(tag: 15, kind: .kernelObject, operand: 3)
+        ])
+      ]
+    } body: { services in
+      let tags = UnsafeMutableBufferPointer<UInt32>.allocate(capacity: 1)
+      let handles = UnsafeMutableBufferPointer<UInt64>.allocate(capacity: 1)
+      defer {
+        tags.deallocate()
+        handles.deallocate()
+      }
+      var calls = 0
+      let result = BootWiringResolution.resolve(
+        service: 0, wiring: services, registry: &table,
+        object: { ordinal in
+          calls += 1
+          return ordinal == 3 && calls == 1 ? 777 : nil
+        },
+        tags: tags, handles: handles)
+      guard case .resolved(let count) = result else {
+        return XCTFail("resolution failed: \(result)")
+      }
+      XCTAssertEqual(count, 1)
+      XCTAssertEqual(calls, 1, "the object ordinal was read again after the proof")
+      XCTAssertEqual(handles[0], 777)
+      XCTAssertEqual(tags[0], 15)
     }
   }
 

@@ -62,7 +62,7 @@ public enum BootChain {
   ) -> BootChainOutcome {
     let verdict = unsafe BootWiring.validate(services)
     guard verdict == .valid else { return .failed(.invalidWiring(verdict)) }
-    guard unsafe BootWiring.startOrder(services, into: order) else {
+    guard unsafe BootWiring.startOrderOfValidated(services, into: order) else {
       return .failed(.unordered)
     }
     var started = 0
