@@ -202,4 +202,58 @@ public final class NetPump {
     rearm(id)
     return result
   }
+
+  /// RFC 1122 §4.2.3.9/4.2.4 and RFC 1191/4443: what an ICMP error did to
+  /// the connection it quoted.
+  public enum IcmpErrorDisposition: Equatable {
+    /// Fragmentation-needed tightened the PMTUD ceiling; the value is the
+    /// new effective MSS.
+    case mtuReduced(Int)
+    /// An unreachable arrived against a connection still in SYN-SENT — the
+    /// RFC's hard-error case; the connection is reset.
+    case aborted
+    /// The error matched a connection but required no action: unreachables
+    /// and time-exceededs against established connections are soft errors.
+    case soft
+    /// The quoted datagram was not TCP.
+    case notTcp
+    /// The embedded header carries no ports (non-first fragment or
+    /// truncated embed) — no demux is possible.
+    case noTuple
+    /// No connection owns the quoted tuple.
+    case noConnection
+  }
+
+  /// ICMP error demux: the quoted datagram is one this stack sent, so its
+  /// source/destination ARE the connection's local/remote — no reversal.
+  @discardableResult
+  public func inputIcmpError(_ error: IcmpError, at now: UInt64) -> IcmpErrorDisposition {
+    guard error.originalProtocol == 6 else { return .notTcp }
+    guard let sourcePort = error.sourcePort, let destinationPort = error.destinationPort
+    else { return .noTuple }
+    let tuple = TcpTuple(
+      local: error.originalSource, remote: error.originalDestination,
+      localPort: sourcePort, remotePort: destinationPort)
+    guard let id = table.find(tuple) else { return .noConnection }
+    let disposition: IcmpErrorDisposition = table.withConnection(id) { conn in
+      switch error.kind {
+      case .fragmentationNeeded(let mtu):
+        if let effective = conn.reduceMtu(Int(mtu)) {
+          return .mtuReduced(effective)
+        }
+        return .soft
+      case .networkUnreachable, .hostUnreachable, .protocolUnreachable, .portUnreachable,
+        .administrativelyProhibited:
+        if conn.state == .synSent {
+          conn.abort()
+          return .aborted
+        }
+        return .soft
+      case .timeExceeded, .other:
+        return .soft
+      }
+    } ?? .noConnection
+    rearm(id)
+    return disposition
+  }
 }
