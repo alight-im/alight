@@ -390,6 +390,13 @@ kernel-profile list plus its forms:
 3. `flights`: TcpFlightQueue → TcpFlightRing over slab.
 4. `referenceHolds`: → TcpReferenceHolds over slab words.
 5. `segmentRoom`: fixed inline scratch.
+6. The multipath plane has growing queues of its own — `mpMappings`
+   (MpMappingQueue) and `mpEvents` (MpSubflowEventQueue) — which need the
+   same slab treatment: mapping records are bounded by the data in flight
+   (one per emitted mapping, and mappings once bound never change), event
+   records drain every pass, so both cap cleanly; their exact caps are
+   fixed when their step is written, the same way the flight cap was.
+   Slab layout grows these sections in the same NET-104 shape.
 6. Array-form emission/input adapters in LegacyArrayForms stay hosted —
    the kernel profile speaks `TcpEmission`/`TcpArrival` directly, which
    the file already does internally.
