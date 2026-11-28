@@ -418,6 +418,10 @@
     armRestoreArchitectedExceptionMask(armArchitectedExceptionMask() & ~(UInt64(1) << 7))
   }
   func archWaitForInterrupt() { armWaitForInterrupt() }
+
+  /// The processor's pause in a spin loop.
+  @_semantics("tarwin.context.any")
+  func archSpinHint() { armSpinPause() }
   @_semantics("tarwin.context.any")
   func archRequestThreadWork() { armRequestThreadWork() }
   func archTakeThreadWork() -> Bool { armTakeThreadWork() }

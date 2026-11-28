@@ -408,6 +408,10 @@
   }
   func archUnmaskInterrupts() { rv64UnmaskInterrupts() }
   func archWaitForInterrupt() { rv64WaitForInterrupt() }
+
+  /// The processor's pause in a spin loop.
+  @_semantics("tarwin.context.any")
+  func archSpinHint() { rv64SpinPause() }
   @_semantics("tarwin.context.any")
   func archRequestThreadWork() { rv64RequestThreadWork() }
   func archTakeThreadWork() -> Bool { rv64TakeThreadWork() }

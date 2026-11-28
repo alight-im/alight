@@ -156,6 +156,7 @@ tarwin-panic/Sources/TarwinWatchdogEntry
 $archdir/Sources/$archmodule
 tarwin-time/Sources/TarwinTime
 tarwin-sched/Sources/TarwinSched
+tarwin-sched/sched-kernel/Sources/TarwinSchedKernel
 tarwin-object/Sources/TarwinObject
 tarwin-syscall/providers/Sources/TarwinObjectCalls
 tarwin-sync/Sources/TarwinSync
