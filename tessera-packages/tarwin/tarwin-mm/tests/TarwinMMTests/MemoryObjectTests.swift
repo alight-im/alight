@@ -829,6 +829,18 @@ private func withMemorySpace(
           }
           #expect(sacrificialDestroyed && invalidResolve == .exception && outOfRange == .exception)
 
+          // Demand-zero read fault publishes read-only even though the
+          // materialized frame is privately owned: a later write must fault
+          // again so its dirty accounting is never bypassed.
+          let zeroReadFault = swapImage.withUnsafeBufferPointer { image in
+            space.resolveFault(
+              object, page: 0, writable: false,
+              frameScratch: scratch, compressedPool: &pool,
+              ledger: &ledger, key: swapKey, swapInput: { _ in UnsafeRawBufferPointer(image) },
+              compressedScratch: secondScratch, nonceScratch: nonceScratch)
+          }
+          #expect(zeroReadFault == .mapReadOnly)
+
           // Demand-zero write fault materializes a writable zeroed frame.
           let zeroFill = swapImage.withUnsafeBufferPointer { image in
             space.resolveFault(
