@@ -66,6 +66,11 @@ private final class MockContext: EndpointCallContext {
   }
 
   func retire(_ object: UnsafePointer<ObjectHeader>) {}
+
+  var completions: [(port: UInt64, key: UInt64, error: UInt64)] = []
+  func postCompletion(port: UInt64, key: UInt64, error: UInt64, result0: UInt64, result1: UInt64) {
+    completions.append((port, key, error))
+  }
 }
 
 final class EndpointCallsTests: XCTestCase {
@@ -189,5 +194,70 @@ final class EndpointCallsTests: XCTestCase {
     ctx.userMemory[0x1000] = netAddress(0, 80, [10, 0, 0, 1])
     let result = invoke(&provider, TarwinCall.endpointBind, [name, 0x1000])
     XCTAssertNotEqual(result.status, 0)
+  }
+}
+
+
+// MARK: - connect completion (WORKER.md step 7, async initiation)
+
+final class EndpointConnectTests: XCTestCase {
+  private func netAddress(_ family: UInt32, _ port: UInt16, _ bytes: [UInt8]) -> [UInt8] {
+    var out = [UInt8](repeating: 0, count: 32)
+    out[0] = UInt8(family & 0xff)
+    out[4] = UInt8(port & 0xff)
+    out[5] = UInt8(port >> 8)
+    for (i, b) in bytes.enumerated() { out[8 + i] = b }
+    return out
+  }
+
+  private func invoke(
+    _ provider: inout EndpointSyncCalls<MockContext>, _ number: UInt64, _ words: [UInt64]
+  ) -> CallResult {
+    words.withUnsafeBufferPointer { provider.invoke(number: number, words: $0) }
+  }
+
+  private func route(_ worker: NetWorker) {
+    for egress in worker.drainDriver() {
+      _ = worker.pump.publishLoopback(egress.bytes)
+    }
+  }
+
+  func testConnectCompletionPostsOnEstablishment() {
+    let ctx = MockContext()
+    ctx.setup()
+    ctx.entitlements = (1 << 1) | (1 << 2)
+    var provider = EndpointSyncCalls(ctx)
+    // listener endpoint
+    let server = invoke(&provider, TarwinCall.endpointCreate, [0, 0, 0])
+    ctx.userMemory[0x1000] = netAddress(0, 80, [127, 0, 0, 1])
+    XCTAssertEqual(invoke(&provider, TarwinCall.endpointBind, [server.first, 0x1000]).status, 0)
+    XCTAssertEqual(invoke(&provider, TarwinCall.endpointListen, [server.first, 8]).status, 0)
+    // client endpoint connects
+    let client = invoke(&provider, TarwinCall.endpointCreate, [0, 0, 0])
+    ctx.userMemory[0x2000] = netAddress(0, 80, [127, 0, 0, 1])
+    let connected = invoke(&provider, TarwinCall.endpointConnect, [client.first, 0x2000, 55, 99])
+    XCTAssertEqual(connected.status, 0)
+    XCTAssertTrue(ctx.completions.isEmpty)  // async — nothing yet
+    // drive passes; loopback carries the handshake
+    for tick: UInt64 in 1...15 {
+      ctx.worker.runPass(at: tick)
+      route(ctx.worker)
+    }
+    XCTAssertEqual(ctx.completions.count, 1)
+    XCTAssertEqual(ctx.completions[0].key, 99)
+    XCTAssertEqual(ctx.completions[0].port, 55)
+    XCTAssertEqual(ctx.completions[0].error, 0)
+  }
+
+  func testConnectRequiresEntitlement() {
+    let ctx = MockContext()
+    ctx.setup()
+    ctx.entitlements = 1 << 3  // local only
+    var provider = EndpointSyncCalls(ctx)
+    let client = invoke(&provider, TarwinCall.endpointCreate, [0, 0, 0])
+    ctx.userMemory[0x2000] = netAddress(0, 80, [8, 8, 8, 8])
+    let connected = invoke(&provider, TarwinCall.endpointConnect, [client.first, 0x2000, 55, 99])
+    XCTAssertNotEqual(connected.status, 0)
+    XCTAssertTrue(ctx.completions.isEmpty)
   }
 }

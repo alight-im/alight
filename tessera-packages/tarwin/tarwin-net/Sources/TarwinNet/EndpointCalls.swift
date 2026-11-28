@@ -26,6 +26,11 @@ public protocol EndpointCallContext: AnyObject {
   func mintEndpoint(rights: UInt64) -> (koid: UInt64, handle: UInt64)?
   /// Retire a pinned object after use.
   func retire(_ object: UnsafePointer<ObjectHeader>)
+  /// Post an asynchronous completion to the caller's port. The port handle
+  /// is re-resolved by the kernel side; the provider passes exactly the
+  /// words the caller supplied. `error` is the subsystem-6 status, zero on
+  /// success.
+  func postCompletion(port: UInt64, key: UInt64, error: UInt64, result0: UInt64, result1: UInt64)
 }
 
 /// Decode helper: NetAddress (§15.2, 32 bytes) copied in from user memory.
@@ -61,6 +66,7 @@ public struct EndpointSyncCalls<C: EndpointCallContext>: CallProvider {
     case TarwinCall.endpointCreate: return 3
     case TarwinCall.endpointBind, TarwinCall.endpointListen: return 2
     case TarwinCall.endpointSetOption, TarwinCall.endpointGetOption: return 4
+    case TarwinCall.endpointConnect: return 4
     default: return nil
     }
   }
@@ -94,6 +100,7 @@ public struct EndpointSyncCalls<C: EndpointCallContext>: CallProvider {
     case TarwinCall.endpointListen: return listen(words)
     case TarwinCall.endpointSetOption: return setOption(words)
     case TarwinCall.endpointGetOption: return getOption(words)
+    case TarwinCall.endpointConnect: return connect(words)
     default: return endpointCallError(10)
     }
   }
@@ -153,6 +160,60 @@ public struct EndpointSyncCalls<C: EndpointCallContext>: CallProvider {
       case .wrongState: return endpointCallError(23)
       case .invalidTuple: return endpointCallError(1)
       case .unknownEndpoint, .tableFull: return endpointCallError(2)
+      }
+    }
+  }
+
+  /// Endpoint.connect(endpoint, address*, port, key) — asynchronous per
+  /// §15.3: initiation is synchronous validation, completion posts when
+  /// the handshake resolves. The operation polls the stream state in the
+  /// worker's pass; success carries no bytes, failure carries the error.
+  /// Register layout: endpoint, address pointer, port handle, key.
+  private mutating func connect(_ words: UnsafeBufferPointer<UInt64>) -> CallResult {
+    guard let raw = context.copyIn(address: words[1], bytes: 32),
+      let address = decodeNetAddress(raw)
+    else { return endpointCallError(1) }
+    let ctx = context
+    let worker = ctx.worker, entitlements = ctx.callerEntitlements()
+    let port = words[2], key = words[3]
+    return withEndpoint(words[0], need: 8) { koid in
+      // local port: ephemeral selection is composition policy — the worker
+      // picks deterministically from the koid for now; a real ephemeral
+      // allocator is the network service's business.
+      let localPort = UInt16(0xc000 + (koid % 0x3fff))
+      let result = worker.connectEndpoint(
+        koid, remote: address.address, remotePort: address.port, localPort: localPort,
+        initialSequence: UInt32(truncatingIfNeeded: koid &* 2_654_435_761),
+        receiveBytes: 65536, retries: 5, entitlements: entitlements, at: 0)
+      switch result {
+      case .failure(let error):
+        switch error {
+        case .denied: return endpointCallError(4)
+        case .wrongState: return endpointCallError(23)
+        case .invalidTuple: return endpointCallError(1)
+        case .unknownEndpoint: return endpointCallError(2)
+        case .tableFull: return endpointCallError(28)
+        }
+      case .success(let connection):
+        // asynchronous completion: poll handshake state per pass until
+        // established (success) or closed/reset/timedOut (failure).
+        worker.submit(NetWorker.Operation(poll: { _ in
+          guard let state = worker.pump.state(of: connection) else {
+            ctx.postCompletion(port: port, key: key, error: syscallStatus(61, 6), result0: 0, result1: 0)
+            return true
+          }
+          switch state {
+          case .established:
+            ctx.postCompletion(port: port, key: key, error: 0, result0: 0, result1: 0)
+            return true
+          case .closed, .reset, .timedOut:
+            ctx.postCompletion(port: port, key: key, error: syscallStatus(61, 6), result0: 0, result1: 0)
+            return true
+          default:
+            return false
+          }
+        }))
+        return CallResult()
       }
     }
   }
