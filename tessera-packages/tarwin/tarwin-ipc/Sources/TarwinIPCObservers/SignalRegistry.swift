@@ -1,0 +1,135 @@
+import TarwinIPC
+import TarwinObject
+
+/// Kernel registry binding observable objects to their async-waiter lists.
+/// Objects carry no observer storage of their own: the registry owns one
+/// small FIFO per object, created lazily on the first Object.waitAsync and
+/// reclaimed when the object is destroyed. Entries key on the never-reused
+/// KOID but evaluate through the pinned header, so a destroy must reach the
+/// registry before the object's storage can be recycled.
+///
+/// Locking: the caller holds the object's observer lock across every use of
+/// a vended entry, exactly as if the list were embedded in the object. Port
+/// locks are taken inside the evaluation, never the other way round.
+public struct SignalRegistry: ~Copyable {
+  public static var observerSlotsPerObject: Int { 8 }
+
+  /// Bookkeeping for one slab position. Public only so callers can allocate
+  /// the backing storage; the contents are registry-private in practice.
+  public struct Entry {
+    public var koid: UInt64 = 0
+    public var live = false
+    public init() {}
+  }
+
+  private let entries: UnsafeMutableBufferPointer<Entry>
+  /// Uninitialized storage: position i holds a live SignalObservers exactly
+  /// while entries[i].live. Deinitialized by release, never copied.
+  private let observers: UnsafeMutableBufferPointer<SignalObservers>
+  private let slotStorage: UnsafeMutableBufferPointer<ObserverSlot>
+  public private(set) var count = 0
+
+  /// Fixed slab: capacity objects, each with observerSlotsPerObject wait
+  /// slots. All storage is caller-owned and must outlive the registry. The
+  /// observer storage is raw: the registry initializes each position when
+  /// the object first gains a waiter and deinitializes it on release.
+  public init?(
+    entries: UnsafeMutableBufferPointer<ObserverSlot>,
+    index: UnsafeMutableBufferPointer<Entry>,
+    observers storage: UnsafeMutableBufferPointer<SignalObservers>
+  ) {
+    guard !entries.isEmpty, index.count == storage.count,
+      entries.count == index.count * Self.observerSlotsPerObject,
+      index.baseAddress != nil, storage.baseAddress != nil, entries.baseAddress != nil
+    else { return nil }
+    self.entries = index
+    self.observers = storage
+    slotStorage = entries
+    for i in index.indices { index[i] = Entry() }
+  }
+
+  private func slot(for koid: UInt64) -> Int? {
+    for i in entries.indices where entries[i].live && entries[i].koid == koid { return i }
+    return nil
+  }
+
+  /// The live observer list for an object, or nil when none is registered.
+  /// nil means no waiters exist, so a signal change needs no work at all.
+  /// The pointer borrows the registry and dies with the caller's lock scope.
+  public func lookup(_ koid: UInt64) -> UnsafeMutablePointer<SignalObservers>? {
+    guard let i = slot(for: koid) else { return nil }
+    return observers.baseAddress! + i
+  }
+
+  /// Vend the observer list for an object, creating it on first use. nil
+  /// means slab exhaustion, which callers arming a wait map to the limit
+  /// error.
+  public mutating func vend(
+    for object: UnsafePointer<ObjectHeader>
+  ) -> UnsafeMutablePointer<SignalObservers>? {
+    if let existing = slot(for: object.pointee.koid) {
+      return observers.baseAddress! + existing
+    }
+    guard let i = entries.indices.first(where: { !entries[$0].live }) else { return nil }
+    entries[i].koid = object.pointee.koid
+    entries[i].live = true
+    let base = i * Self.observerSlotsPerObject
+    let storage = UnsafeMutableBufferPointer(
+      rebasing: slotStorage[base..<base + Self.observerSlotsPerObject])
+    (observers.baseAddress! + i).initialize(to: SignalObservers(object: object, storage: storage))
+    count += 1
+    return observers.baseAddress! + i
+  }
+
+  /// Evaluate every waiter of the object after a signal change. A missing
+  /// entry is the common no-waiters fast path. The caller holds the object's
+  /// observer lock and supplies the port registry for completions.
+  public mutating func changed<P: SignalPorts>(
+    _ koid: UInt64, at now: UInt64, ports: inout P
+  ) {
+    guard let i = slot(for: koid) else { return }
+    (observers.baseAddress! + i).pointee.changed(at: now, ports: &ports)
+    if (observers.baseAddress! + i).pointee.count == 0 { release(i) }
+  }
+
+  /// Cancel every waiter of a dying object and release its entry. Must run
+  /// before the object's storage is recycled: waiters evaluate through the
+  /// header and a recycled header would resurrect them against the wrong
+  /// object.
+  public mutating func destroy<P: SignalPorts>(
+    _ koid: UInt64, at now: UInt64, ports: inout P
+  ) {
+    guard let i = slot(for: koid) else { return }
+    (observers.baseAddress! + i).pointee.destroy(at: now, ports: &ports)
+    release(i)
+  }
+
+  private mutating func release(_ i: Int) {
+    (observers.baseAddress! + i).deinitialize(count: 1)
+    entries[i] = Entry()
+    count -= 1
+  }
+
+  /// A completion consumed or cancelled on a port routes back to the waiter.
+  public mutating func consumed<P: SignalPorts>(
+    _ koid: UInt64, op: PortOperation, port: UInt64, at now: UInt64, ports: inout P
+  ) {
+    guard let i = slot(for: koid) else { return }
+    (observers.baseAddress! + i).pointee.consumed(op, port: port, at: now, ports: &ports)
+    if (observers.baseAddress! + i).pointee.count == 0 { release(i) }
+  }
+
+  public mutating func cancelled<P: SignalPorts>(
+    _ koid: UInt64, op: PortOperation, port: UInt64, at now: UInt64, ports: inout P
+  ) {
+    guard let i = slot(for: koid) else { return }
+    (observers.baseAddress! + i).pointee.cancelled(op, port: port, at: now, ports: &ports)
+    if (observers.baseAddress! + i).pointee.count == 0 { release(i) }
+  }
+
+  public mutating func portClosed(_ koid: UInt64, op: PortOperation, port: UInt64) {
+    guard let i = slot(for: koid) else { return }
+    (observers.baseAddress! + i).pointee.portClosed(op, port: port)
+    if (observers.baseAddress! + i).pointee.count == 0 { release(i) }
+  }
+}

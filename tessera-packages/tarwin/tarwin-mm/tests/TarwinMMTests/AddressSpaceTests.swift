@@ -21,7 +21,7 @@ import Testing
           return
         }
         var mappingSlots = [MappingRecord](repeating: MappingRecord(), count: 4)
-        var reservationSlots = [ReservationRecord](repeating: ReservationRecord(), count: 2)
+        var reservationSlots = [ReservationRecord](repeating: ReservationRecord(), count: 1)
         mappingSlots.withUnsafeMutableBufferPointer { mappings in
           reservationSlots.withUnsafeMutableBufferPointer { reservations in
             guard let space = UserAddressSpace(
@@ -142,7 +142,7 @@ import Testing
               #expect(compressed)
 
               var mappingSlots = [MappingRecord](repeating: MappingRecord(), count: 2)
-              var reservationSlots = [ReservationRecord](repeating: ReservationRecord(), count: 1)
+              var reservationSlots = [ReservationRecord](repeating: ReservationRecord(), count: 2)
               mappingSlots.withUnsafeMutableBufferPointer { mappings in
                 reservationSlots.withUnsafeMutableBufferPointer { reservations in
                   guard let user = UserAddressSpace(
@@ -312,4 +312,81 @@ import Testing
   #expect(!kernelAddressRangeContains(
     .x64, userBits: 47, address: UInt64.max - 2048, length: 4096))
   #expect(!kernelAddressRangeContains(.aarch64, userBits: 56, address: kernel47, length: 4096))
+}
+
+@Test func largePagePromotionComposesPopulationAndMapping() {
+  // x64: 2 MiB large page = 512 base pages of 4 KiB.
+  var objectSlots = [MemoryObjectRecord](repeating: MemoryObjectRecord(), count: 2)
+  var entrySlots = [MemoryObjectPage](repeating: MemoryObjectPage(), count: 2 * 513)
+  var pageSlots = [MemoryPageSlot](repeating: MemoryPageSlot(), count: 513)
+  let backing = UnsafeMutableRawPointer.allocate(byteCount: 513 * 4096, alignment: 4096)
+  defer { backing.deallocate() }
+  objectSlots.withUnsafeMutableBufferPointer { objects in
+    entrySlots.withUnsafeMutableBufferPointer { entries in
+      pageSlots.withUnsafeMutableBufferPointer { pages in
+        let bytes = UnsafeMutableRawBufferPointer(start: backing, count: 513 * 4096)
+        guard let memory = MemoryObjectSpace(
+          objects: objects, entries: entries, pages: pages, bytes: bytes,
+          pageCapacity: 513, pageSize: 4096),
+          let object = memory.create(kind: .anonymous, pages: 512)
+        else {
+          Issue.record("objects")
+          return
+        }
+        var mappingSlots = [MappingRecord](repeating: MappingRecord(), count: 3)
+        var reservationSlots = [ReservationRecord](repeating: ReservationRecord(), count: 2)
+        mappingSlots.withUnsafeMutableBufferPointer { mappings in
+          reservationSlots.withUnsafeMutableBufferPointer { reservations in
+            guard let user = UserAddressSpace(
+              mappings: mappings, reservations: reservations,
+              architecture: .x64, userBits: 47)
+            else {
+              Issue.record("space")
+              return
+            }
+            // Fully populated, exactly one aligned 2 MiB extent: promotion legal.
+            let committedAll = memory.commit(object, pageRange: 0..<512)
+            let largeBase = UInt64(1) << 32
+            // §13.4: fixed mappings are allowed only inside a reservation.
+            let reservedLarge = user.reserve(base: largeBase, size: 2 * 1024 * 1024)
+            let mapped = user.map(
+              space: memory, object: object, objectOffset: 0, size: 2 * 1024 * 1024,
+              fixedBase: largeBase, dynamicBase: largeBase, protection: .readWrite,
+              executeRight: false)
+            let promotedWhenPopulated = user.largePagePromotion(
+              space: memory, address: largeBase + 4096, kind: .x64Page2MiB)
+
+            // A single decommitted hole anywhere in the extent blocks promotion.
+            let decommitted = memory.decommit(object, pageRange: 300..<301)
+            let promotedWithHole = user.largePagePromotion(
+              space: memory, address: largeBase + 4096, kind: .x64Page2MiB)
+            let recommitted = memory.commit(object, pageRange: 300..<301)
+            let promotedAfterRecommit = user.largePagePromotion(
+              space: memory, address: largeBase + 4096, kind: .x64Page2MiB)
+
+            // A one-page mapping can never hold a 2 MiB extent.
+            let smallBase = (UInt64(1) << 32) + 4 * 1024 * 1024
+            let reservedSmall = user.reserve(base: smallBase, size: 4096)
+            let small = user.map(
+              space: memory, object: object, objectOffset: 0, size: 4096,
+              fixedBase: smallBase, dynamicBase: smallBase, protection: .readWrite,
+              executeRight: false)
+            let promotedInSmallMapping = user.largePagePromotion(
+              space: memory, address: smallBase, kind: .x64Page2MiB)
+            #expect(committedAll)
+            #expect(reservedLarge)
+            #expect(mapped == largeBase)
+            #expect(promotedWhenPopulated)
+            #expect(decommitted)
+            #expect(!promotedWithHole)
+            #expect(recommitted)
+            #expect(promotedAfterRecommit)
+            #expect(reservedSmall)
+            #expect(small == smallBase)
+            #expect(!promotedInSmallMapping)
+          }
+        }
+      }
+    }
+  }
 }
