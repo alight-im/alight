@@ -431,7 +431,12 @@ public struct TcpConnection: ~Copyable {
   /// §4.2.3.6). Internal; tests and composition verification use it.
   var unaMinusOne: UInt32 { una &- 1 }
   /// Policy revocation or interface removal cancels the connection locally.
-  public mutating func abort() {
+  /// Set when the abort reason was an ICMP hard error in SYN-SENT —
+  /// connect completion maps it to Unreachable rather than Refused.
+  public private(set) var unreachableAbort = false
+
+  public mutating func abort(unreachable: Bool = false) {
+    unreachableAbort = unreachableAbort || unreachable
     output = []
     corkUntil = nil
     flights.removeAll()

@@ -1862,3 +1862,76 @@ final class EndpointListenerConflictTests: XCTestCase {
     XCTAssertEqual(invoke(TarwinCall.endpointBind, [second.first, 0x1000]).status, 63 | (6 << 32))
   }
 }
+
+// MARK: - connect completion error mapping (§15.3)
+
+final class EndpointConnectErrorTests: XCTestCase {
+  private func netAddress(_ family: UInt32, _ port: UInt16, _ bytes: [UInt8]) -> [UInt8] {
+    var out = [UInt8](repeating: 0, count: 32)
+    out[0] = UInt8(family)
+    out[4] = UInt8(port & 0xff)
+    out[5] = UInt8(port >> 8)
+    for (i, b) in bytes.enumerated() { out[8 + i] = b }
+    return out
+  }
+  private func invoke(_ provider: inout EndpointSyncCalls<MockContext>, _ number: UInt64, _ words: [UInt64]) -> CallResult {
+    words.withUnsafeBufferPointer { provider.invoke(number: number, words: $0) }
+  }
+
+  private func route(_ worker: NetWorker) {
+    for egress in worker.drainDriver() {
+      _ = worker.pump.publishLoopback(egress.bytes)
+    }
+  }
+
+  private func connectToDeadPort(_ ctx: MockContext, _ provider: inout EndpointSyncCalls<MockContext>) -> UInt64 {
+    let client = invoke(&provider, TarwinCall.endpointCreate, [0, 0, 0])
+    ctx.userMemory[0x2000] = netAddress(0, 99, [127, 0, 0, 1])
+    _ = invoke(&provider, TarwinCall.endpointConnect, [client.first, 0x2000, 55, 98])
+    return client.first
+  }
+
+  func testConnectRefusedCompletesConnectionRefused() {
+    let ctx = MockContext()
+    ctx.setup()
+    ctx.entitlements = (1 << 1) | (1 << 2)
+    var provider = EndpointSyncCalls(ctx)
+    _ = connectToDeadPort(ctx, &provider)
+    for tick: UInt64 in 1...15 {
+      ctx.worker.runPass(at: tick)
+      route(ctx.worker)
+    }
+    XCTAssertEqual(ctx.completions.count, 1)
+    // 60 = ConnectionRefused, subsystem 6 — the peer's RST, not a reset.
+    XCTAssertEqual(ctx.completions.first?.error, 60 | (6 << 32))
+  }
+
+  func testConnectUnreachableCompletesUnreachable() {
+    let ctx = MockContext()
+    ctx.setup()
+    ctx.entitlements = (1 << 1) | (1 << 2)
+    var provider = EndpointSyncCalls(ctx)
+    _ = connectToDeadPort(ctx, &provider)
+    // one pass emits the SYN; before any RST can return, an ICMP hard
+    // error quoting it arrives — the RFC 1122 hard-error case in SYN-SENT.
+    ctx.worker.runPass(at: 1)
+    route(ctx.worker)
+    guard let koid = ctx.lastChildKoid,
+      let connection = ctx.worker.streamConnection(of: koid)
+    else { XCTFail("no connection"); return }
+    let localPort = UInt16(0xc000 + (koid % 0x3fff))
+    let error = IcmpError(
+      family: .v4, kind: .hostUnreachable, originalFamily: .v4, originalProtocol: 6,
+      originalSource: [127, 0, 0, 1], originalDestination: [127, 0, 0, 1],
+      sourcePort: localPort, destinationPort: 99)
+    XCTAssertEqual(ctx.worker.pump.inputIcmpError(error, at: 2), .aborted)
+    for tick: UInt64 in 2...15 {
+      ctx.worker.runPass(at: tick)
+      route(ctx.worker)
+    }
+    XCTAssertEqual(ctx.completions.count, 1)
+    // 62 = Unreachable, subsystem 6.
+    XCTAssertEqual(ctx.completions.first?.error, 62 | (6 << 32))
+    _ = connection
+  }
+}

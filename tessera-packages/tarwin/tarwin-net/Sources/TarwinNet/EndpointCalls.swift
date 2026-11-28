@@ -273,7 +273,16 @@ public struct EndpointSyncCalls<C: EndpointCallContext>: CallProvider {
           case .established:
             ctx.postCompletion(port: port, key: key, error: 0, result0: 0, result1: 0, aux: 0)
             return true
-          case .closed, .reset, .timedOut:
+          case .reset:
+            // refused by the peer's RST, or an ICMP hard error in
+            // SYN-SENT — §15.3 splits the two (60 vs 62).
+            let code: UInt32 = worker.pump.unreachableAborted(of: connection) ? 62 : 60
+            ctx.postCompletion(port: port, key: key, error: syscallStatus(code, 6), result0: 0, result1: 0, aux: 0)
+            return true
+          case .timedOut:
+            ctx.postCompletion(port: port, key: key, error: syscallStatus(25, 6), result0: 0, result1: 0, aux: 0)
+            return true
+          case .closed:
             ctx.postCompletion(port: port, key: key, error: syscallStatus(61, 6), result0: 0, result1: 0, aux: 0)
             return true
           default:
