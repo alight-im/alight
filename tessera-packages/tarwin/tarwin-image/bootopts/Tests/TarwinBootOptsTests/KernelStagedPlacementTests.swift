@@ -50,6 +50,23 @@ private func geometry(bytes: UInt64 = 8192, alignment: UInt64 = 4096) -> KernelI
     }
   }
 
+  @Test func physicalLoadAlignmentIsIndependentOfVirtualPositionSpacing() {
+    // A link may require a stricter physical load alignment than the 2 MiB
+    // distance between virtual positions. That requirement constrains the
+    // physical starts; it is not a property of the virtual position set.
+    let largeAlignment: UInt64 = 1 << 30
+    let geometry = geometry(bytes: 4096, alignment: largeAlignment)
+    let banks = spans([(largeAlignment, 2 * largeAlignment)])
+    switch chooseKernelPhysicalPlacement(
+      geometry: geometry, randomWord: 1,
+      bankCount: UInt64(banks.count), bankAt: spanAt(banks),
+      exclusionCount: 0, exclusionAt: spanAt([]))
+    {
+    case .placement(let base): #expect(base == 2 * largeAlignment)
+    default: Issue.record("a strict load alignment was tied to virtual position spacing")
+    }
+  }
+
   @Test func rejectionTailRedrawsAndAcceptedRanksAreUniform() {
     let banks = spans([(0x2_0000, 0x3000)])
     let exclusions = spans([])

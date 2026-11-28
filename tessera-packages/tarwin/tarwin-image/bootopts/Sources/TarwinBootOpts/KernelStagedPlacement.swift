@@ -36,8 +36,7 @@ public struct KernelImagePlacementGeometry: Equatable, Sendable {
     guard bytes != 0, bytes <= kernelImageByteLimit,
       bytes % architecture.pageBytes == 0,
       alignment != 0, alignment & (alignment - 1) == 0,
-      alignment >= architecture.pageBytes,
-      architecture.positionAlignment % alignment == 0
+      alignment >= architecture.pageBytes
     else { return nil }
     self.architecture = architecture
     self.bytes = bytes
