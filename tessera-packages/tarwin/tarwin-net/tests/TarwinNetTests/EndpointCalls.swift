@@ -781,6 +781,47 @@ final class EndpointShutdownProviderTests: XCTestCase {
     XCTAssertEqual(completion.result0, 0)
   }
 
+  func testSendAfterWriteShutdownCompletesPeerClosed() {
+    let ctx = MockContext()
+    ctx.setup()
+    ctx.entitlements = (1 << 1) | (1 << 2)
+    var provider = EndpointSyncCalls(ctx)
+    let endpoints = pair(&provider, ctx)
+    ctx.completions.removeAll()
+    // write-shutdown the client, drive the FIN out, then send: the bytes
+    // can never be written — data after FIN is forbidden — so the
+    // operation completes PeerClosed (27) instead of pending forever.
+    _ = [endpoints.client, 1].withUnsafeBufferPointer {
+      provider.invoke(number: TarwinCall.endpointShutdown, words: $0)
+    }
+    for tick: UInt64 in 20...30 {
+      ctx.worker.runPass(at: tick)
+      for frame in ctx.worker.drainDriver() {
+        _ = ctx.worker.pump.publishLoopback(frame.bytes)
+      }
+    }
+    let payload = Array("too late".utf8)
+    ctx.userMemory[0x7000] = payload
+    var vector: [UInt8] = []
+    for j in 0..<8 { vector.append(UInt8((UInt64(0x7000) >> UInt64(j * 8)) & 0xff)) }
+    for j in 0..<8 { vector.append(UInt8((UInt64(payload.count) >> UInt64(j * 8)) & 0xff)) }
+    vector.append(contentsOf: [UInt8](repeating: 0, count: 8))
+    ctx.userMemory[0x7200] = vector
+    _ = [endpoints.client, 0x7200, 1, 0, 55, 603].withUnsafeBufferPointer {
+      provider.invoke(number: TarwinCall.endpointSend, words: $0)
+    }
+    for tick: UInt64 in 31...45 {
+      ctx.worker.runPass(at: tick)
+      for frame in ctx.worker.drainDriver() {
+        _ = ctx.worker.pump.publishLoopback(frame.bytes)
+      }
+    }
+    guard let completion = ctx.completions.first(where: { $0.key == 603 }) else {
+      return XCTFail("send after write shutdown pended forever")
+    }
+    XCTAssertEqual(completion.error, 27 | (6 << 32))
+  }
+
   func testShutdownBadHowRejected() {
     let ctx = MockContext()
     ctx.setup()
@@ -2005,5 +2046,46 @@ final class EndpointDatagramErrorTests: XCTestCase {
     _ = invoke(TarwinCall.endpointReceiveFrom, [sender.first, 0x6000, 1, 0x5100, 0, 55, 903])
     for tick: UInt64 in 31...40 { pass(tick) }
     XCTAssertTrue(ctx.completions.isEmpty)
+  }
+}
+
+// MARK: - UDP-connected endpoint info
+
+final class EndpointDatagramInfoTests: XCTestCase {
+  private func netAddress(_ family: UInt32, _ port: UInt16, _ bytes: [UInt8]) -> [UInt8] {
+    var out = [UInt8](repeating: 0, count: 32)
+    out[0] = UInt8(family)
+    out[4] = UInt8(port & 0xff)
+    out[5] = UInt8(port >> 8)
+    for (i, b) in bytes.enumerated() { out[8 + i] = b }
+    return out
+  }
+
+  func testConnectedDatagramExposesPeerAndConnectedState() {
+    let ctx = MockContext()
+    ctx.setup()
+    ctx.entitlements = (1 << 1) | (1 << 2)
+    var provider = EndpointSyncCalls(ctx)
+    func invoke(_ number: UInt64, _ words: [UInt64]) -> CallResult {
+      words.withUnsafeBufferPointer { provider.invoke(number: number, words: $0) }
+    }
+    let endpoint = invoke(TarwinCall.endpointCreate, [0, 1, 0])
+    ctx.userMemory[0x1100] = netAddress(0, 9300, [127, 0, 0, 1])
+    XCTAssertEqual(invoke(TarwinCall.endpointBind, [endpoint.first, 0x1100]).status, 0)
+    // before connect: bound state, no peer
+    guard let before = ctx.worker.endpointInfo(ctx.lastChildKoid!) else {
+      return XCTFail("no info")
+    }
+    XCTAssertEqual(before[8], 1)
+    XCTAssertTrue(before[48..<80].allSatisfy { $0 == 0 })
+    ctx.userMemory[0x2000] = netAddress(0, 9301, [127, 0, 0, 1])
+    _ = invoke(TarwinCall.endpointConnect, [endpoint.first, 0x2000, 55, 77])
+    ctx.worker.runPass(at: 1)
+    guard let after = ctx.worker.endpointInfo(ctx.lastChildKoid!) else {
+      return XCTFail("no info")
+    }
+    XCTAssertEqual(after[8], 4)  // Connected
+    XCTAssertEqual(Int(after[52]) | Int(after[53]) << 8, 9301)
+    XCTAssertEqual(Array(after[56..<60]), [127, 0, 0, 1])
   }
 }

@@ -443,7 +443,12 @@ public struct EndpointSyncCalls<C: EndpointCallContext>: CallProvider {
         case .reset, .timedOut:
           ctx.postCompletion(port: port, key: key, error: syscallStatus(61, 6), result0: 0, result1: 0, aux: 0)
           return true
-        case .closed, .none:
+        case .finWait1, .finWait2, .closing, .lastAck, .timeWait, .closed, .none:
+          // write side gone — our own FIN (write shutdown) or full close.
+          // Bytes still unwritten can never be written: TCP forbids data
+          // after FIN. PeerClosed is the spec's fit for a gone endpoint
+          // end. closeWait is deliberately absent: the PEER half-closing
+          // leaves our write side open.
           ctx.postCompletion(port: port, key: key, error: syscallStatus(27, 6), result0: 0, result1: 0, aux: 0)
           return true
         default:
