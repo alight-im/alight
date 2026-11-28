@@ -269,6 +269,44 @@ public struct UserAddressSpace: ~Copyable {
       compressedScratch: compressedScratch, nonceScratch: nonceScratch)
   }
 
+  /// §13.2/§13.5 transparent large-page promotion decision for the faulting
+  /// address. This is the mm-visible half of the predicate: the whole large
+  /// page must lie inside one mapping (which is uniform in protection by
+  /// construction) and every base page in the extent must be backed by a
+  /// resident frame — holes, compressed pages and swapped pages are not
+  /// populated. Physical contiguity of the frames is the allocator's
+  /// property; copy-on-write frames count as populated because the large
+  /// translation is split again before any private copy replaces part of the
+  /// extent.
+  public borrowing func largePagePromotion(
+    space: borrowing MemoryObjectSpace, address: UInt64, kind: LargePageKind
+  ) -> Bool {
+    guard space.pageSize == Int(pageSize),
+      let info = lookup(address, write: false, execute: false)
+    else { return false }
+    let size = largePageSize(architecture, kind: kind)
+    guard size != 0, size % pageSize == 0 else { return false }
+    let largeBase = address - address % size
+    guard withinRange(largeBase, length: size, lower: info.base, upper: info.base + info.size)
+    else { return false }
+    let pagesPerLarge = Int(size / pageSize)
+    // `info.objectOffset` is the object offset of the faulting address, so
+    // the large extent's first byte is that offset minus the distance the
+    // faulting address sits above the extent base.
+    let firstPage = Int((info.objectOffset - (address - largeBase)) / UInt64(space.pageSize))
+    var populated = 0
+    for page in firstPage..<(firstPage + pagesPerLarge) {
+      guard let backing = space.faultBacking(info.object, page: page),
+        backing == .resident || backing == .copyOnWrite
+      else { return false }
+      populated += 1
+    }
+    return canPromoteLargePage(
+      architecture: architecture, kind: kind, mappingBase: info.base, mappingSize: info.size,
+      largeBase: largeBase, populatedBytes: UInt64(populated) * pageSize,
+      uniformPermissions: true)
+  }
+
   /// Unmap a whole mapping. Partial unmap is rejected because it would split
   /// object-offset accounting and any transparent large-page state without an
   /// explicit spec operation.
