@@ -320,4 +320,160 @@ final class EnergyScaleBenchmarkTests: XCTestCase {
     XCTAssertEqual(composed, rounds)
     print("thermal reaction composition: \(elapsed / UInt64(rounds)) ns")
   }
+
+  /// Content-aware boot classification for a machine with two processor
+  /// types. Every CPU keeps its table at a distinct flattened offset, while
+  /// all tables of one type are copies of the same content. The operation is
+  /// boot work, but it must remain representative-based: sixty-four times
+  /// the CPUs may cost sixty-four times the table conversion work plus cache
+  /// and constant overheads, never a comparison against every earlier CPU.
+  private func measureContentClassBuild(cpus: Int) -> Double {
+    var states = [CPUPerformanceState]()
+    states.reserveCapacity(cpus * 2)
+    var keys = [EnergyPlacementClassKey]()
+    keys.reserveCapacity(cpus)
+    for cpu in 0..<cpus {
+      let efficient = cpu < cpus / 2
+      let basePerformance: UInt32 = efficient ? 300 : 600
+      let baseFrequency: UInt64 = efficient ? 800_000_000 : 1_600_000_000
+      states.append(CPUPerformanceState(
+        performance: basePerformance, frequencyHz: baseFrequency,
+        domainCapacityPpb: 400_000_000, machineCapacityPpb: 200_000_000,
+        energyMicrowattsPerReferenceCPU: efficient ? 20_000 : 50_000,
+        powerMicrowatts: efficient ? 20_000 : 50_000))
+      states.append(CPUPerformanceState(
+        performance: basePerformance * 2, frequencyHz: baseFrequency * 2,
+        domainCapacityPpb: 800_000_000, machineCapacityPpb: 400_000_000,
+        energyMicrowattsPerReferenceCPU: efficient ? 50_000 : 120_000,
+        powerMicrowatts: efficient ? 50_000 : 120_000))
+      keys.append(EnergyPlacementClassKey(
+        features: 0xff, capacity: efficient ? 400_000_000 : 900_000_000,
+        energy: efficient ? 20 : 50, efficiency: efficient,
+        isolatedSiblings: false, cluster: efficient ? 0 : 1,
+        stateOffset: UInt32(cpu * 2), stateCount: 2))
+    }
+    var classOf = [UInt16](repeating: 0, count: cpus)
+    var members = [UInt16](repeating: 0, count: cpus)
+    var offsets = [UInt32](repeating: 0, count: cpus)
+    var counts = [UInt32](repeating: 0, count: cpus)
+    var reps = [UInt16](repeating: 0, count: cpus)
+    var best = UInt64.max
+    for _ in 0..<5 {
+      let start = Self.nanoseconds()
+      let build = keys.withUnsafeBufferPointer { keyBuffer in
+        states.withUnsafeBufferPointer { stateBuffer in
+          classOf.withUnsafeMutableBufferPointer { classOfBuffer in
+            members.withUnsafeMutableBufferPointer { membersBuffer in
+              offsets.withUnsafeMutableBufferPointer { offsetsBuffer in
+                counts.withUnsafeMutableBufferPointer { countsBuffer in
+                  reps.withUnsafeMutableBufferPointer { repsBuffer in
+                    buildEnergyPlacementClassesComparingStates(
+                      keys: keyBuffer, states: stateBuffer, classOfCPU: classOfBuffer,
+                      members: membersBuffer, memberOffsets: offsetsBuffer,
+                      memberCounts: countsBuffer, representativeOfClass: repsBuffer)
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+      guard case .built(let classCount) = build, classCount == 2 else {
+        XCTFail("the two processor types must classify into two classes")
+        return .infinity
+      }
+      best = min(best, Self.nanoseconds() - start)
+    }
+    print("cpus \(cpus): content-aware class build \(best) ns")
+    return Double(best)
+  }
+
+  func testContentAwareClassBuildStaysLinearInTheMachine() {
+    let small = measureContentClassBuild(cpus: 64)
+    let large = measureContentClassBuild(cpus: 4_096)
+    // Linear input conversion with two classes; the generous constant factor
+    // covers cache effects, not asymptotic growth.
+    XCTAssertLessThan(large, small * 64 * 8 + 10_000_000)
+  }
+
+  /// One wake's board-indexed member pick when every CPU in the class is
+  /// loaded. The unloaded bitmap answers negatively through its summary and
+  /// only `loadedSampleLimit` members are evaluated, so the cost must not
+  /// grow when the class grows from 64 to 4,096 CPUs.
+  private func measureBoardMemberPick(cpus: Int) -> Double {
+    guard let cellCount = SchedulerPlacementBoard.cellCount(cpus: cpus) else {
+      XCTFail("the benchmark machine must fit the board")
+      return .infinity
+    }
+    let cellMemory = UnsafeMutablePointer<SchedulerPlacementCell>.allocate(capacity: cellCount)
+    let cells = UnsafeMutableBufferPointer(start: cellMemory, count: cellCount)
+    guard let board = SchedulerPlacementBoard(storage: cells, cpus: cpus) else {
+      cellMemory.deallocate()
+      XCTFail("the board must build")
+      return .infinity
+    }
+    let hearts = UnsafeMutablePointer<SchedulerHeart<WeightedBenchmarkMachine>>.allocate(
+      capacity: cpus)
+    for cpu in 0..<cpus {
+      hearts.advanced(by: cpu).initialize(
+        to: SchedulerHeart(now: 0, identity: UInt64(cpu + 1), machine: WeightedBenchmarkMachine()))
+    }
+    defer {
+      for cpu in 0..<cpus { hearts.advanced(by: cpu).deinitialize(count: 1) }
+      hearts.deallocate()
+      for index in 0..<cellCount { cellMemory.advanced(by: index).deinitialize(count: 1) }
+      cellMemory.deallocate()
+    }
+    for cpu in 0..<cpus {
+      hearts.advanced(by: cpu).pointee.attachPlacementBoard(board, slot: cpu)
+      guard hearts.advanced(by: cpu).pointee.create(id: UInt64(cpu + 1), qos: SchedClass.normal),
+        hearts.advanced(by: cpu).pointee.wake(UInt64(cpu + 1), now: 0)
+          == .leftIdle(to: UInt64(cpu + 1))
+      else {
+        XCTFail("every measured CPU must become loaded")
+        return .infinity
+      }
+    }
+    var members = [UInt16](repeating: 0, count: cpus)
+    for cpu in 0..<cpus { members[cpu] = UInt16(cpu) }
+    var offers = [CpuOffer](repeating: CpuOffer(
+      online: true, features: 0xff, capacity: 1_000_000_000, energy: 10, load: 1,
+      efficiency: false, idle: false, thermalHeadroom: true, runningSiblingJob: 0,
+      isolatedSiblings: false), count: cpus)
+    let rounds = 2_000
+    let batches = 8
+    var best = UInt64.max
+    var selected = 0
+    for batch in 0..<batches {
+      let start = Self.nanoseconds()
+      for round in 0..<rounds {
+        let result = members.withUnsafeBufferPointer { memberBuffer in
+          offers.withUnsafeBufferPointer { offerBuffer in
+            selectEnergyClassMemberOnBoard(
+              memberCPUs: memberBuffer, boardSlotStart: 0, board: board,
+              offers: offerBuffer, requiredFeatures: 0, job: 77,
+              qos: SchedClass.normal, demandPpb: 300_000_000,
+              haveEfficiencyCores: false, unloadedProbeLimit: 2,
+              loadedSampleLimit: 8, probeSalt: UInt64(batch * rounds + round))
+          }
+        }
+        if case .selected = result { selected += 1 }
+      }
+      best = min(best, Self.nanoseconds() - start)
+    }
+    guard selected == rounds * batches else {
+      XCTFail("every wake must select one of the loaded members")
+      return .infinity
+    }
+    print("class cpus \(cpus): board member pick \(Double(best) / Double(rounds)) ns")
+    return Double(best) / Double(rounds)
+  }
+
+  func testBoardMemberPickCostIsBoundedInClassSize() {
+    let few = measureBoardMemberPick(cpus: 64)
+    let many = measureBoardMemberPick(cpus: 4_096)
+    // Both picks examine the same bounded number of candidates; the larger
+    // class may cost cache noise, never more candidate work.
+    XCTAssertLessThan(many, few * 4 + 1000)
+  }
 }
