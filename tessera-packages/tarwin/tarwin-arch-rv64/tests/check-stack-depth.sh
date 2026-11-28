@@ -141,4 +141,13 @@ grep -E '^stack depth [0-9]+ of 24576 bytes' "$out/log" >/dev/null
 llvm-nm "$out/firmware-idle-probe.elf" | grep -E ' T tarwin_rv64_hart_suspend$' >/dev/null
 llvm-nm "$out/firmware-idle-probe.elf" | grep -E ' T tarwin_rv64_suspend_resume_entry$' >/dev/null
 
+# The hard-lockup probe links the counter source's Swift: discovery and the
+# claim ordering run from the image the tool measures.
+sh "$here/HardLockupProbe/build.sh" "$out"
+cat "$root/Sources/TarwinArchRv64Asm/stack-depth.annotations" >"$out/lockup.annotations"
+cat "$here/HardLockupProbe/stack-depth.annotations" >>"$out/lockup.annotations"
+"$tool" "$out/hard-lockup-probe.elf" --annotations "$out/lockup.annotations" | tee "$out/log"
+grep -E '^stack depth [0-9]+ of 24576 bytes' "$out/log" >/dev/null
+llvm-nm "$out/hard-lockup-probe.elf" | grep -F 'TarwinArchRv64' >/dev/null
+
 echo "rv64 stack depth: exact fixture depth, 80% boundary and every refusal passed"
