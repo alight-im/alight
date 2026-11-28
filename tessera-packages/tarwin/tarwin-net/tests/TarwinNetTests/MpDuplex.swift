@@ -159,7 +159,9 @@ final class MpDuplexTests: XCTestCase {
     // second subflow: MP_JOIN through the same listener
     var clientSession = MpSession(
       role: .initiator, localKey: clientKey, peerKey: serverKey, entropy: 99)
-    let (joinMachine, joinAddrId) = clientSession.joinInitiator()
+    // the client marks this subflow backup: it asks the server to prefer
+    // other subflows for server-to-client data (RFC 8684 §3.2).
+    let (joinMachine, joinAddrId) = clientSession.joinInitiator(backup: true)
     var client2 = TcpConnection(
       path: TcpPath(local: clientIp, remote: serverIp, localPort: 5001, remotePort: 80, mtu: 1500)!,
       initialSequence: 5000, receiveBytes: 65536, retries: 3, multipathJoin: joinMachine)!
@@ -185,6 +187,9 @@ final class MpDuplexTests: XCTestCase {
       at: 9, permit: { _ in true }, initial: { (9000, nil) }, canPromote: { true },
       emit: { _, bytes in wire.serverToClient.append(bytes); return true })
     guard case .established(var server2) = r3 else { return XCTFail("subflow 2 not established") }
+    // admission surface: the validated join carries the peer's backup
+    // request through listener into the accepted connection
+    XCTAssertEqual(server2.multipathJoinPeerBackup, true)
 
     // arm both ends of both subflows for session data
     let clientIdsn = mptcpIdsn(clientKey, sha256: TarwinNet.sha256)
@@ -268,6 +273,27 @@ final class MpDuplexTests: XCTestCase {
     XCTAssertGreaterThan(wireSubflow2, 0)
     XCTAssertEqual(serverPipe.readableBytes, 2000)
     XCTAssertEqual(serverPipe.read(upTo: 2000), payload)
+
+    // composition application: the peer asked backup, the server's pipe
+    // honors it — server-to-client data must avoid subflow 2 entirely
+    if server2.multipathJoinPeerBackup == true { serverPipe.setBackup(2, true) }
+    XCTAssertTrue(serverPipe.write([UInt8](repeating: 5, count: 500)[...]))
+    var sf1 = 0, sf2 = 0
+    for round in 0..<20 {
+      let n1 = serverPipe.service(subflow: 1, connection: &server1, at: 300 + UInt64(round), limit: 1000) {
+        wire.serverToClient.append($0)
+        return true
+      }
+      let n2 = serverPipe.service(subflow: 2, connection: &server2, at: 300 + UInt64(round), limit: 1000) {
+        wire.serverToClient.append($0)
+        return true
+      }
+      sf1 += n1
+      sf2 += n2
+      if sf1 >= 500 { break }
+    }
+    XCTAssertEqual(sf1, 500)
+    XCTAssertEqual(sf2, 0)
     _ = joinAddrId
   }
 }
