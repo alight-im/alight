@@ -423,3 +423,90 @@ final class NetPumpTransitionTests: XCTestCase {
     XCTAssertTrue(pump.drainTransitions().isEmpty)
   }
 }
+
+final class NetPumpUdpTests: XCTestCase {
+  private let local: [UInt8] = [192, 0, 2, 2], peer: [UInt8] = [192, 0, 2, 9]
+
+  private func route() -> UdpRoute {
+    UdpRoute(
+      family: .v4, source: local, destination: peer, sourcePort: 5000, destinationPort: 9,
+      hops: 64, mtu: 1500)
+  }
+
+  private func mailbox() -> UdpMailbox {
+    var binding = UdpEndpoint(process: 7, family: .v4, port: 9, limit: 1)
+    binding.local = local
+    return UdpMailbox(koid: 99, binding: binding, interface: 5, epoch: 1, packets: 2, bytes: 4096)!
+  }
+
+  func testDatagramEgressCarriesFlowAndDeparture() {
+    let pump = NetPump(capacity: 4)
+    let sink = BoxSink()
+    guard case .packet = pump.sendDatagram(route(), [1, 2, 3], at: 100, publish: { e in sink.publish(e) })
+    else { return XCTFail() }
+    XCTAssertEqual(sink.packets.count, 1)
+    let e = sink.packets[0]
+    XCTAssertEqual(e.connection, 0)  // unattributed: no owning connection
+    XCTAssertNotEqual(e.flow, 0)
+    XCTAssertEqual(e.notBefore, 100)  // unpaced by default
+  }
+
+  func testDatagramRateSpacesDeparturesAcrossSends() {
+    let pump = NetPump(capacity: 4)
+    pump.setDatagramRate(
+      source: local, destination: peer, sourcePort: 5000, destinationPort: 9,
+      bytesPerSecond: 1_000_000_000)  // 1 byte/ns
+    let sink = BoxSink()
+    _ = pump.sendDatagram(route(), [1], at: 200) { e in sink.publish(e) }
+    _ = pump.sendDatagram(route(), [2], at: 201) { e in sink.publish(e) }
+    XCTAssertEqual(sink.packets.count, 2)
+    let first = sink.packets[0], second = sink.packets[1]
+    XCTAssertEqual(first.notBefore, 200)
+    // Pacing state survives across independent sends of the same flow: the
+    // second departure waits for the first packet's wire-time.
+    XCTAssertEqual(second.notBefore, 200 + UInt64(first.bytes.count))
+  }
+
+  func testDistinctFlowsDoNotSharePacing() {
+    let pump = NetPump(capacity: 4)
+    pump.setDatagramRate(
+      source: local, destination: peer, sourcePort: 5000, destinationPort: 9,
+      bytesPerSecond: 1_000_000_000)
+    let sink = BoxSink()
+    _ = pump.sendDatagram(route(), [1], at: 200) { e in sink.publish(e) }
+    var other = route()
+    other = UdpRoute(
+      family: .v4, source: local, destination: peer, sourcePort: 5001, destinationPort: 9,
+      hops: 64, mtu: 1500)
+    _ = pump.sendDatagram(other, [2], at: 201) { e in sink.publish(e) }
+    // Different source port, different flow: no shared pacing state.
+    XCTAssertEqual(sink.packets[1].notBefore, 201)
+  }
+
+  func testInputDemuxReachesRegisteredMailbox() {
+    let pump = NetPump(capacity: 4)
+    let box = mailbox()
+    pump.addMailbox(box)
+    // Inbound: peer 192.0.2.9:any → local:9.
+    let inbound = UdpRoute(
+      family: .v4, source: peer, destination: local, sourcePort: 0x1234, destinationPort: 9,
+      hops: 64, mtu: 1500)
+    guard case .packet(let ip) = udpOutput(inbound, [9, 9, 9]) else { return XCTFail() }
+    let result = pump.inputDatagram(ip, interface: 5, epoch: 1, at: 21) { _, _, _ in true }
+    XCTAssertEqual(result, .queued)
+    XCTAssertEqual(box.count, 1)
+  }
+
+  func testInputIgnoresUnregisteredAndRemoved() {
+    let pump = NetPump(capacity: 4)
+    let box = mailbox()
+    let inbound = UdpRoute(
+      family: .v4, source: peer, destination: local, sourcePort: 0x1234, destinationPort: 9,
+      hops: 64, mtu: 1500)
+    guard case .packet(let ip) = udpOutput(inbound, [1]) else { return XCTFail() }
+    XCTAssertEqual(pump.inputDatagram(ip, interface: 5, epoch: 1, at: 21) { _, _, _ in true }, .ignored)
+    pump.addMailbox(box)
+    pump.removeMailbox(99)
+    XCTAssertEqual(pump.inputDatagram(ip, interface: 5, epoch: 1, at: 21) { _, _, _ in true }, .ignored)
+  }
+}
