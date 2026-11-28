@@ -914,3 +914,113 @@ final class NetPumpIcmpGenerationTests: XCTestCase {
     XCTAssertEqual(emitted, 0)
   }
 }
+
+final class NetPumpResetTests: XCTestCase {
+  private func synToNothing() -> [UInt8] {
+    // SYN 10.0.0.2:5000 -> 10.0.0.1:9999, no listener no connection
+    var b = [UInt8](repeating: 0, count: 40)
+    b[0] = 0x45
+    b[2] = 0; b[3] = 40
+    b[6] = 0x40; b[8] = 64; b[9] = 6
+    b[12] = 10; b[13] = 0; b[14] = 0; b[15] = 2
+    b[16] = 10; b[17] = 0; b[18] = 0; b[19] = 1
+    b[20] = 0x13; b[21] = 0x88  // 5000
+    b[22] = 0x27; b[23] = 0x0f  // 9999
+    b[24] = 0; b[25] = 0; b[26] = 0x03; b[27] = 0xE8  // seq 1000
+    b[32] = 0x50  // header len 5
+    b[33] = 0x02  // SYN
+    b[34] = 0x10; b[35] = 0x00  // window
+    var sum: UInt32 = 0
+    var i = 20
+    while i + 1 < 40 { sum += UInt32(b[i]) << 8 | UInt32(b[i + 1]); i += 2 }
+    // pseudoheader
+    sum += 0x0a00 + 0x0002 + 0x0a00 + 0x0001 + 6 + 20
+    while sum >> 16 != 0 { sum = (sum & 0xffff) + (sum >> 16) }
+    let check = 0xffff ^ sum
+    b[36] = UInt8(check >> 8)
+    b[37] = UInt8(check & 0xff)
+    var ipSum: UInt32 = 0
+    i = 0
+    while i + 1 < 20 { ipSum += UInt32(b[i]) << 8 | UInt32(b[i + 1]); i += 2 }
+    while ipSum >> 16 != 0 { ipSum = (ipSum & 0xffff) + (ipSum >> 16) }
+    let ipCheck = 0xffff ^ ipSum
+    b[10] = UInt8(ipCheck >> 8)
+    b[11] = UInt8(ipCheck & 0xff)
+    return b
+  }
+  private func feed(
+    _ p: NetPump, _ packet: [UInt8], _ emitted: inout [[UInt8]]
+  ) -> NetPump.WireInput {
+    p.inputWire(
+      packet, interface: 1, epoch: 1, mtu: 1500, at: 1000,
+      permit: { _ in true }, initial: { (0, nil) }, canPromote: { false },
+      accept: { _ in }, datagramPermit: { _, _, _ in true },
+      publish: { emitted.append($0.bytes); return true })
+  }
+
+  func testSynToNothingElicitsReset() {
+    let p = NetPump(capacity: 64)
+    var emitted: [[UInt8]] = []
+    XCTAssertEqual(feed(p, synToNothing(), &emitted), .undeliverable)
+    XCTAssertEqual(emitted.count, 1)
+    let rst = emitted[0]
+    XCTAssertEqual(rst[9], 6)
+    XCTAssertEqual(rst[33] & 0x14, 0x14)  // RST|ACK (SYN carries no ACK)
+    // RFC 793: ack = incoming seq + 1 (SYN consumes one)
+    XCTAssertEqual(Int(rst[28]) << 24 | Int(rst[29]) << 16 | Int(rst[30]) << 8 | Int(rst[31]), 1001)
+    // ports swapped
+    XCTAssertEqual(Int(rst[20]) << 8 | Int(rst[21]), 9999)
+    XCTAssertEqual(Int(rst[22]) << 8 | Int(rst[23]), 5000)
+  }
+
+  func testResetNeverElicitsReset() {
+    let p = NetPump(capacity: 64)
+    var syn = synToNothing()
+    syn[33] = 0x04  // RST instead of SYN
+    // recompute tcp checksum
+    syn[36] = 0; syn[37] = 0
+    var sum: UInt32 = 0
+    var i = 20
+    while i + 1 < 40 { sum += UInt32(syn[i]) << 8 | UInt32(syn[i + 1]); i += 2 }
+    sum += 0x0a00 + 0x0002 + 0x0a00 + 0x0001 + 6 + 20
+    while sum >> 16 != 0 { sum = (sum & 0xffff) + (sum >> 16) }
+    let check = 0xffff ^ sum
+    syn[36] = UInt8(check >> 8)
+    syn[37] = UInt8(check & 0xff)
+    var emitted: [[UInt8]] = []
+    XCTAssertEqual(feed(p, syn, &emitted), .undeliverable)
+    XCTAssertEqual(emitted.count, 0)
+  }
+
+  func testAckSegmentElicitsBareReset() {
+    let p = NetPump(capacity: 64)
+    var seg = synToNothing()
+    seg[33] = 0x10  // bare ACK
+    seg[28] = 0; seg[29] = 0; seg[30] = 0x07; seg[31] = 0xd0  // ack 2000
+    seg[36] = 0; seg[37] = 0
+    var sum: UInt32 = 0
+    var i = 20
+    while i + 1 < 40 { sum += UInt32(seg[i]) << 8 | UInt32(seg[i + 1]); i += 2 }
+    sum += 0x0a00 + 0x0002 + 0x0a00 + 0x0001 + 6 + 20
+    while sum >> 16 != 0 { sum = (sum & 0xffff) + (sum >> 16) }
+    let check = 0xffff ^ sum
+    seg[36] = UInt8(check >> 8)
+    seg[37] = UInt8(check & 0xff)
+    var emitted: [[UInt8]] = []
+    _ = feed(p, seg, &emitted)
+    XCTAssertEqual(emitted.count, 1)
+    let rst = emitted[0]
+    XCTAssertEqual(rst[33], 0x04)  // bare RST, no ACK flag
+    // RFC 793: seq = incoming ack number
+    XCTAssertEqual(Int(rst[24]) << 24 | Int(rst[25]) << 16 | Int(rst[26]) << 8 | Int(rst[27]), 2000)
+  }
+
+  func testResetChecksumValid() {
+    let p = NetPump(capacity: 64)
+    var emitted: [[UInt8]] = []
+    _ = feed(p, synToNothing(), &emitted)
+    let rst = emitted[0]
+    // decode as a segment: tcpSegment validates the checksum internally
+    XCTAssertNotNil(tcpSegment(rst))
+  }
+}
