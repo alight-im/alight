@@ -1116,12 +1116,10 @@ public final class NetPump {
     return .undeliverable
   }
 
-  /// One raw IP packet (no Ethernet) into the demux chain: TCP connections
-  /// first, listeners on tuple miss, UDP mailboxes, ICMP errors. TCP input
-  /// admission is `permit`; listener promotion needs the same entropy and
-  /// accept plumbing as inputListening. Non-error ICMP (echo) and unknown
-  /// protocols are undeliverable here — a ping service is separate policy.
-  @discardableResult
+  /// True when looped frames wait for reinjection — the loop-pass drain
+  /// condition.
+  public var loopbackPending: Bool { !loopbackQueue.isEmpty }
+
   /// Queue one frame for loopback reinjection. Composition calls this
   /// instead of ring publication whenever the egress interface is
   /// loopback-kind. Unbounded by design of the caller's serialization:
@@ -1159,6 +1157,12 @@ public final class NetPump {
     return count
   }
 
+  /// One raw IP packet (no Ethernet) into the demux chain: TCP connections
+  /// first, listeners on tuple miss, UDP mailboxes, ICMP errors. TCP input
+  /// admission is `permit`; listener promotion needs the same entropy and
+  /// accept plumbing as inputListening. Non-error ICMP (echo) and unknown
+  /// protocols are undeliverable here — a ping service is separate policy.
+  @discardableResult
   public func inputWire(
     _ packet: [UInt8], interface: UInt32, epoch: UInt64, mtu: Int, at now: UInt64,
     permit: (TcpSegment) -> Bool, initial: () -> (UInt32, UInt32?), canPromote: () -> Bool,
