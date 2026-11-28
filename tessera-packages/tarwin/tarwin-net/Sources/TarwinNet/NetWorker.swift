@@ -96,6 +96,8 @@ public final class NetWorker {
     endpointMeta[koid] = nil
     boundTuples[koid] = nil
     readShutEndpoints.remove(koid)
+    timestampEndpoints.remove(koid)
+    hopLimits[koid] = nil
   }
 
   /// Current binding of one endpoint object.
@@ -600,12 +602,38 @@ public final class NetWorker {
   /// Copy and dequeue the oldest queued datagram, atomically inside the
   /// worker's serialization — a peek-then-pop pair would admit a race if
   /// the seam ever split them across passes.
-  public func readMailboxMessage(_ koid: UInt64) -> (bytes: [UInt8], source: [UInt8], sourcePort: UInt16)? {
+  public func readMailboxMessage(_ koid: UInt64) -> (
+    bytes: [UInt8], source: [UInt8], sourcePort: UInt16, receivedAt: UInt64
+  )? {
     guard let mailbox = pumpMailbox(koid), mailbox.count > 0 else { return nil }
     let message = mailbox.message(at: 0)
-    let copy = (message.bytes, message.source, message.sourcePort)
+    let copy = (message.bytes, message.source, message.sourcePort, message.receivedAt)
     mailbox.dequeue()
     return copy
+  }
+
+  /// §15.2 Ttl/HopLimit per endpoint — the datagram send path reads it
+  /// instead of baking a constant. 64 default matches socket convention.
+  private var hopLimits: [UInt64: UInt8] = [:]
+
+  public func setHopLimit(_ koid: UInt64, _ hops: UInt8) {
+    hopLimits[koid] = hops
+  }
+
+  public func hopLimit(_ koid: UInt64) -> UInt8 {
+    hopLimits[koid] ?? 64
+  }
+
+  /// §15.2 ReceiveTimestamps toggle per endpoint. When set, datagram
+  /// receive completions carry the admission instant in result1.
+  private var timestampEndpoints: Set<UInt64> = []
+
+  public func setReceiveTimestamps(_ koid: UInt64, _ enabled: Bool) {
+    if enabled { timestampEndpoints.insert(koid) } else { timestampEndpoints.remove(koid) }
+  }
+
+  public func receiveTimestamps(_ koid: UInt64) -> Bool {
+    timestampEndpoints.contains(koid)
   }
 
   /// Live mailbox accessor for the receive seam — EndpointReceive
