@@ -98,6 +98,7 @@ public final class NetWorker {
     readShutEndpoints.remove(koid)
     timestampEndpoints.remove(koid)
     hopLimits[koid] = nil
+    keepAliveParams[koid] = nil
   }
 
   /// Current binding of one endpoint object.
@@ -480,6 +481,42 @@ public final class NetWorker {
     }
   }
 
+  /// Accumulated KeepAlive parameters per endpoint: idle/interval in
+  /// seconds, count as a probe count, enabled flag. Knob 1 applies the
+  /// accumulation; knobs 2/3/4 mutate it. §15.3 keeps the socket
+  /// convention — seconds, not nanoseconds.
+  private var keepAliveParams: [UInt64: (idle: UInt32, interval: UInt32, count: UInt32, on: Bool)] =
+    [:]
+
+  /// §15.2 KeepAlive knob composition: 1 enable/disable, 2 idle seconds,
+  /// 3 interval seconds, 4 probe count.
+  @discardableResult
+  public func setKeepAliveKnob(_ koid: UInt64, knob: UInt32, value: UInt32) -> EndpointError? {
+    guard endpoints[koid] != nil else { return .unknownEndpoint }
+    var params = keepAliveParams[koid] ?? (idle: 60, interval: 10, count: 3, on: false)
+    switch knob {
+    case 1: params.on = value != 0
+    case 2:
+      guard value >= 1 else { return .invalidTuple }
+      params.idle = value
+    case 3:
+      guard value >= 1 else { return .invalidTuple }
+      params.interval = value
+    case 4:
+      guard value >= 1 else { return .invalidTuple }
+      params.count = value
+    default:
+      return .invalidTuple
+    }
+    keepAliveParams[koid] = params
+    return setEndpointOption(
+      koid,
+      .keepAlive(
+        idle: UInt64(params.idle) * 1_000_000_000,
+        interval: UInt64(params.interval) * 1_000_000_000,
+        count: params.on ? Int(params.count) : 0))
+  }
+
   /// endpointGetOption composition: reflects the live value for streams,
   /// the pending value for unbound endpoints (last-set wins).
   public func endpointOption(_ koid: UInt64, matching key: String) -> EndpointOption? {
@@ -622,6 +659,21 @@ public final class NetWorker {
 
   public func hopLimit(_ koid: UInt64) -> UInt8 {
     hopLimits[koid] ?? 64
+  }
+
+  /// §15.2 MulticastTtl/MulticastLoop mutation on the endpoint's binding.
+  @discardableResult
+  public func setMulticastTtl(_ koid: UInt64, _ ttl: UInt8) -> Bool {
+    guard let mailbox = pumpMailbox(koid) else { return false }
+    mailbox.binding.multicastTtl = ttl
+    return true
+  }
+
+  @discardableResult
+  public func setMulticastLoop(_ koid: UInt64, _ loop: Bool) -> Bool {
+    guard let mailbox = pumpMailbox(koid) else { return false }
+    mailbox.binding.multicastLoop = loop
+    return true
   }
 
   /// §15.2 ReceiveTimestamps toggle per endpoint. When set, datagram
