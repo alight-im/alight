@@ -6,9 +6,10 @@
 ///
 /// The input is the exact little-endian stage snapshot order: four
 /// zero-extended register words for CPUID leaves 0, 0x80000000, 1, 7:0,
-/// 0x80000001, 0x80000007, 0xd:0 and 0x8000000a (words 0–31), followed by
-/// IA32_VMX_PINBASED_CTLS and IA32_VMX_PROCBASED_CTLS2 when CPUID reports
-/// VMX, or zero in those two words when it does not; words 34–35 are zero.
+/// 0x80000001, 0x80000007, 0xd:0, 0x8000000a, 7:1 and 0x24:0 (words
+/// 0–39), followed by IA32_VMX_PINBASED_CTLS and IA32_VMX_PROCBASED_CTLS2
+/// when CPUID reports VMX, or zero in those two words when it does not;
+/// words 42–43 are zero.
 /// The caller must have obtained the words on the CPU being admitted; this function establishes
 /// no SMP-wide uniformity by itself.
 public struct X64ProcessorAdmission: Equatable, Sendable {
@@ -18,11 +19,12 @@ public struct X64ProcessorAdmission: Equatable, Sendable {
 
   /// Optional feature evidence. Bit 0 is the complete AVX-512 closure the
   /// `x64.v4` publication target adds to `x64.v3` (decision BO-088); bit 1
-  /// is the complete AMX closure of the `amx` modifier (decision BO-089).
-  /// LA57, AVX10, APX, confidential-computing and other optional
-  /// acceleration require separate architecture-owned proof before use;
-  /// they are never inferred from the smaller mandatory CPUID/MSR evidence
-  /// fixed by BO-021.
+  /// is the complete AMX closure of the `amx` modifier (decision BO-089);
+  /// bit 2 is the complete AVX10.2 closure of `x64.avx10_2` and bit 3 the
+  /// complete APX feature closure (decision BO-099). LA57,
+  /// confidential-computing and other optional machine-control acceleration
+  /// require separate architecture-owned proof before use; they are never
+  /// inferred from target-admission evidence.
   public let optionalFeatures: UInt64
 
   // Individual mandatory evidence, retained for diagnostics and for the
@@ -68,7 +70,7 @@ public struct X64ProcessorAdmission: Equatable, Sendable {
 public func admitX64ProcessorEvidence(
   _ raw: UnsafeBufferPointer<UInt64>
 ) -> X64ProcessorAdmission? {
-  guard raw.count == 36, raw[34] == 0, raw[35] == 0 else { return nil }
+  guard raw.count == 44, raw[42] == 0, raw[43] == 0 else { return nil }
 
   let standardMaximum = raw[0] <= UInt64(UInt32.max) ? raw[0] : 0
   let extendedMaximum = raw[4] <= UInt64(UInt32.max) ? raw[4] : 0
@@ -108,8 +110,8 @@ public func admitX64ProcessorEvidence(
   // processing is pin-based control 7.
   let vmx = standardMaximum >= 1 && has(raw, 10, 1 << 5)
   let vmxRequired = vmx
-    && has(raw, 32, 1 << (32 + 7))
-    && has(raw, 33, (1 << (32 + 1)) | (1 << (32 + 7)))
+    && has(raw, 40, 1 << (32 + 7))
+    && has(raw, 41, (1 << (32 + 1)) | (1 << (32 + 7)))
 
   // SVM: nested paging is leaf 0x8000000a:EDX bit 0 and AVIC bit 13. Rows
   // above the maximum extended leaf are not evidence.
@@ -131,15 +133,43 @@ public func admitX64ProcessorEvidence(
   // subsets (leaf 7:0 EDX bits 24, 25 and 22). As with the wide vectors,
   // user code has the feature only when the XSAVE tile-configuration and
   // tile-data components (leaf 0xd:0 EAX bits 17 and 18) exist beside the
-  // instructions. AVX10 and APX remain undecoded because their evidence
-  // lives in leaves the fixed snapshot does not capture (7:1 and 0x24).
+  // instructions.
   let amxClosure = haveLeaf7 && haveLeafD
     && has(raw, 15, (1 << 22) | (1 << 24) | (1 << 25))
     && has(raw, 24, (1 << 17) | (1 << 18))
 
+  // TVISA `x64.avx10_2` adds every AVX-512 subset of its closure beside
+  // the two AVX10 version names. Leaf 7:0 EAX is the maximum supported
+  // subleaf of leaf 7, so a row for subleaf 1 is evidence only when that
+  // maximum covers it. Leaf 0x24:0 EBX bits 7...0 report the AVX10 version;
+  // version 2 includes version 1. The instruction bits are leaf 7:0 EBX
+  // bit 21 (IFMA), ECX bits 1, 6, 11, 12 and 14 (VBMI, VBMI2, VNNI,
+  // BITALG and VPOPCNTDQ), EDX bit 23 (FP16), and leaf 7:1 EAX bit 5
+  // (BF16), beside the x64.v4 closure and its wide-vector XSAVE state.
+  let haveLeaf7Subleaf1 = haveLeaf7 && raw[12] >= 1
+  let haveLeaf24 = standardMaximum >= 0x24
+  let avx512PublicationClosure = avx512Closure
+    && has(raw, 13, 1 << 21)
+    && has(raw, 14, (1 << 1) | (1 << 6) | (1 << 11) | (1 << 12) | (1 << 14))
+    && has(raw, 15, 1 << 23)
+    && has(raw, 32, 1 << 5)
+  let avx10Closure = haveLeaf7Subleaf1 && haveLeaf24
+    && avx512PublicationClosure
+    && has(raw, 35, 1 << 19)
+    && raw[37] & 0xff >= 2
+
+  // APX's feature bit is leaf 7:1 EDX bit 21. Its extended general-purpose
+  // register state is part of the hardware feature only where XSAVE has
+  // the component, leaf 0xd:0 EAX bit 19.
+  let apxClosure = haveLeaf7Subleaf1 && haveLeafD
+    && has(raw, 35, 1 << 21)
+    && has(raw, 24, 1 << 19)
+
   var optionalFeatures: UInt64 = 0
   if avx512Closure { optionalFeatures |= 1 << 0 }
   if amxClosure { optionalFeatures |= 1 << 1 }
+  if avx10Closure { optionalFeatures |= 1 << 2 }
+  if apxClosure { optionalFeatures |= 1 << 3 }
 
   let mandatory = namedBaseline && invariantCounter && deadlineTimer && x2APICAndTSC
     && supervisorMemoryProtections && virtualization

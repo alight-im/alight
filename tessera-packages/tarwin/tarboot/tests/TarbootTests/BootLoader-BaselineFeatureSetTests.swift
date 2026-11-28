@@ -232,6 +232,64 @@ final class BaselineFeatureSetTests: XCTestCase {
     }
   }
 
+  func testAdmittedX64FeatureSetCoversAVX10AndAPXOnlyWithEvidence() {
+    let baselineCapacity = admittedCPUFeatureSetByteCount(
+      machine: ElfMachine.x64, commonOptionalFeatures: 0)
+    var baselineBytes = [UInt8](repeating: 0, count: baselineCapacity)
+    XCTAssertEqual(baselineBytes.withUnsafeMutableBytes {
+      writeAdmittedCPUFeatureSet(
+        machine: ElfMachine.x64, commonOptionalFeatures: 0, into: $0)
+    }, baselineCapacity)
+
+    // Bit 2 itself denotes the complete publication closure; the redundant
+    // x64.v4 bit is not a second prerequisite for encoding it.
+    let avx10Bits = X64BootOptionalFeatureBit.avx10Closure
+    let capacity = admittedCPUFeatureSetByteCount(
+      machine: ElfMachine.x64, commonOptionalFeatures: avx10Bits)
+    var bytes = [UInt8](repeating: 0xA5, count: capacity)
+    XCTAssertEqual(bytes.withUnsafeMutableBytes {
+      writeAdmittedCPUFeatureSet(
+        machine: ElfMachine.x64, commonOptionalFeatures: avx10Bits, into: $0)
+    }, capacity)
+
+    let avx10 = (x64Features
+      + "avx10_1 avx10_2 avx512bf16 avx512bitalg avx512bw avx512cd avx512dq avx512f avx512fp16 avx512ifma avx512vbmi avx512vbmi2 avx512vl avx512vnni avx512vpopcntdq"
+        .split(separator: " ").map(String.init)).sorted()
+    XCTAssertEqual(bytes, featureSetBytes(avx10))
+    targetNote("x64.avx10_2", avx10, 4).withUnsafeBytes { note in
+      bytes.withUnsafeBytes { trusted in
+        XCTAssertTrue(targetFeatureSetIsSupported(note, machine: ElfMachine.x64, trustedFeatures: trusted))
+      }
+      baselineBytes.withUnsafeBytes { trusted in
+        XCTAssertFalse(targetFeatureSetIsSupported(note, machine: ElfMachine.x64, trustedFeatures: trusted))
+      }
+    }
+
+    // APX is independent evidence; without it the same vector machine does
+    // not gain the extended-general-purpose-register target feature.
+    targetNote("x64.apx", (avx10 + ["apx_f"]).sorted(), 4).withUnsafeBytes { note in
+      bytes.withUnsafeBytes { trusted in
+        XCTAssertFalse(targetFeatureSetIsSupported(note, machine: ElfMachine.x64, trustedFeatures: trusted))
+      }
+    }
+
+    let apxBits = avx10Bits | X64BootOptionalFeatureBit.apxClosure
+    let apxCapacity = admittedCPUFeatureSetByteCount(
+      machine: ElfMachine.x64, commonOptionalFeatures: apxBits)
+    var apxBytes = [UInt8](repeating: 0xA5, count: apxCapacity)
+    XCTAssertEqual(apxBytes.withUnsafeMutableBytes {
+      writeAdmittedCPUFeatureSet(
+        machine: ElfMachine.x64, commonOptionalFeatures: apxBits, into: $0)
+    }, apxCapacity)
+    let apx = (avx10 + ["apx_f"]).sorted()
+    XCTAssertEqual(apxBytes, featureSetBytes(apx))
+    targetNote("x64.apx", apx, 4).withUnsafeBytes { note in
+      apxBytes.withUnsafeBytes { trusted in
+        XCTAssertTrue(targetFeatureSetIsSupported(note, machine: ElfMachine.x64, trustedFeatures: trusted))
+      }
+    }
+  }
+
   func testWriterPreflightsOutputAndRejectsUnknownMachines() {
     XCTAssertEqual(baselineCPUFeatureSetByteCount(0), 0)
     var byte = [UInt8(0xA5)]
