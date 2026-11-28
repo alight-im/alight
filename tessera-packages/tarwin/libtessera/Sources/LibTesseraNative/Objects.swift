@@ -81,6 +81,7 @@ extension LibTessera {
     throws(TesseraError)
   {
     guard name.count <= 64 else { throw TesseraError(.nameTooLong) }
+    guard wireValidUTF8(name) else { throw TesseraError(.invalidArgument) }
     _ = try call(
       TarwinCall.objectSetName, handle.raw, address(name.baseAddress), UInt64(name.count))
   }

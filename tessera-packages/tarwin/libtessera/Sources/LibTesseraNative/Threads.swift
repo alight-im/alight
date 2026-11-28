@@ -78,6 +78,7 @@ extension LibTessera {
   ) throws(TesseraError) -> Handle {
     guard entry != 0 else { throw TesseraError(.invalidArgument) }
     guard name.count <= 64 else { throw TesseraError(.nameTooLong) }
+    guard wireValidUTF8(name) else { throw TesseraError(.invalidArgument) }
     return try withRecord(ThreadOptions.byteCount) { (bytes) throws(TesseraError) in
       options.encode(into: bytes, name: name)
       return Handle(
