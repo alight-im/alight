@@ -259,20 +259,28 @@ public func mpJoinHmac(
   ownKey: UInt64, peerKey: UInt64, ownNonce: UInt32, peerNonce: UInt32,
   sha256: ([UInt8]) -> [UInt8]
 ) -> [UInt8] {
-  func be64(_ v: UInt64) -> [UInt8] {
-    stride(from: 56, through: 0, by: -8).map { UInt8(truncatingIfNeeded: v >> $0) }
-  }
   func be32(_ v: UInt32) -> [UInt8] {
     stride(from: 24, through: 0, by: -8).map { UInt8(truncatingIfNeeded: v >> $0) }
   }
-  // RFC 2104: keys shorter than the 64-octet block zero-pad; these keys
-  // are 16 octets, so no key hashing branch is reachable, but the padding
-  // is written for what it is.
+  return mpHmacSha256(
+    key1: ownKey, key2: peerKey, message: be32(ownNonce) + be32(peerNonce), sha256: sha256)
+}
+
+/// RFC 2104 HMAC over the concatenated keys. Keys shorter than the
+/// 64-octet block zero-pad; the MPTCP keys are 16 octets combined, so no
+/// key hashing branch is reachable, but the padding is written for what
+/// it is.
+public func mpHmacSha256(
+  key1: UInt64, key2: UInt64, message: [UInt8], sha256: ([UInt8]) -> [UInt8]
+) -> [UInt8] {
+  func be64(_ v: UInt64) -> [UInt8] {
+    stride(from: 56, through: 0, by: -8).map { UInt8(truncatingIfNeeded: v >> $0) }
+  }
   var keyBlock = [UInt8](repeating: 0, count: 64)
-  for (i, b) in (be64(ownKey) + be64(peerKey)).enumerated() { keyBlock[i] = b }
+  for (i, b) in (be64(key1) + be64(key2)).enumerated() { keyBlock[i] = b }
   let ipad = keyBlock.map { $0 ^ 0x36 }
   let opad = keyBlock.map { $0 ^ 0x5c }
-  let inner = sha256(ipad + be32(ownNonce) + be32(peerNonce))
+  let inner = sha256(ipad + message)
   guard inner.count == 32 else { return [] }
   return sha256(opad + inner)
 }
@@ -357,5 +365,151 @@ public struct MpJoin: Equatable {
     return MpJoin(
       backup: b[0] & 1 != 0, addressId: b[1], receiverToken: nil,
       senderNonce: be32(10), truncatedHmac: Array(b[2..<10]))
+  }
+}
+
+// MARK: - MP_TCPRST, MP_PRIO, ADD_ADDR, REMOVE_ADDR
+
+/// The MP_TCPRST option (RFC 8684 §3.6, Figure 15): subtype 2, then the
+/// U/V/W/T flag bits and the reason octet. T=1 marks a transient error,
+/// after which the receiver may retry the path. U/V/W are zero on the
+/// wire and ignored on receipt.
+public struct MpTcpRst: Equatable {
+  public static let reasonUnspecified: UInt8 = 0
+  public static let reasonMptcpError: UInt8 = 1
+  public static let reasonLackOfResources: UInt8 = 2
+  public static let reasonAdministrativelyProhibited: UInt8 = 3
+  public static let reasonTooMuchOutstandingData: UInt8 = 4
+  public static let reasonUnacceptablePerformance: UInt8 = 5
+  public static let reasonMiddleboxInterference: UInt8 = 6
+
+  public let transient: Bool
+  public let reason: UInt8
+  public init(transient: Bool, reason: UInt8) {
+    self.transient = transient
+    self.reason = reason
+  }
+  /// The option body: two octets.
+  public func encode() -> [UInt8] {
+    [0x20 | (transient ? 1 : 0), reason]
+  }
+  /// Decode one option body. Reserved flag bits are ignored on receipt
+  /// per §3.6; the subtype nibble is not.
+  public static func decode(_ body: ArraySlice<UInt8>) -> MpTcpRst? {
+    let b = Array(body)
+    guard b.count == 2, b[0] & 0xf0 == 0x20 else { return nil }
+    return MpTcpRst(transient: b[0] & 1 != 0, reason: b[1])
+  }
+}
+
+/// The MP_PRIO option (RFC 8684 §3.3.8, Figure 11): subtype 5, one
+/// octet of body carrying nothing but the backup bit. Version 1 assigns
+/// no address ID — the option retargets the subflow it arrives on.
+public struct MpPrio: Equatable {
+  public let backup: Bool
+  public init(backup: Bool) {
+    self.backup = backup
+  }
+  public func encode() -> [UInt8] {
+    [0x50 | (backup ? 1 : 0)]
+  }
+  public static func decode(_ body: ArraySlice<UInt8>) -> MpPrio? {
+    let b = Array(body)
+    guard b.count == 1, b[0] & 0xfe == 0x50 else { return nil }
+    return MpPrio(backup: b[0] & 1 != 0)
+  }
+}
+
+/// The ADD_ADDR option (RFC 8684 §3.4.1, Figure 12): subtype 3, the E
+/// flag, the address ID, then a 4- or 16-octet address, an optional port
+/// inferred from length, and the rightmost 64 bits of the HMAC when
+/// E=0. The HMAC message is the address ID, the address and the port —
+/// zero-filled when the port is absent — and unlike MP_JOIN the
+/// truncation takes the RIGHTMOST bits.
+public struct MpAddAddr: Equatable {
+  public let echoing: Bool
+  public let addressId: UInt8
+  public let address: [UInt8]
+  public let port: UInt16?
+  public let truncatedHmac: [UInt8]
+  public init(
+    echoing: Bool, addressId: UInt8, address: [UInt8], port: UInt16?, truncatedHmac: [UInt8]
+  ) {
+    self.echoing = echoing
+    self.addressId = addressId
+    self.address = address
+    self.port = port
+    self.truncatedHmac = truncatedHmac
+  }
+  public func encode() -> [UInt8] {
+    var body: [UInt8] = [0x30 | (echoing ? 1 : 0), addressId]
+    body += address
+    if let port {
+      body.append(UInt8(port >> 8))
+      body.append(UInt8(truncatingIfNeeded: port))
+    }
+    if !echoing { body += truncatedHmac }
+    return body
+  }
+  /// Decode one option body. Valid lengths are exactly the combinations
+  /// the wire allows: 4- or 16-octet address, port present or absent,
+  /// HMAC present (E=0) or absent (E=1). The HMAC bit must agree with
+  /// the length, or a middlebox is rewriting options.
+  public static func decode(_ body: ArraySlice<UInt8>) -> MpAddAddr? {
+    let b = Array(body)
+    guard b.count >= 6, b[0] & 0xf0 == 0x30, b[0] & 0x0e == 0 else { return nil }
+    let echoing = b[0] & 1 != 0
+    // After the flag octet and the address ID: the address, optionally
+    // the port, and the HMAC exactly when E=0. What remains must shape
+    // as v4/v6 with or without the two port octets — nothing else is wire.
+    let rest = b.count - 2 - (echoing ? 0 : 8)
+    let addrLen: Int
+    let hasPort: Bool
+    switch rest {
+    case 4: addrLen = 4; hasPort = false
+    case 6: addrLen = 4; hasPort = true
+    case 16: addrLen = 16; hasPort = false
+    case 18: addrLen = 16; hasPort = true
+    default: return nil
+    }
+    let portEnd = 2 + addrLen + (hasPort ? 2 : 0)
+    let port: UInt16? =
+      hasPort ? UInt16(b[portEnd - 2]) << 8 | UInt16(b[portEnd - 1]) : nil
+    let hmac: [UInt8] = echoing ? [] : Array(b[(b.count - 8)...])
+    return MpAddAddr(
+      echoing: echoing, addressId: b[1], address: Array(b[2..<2 + addrLen]),
+      port: port, truncatedHmac: hmac)
+  }
+}
+
+/// The HMAC authenticating an ADD_ADDR: keyed exactly as MP_JOIN, but
+/// the message is the wire content preceding the HMAC — address ID,
+/// address, port (zero-filled when absent) — and the truncation takes
+/// the rightmost 64 bits of the digest.
+public func mpAddAddrHmac(
+  ownKey: UInt64, peerKey: UInt64, addressId: UInt8, address: [UInt8], port: UInt16?,
+  sha256: ([UInt8]) -> [UInt8]
+) -> [UInt8] {
+  var message = [addressId] + address + [UInt8((port ?? 0) >> 8), UInt8(truncatingIfNeeded: port ?? 0)]
+  let full = mpHmacSha256(key1: ownKey, key2: peerKey, message: message, sha256: sha256)
+  guard full.count == 32 else { return [] }
+  message.removeAll()
+  return Array(full.suffix(8))
+}
+
+/// The REMOVE_ADDR option (RFC 8684 §3.4.2, Figure 13): subtype 4, a
+/// fully reserved low nibble, then one or more address IDs.
+public struct MpRemoveAddr: Equatable {
+  public let addressIds: [UInt8]
+  public init(addressIds: [UInt8]) {
+    self.addressIds = addressIds
+  }
+  public func encode() -> [UInt8] {
+    [0x40] + addressIds
+  }
+  public static func decode(_ body: ArraySlice<UInt8>) -> MpRemoveAddr? {
+    let b = Array(body)
+    guard b.count >= 2, b[0] == 0x40 else { return nil }
+    return MpRemoveAddr(addressIds: Array(b[1...]))
   }
 }
