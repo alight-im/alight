@@ -100,11 +100,21 @@ public final class NetWorker {
   /// Promoted connection ids in completion order — the accept queue of
   /// WORKER.md §3: endpointAccept operations match against these. Filled
   /// by listener promotion inside inputWire/drainLoopback.
-  private(set) var promotions: [UInt64] = []
+  private(set) var promotions: [(connection: UInt64, listener: UInt64)] = []
 
-  /// Take the oldest promoted connection id, if any.
+  /// Take the oldest promoted connection id for one pump listener — the
+  /// accept-match of WORKER.md §3: an accept operation on an endpoint
+  /// bound to that listener consumes only its own promotions.
+  public func takePromotion(forListener listener: UInt64) -> UInt64? {
+    guard let index = promotions.firstIndex(where: { $0.listener == listener }) else {
+      return nil
+    }
+    return promotions.remove(at: index).connection
+  }
+
+  /// Oldest promoted connection regardless of listener.
   public func nextPromotion() -> UInt64? {
-    promotions.isEmpty ? nil : promotions.removeFirst()
+    promotions.isEmpty ? nil : promotions.removeFirst().connection
   }
 
   /// Frames the most recent pass published for the driver. Composition
@@ -119,6 +129,183 @@ public final class NetWorker {
     let out = driverQueue
     driverQueue = []
     return out
+  }
+
+  // MARK: - endpoint lifecycle (WORKER.md §3, §3.1)
+
+  /// Why an endpoint operation was refused. Status mapping to syscall
+  /// numbers is the provider seam's business, not the worker's.
+  public enum EndpointError: Error, Equatable {
+    case unknownEndpoint
+    case wrongState
+    case denied
+    case invalidTuple
+    case tableFull
+  }
+
+  /// True for link-local or multicast destinations — the only tuples a
+  /// `tessera.network.local`-only endpoint may use (§21.3.1).
+  static func isLocalOnlyTuple(_ address: [UInt8]) -> Bool {
+    if address.count == 4 {
+      return address[0] == 169 && address[1] == 254  // 169.254/16 link-local
+        || address[0] & 0xf0 == 224  // 224/4 multicast
+    }
+    guard address.count == 16 else { return false }
+    return address[0] == 0xfe && address[1] & 0xc0 == 0x80  // fe80::/10
+      || address[0] == 0xff  // ff00::/8 multicast
+  }
+
+  /// endpointBind: fix the local tuple on an unbound endpoint. Rechecks
+  /// entitlement locality because locality is a property of the tuple,
+  /// not the object (WORKER.md §3.1). Entitlement bits are the caller's
+  /// effective set (TarwinEntitlement.effective) — the worker reads the
+  /// bits but never computes them.
+  @discardableResult
+  public func bindEndpoint(
+    _ koid: UInt64, local: [UInt8], port: UInt16, entitlements: UInt64
+  ) -> EndpointError? {
+    guard case .unbound? = endpoints[koid] else {
+      return endpoints[koid] == nil ? .unknownEndpoint : .wrongState
+    }
+    guard local.count == 4 || local.count == 16 else { return .invalidTuple }
+    // network.client/server holders bind anything; network.local-only
+    // endpoints bind only link-local or multicast tuples.
+    let unrestricted = entitlements & Self.networkClient != 0
+      || entitlements & Self.networkServer != 0
+    guard unrestricted || Self.isLocalOnlyTuple(local) else { return .denied }
+    boundTuples[koid] = (local, port)
+    return nil
+  }
+
+  /// networkClient/networkServer bit positions matching TarwinEntitlement —
+  /// duplicated as literals so tarwin-net keeps no dependency on
+  /// tarwin-object (the package layering stays mechanism-clean).
+  static var networkClient: UInt64 { 1 << 1 }
+  static var networkServer: UInt64 { 1 << 2 }
+
+  /// Bound local tuple per endpoint koid, fixed by bindEndpoint.
+  private var boundTuples: [UInt64: (local: [UInt8], port: UInt16)] = [:]
+
+  /// endpointListen: register the endpoint as a pump listener. Requires
+  /// networkServer; the endpoint must be unbound or bound — a bound tuple
+  /// fixes local/port, an unbound one needs them here.
+  @discardableResult
+  public func listenEndpoint(
+    _ koid: UInt64, local: [UInt8], port: UInt16, backlog: Int, receiveBytes: Int,
+    entitlements: UInt64, control: TcpControlLaw = .bbr,
+    multipathKeys: (() -> UInt64)? = nil,
+    multipathJoin: (
+      lookup: (UInt32) -> (localKey: UInt64, peerKey: UInt64)?, nonce: () -> UInt32, addressId: UInt8
+    )? = nil
+  ) -> EndpointError? {
+    guard entitlements & Self.networkServer != 0 else { return .denied }
+    guard case .unbound? = endpoints[koid] else {
+      return endpoints[koid] == nil ? .unknownEndpoint : .wrongState
+    }
+    if let bound = boundTuples[koid], bound.local != local || bound.port != port {
+      return .invalidTuple
+    }
+    guard
+      let listener = TcpListener(
+        serverEntitled: true, local: local, port: port, interface: UInt64(interface),
+        epoch: epoch, backlog: backlog, receiveBytes: receiveBytes, control: control,
+        multipathKeys: multipathKeys, multipathJoin: multipathJoin)
+    else { return .invalidTuple }
+    let id = pump.addListener(consume listener)
+    endpoints[koid] = .listener(id)
+    return nil
+  }
+
+  /// endpointConnect initiation: create the outbound connection and start
+  /// the handshake. Requires networkClient (or networkServer — servers
+  /// connect back). Completion is asynchronous — the operation slice polls
+  /// handshake state; this is only the synchronous initiation surface.
+  /// Returns the pump connection id on success.
+  @discardableResult
+  public func connectEndpoint(
+    _ koid: UInt64, remote: [UInt8], remotePort: UInt16, localPort: UInt16,
+    initialSequence: UInt32, receiveBytes: Int, retries: Int, entitlements: UInt64,
+    multipathKey: UInt64? = nil, at now: UInt64
+  ) -> Result<UInt64, EndpointError> {
+    guard entitlements & Self.networkClient != 0 || entitlements & Self.networkServer != 0
+    else { return .failure(.denied) }
+    guard case .unbound? = endpoints[koid] else {
+      return endpoints[koid] == nil ? .failure(.unknownEndpoint) : .failure(.wrongState)
+    }
+    let local = boundTuples[koid]?.local ?? remote
+    guard
+      let path = TcpPath(
+        local: local, remote: remote, localPort: localPort, remotePort: remotePort, mtu: 1500)
+    else { return .failure(.invalidTuple) }
+    guard
+      let connection = TcpConnection(
+        path: path, initialSequence: initialSequence, receiveBytes: receiveBytes,
+        retries: retries, multipathKey: multipathKey)
+    else { return .failure(.invalidTuple) }
+    guard let id = pump.add(consume connection) else { return .failure(.tableFull) }
+    pump.connect(id, at: now) { self.publishEgress($0) }
+    endpoints[koid] = .stream(connection: id, session: nil)
+    return .success(id)
+  }
+
+  // MARK: - stream data surface (WORKER.md step 4)
+
+  /// Resolve a stream endpoint to its pump connection id. Session-
+  /// carrying streams resolve identically — session traffic still moves
+  /// through writeSession/readSession on the session id.
+  public func streamConnection(of koid: UInt64) -> UInt64? {
+    guard case .stream(let connection, _)? = endpoints[koid] else { return nil }
+    return connection
+  }
+
+  /// Session id of a stream endpoint, when multipath adopted one.
+  public func streamSession(of koid: UInt64) -> UInt64? {
+    guard case .stream(_, let session)? = endpoints[koid] else { return nil }
+    return session ?? nil
+  }
+
+  /// Rebind a stream endpoint to its adopted session. Called when the
+  /// pump's automatic adoption attaches one — the worker learns adoption
+  /// lazily through this surface rather than tracking pump internals.
+  public func adoptSession(for koid: UInt64) {
+    guard case .stream(let connection, let existing)? = endpoints[koid], existing == nil,
+      let adopted = pump.sessionFor(connection: connection)
+    else { return }
+    endpoints[koid] = .stream(connection: connection, session: adopted)
+  }
+
+  /// Write into an endpoint stream: session streams write data-level,
+  /// plain streams write connection-level. Returns bytes accepted.
+  @discardableResult
+  public func writeStream(_ koid: UInt64, _ bytes: ArraySlice<UInt8>, at now: UInt64) -> Int {
+    guard case .stream(let connection, let session)? = endpoints[koid] else { return 0 }
+    if let session {
+      return pump.writeSession(session, bytes) ? bytes.count : 0
+    }
+    return pump.write(connection, bytes, at: now) { self.publishEgress($0) }
+  }
+
+  /// Read from an endpoint stream. Returns empty for unknown or
+  /// non-stream endpoints, never nil: absence of data is ordinary.
+  public func readStream(_ koid: UInt64, upTo limit: Int, at now: UInt64) -> [UInt8] {
+    guard case .stream(let connection, let session)? = endpoints[koid] else { return [] }
+    if let session { return pump.readSession(session, upTo: limit) }
+    var out: [UInt8] = []
+    _ = pump.withConnectionAccess(connection) { c in
+      _ = c.read(upTo: limit) { slice in
+        out.append(contentsOf: slice)
+        return true
+      }
+    }
+    return out
+  }
+
+  /// Finish the sending side of a stream endpoint.
+  @discardableResult
+  public func finishStream(_ koid: UInt64, at now: UInt64) -> Bool {
+    guard case .stream(let connection, let session)? = endpoints[koid] else { return false }
+    if let session { return pump.finishSession(session) }
+    return pump.finish(connection, at: now) { self.publishEgress($0) }
   }
 
   // MARK: - the loop pass
@@ -142,7 +329,7 @@ public final class NetWorker {
       _ = pump.inputWire(
         frame, interface: interface, epoch: epoch, mtu: 1500, at: now,
         permit: permit, initial: entropy, canPromote: { true },
-        accept: { self.promotions.append($0) }, datagramPermit: datagramPermit, publish: publish)
+        accept: { self.promotions.append((connection: $0, listener: $1)) }, datagramPermit: datagramPermit, publish: publish)
     }
 
     // 2. timers: retransmission, persist, TLP, keepalive, cork, sessions.
@@ -161,7 +348,7 @@ public final class NetWorker {
       _ = pump.drainLoopback(
         interface: interface, epoch: epoch, mtu: 1500, at: now,
         permit: permit, initial: entropy, canPromote: { true },
-        accept: { self.promotions.append($0) }, datagramPermit: datagramPermit, publish: publish)
+        accept: { self.promotions.append((connection: $0, listener: $1)) }, datagramPermit: datagramPermit, publish: publish)
     }
   }
 

@@ -198,11 +198,11 @@ final class NetPumpAdoptionTests: XCTestCase {
     _ = pump.inputListening(
       capableSyn(), path: outPath(), interface: 7, epoch: 9, at: 100,
       permit: { _ in true }, initial: { (77, nil) }, canPromote: { true },
-      accept: { acceptedId = $0 }, publish: { e in sink.publish(e) })
+      accept: { first, _ in acceptedId = first }, publish: { e in sink.publish(e) })
     _ = pump.inputListening(
       capableAck(ack: 78), path: outPath(), interface: 7, epoch: 9, at: 200,
       permit: { _ in true }, initial: { (77, nil) }, canPromote: { true },
-      accept: { acceptedId = $0 }, publish: { e in sink.publish(e) })
+      accept: { first, _ in acceptedId = first }, publish: { e in sink.publish(e) })
     guard let connectionId = acceptedId else { return XCTFail("no accept") }
     // adoption: the connection is bound to a session
     guard let session = pump.sessionFor(connection: connectionId) else {
@@ -230,12 +230,12 @@ final class NetPumpAdoptionTests: XCTestCase {
       tcpSegment(wire(500, [], flags: 2, ack: 0, window: 60000))!, path: outPath(),
       interface: 7, epoch: 9, at: 100,
       permit: { _ in true }, initial: { (77, nil) }, canPromote: { true },
-      accept: { acceptedId = $0 }, publish: { e in sink.publish(e) })
+      accept: { first, _ in acceptedId = first }, publish: { e in sink.publish(e) })
     _ = pump.inputListening(
       tcpSegment(wire(501, [], flags: 16, ack: 78, window: 60000))!, path: outPath(),
       interface: 7, epoch: 9, at: 200,
       permit: { _ in true }, initial: { (77, nil) }, canPromote: { true },
-      accept: { acceptedId = $0 }, publish: { e in sink.publish(e) })
+      accept: { first, _ in acceptedId = first }, publish: { e in sink.publish(e) })
     guard let connectionId = acceptedId else { return XCTFail("no accept") }
     XCTAssertNil(pump.sessionFor(connection: connectionId))
   }
@@ -287,7 +287,7 @@ final class NetPumpJoinAdoptionTests: XCTestCase {
         _ = pump.inputListening(
           segment, path: path, interface: 7, epoch: 9, at: at,
           permit: { _ in true }, initial: { (7000, nil) }, canPromote: { true },
-          accept: { accepted.append($0) },
+          accept: { first, _ in accepted.append(first) },
           publish: { e in wirebox.serverToClient.append(e.bytes); return true })
       }
     }
@@ -722,7 +722,7 @@ final class NetPumpDuplexE2ETests: XCTestCase {
         _ = serverPump.inputListening(
           segment, path: path, interface: 7, epoch: 9, at: at,
           permit: { _ in true }, initial: { (7000, nil) }, canPromote: { true },
-          accept: { serverAccepted.append($0) },
+          accept: { first, _ in serverAccepted.append(first) },
           publish: { e in wirebox.serverToClient.append(e); return true })
       }
     }

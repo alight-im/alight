@@ -668,7 +668,7 @@ public final class NetPump {
   public func inputListening(
     _ segment: TcpSegment, path: TcpPath, interface: UInt64, epoch: UInt64, at now: UInt64,
     permit: (TcpSegment) -> Bool, initial: () -> (UInt32, UInt32?), canPromote: () -> Bool,
-    accept: (UInt64) -> Void, publish: (NetEgress) -> Bool
+    accept: (UInt64, UInt64) -> Void, publish: (NetEgress) -> Bool
   ) -> Bool {
     for (id, box) in listeners.sorted(by: { $0.key < $1.key }) {
       let result = box.listener.input(
@@ -691,7 +691,7 @@ public final class NetPump {
           states[connectionId] = table.withConnection(connectionId) { $0.state }
           if automaticSessions { adoptMultipath(connectionId: connectionId) }
           rearm(connectionId)
-          accept(connectionId)
+          accept(connectionId, id)
         }
         return true
       }
@@ -1139,7 +1139,7 @@ public final class NetPump {
   public func drainLoopback(
     interface: UInt32, epoch: UInt64, mtu: Int, at now: UInt64,
     permit: (TcpSegment) -> Bool, initial: () -> (UInt32, UInt32?), canPromote: () -> Bool,
-    accept: (UInt64) -> Void, datagramPermit: (UInt64, UInt32, [UInt8]) -> Bool,
+    accept: (UInt64, UInt64) -> Void, datagramPermit: (UInt64, UInt32, [UInt8]) -> Bool,
     publish: (NetEgress) -> Bool
   ) -> Int {
     var count = 0
@@ -1166,7 +1166,7 @@ public final class NetPump {
   public func inputWire(
     _ packet: [UInt8], interface: UInt32, epoch: UInt64, mtu: Int, at now: UInt64,
     permit: (TcpSegment) -> Bool, initial: () -> (UInt32, UInt32?), canPromote: () -> Bool,
-    accept: (UInt64) -> Void, datagramPermit: (UInt64, UInt32, [UInt8]) -> Bool,
+    accept: (UInt64, UInt64) -> Void, datagramPermit: (UInt64, UInt32, [UInt8]) -> Bool,
     publish: (NetEgress) -> Bool
   ) -> WireInput {
     var packet = packet

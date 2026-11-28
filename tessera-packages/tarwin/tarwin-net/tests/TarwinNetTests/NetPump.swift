@@ -290,7 +290,7 @@ final class NetPumpListenerTests: XCTestCase {
     let handled = pump.inputListening(
       syn(500), path: outPath(), interface: 7, epoch: 9, at: 100,
       permit: { _ in true }, initial: { (77, nil) }, canPromote: { true },
-      accept: { accepted.add($0) }, publish: { e in sink.publish(e) })
+      accept: { first, _ in accepted.add(first) }, publish: { e in sink.publish(e) })
     XCTAssertTrue(handled)
     XCTAssertEqual(sink.packets.count, 1)  // the SYN/ACK
     XCTAssertEqual(sink.packets[0].connection, id)  // owned by the listener
@@ -308,11 +308,11 @@ final class NetPumpListenerTests: XCTestCase {
     _ = pump.inputListening(
       syn(500), path: outPath(), interface: 7, epoch: 9, at: 100,
       permit: { _ in true }, initial: { (77, nil) }, canPromote: { true },
-      accept: { acceptedId = $0 }, publish: { e in sink.publish(e) })
+      accept: { first, _ in acceptedId = first }, publish: { e in sink.publish(e) })
     _ = pump.inputListening(
       syn(501, ack: 78, flags: 16), path: outPath(), interface: 7, epoch: 9, at: 200,
       permit: { _ in true }, initial: { (77, nil) }, canPromote: { true },
-      accept: { acceptedId = $0 }, publish: { e in sink.publish(e) })
+      accept: { first, _ in acceptedId = first }, publish: { e in sink.publish(e) })
     XCTAssertNotNil(acceptedId)
     // The promoted connection lives in the table, established.
     XCTAssertEqual(pump.state(of: acceptedId!), .established)
@@ -328,7 +328,7 @@ final class NetPumpListenerTests: XCTestCase {
     _ = pump.inputListening(
       syn(500), path: outPath(), interface: 7, epoch: 9, at: 100,
       permit: { _ in true }, initial: { (77, nil) }, canPromote: { true },
-      accept: { _ in }, publish: { e in sink.publish(e) })
+      accept: { _, _ in }, publish: { e in sink.publish(e) })
     XCTAssertEqual(sink.packets.count, 1)
     // The listener armed a retry deadline one second out.
     let deadline = pump.nextDeadline()
@@ -349,7 +349,7 @@ final class NetPumpListenerTests: XCTestCase {
     let handled = pump.inputListening(
       rst, path: outPath(), interface: 7, epoch: 9, at: 100,
       permit: { _ in true }, initial: { (77, nil) }, canPromote: { true },
-      accept: { _ in }, publish: { e in sink.publish(e) })
+      accept: { _, _ in }, publish: { e in sink.publish(e) })
     XCTAssertFalse(handled)
     XCTAssertTrue(sink.packets.isEmpty)
   }
@@ -362,7 +362,7 @@ final class NetPumpListenerTests: XCTestCase {
     let handled = pump.inputListening(
       syn(500), path: outPath(), interface: 7, epoch: 9, at: 100,
       permit: { _ in true }, initial: { (77, nil) }, canPromote: { true },
-      accept: { _ in }, publish: { e in sink.publish(e) })
+      accept: { _, _ in }, publish: { e in sink.publish(e) })
     XCTAssertFalse(handled)
   }
 }
@@ -645,7 +645,7 @@ final class NetPumpWireTests: XCTestCase {
     return pump.inputWire(
       packet, interface: 5, epoch: 9, mtu: 1500, at: now,
       permit: { _ in true }, initial: { (77, nil) }, canPromote: { true },
-      accept: { _ in }, datagramPermit: { _, _, _ in true }, publish: { e in sink.publish(e) })
+      accept: { _, _ in }, datagramPermit: { _, _, _ in true }, publish: { e in sink.publish(e) })
   }
 
   /// Wrap a payload in a v4 header with correct checksum.
@@ -864,7 +864,7 @@ final class NetPumpIcmpGenerationTests: XCTestCase {
       udpWirePacket(sourcePort: 1111, destinationPort: 9999, payload: [1, 2]),
       interface: 1, epoch: 1, mtu: 1500, at: 1000,
       permit: { _ in true }, initial: { (0, nil) }, canPromote: { false },
-      accept: { _ in }, datagramPermit: { _, _, _ in true },
+      accept: { _, _ in }, datagramPermit: { _, _, _ in true },
       publish: { emitted.append($0.bytes); return true })
     XCTAssertEqual(result, .undeliverable)
     XCTAssertEqual(emitted.count, 1)
@@ -882,7 +882,7 @@ final class NetPumpIcmpGenerationTests: XCTestCase {
         udpWirePacket(sourcePort: 1111, destinationPort: UInt16(9000 + i), payload: [1]),
         interface: 1, epoch: 1, mtu: 1500, at: 1000,
         permit: { _ in true }, initial: { (0, nil) }, canPromote: { false },
-        accept: { _ in }, datagramPermit: { _, _, _ in true },
+        accept: { _, _ in }, datagramPermit: { _, _, _ in true },
         publish: { _ in emitted += 1; return true })
     }
     XCTAssertEqual(emitted, p.icmpErrorCapacity)
@@ -895,7 +895,7 @@ final class NetPumpIcmpGenerationTests: XCTestCase {
       udpWirePacket(sourcePort: 1111, destinationPort: 9999, payload: [1]),
       interface: 1, epoch: 1, mtu: 1500, at: 1000,
       permit: { _ in true }, initial: { (0, nil) }, canPromote: { false },
-      accept: { _ in }, datagramPermit: { _, _, _ in true },
+      accept: { _, _ in }, datagramPermit: { _, _, _ in true },
       publish: { captured = $0.bytes; return true })
     XCTAssertFalse(captured.isEmpty)
     XCTAssertNil(icmpErrorPacket(offending: captured, kind: .portUnreachable, hops: 64))
@@ -909,7 +909,7 @@ final class NetPumpIcmpGenerationTests: XCTestCase {
     _ = p.inputWire(
       bad, interface: 1, epoch: 1, mtu: 1500, at: 1000,
       permit: { _ in true }, initial: { (0, nil) }, canPromote: { false },
-      accept: { _ in }, datagramPermit: { _, _, _ in true },
+      accept: { _, _ in }, datagramPermit: { _, _, _ in true },
       publish: { _ in emitted += 1; return true })
     XCTAssertEqual(emitted, 0)
   }
@@ -954,7 +954,7 @@ final class NetPumpResetTests: XCTestCase {
     p.inputWire(
       packet, interface: 1, epoch: 1, mtu: 1500, at: 1000,
       permit: { _ in true }, initial: { (0, nil) }, canPromote: { false },
-      accept: { _ in }, datagramPermit: { _, _, _ in true },
+      accept: { _, _ in }, datagramPermit: { _, _, _ in true },
       publish: { emitted.append($0.bytes); return true })
   }
 
@@ -1064,7 +1064,7 @@ final class NetPumpEchoTests: XCTestCase {
     _ = pump.inputWire(
       packet, interface: 1, epoch: 1, mtu: 1500, at: 1000,
       permit: { _ in true }, initial: { (0, nil) }, canPromote: { false },
-      accept: { _ in }, datagramPermit: { _, _, _ in true },
+      accept: { _, _ in }, datagramPermit: { _, _, _ in true },
       publish: { emitted.append($0.bytes); return true })
   }
 
@@ -1151,7 +1151,7 @@ final class NetPumpLoopbackTests: XCTestCase {
     let n = pump.drainLoopback(
       interface: 0, epoch: 1, mtu: 1500, at: 5,
       permit: { _ in true }, initial: { (1, nil) }, canPromote: { true },
-      accept: { _ in }, datagramPermit: { _, _, _ in true },
+      accept: { _, _ in }, datagramPermit: { _, _, _ in true },
       publish: { e in sink.publish(e) })
     XCTAssertEqual(n, 1)
     // the connection accepted the looped data: readable through the table
@@ -1171,7 +1171,7 @@ final class NetPumpLoopbackTests: XCTestCase {
     let n = pump.drainLoopback(
       interface: 0, epoch: 1, mtu: 1500, at: 5,
       permit: { _ in true }, initial: { (1, nil) }, canPromote: { true },
-      accept: { _ in }, datagramPermit: { _, _, _ in true },
+      accept: { _, _ in }, datagramPermit: { _, _, _ in true },
       publish: { e in sink.publish(e) })
     XCTAssertEqual(n, 0)
   }
