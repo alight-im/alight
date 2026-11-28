@@ -1,9 +1,9 @@
 # Hosted layer zero
 
 Regular Swift 6 for Apple silicon macOS, exposing `TarwinArchHosted` without
-making the other Tarwin layers import Darwin. The tools-6.0 manifest uses
-macOS 15 (its available SDK spelling); hosted Tessera deployment remains
-macOS 26 per TarwinHosted.md. No task ports are acquired from other processes.
+making the other Tarwin layers import Darwin. The manifest deploys at
+macOS 26, the hosted Tessera deployment floor per TarwinHosted.md, matching
+the floor kcore requires. No task ports are acquired from other processes.
 
 `HostPort` adopts exactly one right reference. Borrowed receive rights and
 file descriptors must remain valid until their event registrations are
