@@ -1,7 +1,62 @@
 import Foundation
+import Tarboot
+import TarwinBoot
 import TarwinLoader
 import TarwinW0Verify
 import XCTest
+
+private struct W0SlotStore: ProtectedSlotStore {
+  var state: ProtectedSlotConfiguration?
+  mutating func read() -> ProtectedSlotConfiguration? { state }
+  mutating func write(_ configuration: ProtectedSlotConfiguration) -> Bool { false }
+}
+
+private struct W0CounterPort: TpmPort {
+  var bytes = [UInt8](repeating: 0xa5, count: 95)
+  var replies: [[UInt8]] = []
+  var commands = 0
+  func byteCount() -> UInt64 { UInt64(bytes.count) }
+  func byteAt(_ offset: UInt64) -> UInt8 { bytes[Int(offset)] }
+  mutating func putByte(_ offset: UInt64, value: UInt8) { bytes[Int(offset)] = value }
+  mutating func submit(_ size: UInt64) -> UInt64 {
+    commands += 1
+    guard !replies.isEmpty else { return 0 }
+    let reply = replies.removeFirst()
+    bytes.replaceSubrange(0..<reply.count, with: reply)
+    return UInt64(reply.count)
+  }
+}
+
+private func checkConfirmedFloor(_ kernel: W0Kernel) {
+  XCTAssertEqual(kernel.slot, 0)
+  guard kernel.securityVersion > 0 else { return XCTFail("fixture has no incrementable version") }
+  let name = (0..<32).map(UInt8.init)
+  let pub: [UInt8] = [128,1,0,0,0,62,0,0,0,0,0,14,1,128,240,1,0,11,98,4,0,17,0,0,0,8,0,34,0,11] + name
+  func value(_ n: UInt64) -> [UInt8] {
+    [128,2,0,0,0,29,0,0,0,0,0,0,0,10,0,8]
+      + (0..<8).map { UInt8(truncatingIfNeeded: n >> (56 - 8 * $0)) } + [0,0,1,0,0]
+  }
+  let increment: [UInt8] = [128,2,0,0,0,19,0,0,0,0,0,0,0,0,0,0,0,0,0]
+  let confirmed = SlotState(tries: 0, confirmed: true)
+  var store = W0SlotStore(state: .init(active: 1, a: confirmed, b: confirmed))
+  var port = W0CounterPort()
+  name.withUnsafeBytes { nameBytes in
+    func advance() -> Bool {
+      advanceConfirmedW0SecurityFloor(
+        &port, store: &store, kernel: kernel, index: 0x0180_f001, name: nameBytes,
+        platformAuthorization: .init(start: nil, count: 0), incrementBudget: 1)
+    }
+    XCTAssertFalse(advance())
+    store.state = .init(active: 0, a: .init(tries: 2, confirmed: false), b: confirmed)
+    XCTAssertFalse(advance())
+    XCTAssertEqual(port.commands, 0)
+    store.state = .init(active: 0, a: confirmed, b: confirmed)
+    port.replies = [pub, value(kernel.securityVersion - 1), increment, pub, value(kernel.securityVersion)]
+    XCTAssertTrue(advance())
+    XCTAssertEqual(port.commands, 5)
+    XCTAssertTrue(port.bytes.allSatisfy { $0 == 0 })
+  }
+}
 
 final class KernelInstallTests: XCTestCase {
   func testInstallW0KernelImageZeroesReservationAndCopiesExactLoads() throws {
@@ -28,6 +83,7 @@ final class KernelInstallTests: XCTestCase {
                   archive: archiveBytes, signature: signatureBytes, enrollment: keyBytes,
                   policy: policy, hashes: hashScratch, polynomials: polynomials,
                   message: messageBytes))
+                checkConfirmedFloor(kernel)
                 let physical: UInt64 = 0x4000_0000
                 var memory = [UInt8](repeating: 0xa5, count: 1 << 20)
                 let entry = try memory.withUnsafeMutableBytes {

@@ -438,6 +438,70 @@ public struct UserAddressSpace: ~Copyable {
     return true
   }
 
+  /// Unmap and release exactly the requested portion of each reservation.
+  /// Both mapping and reservation capacity are checked before mutation.
+  public borrowing func unmapAndReleaseRange(base: UInt64, size: UInt64) -> Bool {
+    guard size != 0, alignedTo(base, alignment: pageSize), alignedTo(size, alignment: pageSize),
+      validExtent(base, length: size)
+    else { return false }
+    let end = base + size
+    var free: [Int] = []
+    var whole: [Int] = []
+    var edges: [Int] = []
+    var splits: [Int] = []
+    for i in reservations.indices {
+      let reservation = reservations[i]
+      if !reservation.active {
+        free.append(i)
+        continue
+      }
+      let reservationEnd = reservation.base + reservation.size
+      guard base < reservationEnd && end > reservation.base else { continue }
+      if base <= reservation.base && end >= reservationEnd {
+        whole.append(i)
+      } else if reservation.base < base && reservationEnd > end {
+        splits.append(i)
+      } else {
+        edges.append(i)
+      }
+    }
+    free.append(contentsOf: whole)
+    guard splits.count <= free.count, unmapRange(base: base, size: size) else { return false }
+    for i in whole { reservations[i] = ReservationRecord() }
+    for i in edges {
+      let reservationEnd = reservations[i].base + reservations[i].size
+      if reservations[i].base < base {
+        reservations[i].size = base - reservations[i].base
+      } else {
+        reservations[i].base = end
+        reservations[i].size = reservationEnd - end
+      }
+    }
+    for (i, tail) in zip(splits, free) {
+      let reservationEnd = reservations[i].base + reservations[i].size
+      reservations[tail].active = true
+      reservations[tail].base = end
+      reservations[tail].size = reservationEnd - end
+      reservations[i].size = base - reservations[i].base
+    }
+    return true
+  }
+
+  /// Visit the bytes actually mapped in a range, independent of reservations
+  /// and holes. The visit occurs before any range transformation.
+  public borrowing func forEachMappedOverlap(
+    base: UInt64, size: UInt64, _ visit: (MemoryObjectHandle, UInt64) -> Void
+  ) {
+    guard size != 0, validExtent(base, length: size) else { return }
+    let end = base + size
+    for i in mappings.indices where mappings[i].active {
+      let mappingEnd = mappings[i].base + mappings[i].size
+      let start = max(base, mappings[i].base)
+      let finish = min(end, mappingEnd)
+      if start < finish { visit(mappings[i].object, finish - start) }
+    }
+  }
+
   /// Change protection on every page of [base, base+size), splitting partial
   /// edge mappings as unmapRange does. Every fragment must satisfy the same
   /// object-state validation as a fresh map with the new protection; any

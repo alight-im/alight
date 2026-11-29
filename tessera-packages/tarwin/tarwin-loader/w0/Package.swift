@@ -6,7 +6,7 @@ let package = Package(
   products: [.library(name: "TarwinW0Verify", targets: ["TarwinW0Verify"])],
   dependencies: [
     .package(name: "TarwinLoader", path: ".."), .package(path: "../../kcore"),
-    .package(path: "../../tarboot"),
+    .package(path: "../../tarboot"), .package(path: "../../tarwin-boot"),
   ],
   targets: [
     .target(
@@ -14,9 +14,13 @@ let package = Package(
       dependencies: [
         "TarwinLoader", .product(name: "Tarboot", package: "tarboot"),
         .product(name: "KCore", package: "kcore"),
+        .product(name: "TarwinBoot", package: "tarwin-boot"),
       ]),
     .testTarget(
-      name: "TarwinW0Tests", dependencies: ["TarwinW0Verify"],
+      name: "TarwinW0Tests", dependencies: [
+        "TarwinW0Verify", .product(name: "Tarboot", package: "tarboot"),
+        .product(name: "TarwinBoot", package: "tarwin-boot"),
+      ],
       resources: [
         .copy("acvp-43.json"), .copy("SignedAArch64"), .copy("SignedX64"), .copy("InteropW1"),
         .copy("SystemRootCorpus"),

@@ -536,6 +536,136 @@ final class MemoryCallTests: XCTestCase {
     XCTAssertEqual(reused.first, first.first)
   }
 
+  func testUnmapReleasesOnlyCoveredReservationAndCountsMappingsBehindGaps() {
+    let storage = HarnessStorage()
+    guard let context = storage.makeContext() else {
+      XCTFail("context")
+      return
+    }
+    var provider = MemorySyncCalls(context)
+    let page: UInt64 = 4096
+    let source = invoke(&provider, TarwinCall.memoryCreate, [page, 0])
+    let reservation = invoke(&provider, TarwinCall.memoryReserve, [6 * page, page, UInt64(1) << 43])
+    XCTAssertEqual(source.status, 0)
+    XCTAssertEqual(reservation.status, 0)
+    let base = reservation.first
+    XCTAssertEqual(
+      invoke(&provider, TarwinCall.memoryMap, [source.first, 0, page, 3, 1, base + 2 * page]).status, 0)
+    XCTAssertEqual(
+      invoke(&provider, TarwinCall.memoryMap, [source.first, 0, page, 3, 3, base + 3 * page]).status, 0)
+    guard let koid = context.koidByHandle[source.first] else {
+      XCTFail("source")
+      return
+    }
+    XCTAssertTrue(context.memory.hasMappings(koid))
+    XCTAssertEqual(context.memory.internalObjectStates().count, 1)
+    XCTAssertEqual(invoke(&provider, TarwinCall.memoryUnmap, [base + page, 3 * page]).status, 0)
+    XCTAssertFalse(context.memory.hasMappings(koid))
+    XCTAssertTrue(context.memory.internalObjectStates().isEmpty)
+    context.withCallerSpace { space in
+      let left = space.queryReservation(base)
+      let right = space.queryReservation(base + 4 * page)
+      XCTAssertEqual(left?.base, base)
+      XCTAssertEqual(left?.size, page)
+      XCTAssertEqual(right?.base, base + 4 * page)
+      XCTAssertEqual(right?.size, 2 * page)
+      XCTAssertNil(space.queryReservation(base + page))
+      XCTAssertNil(space.queryMapping(base + 2 * page))
+      XCTAssertNil(space.queryMapping(base + 3 * page))
+    }
+    XCTAssertEqual(
+      invoke(&provider, TarwinCall.memoryMap, [source.first, 0, page, 1, 1, base]).status, 0)
+    XCTAssertEqual(
+      invoke(&provider, TarwinCall.memoryMap, [source.first, 0, page, 1, 1, base + 4 * page]).status, 0)
+    XCTAssertEqual(invoke(&provider, TarwinCall.memoryUnmap, [base + 4 * page, page]).status, 0)
+    context.withCallerSpace { space in
+      XCTAssertNil(space.queryReservation(base + 4 * page))
+      XCTAssertEqual(space.queryReservation(base + 5 * page)?.size, page)
+    }
+    let other = invoke(
+      &provider, TarwinCall.memoryReserve, [3 * page, page, base + 16 * page])
+    XCTAssertEqual(other.status, 0)
+    XCTAssertEqual(invoke(&provider, TarwinCall.memoryUnmap, [other.first + 2 * page, page]).status, 0)
+    context.withCallerSpace { space in
+      XCTAssertEqual(space.queryReservation(other.first)?.size, 2 * page)
+      XCTAssertNil(space.queryReservation(other.first + 2 * page))
+    }
+  }
+
+  func testUnmapReservationSplitExhaustionLeavesEverythingUnchanged() {
+    let storage = HarnessStorage()
+    guard let context = storage.makeContext() else {
+      XCTFail("context")
+      return
+    }
+    var provider = MemorySyncCalls(context)
+    let page: UInt64 = 4096
+    let base = UInt64(1) << 43
+    let source = invoke(&provider, TarwinCall.memoryCreate, [page, 0])
+    XCTAssertEqual(source.status, 0)
+    context.withCallerSpace { space in
+      XCTAssertTrue(space.reserve(base: base, size: 4 * page))
+      for index in 0..<3 {
+        XCTAssertTrue(space.reserve(base: base + UInt64(8 + index) * page, size: page))
+      }
+    }
+    XCTAssertEqual(
+      invoke(&provider, TarwinCall.memoryMap, [source.first, 0, page, 3, 1, base + page]).status, 0)
+    XCTAssertEqual(
+      invoke(&provider, TarwinCall.memoryUnmap, [base + page, page]).status,
+      syscallStatus(1, 1))
+    context.withCallerSpace { space in
+      XCTAssertEqual(space.queryReservation(base)?.size, 4 * page)
+      XCTAssertNotNil(space.queryMapping(base + page))
+    }
+    guard let koid = context.koidByHandle[source.first] else {
+      XCTFail("source")
+      return
+    }
+    XCTAssertTrue(context.memory.hasMappings(koid))
+  }
+
+  func testUnmapMappingSplitExhaustionPreservesReservation() {
+    let storage = HarnessStorage()
+    guard let context = storage.makeContext() else {
+      XCTFail("context")
+      return
+    }
+    var provider = MemorySyncCalls(context)
+    let page: UInt64 = 4096
+    let floor = UInt64(1) << 43
+    let source = invoke(&provider, TarwinCall.memoryCreate, [3 * page, 0])
+    let reservation = invoke(&provider, TarwinCall.memoryReserve, [3 * page, page, floor])
+    XCTAssertEqual(source.status, 0)
+    XCTAssertEqual(reservation.status, 0)
+    let base = reservation.first
+    XCTAssertEqual(
+      invoke(&provider, TarwinCall.memoryMap, [source.first, 0, 3 * page, 1, 1, base]).status, 0)
+    var dynamicBases: [UInt64] = []
+    for index in 0..<14 {
+      let mapping = invoke(
+        &provider, TarwinCall.memoryMap,
+        [source.first, 0, page, 1, 0, base + UInt64(16 + index) * page])
+      XCTAssertEqual(mapping.status, 0)
+      dynamicBases.append(mapping.first)
+    }
+    XCTAssertEqual(
+      invoke(&provider, TarwinCall.memoryUnmap, [base + page, page]).status,
+      syscallStatus(1, 1))
+    context.withCallerSpace { space in
+      XCTAssertEqual(space.queryReservation(base)?.size, 3 * page)
+      XCTAssertEqual(space.queryMapping(base + page)?.size, 3 * page)
+    }
+    XCTAssertEqual(invoke(&provider, TarwinCall.memoryUnmap, [dynamicBases[0], page]).status, 0)
+    XCTAssertEqual(invoke(&provider, TarwinCall.memoryUnmap, [base + page, page]).status, 0)
+    context.withCallerSpace { space in
+      XCTAssertNil(space.queryReservation(base + page))
+      XCTAssertNil(space.queryMapping(base + page))
+      XCTAssertEqual(space.queryMapping(base)?.size, page)
+      XCTAssertEqual(space.queryMapping(base + 2 * page)?.size, page)
+    }
+  }
+
   func testOverflowingMemoryRangesAreRejected() {
     let storage = HarnessStorage()
     guard let context = storage.makeContext() else {
