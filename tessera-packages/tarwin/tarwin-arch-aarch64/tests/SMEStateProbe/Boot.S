@@ -34,10 +34,14 @@ _start:
     cmp x9, #2
     b.ne absent
 
-    /* CPTR_EL2 ZEN/SMEN pairs open EL2 access to scalable-vector and SME
-     * state. The probe runs before the kernel's normal control composition. */
+    /* CPTR_EL2 FPEN, ZEN and SMEN pairs open EL2 access to the ordinary
+     * vector unit, scalable-vector state and SME state. FPEN is not optional:
+     * the architecture gives an ordinary floating-point access trap priority
+     * over SME use, including RDSVL. The probe runs before the kernel's normal
+     * control composition. */
     mrs x9, cptr_el2
     orr x9, x9, #(3 << 16)
+    orr x9, x9, #(3 << 20)
     orr x9, x9, #(3 << 24)
     msr cptr_el2, x9
     isb
