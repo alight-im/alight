@@ -58,9 +58,42 @@ public final class HostFolderVolume: @unchecked Sendable {
   private struct Table {
     var paths: [UInt64: [[UInt8]]] = [1: []]
     var ids: [[[UInt8]]: UInt64] = [[]: 1]
+    /// Child node ids by parent node id, and each node's parent. Every
+    /// inserted path's parent path is already in the table — insertions
+    /// name a child of a node the volume resolved — and removal takes a
+    /// whole subtree, so a node is in the table exactly when all its
+    /// ancestors are. The index therefore answers "the nodes beneath this
+    /// one" exactly, and subtree operations (remove, rename, exchange)
+    /// visit the subtree they change rather than scanning every node the
+    /// volume ever minted.
+    var children: [UInt64: Set<UInt64>] = [:]
+    var parent: [UInt64: UInt64] = [:]
     var next: UInt64 = 2
   }
   private let table = Mutex(Table())
+  /// Scale instrumentation, counting the host directory scans and node
+  /// table entries an operation visits. Scale tests read these to prove
+  /// enumeration and subtree mutation costs do not grow with the folder or
+  /// the volume's history; they are not part of the served contract.
+  let scale = ScaleCounters()
+  final class ScaleCounters: @unchecked Sendable {
+    private let counts = Mutex((scans: UInt64(0), visited: UInt64(0)))
+    var hostDirectoryScans: UInt64 { counts.withLock { $0.scans } }
+    var tableEntriesVisited: UInt64 { counts.withLock { $0.visited } }
+    func scanned() { counts.withLock { $0.scans += 1 } }
+    func visited(_ n: Int) { counts.withLock { $0.visited += UInt64(n) } }
+  }
+  /// Sorted directory listings by directory node id, each valid only for
+  /// the outside-change batch count it was read at. Server-originated
+  /// mutations drop the affected directory's entry eagerly; outside
+  /// changes drop validation when the watcher's batch count advances.
+  /// Where the host cannot watch the folder there is no truthful
+  /// invalidation and no caching: every step reads the host directory.
+  private struct Listing {
+    var names: [[UInt8]]
+    var batch: UInt64
+  }
+  private let listings = Mutex([UInt64: Listing]())
   /// The outside-change watcher, created on the first watch request. Once
   /// creation has failed the volume does not try again: a server that has
   /// nothing outside the kernel's mediation to report answers `unsupported`
@@ -100,25 +133,81 @@ public final class HostFolderVolume: @unchecked Sendable {
       t.next += 1
       t.paths[id] = path
       t.ids[path] = id
+      // Link into the parent index. Every insertion names a child of a
+      // node the volume resolved for this request, so the parent path is
+      // in the table; the root has no parent. Should a caller ever insert
+      // a path whose parent is absent the link is simply not made, and
+      // the subtree operations below then fall back to never having
+      // descendants to visit rather than corrupting the table.
+      if !path.isEmpty, let parentID = t.ids[Array(path.dropLast())] {
+        t.children[parentID, default: []].insert(id)
+        t.parent[id] = parentID
+      }
       return id
     }
   }
+  /// The ids of the subtree rooted at the node for `prefix` — itself
+  /// included — or nothing when `prefix` has no node. A node is in the
+  /// table exactly when its ancestors are, so descendants of a path with
+  /// no node cannot exist and the child index is exact.
+  private func subtree(_ prefix: [[UInt8]], in t: inout Table) -> [UInt64] {
+    guard let base = t.ids[prefix] else { return [] }
+    var members: [UInt64] = []
+    var stack = [base]
+    while let id = stack.popLast() {
+      members.append(id)
+      if let kids = t.children[id] { stack.append(contentsOf: kids) }
+    }
+    scale.visited(members.count)
+    return members
+  }
   private func forget(_ prefix: [[UInt8]]) {
     table.withLock { t in
-      for (id, p) in t.paths where p.starts(with: prefix) && id != Self.root {
+      let members = subtree(prefix, in: &t)
+      guard let victim = members.first else { return }
+      let victimParent = t.parent[victim]
+      for id in members {
+        if let p = t.paths[id] { t.ids[p] = nil }
         t.paths[id] = nil
-        t.ids[p] = nil
+        t.children[id] = nil
+        t.parent[id] = nil
+      }
+      if let victimParent {
+        t.children[victimParent]?.remove(victim)
+      }
+      listings.withLock { l in
+        for id in members { l[id] = nil }
       }
     }
   }
   private func move(_ from: [[UInt8]], _ to: [[UInt8]]) {
     forget(to)
     table.withLock { t in
-      for (id, p) in t.paths where p.starts(with: from) {
-        let moved = to + p.dropFirst(from.count)
+      let members = subtree(from, in: &t)
+      var moved: [(UInt64, [[UInt8]])] = []
+      for id in members {
+        guard let p = t.paths[id] else { continue }
         t.ids[p] = nil
-        t.paths[id] = moved
-        t.ids[moved] = id
+        moved.append((id, to + p.dropFirst(from.count)))
+      }
+      for (id, p) in moved {
+        t.paths[id] = p
+        t.ids[p] = id
+      }
+      // The index beneath the subtree root is unchanged — the tree moved
+      // whole — but the root itself now sits in its destination directory:
+      // detach it from its old parent's children and link it under the new
+      // one, exactly as a fresh insertion there would.
+      if let base = members.first {
+        if let oldParent = t.parent[base] {
+          t.children[oldParent]?.remove(base)
+        }
+        if let newParent = t.ids[Array(to.dropLast())] {
+          t.children[newParent, default: []].insert(base)
+          t.parent[base] = newParent
+        } else {
+          t.parent[base] = nil
+        }
       }
     }
   }
@@ -126,13 +215,14 @@ public final class HostFolderVolume: @unchecked Sendable {
   /// places, so every node beneath either keeps its identity.
   private func exchangePaths(_ x: [[UInt8]], _ y: [[UInt8]]) {
     table.withLock { t in
+      let xMembers = subtree(x, in: &t)
+      let yMembers = subtree(y, in: &t)
       var updates: [(UInt64, [[UInt8]])] = []
-      for (id, p) in t.paths {
-        if p.starts(with: x) {
-          updates.append((id, y + p.dropFirst(x.count)))
-        } else if p.starts(with: y) {
-          updates.append((id, x + p.dropFirst(y.count)))
-        }
+      for id in xMembers {
+        if let p = t.paths[id] { updates.append((id, y + p.dropFirst(x.count))) }
+      }
+      for id in yMembers {
+        if let p = t.paths[id] { updates.append((id, x + p.dropFirst(y.count))) }
       }
       for (id, _) in updates {
         if let p = t.paths[id] { t.ids[p] = nil }
@@ -140,6 +230,20 @@ public final class HostFolderVolume: @unchecked Sendable {
       for (id, moved) in updates {
         t.paths[id] = moved
         t.ids[moved] = id
+      }
+      // Each subtree's root traded places with the other's: relink both
+      // under the parent their new path sits in, as in `move`.
+      for (base, prefix) in [(xMembers.first, y), (yMembers.first, x)] {
+        guard let base else { continue }
+        if let oldParent = t.parent[base] {
+          t.children[oldParent]?.remove(base)
+        }
+        if let newParent = t.ids[Array(prefix.dropLast())] {
+          t.children[newParent, default: []].insert(base)
+          t.parent[base] = newParent
+        } else {
+          t.parent[base] = nil
+        }
       }
     }
   }
@@ -330,6 +434,42 @@ public final class HostFolderVolume: @unchecked Sendable {
     }
   }
 
+  // MARK: directory listings
+
+  /// The sorted names of directory `node` at `path`, reading the host
+  /// directory once and answering later steps from the cached listing
+  /// while nothing inside or outside the server can have changed it. The
+  /// wire's offset-indexed enumeration has no snapshot isolation across
+  /// steps — a name inserted by anyone between two steps legitimately
+  /// shifts the answers — so a cached listing is exactly as truthful as a
+  /// fresh scan provided it is dropped at every signal the host supplies:
+  /// server-originated mutations in that directory drop it eagerly, and
+  /// the watcher's batch count advancing drops it for any outside change.
+  /// A batch that arrives while the scan itself runs poisons the scan:
+  /// the answer is served but nothing is cached. Where the host cannot
+  /// watch the folder there is no such signal and every step scans.
+  private func listing(node: UInt64, path: [[UInt8]]) -> [[UInt8]]? {
+    guard let watcher = watcher() else { return names(path) }
+    let batch = watcher.batchCount
+    if let cached = listings.withLock({ $0[node] }), cached.batch == batch {
+      return cached.names
+    }
+    guard let scanned = names(path) else { return nil }
+    if watcher.batchCount == batch {
+      listings.withLock { $0[node] = Listing(names: scanned, batch: batch) }
+    }
+    return scanned
+  }
+
+  /// Drop the cached listings of directories the server itself changed,
+  /// so the very next enumeration step serves the mutation. Outside
+  /// changes need no eager drop: the watcher's batch count invalidates.
+  private func invalidateListings(_ nodes: UInt64...) {
+    listings.withLock { l in
+      for n in nodes { l[n] = nil }
+    }
+  }
+
   // MARK: requests
 
   private func le(_ v: UInt64) -> [UInt8] { (0..<8).map { UInt8(truncatingIfNeeded: v >> ($0 * 8)) } }
@@ -345,6 +485,7 @@ public final class HostFolderVolume: @unchecked Sendable {
   /// Names in `dir`, sorted, without `.` or `..`. Symbolic links are
   /// metadata-only entries here; including one never follows its target.
   private func names(_ dir: [[UInt8]]) -> [[UInt8]]? {
+    scale.scanned()
     let fd = openDir(dir[...])
     guard fd >= 0, let d = fdopendir(fd) else {
       if fd >= 0 { close(fd) }
@@ -420,7 +561,7 @@ public final class HostFolderVolume: @unchecked Sendable {
 
     case .readDirectory:
       guard r.input == 0, r.outputBytes > 0 else { return (.invalid, 0) }
-      guard let all = names(path) else { return (Self.status(errno), 0) }
+      guard let all = listing(node: r.node, path: path) else { return (Self.status(errno), 0) }
       guard r.offset < UInt64(all.count) else { return (.ok, 0) }
       let p = path + [all[Int(r.offset)]]
       guard let st = lstat(p) else { return (Self.status(errno), 0) }
@@ -550,6 +691,7 @@ public final class HostFolderVolume: @unchecked Sendable {
         return f >= 0
       }
       guard ok else { return (Self.status(errno), 0) }
+      invalidateListings(r.node)
       return reply(le(id(for: path + [n])))
 
     case .clone:
@@ -615,6 +757,7 @@ public final class HostFolderVolume: @unchecked Sendable {
         }
       }
       guard rc == 0 else { return (Self.status(errno), 0) }
+      invalidateListings(r.other)
       _ = id(for: destination + [n])
       return (.ok, 0)
 
@@ -641,6 +784,7 @@ public final class HostFolderVolume: @unchecked Sendable {
         }
       }
       guard created == 0 else { return (Self.status(errno), 0) }
+      invalidateListings(r.node)
       return reply(le(id(for: path + [linkName])))
 
     case .remove:
@@ -653,6 +797,7 @@ public final class HostFolderVolume: @unchecked Sendable {
       let rc = Self.cstr(n) { unlinkat(d, $0, Self.kind(st).dir ? AT_REMOVEDIR : 0) }
       // Symbolic links themselves are removed here; their target is never opened.
       guard rc == 0 else { return (Self.status(errno), 0) }
+      invalidateListings(r.node)
       forget(path + [n])
       return (.ok, 0)
 
@@ -707,6 +852,7 @@ public final class HostFolderVolume: @unchecked Sendable {
         if errno == EEXIST { return (.exists, 0) }
         return (Self.status(errno), 0)
       }
+      invalidateListings(r.node, r.other)
       if mode == .exchange { exchangePaths(from, dest) } else { move(from, dest) }
       return (.ok, 0)
 
