@@ -5,26 +5,44 @@ import Glibc
 #endif
 
 /// An IPv4 or IPv6 address and port, as Tarwin endpoints name peers.
+/// IPv6 scoped addresses carry their numeric zone (RFC 4007); zone zero
+/// is the unspecified zone. Zones are numeric because endpoint parsing
+/// never performs a lookup.
 public struct NetAddress: Hashable, Sendable, CustomStringConvertible {
   public enum Family: Sendable { case v4, v6 }
   public let family: Family
   /// 4 or 16 bytes, network order.
   public let bytes: [UInt8]
   public let port: UInt16
+  public let zone: UInt32
 
-  public init?(_ bytes: [UInt8], port: UInt16) {
+  public init?(_ bytes: [UInt8], port: UInt16, zone: UInt32 = 0) {
     guard bytes.count == 4 || bytes.count == 16 else { return nil }
     family = bytes.count == 4 ? .v4 : .v6
+    guard family == .v6 || zone == 0 else { return nil }
     self.bytes = bytes
     self.port = port
+    self.zone = zone
   }
-  /// Numeric text only ("127.0.0.1", "::1"); never a host-name lookup.
+  /// Numeric text only ("127.0.0.1", "::1", "fe80::1%3"); never a
+  /// host-name or interface-name lookup.
   public init?(_ text: String, port: UInt16) {
+    var addressText = text
+    var zone: UInt32 = 0
+    if let percent = text.firstIndex(of: "%") {
+      addressText = String(text[..<percent])
+      let zoneText = text[text.index(after: percent)...]
+      guard !zoneText.isEmpty, zoneText.allSatisfy({ $0 >= "0" && $0 <= "9" }),
+        let parsedZone = UInt32(zoneText)
+      else { return nil }
+      zone = parsedZone
+    }
     var a4 = in_addr(), a6 = in6_addr()
-    if inet_pton(AF_INET, text, &a4) == 1 {
+    if inet_pton(AF_INET, addressText, &a4) == 1 {
+      guard zone == 0 else { return nil }
       self.init(withUnsafeBytes(of: a4) { Array($0) }, port: port)
-    } else if inet_pton(AF_INET6, text, &a6) == 1 {
-      self.init(withUnsafeBytes(of: a6) { Array($0) }, port: port)
+    } else if inet_pton(AF_INET6, addressText, &a6) == 1 {
+      self.init(withUnsafeBytes(of: a6) { Array($0) }, port: port, zone: zone)
     } else {
       return nil
     }
@@ -37,9 +55,11 @@ public struct NetAddress: Hashable, Sendable, CustomStringConvertible {
       : NetAddress([UInt8](repeating: 0, count: 15) + [1], port: port)!
   }
 
-  /// IPv4-mapped IPv6 addresses are judged as the IPv4 address they carry.
+  /// Unscoped IPv4-mapped IPv6 addresses are judged as the IPv4 address
+  /// they carry. A mapped address with a zone stays IPv6: dropping the
+  /// scope would make two different peers compare equal.
   public var unmapped: NetAddress {
-    guard family == .v6, bytes[0..<10].allSatisfy({ $0 == 0 }), bytes[10] == 0xff,
+    guard family == .v6, zone == 0, bytes[0..<10].allSatisfy({ $0 == 0 }), bytes[10] == 0xff,
       bytes[11] == 0xff
     else { return self }
     return NetAddress(Array(bytes[12...]), port: port)!
@@ -59,7 +79,8 @@ public struct NetAddress: Hashable, Sendable, CustomStringConvertible {
     _ = bytes.withUnsafeBytes {
       inet_ntop(family == .v4 ? AF_INET : AF_INET6, $0.baseAddress, &buf, 64)
     }
-    let host = String(decoding: buf.prefix { $0 != 0 }.map { UInt8(bitPattern: $0) }, as: UTF8.self)
+    var host = String(decoding: buf.prefix { $0 != 0 }.map { UInt8(bitPattern: $0) }, as: UTF8.self)
+    if family == .v6, zone != 0 { host += "%\(zone)" }
     return family == .v4 ? "\(host):\(port)" : "[\(host)]:\(port)"
   }
 
@@ -82,6 +103,7 @@ public struct NetAddress: Hashable, Sendable, CustomStringConvertible {
     #endif
     s.sin6_family = sa_family_t(AF_INET6)
     s.sin6_port = port.bigEndian
+    s.sin6_scope_id = zone
     withUnsafeMutableBytes(of: &s.sin6_addr) { $0.copyBytes(from: bytes) }
     return withUnsafePointer(to: &s) {
       $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { body($0, socklen_t(MemoryLayout<sockaddr_in6>.size)) }
@@ -95,7 +117,8 @@ public struct NetAddress: Hashable, Sendable, CustomStringConvertible {
     case AF_INET6:
       let s = UnsafeRawPointer(storage).load(as: sockaddr_in6.self)
       self.init(
-        withUnsafeBytes(of: s.sin6_addr) { Array($0) }, port: UInt16(bigEndian: s.sin6_port))
+        withUnsafeBytes(of: s.sin6_addr) { Array($0) }, port: UInt16(bigEndian: s.sin6_port),
+        zone: s.sin6_scope_id)
     default: return nil
     }
   }
@@ -116,6 +139,9 @@ public struct NetPrefix: Hashable, Sendable {
   public func contains(_ address: NetAddress) -> Bool {
     let a = address.unmapped
     guard a.family == base.family else { return false }
+    // A scoped prefix names exactly its zone. An unscoped link prefix spans
+    // every zone, which is what makes fe80::/10 usable as a filter rule.
+    if base.zone != 0, a.zone != base.zone { return false }
     var bits = length
     for i in 0..<a.bytes.count where bits > 0 {
       let m: UInt8 = bits >= 8 ? 0xff : ~(0xff >> UInt8(bits))
