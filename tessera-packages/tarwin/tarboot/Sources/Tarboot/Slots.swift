@@ -1,6 +1,6 @@
 // The caller authenticates both slot records and persists a changed selection
 // atomically before entry. Recovery is independently verified, never a shell.
-public struct SlotState {
+public struct SlotState: Equatable, Sendable {
   public var tries: UInt8
   public var confirmed: Bool
 
