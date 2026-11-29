@@ -311,6 +311,20 @@ final class ThreadManagementTests: XCTestCase {
     XCTAssertNil(kernel.state.lock.withLock { kernel.state.processes[process] })
   }
 
+  func testInjectedFaultDoesNotRetireStoppedKernelState() throws {
+    let kernel = try boot()
+    defer { kernel.shutdown() }
+    let process = kernel.createKernelProcess(name: "fault-after-stop")
+    let victim = try XCTUnwrap(seedThread(kernel, process))
+    let registration = try XCTUnwrap(registration(kernel, victim.thread))
+    kernel.state.lock.withLock { kernel.state.stopped = true }
+    kernel.injectException(process: process, kind: .badAccess)
+    kernel.state.lock.withLock {
+      XCTAssertNotNil(kernel.state.processes[process])
+      XCTAssertFalse(registration.terminated)
+    }
+  }
+
   func testFatalExceptionRetiresOnlyAfterHostTermination() throws {
     let kernel = try boot()
     defer { kernel.shutdown() }
@@ -474,6 +488,30 @@ final class ThreadManagementTests: XCTestCase {
     kernel.state.lock.withLock {
       XCTAssertTrue(kernel.state.stopped)
       XCTAssertNotNil(kernel.state.processes[process])
+    }
+  }
+
+  func testHostedRealtimeIsRejectedWithoutMutatingPolicy() throws {
+    let kernel = try boot()
+    defer { kernel.shutdown() }
+    let process = kernel.createKernelProcess(name: "unsupported-hosted-realtime")
+    setRealtimeGrant(kernel, process, true)
+    let victim = try XCTUnwrap(seedThread(kernel, process))
+    let registration = try XCTUnwrap(registration(kernel, victim.thread))
+    let task = SpawnedTask(pid: 1, ports: KernelTaskPorts(commandSend: 0, gateReceive: 0, taskControl: 0))
+    try kernel.state.lock.withLock {
+      let record = try XCTUnwrap(kernel.state.processes[process])
+      record.hosted = try HostedTaskInstance(task: task) { _ in }
+    }
+    let result = call(kernel, process, 0, TarwinCall.threadSetRealtime,
+      [victim.handle, 1_000_000, 500_000, 500_000])
+    XCTAssertEqual(result.code, 10)
+    kernel.state.lock.withLock {
+      XCTAssertEqual(registration.qos, 2)
+      XCTAssertNil(registration.realtimePolicy)
+      XCTAssertEqual(kernel.state.schedulerHeart.cpu.deadlineUsedPpb, 0)
+      XCTAssertFalse(kernel.state.stopped)
+      kernel.state.hostedProcessReaped(process, task: task)
     }
   }
   #endif

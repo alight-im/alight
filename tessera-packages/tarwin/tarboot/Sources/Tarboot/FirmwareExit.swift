@@ -41,6 +41,8 @@ public enum FirmwareExit {
     private let handles: LocateHandles?
     private enum Measurement { case notAttempted, stopped, complete, captured }
     private var measurement: Measurement = .notAttempted
+    private var capturedLogBase: UInt64 = 0
+    private var capturedLogLength: UInt64 = 0
     private let allocate: Allocate?
     private let release: Release?
     private let getMap: GetMap
@@ -238,17 +240,22 @@ public enum FirmwareExit {
 
     /// Take an immutable copy of the primary TCG2 log after both extensions.
     /// Capture failure is terminal. The caller pins these dedicated pages
-    /// through exit and publication; the final table may grow until exit.
+    /// disjoint from map and region scratch through exit and publication;
+    /// the final table may grow until exit.
     @unsafe public mutating func captureEventLog(storage: borrowing LoaderPages,
       map: UnsafeMutableRawBufferPointer, into regions: inout UnsafeMutableBufferPointer<FirmwareRegion>
     ) -> PendingFirmwareLog? {
       guard measurement == .complete else { return nil }
       measurement = .stopped
-      guard let locate, let tables = tableLocations(system), let tcg = FirmwareTCG.open(locate),
+      guard disjointFirmwareLogBuffers(
+        base: storage.base, length: storage.length, map: map, regions: UnsafeBufferPointer(regions)),
+        let locate, let tables = tableLocations(system), let tcg = FirmwareTCG.open(locate),
         let (base,last) = tcg.logExtent(), let (count,_) = snapshot(map:map,into:&regions),
         let result = PendingFirmwareLog(base:base,last:last,final:tables.finalEvents,
           storage:storage,regions:UnsafeBufferPointer(rebasing:regions[..<count])) else { return nil }
       measurement = .captured
+      capturedLogBase = storage.base
+      capturedLogLength = storage.length
       return result
     }
 
@@ -325,7 +332,10 @@ public enum FirmwareExit {
       let mapSize = UInt(map.count)
       let regionSize = UInt(regions.count * MemoryLayout<FirmwareRegion>.stride)
       guard mapSize <= UInt.max - mapStart, regionSize <= UInt.max - regionStart,
-        mapStart + mapSize <= regionStart || regionStart + regionSize <= mapStart
+        mapStart + mapSize <= regionStart || regionStart + regionSize <= mapStart,
+        measurement != .captured || disjointFirmwareLogBuffers(
+          base: capturedLogBase, length: capturedLogLength, map: map,
+          regions: UnsafeBufferPointer(regions))
       else { return nil }
       var size = UInt(map.count)
       var key: UInt = 0

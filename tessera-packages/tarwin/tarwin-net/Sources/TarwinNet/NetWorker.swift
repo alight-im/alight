@@ -89,6 +89,10 @@ public final class NetWorker {
     self.interfaceName = interfaceName
     self.fastOpenKeys = fastOpenKeys
     self.fastOpenCookieLifetime = fastOpenCookieLifetime
+    pump.automaticSessions = true
+    pump.sessionEntropy = {
+      (UInt64(entropy().0) << 32) | UInt64(entropy().0)
+    }
   }
 
   // MARK: - submission seam (syscall-handler side)
@@ -129,6 +133,7 @@ public final class NetWorker {
   /// while streams enter endpoint-independent close so accepted bytes can
   /// drain under TCP's normal timers.
   public func destroyEndpoint(koid: UInt64) {
+    adoptSession(for: koid)
     let binding = endpoints[koid]
     let linger = lingerEndpoints[koid] ?? 0
     switch binding {
@@ -456,6 +461,7 @@ public final class NetWorker {
 
   /// Session id of a stream endpoint, when multipath adopted one.
   public func streamSession(of koid: UInt64) -> UInt64? {
+    adoptSession(for: koid)
     guard case .stream(_, let session)? = endpoints[koid] else { return nil }
     return session ?? nil
   }
@@ -481,9 +487,12 @@ public final class NetWorker {
   /// plain streams write connection-level. Returns bytes accepted.
   @discardableResult
   public func writeStream(_ koid: UInt64, _ bytes: ArraySlice<UInt8>, at now: UInt64) -> Int {
+    adoptSession(for: koid)
     guard case .stream(let connection, let session)? = endpoints[koid] else { return 0 }
     if let session {
-      return pump.writeSession(session, bytes) ? bytes.count : 0
+      guard pump.writeSession(session, bytes) else { return 0 }
+      _ = pump.serviceSession(session, at: now, publish: { self.publishEgress($0) })
+      return bytes.count
     }
     return pump.write(connection, bytes, at: now) { self.publishEgress($0) }
   }
@@ -491,6 +500,7 @@ public final class NetWorker {
   /// Read from an endpoint stream. Returns empty for unknown or
   /// non-stream endpoints, never nil: absence of data is ordinary.
   public func readStream(_ koid: UInt64, upTo limit: Int, at now: UInt64) -> [UInt8] {
+    adoptSession(for: koid)
     guard case .stream(let connection, let session)? = endpoints[koid] else { return [] }
     if let session { return pump.readSession(session, upTo: limit) }
     var out: [UInt8] = []
@@ -507,6 +517,7 @@ public final class NetWorker {
   /// outlive its initial subflow; its DATA_FIN, not a subflow FIN, marks
   /// the end of the connection-level receive stream.
   public func streamState(_ koid: UInt64) -> TcpState? {
+    adoptSession(for: koid)
     guard case .stream(let connection, let session)? = endpoints[koid] else { return nil }
     let initial = pump.state(of: connection)
     guard let session else { return initial }
@@ -531,6 +542,7 @@ public final class NetWorker {
   /// Readiness polling must never consume — waiters repeat this question
   /// until the answer or the state changes.
   public func streamReadable(_ koid: UInt64) -> Int {
+    adoptSession(for: koid)
     guard case .stream(let connection, let session)? = endpoints[koid] else { return 0 }
     if let session { return pump.sessionReadable(session) }
     return pump.withConnectionAccess(connection) { $0.readable } ?? 0
@@ -544,6 +556,7 @@ public final class NetWorker {
   /// the stream accepts bytes right now; datagram endpoints always.
   /// peerClosed: reset/timeout/close observed on the endpoint.
   public func endpointSignals(_ koid: UInt64) -> UInt32 {
+    adoptSession(for: koid)
     let readable: UInt32 = 1 << 0, writable: UInt32 = 1 << 1, peerClosed: UInt32 = 1 << 2
     guard let binding = endpoints[koid] else { return peerClosed }
     switch binding {
@@ -593,6 +606,7 @@ public final class NetWorker {
   /// granularity), terminal states are Closed. Session-bound streams report
   /// session-surface byte counters rather than any subflow's TCP counters.
   public func endpointInfo(_ koid: UInt64) -> [UInt8]? {
+    adoptSession(for: koid)
     guard let binding = endpoints[koid] else { return nil }
     let meta = endpointMeta[koid] ?? (0, 0)
     var state: UInt32 = 0
@@ -670,8 +684,13 @@ public final class NetWorker {
   /// Finish the sending side of a stream endpoint.
   @discardableResult
   public func finishStream(_ koid: UInt64, at now: UInt64) -> Bool {
+    adoptSession(for: koid)
     guard case .stream(let connection, let session)? = endpoints[koid] else { return false }
-    if let session { return pump.finishSession(session) }
+    if let session {
+      guard pump.finishSession(session) else { return false }
+      _ = pump.serviceSession(session, at: now, publish: { self.publishEgress($0) })
+      return true
+    }
     return pump.finish(connection, at: now) { self.publishEgress($0) }
   }
 
@@ -1131,6 +1150,7 @@ public final class NetWorker {
   /// single-path stream is exactly its one connection. Unbound endpoints
   /// use the stored values when connect constructs the path.
   private func applyPathEmission(_ koid: UInt64) {
+    adoptSession(for: koid)
     guard case .stream(let connection, let session)? = endpoints[koid] else { return }
     let hops = hopLimits[koid] ?? 64
     let dscp = dscpMarks[koid] ?? 0
@@ -1342,6 +1362,7 @@ public final class NetWorker {
   /// endpoint surface. State uses the live session when the leading
   /// connection has failed.
   public func endpointInfo(of koid: UInt64) -> EndpointInfoSnapshot? {
+    adoptSession(for: koid)
     guard let binding = endpoints[koid] else { return nil }
     switch binding {
     case .unbound:
@@ -1421,6 +1442,8 @@ public final class NetWorker {
         accept: { self.promotions.append((connection: $0, listener: $1)) }, datagramPermit: datagramPermit, publish: publish)
     }
 
+    for koid in Array(endpoints.keys) { adoptSession(for: koid) }
+
     // 2. timers: retransmission, persist, TLP, keepalive, cork, sessions.
     pump.expire(at: now, publish: publish)
     serviceClosingStreams(at: now)
@@ -1440,6 +1463,8 @@ public final class NetWorker {
         permit: permit, initial: entropy, canPromote: { true },
         accept: { self.promotions.append((connection: $0, listener: $1)) }, datagramPermit: datagramPermit, publish: publish)
     }
+
+    for koid in Array(endpoints.keys) { adoptSession(for: koid) }
 
     // 5. readiness: endpoints whose signals moved report through the
     //    sink. Delivery after loopback so one pass settles input before
