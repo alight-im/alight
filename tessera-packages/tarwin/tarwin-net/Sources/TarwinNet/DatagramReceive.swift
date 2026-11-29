@@ -113,14 +113,14 @@ public struct DatagramReceive: ~Copyable {
         let message = mailbox.message(at: 0)
         (packet.result0, packet.aux) = target.copy(message, interface: mailbox.interface)
         packet.result1 = mailbox.receiveTimestamps ? message.receivedAt : 0
-        if !peek { mailbox.dequeue() }
+        if !peek { mailbox.dequeue(deliveredBytes: Int(packet.result0)) }
       case .many(let dest, let records):
         let n = min(dest.count, mailbox.count)
         for i in 0..<n {
           let result = dest[i].copy(mailbox.message(at: peek ? i : 0), interface: mailbox.interface)
           storeNetScalar(result.bytes, bytes: 8, at: i * 56 + 48, in: records)
           storeNetScalar(result.flags, bytes: 4, at: i * 56 + 12, in: records)
-          if !peek { mailbox.dequeue() }
+          if !peek { mailbox.dequeue(deliveredBytes: Int(result.bytes)) }
         }
         packet.result0 = UInt64(n)
       }

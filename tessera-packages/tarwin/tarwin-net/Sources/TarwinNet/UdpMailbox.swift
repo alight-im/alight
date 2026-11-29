@@ -45,6 +45,11 @@ public final class UdpMailbox: EndpointPayload {
   /// are recorded only while this socket option is enabled.
   public var receiveErrorQueue = false
   public private(set) var closed = false, count = 0, bytesQueued = 0
+  /// EndpointInfo payload counters. bytesSent is application payload the
+  /// endpoint accepted for transmission; bytesReceived is payload actually
+  /// delivered by a non-peek receive operation. Queue admission alone and
+  /// close-time drops count neither.
+  public private(set) var bytesSent: UInt64 = 0, bytesReceived: UInt64 = 0
   /// MSG_MORE accumulation: fragments share one fixed destination and are
   /// emitted as one datagram by the first fragment without More.
   var corked: (destination: [UInt8], port: UInt16, payload: [UInt8])?
@@ -108,13 +113,16 @@ public final class UdpMailbox: EndpointPayload {
     precondition(offset >= 0 && offset < count)
     return slots[(head + offset) % slots.count]!
   }
-  func dequeue() {
+  func dequeue(deliveredBytes: Int? = nil) {
     precondition(count > 0)
+    if let deliveredBytes { bytesReceived += UInt64(deliveredBytes) }
     bytesQueued -= slots[head]!.bytes.count
     slots[head] = nil
     head = (head + 1) % slots.count
     count -= 1
   }
+  func noteSent(bytes: Int) { bytesSent += UInt64(bytes) }
+  func noteReceived(bytes: Int) { bytesReceived += UInt64(bytes) }
   public func close() {
     closed = true
     while count != 0 { dequeue() }
