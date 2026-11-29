@@ -63,6 +63,75 @@ private func withMemorySpace(
   #expect(memoryObjectPageLimit(pageSize: 8192) == nil)
 }
 
+@Test func frameBytesAreZeroedWhenAllocatedNotWhenReservedOrReleased() {
+  // Boot cannot afford to erase all of RAM while the physical-memory
+  // allocator is being constructed, and a free path that erases again makes
+  // every reclamation pay for what allocation already guarantees. Free-frame
+  // bytes are unreachable storage; the security boundary is the exact zero
+  // fill before a frame becomes object backing again.
+  let pageSlots = 10
+  let reserveCount = 2
+  var objectSlots = [MemoryObjectRecord](repeating: MemoryObjectRecord(), count: 1)
+  var entrySlots = [MemoryObjectPage](repeating: MemoryObjectPage(), count: 1)
+  var pageMetadata = [MemoryPageSlot](repeating: MemoryPageSlot(), count: pageSlots)
+  var memoryIndex = MemoryObjectSpaceIndex()
+  var reserveWords = [UInt64](repeating: 0, count: (pageSlots + 63) / 64)
+  for page in (pageSlots - reserveCount)..<pageSlots {
+    reserveWords[page / 64] |= UInt64(1) << UInt64(page % 64)
+  }
+  let backing = UnsafeMutableRawPointer.allocate(byteCount: pageSlots * 4096, alignment: 4096)
+  backing.initializeMemory(as: UInt8.self, repeating: 0xa5, count: pageSlots * 4096)
+  defer { backing.deallocate() }
+
+  objectSlots.withUnsafeMutableBufferPointer { objects in
+    entrySlots.withUnsafeMutableBufferPointer { entries in
+      pageMetadata.withUnsafeMutableBufferPointer { pages in
+        reserveWords.withUnsafeBufferPointer { reserve in
+          let bytes = UnsafeMutableRawBufferPointer(start: backing, count: pageSlots * 4096)
+          guard let space = MemoryObjectSpace(
+            objects: objects, entries: entries, pages: pages, bytes: bytes,
+            index: &memoryIndex, pageCapacity: 1, pageSize: 4096,
+            contiguousReserve: reserve)
+          else {
+            Issue.record("frame zeroing space")
+            return
+          }
+
+          let reserveOffset = 8 * 4096
+          #expect(backing.load(fromByteOffset: 0, as: UInt8.self) == 0xa5)
+          #expect(backing.load(fromByteOffset: reserveOffset, as: UInt8.self) == 0xa5)
+
+          guard let contiguous = space.create(kind: .contiguous, pages: 1) else {
+            Issue.record("contiguous allocation")
+            return
+          }
+          #expect(space.info(contiguous)?.physicalBase == UInt64(reserveOffset))
+          #expect(backing.load(fromByteOffset: reserveOffset, as: UInt8.self) == 0)
+
+          var byte: UInt8 = 0x7c
+          let written = withUnsafeBytes(of: &byte) {
+            space.write(contiguous, offset: 0, from: $0)
+          }
+          #expect(written)
+          #expect(backing.load(fromByteOffset: reserveOffset, as: UInt8.self) == 0x7c)
+          let destroyed = space.destroy(contiguous)
+          #expect(destroyed)
+          #expect(backing.load(fromByteOffset: reserveOffset, as: UInt8.self) == 0x7c)
+
+          guard let reused = space.create(kind: .contiguous, pages: 1) else {
+            Issue.record("contiguous reallocation")
+            return
+          }
+          #expect(space.info(reused)?.physicalBase == UInt64(reserveOffset))
+          #expect(backing.load(fromByteOffset: reserveOffset, as: UInt8.self) == 0)
+          let reusedDestroyed = space.destroy(reused)
+          #expect(reusedDestroyed)
+        }
+      }
+    }
+  }
+}
+
 @Test func allocatorIndexesSurviveFragmentedLifecycleAtScale() {
   var objectSlots = [MemoryObjectRecord](repeating: MemoryObjectRecord(), count: 600)
   var entrySlots = [MemoryObjectPage](repeating: MemoryObjectPage(), count: 600)
