@@ -149,6 +149,32 @@ final class DriverTests: XCTestCase {
     rig.assertClean()
   }
 
+  func testNetworkControlKeepsSixteenBitBlocksWhenBothFormatsExist() throws {
+    var options = SimulatedNetworkAdapter.Options()
+    options.formats = 3
+    let rig = try readyRig(options)
+    XCTAssertFalse(rig.adapter.blockFormat32)
+    XCTAssertEqual(rig.adapter.formatSelections, [0])
+    try roundTrip(rig, [frame(240, seed: 800)])
+    XCTAssertEqual(rig.adapter.sent, [frame(240, seed: 800)])
+    rig.assertClean()
+  }
+
+  func testNetworkControlSelectsThirtyTwoBitBlocksWhenSixteenIsUnavailable() throws {
+    var options = SimulatedNetworkAdapter.Options()
+    options.formats = 2
+    let rig = try readyRig(options)
+    XCTAssertTrue(rig.adapter.blockFormat32)
+    XCTAssertEqual(rig.adapter.formatSelections, [1])
+    let frames = (0..<24).map { frame(80 + $0 * 47, seed: 900 + $0) }
+    try roundTrip(rig, frames)
+    XCTAssertEqual(rig.adapter.sent, frames)
+    let incoming = (0..<12).map { frame(120 + $0 * 59, seed: 1100 + $0) }
+    incoming.forEach(rig.adapter.receive)
+    XCTAssertEqual(try take(rig, incoming.count), incoming)
+    rig.assertClean()
+  }
+
   func testNetworkControlKeepsToAwkwardBlockRules() throws {
     var options = SimulatedNetworkAdapter.Options()
     options.outMaxBytes = 2048
