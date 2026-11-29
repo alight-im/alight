@@ -111,6 +111,38 @@ private struct RootTestPort: TpmPort {
 }
 
 @available(macOS 26, *)
+@Test func snapshotRootMustMatchAuthenticatedExpectation() {
+  let spec = Array("Spec ID Event03".utf8) + [0] + [0,0,0,0,0,2,0,2,1,0,0,0,11,0,32,0,0]
+  var header = [UInt8](repeating: 0, count: 32)
+  header[4] = 3
+  header[28] = UInt8(spec.count)
+  header += spec
+  var log = header + [UInt8](repeating: 0xa5, count: 100)
+  let original = log
+  let initial = InlineArray<32, UInt8>(repeating: 0)
+  let expected = InlineArray<32, UInt8>(repeating: 0x11)
+  let next = extendSHA256PCR(previous: initial, event: expected)
+  var port = RootTestPort(
+    pcr: 11, digest: [UInt8](repeating: 0x11, count: 32),
+    before: [UInt8](repeating: 0, count: 32), after: (0..<32).map { next[$0] }, fault: 0)
+  var state = MeasurementLog(used: UInt64(header.count), stopped: false)
+  log.withUnsafeMutableBytes {
+    #expect(!measureSystemSnapshotRoot(
+      expected: expected, observed: .init(repeating: 0x12), initialPCR: initial,
+      port: &port, state: &state, log: $0, label: "snapshot"))
+  }
+  #expect(state.stopped && state.used == UInt64(header.count))
+  #expect(port.codes.isEmpty && log == original)
+  state = MeasurementLog(used: UInt64(header.count), stopped: false)
+  log.withUnsafeMutableBytes {
+    #expect(measureSystemSnapshotRoot(
+      expected: expected, observed: expected, initialPCR: initial,
+      port: &port, state: &state, log: $0, label: "snapshot"))
+  }
+  #expect(port.codes == [0x17e, 0x182, 0x17e] && !state.stopped)
+}
+
+@available(macOS 26, *)
 @Test func softRebootMeasuresTheExactBootSetBytes() {
   let spec = Array("Spec ID Event03".utf8) + [0] + [0,0,0,0,0,2,0,2,1,0,0,0,11,0,32,0,0]
   var header = [UInt8](repeating: 0, count: 32)

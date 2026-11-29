@@ -631,9 +631,9 @@ public struct TcpConnection: ~Copyable {
     mpSendIdsn = localIdsn
     mpRecvIdsn = peerIdsn
     mpChecksum = checksum
-    mpRecvTip = peerIdsn
-    mpSendAcked = localIdsn
-    mpPlane = MpReceivePlane(idsn: peerIdsn)
+    mpRecvTip = peerIdsn &+ 1
+    mpSendAcked = localIdsn &+ 1
+    mpPlane = MpReceivePlane(idsn: peerIdsn &+ 1)
   }
   /// Passive arming runs in the accepted init, not at establish — accepted
   /// connections are born established and never pass through it. The
@@ -646,15 +646,15 @@ public struct TcpConnection: ~Copyable {
     mpSendIdsn = localIdsn
     mpRecvIdsn = peerIdsn
     mpChecksum = checksum
-    mpRecvTip = peerIdsn
-    mpSendAcked = localIdsn
-    mpPlane = MpReceivePlane(idsn: peerIdsn)
+    mpRecvTip = peerIdsn &+ 1
+    mpSendAcked = localIdsn &+ 1
+    mpPlane = MpReceivePlane(idsn: peerIdsn &+ 1)
   }
   /// Connection-level sequence of a subflow position, linear on the first
   /// subflow. nil when not capable.
   private func mpDsn(forSubflowSeq seq: UInt32) -> UInt64? {
     guard mpSendIdsn != 0 else { return nil }
-    let low = UInt32(truncatingIfNeeded: mpSendIdsn &+ UInt64(seq &- mpSendBase))
+    let low = UInt32(truncatingIfNeeded: mpSendIdsn &+ 1 &+ UInt64(seq &- mpSendBase))
     return expandDss32(UInt64(low), reference: mpSendAcked)
   }
   /// The DSS option bytes for an outgoing segment: mapping when it carries
@@ -787,7 +787,7 @@ public struct TcpConnection: ~Copyable {
     // subflows we do not have — out of scope for this plane, ignored.
     guard ssn == p.sequence &- mpRecvBase &+ 1 else { return }
     let fullDsn = flags & DssOption.flagDsn64 != 0 ? dsn : expandDss32(dsn, reference: mpRecvTip)
-    guard UInt32(truncatingIfNeeded: fullDsn &- mpRecvIdsn) == ssn &- 1 else { return }
+    guard UInt32(truncatingIfNeeded: fullDsn &- mpRecvIdsn &- 1) == ssn &- 1 else { return }
     guard dss.dataLevelLength != nil else { return }
     // The connection plane ingests only bytes the subflow accepted in
     // order: drops, PAWS rejects and overlaps never data-acknowledge.
@@ -848,9 +848,9 @@ public struct TcpConnection: ~Copyable {
     mpSendIdsn = localIdsn
     mpRecvIdsn = peerIdsn
     mpChecksum = checksum
-    mpRecvTip = peerIdsn
-    mpSendAcked = localIdsn
-    mpPlane = MpReceivePlane(idsn: peerIdsn)
+    mpRecvTip = peerIdsn &+ 1
+    mpSendAcked = localIdsn &+ 1
+    mpPlane = MpReceivePlane(idsn: peerIdsn &+ 1)
     return true
   }
   /// Passive-side arming of a joined subflow: the listener validated the
@@ -862,9 +862,9 @@ public struct TcpConnection: ~Copyable {
     mpSendIdsn = localIdsn
     mpRecvIdsn = peerIdsn
     mpChecksum = checksum
-    mpRecvTip = peerIdsn
-    mpSendAcked = localIdsn
-    mpPlane = MpReceivePlane(idsn: peerIdsn)
+    mpRecvTip = peerIdsn &+ 1
+    mpSendAcked = localIdsn &+ 1
+    mpPlane = MpReceivePlane(idsn: peerIdsn &+ 1)
     return true
   }
   /// Join handshake outcome for composition/tests.

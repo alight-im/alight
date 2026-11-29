@@ -5,8 +5,8 @@ import XCTest
 final class TcpDssTests: XCTestCase {
   private let clientKey: UInt64 = 0x1111_2222_3333_4444
   private let serverKey: UInt64 = 0xaaaa_bbbb_cccc_dddd
-  private var clientIdsn: UInt64 { mptcpIdsn(clientKey, sha256: TarwinNet.sha256) }
-  private var serverIdsn: UInt64 { mptcpIdsn(serverKey, sha256: TarwinNet.sha256) }
+  private var clientIdsn: UInt64 { mptcpIdsn(clientKey, sha256: TarwinNet.sha256) &+ 1 }
+  private var serverIdsn: UInt64 { mptcpIdsn(serverKey, sha256: TarwinNet.sha256) &+ 1 }
 
   private final class Box {
     var connection: TcpConnection?

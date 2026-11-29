@@ -72,8 +72,8 @@ public struct MpPipe {
 
   public init(session: MpSession) {
     self.session = session
-    scheduler = MpScheduler(idsn: session.localIdsn)
-    plane = MpReceivePlane(idsn: session.peerIdsn)
+    scheduler = MpScheduler(idsn: session.localIdsn &+ 1)
+    plane = MpReceivePlane(idsn: session.peerIdsn &+ 1)
   }
 
   /// Register one established subflow. Composition must already have put

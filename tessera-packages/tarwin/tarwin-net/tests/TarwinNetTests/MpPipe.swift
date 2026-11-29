@@ -5,8 +5,8 @@ import XCTest
 final class MpPipeTests: XCTestCase {
   private let clientKey: UInt64 = 0x1111_2222_3333_4444
   private let serverKey: UInt64 = 0xaaaa_bbbb_cccc_dddd
-  private var clientIdsn: UInt64 { mptcpIdsn(clientKey, sha256: TarwinNet.sha256) }
-  private var serverIdsn: UInt64 { mptcpIdsn(serverKey, sha256: TarwinNet.sha256) }
+  private var clientIdsn: UInt64 { mptcpIdsn(clientKey, sha256: TarwinNet.sha256) &+ 1 }
+  private var serverIdsn: UInt64 { mptcpIdsn(serverKey, sha256: TarwinNet.sha256) &+ 1 }
 
   private func openExternal() -> TcpConnection? {
     let synAckBody = MpCapable(
@@ -354,7 +354,7 @@ final class MpPipeTests: XCTestCase {
     XCTAssertGreaterThan(bufferedBefore, 0)
     _ = pipe.service(subflow: 1, connection: &c, at: 3, limit: 1000) { _ in true }
     // peer's answer: a pure ACK whose DSS data-ack covers the chunk
-    let clientIdsn = mptcpIdsn(clientKey, sha256: TarwinNet.sha256)
+    let clientIdsn = mptcpIdsn(clientKey, sha256: TarwinNet.sha256) &+ 1
     let dss = DssOption(
       dataAck: clientIdsn &+ 100, dataSequence: nil, subflowSequence: nil,
       dataLevelLength: nil, checksum: nil, dataFin: false)
@@ -376,7 +376,7 @@ final class MpPipeTests: XCTestCase {
     pipe.addSubflow(1, mss: 1000)
     XCTAssertTrue(pipe.write([UInt8](repeating: 7, count: 100)))
     XCTAssertEqual(pipe.service(subflow: 1, connection: &c, at: 3, limit: 1000) { _ in true }, 100)
-    let clientIdsn = mptcpIdsn(clientKey, sha256: TarwinNet.sha256)
+    let clientIdsn = mptcpIdsn(clientKey, sha256: TarwinNet.sha256) &+ 1
     for (dataAck, tcpAck, now) in [
       (clientIdsn &+ 1000, UInt32(1001), UInt64(5)),
       (clientIdsn &+ 100, UInt32(1101), UInt64(6)),
@@ -597,7 +597,7 @@ final class MpPipeTests: XCTestCase {
     pipe.addSubflow(1, mss: 1000, first: true)
     XCTAssertTrue(pipe.write([UInt8](repeating: 7, count: 100)[...]))
     _ = pipe.service(subflow: 1, connection: &c, at: 3, limit: 1000) { _ in true }
-    let clientIdsn = mptcpIdsn(clientKey, sha256: TarwinNet.sha256)
+    let clientIdsn = mptcpIdsn(clientKey, sha256: TarwinNet.sha256) &+ 1
     let dss = DssOption(
       dataAck: clientIdsn &+ 100, dataSequence: nil, subflowSequence: nil,
       dataLevelLength: nil, checksum: nil, dataFin: false)
@@ -960,7 +960,7 @@ final class MpPipeTests: XCTestCase {
 
   func testStandaloneDataFinWaitsForTcpFinAcknowledgment() {
     guard var c = openExternal() else { return XCTFail("no connection") }
-    let dsn = mptcpIdsn(clientKey, sha256: TarwinNet.sha256)
+    let dsn = mptcpIdsn(clientKey, sha256: TarwinNet.sha256) &+ 1
     XCTAssertTrue(c.assignMapping(dsn: dsn, payloadBytes: 0, fin: true))
     XCTAssertTrue(c.finish(at: 3) { _ in true })
     let noProgress = tcpSegment(wire(71, [], flags: 16, ack: 1001, window: 60000))!
@@ -974,7 +974,7 @@ final class MpPipeTests: XCTestCase {
 
   func testDataFinWithPayloadOnlyNeedsPayloadTcpAcknowledgment() {
     guard var c = openExternal() else { return XCTFail("no connection") }
-    let dsn = mptcpIdsn(clientKey, sha256: TarwinNet.sha256)
+    let dsn = mptcpIdsn(clientKey, sha256: TarwinNet.sha256) &+ 1
     XCTAssertTrue(c.assignMapping(dsn: dsn, payloadBytes: 3, fin: true))
     XCTAssertEqual(c.write([1, 2, 3][...], at: 3) { _ in true }, 3)
     let ack = tcpSegment(wire(71, [], flags: 16, ack: 1004, window: 60000))!
