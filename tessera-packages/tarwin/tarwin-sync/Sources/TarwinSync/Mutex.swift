@@ -234,4 +234,10 @@ public struct KernelMutex: ~Copyable {
   public borrowing func currentInheritedContext() -> UInt64 {
     inheritedContext.load(ordering: .acquiring)
   }
+
+  /// Snapshot of the precedence currently inherited by the owner. Waiter
+  /// cancellation recomputes this value before the scheduler applies it.
+  public borrowing func currentInheritedPrecedence() -> UInt32 {
+    inheritedPrecedence.load(ordering: .acquiring)
+  }
 }
