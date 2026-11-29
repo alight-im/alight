@@ -83,6 +83,37 @@ let hypervisorBehaviorNames = Dictionary(
     ($0, keySuffixBehavior($0, prefix: "hv."))
   })
 
+// The virtual-machine and Android-integration catalogs are likewise one case
+// per independently observable behavior. Their evidence names are the stable
+// catalog suffixes; adding or renaming a catalog case without its sealed
+// behavior row is a wiring error the tests reject.
+private let tvmmBehaviorKeys = [
+  "tvmm.snapshot-restore", "tvmm.migration", "tvmm.hotplug", "tvmm.job-limits",
+  "tvmm.venus", "tvmm.tvgpu-kmetal", "tvmm.console", "tvmm.pci-msi-msix",
+  "tvmm.cpu-topology", "tvmm.direct-boot-tbib", "tvmm.secure-uefi-vtpm",
+  "tvmm.block-multiqueue", "tvmm.net-nat-bridge", "tvmm.rng", "tvmm.vsock",
+  "tvmm.input", "tvmm.audio", "tvmm.fs-grant-dax", "tvmm.iommu", "tvmm.balloon",
+  "tvmm.pmem", "tvmm.ptp", "tvmm.scanout-surfaces", "tvmm.snapshot-incremental",
+  "tvmm.cpu-hotplug", "tvmm.kmetal-context-grants", "tvmm.kmetal-clear-blit",
+  "tvmm.kmetal-ordered-release", "tvmm.kmetal-quarantine", "tvmm.mosaic-present-deadline",
+]
+
+private let androidBehaviorKeys = [
+  "android.per-window-surfaces", "android.grant-isolation", "android.input",
+  "android.clipboard", "android.notifications", "android.audio", "android.camera-grant",
+  "android.file-grant", "android.job-sandbox",
+]
+
+let tvmmBehaviorNames = Dictionary(
+  uniqueKeysWithValues: tvmmBehaviorKeys.map {
+    ($0, keySuffixBehavior($0, prefix: "tvmm."))
+  })
+
+let androidBehaviorNames = Dictionary(
+  uniqueKeysWithValues: androidBehaviorKeys.map {
+    ($0, keySuffixBehavior($0, prefix: "android."))
+  })
+
 let powerBehaviorNames = [
   "power.connected-standby": "connected-standby",
   "power.wake": "wake-sources",
@@ -192,3 +223,22 @@ func probeCoverageHealth(
     names: probeBehaviorNames, rowKind: "probe-behavior",
     health: "tarwin-probe-health")
 }
+
+func tvmmCoverageHealth(
+  root: String, ref: Reference, key: String, collection: UUID
+) -> CoverageHealth? {
+  singleBehaviorHealth(
+    root: root, ref: ref, key: key, collection: collection,
+    names: tvmmBehaviorNames, rowKind: "tvmm-behavior",
+    health: "tarwin-tvmm-health")
+}
+
+func androidCoverageHealth(
+  root: String, ref: Reference, key: String, collection: UUID
+) -> CoverageHealth? {
+  singleBehaviorHealth(
+    root: root, ref: ref, key: key, collection: collection,
+    names: androidBehaviorNames, rowKind: "android-behavior",
+    health: "tarwin-android-health")
+}
+
