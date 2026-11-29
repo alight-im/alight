@@ -2,18 +2,18 @@ import TarwinMM
 import Testing
 
 private func withMemorySpace(
-  objectCount: Int = 6, pageCapacity: Int = 4, pageSlots: Int = 9,
+  objectCount: Int = 6, pageCapacity: Int = 4, pageSlots: Int = 9, reserveCount: Int = 2,
   _ body: (borrowing MemoryObjectSpace) -> Void
 ) {
   var objectSlots = [MemoryObjectRecord](repeating: MemoryObjectRecord(), count: objectCount)
   var entrySlots = [MemoryObjectPage](repeating: MemoryObjectPage(), count: objectCount * pageCapacity)
   var pages = [MemoryPageSlot](repeating: MemoryPageSlot(), count: pageSlots)
   var reserveWords = [UInt64](repeating: 0, count: (pageSlots + 63) / 64)
-  for page in max(0, pageSlots - 2)..<pageSlots {
+  for page in max(0, pageSlots - reserveCount)..<pageSlots {
     reserveWords[page / 64] |= UInt64(1) << UInt64(page % 64)
   }
   var physicalWords = [UInt64](repeating: 0, count: (pageSlots + 63) / 64)
-  let physicalPage = pageSlots - 3
+  let physicalPage = pageSlots - reserveCount - 1
   physicalWords[physicalPage / 64] |= UInt64(1) << UInt64(physicalPage % 64)
   let backing = UnsafeMutableRawPointer.allocate(byteCount: pageSlots * 4096, alignment: 4096)
   defer { backing.deallocate() }
@@ -251,6 +251,50 @@ private func withMemorySpace(
     #expect(preservedRead && physicalByte[0] == 0x5a)
     let recreatedDestroyed = space.destroy(recreatedPhysical)
     #expect(recreatedDestroyed)
+  }
+}
+
+
+@Test func contiguousResizeExtendsInPlaceAndReleasesReserveTail() {
+  withMemorySpace(pageSlots: 12, reserveCount: 5) { space in
+    guard let contiguous = space.create(kind: .contiguous, pages: 2) else {
+      Issue.record("create contiguous")
+      return
+    }
+    #expect(space.info(contiguous)?.physicalBase == UInt64(7 * 4096))
+    let growThree = space.resize(contiguous, pages: 3)
+    #expect(growThree)
+    #expect(space.info(contiguous)?.physicalBase == UInt64(7 * 4096))
+    guard let blocker = space.create(kind: .contiguous, pages: 2) else {
+      Issue.record("create blocker")
+      return
+    }
+    #expect(space.info(blocker)?.physicalBase == UInt64(10 * 4096))
+    let blockedGrow = space.resize(contiguous, pages: 4)
+    #expect(!blockedGrow)
+    let blockerDestroyed = space.destroy(blocker)
+    #expect(blockerDestroyed)
+    let growFour = space.resize(contiguous, pages: 4)
+    #expect(growFour)
+    #expect(space.info(contiguous)?.physicalBase == UInt64(7 * 4096))
+
+    let pinned = space.pin(contiguous, pageRange: 3..<4)
+    #expect(pinned)
+    let pinnedShrink = space.resize(contiguous, pages: 3)
+    #expect(!pinnedShrink)
+    let unpinned = space.unpin(contiguous, pageRange: 3..<4)
+    #expect(unpinned)
+    let shrinkThree = space.resize(contiguous, pages: 3)
+    #expect(shrinkThree)
+    #expect(space.info(contiguous)?.pages == 3)
+    let shrinkZero = space.resize(contiguous, pages: 0)
+    #expect(shrinkZero)
+    #expect(space.info(contiguous)?.physicalBase == 0)
+    let regrow = space.resize(contiguous, pages: 2)
+    #expect(regrow)
+    #expect(space.info(contiguous)?.physicalBase == UInt64(7 * 4096))
+    let destroyed = space.destroy(contiguous)
+    #expect(destroyed)
   }
 }
 
