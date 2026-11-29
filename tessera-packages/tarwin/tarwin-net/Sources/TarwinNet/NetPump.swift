@@ -219,7 +219,7 @@ public final class NetPump {
   public func pump(_ id: UInt64, at now: UInt64, publish: (NetEgress) -> Bool) -> Bool {
     guard let ctx = egressContext(id) else { return false }
     if let binding = connectionSession[id], let box = sessions[binding.session],
-      box.pipe.hasPendingFailureReset(binding.subflow)
+      box.pipe.hasPendingReset(binding.subflow)
     {
       _ = table.withConnection(id) { conn in
         box.pipe.service(subflow: binding.subflow, connection: &conn, at: now, limit: 0) { bytes in
@@ -227,7 +227,7 @@ public final class NetPump {
         }
       }
       rearm(id)
-      return !box.pipe.hasPendingFailureReset(binding.subflow)
+      return !box.pipe.hasPendingReset(binding.subflow)
     }
     let progressed = table.withConnection(id) { conn in
       conn.pump(at: now) { bytes in
@@ -478,6 +478,10 @@ public final class NetPump {
   /// reassembled). Endpoint close semantics build on this.
   public func sessionFinished(_ session: UInt64) -> Bool {
     sessions[session]?.pipe.finished ?? false
+  }
+  /// Whether the session was abruptly closed by MP_FASTCLOSE.
+  public func sessionFastClosed(_ session: UInt64) -> Bool {
+    sessions[session]?.pipe.fastClosed ?? false
   }
   /// Close the sending side of the session: the fin rides the scheduler
   /// as a DATA_FIN mapping like ordinary data.

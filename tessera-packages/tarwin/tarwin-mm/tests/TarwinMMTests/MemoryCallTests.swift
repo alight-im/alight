@@ -118,6 +118,10 @@ private final class MockMemoryContext: MemoryCallContext {
   func withCallerSpace<R>(_ body: (borrowing UserAddressSpace) -> R) -> R {
     body(spacePtr!.pointee)
   }
+
+  func objectRangeIsMapped(_ object: MemoryObjectHandle, offset: UInt64, length: UInt64) -> Bool {
+    spacePtr!.pointee.objectRangeIsMapped(object, offset: offset, length: length)
+  }
 }
 
 final class FlatMemoryBox {

@@ -233,4 +233,11 @@ final class HostedMemoryCallContext: MemoryCallContext {
   func withCallerSpace<R>(_ body: (borrowing UserAddressSpace) -> R) -> R {
     body(process.userSpace!.space.pointee)
   }
+
+  func objectRangeIsMapped(_ object: MemoryObjectHandle, offset: UInt64, length: UInt64) -> Bool {
+    state.processes.values.contains { record in
+      guard let space = record.userSpace else { return false }
+      return space.space.pointee.objectRangeIsMapped(object, offset: offset, length: length)
+    }
+  }
 }

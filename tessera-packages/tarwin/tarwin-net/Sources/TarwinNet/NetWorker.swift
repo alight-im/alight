@@ -510,6 +510,7 @@ public final class NetWorker {
     guard case .stream(let connection, let session)? = endpoints[koid] else { return nil }
     let initial = pump.state(of: connection)
     guard let session else { return initial }
+    if pump.sessionFastClosed(session) { return .reset }
     if pump.sessionFinished(session) { return .closeWait }
     if initial == .closeWait { return .established }
     switch initial {

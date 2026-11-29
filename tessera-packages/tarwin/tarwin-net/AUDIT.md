@@ -63,9 +63,10 @@ within each section.
    that subflow and discards buffered connection-level data from the failed
    DSN onward. Checksum validation still assumes each mapping is contained
    in one segment; mapping-spanning reassembly remains open.
-   Remaining: the single-subflow MP_FAIL /
-   infinite-mapping exchange, reverse-direction MP_FAIL handling, and
-   composition teardown policy after MP_FASTCLOSE.
+   A valid inbound MP_FASTCLOSE terminates the endpoint and schedules
+   retryable TCP resets on the remaining subflows. Remaining: the
+   single-subflow MP_FAIL / infinite-mapping exchange, reverse-direction
+   MP_FAIL handling, and the outbound MP_FASTCLOSE sequence and retry policy.
 9. RACK-TLP is integrated, but timestamp freshness is not tracked when
    feeding AccECN feedback (conservative: feedback on pure duplicate ACKs is
    ignored). Prague alpha may lag on dupack-heavy loss patterns.
