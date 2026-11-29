@@ -165,7 +165,7 @@ public enum FirmwareInterruptDecode: Equatable, Sendable {
   case unsupportedBinding(controller: UInt32)
 }
 
-private func validSpan<S: ByteSource>(_ source: S, _ span: FdtBytes) -> Bool {
+func validSpanFdt<S: ByteSource>(_ source: S, _ span: FdtBytes) -> Bool {
   let count = source.byteCount()
   return span.at <= count && span.length <= count - span.at
 }
@@ -191,7 +191,7 @@ private func sameBytes<S: ByteSource>(
 private func compatibleContains<S: ByteSource>(
   _ source: S, _ span: FdtBytes, _ text: StaticString
 ) -> Bool {
-  guard validSpan(source, span) else { return false }
+  guard validSpanFdt(source, span) else { return false }
   var start: UInt64 = 0
   while start < span.length {
     var end = start
@@ -266,7 +266,7 @@ public func firmwareInterruptControllers<S: ByteSource>(
   return FirmwareInterruptControllerSet(result)
 }
 
-private func decodeTrigger(_ bits: UInt32) -> FirmwareInterruptTrigger? {
+func decodeTrigger(_ bits: UInt32) -> FirmwareInterruptTrigger? {
   switch bits {
   case 1: return .lowToHighEdge
   case 2: return .highToLowEdge
@@ -276,7 +276,7 @@ private func decodeTrigger(_ bits: UInt32) -> FirmwareInterruptTrigger? {
   }
 }
 
-private func decodeGicV2(_ words: [UInt32]) -> FirmwareDecodedInterrupt? {
+func decodeGicV2(_ words: [UInt32]) -> FirmwareDecodedInterrupt? {
   guard words.count == 3 else { return nil }
   let type = words[0], number = words[1], flags = words[2]
   // Low bits 3...0 are the trigger. Bits 15...8 are the optional PPI CPU
@@ -303,7 +303,7 @@ private func decodeGicV2(_ words: [UInt32]) -> FirmwareDecodedInterrupt? {
   }
 }
 
-private func decodeGicV3(_ words: [UInt32]) -> FirmwareDecodedInterrupt? {
+func decodeGicV3(_ words: [UInt32]) -> FirmwareDecodedInterrupt? {
   guard words.count == 3 || words.count == 4 else { return nil }
   let type = words[0], number = words[1], flags = words[2]
   // The GICv3 DT binding defines only edge-triggered (1) and level-triggered
@@ -345,7 +345,7 @@ private func decodeGicV3(_ words: [UInt32]) -> FirmwareDecodedInterrupt? {
       affinityPhandle: affinity == 0 ? nil : affinity))
 }
 
-private func decodePlic(_ words: [UInt32], sourceLimit: UInt32?) -> FirmwareDecodedInterrupt? {
+func decodePlic(_ words: [UInt32], sourceLimit: UInt32?) -> FirmwareDecodedInterrupt? {
   // `riscv,ndev` is an inclusive maximum: source zero is reserved, while
   // sources one through ndev are valid external interrupt identifiers.
   guard let sourceLimit, let source = words.first, (1...sourceLimit).contains(source)
@@ -357,7 +357,7 @@ private func decodePlic(_ words: [UInt32], sourceLimit: UInt32?) -> FirmwareDeco
   return .riscvPlicWithTrigger(source: source, trigger: trigger)
 }
 
-private func decodeAplic(
+func decodeAplic(
   _ words: [UInt32], sourceLimit: UInt32?
 ) -> FirmwareDecodedInterrupt? {
   guard words.count == 2, let sourceLimit else { return nil }
@@ -394,7 +394,7 @@ public func decodeFirmwareInterrupts<S: ByteSource>(
 
   var evidence: [InterruptEvidence] = []
   if let span = node.interruptsExtended {
-    guard validSpan(source, span) else { return .malformed }
+    guard validSpanFdt(source, span) else { return .malformed }
     var offset: UInt64 = 0
     while offset < span.length {
       guard span.length - offset >= 4, evidence.count < maximumFirmwareInterruptsPerDevice
@@ -413,7 +413,7 @@ public func decodeFirmwareInterrupts<S: ByteSource>(
       offset += byteCount
     }
   } else if let span = node.interrupts {
-    guard validSpan(source, span), let phandle = node.interruptParent,
+    guard validSpanFdt(source, span), let phandle = node.interruptParent,
       let controller = controller(for: phandle)
     else { return .malformed }
     let stride = UInt64(controller.cells) * 4
