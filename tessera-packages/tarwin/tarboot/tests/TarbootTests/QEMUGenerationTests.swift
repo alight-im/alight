@@ -28,6 +28,28 @@ private func entry(_ name: String, _ size: UInt16, _ key: UInt8) -> [UInt8] {
       + n + Array(repeating: 0, count: 56 - n.count)
 }
 
+@Test func catalogueAcceptsMoreThan4096UniqueSelectors() {
+  let count = 4097
+  let target: StaticString = "opt/org.tessera/test"
+  var directory: [UInt8] = [0, 0, 16, 1]
+  for i in 0..<count {
+    let key = UInt16(0x20 + i)
+    var row = entry(i == count - 1 ? target.description : "etc/other", 1, 0)
+    row[4] = UInt8(key >> 8)
+    row[5] = UInt8(truncatingIfNeeded: key)
+    directory += row
+  }
+  let key = UInt16(0x20 + count - 1)
+  var source = Config(directory: directory, files: [key: [0x7f]])
+  var output: [UInt8] = [0]
+  let size = output.withUnsafeMutableBytes {
+    copyQEMUFile(&source, named: target, sizes: 1...1, into: $0)?.count
+  }
+  #expect(size == 1 && output == [0x7f] && source.copies == 1)
+  var impossible = Config(directory: [0, 0, 0x3f, 0xe1])
+  #expect(!inventoryQEMUFiles(&impossible) { _, _, _ in true })
+}
+
 @Test func fixedClaimRejectsLivePartialDuplicateAndZeroGenerations() {
   let name = "opt/org.tessera/tarwin/debug-fixed-epoch"
   let fixed = entry(name, 16, 40), contents = Array(UInt8(1)...16)

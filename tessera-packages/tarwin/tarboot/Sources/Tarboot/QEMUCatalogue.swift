@@ -29,7 +29,7 @@ func inventoryQEMUFiles<R: QEMUConfigReader>(
   guard word(4) == 0x5145_4d55 else { return false }
   r.select(0x19)
   let count = word(4)
-  guard count > 0, count <= 4096 else { return false }
+  guard count > 0, count <= 0x4000 - 0x20 else { return false }
   // Fixed stack storage, including on hosts predating InlineArray.
   let four = (UInt64(0), UInt64(0), UInt64(0), UInt64(0))
   let row = (four, four, four, four)
