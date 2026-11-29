@@ -18,3 +18,13 @@ public func hostedSchedulingPolicy(_ key: DispatchKey, periodNanos: UInt64 = 0) 
 public func applyHostedSchedulingChange(_ key: DispatchKey, to thread: HostThread, periodNanos: UInt64 = 0) throws {
   try thread.apply(hostedSchedulingPolicy(key, periodNanos: periodNanos))
 }
+
+/// Machine edge of the hosted CPU. XNU owns host-thread frames and performs
+/// the dispatch itself (HS-010); therefore save, restore and idle have no
+/// layer-zero frame operation here. The heart still orders every Tarwin state
+/// transition, while QoS/deadline state is translated to host policy.
+struct HostedSchedulerMachine: SchedulerMachine {
+  func save(thread: UInt64) {}
+  func restore(thread: UInt64) {}
+  func enterIdle() {}
+}

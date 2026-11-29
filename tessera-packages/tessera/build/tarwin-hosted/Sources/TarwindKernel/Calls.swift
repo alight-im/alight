@@ -212,7 +212,7 @@ final class CallContext: HandleCallContext, EventNamespace, ChannelCreateContext
     if case .block(let ticket, _, _) = event {
       state.nextContinuation += 1
       let continuation = TarwindContinuationID(value: state.nextContinuation)
-      let pending = PendingCall(id: continuation, process: id, ticket: ticket,
+      let pending = PendingCall(id: continuation, process: id, threadID: threadID, ticket: ticket,
         object: waitObject, mask: waitMask, name: waitName,
         completionAddress: waitCompletionAddress, completionCapacity: waitCompletionCapacity)
       if deadline != .max {
@@ -323,7 +323,10 @@ extension KernelState {
         scratch: $0, provider: &provider)
     }
     drainRetired()
-    if let continuation = context.blocked { return .blocked(continuation) }
+    if let continuation = context.blocked {
+      if registers.threadID != 0 { _ = schedulerHeart.block(registers.threadID, now: now().monotonic) }
+      return .blocked(continuation)
+    }
     usedSlots.remove(slot)
     switch result {
     case .returned(let result): return finish(result)

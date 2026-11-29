@@ -101,6 +101,17 @@ public struct SchedulerHeart<Machine: SchedulerMachine>: ~Copyable {
     return performSwitch(from: old, to: next)
   }
 
+  /// Block a specific runnable thread. If it was not the incumbent, the queue
+  /// state changes without a machine switch; blocking the incumbent dispatches.
+  @discardableResult
+  public mutating func block(_ id: UInt64, now: UInt64) -> SchedulerSwitch? {
+    let old = cpu.running
+    guard cpu.sleep(id, now: now) else { return nil }
+    guard old == id else { return steady() }
+    let next = cpu.select(now: now)
+    return performSwitch(from: old, to: next)
+  }
+
   /// Remove a non-serving thread. Removing the running thread retires its
   /// queue slot before the machine switch; the architecture still receives a
   /// final save so the owning object can drop the frame at its own safe point.

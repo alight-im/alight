@@ -59,6 +59,19 @@ final class SchedulerHeartTests: XCTestCase {
     XCTAssertEqual(heart.nextSliceEnd(now: 1_000_001), 2_000_001)
   }
 
+  func testBlockingReadyThreadDoesNotSwitchTheIncumbent() {
+    let machine = Machine()
+    var heart = SchedulerHeart(now: 0, identity: 1, machine: machine)
+    XCTAssertTrue(heart.create(id: 1, qos: SchedClass.interactive))
+    XCTAssertTrue(heart.create(id: 2, qos: SchedClass.background))
+    XCTAssertEqual(heart.wake(1, now: 0), .leftIdle(to: 1))
+    XCTAssertEqual(heart.wake(2, now: 1), .unchanged(thread: 1))
+    heart.machine.events.removeAll()
+    XCTAssertEqual(heart.block(2, now: 2), .unchanged(thread: 1))
+    XCTAssertEqual(heart.machine.events, [])
+    XCTAssertEqual(heart.dispatch(now: 3), .unchanged(thread: 1))
+  }
+
   func testInvalidWakeAndBlockedStatesDoNotSwitch() {
     let machine = Machine()
     var heart = SchedulerHeart(now: 0, identity: 1, machine: machine)

@@ -639,3 +639,133 @@ private func withFileMemorySpace(
     }
   }
 }
+
+@Test func filePinsRequireWritableDmaBackingAndBlockLeaseRelease() {
+  withFileMemorySpace { space in
+    var pager = MockFilePager(fileBytes: [UInt8](repeating: 65, count: 4096))
+    defer { pager.deallocateFrames() }
+    let pinFile: FilePagePin = { object, offset, validBytes, pageSize, write in
+      pager.pin(
+        object: object, offset: offset, validBytes: validBytes, pageSize: pageSize, write: write)
+    }
+    let unpinFile: FilePageUnpin = { token, dirty in pager.unpin(token, dirty) }
+    let upgradeFile: FilePageUpgrade = { token in pager.upgrade(token) }
+
+    guard let file = space.create(kind: .file, pages: 1, fileObject: 7, fileSize: 4096) else {
+      Issue.record("file object")
+      return
+    }
+    var compressedBytes = [UInt8](repeating: 0, count: 4096)
+    var compressedSlots = [CompressedSlot](repeating: .init(), count: 2)
+    var swapSlots = [SwapSlot](repeating: SwapSlot(), count: 2)
+    let keyMemory = UnsafeMutablePointer<UInt8>.allocate(capacity: 32)
+    let nonceMemory = UnsafeMutablePointer<UInt8>.allocate(capacity: 24)
+    let scratchMemory = UnsafeMutablePointer<UInt8>.allocate(capacity: 4224)
+    let secondScratchMemory = UnsafeMutablePointer<UInt8>.allocate(capacity: 4224)
+    defer {
+      keyMemory.deallocate()
+      nonceMemory.deallocate()
+      scratchMemory.deallocate()
+      secondScratchMemory.deallocate()
+    }
+    let keyBuffer = UnsafeMutableBufferPointer(start: keyMemory, count: 32)
+    let nonceScratch = UnsafeMutableBufferPointer(start: nonceMemory, count: 24)
+    guard let swapKey = BootSwapKey(key: keyBuffer) else {
+      Issue.record("swap key")
+      return
+    }
+    compressedBytes.withUnsafeMutableBufferPointer { poolStorage in
+      compressedSlots.withUnsafeMutableBufferPointer { slotBuffer in
+        swapSlots.withUnsafeMutableBufferPointer { swapSlotBuffer in
+          guard var pool = CompressedSegment(identity: 80, storage: poolStorage, slots: slotBuffer)
+          else {
+            Issue.record("pool")
+            return
+          }
+          var ledger = SwapLedger(slots: swapSlotBuffer)
+          let scratch = UnsafeMutableBufferPointer(start: scratchMemory, count: 4224)
+          let secondScratch = UnsafeMutableBufferPointer(start: secondScratchMemory, count: 4224)
+          let swapImage = [UInt8](repeating: 0, count: 4096)
+
+          // A read lease is not DMA backing: the device may write, so the
+          // ordinary pin refuses it. Backing-transparent pin atomically
+          // upgrades through the pager, then pins the writable lease.
+          let readFault = swapImage.withUnsafeBufferPointer { image in
+            space.resolveFault(
+              file, page: 0, writable: false, frameScratch: scratch,
+              compressedPool: &pool, ledger: &ledger, key: swapKey,
+              swapInput: { _ in UnsafeRawBufferPointer(image) },
+              compressedScratch: secondScratch, nonceScratch: nonceScratch,
+              pinFilePage: pinFile, unpinFilePage: unpinFile, upgradeFilePage: upgradeFile)
+          }
+          #expect(readFault == .mapReadOnly)
+          let readLeasePin = space.pin(file, pageRange: 0..<1)
+          #expect(!readLeasePin)
+          let pinnedFile = swapImage.withUnsafeBufferPointer { image in
+            space.pin(
+              file, pageRange: 0..<1, frameScratch: scratch,
+              compressedPool: &pool, ledger: &ledger, key: swapKey,
+              swapInput: { _ in UnsafeRawBufferPointer(image) },
+              compressedScratch: secondScratch, nonceScratch: nonceScratch,
+              pinFilePage: pinFile, unpinFilePage: unpinFile, upgradeFilePage: upgradeFile)
+          }
+          #expect(pinnedFile)
+          let markedVolatile = space.markPurgeable(file, volatile: true)
+          let pinnedFileDiscard = space.discardVolatile(file, unpinFilePage: unpinFile)
+          let survivedVolatile = space.markPurgeable(file, volatile: false)
+          let pinnedFileDecommit = space.decommit(file, pageRange: 0..<1, unpinFilePage: unpinFile)
+          let pinnedFileClone = space.clone(file)
+          let unpinnedFile = space.unpin(file, pageRange: 0..<1)
+          let decommittedFile = space.decommit(file, pageRange: 0..<1, unpinFilePage: unpinFile)
+          #expect(markedVolatile == true)
+          #expect(pinnedFileDiscard == 0)
+          #expect(survivedVolatile == true)
+          #expect(!pinnedFileDecommit)
+          #expect(pinnedFileClone == nil)
+          #expect(unpinnedFile)
+          #expect(decommittedFile)
+
+          // A private file mapping cannot pin a cache frame for DMA. Its
+          // backing-transparent pin first copy-on-writes the file page into
+          // anonymous memory, releases the cache lease, then pins the private
+          // frame with ordinary pin ownership.
+          guard let clone = space.clone(file) else {
+            Issue.record("clone")
+            return
+          }
+          let pagerlessClonePin = swapImage.withUnsafeBufferPointer { image in
+            space.pin(
+              clone, pageRange: 0..<1, frameScratch: scratch,
+              compressedPool: &pool, ledger: &ledger, key: swapKey,
+              swapInput: { _ in UnsafeRawBufferPointer(image) },
+              compressedScratch: secondScratch, nonceScratch: nonceScratch)
+          }
+          let pinnedClone = swapImage.withUnsafeBufferPointer { image in
+            space.pin(
+              clone, pageRange: 0..<1, frameScratch: scratch,
+              compressedPool: &pool, ledger: &ledger, key: swapKey,
+              swapInput: { _ in UnsafeRawBufferPointer(image) },
+              compressedScratch: secondScratch, nonceScratch: nonceScratch,
+              pinFilePage: pinFile, unpinFilePage: unpinFile, upgradeFilePage: upgradeFile)
+          }
+          let cacheReferences = pager.pages.values.reduce(0) { $0 + $1.references }
+          #expect(!pagerlessClonePin)
+          #expect(pinnedClone)
+          #expect(space.faultBacking(clone, page: 0) == .resident)
+          #expect(cacheReferences == 0)
+          let pinnedCloneDecommit = space.decommit(clone, pageRange: 0..<1, unpinFilePage: unpinFile)
+          let unpinnedClone = space.unpin(clone, pageRange: 0..<1)
+          let decommittedClone = space.decommit(clone, pageRange: 0..<1, unpinFilePage: unpinFile)
+          #expect(!pinnedCloneDecommit)
+          #expect(unpinnedClone)
+          #expect(decommittedClone)
+
+          let destroyedClone = space.destroy(clone, unpinFilePage: unpinFile)
+          let destroyedFile = space.destroy(file, unpinFilePage: unpinFile)
+          #expect(destroyedClone)
+          #expect(destroyedFile)
+        }
+      }
+    }
+  }
+}

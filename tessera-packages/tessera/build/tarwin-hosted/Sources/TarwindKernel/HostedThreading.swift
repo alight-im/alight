@@ -109,15 +109,15 @@ final class HostedTaskInstance {
         rollbackMapping()
         return .outOfMemory
       }
+      threads[threadID] = HostedThreadResources(
+        region: region, guardBytes: layout.userGuardBytes,
+        mapAddress: map.address, mapBytes: map.size, kernelThreadID: machineThread)
       func rollbackCreated() {
         _ = command(.terminateThread(id: threadID))
+        threads.removeValue(forKey: threadID)
         gateThreads.removeValue(forKey: machineThread)
         enroll(trapSites, gateThreads)
         rollbackMapping()
-      }
-      if let failure = beforeResume() {
-        rollbackCreated()
-        return failure
       }
       guard command(.setThreadPolicy(
         id: threadID, policy: schedulingPolicy.kind,
@@ -127,13 +127,14 @@ final class HostedTaskInstance {
         rollbackCreated()
         return .outOfMemory
       }
+      if let failure = beforeResume() {
+        rollbackCreated()
+        return failure
+      }
       guard command(.resumeThread(id: threadID)) == KERN_SUCCESS else {
         rollbackCreated()
         return .outOfMemory
       }
-      threads[threadID] = HostedThreadResources(
-        region: region, guardBytes: layout.userGuardBytes,
-        mapAddress: map.address, mapBytes: map.size, kernelThreadID: machineThread)
       return .spawned(threadID)
     } catch {
       return .outOfMemory
@@ -224,14 +225,17 @@ extension CallContext: ThreadSpawnContext {
       stackSize: stackSize, guardSize: guardSize, schedulingPolicy: taskPolicy,
       enroll: { sites, threads in state.hooks?.enroll(id, sites, threads) },
       beforeResume: {
-        schedulerReady = state.scheduler.create(id: threadID, qos: UInt8(qos))
-          && state.scheduler.wake(threadID, now: state.now().monotonic)
+        schedulerReady = state.schedulerHeart.create(id: threadID, qos: UInt8(qos))
         guard schedulerReady else { return .quotaExceeded }
-        _ = state.scheduler.select(now: state.now().monotonic)
+        guard state.schedulerHeart.wake(threadID, now: state.now().monotonic) != nil else {
+          _ = state.schedulerHeart.remove(threadID, now: state.now().monotonic)
+          schedulerReady = false
+          return .quotaExceeded
+        }
         return nil
       })
     guard case .spawned = outcome else {
-      if schedulerReady { _ = state.scheduler.remove(threadID, now: state.now().monotonic) }
+      if schedulerReady { _ = state.schedulerHeart.remove(threadID, now: state.now().monotonic) }
       unwindObject()
       return outcome
     }
