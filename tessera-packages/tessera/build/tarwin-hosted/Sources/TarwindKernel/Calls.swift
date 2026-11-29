@@ -528,6 +528,7 @@ struct KernelCalls: CallProvider {
     if let count = PortCalls(context: context).argumentCount(for: n) { return count }
     if let count = EndpointSyncCalls(context).argumentCount(for: n) { return count }
     if let count = TimeCalls(clock: context).argumentCount(for: n) { return count }
+    if let count = TimerCalls(context: context).argumentCount(for: n) { return count }
     if let count = ObjectWaitCalls(context: context).argumentCount(for: n) { return count }
     if let count = SplitWaitCalls(context: context).argumentCount(for: n) { return count }
     if n == TarwinCall.threadSleep { return 1 }
@@ -571,6 +572,8 @@ struct KernelCalls: CallProvider {
     if endpoints.argumentCount(for: n) != nil { return endpoints.invoke(number: n, words: words) }
     let time = TimeCalls(clock: context)
     if time.argumentCount(for: n) != nil { return time.invoke(number: n, words: words) }
+    var timers = TimerCalls(context: context)
+    if timers.argumentCount(for: n) != nil { return timers.invoke(number: n, words: words) }
     if n == TarwinCall.threadSleep {
       return context.beginThreadSleep(words)
     }

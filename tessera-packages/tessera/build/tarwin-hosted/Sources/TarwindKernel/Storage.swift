@@ -55,6 +55,9 @@ final class KernelProcess {
   var networkDecisions: [TarwindNetDecision] = []
   var hosted: HostedTaskInstance?
   var hasRealtimeSchedulingGrant = false
+  /// tessera.power.wake grant record, same pattern as the realtime scheduling
+  /// grant: installed by grant machinery, consulted by the timer Wake flag.
+  var hasPowerWakeGrant = false
   let name: String
   /// Object identity and spec lifecycle state. ProcessExecution owns the sole
   /// handle namespace so launch startup authority and syscall-visible handles
