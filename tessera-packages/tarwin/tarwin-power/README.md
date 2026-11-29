@@ -528,6 +528,25 @@ entry on 64- and 65,536-record logs and a disabled one) and
 `SWIFTC=swiftc sh check-profile.sh` for the non-allocating three-ISA
 object check.
 
+The nested package `kernel-log` (product `TarwinPowerKernelLog`) is the
+composition-facing join between the kernel power paths and that log (PW-131).
+The service-visible sleep and frequency outcomes it reports live in
+`TarwinPower`, so the join does not depend on the whole call-kernel stack.
+Pin one `PowerTransitionObservation` beside the composition's sleep
+and shutdown controllers: its `reportSleepAdmitted`, `reportSleepFinished`,
+`reportLeaveStandby` and `reportShutdownAccepted` methods are the machine
+requirements' exact state-machine points. They write the state change to the
+kernel log and return the same `PowerStateEvent` for the power trace ring,
+with sleep follow-ups preserved for the composition to run after the power
+locks are released. Pin one `PowerThermalObservation` beside the thermal
+space and call `reportEvaluation` after an evaluation has been applied. The
+same package's `KernelLog` extensions report service-call outcomes that have
+no transition hook: refused sleep admission, degraded recovery, unaccepted
+shutdown results and effective frequency-ceiling programming. Run
+`swift test --filter TarwinPowerKernelLogTests` in `kernel-log/` and
+`SWIFTC=swiftc sh check-profile.sh` there for the non-allocating three-ISA
+object check.
+
 ### In the kernel (§26.2)
 
 The nested package `power-kernel` (product `TarwinPowerKernel`) is what a
