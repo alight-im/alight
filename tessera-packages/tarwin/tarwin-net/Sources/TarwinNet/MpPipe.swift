@@ -36,6 +36,10 @@ public struct MpPipe {
   /// ment facts feed the machines on every input; decisions surface as
   /// control events and act where the action is protocol mechanics.
   private var integrity: [UInt64: MpSubflowIntegrity] = [:]
+  /// Multi-subflow checksum failures awaiting their mandatory MP_FAIL RST.
+  /// The emission needs the service cycle's wire closure, so input records
+  /// the exact failing DSN here and service performs the close first.
+  private var failResets: [UInt64: UInt64] = [:]
   /// Typed control events drained from subflows, in wire order.
   public enum ControlEvent: Equatable {
     /// Peer advertises an address (HMAC-validated shape — composition
@@ -136,6 +140,14 @@ public struct MpPipe {
     subflow id: UInt64, connection: inout TcpConnection, at now: UInt64,
     limit: Int, emit: ([UInt8]) -> Bool
   ) -> Int {
+    if let failure = failResets[id] {
+      guard connection.resetWithMultipathFail(dataSequence: failure, at: now, emit: emit)
+      else { return 0 }
+      failResets.removeValue(forKey: id)
+      pending.removeValue(forKey: id)
+      removeSubflow(id)
+      return 0
+    }
     if pending[id] == nil {
       // Size by what the connection can fully take this cycle: partial
       // writes corrupt the mapping binding, so the grant never exceeds
@@ -257,17 +269,19 @@ public struct MpPipe {
       }
     }
     if var machine = integrity[id] {
-      let failures = connection.drainMultipathChecksumFailures()
-      for _ in 0..<failures {
-        // RFC 8684 §3.7: contiguous single-subflow failure falls back;
-        // multi-subflow means MP_FAIL toward the peer. The position is
-        // the plane's current tip — exact DSN precision is the peer's
-        // retransmission problem, not the decision's.
-        switch machine.checksumFailure(at: plane.dataAck, singleSubflowContiguous: integrity.count == 1) {
+      for failure in connection.drainMultipathChecksumFailures() {
+        // RFC 8684 §3.7: contiguous single-subflow failure enters the
+        // infinite-mapping fallback exchange; multi-subflow failure must
+        // close the affected subflow with a RST carrying MP_FAIL at the
+        // exact failing DSN.
+        switch machine.checksumFailure(at: failure, singleSubflowContiguous: integrity.count == 1) {
         case .none, .dssConfirmed:
           break
-        case .infiniteMappingFallback, .sendFail:
+        case .infiniteMappingFallback:
           controlEvents.append(.fail)
+        case .sendFail(let dataSequence):
+          controlEvents.append(.fail)
+          failResets[id] = dataSequence
         case .resetMiddleboxInterference:
           controlEvents.append(.subflowReset(id: id, transient: false, reason: 1))
           pending.removeValue(forKey: id)

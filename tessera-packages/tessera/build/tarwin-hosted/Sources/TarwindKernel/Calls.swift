@@ -529,6 +529,7 @@ struct KernelCalls: CallProvider {
     if let count = EndpointSyncCalls(context).argumentCount(for: n) { return count }
     if let count = TimeCalls(clock: context).argumentCount(for: n) { return count }
     if let count = TimerCalls(context: context).argumentCount(for: n) { return count }
+    if let count = WaitAsyncCalls(context: context).argumentCount(for: n) { return count }
     if let count = ObjectWaitCalls(context: context).argumentCount(for: n) { return count }
     if let count = SplitWaitCalls(context: context).argumentCount(for: n) { return count }
     if n == TarwinCall.threadSleep { return 1 }
@@ -574,6 +575,8 @@ struct KernelCalls: CallProvider {
     if time.argumentCount(for: n) != nil { return time.invoke(number: n, words: words) }
     var timers = TimerCalls(context: context)
     if timers.argumentCount(for: n) != nil { return timers.invoke(number: n, words: words) }
+    var waitAsync = WaitAsyncCalls(context: context)
+    if waitAsync.argumentCount(for: n) != nil { return waitAsync.invoke(number: n, words: words) }
     if n == TarwinCall.threadSleep {
       return context.beginThreadSleep(words)
     }
@@ -629,6 +632,7 @@ extension KernelState {
         userRange: context.userRange, number: registers.number, registers: registers.arguments,
         scratch: $0, provider: &provider)
     }
+    drainRearmEvents()
     drainRetired()
     if let continuation = context.blocked {
       if registers.threadID != 0 { _ = schedulerHeart.block(registers.threadID, now: now().monotonic) }

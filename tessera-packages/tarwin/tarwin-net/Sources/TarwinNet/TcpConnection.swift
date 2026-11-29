@@ -709,7 +709,7 @@ public struct TcpConnection: ~Copyable {
       let expect = mpDssChecksum(
         dsn: fullDsn, subflowSequence: ssn, dataLevelLength: length, payload: Array(p.payload))
       if wired != expect {
-        mpChecksumFailures += 1
+        mpChecksumFailures.append(fullDsn)
         return
       }
     }
@@ -853,12 +853,14 @@ public struct TcpConnection: ~Copyable {
   }
 
   private var mpAckFacts: [(hasDataAck: Bool, forData: Bool)] = []
-  /// Count of inbound DSS checksum failures since the last drain.
-  private var mpChecksumFailures = 0
-  /// Drain checksum failure count for the session integrity machine.
-  mutating func drainMultipathChecksumFailures() -> Int {
+  /// Full data sequence numbers of inbound DSS checksum failures since the
+  /// last drain. RFC 8684 §3.7 requires MP_FAIL to name the failing
+  /// segment's exact start, not a count or the receiver's ack position.
+  private var mpChecksumFailures: [UInt64] = []
+  /// Drain checksum failure positions for the session integrity machine.
+  mutating func drainMultipathChecksumFailures() -> [UInt64] {
     let out = mpChecksumFailures
-    mpChecksumFailures = 0
+    mpChecksumFailures.removeAll()
     return out
   }
   /// Drain acknowledgment facts for the fallback integrity machine.
@@ -902,6 +904,37 @@ public struct TcpConnection: ~Copyable {
         una, ack.next, 16, UInt32(min(65535, ack.window >> receiveShift)), opts, [],
         ae: false))
   }
+  /// Close this subflow with a TCP RST carrying MP_FAIL (RFC 8684 §3.7).
+  /// This is the multi-subflow checksum-fallback action: the affected
+  /// subflow cannot recover because middlebox payload mutation desynchronized
+  /// subflow sequence truth. Emission failure leaves local state untouched
+  /// so composition retries the required signal; once emitted, ordinary TCP
+  /// reset loss is indistinguishable from network loss and the subflow is
+  /// already closed locally.
+  @discardableResult
+  mutating func resetWithMultipathFail(
+    dataSequence: UInt64, at now: UInt64, emit: ([UInt8]) -> Bool
+  ) -> Bool {
+    guard mpSendIdsn != 0 else { return false }
+    switch state {
+    case .idle, .closed, .reset, .timedOut:
+      return false
+    case .synSent, .synReceived, .established, .closeWait, .finWait1, .finWait2,
+      .closing, .lastAck, .timeWait:
+      break
+    }
+    guard stamp(now) else { return false }
+    let body = MpFail(dataSequence: dataSequence).encode()
+    var opts: [UInt8] = [30, UInt8(2 + body.count)] + body
+    while opts.count % 4 != 0 { opts.append(1) }
+    let ack = rx.acknowledgement
+    let frame = path.encode(
+      next, ack.next, 0x04, UInt32(min(65535, ack.window >> receiveShift)), opts, [], ae: false)
+    guard emit(frame) else { return false }
+    abort()
+    return true
+  }
+
   /// Drain inbound control options (subtypes 3–7) in wire order.
   mutating func drainMultipathControl() -> [(subtype: UInt8, body: [UInt8])] {
     let out = mpControlEvents

@@ -69,3 +69,35 @@ extension CallContext: TimerCaller {
   /// whole truth here.
   var wakeEntitled: Bool { process.hasPowerWakeGrant }
 }
+
+extension CallContext: SignalCaller {
+  /// Resolve the source handle to its object, vend its observer list and run
+  /// the arm under the caller's table writer lock. Validation of the wait
+  /// right and the destination port happens inside the lane arm, exactly as
+  /// the locking comment on SignalObservers.arm requires.
+  func withObservers(
+    source: UInt64,
+    _ body: (UInt64, borrowing HandleTable, inout SignalObservers, inout KernelSignalPorts, UInt64)
+      -> SignalArmResult
+  ) -> SignalArmResult {
+    switch process.handleReader.pinWithinEpoch(source, kind: 0, need: 0) {
+    case .invalidHandle: return .invalidHandle
+    case .wrongType: return .wrongType
+    case .accessDenied: return .denied
+    case .found(let grant):
+      let header = grant.header
+      guard let observers = state.signalRegistry.pointee.vend(for: header) else {
+        grant.drop { state.retired.append($0) }
+        return .limit
+      }
+      var ports = KernelSignalPorts(state: state)
+      let result = process.withHandlesWriter { table in
+        body(
+          process.processHeader.pointee.koid, table, &observers.pointee, &ports,
+          state.now().monotonic)
+      }
+      grant.drop { state.retired.append($0) }
+      return result
+    }
+  }
+}
