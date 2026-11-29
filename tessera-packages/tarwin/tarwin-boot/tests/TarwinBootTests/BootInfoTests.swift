@@ -1,6 +1,21 @@
 import TarwinBoot
 import Testing
 
+@Test func transferBootEntropyUsesExactBytesAndClearsSource() {
+  var info = emptyBootInfo()
+  info.entropy0 = 7
+  var seed = [0xff] + (0..<64).map(UInt8.init) + [0xee]
+  #expect(!seed.withUnsafeMutableBytes {
+    transferBootEntropy(&info, seed: .init(rebasing: $0[1..<64]))
+  })
+  #expect(info.entropy0 == 7 && seed[1..<65].elementsEqual((0..<64).map(UInt8.init)))
+  #expect(seed.withUnsafeMutableBytes {
+    transferBootEntropy(&info, seed: .init(rebasing: $0[1..<65]))
+  })
+  #expect((0..<64).allSatisfy { bootInfoByte(info, offset: UInt64(96 + $0)) == UInt8($0) })
+  #expect(seed[0] == 0xff && seed[65] == 0xee && seed[1..<65].allSatisfy { $0 == 0 })
+}
+
 @Test func bootInfoTests() {
   var info = emptyBootInfo()
   info.year = 26

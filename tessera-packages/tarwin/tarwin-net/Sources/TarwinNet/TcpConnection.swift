@@ -291,7 +291,12 @@ public struct TcpConnection: ~Copyable {
   /// Active MP_JOIN machine when this connection is a new subflow of an
   /// existing session. Mutually exclusive with MP_CAPABLE negotiation.
   private var mpJoin: MpJoinHandshake?
-  private var mpJoinAckOwed = false
+  private enum JoinConfirmation {
+    case inactive, proofOwed, confirmed
+    case awaiting(deadline: UInt64, interval: UInt64, retries: Int)
+  }
+  private var joinConfirmation = JoinConfirmation.inactive
+  private var joinReplyPending = false
   /// A rejected active MP_JOIN must publish its reset before teardown.
   private var mpJoinRejectPending = false
   /// DSS single-subflow data plane (RFC 8684 §3.3). On the first subflow
@@ -345,7 +350,8 @@ public struct TcpConnection: ~Copyable {
     timestampOffset: UInt32? = nil, control: TcpControlLaw = .bbr,
     multipathKey: UInt64? = nil, multipathJoin: MpJoinHandshake? = nil
   ) {
-    guard (1...1_048_576).contains(receiveBytes), (1...12).contains(retries),
+    guard multipathKey == nil || multipathJoin == nil,
+      (1...1_048_576).contains(receiveBytes), (1...12).contains(retries),
       let window = TcpReceiveWindow(next: 0, capacity: receiveBytes, sackNegotiated: false)
     else { return nil }
     if control == .prague { prague = PragueControl(initialCwndSegments: 2) }
@@ -415,6 +421,10 @@ public struct TcpConnection: ~Copyable {
     recent = timestampOffset == nil ? nil : peer.timestamp
     recentAt = now
     state = earlySynReceived ? .synReceived : .established
+    if !earlySynReceived, multipathJoinResponder?.outcome == .joined {
+      joinReplyPending = true
+      ackPending = true
+    }
     clock = now
     cubic = CubicControl(initialSegments: 2)!
     if peer.fastOpenAcceptedBytes > 0 {
@@ -446,7 +456,8 @@ public struct TcpConnection: ~Copyable {
   /// assignments by this so writes always consume their full slice —
   /// partial writes corrupt DSS mapping bindings.
   public var writableBytes: Int {
-    guard !mpJoinRejectPending, !writeShut, output.isEmpty, state == .established || state == .closeWait,
+    guard joinCanSend, !mpJoinRejectPending, !writeShut, output.isEmpty,
+      state == .established || state == .closeWait,
       deferred == nil, !retransmitNeeded
     else { return 0 }
     let payload = effectiveMss - (recent == nil ? 0 : 12)
@@ -466,6 +477,12 @@ public struct TcpConnection: ~Copyable {
     }
     if state == .timeWait { consider(expires) }
     if mpJoinRejectPending { consider(clock) }
+    if joinReplyPending { consider(clock) }
+    switch joinConfirmation {
+    case .proofOwed: consider(clock)
+    case .awaiting(let deadline, _, _): consider(deadline)
+    case .inactive, .confirmed: break
+    }
     if let f = flights.first { consider(f.deadline) }
     consider(persist?.deadline)
     consider(probeDeadline)
@@ -512,6 +529,8 @@ public struct TcpConnection: ~Copyable {
     persist = nil
     ackPending = false
     mpJoinRejectPending = false
+    joinConfirmation = .inactive
+    joinReplyPending = false
     una = next
     state = .reset
   }
@@ -547,7 +566,8 @@ public struct TcpConnection: ~Copyable {
     }
   }
   private func packet(
-    _ seq: UInt32, _ flags: UInt8, _ data: [UInt8], omitFastOpen: Bool = false
+    _ seq: UInt32, _ flags: UInt8, _ data: [UInt8], omitFastOpen: Bool = false,
+    joinProof: Bool = false
   ) -> [UInt8] {
     if flags == 18, let peer = crossed {
       return peer.reply(
@@ -574,7 +594,7 @@ public struct TcpConnection: ~Copyable {
       let body = multipath?.ackOptionBody()
     {
       opts += [30, UInt8(2 + body.count)] + body
-    } else if mpJoinAckOwed, data.isEmpty, flags & 0x3f == 16,
+    } else if (joinProofOwed || joinProof), data.isEmpty, flags & 0x3f == 16,
       let body = mpJoin?.ackOptionBody()
     {
       opts += [30, UInt8(2 + body.count)] + body
@@ -794,7 +814,7 @@ public struct TcpConnection: ~Copyable {
     if let mpJoinPassive, mpJoinPassive.outcome == .joined {
       return (localKey: mpJoinPassive.localKey, peerKey: mpJoinPassive.peerKey)
     }
-    if let mpJoin, case .joined = mpJoin.outcome {
+    if let mpJoin, case .joined = mpJoin.outcome, case .confirmed = joinConfirmation {
       return mpJoin.sessionKeys
     }
     return nil
@@ -810,6 +830,7 @@ public struct TcpConnection: ~Copyable {
   mutating func armJoinedSubflow(localIdsn: UInt64, peerIdsn: UInt64) -> Bool {
     guard mpSendIdsn == 0, mpJoin != nil else { return false }
     guard case .joined = mpJoin?.outcome else { return false }
+    guard case .confirmed = joinConfirmation else { return false }
     mpSendIdsn = localIdsn
     mpRecvIdsn = peerIdsn
     mpChecksum = false
@@ -1095,17 +1116,29 @@ public struct TcpConnection: ~Copyable {
   private var localTimestamp: UInt32? {
     timestampOffset.map { $0 &+ UInt32(truncatingIfNeeded: clock / 1_000_000) }
   }
+  private var joinProofOwed: Bool {
+    if case .proofOwed = joinConfirmation { return true }
+    return false
+  }
+  private var joinCanSend: Bool {
+    guard mpJoin != nil else { return true }
+    if case .confirmed = joinConfirmation { return true }
+    return false
+  }
   private mutating func publish(
     _ seq: UInt32, _ flags: UInt8, _ bytes: [UInt8], _ emit: ([UInt8]) -> Bool,
-    omitFastOpen: Bool = false
+    omitFastOpen: Bool = false, joinProof: Bool = false
   ) -> Bool {
-    guard emit(packet(seq, flags, bytes, omitFastOpen: omitFastOpen)) else { return false }
+    guard emit(packet(seq, flags, bytes, omitFastOpen: omitFastOpen, joinProof: joinProof))
+    else { return false }
     if flags & 16 != 0 { lastAckSent = rx.acknowledgement.next }
     // RFC 9768 §3.2.2.1: the handshake encoding is owed once, on the first
     // pure ACK of the SYN/ACK. Later segments carry the live counter.
     if handshakeAcePending, flags & 0x3f == 16, bytes.isEmpty { handshakeAcePending = false }
     if mpAckOwed, flags & 0x3f == 16, bytes.isEmpty { mpAckOwed = false }
-    if mpJoinAckOwed, flags & 0x3f == 16, bytes.isEmpty { mpJoinAckOwed = false }
+    if joinProofOwed, flags & 0x3f == 16, bytes.isEmpty {
+      joinConfirmation = .awaiting(deadline: tcpLater(clock, rto), interval: rto, retries: 0)
+    }
     return true
   }
   private mutating func start(
@@ -1140,7 +1173,7 @@ public struct TcpConnection: ~Copyable {
     at now: UInt64, fastOpen startKind: TcpFastOpenStart, data: ArraySlice<UInt8>,
     emit: ([UInt8]) -> Bool
   ) -> Bool {
-    guard state == .idle else { return false }
+    guard state == .idle, mpJoin == nil || data.isEmpty else { return false }
     let limit = path.ip == 20 ? 536 : 1220
     guard data.count <= limit else { return false }
     switch startKind {
@@ -1167,7 +1200,8 @@ public struct TcpConnection: ~Copyable {
   public mutating func write(_ bytes: ArraySlice<UInt8>, at now: UInt64, emit: ([UInt8]) -> Bool)
     -> Int
   {
-    guard !mpJoinRejectPending, !writeShut, output.isEmpty, state == .established || state == .closeWait,
+    guard joinCanSend, !mpJoinRejectPending, !writeShut, output.isEmpty,
+      state == .established || state == .closeWait,
       deferred == nil, !retransmitNeeded, stamp(now)
     else { return 0 }
     let payload = effectiveMss - (recent == nil ? 0 : 12)
@@ -1187,7 +1221,7 @@ public struct TcpConnection: ~Copyable {
       corkUntil = nil
       return false
     }
-    guard !mpJoinRejectPending, state == .established || state == .closeWait,
+    guard joinCanSend, !mpJoinRejectPending, state == .established || state == .closeWait,
       deferred == nil, stamp(now)
     else { return false }
     if peerWindow == 0 {
@@ -1313,7 +1347,7 @@ public struct TcpConnection: ~Copyable {
         if mpJoin != nil {
           let body = p.options.multipath.first(where: { $0.subtype == 1 })?.body
           mpJoin?.receiveSynAck(body)
-          if mpJoin?.ackOptionBody() != nil { mpJoinAckOwed = true }
+          if mpJoin?.ackOptionBody() != nil { joinConfirmation = .proofOwed }
           if mpJoin?.outcome == .failed { mpJoinRejectPending = true }
         }
         acknowledged(f, p.options.timestampEcho, now)
@@ -1401,6 +1435,10 @@ public struct TcpConnection: ~Copyable {
       // carry data and FIN; process those below in synchronized state.
       establish(p)
       armPassiveMultipath()
+      if mpJoinPassive?.outcome == .joined {
+        joinReplyPending = true
+        ackPending = true
+      }
     }
     let rc = rx.acknowledgement
     let offset = delta(p.sequence, rc.next)
@@ -1457,6 +1495,7 @@ public struct TcpConnection: ~Copyable {
     // ordinary sequence space; the pointer itself is advisory-only and the
     // wire codec does not even surface it.
     guard p.flags & 0x10 == 0x10 else { return false }
+    if joinProofOwed || mpJoinRejectPending { return true }
     // RFC 9768 §3.2: every CE-marked Acceptable segment counts, control
     // packets and retransmissions included. SYN-bearing segments returned
     // above, so everything reaching here is countable.
@@ -1465,6 +1504,20 @@ public struct TcpConnection: ~Copyable {
     if advance > Int(unacknowledged) || advance < -maxPeerWindow {
       ackPending = true
       return true
+    }
+    if case .awaiting = joinConfirmation, p.ack == next {
+      joinConfirmation = .confirmed
+      // Composition must attach the subflow before consuming session data.
+      if len > 0 {
+        ackPending = true
+        return true
+      }
+    }
+    if let responder = mpJoinPassive, responder.outcome == .joined,
+      responder.verifiesAck(p.options.multipath.first(where: { $0.subtype == 1 })?.body)
+    {
+      joinReplyPending = true
+      ackPending = true
     }
     if advance >= 0, delta(p.sequence, wl1) > 0 || (p.sequence == wl1 && delta(p.ack, wl2) >= 0) {
       peerWindow = Int(p.window) << sendShift
@@ -1803,7 +1856,8 @@ public struct TcpConnection: ~Copyable {
   }
   var outputRoom: Int {
     // Once publication starts, drain this backing store before extending it.
-    !mpJoinRejectPending && output.startIndex == 0 ? max(0, outputLimit - output.count) : 0
+    joinCanSend && !mpJoinRejectPending && output.startIndex == 0
+      ? max(0, outputLimit - output.count) : 0
   }
   /// Called only at send commit under the stream lock. No transport callback
   /// runs while the client's completion port is locked.
@@ -1837,6 +1891,30 @@ public struct TcpConnection: ~Copyable {
         next, ack.next, 0x04, UInt32(min(65535, ack.window >> receiveShift)), options, [], ae: false)
       guard emit(frame) else { return false }
       abort()
+      return true
+    }
+    if joinProofOwed {
+      guard publish(next, 16, [], emit) else { return false }
+      ackPending = false
+      return true
+    }
+    if case .awaiting(let deadline, let interval, let retries) = joinConfirmation {
+      guard now >= deadline else { return false }
+      if retries >= retryLimit {
+        abort()
+        state = .timedOut
+        return false
+      }
+      guard publish(next, 16, [], emit, joinProof: true) else { return false }
+      let nextInterval = min(60_000_000_000, interval * 2)
+      joinConfirmation = .awaiting(
+        deadline: tcpLater(now, nextInterval), interval: nextInterval, retries: retries + 1)
+      return true
+    }
+    if joinReplyPending {
+      guard publish(next, 16, [], emit) else { return false }
+      joinReplyPending = false
+      ackPending = false
       return true
     }
     // RFC 5482: unacknowledged output outlived the user timeout. Checked

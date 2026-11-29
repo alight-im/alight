@@ -144,6 +144,103 @@ final class TcpMptcpTests: XCTestCase {
       XCTAssertEqual(c.state, .reset)
     }
   }
+
+  func testJoinProofIsRetriedUntilPeerConfirms() {
+    let localKey: UInt64 = 0x1111_2222_3333_4444
+    var session = MpSession(role: .initiator, localKey: localKey, peerKey: responderKey, entropy: 99)
+    let (join, _) = session.joinInitiator()
+    var responder = MpJoinResponder(
+      localKey: responderKey, peerKey: localKey, nonce: 0x1234_5678, addressId: 1)
+    responder.receiveSyn(join.synOptionBody()[...])
+    guard let body = responder.synAckOptionBody() else { return XCTFail("missing join proof") }
+    var options: [UInt8] = [2, 4, 5, 0xb4, 30, UInt8(2 + body.count)] + body
+    while options.count % 4 != 0 { options.append(1) }
+    let synAck = tcpSegment(wire(70, [], flags: 18, options: options, ack: 1001, window: 60000))!
+    let clientPath = TcpPath(
+      local: synAck.destination, remote: synAck.source, localPort: synAck.destinationPort,
+      remotePort: synAck.sourcePort, mtu: 1500)!
+    if let _ = TcpConnection(
+      path: clientPath, initialSequence: 1000, receiveBytes: 4096,
+      multipathKey: localKey, multipathJoin: join)
+    {
+      XCTFail("MP_CAPABLE and MP_JOIN must not share a connection")
+    }
+    var client = TcpConnection(
+      path: clientPath, initialSequence: 1000, receiveBytes: 4096, retries: 3,
+      multipathJoin: join)!
+    XCTAssertFalse(client.connect(at: 0, fastOpen: .cookie([1, 2, 3, 4]), data: [9][...]) { _ in true })
+    var synBytes: [UInt8] = []
+    XCTAssertTrue(client.connect(at: 0) { synBytes = $0; return true })
+    XCTAssertTrue(client.input(synAck, at: 1) { _ in true })
+    XCTAssertNil(client.multipathJoinSessionKeys)
+    XCTAssertEqual(client.write([1][...], at: 2) { _ in true }, 0)
+    let premature = tcpSegment(wire(71, [9], flags: 24, ack: 1001, window: 60000))!
+    XCTAssertTrue(client.input(premature, at: 2) { _ in true })
+    XCTAssertEqual(client.readable, 0)
+    XCTAssertFalse(client.pump(at: 2) { _ in false })
+    var proofBytes: [UInt8] = []
+    XCTAssertTrue(client.pump(at: 3) { proofBytes = $0; return true })
+    guard let syn = tcpSegment(synBytes), let proof = tcpSegment(proofBytes),
+      let proofOption = proof.options.multipath.first(where: { $0.subtype == 1 })
+    else { return XCTFail("missing MP_JOIN ACK") }
+    responder.receiveAck(proofOption.body)
+    XCTAssertEqual(responder.outcome, .joined)
+    let serverPath = TcpPath(
+      local: clientPath.remote, remote: clientPath.local,
+      localPort: clientPath.remotePort, remotePort: clientPath.localPort, mtu: 1500)!
+    var server = TcpConnection(
+      accepted: serverPath, localNext: 71, peer: TcpPeerSyn(syn), capacity: 4096,
+      timestampOffset: nil, now: 3, multipathJoinResponder: responder)!
+    XCTAssertTrue(server.input(proof, at: 3) { _ in true })
+    XCTAssertFalse(server.pump(at: 4) { _ in false })
+    var droppedReply: [UInt8] = []
+    XCTAssertTrue(server.pump(at: 5) { droppedReply = $0; return true })
+    XCTAssertNotNil(tcpSegment(droppedReply))
+    XCTAssertNil(client.multipathJoinSessionKeys)
+    guard let deadline = client.nextDeadline else { return XCTFail("missing proof timer") }
+    XCTAssertFalse(client.pump(at: deadline) { _ in false })
+    var retryBytes: [UInt8] = []
+    XCTAssertTrue(client.pump(at: deadline &+ 1) { retryBytes = $0; return true })
+    guard let retry = tcpSegment(retryBytes),
+      let retryOption = retry.options.multipath.first(where: { $0.subtype == 1 })
+    else { return XCTFail("missing retried proof") }
+    XCTAssertEqual(Array(retryOption.body), Array(proofOption.body))
+    XCTAssertTrue(server.input(retry, at: deadline &+ 1) { _ in true })
+    var replyBytes: [UInt8] = []
+    XCTAssertTrue(server.pump(at: deadline &+ 2) { replyBytes = $0; return true })
+    guard let reply = tcpSegment(replyBytes) else { return XCTFail("missing confirmation") }
+    XCTAssertTrue(client.input(reply, at: deadline &+ 3) { _ in true })
+    XCTAssertNotNil(client.multipathJoinSessionKeys)
+    XCTAssertGreaterThan(client.writableBytes, 0)
+  }
+
+  func testJoinProofTimesOutAfterRetryBudget() {
+    let localKey: UInt64 = 0x1111_2222_3333_4444
+    var session = MpSession(role: .initiator, localKey: localKey, peerKey: responderKey, entropy: 99)
+    let (join, _) = session.joinInitiator()
+    var responder = MpJoinResponder(
+      localKey: responderKey, peerKey: localKey, nonce: 0x1234_5678, addressId: 1)
+    responder.receiveSyn(join.synOptionBody()[...])
+    guard let body = responder.synAckOptionBody() else { return XCTFail("missing join proof") }
+    var options: [UInt8] = [2, 4, 5, 0xb4, 30, UInt8(2 + body.count)] + body
+    while options.count % 4 != 0 { options.append(1) }
+    let synAck = tcpSegment(wire(70, [], flags: 18, options: options, ack: 1001, window: 60000))!
+    let path = TcpPath(
+      local: synAck.destination, remote: synAck.source, localPort: synAck.destinationPort,
+      remotePort: synAck.sourcePort, mtu: 1500)!
+    var client = TcpConnection(
+      path: path, initialSequence: 1000, receiveBytes: 4096, retries: 1,
+      multipathJoin: join)!
+    XCTAssertTrue(client.connect(at: 0) { _ in true })
+    XCTAssertTrue(client.input(synAck, at: 1) { _ in true })
+    XCTAssertTrue(client.pump(at: 2) { _ in true })
+    guard let retry = client.nextDeadline else { return XCTFail("missing retry timer") }
+    XCTAssertTrue(client.pump(at: retry) { _ in true })
+    guard let timeout = client.nextDeadline else { return XCTFail("missing timeout") }
+    XCTAssertFalse(client.pump(at: timeout) { _ in XCTFail("unexpected retransmission"); return true })
+    XCTAssertEqual(client.state, .timedOut)
+    XCTAssertNil(client.multipathJoinSessionKeys)
+  }
 }
 
 final class TcpMptcpPassiveTests: XCTestCase {

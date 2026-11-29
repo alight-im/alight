@@ -347,20 +347,18 @@ public struct MpJoinResponder {
   /// order and nonces. Mismatch fails closed — the subflow never admits.
   public mutating func receiveAck(_ body: ArraySlice<UInt8>?) {
     guard outcome == .proposed, peerNonce != nil else { return }
+    outcome = verifiesAck(body) ? .joined : .failed
+  }
+
+  /// Validate retransmitted proofs after the responder has joined.
+  func verifiesAck(_ body: ArraySlice<UInt8>?) -> Bool {
     guard let body, let join = MpJoin.decode(body), join.truncatedHmac.count == 20,
       let peerNonce
-    else {
-      outcome = .failed
-      return
-    }
+    else { return false }
     let expect = mpJoinHmac(
       ownKey: peerKey, peerKey: localKey, ownNonce: peerNonce, peerNonce: nonce,
       sha256: sha256)
-    guard expect.count >= 20, Array(expect[0..<20]) == join.truncatedHmac else {
-      outcome = .failed
-      return
-    }
-    outcome = .joined
+    return expect.count >= 20 && Array(expect[0..<20]) == join.truncatedHmac
   }
 
   /// The initiator's advertised address id, for the session's removal
