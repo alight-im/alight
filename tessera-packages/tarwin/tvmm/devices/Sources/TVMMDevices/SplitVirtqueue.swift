@@ -48,6 +48,7 @@ public enum SplitVirtqueueError: Error, Equatable, Sendable {
   case descriptorDirectionInvalid
   case availableIndexExceedsQueue
   case usedLengthTooLarge
+  case usedBatchInvalid
 }
 
 /// The guest-visible placement of one split virtqueue (virtio 1.3 sections
@@ -307,6 +308,37 @@ public struct SplitVirtqueue: Equatable, Sendable {
     }
   }
 
+  /// Publish a batch of used-ring entries atomically at the ring's index:
+  /// every entry is in memory before the used index moves, so a driver never
+  /// observes a proper prefix as completed work. This is required where one
+  /// device operation consumes several buffers, most visibly mergeable
+  /// virtio-net receive packets.
+  @discardableResult
+  public mutating func completeAll(
+    _ completions: [(chain: VirtioDescriptorChain, bytesWritten: UInt64)],
+    layout: SplitVirtqueueLayout, memory: any VirtioMemory, features: UInt64
+  ) throws -> Bool {
+    guard !completions.isEmpty, completions.count <= layout.queueSize else {
+      throw SplitVirtqueueError.usedBatchInvalid
+    }
+    for completion in completions where completion.bytesWritten > UInt64(UInt32.max) {
+      throw SplitVirtqueueError.usedLengthTooLarge
+    }
+    let oldIndex = nextUsedIndex
+    var newIndex = oldIndex
+    for completion in completions {
+      let element = bytesLE32(UInt32(completion.chain.head))
+        + bytesLE32(UInt32(completion.bytesWritten))
+      try memory.writeBytes(at: layout.usedRingAddress(Int(newIndex)), bytes: element)
+      newIndex &+= 1
+    }
+    try memory.writeUInt16(at: layout.usedIndexAddress, value: newIndex)
+    nextUsedIndex = newIndex
+    return try interruptNeeded(
+      newIndex: newIndex, oldIndex: oldIndex, layout: layout,
+      memory: memory, features: features)
+  }
+
   /// Publish a used-ring entry for a popped chain and answer whether the
   /// driver must be interrupted for it. `bytesWritten` is the virtio used
   /// length: the number of bytes the device wrote into writable descriptors,
@@ -316,17 +348,8 @@ public struct SplitVirtqueue: Equatable, Sendable {
     _ chain: VirtioDescriptorChain, bytesWritten: UInt64,
     layout: SplitVirtqueueLayout, memory: any VirtioMemory, features: UInt64
   ) throws -> Bool {
-    guard bytesWritten <= UInt64(UInt32.max) else {
-      throw SplitVirtqueueError.usedLengthTooLarge
-    }
-    let oldIndex = nextUsedIndex
-    let element = bytesLE32(UInt32(chain.head)) + bytesLE32(UInt32(bytesWritten))
-    try memory.writeBytes(at: layout.usedRingAddress(Int(oldIndex)), bytes: element)
-    let newIndex = oldIndex &+ 1
-    try memory.writeUInt16(at: layout.usedIndexAddress, value: newIndex)
-    nextUsedIndex = newIndex
-    return try interruptNeeded(
-      newIndex: newIndex, oldIndex: oldIndex, layout: layout,
+    try completeAll(
+      [(chain: chain, bytesWritten: bytesWritten)], layout: layout,
       memory: memory, features: features)
   }
 
