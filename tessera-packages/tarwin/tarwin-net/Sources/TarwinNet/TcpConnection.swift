@@ -471,6 +471,131 @@ private struct TcpReceiveSlab: ~Copyable {
   }
 }
 
+/// A subflow's bound multipath mappings, over slab storage (decision
+/// NET-110, a step of the kernel-profile conversion program in WORKER.md).
+/// The ring is an `MpMappingRing` exactly, in words fixed at creation and
+/// never grown: `TcpConnectionLayout.mappingRecords` of them, one per
+/// first-transmission flight the fixed flight ring can hold. A full ring
+/// is the same backpressure a full flight ring is — first transmissions
+/// probe it before committing sequence space, so the connection simply
+/// emits nothing further until acknowledgments free records, and the
+/// session scheduler holds a chunk it cannot assign. The hosted growing
+/// `MpMappingQueue` no longer reaches the connection.
+private struct MpMappingSlab: ~Copyable {
+  private let words: UnsafeMutableBufferPointer<UInt64>
+
+  init(mappings: Int = TcpConnectionLayout.mappingRecords) {
+    guard let needed = MpMappingRing.storageWords(mappings: mappings)
+    else { preconditionFailure("mapping capacity out of range") }
+    words = .allocate(capacity: needed)
+    words.initialize(repeating: 0)
+    precondition(
+      MpMappingRing(formatting: words, mappings: mappings) != nil,
+      "fresh mapping storage does not format")
+  }
+
+  deinit {
+    // The words are trivial; deallocation needs no deinitialization.
+    words.deallocate()
+  }
+
+  private func withRing<R>(_ body: (MpMappingRing) -> R) -> R {
+    // Invariant: the storage was formatted at creation and never leaves.
+    body(MpMappingRing(attaching: words)!)
+  }
+
+  var isEmpty: Bool { withRing { $0.isEmpty } }
+  /// No record is free for one more binding: transport backpressure,
+  /// never a reason to grow.
+  var isFull: Bool { withRing { $0.isFull } }
+
+  /// False when the ring is full or the mapping starts before the last
+  /// one ends. Callers probe `isFull` where committing sequence space
+  /// would make the refusal a failure rather than backpressure.
+  func append(_ mapping: MpSubflowMapping) -> Bool { withRing { $0.append(mapping) } }
+  func mapping(startingAt sequence: UInt32) -> MpSubflowMapping? {
+    withRing { $0.mapping(startingAt: sequence) }
+  }
+  func index(of mapping: MpSubflowMapping) -> Int? { withRing { $0.index(of: mapping) } }
+  func continuesMapping(at sequence: UInt32) -> Bool {
+    withRing { $0.continuesMapping(at: sequence) }
+  }
+  func shorten(_ index: Int, to length: Int) -> Bool {
+    withRing { $0.shorten(index, to: length) }
+  }
+  func removeAcknowledged(through acknowledged: UInt32, each: (UInt64) -> Void) {
+    withRing { ring in _ = ring.removeAcknowledged(through: acknowledged, each: each) }
+  }
+}
+
+/// The facts a subflow has learned for its session, over slab storage
+/// (decision NET-110, a step of the kernel-profile conversion program in
+/// WORKER.md). The queues are `MpSubflowEvents` exactly, in words fixed at
+/// creation and never grown, at `TcpConnectionLayout.mpEventCapacity`.
+/// Composition drains every queue after each input pass, and one pass
+/// appends at most a handful of facts per kind — one reset, one
+/// acknowledgment fact, one Data ACK, the mappings of one segment's
+/// payload and the control options one segment's option space carries —
+/// so the capacities hold several undrained passes. A full ring refuses
+/// the event: composition that has stopped draining for that long has a
+/// subflow it can no longer truthfully treat as live, and the dropped fact
+/// is exactly the backpressure its stall answers. The hosted growing
+/// `MpSubflowEventQueue` no longer reaches the connection.
+private struct MpSubflowEventSlab: ~Copyable {
+  private let words: UnsafeMutableBufferPointer<UInt64>
+
+  init(capacity: MpSubflowEventCapacity = TcpConnectionLayout.mpEventCapacity) {
+    guard let needed = MpSubflowEvents.storageWords(capacity)
+    else { preconditionFailure("event capacity out of range") }
+    words = .allocate(capacity: needed)
+    words.initialize(repeating: 0)
+    precondition(
+      MpSubflowEvents(formatting: words, capacity) != nil,
+      "fresh event storage does not format")
+  }
+
+  deinit {
+    // The words are trivial; deallocation needs no deinitialization.
+    words.deallocate()
+  }
+
+  private func withEvents<R>(_ body: (MpSubflowEvents) -> R) -> R {
+    // Invariant: the storage was formatted at creation and never leaves.
+    body(MpSubflowEvents(attaching: words)!)
+  }
+
+  /// Each append is its ring's, which changes nothing when the kind's
+  /// ring is full. The connection cannot report a fact it has no room for
+  /// any other way — the peer cannot be backpressured for control it has
+  /// already sent — so a refused fact is dropped, which only a composition
+  /// that has stopped draining can cause.
+  func append(_ mapping: MpInboundMapping) { _ = withEvents { $0.append(mapping) } }
+  func append(_ reset: MpSubflowReset) { _ = withEvents { $0.append(reset) } }
+  func append(_ fact: MpAcknowledgmentFact) { _ = withEvents { $0.append(fact) } }
+  func appendDataAck(_ value: UInt64) { _ = withEvents { $0.appendDataAck(value) } }
+  func appendChecksumFailure(_ dsn: UInt64) {
+    _ = withEvents { $0.appendChecksumFailure(dsn) }
+  }
+  /// A body longer than a TCP option can carry is not an option: nothing
+  /// is held for it.
+  func appendControl(subtype: UInt8, body: PacketBytes) {
+    guard body.count <= MpSubflowEvents.controlBodyLimit else { return }
+    _ = withEvents { $0.appendControl(subtype: subtype, body: body) }
+  }
+
+  func takeInbound() -> MpInboundMapping? { withEvents { $0.takeInbound() } }
+  func takeReset() -> MpSubflowReset? { withEvents { $0.takeReset() } }
+  func takeAcknowledgment() -> MpAcknowledgmentFact? {
+    withEvents { $0.takeAcknowledgment() }
+  }
+  func takeDataAck() -> UInt64? { withEvents { $0.takeDataAck() } }
+  func takeChecksumFailure() -> UInt64? { withEvents { $0.takeChecksumFailure() } }
+  func takeControl(into body: inout PacketWriter) -> UInt8? {
+    withEvents { $0.takeControl(into: &body) }
+  }
+  func removeAll() { withEvents { $0.removeAll() } }
+}
+
 /// Conservative active opener: one unacknowledged segment. Serialize on
 /// one lock; callbacks never reenter. The caller authorizes the interface
 /// and epoch at ingress and on *every* egress, including retransmissions.
@@ -739,7 +864,7 @@ public struct TcpConnection: ~Copyable {
   /// session mode installs mappings from the scheduler. Retransmissions
   /// look up by sequence — a mapping, once bound, never changes (RFC 8684
   /// §3.3.1 first-copy binding).
-  private var mpMappings = MpMappingQueue()
+  private let mpMappings = MpMappingSlab()
   /// Session mode: mappings arrive from the scheduler instead of being
   /// derived linearly. Set once by composition before data flows.
   private var mpExternalMappings = false
@@ -770,7 +895,7 @@ public struct TcpConnection: ~Copyable {
   /// the full data sequence numbers of inbound DSS checksum failures —
   /// RFC 8684 §3.7 requires MP_FAIL to name the failing segment's exact
   /// start, not a count or the receiver's ack position.
-  private var mpEvents = MpSubflowEventQueue()
+  private let mpEvents = MpSubflowEventSlab()
   /// A finite inbound mapping whose payload spans several contiguous TCP
   /// segments. Payload copies are bounded by the 16-bit wire length and
   /// retained only until the checksum can be validated; no byte enters the
@@ -2380,20 +2505,27 @@ public struct TcpConnection: ~Copyable {
     flight.appLimited = output.isEmpty
     // The fixed record ring is transport backpressure: nothing is emitted
     // until its flight can certainly be recorded, keeping publication and
-    // sequence commitment atomic.
+    // sequence commitment atomic. A first transmission that would bind a
+    // new mapping probes the fixed mapping ring the same way: one record
+    // per first-transmission flight, so it is never fuller than the flight
+    // ring this emission already probed, and no room is ordinary
+    // backpressure rather than a committed sequence number.
+    let bindsMapping =
+      mpSendIdsn != 0 && (!bytes.isEmpty || reference != nil || flags & 1 != 0)
+      && flags & 2 == 0 && mpMappings.mapping(startingAt: next) == nil
     guard flights.canAppend(flight, payloadBytes: bytes.count),
+      !bindsMapping || !mpMappings.isFull,
       publish(next, flags, bytes, emit, reference: reference)
     else { return false }
     precondition(flights.append(flight, payload: bytes), "probed flight record is not free")
-    if mpSendIdsn != 0, (!bytes.isEmpty || reference != nil || flags & 1 != 0), flags & 2 == 0,
-      mpMappings.mapping(startingAt: next) == nil
-    {
+    if bindsMapping {
       let bound = mpMappings.append(
         MpSubflowMapping(
           ssn: next, dsn: mpDsn(forSubflowSeq: next) ?? 0,
           length: UInt32(bytes.count + (reference?.count ?? 0) + (flags & 1 != 0 ? 1 : 0)),
           fin: flags & 1 != 0))
-      // The flight starts at `next`, where the last mapping ended.
+      // The flight starts at `next`, where the last mapping ended, and the
+      // ring's room was probed.
       precondition(bound, "a flight's mapping follows the mappings before it")
     }
     next = next &+ UInt32(bytes.count + (reference?.count ?? 0) + (flags & 3 != 0 ? 1 : 0))
