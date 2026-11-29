@@ -36,7 +36,7 @@ import Testing
             let fixed = space.map(
               space: memory, object: data, objectOffset: 0, size: 4096,
               fixedBase: ordinary + 4096, dynamicBase: 0, protection: .readWrite,
-              executeRight: false, guardBefore: 4096, guardAfter: 4096)
+              writeRight: true, executeRight: false, guardBefore: 4096, guardAfter: 4096)
             #expect(fixed == ordinary + 4096)
             let writeLookup = space.lookup(ordinary + 4096, write: true, execute: false)
             let guardLookup = space.lookup(ordinary, write: false, execute: false)
@@ -47,19 +47,19 @@ import Testing
             let overlappingFixed = space.map(
               space: memory, object: data, objectOffset: 0, size: 4096,
               fixedBase: ordinary + 2 * 4096, dynamicBase: 0, protection: .readWrite,
-              executeRight: false)
+              writeRight: true, executeRight: false)
             #expect(overlappingFixed == nil)
             let unsealedRX = space.map(
               space: memory, object: code, objectOffset: 0, size: 4096,
               fixedBase: nil, dynamicBase: ordinary + 8 * 4096, protection: .readExecute,
-              executeRight: true)
+              writeRight: true, executeRight: true)
             #expect(unsealedRX == nil)
             let sealed = memory.seal(code)
             #expect(sealed)
             let sealedRX = space.map(
               space: memory, object: code, objectOffset: 0, size: 4096,
               fixedBase: nil, dynamicBase: ordinary + 8 * 4096, protection: .readExecute,
-              executeRight: true)
+              writeRight: true, executeRight: true)
             #expect(sealedRX == ordinary + 8 * 4096)
             let busyUnreserve = space.unreserve(base: ordinary)
             #expect(!busyUnreserve)
@@ -156,7 +156,7 @@ import Testing
                   guard let base = user.map(
                     space: memory, object: data, objectOffset: 0, size: 4096,
                     fixedBase: nil, dynamicBase: dynamicBase, protection: .readWrite,
-                    executeRight: false)
+                    writeRight: true, executeRight: false)
                   else {
                     Issue.record("map")
                     return
@@ -288,7 +288,7 @@ import Testing
             let mapped = user.map(
               space: memory, object: data, objectOffset: 0, size: 16384,
               fixedBase: nil, dynamicBase: UInt64(1) << 42, protection: .readWrite,
-              executeRight: false)
+              writeRight: true, executeRight: false)
             #expect(mapped == nil)
             let destroyed = memory.destroy(data)
             #expect(destroyed)
@@ -381,7 +381,7 @@ import Testing
             let mapped = user.map(
               space: memory, object: object, objectOffset: 0, size: 2 * 1024 * 1024,
               fixedBase: largeBase, dynamicBase: largeBase, protection: .readWrite,
-              executeRight: false)
+              writeRight: true, executeRight: false)
             let promotedWhenPopulated = user.largePagePromotion(
               space: memory, address: largeBase + 4096, kind: .x64Page2MiB)
 
@@ -399,7 +399,7 @@ import Testing
             let small = user.map(
               space: memory, object: object, objectOffset: 0, size: 4096,
               fixedBase: smallBase, dynamicBase: smallBase, protection: .readWrite,
-              executeRight: false)
+              writeRight: true, executeRight: false)
             let promotedInSmallMapping = user.largePagePromotion(
               space: memory, address: smallBase, kind: .x64Page2MiB)
             #expect(committedAll)
@@ -452,7 +452,7 @@ import Testing
             // One 8-page mapping; punch a 2-page hole out of the middle.
             let mapped = space.map(
               space: memory, object: data, objectOffset: 0, size: 8 * 4096,
-              fixedBase: nil, dynamicBase: base, protection: .readWrite, executeRight: false)
+              fixedBase: nil, dynamicBase: base, protection: .readWrite, writeRight: true, executeRight: false)
             #expect(mapped == base)
             let hole = space.unmapRange(base: base + 3 * 4096, size: 2 * 4096)
             #expect(hole)
@@ -478,7 +478,7 @@ import Testing
             // Protect the tail fragment read-only; the head keeps write.
             let narrowed = space.protectRange(
               base: base + 6 * 4096, size: 2 * 4096, protection: .read,
-              space: memory, executeRight: false)
+              space: memory)
             #expect(narrowed)
             let inner = space.queryMapping(base + 6 * 4096)
             #expect(inner?.protection == .read && inner?.size == 2 * 4096)
@@ -487,7 +487,7 @@ import Testing
             // Protect spanning a hole fails without partial mutation.
             let spanning = space.protectRange(
               base: base + 2 * 4096, size: 4 * 4096, protection: .read,
-              space: memory, executeRight: false)
+              space: memory)
             #expect(!spanning)
             let headAfter = space.queryMapping(base)
             #expect(headAfter?.protection == .readWrite && headAfter?.size == 3 * 4096)
