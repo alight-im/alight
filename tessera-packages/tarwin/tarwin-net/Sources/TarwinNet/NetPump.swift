@@ -801,6 +801,9 @@ public final class NetPump {
           if automaticSessions { adoptMultipath(connectionId: connectionId) }
           rearm(connectionId)
           accept(connectionId, id)
+          // The completing ACK can carry data or a join proof. Its
+          // response is immediate work, not a timer deadline.
+          _ = pump(connectionId, at: now, publish: publish)
         }
         return true
       }

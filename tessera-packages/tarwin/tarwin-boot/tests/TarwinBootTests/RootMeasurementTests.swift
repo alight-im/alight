@@ -186,4 +186,15 @@ private struct RootTestPort: TpmPort {
   }
   #expect(emptyState.stopped && emptyState.used == UInt64(header.count))
   #expect(untouched.codes.isEmpty)
+  var shared = header + archive + [UInt8](repeating: 0, count: 128)
+  let sharedBefore = shared
+  var aliasState = MeasurementLog(used: UInt64(header.count), stopped: false)
+  #expect(!shared.withUnsafeMutableBytes { buffer in
+    measureSoftRebootBootSet(
+      archive: .init(rebasing: buffer[header.count..<header.count + archive.count]),
+      initialPCR: initial, port: &untouched, state: &aliasState, log: buffer, label: "boot")
+  })
+  #expect(aliasState.stopped && aliasState.used == header.count)
+  #expect(untouched.codes.isEmpty)
+  #expect(shared == sharedBefore)
 }
