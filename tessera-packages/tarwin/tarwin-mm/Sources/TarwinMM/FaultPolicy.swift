@@ -144,12 +144,36 @@ public func resolveFault(
   return FaultResolution(action: action, largePage: large)
 }
 
+public enum ObjectFaultPermission: UInt8, Equatable, Sendable {
+  case exception = 0
+  case mapReadOnly = 1
+  case mapWritable = 2
+}
+
 /// Translation the architecture layer may publish after the object-level
 /// fault driver runs. Read-only publication is mandatory for shared
 /// copy-on-write frames: a writable translation would bypass the private
 /// copy. Writable publication is correct only for exclusively owned frames.
-public enum ObjectFaultResolution: UInt8, Equatable, Sendable {
-  case exception = 0
-  case mapReadOnly = 1
-  case mapWritable = 2
+/// The cache attribute travels with the successful translation because the
+/// object operation that changes it must affect later translation
+/// publication; an exception publishes nothing and carries the default.
+public struct ObjectFaultResolution: Equatable, Sendable {
+  public let permission: ObjectFaultPermission
+  public let cachePolicy: MemoryCachePolicy
+
+  public init(permission: ObjectFaultPermission, cachePolicy: MemoryCachePolicy) {
+    self.permission = permission
+    self.cachePolicy = cachePolicy
+  }
+
+  public static let exception = ObjectFaultResolution(
+    permission: .exception, cachePolicy: .writeBack)
+  public static let mapReadOnly = ObjectFaultResolution(
+    permission: .mapReadOnly, cachePolicy: .writeBack)
+  public static let mapWritable = ObjectFaultResolution(
+    permission: .mapWritable, cachePolicy: .writeBack)
+
+  public func withCachePolicy(_ policy: MemoryCachePolicy) -> ObjectFaultResolution {
+    ObjectFaultResolution(permission: permission, cachePolicy: policy)
+  }
 }

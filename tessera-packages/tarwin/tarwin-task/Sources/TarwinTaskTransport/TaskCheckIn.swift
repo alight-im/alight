@@ -1,3 +1,4 @@
+#if os(macOS)
 import Darwin
 import TarwinTaskProtocol
 
@@ -97,4 +98,6 @@ public enum TaskTransportError: Error, Equatable {
   case spawn(Int32)
   case childExited(Int32)
   case invalidMessage
+  case unsupported
 }
+#endif

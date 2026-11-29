@@ -1268,6 +1268,11 @@ public struct MemoryObjectSpace: ~Copyable {
       found.page)
   }
 
+  private func faultTranslation(_ object: Int, writable: Bool) -> ObjectFaultResolution {
+    let base: ObjectFaultResolution = writable ? .mapWritable : .mapReadOnly
+    return base.withCachePolicy(objects[object].cachePolicy)
+  }
+
   /// §13.5 fault driver: resolve one logical page and report the translation
   /// the architecture layer may publish. Backing state determines the
   /// mechanism through `faultAction`: demand-zero and copy-on-write writes
@@ -1320,13 +1325,13 @@ public struct MemoryObjectSpace: ~Copyable {
           pages[entries[index].page].dirty = true
         }
       }
-      return writable ? .mapWritable : .mapReadOnly
+      return faultTranslation(object, writable: writable)
     case .zeroFill, .privateCopy:
       // Publication matches the fault: a read fault never publishes a
       // writable translation, or a later write would bypass the write fault
       // and its dirty accounting even though the frame is privately owned.
       guard materialize(object, page: page) != nil else { return .exception }
-      return writable ? .mapWritable : .mapReadOnly
+      return faultTranslation(object, writable: writable)
     case .mapResident:
       let entryPosition = entryIndex(object, page: page)
       let entry = entries[entryPosition]
@@ -1350,12 +1355,14 @@ public struct MemoryObjectSpace: ~Copyable {
             pages[current.page].dirty = true
           }
         }
-        return writable ? .mapWritable : .mapReadOnly
+        return faultTranslation(object, writable: writable)
       }
       guard entry.page >= 0 else { return .exception }
       touch(entry.page)
-      if backing == .copyOnWrite || !writable { return .mapReadOnly }
-      return .mapWritable
+      if backing == .copyOnWrite || !writable {
+        return faultTranslation(object, writable: false)
+      }
+      return faultTranslation(object, writable: true)
     case .decompress:
       // The exact logical-frame size depends on the entry tag state, which
       // the caller cannot know before resolving; slice the scratch here.
@@ -1366,7 +1373,7 @@ public struct MemoryObjectSpace: ~Copyable {
       guard decompressPage(handle, page: page, scratch: frame, pool: &pool) else {
         return .exception
       }
-      return writable ? .mapWritable : .mapReadOnly
+      return faultTranslation(object, writable: writable)
     case .swapIn:
       let slot = entries[entryIndex(object, page: page)].swapSlot
       guard slot >= 0, let backing = swapInput(slot) else { return .exception }
@@ -1375,7 +1382,7 @@ public struct MemoryObjectSpace: ~Copyable {
         frameScratch: frameScratch, compressedScratch: compressedScratch,
         nonceScratch: nonceScratch)
       else { return .exception }
-      return writable ? .mapWritable : .mapReadOnly
+      return faultTranslation(object, writable: writable)
     }
   }
 

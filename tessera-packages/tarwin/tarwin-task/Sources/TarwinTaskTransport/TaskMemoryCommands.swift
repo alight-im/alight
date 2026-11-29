@@ -1,3 +1,4 @@
+#if os(macOS)
 import Darwin
 import TarwinTaskProtocol
 
@@ -71,3 +72,4 @@ extension SpawnedTask {
     return body(buffer, entry)
   }
 }
+#endif
