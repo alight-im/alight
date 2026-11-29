@@ -49,13 +49,12 @@ extension KernelState {
     }
   }
 
-  /// Keep job memory accounting synchronized with the hosted address-space's
-  /// exact charged footprint. Increases are quota-checked; decreases always
-  /// succeed for a live member.
+  /// Keep job memory accounting synchronized with the process's exact charged
+  /// footprint: hosted address space plus every memory object it still owns.
+  /// Increases are quota-checked; decreases always succeed for a live member.
   func synchronizeFootprint(_ record: KernelProcess) {
-    guard let hosted = record.hosted else { return }
-    _ = jobTree.pointee.resizeFootprint(
-      record.execution.pointee.member, to: hosted.space.footprint)
+    guard let owner = processObjects[record.processHeader.pointee.koid] else { return }
+    _ = rechargeFootprint(owner, record)
   }
 }
 

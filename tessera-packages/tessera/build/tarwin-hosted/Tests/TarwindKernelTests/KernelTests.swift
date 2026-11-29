@@ -31,7 +31,7 @@ final class KernelTests: XCTestCase {
   func testBootStagesPageAndShutdown() throws {
     let host = RecordingHost()
     let kernel = try boot(host)
-    XCTAssertEqual(host.stages, ["time", "objects", "syscalls", "storage", "network", "scheduler", "ready"])
+    XCTAssertEqual(host.stages, ["time", "objects", "memory", "syscalls", "storage", "network", "scheduler", "ready"])
     XCTAssertEqual(host.readyCount, 1)
     let id = kernel.createKernelProcess(name: "test")
     XCTAssertTrue(kernel.containsProcess(id))
