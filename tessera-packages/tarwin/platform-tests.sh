@@ -30,6 +30,38 @@ run_script() {
 
 have() { command -v "$1" >/dev/null 2>&1; }
 
+# LLVM's inspection and object tools are machine-local harness equipment.
+# Xcode keeps some of them out of PATH and Homebrew's LLVM formula does not
+# link every one into PATH either. Discover both forms without naming a
+# machine-specific install root; a host with neither reports the probe as
+# missing harness evidence instead of failing the kernel object under test.
+llvm_tool() {
+    tool=$1
+    if have "$tool"; then
+        return 0
+    fi
+    if have xcrun && xcrun -f "$tool" >/dev/null 2>&1; then
+        shimdir=$out/llvm-shims
+        mkdir -p "$shimdir"
+        if [ ! -x "$shimdir/$tool" ]; then
+            printf '%s\n' '#!/bin/sh' "exec xcrun $tool \"\$@\"" >"$shimdir/$tool"
+            chmod +x "$shimdir/$tool"
+        fi
+        PATH="$shimdir:$PATH"
+        export PATH
+        return 0
+    fi
+    if have brew; then
+        llvm_prefix=$(brew --prefix llvm 2>/dev/null || true)
+        if [ -n "$llvm_prefix" ] && [ -x "$llvm_prefix/bin/$tool" ]; then
+            PATH="$llvm_prefix/bin:$PATH"
+            export PATH
+            return 0
+        fi
+    fi
+    return 1
+}
+
 # Every execution probe boots its kernel image under one ISA's QEMU system
 # emulator. The emulator is machine-local harness equipment: a host without
 # it cannot execute the probe at all, so the probe is reported rather than
@@ -85,9 +117,19 @@ run_script "$root/tarwin-panic/recovery/check-kernel-profile.sh"
 run_script "$root/tarwin-device/check-profile.sh"
 run_script "$root/tarwin-gpu/check-profile.sh"
 run_script "$root/tarwin-hv/check-profile.sh"
-run_script "$root/tarwin-arch-aarch64/tests/check-entry-assembly.sh"
-run_script "$root/tarwin-arch-x64/tests/check-entry-assembly.sh"
-run_script "$root/tarwin-arch-rv64/tests/check-entry-assembly.sh"
+entry_assembly_tools=yes
+for tool in clang llvm-nm llvm-objdump; do
+    if ! llvm_tool "$tool"; then
+        entry_assembly_tools=
+    fi
+done
+if [ -n "$entry_assembly_tools" ]; then
+    run_script "$root/tarwin-arch-aarch64/tests/check-entry-assembly.sh"
+    run_script "$root/tarwin-arch-x64/tests/check-entry-assembly.sh"
+    run_script "$root/tarwin-arch-rv64/tests/check-entry-assembly.sh"
+else
+    echo "entry assembly checks: not run on this host (clang, llvm-nm or llvm-objdump is not available)" >&2
+fi
 run_script "$root/tarwin-arch-x64/tests/check-embedded.sh"
 run_script "$root/tarwin-arch-rv64/tests/check-embedded.sh"
 run_script "$root/tarwin-arch-aarch64/tests/check-embedded-typecheck.sh"
@@ -117,6 +159,7 @@ run_probe qemu-system-aarch64 "$root/tarwin-arch-aarch64/tests/SecondaryEntryPro
 run_probe qemu-system-aarch64 "$root/tarwin-arch-aarch64/tests/SpeculationEntryProbe/run.sh"
 run_probe qemu-system-aarch64 "$root/tarwin-arch-aarch64/tests/TLBIRangeProbe/run.sh"
 run_probe qemu-system-aarch64 "$root/tarwin-arch-aarch64/tests/UserCopyProbe/run.sh"
+run_probe qemu-system-aarch64 "$root/tarwin-arch-aarch64/tests/SyscallEntryProbe/run.sh"
 run_script "$root/tarwin-arch-rv64/tests/check-stack-depth.sh"
 run_script "$root/tarwin-arch-x64/tests/check-stack-depth.sh"
 run_probe qemu-system-riscv64 "$root/tarwin-arch-rv64/tests/MemoryRoutinesProbe/run.sh"
@@ -151,6 +194,7 @@ run_probe qemu-system-x86_64 "$root/tarwin-arch-x64/tests/ControlFlowProbe/run.s
 run_probe qemu-system-x86_64 "$root/tarwin-arch-x64/tests/FiveLevelPagingProbe/run.sh"
 run_probe qemu-system-x86_64 "$root/tarwin-arch-x64/tests/HardwareEntropyProbe/run.sh"
 run_probe qemu-system-x86_64 "$root/tarwin-arch-x64/tests/IdleWaitProbe/run.sh"
+run_probe qemu-system-x86_64 "$root/tarwin-power/power-ports/Tests/HaltIdleProbe/run.sh"
 run_probe qemu-system-x86_64 "$root/tarwin-arch-x64/tests/KernelFloatingPointProbe/run.sh"
 run_probe qemu-system-x86_64 "$root/tarwin-arch-x64/tests/MonitorWaitProbe/run.sh"
 run_probe qemu-system-x86_64 "$root/tarwin-arch-x64/tests/ProcessorIdentityProbe/run.sh"
@@ -159,6 +203,7 @@ run_probe qemu-system-riscv64 "$root/tarwin-arch-rv64/tests/EntropyProbe/run.sh"
 run_probe qemu-system-riscv64 "$root/tarwin-arch-rv64/tests/FirmwareIdleProbe/run.sh"
 run_probe qemu-system-riscv64 "$root/tarwin-arch-rv64/tests/KernelFloatingPointProbe/run.sh"
 run_probe qemu-system-riscv64 "$root/tarwin-arch-rv64/tests/MachineIdentityProbe/run.sh"
+run_probe qemu-system-riscv64 "$root/tarwin-arch-rv64/tests/HardLockupProbe/run.sh"
 run_probe qemu-system-riscv64 "$root/tarwin-arch-rv64/tests/SpeculationEntryProbe/run.sh"
 
 # Memory-management, security, syscall, panic, probe-toolchain, counter and
@@ -174,6 +219,20 @@ run_probe qemu-system-x86_64 "$root/tarwin-mm/ports/tests/UserTranslationsProbeX
 run_multiarch_probe "$root/tarwin-security/tests/SecurityExecutionProbe/run.sh"
 run_probe qemu-system-x86_64 "$root/tarwin-security/tests/SpeculationExecutionProbe/run.sh"
 run_multiarch_probe "$root/tarwin-syscall/tests/UserTrapProbe/run.sh"
+libtessera_probe_tools=yes
+for tool in swiftc clang ld.lld llvm-objcopy; do
+    if ! llvm_tool "$tool"; then
+        libtessera_probe_tools=
+    fi
+done
+if [ -n "$libtessera_probe_tools" ]; then
+    # The native LibTessera target probe boots an unprivileged process on
+    # each available ISA and drives typed library calls through the kernel's
+    # real trap decoder, dispatcher and call providers.
+    run_multiarch_probe "$root/libtessera/Tests/TargetProbe/run.sh"
+else
+    echo "LibTessera target probe: not run on this host (swiftc, clang, ld.lld or llvm-objcopy is not available)" >&2
+fi
 run_multiarch_probe "$root/tarwin-probe/tests/NativeHitProbe/run.sh"
 run_multiarch_probe "$root/tarwin-panic/tests/LivePanicProbe/run.sh"
 run_probe qemu-system-aarch64 "$root/tarwin-trace/counters/tests/Aarch64CounterProbe/run.sh"
