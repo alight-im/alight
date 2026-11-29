@@ -28,6 +28,15 @@ final class MpSchedulerTests: XCTestCase {
       return nil
     }
     _ = c.pump(at: 2) { _ in true }
+    let confirmation = DssOption(
+      dataAck: clientIdsn, dataSequence: nil, subflowSequence: nil,
+      dataLevelLength: nil, checksum: nil, dataFin: false
+    ).encode(ack64: true, dsn64: false)
+    options = [30, UInt8(2 + confirmation.count)] + confirmation
+    while options.count % 4 != 0 { options.append(1) }
+    guard let ack = tcpSegment(wire(71, [], flags: 16, options: options, ack: 1001, window: 60000)),
+      c.input(ack, at: 2, admit: { _ in true })
+    else { return nil }
     guard c.installScheduler() else { return nil }
     return c
   }

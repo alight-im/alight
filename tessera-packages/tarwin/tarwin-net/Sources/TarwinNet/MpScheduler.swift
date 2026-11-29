@@ -101,8 +101,9 @@ public struct MpScheduler {
   @discardableResult
   public mutating func writeFin() -> Bool { plane.writeFin() }
   /// The next chunk for one subflow: lowest schedulable connection space,
-  /// fin attached when the chunk reaches it. nil when nothing is owed.
-  public mutating func assignment(subflow: UInt64, limit: Int)
+  /// fin attached when the chunk reaches it, unless `allowFinOnPayload`
+  /// defers it to a standalone mapping. nil when nothing is owed.
+  public mutating func assignment(subflow: UInt64, limit: Int, allowFinOnPayload: Bool = true)
     -> (mapping: MpMapping, payload: ArraySlice<UInt8>)?
   {
     // Membership is scheduler-level truth: the plane grants positions
@@ -110,7 +111,8 @@ public struct MpScheduler {
     // subflow must never reach it — a dead subflow holding mappings is
     // exactly the corruption MP_TCPRST teardown exists to prevent.
     guard inflight[subflow] != nil else { return nil }
-    return plane.schedule(subflow: subflow, limit: limit).map { ($0.0, $0.1) }
+    return plane.schedule(subflow: subflow, limit: limit, allowFinOnPayload: allowFinOnPayload)
+      .map { ($0.0, $0.1) }
   }
   public mutating func chunkAcknowledged(dsn: UInt64, subflow: UInt64) {
     plane.chunkSubflowAcknowledged(dsn: dsn, subflow: subflow)

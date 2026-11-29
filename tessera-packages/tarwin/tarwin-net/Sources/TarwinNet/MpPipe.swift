@@ -221,7 +221,8 @@ public struct MpPipe {
       // the writable allowance.
       let room = min(limit, connection.writableBytes)
       guard room > 0 else { return 0 }
-      guard let (mapping, payload) = scheduler.assignment(subflow: id, limit: room)
+      guard let (mapping, payload) = scheduler.assignment(
+        subflow: id, limit: room, allowFinOnPayload: !connection.needsInitialCapableData)
       else { return 0 }
       pending[id] = (mapping, Array(payload), false)
     }

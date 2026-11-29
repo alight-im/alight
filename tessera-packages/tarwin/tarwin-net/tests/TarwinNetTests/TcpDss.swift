@@ -36,6 +36,14 @@ final class TcpDssTests: XCTestCase {
     XCTAssertTrue(box.connection?.input(synAck, at: 1) { _ in true } == true)
     // absorb the handshake third ack
     _ = box.connection?.pump(at: 2) { _ in true }
+    let confirmation = DssOption(
+      dataAck: clientIdsn, dataSequence: nil, subflowSequence: nil,
+      dataLevelLength: nil, checksum: nil, dataFin: false
+    ).encode(ack64: true, dsn64: false)
+    options = mpOption(confirmation)
+    while options.count % 4 != 0 { options.append(1) }
+    let ack = tcpSegment(wire(71, [], flags: 16, options: options, ack: 1001, window: 60000))!
+    XCTAssertTrue(box.connection?.input(ack, at: 2) { _ in true } == true)
   }
 
   func testDataSegmentsCarryLinearMapping() {
@@ -59,6 +67,64 @@ final class TcpDssTests: XCTestCase {
     XCTAssertEqual(dss.dataLevelLength, UInt16(first.payload.count))
     // data ack rides along, starting at the peer idsn
     XCTAssertEqual(dss.dataAck, serverIdsn)
+  }
+
+  func testFirstDataRepeatsCapableUntilDataAck() {
+    for required in [false, true] {
+      let synAckBody = MpCapable(
+        version: 1, flags: MpCapable.flagHmacSha256 | (required ? MpCapable.flagChecksum : 0),
+        senderKey: serverKey, receiverKey: nil, dataLevelLength: nil
+      ).encode(role: .synAck, checksum: false)
+      var options: [UInt8] = [2, 4, 5, 0xb4] + mpOption(synAckBody)
+      while options.count % 4 != 0 { options.append(1) }
+      let synAck = tcpSegment(wire(70, [], flags: 18, options: options, ack: 1001, window: 60000))!
+      let path = TcpPath(
+        local: synAck.destination, remote: synAck.source, localPort: synAck.destinationPort,
+        remotePort: synAck.sourcePort, mtu: 1500)!
+      var connection = TcpConnection(
+        path: path, initialSequence: 1000, receiveBytes: 65536,
+        multipathKey: clientKey, multipathRequireChecksum: required)!
+      XCTAssertTrue(connection.connect(at: 0) { _ in true })
+      XCTAssertTrue(connection.input(synAck, at: 1) { _ in true })
+      // Simulate loss of the pure third ACK.
+      XCTAssertTrue(connection.pump(at: 2) { _ in true })
+      let payload: [UInt8] = [1, 2, 3]
+      XCTAssertEqual(connection.write(payload[...], at: 3) { _ in false }, 0)
+      var first: [UInt8] = []
+      XCTAssertEqual(connection.write(payload[...], at: 4) { first = $0; return true }, 3)
+      guard let segment = tcpSegment(first),
+        let option = segment.options.multipath.first(where: { $0.subtype == 0 }),
+        let capable = MpCapable.decode(option.body)
+      else { return XCTFail("missing first-data MP_CAPABLE") }
+      XCTAssertEqual(capable.senderKey, clientKey)
+      XCTAssertEqual(capable.receiverKey, serverKey)
+      XCTAssertEqual(capable.dataLevelLength, 3)
+      XCTAssertEqual(capable.dataChecksum, required
+        ? mpDssChecksum(dsn: clientIdsn, subflowSequence: 1, dataLevelLength: 3, payload: payload)
+        : nil)
+      XCTAssertFalse(segment.options.multipath.contains { $0.subtype == 2 })
+      var retransmitted: [UInt8] = []
+      XCTAssertTrue(connection.pump(at: 5_000_000_000) { retransmitted = $0; return true })
+      guard let retry = tcpSegment(retransmitted),
+        let retryOption = retry.options.multipath.first(where: { $0.subtype == 0 })
+      else { return XCTFail("missing retransmitted MP_CAPABLE") }
+      XCTAssertEqual(Array(retryOption.body), Array(option.body))
+      XCTAssertEqual(Array(retry.payload), payload)
+
+      let dataAck = DssOption(
+        dataAck: clientIdsn &+ 3, dataSequence: nil, subflowSequence: nil,
+        dataLevelLength: nil, checksum: nil, dataFin: false
+      ).encode(ack64: true, dsn64: false)
+      options = mpOption(dataAck)
+      while options.count % 4 != 0 { options.append(1) }
+      let ack = tcpSegment(wire(71, [], flags: 16, options: options, ack: 1004, window: 60000))!
+      XCTAssertTrue(connection.input(ack, at: 5_000_000_001) { _ in true })
+      var subsequent: [UInt8] = []
+      XCTAssertEqual(connection.write([4][...], at: 5_000_000_002) { subsequent = $0; return true }, 1)
+      guard let second = tcpSegment(subsequent) else { return XCTFail("missing second data") }
+      XCTAssertTrue(second.options.multipath.contains { $0.subtype == 2 })
+      XCTAssertFalse(second.options.multipath.contains { $0.subtype == 0 })
+    }
   }
 
   func testMappingAdvancesWithSubflowSequence() {
@@ -100,6 +166,14 @@ final class TcpDssTests: XCTestCase {
     XCTAssertTrue(connection.connect(at: 0) { _ in true })
     XCTAssertTrue(connection.input(synAck, at: 1) { _ in true })
     _ = connection.pump(at: 2) { _ in true }
+    let confirmation = DssOption(
+      dataAck: clientIdsn, dataSequence: nil, subflowSequence: nil,
+      dataLevelLength: nil, checksum: nil, dataFin: false
+    ).encode(ack64: true, dsn64: false)
+    options = mpOption(confirmation)
+    while options.count % 4 != 0 { options.append(1) }
+    let confirmed = tcpSegment(wire(0, [], flags: 16, options: options, ack: 0, window: 60000))!
+    XCTAssertTrue(connection.input(confirmed, at: 2) { _ in true })
     var transmitted: [UInt8] = []
     XCTAssertEqual(connection.write([1, 2, 3][...], at: 3) { transmitted = $0; return true }, 3)
     guard let segment = tcpSegment(transmitted),

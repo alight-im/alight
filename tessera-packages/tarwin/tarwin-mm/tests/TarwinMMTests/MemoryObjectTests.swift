@@ -146,6 +146,55 @@ private func withMemorySpace(
   }
 }
 
+@Test func sealedSharedWindowsProtectBackingUntilLastWindowRetires() {
+  withMemorySpace { space in
+    guard let parent = space.create(kind: .anonymous, pages: 3),
+      let first = space.sliceShared(parent, offset: 1, count: 1),
+      let second = space.sliceShared(parent, offset: 1, count: 1)
+    else {
+      Issue.record("objects")
+      return
+    }
+    let byte = UnsafeMutablePointer<UInt8>.allocate(capacity: 1)
+    defer { byte.deallocate() }
+    byte[0] = 0xa5
+    let input = UnsafeRawBufferPointer(start: byte, count: 1)
+    let output = UnsafeMutableRawBufferPointer(start: byte, count: 1)
+    let initial = space.write(parent, offset: 4096, from: input)
+    let pinned = space.pin(parent, pageRange: 1..<2)
+    let refusedSeal = space.seal(first)
+    let unpinned = space.unpin(parent, pageRange: 1..<2)
+    let markedVolatile = space.markPurgeable(parent, volatile: true)
+    let firstSeal = space.seal(first)
+    let repeatedSeal = space.seal(first)
+    let secondSeal = space.seal(second)
+    #expect(initial && pinned && !refusedSeal && unpinned)
+    #expect(markedVolatile == true && firstSeal && repeatedSeal && secondSeal)
+    let deniedParent = space.write(parent, offset: 4096, from: input)
+    let deniedSecond = space.write(second, offset: 0, from: input)
+    let allowedOutside = space.write(parent, offset: 0, from: input)
+    let deniedPin = space.pin(parent, pageRange: 1..<2)
+    let deniedDecommit = space.decommit(parent, pageRange: 1..<2)
+    #expect(!deniedParent && !deniedSecond && allowedOutside && !deniedPin && !deniedDecommit)
+    guard let clone = space.clone(first) else {
+      Issue.record("private snapshot")
+      return
+    }
+    byte[0] = 0x5a
+    let cloneWrite = space.write(clone, offset: 0, from: input)
+    let discarded = space.discardVolatile(parent)
+    byte[0] = 0
+    let readProtected = space.read(parent, offset: 4096, into: output)
+    #expect(cloneWrite && discarded == 1 && readProtected && byte[0] == 0xa5)
+    let firstDestroyed = space.destroy(first)
+    let stillDenied = space.write(parent, offset: 4096, from: input)
+    let secondDestroyed = space.destroy(second)
+    let allowedAfterRetirement = space.write(parent, offset: 4096, from: input)
+    let cloneDestroyed = space.destroy(clone)
+    #expect(firstDestroyed && !stillDenied && secondDestroyed && allowedAfterRetirement && cloneDestroyed)
+  }
+}
+
 @Test func memoryObjectKindsAndContiguity() {
   withMemorySpace { space in
     guard let ordinaryFirst = space.create(kind: .anonymous, pages: 3),
