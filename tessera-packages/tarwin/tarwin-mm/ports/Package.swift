@@ -14,7 +14,7 @@ import PackageDescription
 // machine that enforces tags.
 let package = Package(
   name: "TarwinMMPorts",
-  platforms: [.macOS(.v15)],
+  platforms: [.macOS(.v26)],
   products: [.library(name: "TarwinMMPorts", targets: ["TarwinMMPorts"])],
   dependencies: [
     .package(path: ".."),
