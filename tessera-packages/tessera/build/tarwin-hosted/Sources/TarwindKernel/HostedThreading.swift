@@ -189,7 +189,9 @@ extension CallContext: ThreadSpawnContext {
     let koid = header.pointee.koid
     var installedHandle: UInt64?
     if !detached {
-      switch process.table.pointee.install(UnsafePointer(header), rights: TarwinRights.defaultCreated) {
+      switch process.withHandlesWriter({ table in
+        table.install(UnsafePointer(header), rights: TarwinRights.defaultCreated)
+      }) {
       case .installed(let handle): installedHandle = handle
       case .invalidHandle, .accessDenied:
         dropCreator(header)
@@ -201,7 +203,7 @@ extension CallContext: ThreadSpawnContext {
     }
     func unwindObject() {
       if let handle = installedHandle {
-        _ = process.table.pointee.close(handle) { state.retired.append($0) }
+        _ = process.withHandlesWriter { table in table.close(handle) { state.retired.append($0) } }
       }
       dropCreator(header)
     }

@@ -128,6 +128,12 @@ public struct ProcessExecution: ~Copyable {
     handles.tighten(to: policy.handlesPerProcess)
     return body(&handles)
   }
+  /// Unconditional access for a composition that already authenticates the
+  /// caller and holds the process handle writer lock. Cleanup and launch-time
+  /// installation use this when the lifecycle gate itself would be circular.
+  public mutating func withHandlesWriter<R>(_ body: (inout HandleTable) -> R) -> R {
+    body(&handles)
+  }
   public var handleReader: HandleReadView { handles.reader }
   /// Under tree and task locks, permit exactly one successful generation
   /// against the pinned initial root. Neither suspend nor teardown resets it.

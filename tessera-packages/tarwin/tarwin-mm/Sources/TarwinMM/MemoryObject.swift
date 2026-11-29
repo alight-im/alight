@@ -18,12 +18,7 @@ public enum PhysicalMemoryUse: UInt8, Equatable, Sendable {
   case firmwareTable = 2
 }
 
-public enum MemoryCachePolicy: UInt8, Equatable, Sendable {
-  case writeBack = 0
-  case writeCombining = 1
-  case uncached = 2
-  case device = 3
-}
+public typealias MemoryCachePolicy = KCore.MemoryCachePolicy
 
 public struct MemoryObjectHandle: Equatable, Sendable {
   public let slot: Int

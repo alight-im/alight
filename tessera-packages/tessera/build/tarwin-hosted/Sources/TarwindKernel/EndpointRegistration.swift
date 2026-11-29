@@ -10,7 +10,7 @@ extension CallContext: EndpointCallContext {
   func pinCaller(_ visit: (HandleReadView) -> PinResult) -> PinResult {
     var retirement = Retirement(state: state, process: id)
     _ = retirement
-    return visit(process.table.pointee.reader)
+    return visit(process.handleReader)
   }
 
   func callerEntitlements() -> UInt64 {
@@ -40,7 +40,7 @@ extension CallContext: EndpointCallContext {
     guard let header = newHeader(kind: TarwinKind.endpoint, rights: TarwinRights.defaultCreated) else {
       return nil
     }
-    switch process.table.pointee.install(UnsafePointer(header), rights: rights) {
+    switch process.withHandlesWriter({ table in table.install(UnsafePointer(header), rights: rights) }) {
     case .installed(let name):
       let koid = header.pointee.koid
       dropCreator(header)
@@ -61,7 +61,7 @@ extension CallContext: EndpointCallContext {
   func postCompletion(
     port: UInt64, key: UInt64, error: UInt64, result0: UInt64, result1: UInt64, aux: UInt64
   ) {
-    switch process.table.pointee.reader.pinWithinEpoch(port, kind: TarwinKind.port, need: 8) {
+    switch process.handleReader.pinWithinEpoch(port, kind: TarwinKind.port, need: 8) {
     case .found(let grant):
       guard let object = state.portObjects[grant.header.pointee.koid] else {
         grant.drop { state.retired.append($0) }

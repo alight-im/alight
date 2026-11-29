@@ -45,7 +45,7 @@ final class EndpointRegistrationTests: XCTestCase {
     var pinned = false
     kernel.state.lock.withLock {
       let record = kernel.state.processes[process]!
-      switch record.table.pointee.reader.pinWithinEpoch(
+      switch record.handleReader.pinWithinEpoch(
         created.first, kind: TarwinKind.endpoint, need: TarwinRights.wait | TarwinRights.inspect)
       {
       case .found(let grant):

@@ -47,12 +47,11 @@ final class KernelProcess {
   var hosted: HostedTaskInstance?
   var hasRealtimeSchedulingGrant = false
   let name: String
-  /// Object identity and spec lifecycle state. The public handle table remains
-  /// separate in this hosted composition; cleanup drains both tables, and the
-  /// lifecycle table carries the ProcessExecution contract state.
+  /// Object identity and spec lifecycle state. ProcessExecution owns the sole
+  /// handle namespace so launch startup authority and syscall-visible handles
+  /// cannot diverge.
   let processHeader: UnsafeMutablePointer<ObjectHeader>
   let execution: UnsafeMutablePointer<ProcessExecution>
-  let table: UnsafeMutablePointer<HandleTable>
   var buffers: [TarwindKernelBuffer] = []
   init?(
     name: String, arena: Arena, salt: UInt8,
@@ -61,26 +60,24 @@ final class KernelProcess {
     self.name = name
     self.processHeader = processHeader
     let cells = arena.uninitialized(HandleCell.self, count: 256)
-    guard let publicTable = HandleTable(storage: cells, salt: salt) else { return nil }
-    table = arena.store(consume publicTable)
     self.cells = cells
     let threadSlots = arena.initialized(ThreadSlot(), count: 256)
-    let lifecycleCells = arena.uninitialized(HandleCell.self, count: 1)
     guard let lifecycle = ProcessExecution(
       header: UnsafePointer(processHeader), job: job, tree: tree,
-      slots: threadSlots, cells: lifecycleCells, salt: salt,
+      slots: threadSlots, cells: cells, salt: salt,
       initialMap: processHeader.pointee.koid)
     else { return nil }
     execution = arena.store(consume lifecycle)
-    self.lifecycleCells = lifecycleCells
   }
   private let cells: UnsafeMutableBufferPointer<HandleCell>
-  private var lifecycleCells: UnsafeMutableBufferPointer<HandleCell>?
-  deinit {
-    table.pointee.drain { _ in }
-    cells.deinitialize()
-    lifecycleCells?.deinitialize()
+  deinit { cells.deinitialize() }
+  func withHandles<R>(_ tree: borrowing JobTree, _ body: (inout HandleTable) -> R) -> R? {
+    execution.pointee.withHandles(tree: tree, body)
   }
+  func withHandlesWriter<R>(_ body: (inout HandleTable) -> R) -> R {
+    execution.pointee.withHandlesWriter(body)
+  }
+  var handleReader: HandleReadView { execution.pointee.handleReader }
   func span(_ address: UInt64, count: UInt64) -> UnsafeMutableRawBufferPointer? {
     if count == 0 { return .init(start: nil, count: 0) }
     for buffer in buffers where address >= buffer.address {
