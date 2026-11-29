@@ -15,9 +15,10 @@ KMetal's API and `MTL4Driver` protocols are stated in `kios/KMetal`.
 - `TarwinKMetal`: contexts and epochs (Tarwin.md section 22.6), textures
   with exact format, layout, compression and usage metadata plus drain-gated
   destruction (sections 22.6 and 22.7), shared events as timelines that
-  advance only on exact completion or failure (section 22.9), and serial
+  advance only on exact completion or failure (section 22.9), serial
   presentation queues with work-interval deadlines and separate GPU
-  completion and compositor release (sections 22.8 and 22.9).
+  completion and compositor release (sections 22.8 and 22.9), performance
+  counters as device resources and ordered logging control (section 22.10).
   API-visible state is validated before anything is encoded (section 22.5).
   The target has no dependencies, allocates nothing after setup and compiles
   for Embedded Swift. It also holds the driver's allocator of a GPU address
@@ -98,6 +99,24 @@ the driver answers from its own kernel query, because the seven GPU
 operation entitlements of section 25.4 name no adapter-wide class and the
 operation word a context carries is exactly those seven. Tests:
 `KMetalCounterTests`.
+
+## Logging control
+
+`KMetalLogControl` is the driver logging rule engine of Tarwin.md section
+22.10 rule 4. A compile-time log point names exact numeric subsystem and
+category IDs plus one exact level; levels are not thresholds. Ordered rules
+match the whole triple, the first live rule wins, a rule removal leaves a
+hole rather than reordering later rules, and no match disables the point.
+Rule changes resolve every registered point once into a parallel
+caller-owned decision byte, so the steady-state disabled check is that one
+byte's comparison before formatting, message evaluation, allocation, IPC or
+a lock; it never scans the rule list. Enabled points admit every event.
+Sampled points use Tarwin's deterministic one-in-sixty-four policy, with the
+first occurrence admitted and the sequence restarted by a control change.
+The control stores no message, command payload, pixels, backing memory or
+process-private bytes; platform publication ordering and redacted emission
+remain the driver service's composition obligations. Tests:
+`KMetalLogTests`; scale evidence: `KMetalLogScaleBenchmarkTests`.
 
 ## Exported shared events
 
