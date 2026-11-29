@@ -192,6 +192,12 @@ public struct ProcessExecution: ~Copyable {
   public private(set) var threadCount: UInt32 = 0
   public private(set) var exit: TaskExit?
   private var started = false, suspended = false, cleaning = false, finished = false
+  // §11.5 orders memory release after handle closing and before observer or
+  // job-accounting publication. The bit is object cleanup state rather than
+  // memory-manager state: once the caller's release edge commits, a retry of
+  // cleanup can never issue a second release even if job accounting later
+  // refuses and is retried.
+  private var cleanupMemoryCommitted = false
   // Invariant: Every object header this function is handed or holds is pinned
   // by its caller (a counted reference, the table's writer lock or the read
   // epoch), so it is alive while read here, and all of its mutable state is
@@ -768,6 +774,43 @@ public struct ProcessExecution: ~Copyable {
         tree.lastHandleClosed(job, kick: kick, terminationReady: jobTerminated)
       })
   }
+  /// Commit the memory-release effect of cleanup exactly once. This runs
+  /// after `beginCleanup` has closed the handle table and before the strict
+  /// finish publishes `TERMINATED` or changes job accounting. A false release
+  /// commits nothing and may be retried; a true one is never repeated even if
+  /// a later cleanup effect refuses and the operation resumes after it.
+  ///
+  /// The closure is the composition's memory-owner edge for this process's
+  /// initial address space. For a process with no such space it is the empty
+  /// successful edge. It runs outside the job-tree lock so the memory owner
+  /// can take its own lock in the composition's order.
+  @_semantics("tarwin.context.any")
+  public mutating func commitCleanupMemory(_ release: () -> Bool) -> Bool {
+    guard cleaning, !finished, !cleanupMemoryCommitted, release() else { return false }
+    cleanupMemoryCommitted = true
+    return true
+  }
+
+  /// Strict §11.5 cleanup finish: refuse until the memory-release effect has
+  /// committed, then publish the process's terminal signal and update job
+  /// accounting through the same validated detach as `finishCleanup`. The
+  /// compatibility finish remains for compositions whose memory edge is still
+  /// owned by their caller; new kernel compositions must use this ordering.
+  // Invariant: Every object header this function is handed or holds is pinned
+  // by its caller (a counted reference, the table's writer lock or the read
+  // epoch), so it is alive while read here, and all of its mutable state is
+  // atomic.
+  @_semantics("tarwin.context.any")
+  public mutating func finishCleanupAfterMemory(
+    tree: borrowing JobTree, notify: (UnsafePointer<ObjectHeader>) -> Void,
+    jobTerminated: (UInt64) -> Void = { _ in }
+  ) -> Bool {
+    guard cleanupMemoryCommitted else { return false }
+    // Invariant: The headers and callbacks are this function's own arguments,
+    // handed on under the contract stated above it.
+    return unsafe finishCleanup(tree: tree, notify: notify, jobTerminated: jobTerminated)
+  }
+
   /// As in stopped(), hold the process observer lock across this call.
   // Invariant: Every object header this function is handed or holds is pinned
   // by its caller (a counted reference, the table's writer lock or the read
