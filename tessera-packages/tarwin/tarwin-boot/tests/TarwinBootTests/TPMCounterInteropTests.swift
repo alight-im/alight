@@ -12,6 +12,7 @@ private struct CounterWireError: Error {}
 private struct SoftwareCounterPort: TpmPort {
   let socket: FileHandle
   var bytes = [UInt8](repeating: 0, count: 4096)
+  var commands: [UInt32] = []
 
   func byteCount() -> UInt64 { UInt64(bytes.count) }
   func byteAt(_ offset: UInt64) -> UInt8 { bytes[Int(offset)] }
@@ -22,6 +23,7 @@ private struct SoftwareCounterPort: TpmPort {
       Issue.record("Software TPM command length is invalid")
       return 0
     }
+    commands.append(bytes[6..<10].reduce(0) { ($0 << 8) | UInt32($1) })
     let descriptor = socket.fileDescriptor
     var sent = 0
     while sent < Int(size) {
@@ -77,6 +79,102 @@ private struct SoftwareCounterPort: TpmPort {
     bytes.replaceSubrange(0..<length, with: reply[0..<length])
     return UInt64(length)
   }
+}
+
+@available(macOS 26, *)
+@Test(.enabled(if: ProcessInfo.processInfo.environment["SWTPM_REPLAY"] == "1"))
+func softwareTPMMeasuresEarlyProcess() throws {
+  let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+  try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
+  let setup = Process()
+  setup.executableURL = URL(fileURLWithPath: "/usr/bin/env")
+  setup.arguments = ["swtpm_setup", "--tpm2", "--tpmstate", directory.path, "--pcr-banks", "sha256"]
+  try setup.run()
+  setup.waitUntilExit()
+  try #require(setup.terminationStatus == 0)
+  var sockets: [Int32] = [-1, -1]
+  #if os(Linux)
+    let socketType = Int32(SOCK_STREAM.rawValue)
+  #else
+    let socketType = SOCK_STREAM
+  #endif
+  guard socketpair(AF_UNIX, socketType, 0, &sockets) == 0 else { throw CounterWireError() }
+  let client = FileHandle(fileDescriptor: sockets[0], closeOnDealloc: false)
+  let child = FileHandle(fileDescriptor: sockets[1], closeOnDealloc: true)
+  let process = Process()
+  process.executableURL = URL(fileURLWithPath: "/usr/bin/env")
+  process.arguments = [
+    "sh", "-c", "exec 3<&0; exec \"$@\"", "swtpm-process-test",
+    "swtpm", "socket", "--tpm2", "--tpmstate", "dir=" + directory.path,
+    "--fd", "3", "--terminate", "--flags", "not-need-init,startup-clear",
+  ]
+  process.standardInput = child
+  var clientOpen = true
+  var started = false
+  defer {
+    if clientOpen && close(sockets[0]) != 0 {
+      Issue.record("Software TPM socket cleanup failed: errno \(errno)")
+    }
+    if started {
+      if process.isRunning { process.terminate() }
+      process.waitUntilExit()
+    }
+  }
+  #if !os(Linux)
+    var noSigPipe: Int32 = 1
+    guard setsockopt(sockets[0], SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe,
+      socklen_t(MemoryLayout<Int32>.size)) == 0 else { throw CounterWireError() }
+  #endif
+  try process.run()
+  started = true
+  try child.close()
+  var port = SoftwareCounterPort(socket: client)
+  let spec = Array("Spec ID Event03".utf8) + [0] + [0,0,0,0,0,2,0,2,1,0,0,0,11,0,32,0,0]
+  var log = [UInt8](repeating: 0, count: 32)
+  log[4] = 3
+  log[28] = UInt8(spec.count)
+  log += spec
+  var state = MeasurementLog(used: UInt64(log.count), stopped: false)
+  log += [UInt8](repeating: 0, count: 256)
+  let initial = InlineArray<32, UInt8>(repeating: 0)
+  let image = [UInt8](repeating: 0x61, count: 3073)
+  let expected = try #require(image.withUnsafeBytes { bytes in
+    log.withUnsafeBytes {
+      processMeasurementExpectation(
+        image: bytes, log: .init(rebasing: $0[..<Int(state.used)]), initialPCR: initial)
+    }
+  })
+  let measured = image.withUnsafeBytes { bytes in
+    log.withUnsafeMutableBytes {
+      measureEarlyProcess(bytes, expected: expected, port: &port, state: &state, log: $0, label: "init")
+    }
+  }
+  if !measured {
+    Issue.record("PCR 10 measurement failed; commands \(port.commands), response \(Array(port.bytes.prefix(64)))")
+  }
+  try #require(measured)
+  #expect(!state.stopped)
+  #expect(port.commands == [0x17e, 0x186, 0x15c, 0x15c, 0x15c, 0x185, 0x17e])
+  let expectedDigest: [UInt8] = [
+    0x44,0x51,0xd6,0xdf,0x3d,0x71,0x98,0x30,0x4e,0x40,0x26,0x88,0x41,0x40,0x9f,0xa4,
+    0x1a,0xc1,0x58,0x22,0x21,0x39,0x9b,0xc9,0x27,0x5b,0x55,0x41,0xf0,0x99,0x1f,0x1e,
+  ]
+  try log.withUnsafeBytes { bytes in
+    let prefix = UnsafeRawBufferPointer(rebasing: bytes[..<Int(state.used)])
+    let format = try #require(EventLogFormat(prefix))
+    let event = try #require(format.event(prefix, at: format.firstEvent))
+    #expect(event.pcr == 10 && event.type == 13)
+    #expect(Array(prefix[event.sha256..<event.sha256 + 32]) == expectedDigest)
+    #expect(Array(prefix[event.payload]) == Array("init".utf8))
+    let replay = try #require(replayMeasuredPCR(prefix, index: 10, initial: initial))
+    #expect(matchesBootPCR(&port, index: 10, expected: replay))
+  }
+  try client.close()
+  clientOpen = false
+  if process.isRunning { process.terminate() }
+  process.waitUntilExit()
+  started = false
+  try FileManager.default.removeItem(at: directory)
 }
 
 @available(macOS 26, *)

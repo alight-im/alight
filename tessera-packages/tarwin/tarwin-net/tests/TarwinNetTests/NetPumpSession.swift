@@ -823,6 +823,57 @@ final class NetPumpActiveAdoptionTests: XCTestCase {
   private let clientKey: UInt64 = 0x1111_2222_3333_4444
   private let serverKey: UInt64 = 0xaaaa_bbbb_cccc_dddd
 
+  func testJoinRequiresValidatedDssOnInitialPath() {
+    let pump = NetPump(capacity: 8)
+    pump.automaticSessions = true
+    let path = TcpPath(
+      local: [192, 0, 2, 2], remote: [192, 0, 2, 1], localPort: 0x8144,
+      remotePort: 80, mtu: 1500)!
+    let joinPath = TcpPath(
+      local: [192, 0, 2, 2], remote: [192, 0, 2, 1], localPort: 0x8145,
+      remotePort: 80, mtu: 1500)!
+    let connection = pump.add(TcpConnection(
+      path: path, initialSequence: 1000, receiveBytes: 65536, multipathKey: clientKey)!)!
+    XCTAssertTrue(pump.connect(connection, at: 0) { _ in true })
+    let body = MpCapable(
+      version: 1, flags: MpCapable.flagHmacSha256, senderKey: serverKey, receiverKey: nil,
+      dataLevelLength: nil
+    ).encode(role: .synAck, checksum: false)
+    var options: [UInt8] = [2, 4, 5, 0xb4, 30, UInt8(2 + body.count)] + body
+    while options.count % 4 != 0 { options.append(1) }
+    let synAck = tcpSegment(wire(70, [], flags: 18, options: options, ack: 1001, window: 60000))!
+    XCTAssertTrue(pump.input(synAck, at: 1))
+    XCTAssertTrue(pump.pump(connection, at: 2) { _ in true })
+    guard let session = pump.sessionFor(connection: connection) else { return XCTFail("no session") }
+    XCTAssertNil(pump.joinSubflow(
+      session: session, path: joinPath, initialSequence: 2000, receiveBytes: 65536))
+
+    let initialDsn = mptcpIdsn(clientKey, sha256: TarwinNet.sha256) &+ 1
+    let invalid = DssOption(
+      dataAck: initialDsn &+ 1, dataSequence: nil, subflowSequence: nil,
+      dataLevelLength: nil, checksum: nil, dataFin: false
+    ).encode(ack64: true, dsn64: false)
+    options = [30, UInt8(2 + invalid.count)] + invalid
+    while options.count % 4 != 0 { options.append(1) }
+    let badAck = tcpSegment(wire(71, [], flags: 16, options: options, ack: 1001, window: 60000))!
+    XCTAssertTrue(pump.input(badAck, at: 3))
+    XCTAssertNil(pump.joinSubflow(
+      session: session, path: joinPath, initialSequence: 2000, receiveBytes: 65536))
+
+    // A complete DSS mapping without a Data ACK also validates the path.
+    let inbound = DssOption(
+      dataAck: nil, dataSequence: mptcpIdsn(serverKey, sha256: TarwinNet.sha256) &+ 1,
+      subflowSequence: 1, dataLevelLength: 3, checksum: nil, dataFin: false
+    ).encode(ack64: false, dsn64: true)
+    options = [30, UInt8(2 + inbound.count)] + inbound
+    while options.count % 4 != 0 { options.append(1) }
+    let data = tcpSegment(wire(71, [7, 8, 9], flags: 16, options: options, ack: 1001, window: 60000))!
+    XCTAssertTrue(pump.input(data, at: 4))
+    XCTAssertEqual(pump.readSession(session, upTo: 10), [7, 8, 9])
+    XCTAssertNotNil(pump.joinSubflow(
+      session: session, path: joinPath, initialSequence: 2000, receiveBytes: 65536))
+  }
+
   func testActiveCapableConnectAdoptsOnEstablishedTransition() {
     let pump = NetPump(capacity: 4)
     pump.automaticSessions = true
@@ -1131,6 +1182,10 @@ final class NetPumpDuplexE2ETests: XCTestCase {
       local: clientIp, remote: serverIp, localPort: 5000, remotePort: 80, mtu: 1500)!
     let serverPath = TcpPath(
       local: serverIp, remote: clientIp, localPort: 80, remotePort: 5000, mtu: 1500)!
+    let clientJoinPath = TcpPath(
+      local: clientIp, remote: serverIp, localPort: 5001, remotePort: 80, mtu: 1500)!
+    let serverJoinPath = TcpPath(
+      local: serverIp, remote: clientIp, localPort: 81, remotePort: 5001, mtu: 1500)!
     let connection = client.add(TcpConnection(
       path: clientPath, initialSequence: 1000, receiveBytes: 65536,
       multipathKey: clientKey, multipathRequireChecksum: true)!)!
@@ -1148,6 +1203,8 @@ final class NetPumpDuplexE2ETests: XCTestCase {
     XCTAssertTrue(client.pump(connection, at: 3) { _ in true }) // Lost final ACK.
     guard let session = client.sessionFor(connection: connection)
     else { return XCTFail("no client session") }
+    XCTAssertNil(client.joinSubflow(
+      session: session, path: clientJoinPath, initialSequence: 3000, receiveBytes: 65536))
     let payload: [UInt8] = [1, 2, 3]
     XCTAssertTrue(client.writeSession(session, payload[...]))
     XCTAssertEqual(client.serviceSession(session, at: 4) { outbound.publish($0) }, 3)
@@ -1160,16 +1217,23 @@ final class NetPumpDuplexE2ETests: XCTestCase {
     guard let peer = accepted, let peerSession = server.sessionFor(connection: peer)
     else { return XCTFail("no server session") }
     XCTAssertEqual(server.readSession(peerSession, upTo: 100), payload)
+    XCTAssertNil(server.joinSubflow(
+      session: peerSession, path: serverJoinPath, initialSequence: 8000, receiveBytes: 65536))
     XCTAssertTrue(server.pump(peer, at: 6) { replies.publish($0) })
     guard let ack = replies.packets.last.flatMap({ tcpSegment($0.bytes) })
     else { return XCTFail("no Data ACK") }
     XCTAssertTrue(client.input(ack, at: 7))
+    XCTAssertNotNil(client.joinSubflow(
+      session: session, path: clientJoinPath, initialSequence: 3000, receiveBytes: 65536))
     XCTAssertTrue(client.writeSession(session, [4][...]))
     XCTAssertEqual(client.serviceSession(session, at: 8) { outbound.publish($0) }, 1)
     guard let next = outbound.packets.last.flatMap({ tcpSegment($0.bytes) })
     else { return XCTFail("no subsequent data") }
     XCTAssertTrue(next.options.multipath.contains { $0.subtype == 2 })
     XCTAssertFalse(next.options.multipath.contains { $0.subtype == 0 })
+    XCTAssertTrue(server.input(next, at: 9))
+    XCTAssertNotNil(server.joinSubflow(
+      session: peerSession, path: serverJoinPath, initialSequence: 8000, receiveBytes: 65536))
   }
 
   /// The full composition proof: two NetPumps, both automatic. Client
@@ -1256,6 +1320,11 @@ final class NetPumpDuplexE2ETests: XCTestCase {
       serverGot = serverPump.sessionReadable(serverSession)
     }
     XCTAssertEqual(serverPump.readSession(serverSession, upTo: 400), early)
+    // A new subflow requires an actual DSS to have crossed the first path.
+    _ = serverPump.pump(serverAccepted[0], at: 12 + rounds * 1000) {
+      e in wirebox.serverToClient.append(e); return true
+    }
+    deliverServerToClient(13 + rounds * 1000)
 
     // second subflow: the pump mints the join itself
     let path2 = TcpPath(local: clientIp, remote: serverIp, localPort: 5001, remotePort: 80, mtu: 1500)!
@@ -1289,9 +1358,9 @@ final class NetPumpDuplexE2ETests: XCTestCase {
     XCTAssertEqual(serverPump.sessionFor(connection: serverAccepted[1]), serverSession)
     XCTAssertEqual(clientPump.sessionFor(connection: clientConn2), clientSession)
 
-    // bidirectional spread: client writes 1200, server writes 1200,
+    // bidirectional spread: exceed the first subflow's initial window,
     // both must reassemble exactly across both subflows
-    let up = (0..<1200).map { UInt8($0 % 239) }
+    let up = (0..<4000).map { UInt8($0 % 239) }
     let down = (0..<1200).map { UInt8(($0 * 7) % 251) }
     XCTAssertTrue(clientPump.writeSession(clientSession, up[...]))
     XCTAssertTrue(serverPump.writeSession(serverSession, down[...]))
@@ -1299,7 +1368,7 @@ final class NetPumpDuplexE2ETests: XCTestCase {
     var spread1 = 0, spread2 = 0
     var clientJoinNext: UInt32 = 5001
     var rounds2: UInt64 = 0
-    while (serverPump.sessionReadable(serverSession) < 1200 || clientRead.count < 1200), rounds2 < 200 {
+    while (serverPump.sessionReadable(serverSession) < up.count || clientRead.count < down.count), rounds2 < 200 {
       rounds2 += 1
       let t = 1000 + rounds2 * 1000
       let beforeServer = wirebox.clientToServer.count
@@ -1326,11 +1395,19 @@ final class NetPumpDuplexE2ETests: XCTestCase {
       }
       _ = beforeServer
       deliverClientToServer(t)
+      // inputWire normally pumps owed ACKs immediately; these tests use
+      // the lower-level segment input and must perform that step explicitly.
+      for connection in serverAccepted {
+        _ = serverPump.pump(connection, at: t) { e in wirebox.serverToClient.append(e); return true }
+      }
       deliverServerToClient(t + 1)
-      clientRead += clientPump.readSession(clientSession, upTo: 1200 - clientRead.count)
+      for connection in [clientConn1, clientConn2] {
+        _ = clientPump.pump(connection, at: t + 1) { e in wirebox.clientToServer.append(e); return true }
+      }
+      clientRead += clientPump.readSession(clientSession, upTo: down.count - clientRead.count)
     }
-    XCTAssertEqual(serverPump.sessionReadable(serverSession), 1200)
-    XCTAssertEqual(serverPump.readSession(serverSession, upTo: 1200), up)
+    XCTAssertEqual(serverPump.sessionReadable(serverSession), up.count)
+    XCTAssertTrue(serverPump.readSession(serverSession, upTo: up.count) == up)
     XCTAssertEqual(clientRead, down)
     // THE multipath proof, both pumps fully automatic: client data
     // spread across both subflows

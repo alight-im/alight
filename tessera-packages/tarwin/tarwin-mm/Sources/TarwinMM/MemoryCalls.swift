@@ -827,6 +827,15 @@ public struct MemorySyncCalls<C: MemoryCallContext>: CallProvider {
     }
   }
 
+  private func dynamicMappingBase(
+    fixed: UInt64?, hint: UInt64, length: UInt64, guardBelow: UInt64, guardAbove: UInt64
+  ) -> UInt64? {
+    if fixed != nil { return 0 }
+    return context.withCallerSpace {
+      $0.firstFit(size: length, floor: hint, guardBefore: guardBelow, guardAfter: guardAbove)
+    }
+  }
+
   /// Roll back the exact fresh mapping when internal bookkeeping cannot be
   /// published. The range cannot overlap another record: placement required it
   /// to be empty apart from guard metadata.
@@ -903,17 +912,6 @@ public struct MemorySyncCalls<C: MemoryCallContext>: CallProvider {
     let guardBelow = options & MemoryCallConstants.mapGuardBelow != 0 ? pageSize : 0
     let guardAbove = options & MemoryCallConstants.mapGuardAbove != 0 ? pageSize : 0
     let fixed = options & MemoryCallConstants.mapFixed != 0 ? hint : nil
-    let dynamicBase: UInt64
-    if fixed == nil {
-      guard let fit = context.withCallerSpace({
-        $0.firstFit(size: length, floor: hint, guardBefore: guardBelow, guardAfter: guardAbove)
-      })
-      else { return memoryCallError(30) }
-      dynamicBase = fit
-    } else {
-      dynamicBase = 0
-    }
-
     return withMapSource(words[0], need: need, memoryBody: { koid, object, rights in
       let readRight = rights & TarwinRights.read != 0
       let writeRight = isPrivate || rights & TarwinRights.write != 0
@@ -928,6 +926,11 @@ public struct MemorySyncCalls<C: MemoryCallContext>: CallProvider {
           return memoryCallError(90)
         }
         guard allowed else { return memoryCallError(4) }
+      }
+      guard let dynamicBase = dynamicMappingBase(
+        fixed: fixed, hint: hint, length: length, guardBelow: guardBelow, guardAbove: guardAbove)
+      else { return memoryCallError(30) }
+      if !isPrivate {
         guard let base = placeMapping(
           object: object, objectOffset: offset, length: length, protection: protection, readRight: readRight,
           writeRight: writeRight, executeRight: executeRight, fixed: fixed,
@@ -969,6 +972,12 @@ public struct MemorySyncCalls<C: MemoryCallContext>: CallProvider {
       guard offset <= objectBytes, length <= objectBytes - offset else {
         context.releaseFileBacking(backing)
         return memoryCallError(6)
+      }
+      guard let dynamicBase = dynamicMappingBase(
+        fixed: fixed, hint: hint, length: length, guardBelow: guardBelow, guardAbove: guardAbove)
+      else {
+        context.releaseFileBacking(backing)
+        return memoryCallError(30)
       }
       guard context.memory.hasInternalObjectSlots(isPrivate ? 2 : 1) else {
         context.releaseFileBacking(backing)

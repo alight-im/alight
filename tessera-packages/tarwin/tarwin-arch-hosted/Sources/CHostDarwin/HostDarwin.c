@@ -6,6 +6,7 @@
 #include <errno.h>
 
 static _Thread_local th_exception_callback callback;
+static _Thread_local th_exception_termination_callback termination_callback;
 static _Thread_local void *callback_context;
 
 int th_kevent(int fd, const struct kevent *changes, int nchanges,
@@ -17,55 +18,67 @@ kern_return_t hcatch_hosted_exception_raise(mach_port_t port, mach_port_t thread
     mach_port_t task, int exception, hosted_exception_data_t code,
     mach_msg_type_number_t count) {
   (void)port;
+  th_exception event = {0};
+  event.thread_port = thread;
+  event.kind = exception;
+  event.code = count > 0 ? code[0] : 0;
+  event.subcode = count > 1 ? code[1] : 0;
+  event.fault_address = exception == EXC_BAD_ACCESS ? event.subcode : 0;
   arm_thread_state64_t state;
   mach_msg_type_number_t words = ARM_THREAD_STATE64_COUNT;
   kern_return_t result = thread_get_state(thread, ARM_THREAD_STATE64,
       (thread_state_t)&state, &words);
-  if (result == KERN_SUCCESS && count > 0 && callback) {
-    th_exception event = {0};
+  event.handling_error = result;
+  int resume = 0;
+  if (result == KERN_SUCCESS && (words != ARM_THREAD_STATE64_COUNT || count == 0 || !callback)) {
+    event.handling_error = KERN_INVALID_ARGUMENT;
+  } else if (result == KERN_SUCCESS) {
     thread_identifier_info_data_t identity;
     mach_msg_type_number_t identity_words = THREAD_IDENTIFIER_INFO_COUNT;
-    if (thread_info(thread, THREAD_IDENTIFIER_INFO, (thread_info_t)&identity,
-        &identity_words) != KERN_SUCCESS) {
-      task_terminate(task);
-      mach_port_deallocate(mach_task_self(), thread);
-      mach_port_deallocate(mach_task_self(), task);
-      return KERN_FAILURE;
+    event.handling_error = thread_info(thread, THREAD_IDENTIFIER_INFO, (thread_info_t)&identity,
+        &identity_words);
+    if (event.handling_error == KERN_SUCCESS &&
+        (identity_words != THREAD_IDENTIFIER_INFO_COUNT || identity.thread_id == 0)) {
+      event.handling_error = KERN_FAILURE;
     }
-    event.thread_port = thread;
-    event.thread_id = identity.thread_id;
-    event.kind = exception;
-    event.code = code[0];
-    event.subcode = count > 1 ? code[1] : 0;
-    event.fault_address = exception == EXC_BAD_ACCESS ? event.subcode : 0;
-    event.pc = arm_thread_state64_get_pc(state);
-    event.sp = arm_thread_state64_get_sp(state);
-    for (int i = 0; i < 29; ++i) event.x[i] = state.__x[i];
-    if (callback(callback_context, &event)) {
-      arm_thread_state64_set_pc_fptr(state, (void *)event.pc);
-      arm_thread_state64_set_sp(state, event.sp);
-      for (int i = 0; i < 29; ++i) state.__x[i] = event.x[i];
-      result = thread_set_state(thread, ARM_THREAD_STATE64,
-          (thread_state_t)&state, ARM_THREAD_STATE64_COUNT);
-    } else {
-      result = task_terminate(task);
+    if (event.handling_error == KERN_SUCCESS) {
+      event.thread_id = identity.thread_id;
+      event.pc = arm_thread_state64_get_pc(state);
+      event.sp = arm_thread_state64_get_sp(state);
+      for (int i = 0; i < 29; ++i) event.x[i] = state.__x[i];
+      resume = callback(callback_context, &event);
     }
+  }
+  if (resume) {
+    arm_thread_state64_set_pc_fptr(state, (void *)event.pc);
+    arm_thread_state64_set_sp(state, event.sp);
+    for (int i = 0; i < 29; ++i) state.__x[i] = event.x[i];
+    result = thread_set_state(thread, ARM_THREAD_STATE64,
+        (thread_state_t)&state, ARM_THREAD_STATE64_COUNT);
+    event.handling_error = result;
+  }
+  if (!resume || result != KERN_SUCCESS) {
+    result = task_terminate(task);
+    if (termination_callback) termination_callback(callback_context, &event, result);
   }
   mach_port_deallocate(mach_task_self(), thread);
   mach_port_deallocate(mach_task_self(), task);
   return result;
 }
 
-int th_exception_receive(mach_port_t port, th_exception_callback handler, void *context) {
+int th_exception_receive(mach_port_t port, th_exception_callback handler,
+    th_exception_termination_callback terminated, void *context) {
   union { mach_msg_header_t header; uint8_t bytes[4096]; } request, reply;
   kern_return_t result = mach_msg(&request.header, MACH_RCV_MSG | MACH_RCV_TIMEOUT,
       0, sizeof(request), port, 100, MACH_PORT_NULL);
   if (result == MACH_RCV_TIMED_OUT) return 0;
   if (result != KERN_SUCCESS) return result;
   callback = handler;
+  termination_callback = terminated;
   callback_context = context;
   boolean_t handled = hosted_exc_server(&request.header, &reply.header);
   callback = NULL;
+  termination_callback = NULL;
   callback_context = NULL;
   if (!handled) {
     mach_msg_destroy(&request.header);

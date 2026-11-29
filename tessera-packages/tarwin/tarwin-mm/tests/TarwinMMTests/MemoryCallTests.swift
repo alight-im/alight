@@ -334,6 +334,44 @@ final class MemoryCallTests: XCTestCase {
     }
   }
 
+  func testMapValidatesSourceBeforePlacementFailure() {
+    let storage = HarnessStorage()
+    guard let context = storage.makeContext(), let table = context.tablePtr else {
+      XCTFail("context")
+      return
+    }
+    var provider = MemorySyncCalls(context)
+    let page: UInt64 = 4096
+    let parent = invoke(&provider, TarwinCall.memoryCreate, [page, 0])
+    XCTAssertEqual(parent.status, 0)
+    guard case .installed(let noMap) = table.pointee.derive(
+      parent.first, rights: TarwinRights.read, duplicate: true),
+      let backing = MemoryFileBacking(object: 77, size: page),
+      let file = context.mintFile(backing: backing, rights: TarwinRights.map | TarwinRights.read)
+    else {
+      XCTFail("handles")
+      return
+    }
+    let impossibleHint = UInt64.max - (page - 1)
+    XCTAssertEqual(
+      invoke(&provider, TarwinCall.memoryMap, [0, 0, page, 1, 0, impossibleHint]).status,
+      syscallStatus(2, 1))
+    XCTAssertEqual(
+      invoke(&provider, TarwinCall.memoryMap, [noMap, 0, page, 1, 0, impossibleHint]).status,
+      syscallStatus(4, 1))
+    XCTAssertEqual(
+      invoke(&provider, TarwinCall.memoryMap, [parent.first, page, page, 1, 0, impossibleHint]).status,
+      syscallStatus(6, 1))
+    XCTAssertEqual(
+      invoke(&provider, TarwinCall.memoryMap, [file, page, page, 1, 0, impossibleHint]).status,
+      syscallStatus(6, 1))
+    XCTAssertEqual(
+      invoke(&provider, TarwinCall.memoryMap, [file, 0, page, 1, 0, impossibleHint]).status,
+      syscallStatus(30, 1))
+    XCTAssertEqual(context.acquiredBackings, [backing, backing])
+    XCTAssertEqual(context.releasedBackings, [backing, backing])
+  }
+
   func testCreateValidatesAndMints() {
     let storage = HarnessStorage()
     guard let context = storage.makeContext() else {

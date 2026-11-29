@@ -143,9 +143,11 @@ public func matchesFirmwarePCRs<P: TpmPort>(_ port: inout P,
     let received = port.submit(n)
     guard tpmSuccess(port, received, tag: 0x8002) else { return false }
     if last {
-      let end = UInt64(14 + listBytes)
-      guard received == end + 10, big(port, p: 10, n: 4) == UInt64(listBytes),
-        big(port, p: 14, n: 4) == UInt64(fmt.banks.nonzeroBitCount),
+      guard received >= 28 else { return false }
+      let parameters = big(port, p: 10, n: 4)
+      let end = 14 + parameters
+      let count = big(port, p: 14, n: 4)
+      guard parameters >= 4, end + 10 == received, (1...5).contains(count),
         emptyAuth(port, at: end), emptyAuth(port, at: end + 5)
       else { return false }
       func le(_ value: UInt32, _ offset: Int) {
@@ -159,26 +161,30 @@ public func matchesFirmwarePCRs<P: TpmPort>(_ port: inout P,
       var idx: UInt64 = 18
       var out = start + 12
       var seen: UInt32 = 0
-      while idx < end {
+      // Event sequences can return supported hashes for inactive PCR banks.
+      for _ in 0..<count {
         guard end - idx >= 2 else { return false }
         let id = UInt16(big(port, p: idx, n: 2))
-        guard let b = EventLogFormat.bank(id), seen & b.mask == 0, b.mask & fmt.banks != 0,
+        guard let b = EventLogFormat.bank(id), seen & b.mask == 0,
           UInt64(b.size) <= end - idx - 2
         else { return false }
         seen |= b.mask
-        log[out] = UInt8(truncatingIfNeeded: id)
-        log[out + 1] = UInt8(id >> 8)
-        for i in 0..<b.size {
-          let value = port.byteAt(idx + 2 + UInt64(i))
-          if id == 11 {
-            guard value == expected.image[i] else { return false }
+        if b.mask & fmt.banks != 0 {
+          log[out] = UInt8(truncatingIfNeeded: id)
+          log[out + 1] = UInt8(id >> 8)
+          for i in 0..<b.size {
+            let value = port.byteAt(idx + 2 + UInt64(i))
+            if id == 11 {
+              guard value == expected.image[i] else { return false }
+            }
+            log[out + 2 + i] = value
           }
-          log[out + 2 + i] = value
+          out += b.size + 2
         }
         idx += UInt64(b.size + 2)
-        out += b.size + 2
       }
-      guard seen == fmt.banks, matchesBootPCR(&port, index: 10, expected: expected.after)
+      guard idx == end, seen & fmt.banks == fmt.banks,
+        matchesBootPCR(&port, index: 10, expected: expected.after)
       else { return false }
       le(UInt32(label.utf8CodeUnitCount), out)
       for i in 0..<label.utf8CodeUnitCount { log[out + 4 + i] = label.utf8Start[i] }

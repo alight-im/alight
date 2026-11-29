@@ -37,6 +37,11 @@ public struct MpPipe {
   /// Initial-subflow option stripping is only safely recoverable before
   /// any joined subflow has ever been added.
   private var joinedSubflowAdded = false
+  private var initialSubflow: UInt64?
+  /// The first DSN must stay on the initial path while its key proof is owed.
+  private var initialMappingRequired: Bool
+  /// At least one valid DSS was received on the initial path.
+  private(set) var dssPathValidated = false
   /// Multi-subflow checksum failures awaiting their mandatory MP_FAIL RST.
   /// The emission needs the service cycle's wire closure, so input records
   /// the exact failing DSN here and service performs the close first.
@@ -74,6 +79,10 @@ public struct MpPipe {
     self.session = session
     scheduler = MpScheduler(idsn: session.localIdsn &+ 1)
     plane = MpReceivePlane(idsn: session.peerIdsn &+ 1)
+    switch session.role {
+    case .initiator: initialMappingRequired = true
+    case .responder: initialMappingRequired = false
+    }
   }
 
   /// Register one established subflow. Composition must already have put
@@ -89,11 +98,15 @@ public struct MpPipe {
   }
 
   public mutating func addSubflow(_ id: UInt64, mss: UInt64, first: Bool = false) {
-    if !first { joinedSubflowAdded = true }
+    if first { initialSubflow = id }
+    else { joinedSubflowAdded = true }
     scheduler.addSubflow(id, mss: mss)
     integrity[id] = MpSubflowIntegrity(role: first ? .initial : .joined)
   }
   public mutating func removeSubflow(_ id: UInt64) {
+    // If another subflow survived, its authenticated join already proved
+    // the peer knows the keys even though the initial path is gone.
+    if initialSubflow == id { initialMappingRequired = false }
     pending.removeValue(forKey: id)
     failResets.removeValue(forKey: id)
     failAcks.removeValue(forKey: id)
@@ -215,6 +228,10 @@ public struct MpPipe {
       failAcks.removeValue(forKey: id)
       return 0
     }
+    if initialSubflow == id, !connection.needsInitialCapableData {
+      initialMappingRequired = false
+    }
+    if let initialSubflow, initialMappingRequired, id != initialSubflow { return 0 }
     if pending[id] == nil {
       // Size by what the connection can fully take this cycle: partial
       // writes corrupt the mapping binding, so the grant never exceeds
@@ -248,6 +265,7 @@ public struct MpPipe {
     let written = connection.write(chunk.payload[...], at: now, emit: emit)
     if written == chunk.payload.count {
       pending.removeValue(forKey: id)
+      if initialSubflow == id, written > 0 { initialMappingRequired = false }
       return written
     }
     if written == 0 {
@@ -440,6 +458,10 @@ public struct MpPipe {
     }
     for ack in connection.drainMultipathDataAckCandidates() {
       if scheduler.dataAck(ack) { connection.acceptMultipathDataAck(ack) }
+    }
+    if initialSubflow == id {
+      if connection.multipathDssValidated { dssPathValidated = true }
+      if !connection.needsInitialCapableData { initialMappingRequired = false }
     }
     connection.overrideDataAck(plane.dataAck)
   }

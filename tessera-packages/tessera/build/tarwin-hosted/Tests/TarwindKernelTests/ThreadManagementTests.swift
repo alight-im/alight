@@ -268,6 +268,47 @@ final class ThreadManagementTests: XCTestCase {
     XCTAssertNil(kernel.state.lock.withLock { kernel.state.processes[process] })
   }
 
+  func testFatalExceptionRetiresOnlyAfterHostTermination() throws {
+    let kernel = try boot()
+    defer { kernel.shutdown() }
+    let process = kernel.createKernelProcess(name: "fatal-order")
+    let victim = try XCTUnwrap(seedThread(kernel, process))
+    let registration = try XCTUnwrap(registration(kernel, victim.thread))
+    var registers = TarwinCallRegisters(
+      number: TarwinCall.threadSleep, arguments: CallRegisters(.max), threadID: victim.thread)
+    guard case .blocked(let continuation) = kernel.gate.call(process: process, registers: &registers)
+    else { return XCTFail("sleep did not block") }
+
+    kernel.state.prepareFault(process: process)
+    kernel.state.lock.withLock {
+      XCTAssertNotNil(kernel.state.processes[process])
+      XCTAssertFalse(registration.terminated)
+      XCTAssertNotNil(kernel.state.pending[continuation])
+    }
+    kernel.state.hostTaskTerminationFinished(
+      process: process, kind: .badAccess, code: 1, address: 0, pc: 0, status: 0)
+    XCTAssertEqual(kernel.gate.completion(continuation)?.code, 26)
+    XCTAssertTrue(kernel.state.lock.withLock { registration.terminated })
+    XCTAssertNil(kernel.state.lock.withLock { kernel.state.processes[process] })
+  }
+
+  func testFatalExceptionFailedHostTerminationRetainsState() throws {
+    let kernel = try boot()
+    defer { kernel.shutdown() }
+    let process = kernel.createKernelProcess(name: "fatal-stop-failure")
+    let victim = try XCTUnwrap(seedThread(kernel, process))
+    let registration = try XCTUnwrap(registration(kernel, victim.thread))
+
+    kernel.state.prepareFault(process: process)
+    kernel.state.hostTaskTerminationFinished(
+      process: process, kind: .badAccess, code: 1, address: 0, pc: 0, status: 5)
+    kernel.state.lock.withLock {
+      XCTAssertTrue(kernel.state.stopped)
+      XCTAssertNotNil(kernel.state.processes[process])
+      XCTAssertFalse(registration.terminated)
+    }
+  }
+
   func testSetQosRealtimeRequiresEntitlement() throws {
     let kernel = try boot()
     defer { kernel.shutdown() }

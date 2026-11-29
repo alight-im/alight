@@ -56,8 +56,13 @@ private final class HookTrapSink: HostExceptionSink {
     }
     #expect(fault.kind == .breakpoint)
     #expect(fault.pc == fatalSite)
-    stopped.signal()
     return .terminate
+  }
+
+  func taskTerminationFinished(_ exception: HostException, status: Int32) {
+    #expect(status == KERN_SUCCESS)
+    #expect(exception.handlingError == KERN_SUCCESS)
+    stopped.signal()
   }
 }
 
