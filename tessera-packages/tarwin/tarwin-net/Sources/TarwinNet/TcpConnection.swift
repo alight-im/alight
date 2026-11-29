@@ -719,7 +719,8 @@ public struct TcpConnection: ~Copyable {
     let ackNow = mpDataAckOverride ?? mpRecvTip
     // DSS subflow sequence numbers are relative to the subflow SYN, not
     // the absolute TCP sequence numbers kept in the retransmission table.
-    let relativeSeq = seq &- mpSendBase &+ 1
+    let relativeSeq: UInt32 =
+      mapping && dataFin && length == 1 && payloadBytes == 0 ? 0 : seq &- mpSendBase &+ 1
     // RFC 8684 §3.3.1: when negotiated, every mapping carries the checksum
     // of its pseudo-header and covered payload. Mappings never span
     // segments in this implementation — the emitted payload IS the
@@ -811,6 +812,11 @@ public struct TcpConnection: ~Copyable {
     } else {
       return
     }
+    let standaloneFin = dss.dataFin && dss.dataLevelLength == 1 && p.payload.isEmpty
+    if standaloneFin && dss.subflowSequence != 0 {
+      mpSegmentRejected = true
+      return
+    }
     // RFC 8684 §3.3.1: a checksum mismatch means middlebox corruption —
     // the mapping must not ingest, and the failure surfaces for the
     // session's fallback machine. The peer never gets a data ack for
@@ -856,7 +862,7 @@ public struct TcpConnection: ~Copyable {
       let fullDsn = flags & DssOption.flagDsn64 != 0 ? dsn : expandDss32(dsn, reference: mpDataAckOverride ?? mpRecvTip)
       mpInbound.append((dsn: fullDsn, ssn: ssn, length: length, fin: dss.dataFin))
       if !initialCapable, dss.dataAck == nil,
-        ssn == p.sequence &- mpRecvBase &+ 1,
+        (standaloneFin || ssn == p.sequence &- mpRecvBase &+ 1),
         Int(length) == p.payload.count + (dss.dataFin ? 1 : 0),
         Int(length) > 0, p.payload.count <= Int(rx.acknowledgement.window)
       {
@@ -867,9 +873,10 @@ public struct TcpConnection: ~Copyable {
     // Linearity check: the mapping must be the linear one of the first
     // subflow. A nonlinear mapping means the peer is scheduling across
     // subflows we do not have — out of scope for this plane, ignored.
-    guard ssn == p.sequence &- mpRecvBase &+ 1 else { return }
+    guard standaloneFin || ssn == p.sequence &- mpRecvBase &+ 1 else { return }
     let fullDsn = flags & DssOption.flagDsn64 != 0 ? dsn : expandDss32(dsn, reference: mpRecvTip)
-    guard UInt32(truncatingIfNeeded: fullDsn &- mpRecvIdsn &- 1) == ssn &- 1 else { return }
+    guard standaloneFin || UInt32(truncatingIfNeeded: fullDsn &- mpRecvIdsn &- 1) == ssn &- 1
+    else { return }
     guard let length = dss.dataLevelLength else { return }
     // The connection plane ingests only bytes the subflow accepted in
     // order: drops, PAWS rejects and overlaps never data-acknowledge.
