@@ -11,6 +11,7 @@ public struct BootstrapCPU: ~Copyable {
     var weight: UInt64 = 17
     var slice: UInt64 = 3_000_000
     var served: UInt64 = 0
+    var totalService: UInt64 = 0
     var readyAt: UInt64 = 0
     var virtualStart: UInt64 = 0
     var virtualDeadline: UInt64 = 0
@@ -130,6 +131,7 @@ public struct BootstrapCPU: ~Copyable {
     clocks[q] = Self.sum(clocks[q], Self.scaled(elapsed, weights[q]))
     if slots[i].qos == SchedClass.deadline { chargeDeadline(i, from: last, to: now) }
     slots[i].served = Self.sum(slots[i].served, elapsed)
+    slots[i].totalService = Self.sum(slots[i].totalService, elapsed)
     return true
   }
 
@@ -212,6 +214,15 @@ public struct BootstrapCPU: ~Copyable {
       weights[Int(new)] += slots[i].weight
     }
     return true
+  }
+
+  /// Cumulative CPU nanoseconds charged to the thread across every request it
+  /// has served, including service donated through direct-service loans, for
+  /// as long as the slot lives. Removal retires the total with the slot; a
+  /// boundary that reports final accounting must read it before removing.
+  public mutating func serviceTime(_ id: UInt64, now: UInt64) -> UInt64? {
+    guard account(now), let i = find(id), slots[i].state != .free else { return nil }
+    return slots[i].totalService
   }
 
   /// Change the base class of a live thread, ending any realtime reservation
