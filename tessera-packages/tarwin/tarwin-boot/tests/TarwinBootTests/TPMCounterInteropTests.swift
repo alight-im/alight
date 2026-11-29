@@ -79,6 +79,7 @@ private struct SoftwareCounterPort: TpmPort {
   }
 }
 
+@available(macOS 26, *)
 @Test(.enabled(if: ProcessInfo.processInfo.environment["SWTPM_REPLAY"] == "1"))
 func softwareTPMConfirmedCounterAdvancement() throws {
   let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
@@ -165,6 +166,31 @@ func softwareTPMConfirmedCounterAdvancement() throws {
   #expect(pinnedName.withUnsafeBytes {
     readTPMSecurityFloor(&port, index: 0x0180_f001, name: $0)
   } == 3)
+  let spec = Array("Spec ID Event03".utf8) + [0] + [0,0,0,0,0,2,0,2,1,0,0,0,11,0,32,0,0]
+  var log = [UInt8](repeating: 0, count: 32)
+  log[4] = 3
+  log[28] = UInt8(spec.count)
+  log += spec
+  var state = MeasurementLog(used: UInt64(log.count), stopped: false)
+  log += [UInt8](repeating: 0, count: 128)
+  let initial = InlineArray<32, UInt8>(repeating: 0)
+  let snapshot = InlineArray<32, UInt8>(repeating: 0x11)
+  let reboot = InlineArray<32, UInt8>(repeating: 0x12)
+  #expect(log.withUnsafeMutableBytes {
+    measureRoot(.systemSnapshot, digest: snapshot, initialPCR: initial,
+      port: &port, state: &state, log: $0, label: "snapshot")
+  })
+  #expect(log.withUnsafeMutableBytes {
+    measureRoot(.softReboot, digest: reboot, initialPCR: initial,
+      port: &port, state: &state, log: $0, label: "reboot")
+  })
+  #expect(!state.stopped)
+  log.withUnsafeBytes { bytes in
+    let prefix = UnsafeRawBufferPointer(rebasing: bytes[..<Int(state.used)])
+    let replay = replayMeasuredPCR(prefix, index: 12, initial: initial)
+    #expect(replay != nil)
+    if let replay { #expect(matchesBootPCR(&port, index: 12, expected: replay)) }
+  }
   try client.close()
   clientOpen = false
   if process.isRunning { process.terminate() }

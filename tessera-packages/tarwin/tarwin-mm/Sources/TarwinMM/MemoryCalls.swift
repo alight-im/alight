@@ -595,7 +595,8 @@ public struct MemorySyncCalls<C: MemoryCallContext>: CallProvider {
       let oldBytes = UInt64(info.pages) * pageSize
       if size < oldBytes {
         let busy = self.context.objectRangeIsMapped(object, offset: size, length: oldBytes - size)
-        guard !busy else { return memoryCallError(22) }
+        guard !busy, !self.context.memory.objects.sharedSliceBlocksResize(object, pages: Int(pages))
+        else { return memoryCallError(22) }
       }
       return self.context.memory.objects.resize(object, pages: Int(pages))
         ? CallResult(status: 0) : memoryCallError(30)

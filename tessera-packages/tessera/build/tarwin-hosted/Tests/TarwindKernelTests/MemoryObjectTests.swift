@@ -490,6 +490,31 @@ final class MemoryObjectTests: XCTestCase {
     XCTAssertEqual(call(kernel, process, TarwinCall.memoryResize, [parent, page * 2]).code, 0)
   }
 
+  func testSharedSliceBlocksParentShrinkUntilClosed() throws {
+    let kernel = try boot()
+    defer { kernel.shutdown() }
+    let process = kernel.createKernelProcess(name: "memory-shared-shrink")
+    let parent = call(kernel, process, TarwinCall.memoryCreate, [3 * page, 1])
+    XCTAssertEqual(parent.code, 0)
+    let data = try XCTUnwrap(kernel.allocateKernelBuffer(process: process, count: 1))
+    data.withUnsafeMutableBytes { $0[0] = 0xa5 }
+    XCTAssertEqual(call(kernel, process, TarwinCall.memoryWrite,
+      [parent.first, 2 * page, data.address, 1]).code, 0)
+    let shared = call(kernel, process, TarwinCall.memorySlice, [parent.first, 2 * page, page, 0])
+    let snapshot = call(kernel, process, TarwinCall.memorySlice, [parent.first, 2 * page, page, 1])
+    XCTAssertEqual(shared.code, 0)
+    XCTAssertEqual(snapshot.code, 0)
+    XCTAssertEqual(call(kernel, process, TarwinCall.memoryResize, [parent.first, 2 * page]).code, 22)
+    XCTAssertEqual(call(kernel, process, TarwinCall.memoryResize, [parent.first, 4 * page]).code, 0)
+    XCTAssertEqual(call(kernel, process, TarwinCall.memoryResize, [parent.first, 3 * page]).code, 0)
+    XCTAssertEqual(call(kernel, process, TarwinCall.handleClose, [shared.first]).code, 0)
+    XCTAssertEqual(call(kernel, process, TarwinCall.memoryResize, [parent.first, 2 * page]).code, 0)
+    data.withUnsafeMutableBytes { $0[0] = 0 }
+    XCTAssertEqual(call(kernel, process, TarwinCall.memoryRead,
+      [snapshot.first, 0, data.address, 1]).code, 0)
+    data.withUnsafeMutableBytes { XCTAssertEqual($0[0], 0xa5) }
+  }
+
   func testSliceOutOfRangeParent() throws {
     let kernel = try boot()
     defer { kernel.shutdown() }
