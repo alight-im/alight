@@ -289,3 +289,43 @@ func aesKeyUnwrap(
   }
   return true
 }
+
+/// XOR `bytes` with the AES-256 counter-mode keystream of `key` starting at
+/// the 16-byte `initialCounter` block, which is incremented as one 128-bit
+/// big-endian counter for each further block (FIPS 197, NIST SP 800-38A).
+/// Encryption and decryption are the same operation. The caller guarantees a
+/// counter block is never reused under the same key: sealed storage draws a
+/// fresh 128-bit random nonce per blob. False for a key that is not 32 bytes
+/// or a counter block that is not 16.
+func aes256CounterCrypt(
+  key: UnsafeRawBufferPointer, initialCounter: UnsafeRawBufferPointer,
+  bytes: UnsafeMutableRawBufferPointer
+) -> Bool {
+  guard key.count == 32, initialCounter.count == 16, var cipher = AES256(key: key)
+  else { return false }
+  var counter = InlineArray<16, UInt8>(repeating: 0)
+  for index in 0..<16 { counter[index] = initialCounter[index] }
+  var position = 0
+  while position < bytes.count {
+    var stream = counter
+    cipher.encrypt(&stream)
+    var index = 0
+    while index < 16, position < bytes.count {
+      bytes[position] ^= stream[index]
+      position += 1
+      index += 1
+    }
+    withUnsafeMutableBytes(of: &stream) { eraseSecretBytes($0) }
+    var carry: UInt16 = 1
+    var digit = 15
+    while digit >= 0, carry != 0 {
+      let sum = UInt16(counter[digit]) + carry
+      counter[digit] = UInt8(truncatingIfNeeded: sum)
+      carry = sum >> 8
+      digit -= 1
+    }
+  }
+  cipher.erase()
+  withUnsafeMutableBytes(of: &counter) { eraseSecretBytes($0) }
+  return true
+}

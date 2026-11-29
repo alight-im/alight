@@ -19,6 +19,7 @@ for target in aarch64-none-none-elf x86_64-unknown-none-elf riscv64-none-none-ea
         "$root/Sources/TarwinSecurity/Keys.swift" \
         "$root/Sources/TarwinSecurity/VolumeKeys.swift" \
         "$root/Sources/TarwinSecurity/Keyring.swift" \
+        "$root/Sources/TarwinSecurity/SealedStorage.swift" \
         "$root/Sources/TarwinSecurity/SpeculativeIndex.swift" \
         "$root/Sources/TarwinSecurity/KeyDerivation.swift" \
         "$root/Sources/TarwinSecurity/AES256.swift" \
