@@ -9,10 +9,12 @@ public struct NVMeController: ~Copyable {
   public let namespace: UInt32, limits: BlockLimits, epoch: UInt64
   public let maxTransferBytes: UInt64
   public let maxDiscardBlocks: UInt32
+  public let maxZeroBlocks: UInt32
   private var stopped = false
   private init(
     io: any NVMeAccess, pages: NVMePages, queue: consuming Queue, namespace: UInt32,
-    limits: BlockLimits, epoch: UInt64, maxTransferBytes: UInt64, maxDiscardBlocks: UInt32
+    limits: BlockLimits, epoch: UInt64, maxTransferBytes: UInt64, maxDiscardBlocks: UInt32,
+    maxZeroBlocks: UInt32
   ) {
     self.io = io
     self.pages = pages
@@ -22,6 +24,7 @@ public struct NVMeController: ~Copyable {
     self.epoch = epoch
     self.maxTransferBytes = maxTransferBytes
     self.maxDiscardBlocks = maxDiscardBlocks
+    self.maxZeroBlocks = maxZeroBlocks
   }
   /// Cold start only; no implicit reset of an enabled or shared controller.
   /// The caller selects one active namespace returned by Identify (first
@@ -89,20 +92,32 @@ public struct NVMeController: ~Copyable {
       io.load(pages.scratch + 516) > 0
     else { throw NVMeError.configuration }
     var maxDiscard: UInt32 = 0
+    // Until the command-set-specific page answers otherwise, one 4 KiB
+    // controller page is the conservative write-zero ceiling.
+    var maxZeroBytes: UInt64 = 4096
     if oncs & (1 << 2) != 0, !pages.lists.isEmpty {
       // One range of one LBA is safe without optional command-set limits.
       maxDiscard = 1
-      if io.register(8) >= 0x10400 {
-        do {
-          try identify(6, 0)  // NVM command-set-specific Identify Controller, CSI = 0.
+    }
+    if io.register(8) >= 0x10400, writeZeroes || maxDiscard != 0 {
+      do {
+        try identify(6, 0)  // NVM command-set-specific Identify Controller, CSI = 0.
+        let first = io.load(pages.scratch)
+        let zeroShift = min(UInt64((first >> 8) & 0xff), 13)
+        if zeroShift != 0 {
+          // WZSL counts minimum controller pages. Clamping at 2^13 loses
+          // nothing: even 512-byte blocks encode at most 65536 in NLB.
+          maxZeroBytes = UInt64(4096) << zeroShift
+        }
+        if maxDiscard != 0 {
           let single = io.load(pages.scratch + 4)
           let total = UInt64(io.load(pages.scratch + 8)) | UInt64(io.load(pages.scratch + 12)) << 32
           if single != 0, total != 0 {
             maxDiscard = UInt32(min(UInt64(single), total))
           }
-        } catch NVMeError.command(let status) where [1, 2].contains(status & 0x7ff) {
-          // An older NVM controller may not implement this CNS.
         }
+      } catch NVMeError.command(let status) where [1, 2].contains(status & 0x7ff) {
+        // An older NVM controller may not implement this CNS.
       }
     }
     try identify(2, 0)
@@ -133,6 +148,8 @@ public struct NVMeController: ~Copyable {
         discard: maxDiscard != 0, zero: writeZeroes,
         readOnly: (io.load(pages.scratch + 96) >> 24) & 1 != 0)
     else { throw NVMeError.configuration }
+    let maxZeroBlocks = writeZeroes
+      ? UInt32(min(maxZeroBytes / UInt64(limits.blockBytes), 65536)) : 0
     var number = Command(9)
     number.d10 = 7
     try execute(number)  // request a single pair (zero based)
@@ -151,7 +168,8 @@ public struct NVMeController: ~Copyable {
       queue: Queue(
         id: 1, depth: depth, sq: pages.sq, cq: pages.cq, stride: stride, lists: pages.lists),
       namespace: ns,
-      limits: limits, epoch: epoch, maxTransferBytes: maxBytes, maxDiscardBlocks: maxDiscard)
+      limits: limits, epoch: epoch, maxTransferBytes: maxBytes, maxDiscardBlocks: maxDiscard,
+      maxZeroBlocks: maxZeroBlocks)
   }
   /// Caller resolves the validated read-only vector table once, pinning all
   /// granted ranges until completion or positive reset/domain-drain.
@@ -200,9 +218,9 @@ public struct NVMeController: ~Copyable {
       if prps.count > 2 { payload = .prpList(prps.dropFirst()) }
     }
     if r.op == .zero {
-      // No PRPs, no deallocate bit. Until CSI-specific WZSL discovery,
-      // bound one command to one minimum controller page.
-      guard r.blocks <= 4096 / UInt64(limits.blockBytes) else { throw NVMeError.configuration }
+      // No PRPs and no deallocate bit. NLB is sixteen bits, so a large
+      // WZSL can never admit more than 65536 logical blocks in one command.
+      guard r.blocks <= UInt64(maxZeroBlocks) else { throw NVMeError.configuration }
     }
     if r.op == .discard {
       guard r.blocks <= UInt64(maxDiscardBlocks) else { throw NVMeError.configuration }
