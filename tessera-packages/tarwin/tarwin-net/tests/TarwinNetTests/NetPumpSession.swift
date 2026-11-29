@@ -565,7 +565,8 @@ final class NetPumpJoinAdoptionTests: XCTestCase {
     // subflow 1: MP_CAPABLE handshake
     var client1 = TcpConnection(
       path: TcpPath(local: clientIp, remote: serverIp, localPort: 5000, remotePort: 80, mtu: 1500)!,
-      initialSequence: 1000, receiveBytes: 65536, retries: 3, multipathKey: clientKey)!
+      initialSequence: 1000, receiveBytes: 65536, retries: 3, multipathKey: clientKey,
+      multipathRequireChecksum: true)!
     XCTAssertTrue(client1.connect(at: 0) { wirebox.clientToServer.append($0); return true })
     serverInput(1)
     clientInput(&client1, 2, port: 5000)
@@ -576,7 +577,8 @@ final class NetPumpJoinAdoptionTests: XCTestCase {
 
     // subflow 2: MP_JOIN
     var clientSession = MpSession(
-      role: .initiator, localKey: clientKey, peerKey: serverKey, entropy: 99)
+      role: .initiator, localKey: clientKey, peerKey: serverKey, entropy: 99,
+      checksumRequired: true)
     let (joinMachine, _) = clientSession.joinInitiator()
     var client2 = TcpConnection(
       path: TcpPath(local: clientIp, remote: serverIp, localPort: 5001, remotePort: 80, mtu: 1500)!,
@@ -601,6 +603,7 @@ final class NetPumpJoinAdoptionTests: XCTestCase {
     let payload = (0..<1500).map { UInt8($0 % 233) }
     XCTAssertTrue(pump.writeSession(first, payload[...]))
     var moved1 = 0, moved2 = 0, rounds = 0
+    var sawJoinedChecksum = false
     while moved1 + moved2 < 1500, rounds < 60 {
       rounds += 1
       let before = wirebox.serverToClient.count
@@ -614,6 +617,18 @@ final class NetPumpJoinAdoptionTests: XCTestCase {
       for frame in newFrames {
         if let segment = tcpSegment(frame), !segment.payload.isEmpty {
           portBytes[segment.destinationPort, default: 0] += segment.payload.count
+          if segment.destinationPort == 5001 {
+            guard let option = segment.options.multipath.first(where: { $0.subtype == 2 }),
+              let mapping = DssOption.decode(option.body, checksumNegotiated: true),
+              let dsn = mapping.dataSequence, let ssn = mapping.subflowSequence,
+              let length = mapping.dataLevelLength, let checksum = mapping.checksum
+            else { return XCTFail("joined mapping has no negotiated checksum") }
+            XCTAssertEqual(
+              checksum, mpDssChecksum(
+                dsn: dsn, subflowSequence: ssn, dataLevelLength: length,
+                payload: Array(segment.payload)))
+            sawJoinedChecksum = true
+          }
         }
       }
       moved1 += portBytes[5000] ?? 0
@@ -637,6 +652,7 @@ final class NetPumpJoinAdoptionTests: XCTestCase {
     // THE multipath proof at pump level: both subflows carried data
     XCTAssertGreaterThan(moved1, 0)
     XCTAssertGreaterThan(moved2, 0)
+    XCTAssertTrue(sawJoinedChecksum)
   }
 }
 
@@ -995,7 +1011,8 @@ final class NetPumpDuplexE2ETests: XCTestCase {
     // client first subflow through the pump's own connect path
     let path1 = TcpPath(local: clientIp, remote: serverIp, localPort: 5000, remotePort: 80, mtu: 1500)!
     let c1 = TcpConnection(
-      path: path1, initialSequence: 1000, receiveBytes: 65536, retries: 3, multipathKey: clientKey)!
+      path: path1, initialSequence: 1000, receiveBytes: 65536, retries: 3,
+      multipathKey: clientKey, multipathRequireChecksum: true)!
     let clientConn1 = clientPump.add(c1)!
     _ = clientPump.connect(clientConn1, at: 0) { e in wirebox.clientToServer.append(e); return true }
     deliverClientToServer(1)
@@ -1065,6 +1082,7 @@ final class NetPumpDuplexE2ETests: XCTestCase {
     XCTAssertTrue(serverPump.writeSession(serverSession, down[...]))
     var clientRead: [UInt8] = []
     var spread1 = 0, spread2 = 0
+    var clientJoinNext: UInt32 = 5001
     var rounds2: UInt64 = 0
     while (serverPump.sessionReadable(serverSession) < 1200 || clientRead.count < 1200), rounds2 < 200 {
       rounds2 += 1
@@ -1079,6 +1097,15 @@ final class NetPumpDuplexE2ETests: XCTestCase {
         }
         if frame.connection == clientConn2, let seg = tcpSegment(frame.bytes), !seg.payload.isEmpty {
           spread2 += seg.payload.count
+          clientJoinNext = seg.sequence &+ UInt32(seg.payload.count)
+          guard let option = seg.options.multipath.first(where: { $0.subtype == 2 }),
+            let mapping = DssOption.decode(option.body, checksumNegotiated: true),
+            let dsn = mapping.dataSequence, let ssn = mapping.subflowSequence,
+            let length = mapping.dataLevelLength, let checksum = mapping.checksum
+          else { return XCTFail("active join mapping has no negotiated checksum") }
+          XCTAssertEqual(
+            checksum, mpDssChecksum(
+              dsn: dsn, subflowSequence: ssn, dataLevelLength: length, payload: Array(seg.payload)))
         }
       }
       _ = beforeServer
@@ -1093,5 +1120,35 @@ final class NetPumpDuplexE2ETests: XCTestCase {
     // spread across both subflows
     XCTAssertGreaterThan(spread1, 0)
     XCTAssertGreaterThan(spread2, 0)
+
+    // A corrupt mapping on the joined path must be checked too, not
+    // delivered or silently treated as checksum-free.
+    let failureDsn = mptcpIdsn(clientKey, sha256: TarwinNet.sha256) &+ UInt64(up.count)
+    let badPayload: [UInt8] = [7, 8, 9]
+    let checksum = mpDssChecksum(
+      dsn: failureDsn, subflowSequence: clientJoinNext,
+      dataLevelLength: UInt16(badPayload.count), payload: badPayload) ^ 1
+    let badMapping = DssOption(
+      dataAck: nil, dataSequence: failureDsn, subflowSequence: clientJoinNext,
+      dataLevelLength: UInt16(badPayload.count), checksum: checksum, dataFin: false)
+      .encode(ack64: false, dsn64: true)
+    var options: [UInt8] = [30, UInt8(2 + badMapping.count)] + badMapping
+    while options.count % 4 != 0 { options.append(1) }
+    let bad = tcpSegment(path2.encode(clientJoinNext, 7001, 16, 65535, options, badPayload))!
+    let failureTime = 1000 + (rounds2 + 2) * 1000
+    XCTAssertTrue(serverPump.input(bad, at: failureTime))
+    XCTAssertEqual(serverPump.sessionReadable(serverSession), 0)
+    var resets: [NetEgress] = []
+    _ = serverPump.serviceSession(serverSession, at: failureTime + 1) {
+      resets.append($0)
+      return true
+    }
+    guard let reset = resets.first(where: { $0.connection == serverAccepted[1] }),
+      let resetSegment = tcpSegment(reset.bytes),
+      let option = resetSegment.options.multipath.first(where: { $0.subtype == 6 }),
+      let failure = MpFail.decode(option.body)
+    else { return XCTFail("joined checksum failure did not emit MP_FAIL") }
+    XCTAssertEqual(resetSegment.flags & 4, 4)
+    XCTAssertEqual(failure.dataSequence, failureDsn)
   }
 }

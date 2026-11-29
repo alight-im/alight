@@ -29,14 +29,20 @@ public struct MpSession {
 
   public let role: Role
   public let localKey: UInt64, peerKey: UInt64
+  /// The MP_CAPABLE checksum decision applies to every subflow.
+  public let checksumRequired: Bool
   private var nonceCounter: UInt64
   private var nextAddressId: UInt8 = 1
   private(set) var subflows: [Subflow] = []
 
-  public init(role: Role, localKey: UInt64, peerKey: UInt64, entropy: UInt64) {
+  public init(
+    role: Role, localKey: UInt64, peerKey: UInt64, entropy: UInt64,
+    checksumRequired: Bool = false
+  ) {
     self.role = role
     self.localKey = localKey
     self.peerKey = peerKey
+    self.checksumRequired = checksumRequired
     nonceCounter = entropy
   }
 
