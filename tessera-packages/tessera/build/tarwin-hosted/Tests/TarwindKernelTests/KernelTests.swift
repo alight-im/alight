@@ -129,7 +129,7 @@ final class KernelTests: XCTestCase {
     XCTAssertEqual(invalid.code, 1)
     XCTAssertNil(kernel.allocateKernelBuffer(process: id, count: 0))
   }
-  func testHostThreadClassChangesApplyAndRejectInvalidRealtimeBudget() throws {
+  func testHostThreadClassChangesRejectUnenforcedDeadline() throws {
     final class Latch: @unchecked Sendable {
       let condition = NSCondition()
       var stopped = false
@@ -148,8 +148,13 @@ final class KernelTests: XCTestCase {
         classVirtualTime: 0, absoluteDeadline: 0, remainingBudget: 0, threadId: 1)
       XCTAssertNoThrow(try applyHostedSchedulingChange(key, to: thread))
     }
-    let invalid = DispatchKey(qos: SchedClass.deadline, readySince: 0, virtualStart: 0,
+    let exhausted = DispatchKey(qos: SchedClass.deadline, readySince: 0, virtualStart: 0,
+      virtualDeadline: 0, classVirtualTime: 0, absoluteDeadline: 100, remainingBudget: 0, threadId: 1)
+    XCTAssertNoThrow(try applyHostedSchedulingChange(exhausted, to: thread))
+    let deadline = DispatchKey(qos: SchedClass.deadline, readySince: 0, virtualStart: 0,
       virtualDeadline: 0, classVirtualTime: 0, absoluteDeadline: 100, remainingBudget: 100, threadId: 1)
-    XCTAssertThrowsError(try applyHostedSchedulingChange(invalid, to: thread, periodNanos: 10))
+    XCTAssertThrowsError(try applyHostedSchedulingChange(deadline, to: thread, periodNanos: 1_000)) {
+      XCTAssertEqual($0 as? HostedSchedulingChangeError, .deadlineUnsupported)
+    }
   }
 }

@@ -156,7 +156,7 @@ public func efiMain(_ image: UnsafeRawPointer?, _ system: UnsafeRawPointer?) -> 
       #endif
       #if TARBOOT_TEST_RNG
         var seed = InlineArray<64, UInt8>(repeating: 0)
-        guard withUnsafeMutableBytes(of: &seed, { boot.readBootSeed(into: $0) }) else {
+        guard withUnsafeMutableBytes(of: &seed, { boot.readBootSeed(into: $0, scratch: raw) }) else {
           writeDiagnostic("TARWIN-RNG-UNAVAILABLE\r\n", console: console, output: output)
           return false
         }

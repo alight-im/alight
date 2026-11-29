@@ -20,15 +20,15 @@ private func tlsExtent(_ base: UnsafeRawPointer?, _ count: Int) -> Range<UInt>? 
   relocatedImage: UnsafeRawBufferPointer,
   destinations: UnsafeBufferPointer<UnsafeMutableRawBufferPointer>
 ) -> Bool {
-  guard let initializer = loadedTLSInitializer(
-    template, image: image, file: file, relocatedImage: relocatedImage),
-    template.memoryBytes <= UInt64(Int.max),
+  guard template.memoryBytes <= UInt64(Int.max),
     let fileRange = tlsExtent(file.baseAddress, file.count),
     let imageRange = tlsExtent(relocatedImage.baseAddress, relocatedImage.count),
     destinations.count <= Int.max / MemoryLayout<UnsafeMutableRawBufferPointer>.stride,
     let descriptorRange = tlsExtent(
       UnsafeRawPointer(destinations.baseAddress),
-      destinations.count * MemoryLayout<UnsafeMutableRawBufferPointer>.stride)
+      destinations.count * MemoryLayout<UnsafeMutableRawBufferPointer>.stride),
+    let initializer = loadedTLSInitializer(
+      template, image: image, file: file, relocatedImage: relocatedImage)
   else { return false }
   let size = Int(template.memoryBytes)
   for i in destinations.indices {

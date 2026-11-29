@@ -208,6 +208,18 @@ import Testing
                   _ = consume pending
                   let before = Array(UnsafeRawBufferPointer(start: storage, count: 4096))
                   let alias = UnsafeMutableRawBufferPointer(start: storage, count: 80)
+                  var seed = [UInt8](repeating: 0xa5, count: 64)
+                  let scratchRejected = seed.withUnsafeMutableBytes { fw.readBootSeed(into: $0, scratch: alias) }
+                  #expect(!scratchRejected)
+                  #expect(seed.allSatisfy { $0 == 0xa5 })
+                  let outputRejected = fw.readBootSeed(into: .init(start: storage, count: 64), scratch: raw)
+                  #expect(!outputRejected)
+                  if let placed = fw.reserveImage(count: 1, alignment: 4096,
+                    virtualRegion: 0xffff_8000_0000_0000..<0xffff_8000_4000_0000,
+                    map: alias, into: &view) {
+                    _ = consume placed
+                    Issue.record("aliased RNG map accepted after log capture")
+                  }
                   if case .preflightFailure = fw.finish(map: alias, into: &view) {} else {
                     Issue.record("aliased map accepted after log capture")
                   }

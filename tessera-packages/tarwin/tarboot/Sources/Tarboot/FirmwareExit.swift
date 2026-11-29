@@ -141,10 +141,19 @@ public enum FirmwareExit {
       return bootMode(revision:system.load(fromByteOffset:8,as:UInt32.self), get:get)
     }
 
-    /// Fill only the dedicated 64-byte TBIB field. Verify the firmware/source
-    /// provenance separately. No partial seed may escape a failed GetRNG.
-    @unsafe public func readBootSeed(into bytes: UnsafeMutableRawBufferPointer) -> Bool {
-      FirmwareRNG.readSeed(locate, handles: handles, protocolFor: protocolFor, into: bytes)
+    /// Fill the dedicated 64-byte TBIB field using exclusive, 8-byte-aligned
+    /// handle scratch. The buffers must be disjoint from each other and from
+    /// captured log storage. Firmware/source provenance is checked separately;
+    /// firmware failures clear output.
+    @unsafe public func readBootSeed(
+      into bytes: UnsafeMutableRawBufferPointer, scratch: UnsafeMutableRawBufferPointer
+    ) -> Bool {
+      guard measurement != .captured
+        || (disjointFirmwareStorage(capturedLogBase, capturedLogLength, UnsafeRawPointer(bytes.baseAddress), bytes.count)
+          && disjointFirmwareStorage(capturedLogBase, capturedLogLength,
+            UnsafeRawPointer(scratch.baseAddress), scratch.count)) else { return false }
+      return FirmwareRNG.readSeed(
+        locate, handles: handles, protocolFor: protocolFor, scratch: scratch, into: bytes)
     }
 
     /// Index and SHA-256 Name digest are trusted installation policy, never
@@ -191,12 +200,13 @@ public enum FirmwareExit {
       map: UnsafeMutableRawBufferPointer, into regions: inout UnsafeMutableBufferPointer<FirmwareRegion>
     ) -> Placement? {
       guard count > 0, count <= UInt.max >> 12, let allocate, let release,
-        let sample = FirmwareRNG.readWord(locate, handles: handles, protocolFor: protocolFor),
+        validMapBuffers(map: map, regions: UnsafeBufferPointer(regions)),
+        let sample = FirmwareRNG.readWord(locate, handles: handles, protocolFor: protocolFor, scratch: map),
         let va = virtualBase(region: virtualRegion, bytes: UInt64(count) << 12, alignment: alignment, word: sample)
       else { return nil }
       let bytes = UInt64(count) << 12
       for _ in 0..<8 {
-        guard let sample = FirmwareRNG.readWord(locate, handles: handles, protocolFor: protocolFor),
+        guard let sample = FirmwareRNG.readWord(locate, handles: handles, protocolFor: protocolFor, scratch: map),
           let (n, _) = snapshot(map: map, into: &regions) else { return nil }
         guard let base = physicalBase(UnsafeBufferPointer(rebasing: regions[..<n]), bytes: bytes,
           alignment: alignment, word: sample) else { continue }
@@ -321,21 +331,27 @@ public enum FirmwareExit {
       return .failedAfterExitAttempt
     }
 
-    private func snapshot(map: UnsafeMutableRawBufferPointer,
-      into regions: inout UnsafeMutableBufferPointer<FirmwareRegion>) -> (Int, UInt)? {
+    private func validMapBuffers(
+      map: UnsafeMutableRawBufferPointer, regions: UnsafeBufferPointer<FirmwareRegion>
+    ) -> Bool {
       guard let p = map.baseAddress, UInt(bitPattern: p) & 7 == 0, map.count >= 40,
         let regionBase = regions.baseAddress, regions.count > 0,
         regions.count <= Int.max / MemoryLayout<FirmwareRegion>.stride
-      else { return nil }
+      else { return false }
       let mapStart = UInt(bitPattern: p)
       let regionStart = UInt(bitPattern: regionBase)
       let mapSize = UInt(map.count)
       let regionSize = UInt(regions.count * MemoryLayout<FirmwareRegion>.stride)
-      guard mapSize <= UInt.max - mapStart, regionSize <= UInt.max - regionStart,
-        mapStart + mapSize <= regionStart || regionStart + regionSize <= mapStart,
-        measurement != .captured || disjointFirmwareLogBuffers(
-          base: capturedLogBase, length: capturedLogLength, map: map,
-          regions: UnsafeBufferPointer(regions))
+      return mapSize <= UInt.max - mapStart && regionSize <= UInt.max - regionStart
+        && (mapStart + mapSize <= regionStart || regionStart + regionSize <= mapStart)
+        && (measurement != .captured || disjointFirmwareLogBuffers(
+          base: capturedLogBase, length: capturedLogLength, map: map, regions: regions))
+    }
+
+    private func snapshot(map: UnsafeMutableRawBufferPointer,
+      into regions: inout UnsafeMutableBufferPointer<FirmwareRegion>) -> (Int, UInt)? {
+      guard validMapBuffers(map: map, regions: UnsafeBufferPointer(regions)),
+        let p = map.baseAddress
       else { return nil }
       var size = UInt(map.count)
       var key: UInt = 0
