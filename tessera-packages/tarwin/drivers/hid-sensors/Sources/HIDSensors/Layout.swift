@@ -130,6 +130,9 @@ public struct HIDSensorLayout: Sendable {
     let state: SelectorSlot?
     /// The device's own time stamp, in nanoseconds per count.
     let timestamp: ScaledSlot?
+    /// The footstep type of a step detector: every valid type is one
+    /// detected step, whether the device knows how the user was moving.
+    let stepType: SelectorSlot?
 
     /// Times are in microseconds per count.
     let interval: ScaledSlot?
@@ -184,17 +187,21 @@ public struct HIDSensorLayout: Sendable {
     /// Data usages, in sample order; a quaternion is one usage, four times.
     let data: [UInt16]
     let quantity: Quantity
+    /// The reading is the footstep-type named array of a step detector,
+    /// not a number.
+    var stepEvent = false
   }
 
   private enum Quantity {
     case acceleration, angularVelocity, magneticFlux, pressure, illuminance, distance
-    case temperature, humidity, angle, count, none
+    case temperature, humidity, angle, count, heartRate, none
 
     /// What one unit of the field is in the unit samples are in: m/s²,
-    /// rad/s, µT, hPa, lux, cm, °C, percent, radians, steps. Nil for a unit
-    /// the driver does not know. Left unspecified, a field is in the unit
-    /// the usage tables give the usage (g, degrees per second, milligauss,
-    /// bar, lux, metres, degrees Celsius, percent, degrees, a count).
+    /// rad/s, µT, hPa, lux, cm, °C, percent, radians, steps, beats a minute.
+    /// Nil for a unit the driver does not know. Left unspecified, a field
+    /// is in the unit the usage tables give the usage (g, degrees per
+    /// second, milligauss, bar, lux, metres, degrees Celsius, percent,
+    /// degrees, a count).
     ///
     /// The scale is of one count before the field's unit exponent; the
     /// offset is of the scaled value, so a temperature is exact at any
@@ -226,6 +233,7 @@ public struct HIDSensorLayout: Sendable {
         return (Double.pi / 180, 0)
       case (.angle, SensorUnit.radian): return (1, 0)
       case (.count, SensorUnit.unspecified): return (1, 0)
+      case (.heartRate, SensorUnit.unspecified): return (1, 0)
       case (.none, _): return (1, 0)
       default: return nil
       }
@@ -266,6 +274,10 @@ public struct HIDSensorLayout: Sendable {
       return Recipe(kind: .linearAcceleration, data: [x, x + 1, x + 2], quantity: .acceleration)
     case SensorUsage.pedometer:
       return Recipe(kind: .stepCounter, data: [SensorUsage.stepCount], quantity: .count)
+    case SensorUsage.stepDetection:
+      return Recipe(kind: .stepDetector, data: [], quantity: .none, stepEvent: true)
+    case SensorUsage.heartRateSensor:
+      return Recipe(kind: .heartRate, data: [SensorUsage.heartRate], quantity: .heartRate)
     case SensorUsage.hingeAngleSensor:
       return Recipe(kind: .hinge, data: [SensorUsage.hingeAngle], quantity: .angle)
     default: return nil
@@ -375,8 +387,11 @@ public struct HIDSensorLayout: Sendable {
       return .failure(Reason(text: "not a kind of sensor the sensor service has"))
     }
 
-    // The readings, which all have to be in one input report.
+    // The readings, which all have to be in one input report. A step
+    // detector has no numeric reading: its one reading is the named array
+    // that says what kind of footstep was detected.
     var channels: [ScaledSlot] = []
+    var stepType: SelectorSlot?
     var report: UInt8?
     func channel(_ field: HIDField, _ element: Int) -> Result<Void, Reason> {
       guard field.bitSize <= 64 else { return .failure(Reason(text: "a reading is too wide")) }
@@ -393,17 +408,43 @@ public struct HIDSensorLayout: Sendable {
           offset: factor.offset))
       return .success(())
     }
-    for wanted in recipe.data {
-      guard
-        let field = input.first(where: { !$0.isArray && element(of: wanted, in: $0) != nil }),
-        let first = element(of: wanted, in: field)
-      else { return .failure(Reason(text: "a reading the kind needs is missing")) }
-      let count = recipe.kind.format == .quaternionF32 ? 4 : 1
-      guard first + count <= field.count else {
+    if recipe.stepEvent {
+      for field in input where field.isArray && field.count == 1 && field.bitSize <= 64 {
+        let collection = descriptor.collections[field.collection].usage
+        guard collection.page == SensorUsage.page, collection.id == SensorUsage.stepType else {
+          continue
+        }
+        var listed: [UInt16] = []
+        for index in 0..<min(field.usages.count, elementLimit) {
+          guard let usage = field.usages[index] else { break }
+          listed.append(usage.page == SensorUsage.page ? usage.id : 0)
+        }
+        guard listed.contains(where: {
+          $0 >= SensorUsage.stepTypeFirst && $0 <= SensorUsage.stepTypeLast
+        }) else { continue }
+        guard stepType == nil else {
+          return .failure(Reason(text: "a reading the kind needs is ambiguous"))
+        }
+        stepType = SelectorSlot(
+          slot: ReportSlot(field), listed: listed, first: SensorUsage.stepTypeFirst)
+        report = field.reportID
+      }
+      guard stepType != nil else {
         return .failure(Reason(text: "a reading the kind needs is missing"))
       }
-      for element in first..<first + count {
-        if case .failure(let reason) = channel(field, element) { return .failure(reason) }
+    } else {
+      for wanted in recipe.data {
+        guard
+          let field = input.first(where: { !$0.isArray && element(of: wanted, in: $0) != nil }),
+          let first = element(of: wanted, in: field)
+        else { return .failure(Reason(text: "a reading the kind needs is missing")) }
+        let count = recipe.kind.format == .quaternionF32 ? 4 : 1
+        guard first + count <= field.count else {
+          return .failure(Reason(text: "a reading the kind needs is missing"))
+        }
+        for element in first..<first + count {
+          if case .failure(let reason) = channel(field, element) { return .failure(reason) }
+        }
       }
     }
     guard let inputReportID = report else {
@@ -486,7 +527,8 @@ public struct HIDSensorLayout: Sendable {
         Sensor(
           kind: recipe.kind, type: type, inputReportID: inputReportID, featureReportID: nil,
           channels: channels, binary: recipe.quantity == .none && recipe.kind == .proximity,
-          state: state, timestamp: timestamp, interval: nil, minimumInterval: nil, latency: nil,
+          state: state, timestamp: timestamp, stepType: stepType, interval: nil,
+          minimumInterval: nil, latency: nil,
           reporting: nil, power: nil, sensitivities: [], rangeMaximum: nil, rangeMinimum: nil,
           resolution: nil))
     }
@@ -509,7 +551,7 @@ public struct HIDSensorLayout: Sendable {
         kind: recipe.kind, type: type, inputReportID: inputReportID,
         featureReportID: featureReportID, channels: channels,
         binary: recipe.quantity == .none && recipe.kind == .proximity, state: state,
-        timestamp: timestamp,
+        timestamp: timestamp, stepType: stepType,
         interval: time(feature, SensorUsage.reportInterval, report: featureReportID),
         minimumInterval: time(
           feature, SensorUsage.minimumReportInterval, report: featureReportID),

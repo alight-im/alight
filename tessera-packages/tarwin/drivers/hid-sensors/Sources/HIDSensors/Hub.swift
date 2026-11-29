@@ -186,12 +186,16 @@ public struct HIDSensorHub<Transport: HIDTransport>: ~Copyable {
       }
       return Double(value) * slot.scale + slot.offset
     }
-    let first = sensor.channels[0]
-    var minimum = read(sensor.rangeMinimum) ?? Double(first.slot.minimum) * first.scale + first.offset
-    var maximum = read(sensor.rangeMaximum) ?? Double(first.slot.maximum) * first.scale + first.offset
-    // A resolution is a width, not a value: no shift applies to it.
-    var resolution = read(sensor.resolution).map { $0 - (sensor.resolution?.offset ?? 0) }
-      ?? first.scale
+    var minimum = 0.0
+    var maximum = 1.0
+    var resolution = 1.0
+    if let first = sensor.channels.first {
+      minimum = read(sensor.rangeMinimum) ?? Double(first.slot.minimum) * first.scale + first.offset
+      maximum = read(sensor.rangeMaximum) ?? Double(first.slot.maximum) * first.scale + first.offset
+      // A resolution is a width, not a value: no shift applies to it.
+      resolution = read(sensor.resolution).map { $0 - (sensor.resolution?.offset ?? 0) }
+        ?? first.scale
+    }
     if sensor.binary { (minimum, maximum, resolution) = (0, 1, 1) }
     var shortest: UInt64 = 0
     var longest: UInt64 = 0
@@ -376,14 +380,27 @@ public struct HIDSensorHub<Transport: HIDTransport>: ~Copyable {
       return .failure(.notReady)
     }
     var values = InlineArray<4, Float>(repeating: 0)
-    for position in sensor.channels.indices {
-      let channel = sensor.channels[position]
-      guard let raw = channel.slot.value(in: bytes, base: base) else {
+    if let stepType = sensor.stepType {
+      // A step detector's reading is the kind of footstep, not a count:
+      // every type the device can name, including unknown, is one detected
+      // step. The service's sample carries the detection itself.
+      guard let selector = stepType.selector(in: bytes, base: base),
+        selector >= SensorUsage.stepTypeFirst && selector <= SensorUsage.stepTypeLast
+      else {
         counters.ignored += 1
         return .failure(.noValue)
       }
-      values[position] = sensor.binary
-        ? (raw != 0 ? 0 : 1) : Float(Double(raw) * channel.scale + channel.offset)
+      values[0] = 1
+    } else {
+      for position in sensor.channels.indices {
+        let channel = sensor.channels[position]
+        guard let raw = channel.slot.value(in: bytes, base: base) else {
+          counters.ignored += 1
+          return .failure(.noValue)
+        }
+        values[position] = sensor.binary
+          ? (raw != 0 ? 0 : 1) : Float(Double(raw) * channel.scale + channel.offset)
+      }
     }
     var stamp = timestampNanoseconds
     if let slot = sensor.timestamp, let raw = slot.slot.raw(in: bytes, base: base) {
