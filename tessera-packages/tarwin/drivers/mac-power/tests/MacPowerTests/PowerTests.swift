@@ -56,13 +56,49 @@ final class PowerTests: XCTestCase {
     description[kIOPSTypeKey] = "Battery"
     XCTAssertNil(MacPowerHost.sourceSample(id: 2, description: description))
   }
+  func testElectricalPowerDrawMeasurement() throws {
+    XCTAssertEqual(MacPowerHost.milliwatts(currentMilliamps: -2500, voltageMillivolts: 12000), 30_000)
+    XCTAssertEqual(MacPowerHost.milliwatts(currentMilliamps: 2500, voltageMillivolts: 12000), 30_000)
+    XCTAssertEqual(MacPowerHost.milliwatts(currentMilliamps: 0, voltageMillivolts: 12000), 0)
+    XCTAssertEqual(MacPowerHost.milliwatts(currentMilliamps: -2500, voltageMillivolts: 0), 0)
+    XCTAssertEqual(MacPowerHost.milliwatts(currentMilliamps: nil, voltageMillivolts: 12000), 0)
+    XCTAssertEqual(MacPowerHost.milliwatts(currentMilliamps: Int64.max - 1, voltageMillivolts: Int64.max - 1), .max)
+    var description: [String: Any] = [
+      kIOPSTypeKey: kIOPSInternalBatteryType,
+      kIOPSIsPresentKey: true,
+      kIOPSPowerSourceStateKey: kIOPSBatteryPowerValue,
+      kIOPSIsChargingKey: false,
+      kIOPSCurrentCapacityKey: 50,
+      kIOPSMaxCapacityKey: 100,
+      "Current": -1500,
+      "Voltage": 11800,
+    ]
+    let discharging = try XCTUnwrap(MacPowerHost.sourceSample(id: 1, description: description))
+    XCTAssertEqual(discharging.drawMilliwatts, 17_700)
+    description["Current"] = nil
+    description["Amperage"] = -1500
+    XCTAssertEqual(MacPowerHost.sourceSample(id: 1, description: description)?.drawMilliwatts, 17_700)
+    description["Amperage"] = nil
+    XCTAssertEqual(MacPowerHost.sourceSample(id: 1, description: description)?.drawMilliwatts, 0)
+  }
+  func testSourceCodecDrawRoundTripAndReservedRejection() throws {
+    let sample = PowerSourceSample(id: 3, kind: .ups, percent: 88, online: false, charging: false,
+      timeToEmpty: 900_000_000_000, drawMilliwatts: 42_000)!
+    var storage = [UInt8](repeating: 0, count: PowerSourceSample.recordSize)
+    storage.withUnsafeMutableBytes { sample.encode(into: $0) }
+    let decoded = try storage.withUnsafeBytes { try XCTUnwrap(PowerSourceSample($0)) }
+    XCTAssertEqual(decoded, sample)
+    storage[36] = 1
+    storage.withUnsafeBytes { XCTAssertNil(PowerSourceSample($0)) }
+    storage[36] = 0
+  }
   @MainActor func testPublicationAndNotificationFrames() {
     let page = UnsafeMutableRawBufferPointer.allocate(byteCount: 4096, alignment: 4096)
     defer { page.deallocate() }
     let (a,b) = LoopbackChannel.pair()
     let driver = MacPowerDriver(channel: b, initializing: page)!
     let battery = PowerSourceSample(id: 1, kind: .battery, percent: 72, online: true,
-      charging: true, timeToFull: 600_000_000_000)!
+      charging: true, timeToFull: 600_000_000_000, drawMilliwatts: 27_500)!
     let center = NotificationCenter(), workspace = NotificationCenter()
     var environment: (UInt32,Bool) = (2,true)
     let host = MacPowerHost(channel: a, center: center, workspaceCenter: workspace, sources: { [battery] },
@@ -78,6 +114,7 @@ final class PowerTests: XCTestCase {
     XCTAssertEqual(sample.percent, 72); XCTAssertEqual(sample.state, 2); XCTAssertEqual(sample.external, 4)
     XCTAssertEqual(sample.thermal, .serious); XCTAssertTrue(sample.lowPower)
     XCTAssertEqual(sample.timeToFull, 600_000_000_000)
+    XCTAssertEqual(sample.drawMilliwatts, 27_500)
     XCTAssertEqual(driver.source(at: 0), battery); XCTAssertNil(driver.source(at: 1))
     environment = (1,false)
     center.post(name: ProcessInfo.thermalStateDidChangeNotification, object: nil)

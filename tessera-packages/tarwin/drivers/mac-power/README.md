@@ -26,7 +26,16 @@ battery can validly be charged below 100 percent. Time-to-empty is published
 only while discharging and not charging; time-to-full only while charging.
 Those minutes are converted to nanoseconds, and unknown, unlimited or invalid
 estimates are zero. Unrecognized IOPS source types are ignored rather than
-inventing a battery. Draw/throttle fields are zero (not measured, not invented).
+inventing a battery.
+
+drawMilliwatts is the measured magnitude of instantaneous power through the
+selected battery or UPS, computed from the IOPS `Current` (falling back to
+`Amperage`) and `Voltage` milliamps/millivolts: the discharge rate while
+discharging, the charge rate while charging. It is zero when either
+measurement is absent or invalid, when the flow is zero, or when no battery or
+UPS is selected; it is never synthesized. Power beyond UInt32.max milliwatts
+clamps. cpuThrottle and gpuThrottle remain zero: macOS exposes no measured
+per-processor throttle percentage here, and none is invented.
 
 If IOPS reports no present sources, host publication contains one online Mains
 source. Source IDs are snapshot-local. Full snapshots replace prior sources,
@@ -50,14 +59,14 @@ and duplicate source IDs. Invalid snapshots do not partially update publication.
 
 | Kind | Payload |
 |---|---|
-| 1 sources | count u32 (1…32), then count × 32-byte source records |
+| 1 sources | count u32 (1…32), then count × 40-byte source records |
 | 2 environment | thermal u32 (0 nominal, 1 fair, 2 serious, 3 critical), lowPower u32 (0/1) |
 | 3 sleep | empty |
 | 4 wake | empty; host also refreshes sources/environment after wake |
 | 0xffff ping | empty |
 | 0xfffe pong | empty, echoing ping sequence and timestamp |
 
-Each 32-byte source record:
+Each 40-byte source record:
 
 | Offset | Type | Meaning |
 |---|---|---|
@@ -67,6 +76,8 @@ Each 32-byte source record:
 | 12 | u32 | flags: bit 0 present, 1 on external AC, 2 charging, 3 full; others zero |
 | 16 | u64 | time-to-empty ns, 0 unknown |
 | 24 | u64 | time-to-full ns, 0 unknown |
+| 32 | u32 | measured instantaneous power magnitude in milliwatts, 0 unmeasured |
+| 36 | u32 | reserved, must be zero |
 
 The frame/source codecs and page publication contain no Foundation and perform
 no steady-state heap allocation. IOPS/AppKit observation is regular Swift and
@@ -87,7 +98,9 @@ same publication page. See mac-hid README for the inline Mach envelope.
 swift build && swift test
 ```
 
-Tests cover thermal mappings, real/no-battery IOPS samples, page publication,
+Tests cover thermal mappings, power-draw measurement math and fixtures, source
+codec round trips and reserved-field rejection, real/no-battery IOPS samples,
+page publication,
 notifications→frames→page, sleep/wake service events, malformed/stale frames,
 ping/pong, and registry open/bad-slot plus Mach endpoint delivery. They do not
 physically sleep the machine or claim battery/thermal hardware endurance.
