@@ -52,8 +52,8 @@ within each section.
    a missing or invalid active SYN/ACK proof schedules a retryable
    MPTCP-specific RST. Active joins wait for confirmation and retransmit
    the third ACK; passive joins respond again to valid repeated proofs.
-   Passive rejection does not yet send the required RST for unknown
-   tokens or invalid proofs.
+   Passive rejection sends retryable MP_TCPRSTs for unknown tokens,
+   disabled joins, invalid proofs, and premature third-ACK data.
    `MpSession`/`MpSessionRegistry` correlate tokens to keys. `MpScheduler`
    binds the send plane to subflows with scheduler-assigned nonlinear
    mappings verified on wire, RFC 6356 LIA coupled windows driving

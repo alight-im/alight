@@ -104,12 +104,17 @@ final class MpJoinPassiveTests: XCTestCase {
     let ack = tcpSegment(back.encode(11, 78, 16, 4096, joinOption(ackBody), []))!
     let result = l.input(
       ack, path: out, interface: 7, epoch: 9, at: 2, permit: { _ in true },
-      initial: { (77, nil) }, canPromote: { true }, emit: { _, _ in true })
-    guard case .ignored = result else { return XCTFail("forged proof admitted") }
+      initial: { (77, nil) }, canPromote: { true },
+      emit: { _, bytes in rig.transmissions.append(bytes); return true })
+    guard case .pending = result else { return XCTFail("forged proof admitted") }
+    guard let reset = rig.transmissions.first.flatMap(tcpSegment) else {
+      return XCTFail("missing reset")
+    }
+    XCTAssertEqual(reset.flags & 4, 4)
     XCTAssertEqual(l.pending, 0)
   }
 
-  func testUnknownTokenAnswersPlain() {
+  func testUnknownTokenIsReset() {
     var l = makeListener()
     let rig = Box()
     let synBody = MpJoin(
@@ -128,9 +133,12 @@ final class MpJoinPassiveTests: XCTestCase {
         return true
       })
     guard case .pending = result else { return XCTFail() }
-    // admitted as plain TCP — no multipath option on the answer
-    guard let synAck = tcpSegment(rig.transmissions[0]) else { return XCTFail() }
-    XCTAssertTrue(synAck.options.multipath.isEmpty)
+    guard let reset = tcpSegment(rig.transmissions[0]),
+      let option = reset.options.multipath.first(where: { $0.subtype == 8 }),
+      let reason = MpTcpRst.decode(option.body)
+    else { return XCTFail("missing reset") }
+    XCTAssertEqual(reset.flags & 0x14, 0x14)
+    XCTAssertEqual(reason.reason, 1)
   }
 
   func testBothSidesAgreeWithInitiatorMachine() {
