@@ -75,9 +75,8 @@ public final class MemoryComposition {
   public struct Binding {
     fileprivate var koid: UInt64 = 0
     fileprivate var object = MemoryObjectHandle(slot: -1, generation: 0)
-    fileprivate var resizable = false
-    fileprivate var noCommit = false
-    fileprivate var discardable = false
+    fileprivate var options: UInt64 = 0
+    fileprivate var parentKoid: UInt64 = 0
     fileprivate var mappedBytes: UInt64 = 0
     public init() {}
   }
@@ -114,16 +113,18 @@ public final class MemoryComposition {
   /// binding table is full — the caller must then destroy the MM object and
   /// report QuotaExceeded.
   public func bind(
-    koid: UInt64, object: MemoryObjectHandle, resizable: Bool, noCommit: Bool = false,
-    discardable: Bool = false
+    koid: UInt64, object: MemoryObjectHandle, options: UInt64, parentKoid: UInt64 = 0
   ) -> Bool {
-    guard koid != 0, let slot = bindings.indices.first(where: { bindings[$0].koid == 0 })
+    let valid = MemoryCallConstants.optionResizable | MemoryCallConstants.optionContiguous
+      | MemoryCallConstants.optionDeviceShareable | MemoryCallConstants.optionDiscardable
+      | MemoryCallConstants.optionNoCommit
+    guard koid != 0, options & ~valid == 0,
+      let slot = bindings.indices.first(where: { bindings[$0].koid == 0 })
     else { return false }
     bindings[slot].koid = koid
     bindings[slot].object = object
-    bindings[slot].resizable = resizable
-    bindings[slot].noCommit = noCommit
-    bindings[slot].discardable = discardable
+    bindings[slot].options = options
+    bindings[slot].parentKoid = parentKoid
     bindings[slot].mappedBytes = 0
     return true
   }
@@ -132,14 +133,22 @@ public final class MemoryComposition {
   /// forbidden exactly as LibTessera specifies.
   public func noCommit(_ koid: UInt64) -> Bool {
     guard let slot = binding(forKoid: koid) else { return false }
-    return bindings[slot].noCommit
+    return bindings[slot].options & MemoryCallConstants.optionNoCommit != 0
   }
 
   /// Whether the object was created Discardable: lock/unlock are valid only
   /// for that object state, never as a way to make ordinary memory purgeable.
   public func discardable(_ koid: UInt64) -> Bool {
     guard let slot = binding(forKoid: koid) else { return false }
-    return bindings[slot].discardable
+    return bindings[slot].options & MemoryCallConstants.optionDiscardable != 0
+  }
+
+  /// The MemoryOptions state visible through MemoryInfo. Slices inherit only
+  /// the backing properties that remain true for the window; resizability and
+  /// discardable creation state do not.
+  public func options(forKoid koid: UInt64) -> UInt64? {
+    guard let slot = binding(forKoid: koid) else { return nil }
+    return bindings[slot].options
   }
 
   /// The koid binding one MM object, for commit-path option lookup.
@@ -175,7 +184,38 @@ public final class MemoryComposition {
 
   public func resizable(_ koid: UInt64) -> Bool {
     guard let slot = binding(forKoid: koid) else { return false }
-    return bindings[slot].resizable
+    return bindings[slot].options & MemoryCallConstants.optionResizable != 0
+  }
+
+  /// The §6.2 MemoryInfo v1 topic, 48 bytes little-endian. Production belongs
+  /// with the serialized memory composition because size, backing residency,
+  /// cache policy and option state all change only here. The generic object
+  /// provider remains responsible for Inspect rights, version negotiation and
+  /// the user copy.
+  public func memoryInfo(_ koid: UInt64) -> [UInt8]? {
+    guard let slot = binding(forKoid: koid), let object = object(forKoid: koid),
+      let info = objects.info(object),
+      let committed = objects.committedBytes(object, pageRange: 0..<info.pages)
+    else { return nil }
+    var bytes = [UInt8](repeating: 0, count: 48)
+    func put32(_ value: UInt32, _ at: Int) {
+      for i in 0..<4 { bytes[at + i] = UInt8((value >> UInt32(8 * i)) & 0xff) }
+    }
+    func put64(_ value: UInt64, _ at: Int) {
+      for i in 0..<8 { bytes[at + i] = UInt8((value >> UInt64(8 * i)) & 0xff) }
+    }
+    put64(UInt64(info.pages) * UInt64(objects.pageSize), 0)
+    put64(committed, 8)
+    put32(UInt32(bindings[slot].options), 16)
+    let cachePolicy: UInt32 = switch info.cachePolicy {
+    case .writeBack: 0
+    case .writeCombining: 1
+    case .uncached, .device: 2
+    }
+    put32(cachePolicy, 20)
+    put64(koid, 24)
+    put64(bindings[slot].parentKoid, 32)
+    return bytes
   }
 
   /// Whether any byte of the object is still mapped. Bytes are exact under
@@ -419,7 +459,7 @@ public struct MemorySyncCalls<C: MemoryCallContext>: CallProvider {
         | MemoryCallConstants.optionNoCommit) == 0
     else { return memoryCallError(1) }
     let contiguous = options & MemoryCallConstants.optionContiguous != 0
-    if contiguous && context.callerEntitlements() == 0 { return memoryCallError(5) }
+    if contiguous && context.callerEntitlements() & TarwinEntitlement.driver == 0 { return memoryCallError(5) }
     let pages = size / pageSize
     guard pages <= UInt64(Int.max) else { return memoryCallError(1) }
     guard let object = context.memory.objects.create(
@@ -432,10 +472,7 @@ public struct MemorySyncCalls<C: MemoryCallContext>: CallProvider {
       }
     }
     guard let minted = context.mintMemory(rights: TarwinRights.defaultCreated | TarwinRights.map),
-      context.memory.bind(koid: minted.koid, object: object, resizable:
-        options & MemoryCallConstants.optionResizable != 0,
-        noCommit: options & MemoryCallConstants.optionNoCommit != 0,
-        discardable: options & MemoryCallConstants.optionDiscardable != 0)
+      context.memory.bind(koid: minted.koid, object: object, options: options)
     else {
       _ = context.memory.objects.destroy(object)
       return memoryCallError(32)
@@ -483,10 +520,15 @@ public struct MemorySyncCalls<C: MemoryCallContext>: CallProvider {
         : self.context.memory.objects.sliceCopyOnWrite(
           parent, offset: Int(offset / pageSize), count: Int(length / pageSize))
       guard let child else { return memoryCallError(30) }
+      var inheritedOptions = (self.context.memory.options(forKoid: parentKoid) ?? 0)
+        & (MemoryCallConstants.optionDeviceShareable | MemoryCallConstants.optionNoCommit)
+      if options == 0 {
+        inheritedOptions |= (self.context.memory.options(forKoid: parentKoid) ?? 0)
+          & MemoryCallConstants.optionContiguous
+      }
       guard let minted = self.context.mintMemory(rights: TarwinRights.defaultCreated | TarwinRights.map),
         self.context.memory.bind(
-          koid: minted.koid, object: child, resizable: false,
-          noCommit: self.context.memory.noCommit(parentKoid))
+          koid: minted.koid, object: child, options: inheritedOptions, parentKoid: parentKoid)
       else {
         _ = self.context.memory.objects.destroy(child)
         return memoryCallError(32)
@@ -999,7 +1041,7 @@ public struct MemorySyncCalls<C: MemoryCallContext>: CallProvider {
   private func setCachePolicy(_ words: UnsafeBufferPointer<UInt64>) -> CallResult {
     let policy = words[1]
     guard policy <= 2 else { return memoryCallError(1) }
-    if context.callerEntitlements() == 0 { return memoryCallError(5) }
+    if context.callerEntitlements() & TarwinEntitlement.driver == 0 { return memoryCallError(5) }
     return withMemory(words[0], need: TarwinRights.manage) { koid, object in
       // Only before the first mapping: afterwards already-published
       // translations would diverge from the new policy without a device-level

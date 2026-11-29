@@ -12,7 +12,7 @@ private final class MockMemoryContext: MemoryCallContext {
   var memory: MemoryComposition { compositionPtr!.pointee }
   var compositionPtr: UnsafeMutablePointer<MemoryComposition>?
   var spacePtr: UnsafeMutablePointer<UserAddressSpace>?
-  var entitlements: UInt64 = 0xff
+  var entitlements: UInt64 = TarwinEntitlement.validMask
   let flatMemoryBox = FlatMemoryBox()
   var headers: [UnsafeMutablePointer<ObjectHeader>] = []
   var ids = KoidSource()
@@ -186,7 +186,10 @@ final class MemoryCallTests: XCTestCase {
     context.entitlements = 0
     let unentitledContiguous = invoke(&provider, TarwinCall.memoryCreate, [4096, 2])
     XCTAssertEqual(unentitledContiguous.status, syscallStatus(5, 1))
-    context.entitlements = 0xff
+    context.entitlements = TarwinEntitlement.networkClient
+    let networkOnlyContiguous = invoke(&provider, TarwinCall.memoryCreate, [4096, 2])
+    XCTAssertEqual(networkOnlyContiguous.status, syscallStatus(5, 1))
+    context.entitlements = TarwinEntitlement.validMask
     let contiguous = invoke(&provider, TarwinCall.memoryCreate, [8192, 2])
     XCTAssertEqual(contiguous.status, 0)
     XCTAssertNotEqual(contiguous.first, 0)
@@ -320,7 +323,11 @@ final class MemoryCallTests: XCTestCase {
     XCTAssertEqual(ordinary.status, 0)
     XCTAssertEqual(invoke(&provider, TarwinCall.memoryLock, [ordinary.first]).status, syscallStatus(23, 1))
     XCTAssertEqual(invoke(&provider, TarwinCall.memoryUnlock, [ordinary.first]).status, syscallStatus(23, 1))
-    // Cache policy change succeeds before any mapping.
+    // Cache policy requires exactly the driver entitlement, not any entitlement.
+    context.entitlements = TarwinEntitlement.networkClient
+    let networkOnlyPolicy = invoke(&provider, TarwinCall.memorySetCachePolicy, [handle, 1])
+    XCTAssertEqual(networkOnlyPolicy.status, syscallStatus(5, 1))
+    context.entitlements = TarwinEntitlement.validMask
     let policy = invoke(&provider, TarwinCall.memorySetCachePolicy, [handle, 1])
     XCTAssertEqual(policy.status, 0)
     // After mapping the second page, cache-policy change is Busy because any
@@ -739,4 +746,82 @@ final class MemoryCallTests: XCTestCase {
     XCTAssertEqual(context.releasedBackings.count, 2)
   }
 
+  func testMemoryInfoReportsOptionsCommittedAndSliceParent() {
+    let storage = HarnessStorage()
+    guard let context = storage.makeContext() else {
+      XCTFail("context")
+      return
+    }
+    var provider = MemorySyncCalls(context)
+    let options: UInt64 = 1 | 4 | 8 | 16
+    let created = invoke(&provider, TarwinCall.memoryCreate, [8192, options])
+    XCTAssertEqual(created.status, 0)
+    guard let parentKoid = context.koidByHandle[created.first],
+      let info = context.memory.memoryInfo(parentKoid)
+    else {
+      XCTFail("memory info")
+      return
+    }
+    XCTAssertEqual(info.count, 48)
+    XCTAssertEqual(infoU64(info, 0), 8192)
+    XCTAssertEqual(infoU64(info, 8), 0)
+    XCTAssertEqual(infoU32(info, 16), UInt32(options))
+    XCTAssertEqual(infoU32(info, 20), 0)
+    XCTAssertEqual(infoU64(info, 24), parentKoid)
+    XCTAssertEqual(infoU64(info, 32), 0)
+    XCTAssertEqual(infoU64(info, 40), 0)
+
+    XCTAssertEqual(invoke(&provider, TarwinCall.memorySetCachePolicy, [created.first, 1]).status, 0)
+    guard let cachedInfo = context.memory.memoryInfo(parentKoid) else {
+      XCTFail("cache-policy info")
+      return
+    }
+    XCTAssertEqual(infoU32(cachedInfo, 20), 1)
+
+    context.flatMemoryBox.bytes[0x100] = 77
+    XCTAssertEqual(invoke(&provider, TarwinCall.memoryWrite, [created.first, 0, 0x100, 1]).status, 0)
+    guard let committedInfo = context.memory.memoryInfo(parentKoid) else {
+      XCTFail("committed info")
+      return
+    }
+    XCTAssertEqual(infoU64(committedInfo, 8), 4096)
+
+    let sliced = invoke(&provider, TarwinCall.memorySlice, [created.first, 4096, 4096, 0])
+    XCTAssertEqual(sliced.status, 0)
+    guard let childKoid = context.koidByHandle[sliced.first],
+      let childInfo = context.memory.memoryInfo(childKoid)
+    else {
+      XCTFail("slice info")
+      return
+    }
+    XCTAssertEqual(infoU64(childInfo, 0), 4096)
+    XCTAssertEqual(infoU32(childInfo, 16), 4 | 16)
+    XCTAssertEqual(infoU64(childInfo, 24), childKoid)
+    XCTAssertEqual(infoU64(childInfo, 32), parentKoid)
+
+    let contiguous = invoke(&provider, TarwinCall.memoryCreate, [8192, 2])
+    XCTAssertEqual(contiguous.status, 0)
+    let sharedContiguous = invoke(&provider, TarwinCall.memorySlice, [contiguous.first, 0, 4096, 0])
+    XCTAssertEqual(sharedContiguous.status, 0)
+    guard let sharedKoid = context.koidByHandle[sharedContiguous.first],
+      let sharedInfo = context.memory.memoryInfo(sharedKoid)
+    else {
+      XCTFail("shared contiguous info")
+      return
+    }
+    XCTAssertEqual(infoU32(sharedInfo, 16), 2)
+  }
+
+  private func infoU32(_ bytes: [UInt8], _ at: Int) -> UInt32 {
+    UInt32(bytes[at]) | UInt32(bytes[at + 1]) << 8 | UInt32(bytes[at + 2]) << 16
+      | UInt32(bytes[at + 3]) << 24
+  }
+
+  private func infoU64(_ bytes: [UInt8], _ at: Int) -> UInt64 {
+    var value: UInt64 = 0
+    for i in 0..<8 { value |= UInt64(bytes[at + i]) << UInt64(i * 8) }
+    return value
+  }
+
 }
+

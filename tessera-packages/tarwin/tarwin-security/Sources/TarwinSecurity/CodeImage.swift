@@ -49,6 +49,7 @@ public enum KernelEntitlement: UInt64 {
   case hypervisor = 5
   case realtimeScheduling = 6
   case extendedMemoryLimit = 7
+  case driver = 8
 }
 
 public struct KernelEntitlements: Equatable {

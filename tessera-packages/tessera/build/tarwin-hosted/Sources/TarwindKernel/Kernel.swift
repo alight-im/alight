@@ -226,6 +226,12 @@ final class KernelState: @unchecked Sendable {
     if let timer = wait.timer { _ = timers.pointee.cancel(timer) }
     if wait.isPortWait {
       completions[wait.id] = completePortWait(wait, reason: reason)
+    } else if wait.isSleep {
+      // Thread.sleep completes Ok at its deadline — the timeout IS the wake —
+      // and Cancelled only when the thread is killed out from under it.
+      completions[wait.id] = reason == .timeout
+        ? CallResult()
+        : CallResult(status: syscallStatus(26, 1))
     } else {
       let result = waitCallCompletion(reason)
       completions[wait.id] = CallResult(status: result.status, first: UInt64(wait.object?.pointee.signals ?? 0))
