@@ -1,0 +1,21 @@
+import TarwinBoot
+
+/// Advance the rollback floor only for an authenticated, confirmed slot.
+///
+/// The caller must obtain `slot` from protected persistent state and must
+/// authenticate the same slot's boot set and security version under the
+/// active policy. The TPM, its command buffer and authorization must remain
+/// exclusive and protected as required by `advanceTPMSecurityFloor`.
+///
+/// A false result after an attempted increment does not prove that the TPM
+/// counter was unchanged. Reread and reauthorize before any retry.
+public func advanceConfirmedSlotSecurityFloor<P: TpmPort>(
+  _ port: inout P, slot: SlotState, authenticated: Bool, version: UInt64,
+  index: UInt32, name: UnsafeRawBufferPointer, platformAuthorization: UnsafeRawBufferPointer,
+  incrementBudget: UInt64
+) -> Bool {
+  guard slot.tries <= 3, slot.confirmed, authenticated else { return false }
+  return advanceTPMSecurityFloor(
+    &port, index: index, name: name, platformAuthorization: platformAuthorization,
+    confirmedVersion: version, incrementBudget: incrementBudget)
+}

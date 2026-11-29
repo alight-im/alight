@@ -254,6 +254,20 @@ final class MemoryObjectTests: XCTestCase {
     }
   }
 
+  func testPrivateNoCommitMappingOutlivesSource() throws {
+    let kernel = try boot()
+    defer { kernel.shutdown() }
+    let process = kernel.createKernelProcess(name: "memory-private-no-commit")
+    let memory = call(kernel, process, TarwinCall.memoryCreate, [page, 16]).first
+    let mapping = call(kernel, process, TarwinCall.memoryMap,
+      [memory, 0, page, 3, 2, UInt64(1) << 43])
+    XCTAssertEqual(mapping.code, 0)
+    XCTAssertEqual(call(kernel, process, TarwinCall.handleClose, [memory]).code, 0)
+    XCTAssertEqual(call(kernel, process, TarwinCall.memoryCommit, [mapping.first, page]).code, 23)
+    XCTAssertEqual(call(kernel, process, TarwinCall.memoryDecommit, [mapping.first, page]).code, 0)
+    XCTAssertEqual(call(kernel, process, TarwinCall.memoryUnmap, [mapping.first, page]).code, 0)
+  }
+
   func testMapAndProtectNoAccess() throws {
     let kernel = try boot()
     defer { kernel.shutdown() }

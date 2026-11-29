@@ -96,6 +96,7 @@ public final class MemoryComposition {
     fileprivate var backing: MemoryFileBacking?
     fileprivate var queryKoid: UInt64 = 0
     fileprivate var mappedBytes: UInt64 = 0
+    fileprivate var noCommit = false
     public init() {}
   }
 
@@ -139,6 +140,16 @@ public final class MemoryComposition {
   public func noCommit(_ koid: UInt64) -> Bool {
     guard let slot = binding(forKoid: koid) else { return false }
     return bindings[slot].options & MemoryCallConstants.optionNoCommit != 0
+  }
+
+  /// The backing's precommit restriction, including mapping-owned clones
+  /// whose source binding may already have retired.
+  public func forbidsCommit(_ object: MemoryObjectHandle) -> Bool {
+    if let koid = koid(forObject: object) { return noCommit(koid) }
+    return internalObjects.indices.contains {
+      internalObjects[$0].active && internalObjects[$0].object == object
+        && internalObjects[$0].noCommit
+    }
   }
 
   /// Whether the object was created Discardable: lock/unlock are valid only
@@ -287,7 +298,7 @@ public final class MemoryComposition {
   /// cleanup before its backing can be released.
   public func addInternalObject(
     _ object: MemoryObjectHandle, backing: MemoryFileBacking?, queryKoid: UInt64,
-    mappedBytes: UInt64
+    mappedBytes: UInt64, noCommit: Bool = false
   ) -> Bool {
     guard let slot = internalObjects.indices.first(where: { !internalObjects[$0].active })
     else { return false }
@@ -296,6 +307,7 @@ public final class MemoryComposition {
     internalObjects[slot].backing = backing
     internalObjects[slot].queryKoid = queryKoid
     internalObjects[slot].mappedBytes = mappedBytes
+    internalObjects[slot].noCommit = noCommit
     return true
   }
 
@@ -726,7 +738,8 @@ public struct MemorySyncCalls<C: MemoryCallContext>: CallProvider {
     objectOffset: UInt64,
     length: UInt64, protection: MemoryProtection, readRight: Bool, writeRight: Bool, executeRight: Bool,
     fixed: UInt64?,
-    dynamicBase: UInt64, guardBelow: UInt64, guardAbove: UInt64, options: UInt32
+    dynamicBase: UInt64, guardBelow: UInt64, guardAbove: UInt64, options: UInt32,
+    noCommit: Bool = false
   ) -> CallResult {
     guard let base = placeMapping(
       object: object, objectOffset: objectOffset, length: length, protection: protection, readRight: readRight,
@@ -737,7 +750,7 @@ public struct MemorySyncCalls<C: MemoryCallContext>: CallProvider {
       return memoryCallError(fixed != nil ? 21 : 30)
     }
     guard context.memory.addInternalObject(
-      object, backing: backing, queryKoid: queryKoid, mappedBytes: length)
+      object, backing: backing, queryKoid: queryKoid, mappedBytes: length, noCommit: noCommit)
     else {
       rollbackMapping(base: base, length: length)
       discardNewMapObject(object, backing: backing, queryKoid: queryKoid)
@@ -818,7 +831,8 @@ public struct MemorySyncCalls<C: MemoryCallContext>: CallProvider {
         clone, backing: nil, queryKoid: koid, objectOffset: offset, length: length,
         protection: protection, readRight: readRight, writeRight: writeRight,
         executeRight: executeRight, fixed: fixed, dynamicBase: dynamicBase,
-        guardBelow: guardBelow, guardAbove: guardAbove, options: UInt32(options))
+        guardBelow: guardBelow, guardAbove: guardAbove, options: UInt32(options),
+        noCommit: context.memory.noCommit(koid))
       if result.status == 0 { context.memory.notePrivateMapping(koid) }
       return result
     }, fileBody: { fileKoid, backing, rights in
@@ -1002,9 +1016,7 @@ public struct MemorySyncCalls<C: MemoryCallContext>: CallProvider {
         let object = info.object
         // NoCommit forbids pre-commit exactly; decommit stays valid because
         // releasing backing never violates a reserve-only contract.
-        if commit, let koid = self.context.memory.bindingKoid(forObject: object),
-          self.context.memory.noCommit(koid)
-        {
+        if commit && self.context.memory.forbidsCommit(object) {
           failure = 23
           return
         }
