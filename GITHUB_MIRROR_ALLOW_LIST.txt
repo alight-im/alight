@@ -58,6 +58,7 @@ tessera-packages
 # Swift packages published in this mirror
 swift-packages/kwift-db
 swift-packages/kten
+swift-packages/klist
 swift-packages/model-board
 swift-packages/ai-sdk
 # ChatGPT (Codex) subscriptions only; the other subscription clients stay
