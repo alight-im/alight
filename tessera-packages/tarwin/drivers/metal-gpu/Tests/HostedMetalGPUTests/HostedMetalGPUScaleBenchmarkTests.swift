@@ -3,6 +3,7 @@ import Darwin
 import HostedMetalGPU
 import Metal
 import TarwinGPU
+import TvGpuGuest
 import XCTest
 
 @MainActor
@@ -95,6 +96,130 @@ final class HostedMetalGPUScaleBenchmarkTests: XCTestCase {
       large, small * 3,
       "empty render poll cost grew from \(small) to \(large) ns as idle surfaces increased")
     XCTAssertLessThan(large, 2_000)
+  }
+
+  @MainActor
+  func testReadSourceRejectionCostDoesNotScanIdleSurfaces() async throws {
+    let device = try XCTUnwrap(MTLCreateSystemDefaultDevice())
+    let accounting = ScaleAccounting()
+    let gpu = try XCTUnwrap(HostedMetalGPU(device: device, accounting: accounting))
+    let fence = ScaleFence()
+    guard case .some(let sourceRegistration) = gpu.register(
+      client: 3, context: 4, compositor: 7, epoch: 1, surface: 1_001,
+      width: 1, height: 1, fence: fence),
+      case .some(let destinationRegistration) = gpu.register(
+        client: 3, context: 4, compositor: 7, epoch: 1, surface: 1_002,
+        width: 1, height: 1, fence: fence)
+    else {
+      XCTFail("could not register read-source benchmark surfaces")
+      return
+    }
+    let mode = try XCTUnwrap(
+      HostedOutputMode(output: 1, generation: 1, width: 2, height: 2, scale: 1, refreshHz: 60))
+    XCTAssertTrue(gpu.configure(mode, compositor: 7))
+
+    let sourceGrant = sourceRegistration.0
+    let destinationGrant = destinationRegistration.0
+    var sourceLane = MetalPresentationLane(sourceGrant)
+    let clear = try XCTUnwrap(sourceLane.present(
+      by: 3, epoch: 1, now: 1, deadline: 5, operation: .clear(0xff20_6080),
+      canRead: { _ in false },
+      submit: { gpu.submit($0, client: 3, context: 4, surface: 1_001, now: 1, deadline: 5) }))
+    let clearRender = try await poll { gpu.pollRenders().first }
+    XCTAssertTrue(sourceLane.complete(clearRender.bytes))
+    XCTAssertTrue(gpu.compose(
+      output: 1, generation: 1, compositor: 7,
+      placements: [HostedPlacement(client: 3, command: clear, x: 0, y: 0)]))
+    let copy = try await poll { gpu.collect(output: 1) }
+    XCTAssertTrue(sourceLane.complete(try XCTUnwrap(copy.receipts.first).bytes))
+    XCTAssertTrue(gpu.finishPresentation(.discarded(try XCTUnwrap(copy.frame).id)))
+
+    var destinationLane = MetalPresentationLane(destinationGrant)
+    _ = try XCTUnwrap(destinationLane.present(
+      by: 3, epoch: 1, now: 10, deadline: 15, operation: .blit(1_001),
+      canRead: { $0 == 1_001 },
+      submit: {
+        gpu.submit(
+          $0, client: 3, context: 4, surface: 1_002, now: 10, deadline: 15,
+          readable: [1_001])
+      }))
+
+    var writeBytes: [UInt8] = []
+    XCTAssertNil(sourceLane.present(
+      by: 3, epoch: 1, now: 20, deadline: 25, operation: .clear(0xff00_0000),
+      canRead: { _ in false },
+      submit: {
+        writeBytes = Array($0)
+        return .notSubmitted
+      }))
+    XCTAssertEqual(writeBytes.count, 64)
+
+    func measureRejectedWrites() -> Double {
+      let iterations = 1_000
+      var best = UInt64.max
+      for _ in 0..<9 {
+        var rejections = 0
+        let start = Self.nanoseconds()
+        for _ in 0..<iterations {
+          if case .notSubmitted = gpu.submit(
+            writeBytes, client: 3, context: 4, surface: 1_001, now: 20, deadline: 25)
+          {
+            rejections += 1
+          }
+        }
+        let end = Self.nanoseconds()
+        XCTAssertEqual(rejections, iterations)
+        best = min(best, end - start)
+      }
+      return Double(best) / Double(iterations)
+    }
+
+    let counts = [16, 64, 256]
+    var measurements: [Int: Double] = [:]
+    var idleSurfaces: [UInt64] = []
+    for count in counts {
+      while idleSurfaces.count < count {
+        let surface = UInt64(idleSurfaces.count + 1)
+        guard case .some = gpu.register(
+          client: 3, context: 4, compositor: 7, epoch: 1, surface: surface,
+          width: 1, height: 1, fence: fence)
+        else {
+          XCTFail("could not register idle surface \(surface)")
+          return
+        }
+        idleSurfaces.append(surface)
+      }
+      measurements[count] = measureRejectedWrites()
+    }
+
+    let render = try await poll { gpu.pollRenders().first }
+    XCTAssertEqual(render.surface, 1_002)
+    XCTAssertTrue(destinationLane.complete(render.bytes))
+    for surface in [1_001, 1_002] + idleSurfaces {
+      XCTAssertTrue(gpu.retireSurface(client: 3, context: 4, surface: surface, epoch: 1))
+    }
+    XCTAssertEqual(accounting.charged, 0)
+
+    let small = try XCTUnwrap(measurements[16])
+    let middle = try XCTUnwrap(measurements[64])
+    let large = try XCTUnwrap(measurements[256])
+    print(
+      "read-source rejection: \(small) ns at 16 idle surfaces, "
+        + "\(middle) ns at 64, \(large) ns at 256")
+    XCTAssertLessThanOrEqual(
+      large, small * 3,
+      "read-source rejection cost grew from \(small) to \(large) ns as idle surfaces increased")
+    XCTAssertLessThan(large, 2_000)
+  }
+
+  @MainActor
+  private func poll<T>(_ body: () -> T?) async throws -> T {
+    let end = ContinuousClock.now + .seconds(5)
+    while ContinuousClock.now < end {
+      if let result = body() { return result }
+      try await Task.sleep(for: .milliseconds(2))
+    }
+    return try XCTUnwrap(nil as T?, "Metal operation timed out")
   }
 }
 #endif

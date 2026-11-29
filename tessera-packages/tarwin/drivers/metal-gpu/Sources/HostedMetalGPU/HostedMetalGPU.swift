@@ -160,8 +160,9 @@ public final class HostedMetalGPU {
   ) -> MosaicSubmission {
     let key = SurfaceKey(client: client, context: context, surface: surface)
     guard let entry = surfaces[key], !entry.retiring, entry.pending == nil, now < deadline,
+      readSourceUses[key, default: 0] == 0,
       let command = MetalSurfaceCommand(bytes: bytes, grant: entry.grant),
-      command.deadline == deadline, readSourceUses[key, default: 0] == 0
+      command.deadline == deadline
     else { return .notSubmitted }
 
     var readSource: SurfaceKey?
