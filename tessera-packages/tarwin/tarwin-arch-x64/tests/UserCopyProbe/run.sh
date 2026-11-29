@@ -1,7 +1,8 @@
 #!/bin/sh
-# Execute the real x64 user-copy objects in QEMU. This positive-shape probe
-# uses supervisor identity mappings; exact fault redirection is covered by the
-# exception-dispatcher path, not claimed here.
+# Execute the real x64 user-copy objects in QEMU. The probe covers the
+# positive copy shapes, genuine user-permission accesses under SMAP, and exact
+# kernel-mode fault redirection from every exported access label to its
+# published fixup through the real vector-entry path.
 set -eu
 
 here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
@@ -45,4 +46,4 @@ if grep -Fq 'X64-USER-COPY-FAILED' "$out/uart"; then
   exit 1
 fi
 
-echo "x64 user copies: byte order, alignment shapes, AC brackets and fail-closed arithmetic passed"
+echo "x64 user copies: shapes, user pages and exact fault recovery passed"
