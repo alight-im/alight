@@ -71,6 +71,17 @@ fi
 work=$(mktemp -d "${TMPDIR:-/tmp}/tarwin-reproducible-build.XXXXXX")
 trap 'rm -rf "$work"' EXIT
 
+# Remove linker-generated nondeterminism at its source rather than weakening
+# the comparison. Debug-symbol entries record object file paths, which are
+# different by construction in the two independent exports; stripping them at
+# link time also keeps machine-local checkout paths out of the published
+# artifact. The macOS linker otherwise adds a fresh random LC_UUID to every
+# link, so even bit-identical code and data would hash differently there.
+linker_args=(-Xlinker -S)
+if [ "$(uname -s)" = Darwin ]; then
+    linker_args+=(-Xlinker -no_uuid)
+fi
+
 built_hash=
 built_binary=
 build_in_export() {
@@ -87,7 +98,8 @@ build_in_export() {
         echo "$tree/$package has no Package.swift in the exported commit" >&2
         exit 1
     }
-    (cd "$tree/$package" && swift build -c release --product "$product")
+    (cd "$tree/$package" && swift build -c release --product "$product" \
+        "${linker_args[@]}")
     binpath=$(cd "$tree/$package" && swift build -c release --show-bin-path)
     bin="$binpath/$product"
     [ -f "$bin" ] || { echo "no release binary produced" >&2; exit 1; }
