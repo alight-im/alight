@@ -14,11 +14,26 @@ final class FootprintTests: XCTestCase {
   private let base: UInt64 = 0x800_0040_0000
   private let page: UInt64 = 4096
 
-  /// The footprint the memory space keeps for `client`'s address space.
-  private func stored(_ host: Host, _ client: Client) -> UInt64? {
+  /// The complete footprint the memory space keeps for `client`'s address
+  /// space: object memory plus the page tables charged to the process.
+  private func total(_ host: Host, _ client: Client) -> UInt64? {
     guard let map = client.process.pointee.initialMap else { return nil }
     return host.memory.pointee.serialized { host.memory.pointee.footprintBytes(ofAddressSpace: map) }
       ?? nil
+  }
+
+  /// The object-memory terms of `client`'s footprint. These are the terms
+  /// `walked` reconstructs by visiting mappings; the translation-table term
+  /// is exercised separately because the walk's `kernelBytes` input is the
+  /// composition's means of adding it.
+  private func stored(_ host: Host, _ client: Client) -> UInt64? {
+    guard let map = client.process.pointee.initialMap,
+      let slot = host.memory.pointee.slot(ofAddressSpace: map),
+      let total = total(host, client)
+    else { return nil }
+    let tables = host.translations.tableBytes(slot: slot)
+    let objectMemory = total.subtractingReportingOverflow(tables)
+    return objectMemory.overflow ? nil : objectMemory.partialValue
   }
 
   /// The footprint a walk over every mapped page of `client` finds.
@@ -54,6 +69,40 @@ final class FootprintTests: XCTestCase {
       XCTAssertNotNil(kept, file: file, line: line)
       XCTAssertEqual(kept, walked(host, client), file: file, line: line)
     }
+  }
+
+  func testPageTablesAreChargedAndTheirChangesAreReported() {
+    let host = Host()
+    var client = Client(host)
+    guard let map = client.process.pointee.initialMap,
+      let slot = host.memory.pointee.slot(ofAddressSpace: map)
+    else { return XCTFail("the process has no address space") }
+    let rootTables = host.translations.tableBytes(slot: slot)
+    XCTAssertGreaterThan(rootTables, 0)
+    XCTAssertEqual(total(host, client), rootTables)
+
+    // The attachment itself is a footprint change: the first Memory call
+    // carries the process's initial page-table charge to the machine.
+    let object = client.create(pages: 1).first
+    XCTAssertEqual(host.reportedFootprint(client.process), rootTables)
+
+    XCTAssertEqual(client.map(object, pages: 1, at: base).status, 0)
+    XCTAssertEqual(host.fault(client.process, base, .write), .resume)
+    let faultTables = host.translations.tableBytes(slot: slot)
+    XCTAssertGreaterThan(faultTables, rootTables)
+    XCTAssertEqual(total(host, client), faultTables + page)
+    var told: [UInt64: UInt64] = [:]
+    host.memory.pointee.takeFootprintChanges { _, name, bytes in told[name] = bytes }
+    XCTAssertEqual(told[map], total(host, client))
+
+    // Removing the last translation empties the intermediate tables. The
+    // footprint falls by both the resident page and the table storage the
+    // revocation returned, rather than keeping the high-water mark.
+    XCTAssertEqual(client.unmap(base, pages: 1), 0)
+    let emptyTables = host.translations.tableBytes(slot: slot)
+    XCTAssertLessThan(emptyTables, faultTables)
+    XCTAssertEqual(total(host, client), emptyTables)
+    XCTAssertEqual(host.reportedFootprint(client.process), emptyTables)
   }
 
   func testAPageCountsOnceItHasAFrame() {
@@ -234,21 +283,22 @@ final class FootprintTests: XCTestCase {
     let object = first.create(pages: 2).first
     XCTAssertEqual(first.write(object, [5]), 0)
     XCTAssertEqual(first.map(object, pages: 2, at: base).status, 0)
-    XCTAssertEqual(host.reportedFootprint(first.process), stored(host, first))
+    XCTAssertEqual(host.reportedFootprint(first.process), total(host, first))
     XCTAssertGreaterThan(host.reportedFootprint(first.process) ?? 0, 0)
-    // A process whose footprint never changed was never reported.
-    XCTAssertNil(host.reportedFootprint(second.process))
+    // Receiving the object was the second process's first Memory call, so
+    // it also carried that process's initial page-table charge.
+    XCTAssertEqual(host.reportedFootprint(second.process), total(host, second))
     // A fault changes the footprint outside a call; whoever asks next
     // carries the change to the machine.
     XCTAssertEqual(host.fault(first.process, base + page, .write), .resume)
     var told: [UInt64: UInt64] = [:]
     host.memory.pointee.takeFootprintChanges { _, map, bytes in told[map] = bytes }
     XCTAssertEqual(told.count, 1)
-    XCTAssertEqual(first.process.pointee.initialMap.flatMap { told[$0] }, stored(host, first))
+    XCTAssertEqual(first.process.pointee.initialMap.flatMap { told[$0] }, total(host, first))
     // Nothing changed since: nothing is reported twice.
     host.memory.pointee.takeFootprintChanges { _, _, _ in XCTFail("an unchanged footprint was reported") }
     _ = second.create(pages: 1)
-    XCTAssertNil(host.reportedFootprint(second.process))
+    XCTAssertEqual(host.reportedFootprint(second.process), total(host, second))
   }
 
   func testAnEndedProcesssFootprintGoesWithItsMappings() {
