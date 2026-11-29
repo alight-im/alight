@@ -1611,6 +1611,87 @@ final class NetPumpDuplexE2ETests: XCTestCase {
   private let clientIp: [UInt8] = [192, 0, 2, 1]
   private let serverIp: [UInt8] = [192, 0, 2, 2]
 
+  func testEmptyCloseRecoversLostCapableAcknowledgment() {
+    let client = NetPump(capacity: 8)
+    let server = NetPump(capacity: 8)
+    client.automaticSessions = true
+    server.automaticSessions = true
+    guard let listener = TcpListener(
+      serverEntitled: true, local: serverIp, port: 80, interface: 7, epoch: 9,
+      backlog: 4, receiveBytes: 65536, multipathKeys: { self.serverKey }),
+      let clientPath = TcpPath(
+        local: clientIp, remote: serverIp, localPort: 5000, remotePort: 80, mtu: 1500),
+      let serverPath = TcpPath(
+        local: serverIp, remote: clientIp, localPort: 80, remotePort: 5000, mtu: 1500),
+      let connection = TcpConnection(
+        path: clientPath, initialSequence: 1000, receiveBytes: 65536, timestampOffset: 10,
+        multipathKey: clientKey, multipathRequireChecksum: true),
+      let id = client.add(connection)
+    else { return XCTFail("setup failed") }
+    _ = server.addListener(listener)
+    let outgoing = Sink()
+    let replies = Sink()
+    var accepted: UInt64?
+    func deliverToListener(_ segment: TcpSegment, at now: UInt64) {
+      _ = server.inputListening(
+        segment, path: serverPath, interface: 7, epoch: 9, at: now, permit: { _ in true },
+        initial: { (7000, 20) }, canPromote: { true }, accept: { first, _ in accepted = first },
+        publish: { replies.publish($0) })
+    }
+    XCTAssertTrue(client.connect(id, at: 0) { outgoing.publish($0) })
+    guard let syn = outgoing.packets.first.flatMap({ tcpSegment($0.bytes) })
+    else { return XCTFail("no SYN") }
+    outgoing.packets.removeAll()
+    deliverToListener(syn, at: 1)
+    guard let synAck = replies.packets.first.flatMap({ tcpSegment($0.bytes) })
+    else { return XCTFail("no SYN/ACK") }
+    replies.packets.removeAll()
+    XCTAssertTrue(client.input(synAck, at: 2))
+    XCTAssertTrue(client.pump(id, at: 3) { _ in true }) // Lose the third ACK.
+    guard let session = client.sessionFor(connection: id) else { return XCTFail("no session") }
+    XCTAssertTrue(client.finishSession(session))
+    _ = client.serviceSession(session, at: 4) { outgoing.publish($0) }
+    XCTAssertTrue(outgoing.packets.isEmpty)
+    client.expire(at: 4) { outgoing.publish($0) }
+    XCTAssertEqual(outgoing.packets.count, 2)
+    guard outgoing.packets.count == 2,
+      let firstProof = tcpSegment(outgoing.packets[0].bytes),
+      let firstProbe = tcpSegment(outgoing.packets[1].bytes)
+    else { return XCTFail("no confirmation attempt") }
+    XCTAssertTrue(firstProof.options.multipath.contains { $0.subtype == 0 })
+    XCTAssertNotNil(firstProof.options.timestamp)
+    XCTAssertEqual(firstProbe.sequence, firstProof.sequence &- 1)
+    deliverToListener(firstProbe, at: 5) // Lose the repeated proof too.
+    XCTAssertNil(accepted)
+    outgoing.packets.removeAll()
+    client.expire(at: 1_000_000_004) { outgoing.publish($0) }
+    guard outgoing.packets.count == 2,
+      let proof = tcpSegment(outgoing.packets[0].bytes),
+      let probe = tcpSegment(outgoing.packets[1].bytes)
+    else { return XCTFail("no retry") }
+    XCTAssertTrue(proof.options.multipath.contains { $0.subtype == 0 })
+    deliverToListener(proof, at: 1_000_000_005)
+    guard let peer = accepted, let peerSession = server.sessionFor(connection: peer)
+    else { return XCTFail("proof did not establish the multipath session") }
+    XCTAssertTrue(server.input(probe, at: 1_000_000_006))
+    _ = server.pump(peer, at: 1_000_000_006) { replies.publish($0) }
+    guard let ack = replies.packets.last.flatMap({ tcpSegment($0.bytes) }),
+      ack.options.multipath.contains(where: { $0.subtype == 2 })
+    else { return XCTFail("no confirmation Data ACK") }
+    XCTAssertTrue(client.input(ack, at: 1_000_000_007))
+    outgoing.packets.removeAll()
+    _ = client.serviceSession(session, at: 1_000_000_008) { outgoing.publish($0) }
+    guard let fin = outgoing.packets.first.flatMap({ tcpSegment($0.bytes) }),
+      let option = fin.options.multipath.first(where: { $0.subtype == 2 }),
+      let mapping = DssOption.decode(option.body, checksumNegotiated: true)
+    else { return XCTFail("no DATA_FIN") }
+    XCTAssertTrue(fin.flags & 1 != 0)
+    XCTAssertTrue(mapping.dataFin)
+    XCTAssertEqual(mapping.subflowSequence, 0)
+    XCTAssertTrue(server.input(fin, at: 1_000_000_009))
+    XCTAssertTrue(server.sessionFinished(peerSession))
+  }
+
   func testFirstDataRecoversLostCapableAck() {
     let client = NetPump(capacity: 8)
     let server = NetPump(capacity: 8)

@@ -30,6 +30,8 @@ private final class MockMemoryContext: MemoryCallContext {
   var unpinFilePage: FilePageUnpin?
   var upgradeFilePage: FilePageUpgrade?
   var commitAction: ((MemoryObjectHandle, Range<Int>) -> Bool)?
+  var readAction: ((MemoryObjectHandle, Int, UnsafeMutableRawBufferPointer) -> Bool)?
+  var writeAction: ((MemoryObjectHandle, Int, UnsafeRawBufferPointer) -> Bool)?
 
   func setup() {
     let cells = UnsafeMutableBufferPointer<HandleCell>.allocate(capacity: 16)
@@ -137,6 +139,20 @@ private final class MockMemoryContext: MemoryCallContext {
   func commitMemoryObject(_ object: MemoryObjectHandle, pageRange: Range<Int>) -> Bool {
     if let commitAction { return commitAction(object, pageRange) }
     return memory.objects.commit(object, pageRange: pageRange)
+  }
+
+  func readMemoryObject(
+    _ object: MemoryObjectHandle, offset: Int, into output: UnsafeMutableRawBufferPointer
+  ) -> Bool {
+    if let readAction { return readAction(object, offset, output) }
+    return memory.objects.read(object, offset: offset, into: output)
+  }
+
+  func writeMemoryObject(
+    _ object: MemoryObjectHandle, offset: Int, from input: UnsafeRawBufferPointer
+  ) -> Bool {
+    if let writeAction { return writeAction(object, offset, input) }
+    return memory.objects.write(object, offset: offset, from: input)
   }
 
   func retire(_ object: UnsafePointer<ObjectHeader>) {}
@@ -1005,6 +1021,8 @@ final class MemoryCallTests: XCTestCase {
           keyPointer.initialize(to: consume key)
           defer {
             context.commitAction = nil
+            context.readAction = nil
+            context.writeAction = nil
             keyPointer.deinitialize(count: 1)
             keyPointer.deallocate()
           }
@@ -1016,6 +1034,31 @@ final class MemoryCallTests: XCTestCase {
             syscallStatus(30, 1))
           XCTAssertEqual(context.memory.objects.committedBytes(object, pageRange: 0..<2), 0)
           let frameScratch = scratch
+          XCTAssertEqual(
+            invoke(&provider, TarwinCall.memoryRead, [memory.first, 0, 0x200, 1]).status,
+            syscallStatus(6, 1))
+          context.readAction = { object, offset, output in
+            context.memory.objects.read(
+              object, offset: offset, into: output, frameScratch: frameScratch,
+              compressedPool: &poolPointer.pointee, ledger: &ledgerPointer.pointee,
+              key: keyPointer.pointee, swapInput: { _ in nil },
+              compressedScratch: frameScratch, nonceScratch: nonce)
+          }
+          XCTAssertEqual(invoke(&provider, TarwinCall.memoryRead, [memory.first, 0, 0x200, 1]).status, 0)
+          XCTAssertEqual(context.flatMemoryBox.bytes[0x200], 0x61)
+          XCTAssertTrue(context.memory.objects.compressPage(
+            object, page: 0, tagged: false, scratch: scratch, pool: &poolPointer.pointee, table: &table))
+          context.writeAction = { object, offset, input in
+            context.memory.objects.write(
+              object, offset: offset, from: input, frameScratch: frameScratch,
+              compressedPool: &poolPointer.pointee, ledger: &ledgerPointer.pointee,
+              key: keyPointer.pointee, swapInput: { _ in nil },
+              compressedScratch: frameScratch, nonceScratch: nonce)
+          }
+          context.flatMemoryBox.bytes[0x180] = 0x7e
+          XCTAssertEqual(invoke(&provider, TarwinCall.memoryWrite, [memory.first, 0, 0x180, 1]).status, 0)
+          XCTAssertTrue(context.memory.objects.compressPage(
+            object, page: 0, tagged: false, scratch: scratch, pool: &poolPointer.pointee, table: &table))
           context.commitAction = { object, range in
             context.memory.objects.commit(
               object, pageRange: range, frameScratch: frameScratch,
@@ -1026,7 +1069,7 @@ final class MemoryCallTests: XCTestCase {
           XCTAssertEqual(invoke(&provider, TarwinCall.memoryCommit, [mapping.first, 2 * page]).status, 0)
           XCTAssertEqual(context.memory.objects.committedBytes(object, pageRange: 0..<2), 2 * page)
           XCTAssertEqual(invoke(&provider, TarwinCall.memoryRead, [memory.first, 0, 0x200, 1]).status, 0)
-          XCTAssertEqual(context.flatMemoryBox.bytes[0x200], 0x61)
+          XCTAssertEqual(context.flatMemoryBox.bytes[0x200], 0x7e)
         }
       }
     }

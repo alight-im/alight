@@ -40,6 +40,55 @@ final class SchedulerHeartTests: XCTestCase {
     XCTAssertFalse(heart.reply(loan, now: 200) { true })
   }
 
+  func testDirectReplySchedulesImmediateDeadlinePreemption() throws {
+    let machine = Machine()
+    var heart = SchedulerHeart(now: 0, identity: 1, machine: machine)
+    XCTAssertTrue(heart.create(id: 1, qos: SchedClass.normal))
+    XCTAssertTrue(heart.createDeadline(
+      id: 2, budget: 1_000_000, period: 10_000_000, deadline: 2_000_000,
+      jobUsedPpb: 0, jobLimitPpb: 1_000_000_000, entitled: true))
+    XCTAssertEqual(heart.wake(2, now: 0), .leftIdle(to: 2))
+    let waiting = try XCTUnwrap(heart.waitForService(10, now: 0))
+    XCTAssertEqual(heart.wake(1, now: 0), .leftIdle(to: 1))
+    let loan = try XCTUnwrap(heart.call(10, waiting: waiting.receiver, now: 100) { true })
+    XCTAssertTrue(heart.reply(loan, now: 200) { true })
+    XCTAssertEqual(heart.running, 1)
+    XCTAssertEqual(heart.nextSliceEnd(now: 200), 200)
+    XCTAssertEqual(heart.dispatch(now: 200), .switched(from: 1, to: 2))
+  }
+
+  func testDirectReplySchedulesEarlierSameClassDeadline() throws {
+    let machine = Machine()
+    var heart = SchedulerHeart(now: 0, identity: 1, machine: machine)
+    XCTAssertTrue(heart.createDeadline(
+      id: 1, budget: 1_000_000, period: 20_000_000, deadline: 10_000_000,
+      jobUsedPpb: 0, jobLimitPpb: 1_000_000_000, entitled: true))
+    XCTAssertTrue(heart.createDeadline(
+      id: 2, budget: 1_000_000, period: 10_000_000, deadline: 2_000_000,
+      jobUsedPpb: 0, jobLimitPpb: 1_000_000_000, entitled: true))
+    XCTAssertEqual(heart.wake(2, now: 0), .leftIdle(to: 2))
+    let waiting = try XCTUnwrap(heart.waitForService(10, now: 0))
+    XCTAssertEqual(heart.wake(1, now: 0), .leftIdle(to: 1))
+    let loan = try XCTUnwrap(heart.call(10, waiting: waiting.receiver, now: 100) { true })
+    XCTAssertTrue(heart.reply(loan, now: 200) { true })
+    XCTAssertEqual(heart.nextSliceEnd(now: 200), 200)
+    XCTAssertEqual(heart.dispatch(now: 200), .switched(from: 1, to: 2))
+  }
+
+  func testDirectReplySchedulesEarlierEligibleVirtualDeadline() throws {
+    let machine = Machine()
+    var heart = SchedulerHeart(now: 0, identity: 1, machine: machine)
+    XCTAssertTrue(heart.create(id: 1, qos: SchedClass.normal, priority: -16, slice: 20_000_000))
+    XCTAssertTrue(heart.create(id: 2, qos: SchedClass.normal, priority: 15, slice: 1_000_000))
+    XCTAssertEqual(heart.wake(2, now: 0), .leftIdle(to: 2))
+    let waiting = try XCTUnwrap(heart.waitForService(10, now: 0))
+    XCTAssertEqual(heart.wake(1, now: 0), .leftIdle(to: 1))
+    let loan = try XCTUnwrap(heart.call(10, waiting: waiting.receiver, now: 100) { true })
+    XCTAssertTrue(heart.reply(loan, now: 200) { true })
+    XCTAssertEqual(heart.nextSliceEnd(now: 200), 200)
+    XCTAssertEqual(heart.dispatch(now: 200), .switched(from: 1, to: 2))
+  }
+
   func testRevokingPreemptedServiceDoesNotSwitchCurrentThread() throws {
     let machine = Machine()
     var heart = SchedulerHeart(now: 0, identity: 1, machine: machine)
@@ -259,6 +308,7 @@ final class SchedulerHeartTests: XCTestCase {
     XCTAssertEqual(heart.wake(1, now: 0), .leftIdle(to: 1))
     XCTAssertEqual(heart.wake(2, now: 0), .switched(from: 1, to: 2))
     XCTAssertEqual(heart.dispatch(now: 100_000_000), .switched(from: 2, to: 1))
+    XCTAssertEqual(heart.nextSliceEnd(now: 100_000_000), 103_000_000)
     heart.machine.events.removeAll()
     XCTAssertEqual(heart.wake(3, now: 101_000_000), .switched(from: 1, to: 3))
     XCTAssertEqual(heart.machine.events, [.save(1), .restore(3)])
