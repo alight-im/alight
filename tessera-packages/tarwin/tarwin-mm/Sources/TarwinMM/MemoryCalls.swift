@@ -481,6 +481,7 @@ public struct MemorySyncCalls<C: MemoryCallContext>: CallProvider {
 
   private func protection(_ bits: UInt64) -> MemoryProtection? {
     switch bits {
+    case 0: return MemoryProtection.none
     case MemoryCallConstants.protectionRead: return .read
     case MemoryCallConstants.protectionRead | MemoryCallConstants.protectionWrite:
       return .readWrite
@@ -682,7 +683,7 @@ public struct MemorySyncCalls<C: MemoryCallContext>: CallProvider {
 
   private func placeMapping(
     object: MemoryObjectHandle, objectOffset: UInt64, length: UInt64,
-    protection: MemoryProtection, writeRight: Bool, executeRight: Bool,
+    protection: MemoryProtection, readRight: Bool, writeRight: Bool, executeRight: Bool,
     fixed: UInt64?, dynamicBase: UInt64,
     guardBelow: UInt64, guardAbove: UInt64
   ) -> UInt64? {
@@ -690,7 +691,7 @@ public struct MemorySyncCalls<C: MemoryCallContext>: CallProvider {
       $0.map(
         space: self.context.memory.objects, object: object, objectOffset: objectOffset,
         size: length, fixedBase: fixed, dynamicBase: dynamicBase, protection: protection,
-        writeRight: writeRight, executeRight: executeRight,
+        writeRight: writeRight, executeRight: executeRight, readRight: readRight,
         guardBefore: guardBelow, guardAfter: guardAbove)
     }
   }
@@ -705,12 +706,12 @@ public struct MemorySyncCalls<C: MemoryCallContext>: CallProvider {
   private func mapInternalObject(
     _ object: MemoryObjectHandle, backing: MemoryFileBacking?, queryKoid: UInt64,
     objectOffset: UInt64,
-    length: UInt64, protection: MemoryProtection, writeRight: Bool, executeRight: Bool,
+    length: UInt64, protection: MemoryProtection, readRight: Bool, writeRight: Bool, executeRight: Bool,
     fixed: UInt64?,
     dynamicBase: UInt64, guardBelow: UInt64, guardAbove: UInt64
   ) -> CallResult {
     guard let base = placeMapping(
-      object: object, objectOffset: objectOffset, length: length, protection: protection,
+      object: object, objectOffset: objectOffset, length: length, protection: protection, readRight: readRight,
       writeRight: writeRight, executeRight: executeRight, fixed: fixed,
       dynamicBase: dynamicBase, guardBelow: guardBelow, guardAbove: guardAbove)
     else {
@@ -772,6 +773,7 @@ public struct MemorySyncCalls<C: MemoryCallContext>: CallProvider {
     }
 
     return withMapSource(words[0], need: need, memoryBody: { koid, object, rights in
+      let readRight = rights & TarwinRights.read != 0
       let writeRight = isPrivate || rights & TarwinRights.write != 0
       let executeRight = rights & TarwinRights.execute != 0
       guard extentContains(object, offset: offset, length: length) else {
@@ -779,7 +781,7 @@ public struct MemorySyncCalls<C: MemoryCallContext>: CallProvider {
       }
       if !isPrivate {
         guard let base = placeMapping(
-          object: object, objectOffset: offset, length: length, protection: protection,
+          object: object, objectOffset: offset, length: length, protection: protection, readRight: readRight,
           writeRight: writeRight, executeRight: executeRight, fixed: fixed,
           dynamicBase: dynamicBase,
           guardBelow: guardBelow, guardAbove: guardAbove)
@@ -796,12 +798,13 @@ public struct MemorySyncCalls<C: MemoryCallContext>: CallProvider {
       else { return memoryCallError(30) }
       let result = mapInternalObject(
         clone, backing: nil, queryKoid: koid, objectOffset: offset, length: length,
-        protection: protection, writeRight: writeRight,
+        protection: protection, readRight: readRight, writeRight: writeRight,
         executeRight: executeRight, fixed: fixed, dynamicBase: dynamicBase,
         guardBelow: guardBelow, guardAbove: guardAbove)
       if result.status == 0 { context.memory.notePrivateMapping(koid) }
       return result
     }, fileBody: { fileKoid, backing, rights in
+      let readRight = rights & TarwinRights.read != 0
       let writeRight = isPrivate || rights & TarwinRights.write != 0
       let executeRight = rights & TarwinRights.execute != 0
       guard backing.size <= UInt64.max - (pageSize - 1) else {
@@ -852,7 +855,7 @@ public struct MemorySyncCalls<C: MemoryCallContext>: CallProvider {
       return mapInternalObject(
         mappedObject, backing: backing, queryKoid: fileKoid, objectOffset: offset,
         length: length,
-        protection: protection, writeRight: writeRight, executeRight: executeRight,
+        protection: protection, readRight: readRight, writeRight: writeRight, executeRight: executeRight,
         fixed: fixed,
         dynamicBase: dynamicBase, guardBelow: guardBelow, guardAbove: guardAbove)
     })
@@ -939,6 +942,7 @@ public struct MemorySyncCalls<C: MemoryCallContext>: CallProvider {
       var cursor = base
       while cursor < end && !denied {
         guard let info = space.queryMapping(cursor) else { return }
+        if protection != .none && !info.readRight { denied = true }
         if protection == .readWrite && !info.writeRight { denied = true }
         if protection == .readExecute && !info.executeRight { denied = true }
         cursor = info.base + info.size
@@ -1038,6 +1042,7 @@ public struct MemorySyncCalls<C: MemoryCallContext>: CallProvider {
         put64(info.size, 8)
         let protectionBits: UInt32
         switch info.protection {
+        case .none: protectionBits = 0
         case .read: protectionBits = 1
         case .readWrite: protectionBits = 3
         case .readExecute: protectionBits = 5
