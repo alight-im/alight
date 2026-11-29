@@ -247,6 +247,12 @@ public struct ProcessExecution: ~Copyable {
   }
   /// Recheck on every runnable transition and immediately before user return;
   /// thaw/resume never erase an unrelated block or start a newly created thread.
+  /// Read-only phase lookup for info production: the lane owns thread state
+  /// truth, and Object.info must report it rather than a kernel-side proxy.
+  public func threadPhase(_ id: UInt64) -> ThreadPhase? {
+    thread(id)?.pointee.phase
+  }
+
   public func gate(_ id: UInt64, tree: borrowing JobTree) -> ThreadGate {
     guard exit == nil, let t = thread(id) else { return .stop }
     switch tree.returnGate(member) {

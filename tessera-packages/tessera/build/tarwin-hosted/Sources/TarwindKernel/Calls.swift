@@ -409,6 +409,108 @@ extension CallContext: ThreadManagementContext {
   }
 }
 
+extension CallContext: ObjectPropertyContext {
+  func checkObject(named: UInt64, need: UInt64) -> ObjectLookup<Void> {
+    switch process.handleReader.pinWithinEpoch(named, kind: 0, need: need) {
+    case .invalidHandle: return .invalidHandle
+    case .wrongType: return .wrongType
+    case .accessDenied: return .accessDenied
+    case .found(let grant):
+      grant.drop { state.retired.append($0) }
+      return .value(())
+    }
+  }
+
+  func withObject<R>(
+    named: UInt64, need: UInt64, _ body: (UnsafePointer<ObjectHeader>) -> R
+  ) -> ObjectLookup<R> {
+    switch process.handleReader.pinWithinEpoch(named, kind: 0, need: need) {
+    case .invalidHandle: return .invalidHandle
+    case .wrongType: return .wrongType
+    case .accessDenied: return .accessDenied
+    case .found(let grant):
+      let value = body(grant.header)
+      grant.drop { state.retired.append($0) }
+      return .value(value)
+    }
+  }
+
+  /// Topics are per object type and the topic number IS the type number, so a
+  /// topic naming a different type than the object is unsupported rather than
+  /// a wrong-type handle error. Production is per kind: memory topics come
+  /// from the lane composition, which owns size, residency and option truth;
+  /// thread topics from the registration and lane phase; everything else is
+  /// honestly unsupported until its owning lane wires production.
+  func objectInfo(
+    named: UInt64, topic: UInt32, version: UInt32,
+    address: UInt64, bytesAvailable: UInt64
+  ) -> ObjectLookup<ObjectInfoOutcome> {
+    withObject(named: named, need: TarwinRights.inspect) { header in
+      infoOutcome(
+        for: header, topic: topic, version: version,
+        address: address, bytesAvailable: bytesAvailable)
+    }
+  }
+
+  private func infoOutcome(
+    for header: UnsafePointer<ObjectHeader>, topic: UInt32, version: UInt32,
+    address: UInt64, bytesAvailable: UInt64
+  ) -> ObjectInfoOutcome {
+    guard topic == header.pointee.kind, version == 1 else { return .unsupported }
+    let bytes: [UInt8]?
+    switch header.pointee.kind {
+    case TarwinKind.memory:
+      bytes = state.memoryComposition.memoryInfo(header.pointee.koid)
+    case TarwinKind.thread:
+      bytes = threadInfo(header.pointee.koid)
+    default:
+      bytes = nil
+    }
+    guard let bytes else { return .unsupported }
+    guard bytesAvailable >= bytes.count else {
+      return .bufferTooSmall(UInt64(bytes.count))
+    }
+    let copied = bytes.withUnsafeBytes { source in
+      writeBytes(to: address, from: source)
+    }
+    return copied ? .written(UInt64(bytes.count)) : .fault
+  }
+
+  /// §7.2 ThreadInfo v1, 48 bytes little-endian. State is the lane phase; qos
+  /// and the realtime-era class record live in the registration; cpuTime is
+  /// the heart's cumulative accounting for live threads and the frozen final
+  /// total once the slot is retired.
+  private func threadInfo(_ koid: UInt64) -> [UInt8]? {
+    guard let registration = state.threadObjects[koid],
+      let record = state.processes[registration.process]
+    else { return nil }
+    let phase = record.execution.pointee.threadPhase(koid)
+    let state32: UInt32 = switch phase {
+    case .created: 0
+    case .runnable: 1
+    case .blocked: 2
+    case .terminated, nil: 3
+    }
+    let cpuTime = registration.terminated
+      ? registration.finalCpuTime
+      : (state.schedulerHeart.serviceTime(koid, now: state.now().monotonic) ?? registration.finalCpuTime)
+    var bytes = [UInt8](repeating: 0, count: 48)
+    func put32(_ value: UInt32, _ at: Int) {
+      for i in 0..<4 { bytes[at + i] = UInt8((value >> UInt32(8 * i)) & 0xff) }
+    }
+    func put64(_ value: UInt64, _ at: Int) {
+      for i in 0..<8 { bytes[at + i] = UInt8((value >> UInt64(8 * i)) & 0xff) }
+    }
+    put64(koid, 0)
+    put64(registration.processKoid, 8)
+    put32(state32, 16)
+    put32(registration.qos, 20)
+    put64(UInt64(bitPattern: registration.exitCode ?? 0), 24)
+    put64(cpuTime, 32)
+    return bytes
+  }
+}
+
 private func memoryCalls(for context: CallContext) -> MemorySyncCalls<HostedMemoryCallContext> {
   MemorySyncCalls(HostedMemoryCallContext(state: context.state, process: context.process, owner: context.id))
 }
@@ -430,6 +532,7 @@ struct KernelCalls: CallProvider {
     if let count = SplitWaitCalls(context: context).argumentCount(for: n) { return count }
     if n == TarwinCall.threadSleep { return 1 }
     if let count = ThreadControlCalls(context: context).argumentCount(for: n) { return count }
+    if let count = ObjectPropertyCalls(context: context).argumentCount(for: n) { return count }
     if let count = ThreadCalls(context: context).argumentCount(for: n) { return count }
     if let count = ThreadCurrentCalls(context: context).argumentCount(for: n) { return count }
     if let count = ThreadManagementCalls(context: context).argumentCount(for: n) { return count }
@@ -473,6 +576,8 @@ struct KernelCalls: CallProvider {
     }
     var control = ThreadControlCalls(context: context)
     if control.argumentCount(for: n) != nil { return control.invoke(number: n, words: words) }
+    var properties = ObjectPropertyCalls(context: context)
+    if properties.argumentCount(for: n) != nil { return properties.invoke(number: n, words: words) }
     var threadObject = ThreadCalls(context: context)
     if threadObject.argumentCount(for: n) != nil { return threadObject.invoke(number: n, words: words) }
     var threadCurrent = ThreadCurrentCalls(context: context)

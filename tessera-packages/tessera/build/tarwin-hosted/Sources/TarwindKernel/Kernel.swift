@@ -289,6 +289,11 @@ final class KernelState: @unchecked Sendable {
     guard thread != 0, let registration = threadObjects[thread], !registration.terminated,
       let process = processes[registration.process], let hosted = process.hosted
     else { return }
+    // Capture the final cumulative accounting before removal retires the
+    // slot; termination reports it through Thread.info forever after.
+    if let service = schedulerHeart.serviceTime(thread, now: now().monotonic) {
+      registration.finalCpuTime = service
+    }
     _ = schedulerHeart.remove(thread, now: now().monotonic)
     let stopped = hosted.terminateThread(threadID: thread) { sites, threads in
       hooks?.enroll(registration.process, sites, threads)
