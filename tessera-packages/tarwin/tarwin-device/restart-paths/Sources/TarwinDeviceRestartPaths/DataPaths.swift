@@ -10,6 +10,22 @@ public enum DeviceDataPathKind: UInt8, Equatable, Sendable {
   /// A network interface: its registration, its transmit queue and one
   /// receive queue per hardware queue.
   case network = 2
+  /// The display stream service of the device.
+  case display = 3
+  /// The audio stream service of the device.
+  case audio = 4
+  /// The input stream service of the device.
+  case input = 5
+
+  var restartBudget: DeviceRestartBudget {
+    switch self {
+    case .block: .storage
+    case .network: .network
+    case .display: .display
+    case .audio: .audio
+    case .input: .input
+    }
+  }
 }
 
 /// Where a path stands in a restart of its device.
@@ -92,11 +108,12 @@ struct PathSlab<Element>: @unchecked Sendable {
 }
 
 /// The kernel data paths behind device groups (Tarwin §19.6): which block
-/// queues and network interfaces are served by the driver of which IOMMU
-/// group. The block layer and the network stack attach a path when a driver
-/// registers the queue or interface and detach it when the object is
-/// destroyed; `DeviceDataPathHardware` then carries a restart of the group
-/// to exactly those paths.
+/// queues, network interfaces and display/audio/input stream services are
+/// served by the driver of which IOMMU group. The block layer, network
+/// stack and stream services attach a path when a driver registers the
+/// object they serve and detach it when the object is destroyed;
+/// `DeviceDataPathHardware` then carries a restart of the group to exactly
+/// those paths.
 ///
 /// The paths of a group are found through a chained index of the group, so
 /// a restart visits the paths of its own device and what it costs does not
@@ -210,8 +227,22 @@ public struct DeviceDataPaths: ~Copyable, @unchecked Sendable {
     attach(group: group, kind: .network, name: name, receiveQueues: receiveQueues)
   }
 
-  /// The owner destroyed the queue or interface: no restart reaches it
-  /// again. False when `path` names no attached path.
+  /// The display, audio or input stream service the owner calls `name` is
+  /// served by the driver of `group`. Nil when `kind` is not a stream kind,
+  /// the table is full or `group` is zero.
+  @_semantics("tarwin.context.any")
+  public func attachStream(
+    group: UInt64, name: UInt64, kind: DeviceDataPathKind
+  ) -> DeviceDataPath? {
+    switch kind {
+    case .display, .audio, .input: break
+    case .block, .network: return nil
+    }
+    return attach(group: group, kind: kind, name: name, receiveQueues: 0)
+  }
+
+  /// The owner destroyed the queue, interface or stream service: no
+  /// restart reaches it again. False when `path` names no attached path.
   @_semantics("tarwin.context.any")
   public func detach(_ path: DeviceDataPath) -> Bool {
     lock.lock()
@@ -253,10 +284,9 @@ public struct DeviceDataPaths: ~Copyable, @unchecked Sendable {
   }
 
   /// The budget a restart of `group` is held to (Tarwin §19.6 step 6):
-  /// 500 ms when a block queue is behind it, otherwise 1 s when a network
-  /// interface is; nil when the group has no path here, and the composition
-  /// chooses by the device's family. A device with both is held to the
-  /// shorter.
+  /// the shortest budget of every kind of path behind it. Nil when the
+  /// group has no path here, and the composition chooses by the device's
+  /// family.
   @_semantics("tarwin.context.any")
   public func budget(of group: UInt64) -> DeviceRestartBudget? {
     lock.lock()
@@ -264,8 +294,10 @@ public struct DeviceDataPaths: ~Copyable, @unchecked Sendable {
     var budget: DeviceRestartBudget? = nil
     var at = first(of: group)
     while at != -1 {
-      if records[at].kind == .block { return .storage }
-      budget = .network
+      let candidate = records[at].kind.restartBudget
+      if budget.map({ candidate.milliseconds < $0.milliseconds }) ?? true {
+        budget = candidate
+      }
       at = next(of: group, after: at)
     }
     return budget

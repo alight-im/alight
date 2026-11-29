@@ -59,26 +59,42 @@ public protocol DeviceDataPathMachine {
   /// Tell the clients of the streams the group's driver serves of the gap,
   /// once, with `OVERRUN` (Tarwin §19.6 step 4). False to be asked again.
   mutating func signalStreamGap(group: UInt64) -> Bool
+  /// The device of a display, audio or input stream service will not serve
+  /// it again: complete what its clients wait for as removed, close the
+  /// service object and detach its path.
+  mutating func streamEnded(_ name: UInt64, kind: DeviceDataPathKind)
   /// A `TARWIN-D0002` or `TARWIN-D0003` diagnostic (Tarwin §35).
   mutating func report(_ diagnostic: DeviceDiagnostic)
   /// The data paths of `group` are moving again under the lease of `epoch`.
   mutating func resumed(group: UInt64, epoch: UInt64, report: DeviceRestartReport)
 }
 
+extension DeviceDataPathMachine {
+  /// Existing block/network-only machines have no stream service to end.
+  /// A machine that attaches a display, audio or input stream path must
+  /// implement the requirement itself; this default only preserves those
+  /// machines' source compatibility.
+  public mutating func streamEnded(_ name: UInt64, kind: DeviceDataPathKind) {}
+}
+
 /// Transparent driver restart carried to the block layer's and the network
-/// stack's own queues (Tarwin §19.6): the `DeviceRestartHardware` a
-/// composing kernel gives `KernelDeviceRestarts` and `RestartTeardown`.
+/// stack's own queues, and to the display, audio and input stream services
+/// (Tarwin §19.6): the `DeviceRestartHardware` a composing kernel gives
+/// `KernelDeviceRestarts` and `RestartTeardown`.
 ///
 /// - Step 2: every path of the group stops publishing. `PortBlockQueue`
 ///   keeps its requests in acceptance order and `InterfaceTxQueue` its
-///   packets; nothing completes.
+///   packets; nothing completes. A stream needs no kernel queue operation:
+///   with its driver dead nothing consumes what clients already queued.
 /// - Step 3: once the replacement attached its rings, each block queue
 ///   moves to a new epoch and schedules what it kept for replay; each
 ///   interface's queues move to a new epoch, packets already handed to the
 ///   failed instance are let go as lost in flight (TCP retransmits them),
 ///   receive buffers come back, and the registration's epoch advances once.
+/// - Step 4: when the stream gap is signalled, the group's stream services
+///   run under the replacement too.
 /// - Step 5, and a device DeviceKit gave up: every request and packet gets
-///   its removed status and the path ends.
+///   its removed status and every stream service is told its device ended.
 ///
 /// A step that is asked again does only what is left of it: a queue that
 /// already moved is not moved twice, and an interface's epoch advances once
@@ -128,6 +144,11 @@ public struct DeviceDataPathHardware<Machine: DeviceDataPathMachine>: DeviceRest
             }
             queue += 1
           }
+        case .display, .audio, .input:
+          // Stream recovery is owned by the service and its client library;
+          // the path records that this generation is owed the replacement's
+          // gap signal before it runs again.
+          break
         }
         unsafe paths.pointee.records[at].phase = .kept
       }
@@ -217,13 +238,31 @@ public struct DeviceDataPathHardware<Machine: DeviceDataPathMachine>: DeviceRest
     return all
   }
 
+  // Invariant: `paths` is the pinned table.
   @_semantics("tarwin.context.any")
   public mutating func signalStreamGap(group: UInt64) -> Bool {
-    machine.signalStreamGap(group: group)
+    guard machine.signalStreamGap(group: group) else { return false }
+    let paths = unsafe self.paths
+    unsafe paths.pointee.lock.lock()
+    defer { unsafe paths.pointee.lock.unlock() }
+    var at = unsafe paths.pointee.first(of: group)
+    while at != -1 {
+      let record = unsafe paths.pointee.records[at]
+      if record.phase == .kept {
+        switch record.kind {
+        case .display, .audio, .input:
+          unsafe paths.pointee.records[at].phase = .running
+        case .block, .network:
+          break
+        }
+      }
+      at = unsafe paths.pointee.next(of: group, after: at)
+    }
+    return true
   }
 
   // The device will not serve these paths again: give every request and
-  // packet its removed status.
+  // packet its removed status and end every stream service.
   // Invariant: `paths` is the pinned table.
   @_semantics("tarwin.context.any")
   private mutating func end(group: UInt64) {
@@ -244,6 +283,8 @@ public struct DeviceDataPathHardware<Machine: DeviceDataPathMachine>: DeviceRest
         case .network:
           _ = recoverQueues(record, removed: true)
           machine.networkEnded(record.name)
+        case .display, .audio, .input:
+          machine.streamEnded(record.name, kind: record.kind)
         }
         unsafe paths.pointee.records[at].phase = .ended
       }
