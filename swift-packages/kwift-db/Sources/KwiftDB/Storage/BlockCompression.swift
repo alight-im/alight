@@ -1,9 +1,8 @@
 import Foundation
 
-// KCode builds alias Compression to the KCompression module, whose pure-Swift
-// codec beats the system framework on every measured input. Where no
-// Compression module exists (Linux), blocks are written raw and LZ4 blocks
-// written elsewhere are read with `LZ4BlockDecoder`.
+// KCode builds alias Compression to the portable codec module. Where no
+// Compression module exists (Linux), `LZ4BlockEncoder` writes the same raw
+// block format and `LZ4BlockDecoder` reads blocks written anywhere.
 #if canImport(Compression)
   import Compression
 #endif
@@ -23,23 +22,22 @@ internal enum BlockCompression {
 
   /// Encodes a finished data block for the table file.
   static func store(_ block: Data) -> Data {
-    #if canImport(Compression)
-      if let compressed = lz4(block) { return compressed }
-    #endif
+    if let compressed = lz4(block) { return compressed }
     var raw = Data()
     raw.append(tagRaw)
     raw.append(block)
     return raw
   }
 
-  #if canImport(Compression)
   /// The LZ4 stored form, or nil when it would not be smaller than raw.
   private static func lz4(_ block: Data) -> Data? {
     let source = Array(block)
-    if source.count > 1 {
-      var compressed = [UInt8](repeating: 0, count: source.count)
+    guard source.count > 1 else { return nil }
+    let compressed: [UInt8]
+    #if canImport(Compression)
+      var platformEncoded = [UInt8](repeating: 0, count: source.count)
       let written = source.withUnsafeBufferPointer { input in
-        compressed.withUnsafeMutableBufferPointer { output in
+        platformEncoded.withUnsafeMutableBufferPointer { output in
           guard let source = input.baseAddress, let destination = output.baseAddress else { return 0 }
           return compression_encode_buffer(
             destination, output.count,
@@ -48,19 +46,20 @@ internal enum BlockCompression {
           )
         }
       }
-      // The tag and length take space too; keep the block raw unless the whole
-      // stored form is smaller than the block itself.
-      var prefix = Data()
-      prefix.append(tagLZ4)
-      BinaryWriter.appendLength(source.count, to: &prefix)
-      if written > 0, prefix.count + written < source.count {
-        prefix.append(contentsOf: compressed[0..<written])
-        return prefix
-      }
-    }
-    return nil
+      guard written > 0 else { return nil }
+      compressed = Array(platformEncoded[0..<written])
+    #else
+      compressed = LZ4BlockEncoder.encode(source)
+    #endif
+    // The tag and length take space too; keep the block raw unless the whole
+    // stored form is smaller than the block itself.
+    var prefix = Data()
+    prefix.append(tagLZ4)
+    BinaryWriter.appendLength(source.count, to: &prefix)
+    guard prefix.count + compressed.count < source.count else { return nil }
+    prefix.append(contentsOf: compressed)
+    return prefix
   }
-  #endif
 
   /// Recovers a data block's encoded bytes from its stored form.
   static func load(_ stored: Data) throws -> Data {
