@@ -51,6 +51,15 @@ public struct TcpReceiveWindow: ~Copyable {
   }
   public var atEnd: Bool { ready == 0 && fin == 0 }
 
+  /// Initial contiguous bytes already accepted during a Fast Open SYN. The
+  /// base remains the first byte after SYN, so acknowledgement advances by
+  /// exactly the retained prefix. Internal to passive handshake promotion.
+  mutating func acceptInitialContiguous(_ initial: [UInt8]) {
+    precondition(ready == 0 && spans.isEmpty && fin == nil && initial.count <= bytes.count)
+    for i in initial.indices { bytes[(head + i) % bytes.count] = initial[i] }
+    ready = initial.count
+  }
+
   /// False means control/policy processing owns this packet. An admitted
   /// duplicate or out-of-window packet changes no bytes; send the current ACK.
   @discardableResult public mutating func receive(_ packet: TcpSegment, admit: (TcpSegment) -> Bool)
