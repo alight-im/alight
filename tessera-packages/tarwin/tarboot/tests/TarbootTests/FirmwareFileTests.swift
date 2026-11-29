@@ -2,7 +2,7 @@ import Testing
 
 @testable import Tarboot
 
-#if arch(arm64)
+#if arch(arm64) || (arch(x86_64) && TARBOOT_EFI_PE_COFF)
   private typealias Seek = @convention(c) (UnsafeRawPointer, UInt64) -> UInt
   private typealias Tell = @convention(c) (UnsafeRawPointer, UnsafeMutablePointer<UInt64>) -> UInt
   private typealias Read =
@@ -19,9 +19,22 @@ import Testing
       #expect(!valid(bad))
     }
     #expect(![UInt16(92), 65, 66].withUnsafeBufferPointer { absoluteFilePath($0) })
+    let wrapping = UnsafeBufferPointer(
+      start: UnsafePointer<UInt16>(bitPattern: UInt.max - 3), count: 3)
+    #expect(!absoluteFilePath(wrapping))
   }
 
   @Test func firmwareFileSizesAndShortReads() {
+    let wrapping = UnsafeMutableRawBufferPointer(
+      start: UnsafeMutableRawPointer(bitPattern: UInt.max - 3), count: 8)
+    let invalidFile = UnsafeRawPointer(bitPattern: 1)!
+    #expect(readRegular(invalidFile, into: wrapping) == nil)
+    let forbidden: HandleProtocol = { _, _, _ in
+      preconditionFailure("invalid output must not call firmware")
+    }
+    #expect([UInt16(92), 65, 0].withUnsafeBufferPointer {
+      readImageFile(invalidFile, protocolFor: forbidden, path: $0, into: wrapping) == nil
+    })
     // The first 8 words are the EFI file protocol prefix; the rest are test state.
     let seek: Seek = { p, position in
       let table = UnsafeMutableRawPointer(mutating: p).assumingMemoryBound(to: UInt64.self)

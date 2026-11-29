@@ -552,15 +552,15 @@ public final class NetPump {
   /// the session fires automatically when the handshake validates —
   /// provided the session already exists locally. Returns the new
   /// connection id, or nil if the session is unknown, the table is full,
-  /// or a valid DSS has not yet arrived on the initial path.
+  /// a nonce cannot be issued, or no valid DSS has arrived on the initial path.
   public func joinSubflow(
     session: UInt64, path: TcpPath, initialSequence: UInt32, receiveBytes: Int,
     backup: Bool = false
   ) -> UInt64? {
     guard let box = sessions[session], !box.pipe.fastClosed, box.pipe.dssPathValidated
     else { return nil }
-    let machine = box.pipe.mintJoin(backup: backup)
-    guard let conn = TcpConnection(
+    guard let machine = box.pipe.mintJoin(backup: backup),
+      let conn = TcpConnection(
       path: path, initialSequence: initialSequence, receiveBytes: receiveBytes, retries: 5,
       multipathJoin: machine)
     else { return nil }

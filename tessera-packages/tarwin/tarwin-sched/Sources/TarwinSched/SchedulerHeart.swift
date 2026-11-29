@@ -173,9 +173,8 @@ public struct SchedulerHeart<Machine: SchedulerMachine>: ~Copyable {
   @discardableResult
   public mutating func revoke(_ loan: BootstrapCPU.Donation, now: UInt64) -> Bool {
     let old = cpu.running
-    let blocked = cpu.blocked(loan)
     guard cpu.revoke(loan, now: now) else { return false }
-    let next = blocked ? cpu.select(now: now) : cpu.running
+    let next = cpu.select(now: now)
     _ = performSwitch(from: old, to: next)
     return true
   }

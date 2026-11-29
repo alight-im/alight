@@ -942,7 +942,7 @@ final class NetPumpAdoptionTests: XCTestCase {
     guard let first = accepted.first, let session = pump.sessionFor(connection: first)
     else { return XCTFail("no session") }
     var origin = MpSession(role: .initiator, localKey: clientKey, peerKey: serverKey, entropy: 9)
-    let (join, _) = origin.joinInitiator()
+    guard let (join, _) = origin.joinInitiator() else { return XCTFail("no join nonce") }
     let clientPath = TcpPath(
       local: [192, 0, 2, 1], remote: [192, 0, 2, 2],
       localPort: 81, remotePort: 0x8144, mtu: 1500)!
@@ -1060,7 +1060,8 @@ final class NetPumpJoinAdoptionTests: XCTestCase {
     var clientSession = MpSession(
       role: .initiator, localKey: clientKey, peerKey: serverKey, entropy: 99,
       checksumRequired: true)
-    let (joinMachine, _) = clientSession.joinInitiator()
+    guard let (joinMachine, _) = clientSession.joinInitiator()
+    else { return XCTFail("no join nonce") }
     var client2 = TcpConnection(
       path: TcpPath(local: clientIp, remote: serverIp, localPort: 5001, remotePort: 80, mtu: 1500)!,
       initialSequence: 5000, receiveBytes: 65536, retries: 3, multipathJoin: joinMachine)!

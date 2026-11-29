@@ -66,7 +66,7 @@ public struct BootstrapCPU: ~Copyable {
   public mutating func create(id: UInt64, qos: UInt8, priority: Int = 0, slice: UInt64 = 3_000_000)
     -> Bool
   {
-    guard id != 0, find(id) == nil, (SchedClass.idle...SchedClass.interactive).contains(qos),
+    guard id != 0, find(id) == nil, (SchedClass.background...SchedClass.interactive).contains(qos),
       virtualSlice(slice, priority) != 0
     else { return false }
     for i in slots.indices where slots[i].state == .free {
@@ -331,7 +331,7 @@ public struct BootstrapCPU: ~Copyable {
 
   /// Preflight under the same scheduler lock and timestamp as reclassify.
   public mutating func canReclassify(_ id: UInt64, qos: UInt8, now: UInt64) -> Bool {
-    now >= last && find(id) != nil && (SchedClass.idle...SchedClass.interactive).contains(qos)
+    now >= last && find(id) != nil && (SchedClass.background...SchedClass.interactive).contains(qos)
   }
 
   /// Change the base class of a live thread, ending any realtime reservation
@@ -339,7 +339,7 @@ public struct BootstrapCPU: ~Copyable {
   /// revoked realtime thread rejoins its new band with no deadline state.
   public mutating func reclassify(_ id: UInt64, qos: UInt8, now: UInt64) -> Bool {
     guard account(now), let i = find(id), slots[i].state != .free,
-      (SchedClass.idle...SchedClass.interactive).contains(qos)
+      (SchedClass.background...SchedClass.interactive).contains(qos)
     else { return false }
     let old = effectiveClass(i)
     if slots[i].qos == SchedClass.deadline {
@@ -624,10 +624,6 @@ extension BootstrapCPU {
     } else {
       makeReady(loan.receiver.slot, now: now)
     }
-  }
-
-  mutating func blocked(_ loan: Donation) -> Bool {
-    outstanding(loan) && slots[loan.source].state == .sleeping
   }
 
   public mutating func reply(_ loan: Donation, now: UInt64, deliver: () -> Bool) -> Bool {

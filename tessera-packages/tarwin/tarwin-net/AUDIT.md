@@ -89,7 +89,9 @@ quiet-time policy across worker generations remains a composition concern.
    live session tokens, refuses collisions, and attaches without creating
    a second accepted endpoint; a session lost during the handshake gets a
    retryable reset. Generating a replacement key on a token collision
-   remains open. A backpressured
+   remains open. Active MP_JOIN nonces use a keyed SHA-256 PRF and refuse
+   reuse within a session; passive listener nonces still need collision
+   tracking. A backpressured
    mapping arms a retry deadline; if its unpublished slice no longer fits
    the window or MSS, the scheduler shortens it and returns the tail and
    DATA_FIN for later assignment. DSS option space is reserved inside the

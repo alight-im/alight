@@ -40,6 +40,12 @@ import Testing
 #if arch(arm64) || (arch(x86_64) && TARBOOT_EFI_PE_COFF)
   nonisolated(unsafe) private var rngTable: UnsafeRawPointer?
   @Test func failedFirmwareSeedIsNeverPublished() {
+    let forbidden: LocateProtocol = { _, _, _ in
+      preconditionFailure("invalid output must not call firmware")
+    }
+    let wrapping = UnsafeMutableRawBufferPointer(
+      start: UnsafeMutableRawPointer(bitPattern: UInt.max - 31), count: 64)
+    #expect(!FirmwareRNG.readSeed(forbidden, into: wrapping))
     let locate: LocateProtocol = { id, _, out in
       precondition(id.load(as: UInt64.self) == 0x433d_eade_3152_bca5)
       out.pointee = rngTable
