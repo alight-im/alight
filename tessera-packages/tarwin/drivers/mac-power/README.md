@@ -21,8 +21,12 @@ selected for PowerInfo; otherwise the first present UPS is used. Any present
 source on AC reports externalPower=Mains (4); IOPS does not reliably identify
 USB/wireless/dock charging here. Percent is 0…100 or UInt32.max for unknown/no
 battery. State is Unknown=0, Discharging=1, Charging=2, Full=3, NotCharging=4.
-Time estimates are minutes converted to nanoseconds; unknown/unlimited estimates
-are zero. Draw/throttle fields are zero (not measured, not invented).
+Full comes from IOPS `Is Charged` rather than a rounded percent, since a
+battery can validly be charged below 100 percent. Time-to-empty is published
+only while discharging and not charging; time-to-full only while charging.
+Those minutes are converted to nanoseconds, and unknown, unlimited or invalid
+estimates are zero. Unrecognized IOPS source types are ignored rather than
+inventing a battery. Draw/throttle fields are zero (not measured, not invented).
 
 If IOPS reports no present sources, host publication contains one online Mains
 source. Source IDs are snapshot-local. Full snapshots replace prior sources,

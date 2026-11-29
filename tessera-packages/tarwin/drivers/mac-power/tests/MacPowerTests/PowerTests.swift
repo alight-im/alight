@@ -1,7 +1,8 @@
 import AppKit
 import HostedDeviceWire
+import IOKit.ps
 import MacPowerWire
-import MacPowerHost
+@testable import MacPowerHost
 import MacPowerDriver
 import TarwinPower
 import TarwinArchHosted
@@ -19,6 +20,41 @@ final class PowerTests: XCTestCase {
     XCTAssertEqual(MacPowerHost.nanoseconds(minutes: 2), 120_000_000_000)
     XCTAssertEqual(MacPowerHost.nanoseconds(minutes: -1), 0)
     XCTAssertEqual(MacPowerHost.nanoseconds(minutes: Int.max), 0)
+  }
+  func testIOPSSourceChargeStateAndEstimateValidity() throws {
+    var description: [String: Any] = [
+      kIOPSTypeKey: kIOPSInternalBatteryType,
+      kIOPSIsPresentKey: true,
+      kIOPSPowerSourceStateKey: kIOPSACPowerValue,
+      kIOPSIsChargingKey: false,
+      kIOPSIsChargedKey: true,
+      kIOPSCurrentCapacityKey: 96,
+      kIOPSMaxCapacityKey: 100,
+      kIOPSTimeToEmptyKey: 73,
+      kIOPSTimeToFullChargeKey: 42,
+    ]
+    let charged = try XCTUnwrap(MacPowerHost.sourceSample(id: 2, description: description))
+    XCTAssertEqual(charged.kind, .battery)
+    XCTAssertEqual(charged.percent, 96)
+    XCTAssertTrue(charged.full)
+    XCTAssertEqual(charged.timeToEmpty, 0)
+    XCTAssertEqual(charged.timeToFull, 0)
+
+    description[kIOPSPowerSourceStateKey] = kIOPSBatteryPowerValue
+    description[kIOPSIsChargedKey] = false
+    let discharging = try XCTUnwrap(MacPowerHost.sourceSample(id: 2, description: description))
+    XCTAssertFalse(discharging.full)
+    XCTAssertEqual(discharging.timeToEmpty, 4_380_000_000_000)
+    XCTAssertEqual(discharging.timeToFull, 0)
+
+    description[kIOPSPowerSourceStateKey] = kIOPSACPowerValue
+    description[kIOPSIsChargingKey] = true
+    let charging = try XCTUnwrap(MacPowerHost.sourceSample(id: 2, description: description))
+    XCTAssertEqual(charging.timeToEmpty, 0)
+    XCTAssertEqual(charging.timeToFull, 2_520_000_000_000)
+
+    description[kIOPSTypeKey] = "Battery"
+    XCTAssertNil(MacPowerHost.sourceSample(id: 2, description: description))
   }
   @MainActor func testPublicationAndNotificationFrames() {
     let page = UnsafeMutableRawBufferPointer.allocate(byteCount: 4096, alignment: 4096)
