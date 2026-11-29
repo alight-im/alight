@@ -153,6 +153,34 @@ final class StreamZeroCopyTests: XCTestCase {
     return now
   }
 
+  /// A full output reference ring is backpressure for zero-copy, not loss:
+  /// the worker refuses the pinned write without retaining its source, and
+  /// the caller's copy fallback enters the ordinary kernel-owned send path.
+  func testFullOutputReferenceRingIsRefusedSoTheCallerCopies() {
+    let worker = established(bridge: nil)
+    var accepted = 0
+    for index in 0..<(TcpConnectionLayout.referenceRecords + 1) {
+      let memory = SenderMemory([UInt8(truncatingIfNeeded: index)])
+      if worker.sendStreamReferenced(endpoint, bytes: 1, at: UInt64(2 + index), source: memory.source)
+        != nil
+      {
+        accepted += 1
+      }
+    }
+    // The first byte published while no payload was outstanding; Nagle then
+    // holds the following one-byte references behind it until every fixed
+    // output record is taken.
+    XCTAssertEqual(accepted, TcpConnectionLayout.referenceRecords + 1)
+    let refused = SenderMemory(pattern(20_000))
+    XCTAssertNil(
+      worker.sendStreamReferenced(
+        endpoint, bytes: refused.bytes.count, at: 100, source: refused.source))
+    XCTAssertTrue(refused.outcomes.isEmpty)
+    XCTAssertEqual(worker.streamSourceCount, accepted)
+    let copied = pattern(1000, seed: 9)
+    XCTAssertEqual(worker.writeStream(endpoint, copied[...], at: 101, drain: false), copied.count)
+  }
+
   func testLargeSendTransmitsFromSenderMemoryAndCompletesWhenAcknowledged() {
     let bridge = NetTxBridge(slots: 64, slotBytes: 2048, queuePackets: 256, queueFlows: 8) { $0 }!
     let worker = established(bridge: bridge)
