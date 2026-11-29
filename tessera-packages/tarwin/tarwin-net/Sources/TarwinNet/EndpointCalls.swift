@@ -279,6 +279,7 @@ public struct EndpointSyncCalls<C: EndpointCallContext>: CallProvider {
           }
           switch state {
           case .established:
+            worker.harvestFastOpenCookie(connection, at: worker.clock)
             ctx.postCompletion(port: port, key: key, error: 0, result0: 0, result1: 0, aux: 0)
             return true
           case .reset:
@@ -1131,6 +1132,7 @@ func optionKey(_ number: UInt32) -> String? {
   case 0: return "NoDelay"
   case 1, 2, 3, 4: return "KeepAlive"
   case 16: return "TcpUserTimeout"
+  case 20: return "TcpFastOpen"
   default: return nil
   }
 }
@@ -1140,7 +1142,7 @@ func optionKey(_ number: UInt32) -> String? {
 /// worker surface takes them jointly, so setOption of the parameters alone
 /// is a partial application the worker stores pending the enable. For the
 /// u32 subset: NoDelay 0/1, KeepAlive enable 0/1, TcpUserTimeout in
-/// milliseconds per socket convention.
+/// milliseconds per socket convention, TcpFastOpen enable 0/1.
 func decodeOptionValue(_ number: UInt32, _ bytes: [UInt8]) -> NetWorker.EndpointOption? {
   guard bytes.count >= 4 else { return nil }
   let value = UInt32(bytes[0]) | UInt32(bytes[1]) << 8 | UInt32(bytes[2]) << 16
@@ -1149,6 +1151,7 @@ func decodeOptionValue(_ number: UInt32, _ bytes: [UInt8]) -> NetWorker.Endpoint
   case 0: return .noDelay(value != 0)
   case 1: return .keepAlive(idle: 60_000_000_000, interval: 10_000_000_000, count: value != 0 ? 3 : 0)
   case 16: return .userTimeout(UInt64(value) * 1_000_000)  // milliseconds → nanoseconds
+  case 20: return .tcpFastOpen(value != 0)
   default: return nil
   }
 }
@@ -1160,6 +1163,7 @@ func encodeOptionValue(_ option: NetWorker.EndpointOption) -> [UInt8]? {
   case .noDelay(let on): value = on ? 1 : 0
   case .keepAlive(_, _, let count): value = count > 0 ? 1 : 0
   case .userTimeout(let nanos): value = UInt32(nanos / 1_000_000)
+  case .tcpFastOpen(let on): value = on ? 1 : 0
   }
   return [
     UInt8(value & 0xff), UInt8((value >> 8) & 0xff), UInt8((value >> 16) & 0xff),

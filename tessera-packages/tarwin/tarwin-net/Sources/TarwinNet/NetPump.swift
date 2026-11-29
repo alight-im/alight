@@ -226,11 +226,14 @@ public final class NetPump {
   /// pump output. These are the only correct connect/write/finish paths in
   /// composition — never hand a connection a bare emit closure.
   @discardableResult
-  public func connect(_ id: UInt64, at now: UInt64, publish: (NetEgress) -> Bool) -> Bool {
+  public func connect(
+    _ id: UInt64, at now: UInt64, fastOpen: TcpFastOpenStart = .disabled,
+    data: ArraySlice<UInt8> = [], publish: (NetEgress) -> Bool
+  ) -> Bool {
     guard let ctx = egressContext(id) else { return false }
     defer { rearm(id) }
     return table.withConnection(id) { conn in
-      conn.connect(at: now) { bytes in
+      conn.connect(at: now, fastOpen: fastOpen, data: data) { bytes in
         self.emitPacket(id, now, ctx.flow, ctx.background, bytes, publish)
       }
     } ?? false

@@ -12,7 +12,8 @@ import TarwinSyscall
 private final class MockContext: EndpointCallContext {
   let worker = NetWorker(
     capacity: 8, interface: 1, epoch: 1, entropy: { (77, nil) },
-    interfaceName: Array("test0".utf8))
+    interfaceName: Array("test0".utf8),
+    fastOpenKeys: { ((1...32).map(UInt8.init), nil) })
   var entitlements: UInt64 = 0
   let flatMemoryBox = FlatMemoryBox()
   /// Blob-addressed view over flat memory: writes lay bytes down
@@ -305,6 +306,103 @@ final class EndpointConnectTests: XCTestCase {
     XCTAssertTrue(ctx.completions.isEmpty)
   }
 }
+
+
+
+final class EndpointFastOpenTests: XCTestCase {
+  private func netAddress(_ family: UInt32, _ port: UInt16, _ bytes: [UInt8]) -> [UInt8] {
+    var out = [UInt8](repeating: 0, count: 32)
+    out[0] = UInt8(family & 0xff)
+    out[4] = UInt8(port & 0xff)
+    out[5] = UInt8(port >> 8)
+    for (i, b) in bytes.enumerated() { out[8 + i] = b }
+    return out
+  }
+
+  private func invoke(
+    _ provider: inout EndpointSyncCalls<MockContext>, _ number: UInt64, _ words: [UInt64]
+  ) -> CallResult {
+    words.withUnsafeBufferPointer { provider.invoke(number: number, words: $0) }
+  }
+
+  private func route(_ worker: NetWorker) {
+    for egress in worker.drainDriver() {
+      _ = worker.pump.publishLoopback(egress.bytes)
+    }
+  }
+
+  private func setOption(
+    _ provider: inout EndpointSyncCalls<MockContext>, _ endpoint: UInt64,
+    _ option: UInt64, _ value: UInt32, context: MockContext
+  ) -> CallResult {
+    context.userMemory[0x1200] = [
+      UInt8(value & 0xff), UInt8((value >> 8) & 0xff), UInt8((value >> 16) & 0xff),
+      UInt8((value >> 24) & 0xff),
+    ]
+    return invoke(&provider, TarwinCall.endpointSetOption, [endpoint, option, 0x1200, 4])
+  }
+
+  func testFirstConnectRequestsCookieAndSecondUsesCachedCookie() {
+    let ctx = MockContext()
+    ctx.setup()
+    ctx.entitlements = (1 << 1) | (1 << 2)
+    var provider = EndpointSyncCalls(ctx)
+
+    let server = invoke(&provider, TarwinCall.endpointCreate, [0, 0, 0])
+    XCTAssertEqual(setOption(&provider, server.first, 20, 1, context: ctx).status, 0)
+    ctx.userMemory[0x1000] = netAddress(0, 80, [127, 0, 0, 1])
+    XCTAssertEqual(invoke(&provider, TarwinCall.endpointBind, [server.first, 0x1000]).status, 0)
+    XCTAssertEqual(invoke(&provider, TarwinCall.endpointListen, [server.first, 8]).status, 0)
+
+    let first = invoke(&provider, TarwinCall.endpointCreate, [0, 0, 0])
+    XCTAssertEqual(setOption(&provider, first.first, 20, 1, context: ctx).status, 0)
+    ctx.userMemory[0x2000] = netAddress(0, 80, [127, 0, 0, 1])
+    XCTAssertEqual(
+      invoke(&provider, TarwinCall.endpointConnect, [first.first, 0x2000, 55, 99]).status, 0)
+    let firstEgress = ctx.worker.drainDriver()
+    XCTAssertEqual(firstEgress.count, 1)
+    let firstSyn = tcpSegment(firstEgress[0].bytes)
+    XCTAssertEqual(firstSyn?.options.fastOpenCookieRequest, true)
+    XCTAssertNil(firstSyn?.options.fastOpenCookie)
+    for egress in firstEgress { XCTAssertTrue(ctx.worker.pump.publishLoopback(egress.bytes)) }
+    for tick: UInt64 in 1...15 {
+      ctx.worker.runPass(at: tick)
+      route(ctx.worker)
+    }
+    XCTAssertEqual(ctx.completions.filter { $0.key == 99 && $0.error == 0 }.count, 1)
+
+    let second = invoke(&provider, TarwinCall.endpointCreate, [0, 0, 0])
+    XCTAssertEqual(setOption(&provider, second.first, 20, 1, context: ctx).status, 0)
+    XCTAssertEqual(
+      invoke(&provider, TarwinCall.endpointConnect, [second.first, 0x2000, 55, 100]).status, 0)
+    let secondEgress = ctx.worker.drainDriver()
+    XCTAssertEqual(secondEgress.count, 1)
+    let secondSyn = tcpSegment(secondEgress[0].bytes)
+    XCTAssertEqual(secondSyn?.options.fastOpenCookie?.count, 16)
+    XCTAssertFalse(secondSyn?.options.fastOpenCookieRequest ?? true)
+    XCTAssertTrue(secondSyn?.payload.isEmpty ?? false)
+  }
+
+  func testFastOpenOptionReadbackAndLiveRejection() {
+    let ctx = MockContext()
+    ctx.setup()
+    ctx.entitlements = 1 << 1
+    var provider = EndpointSyncCalls(ctx)
+    let endpoint = invoke(&provider, TarwinCall.endpointCreate, [0, 0, 0])
+    XCTAssertEqual(setOption(&provider, endpoint.first, 20, 1, context: ctx).status, 0)
+    ctx.userMemory[0x1300] = [0, 0, 0, 0]
+    let got = invoke(&provider, TarwinCall.endpointGetOption, [endpoint.first, 20, 0x1300, 4])
+    XCTAssertEqual(got.status, 0)
+    XCTAssertEqual(got.first, 4)
+    XCTAssertEqual(ctx.userMemory[0x1300], [1, 0, 0, 0])
+
+    ctx.userMemory[0x2000] = netAddress(0, 80, [127, 0, 0, 1])
+    XCTAssertEqual(
+      invoke(&provider, TarwinCall.endpointConnect, [endpoint.first, 0x2000, 55, 99]).status, 0)
+    XCTAssertNotEqual(setOption(&provider, endpoint.first, 20, 0, context: ctx).status, 0)
+  }
+}
+
 
 // MARK: - accept completion (WORKER.md step 7, child minting)
 
