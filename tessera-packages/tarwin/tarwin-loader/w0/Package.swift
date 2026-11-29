@@ -20,5 +20,6 @@ let package = Package(
       resources: [
         .copy("acvp-43.json"), .copy("SignedAArch64"), .copy("SignedX64"), .copy("InteropW1"),
         .copy("SystemRootCorpus"),
-      ]),
+      ],
+      linkerSettings: [.linkedLibrary("crypto", .when(platforms: [.linux]))]),
   ])

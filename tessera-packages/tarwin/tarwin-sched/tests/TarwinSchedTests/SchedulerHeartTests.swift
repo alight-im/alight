@@ -83,4 +83,65 @@ final class SchedulerHeartTests: XCTestCase {
     XCTAssertNil(heart.wake(1, now: 1))
     XCTAssertEqual(heart.machine.events, [.restore(1)])
   }
+
+  func testDeadlineWakePreemptsStarvationQuantum() {
+    let machine = Machine()
+    var heart = SchedulerHeart(now: 0, identity: 1, machine: machine)
+    XCTAssertTrue(heart.create(id: 1, qos: SchedClass.normal))
+    XCTAssertTrue(heart.create(id: 2, qos: SchedClass.interactive))
+    XCTAssertTrue(heart.createDeadline(
+      id: 3, budget: 1_000_000, period: 10_000_000, deadline: 10_000_000,
+      jobUsedPpb: 0, jobLimitPpb: 1_000_000_000, entitled: true))
+    XCTAssertEqual(heart.wake(1, now: 0), .leftIdle(to: 1))
+    XCTAssertEqual(heart.wake(2, now: 0), .switched(from: 1, to: 2))
+    XCTAssertEqual(heart.dispatch(now: 100_000_000), .switched(from: 2, to: 1))
+    heart.machine.events.removeAll()
+    XCTAssertEqual(heart.wake(3, now: 101_000_000), .switched(from: 1, to: 3))
+    XCTAssertEqual(heart.machine.events, [.save(1), .restore(3)])
+  }
+
+  func testDeadlineTimerChargesElapsedService() {
+    let machine = Machine()
+    var heart = SchedulerHeart(now: 0, identity: 1, machine: machine)
+    XCTAssertTrue(heart.createDeadline(
+      id: 2, budget: 2_000_000, period: 10_000_000, deadline: 10_000_000,
+      jobUsedPpb: 0, jobLimitPpb: 1_000_000_000, entitled: true))
+    XCTAssertTrue(heart.create(id: 1, qos: SchedClass.interactive))
+    XCTAssertEqual(heart.wake(2, now: 0), .leftIdle(to: 2))
+    XCTAssertEqual(heart.wake(1, now: 0), .unchanged(thread: 2))
+    XCTAssertEqual(heart.nextSliceEnd(now: 1_000_000), 2_000_000)
+    XCTAssertEqual(heart.dispatch(now: 2_000_000), .switched(from: 2, to: 1))
+  }
+
+  func testThrottledDeadlineReleasesBeforeIncumbentSliceEnds() {
+    let machine = Machine()
+    var heart = SchedulerHeart(now: 0, identity: 1, machine: machine)
+    XCTAssertTrue(heart.createDeadline(
+      id: 2, budget: 1_000_000, period: 3_000_000, deadline: 3_000_000,
+      jobUsedPpb: 0, jobLimitPpb: 1_000_000_000, entitled: true))
+    XCTAssertTrue(heart.create(id: 1, qos: SchedClass.interactive))
+    XCTAssertEqual(heart.wake(2, now: 0), .leftIdle(to: 2))
+    XCTAssertEqual(heart.wake(1, now: 0), .unchanged(thread: 2))
+    XCTAssertEqual(heart.dispatch(now: 1_000_000), .switched(from: 2, to: 1))
+    XCTAssertEqual(heart.nextSliceEnd(now: 1_000_000), 3_000_000)
+    XCTAssertEqual(heart.dispatch(now: 3_000_000), .switched(from: 1, to: 2))
+  }
+
+  func testDeadlineAccountingAcrossManyPeriods() {
+    let machine = Machine()
+    var heart = SchedulerHeart(now: 0, identity: 1, machine: machine)
+    XCTAssertTrue(heart.createDeadline(
+      id: 2, budget: 4, period: 10, deadline: 10,
+      jobUsedPpb: 0, jobLimitPpb: 1_000_000_000, entitled: true))
+    XCTAssertTrue(heart.create(id: 1, qos: SchedClass.interactive))
+    XCTAssertEqual(heart.wake(2, now: 0), .leftIdle(to: 2))
+    XCTAssertEqual(heart.wake(1, now: 0), .unchanged(thread: 2))
+
+    let now: UInt64 = 1_000_000_000_007
+    XCTAssertEqual(heart.serviceTime(2, now: now), now)
+    XCTAssertEqual(heart.dispatch(now: now), .switched(from: 2, to: 1))
+    XCTAssertEqual(heart.nextSliceEnd(now: now), now + 3)
+    XCTAssertEqual(heart.dispatch(now: now + 3), .switched(from: 1, to: 2))
+    XCTAssertEqual(heart.nextSliceEnd(now: now + 3), now + 7)
+  }
 }

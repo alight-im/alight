@@ -17,6 +17,8 @@ public final class NetTxBridge {
     init(_ queue: consuming InterfaceTxQueue) { self.queue = queue }
   }
   private let box: QueueBox
+  private let packets: UnsafeMutableBufferPointer<TxSlot>
+  private let flows: UnsafeMutableBufferPointer<TxFlow>
   /// Frame pool: slotCount fixed-size frames in one allocation. memory is a
   /// stable nonzero identifier; offsets index into it.
   private let pool: UnsafeMutableRawBufferPointer
@@ -49,15 +51,27 @@ public final class NetTxBridge {
     slotCount = slots
     pool = UnsafeMutableRawBufferPointer.allocate(byteCount: slots * slotBytes, alignment: 4096)
     free = Array((0..<slots).reversed())
-    let packets = UnsafeMutableBufferPointer<TxSlot>.allocate(capacity: queuePackets)
-    let flows = UnsafeMutableBufferPointer<TxFlow>.allocate(capacity: queueFlows)
+    packets = UnsafeMutableBufferPointer<TxSlot>.allocate(capacity: queuePackets)
+    flows = UnsafeMutableBufferPointer<TxFlow>.allocate(capacity: queueFlows)
     packets.initialize(repeating: TxSlot())
     flows.initialize(repeating: TxFlow())
     box = QueueBox(InterfaceTxQueue(packets: packets, flows: flows))
     self.attribute = attribute
   }
 
-  deinit { pool.deallocate() }
+  deinit {
+    // Dispatch is synchronous, so no device mapping survives a drain call.
+    // Withdraw queued packets before returning their pins to their owners.
+    box.queue.stop()
+    _ = box.queue.recover(removed: true, drainOldDomain: { true }) { _, _, _ in }
+    let outstanding = Array(pins.values)
+    packets.deinitialize()
+    packets.deallocate()
+    flows.deinitialize()
+    flows.deallocate()
+    pool.deallocate()
+    for pin in outstanding { pin.released(pin.external, .deviceRemoved) }
+  }
 
   /// Copy one egress into the pool and enqueue it. False when the packet is
   /// malformed for the queue or the pool/queue is full — the pump keeps its
@@ -101,7 +115,8 @@ public final class NetTxBridge {
   /// through `released`. Pool capacity is untouched: referenced packets
   /// consume only queue slots, which backpressure correctly bounds. Each
   /// outstanding caller pin must be distinct; on failure ownership remains
-  /// with the caller.
+  /// with the caller. Destroying the bridge returns queued pins with
+  /// `deviceRemoved`.
   /// This is the reference half of §21 zero-copy TX; the endpoint-side
   /// contract (writes pinned at the source) consumes it.
   public func publishReferenced(
