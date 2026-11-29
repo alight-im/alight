@@ -371,6 +371,23 @@ final class MemoryObjectTests: XCTestCase {
     XCTAssertEqual(call(kernel, process, TarwinCall.memoryResize, [fixed, page * 2]).code, 1)
   }
 
+  func testZeroLengthMemoryCopies() throws {
+    let kernel = try boot()
+    defer { kernel.shutdown() }
+    let process = kernel.createKernelProcess(name: "memory-empty-copy")
+    let memory = call(kernel, process, TarwinCall.memoryCreate, [page, 0])
+    XCTAssertEqual(memory.code, 0)
+    for number in [TarwinCall.memoryRead, TarwinCall.memoryWrite] {
+      XCTAssertEqual(call(kernel, process, number, [memory.first, 0, 0, 0]).code, 0)
+      XCTAssertEqual(call(kernel, process, number, [memory.first, page, UInt64.max, 0]).code, 0)
+      XCTAssertEqual(call(kernel, process, number, [memory.first, page + 1, 0, 0]).code, 6)
+      XCTAssertEqual(call(kernel, process, number, [0, 0, 0, 0]).code, 2)
+    }
+    let readOnly = call(kernel, process, TarwinCall.handleDuplicate, [memory.first, TarwinRights.read])
+    XCTAssertEqual(readOnly.code, 0)
+    XCTAssertEqual(call(kernel, process, TarwinCall.memoryWrite, [readOnly.first, 0, 0, 0]).code, 4)
+  }
+
   func testSlicePreservesNarrowedHandleRights() throws {
     let kernel = try boot()
     defer { kernel.shutdown() }

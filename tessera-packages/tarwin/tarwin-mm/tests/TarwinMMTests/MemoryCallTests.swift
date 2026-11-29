@@ -268,6 +268,33 @@ final class MemoryCallTests: XCTestCase {
     XCTAssertTrue(context.memory.objects.destroy(parentObject))
   }
 
+  func testZeroLengthCopiesCheckHandleRightsAndObjectBounds() {
+    let storage = HarnessStorage()
+    guard let context = storage.makeContext(), let table = context.tablePtr else {
+      XCTFail("context")
+      return
+    }
+    var provider = MemorySyncCalls(context)
+    let parent = invoke(&provider, TarwinCall.memoryCreate, [4096, 0])
+    XCTAssertEqual(parent.status, 0)
+    for call in [TarwinCall.memoryRead, TarwinCall.memoryWrite] {
+      XCTAssertEqual(invoke(&provider, call, [parent.first, 0, 0, 0]).status, 0)
+      XCTAssertEqual(invoke(&provider, call, [parent.first, 4096, UInt64.max, 0]).status, 0)
+      XCTAssertEqual(invoke(&provider, call, [parent.first, 4097, 0, 0]).status, syscallStatus(6, 1))
+      XCTAssertEqual(invoke(&provider, call, [0, 0, 0, 0]).status, syscallStatus(2, 1))
+    }
+    guard case .installed(let readOnly) = table.pointee.derive(
+      parent.first, rights: TarwinRights.read, duplicate: true)
+    else {
+      XCTFail("narrowed handle")
+      return
+    }
+    XCTAssertEqual(
+      invoke(&provider, TarwinCall.memoryWrite, [readOnly, 0, 0, 0]).status,
+      syscallStatus(4, 1))
+    XCTAssertTrue(context.flatMemoryBox.bytes.isEmpty)
+  }
+
   func testSlicesCannotAmplifyParentHandleRights() {
     let storage = HarnessStorage()
     guard let context = storage.makeContext(), let table = context.tablePtr else {

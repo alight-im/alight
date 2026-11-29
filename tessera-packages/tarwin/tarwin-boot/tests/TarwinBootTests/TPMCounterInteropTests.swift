@@ -175,16 +175,24 @@ func softwareTPMConfirmedCounterAdvancement() throws {
   log += [UInt8](repeating: 0, count: 128)
   let initial = InlineArray<32, UInt8>(repeating: 0)
   let snapshot = InlineArray<32, UInt8>(repeating: 0x11)
-  let reboot = InlineArray<32, UInt8>(repeating: 0x12)
+  let reboot = Array("abc".utf8)
+  let rebootDigest: InlineArray<32, UInt8> = [
+    0xba,0x78,0x16,0xbf,0x8f,0x01,0xcf,0xea,0x41,0x41,0x40,0xde,0x5d,0xae,0x22,0x23,
+    0xb0,0x03,0x61,0xa3,0x96,0x17,0x7a,0x9c,0xb4,0x10,0xff,0x61,0xf2,0x00,0x15,0xad,
+  ]
   #expect(log.withUnsafeMutableBytes {
     measureRoot(.systemSnapshot, digest: snapshot, initialPCR: initial,
       port: &port, state: &state, log: $0, label: "snapshot")
   })
-  #expect(log.withUnsafeMutableBytes {
-    measureRoot(.softReboot, digest: reboot, initialPCR: initial,
-      port: &port, state: &state, log: $0, label: "reboot")
+  #expect(reboot.withUnsafeBytes { archive in
+    log.withUnsafeMutableBytes {
+      measureSoftRebootBootSet(archive: archive, initialPCR: initial,
+        port: &port, state: &state, log: $0, label: "reboot")
+    }
   })
   #expect(!state.stopped)
+  let expectedPCR = extendSHA256PCR(previous: initial, event: rebootDigest)
+  #expect(matchesBootPCR(&port, index: 12, expected: expectedPCR))
   log.withUnsafeBytes { bytes in
     let prefix = UnsafeRawBufferPointer(rebasing: bytes[..<Int(state.used)])
     let replay = replayMeasuredPCR(prefix, index: 12, initial: initial)

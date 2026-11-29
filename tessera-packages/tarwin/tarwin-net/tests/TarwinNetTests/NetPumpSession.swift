@@ -48,7 +48,7 @@ final class NetPumpSessionTests: XCTestCase {
     _ pump: NetPump, seq: UInt32, dsn: UInt64, payload: [UInt8], at: UInt64
   ) {
     let dss = DssOption(
-      dataAck: nil, dataSequence: dsn, subflowSequence: seq,
+      dataAck: nil, dataSequence: dsn, subflowSequence: seq &- 70,
       dataLevelLength: UInt16(payload.count), checksum: nil, dataFin: false)
     let body = dss.encode(ack64: false, dsn64: true)
     var options: [UInt8] = [30, UInt8(2 + body.count)] + body
@@ -113,9 +113,9 @@ final class NetPumpSessionTests: XCTestCase {
     XCTAssertTrue(pump.attachSubflow(session: session, connection: otherId, subflow: 2, mss: 1000))
     let payload: [UInt8] = [1, 2, 3]
     let sum = mpDssChecksum(
-      dsn: serverIdsn, subflowSequence: 71, dataLevelLength: 3, payload: payload) ^ 0xffff
+      dsn: serverIdsn, subflowSequence: 1, dataLevelLength: 3, payload: payload) ^ 0xffff
     let body = DssOption(
-      dataAck: nil, dataSequence: serverIdsn, subflowSequence: 71,
+      dataAck: nil, dataSequence: serverIdsn, subflowSequence: 1,
       dataLevelLength: 3, checksum: sum, dataFin: false
     ).encode(ack64: false, dsn64: true)
     var options: [UInt8] = [30, UInt8(2 + body.count)] + body
@@ -154,9 +154,9 @@ final class NetPumpSessionTests: XCTestCase {
     let session = sessionOne(pump, connection: id)
     let payload: [UInt8] = [1, 2, 3]
     let sum = mpDssChecksum(
-      dsn: serverIdsn, subflowSequence: 71, dataLevelLength: 3, payload: payload) ^ 0xffff
+      dsn: serverIdsn, subflowSequence: 1, dataLevelLength: 3, payload: payload) ^ 0xffff
     let body = DssOption(
-      dataAck: nil, dataSequence: serverIdsn, subflowSequence: 71,
+      dataAck: nil, dataSequence: serverIdsn, subflowSequence: 1,
       dataLevelLength: 3, checksum: sum, dataFin: false
     ).encode(ack64: false, dsn64: true)
     var options: [UInt8] = [30, UInt8(2 + body.count)] + body
@@ -183,7 +183,7 @@ final class NetPumpSessionTests: XCTestCase {
     }
     let session = sessionOne(pump, connection: id)
     let body = DssOption(
-      dataAck: nil, dataSequence: serverIdsn, subflowSequence: 71,
+      dataAck: nil, dataSequence: serverIdsn, subflowSequence: 1,
       dataLevelLength: 3, checksum: nil, dataFin: false
     ).encode(ack64: false, dsn64: true)
     var options: [UInt8] = [30, UInt8(2 + body.count)] + body
@@ -316,7 +316,7 @@ final class NetPumpSessionTests: XCTestCase {
     XCTAssertEqual(worker.endpointSignals(42) & 1, 0)
 
     let body = DssOption(
-      dataAck: nil, dataSequence: serverIdsn, subflowSequence: 72,
+      dataAck: nil, dataSequence: serverIdsn, subflowSequence: 2,
       dataLevelLength: 1, checksum: nil, dataFin: true
     ).encode(ack64: false, dsn64: true)
     var options: [UInt8] = [30, UInt8(2 + body.count)] + body
@@ -652,6 +652,7 @@ final class NetPumpJoinAdoptionTests: XCTestCase {
               let dsn = mapping.dataSequence, let ssn = mapping.subflowSequence,
               let length = mapping.dataLevelLength, let checksum = mapping.checksum
             else { return XCTFail("joined mapping has no negotiated checksum") }
+            XCTAssertEqual(ssn, segment.sequence &- 7000)
             XCTAssertEqual(
               checksum, mpDssChecksum(
                 dsn: dsn, subflowSequence: ssn, dataLevelLength: length,
@@ -868,7 +869,7 @@ final class NetPumpSessionFinTests: XCTestCase {
     XCTAssertFalse(pump.sessionFinished(session))
     // data then fin: positions 0..10 data, position 10 the fin
     let dssData = DssOption(
-      dataAck: nil, dataSequence: serverIdsn, subflowSequence: 71,
+      dataAck: nil, dataSequence: serverIdsn, subflowSequence: 1,
       dataLevelLength: 10, checksum: nil, dataFin: false)
     var body = dssData.encode(ack64: false, dsn64: true)
     var options: [UInt8] = [30, UInt8(2 + body.count)] + body
@@ -878,7 +879,7 @@ final class NetPumpSessionFinTests: XCTestCase {
     XCTAssertTrue(pump.input(dataSeg, at: 5))
     XCTAssertFalse(pump.sessionFinished(session))
     let dssFin = DssOption(
-      dataAck: nil, dataSequence: serverIdsn &+ 10, subflowSequence: 81,
+      dataAck: nil, dataSequence: serverIdsn &+ 10, subflowSequence: 11,
       dataLevelLength: 1, checksum: nil, dataFin: true)
     body = dssFin.encode(ack64: false, dsn64: true)
     options = [30, UInt8(2 + body.count)] + body
@@ -1132,6 +1133,7 @@ final class NetPumpDuplexE2ETests: XCTestCase {
             let dsn = mapping.dataSequence, let ssn = mapping.subflowSequence,
             let length = mapping.dataLevelLength, let checksum = mapping.checksum
           else { return XCTFail("active join mapping has no negotiated checksum") }
+          XCTAssertEqual(ssn, seg.sequence &- 5000)
           XCTAssertEqual(
             checksum, mpDssChecksum(
               dsn: dsn, subflowSequence: ssn, dataLevelLength: length, payload: Array(seg.payload)))
@@ -1155,10 +1157,10 @@ final class NetPumpDuplexE2ETests: XCTestCase {
     let failureDsn = mptcpIdsn(clientKey, sha256: TarwinNet.sha256) &+ UInt64(up.count)
     let badPayload: [UInt8] = [7, 8, 9]
     let checksum = mpDssChecksum(
-      dsn: failureDsn, subflowSequence: clientJoinNext,
+      dsn: failureDsn, subflowSequence: clientJoinNext &- 5000,
       dataLevelLength: UInt16(badPayload.count), payload: badPayload) ^ 1
     let badMapping = DssOption(
-      dataAck: nil, dataSequence: failureDsn, subflowSequence: clientJoinNext,
+      dataAck: nil, dataSequence: failureDsn, subflowSequence: clientJoinNext &- 5000,
       dataLevelLength: UInt16(badPayload.count), checksum: checksum, dataFin: false)
       .encode(ack64: false, dsn64: true)
     var options: [UInt8] = [30, UInt8(2 + badMapping.count)] + badMapping

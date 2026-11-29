@@ -54,7 +54,7 @@ final class MpSchedulerTests: XCTestCase {
       let dss = DssOption.decode(mp.body, checksumNegotiated: false)
     else { return XCTFail("no DSS") }
     XCTAssertEqual(dss.dataSequence, clientIdsn)
-    XCTAssertEqual(dss.subflowSequence, 1001)
+    XCTAssertEqual(dss.subflowSequence, 1)
   }
 
   func testNonLinearMappingOnSecondWrite() {
@@ -78,7 +78,7 @@ final class MpSchedulerTests: XCTestCase {
       let dss = DssOption.decode(mp.body, checksumNegotiated: false)
     else { return XCTFail() }
     XCTAssertEqual(dss.dataSequence, clientIdsn &+ 200)
-    XCTAssertEqual(dss.subflowSequence, 1001)
+    XCTAssertEqual(dss.subflowSequence, 1)
   }
 
   func testRetransmissionRebindsSameNonLinearMapping() {
@@ -274,7 +274,7 @@ final class MpSchedulerTests: XCTestCase {
     // position idsn+500 — session mode must surface it, not reject it
     let serverIdsn = mptcpIdsn(serverKey, sha256: TarwinNet.sha256)
     let dss = DssOption(
-      dataAck: nil, dataSequence: serverIdsn &+ 500, subflowSequence: 71,
+      dataAck: nil, dataSequence: serverIdsn &+ 500, subflowSequence: 1,
       dataLevelLength: 50, checksum: nil, dataFin: false)
     let body = dss.encode(ack64: false, dsn64: false)
     var options: [UInt8] = [30, UInt8(2 + body.count)] + body
@@ -284,7 +284,7 @@ final class MpSchedulerTests: XCTestCase {
     XCTAssertTrue(c.input(segment, at: 5) { _ in true })
     let events = c.drainMultipathInbound()
     XCTAssertEqual(events.count, 1)
-    XCTAssertEqual(events[0].ssn, 71)
+    XCTAssertEqual(events[0].ssn, 1)
     XCTAssertEqual(events[0].length, 50)
     // low-32 wire value expands against the acknowledgment reference
     XCTAssertEqual(events[0].dsn, serverIdsn &+ 500)
@@ -330,7 +330,7 @@ final class MpSchedulerTests: XCTestCase {
     XCTAssertTrue(c.input(synAck, at: 1) { _ in true })
     let serverIdsn = mptcpIdsn(serverKey, sha256: TarwinNet.sha256)
     let dss = DssOption(
-      dataAck: nil, dataSequence: serverIdsn, subflowSequence: 71,
+      dataAck: nil, dataSequence: serverIdsn, subflowSequence: 1,
       dataLevelLength: 50, checksum: nil, dataFin: false)
     let body = dss.encode(ack64: false, dsn64: false)
     var optBytes: [UInt8] = [30, UInt8(2 + body.count)] + body

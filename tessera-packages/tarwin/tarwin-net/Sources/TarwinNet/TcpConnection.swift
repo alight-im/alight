@@ -621,7 +621,7 @@ public struct TcpConnection: ~Copyable {
       ae: accurate && ace & 4 != 0, mark: accurate ? .ect1 : nil)
   }
   /// Fix the data-plane constants once negotiation completed. Idempotent.
-  private mutating func armMultipath(_ p: TcpSegment) {
+  private mutating func armMultipath() {
     let outcome = multipath?.outcome ?? mpPassive?.outcome
     guard case .capable(let checksum) = outcome else { return }
     guard mpSendIdsn == 0 else { return }
@@ -634,7 +634,6 @@ public struct TcpConnection: ~Copyable {
     mpRecvTip = peerIdsn
     mpSendAcked = localIdsn
     mpPlane = MpReceivePlane(idsn: peerIdsn)
-    if multipath != nil { mpRecvBase = p.sequence &+ 1 }
   }
   /// Passive arming runs in the accepted init, not at establish — accepted
   /// connections are born established and never pass through it. The
@@ -655,7 +654,8 @@ public struct TcpConnection: ~Copyable {
   /// subflow. nil when not capable.
   private func mpDsn(forSubflowSeq seq: UInt32) -> UInt64? {
     guard mpSendIdsn != 0 else { return nil }
-    return mpSendIdsn &+ UInt64(seq &- mpSendBase)
+    let low = UInt32(truncatingIfNeeded: mpSendIdsn &+ UInt64(seq &- mpSendBase))
+    return expandDss32(UInt64(low), reference: mpSendAcked)
   }
   /// The DSS option bytes for an outgoing segment: mapping when it carries
   /// payload, always the current data acknowledgment. nil when the data
@@ -676,6 +676,9 @@ public struct TcpConnection: ~Copyable {
     let length = entry.map { Int($0.length) } ?? (payloadBytes + (fin ? 1 : 0))
     let dataFin = entry?.fin ?? fin
     let ackNow = mpDataAckOverride ?? mpRecvTip
+    // DSS subflow sequence numbers are relative to the subflow SYN, not
+    // the absolute TCP sequence numbers kept in the retransmission table.
+    let relativeSeq = seq &- mpSendBase &+ 1
     // RFC 8684 §3.3.1: when negotiated, every mapping carries the checksum
     // of its pseudo-header and covered payload. Mappings never span
     // segments in this implementation — the emitted payload IS the
@@ -683,12 +686,12 @@ public struct TcpConnection: ~Copyable {
     let checksum: UInt16? =
       mpChecksum && mapping
       ? mpDssChecksum(
-        dsn: dsn ?? 0, subflowSequence: seq, dataLevelLength: UInt16(length), payload: payload)
+        dsn: dsn ?? 0, subflowSequence: relativeSeq, dataLevelLength: UInt16(length), payload: payload)
       : nil
     let dss = DssOption(
       dataAck: ackNow,
       dataSequence: mapping ? dsn : nil,
-      subflowSequence: mapping ? seq : nil,
+      subflowSequence: mapping ? relativeSeq : nil,
       dataLevelLength: mapping ? UInt16(length) : nil,
       checksum: checksum, dataFin: mapping ? dataFin : false)
     // 64-bit widths once either space outgrows 32 bits; 32-bit otherwise.
@@ -782,15 +785,14 @@ public struct TcpConnection: ~Copyable {
     // Linearity check: the mapping must be the linear one of the first
     // subflow. A nonlinear mapping means the peer is scheduling across
     // subflows we do not have — out of scope for this plane, ignored.
-    guard ssn == p.sequence else { return }
-    let expected = mpRecvIdsn &+ UInt64(ssn &- mpRecvBase)
-    let fullDsn = flags & DssOption.flagDsn64 != 0 ? dsn : expandDss32(dsn, reference: expected)
-    guard fullDsn == expected else { return }
+    guard ssn == p.sequence &- mpRecvBase &+ 1 else { return }
+    let fullDsn = flags & DssOption.flagDsn64 != 0 ? dsn : expandDss32(dsn, reference: mpRecvTip)
+    guard UInt32(truncatingIfNeeded: fullDsn &- mpRecvIdsn) == ssn &- 1 else { return }
     guard dss.dataLevelLength != nil else { return }
     // The connection plane ingests only bytes the subflow accepted in
     // order: drops, PAWS rejects and overlaps never data-acknowledge.
     guard delta(p.sequence, rx.acknowledgement.next) == 0 else { return }
-    guard expected == mpRecvTip, let plane = mpPlane else { return }
+    guard fullDsn == mpRecvTip, let plane = mpPlane else { return }
     // First-subflow invariant: the accepted payload is exactly the mapping
     // payload, the fin its trailing position. The plane's emit is discarded
     // — the subflow's own rx window delivers these same bytes to the
@@ -798,7 +800,7 @@ public struct TcpConnection: ~Copyable {
     // path, not this one.
     var copy = plane
     if copy.receive(
-      dsn: expected, payload: p.payload, dataFin: dss.dataFin, capacity: capacity,
+      dsn: fullDsn, payload: p.payload, dataFin: dss.dataFin, capacity: capacity,
       emit: { _ in })
     {
       mpPeerFin = true
@@ -1296,7 +1298,7 @@ public struct TcpConnection: ~Copyable {
     fastOpenDelivered: Int = 0
   ) {
     if let f = flights.first, f.retries > 0 { rto = max(rto, 3_000_000_000) }
-    armMultipath(p)
+    armMultipath()
     una = acknowledged ?? next
     wl1 = p.sequence
     wl2 = p.ack
@@ -1338,6 +1340,7 @@ public struct TcpConnection: ~Copyable {
           sackNegotiated: p.options.sackPermitted)
       else { return false }
       rx = w
+      mpRecvBase = p.sequence &+ 1
       peerMss = Int(p.options.mss ?? (path.ip == 20 ? 536 : 1220))
       peerWindow = Int(p.window)
       maxPeerWindow = peerWindow
