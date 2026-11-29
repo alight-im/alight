@@ -96,7 +96,7 @@ func inspectLayout(
   _ bytes: UnsafeRawBufferPointer, target: UInt16, addressLimit: UInt64,
   finalized: Bool, requiresEntry: Bool, requiresLoaderRecords: Bool
 ) -> InspectedImage? {
-  guard bytes.count >= 64 else { return nil }
+  guard bytes.count >= 64, relocationExtent(bytes.baseAddress, bytes.count) != nil else { return nil }
   let r = ELFReader(bytes: bytes)
   let header = ImageHeader(
     magic: r.u32(0), wordClass: bytes[4], encoding: bytes[5], identVersion: bytes[6],

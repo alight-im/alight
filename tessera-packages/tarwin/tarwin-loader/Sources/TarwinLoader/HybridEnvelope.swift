@@ -7,7 +7,8 @@ public struct HybridEnvelope {
 
   public init?(_ bytes: UnsafeRawBufferPointer, descriptor: Range<Int>) {
     let p = descriptor.lowerBound
-    guard p >= 0, descriptor.upperBound <= bytes.count, descriptor.count >= 3382 else { return nil }
+    guard p >= 0, descriptor.upperBound <= bytes.count, descriptor.count >= 3382,
+      relocationExtent(bytes.baseAddress, bytes.count) != nil else { return nil }
     let r = ELFReader(bytes: bytes)
     guard r.u32(p) == 0x3147_5354 else { return nil }
     let n = Int(r.u32(p + 4))
@@ -29,15 +30,31 @@ public func nativeSigningID(
     bytes, zeros: id, omit: env.ed25519.lowerBound..<env.mldsa65.upperBound, stack: scratch)
 }
 
-/// The caller supplies disjoint scratch. The returned count excludes the
-/// unused tail; sign precisely that prefix.
+/// The caller supplies disjoint scratch. Failure leaves it unchanged.
+/// The returned count excludes the unused tail; sign precisely that prefix.
 public func nativeSigningMessage(
   _ bytes: UnsafeRawBufferPointer, notes: ImageNotes, into output: UnsafeMutableRawBufferPointer
 ) -> Int? {
   let domain: StaticString = "Tarwin native image v1"
   guard let id = notes.buildID, let train = notes.train, let target = notes.target,
     let ent = notes.entitlements,
-    output.count >= domain.utf8CodeUnitCount + 1
+    output.count >= domain.utf8CodeUnitCount + 1,
+    disjointRelocationInput(bytes, memory: output)
+  else { return nil }
+  var remaining = output.count - domain.utf8CodeUnitCount - 1
+  func account(_ range: Range<Int>, _ sized: Bool, _ remaining: inout Int) -> Bool {
+    guard range.lowerBound >= 0, range.upperBound <= bytes.count,
+      UInt32(exactly: range.count) != nil else { return false }
+    if sized {
+      guard remaining >= 4 else { return false }
+      remaining -= 4
+    }
+    guard range.count <= remaining else { return false }
+    remaining -= range.count
+    return true
+  }
+  guard account(id, false, &remaining), account(train, true, &remaining),
+    account(target, true, &remaining), account(ent, true, &remaining)
   else { return nil }
   var pos = 0
   for i in 0..<domain.utf8CodeUnitCount {
@@ -46,27 +63,20 @@ public func nativeSigningMessage(
   }
   output[pos] = 0
   pos += 1
-  func append(_ range: Range<Int>, _ sized: Bool, _ p: inout Int) -> Bool {
-    guard range.lowerBound >= 0, range.upperBound <= bytes.count,
-      UInt32(exactly: range.count) != nil
-    else { return false }
+  func append(_ range: Range<Int>, _ sized: Bool, _ p: inout Int) {
     if sized {
-      guard output.count - p >= 4 else { return false }
       for i in 0..<4 {
         output[p] = UInt8(truncatingIfNeeded: range.count >> (i * 8))
         p += 1
       }
     }
-    guard range.count <= output.count - p else { return false }
     for i in range {
       output[p] = bytes[i]
       p += 1
     }
-    return true
   }
-  guard append(id, false, &pos), append(train, true, &pos), append(target, true, &pos),
-    append(ent, true, &pos)
-  else { return nil }
+  append(id, false, &pos); append(train, true, &pos)
+  append(target, true, &pos); append(ent, true, &pos)
   return pos
 }
 

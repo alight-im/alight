@@ -183,6 +183,15 @@ private func withFileMemorySpace(
           #expect(space.faultBacking(file, page: 0) == .file)
           let missingCommit = space.commit(file, pageRange: 0..<1)
           #expect(!missingCommit && space.faultBacking(file, page: 0) == .file)
+          let pagerCommit = swapImage.withUnsafeBufferPointer { image in
+            space.commit(
+              file, pageRange: 0..<1, frameScratch: scratch,
+              compressedPool: &pool, ledger: &ledger, key: swapKey,
+              swapInput: { _ in UnsafeRawBufferPointer(image) },
+              compressedScratch: secondScratch, nonceScratch: nonceScratch,
+              pinFilePage: pin, unpinFilePage: unpin, upgradeFilePage: upgrade)
+          }
+          #expect(pagerCommit && space.faultBacking(file, page: 0) == .resident)
 
           // A read fault publishes only a read lease. Kernel writes are
           // refused until a write fault or backing-transparent write upgrades

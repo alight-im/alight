@@ -56,6 +56,14 @@ private struct TestStorageSigner: StoragePointerSigner {
 }
 
 final class LoaderRecordTests: XCTestCase {
+  func testRecordReadersRejectWrappingSnapshot() throws {
+    let directory = try XCTUnwrap(readRecords(Records().serialized()))
+    let wrapping = UnsafeRawBufferPointer(start: UnsafeRawPointer(bitPattern: UInt.max - 3), count: 4096)
+    XCTAssertNil(inspectLoaderRecords(wrapping, addressLimit: 4096))
+    XCTAssertNil(LoaderImportCursor(directory, section: wrapping))
+    XCTAssertNil(LoaderRuntimeCursor(directory, section: wrapping))
+  }
+
   func testPlainRelocationsAndBindingsRejectAliasedInputs() throws {
     let text = recordText(Array("symbol".utf8))
     var records = Records()
