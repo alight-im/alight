@@ -646,8 +646,18 @@ caps and placement answer. Missing evidence escalates only the internal
 enforcement band, never the measured state processes read; later hardware
 evidence enters through `refreshFrequencyEvidence`, which recomputes only
 that cluster's committed application and never invents a new thermal state.
-`processExited(_:)` removes the zones and poll entries of a process that
-exited.
+`processExited(_:)` removes the zones, poll entries and pressure
+subscriptions of a process that exited.
+
+When the composition pins a `ThermalPressureBroadcaster` with the space,
+the same serialized evaluation publishes the visible band to that fan-out
+after enforcement. Registration and unregistration go through
+`registerThermalPressureSubscriber` and
+`unregisterThermalPressureSubscriber`; publication only links subscribers
+into the pending ring. `drainThermalPressure(limit:send:)` runs outside the
+thermal lock under the broadcaster's own leaf lock, offers the newest state
+to a bounded batch, retries backpressured channels without starving others,
+retires gone channels immediately, and coalesces superseded transitions.
 
 - `Power.registerThermalZone(power, role, fair, serious, critical,
   staleAfter)`: a sensor driver's zone, owned by the calling process. Role
@@ -677,9 +687,11 @@ visible to readers.
 `swift test --filter PowerThermalCallTests` runs them through the real
 handle tables and resource directory; its propagation cases prove the
 machine-wide frequency-before-enforcement order and the positive-evidence
-escalation, and its benchmarks hold a sample, a state read, a registration
-with its removal, evaluation/application and the firmware-poll kernel path
-level from 16 to 4,096 zones. Nothing composes the space into a kernel yet,
+escalation, and its fan-out cases prove newest-state pressure delivery,
+coalescing, backpressure retry, exact owner teardown and unregistration.
+Its benchmarks hold a sample, a state read, a registration with its
+removal, evaluation/application and the firmware-poll kernel path level
+from 16 to 4,096 zones. Nothing composes the space into a kernel yet,
 and no `Thermal` driver exists to feed the service.
 
 The polling calls (§10.5 rule 2, bank `0x10920`, PW-112) are over

@@ -14,6 +14,7 @@ public struct KernelThermalState: ~Copyable {
     band: .critical, zoneCount: 0, skinZoneCount: 0, staleCount: 0, complete: false)
   var evaluatedAt: UInt64 = 0
   var lastPropagation: ThermalPropagationRound?
+  var lastPressurePublication: ThermalPressurePublication?
   public init(zones: consuming ThermalZones, polls: consuming ThermalPoll) {
     self.zones = zones
     self.polls = polls
@@ -35,15 +36,20 @@ public struct KernelThermalPollOutcome: Equatable {
   /// The machine-wide propagation round this poll ran after storing the
   /// evaluation: every frequency ceiling first, scheduler enforcement second.
   public let propagation: ThermalPropagationRound
+  /// What the visible evaluation did to the pinned pressure fan-out; nil
+  /// when the composition has not pinned one.
+  public let pressurePublication: ThermalPressurePublication?
   public let nextDue: UInt64?
 
   public init(
     batch: ThermalPollBatch, evaluation: ThermalZoneEvaluation,
-    propagation: ThermalPropagationRound, nextDue: UInt64?
+    propagation: ThermalPropagationRound, nextDue: UInt64?,
+    pressurePublication: ThermalPressurePublication? = nil
   ) {
     self.batch = batch
     self.evaluation = evaluation
     self.propagation = propagation
+    self.pressurePublication = pressurePublication
     self.nextDue = nextDue
   }
 }
@@ -69,27 +75,38 @@ public enum ThermalZoneChange: Equatable, Sendable {
 /// One spin lock covers the fixed zone, poll and propagation tables. It is
 /// taken with nothing else held; only the bounded non-sleeping Boot-clock,
 /// sensor, actuator and scheduler enforcement operations whose contracts this
-/// file and `PowerCallMachine` state run
-/// under it.
+/// file and `PowerCallMachine` state run under it. A second leaf lock covers
+/// the pinned pressure broadcaster. Publication takes it inside the thermal
+/// lock so the stored state, machine enforcement and subscriber publication
+/// are one evaluation; delivery takes it alone so channel writes never run
+/// under the thermal lock.
 @safe
 public struct KernelThermalSpace: ~Copyable, @unchecked Sendable {
   private let state: UnsafeMutablePointer<KernelThermalState>
   private let propagation: UnsafeMutablePointer<ThermalPropagationTable>
+  private let pressure: UnsafeMutablePointer<ThermalPressureBroadcaster>?
   private let lock = KernelSpinLock()
+  private let pressureLock = KernelSpinLock()
   /// What firmware says the machine is: skin zones count on a handheld.
   public let form: MachineForm
 
   /// `state` and `propagation` are pinned for the life of the space and
   /// reached only through it. Boot registers the propagation table's compact
   /// frequency clusters before the first evaluation; later hot-plug changes
-  /// use this space so they share the thermal serialization.
+  /// use this space so they share the thermal serialization. `pressure`, when
+  /// supplied, is the pinned System-channel pressure fan-out. It has its own
+  /// lock so channel delivery never runs under the thermal lock; publication
+  /// takes the thermal lock outside the pressure lock, and no path takes them
+  /// in the opposite order.
   // Invariant: The caller's promise above, taken once.
   public init(
     state: UnsafeMutablePointer<KernelThermalState>, form: MachineForm,
-    propagation: UnsafeMutablePointer<ThermalPropagationTable>
+    propagation: UnsafeMutablePointer<ThermalPropagationTable>,
+    pressure: UnsafeMutablePointer<ThermalPressureBroadcaster>? = nil
   ) {
     unsafe self.state = state
     unsafe self.propagation = propagation
+    unsafe self.pressure = pressure
     self.form = form
   }
 
@@ -145,6 +162,11 @@ public struct KernelThermalSpace: ~Copyable, @unchecked Sendable {
     lock.lock()
     unsafe state.pointee.polls.dropOwner(owner)
     unsafe state.pointee.zones.dropOwner(owner)
+    if let pressure = unsafe pressure {
+      pressureLock.lock()
+      unsafe pressure.pointee.dropOwner(owner)
+      pressureLock.unlock()
+    }
     lock.unlock()
   }
 
@@ -258,6 +280,99 @@ public struct KernelThermalSpace: ~Copyable, @unchecked Sendable {
     return refresh
   }
 
+  /// Offer one evaluation's visible state to the pinned pressure fan-out.
+  /// This only links subscribers into the broadcaster's pending ring; no
+  /// channel write runs here. The caller holds `lock`, so the state processes
+  /// read, machine enforcement and subscriber publication are one serialized
+  /// evaluation. The pressure lock is inside the thermal lock, never outside
+  /// it.
+  // Invariant: `pressure` is the pinned broadcaster; `pressureLock` makes
+  // the access exclusive.
+  private func publishPressure(
+    _ evaluation: ThermalZoneEvaluation, evaluatedAt: UInt64
+  ) -> ThermalPressurePublication? {
+    guard let pressure = unsafe pressure else { return nil }
+    pressureLock.lock()
+    let publication = unsafe pressure.pointee.publishChange(
+      evaluation: evaluation, evaluatedAt: evaluatedAt)
+    pressureLock.unlock()
+    return publication
+  }
+
+  /// Register one System-channel subscriber for visible thermal-pressure
+  /// changes. `owner` is the process or service whose teardown removes it;
+  /// `subscriber` is the opaque channel identity handed to the drain send
+  /// closure. Zero means no broadcaster is pinned, the fixed table is full,
+  /// an identifier is zero, or the subscriber is already live.
+  // Invariant: As for `publishPressure`; this entry does not take `lock`.
+  public func registerThermalPressureSubscriber(owner: UInt64, subscriber: UInt64) -> UInt64 {
+    guard let pressure = unsafe pressure else { return 0 }
+    pressureLock.lock()
+    let id = unsafe pressure.pointee.register(owner: owner, subscriber: subscriber)
+    pressureLock.unlock()
+    return id
+  }
+
+  /// Remove one pressure subscription with its owner's authority.
+  // Invariant: As for `registerThermalPressureSubscriber`.
+  @discardableResult
+  public func unregisterThermalPressureSubscriber(owner: UInt64, id: UInt64) -> Bool {
+    guard let pressure = unsafe pressure else { return false }
+    pressureLock.lock()
+    let removed = unsafe pressure.pointee.unregister(owner: owner, id: id)
+    pressureLock.unlock()
+    return removed
+  }
+
+  /// One live pressure subscription as an audit or test observes it.
+  // Invariant: As for `registerThermalPressureSubscriber`.
+  public func thermalPressureSubscription(id: UInt64) -> ThermalPressureSubscription? {
+    guard let pressure = unsafe pressure else { return nil }
+    pressureLock.lock()
+    let subscription = unsafe pressure.pointee.subscription(id: id)
+    pressureLock.unlock()
+    return subscription
+  }
+
+  /// The newest visible pressure state the fan-out carries.
+  // Invariant: As for `registerThermalPressureSubscriber`.
+  public var currentThermalPressureNotice: ThermalPressureNotice? {
+    guard let pressure = unsafe pressure else { return nil }
+    pressureLock.lock()
+    let notice = unsafe pressure.pointee.currentNotice
+    pressureLock.unlock()
+    return notice
+  }
+
+  /// Offer the newest visible pressure state to at most `limit` pending
+  /// subscribers. This deliberately does not take the thermal lock: channel
+  /// writes run only where the composition allows them, while `pressureLock`
+  /// keeps the ring serialized with publication. `send` is bounded and
+  /// non-sleeping and never reenters this space. Nil means no broadcaster is
+  /// pinned.
+  // Invariant: As for `registerThermalPressureSubscriber`.
+  @discardableResult
+  public func drainThermalPressure(
+    limit: Int,
+    send: (_ subscriber: UInt64, _ notice: ThermalPressureNotice) -> ThermalPressureDelivery
+  ) -> ThermalPressureBatch? {
+    guard let pressure = unsafe pressure else { return nil }
+    pressureLock.lock()
+    let batch = unsafe pressure.pointee.drain(limit: limit, send: send)
+    pressureLock.unlock()
+    return batch
+  }
+
+  /// The publication of the newest evaluation, nil before the first or when
+  /// no pressure fan-out is pinned.
+  // Invariant: As for `withZoneTable`.
+  public var pressurePublication: ThermalPressurePublication? {
+    lock.lock()
+    let publication = unsafe state.pointee.lastPressurePublication
+    lock.unlock()
+    return publication
+  }
+
   /// Run one stored evaluation through the pinned machine-wide propagation
   /// table. The table itself guarantees the §26.4 order at machine scope:
   /// every cluster's frequency ceiling is committed before any cluster's
@@ -304,11 +419,14 @@ public struct KernelThermalSpace: ~Copyable, @unchecked Sendable {
     }
     let evaluation = evaluateInForce(now: now)
     let round = propagateInForce(evaluation, machine: machine)
+    let publication = publishPressure(evaluation, evaluatedAt: now)
     unsafe state.pointee.lastPropagation = round
+    unsafe state.pointee.lastPressurePublication = publication
     let nextDue = unsafe state.pointee.polls.nextDue
     lock.unlock()
     return KernelThermalPollOutcome(
-      batch: batch, evaluation: evaluation, propagation: round, nextDue: nextDue)
+      batch: batch, evaluation: evaluation, propagation: round, nextDue: nextDue,
+      pressurePublication: publication)
   }
 
   /// Evaluate every zone at `now` for this machine's form and keep the answer
@@ -333,6 +451,7 @@ public struct KernelThermalSpace: ~Copyable, @unchecked Sendable {
     lock.lock()
     let evaluation = evaluateInForce(now: now)
     unsafe state.pointee.lastPropagation = propagateInForce(evaluation, machine: machine)
+    unsafe state.pointee.lastPressurePublication = publishPressure(evaluation, evaluatedAt: now)
     lock.unlock()
     return evaluation
   }
