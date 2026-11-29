@@ -510,6 +510,28 @@ public struct UserAddressSpace: ~Copyable {
     return nil
   }
 
+  /// §13.13 process memory accounting for ProcessInfo production. mapped is
+  /// the sum of active mapping extents, excluding guard pages because they
+  /// own no object bytes; reservations are unmapped address space and count
+  /// in neither total. resident sums the object space's committed
+  /// classification over each mapping window, so a process total is exactly
+  /// the sum of the MappingInfo.committed values its mappings report.
+  public borrowing func mappedAndResidentBytes(
+    objects: borrowing MemoryObjectSpace
+  ) -> (mapped: UInt64, resident: UInt64) {
+    var mapped: UInt64 = 0
+    var resident: UInt64 = 0
+    for i in mappings.indices where mappings[i].active {
+      mapped = addCharge(mapped, b: mappings[i].size)
+      let firstPage = Int(mappings[i].objectOffset / pageSize)
+      let lastPage = Int((mappings[i].objectOffset + mappings[i].size) / pageSize)
+      if let bytes = objects.committedBytes(mappings[i].object, pageRange: firstPage..<lastPage) {
+        resident = addCharge(resident, b: bytes)
+      }
+    }
+    return (mapped, resident)
+  }
+
   /// Dynamic placement scan: the lowest aligned gap of `size` at or above
   /// `floor` that collides with nothing — mappings (including guards) and
   /// reservations alike. The address-space randomization policy supplies
