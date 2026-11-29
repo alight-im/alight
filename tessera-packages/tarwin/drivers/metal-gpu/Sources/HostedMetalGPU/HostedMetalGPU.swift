@@ -84,6 +84,8 @@ public final class HostedMetalGPU {
   private var imports: [SurfaceKey: HostImport] = [:]
   private var usedEpochs: [SurfaceKey: UInt64] = [:]
   private var outputs: [UInt64: Output] = [:]
+  private var rendering: Set<SurfaceKey> = []
+  private var readSourceUses: [SurfaceKey: Int] = [:]
 
   public init?(device: any MTLDevice, accounting: any HostedGPUAccounting) {
     guard let queue = device.makeCommandQueue() else { return nil }
@@ -159,8 +161,7 @@ public final class HostedMetalGPU {
     let key = SurfaceKey(client: client, context: context, surface: surface)
     guard let entry = surfaces[key], !entry.retiring, entry.pending == nil, now < deadline,
       let command = MetalSurfaceCommand(bytes: bytes, grant: entry.grant),
-      command.deadline == deadline,
-      !surfaces.values.contains(where: { $0.readSource == key })
+      command.deadline == deadline, readSourceUses[key, default: 0] == 0
     else { return .notSubmitted }
 
     var readSource: SurfaceKey?
@@ -178,20 +179,31 @@ public final class HostedMetalGPU {
     if case .accepted = result {
       entry.pending = command
       entry.readSource = readSource
+      rendering.insert(key)
+      if let readSource {
+        readSourceUses[readSource, default: 0] += 1
+      }
     }
     return result
   }
 
   public func pollRenders() -> [MosaicReceipt] {
+    var completed: [(key: SurfaceKey, entry: Surface, command: MetalSurfaceCommand, receipt: MosaicReceipt)] = []
+    for key in rendering {
+      guard let entry = surfaces[key], let command = entry.pending,
+        let receipt = entry.gpu?.poll()
+      else { continue }
+      completed.append((key, entry, command, receipt))
+    }
+
     var receipts: [MosaicReceipt] = []
-    for entry in surfaces.values {
-      guard let command = entry.pending, let receipt = entry.gpu?.poll() else { continue }
-      entry.readSource = nil
+    for (key, entry, command, receipt) in completed {
+      finishRenderTracking(key, entry)
       if receipt.phase == .rendered, !entry.retiring, entry.fence.finish(receipt.serial) {
         entry.rendered = true
         receipts.append(receipt)
       } else {
-        lose(entry)
+        lose(key, entry)
         receipts.append(MosaicReceipt(.failed, command: command))
       }
     }
@@ -205,11 +217,11 @@ public final class HostedMetalGPU {
     guard let entry = surfaces[key], entry.grant.epoch == epoch else { return false }
     entry.retiring = true
     guard (entry.pending == nil || entry.rendered),
-      !surfaces.values.contains(where: { $0.readSource == key }),
+      readSourceUses[key, default: 0] == 0,
       !outputs.values.contains(where: { $0.pending?.includes(key) == true
         || $0.latched?.includes(key) == true })
     else { return false }
-    lose(entry)
+    lose(key, entry)
     entry.gpu = nil
     entry.texture = nil
     guard accounting.release(&entry.allocation, client: client) else { return false }
@@ -350,7 +362,7 @@ public final class HostedMetalGPU {
           surface.rendered = false
         } else {
           guestFailed = true
-          lose(surface)
+          lose(key, surface)
         }
       }
       failed = guestFailed
@@ -406,7 +418,20 @@ public final class HostedMetalGPU {
     return hit
   }
 
-  private func lose(_ entry: Surface) {
+  private func finishRenderTracking(_ key: SurfaceKey, _ entry: Surface) {
+    rendering.remove(key)
+    guard let source = entry.readSource else { return }
+    entry.readSource = nil
+    guard let uses = readSourceUses[source] else { return }
+    if uses == 1 {
+      readSourceUses.removeValue(forKey: source)
+    } else {
+      readSourceUses[source] = uses - 1
+    }
+  }
+
+  private func lose(_ key: SurfaceKey, _ entry: Surface) {
+    finishRenderTracking(key, entry)
     entry.retiring = true
     entry.retired = true
     entry.gpu?.revoke()
