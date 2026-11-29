@@ -456,6 +456,8 @@ public struct TcpConnection: ~Copyable {
     return rx.peek(upTo: upTo, copy: copy)
   }
   public var unacknowledged: UInt32 { next &- una }
+  /// Last serialized transport event time, for session control retries.
+  var serviceClock: UInt64 { clock }
   /// Bytes a write() would accept right now: zero when corked, shut, or
   /// the congestion/peer windows close. Session composition sizes chunk
   /// assignments by this so writes always consume their full slice —

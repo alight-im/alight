@@ -14,6 +14,13 @@ import Testing
   })
   #expect((0..<64).allSatisfy { bootInfoByte(info, offset: UInt64(96 + $0)) == UInt8($0) })
   #expect(seed[0] == 0xff && seed[65] == 0xee && seed[1..<65].allSatisfy { $0 == 0 })
+  let before = (0..<216).map { bootInfoByte(info, offset: UInt64($0)) }
+  withUnsafeMutablePointer(to: &info) { pointer in
+    let alias = UnsafeMutableRawBufferPointer(
+      start: UnsafeMutableRawPointer(pointer).advanced(by: 8), count: 64)
+    #expect(!transferBootEntropy(&pointer.pointee, seed: alias))
+  }
+  #expect((0..<216).map { bootInfoByte(info, offset: UInt64($0)) } == before)
 }
 
 @Test func bootInfoTests() {

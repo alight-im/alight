@@ -164,7 +164,14 @@ public final class NetPump {
         _ = detachSubflow(session: binding.session, connection: id)
       }
     }
-    if let (deadline, _, _) = state, let deadline {
+    var deadline = state?.0
+    if let binding = connectionSession[id], let box = sessions[binding.session],
+      box.pipe.hasPendingControl(binding.subflow),
+      let controlTime = table.withConnection(id, { $0.serviceClock })
+    {
+      deadline = deadline.map { min($0, controlTime) } ?? controlTime
+    }
+    if let deadline {
       timers.arm(id, at: deadline)
     } else {
       timers.disarm(id)
