@@ -152,21 +152,21 @@ public struct MpSendPlane {
     }
     schedulable.removeAll { $0.length <= 0 }
   }
-  /// A failed subflow never retransmits: every chunk on it that is not
-  /// fully subflow-acknowledged returns to the schedulable set ahead of
-  /// never-sent data. RFC 8684 §3.3.6 binds a mapping for the subflow's
-  /// lifetime, so only failure unbinds it. The fin, when returned,
-  /// re-arms for attachment to its replacement chunk.
+  /// A failed subflow cannot retransmit: its data not yet data-acknowledged
+  /// returns to the schedulable set ahead of never-sent data, even when
+  /// the old subflow TCP-acknowledged it. RFC 8684 §3.3.6 binds a mapping
+  /// for the subflow's lifetime, so only failure unbinds it. The fin, when
+  /// returned, re-arms for attachment to its replacement chunk.
   public mutating func subflowFailed(_ subflow: UInt64) {
     var returned: [(offset: Int, length: Int)] = []
     chunks = chunks.filter { c in
-      guard c.subflow == subflow, !c.subflowAcked else { return true }
+      guard c.subflow == subflow else { return true }
       if c.fin, dsnDelta(c.end, dataAcked) > 0 { finScheduled = false }
       // Positions the peer has already data-acknowledged need no
       // retransmission anywhere — the both-levels rule guarded them only
       // for the now-dead subflow's consistency.
       if c.payload > 0, dsnDelta(c.end, dataAcked) > 0 {
-        let start = max(c.dsn, dataAcked)
+        let start = dsnDelta(dataAcked, c.dsn) > 0 ? dataAcked : c.dsn
         let length = Int(dsnDelta(c.dsn &+ UInt64(c.payload), start))
         if length > 0 { returned.append((Int(dsnDelta(start, base)), length)) }
       }

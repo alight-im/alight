@@ -125,6 +125,59 @@ public struct SchedulerHeart<Machine: SchedulerMachine>: ~Copyable {
     return performSwitch(from: old, to: next)
   }
 
+  /// Park the running receiver and switch to the next runnable thread.
+  public mutating func waitForService(
+    _ service: UInt64, now: UInt64
+  ) -> (receiver: BootstrapCPU.Receiver, transition: SchedulerSwitch)? {
+    let old = cpu.running
+    guard let receiver = cpu.waitForService(service, now: now) else { return nil }
+    let next = cpu.select(now: now)
+    return (receiver, performSwitch(from: old, to: next))
+  }
+
+  /// Withdraw a pending receive and schedule the newly runnable thread.
+  @discardableResult
+  public mutating func withdraw(
+    _ receiver: BootstrapCPU.Receiver, now: UInt64
+  ) -> SchedulerSwitch? {
+    guard cpu.withdraw(receiver, now: now) else { return nil }
+    return dispatch(now: now)
+  }
+
+  /// Publish a synchronous call and directly switch to its waiting receiver.
+  /// The caller's scheduling context remains responsible for service time.
+  public mutating func call(
+    _ service: UInt64, waiting receiver: BootstrapCPU.Receiver, now: UInt64,
+    deliver: () -> Bool
+  ) -> BootstrapCPU.Donation? {
+    let old = cpu.running
+    guard let loan = cpu.call(service, waiting: receiver, now: now, deliver: deliver) else {
+      return nil
+    }
+    _ = performSwitch(from: old, to: cpu.running)
+    return loan
+  }
+
+  /// Deliver a reply and return directly to the caller's saved context.
+  @discardableResult
+  public mutating func reply(
+    _ loan: BootstrapCPU.Donation, now: UInt64, deliver: () -> Bool
+  ) -> Bool {
+    let old = cpu.running
+    guard cpu.reply(loan, now: now, deliver: deliver) else { return false }
+    _ = performSwitch(from: old, to: cpu.running)
+    return true
+  }
+
+  /// Revoke a loan, switching only when its receiver is still running.
+  @discardableResult
+  public mutating func revoke(_ loan: BootstrapCPU.Donation, now: UInt64) -> Bool {
+    let old = cpu.running
+    guard cpu.revoke(loan, now: now) else { return false }
+    _ = performSwitch(from: old, to: cpu.running)
+    return true
+  }
+
   public mutating func propagateQoS(_ id: UInt64, to inherited: UInt8?, now: UInt64) -> Bool {
     cpu.propagateQoS(id, to: inherited, now: now)
   }

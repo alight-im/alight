@@ -158,10 +158,10 @@ extension ELFReader {
       }
       return false
     }
-    func storeWrite(_ address: UInt64) -> Bool {
-      guard writeCount < scratch.count / 8 else { return false }
-      scratch.storeBytes(of: address, toByteOffset: writeCount * 8, as: UInt64.self)
-      writeCount += 1
+    func storeWrite(_ address: UInt64, count: inout Int) -> Bool {
+      guard count < scratch.count / 8 else { return false }
+      scratch.storeBytes(of: address, toByteOffset: count * 8, as: UInt64.self)
+      count += 1
       return true
     }
     // No other table may alter the header or a slot (including via RELR).
@@ -174,7 +174,7 @@ extension ELFReader {
       while relr.bits != 0 {
         let address = relr.take()
         if reserved.contains(address) || fieldConflict(address) || !authorized(address)
-          || !storeWrite(address)
+          || !storeWrite(address, count: &writeCount)
         { return false }
       }
     }
@@ -183,7 +183,7 @@ extension ELFReader {
       while c.pos < c.end {
         guard let h = c.take(8), !reserved.contains(u64(h)), !fieldConflict(u64(h)) else { return false }
         if k != 2 {
-          guard authorized(u64(h)), storeWrite(u64(h)) else { return false }
+          guard authorized(u64(h)), storeWrite(u64(h), count: &writeCount) else { return false }
         }
         if k == 2 {
           guard c.text() != nil else { return false }
@@ -228,8 +228,8 @@ extension ELFReader {
     if writeCount > 1 {
       for i in 1..<writeCount where write(at: i - 1) == write(at: i) { return false }
     }
-    func wordWritePresent(_ word: UInt64) -> Bool {
-      var lo = 0, hi = writeCount
+    func wordWritePresent(_ word: UInt64, count: Int) -> Bool {
+      var lo = 0, hi = count
       while lo < hi {
         let mid = lo + (hi - lo) / 2
         let v = write(at: mid)
@@ -240,7 +240,8 @@ extension ELFReader {
     }
     c = cursor(features)
     while c.pos < c.end {
-      guard let h = c.take(8), !wordWritePresent(u64(h) & ~UInt64(7)), c.text() != nil
+      guard let h = c.take(8), !wordWritePresent(u64(h) & ~UInt64(7), count: writeCount),
+        c.text() != nil
       else { return false }
     }
     return true

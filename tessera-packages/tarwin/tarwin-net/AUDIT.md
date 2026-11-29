@@ -59,7 +59,11 @@ within each section.
    endpoint writes move through the scheduler, joined subflows attach, and
    session counters are endpoint-surface totals. Multi-subflow checksum
    failure now closes the affected subflow with a TCP RST carrying MP_FAIL
-   at the exact failing DSN. Remaining: the single-subflow MP_FAIL /
+   at the exact failing DSN. A checksum failure stops further payload on
+   that subflow, but checksum validation still assumes each mapping is
+   contained in one segment; mapping-spanning reassembly and discarding
+   already buffered connection-level data after a failure remain open.
+   Remaining: the single-subflow MP_FAIL /
    infinite-mapping exchange, reverse-direction MP_FAIL handling, and
    composition teardown policy after MP_FASTCLOSE.
 9. RACK-TLP is integrated, but timestamp freshness is not tracked when

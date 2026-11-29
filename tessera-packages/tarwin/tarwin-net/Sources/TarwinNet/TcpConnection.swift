@@ -705,11 +705,13 @@ public struct TcpConnection: ~Copyable {
     {
       let flags0 = mp.body.count > 1 ? mp.body[mp.body.index(mp.body.startIndex, offsetBy: 1)] : 0
       let fullDsn =
-        flags0 & DssOption.flagDsn64 != 0 ? dsn : expandDss32(dsn, reference: mpRecvTip)
+        flags0 & DssOption.flagDsn64 != 0
+        ? dsn : expandDss32(dsn, reference: mpDataAckOverride ?? mpRecvTip)
       let expect = mpDssChecksum(
         dsn: fullDsn, subflowSequence: ssn, dataLevelLength: length, payload: Array(p.payload))
       if wired != expect {
         mpChecksumFailures.append(fullDsn)
+        mpChecksumFailed = true
         return
       }
     }
@@ -857,6 +859,9 @@ public struct TcpConnection: ~Copyable {
   /// last drain. RFC 8684 §3.7 requires MP_FAIL to name the failing
   /// segment's exact start, not a count or the receiver's ack position.
   private var mpChecksumFailures: [UInt64] = []
+  /// No later payload on this subflow is trustworthy after a checksum
+  /// failure; fallback or subflow teardown must settle it first.
+  private var mpChecksumFailed = false
   /// Drain checksum failure positions for the session integrity machine.
   mutating func drainMultipathChecksumFailures() -> [UInt64] {
     let out = mpChecksumFailures
@@ -1359,7 +1364,7 @@ public struct TcpConnection: ~Copyable {
       recent = stamp
       recentAt = now
     }
-    inputDss(p)
+    if !mpChecksumFailed || len == 0 { inputDss(p) }
     // Fallback detection facts (RFC 8684 §3.7): an acknowledgment of new
     // data that carried no DSS is evidence of a middlebox stripping
     // options — but only the session composition can judge, so the facts
@@ -1514,8 +1519,10 @@ public struct TcpConnection: ~Copyable {
     }
     updatePersist(now)
     if len > 0 {
-      _ = rx.receive(p) { _ in true }
-      if readShut { discardShutInput() }
+      if !mpChecksumFailed {
+        _ = rx.receive(p) { _ in true }
+        if readShut { discardShutInput() }
+      }
       ackPending = true
       if rx.acknowledgement.finished {
         if state == .established {

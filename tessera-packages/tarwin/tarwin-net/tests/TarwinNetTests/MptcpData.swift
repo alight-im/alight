@@ -117,6 +117,37 @@ final class MptcpDataTests: XCTestCase {
     XCTAssertNil(plane.schedule(subflow: 3, limit: 40))
   }
 
+  func testFailedSubflowReschedulesTcpAckedDataAndFin() {
+    var plane = MpSendPlane(idsn: 1000)
+    XCTAssertTrue(plane.write([1, 2, 3, 4]))
+    XCTAssertTrue(plane.writeFin())
+    let original = plane.schedule(subflow: 1, limit: 4)!
+    plane.chunkSubflowAcknowledged(dsn: original.0.dsn, subflow: 1)
+    XCTAssertTrue(plane.dataAck(1002))
+    plane.subflowFailed(1)
+    guard let retry = plane.schedule(subflow: 2, limit: 4) else {
+      return XCTFail("TCP-acknowledged data must be reinjected")
+    }
+    XCTAssertEqual(retry.0.dsn, 1002)
+    XCTAssertEqual(Array(retry.1), [3, 4])
+    XCTAssertTrue(retry.0.dataFin)
+    XCTAssertNil(plane.schedule(subflow: 2, limit: 4))
+  }
+
+  func testFailedSubflowReschedulesAcrossDsnWrap() {
+    var plane = MpSendPlane(idsn: UInt64.max - 1)
+    XCTAssertTrue(plane.write([1, 2, 3, 4]))
+    let original = plane.schedule(subflow: 1, limit: 4)!
+    plane.chunkSubflowAcknowledged(dsn: original.0.dsn, subflow: 1)
+    XCTAssertTrue(plane.dataAck(0))
+    plane.subflowFailed(1)
+    guard let retry = plane.schedule(subflow: 2, limit: 4) else {
+      return XCTFail("unacknowledged suffix must be reinjected")
+    }
+    XCTAssertEqual(retry.0.dsn, 0)
+    XCTAssertEqual(Array(retry.1), [3, 4])
+  }
+
   func testSendUnacknowledgedTipTracksSettlement() {
     var plane = MpSendPlane(idsn: 1000)
     XCTAssertNil(plane.unacknowledgedTip)
