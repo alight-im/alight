@@ -122,3 +122,95 @@ func unclassifiedNestedEvidenceFailsClosed() {
   let capabilities = compose([raw, raw])
   #expect(!capabilities.nested && capabilities.nestedArchitecture == nil)
 }
+
+private let vmxFeatureControl: UInt64 = 5
+private let vmxTrueBasic = UInt64(1) << 55
+private let vmxSecondaryActivation = UInt64(1) << 63
+private let vmcsShadowing = UInt64(1) << 46
+
+private func vmxEvidence(
+  featureControl: UInt64 = vmxFeatureControl,
+  basic: UInt64 = vmxTrueBasic,
+  primary: UInt64 = vmxSecondaryActivation,
+  secondary: UInt64 = vmcsShadowing
+) -> NestedArchitecture? {
+  NestedControlArchitectureEvidence.x64VMX(
+    vmx: true, featureControl: featureControl, basic: basic,
+    primaryControls: primary, secondaryControls: secondary)
+}
+
+@Test
+func aarch64NestedEvidenceIsExactlyNV2() {
+  #expect(
+    NestedControlArchitectureEvidence.aarch64(nv2: true) == .aarch64
+      && NestedControlArchitectureEvidence.aarch64(nv2: false) == nil)
+}
+
+@Test
+func vmxNestedEvidenceIsVmcsShadowing() {
+  #expect(vmxEvidence() == .x64VMX)
+}
+
+@Test
+func vmxNestedEvidenceFailsClosedWithoutEveryControlFact() {
+  #expect(
+    vmxEvidence(featureControl: 1) == nil
+      && vmxEvidence(basic: 0) == nil
+      && vmxEvidence(primary: 0) == nil
+      && vmxEvidence(secondary: 0) == nil
+      && NestedControlArchitectureEvidence.x64VMX(
+        vmx: false, featureControl: vmxFeatureControl, basic: vmxTrueBasic,
+        primaryControls: vmxSecondaryActivation, secondaryControls: vmcsShadowing) == nil)
+}
+
+@Test
+func svmNestedEvidenceIsTheExactSVMClosure() {
+  #expect(
+    NestedControlArchitectureEvidence.x64SVM(
+      svm: true, vmCR: 0, asidCount: 2,
+      featuresEDX: UInt64(SVMControls.requiredFeatures)) == .x64SVM)
+}
+
+@Test
+func svmNestedEvidenceFailsClosedWhenUnavailableOrPartial() {
+  let required = UInt64(SVMControls.requiredFeatures)
+  let missingNestedPaging = required & ~UInt64(SVMControls.np)
+  #expect(
+    NestedControlArchitectureEvidence.x64SVM(
+      svm: false, vmCR: 0, asidCount: 2, featuresEDX: required) == nil
+      && NestedControlArchitectureEvidence.x64SVM(
+        svm: true, vmCR: 1 << 4, asidCount: 2, featuresEDX: required) == nil
+      && NestedControlArchitectureEvidence.x64SVM(
+        svm: true, vmCR: 0, asidCount: 1, featuresEDX: required) == nil
+      && NestedControlArchitectureEvidence.x64SVM(
+        svm: true, vmCR: 0, asidCount: 2, featuresEDX: missingNestedPaging) == nil)
+}
+
+@Test
+func contradictoryOrAbsentX64NestedEvidenceIsUnclassified() {
+  func combined(vmx: Bool, svm: Bool) -> NestedArchitecture? {
+    NestedControlArchitectureEvidence.x64(
+      vmx: vmx, featureControl: vmxFeatureControl, basic: vmxTrueBasic,
+      primaryControls: vmxSecondaryActivation, secondaryControls: vmcsShadowing,
+      svm: svm, vmCR: 0, asidCount: 2,
+      svmFeaturesEDX: UInt64(SVMControls.requiredFeatures))
+  }
+  #expect(
+    combined(vmx: true, svm: false) == .x64VMX
+      && combined(vmx: false, svm: true) == .x64SVM
+      && combined(vmx: true, svm: true) == nil
+      && combined(vmx: false, svm: false) == nil)
+}
+
+@Test
+func rv64NestedEvidenceRequiresTheCompleteAugmentedHClosure() {
+  let complete = NestedControlArchitectureEvidence.RV64NestedHFactSet(
+    hypervisor: true, shcounterenw: true, shvstvala: true, shtvala: true,
+    shvstvecd: true, shvsatpa: true, shgatpa: true)
+  let missingOne = NestedControlArchitectureEvidence.RV64NestedHFactSet(
+    hypervisor: true, shcounterenw: true, shvstvala: true, shtvala: true,
+    shvstvecd: true, shvsatpa: true, shgatpa: false)
+  #expect(
+    NestedControlArchitectureEvidence.rv64(complete) == .rv64
+      && NestedControlArchitectureEvidence.rv64(missingOne) == nil)
+}
