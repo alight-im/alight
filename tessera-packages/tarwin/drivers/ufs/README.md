@@ -16,13 +16,21 @@ write protection. FUA sets the SCSI write command's FUA bit; flush uses
 SYNCHRONIZE CACHE(10) with IMMED clear. Discard is advertised only when READ
 CAPACITY(16) reports LBPME and the INQUIRY Block Limits VPD page (0xB0)
 reports nonzero UNMAP maxima; an INQUIRY the target does not implement
-(illegal request) means no provisioning, while a successful answer naming
-another page is malformed device evidence that quarantines startup. One
+(illegal request) means neither provisioning nor WRITE SAME is advertised,
+while a successful answer naming another page is malformed device evidence
+that quarantines startup. One
 UNMAP(10) command carries one block descriptor of at most
 `maxDiscardBlocks` (the reported maximum LBA count); its 24-byte parameter
 list is written into the private control slice of the command page before
 publication, never a client buffer, and the anchor bit stays clear. Split
-larger requests above this layer. Write-zeroes, zoned and atomic commands
+larger requests above this layer. A nonzero Block Limits maximum WRITE SAME
+length is a block-zeroing cap named `maxZeroBlocks`. Zero reports no bound,
+not a refusal, so support then requires explicit evidence: the Logical Block
+Provisioning page's WRITE SAME(16) bit when logical-block provisioning is
+present, otherwise REPORT SUPPORTED OPERATION CODES for opcode 0x93. Such an
+unbounded command uses the interoperable fallback cap of 65,535 blocks. One
+WRITE SAME(16) command sets NDOB, so the device writes zero logical blocks
+with no data-out transfer or client DMA at all. Zoned and atomic commands
 are not advertised. Up to 32 nonoverlapping, dword-aligned segments
 of up to 256 KiB fit in the private PRD table. Epoch, range, directional grants
 and exact byte count are checked before ringing the doorbell. A residual
