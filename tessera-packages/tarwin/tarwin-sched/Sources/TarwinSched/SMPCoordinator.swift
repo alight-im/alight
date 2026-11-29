@@ -144,6 +144,63 @@ public enum SchedulerDeadlineMutationOutcome: Equatable, Sendable {
   case rejected(SchedulerDeadlineRejection)
 }
 
+/// Why one resident thread did not leave the processor being evacuated.
+public enum SchedulerEvacuationFailure: Equatable, Sendable {
+  /// Running, receiving, serving or lending its scheduling context: the
+  /// thread cannot be captured as run-queue state. A running thread is
+  /// quiesced by its own processor before the evacuation is retried; the
+  /// donation states end with the synchronous operation that holds them.
+  case notMigratable
+  /// The placement facts the composition answered were not a valid job.
+  case invalidPlacement
+  /// No online CPU may take the thread under section 12.6.
+  case noEligibleCPU
+  /// Capturing the exact run-queue state failed.
+  case snapshotFailed
+  /// The architecture declined ownership of the machine frame on the
+  /// destination, or the queue transfer failed and was rolled back.
+  case migrationFailed(from: Int, to: Int)
+}
+
+public enum SchedulerEvacuationRejection: Equatable, Sendable {
+  case invalidConfiguration
+  /// The processor is still in placement. Evacuation is exact only against
+  /// a processor already taken offline, so that no wake lands behind the
+  /// threads leaving it.
+  case cpuOnline(cpu: Int)
+}
+
+/// What one evacuation pass did. `remaining` counts the residents that did
+/// not move, whatever the reason; `firstFailure` names the first of them.
+/// `scanIncomplete` means the caller's storage could not name every
+/// resident: the pass migrated what it scanned, and calling again continues
+/// exactly, because every migrated thread is gone from the queue.
+public struct SchedulerEvacuationReport: Equatable, Sendable {
+  public var migrated = 0
+  public var remaining = 0
+  public var scanIncomplete = false
+  /// Thread identity of the first resident that did not move; zero when
+  /// every scanned resident migrated.
+  public var firstFailureThread: UInt64 = 0
+  public var firstFailure: SchedulerEvacuationFailure?
+
+  public init() {}
+
+  @_semantics("tarwin.context.any")
+  mutating func noteFailure(_ thread: UInt64, _ failure: SchedulerEvacuationFailure) {
+    remaining += 1
+    if firstFailure == nil {
+      firstFailureThread = thread
+      firstFailure = failure
+    }
+  }
+}
+
+public enum SchedulerEvacuationOutcome: Equatable, Sendable {
+  case report(SchedulerEvacuationReport)
+  case rejected(SchedulerEvacuationRejection)
+}
+
 /// SMP wake-time load balancing composition. The coordinator owns neither
 /// the per-CPU hearts nor their machine frames. Its exact contract is the
 /// section 12.8 wake routing order: read the sleeping or suspended thread's
@@ -1718,6 +1775,148 @@ public struct SchedulerSMPCoordinator<Machine: SchedulerMachine & ~Copyable>: ~C
     if sawCandidate { return balanceRejection(deferredRejection ?? .noUsefulMigration) }
     if let firstDonor { return balanceRejection(.noMigratableThread(cpu: firstDonor)) }
     return balanceRejection(.noBalancingCandidate)
+  }
+
+  /// Move every migratable resident thread off a processor already taken
+  /// out of placement, each to the CPU section 12.6 chooses for it among
+  /// the survivors (section 12.8). The scan names the residents into the
+  /// caller's fixed storage first, because migration compacts the queue it
+  /// leaves; each thread is then captured, preflighted and transferred by
+  /// exactly the migration contract of a wake, except that its state is
+  /// preserved rather than woken: a sleeping thread sleeps on with the
+  /// deadline it had, a suspended thread stays suspended, a ready thread
+  /// becomes runnable on the destination. The scan costs one pass over the
+  /// resident prefix of the one queue; each migration costs what a wake
+  /// migration costs, however large the machine is.
+  ///
+  /// Running, receiving and serving threads and threads whose scheduling
+  /// context is on loan cannot be captured and stay: the report counts them
+  /// and names the first. So does a thread no online CPU may take. The
+  /// caller re-enters the operation after quiescing the running thread or
+  /// when the donation ends; because every migrated thread is gone from the
+  /// queue, a repeated pass continues exactly where the last one stopped.
+  /// `didMigrate` is called under the composition lock with each thread
+  /// that moved, its source and its destination, so the composition can
+  /// update its own residence records and tell the processors involved.
+  // Invariant: `cpus` is the buffer the initializer validated; its caller
+  // keeps it and every heart it names alive and serialized under the
+  // scheduler composition lock for the coordinator's lifetime.
+  // `environments.count == cpus.count` and `cpu` being one of `cpus.indices`
+  // are checked first; every destination is an index `selectWakeDestination`
+  // returned. `storage` is writable for its whole count.
+  @_semantics("tarwin.context.any")
+  public borrowing func evacuateOfflineCPU(
+    _ cpu: Int, now: UInt64,
+    environments: UnsafeBufferPointer<SchedulerCPUEnvironment>,
+    ledger: inout DeadlineClusterLedger,
+    threads storage: UnsafeMutableBufferPointer<UInt64>,
+    placement: (UInt64, BootstrapCPU.Migration) -> SchedulerThreadPlacement,
+    migrateMachineFrame: (UInt64, Int, Int) -> Bool,
+    didMigrate: (UInt64, Int, Int) -> Void
+  ) -> SchedulerEvacuationOutcome {
+    guard unsafe cpus.indices.contains(cpu), unsafe environments.count == cpus.count
+    else { return .rejected(.invalidConfiguration) }
+    guard unsafe !environments[cpu].online else { return .rejected(.cpuOnline(cpu: cpu)) }
+    board.setOnline(slot: Int(cpuSlot[cpu]), false)
+
+    var report = SchedulerEvacuationReport()
+    var scanned = 0
+    unsafe cpus[cpu].heart.pointee.forEachOccupiedSlot { id in
+      guard scanned < storage.count else {
+        report.scanIncomplete = true
+        return
+      }
+      unsafe storage[scanned] = id
+      scanned += 1
+    }
+
+    let sourceCapacity = unsafe ledger.capacityPpb(of: cpus[cpu].cluster) ?? 0
+    for position in 0..<scanned {
+      let thread = unsafe storage[position]
+      let residence = unsafe cpus[cpu].heart.pointee.residence(of: thread)
+      guard residence != .absent else { continue }
+      // A thread the queue cannot capture as run-queue state — running,
+      // receiving, serving or lending its scheduling context to a
+      // synchronous-IPC server — does not move; the report names it.
+      guard let capture = unsafe cpus[cpu].heart.pointee.migrationSnapshot(thread, now: now)
+      else {
+        report.noteFailure(thread, .notMigratable)
+        continue
+      }
+      let threadPlacement = placement(thread, capture)
+      guard threadPlacement.job != 0 else {
+        report.noteFailure(thread, .invalidPlacement)
+        continue
+      }
+      // The run queue applies section 25.8's sibling rule at dispatch from
+      // the job recorded here; the record travels with the thread's queue
+      // state, so it is made exact before the authoritative capture.
+      guard unsafe cpus[cpu].heart.pointee.assignJob(thread, job: threadPlacement.job),
+        let recaptured = unsafe cpus[cpu].heart.pointee.migrationSnapshot(thread, now: now)
+      else {
+        report.noteFailure(thread, .snapshotFailed)
+        continue
+      }
+      var chosen = unsafe selectWakeDestination(
+        WakeQuery(
+          thread: thread, source: cpu, now: now, job: threadPlacement.job,
+          requiredFeatures: threadPlacement.requiredFeatures,
+          demand: threadPlacement.demand,
+          qos: recaptured.effectiveSchedulingClass, jobUsedPpb: threadPlacement.jobUsedPpb,
+          jobLimitPpb: threadPlacement.jobLimitPpb, entitled: threadPlacement.entitled,
+          migration: recaptured, relaxSiblingRule: false),
+        environments: environments, ledger: ledger)
+      if chosen == nil {
+        chosen = unsafe selectWakeDestination(
+          WakeQuery(
+            thread: thread, source: cpu, now: now, job: threadPlacement.job,
+            requiredFeatures: threadPlacement.requiredFeatures,
+            demand: threadPlacement.demand,
+            qos: recaptured.effectiveSchedulingClass, jobUsedPpb: threadPlacement.jobUsedPpb,
+            jobLimitPpb: threadPlacement.jobLimitPpb, entitled: threadPlacement.entitled,
+            migration: recaptured, relaxSiblingRule: true),
+          environments: environments, ledger: ledger)
+      }
+      guard let destination = chosen else {
+        report.noteFailure(thread, .noEligibleCPU)
+        continue
+      }
+      // An offline CPU is never a destination candidate, so the choice is
+      // never the source; suspended threads have no machine frame to move.
+      let movesMachineFrame = residence == .sleeping || residence == .ready
+      if movesMachineFrame && !migrateMachineFrame(thread, cpu, destination) {
+        report.noteFailure(thread, .migrationFailed(from: cpu, to: destination))
+        continue
+      }
+      let reservation = recaptured.realtimeReservationPpb
+      let destinationCapacity = unsafe ledger.capacityPpb(of: cpus[destination].cluster) ?? 0
+      guard unsafe cpus[cpu].heart.pointee.exportMigration(recaptured, now: now) else {
+        if movesMachineFrame { _ = migrateMachineFrame(thread, destination, cpu) }
+        report.noteFailure(thread, .migrationFailed(from: cpu, to: destination))
+        continue
+      }
+      guard unsafe cpus[destination].heart.pointee.importMigration(
+        recaptured, now: now, jobUsedPpb: threadPlacement.jobUsedPpb,
+        jobLimitPpb: threadPlacement.jobLimitPpb, entitled: threadPlacement.entitled,
+        clusterCapacityPpb: destinationCapacity,
+        arrivingFrom: cpus[cpu].heart.pointee.cpuIdentity) != nil
+      else {
+        _ = unsafe cpus[cpu].heart.pointee.importMigration(
+          recaptured, now: now, jobUsedPpb: threadPlacement.jobUsedPpb,
+          jobLimitPpb: threadPlacement.jobLimitPpb, entitled: threadPlacement.entitled,
+          clusterCapacityPpb: sourceCapacity)
+        if movesMachineFrame { _ = migrateMachineFrame(thread, destination, cpu) }
+        report.noteFailure(thread, .migrationFailed(from: cpu, to: destination))
+        continue
+      }
+      if reservation != 0 {
+        _ = unsafe ledger.move(
+          reservation, from: cpus[cpu].cluster, to: cpus[destination].cluster)
+      }
+      report.migrated += 1
+      didMigrate(thread, cpu, destination)
+    }
+    return .report(report)
   }
 
 }
