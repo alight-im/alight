@@ -35,3 +35,19 @@ public struct DebugQEMUFixedGeneration: Equatable {
     return Self(low: word(224), high: word(232))
   }
 }
+
+/// Serialize a debug handoff after independently selecting that profile.
+/// The caller validates `info`, including security state 2, before publication.
+public func bootInfoByte(
+  _ info: BootInfo, debugGeneration: DebugQEMUFixedGeneration, offset: UInt64
+) -> UInt8 {
+  if offset == 7 { return DebugQEMUFixedGeneration.revision }
+  let value: UInt64
+  switch offset {
+  case 216..<224: value = DebugQEMUFixedGeneration.label
+  case 224..<232: value = debugGeneration.low
+  case 232..<240: value = debugGeneration.high
+  default: return bootInfoByte(info, offset: offset)
+  }
+  return UInt8(truncatingIfNeeded: value >> ((offset & 7) * 8))
+}

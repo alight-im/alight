@@ -180,8 +180,11 @@ public struct SchedulerHeart<Machine: SchedulerMachine>: ~Copyable {
     return true
   }
 
+  /// Apply an inherited class and immediately reconsider the running thread.
   public mutating func propagateQoS(_ id: UInt64, to inherited: UInt8?, now: UInt64) -> Bool {
-    cpu.propagateQoS(id, to: inherited, now: now)
+    guard cpu.propagateQoS(id, to: inherited, now: now) else { return false }
+    _ = dispatch(now: now)
+    return true
   }
 
   @discardableResult

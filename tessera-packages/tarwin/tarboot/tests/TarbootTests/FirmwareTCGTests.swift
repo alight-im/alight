@@ -32,6 +32,7 @@ import Testing
     let protocolTable: UnsafeRawPointer
     let firmwareLog: UnsafeMutableRawPointer
     let storage: UnsafeMutableRawPointer
+    let archive: UnsafeMutableRawPointer
     var maps = 0
     var exits = 0
   }
@@ -42,7 +43,8 @@ import Testing
   @Test func capturedLogSurvivesRejectedAliasedExit() {
     let log = UnsafeMutableRawPointer.allocate(byteCount: 4096, alignment: 4096)
     let storage = UnsafeMutableRawPointer.allocate(byteCount: 8192, alignment: 4096)
-    defer { log.deallocate(); storage.deallocate() }
+    let archiveMemory = UnsafeMutableRawPointer.allocate(byteCount: 12288, alignment: 4096)
+    defer { log.deallocate(); storage.deallocate(); archiveMemory.deallocate() }
     log.initializeMemory(as: UInt8.self, repeating: 0, count: 4096)
     storage.initializeMemory(as: UInt8.self, repeating: 0xa5, count: 8192)
     let spec = Array("Spec ID Event03".utf8) + [0] + [0,0,0,0,0,2,0,2,1,0,0,0,11,0,32,0,0]
@@ -77,8 +79,8 @@ import Testing
     }
     let allocate: @convention(c) (UInt32, UInt32, UInt, UnsafeMutablePointer<UInt64>) -> UInt = {
       _, _, count, address in
-      guard (count == 1 || count == 2), let fixture = captureFixture else { return 1 }
-      address.pointee = UInt64(UInt(bitPattern: fixture.pointee.storage))
+      guard (1...3).contains(count), let fixture = captureFixture else { return 1 }
+      address.pointee = UInt64(UInt(bitPattern: count == 3 ? fixture.pointee.archive : fixture.pointee.storage))
       return 0
     }
     let release: @convention(c) (UInt64, UInt) -> UInt = { _, _ in 0 }
@@ -125,7 +127,9 @@ import Testing
             s.storeBytes(of: UInt(2), toByteOffset: 104, as: UInt.self)
             s.storeBytes(of: entries.baseAddress!, toByteOffset: 112, as: UnsafeMutableRawPointer.self)
             header(s, 0x5453_5953_2049_4249)
-            var fixture = CaptureFixture(protocolTable: UnsafeRawPointer(t.baseAddress!), firmwareLog: log, storage: storage)
+            var fixture = CaptureFixture(
+              protocolTable: UnsafeRawPointer(t.baseAddress!), firmwareLog: log, storage: storage,
+              archive: archiveMemory)
             withUnsafeMutablePointer(to: &fixture) { fixturePointer in
               captureFixture = fixturePointer
               defer { captureFixture = nil }
@@ -135,7 +139,8 @@ import Testing
                 regions.withUnsafeMutableBufferPointer { view in
                   guard var fw = FirmwareBootServices(image: s.baseAddress!, system: s.baseAddress!),
                     let pages = fw.reserveLoaderPages(1),
-                    let handoff = fw.reserveLoaderPages(2) else {
+                    let handoff = fw.reserveLoaderPages(2),
+                    let archivePages = fw.reserveLoaderPages(3) else {
                     Issue.record("invalid firmware fixture")
                     return
                   }
@@ -145,6 +150,52 @@ import Testing
                     archive: handoff, archiveBytes: 1)
                   #expect(!handedOff)
                   #expect(Array(UnsafeRawBufferPointer(start: storage, count: 8192)) == beforeHandoff)
+                  let owned = [
+                    FirmwareRegion(base: handoff.base, length: handoff.length, type: 2, attributes: 8),
+                    FirmwareRegion(base: archivePages.base, length: archivePages.length, type: 2, attributes: 8),
+                    FirmwareRegion(base: UInt64(UInt(bitPattern: log)), length: 4096, type: 4, attributes: 8),
+                  ].sorted { $0.base < $1.base }
+                  var info = emptyBootInfo()
+                  info.year = 26; info.month = 11; info.week = 1; info.rsdp = 4096
+                  info.logAddress = UInt64(UInt(bitPattern: log)); info.logSize = 64
+                  let fixed = DebugQEMUFixedGeneration(low: 1, high: 2)!
+                  let handoffBase = handoff.base
+                  let archiveBase = archivePages.base
+                  owned.withUnsafeBufferPointer { regions in
+                    let short = writeHandoff(info, regions: regions, storage: handoff,
+                      archive: archivePages, archiveBytes: 1, mapCapacity: 31)
+                    #expect(!short)
+                    var invalid = info
+                    invalid.month = 0
+                    let invalidInfo = writeHandoff(invalid, regions: regions, storage: handoff,
+                      archive: archivePages, archiveBytes: 1)
+                    let invalidDebug = writeHandoff(info, regions: regions, storage: handoff,
+                      archive: archivePages, archiveBytes: 1, debugFixedGeneration: fixed)
+                    #expect(!invalidInfo && !invalidDebug)
+                    for address in [handoffBase, archiveBase, UInt64(4096)] {
+                      var badLog = info
+                      badLog.logAddress = address
+                      let result = writeHandoff(badLog, regions: regions, storage: handoff,
+                        archive: archivePages, archiveBytes: 1)
+                      #expect(!result)
+                    }
+                    #expect(Array(UnsafeRawBufferPointer(start: storage, count: 8192)) == beforeHandoff)
+                    let normal = writeHandoff(info, regions: regions, storage: handoff,
+                      archive: archivePages, archiveBytes: 1)
+                    #expect(normal)
+                    let block = UnsafeRawBufferPointer(start: storage, count: 4096)
+                    let handoffMap = UnsafeRawBufferPointer(start: storage.advanced(by: 4096), count: 4096)
+                    #expect(readHandoff(block: block, at: handoffBase, map: handoffMap,
+                      at: handoffBase + 4096) != nil)
+                    info.security = 2
+                    let debug = writeHandoff(info, regions: regions, storage: handoff,
+                      archive: archivePages, archiveBytes: 1, debugFixedGeneration: fixed)
+                    #expect(debug)
+                    #expect(readFixedDebugQEMUHandoff(block: block, at: handoffBase, map: handoffMap,
+                      at: handoffBase + 4096)?.generation == fixed)
+                    #expect(readHandoff(block: block, at: handoffBase, map: handoffMap,
+                      at: handoffBase + 4096) == nil)
+                  }
                   var archive: UInt8 = 1
                   let measured = withUnsafeBytes(of: &archive) { input in
                     fw.measureBootSet(input, configuration: input)
