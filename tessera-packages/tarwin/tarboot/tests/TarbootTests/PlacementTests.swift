@@ -40,12 +40,36 @@ import Testing
 #if arch(arm64) || (arch(x86_64) && TARBOOT_EFI_PE_COFF)
   nonisolated(unsafe) private var rngTable: UnsafeRawPointer?
   @Test func failedFirmwareSeedIsNeverPublished() {
+    var scratch = [UInt](repeating: 0, count: 64)
+    func seed(_ locate: LocateProtocol?, handles: LocateHandles? = nil,
+      protocolFor: HandleProtocol? = nil, into bytes: UnsafeMutableRawBufferPointer) -> Bool {
+      scratch.withUnsafeMutableBytes {
+        FirmwareRNG.readSeed(locate, handles: handles, protocolFor: protocolFor, scratch: $0, into: bytes)
+      }
+    }
+    func word(_ locate: LocateProtocol?, handles: LocateHandles? = nil,
+      protocolFor: HandleProtocol? = nil) -> UInt64? {
+      scratch.withUnsafeMutableBytes {
+        FirmwareRNG.readWord(locate, handles: handles, protocolFor: protocolFor, scratch: $0)
+      }
+    }
     let forbidden: LocateProtocol = { _, _, _ in
       preconditionFailure("invalid output must not call firmware")
     }
     let wrapping = UnsafeMutableRawBufferPointer(
       start: UnsafeMutableRawPointer(bitPattern: UInt.max - 31), count: 64)
-    #expect(!FirmwareRNG.readSeed(forbidden, into: wrapping))
+    #expect(!seed(forbidden, into: wrapping))
+    scratch.withUnsafeMutableBytes {
+      #expect(!FirmwareRNG.readSeed(forbidden, scratch: $0,
+        into: .init(rebasing: $0.prefix(64))))
+    }
+    var validOutput = [UInt8](repeating: 0xa5, count: 64)
+    let wrappingScratch = UnsafeMutableRawBufferPointer(
+      start: UnsafeMutableRawPointer(bitPattern: UInt.max - 7), count: 16)
+    validOutput.withUnsafeMutableBytes {
+      #expect(!FirmwareRNG.readSeed(forbidden, scratch: wrappingScratch, into: $0))
+    }
+    #expect(validOutput.allSatisfy { $0 == 0xa5 })
     let locate: LocateProtocol = { id, _, out in
       precondition(id.load(as: UInt64.self) == 0x433d_eade_3152_bca5)
       out.pointee = rngTable
@@ -65,7 +89,7 @@ import Testing
       rngTable = UnsafeRawPointer(raw.baseAddress!)
       defer { rngTable = nil }
       storage.withUnsafeMutableBytes { bytes in
-        let result = FirmwareRNG.readSeed(locate, into: .init(rebasing: bytes[1...64]))
+        let result = seed(locate, into: .init(rebasing: bytes[1...64]))
         #expect(!result)
       }
     }
@@ -83,7 +107,7 @@ import Testing
       raw.storeBytes(of: refusedWord, toByteOffset: 8, as: RandomBytes.self)
       rngTable = UnsafeRawPointer(raw.baseAddress!)
       defer { rngTable = nil }
-      #expect(FirmwareRNG.readWord(locate) == nil)
+      #expect(word(locate) == nil)
     }
     let hmacWord: RandomBytes = { _, algorithm, count, output in
       precondition(count == 8)
@@ -98,7 +122,7 @@ import Testing
       raw.storeBytes(of: hmacWord, toByteOffset: 8, as: RandomBytes.self)
       rngTable = UnsafeRawPointer(raw.baseAddress!)
       defer { rngTable = nil }
-      #expect(FirmwareRNG.readWord(locate) == 0x5555_5555_5555_5555)
+      #expect(word(locate) == 0x5555_5555_5555_5555)
     }
     if #available(macOS 26, *) {
       let handles: LocateHandles = { kind, _, _, length, out in
@@ -126,14 +150,42 @@ import Testing
         rngTable = UnsafeRawPointer(raw.baseAddress!)
         defer { rngTable = nil }
         storage.withUnsafeMutableBytes { bytes in
-          #expect(FirmwareRNG.readSeed(nil, handles: handles, protocolFor: lookup,
+          #expect(seed(nil, handles: handles, protocolFor: lookup,
             into: .init(rebasing: bytes[1...64])))
         }
-        #expect(FirmwareRNG.readWord(locate) == 0x0706_0504_0302_0100)
-        #expect(FirmwareRNG.readWord(nil, handles: handles, protocolFor: lookup)
+        #expect(word(locate) == 0x0706_0504_0302_0100)
+        #expect(word(nil, handles: handles, protocolFor: lookup)
           == 0x0706_0504_0302_0100)
       }
       #expect(storage == [127] + (0..<64).map(UInt8.init) + [127])
+      let many: LocateHandles = { _, _, _, length, out in
+        guard length.pointee >= 40 * 8 else { return 1 }
+        for i in 0..<40 { out.storeBytes(of: UInt(i + 1), toByteOffset: i * 8, as: UInt.self) }
+        length.pointee = 40 * 8
+        return 0
+      }
+      let last: HandleProtocol = { handle, _, out in
+        guard UInt(bitPattern: handle) == 40 else { return 1 }
+        out.pointee = rngTable
+        return 0
+      }
+      table.withUnsafeMutableBytes { raw in
+        raw.storeBytes(of: fill, toByteOffset: 8, as: RandomBytes.self)
+        rngTable = UnsafeRawPointer(raw.baseAddress!)
+        defer { rngTable = nil }
+        storage.withUnsafeMutableBytes { bytes in
+          #expect(seed(nil, handles: many, protocolFor: last, into: .init(rebasing: bytes[1...64])))
+        }
+        #expect(word(nil, handles: many, protocolFor: last) == 0x0706_0504_0302_0100)
+        var small = [UInt](repeating: 0, count: 32)
+        storage.withUnsafeMutableBytes { bytes in
+          small.withUnsafeMutableBytes { short in
+            #expect(!FirmwareRNG.readSeed(nil, handles: many, protocolFor: last, scratch: short,
+              into: .init(rebasing: bytes[1...64])))
+          }
+        }
+        #expect(storage[1...64].allSatisfy { $0 == 0 })
+      }
     }
   }
 #endif

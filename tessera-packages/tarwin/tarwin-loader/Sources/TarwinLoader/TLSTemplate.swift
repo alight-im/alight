@@ -20,7 +20,8 @@ public enum ImageTLS: Sendable {
 public func inspectImageTLS(_ image: InspectedImage, file: UnsafeRawBufferPointer) -> ImageTLS? {
   let headers = image.programHeaders
   guard file.count >= 64, headers.lowerBound >= 64, headers.upperBound <= file.count,
-    headers.count > 0, headers.count % 56 == 0
+    headers.count > 0, headers.count % 56 == 0,
+    relocationExtent(file.baseAddress, file.count) != nil
   else { return nil }
   let reader = ELFReader(bytes: file)
   var template: ImageTLSTemplate?

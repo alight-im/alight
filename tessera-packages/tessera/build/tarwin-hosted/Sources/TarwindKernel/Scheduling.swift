@@ -117,7 +117,8 @@ extension CallContext {
   }
 }
 
-/// Map a scheduler-owned dispatch key; exhausted deadline budgets demote normally.
+/// Map a scheduler-owned dispatch key to a host policy. The realtime mapping
+/// is only a host hint; it does not enforce Tarwin's per-period budget.
 public func hostedSchedulingPolicy(_ key: DispatchKey, periodNanos: UInt64 = 0) -> HostSchedulingPolicy {
   switch key.effective() {
   case SchedClass.deadline:
@@ -130,15 +131,26 @@ public func hostedSchedulingPolicy(_ key: DispatchKey, periodNanos: UInt64 = 0) 
   }
 }
 
-/// Apply on every scheduler class/budget transition, not on each gate call.
+/// Failure to apply a scheduler policy to a hosted worker.
+public enum HostedSchedulingChangeError: Error, Equatable, Sendable {
+  /// The host cannot enforce Tarwin's per-period deadline budget.
+  case deadlineUnsupported
+}
+
+/// Apply a non-deadline scheduler class transition to a hosted worker.
+/// An unexhausted deadline cannot be enforced by the host policy.
 public func applyHostedSchedulingChange(_ key: DispatchKey, to thread: HostThread, periodNanos: UInt64 = 0) throws {
+  guard key.effective() != SchedClass.deadline else {
+    throw HostedSchedulingChangeError.deadlineUnsupported
+  }
   try thread.apply(hostedSchedulingPolicy(key, periodNanos: periodNanos))
 }
 
 /// Machine edge of the hosted CPU. XNU owns host-thread frames and performs
 /// the dispatch itself (HS-010); therefore save, restore and idle have no
 /// layer-zero frame operation here. The heart still orders every Tarwin state
-/// transition, while QoS/deadline state is translated to host policy.
+/// transition, while ordinary QoS is translated to host policy. Hosted
+/// deadline admission remains unsupported.
 struct HostedSchedulerMachine: SchedulerMachine {
   func save(thread: UInt64) {}
   func restore(thread: UInt64) {}

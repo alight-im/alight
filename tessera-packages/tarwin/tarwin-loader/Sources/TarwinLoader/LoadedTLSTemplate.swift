@@ -22,7 +22,8 @@ func loadedTLSInitializer(
   _ template: ImageTLSTemplate, image: InspectedImage, file: UnsafeRawBufferPointer,
   relocatedImage: UnsafeRawBufferPointer
 ) -> UnsafeRawBufferPointer? {
-  guard case .template(let actual) = inspectImageTLS(image, file: file),
+  guard relocationExtent(relocatedImage.baseAddress, relocatedImage.count) != nil,
+    case .template(let actual) = inspectImageTLS(image, file: file),
     actual.fileRange == template.fileRange, actual.imageAddress == template.imageAddress,
     actual.memoryBytes == template.memoryBytes, actual.alignment == template.alignment,
     var loads = ImageLoadCursor(image, file: file, addressLimit: UInt64(relocatedImage.count))

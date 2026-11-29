@@ -415,6 +415,49 @@ private func withFileMemorySpace(
   }
 }
 
+@Test func sharedFileDecommitUsesExclusivePagerLeasesAndZerosTheFile() {
+  withFileMemorySpace { space in
+    var pager = MockFilePager(fileBytes: [UInt8](repeating: 0x37, count: 8192))
+    defer { pager.deallocateFrames() }
+    var denySecondPage = true
+    let pin: FilePagePin = { object, offset, validBytes, pageSize, write in
+      if denySecondPage && offset == 4096 {
+        return FilePageLease(token: 0, physical: 0)
+      }
+      return pager.pin(
+        object: object, offset: offset, validBytes: validBytes, pageSize: pageSize, write: write)
+    }
+    let unpin: FilePageUnpin = { token, dirty in pager.unpin(token, dirty) }
+    let upgrade: FilePageUpgrade = { token in pager.upgrade(token) }
+    guard let file = space.create(kind: .file, pages: 2, fileObject: 7, fileSize: 8192),
+      let window = space.sliceShared(file, offset: 1, count: 1)
+    else {
+      Issue.record("file object and shared window")
+      return
+    }
+    let sealed = space.seal(window)
+    let sealBlocked = space.decommit(
+      file, pageRange: 0..<2, pinFilePage: pin, unpinFilePage: unpin, upgradeFilePage: upgrade)
+    let windowDestroyed = space.destroy(window)
+    #expect(sealed && !sealBlocked && windowDestroyed && pager.leases.isEmpty)
+
+    let failed = space.decommit(
+      file, pageRange: 0..<2, pinFilePage: pin, unpinFilePage: unpin, upgradeFilePage: upgrade)
+    #expect(!failed && pager.leases.count == 1)
+    #expect(pager.fileBytes[0] == 0x37 && pager.fileBytes[4096] == 0x37)
+    denySecondPage = false
+    let first = space.decommit(
+      file, pageRange: 0..<1, pinFilePage: pin, unpinFilePage: unpin, upgradeFilePage: upgrade)
+    #expect(first && pager.fileBytes[0] == 0 && pager.fileBytes[4096] == 0x37)
+    let second = space.decommit(
+      file, pageRange: 1..<2, pinFilePage: pin, unpinFilePage: unpin, upgradeFilePage: upgrade)
+    #expect(second && pager.fileBytes.allSatisfy { $0 == 0 })
+    #expect(pager.leases.isEmpty)
+    let destroyed = space.destroy(file)
+    #expect(destroyed)
+  }
+}
+
 @Test func volatileFileLeasesReclaimWithoutReportingFileDataLoss() {
   withFileMemorySpace { space in
     var pager = MockFilePager(fileBytes: [UInt8](repeating: 0, count: 8192))

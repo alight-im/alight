@@ -62,7 +62,9 @@ or a hardware display driver.
 
 `TARBOOT_TEST_RNG=1 bash run.sh` attaches a host-backed virtio entropy device
 and requests a 64-byte seed with EFI RNG's RAW algorithm. Placement draws use
-separate default RNG words. The virtual window must fit all 2^18 aligned starts;
+separate named SP 800-90 DRBG words. Provider discovery uses caller-owned
+scratch and fails if it cannot hold the firmware's complete handle list.
+The virtual window must fit all 2^18 aligned starts;
 the physical draw weights validated writable, write-back conventional descriptors
 by the number of fitting starts, rejecting modulo bias and unavailable candidates.
 Only successful EFI AllocateAddress acquires the exact physical extent. The
