@@ -81,11 +81,39 @@ bytes without holding an image in memory. `pack` refuses incomplete
 `*.partial` objects, non-regular publication entries and directories whose
 `TRAIN-A.MAN` is not one decodable train manifest.
 
+
+## Train release metadata
+
+`tarwin-package-pack metadata` produces the small canonical object release
+automation publishes beside the archive (`TRM1`, documented at the top of
+`TrainReleaseMetadata.swift`): the train, its security version, target
+system root, kernel and system call table digests, the package's own digest
+and size, and every image edition with its base root, size and digest. A
+mirror or device learns what an update decision needs without downloading
+the archive.
+
+```
+tarwin-package-pack metadata --package <archive> --output <metadata>
+tarwin-package-pack metacheck --package <archive> --metadata <metadata>
+```
+
+Emission verifies the archive end to end first, then decodes the signed
+manifests the archive carries and cross-checks them against the archive's
+index: a manifest whose claimed image size or digest is not the image
+object's indexed digest never becomes metadata. The record is reproducible
+- one archive, one byte sequence on every host - so release automation
+checks reproduction with `metacheck`, which byte-compares a served pair.
+Metadata binds digests only; authenticating the signatures against enrolled
+roots remains `tarwin-package-check`'s contract.
+
 ## Library
 
 `TarwinPackaging` exposes `validateTrainPublication` for release CI and the
 `TrainPublicationValidationError` cases a caller can present, plus
 `packTrainPublication`, `verifyTrainPackage` and `extractTrainPackage` for
-the reproducible artifact. The packaging
+the reproducible artifact, and `emitTrainReleaseMetadata`,
+`verifyTrainReleaseMetadata`, `checkTrainReleaseMetadata` and the
+`encodeTrainReleaseMetadata`/`decodeTrainReleaseMetadata` codec for the
+release metadata record. The packaging
 rules are implemented in the package rather than shell so the same validation
 runs on macOS, Linux and Windows-hosted release tooling.
