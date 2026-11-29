@@ -20,7 +20,8 @@ func nestedFaultAddress(_ fault: NestedFault, fallback: UInt64) -> UInt64 {
   switch fault {
   case .unalignedAddress(let address), .nonCanonical(let address),
     .stage1Missing(let address), .stage1Reserved(let address),
-    .stage1Permission(let address, _), .stage1Malformed(let address),
+    .stage1Permission(let address, _), .stage1AccessState(let address, _),
+    .stage1Malformed(let address),
     .stage2Missing(let address), .stage2Permission(let address, _),
     .memoryMissing(let address):
     return address

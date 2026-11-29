@@ -178,12 +178,19 @@ public struct RVStageOneWalker: Sendable {
       }
     }
 
+    // In RISC-V the A and D bits are leaf state; non-leaf PTEs do not carry
+    // architectural accessed state. Hardware that does not update them
+    // (Svade without Svadu, or the update enable clear) instead faults the
+    // first access to an unaccessed page and the first store to a clean one;
+    // the guest hypervisor's software walker owns marking it then. Treating
+    // clear marks as already updated would let nested reclaim or migration
+    // silently lose memory activity.
+    let leafState = entries[leafLevel]
+    let needsAccessed = leafState & Self.accessed == 0
+    let needsDirty = operation == .write && leafState & Self.dirty == 0
     if configuration.accessAndDirtyBits {
-      // In RISC-V the A and D bits are leaf state; non-leaf PTEs do not carry
-      // architectural accessed state to update.
-      let entry = entries[leafLevel]
-      var bits = entry & Self.accessed == 0 ? Self.accessed : 0
-      if operation == .write, entry & Self.dirty == 0 { bits |= Self.dirty }
+      var bits = needsAccessed ? Self.accessed : 0
+      if needsDirty { bits |= Self.dirty }
       if bits != 0 {
         switch nestedHostWord(
           intermediateAddress: entryAddresses[leafLevel], operation: .write,
@@ -199,6 +206,8 @@ public struct RVStageOneWalker: Sendable {
           }
         }
       }
+    } else if needsAccessed || needsDirty {
+      return .fault(.stage1AccessState(virtualAddress, operation))
     }
 
     let shift = UInt64(12 + 9 * leafLevel)

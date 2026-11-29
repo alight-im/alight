@@ -141,6 +141,32 @@ final class WalkerTests: XCTestCase {
     XCTAssertTrue(memory.readWord(leafAddress) & (1 << 7) == 0)
   }
 
+  func testArmAccessFlagFaultIsAccessStateNotPermission() {
+    let (memory, stage2) = makeIdentityMachine()
+    let root: UInt64 = 0x10000
+    let level1: UInt64 = 0x14000
+    let level2: UInt64 = 0x18000
+    let level3: UInt64 = 0x1c000
+    let data: UInt64 = 0x40000
+    let va: UInt64 = 0x2000
+    func index(_ level: Int) -> UInt64 {
+      let low = UInt64(14 + 11 * (3 - level))
+      return (va >> low) & 2047
+    }
+    _ = memory.store64(root + index(0) * 8, armTable(level1))
+    _ = memory.store64(level1 + index(1) * 8, armTable(level2))
+    _ = memory.store64(level2 + index(2) * 8, armTable(level3))
+    _ = memory.store64(level3 + index(3) * 8, armLeaf(data, ap: 1, af: false))
+
+    let walker = ArmStageOneWalker(
+      configuration: ArmStageOneConfiguration(granuleShift: 14, accessFlagUpdate: false))
+    XCTAssertEqual(
+      walker.translate(
+        virtualAddress: va, rootIntermediateAddress: root, operation: .read,
+        privilege: .user, stage2: stage2, memory: memory),
+      .fault(.stage1AccessState(va, .read)))
+  }
+
   func testArmHierarchicalExecuteNeverDeniesLeafExecution() {
     var (memory, stage2) = makeIdentityMachine()
     let root: UInt64 = 0x10000
@@ -201,6 +227,41 @@ final class WalkerTests: XCTestCase {
       result,
       .translated(hostAddress: data + va, intermediateAddress: data + va, permissions: [.read, .write]))
     XCTAssertTrue(memory.readWord(table.leafEntryAddress) & (1 << 6 | 1 << 7) == (1 << 6 | 1 << 7))
+  }
+
+  func testRVWithoutHardwareAccessDirtyUpdatesFaultsOnlyOnMissingMarks() {
+    let (memory, stage2) = makeIdentityMachine()
+    let data: UInt64 = 0x20000
+    let va: UInt64 = 0x678
+    let unmarked = rvLeaf(data, flags: 1 << 1 | 1 << 2 | 1 << 4)
+    let table = makeRVTables(memory, leaf: unmarked, va: va)
+    let walker = RVStageOneWalker(
+      configuration: RVStageOneConfiguration(levels: 3, accessAndDirtyBits: false))
+
+    XCTAssertEqual(
+      walker.translate(
+        virtualAddress: va, rootIntermediateAddress: table.root, operation: .read,
+        privilege: .user, stage2: stage2, memory: memory),
+      .fault(.stage1AccessState(va, .read)))
+    XCTAssertEqual(memory.readWord(table.leafEntryAddress), unmarked)
+
+    let accessedOnly = unmarked | 1 << 6
+    _ = memory.store64(table.leafEntryAddress, accessedOnly)
+    XCTAssertEqual(
+      walker.translate(
+        virtualAddress: va, rootIntermediateAddress: table.root, operation: .write,
+        privilege: .user, stage2: stage2, memory: memory),
+      .fault(.stage1AccessState(va, .write)))
+    XCTAssertEqual(memory.readWord(table.leafEntryAddress), accessedOnly)
+
+    let marked = accessedOnly | 1 << 7
+    _ = memory.store64(table.leafEntryAddress, marked)
+    XCTAssertEqual(
+      walker.translate(
+        virtualAddress: va, rootIntermediateAddress: table.root, operation: .write,
+        privilege: .user, stage2: stage2, memory: memory),
+      .translated(hostAddress: data + va, intermediateAddress: data + va, permissions: [.read, .write]))
+    XCTAssertEqual(memory.readWord(table.leafEntryAddress), marked)
   }
 
   func testRVTableEncodingAtLeafLevelIsReserved() {
