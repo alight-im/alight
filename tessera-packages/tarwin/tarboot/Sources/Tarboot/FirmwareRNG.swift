@@ -46,7 +46,8 @@
     private static func read(_ requested: (UInt64, UInt64), locate: LocateProtocol?,
       handles: LocateHandles?, protocolFor: HandleProtocol?,
       into bytes: UnsafeMutableRawBufferPointer) -> Bool {
-      guard bytes.count > 0, let p = bytes.baseAddress else { return false }
+      guard bytes.count > 0, let p = bytes.baseAddress,
+        UInt(bytes.count) <= UInt.max - UInt(bitPattern: p) else { return false }
       var algorithm = requested
       if let locate, let rng = FirmwareRNG(locate),
         withUnsafeBytes(of: &algorithm, {

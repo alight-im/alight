@@ -91,9 +91,10 @@ public struct MpPipe {
   /// anyway once it converts.
   /// Mint a join handshake from the session's own nonce stream and
   /// address numbering — the session is pipe-owned, so the mint lives
-  /// here rather than letting composition copy-mutate-replace.
-  public mutating func mintJoin(backup: Bool = false) -> MpJoinHandshake {
-    session.joinInitiator(backup: backup).handshake
+  /// here rather than letting composition copy-mutate-replace. Returns
+  /// nil if the session cannot issue another unique nonce.
+  public mutating func mintJoin(backup: Bool = false) -> MpJoinHandshake? {
+    session.joinInitiator(backup: backup)?.handshake
   }
 
   public mutating func addSubflow(_ id: UInt64, mss: UInt64, first: Bool = false) {

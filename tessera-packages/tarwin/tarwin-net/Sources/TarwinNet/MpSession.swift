@@ -31,7 +31,9 @@ public struct MpSession {
   public let localKey: UInt64, peerKey: UInt64
   /// The MP_CAPABLE checksum decision applies to every subflow.
   public let checksumRequired: Bool
-  private var nonceCounter: UInt64
+  private let nonceSeed: UInt64
+  private var nonceCounter: UInt64 = 0
+  private var usedNonces: Set<UInt32> = []
   private var nextAddressId: UInt8 = 1
   private(set) var subflows: [Subflow] = []
 
@@ -43,7 +45,7 @@ public struct MpSession {
     self.localKey = localKey
     self.peerKey = peerKey
     self.checksumRequired = checksumRequired
-    nonceCounter = entropy
+    nonceSeed = entropy
   }
 
   /// The token remote peers use to join this session, per RFC 8684 §3.1:
@@ -70,27 +72,36 @@ public struct MpSession {
     }
   }
 
-  /// Draw fresh nonce material for one join attempt. Monotonic mixing of
-  /// the injected entropy keeps nonces unpredictable across the session
-  /// without composition needing a random source per call — the entropy
-  /// seed must itself be cryptographic quality.
-  public mutating func drawNonce() -> UInt32 {
-    nonceCounter = nonceCounter &+ 0x9e37_79b9_7f4a_7c15
-    var z = nonceCounter
-    z = (z ^ (z >> 30)) &* 0xbf58_476d_1ce4_e5b9
-    z = (z ^ (z >> 27)) &* 0x94d0_49bb_1331_11eb
-    z = z ^ (z >> 31)
-    return UInt32(truncatingIfNeeded: z ^ (z >> 32))
+  /// Draw a single-use nonce through a keyed PRF. The injected seed must
+  /// be private, independent, and of cryptographic quality.
+  public mutating func drawNonce() -> UInt32? {
+    guard UInt64(usedNonces.count) < UInt64(UInt32.max) &+ 1 else { return nil }
+    func octets(_ value: UInt64) -> [UInt8] {
+      stride(from: 56, through: 0, by: -8).map { UInt8(truncatingIfNeeded: value >> $0) }
+    }
+    let key = octets(nonceSeed) + octets(localKey) + octets(peerKey)
+    while nonceCounter < UInt64.max {
+      nonceCounter += 1
+      let digest = hmacSha256(key: key, message: octets(nonceCounter))
+      let nonce = UInt32(digest[0]) << 24 | UInt32(digest[1]) << 16
+        | UInt32(digest[2]) << 8 | UInt32(digest[3])
+      if usedNonces.insert(nonce).inserted { return nonce }
+    }
+    return nil
   }
 
   /// Mint the active half of a join onto a new path. The address id is
   /// session-scoped and unique per local address the host advertises.
-  public mutating func joinInitiator(backup: Bool = false) -> (handshake: MpJoinHandshake, addressId: UInt8) {
+  /// Returns nil rather than reusing a nonce when the stream is exhausted.
+  public mutating func joinInitiator(backup: Bool = false)
+    -> (handshake: MpJoinHandshake, addressId: UInt8)?
+  {
+    guard let nonce = drawNonce() else { return nil }
     let id = nextAddressId
     nextAddressId = nextAddressId &+ 1
     return (
       MpJoinHandshake(
-        localKey: localKey, peerKey: peerKey, peerToken: peerToken, nonce: drawNonce(),
+        localKey: localKey, peerKey: peerKey, peerToken: peerToken, nonce: nonce,
         addressId: id, backup: backup),
       id
     )

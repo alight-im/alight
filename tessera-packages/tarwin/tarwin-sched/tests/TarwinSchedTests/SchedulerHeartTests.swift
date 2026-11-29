@@ -60,6 +60,45 @@ final class SchedulerHeartTests: XCTestCase {
     XCTAssertEqual(machine.events, [.save(3), .restore(1)])
   }
 
+  func testRevokingPreemptedServiceDispatchesHigherClassServer() throws {
+    let machine = Machine()
+    var heart = SchedulerHeart(now: 0, identity: 1, machine: machine)
+    XCTAssertTrue(heart.create(id: 1, qos: SchedClass.background))
+    XCTAssertTrue(heart.create(id: 2, qos: SchedClass.interactive))
+    XCTAssertTrue(heart.create(id: 3, qos: SchedClass.normal))
+    XCTAssertEqual(heart.wake(2, now: 0), .leftIdle(to: 2))
+    let waiting = try XCTUnwrap(heart.waitForService(10, now: 0))
+    XCTAssertEqual(heart.wake(1, now: 0), .leftIdle(to: 1))
+    let loan = try XCTUnwrap(heart.call(10, waiting: waiting.receiver, now: 10) { true })
+    XCTAssertEqual(heart.wake(3, now: 20), .switched(from: 2, to: 3))
+
+    machine.events.removeAll()
+    XCTAssertTrue(heart.revoke(loan, now: 30))
+    XCTAssertEqual(heart.running, 2)
+    XCTAssertEqual(machine.events, [.save(3), .restore(2)])
+    XCTAssertEqual(heart.serviceTime(1, now: 40), 20)
+    XCTAssertEqual(heart.serviceTime(2, now: 40), 10)
+    XCTAssertFalse(heart.reply(loan, now: 40) { true })
+  }
+
+  func testRevokingRunningServiceCanRetainItsMachineContext() throws {
+    let machine = Machine()
+    var heart = SchedulerHeart(now: 0, identity: 1, machine: machine)
+    XCTAssertTrue(heart.create(id: 1, qos: SchedClass.background))
+    XCTAssertTrue(heart.create(id: 2, qos: SchedClass.interactive))
+    XCTAssertEqual(heart.wake(2, now: 0), .leftIdle(to: 2))
+    let waiting = try XCTUnwrap(heart.waitForService(10, now: 0))
+    XCTAssertEqual(heart.wake(1, now: 0), .leftIdle(to: 1))
+    let loan = try XCTUnwrap(heart.call(10, waiting: waiting.receiver, now: 10) { true })
+
+    machine.events.removeAll()
+    XCTAssertTrue(heart.revoke(loan, now: 20))
+    XCTAssertEqual(heart.running, 2)
+    XCTAssertEqual(machine.events, [])
+    XCTAssertEqual(heart.serviceTime(1, now: 30), 20)
+    XCTAssertEqual(heart.serviceTime(2, now: 30), 10)
+  }
+
   func testInheritedQoSChangesImmediatelyRedispatch() {
     let machine = Machine()
     var heart = SchedulerHeart(now: 0, identity: 1, machine: machine)
