@@ -32,6 +32,17 @@ replace itself with inaccessible reserved address space for a later fixed
 overwriting map. Linux has no Mach memory entries, so the same interface
 fails closed there rather than imitating kernel authority.
 
+`HostMemory.sealedImage(contents:)` is the executable-image path for an
+image whose memory size is its contents; `sealedImage(bytes:contents:)`
+states a larger memory size for zero-filled image data. It copies non-empty
+verified bytes into a `MAP_JIT` allocation, rounds the object to whole host
+pages with zero padding, invalidates the instruction cache for those bytes
+and seals the allocation read-execute before capturing it as a shared memory
+entry and unmapping the original range. The entry's maximum is read plus
+execute, so neither its owner nor a receiver can map it writable or restore
+write access to one of its mappings. Creation is supported on the Apple
+silicon hosted execution target and fails closed anywhere else.
+
 Workers set a background pthread QoS baseline and use owned pthread QoS
 overrides for remote class changes, releasing overrides on change and exit.
 On Linux the CPU counts are the calling thread's affinity mask (falling back

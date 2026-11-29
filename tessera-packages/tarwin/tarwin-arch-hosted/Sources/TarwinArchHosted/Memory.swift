@@ -1,5 +1,6 @@
 #if os(macOS)
 import Darwin
+import libkern
 
 /// Access a Mach memory entry permits or a mapping of it has.
 public struct HostMemoryAccess: OptionSet, Sendable {
@@ -48,6 +49,12 @@ private func validMemoryRange(address: UInt64, bytes: UInt64, requireAddressAlig
   let page = hostMemoryPageBytes()
   return bytes > 0 && bytes & (page - 1) == 0 &&
     (!requireAddressAlignment || address & (page - 1) == 0)
+}
+
+private func hostMemoryPageRoundedUp(_ bytes: UInt64) -> UInt64? {
+  let page = hostMemoryPageBytes()
+  guard bytes <= UInt64.max - (page - 1) else { return nil }
+  return (bytes + page - 1) & ~(page - 1)
 }
 
 /// Exclusive ownership of one Mach memory-entry send right.
@@ -115,6 +122,53 @@ public struct HostMemory: ~Copyable, Sendable {
       throw HostError("memory capture size", code: KERN_FAILURE)
     }
     return try HostMemory(adoptingEntry: entry, bytes: bytes, maximumAccess: access)
+  }
+
+  /// Copies verified image bytes into `MAP_JIT` memory, seals that memory
+  /// read-execute and captures it as a memory entry before unmapping the
+  /// original range. The entry is exactly the image bytes rounded to whole
+  /// pages and can never be mapped writable. Apple silicon is the supported
+  /// hosted execution target.
+  public static func sealedImage(contents: UnsafeRawBufferPointer) throws -> HostMemory {
+    try sealedImage(bytes: UInt64(contents.count), contents: contents)
+  }
+
+  /// Copies the prefix of a verified image into `MAP_JIT` memory of
+  /// `memoryBytes`, seals that memory read-execute and captures it as a memory
+  /// entry before unmapping the original range. Bytes after the contents,
+  /// including zero-filled image data and page padding, remain zero. The entry
+  /// is page-rounded and can never be mapped writable.
+  public static func sealedImage(bytes memoryBytes: UInt64, contents: UnsafeRawBufferPointer) throws -> HostMemory {
+    #if arch(arm64)
+    guard memoryBytes > 0, !contents.isEmpty, let source = contents.baseAddress,
+      UInt64(contents.count) <= memoryBytes,
+      let length = hostMemoryPageRoundedUp(memoryBytes), length <= UInt64(Int.max)
+    else { throw HostError("sealed image size", code: KERN_INVALID_ARGUMENT) }
+    let byteCount = Int(length)
+    guard let jit = mmap(nil, byteCount, PROT_READ | PROT_WRITE | PROT_EXEC,
+      MAP_PRIVATE | MAP_ANON | MAP_JIT, -1, 0), jit != MAP_FAILED
+    else { throw HostError("mmap jit", code: errno) }
+    pthread_jit_write_protect_np(0)
+    jit.copyMemory(from: source, byteCount: contents.count)
+    sys_icache_invalidate(jit, byteCount)
+    pthread_jit_write_protect_np(1)
+    guard mprotect(jit, byteCount, PROT_READ | PROT_EXEC) == 0 else {
+      let failure = errno
+      _ = munmap(jit, byteCount)
+      throw HostError("mprotect jit", code: failure)
+    }
+    do {
+      let memory = try capture(address: UInt64(UInt(bitPattern: jit)), bytes: length,
+        access: [.read, .execute], mode: .shared)
+      _ = munmap(jit, byteCount)
+      return memory
+    } catch {
+      _ = munmap(jit, byteCount)
+      throw error
+    }
+    #else
+    throw HostError("sealed image unsupported", code: ENOSYS)
+    #endif
   }
 
   /// Creates a memory entry for a page-aligned subrange, with access no
@@ -284,6 +338,14 @@ public struct HostMemory: ~Copyable, Sendable {
     address: UInt64, bytes: UInt64, access: HostMemoryAccess, mode: HostMemoryCapture
   ) throws -> HostMemory {
     throw HostError("memory capture unsupported", code: ENOSYS)
+  }
+
+  public static func sealedImage(contents: UnsafeRawBufferPointer) throws -> HostMemory {
+    throw HostError("sealed image unsupported", code: ENOSYS)
+  }
+
+  public static func sealedImage(bytes memoryBytes: UInt64, contents: UnsafeRawBufferPointer) throws -> HostMemory {
+    throw HostError("sealed image unsupported", code: ENOSYS)
   }
 
   public borrowing func subentry(
