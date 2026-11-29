@@ -75,6 +75,11 @@ public func bootBlockFits(_ address: UInt64, capacity: UInt64) -> Bool {
     && validExtent(address, length: 4096)
 }
 
+func validBootMapping(_ bytes: UnsafeRawBufferPointer) -> Bool {
+  guard !bytes.isEmpty, let base = bytes.baseAddress else { return false }
+  return UInt(bytes.count) <= UInt.max - UInt(bitPattern: base)
+}
+
 // Address arithmetic here does not confer ownership of external memory.
 public func validBootInfo(_ info: BootInfo) -> Bool {
   if info.mapAddress == 0 || info.mapCount == 0

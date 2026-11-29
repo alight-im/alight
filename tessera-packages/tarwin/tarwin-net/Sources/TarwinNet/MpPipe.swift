@@ -20,9 +20,8 @@ public struct MpPipe {
   /// Assignments consumed from the plane but not yet fully written into
   /// their subflow. TcpConnection.write has cork semantics — it refuses
   /// while output is pending — so a service cycle can meet a full pipe.
-  /// The mapping stays installed in the connection (keyed at `next`) and
-  /// the exact slice retries on the next service call; nothing is ever
-  /// written twice and nothing is lost.
+  /// The mapping stays installed at `next`. Before publication it may be
+  /// shortened if the current window or MSS no longer fits the slice.
   private var pending: [UInt64: (mapping: MpMapping, payload: [UInt8], installed: Bool)] = [:]
   /// Ordered reassembly output waiting for the endpoint.
   private var readable: [UInt8] = []
@@ -132,8 +131,9 @@ public struct MpPipe {
   func hasPendingService(_ id: UInt64, writableBytes: Int, canPersist: Bool) -> Bool {
     if hasPendingControl(id) { return true }
     guard let chunk = pending[id] else { return false }
-    return (writableBytes > 0 && chunk.payload.count <= writableBytes)
-      || (canPersist && chunk.payload.count <= 1)
+    let room = max(writableBytes, canPersist ? 1 : 0)
+    return room > 0 && (chunk.payload.count <= room
+      || scheduler.canShortenUnsent(chunk.mapping, to: room))
   }
   func hasSubflow(_ id: UInt64) -> Bool { integrity[id] != nil }
 
@@ -253,11 +253,11 @@ public struct MpPipe {
       initialMappingRequired = false
     }
     if let initialSubflow, initialMappingRequired, id != initialSubflow { return 0 }
+    let room = min(limit, max(connection.writableBytes, connection.canQueuePersistByte ? 1 : 0))
     if pending[id] == nil {
       // Size by what the connection can fully take this cycle: partial
       // writes corrupt the mapping binding, so the grant never exceeds
       // the writable allowance.
-      let room = min(limit, max(connection.writableBytes, connection.canQueuePersistByte ? 1 : 0))
       guard room > 0 else { return 0 }
       guard let (mapping, payload) = scheduler.assignment(
         subflow: id, limit: room, allowFinOnPayload: !connection.needsInitialCapableData)
@@ -265,6 +265,15 @@ public struct MpPipe {
       pending[id] = (mapping, Array(payload), false)
     }
     guard var chunk = pending[id] else { return 0 }
+    if chunk.payload.count > room, room > 0 {
+      guard !chunk.installed || connection.hasUnsentMapping(chunk.mapping),
+        let shortened = scheduler.shortenUnsent(chunk.mapping, to: room)
+      else { return 0 }
+      if chunk.installed { connection.shortenUnsentMapping(chunk.mapping, to: room) }
+      chunk.mapping = shortened
+      chunk.payload = Array(chunk.payload.prefix(room))
+      pending[id] = chunk
+    }
     if !chunk.installed {
       guard connection.assignMapping(
         dsn: chunk.mapping.dsn, payloadBytes: chunk.payload.count, fin: chunk.mapping.dataFin)

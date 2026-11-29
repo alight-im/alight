@@ -25,7 +25,8 @@ import KCore
 
 private func validatedHandoff(block: UnsafeRawBufferPointer, at address: UInt64,
   map: UnsafeRawBufferPointer, at mapAddress: UInt64, fixed: DebugQEMUFixedGeneration?) -> BootInfo? {
-  guard address != 0, block.count >= 4096, bootBlockFits(address, capacity: UInt64(block.count))
+  guard address != 0, block.count >= 4096, validBootMapping(block), validBootMapping(map),
+    bootBlockFits(address, capacity: UInt64(block.count))
   else { return nil }
   var state = beginBootInfo(address, capacity: 4096)
   for i in 0..<4096 {

@@ -114,6 +114,12 @@ public struct MpScheduler {
     return plane.schedule(subflow: subflow, limit: limit, allowFinOnPayload: allowFinOnPayload)
       .map { ($0.0, $0.1) }
   }
+  func canShortenUnsent(_ mapping: MpMapping, to limit: Int) -> Bool {
+    plane.canShortenUnsent(mapping, to: limit)
+  }
+  mutating func shortenUnsent(_ mapping: MpMapping, to limit: Int) -> MpMapping? {
+    plane.shortenUnsent(mapping, to: limit)
+  }
   public mutating func chunkAcknowledged(dsn: UInt64, subflow: UInt64) {
     plane.chunkSubflowAcknowledged(dsn: dsn, subflow: subflow)
     if let bytes = chunkBytes.removeValue(forKey: dsn), let pending = inflight[subflow] {

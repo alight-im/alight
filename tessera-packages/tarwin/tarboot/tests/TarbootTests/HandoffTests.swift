@@ -86,6 +86,15 @@ private func record(_ base: UInt64, _ length: UInt64, type: UInt32, attrs: UInt6
     PhysicalRegion(base: 8 * p, length: p, kind: 7, attributes: 8),
   ]
   let map = entries.flatMap { entry in (0..<32).map { regionByte(entry, offset: UInt64($0)) } }
+  let wrappingBlock = UnsafeRawBufferPointer(start: UnsafeRawPointer(bitPattern: UInt.max - 3), count: 4096)
+  let wrappingMap = UnsafeRawBufferPointer(start: UnsafeRawPointer(bitPattern: UInt.max - 3), count: 64)
+  map.withUnsafeBytes {
+    #expect(readHandoff(block: wrappingBlock, at: 3 * p, map: $0, at: 4 * p) == nil)
+    #expect(readFixedDebugQEMUHandoff(block: wrappingBlock, at: 3 * p, map: $0, at: 4 * p) == nil)
+  }
+  block.withUnsafeBytes {
+    #expect(readHandoff(block: $0, at: 3 * p, map: wrappingMap, at: 4 * p) == nil)
+  }
   func accepts(_ b: [UInt8], _ m: [UInt8], blockAt: UInt64 = 12288, mapAt: UInt64 = 16384) -> Bool {
     b.withUnsafeBytes { raw in
       m.withUnsafeBytes {
@@ -97,6 +106,9 @@ private func record(_ base: UInt64, _ length: UInt64, type: UInt32, attrs: UInt6
   var debug = block
   debug[177] = 2
   let fixed = DebugQEMUFixedGeneration(low: 0x0807060504030201, high: 0x100f0e0d0c0b0a09)!
+  let invalidOutput = UnsafeMutableRawBufferPointer(
+    start: UnsafeMutableRawPointer(bitPattern: UInt.max - 3), count: 4096)
+  #expect(!fixed.encode(in: invalidOutput))
   #expect(DebugQEMUFixedGeneration(low: 0, high: 0) == nil)
   #expect(debug.withUnsafeMutableBytes { fixed.encode(in: $0) })
   func claim(_ b: [UInt8], _ m: [UInt8]) -> DebugQEMUFixedGeneration? {
