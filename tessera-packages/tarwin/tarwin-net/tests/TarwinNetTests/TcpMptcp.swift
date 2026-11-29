@@ -104,6 +104,46 @@ final class TcpMptcpTests: XCTestCase {
     XCTAssertEqual(n, 1460)
     XCTAssertEqual(sent, 1)
   }
+
+  func testRejectedJoinResetsAndRetriesPublication() {
+    let localKey: UInt64 = 0x1111_2222_3333_4444
+    let badJoin = MpJoin(
+      backup: false, addressId: 1, receiverToken: nil, senderNonce: 0x1234_5678,
+      truncatedHmac: [UInt8](repeating: 0, count: 8)
+    ).encode(role: .synAck)
+    for body in [nil, badJoin] as [[UInt8]?] {
+      var options: [UInt8] = [2, 4, 5, 0xb4]
+      if let body { options += [30, UInt8(2 + body.count)] + body }
+      while options.count % 4 != 0 { options.append(1) }
+      let synAck = tcpSegment(wire(70, [], flags: 18, options: options, ack: 1001, window: 60000))!
+      let path = TcpPath(
+        local: synAck.destination, remote: synAck.source, localPort: synAck.destinationPort,
+        remotePort: synAck.sourcePort, mtu: 1500)!
+      var session = MpSession(
+        role: .initiator, localKey: localKey, peerKey: responderKey, entropy: 99)
+      let (join, _) = session.joinInitiator()
+      var c = TcpConnection(
+        path: path, initialSequence: 1000, receiveBytes: 4096, retries: 3,
+        multipathJoin: join)!
+      XCTAssertTrue(c.connect(at: 0) { _ in true })
+      XCTAssertTrue(c.input(synAck, at: 1) { _ in true })
+      XCTAssertEqual(c.multipathJoinOutcome, .failed)
+      XCTAssertEqual(c.writableBytes, 0)
+      XCTAssertEqual(c.write([1, 2, 3][...], at: 2) { _ in true }, 0)
+      XCTAssertNotNil(c.nextDeadline)
+      XCTAssertFalse(c.pump(at: 3) { _ in false })
+      XCTAssertNotEqual(c.state, .reset)
+      var frames: [[UInt8]] = []
+      XCTAssertTrue(c.pump(at: 4) { frames.append($0); return true })
+      guard let frame = frames.first, let segment = tcpSegment(frame),
+        let option = segment.options.multipath.first(where: { $0.subtype == 8 }),
+        let reset = MpTcpRst.decode(option.body)
+      else { return XCTFail("missing MP_TCPRST") }
+      XCTAssertTrue(segment.flags & 4 != 0)
+      XCTAssertEqual(reset.reason, 1)
+      XCTAssertEqual(c.state, .reset)
+    }
+  }
 }
 
 final class TcpMptcpPassiveTests: XCTestCase {

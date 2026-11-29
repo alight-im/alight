@@ -292,6 +292,8 @@ public struct TcpConnection: ~Copyable {
   /// existing session. Mutually exclusive with MP_CAPABLE negotiation.
   private var mpJoin: MpJoinHandshake?
   private var mpJoinAckOwed = false
+  /// A rejected active MP_JOIN must publish its reset before teardown.
+  private var mpJoinRejectPending = false
   /// DSS single-subflow data plane (RFC 8684 §3.3). On the first subflow
   /// connection-level order is the subflow's own order, so mappings are
   /// linear: dsn = idsn + (seq - dataBase). The session scheduler takes
@@ -444,7 +446,7 @@ public struct TcpConnection: ~Copyable {
   /// assignments by this so writes always consume their full slice —
   /// partial writes corrupt DSS mapping bindings.
   public var writableBytes: Int {
-    guard !writeShut, output.isEmpty, state == .established || state == .closeWait,
+    guard !mpJoinRejectPending, !writeShut, output.isEmpty, state == .established || state == .closeWait,
       deferred == nil, !retransmitNeeded
     else { return 0 }
     let payload = effectiveMss - (recent == nil ? 0 : 12)
@@ -463,6 +465,7 @@ public struct TcpConnection: ~Copyable {
       if best == nil || t < best! { best = t }
     }
     if state == .timeWait { consider(expires) }
+    if mpJoinRejectPending { consider(clock) }
     if let f = flights.first { consider(f.deadline) }
     consider(persist?.deadline)
     consider(probeDeadline)
@@ -508,6 +511,7 @@ public struct TcpConnection: ~Copyable {
     deferred = nil
     persist = nil
     ackPending = false
+    mpJoinRejectPending = false
     una = next
     state = .reset
   }
@@ -1163,7 +1167,7 @@ public struct TcpConnection: ~Copyable {
   public mutating func write(_ bytes: ArraySlice<UInt8>, at now: UInt64, emit: ([UInt8]) -> Bool)
     -> Int
   {
-    guard !writeShut, output.isEmpty, state == .established || state == .closeWait,
+    guard !mpJoinRejectPending, !writeShut, output.isEmpty, state == .established || state == .closeWait,
       deferred == nil, !retransmitNeeded, stamp(now)
     else { return 0 }
     let payload = effectiveMss - (recent == nil ? 0 : 12)
@@ -1183,7 +1187,8 @@ public struct TcpConnection: ~Copyable {
       corkUntil = nil
       return false
     }
-    guard state == .established || state == .closeWait, deferred == nil, stamp(now)
+    guard !mpJoinRejectPending, state == .established || state == .closeWait,
+      deferred == nil, stamp(now)
     else { return false }
     if peerWindow == 0 {
       deferred = .fin
@@ -1309,6 +1314,7 @@ public struct TcpConnection: ~Copyable {
           let body = p.options.multipath.first(where: { $0.subtype == 1 })?.body
           mpJoin?.receiveSynAck(body)
           if mpJoin?.ackOptionBody() != nil { mpJoinAckOwed = true }
+          if mpJoin?.outcome == .failed { mpJoinRejectPending = true }
         }
         acknowledged(f, p.options.timestampEcho, now)
         var retained: Flight?
@@ -1797,7 +1803,7 @@ public struct TcpConnection: ~Copyable {
   }
   var outputRoom: Int {
     // Once publication starts, drain this backing store before extending it.
-    output.startIndex == 0 ? max(0, outputLimit - output.count) : 0
+    !mpJoinRejectPending && output.startIndex == 0 ? max(0, outputLimit - output.count) : 0
   }
   /// Called only at send commit under the stream lock. No transport callback
   /// runs while the client's completion port is locked.
@@ -1823,6 +1829,16 @@ public struct TcpConnection: ~Copyable {
   /// Egress policy, pacing and challenge-ACK rate limiting precede publication.
   @discardableResult public mutating func pump(at now: UInt64, emit: ([UInt8]) -> Bool) -> Bool {
     guard stamp(now) else { return false }
+    if mpJoinRejectPending {
+      let body = MpTcpRst(transient: false, reason: 1).encode()
+      let options: [UInt8] = [30, UInt8(2 + body.count)] + body
+      let ack = rx.acknowledgement
+      let frame = path.encode(
+        next, ack.next, 0x04, UInt32(min(65535, ack.window >> receiveShift)), options, [], ae: false)
+      guard emit(frame) else { return false }
+      abort()
+      return true
+    }
     // RFC 5482: unacknowledged output outlived the user timeout. Checked
     // before any retransmission — death is death, and the retry budget does
     // not extend a ceiling the application set.
