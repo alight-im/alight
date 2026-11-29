@@ -201,4 +201,49 @@ struct KlistDecoderTests {
       name: "com.kira-lang.harmony", build: 412, scale: 0.75, platforms: ["iOS", "Tessera & co"], hidden: false,
       missing: nil))
   }
+
+  @Test func booleansDoNotDecodeAsNumbers() {
+    struct IntegerProbe: Decodable {
+      var value: Int
+
+      enum CodingKeys: String, CodingKey {
+        case value = "Value"
+      }
+    }
+    struct RealProbe: Decodable {
+      var value: Double
+
+      enum CodingKeys: String, CodingKey {
+        case value = "Value"
+      }
+    }
+    let trueData = Data("""
+      <klist version="1"><dict><true key="Value"/></dict></klist>
+      """.utf8)
+    let falseData = Data("""
+      <klist version="1"><dict><false key="Value"/></dict></klist>
+      """.utf8)
+    #expect(throws: DecodingError.self) {
+      try KlistDecoder().decode(IntegerProbe.self, from: trueData)
+    }
+    #expect(throws: DecodingError.self) {
+      try KlistDecoder().decode(RealProbe.self, from: falseData)
+    }
+  }
+
+  @Test func numbersDoNotDecodeAsBooleans() {
+    struct BooleanProbe: Decodable {
+      var flag: Bool
+
+      enum CodingKeys: String, CodingKey {
+        case flag = "Flag"
+      }
+    }
+    let data = Data("""
+      <klist version="1"><dict><number key="Flag">1</number></dict></klist>
+      """.utf8)
+    #expect(throws: DecodingError.self) {
+      try KlistDecoder().decode(BooleanProbe.self, from: data)
+    }
+  }
 }

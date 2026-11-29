@@ -41,7 +41,11 @@ struct KlistValueDecoder: Decoder, SingleValueDecodingContainer {
   func decodeNil() -> Bool { false }
 
   func decode(_ type: Bool.Type) throws -> Bool {
-    guard let flag = value as? Bool else { throw mismatch("<true/> or <false/>") }
+    // Foundation's conditional casts can bridge a numeric NSNumber to Bool.
+    // A klist boolean is the reader's own Bool value; a number element is not one.
+    guard Swift.type(of: value) == Bool.self, let flag = value as? Bool else {
+      throw mismatch("<true/> or <false/>")
+    }
     return flag
   }
 
@@ -51,15 +55,23 @@ struct KlistValueDecoder: Decoder, SingleValueDecodingContainer {
   }
 
   func decode(_ type: Double.Type) throws -> Double {
-    guard let number = value as? NSNumber else { throw mismatch("a number") }
+    guard let number = numberValue else { throw mismatch("a number") }
     return number.doubleValue
   }
 
   func decode(_ type: Float.Type) throws -> Float { Float(try decode(Double.self)) }
 
+  /// A number element's value. The reader stores booleans as Bool, which
+  /// Foundation's conditional casts can bridge to NSNumber; that bridge must
+  /// not make a boolean element decodable as a number.
+  private var numberValue: NSNumber? {
+    guard Swift.type(of: value) != Bool.self else { return nil }
+    return value as? NSNumber
+  }
+
   private func integer<Integer: FixedWidthInteger>(_ type: Integer.Type) throws -> Integer {
     // Only a whole number that fits: 0.75 is not an integer, and is never cut to 0.
-    guard let number = value as? NSNumber else { throw mismatch("a number") }
+    guard let number = numberValue else { throw mismatch("a number") }
     if NSNumber(value: number.int64Value) == number, let integer = Integer(exactly: number.int64Value) { return integer }
     if NSNumber(value: number.uint64Value) == number, let integer = Integer(exactly: number.uint64Value) { return integer }
     throw mismatch("a whole number that fits \(Integer.self)")
