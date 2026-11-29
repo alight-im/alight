@@ -703,14 +703,14 @@ public struct MemorySyncCalls<C: MemoryCallContext>: CallProvider {
     object: MemoryObjectHandle, objectOffset: UInt64, length: UInt64,
     protection: MemoryProtection, readRight: Bool, writeRight: Bool, executeRight: Bool,
     fixed: UInt64?, dynamicBase: UInt64,
-    guardBelow: UInt64, guardAbove: UInt64
+    guardBelow: UInt64, guardAbove: UInt64, options: UInt32
   ) -> UInt64? {
     context.withCallerSpace {
       $0.map(
         space: self.context.memory.objects, object: object, objectOffset: objectOffset,
         size: length, fixedBase: fixed, dynamicBase: dynamicBase, protection: protection,
         writeRight: writeRight, executeRight: executeRight, readRight: readRight,
-        guardBefore: guardBelow, guardAfter: guardAbove)
+        guardBefore: guardBelow, guardAfter: guardAbove, options: options)
     }
   }
 
@@ -726,12 +726,12 @@ public struct MemorySyncCalls<C: MemoryCallContext>: CallProvider {
     objectOffset: UInt64,
     length: UInt64, protection: MemoryProtection, readRight: Bool, writeRight: Bool, executeRight: Bool,
     fixed: UInt64?,
-    dynamicBase: UInt64, guardBelow: UInt64, guardAbove: UInt64
+    dynamicBase: UInt64, guardBelow: UInt64, guardAbove: UInt64, options: UInt32
   ) -> CallResult {
     guard let base = placeMapping(
       object: object, objectOffset: objectOffset, length: length, protection: protection, readRight: readRight,
       writeRight: writeRight, executeRight: executeRight, fixed: fixed,
-      dynamicBase: dynamicBase, guardBelow: guardBelow, guardAbove: guardAbove)
+      dynamicBase: dynamicBase, guardBelow: guardBelow, guardAbove: guardAbove, options: options)
     else {
       discardNewMapObject(object, backing: backing, queryKoid: queryKoid)
       return memoryCallError(fixed != nil ? 21 : 30)
@@ -802,7 +802,7 @@ public struct MemorySyncCalls<C: MemoryCallContext>: CallProvider {
           object: object, objectOffset: offset, length: length, protection: protection, readRight: readRight,
           writeRight: writeRight, executeRight: executeRight, fixed: fixed,
           dynamicBase: dynamicBase,
-          guardBelow: guardBelow, guardAbove: guardAbove)
+          guardBelow: guardBelow, guardAbove: guardAbove, options: UInt32(options))
         else { return memoryCallError(fixed != nil ? 21 : 30) }
         context.memory.noteMapped(koid, bytes: length)
         return CallResult(status: 0, first: base)
@@ -818,7 +818,7 @@ public struct MemorySyncCalls<C: MemoryCallContext>: CallProvider {
         clone, backing: nil, queryKoid: koid, objectOffset: offset, length: length,
         protection: protection, readRight: readRight, writeRight: writeRight,
         executeRight: executeRight, fixed: fixed, dynamicBase: dynamicBase,
-        guardBelow: guardBelow, guardAbove: guardAbove)
+        guardBelow: guardBelow, guardAbove: guardAbove, options: UInt32(options))
       if result.status == 0 { context.memory.notePrivateMapping(koid) }
       return result
     }, fileBody: { fileKoid, backing, rights in
@@ -875,7 +875,7 @@ public struct MemorySyncCalls<C: MemoryCallContext>: CallProvider {
         length: length,
         protection: protection, readRight: readRight, writeRight: writeRight, executeRight: executeRight,
         fixed: fixed,
-        dynamicBase: dynamicBase, guardBelow: guardBelow, guardAbove: guardAbove)
+        dynamicBase: dynamicBase, guardBelow: guardBelow, guardAbove: guardAbove, options: UInt32(options))
     })
   }
 
@@ -1066,7 +1066,7 @@ public struct MemorySyncCalls<C: MemoryCallContext>: CallProvider {
         case .readExecute: protectionBits = 5
         }
         put32(protectionBits, 16)
-        put32(0, 20)
+        put32(info.options, 20)
         put64(self.context.memory.queryKoid(forObject: info.object) ?? 0, 24)
         put64(info.objectOffset, 32)
         let firstPage = Int(info.objectOffset / UInt64(self.context.memory.objects.pageSize))

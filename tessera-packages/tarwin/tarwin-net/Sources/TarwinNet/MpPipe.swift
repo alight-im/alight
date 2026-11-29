@@ -255,6 +255,7 @@ public struct MpPipe {
       _ = connection.drainMultipathControl()
       _ = connection.drainMultipathChecksumFailures()
       _ = connection.drainMultipathAckFacts()
+      _ = connection.drainMultipathDataAckCandidates()
       _ = connection.drainTcpRst()
       _ = connection.drainMultipathSubflowAcked()
       return
@@ -390,6 +391,7 @@ public struct MpPipe {
       failResets.removeValue(forKey: id)
       removeSubflow(id)
       _ = connection.drainMultipathSubflowAcked()
+      _ = connection.drainMultipathDataAckCandidates()
       return
     }
     // Send-plane acknowledgment: the subflow's DSS processing already
@@ -401,7 +403,9 @@ public struct MpPipe {
     for dsn in connection.drainMultipathSubflowAcked() {
       scheduler.chunkAcknowledged(dsn: dsn, subflow: id)
     }
-    scheduler.dataAck(connection.multipathDataAcked)
+    for ack in connection.drainMultipathDataAckCandidates() {
+      if scheduler.dataAck(ack) { connection.acceptMultipathDataAck(ack) }
+    }
     connection.overrideDataAck(plane.dataAck)
   }
 

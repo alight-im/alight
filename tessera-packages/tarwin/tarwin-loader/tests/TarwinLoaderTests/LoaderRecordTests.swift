@@ -47,6 +47,44 @@ private func readRecords(_ bytes: [UInt8]) -> LoaderDirectory? {
 }
 
 final class LoaderRecordTests: XCTestCase {
+  func testImportCursorPreservesBindingIdentities() throws {
+    let uuid = (1...16).map(UInt8.init)
+    let first = le(8, 8) + [0, 0] + uuid + le(0x1234_5678, 4)
+      + recordText(Array("org.framework".utf8)) + recordText(Array("run".utf8))
+    let second = le(16, 8) + [1, 1] + [UInt8](repeating: 0, count: 16) + le(0, 4)
+      + recordText(Array("org.package".utf8)) + recordText(Array("data".utf8))
+    var records = Records()
+    records.tables = [[], [], first + second, [], [], [], le(0, 4), []]
+    records.counts = [0, 0, 2, 0, 0, 0, 1, 0]
+    let section = records.serialized()
+    let directory = try XCTUnwrap(readRecords(section))
+    try section.withUnsafeBytes { bytes in
+      var cursor = try XCTUnwrap(LoaderImportCursor(directory, section: bytes))
+      let function = try XCTUnwrap(cursor.next())
+      XCTAssertEqual(function.slot, 8)
+      XCTAssertEqual(function.kind, .function)
+      XCTAssertEqual(function.moduleKind, .ridl)
+      XCTAssertEqual(Array(bytes[function.abiUUID]), uuid)
+      XCTAssertEqual(function.typeTag, 0x1234_5678)
+      XCTAssertEqual(Array(bytes[function.module]), Array("org.framework".utf8))
+      XCTAssertEqual(Array(bytes[function.symbol]), Array("run".utf8))
+      let data = try XCTUnwrap(cursor.next())
+      XCTAssertEqual(data.slot, 16)
+      XCTAssertEqual(data.kind, .data)
+      XCTAssertEqual(data.moduleKind, .packageFramework)
+      XCTAssertEqual(Array(bytes[data.abiUUID]), [UInt8](repeating: 0, count: 16))
+      XCTAssertEqual(data.typeTag, 0)
+      XCTAssertEqual(Array(bytes[data.module]), Array("org.package".utf8))
+      XCTAssertEqual(Array(bytes[data.symbol]), Array("data".utf8))
+      XCTAssertNil(cursor.next())
+      XCTAssertNil(LoaderImportCursor(
+        directory, section: .init(rebasing: bytes[..<(directory[.imports].bytes.upperBound - 1)])))
+    }
+    var malformed = section
+    malformed[directory[.imports].bytes.lowerBound + 8] = 2
+    XCTAssertFalse(malformed.withUnsafeBytes { LoaderImportCursor(directory, section: $0) != nil })
+  }
+
   func testCPUFeatureBytesUseNamedTrustedProviderAtomically() throws {
     struct Provider: CPUFeatureByteProvider {
       var failSecond = false

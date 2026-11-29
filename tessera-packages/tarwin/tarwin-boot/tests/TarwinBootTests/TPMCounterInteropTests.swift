@@ -18,29 +18,64 @@ private struct SoftwareCounterPort: TpmPort {
   mutating func putByte(_ offset: UInt64, value: UInt8) { bytes[Int(offset)] = value }
 
   mutating func submit(_ size: UInt64) -> UInt64 {
-    func read(_ count: Int) throws -> Data {
-      var result = Data()
-      while result.count < count {
-        var fd = pollfd(fd: socket.fileDescriptor, events: Int16(POLLIN), revents: 0)
-        guard poll(&fd, 1, 5000) == 1,
-          let next = try socket.read(upToCount: count - result.count), !next.isEmpty
-        else { throw CounterWireError() }
-        result.append(next)
-      }
-      return result
-    }
-    do {
-      try socket.write(contentsOf: Data(bytes.prefix(Int(size))))
-      let header = try read(10)
-      let length = header[2..<6].reduce(0) { ($0 << 8) | Int($1) }
-      guard (10...bytes.count).contains(length) else { throw CounterWireError() }
-      let reply = try header + read(length - 10)
-      bytes.replaceSubrange(0..<length, with: reply)
-      return UInt64(length)
-    } catch {
-      Issue.record("Software TPM transport failed: \(error)")
+    guard size >= 10, size <= bytes.count else {
+      Issue.record("Software TPM command length is invalid")
       return 0
     }
+    let descriptor = socket.fileDescriptor
+    var sent = 0
+    while sent < Int(size) {
+      let n = bytes.withUnsafeBytes { buffer -> Int in
+        guard let base = buffer.baseAddress else { return -1 }
+        #if os(Linux)
+          return Glibc.send(descriptor, base.advanced(by: sent), Int(size) - sent, Int32(MSG_NOSIGNAL))
+        #else
+          return Darwin.send(descriptor, base.advanced(by: sent), Int(size) - sent, 0)
+        #endif
+      }
+      if n < 0 && errno == EINTR { continue }
+      guard n > 0 else {
+        Issue.record("Software TPM write failed: errno \(errno)")
+        return 0
+      }
+      sent += n
+    }
+    var reply = [UInt8](repeating: 0, count: bytes.count)
+    func receive(_ start: Int, _ end: Int) -> Bool {
+      var offset = start
+      while offset < end {
+        var fd = pollfd(fd: descriptor, events: Int16(POLLIN), revents: 0)
+        let ready = poll(&fd, 1, 5000)
+        if ready < 0 && errno == EINTR { continue }
+        guard ready == 1 else {
+          Issue.record("Software TPM response timed out or poll failed: errno \(errno)")
+          return false
+        }
+        let n = reply.withUnsafeMutableBytes { buffer -> Int in
+          guard let base = buffer.baseAddress else { return -1 }
+          #if os(Linux)
+            return Glibc.read(descriptor, base.advanced(by: offset), end - offset)
+          #else
+            return Darwin.read(descriptor, base.advanced(by: offset), end - offset)
+          #endif
+        }
+        if n < 0 && errno == EINTR { continue }
+        guard n > 0 else {
+          Issue.record("Software TPM read failed or closed: errno \(errno)")
+          return false
+        }
+        offset += n
+      }
+      return true
+    }
+    guard receive(0, 10) else { return 0 }
+    let length = reply[2..<6].reduce(0) { ($0 << 8) | Int($1) }
+    guard (10...bytes.count).contains(length), receive(10, length) else {
+      Issue.record("Software TPM response length is invalid or incomplete")
+      return 0
+    }
+    bytes.replaceSubrange(0..<length, with: reply[0..<length])
+    return UInt64(length)
   }
 }
 
@@ -48,10 +83,6 @@ private struct SoftwareCounterPort: TpmPort {
 func softwareTPMConfirmedCounterAdvancement() throws {
   let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
   try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
-  defer {
-    do { try FileManager.default.removeItem(at: directory) }
-    catch { Issue.record("Software TPM temporary state cleanup failed: \(error)") }
-  }
   var sockets: [Int32] = [-1, -1]
   #if os(Linux)
     let socketType = Int32(SOCK_STREAM.rawValue)
@@ -59,7 +90,7 @@ func softwareTPMConfirmedCounterAdvancement() throws {
     let socketType = SOCK_STREAM
   #endif
   guard socketpair(AF_UNIX, socketType, 0, &sockets) == 0 else { throw CounterWireError() }
-  let client = FileHandle(fileDescriptor: sockets[0], closeOnDealloc: true)
+  let client = FileHandle(fileDescriptor: sockets[0], closeOnDealloc: false)
   let child = FileHandle(fileDescriptor: sockets[1], closeOnDealloc: true)
   let process = Process()
   process.executableURL = URL(fileURLWithPath: "/usr/bin/env")
@@ -69,13 +100,24 @@ func softwareTPMConfirmedCounterAdvancement() throws {
     "--fd", "3", "--terminate", "--flags", "not-need-init,startup-clear",
   ]
   process.standardInput = child
-  try process.run()
+  var clientOpen = true
+  var started = false
   defer {
-    do { try client.close() }
-    catch { Issue.record("Software TPM socket cleanup failed: \(error)") }
-    if process.isRunning { process.terminate() }
-    process.waitUntilExit()
+    if clientOpen && close(sockets[0]) != 0 {
+      Issue.record("Software TPM socket cleanup failed: errno \(errno)")
+    }
+    if started {
+      if process.isRunning { process.terminate() }
+      process.waitUntilExit()
+    }
   }
+  #if !os(Linux)
+    var noSigPipe: Int32 = 1
+    guard setsockopt(sockets[0], SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe,
+      socklen_t(MemoryLayout<Int32>.size)) == 0 else { throw CounterWireError() }
+  #endif
+  try process.run()
+  started = true
   try child.close()
 
   var port = SoftwareCounterPort(socket: client)
@@ -123,4 +165,9 @@ func softwareTPMConfirmedCounterAdvancement() throws {
   #expect(pinnedName.withUnsafeBytes {
     readTPMSecurityFloor(&port, index: 0x0180_f001, name: $0)
   } == 3)
+  try client.close()
+  clientOpen = false
+  if process.isRunning { process.terminate() }
+  process.waitUntilExit()
+  try FileManager.default.removeItem(at: directory)
 }
