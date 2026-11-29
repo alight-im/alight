@@ -2204,6 +2204,46 @@ tarwin_rv64_mmio_order:
     fence iorw, iorw
     ret
 
+/* Zicbom cache-block span primitives. a0 is the aligned base address of the
+ * first block and a1 the nonzero block count; the validated Swift boundary
+ * makes both proofs before the call. rv64.base also requires Zic64b, so every
+ * step is exactly 64 bytes. A full memory/I/O fence precedes publication or
+ * device-completion evidence and follows the last operation, making ordering
+ * architectural rather than a pipeline coincidence. The operation encodings
+ * are explicit because the baseline cross assembler need not know Zicbom;
+ * each is funct3=2, rd=x0, opcode 0x0f and rs1=a0.
+ */
+.globl tarwin_rv64_cbo_clean_blocks
+tarwin_rv64_cbo_clean_blocks:
+    fence iorw, iorw
+    beqz a1, 2f
+1:  .word 0x0015200f              /* cbo.clean (a0) */
+    addi a0, a0, 64
+    addi a1, a1, -1
+    bnez a1, 1b
+2:  fence iorw, iorw
+    ret
+.globl tarwin_rv64_cbo_flush_blocks
+tarwin_rv64_cbo_flush_blocks:
+    fence iorw, iorw
+    beqz a1, 2f
+1:  .word 0x0025200f              /* cbo.flush (a0) */
+    addi a0, a0, 64
+    addi a1, a1, -1
+    bnez a1, 1b
+2:  fence iorw, iorw
+    ret
+.globl tarwin_rv64_cbo_inval_blocks
+tarwin_rv64_cbo_inval_blocks:
+    fence iorw, iorw
+    beqz a1, 2f
+1:  .word 0x0005200f              /* cbo.inval (a0) */
+    addi a0, a0, 64
+    addi a1, a1, -1
+    bnez a1, 1b
+2:  fence iorw, iorw
+    ret
+
 /* Guest entry and exit (Tarwin section 23).
  *
  * void tarwin_rv64_guest_run(uint64_t *state)
