@@ -1,5 +1,11 @@
 struct TcpPeerSyn {
   let sequence: UInt32, window: UInt16, mss: UInt16?, scale: UInt8?, timestamp: UInt32?, sack: Bool
+  var payload: [UInt8]
+  let fastOpenCookieRequest: Bool
+  let fastOpenCookie: [UInt8]?
+  /// Byte prefix of payload the server accepted with a validated Fast Open
+  /// cookie. Zero is also the ordinary-handshake fallback state.
+  var fastOpenAcceptedBytes = 0
   /// The SYN's three ECN flag bits as one ACE-shaped value and its IP-ECN
   /// field — RFC 9768 Table 2 server inputs.
   let ace: UInt8
@@ -20,12 +26,15 @@ struct TcpPeerSyn {
     mark = p.ecn
     mpSynBody = p.options.multipath.first(where: { $0.subtype == 0 }).map { Array($0.body) }
     mpJoinSynBody = p.options.multipath.first(where: { $0.subtype == 1 }).map { Array($0.body) }
+    payload = Array(p.payload)
+    fastOpenCookieRequest = p.options.fastOpenCookieRequest
+    fastOpenCookie = p.options.fastOpenCookie
   }
   /// When the server is AccECN-capable and the SYN requested it, the
   /// SYN/ACK answers with the Table 2 reflection of the SYN's IP-ECN field.
   func reply(
     path: TcpPath, sequence local: UInt32, capacity: Int, stamp: UInt32?, accurate: Bool = false,
-    mpBody: [UInt8]? = nil
+    mpBody: [UInt8]? = nil, fastOpenCookie: [UInt8]? = nil, omitFastOpen: Bool = false
   ) -> [UInt8] {
     let answer = accurate ? AccEcnNegotiation.serverAnswer(synAce: ace, synMark: mark, accurate: true) : 0
     let offer = accurate && ace == 0b111
@@ -37,22 +46,27 @@ struct TcpPeerSyn {
     if let mpBody {
       options += [30, UInt8(2 + mpBody.count)] + mpBody
     }
+    if !omitFastOpen, let fastOpenCookie, let option = tcpFastOpenOption(cookie: fastOpenCookie) {
+      options += option
+    }
     return path.encode(
-      local, sequence &+ 1, 18 | ecnFlags, UInt32(min(capacity, 65535)), options, [],
-      ae: offer && answer & 4 != 0)
+      local, sequence &+ 1 &+ UInt32(fastOpenAcceptedBytes), 18 | ecnFlags,
+      UInt32(min(capacity, 65535)), options, [], ae: offer && answer & 4 != 0)
   }
 }
 private struct HalfOpen {
   let path: TcpPath, peer: TcpPeerSyn, sequence: UInt32, offset: UInt32?, expires: UInt64
   var retryAt: UInt64, rto: UInt64 = 1_000_000_000, sent = false
   var accurate = false
+  var fastOpenCookie: [UInt8]?
   var mpResponder: MpResponder?
   var mpJoinResponder: MpJoinResponder?
   func response(_ capacity: Int, now: UInt64) -> [UInt8] {
     let ts = offset.map { $0 &+ UInt32(truncatingIfNeeded: now / 1_000_000) }
     return peer.reply(
       path: path, sequence: sequence, capacity: capacity, stamp: ts, accurate: accurate,
-      mpBody: mpResponder?.synAckOptionBody() ?? mpJoinResponder?.synAckOptionBody())
+      mpBody: mpResponder?.synAckOptionBody() ?? mpJoinResponder?.synAckOptionBody(),
+      fastOpenCookie: fastOpenCookie, omitFastOpen: sent)
   }
 }
 public enum TcpListenInput: ~Copyable {
@@ -73,6 +87,9 @@ public struct TcpListener: ~Copyable {
     guard !closed, !entries.isEmpty else { return nil }
     return entries.map { min($0.retryAt, $0.expires) }.min()
   }
+  /// Server cookie authority for passive Fast Open. nil disables the
+  /// mechanism: cookie options and SYN data fall back to ordinary handshake.
+  private let fastOpen: TcpFastOpenCookieAuthority?
   /// Per-connection responder keys. nil disables multipath entirely — SYNs
   /// offering MP_CAPABLE are answered as plain TCP. The closure must draw
   /// fresh unpredictable key material per call (same entropy class as ISS).
@@ -86,6 +103,7 @@ public struct TcpListener: ~Copyable {
   public init?(
     serverEntitled: Bool, local: [UInt8], port: UInt16, interface: UInt64, epoch: UInt64,
     backlog: Int, receiveBytes: Int, control: TcpControlLaw = .bbr,
+    fastOpen: TcpFastOpenCookieAuthority? = nil,
     multipathKeys: (() -> UInt64)? = nil,
     multipathJoin: (
       lookup: (UInt32) -> (localKey: UInt64, peerKey: UInt64)?, nonce: () -> UInt32, addressId: UInt8
@@ -102,6 +120,7 @@ public struct TcpListener: ~Copyable {
     limit = backlog
     capacity = receiveBytes
     self.control = control
+    self.fastOpen = fastOpen
     self.multipathKeys = multipathKeys
     self.multipathJoin = multipathJoin
     entries.reserveCapacity(backlog)
@@ -153,7 +172,7 @@ public struct TcpListener: ~Copyable {
         return .pending
       }
       guard e.sent, p.flags & 0x36 == 16, p.ack == e.sequence &+ 1,
-        p.sequence == e.peer.sequence &+ 1,
+        p.sequence == e.peer.sequence &+ 1 &+ UInt32(e.peer.fastOpenAcceptedBytes),
         p.payload.count + (p.flags & 1 != 0 ? 1 : 0) <= min(capacity, 65535)
       else { return .ignored }
       if e.offset != nil {
@@ -187,10 +206,24 @@ public struct TcpListener: ~Copyable {
       entries.remove(at: i)
       return .established(c)
     }
-    guard p.flags & 0x3f == 2, p.payload.isEmpty else { return .ignored }
+    guard p.flags & 0x3f == 2 else { return .ignored }
     guard entries.count < limit else { return .full }
     let (iss, ts) = initial()
-    let syn = TcpPeerSyn(p)
+    var syn = TcpPeerSyn(p)
+    var issuedCookie: [UInt8]?
+    if let authority = fastOpen {
+      if syn.fastOpenCookieRequest, p.payload.isEmpty {
+        issuedCookie = authority.issue(client: path.remote, at: now)
+      } else if let cookie = syn.fastOpenCookie,
+        authority.valid(cookie, client: path.remote, at: now)
+      {
+        syn.fastOpenAcceptedBytes = min(syn.payload.count, capacity)
+      }
+    }
+    // Half-open storage is not a receive-buffer allocation. Retain only a
+    // validated accepted prefix; dropped fallback data belongs to the peer's
+    // post-handshake retransmission, never to listener memory.
+    syn.payload = Array(syn.payload.prefix(syn.fastOpenAcceptedBytes))
     var responder: MpResponder?
     var joinResponder: MpJoinResponder?
     if syn.mpJoinSynBody != nil, let join = multipathJoin,
@@ -211,8 +244,8 @@ public struct TcpListener: ~Copyable {
       HalfOpen(
         path: path, peer: syn, sequence: iss,
         offset: p.options.timestamp == nil ? nil : ts, expires: tcpLater(now, 60_000_000_000),
-        retryAt: now, accurate: control == .prague, mpResponder: responder,
-        mpJoinResponder: joinResponder))
+        retryAt: now, accurate: control == .prague, fastOpenCookie: issuedCookie,
+        mpResponder: responder, mpJoinResponder: joinResponder))
     reply(entries.count - 1, now: now, emit: emit)
     return .pending
   }
