@@ -640,6 +640,36 @@ final class MpPipeTests: XCTestCase {
     XCTAssertEqual(decoded.dataSequence, serverIdsn)
   }
 
+  func testSingleSubflowChecksumFailureSendsRetryableMpFailAck() {
+    for first in [true, false] {
+      guard var c = openExternalChecksum() else { return XCTFail("no connection") }
+      var pipe = makePipe()
+      pipe.addSubflow(1, mss: 1000, first: first)
+      feedInboundChecksummed(&c, seq: 71, dsn: serverIdsn, payload: [1, 2, 3], corrupt: true, at: 5)
+      pipe.input(subflow: 1, connection: &c)
+      var rejected: [[UInt8]] = []
+      _ = pipe.service(subflow: 1, connection: &c, at: 6, limit: 1000) {
+        rejected.append($0)
+        return false
+      }
+      XCTAssertEqual(rejected.count, 1)
+      XCTAssertEqual(c.state, .established)
+      var sent: [[UInt8]] = []
+      _ = pipe.service(subflow: 1, connection: &c, at: 7, limit: 1000) {
+        sent.append($0)
+        return true
+      }
+      guard let frame = sent.first, let segment = tcpSegment(frame),
+        let option = segment.options.multipath.first(where: { $0.subtype == 6 }),
+        let failure = MpFail.decode(option.body[...])
+      else { return XCTFail("missing MP_FAIL ACK") }
+      XCTAssertEqual(segment.flags & 0x14, 0x10)
+      XCTAssertEqual(failure.dataSequence, serverIdsn)
+      XCTAssertEqual(c.state, .established)
+      XCTAssertEqual(pipe.readableBytes, 0)
+    }
+  }
+
   func testChecksumFailureDiscardsBufferedSuffixAcrossSubflows() {
     guard var failed = openExternalChecksum(), var survivor = openExternalChecksum() else {
       return XCTFail("no connection")

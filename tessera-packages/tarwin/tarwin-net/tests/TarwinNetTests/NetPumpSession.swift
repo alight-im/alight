@@ -146,6 +146,36 @@ final class NetPumpSessionTests: XCTestCase {
     XCTAssertNil(pump.sessionFor(connection: id))
   }
 
+  func testSingleSubflowMpFailAckPrecedesOrdinaryPumpOutput() {
+    let pump = NetPump(capacity: 4)
+    guard let id = multipathConnection(pump, checksum: true) else {
+      return XCTFail("no connection")
+    }
+    let session = sessionOne(pump, connection: id)
+    let payload: [UInt8] = [1, 2, 3]
+    let sum = mpDssChecksum(
+      dsn: serverIdsn, subflowSequence: 71, dataLevelLength: 3, payload: payload) ^ 0xffff
+    let body = DssOption(
+      dataAck: nil, dataSequence: serverIdsn, subflowSequence: 71,
+      dataLevelLength: 3, checksum: sum, dataFin: false
+    ).encode(ack64: false, dsn64: true)
+    var options: [UInt8] = [30, UInt8(2 + body.count)] + body
+    while options.count % 4 != 0 { options.append(1) }
+    let segment = tcpSegment(wire(71, payload, flags: 16, options: options, ack: 1001, window: 60000))!
+    XCTAssertTrue(pump.input(segment, at: 5))
+    XCTAssertEqual(pump.sessionReadable(session), 0)
+    XCTAssertFalse(pump.pump(id, at: 6) { _ in false })
+    let sink = Sink()
+    XCTAssertTrue(pump.pump(id, at: 7) { sink.publish($0) })
+    guard let packet = sink.packets.first, let reply = tcpSegment(packet.bytes),
+      let option = reply.options.multipath.first(where: { $0.subtype == 6 }),
+      let failure = MpFail.decode(option.body[...])
+    else { return XCTFail("missing MP_FAIL ACK") }
+    XCTAssertEqual(reply.flags & 0x14, 0x10)
+    XCTAssertEqual(failure.dataSequence, serverIdsn)
+    XCTAssertEqual(pump.state(of: id), .established)
+  }
+
   func testRemovingConnectionDetachesSessionSubflow() {
     let pump = NetPump(capacity: 4)
     guard let id = multipathConnection(pump) else { return XCTFail("no connection") }

@@ -909,6 +909,19 @@ public struct TcpConnection: ~Copyable {
         una, ack.next, 16, UInt32(min(65535, ack.window >> receiveShift)), opts, [],
         ae: false))
   }
+  /// Request checksum fallback on the remaining subflow without closing it.
+  mutating func sendMultipathFail(
+    dataSequence: UInt64, at now: UInt64, emit: ([UInt8]) -> Bool
+  ) -> Bool {
+    guard mpSendIdsn != 0, stamp(now) else { return false }
+    let body = MpFail(dataSequence: dataSequence).encode()
+    var options: [UInt8] = [30, UInt8(2 + body.count)] + body
+    while options.count % 4 != 0 { options.append(1) }
+    let ack = rx.acknowledgement
+    return emit(
+      path.encode(
+        next, ack.next, 16, UInt32(min(65535, ack.window >> receiveShift)), options, [], ae: false))
+  }
   /// Close this subflow with a TCP RST carrying MP_FAIL (RFC 8684 §3.7).
   /// This is the multi-subflow checksum-fallback action: the affected
   /// subflow cannot recover because middlebox payload mutation desynchronized

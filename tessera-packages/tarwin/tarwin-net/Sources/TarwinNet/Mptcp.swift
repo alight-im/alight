@@ -657,7 +657,7 @@ public struct MpSubflowIntegrity {
   ) -> MpFallbackDecision {
     guard !closed else { return .none }
     closed = true
-    if singleSubflowContiguous, role == .initial { return .infiniteMappingFallback }
+    if singleSubflowContiguous { return .infiniteMappingFallback }
     return .sendFail(dataSequence: dsn)
   }
   /// Unmapped data filled a receive window with no mapping in sight:

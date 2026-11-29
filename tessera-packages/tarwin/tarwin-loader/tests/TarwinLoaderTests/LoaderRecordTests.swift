@@ -47,6 +47,115 @@ private func readRecords(_ bytes: [UInt8]) -> LoaderDirectory? {
 }
 
 final class LoaderRecordTests: XCTestCase {
+  func testKernelInstallationRequiresKernelProfileAndRelativeOnlyRecords() throws {
+    var file = [UInt8](repeating: 0, count: 0x5000)
+    func put(_ value: UInt64, _ at: Int, _ size: Int) {
+      file[at..<(at + size)] = le(value, size)[...]
+    }
+    put(0x464c_457f, 0, 4)
+    file[4...6] = [2, 1, 1]
+    put(3, 16, 2)
+    put(UInt64(ElfMachine.x64), 18, 2)
+    put(1, 20, 4)
+    put(2, 24, 8)
+    put(64, 32, 8)
+    put(0x4000, 40, 8)
+    put(64, 52, 2)
+    put(56, 54, 2)
+    put(3, 56, 2)
+    put(64, 58, 2)
+    put(3, 60, 2)
+    put(1, 62, 2)
+    for (at, flags, offset, address, length): (Int, UInt64, UInt64, UInt64, UInt64) in [
+      (64, 5, 0x1000, 0, 4), (120, 6, 0x2000, 0x2000, 16),
+    ] {
+      put(1, at, 4)
+      put(flags, at + 4, 4)
+      put(offset, at + 8, 8)
+      put(address, at + 16, 8)
+      put(length, at + 32, 8)
+      put(0x1000, at + 40, 8)
+      put(0x1000, at + 48, 8)
+    }
+    file[0x1000..<0x1004] = [1, 2, 3, 4]
+    put(0x10, 0x2000, 8)
+    put(0x20, 0x2008, 8)
+    put(4, 176, 4)
+    put(0x3000, 176 + 8, 8)
+    var note = 0x3000
+    var profileOffset = 0
+    for (kind, payload): (UInt64, [UInt8]) in [
+      (1, [UInt8](repeating: 0, count: 32)), (3, Array("[]".utf8)),
+      (4, [1]), (5, [1]), (7, [3, 4]),
+    ] {
+      put(8, note, 4)
+      put(UInt64(payload.count), note + 4, 4)
+      put(kind, note + 8, 4)
+      file[(note + 12)..<(note + 20)] = Array("Tessera\0".utf8)[...]
+      file[(note + 20)..<(note + 20 + payload.count)] = payload[...]
+      if kind == 7 { profileOffset = note + 20 }
+      note += 20 + ((payload.count + 3) & ~3)
+    }
+    put(UInt64(note - 0x3000), 176 + 32, 8)
+    let names = Array("\0.tirload\0".utf8)
+    file[0x4300..<(0x4300 + names.count)] = names[...]
+    put(3, 0x4000 + 64 + 4, 4)
+    put(0x4300, 0x4000 + 64 + 24, 8)
+    put(UInt64(names.count), 0x4000 + 64 + 32, 8)
+    put(1, 0x4000 + 128, 4)
+    put(1, 0x4000 + 128 + 4, 4)
+    put(0x4400, 0x4000 + 128 + 24, 8)
+    var records = Records()
+    records.tables = [le(0x2000, 8) + le(3, 8), [], [], [], [], [], le(0, 4), []]
+    records.counts = [2, 0, 0, 0, 0, 0, 1, 0]
+    func setRecords() {
+      let bytes = records.serialized()
+      file[0x4400..<(0x4400 + bytes.count)] = bytes[...]
+      put(UInt64(bytes.count), 0x4000 + 128 + 32, 8)
+    }
+    setRecords()
+    var memory = [UInt8](repeating: 0xa5, count: 0x3000)
+    let virtual: UInt64 = 0xffff_8000_0000_0000
+    let physical: UInt64 = 0x4000_0000
+    func install(virtualBase: UInt64, physicalBase: UInt64) throws -> UInt64? {
+      try file.withUnsafeBytes { bytes in
+        let image = try XCTUnwrap(inspectLayout(
+          bytes, target: ElfMachine.x64, addressLimit: 0x10000,
+          finalized: false, requiresEntry: true, requiresLoaderRecords: true))
+        return memory.withUnsafeMutableBytes {
+          installKernelImage(
+            image, file: bytes, memory: $0, virtualBase: virtualBase, physicalBase: physicalBase)
+        }
+      }
+    }
+    XCTAssertEqual(try install(virtualBase: virtual, physicalBase: physical), physical + 2)
+    var expected = [UInt8](repeating: 0, count: memory.count)
+    expected[0..<4] = [1, 2, 3, 4]
+    expected[0x2000..<0x2008] = le(virtual + 0x10, 8)[...]
+    expected[0x2008..<0x2010] = le(virtual + 0x20, 8)[...]
+    XCTAssertEqual(memory, expected)
+    memory = [UInt8](repeating: 0xa5, count: memory.count)
+    let before = memory
+    XCTAssertNil(try install(virtualBase: virtual + 1, physicalBase: physical))
+    XCTAssertNil(try install(virtualBase: virtual, physicalBase: physical + 1))
+    XCTAssertEqual(memory, before)
+    file[profileOffset] = 0
+    XCTAssertNil(try install(virtualBase: virtual, physicalBase: physical))
+    XCTAssertEqual(memory, before)
+    file[profileOffset] = 3
+    records.tables[3] = le(0x2008, 8) + le(1, 2)
+    records.counts[3] = 1
+    setRecords()
+    XCTAssertNil(try install(virtualBase: virtual, physicalBase: physical))
+    XCTAssertEqual(memory, before)
+    records.tables[3] = []
+    records.counts[3] = 0
+    records.tables[6] = le(1, 4)
+    setRecords()
+    XCTAssertNil(try install(virtualBase: virtual, physicalBase: physical))
+    XCTAssertEqual(memory, before)
+  }
+
   func testStageImageAndRelativeRelocationsAreAtomic() throws {
     var file = [UInt8](repeating: 0, count: 0x3000)
     func put(_ value: UInt64, _ at: Int, _ size: Int) {

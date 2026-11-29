@@ -127,7 +127,8 @@ final class HostedTaskInstance {
       guard command(.setThreadPolicy(
         id: threadID, policy: schedulingPolicy.kind,
         periodNanos: schedulingPolicy.periodNanos,
-        computationNanos: schedulingPolicy.computationNanos)) == KERN_SUCCESS
+        computationNanos: schedulingPolicy.computationNanos,
+        constraintNanos: schedulingPolicy.periodNanos)) == KERN_SUCCESS
       else {
         rollbackCreated()
         return .outOfMemory
