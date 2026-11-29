@@ -52,6 +52,58 @@ extension KernelState {
     guard let object = memoryComposition.object(forKoid: koid) else { return }
     _ = memoryComposition.objects.destroy(object)
   }
+
+  /// Whole-object byte copy for kernel consumers. nil when the koid is not a
+  /// live memory object or backing restoration fails.
+  func readMemoryObjectBytes(koid: UInt64) -> [UInt8]? {
+    guard let object = memoryComposition.object(forKoid: koid),
+      let info = memoryComposition.objects.info(object)
+    else { return nil }
+    let count = info.pages * Int(KernelState.memoryPageSize)
+    var bytes = [UInt8](repeating: 0, count: count)
+    let ok = bytes.withUnsafeMutableBytes {
+      memoryComposition.objects.read(object, offset: 0, into: $0)
+    }
+    return ok ? bytes : nil
+  }
+
+  /// Create a memory object holding exact bytes (page-rounded, zero-padded),
+  /// mint its kernel object header and record the owner — without installing
+  /// any handle. Startup-entry assembly installs the header into the child's
+  /// staging table with narrowed rights. On any failure nothing leaks.
+  func createMemoryObject(bytes: [UInt8], owner: TarwindProcessID, ownerJob: UInt64)
+    -> UnsafePointer<ObjectHeader>?
+  {
+    let pageSize = Int(KernelState.memoryPageSize)
+    let pages = max(1, (bytes.count + pageSize - 1) / pageSize)
+    guard let object = memoryComposition.objects.create(kind: .anonymous, pages: pages)
+    else { return nil }
+    let written = bytes.withUnsafeBytes {
+      memoryComposition.objects.write(object, offset: 0, from: $0)
+    }
+    guard written else {
+      _ = memoryComposition.objects.destroy(object)
+      return nil
+    }
+    guard let header = ObjectHeader(
+      source: source, ownerJob: ownerJob,
+      kind: TarwinKind.memory, maximumRights: TarwinRights.defaultCreated | TarwinRights.map)
+    else {
+      _ = memoryComposition.objects.destroy(object)
+      return nil
+    }
+    let stored = arena.store(consume header)
+    headers.append(stored)
+    guard memoryComposition.bind(koid: stored.pointee.koid, object: object, resizable: false)
+    else {
+      headers.removeAll { $0 == stored }
+      if stored.pointee.release() == .destroy { retired.append(UnsafePointer(stored)) }
+      _ = memoryComposition.objects.destroy(object)
+      return nil
+    }
+    memoryOwners[stored.pointee.koid] = owner
+    return UnsafePointer(stored)
+  }
 }
 
 /// The kernel-side memory call context: handle-table access, entitlements,
