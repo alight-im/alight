@@ -16,7 +16,7 @@ let package = Package(
     .package(path: "\(root)/tarwin-mm"), .package(path: "\(root)/tarwin-loader"),
     .package(path: "\(root)/tarwin-block/hosted/tarwin-block-hosted"),
     .package(path: "\(root)/trfs/hosted/trfs-hosted"), .package(path: "\(root)/trfs"),
-    .package(path: "\(root)/tarwin-net/hosted/tarwin-net-hosted"),
+    .package(path: "\(root)/tarwin-net"), .package(path: "\(root)/tarwin-net/hosted/tarwin-net-hosted"),
     .package(path: "\(root)/tarwin-loader/w0"),
     .package(path: "\(root)/tarwin-syscall/hosted/trap-decode"),
     .package(path: "\(root)/tarwin-loader/hosted/TarwinLoaderHosted"),
@@ -51,6 +51,8 @@ let package = Package(
       .product(name: "TarwinFsWire", package: "trfs"),
       .product(name: "TarwinReadOnlyFS", package: "trfs"),
       .product(name: "TarwinIPC", package: "tarwin-ipc"),
+      .product(name: "TarwinIPCObservers", package: "tarwin-ipc"),
+      .product(name: "TarwinNet", package: "tarwin-net"),
       .product(name: "TarwinNetHosted", package: "tarwin-net-hosted"),
     ]),
     .target(name: "TarwindSigning", dependencies: [

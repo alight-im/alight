@@ -1,7 +1,9 @@
 import Foundation
 import TarwinABI
 import TarwinArchHosted
+import TarwinIPC
 import TarwinIPCChannels
+import TarwinIPCObservers
 import TarwinObject
 import TarwinSched
 import TarwinSync
@@ -9,6 +11,7 @@ import TarwinSyncCalls
 import TarwinSyscall
 import TarwinTime
 import TRFSHosted
+import TarwinNet
 import TarwinNetHosted
 
 final class KernelState: @unchecked Sendable {
@@ -39,6 +42,8 @@ final class KernelState: @unchecked Sendable {
   var processes: [TarwindProcessID: KernelProcess] = [:]
   var eventObjects: [UInt64: UnsafeMutablePointer<EventEndpoints>] = [:]
   var channelObjects: [UInt64: UnsafeMutablePointer<ChannelPair>] = [:]
+  var portObjects: [UInt64: UnsafeMutablePointer<PortObject>] = [:]
+  let networkWorker: NetWorker
   var headers: [UnsafeMutablePointer<ObjectHeader>] = []
   var pending: [TarwindContinuationID: PendingCall] = [:]
   var completions: [TarwindContinuationID: CallResult] = [:]
@@ -69,6 +74,9 @@ final class KernelState: @unchecked Sendable {
     guard writer.pointee.publish(clocks) else { throw TarwindError.unavailable }
     timers = arena.store(OneShotTimers(storage: arena.initialized(TimerSlot(), count: 64),
       identity: 1, domain: .monotonic, wakesSystem: false)!)
+    networkWorker = NetWorker(capacity: 1024, interface: 1, epoch: 1) {
+      (UInt32.random(in: UInt32.min...UInt32.max), nil)
+    }
     host.bootStage("objects")
     host.bootStage("syscalls")
     host.bootStage("storage")
@@ -81,6 +89,11 @@ final class KernelState: @unchecked Sendable {
 
   func start() throws {
     host.bootStage("scheduler")
+    networkWorker.signalSink = { [weak self] koid, bits in
+      guard let self, let header = headers.first(where: { $0.pointee.koid == koid }) else { return }
+      _ = header.pointee.updateSignals(clear: 7, set: bits & 7)
+      notify(UnsafePointer(header))
+    }
     guard scheduler.create(id: 1, qos: workerKey.qos), scheduler.wake(1, now: now().monotonic) else {
       throw TarwindError.unavailable
     }
@@ -100,16 +113,29 @@ final class KernelState: @unchecked Sendable {
     while !lock.withLock({ stopped }) {
       do {
         let delivered = try events.wait(timeoutNanos: 10_000_000)
-        if !delivered.isEmpty {
-          lock.withLock {
-            for event in delivered { networkReady(event) }
-            serviceTimers()
-          }
+        lock.withLock {
+          for event in delivered { networkReady(event) }
+          serviceNetwork()
+          serviceTimers()
         }
       } catch {
         host.console("hosted event service failed: \(error)")
         lock.withLock { stopped = true }
       }
+    }
+  }
+
+  /// Drive the serialized native endpoint worker. Until a real driver bridge
+  /// exists, frames emitted on its loopback generation are reinjected here;
+  /// bounded iterations prevent one noisy tuple from monopolizing the kernel.
+  func serviceNetwork() {
+    guard !stopped else { return }
+    let time = now().monotonic
+    for _ in 0..<16 {
+      networkWorker.runPass(at: time)
+      let frames = networkWorker.drainDriver()
+      if frames.isEmpty { break }
+      for frame in frames { _ = networkWorker.pump.publishLoopback(frame.bytes) }
     }
   }
 
@@ -143,14 +169,20 @@ final class KernelState: @unchecked Sendable {
       let wait = pending.values.first(where: { $0.ticket == ticket }) else { return }
     pending.removeValue(forKey: wait.id)
     if let timer = wait.timer { _ = timers.pointee.cancel(timer) }
-    let result = waitCallCompletion(reason)
-    completions[wait.id] = CallResult(status: result.status, first: UInt64(wait.object?.pointee.signals ?? 0))
+    if wait.isPortWait {
+      completions[wait.id] = completePortWait(wait, reason: reason)
+    } else {
+      let result = waitCallCompletion(reason)
+      completions[wait.id] = CallResult(status: result.status, first: UInt64(wait.object?.pointee.signals ?? 0))
+    }
     if let object = wait.object, object.pointee.release() == .destroy { retired.append(object) }
     usedSlots.remove(ticket.slot)
   }
 
   func notify(_ object: UnsafePointer<ObjectHeader>) {
-    let matches = pending.values.filter { $0.object == object && object.pointee.signals & $0.mask != 0 }
+    let matches = pending.values.filter {
+      !$0.isPortWait && $0.object == object && object.pointee.signals & $0.mask != 0
+    }
     for wait in matches {
       _ = objectWaits.pointee.finish(wait.ticket, reason: .woken, change: { changed($0) })
     }
@@ -171,6 +203,12 @@ final class KernelState: @unchecked Sendable {
       }
       if let pair = channelObjects[object.pointee.koid], let end = pair.pointee.end(of: object) {
         pair.pointee.close(end, retire: { retired.append($0) })
+      }
+      if object.pointee.kind == TarwinKind.endpoint {
+        networkWorker.destroyEndpoint(koid: object.pointee.koid)
+      }
+      if let port = portObjects.removeValue(forKey: object.pointee.koid) {
+        port.pointee.withQueue(notify: { _ in }) { $0.close() }
       }
     }
   }

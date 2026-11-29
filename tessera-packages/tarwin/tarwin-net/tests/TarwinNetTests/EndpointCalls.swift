@@ -70,7 +70,8 @@ private final class MockContext: EndpointCallContext {
   var lastChildKoid: UInt64?, lastChildHandle: UInt64 = 0
   func mintEndpoint(rights: UInt64) -> (koid: UInt64, handle: UInt64)? {
     let header = UnsafeMutablePointer<ObjectHeader>.allocate(capacity: 1)
-    header.initialize(to: ObjectHeader(source: ids, ownerJob: 0, kind: TarwinKind.endpoint, maximumRights: 15)!)
+    header.initialize(to: ObjectHeader(source: ids, ownerJob: 0, kind: TarwinKind.endpoint,
+      maximumRights: TarwinRights.defaultCreated)!)
     headers.append(header)
     objects[header.pointee.koid] = UnsafePointer(header)
     guard let name = installHandle(UnsafePointer(header), rights: rights) else { return nil }

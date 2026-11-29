@@ -47,10 +47,11 @@ public struct NetRule: Sendable, Hashable {
 
 /// What an app's signed entitlements allow (from the Tarwin loader).
 public struct NetEntitlements: Sendable, Hashable {
-  public var client: Bool, server: Bool
-  public init(client: Bool = false, server: Bool = false) {
+  public var client: Bool, server: Bool, local: Bool
+  public init(client: Bool = false, server: Bool = false, local: Bool = false) {
     self.client = client
     self.server = server
+    self.local = local
   }
 }
 

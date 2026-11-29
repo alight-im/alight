@@ -142,11 +142,11 @@ public struct EndpointSyncCalls<C: EndpointCallContext>: CallProvider {
     guard family <= 1, proto <= 3, options & ~3 == 0 else { return endpointCallError(1) }
     let entitlements = context.callerEntitlements()
     let anyNetwork = entitlements & (NetWorker.networkClient | NetWorker.networkServer | (1 << 3))
-    guard anyNetwork != 0 else { return endpointCallError(4) }
-    guard let minted = context.mintEndpoint(rights: 15) else { return endpointCallError(28) }
+    guard anyNetwork != 0 else { return endpointCallError(5) }
+    guard let minted = context.mintEndpoint(rights: TarwinRights.defaultCreated) else { return endpointCallError(32) }
     guard context.worker.createEndpoint(
       koid: minted.koid, family: UInt32(family), proto: UInt32(proto))
-    else { return endpointCallError(28) }
+    else { return endpointCallError(32) }
     // §15.2 EndpointOptions: ReuseAddress bit0 permits port sharing when
     // both endpoints carry it.
     if options & 1 != 0 { context.worker.setReuseAddress(minted.koid, true) }
@@ -172,7 +172,7 @@ public struct EndpointSyncCalls<C: EndpointCallContext>: CallProvider {
       }
       switch result {
       case .none: return CallResult()
-      case .denied: return endpointCallError(4)
+      case .denied: return endpointCallError(5)
       case .wrongState: return endpointCallError(23)
       case .invalidTuple: return endpointCallError(1)
       case .unknownEndpoint, .tableFull: return endpointCallError(2)
@@ -198,7 +198,7 @@ public struct EndpointSyncCalls<C: EndpointCallContext>: CallProvider {
         receiveBytes: 65536, entitlements: entitlements)
       {
       case .none: return CallResult()
-      case .denied: return endpointCallError(4)
+      case .denied: return endpointCallError(5)
       case .wrongState: return endpointCallError(23)
       case .invalidTuple: return endpointCallError(1)
       case .unknownEndpoint, .tableFull: return endpointCallError(2)
@@ -227,7 +227,7 @@ public struct EndpointSyncCalls<C: EndpointCallContext>: CallProvider {
         case .invalidTuple: return endpointCallError(1)
         case .wrongState: return endpointCallError(23)
         case .unknownEndpoint: return endpointCallError(2)
-        case .denied: return endpointCallError(4)
+        case .denied: return endpointCallError(5)
         case .addressInUse: return endpointCallError(63)
         case .tableFull, .none: break
         }
@@ -259,11 +259,11 @@ public struct EndpointSyncCalls<C: EndpointCallContext>: CallProvider {
       switch result {
       case .failure(let error):
         switch error {
-        case .denied: return endpointCallError(4)
+        case .denied: return endpointCallError(5)
         case .wrongState: return endpointCallError(23)
         case .invalidTuple: return endpointCallError(1)
         case .unknownEndpoint: return endpointCallError(2)
-        case .tableFull: return endpointCallError(28)
+        case .tableFull: return endpointCallError(32)
         case .addressInUse: return endpointCallError(63)
         }
       case .success(let connection):
@@ -311,7 +311,7 @@ public struct EndpointSyncCalls<C: EndpointCallContext>: CallProvider {
     let ctx = context
     let worker = ctx.worker
     let peerOut = words[1], port = words[2], key = words[3]
-    return withEndpoint(words[0], need: 8) { koid in
+    return withEndpoint(words[0], need: 4) { koid in
       guard case .listener(let pumpListener)? = worker.binding(of: koid) else {
         return endpointCallError(23)
       }
@@ -334,14 +334,14 @@ public struct EndpointSyncCalls<C: EndpointCallContext>: CallProvider {
         }
         // child object carries the stream binding; rights mirror the
         // listener's stream needs (read+write+manage).
-        guard let minted = ctx.mintEndpoint(rights: 15) else {
+        guard let minted = ctx.mintEndpoint(rights: TarwinRights.defaultCreated) else {
           ctx.postCompletion(
-            port: port, key: key, error: syscallStatus(28, 6), result0: 0, result1: 0, aux: 0)
+            port: port, key: key, error: syscallStatus(32, 6), result0: 0, result1: 0, aux: 0)
           return true
         }
         guard worker.createEndpoint(koid: minted.koid) else {
           ctx.postCompletion(
-            port: port, key: key, error: syscallStatus(28, 6), result0: 0, result1: 0, aux: 0)
+            port: port, key: key, error: syscallStatus(32, 6), result0: 0, result1: 0, aux: 0)
           return true
         }
         worker.rebindStream(minted.koid, connection: connection)
@@ -842,7 +842,7 @@ public struct EndpointSyncCalls<C: EndpointCallContext>: CallProvider {
       else { return endpointCallError(1) }
       let ctx = context
       let worker = ctx.worker
-      return withEndpoint(words[0], need: 8) { koid in
+      return withEndpoint(words[0], need: 512) { koid in
         guard case .datagram? = worker.binding(of: koid) else { return endpointCallError(23) }
         let joined =
           words[1] == 10
@@ -858,7 +858,7 @@ public struct EndpointSyncCalls<C: EndpointCallContext>: CallProvider {
         | UInt32(raw[3]) << 24
       guard value >= 1, value <= 255 else { return endpointCallError(1) }
       let worker = context.worker
-      return withEndpoint(words[0], need: 8) { koid in
+      return withEndpoint(words[0], need: 512) { koid in
         worker.setHopLimit(koid, UInt8(value))
         return CallResult()
       }
@@ -872,7 +872,7 @@ public struct EndpointSyncCalls<C: EndpointCallContext>: CallProvider {
         | UInt32(raw[3]) << 24
       if words[1] == 12, value > 255 { return endpointCallError(1) }
       let worker = context.worker
-      return withEndpoint(words[0], need: 8) { koid in
+      return withEndpoint(words[0], need: 512) { koid in
         guard case .datagram? = worker.binding(of: koid) else { return endpointCallError(23) }
         let applied =
           words[1] == 12
@@ -886,7 +886,7 @@ public struct EndpointSyncCalls<C: EndpointCallContext>: CallProvider {
       else { return endpointCallError(1) }
       let enabled = raw[0] != 0 || raw[1] != 0 || raw[2] != 0 || raw[3] != 0
       let worker = context.worker
-      return withEndpoint(words[0], need: 8) { koid in
+      return withEndpoint(words[0], need: 512) { koid in
         guard case .datagram? = worker.binding(of: koid) else { return endpointCallError(23) }
         worker.setBroadcastAllowed(koid, enabled)
         return CallResult()
@@ -901,7 +901,7 @@ public struct EndpointSyncCalls<C: EndpointCallContext>: CallProvider {
         | UInt32(raw[3]) << 24
       guard value <= 63 else { return endpointCallError(1) }
       let worker = context.worker
-      return withEndpoint(words[0], need: 8) { koid in
+      return withEndpoint(words[0], need: 512) { koid in
         worker.setDscp(koid, UInt8(value))
         return CallResult()
       }
@@ -912,7 +912,7 @@ public struct EndpointSyncCalls<C: EndpointCallContext>: CallProvider {
       else { return endpointCallError(1) }
       let enabled = raw[0] != 0 || raw[1] != 0 || raw[2] != 0 || raw[3] != 0
       let worker = context.worker
-      return withEndpoint(words[0], need: 8) { koid in
+      return withEndpoint(words[0], need: 512) { koid in
         worker.setReceiveTimestamps(koid, enabled)
         return CallResult()
       }
@@ -927,10 +927,10 @@ public struct EndpointSyncCalls<C: EndpointCallContext>: CallProvider {
     if (1...4).contains(words[1]), raw.count >= 4 {
       let value = UInt32(raw[0]) | UInt32(raw[1]) << 8 | UInt32(raw[2]) << 16
         | UInt32(raw[3]) << 24
-      return withEndpoint(words[0], need: 8) { koid in
+      return withEndpoint(words[0], need: 512) { koid in
         switch worker.setKeepAliveKnob(koid, knob: UInt32(words[1]), value: value) {
         case .none: return CallResult()
-        case .denied: return endpointCallError(4)
+        case .denied: return endpointCallError(5)
         case .wrongState: return endpointCallError(23)
         case .invalidTuple: return endpointCallError(1)
         case .unknownEndpoint, .tableFull: return endpointCallError(2)
@@ -939,10 +939,10 @@ public struct EndpointSyncCalls<C: EndpointCallContext>: CallProvider {
       }
     }
     guard let parsed = decodeOptionValue(UInt32(words[1]), raw) else { return endpointCallError(10) }
-    return withEndpoint(words[0], need: 8) { koid in
+    return withEndpoint(words[0], need: 512) { koid in
       switch worker.setEndpointOption(koid, parsed) {
       case .none: return CallResult()
-      case .denied: return endpointCallError(4)
+      case .denied: return endpointCallError(5)
       case .wrongState: return endpointCallError(23)
       case .invalidTuple: return endpointCallError(1)
       case .unknownEndpoint, .tableFull: return endpointCallError(2)
@@ -964,7 +964,7 @@ public struct EndpointSyncCalls<C: EndpointCallContext>: CallProvider {
         UInt8((value >> 24) & 0xff),
       ]
     }
-    return withEndpoint(words[0], need: 4) { koid in
+    return withEndpoint(words[0], need: 256) { koid in
       let encoded: [UInt8]?
       switch words[1] {
       case 7, 8:
