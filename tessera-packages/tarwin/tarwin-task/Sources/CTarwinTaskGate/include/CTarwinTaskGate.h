@@ -14,7 +14,7 @@ typedef struct {
 } tarwin_task_scheduling_state;
 
 int tarwin_task_apply_policy(pthread_t thread, tarwin_task_scheduling_state *state,
-    uint32_t policy, uint64_t period, uint64_t computation);
+    uint32_t policy, uint64_t period, uint64_t computation, uint64_t constraint);
 void tarwin_task_release_policy(tarwin_task_scheduling_state *state);
 
 #endif

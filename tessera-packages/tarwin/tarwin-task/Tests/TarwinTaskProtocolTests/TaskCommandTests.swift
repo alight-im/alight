@@ -16,8 +16,10 @@ import Testing
     (.suspendThread(id: 17), header(6) + word(17)),
     (.resumeThread(id: 18), header(7) + word(18)),
     (.terminateThread(id: 24), header(13) + word(24)),
-    (.setThreadPolicy(id: 25, policy: 1, periodNanos: 26, computationNanos: 13),
-      header(14) + word(25) + word(1) + word(26) + word(13)),
+    (.setThreadPolicy(id: 25, policy: 1, periodNanos: 26, computationNanos: 13,
+      constraintNanos: 20), header(14) + word(25) + word(1) + word(26) + word(13) + word(20)),
+    (.setThreadPolicy(id: 25, policy: 5, periodNanos: 0, computationNanos: 0,
+      constraintNanos: 0), header(14) + word(25) + word(5) + word(0) + word(0) + word(0)),
     (.terminate, header(8)),
     (.snapshot(address: 19, size: 20), header(9) + word(19) + word(20)),
     (.threadIdentity(id: 21), header(10) + word(21)),
@@ -49,9 +51,9 @@ import Testing
 }
 
 @Test func rejectsMalformedCommandPayloads() {
-  #expect(tryDecode([1, 0, 0, 0, 8, 0, 0]) == nil)
+  #expect(tryDecode([2, 0, 0, 0, 8, 0, 0]) == nil)
   #expect(tryDecode(header(8) + [0]) == nil)
-  #expect(tryDecode([2, 0, 0, 0, 8, 0, 0, 0]) == nil)
+  #expect(tryDecode([1, 0, 0, 0, 8, 0, 0, 0]) == nil)
   #expect(tryDecode(header(9)) == nil)
   #expect(tryDecode(header(1) + word(1) + word(2) + word(3) + [1, 0, 0, 0, 2, 0, 0, 0]) == nil)
   #expect(tryDecode(header(2) + word(1) + word(2) + [1, 0, 0, 0, 1, 0, 0, 0]) == nil)
@@ -59,11 +61,13 @@ import Testing
   #expect(tryDecode(header(11) + word(1) + word(TaskMemoryTransfer.maximumSize + 1)) == nil)
   #expect(tryDecode(header(12) + word(1) + word(3)) == nil)
   #expect(tryDecode(header(12) + word(1) + word(3) + [1, 2, 3, 4]) == nil)
-  #expect(tryDecode(header(14) + word(1) + word(6) + word(0) + word(0)) == nil)
-  #expect(tryDecode(header(14) + word(1) + word(0) + word(1) + word(0)) == nil)
-  #expect(tryDecode(header(14) + word(1) + word(1) + word(10) + word(0)) == nil)
-  #expect(tryDecode(header(14) + word(1) + word(1) + word(10) + word(11)) == nil)
-  var reserved = header(14) + word(1) + word(1) + word(10) + word(1)
+  #expect(tryDecode(header(14) + word(1) + word(1) + word(10) + word(5)) == nil)
+  #expect(tryDecode(header(14) + word(1) + word(6) + word(0) + word(0) + word(0)) == nil)
+  #expect(tryDecode(header(14) + word(1) + word(0) + word(0) + word(0) + word(1)) == nil)
+  #expect(tryDecode(header(14) + word(1) + word(1) + word(10) + word(0) + word(1)) == nil)
+  #expect(tryDecode(header(14) + word(1) + word(1) + word(10) + word(6) + word(5)) == nil)
+  #expect(tryDecode(header(14) + word(1) + word(1) + word(10) + word(5) + word(11)) == nil)
+  var reserved = header(14) + word(1) + word(1) + word(10) + word(1) + word(5)
   reserved[20] = 1
   #expect(tryDecode(reserved) == nil)
 }
@@ -71,9 +75,9 @@ import Testing
 @Test func signedStatusWireBytes() {
   var bytes = [UInt8](repeating: 0, count: 8)
   #expect(bytes.withUnsafeMutableBytes { TaskCommandReply(status: -2).encode(into: $0) })
-  #expect(bytes == [1, 0, 0, 0, 0xfe, 0xff, 0xff, 0xff])
+  #expect(bytes == [2, 0, 0, 0, 0xfe, 0xff, 0xff, 0xff])
   #expect(bytes.withUnsafeBytes { TaskCommandReply(decoding: $0)?.status } == -2)
-  bytes[0] = 2
+  bytes[0] = 1
   #expect(bytes.withUnsafeBytes { TaskCommandReply(decoding: $0) } == nil)
 }
 
@@ -104,7 +108,7 @@ private func tryDecode(_ bytes: [UInt8]) -> TaskCommand? {
   bytes.withUnsafeBytes { TaskCommand(decoding: $0) }
 }
 
-private func header(_ opcode: UInt8) -> [UInt8] { [1, 0, 0, 0, opcode, 0, 0, 0] }
+private func header(_ opcode: UInt8) -> [UInt8] { [2, 0, 0, 0, opcode, 0, 0, 0] }
 
 private func word(_ value: UInt64) -> [UInt8] {
   (0..<8).map { UInt8(truncatingIfNeeded: value >> (8 * $0)) }
