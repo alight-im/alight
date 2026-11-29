@@ -720,7 +720,14 @@ public struct TcpConnection: ~Copyable {
     let flags = mp.body.count > 1 ? mp.body[mp.body.index(mp.body.startIndex, offsetBy: 1)] : 0
     if let ack = dss.dataAck {
       let full = flags & DssOption.flagAck64 != 0 ? ack : expandDss32(ack, reference: mpSendAcked)
-      if full >= mpSendAcked { mpSendAcked = full }
+      if mpExternalMappings {
+        mpDataAckCandidates.append(full)
+      } else if Int64(bitPattern: full &- mpSendAcked) >= 0,
+        let sentEnd = mpDsn(forSubflowSeq: next),
+        Int64(bitPattern: sentEnd &- full) >= 0
+      {
+        mpSendAcked = full
+      }
     }
     guard let dsn = dss.dataSequence, let ssn = dss.subflowSequence else { return }
     if mpExternalMappings {
@@ -855,6 +862,16 @@ public struct TcpConnection: ~Copyable {
   }
 
   private var mpAckFacts: [(hasDataAck: Bool, forData: Bool)] = []
+  /// Session-mode Data ACKs require validation by the session send plane.
+  private var mpDataAckCandidates: [UInt64] = []
+  mutating func drainMultipathDataAckCandidates() -> [UInt64] {
+    let out = mpDataAckCandidates
+    mpDataAckCandidates.removeAll()
+    return out
+  }
+  mutating func acceptMultipathDataAck(_ value: UInt64) {
+    mpSendAcked = value
+  }
   /// Full data sequence numbers of inbound DSS checksum failures since the
   /// last drain. RFC 8684 §3.7 requires MP_FAIL to name the failing
   /// segment's exact start, not a count or the receiver's ack position.

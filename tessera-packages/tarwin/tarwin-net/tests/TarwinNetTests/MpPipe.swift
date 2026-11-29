@@ -370,6 +370,30 @@ final class MpPipeTests: XCTestCase {
     XCTAssertLessThan(pipe.bufferedBytes, bufferedBefore)
   }
 
+  func testOutOfRangeDataAckDoesNotPoisonLaterValidAck() {
+    guard var c = openExternal() else { return XCTFail("no connection") }
+    var pipe = makePipe()
+    pipe.addSubflow(1, mss: 1000)
+    XCTAssertTrue(pipe.write([UInt8](repeating: 7, count: 100)))
+    XCTAssertEqual(pipe.service(subflow: 1, connection: &c, at: 3, limit: 1000) { _ in true }, 100)
+    let clientIdsn = mptcpIdsn(clientKey, sha256: TarwinNet.sha256)
+    for (dataAck, tcpAck, now) in [
+      (clientIdsn &+ 1000, UInt32(1001), UInt64(5)),
+      (clientIdsn &+ 100, UInt32(1101), UInt64(6)),
+    ] {
+      let body = DssOption(
+        dataAck: dataAck, dataSequence: nil, subflowSequence: nil,
+        dataLevelLength: nil, checksum: nil, dataFin: false
+      ).encode(ack64: true, dsn64: false)
+      var options: [UInt8] = [30, UInt8(2 + body.count)] + body
+      while options.count % 4 != 0 { options.append(1) }
+      let packet = tcpSegment(wire(71, [], flags: 16, options: options, ack: tcpAck, window: 60000))!
+      XCTAssertTrue(c.input(packet, at: now) { _ in true })
+      pipe.input(subflow: 1, connection: &c)
+    }
+    XCTAssertEqual(pipe.bufferedBytes, 0)
+  }
+
   func testAddAddrForgedHmacDropped() {
     guard var c = openExternal() else { return XCTFail("no connection") }
     var pipe = makePipe()

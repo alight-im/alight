@@ -51,6 +51,7 @@ public struct MappingRecord {
   fileprivate var object = MemoryObjectHandle(slot: -1, generation: 0)
   fileprivate var objectOffset: UInt64 = 0
   fileprivate var protection = MemoryProtection.read
+  fileprivate var options: UInt32 = 0
   fileprivate var readRight = false
   fileprivate var writeRight = false
   fileprivate var executeRight = false
@@ -71,6 +72,7 @@ public struct MappingInfo: Equatable, Sendable {
   public let size: UInt64
   public let objectOffset: UInt64
   public let protection: MemoryProtection
+  public let options: UInt32
   public let readRight: Bool
   public let writeRight: Bool
   public let executeRight: Bool
@@ -199,11 +201,11 @@ public struct UserAddressSpace: ~Copyable {
     space: borrowing MemoryObjectSpace, object: MemoryObjectHandle, objectOffset: UInt64,
     size: UInt64, fixedBase: UInt64?, dynamicBase: UInt64, protection: MemoryProtection,
     writeRight: Bool, executeRight: Bool, readRight: Bool = true,
-    guardBefore: UInt64 = 0, guardAfter: UInt64 = 0
+    guardBefore: UInt64 = 0, guardAfter: UInt64 = 0, options: UInt32 = 0
   ) -> UInt64? {
     let (sizeWithBefore, beforeOverflow) = size.addingReportingOverflow(guardBefore)
     let (guardedSize, afterOverflow) = sizeWithBefore.addingReportingOverflow(guardAfter)
-    guard size != 0, alignedTo(dynamicBase, alignment: pageSize),
+    guard size != 0, options & ~UInt32(31) == 0, alignedTo(dynamicBase, alignment: pageSize),
       !beforeOverflow, !afterOverflow,
       alignedTo(guardBefore, alignment: pageSize), alignedTo(guardAfter, alignment: pageSize),
       validateObject(
@@ -234,6 +236,11 @@ public struct UserAddressSpace: ~Copyable {
     mappings[slot].object = object
     mappings[slot].objectOffset = objectOffset
     mappings[slot].protection = protection
+    mappings[slot].options = options & UInt32(
+      MemoryCallConstants.mapPrivate | MemoryCallConstants.mapHugePages)
+    if fixedBase != nil { mappings[slot].options |= UInt32(MemoryCallConstants.mapFixed) }
+    if guardBefore != 0 { mappings[slot].options |= UInt32(MemoryCallConstants.mapGuardBelow) }
+    if guardAfter != 0 { mappings[slot].options |= UInt32(MemoryCallConstants.mapGuardAbove) }
     mappings[slot].readRight = readRight
     mappings[slot].writeRight = writeRight
     mappings[slot].executeRight = executeRight
@@ -254,6 +261,7 @@ public struct UserAddressSpace: ~Copyable {
         return MappingInfo(
           base: mappings[i].base, size: mappings[i].size,
           objectOffset: mappings[i].objectOffset + offset, protection: protection,
+          options: mappings[i].options,
           readRight: mappings[i].readRight, writeRight: mappings[i].writeRight,
           executeRight: mappings[i].executeRight,
           object: mappings[i].object)
@@ -383,6 +391,8 @@ public struct UserAddressSpace: ~Copyable {
     // interior boundary the split creates is never guarded.
     mappings[slot].guardAfter = 0
     mappings[tail].guardBefore = 0
+    mappings[slot].options &= ~UInt32(MemoryCallConstants.mapGuardAbove)
+    mappings[tail].options &= ~UInt32(MemoryCallConstants.mapGuardBelow)
     return tail
   }
 
@@ -507,6 +517,7 @@ public struct UserAddressSpace: ~Copyable {
         return MappingInfo(
           base: mappings[i].base, size: mappings[i].size,
           objectOffset: mappings[i].objectOffset, protection: mappings[i].protection,
+          options: mappings[i].options,
           readRight: mappings[i].readRight, writeRight: mappings[i].writeRight,
           executeRight: mappings[i].executeRight,
           object: mappings[i].object)
