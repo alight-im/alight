@@ -1,4 +1,107 @@
 # Tarwin specification audit
+Round 121, first increment, at 16423: fold the Tarwin-affecting landed
+changes of 16384 to 16423. They are 16384 (job Dead publication consumed
+only by an observer-carrying kill or detach, with process construction's
+failable steps moved before attachment so no observerless rollback can eat
+the exactly-once TERMINATED edge, recorded centrally as JT-005; section
+11), 16385 (virtio-iommu control-plane ownership hardened through canonical
+20-byte reserved-memory properties, sorted non-overlapping probe lists with
+at most one MSI doorbell, bounded domain, endpoint, mapping and fault
+state, exact bypass-negotiation and range refusal, and atomic platform
+installation of each complete attachment and translation snapshot before
+device state commits; section 24), 16387 (host-folder node numbers indexed
+by parent and child so subtree removal, rename and exchange visit only the
+subtree, with enumeration served from a sorted cached listing invalidated
+by server mutations and watcher batches and no caching where the host
+cannot watch; section 20), 16390 (memory-access aging following a chain of
+live and still-teardown address spaces rather than scanning free or retired
+table capacity; section 13), 16392 (rv64 machine admission requiring the
+platform topology halves of the AIA triple — an IMSIC supervisor interrupt
+file and an APLIC wired domain for each hart — beside the hart's Ssaia and
+other instruction-set evidence; section 5), 16394 (release publication
+requiring every release binary to build twice from scratch in one checkout
+with byte-identical hashes before staging; section 29), 16399 (real TIRA
+boot-set archives staged by structural validation, fixed uncompressed
+member presence and digest checks, byte-exact identity between the archive
+kernel member and the kernel being entered, exact TBIB byte count and
+whole-page disjoint handoff layout; sections 6 and 34), 16401 (startup
+wire-format alignment and blob payload padding required to be zero, so a
+malformed launch record fails closed and no alternate encoding of one
+logical record exists; sections 7 and 31), 16402 (hosted block loopback
+evidence wiring the production scheduler, real ring pair, hosted service
+and sparse image together for byte-exact write, flush and read round-trips,
+QoS wire order, restart replay and stale-epoch refusal; sections 20 and
+34), 16403 (platform tests wiring the aarch64 syscall-entry, x64 halt-idle,
+rv64 hard-lockup and multiarchitecture LibTessera target probes, with
+machine-local LLVM tool discovery reporting absent harness equipment rather
+than failing the kernel object; sections 5, 10, 26, 30, 31 and 34), 16405
+(USB Bluetooth remote wakeup restoring the transport to the bus as soon as
+the USB core reports the wake, declaring the Bluetooth wake event and
+wake-capable node property and carrying packets queued while asleep in
+order; sections 19 and 26), 16406 (USB Attached SCSI carried over the
+USB device ring session through fixed status, command and data lanes,
+transport-owned tags that stale cancellations cannot alias, SuperSpeed
+streams with tagged data posted before the command, streamless
+READ_READY/WRITE_READY ordering, cancellation drained through the
+transfers' own completions and logical-unit reset recovery; sections 19
+and 20), 16408 (panic evidence decoded by one validated no-allocation
+streaming reader in CPU order and oldest-to-newest tail order, with
+register-payload stop-status semantics enforced in both writer and reader,
+recorded centrally as PN-068 and OB-110; sections 28 and 30), 16411
+(thermal-pressure propagation held to a fixed-capacity machine step that
+programs every frequency cluster before scheduler enforcement, requires
+positive frequency evidence, separates the fail-closed visible band from
+stricter internal enforcement, broadcasts only the newest pressure state
+in the exact wire record and is gated as non-allocating Embedded Swift on
+all three ISAs, recorded centrally as PW-132; sections 12, 26 and 34),
+16412 (loader process memory binding using validated linkage proofs only
+when the proof matches the exact machine, loader records, section, image
+identity and placement, then entering the proof-carrying binding path;
+sections 7 and 25), 16413 (hosted security acceptance executing the
+production keyed gated writer over protected translation-table pages,
+including exact hardware-word validation, W^X and physical-role refusal,
+whole-page clearing, nested-write busy exclusion and direct-store
+protection faults; sections 13, 25 and 34), 16415 (tarboot firmware-table
+handoff ownership made exact through piecewise validated adjacent backing,
+published-memory admission, structural prefixes disjoint from the block,
+map, archive, kernel, panic region, framebuffer aperture and event log,
+and framebuffer exclusion from usable memory; section 6), 16418 (x64 ACPI
+multiprocessor-wakeup admission accepting only the exact type-0x10
+length-24 version-1 record with zero reserved bytes and one nonzero
+page-aligned mailbox wholly inside the pinned physical window, with absent
+evidence meaning only an absent transport and malformed evidence refusing
+the mechanism exactly, recorded centrally as BO-108; sections 5 and 6),
+16419 (platform tests wiring firmware-table, syscall-execution and PCI
+firmware-interop probes, x64 and rv64 tarboot transfer probes, the LLDB
+stop guest and the Metal presentation guest, each behind explicit
+machine-local harness discovery and reporting; section 34), 16420 (the
+stream send-buffer option capped at the fixed output memory rather than
+stored as a budget connect cannot honour, with a full output-reference ring
+treated as zero-copy backpressure with copy fallback; section 21) and
+16423 (hosted Metal render polling indexed by surfaces with accepted work
+and read-source retention reference-counted until completion, keeping an
+empty render poll independent of idle registered surfaces; sections 22
+and 34). Sequence 16386 is a merged repetition of the host-randomness and
+sealed-storage work already folded at 16357 and 16359; its rebased
+revision lists no remaining file change. Sequence 16396 is a merged
+repetition of the NVMe Write Zeroes fuzz-oracle coverage already folded at
+16381. Sequence 16414 is this audit's round-120 second-increment landing
+and has no implementation change. Sequences 16395 and 16398 are merged
+repetitions of the CI runtime update represented at 16389 and list no
+remaining file change. Sequences 16388, 16389, 16391, 16393, 16397,
+16400, 16404, 16407, 16409, 16410, 16416, 16417, 16421 and 16422 have no
+Tarwin implementation change in their landed paths. Sequences from 16424
+remain unaudited. Run here: nothing; every fold is read-only source
+evidence. No status word changed. No specification text changed; the
+implementation-decision repair is recorded below.
+
+Decision-log integrity repaired in this increment: JT-005, PN-068, OB-110
+and PW-132 are copied from their package rows. The unnumbered tarwin-boot
+bullet for x64 ACPI multiprocessor-wakeup admission is recorded centrally
+as BO-108. Distinct colliding identifiers AR-045, RC-014 and SY-001, and
+the SY-028 collision recorded in the previous increment, still require
+implementer renumbering.
+
 Round 120, second increment, at 16383: fold the Tarwin-affecting landed
 changes of 16339 to 16383. They are 16340 (cluster frequency utilization
 weighted by each CPU's machine-reference capacity, with exact 192-bit
