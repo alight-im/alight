@@ -551,6 +551,40 @@ final class ProcessTests: XCTestCase {
     }
   }
 
+  /// Tarwin §11.5 commits process termination evidence before job
+  /// accounting: a process observer must see TERMINATED while the process's
+  /// population and footprint are still part of the job, and a job-death
+  /// observer woken by the final detach must already find the process signal
+  /// published. Publishing in the opposite order lets a job waiter observe a
+  /// dead job whose process never observably terminated first.
+  func testFinishCleanupPublishesProcessBeforeJobAccounting() {
+    fixture { process, tree, _, _ in
+      XCTAssertTrue(tree.kill(tree.root), "observerless kill leaves the Dead edge publishable")
+      XCTAssertTrue(
+        process.requestExit(TaskExit(.killed, code: 9), tree: tree, stop: { _ in XCTFail() }))
+      XCTAssertTrue(process.beginCleanup())
+
+      var events: [String] = []
+      let processHeader = process.header
+      XCTAssertTrue(
+        process.finishCleanup(
+          tree: tree,
+          notify: { header in
+            XCTAssertEqual(header.pointee.signals & TarwinSignal.terminated, TarwinSignal.terminated)
+            events.append("process")
+          },
+          jobTerminated: { job in
+            XCTAssertEqual(job, tree.root.id)
+            XCTAssertEqual(
+              processHeader.pointee.signals & TarwinSignal.terminated, TarwinSignal.terminated,
+              "the process signal must already be visible when the job dies")
+            events.append("job")
+          }))
+      XCTAssertEqual(events, ["process", "job"])
+      XCTAssertEqual(tree.usage(tree.root)?.processes, 0)
+    }
+  }
+
   func testObjectInfoProductionUsesLiveExecutionState() {
     fixture { process, tree, a, _ in
       let id = a.pointee.header.pointee.koid

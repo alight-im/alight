@@ -778,15 +778,28 @@ public struct ProcessExecution: ~Copyable {
     tree: borrowing JobTree, notify: (UnsafePointer<ObjectHeader>) -> Void,
     jobTerminated: (UInt64) -> Void = { _ in }
   ) -> Bool {
-    guard cleaning, !finished, tree.detach(member, terminationReady: jobTerminated) else {
-      return false
-    }
+    guard cleaning, !finished else { return false }
+    let header = unsafe header
+    var processTerminationPublished = false
+    // Validate and detach in one tree operation. Once the member key is
+    // proved, the process's TERMINATED publication happens before the detach
+    // moves population or footprint accounting; there is no failure edge left
+    // between those two effects. Job-death callbacks still run after that
+    // accounting inside the same locking domain.
+    guard
+      tree.detachPublishingBeforeAccounting(
+        member,
+        publish: {
+          _ = object.updateSignals(clear: 0, set: TarwinSignal.terminated)
+          // Invariant: The headers and callbacks are this function's own
+          // arguments, handed on under the contract stated above it.
+          unsafe notify(header)
+          processTerminationPublished = true
+        },
+        terminationReady: jobTerminated), processTerminationPublished
+    else { return false }
     finished = true
     cleaning = false
-    _ = object.updateSignals(clear: 0, set: TarwinSignal.terminated)
-    // Invariant: The headers and callbacks are this function's own arguments,
-    // handed on under the contract stated above it.
-    unsafe notify(header)
     return true
   }
 }
