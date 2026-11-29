@@ -181,7 +181,7 @@ final class LifecycleIndexTests: XCTestCase {
         let slot = (i * 16 + 3) % 16_384
         keys.append((UInt64(slot + 1) << 32) | UInt64((slot * 37) % 251))
       }
-      measure {
+      measureKernelOperations {
         var sum = 0
         for key in keys { sum &+= registry.addressIndex.find(key) ?? -1 }
         XCTAssertNotEqual(sum, Int.min)
@@ -198,10 +198,134 @@ final class LifecycleIndexTests: XCTestCase {
         registry.records[slot].generation = 1
         XCTAssertTrue(registry.index.insert(slot))
       }
-      measure {
+      measureKernelOperations {
         for _ in 0..<1_024 {
           registry.queueFootprintViolation(slot: 3, generation: 1)
           XCTAssertNotNil(registry.takeFootprintViolation())
+        }
+      }
+    }
+  }
+
+  private func withProjection<Result>(
+    capacity: Int, _ body: (inout LifecyclePolicyProjection) throws -> Result
+  ) rethrows -> Result {
+    let records = UnsafeMutableBufferPointer<LifecyclePolicyProjectionRecord>.allocate(
+      capacity: capacity)
+    records.initialize(repeating: LifecyclePolicyProjectionRecord())
+    defer {
+      records.deinitialize()
+      records.deallocate()
+    }
+    var projection = LifecyclePolicyProjection(records: records)!
+    return try body(&projection)
+  }
+
+  private func policy(_ value: UInt8) -> LifecycleProcessPolicy {
+    LifecycleProcessPolicy(
+      ioRank: value, cpuShare: UInt32(value) * 11, maxQos: value / 2, frozen: false)
+  }
+
+  private func admitTestRecord(
+    _ registry: inout TaskLifecycleRegistry<LifecycleTestLock>,
+    slot: Int, koid: UInt64, generation: UInt32
+  ) -> LifecycleProcessToken {
+    registry.records[slot].state = LifecycleProcessRecord.live
+    registry.records[slot].generation = generation
+    registry.records[slot].koid = koid
+    registry.records[slot].process = 1
+    XCTAssertTrue(registry.index.insert(slot))
+    return LifecycleProcessToken(slot: slot, generation: generation)
+  }
+
+  func testTerminationPublicationRemovesPolicyInDeathOrderBeforeRecycling() {
+    withRegistry(capacity: 4) { registry in
+      withProjection(capacity: 4) { projection in
+        let first = admitTestRecord(&registry, slot: 1, koid: 501, generation: 3)
+        let second = admitTestRecord(&registry, slot: 2, koid: 502, generation: 9)
+        projection.apply(policy(4), process: 501)
+        projection.apply(policy(5), process: 502)
+
+        XCTAssertTrue(registry.terminated(first))
+        XCTAssertTrue(registry.terminated(second))
+        XCTAssertEqual(registry.records[1].state, LifecycleProcessRecord.retired)
+        XCTAssertEqual(registry.records[2].state, LifecycleProcessRecord.retired)
+        XCTAssertTrue(registry.records[1].terminationQueued)
+        XCTAssertTrue(registry.records[2].terminationQueued)
+        XCTAssertEqual(registry.records[1].generation, 3)
+        XCTAssertEqual(registry.records[2].generation, 9)
+        XCTAssertEqual(projection.policy(forProcess: 501), policy(4))
+
+        let firstDrain = registry.drainTerminations(maximum: 1, consumer: &projection)
+        XCTAssertEqual(firstDrain.popped, 1)
+        XCTAssertTrue(firstDrain.remaining)
+        XCTAssertNil(projection.policy(forProcess: 501))
+        XCTAssertEqual(projection.policy(forProcess: 502), policy(5))
+        XCTAssertEqual(registry.records[1].state, LifecycleProcessRecord.free)
+        XCTAssertEqual(registry.records[1].generation, 4)
+        XCTAssertEqual(registry.records[2].state, LifecycleProcessRecord.retired)
+
+        let secondDrain = registry.drainTerminations(maximum: 8, consumer: &projection)
+        XCTAssertEqual(secondDrain.popped, 1)
+        XCTAssertFalse(secondDrain.remaining)
+        XCTAssertNil(projection.policy(forProcess: 502))
+        XCTAssertEqual(registry.records[2].state, LifecycleProcessRecord.free)
+        XCTAssertEqual(registry.records[2].generation, 10)
+        XCTAssertFalse(registry.terminated(second))
+      }
+    }
+  }
+
+  func testTerminationPublicationWaitsForMemoryTeardownBeforeRecycling() {
+    withRegistry(capacity: 4) { registry in
+      withProjection(capacity: 4) { projection in
+        let token = admitTestRecord(&registry, slot: 2, koid: 601, generation: 7)
+        registry.records[2].hasMap = true
+        registry.records[2].map = 0x9000_0000
+        registry.records[2].memoryReleaseQueued = true
+        registry.records[2].addressIndexState = LifecycleProcessRecord.addressMemorySlot
+        registry.memorySlotNodes[2].map = 42
+        XCTAssertTrue(registry.memorySlotIndex.insert(2))
+        projection.apply(policy(6), process: 601)
+
+        XCTAssertTrue(registry.retire(token))
+        XCTAssertEqual(registry.records[2].state, LifecycleProcessRecord.retired)
+        XCTAssertTrue(registry.records[2].terminationQueued)
+        XCTAssertTrue(registry.addressSpaceReleased(slot: 42))
+        XCTAssertEqual(registry.records[2].state, LifecycleProcessRecord.retired)
+        XCTAssertEqual(registry.records[2].generation, 7)
+
+        let drain = registry.drainTerminations(maximum: 1, consumer: &projection)
+        XCTAssertEqual(drain.popped, 1)
+        XCTAssertNil(projection.policy(forProcess: 601))
+        XCTAssertEqual(registry.records[2].state, LifecycleProcessRecord.free)
+        XCTAssertEqual(registry.records[2].generation, 8)
+      }
+    }
+  }
+
+  func testTerminationDrainBenchmarkWithLargeUnrelatedPopulation() {
+    withRegistry(capacity: 16_384) { registry in
+      withProjection(capacity: 16_384) { projection in
+        for index in 0..<16_384 {
+          projection.apply(
+            LifecycleProcessPolicy(
+              ioRank: UInt8(index % 61), cpuShare: 1, maxQos: 0, frozen: false),
+            process: UInt64(0x200_0000 + index * 37))
+        }
+        measureKernelOperations {
+          for slot in 0..<512 {
+            registry.records[slot].state = LifecycleProcessRecord.live
+            registry.records[slot].generation = 1
+            registry.records[slot].koid = UInt64(0x300_0000 + slot * 17)
+            registry.records[slot].process = 1
+            XCTAssertTrue(registry.index.insert(slot))
+            XCTAssertTrue(
+              registry.terminated(LifecycleProcessToken(slot: slot, generation: 1)))
+          }
+          let drain = registry.drainTerminations(maximum: 512, consumer: &projection)
+          XCTAssertEqual(drain.popped, 512)
+          XCTAssertFalse(drain.remaining)
         }
       }
     }
@@ -275,7 +399,7 @@ final class LifecycleIndexTests: XCTestCase {
         XCTAssertTrue(registry.memorySlotIndex.insert(slot))
       }
       let target = 16_383
-      measure {
+      measureKernelOperations {
         for _ in 0..<1_024 {
           registry.records[target].state = LifecycleProcessRecord.retired
           registry.records[target].pressureRetired = true
@@ -305,7 +429,7 @@ final class LifecycleIndexTests: XCTestCase {
         let slot = (i * 16 + 3) % 16_384
         keys.append(UInt64(0x40_0000 + slot * 167))
       }
-      measure {
+      measureKernelOperations {
         var sum = 0
         for key in keys { sum &+= registry.index.find(key) ?? -1 }
         XCTAssertNotEqual(sum, Int.min)

@@ -71,7 +71,7 @@ extension TaskLifecycleRegistry {
   /// scheduler/I/O projection if that standing changed it.
   @_semantics("tarwin.context.sleepable")
   @discardableResult
-  public mutating func synchronizeStanding<Consumer: LifecyclePolicyConsumer>(
+  public mutating func synchronizeStanding<Consumer: LifecyclePolicyConsumer & ~Copyable>(
     of process: UnsafeMutablePointer<ProcessCallState>,
     tasks: UnsafeMutablePointer<KernelTaskSpace>, consumer: inout Consumer
   ) -> LifecycleStandingApplication? {
@@ -88,7 +88,7 @@ extension TaskLifecycleRegistry {
   /// never run ahead of the memory state their policy implies.
   @_semantics("tarwin.context.sleepable")
   @discardableResult
-  public mutating func drainStandingKicks<Consumer: LifecyclePolicyConsumer>(
+  public mutating func drainStandingKicks<Consumer: LifecyclePolicyConsumer & ~Copyable>(
     tasks: UnsafeMutablePointer<KernelTaskSpace>, maximum: Int, consumer: inout Consumer
   ) -> LifecycleStandingDrain {
     var result = LifecycleStandingDrain()
@@ -158,36 +158,12 @@ extension TaskLifecycleRegistry {
     return unsafe memory.pointee.releaseAddressSpace(map) ? .unadmittedImageReleased : .unowned
   }
 
-  /// The consumer form of the termination edge: remove scheduler/I/O policy
-  /// only for the generation lifecycle actually owned. Unadmitted creation
-  /// edge processes have no policy projection to remove.
-  @_semantics("tarwin.context.any")
-  @discardableResult
-  public mutating func terminatedReleasingUnadmittedImage<Consumer: LifecyclePolicyConsumer>(
-    process: UnsafeMutablePointer<ProcessCallState>, consumer: inout Consumer
-  ) -> LifecycleTerminationDisposition {
-    guard let token = unsafe token(ofProcess: process) else {
-      guard let map = unsafe process.pointee.initialMap else { return .unowned }
-      return unsafe memory.pointee.releaseAddressSpace(map) ? .unadmittedImageReleased : .unowned
-    }
-    gate.lock()
-    let live = isLive(token)
-    let koid = live ? unsafe records[token.slot].koid : 0
-    gate.unlock()
-    if live, terminated(token) {
-      consumer.remove(process: koid)
-      return .lifecycleHandled
-    }
-    guard let map = unsafe process.pointee.initialMap else { return .unowned }
-    return unsafe memory.pointee.releaseAddressSpace(map) ? .unadmittedImageReleased : .unowned
-  }
-
   /// Apply memory state first, then publish the scheduler/I/O projection. A
   /// retired process publishes nothing: a stale kick must not resurrect
   /// policy for a koid generation that no longer exists.
   @_semantics("tarwin.context.sleepable")
   @discardableResult
-  public mutating func applyStanding<Consumer: LifecyclePolicyConsumer>(
+  public mutating func applyStanding<Consumer: LifecyclePolicyConsumer & ~Copyable>(
     _ standing: ProcessStanding, of token: LifecycleProcessToken, consumer: inout Consumer
   ) -> LifecycleStandingApplication? {
     guard let application = applyStanding(standing, of: token) else { return nil }
@@ -197,32 +173,4 @@ extension TaskLifecycleRegistry {
     return application
   }
 
-  /// Remove scheduler/I/O policy only after lifecycle teardown accepts this
-  /// generation. Duplicate termination cannot remove a future occupant's
-  /// policy.
-  @_semantics("tarwin.context.any")
-  @discardableResult
-  public mutating func terminated<Consumer: LifecyclePolicyConsumer>(
-    _ token: LifecycleProcessToken, consumer: inout Consumer
-  ) -> Bool {
-    gate.lock()
-    let live = isLive(token)
-    let process = live ? unsafe records[token.slot].koid : 0
-    gate.unlock()
-    guard live, terminated(token) else { return false }
-    consumer.remove(process: process)
-    return true
-  }
-
-  /// The process-pointer form used at `CallMachine.terminated(process:)`.
-  /// Policy removal is generation-checked by the registry teardown itself;
-  /// a repeated callback cannot remove a future process's projection.
-  @_semantics("tarwin.context.any")
-  @discardableResult
-  public mutating func terminated<Consumer: LifecyclePolicyConsumer>(
-    process: UnsafeMutablePointer<ProcessCallState>, consumer: inout Consumer
-  ) -> Bool {
-    guard let token = unsafe token(ofProcess: process) else { return false }
-    return terminated(token, consumer: &consumer)
-  }
 }
