@@ -9,10 +9,11 @@ protection information and non-512–4096-byte LBA formats are not supported.
 
 Submit snapshots of Tarwin A.4 block records. Read, write, FUA write and flush
 are supported; FUA sets the command bit and is never downgraded to a write.
-Write Zeroes is enabled only by the Identify Controller ONCS bit. It takes no
-data grant and leaves Deallocate clear. Without NVM command-set-specific
-limits, one 4 KiB controller page per command is the conservative ceiling; a
-nonzero WZSL raises that ceiling by its minimum-controller-page units, capped
+Write Zeroes is enabled by the Identify Controller ONCS Write Zeroes bit,
+or by a nonzero WZSL hard limit when that bit is clear. It takes no data grant
+and leaves Deallocate clear. Without NVM command-set-specific limits, one
+4 KiB controller page per command is the conservative ceiling; a nonzero WZSL
+raises that ceiling by its power-of-two minimum-controller-page units, capped
 by the command's 16-bit logical-block count. Write Zeroes is not bounded by
 MDTS because it carries no data.
 Discard uses a single Dataset Management range with the Deallocate attribute,

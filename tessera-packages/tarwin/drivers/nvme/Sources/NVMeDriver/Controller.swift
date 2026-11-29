@@ -9,6 +9,7 @@ public struct NVMeController: ~Copyable {
   public let namespace: UInt32, limits: BlockLimits, epoch: UInt64
   public let maxTransferBytes: UInt64
   public let maxDiscardBlocks: UInt32
+  /// Largest logical-block count admitted in one Write Zeroes command.
   public let maxZeroBlocks: UInt32
   private var stopped = false
   private init(
@@ -87,27 +88,30 @@ public struct NVMeController: ~Copyable {
       lists: !pages.lists.isEmpty)
     let sizes = io.load(pages.scratch + 512)
     let oncs = io.load(pages.scratch + 520)
-    let writeZeroes = oncs & (1 << 3) != 0
+    var writeZeroes = oncs & (1 << 3) != 0
     guard sizes & 15 <= 6, (sizes >> 4) & 15 >= 6, (sizes >> 8) & 15 <= 4, (sizes >> 12) & 15 >= 4,
       io.load(pages.scratch + 516) > 0
     else { throw NVMeError.configuration }
     var maxDiscard: UInt32 = 0
     // Until the command-set-specific page answers otherwise, one 4 KiB
-    // controller page is the conservative write-zero ceiling.
-    var maxZeroBytes: UInt64 = 4096
+    // controller page is the conservative write-zero ceiling. The value is
+    // kept as a power-of-two page exponent because WZSL is encoded that way.
+    var maxZeroPageShift = 0
     if oncs & (1 << 2) != 0, !pages.lists.isEmpty {
       // One range of one LBA is safe without optional command-set limits.
       maxDiscard = 1
     }
-    if io.register(8) >= 0x10400, writeZeroes || maxDiscard != 0 {
+    if io.register(8) >= 0x10400 {
       do {
         try identify(6, 0)  // NVM command-set-specific Identify Controller, CSI = 0.
         let first = io.load(pages.scratch)
-        let zeroShift = min(UInt64((first >> 8) & 0xff), 13)
+        let zeroShift = Int((first >> 8) & 0xff)
         if zeroShift != 0 {
-          // WZSL counts minimum controller pages. Clamping at 2^13 loses
-          // nothing: even 512-byte blocks encode at most 65536 in NLB.
-          maxZeroBytes = UInt64(4096) << zeroShift
+          // WZSL counts minimum controller pages as a power of two. With the
+          // ONCS Write Zeroes bit clear, a nonzero WZSL is itself the
+          // controller's Write Zeroes support indication and hard ceiling.
+          maxZeroPageShift = zeroShift
+          writeZeroes = true
         }
         if maxDiscard != 0 {
           let single = io.load(pages.scratch + 4)
@@ -148,8 +152,11 @@ public struct NVMeController: ~Copyable {
         discard: maxDiscard != 0, zero: writeZeroes,
         readOnly: (io.load(pages.scratch + 96) >> 24) & 1 != 0)
     else { throw NVMeError.configuration }
+    // One controller page holds 2^(12 - shift) logical blocks; NLB's
+    // sixteen bits cap every command at 65536 blocks regardless of WZSL.
+    let zeroBlockShift = maxZeroPageShift + 12 - Int(shift)
     let maxZeroBlocks = writeZeroes
-      ? UInt32(min(maxZeroBytes / UInt64(limits.blockBytes), 65536)) : 0
+      ? UInt32(zeroBlockShift >= 16 ? 65536 : 1 << zeroBlockShift) : 0
     var number = Command(9)
     number.d10 = 7
     try execute(number)  // request a single pair (zero based)
