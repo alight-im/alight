@@ -320,12 +320,14 @@ final class MemoryObjectTests: XCTestCase {
     XCTAssertEqual(call(kernel, process, TarwinCall.memoryMap, [memory, 0, page, 5, 0, UInt64(1) << 43]).code, 4)
     // Unaligned geometry is a wire-shape failure.
     XCTAssertEqual(call(kernel, process, TarwinCall.memoryMap, [memory, 0, 4096, 3, 0, UInt64(1) << 43]).code, 1)
-    // Resize is Busy while a mapping exists.
-    let resizable = call(kernel, process, TarwinCall.memoryCreate, [page, 1]).first
-    let mapped = call(kernel, process, TarwinCall.memoryMap, [resizable, 0, page, 3, 0, UInt64(1) << 43])
+    // Resize semantics are exact, not blanket-busy: growth is always legal,
+    // and shrinking is Busy only while the truncated tail is still mapped.
+    let resizable = call(kernel, process, TarwinCall.memoryCreate, [page * 2, 1]).first
+    let mapped = call(kernel, process, TarwinCall.memoryMap, [resizable, 0, page * 2, 3, 0, UInt64(1) << 43])
     XCTAssertEqual(mapped.code, 0)
-    XCTAssertEqual(call(kernel, process, TarwinCall.memoryResize, [resizable, page * 2]).code, 22)
-    XCTAssertEqual(call(kernel, process, TarwinCall.memoryUnmap, [mapped.first, page]).code, 0)
-    XCTAssertEqual(call(kernel, process, TarwinCall.memoryResize, [resizable, page * 2]).code, 0)
+    XCTAssertEqual(call(kernel, process, TarwinCall.memoryResize, [resizable, page]).code, 22)
+    XCTAssertEqual(call(kernel, process, TarwinCall.memoryResize, [resizable, page * 4]).code, 0)
+    XCTAssertEqual(call(kernel, process, TarwinCall.memoryUnmap, [mapped.first, page * 2]).code, 0)
+    XCTAssertEqual(call(kernel, process, TarwinCall.memoryResize, [resizable, page]).code, 0)
   }
 }
