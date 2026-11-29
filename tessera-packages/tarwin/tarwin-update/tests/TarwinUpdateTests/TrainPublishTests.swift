@@ -21,7 +21,7 @@ private func publisher(_ tag: UInt8) -> TrainSigningIdentity {
     notAfter: publishInstant + 90 * 86400)!
 }
 
-private let releaseSigner = publisher(0x60)
+let releaseSigner = publisher(0x60)
 private let otherSigner = publisher(0x80)
 
 /// A publication held in memory: what a server would serve.
@@ -98,7 +98,7 @@ private struct OneRoot: EnrolledSigningRoots {
 
 /// A release of train 26.11.2 over the system image of 26.11.1, and the
 /// device side of it.
-private final class ReleaseWorld {
+final class ReleaseWorld {
   let trains = trainSequence(2)
   /// The volume every device of 26.11.1 holds, the one the release built
   /// for 26.11.2 by appending to it, and a volume of some unrelated image.
