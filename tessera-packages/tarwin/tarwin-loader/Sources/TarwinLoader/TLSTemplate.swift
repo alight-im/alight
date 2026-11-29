@@ -31,7 +31,8 @@ public func inspectImageTLS(_ image: InspectedImage, file: UnsafeRawBufferPointe
     let alignment = max(1, reader.u64(at + 48))
     guard template == nil, memoryBytes != 0, fileBytes <= memoryBytes,
       imageContains(UInt64(file.count), offset, fileBytes),
-      imageContains(UInt64.max, address, memoryBytes), alignment.nonzeroBitCount == 1
+      imageContains(UInt64.max, address, memoryBytes), alignment.nonzeroBitCount == 1,
+      offset % alignment == address % alignment
     else { return nil }
     template = ImageTLSTemplate(
       fileRange: Int(offset)..<Int(offset + fileBytes), imageAddress: address,

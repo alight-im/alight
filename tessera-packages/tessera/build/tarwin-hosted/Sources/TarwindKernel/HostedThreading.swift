@@ -168,8 +168,9 @@ final class HostedTaskInstance {
 
   /// Suspend first so the final machine CPU sample cannot change during teardown.
   func terminateThreadAndMeasure(
-    threadID: UInt64, enroll: ([UInt64: UInt64], [UInt64: UInt64]) -> Void
-  ) -> Result<UInt64, any Error> {
+    threadID: UInt64, enroll: ([UInt64: UInt64], [UInt64: UInt64]) -> Void,
+    recordCpuTime: (UInt64) -> Void
+  ) -> Result<Void, any Error> {
     guard let resources = threads[threadID] else {
       return .failure(HostedThreadTerminationError.unknownThread(threadID))
     }
@@ -180,8 +181,8 @@ final class HostedTaskInstance {
     switch task.threadCpuTime(kernelThreadID: resources.kernelThreadID) {
     case .failure(let error): return .failure(error)
     case .success(let cpuTime):
+      recordCpuTime(cpuTime)
       return finishThreadTermination(threadID: threadID, resources: resources, enroll: enroll)
-        .map { cpuTime }
     }
   }
 

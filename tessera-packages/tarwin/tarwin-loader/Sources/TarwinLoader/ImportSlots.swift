@@ -35,7 +35,7 @@ extension ELFReader {
       let alignment = max(1, u64(h + 48))
       guard tlsMemoryBytes == nil, mem != 0, size <= mem,
         imageContains(UInt64(bytes.count), file, size), imageContains(UInt64.max, va, mem),
-        alignment.nonzeroBitCount == 1
+        alignment.nonzeroBitCount == 1, file % alignment == va % alignment
       else { return false }
       tlsMemoryBytes = mem
     }

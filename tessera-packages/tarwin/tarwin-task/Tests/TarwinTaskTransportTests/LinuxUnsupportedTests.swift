@@ -16,6 +16,10 @@ import Testing
     Issue.record("unsupported check-in did not fail closed")
   }
   let task = SpawnedTask(pid: 1, ports: KernelTaskPorts(commandSend: 0, gateReceive: 0, taskControl: 0))
+  if case .failure(.unsupported) = task.suspendForTermination() {
+  } else {
+    Issue.record("unsupported task suspension did not fail closed")
+  }
   #expect(task.threadCpuTime(kernelThreadID: 1) == .failure(.unsupported))
 }
 #endif
