@@ -37,7 +37,9 @@ let package = Package(
       name: "tarwin-package-pack",
       dependencies: [
         "TarwinPackaging",
+        .product(name: "Tarboot", package: "tarboot"),
         .product(name: "TarwinUpdate", package: "tarwin-update"),
+        .product(name: "TarwinUpdateAuthority", package: "tarwin-update"),
       ]),
     .testTarget(
       name: "TarwinPackagingTests",
