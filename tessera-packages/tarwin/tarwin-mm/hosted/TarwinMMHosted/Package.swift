@@ -1,6 +1,19 @@
 // swift-tools-version: 6.2
 import PackageDescription
 
+#if os(macOS)
+let testDependencies: [Target.Dependency] = [
+  "TarwinMMHosted",
+  .product(name: "tarwin-task", package: "tarwin-task"),
+  .product(name: "TRFSHosted", package: "trfs-hosted"),
+]
+#else
+let testDependencies: [Target.Dependency] = [
+  "TarwinMMHosted",
+  .product(name: "TRFSHosted", package: "trfs-hosted"),
+]
+#endif
+
 let package = Package(
   name: "TarwinMMHosted",
   platforms: [.macOS(.v26)],
@@ -17,10 +30,6 @@ let package = Package(
       .product(name: "TarwinTaskTransport", package: "tarwin-task"),
       .product(name: "TarwinArchHosted", package: "tarwin-arch-hosted"),
     ]),
-    .testTarget(name: "TarwinMMHostedTests", dependencies: [
-      "TarwinMMHosted",
-      .product(name: "tarwin-task", package: "tarwin-task"),
-      .product(name: "TRFSHosted", package: "trfs-hosted"),
-    ]),
+    .testTarget(name: "TarwinMMHostedTests", dependencies: testDependencies),
   ]
 )

@@ -1,4 +1,9 @@
+#if os(macOS)
+#if os(macOS)
 import Darwin
+#else
+import Glibc
+#endif
 import Foundation
 import TarwinLoaderHosted
 import TarwinMMHosted
@@ -274,3 +279,4 @@ private let window: Range<UInt64> = (1 << 36)..<(1 << 37)
   #expect(firstCode.protection == [.read, .execute])
   #expect(firstCode.entry === secondCode.entry)
 }
+#endif

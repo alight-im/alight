@@ -1,3 +1,4 @@
+#if os(macOS)
 import Darwin
 import Testing
 import TarwinMMHosted
@@ -45,3 +46,4 @@ import TarwinMMHosted
   #expect(try memory.makeNonvolatile())
   #expect(UnsafeRawPointer(bitPattern: UInt(user.address))!.load(as: UInt8.self) == 0)
 }
+#endif

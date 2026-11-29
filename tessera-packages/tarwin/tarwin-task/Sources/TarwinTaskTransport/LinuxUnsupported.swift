@@ -16,6 +16,8 @@ public typealias mach_msg_return_t = Int32
 public typealias kern_return_t = Int32
 
 public let KERN_SUCCESS: kern_return_t = 0
+public let KERN_INVALID_ADDRESS: kern_return_t = 1
+public let KERN_PROTECTION_FAILURE: kern_return_t = 2
 public let KERN_INVALID_ARGUMENT: kern_return_t = 4
 public let KERN_FAILURE: kern_return_t = 5
 public let KERN_RESOURCE_SHORTAGE: kern_return_t = 6
