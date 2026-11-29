@@ -1,4 +1,8 @@
+#if canImport(Darwin)
 import Darwin
+#elseif canImport(Glibc)
+import Glibc
+#endif
 
 /// An IPv4 or IPv6 address and port, as Tarwin endpoints name peers.
 public struct NetAddress: Hashable, Sendable, CustomStringConvertible {
@@ -62,7 +66,9 @@ public struct NetAddress: Hashable, Sendable, CustomStringConvertible {
   func withSockaddr<R>(_ body: (UnsafePointer<sockaddr>, socklen_t) -> R) -> R {
     if family == .v4 {
       var s = sockaddr_in()
+      #if os(macOS)
       s.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+      #endif
       s.sin_family = sa_family_t(AF_INET)
       s.sin_port = port.bigEndian
       withUnsafeMutableBytes(of: &s.sin_addr) { $0.copyBytes(from: bytes) }
@@ -71,7 +77,9 @@ public struct NetAddress: Hashable, Sendable, CustomStringConvertible {
       }
     }
     var s = sockaddr_in6()
+    #if os(macOS)
     s.sin6_len = UInt8(MemoryLayout<sockaddr_in6>.size)
+    #endif
     s.sin6_family = sa_family_t(AF_INET6)
     s.sin6_port = port.bigEndian
     withUnsafeMutableBytes(of: &s.sin6_addr) { $0.copyBytes(from: bytes) }
