@@ -209,7 +209,8 @@ Update at sequence 683 — the copy-mode ceiling is reached, deliberately:
   lifecycle. Receive counts payload bytes; send counts wire bytes held in
   egress or cork state. Stream buffer resizing stays Unsupported honestly —
   window scaling is fixed at handshake and resizing is mechanism the backend
-  lacks; DualStack likewise (no mechanism). TcpFastOpen is pre-handshake
+  lacks; DualStack likewise (no mechanism), as are Raw/ICMP endpoint
+  objects until a raw backend exists. TcpFastOpen is pre-handshake
   option 20: last-set wins on unbound endpoints, enabled listeners use
   composition-supplied rotating cookie keys, and active connects request or
   replay cookies through a bounded exact-remote worker cache. EndpointSend

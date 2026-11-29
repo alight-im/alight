@@ -167,6 +167,18 @@ final class EndpointCallsTests: XCTestCase {
     // unsupported family refused
     result = invoke(&provider, TarwinCall.endpointCreate, [9, 0, 0])
     XCTAssertNotEqual(result.status, 0)
+    // Raw/ICMP endpoint objects have no backend here: Unsupported, never
+    // silently TCP-shaped.
+    for proto: UInt64 in [2, 3] {
+      result = invoke(&provider, TarwinCall.endpointCreate, [0, proto, 0])
+      XCTAssertEqual(result.status, 10 | (6 << 32))
+    }
+    // DualStack is meaningful only on IPv6 and is unsupported with no
+    // IPv4-mapped backend; on IPv4 it is malformed.
+    result = invoke(&provider, TarwinCall.endpointCreate, [1, 0, 2])
+    XCTAssertEqual(result.status, 10 | (6 << 32))
+    result = invoke(&provider, TarwinCall.endpointCreate, [0, 0, 2])
+    XCTAssertEqual(result.status, 1 | (6 << 32))
   }
 
   func testBindListenFlowThroughProvider() {
@@ -219,9 +231,15 @@ final class EndpointCallsTests: XCTestCase {
     XCTAssertEqual(got.status, 0)
     XCTAssertEqual(got.first, 4)
     XCTAssertEqual(ctx.userMemory[0x3000], [1, 0, 0, 0])
-    // unknown option number is Unsupported
-    let bad = invoke(&provider, TarwinCall.endpointSetOption, [handle, 99, 0x2000, 4])
-    XCTAssertNotEqual(bad.status, 0)
+    // unknown option number is Unsupported without touching the value memory
+    let bad = invoke(&provider, TarwinCall.endpointSetOption, [handle, 99, 0xdead, 4])
+    XCTAssertEqual(bad.status, 10 | (6 << 32))
+    // u32 options are exact-width: short, long and wild lengths are invalid,
+    // never an overread or copy amplification.
+    for length: UInt64 in [0, 3, 5, UInt64.max] {
+      let badLength = invoke(&provider, TarwinCall.endpointSetOption, [handle, 0, 0x2000, length])
+      XCTAssertEqual(badLength.status, 1 | (6 << 32))
+    }
   }
 
   func testWrongHandleTypeRejected() {
@@ -1667,6 +1685,15 @@ final class EndpointMulticastTests: XCTestCase {
     XCTAssertEqual(join.status, 0)
     // membership visible in the mailbox binding
     let koid = ctx.koidByHandle[udp.first]!
+    XCTAssertTrue(ctx.worker.pumpMailbox(koid)?.binding.groups.contains([224, 0, 0, 1]) ?? false)
+    // a wrong interface or short wire value is invalid before any join
+    ctx.userMemory[0x2100] = netAddress(0, 0, [224, 0, 0, 1]) + [2, 0, 0, 0]
+    XCTAssertEqual(
+      invoke(TarwinCall.endpointSetOption, [udp.first, 10, 0x2100, 36]).status,
+      1 | (6 << 32))
+    XCTAssertEqual(
+      invoke(TarwinCall.endpointSetOption, [udp.first, 10, 0x2000, 35]).status,
+      1 | (6 << 32))
     XCTAssertTrue(ctx.worker.pumpMailbox(koid)?.binding.groups.contains([224, 0, 0, 1]) ?? false)
     // leave
     let leave = invoke(TarwinCall.endpointSetOption, [udp.first, 11, 0x2000, 36])
