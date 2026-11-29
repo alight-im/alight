@@ -46,6 +46,20 @@ public enum FileAccessPattern: UInt8, Equatable, Sendable {
   case strided = 2
 }
 
+/// Caller-supplied execution context for opportunistic file readahead. The
+/// memory manager detects the access pattern from file faults; QoS and the
+/// memory reserve floor belong to the faulting execution context and system
+/// pressure composition.
+public struct FileReadAheadContext: Equatable, Sendable {
+  public let qos: FaultQoS
+  public let reservePages: UInt64
+
+  public init(qos: FaultQoS, reservePages: UInt64) {
+    self.qos = qos
+    self.reservePages = reservePages
+  }
+}
+
 /// Conservative readahead in base pages. Readahead is opportunistic file-cache
 /// work, never counted as demand resident memory, and it stops below the
 /// caller's reserve floor. Appendix B records the fixed initial table.

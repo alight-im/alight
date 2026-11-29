@@ -465,3 +465,177 @@ private func withFileMemorySpace(
     }
   }
 }
+
+@Test func fileFaultReadAheadWarmsCacheWithoutLeasingPages() {
+  withFileMemorySpace(objectCount: 6, pageCapacity: 28, pageSlots: 12) { space in
+    let fileByteCount = 28 * 4096
+    var pager = MockFilePager(fileBytes: [UInt8](repeating: 0, count: fileByteCount))
+    defer { pager.deallocateFrames() }
+    let pin: FilePagePin = { object, offset, validBytes, pageSize, write in
+      pager.pin(
+        object: object, offset: offset, validBytes: validBytes, pageSize: pageSize, write: write)
+    }
+    let unpin: FilePageUnpin = { token, dirty in pager.unpin(token, dirty) }
+    let upgrade: FilePageUpgrade = { token in pager.upgrade(token) }
+
+    var compressedBytes = [UInt8](repeating: 0, count: 4096)
+    var compressedSlots = [CompressedSlot](repeating: .init(), count: 2)
+    var swapSlots = [SwapSlot](repeating: SwapSlot(), count: 2)
+    let keyMemory = UnsafeMutablePointer<UInt8>.allocate(capacity: 32)
+    let nonceMemory = UnsafeMutablePointer<UInt8>.allocate(capacity: 24)
+    let scratchMemory = UnsafeMutablePointer<UInt8>.allocate(capacity: 4224)
+    let secondScratchMemory = UnsafeMutablePointer<UInt8>.allocate(capacity: 4224)
+    defer {
+      keyMemory.deallocate()
+      nonceMemory.deallocate()
+      scratchMemory.deallocate()
+      secondScratchMemory.deallocate()
+    }
+    let keyBuffer = UnsafeMutableBufferPointer(start: keyMemory, count: 32)
+    let nonceScratch = UnsafeMutableBufferPointer(start: nonceMemory, count: 24)
+    guard let swapKey = BootSwapKey(key: keyBuffer) else {
+      Issue.record("swap key")
+      return
+    }
+    compressedBytes.withUnsafeMutableBufferPointer { poolStorage in
+      compressedSlots.withUnsafeMutableBufferPointer { slotBuffer in
+        swapSlots.withUnsafeMutableBufferPointer { swapSlotBuffer in
+          guard var pool = CompressedSegment(identity: 79, storage: poolStorage, slots: slotBuffer)
+          else {
+            Issue.record("pool")
+            return
+          }
+          var ledger = SwapLedger(slots: swapSlotBuffer)
+          let scratch = UnsafeMutableBufferPointer(start: scratchMemory, count: 4224)
+          let secondScratch = UnsafeMutableBufferPointer(start: secondScratchMemory, count: 4224)
+          let swapImage = [UInt8](repeating: 0, count: 4096)
+
+          // A forward adjacent pair becomes sequential. The second fault
+          // prefetches eight cache pages at user-interactive QoS, but those
+          // pages stay cache-owned: no object lease or demand-resident entry
+          // is created for them.
+          guard let sequential = space.create(
+            kind: .file, pages: 28, fileObject: 7, fileSize: UInt64(fileByteCount))
+          else {
+            Issue.record("sequential file")
+            return
+          }
+          let interactive = FileReadAheadContext(qos: .userInteractive, reservePages: 0)
+          let firstSequentialFault = swapImage.withUnsafeBufferPointer { image in
+            space.resolveFault(
+              sequential, page: 0, writable: false, frameScratch: scratch,
+              compressedPool: &pool, ledger: &ledger, key: swapKey,
+              swapInput: { _ in UnsafeRawBufferPointer(image) },
+              compressedScratch: secondScratch, nonceScratch: nonceScratch,
+              pinFilePage: pin, unpinFilePage: unpin, upgradeFilePage: upgrade,
+              fileReadAhead: interactive)
+          }
+          let cacheAfterFirst = pager.pages.count
+          let secondSequentialFault = swapImage.withUnsafeBufferPointer { image in
+            space.resolveFault(
+              sequential, page: 1, writable: false, frameScratch: scratch,
+              compressedPool: &pool, ledger: &ledger, key: swapKey,
+              swapInput: { _ in UnsafeRawBufferPointer(image) },
+              compressedScratch: secondScratch, nonceScratch: nonceScratch,
+              pinFilePage: pin, unpinFilePage: unpin, upgradeFilePage: upgrade,
+              fileReadAhead: interactive)
+          }
+          let sequentialReferences = pager.pages.values.reduce(0) { $0 + $1.references }
+          #expect(firstSequentialFault == .mapReadOnly)
+          #expect(secondSequentialFault == .mapReadOnly)
+          #expect(cacheAfterFirst == 1)
+          #expect(pager.pages.count == 10)
+          #expect(sequentialReferences == 2)
+          #expect(space.faultBacking(sequential, page: 2) == .file)
+          let destroyedSequential = space.destroy(sequential, unpinFilePage: unpin)
+          #expect(destroyedSequential)
+          pager.deallocateFrames()
+
+          // A repeated nonzero forward stride becomes strided only after the
+          // stride repeats; its prefetch positions are stride multiples, not
+          // consecutive pages the access pattern did not predict.
+          guard let strided = space.create(
+            kind: .file, pages: 28, fileObject: 7, fileSize: UInt64(fileByteCount))
+          else {
+            Issue.record("strided file")
+            return
+          }
+          let firstStridedFault = swapImage.withUnsafeBufferPointer { image in
+            space.resolveFault(
+              strided, page: 0, writable: false, frameScratch: scratch,
+              compressedPool: &pool, ledger: &ledger, key: swapKey,
+              swapInput: { _ in UnsafeRawBufferPointer(image) },
+              compressedScratch: secondScratch, nonceScratch: nonceScratch,
+              pinFilePage: pin, unpinFilePage: unpin, upgradeFilePage: upgrade,
+              fileReadAhead: interactive)
+          }
+          let secondStridedFault = swapImage.withUnsafeBufferPointer { image in
+            space.resolveFault(
+              strided, page: 4, writable: false, frameScratch: scratch,
+              compressedPool: &pool, ledger: &ledger, key: swapKey,
+              swapInput: { _ in UnsafeRawBufferPointer(image) },
+              compressedScratch: secondScratch, nonceScratch: nonceScratch,
+              pinFilePage: pin, unpinFilePage: unpin, upgradeFilePage: upgrade,
+              fileReadAhead: interactive)
+          }
+          let cacheBeforeStrideRepeats = pager.pages.count
+          let thirdStridedFault = swapImage.withUnsafeBufferPointer { image in
+            space.resolveFault(
+              strided, page: 8, writable: false, frameScratch: scratch,
+              compressedPool: &pool, ledger: &ledger, key: swapKey,
+              swapInput: { _ in UnsafeRawBufferPointer(image) },
+              compressedScratch: secondScratch, nonceScratch: nonceScratch,
+              pinFilePage: pin, unpinFilePage: unpin, upgradeFilePage: upgrade,
+              fileReadAhead: interactive)
+          }
+          let stridedReferences = pager.pages.values.reduce(0) { $0 + $1.references }
+          #expect(firstStridedFault == .mapReadOnly)
+          #expect(secondStridedFault == .mapReadOnly)
+          #expect(thirdStridedFault == .mapReadOnly)
+          #expect(cacheBeforeStrideRepeats == 2)
+          #expect(pager.pages.count == 7)
+          #expect(stridedReferences == 3)
+          #expect(space.faultBacking(strided, page: 12) == .file)
+          let destroyedStrided = space.destroy(strided, unpinFilePage: unpin)
+          #expect(destroyedStrided)
+          pager.deallocateFrames()
+
+          // The reserve floor bounds aggregate prefetch. With twelve free
+          // model frames and an eleven-frame reserve, only one predicted page
+          // may be warmed even though user-interactive sequential access asks
+          // for eight.
+          guard let reserved = space.create(
+            kind: .file, pages: 28, fileObject: 7, fileSize: UInt64(fileByteCount))
+          else {
+            Issue.record("reserved file")
+            return
+          }
+          let reservedContext = FileReadAheadContext(qos: .userInteractive, reservePages: 11)
+          let firstReservedFault = swapImage.withUnsafeBufferPointer { image in
+            space.resolveFault(
+              reserved, page: 0, writable: false, frameScratch: scratch,
+              compressedPool: &pool, ledger: &ledger, key: swapKey,
+              swapInput: { _ in UnsafeRawBufferPointer(image) },
+              compressedScratch: secondScratch, nonceScratch: nonceScratch,
+              pinFilePage: pin, unpinFilePage: unpin, upgradeFilePage: upgrade,
+              fileReadAhead: reservedContext)
+          }
+          let secondReservedFault = swapImage.withUnsafeBufferPointer { image in
+            space.resolveFault(
+              reserved, page: 1, writable: false, frameScratch: scratch,
+              compressedPool: &pool, ledger: &ledger, key: swapKey,
+              swapInput: { _ in UnsafeRawBufferPointer(image) },
+              compressedScratch: secondScratch, nonceScratch: nonceScratch,
+              pinFilePage: pin, unpinFilePage: unpin, upgradeFilePage: upgrade,
+              fileReadAhead: reservedContext)
+          }
+          #expect(firstReservedFault == .mapReadOnly)
+          #expect(secondReservedFault == .mapReadOnly)
+          #expect(pager.pages.count == 3)
+          let destroyedReserved = space.destroy(reserved, unpinFilePage: unpin)
+          #expect(destroyedReserved)
+        }
+      }
+    }
+  }
+}

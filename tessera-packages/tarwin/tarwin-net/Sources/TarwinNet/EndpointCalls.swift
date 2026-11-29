@@ -977,6 +977,10 @@ public struct EndpointSyncCalls<C: EndpointCallContext>: CallProvider {
         encoded = u32le(mailbox.binding.multicastLoop ? 1 : 0)
       case 15:
         encoded = u32le(worker.receiveTimestamps(koid) ? 1 : 0)
+      case 1, 2, 3, 4:
+        guard let value = worker.keepAliveKnob(koid, knob: UInt32(words[1]))
+        else { return endpointCallError(10) }
+        encoded = u32le(value)
       case 9:
         encoded = u32le(worker.broadcastAllowed(koid) ? 1 : 0)
       case 17:
@@ -1018,7 +1022,7 @@ final class SendSpans {
 /// truncating silently — the copy that follows must cover exact spans.
 func decodeBufferVector(_ bytes: [UInt8], count: Int) -> [(address: UInt64, length: Int)]? {
   guard bytes.count >= count * 24 else { return nil }
-  var spans: [(UInt64, Int)] = []
+  var spans: [(address: UInt64, length: Int)] = []
   var total: UInt64 = 0
   for i in 0..<count {
     let base = i * 24
@@ -1034,7 +1038,7 @@ func decodeBufferVector(_ bytes: [UInt8], count: Int) -> [(address: UInt64, leng
     total &+= length
     guard total <= 1 << 31 else { return nil }
     if length > 0, address == 0 { return nil }
-    spans.append((address, Int(length)))
+    spans.append((address: address, length: Int(length)))
   }
   return spans
 }
