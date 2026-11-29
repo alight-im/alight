@@ -93,6 +93,55 @@ final class MemoryObjectTests: XCTestCase {
     }
   }
 
+  func testLargeReadWriteWithoutArtificialLimit() throws {
+    let kernel = try boot()
+    defer { kernel.shutdown() }
+    let process = kernel.createKernelProcess(name: "memory-large-copy")
+    let count = 1024 * 1024 + Int(page)
+    let memory = call(kernel, process, TarwinCall.memoryCreate, [UInt64(count), 0]).first
+    XCTAssertNotEqual(memory, 0)
+    let source = try XCTUnwrap(kernel.allocateKernelBuffer(process: process, count: count))
+    let output = try XCTUnwrap(kernel.allocateKernelBuffer(process: process, count: count))
+    source.withUnsafeMutableBytes { bytes in
+      for i in bytes.indices { bytes[i] = UInt8(truncatingIfNeeded: i * 31 + i / 257) }
+    }
+    XCTAssertEqual(call(kernel, process, TarwinCall.memoryWrite,
+      [memory, 0, source.address, UInt64(count)]).code, 0)
+    XCTAssertEqual(call(kernel, process, TarwinCall.memoryRead,
+      [memory, 0, output.address, UInt64(count)]).code, 0)
+    source.withUnsafeMutableBytes { input in
+      output.withUnsafeMutableBytes { result in
+        XCTAssertTrue(input.elementsEqual(result))
+      }
+    }
+    source.withUnsafeMutableBytes { $0[0] = 0xff }
+    XCTAssertEqual(call(kernel, process, TarwinCall.memoryWrite,
+      [memory, 1, source.address, UInt64(count)]).code, 6)
+    XCTAssertEqual(call(kernel, process, TarwinCall.memoryRead, [memory, 1, output.address, 1]).code, 0)
+    output.withUnsafeMutableBytes { XCTAssertEqual($0[0], 31) }
+    XCTAssertEqual(call(kernel, process, TarwinCall.memoryRead,
+      [memory, 0, UInt64.max - 1, 4]).code, 1)
+  }
+
+  func testLargeWriteReportsFaultAfterCompletedChunks() throws {
+    let kernel = try boot()
+    defer { kernel.shutdown() }
+    let process = kernel.createKernelProcess(name: "memory-copy-fault")
+    let memory = call(kernel, process, TarwinCall.memoryCreate, [5 * page, 0]).first
+    let input = try XCTUnwrap(kernel.allocateKernelBuffer(process: process, count: 64 * 1024))
+    let output = try XCTUnwrap(kernel.allocateKernelBuffer(process: process, count: 1))
+    input.withUnsafeMutableBytes { bytes in
+      for i in bytes.indices { bytes[i] = 0x5a }
+    }
+    XCTAssertEqual(call(kernel, process, TarwinCall.memoryWrite,
+      [memory, 0, input.address, 5 * page]).code, 1)
+    XCTAssertEqual(call(kernel, process, TarwinCall.memoryRead, [memory, 0, output.address, 1]).code, 0)
+    output.withUnsafeMutableBytes { XCTAssertEqual($0[0], 0x5a) }
+    XCTAssertEqual(call(kernel, process, TarwinCall.memoryRead,
+      [memory, 4 * page, output.address, 1]).code, 0)
+    output.withUnsafeMutableBytes { XCTAssertEqual($0[0], 0) }
+  }
+
   func testReadWriteRangesAndRights() throws {
     let kernel = try boot()
     defer { kernel.shutdown() }
