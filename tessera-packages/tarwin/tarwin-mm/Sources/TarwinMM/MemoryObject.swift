@@ -2329,6 +2329,32 @@ public struct MemoryObjectSpace: ~Copyable {
     return true
   }
 
+  /// Restore nonresident file, compressed and swapped backing before
+  /// guaranteeing physical residency for every page in the range.
+  public borrowing func commit(
+    _ handle: MemoryObjectHandle, pageRange: Range<Int>,
+    frameScratch: UnsafeMutableBufferPointer<UInt8>,
+    compressedPool pool: inout CompressedSegment,
+    ledger: inout SwapLedger, key: borrowing BootSwapKey,
+    swapInput: SwapFrameSource,
+    compressedScratch: UnsafeMutableBufferPointer<UInt8>,
+    nonceScratch: UnsafeMutableBufferPointer<UInt8>,
+    pinFilePage: FilePagePin? = nil,
+    unpinFilePage: FilePageUnpin? = nil,
+    upgradeFilePage: FilePageUpgrade? = nil
+  ) -> Bool {
+    guard let object = objectIndex(handle), permitsWriting(handle, pageRange: pageRange),
+      pageRange.lowerBound >= 0, pageRange.upperBound <= objects[object].pages,
+      pageRange.lowerBound < pageRange.upperBound,
+      resolveBackingPages(
+        object, pageRange: pageRange, frameScratch: frameScratch, pool: &pool,
+        ledger: &ledger, key: key, swapInput: swapInput,
+        compressedScratch: compressedScratch, nonceScratch: nonceScratch,
+        pinFilePage: pinFilePage, unpinFilePage: unpinFilePage, upgradeFilePage: upgradeFilePage)
+    else { return false }
+    return commit(handle, pageRange: pageRange)
+  }
+
   private func decommittedPage(_ object: Int) -> MemoryObjectPage {
     var entry = MemoryObjectPage()
     entry.privateZero = objects[object].kind == .clone && fileBacked(object)

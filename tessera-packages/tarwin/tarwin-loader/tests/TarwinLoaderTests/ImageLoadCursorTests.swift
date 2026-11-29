@@ -22,6 +22,9 @@ final class ImageLoadCursorTests: XCTestCase {
     put(4, at: 120, count: 4)
     let image = InspectedImage(
       entry: 0, notes: ImageNotes(), programHeaders: 64..<232, loaderRecords: nil)
+    let wrapping = UnsafeRawBufferPointer(start: UnsafeRawPointer(bitPattern: UInt.max - 3), count: 4096)
+    XCTAssertNil(ImageLoadCursor(image, file: wrapping, addressLimit: 16_384))
+    XCTAssertNil(ImageRelroCursor(image, file: wrapping, addressLimit: 16_384))
     try storage.withUnsafeBytes { bytes in
       let file = UnsafeRawBufferPointer(rebasing: bytes[1...])
       var cursor = try XCTUnwrap(ImageLoadCursor(image, file: file, addressLimit: 16_384))

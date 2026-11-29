@@ -56,6 +56,9 @@ public protocol MemoryCallContext: AnyObject {
   /// objects have no user handle; false leaves the internal record live so a
   /// later serialized cleanup can retry rather than leaking it silently.
   func destroyMemoryObject(_ object: MemoryObjectHandle) -> Bool
+  /// Commit using the composition's backing providers where available.
+  /// Success guarantees that every page in the range is resident.
+  func commitMemoryObject(_ object: MemoryObjectHandle, pageRange: Range<Int>) -> Bool
   /// Decommit with the composition's pager and backing ownership, when
   /// available. The composition must revoke published translations before
   /// releasing backing. A failure must not silently substitute file
@@ -75,6 +78,10 @@ public protocol MemoryCallContext: AnyObject {
 }
 
 extension MemoryCallContext {
+  public func commitMemoryObject(_ object: MemoryObjectHandle, pageRange: Range<Int>) -> Bool {
+    memory.objects.commit(object, pageRange: pageRange)
+  }
+
   public func decommitMemoryObject(_ object: MemoryObjectHandle, pageRange: Range<Int>) -> Bool {
     memory.objects.decommit(object, pageRange: pageRange)
   }
@@ -1191,7 +1198,7 @@ public struct MemorySyncCalls<C: MemoryCallContext>: CallProvider {
         let object = info.object
         let ok: Bool
         if commit {
-          ok = self.context.memory.objects.commit(object, pageRange: firstPage..<lastPage)
+          ok = self.context.commitMemoryObject(object, pageRange: firstPage..<lastPage)
         } else {
           ok = self.context.decommitMemoryObject(object, pageRange: firstPage..<lastPage)
         }

@@ -1009,6 +1009,37 @@ private func withMemorySpace(
           let imageNonzero = swapImage.contains { $0 != 0 }
           #expect(imageNonzero)
 
+          let missingSwap = space.commit(
+            object, pageRange: 0..<2, frameScratch: scratch,
+            compressedPool: &pool, ledger: &ledger, key: swapKey,
+            swapInput: { _ in nil }, compressedScratch: secondScratch, nonceScratch: nonceScratch)
+          let stillSwapped = space.faultBacking(object, page: 0)
+          let stillHole = space.faultBacking(object, page: 1)
+          #expect(!missingSwap && stillSwapped == .swapped && stillHole == .demandZero)
+          let providerCommit = swapImage.withUnsafeBufferPointer { image in
+            space.commit(
+              object, pageRange: 0..<2, frameScratch: scratch,
+              compressedPool: &pool, ledger: &ledger, key: swapKey,
+              swapInput: { _ in UnsafeRawBufferPointer(image) },
+              compressedScratch: secondScratch, nonceScratch: nonceScratch)
+          }
+          let committed = space.committedBytes(object, pageRange: 0..<2)
+          let committedTag = space.memoryTag(object, page: 0, granule: 0)
+          var committedByte: UInt8 = 0
+          let committedRead = withUnsafeMutableBytes(of: &committedByte) {
+            space.read(object, offset: 0, into: $0)
+          }
+          #expect(providerCommit && committed == 8192 && committedTag == 9)
+          #expect(committedRead && committedByte == 0x51)
+          let recompressedForClone = space.compressPage(
+            object, page: 0, tagged: true, scratch: scratch, pool: &pool, table: &table)
+          let reswappedForClone = swapImage.withUnsafeMutableBufferPointer { image in
+            space.swapOutCompressedPage(
+              object, page: 0, ledger: &ledger, key: swapKey, pool: &pool,
+              compressedScratch: scratch, swapOutput: { _ in image }, nonceScratch: nonceScratch)
+          }
+          #expect(recompressedForClone && reswappedForClone)
+
           guard let clone = space.clone(object, compressedPool: &pool, swapLedger: &ledger) else {
             Issue.record("clone")
             return
