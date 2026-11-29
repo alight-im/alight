@@ -195,7 +195,10 @@ public struct UserAddressSpace: ~Copyable {
     size: UInt64, fixedBase: UInt64?, dynamicBase: UInt64, protection: MemoryProtection,
     writeRight: Bool, executeRight: Bool, guardBefore: UInt64 = 0, guardAfter: UInt64 = 0
   ) -> UInt64? {
+    let (sizeWithBefore, beforeOverflow) = size.addingReportingOverflow(guardBefore)
+    let (guardedSize, afterOverflow) = sizeWithBefore.addingReportingOverflow(guardAfter)
     guard size != 0, alignedTo(dynamicBase, alignment: pageSize),
+      !beforeOverflow, !afterOverflow,
       alignedTo(guardBefore, alignment: pageSize), alignedTo(guardAfter, alignment: pageSize),
       validateObject(
         space, object: object, offset: objectOffset, size: size, protection: protection,
@@ -205,16 +208,17 @@ public struct UserAddressSpace: ~Copyable {
     let base: UInt64
     if let fixed = fixedBase {
       guard alignedTo(fixed, alignment: pageSize), reservationContains(fixed, length: size),
-        fixed >= guardBefore, validExtent(fixed - guardBefore, length: size + guardBefore + guardAfter),
-        !occupied(fixed - guardBefore, length: size + guardBefore + guardAfter)
+        fixed >= guardBefore, validExtent(fixed - guardBefore, length: guardedSize),
+        !occupied(fixed - guardBefore, length: guardedSize)
       else { return nil }
       base = fixed
     } else {
       guard dynamicBase >= guardBefore,
-        validExtent(dynamicBase - guardBefore, length: size + guardBefore + guardAfter),
-        userRegion(dynamicBase, length: size, pageSize: pageSize, userBits: userBits) != 0,
-        !occupied(dynamicBase - guardBefore, length: size + guardBefore + guardAfter),
-        !reservationContains(dynamicBase, length: size), !reserved(dynamicBase, length: size)
+        validExtent(dynamicBase - guardBefore, length: guardedSize),
+        userRegion(dynamicBase - guardBefore, length: guardedSize,
+          pageSize: pageSize, userBits: userBits) != 0,
+        !occupied(dynamicBase - guardBefore, length: guardedSize),
+        !reserved(dynamicBase - guardBefore, length: guardedSize)
       else { return nil }
       base = dynamicBase
     }
@@ -532,37 +536,41 @@ public struct UserAddressSpace: ~Copyable {
     return (mapped, resident)
   }
 
-  /// Dynamic placement scan: the lowest aligned gap of `size` at or above
-  /// `floor` that collides with nothing — mappings (including guards) and
-  /// reservations alike. The address-space randomization policy supplies
-  /// the floor; this scan never invents one.
-  public borrowing func firstFit(size: UInt64, floor: UInt64) -> UInt64? {
-    guard size != 0, alignedTo(floor, alignment: pageSize), alignedTo(size, alignment: pageSize),
-      validExtent(floor, length: size),
-      userRegion(floor, length: size, pageSize: pageSize, userBits: userBits) != 0
+  /// Find a gap for the mapping and its guards at or above `floor`. The
+  /// returned address identifies the mapping, not the lower guard.
+  public borrowing func firstFit(
+    size: UInt64, floor: UInt64, guardBefore: UInt64 = 0, guardAfter: UInt64 = 0
+  ) -> UInt64? {
+    let (sizeWithBefore, beforeOverflow) = size.addingReportingOverflow(guardBefore)
+    let (guardedSize, afterOverflow) = sizeWithBefore.addingReportingOverflow(guardAfter)
+    guard size != 0, !beforeOverflow, !afterOverflow,
+      alignedTo(floor, alignment: pageSize), alignedTo(size, alignment: pageSize),
+      alignedTo(guardBefore, alignment: pageSize), alignedTo(guardAfter, alignment: pageSize),
+      validExtent(floor, length: guardedSize),
+      userRegion(floor, length: guardedSize, pageSize: pageSize, userBits: userBits) != 0
     else { return nil }
     var candidate = floor
-    while validExtent(candidate, length: size)
-      && userRegion(candidate, length: size, pageSize: pageSize, userBits: userBits) != 0
+    while validExtent(candidate, length: guardedSize)
+      && userRegion(candidate, length: guardedSize, pageSize: pageSize, userBits: userBits) != 0
     {
       var blocked = false
       var skip = candidate
       for i in mappings.indices where mappings[i].active {
         let first = mappings[i].base - mappings[i].guardBefore
         let last = mappings[i].base + mappings[i].size + mappings[i].guardAfter
-        if candidate < last && candidate + size > first {
+        if candidate < last && candidate + guardedSize > first {
           blocked = true
           skip = max(skip, last)
         }
       }
       for i in reservations.indices where reservations[i].active {
         let rEnd = reservations[i].base + reservations[i].size
-        if candidate < rEnd && candidate + size > reservations[i].base {
+        if candidate < rEnd && candidate + guardedSize > reservations[i].base {
           blocked = true
           skip = max(skip, rEnd)
         }
       }
-      if !blocked { return candidate }
+      if !blocked { return candidate + guardBefore }
       // Every mapping and reservation extent ends page-aligned, so the skip
       // target is already aligned; a non-advancing scan means the extent is
       // unrepresentable and the guard above has already rejected it.

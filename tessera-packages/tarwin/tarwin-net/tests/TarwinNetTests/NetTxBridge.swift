@@ -217,6 +217,30 @@ final class NetTxBridgeZeroCopyTests: XCTestCase {
     XCTAssertEqual(releases, 2)
   }
 
+  func testDestroyReturnsOnlyOutstandingPins() {
+    var releases: [UInt64] = []
+    var removed: [UInt64] = []
+    let pinned = UnsafeMutableRawBufferPointer.allocate(byteCount: 100, alignment: 1)
+    defer { pinned.deallocate() }
+    for i in pinned.indices { pinned[i] = 9 }
+    do {
+      let b = bridge()
+      XCTAssertTrue(b.publishReferenced(packet(flow: 1), pin: 42) { pin, disposition in
+        if case .transmitted = disposition { releases.append(pin) }
+      })
+      XCTAssertEqual(b.drain(at: 0, congested: false, read: { _ in
+        UnsafeRawBufferPointer(pinned)
+      }) { _, _ in true }, 1)
+      XCTAssertTrue(b.publishReferenced(packet(flow: 1), pin: 43) { pin, disposition in
+        if case .deviceRemoved = disposition { removed.append(pin) }
+      })
+      XCTAssertTrue(b.publish(NetEgress(
+        connection: 1, bytes: [1], notBefore: 10, flow: 2, background: false)))
+    }
+    XCTAssertEqual(releases, [42])
+    XCTAssertEqual(removed, [43])
+  }
+
   func testReferencedObeysDepartureTimes() {
     let b = bridge()
     let pinned = UnsafeMutableRawBufferPointer.allocate(byteCount: 100, alignment: 1)

@@ -308,6 +308,77 @@ final class MemoryCallTests: XCTestCase {
     XCTAssertEqual(fixed.first, fixedBase)
   }
 
+  func testDynamicMappingsPlaceGuardsOutsideMappingsAndReservations() {
+    let storage = HarnessStorage()
+    guard let context = storage.makeContext() else {
+      XCTFail("context")
+      return
+    }
+    var provider = MemorySyncCalls(context)
+    let page: UInt64 = 4096
+    let floor: UInt64 = 1 << 43
+    let memory = invoke(&provider, TarwinCall.memoryCreate, [page, 0])
+    XCTAssertEqual(memory.status, 0)
+    let reserved = invoke(&provider, TarwinCall.memoryReserve, [page, page, floor + 4 * page])
+    XCTAssertEqual(reserved.status, 0)
+    XCTAssertEqual(reserved.first, floor + 4 * page)
+    guard let koid = context.koidByHandle[memory.first],
+      let object = context.memory.object(forKoid: koid)
+    else {
+      XCTFail("memory binding")
+      return
+    }
+    context.withCallerSpace { space in
+      let overlappingGuard = space.map(
+        space: context.memory.objects, object: object, objectOffset: 0, size: page,
+        fixedBase: nil, dynamicBase: floor + 5 * page, protection: .read,
+        writeRight: false, executeRight: false, guardBefore: page)
+      XCTAssertNil(overlappingGuard)
+      let overflow = space.map(
+        space: context.memory.objects, object: object, objectOffset: 0, size: page,
+        fixedBase: nil, dynamicBase: floor, protection: .read,
+        writeRight: false, executeRight: false, guardBefore: UInt64.max - (page - 1))
+      XCTAssertNil(overflow)
+    }
+
+    let first = invoke(
+      &provider, TarwinCall.memoryMap, [memory.first, 0, page, 3, 4 | 8, floor])
+    XCTAssertEqual(first.status, 0)
+    XCTAssertEqual(first.first, floor + page)
+    let second = invoke(
+      &provider, TarwinCall.memoryMap, [memory.first, 0, page, 3, 4 | 8, floor])
+    XCTAssertEqual(second.status, 0)
+    XCTAssertEqual(second.first, floor + 6 * page)
+    XCTAssertEqual(
+      invoke(&provider, TarwinCall.memoryQuery, [floor, 0x300, 56]).status,
+      syscallStatus(20, 1))
+    XCTAssertEqual(
+      invoke(&provider, TarwinCall.memoryQuery, [floor + 4 * page, 0x300, 56]).status, 0)
+
+    XCTAssertEqual(invoke(&provider, TarwinCall.memoryUnmap, [first.first, page]).status, 0)
+    let reused = invoke(
+      &provider, TarwinCall.memoryMap, [memory.first, 0, page, 3, 4 | 8, floor])
+    XCTAssertEqual(reused.status, 0)
+    XCTAssertEqual(reused.first, first.first)
+  }
+
+  func testOverflowingMemoryRangesAreRejected() {
+    let storage = HarnessStorage()
+    guard let context = storage.makeContext() else {
+      XCTFail("context")
+      return
+    }
+    var provider = MemorySyncCalls(context)
+    let page: UInt64 = 4096
+    let lastPage = UInt64.max - (page - 1)
+    for number in [TarwinCall.memoryCommit, TarwinCall.memoryDecommit] {
+      XCTAssertEqual(invoke(&provider, number, [lastPage, page]).status, syscallStatus(1, 1))
+    }
+    XCTAssertEqual(
+      invoke(&provider, TarwinCall.memoryReserve, [page, page, UInt64.max]).status,
+      syscallStatus(1, 1))
+  }
+
   func testResizeLockUnlockAndCachePolicyGates() {
     let storage = HarnessStorage()
     guard let context = storage.makeContext() else {
@@ -844,4 +915,3 @@ final class MemoryCallTests: XCTestCase {
   }
 
 }
-

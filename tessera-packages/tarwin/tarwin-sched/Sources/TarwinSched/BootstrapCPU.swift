@@ -146,15 +146,23 @@ public struct BootstrapCPU: ~Copyable {
   }
 
   private mutating func chargeDeadline(_ i: Int, from start: UInt64, to end: UInt64) {
-    var time = start
-    while time < end {
-      replenishDeadline(i, at: time)
-      let boundary = slots[i].release > .max - slots[i].period
-        ? .max : slots[i].release + slots[i].period
-      let step = boundary > time ? min(end - time, boundary - time) : end - time
+    guard start < end, slots[i].period != 0 else { return }
+    replenishDeadline(i, at: start)
+    let boundary = Self.sum(slots[i].release, slots[i].period)
+    if end <= boundary {
+      let elapsed = end - start
       let remaining = slots[i].remainingBudget
-      slots[i].remainingBudget = step >= remaining ? 0 : remaining - step
-      time += step
+      slots[i].remainingBudget = elapsed >= remaining ? 0 : remaining - elapsed
+    } else {
+      // Complete periods before the last one cannot affect its budget.
+      // Use end - 1 so a charge ending exactly at a release leaves that
+      // release for the next replenishment, as with a split interval.
+      let finalInstant = end - 1
+      let elapsed = finalInstant - slots[i].release
+      slots[i].release = finalInstant - elapsed % slots[i].period
+      let served = end - slots[i].release
+      let capacity = slots[i].budgetCapacity
+      slots[i].remainingBudget = served >= capacity ? 0 : capacity - served
     }
   }
 
@@ -350,7 +358,16 @@ public struct BootstrapCPU: ~Copyable {
       if yield || slots[i].served >= slots[i].slice {
         deschedule(i, now: now)
       } else {
-        if starvationQuantum { return running }
+        if starvationQuantum {
+          var deadlineReady = false
+          for j in slots.indices where slots[j].state == .ready {
+            if slots[j].qos == SchedClass.deadline && slots[j].remainingBudget > 0 {
+              deadlineReady = true
+              break
+            }
+          }
+          if !deadlineReady { return running }
+        }
         slots[i].readyAt = now
       }
       slots[i].state = .ready
@@ -371,21 +388,25 @@ public struct BootstrapCPU: ~Copyable {
 
   /// A lone runnable thread is tickless. Additional wakes trigger select.
   public mutating func nextSliceEnd(now: UInt64) -> UInt64? {
-    guard let i = active else { return nil }
-    for j in slots.indices where slots[j].state == .ready {
-      let since = now >= last ? now - last : 0
-      let served = Self.sum(slots[i].served, since)
-      var end = Self.sum(now, slots[i].slice - min(slots[i].slice, served))
-      if slots[i].qos == SchedClass.deadline {
-        if slots[i].remainingBudget != 0 { end = min(end, Self.sum(now, slots[i].remainingBudget)) }
-        replenishDeadline(i, at: now)
-        let boundary = slots[i].release > .max - slots[i].period
-          ? .max : slots[i].release + slots[i].period
-        if boundary > now { end = min(end, boundary) }
+    guard account(now), let i = active else { return nil }
+    replenishDeadline(i, at: now)
+    var hasCompetitor = false
+    var end = Self.sum(now, slots[i].slice - min(slots[i].slice, slots[i].served))
+    if slots[i].qos == SchedClass.deadline {
+      if slots[i].remainingBudget != 0 {
+        end = min(end, Self.sum(now, slots[i].remainingBudget))
       }
-      return end
+      end = min(end, Self.sum(slots[i].release, slots[i].period))
     }
-    return nil
+    for j in slots.indices where slots[j].state == .ready {
+      hasCompetitor = true
+      if slots[j].qos == SchedClass.deadline && slots[j].deadlineArmed
+        && slots[j].remainingBudget == 0
+      {
+        end = min(end, max(now, Self.sum(slots[j].release, slots[j].period)))
+      }
+    }
+    return hasCompetitor ? end : nil
   }
 }
 
