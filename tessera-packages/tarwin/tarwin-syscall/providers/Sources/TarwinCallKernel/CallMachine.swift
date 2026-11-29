@@ -110,7 +110,10 @@ public protocol CallMachine {
   /// `Thread.create` (Tarwin §11.3): prove that the stack of `launch` is a
   /// writable mapping of `process` with an inaccessible guard of at least
   /// `ThreadLaunch.minimumGuardBytes` below it and that its thread control
-  /// block is mapped data, then give the thread its user shadow stack
+  /// block is 64 bytes of readable and writable user data. The call provider
+  /// has already proved alignment, user-range containment and disjointness;
+  /// this memory proof owns access permissions and the possibility of a
+  /// larger real guard. Then give the thread its user shadow stack
   /// (`launch.shadowBytes`, with guard pages), its kernel stack and its
   /// first machine context, with the thread pointer set to the block. The
   /// thread is known to nothing else yet and is not runnable. No lock of the
