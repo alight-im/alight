@@ -574,8 +574,7 @@ public final class NetWorker {
   /// synSent/synReceived are Connecting, every live established-phase
   /// state is Connected (half-closes included — the topic has no half-close
   /// granularity), terminal states are Closed. Session-bound streams report
-  /// the leading subflow's byte counters: subflow aggregation is pipe
-  /// business the session surface does not yet total.
+  /// session-surface byte counters rather than any subflow's TCP counters.
   public func endpointInfo(_ koid: UInt64) -> [UInt8]? {
     guard let binding = endpoints[koid] else { return nil }
     let meta = endpointMeta[koid] ?? (0, 0)
@@ -608,7 +607,7 @@ public final class NetWorker {
           state = 4
         }
       }
-    case .stream(let connection, _):
+    case .stream(let connection, let session):
       switch pump.state(of: connection) {
       case .synSent, .synReceived: state = 3
       case .established, .closeWait, .finWait1, .finWait2, .closing, .lastAck, .timeWait: state = 4
@@ -619,6 +618,10 @@ public final class NetWorker {
         peer = (c.path.remote, c.path.remotePort)
         sent = c.bytesSent
         received = c.bytesReceived
+      }
+      if let session, let info = pump.sessionInfo(session) {
+        sent = info.bytesSent
+        received = info.bytesReceived
       }
     }
     func netAddress(_ tuple: (bytes: [UInt8], port: UInt16)) -> [UInt8] {
@@ -1317,8 +1320,10 @@ public final class NetWorker {
     public let subflows: Int
   }
 
-  /// EndpointInfo composition. Counters come from the connection
-  /// mechanism; state maps TcpState onto the endpoint enum.
+  /// EndpointInfo composition. Plain-stream counters come from the
+  /// connection mechanism; multipath counters come from the session
+  /// endpoint surface. State maps the leading connection's TcpState onto
+  /// the endpoint enum.
   public func endpointInfo(of koid: UInt64) -> EndpointInfoSnapshot? {
     guard let binding = endpoints[koid] else { return nil }
     switch binding {
@@ -1353,6 +1358,11 @@ public final class NetWorker {
         state = .closed
       case .idle:
         state = .connecting
+      }
+      if let session, let info = pump.sessionInfo(session) {
+        return EndpointInfoSnapshot(
+          state: state, bytesSent: info.bytesSent, bytesReceived: info.bytesReceived,
+          subflows: info.subflows)
       }
       return EndpointInfoSnapshot(
         state: state, bytesSent: sent, bytesReceived: received,

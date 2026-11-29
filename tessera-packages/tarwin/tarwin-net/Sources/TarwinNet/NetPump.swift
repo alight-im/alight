@@ -93,6 +93,9 @@ public final class NetPump {
     var pipe: MpPipe
     /// (subflowId, connectionId) pairs in attach order.
     var subflows: [(subflow: UInt64, connection: UInt64)] = []
+    /// EndpointInfo application-payload counters at the session surface.
+    /// Subflow TCP counters measure pipe movement, not endpoint traffic.
+    var bytesSent: UInt64 = 0, bytesReceived: UInt64 = 0
     init(_ pipe: MpPipe) { self.pipe = pipe }
   }
   private var sessions: [UInt64: SessionBox] = [:]
@@ -427,12 +430,26 @@ public final class NetPump {
   /// send buffer. False after fin/fast-close.
   @discardableResult
   public func writeSession(_ session: UInt64, _ bytes: ArraySlice<UInt8>) -> Bool {
-    sessions[session]?.pipe.write(bytes) ?? false
+    guard let box = sessions[session], box.pipe.write(bytes) else { return false }
+    box.bytesSent += UInt64(bytes.count)
+    return true
   }
 
   /// Ordered connection-level bytes for the endpoint.
   public func readSession(_ session: UInt64, upTo limit: Int) -> [UInt8] {
-    sessions[session]?.pipe.read(upTo: limit) ?? []
+    guard let box = sessions[session] else { return [] }
+    let out = box.pipe.read(upTo: limit)
+    box.bytesReceived += UInt64(out.count)
+    return out
+  }
+
+  /// EndpointInfo counters and subflow cardinality for one session. These
+  /// are session-surface totals, never a sum of subflow TCP counters:
+  /// retransmission, redundancy and pipe-internal reads must not appear as
+  /// application traffic.
+  public func sessionInfo(_ session: UInt64) -> (bytesSent: UInt64, bytesReceived: UInt64, subflows: Int)? {
+    guard let box = sessions[session] else { return nil }
+    return (box.bytesSent, box.bytesReceived, box.subflows.count)
   }
   public func sessionReadable(_ session: UInt64) -> Int {
     sessions[session]?.pipe.readableBytes ?? 0

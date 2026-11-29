@@ -99,9 +99,10 @@ within each section.
     gate; limited-broadcast egress rejects unless enabled, while multicast
     is never miscounted as broadcast.
 15. `EndpointInfo` exists in the 96-byte topic shape with state, local and
-    peer tuples. Stream and datagram byte counters count accepted application
-    payload and delivered application payload. Remaining gap: MPTCP counters
-    are leading-subflow rather than session aggregates.
+    peer tuples. Stream, datagram and multipath byte counters count accepted
+    application payload and delivered application payload at their endpoint
+    surface. Multipath state and tuple remain leading-subflow facts; the
+    byte counters are session totals.
 16. Entitlement checks are per-operation in the syscall layer that exists
     (accept); the full client/server/local/raw matrix is composition-layer.
     VPN tunnel endpoints and packet-filter probes are out of scope for this
