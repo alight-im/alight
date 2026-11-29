@@ -39,3 +39,23 @@ import Testing
     #expect(buf[2] == 0)
   }
 }
+
+@Test func armStageTwoLeafReadBackMatchesInstalledEncoding() {
+  var pages = Array(repeating: UInt64(0), count: 5 * 2048)
+  pages.withUnsafeMutableBufferPointer { p in
+    guard var t = ArmStageTwo(arena: p, physicalBase: 0x800000) else {
+      Issue.record("init")
+      return
+    }
+    let ipa: UInt64 = 1 << 20
+    #expect(t.install(ipa: ipa, bytes: 32768, pinnedPA: 0x400000, permissions: 3) == true)
+    let installed = t.leaf(ipa)
+    #expect(installed != nil && installed! & 3 == 3)
+    #expect(t.leaf(ipa + 16384) != nil)
+    #expect(t.leaf(ipa + 32768) == nil)
+    #expect(t.leaf(ipa + 1) == nil)
+    #expect(t.leaf(UInt64(1) << 36) == nil)
+    #expect(t.detach(ipa: ipa, bytes: 32768) == true)
+    #expect(t.leaf(ipa) == nil)
+  }
+}

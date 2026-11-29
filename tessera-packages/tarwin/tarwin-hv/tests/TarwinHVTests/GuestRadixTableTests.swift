@@ -40,3 +40,22 @@ import Testing
     #expect(t.install(ipa: top, bytes: 8192, pinnedPA: 1 << 30, permissions: 1) == false)
   }
 }
+
+@Test func radixLeafReadBackMatchesInstalledEncoding() {
+  for format: GuestRadixFormat in [.sv48x4, .npt, .ept] {
+    let rootFrames = format == .sv48x4 ? 4 : 1
+    let pa: UInt64 = 0x4000_0000
+    var pages = Array(repeating: UInt64(0), count: (rootFrames + 4) * 512)
+    pages.withUnsafeMutableBufferPointer { p in
+      var t = GuestRadixTables(format: format, arena: p, physicalBase: pa)!
+      let ipa: UInt64 = 1 << 22
+      #expect(t.install(ipa: ipa, bytes: 8192, pinnedPA: 0x20000, permissions: 3) == true)
+      #expect(t.leaf(ipa) != nil)
+      #expect(t.leaf(ipa + 4096) != nil)
+      #expect(t.leaf(ipa + 8192) == nil)
+      #expect(t.leaf(ipa + 1) == nil)
+      #expect(t.detach(ipa: ipa, bytes: 8192) == true)
+      #expect(t.leaf(ipa) == nil)
+    }
+  }
+}

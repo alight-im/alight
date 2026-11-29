@@ -83,6 +83,17 @@ public struct ArmStageTwo: ~Copyable {
     return true
   }
 
+  /// Read the published leaf for one 16 KiB guest-physical page back through
+  /// the walk, for composition audit and invalidation decisions. nil when the
+  /// page is unmapped or the path is corrupt.
+  public func leaf(_ ipa: UInt64) -> UInt64? {
+    guard ipa % Self.pageSize == 0, ipa < Self.ipaLimit else { return nil }
+    let table = subtree(Int(ipa >> 14) >> 11)
+    guard table > 0 else { return nil }
+    let value = words[table * 2048 + Int(ipa >> 14) % 2048]
+    return value == 0 ? nil : value
+  }
+
   // Does not unpin or imply invalidation. GuestExtent.retire requires
   // the caller to complete stage-1+2 TLBI before releasing the pin.
   public mutating func detach(ipa: UInt64, bytes: UInt64) -> Bool {
