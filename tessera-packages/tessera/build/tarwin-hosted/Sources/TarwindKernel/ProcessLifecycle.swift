@@ -38,6 +38,7 @@ extension KernelState {
     guard record.execution.pointee.finishCleanup(
       tree: jobTree.pointee, notify: { notify($0) })
     else { return }
+    retireMemoryMappings(of: record)
     record.network.policy.removeApp(record.networkAppID)
     record.networkDecisions.removeAll()
     for socket in Array(sockets.values) where socket.process == process { closeSocket(socket) }

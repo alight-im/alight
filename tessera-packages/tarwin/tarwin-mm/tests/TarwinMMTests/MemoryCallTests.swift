@@ -379,6 +379,29 @@ final class MemoryCallTests: XCTestCase {
       syscallStatus(1, 1))
   }
 
+  func testRetiredBindingRetriesAfterPinIsReleased() {
+    let storage = HarnessStorage()
+    guard let context = storage.makeContext() else {
+      XCTFail("context")
+      return
+    }
+    var provider = MemorySyncCalls(context)
+    let created = invoke(&provider, TarwinCall.memoryCreate, [4096, 0])
+    guard let koid = context.koidByHandle[created.first],
+      let object = context.memory.object(forKoid: koid)
+    else {
+      XCTFail("memory binding")
+      return
+    }
+    XCTAssertTrue(context.memory.objects.pin(object, pageRange: 0..<1))
+    context.memory.retireBinding(koid)
+    context.memory.reclaimRetiredBindings { context.destroyMemoryObject($0) }
+    XCTAssertNotNil(context.memory.object(forKoid: koid))
+    XCTAssertTrue(context.memory.objects.unpin(object, pageRange: 0..<1))
+    context.memory.reclaimRetiredBindings { context.destroyMemoryObject($0) }
+    XCTAssertNil(context.memory.object(forKoid: koid))
+  }
+
   func testResizeLockUnlockAndCachePolicyGates() {
     let storage = HarnessStorage()
     guard let context = storage.makeContext() else {

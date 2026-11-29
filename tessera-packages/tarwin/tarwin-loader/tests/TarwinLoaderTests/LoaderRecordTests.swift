@@ -264,18 +264,23 @@ final class LoaderRecordTests: XCTestCase {
     XCTAssertEqual(records.tables[8], field + slot)
     let pristine = records
     // Exercise semantic refusals independently of the file's build ID.
-    func accepts(_ scratchBytes: Int = 8) -> Bool {
+    func accepts(_ scratchBytes: Int = 8, unaligned: Bool = false) -> Bool {
       let bytes = file + records.serialized()
       return bytes.withUnsafeBytes { b in
         let s = file.count..<b.count
         guard let d = inspectLoaderRecords(.init(rebasing: b[s]), addressLimit: 1 << 32) else { return false }
-        var work = [UInt8](repeating: 0, count: scratchBytes)
-        return work.withUnsafeMutableBytes {
-          ELFReader(bytes: b).validImportSlots(image, directory: d, section: s, machine: arm, scratch: $0)
+        var work = [UInt8](repeating: 0, count: scratchBytes + 8)
+        return work.withUnsafeMutableBytes { buffer in
+          guard let base = buffer.baseAddress else { return false }
+          let offset = unaligned ? Int((8 - UInt(bitPattern: base) % 8) % 8) + 1 : 0
+          return ELFReader(bytes: b).validImportSlots(
+            image, directory: d, section: s, machine: arm,
+            scratch: .init(rebasing: buffer[offset..<(offset + scratchBytes)]))
         }
       }
     }
     XCTAssertTrue(accepts())
+    XCTAssertTrue(accepts(8, unaligned: true))
     XCTAssertFalse(accepts(7))
     // In v1 the set still needs a default, despite there being no fields.
     records.tables.removeLast()
@@ -630,14 +635,40 @@ final class LoaderRecordTests: XCTestCase {
         }
         let i = InspectedImage(
           entry: 0, notes: ImageNotes(), programHeaders: 64..<176, loaderRecords: s)
-        var work = [UInt8](repeating: 0, count: 8)
-        return work.withUnsafeMutableBytes {
-          r.validImportSlots(i, directory: dir, section: s, machine: ElfMachine.aarch64,
-            scratch: $0)
+        var work = [UInt8](repeating: 0, count: 24)
+        return work.withUnsafeMutableBytes { buffer in
+          guard let base = buffer.baseAddress else { return false }
+          let offset = Int((8 - UInt(bitPattern: base) % 8) % 8) + 1
+          return r.validImportSlots(i, directory: dir, section: s, machine: ElfMachine.aarch64,
+            scratch: .init(rebasing: buffer[offset..<(offset + 16)]))
         }
       }
     }
     XCTAssertTrue(check())
+
+    // An absent import section must not bypass other relocation checks.
+    file[0x4101] = 88
+    records.tables[2] = Records().tables[2]
+    records.counts[2] = 1
+    XCTAssertFalse(check(), "imports require an import section")
+    records.tables[2] = []
+    records.counts[2] = 0
+    records.tables[0] = le(0x8020, 8)
+    records.counts[0] = 1
+    XCTAssertTrue(check())
+    records.tables[0] = le(0x9000, 8)
+    XCTAssertFalse(check(), "relative destination is outside writable file-backed data")
+    records.tables[0] = le(0x8010, 8)
+    XCTAssertFalse(check(), "relative destination overlaps feature bytes")
+    records.tables[0] = le(0x8020, 8)
+    records.tables[1] = le(0x8020, 8) + le(0xabcd_0001, 4)
+    records.counts[1] = 1
+    XCTAssertFalse(check(), "relative and authenticated destinations overlap")
+    records.tables[0] = []
+    records.counts[0] = 0
+    records.tables[1] = []
+    records.counts[1] = 0
+    file[0x4101] = 46
 
     records.tables[7] = le(0x8011, 8) + recordText([66]) + le(0x8010, 8) + recordText([65])
     XCTAssertFalse(check(), "records are not in .tirfeat byte order")
