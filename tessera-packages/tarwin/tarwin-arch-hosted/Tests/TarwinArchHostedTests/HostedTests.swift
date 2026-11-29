@@ -157,6 +157,13 @@ final class HostedTests: XCTestCase {
     XCTAssertFalse(result.output.contains("resumed after fault"), result.output)
   }
 
+  func testRemoteExceptionTerminationCallback() throws {
+    let result = try exceptionProbe(arguments: ["--remote-terminate"])
+    XCTAssertEqual(result.status, 0, result.output)
+    XCTAssertEqual(result.reason, .exit, result.output)
+    XCTAssertTrue(result.output.contains("remote task termination confirmed"), result.output)
+  }
+
   private func exceptionProbe(arguments: [String]) throws -> (status: Int32, reason: Process.TerminationReason, output: String) {
     let binary = Bundle(for: HostedTests.self).bundleURL.deletingLastPathComponent().appendingPathComponent("HostedExceptionProbe")
     let process = Process()

@@ -838,6 +838,13 @@ public struct TcpConnection: ~Copyable {
       guard delta(p.sequence, rx.acknowledgement.next) == 0 else { return }
       let fullDsn = flags & DssOption.flagDsn64 != 0 ? dsn : expandDss32(dsn, reference: mpDataAckOverride ?? mpRecvTip)
       mpInbound.append((dsn: fullDsn, ssn: ssn, length: length, fin: dss.dataFin))
+      if !initialCapable, dss.dataAck == nil,
+        ssn == p.sequence &- mpRecvBase &+ 1,
+        Int(length) == p.payload.count + (dss.dataFin ? 1 : 0),
+        Int(length) > 0, p.payload.count <= Int(rx.acknowledgement.window)
+      {
+        multipathDssValidated = true
+      }
       return
     }
     // Linearity check: the mapping must be the linear one of the first
@@ -865,6 +872,12 @@ public struct TcpConnection: ~Copyable {
     }
     mpPlane = copy
     mpRecvTip = copy.dataAck
+    if !initialCapable, dss.dataAck == nil,
+      Int(length) == p.payload.count + (dss.dataFin ? 1 : 0),
+      Int(length) > 0, p.payload.count <= Int(rx.acknowledgement.window)
+    {
+      multipathDssValidated = true
+    }
     if initialCapable {
       // Listener promotion processes this segment before session adoption.
       // Retain its mapping so the new session can take over the bytes.
@@ -973,6 +986,7 @@ public struct TcpConnection: ~Copyable {
   }
   mutating func acceptMultipathDataAck(_ value: UInt64) {
     mpSendAcked = value
+    multipathDssValidated = true
     if multipath != nil, Int64(bitPattern: value &- (mpSendIdsn &+ 1)) >= 0 {
       mpCapableConfirmed = true
     }
@@ -984,6 +998,8 @@ public struct TcpConnection: ~Copyable {
   /// No later payload on this subflow is trustworthy after a checksum
   /// failure; fallback or subflow teardown must settle it first.
   private var mpChecksumFailed = false
+  /// A complete mapping or a validated Data ACK arrived in a DSS option.
+  private(set) var multipathDssValidated = false
   private var mpCapableConfirmed = false
   private var fastOpenDataBytes = 0
   /// A malformed or not-yet-complete MP_CAPABLE mapping must not advance

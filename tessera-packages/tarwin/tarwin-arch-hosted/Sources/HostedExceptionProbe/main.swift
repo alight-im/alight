@@ -2,8 +2,20 @@ import CHostDarwin
 import Darwin
 import TarwinArchHosted
 
+if CommandLine.arguments.contains("--fault-only") {
+  th_deliberate_fault()
+  _exit(7)
+}
+if CommandLine.arguments.contains("--remote-terminate") {
+  try runRemoteTerminationProbe()
+  exit(0)
+}
+
 struct Sink: HostExceptionSink {
   let terminate: Bool
+  func taskTerminationFinished(_ exception: HostException, status: Int32) {
+    if status != KERN_SUCCESS || exception.handlingError != KERN_SUCCESS { _exit(3) }
+  }
   func handle(_ exception: HostException) -> HostExceptionDisposition {
     guard exception.kind == .badAccess, exception.faultAddress == 0x1000,
       exception.pc != 0, exception.sp != 0, exception.x.count == 29,
