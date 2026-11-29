@@ -39,11 +39,15 @@ public API.
   is the read end, and the driving process polls it beside the ring's wait
   and steps the server when it reads bytes, so a parked watch completes
   promptly rather than waiting for unrelated traffic. The pipe is a latency
-  hint only; correctness never depends on it. Where the host cannot watch
-  the folder — creation failure, or Linux, which has no truthful recursive
-  watcher here yet — the volume answers `unsupported` once, exactly what
-  the wire reserves for a server with nothing outside the kernel's
-  mediation to report.
+  hint only; correctness never depends on it. On Linux the watcher is a
+  recursive inotify tree: one open descriptor and one watch per reachable
+  directory, installed before the directory is scanned; creations and moves
+  are integrated before their overflow batch can be served, moves inside the
+  tree keep their watches, moves out and removals retire them, and a kernel
+  queue overflow reconciles the watched set with the granted tree. Where the
+  host cannot watch the folder the volume answers `unsupported` once,
+  exactly what the wire reserves for a server with nothing outside the
+  kernel's mediation to report.
 - Shared-folder scale behavior: node numbers live in a table indexed by
   parent and child, so removing or renaming one subtree — including the
   node-table half of an exchange — visits that subtree rather than every
