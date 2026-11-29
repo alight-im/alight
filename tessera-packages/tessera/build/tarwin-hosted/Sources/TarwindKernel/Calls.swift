@@ -385,7 +385,15 @@ extension CallContext: ThreadManagementContext {
         guard let limits = state.jobTree.pointee.policy(target.execution.pointee.job),
           qos <= UInt32(limits.maxQos)
         else { return .applied(.denied) }
-        if qos == 5, !target.hasRealtimeSchedulingGrant { return .applied(.notEntitled) }
+        if qos == 5 {
+          guard target.hasRealtimeSchedulingGrant else { return .applied(.notEntitled) }
+          // Realtime requires a budget; selecting it again must not discard or
+          // replenish an existing reservation.
+          guard target.hosted == nil, registration.realtimePolicy != nil else {
+            return .applied(.unsupported)
+          }
+          return .applied(.ok)
+        }
         let result = applyScheduling(
           threadID: koid, processID: registration.process, target: target, operation: operation)
         guard result == .ok else { return .applied(result) }

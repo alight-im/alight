@@ -37,6 +37,7 @@ private func record(_ base: UInt64, _ length: UInt64, type: UInt32, attrs: UInt6
       #expect(data[b + 16] == entry.2 && data[b + 24..<b + 32].allSatisfy { $0 == 0 })
     }
   }
+  let validBytes = bytes
   for (base, length): (UInt64, UInt64) in [
     (2 * p, p), (8 * p, p), (11 * p, p), (7 * p, 2 * p), (6 * p + 1, p), (6 * p, 0),
   ] {
@@ -46,7 +47,7 @@ private func record(_ base: UInt64, _ length: UInt64, type: UInt32, attrs: UInt6
         writeHandoffMap(regions, archive: bad, handoff: handoff, into: $0)
       }
     }
-    #expect(result == nil)
+    #expect(result == nil && bytes == validBytes)
   }
   let short = efi.withUnsafeBufferPointer { regions in
     bytes.withUnsafeMutableBytes {
@@ -54,7 +55,7 @@ private func record(_ base: UInt64, _ length: UInt64, type: UInt32, attrs: UInt6
         regions, archive: archive, handoff: handoff, into: .init(rebasing: $0[..<287]))
     }
   }
-  #expect(short == nil)
+  #expect(short == nil && bytes == validBytes)
   var shared = efi
   let before = shared.map { ($0.base, $0.length, $0.type, $0.attributes) }
   shared.withUnsafeMutableBufferPointer { regions in

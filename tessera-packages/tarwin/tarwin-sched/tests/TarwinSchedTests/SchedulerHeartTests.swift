@@ -60,6 +60,25 @@ final class SchedulerHeartTests: XCTestCase {
     XCTAssertEqual(machine.events, [.save(3), .restore(1)])
   }
 
+  func testInheritedQoSChangesImmediatelyRedispatch() {
+    let machine = Machine()
+    var heart = SchedulerHeart(now: 0, identity: 1, machine: machine)
+    XCTAssertTrue(heart.create(id: 1, qos: SchedClass.normal))
+    XCTAssertTrue(heart.create(id: 2, qos: SchedClass.background))
+    XCTAssertEqual(heart.wake(2, now: 0), .leftIdle(to: 2))
+    XCTAssertEqual(heart.wake(1, now: 0), .switched(from: 2, to: 1))
+    machine.events.removeAll()
+    XCTAssertTrue(heart.propagateQoS(2, to: SchedClass.interactive, now: 10))
+    XCTAssertEqual(heart.running, 2)
+    XCTAssertEqual(machine.events, [.save(1), .restore(2)])
+    machine.events.removeAll()
+    XCTAssertFalse(heart.propagateQoS(2, to: SchedClass.deadline, now: 20))
+    XCTAssertEqual(machine.events, [])
+    XCTAssertTrue(heart.propagateQoS(2, to: nil, now: 20))
+    XCTAssertEqual(heart.running, 1)
+    XCTAssertEqual(machine.events, [.save(2), .restore(1)])
+  }
+
   func testBlockedServiceResumesOnDonatedContext() throws {
     let machine = Machine()
     var heart = SchedulerHeart(now: 0, identity: 1, machine: machine)
