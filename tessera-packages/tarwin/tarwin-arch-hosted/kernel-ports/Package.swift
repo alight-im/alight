@@ -14,8 +14,9 @@ import PackageDescription
 //   registers as tarwin-time's `FirmwareTableMemory` and `PlatformTimerBus`,
 //   and the boot calibration over them (section 17.1).
 // - `TarwinArchHostedSecurity`: a protection key as tarwin-security's
-//   `ProtectionKeyHardware`, and the kernel's protected data over pages
-//   mapped once under that key (section 25.2).
+//   `ProtectionKeyHardware`, the kernel's protected data over pages
+//   mapped once under that key, and its copy gate over the hosted CPU's
+//   user-access window (section 25.2).
 // - `TarwinArchHostedSyscall`: hosted user memory as tarwin-syscall's
 //   fault-recoverable `UserCopyPrimitive` (section 10.3).
 // - `TarwinArchHostedBoot`: the hosted root of trust's register window as
