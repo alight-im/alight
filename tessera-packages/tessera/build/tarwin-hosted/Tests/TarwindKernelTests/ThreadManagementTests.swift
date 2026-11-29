@@ -67,7 +67,7 @@ final class ThreadManagementTests: XCTestCase {
         threadExecution, qos: UInt8(qos), realtimeEntitled: record.hasRealtimeSchedulingGrant,
         tree: state.jobTree.pointee)
       else { return nil }
-      guard state.schedulerHeart.create(id: koid, qos: UInt8(qos)),
+      guard state.schedulerHeart.create(id: koid, qos: hostedBaseSchedulingClass(qos)),
         state.schedulerHeart.wake(koid, now: state.now().monotonic) != nil,
         record.execution.pointee.start(koid, tree: state.jobTree.pointee)
       else { return nil }
@@ -143,6 +143,22 @@ final class ThreadManagementTests: XCTestCase {
     let record = try XCTUnwrap(registration(kernel, seeded.thread))
     XCTAssertEqual(record.qos, 1)
     XCTAssertNil(record.realtimePolicy)
+  }
+
+  func testDefaultQosUsesDefaultStarvationBound() throws {
+    let kernel = try boot()
+    defer { kernel.shutdown() }
+    let process = kernel.createKernelProcess(name: "qos-bound")
+    let background = try XCTUnwrap(seedThread(kernel, process, qos: 0))
+    let interactive = try XCTUnwrap(seedThread(kernel, process, qos: 4))
+    XCTAssertEqual(call(kernel, process, 0, TarwinCall.threadSetQos, [background.handle, 2]).status, 0)
+
+    kernel.state.lock.withLock {
+      let state = kernel.state
+      XCTAssertEqual(state.schedulerHeart.running, interactive.thread)
+      _ = state.schedulerHeart.dispatch(now: state.now().monotonic + 100_000_000)
+      XCTAssertEqual(state.schedulerHeart.running, background.thread)
+    }
   }
 
   func testSetQosRealtimeRequiresEntitlement() throws {
