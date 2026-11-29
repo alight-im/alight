@@ -28,9 +28,7 @@ public struct MpPipe {
   private var readable: [UInt8] = []
   private var finDelivered = false
   /// Session fast-close: once either direction fires, the pipe carries
-  /// no more data (RFC 8684 §3.5). Emission is per-subflow through the
-  /// composition's connections; teardown of the subflows themselves is
-  /// the composition's close machinery.
+  /// no more data. Required subflow resets are emitted during service.
   public private(set) var fastClosed = false
   /// Middlebox fallback detection per subflow (RFC 8684 §3.7): acknowledg-
   /// ment facts feed the machines on every input; decisions surface as
@@ -42,6 +40,8 @@ public struct MpPipe {
   private var failResets: [UInt64: UInt64] = [:]
   /// Live subflows still owing a TCP RST after a peer's MP_FASTCLOSE.
   private var fastCloseResets: Set<UInt64> = []
+  /// Subflows still owing the locally initiated MP_FASTCLOSE RST.
+  private var outboundFastCloseResets: Set<UInt64> = []
   /// Typed control events drained from subflows, in wire order.
   public enum ControlEvent: Equatable {
     /// Peer advertises an address (HMAC-validated shape — composition
@@ -87,6 +87,7 @@ public struct MpPipe {
     pending.removeValue(forKey: id)
     failResets.removeValue(forKey: id)
     fastCloseResets.remove(id)
+    outboundFastCloseResets.remove(id)
     scheduler.removeSubflow(id)
     scheduler.subflowFailed(id)
     integrity[id] = nil
@@ -97,7 +98,7 @@ public struct MpPipe {
   /// Test/introspection surface: the scheduler's current backup marking.
   public func isBackup(_ id: UInt64) -> Bool { scheduler.isBackup(id) }
   func hasPendingReset(_ id: UInt64) -> Bool {
-    failResets[id] != nil || fastCloseResets.contains(id)
+    failResets[id] != nil || fastCloseResets.contains(id) || outboundFastCloseResets.contains(id)
   }
   func hasSubflow(_ id: UInt64) -> Bool { integrity[id] != nil }
 
@@ -110,22 +111,31 @@ public struct MpPipe {
     return scheduler.write(data)
   }
   @discardableResult
-  public mutating func writeFin() -> Bool { scheduler.writeFin() }
+  public mutating func writeFin() -> Bool { !fastClosed && scheduler.writeFin() }
 
-  /// Emit MP_FASTCLOSE on one subflow, carrying the session peer's key
-  /// as RFC 8684 §3.5 requires. Composition calls this for every active
-  /// subflow, then tears the subflows down with its ordinary close
-  /// machinery — the pipe's part is the option emission plus refusing
-  /// all further session data. Idempotent per pipe: repeat calls on
-  /// other subflows still emit, but once closed no data moves.
+  /// Start option R once, closing the session surface immediately and
+  /// retaining one MP_FASTCLOSE RST obligation per active subflow.
+  mutating func beginFastClose() -> Bool {
+    guard !fastClosed, !integrity.isEmpty else { return false }
+    fastClosed = true
+    readable.removeAll()
+    outboundFastCloseResets = Set(integrity.keys)
+    return true
+  }
+
+  /// Start option R if needed and attempt its reset on this subflow.
+  /// Failure leaves the reset pending for the next service cycle.
   @discardableResult
   public mutating func fastclose(
     subflow id: UInt64, connection: inout TcpConnection, emit: ([UInt8]) -> Bool
   ) -> Bool {
-    let body = MpFastClose(receiverKey: session.peerKey).encode()
-    let sent = connection.sendMultipathControl(body: body, emit: emit)
-    if sent { fastClosed = true }
-    return sent
+    guard hasSubflow(id) else { return false }
+    if !fastClosed { _ = beginFastClose() }
+    guard outboundFastCloseResets.contains(id),
+      connection.resetWithMultipathFastClose(receiverKey: session.peerKey, emit: emit)
+    else { return false }
+    removeSubflow(id)
+    return true
   }
   /// Ordered connection-level bytes for the endpoint, first-copy-wins.
   public mutating func read(upTo limit: Int) -> [UInt8] {
@@ -148,6 +158,10 @@ public struct MpPipe {
     subflow id: UInt64, connection: inout TcpConnection, at now: UInt64,
     limit: Int, emit: ([UInt8]) -> Bool
   ) -> Int {
+    if outboundFastCloseResets.contains(id) {
+      _ = fastclose(subflow: id, connection: &connection, emit: emit)
+      return 0
+    }
     if fastCloseResets.contains(id) {
       guard connection.resetForMultipathFastClose(at: now, emit: emit) else { return 0 }
       removeSubflow(id)

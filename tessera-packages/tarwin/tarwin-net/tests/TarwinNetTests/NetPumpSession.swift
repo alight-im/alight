@@ -276,8 +276,30 @@ final class NetPumpSessionTests: XCTestCase {
       let decoded = MpFastClose.decode(opt.body[...])
     else { return XCTFail("no fastclose on wire") }
     XCTAssertEqual(decoded.receiverKey, serverKey)
+    XCTAssertTrue(segment.flags & 4 != 0)
     // pipe closed: no more writes
     XCTAssertFalse(pump.writeSession(session, [1][...]))
+    XCTAssertEqual(pump.state(of: id), .reset)
+    XCTAssertEqual(pump.sessionInfo(session)?.subflows, 0)
+  }
+
+  func testOutboundFastcloseRetainsBackpressuredReset() {
+    let pump = NetPump(capacity: 4)
+    guard let id = multipathConnection(pump) else { return XCTFail("no connection") }
+    let session = sessionOne(pump, connection: id)
+    XCTAssertTrue(pump.fastcloseSession(session, at: 5) { _ in false })
+    XCTAssertTrue(pump.sessionFastClosed(session))
+    XCTAssertEqual(pump.state(of: id), .established)
+    let sink = Sink()
+    XCTAssertTrue(pump.pump(id, at: 6) { sink.publish($0) })
+    guard let packet = sink.packets.first, let segment = tcpSegment(packet.bytes),
+      let option = segment.options.multipath.first(where: { $0.subtype == 7 }),
+      let decoded = MpFastClose.decode(option.body[...])
+    else { return XCTFail("missing retried MP_FASTCLOSE") }
+    XCTAssertTrue(segment.flags & 4 != 0)
+    XCTAssertEqual(decoded.receiverKey, serverKey)
+    XCTAssertEqual(pump.state(of: id), .reset)
+    XCTAssertEqual(pump.sessionInfo(session)?.subflows, 0)
   }
 
   func testReceivedFastcloseTerminatesEndpointAndRetriesReset() {

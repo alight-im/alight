@@ -425,7 +425,8 @@ public final class NetPump {
   @discardableResult
   public func attachSubflow(session: UInt64, connection id: UInt64, subflow: UInt64, mss: UInt64) -> Bool {
     guard let box = sessions[session], table.withConnection(id, { _ in true }) == true,
-      connectionSession[id] == nil, !box.subflows.contains(where: { $0.subflow == subflow })
+      !box.pipe.fastClosed, connectionSession[id] == nil,
+      !box.subflows.contains(where: { $0.subflow == subflow })
     else { return false }
     box.pipe.addSubflow(subflow, mss: mss, first: subflow == 1)
     box.subflows.append((subflow: subflow, connection: id))
@@ -528,7 +529,7 @@ public final class NetPump {
     session: UInt64, path: TcpPath, initialSequence: UInt32, receiveBytes: Int,
     backup: Bool = false
   ) -> UInt64? {
-    guard let box = sessions[session] else { return nil }
+    guard let box = sessions[session], !box.pipe.fastClosed else { return nil }
     let machine = box.pipe.mintJoin(backup: backup)
     guard let conn = TcpConnection(
       path: path, initialSequence: initialSequence, receiveBytes: receiveBytes, retries: 5,
@@ -625,23 +626,14 @@ public final class NetPump {
       session, body: MpRemoveAddr(addressIds: ids).encode(), at: now, publish: publish)
   }
 
-  /// Emit MP_FASTCLOSE on every subflow of the session. Composition then
-  /// tears the subflows down with ordinary close machinery.
+  /// Begin RFC 8684 option R and attempt one MP_FASTCLOSE RST on each
+  /// subflow. True means the close was accepted; backpressured resets
+  /// remain queued for later service cycles.
   @discardableResult
   public func fastcloseSession(_ session: UInt64, at now: UInt64, publish: (NetEgress) -> Bool) -> Bool {
-    guard let box = sessions[session] else { return false }
-    var any = false
-    for entry in box.subflows {
-      guard let ctx = egressContext(entry.connection) else { continue }
-      let sent = table.withConnection(entry.connection) { conn in
-        box.pipe.fastclose(subflow: entry.subflow, connection: &conn) { wire in
-          self.emitPacket(entry.connection, now, ctx.flow, ctx.background, wire, publish)
-        }
-      } ?? false
-      if sent { any = true }
-      rearm(entry.connection)
-    }
-    return any
+    guard let box = sessions[session], box.pipe.beginFastClose() else { return false }
+    _ = serviceSession(session, at: now, publish: publish)
+    return true
   }
 
   /// Multipath adoption: inspect a connection whose negotiation finished

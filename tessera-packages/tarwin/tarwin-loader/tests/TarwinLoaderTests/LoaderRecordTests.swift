@@ -47,6 +47,76 @@ private func readRecords(_ bytes: [UInt8]) -> LoaderDirectory? {
 }
 
 final class LoaderRecordTests: XCTestCase {
+  func testStageImageAndRelativeRelocationsAreAtomic() throws {
+    var file = [UInt8](repeating: 0, count: 0x3000)
+    func put(_ value: UInt64, _ at: Int, _ size: Int) {
+      file[at..<(at + size)] = le(value, size)[...]
+    }
+    put(UInt64(ElfMachine.x64), 18, 2)
+    for (at, flags, offset, address, length): (Int, UInt64, UInt64, UInt64, UInt64) in [
+      (64, 5, 0x1000, 0, 4), (120, 6, 0x2000, 0x2000, 16),
+    ] {
+      put(1, at, 4)
+      put(flags, at + 4, 4)
+      put(offset, at + 8, 8)
+      put(address, at + 16, 8)
+      put(length, at + 32, 8)
+      put(0x1000, at + 40, 8)
+      put(0x1000, at + 48, 8)
+    }
+    file[0x1000..<0x1004] = [1, 2, 3, 4]
+    put(0x10, 0x2000, 8)
+    put(0x20, 0x2008, 8)
+    let image = InspectedImage(
+      entry: 0, notes: ImageNotes(), programHeaders: 64..<176, loaderRecords: nil)
+    var records = Records()
+    records.tables = [le(0x2000, 8) + le(3, 8), [], [], [], [], [], le(0, 4), []]
+    records.counts = [2, 0, 0, 0, 0, 0, 1, 0]
+    var memory = [UInt8](repeating: 0xa5, count: 0x3000)
+    func install(base: UInt64 = 0x4000_0000) throws -> Bool {
+      let section = records.serialized()
+      let directory = try XCTUnwrap(section.withUnsafeBytes {
+        inspectLoaderRecords($0, addressLimit: 0x10000)
+      })
+      return file.withUnsafeBytes { bytes in
+        section.withUnsafeBytes { recordBytes in
+          memory.withUnsafeMutableBytes {
+            installImageWithRelativeRelocations(
+              image, directory: directory, file: bytes, section: recordBytes,
+              memory: $0, imageBase: base)
+          }
+        }
+      }
+    }
+    XCTAssertTrue(try install())
+    var expected = [UInt8](repeating: 0, count: memory.count)
+    expected[0..<4] = [1, 2, 3, 4]
+    expected[0x2000..<0x2008] = le(0x4000_0010, 8)[...]
+    expected[0x2008..<0x2010] = le(0x4000_0020, 8)[...]
+    XCTAssertEqual(memory, expected)
+
+    memory = [UInt8](repeating: 0xa5, count: memory.count)
+    let before = memory
+    put(UInt64.max, 0x2008, 8)
+    XCTAssertFalse(try install(), "late relocation overflow")
+    XCTAssertEqual(memory, before)
+    put(0x20, 0x2008, 8)
+    XCTAssertFalse(try install(base: .max), "reservation address overflow")
+    XCTAssertEqual(memory, before)
+    memory = [UInt8](repeating: 0xa5, count: 0x2008)
+    XCTAssertFalse(try install(), "reservation does not cover the final slot")
+    XCTAssertEqual(memory, [UInt8](repeating: 0xa5, count: 0x2008))
+    memory = before
+    records.tables[0] = le(0, 8)
+    records.counts[0] = 1
+    XCTAssertFalse(try install(), "code is not a relocation destination")
+    XCTAssertEqual(memory, before)
+    records.tables[0] = le(0x2000, 8)
+    put(7, 120 + 4, 4)
+    XCTAssertFalse(try install(), "invalid later segment")
+    XCTAssertEqual(memory, before)
+  }
+
   func testApplyPlainRuntimeBindingsRequiresMatchingResolvedIdentifiers() throws {
     var records = Records()
     records.tables = [[], [], [], le(0, 8) + le(7, 2) + le(8, 8) + le(19, 2),
