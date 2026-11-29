@@ -221,3 +221,18 @@ public struct FatTrainPublishSink<M: MutableVolumeMedia>: TrainPublishSink {
     } catch { return false }
   }
 }
+
+/// Mount `media` and make the publication sink rooted at its train
+/// directory. Nil when the bytes are not a writable FAT volume or its boot
+/// folder cannot be prepared; a volume found dirty or otherwise read-only is
+/// never written. Formatting, partitioning and choosing the device remain
+/// the release tool's explicit operations outside this convenience boundary.
+public func makeFatTrainPublishSink<M: MutableVolumeMedia>(
+  media: M
+) -> FatTrainPublishSink<M>? {
+  guard let volume = try? FatFileSystem(media), !volume.readOnly,
+    let trainDirectory = FatTrainPublishSink<M>.prepareTrainDirectory(in: volume),
+    let sink = FatTrainPublishSink(volume: volume, trainDirectory: trainDirectory)
+  else { return nil }
+  return sink
+}

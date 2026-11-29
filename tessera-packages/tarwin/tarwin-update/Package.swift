@@ -133,6 +133,7 @@ let package = Package(
         .product(name: "TarwinBoot", package: "tarwin-boot"),
         .product(name: "TarwinSecurity", package: "tarwin-security"),
         .product(name: "TarwinFAT", package: "trfs"),
+        .product(name: "TarwinReadOnlyFS", package: "trfs"),
       ]),
     .executableTarget(
       name: "tarwin-train-publish",
