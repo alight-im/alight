@@ -48,6 +48,11 @@ name: CI
 # - Checkout, cache and artifact upload use the current Node 24 action
 #   generation rather than deprecated node20 releases, so GitHub's node20
 #   retirement cannot fail a run before the first compile.
+# - Detection checks out one parent beyond the tested commit and fetches the
+#   event base only when that object is absent. A linear mirror push — the
+#   common case while Cairn lands in bursts — therefore does not pay a second
+#   network round trip before dirty-package detection can start, while a deep
+#   or rewritten base still uses the retried fetch and deliberate fallback.
 
 on:
   push:
@@ -69,6 +74,11 @@ jobs:
       binaries-linux: ${{ steps.matrix.outputs.binaries-linux }}
     steps:
       - uses: actions/checkout@v7
+        with:
+          # Depth two carries the tested commit and its parent. That parent
+          # is the push event's base for the linear mirror updates that make
+          # up nearly every run, so the fetch below usually has nothing to do.
+          fetch-depth: 2
       - name: Fetch the base of the push
         env:
           BEFORE: ${{ github.event.before || github.event.pull_request.base.sha }}
@@ -79,12 +89,16 @@ jobs:
                 "detection treats every package as dirty"
               exit 0 ;;
           esac
-          # Retry the fetch: a transient network failure here must not
-          # silently turn into the everything-dirty fallback, which costs
-          # a full matrix of pointless building on every leg. A base that
-          # stays unfetchable — mirror history rewritten by a force push,
-          # so the commit genuinely no longer exists — falls through to
-          # that same fallback deliberately, and says so in the log.
+          if git cat-file -e "$BEFORE^{commit}" 2>/dev/null; then
+            echo "base $BEFORE is already present; detection diffs against it"
+            exit 0
+          fi
+          # The base is absent when one push carries several commits or the
+          # mirror history was rewritten. Retry the fetch: a transient network
+          # failure here must not silently turn into the everything-dirty
+          # fallback, which costs a full matrix of pointless building on every
+          # leg. A base that stays unfetchable falls through to that same
+          # fallback deliberately, and says so in the log.
           fetched=0
           for attempt in 1 2 3; do
             if git fetch --depth 1 origin "$BEFORE"; then
