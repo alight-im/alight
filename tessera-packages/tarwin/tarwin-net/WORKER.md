@@ -184,7 +184,10 @@ Update at sequence 683 — the copy-mode ceiling is reached, deliberately:
   user pages — driver-level territory this stack's pool-based emission
   does not have, and a performance path, not a correctness one.
 - close-cancellation per §2.4: destroyEndpoint cancels in-flight
-  operations with Cancelled (26).
+  operations with Cancelled (26). Destruction also closes the transport
+  binding: datagram mailboxes/listeners are removed, while streams become
+  endpoint-independent graceful closes. Positive Linger deadlines abort
+  still-undrained orphans with a best-effort RST; FIN-WAIT-2 and TIME-WAIT are complete.
 - bind conflicts: (local, port) tuple claims, ReuseAddress sharing,
   listener conflicts, AddressInUse (63).
 - connect completion distinguishes ConnectionRefused (60) /
@@ -199,14 +202,13 @@ Update at sequence 683 — the copy-mode ceiling is reached, deliberately:
   (+idle/interval/count), ReuseAddress, Ttl/HopLimit, Broadcast gate,
   MulticastJoin/Leave/Ttl/Loop, ReceiveTimestamps, TcpUserTimeout,
   TypeOfService, ReceiveErrorQueue, datagram ReceiveBuffer/SendBuffer,
-  UDP connect. Datagram buffer options are byte budgets (default 1 MiB,
-  at most 16 MiB) owned by the endpoint from creation, so pre-bind values
-  persist through bind; ReceiveErrorQueue has the same lifecycle. Receive
-  counts payload bytes; send counts wire
-  bytes held in egress or cork state. Stream buffer resizing stays
-  Unsupported honestly — window scaling is fixed at handshake and resizing
-  is mechanism the backend lacks; Linger, BindToInterface, TcpFastOpen,
-  DualStack likewise (no mechanism).
+  stream Linger, UDP connect. Datagram buffer options are byte budgets
+  (default 1 MiB, at most 16 MiB) owned by the endpoint from creation, so
+  pre-bind values persist through bind; ReceiveErrorQueue has the same
+  lifecycle. Receive counts payload bytes; send counts wire bytes held in
+  egress or cork state. Stream buffer resizing stays Unsupported honestly —
+  window scaling is fixed at handshake and resizing is mechanism the backend
+  lacks; BindToInterface, TcpFastOpen, DualStack likewise (no mechanism).
 
 Update at sequence 699 — readiness and cancellation closed:
 

@@ -346,6 +346,61 @@ final class NetWorkerStreamTests: XCTestCase {
     // after FIN the connection leaves plain established state
     XCTAssertNotEqual(worker.pump.state(of: connection), .established)
   }
+
+  func testDestroyStreamEndpointStartsGracefulCloseButKeepsConnection() {
+    let worker = makeWorker()
+    let client = establishedPair(worker)
+    guard let connection = worker.streamConnection(of: client) else {
+      return XCTFail("no stream binding")
+    }
+    worker.destroyEndpoint(koid: client)
+    XCTAssertNotNil(worker.pump.state(of: connection))
+    // IPv4 TCP flags are at byte 20 + 13. Close must put a FIN on the wire,
+    // not merely mark local state.
+    XCTAssertTrue(worker.drainDriver().contains { $0.bytes.count > 33 && $0.bytes[33] & 1 != 0 })
+    for tick: UInt64 in 13...18 {
+      worker.runPass(at: tick)
+      route(worker)
+    }
+    // Without an owner the pump still owes the graceful close: FIN moves the
+    // orphan out of established instead of leaving an open connection behind.
+    XCTAssertNotEqual(worker.pump.state(of: connection), .established)
+    XCTAssertNotNil(worker.pump.state(of: connection))
+  }
+
+  func testPositiveLingerDeadlineAbortsOrphanedClose() {
+    let worker = makeWorker()
+    let client = establishedPair(worker)
+    guard let connection = worker.streamConnection(of: client) else {
+      return XCTFail("no stream binding")
+    }
+    XCTAssertTrue(worker.setLinger(client, seconds: 1))
+    worker.destroyEndpoint(koid: client)
+    // Do not route the FIN to the loopback peer: the local drain remains
+    // unacknowledged, which is exactly what a positive Linger deadline bounds.
+    XCTAssertNotNil(worker.pump.state(of: connection))
+    worker.runPass(at: 1_000_000_019)
+    XCTAssertTrue(worker.drainDriver().contains { $0.bytes.count > 33 && $0.bytes[33] & 4 != 0 })
+    XCTAssertNil(worker.pump.state(of: connection))
+  }
+
+  func testPositiveLingerStopsOnceFinIsAcknowledged() {
+    let worker = makeWorker()
+    let client = establishedPair(worker)
+    guard let connection = worker.streamConnection(of: client) else {
+      return XCTFail("no stream binding")
+    }
+    XCTAssertTrue(worker.setLinger(client, seconds: 1))
+    worker.destroyEndpoint(koid: client)
+    for tick: UInt64 in 13...18 {
+      worker.runPass(at: tick)
+      route(worker)
+    }
+    XCTAssertEqual(worker.pump.state(of: connection), .finWait2)
+    worker.runPass(at: 1_000_000_019)
+    XCTAssertNotNil(worker.pump.state(of: connection))
+    XCTAssertFalse(worker.drainDriver().contains { $0.bytes.count > 33 && $0.bytes[33] & 4 != 0 })
+  }
 }
 
 // MARK: - options and info (WORKER.md step 5)

@@ -1019,6 +1019,41 @@ final class EndpointDatagramProviderTests: XCTestCase {
     XCTAssertEqual(received.result0, UInt64(payload.count))
   }
 
+  func testLingerOptionReadbackAndDatagramRejection() {
+    let ctx = MockContext()
+    ctx.setup()
+    ctx.entitlements = (1 << 1) | (1 << 2)
+    var provider = EndpointSyncCalls(ctx)
+    func invoke(_ number: UInt64, _ words: [UInt64]) -> CallResult {
+      words.withUnsafeBufferPointer { provider.invoke(number: number, words: $0) }
+    }
+    func u32(_ value: UInt32) -> [UInt8] {
+      [
+        UInt8(value & 0xff), UInt8((value >> 8) & 0xff), UInt8((value >> 16) & 0xff),
+        UInt8((value >> 24) & 0xff),
+      ]
+    }
+    func setLinger(_ endpoint: UInt64, _ seconds: UInt32) -> UInt64 {
+      ctx.userMemory[0x1200] = u32(seconds)
+      return invoke(TarwinCall.endpointSetOption, [endpoint, 14, 0x1200, 4]).status
+    }
+    func linger(_ endpoint: UInt64) -> UInt32? {
+      ctx.userMemory[0x1300] = [0, 0, 0, 0]
+      let result = invoke(TarwinCall.endpointGetOption, [endpoint, 14, 0x1300, 4])
+      guard result.status == 0, result.first == 4, let raw = ctx.userMemory[0x1300] else { return nil }
+      return UInt32(raw[0]) | UInt32(raw[1]) << 8 | UInt32(raw[2]) << 16 | UInt32(raw[3]) << 24
+    }
+
+    let stream = invoke(TarwinCall.endpointCreate, [0, 0, 0])
+    XCTAssertEqual(linger(stream.first), 0)
+    XCTAssertEqual(setLinger(stream.first, 7), 0)
+    XCTAssertEqual(linger(stream.first), 7)
+
+    let datagram = invoke(TarwinCall.endpointCreate, [0, 1, 0])
+    XCTAssertEqual(setLinger(datagram.first, 7), 23 | (6 << 32))
+    XCTAssertNil(linger(datagram.first))
+  }
+
   func testSendToMoreCorksIntoOneDatagram() {
     let ctx = MockContext()
     ctx.setup()

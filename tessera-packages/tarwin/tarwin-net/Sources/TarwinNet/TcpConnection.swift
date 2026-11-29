@@ -435,6 +435,23 @@ public struct TcpConnection: ~Copyable {
   /// connect completion maps it to Unreachable rather than Refused.
   public private(set) var unreachableAbort = false
 
+  /// Active close abort: emit one RST at the current send sequence when the
+  /// state is live, then drop all local retransmission state. Emission failure
+  /// is ordinary network loss; the local connection cannot remain half-owned.
+  @discardableResult
+  public mutating func reset(at now: UInt64, emit: ([UInt8]) -> Bool) -> Bool {
+    switch state {
+    case .idle, .closed, .reset, .timedOut:
+      return false
+    case .synSent, .synReceived, .established, .closeWait, .finWait1, .finWait2,
+      .closing, .lastAck, .timeWait:
+      guard stamp(now) else { return false }
+      _ = publish(next, 0x04, [], emit)
+      abort()
+      return true
+    }
+  }
+
   public mutating func abort(unreachable: Bool = false) {
     unreachableAbort = unreachableAbort || unreachable
     output = []
