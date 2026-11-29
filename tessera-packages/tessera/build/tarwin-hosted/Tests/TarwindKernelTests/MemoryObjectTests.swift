@@ -371,6 +371,31 @@ final class MemoryObjectTests: XCTestCase {
     XCTAssertEqual(call(kernel, process, TarwinCall.memoryResize, [fixed, page * 2]).code, 1)
   }
 
+  func testSlicePreservesNarrowedHandleRights() throws {
+    let kernel = try boot()
+    defer { kernel.shutdown() }
+    let process = kernel.createKernelProcess(name: "memory-slice-rights")
+    let parent = call(kernel, process, TarwinCall.memoryCreate, [page, 0]).first
+    let buffer = try XCTUnwrap(kernel.allocateKernelBuffer(process: process, count: 1))
+    buffer.withUnsafeMutableBytes { $0[0] = 0x5a }
+    XCTAssertEqual(call(kernel, process, TarwinCall.memoryWrite, [parent, 0, buffer.address, 1]).code, 0)
+    let rights = TarwinRights.duplicate | TarwinRights.read | TarwinRights.map
+    let reduced = call(kernel, process, TarwinCall.handleDuplicate, [parent, rights])
+    XCTAssertEqual(reduced.code, 0)
+    for option: UInt64 in [0, 1] {
+      let child = call(kernel, process, TarwinCall.memorySlice, [reduced.first, 0, page, option])
+      XCTAssertEqual(child.code, 0)
+      buffer.withUnsafeMutableBytes { $0[0] = 0 }
+      XCTAssertEqual(call(kernel, process, TarwinCall.memoryRead,
+        [child.first, 0, buffer.address, 1]).code, 0)
+      buffer.withUnsafeMutableBytes { XCTAssertEqual($0[0], 0x5a) }
+      XCTAssertEqual(call(kernel, process, TarwinCall.memoryWrite,
+        [child.first, 0, buffer.address, 1]).code, 4)
+      XCTAssertEqual(call(kernel, process, TarwinCall.memoryMap,
+        [child.first, 0, page, 3, 0, UInt64(1) << 43]).code, 4)
+    }
+  }
+
   func testSharedSliceWritesThroughBothWays() throws {
     let kernel = try boot()
     defer { kernel.shutdown() }

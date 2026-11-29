@@ -871,6 +871,7 @@ final class ProviderTests: XCTestCase {
       (ThreadApplyLookup.applied(.denied), UInt32(4)),
       (ThreadApplyLookup.applied(.notEntitled), UInt32(5)),
       (.applied(.badState), 23),
+      (.applied(.unsupported), 10),
       (.invalidHandle, 2),
       (.wrongType, 3),
       (.accessDenied, 4),

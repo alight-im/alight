@@ -268,6 +268,45 @@ final class MemoryCallTests: XCTestCase {
     XCTAssertTrue(context.memory.objects.destroy(parentObject))
   }
 
+  func testSlicesCannotAmplifyParentHandleRights() {
+    let storage = HarnessStorage()
+    guard let context = storage.makeContext(), let table = context.tablePtr else {
+      XCTFail("context")
+      return
+    }
+    var provider = MemorySyncCalls(context)
+    let parent = invoke(&provider, TarwinCall.memoryCreate, [4096, 0])
+    XCTAssertEqual(parent.status, 0)
+    context.flatMemoryBox.bytes[0x100] = 0x5a
+    XCTAssertEqual(invoke(&provider, TarwinCall.memoryWrite, [parent.first, 0, 0x100, 1]).status, 0)
+    let readRights = TarwinRights.duplicate | TarwinRights.read | TarwinRights.map
+    guard case .installed(let readOnly) = table.pointee.derive(
+      parent.first, rights: readRights, duplicate: true),
+      case .installed(let duplicateOnly) = table.pointee.derive(
+        parent.first, rights: TarwinRights.duplicate, duplicate: true)
+    else {
+      XCTFail("narrowed handles")
+      return
+    }
+    for option: UInt64 in [0, 1] {
+      let readable = invoke(&provider, TarwinCall.memorySlice, [readOnly, 0, 4096, option])
+      XCTAssertEqual(readable.status, 0)
+      XCTAssertEqual(invoke(&provider, TarwinCall.memoryRead, [readable.first, 0, 0x200, 1]).status, 0)
+      XCTAssertEqual(context.flatMemoryBox.bytes[0x200], 0x5a)
+      XCTAssertEqual(
+        invoke(&provider, TarwinCall.memoryWrite, [readable.first, 0, 0x100, 1]).status,
+        syscallStatus(4, 1))
+      let opaque = invoke(&provider, TarwinCall.memorySlice, [duplicateOnly, 0, 4096, option])
+      XCTAssertEqual(opaque.status, 0)
+      XCTAssertEqual(
+        invoke(&provider, TarwinCall.memoryRead, [opaque.first, 0, 0x200, 1]).status,
+        syscallStatus(4, 1))
+      XCTAssertEqual(
+        invoke(&provider, TarwinCall.memoryMap, [opaque.first, 0, 4096, 0, 0, UInt64(1) << 43]).status,
+        syscallStatus(4, 1))
+    }
+  }
+
   func testCreateValidatesAndMints() {
     let storage = HarnessStorage()
     guard let context = storage.makeContext() else {

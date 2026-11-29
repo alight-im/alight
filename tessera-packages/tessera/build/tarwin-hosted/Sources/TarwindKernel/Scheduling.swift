@@ -51,7 +51,7 @@ func hostedPolicyCommand(threadID: UInt64, operation: ThreadOperation) -> TaskCo
 /// and commit, using one timestamp. A host refusal leaves the queue unchanged.
 func applyHostedThreadScheduling<Machine: SchedulerMachine>(
   _ heart: inout SchedulerHeart<Machine>, threadID: UInt64, now: UInt64,
-  operation: ThreadOperation, apply: (TaskCommand) -> Bool
+  operation: ThreadOperation, apply: (TaskCommand) -> ThreadApplyResult
 ) -> ThreadApplyResult {
   guard let command = hostedPolicyCommand(threadID: threadID, operation: operation) else {
     return .badState
@@ -62,14 +62,16 @@ func applyHostedThreadScheduling<Machine: SchedulerMachine>(
   case .setQos(let qos):
     let target = hostedBaseSchedulingClass(qos)
     guard heart.canReclassify(threadID, qos: target, now: now) else { return .badState }
-    guard apply(command) else { return .denied }
+    let applied = apply(command)
+    guard applied == .ok else { return applied }
     return heart.reclassify(threadID, qos: target, now: now) ? .ok : .badState
   case .setRealtime(let period, let computation, let constraint):
     guard heart.canReclassifyDeadline(
       threadID, budget: computation, period: period, deadline: constraint, now: now,
       jobUsedPpb: 0, jobLimitPpb: 1_000_000_000, entitled: true)
     else { return .denied }
-    guard apply(command) else { return .denied }
+    let applied = apply(command)
+    guard applied == .ok else { return applied }
     return heart.reclassifyDeadline(
       threadID, budget: computation, period: period, deadline: constraint, now: now,
       jobUsedPpb: 0, jobLimitPpb: 1_000_000_000, entitled: true) ? .ok : .badState
@@ -87,12 +89,15 @@ extension CallContext {
       operation: operation
     ) { command in
       // Kernel-created logical threads have no separate task host.
-      guard let hosted = target.hosted else { return true }
+      guard let hosted = target.hosted else { return .ok }
       switch hosted.task.command(command, timeout: 2_000) {
-      case .success(let reply): return reply.status == KERN_SUCCESS
+      case .success(let reply):
+        if reply.status == KERN_SUCCESS { return .ok }
+        if reply.status == KERN_NOT_SUPPORTED { return .unsupported }
+        return .denied
       case .failure(let error):
         transportError = error
-        return false
+        return .badState
       }
     }
     if let transportError, let hosted = target.hosted {

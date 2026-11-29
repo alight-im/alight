@@ -21,6 +21,7 @@ public let KERN_PROTECTION_FAILURE: kern_return_t = 2
 public let KERN_INVALID_ARGUMENT: kern_return_t = 4
 public let KERN_FAILURE: kern_return_t = 5
 public let KERN_RESOURCE_SHORTAGE: kern_return_t = 6
+public let KERN_NOT_SUPPORTED: kern_return_t = 46
 public let KERN_RETURN_MAX: kern_return_t = 0x4000
 
 public enum TaskTransportError: Error, Equatable {

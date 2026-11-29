@@ -1,0 +1,52 @@
+import XCTest
+@testable import TarwinLoader
+
+final class LoadedTLSTemplateTests: XCTestCase {
+  func testUsesRelocatedBytesAndRejectsUnmappedTemplate() throws {
+    var file = [UInt8](repeating: 0, count: 8192)
+    func put(_ value: UInt64, at: Int, count: Int) {
+      for i in 0..<count { file[at + i] = UInt8(truncatingIfNeeded: value >> (8 * i)) }
+    }
+    put(UInt64(ElfMachine.x64), at: 18, count: 2)
+    put(1, at: 64, count: 4)
+    put(6, at: 68, count: 4)
+    put(4096, at: 72, count: 8)
+    put(4096, at: 80, count: 8)
+    put(4096, at: 96, count: 8)
+    put(4096, at: 104, count: 8)
+    put(4096, at: 112, count: 8)
+    put(7, at: 120, count: 4)
+    put(4104, at: 128, count: 8)
+    put(4104, at: 136, count: 8)
+    put(8, at: 152, count: 8)
+    put(16, at: 160, count: 8)
+    put(8, at: 168, count: 8)
+    let image = InspectedImage(
+      entry: 0, notes: ImageNotes(), programHeaders: 64..<176, loaderRecords: nil)
+    var staged = [UInt8](repeating: 0, count: 8192)
+    staged[4104..<4112] = [1, 2, 3, 4, 5, 6, 7, 8]
+    var block = [UInt8](repeating: 0xa5, count: 20)
+    func initialize() throws -> Bool {
+      try file.withUnsafeBytes { bytes in
+        guard case .template(let template) = try XCTUnwrap(inspectImageTLS(image, file: bytes))
+        else { XCTFail("missing TLS template"); return false }
+        return staged.withUnsafeBytes { loaded in
+          block.withUnsafeMutableBytes {
+            initializeTLSBlockFromLoadedImage(
+              template, image: image, file: bytes, relocatedImage: loaded, memory: $0)
+          }
+        }
+      }
+    }
+    XCTAssertTrue(try initialize())
+    XCTAssertEqual(block, [1, 2, 3, 4, 5, 6, 7, 8] + [UInt8](repeating: 0, count: 8)
+      + [UInt8](repeating: 0xa5, count: 4))
+    block = [UInt8](repeating: 0xa5, count: 20)
+    put(4105, at: 128, count: 8)
+    XCTAssertFalse(try initialize())
+    XCTAssertEqual(block, [UInt8](repeating: 0xa5, count: 20))
+    put(0, at: 152, count: 8)
+    XCTAssertTrue(try initialize())
+    XCTAssertEqual(block, [UInt8](repeating: 0, count: 16) + [UInt8](repeating: 0xa5, count: 4))
+  }
+}

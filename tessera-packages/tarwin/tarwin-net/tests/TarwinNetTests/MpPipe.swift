@@ -879,4 +879,29 @@ final class MpPipeTests: XCTestCase {
     XCTAssertTrue(pipe.finished)
     XCTAssertEqual(pipe.dataAckPosition, serverIdsn &+ 51)
   }
+
+  func testStandaloneDataFinWaitsForTcpFinAcknowledgment() {
+    guard var c = openExternal() else { return XCTFail("no connection") }
+    let dsn = mptcpIdsn(clientKey, sha256: TarwinNet.sha256)
+    XCTAssertTrue(c.assignMapping(dsn: dsn, payloadBytes: 0, fin: true))
+    XCTAssertTrue(c.finish(at: 3) { _ in true })
+    let noProgress = tcpSegment(wire(71, [], flags: 16, ack: 1001, window: 60000))!
+    XCTAssertTrue(c.input(noProgress, at: 4) { _ in true })
+    XCTAssertTrue(c.drainMultipathSubflowAcked().isEmpty)
+    let finAck = tcpSegment(wire(71, [], flags: 16, ack: 1002, window: 60000))!
+    XCTAssertTrue(c.input(finAck, at: 5) { _ in true })
+    XCTAssertEqual(c.drainMultipathSubflowAcked(), [dsn])
+    XCTAssertTrue(c.drainMultipathSubflowAcked().isEmpty)
+  }
+
+  func testDataFinWithPayloadOnlyNeedsPayloadTcpAcknowledgment() {
+    guard var c = openExternal() else { return XCTFail("no connection") }
+    let dsn = mptcpIdsn(clientKey, sha256: TarwinNet.sha256)
+    XCTAssertTrue(c.assignMapping(dsn: dsn, payloadBytes: 3, fin: true))
+    XCTAssertEqual(c.write([1, 2, 3][...], at: 3) { _ in true }, 3)
+    let ack = tcpSegment(wire(71, [], flags: 16, ack: 1004, window: 60000))!
+    XCTAssertTrue(c.input(ack, at: 4) { _ in true })
+    XCTAssertEqual(c.drainMultipathSubflowAcked(), [dsn])
+    XCTAssertTrue(c.drainMultipathSubflowAcked().isEmpty)
+  }
 }
