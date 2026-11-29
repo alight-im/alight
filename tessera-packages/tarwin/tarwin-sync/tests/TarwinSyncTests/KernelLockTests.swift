@@ -324,6 +324,7 @@ final class KernelLockTests: XCTestCase {
     let first = WaitAddress(frame: 7, offset: 0)
     let colliding = WaitAddress(frame: 9, offset: 8)
     let target = WaitAddress(frame: 11, offset: 4)
+    let piWord = UInt64(0x8000_0000) | 19
     withAddressQueue { queue in
       var blocked: [(slot: Int, owner: UInt64)] = []
       var ready: [(slot: Int, reason: WaitEnd)] = []
@@ -336,17 +337,25 @@ final class KernelLockTests: XCTestCase {
         }
       }
       switch queue.arm(
-        slot: 0, key: first, width: 4, expected: 5, deadline: .max, owner: 19,
+        slot: 0, key: first, width: 4, expected: piWord, deadline: .max, owner: 19,
         load: { 6 }, now: { 0 }, change: change)
       {
       case .badState: break
       default: XCTFail("changed physical word armed a waiter")
       }
 
+      switch queue.arm(
+        slot: 0, key: first, width: 4, expected: piWord, deadline: .max, owner: 20,
+        load: { piWord }, now: { 0 }, change: change)
+      {
+      case .invalidArgument: break
+      default: XCTFail("forged PI owner armed a waiter")
+      }
+
       var firstTicket: SleepTicket?
       switch queue.arm(
-        slot: 0, key: first, width: 4, expected: 5, deadline: .max, owner: 19,
-        load: { 5 }, now: { 0 }, change: change)
+        slot: 0, key: first, width: 4, expected: piWord, deadline: .max, owner: 19,
+        load: { piWord }, now: { 0 }, change: change)
       {
       case .blocked(let ticket): firstTicket = ticket
       default: XCTFail("first waiter did not block")
@@ -363,8 +372,8 @@ final class KernelLockTests: XCTestCase {
       if let firstTicket { XCTAssertFalse(queue.finish(firstTicket, reason: .timeout, change: change)) }
 
       guard case .blocked(let requeueTicket) = queue.arm(
-        slot: 0, key: first, width: 4, expected: 5, deadline: .max, owner: 19,
-        load: { 5 }, now: { 0 }, change: change)
+        slot: 0, key: first, width: 4, expected: piWord, deadline: .max, owner: 19,
+        load: { piWord }, now: { 0 }, change: change)
       else { return XCTFail("requeue waiter did not block") }
       let result = queue.requeue(from: first, wake: 0, to: target, move: 1, newOwner: 23, change: change)
       XCTAssertEqual(result?.woken, 0)

@@ -1,3 +1,4 @@
+#if os(macOS)
 import CHostDarwin
 import Darwin
 import Foundation
@@ -124,3 +125,4 @@ public final class HostExceptionPort: Sendable {
   }
   deinit { loop.stop() }
 }
+#endif

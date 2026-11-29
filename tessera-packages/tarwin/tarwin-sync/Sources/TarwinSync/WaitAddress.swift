@@ -14,6 +14,19 @@ public struct WaitAddress {
     return offset <= pageBytes - width && (offset & (width - 1)) == 0
   }
 
+  /// The 32-bit PI wait-word layout: low 31 bits hold the owner thread
+  /// identifier and bit 31 is the waiters flag. The owner bits are meaningful
+  /// whether or not the first waiter has already set the flag.
+  public static func owner32(_ word: UInt64) -> UInt64? {
+    guard word <= UInt64(UInt32.max) else { return nil }
+    let owner = word & 0x7fff_ffff
+    return owner == 0 ? nil : owner
+  }
+
+  public static func waiters32(_ word: UInt64) -> Bool {
+    word <= UInt64(UInt32.max) && word & 0x8000_0000 != 0
+  }
+
   public func bucketHash() -> UInt64 {
     // Mix the word offset into low bits even for a power-of-two bucket count.
     var h = frame ^ (UInt64(offset) &* 0x9E37_79B9_7F4A_7C15)
@@ -42,6 +55,7 @@ public struct AddressWait {
   ) -> Bool {
     if queued || !target.valid(pageBytes, width) || observed != expected { return false }
     if width == 4 && (observed >> 32) != 0 { return false }
+    if ownerId != 0 && (width != 4 || WaitAddress.owner32(observed) != ownerId) { return false }
     key.frame = target.frame
     key.offset = target.offset
     owner = ownerId
