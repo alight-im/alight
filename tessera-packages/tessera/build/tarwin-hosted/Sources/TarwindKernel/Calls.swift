@@ -387,21 +387,22 @@ extension CallContext: ThreadManagementContext {
           qos <= UInt32(limits.maxQos)
         else { return .applied(.denied) }
         if qos == 5, !target.hasRealtimeSchedulingGrant { return .applied(.notEntitled) }
-        guard state.schedulerHeart.reclassify(
-          koid, qos: hostedBaseSchedulingClass(qos), now: state.now().monotonic)
-        else { return .applied(.badState) }
+        let result = applyScheduling(
+          threadID: koid, processID: registration.process, target: target, operation: operation)
+        guard result == .ok else { return .applied(result) }
         registration.qos = qos
         registration.realtimePolicy = nil
         return .applied(.ok)
       case .setRealtime(let period, let computation, let constraint):
         guard target.hasRealtimeSchedulingGrant else { return .applied(.notEntitled) }
+        guard let limits = state.jobTree.pointee.policy(target.execution.pointee.job),
+          limits.maxQos >= 5
+        else { return .applied(.denied) }
         // Jobs carry no realtime reservation cap in the current policy model;
         // the enforced admission is the cluster total inside the heart.
-        guard state.schedulerHeart.reclassifyDeadline(
-          koid, budget: computation, period: period, deadline: constraint,
-          now: state.now().monotonic,
-          jobUsedPpb: 0, jobLimitPpb: 1_000_000_000, entitled: true)
-        else { return .applied(.denied) }
+        let result = applyScheduling(
+          threadID: koid, processID: registration.process, target: target, operation: operation)
+        guard result == .ok else { return .applied(result) }
         registration.qos = 5
         registration.realtimePolicy = (period, computation, constraint)
         return .applied(.ok)

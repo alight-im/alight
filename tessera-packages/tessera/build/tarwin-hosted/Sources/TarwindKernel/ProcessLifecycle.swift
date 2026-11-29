@@ -1,5 +1,6 @@
 import TarwinObject
 import TarwinObjectCalls
+import TarwinTaskTransport
 
 extension KernelState {
   /// Ask a process to exit and stop every joined logical thread. Thread stop
@@ -26,7 +27,7 @@ extension KernelState {
   /// for thread count and process phase. When it reaches cleanup, publish
   /// TERMINATED once, detach job accounting and drop the kernel's
   /// process-object reference. User handles keep the object alive beyond this.
-  func cleanupProcessIfReady(_ process: TarwindProcessID) {
+  func cleanupProcessIfReady(_ process: TarwindProcessID, terminateHosted: Bool = true) {
     guard let record = processes[process], record.execution.pointee.exit != nil,
       record.execution.pointee.threadCount == 0
     else { return }
@@ -34,7 +35,7 @@ extension KernelState {
       invalidate: { invalidate($0, process: process) },
       retire: { retired.append($0) })
     else { return }
-    record.hosted?.terminateTask()
+    if terminateHosted { record.hosted?.terminateTask() }
     guard record.execution.pointee.finishCleanup(
       tree: jobTree.pointee, notify: { notify($0) })
     else { return }
@@ -48,6 +49,50 @@ extension KernelState {
     if record.processHeader.pointee.release() == .destroy {
       retired.append(UnsafePointer(record.processHeader))
     }
+  }
+
+  /// A lost policy reply may follow a successful host mutation. Stop the
+  /// whole task before retiring its logical threads, so no unaccounted policy
+  /// can continue executing.
+  func failHostedPolicyTransport(
+    _ process: TarwindProcessID, error: TaskTransportError,
+    terminate: () -> Result<Void, TaskTransportError>
+  ) {
+    guard let record = processes[process] else { return }
+    host.console("process \(process.value) scheduling transport failed: \(error)")
+    switch terminate() {
+    case .failure(let terminationError):
+      host.console("unable to terminate process \(process.value): \(terminationError)")
+      stopped = true
+      return
+    case .success:
+      break
+    }
+    _ = record.execution.pointee.requestExit(
+      TaskExit(.crashed, code: 0), tree: jobTree.pointee, stop: { _ in })
+    let waits = pending.values.filter { $0.process == process }
+    for wait in waits {
+      _ = queue(for: wait).pointee.finish(
+        wait.ticket, reason: .cancelled, change: { changed($0) })
+    }
+    let threads = threadObjects.filter { $0.value.process == process }.map { ($0.key, $0.value) }
+    for (thread, registration) in threads where !registration.terminated {
+      if let service = schedulerHeart.serviceTime(thread, now: now().monotonic) {
+        registration.finalCpuTime = service
+      }
+      guard schedulerHeart.remove(thread, now: now().monotonic) != nil else {
+        host.console("unable to retire scheduling context \(thread) for process \(process.value)")
+        stopped = true
+        return
+      }
+      registration.terminated = true
+      registration.exitCode = 0
+      _ = record.execution.pointee.stopped(
+        thread, code: 0, tree: jobTree.pointee,
+        notify: { notify($0) }, retire: { retired.append($0) })
+    }
+    synchronizeFootprint(record)
+    cleanupProcessIfReady(process, terminateHosted: false)
   }
 
   /// Keep job memory accounting synchronized with the hosted address-space's
