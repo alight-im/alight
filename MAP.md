@@ -5,7 +5,7 @@ this mirror publishes the folders in `GITHUB_MIRROR_ALLOW_LIST.txt`.
 
 | Folder | Holds |
 | --- | --- |
-| [`apps/`](apps/MAP.md) | KCode (the KiOS Xcode) and Kira Live |
+| [`apps/`](apps/MAP.md) | The Alight website, KCode (the KiOS Xcode) and Kira Live |
 | [`infrastructure/`](infrastructure/MAP.md) | Cairn (`cairn-swift`), the version control and review server this repository lives in, and MeshScale, the WireGuard mesh |
 | [`kios/`](kios/MAP.md) | `KCompression`, Apple's Compression framework for Linux and Windows |
 | [`kira-packages/`](kira-packages/MAP.md) | Kira libraries: UI, layout, rendering, the database, IPC, the AI SDK, the system packages, argument parsing, KiraCode and the skill bench |
