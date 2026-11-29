@@ -368,7 +368,9 @@ public struct BootstrapCPU: ~Copyable {
           }
           if !deadlineReady { return running }
         }
-        slots[i].readyAt = now
+        // A deadline may interrupt a starvation grant, but the remaining
+        // quantum stays owed and keeps its original waiting age.
+        if !starvationQuantum { slots[i].readyAt = now }
       }
       slots[i].state = .ready
     }
@@ -398,12 +400,20 @@ public struct BootstrapCPU: ~Copyable {
       }
       end = min(end, Self.sum(slots[i].release, slots[i].period))
     }
+    let runningClass = key(i).effective()
     for j in slots.indices where slots[j].state == .ready {
       hasCompetitor = true
       if slots[j].qos == SchedClass.deadline && slots[j].deadlineArmed
         && slots[j].remainingBudget == 0
       {
         end = min(end, max(now, Self.sum(slots[j].release, slots[j].period)))
+      }
+      let readyClass = effectiveClass(j)
+      let bound = starvationBound(readyClass)
+      if !starvationQuantum && runningClass != SchedClass.deadline
+        && readyClass < runningClass && bound != 0
+      {
+        end = min(end, max(now, Self.sum(slots[j].readyAt, bound)))
       }
     }
     return hasCompetitor ? end : nil

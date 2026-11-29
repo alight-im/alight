@@ -453,6 +453,14 @@ final class MpPipeTests: XCTestCase {
     pipe.input(subflow: 1, connection: &c)
     // corrupt data never reaches the stream
     XCTAssertEqual(pipe.readableBytes, 0)
+    XCTAssertEqual(c.readable, 0)
+    // Even a later valid segment must not expose bytes from the failed
+    // subflow before fallback or teardown resolves the corrupted mapping.
+    feedInboundChecksummed(
+      &c, seq: 71, dsn: serverIdsn, payload: payload, corrupt: false, at: 6)
+    pipe.input(subflow: 1, connection: &c)
+    XCTAssertEqual(pipe.readableBytes, 0)
+    XCTAssertEqual(c.readable, 0)
     // and the fallback machine decided: single contiguous subflow means
     // the infinite-mapping fallback surfaces
     XCTAssertTrue(pipe.drainControl().contains(.fail))
@@ -516,6 +524,26 @@ final class MpPipeTests: XCTestCase {
     XCTAssertEqual(pipe.readableBytes, 40)
     XCTAssertEqual(pipe.read(upTo: 40), payload)
     XCTAssertFalse(pipe.drainControl().contains(.fail))
+  }
+
+  func testChecksumFailureExpandsShortDsnAgainstSessionAck() {
+    guard var c = openExternalChecksum() else { return XCTFail("no connection") }
+    let dsn = serverIdsn &+ 0x1_0000_0000
+    c.overrideDataAck(dsn)
+    let payload: [UInt8] = [3, 4]
+    let checksum = mpDssChecksum(
+      dsn: dsn, subflowSequence: 71, dataLevelLength: 2, payload: payload) ^ 0xffff
+    let body = DssOption(
+      dataAck: nil, dataSequence: dsn, subflowSequence: 71,
+      dataLevelLength: 2, checksum: checksum, dataFin: false
+    ).encode(ack64: false, dsn64: false)
+    var options: [UInt8] = [30, UInt8(2 + body.count)] + body
+    while options.count % 4 != 0 { options.append(1) }
+    let segment = tcpSegment(
+      wire(71, payload, flags: 16, options: options, ack: 1001, window: 60000))!
+    XCTAssertTrue(c.input(segment, at: 5) { _ in true })
+    XCTAssertEqual(c.drainMultipathChecksumFailures(), [dsn])
+    XCTAssertEqual(c.readable, 0)
   }
 
   func testControlEventsSurfaceTyped() {

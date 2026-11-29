@@ -47,6 +47,63 @@ private func readRecords(_ bytes: [UInt8]) -> LoaderDirectory? {
 }
 
 final class LoaderRecordTests: XCTestCase {
+  func testApplyTLSOffsetsUsesSignedBlockBaseAndFailsAtomically() throws {
+    var records = Records()
+    records.tables = [[], [], [], [], [], le(0, 8) + le(0, 8)
+      + le(8, 8) + le(16, 8) + le(16, 8) + le(40, 8), le(0, 4), []]
+    records.counts = [0, 0, 0, 0, 0, 3, 1, 0]
+    let section = records.serialized()
+    let directory = try XCTUnwrap(readRecords(section))
+    var memory = [UInt8](repeating: 0xa5, count: 24)
+    func apply(_ base: Int64) -> Bool {
+      section.withUnsafeBytes { bytes in
+        memory.withUnsafeMutableBytes {
+          applyTLSOffsets(directory, section: bytes, memory: $0, blockOffset: base)
+        }
+      }
+    }
+    XCTAssertTrue(apply(-32))
+    XCTAssertEqual(memory, le(UInt64(bitPattern: -32), 8)
+      + le(UInt64(bitPattern: -16), 8) + le(8, 8))
+    let before = memory
+    XCTAssertFalse(apply(Int64.max - 16))
+    XCTAssertEqual(memory, before)
+    var small = [UInt8](repeating: 0xa5, count: 16)
+    let smallBefore = small
+    XCTAssertFalse(section.withUnsafeBytes { bytes in
+      small.withUnsafeMutableBytes {
+        applyTLSOffsets(directory, section: bytes, memory: $0, blockOffset: -32)
+      }
+    })
+    XCTAssertEqual(small, smallBefore)
+    XCTAssertFalse(section.withUnsafeBytes { bytes in
+      memory.withUnsafeMutableBytes {
+        applyTLSOffsets(
+          directory, section: .init(rebasing: bytes[..<(directory[.tls].bytes.upperBound - 1)]),
+          memory: $0, blockOffset: -32)
+      }
+    })
+    XCTAssertEqual(memory, before)
+
+    records.tables[5] = le(0, 8) + le(UInt64.max, 8)
+    records.counts[5] = 1
+    let extremeSection = records.serialized()
+    let extremeDirectory = try XCTUnwrap(readRecords(extremeSection))
+    XCTAssertTrue(extremeSection.withUnsafeBytes { bytes in
+      memory.withUnsafeMutableBytes {
+        applyTLSOffsets(extremeDirectory, section: bytes, memory: $0, blockOffset: Int64.min)
+      }
+    })
+    XCTAssertEqual(Array(memory[0..<8]), le(UInt64(Int64.max), 8))
+    let extremeBefore = memory
+    XCTAssertFalse(extremeSection.withUnsafeBytes { bytes in
+      memory.withUnsafeMutableBytes {
+        applyTLSOffsets(extremeDirectory, section: bytes, memory: $0, blockOffset: Int64.min + 1)
+      }
+    })
+    XCTAssertEqual(memory, extremeBefore)
+  }
+
   func testImportsBindOnlyToCanonicalZeroSlotsAndTypedLocalEntries() {
     let tag: UInt64 = 0x1234_5678
     var records = Records()

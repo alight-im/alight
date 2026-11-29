@@ -8,6 +8,15 @@ public enum SchedClass {
   public static let deadline: UInt8 = 6
 }
 
+func starvationBound(_ qos: UInt8) -> UInt64 {
+  switch qos {
+  case SchedClass.normal: return 100_000_000
+  case SchedClass.utility: return 250_000_000
+  case SchedClass.background: return 1_000_000_000
+  default: return 0
+  }
+}
+
 public struct DispatchKey {
   public let qos: UInt8
   public let readySince: UInt64
@@ -24,10 +33,7 @@ public struct DispatchKey {
   }
 
   public func starvationWait(_ now: UInt64) -> UInt64 {
-    var bound: UInt64 = 0
-    if qos == SchedClass.normal { bound = 100_000_000 }
-    if qos == SchedClass.utility { bound = 250_000_000 }
-    if qos == SchedClass.background { bound = 1_000_000_000 }
+    let bound = starvationBound(qos)
     if bound == 0 || now < readySince || now - readySince < bound { return 0 }
     // Oldest violated bound first. Nonzero includes an exact-bound wait.
     return now - readySince - bound + 1
