@@ -16,8 +16,9 @@ import Foundation
 //   binaries-linux  [{name, path, slug, product, runner, arch}]
 //
 // `--release-info` instead emits the release matrices as `macos` and `linux`,
-// the exact artifact names as `artifacts`, and the validation filters as the
-// line-separated multiline output `validations`.
+// the exact artifact names as `artifacts`, and the validation filters plus
+// package-local dependency export paths as the line-separated multiline
+// outputs `validations` and `release_paths`.
 //
 // Usage:
 //   swift detect_dirty.swift --before <sha> --after <sha>   diff two commits
@@ -441,10 +442,12 @@ if let releaseInfo = releaseInfoPath {
             artifactNames.append("\(product)-linux-\(arch)")
         }
     }
+    let exportPaths = dependenciesSeen.union([releaseInfo]).sorted()
     emit("macos", macosEntries)
     emit("linux", linuxEntries)
     emit("artifacts", artifactNames)
     emitLines("validations", releaseValidationFilters[releaseInfo] ?? [])
+    emitLines("release_paths", exportPaths)
     exit(0)
 }
 
