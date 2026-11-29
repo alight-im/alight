@@ -1459,7 +1459,9 @@ final class MemoryCallTests: XCTestCase {
     XCTAssertEqual(fault, .mapReadOnly)
     XCTAssertEqual(invoke(&provider, TarwinCall.memoryCommit, [floor, 4096]).status, 0)
     XCTAssertEqual(context.memory.objects.committedBytes(state.object, pageRange: 1..<2), 4096)
-    XCTAssertTrue(context.memory.objects.decommit(state.object, pageRange: 1..<2, unpinFilePage: unpin))
+    XCTAssertEqual(invoke(&provider, TarwinCall.memoryDecommit, [floor, 4096]).status, syscallStatus(1, 1))
+    XCTAssertEqual(context.memory.objects.markPurgeable(state.object, volatile: true), true)
+    XCTAssertEqual(context.memory.objects.discardVolatile(state.object, unpinFilePage: unpin), 1)
     XCTAssertEqual(releasedLeases, [1])
 
     // The mapping offset is the file offset supplied by the caller.
@@ -1480,6 +1482,36 @@ final class MemoryCallTests: XCTestCase {
     XCTAssertEqual(context.releasedBackings.count, 2)
     XCTAssertEqual(context.releasedBackings.last, backing)
     XCTAssertTrue(context.destroyedObjects.contains(state.object))
+  }
+
+  func testPrivateFileMappingDecommitStaysZeroWithoutPager() {
+    let storage = HarnessStorage()
+    guard let context = storage.makeContext(),
+      let backing = MemoryFileBacking(object: 78, size: 4096),
+      let file = context.mintFile(backing: backing, rights: TarwinRights.defaultCreated | TarwinRights.map)
+    else {
+      XCTFail("context or file")
+      return
+    }
+    var provider = MemorySyncCalls(context)
+    let floor = UInt64(1) << 43
+    let mapped = invoke(&provider, TarwinCall.memoryMap, [file, 0, 4096, 1, 2, floor])
+    XCTAssertEqual(mapped.status, 0)
+    guard let object = context.withCallerSpace({ $0.queryMapping(floor)?.object }) else {
+      XCTFail("private mapping")
+      return
+    }
+    XCTAssertEqual(invoke(&provider, TarwinCall.memoryDecommit, [floor, 4096]).status, 0)
+    XCTAssertEqual(context.memory.objects.faultBacking(object, page: 0), .demandZero)
+    var byte: UInt8 = 0xff
+    let read = withUnsafeMutableBytes(of: &byte) { context.memory.objects.read(object, offset: 0, into: $0) }
+    XCTAssertTrue(read)
+    XCTAssertEqual(byte, 0)
+    XCTAssertEqual(invoke(&provider, TarwinCall.memoryCommit, [floor, 4096]).status, 0)
+    XCTAssertEqual(context.memory.objects.committedBytes(object, pageRange: 0..<1), 4096)
+    XCTAssertEqual(invoke(&provider, TarwinCall.memoryUnmap, [floor, 4096]).status, 0)
+    XCTAssertTrue(context.memory.internalObjectStates().isEmpty)
+    XCTAssertEqual(context.releasedBackings, [backing])
   }
 
   func testEmptyFileMapIsOutOfRangeAndReleasesBacking() {

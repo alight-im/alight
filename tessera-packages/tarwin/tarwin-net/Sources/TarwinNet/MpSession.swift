@@ -34,7 +34,8 @@ public struct MpSession {
   private let nonceSeed: UInt64
   private var nonceCounter: UInt64 = 0
   private var usedNonces: Set<UInt32> = []
-  private var nextAddressId: UInt8 = 1
+  private var localAddresses: [[UInt8]: UInt8] = [:]
+  private var initialLocalAddress: [UInt8]?
   private(set) var subflows: [Subflow] = []
 
   public init(
@@ -90,20 +91,52 @@ public struct MpSession {
     return nil
   }
 
-  /// Mint the active half of a join onto a new path. The address id is
-  /// session-scoped and unique per local address the host advertises.
-  /// Returns nil rather than reusing a nonce when the stream is exhausted.
-  public mutating func joinInitiator(backup: Bool = false)
+  /// Register the initial subflow's local address, whose implicit ID is zero.
+  @discardableResult
+  public mutating func setInitialLocalAddress(_ address: [UInt8]) -> Bool {
+    guard address.count == 4 || address.count == 16 else { return false }
+    if let initialLocalAddress { return initialLocalAddress == address }
+    initialLocalAddress = address
+    localAddresses[address] = 0
+    return true
+  }
+
+  mutating func reserveLocalAddress(_ address: [UInt8], id: UInt8) -> Bool {
+    guard initialLocalAddress != nil, address.count == 4 || address.count == 16 else { return false }
+    if let assigned = localAddresses[address] { return assigned == id }
+    guard id != 0, !localAddresses.values.contains(id) else { return false }
+    localAddresses[address] = id
+    return true
+  }
+
+  mutating func joinParameters(localAddress: [UInt8]) -> (nonce: UInt32, addressId: UInt8)? {
+    guard initialLocalAddress != nil, localAddress.count == 4 || localAddress.count == 16
+    else { return nil }
+    let id: UInt8
+    if let existing = localAddresses[localAddress] {
+      id = existing
+    } else {
+      guard let free = (1...Int(UInt8.max)).first(where: {
+        !localAddresses.values.contains(UInt8($0))
+      }) else { return nil }
+      id = UInt8(free)
+      localAddresses[localAddress] = id
+    }
+    guard let nonce = drawNonce() else { return nil }
+    return (nonce, id)
+  }
+
+  /// Mint the active half of a join using the source address's stable ID.
+  /// Returns nil if the initial address is unknown or IDs or nonces run out.
+  public mutating func joinInitiator(localAddress: [UInt8], backup: Bool = false)
     -> (handshake: MpJoinHandshake, addressId: UInt8)?
   {
-    guard let nonce = drawNonce() else { return nil }
-    let id = nextAddressId
-    nextAddressId = nextAddressId &+ 1
+    guard let parameters = joinParameters(localAddress: localAddress) else { return nil }
     return (
       MpJoinHandshake(
-        localKey: localKey, peerKey: peerKey, peerToken: peerToken, nonce: nonce,
-        addressId: id, backup: backup),
-      id
+        localKey: localKey, peerKey: peerKey, peerToken: peerToken, nonce: parameters.nonce,
+        addressId: parameters.addressId, backup: backup),
+      parameters.addressId
     )
   }
   /// The token the peer joins against — derived from its key.

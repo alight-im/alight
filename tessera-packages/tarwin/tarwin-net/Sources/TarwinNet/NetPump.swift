@@ -446,6 +446,7 @@ public final class NetPump {
     // before the session existed. Transfer that pending mapping now.
     let adopted = table.withConnection(id) { conn in
       if subflow == 1 {
+        guard box.pipe.setInitialLocalAddress(conn.path.local) else { return false }
         let sent = conn.bytesSent, received = conn.bytesReceived
         guard box.pipe.adoptFastOpen(subflow: subflow, connection: &conn) else { return false }
         box.bytesSent += sent
@@ -559,7 +560,7 @@ public final class NetPump {
   ) -> UInt64? {
     guard let box = sessions[session], !box.pipe.fastClosed, box.pipe.dssPathValidated
     else { return nil }
-    guard let machine = box.pipe.mintJoin(backup: backup),
+    guard let machine = box.pipe.mintJoin(localAddress: path.local, backup: backup),
       let conn = TcpConnection(
       path: path, initialSequence: initialSequence, receiveBytes: receiveBytes, retries: 5,
       multipathJoin: machine)
@@ -593,6 +594,19 @@ public final class NetPump {
     return match
   }
 
+  func joinParameters(forToken token: UInt32, localAddress: [UInt8])
+    -> (nonce: UInt32, addressId: UInt8)?
+  {
+    var match: SessionBox?
+    for box in sessions.values where !box.pipe.fastClosed && !box.subflows.isEmpty
+      && box.pipe.session.receiverToken == token
+    {
+      guard match == nil else { return nil }
+      match = box
+    }
+    return match?.pipe.joinParameters(localAddress: localAddress)
+  }
+
   /// Emit one multipath control body on every subflow of the session.
   /// Shared transport for the address-management and priority signals.
   @discardableResult
@@ -616,14 +630,15 @@ public final class NetPump {
 
   /// Advertise one local address to the session peer (RFC 8684 §3.4.1):
   /// ADD_ADDR with the HMAC proof over id/address/port, emitted on every
-  /// subflow. The address id is session-scoped — composition allocates
-  /// from the session's own numbering and keeps it stable for removal.
+  /// subflow. The explicit ID must agree with session-scoped MP_JOIN
+  /// bindings and remains reserved even if publication is backpressured.
   @discardableResult
   public func advertiseAddress(
     session: UInt64, id: UInt8, address: [UInt8], port: UInt16?, at now: UInt64,
     publish: (NetEgress) -> Bool
   ) -> Bool {
-    guard let box = sessions[session] else { return false }
+    guard let box = sessions[session], box.pipe.reserveLocalAddress(address, id: id)
+    else { return false }
     let keys = (localKey: box.pipe.session.localKey, peerKey: box.pipe.session.peerKey)
     let hmac = mpAddAddrHmac(
       ownKey: keys.localKey, peerKey: keys.peerKey, addressId: id, address: address, port: port,

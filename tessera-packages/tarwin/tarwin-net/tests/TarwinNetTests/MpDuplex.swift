@@ -159,9 +159,10 @@ final class MpDuplexTests: XCTestCase {
     // second subflow: MP_JOIN through the same listener
     var clientSession = MpSession(
       role: .initiator, localKey: clientKey, peerKey: serverKey, entropy: 99)
+    XCTAssertTrue(clientSession.setInitialLocalAddress(clientIp))
     // the client marks this subflow backup: it asks the server to prefer
     // other subflows for server-to-client data (RFC 8684 §3.2).
-    guard let (joinMachine, joinAddrId) = clientSession.joinInitiator(backup: true)
+    guard let (joinMachine, joinAddrId) = clientSession.joinInitiator(localAddress: clientIp, backup: true)
     else { return XCTFail("no join nonce") }
     var client2 = TcpConnection(
       path: TcpPath(local: clientIp, remote: serverIp, localPort: 5001, remotePort: 80, mtu: 1500)!,

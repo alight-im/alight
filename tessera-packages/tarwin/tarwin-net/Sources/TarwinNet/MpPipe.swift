@@ -84,19 +84,22 @@ public struct MpPipe {
     }
   }
 
-  /// Register one established subflow. Composition must already have put
-  /// the connection into scheduler mode (installScheduler) — except the
-  /// first subflow, whose linear plane is wire-equivalent; register it
-  /// with `first: true` and the pipe treats its events as session input
-  /// anyway once it converts.
-  /// Mint a join handshake from the session's own nonce stream and
-  /// address numbering — the session is pipe-owned, so the mint lives
-  /// here rather than letting composition copy-mutate-replace. Returns
-  /// nil if the session cannot issue another unique nonce.
-  public mutating func mintJoin(backup: Bool = false) -> MpJoinHandshake? {
-    session.joinInitiator(backup: backup)?.handshake
+  mutating func setInitialLocalAddress(_ address: [UInt8]) -> Bool {
+    session.setInitialLocalAddress(address)
+  }
+  mutating func reserveLocalAddress(_ address: [UInt8], id: UInt8) -> Bool {
+    session.reserveLocalAddress(address, id: id)
+  }
+  mutating func joinParameters(localAddress: [UInt8]) -> (nonce: UInt32, addressId: UInt8)? {
+    session.joinParameters(localAddress: localAddress)
+  }
+  /// Mint a join using the pipe-owned session's address and nonce state.
+  public mutating func mintJoin(localAddress: [UInt8], backup: Bool = false) -> MpJoinHandshake? {
+    session.joinInitiator(localAddress: localAddress, backup: backup)?.handshake
   }
 
+  /// Register one established subflow. Composition installs scheduler mode
+  /// before registering it; the first subflow is marked explicitly.
   public mutating func addSubflow(_ id: UInt64, mss: UInt64, first: Bool = false) {
     if first { initialSubflow = id }
     else { joinedSubflowAdded = true }
