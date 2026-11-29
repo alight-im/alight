@@ -152,9 +152,11 @@ final class ServiceWorld {
 
   init(
     cpus: Int = 1, channels: Int = 8, bindings: Int = 8, queued: Int = 8,
-    userWords: Int = 8 * 512, queueBytes: Int = 1024
+    userWords: Int = 8 * 512, queueBytes: Int = 1024, channelTransfers: Bool = false
   ) {
-    host = Host(channels: channels, messages: 4, queueBytes: queueBytes, userWords: userWords)
+    host = Host(
+      channels: channels, messages: 4, queueBytes: queueBytes, userWords: userWords,
+      channelTransfers: channelTransfers)
     rig = ServiceRig(host: host, cpus: cpus, bindings: bindings, queued: queued)
     client = host.process(handles: 16)
     server = host.process(handles: 16)
@@ -320,6 +322,97 @@ final class ServiceContextTests: XCTestCase {
     XCTAssertNotEqual(result.0, 0)
     XCTAssertNotEqual(result.1, 0)
     XCTAssertFalse(world.host.payloadCaptures().contains(count))
+  }
+
+  /// §16.1 and §16.4: the blocking form prepares the sleeping capture of a
+  /// large request before the service and channel commit and consumes that
+  /// one preparation when the request is queued.
+  func testLargeBlockingCallConsumesOnePreparedCapture() {
+    let world = ServiceWorld(
+      userWords: 24 * 512, queueBytes: 32 * 1024, channelTransfers: true)
+    let rig = world.rig
+    let channel = world.channel()
+    let count = 16 * 1024
+    let request = serviceWire(21, response: false, byteCount: count, fill: 43)
+    let answer = serviceWire(21, response: true, byteCount: 64, fill: 89)
+    let requestOffset = 0x8000
+    let receiveOffset = 0x10000
+    let responseOffset = 0x14000
+    let scratchOffset = 0x15000
+    func userAddress(_ offset: Int) -> UInt64 { Host.userBase + UInt64(offset) }
+    let requestBase = UnsafeMutableRawPointer(world.host.words) + requestOffset
+    for (index, byte) in request.enumerated() {
+      requestBase.storeBytes(of: byte, toByteOffset: index, as: UInt8.self)
+    }
+
+    let calling = rig.thread(client, on: 0, qos: SchedClass.background) {
+      var thread = ServiceThread(rig, world.client, slot: self.client)
+      return thread.calls.call(
+        TarwinCall.channelCall,
+        [
+          channel.a, userAddress(requestOffset), UInt64(count), userAddress(scratchOffset), 0,
+          userAddress(responseOffset), 1024, userAddress(scratchOffset + 8), 0,
+          UInt64.max, 0, 0,
+        ])
+    }
+    waitUntil { world.host.isBlocked(self.client) }
+    XCTAssertEqual(world.host.snapshotBox.events, ["prepare", "capture", "finish"])
+    XCTAssertEqual(world.host.snapshotBox.snapshots.count, 1)
+
+    let serving = rig.thread(server, on: 0, qos: SchedClass.interactive) {
+      var thread = ServiceThread(rig, world.server, slot: self.server)
+      let received = thread.receives.call(
+        TarwinCall.serviceReceive,
+        [
+          channel.b, userAddress(receiveOffset), UInt64(count),
+          userAddress(scratchOffset + 16), 0, UInt64.max,
+        ])
+      let replied = thread.reply(channel.b, transaction: received.first, answer)
+      return (received.status, received.first, received.second, replied)
+    }
+    guard let served = serving.result(), let called = calling.result() else { return }
+    XCTAssertEqual(served.0, 0)
+    XCTAssertEqual(served.1, 21)
+    XCTAssertEqual(served.2 >> 32, UInt64(count))
+    XCTAssertEqual(served.3, 0)
+    XCTAssertEqual(called.status, 0)
+    XCTAssertEqual(called.first, 64)
+    XCTAssertEqual(called.second, 0)
+    XCTAssertTrue(world.host.snapshotBox.snapshots.isEmpty)
+  }
+
+  /// A malformed large request never reaches the channel commit: finishing
+  /// the blocking call releases its unused prepared capture exactly once.
+  func testLargeBlockingCallRefusalReleasesItsPreparedCapture() {
+    let world = ServiceWorld(
+      userWords: 24 * 512, queueBytes: 32 * 1024, channelTransfers: true)
+    let rig = world.rig
+    let channel = world.channel()
+    let count = 16 * 1024
+    let request = serviceWire(0, response: false, byteCount: count, fill: 44)
+    let requestOffset = 0x8000
+    let responseOffset = 0x14000
+    let scratchOffset = 0x15000
+    func userAddress(_ offset: Int) -> UInt64 { Host.userBase + UInt64(offset) }
+    let requestBase = UnsafeMutableRawPointer(world.host.words) + requestOffset
+    for (index, byte) in request.enumerated() {
+      requestBase.storeBytes(of: byte, toByteOffset: index, as: UInt8.self)
+    }
+
+    let calling = rig.thread(client, on: 0, qos: SchedClass.background) {
+      var thread = ServiceThread(rig, world.client, slot: self.client)
+      return thread.calls.call(
+        TarwinCall.channelCall,
+        [
+          channel.a, userAddress(requestOffset), UInt64(count), userAddress(scratchOffset), 0,
+          userAddress(responseOffset), 1024, userAddress(scratchOffset + 8), 0,
+          UInt64.max, 0, 0,
+        ])
+    }
+    guard let called = calling.result() else { return }
+    XCTAssertNotEqual(called.status, 0)
+    XCTAssertEqual(world.host.snapshotBox.events, ["prepare", "finish"])
+    XCTAssertTrue(world.host.snapshotBox.snapshots.isEmpty)
   }
 
   func testACallWithNoReceiverWaitsAndItsServerInheritsTheCallersClass() {
