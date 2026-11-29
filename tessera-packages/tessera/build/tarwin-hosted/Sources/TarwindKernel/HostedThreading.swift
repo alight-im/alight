@@ -8,6 +8,14 @@ import TarwinTaskCore
 import TarwinTaskProtocol
 import TarwinTaskTransport
 
+struct HostedThreadResources {
+  let region: UInt64
+  let guardBytes: UInt64
+  let mapAddress: UInt64
+  let mapBytes: UInt64
+  let kernelThreadID: UInt64
+}
+
 /// Live hosted task plus its kernel-tracked address space. The task host owns
 /// XNU thread lifetimes; this object owns Tarwin layout, rollback and the
 /// logical thread identities shared with the scheduler and trap registry.
@@ -17,6 +25,7 @@ final class HostedTaskInstance {
   let space: HostedAddressSpace
   var gateThreads: [UInt64: UInt64] = [:]
   var trapSites: [UInt64: UInt64] = [:]
+  var threads: [UInt64: HostedThreadResources] = [:]
 
   init(task: SpawnedTask, onTransportFailure: @escaping (TaskTransportError) -> Void) throws {
     self.task = task
@@ -86,23 +95,28 @@ final class HostedTaskInstance {
         rollbackMapping()
         return created == KERN_RESOURCE_SHORTAGE ? .quotaExceeded : .outOfMemory
       }
-      var enrolled = false
+      var kernelThreadID: UInt64?
       switch task.threadIdentity(id: threadID, timeout: 2_000) {
-      case .success(let kernelThreadID):
-        gateThreads[kernelThreadID] = threadID
+      case .success(let identity):
+        kernelThreadID = identity
+        gateThreads[identity] = threadID
         enroll(trapSites, gateThreads)
-        enrolled = true
       case .failure:
         break
       }
-      guard enrolled else {
+      guard let machineThread = kernelThreadID else {
         _ = command(.terminateThread(id: threadID))
         rollbackMapping()
         return .outOfMemory
       }
-      if let failure = beforeResume() {
+      func rollbackCreated() {
         _ = command(.terminateThread(id: threadID))
+        gateThreads.removeValue(forKey: machineThread)
+        enroll(trapSites, gateThreads)
         rollbackMapping()
+      }
+      if let failure = beforeResume() {
+        rollbackCreated()
         return failure
       }
       guard command(.setThreadPolicy(
@@ -110,19 +124,37 @@ final class HostedTaskInstance {
         periodNanos: schedulingPolicy.periodNanos,
         computationNanos: schedulingPolicy.computationNanos)) == KERN_SUCCESS
       else {
-        _ = command(.terminateThread(id: threadID))
-        rollbackMapping()
+        rollbackCreated()
         return .outOfMemory
       }
       guard command(.resumeThread(id: threadID)) == KERN_SUCCESS else {
-        _ = command(.terminateThread(id: threadID))
-        rollbackMapping()
+        rollbackCreated()
         return .outOfMemory
       }
+      threads[threadID] = HostedThreadResources(
+        region: region, guardBytes: layout.userGuardBytes,
+        mapAddress: map.address, mapBytes: map.size, kernelThreadID: machineThread)
       return .spawned(threadID)
     } catch {
       return .outOfMemory
     }
+  }
+
+  /// Stop a live thread and release the exact guarded reservation installed
+  /// for it. Termination precedes unmapping; the gate registry is updated only
+  /// after the task host has acknowledged destruction of the machine thread.
+  func terminateThread(
+    threadID: UInt64, enroll: ([UInt64: UInt64], [UInt64: UInt64]) -> Void
+  ) -> Bool {
+    guard let resources = threads[threadID] else { return false }
+    _ = command(.suspendThread(id: threadID))
+    guard command(.terminateThread(id: threadID)) == KERN_SUCCESS else { return false }
+    threads.removeValue(forKey: threadID)
+    gateThreads.removeValue(forKey: resources.kernelThreadID)
+    enroll(trapSites, gateThreads)
+    try? space.unmap(address: resources.mapAddress, size: resources.mapBytes)
+    try? space.unmap(address: resources.region, size: resources.guardBytes)
+    return true
   }
 }
 
@@ -205,11 +237,17 @@ extension CallContext: ThreadSpawnContext {
     }
 
     // The execution object itself is kernel-pinned independently of any user
-    // handle. Thread termination will release this reference when the hosted
-    // thread exit path lands; handles only borrow observer authority.
+    // handle. Thread exit releases this reference after the machine thread has
+    // stopped; handles only borrow observer authority.
     _ = header.pointee.retainIfLive()
-    state.threadObjects[threadID] = header
+    state.threadObjects[threadID] = HostedThreadRegistration(header: header, process: id)
     dropCreator(header)
     return .spawned(detached ? 0 : installedHandle ?? 0)
+  }
+}
+
+extension CallContext: ThreadExitContext {
+  func exitCurrentThread(code: Int64) {
+    state.exitThread(threadID, code: code)
   }
 }

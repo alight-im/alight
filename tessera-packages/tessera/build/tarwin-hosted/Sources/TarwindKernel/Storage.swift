@@ -69,6 +69,17 @@ final class KernelProcess {
   }
 }
 
+final class HostedThreadRegistration {
+  let header: UnsafeMutablePointer<ObjectHeader>
+  let process: TarwindProcessID
+  var terminated = false
+  var exitCode: Int64?
+  init(header: UnsafeMutablePointer<ObjectHeader>, process: TarwindProcessID) {
+    self.header = header
+    self.process = process
+  }
+}
+
 final class PendingCall {
   let id: TarwindContinuationID
   let process: TarwindProcessID

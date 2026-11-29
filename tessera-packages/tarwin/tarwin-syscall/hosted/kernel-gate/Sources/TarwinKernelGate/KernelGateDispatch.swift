@@ -62,7 +62,8 @@ public final class KernelGateDispatch: Sendable {
         return .rejected
       }
       state.authorized.removeValue(forKey: request.threadID)
-      var registers = TarwinCallRegisters(number: request.number, arguments: request.arguments)
+      var registers = TarwinCallRegisters(
+        number: request.number, arguments: request.arguments, threadID: request.threadID)
       switch gate.call(process: process, registers: &registers) {
       case .completed(let result):
         if case .success = call.reply.send(GateReply(result: result)) { return .replied }
