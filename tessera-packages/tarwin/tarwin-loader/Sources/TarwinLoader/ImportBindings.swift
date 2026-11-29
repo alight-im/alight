@@ -20,7 +20,9 @@ public func applyPlainImportBindings(
   else { return false }
   let table = directory[.imports]
   guard table.bytes.lowerBound >= 0, table.bytes.upperBound <= section.count,
-    Int(table.count) == addresses.count
+    Int(table.count) == addresses.count,
+    disjointRelocationInput(section, memory: memory),
+    disjointRelocationInput(UnsafeRawBufferPointer(addresses), memory: memory)
   else { return false }
   let reader = ELFReader(bytes: section)
   var validation = WireCursor(reader: reader, pos: table.bytes.lowerBound, end: table.bytes.upperBound)

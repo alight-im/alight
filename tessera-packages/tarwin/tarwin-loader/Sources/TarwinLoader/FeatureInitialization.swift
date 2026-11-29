@@ -34,7 +34,13 @@ public func applyCPUFeatureBytes<P: CPUFeatureByteProvider>(
 ) -> Bool {
   let table = directory[.features]
   guard table.bytes.lowerBound >= 0, table.bytes.upperBound <= section.count,
-    featureByteScratchCount(directory) <= scratch.count
+    featureByteScratchCount(directory) <= scratch.count,
+    let sectionRange = relocationExtent(section.baseAddress, section.count),
+    let memoryRange = relocationExtent(UnsafeRawPointer(memory.baseAddress), memory.count),
+    let scratchRange = relocationExtent(
+      UnsafeRawPointer(scratch.baseAddress), featureByteScratchCount(directory)),
+    !sectionRange.overlaps(memoryRange), !sectionRange.overlaps(scratchRange),
+    !memoryRange.overlaps(scratchRange)
   else { return false }
   let reader = ELFReader(bytes: section)
   var cursor = WireCursor(reader: reader, pos: table.bytes.lowerBound, end: table.bytes.upperBound)

@@ -10,7 +10,9 @@ public func initializeTLSBlockFromLoadedImage(
   _ template: ImageTLSTemplate, image: InspectedImage, file: UnsafeRawBufferPointer,
   relocatedImage: UnsafeRawBufferPointer, memory: UnsafeMutableRawBufferPointer
 ) -> Bool {
-  guard let initializer = loadedTLSInitializer(
+  guard disjointRelocationInput(file, memory: memory),
+    disjointRelocationInput(relocatedImage, memory: memory),
+    let initializer = loadedTLSInitializer(
     template, image: image, file: file, relocatedImage: relocatedImage)
   else { return false }
   return initializeTLSBlock(template, initializer: initializer, memory: memory)

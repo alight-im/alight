@@ -72,7 +72,8 @@ public func applyRelativeRelocations(
 ) -> Bool {
   let table = directory[.relative]
   guard table.bytes.lowerBound >= 0, table.bytes.upperBound <= section.count,
-    table.bytes.count == Int(table.count) * 8
+    table.bytes.count == Int(table.count) * 8,
+    disjointRelocationInput(section, memory: memory)
   else { return false }
   let reader = ELFReader(bytes: section)
   func pass(_ write: Bool) -> Bool {
@@ -115,7 +116,8 @@ public func applyPlainAuthenticatedRelocations(
   guard table.bytes.lowerBound >= 0, table.bytes.upperBound <= section.count,
     table.bytes.count == Int(table.count) * 12,
     machine == ElfMachine.x64 || machine == ElfMachine.rv64 || machine == ElfMachine.aarch64,
-    machine != ElfMachine.aarch64 || table.count == 0
+    machine != ElfMachine.aarch64 || table.count == 0,
+    disjointRelocationInput(section, memory: memory)
   else { return false }
   let reader = ELFReader(bytes: section)
   func pass(_ write: Bool) -> Bool {

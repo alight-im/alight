@@ -13,7 +13,8 @@ public func applyTLSOffsets(
 ) -> Bool {
   let table = directory[.tls]
   guard table.bytes.lowerBound >= 0, table.bytes.upperBound <= section.count,
-    table.bytes.count == Int(table.count) * 16
+    table.bytes.count == Int(table.count) * 16,
+    disjointRelocationInput(section, memory: memory)
   else { return false }
   let reader = ELFReader(bytes: section)
   let maximumOffset: UInt64

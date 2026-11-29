@@ -32,7 +32,9 @@ public func applyPlainRuntimeBindings(
   let table = directory[.runtime]
   guard table.bytes.lowerBound >= 0, table.bytes.upperBound <= section.count,
     table.bytes.count == Int(table.count) * 10, Int(table.count) == bindings.count,
-    machine != ElfMachine.aarch64 || table.count == 0
+    machine != ElfMachine.aarch64 || table.count == 0,
+    disjointRelocationInput(section, memory: memory),
+    disjointRelocationInput(UnsafeRawBufferPointer(bindings), memory: memory)
   else { return false }
   let reader = ELFReader(bytes: section)
   func pass(_ write: Bool) -> Bool {

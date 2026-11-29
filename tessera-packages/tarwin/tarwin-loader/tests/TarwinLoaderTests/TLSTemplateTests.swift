@@ -30,6 +30,13 @@ final class TLSTemplateTests: XCTestCase {
     XCTAssertEqual(template.imageAddress, 0x1000)
     XCTAssertEqual(template.memoryBytes, 8)
     XCTAssertEqual(template.alignment, 16)
+    var shared = [UInt8](arrayLiteral: 1, 2, 3, 4, 5, 6, 7, 8)
+    let original = shared
+    XCTAssertFalse(shared.withUnsafeMutableBytes { buffer in
+      initializeTLSBlock(
+        template, initializer: .init(rebasing: buffer[..<4]), memory: buffer)
+    })
+    XCTAssertEqual(shared, original)
     let relocated = [UInt8](arrayLiteral: 5, 6, 7, 8)
     var memory = [UInt8](repeating: 0xa5, count: 12)
     XCTAssertTrue(relocated.withUnsafeBytes { bytes in
