@@ -68,118 +68,166 @@ jobs:
         env:
           MATRIX_LINUX: ${{ steps.dirty.outputs.linux }}
           MATRIX_BINARIES_LINUX: ${{ steps.dirty.outputs.binaries-linux }}
+        # This filter is Swift rather than Python because the Swift container
+        # guarantees a Swift toolchain but not a Python runtime.
         run: |
-          python3 - <<'PY'
-          import json
-          import os
-          import posixpath
-          import re
+          cat > .ci-filter-matrix.swift <<'SWIFT'
+          import Foundation
 
-          dependency_pattern = re.compile(
-              r'\.package\s*\(\s*'
-              r'(?:name:\s*"[^"]*"\s*,\s*)?path:\s*"([^"]+)"'
-          )
-          dependency_cache = {}
-
-          def resolve(package, relative):
-              parts = []
-              for component in (package + '/' + relative).split('/'):
-                  if component == '.':
-                      continue
-                  if component == '..':
-                      if parts:
-                          parts.pop()
-                  else:
-                      parts.append(component)
-              return '/'.join(parts)
-
-          def local_dependencies(package):
-              if package in dependency_cache:
-                  return dependency_cache[package]
-              try:
-                  with open(os.path.join(package, 'Package.swift'),
-                            encoding='utf-8') as manifest:
-                      contents = manifest.read()
-              except OSError:
-                  dependency_cache[package] = []
-                  return []
-              dependencies = []
-              for relative in dependency_pattern.findall(contents):
-                  # SwiftPM evaluates interpolated manifest paths when it runs the
-                  # manifest, so they are not statically knowable checkout paths.
-                  if '\\(' in relative:
-                      continue
-                  dependencies.append(resolve(package, relative))
-              dependency_cache[package] = dependencies
-              return dependencies
-
-          def missing_dependencies(package):
-              missing = set()
-              seen = set()
-              stack = [package]
-              while stack:
-                  current = stack.pop()
-                  if current in seen:
-                      continue
-                  seen.add(current)
-                  if not os.path.isfile(posixpath.join(current, 'Package.swift')):
-                      missing.add(current)
-                      continue
-                  stack.extend(local_dependencies(current))
-              return sorted(missing)
-
-          matrices = {
-              'linux': json.loads(os.environ.get('MATRIX_LINUX') or '[]'),
-              'binaries-linux': json.loads(
-                  os.environ.get('MATRIX_BINARIES_LINUX') or '[]'),
+          func makeDependencyPattern() -> NSRegularExpression {
+              let pattern = "\\.package\\s*\\(\\s*" +
+                  "(?:name:\\s*\"[^\"]*\"\\s*,\\s*)?" +
+                  "path:\\s*\"([^\"]+)\""
+              do {
+                  return try NSRegularExpression(pattern: pattern)
+              } catch {
+                  fatalError("dependency pattern did not compile: \(error)")
+              }
           }
-          omitted = {}
-          for name, entries in matrices.items():
-              complete = []
-              for entry in entries:
-                  missing = missing_dependencies(entry.get('path', ''))
-                  if missing:
-                      omitted[entry.get('path', '')] = missing
-                  else:
+          let dependencyPattern = makeDependencyPattern()
+
+          func resolve(_ package: String, _ relative: String) -> String {
+              var parts: [String] = []
+              for component in (package + "/" + relative).split(separator: "/") {
+                  if component == "." { continue }
+                  if component == ".." {
+                      if !parts.isEmpty { parts.removeLast() }
+                  } else {
+                      parts.append(String(component))
+                  }
+              }
+              return parts.joined(separator: "/")
+          }
+
+          var dependencyCache: [String: [String]] = [:]
+
+          func localDependencies(_ package: String) -> [String] {
+              if let cached = dependencyCache[package] { return cached }
+              guard let contents = try? String(
+                  contentsOfFile: package + "/Package.swift", encoding: .utf8)
+              else {
+                  dependencyCache[package] = []
+                  return []
+              }
+              let range = NSRange(contents.startIndex..., in: contents)
+              let dependencies = dependencyPattern
+                  .matches(in: contents, range: range)
+                  .compactMap { match -> String? in
+                      guard let group = Range(match.range(at: 1), in: contents)
+                      else { return nil }
+                      let relative = String(contents[group])
+                      // SwiftPM evaluates interpolated manifest paths when it runs
+                      // the manifest, so they are not statically knowable paths.
+                      if relative.contains("\\(") { return nil }
+                      return resolve(package, relative)
+                  }
+              dependencyCache[package] = dependencies
+              return dependencies
+          }
+
+          func missingDependencies(_ package: String) -> [String] {
+              var missing = Set<String>()
+              var seen = Set<String>()
+              var stack = [package]
+              while let current = stack.popLast() {
+                  if seen.contains(current) { continue }
+                  seen.insert(current)
+                  let manifestPath = current + "/Package.swift"
+                  guard FileManager.default.fileExists(atPath: manifestPath) else {
+                      missing.insert(current)
+                      continue
+                  }
+                  stack.append(contentsOf: localDependencies(current))
+              }
+              return missing.sorted()
+          }
+
+          func matrix(_ environmentName: String) -> [[String: Any]] {
+              guard let text = ProcessInfo.processInfo.environment[environmentName],
+                    !text.isEmpty
+              else { return [] }
+              guard let data = text.data(using: .utf8),
+                    let object = try? JSONSerialization.jsonObject(with: data),
+                    let entries = object as? [[String: Any]]
+              else {
+                  fatalError("\(environmentName) was not a JSON object array")
+              }
+              return entries
+          }
+
+          func compactJSON(_ entries: [[String: Any]]) -> String {
+              guard let data = try? JSONSerialization.data(
+                  withJSONObject: entries, options: [.withoutEscapingSlashes])
+              else {
+                  fatalError("matrix entries were not JSON-serializable")
+              }
+              return String(decoding: data, as: UTF8.self)
+          }
+
+          func appendFile(at path: String, _ text: String) {
+              guard let handle = FileHandle(forWritingAtPath: path) else { return }
+              handle.seekToEndOfFile()
+              handle.write(Data(text.utf8))
+              handle.closeFile()
+          }
+
+          func writeOutput(_ name: String, _ entries: [[String: Any]]) {
+              let line = "\(name)=\(compactJSON(entries))\n"
+              if let outputPath = ProcessInfo.processInfo.environment["GITHUB_OUTPUT"] {
+                  appendFile(at: outputPath, line)
+              } else {
+                  print(line, terminator: "")
+              }
+          }
+
+          let inputs: [(name: String, entries: [[String: Any]])] = [
+              (name: "linux", entries: matrix("MATRIX_LINUX")),
+              (name: "binaries-linux", entries: matrix("MATRIX_BINARIES_LINUX")),
+          ]
+          var omitted: [String: [String]] = [:]
+          for input in inputs {
+              var complete: [[String: Any]] = []
+              for entry in input.entries {
+                  let path = entry["path"] as? String ?? ""
+                  let missing = missingDependencies(path)
+                  if missing.isEmpty {
                       complete.append(entry)
-              matrices[name] = complete
+                  } else {
+                      omitted[path] = missing
+                  }
+              }
+              writeOutput(input.name, complete)
+          }
 
-          output_lines = []
-          for name, entries in matrices.items():
-              encoded = json.dumps(entries, separators=(',', ':'))
-              output_lines.append(f'{name}={encoded}')
-          output_text = '\n'.join(output_lines) + '\n'
-          if 'GITHUB_OUTPUT' in os.environ:
-              with open(os.environ['GITHUB_OUTPUT'], 'a', encoding='utf-8') as output:
-                  output.write(output_text)
-          else:
-              print(output_text, end='')
-
-          if omitted:
-              lines = [
+          if !omitted.isEmpty {
+              var lines = [
                   "## Packages outside this mirror's buildable closure",
-                  '',
-                  'These matrices omit a package only when the checkout does not contain',
-                  'its transitive local dependency closure, so SwiftPM would fail before',
-                  'compiling it. This happens on mirrors that intentionally omit private',
-                  'package trees; the complete Cairn checkout is unaffected.',
-                  '',
+                  "",
+                  "These matrices omit a package only when the checkout does not contain",
+                  "its transitive local dependency closure, so SwiftPM would fail before",
+                  "compiling it. This happens on mirrors that intentionally omit private",
+                  "package trees; the complete Cairn checkout is unaffected.",
+                  "",
               ]
-              for package in sorted(omitted):
-                  missing = '`, `'.join(omitted[package])
-                  lines.append(f'- `{package}`: missing `{missing}`')
-              report = '\n'.join(lines) + '\n'
-              print(report, end='')
-              if 'GITHUB_STEP_SUMMARY' in os.environ:
-                  with open(os.environ['GITHUB_STEP_SUMMARY'], 'a',
-                            encoding='utf-8') as summary:
-                      summary.write(report + '\n')
-          PY
+              for package in omitted.keys.sorted() {
+                  let missing = omitted[package]?.joined(separator: "`, `") ?? ""
+                  lines.append("- `\(package)`: missing `\(missing)`")
+              }
+              let report = lines.joined(separator: "\n") + "\n"
+              print(report, terminator: "")
+              if let summaryPath = ProcessInfo.processInfo
+                  .environment["GITHUB_STEP_SUMMARY"] {
+                  appendFile(at: summaryPath, report + "\n")
+              }
+          }
+          SWIFT
+          trap 'rm -f .ci-filter-matrix.swift' EXIT
+          swift .ci-filter-matrix.swift
 
   linux:
     name: Linux ${{ matrix.pkg.name }} (${{ matrix.pkg.arch }})
     needs: detect
-    if: needs.detect.outputs.linux != '[]'
+    if: needs.detect.result == 'success' && needs.detect.outputs.linux != '[]'
     runs-on: ${{ matrix.pkg.runner }}
     container: swift:6.4.2-noble
     timeout-minutes: 90
@@ -209,7 +257,7 @@ jobs:
   binaries-linux:
     name: ${{ matrix.bin.product }} (Linux ${{ matrix.bin.arch }})
     needs: detect
-    if: needs.detect.outputs.binaries-linux != '[]'
+    if: needs.detect.result == 'success' && needs.detect.outputs.binaries-linux != '[]'
     runs-on: ${{ matrix.bin.runner }}
     container: swift:6.4.2-noble
     timeout-minutes: 60
@@ -251,7 +299,9 @@ jobs:
   # check points at. It runs even when legs fail or are skipped. An empty
   # matrix skips its whole job and reads as pass, but detection itself must
   # succeed: otherwise both matrices are skipped and a detection failure
-  # would otherwise masquerade as a green no-op run.
+  # would otherwise masquerade as a green no-op run. A non-empty matrix whose
+  # job nevertheless reports skipped is also a failure: skipped is only a
+  # valid verdict for the deliberate no-work case.
   ci:
     name: ci
     needs: [detect, linux, binaries-linux]
@@ -263,7 +313,9 @@ jobs:
         env:
           DETECT: ${{ needs.detect.result }}
           LINUX: ${{ needs.linux.result }}
+          LINUX_MATRIX: ${{ needs.detect.outputs.linux }}
           BINARIES_LINUX: ${{ needs.binaries-linux.result }}
+          BINARIES_LINUX_MATRIX: ${{ needs.detect.outputs.binaries-linux }}
         run: |
           set -u
           failed=0
@@ -271,14 +323,28 @@ jobs:
           if [ "$DETECT" != success ]; then
             failed=1
           fi
-          for leg in linux:$LINUX binaries-linux:$BINARIES_LINUX; do
-            result=${leg##*:}
-            echo "$leg"
+
+          check_matrix_leg() {
+            name=$1
+            result=$2
+            matrix=$3
+            echo "$name:$result"
             case "$result" in
-              success|skipped) ;;
+              success) ;;
+              skipped)
+                if [ "$matrix" != '[]' ]; then
+                  echo "$name was skipped despite a non-empty matrix" >&2
+                  failed=1
+                fi
+                ;;
               *) failed=1 ;;
             esac
-          done
+          }
+
+          check_matrix_leg linux "$LINUX" "$LINUX_MATRIX"
+          check_matrix_leg binaries-linux "$BINARIES_LINUX" \
+            "$BINARIES_LINUX_MATRIX"
+
           if [ "$failed" -ne 0 ]; then
             echo "detection or a matrix leg did not complete successfully" >&2
             exit 1
