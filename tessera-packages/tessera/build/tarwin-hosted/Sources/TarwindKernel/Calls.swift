@@ -326,6 +326,89 @@ extension CallContext: ThreadControlContext {
   func setTlsBase(_ base: UInt64) { process.tlsBases[threadID] = base }
 }
 
+extension CallContext: ThreadObjectContext {
+  /// Pin across the body exactly as the provider contract requires; the
+  /// registration table keeps the object alive regardless, but the pin is
+  /// what orders the read against a concurrent close of the last handle.
+  func withThread<R>(
+    named: UInt64, need: UInt64, _ body: (UnsafePointer<ObjectHeader>) -> R
+  ) -> ObjectLookup<R> {
+    switch process.handleReader.pinWithinEpoch(named, kind: TarwinKind.thread, need: need) {
+    case .invalidHandle: return .invalidHandle
+    case .wrongType: return .wrongType
+    case .accessDenied: return .accessDenied
+    case .found(let grant):
+      let value = body(grant.header)
+      grant.drop { state.retired.append($0) }
+      return .value(value)
+    }
+  }
+}
+
+extension CallContext: CurrentThreadContext {
+  /// The serialized harness already holds the kernel lock for the whole
+  /// dispatch, which subsumes the job, process and table writer locks the
+  /// lane contract calls out. Thread zero is the bootstrap context: it has
+  /// no thread object and therefore no current handle.
+  func withCaller<R>(
+    _ body: (inout ProcessExecution, borrowing JobTree, UInt64) -> R
+  ) -> R? {
+    guard threadID != 0 else { return nil }
+    return body(&process.execution.pointee, state.jobTree.pointee, threadID)
+  }
+}
+
+extension CallContext: ThreadManagementContext {
+  /// Validation order mirrors the lane contract: state first (a terminated
+  /// thread refuses everything), then policy caps, then entitlement, then
+  /// the scheduler application itself. Threads never cross processes, so the
+  /// target always belongs to the caller's own process — the registration
+  /// lookup is still authoritative because a handle can outlive its thread.
+  func applyThread(named: UInt64, need: UInt64, operation: ThreadOperation) -> ThreadApplyLookup {
+    switch process.handleReader.pinWithinEpoch(named, kind: TarwinKind.thread, need: need) {
+    case .invalidHandle: return .invalidHandle
+    case .wrongType: return .wrongType
+    case .accessDenied: return .accessDenied
+    case .found(let grant):
+      let koid = grant.header.pointee.koid
+      grant.drop { state.retired.append($0) }
+      guard let registration = state.threadObjects[koid], !registration.terminated,
+        let target = state.processes[registration.process]
+      else { return .applied(.badState) }
+      switch operation {
+      case .kill:
+        // No unwinding in either termination path: kill is exit without a
+        // chosen code. Machine-thread teardown is the hosted seam's part;
+        // the lane lifecycle stop is what join observes.
+        state.exitThread(koid, code: 0)
+        return .applied(.ok)
+      case .setQos(let qos):
+        guard let limits = state.jobTree.pointee.policy(target.execution.pointee.job),
+          qos <= UInt32(limits.maxQos)
+        else { return .applied(.denied) }
+        if qos == 5, !target.hasRealtimeSchedulingGrant { return .applied(.notEntitled) }
+        guard state.schedulerHeart.reclassify(koid, qos: UInt8(qos), now: state.now().monotonic)
+        else { return .applied(.badState) }
+        registration.qos = qos
+        registration.realtimePolicy = nil
+        return .applied(.ok)
+      case .setRealtime(let period, let computation, let constraint):
+        guard target.hasRealtimeSchedulingGrant else { return .applied(.notEntitled) }
+        // Jobs carry no realtime reservation cap in the current policy model;
+        // the enforced admission is the cluster total inside the heart.
+        guard state.schedulerHeart.reclassifyDeadline(
+          koid, budget: computation, period: period, deadline: constraint,
+          now: state.now().monotonic,
+          jobUsedPpb: 0, jobLimitPpb: 1_000_000_000, entitled: true)
+        else { return .applied(.denied) }
+        registration.qos = 5
+        registration.realtimePolicy = (period, computation, constraint)
+        return .applied(.ok)
+      }
+    }
+  }
+}
+
 private func memoryCalls(for context: CallContext) -> MemorySyncCalls<HostedMemoryCallContext> {
   MemorySyncCalls(HostedMemoryCallContext(state: context.state, process: context.process, owner: context.id))
 }
@@ -347,6 +430,9 @@ struct KernelCalls: CallProvider {
     if let count = SplitWaitCalls(context: context).argumentCount(for: n) { return count }
     if n == TarwinCall.threadSleep { return 1 }
     if let count = ThreadControlCalls(context: context).argumentCount(for: n) { return count }
+    if let count = ThreadCalls(context: context).argumentCount(for: n) { return count }
+    if let count = ThreadCurrentCalls(context: context).argumentCount(for: n) { return count }
+    if let count = ThreadManagementCalls(context: context).argumentCount(for: n) { return count }
     if let count = ThreadSpawnCalls(context: context).argumentCount(for: n) { return count }
     if let count = ThreadExitCalls(context: context).argumentCount(for: n) { return count }
     if let count = ProcessExitCalls(context: context).argumentCount(for: n) { return count }
@@ -387,6 +473,12 @@ struct KernelCalls: CallProvider {
     }
     var control = ThreadControlCalls(context: context)
     if control.argumentCount(for: n) != nil { return control.invoke(number: n, words: words) }
+    var threadObject = ThreadCalls(context: context)
+    if threadObject.argumentCount(for: n) != nil { return threadObject.invoke(number: n, words: words) }
+    var threadCurrent = ThreadCurrentCalls(context: context)
+    if threadCurrent.argumentCount(for: n) != nil { return threadCurrent.invoke(number: n, words: words) }
+    var management = ThreadManagementCalls(context: context)
+    if management.argumentCount(for: n) != nil { return management.invoke(number: n, words: words) }
     var spawn = ThreadSpawnCalls(context: context)
     if spawn.argumentCount(for: n) != nil { return spawn.invoke(number: n, words: words) }
     var exit = ThreadExitCalls(context: context)

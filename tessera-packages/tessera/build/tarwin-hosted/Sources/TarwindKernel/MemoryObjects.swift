@@ -94,7 +94,7 @@ extension KernelState {
     }
     let stored = arena.store(consume header)
     headers.append(stored)
-    guard memoryComposition.bind(koid: stored.pointee.koid, object: object, resizable: false)
+    guard memoryComposition.bind(koid: stored.pointee.koid, object: object, options: 0)
     else {
       headers.removeAll { $0 == stored }
       if stored.pointee.release() == .destroy { retired.append(UnsafePointer(stored)) }

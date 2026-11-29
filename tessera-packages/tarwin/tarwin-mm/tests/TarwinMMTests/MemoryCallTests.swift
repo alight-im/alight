@@ -193,6 +193,15 @@ final class MemoryCallTests: XCTestCase {
     let contiguous = invoke(&provider, TarwinCall.memoryCreate, [8192, 2])
     XCTAssertEqual(contiguous.status, 0)
     XCTAssertNotEqual(contiguous.first, 0)
+    let discardableStorage = HarnessStorage()
+    guard let discardableContext = discardableStorage.makeContext() else {
+      XCTFail("discardable context")
+      return
+    }
+    var discardableProvider = MemorySyncCalls(discardableContext)
+    let discardableContiguous = invoke(&discardableProvider, TarwinCall.memoryCreate, [4096, 2 | 8])
+    XCTAssertEqual(discardableContiguous.status, 0)
+    XCTAssertEqual(invoke(&discardableProvider, TarwinCall.memoryLock, [discardableContiguous.first]).status, 0)
     if let koid = context.koidByHandle[contiguous.first],
       let object = context.memory.object(forKoid: koid),
       let info = context.memory.objects.info(object)
@@ -810,6 +819,17 @@ final class MemoryCallTests: XCTestCase {
       return
     }
     XCTAssertEqual(infoU32(sharedInfo, 16), 2)
+    let cowContiguous = invoke(&provider, TarwinCall.memorySlice, [contiguous.first, 0, 4096, 1])
+    XCTAssertEqual(cowContiguous.status, 0)
+    guard let cowKoid = context.koidByHandle[cowContiguous.first],
+      let cowInfo = context.memory.memoryInfo(cowKoid),
+      let contiguousKoid = context.koidByHandle[contiguous.first]
+    else {
+      XCTFail("copy-on-write contiguous info")
+      return
+    }
+    XCTAssertEqual(infoU32(cowInfo, 16), 0)
+    XCTAssertEqual(infoU64(cowInfo, 32), contiguousKoid)
   }
 
   private func infoU32(_ bytes: [UInt8], _ at: Int) -> UInt32 {

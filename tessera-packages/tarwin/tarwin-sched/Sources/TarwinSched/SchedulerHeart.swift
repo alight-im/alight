@@ -129,6 +129,24 @@ public struct SchedulerHeart<Machine: SchedulerMachine>: ~Copyable {
     cpu.propagateQoS(id, to: inherited, now: now)
   }
 
+  /// Base-class mutation never dispatches on its own: selection observes the
+  /// new class at the next natural decision point, exactly like a priority
+  /// change arriving between quanta.
+  @discardableResult
+  public mutating func reclassify(_ id: UInt64, qos: UInt8, now: UInt64) -> Bool {
+    cpu.reclassify(id, qos: qos, now: now)
+  }
+
+  @discardableResult
+  public mutating func reclassifyDeadline(
+    _ id: UInt64, budget: UInt64, period: UInt64, deadline: UInt64, now: UInt64,
+    jobUsedPpb: UInt64, jobLimitPpb: UInt64, entitled: Bool
+  ) -> Bool {
+    cpu.reclassifyDeadline(
+      id, budget: budget, period: period, deadline: deadline, now: now,
+      jobUsedPpb: jobUsedPpb, jobLimitPpb: jobLimitPpb, entitled: entitled)
+  }
+
   public mutating func nextSliceEnd(now: UInt64) -> UInt64? {
     cpu.nextSliceEnd(now: now)
   }
