@@ -87,9 +87,9 @@ func signedProbeImage(machine: UInt16, identity: ProbeIdentity) -> [UInt8]? {
   }
 
   // The loader-record directory: two explicit RELR slots, two authenticated
-  // slots and one function import. Import slots live in the image's sealed
-  // `.tirimport` area; the GPU table is present only to carry its required
-  // zero entry count.
+  // slots, one function import and one runtime entry. Their slots live in
+  // the image's sealed `.tirimport` area; the GPU table is present only to
+  // carry its required zero entry count.
   let relative = little(UInt64(dataAt + 0x100), 8) + little(UInt64(dataAt + 0x108), 8)
   let authenticated =
     little(UInt64(dataAt + 0x200), 8) + little(firstTag, 4)
@@ -97,8 +97,11 @@ func signedProbeImage(machine: UInt16, identity: ProbeIdentity) -> [UInt8]? {
   let functionImport =
     little(UInt64(dataAt + 0x10), 8) + [0, 1] + [UInt8](repeating: 0, count: 16)
     + little(firstTag, 4) + text("ProbeLib") + text("entry")
-  let tables = [relative, authenticated, functionImport, [], [], [], little(0, 4), []]
-  let counts: [UInt64] = [2, 2, 1, 0, 0, 0, 1, 0]
+  // Runtime entry 0x0050 (a memory operation of TVISA section 12.2): the
+  // first runtime slot follows the function-import slots in `.tirimport`.
+  let runtime = little(UInt64(dataAt + 0x18), 8) + little(0x0050, 2)
+  let tables = [relative, authenticated, functionImport, runtime, [], [], little(0, 4), []]
+  let counts: [UInt64] = [2, 2, 1, 1, 0, 0, 1, 0]
   let total = 144 + tables.reduce(0) { $0 + $1.count }
   var directory = little(0x3144_4c54, 4) + little(1, 2) + little(8, 2) + little(UInt64(total), 4)
     + little(0, 4)
@@ -141,13 +144,13 @@ func signedProbeImage(machine: UInt16, identity: ProbeIdentity) -> [UInt8]? {
   }
   program(0, 1, 5, codeAt, codeAt, code.count, imagePage(machine))
   program(1, 1, 6, dataAt, dataAt, dataBytes, imagePage(machine))
-  program(2, 0x6474_e552, 4, dataAt, dataAt, 0x18, 8)
+  program(2, 0x6474_e552, 4, dataAt, dataAt, 0x20, 8)
   program(3, 4, 4, notesAt, 0, notes.count, 4)
   put(code, codeAt)
   // Original words of the relocation slots: RVAs that become virtual
-  // addresses when the image's load bias is added. The import slot starts
-  // zero; binding installs the resolved address itself.
-  put(little(1, 4) + little(0, 4) + little(0, 4) + little(0, 4), dataAt)
+  // addresses when the image's load bias is added. Import and runtime slots
+  // start zero; binding installs their resolved addresses itself.
+  put(little(1, 4) + little(0, 4) + little(1, 4) + little(0, 4), dataAt)
   put(little(UInt64(codeAt), 8), dataAt + 0x100)
   put(little(UInt64(codeAt + 4), 8), dataAt + 0x108)
   put(little(UInt64(codeAt + 0x10), 8), dataAt + 0x200)
@@ -163,7 +166,7 @@ func signedProbeImage(machine: UInt16, identity: ProbeIdentity) -> [UInt8]? {
       + little(0, 8) + little(alignment, 8) + little(0, 8), sectionsAt + index * 64)
   }
   section(1, 1, 1, 6, codeAt, codeAt, code.count, 16)
-  section(2, 13, 1, 3, dataAt, dataAt, 0x18, 8)
+  section(2, 13, 1, 3, dataAt, dataAt, 0x20, 8)
   section(3, 7, 1, 3, dataAt + 0x100, dataAt + 0x100, 0x110, 8)
   section(4, 24, 7, 0, 0, notesAt, notes.count, 4)
   section(5, 38, 1, 0, 0, directoryAt, directory.count, 8)
