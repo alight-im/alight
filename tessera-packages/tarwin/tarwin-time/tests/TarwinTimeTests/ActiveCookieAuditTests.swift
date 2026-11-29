@@ -82,12 +82,10 @@ final class ActiveCookieAuditPerformanceTests: XCTestCase {
     let now = try XCTUnwrap(clock.read(counter: 0))
     var slots = Array(repeating: TimerSlot(), count: 65_536)
     slots.withUnsafeMutableBufferPointer { storage in
-      guard var queue = OneShotTimers(
-        storage: storage, identity: 92, domain: .boot, wakesSystem: false)
-      else { XCTFail("queue refused"); return }
+      let box = QueueBox(storage: storage, identity: 92, domain: .boot, wakesSystem: false)
       var keys: [TimerKey] = []
       for i in 0..<16 {
-        guard let key = queue.arm(
+        guard let key = box.queue.arm(
           deadline: 1_000_000_000 + UInt64(i) * 991,
           at: now, tolerance: .strict, cookie: UInt64(i + 1))
         else { XCTFail("arm refused"); return }
@@ -97,18 +95,18 @@ final class ActiveCookieAuditPerformanceTests: XCTestCase {
       measure {
         for _ in 0..<1_024 {
           var seen = 0
-          queue.forEachActiveCookie { _ in seen += 1 }
+          box.queue.forEachActiveCookie { _ in seen += 1 }
           XCTAssertEqual(seen, 16)
-          XCTAssertTrue(queue.cancel(keys[0]))
+          XCTAssertTrue(box.queue.cancel(keys[0]))
           generation &+= 1
-          guard let key = queue.arm(
+          guard let key = box.queue.arm(
             deadline: 1_000_000_000 + generation * 991,
             at: now, tolerance: .strict, cookie: 1)
           else { XCTFail("rearm refused"); return }
           keys[0] = key
         }
       }
-      XCTAssertEqual(queue.count, 16)
+      XCTAssertEqual(box.queue.count, 16)
     }
   }
 }

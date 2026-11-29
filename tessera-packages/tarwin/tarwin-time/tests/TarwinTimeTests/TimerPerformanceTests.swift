@@ -1,6 +1,24 @@
 import TarwinTime
 import XCTest
 
+
+/// Reference-type box around the noncopyable timer queue so the escaping
+/// `measure` closure captures only the box. Capturing the queue itself trips
+/// noncopyable-capture verification in the compiler.
+final class QueueBox {
+  var queue: OneShotTimers
+
+  init(
+    storage: UnsafeMutableBufferPointer<TimerSlot>, identity: UInt64, domain: TimerDomain,
+    wakesSystem: Bool = true
+  ) {
+    guard let constructed = OneShotTimers(
+      storage: storage, identity: identity, domain: domain, wakesSystem: wakesSystem)
+    else { fatalError("queue refused") }
+    queue = constructed
+  }
+}
+
 final class TimerPerformanceTests: XCTestCase {
   /// Steady-state indexed-heap cancel/rearm operations with every one of the
   /// queue's 4,096 slots occupied. Half of the timers carry wake-source marks,
@@ -12,35 +30,35 @@ final class TimerPerformanceTests: XCTestCase {
     let now = try XCTUnwrap(clock.read(counter: 0))
     var slots = Array(repeating: TimerSlot(), count: 4_096)
     slots.withUnsafeMutableBufferPointer { storage in
-      guard var queue = OneShotTimers(
-        storage: storage, identity: 1, domain: .boot, wakesSystem: true)
-      else { XCTFail("queue refused"); return }
+      let box = QueueBox(
+        storage: storage, identity: 1, domain: .boot)
+      // `queue` is the box property: `measure` captures only the box.
       for i in 0..<3_072 {
-        XCTAssertNotNil(queue.arm(
+        XCTAssertNotNil(box.queue.arm(
           deadline: 1_000_000_000 + UInt64(i) * 1_507,
           at: now, tolerance: .strict, cookie: UInt64(i + 1), wakeSource: i % 2 == 0))
       }
       var keys = [TimerKey?](repeating: nil, count: 1_024)
       for i in 0..<1_024 {
-        keys[i] = queue.arm(
+        keys[i] = box.queue.arm(
           deadline: 2_000_000_000 + UInt64(i) * 1_307,
           at: now, tolerance: .strict, cookie: UInt64(3_073 + i), wakeSource: i % 2 == 1)
         XCTAssertNotNil(keys[i])
       }
-      XCTAssertEqual(queue.count, 4_096)
+      XCTAssertEqual(box.queue.count, 4_096)
 
       var generation = UInt64(0)
       measure {
         for i in 0..<1_024 {
-          if let key = keys[i] { _ = queue.cancel(key) }
+          if let key = keys[i] { _ = box.queue.cancel(key) }
           generation &+= 1
-          keys[i] = queue.arm(
+          keys[i] = box.queue.arm(
             deadline: 2_000_000_000 + generation * 1_307 + UInt64((i * 37) % 101),
             at: now, tolerance: .strict, cookie: UInt64(3_073 + i),
             wakeSource: (i + Int(generation & 1)) % 2 == 0)
         }
       }
-      XCTAssertEqual(queue.count, 4_096)
+      XCTAssertEqual(box.queue.count, 4_096)
     }
   }
 
@@ -52,18 +70,18 @@ final class TimerPerformanceTests: XCTestCase {
     let now = try XCTUnwrap(clock.read(counter: 0))
     var slots = Array(repeating: TimerSlot(), count: 4_096)
     slots.withUnsafeMutableBufferPointer { storage in
-      guard var queue = OneShotTimers(
-        storage: storage, identity: 2, domain: .boot, wakesSystem: true)
-      else { XCTFail("queue refused"); return }
+      let box = QueueBox(
+        storage: storage, identity: 2, domain: .boot)
+      // `queue` is the box property: `measure` captures only the box.
       for i in 0..<4_096 {
-        XCTAssertNotNil(queue.arm(
+        XCTAssertNotNil(box.queue.arm(
           deadline: 1_000_000_000 + UInt64(i) * 1_507,
           at: now, tolerance: .strict, cookie: UInt64(i + 1), wakeSource: i % 2 == 0))
       }
       var observed = TimerWakePlan.none
       measure {
         for _ in 0..<1_024 {
-          observed = queue.nextWake(clock: clock, counter: 0, preparingSleep: true)
+          observed = box.queue.nextWake(clock: clock, counter: 0, preparingSleep: true)
         }
       }
       XCTAssertEqual(observed, .atBoot(1_000_000_000))
@@ -77,18 +95,18 @@ final class TimerPerformanceTests: XCTestCase {
     let now = try XCTUnwrap(clock.read(counter: 0))
     var slots = Array(repeating: TimerSlot(), count: 4_096)
     slots.withUnsafeMutableBufferPointer { storage in
-      guard var queue = OneShotTimers(
-        storage: storage, identity: 9, domain: .monotonic, wakesSystem: true)
-      else { XCTFail("queue refused"); return }
+      let box = QueueBox(
+        storage: storage, identity: 9, domain: .monotonic)
+      // `queue` is the box property: `measure` captures only the box.
       for i in 0..<4_096 {
-        XCTAssertNotNil(queue.arm(
+        XCTAssertNotNil(box.queue.arm(
           deadline: 1_000_000_000 + UInt64(i) * 1_507,
           at: now, tolerance: .strict, cookie: UInt64(i + 1), wakeSource: i == 4_095))
       }
       var observed = TimerSleepAdmission.admissible
       measure {
         for _ in 0..<1_024 {
-          observed = queue.systemSleepAdmission
+          observed = box.queue.systemSleepAdmission
         }
       }
       XCTAssertEqual(observed, .refuseMonotonicWakeSource)
@@ -105,33 +123,33 @@ final class TimerPerformanceTests: XCTestCase {
     let now = try XCTUnwrap(clock.read(counter: 0))
     var slots = Array(repeating: TimerSlot(), count: 4_096)
     slots.withUnsafeMutableBufferPointer { storage in
-      guard var queue = OneShotTimers(
-        storage: storage, identity: 3, domain: .boot, wakesSystem: true)
-      else { XCTFail("queue refused"); return }
+      let box = QueueBox(
+        storage: storage, identity: 3, domain: .boot)
+      // `queue` is the box property: `measure` captures only the box.
       for i in 0..<3_072 {
-        XCTAssertNotNil(queue.arm(
+        XCTAssertNotNil(box.queue.arm(
           deadline: 1_000_000_000 + UInt64(i) * 1_507,
           at: now, tolerance: .strict, cookie: UInt64(i + 1), wakeSource: i % 3 == 0))
       }
       var keys = [TimerKey?](repeating: nil, count: 1_024)
       for i in 0..<1_024 {
-        keys[i] = queue.arm(
+        keys[i] = box.queue.arm(
           deadline: 2_000_000_000 + UInt64(i) * 1_307,
           at: now, tolerance: .strict, cookie: UInt64(3_073 + i), wakeSource: i % 2 == 0)
         XCTAssertNotNil(keys[i])
       }
-      XCTAssertEqual(queue.count, 4_096)
+      XCTAssertEqual(box.queue.count, 4_096)
 
       var generation = UInt64(1)
       measure {
         for i in 0..<1_024 {
           if let key = keys[i] {
-            _ = queue.setWakeSource(key, (i + Int(generation & 1)) % 2 == 0)
+            _ = box.queue.setWakeSource(key, (i + Int(generation & 1)) % 2 == 0)
           }
         }
         generation &+= 1
       }
-      XCTAssertEqual(queue.count, 4_096)
+      XCTAssertEqual(box.queue.count, 4_096)
     }
   }
 
@@ -191,15 +209,15 @@ final class TimerPerformanceTests: XCTestCase {
     let now = try XCTUnwrap(clock.read(counter: 0))
     var slots = Array(repeating: TimerSlot(), count: 4_096)
     slots.withUnsafeMutableBufferPointer { storage in
-      guard var queue = OneShotTimers(
-        storage: storage, identity: 4, domain: .boot, wakesSystem: true)
-      else { XCTFail("queue refused"); return }
+      let box = QueueBox(
+        storage: storage, identity: 4, domain: .boot)
+      // `queue` is the box property: `measure` captures only the box.
       for i in 0..<4_096 {
-        XCTAssertNotNil(queue.armPeriodic(
+        XCTAssertNotNil(box.queue.armPeriodic(
           first: 1_000_000_000 + UInt64(i) * 1_000, period: 1_000,
           at: now, tolerance: .strict, cookie: UInt64(i + 1), wakeSource: i % 2 == 0))
       }
-      XCTAssertEqual(queue.count, 4_096)
+      XCTAssertEqual(box.queue.count, 4_096)
 
       var counter = UInt64(0)
       var expirations = UInt64(0)
@@ -210,13 +228,13 @@ final class TimerPerformanceTests: XCTestCase {
             XCTFail("clock sample overflowed")
             return
           }
-          if let expiry = queue.takeExpiration(at: sample) {
+          if let expiry = box.queue.takeExpiration(at: sample) {
             expirations += expiry.expirations
           }
         }
       }
       XCTAssertGreaterThan(expirations, 0)
-      XCTAssertEqual(queue.count, 4_096)
+      XCTAssertEqual(box.queue.count, 4_096)
     }
   }
 

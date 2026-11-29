@@ -94,14 +94,16 @@ final class DeepClockPageTests: XCTestCase {
   func testTimePageReadBenchmark() throws {
     let bytes = UnsafeMutableRawBufferPointer.allocate(byteCount: 16_384, alignment: 16_384)
     defer { bytes.deallocate() }
-    guard let clock = makeClock(bytes: bytes, start: try XCTUnwrap(start())) else {
+    guard var clock = makeClock(bytes: bytes, start: try XCTUnwrap(start())) else {
       XCTFail("clock refused")
       return
     }
     var observed = UInt64(0)
-    measure {
-      for _ in 0..<1_024 {
-        observed &+= clock.read(counter: { 100 })?.monotonic ?? 0
+    withUnsafeMutablePointer(to: &clock) { clockPointer in
+      measure {
+        for _ in 0..<1_024 {
+          observed &+= clockPointer.pointee.read(counter: { 100 })?.monotonic ?? 0
+        }
       }
     }
     XCTAssertNotEqual(observed, 0)

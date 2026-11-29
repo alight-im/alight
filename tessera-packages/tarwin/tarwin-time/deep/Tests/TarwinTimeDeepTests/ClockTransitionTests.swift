@@ -184,13 +184,17 @@ final class DeepClockTransitionTests: XCTestCase {
             tolerance: .strict, cookie: UInt64(i + 1)))
       }
       var observed = 0
-      measure {
-        for _ in 0..<1_024 {
-          if let refresh = deepRefreshLaneAfterClockPublication(
-            clock: clock, lane: &lane, hardware: &hardware),
-            case .armed(_, let changed, _) = refresh.comparator
-          {
-            observed &+= changed ? 1 : 0
+      withUnsafeMutablePointer(to: &clock) { clockPointer in
+        withUnsafeMutablePointer(to: &lane) { lanePointer in
+          measure {
+            for _ in 0..<1_024 {
+              if let refresh = deepRefreshLaneAfterClockPublication(
+                clock: clockPointer.pointee, lane: &lanePointer.pointee, hardware: &hardware),
+                case .armed(_, let changed, _) = refresh.comparator
+              {
+                observed &+= changed ? 1 : 0
+              }
+            }
           }
         }
       }

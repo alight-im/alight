@@ -144,11 +144,13 @@ final class DeepRemoteKickTests: XCTestCase {
           lane.publishDeadlineSource(
             source, publication: .windowEnd(10_000 + UInt64(token) * 19)))
       }
-      measure {
-        for _ in 0..<1_024 {
-          XCTAssertEqual(
-            deepRemoteComparatorNeed(clock: clock, lane: lane, counter: 0).action,
-            .program(counter: 10_190))
+      withUnsafeMutablePointer(to: &lane) { lanePointer in
+        measure {
+          for _ in 0..<1_024 {
+            XCTAssertEqual(
+              deepRemoteComparatorNeed(clock: clock, lane: lanePointer.pointee, counter: 0).action,
+              .program(counter: 10_190))
+          }
         }
       }
     }
