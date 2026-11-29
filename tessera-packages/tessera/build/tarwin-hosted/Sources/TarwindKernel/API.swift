@@ -51,6 +51,8 @@ public struct TarwinCallRegisters {
 public enum CallOutcome {
   case completed(CallResult)
   case blocked(TarwindContinuationID)
+  /// Process.exit was accepted; the trap path must not resume the caller.
+  case stopped
 }
 
 /// Registered kernel-process memory; task memory needs a separate pinned-copy backend.

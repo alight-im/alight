@@ -40,6 +40,9 @@ final class KernelState: @unchecked Sendable {
   var exceptionService: HostExceptionPort?
   var exceptionPorts: [TarwindProcessID: HostExceptionPort] = [:]
   var processes: [TarwindProcessID: KernelProcess] = [:]
+  var processObjects: [UInt64: TarwindProcessID] = [:]
+  let rootJobHeader: UnsafeMutablePointer<ObjectHeader>
+  let jobTree: UnsafeMutablePointer<JobTree>
   var eventObjects: [UInt64: UnsafeMutablePointer<EventEndpoints>] = [:]
   var channelObjects: [UInt64: UnsafeMutablePointer<ChannelPair>] = [:]
   var portObjects: [UInt64: UnsafeMutablePointer<PortObject>] = [:]
@@ -81,6 +84,22 @@ final class KernelState: @unchecked Sendable {
     }
     schedulerHeart = SchedulerHeart(now: 0, identity: 1, machine: HostedSchedulerMachine())
     host.bootStage("objects")
+    guard let rootJob = ObjectHeader(
+      source: source, ownerJob: 0, kind: TarwinKind.job,
+      maximumRights: TarwinRights.defaultCreated)
+    else { throw TarwindError.unavailable }
+    rootJobHeader = arena.store(consume rootJob)
+    headers.append(rootJobHeader)
+    let rootLimits = JobLimits(
+      processes: 64, threadsPerProcess: 256, handlesPerProcess: 256,
+      footprint: 1 << 30, cpuShare: 1_000, maxQos: 5, jetsamBand: 6,
+      ioRank: 255, entitlements: .max, denials: 0, killOnClose: false)
+    guard let tree = JobTree(
+      jobs: arena.initialized(JobNode(), count: 64),
+      members: arena.initialized(JobMember(), count: 64),
+      root: rootJobHeader.pointee, limits: rootLimits)
+    else { throw TarwindError.unavailable }
+    jobTree = arena.store(consume tree)
     host.bootStage("syscalls")
     host.bootStage("storage")
     dataVolume = try openDataVolume(path: config.diskPath)
@@ -158,7 +177,21 @@ final class KernelState: @unchecked Sendable {
       }
       nextProcess += 1
       let id = TarwindProcessID(value: nextProcess)
-      processes[id] = KernelProcess(name: name, arena: arena, salt: UInt8(truncatingIfNeeded: nextProcess))
+      guard let header = ObjectHeader(
+        source: source, ownerJob: jobTree.pointee.root.id, kind: TarwinKind.process,
+        maximumRights: TarwinRights.defaultCreated)
+      else { return TarwindProcessID(value: 0) }
+      let stored = arena.store(consume header)
+      guard let process = KernelProcess(
+        name: name, arena: arena, salt: UInt8(truncatingIfNeeded: nextProcess),
+        processHeader: stored, job: jobTree.pointee.root, tree: jobTree.pointee)
+      else {
+        if stored.pointee.release() == .destroy { retired.append(UnsafePointer(stored)) }
+        return TarwindProcessID(value: 0)
+      }
+      headers.append(stored)
+      processes[id] = process
+      processObjects[stored.pointee.koid] = id
       return id
     }
   }
@@ -232,27 +265,34 @@ final class KernelState: @unchecked Sendable {
     guard stopped else { return }
     registration.terminated = true
     registration.exitCode = code
-    let header = registration.header
-    _ = header.pointee.updateSignals(clear: 0, set: TarwinSignal.terminated)
-    notify(UnsafePointer(header))
-    if header.pointee.release() == .destroy { retired.append(UnsafePointer(header)) }
+    _ = process.execution.pointee.stopped(
+      thread, code: code, tree: jobTree.pointee,
+      notify: { notify($0) }, retire: { retired.append($0) })
+    synchronizeFootprint(process)
+    cleanupProcessIfReady(registration.process)
   }
 
   func fault(process: TarwindProcessID, kind: HostException.Kind, code: UInt64, address: UInt64, pc: UInt64) {
     let removed = lock.withLock { () -> Bool in
-      guard let record = processes.removeValue(forKey: process) else { return false }
-      record.network.policy.removeApp(record.networkAppID)
-      record.networkDecisions.removeAll()
-      let exit = TaskExit(.crashed, code: Int64(bitPattern: code))
-      let waitsForProcess = pending.values.filter { $0.process == process }
-      for wait in waitsForProcess {
-        _ = queue(for: wait).pointee.finish(wait.ticket, reason: .cancelled, change: { changed($0) })
+      guard let record = processes[process] else { return false }
+      _ = record.execution.pointee.requestExit(
+        TaskExit(.crashed, code: Int64(bitPattern: code)), tree: jobTree.pointee, stop: { _ in })
+      // A fatal task exception has already stopped the machine task as a unit.
+      // Account every joined logical thread stopped; individual machine-thread
+      // teardown is neither possible nor required before task termination.
+      let crashedThreads = threadObjects.filter { $0.value.process == process }.map { ($0.key, $0.value) }
+      for (thread, registration) in crashedThreads where !registration.terminated {
+        _ = schedulerHeart.remove(thread, now: now().monotonic)
+        registration.terminated = true
+        registration.exitCode = Int64(bitPattern: code)
+        _ = record.execution.pointee.stopped(
+          thread, code: Int64(bitPattern: code), tree: jobTree.pointee,
+          notify: { notify($0) }, retire: { retired.append($0) })
       }
-      record.table.pointee.drain(retire: { retired.append($0) })
-      for socket in Array(sockets.values) where socket.process == process { closeSocket(socket) }
-      exceptionPorts.removeValue(forKey: process)
+      synchronizeFootprint(record)
+      cleanupProcessIfReady(process)
       drainRetired()
-      return exit.reason == .crashed
+      return processes[process] == nil
     }
     if removed {
       host.console("process \(process.value) exception \(kind) code=\(code) address=\(address) pc=\(pc); terminated")
