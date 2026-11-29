@@ -37,6 +37,14 @@ public protocol ThreadCreationContext {
   /// leaves alignment, overflow and overlap validation exact.
   var userRange: Range<UInt64> { get }
 
+  /// Copy the initial thread control block at `address` once into the
+  /// provider's kernel scratch. `destination` is exactly TVISA's 64-byte
+  /// control block. False is the user-memory fault/refusal outcome; no user
+  /// address is ever dereferenced directly.
+  mutating func readThreadControlBlock(
+    at address: UInt64, into destination: UnsafeMutableRawBufferPointer
+  ) -> Bool
+
   mutating func createThread(_ launch: ThreadLaunch) -> ThreadCreateOutcome
   /// Resolve in the caller's table with exact Thread type and Manage, prove
   /// that the object belongs to the caller's process, then make a created
@@ -46,6 +54,24 @@ public protocol ThreadCreationContext {
 
 extension ThreadCreationContext {
   public var userRange: Range<UInt64> { 0..<UInt64.max }
+
+  /// Composition and conformance models without a user-memory model present
+  /// the least restrictive valid initial block. A production user-memory
+  /// context must override this with its fault-recoverable copy, as
+  /// `KernelTaskContext` does; the default exists so a model that never
+  /// claims to model memory does not have to invent one.
+  // Invariant: `destination` is exactly the provider's 64-byte scratch when
+  // the call succeeds; every byte written is inside it.
+  public mutating func readThreadControlBlock(
+    at address: UInt64, into destination: UnsafeMutableRawBufferPointer
+  ) -> Bool {
+    guard destination.count == 64 else { return false }
+    for index in 0..<64 { unsafe destination[index] = 0 }
+    for index in 0..<8 {
+      unsafe destination[index] = UInt8(truncatingIfNeeded: address >> UInt64(index * 8))
+    }
+    return true
+  }
 }
 
 private func userSpanInRange(
@@ -60,6 +86,17 @@ private func userSpanInRange(
 
 private func rangesOverlap(_ left: Range<UInt64>, _ right: Range<UInt64>) -> Bool {
   left.lowerBound < right.upperBound && right.lowerBound < left.upperBound
+}
+
+// Invariant: `bytes` is the 64-byte control-block scratch whose count the
+// caller established; offsets 0, 48 and 56 plus eight therefore remain inside
+// it. The wire encoding is little endian on every Tarwin architecture.
+private func controlBlockWord(_ bytes: UnsafeRawBufferPointer, at offset: Int) -> UInt64 {
+  var value: UInt64 = 0
+  for index in 0..<8 {
+    unsafe value |= UInt64(bytes[offset + index]) << UInt64(index * 8)
+  }
+  return value
 }
 
 /// The Thread.create input geometry Tarwin §11.3 and TVISA §19 make exact.
@@ -130,6 +167,25 @@ public struct ThreadCreationCalls<C: ThreadCreationContext>: CallProvider {
       entry: words[0], argument: words[1], stackBase: words[2], stackSize: words[3],
       threadControlBlock: words[4]),
       threadCreateGeometryAdmissible(launch, userRange: context.userRange)
+    else { return Self.error(1) }
+    // Copy the fixed block once, then validate the immutable snapshot. The
+    // self pointer and reserved words are the only contents TVISA makes
+    // kernel-checkable creation input; the runtime-owned words may be any
+    // bit pattern their layout owners admit.
+    var controlBlock = InlineArray<64, UInt8>(repeating: 0)
+    let copied = withUnsafeMutableBytes(of: &controlBlock) { raw in
+      unsafe context.readThreadControlBlock(at: launch.threadControlBlock, into: raw)
+    }
+    guard copied else { return Self.error(1) }
+    let initial = withUnsafeBytes(of: &controlBlock) { raw in
+      unsafe (
+        selfAddress: controlBlockWord(raw, at: 0),
+        reserved48: controlBlockWord(raw, at: 48),
+        reserved56: controlBlockWord(raw, at: 56)
+      )
+    }
+    guard initial.selfAddress == launch.threadControlBlock,
+      initial.reserved48 == 0, initial.reserved56 == 0
     else { return Self.error(1) }
     switch context.createThread(launch) {
     case .created(let handle): return CallResult(first: handle)
