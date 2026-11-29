@@ -103,7 +103,10 @@ final class CallContext: HandleCallContext, EventNamespace, ChannelCreateContext
   }
   func newHeader(kind: UInt32, rights: UInt64) -> UnsafeMutablePointer<ObjectHeader>? {
     guard state.headers.count < 1024,
-      let header = ObjectHeader(source: state.source, ownerJob: 1, kind: kind, maximumRights: rights) else { return nil }
+      let header = ObjectHeader(
+        source: state.source, ownerJob: process.execution.pointee.job.id,
+        kind: kind, maximumRights: rights)
+    else { return nil }
     let stored = state.arena.store(consume header)
     state.headers.append(stored)
     return stored
@@ -261,7 +264,10 @@ struct KernelCalls: CallProvider {
     if let count = ObjectWaitCalls(context: context).argumentCount(for: n) { return count }
     if let count = SplitWaitCalls(context: context).argumentCount(for: n) { return count }
     if let count = ThreadSpawnCalls(context: context).argumentCount(for: n) { return count }
-    return ThreadExitCalls(context: context).argumentCount(for: n)
+    if let count = ThreadExitCalls(context: context).argumentCount(for: n) { return count }
+    if let count = ProcessExitCalls(context: context).argumentCount(for: n) { return count }
+    if let count = ProcessControlCalls(context: context).argumentCount(for: n) { return count }
+    return JobControlCalls(context: context).argumentCount(for: n)
   }
   func copyUserWords(from: UInt64, into: UnsafeMutableBufferPointer<UInt64>) -> Bool {
     context.readWords(from: from, into: into)
@@ -294,6 +300,12 @@ struct KernelCalls: CallProvider {
     if spawn.argumentCount(for: n) != nil { return spawn.invoke(number: n, words: words) }
     var exit = ThreadExitCalls(context: context)
     if exit.argumentCount(for: n) != nil { return exit.invoke(number: n, words: words) }
+    var processExit = ProcessExitCalls(context: context)
+    if processExit.argumentCount(for: n) != nil { return processExit.invoke(number: n, words: words) }
+    var processControl = ProcessControlCalls(context: context)
+    if processControl.argumentCount(for: n) != nil { return processControl.invoke(number: n, words: words) }
+    var jobControl = JobControlCalls(context: context)
+    if jobControl.argumentCount(for: n) != nil { return jobControl.invoke(number: n, words: words) }
     let result: SplitWaitResult
     if n == TarwinCall.portWait { result = context.beginHostedPortWait(words) }
     else if n == TarwinCall.objectWait { result = ObjectWaitCalls(context: context).begin(number: n, words: words) }
@@ -330,7 +342,8 @@ extension KernelState {
     usedSlots.remove(slot)
     switch result {
     case .returned(let result): return finish(result)
-    case .stopCaller, .terminateBadOrigin: return finish(failure(23))
+    case .stopCaller: return .stopped
+    case .terminateBadOrigin: return finish(failure(23))
     }
   }
 }

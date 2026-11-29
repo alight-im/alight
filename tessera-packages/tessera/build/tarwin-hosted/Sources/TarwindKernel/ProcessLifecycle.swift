@@ -1,0 +1,165 @@
+import TarwinObject
+import TarwinObjectCalls
+
+extension KernelState {
+  /// Ask a process to exit and stop every joined logical thread. Thread stop
+  /// requests are collected while the lifecycle contract is mutated, then acted
+  /// on without re-entering that contract.
+  @discardableResult
+  func requestProcessExit(_ process: TarwindProcessID, cause: TaskExit) -> Bool {
+    guard let record = processes[process] else { return false }
+    var stops: [UInt64] = []
+    guard record.execution.pointee.requestExit(cause, tree: jobTree.pointee, stop: { stops.append($0) })
+    else { return false }
+    let code = record.execution.pointee.exit?.code ?? 0
+    for thread in stops { exitThread(thread, code: code) }
+    cleanupProcessIfReady(process)
+    return true
+  }
+
+  func stopProcessMember(_ member: ProcessKey) {
+    guard let process = processObjects[member.id] else { return }
+    _ = requestProcessExit(process, cause: TaskExit(.jobKilled, code: 0))
+  }
+
+  /// The lifecycle table is the spec authority for thread count and process
+  /// phase. When it reaches cleanup, drain the hosted public table as well,
+  /// publish TERMINATED once, detach job accounting and drop the kernel's
+  /// process-object reference. User handles keep the object alive beyond this.
+  func cleanupProcessIfReady(_ process: TarwindProcessID) {
+    guard let record = processes[process], record.execution.pointee.exit != nil,
+      record.execution.pointee.threadCount == 0
+    else { return }
+    guard record.execution.pointee.beginCleanup(
+      invalidate: { invalidate($0, process: process) },
+      retire: { retired.append($0) })
+    else { return }
+    record.table.pointee.drain(
+      invalidate: { invalidate($0, process: process) },
+      retire: { retired.append($0) })
+    record.hosted?.terminateTask()
+    guard record.execution.pointee.finishCleanup(
+      tree: jobTree.pointee, notify: { notify($0) })
+    else { return }
+    record.network.policy.removeApp(record.networkAppID)
+    record.networkDecisions.removeAll()
+    for socket in Array(sockets.values) where socket.process == process { closeSocket(socket) }
+    exceptionPorts.removeValue(forKey: process)
+    processObjects.removeValue(forKey: record.processHeader.pointee.koid)
+    processes.removeValue(forKey: process)
+    if record.processHeader.pointee.release() == .destroy {
+      retired.append(UnsafePointer(record.processHeader))
+    }
+  }
+
+  /// Keep job memory accounting synchronized with the hosted address-space's
+  /// exact charged footprint. Increases are quota-checked; decreases always
+  /// succeed for a live member.
+  func synchronizeFootprint(_ record: KernelProcess) {
+    guard let hosted = record.hosted else { return }
+    _ = jobTree.pointee.resizeFootprint(
+      record.execution.pointee.member, to: hosted.space.footprint)
+  }
+}
+
+extension HostedTaskInstance {
+  func setThreadsSuspended(_ suspended: Bool) -> Bool {
+    var ok = true
+    for thread in threads.keys {
+      let status = command(suspended ? .suspendThread(id: thread) : .resumeThread(id: thread))
+      ok = ok && status == 0
+    }
+    return ok
+  }
+
+  func terminateTask() {
+    _ = command(.terminate)
+  }
+}
+
+extension CallContext: ExitingProcessContext {
+  func withExitingCaller(
+    _ body: (inout ProcessExecution, borrowing JobTree, (UInt64) -> Void) -> Bool
+  ) -> Bool? {
+    var stops: [UInt64] = []
+    let accepted = body(&process.execution.pointee, state.jobTree.pointee) { stops.append($0) }
+    if accepted {
+      let code = process.execution.pointee.exit?.code ?? 0
+      for thread in stops { state.exitThread(thread, code: code) }
+      state.cleanupProcessIfReady(id)
+    }
+    return accepted
+  }
+}
+
+extension CallContext: ProcessControlContext {
+  func withProcess<R>(
+    named: UInt64, need: UInt64,
+    _ body: (inout ProcessExecution, borrowing JobTree, (UInt64) -> Void) -> R
+  ) -> ObjectLookup<R> {
+    switch process.table.pointee.reader.pinWithinEpoch(named, kind: TarwinKind.process, need: need) {
+    case .invalidHandle: return .invalidHandle
+    case .wrongType: return .wrongType
+    case .accessDenied: return .accessDenied
+    case .found(let grant):
+      let koid = grant.header.pointee.koid
+      grant.drop { state.retired.append($0) }
+      guard let targetID = state.processObjects[koid], let target = state.processes[targetID]
+      else { return .invalidHandle }
+      let before = target.execution.pointee.phase
+      var stops: [UInt64] = []
+      let value = body(&target.execution.pointee, state.jobTree.pointee) { stops.append($0) }
+      let after = target.execution.pointee.phase
+      if before != .suspended, after == .suspended, let hosted = target.hosted {
+        _ = hosted.setThreadsSuspended(true)
+      } else if before == .suspended, after != .suspended, let hosted = target.hosted {
+        _ = hosted.setThreadsSuspended(false)
+      }
+      if !stops.isEmpty {
+        let code = target.execution.pointee.exit?.code ?? 0
+        for thread in stops { state.exitThread(thread, code: code) }
+        state.cleanupProcessIfReady(targetID)
+      }
+      return .value(value)
+    }
+  }
+}
+
+extension CallContext: JobControlContext {
+  func withJob<R>(
+    named: UInt64, need: UInt64,
+    _ body: (JobKey, inout JobTree, inout HandleTable, (ProcessKey) -> Void) -> R
+  ) -> ObjectLookup<R> {
+    switch process.table.pointee.reader.pinWithinEpoch(named, kind: TarwinKind.job, need: need) {
+    case .invalidHandle: return .invalidHandle
+    case .wrongType: return .wrongType
+    case .accessDenied: return .accessDenied
+    case .found(let grant):
+      let koid = grant.header.pointee.koid
+      grant.drop { state.retired.append($0) }
+      guard let key = state.jobTree.pointee.key(ofKoid: koid) else { return .invalidHandle }
+      var members: [ProcessKey] = []
+      let value = body(key, &state.jobTree.pointee, &process.table.pointee) { members.append($0) }
+      for member in members { state.stopProcessMember(member) }
+      return .value(value)
+    }
+  }
+
+  func mintJob(ownerJob: UInt64) -> UnsafePointer<ObjectHeader>? {
+    guard state.headers.count < 1024,
+      let header = ObjectHeader(
+        source: state.source, ownerJob: ownerJob, kind: TarwinKind.job,
+        maximumRights: TarwinRights.defaultCreated)
+    else { return nil }
+    let stored = state.arena.store(consume header)
+    state.headers.append(stored)
+    return UnsafePointer(stored)
+  }
+
+  func unmint(_ header: UnsafePointer<ObjectHeader>) {
+    if let index = state.headers.firstIndex(where: { $0.pointee.koid == header.pointee.koid }) {
+      state.headers.remove(at: index)
+    }
+    if header.pointee.release() == .destroy { state.retired.append(header) }
+  }
+}

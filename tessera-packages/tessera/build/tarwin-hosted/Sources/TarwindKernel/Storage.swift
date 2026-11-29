@@ -47,16 +47,40 @@ final class KernelProcess {
   var hosted: HostedTaskInstance?
   var hasRealtimeSchedulingGrant = false
   let name: String
+  /// Object identity and spec lifecycle state. The public handle table remains
+  /// separate in this hosted composition; cleanup drains both tables, and the
+  /// lifecycle table carries the ProcessExecution contract state.
+  let processHeader: UnsafeMutablePointer<ObjectHeader>
+  let execution: UnsafeMutablePointer<ProcessExecution>
   let table: UnsafeMutablePointer<HandleTable>
   var buffers: [TarwindKernelBuffer] = []
-  init(name: String, arena: Arena, salt: UInt8) {
+  init?(
+    name: String, arena: Arena, salt: UInt8,
+    processHeader: UnsafeMutablePointer<ObjectHeader>, job: JobKey, tree: borrowing JobTree
+  ) {
     self.name = name
+    self.processHeader = processHeader
     let cells = arena.uninitialized(HandleCell.self, count: 256)
-    table = arena.store(HandleTable(storage: cells, salt: salt)!)
+    guard let publicTable = HandleTable(storage: cells, salt: salt) else { return nil }
+    table = arena.store(consume publicTable)
     self.cells = cells
+    let threadSlots = arena.initialized(ThreadSlot(), count: 256)
+    let lifecycleCells = arena.uninitialized(HandleCell.self, count: 1)
+    guard let lifecycle = ProcessExecution(
+      header: UnsafePointer(processHeader), job: job, tree: tree,
+      slots: threadSlots, cells: lifecycleCells, salt: salt,
+      initialMap: processHeader.pointee.koid)
+    else { return nil }
+    execution = arena.store(consume lifecycle)
+    self.lifecycleCells = lifecycleCells
   }
   private let cells: UnsafeMutableBufferPointer<HandleCell>
-  deinit { table.pointee.drain { _ in }; cells.deinitialize() }
+  private var lifecycleCells: UnsafeMutableBufferPointer<HandleCell>?
+  deinit {
+    table.pointee.drain { _ in }
+    cells.deinitialize()
+    lifecycleCells?.deinitialize()
+  }
   func span(_ address: UInt64, count: UInt64) -> UnsafeMutableRawBufferPointer? {
     if count == 0 { return .init(start: nil, count: 0) }
     for buffer in buffers where address >= buffer.address {
