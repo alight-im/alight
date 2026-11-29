@@ -523,6 +523,31 @@ final class NetPumpSessionTests: XCTestCase {
     feedInbound(pump, seq: 71, dsn: serverIdsn, payload: payload, at: 5)
     XCTAssertEqual(pump.readSession(session, upTo: 100), [])
   }
+
+  func testTokenLookupRejectsAmbiguousOrDeadSessions() {
+    let pump = NetPump(capacity: 4)
+    let one = pump.addSession(MpSession(
+      role: .responder, localKey: serverKey, peerKey: clientKey, entropy: 1))
+    let two = pump.addSession(MpSession(
+      role: .responder, localKey: serverKey, peerKey: clientKey &+ 1, entropy: 2))
+    let path1 = TcpPath(
+      local: [192, 0, 2, 2], remote: [192, 0, 2, 1],
+      localPort: 80, remotePort: 5000, mtu: 1500)!
+    let path2 = TcpPath(
+      local: [192, 0, 2, 2], remote: [192, 0, 2, 1],
+      localPort: 80, remotePort: 5001, mtu: 1500)!
+    let c1 = pump.add(TcpConnection(path: path1, initialSequence: 100, receiveBytes: 4096)!)!
+    let c2 = pump.add(TcpConnection(path: path2, initialSequence: 200, receiveBytes: 4096)!)!
+    XCTAssertTrue(pump.attachSubflow(session: one, connection: c1, subflow: 1, mss: 1000))
+    let token = mptcpToken(serverKey, sha256: TarwinNet.sha256)
+    XCTAssertEqual(pump.sessionKeys(forToken: token)?.peerKey, clientKey)
+    XCTAssertTrue(pump.attachSubflow(session: two, connection: c2, subflow: 1, mss: 1000))
+    XCTAssertNil(pump.sessionKeys(forToken: token))
+    XCTAssertTrue(pump.detachSubflow(session: two, connection: c2))
+    XCTAssertEqual(pump.sessionKeys(forToken: token)?.peerKey, clientKey)
+    pump.removeSession(one)
+    XCTAssertNil(pump.sessionKeys(forToken: token))
+  }
 }
 
 // MARK: - passive adoption
@@ -793,6 +818,60 @@ final class NetPumpAdoptionTests: XCTestCase {
     guard let connectionId = acceptedId else { return XCTFail("no accept") }
     XCTAssertNil(pump.sessionFor(connection: connectionId))
   }
+
+  func testJoinWhoseSessionDisappearsIsResetWithoutAccepting() {
+    let pump = NetPump(capacity: 8)
+    pump.automaticSessions = true
+    _ = pump.addListener(makeListener())
+    let replies = Sink()
+    var accepted: [UInt64] = []
+    XCTAssertTrue(pump.inputListening(
+      capableSyn(), path: outPath(), interface: 7, epoch: 9, at: 100,
+      permit: { _ in true }, initial: { (77, nil) }, canPromote: { true },
+      accept: { first, _ in accepted.append(first) }, publish: { replies.publish($0) }))
+    XCTAssertTrue(pump.inputListening(
+      capableAck(ack: 78), path: outPath(), interface: 7, epoch: 9, at: 200,
+      permit: { _ in true }, initial: { (77, nil) }, canPromote: { true },
+      accept: { first, _ in accepted.append(first) }, publish: { replies.publish($0) }))
+    guard let first = accepted.first, let session = pump.sessionFor(connection: first)
+    else { return XCTFail("no session") }
+    var origin = MpSession(role: .initiator, localKey: clientKey, peerKey: serverKey, entropy: 9)
+    let (join, _) = origin.joinInitiator()
+    let clientPath = TcpPath(
+      local: [192, 0, 2, 1], remote: [192, 0, 2, 2],
+      localPort: 81, remotePort: 0x8144, mtu: 1500)!
+    let serverPath = TcpPath(
+      local: [192, 0, 2, 2], remote: [192, 0, 2, 1],
+      localPort: 0x8144, remotePort: 81, mtu: 1500)!
+    var client = TcpConnection(
+      path: clientPath, initialSequence: 3000, receiveBytes: 4096, multipathJoin: join)!
+    var sent: [[UInt8]] = []
+    XCTAssertTrue(client.connect(at: 201) { sent.append($0); return true })
+    replies.packets.removeAll()
+    XCTAssertTrue(pump.inputListening(
+      tcpSegment(sent.removeFirst())!, path: serverPath, interface: 7, epoch: 9, at: 202,
+      permit: { _ in true }, initial: { (77, nil) }, canPromote: { true },
+      accept: { first, _ in accepted.append(first) }, publish: { replies.publish($0) }))
+    guard let synAck = replies.packets.first.flatMap({ tcpSegment($0.bytes) })
+    else { return XCTFail("no JOIN SYN/ACK") }
+    XCTAssertTrue(client.input(synAck, at: 203) { _ in true })
+    XCTAssertTrue(client.pump(at: 204) { sent.append($0); return true })
+    pump.removeSession(session)
+    XCTAssertTrue(pump.inputListening(
+      tcpSegment(sent.removeFirst())!, path: serverPath, interface: 7, epoch: 9, at: 205,
+      permit: { _ in true }, initial: { (77, nil) }, canPromote: { true },
+      accept: { first, _ in accepted.append(first) }, publish: { _ in false }))
+    XCTAssertEqual(accepted, [first])
+    XCTAssertNotNil(pump.nextDeadline())
+    replies.packets.removeAll()
+    pump.expire(at: 206) { replies.publish($0) }
+    guard let reset = replies.packets.first.flatMap({ tcpSegment($0.bytes) }),
+      let option = reset.options.multipath.first(where: { $0.subtype == 8 }),
+      let reason = MpTcpRst.decode(option.body)
+    else { return XCTFail("no retried JOIN reset") }
+    XCTAssertEqual(reset.flags & 4, 4)
+    XCTAssertEqual(reason.reason, 1)
+  }
 }
 
 // MARK: - pump-level multi-subflow e2e
@@ -887,11 +966,12 @@ final class NetPumpJoinAdoptionTests: XCTestCase {
     }
     _ = client2.pump(at: 8) { wirebox.clientToServer.append($0); return true }
     serverInput(9)
-    XCTAssertEqual(accepted.count, 2)
+    XCTAssertEqual(accepted.count, 1)
 
     // adoption truth: both server connections bind the SAME session
     guard let first = pump.sessionFor(connection: accepted[0]),
-      let second = pump.sessionFor(connection: accepted[1])
+      let joined = pump.sessionConnections(first).first(where: { $0 != accepted[0] }),
+      let second = pump.sessionFor(connection: joined)
     else { return XCTFail("adoption missing") }
     XCTAssertEqual(first, second)
 
@@ -1380,23 +1460,16 @@ final class NetPumpDuplexE2ETests: XCTestCase {
       var serverToClient: [NetEgress] = []
     }
     let wirebox = Wire()
-    let serverPump = NetPump(capacity: 16)
-    serverPump.automaticSessions = true
+    let serverWorker = NetWorker(
+      capacity: 16, interface: 7, epoch: 9, entropy: { (0x1234_5678, nil) })
+    let serverPump = serverWorker.pump
     let clientPump = NetPump(capacity: 16)
     clientPump.automaticSessions = true
 
-    let listener = TcpListener(
-      serverEntitled: true, local: serverIp, port: 80, interface: 7, epoch: 9,
-      backlog: 8, receiveBytes: 65536,
-      multipathKeys: { self.serverKey },
-      multipathJoin: (
-        lookup: { token in
-          token == self.serverToken ? (localKey: self.serverKey, peerKey: self.clientKey) : nil
-        },
-        nonce: { 0x1234_5678 },
-        addressId: 1
-      ))!
-    _ = serverPump.addListener(listener)
+    XCTAssertTrue(serverWorker.createEndpoint(koid: 1))
+    XCTAssertNil(serverWorker.listenEndpoint(
+      1, local: serverIp, port: 80, backlog: 8, receiveBytes: 65536,
+      entitlements: NetWorker.networkServer, multipathKeys: { self.serverKey }))
 
     var serverAccepted: [UInt64] = []
     func deliverClientToServer(_ at: UInt64) {
@@ -1474,7 +1547,8 @@ final class NetPumpDuplexE2ETests: XCTestCase {
     _ = clientPump.pump(clientConn2, at: 203) { e in wirebox.clientToServer.append(e); return true }
     deliverClientToServer(204)
     var joinRounds: UInt64 = 0
-    while (serverAccepted.count < 2 || clientPump.sessionFor(connection: clientConn2) != clientSession),
+    while (serverPump.sessionConnections(serverSession).count < 2
+      || clientPump.sessionFor(connection: clientConn2) != clientSession),
       joinRounds < 40
     {
       joinRounds += 1
@@ -1483,14 +1557,12 @@ final class NetPumpDuplexE2ETests: XCTestCase {
       deliverClientToServer(300 + joinRounds * 1000)
       deliverServerToClient(301 + joinRounds * 1000)
     }
-    if serverAccepted.count != 2 {
-      // trace: what did the wire actually carry?
-      print("DBG accepted \(serverAccepted.count) client2 state \(clientPump.state(of: clientConn2) as Any)")
-      XCTFail("join never completed")
-      return
-    }
-    // both server connections bind the SAME session, both client too
-    XCTAssertEqual(serverPump.sessionFor(connection: serverAccepted[1]), serverSession)
+    let serverConnections = serverPump.sessionConnections(serverSession)
+    guard serverConnections.count == 2,
+      let serverJoined = serverConnections.first(where: { $0 != serverAccepted[0] })
+    else { return XCTFail("join never completed") }
+    XCTAssertEqual(serverAccepted.count, 1)
+    XCTAssertEqual(serverPump.sessionFor(connection: serverJoined), serverSession)
     XCTAssertEqual(clientPump.sessionFor(connection: clientConn2), clientSession)
 
     // bidirectional spread: exceed the first subflow's initial window,
@@ -1532,7 +1604,7 @@ final class NetPumpDuplexE2ETests: XCTestCase {
       deliverClientToServer(t)
       // inputWire normally pumps owed ACKs immediately; these tests use
       // the lower-level segment input and must perform that step explicitly.
-      for connection in serverAccepted {
+      for connection in serverPump.sessionConnections(serverSession) {
         _ = serverPump.pump(connection, at: t) { e in wirebox.serverToClient.append(e); return true }
       }
       deliverServerToClient(t + 1)
@@ -1571,7 +1643,7 @@ final class NetPumpDuplexE2ETests: XCTestCase {
       resets.append($0)
       return true
     }
-    guard let reset = resets.first(where: { $0.connection == serverAccepted[1] }),
+    guard let reset = resets.first(where: { $0.connection == serverJoined }),
       let resetSegment = tcpSegment(reset.bytes),
       let option = resetSegment.options.multipath.first(where: { $0.subtype == 6 }),
       let failure = MpFail.decode(option.body)

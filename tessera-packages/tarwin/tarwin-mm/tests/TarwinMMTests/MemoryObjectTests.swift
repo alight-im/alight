@@ -185,13 +185,15 @@ private func withMemorySpace(
     let discarded = space.discardVolatile(parent)
     byte[0] = 0
     let readProtected = space.read(parent, offset: 4096, into: output)
-    #expect(cloneWrite && discarded == 1 && readProtected && byte[0] == 0xa5)
+    #expect(cloneWrite && discarded == 0 && readProtected && byte[0] == 0xa5)
     let firstDestroyed = space.destroy(first)
     let stillDenied = space.write(parent, offset: 4096, from: input)
     let secondDestroyed = space.destroy(second)
     let allowedAfterRetirement = space.write(parent, offset: 4096, from: input)
+    let discardedAfterRetirement = space.discardVolatile(parent)
     let cloneDestroyed = space.destroy(clone)
     #expect(firstDestroyed && !stillDenied && secondDestroyed && allowedAfterRetirement && cloneDestroyed)
+    #expect(discardedAfterRetirement == 2)
   }
 }
 

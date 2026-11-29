@@ -3,6 +3,81 @@ import Testing
 
 @testable import Tarboot
 
+@Test func firmwareTreeUsesItsDescriptorExtentWithoutAnImplicitSizeLimit() {
+  let length = (32 << 20) + 4096
+  let memory = UnsafeMutableRawPointer.allocate(byteCount: length, alignment: 4096)
+  defer { memory.deallocate() }
+  memory.initializeMemory(as: UInt8.self, repeating: 0, count: 72)
+  let bytes = UnsafeMutableRawBufferPointer(start: memory, count: 72)
+  func put(_ value: UInt32, at offset: Int) {
+    for i in 0..<4 { bytes[offset + i] = UInt8(truncatingIfNeeded: value >> (24 - 8 * i)) }
+  }
+  put(0xd00d_feed, at: 0)
+  put(UInt32(length), at: 4)
+  put(56, at: 8)
+  put(72, at: 12)
+  put(40, at: 16)
+  put(17, at: 20)
+  put(16, at: 24)
+  put(16, at: 36)
+  put(1, at: 56)
+  put(2, at: 64)
+  put(9, at: 68)
+  let base = UInt64(UInt(bitPattern: memory))
+  let locations = FirmwareTableLocations(rsdp: 0, deviceTree: base, finalEvents: 0)
+  for (regionSize, expected) in [(length, true), (length - 1, false)] {
+    let regions = [FirmwareRegion(base: base, length: UInt64(regionSize), type: 4, attributes: 0)]
+    let result = regions.withUnsafeBufferPointer { inspectFirmwareTables(locations, in: $0) }
+    #expect((result != nil) == expected)
+    if let result { #expect(result.treeBytes == UInt64(length)) }
+  }
+}
+
+@Test func acpiDiscoveryAcceptsMoreThan4096Entries() {
+  let count = 4097
+  let xsdt = 40
+  let xsdtSize = 36 + 8 * count
+  let other = xsdt + xsdtSize
+  let fadt = other + 36
+  var storage = [UInt8](repeating: 0, count: fadt + 268)
+  storage.withUnsafeMutableBytes { bytes in
+    let base = UInt64(UInt(bitPattern: bytes.baseAddress!))
+    func put(_ value: UInt64, at offset: Int, size: Int) {
+      for i in 0..<size { bytes[offset + i] = UInt8(truncatingIfNeeded: value >> (8 * i)) }
+    }
+    func seal(_ offset: Int, length: Int, checksum: Int) {
+      bytes[offset + checksum] = 0
+      var sum: UInt8 = 0
+      for i in 0..<length { sum &+= bytes[offset + i] }
+      bytes[offset + checksum] = 0 &- sum
+    }
+    for (i, byte) in "RSD PTR ".utf8.enumerated() { bytes[i] = byte }
+    bytes[15] = 2
+    put(36, at: 20, size: 4)
+    put(base + UInt64(xsdt), at: 24, size: 8)
+    seal(0, length: 20, checksum: 8)
+    seal(0, length: 36, checksum: 32)
+    for (i, byte) in "XSDT".utf8.enumerated() { bytes[xsdt + i] = byte }
+    put(UInt64(xsdtSize), at: xsdt + 4, size: 4)
+    for i in 0..<count {
+      let child = i == count - 1 ? fadt : other
+      put(base + UInt64(child), at: xsdt + 36 + 8 * i, size: 8)
+    }
+    seal(xsdt, length: xsdtSize, checksum: 9)
+    for (i, byte) in "TEST".utf8.enumerated() { bytes[other + i] = byte }
+    put(36, at: other + 4, size: 4)
+    for (i, byte) in "FACP".utf8.enumerated() { bytes[fadt + i] = byte }
+    put(268, at: fadt + 4, size: 4)
+    bytes[fadt + 8] = 5
+    bytes[fadt + 129] = 1
+    bytes[fadt + 131] = 1
+    seal(fadt, length: 268, checksum: 9)
+    let locations = FirmwareTableLocations(rsdp: base, deviceTree: 0, finalEvents: 0)
+    let regions = [FirmwareRegion(base: base, length: UInt64(bytes.count), type: 9, attributes: 0)]
+    regions.withUnsafeBufferPointer { #expect(armPSCIConduit(locations, in: $0) == .smc) }
+  }
+}
+
 @Test func armPSCIRequiresValidFADTAndUnambiguousBootFlags() {
   var s = Bytes(data: Array(repeating: 0, count: 268))
   s.data.replaceSubrange(0..<4, with: "FACP".utf8)

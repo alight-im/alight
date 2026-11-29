@@ -79,8 +79,11 @@ within each section.
    automatic adoption, refreshes endpoint bindings before operations, and
    immediately services accepted session writes and closes. Ordinary TCP
    endpoints now offer or answer MP_CAPABLE with fresh worker entropy and
-   fall back to plain TCP for peers without it; passive MP_JOIN lookup
-   still needs worker integration. A backpressured
+   fall back to plain TCP for peers without it. Passive MP_JOIN resolves
+   live session tokens, refuses collisions, and attaches without creating
+   a second accepted endpoint; a session lost during the handshake gets a
+   retryable reset. Generating a replacement key on a token collision
+   remains open. A backpressured
    mapping arms a retry deadline while its full slice is writable; a
    smaller window does not cause a partial mapping write. Session
    zero-window probing and resegmentation after an MSS decrease remain

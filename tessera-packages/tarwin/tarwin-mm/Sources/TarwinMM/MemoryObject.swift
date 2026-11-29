@@ -1535,21 +1535,13 @@ public struct MemoryObjectSpace: ~Copyable {
       if objects[object].kind == .empty || objects[object].sealed
         || !objects[object].purge.isVolatile
       { continue }
-      if objects[object].kind == .contiguous {
-        var hasSealedPage = false
-        for page in 0..<objects[object].pages {
-          if entries[entryIndex(object, page: page)].writeSealReferences != 0 {
-            hasSealedPage = true
-            break
-          }
-        }
-        if hasSealedPage { continue }
-      }
+      if !fileBacked(object) && !canDiscardWholeObject(object) { continue }
       for page in 0..<objects[object].pages {
         let entry = entries[entryIndex(object, page: page)]
-        if entry.writeSealReferences == 0
-          && (entry.page >= 0 || entry.compressed != nil || entry.swapSlot >= 0 || entry.fileLease != 0)
-        {
+        if entry.writeSealReferences != 0 { continue }
+        if entry.page >= 0 && pages[entry.page].pins != 0 { continue }
+        if entry.fileLease != 0 && fileLeaseIsPinned(object, page: page) { continue }
+        if entry.page >= 0 || entry.compressed != nil || entry.swapSlot >= 0 || entry.fileLease != 0 {
           return MemoryObjectHandle(slot: object, generation: objects[object].generation)
         }
       }
@@ -1800,11 +1792,14 @@ public struct MemoryObjectSpace: ~Copyable {
     table: inout H,
     unpinFilePage: FilePageUnpin? = nil
   ) -> ReclaimMechanism {
-    if let victim = volatileReclaimCandidate(),
-      discardVolatile(
+    for object in objects.indices
+    where objects[object].kind != .empty && !objects[object].sealed && objects[object].purge.isVolatile {
+      let victim = MemoryObjectHandle(slot: object, generation: objects[object].generation)
+      if discardVolatile(
         victim, compressedPool: &pool, swapLedger: &ledger, unpinFilePage: unpinFilePage) > 0
-    {
-      return .purgeVolatile
+      {
+        return .purgeVolatile
+      }
     }
     if let candidate = compressionCandidate(coldThreshold: coldThreshold),
       let object = objectIndex(candidate.handle)
@@ -2535,6 +2530,18 @@ public struct MemoryObjectSpace: ~Copyable {
     return makeNonvolatile(&objects[object].purge)
   }
 
+  private func canDiscardWholeObject(_ object: Int) -> Bool {
+    for page in 0..<objects[object].pages {
+      let entry = entries[entryIndex(object, page: page)]
+      let backed = entry.page >= 0 || entry.compressed != nil || entry.swapSlot >= 0
+      if entry.writeSealReferences != 0 && (backed || objects[object].kind == .contiguous) {
+        return false
+      }
+      if entry.page >= 0 && pages[entry.page].pins != 0 { return false }
+    }
+    return true
+  }
+
   private func discardVolatileInternal(
     _ handle: MemoryObjectHandle,
     validateCompressed: (CompressedPage) -> Bool,
@@ -2572,6 +2579,9 @@ public struct MemoryObjectSpace: ~Copyable {
       if discarded != 0 { noteDiscard(&objects[object].purge) }
       return discarded
     }
+    // Discardable anonymous contents have one survival result: a loss must
+    // leave the entire object zero, not only its unpinned pages.
+    if !fileBacked(object) && !canDiscardWholeObject(object) { return 0 }
     for page in 0..<objects[object].pages {
       let entry = entries[entryIndex(object, page: page)]
       if entry.writeSealReferences != 0 { continue }

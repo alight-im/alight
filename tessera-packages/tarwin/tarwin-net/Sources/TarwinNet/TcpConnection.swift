@@ -918,6 +918,12 @@ public struct TcpConnection: ~Copyable {
     }
     return nil
   }
+  /// The session may disappear after a passive JOIN SYN passed lookup.
+  mutating func rejectUnattachedJoin() {
+    guard mpJoinPassive?.outcome == .joined else { return }
+    joinReplyPending = false
+    mpJoinRejectPending = true
+  }
   /// The handshake's key derivations once negotiated; composition feeds
   /// these to the token/idsn-indexed session layer.
   public var multipathHandshake: MpHandshake? { multipath }
