@@ -649,12 +649,19 @@ public final class NetPump {
   private func adoptMultipath(connectionId: UInt64) {
     guard connectionSession[connectionId] == nil else { return }
     let info = table.withConnection(connectionId) { conn in
-      (
+      let checksum: Bool
+      if case .capable(let negotiated) = conn.multipathOutcome {
+        checksum = negotiated
+      } else {
+        checksum = false
+      }
+      return (
         keys: conn.multipathSessionKeys,
         joinKeys: conn.multipathJoinSessionKeys,
         backup: conn.multipathJoinPeerBackup,
         passive: conn.multipathIsPassive,
-        mss: conn.effectiveMss
+        mss: conn.effectiveMss,
+        checksum: checksum
       )
     }
     guard let info else { return }
@@ -665,12 +672,13 @@ public final class NetPump {
       {
         let localIdsn = box.pipe.session.localIdsn
         let peerIdsn = box.pipe.session.peerIdsn
+        let checksum = box.pipe.session.checksumRequired
         let passive = info.passive
         let armed = table.withConnection(connectionId) { conn in
           let arm =
             passive
-            ? conn.armJoinedPassive(localIdsn: localIdsn, peerIdsn: peerIdsn)
-            : conn.armJoinedSubflow(localIdsn: localIdsn, peerIdsn: peerIdsn)
+            ? conn.armJoinedPassive(localIdsn: localIdsn, peerIdsn: peerIdsn, checksum: checksum)
+            : conn.armJoinedSubflow(localIdsn: localIdsn, peerIdsn: peerIdsn, checksum: checksum)
           return arm && conn.installScheduler()
         } ?? false
         guard armed else { return }
@@ -692,7 +700,7 @@ public final class NetPump {
     if let keys = info.keys {
       let session = MpSession(
         role: info.passive ? .responder : .initiator, localKey: keys.localKey,
-        peerKey: keys.peerKey, entropy: sessionEntropy())
+        peerKey: keys.peerKey, entropy: sessionEntropy(), checksumRequired: info.checksum)
       let sessionId = addSession(session)
       let armed = table.withConnection(connectionId) { conn in
         conn.installScheduler()

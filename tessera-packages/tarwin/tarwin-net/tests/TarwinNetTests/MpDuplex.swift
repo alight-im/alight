@@ -198,8 +198,8 @@ final class MpDuplexTests: XCTestCase {
     let serverIdsn = mptcpIdsn(serverKey, sha256: TarwinNet.sha256)
     XCTAssertTrue(client1.installScheduler())
     XCTAssertTrue(server1.installScheduler())
-    XCTAssertTrue(client2.armJoinedSubflow(localIdsn: clientIdsn, peerIdsn: serverIdsn))
-    XCTAssertTrue(server2.armJoinedPassive(localIdsn: serverIdsn, peerIdsn: clientIdsn))
+    XCTAssertTrue(client2.armJoinedSubflow(localIdsn: clientIdsn, peerIdsn: serverIdsn, checksum: false))
+    XCTAssertTrue(server2.armJoinedPassive(localIdsn: serverIdsn, peerIdsn: clientIdsn, checksum: false))
     XCTAssertTrue(client2.installScheduler())
     XCTAssertTrue(server2.installScheduler())
 

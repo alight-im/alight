@@ -348,15 +348,18 @@ public struct TcpConnection: ~Copyable {
   public init?(
     path: TcpPath, initialSequence: UInt32, receiveBytes: Int, retries: Int = 5,
     timestampOffset: UInt32? = nil, control: TcpControlLaw = .bbr,
-    multipathKey: UInt64? = nil, multipathJoin: MpJoinHandshake? = nil
+    multipathKey: UInt64? = nil, multipathRequireChecksum: Bool = false,
+    multipathJoin: MpJoinHandshake? = nil
   ) {
-    guard multipathKey == nil || multipathJoin == nil,
+    guard multipathKey == nil || multipathJoin == nil, !multipathRequireChecksum || multipathKey != nil,
       (1...1_048_576).contains(receiveBytes), (1...12).contains(retries),
       let window = TcpReceiveWindow(next: 0, capacity: receiveBytes, sackNegotiated: false)
     else { return nil }
     if control == .prague { prague = PragueControl(initialCwndSegments: 2) }
     if control == .bbr { bbr = BbrControl(mss: max(1, path.mss)) }
-    if let multipathKey { multipath = MpHandshake(key: multipathKey) }
+    if let multipathKey {
+      multipath = MpHandshake(key: multipathKey, requireChecksum: multipathRequireChecksum)
+    }
     mpJoin = multipathJoin
     mpSendBase = initialSequence &+ 1
     roundSeq = initialSequence
@@ -827,13 +830,13 @@ public struct TcpConnection: ~Copyable {
   /// subflow negotiated. Composition calls this right after the join
   /// handshake completes, before any data flows.
   @discardableResult
-  mutating func armJoinedSubflow(localIdsn: UInt64, peerIdsn: UInt64) -> Bool {
+  mutating func armJoinedSubflow(localIdsn: UInt64, peerIdsn: UInt64, checksum: Bool) -> Bool {
     guard mpSendIdsn == 0, mpJoin != nil else { return false }
     guard case .joined = mpJoin?.outcome else { return false }
     guard case .confirmed = joinConfirmation else { return false }
     mpSendIdsn = localIdsn
     mpRecvIdsn = peerIdsn
-    mpChecksum = false
+    mpChecksum = checksum
     mpRecvTip = peerIdsn
     mpSendAcked = localIdsn
     mpPlane = MpReceivePlane(idsn: peerIdsn)
@@ -843,11 +846,11 @@ public struct TcpConnection: ~Copyable {
   /// join proof before admission; composition knows the admission was a
   /// join from the SYN it demultiplexed and supplies session IDSns.
   @discardableResult
-  mutating func armJoinedPassive(localIdsn: UInt64, peerIdsn: UInt64) -> Bool {
+  mutating func armJoinedPassive(localIdsn: UInt64, peerIdsn: UInt64, checksum: Bool) -> Bool {
     guard mpSendIdsn == 0 else { return false }
     mpSendIdsn = localIdsn
     mpRecvIdsn = peerIdsn
-    mpChecksum = false
+    mpChecksum = checksum
     mpRecvTip = peerIdsn
     mpSendAcked = localIdsn
     mpPlane = MpReceivePlane(idsn: peerIdsn)
