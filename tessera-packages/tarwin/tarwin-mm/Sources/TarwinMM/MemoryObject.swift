@@ -240,19 +240,18 @@ public struct MemoryObjectSpace: ~Copyable {
     return true
   }
 
-  /// Total pins against one file-cache lease, including pins taken through
-  /// shared-slice entries. The scan is fixed-capacity and allocation-free.
-  private func fileLeasePinTotal(_ object: Int, page: Int) -> UInt64 {
-    var total = entries[entryIndex(object, page: page)].filePins
+  /// Whether a file-cache lease is pinned by its owner or a shared slice.
+  private func fileLeaseIsPinned(_ object: Int, page: Int) -> Bool {
+    if entries[entryIndex(object, page: page)].filePins != 0 { return true }
     for owner in objects.indices where objects[owner].kind != .empty {
       for ownerPage in 0..<objects[owner].pages {
         let entry = entries[entryIndex(owner, page: ownerPage)]
-        if entry.aliasObject == object && entry.aliasPage == page {
-          total += entry.filePins
+        if entry.aliasObject == object && entry.aliasPage == page && entry.filePins != 0 {
+          return true
         }
       }
     }
-    return total
+    return false
   }
 
   /// Whether shrinking `object` to `newCount` would cut underneath any shared
@@ -713,7 +712,7 @@ public struct MemoryObjectSpace: ~Copyable {
       let destination = entryIndex(slot, page: page)
       entries[destination] = MemoryObjectPage()
       if sourceEntry.filePins != 0
-        || (sourceEntry.fileLease != 0 && fileLeasePinTotal(location.object, page: location.page) != 0)
+        || (sourceEntry.fileLease != 0 && fileLeaseIsPinned(location.object, page: location.page))
       {
         rollbackClone(slot, before: page, dropCompressed: dropCompressed, dropSwap: dropSwap)
         return nil
@@ -991,7 +990,7 @@ public struct MemoryObjectSpace: ~Copyable {
       guard let location = backingLocation(object, page: page) else { return true }
       let entry = entries[location.index]
       if entry.fileLease != 0
-        && (fileLeasePinTotal(location.object, page: location.page) != 0 || unpinFilePage == nil)
+        && (fileLeaseIsPinned(location.object, page: location.page) || unpinFilePage == nil)
       { return true }
     }
     return false
@@ -2576,7 +2575,9 @@ public struct MemoryObjectSpace: ~Copyable {
     for page in 0..<objects[object].pages {
       let entry = entries[entryIndex(object, page: page)]
       if entry.writeSealReferences != 0 { continue }
-      if entry.fileLease != 0 && entry.filePins == 0 && unpinFilePage == nil { return 0 }
+      if entry.fileLease != 0 && !fileLeaseIsPinned(object, page: page) && unpinFilePage == nil {
+        return 0
+      }
       if let compressed = entry.compressed, !validateCompressed(compressed) { return 0 }
       if entry.swapSlot >= 0, !validateSwap(entry.swapSlot, entry.swapNonce) { return 0 }
     }
@@ -2586,7 +2587,7 @@ public struct MemoryObjectSpace: ~Copyable {
       let index = entryIndex(object, page: page)
       let entry = entries[index]
       if entry.writeSealReferences != 0 { continue }
-      if entry.fileLease != 0 && entry.filePins == 0, let unpinFilePage {
+      if entry.fileLease != 0 && !fileLeaseIsPinned(object, page: page), let unpinFilePage {
         unpinFilePage(entry.fileLease, entry.leaseDirty)
         entries[index] = MemoryObjectPage()
         discarded += 1
@@ -2707,7 +2708,7 @@ public struct MemoryObjectSpace: ~Copyable {
       guard let location = backingLocation(object, page: page) else { return false }
       let entry = entries[location.index]
       if entry.page >= 0 && pages[entry.page].pins != 0 { return false }
-      if entry.fileLease != 0 && fileLeasePinTotal(location.object, page: location.page) != 0 {
+      if entry.fileLease != 0 && fileLeaseIsPinned(location.object, page: location.page) {
         return false
       }
       if objects[object].kind == .shared && entry.writeSealReferences == .max { return false }

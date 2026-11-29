@@ -34,11 +34,12 @@ private func tlsExtent(_ base: UnsafeRawPointer?, _ count: Int) -> Range<UInt>? 
   for i in destinations.indices {
     let destination = destinations[i]
     guard destination.count >= size,
-      let range = tlsExtent(UnsafeRawPointer(destination.baseAddress), size),
+      let range = tlsExtent(UnsafeRawPointer(destination.baseAddress), destination.count),
       !range.overlaps(fileRange), !range.overlaps(imageRange), !range.overlaps(descriptorRange)
     else { return false }
     for j in destinations.indices where j < i {
-      guard let previous = tlsExtent(UnsafeRawPointer(destinations[j].baseAddress), size),
+      guard let previous = tlsExtent(
+        UnsafeRawPointer(destinations[j].baseAddress), destinations[j].count),
         !range.overlaps(previous) else { return false }
     }
   }

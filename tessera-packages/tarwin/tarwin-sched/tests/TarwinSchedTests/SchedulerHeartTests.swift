@@ -60,6 +60,64 @@ final class SchedulerHeartTests: XCTestCase {
     XCTAssertEqual(machine.events, [.save(3), .restore(1)])
   }
 
+  func testBlockedServiceResumesOnDonatedContext() throws {
+    let machine = Machine()
+    var heart = SchedulerHeart(now: 0, identity: 1, machine: machine)
+    XCTAssertTrue(heart.create(id: 1, qos: SchedClass.normal))
+    XCTAssertTrue(heart.create(id: 2, qos: SchedClass.background))
+    XCTAssertEqual(heart.wake(2, now: 0), .leftIdle(to: 2))
+    let waiting = try XCTUnwrap(heart.waitForService(10, now: 0))
+    XCTAssertEqual(heart.wake(1, now: 0), .leftIdle(to: 1))
+    let loan = try XCTUnwrap(heart.call(10, waiting: waiting.receiver, now: 100) { true })
+    XCTAssertEqual(heart.blockRunning(now: 200), .enteredIdle(from: 2))
+    XCTAssertNil(heart.wake(1, now: 300))
+    XCTAssertEqual(heart.serviceTime(1, now: 300), 200)
+    XCTAssertEqual(heart.wake(2, now: 500), .leftIdle(to: 2))
+    XCTAssertEqual(heart.serviceTime(1, now: 600), 300)
+    XCTAssertEqual(heart.serviceTime(2, now: 600), 0)
+    XCTAssertTrue(heart.reply(loan, now: 600) { true })
+    XCTAssertEqual(heart.running, 1)
+  }
+
+  func testRevokingBlockedServiceWakesCallerButNotServer() throws {
+    let machine = Machine()
+    var heart = SchedulerHeart(now: 0, identity: 1, machine: machine)
+    XCTAssertTrue(heart.create(id: 1, qos: SchedClass.normal))
+    XCTAssertTrue(heart.create(id: 2, qos: SchedClass.background))
+    XCTAssertEqual(heart.wake(2, now: 0), .leftIdle(to: 2))
+    let waiting = try XCTUnwrap(heart.waitForService(10, now: 0))
+    XCTAssertEqual(heart.wake(1, now: 0), .leftIdle(to: 1))
+    let loan = try XCTUnwrap(heart.call(10, waiting: waiting.receiver, now: 100) { true })
+    XCTAssertEqual(heart.blockRunning(now: 200), .enteredIdle(from: 2))
+    machine.events.removeAll()
+    XCTAssertTrue(heart.revoke(loan, now: 300))
+    XCTAssertEqual(heart.running, 1)
+    XCTAssertEqual(machine.events, [.restore(1)])
+    XCTAssertFalse(heart.reply(loan, now: 300) { true })
+    XCTAssertEqual(heart.blockRunning(now: 300), .enteredIdle(from: 1))
+    XCTAssertEqual(heart.wake(2, now: 400), .leftIdle(to: 2))
+  }
+
+  func testBlockedDeadlineDonationKeepsItsRemainingBudget() throws {
+    let machine = Machine()
+    var heart = SchedulerHeart(now: 0, identity: 1, machine: machine)
+    XCTAssertTrue(heart.createDeadline(
+      id: 1, budget: 2_000_000, period: 10_000_000, deadline: 8_000_000,
+      jobUsedPpb: 0, jobLimitPpb: 1_000_000_000, entitled: true))
+    XCTAssertTrue(heart.create(id: 2, qos: SchedClass.background))
+    XCTAssertTrue(heart.create(id: 3, qos: SchedClass.interactive))
+    XCTAssertEqual(heart.wake(2, now: 0), .leftIdle(to: 2))
+    let waiting = try XCTUnwrap(heart.waitForService(10, now: 0))
+    XCTAssertEqual(heart.wake(1, now: 0), .leftIdle(to: 1))
+    let loan = try XCTUnwrap(heart.call(10, waiting: waiting.receiver, now: 0) { true })
+    XCTAssertEqual(heart.blockRunning(now: 1_000_000), .enteredIdle(from: 2))
+    XCTAssertEqual(heart.wake(3, now: 1_000_000), .leftIdle(to: 3))
+    XCTAssertEqual(heart.wake(2, now: 5_000_000), .switched(from: 3, to: 2))
+    XCTAssertEqual(heart.nextSliceEnd(now: 5_000_000), 6_000_000)
+    XCTAssertEqual(heart.serviceTime(1, now: 5_000_000), 1_000_000)
+    XCTAssertTrue(heart.reply(loan, now: 5_000_000) { true })
+  }
+
   func testDispatchSavesOutgoingBeforeRestoringIncoming() {
     let machine = Machine()
     var heart = SchedulerHeart(now: 0, identity: 1, machine: machine)
