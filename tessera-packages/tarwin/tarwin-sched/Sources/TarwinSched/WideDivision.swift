@@ -158,3 +158,117 @@ func utilizationPpbFullWidth(
   }
   return low
 }
+
+/// Sum two limbs and a carry bit. When the first addition overflows, its
+/// modulo sum is at most `UInt64.max - 1`, so adding the one carry bit cannot
+/// produce a second carry. The returned carry is therefore exactly zero or
+/// one even though it is represented as a UInt64 limb.
+@inline(__always)
+@usableFromInline
+@_semantics("tarwin.context.any")
+func sumWide192Limb(_ a: UInt64, _ b: UInt64, _ carry: UInt64) -> (
+  sum: UInt64, carry: UInt64
+) {
+  let (partial, firstCarry) = a.addingReportingOverflow(b)
+  let (sum, secondCarry) = partial.addingReportingOverflow(carry)
+  return (sum, (firstCarry ? 1 : 0) + (secondCarry ? 1 : 0))
+}
+
+/// A 192-bit unsigned integer in 64-bit limbs. Capacity-weighted utilization
+/// multiplies full-resolution nanosecond windows by parts-per-billion CPU
+/// capacities and then by the ppb scale; 128 bits are not enough for the
+/// exact worst case on a maximum-size machine. Freestanding kernel images
+/// have no widening division runtime, so the final ratio is reconstructed in
+/// thirty bounded multiply-and-compare steps.
+public struct Wide192: Equatable {
+  public var high = UInt64(0)
+  public var middle = UInt64(0)
+  public var low = UInt64(0)
+
+  @_semantics("tarwin.context.any")
+  public init() {}
+
+  @_semantics("tarwin.context.any")
+  public var isZero: Bool { high == 0 && middle == 0 && low == 0 }
+
+  @_semantics("tarwin.context.any")
+  public init(high: UInt64, middle: UInt64, low: UInt64) {
+    self.high = high
+    self.middle = middle
+    self.low = low
+  }
+}
+
+@_semantics("tarwin.context.any")
+public func compareWide192(_ left: Wide192, _ right: Wide192) -> Int {
+  if left.high != right.high { return left.high < right.high ? -1 : 1 }
+  if left.middle != right.middle { return left.middle < right.middle ? -1 : 1 }
+  if left.low != right.low { return left.low < right.low ? -1 : 1 }
+  return 0
+}
+
+extension Wide192 {
+  /// Add `value * factor`. The product is at most 96 bits for a ppb factor;
+  /// machine-size accumulation remains far below 192 bits, but overflow is
+  /// still reported rather than truncated because the inputs are external
+  /// accounting evidence.
+  @inline(__always)
+  @discardableResult
+  @_semantics("tarwin.context.any")
+  public mutating func addProduct(value: UInt64, factor: UInt32) -> Bool {
+    let product = value.multipliedFullWidth(by: UInt64(factor))
+    let lowSum = sumWide192Limb(low, product.low, 0)
+    low = lowSum.sum
+    let middleSum = sumWide192Limb(middle, product.high, lowSum.carry)
+    middle = middleSum.sum
+    let highSum = sumWide192Limb(high, 0, middleSum.carry)
+    high = highSum.sum
+    return highSum.carry == 0
+  }
+
+  /// Multiply by a ppb-scale factor, reporting overflow beyond 192 bits.
+  /// Splitting at the 64-bit limbs is the exact base-2^64 recurrence:
+  /// limb zero of the result is the low product's low half, limb one is the
+  /// low product's high half plus the middle product's low half, and so on.
+  @inline(__always)
+  @_semantics("tarwin.context.any")
+  public func multiplied(by factor: UInt32) -> (value: Wide192, overflow: Bool) {
+    let factor64 = UInt64(factor)
+    let lowProduct = low.multipliedFullWidth(by: factor64)
+    let middleProduct = middle.multipliedFullWidth(by: factor64)
+    let highProduct = high.multipliedFullWidth(by: factor64)
+    var result = Wide192()
+    result.low = lowProduct.low
+    let middleSum = sumWide192Limb(middleProduct.low, lowProduct.high, 0)
+    result.middle = middleSum.sum
+    let highSum = sumWide192Limb(highProduct.low, middleProduct.high, middleSum.carry)
+    result.high = highSum.sum
+    return (result, highProduct.high != 0 || highSum.carry != 0)
+  }
+}
+
+/// Exact floor of `(numerator / denominator) * 1e9` for a fraction at most
+/// one, where both inputs are 192-bit capacity-weighted aggregates. The
+/// quotient is known to fit in thirty bits, so the binary search is
+/// constant-work and uses only native-width multiplication limbs.
+@_semantics("tarwin.context.any")
+public func weightedUtilizationPpbWide192(numerator: Wide192, denominator: Wide192) -> UInt32? {
+  guard !denominator.isZero, compareWide192(numerator, denominator) <= 0 else { return nil }
+  let scaled = numerator.multiplied(by: 1_000_000_000)
+  guard !scaled.overflow else { return nil }
+  var low = UInt32(0)
+  var high = UInt32(1_000_000_000)
+  while low < high {
+    let middle = low + (high - low + 1) / 2
+    let product = denominator.multiplied(by: middle)
+    // Overflow means this product is certainly above the scaled numerator:
+    // the fraction is no greater than one and the scaled numerator already
+    // fit the same 192-bit representation.
+    if !product.overflow, compareWide192(product.value, scaled.value) <= 0 {
+      low = middle
+    } else {
+      high = middle - 1
+    }
+  }
+  return low
+}
