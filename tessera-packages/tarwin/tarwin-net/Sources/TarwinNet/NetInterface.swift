@@ -70,8 +70,70 @@ public struct InterfaceStats: Equatable, Sendable {
   public mutating func rxError() { rxErrors += 1 }
 }
 
+private func utf8Continuation(
+  _ bytes: [UInt8], _ index: Int, lower: UInt8 = 0x80, upper: UInt8 = 0xbf
+) -> Bool {
+  guard index < bytes.count else { return false }
+  let byte = bytes[index]
+  return byte >= lower && byte <= upper
+}
+
+/// Strict UTF-8 validation for the string-shaped endpoint options. The
+/// syscall boundary cannot treat invalid bytes as a string, and lossy
+/// replacement would silently change interface identity.
+func validUtf8(_ bytes: [UInt8]) -> Bool {
+  var i = 0
+  while i < bytes.count {
+    let first = bytes[i]
+    if first < 0x80 {
+      i += 1
+      continue
+    }
+    switch first {
+    case 0xc2...0xdf:
+      guard utf8Continuation(bytes, i + 1) else { return false }
+      i += 2
+    case 0xe0:
+      guard utf8Continuation(bytes, i + 1, lower: 0xa0), utf8Continuation(bytes, i + 2)
+      else { return false }
+      i += 3
+    case 0xe1...0xec, 0xee...0xef:
+      guard utf8Continuation(bytes, i + 1), utf8Continuation(bytes, i + 2)
+      else { return false }
+      i += 3
+    case 0xed:
+      guard utf8Continuation(bytes, i + 1, upper: 0x9f), utf8Continuation(bytes, i + 2)
+      else { return false }
+      i += 3
+    case 0xf0:
+      guard utf8Continuation(bytes, i + 1, lower: 0x90), utf8Continuation(bytes, i + 2),
+        utf8Continuation(bytes, i + 3)
+      else { return false }
+      i += 4
+    case 0xf1...0xf3:
+      guard utf8Continuation(bytes, i + 1), utf8Continuation(bytes, i + 2),
+        utf8Continuation(bytes, i + 3)
+      else { return false }
+      i += 4
+    case 0xf4:
+      guard utf8Continuation(bytes, i + 1, upper: 0x8f), utf8Continuation(bytes, i + 2),
+        utf8Continuation(bytes, i + 3)
+      else { return false }
+      i += 4
+    default:
+      return false
+    }
+  }
+  return true
+}
+
+
 public struct NetInterface: Equatable, Sendable {
   public let index: UInt32
+  /// Composition-assigned UTF-8 interface identity used by LibTessera's
+  /// string-shaped BindToInterface option. Empty means unnamed; invalid
+  /// UTF-8 is rejected because lossy bytes would silently change identity.
+  public let name: [UInt8]
   public let kind: InterfaceKind
   /// Ethernet-format hardware address; empty on loopback.
   public let hardwareAddress: [UInt8]
@@ -92,7 +154,7 @@ public struct NetInterface: Equatable, Sendable {
   public let addressLimit: Int
 
   public init?(
-    index: UInt32, kind: InterfaceKind, hardwareAddress: [UInt8] = [],
+    index: UInt32, name: [UInt8] = [], kind: InterfaceKind, hardwareAddress: [UInt8] = [],
     mtuRange: ClosedRange<UInt32>, queueCount: UInt32,
     offloads: InterfaceOffloads = [], link: LinkState = .down, speed: UInt64 = 0,
     addressLimit: Int = 8
@@ -103,8 +165,9 @@ public struct NetInterface: Equatable, Sendable {
     case .loopback:
       guard hardwareAddress.isEmpty, queueCount == 0 else { return nil }
     }
-    guard mtuRange.lowerBound >= 68, addressLimit > 0 else { return nil }
+    guard mtuRange.lowerBound >= 68, addressLimit > 0, validUtf8(name) else { return nil }
     self.index = index
+    self.name = name
     self.kind = kind
     self.hardwareAddress = hardwareAddress
     self.mtuRange = mtuRange

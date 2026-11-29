@@ -4,6 +4,7 @@ import TarwinChannelCalls
 import TarwinIPCChannels
 import TarwinIPCObservers
 import TarwinKernelCalls
+import TarwinMM
 import TarwinNet
 import TarwinObject
 import TarwinObjectCalls
@@ -248,6 +249,13 @@ private extension Range where Bound == UInt64 {
   var count64: UInt64 { upperBound - lowerBound }
 }
 
+/// The lane-owned synchronous memory provider over the kernel's per-call
+/// context. MemorySyncCalls is a struct; the class context is constructed
+/// per dispatch exactly as the lane's serialization expects.
+private func memoryCalls(for context: CallContext) -> MemorySyncCalls<HostedMemoryCallContext> {
+  MemorySyncCalls(HostedMemoryCallContext(state: context.state, process: context.process, owner: context.id))
+}
+
 struct KernelCalls: CallProvider {
   let context: CallContext
   func argumentCount(for n: UInt64) -> UInt32? {
@@ -268,7 +276,7 @@ struct KernelCalls: CallProvider {
     if let count = ProcessExitCalls(context: context).argumentCount(for: n) { return count }
     if let count = ProcessControlCalls(context: context).argumentCount(for: n) { return count }
     if let count = ProcessLaunchCalls(context: context).argumentCount(for: n) { return count }
-    if let count = MemoryObjectCalls(context: context).argumentCount(for: n) { return count }
+    if let count = memoryCalls(for: context).argumentCount(for: n) { return count }
     return JobControlCalls(context: context).argumentCount(for: n)
   }
   func copyUserWords(from: UInt64, into: UnsafeMutableBufferPointer<UInt64>) -> Bool {
@@ -308,7 +316,7 @@ struct KernelCalls: CallProvider {
     if processControl.argumentCount(for: n) != nil { return processControl.invoke(number: n, words: words) }
     var processLaunch = ProcessLaunchCalls(context: context)
     if processLaunch.argumentCount(for: n) != nil { return processLaunch.invoke(number: n, words: words) }
-    var memoryObject = MemoryObjectCalls(context: context)
+    var memoryObject = memoryCalls(for: context)
     if memoryObject.argumentCount(for: n) != nil { return memoryObject.invoke(number: n, words: words) }
     var jobControl = JobControlCalls(context: context)
     if jobControl.argumentCount(for: n) != nil { return jobControl.invoke(number: n, words: words) }

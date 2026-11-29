@@ -56,6 +56,10 @@ final class KernelProcess {
   /// cannot diverge.
   let processHeader: UnsafeMutablePointer<ObjectHeader>
   let execution: UnsafeMutablePointer<ProcessExecution>
+  /// The process's user address-space decision records, consumed by the
+  /// memory call surface. Present for every process, hosted task or not:
+  /// the records are decision metadata, not execution machinery.
+  let userSpace: UserSpaceBox?
   var buffers: [TarwindKernelBuffer] = []
   init?(
     name: String, arena: Arena, salt: UInt8,
@@ -63,6 +67,7 @@ final class KernelProcess {
   ) {
     self.name = name
     self.processHeader = processHeader
+    userSpace = UserSpaceBox()
     let cells = arena.uninitialized(HandleCell.self, count: 256)
     self.cells = cells
     let threadSlots = arena.initialized(ThreadSlot(), count: 256)

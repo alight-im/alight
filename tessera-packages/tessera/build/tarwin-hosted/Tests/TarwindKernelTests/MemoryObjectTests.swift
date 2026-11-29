@@ -41,10 +41,10 @@ final class MemoryObjectTests: XCTestCase {
     XCTAssertEqual(call(kernel, process, TarwinCall.memoryCreate, [0, 0]).code, 1)
     XCTAssertEqual(call(kernel, process, TarwinCall.memoryCreate, [4096, 0]).code, 1)
     XCTAssertEqual(call(kernel, process, TarwinCall.memoryCreate, [page, 0x20]).code, 1)
-    // Every non-contiguous option bit is valid; contiguous backing is honest
-    // OutOfMemory in the hosted harness, which wires no contiguous reserve.
+    // Every non-contiguous option bit is valid; contiguous backing is honestly
+    // Unsupported in the hosted harness, which wires no contiguous reserve.
     XCTAssertEqual(call(kernel, process, TarwinCall.memoryCreate, [page, 0x1d]).code, 0)
-    XCTAssertEqual(call(kernel, process, TarwinCall.memoryCreate, [page, 0x2]).code, 30)
+    XCTAssertEqual(call(kernel, process, TarwinCall.memoryCreate, [page, 0x2]).code, 10)
     let created = call(kernel, process, TarwinCall.memoryCreate, [page, 0])
     XCTAssertEqual(created.code, 0)
     XCTAssertNotEqual(created.first, 0)
@@ -104,8 +104,8 @@ final class MemoryObjectTests: XCTestCase {
       [memory, page - 4096, buffer.address, 4096]).code, 0)
     XCTAssertEqual(call(kernel, process, TarwinCall.memoryRead,
       [memory, page, buffer.address, 1]).code, 6)
-    // Zero-length copies at the boundary succeed without touching memory.
-    XCTAssertEqual(call(kernel, process, TarwinCall.memoryRead, [memory, page, buffer.address, 0]).code, 0)
+    // Zero-length copies are invalid on the wire.
+    XCTAssertEqual(call(kernel, process, TarwinCall.memoryRead, [memory, page, buffer.address, 0]).code, 1)
     // A port handle is the wrong type.
     let port = call(kernel, process, TarwinCall.portCreate, [0]).first
     XCTAssertEqual(call(kernel, process, TarwinCall.memoryRead, [port, 0, buffer.address, 1]).code, 3)
@@ -136,32 +136,14 @@ final class MemoryObjectTests: XCTestCase {
     XCTAssertEqual(call(kernel, process, TarwinCall.memoryResize, [fixed, page * 2]).code, 1)
   }
 
-  func testSharedSliceSeesParentWritesBothWays() throws {
+  func testSharedSliceIsHonestlyUnsupported() throws {
     let kernel = try boot()
     defer { kernel.shutdown() }
     let process = kernel.createKernelProcess(name: "memory-shared")
-    let parent = call(kernel, process, TarwinCall.memoryCreate, [page * 2, 0]).first
-    let slice = call(kernel, process, TarwinCall.memorySlice, [parent, page, page, 0]).first
-    XCTAssertNotEqual(slice, 0)
-    let write = try XCTUnwrap(kernel.allocateKernelBuffer(process: process, count: 64))
-    let read = try XCTUnwrap(kernel.allocateKernelBuffer(process: process, count: 64))
-    write.withUnsafeMutableBytes { bytes in for i in 0..<64 { bytes[i] = 0x11 } }
-    // Parent write at the window base is visible through the slice at offset 0.
-    XCTAssertEqual(call(kernel, process, TarwinCall.memoryWrite, [parent, page, write.address, 64]).code, 0)
-    read.withUnsafeMutableBytes { bytes in for i in 0..<64 { bytes[i] = 0 } }
-    XCTAssertEqual(call(kernel, process, TarwinCall.memoryRead, [slice, 0, read.address, 64]).code, 0)
-    read.withUnsafeMutableBytes { bytes in
-      for i in 0..<64 { XCTAssertEqual(bytes[i], 0x11) }
-    }
-    // Slice writes reach the parent object.
-    write.withUnsafeMutableBytes { bytes in for i in 0..<64 { bytes[i] = 0x22 } }
-    XCTAssertEqual(call(kernel, process, TarwinCall.memoryWrite, [slice, 0, write.address, 64]).code, 0)
-    XCTAssertEqual(call(kernel, process, TarwinCall.memoryRead, [parent, page, read.address, 64]).code, 0)
-    read.withUnsafeMutableBytes { bytes in
-      for i in 0..<64 { XCTAssertEqual(bytes[i], 0x22) }
-    }
-    // The slice range is exactly its window.
-    XCTAssertEqual(call(kernel, process, TarwinCall.memoryRead, [slice, page, read.address, 1]).code, 6)
+    let parent = call(kernel, process, TarwinCall.memoryCreate, [page, 0]).first
+    // Shared windows alias without copy-on-write; the lane mechanism carries
+    // no true aliasing entries yet, so the honest answer is Unsupported.
+    XCTAssertEqual(call(kernel, process, TarwinCall.memorySlice, [parent, 0, page, 0]).code, 10)
   }
 
   func testCopyOnWriteSliceDivergesFromParent() throws {
@@ -193,23 +175,24 @@ final class MemoryObjectTests: XCTestCase {
     }
   }
 
-  func testSharedSliceOutlivesParentHandle() throws {
+  func testCopyOnWriteSliceOutlivesParentHandle() throws {
     let kernel = try boot()
     defer { kernel.shutdown() }
     let process = kernel.createKernelProcess(name: "memory-lifetime")
     let parent = call(kernel, process, TarwinCall.memoryCreate, [page, 0]).first
-    let slice = call(kernel, process, TarwinCall.memorySlice, [parent, 0, page, 0]).first
     let write = try XCTUnwrap(kernel.allocateKernelBuffer(process: process, count: 32))
     let read = try XCTUnwrap(kernel.allocateKernelBuffer(process: process, count: 32))
     write.withUnsafeMutableBytes { bytes in for i in 0..<32 { bytes[i] = 0x55 } }
     XCTAssertEqual(call(kernel, process, TarwinCall.memoryWrite, [parent, 0, write.address, 32]).code, 0)
-    // Closing the parent handle must not destroy the backing the slice shares.
+    let slice = call(kernel, process, TarwinCall.memorySlice, [parent, 0, page, 1]).first
+    XCTAssertNotEqual(slice, 0)
+    // Closing the parent handle must not destroy the bytes the slice still
+    // reads copy-on-write.
     XCTAssertEqual(call(kernel, process, TarwinCall.handleClose, [parent]).code, 0)
     XCTAssertEqual(call(kernel, process, TarwinCall.memoryRead, [slice, 0, read.address, 32]).code, 0)
     read.withUnsafeMutableBytes { bytes in
       for i in 0..<32 { XCTAssertEqual(bytes[i], 0x55) }
     }
-    // Closing the slice then destroys the backing for real; reuse is dead.
     XCTAssertEqual(call(kernel, process, TarwinCall.handleClose, [slice]).code, 0)
     XCTAssertEqual(call(kernel, process, TarwinCall.memoryRead, [slice, 0, read.address, 32]).code, 2)
   }
@@ -219,12 +202,9 @@ final class MemoryObjectTests: XCTestCase {
     defer { kernel.shutdown() }
     let process = kernel.createKernelProcess(name: "memory-slice-resize")
     let parent = call(kernel, process, TarwinCall.memoryCreate, [page, 1]).first
-    // Even at window offset zero a slice is a window, not the object: resize
-    // through it must not reach the parent's storage.
-    let slice = call(kernel, process, TarwinCall.memorySlice, [parent, 0, page, 0]).first
+    let slice = call(kernel, process, TarwinCall.memorySlice, [parent, 0, page, 1]).first
     XCTAssertNotEqual(slice, 0)
     XCTAssertEqual(call(kernel, process, TarwinCall.memoryResize, [slice, page * 2]).code, 1)
-    // The parent itself remains resizable.
     XCTAssertEqual(call(kernel, process, TarwinCall.memoryResize, [parent, page * 2]).code, 0)
   }
 
@@ -233,11 +213,95 @@ final class MemoryObjectTests: XCTestCase {
     defer { kernel.shutdown() }
     let process = kernel.createKernelProcess(name: "memory-slice-range")
     let parent = call(kernel, process, TarwinCall.memoryCreate, [page, 0]).first
-    XCTAssertEqual(call(kernel, process, TarwinCall.memorySlice, [parent, 0, 0, 0]).code, 6)
-    XCTAssertEqual(call(kernel, process, TarwinCall.memorySlice, [parent, page, page, 0]).code, 6)
-    XCTAssertEqual(call(kernel, process, TarwinCall.memorySlice, [parent, 0, page * 2, 0]).code, 6)
+    XCTAssertEqual(call(kernel, process, TarwinCall.memorySlice, [parent, 0, 0, 1]).code, 1)
+    XCTAssertEqual(call(kernel, process, TarwinCall.memorySlice, [parent, page, page, 1]).code, 6)
+    XCTAssertEqual(call(kernel, process, TarwinCall.memorySlice, [parent, 0, page * 2, 1]).code, 6)
     // Unaligned slice geometry is a wire-shape failure.
-    XCTAssertEqual(call(kernel, process, TarwinCall.memorySlice, [parent, 1, page, 0]).code, 1)
+    XCTAssertEqual(call(kernel, process, TarwinCall.memorySlice, [parent, 1, page, 1]).code, 1)
     XCTAssertEqual(call(kernel, process, TarwinCall.memorySlice, [parent, 0, page, 2]).code, 1)
+  }
+
+  func testReserveQueryUnmapLifecycle() throws {
+    let kernel = try boot()
+    defer { kernel.shutdown() }
+    let process = kernel.createKernelProcess(name: "memory-map")
+    // Reserve a 64KiB-aligned window; the decision records hold it.
+    let reserved = call(kernel, process, TarwinCall.memoryReserve, [page * 2, page * 4, UInt64(1) << 43])
+    XCTAssertEqual(reserved.code, 0)
+    XCTAssertNotEqual(reserved.first, 0)
+    XCTAssertEqual(reserved.first % (page * 4), 0)
+    let out = try XCTUnwrap(kernel.allocateKernelBuffer(process: process, count: 64))
+    // Query inside the reservation reports its extent with no protection.
+    XCTAssertEqual(call(kernel, process, TarwinCall.memoryQuery, [reserved.first, out.address, 56]).code, 0)
+    var base: UInt64 = 0, size: UInt64 = 0
+    out.withUnsafeMutableBytes { bytes in
+      base = bytes.load(as: UInt64.self)
+      size = bytes.load(fromByteOffset: 8, as: UInt64.self)
+    }
+    XCTAssertEqual(base, reserved.first)
+    XCTAssertEqual(size, page * 2)
+    // Query outside any record is NotFound.
+    XCTAssertEqual(call(kernel, process, TarwinCall.memoryQuery, [reserved.first + page * 8, out.address, 56]).code, 20)
+    // Unmap covering the reservation releases it.
+    XCTAssertEqual(call(kernel, process, TarwinCall.memoryUnmap, [reserved.first, page * 2]).code, 0)
+    XCTAssertEqual(call(kernel, process, TarwinCall.memoryQuery, [reserved.first, out.address, 56]).code, 20)
+  }
+
+  func testMapCommitQueryUnmap() throws {
+    let kernel = try boot()
+    defer { kernel.shutdown() }
+    let process = kernel.createKernelProcess(name: "memory-mapping")
+    let memory = call(kernel, process, TarwinCall.memoryCreate, [page * 2, 0]).first
+    let write = try XCTUnwrap(kernel.allocateKernelBuffer(process: process, count: 64))
+    write.withUnsafeMutableBytes { bytes in for i in 0..<64 { bytes[i] = 0x66 } }
+    XCTAssertEqual(call(kernel, process, TarwinCall.memoryWrite, [memory, 0, write.address, 64]).code, 0)
+    // Map read-write: the mapping decision records the object window.
+    let mapped = call(kernel, process, TarwinCall.memoryMap, [memory, 0, page, 3, 0, UInt64(1) << 43])
+    XCTAssertEqual(mapped.code, 0)
+    XCTAssertNotEqual(mapped.first, 0)
+    let out = try XCTUnwrap(kernel.allocateKernelBuffer(process: process, count: 64))
+    XCTAssertEqual(call(kernel, process, TarwinCall.memoryQuery, [mapped.first, out.address, 56]).code, 0)
+    var protection: UInt32 = 0
+    out.withUnsafeMutableBytes { bytes in
+      protection = bytes.load(fromByteOffset: 16, as: UInt32.self)
+    }
+    XCTAssertEqual(protection, 3)
+    // Commit the mapping's first page; a hole past the mapping end is NotFound.
+    XCTAssertEqual(call(kernel, process, TarwinCall.memoryCommit, [mapped.first, page]).code, 0)
+    XCTAssertEqual(call(kernel, process, TarwinCall.memoryCommit, [mapped.first + page * 4, page]).code, 20)
+    // Protect to read-only retargets the records.
+    XCTAssertEqual(call(kernel, process, TarwinCall.memoryProtect, [mapped.first, page, 1]).code, 0)
+    XCTAssertEqual(call(kernel, process, TarwinCall.memoryQuery, [mapped.first, out.address, 56]).code, 0)
+    out.withUnsafeMutableBytes { bytes in
+      protection = bytes.load(fromByteOffset: 16, as: UInt32.self)
+    }
+    XCTAssertEqual(protection, 1)
+    // Unmap removes the records; the object itself survives.
+    XCTAssertEqual(call(kernel, process, TarwinCall.memoryUnmap, [mapped.first, page]).code, 0)
+    XCTAssertEqual(call(kernel, process, TarwinCall.memoryQuery, [mapped.first, out.address, 56]).code, 20)
+    XCTAssertEqual(call(kernel, process, TarwinCall.memoryRead, [memory, 0, out.address, 64]).code, 0)
+    out.withUnsafeMutableBytes { bytes in
+      for i in 0..<64 { XCTAssertEqual(bytes[i], 0x66) }
+    }
+  }
+
+  func testMapValidationAndRights() throws {
+    let kernel = try boot()
+    defer { kernel.shutdown() }
+    let process = kernel.createKernelProcess(name: "memory-maprights")
+    let memory = call(kernel, process, TarwinCall.memoryCreate, [page, 0]).first
+    // Write|Execute is never satisfiable: NotEntitled.
+    XCTAssertEqual(call(kernel, process, TarwinCall.memoryMap, [memory, 0, page, 7, 0, UInt64(1) << 43]).code, 5)
+    // Execute without the Execute right is AccessDenied.
+    XCTAssertEqual(call(kernel, process, TarwinCall.memoryMap, [memory, 0, page, 5, 0, UInt64(1) << 43]).code, 4)
+    // Unaligned geometry is a wire-shape failure.
+    XCTAssertEqual(call(kernel, process, TarwinCall.memoryMap, [memory, 0, 4096, 3, 0, UInt64(1) << 43]).code, 1)
+    // Resize is Busy while a mapping exists.
+    let resizable = call(kernel, process, TarwinCall.memoryCreate, [page, 1]).first
+    let mapped = call(kernel, process, TarwinCall.memoryMap, [resizable, 0, page, 3, 0, UInt64(1) << 43])
+    XCTAssertEqual(mapped.code, 0)
+    XCTAssertEqual(call(kernel, process, TarwinCall.memoryResize, [resizable, page * 2]).code, 22)
+    XCTAssertEqual(call(kernel, process, TarwinCall.memoryUnmap, [mapped.first, page]).code, 0)
+    XCTAssertEqual(call(kernel, process, TarwinCall.memoryResize, [resizable, page * 2]).code, 0)
   }
 }

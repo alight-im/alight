@@ -48,8 +48,11 @@ final class KernelState: @unchecked Sendable {
   var channelObjects: [UInt64: UnsafeMutablePointer<ChannelPair>] = [:]
   var portObjects: [UInt64: UnsafeMutablePointer<PortObject>] = [:]
   var threadObjects: [UInt64: HostedThreadRegistration] = [:]
-  var memoryObjects: [UInt64: HostedMemoryObject] = [:]
-  let memorySpace: MemoryObjectSpace
+  /// Owning process per minted memory kernel object, for retirement. The
+  /// composition binding table holds the object identity; this holds the
+  /// ownership the lane composition deliberately does not know.
+  var memoryOwners: [UInt64: TarwindProcessID] = [:]
+  let memoryComposition: MemoryComposition
   let networkWorker: NetWorker
   var headers: [UnsafeMutablePointer<ObjectHeader>] = []
   var pending: [TarwindContinuationID: PendingCall] = [:]
@@ -115,7 +118,9 @@ final class KernelState: @unchecked Sendable {
       bytes: arena.raw(count: memoryPages * pageSize, alignment: pageSize),
       pageCapacity: pageCapacity, pageSize: pageSize)
     else { throw TarwindError.unavailable }
-    memorySpace = space
+    memoryComposition = MemoryComposition(
+      objects: consume space,
+      bindings: arena.uninitialized(MemoryComposition.Binding.self, count: KernelState.memoryBindingCapacity))
     host.bootStage("syscalls")
     host.bootStage("storage")
     dataVolume = try openDataVolume(path: config.diskPath)
