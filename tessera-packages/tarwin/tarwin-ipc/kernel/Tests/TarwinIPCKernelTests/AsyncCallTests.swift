@@ -19,12 +19,14 @@ final class CallHost {
   private var storage: [UnsafeMutableRawPointer] = []
 
   init(
-    channels: Int, messages: Int = 4, ports: Int = 4, portCapacity: Int = 8, tables: Int = 4,
-    callsPerEnd: Int = 4, processes: Int = 8, pollCPUs: Int = 0
+    channels: Int, messages: Int = 4, queueBytes: Int = 256, userWords: Int = 1024,
+    ports: Int = 4, portCapacity: Int = 8, tables: Int = 4,
+    callsPerEnd: Int = 4, processes: Int = 8, pollCPUs: Int = 0, channelTransfers: Bool = false
   ) {
     host = Host(
-      channels: channels, messages: messages, userWords: 1024, processes: processes,
-      ports: ports, portCapacity: portCapacity, pollCPUs: pollCPUs)
+      channels: channels, messages: messages, queueBytes: queueBytes, userWords: userWords,
+      processes: processes, ports: ports, portCapacity: portCapacity, pollCPUs: pollCPUs,
+      channelTransfers: channelTransfers)
     var kept: [UnsafeMutableRawPointer] = []
     func slab<T: ~Copyable>(_ type: T.Type, _ count: Int) -> UnsafeMutableBufferPointer<T> {
       let buffer = UnsafeMutableBufferPointer<T>.allocate(capacity: count)
@@ -187,7 +189,107 @@ final class CallUser {
 
 private func status(_ code: UInt32) -> UInt64 { syscallStatus(code, 1) }
 
+private enum LargeCallLayout {
+  static let requestAt = 4096
+  static let blockAt = 32768
+  static let responseAt = 40960
+  static let responseNamesAt = 45056
+  static let requestBytes = 16 * 1024
+}
+
+private func writeLargeRequest(_ user: CallUser, transaction: UInt64) {
+  let header = CallUser.message(transaction, reply: false)
+  for (index, byte) in header.enumerated() {
+    user.memory.storeBytes(of: byte, toByteOffset: LargeCallLayout.requestAt + index, as: UInt8.self)
+  }
+}
+
+private func largeCallWords(channel: UInt64, port: UInt64, key: UInt64) -> [UInt64] {
+  [
+    channel, Host.userBase + UInt64(LargeCallLayout.requestAt),
+    UInt64(LargeCallLayout.requestBytes), 0, 0,
+    Host.userBase + UInt64(LargeCallLayout.responseAt), 256,
+    Host.userBase + UInt64(LargeCallLayout.responseNamesAt), 4,
+    .max, port, key,
+  ]
+}
+
+private func submitLargeRingCall(_ user: CallUser, channel: UInt64, key: UInt64) {
+  let block = Array(largeCallWords(channel: channel, port: 0, key: key)[1..<9])
+  for (index, word) in block.enumerated() {
+    user.memory.storeBytes(
+      of: word, toByteOffset: LargeCallLayout.blockAt + index * 8, as: UInt64.self)
+  }
+  user.ring.push(
+    .channelCall, key: key, channel: channel,
+    Host.userBase + UInt64(LargeCallLayout.blockAt), 64, 0, 0, deadline: .max)
+}
+
 final class AsyncCallTests: XCTestCase {
+  /// §16.1 and §16.4: the system-call form of an asynchronous large call
+  /// prepares its sleeping capture before the channel commit and consumes
+  /// that one preparation in the commit.
+  func testLargeSystemCallConsumesOnePreparedCapture() {
+    let kernel = CallHost(
+      channels: 2, queueBytes: 65_536, userWords: 8192, channelTransfers: true)
+    let process = kernel.host.process(handles: 16)
+    let user = CallUser(kernel, process)
+    var context = snapshotRingPorts(kernel.host, process, thread: 0, routing: kernel.routing)
+    let (a, _) = user.ring.kernel.createPair()
+    let port = user.createPort()
+    writeLargeRequest(user, transaction: 91)
+
+    let words = largeCallWords(channel: a, port: port, key: 17)
+    let submitted = words.withUnsafeBufferPointer { context.callChannel(words: $0) }.status
+
+    XCTAssertEqual(submitted, 0)
+    XCTAssertEqual(kernel.host.snapshotBox.events, ["prepare", "capture", "finish"])
+    XCTAssertEqual(kernel.host.snapshotBox.snapshots.count, 1)
+  }
+
+  /// The submission-ring form is the same operation: one prepared capture,
+  /// consumed exactly once when the ring drain commits the request.
+  func testLargeRingCallConsumesOnePreparedCapture() {
+    let kernel = CallHost(
+      channels: 2, queueBytes: 65_536, userWords: 8192, channelTransfers: true)
+    let process = kernel.host.process(handles: 16)
+    let user = CallUser(kernel, process)
+    var enterCalls = snapshotRingEnter(kernel.host, process, routing: kernel.routing)
+    let (a, _) = user.ring.kernel.createPair()
+    writeLargeRequest(user, transaction: 92)
+    submitLargeRingCall(user, channel: a, key: 18)
+
+    let words: [UInt64] = [user.ring.port, 0]
+    let entered = words.withUnsafeBufferPointer {
+      enterCalls.invoke(number: TarwinCall.portEnter, words: $0)
+    }.status
+
+    XCTAssertEqual(entered, timedOut)
+    XCTAssertEqual(kernel.host.snapshotBox.events, ["prepare", "capture", "finish"])
+    XCTAssertEqual(kernel.host.snapshotBox.snapshots.count, 1)
+    XCTAssertEqual(user.ring.completions(), [])
+  }
+
+  /// A malformed large request never reaches the channel commit: finishing
+  /// the operation releases its unused prepared capture exactly once.
+  func testLargeCallRefusalReleasesItsPreparedCapture() {
+    let kernel = CallHost(
+      channels: 2, queueBytes: 65_536, userWords: 8192, channelTransfers: true)
+    let process = kernel.host.process(handles: 16)
+    let user = CallUser(kernel, process)
+    var context = snapshotRingPorts(kernel.host, process, thread: 0, routing: kernel.routing)
+    let (a, _) = user.ring.kernel.createPair()
+    let port = user.createPort()
+    writeLargeRequest(user, transaction: 0)
+
+    let words = largeCallWords(channel: a, port: port, key: 19)
+    let submitted = words.withUnsafeBufferPointer { context.callChannel(words: $0) }
+
+    XCTAssertEqual(submitted.status, status(1))
+    XCTAssertEqual(kernel.host.snapshotBox.events, ["prepare", "finish"])
+    XCTAssertTrue(kernel.host.snapshotBox.snapshots.isEmpty)
+  }
+
   /// Tarwin §16.4 rule 2: a call with a completion port returns at once;
   /// the reply completes it on the port, in the buffers the call named.
   func testACallCompletesWithItsReply() {
