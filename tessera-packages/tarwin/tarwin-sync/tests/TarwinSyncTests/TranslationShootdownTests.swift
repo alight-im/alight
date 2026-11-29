@@ -5,11 +5,14 @@ private final class ShootdownFixture {
   let count: Int
   let states: UnsafeMutablePointer<TranslationShootdownCpuState>
   let references: UnsafeMutableBufferPointer<TranslationShootdownCpuReference>
+  let targetScratch: UnsafeMutableBufferPointer<Int>
 
   init(_ count: Int) {
     self.count = count
     states = UnsafeMutablePointer<TranslationShootdownCpuState>.allocate(capacity: count)
     references = UnsafeMutableBufferPointer<TranslationShootdownCpuReference>.allocate(capacity: count)
+    targetScratch = UnsafeMutableBufferPointer<Int>.allocate(capacity: count)
+    targetScratch.initialize(repeating: -1)
     for i in 0..<count {
       states.advanced(by: i).initialize(to: TranslationShootdownCpuState())
       references.baseAddress!.advanced(by: i).initialize(
@@ -30,6 +33,8 @@ private final class ShootdownFixture {
       references.baseAddress!.advanced(by: i).deinitialize(count: 1)
       states.advanced(by: i).deinitialize(count: 1)
     }
+    targetScratch.deinitialize()
+    targetScratch.deallocate()
     references.deallocate()
     states.deallocate()
   }
@@ -39,7 +44,7 @@ final class TranslationShootdownTests: XCTestCase {
   func testBroadcastInvalidatesWithoutPerCpuIPIs() {
     let fixture = ShootdownFixture(4)
     defer { fixture.deallocate() }
-    guard let shootdown = TranslationShootdown(cpus: fixture.buffer) else {
+    guard let shootdown = TranslationShootdown(cpus: fixture.buffer, targetScratch: fixture.targetScratch) else {
       XCTFail("shootdown")
       return
     }
@@ -75,7 +80,7 @@ final class TranslationShootdownTests: XCTestCase {
   func testOnlyInitiatingCpuUsesLocalInvalidationEvenWhenBroadcastExists() {
     let fixture = ShootdownFixture(2)
     defer { fixture.deallocate() }
-    guard let shootdown = TranslationShootdown(cpus: fixture.buffer) else {
+    guard let shootdown = TranslationShootdown(cpus: fixture.buffer, targetScratch: fixture.targetScratch) else {
       XCTFail("shootdown")
       return
     }
@@ -115,9 +120,11 @@ final class TranslationShootdownTests: XCTestCase {
         to: TranslationShootdownCpuReference(UnsafePointer(fixture.states)))
     }
     var duplicateAccepted = false
-    if TranslationShootdown(cpus: UnsafeBufferPointer(duplicate)) != nil { duplicateAccepted = true }
+    if TranslationShootdown(
+      cpus: UnsafeBufferPointer(duplicate), targetScratch: fixture.targetScratch) != nil
+    { duplicateAccepted = true }
     XCTAssertFalse(duplicateAccepted)
-    guard let shootdown = TranslationShootdown(cpus: fixture.buffer) else {
+    guard let shootdown = TranslationShootdown(cpus: fixture.buffer, targetScratch: fixture.targetScratch) else {
       XCTFail("shootdown")
       return
     }
@@ -135,7 +142,7 @@ final class TranslationShootdownTests: XCTestCase {
   func testIpiCompletionWaitsForEveryTargetAcknowledgment() {
     let fixture = ShootdownFixture(4)
     defer { fixture.deallocate() }
-    guard let shootdown = TranslationShootdown(cpus: fixture.buffer) else {
+    guard let shootdown = TranslationShootdown(cpus: fixture.buffer, targetScratch: fixture.targetScratch) else {
       XCTFail("shootdown")
       return
     }
@@ -185,7 +192,7 @@ final class TranslationShootdownTests: XCTestCase {
   func testBusyAndFailureReturnToIdleWithoutClaimingCompletion() {
     let fixture = ShootdownFixture(3)
     defer { fixture.deallocate() }
-    guard let shootdown = TranslationShootdown(cpus: fixture.buffer) else {
+    guard let shootdown = TranslationShootdown(cpus: fixture.buffer, targetScratch: fixture.targetScratch) else {
       XCTFail("shootdown")
       return
     }
@@ -243,5 +250,151 @@ final class TranslationShootdownTests: XCTestCase {
       sendIpi: { _, _ in true })
     XCTAssertEqual(broadcastFailed, .failed)
     XCTAssertEqual(shootdown.completion(), .idle)
+  }
+
+  func testExplicitTargetsAreCopiedAndCompletionFollowsThem() {
+    let fixture = ShootdownFixture(6)
+    defer { fixture.deallocate() }
+    guard let shootdown = TranslationShootdown(
+      cpus: fixture.buffer, targetScratch: fixture.targetScratch)
+    else {
+      XCTFail("shootdown")
+      return
+    }
+    var indexes = [2, 4]
+    var ipis: [Int] = []
+    let result = indexes.withUnsafeBufferPointer { targets in
+      unsafe shootdown.begin(
+        initiatingCpu: 0,
+        targets: targets,
+        broadcastAvailable: false,
+        broadcastInvalidate: { _ in true },
+        localInvalidate: { _ in true },
+        sendIpi: { cpu, _ in
+          ipis.append(cpu)
+          return true
+        })
+    }
+    guard case .pending(let ticket) = result else {
+      XCTFail("result \(result)")
+      return
+    }
+    XCTAssertEqual(ipis, [2, 4])
+    indexes[0] = 3  // The input was copied; editing it must not edit the generation.
+    XCTAssertEqual(shootdown.completion(), .pending(ticket))
+    XCTAssertTrue(fixture.acknowledge(2, ticket: ticket))
+    XCTAssertEqual(shootdown.completion(), .pending(ticket))
+    XCTAssertTrue(fixture.acknowledge(4, ticket: ticket))
+    XCTAssertEqual(shootdown.completion(), .complete(ticket))
+
+    indexes = [1, 6]
+    let invalid = indexes.withUnsafeBufferPointer { targets in
+      unsafe shootdown.begin(
+        initiatingCpu: 0,
+        targets: targets,
+        broadcastAvailable: false,
+        broadcastInvalidate: { _ in true },
+        localInvalidate: { _ in true },
+        sendIpi: { _, _ in true })
+    }
+    XCTAssertEqual(invalid, .invalid)
+    XCTAssertEqual(shootdown.completion(), .idle)
+  }
+
+  /// The active ticket must not become visible while the residency snapshot is
+  /// still being captured: a poller then could complete an empty generation.
+  func testPollDuringTargetCaptureCannotCompleteUnpublishedGeneration() {
+    let fixture = ShootdownFixture(2)
+    defer { fixture.deallocate() }
+    guard let shootdown = TranslationShootdown(
+      cpus: fixture.buffer, targetScratch: fixture.targetScratch)
+    else {
+      XCTFail("shootdown")
+      return
+    }
+    var nested: TranslationShootdownCompletion?
+    let result = shootdown.begin(
+      initiatingCpu: 0,
+      broadcastAvailable: false,
+      isTarget: { cpu in
+        if cpu == 0 { nested = shootdown.completion() }
+        return cpu == 1
+      },
+      broadcastInvalidate: { _ in true },
+      localInvalidate: { _ in true },
+      sendIpi: { _, _ in true })
+    guard case .pending(let ticket) = result else {
+      XCTFail("result \(result)")
+      return
+    }
+    XCTAssertEqual(nested, .idle)
+    XCTAssertEqual(shootdown.completion(), .pending(ticket))
+    XCTAssertTrue(fixture.acknowledge(1, ticket: ticket))
+    XCTAssertEqual(shootdown.completion(), .complete(ticket))
+  }
+
+  /// Reference-type owner for the noncopyable coordinator so the escaping
+  /// benchmark closure captures only the owner. Destruction order is exact:
+  /// the coordinator dies before the CPU mailboxes and pinned target scratch.
+  private final class BenchmarkRig {
+    let fixture: ShootdownFixture
+    let coordinator: UnsafeMutablePointer<TranslationShootdown>
+    let target: UnsafeMutableBufferPointer<Int>
+
+    init?(cpuCount: Int, targetCPU: Int) {
+      fixture = ShootdownFixture(cpuCount)
+      target = UnsafeMutableBufferPointer<Int>.allocate(capacity: 1)
+      target.initialize(repeating: targetCPU)
+      guard let value = TranslationShootdown(
+        cpus: fixture.buffer, targetScratch: fixture.targetScratch)
+      else {
+        target.deinitialize()
+        target.deallocate()
+        fixture.deallocate()
+        return nil
+      }
+      coordinator = UnsafeMutablePointer<TranslationShootdown>.allocate(capacity: 1)
+      coordinator.initialize(to: value)
+    }
+
+    deinit {
+      coordinator.deinitialize(count: 1)
+      coordinator.deallocate()
+      target.deinitialize()
+      target.deallocate()
+      fixture.deallocate()
+    }
+
+    func completeOne() -> Bool {
+      let result = unsafe coordinator.pointee.begin(
+        initiatingCpu: 0,
+        targets: UnsafeBufferPointer(target),
+        broadcastAvailable: false,
+        broadcastInvalidate: { _ in true },
+        localInvalidate: { _ in true },
+        sendIpi: { cpu, ticket in
+          self.fixture.acknowledge(cpu, ticket: ticket)
+        })
+      if case .complete = result { return true }
+      return false
+    }
+  }
+
+  /// At the 4,096-CPU scale of section 32, a shootdown with one remote target
+  /// must not pay for the other CPUs on every completion poll. Each measured
+  /// round starts and completes one remote invalidation, including its ticket
+  /// transition, target-list capture and one acknowledgment.
+  func testSparseTargetShootdownBenchmarkAtPhysicalCPUScale() {
+    guard let rig = BenchmarkRig(cpuCount: 4_096, targetCPU: 2_048) else {
+      XCTFail("benchmark shootdown setup")
+      return
+    }
+    measure {
+      var completions = 0
+      for _ in 0..<128 {
+        if rig.completeOne() { completions += 1 }
+      }
+      XCTAssertEqual(completions, 128)
+    }
   }
 }
