@@ -100,6 +100,7 @@ int th_apply_policy(pthread_t thread, th_scheduling_state *state, int policy,
   mach_timebase_info(&scale);
   __uint128_t p = (__uint128_t)period * scale.denom / scale.numer;
   __uint128_t c = (__uint128_t)computation * scale.denom / scale.numer;
+  if (policy < 0 || policy > 5 || (policy != 1 && (period || computation))) return EINVAL;
   if (policy == 1 && (!c || c > p || p > UINT32_MAX)) return EINVAL;
   if (state->realtime && policy != 1) {
     int result = thread_policy_set(pthread_mach_thread_np(thread), THREAD_STANDARD_POLICY, NULL, 0);
@@ -107,12 +108,10 @@ int th_apply_policy(pthread_t thread, th_scheduling_state *state, int policy,
     state->realtime = 0;
   }
   qos_class_t qos = policy == 0 ? QOS_CLASS_USER_INTERACTIVE :
+      policy == 4 ? QOS_CLASS_USER_INITIATED : policy == 5 ? QOS_CLASS_UTILITY :
       policy == 3 ? QOS_CLASS_BACKGROUND : QOS_CLASS_DEFAULT;
-  pthread_override_t override = NULL;
-  if (policy != 3) {
-    override = pthread_override_qos_class_start_np(thread, qos, 0);
-    if (!override) return errno ? errno : EINVAL;
-  }
+  pthread_override_t override = pthread_override_qos_class_start_np(thread, qos, 0);
+  if (!override) return errno ? errno : EINVAL;
   th_release_policy(state);
   state->override = override;
   if (policy != 1) return 0;

@@ -1066,7 +1066,9 @@ public struct MemoryObjectSpace: ~Copyable {
       if objects[object].kind == .empty || !objects[object].purge.isVolatile { continue }
       for page in 0..<objects[object].pages {
         let entry = entries[entryIndex(object, page: page)]
-        if entry.page >= 0 || entry.compressed != nil || entry.swapSlot >= 0 {
+        if entry.page >= 0 || entry.compressed != nil || entry.swapSlot >= 0
+          || entry.fileLease != 0
+        {
           return MemoryObjectHandle(slot: object, generation: objects[object].generation)
         }
       }
@@ -1291,10 +1293,12 @@ public struct MemoryObjectSpace: ~Copyable {
     compressedScratch: UnsafeMutableBufferPointer<UInt8>,
     swapOutput: SwapFrameSink,
     nonceScratch: UnsafeMutableBufferPointer<UInt8>,
-    table: inout H
+    table: inout H,
+    unpinFilePage: FilePageUnpin? = nil
   ) -> ReclaimMechanism {
     if let victim = volatileReclaimCandidate(),
-      discardVolatile(victim, compressedPool: &pool, swapLedger: &ledger) > 0
+      discardVolatile(
+        victim, compressedPool: &pool, swapLedger: &ledger, unpinFilePage: unpinFilePage) > 0
     {
       return .purgeVolatile
     }
@@ -1853,6 +1857,7 @@ public struct MemoryObjectSpace: ~Copyable {
   public borrowing func markPurgeable(_ handle: MemoryObjectHandle, volatile: Bool) -> Bool? {
     guard let object = objectIndex(handle), !objects[object].sealed,
       objects[object].kind == .anonymous || objects[object].kind == .clone
+        || objects[object].kind == .file
     else { return nil }
     if volatile {
       objects[object].purge.isVolatile = true
@@ -1866,63 +1871,77 @@ public struct MemoryObjectSpace: ~Copyable {
     validateCompressed: (CompressedPage) -> Bool,
     dropCompressed: (CompressedPage) -> Bool,
     validateSwap: (Int, UInt64) -> Bool,
-    dropSwap: (Int) -> Bool
+    dropSwap: (Int) -> Bool,
+    unpinFilePage: FilePageUnpin? = nil
   ) -> Int {
     guard let object = objectIndex(handle), mayDiscard(objects[object].purge, pinCount: 0) else {
       return 0
     }
     for page in 0..<objects[object].pages {
       let entry = entries[entryIndex(object, page: page)]
+      if entry.fileLease != 0 && unpinFilePage == nil { return 0 }
       if let compressed = entry.compressed, !validateCompressed(compressed) { return 0 }
       if entry.swapSlot >= 0, !validateSwap(entry.swapSlot, entry.swapNonce) { return 0 }
     }
     var discarded = 0
+    var dataLost = false
     for page in 0..<objects[object].pages {
       let index = entryIndex(object, page: page)
       let entry = entries[index]
-      if entry.page >= 0 && pages[entry.page].pins == 0 {
+      if entry.fileLease != 0, let unpinFilePage {
+        unpinFilePage(entry.fileLease, entry.leaseDirty)
+        entries[index] = MemoryObjectPage()
+        discarded += 1
+      } else if entry.page >= 0 && pages[entry.page].pins == 0 {
         releasePage(entry.page)
         entries[index] = MemoryObjectPage()
         discarded += 1
+        dataLost = true
       } else if entry.page < 0, let compressed = entry.compressed {
         _ = dropCompressed(compressed)
         entries[index] = MemoryObjectPage()
         discarded += 1
+        dataLost = true
       } else if entry.page < 0, entry.swapSlot >= 0 {
         _ = dropSwap(entry.swapSlot)
         entries[index] = MemoryObjectPage()
         discarded += 1
+        dataLost = true
       }
     }
-    if discarded != 0 { noteDiscard(&objects[object].purge) }
+    if dataLost { noteDiscard(&objects[object].purge) }
     return discarded
   }
 
-  /// Discard every unpinned volatile resident page. Objects containing
+  /// Discard every unpinned volatile backing reference. Objects containing
   /// compressed pages require the pool-aware overload; this conservative entry
   /// point does nothing rather than discarding only part of the volatile data.
-  public borrowing func discardVolatile(_ handle: MemoryObjectHandle) -> Int {
+  public borrowing func discardVolatile(
+    _ handle: MemoryObjectHandle, unpinFilePage: FilePageUnpin? = nil
+  ) -> Int {
     guard let object = objectIndex(handle), !hasCompressed(object), !hasSwapped(object) else { return 0 }
     return discardVolatileInternal(
       handle, validateCompressed: { _ in false }, dropCompressed: { _ in false },
-      validateSwap: { _, _ in false }, dropSwap: { _ in false })
+      validateSwap: { _, _ in false }, dropSwap: { _ in false }, unpinFilePage: unpinFilePage)
   }
 
   public borrowing func discardVolatile(
-    _ handle: MemoryObjectHandle, compressedPool pool: inout CompressedSegment
+    _ handle: MemoryObjectHandle, compressedPool pool: inout CompressedSegment,
+    unpinFilePage: FilePageUnpin? = nil
   ) -> Int {
     discardVolatileInternal(
       handle,
       validateCompressed: { pool.codec($0) != nil },
       dropCompressed: { pool.discard($0) },
       validateSwap: { _, _ in false },
-      dropSwap: { _ in false }
+      dropSwap: { _ in false },
+      unpinFilePage: unpinFilePage
     )
   }
 
   public borrowing func discardVolatile(
     _ handle: MemoryObjectHandle, compressedPool pool: inout CompressedSegment,
-    swapLedger ledger: inout SwapLedger
+    swapLedger ledger: inout SwapLedger, unpinFilePage: FilePageUnpin? = nil
   ) -> Int {
     discardVolatileInternal(
       handle,
@@ -1931,7 +1950,8 @@ public struct MemoryObjectSpace: ~Copyable {
       validateSwap: { slot, nonce in
         ledger.nonce(slot) == nonce && ledger.metadata(slot) != nil
       },
-      dropSwap: { ledger.retire($0) }
+      dropSwap: { ledger.retire($0) },
+      unpinFilePage: unpinFilePage
     )
   }
 

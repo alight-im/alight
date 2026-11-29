@@ -1,3 +1,4 @@
+import CTarwinTaskGate
 import Darwin
 import TarwinTaskProtocol
 
@@ -5,6 +6,9 @@ struct TaskRuntime {
   private struct ThreadSlot {
     var id: UInt64 = 0
     var port: mach_port_t = 0
+    var reply: mach_port_t = 0
+    var pthread: pthread_t?
+    var scheduling = tarwin_task_scheduling_state()
   }
 
   static func snapshot(address: UInt64, size: UInt64) -> TaskCommandReply {
@@ -124,7 +128,7 @@ struct TaskRuntime {
       }
       gate.register(index: index, thread: thread, id: id, tls: tls, reply: reply)
       registered = true
-      threads[index] = ThreadSlot(id: id, port: thread)
+      threads[index] = ThreadSlot(id: id, port: thread, reply: reply, pthread: pthread)
       return KERN_SUCCESS
     case .setThreadState(let id, let requested):
       guard let index = threadIndex(id) else { return KERN_INVALID_ARGUMENT }
@@ -146,7 +150,20 @@ struct TaskRuntime {
       return thread_resume(threads[index].port)
     case .terminateThread(let id):
       guard let index = threadIndex(id) else { return KERN_INVALID_ARGUMENT }
-      return thread_terminate(threads[index].port)
+      let status = thread_terminate(threads[index].port)
+      if status == KERN_SUCCESS {
+        tarwin_task_release_policy(&threads[index].scheduling)
+        _ = mach_port_mod_refs(mach_task_self_, threads[index].reply, MACH_PORT_RIGHT_RECEIVE, -1)
+        threads[index] = ThreadSlot()
+        gate.unregister(index: index)
+      }
+      return status
+    case .setThreadPolicy(let id, let policy, let period, let computation):
+      guard let index = threadIndex(id), let pthread = threads[index].pthread else {
+        return KERN_INVALID_ARGUMENT
+      }
+      return tarwin_task_apply_policy(
+        pthread, &threads[index].scheduling, policy, period, computation)
     case .terminate:
       return KERN_SUCCESS
     case .snapshot, .threadIdentity, .readMemory, .writeMemory:
