@@ -201,7 +201,8 @@ Update at sequence 683 — the copy-mode ceiling is reached, deliberately:
 - option surface complete as the backend allows: NoDelay, KeepAlive
   (+idle/interval/count), ReuseAddress, Ttl/HopLimit, Broadcast gate,
   MulticastJoin/Leave/Ttl/Loop, ReceiveTimestamps, TcpUserTimeout,
-  TypeOfService, ReceiveErrorQueue, datagram ReceiveBuffer/SendBuffer,
+  TypeOfService (DSCP on datagrams and stream paths, live-stream mutation
+  included), ReceiveErrorQueue, datagram ReceiveBuffer/SendBuffer,
   stream Linger, BindToInterface, UDP connect, TcpFastOpen. Datagram buffer options
   are byte budgets
   (default 1 MiB, at most 16 MiB) owned by the endpoint from creation, so
