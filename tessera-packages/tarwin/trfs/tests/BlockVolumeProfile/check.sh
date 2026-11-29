@@ -18,6 +18,7 @@ for target in aarch64-none-none-elf x86_64-unknown-none-elf riscv64-none-none-ea
     kcore/Sources/KCore tarwin-object/Sources/TarwinObject tarwin-mm/Sources/TarwinMM \
     tarwin-ipc/Sources/TarwinIPC tarwin-device/Sources/TarwinIoCompletion \
     tarwin-block/Sources/TarwinBlockWire tarwin-block/Sources/TarwinBlock \
+    tarwin-block/qos/Sources/TarwinBlockQos \
     trfs/Sources/TarwinFsWire trfs/Sources/TRFS trfs/Sources/TRFSBlock; do
     name=${path##*/}
     "$compiler" "$@" -no-allocations -emit-module -module-name "$name" "$root/$path"/*.swift \
