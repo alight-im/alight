@@ -14,3 +14,36 @@ import Testing
   #expect(quotientRoundedUp(UInt64.max, divisor: 1) == UInt64.max)
   #expect(quotientRoundedUp(UInt64.max, divisor: 2) == nil)
 }
+
+@Test func contextIDSpaceAllocatesReleasesAndBoundsExactly() {
+  let storage = UnsafeMutableBufferPointer<UInt64>.allocate(capacity: 64)
+  defer { storage.deallocate() }
+  guard var space = ContextIDSpace(bits: storage, capacity: 128) else {
+    Issue.record("init")
+    return
+  }
+  let empty = space.activeCount
+  #expect(empty == 0)
+  let a = space.allocate()
+  let b = space.allocate()
+  let two = space.activeCount
+  #expect(a == 0 && b == 1 && two == 2)
+  let hasA = space.contains(0)
+  let hasTwo = space.contains(2)
+  let hasHigh = space.contains(200)
+  #expect(hasA && !hasTwo && !hasHigh)
+  let badRelease = space.release(2)
+  #expect(!badRelease)
+  let released = space.release(0)
+  #expect(released)
+  let c = space.allocate()
+  #expect(c == 0)
+  let outOfRange = space.release(200)
+  #expect(!outOfRange)
+  let zeroSpace = ContextIDSpace(bits: storage, capacity: 0)
+  if case .some = zeroSpace { Issue.record("zero capacity accepted") }
+  var ids: [UInt16] = []
+  guard var small = ContextIDSpace(bits: storage, capacity: 4) else { return }
+  while let id = small.allocate() { ids.append(id) }
+  #expect(ids == [0, 1, 2, 3])
+}

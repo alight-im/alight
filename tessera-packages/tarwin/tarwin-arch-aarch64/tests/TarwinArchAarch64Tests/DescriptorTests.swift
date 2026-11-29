@@ -36,3 +36,18 @@ import Testing
   #expect(!armUserLeafMatchesCachePolicy(uncached, cachePolicy: .writeCombining))
   #expect(!armUserLeafMatchesCachePolicy(0, cachePolicy: .writeBack))
 }
+
+@Test func tlbiOperandsAndStaleLeafInvalidation() {
+  let va: UInt64 = 1 << 32
+  #expect(armTlbiOperand(.vale1is, va: va, asid: 7) == (UInt64(7) << 48) | (va >> 12))
+  #expect(armTlbiOperand(.vae1is, va: va + 1, asid: 7) == nil)
+  #expect(armTlbiOperand(.aside1is, va: 0, asid: 7) == UInt64(7) << 48)
+  #expect(armTlbiOperand(.aside1is, va: va, asid: 7) == nil)
+  #expect(armTlbiOperand(.vmalle1is, va: 0, asid: 0) == 0)
+  #expect(armTlbiOperand(.vmalle1is, va: va, asid: 0) == nil)
+  let leaf = armUserPageCached(0x40000, write: true, execute: false, lpa2: false, cachePolicy: .writeBack)
+  #expect(armStaleLeafInvalidation(leaf: leaf, va: va, asid: 7, cachePolicy: .writeBack, publishedGeneration: 3, currentGeneration: 3) == nil)
+  #expect(armStaleLeafInvalidation(leaf: leaf, va: va, asid: 7, cachePolicy: .writeBack, publishedGeneration: 3, currentGeneration: 4) == nil)
+  let stale = armStaleLeafInvalidation(leaf: leaf, va: va, asid: 7, cachePolicy: .device, publishedGeneration: 3, currentGeneration: 4)
+  #expect(stale?.0 == .vale1is && stale?.1 == (UInt64(7) << 48) | (va >> 12))
+}
