@@ -484,7 +484,7 @@ public struct MemorySyncCalls<C: MemoryCallContext>: CallProvider {
   /// against its MM object identity and koid, drop the pin.
   private func withMemory(
     _ name: UInt64, need: UInt64,
-    _ body: (UInt64, MemoryObjectHandle) -> CallResult
+    _ body: (UInt64, MemoryObjectHandle, UInt64) -> CallResult
   ) -> CallResult {
     switch context.pinCaller({ $0.pinWithinEpoch(name, kind: TarwinKind.memory, need: need) }) {
     case .invalidHandle: return memoryCallError(2)
@@ -496,7 +496,7 @@ public struct MemorySyncCalls<C: MemoryCallContext>: CallProvider {
         grant.drop { context.retire($0) }
         return memoryCallError(90)
       }
-      let result = body(koid, object)
+      let result = body(koid, object, grant.rights)
       grant.drop { context.retire($0) }
       return result
     }
@@ -584,7 +584,7 @@ public struct MemorySyncCalls<C: MemoryCallContext>: CallProvider {
 
   private func resize(_ words: UnsafeBufferPointer<UInt64>) -> CallResult {
     let size = words[1]
-    return withMemory(words[0], need: TarwinRights.manage) { koid, object in
+    return withMemory(words[0], need: TarwinRights.manage) { koid, object, _ in
       let pageSize = UInt64(self.context.memory.objects.pageSize)
       guard size % pageSize == 0, self.context.memory.resizable(koid) else {
         return memoryCallError(1)
@@ -605,7 +605,7 @@ public struct MemorySyncCalls<C: MemoryCallContext>: CallProvider {
   private func slice(_ words: UnsafeBufferPointer<UInt64>) -> CallResult {
     let offset = words[1], length = words[2], options = words[3]
     guard options == 0 || options == 1 else { return memoryCallError(1) }
-    return withMemory(words[0], need: TarwinRights.duplicate) { parentKoid, parent in
+    return withMemory(words[0], need: TarwinRights.duplicate) { parentKoid, parent, parentRights in
       let pageSize = UInt64(self.context.memory.objects.pageSize)
       guard length != 0, offset % pageSize == 0, length % pageSize == 0,
         offset <= UInt64(Int.max), length <= UInt64(Int.max)
@@ -634,7 +634,8 @@ public struct MemorySyncCalls<C: MemoryCallContext>: CallProvider {
         return memoryCallError(30)
       }
       self.context.memory.attachReservedObject(binding, object: child)
-      guard let minted = self.context.mintMemory(rights: TarwinRights.defaultCreated | TarwinRights.map)
+      let sliceRights = parentRights & (TarwinRights.defaultCreated | TarwinRights.map)
+      guard let minted = self.context.mintMemory(rights: sliceRights)
       else {
         self.abandonUnpublishedBinding(binding)
         return memoryCallError(32)
@@ -665,7 +666,7 @@ public struct MemorySyncCalls<C: MemoryCallContext>: CallProvider {
       offset <= UInt64(Int.max) - length
     else { return memoryCallError(6) }
     guard address <= UInt64.max - (length - 1) else { return memoryCallError(1) }
-    return withMemory(words[0], need: need) { _, object in
+    return withMemory(words[0], need: need) { _, object, _ in
       guard self.extentContains(object, offset: offset, length: length) else {
         return memoryCallError(6)
       }
@@ -1164,7 +1165,7 @@ public struct MemorySyncCalls<C: MemoryCallContext>: CallProvider {
   }
 
   private func lock(_ words: UnsafeBufferPointer<UInt64>) -> CallResult {
-    withMemory(words[0], need: TarwinRights.manage) { koid, object in
+    withMemory(words[0], need: TarwinRights.manage) { koid, object, _ in
       guard self.context.memory.discardable(koid) else { return memoryCallError(23) }
       guard let survived = self.context.memory.objects.markPurgeable(object, volatile: false)
       else { return memoryCallError(23) }
@@ -1173,7 +1174,7 @@ public struct MemorySyncCalls<C: MemoryCallContext>: CallProvider {
   }
 
   private func unlock(_ words: UnsafeBufferPointer<UInt64>) -> CallResult {
-    withMemory(words[0], need: TarwinRights.manage) { koid, object in
+    withMemory(words[0], need: TarwinRights.manage) { koid, object, _ in
       guard self.context.memory.discardable(koid) else { return memoryCallError(23) }
       guard let marked = self.context.memory.objects.markPurgeable(object, volatile: true)
       else { return memoryCallError(23) }
@@ -1185,7 +1186,7 @@ public struct MemorySyncCalls<C: MemoryCallContext>: CallProvider {
     let policy = words[1]
     guard policy <= 2 else { return memoryCallError(1) }
     if context.callerEntitlements() & TarwinEntitlement.driver == 0 { return memoryCallError(5) }
-    return withMemory(words[0], need: TarwinRights.manage) { koid, object in
+    return withMemory(words[0], need: TarwinRights.manage) { koid, object, _ in
       // Unmapping does not undo the first publication of the object.
       guard !self.context.memory.hasEverBeenMapped(koid) else { return memoryCallError(22) }
       let cachePolicy: MemoryCachePolicy

@@ -193,7 +193,7 @@ final class HostedMemoryCallContext: MemoryCallContext {
     state.headers.append(stored)
     let installed = process.withHandlesWriter { table -> UInt64? in
       if case .installed(let name) = table.install(
-        UnsafePointer(stored), rights: stored.pointee.maximumRights)
+        UnsafePointer(stored), rights: rights)
       { return name }
       return nil
     }
