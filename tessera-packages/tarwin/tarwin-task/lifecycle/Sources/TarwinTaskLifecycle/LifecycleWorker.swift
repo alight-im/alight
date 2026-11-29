@@ -2,9 +2,9 @@ import KCore
 import TarwinCallKernel
 import TarwinMemoryKernel
 
-/// One bounded lifecycle maintenance round. Both counters are costs of work
-/// actually performed, not of queue entries merely examined; callers use them
-/// to decide whether the worker must run again before idling.
+/// One bounded lifecycle maintenance round. The drain counters are costs of
+/// work actually performed, not of queue entries merely examined; callers use
+/// them to decide whether the worker must run again before idling.
 public struct LifecycleWorkerReport: Sendable, Equatable {
   public var standing = LifecycleStandingDrain()
   public var terminations = LifecycleTerminationDrain()
@@ -28,9 +28,10 @@ private struct LifecycleDroppedPolicyConsumer: LifecyclePolicyConsumer {
 }
 
 /// The sleepable worker edge of task lifecycle composition. Interrupts and
-/// call paths only enqueue level state; this worker is the one place that
-/// drains standing projections, resolves deferred job-footprint violations
-/// and settles queued address-space teardown. Every drain is explicitly
+/// call paths only enqueue standing level state or exact termination facts;
+/// this worker is the one place that drains their projections, resolves
+/// deferred job-footprint violations and settles queued address-space
+/// teardown. Every drain is explicitly
 /// bounded so the worker can run beneath a memory or scheduling deadline and
 /// cannot be captured by a continually refilled queue. It is unsafe to use
 /// because it stores the composition's pinned task, registry and memory-space
@@ -67,7 +68,7 @@ where Machine.MemoryLock == Lock {
   ) -> LifecycleWorkerReport {
     var report = LifecycleWorkerReport()
     report.standing = unsafe registry.pointee.drainStandingKicks(
-      tasks: tasks, maximum: maximum, consumer: &consumer)
+      tasks: tasks, maximum: maximum, machine: machine, consumer: &consumer)
     report.terminations = unsafe registry.pointee.drainTerminations(
       maximum: maximum, consumer: &consumer)
     report.footprintViolations = unsafe registry.pointee.drainFootprintViolations(
@@ -95,6 +96,7 @@ where Machine.MemoryLock == Lock {
     total.standing.popped += round.standing.popped
     total.standing.applied += round.standing.applied
     total.standing.missing += round.standing.missing
+    total.standing.terminationRequested += round.standing.terminationRequested
     total.terminations.popped += round.terminations.popped
     total.footprintViolations.popped += round.footprintViolations.popped
     total.footprintViolations.resolved += round.footprintViolations.resolved

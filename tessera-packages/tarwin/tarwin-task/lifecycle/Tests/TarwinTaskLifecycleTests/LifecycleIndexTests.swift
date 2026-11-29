@@ -221,6 +221,25 @@ final class LifecycleIndexTests: XCTestCase {
     return try body(&projection)
   }
 
+  private final class TerminationOrderProbe: LifecyclePolicyConsumer {
+    let records: UnsafeMutableBufferPointer<LifecycleProcessRecord>
+    let slot: Int
+    var removedProcesses: [UInt64] = []
+    var statesDuringRemoval: [UInt8] = []
+
+    init(records: UnsafeMutableBufferPointer<LifecycleProcessRecord>, slot: Int) {
+      self.records = records
+      self.slot = slot
+    }
+
+    func apply(_ policy: LifecycleProcessPolicy, process: UInt64) {}
+
+    func remove(process: UInt64) {
+      removedProcesses.append(process)
+      statesDuringRemoval.append(records[slot].state)
+    }
+  }
+
   private func policy(_ value: UInt8) -> LifecycleProcessPolicy {
     LifecycleProcessPolicy(
       ioRank: value, cpuShare: UInt32(value) * 11, maxQos: value / 2, frozen: false)
@@ -256,10 +275,13 @@ final class LifecycleIndexTests: XCTestCase {
         XCTAssertEqual(registry.records[2].generation, 9)
         XCTAssertEqual(projection.policy(forProcess: 501), policy(4))
 
-        let firstDrain = registry.drainTerminations(maximum: 1, consumer: &projection)
+        var probe = TerminationOrderProbe(records: registry.records, slot: 1)
+        let firstDrain = registry.drainTerminations(maximum: 1, consumer: &probe)
         XCTAssertEqual(firstDrain.popped, 1)
         XCTAssertTrue(firstDrain.remaining)
-        XCTAssertNil(projection.policy(forProcess: 501))
+        XCTAssertEqual(probe.removedProcesses, [501])
+        XCTAssertEqual(probe.statesDuringRemoval, [LifecycleProcessRecord.retired])
+        XCTAssertEqual(projection.policy(forProcess: 501), policy(4))
         XCTAssertEqual(projection.policy(forProcess: 502), policy(5))
         XCTAssertEqual(registry.records[1].state, LifecycleProcessRecord.free)
         XCTAssertEqual(registry.records[1].generation, 4)
@@ -354,10 +376,17 @@ final class LifecycleIndexTests: XCTestCase {
       XCTAssertFalse(registry.retire(token))
 
       XCTAssertTrue(registry.addressSpaceReleased(slot: 42))
-      XCTAssertEqual(registry.records[slot].state, LifecycleProcessRecord.free)
-      XCTAssertEqual(registry.records[slot].generation, 8)
+      XCTAssertEqual(registry.records[slot].state, LifecycleProcessRecord.retired)
+      XCTAssertEqual(registry.records[slot].generation, 7)
       XCTAssertNil(registry.memorySlotIndex.find(42))
       XCTAssertTrue(registry.memoryTeardownComplete(of: token))
+
+      withProjection(capacity: 1) { projection in
+        let drain = registry.drainTerminations(maximum: 1, consumer: &projection)
+        XCTAssertEqual(drain.popped, 1)
+      }
+      XCTAssertEqual(registry.records[slot].state, LifecycleProcessRecord.free)
+      XCTAssertEqual(registry.records[slot].generation, 8)
     }
   }
 
@@ -382,9 +411,16 @@ final class LifecycleIndexTests: XCTestCase {
       XCTAssertFalse(registry.memoryTeardownComplete(of: token))
 
       XCTAssertTrue(registry.retire(token))
+      XCTAssertEqual(registry.records[slot].state, LifecycleProcessRecord.retired)
+      XCTAssertEqual(registry.records[slot].generation, 3)
+      XCTAssertTrue(registry.memoryTeardownComplete(of: token))
+
+      withProjection(capacity: 1) { projection in
+        let drain = registry.drainTerminations(maximum: 1, consumer: &projection)
+        XCTAssertEqual(drain.popped, 1)
+      }
       XCTAssertEqual(registry.records[slot].state, LifecycleProcessRecord.free)
       XCTAssertEqual(registry.records[slot].generation, 4)
-      XCTAssertTrue(registry.memoryTeardownComplete(of: token))
     }
   }
 

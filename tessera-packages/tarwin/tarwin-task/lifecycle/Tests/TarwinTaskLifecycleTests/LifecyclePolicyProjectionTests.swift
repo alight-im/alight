@@ -1,3 +1,4 @@
+@testable import TarwinObject
 import XCTest
 
 @testable import TarwinTaskLifecycle
@@ -40,6 +41,14 @@ final class LifecyclePolicyProjectionTests: XCTestCase {
       XCTAssertEqual(projection.processCount, 1)
       XCTAssertFalse(projection.didOverflow)
     }
+  }
+
+  func testTerminalJobStandingProjectsAsTerminating() {
+    let standing = ProcessStanding(
+      gate: .terminate, jetsamBand: 2, ioRank: 3, cpuShare: 4, maxQos: 5, footprint: 6)
+    let policy = LifecycleProcessPolicy(standing: standing)
+    XCTAssertTrue(policy.terminating)
+    XCTAssertFalse(policy.frozen)
   }
 
   func testCapacityOverflowDoesNotDisplaceExistingProcesses() {

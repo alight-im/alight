@@ -9,18 +9,26 @@ public struct LifecycleProcessPolicy: Equatable, Sendable {
   public let cpuShare: UInt32
   public let maxQos: UInt8
   public let frozen: Bool
+  /// The job tree has condemned this process. Scheduler and I/O consumers
+  /// must not mistake the interval before teardown publication for an
+  /// ordinary runnable process.
+  public let terminating: Bool
 
-  public init(ioRank: UInt8, cpuShare: UInt32, maxQos: UInt8, frozen: Bool) {
+  public init(
+    ioRank: UInt8, cpuShare: UInt32, maxQos: UInt8, frozen: Bool,
+    terminating: Bool = false
+  ) {
     self.ioRank = ioRank
     self.cpuShare = cpuShare
     self.maxQos = maxQos
     self.frozen = frozen
+    self.terminating = terminating
   }
 
   public init(standing: ProcessStanding) {
     self.init(
       ioRank: standing.ioRank, cpuShare: standing.cpuShare, maxQos: standing.maxQos,
-      frozen: standing.gate == .frozen)
+      frozen: standing.gate == .frozen, terminating: standing.gate == .terminate)
   }
 }
 
@@ -88,8 +96,9 @@ extension TaskLifecycleRegistry {
   /// never run ahead of the memory state their policy implies.
   @_semantics("tarwin.context.sleepable")
   @discardableResult
-  public mutating func drainStandingKicks<Consumer: LifecyclePolicyConsumer & ~Copyable>(
-    tasks: UnsafeMutablePointer<KernelTaskSpace>, maximum: Int, consumer: inout Consumer
+  public mutating func drainStandingKicks<Consumer: LifecyclePolicyConsumer & ~Copyable, M: CallMachine>(
+    tasks: UnsafeMutablePointer<KernelTaskSpace>, maximum: Int, machine: M,
+    consumer: inout Consumer
   ) -> LifecycleStandingDrain {
     var result = LifecycleStandingDrain()
     while result.popped < maximum {
@@ -105,6 +114,11 @@ extension TaskLifecycleRegistry {
       if application.schedulingOrIOChanged || application.previous == nil {
         consumer.apply(
           LifecycleProcessPolicy(standing: application.current), process: application.process)
+      }
+      if unsafe terminateForTerminalStanding(
+        application, token: kick.token, tasks: tasks, machine: machine)
+      {
+        result.terminationRequested += 1
       }
     }
     result.remaining = hasStandingKicks()
