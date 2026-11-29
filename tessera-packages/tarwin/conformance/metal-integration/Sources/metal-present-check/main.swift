@@ -15,7 +15,7 @@ func check(_ yes: Bool, _ message: String) throws { if !yes { throw CheckError(m
 // test. No external surface, user-selected file, or global lookup exists.
 final class Offscreen: PresentHost {
   let binding: PresentBinding, driver: MetalSurfaceDevice, image: any MTLTexture
-  var pinned = false, allowRead = false
+  var pinned = false, allowRead = false, failIndeterminate = false, drainOK = true
   init(_ b: PresentBinding, _ driver: MetalSurfaceDevice, _ source: any MTLTexture) {
     binding = b
     self.driver = driver
@@ -36,8 +36,10 @@ final class Offscreen: PresentHost {
   }
   func submit(_ command: MetalPresentCommand, lease: UInt64) -> PresentSubmission {
     guard pinned && lease == 1 else { return .notSubmitted }
+    if failIndeterminate { return .indeterminate }
     let result = driver.submit(bytes: command.bytes, by: 5) {
-      self.allowRead && $0 == 73 ? self.image : nil
+      guard self.allowRead && $0 == 73 else { return nil }
+      return MosaicMetalSourceGrant(image: 73, client: 5, context: 44, epoch: 7, texture: self.image)
     }
     switch result {
     case .accepted: return .accepted
@@ -50,7 +52,180 @@ final class Offscreen: PresentHost {
     pinned = false
     allowRead = false
   }
-  func stopAndDrain(_ b: PresentBinding) -> Bool { !pinned && b == binding }
+  func stopAndDrain(_ b: PresentBinding) -> Bool { drainOK && b == binding }
+}
+
+// A wire command exactly as a guest presentation encoder emits one: TMS1
+// version 1, little-endian epoch, serial, surface, source, deadline, color
+// and dimensions, trailing zero word.
+func wireCommand(
+  epoch: UInt64, serial: UInt64, surface: UInt64, source: UInt64, deadline: UInt64,
+  color: UInt32, width: UInt32 = 64, height: UInt32 = 48
+) -> [UInt8] {
+  var out = Array("TMS1".utf8)
+  func le(_ value: UInt64, _ count: Int) {
+    for index in 0..<count { out.append(UInt8(truncatingIfNeeded: value >> (8 * index))) }
+  }
+  le(1, 2)
+  le(source == 0 ? 1 : 2, 2)
+  le(epoch, 8); le(serial, 8); le(surface, 8); le(source, 8); le(deadline, 8)
+  le(UInt64(color), 4); le(UInt64(width), 4); le(UInt64(height), 4); le(0, 4)
+  return out
+}
+
+/// The phase of a TMC1 completion, or nil when the bytes are not one.
+func completionPhase(_ bytes: [UInt8]?) -> UInt64? {
+  guard let bytes, bytes.count == 32, bytes.prefix(4).elementsEqual("TMC1".utf8),
+    bytes[4] == 1, bytes[5] == 0
+  else { return nil }
+  return UInt64(bytes[6]) | UInt64(bytes[7]) << 8
+}
+
+// Bounded failure recovery of the presentation channel, exercised end to end
+// against the real Metal queue: stale completions, an out-of-order release,
+// an indeterminate submission, an expired deadline, a GPU failure event and
+// a drain timeout. A failed channel keeps its pins until a successful drain;
+// a drain timeout never unpins.
+func failureRecovery(queue: MTLCommandQueue, target: any MTLTexture, console: GuestConsole) throws {
+  func channel() throws -> (Offscreen, MetalPresentation) {
+    let grant = try require(
+      MosaicGrant(
+        client: 5, context: 44, compositor: 9, epoch: 7, surface: 19, width: 64, height: 48,
+        chargedBytes: 12288),
+      "grant")
+    let device = try require(MetalSurfaceDevice(grant: grant, queue: queue, target: target), "driver")
+    let binding = try require(PresentBinding(guest: 1, context: 44, epoch: 7), "binding")
+    // No blit readback occurs in the failure scenarios; the target stands in
+    // for the never-read source image.
+    let host = Offscreen(binding, device, target)
+    let vmm = try require(MetalPresentation(binding: binding, maxInFlight: 1, host: host), "channel")
+    return (host, vmm)
+  }
+
+  // Stale or foreign completion events complete nothing and release nothing.
+  do {
+    let (host, vmm) = try channel()
+    let now = host.monotonicNow()
+    let wire = wireCommand(
+      epoch: 7, serial: 1, surface: 19, source: 0, deadline: now + 5_000_000_000,
+      color: 0xff80_4020)
+    try check(vmm.receive(wire) == .submitted && host.pinned, "stale: submission")
+    try check(
+      vmm.completed(epoch: 8, serial: 1, surface: 19, phase: .gpuCompleted) == nil
+        && vmm.completed(epoch: 7, serial: 2, surface: 19, phase: .gpuCompleted) == nil
+        && vmm.completed(epoch: 7, serial: 1, surface: 20, phase: .compositorReleased) == nil,
+      "stale completions must produce no completion bytes")
+    try check(host.pinned, "stale completions must not release the frame")
+    var event: MosaicReceipt?
+    while host.monotonicNow() < now + 5_000_000_000 && event == nil {
+      event = host.driver.poll()
+      if event == nil { Thread.sleep(forTimeInterval: 0.001) }
+    }
+    let gpuEvent = try require(event, "stale: GPU completion timeout")
+    try check(
+      vmm.completed(epoch: gpuEvent.epoch, serial: gpuEvent.serial, surface: gpuEvent.surface,
+        phase: .gpuCompleted) != nil && host.pinned,
+      "genuine GPU completion after stale events")
+    try check(
+      vmm.completed(epoch: gpuEvent.epoch, serial: gpuEvent.serial, surface: gpuEvent.surface,
+        phase: .compositorReleased) != nil && !host.pinned,
+      "genuine release after stale events")
+    try check(vmm.close(), "stale: drain")
+    console.note("Stale-completion recovery passed: foreign events released nothing, genuine sequence completed.")
+  }
+
+  // A compositor release ahead of the GPU completion fails the channel: the
+  // failure completion is exact, the pin is retained, no further command or
+  // completion moves, and only a drain releases the lease.
+  do {
+    let (host, vmm) = try channel()
+    let now = host.monotonicNow()
+    let wire = wireCommand(
+      epoch: 7, serial: 1, surface: 19, source: 0, deadline: now + 5_000_000_000,
+      color: 0xff80_4020)
+    try check(vmm.receive(wire) == .submitted, "out-of-order: submission")
+    let failure = vmm.completed(epoch: 7, serial: 1, surface: 19, phase: .compositorReleased)
+    try check(completionPhase(failure) == PresentPhase.failed.rawValue, "out-of-order release must fail the channel")
+    try check(host.pinned, "failed channel must keep its pin")
+    let later = wireCommand(
+      epoch: 7, serial: 2, surface: 19, source: 0, deadline: now + 5_000_000_000,
+      color: 0xff80_4020)
+    try check(vmm.receive(later) == .rejected, "failed channel must reject further commands")
+    try check(
+      vmm.completed(epoch: 7, serial: 1, surface: 19, phase: .gpuCompleted) == nil,
+      "failed channel must ignore later events")
+    try check(vmm.close() && !host.pinned, "drain releases the failed frame")
+    console.note("Out-of-order release recovery passed: channel failed exactly once, pin retained until drain.")
+  }
+
+  // An indeterminate submission is a bounded failure, never a silent drop:
+  // the failure completion is returned at submission time and the lease is
+  // retained until the drain.
+  do {
+    let (host, vmm) = try channel()
+    host.failIndeterminate = true
+    let now = host.monotonicNow()
+    let wire = wireCommand(
+      epoch: 7, serial: 1, surface: 19, source: 0, deadline: now + 5_000_000_000,
+      color: 0xff80_4020)
+    guard case .failed(let bytes) = vmm.receive(wire) else {
+      throw CheckError(message: "indeterminate submission must fail in band")
+    }
+    try check(completionPhase(bytes) == PresentPhase.failed.rawValue, "indeterminate completion phase")
+    try check(host.pinned, "indeterminate submission must keep its pin")
+    try check(vmm.receive(wire) == .rejected, "failed channel must reject replay")
+    try check(vmm.close() && !host.pinned, "drain after indeterminate submission")
+    console.note("Indeterminate submission recovery passed: in-band failure, pin retained until drain.")
+  }
+
+  // A command whose deadline has passed is refused before anything is
+  // pinned, while the same command inside its deadline is accepted.
+  do {
+    let (host, vmm) = try channel()
+    let now = host.monotonicNow()
+    let expired = wireCommand(
+      epoch: 7, serial: 1, surface: 19, source: 0, deadline: now, color: 0xff80_4020)
+    try check(vmm.receive(expired) == .rejected && !host.pinned, "expired deadline must be refused before pinning")
+    let live = wireCommand(
+      epoch: 7, serial: 1, surface: 19, source: 0, deadline: now + 5_000_000_000,
+      color: 0xff80_4020)
+    try check(vmm.receive(live) == .submitted && host.pinned, "live deadline must be accepted")
+    try check(vmm.close(), "deadline: drain")
+    console.note("Deadline refusal passed: expired command pinned nothing, live command accepted.")
+  }
+
+  // A trusted GPU failure event fails the channel once, in order, with the
+  // pin retained until the drain.
+  do {
+    let (host, vmm) = try channel()
+    let now = host.monotonicNow()
+    let wire = wireCommand(
+      epoch: 7, serial: 1, surface: 19, source: 0, deadline: now + 5_000_000_000,
+      color: 0xff80_4020)
+    try check(vmm.receive(wire) == .submitted, "failure-event: submission")
+    let failure = vmm.completed(epoch: 7, serial: 1, surface: 19, phase: .failed)
+    try check(completionPhase(failure) == PresentPhase.failed.rawValue, "GPU failure event must fail the channel")
+    try check(host.pinned, "failure event must keep its pin")
+    try check(vmm.close() && !host.pinned, "drain after failure event")
+    console.note("GPU failure recovery passed: failure completion exact, pin retained until drain.")
+  }
+
+  // A drain timeout never unpins: close reports the timeout, keeps every
+  // lease, and only the later successful drain releases them.
+  do {
+    let (host, vmm) = try channel()
+    host.drainOK = false
+    let now = host.monotonicNow()
+    let wire = wireCommand(
+      epoch: 7, serial: 1, surface: 19, source: 0, deadline: now + 5_000_000_000,
+      color: 0xff80_4020)
+    try check(vmm.receive(wire) == .submitted, "drain-timeout: submission")
+    try check(!vmm.close(), "drain timeout must report failure")
+    try check(host.pinned, "drain timeout must never unpin")
+    host.drainOK = true
+    try check(vmm.close() && !host.pinned, "successful drain releases the lease")
+    console.note("Drain-timeout recovery passed: timeout unpinned nothing, later drain released exactly once.")
+  }
 }
 
 func run(guest: Bool) throws {
@@ -176,6 +351,12 @@ func run(guest: Bool) throws {
     )
   }
   try check(vmm.close(), "drain")
+  if !guest {
+    // The booted guest drives only the happy path through the relay; the
+    // bounded failure-recovery cases exercise the same channel and driver
+    // against the real queue here.
+    try failureRecovery(queue: queue, target: target, console: console)
+  }
   if guest { try console.finish() }
   console.note(
     "Device: \(gpu.name). \(guest ? "QEMU debug guest and monitor relay" : "Hosted, no booted guest"); no physical scanout or W4/W11 acceptance."
