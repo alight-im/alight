@@ -1,4 +1,8 @@
+#if os(macOS)
 import Darwin
+#else
+import Glibc
+#endif
 
 func tempDir() -> String {
   var t = Array("/tmp/h4trfs.XXXXXX".utf8CString)
@@ -7,9 +11,15 @@ func tempDir() -> String {
 func removeTree(_ path: String) {
   if let d = opendir(path) {
     while let e = readdir(d) {
+      #if os(macOS)
       let name = withUnsafeBytes(of: e.pointee.d_name) {
         String(decoding: $0.prefix(Int(e.pointee.d_namlen)), as: UTF8.self)
       }
+      #else
+      let name = withUnsafeBytes(of: e.pointee.d_name) {
+        String(cString: $0.bindMemory(to: CChar.self).baseAddress!)
+      }
+      #endif
       if name == "." || name == ".." { continue }
       removeTree(path + "/" + name)
     }

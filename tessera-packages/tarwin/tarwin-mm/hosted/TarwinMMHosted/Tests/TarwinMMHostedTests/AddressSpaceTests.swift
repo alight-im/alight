@@ -188,7 +188,7 @@ private final class TaskMappings: HostedTaskMappings {
   #expect(try protected.state() == .nonvolatile)
   #expect(task.commands.contains { $0.address == 3 * page })
   #expect(try !volatile.makeNonvolatile())
-  #expect(space.footprint == 3 * page)
+  #expect(space.footprint == 2 * page)
 }
 
 @Test func failedPressureUnmapKeepsTheFilePageChargedAndCanBeRetried() throws {

@@ -389,6 +389,42 @@ private func withArenaAndTable(
 }
 
 
+@Test func largeAllocationGuardsDetectCorruption() {
+  let memory = UnsafeMutableRawPointer.allocate(byteCount: 256 * 1024, alignment: 4096)
+  defer { memory.deallocate() }
+  var slotStorage = [LargeAllocationSlot](repeating: LargeAllocationSlot(), count: 2)
+  slotStorage.withUnsafeMutableBufferPointer { slots in
+    let raw = UnsafeMutableRawBufferPointer(start: memory, count: 256 * 1024)
+    guard var large = LargeObjectAllocator(memory: raw, slots: slots, pageSize: 4096) else {
+      Issue.record("large allocator setup")
+      return
+    }
+    guard let payload = large.allocate(size: 65537, alignment: 4096, typeID: 91) else {
+      Issue.record("large allocation")
+      return
+    }
+    let base = UInt(bitPattern: payload)
+    guard let leading = UnsafeMutableRawPointer(bitPattern: base - 4096),
+      let trailing = UnsafeMutableRawPointer(bitPattern: base + 69632)
+    else {
+      Issue.record("guard pointers")
+      return
+    }
+    leading.storeBytes(of: UInt8(1), toByteOffset: 0, as: UInt8.self)
+    let leadingDetected = large.guardsValidate(payload)
+    #expect(!leadingDetected)
+    leading.storeBytes(of: UInt8(0), toByteOffset: 0, as: UInt8.self)
+    trailing.storeBytes(of: UInt8(1), toByteOffset: 4095, as: UInt8.self)
+    let trailingDetected = large.guardsValidate(payload)
+    #expect(!trailingDetected)
+    trailing.storeBytes(of: UInt8(0), toByteOffset: 4095, as: UInt8.self)
+    let clean = large.guardsValidate(payload)
+    #expect(clean)
+    let freed = large.free(payload)
+    #expect(freed)
+  }
+}
+
 @Test func allocatorEntriesRouteLargeAllocationsAndReallocations() {
   let smallMemory = UnsafeMutableRawPointer.allocate(byteCount: 8192, alignment: 4096)
   let largeMemory = UnsafeMutableRawPointer.allocate(byteCount: 256 * 1024, alignment: 4096)

@@ -171,6 +171,12 @@ public struct LargeObjectAllocator: ~Copyable {
     slots[selected].generation += 1
     let payload = memory.baseAddress! + slots[selected].offset + pageSize
     payload.initializeMemory(as: UInt8.self, repeating: 0, count: Int(layout.alignedBytes))
+    // Guard extents are zero-canaries in this logical model: the architecture
+    // layer owns actual unmapping, while zeroing here lets validation detect
+    // any nonzero write into either guard region.
+    (payload - pageSize).initializeMemory(as: UInt8.self, repeating: 0, count: pageSize)
+    (payload + Int(layout.alignedBytes)).initializeMemory(
+      as: UInt8.self, repeating: 0, count: pageSize)
     if policy == .synchronousMTE {
       guard let randomTag else { return nil }
       if !slots[selected].tagged {
@@ -265,7 +271,16 @@ public struct LargeObjectAllocator: ~Copyable {
     let displacement = Int(value - base)
     for i in slots.indices where slots[i].active {
       if displacement == slots[i].offset + pageSize {
-        return displacement >= pageSize && slots[i].totalBytes >= 2 * pageSize
+        guard displacement >= pageSize, slots[i].totalBytes >= 2 * pageSize,
+          let leading = UnsafeMutableRawPointer(bitPattern: value - UInt(pageSize)),
+          let trailing = UnsafeMutableRawPointer(
+            bitPattern: value + UInt(slots[i].totalBytes - 2 * pageSize))
+        else { return false }
+        for byte in 0..<pageSize {
+          if leading.load(fromByteOffset: byte, as: UInt8.self) != 0 { return false }
+          if trailing.load(fromByteOffset: byte, as: UInt8.self) != 0 { return false }
+        }
+        return true
       }
     }
     return false

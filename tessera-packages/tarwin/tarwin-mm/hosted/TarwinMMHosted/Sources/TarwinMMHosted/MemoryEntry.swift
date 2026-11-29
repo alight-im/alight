@@ -1,3 +1,4 @@
+#if os(macOS)
 import Darwin
 import Foundation
 import libkern
@@ -320,3 +321,4 @@ final class HostedPurgeableState {
     }
   }
 }
+#endif

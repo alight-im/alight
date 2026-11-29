@@ -1,5 +1,9 @@
+#if os(macOS)
 import CryptoKit
 import Darwin
+#else
+import Glibc
+#endif
 import Synchronization
 import TRFS
 import TarwinBlockHosted
@@ -18,7 +22,11 @@ public struct HostedTrfsMedia: TrfsMedia {
   }
   public func flush() -> Bool { device.flush() }
   public func sha256(_ bytes: UnsafeRawBufferPointer) -> TrfsDigest {
+    #if os(macOS)
     SHA256.hash(data: bytes).withUnsafeBytes { TrfsDigest($0)! }
+    #else
+    hostedSHA256(bytes).withUnsafeBytes { TrfsDigest($0)! }
+    #endif
   }
 }
 

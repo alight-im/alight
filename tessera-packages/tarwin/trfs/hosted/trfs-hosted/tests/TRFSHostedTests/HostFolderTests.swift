@@ -1,4 +1,9 @@
+#if os(macOS)
+#if os(macOS)
 import Darwin
+#else
+import Glibc
+#endif
 import TRFS
 import TarwinDevice
 import TarwinFsWire
@@ -214,3 +219,4 @@ final class HostFolderTests: XCTestCase {
   }
   func CMSG_SPACE_INT() -> Int { (MemoryLayout<cmsghdr>.size + 4 + 7) & ~7 }
 }
+#endif
