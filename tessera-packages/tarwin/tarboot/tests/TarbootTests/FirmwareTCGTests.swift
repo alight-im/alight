@@ -9,6 +9,166 @@ import Testing
   nonisolated(unsafe) private var failAt: UInt8 = 0
   nonisolated(unsafe) private var calls: [UInt8] = []
 
+  private struct CaptureFixture {
+    let protocolTable: UnsafeRawPointer
+    let firmwareLog: UnsafeMutableRawPointer
+    let storage: UnsafeMutableRawPointer
+    var maps = 0
+    var exits = 0
+  }
+
+  // The C callbacks borrow this fixture only for the duration of this test.
+  nonisolated(unsafe) private var captureFixture: UnsafeMutablePointer<CaptureFixture>?
+
+  @Test func capturedLogSurvivesRejectedAliasedExit() {
+    let log = UnsafeMutableRawPointer.allocate(byteCount: 4096, alignment: 4096)
+    let storage = UnsafeMutableRawPointer.allocate(byteCount: 4096, alignment: 4096)
+    defer { log.deallocate(); storage.deallocate() }
+    log.initializeMemory(as: UInt8.self, repeating: 0, count: 4096)
+    storage.initializeMemory(as: UInt8.self, repeating: 0xa5, count: 4096)
+    let spec = Array("Spec ID Event03".utf8) + [0] + [0,0,0,0,0,2,0,2,1,0,0,0,11,0,32,0,0]
+    let source = UnsafeMutableRawBufferPointer(start: log, count: 4096)
+    source[4] = 3
+    source[28] = UInt8(spec.count)
+    for i in spec.indices { source[32 + i] = spec[i] }
+    let event = 32 + spec.count
+    source[event] = 8
+    source[event + 4] = 13
+    source[event + 8] = 1
+    source[event + 12] = 11
+    log.storeBytes(of: UInt64(1), toByteOffset: 2048, as: UInt64.self)
+    let capability: Capability = { _, raw in
+      let b = UnsafeMutableRawBufferPointer(start: raw, count: 36)
+      for i in 1...4 { b[i] = 1 }
+      b[8] = 2; b[12] = 2; b[16] = 1; b[32] = 2
+      return 0
+    }
+    let getLog: FirmwareTCG.GetLog = { _, _, base, last, truncated in
+      guard let fixture = captureFixture else { return 1 }
+      base.pointee = UInt64(UInt(bitPattern: fixture.pointee.firmwareLog))
+      last.pointee = base.pointee + 65
+      truncated.pointee = 0
+      return 0
+    }
+    let extend: HashLogExtend = { _, _, _, _, _ in 0 }
+    let locate: LocateProtocol = { _, _, result in
+      guard let fixture = captureFixture else { return 1 }
+      result.pointee = fixture.pointee.protocolTable
+      return 0
+    }
+    let allocate: @convention(c) (UInt32, UInt32, UInt, UnsafeMutablePointer<UInt64>) -> UInt = {
+      _, _, count, address in
+      guard count == 1, let fixture = captureFixture else { return 1 }
+      address.pointee = UInt64(UInt(bitPattern: fixture.pointee.storage))
+      return 0
+    }
+    let release: @convention(c) (UInt64, UInt) -> UInt = { _, _ in 0 }
+    let getMap: @convention(c) (
+      UnsafeMutablePointer<UInt>, UnsafeMutableRawPointer, UnsafeMutablePointer<UInt>,
+      UnsafeMutablePointer<UInt>, UnsafeMutablePointer<UInt32>
+    ) -> UInt = { size, buffer, key, stride, version in
+      guard size.pointee >= 40, let fixture = captureFixture else { return 1 }
+      fixture.pointee.maps += 1
+      buffer.initializeMemory(as: UInt8.self, repeating: 0, count: 40)
+      buffer.storeBytes(of: UInt64(4), as: UInt64.self)
+      buffer.storeBytes(of: UInt64(UInt(bitPattern: fixture.pointee.firmwareLog)), toByteOffset: 8, as: UInt64.self)
+      buffer.storeBytes(of: UInt64(1), toByteOffset: 24, as: UInt64.self)
+      buffer.storeBytes(of: UInt64(8), toByteOffset: 32, as: UInt64.self)
+      size.pointee = 40; key.pointee = 1; stride.pointee = 40; version.pointee = 1
+      return 0
+    }
+    let exit: @convention(c) (UnsafeRawPointer, UInt) -> UInt = { _, _ in
+      guard let fixture = captureFixture else { return 1 }
+      fixture.pointee.exits += 1
+      return 0
+    }
+    var tcg = [UInt64](repeating: 0, count: 3)
+    var boot = [UInt64](repeating: 0, count: 41)
+    var system = [UInt64](repeating: 0, count: 15)
+    var tables: [UInt64] = [
+      0x41a5_f19c_b1b6_21d5, 0xe0aa_692c_15d9_0b83, 1,
+      0x4254_30e2_1e2e_d096, 0x2523_f8be_3b86_89bd, UInt64(UInt(bitPattern: log)) + 2048,
+    ]
+    tcg.withUnsafeMutableBytes { t in
+      boot.withUnsafeMutableBytes { b in
+        tables.withUnsafeMutableBytes { entries in
+          system.withUnsafeMutableBytes { s in
+            t.storeBytes(of: capability, as: Capability.self)
+            t.storeBytes(of: getLog, toByteOffset: 8, as: FirmwareTCG.GetLog.self)
+            t.storeBytes(of: extend, toByteOffset: 16, as: HashLogExtend.self)
+            b.storeBytes(of: allocate, toByteOffset: 40, as: type(of: allocate))
+            b.storeBytes(of: release, toByteOffset: 48, as: type(of: release))
+            b.storeBytes(of: getMap, toByteOffset: 56, as: type(of: getMap))
+            b.storeBytes(of: exit, toByteOffset: 232, as: type(of: exit))
+            b.storeBytes(of: locate, toByteOffset: 320, as: LocateProtocol.self)
+            header(b, 0x5652_4553_544f_4f42)
+            s.storeBytes(of: b.baseAddress!, toByteOffset: 96, as: UnsafeMutableRawPointer.self)
+            s.storeBytes(of: UInt(2), toByteOffset: 104, as: UInt.self)
+            s.storeBytes(of: entries.baseAddress!, toByteOffset: 112, as: UnsafeMutableRawPointer.self)
+            header(s, 0x5453_5953_2049_4249)
+            var fixture = CaptureFixture(protocolTable: UnsafeRawPointer(t.baseAddress!), firmwareLog: log, storage: storage)
+            withUnsafeMutablePointer(to: &fixture) { fixturePointer in
+              captureFixture = fixturePointer
+              defer { captureFixture = nil }
+              var map = [UInt64](repeating: 0, count: 8)
+              var regions = [FirmwareRegion.empty]
+              map.withUnsafeMutableBytes { raw in
+                regions.withUnsafeMutableBufferPointer { view in
+                  guard var fw = FirmwareBootServices(image: s.baseAddress!, system: s.baseAddress!),
+                    let pages = fw.reserveLoaderPages(1) else {
+                    Issue.record("invalid firmware fixture")
+                    return
+                  }
+                  var archive: UInt8 = 1
+                  let measured = withUnsafeBytes(of: &archive) { input in
+                    fw.measureBootSet(input, configuration: input)
+                  }
+                  #expect(measured)
+                  guard let pending = fw.captureEventLog(storage: pages, map: raw, into: &view) else {
+                    Issue.record("firmware log capture failed")
+                    return
+                  }
+                  _ = consume pending
+                  let before = Array(UnsafeRawBufferPointer(start: storage, count: 4096))
+                  let alias = UnsafeMutableRawBufferPointer(start: storage, count: 80)
+                  if case .preflightFailure = fw.finish(map: alias, into: &view) {} else {
+                    Issue.record("aliased map accepted after log capture")
+                  }
+                  #expect(Array(UnsafeRawBufferPointer(start: storage, count: 4096)) == before)
+                  #expect(fixturePointer.pointee.maps == 1)
+                  #expect(fixturePointer.pointee.exits == 0)
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+
+  @Test func firmwareLogStorageRejectsScratchAliasingAndOverflow() {
+    let pointer = UnsafeRawPointer(bitPattern: 0x2000)
+    #expect(disjointFirmwareStorage(0x1000, 0x1000, pointer, 32))
+    #expect(!disjointFirmwareStorage(0x1000, 0x1001, pointer, 32))
+    #expect(!disjointFirmwareStorage(0x1000, 0x1000, .init(bitPattern: 0x0fff), 2))
+    #expect(!disjointFirmwareStorage(UInt64.max - 3, 4, pointer, 32))
+    #expect(!disjointFirmwareStorage(0x1000, 0x1000, .init(bitPattern: UInt.max - 3), 4))
+    #expect(disjointFirmwareStorage(0x1000, 0x1000, nil, 0))
+    var mapBytes = [UInt8](repeating: 0, count: 64)
+    let regions = [FirmwareRegion.empty]
+    mapBytes.withUnsafeMutableBytes { map in
+      regions.withUnsafeBufferPointer { regionView in
+        let mapBase = UInt64(UInt(bitPattern: map.baseAddress!))
+        let regionBase = UInt64(UInt(bitPattern: regionView.baseAddress!))
+        #expect(!disjointFirmwareLogBuffers(base: mapBase, length: 64, map: map, regions: regionView))
+        #expect(!disjointFirmwareLogBuffers(
+          base: regionBase, length: UInt64(MemoryLayout<FirmwareRegion>.stride),
+          map: map, regions: regionView))
+        #expect(disjointFirmwareLogBuffers(base: 0x1000, length: 64, map: map, regions: regionView))
+      }
+    }
+  }
+
   @Test func firmwareLogViewIsBoundedByTheReservedOutput() {
     let length = (16 << 20) + 4096
     let memory = UnsafeMutableRawPointer.allocate(byteCount: length, alignment: 4096)

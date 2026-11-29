@@ -15,6 +15,53 @@ final class NetPumpSessionTests: XCTestCase {
   private let serverKey: UInt64 = 0xaaaa_bbbb_cccc_dddd
   private var serverIdsn: UInt64 { mptcpIdsn(serverKey, sha256: TarwinNet.sha256) &+ 1 }
 
+  func testWorkerAdoptsEstablishedSessionBeforeEndpointOperations() {
+    let worker = NetWorker(capacity: 4, interface: 1, epoch: 1, entropy: { (123, nil) })
+    let path = TcpPath(
+      local: [192, 0, 2, 2], remote: [192, 0, 2, 1], localPort: 0x8144,
+      remotePort: 80, mtu: 1500)!
+    let connection = worker.pump.add(TcpConnection(
+      path: path, initialSequence: 1000, receiveBytes: 65536, multipathKey: clientKey)!)!
+    XCTAssertTrue(worker.createEndpoint(koid: 42))
+    worker.rebindStream(42, connection: connection)
+    XCTAssertTrue(worker.pump.connect(connection, at: 0) { _ in true })
+    let body = MpCapable(
+      version: 1, flags: MpCapable.flagHmacSha256, senderKey: serverKey, receiverKey: nil,
+      dataLevelLength: nil
+    ).encode(role: .synAck, checksum: false)
+    var options: [UInt8] = [2, 4, 5, 0xb4, 30, UInt8(2 + body.count)] + body
+    while options.count % 4 != 0 { options.append(1) }
+    worker.deliver(wire(70, [], flags: 18, options: options, ack: 1001, window: 60000))
+    var sessionSeen: UInt64?
+    worker.submit(NetWorker.Operation { now in
+      if case .stream(_, let session)? = worker.binding(of: 42) { sessionSeen = session }
+      XCTAssertEqual(worker.writeStream(42, [1, 2, 3][...], at: now), 3)
+      return true
+    })
+    worker.runPass(at: 1)
+    guard let session = sessionSeen else { return XCTFail("endpoint was not rebound") }
+    XCTAssertEqual(worker.streamSession(of: 42), session)
+    XCTAssertEqual(worker.endpointInfo(of: 42)?.bytesSent, 3)
+    guard let first = worker.drainDriver().compactMap({ tcpSegment($0.bytes) })
+      .first(where: { !$0.payload.isEmpty })
+    else { return XCTFail("no endpoint data") }
+    XCTAssertEqual(Array(first.payload), [1, 2, 3])
+    XCTAssertTrue(first.options.multipath.contains { $0.subtype == 0 })
+
+    let dss = DssOption(
+      dataAck: mptcpIdsn(clientKey, sha256: TarwinNet.sha256) &+ 4,
+      dataSequence: serverIdsn, subflowSequence: 1, dataLevelLength: 2,
+      checksum: nil, dataFin: false
+    ).encode(ack64: true, dsn64: true)
+    options = [30, UInt8(2 + dss.count)] + dss
+    while options.count % 4 != 0 { options.append(1) }
+    worker.deliver(wire(71, [8, 9], flags: 16, options: options, ack: 1004, window: 60000))
+    worker.runPass(at: 3)
+    XCTAssertEqual(worker.streamReadable(42), 2)
+    XCTAssertEqual(worker.readStream(42, upTo: 10, at: 3), [8, 9])
+    XCTAssertEqual(worker.endpointInfo(of: 42)?.bytesReceived, 2)
+  }
+
   /// An established multipath-capable connection inside the pump, with
   /// its scheduler installed. Mirrors the wire() tuple direction.
   private func multipathConnection(_ pump: NetPump, checksum: Bool = false) -> UInt64? {
@@ -271,6 +318,7 @@ final class NetPumpSessionTests: XCTestCase {
   func testEndpointStaysConnectedWhenInitialSubflowResets() {
     let worker = NetWorker(capacity: 4, interface: 1, epoch: 1, entropy: { (1, nil) })
     let pump = worker.pump
+    pump.automaticSessions = false
     guard let initial = multipathConnection(pump) else { return XCTFail("no initial subflow") }
     let session = sessionOne(pump, connection: initial)
     let local: [UInt8] = [0xfd] + Array(repeating: 0, count: 14) + [2]
@@ -314,6 +362,7 @@ final class NetPumpSessionTests: XCTestCase {
 
   func testEndpointEofFollowsDataFinNotSubflowFin() {
     let worker = NetWorker(capacity: 4, interface: 1, epoch: 1, entropy: { (1, nil) })
+    worker.pump.automaticSessions = false
     guard let id = multipathConnection(worker.pump) else { return XCTFail("no connection") }
     let session = sessionOne(worker.pump, connection: id)
     XCTAssertTrue(worker.createEndpoint(koid: 42))
@@ -399,6 +448,7 @@ final class NetPumpSessionTests: XCTestCase {
 
   func testReceivedFastcloseTerminatesEndpointAndRetriesReset() {
     let worker = NetWorker(capacity: 4, interface: 1, epoch: 1, entropy: { (1, nil) })
+    worker.pump.automaticSessions = false
     guard let id = multipathConnection(worker.pump) else { return XCTFail("no connection") }
     let session = sessionOne(worker.pump, connection: id)
     XCTAssertTrue(worker.createEndpoint(koid: 42))
