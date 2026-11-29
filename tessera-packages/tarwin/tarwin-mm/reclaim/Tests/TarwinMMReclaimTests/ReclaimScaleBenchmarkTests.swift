@@ -658,4 +658,65 @@ final class ReclaimScaleBenchmarkTests: XCTestCase {
         + "\(large) ns beside 400")
     XCTAssertLessThan(large, small * 6)
   }
+
+  /// Run idle passes as history outside the timed region, then measure the
+  /// per-pass cost of critical ordered passes. The composition's own cost is
+  /// its fixed clock, plan and report arithmetic: mechanism closures here are
+  /// constant-time ports, so any growth would be history retained by the
+  /// composition itself rather than work inside a mechanism.
+  private func measureOrderedReclaimPass(passHistory: Int) -> Double {
+    guard let marks = ReclaimWatermarks(critical: 100, warning: 200, target: 400)
+    else { return .infinity }
+    var best = UInt64.max
+    for _ in 0..<3 {
+      var clock = AgingClock()
+      var agingRuns = 0
+      var stepPages: UInt64 = 0
+      let idleAvailability = ReclaimAvailability(
+        purgeVolatile: RungState(candidates: 0), evictCleanFile: RungState(candidates: 0),
+        compressAnonymous: RungState(candidates: 0), swapCompressed: RungState(candidates: 0),
+        swapEnabled: false)
+      for _ in 0..<passHistory {
+        _ = executeReclaimPass(
+          clock: &clock, freePages: 1000, watermarks: marks,
+          availability: { idleAvailability }, runAgingEpoch: { agingRuns += 1 },
+          measureFreePages: { 1000 }, step: { _, _ in 0 })
+      }
+      let criticalAvailability = ReclaimAvailability(
+        purgeVolatile: RungState(candidates: 0), evictCleanFile: RungState(candidates: 0),
+        compressAnonymous: RungState(candidates: 1), swapCompressed: RungState(candidates: 0),
+        swapEnabled: false)
+      let iterations = 128
+      let start = Self.nanoseconds()
+      for _ in 0..<iterations {
+        let report = executeReclaimPass(
+          clock: &clock, freePages: 50, watermarks: marks,
+          availability: { criticalAvailability }, runAgingEpoch: { agingRuns += 1 },
+          measureFreePages: { 400 },
+          step: { rung, pages in
+            if rung == .compressAnonymous { stepPages += pages }
+            return pages
+          })
+        if report.outcome.produced == 0 {
+          XCTFail("ordered pass produced nothing")
+          return .infinity
+        }
+      }
+      let elapsed = Self.nanoseconds() - start
+      if stepPages == 0 { return .infinity }
+      best = min(best, elapsed / UInt64(iterations))
+    }
+    return Double(best)
+  }
+
+  func testOrderedReclaimPassCostDoesNotGrowWithPassHistory() {
+    _ = measureOrderedReclaimPass(passHistory: 100)
+    let small = measureOrderedReclaimPass(passHistory: 100)
+    let large = measureOrderedReclaimPass(passHistory: 400)
+    print(
+      "ordered reclaim pass: \(small) ns after 100 passes, "
+        + "\(large) ns after 400")
+    XCTAssertLessThan(large, small * 6)
+  }
+
 }
