@@ -112,6 +112,10 @@ struct TaskRuntime {
       guard pthread_attr_setdetachstate(&attributes, PTHREAD_CREATE_DETACHED) == 0 else {
         return KERN_FAILURE
       }
+      // Overrides raise QoS but cannot lower the inherited pthread base.
+      guard pthread_attr_set_qos_class_np(&attributes, QOS_CLASS_BACKGROUND, 0) == 0 else {
+        return KERN_FAILURE
+      }
       // libSystem's Mach wrappers need Darwin thread-local state even on a guest thread.
       var pthread: pthread_t?
       guard pthread_create_suspended_np(&pthread, &attributes, { _ in nil }, nil) == 0,

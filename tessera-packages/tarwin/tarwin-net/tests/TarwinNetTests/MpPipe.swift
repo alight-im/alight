@@ -488,6 +488,45 @@ final class MpPipeTests: XCTestCase {
     XCTAssertTrue(pipe.drainControl().contains(.fail))
   }
 
+  func testStrippedDssResetsJoinedSubflowAndReinjects() {
+    guard var joined = openExternal(), var survivor = openExternal() else {
+      return XCTFail("no connection")
+    }
+    var pipe = makePipe()
+    pipe.addSubflow(1, mss: 1000, first: true)
+    pipe.addSubflow(2, mss: 1000)
+    let payload = [UInt8](repeating: 7, count: 100)
+    XCTAssertTrue(pipe.write(payload))
+    XCTAssertEqual(pipe.service(subflow: 2, connection: &joined, at: 3, limit: 1000) { _ in true }, 100)
+    let stripped = tcpSegment(wire(71, [], flags: 16, ack: 1101, window: 60000))!
+    XCTAssertTrue(joined.input(stripped, at: 5) { _ in true })
+    pipe.input(subflow: 2, connection: &joined)
+    XCTAssertTrue(pipe.drainControl().contains(.subflowReset(id: 2, transient: false, reason: 6)))
+    var retransmitted: [UInt8] = []
+    XCTAssertEqual(pipe.service(subflow: 1, connection: &survivor, at: 6, limit: 1000) { bytes in
+      if let segment = tcpSegment(bytes) { retransmitted.append(contentsOf: segment.payload) }
+      return true
+    }, payload.count)
+    XCTAssertEqual(retransmitted, payload)
+    _ = pipe.service(subflow: 2, connection: &joined, at: 6, limit: 1000) { _ in false }
+    XCTAssertEqual(joined.state, .established)
+    XCTAssertTrue(pipe.hasSubflow(2))
+    var frames: [[UInt8]] = []
+    _ = pipe.service(subflow: 2, connection: &joined, at: 7, limit: 1000) {
+      frames.append($0)
+      return true
+    }
+    guard let frame = frames.first, let segment = tcpSegment(frame),
+      let option = segment.options.multipath.first(where: { $0.subtype == 8 }),
+      let reset = MpTcpRst.decode(option.body[...])
+    else { return XCTFail("missing MP_TCPRST") }
+    XCTAssertTrue(segment.flags & 4 != 0)
+    XCTAssertEqual(reset.reason, 6)
+    XCTAssertFalse(reset.transient)
+    XCTAssertEqual(joined.state, .reset)
+    XCTAssertFalse(pipe.hasSubflow(2))
+  }
+
   func testAckWithDssConfirmsWithoutFallback() {
     guard var c = openExternal() else { return XCTFail("no connection") }
     var pipe = makePipe()

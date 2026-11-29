@@ -46,3 +46,64 @@ private struct CounterPort: TpmPort {
     #expect(run(pub, bad).0 == nil)
   }
 }
+
+@Test func advanceOnlyConfirmedCounterWithExactReadback() {
+  let name = (0..<32).map(UInt8.init)
+  let pub: [UInt8] = [128,1,0,0,0,62,0,0,0,0,0,14,1,128,240,1,0,11,98,4,0,17,0,0,0,8,0,34,0,11] + name
+  func value(_ floor: UInt64) -> [UInt8] {
+    [128,2,0,0,0,29,0,0,0,0,0,0,0,10,0,8]
+      + (0..<8).map { UInt8(truncatingIfNeeded: floor >> (56 - 8 * $0)) }
+      + [0,0,1,0,0]
+  }
+  let success: [UInt8] = [128,2,0,0,0,19,0,0,0,0,0,0,0,0,0,0,0,0,0]
+  let auth: [UInt8] = [0x11, 0x22]
+  func run(
+    _ replies: [[UInt8]], target: UInt64 = 7, budget: UInt64 = 2,
+    password: [UInt8] = auth
+  ) -> (Bool, CounterPort) {
+    var port = CounterPort(replies: replies)
+    let result = name.withUnsafeBytes { n in
+      password.withUnsafeBytes { p in
+        advanceTPMSecurityFloor(
+          &port, index: 0x0180_f001, name: n, platformAuthorization: p,
+          confirmedVersion: target, incrementBudget: budget)
+      }
+    }
+    return (result, port)
+  }
+  let (ok, port) = run([
+    pub, value(5), success, pub, value(6), success, pub, value(7),
+  ])
+  #expect(ok && port.commands.count == 8)
+  #expect(port.commands[2] == [
+    128,2,0,0,0,33,0,0,1,52,64,0,0,12,1,128,240,1,0,0,0,11,
+    64,0,0,9,0,0,0,0,2,0x11,0x22,
+  ])
+  #expect(port.commands[5] == port.commands[2])
+  #expect(port.data.allSatisfy { $0 == 0 })
+
+  let (budgetOK, budgetPort) = run([pub, value(5)], budget: 1)
+  #expect(!budgetOK && budgetPort.commands.count == 2)
+  let (rollbackOK, rollbackPort) = run([pub, value(8)])
+  #expect(!rollbackOK && rollbackPort.commands.count == 2)
+  let (unchanged, unchangedPort) = run([pub, value(7)])
+  #expect(unchanged && unchangedPort.commands.count == 2)
+  let (badPublic, badPublicPort) = run([Array(pub.dropLast())])
+  #expect(!badPublic && badPublicPort.commands.count == 1)
+  let (lostReply, lostPort) = run([pub, value(5), []])
+  #expect(!lostReply && lostPort.commands.count == 3)
+  #expect(lostPort.data.allSatisfy { $0 == 0 })
+  for i in success.indices {
+    var malformed = success
+    malformed[i] ^= 2
+    let (ok, port) = run([pub, value(5), malformed])
+    #expect(!ok && port.commands.count == 3)
+  }
+  let (wrongValue, wrongPort) = run([pub, value(5), success, pub, value(7)])
+  #expect(!wrongValue && wrongPort.commands.count == 5)
+  let (oversize, oversizePort) = run([], password: [UInt8](repeating: 1, count: 65))
+  #expect(!oversize && oversizePort.commands.isEmpty)
+  #expect(oversizePort.data.allSatisfy { $0 == 0 })
+  let (noRoom, noRoomPort) = run([], password: [UInt8](repeating: 1, count: 34))
+  #expect(!noRoom && noRoomPort.commands.isEmpty)
+}

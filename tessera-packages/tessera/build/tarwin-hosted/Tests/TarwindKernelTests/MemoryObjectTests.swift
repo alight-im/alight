@@ -205,6 +205,28 @@ final class MemoryObjectTests: XCTestCase {
     }
   }
 
+  func testMapAndProtectNoAccess() throws {
+    let kernel = try boot()
+    defer { kernel.shutdown() }
+    let process = kernel.createKernelProcess(name: "memory-no-access")
+    let memory = call(kernel, process, TarwinCall.memoryCreate, [page, 0]).first
+    let mapped = call(kernel, process, TarwinCall.memoryMap,
+      [memory, 0, page, 0, 0, UInt64(1) << 43])
+    XCTAssertEqual(mapped.code, 0)
+    let output = try XCTUnwrap(kernel.allocateKernelBuffer(process: process, count: 56))
+    XCTAssertEqual(call(kernel, process, TarwinCall.memoryQuery, [mapped.first, output.address, 56]).code, 0)
+    output.withUnsafeMutableBytes { bytes in
+      XCTAssertEqual(bytes.loadUnaligned(fromByteOffset: 16, as: UInt32.self), 0)
+    }
+    XCTAssertEqual(call(kernel, process, TarwinCall.memoryProtect, [mapped.first, page, 1]).code, 0)
+    XCTAssertEqual(call(kernel, process, TarwinCall.memoryProtect, [mapped.first, page, 0]).code, 0)
+    let inaccessible = kernel.state.lock.withLock {
+      guard let record = kernel.state.processes[process], let space = record.userSpace else { return false }
+      return space.space.pointee.lookup(mapped.first, write: false, execute: false) == nil
+    }
+    XCTAssertTrue(inaccessible)
+  }
+
   func testResizeChecksMappingsInOtherProcesses() throws {
     let kernel = try boot()
     defer { kernel.shutdown() }

@@ -953,6 +953,30 @@ public struct TcpConnection: ~Copyable {
     return true
   }
 
+  /// Close a subflow whose MPTCP options are being stripped.
+  mutating func resetForMiddleboxInterference(
+    at now: UInt64, emit: ([UInt8]) -> Bool
+  ) -> Bool {
+    guard mpSendIdsn != 0 else { return false }
+    switch state {
+    case .idle, .closed, .reset, .timedOut:
+      return false
+    case .synSent, .synReceived, .established, .closeWait, .finWait1, .finWait2,
+      .closing, .lastAck, .timeWait:
+      break
+    }
+    guard stamp(now) else { return false }
+    let body = MpTcpRst(transient: false, reason: 6).encode()
+    var options: [UInt8] = [30, UInt8(2 + body.count)] + body
+    while options.count % 4 != 0 { options.append(1) }
+    let ack = rx.acknowledgement
+    let frame = path.encode(
+      next, ack.next, 0x04, UInt32(min(65535, ack.window >> receiveShift)), options, [], ae: false)
+    guard emit(frame) else { return false }
+    abort()
+    return true
+  }
+
   /// A required fast-close response remains pending on publication failure.
   mutating func resetForMultipathFastClose(at now: UInt64, emit: ([UInt8]) -> Bool) -> Bool {
     switch state {
