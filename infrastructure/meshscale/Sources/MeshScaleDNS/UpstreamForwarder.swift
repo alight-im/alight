@@ -7,49 +7,74 @@ import NIOPosix
 /// Forwards non-mesh queries to real upstream resolvers and returns the
 /// raw reply datagram. One shared client socket, replies matched to
 /// pending queries by DNS transaction ID.
+///
+/// Every query races all upstreams at once and the first reply wins: a
+/// dead upstream then costs nothing, where round-robin made every other
+/// query wait out the timeout — the fleet's subnets are IPv6-native, so
+/// any legacy IPv4 resolver in the list is dead weight that poisoned half
+/// the queries. The client's transaction ID is rewritten to a
+/// forwarder-unique one going out and restored in the reply, so concurrent
+/// queries from different clients can never collide on the ID they happen
+/// to share.
 actor UpstreamForwarder {
   private let upstreams: [Endpoint]
   private var channel: Channel?
-  private var pending: [UInt16: CheckedContinuation<Data, any Error>] = [:]
-  private var roundRobin = 0
+  private var pending: [UInt16: (originalID: UInt16, continuation: CheckedContinuation<Data, any Error>)] = [:]
+  private var lastID: UInt16 = .random(in: 0...UInt16.max)
   private static let timeout: TimeInterval = 5
 
   init(upstreams: [Endpoint]) {
     self.upstreams = upstreams
   }
 
-  /// Sends `query` to the next upstream and awaits its reply.
+  /// Sends `query` to every upstream and awaits the first reply.
   /// `group` supplies the event loop the client socket binds on first use.
   func forward(_ query: Data, on group: any EventLoopGroup) async throws -> Data {
-    guard let upstream = nextUpstream() else {
+    guard !upstreams.isEmpty else {
       throw MeshScaleError.malformed("no upstream resolvers configured")
     }
     guard query.count >= 2 else { throw MeshScaleError.malformed("dns query too short") }
     if channel == nil {
       try await bind(on: group)
     }
-    let queryID = UInt16(query[0]) << 8 | UInt16(query[1])
+    let originalID = UInt16(query[0]) << 8 | UInt16(query[1])
+    let forwardID = allocateID()
+    var outbound = query
+    outbound[0] = UInt8(forwardID >> 8)
+    outbound[1] = UInt8(forwardID & 0xff)
 
     return try await withCheckedThrowingContinuation {
       (continuation: CheckedContinuation<Data, any Error>) in
-      pending[queryID] = continuation
-      Task { await self.send(query, to: upstream, id: queryID) }
+      pending[forwardID] = (originalID, continuation)
+      Task { await self.sendToAll(outbound, id: forwardID) }
     }
   }
 
-  private func send(_ query: Data, to upstream: Endpoint, id: UInt16) async {
+  /// An ID no pending query uses. IDs wrap; collisions skip forward.
+  private func allocateID() -> UInt16 {
+    var id = lastID &+ 1
+    while pending[id] != nil { id &+= 1 }
+    lastID = id
+    return id
+  }
+
+  private func sendToAll(_ query: Data, id: UInt16) async {
     guard let channel else { return }
-    do {
-      var buffer = channel.allocator.buffer(capacity: query.count)
-      buffer.writeBytes(query)
-      let remote = try SocketAddress(ipAddress: upstream.host, port: upstream.port)
-      try await channel.writeAndFlush(
-        AddressedEnvelope(remoteAddress: remote, data: buffer)
-      ).get()
-      armTimeout(id: id)
-    } catch {
-      finish(id, result: .failure(error))
+    for upstream in upstreams {
+      do {
+        var buffer = channel.allocator.buffer(capacity: query.count)
+        buffer.writeBytes(query)
+        let remote = try SocketAddress(ipAddress: upstream.host, port: upstream.port)
+        try await channel.writeAndFlush(
+          AddressedEnvelope(remoteAddress: remote, data: buffer)
+        ).get()
+      } catch {
+        // One upstream refusing the write must not fail the race: the
+        // others may still answer, and the timeout covers the all-dead case.
+        continue
+      }
     }
+    armTimeout(id: id)
   }
 
   /// Lazily binds the client socket on the forwarding event loop.
@@ -66,8 +91,8 @@ actor UpstreamForwarder {
   /// An upstream reply arrived — complete the matching pending query.
   private func receive(_ data: Data) {
     guard data.count >= 2 else { return }
-    let queryID = UInt16(data[0]) << 8 | UInt16(data[1])
-    finish(queryID, result: .success(data))
+    let forwardID = UInt16(data[0]) << 8 | UInt16(data[1])
+    finish(forwardID, result: .success(data))
   }
 
   private func armTimeout(id: UInt16) {
@@ -86,18 +111,19 @@ actor UpstreamForwarder {
   }
 
   private func finish(_ id: UInt16, result: Result<Data, any Error>) {
-    guard let continuation = pending.removeValue(forKey: id) else { return }
+    guard let entry = pending.removeValue(forKey: id) else { return }
     switch result {
-    case .success(let data): continuation.resume(returning: data)
-    case .failure(let error): continuation.resume(throwing: error)
+    case .success(var data):
+      // The client expects its own transaction ID back, whatever the
+      // forwarder rewrote it to for the upstreams.
+      if data.count >= 2 {
+        data[0] = UInt8(entry.originalID >> 8)
+        data[1] = UInt8(entry.originalID & 0xff)
+      }
+      entry.continuation.resume(returning: data)
+    case .failure(let error):
+      entry.continuation.resume(throwing: error)
     }
-  }
-
-  private func nextUpstream() -> Endpoint? {
-    guard !upstreams.isEmpty else { return nil }
-    let upstream = upstreams[roundRobin % upstreams.count]
-    roundRobin += 1
-    return upstream
   }
 
   func close() async throws {
@@ -105,8 +131,8 @@ actor UpstreamForwarder {
     channel = nil
     let stranded = pending
     pending = [:]
-    for (_, continuation) in stranded {
-      continuation.resume(
+    for (_, entry) in stranded {
+      entry.continuation.resume(
         throwing: MeshScaleError.sessionFailed("forwarder closed"))
     }
   }
