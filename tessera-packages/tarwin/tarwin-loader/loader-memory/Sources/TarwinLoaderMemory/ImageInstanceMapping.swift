@@ -44,8 +44,9 @@ public struct ImageAttachment {
   var codeMapped = false
   var next = -1
   var previous = -1
-  /// Nonzero while the element is reserved for one load by the image cache:
-  /// that load's serial, kept through attach and release.
+  /// Nonzero while the element is reserved for one load or attached to a
+  /// process: that attachment's serial, kept through release so a process
+  /// token cannot come to mean the element's next attachment after reuse.
   var reservation: UInt64 = 0
   public init() {}
 }
@@ -65,6 +66,9 @@ public struct ImageCodeState {
   /// it starts; otherwise the table is this instance's alone and its free
   /// list is `freeHead`.
   var pooled = false
+  /// Serials given to attachments of a table this instance owns. Pooled
+  /// attachments instead carry the image cache's unique load serial.
+  var attachmentSerials: UInt64 = 0
   public init() {}
 
   /// Processes that have the instance attached.
@@ -108,16 +112,21 @@ public struct ImageInstanceMapping<Machine: ImageMemoryMachine>: ImageInstanceMe
 
   /// Nil when the geometry disagrees: the page size of the segment, the
   /// object space, the address space and the scratch frame must be one, and
-  /// `attachment` must be a live attachment of this instance.
+  /// `attachment` must be a live attachment of this instance. A non-nil
+  /// `attachmentSerial` must also be the attachment's current serial, so an
+  /// index reused after a detach cannot act through a stale process token.
   public init?(
     code: NativeExecutableSegment, objects: UnsafePointer<MemoryObjectSpace>,
     state: UnsafeMutablePointer<ImageCodeState>,
     attachments: UnsafeMutableBufferPointer<ImageAttachment>, attachment: Int,
-    frame: UnsafeMutableBufferPointer<UInt8>, machine: Machine
+    frame: UnsafeMutableBufferPointer<UInt8>, attachmentSerial: UInt64? = nil,
+    machine: Machine
   ) {
     guard attachment >= 0, attachment < attachments.count,
       let space = attachments[attachment].space,
       attachments[attachment].owner == state,
+      attachmentSerial == nil
+        || (attachmentSerial != 0 && attachments[attachment].reservation == attachmentSerial),
       code.pageSize == space.pointee.pageSize, Int(code.pageSize) == objects.pointee.pageSize,
       frame.count == Int(code.pageSize), code.rva % code.pageSize == 0,
       code.fileBytes != 0, code.fileBytes <= UInt64.max - (code.pageSize - 1)
@@ -310,13 +319,17 @@ public enum ImageInstanceAttachments {
   ) -> Int? {
     guard base % space.pointee.pageSize == 0 else { return nil }
     let slot: Int
+    let serial: UInt64
     if state.pointee.pooled {
       // The cache reserved the element for this load; it is on no list.
       guard let reserved, reserved >= 0, reserved < attachments.count,
         attachments[reserved].space == nil, attachments[reserved].reservation != 0
       else { return nil }
       slot = reserved
+      serial = attachments[reserved].reservation
     } else {
+      serial = state.pointee.attachmentSerials &+ 1
+      guard serial != 0 else { return nil }
       if !state.pointee.linked {
         for i in attachments.indices {
           attachments[i] = ImageAttachment()
@@ -330,9 +343,11 @@ public enum ImageInstanceAttachments {
       slot = state.pointee.freeHead
       guard slot >= 0 else { return nil }
       state.pointee.freeHead = attachments[slot].next
+      state.pointee.attachmentSerials = serial
     }
     attachments[slot].space = space
     attachments[slot].owner = state
+    attachments[slot].reservation = serial
     attachments[slot].base = base
     attachments[slot].codeMapped = false
     attachments[slot].previous = -1
