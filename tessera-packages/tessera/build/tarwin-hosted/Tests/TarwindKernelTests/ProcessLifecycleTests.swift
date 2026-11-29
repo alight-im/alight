@@ -33,8 +33,9 @@ final class ProcessLifecycleTests: XCTestCase {
   private func installRootJobHandle(_ kernel: Tarwind, _ process: TarwindProcessID) -> UInt64 {
     kernel.state.lock.withLock {
       let record = kernel.state.processes[process]!
-      switch record.table.pointee.install(
-        UnsafePointer(kernel.state.rootJobHeader), rights: TarwinRights.defaultCreated)
+      switch record.withHandlesWriter({ table in
+        table.install(UnsafePointer(kernel.state.rootJobHeader), rights: TarwinRights.defaultCreated)
+      })
       {
       case .installed(let name): return name
       case .invalidHandle, .accessDenied, .limit: return 0

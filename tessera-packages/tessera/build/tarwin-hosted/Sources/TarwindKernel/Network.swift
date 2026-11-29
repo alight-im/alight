@@ -118,7 +118,9 @@ extension KernelState {
     else { endpoint.close(); throw TarwindError.invalidProcess }
     let header = arena.store(consume value)
     headers.append(header)
-    guard case .installed(let handle) = record.table.pointee.install(UnsafePointer(header), rights: 128) else {
+    guard case .installed(let handle) = record.withHandlesWriter({ table in
+      table.install(UnsafePointer(header), rights: 128)
+    }) else {
       _ = header.pointee.release(); endpoint.close(); throw TarwindError.unavailable
     }
     let socket = TarwindSocket(state: self, process: process, endpoint: endpoint, header: header, handle: handle)
@@ -128,7 +130,7 @@ extension KernelState {
       if endpoint.kind != .listener { try armSocket(socket, bit: 2) }
     } catch {
       closeSocket(socket)
-      _ = record.table.pointee.close(handle, retire: { retired.append($0) })
+      _ = record.withHandlesWriter { table in table.close(handle, retire: { retired.append($0) }) }
       throw error
     }
     return socket

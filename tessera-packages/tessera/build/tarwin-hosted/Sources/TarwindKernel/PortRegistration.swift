@@ -44,7 +44,7 @@ extension CallContext: PortNamespace {
     }
     let stored = state.arena.store(consume object)
     state.portObjects[header.pointee.koid] = stored
-    let result = body(&stored.pointee, &process.table.pointee)
+    let result = process.withHandlesWriter { table in body(&stored.pointee, &table) }
     dropCreator(header)
     return result
   }
@@ -53,7 +53,7 @@ extension CallContext: PortNamespace {
     named name: UInt64,
     _ body: (inout PortObject, borrowing HandleTable, inout KernelPortNotifications, UInt64) -> CallResult
   ) -> CallResult {
-    switch process.table.pointee.reader.pinWithinEpoch(name, kind: TarwinKind.port, need: 0) {
+    switch process.handleReader.pinWithinEpoch(name, kind: TarwinKind.port, need: 0) {
     case .invalidHandle: return failure(2)
     case .wrongType: return failure(3)
     case .accessDenied: return failure(4)
@@ -64,7 +64,9 @@ extension CallContext: PortNamespace {
         return failure(2)
       }
       var notifications = KernelPortNotifications(state: state)
-      let result = body(&object.pointee, process.table.pointee, &notifications, state.now().monotonic)
+      let result = process.withHandlesWriter { table in
+        body(&object.pointee, table, &notifications, state.now().monotonic)
+      }
       grant.drop { state.retired.append($0) }
       return result
     }
