@@ -110,6 +110,42 @@ format carries objects without authenticating the layout, an incomplete
 publication still packs; this validation is the gate that keeps such an
 artifact from distribution.
 
+## Carried-media layout
+
+Recovery does not read the package archive: it reads the ten whole-image
+objects of slots A and B from `EFI/TARWIN/TRAIN` on FAT media, under their
+8.3 names (`TRAIN-A.MAN`, `TRAIN-A.SIG`, `BOOT-A.TIR`, `BOOT-A.SIG` and
+`IMAGE-A.TDL`, then the same five for B). `tarwin-package-pack media` turns
+an authenticated archive into that install layout as an ordinary directory
+tree a macOS release host can copy onto FAT media with the system tools.
+
+```
+tarwin-package-pack media --package <archive> --output <media-root> \
+  (--release-root <root certificate DER> | --platform-root <der>)...
+  --boot-driver <archive member path>...
+  [--trust certified|standard] [--revocations <revocation member>]
+  [--now <unix seconds>] [--security-floor <version>]
+tarwin-package-pack mediacheck --package <archive> --media <media-root> \
+  (--release-root <root certificate DER> | --platform-root <der>)...
+  --boot-driver <archive member path>...
+  [--trust certified|standard] [--revocations <revocation member>]
+  [--now <unix seconds>] [--security-floor <version>]
+```
+
+The archive authenticates end to end before one output byte is staged. The
+output root must not exist; objects are written under a temporary sibling
+and the tree moves into place only when all ten objects are complete, so a
+failed staging never appears as a partial media root. `mediacheck` validates
+the archive again and compares every carried object byte for byte against
+its authenticated contents. Foreign entries in the train directory reject
+the medium, except `.DS_Store` and `._*` metadata names macOS itself adds
+when FAT media are browsed or copied; recovery never interprets those names.
+Delta editions stay in the archive and metadata: carried recovery media use
+only whole images, as the update transport contract requires. Every carried
+object must fit FAT's file-size limit (below 4 GiB); a train whose whole
+image is larger remains publishable over HTTP but is refused for carried
+media rather than producing a layout FAT cannot represent.
+
 ## Train release metadata
 
 `tarwin-package-pack metadata` produces the small canonical object release
@@ -138,10 +174,12 @@ roots remains `tarwin-package-check`'s contract.
 
 `TarwinPackaging` exposes `validateTrainPublication` for release CI and the
 `TrainPublicationValidationError` cases a caller can present,
-`validateTrainPackage` for the end-to-end artifact gate, plus
-`packTrainPublication`, `verifyTrainPackage` and `extractTrainPackage` for
-the reproducible artifact, and `emitTrainReleaseMetadata`,
-`verifyTrainReleaseMetadata`, `checkTrainReleaseMetadata` and the
+`validateTrainPackage` for the end-to-end artifact gate,
+`stageTrainRecoveryMedia` and `validateTrainRecoveryMedia` for the
+carried-media layout, plus `packTrainPublication`, `verifyTrainPackage` and
+`extractTrainPackage` for the reproducible artifact, and
+`emitTrainReleaseMetadata`, `verifyTrainReleaseMetadata`,
+`checkTrainReleaseMetadata` and the
 `encodeTrainReleaseMetadata`/`decodeTrainReleaseMetadata` codec for the
 release metadata record. The packaging
 rules are implemented in the package rather than shell so the same validation

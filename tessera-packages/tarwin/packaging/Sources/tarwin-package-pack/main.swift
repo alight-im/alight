@@ -21,6 +21,16 @@ let usageText = """
            --boot-driver <member>...
            [--trust certified|standard] [--revocations <file>]
            [--now <seconds>] [--security-floor <version>]
+         tarwin-package-pack media --package <archive> --output <media-root>
+           (--release-root <der> | --platform-root <der>)...
+           --boot-driver <member>...
+           [--trust certified|standard] [--revocations <file>]
+           [--now <seconds>] [--security-floor <version>]
+         tarwin-package-pack mediacheck --package <archive> --media <media-root>
+           (--release-root <der> | --platform-root <der>)...
+           --boot-driver <member>...
+           [--trust certified|standard] [--revocations <file>]
+           [--now <seconds>] [--security-floor <version>]
   """
 
 func usage() -> Never {
@@ -63,7 +73,10 @@ func printMetadata(_ metadata: TrainReleaseMetadata) {
 
 var arguments = Array(CommandLine.arguments.dropFirst())
 guard let mode = arguments.first,
-  ["pack", "verify", "contents", "extract", "metadata", "metacheck", "validate"].contains(mode)
+  [
+    "pack", "verify", "contents", "extract", "metadata", "metacheck", "validate", "media",
+    "mediacheck",
+  ].contains(mode)
 else { usage() }
 arguments.removeFirst()
 
@@ -72,6 +85,7 @@ var output: String?
 var package: String?
 var directory: String?
 var metadataPath: String?
+var mediaPath: String?
 var drivers: [String] = []
 var roots: [TrustedSigningRoot] = []
 var revocations: [UInt8]?
@@ -88,6 +102,7 @@ while !arguments.isEmpty {
   case "--package": package = value
   case "--directory": directory = value
   case "--metadata": metadataPath = value
+  case "--media": mediaPath = value
   case "--boot-driver": drivers.append(value)
   case "--release-root":
     roots.append(TrustedSigningRoot(der: objectBytes(value), signerClass: .tesseraRelease))
@@ -110,6 +125,28 @@ func objectBytes(_ path: String) -> [UInt8] {
     stop(1, "cannot read \(path)")
   }
   return [UInt8](data)
+}
+
+@MainActor func validationOptions() -> TrainPublicationValidationOptions {
+  guard !roots.isEmpty else { stop(2, "at least one --release-root or --platform-root is required") }
+  guard !drivers.isEmpty else { stop(2, "at least one --boot-driver is required") }
+  let trust: InstallationTrust
+  switch trustText {
+  case "certified": trust = .certified
+  case "standard": trust = .standard
+  default: stop(2, "--trust is certified or standard")
+  }
+  return TrainPublicationValidationOptions(
+    trustedRoots: roots, trust: trust, bootDrivers: drivers, revocations: revocations,
+    now: now, securityFloor: securityFloor)
+}
+
+func printReport(_ report: TrainPublicationReport) {
+  print("train \(report.train.year).\(report.train.month).\(report.train.week)")
+  print("system root \(hex(report.systemRoot))")
+  print("security version \(report.securityVersion)")
+  print("whole image \(report.wholeImageBytes) bytes")
+  print("delta editions \(report.deltaBases.count)")
 }
 
 do {
@@ -138,24 +175,15 @@ do {
     printMetadata(try checkTrainReleaseMetadata(metadata: metadataPath, package: package))
   case "validate":
     guard let package else { usage() }
-    guard !roots.isEmpty else { stop(2, "at least one --release-root or --platform-root is required") }
-    guard !drivers.isEmpty else { stop(2, "at least one --boot-driver is required") }
-    let trust: InstallationTrust
-    switch trustText {
-    case "certified": trust = .certified
-    case "standard": trust = .standard
-    default: stop(2, "--trust is certified or standard")
-    }
-    let report = try validateTrainPackage(
-      path: package,
-      options: TrainPublicationValidationOptions(
-        trustedRoots: roots, trust: trust, bootDrivers: drivers, revocations: revocations,
-        now: now, securityFloor: securityFloor))
-    print("train \(report.train.year).\(report.train.month).\(report.train.week)")
-    print("system root \(hex(report.systemRoot))")
-    print("security version \(report.securityVersion)")
-    print("whole image \(report.wholeImageBytes) bytes")
-    print("delta editions \(report.deltaBases.count)")
+    printReport(try validateTrainPackage(path: package, options: validationOptions()))
+  case "media":
+    guard let package, let output else { usage() }
+    printReport(
+      try stageTrainRecoveryMedia(package: package, output: output, options: validationOptions()))
+  case "mediacheck":
+    guard let package, let mediaPath else { usage() }
+    printReport(
+      try validateTrainRecoveryMedia(package: package, media: mediaPath, options: validationOptions()))
   default: usage()
   }
 } catch let error as TrainPackageArchiveError {
@@ -165,6 +193,8 @@ do {
 } catch let error as TrainPublicationValidationError {
   stop(1, error.description)
 } catch let error as TrainPackageValidationError {
+  stop(1, error.description)
+} catch let error as TrainRecoveryMediaError {
   stop(1, error.description)
 } catch {
   stop(1, "\(error)")
