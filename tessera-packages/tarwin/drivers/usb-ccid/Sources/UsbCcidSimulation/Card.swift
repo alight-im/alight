@@ -56,6 +56,12 @@ public final class SimulatedSmartCard {
   public var garbleReceived = 0
   /// The card gives the next command up with an abort request.
   public var abortNext = false
+  /// The card answers no protocol parameter selection, as one that does
+  /// not take the offer.
+  public var refusesPPS = false
+  /// The card echoes its protocol parameter selection wrong and does not
+  /// take the offer.
+  public var corruptsPPS = false
 
   public private(set) var protocolErrors: [String] = []
   public private(set) var resets = 0
@@ -67,6 +73,14 @@ public final class SimulatedSmartCard {
   public private(set) var resynchronizations = 0
   /// The information field size the other side announced.
   public private(set) var announcedFieldSize: UInt8?
+  /// Protocol parameter selections the card was offered.
+  public private(set) var ppsExchanges = 0
+  /// What the accepted selection put in force.
+  public private(set) var negotiatedProtocol: UInt8?
+  public private(set) var negotiatedSpeed: UInt8?
+  /// The selection of this power-up was answered, taken or not: a card
+  /// negotiates once after its reset (ISO/IEC 7816-3 section 9).
+  private var ppsDone = false
 
   public init(_ options: Options = Options()) {
     self.options = options
@@ -152,7 +166,53 @@ public final class SimulatedSmartCard {
     stored = []
     storedStatus = 0x9000
     announcedFieldSize = nil
+    ppsDone = false
+    negotiatedProtocol = nil
+    negotiatedSpeed = nil
     return answerToReset
+  }
+
+  // MARK: Protocol and parameters selection
+
+  /// Bytes of a protocol and parameters selection (ISO/IEC 7816-3
+  /// section 9): the first exchange after the reset when it starts with
+  /// PPSS, answered with its echo, the protocol and speed it names in
+  /// force from then on. The first element is true when the bytes were a
+  /// selection, whatever the card answered; the answer is nil when the
+  /// card sends nothing.
+  public func ppsExchange(_ bytes: [UInt8]) -> (Bool, [UInt8]?) {
+    guard !ppsDone, bytes.count >= 2, bytes[0] == 0xff else { return (false, nil) }
+    ppsDone = true
+    ppsExchanges += 1
+    guard !options.specificMode else {
+      // A card in specific mode does not negotiate; the exchange is the
+      // other side's mistake.
+      protocolErrors.append("a protocol selection offered to a card in specific mode")
+      return (true, nil)
+    }
+    guard !refusesPPS else { return (true, nil) }
+    let descriptor = bytes[1]
+    var optionals = 0
+    if descriptor & 0x10 != 0 { optionals += 1 }
+    if descriptor & 0x20 != 0 { optionals += 1 }
+    if descriptor & 0x40 != 0 { optionals += 1 }
+    guard bytes.count == 2 + optionals + 1, bytes.reduce(0, ^) == 0,
+      descriptor & 0x20 == 0, descriptor & 0x40 == 0
+    else {
+      protocolErrors.append("a malformed protocol selection")
+      return (true, nil)
+    }
+    // A card answers nothing to what it cannot accept; the protocol in
+    // force goes on.
+    guard options.protocols.contains(descriptor & 0x0f) else { return (true, nil) }
+    if corruptsPPS {
+      var echo = bytes
+      echo[echo.count - 1] ^= 0xff
+      return (true, echo)
+    }
+    negotiatedProtocol = descriptor & 0x0f
+    if descriptor & 0x10 != 0 { negotiatedSpeed = bytes[2] }
+    return (true, bytes)
   }
 
   public func powerOff() {
@@ -213,6 +273,10 @@ public final class SimulatedSmartCard {
   /// the data and the status words, the procedure bytes left out.
   public func commandT0(_ bytes: [UInt8]) -> [UInt8]? {
     guard !silent else { return nil }
+    // A selection comes before everything the protocol carries, at the
+    // characters of the reset.
+    let (selection, echo) = ppsExchange(bytes)
+    if selection { return echo }
     guard bytes.count >= 5 else {
       protocolErrors.append("a T=0 command of \(bytes.count) bytes")
       return nil

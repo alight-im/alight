@@ -462,7 +462,13 @@ public final class SimulatedCardReader: SimulatedUsbDevice {
     case .character:
       fail(command.kind, slot, sequence, 0)
     case .tpdu:
-      if !slots[slot].parametersSet { noteProtocolError("a block before the parameters were set") }
+      // A protocol and parameters selection is the one exchange the card
+      // takes before its parameters are set; the reader carries its
+      // characters as it does the protocol's own.
+      let selection = command.data.count >= 3 && command.data[0] == 0xff
+      if !slots[slot].parametersSet, !selection {
+        noteProtocolError("a block before the parameters were set")
+      }
       if level != 0 { noteProtocolError("a level parameter on a reader of protocol units") }
       let reply: [UInt8]?
       if slots[slot].protocolNumber == 0 {

@@ -212,6 +212,97 @@ final class DriverTests: XCTestCase {
     rig.assertClean()
   }
 
+  // MARK: Protocol negotiation
+
+  func testTheBetterProtocolAndSpeedAreNegotiated() throws {
+    let inserted = card {
+      $0.protocols = [0, 1]
+      $0.speed = 0x94
+    }
+    let rig = try Rig(cards: [inserted])
+    XCTAssertTrue(try rig.start())
+    let state = try rig.powerOn()
+    XCTAssertEqual(state.presence, .powered(atr: inserted.answerToReset, protocol: .t1))
+    XCTAssertNil(state.failure)
+    // One selection, accepted: T=1 at the speed TA1 named.
+    XCTAssertEqual(inserted.ppsExchanges, 1)
+    XCTAssertEqual(inserted.negotiatedProtocol, 1)
+    XCTAssertEqual(inserted.negotiatedSpeed, 0x94)
+    // And the exchange after it runs on the protocol negotiated.
+    let data = pattern(150, seed: 9)
+    XCTAssertEqual(try rig.exchange(command(0xa0, data: data, expects: 0)), data + [0x90, 0x00])
+    rig.assertClean([inserted])
+  }
+
+  func testTheSpeedAloneIsNegotiatedWhenTheProtocolIsAlreadyTheBetterOne() throws {
+    let inserted = card {
+      $0.protocols = [1]
+      $0.speed = 0x96
+    }
+    let rig = try Rig(cards: [inserted])
+    XCTAssertTrue(try rig.start())
+    XCTAssertTrue(isPowered(try rig.powerOn(), .t1))
+    XCTAssertEqual(inserted.ppsExchanges, 1)
+    XCTAssertEqual(inserted.negotiatedProtocol, 1)
+    XCTAssertEqual(inserted.negotiatedSpeed, 0x96)
+    rig.assertClean([inserted])
+  }
+
+  func testNothingIsNegotiatedWhenTheResetIsAlreadyTheBest() throws {
+    let inserted = card()
+    let rig = try Rig(cards: [inserted])
+    XCTAssertTrue(try rig.start())
+    XCTAssertTrue(isPowered(try rig.powerOn(), .t1))
+    XCTAssertEqual(inserted.ppsExchanges, 0)
+    rig.assertClean([inserted])
+  }
+
+  func testACardInSpecificModeIsNotNegotiatedWith() throws {
+    let inserted = card {
+      $0.protocols = [1]
+      $0.specificMode = true
+      $0.speed = 0x94
+    }
+    let rig = try Rig(cards: [inserted])
+    XCTAssertTrue(try rig.start())
+    XCTAssertTrue(isPowered(try rig.powerOn(), .t1))
+    XCTAssertEqual(inserted.ppsExchanges, 0)
+    rig.assertClean([inserted])
+  }
+
+  func testARefusalLeavesTheCardAsTheResetLeftIt() throws {
+    let inserted = card {
+      $0.protocols = [0, 1]
+      $0.speed = 0x94
+    }
+    inserted.refusesPPS = true
+    let rig = try Rig(cards: [inserted])
+    XCTAssertTrue(try rig.start())
+    let state = try rig.powerOn()
+    XCTAssertNil(state.failure)
+    XCTAssertTrue(isPowered(state, .t0))
+    XCTAssertEqual(inserted.ppsExchanges, 1)
+    XCTAssertNil(inserted.negotiatedProtocol)
+    XCTAssertEqual(try rig.exchange(command(0xb0, 0, 9, expects: 9)), cardPattern(9) + [0x90, 0x00])
+    rig.assertClean([inserted])
+  }
+
+  func testAWrongEchoKeepsTheResetProtocol() throws {
+    let inserted = card {
+      $0.protocols = [0, 1]
+      $0.speed = 0x94
+    }
+    inserted.corruptsPPS = true
+    let rig = try Rig(cards: [inserted])
+    XCTAssertTrue(try rig.start())
+    let state = try rig.powerOn()
+    XCTAssertNil(state.failure)
+    XCTAssertTrue(isPowered(state, .t0))
+    XCTAssertEqual(inserted.ppsExchanges, 1)
+    XCTAssertEqual(try rig.exchange(command(0xb0, 0, 9, expects: 9)), cardPattern(9) + [0x90, 0x00])
+    rig.assertClean([inserted])
+  }
+
   // MARK: T=1
 
   func testExchangesOverT1() throws {
