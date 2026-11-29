@@ -784,6 +784,35 @@ final class MemoryCallTests: XCTestCase {
       syscallStatus(22, 1))
   }
 
+  func testResizeReportsBusyForSharedSliceInRemovedRange() {
+    let storage = HarnessStorage()
+    guard let context = storage.makeContext() else {
+      XCTFail("context")
+      return
+    }
+    var provider = MemorySyncCalls(context)
+    let page: UInt64 = 4096
+    let parent = invoke(&provider, TarwinCall.memoryCreate, [3 * page, 1])
+    let shared = invoke(&provider, TarwinCall.memorySlice, [parent.first, 2 * page, page, 0])
+    let snapshot = invoke(&provider, TarwinCall.memorySlice, [parent.first, 2 * page, page, 1])
+    XCTAssertEqual(parent.status, 0)
+    XCTAssertEqual(shared.status, 0)
+    XCTAssertEqual(snapshot.status, 0)
+    XCTAssertEqual(
+      invoke(&provider, TarwinCall.memoryResize, [parent.first, 2 * page]).status,
+      syscallStatus(22, 1))
+    XCTAssertEqual(invoke(&provider, TarwinCall.memoryResize, [parent.first, 4 * page]).status, 0)
+    XCTAssertEqual(invoke(&provider, TarwinCall.memoryResize, [parent.first, 3 * page]).status, 0)
+    guard let childKoid = context.koidByHandle[shared.first],
+      let child = context.memory.object(forKoid: childKoid)
+    else {
+      XCTFail("shared slice")
+      return
+    }
+    XCTAssertTrue(context.memory.objects.destroy(child))
+    XCTAssertEqual(invoke(&provider, TarwinCall.memoryResize, [parent.first, 2 * page]).status, 0)
+  }
+
   func testSharedSliceAliasesParentWindow() {
     let storage = HarnessStorage()
     guard let context = storage.makeContext() else {

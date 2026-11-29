@@ -249,6 +249,14 @@ public struct MemoryObjectSpace: ~Copyable {
     return false
   }
 
+  /// Whether shrinking the object would cut off pages used by shared slices.
+  public borrowing func sharedSliceBlocksResize(
+    _ handle: MemoryObjectHandle, pages count: Int
+  ) -> Bool {
+    guard count >= 0, let object = objectIndex(handle) else { return false }
+    return aliasBlocksResize(object, newCount: count)
+  }
+
   private func pagePointer(_ page: Int) -> UnsafeMutableRawPointer {
     bytes.baseAddress! + page * pageSize
   }
