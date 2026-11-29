@@ -195,6 +195,42 @@ final class ThreadManagementTests: XCTestCase {
     }
   }
 
+  func testFinalCpuSamplingRequiresSuspensionAndPreservesPerThreadErrors() throws {
+    let kernel = try boot()
+    defer { kernel.shutdown() }
+    let process = kernel.createKernelProcess(name: "cpu-snapshot")
+    let otherProcess = kernel.createKernelProcess(name: "cpu-other")
+    let first = try XCTUnwrap(seedThread(kernel, process))
+    let second = try XCTUnwrap(seedThread(kernel, process))
+    let other = try XCTUnwrap(seedThread(kernel, otherProcess))
+    let firstRecord = try XCTUnwrap(registration(kernel, first.thread))
+    let secondRecord = try XCTUnwrap(registration(kernel, second.thread))
+    let otherRecord = try XCTUnwrap(registration(kernel, other.thread))
+
+    kernel.state.lock.withLock {
+      let state = kernel.state
+      var sampled: [UInt64] = []
+      state.captureFinalCpuTime(process, suspend: { .failure(.unsupported) }) { thread in
+        sampled.append(thread)
+        return .success(1)
+      }
+      XCTAssertTrue(sampled.isEmpty)
+      XCTAssertNil(firstRecord.finalCpuTime)
+      XCTAssertNil(secondRecord.finalCpuTime)
+
+      // A thread may already have been stopped and sampled before cleanup failed.
+      secondRecord.finalCpuTime = 456_000
+      state.captureFinalCpuTime(process, suspend: { .success(()) }) { thread in
+        sampled.append(thread)
+        return thread == first.thread ? .success(123_000) : .failure(.unsupported)
+      }
+      XCTAssertEqual(Set(sampled), Set([first.thread, second.thread]))
+      XCTAssertEqual(firstRecord.finalCpuTime, 123_000)
+      XCTAssertEqual(secondRecord.finalCpuTime, 456_000)
+      XCTAssertNil(otherRecord.finalCpuTime)
+    }
+  }
+
   func testIndeterminateHostPolicyCancelsPendingThreadSleep() throws {
     let kernel = try boot()
     defer { kernel.shutdown() }

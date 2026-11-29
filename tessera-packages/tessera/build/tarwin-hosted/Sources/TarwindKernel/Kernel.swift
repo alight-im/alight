@@ -365,12 +365,12 @@ final class KernelState: @unchecked Sendable {
   func exitThread(_ thread: UInt64, code: Int64) -> Bool {
     completeThreadExit(thread, code: code) { process, registration in
       guard let hosted = process.hosted else { return true }
-      let termination = hosted.terminateThreadAndMeasure(threadID: thread, enroll: { sites, threads in
-        self.hooks?.enroll(registration.process, sites, threads)
-      })
+      let termination = hosted.terminateThreadAndMeasure(
+        threadID: thread,
+        enroll: { sites, threads in self.hooks?.enroll(registration.process, sites, threads) },
+        recordCpuTime: { registration.finalCpuTime = $0 })
       switch termination {
-      case .success(let cpuTime):
-        registration.finalCpuTime = cpuTime
+      case .success:
         return true
       case .failure(let error):
         self.host.console("unable to stop thread \(thread): \(error)")

@@ -67,6 +67,12 @@ extension KernelState {
   ) {
     guard let record = processes[process] else { return }
     host.console("process \(process.value) \(reason)")
+    if let hosted = record.hosted {
+      captureFinalCpuTime(process, suspend: { hosted.task.suspendForTermination() }) { thread in
+        guard let resources = hosted.threads[thread] else { return .failure(.invalidMessage) }
+        return hosted.task.threadCpuTime(kernelThreadID: resources.kernelThreadID)
+      }
+    }
     switch terminate() {
     case .failure(let terminationError):
       host.console("unable to terminate process \(process.value): \(terminationError)")
@@ -100,6 +106,30 @@ extension KernelState {
     }
     synchronizeFootprint(record)
     cleanupProcessIfReady(process, terminateHosted: false)
+  }
+
+  /// A successful task suspension freezes every guest thread before sampling;
+  /// failed samples remain unavailable rather than becoming wall-clock time.
+  func captureFinalCpuTime(
+    _ process: TarwindProcessID,
+    suspend: () -> Result<Void, TaskTransportError>,
+    sample: (UInt64) -> Result<UInt64, TaskTransportError>
+  ) {
+    switch suspend() {
+    case .failure(let error):
+      host.console("unable to suspend process \(process.value) for CPU accounting: \(error)")
+      return
+    case .success:
+      break
+    }
+    for (thread, registration) in threadObjects
+    where registration.process == process && !registration.terminated {
+      switch sample(thread) {
+      case .success(let cpuTime): registration.finalCpuTime = cpuTime
+      case .failure(let error):
+        host.console("unable to sample final CPU time for thread \(thread): \(error)")
+      }
+    }
   }
 
   /// Keep job memory accounting synchronized with the hosted address-space's

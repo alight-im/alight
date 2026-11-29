@@ -72,6 +72,10 @@ public final class SpawnedTask: Sendable {
     gateReceive = ports.gateReceive
   }
 
+  public func suspendForTermination() -> Result<Void, TaskTransportError> {
+    .failure(.unsupported)
+  }
+
   public func terminateUnresponsive() -> Result<Void, TaskTransportError> {
     .failure(.unsupported)
   }

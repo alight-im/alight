@@ -26,6 +26,14 @@ public final class SpawnedTask: Sendable {
     TaskMachMessage.releaseSend(taskControl)
   }
 
+  /// Freeze the task before final accounting and forced termination.
+  /// The caller must serialize this operation with termination and must not
+  /// resume the task after collecting the final samples.
+  public func suspendForTermination() -> Result<Void, TaskTransportError> {
+    let status = task_suspend(taskControl)
+    return status == KERN_SUCCESS ? .success(()) : .failure(.mach(status))
+  }
+
   /// Stop a task whose command outcome is indeterminate, using its capability
   /// rather than a PID that might have been recycled.
   public func terminateUnresponsive() -> Result<Void, TaskTransportError> {

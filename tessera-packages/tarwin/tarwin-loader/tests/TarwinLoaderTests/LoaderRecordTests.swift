@@ -1042,6 +1042,9 @@ final class LoaderRecordTests: XCTestCase {
     set(tlsHeader + 48, 3, 8)
     XCTAssertFalse(check(), "PT_TLS alignment is not a power of two")
     set(tlsHeader + 48, 8, 8)
+    set(tlsHeader + 8, 0x3001, 8)
+    XCTAssertFalse(check(), "PT_TLS file and virtual offsets are incongruent")
+    set(tlsHeader + 8, 0x3000, 8)
     set(tlsHeader + 40, 0x10, 8)
     XCTAssertFalse(check(), "PT_TLS file bytes exceed memory bytes")
   }
