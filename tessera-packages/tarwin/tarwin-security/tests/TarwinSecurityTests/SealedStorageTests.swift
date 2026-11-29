@@ -309,6 +309,68 @@ final class SealedStorageTests: XCTestCase {
     XCTAssertNil(
       fixture.seal(key, context: context, plaintext: plaintext, nonce: [UInt8](1...15)))
   }
+
+  /// An output overlapping its plaintext is not partially written and then
+  /// encrypted through the corruption it just caused: the overlap is a
+  /// refusal before the first byte of the canonical header is written.
+  func testSealingOverlappingInputAndOutputRefusesBeforeWriting() {
+    let fixture = SealingKeyring()
+    let key = fixture.install(sealingKeyBytes(37), .sealing)!
+    let plaintextBytes = [UInt8]("overlap plaintext".utf8)
+    let context = [UInt8]("overlap".utf8)
+    guard let total = sealedStorageByteCount(
+      payloadBytes: plaintextBytes.count, contextBytes: context.count)
+    else {
+      XCTFail("byte count refused")
+      return
+    }
+    var backing = [UInt8](repeating: 0x55, count: total + 16)
+    let original = backing
+    let done = context.withUnsafeBytes { context in
+      testNonce.withUnsafeBytes { nonce in
+        backing.withUnsafeMutableBytes { whole in
+          let base = whole.baseAddress!
+          return sealStorage(
+            keyring: fixture.keyring, key: key,
+            context: context,
+            plaintext: UnsafeRawBufferPointer(start: base, count: plaintextBytes.count),
+            nonce: nonce,
+            into: UnsafeMutableRawBufferPointer(start: base + 8, count: total))
+        }
+      }
+    }
+    XCTAssertFalse(done)
+    XCTAssertEqual(backing, original)
+  }
+
+  /// Opening into storage overlapping the sealed blob is a write-nothing
+  /// refusal even though the tag would otherwise prove: plaintext must never
+  /// be produced by destroying the ciphertext being read.
+  func testOpeningOverlappingInputAndOutputRefusesBeforeWriting() {
+    let fixture = SealingKeyring()
+    let key = fixture.install(sealingKeyBytes(39), .sealing)!
+    let plaintext = [UInt8]("overlap opening target".utf8)
+    let context = [UInt8]("overlap.open".utf8)
+    guard let sealed = fixture.seal(key, context: context, plaintext: plaintext, nonce: testNonce)
+    else {
+      XCTFail("sealing refused")
+      return
+    }
+    var backing = sealed + [UInt8](repeating: 0x66, count: plaintext.count + 8)
+    let original = backing
+    let done = context.withUnsafeBytes { context in
+      backing.withUnsafeMutableBytes { whole in
+        let base = whole.baseAddress!
+        return unsealStorage(
+          keyring: fixture.keyring, key: key,
+          context: context,
+          sealed: UnsafeRawBufferPointer(start: base, count: sealed.count),
+          into: UnsafeMutableRawBufferPointer(start: base + 4, count: plaintext.count))
+      }
+    }
+    XCTAssertFalse(done)
+    XCTAssertEqual(backing, original)
+  }
 }
 
 final class SealedStorageScaleTests: XCTestCase {
