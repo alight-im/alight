@@ -72,6 +72,7 @@ import Testing
   #expect(leafB == rvUserPageCached(0x44000, write: true, execute: false, cachePolicy: .device))
   #expect(leafB != nil && rvUserLeafMatchesCachePolicy(leafB!, cachePolicy: .device))
   #expect(leafNone == nil)
+  #expect(t.leaf(va + 1) == nil)
   let words = storage.bindMemory(to: UInt64.self)
   #expect(words[0] == (((root + 4096) >> 12) << 10) | 1)
   guard let finished = t.finish() else {
