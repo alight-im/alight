@@ -1,25 +1,39 @@
 import TarwinBlockWire
 import TarwinIPC
 
-/// NVM command set, polling, one admin and one I/O queue. Caller serializes
-/// all methods; after timeout/fault keep every pin until the slot drains DMA.
+/// One hardware queue's owner inside the controller. A class box is only
+/// storage indirection: the enclosing controller is move-only, so each
+/// queue still has exactly one owner.
+private final class NVMeQueueLane {
+  var queue: Queue
+  init(_ queue: consuming Queue) { self.queue = queue }
+}
+
+/// NVM command set, polling, one admin queue and one I/O queue pair per
+/// hardware queue the composition supplied pages for. Wire queue 0 is
+/// queue identifier 1; wire queue `q` is identifier `q + 1`. Caller
+/// serializes all methods; after timeout/fault keep every pin until the
+/// slot drains DMA.
 public struct NVMeController: ~Copyable {
   private let io: any NVMeAccess, pages: NVMePages
-  private var queue: Queue
+  private var lanes: [NVMeQueueLane]
   public let namespace: UInt32, limits: BlockLimits, epoch: UInt64
   public let maxTransferBytes: UInt64
   public let maxDiscardBlocks: UInt32
   /// Largest logical-block count admitted in one Write Zeroes command.
   public let maxZeroBlocks: UInt32
   private var stopped = false, timedOut = false, queuePoisoned = false
+  /// The I/O queue pairs in service, wire queues 0..<queueCount. Always at
+  /// least one: the first pair's pages are a startup requirement.
+  public var queueCount: UInt32 { UInt32(lanes.count) }
   private init(
-    io: any NVMeAccess, pages: NVMePages, queue: consuming Queue, namespace: UInt32,
+    io: any NVMeAccess, pages: NVMePages, lanes: [NVMeQueueLane], namespace: UInt32,
     limits: BlockLimits, epoch: UInt64, maxTransferBytes: UInt64, maxDiscardBlocks: UInt32,
     maxZeroBlocks: UInt32
   ) {
     self.io = io
     self.pages = pages
-    self.queue = consume queue
+    self.lanes = lanes
     self.namespace = namespace
     self.limits = limits
     self.epoch = epoch
@@ -41,8 +55,11 @@ public struct NVMeController: ~Copyable {
     }
     let cap = UInt64(io.register(0)) | UInt64(io.register(4)) << 32
     let stride = UInt64(4) << ((cap >> 32) & 15)
+    // The completion-queue doorbell of the highest supplied pair sits at
+    // index 2q+1; the whole doorbell extent must be inside the BAR.
+    let doorbellEnd = 0x1000 + UInt64(2 * (1 + pages.ioQueues.count) + 1) * stride + 4
     guard cap & (1 << 37) != 0, cap >> 48 & 15 == 0, UInt64(depth - 1) <= cap & 65535,
-      0x1000 + 3 * stride + 4 <= io.barBytes, io.register(8) >= 0x10100,
+      doorbellEnd <= io.barBytes, io.register(8) >= 0x10100,
       io.register(20) & 1 == 0, io.register(28) & 3 == 0
     else { throw NVMeError.configuration }
     let timeout = max(UInt64(1), (cap >> 24) & 255) * 500_000_000
@@ -64,14 +81,15 @@ public struct NVMeController: ~Copyable {
       io.pause()
     }
     var admin = Queue(id: 0, depth: depth, sq: pages.aSQ, cq: pages.aCQ, stride: stride)
-    func execute(_ cmd: Command) throws {
+    @discardableResult
+    func execute(_ cmd: Command) throws -> UInt32 {
       try admin.submit(cmd, 1, io)
       let then = io.nowNs()
       while true {
         guard io.register(28) & 3 == 1 else { throw NVMeError.device }
         if let done = try admin.poll(io) {
           guard done.status == 0 else { throw NVMeError.command(done.status) }
-          return
+          return done.result
         }
         guard io.nowNs() &- then < 5_000_000_000 else { throw NVMeError.timeout }
         io.pause()
@@ -159,9 +177,18 @@ public struct NVMeController: ~Copyable {
     let zeroBlockShift = maxZeroPageShift + 12 - Int(shift)
     let maxZeroBlocks = writeZeroes
       ? UInt32(zeroBlockShift >= 16 ? 65536 : 1 << zeroBlockShift) : 0
+    // Number of Queues, both counts zero based: request exactly one pair
+    // per hardware queue the composition supplied pages for. A controller
+    // may grant fewer; what it grants is dword 0 of the completion (NSQA
+    // in the high half, NCQA in the low). Never use more than requested,
+    // whatever the answer claims.
+    let requestedPairs = 1 + pages.ioQueues.count
     var number = Command(9)
     number.d10 = 7
-    try execute(number)  // request a single pair (zero based)
+    number.d11 = UInt32(requestedPairs - 1) << 16 | UInt32(requestedPairs - 1)
+    let allocation = try execute(number)
+    let grantedPairs = Int(min(allocation >> 16, allocation & 0xffff)) + 1
+    let pairs = min(requestedPairs, grantedPairs)
     var create = Command(5)
     create.prp1 = pages.cq
     create.d10 = UInt32(depth - 1) << 16 | 1
@@ -172,11 +199,35 @@ public struct NVMeController: ~Copyable {
     create.d10 = UInt32(depth - 1) << 16 | 1
     create.d11 = 0x1_0001
     try execute(create)
+    var lanes = [
+      NVMeQueueLane(
+        Queue(
+          id: 1, depth: depth, sq: pages.sq, cq: pages.cq, stride: stride, lists: pages.lists,
+          commandTimeoutNs: commandTimeoutNs))
+    ]
+    // Each further pair in queue-identifier order, its completion queue
+    // before the submission queue that names it: an identifier's completion
+    // queue must exist before its submission queue is created.
+    for extra in pages.ioQueues.prefix(pairs - 1) {
+      let qid = UInt32(lanes.count + 1)
+      create = Command(5)
+      create.prp1 = extra.cq
+      create.d10 = UInt32(depth - 1) << 16 | qid
+      create.d11 = 1
+      try execute(create)
+      create = Command(1)
+      create.prp1 = extra.sq
+      create.d10 = UInt32(depth - 1) << 16 | qid
+      create.d11 = qid << 16 | 1
+      try execute(create)
+      lanes.append(
+        NVMeQueueLane(
+          Queue(
+            id: Int(qid), depth: depth, sq: extra.sq, cq: extra.cq, stride: stride,
+            lists: extra.lists, commandTimeoutNs: commandTimeoutNs)))
+    }
     return NVMeController(
-      io: io, pages: pages,
-      queue: Queue(
-        id: 1, depth: depth, sq: pages.sq, cq: pages.cq, stride: stride, lists: pages.lists,
-        commandTimeoutNs: commandTimeoutNs),
+      io: io, pages: pages, lanes: lanes,
       namespace: ns,
       limits: limits, epoch: epoch, maxTransferBytes: maxBytes, maxDiscardBlocks: maxDiscard,
       maxZeroBlocks: maxZeroBlocks)
@@ -193,7 +244,12 @@ public struct NVMeController: ~Copyable {
       stopped = true
       throw NVMeError.device
     }
-    guard let r = BlockRequest(record: record, epoch: epoch, queue: 0), limits.supports(r) else {
+    // The record's own queue word names its hardware queue. A queue the
+    // composition never established is refused before anything is written.
+    let wireQueue = record.words[13]
+    guard wireQueue < UInt32(lanes.count),
+      let r = BlockRequest(record: record, epoch: epoch, queue: wireQueue), limits.supports(r)
+    else {
       throw NVMeError.configuration
     }
     let opcode: UInt8
@@ -244,7 +300,7 @@ public struct NVMeController: ~Copyable {
       cmd.d12 = UInt32(r.blocks - 1) | (r.op == .fua ? 1 << 30 : 0)
     }
     do {
-      try queue.submit(cmd, r.id, io, payload: payload)
+      try lanes[Int(wireQueue)].queue.submit(cmd, r.id, io, payload: payload)
     } catch {
       throw stopIfTerminal(error)
     }
@@ -259,13 +315,21 @@ public struct NVMeController: ~Copyable {
     }
     return error
   }
-  public mutating func poll() throws -> BlockCompletion? {
+  /// Poll one hardware queue's completion queue. Completions carry the
+  /// wire queue they completed on. Each queue completes independently and
+  /// is polled independently: one ring pair per hardware queue means no
+  /// queue's polling is another's business. Terminal evidence in any queue
+  /// still ends the whole controller — the queues share one device epoch
+  /// and one reset boundary.
+  public mutating func poll(queue wireQueue: UInt32) throws -> BlockCompletion? {
+    guard wireQueue < UInt32(lanes.count) else { throw NVMeError.configuration }
+    let lane = lanes[Int(wireQueue)]
     if timedOut || queuePoisoned {
       // A completion validated before terminal evidence was latched is exact
       // evidence and does not require another controller read.
-      guard let done = try queue.poll(io) else { return nil }
+      guard let done = try lane.queue.poll(io) else { return nil }
       return BlockCompletion(
-        id: done.token, epoch: epoch, queue: 0, status: done.status == 0 ? .ok : .media)
+        id: done.token, epoch: epoch, queue: wireQueue, status: done.status == 0 ? .ok : .media)
     }
     guard !stopped, io.register(28) & 3 == 1 else {
       stopped = true
@@ -273,16 +337,22 @@ public struct NVMeController: ~Copyable {
     }
     let done: Done?
     do {
-      done = try queue.poll(io)
+      done = try lane.queue.poll(io)
     } catch {
       throw stopIfTerminal(error)
     }
     guard let done else { return nil }
     return BlockCompletion(
-      id: done.token, epoch: epoch, queue: 0, status: done.status == 0 ? .ok : .media)
+      id: done.token, epoch: epoch, queue: wireQueue, status: done.status == 0 ? .ok : .media)
+  }
+  /// Poll the first hardware queue. In a single-queue composition this is
+  /// the only queue; multi-queue compositions poll each queue by number.
+  public mutating func poll() throws -> BlockCompletion? {
+    try poll(queue: 0)
   }
   public mutating func shutdown(timeoutNs: UInt64) throws {
-    guard !stopped, queue.idle, !queue.poisoned, timeoutNs > 0 else { throw NVMeError.busy }
+    guard !stopped, lanes.allSatisfy({ $0.queue.idle && !$0.queue.poisoned }), timeoutNs > 0
+    else { throw NVMeError.busy }
     stopped = true
     let start = io.nowNs()
     let cc = io.register(20)

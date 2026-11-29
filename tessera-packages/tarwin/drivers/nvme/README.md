@@ -3,9 +3,26 @@
 Regular Swift user-space driver for PCI NVM Express (class 01/08/02).
 Start with a cold, exclusively assigned controller and five distinct, pinned 4 KiB
 DMA pages. Bootstrap validates CAP and the BAR doorbell extent, starts the admin
-queue, identifies the controller and active namespaces, and creates one polled
-NVM I/O queue pair. Only the selected namespace is registered. Metadata,
+queue, identifies the controller and active namespaces, and creates the polled
+NVM I/O queue pairs below. Only the selected namespace is registered. Metadata,
 protection information and non-512–4096-byte LBA formats are not supported.
+
+One block ring pair per hardware queue (Tarwin.md 20.1) is one I/O queue pair
+each: wire queue 0 is queue identifier 1, and further pairs the composition
+supplies pages for are identifiers 2 and upward in order, at most 64 in all.
+The Number of Queues feature requests exactly the supplied count; a controller
+granting fewer is created with only what it granted and never more than was
+requested, whatever its answer claims. Each pair is created completion queue
+before submission queue, in identifier order, and owns its private
+device-readable PRP list pool: two queues complete independently, so no list
+page is ever shared across pairs. A record's queue word names its hardware
+queue; a queue the composition never established is refused before anything
+is written. Completions are polled per queue and carry the wire queue they
+completed on. A single-queue composition is byte-for-byte the composition
+the driver has always made: one pair, requests naming any other queue
+refused. Terminal evidence in any queue (a malformed completion or a
+timeout) still ends the whole controller: the queues share one device epoch
+and one reset boundary.
 
 Submit snapshots of Tarwin A.4 block records. Read, write, FUA write and flush
 are supported; FUA sets the command bit and is never downgraded to a write.
