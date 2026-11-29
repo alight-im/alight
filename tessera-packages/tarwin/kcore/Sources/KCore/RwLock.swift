@@ -9,6 +9,13 @@
 /// registered for `lockAddress` at the instant it queues, according to the
 /// scheduler's inheritance rules.
 ///
+/// These callbacks are deliberately conservative scheduler metadata, not the
+/// mutual-exclusion interval itself. A release is reported only after the
+/// atomic ownership transition so inheritance cannot end before the ownership
+/// it depends on; a new owner can therefore register before the previous
+/// owner's release callback runs. The lock's state word alone is the exact
+/// mutual-exclusion boundary.
+///
 /// Registration is scheduler metadata only. It is fixed per thread in the
 /// scheduler, allocates nothing here, and does not weaken the caller's
 /// ownership discipline: recursive locking and releasing a lock not owned by
