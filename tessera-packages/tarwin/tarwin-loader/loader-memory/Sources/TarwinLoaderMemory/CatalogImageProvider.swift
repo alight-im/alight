@@ -109,6 +109,10 @@ public protocol ImageLoadKernel: ImageJudgementMemory {
 /// catalog's token for the state is the block's address.
 struct CatalogBuiltHeader {
   var byteCount: Int
+  /// Where the block's initialized page-index chaining values start, and
+  /// how many there are. They are immutable once the build finishes.
+  var pageNodeOffset: Int
+  var pageNodeCount: Int
   /// The whole-image linkage proof of the image this block shares.
   var validatedLink: LinkValidatedImage?
 }
@@ -334,7 +338,10 @@ public struct CatalogImageProvider<Kernel: ImageLoadKernel>: ProcessImageProvide
       return nil
     }
     block.baseAddress!.bindMemory(to: CatalogBuiltHeader.self, capacity: 1)
-      .initialize(to: CatalogBuiltHeader(byteCount: block.count, validatedLink: validatedLink))
+      .initialize(
+        to: CatalogBuiltHeader(
+          byteCount: block.count, pageNodeOffset: nodes, pageNodeCount: need.pageNodes,
+          validatedLink: validatedLink))
     // The block is zeroed, which is a chaining value's initial state.
     let pageNodes = UnsafeMutableBufferPointer(
       start: (block.baseAddress! + nodes).bindMemory(to: BlakeCv.self, capacity: need.pageNodes),
@@ -416,10 +423,15 @@ public struct CatalogImageProvider<Kernel: ImageLoadKernel>: ProcessImageProvide
         UnsafeRawBufferPointer(rebasing: file[range]), addressLimit: need.bytes),
       let scratchBytes = kernel.binderScratchByteCount(image, file: file, directory: directory),
       scratchBytes >= 0,
-      let builtStart = UnsafeMutableRawPointer(bitPattern: UInt(built.token)),
-      let validatedLink = builtStart.assumingMemoryBound(to: CatalogBuiltHeader.self)
-        .pointee.validatedLink,
-      validatedLink.reservationBytes == need.bytes
+      let builtStart = UnsafeMutableRawPointer(bitPattern: UInt(built.token))
+    else { return nil }
+    let builtHeader = builtStart.assumingMemoryBound(to: CatalogBuiltHeader.self).pointee
+    guard let validatedLink = builtHeader.validatedLink,
+      validatedLink.reservationBytes == need.bytes,
+      builtHeader.pageNodeOffset >= 0, builtHeader.pageNodeCount >= 0,
+      builtHeader.pageNodeOffset <= builtHeader.byteCount,
+      builtHeader.pageNodeCount <= (builtHeader.byteCount - builtHeader.pageNodeOffset)
+        / MemoryLayout<BlakeCv>.stride
     else { return nil }
     let bytes = Int(need.bytes)
     let pages = bytes / Int(page)
@@ -456,7 +468,11 @@ public struct CatalogImageProvider<Kernel: ImageLoadKernel>: ProcessImageProvide
       staging: raw(block, staging, bytes),
       data: typed(block, data, 1, ImageProcessData()).baseAddress!,
       machine: kernel.imageMachine(file: file, code: built.code),
-      validatedLink: validatedLink, token: UInt64(UInt(bitPattern: start)))
+      validatedLink: validatedLink,
+      pageNodes: UnsafeBufferPointer(
+        start: (builtStart + builtHeader.pageNodeOffset).assumingMemoryBound(to: BlakeCv.self),
+        count: builtHeader.pageNodeCount),
+      token: UInt64(UInt(bitPattern: start)))
   }
 
   private func header(_ resources: ProcessImageResources<Machine>)
