@@ -5,7 +5,7 @@ import PackageDescription
 // records on the hosted machine (Tarwin.md sections 7.2, 25.2 and 25.3).
 let package = Package(
   name: "TarwinLoaderProtected",
-  platforms: [.macOS(.v15)],
+  platforms: [.macOS(.v26)],
   products: [.library(name: "TarwinLoaderProtected", targets: ["TarwinLoaderProtected"])],
   dependencies: [
     .package(path: "../.."),
