@@ -147,7 +147,7 @@ public struct MpResponder {
   /// falls back — the connection is plain TCP from here.
   public mutating func receiveAck(_ body: ArraySlice<UInt8>?) {
     guard outcome == .proposed, synFlags != nil else { return }
-    guard let body, let confirm = MpCapable.decode(body),
+    guard let body, let confirm = MpCapable.decode(body), confirm.version == 1,
       confirm.senderKey != nil, confirm.receiverKey == localKey,
       let synFlags,
       let negotiated = MpCapableNegotiation.ackFlags(syn: synFlags, synAck: synAckFlags),
@@ -158,6 +158,15 @@ public struct MpResponder {
     }
     peerKey = confirm.senderKey
     outcome = .capable(checksum: MpCapableNegotiation.checksumRequired(ackFlags: negotiated))
+  }
+
+  /// The first data may repeat the confirmed MP_CAPABLE after admission.
+  func verifiesRepeatedAck(_ option: MpCapable) -> Bool {
+    guard case .capable = outcome, let peerKey, let synFlags,
+      let negotiated = MpCapableNegotiation.ackFlags(syn: synFlags, synAck: synAckFlags)
+    else { return false }
+    return option.version == 1 && option.flags == negotiated
+      && option.senderKey == peerKey && option.receiverKey == localKey
   }
 
   private var synAckFlags: UInt8 {

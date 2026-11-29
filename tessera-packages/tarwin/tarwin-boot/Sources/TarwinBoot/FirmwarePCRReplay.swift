@@ -18,6 +18,10 @@ private let sha256RoundConstants: InlineArray<64, UInt32> = [
   0x90be_fffa, 0xa450_6ceb, 0xbef9_a3f7, 0xc671_78f2,
 ]
 
+func validMeasurementInput(_ bytes: UnsafeRawBufferPointer) -> Bool {
+  !bytes.isEmpty && bytes.count <= Int.max - 72 && UInt64(bytes.count) <= UInt64.max >> 3
+}
+
 @available(macOS 26, *)
 private func rotate(_ word: UInt32, _ count: Int) -> UInt32 {
   (word >> count) | (word << (32 - count))

@@ -136,3 +136,43 @@ private func logEvent(_ pcr: UInt32, _ label: String, _ digest: UInt8, type: UIn
     #expect(replayMeasuredPCR(.init(rebasing: buffer.dropLast()), index: 11, initial: initial) == nil)
   }
 }
+
+@available(macOS 26, *)
+@Test func processExpectationUsesExactImageAndCompletePCR10Log() throws {
+  let image = Array("abc".utf8)
+  let log = firmwareLog(logEvent(10, "previous process", 3) + logEvent(11, "snapshot", 4))
+  let initial = inline32([UInt8](repeating: 0, count: 32))
+  let imageDigest = inline32([
+    0xba,0x78,0x16,0xbf,0x8f,0x01,0xcf,0xea,0x41,0x41,0x40,0xde,0x5d,0xae,0x22,0x23,
+    0xb0,0x03,0x61,0xa3,0x96,0x17,0x7a,0x9c,0xb4,0x10,0xff,0x61,0xf2,0x00,0x15,0xad,
+  ])
+  let before = extendSHA256PCR(previous: initial, event: inline32([UInt8](repeating: 3, count: 32)))
+  let after = extendSHA256PCR(previous: before, event: imageDigest)
+  try image.withUnsafeBytes { input in
+    try log.withUnsafeBytes { events in
+      let result = try #require(processMeasurementExpectation(image: input, log: events, initialPCR: initial))
+      #expect(bytes(result.image) == bytes(imageDigest))
+      #expect(bytes(result.before) == bytes(before))
+      #expect(bytes(result.after) == bytes(after))
+      #expect(processMeasurementExpectation(
+        image: input, log: .init(rebasing: events.dropLast()), initialPCR: initial) == nil)
+      #expect(processMeasurementExpectation(
+        image: .init(start: nil, count: 0), log: events, initialPCR: initial) == nil)
+    }
+  }
+}
+
+@available(macOS 26, *)
+@Test func processExpectationAcceptsImagesLargerThanEightMiB() throws {
+  let image = [UInt8](repeating: 0x61, count: (8 << 20) + 1)
+  let log = firmwareLog([])
+  let expected = "c92697f4cc3b569dff3d484285d22487e523d4b439ae7c9a6747dc258e35b275"
+  try image.withUnsafeBytes { input in
+    try log.withUnsafeBytes { events in
+      let result = try #require(processMeasurementExpectation(
+        image: input, log: events, initialPCR: .init(repeating: 0)))
+      let digest = (0..<32).map { String(format: "%02x", result.image[$0]) }.joined()
+      #expect(digest == expected)
+    }
+  }
+}

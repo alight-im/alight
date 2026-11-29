@@ -32,7 +32,7 @@ extension ELFReader {
       from: image.programHeaders.lowerBound, to: image.programHeaders.upperBound, by: 56)
     where u32(h) == 7 {
       let file = u64(h + 8), va = u64(h + 16), size = u64(h + 32), mem = u64(h + 40)
-      let alignment = u64(h + 48)
+      let alignment = max(1, u64(h + 48))
       guard tlsMemoryBytes == nil, mem != 0, size <= mem,
         imageContains(UInt64(bytes.count), file, size), imageContains(UInt64.max, va, mem),
         alignment.nonzeroBitCount == 1
