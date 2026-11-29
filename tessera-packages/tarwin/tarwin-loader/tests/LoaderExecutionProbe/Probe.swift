@@ -8,27 +8,31 @@
 import TarwinLoader
 import TarwinSecurity
 
-/// The guest's own machine, the names of its baseline feature closure (TVISA
-/// section 30), one of those names for the CPU to lack, the fixed vector
-/// scale of a process of that baseline, and the two machines it is not.
+/// The guest's own machine, the sorted feature names trusted for it (its
+/// baseline closure plus one optional dispatch feature), one baseline name
+/// for the CPU to lack, the fixed vector scale of a process of that baseline,
+/// and the two machines it is not.
 #if arch(arm64)
 let ownMachine = ElfMachine.aarch64
 let ownFeatures: StaticString =
-  "bti crc dotprod fcma flagm flagm2 fp16 frintts jscvt lse lse2 pauth rcpc rcpc2 rdm sb ssbs"
+  "bti crc dotprod fcma flagm flagm2 fp16 fpac frintts jscvt lse lse2 pauth rcpc rcpc2 rdm sb ssbs"
+let dispatchFeature: StaticString = "fpac"
 let lackedFeature: StaticString = "pauth"
 let ownVScale: UInt8? = 1
 let otherMachines = (ElfMachine.x64, ElfMachine.rv64)
 #elseif arch(x86_64)
 let ownMachine = ElfMachine.x64
 let ownFeatures: StaticString =
-  "aes avx avx2 bmi1 bmi2 cx16 erms f16c fma ibt lahf_sahf lzcnt movbe pclmul popcnt rdrand rdseed shstk sse3 sse4_1 sse4_2 ssse3 vaes vpclmulqdq xsave"
+  "aes avx avx2 avx512f bmi1 bmi2 cx16 erms f16c fma ibt lahf_sahf lzcnt movbe pclmul popcnt rdrand rdseed shstk sse3 sse4_1 sse4_2 ssse3 vaes vpclmulqdq xsave"
+let dispatchFeature: StaticString = "avx512f"
 let lackedFeature: StaticString = "shstk"
 let ownVScale: UInt8? = 2
 let otherMachines = (ElfMachine.aarch64, ElfMachine.rv64)
 #else
 let ownMachine = ElfMachine.rv64
 let ownFeatures: StaticString =
-  "supm v zawrs zba zbb zbs zcb zcmop zfa zfhmin zicbom zicbop zicboz zicfilp zicfiss zicond zihintntl zihintpause zimop zvbb zvfhmin zvkt"
+  "supm v zawrs zba zbb zbs zcb zcmop zfa zfhmin zicbom zicbop zicboz zicfilp zicfiss zicond zihintntl zihintpause zimop zvbb zvfhmin zvkned zvkt"
+let dispatchFeature: StaticString = "zvkned"
 let lackedFeature: StaticString = "zicfilp"
 let ownVScale: UInt8? = nil
 let otherMachines = (ElfMachine.aarch64, ElfMachine.x64)
@@ -357,6 +361,7 @@ public func probeMain(
     let chainWorkB = arena.bytes(sizes.chainWorkBytes),
     let mldsaWork = arena.values(Int32.self, 2048),
     let features = arena.bytes(512), let reducedFeatures = arena.bytes(512),
+    let fallbackFeatures = arena.bytes(512),
     let noRevocations = arena.bytes(64), let revoking = arena.bytes(64),
     let otherRoot = arena.bytes(rootBytes),
     let policy = arena.bytes(entitlementRange.count),
@@ -367,6 +372,7 @@ public func probeMain(
   }
   let featureBytes = featureSet(ownFeatures, without: nil, into: features)
   let reducedBytes = featureSet(ownFeatures, without: lackedFeature, into: reducedFeatures)
+  let fallbackBytes = featureSet(ownFeatures, without: dispatchFeature, into: fallbackFeatures)
   let emptyListBytes = revocationList(revoking: nil, into: noRevocations)
   let revokingBytes = revocationList(
     revoking: UnsafeRawBufferPointer(rebasing: pristine[identifierRange]), into: revoking)
@@ -570,7 +576,8 @@ public func probeMain(
       rollbackBytes <= UInt64(Int.max),
       let rollback = arena.bytes(Int(rollbackBytes)),
       let importResolution = arena.values(UInt64.self, 1),
-      let runtimeResolution = arena.values(ResolvedRuntimeBinding.self, 1)
+      let runtimeResolution = arena.values(ResolvedRuntimeBinding.self, 1),
+      let dispatchScratch = arena.bytes(plainDispatchScratchByteCount(signedDirectory))
     {
       importResolution[0] = 0x0000_007f_0000_0000
       runtimeResolution[0] = ResolvedRuntimeBinding(
@@ -580,6 +587,7 @@ public func probeMain(
       let emptyScratch = UnsafeMutableRawBufferPointer(start: nil, count: 0)
       let emptyImport = UnsafeBufferPointer<UInt64>(start: nil, count: 0)
       let trustedFeatureSet = UnsafeRawBufferPointer(rebasing: features[0..<featureBytes])
+      let fallbackFeatureSet = UnsafeRawBufferPointer(rebasing: fallbackFeatures[0..<fallbackBytes])
       let staged = installImageSegments(inspected, file: pristine, memory: signedMemory)
       let writeSet = validateLoaderWriteSet(
         signedDirectory, section: signedSection, imageSize: reservationBytes,
@@ -622,14 +630,15 @@ public func probeMain(
       let resolvedRuntime = UnsafeBufferPointer(runtimeResolution)
       func bind(
         _ addresses: UnsafeBufferPointer<UInt64>,
-        _ runtimes: UnsafeBufferPointer<ResolvedRuntimeBinding>
+        _ runtimes: UnsafeBufferPointer<ResolvedRuntimeBinding>,
+        _ cpuFeatures: UnsafeRawBufferPointer
       ) -> Bool {
         applyPlainImageBindings(
           inspected, directory: signedDirectory, file: pristine, section: signedSection,
           memory: signedMemory, imageBase: signedImageBase, machine: ownMachine,
           importAddresses: addresses,
-          runtimeBindings: runtimes, trustedFeatures: trustedFeatureSet, tlsBlockOffset: 0,
-          dispatchScratch: emptyScratch, featureScratch: emptyScratch,
+          runtimeBindings: runtimes, trustedFeatures: cpuFeatures, tlsBlockOffset: 0,
+          dispatchScratch: dispatchScratch, featureScratch: emptyScratch,
           rollback: rollback, provider: &provider)
       }
       func signedBytesRemain() -> Bool {
@@ -639,20 +648,31 @@ public func probeMain(
           && word(boundMemory, 0x8208, 8) == inspected.entry + 0x20
           && word(boundMemory, 0x8010, 8) == 0
           && word(boundMemory, 0x8018, 8) == 0
+          && word(boundMemory, 0x8020, 8) == 0
       }
       // A missing import resolution refuses after RELR and authenticated
       // writes; every writable file-backed byte returns to its signed state.
-      let importRolledBack = staged && writeSet && !bind(emptyImport, resolvedRuntime)
-        && signedBytesRemain()
+      let importRolledBack = staged && writeSet
+        && !bind(emptyImport, resolvedRuntime, trustedFeatureSet) && signedBytesRemain()
       let restagedForRuntime = importRolledBack
         && installImageSegments(inspected, file: pristine, memory: signedMemory)
       // With the import resolved but no runtime resolution, refusal happens
       // one table later and still rolls the import write back too.
       let runtimeRolledBack = restagedForRuntime
-        && !bind(UnsafeBufferPointer(importResolution), emptyRuntime) && signedBytesRemain()
-      let restaged = runtimeRolledBack
+        && !bind(UnsafeBufferPointer(importResolution), emptyRuntime, trustedFeatureSet)
+        && signedBytesRemain()
+      let restagedForFallback = runtimeRolledBack
         && installImageSegments(inspected, file: pristine, memory: signedMemory)
-      let applied = restaged && bind(UnsafeBufferPointer(importResolution), resolvedRuntime)
+      // Without the preferred candidate's feature the same signed image
+      // selects its featureless default. That is a successful bind, not a
+      // refusal: every dispatch record must carry that default.
+      let fallbackSelected = restagedForFallback
+        && bind(UnsafeBufferPointer(importResolution), resolvedRuntime, fallbackFeatureSet)
+        && word(boundMemory, 0x8020, 8) == signedImageBase + inspected.entry + 0x10
+      let restaged = fallbackSelected
+        && installImageSegments(inspected, file: pristine, memory: signedMemory)
+      let applied = restaged
+        && bind(UnsafeBufferPointer(importResolution), resolvedRuntime, trustedFeatureSet)
       signedImageBindings = applied
         && word(boundMemory, 0x8100, 8) == signedImageBase + inspected.entry
         && word(boundMemory, 0x8108, 8) == signedImageBase + inspected.entry + 4
@@ -660,6 +680,7 @@ public func probeMain(
         && word(boundMemory, 0x8208, 8) == signedImageBase + inspected.entry + 0x20
         && word(boundMemory, 0x8010, 8) == 0x0000_007f_0000_0000
         && word(boundMemory, 0x8018, 8) == 0x0000_005d_0000_0000
+        && word(boundMemory, 0x8020, 8) == signedImageBase + inspected.entry + 0x30
       #endif
     }
   }
@@ -669,7 +690,7 @@ public func probeMain(
     signedImageBindings)
   #else
   probe.record(
-    "loader-binding", "signed-image-records", "relr-authenticated-import-runtime-applied",
+    "loader-binding", "signed-image-records", "relr-authenticated-import-runtime-dispatch-applied",
     signedImageBindings)
   #endif
 
