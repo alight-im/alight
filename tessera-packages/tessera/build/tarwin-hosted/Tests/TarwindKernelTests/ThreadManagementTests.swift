@@ -506,12 +506,42 @@ final class ThreadManagementTests: XCTestCase {
     let result = call(kernel, process, 0, TarwinCall.threadSetRealtime,
       [victim.handle, 1_000_000, 500_000, 500_000])
     XCTAssertEqual(result.code, 10)
+    XCTAssertEqual(call(kernel, process, 0, TarwinCall.threadSetQos, [victim.handle, 5]).code, 10)
     kernel.state.lock.withLock {
       XCTAssertEqual(registration.qos, 2)
       XCTAssertNil(registration.realtimePolicy)
       XCTAssertEqual(kernel.state.schedulerHeart.cpu.deadlineUsedPpb, 0)
       XCTAssertFalse(kernel.state.stopped)
       kernel.state.hostedProcessReaped(process, task: task)
+    }
+  }
+
+  func testHostedRealtimeSpawnIsRejectedBeforeAllocatingThread() throws {
+    let kernel = try boot()
+    defer { kernel.shutdown() }
+    let process = kernel.createKernelProcess(name: "unsupported-realtime-spawn")
+    let task = SpawnedTask(pid: 1, ports: KernelTaskPorts(commandSend: 0, gateReceive: 0, taskControl: 0))
+    try kernel.state.lock.withLock {
+      let state = kernel.state
+      let record = try XCTUnwrap(state.processes[process])
+      record.hosted = try HostedTaskInstance(task: task) { _ in }
+      let context = CallContext(state: state, process: record, id: process, threadID: 0, slot: 0)
+      let result = context.spawn(entry: 1, argument: 0, stackSize: 0, guardSize: 0,
+        qos: 5, detached: false, name: UnsafeRawBufferPointer(start: nil, count: 0))
+      guard case .notEntitled = result else { return XCTFail("missing entitlement was not rejected") }
+    }
+    setRealtimeGrant(kernel, process, true)
+    try kernel.state.lock.withLock {
+      let state = kernel.state
+      let record = try XCTUnwrap(state.processes[process])
+      let context = CallContext(state: state, process: record, id: process, threadID: 0, slot: 0)
+      let result = context.spawn(entry: 1, argument: 0, stackSize: 0, guardSize: 0,
+        qos: 5, detached: false, name: UnsafeRawBufferPointer(start: nil, count: 0))
+      guard case .unsupported = result else { return XCTFail("unsupported realtime was not rejected") }
+      XCTAssertEqual(record.execution.pointee.threadCount, 0)
+      XCTAssertTrue(state.threadObjects.isEmpty)
+      XCTAssertFalse(state.stopped)
+      state.hostedProcessReaped(process, task: task)
     }
   }
   #endif

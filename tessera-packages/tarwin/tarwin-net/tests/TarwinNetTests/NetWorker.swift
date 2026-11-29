@@ -295,8 +295,37 @@ final class NetWorkerStreamTests: XCTestCase {
     return 11
   }
 
-  func testStreamWriteReadRoundtripThroughEndpointSurface() {
+  func testEndpointOffersMultipathAndFallsBackToPlainTcp() {
     let worker = makeWorker()
+    XCTAssertTrue(worker.createEndpoint(koid: 21))
+    XCTAssertNil(worker.bindEndpoint(
+      21, local: [192, 0, 2, 2], port: 0x8144, entitlements: clientBits))
+    guard case .success(let connection) = worker.connectEndpoint(
+      21, remote: [192, 0, 2, 1], remotePort: 80, localPort: 0x8144,
+      initialSequence: 1000, receiveBytes: 4096, retries: 3, entitlements: clientBits, at: 0)
+    else { return XCTFail("connect refused") }
+    guard let syn = worker.drainDriver().first.flatMap({ tcpSegment($0.bytes) })
+    else { return XCTFail("no SYN") }
+    XCTAssertTrue(syn.options.multipath.contains { $0.subtype == 0 })
+    worker.deliver(wire(70, [], flags: 18, ack: 1001, window: 60000))
+    worker.runPass(at: 1)
+    XCTAssertEqual(worker.pump.state(of: connection), .established)
+    XCTAssertNil(worker.streamSession(of: 21))
+    _ = worker.drainDriver()
+    XCTAssertEqual(worker.writeStream(21, [7, 8][...], at: 2), 2)
+    guard let data = worker.drainDriver().compactMap({ tcpSegment($0.bytes) })
+      .first(where: { !$0.payload.isEmpty })
+    else { return XCTFail("no TCP data") }
+    XCTAssertEqual(Array(data.payload), [7, 8])
+    XCTAssertTrue(data.options.multipath.isEmpty)
+  }
+
+  func testStreamWriteReadRoundtripThroughEndpointSurface() {
+    var random: UInt32 = 70
+    let worker = NetWorker(capacity: 8, interface: 1, epoch: 1, entropy: {
+      random &+= 1
+      return (random, nil)
+    })
     let client = establishedPair(worker)
     guard let connection = worker.streamConnection(of: client) else {
       return XCTFail("no stream binding")
@@ -313,14 +342,17 @@ final class NetWorkerStreamTests: XCTestCase {
     var serverId: UInt64?
     while let promoted = worker.nextPromotion() { serverId = promoted }
     guard let serverId else { return XCTFail("no promotion") }
-    var got: [UInt8] = []
-    _ = worker.pump.withConnectionAccess(serverId) { c in
-      _ = c.read(upTo: 64) { slice in
-        got.append(contentsOf: slice)
-        return true
-      }
-    }
-    XCTAssertEqual(got, payload)
+    XCTAssertTrue(worker.createEndpoint(koid: 12))
+    worker.rebindStream(12, connection: serverId)
+    XCTAssertNotNil(worker.streamSession(of: client))
+    XCTAssertNotNil(worker.streamSession(of: 12))
+    guard let clientKeys = worker.pump.withConnectionAccess(connection, { $0.multipathSessionKeys }) ?? nil,
+      let serverKeys = worker.pump.withConnectionAccess(serverId, { $0.multipathSessionKeys }) ?? nil
+    else { return XCTFail("no negotiated keys") }
+    XCTAssertEqual(clientKeys.localKey, serverKeys.peerKey)
+    XCTAssertEqual(clientKeys.peerKey, serverKeys.localKey)
+    XCTAssertNotEqual(clientKeys.localKey, clientKeys.peerKey)
+    XCTAssertEqual(worker.readStream(12, upTo: 64, at: 32), payload)
   }
 
   func testNonStreamEndpointsRejectStreamOperations() {

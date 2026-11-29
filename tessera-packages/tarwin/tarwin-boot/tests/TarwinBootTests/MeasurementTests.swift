@@ -29,6 +29,46 @@ struct TestPort: TpmPort {
   }
 }
 
+private struct RawMeasurementBytes: ByteSource {
+  let bytes: UnsafeRawBufferPointer
+  func byteCount() -> UInt64 { UInt64(bytes.count) }
+  func byteAt(_ offset: UInt64) -> UInt8 { bytes[Int(offset)] }
+}
+
+private struct RawMeasurementBuffer: ByteBuffer {
+  let bytes: UnsafeMutableRawBufferPointer
+  func byteCount() -> UInt64 { UInt64(bytes.count) }
+  func byteAt(_ offset: UInt64) -> UInt8 { bytes[Int(offset)] }
+  mutating func putByte(_ offset: UInt64, value: UInt8) { bytes[Int(offset)] = value }
+}
+
+@Test func measurementSnapshotsAliasedDigest() {
+  let original = Array(UInt8(0)..<32)
+  let event = HostBytes(Array("abc".utf8))
+  for operation in 0..<3 {
+    var storage = original + Array(repeating: 0, count: 33)
+    storage.withUnsafeMutableBytes { bytes in
+      let digest = RawMeasurementBytes(
+        bytes: UnsafeRawBufferPointer(rebasing: UnsafeRawBufferPointer(bytes)[..<32]))
+      var buffer = RawMeasurementBuffer(bytes: bytes)
+      switch operation {
+      case 0:
+        #expect(encodePcrExtend(8, digest: digest, command: &buffer) == 65)
+        #expect(Array(bytes[33..<65]) == original)
+      case 1:
+        #expect(stagePcrEvent(8, digest: digest, event: event, log: &buffer, pos: 0) == 53)
+        #expect(Array(bytes[14..<46]) == original)
+      default:
+        var port = TestPort()
+        var state = MeasurementLog(used: 0, stopped: false)
+        #expect(extendAndRecord(&port, state: &state, log: &buffer, pcr: 8, digest: digest, event: event))
+        #expect(Array(bytes[14..<46]) == original)
+        #expect(Array(port.buffer.bytes[33..<65]) == original)
+      }
+    }
+  }
+}
+
 @Test func measuredBoot() {
   let digest = HostBytes(Array(0..<32))
   let event = HostBytes(Array("abc".utf8))

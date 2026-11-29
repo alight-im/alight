@@ -93,7 +93,10 @@ extension CallContext {
       // XNU's realtime computation is a dispatch quantum, not a per-period
       // budget. Until actual host execution can be enforced, do not promise
       // Tarwin's deadline contract or change either scheduling state.
-      if case .setRealtime = operation { return .unsupported }
+      switch operation {
+      case .setRealtime, .setQos(5): return .unsupported
+      default: break
+      }
       switch hosted.task.command(command, timeout: 2_000) {
       case .success(let reply):
         if reply.status == KERN_SUCCESS { return .ok }

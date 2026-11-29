@@ -7,6 +7,7 @@ public enum ThreadSpawnOutcome {
   case outOfMemory
   case quotaExceeded
   case notEntitled
+  case unsupported
 }
 
 /// Kernel boundary for Thread.spawn. The implementation owns machine-context
@@ -74,6 +75,7 @@ public struct ThreadSpawnCalls<C: ThreadSpawnContext>: CallProvider {
       case .outOfMemory: return Self.error(30)
       case .quotaExceeded: return Self.error(32)
       case .notEntitled: return Self.error(5)
+      case .unsupported: return Self.error(10)
       }
     }
   }

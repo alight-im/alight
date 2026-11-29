@@ -1015,21 +1015,25 @@ final class MemoryCallTests: XCTestCase {
     let source = invoke(&provider, TarwinCall.memoryCreate, [page, 0])
     context.flatMemoryBox.bytes[0x100] = 0x5a
     XCTAssertEqual(invoke(&provider, TarwinCall.memoryWrite, [source.first, 0, 0x100, 1]).status, 0)
+    guard let sourceKoid = context.koidByHandle[source.first],
+      let sourceObject = context.memory.object(forKoid: sourceKoid)
+    else {
+      XCTFail("source object")
+      return
+    }
+    XCTAssertTrue(context.memory.objects.setMemoryTag(sourceObject, page: 0, granule: 0, tag: 5))
     let shared = invoke(&provider, TarwinCall.memorySlice, [source.first, 0, page, 0])
     let copy = invoke(&provider, TarwinCall.memorySlice, [source.first, 0, page, 1])
     XCTAssertEqual(shared.status, 0)
     XCTAssertEqual(copy.status, 0)
-    guard let sourceKoid = context.koidByHandle[source.first],
-      let sharedKoid = context.koidByHandle[shared.first],
+    guard let sharedKoid = context.koidByHandle[shared.first],
       let copyKoid = context.koidByHandle[copy.first],
-      let sourceObject = context.memory.object(forKoid: sourceKoid),
       let sharedObject = context.memory.object(forKoid: sharedKoid),
       let copyObject = context.memory.object(forKoid: copyKoid)
     else {
       XCTFail("objects")
       return
     }
-    XCTAssertTrue(context.memory.objects.setMemoryTag(sourceObject, page: 0, granule: 0, tag: 5))
     XCTAssertEqual(context.memory.objects.pageDebugState(sourceObject, page: 0)?.shared, true)
     let copyMap = invoke(&provider, TarwinCall.memoryMap, [copy.first, 0, page, 1, 0, (UInt64(1) << 43) + 8 * page])
     XCTAssertEqual(copyMap.status, 0)
