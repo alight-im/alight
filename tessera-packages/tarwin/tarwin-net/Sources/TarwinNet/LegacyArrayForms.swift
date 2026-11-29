@@ -4187,19 +4187,6 @@ struct MpSubflowEventQueue {
   mutating func removeAll() { words = [] }
 }
 
-/// The room a connection writes one segment into before handing it on,
-/// until the connection takes that room from its owner. It grows to the
-/// largest segment asked for and is kept from one segment to the next.
-struct TcpSegmentScratch {
-  private var bytes: [UInt8] = []
-
-  /// Run `body` over at least `room` bytes.
-  mutating func with<R>(room: Int, _ body: (UnsafeMutableRawBufferPointer) -> R) -> R {
-    if bytes.count < room { bytes = [UInt8](repeating: 0, count: max(room, 2 * bytes.count)) }
-    return bytes.withUnsafeMutableBytes(body)
-  }
-}
-
 /// A copy of a view's bytes.
 func packetCopy(_ bytes: PacketBytes) -> [UInt8] {
   packetArray(room: bytes.count) { $0.append(bytes) } ?? []

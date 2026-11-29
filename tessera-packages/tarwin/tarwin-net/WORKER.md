@@ -348,10 +348,12 @@ make fixed-capacity conversion exact rather than a regression:
 - **Receive storage is already fixed**: `TcpReceiveWindow` allocates the
   ring once at creation (`capacity` = receiveBytes) with `maxGaps` = 16 run
   words. The conversion is only a move of ownership, no semantic change.
-- **`TcpSegmentScratch` grows but needs only the maximum emission size**:
-  one full-size segment (link MTU + headers + maximum TCP option space).
-  A fixed scratch of that size is exact; emission never exceeds it because
-  `writeSegment` clips to MSS and the option space is bounded.
+- **~~`TcpSegmentScratch` grows~~ FIXED (NET-109).** The scratch is fixed
+  at connection creation from the largest emission the path can request:
+  maximum IP/TCP header plus the largest of the path MSS, the conservative
+  Fast Open SYN payload and a segmentation superframe's payload. Emission
+  never exceeds it because writes clip to MSS or the frame cap and option
+  space is bounded.
 - **Flight records need a count cap, and the cap is backpressure, never
   failure.** One-byte writes with NoDelay can make flights arbitrarily
   small, so a byte budget alone does not bound the record count. The
@@ -424,7 +426,13 @@ kernel-profile list plus its forms:
    refuses a further referenced write, which the zero-copy send path
    already answers by copying; records free as bytes are acknowledged or
    sources withdraw. The growing `TcpReferenceHoldQueue` is retired.
-5. `segmentRoom`: fixed inline scratch.
+5. `segmentRoom`: fixed inline scratch — LANDED (NET-109):
+   `TcpSegmentScratchSlab` is memory fixed at connection creation, sized
+   from the path to the largest emission request the sending path can make
+   (the maximum IP/TCP header plus the largest of path MSS, conservative Fast
+   Open SYN payload and segmentation-superframe payload). It never grows;
+   a request beyond it is a sizing proof failure, and the hosted growing
+   `TcpSegmentScratch` wrapper is retired.
 6. The multipath plane has growing queues of its own — `mpMappings`
    (MpMappingQueue) and `mpEvents` (MpSubflowEventQueue) — which need the
    same slab treatment: mapping records are bounded by the data in flight

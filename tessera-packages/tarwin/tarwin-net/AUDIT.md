@@ -514,7 +514,12 @@ endpoint-standard initial send budget. First-transmission publication is
 probed against the fixed rings before anything is emitted, so a full
 record ring commits no sequence space and is ordinary backpressure until
 acknowledgments free records; TSO batches are atomic at the same boundary,
-NET-108).
+NET-108). Its emission scratch is the fifth (`TcpSegmentScratchSlab`:
+memory fixed at connection creation, sized from the path to the largest
+emission request the sending path can make — maximum IP/TCP header plus the
+largest of path MSS, conservative Fast Open SYN payload and segmentation
+superframe payload. It never grows, so the hosted `TcpSegmentScratch`
+array form is retired rather than merely capped, NET-109).
 
 Not converted: every other file of `Sources/TarwinNet`. The heaviest are
 the pump and the worker (classes holding dictionaries and arrays of
