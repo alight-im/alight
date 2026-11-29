@@ -154,15 +154,16 @@ final class TcpFastOpenHandshakeTests: XCTestCase {
     var l = listener(authority)
     let cookie = authority.issue(client: path().remote, at: 100)!
     var emitted: [TcpSegment] = []
-    guard case .pending = input(&l, syn(500, [1, 2, 3], cookie: cookie), emitted: &emitted)
+    guard case .established(var connection) = input(
+      &l, syn(500, [1, 2, 3], cookie: cookie), emitted: &emitted)
     else { return XCTFail() }
     XCTAssertEqual(emitted.count, 1)
     XCTAssertEqual(emitted[0].ack, 504)
     XCTAssertNil(emitted[0].options.fastOpenCookie)
+    XCTAssertEqual(l.pending, 0)
 
-    let completion = tcpSegment(wire(504, [], flags: 16, ack: 78))!
-    guard case .established(var connection) = input(&l, completion, emitted: &emitted)
-    else { return XCTFail() }
+    // Pre-final-ACK delivery is the Fast Open server behavior: accepted
+    // SYN bytes are readable as soon as the cookie authenticates the peer.
     var bytes: [UInt8] = []
     XCTAssertEqual(
       connection.read(upTo: 10) {
@@ -170,6 +171,23 @@ final class TcpFastOpenHandshakeTests: XCTestCase {
         return true
       }, 3)
     XCTAssertEqual(bytes, [1, 2, 3])
+
+    // The promoted connection owns SYN/ACK retransmission; no half-open
+    // listener copy remains behind to duplicate or leak that state.
+    XCTAssertTrue(
+      connection.pump(at: 100 + 1_000_000_000) { wire in
+        emitted.append(tcpSegment(wire)!)
+        return true
+      })
+    XCTAssertEqual(emitted.count, 2)
+    XCTAssertEqual(emitted[1].flags, 18)
+    XCTAssertEqual(emitted[1].sequence, 77)
+    XCTAssertEqual(emitted[1].ack, 504)
+    XCTAssertNil(emitted[1].options.fastOpenCookie)
+
+    let completion = tcpSegment(wire(504, [], flags: 16, ack: 78))!
+    XCTAssertTrue(connection.input(completion, at: 1_000_000_101, admit: { _ in true }))
+    XCTAssertEqual(connection.state, .established)
   }
 
   func testInvalidOrAbsentCookieDropsSynDataForPostHandshakeRetransmission() {
@@ -210,16 +228,18 @@ final class TcpFastOpenHandshakeTests: XCTestCase {
       backlog: 2, receiveBytes: 2, fastOpen: authority)!
     let cookie = authority.issue(client: path().remote, at: 100)!
     var emitted: [TcpSegment] = []
-    guard case .pending = input(&l, syn(500, [1, 2, 3], cookie: cookie), emitted: &emitted)
+    guard case .established(var connection) = input(
+      &l, syn(500, [1, 2, 3], cookie: cookie), emitted: &emitted)
     else { return XCTFail() }
     XCTAssertEqual(emitted[0].ack, 503)
 
+    // The two-byte receive window is full before the final ACK, so the
+    // suffix arriving with that ACK is flow-controlled rather than lost.
+    XCTAssertEqual(connection.readable, 2)
     let completion = tcpSegment(wire(503, [3], flags: 16, ack: 78))!
-    guard case .established(var connection) = input(&l, completion, emitted: &emitted)
-    else { return XCTFail() }
+    XCTAssertTrue(connection.input(completion, at: 101, admit: { _ in true }))
+    XCTAssertEqual(connection.state, .established)
     var bytes: [UInt8] = []
-    // The two-byte receive window is full of accepted SYN data, so the
-    // suffix in the completing ACK is flow-controlled rather than lost.
     XCTAssertEqual(
       connection.read(upTo: 10) {
         bytes += $0
@@ -227,7 +247,7 @@ final class TcpFastOpenHandshakeTests: XCTestCase {
       }, 2)
     XCTAssertEqual(bytes, [1, 2])
     let retransmission = tcpSegment(wire(503, [3], flags: 16, ack: 78))!
-    XCTAssertTrue(connection.input(retransmission, at: 101, admit: { _ in true }))
+    XCTAssertTrue(connection.input(retransmission, at: 102, admit: { _ in true }))
     bytes = []
     XCTAssertEqual(
       connection.read(upTo: 10) {
@@ -235,5 +255,157 @@ final class TcpFastOpenHandshakeTests: XCTestCase {
         return true
       }, 1)
     XCTAssertEqual(bytes, [3])
+  }
+}
+
+final class TcpFastOpenActiveTests: XCTestCase {
+  private let cookie = (1...16).map(UInt8.init)
+
+  private func connection() -> TcpConnection {
+    TcpConnection(
+      path: TcpPath(
+        local: [192, 0, 2, 2], remote: [192, 0, 2, 1], localPort: 33092, remotePort: 80,
+        mtu: 1500)!,
+      initialSequence: 100, receiveBytes: 64)!
+  }
+
+  private func synAck(_ ack: UInt32, cookie: [UInt8]? = nil) -> TcpSegment {
+    var options: [UInt8] = [2, 4, 0, 8, 4, 2, 1, 1]
+    if let cookie {
+      options += [34, 18] + cookie + [0, 0]
+    }
+    return tcpSegment(wire(500, [], flags: 18, options: options, ack: ack, window: 64))!
+  }
+
+  private func input(_ c: inout TcpConnection, _ p: TcpSegment, at now: UInt64 = 1) {
+    XCTAssertTrue(c.input(p, at: now) { _ in true })
+  }
+
+  func testCookieRequestSynAndCookieLearning() {
+    var c = connection()
+    var emitted: [TcpSegment] = []
+    XCTAssertTrue(
+      c.connect(at: 0, fastOpen: .requestCookie, data: ArraySlice<UInt8>()) { bytes in
+        emitted.append(tcpSegment(bytes)!)
+        return true
+      })
+    XCTAssertEqual(emitted.count, 1)
+    XCTAssertTrue(emitted[0].options.fastOpenCookieRequest)
+    XCTAssertTrue(emitted[0].payload.isEmpty)
+
+    input(&c, synAck(101, cookie: cookie))
+    XCTAssertEqual(c.state, .established)
+    XCTAssertEqual(c.fastOpenCookieReceived, cookie)
+  }
+
+  func testValidCookieSynDataFullyAcknowledged() {
+    var c = connection()
+    var emitted: [TcpSegment] = []
+    XCTAssertTrue(
+      c.connect(at: 0, fastOpen: .cookie(cookie), data: [1, 2, 3][...]) { bytes in
+        emitted.append(tcpSegment(bytes)!)
+        return true
+      })
+    XCTAssertEqual(emitted.count, 1)
+    XCTAssertEqual(emitted[0].options.fastOpenCookie, cookie)
+    XCTAssertEqual(Array(emitted[0].payload), [1, 2, 3])
+
+    input(&c, synAck(104))
+    XCTAssertEqual(c.state, .established)
+    XCTAssertEqual(c.fastOpenAcceptedBytes, 3)
+    XCTAssertEqual(c.unacknowledged, 0)
+    XCTAssertTrue(
+      c.pump(at: 1) { bytes in
+        emitted.append(tcpSegment(bytes)!)
+        return true
+      })
+    XCTAssertTrue(emitted.last!.payload.isEmpty)
+    XCTAssertEqual(emitted.last?.flags, 16)
+  }
+
+  func testRejectedSynDataRetransmitsInFirstAckDataSegment() {
+    var c = connection()
+    var emitted: [TcpSegment] = []
+    XCTAssertTrue(
+      c.connect(at: 0, fastOpen: .cookie(cookie), data: [1, 2, 3][...]) { bytes in
+        emitted.append(tcpSegment(bytes)!)
+        return true
+      })
+    input(&c, synAck(101))
+    XCTAssertEqual(c.state, .established)
+    XCTAssertEqual(c.fastOpenAcceptedBytes, 0)
+    XCTAssertEqual(c.unacknowledged, 3)
+    XCTAssertTrue(
+      c.pump(at: 1) { bytes in
+        emitted.append(tcpSegment(bytes)!)
+        return true
+      })
+    XCTAssertEqual(emitted.last?.sequence, 101)
+    XCTAssertEqual(emitted.last?.flags, 0x18)
+    XCTAssertEqual(Array(emitted.last!.payload), [1, 2, 3])
+  }
+
+  func testPartiallyAcknowledgedSynDataRetransmitsOnlySuffix() {
+    var c = connection()
+    var emitted: [TcpSegment] = []
+    XCTAssertTrue(
+      c.connect(at: 0, fastOpen: .cookie(cookie), data: [1, 2, 3][...]) { bytes in
+        emitted.append(tcpSegment(bytes)!)
+        return true
+      })
+    input(&c, synAck(102))
+    XCTAssertEqual(c.fastOpenAcceptedBytes, 1)
+    XCTAssertEqual(c.unacknowledged, 2)
+    XCTAssertTrue(
+      c.pump(at: 1) { bytes in
+        emitted.append(tcpSegment(bytes)!)
+        return true
+      })
+    XCTAssertEqual(emitted.last?.sequence, 102)
+    XCTAssertEqual(Array(emitted.last!.payload), [2, 3])
+  }
+
+  func testSynRetransmissionOmitsFastOpenButPreservesFallbackData() {
+    var c = connection()
+    var emitted: [TcpSegment] = []
+    XCTAssertTrue(
+      c.connect(at: 0, fastOpen: .cookie(cookie), data: [1, 2, 3][...]) { bytes in
+        emitted.append(tcpSegment(bytes)!)
+        return true
+      })
+    XCTAssertTrue(
+      c.pump(at: 1_000_000_000) { bytes in
+        emitted.append(tcpSegment(bytes)!)
+        return true
+      })
+    XCTAssertEqual(emitted.last?.sequence, 100)
+    XCTAssertEqual(emitted.last?.flags, 2)
+    XCTAssertTrue(emitted.last!.payload.isEmpty)
+    XCTAssertNil(emitted.last?.options.fastOpenCookie)
+    XCTAssertFalse(emitted.last!.options.fastOpenCookieRequest)
+
+    input(&c, synAck(101), at: 1_000_000_001)
+    XCTAssertTrue(
+      c.pump(at: 1_000_000_001) { bytes in
+        emitted.append(tcpSegment(bytes)!)
+        return true
+      })
+    XCTAssertEqual(emitted.last?.sequence, 101)
+    XCTAssertEqual(Array(emitted.last!.payload), [1, 2, 3])
+  }
+
+  func testRejectsInvalidActiveFastOpenShapes() {
+    var c = connection()
+    XCTAssertFalse(
+      c.connect(at: 0, fastOpen: .requestCookie, data: [1][...]) { _ in true })
+    c = connection()
+    XCTAssertFalse(
+      c.connect(at: 0, fastOpen: .cookie([1, 2, 3]), data: [1][...]) { _ in true })
+    c = connection()
+    XCTAssertFalse(
+      c.connect(
+        at: 0, fastOpen: .cookie(cookie), data: Array(repeating: 0, count: 537)[...]
+      ) { _ in true })
+    XCTAssertEqual(c.state, .idle)
   }
 }

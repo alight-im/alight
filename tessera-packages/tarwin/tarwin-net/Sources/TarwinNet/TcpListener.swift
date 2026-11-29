@@ -211,12 +211,14 @@ public struct TcpListener: ~Copyable {
     let (iss, ts) = initial()
     var syn = TcpPeerSyn(p)
     var issuedCookie: [UInt8]?
+    var fastOpenValid = false
     if let authority = fastOpen {
       if syn.fastOpenCookieRequest, p.payload.isEmpty {
         issuedCookie = authority.issue(client: path.remote, at: now)
       } else if let cookie = syn.fastOpenCookie,
         authority.valid(cookie, client: path.remote, at: now)
       {
+        fastOpenValid = true
         syn.fastOpenAcceptedBytes = min(syn.payload.count, capacity)
       }
     }
@@ -239,6 +241,28 @@ public struct TcpListener: ~Copyable {
     } else {
       responder = multipathKeys.flatMap { MpResponder(key: $0()) }
       responder?.receiveSyn(syn.mpSynBody?[...])
+    }
+    if fastOpenValid, canPromote() {
+      // RFC 7413 server fast open: cookie validation is the authorization
+      // to expose the connection before the final ACK. The connection owns
+      // SYN/ACK retransmission from birth; no half-open copy remains here.
+      let accurate = control == .prague
+      let tsValue = p.options.timestamp == nil ? nil : ts
+      let response = syn.reply(
+        path: path, sequence: iss, capacity: capacity,
+        stamp: tsValue.map { $0 &+ UInt32(truncatingIfNeeded: now / 1_000_000) },
+        accurate: accurate,
+        mpBody: responder?.synAckOptionBody() ?? joinResponder?.synAckOptionBody(),
+        fastOpenCookie: issuedCookie)
+      _ = emit(path, response)
+      guard
+        let c = TcpConnection(
+          accepted: path, localNext: iss &+ 1, peer: syn, capacity: capacity,
+          timestampOffset: tsValue, now: now, control: control,
+          multipathResponder: responder, multipathJoinResponder: joinResponder,
+          earlySynReceived: true)
+      else { return .ignored }
+      return .established(c)
     }
     entries.append(
       HalfOpen(
