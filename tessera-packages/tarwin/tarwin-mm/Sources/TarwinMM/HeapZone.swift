@@ -72,7 +72,7 @@ public struct HeapArena: ~Copyable {
   /// The complete TIR typeid is the bucket key: no two distinct keys share a
   /// slab. There is no operation to remove a slab or change its key.
   public mutating func provision(typeID: UInt64, sizeClass: Int, slots: Int) -> Bool {
-    guard (16...65536).contains(sizeClass), isPowerOfTwo(UInt64(sizeClass)),
+    guard typeID != 0, (16...65536).contains(sizeClass), isPowerOfTwo(UInt64(sizeClass)),
       (1...64).contains(slots), used < slabs.count
     else { return false }
     let stride = UInt(sizeClass)
@@ -126,7 +126,7 @@ public struct HeapArena: ~Copyable {
     -> UnsafeMutableRawPointer?
   {
     guard size > 0, size <= 65536, alignment > 0, alignment <= 65536,
-      isPowerOfTwo(UInt64(alignment))
+      isPowerOfTwo(UInt64(alignment)), typeID != 0
     else { return nil }
     var stride = UInt(max(16, alignment))
     while stride < UInt(size) { stride <<= 1 }

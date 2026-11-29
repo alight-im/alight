@@ -44,9 +44,9 @@ public enum AllocatorReleaseResult: Equatable {
 /// arena is the small-object memory source in this type; large-object mapping
 /// and boot contiguous reserves are separate mechanisms. Every small allocation
 /// is fronted by the caller's per-CPU cache before entering its type/size zone.
-/// `reclaim` is invoked only for sleepable allocation after an immediate
-/// failure. It must make progress when it returns true; AnyContext never calls
-/// it and never waits.
+/// Allocation is single-attempt. Sleepable waiting is caller-composed retry
+/// around separate attempts: no synchronous reclaim closure can mutate the
+/// same backing while the allocator's exclusive access is active.
 public struct AllocatorObjectTable: ~Copyable {
   private let objects: UnsafeMutableBufferPointer<AllocatorObject>
   private let ledger: JobMemoryLedger
@@ -113,40 +113,34 @@ public struct AllocatorObjectTable: ~Copyable {
     kind: AllocatorObjectKind, size: Int, alignment: Int, descriptor: UInt64,
     typeID: UInt64, job: UInt64, context: AllocatorContext, largeBacking: Bool,
     chargeBytes: UInt64, allocateBytes: (Int, Int, UInt64) -> UnsafeMutableRawPointer?,
-    freeBytes: (UnsafeMutableRawPointer) -> Bool,
-    reclaim: () -> Bool
+    freeBytes: (UnsafeMutableRawPointer) -> Bool
   ) -> UnsafeMutableRawPointer? {
     guard typeID != 0, job != 0, size > 0, chargeBytes != 0, let slot = emptySlot(),
-      objects[slot].generation != .max
+      objects[slot].generation != .max,
+      let ptr = allocateBytes(size, alignment, typeID)
     else { return nil }
-    while true {
-      if let ptr = allocateBytes(size, alignment, typeID) {
-        guard ledger.charge(job: job, bytes: chargeBytes) else {
-          _ = freeBytes(ptr)
-          return nil
-        }
-        objects[slot].kind = kind
-        objects[slot].pointer = UInt(bitPattern: ptr)
-        objects[slot].size = size
-        objects[slot].typeID = typeID
-        objects[slot].descriptor = descriptor
-        objects[slot].job = job
-        objects[slot].chargeBytes = chargeBytes
-        objects[slot].large = largeBacking
-        objects[slot].strong = 1
-        objects[slot].weak = 0
-        objects[slot].generation += 1
-        return ptr
-      }
-      if context == .anyContext || !reclaim() { return nil }
+    guard ledger.charge(job: job, bytes: chargeBytes) else {
+      _ = freeBytes(ptr)
+      return nil
     }
+    objects[slot].kind = kind
+    objects[slot].pointer = UInt(bitPattern: ptr)
+    objects[slot].size = size
+    objects[slot].typeID = typeID
+    objects[slot].descriptor = descriptor
+    objects[slot].job = job
+    objects[slot].chargeBytes = chargeBytes
+    objects[slot].large = largeBacking
+    objects[slot].strong = 1
+    objects[slot].weak = 0
+    objects[slot].generation += 1
+    return ptr
   }
 
   private func allocateSmall(
     kind: AllocatorObjectKind, size: Int, alignment: Int, descriptor: UInt64,
     typeID: UInt64, job: UInt64, heap: inout HeapArena, cpu: Int,
-    cache: inout PerCPUCaches, context: AllocatorContext,
-    reclaim: () -> Bool
+    cache: inout PerCPUCaches, context: AllocatorContext
   ) -> UnsafeMutableRawPointer? {
     guard let charge = smallChargeBytes(size: size, alignment: alignment) else { return nil }
     return allocate(
@@ -156,8 +150,7 @@ public struct AllocatorObjectTable: ~Copyable {
       allocateBytes: { size, alignment, typeID in
         heap.allocateCached(size: size, alignment: alignment, typeID: typeID, cpu: cpu, cache: &cache)
       },
-      freeBytes: { ptr in heap.free(ptr) },
-      reclaim: reclaim)
+      freeBytes: { ptr in heap.free(ptr) })
   }
 
   /// Route every heap entry through the §14.4 size boundary: allocations
@@ -165,8 +158,7 @@ public struct AllocatorObjectTable: ~Copyable {
   private func allocateRouted(
     kind: AllocatorObjectKind, size: Int, alignment: Int, descriptor: UInt64,
     typeID: UInt64, job: UInt64, heap: inout HeapArena, cpu: Int,
-    cache: inout PerCPUCaches, large: inout LargeObjectAllocator, context: AllocatorContext,
-    reclaim: () -> Bool
+    cache: inout PerCPUCaches, large: inout LargeObjectAllocator, context: AllocatorContext
   ) -> UnsafeMutableRawPointer? {
     let useLarge = size > 65536
     guard let charge = chargeBytes(
@@ -183,51 +175,48 @@ public struct AllocatorObjectTable: ~Copyable {
       freeBytes: { ptr in
         if useLarge { return large.free(ptr) }
         return heap.free(ptr)
-      },
-      reclaim: reclaim)
+      })
   }
 
   public borrowing func allocateRaw(
     size: Int, alignment: Int, typeID: UInt64, job: UInt64,
     heap: inout HeapArena, cpu: Int, cache: inout PerCPUCaches,
-    context: AllocatorContext, reclaim: () -> Bool = { false }
+    context: AllocatorContext
   ) -> UnsafeMutableRawPointer? {
     allocateSmall(
       kind: .raw, size: size, alignment: alignment, descriptor: 0, typeID: typeID,
-      job: job, heap: &heap, cpu: cpu, cache: &cache, context: context, reclaim: reclaim)
+      job: job, heap: &heap, cpu: cpu, cache: &cache, context: context)
   }
 
   /// `Tarwin.Allocator.allocate`: unmanaged raw memory, zero-filled.
   public borrowing func allocate(
     size: Int, alignment: Int, typeID: UInt64, job: UInt64,
     heap: inout HeapArena, cpu: Int, cache: inout PerCPUCaches,
-    context: AllocatorContext, reclaim: () -> Bool = { false }
+    context: AllocatorContext
   ) -> UnsafeMutableRawPointer? {
     allocateRaw(
       size: size, alignment: alignment, typeID: typeID, job: job, heap: &heap,
-      cpu: cpu, cache: &cache, context: context, reclaim: reclaim)
+      cpu: cpu, cache: &cache, context: context)
   }
 
   public borrowing func allocateCounted(
     size: Int, alignment: Int, descriptor: UInt64, typeID: UInt64, job: UInt64,
     heap: inout HeapArena, cpu: Int, cache: inout PerCPUCaches,
-    context: AllocatorContext, reclaim: () -> Bool = { false }
+    context: AllocatorContext
   ) -> UnsafeMutableRawPointer? {
     allocateSmall(
       kind: .counted, size: size, alignment: alignment, descriptor: descriptor,
-      typeID: typeID, job: job, heap: &heap, cpu: cpu, cache: &cache, context: context,
-      reclaim: reclaim)
+      typeID: typeID, job: job, heap: &heap, cpu: cpu, cache: &cache, context: context)
   }
 
   public borrowing func allocateUnique(
     size: Int, alignment: Int, descriptor: UInt64, typeID: UInt64, job: UInt64,
     heap: inout HeapArena, cpu: Int, cache: inout PerCPUCaches,
-    context: AllocatorContext, reclaim: () -> Bool = { false }
+    context: AllocatorContext
   ) -> UnsafeMutableRawPointer? {
     allocateSmall(
       kind: .unique, size: size, alignment: alignment, descriptor: descriptor,
-      typeID: typeID, job: job, heap: &heap, cpu: cpu, cache: &cache, context: context,
-      reclaim: reclaim)
+      typeID: typeID, job: job, heap: &heap, cpu: cpu, cache: &cache, context: context)
   }
 
   /// `Tarwin.Allocator.allocate` with the kernel's complete small/large
@@ -236,48 +225,43 @@ public struct AllocatorObjectTable: ~Copyable {
   public borrowing func allocateRaw(
     size: Int, alignment: Int, typeID: UInt64, job: UInt64,
     heap: inout HeapArena, cpu: Int, cache: inout PerCPUCaches,
-    large: inout LargeObjectAllocator, context: AllocatorContext,
-    reclaim: () -> Bool = { false }
+    large: inout LargeObjectAllocator, context: AllocatorContext
   ) -> UnsafeMutableRawPointer? {
     allocateRouted(
       kind: .raw, size: size, alignment: alignment, descriptor: 0, typeID: typeID,
-      job: job, heap: &heap, cpu: cpu, cache: &cache, large: &large, context: context,
-      reclaim: reclaim)
+      job: job, heap: &heap, cpu: cpu, cache: &cache, large: &large, context: context)
   }
 
   public borrowing func allocate(
     size: Int, alignment: Int, typeID: UInt64, job: UInt64,
     heap: inout HeapArena, cpu: Int, cache: inout PerCPUCaches,
-    large: inout LargeObjectAllocator, context: AllocatorContext,
-    reclaim: () -> Bool = { false }
+    large: inout LargeObjectAllocator, context: AllocatorContext
   ) -> UnsafeMutableRawPointer? {
     allocateRaw(
       size: size, alignment: alignment, typeID: typeID, job: job, heap: &heap,
-      cpu: cpu, cache: &cache, large: &large, context: context, reclaim: reclaim)
+      cpu: cpu, cache: &cache, large: &large, context: context)
   }
 
   public borrowing func allocateCounted(
     size: Int, alignment: Int, descriptor: UInt64, typeID: UInt64, job: UInt64,
     heap: inout HeapArena, cpu: Int, cache: inout PerCPUCaches,
-    large: inout LargeObjectAllocator, context: AllocatorContext,
-    reclaim: () -> Bool = { false }
+    large: inout LargeObjectAllocator, context: AllocatorContext
   ) -> UnsafeMutableRawPointer? {
     allocateRouted(
       kind: .counted, size: size, alignment: alignment, descriptor: descriptor,
       typeID: typeID, job: job, heap: &heap, cpu: cpu, cache: &cache, large: &large,
-      context: context, reclaim: reclaim)
+      context: context)
   }
 
   public borrowing func allocateUnique(
     size: Int, alignment: Int, descriptor: UInt64, typeID: UInt64, job: UInt64,
     heap: inout HeapArena, cpu: Int, cache: inout PerCPUCaches,
-    large: inout LargeObjectAllocator, context: AllocatorContext,
-    reclaim: () -> Bool = { false }
+    large: inout LargeObjectAllocator, context: AllocatorContext
   ) -> UnsafeMutableRawPointer? {
     allocateRouted(
       kind: .unique, size: size, alignment: alignment, descriptor: descriptor,
       typeID: typeID, job: job, heap: &heap, cpu: cpu, cache: &cache, large: &large,
-      context: context, reclaim: reclaim)
+      context: context)
   }
 
   public borrowing func objectInfo(_ ptr: UnsafeMutableRawPointer) -> (
@@ -426,13 +410,13 @@ public struct AllocatorObjectTable: ~Copyable {
   public borrowing func reallocate(
     _ ptr: UnsafeMutableRawPointer, size: Int, alignment: Int,
     heap: inout HeapArena, cpu: Int, cache: inout PerCPUCaches,
-    context: AllocatorContext, reclaim: () -> Bool = { false }
+    context: AllocatorContext
   ) -> UnsafeMutableRawPointer? {
     guard let i = slotIndex(ptr), objects[i].kind == .raw, objects[i].strong != 0,
       heap.canFree(ptr),
       let replacement = allocateRaw(
         size: size, alignment: alignment, typeID: objects[i].typeID, job: objects[i].job,
-        heap: &heap, cpu: cpu, cache: &cache, context: context, reclaim: reclaim)
+        heap: &heap, cpu: cpu, cache: &cache, context: context)
     else { return nil }
     guard let copySource = UnsafeMutableRawPointer(bitPattern: HeapTags.untag(UInt(bitPattern: ptr))),
       let copyTarget = UnsafeMutableRawPointer(
@@ -448,15 +432,13 @@ public struct AllocatorObjectTable: ~Copyable {
   public borrowing func reallocate(
     _ ptr: UnsafeMutableRawPointer, size: Int, alignment: Int,
     heap: inout HeapArena, cpu: Int, cache: inout PerCPUCaches,
-    large: inout LargeObjectAllocator, context: AllocatorContext,
-    reclaim: () -> Bool = { false }
+    large: inout LargeObjectAllocator, context: AllocatorContext
   ) -> UnsafeMutableRawPointer? {
     guard let i = slotIndex(ptr), objects[i].kind == .raw, objects[i].strong != 0,
       objects[i].large ? large.canFree(ptr) : heap.canFree(ptr),
       let replacement = allocateRaw(
         size: size, alignment: alignment, typeID: objects[i].typeID, job: objects[i].job,
-        heap: &heap, cpu: cpu, cache: &cache, large: &large, context: context,
-        reclaim: reclaim)
+        heap: &heap, cpu: cpu, cache: &cache, large: &large, context: context)
     else { return nil }
     guard let copySource = UnsafeMutableRawPointer(bitPattern: HeapTags.untag(UInt(bitPattern: ptr))),
       let copyTarget = UnsafeMutableRawPointer(

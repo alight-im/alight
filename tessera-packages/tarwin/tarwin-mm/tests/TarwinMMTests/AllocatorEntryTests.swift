@@ -180,15 +180,10 @@ private func withArenaAndTable(
     for i in 10..<32 {
       #expect(grown.load(fromByteOffset: i, as: UInt8.self) == 0)
     }
-    var reclaimCalls = 0
     let failed = table.allocateRaw(
-      size: 64, alignment: 64, typeID: 77, job: 9, heap: &heap, cpu: 0, cache: &cache, context: .anyContext,
-      reclaim: {
-        reclaimCalls += 1
-        return true
-      })
+      size: 64, alignment: 64, typeID: 77, job: 9, heap: &heap, cpu: 0, cache: &cache,
+      context: .anyContext)
     #expect(failed == nil)
-    #expect(reclaimCalls == 0)
     let foreignMemory = UnsafeMutableRawPointer.allocate(byteCount: 4096, alignment: 4096)
     defer { foreignMemory.deallocate() }
     var foreignSlabs = [HeapSlab](repeating: HeapSlab(), count: 1)
@@ -214,6 +209,52 @@ private func withArenaAndTable(
     let grownFreed = table.free(grown, heap: &heap, destroy: { _ in rawDestroyed += 1 })
     #expect(grownFreed)
     #expect(rawDestroyed == 0)
+  }
+}
+
+@Test func sleepableAllocationWaitsForReclamationProgress() {
+  withArenaAndTable { heap, cache, table in
+    var allocated: [UnsafeMutableRawPointer] = []
+    for _ in 0..<4 {
+      guard let object = table.allocateRaw(
+        size: 24, alignment: 8, typeID: 77, job: 9, heap: &heap, cpu: 0, cache: &cache,
+        context: .anyContext)
+      else {
+        Issue.record("fill allocation")
+        return
+      }
+      allocated.append(object)
+    }
+    // Single-attempt failure: the sleepable retry loop lives in the caller,
+    // never inside allocator ownership.
+    let firstAttempt = table.allocateRaw(
+      size: 24, alignment: 8, typeID: 77, job: 9, heap: &heap, cpu: 0, cache: &cache,
+      context: .sleepable)
+    #expect(firstAttempt == nil)
+    guard let victim = allocated.first else {
+      Issue.record("missing victim")
+      return
+    }
+    // External reclamation between attempts: free the victim and complete its
+    // quarantine epoch outside any allocation call.
+    let victimFreed = table.free(victim, heap: &heap)
+    #expect(victimFreed)
+    guard let batch = heap.beginQuarantine() else {
+      Issue.record("quarantine batch")
+      return
+    }
+    let completed = heap.completeQuarantine(batch)
+    #expect(completed)
+    let secondAttempt = table.allocateRaw(
+      size: 24, alignment: 8, typeID: 77, job: 9, heap: &heap, cpu: 0, cache: &cache,
+      context: .sleepable)
+    #expect(secondAttempt != nil)
+    for object in allocated where object != victim {
+      _ = table.free(object, heap: &heap)
+    }
+    if let secondAttempt {
+      _ = table.free(secondAttempt, heap: &heap)
+    }
   }
 }
 
