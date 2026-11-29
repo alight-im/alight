@@ -7,7 +7,8 @@ Tarwin.md §21.2/§21.4/§21.5, DeviceKit.md §11.2, LibTessera.md §15.
 ## 1. Interface object model
 
 `NetInterface` — kernel object per registered driver interface. State:
-- identity: hardware address, MTU range, interface index, epoch counter
+- identity: composition-assigned UTF-8 name (the BindToInterface string
+  identity), hardware address, MTU range, interface index, epoch counter
   (increments on driver restart; every dependent object keys off it —
   NeighborTable, reassembler, listener bindings already epoch-aware)
 - capabilities: checksum/TSO/GRO/VLAN offloads as declared by the driver

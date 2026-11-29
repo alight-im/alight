@@ -967,6 +967,24 @@ public struct EndpointSyncCalls<C: EndpointCallContext>: CallProvider {
         return worker.setReceiveErrorQueue(koid, enabled) ? CallResult() : endpointCallError(2)
       }
     }
+    if words[1] == 18 {
+      // BindToInterface: the sole string-valued endpoint option. §2.1
+      // strings are UTF-8 bytes without a NUL terminator; empty clears.
+      guard words[3] <= UInt64(Int.max),
+        let raw = context.copyIn(address: words[2], bytes: Int(words[3])), validUtf8(raw)
+      else { return endpointCallError(1) }
+      let worker = context.worker
+      return withEndpoint(words[0], need: 512) { koid in
+        switch worker.setBindToInterface(koid, name: raw) {
+        case .none: return CallResult()
+        case .invalidTuple: return endpointCallError(1)
+        case .unknownEndpoint, .tableFull: return endpointCallError(2)
+        case .wrongState: return endpointCallError(23)
+        case .denied: return endpointCallError(5)
+        case .addressInUse: return endpointCallError(63)
+        }
+      }
+    }
     guard let raw = context.copyIn(address: words[2], bytes: Int(words[3])) else {
       return endpointCallError(1)
     }
@@ -1038,6 +1056,9 @@ public struct EndpointSyncCalls<C: EndpointCallContext>: CallProvider {
       case 19:
         guard worker.endpointProtocol(koid) == 1 else { return endpointCallError(23) }
         encoded = u32le(worker.receiveErrorQueue(koid) ? 1 : 0)
+      case 18:
+        guard let name = worker.bindToInterface(koid) else { return endpointCallError(2) }
+        encoded = name
       case 1, 2, 3, 4:
         guard let value = worker.keepAliveKnob(koid, knob: UInt32(words[1]))
         else { return endpointCallError(10) }

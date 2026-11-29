@@ -9,6 +9,14 @@ final class NetInterfaceTests: XCTestCase {
     XCTAssertNotNil(
       NetInterface(
         index: 1, kind: .hardware, hardwareAddress: mac, mtuRange: 68...9000, queueCount: 4))
+    let named = NetInterface(
+      index: 1, name: Array("uplink0".utf8), kind: .hardware, hardwareAddress: mac,
+      mtuRange: 68...9000, queueCount: 4)
+    XCTAssertEqual(named?.name, Array("uplink0".utf8))
+    XCTAssertNil(
+      NetInterface(
+        index: 1, name: [0xff], kind: .hardware, hardwareAddress: mac, mtuRange: 68...9000,
+        queueCount: 4))
     // No hardware address, no queues, bad MTU floor all rejected.
     XCTAssertNil(
       NetInterface(index: 1, kind: .hardware, hardwareAddress: [], mtuRange: 68...9000,
