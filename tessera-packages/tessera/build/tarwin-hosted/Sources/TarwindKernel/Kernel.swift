@@ -431,6 +431,7 @@ final class KernelState: @unchecked Sendable {
       guard let record = processes[process] else { return false }
       _ = record.execution.pointee.requestExit(
         TaskExit(.crashed, code: Int64(bitPattern: code)), tree: jobTree.pointee, stop: { _ in })
+      guard cancelProcessWaits(process) else { return false }
       // A fatal task exception has already stopped the machine task as a unit.
       // Account every joined logical thread stopped; individual machine-thread
       // teardown is neither possible nor required before task termination.
