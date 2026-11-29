@@ -51,7 +51,11 @@ final class EndpointRegistrationTests: XCTestCase {
       case .found(let grant):
         pinned = true
         grant.drop { _ in }
-      case .invalidHandle, .wrongType, .accessDenied:
+      case .invalidHandle:
+        break
+      case .wrongType:
+        break
+      case .accessDenied:
         break
       }
     }

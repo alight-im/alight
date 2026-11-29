@@ -78,11 +78,15 @@ extension CallContext: EndpointCallContext {
       packet.timestamp = state.now().monotonic
       var notifications = KernelPortNotifications(state: state)
       let posted = object.pointee.withQueue(notify: { notifications.portEvent($0) }) { queue in
-        queue.post(packet)
+        queue.postKernel(packet)
       }
       if posted { notifications.wakeOne(port: grant.header.pointee.koid) }
       grant.drop { state.retired.append($0) }
-    case .invalidHandle, .wrongType, .accessDenied:
+    case .invalidHandle:
+      return
+    case .wrongType:
+      return
+    case .accessDenied:
       return
     }
   }

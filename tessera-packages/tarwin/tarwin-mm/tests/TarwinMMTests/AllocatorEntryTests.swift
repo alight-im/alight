@@ -355,6 +355,35 @@ private func withArenaAndTable(
   }
 }
 
+@Test func cacheMissesNeverConsumeLines() {
+  var lineStorage = [CacheLine](repeating: CacheLine(), count: 1)
+  var objectStorage = [UInt](repeating: 0, count: 2)
+  lineStorage.withUnsafeMutableBufferPointer { lines in
+    objectStorage.withUnsafeMutableBufferPointer { objects in
+      guard let cache = PerCPUCaches(
+        lines: lines, objects: objects, cpuCount: 1, linesPerCPU: 1, capacityPerLine: 2)
+      else {
+        Issue.record("cache setup")
+        return
+      }
+      // Misses for never-cached types must not allocate cache lines: with a
+      // single line per CPU, a miss-created line would starve every real type.
+      for typeID in 1...8 {
+        let miss = cache.pop(cpu: 0, typeID: UInt64(typeID), sizeClass: 32)
+        #expect(miss == nil)
+      }
+      var flushed = 0
+      let flushedCount = cache.flush(cpu: 0, typeID: 99, sizeClass: 32, body: { _ in flushed += 1 })
+      #expect(flushedCount == 0)
+      #expect(flushed == 0)
+      let pushed = cache.push(cpu: 0, typeID: 77, sizeClass: 32, pointer: 1000)
+      #expect(pushed)
+      let hit = cache.pop(cpu: 0, typeID: 77, sizeClass: 32)
+      #expect(hit == 1000)
+    }
+  }
+}
+
 @Test func perCPUBuddyReserveAndLargeGuardedAllocations() {
   var arenaStorage = [
     makeArena(0x100000, pageSize: 4096, usable: .max),

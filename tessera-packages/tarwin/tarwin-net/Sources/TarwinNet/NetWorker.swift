@@ -963,6 +963,23 @@ public final class NetWorker {
     timestampEndpoints.contains(koid)
   }
 
+  /// §15.2 ReceiveErrorQueue toggle for datagram endpoints. Disabling
+  /// purges a queued transient extended error; fatal errors are independent
+  /// of the option and survive, matching Linux IP_RECVERR's split.
+  @discardableResult
+  public func setReceiveErrorQueue(_ koid: UInt64, _ enabled: Bool) -> Bool {
+    guard let mailbox = pumpMailbox(koid) else { return false }
+    mailbox.receiveErrorQueue = enabled
+    if !enabled, mailbox.icmpError?.extended == true {
+      _ = mailbox.takeIcmpError()
+    }
+    return true
+  }
+
+  public func receiveErrorQueue(_ koid: UInt64) -> Bool {
+    pumpMailbox(koid)?.receiveErrorQueue ?? false
+  }
+
   /// Live mailbox accessor for the receive seam — EndpointReceive
   /// operations resolve the endpoint's mailbox through this and drive
   /// their own registered-receive delivery.
