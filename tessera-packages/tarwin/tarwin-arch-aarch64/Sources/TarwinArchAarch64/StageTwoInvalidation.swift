@@ -1,0 +1,23 @@
+/// Stage-2 TLBI operation selection for guest-physical translation at EL2.
+/// VMALLS12E1IS covers both stages of one VM context; IPAS2E1IS is the
+/// leaf-exact form for one guest-physical page. Instruction encoding, DSB/ISB
+/// ordering and cross-core shootdown coordination are composition work.
+public enum ArmStage2TlbiOp: UInt8, Equatable, Sendable {
+  /// One guest-physical page across stage-2 levels.
+  case ipas2e1is = 1
+  /// Everything of the VM context: only when no narrower form is exact.
+  case vmalls12e1is = 2
+}
+
+/// Stage-2 TLBI operand. IPA[55:12] sits in bits [43:0]; the hosted model
+/// caps IPA at 36 bits (ArmStageTwo.ipaLimit), so the operand is exact with
+/// the upper bits zero. vmalls12e1is carries no operand.
+public func armStage2TlbiOperand(_ op: ArmStage2TlbiOp, ipa: UInt64) -> UInt64? {
+  switch op {
+  case .vmalls12e1is:
+    return ipa == 0 ? 0 : nil
+  case .ipas2e1is:
+    guard ipa != 0, ipa < (UInt64(1) << 36), ipa & 16383 == 0 else { return nil }
+    return ipa >> 12
+  }
+}

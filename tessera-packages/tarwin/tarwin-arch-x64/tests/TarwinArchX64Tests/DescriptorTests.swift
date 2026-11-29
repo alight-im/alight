@@ -86,3 +86,14 @@ import Testing
   }
   #expect(finished.physical == root && !finished.la57)
 }
+
+@Test func inveptDescriptors() {
+  let eptp: UInt64 = 0x100000 | 0x1e
+  let single = x64InveptDescriptor(.singleContext, eptp: eptp)
+  #expect(single?.low == eptp && single?.high == 0)
+  #expect(x64InveptDescriptor(.singleContext, eptp: eptp | 1) == nil)
+  #expect(x64InveptDescriptor(.singleContext, eptp: 0x1e) == nil)
+  let all = x64InveptDescriptor(.allContexts, eptp: 0)
+  #expect(all?.low == 0 && all?.high == 0)
+  #expect(x64InveptDescriptor(.allContexts, eptp: eptp) == nil)
+}
