@@ -19,18 +19,25 @@ Registration, cancellation and readiness dispatch look up the registration
 with the number of registrations the queue holds.
 
 `HostMemory` adopts exactly one Mach memory-entry send reference. Anonymous
-entries are page-rounded and carry a maximum access; entries captured from an
-existing mapping either share its pages or hold a copy-on-write snapshot.
-`clone` adds an owned send reference rather than aliasing ownership. A
-subentry shares a page-aligned subrange of its parent with no greater maximum
-access; it is a restriction, never a copy. Access rejects unknown bits and
-never combines write with execute. Mapping is in whole pages, anywhere or at
-a fixed address with explicit overwrite, and copy mappings are copy-on-write.
-A `HostMemoryMapping` deallocates its range exactly once, can change its
+entries are page-rounded and carry a maximum access; with `purgeable` they
+are XNU purgeable objects. Entries captured from an existing mapping either
+share its pages or hold a copy-on-write snapshot. `clone` adds an owned send
+reference rather than aliasing ownership. A subentry shares a page-aligned
+subrange of its parent with no greater maximum access; it is a restriction,
+never a copy. Access rejects unknown bits and never combines write with
+execute. Mapping is in whole pages, anywhere or at a fixed address with
+explicit overwrite, and copy mappings are copy-on-write. A
+`HostMemoryMapping` deallocates its range exactly once, can change its
 current protection within the entry's maximum (including none), and can
 replace itself with inaccessible reserved address space for a later fixed
-overwriting map. Linux has no Mach memory entries, so the same interface
-fails closed there rather than imitating kernel authority.
+overwriting map. A mapping of a purgeable object reads the object's state
+through XNU and, with the access needed to change the object, sets it:
+setting volatile reports the previous state, setting empty discards the
+contents at once, and a previous or queried empty state is the memory-loss
+report section 13.8 requires when the object is marked non-volatile again.
+Purge control of an object XNU did not create purgeable fails. Linux has no
+Mach memory entries, so the same interface fails closed
+there rather than imitating kernel authority.
 
 `HostMemory.sealedImage(contents:)` is the executable-image path for an
 image whose memory size is its contents; `sealedImage(bytes:contents:)`
