@@ -15,6 +15,7 @@ import Testing
         + word(14) + word(15) + word(16)),
     (.suspendThread(id: 17), header(6) + word(17)),
     (.resumeThread(id: 18), header(7) + word(18)),
+    (.terminateThread(id: 24), header(13) + word(24)),
     (.terminate, header(8)),
     (.snapshot(address: 19, size: 20), header(9) + word(19) + word(20)),
     (.threadIdentity(id: 21), header(10) + word(21)),

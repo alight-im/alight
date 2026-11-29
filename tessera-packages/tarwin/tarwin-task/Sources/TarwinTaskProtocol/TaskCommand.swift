@@ -7,6 +7,7 @@ public enum TaskCommand: Sendable {
   case setThreadState(id: UInt64, state: TaskThreadState)
   case suspendThread(id: UInt64)
   case resumeThread(id: UInt64)
+  case terminateThread(id: UInt64)
   case terminate
   case snapshot(address: UInt64, size: UInt64)
   case threadIdentity(id: UInt64)
@@ -21,6 +22,7 @@ public enum TaskCommand: Sendable {
     case setThreadState = 5
     case suspendThread = 6
     case resumeThread = 7
+    case terminateThread = 13
     case terminate = 8
     case snapshot = 9
     case threadIdentity = 10
@@ -35,7 +37,7 @@ public enum TaskCommand: Sendable {
       case .unmap, .snapshot, .readMemory, .writeMemory: 24
       case .createThread: 48
       case .setThreadState: 288
-      case .suspendThread, .resumeThread, .threadIdentity: 16
+      case .suspendThread, .resumeThread, .threadIdentity, .terminateThread: 16
       case .terminate: 8
       }
     }
@@ -56,6 +58,7 @@ public enum TaskCommand: Sendable {
     case .setThreadState: .setThreadState
     case .suspendThread: .suspendThread
     case .resumeThread: .resumeThread
+    case .terminateThread: .terminateThread
     case .terminate: .terminate
     case .snapshot: .snapshot
     case .threadIdentity: .threadIdentity
@@ -114,6 +117,8 @@ public enum TaskCommand: Sendable {
       self = .suspendThread(id: read64(bytes, 8))
     case .resumeThread:
       self = .resumeThread(id: read64(bytes, 8))
+    case .terminateThread:
+      self = .terminateThread(id: read64(bytes, 8))
     case .terminate:
       self = .terminate
     case .snapshot:
@@ -174,7 +179,7 @@ public enum TaskCommand: Sendable {
       write(state.pc, bytes, 272)
       write(state.cpsr, bytes, 280)
       write(UInt32(0), bytes, 284)
-    case .suspendThread(let id), .resumeThread(let id), .threadIdentity(let id):
+    case .suspendThread(let id), .resumeThread(let id), .threadIdentity(let id), .terminateThread(let id):
       write(id, bytes, 8)
     case .readMemory(let address, let size), .writeMemory(let address, .staged(let size)):
       guard size > 0, size <= TaskMemoryTransfer.maximumSize,

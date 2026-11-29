@@ -60,6 +60,7 @@ public struct PortBlockQueue: ~Copyable {
       let i = slots.indices.first(where: { slots[$0].id == r.id }), slots[i].terminal == nil,
       let t = requests.lookup(r.id), t.state == .issued, t.command.queue == queue
     else { return nil }
+    requests.accountCompletion(t)
     slots[i].terminal = r.status
     return r.id
   }

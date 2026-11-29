@@ -113,4 +113,73 @@ final class PortBlockTests: XCTestCase {
     XCTAssertEqual(ports.retained, 0)
     XCTAssertEqual(ports.woken, 3)
   }
+
+  func testPortCompletionsFeedAdaptiveBackgroundThrottle() {
+    let portSlots = UnsafeMutableBufferPointer<PortSlot>.allocate(capacity: 32)
+    let otherSlots = UnsafeMutableBufferPointer<PortSlot>.allocate(capacity: 1)
+    portSlots.initialize(repeating: PortSlot())
+    otherSlots.initialize(repeating: PortSlot())
+    let slots = UnsafeMutableBufferPointer<BlockPortSlot>.allocate(capacity: 16)
+    for i in slots.indices { slots.baseAddress!.advanced(by: i).initialize(to: BlockPortSlot()) }
+    let memory = UnsafeMutableRawBufferPointer.allocate(byteCount: 4096 + 8192, alignment: 4096)
+    defer {
+      portSlots.deinitialize()
+      portSlots.deallocate()
+      otherSlots.deinitialize()
+      otherSlots.deallocate()
+      slots.deinitialize()
+      slots.deallocate()
+      memory.deallocate()
+    }
+    var ports = Ports(a: CompletionPort(storage: portSlots)!, b: CompletionPort(storage: otherSlots)!)
+    var q = PortBlockQueue(capacity: 512, blockBytes: 512, queueCount: 1, depth: 4, slots: slots)!
+    var ring = IoRingMapping(initializing: memory, count: 64, stride: 64)!.endpoint(
+      completion: false, producer: true)!
+    func command(_ op: BlockOp, _ lba: UInt64, _ qos: IoQos) -> BlockCommand {
+      BlockCommand(op: op, lba: lba, blocks: 1, qos: qos, queue: 0)
+    }
+    func run(_ op: BlockOp, _ lba: UInt64, _ qos: IoQos) {
+      let id = q.submit(command(op, lba, qos), object: 9, key: lba, port: 7, ports: &ports)
+      XCTAssertNotEqual(id, 0)
+      XCTAssertEqual(
+        q.publish(
+          queue: 0, payload: { _, _ in BlockPayload(list: 0x1000, vectors: 1) }, ring: &ring),
+        .ring(.transferred(notifyPeer: false)))
+      let reply = BlockCompletion(id: id, epoch: 1, queue: 0, status: .ok).record()
+      XCTAssertEqual(q.receive(queue: 0, record: reply), id)
+      XCTAssertTrue(q.release(id: id, at: 20, ports: &ports, retireBuffers: { _ in true }))
+    }
+    // Seven foreground blocks and one background block put Background exactly
+    // at the one-eighth floor of §20.2. These must arrive through the port
+    // path, not only through BlockQueue.complete.
+    for lba in UInt64(0)..<7 { run(.read, lba, .interactive) }
+    run(.write, 100, .background)
+
+    let foreground = q.submit(command(.read, 40, .interactive), object: 9, key: 401, port: 7,
+      ports: &ports)
+    let background = q.submit(command(.write, 200, .background), object: 9, key: 402, port: 7,
+      ports: &ports)
+    XCTAssertNotEqual(foreground, 0)
+    XCTAssertNotEqual(background, 0)
+    XCTAssertEqual(
+      q.publish(
+        queue: 0, payload: { _, _ in BlockPayload(list: 0x1000, vectors: 1) }, ring: &ring),
+      .ring(.transferred(notifyPeer: false)))
+    XCTAssertEqual(
+      q.publish(
+        queue: 0, payload: { _, _ in BlockPayload(list: 0x1000, vectors: 1) }, ring: &ring),
+      .idle)
+    let reply = BlockCompletion(id: foreground, epoch: 1, queue: 0, status: .ok).record()
+    XCTAssertEqual(q.receive(queue: 0, record: reply), foreground)
+    XCTAssertTrue(q.release(id: foreground, at: 21, ports: &ports, retireBuffers: { _ in true }))
+    XCTAssertEqual(
+      q.publish(
+        queue: 0, payload: { _, _ in BlockPayload(list: 0x1000, vectors: 1) }, ring: &ring),
+      .ring(.transferred(notifyPeer: false)))
+    let backgroundReply = BlockCompletion(id: background, epoch: 1, queue: 0, status: .ok).record()
+    XCTAssertEqual(q.receive(queue: 0, record: backgroundReply), background)
+    XCTAssertTrue(q.release(id: background, at: 22, ports: &ports, retireBuffers: { _ in true }))
+    XCTAssertEqual(ports.retained, 0)
+  }
+
 }

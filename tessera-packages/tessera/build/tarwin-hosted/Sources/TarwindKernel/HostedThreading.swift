@@ -1,0 +1,192 @@
+import Darwin
+import Foundation
+import TarwinKernelCalls
+import TarwinMMHosted
+import TarwinObject
+import TarwinSched
+import TarwinTaskCore
+import TarwinTaskProtocol
+import TarwinTaskTransport
+
+/// Live hosted task plus its kernel-tracked address space. The task host owns
+/// XNU thread lifetimes; this object owns Tarwin layout, rollback and the
+/// logical thread identities shared with the scheduler and trap registry.
+final class HostedTaskInstance {
+  let task: SpawnedTask
+  let mappings: HostedTaskCommandMappings
+  let space: HostedAddressSpace
+  var gateThreads: [UInt64: UInt64] = [:]
+  var trapSites: [UInt64: UInt64] = [:]
+
+  init(task: SpawnedTask, onTransportFailure: @escaping (TaskTransportError) -> Void) throws {
+    self.task = task
+    mappings = HostedTaskCommandMappings(task: task, onTransportFailure: onTransportFailure)
+    space = try HostedAddressSpace(
+      window: TaskWindow.base..<TaskGatePage.address, task: mappings)
+  }
+
+  private func chooseReservation(_ size: UInt64) -> UInt64? {
+    let page = hostedPageSize
+    guard size != 0, size % page == 0, size <= space.window.count64 else { return nil }
+    let occupied = space.occupiedRanges
+    var cursor = space.window.upperBound - size
+    while cursor >= space.window.lowerBound {
+      let range = cursor..<(cursor + size)
+      guard let conflict = occupied.first(where: { $0.overlaps(range) }) else { return cursor }
+      guard conflict.lowerBound >= space.window.lowerBound + size else { return nil }
+      cursor = (conflict.lowerBound - size) & ~(page - 1)
+    }
+    return nil
+  }
+
+  private func command(_ command: TaskCommand) -> kern_return_t {
+    switch task.command(command, timeout: 2_000) {
+    case .success(let reply): return reply.status
+    case .failure(let error):
+      if case .mach(let status) = error { return status }
+      return KERN_FAILURE
+    }
+  }
+
+  /// Install the guarded stack/TCB, create the host thread suspended, enroll
+  /// its machine identity for trap decoding, then resume it. Every partial
+  /// installation is rolled back in reverse order before the error escapes.
+  func spawnThread(
+    threadID: UInt64, entry: UInt64, argument: UInt64,
+    stackSize: UInt64, guardSize: UInt64, enroll: ([UInt64: UInt64], [UInt64: UInt64]) -> Void,
+    beforeResume: () -> ThreadSpawnOutcome?
+  ) -> ThreadSpawnOutcome {
+    guard let layout = ThreadSpawnLayout(isa: .aarch64, stackSize: stackSize, guardSize: guardSize),
+      let reserved = layout.reservedBytes, let mapped = layout.mappedBytes,
+      let region = chooseReservation(reserved),
+      let contract = layout.contract(regionBase: region, entry: entry, argument: argument)
+    else { return .invalidArgument }
+    do {
+      let memory = try HostedMemoryEntry.anonymous(size: mapped)
+      let map = try HostedMapCommand(
+        address: region + layout.userGuardBytes, size: mapped, entry: memory,
+        protection: [.read, .write], copy: true)
+      try space.reserveGuard(address: region, size: layout.userGuardBytes)
+      do {
+        try space.map(map, charged: true)
+      } catch {
+        try? space.unmap(address: region, size: layout.userGuardBytes)
+        return .outOfMemory
+      }
+      func rollbackMapping() {
+        try? space.unmap(address: map.address, size: map.size)
+        try? space.unmap(address: region, size: layout.userGuardBytes)
+      }
+      let created = command(.createThread(
+        id: threadID, entry: contract.entry, argument: contract.argument,
+        stack: contract.stackPointer, tls: contract.tcb))
+      guard created == KERN_SUCCESS else {
+        rollbackMapping()
+        return created == KERN_RESOURCE_SHORTAGE ? .quotaExceeded : .outOfMemory
+      }
+      var enrolled = false
+      switch task.threadIdentity(id: threadID, timeout: 2_000) {
+      case .success(let kernelThreadID):
+        gateThreads[kernelThreadID] = threadID
+        enroll(trapSites, gateThreads)
+        enrolled = true
+      case .failure:
+        break
+      }
+      guard enrolled else {
+        _ = command(.terminateThread(id: threadID))
+        rollbackMapping()
+        return .outOfMemory
+      }
+      if let failure = beforeResume() {
+        _ = command(.terminateThread(id: threadID))
+        rollbackMapping()
+        return failure
+      }
+      guard command(.resumeThread(id: threadID)) == KERN_SUCCESS else {
+        _ = command(.terminateThread(id: threadID))
+        rollbackMapping()
+        return .outOfMemory
+      }
+      return .spawned(threadID)
+    } catch {
+      return .outOfMemory
+    }
+  }
+}
+
+private extension Range where Bound == UInt64 {
+  var count64: UInt64 { upperBound - lowerBound }
+}
+
+extension KernelProcess {
+  func attachHostedTask(_ task: SpawnedTask) throws {
+    guard hosted == nil else { throw TarwindError.unavailable }
+    hosted = try HostedTaskInstance(task: task) { _ in }
+  }
+}
+
+extension CallContext: ThreadSpawnContext {
+  func spawn(
+    entry: UInt64, argument: UInt64, stackSize: UInt64, guardSize: UInt64,
+    qos: UInt32, detached: Bool, name: UnsafeRawBufferPointer
+  ) -> ThreadSpawnOutcome {
+    guard let hosted = process.hosted else { return .invalidArgument }
+    guard qos <= 5 else { return .invalidArgument }
+    if qos == 5, !process.hasRealtimeSchedulingGrant { return .notEntitled }
+    guard let header = newHeader(kind: TarwinKind.thread, rights: TarwinRights.defaultCreated)
+    else { return .outOfMemory }
+    header.pointee.setDiagnosticName(name)
+    let koid = header.pointee.koid
+    var installedHandle: UInt64?
+    if !detached {
+      switch process.table.pointee.install(UnsafePointer(header), rights: TarwinRights.defaultCreated) {
+      case .installed(let handle): installedHandle = handle
+      case .invalidHandle, .accessDenied:
+        dropCreator(header)
+        return .invalidArgument
+      case .limit:
+        dropCreator(header)
+        return .quotaExceeded
+      }
+    }
+    func unwindObject() {
+      if let handle = installedHandle {
+        _ = process.table.pointee.close(handle) { state.retired.append($0) }
+      }
+      dropCreator(header)
+    }
+
+    guard state.nextThread != 0 else {
+      unwindObject()
+      return .quotaExceeded
+    }
+    let threadID = state.nextThread
+    state.nextThread &+= 1
+    var schedulerReady = false
+    let outcome = hosted.spawnThread(
+      threadID: threadID, entry: entry, argument: argument,
+      stackSize: stackSize, guardSize: guardSize,
+      enroll: { sites, threads in state.hooks?.enroll(id, sites, threads) },
+      beforeResume: {
+        schedulerReady = state.scheduler.create(id: threadID, qos: UInt8(qos))
+          && state.scheduler.wake(threadID, now: state.now().monotonic)
+        guard schedulerReady else { return .quotaExceeded }
+        _ = state.scheduler.select(now: state.now().monotonic)
+        return nil
+      })
+    guard case .spawned = outcome else {
+      if schedulerReady { _ = state.scheduler.remove(threadID, now: state.now().monotonic) }
+      unwindObject()
+      return outcome
+    }
+
+    // The execution object itself is kernel-pinned independently of any user
+    // handle. Thread termination will release this reference when the hosted
+    // thread exit path lands; handles only borrow observer authority.
+    _ = header.pointee.retainIfLive()
+    state.threadObjects[threadID] = header
+    dropCreator(header)
+    return .spawned(detached ? 0 : installedHandle ?? 0)
+  }
+}

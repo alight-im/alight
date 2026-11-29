@@ -161,7 +161,7 @@ import Testing
                     Issue.record("map")
                     return
                   }
-                  var swapImage = [UInt8](repeating: 0, count: 4096)
+                  let swapImage = [UInt8](repeating: 0, count: 4096)
 
                   // A write fault on the compressed page restores it and
                   // publishes writable; the object data survives.

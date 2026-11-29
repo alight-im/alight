@@ -34,6 +34,28 @@ final class CallContext: HandleCallContext, EventNamespace, ChannelCreateContext
   var waitCompletionAddress: UInt64?
   var waitCompletionCapacity: UInt32?
   var userRange: Range<UInt64> { 1..<UInt64.max }
+  func readBytes(from address: UInt64, into dest: UnsafeMutableRawBufferPointer) -> Bool {
+    if dest.isEmpty { return true }
+    if let hosted = process.hosted {
+      guard let data = try? hosted.space.copyIn(at: address, count: dest.count),
+        data.count == dest.count else { return false }
+      data.withUnsafeBytes { source in dest.copyMemory(from: source) }
+      return true
+    }
+    guard let bytes = process.span(address, count: UInt64(dest.count)) else { return false }
+    dest.copyMemory(from: UnsafeRawBufferPointer(bytes))
+    return true
+  }
+  func writeBytes(to address: UInt64, from source: UnsafeRawBufferPointer) -> Bool {
+    if source.isEmpty { return true }
+    if let hosted = process.hosted {
+      let data = Data(bytes: source.baseAddress!, count: source.count)
+      return (try? hosted.space.copyOut(data, to: address)) != nil
+    }
+    guard let bytes = process.span(address, count: UInt64(source.count)) else { return false }
+    bytes.copyMemory(from: source)
+    return true
+  }
   var waits: UnsafePointer<AddressQueue> { UnsafePointer(state.waits) }
   var objectWaits: UnsafePointer<AddressQueue> { UnsafePointer(state.objectWaits) }
   init(state: KernelState, process: KernelProcess, id: TarwindProcessID, slot: Int) {
@@ -48,12 +70,32 @@ final class CallContext: HandleCallContext, EventNamespace, ChannelCreateContext
     return body(process.table.pointee.reader, &retirement)
   }
   func readWords(from address: UInt64, into dest: UnsafeMutableBufferPointer<UInt64>) -> Bool {
-    guard address & 7 == 0, let bytes = process.span(address, count: UInt64(dest.count) * 8) else { return false }
+    guard address & 7 == 0 else { return false }
+    let byteCount = dest.count * 8
+    if process.hosted != nil {
+      var bytes = [UInt8](repeating: 0, count: byteCount)
+      let copied = bytes.withUnsafeMutableBytes {
+        readBytes(from: address, into: $0)
+      }
+      guard copied else { return false }
+      for i in dest.indices { dest[i] = bytes.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: i * 8, as: UInt64.self) } }
+      return true
+    }
+    guard let bytes = process.span(address, count: UInt64(byteCount)) else { return false }
     for i in dest.indices { dest[i] = bytes.loadUnaligned(fromByteOffset: i * 8, as: UInt64.self) }
     return true
   }
   func writeWords(to address: UInt64, from words: UnsafeBufferPointer<UInt64>) -> Bool {
-    guard address & 7 == 0, let bytes = process.span(address, count: UInt64(words.count) * 8) else { return false }
+    guard address & 7 == 0 else { return false }
+    let byteCount = words.count * 8
+    if process.hosted != nil {
+      var bytes = [UInt8](repeating: 0, count: byteCount)
+      bytes.withUnsafeMutableBytes { raw in
+        for i in words.indices { raw.storeBytes(of: words[i], toByteOffset: i * 8, as: UInt64.self) }
+      }
+      return bytes.withUnsafeBytes { writeBytes(to: address, from: $0) }
+    }
+    guard let bytes = process.span(address, count: UInt64(byteCount)) else { return false }
     for i in words.indices { bytes.storeBytes(of: words[i], toByteOffset: i * 8, as: UInt64.self) }
     return true
   }
@@ -216,6 +258,7 @@ struct KernelCalls: CallProvider {
       ?? TimeCalls(clock: context).argumentCount(for: n)
       ?? ObjectWaitCalls(context: context).argumentCount(for: n)
       ?? SplitWaitCalls(context: context).argumentCount(for: n)
+      ?? ThreadSpawnCalls(context: context).argumentCount(for: n)
   }
   func copyUserWords(from: UInt64, into: UnsafeMutableBufferPointer<UInt64>) -> Bool {
     context.readWords(from: from, into: into)
@@ -244,6 +287,8 @@ struct KernelCalls: CallProvider {
     if endpoints.argumentCount(for: n) != nil { return endpoints.invoke(number: n, words: words) }
     let time = TimeCalls(clock: context)
     if time.argumentCount(for: n) != nil { return time.invoke(number: n, words: words) }
+    var spawn = ThreadSpawnCalls(context: context)
+    if spawn.argumentCount(for: n) != nil { return spawn.invoke(number: n, words: words) }
     let result: SplitWaitResult
     if n == TarwinCall.portWait { result = context.beginHostedPortWait(words) }
     else if n == TarwinCall.objectWait { result = ObjectWaitCalls(context: context).begin(number: n, words: words) }

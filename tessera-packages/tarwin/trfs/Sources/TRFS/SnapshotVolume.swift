@@ -95,6 +95,19 @@ public enum TrfsNodeKind: UInt8 {
 
 public enum TrfsRenameMode { case noReplace, replace, exchange }
 public enum TrfsResizeResult: Equatable { case ok, busy, outOfRange, failed }
+/// One live directory entry in a selected immutable snapshot. IDs remain
+/// volume-local facts, never capabilities; the namespace layer checks rights
+/// before exposing or resolving them.
+public struct TrfsDirectoryEntry: Equatable {
+  public let id: UInt64
+  public let kind: TrfsNodeKind
+  public let name: [UInt8]
+  public init(id: UInt64, kind: TrfsNodeKind, name: [UInt8]) {
+    self.id = id
+    self.kind = kind
+    self.name = name
+  }
+}
 
 public struct TrfsVolume<M: TrfsMedia>: ~Copyable {
   private let io: M, page: UnsafeMutableRawBufferPointer
@@ -290,6 +303,56 @@ public struct TrfsVolume<M: TrfsMedia>: ~Copyable {
     case .directory: return .directory(id)
     case .symlink: return .symlink(id)
     }
+  }
+  /// Enumerate the live entries of one directory in one immutable snapshot.
+  /// The backward walk is newest-first; ordering is a format artifact and is
+  /// not part of the namespace contract. A whiteout suppresses every older
+  /// entry of the same byte-exact name. The caller supplies a directory
+  /// object. Nil means invalid input, an unusable snapshot or media/integrity
+  /// failure; an empty live directory is the empty array, never nil.
+  public func entries(of directory: UInt64, in root: TrfsSnapshot) -> [TrfsDirectoryEntry]? {
+    guard inode(directory, root)?.0 == .directory else { return nil }
+    var seen = Set<[UInt8]>()
+    var pending: [(name: [UInt8], id: UInt64)] = []
+    var needed = Set<UInt64>()
+    var kinds: [UInt64: TrfsNodeKind] = [:]
+    var reference = root
+    while reference != .empty {
+      guard record(reference) else { return nil }
+      let previous = TrfsSnapshot(p, 32)
+      if page[112] == 1 && p.word(8) == directory {
+        let length = Int(page[114])
+        let name = Array(p[128..<(128 + length)])
+        let id = p.word(24)
+        if !seen.contains(name) {
+          seen.insert(name)
+          if id != 0 {
+            pending.append((name: name, id: id))
+            needed.insert(id)
+          }
+        }
+      }
+      reference = previous
+    }
+    reference = root
+    while reference != .empty, !needed.isEmpty {
+      guard record(reference) else { return nil }
+      let previous = TrfsSnapshot(p, 32)
+      if page[112] == 2 {
+        let id = p.word(8)
+        if needed.contains(id), let kind = TrfsNodeKind(rawValue: page[113]) {
+          kinds[id] = kind
+          needed.remove(id)
+        }
+      }
+      reference = previous
+    }
+    var entries: [TrfsDirectoryEntry] = []
+    for item in pending {
+      guard let kind = kinds[item.id] else { return nil }
+      entries.append(TrfsDirectoryEntry(id: item.id, kind: kind, name: item.name))
+    }
+    return entries
   }
   private static func validTarget(_ target: [UInt8]) -> Bool {
     guard !target.isEmpty, target.count <= 4096 else { return false }
