@@ -38,7 +38,7 @@ struct UdpMessage {
 public final class UdpMailbox: EndpointPayload {
   public let koid: UInt64, epoch: UInt64, interface: UInt32
   var binding: UdpEndpoint
-  private let byteLimit: Int
+  private var byteLimit: Int
   var egress: DatagramEgress
   public var receiveTimestamps = false
   /// ReceiveErrorQueue: transient ICMP errors are extended diagnostics and
@@ -80,6 +80,9 @@ public final class UdpMailbox: EndpointPayload {
     slots = .init(repeating: nil, count: packets)
   }
   func acceptsIo(object: UInt64) -> Bool { object == koid && !closed }
+
+  var receiveBufferBytes: Int { byteLimit }
+  func setReceiveBufferBytes(_ bytes: Int) { byteLimit = bytes }
 
   /// Append one cork fragment. A nil successful result means More is set
   /// and emission is deferred; a non-nil result is the complete payload to
