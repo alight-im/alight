@@ -411,13 +411,16 @@ final class NetWorkerStreamTests: XCTestCase {
     }
     worker.destroyEndpoint(koid: client)
     XCTAssertNotNil(worker.pump.state(of: connection))
-    // IPv4 TCP flags are at byte 20 + 13. Close must put a FIN on the wire,
-    // not merely mark local state.
-    XCTAssertTrue(worker.drainDriver().contains { $0.bytes.count > 33 && $0.bytes[33] & 1 != 0 })
+    // The empty MPTCP stream confirms the peer's keys before its FIN.
+    var sawFin = false
     for tick: UInt64 in 13...18 {
       worker.runPass(at: tick)
-      route(worker)
+      for egress in worker.drainDriver() {
+        if let segment = tcpSegment(egress.bytes), segment.flags & 1 != 0 { sawFin = true }
+        XCTAssertTrue(worker.pump.publishLoopback(egress.bytes))
+      }
     }
+    XCTAssertTrue(sawFin)
     // Without an owner the pump still owes the graceful close: FIN moves the
     // orphan out of established instead of leaving an open connection behind.
     XCTAssertNotEqual(worker.pump.state(of: connection), .established)

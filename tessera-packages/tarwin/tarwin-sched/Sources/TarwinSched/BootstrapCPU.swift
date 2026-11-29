@@ -484,6 +484,53 @@ public struct BootstrapCPU: ~Copyable {
       threadId: slots[i].id)
   }
 
+  // Match dispatchBefore's same-class ordering without materializing keys on the kernel stack.
+  @inline(never)
+  private mutating func beforeInClass(_ a: Int, _ b: Int, _ qos: UInt8) -> Bool {
+    if qos == SchedClass.deadline {
+      let ad = Self.sum(slots[a].release, slots[a].relativeDeadline)
+      let bd = Self.sum(slots[b].release, slots[b].relativeDeadline)
+      return ad == bd ? slots[a].id < slots[b].id : ad < bd
+    }
+    let clock = clocks[Int(qos)]
+    let ae = slots[a].virtualStart <= clock
+    let be = slots[b].virtualStart <= clock
+    if ae != be { return ae }
+    if !ae && slots[a].virtualStart != slots[b].virtualStart {
+      return slots[a].virtualStart < slots[b].virtualStart
+    }
+    if slots[a].virtualDeadline != slots[b].virtualDeadline {
+      return slots[a].virtualDeadline < slots[b].virtualDeadline
+    }
+    return slots[a].id < slots[b].id
+  }
+
+  @inline(never)
+  private mutating func readyEvent(_ j: Int, running i: Int, now: UInt64) -> UInt64 {
+    var end = UInt64.max
+    if slots[j].qos == SchedClass.deadline && slots[j].deadlineArmed
+      && slots[j].remainingBudget == 0
+    {
+      end = max(now, Self.sum(slots[j].release, slots[j].period))
+    }
+    let runningClass = effectiveClass(i)
+    let readyClass = effectiveClass(j)
+    if !starvationQuantum || readyClass == SchedClass.deadline {
+      if readyClass > runningClass
+        || (readyClass == runningClass && beforeInClass(j, i, runningClass))
+      {
+        end = now
+      }
+    }
+    let bound = starvationBound(readyClass)
+    if !starvationQuantum && runningClass != SchedClass.deadline
+      && readyClass < runningClass && bound != 0
+    {
+      end = min(end, max(now, Self.sum(slots[j].readyAt, bound)))
+    }
+    return end
+  }
+
   /// Call on wake, block, yield or timer expiry; a preemption before the
   /// end of a request preserves the outstanding virtual deadline.
   public mutating func select(now: UInt64, yield: Bool = false) -> UInt64 {
@@ -541,21 +588,9 @@ public struct BootstrapCPU: ~Copyable {
       }
       end = min(end, Self.sum(slots[i].release, slots[i].period))
     }
-    let runningClass = effectiveClass(i)
     for j in slots.indices where slots[j].state == .ready {
       hasCompetitor = true
-      if slots[j].qos == SchedClass.deadline && slots[j].deadlineArmed
-        && slots[j].remainingBudget == 0
-      {
-        end = min(end, max(now, Self.sum(slots[j].release, slots[j].period)))
-      }
-      let readyClass = effectiveClass(j)
-      let bound = starvationBound(readyClass)
-      if !starvationQuantum && runningClass != SchedClass.deadline
-        && readyClass < runningClass && bound != 0
-      {
-        end = min(end, max(now, Self.sum(slots[j].readyAt, bound)))
-      }
+      end = min(end, readyEvent(j, running: i, now: now))
     }
     return hasCompetitor ? end : nil
   }

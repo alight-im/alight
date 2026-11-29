@@ -66,9 +66,11 @@ quiet-time policy across worker generations remains a composition concern.
    subflows wait for a valid DSS on the initial path, and an unconfirmed
    initial mapping stays on that path even under publication backpressure.
    TCP Fast Open adoption preserves the accepted prefix outside DSS space
-   and maps an unaccepted SYN suffix as the first session flight. Empty-stream
-   close after a lost third ACK, mapping-spanning input, large TFO suffix
-   segmentation and early server TFO output remain open. MP_JOIN
+   and maps an unaccepted SYN suffix as the first session flight. An
+   empty-stream close retries MP_CAPABLE and probes for a Data ACK before
+   sending DATA_FIN, including after a lost third ACK; retransmitted
+   SYN/ACKs also receive the unconfirmed MP_CAPABLE. Mapping-spanning
+   input, large TFO suffix segmentation and early server TFO output remain open. MP_JOIN
    handshakes validate HMAC both directions on active and passive sides;
    a missing or invalid active SYN/ACK proof schedules a retryable
    MPTCP-specific RST. Active joins wait for confirmation and retransmit

@@ -59,6 +59,10 @@ public protocol MemoryCallContext: AnyObject {
   /// Commit using the composition's backing providers where available.
   /// Success guarantees that every page in the range is resident.
   func commitMemoryObject(_ object: MemoryObjectHandle, pageRange: Range<Int>) -> Bool
+  /// Copy object bytes, restoring any backing owned by the composition.
+  func readMemoryObject(_ object: MemoryObjectHandle, offset: Int, into: UnsafeMutableRawBufferPointer) -> Bool
+  /// Copy into object bytes, restoring and privately materializing backing as needed.
+  func writeMemoryObject(_ object: MemoryObjectHandle, offset: Int, from: UnsafeRawBufferPointer) -> Bool
   /// Decommit with the composition's pager and backing ownership, when
   /// available. The composition must revoke published translations before
   /// releasing backing. A failure must not silently substitute file
@@ -80,6 +84,18 @@ public protocol MemoryCallContext: AnyObject {
 extension MemoryCallContext {
   public func commitMemoryObject(_ object: MemoryObjectHandle, pageRange: Range<Int>) -> Bool {
     memory.objects.commit(object, pageRange: pageRange)
+  }
+
+  public func readMemoryObject(
+    _ object: MemoryObjectHandle, offset: Int, into output: UnsafeMutableRawBufferPointer
+  ) -> Bool {
+    memory.objects.read(object, offset: offset, into: output)
+  }
+
+  public func writeMemoryObject(
+    _ object: MemoryObjectHandle, offset: Int, from input: UnsafeRawBufferPointer
+  ) -> Bool {
+    memory.objects.write(object, offset: offset, from: input)
   }
 
   public func decommitMemoryObject(_ object: MemoryObjectHandle, pageRange: Range<Int>) -> Bool {
@@ -723,13 +739,13 @@ public struct MemorySyncCalls<C: MemoryCallContext>: CallProvider {
             return memoryCallError(1)
           }
           let written = bytes.withUnsafeBytes {
-            self.context.memory.objects.write(object, offset: objectOffset, from: $0)
+            self.context.writeMemoryObject(object, offset: objectOffset, from: $0)
           }
           guard written else { return memoryCallError(6) }
         } else {
           var bytes = [UInt8](repeating: 0, count: count)
           let read = bytes.withUnsafeMutableBytes {
-            self.context.memory.objects.read(object, offset: objectOffset, into: $0)
+            self.context.readMemoryObject(object, offset: objectOffset, into: $0)
           }
           guard read else { return memoryCallError(6) }
           guard self.context.copyOut(address: userAddress, bytes: bytes) else {
