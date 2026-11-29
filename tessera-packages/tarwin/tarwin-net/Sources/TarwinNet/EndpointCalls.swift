@@ -254,8 +254,7 @@ public struct EndpointSyncCalls<C: EndpointCallContext>: CallProvider {
         let localPort = UInt16(0xc000 + (koid &+ offset) % 0x3fff)
         result = worker.connectEndpoint(
           koid, remote: address.address, remotePort: address.port, localPort: localPort,
-          initialSequence: UInt32(truncatingIfNeeded: koid &* 2_654_435_761 &+ UInt64(localPort)),
-          receiveBytes: 65536, retries: 5, entitlements: entitlements, at: 0)
+          receiveBytes: 65536, retries: 5, entitlements: entitlements, at: worker.clock)
         if case .failure(.addressInUse) = result { continue }
         attempted = true
         break

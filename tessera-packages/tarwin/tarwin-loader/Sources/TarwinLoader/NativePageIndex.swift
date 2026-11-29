@@ -28,6 +28,11 @@ public struct NativePageIndex {
     storage: UnsafeMutableBufferPointer<BlakeCv>
   ) {
     guard let n = Self.capacity(fileBytes: file.count), storage.count >= n,
+      storage.count <= Int.max / MemoryLayout<BlakeCv>.stride,
+      let fileRange = relocationExtent(file.baseAddress, file.count),
+      let storageRange = relocationExtent(
+        UnsafeRawPointer(storage.baseAddress), storage.count * MemoryLayout<BlakeCv>.stride),
+      !fileRange.overlaps(storageRange),
       let id = image.notes.buildID, id.lowerBound >= 0, id.upperBound <= file.count, id.count == 32,
       let sig = image.notes.signature, let e = HybridEnvelope(file, descriptor: sig),
       !id.overlaps(sig)
@@ -73,19 +78,40 @@ public struct NativePageIndex {
   /// Emit sibling CVs in verifyFilePage order. Only complete, unchanged
   /// file pages before the notes qualify; segment permissions, offset and
   /// zero-fill of segment padding are separate checks by the fault path.
+  /// The immutable nodes and exclusive output must be disjoint. Failure
+  /// leaves output unchanged.
   public func witnesses(
     offset: UInt64, pageSize: UInt64, nodes: UnsafeBufferPointer<BlakeCv>,
     into output: UnsafeMutableRawBufferPointer
   ) -> Int? {
-    guard nodes.count >= nodeCount, covers(offset: offset, pageSize: pageSize)
+    guard nodes.count >= nodeCount, covers(offset: offset, pageSize: pageSize),
+      nodes.count <= Int.max / MemoryLayout<BlakeCv>.stride,
+      let nodeRange = relocationExtent(
+        UnsafeRawPointer(nodes.baseAddress), nodes.count * MemoryLayout<BlakeCv>.stride),
+      let outputRange = relocationExtent(UnsafeRawPointer(output.baseAddress), output.count),
+      !nodeRange.overlaps(outputRange)
     else { return nil }
+    let first = Int(offset / 1024)
+    var needed = 0
+    for leaf in first..<first + Int(pageSize / 1024) {
+      var at = leaf
+      var width = leaves
+      while width > 1 {
+        if (at ^ 1) < width {
+          guard needed <= Int.max - 32 else { return nil }
+          needed += 32
+        }
+        width = (width + 1) / 2
+        at /= 2
+      }
+    }
+    guard needed <= output.count else { return nil }
     var used = 0
     func put(_ value: UInt32, at offset: Int) {
       for byte in 0..<4 {
         output[offset + byte] = UInt8(truncatingIfNeeded: value >> UInt32(byte * 8))
       }
     }
-    let first = Int(offset / 1024)
     for leaf in first..<first + Int(pageSize / 1024) {
       var at = leaf
       var width = leaves
@@ -93,7 +119,6 @@ public struct NativePageIndex {
       while width > 1 {
         let sibling = at ^ 1
         if sibling < width {
-          guard output.count - used >= 32 else { return nil }
           let cv = nodes[base + sibling]
           put(cv.w0, at: used)
           put(cv.w1, at: used + 4)
