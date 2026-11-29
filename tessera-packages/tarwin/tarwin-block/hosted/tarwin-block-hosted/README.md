@@ -34,7 +34,12 @@ end of a real ring pair, the hosted service serves the other end against a
 real sparse image and completions return to the scheduler through `finish`.
 It checks byte-exact write/flush/read round-trips, QoS bypass visible in
 wire order, and restart replay under a new epoch with stale-epoch
-completions refused.
+completions refused. `HostedQosLoopbackTests` puts the production process
+ceiling projection and authenticated port submission in front of the same
+wire: a ceiling-capped interactive request is published as utility work
+behind the low-class lane, a ceiling update admits later interactive work
+in wire order, completions retire through the completion port, and removing
+the process projection authenticates no further request.
 
 The package lives one level down (`hosted/tarwin-block-hosted/`) so its
 SwiftPM identity does not clash with the other `hosted/` packages.
