@@ -68,10 +68,18 @@ public final class NetWorker {
   private var ingressQueue: [[UInt8]] = []
   /// Entropy source for listener promotion (unpredictable ISS).
   private let entropy: () -> (UInt32, UInt32?)
+  /// Composition-owned Fast Open server key rotation. The authority reads
+  /// this closure on every issue/validation so rotation never requires
+  /// listener reconstruction. nil disables passive Fast Open even when an
+  /// endpoint enables the option.
+  private let fastOpenKeys: (() -> TcpFastOpenCookieAuthority.Keys)?
+  private let fastOpenCookieLifetime: UInt64
 
   public init(
     capacity: Int, interface: UInt32, epoch: UInt64, bridge: NetTxBridge? = nil,
-    entropy: @escaping () -> (UInt32, UInt32?), interfaceName: [UInt8]? = nil
+    entropy: @escaping () -> (UInt32, UInt32?), interfaceName: [UInt8]? = nil,
+    fastOpenKeys: (() -> TcpFastOpenCookieAuthority.Keys)? = nil,
+    fastOpenCookieLifetime: UInt64 = 900_000_000_000
   ) {
     pump = NetPump(capacity: capacity)
     self.interface = interface
@@ -79,6 +87,8 @@ public final class NetWorker {
     self.bridge = bridge
     self.entropy = entropy
     self.interfaceName = interfaceName
+    self.fastOpenKeys = fastOpenKeys
+    self.fastOpenCookieLifetime = fastOpenCookieLifetime
   }
 
   // MARK: - submission seam (syscall-handler side)
@@ -372,10 +382,18 @@ public final class NetWorker {
       boundTuples[koid] = (local, port)
       claimPort(koid, local: local, port: port)
     }
+    let fastOpenAuthority: TcpFastOpenCookieAuthority?
+    if pendingFastOpenEnabled(koid), let keys = fastOpenKeys {
+      fastOpenAuthority = TcpFastOpenCookieAuthority(
+        lifetime: fastOpenCookieLifetime, keys: keys)
+    } else {
+      fastOpenAuthority = nil
+    }
     guard
       let listener = TcpListener(
         serverEntitled: true, local: local, port: port, interface: UInt64(interface),
         epoch: epoch, backlog: backlog, receiveBytes: receiveBytes, control: control,
+        fastOpen: fastOpenAuthority,
         multipathKeys: multipathKeys, multipathJoin: multipathJoin)
     else { return .invalidTuple }
     let id = pump.addListener(consume listener)
@@ -413,7 +431,9 @@ public final class NetWorker {
         retries: retries, multipathKey: multipathKey)
     else { return .failure(.invalidTuple) }
     guard let id = pump.add(consume connection) else { return .failure(.tableFull) }
-    pump.connect(id, at: now) { self.publishEgress($0) }
+    let fastOpen = fastOpenStart(
+      remote: remote, remotePort: remotePort, enabled: pendingFastOpenEnabled(koid), at: now)
+    pump.connect(id, at: now, fastOpen: fastOpen) { self.publishEgress($0) }
     endpoints[koid] = .stream(connection: id, session: nil)
     if boundTuples[koid] == nil {
       boundTuples[koid] = (local, localPort)
@@ -642,16 +662,21 @@ public final class NetWorker {
     case keepAlive(idle: UInt64, interval: UInt64, count: Int)
     /// RFC 5482 user timeout ceiling in nanoseconds; 0 clears.
     case userTimeout(UInt64)
+    /// RFC 7413 Fast Open enable. This is handshake setup state: it must be
+    /// chosen before connect or listen, never mutated on a live stream.
+    case tcpFastOpen(Bool)
 
     static let noDelayKey = "NoDelay"
     static let keepAliveKey = "KeepAlive"
     static let userTimeoutKey = "TcpUserTimeout"
+    static let tcpFastOpenKey = "TcpFastOpen"
 
     var key: String {
       switch self {
       case .noDelay: return EndpointOption.noDelayKey
       case .keepAlive: return EndpointOption.keepAliveKey
       case .userTimeout: return EndpointOption.userTimeoutKey
+      case .tcpFastOpen: return EndpointOption.tcpFastOpenKey
       }
     }
   }
@@ -671,6 +696,7 @@ public final class NetWorker {
       pendingOptions[koid, default: []].append(option)
       return nil
     case .stream(let connection, _):
+      if case .tcpFastOpen = option { return .wrongState }
       return applyOption(option, to: connection)
     case .listener, .datagram:
       return .wrongState
@@ -759,6 +785,73 @@ public final class NetWorker {
     }
   }
 
+  /// Last-set-wins read of the pre-handshake Fast Open enable.
+  private func pendingFastOpenEnabled(_ koid: UInt64) -> Bool {
+    guard let options = pendingOptions[koid] else { return false }
+    for option in options.reversed() {
+      if case .tcpFastOpen(let enabled) = option { return enabled }
+    }
+    return false
+  }
+
+  /// Bounded FIFO client cookie cache. Keys are exact remote address bytes
+  /// plus port; port-specific failure cannot poison another service. The
+  /// bound is composition memory policy, not protocol state.
+  private var fastOpenCookies: [[UInt8]: (cookie: [UInt8], expiry: UInt64)] = [:]
+  private var fastOpenCookieOrder: [[UInt8]] = []
+  private static let fastOpenCookieLimit = 128
+
+  private func fastOpenCacheKey(remote: [UInt8], remotePort: UInt16) -> [UInt8] {
+    [UInt8(remote.count)] + remote + [UInt8(remotePort >> 8), UInt8(remotePort & 0xff)]
+  }
+
+  private func fastOpenCookieExpiry(_ cookie: [UInt8], at now: UInt64) -> UInt64 {
+    guard cookie.count == 16 else { return UInt64.max }
+    var value: UInt64 = 0
+    for byte in cookie.prefix(8) { value = value << 8 | UInt64(byte) }
+    // The expiry prefix is private to this implementation's server cookies.
+    // Foreign sixteen-byte cookies are opaque: only a value inside the
+    // configured lifetime window is usable as an expiry hint; anything else
+    // remains cached under FIFO pressure rather than being misinterpreted.
+    return value > now && value <= now &+ fastOpenCookieLifetime ? value : UInt64.max
+  }
+
+  private func fastOpenStart(
+    remote: [UInt8], remotePort: UInt16, enabled: Bool, at now: UInt64
+  ) -> TcpFastOpenStart {
+    guard enabled else { return .disabled }
+    let key = fastOpenCacheKey(remote: remote, remotePort: remotePort)
+    if let cached = fastOpenCookies[key] {
+      if now < cached.expiry { return .cookie(cached.cookie) }
+      fastOpenCookies[key] = nil
+      fastOpenCookieOrder.removeAll { $0 == key }
+    }
+    return .requestCookie
+  }
+
+  /// Cache a cookie learned by one completed connection. Wire cookies are
+  /// opaque, so every RFC-valid shape is retained. This implementation's
+  /// sixteen-byte server cookie additionally carries a monotonic expiry
+  /// prefix; when that prefix is plausible it is used as a hint, while FIFO
+  /// eviction bounds all other cache memory.
+  public func harvestFastOpenCookie(_ connection: UInt64, at now: UInt64) {
+    guard
+      let learned = pump.withConnectionAccess(connection, {
+        (path: $0.path.remote, port: $0.path.remotePort, cookie: $0.fastOpenCookieReceived)
+      }),
+      let cookie = learned.cookie, tcpFastOpenOption(cookie: cookie) != nil
+    else { return }
+    let expiry = fastOpenCookieExpiry(cookie, at: now)
+    let key = fastOpenCacheKey(remote: learned.path, remotePort: learned.port)
+    fastOpenCookieOrder.removeAll { $0 == key }
+    fastOpenCookieOrder.append(key)
+    fastOpenCookies[key] = (cookie: cookie, expiry: expiry)
+    while fastOpenCookieOrder.count > Self.fastOpenCookieLimit {
+      let oldest = fastOpenCookieOrder.removeFirst()
+      fastOpenCookies[oldest] = nil
+    }
+  }
+
   /// Apply one option to a live connection.
   private func applyOption(_ option: EndpointOption, to connection: UInt64) -> EndpointError? {
     guard pump.withConnectionAccess(connection, { _ in true }) != nil else {
@@ -772,6 +865,8 @@ public final class NetWorker {
         c.keepalive = count > 0 ? (idle: idle, interval: interval, count: count) : nil
       case .userTimeout(let ceiling):
         c.userTimeout = ceiling > 0 ? ceiling : nil
+      case .tcpFastOpen:
+        break
       }
     }
     pump.rearm(connection)

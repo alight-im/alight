@@ -202,14 +202,19 @@ Update at sequence 683 — the copy-mode ceiling is reached, deliberately:
   (+idle/interval/count), ReuseAddress, Ttl/HopLimit, Broadcast gate,
   MulticastJoin/Leave/Ttl/Loop, ReceiveTimestamps, TcpUserTimeout,
   TypeOfService, ReceiveErrorQueue, datagram ReceiveBuffer/SendBuffer,
-  stream Linger, BindToInterface, UDP connect. Datagram buffer options
+  stream Linger, BindToInterface, UDP connect, TcpFastOpen. Datagram buffer options
   are byte budgets
   (default 1 MiB, at most 16 MiB) owned by the endpoint from creation, so
   pre-bind values persist through bind; ReceiveErrorQueue has the same
   lifecycle. Receive counts payload bytes; send counts wire bytes held in
   egress or cork state. Stream buffer resizing stays Unsupported honestly —
   window scaling is fixed at handshake and resizing is mechanism the backend
-  lacks; DualStack likewise (no mechanism). TcpFastOpen now has RFC wire parsing, cookie authority, passive valid-cookie early promotion/delivery and active SYN-data fallback machinery, but remains endpoint-unsupported until endpoint wiring and composition cookie caching/deferred send submission exist.
+  lacks; DualStack likewise (no mechanism). TcpFastOpen is pre-handshake
+  option 20: last-set wins on unbound endpoints, enabled listeners use
+  composition-supplied rotating cookie keys, and active connects request or
+  replay cookies through a bounded exact-remote worker cache. EndpointSend
+  still has no pre-connect SYN-payload semantics; explicit SYN data remains
+  a transport-mechanism argument only.
 
 Update at sequence 699 — readiness and cancellation closed:
 
