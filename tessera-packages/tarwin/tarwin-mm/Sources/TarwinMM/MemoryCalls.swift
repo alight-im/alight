@@ -791,6 +791,17 @@ public struct MemorySyncCalls<C: MemoryCallContext>: CallProvider {
     return offset <= bytes && length <= bytes - offset
   }
 
+  private func objectAllowsProtection(
+    _ object: MemoryObjectHandle, protection: MemoryProtection
+  ) -> Bool? {
+    guard let info = context.memory.objects.info(object) else { return nil }
+    switch protection {
+    case .none, .read: return true
+    case .readWrite: return !info.sealed
+    case .readExecute: return info.kind == .code && info.sealed
+    }
+  }
+
   private func placeMapping(
     object: MemoryObjectHandle, objectOffset: UInt64, length: UInt64,
     protection: MemoryProtection, readRight: Bool, writeRight: Bool, executeRight: Bool,
@@ -821,6 +832,14 @@ public struct MemorySyncCalls<C: MemoryCallContext>: CallProvider {
     dynamicBase: UInt64, guardBelow: UInt64, guardAbove: UInt64, options: UInt32,
     noCommit: Bool = false
   ) -> CallResult {
+    guard let allowed = objectAllowsProtection(object, protection: protection) else {
+      discardNewMapObject(object, backing: backing, queryKoid: queryKoid)
+      return memoryCallError(90)
+    }
+    guard allowed else {
+      discardNewMapObject(object, backing: backing, queryKoid: queryKoid)
+      return memoryCallError(4)
+    }
     guard let base = placeMapping(
       object: object, objectOffset: objectOffset, length: length, protection: protection, readRight: readRight,
       writeRight: writeRight, executeRight: executeRight, fixed: fixed,
@@ -891,6 +910,10 @@ public struct MemorySyncCalls<C: MemoryCallContext>: CallProvider {
         return memoryCallError(6)
       }
       if !isPrivate {
+        guard let allowed = objectAllowsProtection(object, protection: protection) else {
+          return memoryCallError(90)
+        }
+        guard allowed else { return memoryCallError(4) }
         guard let base = placeMapping(
           object: object, objectOffset: offset, length: length, protection: protection, readRight: readRight,
           writeRight: writeRight, executeRight: executeRight, fixed: fixed,
@@ -1036,24 +1059,39 @@ public struct MemorySyncCalls<C: MemoryCallContext>: CallProvider {
     // handle; map stores the effective write/execute authority it validated.
     guard base <= UInt64.max - length else { return memoryCallError(1) }
     let end = base + length
-    var denied = false
+    var failure: UInt32 = 0
     context.withCallerSpace { space in
       var cursor = base
-      while cursor < end && !denied {
-        guard let info = space.queryMapping(cursor) else { return }
-        if protection != .none && !info.readRight { denied = true }
-        if protection == .readWrite && !info.writeRight { denied = true }
-        if protection == .readExecute && !info.executeRight { denied = true }
+      while cursor < end && failure == 0 {
+        guard let info = space.queryMapping(cursor) else {
+          failure = 20
+          return
+        }
+        if (protection != .none && !info.readRight)
+          || (protection == .readWrite && !info.writeRight)
+          || (protection == .readExecute && !info.executeRight)
+        {
+          failure = 4
+          return
+        }
+        guard let allowed = self.objectAllowsProtection(info.object, protection: protection) else {
+          failure = 90
+          return
+        }
+        guard allowed else {
+          failure = 4
+          return
+        }
         cursor = info.base + info.size
       }
     }
-    if denied { return memoryCallError(4) }
+    if failure != 0 { return memoryCallError(failure) }
     let changed = context.withCallerSpace {
       $0.protectRange(
         base: base, size: length, protection: protection,
         space: self.context.memory.objects)
     }
-    return changed ? CallResult(status: 0) : memoryCallError(20)
+    return changed ? CallResult(status: 0) : memoryCallError(30)
   }
 
   private func commit(_ words: UnsafeBufferPointer<UInt64>, commit: Bool) -> CallResult {

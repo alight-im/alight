@@ -106,6 +106,35 @@ final class ObjectPropertyTests: XCTestCase {
     XCTAssertEqual(field64(out, 24), 0)
   }
 
+  func testThreadInfoSurvivesOwningProcessRetirement() throws {
+    let kernel = try boot()
+    defer { kernel.shutdown() }
+    let owner = kernel.createKernelProcess(name: "info-owner")
+    let observer = kernel.createKernelProcess(name: "info-observer")
+    let seeded = try XCTUnwrap(seedThread(kernel, owner))
+    let processKoid = try XCTUnwrap(kernel.state.lock.withLock {
+      kernel.state.processes[owner]?.processHeader.pointee.koid
+    })
+    let observerHandle = try XCTUnwrap(kernel.state.lock.withLock { () -> UInt64? in
+      guard let record = kernel.state.processes[observer],
+        let thread = kernel.state.threadObjects[seeded.thread] else { return nil }
+      guard case .installed(let handle) = record.withHandlesWriter({ table in
+        table.install(UnsafePointer(thread.header), rights: TarwinRights.defaultCreated)
+      }) else { return nil }
+      return handle
+    })
+    XCTAssertEqual(call(kernel, owner, TarwinCall.threadKill, [seeded.handle]).status, 0)
+    XCTAssertNil(kernel.state.lock.withLock { kernel.state.processes[owner] })
+
+    let out = try XCTUnwrap(kernel.allocateKernelBuffer(process: observer, count: 48))
+    let result = call(kernel, observer, TarwinCall.objectInfo,
+      [observerHandle, UInt64(TarwinKind.thread), 1, out.address, 48])
+    XCTAssertEqual(result.status, 0)
+    XCTAssertEqual(field64(out, 0), seeded.thread)
+    XCTAssertEqual(field64(out, 8), processKoid)
+    XCTAssertEqual(field32(out, 16), 3)
+  }
+
   func testMemoryInfoComesFromTheLaneComposition() throws {
     let kernel = try boot()
     defer { kernel.shutdown() }

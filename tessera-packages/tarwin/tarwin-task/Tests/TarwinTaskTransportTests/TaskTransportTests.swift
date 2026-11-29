@@ -150,8 +150,18 @@ import Testing
   let registers = InlineArray<31, UInt64>(repeating: 0)
   #expect(try send(.setThreadState(id: 1, state: TaskThreadState(
     registers: registers, stack: stack, pc: code, cpsr: 0))) == KERN_SUCCESS)
+  let identity = try child.threadIdentity(id: 1).get()
+  let before = try child.threadCpuTime(kernelThreadID: identity).get()
   #expect(try send(.resumeThread(id: 1)) == KERN_SUCCESS)
+  var observed = before
+  let deadline = DispatchTime.now() + .seconds(2)
+  while observed == before && DispatchTime.now() < deadline {
+    usleep(1_000)
+    observed = try child.threadCpuTime(kernelThreadID: identity).get()
+  }
+  #expect(observed > before)
   #expect(try send(.suspendThread(id: 1)) == KERN_SUCCESS)
+  #expect(try child.threadCpuTime(kernelThreadID: identity).get() >= observed)
   #expect(try send(.unmap(address: data, length: length)) == KERN_SUCCESS)
   #expect(try send(.terminate) == KERN_SUCCESS)
   var status: Int32 = -1
@@ -318,6 +328,13 @@ import Testing
   #expect(first != 0 && second != 0 && first != second)
   #expect(try task.threadIdentity(id: 1).get() == first)
   #expect(try task.threadIdentity(id: 2).get() == second)
+  let firstTime = try task.threadCpuTime(kernelThreadID: first).get()
+  let secondTime = try task.threadCpuTime(kernelThreadID: second).get()
+  #expect(try task.threadCpuTime(kernelThreadID: first).get() == firstTime)
+  #expect(try task.threadCpuTime(kernelThreadID: second).get() == secondTime)
+  #expect(throws: TaskTransportError.mach(KERN_NOT_FOUND)) {
+    try task.threadCpuTime(kernelThreadID: .max).get()
+  }
 }
 
 @Test func liveMemoryTransfersHonorCopyOnWriteAndReturnRangeErrors() throws {

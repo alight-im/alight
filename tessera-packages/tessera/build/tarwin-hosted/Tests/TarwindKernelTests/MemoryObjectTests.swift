@@ -711,6 +711,34 @@ final class MemoryObjectTests: XCTestCase {
       [memory, UInt64(TarwinKind.memory), 2, out.address, 48]).code, 10)
   }
 
+  func testSealedMemoryProtectionDenial() throws {
+    let kernel = try boot()
+    defer { kernel.shutdown() }
+    let process = kernel.createKernelProcess(name: "memory-sealed-protection")
+    let source = call(kernel, process, TarwinCall.memoryCreate, [page, 0])
+    XCTAssertEqual(source.code, 0)
+    let floor = UInt64(1) << 43
+    let mapped = call(kernel, process, TarwinCall.memoryMap, [source.first, 0, page, 1, 0, floor])
+    XCTAssertEqual(mapped.code, 0)
+    try kernel.state.lock.withLock {
+      let koid = try XCTUnwrap(kernel.state.memoryOwners.first { $0.value == process }?.key)
+      let object = try XCTUnwrap(kernel.state.memoryComposition.object(forKoid: koid))
+      XCTAssertTrue(kernel.state.memoryComposition.objects.seal(object))
+    }
+    XCTAssertEqual(call(kernel, process, TarwinCall.memoryProtect, [mapped.first, page, 3]).code, 4)
+    XCTAssertEqual(call(kernel, process, TarwinCall.memoryMap,
+      [source.first, 0, page, 3, 0, floor + 8 * page]).code, 4)
+    let reservation = call(kernel, process, TarwinCall.memoryReserve, [page, page, floor + 16 * page])
+    XCTAssertEqual(reservation.code, 0)
+    XCTAssertEqual(call(kernel, process, TarwinCall.memoryMap,
+      [source.first, 0, page, 3, 1, reservation.first]).code, 4)
+    XCTAssertEqual(call(kernel, process, TarwinCall.memoryMap,
+      [source.first, 0, page, 3, 2, floor + 24 * page]).code, 0)
+    let out = try XCTUnwrap(kernel.allocateKernelBuffer(process: process, count: 56))
+    XCTAssertEqual(call(kernel, process, TarwinCall.memoryQuery, [mapped.first, out.address, 56]).code, 0)
+    out.withUnsafeMutableBytes { XCTAssertEqual($0.load(fromByteOffset: 16, as: UInt32.self), 1) }
+  }
+
   func testMapValidationAndRights() throws {
     let kernel = try boot()
     defer { kernel.shutdown() }

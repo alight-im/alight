@@ -1,6 +1,6 @@
 #if !os(macOS)
 import TarwinTaskProtocol
-import TarwinTaskTransport
+@testable import TarwinTaskTransport
 import Testing
 
 @Test func linuxTransportSurfaceFailsClosedAsUnsupported() {
@@ -15,5 +15,7 @@ import Testing
   } else {
     Issue.record("unsupported check-in did not fail closed")
   }
+  let task = SpawnedTask(pid: 1, ports: KernelTaskPorts(commandSend: 0, gateReceive: 0, taskControl: 0))
+  #expect(task.threadCpuTime(kernelThreadID: 1) == .failure(.unsupported))
 }
 #endif
