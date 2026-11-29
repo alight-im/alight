@@ -122,6 +122,9 @@ public final class NetWorker {
     keepAliveParams[koid] = nil
     pendingOptions[koid] = nil
     dscpMarks[koid] = nil
+    datagramReceiveBuffers[koid] = nil
+    datagramSendBuffers[koid] = nil
+    receiveErrorQueueEndpoints.remove(koid)
     broadcastEndpoints.remove(koid)
     reuseEndpoints.remove(koid)
     for (key, holder) in boundPorts where holder == koid {
@@ -778,6 +781,17 @@ public final class NetWorker {
         koid: koid, binding: binding, interface: interface, epoch: epoch,
         packets: packets, bytes: bytes)
     else { return .invalidTuple }
+    if let receiveBytes = datagramReceiveBuffers[koid] {
+      mailbox.setReceiveBufferBytes(Int(receiveBytes))
+    } else {
+      datagramReceiveBuffers[koid] = UInt32(bytes)
+    }
+    if let sendBytes = datagramSendBuffers[koid] {
+      mailbox.egress.byteLimit = Int(sendBytes)
+    } else {
+      datagramSendBuffers[koid] = UInt32(bytes)
+    }
+    mailbox.receiveErrorQueue = receiveErrorQueueEndpoints.contains(koid)
     pump.addMailbox(mailbox)
     boundTuples[koid] = (local, port)
     claimPort(koid, local: local, port: port)
@@ -810,6 +824,14 @@ public final class NetWorker {
       ? destination[0] & 0xf0 == 224
       : destination.count == 16 && destination[0] == 0xff
     let effectiveHops = multicast ? mailbox.binding.multicastTtl : hops
+    let wireBytes = payload.count + (local.count == 4 ? 28 : 48)
+    // Copy-mode UDP hands the encoded packet onward immediately, so the
+    // endpoint send buffer has no post-handoff occupancy here; it still is
+    // the endpoint's packet-memory budget, and a datagram which can never
+    // fit that budget is invalid rather than silently lossy.
+    guard wireBytes <= mailbox.egress.byteLimit - mailbox.egress.bytes else {
+      return .invalidTuple
+    }
     let route = UdpRoute(
       family: local.count == 4 ? .v4 : .v6, source: local, destination: destination,
       sourcePort: mailbox.binding.port, destinationPort: destinationPort, hops: effectiveHops,
@@ -839,6 +861,11 @@ public final class NetWorker {
     if destination == [255, 255, 255, 255], !broadcastEndpoints.contains(koid) {
       return .denied
     }
+    let pending = mailbox.corked?.payload.count ?? 0
+    let headerBytes = mailbox.binding.family == .v4 ? 28 : 48
+    guard pending + payload.count + headerBytes
+      <= mailbox.egress.byteLimit - mailbox.egress.bytes
+    else { return .invalidTuple }
     let cork = mailbox.applyCork(
       destination: destination, port: destinationPort, chunk: payload, more: more)
     guard cork.error == 0 else { return .invalidTuple }
@@ -963,21 +990,56 @@ public final class NetWorker {
     timestampEndpoints.contains(koid)
   }
 
-  /// §15.2 ReceiveErrorQueue toggle for datagram endpoints. Disabling
-  /// purges a queued transient extended error; fatal errors are independent
-  /// of the option and survive, matching Linux IP_RECVERR's split.
+  /// §15.2 datagram queue byte budgets. They are endpoint state from
+  /// creation onward, so setting them before bind survives the bind; a live
+  /// shrink never drops already queued traffic, it only refuses new admission
+  /// or egress until the older traffic drains.
+  private var datagramReceiveBuffers: [UInt64: UInt32] = [:]
+  private var datagramSendBuffers: [UInt64: UInt32] = [:]
+
+  @discardableResult
+  public func setDatagramBuffer(_ koid: UInt64, receive: Bool, bytes: UInt32) -> Bool {
+    guard endpoints[koid] != nil, endpointProtocol(koid) == 1,
+      bytes <= 16 * 1024 * 1024
+    else { return false }
+    if receive {
+      datagramReceiveBuffers[koid] = bytes
+      pumpMailbox(koid)?.setReceiveBufferBytes(Int(bytes))
+    } else {
+      datagramSendBuffers[koid] = bytes
+      pumpMailbox(koid)?.egress.byteLimit = Int(bytes)
+    }
+    return true
+  }
+
+  public func datagramBuffer(_ koid: UInt64, receive: Bool) -> UInt32? {
+    guard endpoints[koid] != nil, endpointProtocol(koid) == 1 else { return nil }
+    // Absence means the endpoint-standard default; bind records a nonstandard
+    // composition budget when no explicit pre-bind option replaced it.
+    return (receive ? datagramReceiveBuffers[koid] : datagramSendBuffers[koid]) ?? 1 << 20
+  }
+
+  /// §15.2 ReceiveErrorQueue toggle for datagram endpoints. Like the buffer
+  /// budgets it is endpoint state from creation onward. Disabling purges a
+  /// queued transient extended error; fatal errors are independent of the
+  /// option and survive, matching Linux IP_RECVERR's split.
+  private var receiveErrorQueueEndpoints: Set<UInt64> = []
+
   @discardableResult
   public func setReceiveErrorQueue(_ koid: UInt64, _ enabled: Bool) -> Bool {
-    guard let mailbox = pumpMailbox(koid) else { return false }
-    mailbox.receiveErrorQueue = enabled
-    if !enabled, mailbox.icmpError?.extended == true {
-      _ = mailbox.takeIcmpError()
+    guard endpoints[koid] != nil, endpointProtocol(koid) == 1 else { return false }
+    if enabled { receiveErrorQueueEndpoints.insert(koid) } else { receiveErrorQueueEndpoints.remove(koid) }
+    if let mailbox = pumpMailbox(koid) {
+      mailbox.receiveErrorQueue = enabled
+      if !enabled, mailbox.icmpError?.extended == true {
+        _ = mailbox.takeIcmpError()
+      }
     }
     return true
   }
 
   public func receiveErrorQueue(_ koid: UInt64) -> Bool {
-    pumpMailbox(koid)?.receiveErrorQueue ?? false
+    receiveErrorQueueEndpoints.contains(koid)
   }
 
   /// Live mailbox accessor for the receive seam — EndpointReceive

@@ -226,6 +226,29 @@ public struct HandleTable: ~Copyable {
     return .allowed
   }
 
+  /// Kernel-authority move for launcher startup assembly. Unlike a user
+  /// Channel.write this does not require Transfer: the narrowed rights are the
+  /// child's authority, while the Launcher's act of installation is not a
+  /// user-initiated transfer. Handles are still validated, unique and consumed
+  /// exactly once under the writer lock.
+  public mutating func moveForKernel(
+    _ names: UnsafeBufferPointer<UInt64>,
+    invalidate: (UInt64) -> Void = { _ in },
+    take: (consuming ObjectGrant) -> Void
+  ) -> HandleCheck {
+    guard names.count <= 64 else { return .invalidHandle }
+    for i in names.indices {
+      guard live(names[i]) != nil else { return .invalidHandle }
+      for j in 0..<i where names[i] == names[j] { return .invalidHandle }
+    }
+    for name in names {
+      let grant = remove(live(name)!, index: Int(handleIndex(name)))
+      invalidate(name)
+      take(grant)
+    }
+    return .allowed
+  }
+
   public mutating func drain(
     invalidate: (UInt64) -> Void = { _ in }, retire: (UnsafePointer<ObjectHeader>) -> Void
   ) {

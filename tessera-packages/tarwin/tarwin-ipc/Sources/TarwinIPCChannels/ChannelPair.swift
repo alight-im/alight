@@ -116,9 +116,10 @@ public struct ChannelPair: ~Copyable {
         case .installed(let name) = table.install(b, rights: 1 << 2)
       else { return nil }
       // Preload happens before either end is published: no waiter can exist.
-      let result = send(
-        from: .a, bytes, names: names, table: &staging,
-        invalidate: invalidate, retire: retire, notify: { _ in })
+      let result = toB.writeKernel(
+        bytes, names: names, from: &staging,
+        invalidate: invalidate, retire: retire)
+      refresh { _ in }
       guard result == .ok else {
         _ = table.close(name, retire: retire)
         return nil

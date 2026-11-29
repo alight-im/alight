@@ -133,8 +133,16 @@ public struct DatagramSend: ~Copyable {
             if accepted == 0 { err = 64 }
             break
           }
+          let chunk = m.payloadBytes()
+          let pending = box.corked?.payload.count ?? 0
+          let headerBytes = width == 4 ? 28 : 48
+          guard pending + chunk.count + headerBytes <= box.egress.byteLimit - box.egress.bytes
+          else {
+            if accepted == 0 { err = 6 }
+            break
+          }
           let applied = box.applyCork(
-            destination: peer.address, port: peer.port, chunk: m.payloadBytes(), more: true)
+            destination: peer.address, port: peer.port, chunk: chunk, more: true)
           guard applied.error == 0 else {
             if accepted == 0 { err = 1 }
             break

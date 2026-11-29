@@ -928,6 +928,22 @@ public struct EndpointSyncCalls<C: EndpointCallContext>: CallProvider {
         return CallResult()
       }
     }
+    if words[1] == 5 || words[1] == 6 {
+      // ReceiveBuffer/SendBuffer: u32 byte budgets on datagram endpoints.
+      guard let raw = context.copyIn(address: words[2], bytes: Int(words[3])), raw.count >= 4
+      else { return endpointCallError(1) }
+      let value = UInt32(raw[0]) | UInt32(raw[1]) << 8 | UInt32(raw[2]) << 16
+        | UInt32(raw[3]) << 24
+      guard value <= 16 * 1024 * 1024 else { return endpointCallError(1) }
+      let worker = context.worker
+      return withEndpoint(words[0], need: 512) { koid in
+        // Stream buffer resizing is meaningful in sockets but unsupported by
+        // this fixed-window backend; it is not merely the wrong object state.
+        guard worker.endpointProtocol(koid) == 1 else { return endpointCallError(10) }
+        return worker.setDatagramBuffer(koid, receive: words[1] == 5, bytes: value)
+          ? CallResult() : endpointCallError(2)
+      }
+    }
     if words[1] == 19 {
       // ReceiveErrorQueue: u32 boolean on datagram endpoints.
       guard let raw = context.copyIn(address: words[2], bytes: Int(words[3])), raw.count >= 4
@@ -935,7 +951,7 @@ public struct EndpointSyncCalls<C: EndpointCallContext>: CallProvider {
       let enabled = raw[0] != 0 || raw[1] != 0 || raw[2] != 0 || raw[3] != 0
       let worker = context.worker
       return withEndpoint(words[0], need: 512) { koid in
-        guard case .datagram? = worker.binding(of: koid) else { return endpointCallError(23) }
+        guard worker.endpointProtocol(koid) == 1 else { return endpointCallError(23) }
         return worker.setReceiveErrorQueue(koid, enabled) ? CallResult() : endpointCallError(2)
       }
     }
@@ -999,8 +1015,13 @@ public struct EndpointSyncCalls<C: EndpointCallContext>: CallProvider {
         encoded = u32le(mailbox.binding.multicastLoop ? 1 : 0)
       case 15:
         encoded = u32le(worker.receiveTimestamps(koid) ? 1 : 0)
+      case 5, 6:
+        guard worker.endpointProtocol(koid) == 1 else { return endpointCallError(10) }
+        guard let bytes = worker.datagramBuffer(koid, receive: words[1] == 5)
+        else { return endpointCallError(2) }
+        encoded = u32le(bytes)
       case 19:
-        guard case .datagram? = worker.binding(of: koid) else { return endpointCallError(23) }
+        guard worker.endpointProtocol(koid) == 1 else { return endpointCallError(23) }
         encoded = u32le(worker.receiveErrorQueue(koid) ? 1 : 0)
       case 1, 2, 3, 4:
         guard let value = worker.keepAliveKnob(koid, knob: UInt32(words[1]))
