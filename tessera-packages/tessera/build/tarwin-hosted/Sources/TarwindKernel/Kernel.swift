@@ -43,7 +43,7 @@ final class KernelState: @unchecked Sendable {
   var eventObjects: [UInt64: UnsafeMutablePointer<EventEndpoints>] = [:]
   var channelObjects: [UInt64: UnsafeMutablePointer<ChannelPair>] = [:]
   var portObjects: [UInt64: UnsafeMutablePointer<PortObject>] = [:]
-  var threadObjects: [UInt64: UnsafeMutablePointer<ObjectHeader>] = [:]
+  var threadObjects: [UInt64: HostedThreadRegistration] = [:]
   let networkWorker: NetWorker
   var headers: [UnsafeMutablePointer<ObjectHeader>] = []
   var pending: [TarwindContinuationID: PendingCall] = [:]
@@ -212,7 +212,32 @@ final class KernelState: @unchecked Sendable {
       if let port = portObjects.removeValue(forKey: object.pointee.koid) {
         port.pointee.withQueue(notify: { _ in }) { $0.close() }
       }
+      let deadThreads = threadObjects.filter {
+        $0.value.header.pointee.koid == object.pointee.koid
+      }.map { $0.key }
+      for thread in deadThreads { threadObjects.removeValue(forKey: thread) }
     }
+  }
+
+  /// Complete a safe-thread-exit transition while the kernel lock is already
+  /// held. The hosted task first stops the machine thread; only then are the
+  /// scheduler slot, termination signal and kernel-owned object reference
+  /// released. User handles keep the object alive for inspection.
+  func exitThread(_ thread: UInt64, code: Int64) {
+    guard thread != 0, let registration = threadObjects[thread], !registration.terminated,
+      let process = processes[registration.process], let hosted = process.hosted
+    else { return }
+    let stopped = hosted.terminateThread(threadID: thread) { sites, threads in
+      hooks?.enroll(registration.process, sites, threads)
+    }
+    guard stopped else { return }
+    _ = scheduler.remove(thread, now: now().monotonic)
+    registration.terminated = true
+    registration.exitCode = code
+    let header = registration.header
+    _ = header.pointee.updateSignals(clear: 0, set: TarwinSignal.terminated)
+    notify(UnsafePointer(header))
+    if header.pointee.release() == .destroy { retired.append(UnsafePointer(header)) }
   }
 
   func fault(process: TarwindProcessID, kind: HostException.Kind, code: UInt64, address: UInt64, pc: UInt64) {

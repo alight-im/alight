@@ -138,7 +138,7 @@ extension KernelState {
     guard let process = processes[wait.process],
       let address = wait.completionAddress, let capacity = wait.completionCapacity
     else { return failure(2) }
-    let context = CallContext(state: self, process: process, id: wait.process, slot: wait.ticket.slot)
+    let context = CallContext(state: self, process: process, id: wait.process, threadID: 0, slot: wait.ticket.slot)
     var space = context
     var memory = context
     var scheduler = context

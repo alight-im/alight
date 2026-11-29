@@ -35,9 +35,10 @@ public struct TarwindContinuationID: Hashable, Sendable {
 public struct TarwinCallRegisters {
   public var number: UInt64
   public var arguments: CallRegisters
+  public let threadID: TarwinThreadID
   public private(set) var result = CallResult()
-  public init(number: UInt64, arguments: CallRegisters = CallRegisters()) {
-    self.number = number; self.arguments = arguments
+  public init(number: UInt64, arguments: CallRegisters = CallRegisters(), threadID: TarwinThreadID = 0) {
+    self.number = number; self.arguments = arguments; self.threadID = threadID
   }
   mutating func complete(_ result: CallResult) {
     self.result = result
