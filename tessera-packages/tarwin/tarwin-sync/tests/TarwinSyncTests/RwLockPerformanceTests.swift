@@ -25,7 +25,7 @@ final class RwLockPerformanceTests: XCTestCase {
       waiters.deinitialize()
       waiters.deallocate()
     }
-    guard let lock = KernelRwLock(state: state, readers: readers, waiters: waiters) else {
+    guard var lock = KernelRwLock(state: state, readers: readers, waiters: waiters) else {
       return XCTFail("rwlock setup")
     }
 
@@ -38,20 +38,24 @@ final class RwLockPerformanceTests: XCTestCase {
     }
 
     var failed = false
-    measure {
-      for round in 0..<512 {
-        let old = owner
-        var next: UInt64 = 0
-        if lock.unlockWrite(thread: old, wake: { next = $0.thread }) != .handedOff || next == 0 {
-          failed = true
-          continue
-        }
-        owner = next
-        guard case .queued = lock.writeLock(
-          thread: old, context: UInt64(10_000 + round), precedence: 5)
-        else {
-          failed = true
-          continue
+    // `measure` escapes its closure, so capture a copyable pointer to the
+    // noncopyable lock rather than the lock itself.
+    withUnsafeMutablePointer(to: &lock) { lockPointer in
+      measure {
+        for round in 0..<512 {
+          let old = owner
+          var next: UInt64 = 0
+          if lockPointer.pointee.unlockWrite(thread: old, wake: { next = $0.thread }) != .handedOff || next == 0 {
+            failed = true
+            continue
+          }
+          owner = next
+          guard case .queued = lockPointer.pointee.writeLock(
+            thread: old, context: UInt64(10_000 + round), precedence: 5)
+          else {
+            failed = true
+            continue
+          }
         }
       }
     }
@@ -78,7 +82,7 @@ final class RwLockPerformanceTests: XCTestCase {
       waiters.deinitialize()
       waiters.deallocate()
     }
-    guard let lock = KernelRwLock(state: state, readers: readers, waiters: waiters) else {
+    guard var lock = KernelRwLock(state: state, readers: readers, waiters: waiters) else {
       return XCTFail("rwlock reader benchmark setup")
     }
     var active: [UInt64] = []
@@ -91,19 +95,21 @@ final class RwLockPerformanceTests: XCTestCase {
 
     var random: UInt64 = 0x243F_6A88_85A3_08D3
     var failed = false
-    measure {
-      for _ in 0..<1024 {
-        random ^= random << 13
-        random ^= random >> 7
-        random ^= random << 17
-        let index = Int(random % UInt64(active.count))
-        let thread = active[index]
-        if lock.unlockRead(thread: thread) != .unlocked {
-          failed = true
-          continue
-        }
-        if lock.readLock(thread: thread, context: thread &+ 1000, precedence: 4) != .acquired {
-          failed = true
+    withUnsafeMutablePointer(to: &lock) { lockPointer in
+      measure {
+        for _ in 0..<1024 {
+          random ^= random << 13
+          random ^= random >> 7
+          random ^= random << 17
+          let index = Int(random % UInt64(active.count))
+          let thread = active[index]
+          if lockPointer.pointee.unlockRead(thread: thread) != .unlocked {
+            failed = true
+            continue
+          }
+          if lockPointer.pointee.readLock(thread: thread, context: thread &+ 1000, precedence: 4) != .acquired {
+            failed = true
+          }
         }
       }
     }

@@ -10,11 +10,15 @@ final class EpochPerformanceTests: XCTestCase {
   /// same with a slot for each of the 4,096 CPUs of §32 as with one.
   func testReadBenchmarkWithASlotForEveryCPU() {
     let slots = EpochSlots(4096)
-    let epoch = EpochDomain(slots: slots.buffer)!
+    var epoch = EpochDomain(slots: slots.buffer)!
     var entered = 0
-    measure {
-      for i in 0..<1_000_000 {
-        epoch.withRead(slot: i & 4095) { entered &+= 1 }
+    // `measure` escapes its closure, so capture a copyable pointer to the
+    // noncopyable epoch rather than the epoch itself.
+    withUnsafeMutablePointer(to: &epoch) { epochPointer in
+      measure {
+        for i in 0..<1_000_000 {
+          epochPointer.pointee.withRead(slot: i & 4095) { entered &+= 1 }
+        }
       }
     }
     XCTAssertEqual(entered % 1_000_000, 0)
@@ -55,12 +59,14 @@ final class EpochPerformanceTests: XCTestCase {
   /// A grace period is one scan of the slots, whatever was retired.
   func testGracePeriodBenchmarkWithASlotForEveryCPU() {
     let slots = EpochSlots(4096)
-    let epoch = EpochDomain(slots: slots.buffer)!
+    var epoch = EpochDomain(slots: slots.buffer)!
     var finished = 0
-    measure {
-      for _ in 0..<2_000 {
-        guard let ticket = epoch.beginGracePeriod() else { continue }
-        if epoch.finishGracePeriod(ticket) { finished += 1 }
+    withUnsafeMutablePointer(to: &epoch) { epochPointer in
+      measure {
+        for _ in 0..<2_000 {
+          guard let ticket = epochPointer.pointee.beginGracePeriod() else { continue }
+          if epochPointer.pointee.finishGracePeriod(ticket) { finished += 1 }
+        }
       }
     }
     XCTAssertEqual(finished % 2_000, 0)
