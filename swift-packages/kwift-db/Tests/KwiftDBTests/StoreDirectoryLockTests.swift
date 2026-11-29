@@ -15,5 +15,7 @@ struct StoreDirectoryLockTests {
     let first = try Database(directory: root)
     #expect(throws: KwiftDBError.self) { _ = try Database(directory: root) }
     try await first.close()
+    let reopened = try Database(directory: root)
+    try await reopened.close()
   }
 }
