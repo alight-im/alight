@@ -53,28 +53,45 @@ enum PrivatePayload {
   case deallocate(lba: UInt64, blocks: UInt32)
 }
 struct Done { let token: UInt64, status: UInt16, result: UInt32 }
+@usableFromInline internal let defaultNVMeCommandTimeoutNs: UInt64 = 5_000_000_000
 struct Queue: ~Copyable {
   let id: Int, depth: Int, sq: UInt64, cq: UInt64, db: UInt64, stride: UInt64
   private var tail = 0, sqHead = 0, head = 0, phase: UInt32 = 1, next: UInt16 = 0
-  private var live: [UInt16: (token: UInt64, fetchedAfter: UInt64, list: UInt64?)] = [:]
-  private let listPages: [UInt64]
+  private var live: [UInt16: (
+    token: UInt64, fetchedAfter: UInt64, list: UInt64?, submittedAt: UInt64
+  )] = [:]
+  private let listPages: [UInt64], commandTimeoutNs: UInt64
   private var issued: UInt64 = 0, fetched: UInt64 = 0
   private(set) var poisoned = false
+  private(set) var timedOut = false
   var idle: Bool { live.isEmpty }
-  init(id: Int, depth: Int, sq: UInt64, cq: UInt64, stride: UInt64, lists: [UInt64] = []) {
+  init(
+    id: Int, depth: Int, sq: UInt64, cq: UInt64, stride: UInt64, lists: [UInt64] = [],
+    commandTimeoutNs: UInt64 = defaultNVMeCommandTimeoutNs
+  ) {
     self.id = id
     self.depth = depth
     self.sq = sq
     self.cq = cq
     self.stride = stride
+    self.commandTimeoutNs = commandTimeoutNs
     listPages = lists
     db = 0x1000 + UInt64(2 * id) * stride
+  }
+  private func expired(_ io: any NVMeAccess) -> Bool {
+    let now = io.nowNs()
+    return live.values.contains { now &- $0.submittedAt >= commandTimeoutNs }
   }
   mutating func submit(
     _ cmd: Command, _ token: UInt64, _ io: any NVMeAccess,
     payload: PrivatePayload = .none
   ) throws {
     guard !poisoned else { throw NVMeError.protocolFault }
+    guard !timedOut else { throw NVMeError.timeout }
+    if expired(io) {
+      timedOut = true
+      throw NVMeError.timeout
+    }
     let new = (tail + 1) % depth
     guard new != sqHead, issued != .max, live.count < depth - 1,
       !live.values.contains(where: { $0.token == token })
@@ -134,16 +151,25 @@ struct Queue: ~Copyable {
       io.store(entry + UInt64(i * 4), v)
     }
     issued += 1
-    live[cid] = (token, issued, list)
     tail = new
     io.release()
     io.setRegister(db, UInt32(tail))
+    live[cid] = (token, issued, list, io.nowNs())
   }
   mutating func poll(_ io: any NVMeAccess) throws -> Done? {
     guard !poisoned else { throw NVMeError.protocolFault }
+    guard !timedOut else { throw NVMeError.timeout }
     let entry = cq + UInt64(head * 16)
     let last = io.load(entry + 12)
-    guard (last >> 16) & 1 == phase else { return nil }
+    guard (last >> 16) & 1 == phase else {
+      // Completion evidence observed at the queue wins the race with a
+      // deadline expiring while the driver was not looking at it.
+      if expired(io) {
+        timedOut = true
+        throw NVMeError.timeout
+      }
+      return nil
+    }
     io.acquire()
     let sqInfo = io.load(entry + 8)
     let new = Int(sqInfo & 0xffff)
