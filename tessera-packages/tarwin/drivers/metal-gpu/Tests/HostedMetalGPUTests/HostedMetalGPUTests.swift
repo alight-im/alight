@@ -201,6 +201,76 @@ final class HostedMetalGPUTests: XCTestCase {
   }
 
   @MainActor
+  func testOutputBackingRecyclesOnlyAfterReplacementLatch() async throws {
+    let device = try XCTUnwrap(MTLCreateSystemDefaultDevice())
+    let accounting = Accounting()
+    let gpu = try XCTUnwrap(HostedMetalGPU(device: device, accounting: accounting))
+    let sink = KernelFence()
+    defer { sink.close() }
+    let (grant, _) = try XCTUnwrap(gpu.register(
+      client: 3, context: 4, compositor: 7, epoch: 9, surface: 5, width: 8, height: 8, fence: sink))
+    let mode = try XCTUnwrap(
+      HostedOutputMode(output: 1, generation: 1, width: 16, height: 16, scale: 1, refreshHz: 60))
+    XCTAssertTrue(gpu.configure(mode, compositor: 7))
+    var lane = MetalPresentationLane(grant)
+
+    func present(_ index: UInt64, acknowledge: Bool = true) async throws -> HostedOutputFrame? {
+      let now = index * 10
+      let deadline = now + 5
+      let command = try XCTUnwrap(lane.present(
+        by: 3, epoch: 9, now: now, deadline: deadline, operation: .clear(0xff20_40a0),
+        canRead: { _ in false },
+        submit: { gpu.submit($0, client: 3, context: 4, surface: 5, now: now, deadline: deadline) }))
+      let render = try await poll { gpu.pollRenders().first }
+      XCTAssertEqual(render.phase, .rendered)
+      XCTAssertTrue(lane.complete(render.bytes))
+      XCTAssertTrue(gpu.compose(
+        output: 1, generation: 1, compositor: 7,
+        placements: [HostedPlacement(client: 3, command: command, x: 0, y: 0)]))
+      let copy = try await poll { gpu.collect(output: 1) }
+      XCTAssertEqual(copy.receipts.map(\.phase), [.released])
+      XCTAssertTrue(lane.complete(try XCTUnwrap(copy.receipts.first).bytes))
+      let frame = try XCTUnwrap(copy.frame)
+      if acknowledge {
+        XCTAssertTrue(gpu.finishPresentation(.presented(frame.id, time: Double(index))))
+      }
+      return frame
+    }
+
+    let firstFrame = try await present(1)
+    let first = try XCTUnwrap(firstFrame)
+    let secondFrame = try await present(2, acknowledge: false)
+    let second = try XCTUnwrap(secondFrame)
+    XCTAssertTrue(first.surface !== second.surface)
+    let probeSink = KernelFence()
+    defer { probeSink.close() }
+    let (probeGrant, _) = try XCTUnwrap(gpu.register(
+      client: 3, context: 4, compositor: 7, epoch: 9, surface: 6, width: 8, height: 8,
+      fence: probeSink))
+    var probe = MetalPresentationLane(probeGrant)
+    let blockedCommand = try XCTUnwrap(probe.present(
+      by: 3, epoch: 9, now: 30, deadline: 35, operation: .clear(0xff20_40a0),
+      canRead: { _ in false },
+      submit: { gpu.submit($0, client: 3, context: 4, surface: 6, now: 30, deadline: 35) }))
+    let blockedRender = try await poll { gpu.pollRenders().first }
+    XCTAssertEqual(blockedRender.phase, .rendered)
+    XCTAssertTrue(probe.complete(blockedRender.bytes))
+    XCTAssertFalse(gpu.compose(
+      output: 1, generation: 1, compositor: 7,
+      placements: [HostedPlacement(client: 3, command: blockedCommand, x: 0, y: 0)]))
+    probe.revoke()
+    XCTAssertTrue(gpu.retireSurface(client: 3, context: 4, surface: 6, epoch: 9))
+    XCTAssertTrue(gpu.finishPresentation(.presented(second.id, time: 2)))
+    let thirdFrame = try await present(4)
+    let third = try XCTUnwrap(thirdFrame)
+    XCTAssertTrue(first.surface === third.surface)
+    let fourthFrame = try await present(5)
+    let fourth = try XCTUnwrap(fourthFrame)
+    XCTAssertTrue(second.surface === fourth.surface)
+    withExtendedLifetime([first, second, third, fourth]) {}
+  }
+
+  @MainActor
   func testHostImportCopiesCPUBytesAndReleasesBeforePresentation() async throws {
     let device = try XCTUnwrap(MTLCreateSystemDefaultDevice())
     let accounting = Accounting()

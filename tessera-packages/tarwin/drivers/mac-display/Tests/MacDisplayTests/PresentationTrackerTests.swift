@@ -56,6 +56,8 @@ final class PresentationTrackerTests: XCTestCase {
     staleEvents.send(.drawablePresented(time: 53))
     XCTAssertEqual(tracker.inFlight, current)
     currentEvents.send(.drawablePresented(time: 54))
+    XCTAssertEqual(acknowledgments.count, 4)
+    currentEvents.send(.blitCompleted(success: true))
     XCTAssertEqual(acknowledgments, [
       .presented(frame, time: 50), .discarded(missed), .discarded(failed),
       .discarded(stale), .presented(current, time: 54),
