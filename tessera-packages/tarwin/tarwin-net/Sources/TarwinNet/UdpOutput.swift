@@ -51,17 +51,20 @@ public func udpOutput(_ route: UdpRoute, _ payload: [UInt8]) -> OutputResult {
   var bytes = [UInt8](repeating: 0, count: ip + 8)
   bytes.append(contentsOf: payload)
   var start: Int = 8
+  // DSCP is the upper six bits of the traffic class; UDP has no ECN
+  // machinery here, so the low two bits remain zero.
+  let trafficClass = route.dscp << 2
   if v4 {
     bytes[0] = 0x45
-    bytes[1] = route.dscp << 2
+    bytes[1] = trafficClass
     putWord(&bytes, 2, UInt32(total))
     bytes[6] = 0x40
     bytes[8] = route.hops
     bytes[9] = 17
     start = 12
   } else {
-    bytes[0] = 0x60 | (route.dscp >> 4)
-    bytes[1] = route.dscp << 4
+    bytes[0] = 0x60 | (trafficClass >> 4)
+    bytes[1] = (trafficClass & 0x0f) << 4
     putWord(&bytes, 4, UInt32(udp))
     bytes[6] = 17
     bytes[7] = route.hops

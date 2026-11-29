@@ -1,11 +1,17 @@
 /// An established route is supplied by the network policy/route owner. It
 /// reserves the source port and prevents reuse of a live or TIME-WAIT tuple.
 public struct TcpPath: Equatable {
-  public let local: [UInt8], remote: [UInt8], localPort: UInt16, remotePort: UInt16, mtu: Int,
-    hops: UInt8
+  public let local: [UInt8], remote: [UInt8], localPort: UInt16, remotePort: UInt16, mtu: Int
+  /// Endpoint-controlled emission fields. They are mutable because Ttl and
+  /// TypeOfService are live endpoint options; addresses, ports and MTU are
+  /// connection identity or route facts and remain fixed.
+  public var hops: UInt8
+  /// DSCP in the upper six bits of the IP traffic class. The low two ECN
+  /// bits belong to congestion control and are never part of this value.
+  public var dscp: UInt8
   public init?(
     local: [UInt8], remote: [UInt8], localPort: UInt16, remotePort: UInt16, mtu: Int,
-    hops: UInt8 = 64
+    hops: UInt8 = 64, dscp: UInt8 = 0
   ) {
     func unicast(_ ip: [UInt8]) -> Bool {
       ip.count == 4
@@ -13,7 +19,7 @@ public struct TcpPath: Equatable {
     }
     guard local.count == remote.count, unicast(local), unicast(remote), localPort > 0,
       remotePort > 0,
-      mtu >= (local.count == 4 ? 68 : 1280), mtu <= 65535, hops > 0
+      mtu >= (local.count == 4 ? 68 : 1280), mtu <= 65535, hops > 0, dscp <= 63
     else { return nil }
     self.local = local
     self.remote = remote
@@ -21,6 +27,7 @@ public struct TcpPath: Equatable {
     self.remotePort = remotePort
     self.mtu = mtu
     self.hops = hops
+    self.dscp = dscp
   }
   var ip: Int { local.count == 4 ? 20 : 40 }
   var mss: Int { mtu - ip - 20 }
@@ -41,21 +48,25 @@ public struct TcpPath: Equatable {
     let tcp = header + data.count
     var b = [UInt8](repeating: 0, count: ip + header)
     let addr: Int
+    // DSCP occupies the upper six traffic-class bits; congestion-control
+    // ECN owns only the low two. IPv6 splits the resulting byte across the
+    // version/flow-label boundary exactly as RFC 8200 lays out the field.
+    let trafficClass = (dscp << 2) | (mark?.rawValue ?? 0)
     if ip == 20 {
       addr = 12
       b[0] = 0x45
+      b[1] = trafficClass
       putWord(&b, 2, UInt32(ip + tcp))
       b[6] = 0x40
       b[8] = hops
       b[9] = 6
-      if let mark { b[1] = mark.rawValue }
     } else {
       addr = 8
-      b[0] = 0x60
+      b[0] = 0x60 | (trafficClass >> 4)
+      b[1] = (trafficClass & 0x0f) << 4
       putWord(&b, 4, UInt32(tcp))
       b[6] = 6
       b[7] = hops
-      if let mark { b[1] = mark.rawValue << 4 }
     }
     b.replaceSubrange(addr..<addr + local.count, with: local)
     b.replaceSubrange(addr + local.count..<addr + 2 * local.count, with: remote)
@@ -163,7 +174,7 @@ public enum TcpFastOpenStart: Equatable {
 /// Supply an unpredictable kernel-generated ISS and a monotonic clock in ns.
 public struct TcpConnection: ~Copyable {
   public private(set) var state: TcpState = .idle
-  public let path: TcpPath
+  public private(set) var path: TcpPath
   private let capacity: Int, retryLimit: Int
   private var next: UInt32, una: UInt32, wl1: UInt32 = 0, wl2: UInt32 = 0, peerWindow = 0,
     peerMss = 0
@@ -219,6 +230,16 @@ public struct TcpConnection: ~Copyable {
   /// retransmission never inflates it; bytesReceived counts what read
   /// delivered. FIN/SYN carry no payload and count nothing.
   public private(set) var bytesSent: UInt64 = 0, bytesReceived: UInt64 = 0
+  /// Mutate endpoint-controlled IP emission fields on every later segment.
+  /// Returns false rather than clamping an out-of-contract value.
+  @discardableResult
+  public mutating func setPathEmission(hops: UInt8, dscp: UInt8) -> Bool {
+    guard hops > 0, dscp <= 63 else { return false }
+    path.hops = hops
+    path.dscp = dscp
+    return true
+  }
+
   /// Time of the last admitted input segment; probes measure idleness from
   /// any sign of peer life, never from our own output.
   private var lastInput: UInt64 = 0
