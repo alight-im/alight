@@ -267,6 +267,7 @@ struct KernelCalls: CallProvider {
     if let count = ThreadExitCalls(context: context).argumentCount(for: n) { return count }
     if let count = ProcessExitCalls(context: context).argumentCount(for: n) { return count }
     if let count = ProcessControlCalls(context: context).argumentCount(for: n) { return count }
+    if let count = ProcessLaunchCalls(context: context).argumentCount(for: n) { return count }
     return JobControlCalls(context: context).argumentCount(for: n)
   }
   func copyUserWords(from: UInt64, into: UnsafeMutableBufferPointer<UInt64>) -> Bool {
@@ -304,6 +305,8 @@ struct KernelCalls: CallProvider {
     if processExit.argumentCount(for: n) != nil { return processExit.invoke(number: n, words: words) }
     var processControl = ProcessControlCalls(context: context)
     if processControl.argumentCount(for: n) != nil { return processControl.invoke(number: n, words: words) }
+    var processLaunch = ProcessLaunchCalls(context: context)
+    if processLaunch.argumentCount(for: n) != nil { return processLaunch.invoke(number: n, words: words) }
     var jobControl = JobControlCalls(context: context)
     if jobControl.argumentCount(for: n) != nil { return jobControl.invoke(number: n, words: words) }
     let result: SplitWaitResult
