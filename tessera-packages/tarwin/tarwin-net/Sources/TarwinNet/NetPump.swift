@@ -580,6 +580,19 @@ public final class NetPump {
     connectionSession[id]?.session
   }
 
+  /// Resolve only an unambiguous, live receiver token. A collision must
+  /// not attach a joining peer to an arbitrarily selected session.
+  func sessionKeys(forToken token: UInt32) -> (localKey: UInt64, peerKey: UInt64)? {
+    var match: (localKey: UInt64, peerKey: UInt64)?
+    for box in sessions.values where !box.pipe.fastClosed && !box.subflows.isEmpty
+      && box.pipe.session.receiverToken == token
+    {
+      guard match == nil else { return nil }
+      match = (box.pipe.session.localKey, box.pipe.session.peerKey)
+    }
+    return match
+  }
+
   /// Emit one multipath control body on every subflow of the session.
   /// Shared transport for the address-management and priority signals.
   @discardableResult
@@ -788,9 +801,9 @@ public final class NetPump {
 
   /// Inbound demux for segments that matched no connection: offer to each
   /// listener in registration order. Promotion inserts the established
-  /// connection into the table and reports its id through `accept` — the
-  /// endpoint accept queue is composition above this layer. `initial` is
-  /// the caller's unpredictable-ISS entropy source.
+  /// connection into the table and reports new streams through `accept`.
+  /// An automatically attached MP_JOIN remains internal to its session.
+  /// `initial` is the caller's unpredictable-ISS entropy source.
   @discardableResult
   public func inputListening(
     _ segment: TcpSegment, path: TcpPath, interface: UInt64, epoch: UInt64, at now: UInt64,
@@ -817,8 +830,14 @@ public final class NetPump {
           pacers[connectionId] = FlowPacer()
           states[connectionId] = table.withConnection(connectionId) { $0.state }
           if automaticSessions { adoptMultipath(connectionId: connectionId) }
+          let joined = table.withConnection(connectionId) {
+            $0.multipathIsPassive && $0.multipathJoinSessionKeys != nil
+          } ?? false
+          if automaticSessions && joined && connectionSession[connectionId] == nil {
+            _ = table.withConnection(connectionId) { $0.rejectUnattachedJoin() }
+          }
           rearm(connectionId)
-          accept(connectionId, id)
+          if !automaticSessions || !joined { accept(connectionId, id) }
           // The completing ACK can carry data or a join proof. Its
           // response is immediate work, not a timer deadline.
           _ = pump(connectionId, at: now, publish: publish)

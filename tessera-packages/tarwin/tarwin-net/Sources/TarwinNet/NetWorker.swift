@@ -399,12 +399,18 @@ public final class NetWorker {
     } else {
       fastOpenAuthority = nil
     }
+    let sessionEntropy = pump.sessionEntropy
+    let join = multipathJoin ?? (
+      lookup: { [weak pump] token in pump?.sessionKeys(forToken: token) },
+      nonce: { UInt32(truncatingIfNeeded: sessionEntropy()) },
+      addressId: 0
+    )
     guard
       let listener = TcpListener(
         serverEntitled: true, local: local, port: port, interface: UInt64(interface),
         epoch: epoch, backlog: backlog, receiveBytes: receiveBytes, control: control,
         fastOpen: fastOpenAuthority,
-        multipathKeys: multipathKeys ?? pump.sessionEntropy, multipathJoin: multipathJoin)
+        multipathKeys: multipathKeys ?? sessionEntropy, multipathJoin: join)
     else { return .invalidTuple }
     let id = pump.addListener(consume listener)
     endpoints[koid] = .listener(id)
