@@ -117,6 +117,21 @@ public struct GuestRadixTables: ~Copyable {
     return true
   }
 
+  /// Read the published leaf for one guest-physical page back through the
+  /// walk, for composition audit and invalidation decisions. nil when the
+  /// page is unmapped or the path is corrupt; corrupt is indistinguishable
+  /// from unmapped here because the builder never publishes either.
+  public func leaf(_ ipa: UInt64) -> UInt64? {
+    guard ipa % 4096 == 0, ipa < format.ipaLimit else { return nil }
+    var table = 0
+    for depth in 0..<3 {
+      table = child(words[slot(ipa, depth, table)])
+      guard table > 0 else { return nil }
+    }
+    let value = words[slot(ipa, 3, table)]
+    return value == 0 ? nil : value
+  }
+
   // No branch pages are recycled while walkers/TLBs can refer to the root.
   // Use the extent lifecycle to invalidate before returning a backing page.
   public mutating func detach(ipa: UInt64, bytes: UInt64) -> Bool {
