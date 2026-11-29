@@ -6,7 +6,7 @@ import PackageDescription
 // protected pages.
 let package = Package(
   name: "TarwinSecurityHosted",
-  platforms: [.macOS(.v15)],
+  platforms: [.macOS(.v26)],
   products: [.library(name: "TarwinSecurityHosted", targets: ["TarwinSecurityHosted"])],
   dependencies: [
     .package(path: ".."),
