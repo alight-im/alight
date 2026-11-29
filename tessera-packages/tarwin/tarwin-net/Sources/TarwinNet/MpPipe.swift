@@ -34,6 +34,9 @@ public struct MpPipe {
   /// ment facts feed the machines on every input; decisions surface as
   /// control events and act where the action is protocol mechanics.
   private var integrity: [UInt64: MpSubflowIntegrity] = [:]
+  /// Initial-subflow option stripping is only safely recoverable before
+  /// any joined subflow has ever been added.
+  private var joinedSubflowAdded = false
   /// Multi-subflow checksum failures awaiting their mandatory MP_FAIL RST.
   /// The emission needs the service cycle's wire closure, so input records
   /// the exact failing DSN here and service performs the close first.
@@ -84,6 +87,7 @@ public struct MpPipe {
   }
 
   public mutating func addSubflow(_ id: UInt64, mss: UInt64, first: Bool = false) {
+    if !first { joinedSubflowAdded = true }
     scheduler.addSubflow(id, mss: mss)
     integrity[id] = MpSubflowIntegrity(role: first ? .initial : .joined)
   }
@@ -109,6 +113,14 @@ public struct MpPipe {
       || outboundFastCloseResets.contains(id)
   }
   func hasSubflow(_ id: UInt64) -> Bool { integrity[id] != nil }
+
+  private mutating func scheduleInterferenceReset(_ id: UInt64) {
+    controlEvents.append(.subflowReset(id: id, transient: false, reason: 6))
+    pending.removeValue(forKey: id)
+    scheduler.removeSubflow(id)
+    scheduler.subflowFailed(id)
+    interferenceResets.insert(id)
+  }
 
   // MARK: endpoint surface
 
@@ -345,11 +357,7 @@ public struct MpPipe {
           controlEvents.append(.fail)
           failResets[id] = dataSequence
         case .resetMiddleboxInterference:
-          controlEvents.append(.subflowReset(id: id, transient: false, reason: 6))
-          pending.removeValue(forKey: id)
-          scheduler.removeSubflow(id)
-          scheduler.subflowFailed(id)
-          interferenceResets.insert(id)
+          scheduleInterferenceReset(id)
         }
       }
       for fact in connection.drainMultipathAckFacts() {
@@ -357,16 +365,14 @@ public struct MpPipe {
         case .none, .dssConfirmed:
           break
         case .infiniteMappingFallback:
-          // The initial subflow drops to plain TCP: the multipath session
-          // is over as such. Surfacing is the pipe's whole policy — the
-          // composition decides whether to close the other subflows.
-          controlEvents.append(.fail)
+          if joinedSubflowAdded {
+            scheduleInterferenceReset(id)
+          } else {
+            // The remaining infinite-mapping exchange is composition-owned.
+            controlEvents.append(.fail)
+          }
         case .resetMiddleboxInterference:
-          controlEvents.append(.subflowReset(id: id, transient: false, reason: 6))
-          pending.removeValue(forKey: id)
-          scheduler.removeSubflow(id)
-          scheduler.subflowFailed(id)
-          interferenceResets.insert(id)
+          scheduleInterferenceReset(id)
         case .sendFail:
           controlEvents.append(.fail)
         }

@@ -551,6 +551,46 @@ final class MpPipeTests: XCTestCase {
     XCTAssertFalse(pipe.hasSubflow(2))
   }
 
+  func testInitialSubflowStrippingAfterJoinResetsInsteadOfFallingBack() {
+    for removeJoined in [false, true] {
+      guard var initial = openExternal(), var joined = openExternal() else {
+        return XCTFail("no connection")
+      }
+      var pipe = makePipe()
+      pipe.addSubflow(1, mss: 1000, first: true)
+      pipe.addSubflow(2, mss: 1000)
+      if removeJoined { pipe.removeSubflow(2) }
+      let payload = [UInt8](repeating: 7, count: 100)
+      XCTAssertTrue(pipe.write(payload))
+      XCTAssertEqual(pipe.service(subflow: 1, connection: &initial, at: 3, limit: 1000) { _ in true }, 100)
+      let stripped = tcpSegment(wire(71, [], flags: 16, ack: 1101, window: 60000))!
+      XCTAssertTrue(initial.input(stripped, at: 5) { _ in true })
+      pipe.input(subflow: 1, connection: &initial)
+      let events = pipe.drainControl()
+      XCTAssertTrue(events.contains(.subflowReset(id: 1, transient: false, reason: 6)))
+      XCTAssertFalse(events.contains(.fail))
+      if !removeJoined {
+        var received: [UInt8] = []
+        XCTAssertEqual(pipe.service(subflow: 2, connection: &joined, at: 6, limit: 1000) { frame in
+          if let segment = tcpSegment(frame) { received.append(contentsOf: segment.payload) }
+          return true
+        }, 100)
+        XCTAssertEqual(received, payload)
+      }
+      var frames: [[UInt8]] = []
+      _ = pipe.service(subflow: 1, connection: &initial, at: 7, limit: 1000) {
+        frames.append($0)
+        return true
+      }
+      guard let frame = frames.first, let reset = tcpSegment(frame) else {
+        return XCTFail("missing reset")
+      }
+      XCTAssertTrue(reset.flags & 4 != 0)
+      XCTAssertTrue(reset.options.multipath.contains { $0.subtype == 8 })
+      XCTAssertEqual(initial.state, .reset)
+    }
+  }
+
   func testAckWithDssConfirmsWithoutFallback() {
     guard var c = openExternal() else { return XCTFail("no connection") }
     var pipe = makePipe()

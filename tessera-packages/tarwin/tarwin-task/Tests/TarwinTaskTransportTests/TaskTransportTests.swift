@@ -415,8 +415,9 @@ private func builtExecutable(_ name: String) throws -> String {
     }
   }
   try child.terminateUnresponsive().get()
-  reaped = waitpid(child.pid, nil, 0) == child.pid
-  #expect(reaped)
+  reaped = true
+  #expect(waitpid(child.pid, nil, WNOHANG) == -1)
+  #expect(errno == ECHILD)
   try child.terminateUnresponsive().get()
 }
 
