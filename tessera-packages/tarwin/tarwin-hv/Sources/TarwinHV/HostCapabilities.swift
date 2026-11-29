@@ -1,3 +1,5 @@
+import TarwinHVNested
+
 // §23.6 architecture integration. A kernel composition discovers each
 // processor's virtualization facts through its architecture port and one
 // machine-wide capability set is composed here; nothing a VMM or a single
@@ -14,6 +16,10 @@
 ///
 /// `nested` is the §23.6 nested hardware fact of this processor: FEAT_NV2,
 /// VMCS shadowing or nested SVM, or the RISC-V nested H facilities.
+/// `nestedArchitecture` classifies that fact into the control architecture
+/// the nested engine implements for the processor. It is present exactly
+/// when `nested` is true; unclassified evidence cannot compose a machine-
+/// wide nested capability because a vCPU may migrate to any processor.
 /// `confidential` is the confidential-hardware fact: an Arm CCA realm,
 /// AMD SEV-SNP or Intel TDX capable processor. `nestedConfidentialIsolation`
 /// is the independent evidence HV-002 requires for the combination of nested
@@ -23,6 +29,7 @@ public struct ProcessorVirtualizationEvidence: Sendable, Equatable {
   public let interruptController: Bool
   public let architecturalTimer: Bool
   public let nested: Bool
+  public let nestedArchitecture: NestedArchitecture?
   public let confidential: Bool
   public let nestedConfidentialIsolation: Bool
   /// The guest physical address width this processor's stage-two translation
@@ -37,12 +44,14 @@ public struct ProcessorVirtualizationEvidence: Sendable, Equatable {
   public init(
     stageTwo: Bool, interruptController: Bool, architecturalTimer: Bool,
     nested: Bool, confidential: Bool, nestedConfidentialIsolation: Bool,
-    addressBits: UInt64, cpuFeatures: UInt64
+    addressBits: UInt64, cpuFeatures: UInt64,
+    nestedArchitecture: NestedArchitecture? = nil
   ) {
     self.stageTwo = stageTwo
     self.interruptController = interruptController
     self.architecturalTimer = architecturalTimer
     self.nested = nested
+    self.nestedArchitecture = nestedArchitecture
     self.confidential = confidential
     self.nestedConfidentialIsolation = nestedConfidentialIsolation
     self.addressBits = addressBits
@@ -56,6 +65,10 @@ public struct ProcessorVirtualizationEvidence: Sendable, Equatable {
 ///
 /// - Boolean facts are the conjunction over all processors. A guest must
 ///   never observe a feature on one processor that another lacks.
+/// - Nested virtualization additionally requires one classified control
+///   architecture on every processor, and the same one on all of them. A
+///   mixed VMX/SVM (or otherwise heterogeneous) machine has no machine-wide
+///   nested capability even when every processor claims some nesting.
 /// - `addressBits` is the minimum over all processors: the widest guest
 ///   address every processor's stage two translates.
 /// - `cpuFeatures` is the bitwise conjunction over all processors.
@@ -80,6 +93,9 @@ public func composeGuestCapabilities(
   var interruptController = first.interruptController
   var architecturalTimer = first.architecturalTimer
   var nested = first.nested
+  let firstArchitecture = first.nestedArchitecture
+  var nestedArchitectureConsistent = first.nested == (firstArchitecture != nil)
+  var nestedArchitectureUniform = true
   var confidential = first.confidential
   var isolation = first.nestedConfidentialIsolation
   var addressBits = first.addressBits
@@ -91,16 +107,24 @@ public func composeGuestCapabilities(
     interruptController = interruptController && processor.interruptController
     architecturalTimer = architecturalTimer && processor.architecturalTimer
     nested = nested && processor.nested
+    nestedArchitectureConsistent = nestedArchitectureConsistent
+      && processor.nested == (processor.nestedArchitecture != nil)
+    nestedArchitectureUniform = nestedArchitectureUniform
+      && processor.nestedArchitecture == firstArchitecture
     confidential = confidential && processor.confidential
     isolation = isolation && processor.nestedConfidentialIsolation
     addressBits = processor.addressBits < addressBits ? processor.addressBits : addressBits
     cpuFeatures &= processor.cpuFeatures
     index += 1
   }
+  let machineNestedArchitecture = nested && nestedArchitectureConsistent
+    && nestedArchitectureUniform ? firstArchitecture : nil
+  nested = machineNestedArchitecture != nil
   return GuestCapabilities(
     stageTwo: stageTwo, interruptController: interruptController,
     architecturalTimer: architecturalTimer, nested: nested, confidential: confidential,
     attestation: platformAttestation,
     nestedConfidential: isolation && nested && confidential,
-    addressBits: addressBits, cpuFeatures: cpuFeatures)
+    addressBits: addressBits, cpuFeatures: cpuFeatures,
+    nestedArchitecture: machineNestedArchitecture)
 }

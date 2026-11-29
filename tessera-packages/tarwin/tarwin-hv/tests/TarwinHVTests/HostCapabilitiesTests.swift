@@ -1,3 +1,4 @@
+import TarwinHVNested
 import Testing
 
 @testable import TarwinHV
@@ -5,12 +6,14 @@ import Testing
 private func evidence(
   stageTwo: Bool = true, interruptController: Bool = true, architecturalTimer: Bool = true,
   nested: Bool = false, confidential: Bool = false, isolation: Bool = false,
-  addressBits: UInt64 = 48, cpuFeatures: UInt64 = .max
+  addressBits: UInt64 = 48, cpuFeatures: UInt64 = .max,
+  nestedArchitecture: NestedArchitecture? = nil
 ) -> ProcessorVirtualizationEvidence {
   ProcessorVirtualizationEvidence(
     stageTwo: stageTwo, interruptController: interruptController,
     architecturalTimer: architecturalTimer, nested: nested, confidential: confidential,
-    nestedConfidentialIsolation: isolation, addressBits: addressBits, cpuFeatures: cpuFeatures)
+    nestedConfidentialIsolation: isolation, addressBits: addressBits, cpuFeatures: cpuFeatures,
+    nestedArchitecture: nestedArchitecture ?? (nested ? .x64VMX : nil))
 }
 
 private func compose(
@@ -39,6 +42,7 @@ func uniformProcessorsComposeTheirExactFacts() {
   #expect(capabilities.stageTwo && capabilities.nested && capabilities.confidential
     && capabilities.attestation && capabilities.nestedConfidential
     && capabilities.addressBits == 48 && capabilities.cpuFeatures == 0x1f)
+  #expect(capabilities.nestedArchitecture == .x64VMX)
 }
 
 @Test
@@ -98,4 +102,23 @@ func zeroAddressWidthEvidenceFailsClosed() {
   let capabilities = compose([evidence(addressBits: 48), evidence(addressBits: 0)])
   #expect(capabilities.addressBits == 0)
   #expect(admitGuest(capabilities, 1, 0, false, false, true, true, 0) == HvError.featureUnavailable)
+}
+
+@Test
+func mixedNestedArchitecturesAreNotAMachineWideCapability() {
+  let capabilities = compose([
+    evidence(nested: true, nestedArchitecture: .x64VMX),
+    evidence(nested: true, nestedArchitecture: .x64SVM),
+  ])
+  #expect(!capabilities.nested && capabilities.nestedArchitecture == nil)
+}
+
+@Test
+func unclassifiedNestedEvidenceFailsClosed() {
+  let raw = ProcessorVirtualizationEvidence(
+    stageTwo: true, interruptController: true, architecturalTimer: true,
+    nested: true, confidential: false, nestedConfidentialIsolation: false,
+    addressBits: 48, cpuFeatures: .max)
+  let capabilities = compose([raw, raw])
+  #expect(!capabilities.nested && capabilities.nestedArchitecture == nil)
 }
