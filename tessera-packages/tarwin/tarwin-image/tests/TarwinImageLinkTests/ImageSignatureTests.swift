@@ -269,6 +269,30 @@ private func tarbootReads(_ image: [UInt8], _ architecture: KernelImageArchitect
     }
   }
 
+  /// Standalone proof validation is what the staging tool uses before it
+  /// treats a signed image as the artifact a boot chain authenticated: the
+  /// exact bytes, both signature values and the chain leaf keys must agree.
+  @Test func signedImageProofValidationCoversTheImageAndBothSignatures() throws {
+    let prepared = try prepareImageSignature(
+      try unsigned(.aarch64), architecture: .aarch64, chain: testChain().chain)
+    #expect(!imageSignatureProofIsValid(prepared.bytes, architecture: .aarch64))
+    let proof = testSignatures(prepared.message)
+    let signed = try completeImageSignature(
+      prepared, ed25519: proof.ed25519, mldsa65: proof.mldsa65)
+    #expect(imageSignatureProofIsValid(signed, architecture: .aarch64))
+
+    var alteredContent = signed
+    alteredContent[Int(KernelImageArchitecture.aarch64.pageBytes)] ^= 1
+    #expect(!imageSignatureProofIsValid(alteredContent, architecture: .aarch64))
+    var alteredEd25519 = signed
+    alteredEd25519[prepared.signatures.lowerBound] ^= 1
+    #expect(!imageSignatureProofIsValid(alteredEd25519, architecture: .aarch64))
+    var alteredMLDSA = signed
+    alteredMLDSA[prepared.signatures.upperBound - 1] ^= 1
+    #expect(!imageSignatureProofIsValid(alteredMLDSA, architecture: .aarch64))
+    #expect(!imageSignatureProofIsValid(signed, architecture: .x64))
+  }
+
   /// A chain whose leaf certificate is not a strict certificate of its
   /// algorithm can never verify anywhere, so the note is never written.
   @Test func prepareRefusesAChainWhoseLeafKeysCannotVerify() throws {
