@@ -260,6 +260,48 @@ public final class NetPump {
     } ?? false
   }
 
+  /// Graceful endpoint-object close: stop further writes immediately, then
+  /// finish once already accepted output and flights drain. The first FIN
+  /// attempt happens now; writeShut makes later pump cycles complete it.
+  @discardableResult
+  public func closeGracefully(_ id: UInt64, at now: UInt64, publish: (NetEgress) -> Bool) -> Bool {
+    guard let ctx = egressContext(id) else { return false }
+    defer { rearm(id) }
+    return table.withConnection(id) { conn in
+      conn.shutdown(.write)
+      return conn.pump(at: now) { bytes in
+        self.emitPacket(id, now, ctx.flow, ctx.background, bytes, publish)
+      }
+    } ?? false
+  }
+
+  /// Service endpoint-independent work that no longer has an owner to pump
+  /// it. TCP deliberately does not arm timers for immediate output drain;
+  /// orphan close servicing is the event source for that work.
+  @discardableResult
+  public func serviceConnection(_ id: UInt64, at now: UInt64, publish: (NetEgress) -> Bool) -> Bool {
+    guard let ctx = egressContext(id) else { return false }
+    defer { rearm(id) }
+    return table.withConnection(id) { conn in
+      conn.pump(at: now) { bytes in
+        self.emitPacket(id, now, ctx.flow, ctx.background, bytes, publish)
+      }
+    } ?? false
+  }
+
+  /// Abortive close with one best-effort RST. Removal remains composition's
+  /// decision because the caller owns endpoint lifetime.
+  @discardableResult
+  public func reset(_ id: UInt64, at now: UInt64, publish: (NetEgress) -> Bool) -> Bool {
+    guard let ctx = egressContext(id) else { return false }
+    defer { rearm(id) }
+    return table.withConnection(id) { conn in
+      conn.reset(at: now) { bytes in
+        self.emitPacket(id, now, ctx.flow, ctx.background, bytes, publish)
+      }
+    } ?? false
+  }
+
   /// Timer-driven cycle: pump every connection whose deadline passed, in
   /// deadline order.
   public func expire(at now: UInt64, publish: (NetEgress) -> Bool) {
@@ -342,6 +384,12 @@ public final class NetPump {
   public func removeSession(_ session: UInt64) {
     guard let box = sessions.removeValue(forKey: session) else { return }
     for entry in box.subflows { connectionSession[entry.connection] = nil }
+  }
+
+  /// Connection ids currently attached to a session. Endpoint close uses
+  /// this for deadline enforcement without owning scheduler internals.
+  public func sessionConnections(_ session: UInt64) -> [UInt64] {
+    sessions[session]?.subflows.map { $0.connection } ?? []
   }
 
   /// Bind one established, scheduler-armed connection as a session
