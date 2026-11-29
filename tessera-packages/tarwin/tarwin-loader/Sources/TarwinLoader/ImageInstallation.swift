@@ -13,7 +13,10 @@ public func installImageSegments(
 ) -> Bool {
   let headers = image.programHeaders
   guard file.count >= 64, memory.count > 0, headers.lowerBound >= 64,
-    headers.upperBound <= file.count, headers.count > 0, headers.count % 56 == 0
+    headers.upperBound <= file.count, headers.count > 0, headers.count % 56 == 0,
+    let sourceRange = relocationExtent(file.baseAddress, file.count),
+    let memoryRange = relocationExtent(UnsafeRawPointer(memory.baseAddress), memory.count),
+    !sourceRange.overlaps(memoryRange)
   else { return false }
   let reader = ELFReader(bytes: file)
   let machine = reader.u16(18)
@@ -82,7 +85,11 @@ public func installImageWithRelativeRelocations(
     headers.upperBound <= file.count, headers.count > 0, headers.count % 56 == 0,
     table.bytes.lowerBound >= 0, table.bytes.upperBound <= section.count,
     table.bytes.count == Int(table.count) * 8,
-    imageBase <= UInt64.max - UInt64(memory.count - 1)
+    imageBase <= UInt64.max - UInt64(memory.count - 1),
+    let fileRange = relocationExtent(file.baseAddress, file.count),
+    let sectionRange = relocationExtent(section.baseAddress, section.count),
+    let memoryRange = relocationExtent(UnsafeRawPointer(memory.baseAddress), memory.count),
+    !fileRange.overlaps(memoryRange), !sectionRange.overlaps(memoryRange)
   else { return false }
   let reader = ELFReader(bytes: file)
   let records = ELFReader(bytes: section)

@@ -404,6 +404,22 @@ final class LoaderRecordTests: XCTestCase {
     records.tables = [le(0x2000, 8) + le(3, 8), [], [], [], [], [], le(0, 4), []]
     records.counts = [2, 0, 0, 0, 0, 0, 1, 0]
     var memory = [UInt8](repeating: 0xa5, count: 0x3000)
+    let aliasSection = records.serialized()
+    let aliasDirectory = try XCTUnwrap(aliasSection.withUnsafeBytes {
+      inspectLoaderRecords($0, addressLimit: 0x10000)
+    })
+    memory[0..<aliasSection.count] = aliasSection[...]
+    let aliasBefore = memory
+    XCTAssertFalse(file.withUnsafeBytes { bytes in
+      memory.withUnsafeMutableBytes { destination in
+        installImageWithRelativeRelocations(
+          image, directory: aliasDirectory, file: bytes,
+          section: UnsafeRawBufferPointer(rebasing: destination[..<aliasSection.count]),
+          memory: destination, imageBase: 0x4000_0000)
+      }
+    })
+    XCTAssertEqual(memory, aliasBefore)
+    memory = [UInt8](repeating: 0xa5, count: 0x3000)
     func install(base: UInt64 = 0x4000_0000) throws -> Bool {
       let section = records.serialized()
       let directory = try XCTUnwrap(section.withUnsafeBytes {
@@ -1091,6 +1107,55 @@ final class LoaderRecordTests: XCTestCase {
       table: overflow.serialized(), machine: ElfMachine.x64, base: UInt64.max - 0x10,
       trusted: trustedNone, scratchBytes: 32, memory: &memory))
     XCTAssertTrue(memory.allSatisfy { $0 == 0 }, "late arithmetic failure must not leave earlier writes")
+  }
+
+  func testArmDispatchSignsEachSlotAndFieldAtomically() throws {
+    var records = Records()
+    records.tables = [[], [], [], [], le(0x40, 8) + le(0xabcd_0001, 4)
+      + le(1, 2) + le(0x20, 8) + le(0, 2), [], le(0, 4), [],
+      le(0x80, 8) + le(0x40, 8)]
+    records.counts = [0, 0, 0, 0, 1, 0, 1, 0, 1]
+    let section = records.serialized()
+    let directory = try XCTUnwrap(readRecords(section))
+    var image = [UInt8](repeating: 0xa5, count: 0x100)
+    var scratch = [UInt8](repeating: 0, count: armDispatchScratchByteCount(directory))
+    let features: [UInt8] = [0, 0]
+    var signer = TestStorageSigner(failAt: 2)
+    func apply(_ base: UInt64 = 0x1000) -> Bool {
+      section.withUnsafeBytes { bytes in
+        features.withUnsafeBytes { cpu in
+          image.withUnsafeMutableBytes { memory in
+            scratch.withUnsafeMutableBytes {
+              applyArmDispatchSelections(
+                directory, section: bytes, memory: memory, imageBase: base,
+                trustedFeatures: cpu, scratch: $0, signer: &signer)
+            }
+          }
+        }
+      }
+    }
+    XCTAssertEqual(scratch.count, 40)
+    XCTAssertFalse(apply())
+    XCTAssertEqual(image, [UInt8](repeating: 0xa5, count: 0x100))
+    XCTAssertEqual(signer.calls.count, 2)
+    signer = TestStorageSigner()
+    XCTAssertFalse(apply(.max - 15))
+    XCTAssertTrue(signer.calls.isEmpty)
+    XCTAssertFalse(section.withUnsafeBytes { bytes in
+      features.withUnsafeBytes { cpu in
+        image.withUnsafeMutableBytes {
+          applyArmDispatchSelections(
+            directory, section: bytes, memory: $0, imageBase: 0x1000,
+            trustedFeatures: cpu, scratch: $0, signer: &signer)
+        }
+      }
+    })
+    XCTAssertTrue(signer.calls.isEmpty)
+    XCTAssertTrue(apply())
+    XCTAssertEqual(signer.calls.map(\.0), [0x1020, 0x1020])
+    XCTAssertEqual(signer.calls.map(\.1), [0x0001_0000_0000_1040, 0x0001_0000_0000_1080])
+    XCTAssertEqual(Array(image[0x40..<0x48]), le(0x1020 ^ 0x0001_0000_0000_1040, 8))
+    XCTAssertEqual(Array(image[0x80..<0x88]), le(0x1020 ^ 0x0001_0000_0000_1080, 8))
   }
 
   func testKernelProfilePermitsOnlyRelativeRelocations() throws {

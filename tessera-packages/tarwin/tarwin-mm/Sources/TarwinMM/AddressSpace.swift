@@ -531,8 +531,11 @@ public struct UserAddressSpace: ~Copyable {
       let coversTail = m.base + m.size > end
       if coversHead && coversTail { extra += 2 }
       else if coversHead || coversTail { extra += 1 }
+      let overlapStart = max(base, m.base)
+      let overlapEnd = min(end, m.base + m.size)
       guard validateObject(
-        space, object: m.object, offset: m.objectOffset, size: m.size,
+        space, object: m.object, offset: m.objectOffset + overlapStart - m.base,
+        size: overlapEnd - overlapStart,
         protection: protection, readRight: m.readRight,
         writeRight: m.writeRight, executeRight: m.executeRight)
       else { return false }

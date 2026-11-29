@@ -252,6 +252,16 @@ import Testing
                     Issue.record("shared mapping")
                     return
                   }
+                  let sealedWindow = memory.seal(shared)
+                  let parentWriteFault = swapImage.withUnsafeBufferPointer { image in
+                    user.resolveFault(
+                      space: memory, address: base, write: true, execute: false,
+                      frameScratch: scratch, compressedPool: &pool,
+                      ledger: &ledger, key: swapKey,
+                      swapInput: { _ in UnsafeRawBufferPointer(image) },
+                      compressedScratch: secondScratch, nonceScratch: nonceScratch)
+                  }
+                  #expect(sealedWindow && parentWriteFault == .exception)
                   let sealed = memory.seal(data)
                   #expect(sealed)
                   let sealedWriteFault = swapImage.withUnsafeBufferPointer { image in

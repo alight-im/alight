@@ -72,6 +72,8 @@ public struct MemoryObjectPage {
   /// Resident-frame pins belonging to this object entry. MemoryPageSlot.pins
   /// remains the backing-wide DMA wiring count.
   fileprivate var framePins: UInt64 = 0
+  /// Live sealed shared slices that protect this backing page.
+  fileprivate var writeSealReferences: UInt64 = 0
   /// Write-through alias target. Nonnegative object/page means this entry
   /// owns no backing fields itself; every access resolves the target entry.
   fileprivate var aliasObject = -1
@@ -231,7 +233,7 @@ public struct MemoryObjectSpace: ~Copyable {
     else { return false }
     for page in pageRange {
       guard let location = backingLocation(object, page: page),
-        !objects[location.object].sealed
+        !objects[location.object].sealed, entries[location.index].writeSealReferences == 0
       else { return false }
     }
     return true
@@ -529,7 +531,14 @@ public struct MemoryObjectSpace: ~Copyable {
     for page in 0..<objects[object].pages {
       let entry = entries[entryIndex(object, page: page)]
       if entry.framePins != 0 || entry.filePins != 0 { return false }
-      if entry.aliasObject >= 0 { continue }
+      if entry.aliasObject >= 0 {
+        if objects[object].sealed {
+          guard let location = backingLocation(object, page: page),
+            entries[location.index].writeSealReferences != 0
+          else { return false }
+        }
+        continue
+      }
       if entry.page >= 0 && pages[entry.page].pins != 0 { return false }
       if let compressed = entry.compressed, !validateCompressed(compressed) { return false }
       if entry.swapSlot >= 0, !validateSwap(entry.swapSlot, entry.swapNonce) { return false }
@@ -546,6 +555,10 @@ public struct MemoryObjectSpace: ~Copyable {
       let index = entryIndex(object, page: page)
       let entry = entries[index]
       if entry.aliasObject >= 0 {
+        if objects[object].sealed {
+          let backing = entryIndex(entry.aliasObject, page: entry.aliasPage)
+          entries[backing].writeSealReferences -= 1
+        }
         objects[entry.aliasObject].sliceReferences -= 1
       } else {
         if entry.page >= 0 { releasePage(entry.page) }
@@ -741,6 +754,7 @@ public struct MemoryObjectSpace: ~Copyable {
       sourceEntry.leaseWritable = false
       sourceEntry.filePins = 0
       sourceEntry.framePins = 0
+      sourceEntry.writeSealReferences = 0
       entries[destination] = sourceEntry
     }
     objects[slot].kind = .clone
@@ -1518,10 +1532,20 @@ public struct MemoryObjectSpace: ~Copyable {
       if objects[object].kind == .empty || objects[object].sealed
         || !objects[object].purge.isVolatile
       { continue }
+      if objects[object].kind == .contiguous {
+        var hasSealedPage = false
+        for page in 0..<objects[object].pages {
+          if entries[entryIndex(object, page: page)].writeSealReferences != 0 {
+            hasSealedPage = true
+            break
+          }
+        }
+        if hasSealedPage { continue }
+      }
       for page in 0..<objects[object].pages {
         let entry = entries[entryIndex(object, page: page)]
-        if entry.page >= 0 || entry.compressed != nil || entry.swapSlot >= 0
-          || entry.fileLease != 0
+        if entry.writeSealReferences == 0
+          && (entry.page >= 0 || entry.compressed != nil || entry.swapSlot >= 0 || entry.fileLease != 0)
         {
           return MemoryObjectHandle(slot: object, generation: objects[object].generation)
         }
@@ -1661,7 +1685,8 @@ public struct MemoryObjectSpace: ~Copyable {
     let backingObject = location.object
     let backingPage = location.page
     let backingIndex = location.index
-    guard !writable || (!objects[object].sealed && !objects[backingObject].sealed)
+    guard !writable || (!objects[object].sealed && !objects[backingObject].sealed
+      && entries[backingIndex].writeSealReferences == 0)
     else { return .exception }
     let backingHandle = MemoryObjectHandle(
       slot: backingObject, generation: objects[backingObject].generation)
@@ -2468,7 +2493,7 @@ public struct MemoryObjectSpace: ~Copyable {
       for page in 0..<objects[object].pages {
         let entry = entries[entryIndex(object, page: page)]
         guard entry.compressed == nil, entry.swapSlot < 0, entry.fileLease == 0,
-          entry.framePins == 0, entry.filePins == 0,
+          entry.framePins == 0, entry.filePins == 0, entry.writeSealReferences == 0,
           entry.page < 0 || pages[entry.page].pins == 0
         else { return 0 }
       }
@@ -2487,6 +2512,7 @@ public struct MemoryObjectSpace: ~Copyable {
     }
     for page in 0..<objects[object].pages {
       let entry = entries[entryIndex(object, page: page)]
+      if entry.writeSealReferences != 0 { continue }
       if entry.fileLease != 0 && entry.filePins == 0 && unpinFilePage == nil { return 0 }
       if let compressed = entry.compressed, !validateCompressed(compressed) { return 0 }
       if entry.swapSlot >= 0, !validateSwap(entry.swapSlot, entry.swapNonce) { return 0 }
@@ -2496,6 +2522,7 @@ public struct MemoryObjectSpace: ~Copyable {
     for page in 0..<objects[object].pages {
       let index = entryIndex(object, page: page)
       let entry = entries[index]
+      if entry.writeSealReferences != 0 { continue }
       if entry.fileLease != 0 && entry.filePins == 0, let unpinFilePage {
         unpinFilePage(entry.fileLease, entry.leaseDirty)
         entries[index] = MemoryObjectPage()
@@ -2612,12 +2639,20 @@ public struct MemoryObjectSpace: ~Copyable {
   /// any execute mapping; sealing never makes non-code memory executable.
   public borrowing func seal(_ handle: MemoryObjectHandle) -> Bool {
     guard let object = objectIndex(handle) else { return false }
+    if objects[object].sealed { return true }
     for page in 0..<objects[object].pages {
       guard let location = backingLocation(object, page: page) else { return false }
       let entry = entries[location.index]
       if entry.page >= 0 && pages[entry.page].pins != 0 { return false }
       if entry.fileLease != 0 && fileLeasePinTotal(location.object, page: location.page) != 0 {
         return false
+      }
+      if objects[object].kind == .shared && entry.writeSealReferences == .max { return false }
+    }
+    if objects[object].kind == .shared {
+      for page in 0..<objects[object].pages {
+        guard let location = backingLocation(object, page: page) else { return false }
+        entries[location.index].writeSealReferences += 1
       }
     }
     objects[object].sealed = true

@@ -464,7 +464,7 @@ public struct TcpConnection: ~Copyable {
       state == .established || state == .closeWait,
       deferred == nil, !retransmitNeeded
     else { return 0 }
-    let payload = effectiveMss - (recent == nil ? 0 : 12)
+    let payload = outputLimit
     return max(0, min(sendAllowance, payload))
   }
   /// The earliest time at which pump() can produce new work, for the
@@ -570,6 +570,27 @@ public struct TcpConnection: ~Copyable {
     case .cookie(let cookie): return tcpFastOpenOption(cookie: cookie)
     }
   }
+  /// The initiator's first data retransmits the MP_CAPABLE proof until a
+  /// valid Data ACK confirms that the peer received it.
+  private var needsFirstCapableData: Bool {
+    multipath != nil && mpSendIdsn != 0 && !mpCapableConfirmed && fastOpenDataBytes == 0
+  }
+  var needsInitialCapableData: Bool { needsFirstCapableData && next == mpSendBase }
+  private func firstCapableData(seq: UInt32, data: [UInt8]) -> [UInt8]? {
+    guard needsFirstCapableData, seq == mpSendBase, !data.isEmpty,
+      data.count <= Int(UInt16.max), let multipath
+    else { return nil }
+    if let mapping = mpMappings.first(where: { $0.ssn == seq }) {
+      guard mapping.dsn == mpSendIdsn &+ 1, !mapping.fin else { return nil }
+    } else if mpExternalMappings {
+      return nil
+    }
+    let length = UInt16(data.count)
+    let sum = mpChecksum
+      ? mpDssChecksum(dsn: mpSendIdsn &+ 1, subflowSequence: 1, dataLevelLength: length, payload: data)
+      : nil
+    return multipath.firstDataOptionBody(length: length, checksum: sum)
+  }
   private func packet(
     _ seq: UInt32, _ flags: UInt8, _ data: [UInt8], omitFastOpen: Bool = false,
     joinProof: Bool = false
@@ -595,7 +616,10 @@ public struct TcpConnection: ~Copyable {
     var opts = ts + ack.sackOption(available: (room & ~3) - ts.count)
     // The negotiated MP_CAPABLE rides the first pure ACK of the handshake
     // (RFC 8684 §3.1: reliably, with both keys).
-    if mpAckOwed, data.isEmpty, flags & 0x3f == 16,
+    if let body = firstCapableData(seq: seq, data: data) {
+      if opts.count + body.count + 2 > min(40, room & ~3) { opts = ts }
+      opts += [30, UInt8(2 + body.count)] + body
+    } else if mpAckOwed, data.isEmpty, flags & 0x3f == 16,
       let body = multipath?.ackOptionBody()
     {
       opts += [30, UInt8(2 + body.count)] + body
@@ -799,7 +823,7 @@ public struct TcpConnection: ~Copyable {
         let sentEnd = mpDsn(forSubflowSeq: next),
         Int64(bitPattern: sentEnd &- full) >= 0
       {
-        mpSendAcked = full
+        acceptMultipathDataAck(full)
       }
     }
     guard let dsn = dss.dataSequence, let ssn = dss.subflowSequence else { return }
@@ -949,6 +973,9 @@ public struct TcpConnection: ~Copyable {
   }
   mutating func acceptMultipathDataAck(_ value: UInt64) {
     mpSendAcked = value
+    if multipath != nil, Int64(bitPattern: value &- (mpSendIdsn &+ 1)) >= 0 {
+      mpCapableConfirmed = true
+    }
   }
   /// Full data sequence numbers of inbound DSS checksum failures since the
   /// last drain. RFC 8684 §3.7 requires MP_FAIL to name the failing
@@ -957,6 +984,8 @@ public struct TcpConnection: ~Copyable {
   /// No later payload on this subflow is trustworthy after a checksum
   /// failure; fallback or subflow teardown must settle it first.
   private var mpChecksumFailed = false
+  private var mpCapableConfirmed = false
+  private var fastOpenDataBytes = 0
   /// A malformed or not-yet-complete MP_CAPABLE mapping must not advance
   /// the subflow receive sequence.
   private var mpSegmentRejected = false
@@ -1189,7 +1218,11 @@ public struct TcpConnection: ~Copyable {
     // RFC 9768 §3.2.2.1: the handshake encoding is owed once, on the first
     // pure ACK of the SYN/ACK. Later segments carry the live counter.
     if handshakeAcePending, flags & 0x3f == 16, bytes.isEmpty { handshakeAcePending = false }
-    if mpAckOwed, flags & 0x3f == 16, bytes.isEmpty { mpAckOwed = false }
+    if mpAckOwed,
+      (flags & 0x3f == 16 && bytes.isEmpty) || firstCapableData(seq: seq, data: bytes) != nil
+    {
+      mpAckOwed = false
+    }
     if joinProofOwed, flags & 0x3f == 16, bytes.isEmpty {
       joinConfirmation = .awaiting(deadline: tcpLater(clock, rto), interval: rto, retries: 0)
     }
@@ -1198,6 +1231,7 @@ public struct TcpConnection: ~Copyable {
   private mutating func start(
     _ flags: UInt8, _ bytes: [UInt8], _ now: UInt64, _ emit: ([UInt8]) -> Bool
   ) -> Bool {
+    let firstCapable = firstCapableData(seq: next, data: bytes) != nil
     guard publish(next, flags, bytes, emit) else { return false }
     var flight = Flight(
       sequence: next, data: bytes, flags: flags, deadline: tcpLater(now, rto), first: now,
@@ -1213,7 +1247,7 @@ public struct TcpConnection: ~Copyable {
          length: UInt32(bytes.count + (flags & 1 != 0 ? 1 : 0)), fin: flags & 1 != 0))
     }
     next = next &+ UInt32(bytes.count + (flags & 3 != 0 ? 1 : 0))
-    ackPending = false
+    ackPending = firstCapable
     return true
   }
   public mutating func connect(at now: UInt64, emit: ([UInt8]) -> Bool) -> Bool {
@@ -1243,8 +1277,10 @@ public struct TcpConnection: ~Copyable {
         return false
       }
     }
+    fastOpenDataBytes = data.count
     guard stamp(now), start(2, Array(data), now, emit) else {
       fastOpenStart = .disabled
+      fastOpenDataBytes = 0
       return false
     }
     state = .synSent
@@ -1259,7 +1295,7 @@ public struct TcpConnection: ~Copyable {
       state == .established || state == .closeWait,
       deferred == nil, !retransmitNeeded, stamp(now)
     else { return 0 }
-    let payload = effectiveMss - (recent == nil ? 0 : 12)
+    let payload = outputLimit
     if peerWindow == 0, payload > 0, let byte = bytes.first {
       deferred = .byte(byte)
       updatePersist(now)
@@ -1869,7 +1905,10 @@ public struct TcpConnection: ~Copyable {
   var effectiveMss: Int {
     min(peerMss, path.mss, pmtuCap ?? Int.max)
   }
-  var outputLimit: Int { max(0, effectiveMss - (recent == nil ? 0 : 12)) }
+  var outputLimit: Int {
+    let proofBytes = needsFirstCapableData && next == mpSendBase ? 24 : 0
+    return max(0, effectiveMss - (recent == nil ? 0 : 12) - proofBytes)
+  }
 
   /// RFC 1191/4443 path-MTU feedback from an ICMP error quoting one of this
   /// connection's own packets. Only decreases apply; errors quoting ancient
