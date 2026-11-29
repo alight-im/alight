@@ -404,6 +404,30 @@ final class ProcessTests: XCTestCase {
       XCTAssertEqual(terminalJobs, [tree.root.id], "the root job's Dead transition happens once")
     }
   }
+  func testTerminalJobDoesNotRewriteAnExplicitDeathClaim() {
+    fixture { p, tree, a, _ in
+      XCTAssertEqual(p.join(a, qos: 0, realtimeEntitled: false, tree: tree), .added)
+      XCTAssertTrue(tree.kill(tree.root))
+      XCTAssertTrue(
+        p.requestExit(TaskExit(.crashed, code: -11), tree: tree, stop: { _ in }))
+      XCTAssertEqual(p.exit, TaskExit(.crashed, code: -11))
+      XCTAssertFalse(
+        p.requestExit(TaskExit(.jobKilled, code: 0), tree: tree, stop: { _ in XCTFail() }))
+    }
+  }
+
+  func testJobKillClaimIsExactWhenItWinsTheTerminationRace() {
+    fixture { p, tree, a, _ in
+      XCTAssertEqual(p.join(a, qos: 0, realtimeEntitled: false, tree: tree), .added)
+      XCTAssertTrue(tree.kill(tree.root))
+      XCTAssertTrue(
+        p.requestExit(TaskExit(.jobKilled, code: 0), tree: tree, stop: { _ in }))
+      XCTAssertEqual(p.exit, TaskExit(.jobKilled, code: 0))
+      XCTAssertFalse(
+        p.requestExit(TaskExit(.exited, code: 0), tree: tree, stop: { _ in XCTFail() }))
+    }
+  }
+
   func testTightenedHandleBudgetAndExitDrainInvalidateOutstandingNames() {
     fixture { p, tree, a, _ in
       let header = a.pointee.header
