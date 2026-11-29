@@ -517,7 +517,7 @@ final class NetPumpSessionTests: XCTestCase {
     XCTAssertEqual(worker.endpointSignals(42) & 1, 0)
 
     let body = DssOption(
-      dataAck: nil, dataSequence: serverIdsn, subflowSequence: 2,
+      dataAck: nil, dataSequence: serverIdsn, subflowSequence: 0,
       dataLevelLength: 1, checksum: nil, dataFin: true
     ).encode(ack64: false, dsn64: true)
     var options: [UInt8] = [30, UInt8(2 + body.count)] + body
@@ -527,6 +527,49 @@ final class NetPumpSessionTests: XCTestCase {
     XCTAssertTrue(worker.pump.input(dataFin, at: 4))
     XCTAssertEqual(worker.streamState(42), .closeWait)
     XCTAssertEqual(worker.endpointSignals(42) & 1, 1)
+  }
+
+  func testStandaloneDataFinChecksumsZeroSubflowSequence() {
+    let pump = NetPump(capacity: 4)
+    guard let id = multipathConnection(pump, checksum: true) else { return XCTFail("no connection") }
+    let session = sessionOne(pump, connection: id)
+    XCTAssertTrue(pump.finishSession(session))
+    let sink = Sink()
+    _ = pump.serviceSession(session, at: 5) { sink.publish($0) }
+    guard let segment = sink.packets.first.flatMap({ tcpSegment($0.bytes) }),
+      let option = segment.options.multipath.first(where: { $0.subtype == 2 }),
+      let fin = DssOption.decode(option.body, checksumNegotiated: true),
+      let dsn = fin.dataSequence
+    else { return XCTFail("no DATA_FIN") }
+    XCTAssertTrue(segment.payload.isEmpty)
+    XCTAssertTrue(fin.dataFin)
+    XCTAssertEqual(fin.subflowSequence, 0)
+    XCTAssertEqual(fin.dataLevelLength, 1)
+    XCTAssertEqual(fin.checksum, mpDssChecksum(
+      dsn: dsn, subflowSequence: 0, dataLevelLength: 1, payload: []))
+  }
+
+  func testIncomingStandaloneDataFinRequiresZeroSubflowSequence() {
+    let pump = NetPump(capacity: 4)
+    guard let id = multipathConnection(pump, checksum: true) else { return XCTFail("no connection") }
+    let session = sessionOne(pump, connection: id)
+    func finSegment(ssn: UInt32) -> TcpSegment? {
+      let checksum = mpDssChecksum(dsn: serverIdsn, subflowSequence: ssn, dataLevelLength: 1, payload: [])
+      let body = DssOption(
+        dataAck: nil, dataSequence: serverIdsn, subflowSequence: ssn,
+        dataLevelLength: 1, checksum: checksum, dataFin: true
+      ).encode(ack64: false, dsn64: true)
+      var options = [UInt8(30), UInt8(body.count + 2)] + body
+      while options.count % 4 != 0 { options.append(1) }
+      return tcpSegment(wire(71, [], flags: 17, options: options, ack: 1001, window: 60000))
+    }
+    guard let invalid = finSegment(ssn: 1), let valid = finSegment(ssn: 0)
+    else { return XCTFail("invalid test packet") }
+    XCTAssertTrue(pump.input(invalid, at: 5))
+    XCTAssertFalse(pump.sessionFinished(session))
+    XCTAssertEqual(pump.state(of: id), .established)
+    XCTAssertTrue(pump.input(valid, at: 6))
+    XCTAssertTrue(pump.sessionFinished(session))
   }
 
   func testUnboundConnectionInputDoesNotTouchSessions() {
@@ -1453,7 +1496,7 @@ final class NetPumpSessionFinTests: XCTestCase {
     XCTAssertTrue(pump.input(dataSeg, at: 5))
     XCTAssertFalse(pump.sessionFinished(session))
     let dssFin = DssOption(
-      dataAck: nil, dataSequence: serverIdsn &+ 10, subflowSequence: 11,
+      dataAck: nil, dataSequence: serverIdsn &+ 10, subflowSequence: 0,
       dataLevelLength: 1, checksum: nil, dataFin: true)
     body = dssFin.encode(ack64: false, dsn64: true)
     options = [30, UInt8(2 + body.count)] + body
