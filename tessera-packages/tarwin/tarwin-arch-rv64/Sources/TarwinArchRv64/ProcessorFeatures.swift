@@ -18,6 +18,8 @@
 //
 // Presence bits are the fixed values of RvExtensionBit. They are a Tarwin
 // discovery encoding, not a claim that RISC-V assigns extension numbers.
+// IMSIC/APLIC topology is deliberately outside the snapshot: it is platform
+// evidence carried by RvInterruptEvidence, never a hart ISA fact.
 public enum RvExtensionBit {
   // Base and single-letter extensions.
   public static let i: UInt64 = 0
@@ -118,6 +120,37 @@ public struct RvOptionalProcessorFeatures: OptionSet, Sendable {
   public static let svvptc = Self(rawValue: 1 << 4)
 }
 
+/// What the platform description says about one hart's place in the
+/// Advanced Interrupt Architecture, beside the hart's own Ssaia extension.
+/// Section 5.1 admits the architecture only as the triple Ssaia + IMSIC +
+/// APLIC: the supervisor interrupt file is the hart's MSI target and the
+/// wired domain delivers the board's wired interrupts into it as messages.
+/// The evidence is separate from the instruction snapshot because it is
+/// platform topology, never a hart ISA bit.
+public struct RvInterruptEvidence: Equatable, Sendable {
+  /// The hart has a supervisor-level interrupt file in an IMSIC.
+  public let interruptFile: Bool
+  /// An APLIC domain delivers its wired interrupts as messages to that
+  /// file. A wired domain cannot exist without its interrupt file.
+  public let wiredDomain: Bool
+
+  @_semantics("tarwin.context.any")
+  public init(interruptFile: Bool, wiredDomain: Bool) {
+    self.interruptFile = interruptFile
+    self.wiredDomain = interruptFile && wiredDomain
+  }
+
+  /// Malformed, ambiguous or silent platform evidence admits nothing.
+  @_semantics("tarwin.context.any")
+  public static var none: RvInterruptEvidence {
+    RvInterruptEvidence(interruptFile: false, wiredDomain: false)
+  }
+
+  /// Both topology halves of section 5.1's AIA requirement.
+  @_semantics("tarwin.context.any")
+  public var complete: Bool { interruptFile && wiredDomain }
+}
+
 public struct RvProcessorFeatures {
   /// Every mandatory extension of the RVA23U64 user-profile closure plus the
   /// Zicfiss/Zicfilp pair TVISA adds to rv64.base, validated as one exact set.
@@ -159,12 +192,24 @@ public struct RvProcessorFeatures {
     vectorLengthBytes != 0 && vectorLengthBytes & (vectorLengthBytes - 1) == 0
   }
 
-  /// Mandatory once every mandatory fact is present; the composition's
-  /// unsupported-CPU refusal reads exactly this.
+  /// Whether the hart's own discovery snapshot carries every mandatory
+  /// instruction-set, translation, firmware and vector-length fact. This is
+  /// not machine admission by itself: the AIA triple also needs platform
+  /// topology evidence, which no snapshot word can represent.
   @_semantics("tarwin.context.any")
-  public var mandatoryComplete: Bool {
+  public var instructionSetMandatoryComplete: Bool {
     profileBaseline && supervisorProfile && hypervisor && sstc && svpbmt && svinval
       && svnapot && sv48 && shadowStack && landingPad && aia && sbi2 && vectorLengthValid
+  }
+
+  /// Mandatory once both the hart snapshot and the platform's interrupt
+  /// topology satisfy section 5.1. The evidence parameter is deliberately
+  /// non-optional: a caller that has not resolved the hart's IMSIC file and
+  /// wired APLIC domain cannot accidentally admit the machine from the ISA
+  /// bit alone.
+  @_semantics("tarwin.context.any")
+  public func mandatoryComplete(interrupts: RvInterruptEvidence) -> Bool {
+    instructionSetMandatoryComplete && interrupts.complete
   }
 
   // Invariant: `v.count >= 7` is checked before the first read. `has` reads
@@ -275,16 +320,18 @@ public struct RvProcessorSetFeatures: Sendable {
 
   /// Fold one online hart into the machine-wide evidence. Membership in the
   /// online-hart set is enumerator composition state; this value treats every
-  /// insertion as one distinct hart and fails closed on count overflow.
+  /// insertion as one distinct hart and fails closed on count overflow. The
+  /// interrupt evidence belongs to the same hart and is mandatory because
+  /// section 5.1's AIA row is Ssaia, IMSIC and APLIC together.
   @_semantics("tarwin.context.any")
-  public mutating func insert(_ hart: RvProcessorFeatures) {
+  public mutating func insert(_ hart: RvProcessorFeatures, interrupts: RvInterruptEvidence) {
     if hartCount == UInt32.max {
       mandatoryOnEveryHart = false
       return
     }
     let first = hartCount == 0
     hartCount += 1
-    mandatoryOnEveryHart = mandatoryOnEveryHart && hart.mandatoryComplete
+    mandatoryOnEveryHart = mandatoryOnEveryHart && hart.mandatoryComplete(interrupts: interrupts)
 
     if first {
       commonOptionalFeatures = hart.optionalFeatures
