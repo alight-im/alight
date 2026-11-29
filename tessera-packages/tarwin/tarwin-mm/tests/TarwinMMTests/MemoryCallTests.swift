@@ -1326,6 +1326,55 @@ final class MemoryCallTests: XCTestCase {
     }
   }
 
+  func testSealedParentCannotBeModifiedThroughSharedSlice() {
+    let storage = HarnessStorage()
+    guard let context = storage.makeContext() else {
+      XCTFail("context")
+      return
+    }
+    var provider = MemorySyncCalls(context)
+    let page: UInt64 = 4096
+    let floor = UInt64(1) << 43
+    let parent = invoke(&provider, TarwinCall.memoryCreate, [2 * page, 0])
+    let shared = invoke(&provider, TarwinCall.memorySlice, [parent.first, page, page, 0])
+    XCTAssertEqual(parent.status, 0)
+    XCTAssertEqual(shared.status, 0)
+    context.flatMemoryBox.bytes[0x100] = 0xa5
+    XCTAssertEqual(invoke(&provider, TarwinCall.memoryWrite, [shared.first, 0, 0x100, 1]).status, 0)
+    let mapped = invoke(&provider, TarwinCall.memoryMap, [shared.first, 0, page, 1, 0, floor])
+    XCTAssertEqual(mapped.status, 0)
+    guard let parentKoid = context.koidByHandle[parent.first],
+      let sharedKoid = context.koidByHandle[shared.first],
+      let parentObject = context.memory.object(forKoid: parentKoid),
+      let sharedObject = context.memory.object(forKoid: sharedKoid)
+    else {
+      XCTFail("objects")
+      return
+    }
+    XCTAssertTrue(context.memory.objects.pin(sharedObject, pageRange: 0..<1))
+    XCTAssertFalse(context.memory.objects.seal(parentObject))
+    XCTAssertTrue(context.memory.objects.unpin(sharedObject, pageRange: 0..<1))
+    XCTAssertEqual(context.memory.objects.markPurgeable(parentObject, volatile: true), true)
+    XCTAssertTrue(context.memory.objects.seal(parentObject))
+    XCTAssertFalse(context.memory.objects.pin(sharedObject, pageRange: 0..<1))
+    XCTAssertFalse(context.memory.objects.decommit(sharedObject, pageRange: 0..<1))
+    XCTAssertNil(context.memory.objects.volatileReclaimCandidate())
+    XCTAssertEqual(context.memory.objects.discardVolatile(parentObject), 0)
+    XCTAssertEqual(
+      invoke(&provider, TarwinCall.memoryWrite, [shared.first, 0, 0x100, 1]).status,
+      syscallStatus(4, 1))
+    XCTAssertEqual(
+      invoke(&provider, TarwinCall.memoryMap, [shared.first, 0, page, 3, 0, floor + 4 * page]).status,
+      syscallStatus(4, 1))
+    XCTAssertEqual(
+      invoke(&provider, TarwinCall.memoryProtect, [mapped.first, page, 3]).status,
+      syscallStatus(4, 1))
+    XCTAssertEqual(invoke(&provider, TarwinCall.memoryRead, [parent.first, page, 0x200, 1]).status, 0)
+    XCTAssertEqual(context.flatMemoryBox.bytes[0x200], 0xa5)
+    XCTAssertEqual(
+      invoke(&provider, TarwinCall.memoryMap, [shared.first, 0, page, 3, 2, floor + 8 * page]).status, 0)
+  }
+
   func testSealedObjectProtectionDenialIsNotAnAddressFailure() {
     let storage = HarnessStorage()
     guard let context = storage.makeContext() else {

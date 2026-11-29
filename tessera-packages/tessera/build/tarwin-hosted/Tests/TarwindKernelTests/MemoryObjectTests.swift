@@ -728,6 +728,42 @@ final class MemoryObjectTests: XCTestCase {
       [memory, UInt64(TarwinKind.memory), 2, out.address, 48]).code, 10)
   }
 
+  func testSealedParentRejectsSharedSliceWrites() throws {
+    let kernel = try boot()
+    defer { kernel.shutdown() }
+    let process = kernel.createKernelProcess(name: "memory-sealed-shared")
+    let parent = call(kernel, process, TarwinCall.memoryCreate, [2 * page, 0])
+    let shared = call(kernel, process, TarwinCall.memorySlice, [parent.first, page, page, 0])
+    XCTAssertEqual(parent.code, 0)
+    XCTAssertEqual(shared.code, 0)
+    let data = try XCTUnwrap(kernel.allocateKernelBuffer(process: process, count: 1))
+    data.withUnsafeMutableBytes { $0[0] = 0xa5 }
+    XCTAssertEqual(call(kernel, process, TarwinCall.memoryWrite,
+      [shared.first, 0, data.address, 1]).code, 0)
+    let floor = UInt64(1) << 43
+    let mapped = call(kernel, process, TarwinCall.memoryMap, [shared.first, 0, page, 1, 0, floor])
+    XCTAssertEqual(mapped.code, 0)
+    let info = try XCTUnwrap(kernel.allocateKernelBuffer(process: process, count: 48))
+    XCTAssertEqual(call(kernel, process, TarwinCall.objectInfo,
+      [parent.first, UInt64(TarwinKind.memory), 1, info.address, 48]).code, 0)
+    let parentKoid = info.withUnsafeMutableBytes { $0.load(fromByteOffset: 24, as: UInt64.self) }
+    try kernel.state.lock.withLock {
+      let object = try XCTUnwrap(kernel.state.memoryComposition.object(forKoid: parentKoid))
+      XCTAssertTrue(kernel.state.memoryComposition.objects.seal(object))
+    }
+    data.withUnsafeMutableBytes { $0[0] = 0x5a }
+    XCTAssertEqual(call(kernel, process, TarwinCall.memoryWrite,
+      [shared.first, 0, data.address, 1]).code, 4)
+    XCTAssertEqual(call(kernel, process, TarwinCall.memoryProtect, [mapped.first, page, 3]).code, 4)
+    XCTAssertEqual(call(kernel, process, TarwinCall.memoryMap,
+      [shared.first, 0, page, 3, 0, floor + 4 * page]).code, 4)
+    XCTAssertEqual(call(kernel, process, TarwinCall.memoryRead,
+      [parent.first, page, data.address, 1]).code, 0)
+    data.withUnsafeMutableBytes { XCTAssertEqual($0[0], 0xa5) }
+    XCTAssertEqual(call(kernel, process, TarwinCall.memoryMap,
+      [shared.first, 0, page, 3, 2, floor + 8 * page]).code, 0)
+  }
+
   func testSealedMemoryProtectionDenial() throws {
     let kernel = try boot()
     defer { kernel.shutdown() }
