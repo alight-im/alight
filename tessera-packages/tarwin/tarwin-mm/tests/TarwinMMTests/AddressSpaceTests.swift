@@ -504,3 +504,79 @@ import Testing
     }
   }
 }
+
+@Test func spaceAccountingMatchesMappingCommittedTotals() {
+  var objectSlots = [MemoryObjectRecord](repeating: MemoryObjectRecord(), count: 2)
+  var entrySlots = [MemoryObjectPage](repeating: MemoryObjectPage(), count: 8)
+  var pageSlots = [MemoryPageSlot](repeating: MemoryPageSlot(), count: 4)
+  let backing = UnsafeMutableRawPointer.allocate(byteCount: 4 * 4096, alignment: 4096)
+  defer { backing.deallocate() }
+  objectSlots.withUnsafeMutableBufferPointer { objects in
+    entrySlots.withUnsafeMutableBufferPointer { entries in
+      pageSlots.withUnsafeMutableBufferPointer { pages in
+        let bytes = UnsafeMutableRawBufferPointer(start: backing, count: 4 * 4096)
+        guard let memory = MemoryObjectSpace(
+          objects: objects, entries: entries, pages: pages, bytes: bytes,
+          pageCapacity: 4, pageSize: 4096),
+          let committedObject = memory.create(kind: .anonymous, pages: 2),
+          let lazyObject = memory.create(kind: .anonymous, pages: 1)
+        else {
+          Issue.record("objects")
+          return
+        }
+        let precommitted = memory.commit(committedObject, pageRange: 0..<2)
+        #expect(precommitted)
+        var mappingSlots = [MappingRecord](repeating: MappingRecord(), count: 4)
+        var reservationSlots = [ReservationRecord](repeating: ReservationRecord(), count: 1)
+        mappingSlots.withUnsafeMutableBufferPointer { mappings in
+          reservationSlots.withUnsafeMutableBufferPointer { reservations in
+            guard let space = UserAddressSpace(
+              mappings: mappings, reservations: reservations, architecture: .x64, userBits: 47)
+            else {
+              Issue.record("space")
+              return
+            }
+            let base = UInt64(1) << 43
+            // No mappings: both totals are zero even with a live reservation.
+            let reservedArena = space.reserve(base: base, size: 64 * 4096)
+            #expect(reservedArena)
+            let empty = space.mappedAndResidentBytes(objects: memory)
+            #expect(empty.mapped == 0 && empty.resident == 0)
+            // Two mappings: one fully committed, one demand-zero. Guards own
+            // no object bytes and never enter the mapped total.
+            let first = space.map(
+              space: memory, object: committedObject, objectOffset: 0, size: 2 * 4096,
+              fixedBase: base, dynamicBase: 0, protection: .readWrite,
+              writeRight: true, executeRight: false, guardBefore: 4096, guardAfter: 4096)
+            #expect(first == base)
+            let second = space.map(
+              space: memory, object: lazyObject, objectOffset: 0, size: 4096,
+              fixedBase: base + 4 * 4096, dynamicBase: 0, protection: .readWrite,
+              writeRight: true, executeRight: false)
+            #expect(second == base + 4 * 4096)
+            let both = space.mappedAndResidentBytes(objects: memory)
+            #expect(both.mapped == 3 * 4096)
+            #expect(both.resident == 2 * 4096)
+            // The resident total is exactly the sum of the mapping windows'
+            // committed classification, so a partial-window map counts only
+            // the pages it covers.
+            let partial = space.map(
+              space: memory, object: committedObject, objectOffset: 4096, size: 4096,
+              fixedBase: base + 6 * 4096, dynamicBase: 0, protection: .read,
+              writeRight: true, executeRight: false)
+            #expect(partial == base + 6 * 4096)
+            let withPartial = space.mappedAndResidentBytes(objects: memory)
+            #expect(withPartial.mapped == 4 * 4096)
+            #expect(withPartial.resident == 3 * 4096)
+            // Unmapping shrinks both totals exactly.
+            let unmappedHead = space.unmap(base: base)
+            #expect(unmappedHead)
+            let afterUnmap = space.mappedAndResidentBytes(objects: memory)
+            #expect(afterUnmap.mapped == 2 * 4096)
+            #expect(afterUnmap.resident == 4096)
+          }
+        }
+      }
+    }
+  }
+}
