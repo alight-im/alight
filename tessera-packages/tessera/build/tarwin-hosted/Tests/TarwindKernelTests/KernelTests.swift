@@ -52,10 +52,10 @@ final class KernelTests: XCTestCase {
     for qos in [SchedClass.idle, SchedClass.background] {
       guard case .background = hostedSchedulingPolicy(key(qos)) else { return XCTFail() }
     }
-    for qos in [SchedClass.utility, SchedClass.normal] {
-      guard case .default = hostedSchedulingPolicy(key(qos)) else { return XCTFail() }
-    }
-    for qos in [SchedClass.initiated, SchedClass.interactive, SchedClass.deadline] {
+    guard case .utility = hostedSchedulingPolicy(key(SchedClass.utility)) else { return XCTFail() }
+    guard case .default = hostedSchedulingPolicy(key(SchedClass.normal)) else { return XCTFail() }
+    guard case .userInitiated = hostedSchedulingPolicy(key(SchedClass.initiated)) else { return XCTFail() }
+    for qos in [SchedClass.interactive, SchedClass.deadline] {
       guard case .interactive = hostedSchedulingPolicy(key(qos)) else { return XCTFail() }
     }
     guard case .realtime(let period, let budget) = hostedSchedulingPolicy(key(SchedClass.deadline, budget: 10), periodNanos: 100) else { return XCTFail() }

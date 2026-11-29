@@ -8,6 +8,7 @@ public enum TaskCommand: Sendable {
   case suspendThread(id: UInt64)
   case resumeThread(id: UInt64)
   case terminateThread(id: UInt64)
+  case setThreadPolicy(id: UInt64, policy: UInt32, periodNanos: UInt64, computationNanos: UInt64)
   case terminate
   case snapshot(address: UInt64, size: UInt64)
   case threadIdentity(id: UInt64)
@@ -23,6 +24,7 @@ public enum TaskCommand: Sendable {
     case suspendThread = 6
     case resumeThread = 7
     case terminateThread = 13
+    case setThreadPolicy = 14
     case terminate = 8
     case snapshot = 9
     case threadIdentity = 10
@@ -38,6 +40,7 @@ public enum TaskCommand: Sendable {
       case .createThread: 48
       case .setThreadState: 288
       case .suspendThread, .resumeThread, .threadIdentity, .terminateThread: 16
+      case .setThreadPolicy: 40
       case .terminate: 8
       }
     }
@@ -59,6 +62,7 @@ public enum TaskCommand: Sendable {
     case .suspendThread: .suspendThread
     case .resumeThread: .resumeThread
     case .terminateThread: .terminateThread
+    case .setThreadPolicy: .setThreadPolicy
     case .terminate: .terminate
     case .snapshot: .snapshot
     case .threadIdentity: .threadIdentity
@@ -119,6 +123,18 @@ public enum TaskCommand: Sendable {
       self = .resumeThread(id: read64(bytes, 8))
     case .terminateThread:
       self = .terminateThread(id: read64(bytes, 8))
+    case .setThreadPolicy:
+      let policy = read32(bytes, 16)
+      let period = read64(bytes, 24)
+      let computation = read64(bytes, 32)
+      guard read32(bytes, 20) == 0, policy <= 5 else { return nil }
+      if policy == 1 {
+        guard computation != 0, computation <= period else { return nil }
+      } else {
+        guard period == 0, computation == 0 else { return nil }
+      }
+      self = .setThreadPolicy(
+        id: read64(bytes, 8), policy: policy, periodNanos: period, computationNanos: computation)
     case .terminate:
       self = .terminate
     case .snapshot:
@@ -181,6 +197,12 @@ public enum TaskCommand: Sendable {
       write(UInt32(0), bytes, 284)
     case .suspendThread(let id), .resumeThread(let id), .threadIdentity(let id), .terminateThread(let id):
       write(id, bytes, 8)
+    case .setThreadPolicy(let id, let policy, let period, let computation):
+      write(id, bytes, 8)
+      write(policy, bytes, 16)
+      write(UInt32(0), bytes, 20)
+      write(period, bytes, 24)
+      write(computation, bytes, 32)
     case .readMemory(let address, let size), .writeMemory(let address, .staged(let size)):
       guard size > 0, size <= TaskMemoryTransfer.maximumSize,
         opcode == .readMemory || size > TaskMemoryTransfer.inlineLimit

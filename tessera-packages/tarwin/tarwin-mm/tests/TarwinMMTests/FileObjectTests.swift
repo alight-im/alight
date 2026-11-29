@@ -341,3 +341,127 @@ private func withFileMemorySpace(
     }
   }
 }
+
+@Test func volatileFileLeasesReclaimWithoutReportingFileDataLoss() {
+  withFileMemorySpace { space in
+    var pager = MockFilePager(fileBytes: [UInt8](repeating: 0, count: 8192))
+    pager.fileBytes[0] = 65
+    pager.fileBytes[4096] = 66
+    defer { pager.deallocateFrames() }
+    let pin: FilePagePin = { object, offset, validBytes, pageSize, write in
+      pager.pin(
+        object: object, offset: offset, validBytes: validBytes, pageSize: pageSize, write: write)
+    }
+    let unpin: FilePageUnpin = { token, dirty in pager.unpin(token, dirty) }
+    let upgrade: FilePageUpgrade = { token in pager.upgrade(token) }
+
+    guard let file = space.create(kind: .file, pages: 2, fileObject: 7, fileSize: 8192),
+      let clone = space.clone(file)
+    else {
+      Issue.record("file object setup")
+      return
+    }
+
+    var compressedBytes = [UInt8](repeating: 0, count: 4096)
+    var compressedSlots = [CompressedSlot](repeating: .init(), count: 2)
+    var swapSlots = [SwapSlot](repeating: SwapSlot(), count: 2)
+    let keyMemory = UnsafeMutablePointer<UInt8>.allocate(capacity: 32)
+    let nonceMemory = UnsafeMutablePointer<UInt8>.allocate(capacity: 24)
+    let scratchMemory = UnsafeMutablePointer<UInt8>.allocate(capacity: 4224)
+    let secondScratchMemory = UnsafeMutablePointer<UInt8>.allocate(capacity: 4224)
+    let swapOutputMemory = UnsafeMutablePointer<UInt8>.allocate(capacity: 4224)
+    defer {
+      keyMemory.deallocate()
+      nonceMemory.deallocate()
+      scratchMemory.deallocate()
+      secondScratchMemory.deallocate()
+      swapOutputMemory.deallocate()
+    }
+    let keyBuffer = UnsafeMutableBufferPointer(start: keyMemory, count: 32)
+    let nonceScratch = UnsafeMutableBufferPointer(start: nonceMemory, count: 24)
+    guard let swapKey = BootSwapKey(key: keyBuffer) else {
+      Issue.record("swap key")
+      return
+    }
+    compressedBytes.withUnsafeMutableBufferPointer { poolStorage in
+      compressedSlots.withUnsafeMutableBufferPointer { slotBuffer in
+        swapSlots.withUnsafeMutableBufferPointer { swapSlotBuffer in
+          guard var pool = CompressedSegment(identity: 78, storage: poolStorage, slots: slotBuffer)
+          else {
+            Issue.record("pool")
+            return
+          }
+          var ledger = SwapLedger(slots: swapSlotBuffer)
+          let scratch = UnsafeMutableBufferPointer(start: scratchMemory, count: 4224)
+          let secondScratch = UnsafeMutableBufferPointer(start: secondScratchMemory, count: 4224)
+          let swapImage = [UInt8](repeating: 0, count: 4096)
+          // A shared file lease is reclaimable volatile memory, but releasing
+          // it is not data loss: the file cache still owns the contents.
+          let sharedReadFault = swapImage.withUnsafeBufferPointer { image in
+            space.resolveFault(
+              file, page: 0, writable: false, frameScratch: scratch,
+              compressedPool: &pool, ledger: &ledger, key: swapKey,
+              swapInput: { _ in UnsafeRawBufferPointer(image) },
+              compressedScratch: secondScratch, nonceScratch: nonceScratch,
+              pinFilePage: pin, unpinFilePage: unpin, upgradeFilePage: upgrade)
+          }
+          #expect(sharedReadFault == .mapReadOnly)
+          #expect(space.markPurgeable(file, volatile: true) == true)
+          #expect(space.volatileReclaimCandidate() == file)
+          #expect(space.discardVolatile(file) == 0)
+          var table = TestTable()
+          let swapOutput = UnsafeMutableBufferPointer(start: swapOutputMemory, count: 4224)
+          let blockedReclaim = space.reclaimStep(
+            compressedPool: &pool, ledger: &ledger, key: swapKey,
+            device: .laptop, coldThreshold: 255,
+            frameScratch: scratch, compressedScratch: secondScratch,
+            swapOutput: { _ in swapOutput }, nonceScratch: nonceScratch, table: &table)
+          let pagerReclaim = space.reclaimStep(
+            compressedPool: &pool, ledger: &ledger, key: swapKey,
+            device: .laptop, coldThreshold: 255,
+            frameScratch: scratch, compressedScratch: secondScratch,
+            swapOutput: { _ in swapOutput }, nonceScratch: nonceScratch, table: &table,
+            unpinFilePage: unpin)
+          #expect(blockedReclaim == .exhausted)
+          #expect(pagerReclaim == .purgeVolatile)
+          #expect(space.markPurgeable(file, volatile: false) == true)
+          #expect(space.faultBacking(file, page: 0) == .file)
+
+          // In a private file mapping, cache leases are reclaimable without
+          // loss, but a private copy-on-write frame is volatile data. One
+          // discard releases both states and the nonvolatile transition
+          // reports only the private data loss.
+          let cloneWriteFault = swapImage.withUnsafeBufferPointer { image in
+            space.resolveFault(
+              clone, page: 0, writable: true, frameScratch: scratch,
+              compressedPool: &pool, ledger: &ledger, key: swapKey,
+              swapInput: { _ in UnsafeRawBufferPointer(image) },
+              compressedScratch: secondScratch, nonceScratch: nonceScratch,
+              pinFilePage: pin, unpinFilePage: unpin, upgradeFilePage: upgrade)
+          }
+          let cloneReadFault = swapImage.withUnsafeBufferPointer { image in
+            space.resolveFault(
+              clone, page: 1, writable: false, frameScratch: scratch,
+              compressedPool: &pool, ledger: &ledger, key: swapKey,
+              swapInput: { _ in UnsafeRawBufferPointer(image) },
+              compressedScratch: secondScratch, nonceScratch: nonceScratch,
+              pinFilePage: pin, unpinFilePage: unpin, upgradeFilePage: upgrade)
+          }
+          #expect(cloneWriteFault == .mapWritable)
+          #expect(cloneReadFault == .mapReadOnly)
+          #expect(space.markPurgeable(clone, volatile: true) == true)
+          #expect(space.volatileReclaimCandidate() == clone)
+          #expect(space.discardVolatile(clone, unpinFilePage: unpin) == 2)
+          #expect(space.markPurgeable(clone, volatile: false) == false)
+          #expect(space.faultBacking(clone, page: 0) == .file)
+          #expect(space.faultBacking(clone, page: 1) == .file)
+
+          let destroyedClone = space.destroy(clone, unpinFilePage: unpin)
+          let destroyedFile = space.destroy(file, unpinFilePage: unpin)
+          #expect(destroyedClone)
+          #expect(destroyedFile)
+        }
+      }
+    }
+  }
+}
