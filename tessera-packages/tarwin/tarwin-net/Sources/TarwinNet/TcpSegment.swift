@@ -11,6 +11,11 @@ public struct TcpOptions {
   public fileprivate(set) var mss: UInt16?, scale: UInt8?, sackPermitted = false,
     sacks: [SackBlock] = []
   public fileprivate(set) var timestamp: UInt32?, timestampEcho: UInt32?
+  /// RFC 7413 Fast Open option (kind 34). A request is the empty-cookie
+  /// form; a nonempty cookie is 4...16 bytes. Invalid lengths and non-SYN
+  /// occurrences are ignored as the RFC requires.
+  public fileprivate(set) var fastOpenCookieRequest = false
+  public fileprivate(set) var fastOpenCookie: [UInt8]?
   /// Multipath options (kind 30) as (subtype, body) pairs in wire order.
   /// Bodies start at the subtype octet itself — exactly what the per-subtype
   /// decoders (MpCapable.decode, MpJoin.decode, DssOption.decode) consume.
@@ -113,6 +118,18 @@ public func tcpSegment(_ b: [UInt8]) -> TcpSegment? {
       // RFC 8684: subtype is the high nibble of the first body octet.
       guard n >= 3 else { return nil }
       opt.multipath.append((b[at + 2] >> 4, b[at + 2..<at + n]))
+    case 34:
+      if syn {
+        if n == 2 {
+          if !opt.fastOpenCookieRequest, opt.fastOpenCookie == nil {
+            opt.fastOpenCookieRequest = true
+          }
+        } else if n >= 6, n <= 18, n % 2 == 0, opt.fastOpenCookie == nil,
+          !opt.fastOpenCookieRequest
+        {
+          opt.fastOpenCookie = Array(b[at + 2..<at + n])
+        }
+      }
     default: break
     }
     at += n
