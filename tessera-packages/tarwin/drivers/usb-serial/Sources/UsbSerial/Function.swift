@@ -32,7 +32,7 @@ public struct UsbSerialFunction: Equatable, Sendable {
   /// endpoint, or, an FTDI chip, with every packet.
   public var reportsSignals: Bool {
     switch dialect {
-    case .acm, .ch34x: return notification != nil
+    case .acm, .ch34x, .pl2303: return notification != nil
     case .ftdi: return true
     case .cp210x: return false
     }

@@ -6,8 +6,9 @@ PSTN 1.2), which is what development boards, modems, debug probes and
 USB-to-serial adapters present when they need no vendor driver, and the
 bridge chips most adapters and boards are built on, which speak their
 makers' requests instead: Silicon Labs CP210x, FTDI's single-port chips
-(FT232B, FT232R, FT232H, FT-X) and WCH CH340/CH341. Decisions PD-073 to
-PD-077 and PD-114 to PD-117 record what the specifications leave open.
+(FT232B, FT232R, FT232H, FT-X), WCH CH340/CH341 and Prolific's
+single-port PL2303 family. Decisions PD-073 to PD-077 and PD-114 to PD-117
+record what the specifications leave open.
 
 - `SerialPort` (its own target) is the `Serial` family as a driver registers
   it: `SerialPortDescription`, `SerialPortState` with its counters, the
@@ -56,10 +57,10 @@ PD-077 and PD-114 to PD-117 record what the specifications leave open.
   before each, and can stall, hold its output, burst input and raise
   SERIAL_STATE notifications split over packets.
   `SimulatedCP210x` (one or two ports), `SimulatedFTDI` (full and high
-  speed) and `SimulatedCH340` model the bridge chips from their makers'
-  documents: each works out the line from the divisors and registers it is
-  given, refuses bytes before it is brought up, and journals line changes
-  the same way.
+  speed), `SimulatedCH340` and `SimulatedPL2303` model the bridge chips
+  from their makers' documents: each works out the line from the divisors
+  and registers it is given, refuses bytes before it is brought up, and
+  journals line changes the same way.
 
 ## Tests
 
@@ -76,9 +77,10 @@ after millions of bytes and thousands of requests as at the start.
 
 - Remote wake on ring indicate or received bytes: the function is suspended
   with no wake armed.
-- PL2303, FTDI's multi-port chips (FT2232, FT4232) and the FT8U232AM,
-  bridges sold under another vendor and product than the chip maker's, and
-  the other PSTN models.
+- The PL2303TA (whose descriptor is the GT's and is told from it only by
+  a control probe), the multi-port PL256x family, FTDI's multi-port chips
+  (FT2232, FT4232) and the FT8U232AM, bridges sold under another vendor
+  and product than the chip maker's, and the other PSTN models.
 - Break on a bridge chip (it is a level the driver would have to time, and
   the port has no timer), and a CP210x's input lines (it has to be asked;
   it does not tell).

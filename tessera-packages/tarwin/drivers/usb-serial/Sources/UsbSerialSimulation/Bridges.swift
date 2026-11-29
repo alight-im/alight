@@ -495,3 +495,197 @@ public final class SimulatedCH340: SimulatedSerialBridge {
     }
   }
 }
+
+/// A release of Prolific's PL2303 family as its descriptor announces it.
+public enum SimulatedPL2303Release: Equatable, Sendable {
+  case h, hx, hxd, tb, hxn
+}
+
+/// A single-port PL2303-family bridge. The line coding is the class-shaped
+/// seven-byte request the chips share; the first four bytes are either the
+/// rate itself or a divisor encoding with bit 31 set. The interrupt status
+/// packet carries the modem lines and UART errors in its ninth byte.
+public final class SimulatedPL2303: SimulatedSerialBridge {
+  public let releaseKind: SimulatedPL2303Release
+  public private(set) var release: UInt16
+  /// Errors the UART has to tell in its next status packet: bit 2 break,
+  /// 4 framing, 5 parity and 6 overrun of the status byte.
+  public var lineErrors: UInt8 = 0 { didSet { if lineErrors != 0 { statusOwed = true } } }
+  private var statusOwed = false
+  private var registers: [UInt16: UInt8] = [:]
+
+  private let interfaceNumber: UInt8
+
+  public init(release: SimulatedPL2303Release = .hxn, splitStatusEndpoint: Bool = false) {
+    releaseKind = release
+    self.release = 0x0400
+    interfaceNumber = splitStatusEndpoint ? 1 : 0
+    let highSpeed: Bool
+    switch release {
+    case .h, .hx, .hxd: highSpeed = false
+    case .tb, .hxn: highSpeed = true
+    }
+    let packet = UInt16(highSpeed ? 512 : 64)
+    let interrupt = SimulatedEndpoint(address: 0x81, attributes: 3, maxPacket: 10, interval: 1)
+    let bulkIn = SimulatedEndpoint(address: 0x82, attributes: 2, maxPacket: packet, interval: 0)
+    let bulkOut = SimulatedEndpoint(address: 0x02, attributes: 2, maxPacket: packet, interval: 0)
+    var interfaces = [
+      SimulatedInterface(
+        number: 0, classCode: 0xff,
+        endpoints: splitStatusEndpoint ? [interrupt] : [interrupt, bulkIn, bulkOut])
+    ]
+    if splitStatusEndpoint {
+      interfaces.append(
+        SimulatedInterface(number: 1, classCode: 0xff, endpoints: [bulkIn, bulkOut]))
+    }
+    super.init(
+      speed: highSpeed ? .high : .full,
+      configurations: [SimulatedConfiguration(attributes: 0xa0, interfaces: interfaces)],
+      usbVersion: highSpeed ? 0x0200 : 0x0110)
+    vendor = 0x067b
+    switch release {
+    case .h:
+      product = 0x2303
+      self.release = 0x0100
+    case .hx:
+      product = 0x2303
+      self.release = 0x0300
+    case .hxd:
+      product = 0x2303
+      self.release = 0x0400
+    case .tb:
+      product = 0x2304
+      self.release = 0x0500
+    case .hxn:
+      product = 0x23d3
+      self.release = 0x0400
+    }
+  }
+
+  public override var controlPacketBytes: UInt8 {
+    releaseKind == .h ? 8 : 64
+  }
+
+  public override func deviceDescriptor() -> [UInt8] {
+    var bytes = super.deviceDescriptor()
+    bytes[12] = UInt8(release & 0xff)
+    bytes[13] = UInt8(release >> 8)
+    return bytes
+  }
+
+  override func inputsChanged() { statusOwed = true }
+
+  private var maximumRate: UInt32 {
+    switch releaseKind {
+    case .h: return 1_228_800
+    case .hx: return 6_000_000
+    case .hxd, .tb, .hxn: return 12_000_000
+    }
+  }
+
+  /// The rate the first four bytes of a line coding give the chip, or nil
+  /// for an encoding it does not have.
+  private func rate(_ bytes: [UInt8]) -> UInt32? {
+    let raw = UInt32(bytes[0]) | UInt32(bytes[1]) << 8 | UInt32(bytes[2]) << 16
+      | UInt32(bytes[3]) << 24
+    if raw & 0x8000_0000 == 0 { return raw <= maximumRate ? raw : nil }
+    if releaseKind == .hxn { return nil }
+    let baseline: UInt64 = 384_000_000
+    let mantissa: UInt64
+    let shift: UInt64
+    if releaseKind == .tb {
+      mantissa = UInt64(bytes[0]) | UInt64(bytes[1] & 0x07) << 8
+      let exponent = UInt64(bytes[2] & 1) | UInt64(bytes[1] >> 4)
+      shift = exponent
+    } else {
+      mantissa = UInt64(bytes[0]) | UInt64(bytes[1] & 1) << 8
+      let exponent = UInt64(bytes[1] >> 1 & 0x07)
+      shift = exponent * 2
+    }
+    guard mantissa != 0, shift < 63 else { return nil }
+    let rate = (baseline / mantissa) >> shift
+    guard rate <= maximumRate, rate <= UInt32.max else { return nil }
+    return UInt32(rate)
+  }
+
+  public override func classRequest(_ setup: SimulatedSetup, _ data: [UInt8]) -> SimulatedResponse? {
+    let before = line
+    defer { if line != before { lineChanged() } }
+    switch (setup.requestType, setup.request) {
+    case (0x21, 0x20):  // SET_LINE_CODING shaped request
+      guard setup.index == interfaceNumber, data.count == 7 else {
+        noteProtocolError("a line coding for another interface or of another length")
+        return .stall
+      }
+      guard let rate = rate(Array(data[..<4])), rate > 0 else {
+        noteProtocolError("a rate encoding the chip does not have")
+        return .stall
+      }
+      guard data[4] <= 2, data[5] <= 4, (5...8).contains(data[6]) else {
+        noteProtocolError("framing the chip does not have")
+        return .stall
+      }
+      line.bitsPerSecond = rate
+      line.stopHalves = data[4] + 2
+      line.parity = data[5]
+      line.dataBits = data[6]
+      enabled = true
+      return .ack
+    case (0x21, 0x22):  // DTR and RTS
+      guard setup.index == interfaceNumber, setup.value & ~3 == 0 else {
+        noteProtocolError("control lines for another interface or with reserved bits")
+        return .stall
+      }
+      line.dataTerminalReady = setup.value & 1 != 0
+      line.requestToSend = setup.value & 2 != 0
+      return .ack
+    case (0x40, 1), (0x40, 0x80):  // Vendor write
+      guard releaseKind != .hxn || setup.request == 0x80 else {
+        noteProtocolError("the old vendor write request on a new release")
+        return .stall
+      }
+      registers[setup.value] = UInt8(truncatingIfNeeded: setup.index)
+      return .ack
+    case (0xc0, 1), (0xc0, 0x81):  // Vendor read
+      guard releaseKind != .hxn || setup.request == 0x81 else {
+        noteProtocolError("the old vendor read request on a new release")
+        return .stall
+      }
+      return .data([registers[setup.value] ?? 0])
+    default:
+      noteProtocolError("request \(setup.request), which this model of the chip does not have")
+      return .stall
+    }
+  }
+
+  public override func output(endpoint: UInt8, data: [UInt8], stream: UInt16) -> SimulatedResponse {
+    guard endpoint == 0x02 else { return .stall }
+    if stallNext.remove(endpoint) != nil { return .stall }
+    guard enabled, line.bitsPerSecond != 0 else {
+      noteProtocolError("bytes sent before the chip was set up")
+      return .stall
+    }
+    if holdsOutput { return .nak }
+    sent += data
+    return .ack
+  }
+
+  public override func input(endpoint: UInt8, length: Int, stream: UInt16) -> SimulatedResponse {
+    if stallNext.remove(endpoint) != nil { return .stall }
+    switch endpoint {
+    case 0x81:
+      guard statusOwed else { return .nak }
+      statusOwed = false
+      var status: UInt8 = lineErrors
+      if inputs.carrier { status |= 0x01 }
+      if inputs.dataSetReady { status |= 0x02 }
+      if inputs.ring { status |= 0x08 }
+      lineErrors = 0
+      return .data([0, 0, 0, 0, 0, 0, 0, 0, status, 0])
+    case 0x82:
+      guard enabled, bytesWaiting > 0 else { return .nak }
+      return .data(take(length))
+    default: return .stall
+    }
+  }
+}
