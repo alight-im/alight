@@ -1333,9 +1333,14 @@ TARWIN_VECTOR_STUB 15
  * kernel stack and placed the vector-table slot in x18.  On the first nested
  * exception this CPU takes, entry moves to the per-CPU exception stack whose
  * top is published through TPIDR_EL1; nested exceptions continue on the same
- * stack.  Build the §8/§11 frame, save all scalar, floating-point and vector
- * state, pass it to the composition dispatcher and restore it exactly if
- * dispatch returns.  Fatal kernel exceptions do not return.
+ * stack.  Build the §8/§11 frame and save all scalar, floating-point and
+ * vector state for the composition dispatcher.  Scalar state is restored
+ * exactly if dispatch returns.  The live vector lane is not reloaded here:
+ * kernel code runs with general-purpose registers only, and the deliberate
+ * kernel floating-point bracket preserves the interrupted lane, so the lane
+ * is already correct.  Reloading q registers would also destroy the upper
+ * lanes of a live scalable vector on every exception return.  Fatal kernel
+ * exceptions do not return.
  */
 .balign 16
 tarwin_vector_common:
@@ -1645,22 +1650,16 @@ tarwin_vector_common:
     b 3f
 2:  cbz x12, tarwin_vector_no_percpu
 3:  msr s3_3_c2_c5_1, x12          /* GCSPR_EL0 */
-1:  ldp q0, q1, [x9, #(TARWIN_FRAME_Q0 + 0)]
-    ldp q2, q3, [x9, #(TARWIN_FRAME_Q0 + 32)]
-    ldp q4, q5, [x9, #(TARWIN_FRAME_Q0 + 64)]
-    ldp q6, q7, [x9, #(TARWIN_FRAME_Q0 + 96)]
-    ldp q8, q9, [x9, #(TARWIN_FRAME_Q0 + 128)]
-    ldp q10, q11, [x9, #(TARWIN_FRAME_Q0 + 160)]
-    ldp q12, q13, [x9, #(TARWIN_FRAME_Q0 + 192)]
-    ldp q14, q15, [x9, #(TARWIN_FRAME_Q0 + 224)]
-    ldp q16, q17, [x9, #(TARWIN_FRAME_Q0 + 256)]
-    ldp q18, q19, [x9, #(TARWIN_FRAME_Q0 + 288)]
-    ldp q20, q21, [x9, #(TARWIN_FRAME_Q0 + 320)]
-    ldp q22, q23, [x9, #(TARWIN_FRAME_Q0 + 352)]
-    ldp q24, q25, [x9, #(TARWIN_FRAME_Q0 + 384)]
-    ldp q26, q27, [x9, #(TARWIN_FRAME_Q0 + 416)]
-    ldp q28, q29, [x9, #(TARWIN_FRAME_Q0 + 448)]
-    ldp q30, q31, [x9, #(TARWIN_FRAME_Q0 + 480)]
+1:
+    /* Do not reload q0...q31 here.  The frame copy above is evidence for the
+     * dispatcher, not a write-back cache: the kernel's general-register
+     * profile and the floating-point bracket keep the live lane exact while
+     * this exception runs.  An AArch64 write to a q register zeroes the upper
+     * lanes of the corresponding scalable z register, so these loads would
+     * silently destroy live SVE state on every syscall, interrupt or fault
+     * return.  Context switches deliberately restore the ordinary lane with
+     * tarwin_aarch64_context_switch before restoring the extended lane.
+     */
 
     ldp x0, x1, [x9, #0]
     ldp x2, x3, [x9, #16]
