@@ -210,11 +210,14 @@ public struct ProcessExecution: ~Copyable {
     else { return nil }
     let slots = unsafe PinnedSlab(slots)
     for i in slots.indices where slots[i].thread != nil { return nil }
+    // Every failure edge runs before attachment: a rollback detach after
+    // attach could be the final population decrement of a job an ancestor
+    // kill condemned while the table was being built, and an observerless
+    // rollback has no way to deliver that Dead transition. Constructing the
+    // table first leaves nothing failable after attach, so the tree never
+    // sees the population of a process that does not exist.
+    guard let table = unsafe HandleTable(storage: cells, salt: salt) else { return nil }
     guard let member = unsafe tree.attach(header.pointee, to: job) else { return nil }
-    guard let table = unsafe HandleTable(storage: cells, salt: salt) else {
-      _ = tree.detach(member)
-      return nil
-    }
     for i in slots.indices {
       slots[i].nextFree = i + 1 == slots.count ? -1 : Int32(i + 1)
     }
