@@ -143,7 +143,7 @@ final class WorkIntervalAccountingMachineTests: XCTestCase {
   func testWorkIntervalSliceAccountingBenchmark() {
     var machine = makeMachine(recorder: WorkIntervalRecorder())
     machine.sink.recordEvents = false
-    measure {
+    measureOperations {
       for _ in 0..<1_024 {
         machine.beginCPUAccounting(executing: 8, charging: 7)
         machine.endCPUAccounting(executing: 8, charging: 7)

@@ -384,7 +384,7 @@ final class RunQueueScaleBenchmarks: XCTestCase {
     let storage = ExtendedQueueStorage(residents)
     var cpu = filled(storage)
     var now = UInt64(1_000)
-    measure {
+    measureOperations {
       for _ in 0..<1_024 {
         now += 1_000
         _ = cpu.select(now: now, yield: true)
@@ -403,7 +403,7 @@ final class RunQueueScaleBenchmarks: XCTestCase {
       }
     }
     var now = UInt64(1_000)
-    measure {
+    measureOperations {
       for _ in 0..<1_024 {
         now += 250_000
         _ = cpu.select(now: now)
@@ -419,7 +419,7 @@ final class RunQueueScaleBenchmarks: XCTestCase {
     let running = cpu.running
     var now = UInt64(1_000)
     var id = UInt64(1)
-    measure {
+    measureOperations {
       for _ in 0..<1_024 {
         id = id % UInt64(self.residents) + 1
         if id == running { continue }
@@ -434,7 +434,7 @@ final class RunQueueScaleBenchmarks: XCTestCase {
     let storage = ExtendedQueueStorage(residents + 1)
     var cpu = filled(storage)
     var id = UInt64(1 << 40)
-    measure {
+    measureOperations {
       for _ in 0..<1_024 {
         id += 1
         _ = cpu.create(id: id, qos: SchedClass.utility)
@@ -448,7 +448,7 @@ final class RunQueueScaleBenchmarks: XCTestCase {
     let storage = ExtendedQueueStorage(residents)
     var cpu = filled(storage)
     var id = UInt64(1)
-    measure {
+    measureOperations {
       for _ in 0..<1_024 {
         id = id % UInt64(self.residents) + 1
         _ = cpu.setStoppedAtUserReturn(id, stopped: true, now: 0)
@@ -463,7 +463,7 @@ final class RunQueueScaleBenchmarks: XCTestCase {
     let storage = ExtendedQueueStorage(residents)
     var cpu = filled(storage)
     _ = cpu.select(now: 0)
-    measure {
+    measureOperations {
       for _ in 0..<256 {
         _ = cpu.readyMigrationCandidate(now: 0)
         var seen = 0
@@ -483,7 +483,7 @@ final class RunQueueScaleBenchmarks: XCTestCase {
       XCTAssertTrue(heart.create(id: id, qos: id % 2 == 0 ? SchedClass.utility : SchedClass.normal))
     }
     var classes = 0
-    measure {
+    measureOperations {
       for _ in 0..<4_096 {
         heart.forEachResidentClass { _ in classes += 1 }
       }
@@ -536,7 +536,7 @@ final class RunQueueScaleBenchmarks: XCTestCase {
         var observed = UInt32(0)
         XCTAssertNotEqual(
           coordinator.workIntervalFrequencyDemand(cluster: 0, interval: interval, now: 150), 0)
-        measure {
+        measureOperations {
           for _ in 0..<1_024 {
             observed = coordinator.workIntervalFrequencyDemand(
               cluster: 0, interval: interval, now: 150) ?? 0

@@ -391,7 +391,7 @@ final class ArmLazyVectorTests: XCTestCase {
     }
     let before = areas.lookups
     var switches = 0
-    measure {
+    measureOperations {
       for _ in 0..<256 {
         now += 1_000
         _ = heart.dispatch(now: now, yield: true)
