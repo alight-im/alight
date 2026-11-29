@@ -146,6 +146,42 @@ object must fit FAT's file-size limit (below 4 GiB); a train whose whole
 image is larger remains publishable over HTTP but is refused for carried
 media rather than producing a layout FAT cannot represent.
 
+## Bootable recovery media
+
+The train payload alone is not bootable recovery media. tarboot also opens
+`EFI/TARWIN/BOOT-RECOVERY.TIR` and `EFI/TARWIN/BOOT-RECOVERY.SIG` on the
+recovery volume; those are a separately signed recovery boot set, not objects
+copied from the A/B train. `bootmedia` authenticates that supplied pair under
+the same enrolled roots, revocation state, trust policy, driver inventory and
+security floor as the train package, admits it only when its signed boot
+configuration selects the recovery path (slot 2), and then stages it beside
+the authenticated whole-image train. `bootmediacheck` performs the same
+authentication and checks the complete medium byte for byte.
+
+```
+tarwin-package-pack bootmedia --package <archive> --output <media-root> \
+  --recovery-boot-set <archive> --recovery-signature <signature> \
+  (--release-root <root certificate DER> | --platform-root <der>)...
+  --boot-driver <archive member path>...
+  [--trust certified|standard] [--revocations <revocation member>]
+  [--now <unix seconds>] [--security-floor <version>]
+tarwin-package-pack bootmediacheck --package <archive> --media <media-root> \
+  --recovery-boot-set <archive> --recovery-signature <signature> \
+  (--release-root <root certificate DER> | --platform-root <der>)...
+  --boot-driver <archive member path>...
+  [--trust certified|standard] [--revocations <revocation member>]
+  [--now <unix seconds>] [--security-floor <version>]
+```
+
+`bootmediacheck` accepts only the exact Tarwin namespace recovery uses:
+`BOOT-RECOVERY.TIR`, `BOOT-RECOVERY.SIG` and the `TRAIN` directory under
+`EFI/TARWIN`, with the same macOS metadata tolerance as the train directory.
+Other objects, a recovery pair that differs by one byte, a non-recovery boot
+set, or an output root that already exists all fail closed. Staging remains
+atomic: cryptographic authentication completes before output bytes are copied
+and the finished directory moves into place only after every object is
+complete.
+
 ## Train release metadata
 
 `tarwin-package-pack metadata` produces the small canonical object release
@@ -176,7 +212,9 @@ roots remains `tarwin-package-check`'s contract.
 `TrainPublicationValidationError` cases a caller can present,
 `validateTrainPackage` for the end-to-end artifact gate,
 `stageTrainRecoveryMedia` and `validateTrainRecoveryMedia` for the
-carried-media layout, plus `packTrainPublication`, `verifyTrainPackage` and
+carried-media layout, `stageBootableRecoveryMedia` and
+`validateBootableRecoveryMedia` for authenticated bootable recovery media,
+plus `packTrainPublication`, `verifyTrainPackage` and
 `extractTrainPackage` for the reproducible artifact, and
 `emitTrainReleaseMetadata`, `verifyTrainReleaseMetadata`,
 `checkTrainReleaseMetadata` and the

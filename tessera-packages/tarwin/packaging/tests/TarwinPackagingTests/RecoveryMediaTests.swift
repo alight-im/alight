@@ -209,6 +209,87 @@ private func trainDirectory(_ media: URL) -> URL {
 }
 
 final class RecoveryMediaTests: XCTestCase {
+  private func writeRecoveryInputs(
+    targetRoot: Digest256
+  ) throws -> (directory: URL, archive: String, signature: String, kernel: Digest256) {
+    let directory = FileManager.default.temporaryDirectory
+      .appendingPathComponent(UUID().uuidString, isDirectory: true)
+    try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+    let archive = try makeBootSet(slot: "recovery", targetRoot: targetRoot)
+    let signature = [UInt8]([31, 32, 33, 34])
+    try write(directory, "BOOT-RECOVERY.TIR", archive)
+    try write(directory, "BOOT-RECOVERY.SIG", signature)
+    let kernel = try XCTUnwrap(archive.withUnsafeBytes { kernelImageDigest(ofBootSet: $0) })
+    return (
+      directory, directory.appendingPathComponent("BOOT-RECOVERY.TIR").path,
+      directory.appendingPathComponent("BOOT-RECOVERY.SIG").path, kernel
+    )
+  }
+
+  private func recoveryAuthentication(
+    targetRoot: Digest256, kernel: Digest256, admitted: Bool = true
+  ) -> RecoveryBootSetAuthentication {
+    { archive, signature, _ in
+      guard admitted, archive.count > 4, signature.count == 4 else {
+        throw TrainRecoveryMediaError.invalidRecoveryBootSet("fixture")
+      }
+      return RecoveryBootSetReport(
+        securityVersion: 7, systemRoot: targetRoot, kernelDigest: kernel,
+        kernelOptions: 0, debugImage: false)
+    }
+  }
+
+  private func signedRecoveryFixture() throws -> (
+    archive: [UInt8], signature: [UInt8], root: [UInt8]
+  ) {
+    let resources = try XCTUnwrap(Bundle.module.resourceURL)
+    let fixture = resources.appendingPathComponent("Fixtures/RecoveryBootSet")
+    return (
+      [UInt8](try Data(contentsOf: fixture.appendingPathComponent("BOOT-RECOVERY.TIR"))),
+      [UInt8](try Data(contentsOf: fixture.appendingPathComponent("BOOT-RECOVERY.SIG"))),
+      [UInt8](try Data(contentsOf: fixture.appendingPathComponent("root.der")))
+    )
+  }
+
+  private func productionRecoveryOptions(
+    root: [UInt8], securityFloor: UInt64 = 7
+  ) -> TrainPublicationValidationOptions {
+    TrainPublicationValidationOptions(
+      trustedRoots: [TrustedSigningRoot(der: root, signerClass: .tesseraRelease)],
+      trust: .certified, bootDrivers: ["drivers/nvme"], revocations: nil,
+      // Inside the recorded test-only chain's validity window: 2026-12-05T12:00Z.
+      now: 1_796_472_000, securityFloor: securityFloor)
+  }
+
+  func testProductionAuthenticationAdmitsARealSignedRecoveryBootSet() throws {
+    let fixture = try signedRecoveryFixture()
+    let train = try XCTUnwrap(TarwinTrainVersion(year: 26, month: 11, week: 1))
+    let report = try authenticateRecoveryBootSet(
+      archive: fixture.archive, signature: fixture.signature,
+      options: productionRecoveryOptions(root: fixture.root), train: train)
+    XCTAssertEqual(report.securityVersion, 7)
+    XCTAssertEqual(report.systemRoot, sha256(Array("recovery-system".utf8)))
+    XCTAssertEqual(report.kernelOptions, 0)
+    XCTAssertFalse(report.debugImage)
+  }
+
+  func testProductionAuthenticationRejectsTamperingAndTheSecurityFloor() throws {
+    let fixture = try signedRecoveryFixture()
+    let train = try XCTUnwrap(TarwinTrainVersion(year: 26, month: 11, week: 1))
+    var badSignature = fixture.signature
+    badSignature[badSignature.count - 1] ^= 1
+    XCTAssertThrowsError(
+      try authenticateRecoveryBootSet(
+        archive: fixture.archive, signature: badSignature,
+        options: productionRecoveryOptions(root: fixture.root), train: train)
+    )
+    XCTAssertThrowsError(
+      try authenticateRecoveryBootSet(
+        archive: fixture.archive, signature: fixture.signature,
+        options: productionRecoveryOptions(root: fixture.root, securityFloor: 8), train: train)
+    )
+  }
+
   func testStagingWritesTheExactAuthenticatedCarriedMediaLayout() throws {
     let fixture = try preparePackage()
     defer { remove(fixture) }
@@ -368,6 +449,162 @@ final class RecoveryMediaTests: XCTestCase {
     if let names = try? FileManager.default.contentsOfDirectory(atPath: parent.path) {
       XCTAssertEqual(names.filter { $0.hasPrefix("media.partial-") }, [])
     }
+  }
+
+  func testBootableMediaStagesTheRecoveryBootSetBesideTheTrain() throws {
+    let fixture = try preparePackage()
+    defer { remove(fixture) }
+    let input = try writeRecoveryInputs(targetRoot: fixture.targetRoot)
+    defer { try? FileManager.default.removeItem(at: input.directory) }
+    let output = temporaryMediaRoot()
+    defer { try? FileManager.default.removeItem(at: output.deletingLastPathComponent()) }
+
+    let report = try stageBootableRecoveryMedia(
+      package: fixture.archive, recoveryBootSet: input.archive,
+      recoverySignature: input.signature, output: output.path,
+      authority: fixture.authority,
+      authenticateRecovery: recoveryAuthentication(
+        targetRoot: fixture.targetRoot, kernel: input.kernel))
+    XCTAssertEqual(report.bootSet.systemRoot, fixture.targetRoot)
+    XCTAssertEqual(report.bootSet.kernelDigest, input.kernel)
+
+    let tarwin = output.appendingPathComponent("EFI/TARWIN", isDirectory: true)
+    let names = try FileManager.default.contentsOfDirectory(atPath: tarwin.path)
+    XCTAssertEqual(Set(names), ["TRAIN", "BOOT-RECOVERY.TIR", "BOOT-RECOVERY.SIG"])
+    XCTAssertEqual(
+      FileManager.default.contents(atPath: input.archive),
+      FileManager.default.contents(
+        atPath: tarwin.appendingPathComponent("BOOT-RECOVERY.TIR").path))
+    XCTAssertEqual(
+      FileManager.default.contents(atPath: input.signature),
+      FileManager.default.contents(
+        atPath: tarwin.appendingPathComponent("BOOT-RECOVERY.SIG").path))
+  }
+
+  func testStagedBootableMediaValidatesEndToEnd() throws {
+    let fixture = try preparePackage()
+    defer { remove(fixture) }
+    let input = try writeRecoveryInputs(targetRoot: fixture.targetRoot)
+    defer { try? FileManager.default.removeItem(at: input.directory) }
+    let output = temporaryMediaRoot()
+    defer { try? FileManager.default.removeItem(at: output.deletingLastPathComponent()) }
+    let authentication = recoveryAuthentication(targetRoot: fixture.targetRoot, kernel: input.kernel)
+    _ = try stageBootableRecoveryMedia(
+      package: fixture.archive, recoveryBootSet: input.archive,
+      recoverySignature: input.signature, output: output.path,
+      authority: fixture.authority, authenticateRecovery: authentication)
+
+    let report = try validateBootableRecoveryMedia(
+      package: fixture.archive, recoveryBootSet: input.archive,
+      recoverySignature: input.signature, media: output.path,
+      authority: fixture.authority, authenticateRecovery: authentication)
+    XCTAssertEqual(report.train.systemRoot, fixture.targetRoot)
+    XCTAssertEqual(report.bootSet.kernelDigest, input.kernel)
+  }
+
+  func testATamperedRecoveryBootSetObjectIsRejected() throws {
+    let fixture = try preparePackage()
+    defer { remove(fixture) }
+    let input = try writeRecoveryInputs(targetRoot: fixture.targetRoot)
+    defer { try? FileManager.default.removeItem(at: input.directory) }
+    let output = temporaryMediaRoot()
+    defer { try? FileManager.default.removeItem(at: output.deletingLastPathComponent()) }
+    let authentication = recoveryAuthentication(targetRoot: fixture.targetRoot, kernel: input.kernel)
+    _ = try stageBootableRecoveryMedia(
+      package: fixture.archive, recoveryBootSet: input.archive,
+      recoverySignature: input.signature, output: output.path,
+      authority: fixture.authority, authenticateRecovery: authentication)
+
+    let object = output.appendingPathComponent("EFI/TARWIN/BOOT-RECOVERY.TIR")
+    var bytes = try XCTUnwrap(FileManager.default.contents(atPath: object.path))
+    bytes[0] ^= 0xFF
+    try Data(bytes).write(to: object)
+    XCTAssertThrowsError(
+      try validateBootableRecoveryMedia(
+        package: fixture.archive, recoveryBootSet: input.archive,
+        recoverySignature: input.signature, media: output.path,
+        authority: fixture.authority, authenticateRecovery: authentication)
+    ) { error in
+      XCTAssertEqual(
+        error as? TrainRecoveryMediaError,
+        .objectMismatch("EFI/TARWIN/BOOT-RECOVERY.TIR"))
+    }
+  }
+
+  func testAForeignObjectInTheTarwinDirectoryIsRejected() throws {
+    let fixture = try preparePackage()
+    defer { remove(fixture) }
+    let input = try writeRecoveryInputs(targetRoot: fixture.targetRoot)
+    defer { try? FileManager.default.removeItem(at: input.directory) }
+    let output = temporaryMediaRoot()
+    defer { try? FileManager.default.removeItem(at: output.deletingLastPathComponent()) }
+    let authentication = recoveryAuthentication(targetRoot: fixture.targetRoot, kernel: input.kernel)
+    _ = try stageBootableRecoveryMedia(
+      package: fixture.archive, recoveryBootSet: input.archive,
+      recoverySignature: input.signature, output: output.path,
+      authority: fixture.authority, authenticateRecovery: authentication)
+    try Data([9]).write(to: output.appendingPathComponent("EFI/TARWIN/EXTRA.BIN"))
+
+    XCTAssertThrowsError(
+      try validateBootableRecoveryMedia(
+        package: fixture.archive, recoveryBootSet: input.archive,
+        recoverySignature: input.signature, media: output.path,
+        authority: fixture.authority, authenticateRecovery: authentication)
+    ) { error in
+      XCTAssertEqual(
+        error as? TrainRecoveryMediaError,
+        .unexpectedObject("EFI/TARWIN/EXTRA.BIN"))
+    }
+  }
+
+  func testAnUnauthenticatedRecoveryBootSetStagesNoMediaOutput() throws {
+    let fixture = try preparePackage()
+    defer { remove(fixture) }
+    let input = try writeRecoveryInputs(targetRoot: fixture.targetRoot)
+    defer { try? FileManager.default.removeItem(at: input.directory) }
+    let output = temporaryMediaRoot()
+    let parent = output.deletingLastPathComponent()
+    defer { try? FileManager.default.removeItem(at: parent) }
+
+    XCTAssertThrowsError(
+      try stageBootableRecoveryMedia(
+        package: fixture.archive, recoveryBootSet: input.archive,
+        recoverySignature: input.signature, output: output.path,
+        authority: fixture.authority,
+        authenticateRecovery: recoveryAuthentication(
+          targetRoot: fixture.targetRoot, kernel: input.kernel, admitted: false))
+    )
+    XCTAssertFalse(FileManager.default.fileExists(atPath: output.path))
+    if let names = try? FileManager.default.contentsOfDirectory(atPath: parent.path) {
+      XCTAssertEqual(names.filter { $0.hasPrefix("media.partial-") }, [])
+    }
+  }
+
+  func testStagingWritesAuthenticatedRecoveryBytesRatherThanRereadingInputs() throws {
+    let fixture = try preparePackage()
+    defer { remove(fixture) }
+    let input = try writeRecoveryInputs(targetRoot: fixture.targetRoot)
+    defer { try? FileManager.default.removeItem(at: input.directory) }
+    let output = temporaryMediaRoot()
+    defer { try? FileManager.default.removeItem(at: output.deletingLastPathComponent()) }
+    let original = try XCTUnwrap(FileManager.default.contents(atPath: input.archive))
+    let authentication: RecoveryBootSetAuthentication = { archive, _, _ in
+      var mutated = archive
+      mutated[0] ^= 0xFF
+      try? Data(mutated).write(to: URL(fileURLWithPath: input.archive))
+      return RecoveryBootSetReport(
+        securityVersion: 7, systemRoot: fixture.targetRoot, kernelDigest: input.kernel,
+        kernelOptions: 0, debugImage: false)
+    }
+
+    _ = try stageBootableRecoveryMedia(
+      package: fixture.archive, recoveryBootSet: input.archive,
+      recoverySignature: input.signature, output: output.path,
+      authority: fixture.authority, authenticateRecovery: authentication)
+    XCTAssertEqual(
+      original,
+      FileManager.default.contents(
+        atPath: output.appendingPathComponent("EFI/TARWIN/BOOT-RECOVERY.TIR").path))
   }
 
   func testRecoveryMediaStagingBenchmark() throws {
