@@ -35,6 +35,8 @@ public struct W0Kernel {
   public let securityVersion: UInt64
   /// Slot authenticated in this boot set's configuration.
   public let slot: UInt8
+  /// BLAKE3 digest of the complete authenticated archive.
+  public let archiveDigest: BlakeCv
 }
 private struct Source: ByteSource {
   let raw: UnsafeRawBufferPointer
@@ -162,6 +164,6 @@ func authorizedKernel(
   return (
     W0Kernel(
       bytes: kernel, range: range, image: image, securityVersion: settings.securityVersion,
-      slot: settings.slot), conf
+      slot: settings.slot, archiveDigest: digest), conf
   )
 }

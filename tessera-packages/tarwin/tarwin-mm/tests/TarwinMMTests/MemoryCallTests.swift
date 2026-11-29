@@ -1132,6 +1132,55 @@ final class MemoryCallTests: XCTestCase {
     XCTAssertEqual(context.releasedBackings, [backing, partialBacking])
   }
 
+  func testPrivateFileRollbackRetainsBackingUntilBothObjectsRetire() {
+    let storage = HarnessStorage()
+    guard let context = storage.makeContext(),
+      let backing = MemoryFileBacking(object: 91, size: 4096),
+      let file = context.mintFile(backing: backing, rights: TarwinRights.defaultCreated | TarwinRights.map)
+    else {
+      XCTFail("context or file")
+      return
+    }
+    var provider = MemorySyncCalls(context)
+    let floor = UInt64(1) << 43
+    context.destroyFailuresRemaining = 2
+    XCTAssertEqual(
+      invoke(&provider, TarwinCall.memoryMap, [file, 0, 4096, 1, 2, floor]).status,
+      syscallStatus(90, 1))
+    XCTAssertEqual(context.memory.internalObjectStates().count, 2)
+    XCTAssertTrue(context.releasedBackings.isEmpty)
+    context.destroyFailuresRemaining = 1
+    XCTAssertEqual(invoke(&provider, TarwinCall.memoryUnmap, [floor, 4096]).status, 0)
+    XCTAssertEqual(context.memory.internalObjectStates().count, 2)
+    XCTAssertTrue(context.releasedBackings.isEmpty)
+    XCTAssertEqual(invoke(&provider, TarwinCall.memoryUnmap, [floor, 4096]).status, 0)
+    XCTAssertTrue(context.memory.internalObjectStates().isEmpty)
+    XCTAssertEqual(context.releasedBackings, [backing])
+  }
+
+  func testPrivateFileMapRequiresRollbackCapacityForBothObjects() {
+    let storage = HarnessStorage()
+    guard let context = storage.makeContext(),
+      let backing = MemoryFileBacking(object: 92, size: 4096),
+      let file = context.mintFile(backing: backing, rights: TarwinRights.defaultCreated | TarwinRights.map)
+    else {
+      XCTFail("context or file")
+      return
+    }
+    for index in 0..<7 {
+      XCTAssertTrue(context.memory.addInternalObject(
+        MemoryObjectHandle(slot: -1 - index, generation: 0), backing: nil,
+        queryKoid: UInt64(index + 1), mappedBytes: 4096))
+    }
+    var provider = MemorySyncCalls(context)
+    XCTAssertEqual(
+      invoke(&provider, TarwinCall.memoryMap, [file, 0, 4096, 1, 2, UInt64(1) << 43]).status,
+      syscallStatus(30, 1))
+    XCTAssertEqual(context.memory.internalObjectStates().count, 7)
+    XCTAssertTrue(context.destroyedObjects.isEmpty)
+    XCTAssertEqual(context.releasedBackings, [backing])
+  }
+
   func testFailedUnpublishedCloneDestroyIsRetriedFromZeroByteRecord() {
     let storage = HarnessStorage()
     guard let context = storage.makeContext() else {

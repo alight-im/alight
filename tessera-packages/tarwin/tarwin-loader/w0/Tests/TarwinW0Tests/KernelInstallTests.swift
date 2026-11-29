@@ -5,10 +5,15 @@ import TarwinLoader
 import TarwinW0Verify
 import XCTest
 
-private struct W0SlotStore: ProtectedSlotStore {
+private struct W0SlotStore: ConfirmedW0Store {
   var state: ProtectedSlotConfiguration?
+  var digest: BlakeCv?
+  var version: UInt64
   mutating func read() -> ProtectedSlotConfiguration? { state }
   mutating func write(_ configuration: ProtectedSlotConfiguration) -> Bool { false }
+  mutating func confirms(slot: BootSlot, version: UInt64, archiveDigest: BlakeCv) -> Bool {
+    slot == .a && version == self.version && digest?.matches(archiveDigest) == true
+  }
 }
 
 private struct W0CounterPort: TpmPort {
@@ -38,7 +43,8 @@ private func checkConfirmedFloor(_ kernel: W0Kernel) {
   }
   let increment: [UInt8] = [128,2,0,0,0,19,0,0,0,0,0,0,0,0,0,0,0,0,0]
   let confirmed = SlotState(tries: 0, confirmed: true)
-  var store = W0SlotStore(state: .init(active: 1, a: confirmed, b: confirmed))
+  var store = W0SlotStore(
+    state: .init(active: 1, a: confirmed, b: confirmed), digest: nil, version: kernel.securityVersion)
   var port = W0CounterPort()
   name.withUnsafeBytes { nameBytes in
     func advance() -> Bool {
@@ -51,6 +57,14 @@ private func checkConfirmedFloor(_ kernel: W0Kernel) {
     XCTAssertFalse(advance())
     XCTAssertEqual(port.commands, 0)
     store.state = .init(active: 0, a: confirmed, b: confirmed)
+    XCTAssertFalse(advance())
+    store.digest = BlakeCv(w0: 0, w1: 0, w2: 0, w3: 0, w4: 0, w5: 0, w6: 0, w7: 0)
+    XCTAssertFalse(advance())
+    store.digest = kernel.archiveDigest
+    store.version = kernel.securityVersion - 1
+    XCTAssertFalse(advance())
+    XCTAssertEqual(port.commands, 0)
+    store.version = kernel.securityVersion
     port.replies = [pub, value(kernel.securityVersion - 1), increment, pub, value(kernel.securityVersion)]
     XCTAssertTrue(advance())
     XCTAssertEqual(port.commands, 5)

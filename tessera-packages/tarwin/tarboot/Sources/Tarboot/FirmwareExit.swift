@@ -154,6 +154,8 @@ public enum FirmwareExit {
     }
 
     /// Advance only for the independently authenticated, confirmed boot set.
+    /// Confirmation must apply to those exact bytes, not an earlier occupant
+    /// of the slot.
     /// Use before firmware exit while the TPM and its complete transport path
     /// are protected and exclusively held. A false result after a command may
     /// mean the counter advanced; reread and reauthorize before retrying.
