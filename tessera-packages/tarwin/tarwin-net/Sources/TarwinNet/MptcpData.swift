@@ -117,6 +117,49 @@ public struct MpSendPlane {
     }
     return nil
   }
+
+  /// An unpublished assignment can be shortened without changing any
+  /// mapping the peer has seen. Its tail returns to the scheduling queue.
+  func canShortenUnsent(_ mapping: MpMapping, to limit: Int) -> Bool {
+    guard limit > 0, limit < mapping.payloadBytes, dsnDelta(dataAcked, mapping.dsn) <= 0 else {
+      return false
+    }
+    return chunks.contains {
+      $0.dsn == mapping.dsn && $0.subflow == mapping.subflow
+        && $0.payload == mapping.payloadBytes && $0.fin == mapping.dataFin && !$0.subflowAcked
+    }
+  }
+
+  mutating func shortenUnsent(_ mapping: MpMapping, to limit: Int) -> MpMapping? {
+    guard canShortenUnsent(mapping, to: limit),
+      let index = chunks.firstIndex(where: {
+        $0.dsn == mapping.dsn && $0.subflow == mapping.subflow
+          && $0.payload == mapping.payloadBytes && $0.fin == mapping.dataFin && !$0.subflowAcked
+      })
+    else { return nil }
+    chunks[index].payload = limit
+    chunks[index].fin = false
+    if mapping.dataFin { finScheduled = false }
+    let offset = Int(dsnDelta(mapping.dsn &+ UInt64(limit), base))
+    let returned = (offset: offset, length: mapping.payloadBytes - limit)
+    let insertion = schedulable.firstIndex(where: { $0.offset > offset }) ?? schedulable.count
+    schedulable.insert(returned, at: insertion)
+    var merged: [(offset: Int, length: Int)] = []
+    for range in schedulable {
+      if let last = merged.last, last.offset + last.length >= range.offset {
+        merged[merged.count - 1].length = max(
+          last.length, range.offset + range.length - last.offset)
+      } else {
+        merged.append(range)
+      }
+    }
+    schedulable = merged
+    assignedEnd = dataAcked
+    for chunk in chunks where dsnDelta(chunk.end, assignedEnd) > 0 {
+      assignedEnd = chunk.end
+    }
+    return MpMapping(dsn: mapping.dsn, subflow: mapping.subflow, payloadBytes: limit, dataFin: false)
+  }
   /// Record subflow-level acknowledgment of one issued chunk.
   public mutating func chunkSubflowAcknowledged(dsn: UInt64, subflow: UInt64) {
     for i in chunks.indices where chunks[i].subflow == subflow && chunks[i].dsn == dsn {

@@ -228,7 +228,7 @@ public enum FirmwareExit {
     ) -> Bool {
       guard measurement == .notAttempted else { return false }
       measurement = .stopped
-      guard !archive.isEmpty, !configuration.isEmpty, let locate,
+      guard validFirmwareMeasurement(archive), validFirmwareMeasurement(configuration), let locate,
         let tcg = FirmwareTCG.open(locate)
       else { return false }
       guard tcg.measure(archive, pcr: 8, label: "Tarwin boot set"),

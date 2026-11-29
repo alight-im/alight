@@ -19,7 +19,9 @@ private let sha256RoundConstants: InlineArray<64, UInt32> = [
 ]
 
 func validMeasurementInput(_ bytes: UnsafeRawBufferPointer) -> Bool {
-  !bytes.isEmpty && bytes.count <= Int.max - 72 && UInt64(bytes.count) <= UInt64.max >> 3
+  guard !bytes.isEmpty, bytes.count <= Int.max - 72, UInt64(bytes.count) <= UInt64.max >> 3,
+    let base = bytes.baseAddress else { return false }
+  return UInt(bytes.count) <= UInt.max - UInt(bitPattern: base)
 }
 
 @available(macOS 26, *)

@@ -180,4 +180,72 @@ final class ReclassifyTests: XCTestCase {
     XCTAssertTrue(cpu.reclassify(1, qos: SchedClass.normal, now: 21_000_000))
     XCTAssertEqual(cpu.select(now: 21_000_000), 1)
   }
+
+  func testDeadlineReadmissionCannotReplenishConsumedBudget() {
+    for demote in [false, true] {
+      var cpu = BootstrapCPU(now: 0)
+      XCTAssertTrue(cpu.create(id: 1, qos: SchedClass.interactive, slice: 1_000_000))
+      XCTAssertTrue(cpu.createDeadline(
+        id: 2, budget: 2_000_000, period: 10_000_000, deadline: 10_000_000,
+        slice: 1_000_000, jobUsedPpb: 0, jobLimitPpb: 1_000_000_000, entitled: true))
+      XCTAssertTrue(cpu.wake(1, now: 0))
+      XCTAssertTrue(cpu.wake(2, now: 0))
+      XCTAssertEqual(cpu.select(now: 0), 2)
+      XCTAssertEqual(cpu.select(now: 2_000_000), 1)
+      if demote {
+        XCTAssertTrue(cpu.reclassify(2, qos: SchedClass.normal, now: 2_000_000))
+      }
+      XCTAssertTrue(cpu.reclassifyDeadline(
+        2, budget: 2_000_000, period: 10_000_000, deadline: 10_000_000, now: 2_000_000,
+        jobUsedPpb: 0, jobLimitPpb: 1_000_000_000, entitled: true))
+      XCTAssertEqual(cpu.select(now: 2_000_000), 1)
+      XCTAssertEqual(cpu.select(now: 10_000_000), 2)
+    }
+  }
+
+  func testDeadlineBudgetReductionRetainsPriorConsumption() {
+    var cpu = BootstrapCPU(now: 0)
+    XCTAssertTrue(cpu.create(id: 1, qos: SchedClass.interactive, slice: 1_000_000))
+    XCTAssertTrue(cpu.createDeadline(
+      id: 2, budget: 4_000_000, period: 10_000_000, deadline: 10_000_000,
+      slice: 1_000_000, jobUsedPpb: 0, jobLimitPpb: 1_000_000_000, entitled: true))
+    XCTAssertTrue(cpu.wake(1, now: 0))
+    XCTAssertTrue(cpu.wake(2, now: 0))
+    XCTAssertEqual(cpu.select(now: 0), 2)
+    XCTAssertTrue(cpu.reclassifyDeadline(
+      2, budget: 2_000_000, period: 10_000_000, deadline: 10_000_000, now: 3_000_000,
+      jobUsedPpb: 0, jobLimitPpb: 1_000_000_000, entitled: true))
+    XCTAssertEqual(cpu.select(now: 3_000_000), 1)
+    XCTAssertTrue(cpu.reclassifyDeadline(
+      2, budget: 4_000_000, period: 10_000_000, deadline: 10_000_000, now: 3_000_000,
+      jobUsedPpb: 0, jobLimitPpb: 1_000_000_000, entitled: true))
+    XCTAssertEqual(cpu.select(now: 3_000_000), 2)
+    XCTAssertEqual(cpu.nextSliceEnd(now: 3_000_000), 4_000_000)
+    XCTAssertEqual(cpu.select(now: 4_000_000), 1)
+  }
+
+  func testPeriodChangeRequiresPriorReservationToExpire() {
+    var cpu = BootstrapCPU(now: 0)
+    XCTAssertTrue(cpu.createDeadline(
+      id: 1, budget: 2_000_000, period: 10_000_000, deadline: 10_000_000,
+      jobUsedPpb: 0, jobLimitPpb: 1_000_000_000, entitled: true))
+    XCTAssertTrue(cpu.wake(1, now: 0))
+    XCTAssertEqual(cpu.select(now: 0), 1)
+    XCTAssertFalse(cpu.canReclassifyDeadline(
+      1, budget: 500_000, period: 1_000_000, deadline: 1_000_000, now: 2_000_000,
+      jobUsedPpb: 0, jobLimitPpb: 1_000_000_000, entitled: true))
+    XCTAssertFalse(cpu.reclassifyDeadline(
+      1, budget: 500_000, period: 1_000_000, deadline: 1_000_000, now: 2_000_000,
+      jobUsedPpb: 0, jobLimitPpb: 1_000_000_000, entitled: true))
+    XCTAssertTrue(cpu.reclassify(1, qos: SchedClass.normal, now: 2_000_000))
+    XCTAssertFalse(cpu.canReclassifyDeadline(
+      1, budget: 500_000, period: 1_000_000, deadline: 1_000_000, now: 2_000_000,
+      jobUsedPpb: 0, jobLimitPpb: 1_000_000_000, entitled: true))
+    XCTAssertTrue(cpu.canReclassifyDeadline(
+      1, budget: 500_000, period: 1_000_000, deadline: 1_000_000, now: 10_000_000,
+      jobUsedPpb: 0, jobLimitPpb: 1_000_000_000, entitled: true))
+    XCTAssertTrue(cpu.reclassifyDeadline(
+      1, budget: 500_000, period: 1_000_000, deadline: 1_000_000, now: 10_000_000,
+      jobUsedPpb: 0, jobLimitPpb: 1_000_000_000, entitled: true))
+  }
 }

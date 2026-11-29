@@ -22,6 +22,7 @@ public struct BootstrapCPU: ~Copyable {
     var budgetCapacity: UInt64 = 0
     var release: UInt64 = 0
     var remainingBudget: UInt64 = 0
+    var periodService: UInt64 = 0
     var reservation: UInt64 = 0
     var deadlineArmed = false
   }
@@ -161,6 +162,7 @@ public struct BootstrapCPU: ~Copyable {
     let old = effectiveClass(i)
     slots[i].release += elapsed / slots[i].period * slots[i].period
     slots[i].remainingBudget = slots[i].budgetCapacity
+    slots[i].periodService = 0
     let new = effectiveClass(i)
     if old != new, slots[i].state == .ready || slots[i].state == .running {
       weights[Int(old)] -= slots[i].weight
@@ -197,9 +199,11 @@ public struct BootstrapCPU: ~Copyable {
       deadlineService += fullPeriods * budget + min(tail, budget)
       slots[i].release = start + untilRelease + fullPeriods * period
       slots[i].remainingBudget = budget - min(tail, budget)
+      slots[i].periodService = min(tail, budget)
       finalPhase = tail < budget ? tail : tail - budget
     } else {
       slots[i].remainingBudget = remaining - deadlineService
+      slots[i].periodService = Self.sum(slots[i].periodService, deadlineService)
       if remaining != 0 && first >= remaining { finalPhase = first - remaining }
     }
     let interactiveService = elapsed - deadlineService
@@ -341,9 +345,7 @@ public struct BootstrapCPU: ~Copyable {
     if slots[i].qos == SchedClass.deadline {
       deadlineUsedPpb -= min(deadlineUsedPpb, slots[i].reservation)
       slots[i].reservation = 0
-      slots[i].deadlineArmed = false
       slots[i].relativeDeadline = 0
-      slots[i].period = 0
       slots[i].budgetCapacity = 0
       slots[i].remainingBudget = 0
     }
@@ -361,16 +363,21 @@ public struct BootstrapCPU: ~Copyable {
   ) -> Bool {
     guard now >= last, let i = find(id) else { return false }
     return deadlineAdmission(
-      i, budget: budget, period: period, deadline: deadline,
+      i, budget: budget, period: period, deadline: deadline, now: now,
       jobUsedPpb: jobUsedPpb, jobLimitPpb: jobLimitPpb, entitled: entitled) != nil
   }
 
   private mutating func deadlineAdmission(
-    _ i: Int, budget: UInt64, period: UInt64, deadline: UInt64,
+    _ i: Int, budget: UInt64, period: UInt64, deadline: UInt64, now: UInt64,
     jobUsedPpb: UInt64, jobLimitPpb: UInt64, entitled: Bool
   ) -> (request: UInt64, netUsed: UInt64)? {
     let request = reservationPpb(budget, period, deadline)
     guard request != 0 else { return nil }
+    if slots[i].deadlineArmed && period != slots[i].period {
+      guard slots[i].qos != SchedClass.deadline, now >= slots[i].release,
+        now - slots[i].release >= slots[i].period
+      else { return nil }
+    }
     let prior = slots[i].qos == SchedClass.deadline ? slots[i].reservation : 0
     let netUsed = deadlineUsedPpb - min(deadlineUsedPpb, prior)
     guard canAdmit(
@@ -380,7 +387,9 @@ public struct BootstrapCPU: ~Copyable {
     return (request, netUsed)
   }
 
-  /// Replace the reservation, arming a runnable thread's first period in place.
+  /// Replace the reservation without replenishing service consumed in the
+  /// current period, including service before a temporary QoS demotion.
+  /// A period change requires revocation and expiry of the previous period.
   /// `jobUsedPpb` excludes the reservation being replaced.
   public mutating func reclassifyDeadline(
     _ id: UInt64, budget: UInt64, period: UInt64, deadline: UInt64, now: UInt64,
@@ -388,22 +397,39 @@ public struct BootstrapCPU: ~Copyable {
   ) -> Bool {
     guard account(now), let i = find(id), slots[i].state != .free else { return false }
     guard let (request, netUsed) = deadlineAdmission(
-      i, budget: budget, period: period, deadline: deadline,
+      i, budget: budget, period: period, deadline: deadline, now: now,
       jobUsedPpb: jobUsedPpb, jobLimitPpb: jobLimitPpb, entitled: entitled)
     else { return false }
+    if slots[i].deadlineArmed, slots[i].qos == SchedClass.deadline,
+      slots[i].state != .ready && slots[i].state != .running
+    {
+      let old = effectiveClass(i)
+      replenishDeadline(i, at: now)
+      let new = effectiveClass(i)
+      moveClass(i, from: old, to: new)
+    } else if slots[i].deadlineArmed, slots[i].qos != SchedClass.deadline,
+      now - slots[i].release >= slots[i].period
+    {
+      slots[i].deadlineArmed = false
+      slots[i].periodService = 0
+    }
     let old = effectiveClass(i)
+    let continuing = slots[i].deadlineArmed
     deadlineUsedPpb = netUsed + request
     slots[i].qos = SchedClass.deadline
     slots[i].reservation = request
     slots[i].relativeDeadline = deadline
     slots[i].period = period
     slots[i].budgetCapacity = budget
-    slots[i].deadlineArmed = false
-    slots[i].remainingBudget = 0
-    if slots[i].state == .ready || slots[i].state == .running {
+    if continuing {
+      slots[i].remainingBudget = budget - min(budget, slots[i].periodService)
+    } else if slots[i].state == .ready || slots[i].state == .running {
       slots[i].release = now
       slots[i].remainingBudget = budget
       slots[i].deadlineArmed = true
+    } else {
+      slots[i].remainingBudget = 0
+      slots[i].deadlineArmed = false
     }
     let new = effectiveClass(i)
     moveClass(i, from: old, to: new)

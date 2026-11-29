@@ -158,6 +158,8 @@ private func logEvent(_ pcr: UInt32, _ label: String, _ digest: UInt8, type: UIn
         image: input, log: .init(rebasing: events.dropLast()), initialPCR: initial) == nil)
       #expect(processMeasurementExpectation(
         image: .init(start: nil, count: 0), log: events, initialPCR: initial) == nil)
+      let wrapping = UnsafeRawBufferPointer(start: UnsafeRawPointer(bitPattern: UInt.max - 3), count: 8)
+      #expect(processMeasurementExpectation(image: wrapping, log: events, initialPCR: initial) == nil)
     }
   }
 }

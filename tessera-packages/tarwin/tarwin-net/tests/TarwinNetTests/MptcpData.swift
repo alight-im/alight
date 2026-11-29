@@ -67,6 +67,25 @@ final class MptcpDataTests: XCTestCase {
     XCTAssertTrue(plane.dataAck(1051))
   }
 
+  func testShorteningUnpublishedMappingReturnsTailAndFin() {
+    var plane = MpSendPlane(idsn: UInt64.max - 1)
+    XCTAssertTrue(plane.write([1, 2, 3][...]))
+    XCTAssertTrue(plane.writeFin())
+    guard let (original, _) = plane.schedule(subflow: 1, limit: 3),
+      let shortened = plane.shortenUnsent(original, to: 1)
+    else { return XCTFail("no assignment") }
+    XCTAssertFalse(shortened.dataFin)
+    XCTAssertEqual(shortened.payloadBytes, 1)
+    XCTAssertFalse(plane.dataAck(2))
+    guard let (tail, bytes) = plane.schedule(subflow: 1, limit: 10)
+    else { return XCTFail("tail was lost") }
+    XCTAssertEqual(tail.dsn, UInt64.max)
+    XCTAssertEqual(Array(bytes), [2, 3])
+    XCTAssertTrue(tail.dataFin)
+    XCTAssertEqual(tail.end, 2)
+    XCTAssertTrue(plane.dataAck(2))
+  }
+
   func testSendFinStandsAloneWhenDataAlreadyScheduled() {
     var plane = MpSendPlane(idsn: 1000)
     _ = plane.write(Array(repeating: 1, count: 40)[...])

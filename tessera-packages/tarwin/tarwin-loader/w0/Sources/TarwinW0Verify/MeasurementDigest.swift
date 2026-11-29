@@ -16,7 +16,8 @@ public func replaySHA256PCR(previous: InlineArray<32, UInt8>, event: InlineArray
 /// not signature verification or a live PCR value.
 public func firmwareMeasurementSHA256(_ bytes: UnsafeRawBufferPointer) -> InlineArray<32, UInt8>? {
   guard !bytes.isEmpty, bytes.count <= Int.max - 72,
-    UInt64(bytes.count) <= UInt64.max >> 3 else { return nil }
+    UInt64(bytes.count) <= UInt64.max >> 3, let base = bytes.baseAddress,
+    UInt(bytes.count) <= UInt.max - UInt(bitPattern: base) else { return nil }
   return measurementDigest(bytes)
 }
 

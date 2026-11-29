@@ -90,13 +90,14 @@ quiet-time policy across worker generations remains a composition concern.
    a second accepted endpoint; a session lost during the handshake gets a
    retryable reset. Generating a replacement key on a token collision
    remains open. A backpressured
-   mapping arms a retry deadline while its full slice is writable; a
-   smaller window does not cause a partial mapping write. When a zero
+   mapping arms a retry deadline; if its unpublished slice no longer fits
+   the window or MSS, the scheduler shortens it and returns the tail and
+   DATA_FIN for later assignment. DSS option space is reserved inside the
+   path MTU. When a zero
    window blocks unscheduled session data, one mapped byte enters TCP's
    persist machinery and is retransmitted until the window opens. Probing
-   an already-published multi-byte mapping, a previously assigned larger
-   pending mapping at zero window, and resegmentation after an MSS
-   decrease remain open. Joined subflows inherit the MP_CAPABLE checksum decision in both
+   and resegmenting an already-published multi-byte mapping remain open.
+   Joined subflows inherit the MP_CAPABLE checksum decision in both
    directions. Multi-subflow checksum
    failure now closes the affected subflow with a TCP RST carrying MP_FAIL
    at the exact failing DSN. A checksum failure stops further payload on

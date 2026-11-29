@@ -15,6 +15,10 @@ import Testing
   let c = event(5, 3)
   let primary = header + a + b
   let format = try #require(primary.withUnsafeBytes { EventLogFormat($0) })
+  let wrapping = UnsafeRawBufferPointer(start: UnsafeRawPointer(bitPattern: UInt.max - 3), count: 64)
+  #expect(EventLogFormat(wrapping) == nil)
+  #expect(format.event(wrapping, at: 0) == nil)
+  #expect(primary.withUnsafeBytes { format.finalSuffix(wrapping, baseline: 0, primary: $0) } == nil)
   #expect(
     primary.withUnsafeBytes { format.primaryLength($0, last: header.count + a.count) }
       == primary.count)
@@ -35,6 +39,7 @@ import Testing
   dup[34] = 4
   #expect(dup.withUnsafeBytes { format.event($0, at: 0) } == nil)
   let final = le(1) + le(0) + le(2) + le(0) + b + c
+  #expect(final.withUnsafeBytes { format.finalSuffix($0, baseline: 1, primary: wrapping) } == nil)
   func appended(_ f: [UInt8], _ baseline: UInt64) -> Range<Int>? {
     f.withUnsafeBytes { x in
       primary.withUnsafeBytes { format.finalSuffix(x, baseline: baseline, primary: $0) }

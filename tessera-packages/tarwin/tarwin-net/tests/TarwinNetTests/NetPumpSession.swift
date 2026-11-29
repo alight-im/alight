@@ -155,25 +155,97 @@ final class NetPumpSessionTests: XCTestCase {
     XCTAssertEqual(segments.first.map { Array($0.payload) }, [1, 2, 3])
   }
 
-  func testPendingMappingWaitsForFullWindowAfterBackpressure() {
+  func testPendingMappingResegmentsAfterWindowNarrows() {
+    let pump = NetPump(capacity: 4)
+    guard let id = multipathConnection(pump) else { return XCTFail("no connection") }
+    let session = sessionOne(pump, connection: id)
+    XCTAssertTrue(pump.writeSession(session, [1, 2, 3][...]))
+    XCTAssertTrue(pump.finishSession(session))
+    XCTAssertEqual(pump.serviceSession(session, at: 5) { _ in false }, 0)
+    let narrowed = tcpSegment(wire(71, [], flags: 16, ack: 1001, window: 1))!
+    XCTAssertTrue(pump.input(narrowed, at: 6))
+    let sink = Sink()
+    XCTAssertEqual(pump.nextDeadline(), 6)
+    pump.expire(at: 7) { sink.publish($0) }
+    guard let first = sink.packets.first.flatMap({ tcpSegment($0.bytes) }),
+      let option = first.options.multipath.first(where: { $0.subtype == 2 }),
+      let mapping = DssOption.decode(option.body, checksumNegotiated: false)
+    else { return XCTFail("no shortened mapping") }
+    let dsn = mptcpIdsn(clientKey, sha256: TarwinNet.sha256) &+ 1
+    XCTAssertEqual(Array(first.payload), [1])
+    XCTAssertEqual(mapping.dataSequence, dsn)
+    XCTAssertEqual(mapping.dataLevelLength, 1)
+    XCTAssertFalse(mapping.dataFin)
+    let ack = DssOption(
+      dataAck: dsn &+ 1, dataSequence: nil, subflowSequence: nil,
+      dataLevelLength: nil, checksum: nil, dataFin: false
+    ).encode(ack64: true, dsn64: false)
+    var options: [UInt8] = [30, UInt8(2 + ack.count)] + ack
+    while options.count % 4 != 0 { options.append(1) }
+    let reopened = tcpSegment(wire(71, [], flags: 16, options: options, ack: 1002, window: 60000))!
+    XCTAssertTrue(pump.input(reopened, at: 8))
+    XCTAssertEqual(pump.serviceSession(session, at: 9) { sink.publish($0) }, 2)
+    let segments = sink.packets.compactMap { tcpSegment($0.bytes) }.filter { !$0.payload.isEmpty }
+    XCTAssertEqual(segments.map { Array($0.payload) }, [[1], [2, 3]])
+    guard let tailOption = segments.last?.options.multipath.first(where: { $0.subtype == 2 }),
+      let tail = DssOption.decode(tailOption.body, checksumNegotiated: false)
+    else { return XCTFail("no tail mapping") }
+    XCTAssertTrue(tail.dataFin)
+    XCTAssertEqual(tail.dataSequence, dsn &+ 1)
+    XCTAssertEqual(tail.dataLevelLength, 3)
+  }
+
+  func testRejectedMappingCanBecomeZeroWindowProbe() {
     let pump = NetPump(capacity: 4)
     guard let id = multipathConnection(pump) else { return XCTFail("no connection") }
     let session = sessionOne(pump, connection: id)
     XCTAssertTrue(pump.writeSession(session, [1, 2, 3][...]))
     XCTAssertEqual(pump.serviceSession(session, at: 5) { _ in false }, 0)
-    let narrowed = tcpSegment(wire(71, [], flags: 16, ack: 1001, window: 1))!
-    XCTAssertTrue(pump.input(narrowed, at: 6))
+    XCTAssertTrue(pump.input(tcpSegment(wire(71, [], flags: 16, ack: 1001, window: 0))!, at: 6))
+    XCTAssertEqual(pump.nextDeadline(), 6)
+    pump.expire(at: 7) { _ in true }
+    guard let deadline = pump.nextDeadline() else { return XCTFail("no persist timer") }
     let sink = Sink()
-    XCTAssertEqual(pump.serviceSession(session, at: 7) { sink.publish($0) }, 0)
-    XCTAssertTrue(sink.packets.isEmpty)
-    XCTAssertFalse(pump.nextDeadline().map { $0 <= 7 } ?? false)
-    let reopened = tcpSegment(wire(71, [], flags: 16, ack: 1001, window: 60000))!
-    XCTAssertTrue(pump.input(reopened, at: 8))
-    XCTAssertNotNil(pump.nextDeadline())
-    pump.expire(at: 9) { sink.publish($0) }
+    pump.expire(at: deadline) { sink.publish($0) }
+    guard let probe = sink.packets.first.flatMap({ tcpSegment($0.bytes) }),
+      let option = probe.options.multipath.first(where: { $0.subtype == 2 }),
+      let mapping = DssOption.decode(option.body, checksumNegotiated: false)
+    else { return XCTFail("no mapped probe") }
+    XCTAssertEqual(Array(probe.payload), [1])
+    XCTAssertEqual(mapping.dataLevelLength, 1)
+  }
+
+  func testRejectedMappingResegmentsAfterMtuDecrease() {
+    let pump = NetPump(capacity: 4)
+    guard let id = multipathConnection(pump, checksum: true) else { return XCTFail("no connection") }
+    let session = sessionOne(pump, connection: id)
+    let payload = (0..<700).map { UInt8($0 % 251) }
+    XCTAssertTrue(pump.writeSession(session, payload[...]))
+    XCTAssertEqual(pump.serviceSession(session, at: 5) { _ in false }, 0)
+    XCTAssertEqual(pump.withConnectionAccess(id) { $0.reduceMtu(700) } ?? nil, 660)
+    let sink = Sink()
+    XCTAssertEqual(pump.serviceSession(session, at: 6) { sink.publish($0) }, payload.count)
     let segments = sink.packets.compactMap { tcpSegment($0.bytes) }.filter { !$0.payload.isEmpty }
-    XCTAssertEqual(segments.count, 1)
-    XCTAssertEqual(segments.first.map { Array($0.payload) }, [1, 2, 3])
+    XCTAssertTrue(sink.packets.allSatisfy { $0.bytes.count <= 700 })
+    XCTAssertEqual(segments.map { $0.payload.count }, [632, 68])
+    XCTAssertEqual(segments.flatMap { $0.payload }, payload)
+    let mappings = segments.compactMap { segment -> DssOption? in
+      guard let option = segment.options.multipath.first(where: { $0.subtype == 2 }) else {
+        return nil
+      }
+      return DssOption.decode(option.body, checksumNegotiated: true)
+    }
+    XCTAssertEqual(mappings.map(\.dataLevelLength), [632, 68])
+    let dsn = mptcpIdsn(clientKey, sha256: TarwinNet.sha256) &+ 1
+    XCTAssertEqual(mappings.map(\.dataSequence), [dsn, dsn &+ 632])
+    for (segment, mapping) in zip(segments, mappings) {
+      guard let sequence = mapping.dataSequence, let subflow = mapping.subflowSequence,
+        let length = mapping.dataLevelLength
+      else { return XCTFail("incomplete mapping") }
+      XCTAssertEqual(mapping.checksum, mpDssChecksum(
+        dsn: sequence, subflowSequence: subflow, dataLevelLength: length,
+        payload: Array(segment.payload)))
+    }
   }
 
   func testSessionZeroWindowProbeMapsOneByteAndResumes() {

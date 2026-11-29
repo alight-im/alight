@@ -408,6 +408,15 @@ private func withMemorySpace(
     #expect(cloneSnapshotRead)
     #expect(outputMemory[0] == 77)
 
+    guard let shared = space.sliceShared(parent, offset: 1, count: 1) else {
+      Issue.record("shared slice")
+      return
+    }
+    let committed = space.commit(shared, pageRange: 0..<1)
+    let committedBytes = space.committedBytes(parent, pageRange: 0..<2)
+    #expect(committed && committedBytes == 8192)
+    #expect(space.info(parent)?.physicalBase == UInt64(10 * 4096))
+
     inputMemory[0] = 88
     let rewrite = space.write(parent, offset: 0, from: UnsafeRawBufferPointer(start: inputMemory, count: 1))
     #expect(rewrite)
@@ -434,9 +443,10 @@ private func withMemorySpace(
     #expect(space.info(parent)?.physicalBase == UInt64(10 * 4096))
     let repinReleased = space.unpin(parent, pageRange: 0..<1)
     #expect(repinReleased)
+    let sharedDestroyed = space.destroy(shared)
     let cloneDestroyed = space.destroy(clone)
     let parentDestroyed = space.destroy(parent)
-    #expect(cloneDestroyed && parentDestroyed)
+    #expect(sharedDestroyed && cloneDestroyed && parentDestroyed)
   }
 }
 

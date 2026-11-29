@@ -181,6 +181,8 @@ private func withFileMemorySpace(
           }
           #expect(noPagerFault == .exception)
           #expect(space.faultBacking(file, page: 0) == .file)
+          let missingCommit = space.commit(file, pageRange: 0..<1)
+          #expect(!missingCommit && space.faultBacking(file, page: 0) == .file)
 
           // A read fault publishes only a read lease. Kernel writes are
           // refused until a write fault or backing-transparent write upgrades
@@ -194,6 +196,11 @@ private func withFileMemorySpace(
               pinFilePage: pin, unpinFilePage: unpin, upgradeFilePage: upgrade)
           }
           #expect(readFault == .mapReadOnly)
+          let residentCommit = space.commit(file, pageRange: 0..<1)
+          let mixedCommit = space.commit(file, pageRange: 0..<2)
+          #expect(residentCommit && !mixedCommit)
+          #expect(space.faultBacking(file, page: 0) == .resident)
+          #expect(space.faultBacking(file, page: 1) == .file)
           var directByte: UInt8 = 67
           let readLeaseWrite = space.write(
             file, offset: 1, from: withUnsafeBytes(of: &directByte) { $0 })
@@ -237,6 +244,8 @@ private func withFileMemorySpace(
               pinFilePage: pin, unpinFilePage: unpin, upgradeFilePage: upgrade)
           }
           #expect(tailFault == .mapReadOnly)
+          let fullyResidentCommit = space.commit(file, pageRange: 0..<2)
+          #expect(fullyResidentCommit)
           let tailMemory = UnsafeMutablePointer<UInt8>.allocate(capacity: 10)
           defer { tailMemory.deallocate() }
           for i in 0..<10 { tailMemory[i] = 0xff }
@@ -275,6 +284,8 @@ private func withFileMemorySpace(
               pinFilePage: pin, unpinFilePage: unpin, upgradeFilePage: upgrade)
           }
           #expect(cloneReadFault == .mapReadOnly)
+          let cloneLeaseCommitted = space.commit(clone, pageRange: 0..<1)
+          #expect(cloneLeaseCommitted)
           let cloneLeaseWrite = space.write(
             clone, offset: 1, from: withUnsafeBytes(of: &directByte) { $0 })
           #expect(!cloneLeaseWrite)
@@ -288,6 +299,9 @@ private func withFileMemorySpace(
           }
           #expect(cloneWriteFault == .mapWritable)
           #expect(space.faultBacking(clone, page: 0) == .resident)
+          let cloneCopyCommitted = space.commit(clone, pageRange: 0..<1)
+          let cloneMixedCommit = space.commit(clone, pageRange: 0..<2)
+          #expect(cloneCopyCommitted && !cloneMixedCommit)
 
           var cloneByte: UInt8 = 68
           let privateWrite = withUnsafeBytes(of: &cloneByte) { input in

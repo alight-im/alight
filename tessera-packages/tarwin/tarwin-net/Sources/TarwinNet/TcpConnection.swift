@@ -646,10 +646,11 @@ public struct TcpConnection: ~Copyable {
     } else if mpSendIdsn != 0, flags & 2 == 0,
       let dss = dssBytes(seq: seq, payloadBytes: data.count, fin: flags & 1 != 0, payload: data)
     {
-      // DSS rides data and pure control segments alike: the data ack must
-      // flow even when there is nothing to map. Option room is bounded —
-      // the 40-byte option ceiling rarely binds with timestamps present.
-      if opts.count + dss.count <= 40 { opts += dss }
+      // DSS is mandatory for session data; discard optional SACK blocks
+      // rather than sending an oversized packet or omitting the mapping.
+      let optionLimit = min(40, room & ~3)
+      if opts.count + dss.count > optionLimit { opts = ts }
+      if opts.count + dss.count <= optionLimit { opts += dss }
     }
     // Post-handshake: ACE rides every segment in AccECN mode, and L4S data
     // leaves as ECT(1). Pure control segments carry the field too — CE
@@ -1016,6 +1017,22 @@ public struct TcpConnection: ~Copyable {
     mpMappings.append(
       (ssn: next, dsn: dsn, length: UInt32(payloadBytes + (fin ? 1 : 0)), fin: fin))
     return true
+  }
+  private func unsentMappingIndex(_ mapping: MpMapping) -> Int? {
+    mpMappings.firstIndex {
+      $0.ssn == next && $0.dsn == mapping.dsn && $0.length == UInt32(mapping.dataLength)
+        && $0.fin == mapping.dataFin
+    }
+  }
+  func hasUnsentMapping(_ mapping: MpMapping) -> Bool {
+    unsentMappingIndex(mapping) != nil
+  }
+  mutating func shortenUnsentMapping(_ mapping: MpMapping, to length: Int) {
+    guard let index = unsentMappingIndex(mapping) else {
+      preconditionFailure("unpublished mapping changed during serialized service")
+    }
+    mpMappings[index].length = UInt32(length)
+    mpMappings[index].fin = false
   }
 
   private var mpAckFacts: [(hasDataAck: Bool, forData: Bool)] = []
@@ -1969,8 +1986,9 @@ public struct TcpConnection: ~Copyable {
     min(peerMss, path.mss, pmtuCap ?? Int.max)
   }
   var outputLimit: Int {
-    let proofBytes = needsFirstCapableData && next == mpSendBase ? 24 : 0
-    return max(0, effectiveMss - (recent == nil ? 0 : 12) - proofBytes)
+    let multipathBytes =
+      needsFirstCapableData && next == mpSendBase ? 24 : (mpSendIdsn != 0 ? 28 : 0)
+    return max(0, effectiveMss - (recent == nil ? 0 : 12) - multipathBytes)
   }
 
   /// RFC 1191/4443 path-MTU feedback from an ICMP error quoting one of this
