@@ -1,3 +1,4 @@
+import KCore
 /// The encoding is fixed for the lifetime of both roots. W1 indirection
 /// uses 64-bit descriptors, TCR2_EL2.PIE only and no hardware dirty updates.
 public enum ArmPermissionLayout: Sendable {
@@ -11,6 +12,14 @@ public enum ArmPermissionLayout: Sendable {
 
   func userLeaf(_ pa: UInt64, write: Bool, execute: Bool) -> UInt64 {
     let leaf = armUserPage(pa, write: write, execute: execute, lpa2: false)
+    guard leaf != 0 else { return 0 }
+    return self == .guarded && !write && !execute ? leaf | (1 << 51) : leaf
+  }
+
+  func userLeafCached(_ pa: UInt64, write: Bool, execute: Bool, cachePolicy: MemoryCachePolicy)
+    -> UInt64
+  {
+    let leaf = armUserPageCached(pa, write: write, execute: execute, lpa2: false, cachePolicy: cachePolicy)
     guard leaf != 0 else { return 0 }
     return self == .guarded && !write && !execute ? leaf | (1 << 51) : leaf
   }
