@@ -1,0 +1,73 @@
+import TarwinSched
+import XCTest
+
+private final class Machine: SchedulerMachine {
+  enum Event: Equatable {
+    case save(UInt64), restore(UInt64), idle
+  }
+  var events: [Event] = []
+  func save(thread: UInt64) { events.append(.save(thread)) }
+  func restore(thread: UInt64) { events.append(.restore(thread)) }
+  func enterIdle() { events.append(.idle) }
+}
+
+final class SchedulerHeartTests: XCTestCase {
+  func testDispatchSavesOutgoingBeforeRestoringIncoming() {
+    let machine = Machine()
+    var heart = SchedulerHeart(now: 0, identity: 1, machine: machine)
+    XCTAssertTrue(heart.create(id: 1, qos: SchedClass.normal))
+    XCTAssertTrue(heart.create(id: 2, qos: SchedClass.interactive))
+    XCTAssertEqual(heart.wake(1, now: 0), .leftIdle(to: 1))
+    XCTAssertEqual(heart.machine.events, [.restore(1)])
+
+    heart.machine.events.removeAll()
+    XCTAssertEqual(heart.wake(2, now: 10), .switched(from: 1, to: 2))
+    XCTAssertEqual(heart.machine.events, [.save(1), .restore(2)])
+
+    heart.machine.events.removeAll()
+    XCTAssertEqual(heart.dispatch(now: 11), .unchanged(thread: 2))
+    XCTAssertEqual(heart.machine.events, [])
+  }
+
+  func testBlockingLastThreadEntersIdleAndWakeLeavesIdle() {
+    let machine = Machine()
+    var heart = SchedulerHeart(now: 0, identity: 1, machine: machine)
+    XCTAssertTrue(heart.create(id: 7, qos: SchedClass.normal))
+    XCTAssertEqual(heart.wake(7, now: 0), .leftIdle(to: 7))
+    heart.machine.events.removeAll()
+
+    XCTAssertEqual(heart.blockRunning(now: 20), .enteredIdle(from: 7))
+    XCTAssertEqual(heart.machine.events, [.save(7), .idle])
+    XCTAssertEqual(heart.dispatch(now: 21), .remainedIdle)
+
+    heart.machine.events.removeAll()
+    XCTAssertEqual(heart.wake(7, now: 22), .leftIdle(to: 7))
+    XCTAssertEqual(heart.machine.events, [.restore(7)])
+  }
+
+  func testPreemptionPolicyComesFromRunQueueNotMachine() {
+    let machine = Machine()
+    var heart = SchedulerHeart(now: 0, identity: 1, machine: machine)
+    XCTAssertTrue(heart.create(id: 1, qos: SchedClass.normal, slice: 1_000_000))
+    XCTAssertTrue(heart.create(id: 2, qos: SchedClass.normal, slice: 1_000_000))
+    XCTAssertEqual(heart.wake(1, now: 0), .leftIdle(to: 1))
+    XCTAssertEqual(heart.wake(2, now: 1), .unchanged(thread: 1))
+
+    heart.machine.events.removeAll()
+    XCTAssertEqual(heart.dispatch(now: 1_000_001), .switched(from: 1, to: 2))
+    XCTAssertEqual(heart.machine.events, [.save(1), .restore(2)])
+    XCTAssertEqual(heart.nextSliceEnd(now: 1_000_001), 2_000_001)
+  }
+
+  func testInvalidWakeAndBlockedStatesDoNotSwitch() {
+    let machine = Machine()
+    var heart = SchedulerHeart(now: 0, identity: 1, machine: machine)
+    XCTAssertNil(heart.wake(99, now: 0))
+    XCTAssertNil(heart.blockRunning(now: 0))
+    XCTAssertEqual(heart.machine.events, [])
+    XCTAssertTrue(heart.create(id: 1, qos: SchedClass.background))
+    XCTAssertEqual(heart.wake(1, now: 0), .leftIdle(to: 1))
+    XCTAssertNil(heart.wake(1, now: 1))
+    XCTAssertEqual(heart.machine.events, [.restore(1)])
+  }
+}
