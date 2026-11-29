@@ -26,7 +26,7 @@ public func installKernelImage(
   else { return nil }
   let reader = ELFReader(bytes: file)
   let page = imagePage(reader.u16(18))
-  guard page != 0, physicalBase % page == 0,
+  guard page != 0, virtualBase >= 1 << 63, physicalBase % page == 0,
     physicalBase <= UInt64.max - UInt64(memory.count - 1),
     imageContains(UInt64(memory.count), image.entry, 1)
   else { return nil }
