@@ -174,6 +174,75 @@ final class NetPumpSessionTests: XCTestCase {
     XCTAssertEqual(pump.sessionInfo(session)?.subflows, 2)
   }
 
+  func testEndpointStaysConnectedWhenInitialSubflowResets() {
+    let worker = NetWorker(capacity: 4, interface: 1, epoch: 1, entropy: { (1, nil) })
+    let pump = worker.pump
+    guard let initial = multipathConnection(pump) else { return XCTFail("no initial subflow") }
+    let session = sessionOne(pump, connection: initial)
+    let local: [UInt8] = [0xfd] + Array(repeating: 0, count: 14) + [2]
+    let remote: [UInt8] = [0xfd] + Array(repeating: 0, count: 14) + [1]
+    let path = TcpPath(local: local, remote: remote, localPort: 0x8144, remotePort: 80, mtu: 1500)!
+    guard var survivor = TcpConnection(
+      path: path, initialSequence: 1000, receiveBytes: 65536, retries: 3,
+      multipathKey: clientKey)
+    else { return XCTFail("no survivor") }
+    XCTAssertTrue(survivor.connect(at: 0) { _ in true })
+    let body = MpCapable(
+      version: 1, flags: MpCapable.flagHmacSha256, senderKey: serverKey,
+      receiverKey: nil, dataLevelLength: nil).encode(role: .synAck, checksum: false)
+    var options: [UInt8] = [2, 4, 5, 0xb4, 30, UInt8(2 + body.count)] + body
+    while options.count % 4 != 0 { options.append(1) }
+    let synAck = tcpSegment(
+      wire(70, [], flags: 18, options: options, v6: true, ack: 1001, window: 60000))!
+    XCTAssertTrue(survivor.input(synAck, at: 1) { _ in true })
+    _ = survivor.pump(at: 2) { _ in true }
+    XCTAssertTrue(survivor.installScheduler())
+    guard let survivorId = pump.add(consume survivor) else { return XCTFail("no table slot") }
+    XCTAssertTrue(pump.attachSubflow(session: session, connection: survivorId, subflow: 2, mss: 1000))
+    XCTAssertTrue(worker.createEndpoint(koid: 42))
+    worker.rebind(42, to: .stream(connection: initial, session: session))
+    XCTAssertEqual(worker.writeStream(42, [1, 2, 3][...], at: 3), 3)
+    let reset = tcpSegment(wire(71, [], flags: 4))!
+    XCTAssertTrue(pump.input(reset, at: 4))
+    XCTAssertEqual(worker.streamState(42), .established)
+    XCTAssertEqual(worker.endpointSignals(42) & 6, 2)
+    XCTAssertEqual(worker.endpointInfo(of: 42)?.state, .established)
+    XCTAssertEqual(worker.endpointInfo(of: 42)?.subflows, 1)
+    XCTAssertEqual(worker.endpointInfo(of: 42)?.bytesSent, 3)
+    XCTAssertEqual(worker.endpointInfo(42)?[8], 4)
+    pump.remove(initial)
+    XCTAssertEqual(worker.endpointInfo(of: 42)?.bytesSent, 3)
+    XCTAssertEqual(worker.endpointInfo(of: 42)?.state, .established)
+    pump.remove(survivorId)
+    XCTAssertEqual(worker.streamState(42), .reset)
+    XCTAssertEqual(worker.endpointSignals(42) & 4, 4)
+  }
+
+  func testEndpointEofFollowsDataFinNotSubflowFin() {
+    let worker = NetWorker(capacity: 4, interface: 1, epoch: 1, entropy: { (1, nil) })
+    guard let id = multipathConnection(worker.pump) else { return XCTFail("no connection") }
+    let session = sessionOne(worker.pump, connection: id)
+    XCTAssertTrue(worker.createEndpoint(koid: 42))
+    worker.rebind(42, to: .stream(connection: id, session: session))
+    let fin = tcpSegment(wire(71, [], flags: 17, ack: 1001, window: 60000))!
+    XCTAssertTrue(worker.pump.input(fin, at: 3))
+    XCTAssertEqual(worker.pump.state(of: id), .closeWait)
+    XCTAssertEqual(worker.streamState(42), .established)
+    XCTAssertEqual(worker.endpointSignals(42) & 1, 0)
+
+    let body = DssOption(
+      dataAck: nil, dataSequence: serverIdsn, subflowSequence: 72,
+      dataLevelLength: 1, checksum: nil, dataFin: true
+    ).encode(ack64: false, dsn64: true)
+    var options: [UInt8] = [30, UInt8(2 + body.count)] + body
+    while options.count % 4 != 0 { options.append(1) }
+    let dataFin = tcpSegment(
+      wire(72, [], flags: 16, options: options, ack: 1001, window: 60000))!
+    XCTAssertTrue(worker.pump.input(dataFin, at: 4))
+    XCTAssertEqual(worker.streamState(42), .closeWait)
+    XCTAssertEqual(worker.endpointSignals(42) & 1, 1)
+  }
+
   func testUnboundConnectionInputDoesNotTouchSessions() {
     let pump = NetPump(capacity: 4)
     guard let id = multipathConnection(pump) else { return XCTFail("no connection") }

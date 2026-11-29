@@ -169,16 +169,21 @@ extension ELFReader {
       }
     }
     var writeCount = 0
-    func authorized(_ address: UInt64) -> Bool {
+    func relocationFileOffset(_ address: UInt64) -> Int? {
       for h in stride(
         from: image.programHeaders.lowerBound, to: image.programHeaders.upperBound, by: 56)
       where u32(h) == 1 && u32(h + 4) == 6 {
         let va = u64(h + 16)
         let size = u64(h + 32)
+        let file = u64(h + 8)
         guard address >= va else { continue }
-        if imageContains(size, address - va, 8) { return true }
+        if imageContains(UInt64(bytes.count), file, size),
+          imageContains(size, address - va, 8)
+        {
+          return Int(file + (address - va))
+        }
       }
-      return false
+      return nil
     }
     func storeWrite(_ address: UInt64, count: inout Int) -> Bool {
       guard count < scratch.count / 8 else { return false }
@@ -195,7 +200,7 @@ extension ELFReader {
       guard relr.accept(u64(h)) else { return false }
       while relr.bits != 0 {
         let address = relr.take()
-        if reserved.contains(address) || fieldConflict(address) || !authorized(address)
+        if reserved.contains(address) || fieldConflict(address) || relocationFileOffset(address) == nil
           || !storeWrite(address, count: &writeCount)
         { return false }
       }
@@ -204,13 +209,20 @@ extension ELFReader {
       c = cursor(directory[k == 0 ? .authenticated : (k == 1 ? .tls : .features)])
       while c.pos < c.end {
         guard let h = c.take(8), !reserved.contains(u64(h)), !fieldConflict(u64(h)) else { return false }
-        if k != 2 {
-          guard authorized(u64(h)), storeWrite(u64(h), count: &writeCount) else { return false }
-        }
         if k == 2 {
           guard c.text() != nil else { return false }
         } else {
-          guard c.take(k == 0 ? 4 : 8) != nil else { return false }
+          guard let file = relocationFileOffset(u64(h)),
+            storeWrite(u64(h), count: &writeCount),
+            let operand = c.take(k == 0 ? 4 : 8)
+          else { return false }
+          if k == 0 {
+            var targetHint: Int?
+            guard validLocalEntry(
+              u64(file), tag: u32(operand), machine: machine, programs: image.programHeaders,
+              hint: &targetHint)
+            else { return false }
+          }
         }
       }
     }

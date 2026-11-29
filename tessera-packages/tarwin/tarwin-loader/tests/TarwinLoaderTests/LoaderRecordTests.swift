@@ -47,6 +47,77 @@ private func readRecords(_ bytes: [UInt8]) -> LoaderDirectory? {
 }
 
 final class LoaderRecordTests: XCTestCase {
+  func testApplyPlainImportBindingsUsesResolvedAddressesAndFailsAtomically() throws {
+    let text = recordText(Array("symbol".utf8))
+    let function = le(0, 8) + [0, 0] + [UInt8](repeating: 1, count: 16)
+      + le(0x1234_5678, 4) + text + text
+    let data = le(8, 8) + [1, 1] + [UInt8](repeating: 0, count: 16)
+      + le(0, 4) + text + text
+    var records = Records()
+    records.tables = [[], [], function + data, [], [], [], le(0, 4), []]
+    records.counts = [0, 0, 2, 0, 0, 0, 1, 0]
+    let section = records.serialized()
+    let directory = try XCTUnwrap(readRecords(section))
+    let values: [UInt64] = [0x1234_5678_9abc_def0, 0xfedc_ba98_7654_3210]
+    var memory = [UInt8](repeating: 0xa5, count: 16)
+    func apply(_ machine: UInt16, _ resolved: [UInt64]) -> Bool {
+      section.withUnsafeBytes { bytes in
+        resolved.withUnsafeBufferPointer { addresses in
+          memory.withUnsafeMutableBytes {
+            applyPlainImportBindings(
+              directory, section: bytes, memory: $0, machine: machine, addresses: addresses)
+          }
+        }
+      }
+    }
+    for machine in [ElfMachine.x64, ElfMachine.rv64] {
+      memory = [UInt8](repeating: 0xa5, count: 16)
+      XCTAssertTrue(apply(machine, values))
+      XCTAssertEqual(memory, le(values[0], 8) + le(values[1], 8))
+    }
+    let before = memory
+    XCTAssertFalse(apply(ElfMachine.aarch64, values))
+    XCTAssertFalse(apply(0, values))
+    XCTAssertFalse(apply(ElfMachine.x64, [values[0]]))
+    XCTAssertEqual(memory, before)
+    var small = [UInt8](repeating: 0xa5, count: 8)
+    XCTAssertFalse(section.withUnsafeBytes { bytes in
+      values.withUnsafeBufferPointer { addresses in
+        small.withUnsafeMutableBytes {
+          applyPlainImportBindings(
+            directory, section: bytes, memory: $0, machine: ElfMachine.x64, addresses: addresses)
+        }
+      }
+    })
+    XCTAssertEqual(small, [UInt8](repeating: 0xa5, count: 8))
+
+    records.tables[2] = data
+    records.counts[2] = 1
+    let dataSection = records.serialized()
+    let dataDirectory = try XCTUnwrap(readRecords(dataSection))
+    XCTAssertTrue(dataSection.withUnsafeBytes { bytes in
+      [values[0]].withUnsafeBufferPointer { addresses in
+        memory.withUnsafeMutableBytes {
+          applyPlainImportBindings(
+            dataDirectory, section: bytes, memory: $0, machine: ElfMachine.aarch64,
+            addresses: addresses)
+        }
+      }
+    })
+    XCTAssertEqual(memory, le(values[0], 8) + le(values[0], 8))
+    memory = before
+    XCTAssertFalse(section.withUnsafeBytes { bytes in
+      values.withUnsafeBufferPointer { addresses in
+        memory.withUnsafeMutableBytes {
+          applyPlainImportBindings(
+            directory, section: .init(rebasing: bytes[..<(directory[.imports].bytes.upperBound - 1)]),
+            memory: $0, machine: ElfMachine.x64, addresses: addresses)
+        }
+      }
+    })
+    XCTAssertEqual(memory, before)
+  }
+
   func testApplyTLSOffsetsUsesSignedBlockBaseAndFailsAtomically() throws {
     var records = Records()
     records.tables = [[], [], [], [], [], le(0, 8) + le(0, 8)
@@ -326,7 +397,18 @@ final class LoaderRecordTests: XCTestCase {
     }
     records.tables[1] = le(0xc000, 8) + tag
     records.counts[1] = 1
+    let targetSlot = file.withUnsafeBytes { Int(ELFReader(bytes: $0).u64(tls + 8)) }
+    let originalWord = Array(file[targetSlot..<targetSlot + 8])
+    file[targetSlot..<targetSlot + 8] = le(0x4030, 8)[...]
     XCTAssertTrue(accepts(), "writable file-backed data is a relocation destination")
+    for target: UInt64 in [0, 0x4031, 0x8000, 0xffff_ffff] {
+      file[targetSlot..<targetSlot + 8] = le(target, 8)[...]
+      XCTAssertFalse(accepts(), "authenticated target must be a typed local entry")
+    }
+    file[targetSlot..<targetSlot + 8] = le(0x4030, 8)[...]
+    records.tables[1] = le(0xc000, 8) + le(0xabcd_0002, 4)
+    XCTAssertFalse(accepts(), "authenticated target must match the relocation tag")
+    records.tables[1] = le(0xc000, 8) + tag
     records.tables[0] = le(0xc000, 8)
     records.counts[0] = 1
     XCTAssertFalse(accepts(16), "relative and authenticated writes overlap")
@@ -336,6 +418,7 @@ final class LoaderRecordTests: XCTestCase {
     XCTAssertFalse(accepts(), "executable memory is not relocatable data")
     records.tables[1] = le(0xc008, 8) + tag
     XCTAssertFalse(accepts(), "relocation needs a complete file-backed slot")
+    file[targetSlot..<targetSlot + 8] = originalWord[...]
     records = pristine
     for dest: UInt64 in [0x4000, 0x8010, 0x8028, 0xc000] {
       records.tables[8] = le(dest, 8) + slot

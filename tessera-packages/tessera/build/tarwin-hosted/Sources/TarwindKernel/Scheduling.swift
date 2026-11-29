@@ -1,6 +1,18 @@
 import TarwinArchHosted
 import TarwinSched
 
+/// LibTessera QoS values exclude the scheduler's idle class. Realtime
+/// requires a separately admitted policy, so its base class is interactive.
+func hostedBaseSchedulingClass(_ qos: UInt32) -> UInt8 {
+  switch qos {
+  case 0: return SchedClass.background
+  case 1: return SchedClass.utility
+  case 2: return SchedClass.normal
+  case 3: return SchedClass.initiated
+  default: return SchedClass.interactive
+  }
+}
+
 /// Map a scheduler-owned dispatch key; exhausted deadline budgets demote normally.
 public func hostedSchedulingPolicy(_ key: DispatchKey, periodNanos: UInt64 = 0) -> HostSchedulingPolicy {
   switch key.effective() {
