@@ -419,3 +419,88 @@ import Testing
     }
   }
 }
+
+@Test func rangeUnmapSplitsProtectsAndQueries() {
+  var objectSlots = [MemoryObjectRecord](repeating: MemoryObjectRecord(), count: 2)
+  var entrySlots = [MemoryObjectPage](repeating: MemoryObjectPage(), count: 16)
+  var pageSlots = [MemoryPageSlot](repeating: MemoryPageSlot(), count: 8)
+  let backing = UnsafeMutableRawPointer.allocate(byteCount: 32768, alignment: 4096)
+  defer { backing.deallocate() }
+  objectSlots.withUnsafeMutableBufferPointer { objects in
+    entrySlots.withUnsafeMutableBufferPointer { entries in
+      pageSlots.withUnsafeMutableBufferPointer { pages in
+        let bytes = UnsafeMutableRawBufferPointer(start: backing, count: 32768)
+        guard let memory = MemoryObjectSpace(
+          objects: objects, entries: entries, pages: pages, bytes: bytes,
+          pageCapacity: 8, pageSize: 4096),
+          let data = memory.create(kind: .anonymous, pages: 8)
+        else {
+          Issue.record("objects")
+          return
+        }
+        var mappingSlots = [MappingRecord](repeating: MappingRecord(), count: 8)
+        var reservationSlots = [ReservationRecord](repeating: ReservationRecord(), count: 2)
+        mappingSlots.withUnsafeMutableBufferPointer { mappings in
+          reservationSlots.withUnsafeMutableBufferPointer { reservations in
+            guard let space = UserAddressSpace(
+              mappings: mappings, reservations: reservations, architecture: .x64, userBits: 47)
+            else {
+              Issue.record("space")
+              return
+            }
+            let base = UInt64(1) << 43
+            // One 8-page mapping; punch a 2-page hole out of the middle.
+            let mapped = space.map(
+              space: memory, object: data, objectOffset: 0, size: 8 * 4096,
+              fixedBase: nil, dynamicBase: base, protection: .readWrite, executeRight: false)
+            #expect(mapped == base)
+            let hole = space.unmapRange(base: base + 3 * 4096, size: 2 * 4096)
+            #expect(hole)
+            let inHole = space.queryMapping(base + 3 * 4096)
+            #expect(inHole == nil)
+            guard let head = space.queryMapping(base) else {
+              Issue.record("head")
+              return
+            }
+            #expect(head.base == base && head.size == 3 * 4096 && head.objectOffset == 0)
+            guard let tail = space.queryMapping(base + 5 * 4096) else {
+              Issue.record("tail")
+              return
+            }
+            #expect(tail.base == base + 5 * 4096 && tail.size == 3 * 4096
+              && tail.objectOffset == 5 * 4096)
+            // Misaligned and zero-size unmaps are rejected; unmapped ranges
+            // unmap successfully as no-ops.
+            let misalignedUnmap = space.unmapRange(base: base + 1, size: 4096)
+            let zeroUnmap = space.unmapRange(base: base, size: 0)
+            let noopUnmap = space.unmapRange(base: base + 3 * 4096, size: 4096)
+            #expect(!misalignedUnmap && !zeroUnmap && noopUnmap)
+            // Protect the tail fragment read-only; the head keeps write.
+            let narrowed = space.protectRange(
+              base: base + 6 * 4096, size: 2 * 4096, protection: .read,
+              space: memory, executeRight: false)
+            #expect(narrowed)
+            let inner = space.queryMapping(base + 6 * 4096)
+            #expect(inner?.protection == .read && inner?.size == 2 * 4096)
+            let edge = space.queryMapping(base + 5 * 4096)
+            #expect(edge?.protection == .readWrite && edge?.size == 4096)
+            // Protect spanning a hole fails without partial mutation.
+            let spanning = space.protectRange(
+              base: base + 2 * 4096, size: 4 * 4096, protection: .read,
+              space: memory, executeRight: false)
+            #expect(!spanning)
+            let headAfter = space.queryMapping(base)
+            #expect(headAfter?.protection == .readWrite && headAfter?.size == 3 * 4096)
+            // Dynamic placement skips live mappings.
+            guard let fit = space.firstFit(size: 4096, floor: base) else {
+              Issue.record("fit")
+              return
+            }
+            #expect(fit == base + 3 * 4096)
+            #expect(space.queryReservation(base + 3 * 4096) == nil)
+          }
+        }
+      }
+    }
+  }
+}
