@@ -191,14 +191,17 @@ Update at sequence 683 — the copy-mode ceiling is reached, deliberately:
   Unreachable (62, ICMP hard error in SYN-SENT) / Timeout (25).
 - ICMP hard errors propagate to UDP endpoints: error demux matches
   mailboxes by quoted tuple, the endpoint consumes the error once at
-  its next operation (socket-standard take semantics).
+  its next operation (socket-standard take semantics). ReceiveErrorQueue
+  admits transient network/host unreachables, time-exceeded and
+  family-specific transient subcodes; fatal errors remain
+  visible without it and disabling purges a queued transient error.
 - option surface complete as the backend allows: NoDelay, KeepAlive
   (+idle/interval/count), ReuseAddress, Ttl/HopLimit, Broadcast gate,
   MulticastJoin/Leave/Ttl/Loop, ReceiveTimestamps, TcpUserTimeout,
-  TypeOfService, UDP connect. ReceiveBuffer/SendBuffer stay Unsupported
-  honestly — window scaling is fixed at handshake, resizing is
-  mechanism the backend lacks; Linger, BindToInterface, TcpFastOpen,
-  ReceiveErrorQueue, DualStack likewise (no mechanism).
+  TypeOfService, ReceiveErrorQueue, UDP connect. ReceiveBuffer/SendBuffer
+  stay Unsupported honestly — window scaling is fixed at handshake,
+  resizing is mechanism the backend lacks; Linger, BindToInterface,
+  TcpFastOpen, DualStack likewise (no mechanism).
 
 Update at sequence 699 — readiness and cancellation closed:
 

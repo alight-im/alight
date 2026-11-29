@@ -727,6 +727,9 @@ public final class NetPump {
     /// The error matched a UDP mailbox; the endpoint consumes it at its
     /// next operation (take semantics on the mailbox).
     case udpNotified
+    /// The error matched a UDP mailbox but was an extended transient
+    /// error while ReceiveErrorQueue was disabled.
+    case udpFiltered
     /// The error quoted UDP no mailbox owns.
     case noMailbox
   }
@@ -738,7 +741,7 @@ public final class NetPump {
     if error.originalProtocol == 17 {
       guard let sourcePort = error.sourcePort, let destinationPort = error.destinationPort
       else { return .noTuple }
-      var matched = false
+      var matched = false, filtered = false
       for koid in mailboxOrder {
         guard let mailbox = mailboxes[koid], !mailbox.closed else { continue }
         let binding = mailbox.binding
@@ -752,17 +755,27 @@ public final class NetPump {
             binding.peer.isEmpty || binding.peer == error.originalDestination
           else { continue }
         }
-        switch error.kind {
-        case .networkUnreachable, .hostUnreachable, .protocolUnreachable, .portUnreachable,
-          .administrativelyProhibited:
-          mailbox.recordIcmpError(error.kind, at: now)
+        switch udpIcmpErrorClass(family: error.family, kind: error.kind) {
+        case .extended:
+          // Linux UDP reports transient errors only when IP_RECVERR opted
+          // into the extended error queue. Fatal errors remain visible
+          // without the option, as RFC 1122 requires.
+          if mailbox.receiveErrorQueue {
+            mailbox.recordIcmpError(error.kind, at: now, extended: true)
+            matched = true
+          } else {
+            filtered = true
+          }
+        case .fatal:
+          mailbox.recordIcmpError(error.kind, at: now, extended: false)
           matched = true
-        case .fragmentationNeeded, .timeExceeded, .other:
-          // soft errors never surface to datagram endpoints here
+        case .pathMtu:
+          // PMTU diagnostics have no representation in the endpoint error
+          // surface and do not fail datagram operations here.
           break
         }
       }
-      return matched ? .udpNotified : .noMailbox
+      return matched ? .udpNotified : filtered ? .udpFiltered : .noMailbox
     }
     guard error.originalProtocol == 6 else { return .notTcp }
     guard let sourcePort = error.sourcePort, let destinationPort = error.destinationPort

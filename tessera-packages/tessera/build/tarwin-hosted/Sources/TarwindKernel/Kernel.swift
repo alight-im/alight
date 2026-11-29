@@ -202,7 +202,7 @@ final class KernelState: @unchecked Sendable {
         event.pointee.destroy(object, notify: { notify($0) })
       }
       if let pair = channelObjects[object.pointee.koid], let end = pair.pointee.end(of: object) {
-        pair.pointee.close(end, retire: { retired.append($0) })
+        pair.pointee.close(end, retire: { retired.append($0) }, notify: { notify($0) })
       }
       if object.pointee.kind == TarwinKind.endpoint {
         networkWorker.destroyEndpoint(koid: object.pointee.koid)

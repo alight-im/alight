@@ -1,5 +1,34 @@
 public enum DatagramAdmission { case ignored, denied, full, queued, reassembling }
 
+enum UdpIcmpErrorClass { case fatal, extended, pathMtu }
+
+/// Linux UDP's family-specific fatal/transient classification. Fatal errors
+/// reach the endpoint without ReceiveErrorQueue; extended errors require it.
+/// Fragmentation-needed is separate because it is an EMSGSIZE/PMTU diagnostic
+/// the endpoint completion surface cannot represent.
+func udpIcmpErrorClass(family: IpFamily, kind: IcmpErrorKind) -> UdpIcmpErrorClass {
+  switch kind {
+  case .protocolUnreachable, .portUnreachable, .administrativelyProhibited:
+    return .fatal
+  case .networkUnreachable, .hostUnreachable, .timeExceeded:
+    return .extended
+  case .fragmentationNeeded:
+    return .pathMtu
+  case .other(let code):
+    if family == .v4 {
+      // RFC 1122/Linux: source-route and TOS unreachables are transient;
+      // network/host unknown, isolated and precedence failures are fatal.
+      switch code {
+      case 6, 7, 8, 14, 15: return .fatal
+      default: return .extended
+      }
+    }
+    // ICMPv6 destination-unreachable defaults fatal outside the table;
+    // only reserved code 2 shares the nonfatal host-unreachable treatment.
+    return code == 2 ? .extended : .fatal
+  }
+}
+
 struct UdpMessage {
   let bytes: [UInt8], source: [UInt8], sourcePort: UInt16, receivedAt: UInt64
 }
@@ -12,6 +41,9 @@ public final class UdpMailbox: EndpointPayload {
   private let byteLimit: Int
   var egress: DatagramEgress
   public var receiveTimestamps = false
+  /// ReceiveErrorQueue: transient ICMP errors are extended diagnostics and
+  /// are recorded only while this socket option is enabled.
+  public var receiveErrorQueue = false
   public private(set) var closed = false, count = 0, bytesQueued = 0
   /// MSG_MORE accumulation: fragments share one fixed destination and are
   /// emitted as one datagram by the first fragment without More.
@@ -19,9 +51,9 @@ public final class UdpMailbox: EndpointPayload {
   /// The most recent ICMP hard error quoting this endpoint's traffic.
   /// Socket semantics: the next operation consumes it — take semantics,
   /// never a queue (RFC 1122 §4.1.3.3 asynchronous errors are merged).
-  public private(set) var icmpError: (kind: IcmpErrorKind, at: UInt64)?
-  public func recordIcmpError(_ kind: IcmpErrorKind, at now: UInt64) {
-    icmpError = (kind, now)
+  public private(set) var icmpError: (kind: IcmpErrorKind, at: UInt64, extended: Bool)?
+  public func recordIcmpError(_ kind: IcmpErrorKind, at now: UInt64, extended: Bool) {
+    icmpError = (kind, now, extended)
   }
   public func takeIcmpError() -> IcmpErrorKind? {
     defer { icmpError = nil }

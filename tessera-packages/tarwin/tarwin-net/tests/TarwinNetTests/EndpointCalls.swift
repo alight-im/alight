@@ -2222,6 +2222,85 @@ final class EndpointDatagramErrorTests: XCTestCase {
     for tick: UInt64 in 31...40 { pass(tick) }
     XCTAssertTrue(ctx.completions.isEmpty)
   }
+
+  func testReceiveErrorQueueControlsTransientUnreachable() {
+    let ctx = MockContext()
+    ctx.setup()
+    ctx.entitlements = (1 << 1) | (1 << 2)
+    var provider = EndpointSyncCalls(ctx)
+    func invoke(_ number: UInt64, _ words: [UInt64]) -> CallResult {
+      words.withUnsafeBufferPointer { provider.invoke(number: number, words: $0) }
+    }
+    func pass(_ tick: UInt64) {
+      ctx.worker.runPass(at: tick)
+      for frame in ctx.worker.drainDriver() {
+        _ = ctx.worker.pump.publishLoopback(frame.bytes)
+      }
+    }
+    func unreachable(_ kind: IcmpErrorKind, at port: UInt16) -> IcmpError {
+      IcmpError(
+        family: .v4, kind: kind, originalFamily: .v4, originalProtocol: 17,
+        originalSource: [127, 0, 0, 1], originalDestination: [127, 0, 0, 1],
+        sourcePort: port, destinationPort: 9298)
+    }
+    func hostUnreachable(at port: UInt16) -> IcmpError { unreachable(.hostUnreachable, at: port) }
+    let sender = invoke(TarwinCall.endpointCreate, [0, 1, 0])
+    ctx.userMemory[0x1100] = netAddress(0, 9201, [127, 0, 0, 1])
+    XCTAssertEqual(invoke(TarwinCall.endpointBind, [sender.first, 0x1100]).status, 0)
+    ctx.userMemory[0x5000] = [UInt8](repeating: 0, count: 64)
+    ctx.userMemory[0x5100] = [UInt8](repeating: 0, count: 32)
+    ctx.userMemory[0x6000] = vector([(0x5000, 48)])
+    _ = invoke(TarwinCall.endpointReceiveFrom, [sender.first, 0x6000, 1, 0x5100, 0, 55, 951])
+    XCTAssertEqual(ctx.worker.pump.inputIcmpError(hostUnreachable(at: 9201), at: 1), .udpFiltered)
+    XCTAssertEqual(
+      ctx.worker.pump.inputIcmpError(unreachable(.timeExceeded, at: 9201), at: 1),
+      .udpFiltered)
+    for tick: UInt64 in 2...5 { pass(tick) }
+    XCTAssertNil(ctx.completions.first(where: { $0.key == 951 }))
+
+    ctx.userMemory[0x1200] = [1, 0, 0, 0]
+    XCTAssertEqual(invoke(TarwinCall.endpointSetOption, [sender.first, 19, 0x1200, 4]).status, 0)
+    ctx.userMemory[0x1300] = [UInt8](repeating: 0, count: 4)
+    let got = invoke(TarwinCall.endpointGetOption, [sender.first, 19, 0x1300, 4])
+    XCTAssertEqual(got.status, 0)
+    XCTAssertEqual(got.first, 4)
+    XCTAssertEqual(ctx.userMemory[0x1300], [1, 0, 0, 0])
+
+    XCTAssertEqual(ctx.worker.pump.inputIcmpError(hostUnreachable(at: 9201), at: 6), .udpNotified)
+    XCTAssertEqual(
+      ctx.worker.pump.inputIcmpError(unreachable(.timeExceeded, at: 9201), at: 6),
+      .udpNotified)
+    for tick: UInt64 in 7...10 { pass(tick) }
+    guard let errored = ctx.completions.first(where: { $0.key == 951 }) else {
+      return XCTFail("no queued unreachable completion")
+    }
+    XCTAssertEqual(errored.error, 62 | (6 << 32))
+
+    XCTAssertEqual(ctx.worker.pump.inputIcmpError(hostUnreachable(at: 9201), at: 11), .udpNotified)
+    ctx.userMemory[0x1200] = [0, 0, 0, 0]
+    XCTAssertEqual(invoke(TarwinCall.endpointSetOption, [sender.first, 19, 0x1200, 4]).status, 0)
+    ctx.completions.removeAll()
+    _ = invoke(TarwinCall.endpointReceiveFrom, [sender.first, 0x6000, 1, 0x5100, 0, 55, 952])
+    for tick: UInt64 in 12...16 { pass(tick) }
+    XCTAssertTrue(ctx.completions.isEmpty)
+
+    XCTAssertEqual(
+      ctx.worker.pump.inputIcmpError(unreachable(.portUnreachable, at: 9201), at: 17),
+      .udpNotified)
+    XCTAssertEqual(invoke(TarwinCall.endpointSetOption, [sender.first, 19, 0x1200, 4]).status, 0)
+    for tick: UInt64 in 18...21 { pass(tick) }
+    guard let fatal = ctx.completions.first(where: { $0.key == 952 }) else {
+      return XCTFail("disable purged a fatal unreachable")
+    }
+    XCTAssertEqual(fatal.error, 62 | (6 << 32))
+
+    XCTAssertEqual(
+      ctx.worker.pump.inputIcmpError(unreachable(.other(6), at: 9201), at: 22),
+      .udpNotified)
+    XCTAssertEqual(
+      ctx.worker.pump.inputIcmpError(unreachable(.other(5), at: 9201), at: 23),
+      .udpFiltered)
+  }
 }
 
 // MARK: - UDP-connected endpoint info

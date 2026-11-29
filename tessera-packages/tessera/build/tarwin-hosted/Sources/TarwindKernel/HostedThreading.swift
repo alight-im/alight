@@ -7,6 +7,7 @@ import Foundation
 import TarwinKernelCalls
 import TarwinMMHosted
 import TarwinObject
+import TarwinObjectCalls
 import TarwinSched
 import TarwinTaskCore
 import TarwinTaskProtocol

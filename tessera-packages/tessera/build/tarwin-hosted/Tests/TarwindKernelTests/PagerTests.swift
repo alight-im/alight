@@ -1,3 +1,4 @@
+#if os(macOS)
 import Darwin
 import Foundation
 import XCTest
@@ -38,3 +39,4 @@ final class PagerTests: XCTestCase {
     }
   }
 }
+#endif

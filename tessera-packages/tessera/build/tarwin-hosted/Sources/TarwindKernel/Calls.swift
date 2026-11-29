@@ -157,7 +157,10 @@ final class CallContext: HandleCallContext, EventNamespace, ChannelCreateContext
     dropCreator(a); dropCreator(b)
     return result
   }
-  func withPair(named name: UInt64, _ body: (inout ChannelPair, inout HandleTable) -> CallResult) -> CallResult {
+  func withPair(
+    named name: UInt64,
+    _ body: (inout ChannelPair, inout HandleTable, (UnsafePointer<ObjectHeader>) -> Void) -> CallResult
+  ) -> CallResult {
     switch process.table.pointee.reader.pinWithinEpoch(name, kind: TarwinKind.channel, need: 0) {
     case .invalidHandle: return failure(2)
     case .wrongType: return failure(3)
@@ -166,11 +169,7 @@ final class CallContext: HandleCallContext, EventNamespace, ChannelCreateContext
       let header = grant.header
       grant.drop { state.retired.append($0) }
       guard let pair = state.channelObjects[header.pointee.koid] else { return failure(2) }
-      let result = body(&pair.pointee, &process.table.pointee)
-      for pointer in state.headers where state.channelObjects[pointer.pointee.koid] == pair {
-        state.notify(UnsafePointer(pointer))
-      }
-      return result
+      return body(&pair.pointee, &process.table.pointee) { state.notify($0) }
     }
   }
   func withCaptured(names: Range<UInt64>, bytes: Range<UInt64>?,
@@ -250,18 +249,19 @@ struct KernelCalls: CallProvider {
   let context: CallContext
   func argumentCount(for n: UInt64) -> UInt32? {
     if n == TarwinCall.portWait { return 4 }
-    return HandleCalls(context: context).argumentCount(for: n)
-      ?? EventCalls(context: context).argumentCount(for: n)
-      ?? ChannelCreateCalls(context: context).argumentCount(for: n)
-      ?? ChannelWriteCalls(space: context, memory: context, lifecycle: Retirement(state: context.state, process: context.id)).argumentCount(for: n)
-      ?? ChannelReceiveCalls(space: context, memory: context).argumentCount(for: n)
-      ?? PortCalls(context: context).argumentCount(for: n)
-      ?? EndpointSyncCalls(context).argumentCount(for: n)
-      ?? TimeCalls(clock: context).argumentCount(for: n)
-      ?? ObjectWaitCalls(context: context).argumentCount(for: n)
-      ?? SplitWaitCalls(context: context).argumentCount(for: n)
-      ?? ThreadSpawnCalls(context: context).argumentCount(for: n)
-      ?? ThreadExitCalls(context: context).argumentCount(for: n)
+    if let count = HandleCalls(context: context).argumentCount(for: n) { return count }
+    if let count = EventCalls(context: context).argumentCount(for: n) { return count }
+    if let count = ChannelCreateCalls(context: context).argumentCount(for: n) { return count }
+    if let count = ChannelWriteCalls(space: context, memory: context,
+      lifecycle: Retirement(state: context.state, process: context.id)).argumentCount(for: n) { return count }
+    if let count = ChannelReceiveCalls(space: context, memory: context).argumentCount(for: n) { return count }
+    if let count = PortCalls(context: context).argumentCount(for: n) { return count }
+    if let count = EndpointSyncCalls(context).argumentCount(for: n) { return count }
+    if let count = TimeCalls(clock: context).argumentCount(for: n) { return count }
+    if let count = ObjectWaitCalls(context: context).argumentCount(for: n) { return count }
+    if let count = SplitWaitCalls(context: context).argumentCount(for: n) { return count }
+    if let count = ThreadSpawnCalls(context: context).argumentCount(for: n) { return count }
+    return ThreadExitCalls(context: context).argumentCount(for: n)
   }
   func copyUserWords(from: UInt64, into: UnsafeMutableBufferPointer<UInt64>) -> Bool {
     context.readWords(from: from, into: into)
