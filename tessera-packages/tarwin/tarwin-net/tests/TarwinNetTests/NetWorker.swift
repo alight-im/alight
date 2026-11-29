@@ -244,8 +244,9 @@ final class NetWorkerPromotionTests: XCTestCase {
       mtu: 1500)!
     worker.deliver(path.encode(500, 0, 2, 4, [], []))
     worker.runPass(at: 1)
-    // listener ISS 77 → SYN/ACK acks 501; completing ACK seq 501 ack 78
-    worker.deliver(path.encode(501, 78, 16, 4, [], []))
+    guard let synAck = worker.drainDriver().first.flatMap({ tcpSegment($0.bytes) })
+    else { return XCTFail("no SYN/ACK") }
+    worker.deliver(path.encode(501, synAck.sequence &+ 1, 16, 4, [], []))
     worker.runPass(at: 2)
 
     // the promotion is 443's — never consumable through 80's accept
@@ -256,6 +257,29 @@ final class NetWorkerPromotionTests: XCTestCase {
     XCTAssertEqual(worker.pump.state(of: promoted), .established)
     // consumed exactly once
     XCTAssertNil(worker.takePromotion(forListener: listener443))
+  }
+
+  func testListenerSequenceDependsOnClockAndTuple() {
+    func sequence(at now: UInt64, remotePort: UInt16) -> UInt32? {
+      let worker = NetWorker(capacity: 4, interface: 1, epoch: 1, entropy: { (77, nil) })
+      guard worker.createEndpoint(koid: 1),
+        worker.listenEndpoint(
+          1, local: [127, 0, 0, 1], port: 80, backlog: 4, receiveBytes: 4096,
+          entitlements: NetWorker.networkServer) == nil,
+        let path = TcpPath(
+          local: [127, 0, 0, 1], remote: [127, 0, 0, 1], localPort: remotePort,
+          remotePort: 80, mtu: 1500)
+      else { return nil }
+      worker.deliver(path.encode(500, 0, 2, 4, [], []))
+      worker.runPass(at: now)
+      return worker.drainDriver().first.flatMap { tcpSegment($0.bytes)?.sequence }
+    }
+    guard let first = sequence(at: 4_000, remotePort: 0x9000),
+      let later = sequence(at: 44_000, remotePort: 0x9000),
+      let other = sequence(at: 4_000, remotePort: 0x9001)
+    else { return XCTFail("no SYN/ACK") }
+    XCTAssertEqual(later &- first, 10)
+    XCTAssertNotEqual(first, other)
   }
 }
 

@@ -13,6 +13,19 @@ func checkExecutablePages(_ kernel: W0Kernel, machine: UInt16) throws {
   func build(_ buffer: UnsafeMutableBufferPointer<BlakeCv>) -> NativePageIndex? {
     NativePageIndex(file: k, image: kernel.image, storage: buffer)
   }
+  let originalFile = Array(k)
+  let rawBase = try XCTUnwrap(k.baseAddress)
+  let alignment = MemoryLayout<BlakeCv>.alignment
+  let displacement = Int((UInt(alignment) - UInt(bitPattern: rawBase) % UInt(alignment)) % UInt(alignment))
+  let storageBytes = count * MemoryLayout<BlakeCv>.stride
+  guard displacement <= k.count, storageBytes <= k.count - displacement else {
+    XCTFail("fixture cannot hold the aliased cache")
+    return
+  }
+  let alias = UnsafeMutableRawPointer(mutating: rawBase).advanced(by: displacement)
+    .assumingMemoryBound(to: BlakeCv.self)
+  XCTAssertNil(build(UnsafeMutableBufferPointer(start: alias, count: count)))
+  XCTAssertEqual(Array(k), originalFile)
   let index = try nodes.withUnsafeMutableBufferPointer { b in
     XCTAssertNil(build(UnsafeMutableBufferPointer(rebasing: b.dropLast())))
     return try XCTUnwrap(build(b))
@@ -56,8 +69,20 @@ func checkExecutablePages(_ kernel: W0Kernel, machine: UInt16) throws {
       pages += 1
       let used = try XCTUnwrap(emit(offset, capacity))
       XCTAssertGreaterThan(used, 0)
+      output = Array(repeating: 0xa5, count: capacity)
       XCTAssertNil(emit(offset, used - 1))
+      XCTAssertTrue(output.allSatisfy { $0 == 0xa5 })
       XCTAssertEqual(emit(offset, used), used)
+      if pages == 1 {
+        let before = nodes.withUnsafeBufferPointer { Array(UnsafeRawBufferPointer($0)) }
+        let aliasResult = nodes.withUnsafeMutableBufferPointer { storage in
+          index.witnesses(
+            offset: offset, pageSize: size, nodes: UnsafeBufferPointer(storage),
+            into: UnsafeMutableRawBufferPointer(storage))
+        }
+        XCTAssertNil(aliasResult)
+        XCTAssertEqual(nodes.withUnsafeBufferPointer { Array(UnsafeRawBufferPointer($0)) }, before)
+      }
       var unaligned = [UInt8](repeating: 0, count: used + 4)
       var scratchOffset = 0
       let unalignedUsed = nodes.withUnsafeBufferPointer { n in

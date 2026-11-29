@@ -10,10 +10,13 @@ import TarwinSyscall
 /// decodes arguments, gates entitlements and drives the worker exactly as
 /// the kernel composition will.
 private final class MockContext: EndpointCallContext {
-  let worker = NetWorker(
-    capacity: 8, interface: 1, epoch: 1, entropy: { (77, nil) },
-    interfaceName: Array("test0".utf8),
-    fastOpenKeys: { ((1...32).map(UInt8.init), nil) })
+  let worker: NetWorker
+  init(entropy: @escaping () -> (UInt32, UInt32?) = { (77, nil) }) {
+    worker = NetWorker(
+      capacity: 8, interface: 1, epoch: 1, entropy: entropy,
+      interfaceName: Array("test0".utf8),
+      fastOpenKeys: { ((1...32).map(UInt8.init), nil) })
+  }
   var entitlements: UInt64 = 0
   let flatMemoryBox = FlatMemoryBox()
   /// Blob-addressed view over flat memory: writes lay bytes down
@@ -310,6 +313,29 @@ final class EndpointConnectTests: XCTestCase {
     XCTAssertEqual(ctx.completions[0].key, 99)
     XCTAssertEqual(ctx.completions[0].port, 55)
     XCTAssertEqual(ctx.completions[0].error, 0)
+  }
+
+  func testConnectSequenceDependsOnSecretClockAndTuple() {
+    func sequence(at now: UInt64, port: UInt16, entropy: UInt32) -> UInt32? {
+      let ctx = MockContext(entropy: { (entropy, nil) })
+      ctx.setup()
+      ctx.entitlements = 1 << 1
+      ctx.worker.runPass(at: now)
+      var provider = EndpointSyncCalls(ctx)
+      let endpoint = invoke(&provider, TarwinCall.endpointCreate, [0, 0, 0])
+      ctx.userMemory[0x2000] = netAddress(0, port, [192, 0, 2, 1])
+      guard invoke(&provider, TarwinCall.endpointConnect, [endpoint.first, 0x2000, 55, 99]).status == 0
+      else { return nil }
+      return ctx.worker.drainDriver().first.flatMap { tcpSegment($0.bytes)?.sequence }
+    }
+    guard let first = sequence(at: 4_000, port: 80, entropy: 77),
+      let later = sequence(at: 44_000, port: 80, entropy: 77),
+      let otherTuple = sequence(at: 4_000, port: 81, entropy: 77),
+      let otherSecret = sequence(at: 4_000, port: 80, entropy: 78)
+    else { return XCTFail("no SYN") }
+    XCTAssertEqual(later &- first, 10)
+    XCTAssertNotEqual(first, otherTuple)
+    XCTAssertNotEqual(first, otherSecret)
   }
 
   func testConnectRequiresEntitlement() {

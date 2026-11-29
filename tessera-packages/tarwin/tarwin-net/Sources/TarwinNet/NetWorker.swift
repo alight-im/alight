@@ -66,9 +66,10 @@ public final class NetWorker {
   private var operations: [Operation] = []
   /// Wire frames ingress hooks hand the loop, oldest first.
   private var ingressQueue: [[UInt8]] = []
-  /// Independent, unpredictable 32-bit draws for listener ISS, MPTCP
+  /// Independent, unpredictable 32-bit draws for the ISS secret, MPTCP
   /// keys and join nonce seeds. Test compositions may inject fixed draws.
   private let entropy: () -> (UInt32, UInt32?)
+  private var initialSequenceSecret: [UInt8]?
   /// Composition-owned Fast Open server key rotation. The authority reads
   /// this closure on every issue/validation so rotation never requires
   /// listener reconstruction. nil disables passive Fast Open even when an
@@ -417,6 +418,35 @@ public final class NetWorker {
     return nil
   }
 
+  /// RFC 9293 section 3.4.1: a four-microsecond clock plus a keyed PRF
+  /// of the connection tuple. The secret is private to this worker.
+  private func initialSequence(for path: TcpPath, at now: UInt64) -> UInt32 {
+    let secret: [UInt8]
+    if let existing = initialSequenceSecret {
+      secret = existing
+    } else {
+      var generated: [UInt8] = []
+      for _ in 0..<4 {
+        let draw = entropy().0
+        generated += [
+          UInt8(truncatingIfNeeded: draw >> 24), UInt8(truncatingIfNeeded: draw >> 16),
+          UInt8(truncatingIfNeeded: draw >> 8), UInt8(truncatingIfNeeded: draw),
+        ]
+      }
+      initialSequenceSecret = generated
+      secret = generated
+    }
+    let tuple = path.local + [
+      UInt8(truncatingIfNeeded: path.localPort >> 8), UInt8(truncatingIfNeeded: path.localPort),
+    ] + path.remote + [
+      UInt8(truncatingIfNeeded: path.remotePort >> 8), UInt8(truncatingIfNeeded: path.remotePort),
+    ]
+    let digest = hmacSha256(key: secret, message: tuple)
+    let offset = UInt32(digest[0]) << 24 | UInt32(digest[1]) << 16
+      | UInt32(digest[2]) << 8 | UInt32(digest[3])
+    return UInt32(truncatingIfNeeded: now / 4_000) &+ offset
+  }
+
   /// endpointConnect initiation: create the outbound connection and start
   /// the handshake. Requires networkClient (or networkServer — servers
   /// connect back). Completion is asynchronous — the operation slice polls
@@ -426,7 +456,7 @@ public final class NetWorker {
   @discardableResult
   public func connectEndpoint(
     _ koid: UInt64, remote: [UInt8], remotePort: UInt16, localPort: UInt16,
-    initialSequence: UInt32, receiveBytes: Int, retries: Int, entitlements: UInt64,
+    initialSequence: UInt32? = nil, receiveBytes: Int, retries: Int, entitlements: UInt64,
     multipathKey: UInt64? = nil, at now: UInt64
   ) -> Result<UInt64, EndpointError> {
     guard entitlements & Self.networkClient != 0 || entitlements & Self.networkServer != 0
@@ -445,7 +475,8 @@ public final class NetWorker {
     else { return .failure(.invalidTuple) }
     guard
       let connection = TcpConnection(
-        path: path, initialSequence: initialSequence, receiveBytes: receiveBytes,
+        path: path, initialSequence: initialSequence ?? self.initialSequence(for: path, at: now),
+        receiveBytes: receiveBytes,
         retries: retries, multipathKey: multipathKey ?? pump.sessionEntropy())
     else { return .failure(.invalidTuple) }
     guard let id = pump.add(consume connection) else { return .failure(.tableFull) }
@@ -1450,7 +1481,9 @@ public final class NetWorker {
       let frame = ingressQueue.removeFirst()
       _ = pump.inputWire(
         frame, interface: interface, epoch: epoch, mtu: 1500, at: now,
-        permit: permit, initial: entropy, canPromote: { true },
+        permit: permit, initial: entropy,
+        initialForPath: { (self.initialSequence(for: $0, at: now), self.entropy().1) },
+        canPromote: { true },
         accept: { self.promotions.append((connection: $0, listener: $1)) }, datagramPermit: datagramPermit, publish: publish)
     }
 
@@ -1472,7 +1505,9 @@ public final class NetWorker {
     while pump.loopbackPending {
       _ = pump.drainLoopback(
         interface: interface, epoch: epoch, mtu: 1500, at: now,
-        permit: permit, initial: entropy, canPromote: { true },
+        permit: permit, initial: entropy,
+        initialForPath: { (self.initialSequence(for: $0, at: now), self.entropy().1) },
+        canPromote: { true },
         accept: { self.promotions.append((connection: $0, listener: $1)) }, datagramPermit: datagramPermit, publish: publish)
     }
 

@@ -1549,6 +1549,17 @@ public struct MemoryObjectSpace: ~Copyable {
     return nil
   }
 
+  private func swapAge(
+    _ object: Int, page: Int, pool: borrowing CompressedSegment, threshold: UInt8
+  ) -> UInt8? {
+    guard objects[object].kind == .anonymous || objects[object].kind == .clone else { return nil }
+    let entry = entries[entryIndex(object, page: page)]
+    guard let compressed = entry.compressed, pool.references(compressed) == 1,
+      let age = pool.accessAge(compressed), age <= threshold
+    else { return nil }
+    return age
+  }
+
   /// Coldest compressed page eligible for swap-out: privately held compressed
   /// blocks whose access age is at most `coldThreshold`, matching
   /// `swapOutCompressedPage`. §13.7 swaps the compressed pool's coldest
@@ -1560,10 +1571,7 @@ public struct MemoryObjectSpace: ~Copyable {
     for object in objects.indices {
       if objects[object].kind != .anonymous && objects[object].kind != .clone { continue }
       for page in 0..<objects[object].pages {
-        let entry = entries[entryIndex(object, page: page)]
-        guard let compressed = entry.compressed, pool.references(compressed) == 1,
-          let age = pool.accessAge(compressed), age <= coldThreshold
-        else { continue }
+        guard let age = swapAge(object, page: page, pool: pool, threshold: coldThreshold) else { continue }
         if best == nil || age < best!.age { best = (object, page, age) }
       }
     }
@@ -1619,6 +1627,16 @@ public struct MemoryObjectSpace: ~Copyable {
       found.page)
   }
 
+  private func compressionAge(_ object: Int, page: Int, threshold: UInt8) -> UInt8? {
+    guard objects[object].kind == .anonymous || objects[object].kind == .clone else { return nil }
+    let entry = entries[entryIndex(object, page: page)]
+    guard entry.page >= 0, entry.compressed == nil, entry.swapSlot < 0,
+      pages[entry.page].references == 1, pages[entry.page].pins == 0,
+      pages[entry.page].accessAge <= threshold
+    else { return nil }
+    return pages[entry.page].accessAge
+  }
+
   /// Coldest compression candidate across the space: an exclusively owned,
   /// unpinned resident page of an anonymous or clone object whose access age
   /// is at most `coldThreshold`. Shared, pinned, compressed, swapped,
@@ -1631,13 +1649,9 @@ public struct MemoryObjectSpace: ~Copyable {
     for object in objects.indices {
       if objects[object].kind != .anonymous && objects[object].kind != .clone { continue }
       for page in 0..<objects[object].pages {
-        let entry = entries[entryIndex(object, page: page)]
-        guard entry.page >= 0, entry.compressed == nil, entry.swapSlot < 0,
-          pages[entry.page].references == 1, pages[entry.page].pins == 0,
-          pages[entry.page].accessAge <= coldThreshold
-        else { continue }
-        if best == nil || pages[entry.page].accessAge < best!.age {
-          best = (object, page, pages[entry.page].accessAge)
+        guard let age = compressionAge(object, page: page, threshold: coldThreshold) else { continue }
+        if best == nil || age < best!.age {
+          best = (object, page, age)
         }
       }
     }
@@ -1801,32 +1815,64 @@ public struct MemoryObjectSpace: ~Copyable {
         return .purgeVolatile
       }
     }
-    if let candidate = compressionCandidate(coldThreshold: coldThreshold),
-      let object = objectIndex(candidate.handle)
-    {
-      let entry = entryIndex(object, page: candidate.page)
-      let resident = entries[entry].page
-      let tagged = resident >= 0 && !tagsZero(resident)
-      let logical = Int(frameBytes(UInt64(pageSize), tagged: tagged))
-      if frameScratch.count >= logical {
-        let frame = UnsafeMutableBufferPointer(start: frameScratch.baseAddress, count: logical)
-        if compressPage(
-          candidate.handle, page: candidate.page, tagged: tagged,
-          scratch: frame, pool: &pool, table: &table)
-        {
-          return .compress
+    // Try each eligible age from coldest to warmest without allocating
+    // scratch metadata; a failed page must not hide another candidate.
+    var age = 0
+    while age <= Int(coldThreshold) {
+      var nextAge = 256
+      for object in objects.indices {
+        if objects[object].kind != .anonymous && objects[object].kind != .clone { continue }
+        for page in 0..<objects[object].pages {
+          guard let candidateAge = compressionAge(object, page: page, threshold: coldThreshold) else {
+            continue
+          }
+          let value = Int(candidateAge)
+          if value > age {
+            nextAge = min(nextAge, value)
+            continue
+          }
+          if value != age { continue }
+          let resident = entries[entryIndex(object, page: page)].page
+          let tagged = !tagsZero(resident)
+          let logical = Int(frameBytes(UInt64(pageSize), tagged: tagged))
+          guard frameScratch.count >= logical else { continue }
+          let frame = UnsafeMutableBufferPointer(start: frameScratch.baseAddress, count: logical)
+          let handle = MemoryObjectHandle(slot: object, generation: objects[object].generation)
+          if compressPage(handle, page: page, tagged: tagged, scratch: frame, pool: &pool, table: &table) {
+            return .compress
+          }
         }
       }
+      age = nextAge
     }
-    if swapAllowed(device),
-      let candidate = swapCandidate(pool: pool, coldThreshold: coldThreshold),
-      swapOutCompressedPage(
-        candidate.handle, page: candidate.page,
-        ledger: &ledger, key: key, pool: &pool,
-        compressedScratch: compressedScratch, swapOutput: swapOutput,
-        nonceScratch: nonceScratch)
-    {
-      return .swap
+    if swapAllowed(device) {
+      age = 0
+      while age <= Int(coldThreshold) {
+        var nextAge = 256
+        for object in objects.indices {
+          if objects[object].kind != .anonymous && objects[object].kind != .clone { continue }
+          for page in 0..<objects[object].pages {
+            guard let candidateAge = swapAge(object, page: page, pool: pool, threshold: coldThreshold) else {
+              continue
+            }
+            let value = Int(candidateAge)
+            if value > age {
+              nextAge = min(nextAge, value)
+              continue
+            }
+            if value != age { continue }
+            let handle = MemoryObjectHandle(slot: object, generation: objects[object].generation)
+            if swapOutCompressedPage(
+              handle, page: page, ledger: &ledger, key: key, pool: &pool,
+              compressedScratch: compressedScratch, swapOutput: swapOutput,
+              nonceScratch: nonceScratch)
+            {
+              return .swap
+            }
+          }
+        }
+        age = nextAge
+      }
     }
     return .exhausted
   }
