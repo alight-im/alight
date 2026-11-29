@@ -44,8 +44,8 @@ public enum LinkClosureResolution: Equatable {
   /// closure module is bound in the process's module table at its base, its
   /// handle recorded in `handles` at the image's index.
   case resolved
-  /// Storage sizes disagree, the order steps index outside the images, an
-  /// image's records are malformed or a module the plan marked as already
+  /// Storage sizes disagree, the order is not a permutation of the images,
+  /// an image's records are malformed or a module the plan marked as already
   /// loaded is not loaded in the table.
   case invalid
   /// Two closure images share a module name, or a closure module's name is
@@ -115,23 +115,37 @@ public func withdrawLinkClosureBindings(
 ///
 /// `addressLists` and `handles` are parallel to `images` and pinned, disjoint
 /// from every image section. `addressLists[i]` has exactly the import count
-/// of image `i`; for images without imports it may be empty. On `.resolved`
-/// the handles of the modules this call bound are written at their image
-/// index (nil elsewhere): the images are not installed yet, so an install
-/// failure before the image is mapped must withdraw every handle at and past
-/// the failing step, newest first. On every other result the call has
-/// withdrawn everything it reserved, newest first, and the module table is
-/// as it was.
+/// of image `i`; for images without imports it may be empty. `orderMarks` is
+/// pinned scratch parallel to `images`; its contents are unspecified after the
+/// call. Before any module is reserved or any address written, the order must
+/// be proved to contain every image exactly once: a duplicated reusable or
+/// empty-named step must not let resolution omit another closure image. The
+/// proof is linear in the closure and uses the scratch the dependency planner
+/// already requires. On `.resolved` the handles of the modules this call bound
+/// are written at their image index (nil elsewhere): the images are not
+/// installed yet, so an install failure before the image is mapped must
+/// withdraw every handle at and past the failing step, newest first. On every
+/// other result the call has withdrawn everything it reserved, newest first,
+/// and the module table is as it was.
 public func resolveLinkClosure(
   images: UnsafeBufferPointer<LinkClosureImage>,
   order: UnsafeBufferPointer<LoaderImageLoadStep>,
   addressLists: UnsafeMutableBufferPointer<UnsafeMutableBufferPointer<UInt64>>,
   handles: UnsafeMutableBufferPointer<ImageModuleHandle?>,
+  orderMarks: UnsafeMutableBufferPointer<UInt32>,
   modules: inout ImageModuleTable
 ) -> LinkClosureResolution {
   let count = images.count
-  guard order.count == count, addressLists.count == count, handles.count == count
+  guard order.count == count, addressLists.count == count, handles.count == count,
+    orderMarks.count == count
   else { return .invalid }
+
+  for at in 0..<count { orderMarks[at] = 0 }
+  for step in order {
+    let index = Int(step.image)
+    guard index < count, orderMarks[index] == 0 else { return .invalid }
+    orderMarks[index] = 1
+  }
 
   func withdrawBound() {
     withdrawLinkClosureBindings(handles: handles, order: order, modules: &modules)

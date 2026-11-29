@@ -254,7 +254,9 @@ final class LinkClosureResolutionTests: XCTestCase {
   /// resolution and the per-image import address lists.
   private func resolve(
     images: [(image: PinnedClosureImage, name: String, base: UInt64, reuse: Bool)],
-    modules: Modules
+    modules: Modules,
+    steps explicitSteps: [LoaderImageLoadStep]? = nil,
+    markCount: Int? = nil
   ) -> (LinkClosureResolution, [[UInt64]]) {
     // Pinned name bytes, one copy per image.
     let pinnedNames = images.map { element -> UnsafeMutableRawBufferPointer in
@@ -276,7 +278,7 @@ final class LinkClosureResolutionTests: XCTestCase {
     // These fixtures have no framework-to-framework edges: every nonempty
     // framework precedes the empty-named root in dependency order, while the
     // image array itself remains the planner's strictly name-ordered input.
-    let steps = images.indices.sorted { left, right in
+    let steps = explicitSteps ?? images.indices.sorted { left, right in
       let leftRoot = images[left].name.isEmpty
       let rightRoot = images[right].name.isEmpty
       if leftRoot != rightRoot { return !leftRoot && rightRoot }
@@ -299,14 +301,17 @@ final class LinkClosureResolutionTests: XCTestCase {
     }
     defer { pinnedLists.forEach { $0.deallocate() } }
     var handleStorage = [ImageModuleHandle?](repeating: nil, count: elements.count)
+    var marks = [UInt32](repeating: 0, count: markCount ?? elements.count)
     var result: LinkClosureResolution = .invalid
     elements.withUnsafeBufferPointer { imageBuffer in
       steps.withUnsafeBufferPointer { stepBuffer in
         pinnedLists.withUnsafeMutableBufferPointer { listTable in
           handleStorage.withUnsafeMutableBufferPointer { handles in
-            result = resolveLinkClosure(
-              images: imageBuffer, order: stepBuffer, addressLists: listTable,
-              handles: handles, modules: &modules.table)
+            marks.withUnsafeMutableBufferPointer { orderMarks in
+              result = resolveLinkClosure(
+                images: imageBuffer, order: stepBuffer, addressLists: listTable,
+                handles: handles, orderMarks: orderMarks, modules: &modules.table)
+            }
           }
         }
       }
@@ -445,6 +450,67 @@ final class LinkClosureResolutionTests: XCTestCase {
     if case .absent = modules.state("framework") {} else {
       XCTFail("a module was bound for an unordered closure")
     }
+  }
+
+  func testADuplicatedRootStepCannotOmitAFramework() {
+    let frameworkFixture = ClosureFixture(imports: [], exports: ["object"])
+    let rootFixture = ClosureFixture(
+      imports: [(ClosureFixture.rwSlot(0), "framework", "object")])
+    let framework = PinnedClosureImage(
+      fixture: frameworkFixture, reservationBytes: reservationBytes)
+    let root = PinnedClosureImage(fixture: rootFixture, reservationBytes: reservationBytes)
+    guard framework.validated != nil, root.validated != nil else {
+      XCTFail("fixtures do not validate")
+      return
+    }
+    let modules = Modules(capacity: 4)
+    let duplicatedRoot = LoaderImageLoadStep(image: 0, reuseExisting: false)
+    let (result, _) = resolve(
+      images: [
+        (root, "", 0x8000_0000, false),
+        (framework, "framework", 0x4000_0000, false),
+      ], modules: modules, steps: [duplicatedRoot, duplicatedRoot])
+    XCTAssertEqual(result, .invalid)
+    if case .absent = modules.state("framework") {} else {
+      XCTFail("a module was bound for an order that is not a permutation")
+    }
+  }
+
+  func testADuplicatedReusedStepCannotOmitTheRoot() {
+    let frameworkFixture = ClosureFixture(imports: [], exports: ["object"])
+    let rootFixture = ClosureFixture(
+      imports: [(ClosureFixture.rwSlot(0), "framework", "object")])
+    let framework = PinnedClosureImage(
+      fixture: frameworkFixture, reservationBytes: reservationBytes)
+    let root = PinnedClosureImage(fixture: rootFixture, reservationBytes: reservationBytes)
+    guard framework.validated != nil, root.validated != nil else {
+      XCTFail("fixtures do not validate")
+      return
+    }
+    let modules = Modules(capacity: 4)
+    let (firstResult, _) = resolve(
+      images: [(framework, "framework", 0x4000_0000, false)], modules: modules)
+    XCTAssertEqual(firstResult, .resolved)
+    let reusedFramework = LoaderImageLoadStep(image: 1, reuseExisting: true)
+    let (result, _) = resolve(
+      images: [
+        (root, "", 0x8000_0000, false),
+        (framework, "framework", 0x4000_0000, true),
+      ], modules: modules, steps: [reusedFramework, reusedFramework])
+    XCTAssertEqual(result, .invalid)
+  }
+
+  func testOrderProofScratchMustBeParallelToTheClosure() {
+    let rootFixture = ClosureFixture(imports: [])
+    let root = PinnedClosureImage(fixture: rootFixture, reservationBytes: reservationBytes)
+    guard root.validated != nil else {
+      XCTFail("fixture does not validate")
+      return
+    }
+    let modules = Modules(capacity: 4)
+    let (result, _) = resolve(
+      images: [(root, "", 0x8000_0000, false)], modules: modules, markCount: 0)
+    XCTAssertEqual(result, .invalid)
   }
 
   func testAlreadyLoadedModuleIsNotBoundAgain() {
