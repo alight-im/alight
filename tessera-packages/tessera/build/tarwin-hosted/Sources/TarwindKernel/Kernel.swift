@@ -13,6 +13,7 @@ import TarwinTime
 import TRFSHosted
 import TarwinNet
 import TarwinNetHosted
+import TarwinMM
 
 final class KernelState: @unchecked Sendable {
   let lock = NSLock()
@@ -47,6 +48,8 @@ final class KernelState: @unchecked Sendable {
   var channelObjects: [UInt64: UnsafeMutablePointer<ChannelPair>] = [:]
   var portObjects: [UInt64: UnsafeMutablePointer<PortObject>] = [:]
   var threadObjects: [UInt64: HostedThreadRegistration] = [:]
+  var memoryObjects: [UInt64: HostedMemoryObject] = [:]
+  let memorySpace: MemoryObjectSpace
   let networkWorker: NetWorker
   var headers: [UnsafeMutablePointer<ObjectHeader>] = []
   var pending: [TarwindContinuationID: PendingCall] = [:]
@@ -100,6 +103,19 @@ final class KernelState: @unchecked Sendable {
       root: rootJobHeader.pointee, limits: rootLimits)
     else { throw TarwindError.unavailable }
     jobTree = arena.store(consume tree)
+    host.bootStage("memory")
+    let objectCapacity = KernelState.memoryObjectCapacity
+    let pageCapacity = KernelState.memoryObjectPageCapacity
+    let pageSize = Int(KernelState.memoryPageSize)
+    let memoryPages = KernelState.memorySpacePages
+    guard let space = MemoryObjectSpace(
+      objects: arena.uninitialized(MemoryObjectRecord.self, count: objectCapacity),
+      entries: arena.uninitialized(MemoryObjectPage.self, count: objectCapacity * pageCapacity),
+      pages: arena.uninitialized(MemoryPageSlot.self, count: memoryPages),
+      bytes: arena.raw(count: memoryPages * pageSize, alignment: pageSize),
+      pageCapacity: pageCapacity, pageSize: pageSize)
+    else { throw TarwindError.unavailable }
+    memorySpace = space
     host.bootStage("syscalls")
     host.bootStage("storage")
     dataVolume = try openDataVolume(path: config.diskPath)
@@ -242,6 +258,9 @@ final class KernelState: @unchecked Sendable {
       }
       if let port = portObjects.removeValue(forKey: object.pointee.koid) {
         port.pointee.withQueue(notify: { _ in }) { $0.close() }
+      }
+      if object.pointee.kind == TarwinKind.memory {
+        retireMemoryObject(koid: object.pointee.koid)
       }
       let deadThreads = threadObjects.filter {
         $0.value.header.pointee.koid == object.pointee.koid
