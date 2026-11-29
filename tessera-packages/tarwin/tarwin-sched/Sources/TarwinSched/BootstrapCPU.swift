@@ -214,6 +214,72 @@ public struct BootstrapCPU: ~Copyable {
     return true
   }
 
+  /// Change the base class of a live thread, ending any realtime reservation
+  /// it held. Virtual service remains comparable across classes exactly as in
+  /// propagateQoS; the reservation total is repaid before the class moves, so
+  /// a revoked realtime thread rejoins its new band with no deadline state.
+  public mutating func reclassify(_ id: UInt64, qos: UInt8, now: UInt64) -> Bool {
+    guard account(now), let i = find(id), slots[i].state != .free,
+      (SchedClass.idle...SchedClass.interactive).contains(qos)
+    else { return false }
+    let old = effectiveClass(i)
+    if slots[i].qos == SchedClass.deadline {
+      deadlineUsedPpb -= min(deadlineUsedPpb, slots[i].reservation)
+      slots[i].reservation = 0
+      slots[i].deadlineArmed = false
+      slots[i].relativeDeadline = 0
+      slots[i].period = 0
+      slots[i].budgetCapacity = 0
+      slots[i].remainingBudget = 0
+    }
+    slots[i].qos = qos
+    let new = effectiveClass(i)
+    if old != new, slots[i].state == .ready || slots[i].state == .running {
+      weights[Int(old)] -= slots[i].weight
+      weights[Int(new)] += slots[i].weight
+    }
+    return true
+  }
+
+  /// Convert a live thread to realtime, replacing any reservation it already
+  /// holds. Admission is judged against the cluster total net of the replaced
+  /// reservation; a thread already runnable arms its first budget in place,
+  /// exactly as makeReady would at its next wake.
+  public mutating func reclassifyDeadline(
+    _ id: UInt64, budget: UInt64, period: UInt64, deadline: UInt64, now: UInt64,
+    jobUsedPpb: UInt64, jobLimitPpb: UInt64, entitled: Bool
+  ) -> Bool {
+    guard account(now), let i = find(id), slots[i].state != .free else { return false }
+    let request = reservationPpb(budget, period, deadline)
+    guard request != 0 else { return false }
+    let prior = slots[i].qos == SchedClass.deadline ? slots[i].reservation : 0
+    let netUsed = deadlineUsedPpb - min(deadlineUsedPpb, prior)
+    guard canAdmit(
+      request, netUsed, 1_000_000_000,
+      jobUsedPpb: jobUsedPpb, jobLimitPpb: jobLimitPpb, entitled: entitled)
+    else { return false }
+    let old = effectiveClass(i)
+    deadlineUsedPpb = netUsed + request
+    slots[i].qos = SchedClass.deadline
+    slots[i].reservation = request
+    slots[i].relativeDeadline = deadline
+    slots[i].period = period
+    slots[i].budgetCapacity = budget
+    slots[i].deadlineArmed = false
+    slots[i].remainingBudget = 0
+    if slots[i].state == .ready || slots[i].state == .running {
+      slots[i].release = now
+      slots[i].remainingBudget = budget
+      slots[i].deadlineArmed = true
+    }
+    let new = effectiveClass(i)
+    if old != new, slots[i].state == .ready || slots[i].state == .running {
+      weights[Int(old)] -= slots[i].weight
+      weights[Int(new)] += slots[i].weight
+    }
+    return true
+  }
+
   public mutating func sleepRunning(now: UInt64) -> Bool {
     guard let i = active, slots[i].executor == .max, account(now) else { return false }
     weights[Int(effectiveClass(i))] -= slots[i].weight

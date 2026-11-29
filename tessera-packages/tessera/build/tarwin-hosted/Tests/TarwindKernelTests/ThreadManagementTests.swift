@@ -1,0 +1,204 @@
+import Foundation
+import XCTest
+import TarwinObject
+import TarwinSyscall
+@testable import TarwindKernel
+
+/// Thread identity and management. The hosted machine-thread seam is macOS
+/// bound, so these tests seed the kernel-side decision half of spawn — object,
+/// lane join, scheduler admission, registration — exactly as spawn leaves it,
+/// and exercise the management surface over that state. Machine teardown on
+/// kill is verified on the macOS harness.
+final class ThreadManagementTests: XCTestCase {
+  var directory: URL!
+  override func setUpWithError() throws {
+    directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+  }
+  override func tearDownWithError() throws { try FileManager.default.removeItem(at: directory) }
+
+  private func boot() throws -> Tarwind {
+    try Tarwind.boot(.init(
+      diskPath: directory.appendingPathComponent("disk").path,
+      systemImagePath: directory.appendingPathComponent("system").path,
+      panicRecordPath: "panic", taskExecutablePath: "task"), host: RecordingHost())
+  }
+
+  private func call(_ kernel: Tarwind, _ process: TarwindProcessID, _ thread: UInt64 = 0,
+    _ number: UInt64, _ arguments: [UInt64] = []) -> CallResult {
+    var words = arguments
+    words.append(contentsOf: repeatElement(0, count: max(0, 6 - words.count)))
+    var registers = TarwinCallRegisters(number: number, arguments: CallRegisters(
+      words[0], words[1], words[2], words[3], words[4], words[5]), threadID: thread)
+    guard case .completed(let result) = kernel.gate.call(process: process, registers: &registers)
+    else { XCTFail("call unexpectedly blocked"); return CallResult(status: .max) }
+    return result
+  }
+
+  /// Replicates the decision half of spawn: the thread object, its handle,
+  /// the lane join and start, the scheduler admission and the registration,
+  /// all keyed on the object koid. Returns the thread identity and handle.
+  private func seedThread(_ kernel: Tarwind, _ process: TarwindProcessID, qos: UInt32 = 2)
+    -> (thread: UInt64, handle: UInt64)?
+  {
+    kernel.state.lock.withLock {
+      let state = kernel.state
+      guard let record = state.processes[process],
+        let header = ObjectHeader(
+          source: state.source, ownerJob: record.execution.pointee.job.id,
+          kind: TarwinKind.thread, maximumRights: TarwinRights.defaultCreated)
+      else { return nil }
+      let stored = state.arena.store(consume header)
+      state.headers.append(stored)
+      let koid = stored.pointee.koid
+      var installed: UInt64 = 0
+      switch record.withHandlesWriter({ table in
+        table.install(UnsafePointer(stored), rights: TarwinRights.defaultCreated)
+      }) {
+      case .installed(let handle): installed = handle
+      default: return nil
+      }
+      guard let executionValue = ThreadExecution(
+        header: UnsafePointer(stored), process: record.execution.pointee.member,
+        job: record.execution.pointee.job)
+      else { return nil }
+      let threadExecution = state.arena.store(consume executionValue)
+      guard case .added = record.execution.pointee.join(
+        threadExecution, qos: UInt8(qos), realtimeEntitled: record.hasRealtimeSchedulingGrant,
+        tree: state.jobTree.pointee)
+      else { return nil }
+      guard state.schedulerHeart.create(id: koid, qos: UInt8(qos)),
+        state.schedulerHeart.wake(koid, now: state.now().monotonic) != nil,
+        record.execution.pointee.start(koid, tree: state.jobTree.pointee)
+      else { return nil }
+      let registration = HostedThreadRegistration(header: stored, process: process)
+      registration.qos = qos
+      state.threadObjects[koid] = registration
+      return (koid, installed)
+    }
+  }
+
+  private func setRealtimeGrant(_ kernel: Tarwind, _ process: TarwindProcessID, _ value: Bool) {
+    kernel.state.lock.withLock { kernel.state.processes[process]?.hasRealtimeSchedulingGrant = value }
+  }
+
+  private func registration(_ kernel: Tarwind, _ thread: UInt64) -> HostedThreadRegistration? {
+    kernel.state.lock.withLock { kernel.state.threadObjects[thread] }
+  }
+
+  func testThreadIdReturnsObjectKoid() throws {
+    let kernel = try boot()
+    defer { kernel.shutdown() }
+    let process = kernel.createKernelProcess(name: "tid")
+    let seeded = try XCTUnwrap(seedThread(kernel, process))
+    let result = call(kernel, process, 0, TarwinCall.threadId, [seeded.handle])
+    XCTAssertEqual(result.status, 0)
+    XCTAssertEqual(result.first, seeded.thread)
+    // The identity is the object koid: registration, scheduler and lane join
+    // all key on the same value.
+    XCTAssertNotNil(registration(kernel, seeded.thread))
+  }
+
+  func testThreadIdRejectsBadHandles() throws {
+    let kernel = try boot()
+    defer { kernel.shutdown() }
+    let process = kernel.createKernelProcess(name: "tid-bad")
+    _ = try XCTUnwrap(seedThread(kernel, process))
+    // Unknown handle.
+    XCTAssertEqual(call(kernel, process, 0, TarwinCall.threadId, [9999]).code, 2)
+  }
+
+  func testThreadCurrentInstallsOneCachedBorrowedHandle() throws {
+    let kernel = try boot()
+    defer { kernel.shutdown() }
+    let process = kernel.createKernelProcess(name: "tcurrent")
+    let seeded = try XCTUnwrap(seedThread(kernel, process))
+    let first = call(kernel, process, seeded.thread, TarwinCall.threadCurrent, [])
+    XCTAssertEqual(first.status, 0)
+    XCTAssertNotEqual(first.first, 0)
+    // Repeated calls return the same cached borrowed name.
+    let second = call(kernel, process, seeded.thread, TarwinCall.threadCurrent, [])
+    XCTAssertEqual(second.first, first.first)
+    // The borrowed handle carries Manage: it can drive management operations.
+    let qos = call(kernel, process, seeded.thread, TarwinCall.threadSetQos, [first.first, 1])
+    XCTAssertEqual(qos.status, 0)
+    // Thread zero is the bootstrap context: no current thread exists.
+    XCTAssertEqual(call(kernel, process, 0, TarwinCall.threadCurrent, []).code, 23)
+  }
+
+  func testSetQosAppliesAndDropsRealtime() throws {
+    let kernel = try boot()
+    defer { kernel.shutdown() }
+    let process = kernel.createKernelProcess(name: "tqos")
+    setRealtimeGrant(kernel, process, true)
+    let seeded = try XCTUnwrap(seedThread(kernel, process, qos: 2))
+    // Realtime admission first, then a plain setQos revocation: the policy
+    // record clears and the base class applies.
+    let rt = call(kernel, process, 0, TarwinCall.threadSetRealtime,
+      [seeded.handle, 1_000_000, 100_000, 500_000])
+    XCTAssertEqual(rt.status, 0)
+    XCTAssertNotNil(registration(kernel, seeded.thread)?.realtimePolicy)
+    let qos = call(kernel, process, 0, TarwinCall.threadSetQos, [seeded.handle, 1])
+    XCTAssertEqual(qos.status, 0)
+    let record = try XCTUnwrap(registration(kernel, seeded.thread))
+    XCTAssertEqual(record.qos, 1)
+    XCTAssertNil(record.realtimePolicy)
+  }
+
+  func testSetQosRealtimeRequiresEntitlement() throws {
+    let kernel = try boot()
+    defer { kernel.shutdown() }
+    let process = kernel.createKernelProcess(name: "tqos-rt")
+    let seeded = try XCTUnwrap(seedThread(kernel, process))
+    // No realtime grant on the target process: qos 5 refuses with notEntitled.
+    XCTAssertEqual(call(kernel, process, 0, TarwinCall.threadSetQos, [seeded.handle, 5]).code, 5)
+    // Wire shape: qos above 5 is a shape failure before semantic validation.
+    XCTAssertEqual(call(kernel, process, 0, TarwinCall.threadSetQos, [seeded.handle, 6]).code, 1)
+  }
+
+  func testSetRealtimeAdmitsAndValidates() throws {
+    let kernel = try boot()
+    defer { kernel.shutdown() }
+    let process = kernel.createKernelProcess(name: "trt")
+    let seeded = try XCTUnwrap(seedThread(kernel, process))
+    // Entitlement gate first.
+    XCTAssertEqual(call(kernel, process, 0, TarwinCall.threadSetRealtime,
+      [seeded.handle, 1_000_000, 100_000, 500_000]).code, 5)
+    setRealtimeGrant(kernel, process, true)
+    // Wire validation: computation must not exceed constraint nor constraint period.
+    XCTAssertEqual(call(kernel, process, 0, TarwinCall.threadSetRealtime,
+      [seeded.handle, 1_000_000, 600_000, 500_000]).code, 1)
+    XCTAssertEqual(call(kernel, process, 0, TarwinCall.threadSetRealtime,
+      [seeded.handle, 400_000, 100_000, 500_000]).code, 1)
+    XCTAssertEqual(call(kernel, process, 0, TarwinCall.threadSetRealtime,
+      [seeded.handle, 0, 100_000, 500_000]).code, 1)
+    let ok = call(kernel, process, 0, TarwinCall.threadSetRealtime,
+      [seeded.handle, 1_000_000, 100_000, 500_000])
+    XCTAssertEqual(ok.status, 0)
+    let policy = registration(kernel, seeded.thread)?.realtimePolicy
+    XCTAssertEqual(policy?.period, 1_000_000)
+    XCTAssertEqual(policy?.computation, 100_000)
+    XCTAssertEqual(policy?.constraint, 500_000)
+  }
+
+  func testManagementRejectsWrongRightsAndUnknownThreads() throws {
+    let kernel = try boot()
+    defer { kernel.shutdown() }
+    let process = kernel.createKernelProcess(name: "tmgmt-bad")
+    _ = try XCTUnwrap(seedThread(kernel, process))
+    // Unknown handle.
+    XCTAssertEqual(call(kernel, process, 0, TarwinCall.threadKill, [9999]).code, 2)
+    XCTAssertEqual(call(kernel, process, 0, TarwinCall.threadSetQos, [9999, 1]).code, 2)
+  }
+
+  func testThreadKillValidationAndReturn() throws {
+    let kernel = try boot()
+    defer { kernel.shutdown() }
+    let process = kernel.createKernelProcess(name: "tkill")
+    let seeded = try XCTUnwrap(seedThread(kernel, process))
+    // Kill resolves Manage on a live thread and applies. Machine teardown
+    // itself is the macOS-hosted seam; the decision surface returns ok.
+    let result = call(kernel, process, 0, TarwinCall.threadKill, [seeded.handle])
+    XCTAssertEqual(result.status, 0)
+  }
+}

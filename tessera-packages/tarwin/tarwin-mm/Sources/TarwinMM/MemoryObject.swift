@@ -339,6 +339,20 @@ public struct MemoryObjectSpace: ~Copyable {
   private func resizeContiguous(_ object: Int, pages count: Int) -> Bool {
     let oldCount = objects[object].pages
     if count == oldCount { return true }
+    if objects[object].physicalBase == 0,
+      (0..<oldCount).allSatisfy({ entries[entryIndex(object, page: $0)].page < 0 })
+    {
+      if count < oldCount {
+        for page in count..<oldCount { entries[entryIndex(object, page: page)] = MemoryObjectPage() }
+        objects[object].pages = count
+        return true
+      }
+      guard let start = allocateContiguousPages(count) else { return false }
+      for page in 0..<count { entries[entryIndex(object, page: page)].page = start + page }
+      objects[object].physicalBase = UInt64(start) * UInt64(pageSize)
+      objects[object].pages = count
+      return true
+    }
     if count < oldCount {
       for page in count..<oldCount {
         let entry = entries[entryIndex(object, page: page)]
@@ -629,7 +643,7 @@ public struct MemoryObjectSpace: ~Copyable {
     // through the pager, while write faults snapshot the cache page into a
     // private anonymous frame.
     guard let source = objectIndex(parent),
-      objects[source].kind != .physical, objects[source].kind != .contiguous,
+      objects[source].kind != .physical,
       offset >= 0, offset <= objects[source].pages,
       let slot = objects.indices.first(where: { objects[$0].kind == .empty }),
       objects[slot].generation != .max
@@ -651,7 +665,7 @@ public struct MemoryObjectSpace: ~Copyable {
     }
     for page in 0..<count {
       guard let location = backingLocation(source, page: offset + page),
-        objects[location.object].kind != .physical, objects[location.object].kind != .contiguous
+        objects[location.object].kind != .physical
       else {
         rollbackClone(slot, before: page, dropCompressed: dropCompressed, dropSwap: dropSwap)
         return nil
@@ -708,7 +722,7 @@ public struct MemoryObjectSpace: ~Copyable {
     objects[slot].kind = .clone
     objects[slot].pages = count
     objects[slot].generation += 1
-    objects[slot].physicalBase = objects[source].physicalBase
+    objects[slot].physicalBase = 0
     let metadataSource = firstBacking?.object ?? source
     objects[slot].fileObject = fileBacked(metadataSource) ? objects[metadataSource].fileObject : 0
     objects[slot].fileSize = fileBacked(metadataSource) ? objects[metadataSource].fileSize : 0
@@ -845,11 +859,62 @@ public struct MemoryObjectSpace: ~Copyable {
       // File holes are file-cache content; zero-filling one would fabricate
       // file data. They become resident only through a pager lease.
       guard !fileBacked(backingObject), entries[entry].fileLease == 0 else { return nil }
+      if objects[backingObject].kind == .contiguous {
+        // Volatile contiguous discard is whole-object. Rematerialization must
+        // therefore allocate one fresh run; partially filling holes would
+        // silently break the object's physical contiguity.
+        for residentPage in 0..<objects[backingObject].pages {
+          let index = entryIndex(backingObject, page: residentPage)
+          guard entries[index].page < 0, entries[index].compressed == nil,
+            entries[index].swapSlot < 0, entries[index].fileLease == 0
+          else { return nil }
+        }
+        guard let start = allocateContiguousPages(objects[backingObject].pages) else { return nil }
+        for residentPage in 0..<objects[backingObject].pages {
+          entries[entryIndex(backingObject, page: residentPage)].page = start + residentPage
+        }
+        objects[backingObject].physicalBase = UInt64(start) * UInt64(pageSize)
+        return entries[entry].page
+      }
       guard let allocated = allocatePage() else { return nil }
       entries[entry].page = allocated
       return allocated
     }
     if pages[old].references == 1 {
+      touch(old)
+      return old
+    }
+    if objects[backingObject].kind == .contiguous {
+      // A write through the contiguous parent cannot move that parent to an
+      // ordinary copy: every frame in the object must preserve its externally
+      // meaningful contiguous placement. Preserve the snapshot instead by
+      // retargeting every clone entry sharing this frame to one ordinary copy.
+      var sharers = 0
+      for owner in objects.indices where objects[owner].kind != .empty {
+        for ownerPage in 0..<objects[owner].pages {
+          if owner == backingObject && ownerPage == page { continue }
+          let index = entryIndex(owner, page: ownerPage)
+          if entries[index].aliasObject < 0 && entries[index].page == old { sharers += 1 }
+        }
+      }
+      guard sharers != 0, pages[old].references == sharers + 1,
+        let copy = allocatePage()
+      else { return nil }
+      pagePointer(copy).copyMemory(from: pagePointer(old), byteCount: pageSize)
+      pages[copy].tags = pages[old].tags
+      pages[copy].pins = 0
+      pages[copy].dirty = false
+      pages[copy].references = sharers
+      for owner in objects.indices where objects[owner].kind != .empty {
+        for ownerPage in 0..<objects[owner].pages {
+          if owner == backingObject && ownerPage == page { continue }
+          let index = entryIndex(owner, page: ownerPage)
+          if entries[index].aliasObject < 0 && entries[index].page == old {
+            entries[index].page = copy
+          }
+        }
+      }
+      pages[old].references = 1
       touch(old)
       return old
     }
@@ -2250,7 +2315,7 @@ public struct MemoryObjectSpace: ~Copyable {
         if pages[entry.page].references > 1 { needed += 1 }
       } else {
         if fileBacked(location.object) { return false }
-        needed += 1
+        if objects[location.object].kind != .contiguous { needed += 1 }
       }
     }
     let free = ordinaryFreeCount()
@@ -2336,7 +2401,7 @@ public struct MemoryObjectSpace: ~Copyable {
   public borrowing func markPurgeable(_ handle: MemoryObjectHandle, volatile: Bool) -> Bool? {
     guard let object = objectIndex(handle), !objects[object].sealed,
       objects[object].kind == .anonymous || objects[object].kind == .clone
-        || objects[object].kind == .file
+        || objects[object].kind == .file || objects[object].kind == .contiguous
     else { return nil }
     if volatile {
       objects[object].purge.isVolatile = true
@@ -2355,6 +2420,30 @@ public struct MemoryObjectSpace: ~Copyable {
   ) -> Int {
     guard let object = objectIndex(handle), mayDiscard(objects[object].purge, pinCount: 0) else {
       return 0
+    }
+    if objects[object].kind == .contiguous {
+      // Contiguous backing cannot be discarded page-by-page without destroying
+      // the object's defining layout. The only coherent volatile discard is
+      // all-or-nothing; any wired page vetoes the entire discard.
+      for page in 0..<objects[object].pages {
+        let entry = entries[entryIndex(object, page: page)]
+        guard entry.compressed == nil, entry.swapSlot < 0, entry.fileLease == 0,
+          entry.framePins == 0, entry.filePins == 0,
+          entry.page < 0 || pages[entry.page].pins == 0
+        else { return 0 }
+      }
+      var discarded = 0
+      for page in 0..<objects[object].pages {
+        let index = entryIndex(object, page: page)
+        if entries[index].page >= 0 {
+          releasePage(entries[index].page)
+          discarded += 1
+        }
+        entries[index] = MemoryObjectPage()
+      }
+      objects[object].physicalBase = 0
+      if discarded != 0 { noteDiscard(&objects[object].purge) }
+      return discarded
     }
     for page in 0..<objects[object].pages {
       let entry = entries[entryIndex(object, page: page)]

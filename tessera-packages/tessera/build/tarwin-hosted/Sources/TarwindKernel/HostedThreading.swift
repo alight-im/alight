@@ -208,12 +208,12 @@ extension CallContext: ThreadSpawnContext {
       dropCreator(header)
     }
 
-    guard state.nextThread != 0 else {
-      unwindObject()
-      return .quotaExceeded
-    }
-    let threadID = state.nextThread
-    state.nextThread &+= 1
+    // The logical thread identity IS the thread object's koid: ProcessExecution
+    // joins, stops and looks threads up by header koid, Thread.id returns it,
+    // and the scheduler, machine enrollment and registration table all key on
+    // the same value. A separate counter would silently disconnect every one
+    // of those paths from the object lane.
+    let threadID = koid
     let dispatchKey = DispatchKey(qos: UInt8(qos), readySince: 0, virtualStart: 0,
       virtualDeadline: 0, classVirtualTime: 0, absoluteDeadline: 0, remainingBudget: 0,
       threadId: threadID)
@@ -302,7 +302,9 @@ extension CallContext: ThreadSpawnContext {
     // ProcessExecution.join owns the kernel reference that keeps the thread
     // object alive until the machine thread has stopped. User handles only
     // borrow observer authority.
-    state.threadObjects[threadID] = HostedThreadRegistration(header: header, process: id)
+    let registration = HostedThreadRegistration(header: header, process: id)
+    registration.qos = qos
+    state.threadObjects[threadID] = registration
     dropCreator(header)
     return .spawned(detached ? 0 : installedHandle ?? 0)
   }
