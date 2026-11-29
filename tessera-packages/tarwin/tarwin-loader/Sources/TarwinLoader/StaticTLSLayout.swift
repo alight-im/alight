@@ -41,7 +41,9 @@ public struct StaticTLSLayout: Sendable {
   }
 
   /// Add a later image, including any alignment padding in the surplus.
-  /// Failure leaves the layout unchanged.
+  /// Failure leaves the layout unchanged. For a complete image load, stage
+  /// this change on a copy and publish it only after all thread blocks have
+  /// been initialized and the image is ready to publish.
   public mutating func appendLate(_ template: ImageTLSTemplate) -> Int64? {
     guard let limit = surplusEnd else { return nil }
     return append(template, limit: limit)

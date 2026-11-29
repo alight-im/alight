@@ -41,6 +41,41 @@ final class LoadedTLSTemplateTests: XCTestCase {
     XCTAssertTrue(try initialize())
     XCTAssertEqual(block, [1, 2, 3, 4, 5, 6, 7, 8] + [UInt8](repeating: 0, count: 8)
       + [UInt8](repeating: 0xa5, count: 4))
+    var first = [UInt8](repeating: 0xa5, count: 20)
+    var second = [UInt8](repeating: 0xa5, count: 20)
+    try file.withUnsafeBytes { bytes in
+      guard case .template(let template) = try XCTUnwrap(inspectImageTLS(image, file: bytes))
+      else { XCTFail("missing TLS template"); return }
+      staged.withUnsafeBytes { loaded in
+        first.withUnsafeMutableBytes { a in
+          second.withUnsafeMutableBytes { b in
+            let short = UnsafeMutableRawBufferPointer(rebasing: b[..<15])
+            for destinations in [[a, short], [a, a]] {
+              XCTAssertFalse(destinations.withUnsafeBufferPointer {
+                initializeLateTLSBlocks(
+                  template, image: image, file: bytes, relocatedImage: loaded, destinations: $0)
+              })
+            }
+            let imageAlias = [a, UnsafeMutableRawBufferPointer(mutating: loaded)]
+            XCTAssertFalse(imageAlias.withUnsafeBufferPointer {
+              initializeLateTLSBlocks(
+                template, image: image, file: bytes, relocatedImage: loaded, destinations: $0)
+            })
+            XCTAssertTrue(a.allSatisfy { $0 == 0xa5 })
+            XCTAssertTrue(b.allSatisfy { $0 == 0xa5 })
+            let destinations = [a, b]
+            XCTAssertTrue(destinations.withUnsafeBufferPointer {
+              initializeLateTLSBlocks(
+                template, image: image, file: bytes, relocatedImage: loaded, destinations: $0)
+            })
+          }
+        }
+      }
+    }
+    let initialized = [UInt8]([1, 2, 3, 4, 5, 6, 7, 8])
+      + [UInt8](repeating: 0, count: 8) + [UInt8](repeating: 0xa5, count: 4)
+    XCTAssertEqual(first, initialized)
+    XCTAssertEqual(second, initialized)
     block = [UInt8](repeating: 0xa5, count: 20)
     put(4105, at: 128, count: 8)
     XCTAssertFalse(try initialize())

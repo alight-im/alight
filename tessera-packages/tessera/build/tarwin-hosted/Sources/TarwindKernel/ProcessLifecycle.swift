@@ -84,7 +84,7 @@ extension KernelState {
     }
     let threads = threadObjects.filter { $0.value.process == process }.map { ($0.key, $0.value) }
     for (thread, registration) in threads where !registration.terminated {
-      if let service = schedulerHeart.serviceTime(thread, now: now().monotonic) {
+      if record.hosted == nil, let service = schedulerHeart.serviceTime(thread, now: now().monotonic) {
         registration.finalCpuTime = service
       }
       guard schedulerHeart.remove(thread, now: now().monotonic) != nil else {

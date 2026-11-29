@@ -87,6 +87,10 @@ public final class SpawnedTask: Sendable {
   ) -> Result<UInt64, TaskTransportError> {
     .failure(.unsupported)
   }
+
+  public func threadCpuTime(kernelThreadID: UInt64) -> Result<UInt64, TaskTransportError> {
+    .failure(.unsupported)
+  }
 }
 
 public enum TaskSpawner {
