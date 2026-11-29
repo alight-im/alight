@@ -719,4 +719,72 @@ final class ReclaimScaleBenchmarkTests: XCTestCase {
     XCTAssertLessThan(large, small * 6)
   }
 
+  /// Measure best-fit target selection as compressed population grows inside
+  /// one fixed shard geometry. Selection is allowed to inspect the shard
+  /// records themselves; it must never walk the blocks occupying them.
+  private func measureCompactionTargetSelection(population: Int) -> Double {
+    let shards = 8
+    var best = UInt64.max
+    for _ in 0..<3 {
+      var storage = [UInt8](repeating: 0, count: shards * 4096)
+      var slots = [CompressedSlot](repeating: CompressedSlot(), count: shards * 64)
+      var shardRecords = [CompressedSegmentShard](
+        repeating: CompressedSegmentShard(), count: shards)
+      var positions = [Int](repeating: 0, count: shards)
+      var elapsed: UInt64?
+      var checksum = 0
+      storage.withUnsafeMutableBufferPointer { storageBuffer in
+        slots.withUnsafeMutableBufferPointer { slotBuffer in
+          shardRecords.withUnsafeMutableBufferPointer { shardBuffer in
+            positions.withUnsafeMutableBufferPointer { positionBuffer in
+              guard
+                var segment = CompressedSegment(
+                  identity: 9800 + UInt64(population), storage: storageBuffer,
+                  slots: slotBuffer, shards: shardBuffer,
+                  shardPositions: positionBuffer)
+              else {
+                XCTFail("target-selection pool refused fixed storage")
+                return
+              }
+              var table = ReclaimTestTable()
+              let frame = compressibleFrame(UInt8(0x60 + UInt8(population & 0xf)))
+              for _ in 0..<population {
+                guard segment.store(frame, tagged: false, table: &table) != nil else {
+                  XCTFail("target-selection pool capacity is too small")
+                  return
+                }
+              }
+              let iterations = 4096
+              let start = Self.nanoseconds()
+              for iteration in 0..<iterations {
+                let blockBytes = UInt64(1 + iteration % 17)
+                if let target = pickCompactionTarget(
+                  segment: segment, victim: 0, blockBytes: blockBytes)
+                {
+                  checksum &+= target
+                } else {
+                  checksum &+= 1
+                }
+              }
+              elapsed = (Self.nanoseconds() - start) / UInt64(iterations)
+            }
+          }
+        }
+      }
+      guard let elapsed, checksum != Int.min else { return .infinity }
+      best = min(best, elapsed)
+    }
+    return Double(best)
+  }
+
+  func testCompactionTargetSelectionCostDoesNotGrowWithCompressedPopulation() {
+    _ = measureCompactionTargetSelection(population: 64)
+    let small = measureCompactionTargetSelection(population: 64)
+    let large = measureCompactionTargetSelection(population: 512)
+    print(
+      "compaction target selection: \(small) ns beside 64 compressed blocks, "
+        + "\(large) ns beside 512")
+    XCTAssertLessThan(large, small * 6)
+  }
+
 }
