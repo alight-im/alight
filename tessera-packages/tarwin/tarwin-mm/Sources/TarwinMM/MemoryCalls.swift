@@ -42,6 +42,7 @@ public final class MemoryComposition {
     fileprivate var koid: UInt64 = 0
     fileprivate var object = MemoryObjectHandle(slot: -1, generation: 0)
     fileprivate var resizable = false
+    fileprivate var noCommit = false
     fileprivate var mappedCount = 0
     public init() {}
   }
@@ -58,14 +59,27 @@ public final class MemoryComposition {
   /// Bind a fresh MM object to its kernel object identity. nil when the
   /// binding table is full — the caller must then destroy the MM object and
   /// report QuotaExceeded.
-  public func bind(koid: UInt64, object: MemoryObjectHandle, resizable: Bool) -> Bool {
+  public func bind(koid: UInt64, object: MemoryObjectHandle, resizable: Bool, noCommit: Bool = false) -> Bool {
     guard koid != 0, let slot = bindings.indices.first(where: { bindings[$0].koid == 0 })
     else { return false }
     bindings[slot].koid = koid
     bindings[slot].object = object
     bindings[slot].resizable = resizable
+    bindings[slot].noCommit = noCommit
     bindings[slot].mappedCount = 0
     return true
+  }
+
+  /// Whether the object was created NoCommit: pre-committing its pages is
+  /// forbidden exactly as LibTessera specifies.
+  public func noCommit(_ koid: UInt64) -> Bool {
+    guard let slot = binding(forKoid: koid) else { return false }
+    return bindings[slot].noCommit
+  }
+
+  /// The koid binding one MM object, for commit-path option lookup.
+  public func bindingKoid(forObject object: MemoryObjectHandle) -> UInt64? {
+    koid(forObject: object)
   }
 
   public func object(forKoid koid: UInt64) -> MemoryObjectHandle? {
@@ -263,7 +277,8 @@ public struct MemorySyncCalls<C: MemoryCallContext>: CallProvider {
     }
     guard let minted = context.mintMemory(rights: TarwinRights.defaultCreated | TarwinRights.map),
       context.memory.bind(koid: minted.koid, object: object, resizable:
-        options & MemoryCallConstants.optionResizable != 0)
+        options & MemoryCallConstants.optionResizable != 0,
+        noCommit: options & MemoryCallConstants.optionNoCommit != 0)
     else {
       _ = context.memory.objects.destroy(object)
       return memoryCallError(32)
@@ -287,11 +302,31 @@ public struct MemorySyncCalls<C: MemoryCallContext>: CallProvider {
   }
 
   private func slice(_ words: UnsafeBufferPointer<UInt64>) -> CallResult {
-    // Ranged slices need offset-window support in the object entries, which
-    // the mechanism layer does not yet carry. Unsupported is the honest
-    // answer; a whole-object copy-on-write clone is never a silent substitute
-    // for a windowed slice.
-    memoryCallError(10)
+    let offset = words[1], length = words[2], options = words[3]
+    // Shared windows alias the parent without copy-on-write; the write path
+    // never drops that discipline silently, so Shared stays Unsupported
+    // until the mechanism carries true aliasing entries.
+    guard options == 1 else { return memoryCallError(options == 0 ? 10 : 1) }
+    return withMemory(words[0], need: TarwinRights.duplicate) { _, parent in
+      let pageSize = UInt64(self.context.memory.objects.pageSize)
+      guard length != 0, offset % pageSize == 0, length % pageSize == 0,
+        offset <= UInt64(Int.max), length <= UInt64(Int.max)
+      else { return memoryCallError(1) }
+      guard let info = self.context.memory.objects.info(parent),
+        offset <= UInt64(info.pages) * pageSize,
+        length <= UInt64(info.pages) * pageSize - offset
+      else { return memoryCallError(6) }
+      guard let child = self.context.memory.objects.sliceCopyOnWrite(
+        parent, offset: Int(offset / pageSize), count: Int(length / pageSize))
+      else { return memoryCallError(30) }
+      guard let minted = self.context.mintMemory(rights: TarwinRights.defaultCreated | TarwinRights.map),
+        self.context.memory.bind(koid: minted.koid, object: child, resizable: false)
+      else {
+        _ = self.context.memory.objects.destroy(child)
+        return memoryCallError(32)
+      }
+      return CallResult(status: 0, first: minted.handle)
+    }
   }
 
   private func readObject(_ words: UnsafeBufferPointer<UInt64>) -> CallResult {
@@ -463,6 +498,14 @@ public struct MemorySyncCalls<C: MemoryCallContext>: CallProvider {
         let firstPage = Int((cursor - info.base + info.objectOffset) / pageSize)
         let lastPage = Int((overlapEnd - info.base + info.objectOffset) / pageSize)
         let object = info.object
+        // NoCommit forbids pre-commit exactly; decommit stays valid because
+        // releasing backing never violates a reserve-only contract.
+        if commit, let koid = self.context.memory.bindingKoid(forObject: object),
+          self.context.memory.noCommit(koid)
+        {
+          failure = 23
+          return
+        }
         let ok: Bool
         if commit {
           ok = self.context.memory.objects.commit(object, pageRange: firstPage..<lastPage)
