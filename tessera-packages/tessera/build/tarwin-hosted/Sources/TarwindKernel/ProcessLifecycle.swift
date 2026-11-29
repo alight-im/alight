@@ -12,6 +12,9 @@ extension KernelState {
     var stops: [UInt64] = []
     guard record.execution.pointee.requestExit(cause, tree: jobTree.pointee, stop: { stops.append($0) })
     else { return false }
+    // A fault has already frozen the task. Its exception boundary owns the
+    // host termination and will retire all threads after it completes.
+    if record.hosted?.faultPending == true { return true }
     let code = record.execution.pointee.exit?.code ?? 0
     for thread in stops { exitThread(thread, code: code) }
     cleanupProcessIfReady(process)
@@ -31,14 +34,41 @@ extension KernelState {
     guard let record = processes[process], record.execution.pointee.exit != nil,
       record.execution.pointee.threadCount == 0
     else { return }
+    if let hosted = record.hosted {
+      switch hosted.exitState {
+      case .reaped:
+        break
+      case .terminationRequested:
+        return
+      case .running:
+        guard terminateHosted else { return }
+        hosted.exitState = .terminationRequested
+        switch hosted.task.command(.terminate, timeout: 2_000) {
+        case .success(let reply) where reply.status == 0:
+          return
+        case .success(let reply):
+          failHostedProcess(process, reason: "host termination rejected: \(reply.status)") {
+            hosted.task.requestTermination()
+          }
+        case .failure(let error):
+          failHostedProcess(process, reason: "host termination transport failed: \(error)") {
+            hosted.task.requestTermination()
+          }
+        }
+        return
+      }
+    }
     guard record.execution.pointee.beginCleanup(
       invalidate: { invalidate($0, process: process) },
       retire: { retired.append($0) })
     else { return }
-    if terminateHosted { record.hosted?.terminateTask() }
     guard record.execution.pointee.finishCleanup(
       tree: jobTree.pointee, notify: { notify($0) })
-    else { return }
+    else {
+      host.console("unable to finish cleanup for process \(process.value)")
+      stopped = true
+      return
+    }
     retireMemoryMappings(of: record)
     record.network.policy.removeApp(record.networkAppID)
     record.networkDecisions.removeAll()
@@ -67,7 +97,7 @@ extension KernelState {
   ) {
     guard let record = processes[process] else { return }
     host.console("process \(process.value) \(reason)")
-    if let hosted = record.hosted {
+    if let hosted = record.hosted, hosted.exitState != .reaped {
       captureHostedFinalCpu(process, hosted: hosted)
     }
     switch terminate() {
@@ -76,11 +106,15 @@ extension KernelState {
       stopped = true
       return
     case .success:
+      if let hosted = record.hosted, hosted.exitState != .reaped {
+        hosted.exitState = .terminationRequested
+      }
       break
     }
     _ = record.execution.pointee.requestExit(
       TaskExit(.crashed, code: 0), tree: jobTree.pointee, stop: { _ in })
     guard cancelProcessWaits(process) else { return }
+    let exitCode = record.execution.pointee.exit?.code ?? 0
     let threads = threadObjects.filter { $0.value.process == process }.map { ($0.key, $0.value) }
     for (thread, registration) in threads where !registration.terminated {
       if record.hosted == nil, let service = schedulerHeart.serviceTime(thread, now: now().monotonic) {
@@ -91,11 +125,16 @@ extension KernelState {
         stopped = true
         return
       }
-      registration.terminated = true
-      registration.exitCode = 0
-      _ = record.execution.pointee.stopped(
-        thread, code: 0, tree: jobTree.pointee,
+      guard record.execution.pointee.stopped(
+        thread, code: exitCode, tree: jobTree.pointee,
         notify: { notify($0) }, retire: { retired.append($0) })
+      else {
+        host.console("unable to retire lifecycle thread \(thread) for process \(process.value)")
+        stopped = true
+        return
+      }
+      registration.terminated = true
+      registration.exitCode = exitCode
     }
     synchronizeFootprint(record)
     cleanupProcessIfReady(process, terminateHosted: false)
@@ -169,9 +208,6 @@ extension HostedTaskInstance {
     return ok
   }
 
-  func terminateTask() {
-    _ = command(.terminate)
-  }
 }
 
 extension CallContext: ExitingProcessContext {

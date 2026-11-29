@@ -628,7 +628,10 @@ private func withMemorySpace(
         let unresolvedWrite = space.write(object, offset: 0, from: input)
         let unresolvedPin = space.pin(object, pageRange: 0..<1)
         let unresolvedDecommit = space.decommit(object, pageRange: 0..<1)
+        let unresolvedCommit = space.commit(object, pageRange: 0..<2)
+        let untouchedHole = space.faultBacking(object, page: 1)
         #expect(!unresolvedRead && !unresolvedWrite && !unresolvedPin && !unresolvedDecommit)
+        #expect(!unresolvedCommit && untouchedHole == .demandZero)
 
         let plainClone = space.clone(object)
         #expect(plainClone == nil)
@@ -921,6 +924,9 @@ private func withMemorySpace(
           #expect(backing == .swapped)
           #expect(faultAction(backing, writable: false, executable: false) == .swapIn)
           #expect(pool.usedBytes == 0)
+          let unresolvedCommit = space.commit(object, pageRange: 0..<2)
+          let untouchedHole = space.faultBacking(object, page: 1)
+          #expect(!unresolvedCommit && untouchedHole == .demandZero)
 
           // The ciphertext in the swap image is not the plaintext frame.
           let imageNonzero = swapImage.contains { $0 != 0 }

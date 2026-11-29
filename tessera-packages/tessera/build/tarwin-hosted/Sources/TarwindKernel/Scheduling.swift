@@ -102,7 +102,7 @@ extension CallContext {
     }
     if let transportError, let hosted = target.hosted {
       state.failHostedPolicyTransport(processID, error: transportError) {
-        hosted.task.terminateUnresponsive()
+        hosted.task.requestTermination()
       }
       return .badState
     }

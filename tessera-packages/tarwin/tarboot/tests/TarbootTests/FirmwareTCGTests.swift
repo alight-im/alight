@@ -2,12 +2,29 @@ import Testing
 
 @testable import Tarboot
 
-#if arch(arm64)
+#if arch(arm64) || (arch(x86_64) && TARBOOT_EFI_PE_COFF)
   private typealias Capability = @convention(c) (UnsafeRawPointer, UnsafeMutableRawPointer) -> UInt
   // Only this test uses these pointers, all within the nested table borrows.
   nonisolated(unsafe) private var tcgInstance: UnsafeRawPointer?
   nonisolated(unsafe) private var failAt: UInt8 = 0
   nonisolated(unsafe) private var calls: [UInt8] = []
+
+  @Test func firmwareLogViewIsBoundedByTheReservedOutput() {
+    let length = (16 << 20) + 4096
+    let memory = UnsafeMutableRawPointer.allocate(byteCount: length, alignment: 4096)
+    defer { memory.deallocate() }
+    let base = UInt64(UInt(bitPattern: memory))
+    var regions = [FirmwareRegion(base: base, length: UInt64(length), type: 4, attributes: 0)]
+    regions.withUnsafeBufferPointer { map in
+      #expect(logView(base, map: map, maximum: UInt64(length))?.count == length)
+      #expect(logView(base, map: map, maximum: 4096)?.count == 4096)
+      #expect(logView(base + UInt64(length - 16), map: map, maximum: 4096)?.count == 16)
+    }
+    regions[0] = FirmwareRegion(base: base, length: UInt64(length), type: 7, attributes: 0)
+    regions.withUnsafeBufferPointer { map in
+      #expect(logView(base, map: map, maximum: UInt64(length)) == nil)
+    }
+  }
 
   @Test func truncatedOrInvalidLogIsRejected() {
     let truncated: FirmwareTCG.GetLog = { _, format, base, last, flag in

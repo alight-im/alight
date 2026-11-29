@@ -89,6 +89,32 @@ import Testing
   #expect(finished.wait(timeout: .now() + .seconds(1)) == .success)
 }
 
+@Test func requestedTerminationCanBeReapedWithoutBlocking() throws {
+  let child = try TaskSpawner.spawn(executable: builtExecutable("tarwin-task"))
+  defer {
+    if case .failure(let error) = child.terminateUnresponsive() {
+      Issue.record("unable to stop and reap test task: \(error)")
+    }
+  }
+  #expect(try child.reapIfExited().get() == false)
+  try child.requestTermination().get()
+  let deadline = DispatchTime.now() + .seconds(5)
+  var reaped = false
+  while DispatchTime.now() < deadline {
+    if try child.reapIfExited().get() {
+      reaped = true
+      break
+    }
+    usleep(1_000)
+  }
+  #expect(reaped)
+  if reaped {
+    #expect(try child.reapIfExited().get())
+    try child.requestTermination().get()
+    try child.terminateUnresponsive().get()
+  }
+}
+
 @Test func spawnedSandboxedTaskRunsLifecycleCommands() throws {
   let executable = try builtExecutable("tarwin-task")
   let child = try TaskSpawner.spawn(executable: executable)

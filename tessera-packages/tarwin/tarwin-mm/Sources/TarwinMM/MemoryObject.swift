@@ -2234,7 +2234,10 @@ public struct MemoryObjectSpace: ~Copyable {
       guard let location = backingLocation(object, page: page) else { return false }
       if fileBacked(location.object) { return false }
       let entry = entries[location.index]
-      if entry.page < 0 && entry.compressed == nil && entry.swapSlot < 0 && entry.fileLease == 0 {
+      // This entry point has no pool or swap provider with which to restore
+      // nonresident data; claiming success would violate commit's guarantee.
+      guard entry.compressed == nil, entry.swapSlot < 0 else { return false }
+      if entry.page < 0 && entry.fileLease == 0 {
         needed += 1
       }
     }

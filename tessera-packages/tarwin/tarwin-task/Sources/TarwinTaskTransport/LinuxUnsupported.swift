@@ -80,6 +80,14 @@ public final class SpawnedTask: Sendable {
     .failure(.unsupported)
   }
 
+  public func requestTermination() -> Result<Void, TaskTransportError> {
+    .failure(.unsupported)
+  }
+
+  public func reapIfExited() -> Result<Bool, TaskTransportError> {
+    .failure(.unsupported)
+  }
+
   public func command(
     _ command: TaskCommand, memoryEntry: mach_port_t = 0, timeout: mach_msg_timeout_t = 5_000
   ) -> Result<TaskCommandReply, TaskTransportError> {

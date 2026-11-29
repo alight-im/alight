@@ -53,8 +53,14 @@ public enum HostExceptionDisposition: Sendable {
 /// Receives faults on the exception worker; termination kills the faulting task, not just its thread.
 public protocol HostExceptionSink: Sendable {
   func handle(_ exception: HostException) -> HostExceptionDisposition
+  /// Called before the host attempts to terminate the faulting task, even if decoding or resume fails.
+  func taskWillTerminate(_ exception: HostException)
   /// Called after the host attempts to terminate the faulting task.
   func taskTerminationFinished(_ exception: HostException, status: Int32)
+}
+
+extension HostExceptionSink {
+  public func taskWillTerminate(_ exception: HostException) {}
 }
 
 private final class ExceptionLoop: @unchecked Sendable {
@@ -103,6 +109,10 @@ private final class ExceptionLoop: @unchecked Sendable {
           }
           return 1
         }
+      }, { context, raw in
+        guard let context, let raw else { return }
+        let loop = Unmanaged<ExceptionLoop>.fromOpaque(context).takeUnretainedValue()
+        loop.sink.taskWillTerminate(ExceptionLoop.decode(raw.pointee))
       }, { context, raw, status in
         guard let context, let raw else { return }
         let loop = Unmanaged<ExceptionLoop>.fromOpaque(context).takeUnretainedValue()

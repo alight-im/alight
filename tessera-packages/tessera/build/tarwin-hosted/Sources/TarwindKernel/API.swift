@@ -106,11 +106,17 @@ public final class Tarwind: @unchecked Sendable {
   }
   /// Bind a spawned task host to a kernel process. This is the execution edge
   /// used by process launch; tests may attach a task explicitly before using
-  /// thread-spawning syscalls.
+  /// thread-spawning syscalls. On success the kernel owns termination and
+  /// reaping; the caller must not reap independently. If attachment fails,
+  /// the caller retains that responsibility.
   public func attachHostedTask(process: TarwindProcessID, task: SpawnedTask) throws {
     try state.lock.withLock {
-      guard let record = state.processes[process] else { throw TarwindError.invalidProcess }
-      try record.attachHostedTask(task)
+      guard !state.stopped, let record = state.processes[process] else { throw TarwindError.invalidProcess }
+      guard record.hosted == nil else { throw TarwindError.unavailable }
+      let hosted = try HostedTaskInstance(task: task) { _ in }
+      let token = try state.events.registerProcessExit(task.pid)
+      record.hosted = hosted
+      state.hostedProcessWatches[token] = HostedProcessWatch(process: process, task: task)
     }
   }
 

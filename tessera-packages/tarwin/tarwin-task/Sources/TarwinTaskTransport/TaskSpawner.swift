@@ -4,14 +4,18 @@ import Synchronization
 import TarwinTaskProtocol
 
 /// Owns the command, gate and task-control rights. Forced termination also
-/// reaps the child; ordinary lifecycle remains with the caller. A caller must
-/// not reap the child before or concurrently with forced termination.
+/// reaps the child; ordinary lifecycle remains with the caller. Callers must
+/// use this object's reaping methods rather than independently calling waitpid.
 public final class SpawnedTask: Sendable {
+  private enum Lifecycle {
+    case live, terminationRequested, reaped
+  }
+
   public let pid: pid_t
   public let commandSend: mach_port_t
   public let gateReceive: mach_port_t
   private let taskControl: mach_port_t
-  private let forceReaped = Mutex(false)
+  private let lifecycle = Mutex(Lifecycle.live)
 
   fileprivate init(pid: pid_t, ports: KernelTaskPorts) {
     self.pid = pid
@@ -37,27 +41,63 @@ public final class SpawnedTask: Sendable {
   /// Stop a task whose command outcome is indeterminate, using its capability
   /// rather than a PID that might have been recycled.
   public func terminateUnresponsive() -> Result<Void, TaskTransportError> {
-    forceReaped.withLock { reaped in
-      if reaped { return .success(()) }
-      let status = task_terminate(taskControl)
-      if status != KERN_SUCCESS {
-        var rights: mach_port_type_t = 0
-        let query = mach_port_type(mach_task_self_, taskControl, &rights)
-        // MACH_PORT_TYPE_DEAD_NAME expands through a macro Swift cannot import.
-        let deadNameType = mach_port_type_t(1) << (MACH_PORT_RIGHT_DEAD_NAME + 16)
-        guard query == KERN_SUCCESS && rights & deadNameType != 0
-        else { return .failure(.mach(status)) }
+    lifecycle.withLock { state in
+      if state == .reaped { return .success(()) }
+      if state == .live {
+        if case .failure(let error) = terminateTask() { return .failure(error) }
+        state = .terminationRequested
       }
       while true {
         let waited = waitpid(pid, nil, 0)
         if waited == pid || (waited == -1 && errno == ECHILD) {
-          reaped = true
+          state = .reaped
           return .success(())
         }
         if waited == -1 && errno == EINTR { continue }
         return .failure(.childWait(errno))
       }
     }
+  }
+
+  /// Request task termination without waiting for the child to be reaped.
+  /// The caller must subsequently observe exit and call `reapIfExited()`.
+  public func requestTermination() -> Result<Void, TaskTransportError> {
+    lifecycle.withLock { state in
+      guard state == .live else { return .success(()) }
+      if case .failure(let error) = terminateTask() { return .failure(error) }
+      state = .terminationRequested
+      return .success(())
+    }
+  }
+
+  /// Reap the child if it has exited. Returns false if it is still running.
+  /// Repeated calls after a successful reap return true without using the PID.
+  public func reapIfExited() -> Result<Bool, TaskTransportError> {
+    lifecycle.withLock { state in
+      if state == .reaped { return .success(true) }
+      while true {
+        let waited = waitpid(pid, nil, WNOHANG)
+        if waited == pid {
+          state = .reaped
+          return .success(true)
+        }
+        if waited == 0 { return .success(false) }
+        if waited == -1 && errno == EINTR { continue }
+        return .failure(.childWait(errno))
+      }
+    }
+  }
+
+  private func terminateTask() -> Result<Void, TaskTransportError> {
+    let status = task_terminate(taskControl)
+    guard status != KERN_SUCCESS else { return .success(()) }
+    var rights: mach_port_type_t = 0
+    let query = mach_port_type(mach_task_self_, taskControl, &rights)
+    // MACH_PORT_TYPE_DEAD_NAME expands through a macro Swift cannot import.
+    let deadNameType = mach_port_type_t(1) << (MACH_PORT_RIGHT_DEAD_NAME + 16)
+    guard query == KERN_SUCCESS && rights & deadNameType != 0
+    else { return .failure(.mach(status)) }
+    return .success(())
   }
 
   public func command(

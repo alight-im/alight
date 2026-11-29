@@ -6,6 +6,7 @@
 #include <errno.h>
 
 static _Thread_local th_exception_callback callback;
+static _Thread_local th_exception_will_terminate_callback will_terminate_callback;
 static _Thread_local th_exception_termination_callback termination_callback;
 static _Thread_local void *callback_context;
 
@@ -58,6 +59,7 @@ kern_return_t hcatch_hosted_exception_raise(mach_port_t port, mach_port_t thread
     event.handling_error = result;
   }
   if (!resume || result != KERN_SUCCESS) {
+    if (will_terminate_callback) will_terminate_callback(callback_context, &event);
     result = task_terminate(task);
     if (termination_callback) termination_callback(callback_context, &event, result);
   }
@@ -67,6 +69,7 @@ kern_return_t hcatch_hosted_exception_raise(mach_port_t port, mach_port_t thread
 }
 
 int th_exception_receive(mach_port_t port, th_exception_callback handler,
+    th_exception_will_terminate_callback will_terminate,
     th_exception_termination_callback terminated, void *context) {
   union { mach_msg_header_t header; uint8_t bytes[4096]; } request, reply;
   kern_return_t result = mach_msg(&request.header, MACH_RCV_MSG | MACH_RCV_TIMEOUT,
@@ -74,10 +77,12 @@ int th_exception_receive(mach_port_t port, th_exception_callback handler,
   if (result == MACH_RCV_TIMED_OUT) return 0;
   if (result != KERN_SUCCESS) return result;
   callback = handler;
+  will_terminate_callback = will_terminate;
   termination_callback = terminated;
   callback_context = context;
   boolean_t handled = hosted_exc_server(&request.header, &reply.header);
   callback = NULL;
+  will_terminate_callback = NULL;
   termination_callback = NULL;
   callback_context = NULL;
   if (!handled) {

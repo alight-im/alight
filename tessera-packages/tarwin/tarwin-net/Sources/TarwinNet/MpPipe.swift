@@ -150,6 +150,21 @@ public struct MpPipe {
   @discardableResult
   public mutating func writeFin() -> Bool { !fastClosed && scheduler.writeFin() }
 
+  /// Adopt TFO data outside DSS space and reserve any unacknowledged SYN
+  /// suffix as the first mapping before session writes can be scheduled.
+  mutating func adoptFastOpen(subflow id: UInt64, connection: inout TcpConnection) -> Bool {
+    if let flight = connection.fastOpenMappingCandidate {
+      var next = scheduler
+      guard next.write(flight.payload),
+        let (mapping, payload) = next.assignment(subflow: id, limit: flight.payload.count),
+        payload.count == flight.payload.count, connection.bindFastOpenMapping(dsn: mapping.dsn)
+      else { return false }
+      scheduler = next
+    }
+    readable.append(contentsOf: connection.takeFastOpenPrefix())
+    return true
+  }
+
   /// Start option R once, closing the session surface immediately and
   /// retaining one MP_FASTCLOSE RST obligation per active subflow.
   mutating func beginFastClose() -> Bool {

@@ -1,8 +1,8 @@
 import TarwinBoot
 
 #if arch(arm64) || arch(riscv64) || (arch(x86_64) && (os(Windows) || TARBOOT_EFI_PE_COFF))
-  // Limit both work and physical reads to ordinary firmware log storage.
-  private func logView(_ base: UInt64, map: UnsafeBufferPointer<FirmwareRegion>)
+  // Limit both work and physical reads to firmware storage and the reserved output.
+  func logView(_ base: UInt64, map: UnsafeBufferPointer<FirmwareRegion>, maximum: UInt64)
     -> UnsafeRawBufferPointer?
   {
     guard base != 0, let ptr = UnsafeRawPointer(bitPattern: UInt(base)) else { return nil }
@@ -11,7 +11,7 @@ import TarwinBoot
         return nil
       }
       return UnsafeRawBufferPointer(
-        start: ptr, count: Int(min(16 << 20, r.length - (base - r.base))))
+        start: ptr, count: Int(min(min(UInt64(Int.max), maximum), r.length - (base - r.base))))
     }
     return nil
   }
@@ -28,12 +28,13 @@ import TarwinBoot
       storage: borrowing FirmwareBootServices.LoaderPages,
       regions: UnsafeBufferPointer<FirmwareRegion>
     ) {
-      guard let primary = logView(base, map: regions), last >= base,
+      guard storage.length <= UInt64.max - 16,
+        let primary = logView(base, map: regions, maximum: storage.length), last >= base,
         last - base < UInt64(primary.count),
         let fmt = EventLogFormat(primary),
         let n = fmt.primaryLength(primary, last: Int(last - base)),
         n <= storage.length, let out = UnsafeMutableRawPointer(bitPattern: UInt(storage.base)),
-        let table = logView(final, map: regions), table.count >= 16,
+        let table = logView(final, map: regions, maximum: storage.length + 16), table.count >= 16,
         table.loadUnaligned(as: UInt64.self) == 1
       else { return nil }
       baseline = table.loadUnaligned(fromByteOffset: 8, as: UInt64.self)
@@ -52,7 +53,8 @@ import TarwinBoot
     ) -> Int? {
       guard storage.base == storageBase, UInt64(length) <= storage.length,
         let p = UnsafeMutableRawPointer(bitPattern: UInt(storageBase)),
-        let table = logView(final, map: regions),
+        storage.length <= UInt64.max - 16,
+        let table = logView(final, map: regions, maximum: storage.length + 16),
         let suffix = format.finalSuffix(
           table, baseline: baseline,
           primary: UnsafeRawBufferPointer(start: p, count: length)),

@@ -31,12 +31,18 @@ enum HostedThreadTerminationError: Error {
 /// XNU thread lifetimes; this object owns Tarwin layout, rollback and the
 /// logical thread identities shared with the scheduler and trap registry.
 final class HostedTaskInstance {
+  enum ExitState {
+    case running, terminationRequested, reaped
+  }
+
   let task: SpawnedTask
   let mappings: HostedTaskCommandMappings
   let space: HostedAddressSpace
   var gateThreads: [UInt64: UInt64] = [:]
   var trapSites: [UInt64: UInt64] = [:]
   var threads: [UInt64: HostedThreadResources] = [:]
+  var exitState: ExitState = .running
+  var faultPending = false
 
   init(task: SpawnedTask, onTransportFailure: @escaping (TaskTransportError) -> Void) throws {
     self.task = task
@@ -206,13 +212,6 @@ final class HostedTaskInstance {
 
 private extension Range where Bound == UInt64 {
   var count64: UInt64 { upperBound - lowerBound }
-}
-
-extension KernelProcess {
-  func attachHostedTask(_ task: SpawnedTask) throws {
-    guard hosted == nil else { throw TarwindError.unavailable }
-    hosted = try HostedTaskInstance(task: task) { _ in }
-  }
 }
 
 extension CallContext: ThreadSpawnContext {
