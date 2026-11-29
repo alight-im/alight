@@ -55,6 +55,13 @@ name: CI
 # - Checkout, cache and artifact upload use the current Node 24 action
 #   generation rather than deprecated node20 releases, so GitHub's node20
 #   retirement cannot fail a run before the first compile.
+# - The environmental network boundary extends to the actions themselves:
+#   every checkout and the artifact upload are retried once after a short
+#   backoff when they fail, so a transient outage in the action's own fetch
+#   or upload cannot red-mark a push whose code never even ran. A genuine
+#   outage fails the retry exactly as it failed the first attempt, and the
+#   upload retry overwrites so a truncated artifact left behind by a dropped
+#   connection cannot turn the retry into a name collision.
 # - Detection checks out one parent beyond the tested commit and fetches the
 #   event base only when that object is absent. A linear mirror push — the
 #   common case while Cairn lands in bursts — therefore does not pay a second
@@ -94,11 +101,23 @@ jobs:
       linux: ${{ steps.matrix.outputs.linux }}
       binaries-linux: ${{ steps.matrix.outputs.binaries-linux }}
     steps:
-      - uses: actions/checkout@v7
+      # Checkout is retried once after a backoff: a transient network outage
+      # during the action's own fetch is environmental, not a verdict on the
+      # push, and a second attempt either succeeds or fails the job exactly
+      # as the first attempt would have.
+      - id: checkout-first
+        uses: actions/checkout@v7
+        continue-on-error: true
         with:
           # Depth two carries the tested commit and its parent. That parent
           # is the push event's base for the linear mirror updates that make
           # up nearly every run, so the fetch below usually has nothing to do.
+          fetch-depth: 2
+      - if: steps.checkout-first.outcome == 'failure'
+        run: sleep 15
+      - if: steps.checkout-first.outcome == 'failure'
+        uses: actions/checkout@v7
+        with:
           fetch-depth: 2
       - name: Fetch the base of the push
         env:
@@ -360,7 +379,14 @@ jobs:
       matrix:
         pkg: ${{ fromJSON(needs.detect.outputs.linux) }}
     steps:
-      - uses: actions/checkout@v7
+      # Same transient-outage isolation as detection's checkout.
+      - id: checkout-first
+        uses: actions/checkout@v7
+        continue-on-error: true
+      - if: steps.checkout-first.outcome == 'failure'
+        run: sleep 15
+      - if: steps.checkout-first.outcome == 'failure'
+        uses: actions/checkout@v7
       - id: toolchain
         run: |
           fingerprint=$(swift --version 2>&1 | sha256sum | cut -d' ' -f1)
@@ -443,7 +469,14 @@ jobs:
       matrix:
         bin: ${{ fromJSON(needs.detect.outputs.binaries-linux) }}
     steps:
-      - uses: actions/checkout@v7
+      # Same transient-outage isolation as detection's checkout.
+      - id: checkout-first
+        uses: actions/checkout@v7
+        continue-on-error: true
+      - if: steps.checkout-first.outcome == 'failure'
+        run: sleep 15
+      - if: steps.checkout-first.outcome == 'failure'
+        uses: actions/checkout@v7
       - id: toolchain
         run: |
           fingerprint=$(swift --version 2>&1 | sha256sum | cut -d' ' -f1)
@@ -499,11 +532,30 @@ jobs:
         run: |
           bash .github/scripts/validate_binary.sh \
             "out/${{ matrix.bin.product }}" "linux-${{ matrix.bin.arch }}"
-      - uses: actions/upload-artifact@v7
+      # Artifact upload retried once after a backoff: the upload crosses the
+      # network twice the build never does, and a transient outage here would
+      # otherwise red-mark a leg whose compile and validation both passed.
+      # A genuine failure — the artifact service itself is down — fails the
+      # retry exactly as it failed the first attempt.
+      - id: upload-first
+        uses: actions/upload-artifact@v7
+        continue-on-error: true
         with:
           name: ${{ matrix.bin.product }}-linux-${{ matrix.bin.arch }}
           path: out/
           retention-days: 30
+      - if: steps.upload-first.outcome == 'failure'
+        run: sleep 15
+      - if: steps.upload-first.outcome == 'failure'
+        uses: actions/upload-artifact@v7
+        with:
+          name: ${{ matrix.bin.product }}-linux-${{ matrix.bin.arch }}
+          path: out/
+          retention-days: 30
+          # A dropped connection mid-upload can leave a truncated artifact
+          # registered under the name; the retry replaces it rather than
+          # failing on the collision.
+          overwrite: true
 
   # One stable check name over the detection step and the whole dynamic
   # matrix. Branch protection cannot require `Linux <pkg> (<arch>)` legs —
