@@ -223,6 +223,100 @@ private func transferNanoseconds() -> UInt64 {
   #expect(memoryEmissions.count == memoryAfterPrecopy + 1)
 }
 
+@Test func migrationSourceCancellationBeforeStartEmitsNothingAndAborts() throws {
+  var transfer = try #require(
+    MigrationSourceTransfer(
+      epoch: 26, memoryBytes: 4096, pageShift: 12, cpuCount: 1, requiredDevices: 0))
+  var emissions = 0
+  let began = transfer.beginPrecopy(
+    read: { _ in sourceTransferPage(0) },
+    cancellation: { true },
+    emit: { _, _ in
+      emissions += 1
+      return true
+    })
+
+  #expect(!began)
+  #expect(transfer.cancelled)
+  #expect(emissions == 0)
+  #expect(transfer.checkpoint.phase == .running)
+  #expect(transfer.abort())
+  #expect(transfer.checkpoint.phase == .aborted)
+}
+
+@Test func migrationSourceCancellationStopsInitialCopyAtAFrameBoundary() throws {
+  let memoryBytes = MigrationWireLimit.bytes + 4096
+  var transfer = try #require(
+    MigrationSourceTransfer(
+      epoch: 27, memoryBytes: memoryBytes, pageShift: 12, cpuCount: 1, requiredDevices: 0))
+  var cancel = false
+  var accepted: [MigrationFrame] = []
+  let interrupted = transfer.beginPrecopy(
+    read: { page in page < 257 ? sourceTransferPage(page) : nil },
+    cancellation: { cancel },
+    emit: { frame, _ in
+      accepted.append(frame)
+      cancel = true
+      return true
+    })
+
+  #expect(!interrupted)
+  #expect(transfer.cancelled)
+  #expect(accepted.map(\.sequence) == [0])
+  #expect(transfer.memorySequence == 1)
+  #expect(transfer.initialMemoryCopiedPages == 256)
+  #expect(!transfer.initialMemoryCopied)
+
+  cancel = false
+  let continued = transfer.beginPrecopy(
+    read: { page in page < 257 ? sourceTransferPage(page) : nil },
+    cancellation: { cancel },
+    emit: { _, _ in true })
+  #expect(!continued)
+  #expect(transfer.memorySequence == 1)
+  #expect(transfer.abort())
+  #expect(transfer.checkpoint.phase == .aborted)
+}
+
+@Test func migrationSourceCancellationBeforeSealLeavesExactStoppedPositions() throws {
+  let page = sourceTransferPage(0)
+  var transfer = try #require(
+    MigrationSourceTransfer(
+      epoch: 28, memoryBytes: 4096, pageShift: 12, cpuCount: 1, requiredDevices: 1))
+  let began = transfer.beginPrecopy(read: { _ in page }, emit: { _, _ in true })
+  #expect(began)
+
+  var cancel = false
+  var stateFrames: [MigrationStateFrame] = []
+  let captured = transfer.stopAndCapture(
+    cpusExited: true,
+    dmaDrained: true,
+    inputsFrozen: true,
+    dirtyWords: [0],
+    irqTimerSaved: true,
+    destinationMemoryDurable: true,
+    readMemory: { _ in page },
+    cpuState: { _ in [7] },
+    deviceState: { _ in [8] },
+    cancellation: { cancel },
+    emitMemory: { _, _ in true },
+    emitState: { frame, _ in
+      stateFrames.append(frame)
+      if frame.content == .finish { cancel = true }
+      return true
+    })
+
+  #expect(!captured)
+  #expect(transfer.cancelled)
+  #expect(transfer.checkpoint.phase == .stopped)
+  #expect(transfer.memoryFinished)
+  #expect(stateFrames.map(\.sequence) == [0, 1, 2])
+  #expect(transfer.stateSequence == 3 && transfer.stateObjectCount == 3)
+  #expect(transfer.checkpoint.nextCpu == 1 && transfer.checkpoint.savedDevices == 1)
+  #expect(transfer.abort())
+  #expect(transfer.checkpoint.phase == .aborted)
+}
+
 @Test func migrationSourceRefusesIncoherentGeometryAndStopEvidence() throws {
   #expect(
     MigrationSourceTransfer(
