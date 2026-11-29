@@ -84,6 +84,8 @@ final class KernelLockTests: XCTestCase {
       }
       XCTAssertFalse(mutex.cancel(first))
       XCTAssertTrue(mutex.cancel(second))
+      XCTAssertEqual(mutex.currentInheritedContext(), 202)
+      XCTAssertEqual(mutex.currentInheritedPrecedence(), 5)
       XCTAssertEqual(mutex.unlock(thread: 1), .invalid)
       XCTAssertEqual(mutex.unlock(thread: 2), .unlocked)
     }

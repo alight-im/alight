@@ -449,6 +449,42 @@ private func withFileMemorySpace(
           }
           #expect(cloneWriteFault == .mapWritable)
           #expect(cloneReadFault == .mapReadOnly)
+
+          // Once the write fault copy-on-writes a file-clone page, that page
+          // is private anonymous data. Compression and swap preserve the
+          // private bytes without consulting the pager or treating the file
+          // as backing for the modified page.
+          var privateByte: UInt8 = 90
+          let privateWrite = withUnsafeBytes(of: &privateByte) { input in
+            space.write(
+              clone, offset: 0, from: input, frameScratch: scratch,
+              compressedPool: &pool, ledger: &ledger, key: swapKey,
+              swapInput: { _ in UnsafeRawBufferPointer(swapOutput) },
+              compressedScratch: secondScratch, nonceScratch: nonceScratch,
+              pinFilePage: pin, unpinFilePage: unpin, upgradeFilePage: upgrade)
+          }
+          let compressedPrivate = space.compressPage(
+            clone, page: 0, tagged: true, scratch: scratch, pool: &pool, table: &table)
+          let swappedPrivate = space.swapOutCompressedPage(
+            clone, page: 0, ledger: &ledger, key: swapKey, pool: &pool,
+            compressedScratch: secondScratch, swapOutput: { _ in swapOutput },
+            nonceScratch: nonceScratch)
+          let swappedBacking = space.faultBacking(clone, page: 0)
+          let restoredPrivateFault = space.resolveFault(
+            clone, page: 0, writable: false, frameScratch: scratch,
+            compressedPool: &pool, ledger: &ledger, key: swapKey,
+            swapInput: { _ in UnsafeRawBufferPointer(swapOutput) },
+            compressedScratch: secondScratch, nonceScratch: nonceScratch)
+          var restoredByte: UInt8 = 0
+          let restoredPrivateRead = withUnsafeMutableBytes(of: &restoredByte) { output in
+            space.read(clone, offset: 0, into: output)
+          }
+          #expect(privateWrite && compressedPrivate && swappedPrivate)
+          #expect(swappedBacking == .swapped)
+          #expect(restoredPrivateFault == .mapReadOnly)
+          #expect(restoredPrivateRead && restoredByte == 90)
+          #expect(space.faultBacking(clone, page: 0) == .resident)
+
           #expect(space.markPurgeable(clone, volatile: true) == true)
           #expect(space.volatileReclaimCandidate() == clone)
           #expect(space.discardVolatile(clone, unpinFilePage: unpin) == 2)
