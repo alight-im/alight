@@ -1,3 +1,4 @@
+import KCore
 /// Storage for an unpublished 16 KiB stage-1 root. No blocks, LPA2,
 /// replacement or live PTE edits. Never alias or activate a root in build.
 private struct ArmPrivateRoot: ~Copyable {
@@ -144,8 +145,18 @@ public struct ArmUserTranslation: ~Copyable {
 
   public mutating func insert(virtual: UInt64, physical: UInt64, write: Bool, execute: Bool) -> Bool
   {
+    insertCached(
+      virtual: virtual, physical: physical, write: write, execute: execute, cachePolicy: .writeBack)
+  }
+
+  /// Insert with the object cache policy encoded in the leaf's MAIR index.
+  /// The policy comes from the fault resolution, never from a mapping-time
+  /// snapshot: MM-038/MM-049 require the live object attribute at publication.
+  public mutating func insertCached(
+    virtual: UInt64, physical: UInt64, write: Bool, execute: Bool, cachePolicy: MemoryCachePolicy
+  ) -> Bool {
     guard virtual < 1 << 47, virtual >= 1 << 32 else { return false }
-    let leaf = layout.userLeaf(physical, write: write, execute: execute)
+    let leaf = layout.userLeafCached(physical, write: write, execute: execute, cachePolicy: cachePolicy)
     guard leaf != 0 else { return false }
     return root.insert(
       virtual: virtual, physical: physical,
