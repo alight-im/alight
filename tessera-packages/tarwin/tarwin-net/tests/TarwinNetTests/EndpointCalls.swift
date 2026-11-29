@@ -1469,6 +1469,20 @@ final class EndpointKeepAliveKnobTests: XCTestCase {
     XCTAssertEqual(idle, 30_000_000_000)
     XCTAssertEqual(interval, 5_000_000_000)
     XCTAssertEqual(count, 4)
+    func readback(_ knob: UInt64, _ value: UInt32) {
+      ctx.userMemory[0x1200] = [0, 0, 0, 0]
+      let got = invoke(TarwinCall.endpointGetOption, [tcp.first, knob, 0x1200, 4])
+      XCTAssertEqual(got.status, 0)
+      XCTAssertEqual(got.first, 4)
+      XCTAssertEqual(ctx.userMemory[0x1200], [
+        UInt8(value & 0xff), UInt8((value >> 8) & 0xff), UInt8((value >> 16) & 0xff),
+        UInt8((value >> 24) & 0xff),
+      ])
+    }
+    readback(1, 1)
+    readback(2, 30)
+    readback(3, 5)
+    readback(4, 4)
     // zero-valued knobs rejected
     ctx.userMemory[0x1100] = [0, 0, 0, 0]
     XCTAssertNotEqual(invoke(TarwinCall.endpointSetOption, [tcp.first, 2, 0x1100, 4]).status, 0)
@@ -1479,6 +1493,10 @@ final class EndpointKeepAliveKnobTests: XCTestCase {
       koid, matching: "KeepAlive")
     else { return XCTFail("no pending keepalive") }
     XCTAssertEqual(offCount, 0)
+    readback(1, 0)
+    readback(2, 30)
+    readback(3, 5)
+    readback(4, 4)
   }
 }
 

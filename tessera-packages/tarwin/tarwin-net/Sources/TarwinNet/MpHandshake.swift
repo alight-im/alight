@@ -69,11 +69,11 @@ public struct MpHandshake {
   /// Key derivations, meaningful only once negotiated.
   public var localIdsn: UInt64? {
     guard case .capable = outcome else { return nil }
-    return TarwinNet.mptcpIdsn(localKey, sha256: TarwinNet.sha256)
+    return mptcpIdsn(localKey, sha256: sha256)
   }
   public var peerIdsn: UInt64? {
     guard case .capable = outcome, let peerKey else { return nil }
-    return TarwinNet.mptcpIdsn(peerKey, sha256: TarwinNet.sha256)
+    return mptcpIdsn(peerKey, sha256: sha256)
   }
   /// Session-construction material once capable: both keys exactly as
   /// negotiated. nil before the SYN/ACK validates.
@@ -83,11 +83,11 @@ public struct MpHandshake {
   }
   public var localToken: UInt32? {
     guard case .capable = outcome else { return nil }
-    return TarwinNet.mptcpToken(localKey, sha256: TarwinNet.sha256)
+    return mptcpToken(localKey, sha256: sha256)
   }
   public var peerToken: UInt32? {
     guard case .capable = outcome, let peerKey else { return nil }
-    return TarwinNet.mptcpToken(peerKey, sha256: TarwinNet.sha256)
+    return mptcpToken(peerKey, sha256: sha256)
   }
 }
 
@@ -168,19 +168,19 @@ public struct MpResponder {
 
   public var localIdsn: UInt64? {
     guard case .capable = outcome else { return nil }
-    return TarwinNet.mptcpIdsn(localKey, sha256: TarwinNet.sha256)
+    return mptcpIdsn(localKey, sha256: sha256)
   }
   public var peerIdsn: UInt64? {
     guard case .capable = outcome, let peerKey else { return nil }
-    return TarwinNet.mptcpIdsn(peerKey, sha256: TarwinNet.sha256)
+    return mptcpIdsn(peerKey, sha256: sha256)
   }
   public var localToken: UInt32? {
     guard case .capable = outcome else { return nil }
-    return TarwinNet.mptcpToken(localKey, sha256: TarwinNet.sha256)
+    return mptcpToken(localKey, sha256: sha256)
   }
   public var peerToken: UInt32? {
     guard case .capable = outcome, let peerKey else { return nil }
-    return TarwinNet.mptcpToken(peerKey, sha256: TarwinNet.sha256)
+    return mptcpToken(peerKey, sha256: sha256)
   }
   /// Session-construction material once capable: both keys exactly as
   /// negotiated. nil before the third handshake segment validates.
@@ -252,7 +252,7 @@ public struct MpJoinHandshake {
     // responder is key-B/own and we are key-A/peer from its perspective.
     let expect = mpJoinHmac(
       ownKey: peerKey, peerKey: localKey, ownNonce: peerNonce, peerNonce: nonce,
-      sha256: TarwinNet.sha256)
+      sha256: sha256)
     guard expect.count >= 8, Array(expect[0..<8]) == reply.truncatedHmac else {
       outcome = .failed
       return
@@ -267,7 +267,7 @@ public struct MpJoinHandshake {
     guard case .joined(let peerNonce) = outcome else { return nil }
     let hmac = mpJoinHmac(
       ownKey: localKey, peerKey: peerKey, ownNonce: nonce, peerNonce: peerNonce,
-      sha256: TarwinNet.sha256)
+      sha256: sha256)
     guard hmac.count >= 20 else { return nil }
     return MpJoin(
       backup: false, addressId: 0, receiverToken: nil, senderNonce: nil,
@@ -319,7 +319,7 @@ public struct MpJoinResponder {
     guard outcome == .proposed else { return }
     guard let body, let join = MpJoin.decode(body),
       let token = join.receiverToken, let peerNonce = join.senderNonce,
-      token == TarwinNet.mptcpToken(localKey, sha256: TarwinNet.sha256)
+      token == mptcpToken(localKey, sha256: sha256)
     else {
       outcome = .failed
       return
@@ -335,7 +335,7 @@ public struct MpJoinResponder {
     guard outcome == .proposed, let peerNonce else { return nil }
     let hmac = mpJoinHmac(
       ownKey: localKey, peerKey: peerKey, ownNonce: nonce, peerNonce: peerNonce,
-      sha256: TarwinNet.sha256)
+      sha256: sha256)
     guard hmac.count >= 8 else { return nil }
     return MpJoin(
       backup: backup, addressId: addressId, receiverToken: nil, senderNonce: nonce,
@@ -355,7 +355,7 @@ public struct MpJoinResponder {
     }
     let expect = mpJoinHmac(
       ownKey: peerKey, peerKey: localKey, ownNonce: peerNonce, peerNonce: nonce,
-      sha256: TarwinNet.sha256)
+      sha256: sha256)
     guard expect.count >= 20, Array(expect[0..<20]) == join.truncatedHmac else {
       outcome = .failed
       return

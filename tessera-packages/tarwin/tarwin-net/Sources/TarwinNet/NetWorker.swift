@@ -120,6 +120,7 @@ public final class NetWorker {
     timestampEndpoints.remove(koid)
     hopLimits[koid] = nil
     keepAliveParams[koid] = nil
+    pendingOptions[koid] = nil
     dscpMarks[koid] = nil
     broadcastEndpoints.remove(koid)
     reuseEndpoints.remove(koid)
@@ -676,6 +677,26 @@ public final class NetWorker {
         idle: UInt64(params.idle) * 1_000_000_000,
         interval: UInt64(params.interval) * 1_000_000_000,
         count: params.on ? Int(params.count) : 0))
+  }
+
+  /// Read one numbered KeepAlive knob in the §15.3 u32 units. The
+  /// parameter state is independent of the enable bit: disabling probes
+  /// must not erase the configured idle, interval or count.
+  public func keepAliveKnob(_ koid: UInt64, knob: UInt32) -> UInt32? {
+    guard let binding = endpoints[koid] else { return nil }
+    switch binding {
+    case .unbound, .stream:
+      let params = keepAliveParams[koid] ?? (idle: 60, interval: 10, count: 3, on: false)
+      switch knob {
+      case 1: return params.on ? 1 : 0
+      case 2: return params.idle
+      case 3: return params.interval
+      case 4: return params.count
+      default: return nil
+      }
+    case .listener, .datagram:
+      return nil
+    }
   }
 
   /// endpointGetOption composition: reflects the live value for streams,

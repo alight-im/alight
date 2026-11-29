@@ -46,6 +46,9 @@ public struct MemoryObjectRecord {
   fileprivate var sealed = false
   fileprivate var fileObject: UInt64 = 0
   fileprivate var fileSize: UInt64 = 0
+  fileprivate var fileLastAccess = -1
+  fileprivate var fileAccessStride: UInt64 = 0
+  fileprivate var fileAccessPattern = FileAccessPattern.random
   public init() {}
 }
 
@@ -330,6 +333,9 @@ public struct MemoryObjectSpace: ~Copyable {
     objects[slot].sealed = false
     objects[slot].fileObject = kind == .file ? fileObject : 0
     objects[slot].fileSize = kind == .file ? fileSize : 0
+    objects[slot].fileLastAccess = -1
+    objects[slot].fileAccessStride = 0
+    objects[slot].fileAccessPattern = .random
     if kind == .contiguous {
       guard let base = allocateContiguousPages(count) else {
         objects[slot] = MemoryObjectRecord()
@@ -525,6 +531,9 @@ public struct MemoryObjectSpace: ~Copyable {
     objects[slot].physicalBase = objects[source].physicalBase
     objects[slot].fileObject = objects[source].fileObject
     objects[slot].fileSize = objects[source].fileSize
+    objects[slot].fileLastAccess = -1
+    objects[slot].fileAccessStride = 0
+    objects[slot].fileAccessPattern = .random
     objects[slot].cachePolicy = objects[source].cachePolicy
     objects[slot].purge = PurgeState(isVolatile: false, lost: false)
     objects[slot].sealed = false
@@ -716,6 +725,85 @@ public struct MemoryObjectSpace: ~Copyable {
     entries[index].leaseWritable = false
     entries[index].page = copy
     return true
+  }
+
+  /// Track file-fault locality. One forward adjacent move is sequential;
+  /// a repeated forward stride larger than one is strided; backward or
+  /// changing movement is random. Readahead is forward-only because prefetching
+  /// before the current fault would be speculation unsupported by the access.
+  private func noteFileFault(_ object: Int, page: Int) {
+    let last = objects[object].fileLastAccess
+    guard last != page else { return }
+    if last < 0 {
+      objects[object].fileAccessPattern = .random
+      objects[object].fileAccessStride = 0
+    } else if page == last + 1 {
+      objects[object].fileAccessPattern = .sequential
+      objects[object].fileAccessStride = 1
+    } else if page > last {
+      let delta = UInt64(page - last)
+      if delta == objects[object].fileAccessStride && delta > 1 {
+        objects[object].fileAccessPattern = .strided
+      } else {
+        objects[object].fileAccessPattern = .random
+        objects[object].fileAccessStride = delta
+      }
+    } else {
+      objects[object].fileAccessPattern = .random
+      objects[object].fileAccessStride = 0
+    }
+    objects[object].fileLastAccess = page
+  }
+
+  /// Opportunistically warm the file cache at predicted forward positions.
+  /// The prefetched lease is released immediately: readahead must never become
+  /// demand-resident memory or transfer a second lease owner into the object.
+  /// Pin failure stops the opportunistic scan without affecting the real fault.
+  private func prefetchFileReadAhead(
+    _ object: Int, page: Int, context: FileReadAheadContext?,
+    pinFilePage: FilePagePin?, unpinFilePage: FilePageUnpin?
+  ) {
+    guard let context, let pinFilePage, let unpinFilePage else { return }
+    let pattern = objects[object].fileAccessPattern
+    let stride = objects[object].fileAccessStride
+    let wanted = readAheadPages(
+      pattern: pattern, qos: context.qos, stridePages: stride,
+      freePages: UInt64(ordinaryFreeCount()), reservePages: context.reservePages)
+    guard wanted != 0 else { return }
+    for step in UInt64(1)...wanted {
+      var ahead = step
+      if pattern == .strided {
+        guard stride != 0, step <= UInt64.max / stride else { break }
+        ahead = stride * step
+      }
+      guard UInt64(page) <= UInt64.max - ahead else { break }
+      let target64 = UInt64(page) + ahead
+      guard target64 < UInt64(objects[object].pages), target64 <= UInt64(Int.max) else { break }
+      let target = Int(target64)
+      let entry = entries[entryIndex(object, page: target)]
+      if entry.page >= 0 || entry.compressed != nil || entry.swapSlot >= 0
+        || entry.fileLease != 0
+      {
+        continue
+      }
+      let offset = UInt64(target) * UInt64(pageSize)
+      guard offset < objects[object].fileSize else { break }
+      let lease = pinFilePage(
+        objects[object].fileObject, offset, fileValidBytes(object, page: target),
+        UInt64(pageSize), false)
+      guard lease.token != 0 else { break }
+      unpinFilePage(lease.token, false)
+    }
+  }
+
+  private func noteFileFaultAndReadAhead(
+    _ object: Int, page: Int, context: FileReadAheadContext?,
+    pinFilePage: FilePagePin?, unpinFilePage: FilePageUnpin?
+  ) {
+    noteFileFault(object, page: page)
+    prefetchFileReadAhead(
+      object, page: page, context: context, pinFilePage: pinFilePage,
+      unpinFilePage: unpinFilePage)
   }
 
   /// Prepare file-backed access. Shared file objects use the pager lease for
@@ -1192,7 +1280,8 @@ public struct MemoryObjectSpace: ~Copyable {
     nonceScratch: UnsafeMutableBufferPointer<UInt8>,
     pinFilePage: FilePagePin? = nil,
     unpinFilePage: FilePageUnpin? = nil,
-    upgradeFilePage: FilePageUpgrade? = nil
+    upgradeFilePage: FilePageUpgrade? = nil,
+    fileReadAhead: FileReadAheadContext? = nil
   ) -> ObjectFaultResolution {
     guard let object = objectIndex(handle), page >= 0, page < objects[object].pages,
       let backing = faultBacking(handle, page: page)
@@ -1210,6 +1299,9 @@ public struct MemoryObjectSpace: ~Copyable {
         object, page: page, write: writable, pinFilePage: pinFilePage,
         unpinFilePage: unpinFilePage, upgradeFilePage: upgradeFilePage)
       else { return .exception }
+      noteFileFaultAndReadAhead(
+        object, page: page, context: fileReadAhead, pinFilePage: pinFilePage,
+        unpinFilePage: unpinFilePage)
       if writable {
         let index = entryIndex(object, page: page)
         if entries[index].fileLease != 0 {
@@ -1240,6 +1332,9 @@ public struct MemoryObjectSpace: ~Copyable {
           object, page: page, write: writable, pinFilePage: pinFilePage,
           unpinFilePage: unpinFilePage, upgradeFilePage: upgradeFilePage)
         else { return .exception }
+        noteFileFaultAndReadAhead(
+          object, page: page, context: fileReadAhead, pinFilePage: pinFilePage,
+          unpinFilePage: unpinFilePage)
         if writable {
           let current = entries[entryIndex(object, page: page)]
           if current.fileLease != 0 {

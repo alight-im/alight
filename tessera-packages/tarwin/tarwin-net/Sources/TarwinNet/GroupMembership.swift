@@ -38,7 +38,7 @@ public struct GroupMembership: Equatable {
     self.source = source
   }
   /// Joined group addresses, in join order.
-  public var membership: [[UInt8]] { groups.map(\.address) }
+  public var membership: [[UInt8]] { groups.map { $0.address } }
 
   private func multicast(_ group: [UInt8]) -> Bool {
     let width = family == .v4 ? 4 : 16

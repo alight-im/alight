@@ -43,13 +43,13 @@ public struct MpSession {
   /// The token remote peers use to join this session, per RFC 8684 §3.1:
   /// the most significant 32 bits of the SHA-256 of this host's key.
   public var receiverToken: UInt32 {
-    TarwinNet.mptcpToken(localKey, sha256: TarwinNet.sha256)
+    mptcpToken(localKey, sha256: sha256)
   }
   public var localIdsn: UInt64 {
-    TarwinNet.mptcpIdsn(localKey, sha256: TarwinNet.sha256)
+    mptcpIdsn(localKey, sha256: sha256)
   }
   public var peerIdsn: UInt64 {
-    TarwinNet.mptcpIdsn(peerKey, sha256: TarwinNet.sha256)
+    mptcpIdsn(peerKey, sha256: sha256)
   }
 
   /// Token lookup closure in the exact shape TcpListener's multipathJoin
@@ -91,7 +91,7 @@ public struct MpSession {
   }
   /// The token the peer joins against — derived from its key.
   public var peerToken: UInt32 {
-    TarwinNet.mptcpToken(peerKey, sha256: TarwinNet.sha256)
+    mptcpToken(peerKey, sha256: sha256)
   }
 
   /// Register one established subflow. Duplicates by exact tuple are

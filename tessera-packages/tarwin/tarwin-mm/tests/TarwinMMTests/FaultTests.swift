@@ -84,5 +84,20 @@ func faultTests() -> Bool {
   {
     ok = false
   }
+
+  if readAheadPages(pattern: .random, qos: .userInteractive, stridePages: 0, freePages: 64, reservePages: 0) != 0
+    || readAheadPages(pattern: .sequential, qos: .userInteractive, stridePages: 0, freePages: 64, reservePages: 0) != 8
+    || readAheadPages(pattern: .sequential, qos: .userInitiated, stridePages: 0, freePages: 64, reservePages: 0) != 6
+    || readAheadPages(pattern: .sequential, qos: .utility, stridePages: 0, freePages: 64, reservePages: 0) != 4
+    || readAheadPages(pattern: .sequential, qos: .background, stridePages: 0, freePages: 64, reservePages: 0) != 2
+    || readAheadPages(pattern: .strided, qos: .userInteractive, stridePages: 8, freePages: 64, reservePages: 0) != 4
+    || readAheadPages(pattern: .strided, qos: .utility, stridePages: 4, freePages: 64, reservePages: 0) != 2
+    || readAheadPages(pattern: .strided, qos: .background, stridePages: 1, freePages: 64, reservePages: 0) != 1
+    || readAheadPages(pattern: .strided, qos: .background, stridePages: 2, freePages: 64, reservePages: 0) != 0
+    || readAheadPages(pattern: .sequential, qos: .userInteractive, stridePages: 0, freePages: 5, reservePages: 4) != 1
+    || readAheadPages(pattern: .sequential, qos: .userInteractive, stridePages: 0, freePages: 4, reservePages: 4) != 0
+  {
+    ok = false
+  }
   return ok
 }

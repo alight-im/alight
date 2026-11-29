@@ -379,6 +379,15 @@ final class NetWorkerOptionTests: XCTestCase {
     XCTAssertEqual(applied?.2, 3)
   }
 
+  func testDestroyDropsPendingOptions() {
+    let worker = makeWorker()
+    XCTAssertTrue(worker.createEndpoint(koid: 9))
+    XCTAssertNil(worker.setEndpointOption(9, .noDelay(true)))
+    worker.destroyEndpoint(koid: 9)
+    XCTAssertTrue(worker.createEndpoint(koid: 9))
+    XCTAssertNil(worker.endpointOption(9, matching: "NoDelay"))
+  }
+
   func testLiveOptionSetAndGet() {
     let worker = makeWorker()
     _ = worker.createEndpoint(koid: 2)

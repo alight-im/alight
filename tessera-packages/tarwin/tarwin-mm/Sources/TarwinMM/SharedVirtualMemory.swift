@@ -117,7 +117,8 @@ public struct SharedVirtualAddressingTable: ~Copyable {
     nonceScratch: UnsafeMutableBufferPointer<UInt8>,
     pinFilePage: FilePagePin? = nil,
     unpinFilePage: FilePageUnpin? = nil,
-    upgradeFilePage: FilePageUpgrade? = nil
+    upgradeFilePage: FilePageUpgrade? = nil,
+    fileReadAhead: FileReadAheadContext? = nil
   ) -> ObjectFaultResolution {
     guard let slot = index(device: request.device, pasid: request.pasid),
       bindings[slot].process == request.process
@@ -128,7 +129,7 @@ public struct SharedVirtualAddressingTable: ~Copyable {
       ledger: &ledger, key: key, swapInput: swapInput,
       compressedScratch: compressedScratch, nonceScratch: nonceScratch,
       pinFilePage: pinFilePage, unpinFilePage: unpinFilePage,
-      upgradeFilePage: upgradeFilePage)
+      upgradeFilePage: upgradeFilePage, fileReadAhead: fileReadAhead)
   }
 
   /// Service a device page request through the same mapping permission path
