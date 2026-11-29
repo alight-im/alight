@@ -100,6 +100,15 @@ public struct AllocatorObjectTable: ~Copyable {
     objects.indices.first { objects[$0].kind == .empty }
   }
 
+  /// Clearing metadata must not reset the slot generation. The generation is
+  /// the only defense against a stale weak reference naming the next object
+  /// that reuses this fixed slot.
+  private func clearObject(_ slot: Int) {
+    let generation = objects[slot].generation
+    objects[slot] = AllocatorObject()
+    objects[slot].generation = generation
+  }
+
   private func allocate(
     kind: AllocatorObjectKind, size: Int, alignment: Int, descriptor: UInt64,
     typeID: UInt64, job: UInt64, context: AllocatorContext, largeBacking: Bool,
@@ -284,27 +293,44 @@ public struct AllocatorObjectTable: ~Copyable {
     return objects[i].large
   }
 
-  /// Free raw storage or a consumed unique object. Counted objects are freed
-  /// by the last strong release after their destroy policy runs.
-  public borrowing func free(_ ptr: UnsafeMutableRawPointer, heap: inout HeapArena) -> Bool {
-    guard let i = slotIndex(ptr), objects[i].kind == .raw || objects[i].kind == .unique,
-      objects[i].strong != 0, heap.free(ptr)
-    else { return false }
-    uncharge(i)
-    objects[i] = AllocatorObject()
-    return true
-  }
-
+  /// Free raw storage or destroy a consumed unique object. Counted objects
+  /// are freed by the last strong release after their destroy policy runs.
+  /// Unique destruction runs exactly once before the backing zeroes the bytes;
+  /// exact backing ownership is validated first so a wrong-heap failure cannot
+  /// leave a live but already-destroyed object.
   public borrowing func free(
-    _ ptr: UnsafeMutableRawPointer, heap: inout HeapArena, large: inout LargeObjectAllocator
+    _ ptr: UnsafeMutableRawPointer, heap: inout HeapArena,
+    destroy: (UnsafeMutableRawPointer) -> Void = { _ in }
   ) -> Bool {
     guard let i = slotIndex(ptr), objects[i].kind == .raw || objects[i].kind == .unique,
       objects[i].strong != 0
     else { return false }
+    if objects[i].kind == .unique {
+      guard heap.canFree(ptr) else { return false }
+      destroy(ptr)
+    }
+    guard heap.free(ptr) else { return false }
+    uncharge(i)
+    clearObject(i)
+    return true
+  }
+
+  public borrowing func free(
+    _ ptr: UnsafeMutableRawPointer, heap: inout HeapArena, large: inout LargeObjectAllocator,
+    destroy: (UnsafeMutableRawPointer) -> Void = { _ in }
+  ) -> Bool {
+    guard let i = slotIndex(ptr), objects[i].kind == .raw || objects[i].kind == .unique,
+      objects[i].strong != 0
+    else { return false }
+    if objects[i].kind == .unique {
+      let owned = objects[i].large ? large.canFree(ptr) : heap.canFree(ptr)
+      guard owned else { return false }
+      destroy(ptr)
+    }
     let freed = objects[i].large ? large.free(ptr) : heap.free(ptr)
     guard freed else { return false }
     uncharge(i)
-    objects[i] = AllocatorObject()
+    clearObject(i)
     return true
   }
 
@@ -326,12 +352,16 @@ public struct AllocatorObjectTable: ~Copyable {
     guard let i = slotIndex(ptr), objects[i].kind == .counted, objects[i].strong != 0 else {
       return .invalid
     }
-    objects[i].strong -= 1
-    guard objects[i].strong == 0 else { return .alive }
+    if objects[i].strong > 1 {
+      objects[i].strong -= 1
+      return .alive
+    }
+    guard heap.canFree(ptr) else { return .invalid }
+    objects[i].strong = 0
     destroy(ptr)
     guard heap.free(ptr) else { return .invalid }
     uncharge(i)
-    if objects[i].weak == 0 { objects[i] = AllocatorObject() }
+    if objects[i].weak == 0 { clearObject(i) }
     return .destroyed
   }
 
@@ -342,13 +372,18 @@ public struct AllocatorObjectTable: ~Copyable {
     guard let i = slotIndex(ptr), objects[i].kind == .counted, objects[i].strong != 0 else {
       return .invalid
     }
-    objects[i].strong -= 1
-    guard objects[i].strong == 0 else { return .alive }
+    if objects[i].strong > 1 {
+      objects[i].strong -= 1
+      return .alive
+    }
+    let owned = objects[i].large ? large.canFree(ptr) : heap.canFree(ptr)
+    guard owned else { return .invalid }
+    objects[i].strong = 0
     destroy(ptr)
     let freed = objects[i].large ? large.free(ptr) : heap.free(ptr)
     guard freed else { return .invalid }
     uncharge(i)
-    if objects[i].weak == 0 { objects[i] = AllocatorObject() }
+    if objects[i].weak == 0 { clearObject(i) }
     return .destroyed
   }
 
@@ -380,7 +415,7 @@ public struct AllocatorObjectTable: ~Copyable {
     else { return false }
     objects[reference.slot].weak -= 1
     if objects[reference.slot].weak == 0 && objects[reference.slot].strong == 0 {
-      objects[reference.slot] = AllocatorObject()
+      clearObject(reference.slot)
     }
     return true
   }

@@ -174,6 +174,27 @@ public struct LargeObjectAllocator: ~Copyable {
     return payload
   }
 
+  /// Validate exact ownership of an active large allocation before the
+  /// caller runs type destruction. This performs no mutation.
+  public borrowing func canFree(_ ptr: UnsafeMutableRawPointer) -> Bool {
+    let base = UInt(bitPattern: memory.baseAddress!)
+    let presented = UInt(bitPattern: ptr)
+    let value = policy == .synchronousMTE ? HeapTags.untag(presented) : presented
+    guard value >= base else { return false }
+    let displacement = Int(value - base)
+    for i in slots.indices where slots[i].active {
+      if displacement == slots[i].offset + pageSize {
+        if policy == .synchronousMTE,
+          !HeapTags.check(presented, expected: slots[i].tag, mode: .synchronousMTE)
+        {
+          return false
+        }
+        return true
+      }
+    }
+    return false
+  }
+
   public borrowing func free(_ ptr: UnsafeMutableRawPointer) -> Bool {
     let base = UInt(bitPattern: memory.baseAddress!)
     let presented = UInt(bitPattern: ptr)

@@ -13,6 +13,9 @@ public final class UdpMailbox: EndpointPayload {
   var egress: DatagramEgress
   public var receiveTimestamps = false
   public private(set) var closed = false, count = 0, bytesQueued = 0
+  /// MSG_MORE accumulation: fragments share one fixed destination and are
+  /// emitted as one datagram by the first fragment without More.
+  var corked: (destination: [UInt8], port: UInt16, payload: [UInt8])?
   /// The most recent ICMP hard error quoting this endpoint's traffic.
   /// Socket semantics: the next operation consumes it — take semantics,
   /// never a queue (RFC 1122 §4.1.3.3 asynchronous errors are merged).
@@ -45,6 +48,27 @@ public final class UdpMailbox: EndpointPayload {
     slots = .init(repeating: nil, count: packets)
   }
   func acceptsIo(object: UInt64) -> Bool { object == koid && !closed }
+
+  /// Append one cork fragment. A nil successful result means More is set
+  /// and emission is deferred; a non-nil result is the complete payload to
+  /// emit now. Destination changes or overflow reject without mutating the
+  /// accumulation, matching socket cork's single-packet meaning.
+  func applyCork(
+    destination: [UInt8], port: UInt16, chunk: [UInt8], more: Bool
+  ) -> (emit: [UInt8]?, error: UInt32) {
+    var combined = chunk
+    if let pending = corked {
+      guard pending.destination == destination, pending.port == port else { return (nil, 1) }
+      guard pending.payload.count + chunk.count <= 65527 else { return (nil, 1) }
+      combined = pending.payload + chunk
+    }
+    if more {
+      corked = (destination, port, combined)
+      return (nil, 0)
+    }
+    corked = nil
+    return (combined, 0)
+  }
   func message(at offset: Int) -> UdpMessage {
     precondition(offset >= 0 && offset < count)
     return slots[(head + offset) % slots.count]!
@@ -60,6 +84,7 @@ public final class UdpMailbox: EndpointPayload {
     closed = true
     while count != 0 { dequeue() }
     egress.clear()
+    corked = nil
   }
   /// Endpoint multicast membership mutation. The pump owns the wire-side
   /// IGMP/MLD reporting these imply; this is only the endpoint state.
