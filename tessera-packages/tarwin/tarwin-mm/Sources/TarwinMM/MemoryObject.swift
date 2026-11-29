@@ -469,6 +469,24 @@ public struct MemoryObjectSpace: ~Copyable {
     retainSwap: (Int) -> Bool,
     dropSwap: (Int) -> Bool
   ) -> MemoryObjectHandle? {
+    cloneWindow(
+      parent, offset: 0, count: nil,
+      retainCompressed: retainCompressed, dropCompressed: dropCompressed,
+      retainSwap: retainSwap, dropSwap: dropSwap)
+  }
+
+  /// Copy-on-write snapshot of the page window [offset, offset+count) of the
+  /// parent. The clone's page i aliases the parent's page offset+i under the
+  /// same copy-on-write discipline as a full clone: write faults and object
+  /// writes snapshot into private frames, shared frames are never dirtied
+  /// through either object. A nil count clones to the parent's end.
+  private func cloneWindow(
+    _ parent: MemoryObjectHandle, offset: Int, count requestedCount: Int?,
+    retainCompressed: (CompressedPage) -> Bool,
+    dropCompressed: (CompressedPage) -> Bool,
+    retainSwap: (Int) -> Bool,
+    dropSwap: (Int) -> Bool
+  ) -> MemoryObjectHandle? {
     // File-backed clones are private file mappings. Cache leases themselves
     // are not copied: doing so would hand two owners one lease token. A hole
     // in the clone names the same immutable file object and faults back
@@ -476,12 +494,21 @@ public struct MemoryObjectSpace: ~Copyable {
     // private anonymous frame.
     guard let source = objectIndex(parent),
       objects[source].kind != .physical, objects[source].kind != .contiguous,
+      offset >= 0, offset <= objects[source].pages,
       let slot = objects.indices.first(where: { objects[$0].kind == .empty }),
       objects[slot].generation != .max
     else { return nil }
-    let count = objects[source].pages
+    let count = requestedCount ?? (objects[source].pages - offset)
+    guard count >= 0, count <= objects[source].pages - offset, count <= pageCapacity
+    else { return nil }
+    // The pager faults file holes at object-relative offsets and the record
+    // carries no base file offset, so a partial window of a file object would
+    // read the wrong file region. Only a whole-object file clone is exact.
+    if fileBacked(source) {
+      guard offset == 0, count == objects[source].pages else { return nil }
+    }
     for page in 0..<count {
-      var sourceEntry = entries[entryIndex(source, page: page)]
+      var sourceEntry = entries[entryIndex(source, page: offset + page)]
       let destination = entryIndex(slot, page: page)
       entries[destination] = MemoryObjectPage()
       if sourceEntry.filePins != 0 {
@@ -576,6 +603,21 @@ public struct MemoryObjectSpace: ~Copyable {
       retainSwap: { ledger.retainSlot($0) },
       dropSwap: { ledger.retire($0) }
     )
+  }
+
+  /// Copy-on-write slice of the page window [offset, offset+count): the
+  /// LibTessera SliceOptions.CopyOnWrite snapshot. Shared-window slices are
+  /// not this operation — they alias without copy-on-write and the write
+  /// path never silently drops that discipline. This entry point fails
+  /// closed on compressed or swapped pages exactly like plain clone; the
+  /// pool/ledger-aware composition wires its own call when it owns them.
+  public borrowing func sliceCopyOnWrite(
+    _ parent: MemoryObjectHandle, offset: Int, count: Int
+  ) -> MemoryObjectHandle? {
+    cloneWindow(
+      parent, offset: offset, count: count,
+      retainCompressed: { _ in false }, dropCompressed: { _ in false },
+      retainSwap: { _ in false }, dropSwap: { _ in false })
   }
 
   private func touch(_ page: Int) {
