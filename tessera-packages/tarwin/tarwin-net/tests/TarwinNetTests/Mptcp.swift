@@ -32,7 +32,7 @@ final class MptcpTests: XCTestCase {
     let c = MpCapable(
       version: 1, flags: MpCapable.flagChecksum | MpCapable.flagHmacSha256,
       senderKey: 0x1111_2222_3333_4444, receiverKey: 0xaaaa_bbbb_cccc_dddd,
-      dataLevelLength: 1000)
+      dataLevelLength: 1000, dataChecksum: 0x4a5b)
     let synAck = MpCapable.decode(c.encode(role: .synAck, checksum: false)[...])
     XCTAssertEqual(synAck?.senderKey, 0x1111_2222_3333_4444)
     XCTAssertNil(synAck?.receiverKey)
@@ -41,6 +41,7 @@ final class MptcpTests: XCTestCase {
     XCTAssertEqual(ack?.receiverKey, 0xaaaa_bbbb_cccc_dddd)
     let withData = MpCapable.decode(c.encode(role: .ackWithData, checksum: true)[...])
     XCTAssertEqual(withData?.dataLevelLength, 1000)
+    XCTAssertEqual(withData?.dataChecksum, 0x4a5b)
   }
 
   func testCapableDecodeRejectsWireViolations() {

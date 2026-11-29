@@ -725,13 +725,49 @@ public struct TcpConnection: ~Copyable {
     for opt in p.options.multipath where [3, 4, 5, 6, 7].contains(opt.subtype) {
       mpControlEvents.append((subtype: opt.subtype, body: Array(opt.body)))
     }
-    guard let mp = p.options.multipath.first(where: { $0.subtype == 2 }) else { return }
-    guard let dss = DssOption.decode(mp.body, checksumNegotiated: mpChecksum) else {
-      if let wrong = DssOption.decode(mp.body, checksumNegotiated: !mpChecksum),
-        wrong.dataSequence != nil
-      {
-        multipathProtocolResetPending = true
+    let dss: DssOption
+    let flags: UInt8
+    let initialCapable: Bool
+    if let mp = p.options.multipath.first(where: { $0.subtype == 2 }) {
+      guard let decoded = DssOption.decode(mp.body, checksumNegotiated: mpChecksum) else {
+        if let wrong = DssOption.decode(mp.body, checksumNegotiated: !mpChecksum),
+          wrong.dataSequence != nil
+        {
+          multipathProtocolResetPending = true
+        }
+        return
       }
+      dss = decoded
+      flags = mp.body.count > 1 ? mp.body[mp.body.index(mp.body.startIndex, offsetBy: 1)] : 0
+      initialCapable = false
+    } else if let option = p.options.multipath.first(where: { $0.subtype == 0 }),
+      !p.payload.isEmpty
+    {
+      guard let capable = MpCapable.decode(option.body),
+        mpPassive?.verifiesRepeatedAck(capable) == true,
+        let length = capable.dataLevelLength
+      else {
+        mpSegmentRejected = true
+        return
+      }
+      guard (capable.dataChecksum != nil) == mpChecksum else {
+        multipathProtocolResetPending = true
+        return
+      }
+      // Until mapping-spanning reassembly is available, do not TCP-ACK
+      // a partial first-data mapping or associate it with the wrong bytes.
+      guard p.sequence == mpRecvBase, Int(length) == p.payload.count,
+        Int(length) <= Int(rx.acknowledgement.window)
+      else {
+        mpSegmentRejected = true
+        return
+      }
+      dss = DssOption(
+        dataAck: nil, dataSequence: mpRecvIdsn &+ 1, subflowSequence: 1,
+        dataLevelLength: length, checksum: capable.dataChecksum, dataFin: false)
+      flags = DssOption.flagDsn64
+      initialCapable = true
+    } else {
       return
     }
     // RFC 8684 §3.3.1: a checksum mismatch means middlebox corruption —
@@ -742,9 +778,8 @@ public struct TcpConnection: ~Copyable {
     if mpChecksum, let dsn = dss.dataSequence, let ssn = dss.subflowSequence,
       let length = dss.dataLevelLength, let wired = dss.checksum
     {
-      let flags0 = mp.body.count > 1 ? mp.body[mp.body.index(mp.body.startIndex, offsetBy: 1)] : 0
       let fullDsn =
-        flags0 & DssOption.flagDsn64 != 0
+        flags & DssOption.flagDsn64 != 0
         ? dsn : expandDss32(dsn, reference: mpDataAckOverride ?? mpRecvTip)
       let expect = mpDssChecksum(
         dsn: fullDsn, subflowSequence: ssn, dataLevelLength: length, payload: Array(p.payload))
@@ -756,7 +791,6 @@ public struct TcpConnection: ~Copyable {
     }
     // Widths come from the flags octet; 32-bit values widen against the
     // positions they acknowledge or map.
-    let flags = mp.body.count > 1 ? mp.body[mp.body.index(mp.body.startIndex, offsetBy: 1)] : 0
     if let ack = dss.dataAck {
       let full = flags & DssOption.flagAck64 != 0 ? ack : expandDss32(ack, reference: mpSendAcked)
       if mpExternalMappings {
@@ -788,7 +822,7 @@ public struct TcpConnection: ~Copyable {
     guard ssn == p.sequence &- mpRecvBase &+ 1 else { return }
     let fullDsn = flags & DssOption.flagDsn64 != 0 ? dsn : expandDss32(dsn, reference: mpRecvTip)
     guard UInt32(truncatingIfNeeded: fullDsn &- mpRecvIdsn &- 1) == ssn &- 1 else { return }
-    guard dss.dataLevelLength != nil else { return }
+    guard let length = dss.dataLevelLength else { return }
     // The connection plane ingests only bytes the subflow accepted in
     // order: drops, PAWS rejects and overlaps never data-acknowledge.
     guard delta(p.sequence, rx.acknowledgement.next) == 0 else { return }
@@ -807,6 +841,11 @@ public struct TcpConnection: ~Copyable {
     }
     mpPlane = copy
     mpRecvTip = copy.dataAck
+    if initialCapable {
+      // Listener promotion processes this segment before session adoption.
+      // Retain its mapping so the new session can take over the bytes.
+      mpInbound.append((dsn: fullDsn, ssn: ssn, length: length, fin: false))
+    }
   }
 
   /// Negotiated multipath state, nil when the endpoint never asked.
@@ -918,6 +957,9 @@ public struct TcpConnection: ~Copyable {
   /// No later payload on this subflow is trustworthy after a checksum
   /// failure; fallback or subflow teardown must settle it first.
   private var mpChecksumFailed = false
+  /// A malformed or not-yet-complete MP_CAPABLE mapping must not advance
+  /// the subflow receive sequence.
+  private var mpSegmentRejected = false
   /// The peer supplied or omitted a DSS checksum contrary to negotiation.
   /// No subsequent data may be accepted before the required RST is sent.
   private(set) var multipathProtocolResetPending = false
@@ -1545,8 +1587,10 @@ public struct TcpConnection: ~Copyable {
       recent = stamp
       recentAt = now
     }
+    mpSegmentRejected = false
     if !mpChecksumFailed || len == 0 { inputDss(p) }
     if multipathProtocolResetPending { return true }
+    if mpSegmentRejected { ackPending = true; return true }
     // Fallback detection facts (RFC 8684 §3.7): an acknowledgment of new
     // data that carried no DSS is evidence of a middlebox stripping
     // options — but only the session composition can judge, so the facts

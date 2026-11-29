@@ -545,6 +545,23 @@ final class MemoryObjectTests: XCTestCase {
     XCTAssertEqual(call(kernel, process, TarwinCall.memorySlice, [parent, 0, page, 2]).code, 1)
   }
 
+  func testReserveFindsExactAlignedHoles() throws {
+    let kernel = try boot()
+    defer { kernel.shutdown() }
+    let process = kernel.createKernelProcess(name: "memory-aligned-reserve")
+    let base = UInt64(1) << 43
+    XCTAssertEqual(call(kernel, process, TarwinCall.memoryReserve, [page, page, base + page]).first,
+      base + page)
+    XCTAssertEqual(call(kernel, process, TarwinCall.memoryReserve, [page, page, base + 3 * page]).first,
+      base + 3 * page)
+    let first = call(kernel, process, TarwinCall.memoryReserve, [page, 2 * page, base])
+    let second = call(kernel, process, TarwinCall.memoryReserve, [page, 2 * page, base])
+    XCTAssertEqual(first.code, 0)
+    XCTAssertEqual(first.first, base)
+    XCTAssertEqual(second.code, 0)
+    XCTAssertEqual(second.first, base + 2 * page)
+  }
+
   func testReserveQueryUnmapLifecycle() throws {
     let kernel = try boot()
     defer { kernel.shutdown() }

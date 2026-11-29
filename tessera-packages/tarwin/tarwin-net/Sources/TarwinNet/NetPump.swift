@@ -435,6 +435,11 @@ public final class NetPump {
     box.pipe.addSubflow(subflow, mss: mss, first: subflow == 1)
     box.subflows.append((subflow: subflow, connection: id))
     connectionSession[id] = (session: session, subflow: subflow)
+    // A listener may have accepted MP_CAPABLE and first data together,
+    // before the session existed. Transfer that pending mapping now.
+    _ = table.withConnection(id) { conn in
+      box.pipe.input(subflow: subflow, connection: &conn)
+    }
     return true
   }
 

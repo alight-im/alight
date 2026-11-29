@@ -62,8 +62,7 @@ private struct MeasurementBuffer: ByteBuffer {
   label: StaticString
 ) -> Bool {
   guard !state.stopped else { return false }
-  guard !archive.isEmpty, archive.count <= Int.max - 72,
-    UInt64(archive.count) <= UInt64.max >> 3
+  guard validMeasurementInput(archive)
   else {
     state.stopped = true
     return false

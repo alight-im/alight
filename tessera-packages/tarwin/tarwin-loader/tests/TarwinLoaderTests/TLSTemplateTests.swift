@@ -60,6 +60,11 @@ final class TLSTemplateTests: XCTestCase {
     file[64..<120] = file[120..<176]
     XCTAssertNil(inspect(), "duplicate TLS headers")
     put(0, at: 64, count: 4)
+    put(0, at: header + 48, count: 8)
+    guard case .template(let unaligned) = try XCTUnwrap(inspect()) else {
+      return XCTFail("expected unaligned TLS template")
+    }
+    XCTAssertEqual(unaligned.alignment, 1)
     put(3, at: header + 48, count: 8)
     XCTAssertNil(inspect(), "invalid block alignment")
     put(16, at: header + 48, count: 8)
