@@ -63,6 +63,15 @@ public struct FirmwareRegion {
     default: return 1
     }
   }
+
+  /// Memory whose published kind may hold firmware-table bytes without
+  /// becoming usable or another handoff object. Read-protected memory is not
+  /// readable backing however the map classifies it.
+  var firmwareTableBacking: Bool {
+    guard attributes & 0x2000 == 0 else { return false }
+    let kind = bootMapKind(afterExit: false)
+    return kind == 1 || kind == 3 || kind == 4 || kind == 5 || kind == 6
+  }
 }
 
 private func sift(

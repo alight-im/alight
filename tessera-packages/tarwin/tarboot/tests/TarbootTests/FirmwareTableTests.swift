@@ -152,6 +152,40 @@ import Testing
   }
 }
 
+@Test func firmwareTreeCoverageMayCrossAdjacentBackingDescriptors() {
+  let length = 8192
+  let memory = UnsafeMutableRawPointer.allocate(byteCount: length, alignment: 4096)
+  defer { memory.deallocate() }
+  memory.initializeMemory(as: UInt8.self, repeating: 0, count: length)
+  let bytes = UnsafeMutableRawBufferPointer(start: memory, count: 72)
+  func put(_ value: UInt32, at offset: Int) {
+    for i in 0..<4 { bytes[offset + i] = UInt8(truncatingIfNeeded: value >> (24 - 8 * i)) }
+  }
+  put(0xd00d_feed, at: 0)
+  put(UInt32(length), at: 4)
+  put(56, at: 8)
+  put(72, at: 12)
+  put(40, at: 16)
+  put(17, at: 20)
+  put(16, at: 24)
+  put(16, at: 36)
+  put(1, at: 56)
+  put(2, at: 64)
+  put(9, at: 68)
+  let base = UInt64(UInt(bitPattern: memory))
+  let locations = FirmwareTableLocations(rsdp: 0, deviceTree: base, finalEvents: 0)
+  func inspect(_ secondBase: UInt64, secondType: UInt32) -> Bool {
+    let regions = [
+      FirmwareRegion(base: base, length: 4096, type: 0, attributes: 8),
+      FirmwareRegion(base: secondBase, length: 4096, type: secondType, attributes: 8),
+    ]
+    return regions.withUnsafeBufferPointer { inspectFirmwareTables(locations, in: $0)?.treeBytes == UInt64(length) }
+  }
+  #expect(inspect(base + 4096, secondType: 4))
+  #expect(!inspect(base + 4096, secondType: 7))
+  #expect(!inspect(base + 8192, secondType: 4))
+}
+
 @Test func acpiDiscoveryAcceptsMoreThan4096Entries() {
   let count = 4097
   let xsdt = 40

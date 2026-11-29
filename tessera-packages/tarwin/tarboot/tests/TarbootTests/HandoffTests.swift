@@ -237,6 +237,7 @@ private func record(_ base: UInt64, _ length: UInt64, type: UInt32, attrs: UInt6
 
   func regions(logSecondType: UInt32, logSecondBase: UInt64) -> [FirmwareRegion] {
     [
+      record(p, p, type: 0),
       record(handoffBase, 2 * p, type: 2),
       record(archiveBase, p, type: 2),
       record(kernelBase, p, type: 2),
@@ -269,6 +270,101 @@ private func record(_ base: UInt64, _ length: UInt64, type: UInt32, attrs: UInt6
     #expect(write(variant) == nil)
     #expect(Array(UnsafeRawBufferPointer(handoffMemory)) == before)
   }
+}
+
+@Test func completeHandoffKeepsNamedPhysicalObjectsDisjointAndBacked() {
+  let handoffMemory = UnsafeMutableRawBufferPointer.allocate(byteCount: 8192, alignment: 4096)
+  let archiveMemory = UnsafeMutableRawBufferPointer.allocate(byteCount: 4096, alignment: 4096)
+  let kernelMemory = UnsafeMutableRawBufferPointer.allocate(byteCount: 4096, alignment: 4096)
+  defer {
+    handoffMemory.deallocate()
+    archiveMemory.deallocate()
+    kernelMemory.deallocate()
+  }
+  let handoffBase = UInt64(UInt(bitPattern: handoffMemory.baseAddress!))
+  let archiveBase = UInt64(UInt(bitPattern: archiveMemory.baseAddress!))
+  let kernelBase = UInt64(UInt(bitPattern: kernelMemory.baseAddress!))
+  let p = UInt64(4096)
+  let logBase = 4 * p + 16
+
+  var info = emptyBootInfo()
+  info.year = 26
+  info.month = 11
+  info.week = 1
+  // The RSDP prefix deliberately crosses from the first backing descriptor
+  // into the adjacent second one. The device-tree prefix begins after it in
+  // the same backing extent, with no byte shared.
+  info.rsdp = 2 * p - 32
+  info.deviceTree = 2 * p + 8
+  info.uefiTable = 3 * p + 8
+  info.framebuffer = 6 * p
+  info.width = 2
+  info.height = 2
+  info.stride = 2
+  info.format = 0
+  info.kernelVirtual = 0xffff_8000_0000_0000
+  info.kernelPhysical = kernelBase
+  info.logAddress = logBase
+  info.logSize = 2 * p - 32
+
+  func regions(framebufferUsable: Bool = false) -> [FirmwareRegion] {
+    var input = [
+      record(p, p, type: 0),
+      record(2 * p, p, type: 9),
+      record(3 * p, p, type: 6),
+      record(4 * p, p, type: 4),
+      record(5 * p, p, type: 4),
+      record(handoffBase, 2 * p, type: 2),
+      record(archiveBase, p, type: 2),
+      record(kernelBase, p, type: 2),
+    ]
+    if framebufferUsable { input.append(record(6 * p, p, type: 7)) }
+    return input.sorted { $0.base < $1.base }
+  }
+  func write(_ input: [FirmwareRegion], _ bootInfo: BootInfo) -> WrittenHandoff? {
+    input.withUnsafeBufferPointer { regions in
+      writeCompleteHandoff(
+        bootInfo,
+        regions: regions,
+        handoffMemory: handoffMemory,
+        handoffPhysicalBase: handoffBase,
+        archive: LoaderExtent(base: archiveBase, length: p, kind: 7),
+        archiveBytes: 1,
+        kernel: LoaderExtent(base: kernelBase, length: p, kind: 1))
+    }
+  }
+  func refused(_ input: [FirmwareRegion], _ bootInfo: BootInfo) -> Bool {
+    for index in handoffMemory.indices { handoffMemory[index] = 0xa5 }
+    let before = Array(UnsafeRawBufferPointer(handoffMemory))
+    let result = write(input, bootInfo)
+    return result == nil && Array(UnsafeRawBufferPointer(handoffMemory)) == before
+  }
+
+  for index in handoffMemory.indices { handoffMemory[index] = 0xa5 }
+  #expect(write(regions(), info) != nil)
+
+  var unaligned = info
+  unaligned.rsdp += 1
+  #expect(refused(regions(), unaligned))
+
+  var usableBacking = regions()
+  for index in usableBacking.indices where usableBacking[index].base == 2 * p {
+    usableBacking[index] = record(2 * p, p, type: 7)
+  }
+  #expect(refused(usableBacking, info))
+
+  var overlappingTable = info
+  overlappingTable.uefiTable = handoffBase + 8
+  #expect(refused(regions(), overlappingTable))
+
+  var overlappingFramebuffer = info
+  overlappingFramebuffer.framebuffer = logBase
+  #expect(refused(regions(), overlappingFramebuffer))
+  #expect(refused(regions(framebufferUsable: true), info))
+
+  var absentFramebuffer = info
+  absentFramebuffer.framebuffer = 0
+  #expect(refused(regions(), absentFramebuffer))
 }
 
 @Test func handoffReaderChecksEveryDescriptorAndExternalOwner() {
