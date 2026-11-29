@@ -805,3 +805,132 @@ private func withFileMemorySpace(
     }
   }
 }
+
+@Test func sharedFileSliceUsesParentPagerWindow() {
+  withFileMemorySpace { space in
+    var pager = MockFilePager(fileBytes: [UInt8](repeating: 0, count: 8192))
+    pager.fileBytes[4096] = 66
+    defer { pager.deallocateFrames() }
+    let pin: FilePagePin = { object, offset, validBytes, pageSize, write in
+      pager.pin(
+        object: object, offset: offset, validBytes: validBytes, pageSize: pageSize, write: write)
+    }
+    let unpin: FilePageUnpin = { token, dirty in pager.unpin(token, dirty) }
+    let upgrade: FilePageUpgrade = { token in pager.upgrade(token) }
+
+    guard let file = space.create(kind: .file, pages: 2, fileObject: 7, fileSize: 8192),
+      let slice = space.sliceShared(file, offset: 1, count: 1)
+    else {
+      Issue.record("shared file slice setup")
+      return
+    }
+
+    var compressedBytes = [UInt8](repeating: 0, count: 4096)
+    var compressedSlots = [CompressedSlot](repeating: .init(), count: 2)
+    var swapSlots = [SwapSlot](repeating: SwapSlot(), count: 2)
+    let keyMemory = UnsafeMutablePointer<UInt8>.allocate(capacity: 32)
+    let nonceMemory = UnsafeMutablePointer<UInt8>.allocate(capacity: 24)
+    let scratchMemory = UnsafeMutablePointer<UInt8>.allocate(capacity: 4224)
+    let secondScratchMemory = UnsafeMutablePointer<UInt8>.allocate(capacity: 4224)
+    defer {
+      keyMemory.deallocate()
+      nonceMemory.deallocate()
+      scratchMemory.deallocate()
+      secondScratchMemory.deallocate()
+    }
+    let keyBuffer = UnsafeMutableBufferPointer(start: keyMemory, count: 32)
+    let nonceScratch = UnsafeMutableBufferPointer(start: nonceMemory, count: 24)
+    guard let swapKey = BootSwapKey(key: keyBuffer) else {
+      Issue.record("swap key")
+      return
+    }
+    compressedBytes.withUnsafeMutableBufferPointer { poolStorage in
+      compressedSlots.withUnsafeMutableBufferPointer { slotBuffer in
+        swapSlots.withUnsafeMutableBufferPointer { swapSlotBuffer in
+          guard var pool = CompressedSegment(identity: 79, storage: poolStorage, slots: slotBuffer)
+          else {
+            Issue.record("pool")
+            return
+          }
+          var ledger = SwapLedger(slots: swapSlotBuffer)
+          let scratch = UnsafeMutableBufferPointer(start: scratchMemory, count: 4224)
+          let secondScratch = UnsafeMutableBufferPointer(start: secondScratchMemory, count: 4224)
+          let swapImage = [UInt8](repeating: 0, count: 4096)
+
+          // Slice page zero is parent page one: the file pager receives the
+          // parent object identity and parent-relative file offset.
+          let readFault = swapImage.withUnsafeBufferPointer { image in
+            space.resolveFault(
+              slice, page: 0, writable: false, frameScratch: scratch,
+              compressedPool: &pool, ledger: &ledger, key: swapKey,
+              swapInput: { _ in UnsafeRawBufferPointer(image) },
+              compressedScratch: secondScratch, nonceScratch: nonceScratch,
+              pinFilePage: pin, unpinFilePage: unpin, upgradeFilePage: upgrade)
+          }
+          #expect(readFault == .mapReadOnly)
+          var byte: UInt8 = 0
+          let initialRead = withUnsafeMutableBytes(of: &byte) { output in
+            space.read(slice, offset: 0, into: output)
+          }
+          #expect(initialRead)
+          #expect(byte == 66)
+
+          // A write fault through the slice also upgrades the parent's lease
+          // in place; it never release-plus-repins or misses the backing object.
+          let writeFault = swapImage.withUnsafeBufferPointer { image in
+            space.resolveFault(
+              slice, page: 0, writable: true, frameScratch: scratch,
+              compressedPool: &pool, ledger: &ledger, key: swapKey,
+              swapInput: { _ in UnsafeRawBufferPointer(image) },
+              compressedScratch: secondScratch, nonceScratch: nonceScratch,
+              pinFilePage: pin, unpinFilePage: unpin, upgradeFilePage: upgrade)
+          }
+          #expect(writeFault == .mapWritable)
+
+          // A write through the slice dirties the shared file-cache frame.
+          // The parent observes the same byte.
+          var written: UInt8 = 81
+          let writeThroughSlice = withUnsafeBytes(of: &written) { input in
+            swapImage.withUnsafeBufferPointer { image in
+              space.write(
+                slice, offset: 0, from: input, frameScratch: scratch,
+                compressedPool: &pool, ledger: &ledger, key: swapKey,
+                swapInput: { _ in UnsafeRawBufferPointer(image) },
+                compressedScratch: secondScratch, nonceScratch: nonceScratch,
+                pinFilePage: pin, unpinFilePage: unpin, upgradeFilePage: upgrade)
+            }
+          }
+          byte = 0
+          let parentRead = withUnsafeMutableBytes(of: &byte) { output in
+            space.read(file, offset: 4096, into: output)
+          }
+          #expect(writeThroughSlice)
+          #expect(parentRead)
+          #expect(byte == 81)
+
+          // File pins also belong to the view that took them. The parent
+          // cannot release the slice's wiring, and neither object can be
+          // destroyed until that exact owner unpins it.
+          let slicePin = space.pin(slice, pageRange: 0..<1)
+          let pinnedSliceDestroy = space.destroy(slice)
+          let parentStealsPin = space.unpin(file, pageRange: 1..<2)
+          let pinnedFileDestroy = space.destroy(file, unpinFilePage: unpin)
+          let sliceUnpin = space.unpin(slice, pageRange: 0..<1)
+          #expect(slicePin)
+          #expect(!pinnedSliceDestroy)
+          #expect(!parentStealsPin)
+          #expect(!pinnedFileDestroy)
+          #expect(sliceUnpin)
+
+          // The slice owns no lease. Destroying it releases only its object
+          // lifetime reference; the parent later unpins the dirty lease once.
+          let sliceDestroy = space.destroy(slice)
+          let fileDestroy = space.destroy(file, unpinFilePage: unpin)
+          #expect(sliceDestroy)
+          #expect(fileDestroy)
+          #expect(pager.fileBytes[4096] == 81)
+        }
+      }
+    }
+  }
+}

@@ -246,9 +246,54 @@ final class MemoryCallTests: XCTestCase {
     XCTAssertEqual(unmapped.status, 0)
     let freePolicy = invoke(&provider, TarwinCall.memorySetCachePolicy, [handle, 0])
     XCTAssertEqual(freePolicy.status, 0)
-    // Shared-window slices stay honestly unsupported; CopyOnWrite works.
+    // Shared-window slices use write-through aliasing; CopyOnWrite remains a snapshot.
     let shared = invoke(&provider, TarwinCall.memorySlice, [handle, 0, 4096, 0])
-    XCTAssertEqual(shared.status, syscallStatus(10, 1))
+    XCTAssertEqual(shared.status, 0)
+  }
+
+  func testSharedSliceAliasesParentWindow() {
+    let storage = HarnessStorage()
+    guard let context = storage.makeContext() else {
+      XCTFail("context")
+      return
+    }
+    var provider = MemorySyncCalls(context)
+    let created = invoke(&provider, TarwinCall.memoryCreate, [4 * 4096, 0])
+    XCTAssertEqual(created.status, 0)
+    let parent = created.first
+    let sliced = invoke(&provider, TarwinCall.memorySlice, [parent, 4096, 2 * 4096, 0])
+    XCTAssertEqual(sliced.status, 0)
+    let child = sliced.first
+    XCTAssertNotEqual(child, parent)
+
+    // Writes through the shared child are writes through the parent window.
+    context.flatMemoryBox.bytes[0x100] = 42
+    let childWrite = invoke(&provider, TarwinCall.memoryWrite, [child, 0, 0x100, 1])
+    XCTAssertEqual(childWrite.status, 0)
+    let parentRead = invoke(&provider, TarwinCall.memoryRead, [parent, 4096, 0x200, 1])
+    XCTAssertEqual(parentRead.status, 0)
+    XCTAssertEqual(context.flatMemoryBox.bytes[0x200], 42)
+
+    // Writes through the parent are visible in the child.
+    context.flatMemoryBox.bytes[0x108] = 99
+    let parentWrite = invoke(&provider, TarwinCall.memoryWrite, [parent, 2 * 4096, 0x108, 1])
+    XCTAssertEqual(parentWrite.status, 0)
+    let childRead = invoke(&provider, TarwinCall.memoryRead, [child, 4096, 0x208, 1])
+    XCTAssertEqual(childRead.status, 0)
+    XCTAssertEqual(context.flatMemoryBox.bytes[0x208], 99)
+
+    // Address-range commit/decommit through a mapping of the child writes
+    // through to the parent window as well.
+    let floor = UInt64(1) << 43
+    let mapped = invoke(&provider, TarwinCall.memoryMap, [child, 0, 2 * 4096, 3, 0, floor])
+    XCTAssertEqual(mapped.status, 0)
+    let committed = invoke(&provider, TarwinCall.memoryCommit, [floor, 2 * 4096])
+    XCTAssertEqual(committed.status, 0)
+    let decommitted = invoke(&provider, TarwinCall.memoryDecommit, [floor, 4096])
+    XCTAssertEqual(decommitted.status, 0)
+    let parentReadZero = invoke(&provider, TarwinCall.memoryRead, [parent, 4096, 0x210, 1])
+    XCTAssertEqual(parentReadZero.status, 0)
+    XCTAssertEqual(context.flatMemoryBox.bytes[0x210], 0)
   }
 
   func testCopyOnWriteSliceSnapshotsWindow() {
@@ -317,5 +362,15 @@ final class MemoryCallTests: XCTestCase {
     // A hole in coverage is NotFound.
     let hole = invoke(&provider, TarwinCall.memoryCommit, [floor2 + 0x8000, 4096])
     XCTAssertEqual(hole.status, syscallStatus(20, 1))
+
+    // A slice inherits the parent's NoCommit contract; the new handle is not
+    // a way to pre-commit memory the parent reserved for first-touch use.
+    let sliced = invoke(&provider, TarwinCall.memorySlice, [noCommitHandle, 0, 4096, 0])
+    XCTAssertEqual(sliced.status, 0)
+    let floor3 = floor + 0x20000
+    let mappedSlice = invoke(&provider, TarwinCall.memoryMap, [sliced.first, 0, 4096, 3, 0, floor3])
+    XCTAssertEqual(mappedSlice.status, 0)
+    let sliceCommit = invoke(&provider, TarwinCall.memoryCommit, [floor3, 4096])
+    XCTAssertEqual(sliceCommit.status, syscallStatus(23, 1))
   }
 }

@@ -2053,3 +2053,281 @@ private func withMemorySpace(
     }
   }
 }
+
+
+@Test func sharedSlicesWriteThroughAliasHolesAndLifetime() {
+  withMemorySpace { space in
+    guard let parent = space.create(kind: .anonymous, pages: 3),
+      let slice = space.sliceShared(parent, offset: 1, count: 2)
+    else {
+      Issue.record("create shared slice")
+      return
+    }
+    let inputMemory = UnsafeMutablePointer<UInt8>.allocate(capacity: 1)
+    let outputMemory = UnsafeMutablePointer<UInt8>.allocate(capacity: 1)
+    defer {
+      inputMemory.deallocate()
+      outputMemory.deallocate()
+    }
+    let input = UnsafeRawBufferPointer(start: inputMemory, count: 1)
+    let output = UnsafeMutableRawBufferPointer(start: outputMemory, count: 1)
+
+    // A write through the slice materializes the parent's demand-zero hole;
+    // both views then read the same byte.
+    inputMemory[0] = 0x41
+    let childWrite = space.write(slice, offset: 0, from: input)
+    let parentRead = space.read(parent, offset: 4096, into: output)
+    #expect(childWrite)
+    #expect(parentRead)
+    #expect(outputMemory[0] == 0x41)
+
+    // A write through the parent is visible through the aliased slice page.
+    inputMemory[0] = 0x62
+    let parentWrite = space.write(parent, offset: 2 * 4096, from: input)
+    let childRead = space.read(slice, offset: 4096, into: output)
+    #expect(parentWrite)
+    #expect(childRead)
+    #expect(outputMemory[0] == 0x62)
+
+    // The parent cannot be finalized or resized underneath live aliases.
+    let earlyParentDestroy = space.destroy(parent)
+    let aliasedResize = space.resize(parent, pages: 1)
+    #expect(!earlyParentDestroy)
+    #expect(!aliasedResize)
+    let sliceDestroy = space.destroy(slice)
+    let parentDestroy = space.destroy(parent)
+    #expect(sliceDestroy)
+    #expect(parentDestroy)
+  }
+}
+
+@Test func sharedSlicePinsBelongToTheirOwningView() {
+  withMemorySpace { space in
+    guard let parent = space.create(kind: .anonymous, pages: 1),
+      let slice = space.sliceShared(parent, offset: 0, count: 1)
+    else {
+      Issue.record("create shared slice")
+      return
+    }
+    let committed = space.commit(parent, pageRange: 0..<1)
+    #expect(committed)
+
+    // A parent pin is not the slice's pin.
+    let parentPin = space.pin(parent, pageRange: 0..<1)
+    let sliceStealsParentPin = space.unpin(slice, pageRange: 0..<1)
+    let parentUnpin = space.unpin(parent, pageRange: 0..<1)
+    #expect(parentPin)
+    #expect(!sliceStealsParentPin)
+    #expect(parentUnpin)
+
+    // A slice pin wires the same frame but is owned by the slice: neither the
+    // parent nor destruction of the slice may release or bypass that wiring.
+    let slicePin = space.pin(slice, pageRange: 0..<1)
+    let parentStealsSlicePin = space.unpin(parent, pageRange: 0..<1)
+    let pinnedSliceDestroy = space.destroy(slice)
+    let sliceUnpin = space.unpin(slice, pageRange: 0..<1)
+    let sliceDestroy = space.destroy(slice)
+    let parentDestroy = space.destroy(parent)
+    #expect(slicePin)
+    #expect(!parentStealsSlicePin)
+    #expect(!pinnedSliceDestroy)
+    #expect(sliceUnpin)
+    #expect(sliceDestroy)
+    #expect(parentDestroy)
+  }
+}
+
+@Test func nestedSharedSlicesFlattenToUltimateParent() {
+  withMemorySpace { space in
+    guard let parent = space.create(kind: .anonymous, pages: 3),
+      let slice = space.sliceShared(parent, offset: 1, count: 2),
+      let nested = space.sliceShared(slice, offset: 0, count: 2)
+    else {
+      Issue.record("create nested shared slices")
+      return
+    }
+    let inputMemory = UnsafeMutablePointer<UInt8>.allocate(capacity: 1)
+    let outputMemory = UnsafeMutablePointer<UInt8>.allocate(capacity: 1)
+    defer {
+      inputMemory.deallocate()
+      outputMemory.deallocate()
+    }
+    let input = UnsafeRawBufferPointer(start: inputMemory, count: 1)
+    let output = UnsafeMutableRawBufferPointer(start: outputMemory, count: 1)
+
+    // Destroying the intermediate window must not break the nested window:
+    // nested entries target the ultimate parent, never the intermediate slice.
+    let sliceDestroy = space.destroy(slice)
+    inputMemory[0] = 0x51
+    let nestedWrite = space.write(nested, offset: 4096, from: input)
+    let parentRead = space.read(parent, offset: 2 * 4096, into: output)
+    #expect(sliceDestroy)
+    #expect(nestedWrite)
+    #expect(parentRead)
+    #expect(outputMemory[0] == 0x51)
+
+    let parentDestroyEarly = space.destroy(parent)
+    let nestedDestroy = space.destroy(nested)
+    let parentDestroy = space.destroy(parent)
+    #expect(!parentDestroyEarly)
+    #expect(nestedDestroy)
+    #expect(parentDestroy)
+  }
+}
+
+@Test func sharedSliceFollowsCopyOnWriteRetargeting() {
+  withMemorySpace { space in
+    guard let source = space.create(kind: .anonymous, pages: 1) else {
+      Issue.record("create source")
+      return
+    }
+    let inputMemory = UnsafeMutablePointer<UInt8>.allocate(capacity: 1)
+    let outputMemory = UnsafeMutablePointer<UInt8>.allocate(capacity: 1)
+    defer {
+      inputMemory.deallocate()
+      outputMemory.deallocate()
+    }
+    let input = UnsafeRawBufferPointer(start: inputMemory, count: 1)
+    let output = UnsafeMutableRawBufferPointer(start: outputMemory, count: 1)
+    inputMemory[0] = 0x41
+    let initialWrite = space.write(source, offset: 0, from: input)
+    guard initialWrite, let cow = space.clone(source),
+      let shared = space.sliceShared(cow, offset: 0, count: 1)
+    else {
+      Issue.record("create copy-on-write shared slice")
+      return
+    }
+
+    // The write through the shared window copies the clone's backing entry.
+    // The alias follows that retargeted entry while the source keeps the old frame.
+    inputMemory[0] = 0x62
+    let sharedWrite = space.write(shared, offset: 0, from: input)
+    outputMemory[0] = 0
+    let sourceRead = space.read(source, offset: 0, into: output)
+    #expect(sharedWrite)
+    #expect(sourceRead)
+    #expect(outputMemory[0] == 0x41)
+    outputMemory[0] = 0
+    let sharedRead = space.read(shared, offset: 0, into: output)
+    #expect(sharedRead)
+    #expect(outputMemory[0] == 0x62)
+
+    // Source copy-on-write does not overwrite the clone's now-private frame.
+    inputMemory[0] = 0x43
+    let sourceWrite = space.write(source, offset: 0, from: input)
+    outputMemory[0] = 0
+    let sharedReadAfterSourceWrite = space.read(shared, offset: 0, into: output)
+    #expect(sourceWrite)
+    #expect(sharedReadAfterSourceWrite)
+    #expect(outputMemory[0] == 0x62)
+
+    let sharedDestroy = space.destroy(shared)
+    let cowDestroy = space.destroy(cow)
+    let sourceDestroy = space.destroy(source)
+    #expect(sharedDestroy && cowDestroy && sourceDestroy)
+  }
+}
+
+@Test func sharedSliceCommitAndDecommitWriteThrough() {
+  withMemorySpace { space in
+    guard let parent = space.create(kind: .anonymous, pages: 1),
+      let slice = space.sliceShared(parent, offset: 0, count: 1)
+    else {
+      Issue.record("create shared slice")
+      return
+    }
+    let inputMemory = UnsafeMutablePointer<UInt8>.allocate(capacity: 1)
+    let outputMemory = UnsafeMutablePointer<UInt8>.allocate(capacity: 1)
+    defer {
+      inputMemory.deallocate()
+      outputMemory.deallocate()
+    }
+    let input = UnsafeRawBufferPointer(start: inputMemory, count: 1)
+    let output = UnsafeMutableRawBufferPointer(start: outputMemory, count: 1)
+
+    let commitThroughSlice = space.commit(slice, pageRange: 0..<1)
+    let parentResident = space.pageDebugState(parent, page: 0)?.resident
+    #expect(commitThroughSlice)
+    #expect(parentResident == true)
+
+    inputMemory[0] = 0x71
+    let parentWrite = space.write(parent, offset: 0, from: input)
+    let decommitThroughSlice = space.decommit(slice, pageRange: 0..<1)
+    outputMemory[0] = 0xaa
+    let parentReadAfterDecommit = space.read(parent, offset: 0, into: output)
+    #expect(parentWrite)
+    #expect(decommitThroughSlice)
+    #expect(parentReadAfterDecommit)
+    #expect(outputMemory[0] == 0)
+
+    // A pin taken by either view is backing-wide DMA wiring and blocks the
+    // destructive decommit until that exact owner releases it.
+    let commitAgain = space.commit(parent, pageRange: 0..<1)
+    let slicePin = space.pin(slice, pageRange: 0..<1)
+    let pinnedParentDecommit = space.decommit(parent, pageRange: 0..<1)
+    let sliceUnpin = space.unpin(slice, pageRange: 0..<1)
+    let parentDecommit = space.decommit(parent, pageRange: 0..<1)
+    #expect(commitAgain)
+    #expect(slicePin)
+    #expect(!pinnedParentDecommit)
+    #expect(sliceUnpin)
+    #expect(parentDecommit)
+
+    let sliceDestroy = space.destroy(slice)
+    let parentDestroy = space.destroy(parent)
+    #expect(sliceDestroy && parentDestroy)
+  }
+}
+
+@Test func sharedSliceCompressedBackingRestoresThroughAlias() {
+  withMemorySpace { space in
+    var compressedBytes = [UInt8](repeating: 0, count: 4096)
+    var compressedSlots = [CompressedSlot](repeating: .init(), count: 2)
+    compressedBytes.withUnsafeMutableBufferPointer { poolStorage in
+      compressedSlots.withUnsafeMutableBufferPointer { slotBuffer in
+        guard var pool = CompressedSegment(identity: 91, storage: poolStorage, slots: slotBuffer),
+          let parent = space.create(kind: .anonymous, pages: 1),
+          let slice = space.sliceShared(parent, offset: 0, count: 1)
+        else {
+          Issue.record("compressed shared slice setup")
+          return
+        }
+        let inputMemory = UnsafeMutablePointer<UInt8>.allocate(capacity: 4096)
+        let scratchMemory = UnsafeMutablePointer<UInt8>.allocate(capacity: 4224)
+        defer {
+          inputMemory.deallocate()
+          scratchMemory.deallocate()
+        }
+        for index in 0..<4096 { inputMemory[index] = 0x61 }
+        let input = UnsafeRawBufferPointer(start: inputMemory, count: 4096)
+        let initialWrite = space.write(parent, offset: 0, from: input)
+        let scratch = UnsafeMutableBufferPointer(start: scratchMemory, count: 4224)
+        var table = TestTable()
+        let compressed = space.compressPage(
+          parent, page: 0, tagged: true, scratch: scratch, pool: &pool, table: &table)
+        let compressedThroughSlice = space.pageCompressed(slice, page: 0)
+        #expect(initialWrite)
+        #expect(compressed)
+        #expect(compressedThroughSlice == true)
+
+        inputMemory[0] = 0x62
+        let transparentWrite = space.write(
+          slice, offset: 0, from: UnsafeRawBufferPointer(start: inputMemory, count: 1),
+          scratch: scratch, compressedPool: &pool)
+        let parentCompressed = space.pageCompressed(parent, page: 0)
+        let outputMemory = UnsafeMutablePointer<UInt8>.allocate(capacity: 1)
+        defer { outputMemory.deallocate() }
+        let output = UnsafeMutableRawBufferPointer(start: outputMemory, count: 1)
+        let parentRead = space.read(parent, offset: 0, into: output)
+        #expect(transparentWrite)
+        #expect(parentCompressed == false)
+        #expect(parentRead)
+        #expect(outputMemory[0] == 0x62)
+
+        let sliceDestroy = space.destroy(slice, compressedPool: &pool)
+        let parentDestroy = space.destroy(parent, compressedPool: &pool)
+        #expect(sliceDestroy && parentDestroy)
+      }
+    }
+  }
+}
