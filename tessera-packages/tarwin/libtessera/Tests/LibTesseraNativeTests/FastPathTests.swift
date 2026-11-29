@@ -355,3 +355,27 @@ private func launchInfoBody(
   }
 }
 
+@Test func launchInfoRefusesNonzeroWirePadding() throws {
+  // Reason is four bytes and the vector count is eight-aligned: bytes 4...7
+  // are wire padding, not implementation-defined slack.
+  var aligned = try launchInfoBody(arguments: [])
+  try aligned.withUnsafeBytes { raw in
+    _ = try LaunchInfo(bytes: raw)
+  }
+  aligned[4] = 1
+  try aligned.withUnsafeBytes { raw in
+    refused { _ = try LaunchInfo(bytes: raw) }
+  }
+
+  // A one-byte first argument places its payload at byte 24; bytes 25...31
+  // are the payload's zero padding to the next eight-byte boundary.
+  var padded = try launchInfoBody(arguments: [[97]])
+  try padded.withUnsafeBytes { raw in
+    _ = try LaunchInfo(bytes: raw)
+  }
+  padded[25] = 1
+  try padded.withUnsafeBytes { raw in
+    refused { _ = try LaunchInfo(bytes: raw) }
+  }
+}
+
