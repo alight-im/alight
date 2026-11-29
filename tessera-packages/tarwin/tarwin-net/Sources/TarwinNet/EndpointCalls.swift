@@ -140,6 +140,11 @@ public struct EndpointSyncCalls<C: EndpointCallContext>: CallProvider {
   private mutating func create(_ words: UnsafeBufferPointer<UInt64>) -> CallResult {
     let family = words[0], proto = words[1], options = words[2]
     guard family <= 1, proto <= 3, options & ~3 == 0 else { return endpointCallError(1) }
+    // Raw/ICMP endpoints and IPv4-mapped dual-stack have no backend in this
+    // package. §15.3 permits Unsupported for a backend lack; silently
+    // treating either as TCP/IPv6-only would be a correctness bug.
+    guard proto <= 1 else { return endpointCallError(10) }
+    if options & 2 != 0 { return endpointCallError(family == 1 ? 10 : 1) }
     let entitlements = context.callerEntitlements()
     let anyNetwork = entitlements & (NetWorker.networkClient | NetWorker.networkServer | (1 << 3))
     guard anyNetwork != 0 else { return endpointCallError(5) }
@@ -842,18 +847,33 @@ public struct EndpointSyncCalls<C: EndpointCallContext>: CallProvider {
     }
   }
 
+  /// Copy one fixed-width u32 option. §15.3 types these values as u32,
+  /// so the length is exact: reading beyond the caller's declared buffer
+  /// would cross the wire contract, and copying a caller-sized buffer is an
+  /// amplification channel.
+  private func copyOptionU32(_ words: UnsafeBufferPointer<UInt64>) -> UInt32? {
+    guard words[3] == 4, let raw = context.copyIn(address: words[2], bytes: 4), raw.count == 4
+    else { return nil }
+    return UInt32(raw[0]) | UInt32(raw[1]) << 8 | UInt32(raw[2]) << 16
+      | UInt32(raw[3]) << 24
+  }
+
   /// Endpoint.setOption(endpoint, option, value*, length). Values are u32
-  /// per §15.3 unless the option is an address or string; the composed
-  /// subset (NoDelay/KeepAlive family/TcpUserTimeout) is u32-shaped.
+  /// per §15.3 unless the option is an address or string.
   private mutating func setOption(_ words: UnsafeBufferPointer<UInt64>) -> CallResult {
     // MulticastJoin(10)/MulticastLeave(11): address-shaped, NetAddress +
-    // interface u32 per §15.3. Datagram endpoints only.
+    // interface u32 per §15.3. Datagram endpoints only. The interface word
+    // selects this worker's interface exactly; ignoring it would join the
+    /// wrong generation in a multi-interface composition.
     if words[1] == 10 || words[1] == 11 {
-      guard let raw = context.copyIn(address: words[2], bytes: 36),
-        let address = decodeNetAddress(Array(raw.prefix(32)))
+      guard words[3] == 36, let raw = context.copyIn(address: words[2], bytes: 36),
+        raw.count == 36, let address = decodeNetAddress(Array(raw.prefix(32)))
       else { return endpointCallError(1) }
+      let interface = UInt32(raw[32]) | UInt32(raw[33]) << 8 | UInt32(raw[34]) << 16
+        | UInt32(raw[35]) << 24
       let ctx = context
       let worker = ctx.worker
+      guard interface == worker.interface else { return endpointCallError(1) }
       return withEndpoint(words[0], need: 512) { koid in
         guard case .datagram? = worker.binding(of: koid) else { return endpointCallError(23) }
         let joined =
@@ -864,11 +884,8 @@ public struct EndpointSyncCalls<C: EndpointCallContext>: CallProvider {
     }
     if words[1] == 7 || words[1] == 8 {
       // Ttl/HopLimit: u32 hop count 1...255.
-      guard let raw = context.copyIn(address: words[2], bytes: Int(words[3])), raw.count >= 4
+      guard let value = copyOptionU32(words), value >= 1, value <= 255
       else { return endpointCallError(1) }
-      let value = UInt32(raw[0]) | UInt32(raw[1]) << 8 | UInt32(raw[2]) << 16
-        | UInt32(raw[3]) << 24
-      guard value >= 1, value <= 255 else { return endpointCallError(1) }
       let worker = context.worker
       return withEndpoint(words[0], need: 512) { koid in
         worker.setHopLimit(koid, UInt8(value))
@@ -878,10 +895,7 @@ public struct EndpointSyncCalls<C: EndpointCallContext>: CallProvider {
     if words[1] == 12 || words[1] == 13 {
       // MulticastTtl(12): u32 hop count 0...255. MulticastLoop(13): u32
       // boolean. Both datagram-only, both live on the mailbox binding.
-      guard let raw = context.copyIn(address: words[2], bytes: Int(words[3])), raw.count >= 4
-      else { return endpointCallError(1) }
-      let value = UInt32(raw[0]) | UInt32(raw[1]) << 8 | UInt32(raw[2]) << 16
-        | UInt32(raw[3]) << 24
+      guard let value = copyOptionU32(words) else { return endpointCallError(1) }
       if words[1] == 12, value > 255 { return endpointCallError(1) }
       let worker = context.worker
       return withEndpoint(words[0], need: 512) { koid in
@@ -894,24 +908,18 @@ public struct EndpointSyncCalls<C: EndpointCallContext>: CallProvider {
     }
     if words[1] == 9 {
       // Broadcast: u32 boolean gate on limited-broadcast egress.
-      guard let raw = context.copyIn(address: words[2], bytes: Int(words[3])), raw.count >= 4
-      else { return endpointCallError(1) }
-      let enabled = raw[0] != 0 || raw[1] != 0 || raw[2] != 0 || raw[3] != 0
+      guard let value = copyOptionU32(words) else { return endpointCallError(1) }
       let worker = context.worker
       return withEndpoint(words[0], need: 512) { koid in
         guard case .datagram? = worker.binding(of: koid) else { return endpointCallError(23) }
-        worker.setBroadcastAllowed(koid, enabled)
+        worker.setBroadcastAllowed(koid, value != 0)
         return CallResult()
       }
     }
     if words[1] == 17 {
       // TypeOfService: u32 DSCP 0...63 — the two ECN bits are the
       // congestion machinery's business, not a socket option's.
-      guard let raw = context.copyIn(address: words[2], bytes: Int(words[3])), raw.count >= 4
-      else { return endpointCallError(1) }
-      let value = UInt32(raw[0]) | UInt32(raw[1]) << 8 | UInt32(raw[2]) << 16
-        | UInt32(raw[3]) << 24
-      guard value <= 63 else { return endpointCallError(1) }
+      guard let value = copyOptionU32(words), value <= 63 else { return endpointCallError(1) }
       let worker = context.worker
       return withEndpoint(words[0], need: 512) { koid in
         worker.setDscp(koid, UInt8(value))
@@ -920,21 +928,16 @@ public struct EndpointSyncCalls<C: EndpointCallContext>: CallProvider {
     }
     if words[1] == 15 {
       // ReceiveTimestamps: u32 boolean, both endpoint kinds.
-      guard let raw = context.copyIn(address: words[2], bytes: Int(words[3])), raw.count >= 4
-      else { return endpointCallError(1) }
-      let enabled = raw[0] != 0 || raw[1] != 0 || raw[2] != 0 || raw[3] != 0
+      guard let value = copyOptionU32(words) else { return endpointCallError(1) }
       let worker = context.worker
       return withEndpoint(words[0], need: 512) { koid in
-        worker.setReceiveTimestamps(koid, enabled)
+        worker.setReceiveTimestamps(koid, value != 0)
         return CallResult()
       }
     }
     if words[1] == 14 {
       // Linger: u32 stream close deadline in seconds (EX-039).
-      guard let raw = context.copyIn(address: words[2], bytes: Int(words[3])), raw.count >= 4
-      else { return endpointCallError(1) }
-      let seconds = UInt32(raw[0]) | UInt32(raw[1]) << 8 | UInt32(raw[2]) << 16
-        | UInt32(raw[3]) << 24
+      guard let seconds = copyOptionU32(words) else { return endpointCallError(1) }
       let worker = context.worker
       return withEndpoint(words[0], need: 512) { koid in
         guard worker.endpointProtocol(koid) == 0 else { return endpointCallError(23) }
@@ -943,11 +946,8 @@ public struct EndpointSyncCalls<C: EndpointCallContext>: CallProvider {
     }
     if words[1] == 5 || words[1] == 6 {
       // ReceiveBuffer/SendBuffer: u32 byte budgets on datagram endpoints.
-      guard let raw = context.copyIn(address: words[2], bytes: Int(words[3])), raw.count >= 4
+      guard let value = copyOptionU32(words), value <= 16 * 1024 * 1024
       else { return endpointCallError(1) }
-      let value = UInt32(raw[0]) | UInt32(raw[1]) << 8 | UInt32(raw[2]) << 16
-        | UInt32(raw[3]) << 24
-      guard value <= 16 * 1024 * 1024 else { return endpointCallError(1) }
       let worker = context.worker
       return withEndpoint(words[0], need: 512) { koid in
         // Stream buffer resizing is meaningful in sockets but unsupported by
@@ -959,64 +959,52 @@ public struct EndpointSyncCalls<C: EndpointCallContext>: CallProvider {
     }
     if words[1] == 19 {
       // ReceiveErrorQueue: u32 boolean on datagram endpoints.
-      guard let raw = context.copyIn(address: words[2], bytes: Int(words[3])), raw.count >= 4
-      else { return endpointCallError(1) }
-      let enabled = raw[0] != 0 || raw[1] != 0 || raw[2] != 0 || raw[3] != 0
+      guard let value = copyOptionU32(words) else { return endpointCallError(1) }
       let worker = context.worker
       return withEndpoint(words[0], need: 512) { koid in
         guard worker.endpointProtocol(koid) == 1 else { return endpointCallError(23) }
-        return worker.setReceiveErrorQueue(koid, enabled) ? CallResult() : endpointCallError(2)
+        return worker.setReceiveErrorQueue(koid, value != 0) ? CallResult() : endpointCallError(2)
       }
     }
     if words[1] == 18 {
       // BindToInterface: the sole string-valued endpoint option. §2.1
       // strings are UTF-8 bytes without a NUL terminator; empty clears.
-      guard words[3] <= UInt64(Int.max),
-        let raw = context.copyIn(address: words[2], bytes: Int(words[3])), validUtf8(raw)
-      else { return endpointCallError(1) }
+      // Because the identity is exact, a nonempty length that differs from
+      // this generation's name is invalid without copying attacker-chosen
+      // megabytes first.
+      let length = words[3]
       let worker = context.worker
+      let raw: [UInt8]
+      if length == 0 {
+        raw = []
+      } else {
+        guard length <= UInt64(Int.max), let interfaceName = worker.interfaceName,
+          UInt64(interfaceName.count) == length,
+          let copied = context.copyIn(address: words[2], bytes: Int(length)), copied.count == Int(length),
+          validUtf8(copied)
+        else { return endpointCallError(1) }
+        raw = copied
+      }
       return withEndpoint(words[0], need: 512) { koid in
-        switch worker.setBindToInterface(koid, name: raw) {
-        case .none: return CallResult()
-        case .invalidTuple: return endpointCallError(1)
-        case .unknownEndpoint, .tableFull: return endpointCallError(2)
-        case .wrongState: return endpointCallError(23)
-        case .denied: return endpointCallError(5)
-        case .addressInUse: return endpointCallError(63)
-        }
+        endpointOptionResult(worker.setBindToInterface(koid, name: raw))
       }
     }
-    guard let raw = context.copyIn(address: words[2], bytes: Int(words[3])) else {
-      return endpointCallError(1)
-    }
-    let ctx = context
-    let worker = ctx.worker
     // KeepAlive knobs: 1 enables with the accumulated parameters, 2/3/4
     // set idle/interval/count in seconds and count. §15.3 values are u32.
-    if (1...4).contains(words[1]), raw.count >= 4 {
-      let value = UInt32(raw[0]) | UInt32(raw[1]) << 8 | UInt32(raw[2]) << 16
-        | UInt32(raw[3]) << 24
+    if (1...4).contains(words[1]) {
+      guard let value = copyOptionU32(words) else { return endpointCallError(1) }
+      let worker = context.worker
       return withEndpoint(words[0], need: 512) { koid in
-        switch worker.setKeepAliveKnob(koid, knob: UInt32(words[1]), value: value) {
-        case .none: return CallResult()
-        case .denied: return endpointCallError(5)
-        case .wrongState: return endpointCallError(23)
-        case .invalidTuple: return endpointCallError(1)
-        case .unknownEndpoint, .tableFull: return endpointCallError(2)
-      case .addressInUse: return endpointCallError(63)
-        }
+        endpointOptionResult(worker.setKeepAliveKnob(koid, knob: UInt32(words[1]), value: value))
       }
     }
-    guard let parsed = decodeOptionValue(UInt32(words[1]), raw) else { return endpointCallError(10) }
+    guard optionKey(UInt32(words[1])) != nil else { return endpointCallError(10) }
+    guard let value = copyOptionU32(words),
+      let parsed = decodeOptionValue(UInt32(words[1]), value)
+    else { return endpointCallError(1) }
+    let worker = context.worker
     return withEndpoint(words[0], need: 512) { koid in
-      switch worker.setEndpointOption(koid, parsed) {
-      case .none: return CallResult()
-      case .denied: return endpointCallError(5)
-      case .wrongState: return endpointCallError(23)
-      case .invalidTuple: return endpointCallError(1)
-      case .unknownEndpoint, .tableFull: return endpointCallError(2)
-      case .addressInUse: return endpointCallError(63)
-      }
+      endpointOptionResult(worker.setEndpointOption(koid, parsed))
     }
   }
 
@@ -1143,10 +1131,7 @@ func optionKey(_ number: UInt32) -> String? {
 /// is a partial application the worker stores pending the enable. For the
 /// u32 subset: NoDelay 0/1, KeepAlive enable 0/1, TcpUserTimeout in
 /// milliseconds per socket convention, TcpFastOpen enable 0/1.
-func decodeOptionValue(_ number: UInt32, _ bytes: [UInt8]) -> NetWorker.EndpointOption? {
-  guard bytes.count >= 4 else { return nil }
-  let value = UInt32(bytes[0]) | UInt32(bytes[1]) << 8 | UInt32(bytes[2]) << 16
-    | UInt32(bytes[3]) << 24
+func decodeOptionValue(_ number: UInt32, _ value: UInt32) -> NetWorker.EndpointOption? {
   switch number {
   case 0: return .noDelay(value != 0)
   case 1: return .keepAlive(idle: 60_000_000_000, interval: 10_000_000_000, count: value != 0 ? 3 : 0)
@@ -1169,6 +1154,18 @@ func encodeOptionValue(_ option: NetWorker.EndpointOption) -> [UInt8]? {
     UInt8(value & 0xff), UInt8((value >> 8) & 0xff), UInt8((value >> 16) & 0xff),
     UInt8((value >> 24) & 0xff),
   ]
+}
+
+/// Map the worker's endpoint error onto the subsystem-6 syscall status.
+func endpointOptionResult(_ error: NetWorker.EndpointError?) -> CallResult {
+  switch error {
+  case .none: return CallResult()
+  case .denied: return endpointCallError(5)
+  case .wrongState: return endpointCallError(23)
+  case .invalidTuple: return endpointCallError(1)
+  case .unknownEndpoint, .tableFull: return endpointCallError(2)
+  case .addressInUse: return endpointCallError(63)
+  }
 }
 
 /// Subsystem-6 error status shared by the endpoint providers.
