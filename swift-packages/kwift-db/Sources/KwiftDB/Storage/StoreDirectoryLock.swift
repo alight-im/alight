@@ -136,12 +136,12 @@ internal final class StoreDirectoryLock {
     }
 
     private static func lock(_ descriptor: Int32, operation: Int32) -> Int32 {
-      var lock = Glibc.flock()
-      lock.l_type = Int16(operation & LOCK_UN != 0 ? F_UNLCK : F_WRLCK)
-      lock.l_whence = Int16(SEEK_SET)
-      lock.l_start = 0
-      lock.l_len = 0
-      return Glibc.fcntl(descriptor, operation & LOCK_NB != 0 ? F_SETLK : F_SETLKW, &lock)
+      // `fcntl` record locks belong to the whole process, so a second opener
+      // in the same process would not conflict with the first. `flock` locks
+      // one open file description instead, which is the exclusion the store
+      // documents and the behaviour `O_EXLOCK` has on Darwin. The C function
+      // shares its name with the lock structure, so it is called unqualified.
+      flock(descriptor, operation)
     }
 
     private static func close(_ descriptor: Int32) -> Int32 { Glibc.close(descriptor) }
