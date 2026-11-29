@@ -237,6 +237,7 @@ extension CallContext: ProcessLaunchContext {
           executableHeader: executableHeader, appID: admitted.appID,
           flags: flags, job: targetJob, stackSize: stackSize,
           entitlements: childEntitlements, launchInfo: launchInfo,
+          executableVolume: ns.volume, executablePath: ns.path,
           parentTags: tags, parentNames: names, staging: &staging)
       }
     }
@@ -324,6 +325,7 @@ func assembleLaunch(
   executableHeader: UnsafePointer<ObjectHeader>, appID: String,
   flags: UInt32, job: JobKey, stackSize: UInt64,
   entitlements: Set<String>, launchInfo: WireCodec.LaunchInfo?,
+  executableVolume: TarwindVolume, executablePath: String,
   parentTags: UnsafeBufferPointer<UInt32>, parentNames: UnsafeBufferPointer<UInt64>,
   staging: inout HandleTable
 ) -> AssembledLaunch {
@@ -407,6 +409,15 @@ func assembleLaunch(
       return fail(.assemblyFailed)
     }
   }
+  // Container and bundle nodes: the spec fixes the entries, the launcher
+  // owns the layout. Volume failure after consumption is an assembly
+  // failure, exactly like the other minting steps.
+  guard LaunchContainers.mintEntries(
+    state: state, child: child, childID: childID,
+    appID: appID, executableVolume: executableVolume, executablePath: executablePath,
+    ownerJob: child.execution.pointee.job.id,
+    staging: &staging)
+  else { return fail(.assemblyFailed) }
 
   let scratch = UnsafeMutableRawBufferPointer.allocate(byteCount: 4096, alignment: 16)
   defer { scratch.deallocate() }
