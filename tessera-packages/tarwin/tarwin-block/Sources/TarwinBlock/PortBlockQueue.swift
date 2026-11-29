@@ -42,6 +42,15 @@ struct BlockReservation: ~Copyable {
   }
 }
 
+/// The outcome of releasing the oldest terminal port-backed operation.
+/// `retry` names the same operation that must be retired again later; no
+/// pin, terminal status or port credit was dropped.
+public enum BlockTerminalRelease: Equatable {
+  case empty
+  case released(UInt64)
+  case retry(UInt64)
+}
+
 /// One serialized scheduler per device, shared by clients of distinct ports.
 /// The caller owns the initialized binding slab until removal and the last
 /// release. No pointer to a caller's buffer or port crosses the driver ABI.
@@ -113,8 +122,7 @@ public struct PortBlockQueue: ~Copyable {
     // status and port credit still belong to this slot until `release`.
     // Leaving it scheduled would keep a hardware lane occupied and keep
     // later overlapping work ordered behind a request no longer in flight.
-    requests.forget(r.id)
-    slots[i].terminal = r.status
+    requests.finishTerminal(at: i, status: r.status)
     events(.completion(t, queue: queue, epoch: r.epoch, status: r.status))
     return r.id
   }
@@ -131,8 +139,7 @@ public struct PortBlockQueue: ~Copyable {
     let id = slots[i].id
     slots[i].cancelling = true
     if requests.lookup(id)?.state == .pending {
-      requests.forget(id)
-      if slots[i].terminal == nil { slots[i].terminal = .ok }
+      requests.finishTerminal(at: i, status: .ok)
     }
     return id
   }
@@ -167,6 +174,25 @@ public struct PortBlockQueue: ~Copyable {
     return true
   }
 
+  /// Release the oldest operation whose device work is terminal. This is
+  /// the drain a removal or end-of-queue path uses when it no longer has a
+  /// driver completion from which to learn each ID: the queue keeps terminal
+  /// slots linked in the order they became terminal, so one release costs the
+  /// retirement and port completion of that one operation, never a slab scan.
+  /// A failed buffer retirement leaves the same operation oldest for retry.
+  public mutating func releaseTerminal<P: IoPorts & ~Copyable>(
+    at now: UInt64, ports: inout P, retireBuffers: (UInt64) -> Bool
+  ) -> BlockTerminalRelease {
+    guard requests.firstTerminal >= 0 else { return .empty }
+    let at = Int(requests.firstTerminal)
+    let id = slots[at].id
+    guard id != 0 else { return .empty }
+    if release(id: id, at: now, ports: &ports, retireBuffers: retireBuffers) {
+      return .released(id)
+    }
+    return .retry(id)
+  }
+
   public mutating func stop() { stopped = true }
 
   /// Hold new publications from stop through drain. Only outstanding live
@@ -182,9 +208,8 @@ public struct PortBlockQueue: ~Copyable {
       let i = Int(at)
       let following = slots[i].after
       if slots[i].terminal == nil && (removed || slots[i].cancelling) {
-        slots[i].terminal = removed ? .removed : .ok
+        requests.finishTerminal(at: i, status: removed ? .removed : .ok)
       }
-      if slots[i].terminal != nil { requests.forget(slots[i].id) }
       at = following
     }
     if removed {
