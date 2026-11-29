@@ -242,6 +242,36 @@ import Testing
                       compressedScratch: secondScratch, nonceScratch: nonceScratch)
                   }
                   #expect(unmappedFault == .exception && executeFault == .exception)
+
+                  guard let shared = memory.sliceShared(data, offset: 0, count: 1),
+                    let sharedBase = user.map(
+                      space: memory, object: shared, objectOffset: 0, size: 4096,
+                      fixedBase: nil, dynamicBase: base + 4096, protection: .readWrite,
+                      writeRight: true, executeRight: false)
+                  else {
+                    Issue.record("shared mapping")
+                    return
+                  }
+                  let sealed = memory.seal(data)
+                  #expect(sealed)
+                  let sealedWriteFault = swapImage.withUnsafeBufferPointer { image in
+                    user.resolveFault(
+                      space: memory, address: sharedBase, write: true, execute: false,
+                      frameScratch: scratch, compressedPool: &pool,
+                      ledger: &ledger, key: swapKey,
+                      swapInput: { _ in UnsafeRawBufferPointer(image) },
+                      compressedScratch: secondScratch, nonceScratch: nonceScratch)
+                  }
+                  let sealedReadFault = swapImage.withUnsafeBufferPointer { image in
+                    user.resolveFault(
+                      space: memory, address: sharedBase, write: false, execute: false,
+                      frameScratch: scratch, compressedPool: &pool,
+                      ledger: &ledger, key: swapKey,
+                      swapInput: { _ in UnsafeRawBufferPointer(image) },
+                      compressedScratch: secondScratch, nonceScratch: nonceScratch)
+                  }
+                  #expect(sealedWriteFault == .exception)
+                  #expect(sealedReadFault.permission == .mapReadOnly)
                 }
               }
             }

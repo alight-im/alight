@@ -684,6 +684,13 @@ public struct MemorySyncCalls<C: MemoryCallContext>: CallProvider {
       guard self.extentContains(object, offset: offset, length: length) else {
         return memoryCallError(6)
       }
+      if isWrite && length != 0 {
+        let pageSize = UInt64(self.context.memory.objects.pageSize)
+        let first = Int(offset / pageSize)
+        let last = Int((offset + length - 1) / pageSize)
+        guard self.context.memory.objects.permitsWriting(object, pageRange: first..<(last + 1))
+        else { return memoryCallError(4) }
+      }
       var copied: UInt64 = 0
       while copied < length {
         let count = Int(min(length - copied, 64 * 1024))
@@ -792,12 +799,15 @@ public struct MemorySyncCalls<C: MemoryCallContext>: CallProvider {
   }
 
   private func objectAllowsProtection(
-    _ object: MemoryObjectHandle, protection: MemoryProtection
+    _ object: MemoryObjectHandle, offset: UInt64, length: UInt64, protection: MemoryProtection
   ) -> Bool? {
     guard let info = context.memory.objects.info(object) else { return nil }
     switch protection {
     case .none, .read: return true
-    case .readWrite: return !info.sealed
+    case .readWrite:
+      let pageSize = UInt64(context.memory.objects.pageSize)
+      return context.memory.objects.permitsWriting(
+        object, pageRange: Int(offset / pageSize)..<Int((offset + length) / pageSize))
     case .readExecute: return info.kind == .code && info.sealed
     }
   }
@@ -832,7 +842,9 @@ public struct MemorySyncCalls<C: MemoryCallContext>: CallProvider {
     dynamicBase: UInt64, guardBelow: UInt64, guardAbove: UInt64, options: UInt32,
     noCommit: Bool = false
   ) -> CallResult {
-    guard let allowed = objectAllowsProtection(object, protection: protection) else {
+    guard let allowed = objectAllowsProtection(
+      object, offset: objectOffset, length: length, protection: protection)
+    else {
       discardNewMapObject(object, backing: backing, queryKoid: queryKoid)
       return memoryCallError(90)
     }
@@ -910,7 +922,9 @@ public struct MemorySyncCalls<C: MemoryCallContext>: CallProvider {
         return memoryCallError(6)
       }
       if !isPrivate {
-        guard let allowed = objectAllowsProtection(object, protection: protection) else {
+        guard let allowed = objectAllowsProtection(
+          object, offset: offset, length: length, protection: protection)
+        else {
           return memoryCallError(90)
         }
         guard allowed else { return memoryCallError(4) }
@@ -1074,7 +1088,11 @@ public struct MemorySyncCalls<C: MemoryCallContext>: CallProvider {
           failure = 4
           return
         }
-        guard let allowed = self.objectAllowsProtection(info.object, protection: protection) else {
+        let overlapEnd = min(end, info.base + info.size)
+        let offset = info.objectOffset + cursor - info.base
+        guard let allowed = self.objectAllowsProtection(
+          info.object, offset: offset, length: overlapEnd - cursor, protection: protection)
+        else {
           failure = 90
           return
         }
@@ -1082,7 +1100,7 @@ public struct MemorySyncCalls<C: MemoryCallContext>: CallProvider {
           failure = 4
           return
         }
-        cursor = info.base + info.size
+        cursor = overlapEnd
       }
     }
     if failure != 0 { return memoryCallError(failure) }
