@@ -562,6 +562,47 @@ final class MemoryObjectTests: XCTestCase {
     XCTAssertEqual(second.first, base + 2 * page)
   }
 
+  func testCommitAndDecommitPreflightRange() throws {
+    let kernel = try boot()
+    defer { kernel.shutdown() }
+    let process = kernel.createKernelProcess(name: "memory-commit-preflight")
+    let base = UInt64(1) << 43
+    let first = call(kernel, process, TarwinCall.memoryCreate, [page, 0])
+    let noCommit = call(kernel, process, TarwinCall.memoryCreate, [page, 16])
+    let sealed = call(kernel, process, TarwinCall.memoryCreate, [page, 0])
+    for (index, object) in [first, noCommit, sealed].enumerated() {
+      XCTAssertEqual(object.code, 0)
+      let mapped = call(kernel, process, TarwinCall.memoryMap,
+        [object.first, 0, page, 1, 0, base + UInt64(index) * page])
+      XCTAssertEqual(mapped.code, 0)
+      XCTAssertEqual(mapped.first, base + UInt64(index) * page)
+    }
+    XCTAssertEqual(call(kernel, process, TarwinCall.memoryCommit, [base, 2 * page]).code, 23)
+    let mappingInfo = try XCTUnwrap(kernel.allocateKernelBuffer(process: process, count: 56))
+    XCTAssertEqual(call(kernel, process, TarwinCall.memoryQuery, [base, mappingInfo.address, 56]).code, 0)
+    mappingInfo.withUnsafeMutableBytes {
+      XCTAssertEqual($0.load(fromByteOffset: 40, as: UInt64.self), 0)
+    }
+    let data = try XCTUnwrap(kernel.allocateKernelBuffer(process: process, count: 1))
+    data.withUnsafeMutableBytes { $0[0] = 0xa5 }
+    XCTAssertEqual(call(kernel, process, TarwinCall.memoryWrite, [first.first, 0, data.address, 1]).code, 0)
+    let info = try XCTUnwrap(kernel.allocateKernelBuffer(process: process, count: 48))
+    XCTAssertEqual(call(kernel, process, TarwinCall.objectInfo,
+      [sealed.first, UInt64(TarwinKind.memory), 1, info.address, 48]).code, 0)
+    let koid = info.withUnsafeMutableBytes { $0.load(fromByteOffset: 24, as: UInt64.self) }
+    try kernel.state.lock.withLock {
+      let object = try XCTUnwrap(kernel.state.memoryComposition.object(forKoid: koid))
+      XCTAssertTrue(kernel.state.memoryComposition.objects.seal(object))
+    }
+    XCTAssertEqual(call(kernel, process, TarwinCall.memoryDecommit, [base, 3 * page]).code, 4)
+    let isolated = call(kernel, process, TarwinCall.memoryMap, [first.first, 0, page, 1, 0, base + 8 * page])
+    XCTAssertEqual(isolated.code, 0)
+    XCTAssertEqual(call(kernel, process, TarwinCall.memoryDecommit, [isolated.first, 2 * page]).code, 20)
+    data.withUnsafeMutableBytes { $0[0] = 0 }
+    XCTAssertEqual(call(kernel, process, TarwinCall.memoryRead, [first.first, 0, data.address, 1]).code, 0)
+    data.withUnsafeMutableBytes { XCTAssertEqual($0[0], 0xa5) }
+  }
+
   func testQueryHonorsOutputCapacity() throws {
     let kernel = try boot()
     defer { kernel.shutdown() }
