@@ -9,11 +9,7 @@
 # acceptance. Missing Metal is a failure, never a skip.
 set -eu
 here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
-nicecmd=$(command -v nice 2>/dev/null || true)
-if [ -z "$nicecmd" ]; then
-  echo "nice is required for shared build machines" >&2
-  exit 2
-fi
+. "$here/swiftq.sh"
 if [ "$(uname -s)" != Darwin ]; then
   echo "hosted Metal presentation validation requires macOS; not run on $(uname -s)" >&2
   exit 2
@@ -21,8 +17,8 @@ fi
 build=$(mktemp -d)
 trap 'rm -rf "$build"' EXIT
 trap 'exit 1' INT TERM
-"$nicecmd" -n 10 swift build -j 2 --package-path "$here/metal-integration" --scratch-path "$build" --product metal-present-check
-checker=$("$nicecmd" -n 10 swift build --package-path "$here/metal-integration" --scratch-path "$build" --show-bin-path)/metal-present-check
+tarwin_conformance_swiftq swift build -j 2 --package-path "$here/metal-integration" --scratch-path "$build" --product metal-present-check
+checker=$(tarwin_conformance_swiftq swift build --package-path "$here/metal-integration" --scratch-path "$build" --show-bin-path)/metal-present-check
 log="$build/hosted.log"
 if ! "$checker" >"$build/hosted.out" 2>"$log"; then
   cat "$log" >&2

@@ -41,8 +41,8 @@ rm -rf "$identity"
 trap 'rm -rf "$identity"' EXIT
 
 product() {  # <package directory> <product> -> path of the built executable
-    run swift build -j 2 --package-path "$1" --scratch-path "$tools/$2" --product "$2" >&2
-    echo "$(run swift build -j 2 --package-path "$1" --scratch-path "$tools/$2" --show-bin-path)/$2"
+    tarwin_conformance_swiftq swift build -j 2 --package-path "$1" --scratch-path "$tools/$2" --product "$2" >&2
+    echo "$(tarwin_conformance_swiftq swift build -j 2 --package-path "$1" --scratch-path "$tools/$2" --show-bin-path)/$2"
 }
 image_tool=$(product "$stage0" Stage0Image)
 signer=$(product "$loader" sign-fixture)

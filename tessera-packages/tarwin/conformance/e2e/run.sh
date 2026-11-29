@@ -152,10 +152,10 @@ firmware_directory() {
 }
 
 echo "building the evaluator"
-run swift build -j 2 -c release --package-path "$here" --scratch-path "$tools/evaluator" \
+tarwin_conformance_swiftq swift build -j 2 -c release --package-path "$here" --scratch-path "$tools/evaluator" \
     --product tarwin-boot-e2e >"$work/host-build.log" 2>&1 \
     || { cat "$work/host-build.log" >&2; exit 2; }
-evaluator=$(run swift build -j 2 -c release --package-path "$here" --scratch-path "$tools/evaluator" --show-bin-path)/tarwin-boot-e2e
+evaluator=$(tarwin_conformance_swiftq swift build -j 2 -c release --package-path "$here" --scratch-path "$tools/evaluator" --show-bin-path)/tarwin-boot-e2e
 
 # Every boot the run is about to make must already have a boundary unless
 # this is the run that records it. Finding a missing one after the builds
@@ -300,10 +300,10 @@ compose() {
 stager=
 image_stager() {
     [[ -n $stager ]] && return 0
-    run swift build -j 2 -c release --package-path "$here/../../tarwin-image" \
+    tarwin_conformance_swiftq swift build -j 2 -c release --package-path "$here/../../tarwin-image" \
         --scratch-path "$tools/tarwin-image" --product tarwin-image-stage >"$work/stage-build.log" 2>&1 \
         || { cat "$work/stage-build.log" >&2; exit 2; }
-    stager=$(run swift build -j 2 -c release --package-path "$here/../../tarwin-image" \
+    stager=$(tarwin_conformance_swiftq swift build -j 2 -c release --package-path "$here/../../tarwin-image" \
         --scratch-path "$tools/tarwin-image" --show-bin-path)/tarwin-image-stage
 }
 

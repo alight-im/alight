@@ -5,6 +5,7 @@
 # first-class host-suite entry instead of leaving them as package-local debris.
 set -eu
 root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+. "$root/conformance/swiftq.sh"
 out=$(mktemp -d)
 trap 'rm -rf "$out"' EXIT
 
@@ -47,10 +48,11 @@ EOF
   fi
 done
 
-# Keep the cross-assembler and llvm inspection tools behind the shared-machine
-# priority contract.  `nice` applies to every child of each diagnostic script.
-nice -n 10 sh "$root/tarwin-arch-aarch64/tests/check-entry-assembly.sh"
-nice -n 10 sh "$root/tarwin-arch-x64/tests/check-entry-assembly.sh"
-nice -n 10 sh "$root/tarwin-arch-rv64/tests/check-entry-assembly.sh"
+# Each diagnostic cross-assembles privileged entry code before inspecting it,
+# so the whole diagnostic is one queued compile job. No diagnostic queues a
+# nested job of its own.
+tarwin_conformance_swiftq sh "$root/tarwin-arch-aarch64/tests/check-entry-assembly.sh"
+tarwin_conformance_swiftq sh "$root/tarwin-arch-x64/tests/check-entry-assembly.sh"
+tarwin_conformance_swiftq sh "$root/tarwin-arch-rv64/tests/check-entry-assembly.sh"
 
 echo "entry assembly: all architectures cross-assembled and link boundaries checked"
