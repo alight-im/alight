@@ -326,8 +326,8 @@ public func stackVerdict(
     var sawIndirectCall = false
     var sawIndirectJump = false
     var sawUndecodable = false
-    for effect in function.effects {
-      switch effect {
+    for effectIndex in function.effects.indices {
+      switch function.effects[effectIndex] {
       case .call(let target):
         if target > function.address && target < function.end { break }
         if let callee = containing(target) {
@@ -344,7 +344,12 @@ public func stackVerdict(
         }
       case .indirectCall: sawIndirectCall = true
       case .undecodable: sawUndecodable = true
-      case .indirectJump: sawIndirectJump = true
+      case .indirectJump:
+        if effectIndex >= function.instructionAddresses.count
+          || !function.localJumps.contains(function.instructionAddresses[effectIndex])
+        {
+          sawIndirectJump = true
+        }
       default: break
       }
     }

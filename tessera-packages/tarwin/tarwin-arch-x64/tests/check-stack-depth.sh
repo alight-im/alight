@@ -59,6 +59,15 @@ refused "$out/indirect.elf" 'deep makes an indirect call'
 printf 'calls deep leaf  # the only function ever stored in r9\n' >"$out/indirect.annotations"
 "$tool" "$out/indirect.elf" --annotations "$out/indirect.annotations" \
   | grep -F 'stack depth 1152 of' >/dev/null
+
+# A compiler jump table is proven from the linked image: the compare's bound,
+# the exact instruction sequence and the read-only table entries. Without the
+# guard the same indirect jump still needs an annotation.
+fixture jump-table -DDEEP_FRAME=1024 -DJUMPTABLE
+"$tool" "$out/jump-table.elf" | grep -F 'stack depth 1112 of 24576 bytes, deepest from _start' >/dev/null
+fixture jump-table-unguarded -DDEEP_FRAME=1024 -DJUMPTABLE -DJUMPTABLE_UNGUARDED
+refused "$out/jump-table-unguarded.elf" 'tablejump makes an indirect jump'
+
 # An annotation for a symbol the image lacks is refused.
 printf 'calls deep leaf\nframe renamed 0\n' >"$out/stale.annotations"
 refused "$out/indirect.elf" 'annotation names renamed' --annotations "$out/stale.annotations"
