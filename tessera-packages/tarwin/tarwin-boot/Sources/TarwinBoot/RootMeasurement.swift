@@ -26,6 +26,30 @@ private struct MeasurementBuffer: ByteBuffer {
   mutating func putByte(_ offset: UInt64, value: UInt8) { bytes[Int(offset)] = value }
 }
 
+/// Measure a system snapshot only when its observed root matches the boot set.
+///
+/// The expected root comes from the authenticated boot set. The caller
+/// independently verifies the observed root against the snapshot and keeps
+/// that snapshot pinned and unchanged through mount. The remaining ownership
+/// and failure rules are those of `measureRoot`.
+@available(macOS 26, *)
+@unsafe public func measureSystemSnapshotRoot<P: TpmPort>(
+  expected: borrowing InlineArray<32, UInt8>, observed: borrowing InlineArray<32, UInt8>,
+  initialPCR: borrowing InlineArray<32, UInt8>, port: inout P,
+  state: inout MeasurementLog, log: UnsafeMutableRawBufferPointer, label: StaticString
+) -> Bool {
+  guard !state.stopped else { return false }
+  var difference: UInt8 = 0
+  for i in 0..<32 { difference |= expected[i] ^ observed[i] }
+  guard difference == 0 else {
+    state.stopped = true
+    return false
+  }
+  return measureRoot(
+    .systemSnapshot, digest: observed, initialPCR: initialPCR, port: &port,
+    state: &state, log: log, label: label)
+}
+
 /// Measure the exact authorized, retained boot-set bytes before a soft reboot.
 ///
 /// The caller authenticates and pins `archive` through the reboot, bounds its

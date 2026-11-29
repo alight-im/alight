@@ -5,7 +5,7 @@ import XCTest
 final class MpSchedulerTests: XCTestCase {
   private let clientKey: UInt64 = 0x1111_2222_3333_4444
   private let serverKey: UInt64 = 0xaaaa_bbbb_cccc_dddd
-  private var clientIdsn: UInt64 { mptcpIdsn(clientKey, sha256: TarwinNet.sha256) }
+  private var clientIdsn: UInt64 { mptcpIdsn(clientKey, sha256: TarwinNet.sha256) &+ 1 }
 
   /// A capable client connection in scheduler (external mapping) mode.
   private func openExternal() -> TcpConnection? {
@@ -272,7 +272,7 @@ final class MpSchedulerTests: XCTestCase {
     guard var c = openExternal() else { return XCTFail("no connection") }
     // peer schedules nonlinearly: subflow seq 71 carries connection
     // position idsn+500 — session mode must surface it, not reject it
-    let serverIdsn = mptcpIdsn(serverKey, sha256: TarwinNet.sha256)
+    let serverIdsn = mptcpIdsn(serverKey, sha256: TarwinNet.sha256) &+ 1
     let dss = DssOption(
       dataAck: nil, dataSequence: serverIdsn &+ 500, subflowSequence: 1,
       dataLevelLength: 50, checksum: nil, dataFin: false)
@@ -293,7 +293,7 @@ final class MpSchedulerTests: XCTestCase {
 
   func testDataAckOverrideReachesWire() {
     guard var c = openExternal() else { return XCTFail("no connection") }
-    let serverIdsn = mptcpIdsn(serverKey, sha256: TarwinNet.sha256)
+    let serverIdsn = mptcpIdsn(serverKey, sha256: TarwinNet.sha256) &+ 1
     c.overrideDataAck(serverIdsn &+ 750)
     var emitted: TcpSegment?
     _ = c.write([UInt8](repeating: 1, count: 10)[...], at: 3) {
@@ -328,7 +328,7 @@ final class MpSchedulerTests: XCTestCase {
     else { return XCTFail() }
     XCTAssertTrue(c.connect(at: 0) { _ in true })
     XCTAssertTrue(c.input(synAck, at: 1) { _ in true })
-    let serverIdsn = mptcpIdsn(serverKey, sha256: TarwinNet.sha256)
+    let serverIdsn = mptcpIdsn(serverKey, sha256: TarwinNet.sha256) &+ 1
     let dss = DssOption(
       dataAck: nil, dataSequence: serverIdsn, subflowSequence: 1,
       dataLevelLength: 50, checksum: nil, dataFin: false)
