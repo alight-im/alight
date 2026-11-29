@@ -260,6 +260,51 @@ final class AsyncChannelCallsTests: XCTestCase {
     XCTAssertNil(caller.nextCompletion())
   }
 
+  /// A nonempty handle array whose address is not eight-aligned is malformed
+  /// in the register form exactly as in the ring parameter-block form: the
+  /// kernel indexes handle arrays as words. Nothing is sent and no
+  /// completion is owed.
+  func testMisalignedHandleArraysAreRefusedWithoutASubmission() {
+    let (caller, channel, port) = open()
+    caller.fixture.request(transaction: 85)
+    var provider = AsyncChannelCalls(context: caller)
+    let base = caller.fixture.userBase
+
+    var misalignedRequest = words(caller, channel: channel, port: port)
+    misalignedRequest[3] = base + 4
+    misalignedRequest[4] = 1
+    let requestHandles = invoke(&provider, TarwinCall.channelCall, misalignedRequest)
+
+    var misalignedResponse = words(caller, channel: channel, port: port)
+    misalignedResponse[7] = base + 4
+    misalignedResponse[8] = 1
+    let responseHandles = invoke(&provider, TarwinCall.channelCall, misalignedResponse)
+
+    XCTAssertEqual(code(requestHandles), 1)
+    XCTAssertEqual(code(responseHandles), 1)
+    XCTAssertEqual(caller.fixture.calls.count, 0)
+    XCTAssertNil(caller.fixture.pair.peek(at: .b))
+    XCTAssertNil(caller.nextCompletion())
+  }
+
+  /// An empty handle array performs no access, so its address is never
+  /// examined: a misaligned but unused handle-array address submits exactly
+  /// as an aligned one does.
+  func testEmptyHandleArraysExemptTheirAddresses() {
+    let (caller, channel, port) = open()
+    caller.fixture.request(transaction: 86)
+    var provider = AsyncChannelCalls(context: caller)
+    let base = caller.fixture.userBase
+
+    var operands = words(caller, channel: channel, port: port)
+    operands[3] = base + 4
+    operands[7] = base + 4
+    let result = invoke(&provider, TarwinCall.channelCall, operands)
+
+    XCTAssertEqual(result.status, 0)
+    XCTAssertEqual(caller.fixture.calls.count, 1)
+  }
+
   func testCallBeyondTheEndpointsOutstandingCallsWaitsAndLeavesTheFirstAlone() {
     let (caller, channel, port) = open()
     caller.fixture.request(transaction: 82)
