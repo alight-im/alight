@@ -4,11 +4,15 @@ import TarwinImageLink
 
 // tarwin-image-link <aarch64|x64|rv64> <static-pie.elf> <kernel-image>
 //     --train Y.M.W [--tir Y.M.W] [--expiry Y.M.W] [--role <role>]
-//     [--landing-pads required [--not-branched <hex>[,<hex>...]]]
+//     [--entitlements <file>] [--landing-pads required [--not-branched <hex>[,<hex>...]]]
 //
 // `--role` is `kernel` (the default), `system-executable`, `system-framework`
 // or `driver`: the self-contained early images of a boot set are linked the
 // same way.
+//
+// `--entitlements` names a file holding the exact canonical entitlement
+// array of note 3 (Tarwin §7.1); without it the image carries the empty
+// array. The signature of note 2 covers these bytes.
 //
 // `--landing-pads required` refuses an image in which a relocated pointer
 // into the code does not name a landing pad (Tarwin §13.14).
@@ -37,7 +41,7 @@ while let argument = arguments.next() {
   }
 }
 guard positional.count == 3 else {
-  fail("usage: tarwin-image-link <aarch64|x64|rv64> <input.elf> <output> --train Y.M.W [--tir Y.M.W] [--expiry Y.M.W] [--role <role>] [--landing-pads required [--not-branched <hex>[,<hex>...]]]")
+  fail("usage: tarwin-image-link <aarch64|x64|rv64> <input.elf> <output> --train Y.M.W [--tir Y.M.W] [--expiry Y.M.W] [--role <role>] [--entitlements <file>] [--landing-pads required [--not-branched <hex>[,<hex>...]]]")
 }
 let architecture: KernelImageArchitecture
 switch positional[0] {
@@ -46,7 +50,7 @@ case "x64": architecture = .x64
 case "rv64": architecture = .rv64
 default: fail("unknown architecture \(positional[0])")
 }
-for key in options.keys where !["train", "tir", "expiry", "role", "landing-pads", "not-branched"].contains(key) {
+for key in options.keys where !["train", "tir", "expiry", "role", "entitlements", "landing-pads", "not-branched"].contains(key) {
   fail("unknown option --\(key)")
 }
 guard let trainText = options["train"], let train = KernelImageVersion(trainText) else {
@@ -63,6 +67,12 @@ guard
     architecture, buildTrain: train, tirVersion: tir, expiryTrain: expiry)
 else { fail("no baseline target for \(positional[0])") }
 metadata.role = role
+if let entitlementsPath = options["entitlements"] {
+  guard let entitlements = FileManager.default.contents(atPath: entitlementsPath) else {
+    fail("cannot read \(entitlementsPath)")
+  }
+  metadata.entitlements = Array(entitlements)
+}
 let requireLandingPads: Bool
 switch options["landing-pads"] {
 case nil: requireLandingPads = false

@@ -1,5 +1,6 @@
 import TarwinImage
 import TarwinLoader
+import TarwinSecurity
 
 // Tarwin §7.5. A static position-independent link of the kernel (a
 // conventional ET_DYN carrying `.rela.dyn`, `.dynamic` and friends) becomes
@@ -450,11 +451,30 @@ public func linkKernelImage(
     throw .metadata("train, TIR version and expiry are not admissible for the image role")
   }
 
+  // Note 3 is admission metadata in the same way: the signature covers it,
+  // so an array that is not the canonical spelling — malformed UTF-8, a
+  // noncanonical escape, unordered or duplicated names — would either make
+  // the image dead on inspection or sign a grant nobody can read exactly.
+  // The producer applies the consumer's own cursor and never emits it.
+  let entitlementsValid = metadata.entitlements.withUnsafeBytes { bytes in
+    guard var cursor = CanonicalEntitlementCursor(bytes) else { return false }
+    while true {
+      switch cursor.next() {
+      case .value: continue
+      case .end: return true
+      case .invalid: return false
+      }
+    }
+  }
+  guard entitlementsValid else {
+    throw .metadata("entitlements are not the canonical array of note 3")
+  }
+
   // Non-loaded metadata after the last loaded file page: notes, `.tirload`,
   // section names and the section table.
   var notes = note(1, [UInt8](repeating: 0, count: 32))
   let buildIDAt = out.count + notes.count - 32
-  notes += note(3, Array("[]".utf8))
+  notes += note(3, metadata.entitlements)
   notes += note(4, trainDescriptor)
   notes += note(5, try metadata.targetDescriptor())
   notes += note(7, metadata.role.profileDescriptor)

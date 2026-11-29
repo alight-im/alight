@@ -269,6 +269,34 @@ private func tarbootReads(_ image: [UInt8], _ architecture: KernelImageArchitect
     }
   }
 
+  /// Section 7.1 note 2 signs the entitlements beside the build identifier,
+  /// the train and the target: the exact note-3 bytes the image carries are
+  /// in the transcript the key holder signs, and an entitled image's
+  /// completed proof round-trips through tarboot's authentication.
+  @Test func theTranscriptCoversTheEntitlements() throws {
+    let fixture = try testChain()
+    let entitlements = Array(#"["com.tarwin.test.alpha","com.tarwin.test.beta"]"#.utf8)
+    var described = KernelImageMetadata.baseline(
+      .aarch64, buildTrain: train, tirVersion: train, expiryTrain: train)!
+    described.entitlements = entitlements
+    let input = StaticLink(architecture: .aarch64)
+    let unsignedImage = try linkKernelImage(
+      input.bytes(), architecture: .aarch64, metadata: described).bytes
+    let prepared = try prepareImageSignature(
+      unsignedImage, architecture: .aarch64, chain: fixture.chain)
+    // The transcript ends in the entitlements themselves, not only in a
+    // build identifier that happens to cover them: the signer reads what
+    // it grants.
+    #expect(prepared.message.count >= entitlements.count)
+    #expect(Array(prepared.message[(prepared.message.count - entitlements.count)...]) == entitlements)
+    let proof = testSignatures(prepared.message)
+    let signed = try completeImageSignature(
+      prepared, ed25519: proof.ed25519, mldsa65: proof.mldsa65)
+    #expect(imageSignatureProofIsValid(signed, architecture: .aarch64))
+    let read = try #require(tarbootReads(signed, .aarch64))
+    #expect(read.signer == .developer)
+  }
+
   /// Standalone proof validation is what the staging tool uses before it
   /// treats a signed image as the artifact a boot chain authenticated: the
   /// exact bytes, both signature values and the chain leaf keys must agree.
