@@ -79,6 +79,111 @@ run_probe() {
     run_script "$script" "$@"
 }
 
+# Machine-code gates and execution probes compile production Swift for
+# freestanding targets with whatever `swiftc` their build script finds. That
+# compiler is part of the machine-local harness: a host Swift installation
+# without the embedded standard library of the target cannot produce evidence,
+# so capability is probed here instead of misreporting the kernel check as
+# failed. When EMBEDDED_SWIFTC names the capable compiler, a small generated
+# shim gives the probe's literal `swiftc` lookup that compiler and the
+# compiler's own bin directory supplies its companion Clang and LLD.
+embedded_capability_aarch64=
+embedded_capability_x64=
+embedded_capability_rv64=
+
+# The result is cached per target: one compiler either carries that target's
+# embedded standard library or it does not, and dozens of execution probes
+# need the same answer.
+embedded_swift_capable() {
+    target=$1
+    case $target in
+        aarch64-none-none-elf) capability=$embedded_capability_aarch64 ;;
+        x86_64-unknown-none-elf) capability=$embedded_capability_x64 ;;
+        riscv64-none-none-eabi) capability=$embedded_capability_rv64 ;;
+        *) return 1 ;;
+    esac
+    if [ -z "$capability" ]; then
+        compiler=${EMBEDDED_SWIFTC:-swiftc}
+        compiler_path=$(command -v "$compiler" 2>/dev/null || true)
+        capability=no
+        if [ -n "$compiler_path" ]; then
+            probe_source=$out/embedded-capability.swift
+            if [ ! -f "$probe_source" ]; then
+                printf '%s\n' 'func tarwinEmbeddedCapabilityProbe() {}' >"$probe_source"
+            fi
+            probe_object=$out/embedded-capability-$target.o
+            if "$compiler_path" -wmo -target "$target" \
+                -enable-experimental-feature Embedded \
+                -enable-experimental-feature Extern \
+                -enable-experimental-feature RawLayout \
+                -enable-experimental-feature Volatile \
+                -enable-builtin-module -no-allocations -parse-as-library \
+                -emit-object -o "$probe_object" "$probe_source" >/dev/null 2>&1; then
+                capability=yes
+            fi
+        fi
+        case $target in
+            aarch64-none-none-elf) embedded_capability_aarch64=$capability ;;
+            x86_64-unknown-none-elf) embedded_capability_x64=$capability ;;
+            riscv64-none-none-eabi) embedded_capability_rv64=$capability ;;
+        esac
+    fi
+    [ "$capability" = yes ]
+}
+
+run_script_embedded() {
+    script=$1
+    shift
+    compiler=${EMBEDDED_SWIFTC:-swiftc}
+    compiler_path=$(command -v "$compiler" 2>/dev/null || true)
+    host_swiftc=$(command -v swiftc 2>/dev/null || true)
+    if [ "$compiler_path" = "$host_swiftc" ]; then
+        run_script "$script" "$@"
+        return 0
+    fi
+    shimdir=$out/embedded-swift-shims
+    mkdir -p "$shimdir"
+    printf '%s\n' '#!/bin/sh' 'exec "$TARWIN_EMBEDDED_SWIFTC" "$@"' >"$shimdir/swiftc"
+    chmod +x "$shimdir/swiftc"
+    compiler_bin=$(CDPATH= cd -- "$(dirname -- "$compiler_path")" && pwd)
+    ( export TARWIN_EMBEDDED_SWIFTC="$compiler_path" PATH="$shimdir:$compiler_bin:$PATH"
+      run_script "$script" "$@" )
+}
+
+run_embedded_probe() {
+    qemu=$1
+    script=$2
+    target=$3
+    if ! have "$qemu" || ! have timeout; then
+        echo "$script: not run on this host ($qemu or timeout is not on PATH)" >&2
+        return 0
+    fi
+    if ! embedded_swift_capable "$target"; then
+        echo "$script: not run on this host (swiftc cannot compile Embedded Swift for $target)" >&2
+        return 0
+    fi
+    run_script_embedded "$script"
+}
+
+# A compile-time kernel-profile or embedded-code gate is not parameterized by
+# ISA: it either compiles every target its script inspects or produces no
+# evidence. Require all of those targets before running it.
+run_embedded_script() {
+    script=$1
+    shift
+    embedded_missing_targets=""
+    for embedded_target in "$@"; do
+        if ! embedded_swift_capable "$embedded_target"; then
+            embedded_missing_targets="$embedded_missing_targets $embedded_target"
+        fi
+    done
+    if [ -n "$embedded_missing_targets" ]; then
+        echo "$script: not run on this host (swiftc cannot compile Embedded Swift for$embedded_missing_targets)" >&2
+        return 0
+    fi
+    run_script_embedded "$script"
+}
+
 # Several execution probes take the architectures to run as arguments and
 # default to all three; run each on the ISAs this host's emulators cover
 # rather than failing the run on the first missing machine.
@@ -99,24 +204,77 @@ run_multiarch_probe() {
     run_script "$script" $guest_archs
 }
 
-run_script "$root/kcore/tests/check-kernel-profile.sh"
-run_script "$root/tarwin-arch-aarch64/tests/check-kernel-profile.sh"
-run_script "$root/tarwin-arch-x64/tests/check-kernel-profile.sh"
-run_script "$root/tarwin-arch-rv64/tests/check-kernel-profile.sh"
-run_script "$root/tarwin-time/tests/check-kernel-profile.sh"
-run_script "$root/tarwin-mm/tests/check-kernel-profile.sh"
-run_script "$root/tarwin-sched/tests/check-kernel-profile.sh"
-run_script "$root/tarwin-sync/tests/check-kernel-profile.sh"
-run_script "$root/tarwin-ipc/tests/check-kernel-profile.sh"
-run_script "$root/tarwin-object/tests/check-kernel-profile.sh"
-run_script "$root/tarwin-syscall/tests/check-kernel-profile.sh"
-run_script "$root/tarwin-net/check-kernel-profile.sh"
-run_script "$root/tarwin-panic/tests/check-kernel-profile.sh"
-run_script "$root/tarwin-panic/faults/check-kernel-profile.sh"
-run_script "$root/tarwin-panic/recovery/check-kernel-profile.sh"
-run_script "$root/tarwin-device/check-profile.sh"
-run_script "$root/tarwin-gpu/check-profile.sh"
-run_script "$root/tarwin-hv/check-profile.sh"
+# Select the ISAs whose Embedded Swift target this host's compiler carries.
+# The selected and missing lists both start with no leading space; the missing
+# list is also convenient in diagnostics when it is nonempty.
+select_embedded_archs() {
+    embedded_selected_archs=""
+    embedded_missing_archs=""
+    for embedded_arch in "$@"; do
+        case $embedded_arch in
+            aarch64) embedded_target=aarch64-none-none-elf ;;
+            x64) embedded_target=x86_64-unknown-none-elf ;;
+            rv64) embedded_target=riscv64-none-none-eabi ;;
+            *) continue ;;
+        esac
+        if embedded_swift_capable "$embedded_target"; then
+            embedded_selected_archs="$embedded_selected_archs $embedded_arch"
+        else
+            embedded_missing_archs="$embedded_missing_archs $embedded_arch"
+        fi
+    done
+    embedded_selected_archs=${embedded_selected_archs# }
+    embedded_missing_archs=${embedded_missing_archs# }
+}
+
+# The multi-architecture execution probes compile each ISA's kernel image in
+# Embedded Swift. Give each ISA its target's capability verdict independently:
+# a toolchain that carries one embedded target but not another still produces
+# the evidence it can, and the absent ISAs are reported as harness absence.
+run_embedded_multiarch_probe() {
+    script=$1
+    if [ -z "$guest_archs" ] || ! have timeout; then
+        echo "$script: not run on this host (no QEMU system emulator or timeout is on PATH)" >&2
+        return 0
+    fi
+    # The architecture list is a deliberate word split: one argument per ISA.
+    # shellcheck disable=SC2086
+    select_embedded_archs $guest_archs
+    embedded_archs=$embedded_selected_archs
+    embedded_missing=$embedded_missing_archs
+    if [ -n "$embedded_missing" ]; then
+        embedded_missing=" $embedded_missing"
+    fi
+    if [ -z "$embedded_archs" ]; then
+        echo "$script: not run on this host (swiftc cannot compile Embedded Swift for any available ISA)" >&2
+        return 0
+    fi
+    if [ -n "$embedded_missing" ]; then
+        echo "$script: not run for$embedded_missing on this host (swiftc cannot compile that ISA's Embedded Swift target)" >&2
+    fi
+    # The architecture list is a deliberate word split: one argument per ISA.
+    # shellcheck disable=SC2086
+    run_script_embedded "$script" $embedded_archs
+}
+
+run_embedded_script "$root/kcore/tests/check-kernel-profile.sh" aarch64-none-none-elf
+run_embedded_script "$root/tarwin-arch-aarch64/tests/check-kernel-profile.sh" aarch64-none-none-elf
+run_embedded_script "$root/tarwin-arch-x64/tests/check-kernel-profile.sh" x86_64-unknown-none-elf
+run_embedded_script "$root/tarwin-arch-rv64/tests/check-kernel-profile.sh" riscv64-none-none-eabi
+run_embedded_script "$root/tarwin-time/tests/check-kernel-profile.sh" aarch64-none-none-elf x86_64-unknown-none-elf riscv64-none-none-eabi
+run_embedded_script "$root/tarwin-mm/tests/check-kernel-profile.sh" aarch64-none-none-elf x86_64-unknown-none-elf riscv64-none-none-eabi
+run_embedded_script "$root/tarwin-sched/tests/check-kernel-profile.sh" aarch64-none-none-elf x86_64-unknown-none-elf riscv64-none-none-eabi
+run_embedded_script "$root/tarwin-sync/tests/check-kernel-profile.sh" aarch64-none-none-elf x86_64-unknown-none-elf riscv64-none-none-eabi
+run_embedded_script "$root/tarwin-ipc/tests/check-kernel-profile.sh" aarch64-none-none-elf x86_64-unknown-none-elf riscv64-none-none-eabi
+run_embedded_script "$root/tarwin-object/tests/check-kernel-profile.sh" aarch64-none-none-elf x86_64-unknown-none-elf riscv64-none-none-eabi
+run_embedded_script "$root/tarwin-syscall/tests/check-kernel-profile.sh" aarch64-none-none-elf x86_64-unknown-none-elf riscv64-none-none-eabi
+run_embedded_script "$root/tarwin-net/check-kernel-profile.sh" aarch64-none-none-elf x86_64-unknown-none-elf riscv64-none-none-eabi
+run_embedded_script "$root/tarwin-panic/tests/check-kernel-profile.sh" aarch64-none-none-elf x86_64-unknown-none-elf riscv64-none-none-eabi
+run_embedded_script "$root/tarwin-panic/faults/check-kernel-profile.sh" aarch64-none-none-elf x86_64-unknown-none-elf riscv64-none-none-eabi
+run_embedded_script "$root/tarwin-panic/recovery/check-kernel-profile.sh" aarch64-none-none-elf x86_64-unknown-none-elf riscv64-none-none-eabi
+run_embedded_script "$root/tarwin-device/check-profile.sh" aarch64-none-none-elf x86_64-unknown-none-elf riscv64-none-none-eabi
+run_embedded_script "$root/tarwin-gpu/check-profile.sh" aarch64-none-none-elf x86_64-unknown-none-elf riscv64-none-none-eabi
+run_embedded_script "$root/tarwin-hv/check-profile.sh" aarch64-none-none-elf x86_64-unknown-none-elf riscv64-none-none-eabi
 entry_assembly_tools=yes
 for tool in clang llvm-nm llvm-objdump; do
     if ! llvm_tool "$tool"; then
@@ -130,28 +288,28 @@ if [ -n "$entry_assembly_tools" ]; then
 else
     echo "entry assembly checks: not run on this host (clang, llvm-nm or llvm-objdump is not available)" >&2
 fi
-run_script "$root/tarwin-arch-x64/tests/check-embedded.sh"
-run_script "$root/tarwin-arch-rv64/tests/check-embedded.sh"
-run_script "$root/tarwin-arch-aarch64/tests/check-embedded-typecheck.sh"
+run_embedded_script "$root/tarwin-arch-x64/tests/check-embedded.sh" x86_64-unknown-none-elf
+run_embedded_script "$root/tarwin-arch-rv64/tests/check-embedded.sh" riscv64-none-none-eabi
+run_embedded_script "$root/tarwin-arch-aarch64/tests/check-embedded-typecheck.sh" aarch64-none-none-elf
 run_script "$root/tarwin-arch-aarch64/tests/check-stack-depth.sh"
-run_probe qemu-system-aarch64 "$root/tarwin-arch-aarch64/tests/MemoryRoutinesProbe/run.sh"
-run_probe qemu-system-aarch64 "$root/tarwin-arch-aarch64/tests/PreemptionProbe/run.sh"
-run_probe qemu-system-aarch64 "$root/tarwin-arch-aarch64/tests/IPIProbe/run.sh"
-run_probe qemu-system-aarch64 "$root/tarwin-arch-aarch64/tests/ShootdownProbe/run.sh"
-run_probe qemu-system-aarch64 "$root/tarwin-arch-aarch64/tests/LPIProbe/run.sh"
-run_probe qemu-system-aarch64 "$root/tarwin-arch-aarch64/tests/EntropyProbe/run.sh"
-run_probe qemu-system-aarch64 "$root/tarwin-arch-aarch64/tests/FirmwareIdleProbe/run.sh"
-run_probe qemu-system-aarch64 "$root/tarwin-arch-aarch64/tests/KernelDebugProbe/run.sh"
-run_probe qemu-system-aarch64 "$root/tarwin-arch-aarch64/tests/KernelDebugSMPProbe/run.sh"
+run_embedded_probe qemu-system-aarch64 "$root/tarwin-arch-aarch64/tests/MemoryRoutinesProbe/run.sh" aarch64-none-none-elf
+run_embedded_probe qemu-system-aarch64 "$root/tarwin-arch-aarch64/tests/PreemptionProbe/run.sh" aarch64-none-none-elf
+run_embedded_probe qemu-system-aarch64 "$root/tarwin-arch-aarch64/tests/IPIProbe/run.sh" aarch64-none-none-elf
+run_embedded_probe qemu-system-aarch64 "$root/tarwin-arch-aarch64/tests/ShootdownProbe/run.sh" aarch64-none-none-elf
+run_embedded_probe qemu-system-aarch64 "$root/tarwin-arch-aarch64/tests/LPIProbe/run.sh" aarch64-none-none-elf
+run_embedded_probe qemu-system-aarch64 "$root/tarwin-arch-aarch64/tests/EntropyProbe/run.sh" aarch64-none-none-elf
+run_embedded_probe qemu-system-aarch64 "$root/tarwin-arch-aarch64/tests/FirmwareIdleProbe/run.sh" aarch64-none-none-elf
+run_embedded_probe qemu-system-aarch64 "$root/tarwin-arch-aarch64/tests/KernelDebugProbe/run.sh" aarch64-none-none-elf
+run_embedded_probe qemu-system-aarch64 "$root/tarwin-arch-aarch64/tests/KernelDebugSMPProbe/run.sh" aarch64-none-none-elf
 run_probe qemu-system-aarch64 "$root/tarwin-arch-aarch64/tests/ContextSwitchProbe/run.sh"
 run_probe qemu-system-aarch64 "$root/tarwin-arch-aarch64/tests/ControlFlowProbe/run.sh"
 run_probe qemu-system-aarch64 "$root/tarwin-arch-aarch64/tests/ExceptionVectorProbe/run.sh"
 run_probe qemu-system-aarch64 "$root/tarwin-arch-aarch64/tests/GICInterruptProbe/run.sh"
 run_probe qemu-system-aarch64 "$root/tarwin-arch-aarch64/tests/KernelEntryProbe/run.sh"
-run_probe qemu-system-aarch64 "$root/tarwin-arch-aarch64/tests/KernelFloatingPointProbe/run.sh"
-run_probe qemu-system-aarch64 "$root/tarwin-arch-aarch64/tests/KernelShadowStackProbe/run.sh"
-run_probe qemu-system-aarch64 "$root/tarwin-arch-aarch64/tests/LPA2TranslationProbe/run.sh"
-run_probe qemu-system-aarch64 "$root/tarwin-arch-aarch64/tests/LiveTranslationProbe/run.sh"
+run_embedded_probe qemu-system-aarch64 "$root/tarwin-arch-aarch64/tests/KernelFloatingPointProbe/run.sh" aarch64-none-none-elf
+run_embedded_probe qemu-system-aarch64 "$root/tarwin-arch-aarch64/tests/KernelShadowStackProbe/run.sh" aarch64-none-none-elf
+run_embedded_probe qemu-system-aarch64 "$root/tarwin-arch-aarch64/tests/LPA2TranslationProbe/run.sh" aarch64-none-none-elf
+run_embedded_probe qemu-system-aarch64 "$root/tarwin-arch-aarch64/tests/LiveTranslationProbe/run.sh" aarch64-none-none-elf
 run_probe qemu-system-aarch64 "$root/tarwin-arch-aarch64/tests/MTEProbe/run.sh"
 run_probe qemu-system-aarch64 "$root/tarwin-arch-aarch64/tests/SMEStateProbe/run.sh"
 run_probe qemu-system-aarch64 "$root/tarwin-arch-aarch64/tests/SVEStateProbe/run.sh"
@@ -163,64 +321,64 @@ run_probe qemu-system-aarch64 "$root/tarwin-arch-aarch64/tests/SyscallEntryProbe
 run_probe qemu-system-aarch64 "$root/tarwin-arch-aarch64/tests/SVECallBoundaryProbe/run.sh"
 run_script "$root/tarwin-arch-rv64/tests/check-stack-depth.sh"
 run_script "$root/tarwin-arch-x64/tests/check-stack-depth.sh"
-run_probe qemu-system-riscv64 "$root/tarwin-arch-rv64/tests/MemoryRoutinesProbe/run.sh"
-run_probe qemu-system-riscv64 "$root/tarwin-arch-rv64/tests/ContextSwitchProbe/run.sh"
+run_embedded_probe qemu-system-riscv64 "$root/tarwin-arch-rv64/tests/MemoryRoutinesProbe/run.sh" riscv64-none-none-eabi
+run_embedded_probe qemu-system-riscv64 "$root/tarwin-arch-rv64/tests/ContextSwitchProbe/run.sh" riscv64-none-none-eabi
 run_probe qemu-system-riscv64 "$root/tarwin-arch-rv64/tests/ControlFlowProbe/run.sh"
 run_probe qemu-system-riscv64 "$root/tarwin-arch-rv64/tests/GuestEntryProbe/run.sh"
-run_probe qemu-system-riscv64 "$root/tarwin-arch-rv64/tests/LiveTranslationProbe/run.sh"
-run_probe qemu-system-riscv64 "$root/tarwin-arch-rv64/tests/PreemptionProbe/run.sh"
-run_probe qemu-system-riscv64 "$root/tarwin-arch-rv64/tests/IPIProbe/run.sh"
-run_probe qemu-system-riscv64 "$root/tarwin-arch-rv64/tests/ShootdownProbe/run.sh"
-run_probe qemu-system-x86_64 "$root/tarwin-arch-x64/tests/MemoryRoutinesProbe/run.sh"
+run_embedded_probe qemu-system-riscv64 "$root/tarwin-arch-rv64/tests/LiveTranslationProbe/run.sh" riscv64-none-none-eabi
+run_embedded_probe qemu-system-riscv64 "$root/tarwin-arch-rv64/tests/PreemptionProbe/run.sh" riscv64-none-none-eabi
+run_embedded_probe qemu-system-riscv64 "$root/tarwin-arch-rv64/tests/IPIProbe/run.sh" riscv64-none-none-eabi
+run_embedded_probe qemu-system-riscv64 "$root/tarwin-arch-rv64/tests/ShootdownProbe/run.sh" riscv64-none-none-eabi
+run_embedded_probe qemu-system-x86_64 "$root/tarwin-arch-x64/tests/MemoryRoutinesProbe/run.sh" x86_64-unknown-none-elf
 run_probe qemu-system-x86_64 "$root/tarwin-arch-x64/tests/GuestEntryProbe/run.sh"
-run_probe qemu-system-x86_64 "$root/tarwin-arch-x64/tests/LiveTranslationProbe/run.sh"
-run_probe qemu-system-x86_64 "$root/tarwin-arch-x64/tests/PreemptionProbe/run.sh"
-run_probe qemu-system-x86_64 "$root/tarwin-arch-x64/tests/IPIProbe/run.sh"
+run_embedded_probe qemu-system-x86_64 "$root/tarwin-arch-x64/tests/LiveTranslationProbe/run.sh" x86_64-unknown-none-elf
+run_embedded_probe qemu-system-x86_64 "$root/tarwin-arch-x64/tests/PreemptionProbe/run.sh" x86_64-unknown-none-elf
+run_embedded_probe qemu-system-x86_64 "$root/tarwin-arch-x64/tests/IPIProbe/run.sh" x86_64-unknown-none-elf
 run_probe qemu-system-x86_64 "$root/tarwin-arch-x64/tests/KernelDebugProbe/run.sh"
-run_probe qemu-system-x86_64 "$root/tarwin-arch-x64/tests/KernelDebugSMPProbe/run.sh"
-run_probe qemu-system-riscv64 "$root/tarwin-arch-rv64/tests/KernelDebugProbe/run.sh"
-run_probe qemu-system-riscv64 "$root/tarwin-arch-rv64/tests/KernelDebugSMPProbe/run.sh"
-run_probe qemu-system-x86_64 "$root/tarwin-arch-x64/tests/ShootdownProbe/run.sh"
-run_probe qemu-system-x86_64 "$root/tarwin-arch-x64/tests/MachineCheckProbe/run.sh"
+run_embedded_probe qemu-system-x86_64 "$root/tarwin-arch-x64/tests/KernelDebugSMPProbe/run.sh" x86_64-unknown-none-elf
+run_embedded_probe qemu-system-riscv64 "$root/tarwin-arch-rv64/tests/KernelDebugProbe/run.sh" riscv64-none-none-eabi
+run_embedded_probe qemu-system-riscv64 "$root/tarwin-arch-rv64/tests/KernelDebugSMPProbe/run.sh" riscv64-none-none-eabi
+run_embedded_probe qemu-system-x86_64 "$root/tarwin-arch-x64/tests/ShootdownProbe/run.sh" x86_64-unknown-none-elf
+run_embedded_probe qemu-system-x86_64 "$root/tarwin-arch-x64/tests/MachineCheckProbe/run.sh" x86_64-unknown-none-elf
 run_probe qemu-system-x86_64 "$root/tarwin-arch-x64/tests/ContextSwitchProbe/run.sh"
 run_probe qemu-system-x86_64 "$root/tarwin-arch-x64/tests/ExceptionVectorProbe/run.sh"
 run_probe qemu-system-x86_64 "$root/tarwin-arch-x64/tests/KernelEntryProbe/run.sh"
 run_probe qemu-system-x86_64 "$root/tarwin-arch-x64/tests/UserCopyProbe/run.sh"
 run_probe qemu-system-x86_64 "$root/tarwin-arch-x64/tests/SyscallEntryProbe/run.sh"
-run_probe qemu-system-x86_64 "$root/tarwin-arch-x64/tests/APTrampolineProbe/run.sh"
+run_embedded_probe qemu-system-x86_64 "$root/tarwin-arch-x64/tests/APTrampolineProbe/run.sh" x86_64-unknown-none-elf
 run_probe qemu-system-riscv64 "$root/tarwin-arch-rv64/tests/ExceptionVectorProbe/run.sh"
 run_probe qemu-system-riscv64 "$root/tarwin-arch-rv64/tests/KernelEntryProbe/run.sh"
 run_probe qemu-system-riscv64 "$root/tarwin-arch-rv64/tests/UserCopyProbe/run.sh"
 run_probe qemu-system-riscv64 "$root/tarwin-arch-rv64/tests/UserModeEntryProbe/run.sh"
 run_probe qemu-system-x86_64 "$root/tarwin-arch-x64/tests/ControlFlowProbe/run.sh"
-run_probe qemu-system-x86_64 "$root/tarwin-arch-x64/tests/FiveLevelPagingProbe/run.sh"
+run_embedded_probe qemu-system-x86_64 "$root/tarwin-arch-x64/tests/FiveLevelPagingProbe/run.sh" x86_64-unknown-none-elf
 run_probe qemu-system-x86_64 "$root/tarwin-arch-x64/tests/HardwareEntropyProbe/run.sh"
-run_probe qemu-system-x86_64 "$root/tarwin-arch-x64/tests/IdleWaitProbe/run.sh"
-run_probe qemu-system-x86_64 "$root/tarwin-power/power-ports/Tests/HaltIdleProbe/run.sh"
-run_probe qemu-system-x86_64 "$root/tarwin-arch-x64/tests/KernelFloatingPointProbe/run.sh"
-run_probe qemu-system-x86_64 "$root/tarwin-arch-x64/tests/MonitorWaitProbe/run.sh"
+run_embedded_probe qemu-system-x86_64 "$root/tarwin-arch-x64/tests/IdleWaitProbe/run.sh" x86_64-unknown-none-elf
+run_embedded_probe qemu-system-x86_64 "$root/tarwin-power/power-ports/Tests/HaltIdleProbe/run.sh" x86_64-unknown-none-elf
+run_embedded_probe qemu-system-x86_64 "$root/tarwin-arch-x64/tests/KernelFloatingPointProbe/run.sh" x86_64-unknown-none-elf
+run_embedded_probe qemu-system-x86_64 "$root/tarwin-arch-x64/tests/MonitorWaitProbe/run.sh" x86_64-unknown-none-elf
 run_probe qemu-system-x86_64 "$root/tarwin-arch-x64/tests/ProcessorIdentityProbe/run.sh"
 run_probe qemu-system-x86_64 "$root/tarwin-arch-x64/tests/SpeculationEntryProbe/run.sh"
 run_probe qemu-system-riscv64 "$root/tarwin-arch-rv64/tests/EntropyProbe/run.sh"
-run_probe qemu-system-riscv64 "$root/tarwin-arch-rv64/tests/FirmwareIdleProbe/run.sh"
-run_probe qemu-system-riscv64 "$root/tarwin-arch-rv64/tests/KernelFloatingPointProbe/run.sh"
+run_embedded_probe qemu-system-riscv64 "$root/tarwin-arch-rv64/tests/FirmwareIdleProbe/run.sh" riscv64-none-none-eabi
+run_embedded_probe qemu-system-riscv64 "$root/tarwin-arch-rv64/tests/KernelFloatingPointProbe/run.sh" riscv64-none-none-eabi
 run_probe qemu-system-riscv64 "$root/tarwin-arch-rv64/tests/MachineIdentityProbe/run.sh"
-run_probe qemu-system-riscv64 "$root/tarwin-arch-rv64/tests/HardLockupProbe/run.sh"
+run_embedded_probe qemu-system-riscv64 "$root/tarwin-arch-rv64/tests/HardLockupProbe/run.sh" riscv64-none-none-eabi
 run_probe qemu-system-riscv64 "$root/tarwin-arch-rv64/tests/SpeculationEntryProbe/run.sh"
 
 # Memory-management, security, syscall, panic, probe-toolchain, counter and
 # hypervisor execution probes: the remaining portable probes of the tree,
 # each booting its composed kernel under the ISA's emulator.
-run_probe qemu-system-aarch64 "$root/tarwin-mm/ports/tests/LargeRangeProbe/run.sh"
-run_probe qemu-system-riscv64 "$root/tarwin-mm/ports/tests/LargeRangeProbeRv64/run.sh"
-run_probe qemu-system-x86_64 "$root/tarwin-mm/ports/tests/LargeRangeProbeX64/run.sh"
-run_probe qemu-system-aarch64 "$root/tarwin-mm/ports/tests/TaggedHeapProbe/run.sh"
-run_probe qemu-system-aarch64 "$root/tarwin-mm/ports/tests/UserTranslationsProbe/run.sh"
-run_probe qemu-system-riscv64 "$root/tarwin-mm/ports/tests/UserTranslationsProbeRv64/run.sh"
-run_probe qemu-system-x86_64 "$root/tarwin-mm/ports/tests/UserTranslationsProbeX64/run.sh"
-run_multiarch_probe "$root/tarwin-security/tests/SecurityExecutionProbe/run.sh"
-run_probe qemu-system-x86_64 "$root/tarwin-security/tests/SpeculationExecutionProbe/run.sh"
-run_multiarch_probe "$root/tarwin-syscall/tests/UserTrapProbe/run.sh"
+run_embedded_probe qemu-system-aarch64 "$root/tarwin-mm/ports/tests/LargeRangeProbe/run.sh" aarch64-none-none-elf
+run_embedded_probe qemu-system-riscv64 "$root/tarwin-mm/ports/tests/LargeRangeProbeRv64/run.sh" riscv64-none-none-eabi
+run_embedded_probe qemu-system-x86_64 "$root/tarwin-mm/ports/tests/LargeRangeProbeX64/run.sh" x86_64-unknown-none-elf
+run_embedded_probe qemu-system-aarch64 "$root/tarwin-mm/ports/tests/TaggedHeapProbe/run.sh" aarch64-none-none-elf
+run_embedded_probe qemu-system-aarch64 "$root/tarwin-mm/ports/tests/UserTranslationsProbe/run.sh" aarch64-none-none-elf
+run_embedded_probe qemu-system-riscv64 "$root/tarwin-mm/ports/tests/UserTranslationsProbeRv64/run.sh" riscv64-none-none-eabi
+run_embedded_probe qemu-system-x86_64 "$root/tarwin-mm/ports/tests/UserTranslationsProbeX64/run.sh" x86_64-unknown-none-elf
+run_embedded_multiarch_probe "$root/tarwin-security/tests/SecurityExecutionProbe/run.sh"
+run_embedded_probe qemu-system-x86_64 "$root/tarwin-security/tests/SpeculationExecutionProbe/run.sh" x86_64-unknown-none-elf
+run_embedded_multiarch_probe "$root/tarwin-syscall/tests/UserTrapProbe/run.sh"
 libtessera_probe_tools=yes
 for tool in swiftc clang ld.lld llvm-objcopy; do
     if ! llvm_tool "$tool"; then
@@ -231,25 +389,25 @@ if [ -n "$libtessera_probe_tools" ]; then
     # The native LibTessera target probe boots an unprivileged process on
     # each available ISA and drives typed library calls through the kernel's
     # real trap decoder, dispatcher and call providers.
-    run_multiarch_probe "$root/libtessera/Tests/TargetProbe/run.sh"
+    run_embedded_multiarch_probe "$root/libtessera/Tests/TargetProbe/run.sh"
 else
     echo "LibTessera target probe: not run on this host (swiftc, clang, ld.lld or llvm-objcopy is not available)" >&2
 fi
-run_multiarch_probe "$root/tarwin-probe/tests/NativeHitProbe/run.sh"
-run_multiarch_probe "$root/tarwin-panic/tests/LivePanicProbe/run.sh"
-run_probe qemu-system-aarch64 "$root/tarwin-trace/counters/tests/Aarch64CounterProbe/run.sh"
+run_embedded_multiarch_probe "$root/tarwin-probe/tests/NativeHitProbe/run.sh"
+run_embedded_multiarch_probe "$root/tarwin-panic/tests/LivePanicProbe/run.sh"
+run_embedded_probe qemu-system-aarch64 "$root/tarwin-trace/counters/tests/Aarch64CounterProbe/run.sh" aarch64-none-none-elf
 run_probe qemu-system-aarch64 "$root/tarwin-hv/tests/ArmStageTwoProbe/run.sh"
 run_probe qemu-system-riscv64 "$root/tarwin-hv/tests/RVStageTwoProbe/run.sh"
 run_probe qemu-system-x86_64 "$root/tarwin-hv/tests/X64StageTwoProbe/run.sh"
-run_multiarch_probe "$root/tarwin-update/tests/SoftRebootProbe/run.sh"
+run_embedded_multiarch_probe "$root/tarwin-update/tests/SoftRebootProbe/run.sh"
 
-run_multiarch_probe "$root/tarwin-loader/tests/LoaderExecutionProbe/run.sh"
-run_probe qemu-system-aarch64 "$root/tarwin-sched/tests/Aarch64SchedulingProbe/run.sh"
-run_probe qemu-system-aarch64 "$root/tarwin-sched/tests/Aarch64SMPSchedulingProbe/run.sh"
-run_probe qemu-system-x86_64 "$root/tarwin-sched/tests/X64SchedulingProbe/run.sh"
-run_probe qemu-system-x86_64 "$root/tarwin-sched/tests/X64SMPSchedulingProbe/run.sh"
-run_probe qemu-system-riscv64 "$root/tarwin-sched/tests/Rv64SchedulingProbe/run.sh"
-run_probe qemu-system-riscv64 "$root/tarwin-sched/tests/Rv64SMPSchedulingProbe/run.sh"
+run_embedded_multiarch_probe "$root/tarwin-loader/tests/LoaderExecutionProbe/run.sh"
+run_embedded_probe qemu-system-aarch64 "$root/tarwin-sched/tests/Aarch64SchedulingProbe/run.sh" aarch64-none-none-elf
+run_embedded_probe qemu-system-aarch64 "$root/tarwin-sched/tests/Aarch64SMPSchedulingProbe/run.sh" aarch64-none-none-elf
+run_embedded_probe qemu-system-x86_64 "$root/tarwin-sched/tests/X64SchedulingProbe/run.sh" x86_64-unknown-none-elf
+run_embedded_probe qemu-system-x86_64 "$root/tarwin-sched/tests/X64SMPSchedulingProbe/run.sh" x86_64-unknown-none-elf
+run_embedded_probe qemu-system-riscv64 "$root/tarwin-sched/tests/Rv64SchedulingProbe/run.sh" riscv64-none-none-eabi
+run_embedded_probe qemu-system-riscv64 "$root/tarwin-sched/tests/Rv64SMPSchedulingProbe/run.sh" riscv64-none-none-eabi
 
 for pkg in kcore tarboot tarwin-boot tarwin-arch-aarch64 tarwin-arch-x64 tarwin-arch-rv64 tarwin-arch-hosted tarwin-loader tarwin-mm tarwin-time tarwin-sched; do
     swift test --package-path "$root/$pkg" --scratch-path "$out/host-$pkg"
@@ -272,7 +430,22 @@ run_guest_script() {
         echo "$script: not run on this host (no QEMU system emulator, timeout or nice is on PATH)" >&2
         return 0
     fi
-    ( export TARWIN_GUEST_ARCHS="$guest_archs"; run_script "$script" )
+    # The architecture list is a deliberate word split: one argument per ISA.
+    # shellcheck disable=SC2086
+    select_embedded_archs $guest_archs
+    guest_embedded_archs=$embedded_selected_archs
+    guest_embedded_missing=$embedded_missing_archs
+    if [ -n "$guest_embedded_missing" ]; then
+        guest_embedded_missing=" $guest_embedded_missing"
+    fi
+    if [ -z "$guest_embedded_archs" ]; then
+        echo "$script: not run on this host (swiftc cannot compile Embedded Swift for any available ISA)" >&2
+        return 0
+    fi
+    if [ -n "$guest_embedded_missing" ]; then
+        echo "$script: not run for$guest_embedded_missing on this host (swiftc cannot compile that ISA's Embedded Swift target)" >&2
+    fi
+    ( export TARWIN_GUEST_ARCHS="$guest_embedded_archs"; run_script_embedded "$script" )
 }
 
 # Boot TarwinBoot's measured slot-selection and fallback behavior in the
@@ -343,7 +516,14 @@ run_guest_script "$root/conformance/check-preemption-guest.sh"
 # machine-local beyond QEMU. The doorbell phases name all three ISAs
 # unconditionally, so the plan gates on the host covering every one.
 if have qemu-system-aarch64 && have qemu-system-x86_64 && have qemu-system-riscv64 && have timeout && have nice; then
-    ( export TARWIN_GUEST_ARCHS="$guest_archs"; run_script "$root/conformance/check-gpu-guest.sh" )
+    # The architecture list is a deliberate word split: one argument per ISA.
+    # shellcheck disable=SC2086
+    select_embedded_archs $guest_archs
+    if [ -z "$embedded_missing_archs" ]; then
+        ( export TARWIN_GUEST_ARCHS="$guest_archs"; run_script_embedded "$root/conformance/check-gpu-guest.sh" )
+    else
+        echo "gpu guest: not run on this host (swiftc cannot compile Embedded Swift for $embedded_missing_archs)" >&2
+    fi
 else
     echo "gpu guest: not run on this host (not all three QEMU system emulators, timeout or nice are on PATH)" >&2
 fi
@@ -360,12 +540,12 @@ fi
 case $qemu_aarch64_major in
     ''|*[!0-9]*) qemu_aarch64_major=0 ;;
 esac
-if [ "$qemu_aarch64_major" -ge 8 ] && have timeout && have nice; then
-    run_script "$root/conformance/check-devices-guest.sh"
-    run_script "$root/conformance/check-device-restart-guest.sh"
-    run_script "$root/conformance/check-device-hotplug-guest.sh"
+if [ "$qemu_aarch64_major" -ge 8 ] && have timeout && have nice && embedded_swift_capable aarch64-none-none-elf; then
+    run_script_embedded "$root/conformance/check-devices-guest.sh"
+    run_script_embedded "$root/conformance/check-device-restart-guest.sh"
+    run_script_embedded "$root/conformance/check-device-hotplug-guest.sh"
 else
-    echo "devices, device restart and device hot-plug guests: not run on this host (no qemu-system-aarch64 8.0 or later, timeout or nice)" >&2
+    echo "devices, device restart and device hot-plug guests: not run on this host (no qemu-system-aarch64 8.0 or later, timeout, nice or embedded aarch64 Swift)" >&2
 fi
 
 # The debug-dump guest writes a kernel memory dump through QEMU's NVMe,
@@ -386,10 +566,19 @@ for dump_arch in $guest_archs; do
     fi
 done
 dump_archs=${dump_archs# }
+if [ -n "$dump_archs" ]; then
+    # The architecture list is a deliberate word split: one argument per ISA.
+    # shellcheck disable=SC2086
+    select_embedded_archs $dump_archs
+    dump_archs=$embedded_selected_archs
+    if [ -n "$embedded_missing_archs" ]; then
+        echo "dump guest: not run for $embedded_missing_archs on this host (swiftc cannot compile that ISA's Embedded Swift target)" >&2
+    fi
+fi
 if [ -n "$dump_archs" ] && have timeout && have nice; then
-    ( export TARWIN_GUEST_ARCHS="$dump_archs"; run_script "$root/conformance/check-dump-guest.sh" )
+    ( export TARWIN_GUEST_ARCHS="$dump_archs"; run_script_embedded "$root/conformance/check-dump-guest.sh" )
 else
-    echo "dump guest: not run on this host (no QEMU with a UFS device, timeout or nice)" >&2
+    echo "dump guest: not run on this host (no QEMU with a UFS device and embedded Swift target, timeout or nice)" >&2
 fi
 
 # Boot-chain integration: run the whole section 6 validation matrix on one
@@ -404,10 +593,21 @@ fi
 # tools, so the matrix report is what distinguishes their missing harness
 # evidence from a contradiction of the boot contract.
 if [ -n "$guest_archs" ]; then
+    select_embedded_archs aarch64 x64 rv64
+    boot_embedded_archs=$embedded_selected_archs
+    if [ -n "$embedded_missing_archs" ]; then
+        echo "boot-tests.sh: not run for $embedded_missing_archs on this host (swiftc cannot compile that ISA's Embedded Swift target)" >&2
+    fi
     boot_work=$out/boot-tests
     mkdir "$boot_work"
     boot_status=0
-    ( export TARWIN_BOOT_TESTS_WORK="$boot_work"; run_script "$root/boot-tests.sh" ) || boot_status=$?
+    if [ -n "$boot_embedded_archs" ]; then
+        # The architecture list is a deliberate word split: one argument per ISA.
+        # shellcheck disable=SC2086
+        ( export TARWIN_BOOT_TESTS_WORK="$boot_work"; run_script_embedded "$root/boot-tests.sh" $boot_embedded_archs ) || boot_status=$?
+    else
+        echo "boot-tests.sh: not run on this host (swiftc cannot compile Embedded Swift for any boot architecture)" >&2
+    fi
     boot_report=$boot_work/section6-validation.tsv
     core_rows=0
     core_no_verdict=0
@@ -457,7 +657,17 @@ if [ -n "$guest_archs" ]; then
     esac
 else
     echo "boot-tests.sh boot matrix: not run on this host (no QEMU system emulator is on PATH)" >&2
-    run_script "$root/boot-tests.sh" --only=composition
+    select_embedded_archs aarch64 x64 rv64
+    if [ -n "$embedded_missing_archs" ]; then
+        echo "boot-tests.sh composition: not run for $embedded_missing_archs on this host (swiftc cannot compile that ISA's Embedded Swift target)" >&2
+    fi
+    if [ -n "$embedded_selected_archs" ]; then
+        # The architecture list is a deliberate word split: one argument per ISA.
+        # shellcheck disable=SC2086
+        run_script_embedded "$root/boot-tests.sh" --only=composition $embedded_selected_archs
+    else
+        echo "boot-tests.sh composition: not run on this host (swiftc cannot compile Embedded Swift for any boot architecture)" >&2
+    fi
 fi
 
 # The hosted composition and sandboxed task preflight are macOS integration
@@ -537,12 +747,12 @@ if [ -n "${EMBEDDED_SWIFTC:-}" ]; then
         done
         echo "$target: built W1 in Embedded mode; separately compiled platform and composition source roots without allocations"
     done
-    run_probe qemu-system-aarch64 "$root/tarwin-time/tests/ArmDeadlineProbe/run.sh"
-    run_probe qemu-system-aarch64 "$root/tarwin-time/tests/ArmClockSMPProbe/run.sh"
-    run_probe qemu-system-x86_64 "$root/tarwin-time/tests/X64DeadlineProbe/run.sh"
-    run_probe qemu-system-x86_64 "$root/tarwin-time/tests/X64ReferenceTimerProbe/run.sh"
-    run_probe qemu-system-riscv64 "$root/tarwin-time/tests/RvDeadlineProbe/run.sh"
-    run_probe qemu-system-aarch64 "$root/tarboot/tests/VHEProbe/run.sh"
+    run_embedded_probe qemu-system-aarch64 "$root/tarwin-time/tests/ArmDeadlineProbe/run.sh" aarch64-none-none-elf
+    run_embedded_probe qemu-system-aarch64 "$root/tarwin-time/tests/ArmClockSMPProbe/run.sh" aarch64-none-none-elf
+    run_embedded_probe qemu-system-x86_64 "$root/tarwin-time/tests/X64DeadlineProbe/run.sh" x86_64-unknown-none-elf
+    run_embedded_probe qemu-system-x86_64 "$root/tarwin-time/tests/X64ReferenceTimerProbe/run.sh" x86_64-unknown-none-elf
+    run_embedded_probe qemu-system-riscv64 "$root/tarwin-time/tests/RvDeadlineProbe/run.sh" riscv64-none-none-eabi
+    run_embedded_probe qemu-system-aarch64 "$root/tarboot/tests/VHEProbe/run.sh" aarch64-none-none-elf
 fi
 
 # Firmware interop probes: tarboot's FirmwareProbe, tarwin-syscall's
@@ -678,7 +888,15 @@ if [ -z "$lldb_available" ] && have lldb; then
     lldb_available=yes
 fi
 if [ -n "$lldb_available" ] && [ -n "$guest_archs" ] && have timeout && have nice; then
-    ( export TARWIN_GUEST_ARCHS="$guest_archs"; run_script "$root/conformance/check-stop-guest.sh" )
+    # The architecture list is a deliberate word split: one argument per ISA.
+    # shellcheck disable=SC2086
+    select_embedded_archs $guest_archs
+    if [ -n "$embedded_missing_archs" ]; then
+        echo "stop guest: not run for $embedded_missing_archs on this host (swiftc cannot compile that ISA's Embedded Swift target)" >&2
+    fi
+    if [ -n "$embedded_selected_archs" ]; then
+        ( export TARWIN_GUEST_ARCHS="$embedded_selected_archs"; run_script_embedded "$root/conformance/check-stop-guest.sh" )
+    fi
 else
     echo "stop guest: not run on this host (no LLDB, QEMU system emulator, timeout or nice)" >&2
 fi
@@ -689,7 +907,12 @@ fi
 # the host covering every emulator; the host Metal queue makes it a
 # macOS-only integration path.
 if [ "$(uname -s)" = Darwin ] && have qemu-system-aarch64 && have qemu-system-x86_64 && have qemu-system-riscv64 && have timeout && have nice; then
-    run_script "$root/conformance/check-metal-guest.sh"
+    select_embedded_archs aarch64 x64 rv64
+    if [ -z "$embedded_missing_archs" ]; then
+        run_script_embedded "$root/conformance/check-metal-guest.sh"
+    else
+        echo "metal guest: not run on this host (swiftc cannot compile Embedded Swift for $embedded_missing_archs)" >&2
+    fi
 else
     echo "metal guest: not run on this host (requires macOS with a Metal queue, all three QEMU system emulators, timeout and nice)" >&2
 fi
