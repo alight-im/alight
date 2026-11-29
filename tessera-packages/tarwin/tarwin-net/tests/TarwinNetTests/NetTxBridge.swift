@@ -160,6 +160,63 @@ final class NetTxBridgeZeroCopyTests: XCTestCase {
     XCTAssertFalse(b.publishReferenced(packet(flow: 1), pin: 0) { _, _ in })
   }
 
+  func testCallerPinDoesNotAliasPoolToken() {
+    for referencedFirst in [false, true] {
+      let b = bridge()
+      let pinned = UnsafeMutableRawBufferPointer.allocate(byteCount: 100, alignment: 1)
+      defer { pinned.deallocate() }
+      for i in pinned.indices { pinned[i] = 0x5a }
+      var released: [UInt64] = []
+      let reference = {
+        b.publishReferenced(self.packet(flow: 1), pin: 1) { pin, _ in released.append(pin) }
+      }
+      let copy = {
+        b.publish(NetEgress(connection: 1, bytes: [7], notBefore: 0, flow: 2, background: false))
+      }
+      if referencedFirst {
+        XCTAssertTrue(reference())
+        XCTAssertTrue(copy())
+      } else {
+        XCTAssertTrue(copy())
+        XCTAssertTrue(reference())
+      }
+      var received: [UInt64: [UInt8]] = [:]
+      XCTAssertEqual(b.drain(at: 0, congested: false, read: { pin in
+        pin == 1 ? UnsafeRawBufferPointer(pinned) : nil
+      }) { bytes, flow in
+        received[flow] = Array(bytes)
+        return true
+      }, 2)
+      XCTAssertEqual(received[1], [UInt8](repeating: 0x5a, count: 100))
+      XCTAssertEqual(received[2], [7])
+      XCTAssertEqual(released, [1])
+    }
+  }
+
+  func testDuplicateCallerPinRejectedWithoutDisturbingOriginal() {
+    let b = bridge()
+    let pinned = UnsafeMutableRawBufferPointer.allocate(byteCount: 100, alignment: 1)
+    defer { pinned.deallocate() }
+    for i in pinned.indices { pinned[i] = 9 }
+    var releases = 0
+    XCTAssertTrue(b.publishReferenced(packet(flow: 1), pin: 42) { _, _ in releases += 1 })
+    XCTAssertFalse(b.publishReferenced(packet(flow: 2), pin: 42) { _, _ in
+      XCTFail("rejected pin must not be released")
+    })
+    XCTAssertEqual(b.drain(at: 0, congested: false, read: { _ in
+      UnsafeRawBufferPointer(pinned)
+    }) { _, flow in
+      XCTAssertEqual(flow, 1)
+      return true
+    }, 1)
+    XCTAssertEqual(releases, 1)
+    XCTAssertTrue(b.publishReferenced(packet(flow: 2), pin: 42) { _, _ in releases += 1 })
+    XCTAssertEqual(b.drain(at: 0, congested: false, read: { _ in
+      UnsafeRawBufferPointer(pinned)
+    }) { _, _ in true }, 1)
+    XCTAssertEqual(releases, 2)
+  }
+
   func testReferencedObeysDepartureTimes() {
     let b = bridge()
     let pinned = UnsafeMutableRawBufferPointer.allocate(byteCount: 100, alignment: 1)

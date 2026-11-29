@@ -26,9 +26,14 @@ public final class NetTxBridge {
   private var slotOfPin: [UInt64: Int] = [:]
   /// flow identity per pin, for the transmit handoff.
   private var flowOfPin: [UInt64: UInt64] = [:]
-  /// release callbacks for referenced (zero-copy) pins, keyed by pin token.
-  private var pins: [UInt64: (UInt64, TxDisposition) -> Void] = [:]
-  private var packetFlowOfPin: [UInt64: UInt64] = [:]
+  private struct ReferencedPin {
+    let external: UInt64, flow: UInt64
+    let released: (UInt64, TxDisposition) -> Void
+  }
+  /// Queue tokens are bridge-owned; caller pin identifiers occupy a
+  /// separate namespace and may numerically match a pool token.
+  private var pins: [UInt64: ReferencedPin] = [:]
+  private var externalPins: Set<UInt64> = []
   private var nextPin: UInt64 = 0
   /// QoS/policy attribution for enqueued packets: composition maps the pump
   /// connection id (zero for datagrams) to the owning process koid.
@@ -67,7 +72,6 @@ public final class NetTxBridge {
       UnsafeMutableRawBufferPointer(rebasing: pool[offset..<offset + egress.bytes.count])
         .copyMemory(from: src)
     }
-    var pinToken: UInt64 = 0
     let key = box.queue.enqueue(
       TxPacket(
         process: process, flow: egress.flow, memory: memoryId, offset: UInt64(offset),
@@ -75,8 +79,9 @@ public final class NetTxBridge {
         background: egress.background),
       allowed: { _, _ in true },
       pin: { _, _, _, _ in
-        nextPin &+= 1
-        pinToken = nextPin
+        guard nextPin < .max else { return 0 }
+        nextPin += 1
+        let pinToken = nextPin
         self.slotOfPin[pinToken] = slot
         self.flowOfPin[pinToken] = egress.flow
         return pinToken
@@ -94,26 +99,27 @@ public final class NetTxBridge {
   /// endpoint contract); the bridge never copies and never frees it — on
   /// completion the retire callback reports the pin back to the owner
   /// through `released`. Pool capacity is untouched: referenced packets
-  /// consume only queue slots, which backpressure correctly bounds.
+  /// consume only queue slots, which backpressure correctly bounds. Each
+  /// outstanding caller pin must be distinct; on failure ownership remains
+  /// with the caller.
   /// This is the reference half of §21 zero-copy TX; the endpoint-side
   /// contract (writes pinned at the source) consumes it.
   public func publishReferenced(
     _ packet: TxPacket, pin: UInt64,
     released: @escaping (UInt64, TxDisposition) -> Void
   ) -> Bool {
-    guard pin != 0 else { return false }
-    pins[pin] = released
-    packetFlowOfPin[pin] = packet.flow
+    guard pin != 0, !externalPins.contains(pin) else { return false }
     let key = box.queue.enqueue(
       packet,
       allowed: { _, _ in true },
-      pin: { _, _, _, _ in pin })
-    if key == 0 {
-      pins.removeValue(forKey: pin)
-      packetFlowOfPin.removeValue(forKey: pin)
-      return false
-    }
-    return true
+      pin: { _, _, _, _ in
+        guard nextPin < .max else { return 0 }
+        nextPin += 1
+        pins[nextPin] = ReferencedPin(external: pin, flow: packet.flow, released: released)
+        externalPins.insert(pin)
+        return nextPin
+      })
+    return key != 0
   }
 
   /// Transmit everything due: the fair scheduler picks in finish-time
@@ -152,9 +158,11 @@ public final class NetTxBridge {
           bytes = UnsafeRawBufferPointer(
             rebasing: pool[slot * slotBytes..<slot * slotBytes + Int(n)])
           flow = f
-        } else if pins[pin] != nil, let referenced = read?(pin), referenced.count == Int(n) {
+        } else if let entry = pins[pin], let referenced = read?(entry.external),
+          referenced.count == Int(n)
+        {
           bytes = referenced
-          flow = packetFlowOfPin[pin] ?? 0
+          flow = entry.flow
         } else { return false }
         guard transmit(bytes, flow) else { return false }
         key = k
@@ -168,10 +176,10 @@ public final class NetTxBridge {
           self.free.append(slot)
         }
         self.flowOfPin.removeValue(forKey: pin)
-        if let release = self.pins.removeValue(forKey: pin) {
-          release(pin, disposition)
+        if let entry = self.pins.removeValue(forKey: pin) {
+          self.externalPins.remove(entry.external)
+          entry.released(entry.external, disposition)
         }
-        self.packetFlowOfPin.removeValue(forKey: pin)
       }
     }
     return sent
