@@ -90,11 +90,7 @@ public struct VirtShareIndex: ~Copyable {
 
   private func consumerBucket(_ consumer: VirtConsumer) -> Int? {
     guard !records.isEmpty, consumer.valid else { return nil }
-    let kind = UInt64(consumer.kind.rawValue)
-    let pasid = UInt64(consumer.pasid)
-    let mixed = consumer.addressSpace ^ (consumer.device &* 0x2545_f491_4f6c_dd1d)
-      ^ (pasid << 32) ^ kind
-    return Int(virtAvalanche(mixed) % UInt64(records.count))
+    return Int(virtAvalanche(virtConsumerChainHash(consumer)) % UInt64(records.count))
   }
 
   private func linkBacking(_ slot: Int) {

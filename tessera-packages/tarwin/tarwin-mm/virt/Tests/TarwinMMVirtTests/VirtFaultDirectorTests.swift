@@ -572,6 +572,64 @@ final class VirtFaultDirectorTests: XCTestCase {
     }
   }
 
+  func testCancellationChainRemovesUnstartedFaultsAndStillMarksStartedOnes() {
+    withDirector { director in
+      guard case .transaction(let unstarted, .restoreBacking(.none, backingID)) = director.begin(
+        request(access: .read), lookup: mapping(kind: .resident, exclusive: true))
+      else { return XCTFail("unstarted read must reach backing") }
+      guard case .transaction(let started, .restoreBacking(.none, backingID)) = director.begin(
+        request(access: .read), lookup: mapping(kind: .resident, exclusive: true))
+      else { return XCTFail("started read must reach backing") }
+      XCTAssertTrue(director.backingOperationStarted(started))
+
+      // One exact consumer-chain pass must survive unlinking the unstarted
+      // transaction: the already-started sibling is still found and only
+      // marked, so its backing handoff completes without publication.
+      XCTAssertEqual(director.cancelFaults(consumer: consumer), 2)
+      XCTAssertEqual(director.activeTransactions(), 1)
+      guard case .terminal = director.finishBacking(
+        unstarted, completion: .resolvedUnchanged, mappingEpoch: 1).step
+      else { return XCTFail("a withdrawn fault must not remain valid") }
+      let advanced = director.finishBacking(
+        started, completion: .resolvedUnchanged, mappingEpoch: 1)
+      XCTAssertEqual(advanced.step, .terminal(.retry))
+      XCTAssertEqual(director.activeTransactions(), 0)
+    }
+  }
+
+  func testConsumerCancellationCostFollowsTheConsumerRatherThanFaultHistory() {
+    withDirector(handoffCapacity: 384, transactionCapacity: 384) { director in
+      func residentLookup(_ identity: VirtBackingIdentity) -> VirtMappingLookup {
+        .mapping(
+          VirtMappingSnapshot(
+            base: 0x1000, size: 4096, readable: true, writable: true, executable: false,
+            backing: VirtBackingSnapshot(
+              identity: identity, kind: .resident, exclusive: true), mappingEpoch: 1))
+      }
+
+      guard case .transaction(_, .restoreBacking(.none, backingID)) = director.begin(
+        request(access: .read), lookup: residentLookup(backingID))
+      else { return XCTFail("target read must reach backing") }
+      var unrelated: [VirtConsumer] = []
+      for index in 0..<255 {
+        let other = VirtConsumer.cpu(addressSpace: UInt64(2000 + index))
+        let identity = VirtBackingIdentity(
+          object: UInt64(4000 + index), page: 0, backing: UInt64(900000 + index))
+        guard case .transaction(_, .restoreBacking(.none, identity)) = director.begin(
+          request(access: .read, consumer: other), lookup: residentLookup(identity))
+        else { return XCTFail("failed to build cancellation scale fixture") }
+        unrelated.append(other)
+      }
+      XCTAssertEqual(director.activeTransactions(), 256)
+
+      XCTAssertEqual(director.cancelFaults(consumer: consumer), 1)
+      XCTAssertEqual(director.activeTransactions(), 255)
+      let probes = director.cancellationProbeCount()
+      XCTAssertGreaterThan(probes, 0)
+      XCTAssertLessThan(probes, unrelated.count)
+    }
+  }
+
   func testExecuteUpgradeOfReadOnlyCodeRelationMovesTheExecuteCountExactly() {
     withDirector { director in
       // The read fault of a code page publishes read-only.
