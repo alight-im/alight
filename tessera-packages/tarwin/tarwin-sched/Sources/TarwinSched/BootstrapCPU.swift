@@ -511,14 +511,18 @@ public struct BootstrapCPU: ~Copyable {
       }
       slots[i].state = .ready
     }
+    var highest: UInt8 = SchedClass.idle
+    for i in slots.indices where slots[i].state == .ready {
+      highest = max(highest, effectiveClass(i))
+    }
     var next: Int?
     for i in slots.indices where slots[i].state == .ready {
-      if let old = next, !dispatchBefore(key(i), key(old), now) { continue }
+      if let old = next, !dispatchBefore(key(i), key(old), now, highestClass: highest) { continue }
       next = i
     }
     active = next
     guard let i = next else { return 0 }
-    starvationQuantum = key(i).starvationWait(now) > 0
+    starvationQuantum = effectiveClass(i) < highest && key(i).starvationWait(now) > 0
     let q = Int(effectiveClass(i))
     clocks[q] = max(clocks[q], slots[i].virtualStart)
     slots[i].state = .running
