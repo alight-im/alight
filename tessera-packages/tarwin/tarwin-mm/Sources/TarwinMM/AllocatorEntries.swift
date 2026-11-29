@@ -429,6 +429,7 @@ public struct AllocatorObjectTable: ~Copyable {
     context: AllocatorContext, reclaim: () -> Bool = { false }
   ) -> UnsafeMutableRawPointer? {
     guard let i = slotIndex(ptr), objects[i].kind == .raw, objects[i].strong != 0,
+      heap.canFree(ptr),
       let replacement = allocateRaw(
         size: size, alignment: alignment, typeID: objects[i].typeID, job: objects[i].job,
         heap: &heap, cpu: cpu, cache: &cache, context: context, reclaim: reclaim)
@@ -451,6 +452,7 @@ public struct AllocatorObjectTable: ~Copyable {
     reclaim: () -> Bool = { false }
   ) -> UnsafeMutableRawPointer? {
     guard let i = slotIndex(ptr), objects[i].kind == .raw, objects[i].strong != 0,
+      objects[i].large ? large.canFree(ptr) : heap.canFree(ptr),
       let replacement = allocateRaw(
         size: size, alignment: alignment, typeID: objects[i].typeID, job: objects[i].job,
         heap: &heap, cpu: cpu, cache: &cache, large: &large, context: context,

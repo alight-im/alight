@@ -189,6 +189,27 @@ private func withArenaAndTable(
       })
     #expect(failed == nil)
     #expect(reclaimCalls == 0)
+    let foreignMemory = UnsafeMutableRawPointer.allocate(byteCount: 4096, alignment: 4096)
+    defer { foreignMemory.deallocate() }
+    var foreignSlabs = [HeapSlab](repeating: HeapSlab(), count: 1)
+    foreignSlabs.withUnsafeMutableBufferPointer { foreignSlabBuffer in
+      let foreignRaw = UnsafeMutableRawBufferPointer(start: foreignMemory, count: 4096)
+      guard var foreignHeap = HeapArena(
+        storage: foreignRaw, metadata: foreignSlabBuffer, policy: .noHardwareTags),
+        foreignHeap.provision(typeID: 77, sizeClass: 64, slots: 2)
+      else {
+        Issue.record("foreign realloc arena setup")
+        return
+      }
+      let wrongReallocated = table.reallocate(
+        grown, size: 64, alignment: 8, heap: &foreignHeap, cpu: 0, cache: &cache,
+        context: .anyContext)
+      #expect(wrongReallocated == nil)
+      #expect(table.charged(job: 9) == 32)
+      for i in 0..<10 {
+        #expect(grown.load(fromByteOffset: i, as: UInt8.self) == UInt8(40 + i))
+      }
+    }
     var rawDestroyed = 0
     let grownFreed = table.free(grown, heap: &heap, destroy: { _ in rawDestroyed += 1 })
     #expect(grownFreed)
