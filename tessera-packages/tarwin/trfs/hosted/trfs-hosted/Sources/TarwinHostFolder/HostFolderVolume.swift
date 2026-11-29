@@ -141,6 +141,31 @@ public final class HostFolderVolume: @unchecked Sendable {
     }
   }
 
+  /// Confined whole-file read for launcher image loading. Components are
+  /// walked from the grant root exactly like serving a request: one at a
+  /// time, O_NOFOLLOW, never leaving the granted directory. Bytes past
+  /// `maximum` or a non-regular file are never exposed.
+  public func readFileBytes(components: [[UInt8]], maximum: Int) -> [UInt8]? {
+    for c in components { guard Self.validName(c) else { return nil } }
+    guard maximum > 0, let st = lstat(components), Self.kind(st).file,
+      st.st_size >= 0, st.st_size <= maximum
+    else { return nil }
+    let fd = openFile(components, O_RDONLY)
+    guard fd >= 0 else { return nil }
+    defer { close(fd) }
+    var data: [UInt8] = []
+    data.reserveCapacity(Int(st.st_size))
+    var buffer = [UInt8](repeating: 0, count: 1 << 16)
+    while true {
+      let n = buffer.withUnsafeMutableBytes { read(fd, $0.baseAddress!, $0.count) }
+      if n < 0 && errno == EINTR { continue }
+      if n < 0 { return nil }
+      if n == 0 { return data.count <= maximum ? data : nil }
+      data.append(contentsOf: buffer.prefix(n))
+      if data.count > maximum { return nil }
+    }
+  }
+
   // MARK: requests
 
   private func le(_ v: UInt64) -> [UInt8] { (0..<8).map { UInt8(truncatingIfNeeded: v >> ($0 * 8)) } }

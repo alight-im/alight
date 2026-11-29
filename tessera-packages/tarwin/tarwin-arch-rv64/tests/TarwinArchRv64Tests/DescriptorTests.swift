@@ -31,3 +31,18 @@ import Testing
   #expect(!rvUserLeafMatchesCachePolicy(device, cachePolicy: .uncached))
   #expect(!rvUserLeafMatchesCachePolicy(0, cachePolicy: .writeBack))
 }
+
+@Test func sfenceVmaAndStaleLeafInvalidation() {
+  let va: UInt64 = 1 << 32
+  let ops = rvSfenceVmaOperands(va: va, asid: 3)
+  #expect(ops?.rs1 == va && ops?.rs2 == 3)
+  let all = rvSfenceVmaOperands(va: 0, asid: 0)
+  #expect(all?.rs1 == 0 && all?.rs2 == 0)
+  #expect(rvSfenceVmaOperands(va: va + 1, asid: 3) == nil)
+  #expect(rvSfenceVmaOperands(va: 0, asid: 3) == nil)
+  let leaf = rvUserPageCached(0x2000, write: true, execute: false, cachePolicy: .writeBack)
+  #expect(rvStaleLeafInvalidation(leaf: leaf, va: va, asid: 3, cachePolicy: .writeBack, publishedGeneration: 2, currentGeneration: 2) == nil)
+  #expect(rvStaleLeafInvalidation(leaf: leaf, va: va, asid: 3, cachePolicy: .writeBack, publishedGeneration: 2, currentGeneration: 3) == nil)
+  let stale = rvStaleLeafInvalidation(leaf: leaf, va: va, asid: 3, cachePolicy: .device, publishedGeneration: 2, currentGeneration: 3)
+  #expect(stale?.rs1 == va && stale?.rs2 == 3)
+}
