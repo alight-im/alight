@@ -474,6 +474,13 @@ public struct TcpConnection: ~Copyable {
     let payload = outputLimit
     return max(0, min(sendAllowance, payload))
   }
+  /// One byte can be retained for a zero-window probe without publishing
+  /// it yet. The ordinary persist timer owns subsequent retransmissions.
+  var canQueuePersistByte: Bool {
+    joinCanSend && !mpJoinRejectPending && !multipathProtocolResetPending
+      && !writeShut && output.isEmpty && (state == .established || state == .closeWait)
+      && deferred == nil && flights.isEmpty && !retransmitNeeded && peerWindow == 0 && outputLimit > 0
+  }
   /// The earliest time at which pump() can produce new work, for the
   /// composition runtime's timer registry. Deliberately conservative: a
   /// spurious early wakeup costs one idempotent pump, a missed deadline
@@ -495,9 +502,9 @@ public struct TcpConnection: ~Copyable {
     case .awaiting(let deadline, _, _): consider(deadline)
     case .inactive, .confirmed: break
     }
-    if let f = flights.first { consider(f.deadline) }
+    if persist == nil, let f = flights.first { consider(f.deadline) }
     consider(persist?.deadline)
-    consider(probeDeadline)
+    if persist == nil { consider(probeDeadline) }
     consider(corkUntil)
     if let ka = keepalive, ka.count > 0, ka.interval > 0,
       state == .established || state == .closeWait

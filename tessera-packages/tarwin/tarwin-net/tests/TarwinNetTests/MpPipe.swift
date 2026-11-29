@@ -155,6 +155,36 @@ final class MpPipeTests: XCTestCase {
     XCTAssertEqual(pipe.service(subflow: 2, connection: &joined, at: 3, limit: 1000) { _ in true }, 1)
   }
 
+  func testDeferredFirstMappingStaysOnInitialSubflowUntilProbe() {
+    guard var first = openExternal(confirmed: false),
+      var joined = openExternal(confirmed: false),
+      let closed = tcpSegment(wire(71, [], flags: 16, ack: 1001, window: 0))
+    else { return XCTFail("no connections") }
+    XCTAssertTrue(first.input(closed, at: 3) { _ in true })
+    var pipe = makePipe()
+    pipe.addSubflow(1, mss: 1000, first: true)
+    pipe.addSubflow(2, mss: 1000)
+    XCTAssertTrue(pipe.write([1, 2, 3][...]))
+    XCTAssertEqual(pipe.service(subflow: 1, connection: &first, at: 4, limit: 1000) { _ in
+      XCTFail("zero-window byte published before persist")
+      return true
+    }, 1)
+    XCTAssertEqual(pipe.service(subflow: 2, connection: &joined, at: 5, limit: 1000) { _ in
+      XCTFail("joined subflow sent before first mapping was published")
+      return true
+    }, 0)
+    guard let deadline = first.nextDeadline else { return XCTFail("no persist timer") }
+    var probe: TcpSegment?
+    XCTAssertTrue(first.pump(at: deadline) {
+      probe = tcpSegment($0)
+      return true
+    })
+    XCTAssertEqual(probe.map { Array($0.payload) }, [1])
+    XCTAssertTrue(probe?.options.multipath.contains { $0.subtype == 0 } == true)
+    _ = pipe.service(subflow: 1, connection: &first, at: deadline, limit: 1000) { _ in true }
+    XCTAssertEqual(pipe.service(subflow: 2, connection: &joined, at: deadline, limit: 1000) { _ in true }, 2)
+  }
+
   func testPipeReassemblesInOrder() {
     guard var c = openExternal() else { return XCTFail("no connection") }
     var pipe = makePipe()

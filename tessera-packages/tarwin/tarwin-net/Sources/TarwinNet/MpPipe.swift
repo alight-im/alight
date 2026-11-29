@@ -129,10 +129,11 @@ public struct MpPipe {
       || fastCloseResets.contains(id)
       || outboundFastCloseResets.contains(id)
   }
-  func hasPendingService(_ id: UInt64, writableBytes: Int) -> Bool {
+  func hasPendingService(_ id: UInt64, writableBytes: Int, canPersist: Bool) -> Bool {
     if hasPendingControl(id) { return true }
-    guard let chunk = pending[id], writableBytes > 0 else { return false }
-    return chunk.payload.count <= writableBytes
+    guard let chunk = pending[id] else { return false }
+    return (writableBytes > 0 && chunk.payload.count <= writableBytes)
+      || (canPersist && chunk.payload.count <= 1)
   }
   func hasSubflow(_ id: UInt64) -> Bool { integrity[id] != nil }
 
@@ -256,7 +257,7 @@ public struct MpPipe {
       // Size by what the connection can fully take this cycle: partial
       // writes corrupt the mapping binding, so the grant never exceeds
       // the writable allowance.
-      let room = min(limit, connection.writableBytes)
+      let room = min(limit, max(connection.writableBytes, connection.canQueuePersistByte ? 1 : 0))
       guard room > 0 else { return 0 }
       guard let (mapping, payload) = scheduler.assignment(
         subflow: id, limit: room, allowFinOnPayload: !connection.needsInitialCapableData)
@@ -284,11 +285,15 @@ public struct MpPipe {
     }
     // A window or MSS change after assignment must not turn a retry into
     // a partial write with a mapping for the original, longer slice.
-    guard connection.writableBytes >= chunk.payload.count else { return 0 }
+    guard connection.writableBytes >= chunk.payload.count
+      || (chunk.payload.count == 1 && connection.canQueuePersistByte)
+    else { return 0 }
     let written = connection.write(chunk.payload[...], at: now, emit: emit)
     if written == chunk.payload.count {
       pending.removeValue(forKey: id)
-      if initialSubflow == id, written > 0 { initialMappingRequired = false }
+      if initialSubflow == id, !connection.needsInitialCapableData {
+        initialMappingRequired = false
+      }
       return written
     }
     if written == 0 {

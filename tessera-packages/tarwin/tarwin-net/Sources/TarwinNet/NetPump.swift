@@ -166,8 +166,8 @@ public final class NetPump {
     }
     var deadline = state?.0
     if let binding = connectionSession[id], let box = sessions[binding.session],
-      let retry = table.withConnection(id, { ($0.serviceClock, $0.writableBytes) }),
-      box.pipe.hasPendingService(binding.subflow, writableBytes: retry.1)
+      let retry = table.withConnection(id, { ($0.serviceClock, $0.writableBytes, $0.canQueuePersistByte) }),
+      box.pipe.hasPendingService(binding.subflow, writableBytes: retry.1, canPersist: retry.2)
     {
       deadline = deadline.map { min($0, retry.0) } ?? retry.0
     }

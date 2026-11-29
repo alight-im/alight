@@ -40,6 +40,13 @@ import Testing
   info.kernelVirtual = 0xffff_8000_0000_4000
   info.panicRecord = 0x20000
   #expect(validBootInfo(info))
+  info.logAddress = 0x30000
+  #expect(!validBootInfo(info))
+  info.logSize = 256
+  #expect(validBootInfo(info))
+  info.logAddress = 0
+  #expect(!validBootInfo(info))
+  info.logSize = 0
   #expect(!bootBlockFits(1, capacity: 4096))
   #expect(!bootBlockFits(4096, capacity: 4095))
   #expect(bootInfoByte(info, offset: 0) == 0x54)

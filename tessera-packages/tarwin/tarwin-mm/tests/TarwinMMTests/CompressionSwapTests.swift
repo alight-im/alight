@@ -90,6 +90,52 @@ import Testing
   #expect(faultAction(nil, writable: false, executable: true) == .exception)
 }
 
+@Test func failedSwapBackingPublicationReleasesSlotAndNeverReusesNonce() {
+  var slotStorage = [SwapSlot](repeating: SwapSlot(), count: 1)
+  var keyBytes = [UInt8](repeating: 0x37, count: 32)
+  var nonceBytes = [UInt8](repeating: 0, count: 24)
+  let plaintext = [UInt8](repeating: 0x5a, count: 100)
+  var shortImage = [UInt8](repeating: 0xa5, count: 99)
+  var image = [UInt8](repeating: 0xa5, count: 120)
+  keyBytes.withUnsafeMutableBufferPointer { keyBuffer in
+    nonceBytes.withUnsafeMutableBufferPointer { nonce in
+      slotStorage.withUnsafeMutableBufferPointer { slots in
+        guard let key = BootSwapKey(key: keyBuffer) else {
+          Issue.record("key")
+          return
+        }
+        var ledger = SwapLedger(slots: slots)
+        plaintext.withUnsafeBufferPointer { plain in
+          let missing = swapWriteFrame(
+            ledger: &ledger, key: key, compressed: UnsafeRawBufferPointer(plain),
+            logicalBytes: 4096, tagged: false, codec: .lz4Reclaim,
+            swapOutput: { _ in nil }, nonceScratch: nonce)
+          let afterMissing = ledger.metadata(0)
+          let short = shortImage.withUnsafeMutableBufferPointer { output in
+            swapWriteFrame(
+              ledger: &ledger, key: key, compressed: UnsafeRawBufferPointer(plain),
+              logicalBytes: 4096, tagged: false, codec: .lz4Reclaim,
+              swapOutput: { _ in output }, nonceScratch: nonce)
+          }
+          let afterShort = ledger.metadata(0)
+          let written = image.withUnsafeMutableBufferPointer { output in
+            swapWriteFrame(
+              ledger: &ledger, key: key, compressed: UnsafeRawBufferPointer(plain),
+              logicalBytes: 4096, tagged: false, codec: .lz4Reclaim,
+              swapOutput: { _ in output }, nonceScratch: nonce)
+          }
+          let publicationNonce = ledger.nonce(0)
+          #expect(missing == nil && afterMissing == nil && short == nil && afterShort == nil)
+          #expect(written == 0 && publicationNonce == 3)
+          #expect(shortImage.allSatisfy { $0 == 0xa5 })
+          #expect(image[100..<120].allSatisfy { $0 == 0xa5 })
+          #expect(!image[0..<100].elementsEqual(plaintext))
+        }
+      }
+    }
+  }
+}
+
 @Test func swapFrameWriteReadRoundTripAndValidation() {
   var slotStorage = [SwapSlot](repeating: SwapSlot(), count: 3)
   let keyMemory = UnsafeMutablePointer<UInt8>.allocate(capacity: 32)

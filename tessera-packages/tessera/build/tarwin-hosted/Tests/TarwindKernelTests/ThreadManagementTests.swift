@@ -148,6 +148,35 @@ final class ThreadManagementTests: XCTestCase {
     XCTAssertNil(record.realtimePolicy)
   }
 
+  func testPolicyChangesDispatchBeforeReleasingKernelLock() throws {
+    let kernel = try boot()
+    defer { kernel.shutdown() }
+    let process = kernel.createKernelProcess(name: "policy-dispatch")
+    setRealtimeGrant(kernel, process, true)
+    let normal = try XCTUnwrap(seedThread(kernel, process, qos: 2))
+    let target = try XCTUnwrap(seedThread(kernel, process, qos: 0))
+
+    try kernel.state.lock.withLock {
+      let state = kernel.state
+      let record = try XCTUnwrap(state.processes[process])
+      let context = CallContext(state: state, process: record, id: process, threadID: 0, slot: 0)
+      XCTAssertEqual(state.schedulerHeart.running, normal.thread)
+      XCTAssertEqual(context.applyThread(named: target.handle, need: TarwinRights.manage,
+        operation: .setQos(4)), .applied(.ok))
+      XCTAssertEqual(state.schedulerHeart.running, target.thread)
+      XCTAssertEqual(context.applyThread(named: target.handle, need: TarwinRights.manage,
+        operation: .setQos(0)), .applied(.ok))
+      XCTAssertEqual(state.schedulerHeart.running, normal.thread)
+      XCTAssertEqual(context.applyThread(named: target.handle, need: TarwinRights.manage,
+        operation: .setRealtime(period: 1_000_000_000, computation: 500_000_000,
+          constraint: 500_000_000)), .applied(.ok))
+      XCTAssertEqual(state.schedulerHeart.running, target.thread)
+      XCTAssertEqual(context.applyThread(named: target.handle, need: TarwinRights.manage,
+        operation: .setQos(0)), .applied(.ok))
+      XCTAssertEqual(state.schedulerHeart.running, normal.thread)
+    }
+  }
+
   func testDefaultQosUsesDefaultStarvationBound() throws {
     let kernel = try boot()
     defer { kernel.shutdown() }
