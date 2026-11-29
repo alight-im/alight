@@ -127,17 +127,23 @@ extension CallContext: ProcessLaunchContext {
       !entitlements.contains("tessera.process.launch") {
       return .notEntitled
     }
-    // Memory objects are not minted by the hosted kernel yet; a nonzero
-    // arguments handle therefore cannot resolve, which is correct rather
-    // than special-cased.
+    // The arguments memory carries the parent-encoded LaunchInfo block. It
+    // is read, never consumed, and decoded before submission: malformed
+    // contents fail the launch synchronously with the parent's entries
+    // untouched, exactly like any other pre-submission validation.
+    var launchInfo: WireCodec.LaunchInfo? = nil
     if arguments != 0 {
       switch process.handleReader.pinWithinEpoch(arguments, kind: TarwinKind.memory, need: TarwinRights.read) {
       case .invalidHandle: return .invalidHandle
       case .wrongType: return .wrongType
       case .accessDenied: return .accessDenied
       case .found(let grant):
+        let koid = grant.header.pointee.koid
         grant.drop { state.retired.append($0) }
-        return .invalidArgument
+        guard let bytes = state.readMemoryObjectBytes(koid: koid),
+          bytes.withUnsafeBytes({ WireCodec.decodeLaunchInfo($0) }) != nil
+        else { return .invalidArgument }
+        launchInfo = bytes.withUnsafeBytes { WireCodec.decodeLaunchInfo($0) }
       }
     }
     // Copy and parse the StartupEntry list out of user memory. Tag authority
@@ -230,6 +236,7 @@ extension CallContext: ProcessLaunchContext {
           state: state, childID: childID, child: child,
           executableHeader: executableHeader, appID: admitted.appID,
           flags: flags, job: targetJob, stackSize: stackSize,
+          entitlements: childEntitlements, launchInfo: launchInfo,
           parentTags: tags, parentNames: names, staging: &staging)
       }
     }
@@ -316,6 +323,7 @@ func assembleLaunch(
   state: KernelState, childID: TarwindProcessID, child: KernelProcess,
   executableHeader: UnsafePointer<ObjectHeader>, appID: String,
   flags: UInt32, job: JobKey, stackSize: UInt64,
+  entitlements: Set<String>, launchInfo: WireCodec.LaunchInfo?,
   parentTags: UnsafeBufferPointer<UInt32>, parentNames: UnsafeBufferPointer<UInt64>,
   staging: inout HandleTable
 ) -> AssembledLaunch {
@@ -378,6 +386,27 @@ func assembleLaunch(
     guard mint(13, UnsafePointer(jobHeader), UInt64(TarwinRights.inspect)) else { return fail(.assemblyFailed) }
   }
   guard mint(14, executableHeader, UInt64(TarwinRights.read)) else { return fail(.assemblyFailed) }
+
+  // Launcher-owned memory entries the direct path now mints: the read-only
+  // Entitlements page (always — even an empty set encodes) and the Launch
+  // memory when the parent supplied arguments. The direct path passes the
+  // parent-encoded LaunchInfo fields through unchanged: reason and locale
+  // authority belong to the full Launcher service, whose callers here are
+  // exactly the launch-entitled parents that hold that authority already.
+  func mintMemory(_ tag: UInt32, _ bytes: [UInt8]) -> Bool {
+    guard let object = state.createMemoryObject(
+      bytes: bytes, owner: childID, ownerJob: child.execution.pointee.job.id)
+    else { return false }
+    return mint(tag, object, UInt64(TarwinRights.read))
+  }
+  guard mintMemory(7, WireCodec.encodeEntitlementSet(entitlements)) else {
+    return fail(.assemblyFailed)
+  }
+  if let launchInfo {
+    guard mintMemory(8, WireCodec.encodeLaunchInfo(launchInfo)) else {
+      return fail(.assemblyFailed)
+    }
+  }
 
   let scratch = UnsafeMutableRawBufferPointer.allocate(byteCount: 4096, alignment: 16)
   defer { scratch.deallocate() }
