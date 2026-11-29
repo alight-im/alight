@@ -6,7 +6,13 @@ GPU-context and compositor identities, slot epochs, retained read grants, a
 scheduler deadline in host ticks, and the accounting and fence services.
 Surface keys are the complete client/context/surface triple; the same numeric
 surface in another authenticated context is distinct. Do not pass through
-identities or read grants supplied by the client.
+identities or read grants supplied by the client. Admission takes the trusted
+execution timestamp from the driver's injected clock, `mach_absolute_time` by
+default, immediately before Metal encoding and commit. The caller's `now`
+must also be before the deadline, but it is not the execution clock. At or
+after the deadline the command is definite non-submission: no encoder or
+command buffer is created and the same bytes may be submitted again before
+the deadline.
 
 The driver charges the actual IOSurface allocation before returning a grant.
 The kernel implements `HostedGPUAccounting` with its job/footprint and process

@@ -43,7 +43,7 @@ final class HostedMetalGPUScaleBenchmarkTests: XCTestCase {
   func testEmptyRenderPollCostDoesNotScanIdleSurfaces() throws {
     let device = try XCTUnwrap(MTLCreateSystemDefaultDevice())
     let accounting = ScaleAccounting()
-    let gpu = try XCTUnwrap(HostedMetalGPU(device: device, accounting: accounting))
+    let gpu = try XCTUnwrap(HostedMetalGPU(device: device, accounting: accounting, executionClock: { 0 }))
     let fence = ScaleFence()
     var registered: [UInt64] = []
     defer {
@@ -102,7 +102,7 @@ final class HostedMetalGPUScaleBenchmarkTests: XCTestCase {
   func testReadSourceRejectionCostDoesNotScanIdleSurfaces() async throws {
     let device = try XCTUnwrap(MTLCreateSystemDefaultDevice())
     let accounting = ScaleAccounting()
-    let gpu = try XCTUnwrap(HostedMetalGPU(device: device, accounting: accounting))
+    let gpu = try XCTUnwrap(HostedMetalGPU(device: device, accounting: accounting, executionClock: { 0 }))
     let fence = ScaleFence()
     guard case .some(let sourceRegistration) = gpu.register(
       client: 3, context: 4, compositor: 7, epoch: 1, surface: 1_001,

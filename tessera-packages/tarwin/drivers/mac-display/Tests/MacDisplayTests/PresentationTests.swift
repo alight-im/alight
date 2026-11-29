@@ -67,7 +67,7 @@ final class PresentationTests: XCTestCase {
       client: 3, context: 4, compositor: 7, epoch: 1, surface: 5, width: 24, height: 24, fence: probe))
     var lane = MetalPresentationLane(grant)
     let now = mach_absolute_time()
-    let deadline = max(now + 1, timing.deadline)
+    let deadline = max(now + 100_000_000, timing.deadline)
     let command = try XCTUnwrap(lane.present(
       by: 3, epoch: 1, now: now, deadline: deadline, operation: .clear(0xff1c_cb70),
       canRead: { _ in false },
