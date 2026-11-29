@@ -11,20 +11,27 @@ private struct ProbeError: Error {
 /// The callback and the probe's main thread share results under the condition.
 private final class RemoteSink: HostExceptionSink, @unchecked Sendable {
   private let condition = NSCondition()
-  private var result: (HostException.Kind, UInt64, Int32, Int32)?
+  private var willTerminate = false
+  private var result: (HostException.Kind, UInt64, Int32, Int32, Bool)?
 
   func handle(_ exception: HostException) -> HostExceptionDisposition {
     .terminate
   }
 
+  func taskWillTerminate(_ exception: HostException) {
+    condition.lock()
+    willTerminate = true
+    condition.unlock()
+  }
+
   func taskTerminationFinished(_ exception: HostException, status: Int32) {
     condition.lock()
-    result = (exception.kind, exception.thread.threadID, status, exception.handlingError)
+    result = (exception.kind, exception.thread.threadID, status, exception.handlingError, willTerminate)
     condition.signal()
     condition.unlock()
   }
 
-  func wait() -> (HostException.Kind, UInt64, Int32, Int32)? {
+  func wait() -> (HostException.Kind, UInt64, Int32, Int32, Bool)? {
     condition.lock()
     defer { condition.unlock() }
     let deadline = Date().addingTimeInterval(3)
@@ -78,6 +85,9 @@ func runRemoteTerminationProbe() throws {
   }
   guard completion.3 == KERN_SUCCESS else {
     throw ProbeError(operation: "exception handling", code: completion.3)
+  }
+  guard completion.4 else {
+    throw ProbeError(operation: "pre-termination callback missing", code: KERN_FAILURE)
   }
   var childStatus: Int32 = 0
   var waited: pid_t

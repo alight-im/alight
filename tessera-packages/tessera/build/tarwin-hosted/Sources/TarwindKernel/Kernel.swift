@@ -9,6 +9,7 @@ import TarwinSched
 import TarwinSync
 import TarwinSyncCalls
 import TarwinSyscall
+import TarwinTaskTransport
 import TarwinTime
 import TRFSHosted
 import TarwinNet
@@ -57,6 +58,7 @@ final class KernelState: @unchecked Sendable {
   var tick: HostEventToken?
   var exceptionService: HostExceptionPort?
   var exceptionPorts: [TarwindProcessID: HostExceptionPort] = [:]
+  var hostedProcessWatches: [HostEventToken: HostedProcessWatch] = [:]
   var processes: [TarwindProcessID: KernelProcess] = [:]
   var processObjects: [UInt64: TarwindProcessID] = [:]
   let rootJobHeader: UnsafeMutablePointer<ObjectHeader>
@@ -177,7 +179,15 @@ final class KernelState: @unchecked Sendable {
       do {
         let delivered = try events.wait(timeoutNanos: 10_000_000)
         lock.withLock {
-          for event in delivered { networkReady(event) }
+          guard !stopped else { return }
+          for event in delivered {
+            if hostedProcessWatches[event.token] != nil {
+              hostedProcessWatches[event.token]?.exitObserved = true
+            } else {
+              networkReady(event)
+            }
+          }
+          serviceHostedProcessExits()
           serviceNetwork()
           serviceTimers()
         }
@@ -376,7 +386,7 @@ final class KernelState: @unchecked Sendable {
         self.host.console("unable to stop thread \(thread): \(error)")
       }
       self.failHostedProcess(registration.process, reason: "thread termination failed") {
-        hosted.task.terminateUnresponsive()
+        hosted.task.requestTermination()
       }
       return false
     }
@@ -390,6 +400,7 @@ final class KernelState: @unchecked Sendable {
     guard thread != 0, let registration = threadObjects[thread], !registration.terminated,
       let process = processes[registration.process]
     else { return false }
+    guard process.hosted?.faultPending != true else { return false }
     guard stop(process, registration) else { return false }
     // Capture accounting and cancel the stopped thread's waits before
     // removing its scheduler slot. Cancellation can wake that slot.
@@ -430,9 +441,12 @@ final class KernelState: @unchecked Sendable {
     let stoppedTask = lock.withLock { () -> Bool in
       guard let record = processes[process] else { return false }
       guard let hosted = record.hosted else { return true }
+      hosted.faultPending = true
       captureHostedFinalCpu(process, hosted: hosted)
-      switch hosted.task.terminateUnresponsive() {
-      case .success: return true
+      switch hosted.task.requestTermination() {
+      case .success:
+        hosted.exitState = .terminationRequested
+        return true
       case .failure(let error):
         host.console("unable to terminate faulted process \(process.value): \(error)")
         stopped = true
@@ -445,6 +459,7 @@ final class KernelState: @unchecked Sendable {
   func prepareFault(process: TarwindProcessID) {
     lock.withLock {
       guard let hosted = processes[process]?.hosted else { return }
+      hosted.faultPending = true
       captureHostedFinalCpu(process, hosted: hosted)
     }
   }
@@ -468,6 +483,7 @@ final class KernelState: @unchecked Sendable {
   ) {
     let removed = lock.withLock { () -> Bool in
       guard let record = processes[process] else { return false }
+      record.hosted?.faultPending = false
       _ = record.execution.pointee.requestExit(
         TaskExit(.crashed, code: Int64(bitPattern: code)), tree: jobTree.pointee, stop: { _ in })
       guard cancelProcessWaits(process) else { return false }
@@ -507,13 +523,38 @@ final class KernelState: @unchecked Sendable {
   }
 
   func shutdown() {
-    let thread: HostThread? = lock.withLock {
+    let (thread, tasks): (HostThread?, [SpawnedTask]) = lock.withLock {
       stopped = true
+      var found: [ObjectIdentifier: SpawnedTask] = [:]
+      for watch in hostedProcessWatches.values {
+        found[ObjectIdentifier(watch.task)] = watch.task
+      }
+      for process in processes.values {
+        if let task = process.hosted?.task { found[ObjectIdentifier(task)] = task }
+      }
+      let thread = worker; worker = nil
+      return (thread, Array(found.values))
+    }
+
+    var allReaped = true
+    for task in tasks {
+      if case .failure(let error) = task.terminateUnresponsive() {
+        host.console("unable to stop and reap task \(task.pid) during shutdown: \(error)")
+        allReaped = false
+      }
+    }
+    guard allReaped else {
+      thread?.waitUntilFinished()
+      return
+    }
+    lock.withLock {
       for socket in Array(sockets.values) { closeSocket(socket) }
       for folder in sharedFolders.values { folder.stop() }
       sharedFolders.removeAll()
       for wait in Array(pending.values) {
-        _ = queue(for: wait).pointee.finish(wait.ticket, reason: .cancelled, change: { changed($0) })
+        if !queue(for: wait).pointee.finish(wait.ticket, reason: .cancelled, change: { changed($0) }) {
+          host.console("unable to cancel wait for process \(wait.process.value) during shutdown")
+        }
       }
       for process in processes.values {
         process.network.policy.removeApp(process.networkAppID)
@@ -523,11 +564,20 @@ final class KernelState: @unchecked Sendable {
       processes.removeAll()
       drainRetired()
       exceptionPorts.removeAll(); exceptionService = nil
+      for token in hostedProcessWatches.keys {
+        if case .failure(let error) = Result(catching: { try events.cancel(token) }) {
+          host.console("unable to cancel process exit watch during shutdown: \(error)")
+        }
+      }
+      hostedProcessWatches.removeAll()
       _ = dataVolume?.device.flush()
       dataVolume = nil; systemVolume = nil
-      if let tick { try? events.cancel(tick); self.tick = nil }
-      let thread = worker; worker = nil
-      return thread
+      if let tick {
+        if case .failure(let error) = Result(catching: { try events.cancel(tick) }) {
+          host.console("unable to cancel timer during shutdown: \(error)")
+        }
+        self.tick = nil
+      }
     }
     thread?.waitUntilFinished()
   }
@@ -544,19 +594,23 @@ final class ExceptionSink: HostExceptionSink, @unchecked Sendable {
   }
   func handle(_ exception: HostException) -> HostExceptionDisposition {
     if let process {
+      guard let state, !state.lock.withLock({ state.stopped }) else { return .terminate }
       if let pager {
         switch Result(catching: { try pager(process, exception) }) {
         case .success(let disposition):
           if let disposition, case .resume = disposition { return disposition }
         case .failure(let error):
-          state?.host.console("pager failed for process \(process.value): \(error)")
+          state.host.console("pager failed for process \(process.value): \(error)")
         }
       }
-      state?.prepareFault(process: process)
     } else {
       state?.host.console("unbound host exception \(exception.kind) pc=\(exception.pc)")
     }
     return .terminate
+  }
+
+  func taskWillTerminate(_ exception: HostException) {
+    if let process { state?.prepareFault(process: process) }
   }
 
   func taskTerminationFinished(_ exception: HostException, status: Int32) {

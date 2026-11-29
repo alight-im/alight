@@ -14,9 +14,11 @@ typedef struct {
   uint64_t code, subcode, fault_address, pc, sp, x[29];
 } th_exception;
 typedef int (*th_exception_callback)(void *, th_exception *);
+typedef void (*th_exception_will_terminate_callback)(void *, const th_exception *);
 typedef void (*th_exception_termination_callback)(void *, const th_exception *, kern_return_t);
 typedef int64_t *hosted_exception_data_t;
-int th_exception_receive(mach_port_t, th_exception_callback, th_exception_termination_callback, void *);
+int th_exception_receive(mach_port_t, th_exception_callback, th_exception_will_terminate_callback,
+    th_exception_termination_callback, void *);
 int th_exception_install(mach_port_t, mach_port_t, int);
 typedef struct { pthread_override_t override; int realtime; } th_scheduling_state;
 int th_initialize_worker(void);

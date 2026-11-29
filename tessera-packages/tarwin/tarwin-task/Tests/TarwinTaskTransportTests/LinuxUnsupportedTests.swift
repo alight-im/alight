@@ -21,5 +21,10 @@ import Testing
     Issue.record("unsupported task suspension did not fail closed")
   }
   #expect(task.threadCpuTime(kernelThreadID: 1) == .failure(.unsupported))
+  if case .failure(.unsupported) = task.requestTermination() {
+  } else {
+    Issue.record("unsupported task termination did not fail closed")
+  }
+  #expect(task.reapIfExited() == .failure(.unsupported))
 }
 #endif

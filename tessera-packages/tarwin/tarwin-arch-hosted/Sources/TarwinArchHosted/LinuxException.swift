@@ -52,8 +52,14 @@ public enum HostExceptionDisposition: Sendable {
 /// Receives faults on the exception worker; termination kills the faulting task, not just its thread.
 public protocol HostExceptionSink: Sendable {
   func handle(_ exception: HostException) -> HostExceptionDisposition
+  /// Called before the host attempts to terminate the faulting task, even if decoding or resume fails.
+  func taskWillTerminate(_ exception: HostException)
   /// Called after the host attempts to terminate the faulting task.
   func taskTerminationFinished(_ exception: HostException, status: Int32)
+}
+
+extension HostExceptionSink {
+  public func taskWillTerminate(_ exception: HostException) {}
 }
 
 /// Linux has no Mach exception port. This service is intentionally inert:

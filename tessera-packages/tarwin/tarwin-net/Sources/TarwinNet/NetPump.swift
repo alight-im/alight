@@ -444,8 +444,19 @@ public final class NetPump {
     connectionSession[id] = (session: session, subflow: subflow)
     // A listener may have accepted MP_CAPABLE and first data together,
     // before the session existed. Transfer that pending mapping now.
-    _ = table.withConnection(id) { conn in
+    let adopted = table.withConnection(id) { conn in
+      if subflow == 1 {
+        let sent = conn.bytesSent, received = conn.bytesReceived
+        guard box.pipe.adoptFastOpen(subflow: subflow, connection: &conn) else { return false }
+        box.bytesSent += sent
+        box.bytesReceived += received
+      }
       box.pipe.input(subflow: subflow, connection: &conn)
+      return true
+    } ?? false
+    if !adopted {
+      _ = detachSubflow(session: session, connection: id)
+      return false
     }
     return true
   }

@@ -1144,6 +1144,10 @@ public struct MemorySyncCalls<C: MemoryCallContext>: CallProvider {
         let firstPage = Int((cursor - info.base + info.objectOffset) / pageSize)
         let lastPage = Int((overlapEnd - info.base + info.objectOffset) / pageSize)
         let object = info.object
+        if !commit && !info.writeRight {
+          failure = 4
+          return
+        }
         if commit && self.context.memory.forbidsCommit(object) {
           failure = 23
           return

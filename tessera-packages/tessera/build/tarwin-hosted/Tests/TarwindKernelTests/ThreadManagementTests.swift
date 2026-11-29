@@ -3,6 +3,9 @@ import XCTest
 import TarwinObject
 import TarwinSyscall
 @testable import TarwindKernel
+#if os(Linux)
+@testable import TarwinTaskTransport
+#endif
 
 /// Thread identity and management. The hosted machine-thread seam is macOS
 /// bound, so these tests seed the kernel-side decision half of spawn — object,
@@ -252,6 +255,46 @@ final class ThreadManagementTests: XCTestCase {
     }
   }
 
+  func testHostFailurePreservesRequestedExitCode() throws {
+    let kernel = try boot()
+    defer { kernel.shutdown() }
+    let process = kernel.createKernelProcess(name: "policy-failure-exit")
+    let victim = try XCTUnwrap(seedThread(kernel, process))
+    let registration = try XCTUnwrap(registration(kernel, victim.thread))
+
+    try kernel.state.lock.withLock {
+      let state = kernel.state
+      let record = try XCTUnwrap(state.processes[process])
+      XCTAssertTrue(record.execution.pointee.requestExit(
+        TaskExit(.killed, code: 37), tree: state.jobTree.pointee, stop: { _ in }))
+      state.failHostedPolicyTransport(process, error: .unsupported) { .success(()) }
+      XCTAssertNil(state.processes[process])
+      XCTAssertTrue(registration.terminated)
+      XCTAssertEqual(registration.exitCode, 37)
+      XCTAssertFalse(state.stopped)
+    }
+  }
+
+  func testHostFailureStopsWhenLifecycleThreadCannotRetire() throws {
+    let kernel = try boot()
+    defer { kernel.shutdown() }
+    let process = kernel.createKernelProcess(name: "policy-failure-inconsistent")
+    let victim = try XCTUnwrap(seedThread(kernel, process))
+    let registration = try XCTUnwrap(registration(kernel, victim.thread))
+
+    try kernel.state.lock.withLock {
+      let state = kernel.state
+      let record = try XCTUnwrap(state.processes[process])
+      XCTAssertTrue(record.execution.pointee.stopped(
+        victim.thread, code: 0, tree: state.jobTree.pointee,
+        notify: { state.notify($0) }, retire: { state.retired.append($0) }))
+      state.failHostedPolicyTransport(process, error: .unsupported) { .success(()) }
+      XCTAssertTrue(state.stopped)
+      XCTAssertNotNil(state.processes[process])
+      XCTAssertFalse(registration.terminated)
+    }
+  }
+
   func testFaultCancelsPendingThreadSleep() throws {
     let kernel = try boot()
     defer { kernel.shutdown() }
@@ -308,6 +351,132 @@ final class ThreadManagementTests: XCTestCase {
       XCTAssertFalse(registration.terminated)
     }
   }
+
+  #if os(Linux)
+  func testFatalProcessCleanupWaitsForBothTerminationAndReaping() throws {
+    let kernel = try boot()
+    defer { kernel.shutdown() }
+    for reapFirst in [true, false] {
+      let process = kernel.createKernelProcess(name: "fatal-reap-order")
+      let victim = try XCTUnwrap(seedThread(kernel, process))
+      var registers = TarwinCallRegisters(
+        number: TarwinCall.threadSleep, arguments: CallRegisters(.max), threadID: victim.thread)
+      guard case .blocked(let continuation) = kernel.gate.call(process: process, registers: &registers)
+      else { return XCTFail("sleep did not block") }
+      let task = SpawnedTask(pid: 1, ports: KernelTaskPorts(commandSend: 0, gateReceive: 0, taskControl: 0))
+      try kernel.state.lock.withLock {
+        let record = try XCTUnwrap(kernel.state.processes[process])
+        record.hosted = try HostedTaskInstance(task: task) { _ in }
+      }
+      kernel.state.prepareFault(process: process)
+      if reapFirst {
+        kernel.state.lock.withLock {
+          kernel.state.hostedProcessReaped(process, task: task)
+          XCTAssertNotNil(kernel.state.processes[process])
+          XCTAssertNotNil(kernel.state.pending[continuation])
+        }
+      }
+      kernel.state.hostTaskTerminationFinished(
+        process: process, kind: .badAccess, code: 7, address: 0, pc: 0, status: 0)
+      XCTAssertEqual(kernel.gate.completion(continuation)?.code, 26)
+      if !reapFirst {
+        kernel.state.lock.withLock {
+          XCTAssertNotNil(kernel.state.processes[process])
+          kernel.state.hostedProcessReaped(process, task: task)
+        }
+      }
+      XCTAssertNil(kernel.state.lock.withLock { kernel.state.processes[process] })
+    }
+  }
+
+  func testUnexpectedHostedExitCancelsWaitsAndRetiresThreads() throws {
+    let kernel = try boot()
+    defer { kernel.shutdown() }
+    let process = kernel.createKernelProcess(name: "unexpected-host-exit")
+    let victim = try XCTUnwrap(seedThread(kernel, process))
+    let registration = try XCTUnwrap(registration(kernel, victim.thread))
+    var registers = TarwinCallRegisters(
+      number: TarwinCall.threadSleep, arguments: CallRegisters(.max), threadID: victim.thread)
+    guard case .blocked(let continuation) = kernel.gate.call(process: process, registers: &registers)
+    else { return XCTFail("sleep did not block") }
+    let task = SpawnedTask(pid: 1, ports: KernelTaskPorts(commandSend: 0, gateReceive: 0, taskControl: 0))
+    try kernel.state.lock.withLock {
+      let record = try XCTUnwrap(kernel.state.processes[process])
+      record.hosted = try HostedTaskInstance(task: task) { _ in }
+      kernel.state.hostedProcessReaped(process, task: task)
+      XCTAssertNil(kernel.state.processes[process])
+      XCTAssertTrue(registration.terminated)
+      XCTAssertNil(registration.finalCpuTime)
+      XCTAssertFalse(kernel.state.stopped)
+    }
+    XCTAssertEqual(kernel.gate.completion(continuation)?.code, 26)
+  }
+
+  func testNormalHostedExitWaitsUntilReaped() throws {
+    let kernel = try boot()
+    defer { kernel.shutdown() }
+    let process = kernel.createKernelProcess(name: "normal-host-exit")
+    let task = SpawnedTask(pid: 1, ports: KernelTaskPorts(commandSend: 0, gateReceive: 0, taskControl: 0))
+    try kernel.state.lock.withLock {
+      let state = kernel.state
+      let record = try XCTUnwrap(state.processes[process])
+      let hosted = try HostedTaskInstance(task: task) { _ in }
+      hosted.exitState = .terminationRequested
+      record.hosted = hosted
+      XCTAssertTrue(record.execution.pointee.requestExit(
+        TaskExit(.exited, code: 0), tree: state.jobTree.pointee, stop: { _ in }))
+      state.cleanupProcessIfReady(process)
+      XCTAssertNotNil(state.processes[process])
+      state.hostedProcessReaped(process, task: task)
+      XCTAssertNil(state.processes[process])
+    }
+  }
+
+  func testProcessExitDuringFaultDefersThreadStopToExceptionBoundary() throws {
+    let kernel = try boot()
+    defer { kernel.shutdown() }
+    let process = kernel.createKernelProcess(name: "exit-during-fault")
+    let victim = try XCTUnwrap(seedThread(kernel, process))
+    let registration = try XCTUnwrap(registration(kernel, victim.thread))
+    let task = SpawnedTask(pid: 1, ports: KernelTaskPorts(commandSend: 0, gateReceive: 0, taskControl: 0))
+    try kernel.state.lock.withLock {
+      let state = kernel.state
+      let record = try XCTUnwrap(state.processes[process])
+      let hosted = try HostedTaskInstance(task: task) { _ in }
+      hosted.faultPending = true
+      record.hosted = hosted
+      XCTAssertTrue(state.requestProcessExit(process, cause: TaskExit(.killed, code: 37)))
+      XCTAssertFalse(state.exitThread(victim.thread, code: 0))
+      XCTAssertFalse(registration.terminated)
+      XCTAssertFalse(state.stopped)
+      state.hostedProcessReaped(process, task: task)
+      XCTAssertNotNil(state.processes[process])
+    }
+    kernel.state.hostTaskTerminationFinished(
+      process: process, kind: .badAccess, code: 7, address: 0, pc: 0, status: 0)
+    kernel.state.lock.withLock {
+      XCTAssertNil(kernel.state.processes[process])
+      XCTAssertTrue(registration.terminated)
+      XCTAssertEqual(registration.exitCode, 37)
+      XCTAssertFalse(kernel.state.stopped)
+    }
+  }
+
+  func testShutdownRetainsStateWhenHostCannotBeStopped() throws {
+    let kernel = try boot()
+    let process = kernel.createKernelProcess(name: "shutdown-stop-failure")
+    let task = SpawnedTask(pid: 1, ports: KernelTaskPorts(commandSend: 0, gateReceive: 0, taskControl: 0))
+    try kernel.state.lock.withLock {
+      let record = try XCTUnwrap(kernel.state.processes[process])
+      record.hosted = try HostedTaskInstance(task: task) { _ in }
+    }
+    kernel.shutdown()
+    kernel.state.lock.withLock {
+      XCTAssertTrue(kernel.state.stopped)
+      XCTAssertNotNil(kernel.state.processes[process])
+    }
+  }
+  #endif
 
   func testSetQosRealtimeRequiresEntitlement() throws {
     let kernel = try boot()

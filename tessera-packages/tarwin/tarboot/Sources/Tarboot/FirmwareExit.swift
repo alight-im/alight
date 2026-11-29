@@ -295,7 +295,7 @@ public enum FirmwareExit {
           signature: signature, minimumSize: minimum)
     }
 
-    /// Both buffers are exclusively owned, preallocated loader memory. Acquire, validate,
+    /// Both buffers are disjoint, exclusively owned, preallocated loader memory. Acquire, validate,
     /// and exit with the same key without logging, allocating or invoking other services.
     @unsafe public consuming func finish(
       map: UnsafeMutableRawBufferPointer,
@@ -316,7 +316,17 @@ public enum FirmwareExit {
 
     private func snapshot(map: UnsafeMutableRawBufferPointer,
       into regions: inout UnsafeMutableBufferPointer<FirmwareRegion>) -> (Int, UInt)? {
-      guard let p = map.baseAddress, UInt(bitPattern: p) & 7 == 0, map.count >= 40 else { return nil }
+      guard let p = map.baseAddress, UInt(bitPattern: p) & 7 == 0, map.count >= 40,
+        let regionBase = regions.baseAddress, regions.count > 0,
+        regions.count <= Int.max / MemoryLayout<FirmwareRegion>.stride
+      else { return nil }
+      let mapStart = UInt(bitPattern: p)
+      let regionStart = UInt(bitPattern: regionBase)
+      let mapSize = UInt(map.count)
+      let regionSize = UInt(regions.count * MemoryLayout<FirmwareRegion>.stride)
+      guard mapSize <= UInt.max - mapStart, regionSize <= UInt.max - regionStart,
+        mapStart + mapSize <= regionStart || regionStart + regionSize <= mapStart
+      else { return nil }
       var size = UInt(map.count)
       var key: UInt = 0
       var stride: UInt = 0

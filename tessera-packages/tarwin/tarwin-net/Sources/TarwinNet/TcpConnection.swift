@@ -191,6 +191,8 @@ public struct TcpConnection: ~Copyable {
   public private(set) var fastOpenCookieReceived: [UInt8]?
   /// SYN payload bytes cumulatively acknowledged by the SYN/ACK.
   public private(set) var fastOpenAcceptedBytes = 0
+  /// Accepted SYN payload not yet read by the application or session.
+  private var fastOpenReceiveRemaining = 0
   /// RFC 1191/4443 PMTUD: a discovered ceiling on the effective MSS, only
   /// ever tightened by ICMP too-big errors. Raising requires fresh probing,
   /// which is caller policy — nothing here inflates the ceiling back.
@@ -389,7 +391,7 @@ public struct TcpConnection: ~Copyable {
     mpPassive = multipathResponder
     mpJoinPassive = multipathJoinResponder
     mpSendBase = localNext
-    mpRecvBase = peer.sequence &+ 1
+    mpRecvBase = peer.sequence &+ 1 &+ UInt32(peer.fastOpenAcceptedBytes)
     if control == .prague { prague = PragueControl(initialCwndSegments: 2) }
     if control == .bbr { bbr = BbrControl(mss: max(1, path.mss)) }
     roundSeq = localNext
@@ -434,6 +436,7 @@ public struct TcpConnection: ~Copyable {
     cubic = CubicControl(initialSegments: 2)!
     if peer.fastOpenAcceptedBytes > 0 {
       rx.acceptInitialContiguous(Array(peer.payload.prefix(peer.fastOpenAcceptedBytes)))
+      fastOpenReceiveRemaining = peer.fastOpenAcceptedBytes
     }
     lastAckSent = rx.acknowledgement.next
     if earlySynReceived {
@@ -579,7 +582,7 @@ public struct TcpConnection: ~Copyable {
   /// The initiator's first data retransmits the MP_CAPABLE proof until a
   /// valid Data ACK confirms that the peer received it.
   private var needsFirstCapableData: Bool {
-    multipath != nil && mpSendIdsn != 0 && !mpCapableConfirmed && fastOpenDataBytes == 0
+    multipath != nil && mpSendIdsn != 0 && !mpCapableConfirmed
   }
   var needsInitialCapableData: Bool { needsFirstCapableData && next == mpSendBase }
   private func firstCapableData(seq: UInt32, data: [UInt8]) -> [UInt8]? {
@@ -971,6 +974,26 @@ public struct TcpConnection: ~Copyable {
     mpExternalMappings = true
     return true
   }
+  /// The unacknowledged portion of a TFO SYN becomes ordinary mapped data.
+  var fastOpenMappingCandidate: (sequence: UInt32, payload: [UInt8])? {
+    guard multipath != nil, fastOpenDataBytes > fastOpenAcceptedBytes,
+      let flight = flights.first, flight.sequence == mpSendBase, !flight.data.isEmpty
+    else { return nil }
+    return (flight.sequence, flight.data)
+  }
+  mutating func bindFastOpenMapping(dsn: UInt64) -> Bool {
+    guard mpExternalMappings, mpMappings.isEmpty, let flight = fastOpenMappingCandidate else { return false }
+    mpMappings.append((ssn: flight.sequence, dsn: dsn, length: UInt32(flight.payload.count), fin: false))
+    return true
+  }
+  mutating func takeFastOpenPrefix() -> [UInt8] {
+    var prefix: [UInt8] = []
+    _ = read(upTo: fastOpenReceiveRemaining) {
+      prefix.append(contentsOf: $0)
+      return true
+    }
+    return prefix
+  }
   /// Assign one outbound chunk its connection position. The chunk's
   /// subflow sequence must be exactly `next` — scheduling is append-only
   /// per subflow. False on any inconsistency.
@@ -1306,6 +1329,7 @@ public struct TcpConnection: ~Copyable {
       fastOpenDataBytes = 0
       return false
     }
+    bytesSent += UInt64(data.count)
     state = .synSent
     return true
   }
@@ -1360,10 +1384,12 @@ public struct TcpConnection: ~Copyable {
   }
   private mutating func discardShutInput() {
     if rx.read(upTo: rx.readable, copy: { _ in true }) > 0 { ackPending = true }
+    fastOpenReceiveRemaining = 0
   }
   public mutating func read(upTo: Int, copy: (ArraySlice<UInt8>) -> Bool) -> Int {
     guard state != .reset, state != .timedOut else { return 0 }
     let n = rx.read(upTo: upTo, copy: copy)
+    fastOpenReceiveRemaining = max(0, fastOpenReceiveRemaining - n)
     if n > 0 && !rx.acknowledgement.finished { ackPending = true }
     bytesReceived += UInt64(n)
     return n
@@ -1473,6 +1499,7 @@ public struct TcpConnection: ~Copyable {
           let dataStart = f.sequence &+ 1
           fastOpenDelivered = max(0, min(f.data.count, delta(p.ack, dataStart)))
           fastOpenAcceptedBytes = fastOpenDelivered
+          mpSendBase = mpSendBase &+ UInt32(fastOpenDelivered)
           if fastOpenDelivered < f.data.count {
             var g = f
             g.sequence = p.ack
@@ -2094,9 +2121,10 @@ public struct TcpConnection: ~Copyable {
         retransmitNeeded = false
         return pumpTail(at: now, emit: emit)
       }
+      let firstCapable = firstCapableData(seq: f.sequence, data: f.data) != nil
       guard publish(f.sequence, f.flags, f.data, emit) else { return false }
       retransmitNeeded = false
-      ackPending = false
+      ackPending = firstCapable
       return true
     }
     // RFC 8985 loss repair: RACK-declared flights rejoin the congestion

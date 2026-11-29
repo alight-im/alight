@@ -1,7 +1,7 @@
 import Tarboot
 import Testing
 
-#if arch(arm64)
+#if arch(arm64) || (arch(x86_64) && TARBOOT_EFI_PE_COFF)
   private typealias MapFunction =
     @convention(c) (
       UnsafeMutablePointer<UInt>, UnsafeMutableRawPointer, UnsafeMutablePointer<UInt>,
@@ -160,6 +160,23 @@ import Testing
           }
           #expect(trace.calls == calls)
         }
+        var shared = [FirmwareRegion](repeating: .empty, count: 2)
+        var trace = Trace(invalidUntil: 0, otherError: false)
+        withUnsafeMutablePointer(to: &trace) { image in
+          shared.withUnsafeMutableBufferPointer { view in
+            let raw = UnsafeMutableRawBufferPointer(view)
+            let before = Array(raw)
+            guard let fw = FirmwareBootServices(image: image, system: st.baseAddress!) else {
+              Issue.record("test tables failed header validation")
+              return
+            }
+            if case .preflightFailure = fw.finish(map: raw, into: &view) {} else {
+              Issue.record("aliased firmware buffers were accepted")
+            }
+            #expect(Array(raw) == before)
+          }
+        }
+        #expect(trace.calls == 0)
         st[119] ^= 1
         #expect(
           !FirmwareBootServices.valid(
