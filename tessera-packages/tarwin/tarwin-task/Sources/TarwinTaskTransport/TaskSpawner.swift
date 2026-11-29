@@ -1,3 +1,4 @@
+#if os(macOS)
 import Darwin
 import TarwinTaskProtocol
 
@@ -85,3 +86,4 @@ public enum TaskSpawner {
     if status != 0 { throw TaskTransportError.spawn(status) }
   }
 }
+#endif

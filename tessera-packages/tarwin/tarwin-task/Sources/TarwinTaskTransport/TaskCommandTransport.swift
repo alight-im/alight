@@ -1,3 +1,4 @@
+#if os(macOS)
 import Darwin
 import TarwinTaskProtocol
 
@@ -113,3 +114,4 @@ public enum TaskCommandTransport {
     return Int(size)
   }
 }
+#endif

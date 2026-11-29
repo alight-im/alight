@@ -192,6 +192,35 @@ import Testing
                       compressedScratch: secondScratch, nonceScratch: nonceScratch)
                   }
                   #expect(readFault == .mapReadOnly)
+                  #expect(readFault.cachePolicy == .writeBack)
+
+                  // Cache policy is a live object operation: later fault
+                  // publication carries the object's current cache attribute
+                  // rather than the policy in force when the mapping record
+                  // was created.
+                  let uncachedSet = memory.setCachePolicy(data, policy: .uncached)
+                  let uncachedFault = swapImage.withUnsafeBufferPointer { image in
+                    user.resolveFault(
+                      space: memory, address: base, write: false, execute: false,
+                      frameScratch: scratch, compressedPool: &pool,
+                      ledger: &ledger, key: swapKey,
+                      swapInput: { _ in UnsafeRawBufferPointer(image) },
+                      compressedScratch: secondScratch, nonceScratch: nonceScratch)
+                  }
+                  let combiningSet = memory.setCachePolicy(data, policy: .writeCombining)
+                  let combiningFault = swapImage.withUnsafeBufferPointer { image in
+                    user.resolveFault(
+                      space: memory, address: base, write: false, execute: false,
+                      frameScratch: scratch, compressedPool: &pool,
+                      ledger: &ledger, key: swapKey,
+                      swapInput: { _ in UnsafeRawBufferPointer(image) },
+                      compressedScratch: secondScratch, nonceScratch: nonceScratch)
+                  }
+                  #expect(uncachedSet && combiningSet)
+                  #expect(uncachedFault.permission == .mapReadOnly)
+                  #expect(uncachedFault.cachePolicy == .uncached)
+                  #expect(combiningFault.permission == .mapReadOnly)
+                  #expect(combiningFault.cachePolicy == .writeCombining)
 
                   // Unmapped addresses and protection violations are
                   // exceptions; execute faults on read-write data never

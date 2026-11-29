@@ -1,3 +1,4 @@
+#if os(macOS)
 import Darwin
 import Dispatch
 import Foundation
@@ -416,3 +417,4 @@ private func builtExecutable(_ name: String) throws -> String {
   #expect(reaped)
   #expect(status == 0)
 }
+#endif
