@@ -777,6 +777,12 @@ extension KernelServiceContext: ServiceReceiveContext {
             unsafe calls.readWords(from: replying.bytes, into: raw.bindMemory(to: UInt64.self))
           }
           guard read else { return done() }
+          // The capture may revoke translations or copy fallback bytes in
+          // the memory manager. Prepare it before the CPU, handle-table,
+          // service and channel work below; the reply commit consumes this
+          // one preparation without sleeping in that critical section.
+          serviceTransfers.prepareChannelCapture(
+            address: replying.bytes, byteCount: replyByteCount)
         }
         _ = unsafe input.withCaptured(
           names: replying.handles..<replying.handles + UInt64(replying.handleCount) * 8,
@@ -846,6 +852,7 @@ extension KernelServiceContext: ServiceReceiveContext {
             return done()
           }
         }
+        if copyOnWrite { serviceTransfers.finishChannelCapture() }
         guard replyFailure == nil else { return done() }
       }
       while outcome == nil {
@@ -1072,6 +1079,11 @@ extension KernelServiceContext: ServiceReplyContext {
         settle()
         return .failed(.invalidArgument)
       }
+      // As with a large request: the sleeping capture is prepared before
+      // the CPU, handle-table, service and channel commit work, and the
+      // commit consumes exactly this preparation.
+      serviceTransfers.prepareChannelCapture(
+        address: response, byteCount: responseByteCount)
     }
     let captured = unsafe memory.withCaptured(
       names: responseHandles..<responseHandles + UInt64(responseHandleCount) * 8,
@@ -1122,6 +1134,7 @@ extension KernelServiceContext: ServiceReplyContext {
         return done()
       }
     }
+    if copyOnWrite { serviceTransfers.finishChannelCapture() }
     if captured == nil { outcome = .failed(.invalidArgument) }
     self.calls = calls
     settle()
