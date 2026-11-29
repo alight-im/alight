@@ -36,13 +36,13 @@ import Testing
               let base = UInt64(1) << 42
               let dataMapped = user.map(
                 space: memory, object: data, objectOffset: 0, size: 4096,
-                fixedBase: nil, dynamicBase: base, protection: .readWrite, executeRight: false)
+                fixedBase: nil, dynamicBase: base, protection: .readWrite, writeRight: true, executeRight: false)
               #expect(dataMapped == base)
               let sealed = memory.seal(code)
               let codeMapped = user.map(
                 space: memory, object: code, objectOffset: 0, size: 4096,
                 fixedBase: nil, dynamicBase: base + 4096, protection: .readExecute,
-                executeRight: true)
+                writeRight: true, executeRight: true)
               #expect(sealed && codeMapped == base + 4096)
 
               let invalidProcess = table.bind(device: 9, pasid: 4, process: 0)
@@ -206,7 +206,7 @@ import Testing
                     let mapped = user.map(
                       space: memory, object: data, objectOffset: 0, size: 4096,
                       fixedBase: nil, dynamicBase: base, protection: .readWrite,
-                      executeRight: false)
+                      writeRight: true, executeRight: false)
                     #expect(mapped == base)
                     guard table.bind(device: 9, pasid: 4, process: 77) != nil else {
                       Issue.record("bind")
@@ -368,7 +368,7 @@ import Testing
                     let mapped = user.map(
                       space: memory, object: data, objectOffset: 0, size: 4096,
                       fixedBase: nil, dynamicBase: base, protection: .readWrite,
-                      executeRight: false)
+                      writeRight: true, executeRight: false)
                     guard mapped == base, table.bind(device: 9, pasid: 4, process: 77) != nil
                     else {
                       Issue.record("map or bind")

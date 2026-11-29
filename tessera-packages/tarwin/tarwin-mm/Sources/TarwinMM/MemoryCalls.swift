@@ -2,6 +2,22 @@ import TarwinABI
 import TarwinObject
 import TarwinSyscall
 
+/// The storage boundary's stable file backing for one Memory.map acquisition.
+/// `object` is the pager's immutable snapshot/version identity, not the
+/// caller-visible File koid; `size` is that snapshot's byte size. The storage
+/// composition owns whatever mount, epoch and node identity stands behind it.
+public struct MemoryFileBacking: Equatable {
+  public let object: UInt64
+  public let size: UInt64
+  public init?(object: UInt64, size: UInt64) {
+    // Zero is a valid file size: every nonzero mapping of it is OutOfRange
+    // before a memory object is created, but the identity itself is real.
+    guard object != 0 else { return nil }
+    self.object = object
+    self.size = size
+  }
+}
+
 /// Composition context for the synchronous memory call surface (LibTessera
 /// §6.3, all synchronous). The kernel supplies handle-table access, caller
 /// entitlements, fault-recoverable user-memory copies (§10.3 — never a
@@ -21,6 +37,24 @@ public protocol MemoryCallContext: AnyObject {
   /// a handle for the caller; nil when the object allocator or the caller's
   /// handle table is full (QuotaExceeded either way).
   func mintMemory(rights: UInt64) -> (koid: UInt64, handle: UInt64)?
+  /// Acquire the stable file backing named by a pinned File kernel object.
+  /// Acquisition is a retention handoff: the backing remains valid after the
+  /// handle pin drops until releaseFileBacking exactly once. nil means the
+  /// file is unmounted or has no stable pager snapshot; the call fails closed.
+  func acquireFileBacking(_ header: UnsafePointer<ObjectHeader>) -> MemoryFileBacking?
+  /// Release one backing acquisition. The storage composition matches these
+  /// exactly once per successful acquire, independent of File handle close.
+  func releaseFileBacking(_ backing: MemoryFileBacking)
+  /// Clone an object for a private mapping with the full compressed-pool and
+  /// swap-ledger ownership of the memory composition. Returning nil is
+  /// resource exhaustion or a pinned-frame clone exclusion, never silent
+  /// aliasing or dropped compressed/swap references.
+  func cloneMemoryObject(_ object: MemoryObjectHandle) -> MemoryObjectHandle?
+  /// Destroy an internally owned mapping object with the full compressed,
+  /// swap and file-pager resource ownership of the memory composition. These
+  /// objects have no user handle; false leaves the internal record live so a
+  /// later serialized cleanup can retry rather than leaking it silently.
+  func destroyMemoryObject(_ object: MemoryObjectHandle) -> Bool
   /// Retire a pinned object after use.
   func retire(_ object: UnsafePointer<ObjectHeader>)
   /// Run body with the caller's user address space. The space is owned by
@@ -32,10 +66,10 @@ public protocol MemoryCallContext: AnyObject {
 }
 
 /// The memory worker's composition state: the object space, the koid→object
-/// binding table and per-object mapping counts. Bindings are fixed-capacity
-/// caller-owned records, one per minted memory kernel object; the count of
-/// active mappings gates resize-shrinking and cache-policy changes exactly
-/// as LibTessera requires. A class because the serialized worker IS its
+/// binding table, caller-visible mapped-byte counts and mapping-owned internal
+/// objects. Bindings are fixed-capacity caller-owned records, one per minted
+/// memory kernel object; mapped bytes gate resize-shrinking and cache-policy
+/// changes exactly as LibTessera requires. A class because the serialized worker IS its
 /// identity: there is never a meaningful copy of live composition state.
 public final class MemoryComposition {
   public struct Binding {
@@ -43,30 +77,54 @@ public final class MemoryComposition {
     fileprivate var object = MemoryObjectHandle(slot: -1, generation: 0)
     fileprivate var resizable = false
     fileprivate var noCommit = false
-    fileprivate var mappedCount = 0
+    fileprivate var discardable = false
+    fileprivate var mappedBytes: UInt64 = 0
+    public init() {}
+  }
+
+  /// One mapping-owned object: a private clone or a file object created by
+  /// Memory.map itself. Because no user handle names it, the composition
+  /// tracks the still-mapped byte count and destroys it when that reaches
+  /// zero. Splits do not matter: bytes, not record count, are ownership.
+  public struct InternalObject {
+    fileprivate var active = false
+    fileprivate var object = MemoryObjectHandle(slot: -1, generation: 0)
+    fileprivate var backing: MemoryFileBacking?
+    fileprivate var queryKoid: UInt64 = 0
+    fileprivate var mappedBytes: UInt64 = 0
     public init() {}
   }
 
   public let objects: MemoryObjectSpace
   private let bindings: UnsafeMutableBufferPointer<Binding>
+  private let internalObjects: UnsafeMutableBufferPointer<InternalObject>
 
-  public init(objects: consuming MemoryObjectSpace, bindings: UnsafeMutableBufferPointer<Binding>) {
+  public init(
+    objects: consuming MemoryObjectSpace, bindings: UnsafeMutableBufferPointer<Binding>,
+    internalObjects: UnsafeMutableBufferPointer<InternalObject>
+  ) {
     for i in bindings.indices { bindings[i] = Binding() }
+    for i in internalObjects.indices { internalObjects[i] = InternalObject() }
     self.objects = objects
     self.bindings = bindings
+    self.internalObjects = internalObjects
   }
 
   /// Bind a fresh MM object to its kernel object identity. nil when the
   /// binding table is full — the caller must then destroy the MM object and
   /// report QuotaExceeded.
-  public func bind(koid: UInt64, object: MemoryObjectHandle, resizable: Bool, noCommit: Bool = false) -> Bool {
+  public func bind(
+    koid: UInt64, object: MemoryObjectHandle, resizable: Bool, noCommit: Bool = false,
+    discardable: Bool = false
+  ) -> Bool {
     guard koid != 0, let slot = bindings.indices.first(where: { bindings[$0].koid == 0 })
     else { return false }
     bindings[slot].koid = koid
     bindings[slot].object = object
     bindings[slot].resizable = resizable
     bindings[slot].noCommit = noCommit
-    bindings[slot].mappedCount = 0
+    bindings[slot].discardable = discardable
+    bindings[slot].mappedBytes = 0
     return true
   }
 
@@ -75,6 +133,13 @@ public final class MemoryComposition {
   public func noCommit(_ koid: UInt64) -> Bool {
     guard let slot = binding(forKoid: koid) else { return false }
     return bindings[slot].noCommit
+  }
+
+  /// Whether the object was created Discardable: lock/unlock are valid only
+  /// for that object state, never as a way to make ordinary memory purgeable.
+  public func discardable(_ koid: UInt64) -> Bool {
+    guard let slot = binding(forKoid: koid) else { return false }
+    return bindings[slot].discardable
   }
 
   /// The koid binding one MM object, for commit-path option lookup.
@@ -93,6 +158,17 @@ public final class MemoryComposition {
     return nil
   }
 
+  /// The user-visible kernel object identity to report for a mapping. File
+  /// and private-clone backing objects are internal, but MappingInfo still
+  /// names the source object the caller mapped; zero remains reserved-only.
+  public func queryKoid(forObject object: MemoryObjectHandle) -> UInt64? {
+    if let koid = koid(forObject: object) { return koid }
+    guard let slot = internalObjects.indices.first(where: {
+      internalObjects[$0].active && internalObjects[$0].object == object
+    }) else { return nil }
+    return internalObjects[slot].queryKoid
+  }
+
   public func binding(forKoid koid: UInt64) -> Int? {
     bindings.indices.first(where: { bindings[$0].koid == koid })
   }
@@ -102,19 +178,103 @@ public final class MemoryComposition {
     return bindings[slot].resizable
   }
 
-  public func mappedCount(_ koid: UInt64) -> Int {
-    guard let slot = binding(forKoid: koid) else { return 0 }
-    return bindings[slot].mappedCount
+  /// Whether any byte of the object is still mapped. Bytes are exact under
+  /// partial unmap and mapping splits; counting records is not.
+  public func hasMappings(_ koid: UInt64) -> Bool {
+    guard let slot = binding(forKoid: koid) else { return false }
+    return bindings[slot].mappedBytes != 0
   }
 
-  public func noteMapped(_ koid: UInt64) {
-    guard let slot = binding(forKoid: koid), bindings[slot].mappedCount < .max else { return }
-    bindings[slot].mappedCount += 1
+  public func noteMapped(_ koid: UInt64, bytes: UInt64) {
+    guard let slot = binding(forKoid: koid) else { return }
+    bindings[slot].mappedBytes = bindings[slot].mappedBytes > UInt64.max - bytes
+      ? UInt64.max : bindings[slot].mappedBytes + bytes
   }
 
-  public func noteUnmapped(_ koid: UInt64) {
-    guard let slot = binding(forKoid: koid), bindings[slot].mappedCount > 0 else { return }
-    bindings[slot].mappedCount -= 1
+  public func noteUnmapped(_ koid: UInt64, bytes: UInt64) {
+    guard let slot = binding(forKoid: koid) else { return }
+    bindings[slot].mappedBytes = bytes >= bindings[slot].mappedBytes
+      ? 0 : bindings[slot].mappedBytes - bytes
+  }
+
+  public func hasInternalObjectSlot() -> Bool {
+    internalObjects.indices.contains(where: { !internalObjects[$0].active })
+  }
+
+  /// Record ownership of one internal object. The caller has already checked
+  /// capacity; false is failure of that contract, never a partial record. A
+  /// zero byte count is an unpublished zombie whose destruction is retried by
+  /// cleanup before its backing can be released.
+  public func addInternalObject(
+    _ object: MemoryObjectHandle, backing: MemoryFileBacking?, queryKoid: UInt64,
+    mappedBytes: UInt64
+  ) -> Bool {
+    guard let slot = internalObjects.indices.first(where: { !internalObjects[$0].active })
+    else { return false }
+    internalObjects[slot].active = true
+    internalObjects[slot].object = object
+    internalObjects[slot].backing = backing
+    internalObjects[slot].queryKoid = queryKoid
+    internalObjects[slot].mappedBytes = mappedBytes
+    return true
+  }
+
+  public func isInternalObject(_ object: MemoryObjectHandle) -> Bool {
+    internalObjects.indices.contains(where: {
+      internalObjects[$0].active && internalObjects[$0].object == object
+    })
+  }
+
+  public func internalObjectState(
+    _ object: MemoryObjectHandle
+  ) -> (backing: MemoryFileBacking?, mappedBytes: UInt64)? {
+    guard let slot = internalObjects.indices.first(where: {
+      internalObjects[$0].active && internalObjects[$0].object == object
+    }) else { return nil }
+    return (internalObjects[slot].backing, internalObjects[slot].mappedBytes)
+  }
+
+  /// Every live internal object record, primarily for composition audit and
+  /// tests. The fixed backing store itself never escapes.
+  public func internalObjectStates() -> [(
+    object: MemoryObjectHandle, backing: MemoryFileBacking?, mappedBytes: UInt64
+  )] {
+    var result: [(MemoryObjectHandle, MemoryFileBacking?, UInt64)] = []
+    for i in internalObjects.indices where internalObjects[i].active {
+      result.append((internalObjects[i].object, internalObjects[i].backing, internalObjects[i].mappedBytes))
+    }
+    return result
+  }
+
+  /// Subtract bytes removed by one unmap. Saturating subtraction is deliberate:
+  /// an overlapping-range walk can only report bytes that were mapped, but a
+  /// mismatch must never wrap ownership backwards.
+  public func noteInternalUnmapped(_ object: MemoryObjectHandle, bytes: UInt64) {
+    guard let slot = internalObjects.indices.first(where: {
+      internalObjects[$0].active && internalObjects[$0].object == object
+    }) else { return }
+    internalObjects[slot].mappedBytes = bytes >= internalObjects[slot].mappedBytes
+      ? 0 : internalObjects[slot].mappedBytes - bytes
+  }
+
+  /// Zero-byte records whose destruction previously failed. The caller retries
+  /// through the context and then clears them with clearInternalObject.
+  public func internalCleanupCandidates() -> [(
+    object: MemoryObjectHandle, backing: MemoryFileBacking?
+  )] {
+    var result: [(MemoryObjectHandle, MemoryFileBacking?)] = []
+    for i in internalObjects.indices
+    where internalObjects[i].active && internalObjects[i].mappedBytes == 0 {
+      result.append((internalObjects[i].object, internalObjects[i].backing))
+    }
+    return result
+  }
+
+  public func clearInternalObject(_ object: MemoryObjectHandle) {
+    guard let slot = internalObjects.indices.first(where: {
+      internalObjects[$0].active && internalObjects[$0].object == object
+    }) else { return }
+    internalObjects[slot] = InternalObject()
   }
 }
 
@@ -274,7 +434,8 @@ public struct MemorySyncCalls<C: MemoryCallContext>: CallProvider {
     guard let minted = context.mintMemory(rights: TarwinRights.defaultCreated | TarwinRights.map),
       context.memory.bind(koid: minted.koid, object: object, resizable:
         options & MemoryCallConstants.optionResizable != 0,
-        noCommit: options & MemoryCallConstants.optionNoCommit != 0)
+        noCommit: options & MemoryCallConstants.optionNoCommit != 0,
+        discardable: options & MemoryCallConstants.optionDiscardable != 0)
     else {
       _ = context.memory.objects.destroy(object)
       return memoryCallError(32)
@@ -289,9 +450,16 @@ public struct MemorySyncCalls<C: MemoryCallContext>: CallProvider {
       guard size % pageSize == 0, self.context.memory.resizable(koid) else {
         return memoryCallError(1)
       }
-      guard self.context.memory.mappedCount(koid) == 0 else { return memoryCallError(22) }
       let pages = size / pageSize
-      guard pages <= UInt64(Int.max) else { return memoryCallError(1) }
+      guard pages <= UInt64(Int.max), let info = self.context.memory.objects.info(object)
+      else { return memoryCallError(1) }
+      let oldBytes = UInt64(info.pages) * pageSize
+      if size < oldBytes {
+        let busy = self.context.withCallerSpace {
+          $0.objectRangeIsMapped(object, offset: size, length: oldBytes - size)
+        }
+        guard !busy else { return memoryCallError(22) }
+      }
       return self.context.memory.objects.resize(object, pages: Int(pages))
         ? CallResult(status: 0) : memoryCallError(30)
     }
@@ -361,6 +529,123 @@ public struct MemorySyncCalls<C: MemoryCallContext>: CallProvider {
     }
   }
 
+  /// Resolve and use a Memory.map source. A Memory grant stays pinned for the
+  /// whole memory body, exactly like every other memory call, so close cannot
+  /// retire the kernel object while composition is deriving or mapping its MM
+  /// object. A File pin is needed only across acquisition: the backing itself
+  /// is the retained storage snapshot and is independent of handle close.
+  private func withMapSource(
+    _ name: UInt64, need: UInt64,
+    memoryBody: (UInt64, MemoryObjectHandle, UInt64) -> CallResult,
+    fileBody: (UInt64, MemoryFileBacking, UInt64) -> CallResult
+  ) -> CallResult {
+    switch context.pinCaller({ $0.pinWithinEpoch(name, kind: TarwinKind.memory, need: need) }) {
+    case .invalidHandle: return memoryCallError(2)
+    case .accessDenied: return memoryCallError(4)
+    case .found(let grant):
+      let koid = grant.header.pointee.koid
+      guard let object = context.memory.object(forKoid: koid) else {
+        grant.drop { context.retire($0) }
+        return memoryCallError(90)
+      }
+      let result = memoryBody(koid, object, grant.rights)
+      grant.drop { context.retire($0) }
+      return result
+    case .wrongType:
+      switch context.pinCaller({ $0.pinWithinEpoch(name, kind: TarwinKind.file, need: need) }) {
+      case .invalidHandle: return memoryCallError(2)
+      case .wrongType: return memoryCallError(3)
+      case .accessDenied: return memoryCallError(4)
+      case .found(let grant):
+        let fileKoid = grant.header.pointee.koid
+        let fileRights = grant.rights
+        guard let backing = context.acquireFileBacking(grant.header) else {
+          grant.drop { context.retire($0) }
+          return memoryCallError(90)
+        }
+        grant.drop { context.retire($0) }
+        return fileBody(fileKoid, backing, fileRights)
+      }
+    }
+  }
+
+  private func cleanupInternalObjects() {
+    for candidate in context.memory.internalCleanupCandidates() {
+      guard context.destroyMemoryObject(candidate.object) else { continue }
+      if let backing = candidate.backing { context.releaseFileBacking(backing) }
+      context.memory.clearInternalObject(candidate.object)
+    }
+  }
+
+  /// Discard an object created for a map that never completed. The backing is
+  /// released only after destruction succeeds. If destruction fails, keep a
+  /// zero-byte internal record so later serialized cleanup retries instead of
+  /// losing the only owner of compressed, swap or pager references.
+  private func discardNewMapObject(
+    _ object: MemoryObjectHandle, backing: MemoryFileBacking?, queryKoid: UInt64 = 0
+  ) {
+    guard context.destroyMemoryObject(object) else {
+      _ = context.memory.addInternalObject(
+        object, backing: backing, queryKoid: queryKoid, mappedBytes: 0)
+      return
+    }
+    if let backing { context.releaseFileBacking(backing) }
+  }
+
+  private func extentContains(_ object: MemoryObjectHandle, offset: UInt64, length: UInt64) -> Bool {
+    guard let info = context.memory.objects.info(object) else { return false }
+    let pageSize = UInt64(context.memory.objects.pageSize)
+    let bytes = UInt64(info.pages) * pageSize
+    return offset <= bytes && length <= bytes - offset
+  }
+
+  private func placeMapping(
+    object: MemoryObjectHandle, objectOffset: UInt64, length: UInt64,
+    protection: MemoryProtection, writeRight: Bool, executeRight: Bool,
+    fixed: UInt64?, dynamicBase: UInt64,
+    guardBelow: UInt64, guardAbove: UInt64
+  ) -> UInt64? {
+    context.withCallerSpace {
+      $0.map(
+        space: self.context.memory.objects, object: object, objectOffset: objectOffset,
+        size: length, fixedBase: fixed, dynamicBase: dynamicBase, protection: protection,
+        writeRight: writeRight, executeRight: executeRight,
+        guardBefore: guardBelow, guardAfter: guardAbove)
+    }
+  }
+
+  /// Roll back the exact fresh mapping when internal bookkeeping cannot be
+  /// published. The range cannot overlap another record: placement required it
+  /// to be empty apart from guard metadata.
+  private func rollbackMapping(base: UInt64, length: UInt64) {
+    _ = context.withCallerSpace { $0.unmapRange(base: base, size: length) }
+  }
+
+  private func mapInternalObject(
+    _ object: MemoryObjectHandle, backing: MemoryFileBacking?, queryKoid: UInt64,
+    objectOffset: UInt64,
+    length: UInt64, protection: MemoryProtection, writeRight: Bool, executeRight: Bool,
+    fixed: UInt64?,
+    dynamicBase: UInt64, guardBelow: UInt64, guardAbove: UInt64
+  ) -> CallResult {
+    guard let base = placeMapping(
+      object: object, objectOffset: objectOffset, length: length, protection: protection,
+      writeRight: writeRight, executeRight: executeRight, fixed: fixed,
+      dynamicBase: dynamicBase, guardBelow: guardBelow, guardAbove: guardAbove)
+    else {
+      discardNewMapObject(object, backing: backing, queryKoid: queryKoid)
+      return memoryCallError(fixed != nil ? 21 : 30)
+    }
+    guard context.memory.addInternalObject(
+      object, backing: backing, queryKoid: queryKoid, mappedBytes: length)
+    else {
+      rollbackMapping(base: base, length: length)
+      discardNewMapObject(object, backing: backing, queryKoid: queryKoid)
+      return memoryCallError(90)
+    }
+    return CallResult(status: 0, first: base)
+  }
+
   private func map(_ words: UnsafeBufferPointer<UInt64>) -> CallResult {
     let offset = words[1], length = words[2], protectionBits = words[3],
       options = words[4], hint = words[5]
@@ -377,6 +662,10 @@ public struct MemorySyncCalls<C: MemoryCallContext>: CallProvider {
       | MemoryCallConstants.mapGuardBelow | MemoryCallConstants.mapGuardAbove
       | MemoryCallConstants.mapHugePages) == 0
     else { return memoryCallError(1) }
+    let pageSize = UInt64(context.memory.objects.pageSize)
+    guard length != 0, length % pageSize == 0, offset % pageSize == 0 else {
+      return memoryCallError(1)
+    }
     var need: UInt64 = TarwinRights.map
     if protectionBits & MemoryCallConstants.protectionRead != 0 { need |= TarwinRights.read }
     if protectionBits & MemoryCallConstants.protectionWrite != 0
@@ -385,57 +674,141 @@ public struct MemorySyncCalls<C: MemoryCallContext>: CallProvider {
       need |= TarwinRights.write
     }
     if protectionBits & MemoryCallConstants.protectionExecute != 0 { need |= TarwinRights.execute }
-    return withMemory(words[0], need: need) { koid, object in
-      let pageSize = UInt64(self.context.memory.objects.pageSize)
-      guard length != 0, length % pageSize == 0, offset % pageSize == 0 else {
-        return memoryCallError(1)
-      }
-      let guardBelow = options & MemoryCallConstants.mapGuardBelow != 0 ? pageSize : 0
-      let guardAbove = options & MemoryCallConstants.mapGuardAbove != 0 ? pageSize : 0
-      let executeRight = protectionBits & MemoryCallConstants.protectionExecute != 0
-      let fixed = options & MemoryCallConstants.mapFixed != 0 ? hint : nil
-      let dynamicBase: UInt64
-      if fixed == nil {
-        guard let fit = self.context.withCallerSpace({
-          $0.firstFit(size: length, floor: hint)
-        }) else { return memoryCallError(30) }
-        dynamicBase = fit
-      } else {
-        dynamicBase = 0
-      }
-      let base = self.context.withCallerSpace {
-        $0.map(
-          space: self.context.memory.objects, object: object, objectOffset: offset,
-          size: length, fixedBase: fixed, dynamicBase: dynamicBase, protection: protection,
-          executeRight: executeRight, guardBefore: guardBelow, guardAfter: guardAbove)
-      }
-      guard let base else { return memoryCallError(fixed != nil ? 21 : 30) }
-      self.context.memory.noteMapped(koid)
-      return CallResult(status: 0, first: base)
+    cleanupInternalObjects()
+    let isPrivate = options & MemoryCallConstants.mapPrivate != 0
+    let guardBelow = options & MemoryCallConstants.mapGuardBelow != 0 ? pageSize : 0
+    let guardAbove = options & MemoryCallConstants.mapGuardAbove != 0 ? pageSize : 0
+    let fixed = options & MemoryCallConstants.mapFixed != 0 ? hint : nil
+    let dynamicBase: UInt64
+    if fixed == nil {
+      guard let fit = context.withCallerSpace({ $0.firstFit(size: length, floor: hint) })
+      else { return memoryCallError(30) }
+      dynamicBase = fit
+    } else {
+      dynamicBase = 0
     }
+
+    return withMapSource(words[0], need: need, memoryBody: { koid, object, rights in
+      let writeRight = isPrivate || rights & TarwinRights.write != 0
+      let executeRight = rights & TarwinRights.execute != 0
+      guard extentContains(object, offset: offset, length: length) else {
+        return memoryCallError(6)
+      }
+      if !isPrivate {
+        guard let base = placeMapping(
+          object: object, objectOffset: offset, length: length, protection: protection,
+          writeRight: writeRight, executeRight: executeRight, fixed: fixed,
+          dynamicBase: dynamicBase,
+          guardBelow: guardBelow, guardAbove: guardAbove)
+        else { return memoryCallError(fixed != nil ? 21 : 30) }
+        context.memory.noteMapped(koid, bytes: length)
+        return CallResult(status: 0, first: base)
+      }
+      // A private view is an internally owned copy-on-write clone. Cloning
+      // the whole object keeps objectOffset meaning exact for faults and
+      // Memory.query; entries share frames copy-on-write rather than copying
+      // their contents eagerly.
+      guard context.memory.hasInternalObjectSlot(),
+        let clone = context.cloneMemoryObject(object)
+      else { return memoryCallError(30) }
+      return mapInternalObject(
+        clone, backing: nil, queryKoid: koid, objectOffset: offset, length: length,
+        protection: protection, writeRight: writeRight,
+        executeRight: executeRight, fixed: fixed, dynamicBase: dynamicBase,
+        guardBelow: guardBelow, guardAbove: guardAbove)
+    }, fileBody: { fileKoid, backing, rights in
+      let writeRight = isPrivate || rights & TarwinRights.write != 0
+      let executeRight = rights & TarwinRights.execute != 0
+      guard backing.size <= UInt64.max - (pageSize - 1) else {
+        context.releaseFileBacking(backing)
+        return memoryCallError(6)
+      }
+      let pages = backing.size / pageSize + (backing.size % pageSize == 0 ? 0 : 1)
+      guard pages <= UInt64(Int.max) else {
+        context.releaseFileBacking(backing)
+        return memoryCallError(6)
+      }
+      let objectBytes = pages * pageSize
+      guard offset <= objectBytes, length <= objectBytes - offset else {
+        context.releaseFileBacking(backing)
+        return memoryCallError(6)
+      }
+      guard context.memory.hasInternalObjectSlot() else {
+        context.releaseFileBacking(backing)
+        return memoryCallError(30)
+      }
+      guard let fileObject = context.memory.objects.create(
+        kind: .file, pages: Int(pages), fileObject: backing.object, fileSize: backing.size)
+      else {
+        context.releaseFileBacking(backing)
+        return memoryCallError(30)
+      }
+      let mappedObject: MemoryObjectHandle
+      if isPrivate {
+        // File clone windows must cover the whole object because pager holes
+        // carry object-relative offsets and no file base. The syscall offset
+        // remains the mapping offset, so the clone is exact for any window.
+        guard let clone = context.cloneMemoryObject(fileObject) else {
+          discardNewMapObject(fileObject, backing: backing, queryKoid: fileKoid)
+          return memoryCallError(30)
+        }
+        guard context.destroyMemoryObject(fileObject) else {
+          // The unreachable parent still names the backing, so the acquisition
+          // must stay retained with it. Only the already-created clone can be
+          // destroyed here; releasing the backing would leave the zombie
+          // parent pointing at storage identity the owner may reuse.
+          _ = context.destroyMemoryObject(clone)
+          return memoryCallError(90)
+        }
+        mappedObject = clone
+      } else {
+        mappedObject = fileObject
+      }
+      return mapInternalObject(
+        mappedObject, backing: backing, queryKoid: fileKoid, objectOffset: offset,
+        length: length,
+        protection: protection, writeRight: writeRight, executeRight: executeRight,
+        fixed: fixed,
+        dynamicBase: dynamicBase, guardBelow: guardBelow, guardAbove: guardAbove)
+    })
   }
 
   private func unmap(_ words: UnsafeBufferPointer<UInt64>) -> CallResult {
     let base = words[0], length = words[1]
     let pageSize = UInt64(context.memory.objects.pageSize)
-    guard length != 0, base % pageSize == 0, length % pageSize == 0 else {
-      return memoryCallError(1)
-    }
-    // Mapping-count bookkeeping follows the records actually removed: the
-    // composition collects the object identities of covered mappings before
-    // unmapping because the records are gone afterwards. A reserved range in
-    // the span is released as the spec requires.
+    guard length != 0, base % pageSize == 0, length % pageSize == 0,
+      base <= UInt64.max - length
+    else { return memoryCallError(1) }
+    // Ownership bookkeeping follows bytes actually removed. The composition
+    // walks covered records before unmapping because the records are gone or
+    // split afterwards. Ordinary objects keep a byte count so a partial
+    // unmap cannot make a still-mapped object look unmapped; internal objects
+    // use the same byte count as their lifetime. A reserved range in the span
+    // is released as the spec requires.
     let end = base + length
-    var covered: [MemoryObjectHandle] = []
-    var reservationBase: UInt64? = nil
+    var ordinaryBytes: [(object: MemoryObjectHandle, bytes: UInt64)] = []
+    var internalBytes: [(object: MemoryObjectHandle, bytes: UInt64)] = []
+    var reservationBases: [UInt64] = []
     context.withCallerSpace { space in
       var cursor = base
       while cursor < end {
         if let info = space.queryMapping(cursor) {
-          if !covered.contains(info.object) { covered.append(info.object) }
+          let overlapEnd = min(end, info.base + info.size)
+          let removed = overlapEnd - cursor
+          if self.context.memory.isInternalObject(info.object) {
+            if let index = internalBytes.firstIndex(where: { $0.object == info.object }) {
+              internalBytes[index].bytes += removed
+            } else {
+              internalBytes.append((info.object, removed))
+            }
+          } else if let index = ordinaryBytes.firstIndex(where: { $0.object == info.object }) {
+            ordinaryBytes[index].bytes += removed
+          } else {
+            ordinaryBytes.append((info.object, removed))
+          }
           cursor = info.base + info.size
         } else if let reservation = space.queryReservation(cursor) {
-          reservationBase = reservation.base
+          if !reservationBases.contains(reservation.base) { reservationBases.append(reservation.base) }
           cursor = reservation.base + reservation.size
         } else {
           cursor += pageSize
@@ -444,31 +817,53 @@ public struct MemorySyncCalls<C: MemoryCallContext>: CallProvider {
     }
     let unmapped = context.withCallerSpace { $0.unmapRange(base: base, size: length) }
     guard unmapped else { return memoryCallError(1) }
-    if let reservationBase {
+    for reservationBase in reservationBases {
       _ = context.withCallerSpace { $0.unreserve(base: reservationBase) }
     }
-    for object in covered {
-      if let koid = context.memory.koid(forObject: object) {
-        context.memory.noteUnmapped(koid)
+    for item in ordinaryBytes {
+      if let koid = context.memory.koid(forObject: item.object) {
+        context.memory.noteUnmapped(koid, bytes: item.bytes)
       }
     }
+    for item in internalBytes {
+      context.memory.noteInternalUnmapped(item.object, bytes: item.bytes)
+    }
+    cleanupInternalObjects()
     return CallResult(status: 0)
   }
 
   private func protect(_ words: UnsafeBufferPointer<UInt64>) -> CallResult {
     let base = words[0], length = words[1], protectionBits = words[2]
+    if protectionBits & MemoryCallConstants.protectionWrite != 0
+      && protectionBits & MemoryCallConstants.protectionExecute != 0
+    {
+      return memoryCallError(5)
+    }
     guard let protection = protection(protectionBits) else { return memoryCallError(1) }
     let pageSize = UInt64(context.memory.objects.pageSize)
     guard length != 0, base % pageSize == 0, length % pageSize == 0 else {
       return memoryCallError(1)
     }
-    // The right check of map applies per underlying object: composition
-    // validates execute rights through the same executeRight gate.
-    let executeRight = protectionBits & MemoryCallConstants.protectionExecute != 0
+    // The right check of map applies per underlying mapping record. Handles
+    // are not re-resolved here because protect names an address range, not a
+    // handle; map stores the effective write/execute authority it validated.
+    guard base <= UInt64.max - length else { return memoryCallError(1) }
+    let end = base + length
+    var denied = false
+    context.withCallerSpace { space in
+      var cursor = base
+      while cursor < end && !denied {
+        guard let info = space.queryMapping(cursor) else { return }
+        if protection == .readWrite && !info.writeRight { denied = true }
+        if protection == .readExecute && !info.executeRight { denied = true }
+        cursor = info.base + info.size
+      }
+    }
+    if denied { return memoryCallError(4) }
     let changed = context.withCallerSpace {
       $0.protectRange(
         base: base, size: length, protection: protection,
-        space: self.context.memory.objects, executeRight: executeRight)
+        space: self.context.memory.objects)
     }
     return changed ? CallResult(status: 0) : memoryCallError(20)
   }
@@ -559,8 +954,13 @@ public struct MemorySyncCalls<C: MemoryCallContext>: CallProvider {
         }
         put32(protectionBits, 16)
         put32(0, 20)
-        put64(self.context.memory.koid(forObject: info.object) ?? 0, 24)
+        put64(self.context.memory.queryKoid(forObject: info.object) ?? 0, 24)
         put64(info.objectOffset, 32)
+        let firstPage = Int(info.objectOffset / UInt64(self.context.memory.objects.pageSize))
+        let lastPage = Int((info.objectOffset + info.size) / UInt64(self.context.memory.objects.pageSize))
+        put64(
+          self.context.memory.objects.committedBytes(info.object, pageRange: firstPage..<lastPage) ?? 0,
+          40)
         return (true, bytes)
       }
       if let reservation = space.queryReservation(address) {
@@ -579,7 +979,8 @@ public struct MemorySyncCalls<C: MemoryCallContext>: CallProvider {
   }
 
   private func lock(_ words: UnsafeBufferPointer<UInt64>) -> CallResult {
-    withMemory(words[0], need: TarwinRights.manage) { _, object in
+    withMemory(words[0], need: TarwinRights.manage) { koid, object in
+      guard self.context.memory.discardable(koid) else { return memoryCallError(23) }
       guard let survived = self.context.memory.objects.markPurgeable(object, volatile: false)
       else { return memoryCallError(23) }
       return CallResult(status: 0, first: survived ? 1 : 0)
@@ -587,7 +988,8 @@ public struct MemorySyncCalls<C: MemoryCallContext>: CallProvider {
   }
 
   private func unlock(_ words: UnsafeBufferPointer<UInt64>) -> CallResult {
-    withMemory(words[0], need: TarwinRights.manage) { _, object in
+    withMemory(words[0], need: TarwinRights.manage) { koid, object in
+      guard self.context.memory.discardable(koid) else { return memoryCallError(23) }
       guard let marked = self.context.memory.objects.markPurgeable(object, volatile: true)
       else { return memoryCallError(23) }
       return marked ? CallResult(status: 0) : memoryCallError(90)
@@ -602,7 +1004,7 @@ public struct MemorySyncCalls<C: MemoryCallContext>: CallProvider {
       // Only before the first mapping: afterwards already-published
       // translations would diverge from the new policy without a device-level
       // remap the spec does not define.
-      guard self.context.memory.mappedCount(koid) == 0 else { return memoryCallError(22) }
+      guard !self.context.memory.hasMappings(koid) else { return memoryCallError(22) }
       let cachePolicy: MemoryCachePolicy
       switch policy {
       case 0: cachePolicy = .writeBack
