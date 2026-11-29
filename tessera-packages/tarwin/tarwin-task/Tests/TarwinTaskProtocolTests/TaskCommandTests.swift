@@ -51,9 +51,10 @@ import Testing
 }
 
 @Test func rejectsMalformedCommandPayloads() {
-  #expect(tryDecode([2, 0, 0, 0, 8, 0, 0]) == nil)
+  #expect(tryDecode([3, 0, 0, 0, 8, 0, 0]) == nil)
   #expect(tryDecode(header(8) + [0]) == nil)
   #expect(tryDecode([1, 0, 0, 0, 8, 0, 0, 0]) == nil)
+  #expect(tryDecode([2, 0, 0, 0, 8, 0, 0, 0]) == nil)
   #expect(tryDecode(header(9)) == nil)
   #expect(tryDecode(header(1) + word(1) + word(2) + word(3) + [1, 0, 0, 0, 2, 0, 0, 0]) == nil)
   #expect(tryDecode(header(2) + word(1) + word(2) + [1, 0, 0, 0, 1, 0, 0, 0]) == nil)
@@ -75,9 +76,11 @@ import Testing
 @Test func signedStatusWireBytes() {
   var bytes = [UInt8](repeating: 0, count: 8)
   #expect(bytes.withUnsafeMutableBytes { TaskCommandReply(status: -2).encode(into: $0) })
-  #expect(bytes == [2, 0, 0, 0, 0xfe, 0xff, 0xff, 0xff])
+  #expect(bytes == [3, 0, 0, 0, 0xfe, 0xff, 0xff, 0xff])
   #expect(bytes.withUnsafeBytes { TaskCommandReply(decoding: $0)?.status } == -2)
   bytes[0] = 1
+  #expect(bytes.withUnsafeBytes { TaskCommandReply(decoding: $0) } == nil)
+  bytes[0] = 2
   #expect(bytes.withUnsafeBytes { TaskCommandReply(decoding: $0) } == nil)
 }
 
@@ -108,7 +111,7 @@ private func tryDecode(_ bytes: [UInt8]) -> TaskCommand? {
   bytes.withUnsafeBytes { TaskCommand(decoding: $0) }
 }
 
-private func header(_ opcode: UInt8) -> [UInt8] { [2, 0, 0, 0, opcode, 0, 0, 0] }
+private func header(_ opcode: UInt8) -> [UInt8] { [3, 0, 0, 0, opcode, 0, 0, 0] }
 
 private func word(_ value: UInt64) -> [UInt8] {
   (0..<8).map { UInt8(truncatingIfNeeded: value >> (8 * $0)) }

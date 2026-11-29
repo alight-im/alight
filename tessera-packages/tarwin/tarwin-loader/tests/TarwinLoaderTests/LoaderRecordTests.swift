@@ -47,6 +47,89 @@ private func readRecords(_ bytes: [UInt8]) -> LoaderDirectory? {
 }
 
 final class LoaderRecordTests: XCTestCase {
+  func testCPUFeatureBytesUseNamedTrustedProviderAtomically() throws {
+    struct Provider: CPUFeatureByteProvider {
+      var failSecond = false
+      var names: [String] = []
+      mutating func value(forFeature name: UnsafeRawBufferPointer) -> UInt8? {
+        let text = String(decoding: name, as: UTF8.self)
+        names.append(text)
+        if text == "aes" { return 0xa5 }
+        if text == "sve2" && !failSecond { return 0x5a }
+        return nil
+      }
+    }
+    var records = Records()
+    records.tables = [[], [], [], [], [], [], le(0, 4),
+      le(2, 8) + recordText(Array("aes".utf8))
+        + le(9, 8) + recordText(Array("sve2".utf8))]
+    records.counts = [0, 0, 0, 0, 0, 0, 1, 2]
+    let section = records.serialized()
+    let directory = try XCTUnwrap(readRecords(section))
+    XCTAssertEqual(featureByteScratchCount(directory), 2)
+    var memory = [UInt8](repeating: 0xcc, count: 12)
+    var scratch = [UInt8](repeating: 0, count: 3)
+    var provider = Provider()
+    func apply() -> Bool {
+      section.withUnsafeBytes { bytes in
+        memory.withUnsafeMutableBytes { output in
+          scratch.withUnsafeMutableBytes {
+            applyCPUFeatureBytes(
+              directory, section: bytes, memory: output, scratch: .init(rebasing: $0[1..<3]),
+              provider: &provider)
+          }
+        }
+      }
+    }
+    XCTAssertTrue(apply())
+    XCTAssertEqual(provider.names, ["aes", "sve2"])
+    var expected = [UInt8](repeating: 0xcc, count: 12)
+    expected[2] = 0xa5
+    expected[9] = 0x5a
+    XCTAssertEqual(memory, expected)
+    let before = memory
+    provider = Provider(failSecond: true)
+    XCTAssertFalse(apply())
+    XCTAssertEqual(provider.names, ["aes", "sve2"])
+    XCTAssertEqual(memory, before)
+    provider = Provider()
+    XCTAssertFalse(section.withUnsafeBytes { bytes in
+      memory.withUnsafeMutableBytes { output in
+        scratch.withUnsafeMutableBytes {
+          applyCPUFeatureBytes(
+            directory, section: bytes, memory: output, scratch: .init(rebasing: $0[0..<1]),
+            provider: &provider)
+        }
+      }
+    })
+    XCTAssertTrue(provider.names.isEmpty)
+    XCTAssertEqual(memory, before)
+    var shortMemory = [UInt8](repeating: 0xcc, count: 8)
+    XCTAssertFalse(section.withUnsafeBytes { bytes in
+      shortMemory.withUnsafeMutableBytes { output in
+        scratch.withUnsafeMutableBytes {
+          applyCPUFeatureBytes(
+            directory, section: bytes, memory: output, scratch: .init(rebasing: $0[1..<3]),
+            provider: &provider)
+        }
+      }
+    })
+    XCTAssertEqual(provider.names, ["aes"])
+    XCTAssertEqual(shortMemory, [UInt8](repeating: 0xcc, count: 8))
+    provider = Provider()
+    XCTAssertFalse(section.withUnsafeBytes { bytes in
+      memory.withUnsafeMutableBytes { output in
+        scratch.withUnsafeMutableBytes {
+          applyCPUFeatureBytes(
+            directory,
+            section: .init(rebasing: bytes[..<(directory[.features].bytes.upperBound - 1)]),
+            memory: output, scratch: .init(rebasing: $0[1..<3]), provider: &provider)
+        }
+      }
+    })
+    XCTAssertEqual(memory, before)
+  }
+
   func testKernelInstallationRequiresKernelProfileAndRelativeOnlyRecords() throws {
     var file = [UInt8](repeating: 0, count: 0x5000)
     func put(_ value: UInt64, _ at: Int, _ size: Int) {

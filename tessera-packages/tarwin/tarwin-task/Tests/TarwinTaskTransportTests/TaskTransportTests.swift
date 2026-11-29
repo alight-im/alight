@@ -23,9 +23,13 @@ import Testing
   defer {
     TaskMachMessage.releaseSend(kernel.commandSend)
     TaskMachMessage.releaseReceive(kernel.gateReceive)
+    TaskMachMessage.releaseSend(kernel.taskControl)
   }
   #expect(child.commandReceive == kernel.commandSend)
   #expect(child.gateSend == kernel.gateReceive)
+  var taskPID: pid_t = 0
+  #expect(pid_for_task(kernel.taskControl, &taskPID) == KERN_SUCCESS)
+  #expect(taskPID == getpid())
 
   let finished = DispatchSemaphore(value: 0)
   DispatchQueue.global().async {
@@ -399,6 +403,21 @@ private func builtExecutable(_ name: String) throws -> String {
   let executable = dir.appendingPathComponent(name).path
   try #require(FileManager.default.isExecutableFile(atPath: executable))
   return executable
+}
+
+@Test func taskControlStopsTheCheckedInChild() throws {
+  let child = try TaskSpawner.spawn(executable: builtExecutable("tarwin-task"))
+  var reaped = false
+  defer {
+    if !reaped {
+      kill(child.pid, SIGKILL)
+      _ = waitpid(child.pid, nil, 0)
+    }
+  }
+  try child.terminateUnresponsive().get()
+  reaped = waitpid(child.pid, nil, 0) == child.pid
+  #expect(reaped)
+  try child.terminateUnresponsive().get()
 }
 
 @Test func spawnedTaskChecksInAfterBootstrapTraffic() throws {

@@ -50,7 +50,7 @@ public enum TaskCommand: Sendable {
     public var carriesMemoryEntry: Bool { self == .map }
   }
 
-  public static let version: UInt32 = 2
+  public static let version: UInt32 = 3
   public static let messageID: Int32 = 0x5457_0101
   public static let maximumByteCount = 288
 

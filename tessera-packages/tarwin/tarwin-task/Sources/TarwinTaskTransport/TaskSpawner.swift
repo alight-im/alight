@@ -2,21 +2,37 @@
 import Darwin
 import TarwinTaskProtocol
 
-/// Owns the command send and gate receive rights, not the child lifecycle.
+/// Owns the command, gate and task-control rights, not the child lifecycle.
 public final class SpawnedTask: Sendable {
   public let pid: pid_t
   public let commandSend: mach_port_t
   public let gateReceive: mach_port_t
+  private let taskControl: mach_port_t
 
   fileprivate init(pid: pid_t, ports: KernelTaskPorts) {
     self.pid = pid
     commandSend = ports.commandSend
     gateReceive = ports.gateReceive
+    taskControl = ports.taskControl
   }
 
   deinit {
     TaskMachMessage.releaseSend(commandSend)
     TaskMachMessage.releaseReceive(gateReceive)
+    TaskMachMessage.releaseSend(taskControl)
+  }
+
+  /// Stop a task whose command outcome is indeterminate, using its capability
+  /// rather than a PID that might have been recycled.
+  public func terminateUnresponsive() -> Result<Void, TaskTransportError> {
+    let status = task_terminate(taskControl)
+    if status == KERN_SUCCESS { return .success(()) }
+    var rights: mach_port_type_t = 0
+    let query = mach_port_type(mach_task_self_, taskControl, &rights)
+    if query == KERN_SUCCESS && rights & mach_port_type_t(MACH_PORT_TYPE_DEAD_NAME) != 0 {
+      return .success(())
+    }
+    return .failure(.mach(status))
   }
 
   public func command(
