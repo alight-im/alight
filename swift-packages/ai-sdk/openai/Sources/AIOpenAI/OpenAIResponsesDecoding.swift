@@ -72,13 +72,7 @@ func decodeResponsesDocument(_ document: [String: JSONValue], model: Model) thro
       case "function_call":
         let name = item["name"]?.stringValue ?? ""
         let arguments = item["arguments"]?.stringValue ?? "{}"
-        let input: JSONValue
-        do { input = try JSONValue.parse(Data((arguments.isEmpty ? "{}" : arguments).utf8)) } catch {
-          throw AIError.malformed(
-            "Arguments for \(name) are not valid JSON: \(error.localizedDescription)")
-        }
-        output.append(
-          .call(ToolCall(id: item["call_id"]?.stringValue ?? "", name: name, input: input)))
+        output.append(.call(ToolCall(id: item["call_id"]?.stringValue ?? "", name: name, arguments: arguments)))
       default: break
       }
     }

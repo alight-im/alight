@@ -128,7 +128,9 @@ public func matchesFirmwarePCRs<P: TpmPort>(_ port: inout P,
         emptyAuth(port, at: end), emptyAuth(port, at: end + 5)
       else { return false }
       func le(_ value: UInt32, _ offset: Int) {
-        log.storeBytes(of: value.littleEndian, toByteOffset: offset, as: UInt32.self)
+        for byte in 0..<4 {
+          log[offset + byte] = UInt8(truncatingIfNeeded: value >> UInt32(byte * 8))
+        }
       }
       le(10, start)
       le(13, start + 4)

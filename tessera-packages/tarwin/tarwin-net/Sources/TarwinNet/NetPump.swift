@@ -123,6 +123,9 @@ public final class NetPump {
 
   /// Remove and discard a connection: pacing state and timer die with it.
   public func remove(_ id: UInt64) {
+    if let binding = connectionSession[id] {
+      _ = detachSubflow(session: binding.session, connection: id)
+    }
     _ = table.remove(id)
     pacers[id] = nil
     background.remove(id)
@@ -150,6 +153,12 @@ public final class NetPump {
       transitions.append((id, previous, current))
       states[id] = current
       if current == .established, automaticSessions { adoptMultipath(connectionId: id) }
+    }
+    if let binding = connectionSession[id], let box = sessions[binding.session] {
+      let terminal = state.map { $0.2 == .closed || $0.2 == .reset || $0.2 == .timedOut } ?? true
+      if terminal || !box.pipe.hasSubflow(binding.subflow) {
+        _ = detachSubflow(session: binding.session, connection: id)
+      }
     }
     if let (deadline, _, _) = state, let deadline {
       timers.arm(id, at: deadline)
@@ -416,7 +425,7 @@ public final class NetPump {
   @discardableResult
   public func attachSubflow(session: UInt64, connection id: UInt64, subflow: UInt64, mss: UInt64) -> Bool {
     guard let box = sessions[session], table.withConnection(id, { _ in true }) == true,
-      connectionSession[id] == nil
+      connectionSession[id] == nil, !box.subflows.contains(where: { $0.subflow == subflow })
     else { return false }
     box.pipe.addSubflow(subflow, mss: mss, first: subflow == 1)
     box.subflows.append((subflow: subflow, connection: id))

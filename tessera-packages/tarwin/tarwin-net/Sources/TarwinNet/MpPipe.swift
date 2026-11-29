@@ -83,6 +83,8 @@ public struct MpPipe {
     integrity[id] = MpSubflowIntegrity(role: first ? .initial : .joined)
   }
   public mutating func removeSubflow(_ id: UInt64) {
+    pending.removeValue(forKey: id)
+    failResets.removeValue(forKey: id)
     scheduler.removeSubflow(id)
     scheduler.subflowFailed(id)
     integrity[id] = nil
@@ -93,6 +95,7 @@ public struct MpPipe {
   /// Test/introspection surface: the scheduler's current backup marking.
   public func isBackup(_ id: UInt64) -> Bool { scheduler.isBackup(id) }
   func hasPendingFailureReset(_ id: UInt64) -> Bool { failResets[id] != nil }
+  func hasSubflow(_ id: UInt64) -> Bool { integrity[id] != nil }
 
   // MARK: endpoint surface
 
@@ -308,7 +311,7 @@ public struct MpPipe {
           controlEvents.append(.fail)
         }
       }
-      integrity[id] = machine
+      if integrity[id] != nil { integrity[id] = machine }
     } else {
       _ = connection.drainMultipathAckFacts()
     }
