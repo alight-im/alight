@@ -245,7 +245,7 @@ private func speculationSequence(_ machine: HostedMachine) -> Bool {
 /// they certify the machine mechanisms hosted kernel validation stands on,
 /// not the whole kernel security composition.
 public func securityCases() -> [HostedCase] {
-  [
+  securityAcceptanceCases() + [
     hostedSecurityCase(
       key: "hosted.security.user-memory", behavior: "user-memory-access-from-kernel",
       title: "kernel user-memory execution and direct-access controls",

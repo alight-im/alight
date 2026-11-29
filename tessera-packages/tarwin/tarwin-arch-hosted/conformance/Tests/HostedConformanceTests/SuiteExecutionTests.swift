@@ -280,6 +280,38 @@ final class SuiteExecutionTests: XCTestCase {
     XCTAssertEqual(result.outcome.status, .pass, "timers wrong: \(result.outcome.summary)")
   }
 
+  func testSecuritySpeculationAdmissionHolds() {
+    let result = run("security.speculation-cpu-model")
+    XCTAssertTrue(
+      result.outcome.status == .pass && result.outcome.rows.contains {
+        $0 == "security-behavior\tspeculative-execution-per-cpu-model\tcompleted-passed"
+      }, "speculation admission wrong: \(result.outcome.summary)")
+  }
+
+  func testSecurityCapabilityOnlyAdmissionHolds() {
+    let result = run("security.capability-only")
+    XCTAssertTrue(
+      result.outcome.status == .pass && result.outcome.rows.contains {
+        $0 == "security-behavior\tcapability-only\tcompleted-passed"
+      }, "capability-only admission wrong: \(result.outcome.summary)")
+  }
+
+  func testSecurityCPUAdmissionHolds() {
+    let result = run("security.cpu-admission")
+    XCTAssertTrue(
+      result.outcome.status == .pass && result.outcome.rows.contains {
+        $0 == "security-behavior\tcpu-admission\tcompleted-passed"
+      }, "CPU admission wrong: \(result.outcome.summary)")
+  }
+
+  func testSecurityKeyIsolationHolds() {
+    let result = run("security.key-isolation")
+    XCTAssertTrue(
+      result.outcome.status == .pass && result.outcome.rows.contains {
+        $0 == "security-behavior\tkey-isolation\tcompleted-passed"
+      }, "key isolation wrong: \(result.outcome.summary)")
+  }
+
   func testHostedSecurityUserMemoryHolds() {
     let result = run("hosted.security.user-memory")
     XCTAssertTrue(
