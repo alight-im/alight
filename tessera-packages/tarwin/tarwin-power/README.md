@@ -626,16 +626,26 @@ benchmark holds a page read from the middle of the list and a revocation
 level from 32 to 4,096 locks holding power.
 
 The thermal calls (§26.4, bank `0x10910`, PW-111) are over
-`KernelThermalSpace`, the kernel's owner of the `ThermalZones` table and of
-the thermal state in force. The kernel makes one at boot from pinned
-storage and the machine's `MachineForm`. Its pinned state also owns the
-firmware `ThermalPoll`: boot registers table zones and their periods through
-`registerFirmwareZone`, and the thermal timer calls
+`KernelThermalSpace`, the kernel's owner of the `ThermalZones` table, the
+firmware `ThermalPoll`, the thermal state in force and the pinned
+`ThermalPropagationTable` of compact frequency clusters. The kernel makes
+one at boot from pinned storage and the machine's `MachineForm`; boot
+registers the table zones and their periods through `registerFirmwareZone`,
+registers each frequency cluster and its board-certified limits in the
+propagation table, and the thermal timer calls
 `pollFirmwareAndApply(now:limit:machine:)`. That pass reads due sensors
 through the machine's bounded `powerReadThermalSensor`, evaluates even when
 nothing was due so aged input cannot remain fresh, stores the answer as the
-state in force, and has `powerApplyThermalState` refresh every serialized
-cluster governor with that same value before returning the next deadline.
+state in force, and propagates it as one machine-wide round before returning
+the next deadline. In the first phase the machine's
+`powerThermalProgramFrequency` refreshes every serialized cluster governor
+without installing class enforcement; in the second, after all frequency
+programming is complete, `powerThermalFrequencyKept` supplies positive
+enforcement evidence and `powerThermalEnforce` installs the propagated class
+caps and placement answer. Missing evidence escalates only the internal
+enforcement band, never the measured state processes read; later hardware
+evidence enters through `refreshFrequencyEvidence`, which recomputes only
+that cluster's committed application and never invents a new thermal state.
 `processExited(_:)` removes the zones and poll entries of a process that
 exited.
 
@@ -665,11 +675,12 @@ changes nothing in either case and notifies only after a coherent page is
 visible to readers.
 
 `swift test --filter PowerThermalCallTests` runs them through the real
-handle tables and resource directory; its benchmarks hold a sample, a
-state read, a registration with its removal, evaluation/application and
-the firmware-poll kernel path level from 16 to 4,096 zones. Nothing
-composes the space into a kernel yet, and no `Thermal` driver exists to
-feed the service.
+handle tables and resource directory; its propagation cases prove the
+machine-wide frequency-before-enforcement order and the positive-evidence
+escalation, and its benchmarks hold a sample, a state read, a registration
+with its removal, evaluation/application and the firmware-poll kernel path
+level from 16 to 4,096 zones. Nothing composes the space into a kernel yet,
+and no `Thermal` driver exists to feed the service.
 
 The polling calls (§10.5 rule 2, bank `0x10920`, PW-112) are over
 `KernelPowerPolicySpace`, the kernel's owner of the `Power` resource's

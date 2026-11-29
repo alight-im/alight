@@ -1,5 +1,6 @@
 import TarwinPower
 import TarwinSync
+import TarwinThermal
 
 /// The thermal zones and the thermal state in force, in storage the
 /// composition pins for the kernel's life. Reached only through the space,
@@ -12,6 +13,7 @@ public struct KernelThermalState: ~Copyable {
   var inForce = ThermalZoneEvaluation(
     band: .critical, zoneCount: 0, skinZoneCount: 0, staleCount: 0, complete: false)
   var evaluatedAt: UInt64 = 0
+  var lastPropagation: ThermalPropagationRound?
   public init(zones: consuming ThermalZones, polls: consuming ThermalPoll) {
     self.zones = zones
     self.polls = polls
@@ -30,13 +32,18 @@ public struct ThermalStateInForce: Equatable {
 public struct KernelThermalPollOutcome: Equatable {
   public let batch: ThermalPollBatch
   public let evaluation: ThermalZoneEvaluation
+  /// The machine-wide propagation round this poll ran after storing the
+  /// evaluation: every frequency ceiling first, scheduler enforcement second.
+  public let propagation: ThermalPropagationRound
   public let nextDue: UInt64?
 
   public init(
-    batch: ThermalPollBatch, evaluation: ThermalZoneEvaluation, nextDue: UInt64?
+    batch: ThermalPollBatch, evaluation: ThermalZoneEvaluation,
+    propagation: ThermalPropagationRound, nextDue: UInt64?
   ) {
     self.batch = batch
     self.evaluation = evaluation
+    self.propagation = propagation
     self.nextDue = nextDue
   }
 }
@@ -55,26 +62,34 @@ public enum ThermalZoneChange: Equatable, Sendable {
 /// the power service through its `Power` resource (decision PW-111) and are
 /// owned by the service's process, so they go when it exits. The kernel's
 /// thermal timer calls `pollFirmwareAndApply`, which reads due firmware
-/// sensors, evaluates every zone, applies the answer to the cluster
-/// governors and keeps it: `inForce` and `Power.thermalState` read that
-/// stored answer and never walk the zones.
+/// sensors, evaluates every zone, propagates the answer through the pinned
+/// frequency-cluster table and keeps it: `inForce` and `Power.thermalState`
+/// read that stored answer and never walk the zones.
 ///
-/// One spin lock covers both fixed tables. It is taken with nothing else
-/// held; only the bounded non-sleeping Boot-clock, sensor and actuator
-/// operations whose contracts this file and `PowerCallMachine` state run
+/// One spin lock covers the fixed zone, poll and propagation tables. It is
+/// taken with nothing else held; only the bounded non-sleeping Boot-clock,
+/// sensor, actuator and scheduler enforcement operations whose contracts this
+/// file and `PowerCallMachine` state run
 /// under it.
 @safe
 public struct KernelThermalSpace: ~Copyable, @unchecked Sendable {
   private let state: UnsafeMutablePointer<KernelThermalState>
+  private let propagation: UnsafeMutablePointer<ThermalPropagationTable>
   private let lock = KernelSpinLock()
   /// What firmware says the machine is: skin zones count on a handheld.
   public let form: MachineForm
 
-  /// `state` is pinned for the life of the space and reached only through
-  /// it.
+  /// `state` and `propagation` are pinned for the life of the space and
+  /// reached only through it. Boot registers the propagation table's compact
+  /// frequency clusters before the first evaluation; later hot-plug changes
+  /// use this space so they share the thermal serialization.
   // Invariant: The caller's promise above, taken once.
-  public init(state: UnsafeMutablePointer<KernelThermalState>, form: MachineForm) {
+  public init(
+    state: UnsafeMutablePointer<KernelThermalState>, form: MachineForm,
+    propagation: UnsafeMutablePointer<ThermalPropagationTable>
+  ) {
     unsafe self.state = state
+    unsafe self.propagation = propagation
     self.form = form
   }
 
@@ -163,13 +178,120 @@ public struct KernelThermalSpace: ~Copyable, @unchecked Sendable {
     return due
   }
 
+  /// Register one compact frequency cluster for propagation, normally at
+  /// boot topology discovery. False for a cluster outside the pinned table
+  /// or one already live. The registration is serialized with evaluations
+  /// because a hot-plugged frequency domain must never be missed by, or
+  /// partially observed in, a propagation round.
+  // Invariant: `propagation` is the pinned table; the lock makes the access
+  // exclusive.
+  @discardableResult
+  public func registerCluster(_ cluster: UInt32, limits: ClusterThermalLimits) -> Bool {
+    lock.lock()
+    let registered = unsafe propagation.pointee.register(cluster: cluster, limits: limits)
+    lock.unlock()
+    return registered
+  }
+
+  /// Remove a frequency cluster whose domain left the machine. The caller
+  /// has already stopped placement and dispatch into it under the machine's
+  /// own serialization.
+  // Invariant: As in `registerCluster`.
+  @discardableResult
+  public func removeCluster(_ cluster: UInt32) -> Bool {
+    lock.lock()
+    let removed = unsafe propagation.pointee.remove(cluster: cluster)
+    lock.unlock()
+    return removed
+  }
+
+  /// The newest propagated decision of one cluster, or nil when the table
+  /// has no such live cluster. Constant work.
+  // Invariant: As in `registerCluster`.
+  public func propagationTarget(cluster: UInt32) -> ThermalPropagationTarget? {
+    lock.lock()
+    let target = unsafe propagation.pointee.target(cluster: cluster)
+    lock.unlock()
+    return target
+  }
+
+  /// The most recent machine-wide propagation round, nil before the first
+  /// evaluation. Constant work.
+  // Invariant: As for `withZoneTable`.
+  public var propagationRound: ThermalPropagationRound? {
+    lock.lock()
+    let round = unsafe state.pointee.lastPropagation
+    lock.unlock()
+    return round
+  }
+
+  /// Constant-time placement headroom for one cluster. Unknown, removed and
+  /// never-propagated clusters fail closed with no headroom.
+  // Invariant: As in `registerCluster`.
+  public func thermalHeadroom(cluster: UInt32) -> Bool {
+    lock.lock()
+    let headroom = unsafe propagation.pointee.thermalHeadroom(cluster: cluster)
+    lock.unlock()
+    return headroom
+  }
+
+  /// Refresh positive enforcement evidence for the frequency application
+  /// already committed to `cluster`. This is the entry for asynchronous or
+  /// coordinated frequency hardware whose effective answer arrives or is lost
+  /// after a propagation round. The thermal evaluation is unchanged; when the
+  /// recomputed decision differs the machine's `powerThermalEnforce` runs
+  /// exactly once under the same thermal serialization. Nil means the cluster
+  /// is not live or has no committed application.
+  // Invariant: As in `registerCluster`; `machine.powerThermalEnforce` does
+  // not reenter this space.
+  @discardableResult
+  public func refreshFrequencyEvidence<M: PowerCallMachine>(
+    cluster: UInt32, ceilingKept: Bool, machine: M
+  ) -> ThermalEvidenceRefresh? {
+    lock.lock()
+    let refresh = unsafe propagation.pointee.refreshFrequencyEvidence(
+      cluster: cluster, ceilingKept: ceilingKept
+    ) { cluster, decision in
+      machine.powerThermalEnforce(cluster: cluster, decision: decision)
+    }
+    lock.unlock()
+    return refresh
+  }
+
+  /// Run one stored evaluation through the pinned machine-wide propagation
+  /// table. The table itself guarantees the §26.4 order at machine scope:
+  /// every cluster's frequency ceiling is committed before any cluster's
+  /// scheduler enforcement is installed. The machine closures run under the
+  /// thermal lock and may take the cluster/scheduler serialization inside
+  /// it, never the other way round.
+  // Invariant: `propagation` is the pinned table. The caller holds `lock`.
+  private func propagateInForce<M: PowerCallMachine>(
+    _ evaluation: ThermalZoneEvaluation, machine: M
+  ) -> ThermalPropagationRound {
+    unsafe propagation.pointee.propagate(
+      evaluation: evaluation,
+      programFrequency: { cluster, evaluation in
+        machine.powerThermalProgramFrequency(cluster: cluster, evaluation: evaluation) {
+          governor, programMaximum in
+          ThermalClusterPressure.program(
+            evaluation: evaluation, governor: &governor, programMaximum: programMaximum)
+        }
+      },
+      frequencyKept: { cluster, application in
+        machine.powerThermalFrequencyKept(cluster: cluster, application: application)
+      },
+      enforce: { cluster, decision in
+        machine.powerThermalEnforce(cluster: cluster, decision: decision)
+      })
+  }
+
   /// Service at most `limit` due firmware sensors, evaluate the zones those
-  /// samples changed, apply the evaluation to every cluster and answer the
-  /// next poll deadline. The machine's `powerReadThermalSensor` and
-  /// `powerApplyThermalState` both run under the thermal lock; they are
-  /// bounded non-sleeping hardware operations and neither reenters this
-  /// space. Even when no entry is due the evaluation runs, so a sample that
-  /// has aged out since the previous poll cannot remain enforceably fresh.
+  /// samples changed, propagate the evaluation to every cluster and answer
+  /// the next poll deadline. The machine's `powerReadThermalSensor` and
+  /// thermal propagation hooks run under the thermal lock; they are bounded
+  /// non-sleeping hardware/scheduler operations and none reenters this space.
+  /// Even when no entry is due the evaluation runs, so a sample that has aged
+  /// out since the previous poll cannot remain enforceably fresh.
   // Invariant: As for `withZoneTable`.
   public func pollFirmwareAndApply<M: PowerCallMachine>(
     now: UInt64, limit: Int, machine: M
@@ -181,10 +303,12 @@ public struct KernelThermalSpace: ~Copyable, @unchecked Sendable {
       machine.powerReadThermalSensor(zone: zone, owner: owner)
     }
     let evaluation = evaluateInForce(now: now)
+    let round = propagateInForce(evaluation, machine: machine)
+    unsafe state.pointee.lastPropagation = round
     let nextDue = unsafe state.pointee.polls.nextDue
-    machine.powerApplyThermalState(evaluation)
     lock.unlock()
-    return KernelThermalPollOutcome(batch: batch, evaluation: evaluation, nextDue: nextDue)
+    return KernelThermalPollOutcome(
+      batch: batch, evaluation: evaluation, propagation: round, nextDue: nextDue)
   }
 
   /// Evaluate every zone at `now` for this machine's form and keep the answer
@@ -196,19 +320,19 @@ public struct KernelThermalSpace: ~Copyable, @unchecked Sendable {
     return evaluation
   }
 
-  /// Evaluate at `now`, keep the answer as the state in force, and hand the
-  /// same value to the machine's cluster governors before returning. The
-  /// application runs under the thermal lock so a sample or removal cannot
+  /// Evaluate at `now`, keep the answer as the state in force, propagate it
+  /// through every frequency cluster and return the process-visible value.
+  /// Propagation runs under the thermal lock so a sample or removal cannot
   /// reorder between the evaluation the service observes and the enforcement
-  /// the governors receive; the machine's contract bounds that programming.
-  // Invariant: As for `withZoneTable`; `machine.powerApplyThermalState` does not
-  // reenter this space.
+  /// the machine receives; the machine's contracts bound that programming.
+  // Invariant: As for `withZoneTable`; none of the machine's thermal hooks
+  // reenters this space.
   public func evaluateAndApply<M: PowerCallMachine>(now: UInt64, machine: M)
     -> ThermalZoneEvaluation
   {
     lock.lock()
     let evaluation = evaluateInForce(now: now)
-    machine.powerApplyThermalState(evaluation)
+    unsafe state.pointee.lastPropagation = propagateInForce(evaluation, machine: machine)
     lock.unlock()
     return evaluation
   }

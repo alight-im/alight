@@ -8,6 +8,7 @@ import TarwinObjectCalls
 import TarwinPower
 import TarwinSync
 import TarwinSyscall
+import TarwinThermal
 import TarwinTime
 
 // The service-visible outcomes live in TarwinPower with the sleep and
@@ -92,15 +93,42 @@ public protocol PowerCallMachine: CallMachine {
     cluster: UInt32, hertz: UInt64,
     apply: (inout ClusterGovernor, UInt64, (UInt64) -> Bool) -> Bool
   ) -> PowerFrequencyCeilingApplication
-  /// Apply one evaluated thermal state to every frequency cluster (Tarwin
-  /// §26.4 rule 1). The implementation finds each cluster governor, serializes
-  /// with its dispatches exactly as `powerFrequencyCeiling` does, and refreshes
-  /// it with this evaluation; `ClusterGovernor.refresh` makes an actuator
-  /// refusal fail closed by denying new dispatch slices. Called with the
-  /// thermal lock held, so actuator programming is a bounded non-sleeping
-  /// register or firmware-fast-channel operation and the cluster serialization
-  /// is taken inside the thermal lock, never the other way round.
-  func powerApplyThermalState(_ evaluation: ThermalZoneEvaluation)
+  /// Program the frequency half of one evaluated thermal state for one
+  /// cluster (Tarwin §26.4 rule 1). The implementation finds the cluster
+  /// governor, serializes with its dispatches exactly as
+  /// `powerFrequencyCeiling` does, supplies the closure that programs that
+  /// cluster's actuator, and calls `apply` once. `apply` is
+  /// `ThermalClusterPressure.program`: it refreshes the governor with the
+  /// evaluation and reports what was committed, but deliberately does not
+  /// install scheduler class enforcement. Nil means the composition has no
+  /// such cluster or cannot reach its governor, which propagation treats as
+  /// unenforced rather than leaving unrestricted. Called with the thermal
+  /// lock held in the first, frequency-only phase of a machine-wide round;
+  /// actuator programming is a bounded non-sleeping register or
+  /// firmware-fast-channel operation and the cluster serialization is taken
+  /// inside the thermal lock, never the other way round.
+  func powerThermalProgramFrequency(
+    cluster: UInt32, evaluation: ThermalZoneEvaluation,
+    apply: (inout ClusterGovernor, (UInt64) -> Bool) -> ThermalFrequencyApplication
+  ) -> ThermalFrequencyApplication?
+  /// Positive evidence that the frequency ceiling committed for `cluster`
+  /// is in force: the hardware accepted/selected an operating point that is
+  /// representable and no higher than the ceiling. An actuator whose accepted
+  /// synchronous write is itself that evidence answers
+  /// `application.actuatorAccepted`; asynchronous or coordinated hardware
+  /// answers only when the later evidence exists. Called in the second phase
+  /// of the round, after every cluster's frequency programming has finished.
+  func powerThermalFrequencyKept(
+    cluster: UInt32, application: ThermalFrequencyApplication
+  ) -> Bool
+  /// Install one cluster's propagated scheduler enforcement: the class caps
+  /// of `decision.throttle` under the scheduler's cluster serialization and
+  /// `decision.thermalHeadroom` as the placement answer. Called in the second
+  /// phase of the round, after every frequency ceiling has been programmed.
+  /// The decision may be stricter than the process-visible measured band when
+  /// the earlier frequency step could not be enforced; that escalation is
+  /// part of §26.4's ordered protection, not a new thermal state.
+  func powerThermalEnforce(cluster: UInt32, decision: ThermalPressureDecision)
   /// Read the current temperature of one firmware thermal zone, in
   /// millidegrees Celsius, or nil when its sensor is unavailable. `zone` is
   /// the registry identifier answered by `registerFirmwareZone` and `owner`
