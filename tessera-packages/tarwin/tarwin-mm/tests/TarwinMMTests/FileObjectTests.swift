@@ -407,6 +407,24 @@ private func withFileMemorySpace(
           }
           #expect(sharedReadFault == .mapReadOnly)
           #expect(space.markPurgeable(file, volatile: true) == true)
+          guard let window = space.sliceShared(file, offset: 0, count: 1) else {
+            Issue.record("shared window")
+            return
+          }
+          let windowPinned = swapImage.withUnsafeBufferPointer { image in
+            space.pin(
+              window, pageRange: 0..<1, frameScratch: scratch,
+              compressedPool: &pool, ledger: &ledger, key: swapKey,
+              swapInput: { _ in UnsafeRawBufferPointer(image) },
+              compressedScratch: secondScratch, nonceScratch: nonceScratch,
+              pinFilePage: pin, unpinFilePage: unpin, upgradeFilePage: upgrade)
+          }
+          let pinnedDiscard = space.discardVolatile(file, unpinFilePage: unpin)
+          let retainedLeaseCount = pager.leases.count
+          let windowUnpinned = space.unpin(window, pageRange: 0..<1)
+          let windowDestroyed = space.destroy(window)
+          #expect(windowPinned && pinnedDiscard == 0 && retainedLeaseCount == 1)
+          #expect(windowUnpinned && windowDestroyed)
           #expect(space.volatileReclaimCandidate() == file)
           #expect(space.discardVolatile(file) == 0)
           var table = TestTable()
