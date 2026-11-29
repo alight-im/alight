@@ -22,8 +22,9 @@ public struct ArmStageOneConfiguration: Equatable, Sendable {
   }
 
   public var valid: Bool {
-    // Without FEAT_LPA2 the output field is bits 47:12 and descriptor bit 51
-    // is DBM, not part of the address. LPA2's overlapping descriptor format is
+    // Without FEAT_LPA2 the output field starts at the granule bit inside
+    // bits 47:12 and descriptor bit 51 is DBM, not part of the address.
+    // LPA2's overlapping descriptor format is
     // a separate admission contract, so this baseline walker refuses it rather
     // than silently misreading bit 51.
     virtualBits >= 25 && virtualBits <= 48 && physicalBits >= 32 && physicalBits <= 48
@@ -83,15 +84,19 @@ public struct ArmStageOneWalker: Sendable {
 
   private func physicalAddress(in entry: UInt64) -> UInt64 {
     let physicalMask = (UInt64(1) << UInt64(configuration.physicalBits)) - 1
-    return entry & physicalMask & ~UInt64(0xfff)
+    return entry & physicalMask & ~(granule - 1)
   }
 
   private func reservedPhysicalBits(in entry: UInt64, leaf: Bool) -> UInt64 {
     // Bits 48...50 are outside every non-LPA2 output address. Bit 51 is DBM
-    // only on a leaf when DBM is admitted; otherwise it is reserved too.
+    // only on a leaf when DBM is admitted; otherwise it is reserved too. The
+    // descriptor output field starts at the granule bit, so with a 16 KiB
+    // granule bits 12 and 13 are outside both the attributes and the output
+    // address and are reserved rather than low address bits.
     let belowDBM = (UInt64(1) << 51) - 1
     let allowed = (UInt64(1) << UInt64(configuration.physicalBits)) - 1
     var reserved = entry & (belowDBM ^ allowed) & ~UInt64(0xfff)
+    reserved |= entry & (granule - 1) & ~UInt64(0xfff)
     if entry & Self.dirtyBitModifier != 0, !leaf || !configuration.dirtyBitManagement {
       reserved |= Self.dirtyBitModifier
     }

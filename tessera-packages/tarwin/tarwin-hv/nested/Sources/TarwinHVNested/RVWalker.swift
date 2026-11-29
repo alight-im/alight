@@ -19,11 +19,12 @@ public struct RVStageOneConfiguration: Equatable, Sendable {
   }
 }
 
-/// An Sv39/Sv48/Sv57 stage-one walker. It implements the RISC-V leaf rules
-/// (including W-without-R as reserved), user/supervisor access with SUM,
-/// naturally aligned superpages, and hardware A/D updates. PBMT, global and
-/// software bits do not change address translation here; N is accepted only
-/// when it carries no translation meaning for the configured machine.
+/// An Sv39/Sv48/Sv57 stage-one walker. It implements the RISC-V leaf rules,
+/// user/supervisor access with SUM, naturally aligned superpages, and
+/// hardware A/D updates. Write-without-read is reserved except for the one
+/// Zicfiss shadow-stack encoding, which no ordinary TVISA access may use.
+/// PBMT, global and software bits do not change address translation here;
+/// Svnapot's one architectural 64 KiB contiguous shape is implemented.
 public struct RVStageOneWalker: Sendable {
   public let configuration: RVStageOneConfiguration
 
@@ -100,9 +101,11 @@ public struct RVStageOneWalker: Sendable {
       }
       let rwx = entry & 0xe
       if rwx == 0 {
-        // A non-leaf is a pointer only. RVA23 reserves the access state and
-        // user bits there, and N/PBMT have no meaning on a table reference.
-        guard entry & (Self.user | Self.accessed | Self.dirty | Self.napot | Self.pbmtMask) == 0,
+        // A non-leaf is a pointer only, and the leaf level cannot hold one.
+        // RVA23 reserves the access state and user bits there, and N/PBMT
+        // have no meaning on a table reference.
+        guard level > 0,
+          entry & (Self.user | Self.accessed | Self.dirty | Self.napot | Self.pbmtMask) == 0,
           entry & (0x7f << 54) == 0
         else { return .fault(.stage1Reserved(virtualAddress)) }
         table = physicalAddress(in: entry)
@@ -115,8 +118,16 @@ public struct RVStageOneWalker: Sendable {
       guard entry & (0x1f << 54) == 0, entry & Self.pbmtMask != 3 << 61 else {
         return .fault(.stage1Reserved(virtualAddress))
       }
-      guard entry & Self.write == 0 || entry & Self.read != 0 else {
-        return .fault(.stage1Reserved(virtualAddress))
+      let writeWithoutRead = entry & Self.write != 0 && entry & Self.read == 0
+      if writeWithoutRead {
+        // Zicfiss gives one write-only encoding a meaning: a shadow-stack
+        // page at the 4 KiB leaf level with X clear. TVISA has no shadow-
+        // stack store operation, so the encoding is a valid shadow-stack
+        // page but every ordinary access through this walker faults below.
+        // Write-only with X set, or above the leaf level, remains reserved.
+        guard level == 0, entry & Self.execute == 0 else {
+          return .fault(.stage1Reserved(virtualAddress))
+        }
       }
       if entry & Self.napot != 0 {
         // Svnapot's one currently architectural NAPOT shape is 64 KiB at the
@@ -138,6 +149,7 @@ public struct RVStageOneWalker: Sendable {
     }
 
     guard leafLevel >= 0 else { return .fault(.stage1Malformed(virtualAddress)) }
+    let shadowStackPage = leafEntry & Self.write != 0 && leafEntry & Self.read == 0
     let userPage = leafEntry & Self.user != 0
     switch privilege {
     case .user:
@@ -157,7 +169,7 @@ public struct RVStageOneWalker: Sendable {
         return .fault(.stage1Permission(virtualAddress, operation))
       }
     case .write:
-      guard leafEntry & Self.write != 0 else {
+      guard leafEntry & Self.write != 0, !shadowStackPage else {
         return .fault(.stage1Permission(virtualAddress, operation))
       }
     case .execute:
@@ -203,7 +215,7 @@ public struct RVStageOneWalker: Sendable {
     case .translated(let host, let stage2Permissions):
       var stage1: NestedPermissions = []
       if leafEntry & Self.read != 0 { stage1.insert(.read) }
-      if leafEntry & Self.write != 0 { stage1.insert(.write) }
+      if leafEntry & Self.write != 0, !shadowStackPage { stage1.insert(.write) }
       if leafEntry & Self.execute != 0 { stage1.insert(.execute) }
       return .translated(
         hostAddress: host, intermediateAddress: ipa,
