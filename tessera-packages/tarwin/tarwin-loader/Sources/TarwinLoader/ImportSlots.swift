@@ -19,6 +19,14 @@ extension ELFReader {
         reader: self, pos: section.lowerBound + t.bytes.lowerBound,
         end: section.lowerBound + t.bytes.upperBound)
     }
+    func storeScratch(_ value: UInt64, at offset: Int) {
+      for byte in 0..<8 {
+        scratch[offset + byte] = UInt8(truncatingIfNeeded: value >> UInt64(byte * 8))
+      }
+    }
+    func loadScratch(at offset: Int) -> UInt64 {
+      UInt64(littleEndian: scratch.loadUnaligned(fromByteOffset: offset, as: UInt64.self))
+    }
     var tlsMemoryBytes: UInt64?
     for h in stride(
       from: image.programHeaders.lowerBound, to: image.programHeaders.upperBound, by: 56)
@@ -55,25 +63,39 @@ extension ELFReader {
         else { return false }
       }
     }
-    let area: ELFSection
+    let area: ELFSection?
+    let slots: UInt64
+    let functions: UInt64
+    let data: UInt64
+    let reserved: Range<UInt64>
     switch findSection(".tirimport", programs: image.programHeaders, use: .relro) {
     case .invalid: return false
-    case .absent: return total == 0
-    case .found(let located): area = located
+    case .absent:
+      guard total == 0 else { return false }
+      area = nil
+      slots = 0
+      functions = 0
+      data = 0
+      reserved = 0..<0
+    case .found(let located):
+      let start = located.file.lowerBound
+      guard !located.file.overlaps(section), located.address & 7 == 0,
+        UInt64(located.file.count) == 16 + total * 8
+      else { return false }
+      let functionCount = UInt64(u32(start))
+      let dataCount = UInt64(u32(start + 4))
+      guard functionCount + dataCount == UInt64(imports.count), u32(start + 8) == runtime.count,
+        u32(start + 12) == dispatch.count
+      else { return false }
+      for p in stride(from: start + 16, to: located.file.upperBound, by: 8) where u64(p) != 0 {
+        return false
+      }
+      area = located
+      slots = located.address + 16
+      functions = functionCount
+      data = dataCount
+      reserved = located.address..<(located.address + UInt64(located.file.count))
     }
-    let start = area.file.lowerBound
-    guard !area.file.overlaps(section), area.address & 7 == 0,
-      UInt64(area.file.count) == 16 + total * 8
-    else { return false }
-    let functions = UInt64(u32(start))
-    let data = UInt64(u32(start + 4))
-    guard functions + data == UInt64(imports.count), u32(start + 8) == runtime.count,
-      u32(start + 12) == dispatch.count
-    else { return false }
-    for p in stride(from: start + 16, to: area.file.upperBound, by: 8) where u64(p) != 0 {
-      return false
-    }
-    let slots = area.address + 16
     let run = slots + 8 * functions
     let choices = run + 8 * UInt64(runtime.count)
     let values = choices + 8 * UInt64(dispatch.count)
@@ -127,12 +149,13 @@ extension ELFReader {
       }
       guard fallback != 0 else { return false }
       if hasFields {
-        scratch.storeBytes(of: fallback, toByteOffset: Int(slot - choices), as: UInt64.self)
+        storeScratch(fallback, at: Int(slot - choices))
       }
       slot += 8
     }
     if hasFields {
-      guard case .found(let data) = findSection(".data.rel.ro", programs: image.programHeaders, use: .relro),
+      guard let area,
+        case .found(let data) = findSection(".data.rel.ro", programs: image.programHeaders, use: .relro),
         !data.file.overlaps(area.file), !data.file.overlaps(section),
         privateDispatchData(data, programs: image.programHeaders)
       else { return false }
@@ -141,11 +164,10 @@ extension ELFReader {
         let field = u64(h), source = u64(h + 8)
         guard source >= choices, source < values, field >= data.address,
           imageContains(UInt64(data.file.count), field - data.address, 8) else { return false }
-        let fallback = scratch.loadUnaligned(fromByteOffset: Int(source - choices), as: UInt64.self)
+        let fallback = loadScratch(at: Int(source - choices))
         guard u64(data.file.lowerBound + Int(field - data.address)) == fallback else { return false }
       }
     }
-    let reserved = area.address..<(area.address + UInt64(area.file.count))
     var writeCount = 0
     func authorized(_ address: UInt64) -> Bool {
       for h in stride(
@@ -160,7 +182,7 @@ extension ELFReader {
     }
     func storeWrite(_ address: UInt64, count: inout Int) -> Bool {
       guard count < scratch.count / 8 else { return false }
-      scratch.storeBytes(of: address, toByteOffset: count * 8, as: UInt64.self)
+      storeScratch(address, at: count * 8)
       count += 1
       return true
     }
@@ -193,10 +215,10 @@ extension ELFReader {
       }
     }
     func write(at index: Int) -> UInt64 {
-      scratch.loadUnaligned(fromByteOffset: index * 8, as: UInt64.self)
+      loadScratch(at: index * 8)
     }
     func put(_ value: UInt64, at index: Int) {
-      scratch.storeBytes(of: value, toByteOffset: index * 8, as: UInt64.self)
+      storeScratch(value, at: index * 8)
     }
     func siftDown(_ root: Int, _ count: Int) {
       var at = root

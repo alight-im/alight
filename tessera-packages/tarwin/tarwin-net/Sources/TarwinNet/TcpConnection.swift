@@ -1329,6 +1329,15 @@ public struct TcpConnection: ~Copyable {
     }
     if p.flags & 4 != 0 {
       if offset == 0 {
+        if mpSendIdsn != 0 {
+          for option in p.options.multipath {
+            if option.subtype == 6, MpFail.decode(option.body) != nil {
+              mpControlEvents.append((subtype: 6, body: Array(option.body)))
+            } else if option.subtype == 8, let rst = MpTcpRst.decode(option.body) {
+              mpTcpRstEvents.append((transient: rst.transient, reason: rst.reason))
+            }
+          }
+        }
         abort()
       } else {
         ackPending = true

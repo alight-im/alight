@@ -43,14 +43,32 @@ extension KernelState {
   static let memoryObjectPageCapacity = 1024
   static let memoryBindingCapacity = 256
 
-  /// Retire hook: the header behind a memory object is dead. The backing MM
-  /// object is destroyed exactly once here. The composition binding slot is
-  /// not reclaimable through the lane's current API — a known composition
-  /// gap bounded by the binding capacity, reported upstream.
+  /// Header retirement does not end mappings or shared-slice ownership.
   func retireMemoryObject(koid: UInt64) {
     memoryOwners.removeValue(forKey: koid)
-    guard let object = memoryComposition.object(forKoid: koid) else { return }
-    _ = memoryComposition.objects.destroy(object)
+    memoryComposition.retireBinding(koid)
+    memoryComposition.reclaimRetiredBindings { memoryComposition.objects.destroy($0) }
+  }
+
+  /// Process exit drops address-space ownership independently of handles.
+  func retireMemoryMappings(of process: KernelProcess) {
+    guard let space = process.userSpace else { return }
+    space.space.pointee.drainMappings { object, bytes in
+      if memoryComposition.isInternalObject(object) {
+        memoryComposition.noteInternalUnmapped(object, bytes: bytes)
+      } else if let koid = memoryComposition.koid(forObject: object) {
+        memoryComposition.noteUnmapped(koid, bytes: bytes)
+      }
+    }
+    for candidate in memoryComposition.internalCleanupCandidates() {
+      // Hosted file backing is not yet exposed, so internal objects here are
+      // anonymous private clones and have no pager retention to release.
+      guard candidate.backing == nil, memoryComposition.objects.destroy(candidate.object) else {
+        continue
+      }
+      memoryComposition.clearInternalObject(candidate.object)
+    }
+    memoryComposition.reclaimRetiredBindings { memoryComposition.objects.destroy($0) }
   }
 
   /// Whole-object byte copy for kernel consumers. nil when the koid is not a
@@ -185,6 +203,9 @@ final class HostedMemoryCallContext: MemoryCallContext {
       return nil
     }
     state.memoryOwners[stored.pointee.koid] = owner
+    // The installed handle owns the reference; the creation reference must
+    // not keep the object alive after its last handle closes.
+    if stored.pointee.release() == .destroy { state.retired.append(UnsafePointer(stored)) }
     return (stored.pointee.koid, name)
   }
 

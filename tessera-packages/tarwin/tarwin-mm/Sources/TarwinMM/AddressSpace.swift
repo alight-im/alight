@@ -503,6 +503,14 @@ public struct UserAddressSpace: ~Copyable {
     return nil
   }
 
+  /// Retire every mapping when its owning address space is torn down.
+  public borrowing func drainMappings(_ visit: (MemoryObjectHandle, UInt64) -> Void) {
+    for i in mappings.indices where mappings[i].active {
+      visit(mappings[i].object, mappings[i].size)
+      mappings[i] = MappingRecord()
+    }
+  }
+
   /// The reservation extent containing `address`, for query and release
   /// composition. nil when no active reservation covers it.
   public borrowing func queryReservation(_ address: UInt64) -> (base: UInt64, size: UInt64)? {

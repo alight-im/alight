@@ -327,6 +327,51 @@ final class MpPipeTests: XCTestCase {
     XCTAssertEqual(Array(bytes2.prefix(payload.count)), payload)
   }
 
+  func testTcpResetWithMpFailReinjectsUndeliveredData() {
+    for tcpAcknowledged in [false, true] {
+      guard var failed = openExternal(), var survivor = openExternal() else {
+        return XCTFail("no connection")
+      }
+      var pipe = makePipe()
+      pipe.addSubflow(1, mss: 1000, first: true)
+      pipe.addSubflow(2, mss: 1000)
+      let payload = [UInt8](repeating: 11, count: 40)
+      XCTAssertTrue(pipe.write(payload))
+      XCTAssertEqual(pipe.service(subflow: 1, connection: &failed, at: 3, limit: 1000) {
+        _ in true
+      }, payload.count)
+      if tcpAcknowledged {
+        let dss = DssOption(
+          dataAck: clientIdsn, dataSequence: nil, subflowSequence: nil,
+          dataLevelLength: nil, checksum: nil, dataFin: false)
+          .encode(ack64: true, dsn64: true)
+        var options: [UInt8] = [30, UInt8(2 + dss.count)] + dss
+        while options.count % 4 != 0 { options.append(1) }
+        let ack = tcpSegment(wire(71, [], flags: 16, options: options, ack: 1041, window: 60000))!
+        XCTAssertTrue(failed.input(ack, at: 4) { _ in true })
+        pipe.input(subflow: 1, connection: &failed)
+      }
+      let fail = MpFail(dataSequence: clientIdsn).encode()
+      var options: [UInt8] = [30, UInt8(2 + fail.count)] + fail
+      while options.count % 4 != 0 { options.append(1) }
+      let challenge = tcpSegment(wire(72, [], flags: 4, options: options))!
+      XCTAssertTrue(failed.input(challenge, at: 5) { _ in true })
+      pipe.input(subflow: 1, connection: &failed)
+      XCTAssertFalse(pipe.drainControl().contains(.fail))
+      let reset = tcpSegment(wire(71, [], flags: 4, options: options))!
+      XCTAssertTrue(failed.input(reset, at: 6) { _ in true })
+      pipe.input(subflow: 1, connection: &failed)
+      XCTAssertTrue(pipe.drainControl().contains(.fail))
+      var retransmitted: [UInt8] = []
+      XCTAssertEqual(pipe.service(subflow: 2, connection: &survivor, at: 7, limit: 1000) {
+        frame in
+        if let segment = tcpSegment(frame) { retransmitted.append(contentsOf: segment.payload) }
+        return true
+      }, payload.count)
+      XCTAssertEqual(retransmitted, payload)
+    }
+  }
+
   func testAckWithoutDssTriggersFallbackOnInitialSubflow() {
     guard var c = openExternal() else { return XCTFail("no connection") }
     var pipe = makePipe()

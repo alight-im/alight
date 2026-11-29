@@ -78,6 +78,7 @@ public final class MemoryComposition {
     fileprivate var options: UInt64 = 0
     fileprivate var parentKoid: UInt64 = 0
     fileprivate var mappedBytes: UInt64 = 0
+    fileprivate var retired = false
     public init() {}
   }
 
@@ -235,6 +236,28 @@ public final class MemoryComposition {
     guard let slot = binding(forKoid: koid) else { return }
     bindings[slot].mappedBytes = bytes >= bindings[slot].mappedBytes
       ? 0 : bindings[slot].mappedBytes - bytes
+  }
+
+  /// A dead kernel header cannot accept new handles, but mappings and shared
+  /// slices may still need its backing. Keep the binding until they are gone.
+  public func retireBinding(_ koid: UInt64) {
+    guard let slot = binding(forKoid: koid) else { return }
+    bindings[slot].retired = true
+  }
+
+  /// Retry retired objects until no destruction makes progress. Destroying a
+  /// shared slice can unblock a parent visited earlier in the same pass.
+  public func reclaimRetiredBindings(destroy: (MemoryObjectHandle) -> Bool) {
+    var madeProgress = true
+    while madeProgress {
+      madeProgress = false
+      for i in bindings.indices where bindings[i].retired && bindings[i].mappedBytes == 0 {
+        if destroy(bindings[i].object) {
+          bindings[i] = Binding()
+          madeProgress = true
+        }
+      }
+    }
   }
 
   public func hasInternalObjectSlot() -> Bool {
@@ -617,6 +640,7 @@ public struct MemorySyncCalls<C: MemoryCallContext>: CallProvider {
       if let backing = candidate.backing { context.releaseFileBacking(backing) }
       context.memory.clearInternalObject(candidate.object)
     }
+    context.memory.reclaimRetiredBindings { context.destroyMemoryObject($0) }
   }
 
   /// Discard an object created for a map that never completed. The backing is

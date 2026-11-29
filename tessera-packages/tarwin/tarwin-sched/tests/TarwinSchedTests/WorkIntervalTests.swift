@@ -2,6 +2,17 @@ import TarwinSched
 import XCTest
 
 final class WorkIntervalTests: XCTestCase {
+  func testIdleLatencyOverflowCannotPassMaximumTolerance() {
+    let states = [
+      IdleState(power: 2, entryLatency: .max, exitLatency: 0, targetResidency: 0),
+      IdleState(power: 1, entryLatency: .max, exitLatency: 1, targetResidency: 0),
+    ]
+    states.withUnsafeBufferPointer {
+      XCTAssertEqual(
+        selectIdleState($0, predictedIdleNS: .max, wakeLatencyToleranceNS: .max), 0)
+    }
+  }
+
   func testOperatingPointCannotOverrideCeilingOrIsolation() {
     func point(
       _ capacity: UInt32, _ energy: UInt32, _ hz: UInt64, _ maxHz: UInt64,

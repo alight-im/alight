@@ -116,6 +116,95 @@ final class MemoryObjectTests: XCTestCase {
     XCTAssertEqual(call(kernel, process, TarwinCall.memoryRead, [memory, 0, buffer.address, 1]).code, 2)
   }
 
+  func testClosedMemoryRetainsBackingForMappingsAndSlices() throws {
+    let kernel = try boot()
+    defer { kernel.shutdown() }
+    let process = kernel.createKernelProcess(name: "memory-retire")
+    let parent = call(kernel, process, TarwinCall.memoryCreate, [2 * page, 0]).first
+    let child = call(kernel, process, TarwinCall.memorySlice, [parent, 0, page, 0]).first
+    XCTAssertNotEqual(parent, 0)
+    XCTAssertNotEqual(child, 0)
+    let koids = kernel.state.lock.withLock { () -> (UInt64, UInt64)? in
+      guard let record = kernel.state.processes[process] else { return nil }
+      func koid(_ handle: UInt64) -> UInt64? {
+        switch record.handleReader.pinWithinEpoch(handle, kind: TarwinKind.memory, need: 0) {
+        case .found(let grant):
+          let result = grant.header.pointee.koid
+          grant.drop { kernel.state.retired.append($0) }
+          return result
+        default:
+          return nil
+        }
+      }
+      guard let parentID = koid(parent), let childID = koid(child) else { return nil }
+      return (parentID, childID)
+    }
+    let (parentID, childID) = try XCTUnwrap(koids)
+    let mapping = call(kernel, process, TarwinCall.memoryMap,
+      [parent, 0, 2 * page, 3, 0, UInt64(1) << 43])
+    XCTAssertEqual(mapping.code, 0)
+    XCTAssertEqual(call(kernel, process, TarwinCall.handleClose, [parent]).code, 0)
+    XCTAssertEqual(call(kernel, process, TarwinCall.memoryCommit, [mapping.first, 2 * page]).code, 0)
+    let out = try XCTUnwrap(kernel.allocateKernelBuffer(process: process, count: 56))
+    XCTAssertEqual(call(kernel, process, TarwinCall.memoryQuery, [mapping.first, out.address, 56]).code, 0)
+    out.withUnsafeMutableBytes { bytes in
+      XCTAssertEqual(bytes.loadUnaligned(fromByteOffset: 24, as: UInt64.self), parentID)
+      XCTAssertEqual(bytes.loadUnaligned(fromByteOffset: 40, as: UInt64.self), 2 * page)
+    }
+    XCTAssertEqual(call(kernel, process, TarwinCall.memoryUnmap, [mapping.first, page]).code, 0)
+    XCTAssertEqual(call(kernel, process, TarwinCall.memoryQuery,
+      [mapping.first + page, out.address, 56]).code, 0)
+    XCTAssertEqual(call(kernel, process, TarwinCall.memoryUnmap, [mapping.first + page, page]).code, 0)
+    let parentStillAlive = kernel.state.lock.withLock {
+      kernel.state.memoryComposition.object(forKoid: parentID) != nil
+    }
+    XCTAssertTrue(parentStillAlive)
+    XCTAssertEqual(call(kernel, process, TarwinCall.handleClose, [child]).code, 0)
+    let bothReclaimed = kernel.state.lock.withLock {
+      kernel.state.memoryComposition.object(forKoid: parentID) == nil
+        && kernel.state.memoryComposition.object(forKoid: childID) == nil
+    }
+    XCTAssertTrue(bothReclaimed)
+  }
+
+  func testProcessExitReleasesMemoryMappings() throws {
+    let kernel = try boot()
+    defer { kernel.shutdown() }
+    let process = kernel.createKernelProcess(name: "memory-exit")
+    let memory = call(kernel, process, TarwinCall.memoryCreate, [page, 0]).first
+    XCTAssertNotEqual(memory, 0)
+    let info = try XCTUnwrap(kernel.allocateKernelBuffer(process: process, count: 48))
+    XCTAssertEqual(call(kernel, process, TarwinCall.objectInfo,
+      [memory, UInt64(TarwinKind.memory), 1, info.address, 48]).code, 0)
+    let koid = info.withUnsafeMutableBytes { $0.loadUnaligned(fromByteOffset: 24, as: UInt64.self) }
+    let base: UInt64 = 1 << 43
+    XCTAssertEqual(call(kernel, process, TarwinCall.memoryMap, [memory, 0, page, 3, 0, base]).code, 0)
+    XCTAssertEqual(call(kernel, process, TarwinCall.memoryMap,
+      [memory, 0, page, 3, 2, base + page]).code, 0)
+    XCTAssertEqual(call(kernel, process, TarwinCall.handleClose, [memory]).code, 0)
+    var registers = TarwinCallRegisters(number: TarwinCall.processExit, arguments: CallRegisters())
+    guard case .stopped = kernel.gate.call(process: process, registers: &registers) else {
+      return XCTFail("Process.exit must stop the caller")
+    }
+    let released = kernel.state.lock.withLock {
+      kernel.state.memoryComposition.object(forKoid: koid) == nil
+        && kernel.state.memoryComposition.internalObjectStates().isEmpty
+    }
+    XCTAssertTrue(released)
+  }
+
+  func testRepeatedCreateAndCloseReusesMemoryCapacity() throws {
+    let kernel = try boot()
+    defer { kernel.shutdown() }
+    let process = kernel.createKernelProcess(name: "memory-reuse")
+    for _ in 0..<260 {
+      let created = call(kernel, process, TarwinCall.memoryCreate, [page, 0])
+      XCTAssertEqual(created.code, 0)
+      guard created.code == 0 else { return }
+      XCTAssertEqual(call(kernel, process, TarwinCall.handleClose, [created.first]).code, 0)
+    }
+  }
+
   func testResizeGrowsAndShrinks() throws {
     let kernel = try boot()
     defer { kernel.shutdown() }
