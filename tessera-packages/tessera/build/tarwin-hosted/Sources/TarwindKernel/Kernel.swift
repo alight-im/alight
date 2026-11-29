@@ -35,6 +35,12 @@ final class KernelState: @unchecked Sendable {
   let page: UnsafeMutableRawBufferPointer
   let writer: UnsafeMutablePointer<TimePageWriter>
   let timers: UnsafeMutablePointer<OneShotTimers>
+  /// Shared table of live timer objects (TarwinIPCObservers lane machinery).
+  /// The clock of each object is a decision record keyed by koid; in the
+  /// hosted harness Monotonic and Boottime never diverge because there is no
+  /// suspend, so one fire clock serves both honestly.
+  let timerTable: UnsafeMutablePointer<TarwinIPCObservers.TimerTable>
+  var timerClocks: [UInt64: UInt64] = [:]
   var schedulerHeart: SchedulerHeart<HostedSchedulerMachine>
   var worker: HostThread?
   var tick: HostEventToken?
@@ -84,6 +90,8 @@ final class KernelState: @unchecked Sendable {
     guard writer.pointee.publish(clocks) else { throw TarwindError.unavailable }
     timers = arena.store(OneShotTimers(storage: arena.initialized(TimerSlot(), count: 64),
       identity: 1, domain: .monotonic, wakesSystem: false)!)
+    timerTable = arena.store(TarwinIPCObservers.TimerTable(
+      storage: arena.initialized(TarwinIPCObservers.TimerSlot(), count: 64)))
     networkWorker = NetWorker(capacity: 1024, interface: 1, epoch: 1) {
       (UInt32.random(in: UInt32.min...UInt32.max), nil)
     }
@@ -188,6 +196,8 @@ final class KernelState: @unchecked Sendable {
         _ = queue(for: wait).pointee.finish(wait.ticket, reason: .timeout, change: { changed($0) })
       }
     }
+    var ports = KernelSignalPorts(state: self)
+    timerTable.pointee.fireDue(time.monotonic, ports: &ports)
     _ = schedulerHeart.dispatch(now: time.monotonic)
     drainRetired()
   }
@@ -270,6 +280,11 @@ final class KernelState: @unchecked Sendable {
       }
       if let port = portObjects.removeValue(forKey: object.pointee.koid) {
         port.pointee.withQueue(notify: { _ in }) { $0.close() }
+      }
+      if object.pointee.kind == TarwinKind.timer {
+        var ports = KernelSignalPorts(state: self)
+        timerTable.pointee.unregister(object.pointee.koid, at: now().monotonic, ports: &ports)
+        timerClocks.removeValue(forKey: object.pointee.koid)
       }
       if object.pointee.kind == TarwinKind.memory {
         retireMemoryObject(koid: object.pointee.koid)
