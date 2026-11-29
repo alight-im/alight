@@ -8,6 +8,7 @@ public enum ArenaUse: UInt8, Equatable, Sendable {
 public struct ArenaAssignment {
   fileprivate var cpu = 0
   fileprivate var use = ArenaUse.ordinary
+  fileprivate var assigned = false
   public init() {}
 }
 
@@ -31,10 +32,16 @@ public struct PerCPUBuddySet: ~Copyable {
     self.cpuCount = cpuCount
   }
 
+  /// Boot-time composition of one leaf. CPU ownership and reserve use are
+  /// immutable because pages already issued under one class must never be
+  /// reclassified into another allocator policy.
   public borrowing func assign(_ arena: Int, cpu: Int, use: ArenaUse) -> Bool {
-    guard arenas.indices.contains(arena), cpu >= 0, cpu < cpuCount else { return false }
+    guard arenas.indices.contains(arena), cpu >= 0, cpu < cpuCount,
+      !assignments[arena].assigned
+    else { return false }
     assignments[arena].cpu = cpu
     assignments[arena].use = use
+    assignments[arena].assigned = true
     return true
   }
 
@@ -44,11 +51,13 @@ public struct PerCPUBuddySet: ~Copyable {
 
   public borrowing func allocate(cpu: Int, order: UInt8) -> Allocation {
     guard cpu >= 0, cpu < cpuCount else { return Allocation(ok: false, address: 0) }
-    for i in arenas.indices where assignments[i].cpu == cpu && assignments[i].use == .ordinary {
+    for i in arenas.indices where assignments[i].assigned && assignments[i].cpu == cpu
+      && assignments[i].use == .ordinary
+    {
       let result = take(i, order: order)
       if result.ok { return result }
     }
-    for i in arenas.indices where assignments[i].use == .ordinary {
+    for i in arenas.indices where assignments[i].assigned && assignments[i].use == .ordinary {
       let result = take(i, order: order)
       if result.ok { return result }
     }
@@ -57,11 +66,13 @@ public struct PerCPUBuddySet: ~Copyable {
 
   public borrowing func allocateContiguous(cpu: Int, order: UInt8) -> Allocation {
     guard cpu >= 0, cpu < cpuCount else { return Allocation(ok: false, address: 0) }
-    for i in arenas.indices where assignments[i].cpu == cpu && assignments[i].use == .contiguousReserve {
+    for i in arenas.indices where assignments[i].assigned && assignments[i].cpu == cpu
+      && assignments[i].use == .contiguousReserve
+    {
       let result = take(i, order: order)
       if result.ok { return result }
     }
-    for i in arenas.indices where assignments[i].use == .contiguousReserve {
+    for i in arenas.indices where assignments[i].assigned && assignments[i].use == .contiguousReserve {
       let result = take(i, order: order)
       if result.ok { return result }
     }
