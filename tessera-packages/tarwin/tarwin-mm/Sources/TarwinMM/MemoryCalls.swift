@@ -662,11 +662,10 @@ public struct MemorySyncCalls<C: MemoryCallContext>: CallProvider {
     _ words: UnsafeBufferPointer<UInt64>, need: UInt64, isWrite: Bool
   ) -> CallResult {
     let offset = words[1], address = words[2], length = words[3]
-    guard length != 0 else { return memoryCallError(1) }
     guard offset <= UInt64(Int.max), length <= UInt64(Int.max),
       offset <= UInt64(Int.max) - length
     else { return memoryCallError(6) }
-    guard address <= UInt64.max - (length - 1) else { return memoryCallError(1) }
+    guard length == 0 || address <= UInt64.max - (length - 1) else { return memoryCallError(1) }
     return withMemory(words[0], need: need) { _, object, _ in
       guard self.extentContains(object, offset: offset, length: length) else {
         return memoryCallError(6)
