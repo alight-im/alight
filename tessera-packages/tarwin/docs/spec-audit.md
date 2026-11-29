@@ -1,4 +1,18 @@
 # Tarwin specification audit
+Round 125, first increment, at 16588: repair the execution-decision gap
+recorded in round 124. `decisions.md` now carries EX-124 through EX-195
+and EX-201 through EX-210 copied verbatim from
+`tarwin-syscall/decisions.md`; EX-196 through EX-200 were already present
+and are unchanged. Every execution decision defined in the syscall package
+through EX-212 is now present centrally exactly once. This is a
+documentation-integrity fold only: no implementation evidence was rerun,
+no specification text changed and no status word changed. The copy
+preserves the package rows exactly, including their existing table text;
+repairing table-shape defects across the historical log is separate work.
+The tarwin-time TS numbering collision recorded in round 122 and distinct
+colliding identifiers AR-045, RC-014, SY-001 and SY-028 still require
+implementer renumbering.
+
 Round 124, first increment, at 16555: fold the Tarwin-affecting landed
 changes of 16523 to 16555. They are 16523 (process termination naming all
 six section 11.5 death claimants — last-thread exit, process exit,
