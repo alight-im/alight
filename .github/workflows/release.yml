@@ -19,6 +19,10 @@ name: Release
 # - stored release notes are validated before the matrix starts; Tarwin
 #   releases cite the exact train section named by the tag instead of using
 #   generated notes that omit the release record;
+# - Tarwin packages registered in detect_dirty.swift run their release
+#   validation suites before the build matrix starts, with zero-match,
+#   skipped and known-issue runs rejected, so image and train package
+#   tooling is never published merely because it compiled;
 # - binaries are staged from SwiftPM's own `--show-bin-path`, never by
 #   searching `.build`, so a stale or wrong-architecture artifact can never
 #   be picked up;
@@ -64,6 +68,7 @@ jobs:
       macos: ${{ steps.info.outputs.macos }}
       linux: ${{ steps.info.outputs.linux }}
       artifacts: ${{ steps.info.outputs.artifacts }}
+      validations: ${{ steps.info.outputs.validations }}
     steps:
       - uses: actions/checkout@v4
       - name: Refuse a conflicting existing tag
@@ -83,9 +88,33 @@ jobs:
             "$PKG" "$TAG" "$RUNNER_TEMP/release-notes.md" \
             "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/blob/$GITHUB_SHA"
 
+  validate:
+    name: Validate release behavior
+    needs: plan
+    runs-on: ubuntu-24.04
+    container: swift:6.4.2-noble
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run the registered validation suites
+        env:
+          PKG: ${{ inputs.package }}
+          VALIDATIONS: ${{ needs.plan.outputs.validations }}
+        run: |
+          set -euo pipefail
+          if [ -z "$VALIDATIONS" ]; then
+            echo "no release validation suites are registered for this package"
+            exit 0
+          fi
+          while IFS= read -r filter; do
+            [ -n "$filter" ] || continue
+            echo "running release validation suite $filter"
+            bash .github/scripts/run_release_validation.sh "$PKG" "$filter"
+          done <<<"$VALIDATIONS"
+
   build-macos:
     name: ${{ matrix.bin.product }} (macOS)
-    needs: plan
+    needs: [plan, validate]
     if: needs.plan.outputs.macos != '[]'
     runs-on: xcode-27
     timeout-minutes: 90
@@ -119,7 +148,7 @@ jobs:
 
   build-linux:
     name: ${{ matrix.bin.product }} (Linux ${{ matrix.bin.arch }})
-    needs: plan
+    needs: [plan, validate]
     if: needs.plan.outputs.linux != '[]'
     runs-on: ${{ matrix.bin.runner }}
     container: swift:6.4.2-noble
@@ -153,7 +182,7 @@ jobs:
 
   release:
     name: Tag ${{ inputs.tag }}
-    needs: [plan, build-macos, build-linux]
+    needs: [plan, validate, build-macos, build-linux]
     if: ${{ always() && !failure() && !cancelled() }}
     runs-on: ubuntu-24.04
     timeout-minutes: 30
