@@ -13,6 +13,15 @@ func relocationExtent(_ base: UnsafeRawPointer?, _ count: Int) -> Range<UInt>? {
   return start..<start + UInt(count)
 }
 
+func disjointRelocationInput(
+  _ input: UnsafeRawBufferPointer, memory: UnsafeMutableRawBufferPointer
+) -> Bool {
+  guard let inputRange = relocationExtent(input.baseAddress, input.count),
+    let memoryRange = relocationExtent(UnsafeRawPointer(memory.baseAddress), memory.count)
+  else { return false }
+  return !inputRange.overlaps(memoryRange)
+}
+
 /// Sign validated authenticated relative relocations for AArch64.
 ///
 /// The caller authenticates the image and its records, validates all targets,

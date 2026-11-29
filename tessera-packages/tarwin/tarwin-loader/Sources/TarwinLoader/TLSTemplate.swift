@@ -55,7 +55,8 @@ public func initializeTLSBlock(
   memory: UnsafeMutableRawBufferPointer
 ) -> Bool {
   guard initializer.count == template.fileRange.count,
-    UInt64(initializer.count) <= template.memoryBytes, template.memoryBytes <= UInt64(memory.count)
+    UInt64(initializer.count) <= template.memoryBytes, template.memoryBytes <= UInt64(memory.count),
+    disjointRelocationInput(initializer, memory: memory)
   else { return false }
   let length = Int(template.memoryBytes)
   for i in 0..<length { memory[i] = 0 }
