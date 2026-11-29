@@ -88,6 +88,8 @@ public final class HostedMetalGPU {
   private var outputs: [UInt64: Output] = [:]
   private var rendering: Set<SurfaceKey> = []
   private var readSourceUses: [SurfaceKey: Int] = [:]
+  private var compositionUses: [SurfaceKey: Int] = [:]
+  private var importedSurfaceIDs: Set<IOSurfaceID> = []
   private var outputBackings: [IOSurfaceID: WeakOutputBacking] = [:]
 
   public init?(
@@ -141,12 +143,13 @@ public final class HostedMetalGPU {
       backing.pixelFormat == 0x42475241, backing.planeCount == 0,
       backing.bytesPerElement == 4, backing.bytesPerRow >= backing.width * 4,
       backing.bytesPerRow <= backing.allocationSize / backing.height,
-      !imports.values.contains(where: { $0.backing.surfaceID == backing.surfaceID }),
+      !importedSurfaceIDs.contains(backing.surfaceID),
       !isOutputBacking(backing.surfaceID),
       let texture = MetalBacking.texture(device: device, surface: backing)
     else { return nil }
     let handle = HostedImportedSurface(client: client, context: context, surface: surface, epoch: epoch)
     imports[key] = HostImport(handle: handle, compositor: compositor, backing: backing, texture: texture)
+    importedSurfaceIDs.insert(backing.surfaceID)
     usedEpochs[key] = epoch
     return handle
   }
@@ -158,6 +161,7 @@ public final class HostedMetalGPU {
     guard let entry = imports[key], entry.handle === surface else { return false }
     entry.retiring = true
     guard !entry.inFlight else { return false }
+    importedSurfaceIDs.remove(entry.backing.surfaceID)
     imports.removeValue(forKey: key)
     return true
   }
@@ -228,8 +232,7 @@ public final class HostedMetalGPU {
     entry.retiring = true
     guard (entry.pending == nil || entry.rendered),
       readSourceUses[key, default: 0] == 0,
-      !outputs.values.contains(where: { $0.pending?.includes(key) == true
-        || $0.latched?.includes(key) == true })
+      compositionUses[key, default: 0] == 0
     else { return false }
     lose(key, entry)
     entry.gpu = nil
@@ -260,7 +263,7 @@ public final class HostedMetalGPU {
   }
 
   private func invalidate(_ output: Output, generation: UInt64) {
-    output.latched?.retire()
+    if let latched = output.latched { retireComposition(latched) }
     output.latched = nil
     output.mode = nil
     output.generation = generation
@@ -373,7 +376,23 @@ public final class HostedMetalGPU {
     let frame = HostedOutputFrame(
       id: HostedFrameID(output: mode.output, generation: mode.generation, serial: output.serial),
       surface: backing.surface)
+    if case .guest(_, let keys) = copy {
+      for key in keys { compositionUses[key, default: 0] += 1 }
+    }
     output.pending = Composition(frame: frame, copy: copy, backing: backing)
+  }
+
+  private func retireComposition(_ composition: Composition) {
+    composition.retire()
+    guard case .guest(_, let keys) = composition.copy else { return }
+    for key in keys {
+      guard let uses = compositionUses[key] else { continue }
+      if uses == 1 {
+        compositionUses.removeValue(forKey: key)
+      } else {
+        compositionUses[key] = uses - 1
+      }
+    }
   }
 
   /// A successful collect returns producer receipts even if the output was resized.
@@ -410,7 +429,7 @@ public final class HostedMetalGPU {
       return nil
     }
     guard !failed, output.mode?.generation == pending.frame.id.generation else {
-      pending.retire()
+      retireComposition(pending)
       output.pending = nil
       return HostedCompositionResult(receipts: receipts, importedReceipts: importedReceipts, frame: nil)
     }
@@ -434,11 +453,11 @@ public final class HostedMetalGPU {
       output.mode?.generation == id.generation,
       pending.latch(by: output.compositor)
     {
-      output.latched?.retire()
+      if let latched = output.latched { retireComposition(latched) }
       output.latched = pending
       return true
     }
-    pending.retire()
+    retireComposition(pending)
     if case .discarded = result { return true }
     return false
   }
@@ -540,11 +559,6 @@ public final class HostedMetalGPU {
       self.frame = frame
       self.copy = copy
       self.backing = backing
-    }
-
-    func includes(_ key: SurfaceKey) -> Bool {
-      guard case .guest(_, let keys) = copy else { return false }
-      return keys.contains(key)
     }
 
     func retire() {
