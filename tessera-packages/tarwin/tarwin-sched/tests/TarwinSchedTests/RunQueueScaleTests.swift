@@ -278,6 +278,56 @@ final class RunQueueScaleTests: XCTestCase {
         jobUsedPpb: 0, jobLimitPpb: 1_000_000_000, entitled: true))
   }
 
+  /// A bounded occupied-slot scan copies the resident prefix in order and
+  /// stops at the caller's storage rather than visiting what does not fit.
+  func testCopyOccupiedSlotsStopsAtCallerStorage() {
+    let storage = ExtendedQueueStorage(threads)
+    var cpu = storage.queue()
+    for id in 1...UInt64(threads) {
+      XCTAssertTrue(cpu.create(id: id, qos: SchedClass.normal))
+    }
+    var expected: [UInt64] = []
+    cpu.forEachOccupiedSlot { expected.append($0) }
+    let width = 8
+    let output = UnsafeMutableBufferPointer<UInt64>.allocate(capacity: width)
+    output.initialize(repeating: 0)
+    defer { output.deallocate() }
+    let scan = cpu.copyOccupiedSlotIDs(into: output)
+    XCTAssertEqual(scan.copied, width)
+    XCTAssertTrue(scan.incomplete)
+    XCTAssertEqual(Array(output), Array(expected.prefix(width)))
+  }
+
+  private func occupiedCopyCost(residents count: Int) -> Double {
+    let storage = ExtendedQueueStorage(count)
+    var cpu = storage.queue()
+    for id in 1...UInt64(count) {
+      XCTAssertTrue(cpu.create(id: id, qos: SchedClass.normal))
+    }
+    let output = UnsafeMutableBufferPointer<UInt64>.allocate(capacity: 1)
+    output.initialize(repeating: 0)
+    defer { output.deallocate() }
+    var best = Double.infinity
+    for _ in 0..<30 {
+      let clock = ContinuousClock()
+      let start = clock.now
+      for _ in 0..<32 { _ = cpu.copyOccupiedSlotIDs(into: output) }
+      let elapsed = clock.now - start
+      best = min(
+        best,
+        (Double(elapsed.components.seconds) * 1e9 + Double(elapsed.components.attoseconds) / 1e9)
+          / 32)
+    }
+    return best
+  }
+
+  func testBoundedOccupiedCopyCostIsIndependentOfResidentCount() {
+    let small = occupiedCopyCost(residents: 1_024)
+    let large = occupiedCopyCost(residents: 65_536)
+    print("bounded occupied copy: \(small) ns over 1024 residents, \(large) ns over 65536")
+    XCTAssertLessThan(large, small * 6 + 200)
+  }
+
   /// The same workload on the inline queue and on an extended queue must
   /// make identical decisions: extension adds room, never behavior. The
   /// resident class summary must also agree with a visit of every resident.

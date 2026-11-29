@@ -251,6 +251,15 @@ public struct SchedulerHeart<Machine: SchedulerMachine & ~Copyable>: ~Copyable {
     cpu.forEachOccupiedSlot(body)
   }
 
+  /// Copy occupied thread ids bounded exactly by caller storage, for a
+  /// migration pass whose scan must not grow beyond that storage.
+  @_semantics("tarwin.context.any")
+  public func copyOccupiedSlotIDs(
+    into output: UnsafeMutableBufferPointer<UInt64>
+  ) -> (copied: Int, incomplete: Bool) {
+    unsafe cpu.copyOccupiedSlotIDs(into: output)
+  }
+
   /// Observational resident-class mix used by the idle governor. The closure
   /// does not outlive the queue lock and is not a mutable snapshot.
   @_semantics("tarwin.context.any")
