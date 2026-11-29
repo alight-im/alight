@@ -30,6 +30,7 @@ let package = Package(
       .product(name: "TarwinMMHosted", package: "TarwinMMHosted"),
       .product(name: "TarwinTaskTransport", package: "tarwin-task"),
       .product(name: "TarwinTaskProtocol", package: "tarwin-task"),
+      .product(name: "TarwinTaskCore", package: "tarwin-task"),
       .product(name: "TarwinArchHosted", package: "tarwin-arch-hosted"),
       .product(name: "TarwinTime", package: "tarwin-time"),
       .product(name: "TarwinSched", package: "tarwin-sched"),

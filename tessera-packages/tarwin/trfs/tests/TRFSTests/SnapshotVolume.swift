@@ -96,6 +96,47 @@ final class SnapshotVolumeTests: XCTestCase {
     XCTAssertNil(pinned.createSymlink(dir, name: bytes("another"), target: b))
   }
 
+  func testDirectoryEnumerationUsesNewestEntriesWhiteoutsAndSnapshot() throws {
+    func bytes(_ s: String) -> [UInt8] { Array(s.utf8) }
+    let disk = Disk()
+    var v = TrfsVolume(media: disk, scratch: scratch)!
+    XCTAssertTrue(v.formatBlank())
+    let file = try XCTUnwrap(v.create(1, name: bytes("keep"), kind: .file))
+    let doomed = try XCTUnwrap(v.create(1, name: bytes("doomed"), kind: .file))
+    let directory = try XCTUnwrap(v.create(1, name: bytes("child"), kind: .directory))
+    let link = try XCTUnwrap(v.createSymlink(1, name: bytes("link"), target: bytes("keep")))
+    let before = try XCTUnwrap(v.snapshot)
+    let initial = try XCTUnwrap(v.entries(of: 1, in: before))
+    XCTAssertEqual(initial.count, 4)
+    XCTAssertEqual(
+      initial.map(\.name),
+      [bytes("link"), bytes("child"), bytes("doomed"), bytes("keep")])
+    XCTAssertTrue(initial.contains(TrfsDirectoryEntry(id: file, kind: .file, name: bytes("keep"))))
+    XCTAssertTrue(initial.contains(TrfsDirectoryEntry(id: doomed, kind: .file, name: bytes("doomed"))))
+    XCTAssertTrue(initial.contains(TrfsDirectoryEntry(
+      id: directory, kind: .directory, name: bytes("child"))))
+    XCTAssertTrue(initial.contains(TrfsDirectoryEntry(id: link, kind: .symlink, name: bytes("link"))))
+
+    XCTAssertTrue(v.unlinkFile(1, name: bytes("doomed")))
+    let after = try XCTUnwrap(v.snapshot)
+    let live = try XCTUnwrap(v.entries(of: 1, in: after))
+    XCTAssertEqual(live.count, 3)
+    XCTAssertFalse(live.contains(where: { $0.name == bytes("doomed") }))
+    XCTAssertEqual(try XCTUnwrap(v.entries(of: 1, in: before)).count, 4)
+
+    let replacement = try XCTUnwrap(v.create(1, name: bytes("replacement"), kind: .file))
+    XCTAssertTrue(v.moveFile(1, name: bytes("replacement"), to: 1, as: bytes("keep"), mode: .replace))
+    let replaced = try XCTUnwrap(v.entries(of: 1, in: try XCTUnwrap(v.snapshot)))
+    let keeps = replaced.filter { $0.name == bytes("keep") }
+    XCTAssertEqual(keeps.map(\.id), [replacement])
+    XCTAssertFalse(replaced.contains(where: { $0.name == bytes("replacement") }))
+
+    disk.unreadable = file
+    XCTAssertNil(v.entries(of: 1, in: after))
+    disk.unreadable = nil
+    XCTAssertNil(v.entries(of: file, in: after))
+  }
+
   func testLinkCommitCrashCutsAndTargetIntegrity() throws {
     let disk = Disk()
     var v = TrfsVolume(media: disk, scratch: scratch)!

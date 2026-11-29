@@ -213,24 +213,31 @@ public struct BlockQueue: Equatable {
     }
   }
 
+  /// Count a terminal device transfer in the adaptive bandwidth window.
+  /// This is deliberately separate from removing the ticket: port-backed
+  /// operations stay scheduler-visible until DMA retirement, while the
+  /// device bandwidth was already consumed by the completion being accounted.
+  mutating func accountCompletion(_ ticket: BlockTicket) {
+    guard ticket.command.blocks > 0 else { return }
+    if ticket.command.qos == .background {
+      bandwidthBackground &+= ticket.command.blocks
+    } else if priority(ticket.command.qos) >= priority(.initiated) {
+      bandwidthForeground &+= ticket.command.blocks
+    }
+    // Decaying window: halve both sides past 2^32 total blocks, keeping
+    // the share measurement recent and the arithmetic inside 64 bits.
+    let total = bandwidthForeground + bandwidthBackground
+    if total >= 1 << 32 {
+      bandwidthForeground /= 2
+      bandwidthBackground /= 2
+    }
+  }
+
   public mutating func complete(_ queue: UInt32, _ sourceEpoch: UInt64, _ id: UInt64) -> Bool {
     guard !offline, sourceEpoch == epoch, let t = lookup(id), t.command.queue == queue,
       t.state == .issued
     else { return false }
-    if t.command.blocks > 0 {
-      if t.command.qos == .background {
-        bandwidthBackground &+= t.command.blocks
-      } else if priority(t.command.qos) >= priority(.initiated) {
-        bandwidthForeground &+= t.command.blocks
-      }
-      // Decaying window: halve both sides past 2^32 total blocks, keeping
-      // the share measurement recent and the arithmetic inside 64 bits.
-      let total = bandwidthForeground + bandwidthBackground
-      if total >= 1 << 32 {
-        bandwidthForeground /= 2
-        bandwidthBackground /= 2
-      }
-    }
+    accountCompletion(t)
     forget(id)
     return true
   }

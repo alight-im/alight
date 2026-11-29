@@ -44,6 +44,8 @@ final class KernelProcess {
   var deviceGrants: Set<String> = []
   var namespaces: [UInt64: NamespaceGrant] = [:]
   var networkDecisions: [TarwindNetDecision] = []
+  var hosted: HostedTaskInstance?
+  var hasRealtimeSchedulingGrant = false
   let name: String
   let table: UnsafeMutablePointer<HandleTable>
   var buffers: [TarwindKernelBuffer] = []

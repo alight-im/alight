@@ -1,6 +1,6 @@
 # trfs
 
-The [TRFS v1 format](TRFS.md) defines native snapshot volumes. `TrfsVolume` uses immutable backward-linked records, authenticated file pages and alternating flush-ordered anchors. It supports regular files, directories, relative symbolic links, atomic file/link rename and unlink, sparse pages, read-only measured-root mounts and copy-on-write snapshot branches. Resolve links inside the starting Node and the same snapshot. Lookup is linear in history; there is no space reclamation yet.
+The [TRFS v1 format](TRFS.md) defines native snapshot volumes. `TrfsVolume` uses immutable backward-linked records, authenticated file pages and alternating flush-ordered anchors. It supports regular files, directories with snapshot-scoped enumeration, relative symbolic links, atomic file/link rename and unlink, sparse pages, read-only measured-root mounts and copy-on-write snapshot branches. Resolve links inside the starting Node and the same snapshot. Lookup is linear in history; there is no space reclamation yet.
 
 Run `swift test` on macOS. For an Embedded Swift object-only check, run `SWIFTC=/path/to/swift-6.3.3/usr/bin/swiftc sh ../tarwin-device/check-profile.sh "$PWD"`. Host tests and cross-compiled objects do not demonstrate a booted Tarwin kernel.
 

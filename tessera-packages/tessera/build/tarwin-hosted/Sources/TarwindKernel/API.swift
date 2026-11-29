@@ -1,4 +1,5 @@
 import Foundation
+import TarwinTaskTransport
 @_exported import TarwinABI
 import TarwinArchHosted
 import TarwinObject
@@ -100,6 +101,16 @@ public final class Tarwind: @unchecked Sendable {
       return buffer
     }
   }
+  /// Bind a spawned task host to a kernel process. This is the execution edge
+  /// used by process launch; tests may attach a task explicitly before using
+  /// thread-spawning syscalls.
+  public func attachHostedTask(process: TarwindProcessID, task: SpawnedTask) throws {
+    try state.lock.withLock {
+      guard let record = state.processes[process] else { throw TarwindError.invalidProcess }
+      try record.attachHostedTask(task)
+    }
+  }
+
   /// Bind a cooperating task host's borrowed task port to its registered process.
   public func installExceptionPort(process: TarwindProcessID, task: UInt32,
     pager: (@Sendable (TarwindProcessID, HostException) throws -> HostExceptionDisposition?)? = nil) throws {

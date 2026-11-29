@@ -97,6 +97,26 @@ public struct TrfsFilePager<Store: TrfsPageStore>: FilePager {
     return FilePageLease(token: token, physical: pages[index].frame)
   }
 
+  /// Atomically upgrade the sole read lease on a cached page to its exclusive
+  /// writable lease. The token and frame stay unchanged, so the VM can gate a
+  /// write fault without dropping the read lease before unmapping and TLB
+  /// invalidation. Any other lease on the same cache page keeps the writer
+  /// exclusion and fails the upgrade.
+  public mutating func upgradeFilePage(_ token: UInt64) -> FilePageLease {
+    let none = FilePageLease(token: 0, physical: 0)
+    let pages = state.pointee.pages
+    let leases = state.pointee.leases
+    guard token != 0, let lease = leases.indices.first(where: { leases[$0].token == token })
+    else { return none }
+    let index = leases[lease].page
+    guard !leases[lease].writable, pages[index].references == 1, !pages[index].writer,
+      state.pointee.store.mayFault(object: pages[index].object, write: true)
+    else { return none }
+    leases[lease].writable = true
+    pages[index].writer = true
+    return FilePageLease(token: token, physical: pages[index].frame)
+  }
+
   public mutating func unpinFilePage(_ token: UInt64, dirty: Bool) {
     let pages = state.pointee.pages
     let leases = state.pointee.leases

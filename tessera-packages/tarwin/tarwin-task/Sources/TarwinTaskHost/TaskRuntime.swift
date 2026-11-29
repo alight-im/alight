@@ -144,6 +144,9 @@ struct TaskRuntime {
     case .resumeThread(let id):
       guard let index = threadIndex(id) else { return KERN_INVALID_ARGUMENT }
       return thread_resume(threads[index].port)
+    case .terminateThread(let id):
+      guard let index = threadIndex(id) else { return KERN_INVALID_ARGUMENT }
+      return thread_terminate(threads[index].port)
     case .terminate:
       return KERN_SUCCESS
     case .snapshot, .threadIdentity, .readMemory, .writeMemory:
