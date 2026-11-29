@@ -746,8 +746,10 @@ final class MachineInventoryTests: XCTestCase {
     let blob = tree.blob()
     let nodes = try XCTUnwrap(firmwarePlatformNodes(blob))
     let controllers = try XCTUnwrap(firmwareInterruptControllers(blob, nodes))
+    let interruptMaps = try XCTUnwrap(FirmwareInterruptMapSet(blob))
     let firmware = nodes.map {
-      MachineFirmwareDevice(deviceTree: $0, source: blob, controllers: controllers)
+      MachineFirmwareDevice(
+        deviceTree: $0, source: blob, controllers: controllers, interruptMaps: interruptMaps)
     }
     var sim = SimMachine()
     let inventory = try enumerateMachine(

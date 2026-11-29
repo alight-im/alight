@@ -134,12 +134,16 @@ extension MachineFirmwareDevice {
       kernelOwned: device.pciRoot != nil, unusable: device.faulted || malformed)
   }
 
-  /// A device-tree node. Its interrupts are decoded through the tree's
-  /// controllers; a specifier that cannot be decoded makes the device
-  /// unusable rather than granting it fewer interrupts than it can raise.
-  /// A node with `power-domains` can be powered off entirely.
+  /// A device-tree node. Its interrupts are translated through the tree's
+  /// interrupt nexus nodes and decoded through the tree's controllers; a
+  /// specifier that cannot be decoded makes the device unusable rather than
+  /// granting it fewer interrupts than it can raise. The caller builds one
+  /// interrupt-map set for a whole inventory so enumeration cost does not
+  /// repeat the tree parse for every device. A node with `power-domains` can
+  /// be powered off entirely.
   public init<S: ByteSource>(
-    deviceTree node: FirmwarePlatformNode, source: S, controllers: FirmwareInterruptControllerSet
+    deviceTree node: FirmwarePlatformNode, source: S, controllers: FirmwareInterruptControllerSet,
+    interruptMaps: FirmwareInterruptMapSet
   ) {
     var identifier: [UInt8] = []
     var at: UInt64 = 0
@@ -151,7 +155,9 @@ extension MachineFirmwareDevice {
     }
     var interrupts: [MachineWiredInterrupt] = []
     var undecoded = false
-    switch decodeFirmwareInterrupts(source, node: node, controllers: controllers) {
+    switch decodeFirmwareInterrupts(
+      source, node: node, controllers: controllers, interruptMaps: interruptMaps)
+    {
     case .none: break
     case .malformed, .unsupportedBinding: undecoded = true
     case .decoded(let decoded):
