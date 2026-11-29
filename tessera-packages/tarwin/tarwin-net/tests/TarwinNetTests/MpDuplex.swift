@@ -187,6 +187,8 @@ final class MpDuplexTests: XCTestCase {
       at: 9, permit: { _ in true }, initial: { (9000, nil) }, canPromote: { true },
       emit: { _, bytes in wire.serverToClient.append(bytes); return true })
     guard case .established(var server2) = r3 else { return XCTFail("subflow 2 not established") }
+    XCTAssertTrue(server2.pump(at: 9) { wire.serverToClient.append($0); return true })
+    XCTAssertTrue(client2.input(tcpSegment(wire.serverToClient.removeFirst())!, at: 9) { _ in true })
     // admission surface: the validated join carries the peer's backup
     // request through listener into the accepted connection
     XCTAssertEqual(server2.multipathJoinPeerBackup, true)
