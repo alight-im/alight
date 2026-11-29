@@ -73,6 +73,9 @@ final class NodeDriverTests: XCTestCase {
       for session in sessions.values { _ = host.pump(session) }
       if let serviced = try? controller.service().get() {
         _ = host.deliver(serviced.completions)
+        for event in serviced.events {
+          if case .wokeUp(let slot) = event { host.wokeUp(slot: slot) }
+        }
       }
       for session in sessions.values { _ = host.pump(session) }
       model.advance(microseconds: 125)
@@ -424,6 +427,19 @@ final class NodeDriverTests: XCTestCase {
     bench.driver.sessionSignalled()
     XCTAssertEqual(bench.bus.closed, 1)
     XCTAssertEqual(bench.environment.releases, 1)
+  }
+
+  func testRemoteWakeCapabilityIsPublished() async throws {
+    var options = SimulatedSerialAdapter.Options()
+    options.remoteWake = true
+    let wake = try Bench(options)
+    guard case .success = await wake.start() else { return XCTFail("did not start") }
+    XCTAssertEqual(wake.manager.properties["power.wakeCapable"], .bool(true))
+    XCTAssertEqual(UsbSerialNodeDriver.manifestEntry.power.wakeEvents, ["serial"])
+
+    let plain = try Bench()
+    guard case .success = await plain.start() else { return XCTFail("did not start") }
+    XCTAssertNil(plain.manager.properties["power.wakeCapable"])
   }
 
   func testSuspendAndResumeKeepThePort() async throws {
