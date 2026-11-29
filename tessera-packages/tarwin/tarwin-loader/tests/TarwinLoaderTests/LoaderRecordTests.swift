@@ -47,6 +47,63 @@ private func readRecords(_ bytes: [UInt8]) -> LoaderDirectory? {
 }
 
 final class LoaderRecordTests: XCTestCase {
+  func testApplyPlainRuntimeBindingsRequiresMatchingResolvedIdentifiers() throws {
+    var records = Records()
+    records.tables = [[], [], [], le(0, 8) + le(7, 2) + le(8, 8) + le(19, 2),
+      [], [], le(0, 4), []]
+    records.counts = [0, 0, 0, 2, 0, 0, 1, 0]
+    let section = records.serialized()
+    let directory = try XCTUnwrap(readRecords(section))
+    let bindings = [
+      ResolvedRuntimeBinding(identifier: 7, address: 0x1234),
+      ResolvedRuntimeBinding(identifier: 19, address: 0x5678),
+    ]
+    var memory = [UInt8](repeating: 0xa5, count: 16)
+    func apply(_ machine: UInt16, _ resolved: [ResolvedRuntimeBinding]) -> Bool {
+      section.withUnsafeBytes { bytes in
+        resolved.withUnsafeBufferPointer { values in
+          memory.withUnsafeMutableBytes {
+            applyPlainRuntimeBindings(
+              directory, section: bytes, memory: $0, machine: machine, bindings: values)
+          }
+        }
+      }
+    }
+    for machine in [ElfMachine.x64, ElfMachine.rv64] {
+      memory = [UInt8](repeating: 0xa5, count: 16)
+      XCTAssertTrue(apply(machine, bindings))
+      XCTAssertEqual(memory, le(0x1234, 8) + le(0x5678, 8))
+    }
+    let before = memory
+    XCTAssertFalse(apply(ElfMachine.aarch64, bindings))
+    XCTAssertFalse(apply(0, bindings))
+    XCTAssertFalse(apply(ElfMachine.x64, [bindings[0]]))
+    XCTAssertFalse(apply(ElfMachine.x64, [
+      bindings[0], ResolvedRuntimeBinding(identifier: 20, address: 0x5678),
+    ]))
+    XCTAssertEqual(memory, before)
+    var small = [UInt8](repeating: 0xa5, count: 8)
+    XCTAssertFalse(section.withUnsafeBytes { bytes in
+      bindings.withUnsafeBufferPointer { values in
+        small.withUnsafeMutableBytes {
+          applyPlainRuntimeBindings(
+            directory, section: bytes, memory: $0, machine: ElfMachine.x64, bindings: values)
+        }
+      }
+    })
+    XCTAssertEqual(small, [UInt8](repeating: 0xa5, count: 8))
+    XCTAssertFalse(section.withUnsafeBytes { bytes in
+      bindings.withUnsafeBufferPointer { values in
+        memory.withUnsafeMutableBytes {
+          applyPlainRuntimeBindings(
+            directory, section: .init(rebasing: bytes[..<(directory[.runtime].bytes.upperBound - 1)]),
+            memory: $0, machine: ElfMachine.x64, bindings: values)
+        }
+      }
+    })
+    XCTAssertEqual(memory, before)
+  }
+
   func testApplyPlainImportBindingsUsesResolvedAddressesAndFailsAtomically() throws {
     let text = recordText(Array("symbol".utf8))
     let function = le(0, 8) + [0, 0] + [UInt8](repeating: 1, count: 16)

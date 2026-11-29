@@ -13,6 +13,14 @@ func hostedBaseSchedulingClass(_ qos: UInt32) -> UInt8 {
   }
 }
 
+func hostedThreadSchedulingPolicy(_ qos: UInt32, threadID: UInt64) -> HostSchedulingPolicy {
+  let key = DispatchKey(
+    qos: hostedBaseSchedulingClass(qos), readySince: 0, virtualStart: 0,
+    virtualDeadline: 0, classVirtualTime: 0, absoluteDeadline: 0,
+    remainingBudget: 0, threadId: threadID)
+  return hostedSchedulingPolicy(key)
+}
+
 /// Map a scheduler-owned dispatch key; exhausted deadline budgets demote normally.
 public func hostedSchedulingPolicy(_ key: DispatchKey, periodNanos: UInt64 = 0) -> HostSchedulingPolicy {
   switch key.effective() {

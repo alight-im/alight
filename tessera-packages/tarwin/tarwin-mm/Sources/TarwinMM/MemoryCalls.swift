@@ -61,6 +61,9 @@ public protocol MemoryCallContext: AnyObject {
   /// the caller's process composition; only the serialized memory worker
   /// may mutate it, which is exactly where these calls execute.
   func withCallerSpace<R>(_ body: (borrowing UserAddressSpace) -> R) -> R
+  /// Check every process address space, not only the caller's, before
+  /// truncating an object that may have been shared.
+  func objectRangeIsMapped(_ object: MemoryObjectHandle, offset: UInt64, length: UInt64) -> Bool
   /// The serialized memory composition state.
   var memory: MemoryComposition { get }
 }
@@ -515,9 +518,7 @@ public struct MemorySyncCalls<C: MemoryCallContext>: CallProvider {
       else { return memoryCallError(1) }
       let oldBytes = UInt64(info.pages) * pageSize
       if size < oldBytes {
-        let busy = self.context.withCallerSpace {
-          $0.objectRangeIsMapped(object, offset: size, length: oldBytes - size)
-        }
+        let busy = self.context.objectRangeIsMapped(object, offset: size, length: oldBytes - size)
         guard !busy else { return memoryCallError(22) }
       }
       return self.context.memory.objects.resize(object, pages: Int(pages))

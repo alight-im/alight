@@ -185,6 +185,69 @@ final class MpPipeTests: XCTestCase {
     XCTAssertFalse(pipe.write([1][...]))
   }
 
+  func testInboundFastcloseResetsAllSubflowsAndRetriesBackpressure() {
+    guard var first = openExternal(), var second = openExternal() else {
+      return XCTFail("no connection")
+    }
+    var pipe = makePipe()
+    pipe.addSubflow(1, mss: 1000, first: true)
+    pipe.addSubflow(2, mss: 1000)
+    XCTAssertTrue(pipe.write([1, 2, 3]))
+    feedControl(&first, body: MpFastClose(receiverKey: clientKey).encode(), at: 5)
+    pipe.input(subflow: 1, connection: &first)
+    XCTAssertTrue(pipe.fastClosed)
+    var rejected: [[UInt8]] = []
+    _ = pipe.service(subflow: 1, connection: &first, at: 6, limit: 1000) {
+      rejected.append($0)
+      return false
+    }
+    XCTAssertEqual(first.state, .established)
+    XCTAssertEqual(rejected.count, 1)
+    XCTAssertTrue(tcpSegment(rejected[0])!.flags & 4 != 0)
+    var sent: [[UInt8]] = []
+    _ = pipe.service(subflow: 2, connection: &second, at: 7, limit: 1000) {
+      sent.append($0)
+      return true
+    }
+    _ = pipe.service(subflow: 1, connection: &first, at: 7, limit: 1000) {
+      sent.append($0)
+      return true
+    }
+    XCTAssertEqual(sent.count, 2)
+    XCTAssertTrue(sent.allSatisfy { tcpSegment($0)!.flags & 4 != 0 })
+    XCTAssertEqual(first.state, .reset)
+    XCTAssertEqual(second.state, .reset)
+  }
+
+  func testInboundFastcloseOnTcpResetClosesSession() {
+    for valid in [false, true] {
+      guard var first = openExternal(), var second = openExternal() else {
+        return XCTFail("no connection")
+      }
+      var pipe = makePipe()
+      pipe.addSubflow(1, mss: 1000, first: true)
+      pipe.addSubflow(2, mss: 1000)
+      let body = MpFastClose(receiverKey: valid ? clientKey : 0xdead_beef).encode()
+      var options: [UInt8] = [30, UInt8(2 + body.count)] + body
+      while options.count % 4 != 0 { options.append(1) }
+      let reset = tcpSegment(wire(71, [], flags: 4, options: options))!
+      XCTAssertTrue(first.input(reset, at: 5) { _ in true })
+      pipe.input(subflow: 1, connection: &first)
+      XCTAssertEqual(pipe.fastClosed, valid)
+      XCTAssertEqual(pipe.drainControl().contains(.fastClose), valid)
+      if valid {
+        var frames: [[UInt8]] = []
+        _ = pipe.service(subflow: 2, connection: &second, at: 6, limit: 1000) {
+          frames.append($0)
+          return true
+        }
+        XCTAssertEqual(second.state, .reset)
+        XCTAssertEqual(frames.count, 1)
+        XCTAssertTrue(tcpSegment(frames[0])!.flags & 4 != 0)
+      }
+    }
+  }
+
   func testInboundFastcloseForgedKeyDropped() {
     guard var c = openExternal() else { return XCTFail("no connection") }
     var pipe = makePipe()

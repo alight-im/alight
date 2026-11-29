@@ -187,6 +187,20 @@ public struct SchedulerHeart<Machine: SchedulerMachine>: ~Copyable {
     cpu.serviceTime(id, now: now)
   }
 
+  public mutating func canReclassify(_ id: UInt64, qos: UInt8, now: UInt64) -> Bool {
+    cpu.canReclassify(id, qos: qos, now: now)
+  }
+
+  /// Preflight and commit must share the scheduler lock and timestamp.
+  public mutating func canReclassifyDeadline(
+    _ id: UInt64, budget: UInt64, period: UInt64, deadline: UInt64, now: UInt64,
+    jobUsedPpb: UInt64, jobLimitPpb: UInt64, entitled: Bool
+  ) -> Bool {
+    cpu.canReclassifyDeadline(
+      id, budget: budget, period: period, deadline: deadline, now: now,
+      jobUsedPpb: jobUsedPpb, jobLimitPpb: jobLimitPpb, entitled: entitled)
+  }
+
   /// Base-class mutation never dispatches on its own: selection observes the
   /// new class at the next natural decision point, exactly like a priority
   /// change arriving between quanta.

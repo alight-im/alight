@@ -214,11 +214,8 @@ extension CallContext: ThreadSpawnContext {
     // the same value. A separate counter would silently disconnect every one
     // of those paths from the object lane.
     let threadID = koid
-    let dispatchKey = DispatchKey(qos: UInt8(qos), readySince: 0, virtualStart: 0,
-      virtualDeadline: 0, classVirtualTime: 0, absoluteDeadline: 0, remainingBudget: 0,
-      threadId: threadID)
     let taskPolicy: (kind: UInt32, periodNanos: UInt64, computationNanos: UInt64)
-    switch hostedSchedulingPolicy(dispatchKey) {
+    switch hostedThreadSchedulingPolicy(qos, threadID: threadID) {
     case .interactive: taskPolicy = (0, 0, 0)
     case .realtime(let period, let computation): taskPolicy = (1, period, computation)
     case .default: taskPolicy = (2, 0, 0)

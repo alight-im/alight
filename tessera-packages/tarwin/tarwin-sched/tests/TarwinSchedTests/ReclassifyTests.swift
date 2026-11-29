@@ -5,6 +5,33 @@ import XCTest
 /// reservation total repaid exactly, admission failure atomic, and runnable
 /// threads arming their first budget in place.
 final class ReclassifyTests: XCTestCase {
+  func testPreflightMatchesAdmissionWithoutChangingReservations() {
+    var cpu = BootstrapCPU(now: 0, identity: 1)
+    XCTAssertTrue(cpu.create(id: 1, qos: SchedClass.normal))
+    XCTAssertTrue(cpu.wake(1, now: 0))
+    XCTAssertTrue(cpu.canReclassify(1, qos: SchedClass.utility, now: 0))
+    XCTAssertFalse(cpu.canReclassify(99, qos: SchedClass.utility, now: 0))
+    XCTAssertFalse(cpu.canReclassify(1, qos: SchedClass.deadline, now: 0))
+    XCTAssertFalse(cpu.canReclassifyDeadline(
+      1, budget: 950, period: 1_000, deadline: 1_000, now: 0,
+      jobUsedPpb: 0, jobLimitPpb: 1_000_000_000, entitled: true))
+    XCTAssertEqual(cpu.deadlineUsedPpb, 0)
+    XCTAssertTrue(cpu.canReclassifyDeadline(
+      1, budget: 400, period: 1_000, deadline: 1_000, now: 0,
+      jobUsedPpb: 0, jobLimitPpb: 500_000_000, entitled: true))
+    XCTAssertEqual(cpu.deadlineUsedPpb, 0)
+    XCTAssertTrue(cpu.reclassifyDeadline(
+      1, budget: 400, period: 1_000, deadline: 1_000, now: 0,
+      jobUsedPpb: 0, jobLimitPpb: 500_000_000, entitled: true))
+    XCTAssertTrue(cpu.canReclassifyDeadline(
+      1, budget: 300, period: 1_000, deadline: 1_000, now: 0,
+      jobUsedPpb: 100_000_000, jobLimitPpb: 500_000_000, entitled: true))
+    XCTAssertFalse(cpu.canReclassifyDeadline(
+      1, budget: 450, period: 1_000, deadline: 1_000, now: 0,
+      jobUsedPpb: 100_000_000, jobLimitPpb: 500_000_000, entitled: true))
+    XCTAssertEqual(cpu.deadlineUsedPpb, 400_000_000)
+  }
+
   func testDeadlineAdmissionOutranksInteractiveAndRepaysOnRevocation() throws {
     var cpu = BootstrapCPU(now: 0, identity: 1)
     XCTAssertTrue(cpu.create(id: 1, qos: SchedClass.interactive))
