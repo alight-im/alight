@@ -179,6 +179,9 @@ final class Rig {
     collect(driver.service())
     let serviced = try controller.service().get()
     _ = host.deliver(serviced.completions)
+    for event in serviced.events {
+      if case .wokeUp(let slot) = event { host.wokeUp(slot: slot) }
+    }
     _ = host.pump(session)
     collect(driver.service())
     model.advance(microseconds: 125)

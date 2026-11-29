@@ -79,8 +79,8 @@ public final class UsbBluetoothDriver {
   /// generic class driver, which a vendor's driver (one that loads the
   /// controller's firmware, say) outranks. A device that is nothing but a
   /// controller is matched as a device, a controller inside a composite
-  /// device by its interface. It declares no wake event: nothing here arms
-  /// the controller's remote wakeup.
+  /// device by its interface. A controller asking for attention can wake
+  /// the system where its configuration advertises remote wakeup.
   public static let manifestEntry = DriverManifestEntry(
     name: "UsbBluetooth", executable: "UsbBluetooth.Main",
     matchDictionaries: [
@@ -98,7 +98,7 @@ public final class UsbBluetoothDriver {
         ], score: 400)!,
     ],
     familiesOffered: [BluetoothFamily.familyName], familiesUsed: [UsbDeviceFamily.familyName],
-    power: DriverPowerCapabilities(runtimeIdleMilliseconds: 0, wakeEvents: []))
+    power: DriverPowerCapabilities(runtimeIdleMilliseconds: 0, wakeEvents: ["bluetooth"]))
 
   public let function: UsbBluetoothFunction
   public let configuration: UsbBluetoothConfiguration
@@ -337,6 +337,14 @@ public final class UsbBluetoothDriver {
   private func handle(_ completion: UsbRingCompletion, _ result: inout UsbBluetoothService) {
     if completion.operation == UsbRingOperation.wokeUp.rawValue, completion.tag == 0 {
       result.events.append(.wokeUp)
+      // The USB core has already brought the device back: the transfers
+      // suspend took off the bus belong there again at once. Completions
+      // arrive ahead of it, so every cancellation the suspend caused has
+      // been accounted for when this event arrives.
+      if state == .suspended {
+        state = .running
+        submitIdle()
+      }
       return
     }
     if completion.status == .deviceRemoved { return fail(.deviceRemoved, &result) }
