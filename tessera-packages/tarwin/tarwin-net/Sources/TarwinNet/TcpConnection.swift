@@ -459,7 +459,8 @@ public struct TcpConnection: ~Copyable {
   /// assignments by this so writes always consume their full slice —
   /// partial writes corrupt DSS mapping bindings.
   public var writableBytes: Int {
-    guard joinCanSend, !mpJoinRejectPending, !writeShut, output.isEmpty,
+    guard joinCanSend, !mpJoinRejectPending, !multipathProtocolResetPending,
+      !writeShut, output.isEmpty,
       state == .established || state == .closeWait,
       deferred == nil, !retransmitNeeded
     else { return 0 }
@@ -479,7 +480,7 @@ public struct TcpConnection: ~Copyable {
       if best == nil || t < best! { best = t }
     }
     if state == .timeWait { consider(expires) }
-    if mpJoinRejectPending { consider(clock) }
+    if mpJoinRejectPending || multipathProtocolResetPending { consider(clock) }
     if joinReplyPending { consider(clock) }
     switch joinConfirmation {
     case .proofOwed: consider(clock)
@@ -532,6 +533,7 @@ public struct TcpConnection: ~Copyable {
     persist = nil
     ackPending = false
     mpJoinRejectPending = false
+    multipathProtocolResetPending = false
     joinConfirmation = .inactive
     joinReplyPending = false
     una = next
@@ -721,7 +723,14 @@ public struct TcpConnection: ~Copyable {
       mpControlEvents.append((subtype: opt.subtype, body: Array(opt.body)))
     }
     guard let mp = p.options.multipath.first(where: { $0.subtype == 2 }) else { return }
-    guard let dss = DssOption.decode(mp.body, checksumNegotiated: mpChecksum) else { return }
+    guard let dss = DssOption.decode(mp.body, checksumNegotiated: mpChecksum) else {
+      if let wrong = DssOption.decode(mp.body, checksumNegotiated: !mpChecksum),
+        wrong.dataSequence != nil
+      {
+        multipathProtocolResetPending = true
+      }
+      return
+    }
     // RFC 8684 §3.3.1: a checksum mismatch means middlebox corruption —
     // the mapping must not ingest, and the failure surfaces for the
     // session's fallback machine. The peer never gets a data ack for
@@ -907,6 +916,9 @@ public struct TcpConnection: ~Copyable {
   /// No later payload on this subflow is trustworthy after a checksum
   /// failure; fallback or subflow teardown must settle it first.
   private var mpChecksumFailed = false
+  /// The peer supplied or omitted a DSS checksum contrary to negotiation.
+  /// No subsequent data may be accepted before the required RST is sent.
+  private(set) var multipathProtocolResetPending = false
   /// Drain checksum failure positions for the session integrity machine.
   mutating func drainMultipathChecksumFailures() -> [UInt64] {
     let out = mpChecksumFailures
@@ -930,7 +942,7 @@ public struct TcpConnection: ~Copyable {
   /// stays open at TCP level — composition closes it; the option is the
   /// multipath-level teardown signal, not a TCP reset.
   mutating func sendTcpRst(transient: Bool, reason: UInt8, at now: UInt64, emit: ([UInt8]) -> Bool) -> Bool {
-    guard mpSendIdsn != 0 else { return false }
+    guard mpSendIdsn != 0, !multipathProtocolResetPending else { return false }
     let body = MpTcpRst(transient: transient, reason: reason).encode()
     var opts: [UInt8] = [30, UInt8(2 + body.count)] + body
     while opts.count % 4 != 0 { opts.append(1) }
@@ -945,7 +957,7 @@ public struct TcpConnection: ~Copyable {
   /// body must be the fully encoded subtype content (first octet carries
   /// the subtype nibble); composition uses the per-option encoders.
   mutating func sendMultipathControl(body: [UInt8], emit: ([UInt8]) -> Bool) -> Bool {
-    guard mpSendIdsn != 0, body.count + 2 <= 36 else { return false }
+    guard mpSendIdsn != 0, !multipathProtocolResetPending, body.count + 2 <= 36 else { return false }
     var opts: [UInt8] = [30, UInt8(2 + body.count)] + body
     while opts.count % 4 != 0 { opts.append(1) }
     let ack = rx.acknowledgement
@@ -958,7 +970,7 @@ public struct TcpConnection: ~Copyable {
   mutating func sendMultipathFail(
     dataSequence: UInt64, at now: UInt64, emit: ([UInt8]) -> Bool
   ) -> Bool {
-    guard mpSendIdsn != 0, stamp(now) else { return false }
+    guard mpSendIdsn != 0, !multipathProtocolResetPending, stamp(now) else { return false }
     let body = MpFail(dataSequence: dataSequence).encode()
     var options: [UInt8] = [30, UInt8(2 + body.count)] + body
     while options.count % 4 != 0 { options.append(1) }
@@ -998,9 +1010,9 @@ public struct TcpConnection: ~Copyable {
     return true
   }
 
-  /// Close a subflow whose MPTCP options are being stripped.
-  mutating func resetForMiddleboxInterference(
-    at now: UInt64, emit: ([UInt8]) -> Bool
+  /// Publish a permanent MPTCP-specific subflow reset before teardown.
+  mutating func resetForMultipathError(
+    reason: UInt8, at now: UInt64, emit: ([UInt8]) -> Bool
   ) -> Bool {
     guard mpSendIdsn != 0 else { return false }
     switch state {
@@ -1011,7 +1023,7 @@ public struct TcpConnection: ~Copyable {
       break
     }
     guard stamp(now) else { return false }
-    let body = MpTcpRst(transient: false, reason: 6).encode()
+    let body = MpTcpRst(transient: false, reason: reason).encode()
     var options: [UInt8] = [30, UInt8(2 + body.count)] + body
     while options.count % 4 != 0 { options.append(1) }
     let ack = rx.acknowledgement
@@ -1198,7 +1210,8 @@ public struct TcpConnection: ~Copyable {
   public mutating func write(_ bytes: ArraySlice<UInt8>, at now: UInt64, emit: ([UInt8]) -> Bool)
     -> Int
   {
-    guard joinCanSend, !mpJoinRejectPending, !writeShut, output.isEmpty,
+    guard joinCanSend, !mpJoinRejectPending, !multipathProtocolResetPending,
+      !writeShut, output.isEmpty,
       state == .established || state == .closeWait,
       deferred == nil, !retransmitNeeded, stamp(now)
     else { return 0 }
@@ -1219,7 +1232,8 @@ public struct TcpConnection: ~Copyable {
       corkUntil = nil
       return false
     }
-    guard joinCanSend, !mpJoinRejectPending, state == .established || state == .closeWait,
+    guard joinCanSend, !mpJoinRejectPending, !multipathProtocolResetPending,
+      state == .established || state == .closeWait,
       deferred == nil, stamp(now)
     else { return false }
     if peerWindow == 0 {
@@ -1493,7 +1507,7 @@ public struct TcpConnection: ~Copyable {
     // ordinary sequence space; the pointer itself is advisory-only and the
     // wire codec does not even surface it.
     guard p.flags & 0x10 == 0x10 else { return false }
-    if joinProofOwed || mpJoinRejectPending { return true }
+    if joinProofOwed || mpJoinRejectPending || multipathProtocolResetPending { return true }
     // RFC 9768 §3.2: every CE-marked Acceptable segment counts, control
     // packets and retransmissions included. SYN-bearing segments returned
     // above, so everything reaching here is countable.
@@ -1529,6 +1543,7 @@ public struct TcpConnection: ~Copyable {
       recentAt = now
     }
     if !mpChecksumFailed || len == 0 { inputDss(p) }
+    if multipathProtocolResetPending { return true }
     // Fallback detection facts (RFC 8684 §3.7): an acknowledgment of new
     // data that carried no DSS is evidence of a middlebox stripping
     // options — but only the session composition can judge, so the facts
@@ -1854,7 +1869,7 @@ public struct TcpConnection: ~Copyable {
   }
   var outputRoom: Int {
     // Once publication starts, drain this backing store before extending it.
-    joinCanSend && !mpJoinRejectPending && output.startIndex == 0
+    joinCanSend && !mpJoinRejectPending && !multipathProtocolResetPending && output.startIndex == 0
       ? max(0, outputLimit - output.count) : 0
   }
   /// Called only at send commit under the stream lock. No transport callback
@@ -1890,6 +1905,9 @@ public struct TcpConnection: ~Copyable {
       guard emit(frame) else { return false }
       abort()
       return true
+    }
+    if multipathProtocolResetPending {
+      return resetForMultipathError(reason: 1, at: now, emit: emit)
     }
     if joinProofOwed {
       guard publish(next, 16, [], emit) else { return false }

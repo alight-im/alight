@@ -102,7 +102,7 @@ private struct SequencePort: TpmPort {
 
 @available(macOS 26, *)
 @Test func coldPCRReadRequiresTheRequestedBankIndexAndDigest() {
-  for index: UInt8 in [8, 9, 10] {
+  for index: UInt8 in [8, 9, 10, 11, 12] {
     for fault in [0, 8, 12] {
       var port = SequencePort(fault: fault, pcrMask: 1 << (index - 8))
       let match = matchesBootPCR(&port, index: index, expected: .init(repeating: 0x3c))
@@ -111,7 +111,7 @@ private struct SequencePort: TpmPort {
     }
   }
   var port = SequencePort(fault: 0)
-  for index: UInt8 in [0, 7, 11, 255] {
+  for index: UInt8 in [0, 7, 13, 255] {
     #expect(!matchesBootPCR(&port, index: index, expected: .init(repeating: 0)))
   }
   port.bytes = Array(repeating: 0, count: 61)

@@ -45,6 +45,8 @@ public struct MpPipe {
   private var failAcks: [UInt64: UInt64] = [:]
   /// Joined subflows awaiting a middlebox-interference reset.
   private var interferenceResets: Set<UInt64> = []
+  /// Subflows that violated the negotiated DSS checksum format.
+  private var protocolResets: Set<UInt64> = []
   /// Live subflows still owing a TCP RST after a peer's MP_FASTCLOSE.
   private var fastCloseResets: Set<UInt64> = []
   /// Subflows still owing the locally initiated MP_FASTCLOSE RST.
@@ -96,6 +98,7 @@ public struct MpPipe {
     failResets.removeValue(forKey: id)
     failAcks.removeValue(forKey: id)
     interferenceResets.remove(id)
+    protocolResets.remove(id)
     fastCloseResets.remove(id)
     outboundFastCloseResets.remove(id)
     scheduler.removeSubflow(id)
@@ -109,6 +112,7 @@ public struct MpPipe {
   public func isBackup(_ id: UInt64) -> Bool { scheduler.isBackup(id) }
   func hasPendingControl(_ id: UInt64) -> Bool {
     failResets[id] != nil || failAcks[id] != nil || interferenceResets.contains(id)
+      || protocolResets.contains(id)
       || fastCloseResets.contains(id)
       || outboundFastCloseResets.contains(id)
   }
@@ -187,6 +191,11 @@ public struct MpPipe {
       removeSubflow(id)
       return 0
     }
+    if protocolResets.contains(id) {
+      guard connection.resetForMultipathError(reason: 1, at: now, emit: emit) else { return 0 }
+      removeSubflow(id)
+      return 0
+    }
     if let failure = failResets[id] {
       guard connection.resetWithMultipathFail(dataSequence: failure, at: now, emit: emit)
       else { return 0 }
@@ -196,7 +205,7 @@ public struct MpPipe {
       return 0
     }
     if interferenceResets.contains(id) {
-      guard connection.resetForMiddleboxInterference(at: now, emit: emit) else { return 0 }
+      guard connection.resetForMultipathError(reason: 6, at: now, emit: emit) else { return 0 }
       removeSubflow(id)
       return 0
     }
@@ -263,6 +272,25 @@ public struct MpPipe {
   /// Call after every `connection.input` on a session subflow.
   public mutating func input(subflow id: UInt64, connection: inout TcpConnection) {
     if fastClosed {
+      _ = connection.drainMultipathInbound()
+      _ = connection.drainMultipathControl()
+      _ = connection.drainMultipathChecksumFailures()
+      _ = connection.drainMultipathAckFacts()
+      _ = connection.drainMultipathDataAckCandidates()
+      _ = connection.drainTcpRst()
+      _ = connection.drainMultipathSubflowAcked()
+      return
+    }
+    if connection.multipathProtocolResetPending {
+      if protocolResets.insert(id).inserted {
+        controlEvents.append(.subflowReset(id: id, transient: false, reason: 1))
+        pending.removeValue(forKey: id)
+        failAcks.removeValue(forKey: id)
+        failResets.removeValue(forKey: id)
+        interferenceResets.remove(id)
+        scheduler.removeSubflow(id)
+        scheduler.subflowFailed(id)
+      }
       _ = connection.drainMultipathInbound()
       _ = connection.drainMultipathControl()
       _ = connection.drainMultipathChecksumFailures()
