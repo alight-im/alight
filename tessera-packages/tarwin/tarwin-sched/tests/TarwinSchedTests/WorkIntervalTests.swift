@@ -2,6 +2,28 @@ import TarwinSched
 import XCTest
 
 final class WorkIntervalTests: XCTestCase {
+  func testIdleEntryMustFitPredictionButNotWakeTolerance() {
+    let states = [
+      IdleState(power: 2, entryLatency: 1, exitLatency: 25, targetResidency: 0),
+      IdleState(power: 1, entryLatency: 80, exitLatency: 20, targetResidency: 0),
+    ]
+    states.withUnsafeBufferPointer {
+      XCTAssertEqual(selectIdleState($0, predictedIdleNS: 100, wakeLatencyToleranceNS: 20), 1)
+      XCTAssertNil(selectIdleState($0, predictedIdleNS: 50, wakeLatencyToleranceNS: 20))
+      XCTAssertNil(selectIdleState($0, predictedIdleNS: 100, wakeLatencyToleranceNS: 19))
+    }
+  }
+
+  func testEqualPowerIdleStatesPreferLowerExitLatency() {
+    let states = [
+      IdleState(power: 1, entryLatency: 1, exitLatency: 10, targetResidency: 0),
+      IdleState(power: 1, entryLatency: 20, exitLatency: 5, targetResidency: 0),
+    ]
+    states.withUnsafeBufferPointer {
+      XCTAssertEqual(selectIdleState($0, predictedIdleNS: 100, wakeLatencyToleranceNS: 10), 1)
+    }
+  }
+
   func testIdleLatencyOverflowCannotPassMaximumTolerance() {
     let states = [
       IdleState(power: 2, entryLatency: .max, exitLatency: 0, targetResidency: 0),

@@ -25,12 +25,54 @@ final class MpSessionTests: XCTestCase {
     XCTAssertNil(lookup(0))
   }
 
-  func testJoinInitiatorMintsDistinctNoncesAndIds() {
+  func testJoinInitiatorReusesAddressIdButMintsFreshNonces() {
     var s = MpSession(role: .initiator, localKey: clientKey, peerKey: serverKey, entropy: 42)
-    guard let a = s.joinInitiator(), let b = s.joinInitiator()
+    let initial: [UInt8] = [192, 0, 2, 1]
+    let other: [UInt8] = [192, 0, 2, 2]
+    XCTAssertTrue(s.setInitialLocalAddress(initial))
+    guard let a = s.joinInitiator(localAddress: initial),
+      let b = s.joinInitiator(localAddress: initial),
+      let c = s.joinInitiator(localAddress: other),
+      let d = s.joinInitiator(localAddress: other)
     else { return XCTFail("no join nonce") }
-    XCTAssertNotEqual(a.addressId, b.addressId)
+    XCTAssertEqual(a.addressId, 0)
+    XCTAssertEqual(b.addressId, 0)
+    XCTAssertEqual(c.addressId, 1)
+    XCTAssertEqual(d.addressId, 1)
     XCTAssertNotEqual(a.handshake.synOptionBody(), b.handshake.synOptionBody())
+    guard let responder = s.joinParameters(localAddress: other),
+      let initiator = MpJoin.decode(c.handshake.synOptionBody()[...])
+    else { return XCTFail("no responder nonce") }
+    XCTAssertEqual(responder.addressId, 1)
+    XCTAssertNotEqual(responder.nonce, initiator.senderNonce)
+  }
+
+  func testAddressIdsDoNotWrapOrReplaceInitialAddress() {
+    var session = MpSession(role: .initiator, localKey: clientKey, peerKey: serverKey, entropy: 42)
+    let initial: [UInt8] = [198, 51, 100, 1]
+    XCTAssertNil(session.joinInitiator(localAddress: initial))
+    XCTAssertTrue(session.setInitialLocalAddress(initial))
+    XCTAssertFalse(session.setInitialLocalAddress([198, 51, 100, 2]))
+    for index in 1...255 {
+      let address = [UInt8(192), 0, 2, UInt8(index)]
+      guard let join = session.joinInitiator(localAddress: address)
+      else { return XCTFail("address ID exhausted early") }
+      XCTAssertEqual(join.addressId, UInt8(index))
+    }
+    XCTAssertNil(session.joinInitiator(localAddress: [203, 0, 113, 1]))
+    XCTAssertEqual(session.joinInitiator(localAddress: initial)?.addressId, 0)
+  }
+
+  func testAdvertisedIdsAreReusedByJoins() {
+    var session = MpSession(role: .initiator, localKey: clientKey, peerKey: serverKey, entropy: 42)
+    let first: [UInt8] = [192, 0, 2, 1]
+    let advertised: [UInt8] = [192, 0, 2, 2]
+    XCTAssertTrue(session.setInitialLocalAddress(first))
+    XCTAssertTrue(session.reserveLocalAddress(advertised, id: 3))
+    XCTAssertFalse(session.reserveLocalAddress([192, 0, 2, 3], id: 3))
+    XCTAssertFalse(session.reserveLocalAddress(advertised, id: 4))
+    XCTAssertEqual(session.joinInitiator(localAddress: advertised)?.addressId, 3)
+    XCTAssertEqual(session.joinInitiator(localAddress: [192, 0, 2, 3])?.addressId, 1)
   }
 
   func testJoinNonceUsesKeyedPrfAndNeverRepeats() {
@@ -51,9 +93,11 @@ final class MpSessionTests: XCTestCase {
     // the server session answers what the client session's initiator mints
     var client = MpSession(role: .initiator, localKey: clientKey, peerKey: serverKey, entropy: 1)
     let server = MpSession(role: .responder, localKey: serverKey, peerKey: clientKey, entropy: 2)
+    let address: [UInt8] = [192, 0, 2, 1]
+    XCTAssertTrue(client.setInitialLocalAddress(address))
     guard let (initiator, _) = ({
       var c = client
-      return c.joinInitiator()
+      return c.joinInitiator(localAddress: address)
     }()) else { return XCTFail("no join nonce") }
     var initiatorMachine = initiator
     // passive side: registry lookup resolves, responder validates

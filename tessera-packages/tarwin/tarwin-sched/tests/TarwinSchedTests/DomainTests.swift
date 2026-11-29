@@ -78,9 +78,12 @@ final class TarwinSchedTests: XCTestCase {
     }, 1)
     XCTAssertEqual(idleStates.withUnsafeBufferPointer {
       selectIdleState($0, predictedIdleNS: 800, wakeLatencyToleranceNS: 100)
+    }, 1)
+    XCTAssertEqual(idleStates.withUnsafeBufferPointer {
+      selectIdleState($0, predictedIdleNS: 800, wakeLatencyToleranceNS: 20)
     }, 0)
     XCTAssertNil(idleStates.withUnsafeBufferPointer {
-      selectIdleState($0, predictedIdleNS: 800, wakeLatencyToleranceNS: 20)
+      selectIdleState($0, predictedIdleNS: 800, wakeLatencyToleranceNS: 19)
     })
 
     let queues = [

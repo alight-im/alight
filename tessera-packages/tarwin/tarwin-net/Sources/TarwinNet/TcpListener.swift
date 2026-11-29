@@ -107,6 +107,9 @@ public struct TcpListener: ~Copyable {
   /// token/key consistency itself.
   private let multipathJoin:
     (lookup: (UInt32) -> (localKey: UInt64, peerKey: UInt64)?, nonce: () -> UInt32, addressId: UInt8)?
+  /// Worker composition can issue nonce and address ID from the matched
+  /// session. Without it, the supplied join policy owns both values.
+  private let multipathJoinParameters: ((UInt32, [UInt8]) -> (nonce: UInt32, addressId: UInt8)?)?
   public init?(
     serverEntitled: Bool, local: [UInt8], port: UInt16, interface: UInt64, epoch: UInt64,
     backlog: Int, receiveBytes: Int, control: TcpControlLaw = .bbr,
@@ -114,7 +117,8 @@ public struct TcpListener: ~Copyable {
     multipathKeys: (() -> UInt64)? = nil,
     multipathJoin: (
       lookup: (UInt32) -> (localKey: UInt64, peerKey: UInt64)?, nonce: () -> UInt32, addressId: UInt8
-    )? = nil
+    )? = nil,
+    multipathJoinParameters: ((UInt32, [UInt8]) -> (nonce: UInt32, addressId: UInt8)?)? = nil
   ) {
     guard serverEntitled, local.count == 4 || local.count == 16, port != 0, interface != 0,
       epoch != 0,
@@ -130,6 +134,7 @@ public struct TcpListener: ~Copyable {
     self.fastOpen = fastOpen
     self.multipathKeys = multipathKeys
     self.multipathJoin = multipathJoin
+    self.multipathJoinParameters = multipathJoinParameters
     entries.reserveCapacity(backlog)
   }
   public mutating func close() {
@@ -250,9 +255,21 @@ public struct TcpListener: ~Copyable {
           path: path, sequence: 0, acknowledgment: p.sequence &+ 1 &+ UInt32(p.payload.count),
           flags: 20, now: now, emit: emit)
       }
+      guard pending < limit else { return .full }
+      let parameters: (nonce: UInt32, addressId: UInt8)
+      if let resolve = multipathJoinParameters {
+        guard let issued = resolve(token, path.local) else {
+          return rejectJoin(
+            path: path, sequence: 0, acknowledgment: p.sequence &+ 1 &+ UInt32(p.payload.count),
+            flags: 20, now: now, emit: emit)
+        }
+        parameters = issued
+      } else {
+        parameters = (join.nonce(), join.addressId)
+      }
       var jr = MpJoinResponder(
-        localKey: keys.localKey, peerKey: keys.peerKey, nonce: join.nonce(),
-        addressId: join.addressId)
+        localKey: keys.localKey, peerKey: keys.peerKey, nonce: parameters.nonce,
+        addressId: parameters.addressId)
       jr.receiveSyn(body[...])
       guard jr.outcome != .failed else {
         return rejectJoin(

@@ -89,9 +89,13 @@ quiet-time policy across worker generations remains a composition concern.
    live session tokens, refuses collisions, and attaches without creating
    a second accepted endpoint; a session lost during the handshake gets a
    retryable reset. Generating a replacement key on a token collision
-   remains open. Active MP_JOIN nonces use a keyed SHA-256 PRF and refuse
-   reuse within a session; passive listener nonces still need collision
-   tracking. A backpressured
+   remains open. Worker-managed MP_JOIN handshakes use session-scoped,
+   single-use PRF nonces on both sides and stable source-address IDs;
+   the initial address has ID zero, ADD_ADDR uses the same local bindings,
+   and exhaustion rejects new addresses. IDs remain reserved after
+   REMOVE_ADDR; peer address-ID tracking and removal handling remain open.
+   Lower-level listeners with custom join policy must supply their
+   own nonce and address-ID discipline. A backpressured
    mapping arms a retry deadline; if its unpublished slice no longer fits
    the window or MSS, the scheduler shortens it and returns the tail and
    DATA_FIN for later assignment. DSS option space is reserved inside the

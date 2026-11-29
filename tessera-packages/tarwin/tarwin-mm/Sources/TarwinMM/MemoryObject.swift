@@ -67,6 +67,8 @@ public struct MemoryObjectPage {
   fileprivate var leasePhysical: UInt64 = 0
   fileprivate var leaseDirty = false
   fileprivate var leaseWritable = false
+  /// A private file page explicitly reset to zero rather than the file.
+  fileprivate var privateZero = false
   /// Pin count belonging to this object entry. For a shared-slice alias the
   /// count belongs to the slice; the backing lease or frame carries the total.
   fileprivate var filePins: UInt64 = 0
@@ -902,7 +904,9 @@ public struct MemoryObjectSpace: ~Copyable {
       guard entries[entry].compressed == nil, entries[entry].swapSlot < 0 else { return nil }
       // File holes are file-cache content; zero-filling one would fabricate
       // file data. They become resident only through a pager lease.
-      guard !fileBacked(backingObject), entries[entry].fileLease == 0 else { return nil }
+      guard (!fileBacked(backingObject) || entries[entry].privateZero),
+        entries[entry].fileLease == 0
+      else { return nil }
       if objects[backingObject].kind == .contiguous {
         // Volatile contiguous discard is whole-object. Rematerialization must
         // therefore allocate one fresh run; partially filling holes would
@@ -1228,7 +1232,7 @@ public struct MemoryObjectSpace: ~Copyable {
           nonceScratch: nonceScratch)
         else { return false }
       } else if entry.fileLease != 0
-        || (entry.page < 0 && fileBacked(backingObject))
+        || (entry.page < 0 && fileBacked(backingObject) && !entry.privateZero)
       {
         // File holes restore through the pager, never through zero-fill. A
         // clone write restores into a private copy rather than the cache.
@@ -1293,7 +1297,9 @@ public struct MemoryObjectSpace: ~Copyable {
       guard let location = backingLocation(object, page: page) else { return true }
       guard fileBacked(location.object) else { continue }
       let entry = entries[location.index]
-      if entry.page < 0, entry.compressed == nil, entry.swapSlot < 0, entry.fileLease == 0 {
+      if entry.page < 0, entry.compressed == nil, entry.swapSlot < 0,
+        entry.fileLease == 0, !entry.privateZero
+      {
         return true
       }
     }
@@ -1924,7 +1930,7 @@ public struct MemoryObjectSpace: ~Copyable {
     if entry.swapSlot >= 0 { return .swapped }
     if entry.fileLease != 0 { return .resident }
     guard entry.page >= 0 else {
-      return fileBacked(location.object) ? .file : .demandZero
+      return fileBacked(location.object) && !entry.privateZero ? .file : .demandZero
     }
     return pages[entry.page].references > 1 ? .copyOnWrite : .resident
   }
@@ -2013,7 +2019,9 @@ public struct MemoryObjectSpace: ~Copyable {
       }
       // A file hole without a lease is file content, not a demand-zero hole;
       // materializing it would silently fabricate zeros over the file.
-      if fileBacked(backingObject), entries[entryIndex].page < 0 { return false }
+      if fileBacked(backingObject), entries[entryIndex].page < 0,
+        !entries[entryIndex].privateZero
+      { return false }
       guard let page = materialize(backingObject, page: backingPage) else { return false }
       pagePointer(page).advanced(by: interior).copyMemory(from: input.baseAddress! + index, byteCount: amount)
       if amount != 0 { pages[page].dirty = true }
@@ -2283,7 +2291,7 @@ public struct MemoryObjectSpace: ~Copyable {
       // This entry point has no pool or swap provider with which to restore
       // nonresident data; claiming success would violate commit's guarantee.
       guard entry.compressed == nil, entry.swapSlot < 0 else { return false }
-      if fileBacked(location.object) {
+      if fileBacked(location.object) && !entry.privateZero {
         guard entry.page >= 0 || entry.fileLease != 0 else { return false }
         continue
       }
@@ -2321,6 +2329,12 @@ public struct MemoryObjectSpace: ~Copyable {
     return true
   }
 
+  private func decommittedPage(_ object: Int) -> MemoryObjectPage {
+    var entry = MemoryObjectPage()
+    entry.privateZero = objects[object].kind == .clone && fileBacked(object)
+    return entry
+  }
+
   public borrowing func decommit(
     _ handle: MemoryObjectHandle, pageRange: Range<Int>,
     unpinFilePage: FilePageUnpin? = nil
@@ -2332,7 +2346,8 @@ public struct MemoryObjectSpace: ~Copyable {
     else { return false }
     for page in pageRange {
       guard let location = backingLocation(object, page: page),
-        objects[location.object].kind != .contiguous, objects[location.object].kind != .physical
+        objects[location.object].kind != .contiguous, objects[location.object].kind != .physical,
+        objects[location.object].kind != .file
       else { return false }
       let entry = location.index
       if entries[entry].compressed != nil || entries[entry].swapSlot >= 0 { return false }
@@ -2344,7 +2359,7 @@ public struct MemoryObjectSpace: ~Copyable {
       guard let location = backingLocation(object, page: page) else { return false }
       let entry = location.index
       if entries[entry].page >= 0 { releasePage(entries[entry].page) }
-      entries[entry] = MemoryObjectPage()
+      entries[entry] = decommittedPage(location.object)
     }
     return true
   }
@@ -2363,7 +2378,8 @@ public struct MemoryObjectSpace: ~Copyable {
     else { return false }
     for page in pageRange {
       guard let location = backingLocation(object, page: page),
-        objects[location.object].kind != .contiguous, objects[location.object].kind != .physical
+        objects[location.object].kind != .contiguous, objects[location.object].kind != .physical,
+        objects[location.object].kind != .file
       else { return false }
       let entry = entries[location.index]
       if entry.swapSlot >= 0 { return false }
@@ -2378,7 +2394,7 @@ public struct MemoryObjectSpace: ~Copyable {
       let entry = entries[index]
       if entry.page >= 0 { releasePage(entry.page) }
       if let compressed = entry.compressed { _ = pool.discard(compressed) }
-      entries[index] = MemoryObjectPage()
+      entries[index] = decommittedPage(location.object)
     }
     return true
   }
@@ -2398,7 +2414,8 @@ public struct MemoryObjectSpace: ~Copyable {
     else { return false }
     for page in pageRange {
       guard let location = backingLocation(object, page: page),
-        objects[location.object].kind != .contiguous, objects[location.object].kind != .physical
+        objects[location.object].kind != .contiguous, objects[location.object].kind != .physical,
+        objects[location.object].kind != .file
       else { return false }
       let entry = entries[location.index]
       if let compressed = entry.compressed, pool.codec(compressed) == nil { return false }
@@ -2416,7 +2433,7 @@ public struct MemoryObjectSpace: ~Copyable {
       if entry.page >= 0 { releasePage(entry.page) }
       if let compressed = entry.compressed { _ = pool.discard(compressed) }
       if entry.swapSlot >= 0 { _ = ledger.retire(entry.swapSlot) }
-      entries[index] = MemoryObjectPage()
+      entries[index] = decommittedPage(location.object)
     }
     return true
   }
@@ -2445,7 +2462,7 @@ public struct MemoryObjectSpace: ~Copyable {
         if entries[ownerIndex].framePins == .max || pages[entry.page].pins == .max { return false }
         if pages[entry.page].references > 1 { needed += 1 }
       } else {
-        if fileBacked(location.object) { return false }
+        if fileBacked(location.object) && !entry.privateZero { return false }
         if objects[location.object].kind != .contiguous { needed += 1 }
       }
     }
@@ -2647,6 +2664,47 @@ public struct MemoryObjectSpace: ~Copyable {
       if discarded != 0 { noteDiscard(&objects[object].purge) }
       return discarded
     }
+    if objects[object].kind == .clone && fileBacked(object)
+      && (0..<objects[object].pages).contains(where: {
+        let entry = entries[entryIndex(object, page: $0)]
+        return entry.page >= 0 || entry.compressed != nil || entry.swapSlot >= 0
+      })
+    {
+      // Losing any private contents makes the whole object's survival result
+      // false, so every page must become zero, including untouched file holes.
+      for page in 0..<objects[object].pages {
+        let entry = entries[entryIndex(object, page: page)]
+        guard entry.writeSealReferences == 0,
+          entry.page < 0 || pages[entry.page].pins == 0
+        else { return 0 }
+        if entry.fileLease != 0
+          && (fileLeaseIsPinned(object, page: page) || unpinFilePage == nil)
+        { return 0 }
+        if let compressed = entry.compressed, !validateCompressed(compressed) { return 0 }
+        if entry.swapSlot >= 0, !validateSwap(entry.swapSlot, entry.swapNonce) { return 0 }
+      }
+      var discarded = 0
+      for page in 0..<objects[object].pages {
+        let index = entryIndex(object, page: page)
+        let entry = entries[index]
+        if entry.fileLease != 0, let unpinFilePage {
+          unpinFilePage(entry.fileLease, entry.leaseDirty)
+          discarded += 1
+        } else if entry.page >= 0 {
+          releasePage(entry.page)
+          discarded += 1
+        } else if let compressed = entry.compressed {
+          _ = dropCompressed(compressed)
+          discarded += 1
+        } else if entry.swapSlot >= 0 {
+          _ = dropSwap(entry.swapSlot)
+          discarded += 1
+        }
+        entries[index] = decommittedPage(object)
+      }
+      noteDiscard(&objects[object].purge)
+      return discarded
+    }
     // Discardable anonymous contents have one survival result: a loss must
     // leave the entire object zero, not only its unpinned pages.
     if !fileBacked(object) && !canDiscardWholeObject(object) { return 0 }
@@ -2671,17 +2729,17 @@ public struct MemoryObjectSpace: ~Copyable {
         discarded += 1
       } else if entry.page >= 0 && pages[entry.page].pins == 0 {
         releasePage(entry.page)
-        entries[index] = MemoryObjectPage()
+        entries[index] = decommittedPage(object)
         discarded += 1
         dataLost = true
       } else if entry.page < 0, let compressed = entry.compressed {
         _ = dropCompressed(compressed)
-        entries[index] = MemoryObjectPage()
+        entries[index] = decommittedPage(object)
         discarded += 1
         dataLost = true
       } else if entry.page < 0, entry.swapSlot >= 0 {
         _ = dropSwap(entry.swapSlot)
-        entries[index] = MemoryObjectPage()
+        entries[index] = decommittedPage(object)
         discarded += 1
         dataLost = true
       }

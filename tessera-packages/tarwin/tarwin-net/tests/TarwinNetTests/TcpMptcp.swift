@@ -121,7 +121,8 @@ final class TcpMptcpTests: XCTestCase {
         remotePort: synAck.sourcePort, mtu: 1500)!
       var session = MpSession(
         role: .initiator, localKey: localKey, peerKey: responderKey, entropy: 99)
-      guard let (join, _) = session.joinInitiator()
+      XCTAssertTrue(session.setInitialLocalAddress(path.local))
+      guard let (join, _) = session.joinInitiator(localAddress: path.local)
       else { return XCTFail("no join nonce") }
       var c = TcpConnection(
         path: path, initialSequence: 1000, receiveBytes: 4096, retries: 3,
@@ -149,7 +150,10 @@ final class TcpMptcpTests: XCTestCase {
   func testJoinProofIsRetriedUntilPeerConfirms() {
     let localKey: UInt64 = 0x1111_2222_3333_4444
     var session = MpSession(role: .initiator, localKey: localKey, peerKey: responderKey, entropy: 99)
-    guard let (join, _) = session.joinInitiator() else { return XCTFail("no join nonce") }
+    let localAddress: [UInt8] = [192, 0, 2, 1]
+    XCTAssertTrue(session.setInitialLocalAddress(localAddress))
+    guard let (join, _) = session.joinInitiator(localAddress: localAddress)
+    else { return XCTFail("no join nonce") }
     var responder = MpJoinResponder(
       localKey: responderKey, peerKey: localKey, nonce: 0x1234_5678, addressId: 1)
     responder.receiveSyn(join.synOptionBody()[...])
@@ -218,7 +222,10 @@ final class TcpMptcpTests: XCTestCase {
   func testJoinProofTimesOutAfterRetryBudget() {
     let localKey: UInt64 = 0x1111_2222_3333_4444
     var session = MpSession(role: .initiator, localKey: localKey, peerKey: responderKey, entropy: 99)
-    guard let (join, _) = session.joinInitiator() else { return XCTFail("no join nonce") }
+    let localAddress: [UInt8] = [192, 0, 2, 1]
+    XCTAssertTrue(session.setInitialLocalAddress(localAddress))
+    guard let (join, _) = session.joinInitiator(localAddress: localAddress)
+    else { return XCTFail("no join nonce") }
     var responder = MpJoinResponder(
       localKey: responderKey, peerKey: localKey, nonce: 0x1234_5678, addressId: 1)
     responder.receiveSyn(join.synOptionBody()[...])
@@ -471,7 +478,9 @@ final class TcpMptcpPassiveTests: XCTestCase {
     let (out, back) = paths()
     var session = MpSession(
       role: .initiator, localKey: initiatorKey, peerKey: responderKey, entropy: 99)
-    guard let (machine, _) = session.joinInitiator() else { return XCTFail("no join nonce") }
+    XCTAssertTrue(session.setInitialLocalAddress(back.local))
+    guard let (machine, _) = session.joinInitiator(localAddress: back.local)
+    else { return XCTFail("no join nonce") }
     var join = machine
     let syn = tcpSegment(back.encode(10, 0, 2, 4096, mpOption(join.synOptionBody()), []))!
     var frames: [[UInt8]] = []

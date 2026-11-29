@@ -261,10 +261,13 @@ private func withFileMemorySpace(
           #expect(tailRead && tailMemory[0] == 90)
           for i in 1..<10 { #expect(tailMemory[i] == 0) }
 
-          // Release the leases back through the pager. Dirty bytes write
-          // back once, making them visible to later private mappings.
+          // Releasing a shared file lease is not decommit: it leaves file
+          // contents intact and cannot satisfy the zero-after-decommit contract.
           let decommittedFile = space.decommit(file, pageRange: 0..<2, unpinFilePage: unpin)
-          #expect(decommittedFile)
+          #expect(!decommittedFile)
+          #expect(space.markPurgeable(file, volatile: true) == true)
+          #expect(space.discardVolatile(file, unpinFilePage: unpin) == 2)
+          #expect(space.markPurgeable(file, volatile: false) == true)
           #expect(pager.fileBytes[1] == 67)
 
           // A clone of a file object is a private file mapping. Reads come
@@ -344,6 +347,62 @@ private func withFileMemorySpace(
           #expect(cloneMemory[0] == 65 && cloneMemory[1] == 68)
           #expect(parentMemory[0] == 65 && parentMemory[1] == 67)
           #expect(pager.fileBytes[1] == 67)
+
+          guard let window = space.sliceShared(clone, offset: 0, count: 1),
+            let snapshot = space.clone(clone)
+          else {
+            Issue.record("private file aliases")
+            return
+          }
+          let clonePageOneFault = swapImage.withUnsafeBufferPointer { image in
+            space.resolveFault(
+              clone, page: 1, writable: false, frameScratch: scratch,
+              compressedPool: &pool, ledger: &ledger, key: swapKey,
+              swapInput: { _ in UnsafeRawBufferPointer(image) },
+              compressedScratch: secondScratch, nonceScratch: nonceScratch,
+              pinFilePage: pin, unpinFilePage: unpin, upgradeFilePage: upgrade)
+          }
+          let decommitted = space.decommit(window, pageRange: 0..<1)
+          let pagerlessDecommit = space.decommit(clone, pageRange: 1..<2)
+          let decommittedLease = space.decommit(clone, pageRange: 1..<2, unpinFilePage: unpin)
+          #expect(clonePageOneFault == .mapReadOnly)
+          #expect(decommitted && !pagerlessDecommit && decommittedLease)
+          #expect(space.faultBacking(clone, page: 0) == .demandZero)
+          #expect(space.faultBacking(clone, page: 1) == .demandZero)
+          let zeroRead = space.read(clone, offset: 0, into: cloneBuffer)
+          let snapshotRead = space.read(snapshot, offset: 0, into: parentBuffer)
+          #expect(zeroRead && snapshotRead)
+          #expect(cloneMemory[0] == 0 && cloneMemory[1] == 0)
+          #expect(parentMemory[0] == 65 && parentMemory[1] == 68)
+          guard let zeroSnapshot = space.clone(clone) else {
+            Issue.record("decommitted snapshot")
+            return
+          }
+          let zeroFault = swapImage.withUnsafeBufferPointer { image in
+            space.resolveFault(
+              clone, page: 1, writable: true, frameScratch: scratch,
+              compressedPool: &pool, ledger: &ledger, key: swapKey,
+              swapInput: { _ in UnsafeRawBufferPointer(image) },
+              compressedScratch: secondScratch, nonceScratch: nonceScratch)
+          }
+          var changed: UInt8 = 91
+          let zeroWrite = withUnsafeBytes(of: &changed) {
+            space.write(clone, offset: 4096, from: $0)
+          }
+          let snapshotZeroRead = space.read(zeroSnapshot, offset: 4096, into: cloneBuffer)
+          #expect(zeroFault == .mapWritable && zeroWrite && snapshotZeroRead)
+          #expect(cloneMemory[0] == 0 && cloneMemory[1] == 0)
+          let reDecommitted = space.decommit(clone, pageRange: 1..<2)
+          #expect(reDecommitted)
+          let recommitted = space.commit(clone, pageRange: 0..<2)
+          let recommittedRead = space.read(clone, offset: 4096, into: cloneBuffer)
+          #expect(recommitted && recommittedRead)
+          #expect(cloneMemory[0] == 0 && cloneMemory[1] == 0)
+          #expect(pager.fileBytes[1] == 67)
+          let destroyedWindow = space.destroy(window)
+          let destroyedSnapshot = space.destroy(snapshot)
+          let destroyedZeroSnapshot = space.destroy(zeroSnapshot)
+          #expect(destroyedWindow && destroyedSnapshot && destroyedZeroSnapshot)
 
           // Destroying the clone releases its private frame. Destroying the
           // file object releases any lease it still holds exactly once.
@@ -533,12 +592,79 @@ private func withFileMemorySpace(
           #expect(restoredPrivateRead && restoredByte == 90)
           #expect(space.faultBacking(clone, page: 0) == .resident)
 
+          let compressedAgain = space.compressPage(
+            clone, page: 0, tagged: true, scratch: scratch, pool: &pool, table: &table)
+          let compressedDecommit = space.decommit(clone, pageRange: 0..<1, compressedPool: &pool)
+          let compressedZero = space.faultBacking(clone, page: 0)
+          let afterCompressedWrite = withUnsafeBytes(of: &privateByte) {
+            space.write(clone, offset: 0, from: $0)
+          }
+          let swapCompressed = space.compressPage(
+            clone, page: 0, tagged: true, scratch: scratch, pool: &pool, table: &table)
+          let swappedAgain = space.swapOutCompressedPage(
+            clone, page: 0, ledger: &ledger, key: swapKey, pool: &pool,
+            compressedScratch: secondScratch, swapOutput: { _ in swapOutput },
+            nonceScratch: nonceScratch)
+          let swappedDecommit = space.decommit(
+            clone, pageRange: 0..<1, compressedPool: &pool, swapLedger: &ledger)
+          let swappedZero = space.faultBacking(clone, page: 0)
+          let afterSwapWrite = withUnsafeBytes(of: &privateByte) {
+            space.write(clone, offset: 0, from: $0)
+          }
+          #expect(compressedAgain && compressedDecommit && compressedZero == .demandZero)
+          #expect(afterCompressedWrite && swapCompressed && swappedAgain)
+          #expect(swappedDecommit && swappedZero == .demandZero && afterSwapWrite)
+
+          guard let sealedWindow = space.sliceShared(clone, offset: 1, count: 1) else {
+            Issue.record("sealed file window")
+            return
+          }
+          let sealed = space.seal(sealedWindow)
           #expect(space.markPurgeable(clone, volatile: true) == true)
+          let blockedDiscard = space.discardVolatile(clone, unpinFilePage: unpin)
+          var retainedByte: UInt8 = 0
+          let retainedRead = withUnsafeMutableBytes(of: &retainedByte) {
+            space.read(clone, offset: 0, into: $0)
+          }
+          let destroyedWindow = space.destroy(sealedWindow)
+          #expect(sealed && blockedDiscard == 0 && retainedRead && retainedByte == 90)
+          #expect(destroyedWindow)
           #expect(space.volatileReclaimCandidate() == clone)
           #expect(space.discardVolatile(clone, unpinFilePage: unpin) == 2)
           #expect(space.markPurgeable(clone, volatile: false) == false)
-          #expect(space.faultBacking(clone, page: 0) == .file)
-          #expect(space.faultBacking(clone, page: 1) == .file)
+          #expect(space.faultBacking(clone, page: 0) == .demandZero)
+          #expect(space.faultBacking(clone, page: 1) == .demandZero)
+          var firstZero: UInt8 = 0xff
+          var secondZero: UInt8 = 0xff
+          let readFirstZero = withUnsafeMutableBytes(of: &firstZero) {
+            space.read(clone, offset: 0, into: $0)
+          }
+          let readSecondZero = withUnsafeMutableBytes(of: &secondZero) {
+            space.read(clone, offset: 4096, into: $0)
+          }
+          #expect(readFirstZero && readSecondZero && firstZero == 0 && secondZero == 0)
+
+          guard let untouchedFileClone = space.clone(file) else {
+            Issue.record("clone with file hole")
+            return
+          }
+          let privateFault = swapImage.withUnsafeBufferPointer { image in
+            space.resolveFault(
+              untouchedFileClone, page: 0, writable: true, frameScratch: scratch,
+              compressedPool: &pool, ledger: &ledger, key: swapKey,
+              swapInput: { _ in UnsafeRawBufferPointer(image) },
+              compressedScratch: secondScratch, nonceScratch: nonceScratch,
+              pinFilePage: pin, unpinFilePage: unpin, upgradeFilePage: upgrade)
+          }
+          let untouchedBacking = space.faultBacking(untouchedFileClone, page: 1)
+          let marked = space.markPurgeable(untouchedFileClone, volatile: true)
+          let wholeLoss = space.discardVolatile(untouchedFileClone, unpinFilePage: unpin)
+          let lostHole = space.faultBacking(untouchedFileClone, page: 1)
+          let lossReported = space.markPurgeable(untouchedFileClone, volatile: false)
+          let destroyedUntouchedClone = space.destroy(untouchedFileClone)
+          #expect(privateFault == .mapWritable && untouchedBacking == .file)
+          #expect(marked == true && wholeLoss == 1 && lostHole == .demandZero)
+          #expect(lossReported == false && destroyedUntouchedClone)
 
           let destroyedClone = space.destroy(clone, unpinFilePage: unpin)
           let destroyedFile = space.destroy(file, unpinFilePage: unpin)
@@ -807,7 +933,10 @@ private func withFileMemorySpace(
           #expect(!pinnedFileDecommit)
           #expect(pinnedFileClone == nil)
           #expect(unpinnedFile)
-          #expect(decommittedFile)
+          #expect(!decommittedFile)
+          #expect(space.markPurgeable(file, volatile: true) == true)
+          #expect(space.discardVolatile(file, unpinFilePage: unpinFile) == 1)
+          #expect(space.markPurgeable(file, volatile: false) == true)
 
           // A private file mapping cannot pin a cache frame for DMA. Its
           // backing-transparent pin first copy-on-writes the file page into
