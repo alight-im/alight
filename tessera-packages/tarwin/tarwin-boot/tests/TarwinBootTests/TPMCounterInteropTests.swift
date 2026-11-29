@@ -82,13 +82,17 @@ private struct SoftwareCounterPort: TpmPort {
 }
 
 @available(macOS 26, *)
-@Test(.enabled(if: ProcessInfo.processInfo.environment["SWTPM_REPLAY"] == "1"))
-func softwareTPMMeasuresEarlyProcess() throws {
+@Test(.enabled(if: ProcessInfo.processInfo.environment["SWTPM_REPLAY"] == "1"),
+  arguments: [false, true])
+func softwareTPMMeasuresEarlyProcess(includeSHA1: Bool) throws {
   let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
   try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
   let setup = Process()
   setup.executableURL = URL(fileURLWithPath: "/usr/bin/env")
-  setup.arguments = ["swtpm_setup", "--tpm2", "--tpmstate", directory.path, "--pcr-banks", "sha256"]
+  setup.arguments = [
+    "swtpm_setup", "--tpm2", "--tpmstate", directory.path, "--pcr-banks",
+    includeSHA1 ? "sha1,sha256" : "sha256",
+  ]
   try setup.run()
   setup.waitUntilExit()
   try #require(setup.terminationStatus == 0)
@@ -129,7 +133,9 @@ func softwareTPMMeasuresEarlyProcess() throws {
   started = true
   try child.close()
   var port = SoftwareCounterPort(socket: client)
-  let spec = Array("Spec ID Event03".utf8) + [0] + [0,0,0,0,0,2,0,2,1,0,0,0,11,0,32,0,0]
+  let algorithms: [UInt8] = includeSHA1
+    ? [2,0,0,0,4,0,20,0,11,0,32,0,0] : [1,0,0,0,11,0,32,0,0]
+  let spec = Array("Spec ID Event03".utf8) + [0] + [0,0,0,0,0,2,0,2] + algorithms
   var log = [UInt8](repeating: 0, count: 32)
   log[4] = 3
   log[28] = UInt8(spec.count)
@@ -164,10 +170,30 @@ func softwareTPMMeasuresEarlyProcess() throws {
     let format = try #require(EventLogFormat(prefix))
     let event = try #require(format.event(prefix, at: format.firstEvent))
     #expect(event.pcr == 10 && event.type == 13)
+    if includeSHA1 {
+      let sha1: [UInt8] = [
+        0x30,0xc5,0x31,0x07,0x96,0x52,0x03,0x67,0xc0,0xa1,0x42,0x15,0xaa,0xc3,0x5a,0xa9,
+        0x23,0xd6,0x1b,0xee,
+      ]
+      #expect(Array(prefix[format.firstEvent + 12..<format.firstEvent + 14]) == [4, 0])
+      #expect(Array(prefix[format.firstEvent + 14..<format.firstEvent + 34]) == sha1)
+    }
     #expect(Array(prefix[event.sha256..<event.sha256 + 32]) == expectedDigest)
     #expect(Array(prefix[event.payload]) == Array("init".utf8))
     let replay = try #require(replayMeasuredPCR(prefix, index: 10, initial: initial))
     #expect(matchesBootPCR(&port, index: 10, expected: replay))
+  }
+  if includeSHA1 {
+    let command: [UInt8] = [128, 1, 0, 0, 0, 20, 0, 0, 1, 126, 0, 0, 0, 1, 0, 4, 3, 0, 4, 0]
+    for i in command.indices { port.putByte(UInt64(i), value: command[i]) }
+    try #require(port.submit(UInt64(command.count)) == 50)
+    let selection: [UInt8] = [0,0,0,1,0,4,3,0,4,0,0,0,0,1,0,20]
+    let pcr: [UInt8] = [
+      0x49,0x3a,0xf0,0xbf,0x29,0xdd,0x02,0x69,0xb6,0x1f,0xd8,0x09,0x5d,0xd6,0x63,0xa7,
+      0x9c,0x1b,0xd7,0x44,
+    ]
+    #expect(Array(port.bytes[14..<30]) == selection)
+    #expect(Array(port.bytes[30..<50]) == pcr)
   }
   try client.close()
   clientOpen = false

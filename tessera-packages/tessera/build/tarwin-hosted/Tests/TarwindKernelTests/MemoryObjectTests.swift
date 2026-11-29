@@ -562,6 +562,24 @@ final class MemoryObjectTests: XCTestCase {
     XCTAssertEqual(second.first, base + 2 * page)
   }
 
+  func testQueryHonorsOutputCapacity() throws {
+    let kernel = try boot()
+    defer { kernel.shutdown() }
+    let process = kernel.createKernelProcess(name: "memory-query-capacity")
+    let memory = call(kernel, process, TarwinCall.memoryCreate, [page, 0])
+    let mapped = call(kernel, process, TarwinCall.memoryMap, [memory.first, 0, page, 1, 0, UInt64(1) << 43])
+    XCTAssertEqual(memory.code, 0)
+    XCTAssertEqual(mapped.code, 0)
+    let output = try XCTUnwrap(kernel.allocateKernelBuffer(process: process, count: 64))
+    output.withUnsafeMutableBytes { $0[56] = 0xa5 }
+    let tooSmall = call(kernel, process, TarwinCall.memoryQuery, [mapped.first, output.address, 55])
+    XCTAssertEqual(tooSmall.code, 7)
+    XCTAssertEqual(tooSmall.detail, 56)
+    XCTAssertEqual(call(kernel, process, TarwinCall.memoryQuery, [mapped.first, output.address, 64]).code, 0)
+    output.withUnsafeMutableBytes { XCTAssertEqual($0[56], 0xa5) }
+    XCTAssertEqual(call(kernel, process, TarwinCall.memoryQuery, [mapped.first, UInt64.max, 56]).code, 1)
+  }
+
   func testReserveQueryUnmapLifecycle() throws {
     let kernel = try boot()
     defer { kernel.shutdown() }

@@ -85,6 +85,7 @@ within each section.
    A valid inbound MP_FASTCLOSE terminates the endpoint and schedules
    retryable TCP resets on the remaining subflows; outbound fast close uses
    option R with a retryable MP_FASTCLOSE RST on each active subflow.
+   Pending session control output arms a retry deadline when egress is full.
    A sole subflow now requests checksum fallback with an MP_FAIL ACK carrying
    the exact failing DSN. Remaining: MP_FAIL retransmission and the rest of
    the single-subflow infinite-mapping exchange, including reverse-direction

@@ -62,7 +62,7 @@ private struct MeasurementBuffer: ByteBuffer {
   label: StaticString
 ) -> Bool {
   guard !state.stopped else { return false }
-  guard validMeasurementInput(archive), disjointMeasurementInput(archive, log: log)
+  guard validMeasurementInput(archive), disjointBootBuffers(archive, destination: log)
   else {
     state.stopped = true
     return false

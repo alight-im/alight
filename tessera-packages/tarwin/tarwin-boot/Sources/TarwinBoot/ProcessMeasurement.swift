@@ -12,8 +12,8 @@ private func emptyAuth<P: TpmPort>(_ p: P, at: UInt64) -> Bool {
   big(p, p: at, n: 2) == 0 && p.byteAt(at + 2) <= 1 && big(p, p: at + 3, n: 2) == 0
 }
 
-func disjointMeasurementInput(
-  _ input: UnsafeRawBufferPointer, log: UnsafeMutableRawBufferPointer
+func disjointBootBuffers(
+  _ input: UnsafeRawBufferPointer, destination: UnsafeMutableRawBufferPointer
 ) -> Bool {
   func extent(_ base: UnsafeRawPointer?, _ count: Int) -> Range<UInt>? {
     if count == 0 { return 0..<0 }
@@ -23,7 +23,7 @@ func disjointMeasurementInput(
     return start..<(start + UInt(count))
   }
   guard let source = extent(input.baseAddress, input.count),
-    let destination = extent(UnsafeRawPointer(log.baseAddress), log.count)
+    let destination = extent(UnsafeRawPointer(destination.baseAddress), destination.count)
   else { return false }
   return !source.overlaps(destination)
 }
@@ -118,7 +118,7 @@ public func matchesFirmwarePCRs<P: TpmPort>(_ port: inout P,
 ) -> Bool {
   guard !state.stopped else { return false }
   state.stopped = true
-  guard validMeasurementInput(image), disjointMeasurementInput(image, log: log),
+  guard validMeasurementInput(image), disjointBootBuffers(image, destination: log),
     port.byteCount() >= 256,
     state.used <= UInt64(log.count), (1...64).contains(label.utf8CodeUnitCount)
   else { return false }
