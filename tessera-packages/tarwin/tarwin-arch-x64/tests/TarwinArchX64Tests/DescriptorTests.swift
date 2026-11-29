@@ -132,3 +132,55 @@ import Testing
   }
   #expect(finished.physical == root)
 }
+
+@Test func x64IotlbInvalidationEncodesExactOperands() {
+  guard let psi = x64IotlbInvalidation(
+    granularity: .pageSelective, domain: 5, maxDomain: 255, iova: 0x4000_0000, addressMask: 0)
+  else {
+    Issue.record("psi")
+    return
+  }
+  #expect(psi.iva == 0x4000_0000)
+  #expect(psi.iotlb == (UInt64(1) << 63) | (UInt64(3) << 60) | (3 << 48) | (UInt64(5) << 32))
+  guard let dom = x64IotlbInvalidation(
+    granularity: .domainSelective, domain: 5, maxDomain: 255, iova: 0, addressMask: 0)
+  else {
+    Issue.record("domain")
+    return
+  }
+  #expect(dom.iva == nil)
+  #expect(dom.iotlb == (UInt64(1) << 63) | (UInt64(2) << 60) | (3 << 48) | (UInt64(5) << 32))
+  guard let wide = x64IotlbInvalidation(
+    granularity: .pageSelective, domain: 1, maxDomain: 255, iova: 0x8000, addressMask: 2)
+  else {
+    Issue.record("wide")
+    return
+  }
+  #expect(wide.iva == 0x8002)
+  let global = x64IotlbInvalidation(
+    granularity: .global, domain: 0, maxDomain: 255, iova: 0, addressMask: 0)
+  #expect(global != nil && global?.iva == nil)
+  #expect(global?.iotlb == (UInt64(1) << 63) | (UInt64(1) << 60) | (3 << 48))
+  let zeroPage = x64IotlbInvalidation(
+    granularity: .pageSelective, domain: 5, maxDomain: 255, iova: 0, addressMask: 0)
+  let misaligned = x64IotlbInvalidation(
+    granularity: .pageSelective, domain: 5, maxDomain: 255, iova: 0x1001, addressMask: 0)
+  let maskMisaligned = x64IotlbInvalidation(
+    granularity: .pageSelective, domain: 5, maxDomain: 255, iova: 0x1000, addressMask: 1)
+  let wideMask = x64IotlbInvalidation(
+    granularity: .pageSelective, domain: 5, maxDomain: 255, iova: 0x2000, addressMask: 9)
+  let beyondDomain = x64IotlbInvalidation(
+    granularity: .pageSelective, domain: 6, maxDomain: 5, iova: 0x1000, addressMask: 0)
+  let zeroDomain = x64IotlbInvalidation(
+    granularity: .domainSelective, domain: 0, maxDomain: 255, iova: 0, addressMask: 0)
+  let overflow = x64IotlbInvalidation(
+    granularity: .pageSelective, domain: 1, maxDomain: 255, iova: (UInt64(1) << 39) - 4096,
+    addressMask: 1)
+  let beyondAperture = x64IotlbInvalidation(
+    granularity: .pageSelective, domain: 1, maxDomain: 255, iova: UInt64(1) << 39, addressMask: 0)
+  let globalWithDomain = x64IotlbInvalidation(
+    granularity: .global, domain: 1, maxDomain: 255, iova: 0, addressMask: 0)
+  #expect(zeroPage == nil && misaligned == nil && maskMisaligned == nil && wideMask == nil)
+  #expect(beyondDomain == nil && zeroDomain == nil && overflow == nil && beyondAperture == nil)
+  #expect(globalWithDomain == nil)
+}
