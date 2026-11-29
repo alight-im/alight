@@ -380,8 +380,7 @@ extension CallContext: ThreadManagementContext {
         // No unwinding in either termination path: kill is exit without a
         // chosen code. Machine-thread teardown is the hosted seam's part;
         // the lane lifecycle stop is what join observes.
-        state.exitThread(koid, code: 0)
-        return .applied(.ok)
+        return .applied(state.exitThread(koid, code: 0) ? .ok : .badState)
       case .setQos(let qos):
         guard let limits = state.jobTree.pointee.policy(target.execution.pointee.job),
           qos <= UInt32(limits.maxQos)

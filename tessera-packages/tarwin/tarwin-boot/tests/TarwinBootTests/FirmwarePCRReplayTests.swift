@@ -96,3 +96,23 @@ private func logEvent(_ pcr: UInt32, _ label: String, _ digest: UInt8, type: UIn
   #expect(replay(logEvent(8, "firmware", 4) + archive + configuration + exit) == nil)
   #expect(replay(archive + logEvent(9, "firmware", 4) + configuration + exit) == nil)
 }
+
+@available(macOS 26, *)
+@Test func replaySnapshotAndSoftRebootPCRsFromCompleteLog() throws {
+  let initial = inline32([UInt8](repeating: 7, count: 32))
+  let snapshot = inline32([UInt8](repeating: 11, count: 32))
+  let reboot = inline32([UInt8](repeating: 12, count: 32))
+  let records = logEvent(11, "snapshot", 11) + logEvent(11, "no action", 99, type: 3)
+    + logEvent(12, "new set", 12) + logEvent(11, "next snapshot", 11)
+  let log = firmwareLog(records)
+  try log.withUnsafeBytes { buffer in
+    let snapshotPCR = try #require(replayMeasuredPCR(buffer, index: 11, initial: initial))
+    let first = extendSHA256PCR(previous: initial, event: snapshot)
+    #expect(bytes(snapshotPCR) == bytes(extendSHA256PCR(previous: first, event: snapshot)))
+    let rebootPCR = try #require(replayMeasuredPCR(buffer, index: 12, initial: initial))
+    #expect(bytes(rebootPCR) == bytes(extendSHA256PCR(previous: initial, event: reboot)))
+    #expect(replayMeasuredPCR(buffer, index: 7, initial: initial) == nil)
+    #expect(replayMeasuredPCR(buffer, index: 13, initial: initial) == nil)
+    #expect(replayMeasuredPCR(.init(rebasing: buffer.dropLast()), index: 11, initial: initial) == nil)
+  }
+}

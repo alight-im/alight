@@ -176,6 +176,35 @@ final class NetPumpSessionTests: XCTestCase {
     XCTAssertEqual(pump.state(of: id), .established)
   }
 
+  func testChecksumFormatResetPrecedesOrdinaryPumpOutput() {
+    let pump = NetPump(capacity: 4)
+    guard let id = multipathConnection(pump, checksum: true) else {
+      return XCTFail("no connection")
+    }
+    let session = sessionOne(pump, connection: id)
+    let body = DssOption(
+      dataAck: nil, dataSequence: serverIdsn, subflowSequence: 71,
+      dataLevelLength: 3, checksum: nil, dataFin: false
+    ).encode(ack64: false, dsn64: true)
+    var options: [UInt8] = [30, UInt8(2 + body.count)] + body
+    while options.count % 4 != 0 { options.append(1) }
+    let segment = tcpSegment(wire(71, [1, 2, 3], flags: 16, options: options, ack: 1001, window: 60000))!
+    XCTAssertTrue(pump.input(segment, at: 5))
+    XCTAssertEqual(pump.sessionReadable(session), 0)
+    XCTAssertFalse(pump.pump(id, at: 6) { _ in false })
+    XCTAssertEqual(pump.state(of: id), .established)
+    let sink = Sink()
+    XCTAssertTrue(pump.pump(id, at: 7) { sink.publish($0) })
+    guard let packet = sink.packets.first, let reset = tcpSegment(packet.bytes),
+      let option = reset.options.multipath.first(where: { $0.subtype == 8 }),
+      let reason = MpTcpRst.decode(option.body)
+    else { return XCTFail("missing MP_TCPRST") }
+    XCTAssertEqual(reset.flags & 4, 4)
+    XCTAssertEqual(reason.reason, 1)
+    XCTAssertEqual(pump.state(of: id), .reset)
+    XCTAssertNil(pump.sessionFor(connection: id))
+  }
+
   func testJoinedSubflowStrippingResetPrecedesOrdinaryOutput() {
     let pump = NetPump(capacity: 4)
     guard let id = multipathConnection(pump) else { return XCTFail("no connection") }
