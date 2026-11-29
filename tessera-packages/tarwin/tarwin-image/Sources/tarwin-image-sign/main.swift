@@ -9,9 +9,10 @@ import TarwinImageLink
 // Signs an image made by `tarwin-image-link` (Tarwin §7.1 note 2) without
 // ever holding a private key. `message` writes the exact bytes both
 // algorithms sign for the image with `chain` as its certificate chain; the
-// key holder signs them; `attach` writes the image with the note and the
-// two signature values. Both steps derive the same image, so the message
-// signed is the message of the image written.
+// key holder signs them; `attach` verifies both values as the consumer's
+// hybrid proof against the chain leaf keys, then writes the image with the
+// note and the two signature values. Both steps derive the same image, so
+// the message signed is the message of the image written.
 //
 // `role` is the one the image was linked with; `chain` is the certificate
 // chain document verifiers read from the note.
