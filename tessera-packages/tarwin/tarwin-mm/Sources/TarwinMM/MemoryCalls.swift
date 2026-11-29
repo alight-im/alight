@@ -81,6 +81,7 @@ public final class MemoryComposition {
     fileprivate var options: UInt64 = 0
     fileprivate var parentKoid: UInt64 = 0
     fileprivate var mappedBytes: UInt64 = 0
+    fileprivate var everMapped = false
     fileprivate var retired = false
     public init() {}
   }
@@ -231,8 +232,21 @@ public final class MemoryComposition {
 
   public func noteMapped(_ koid: UInt64, bytes: UInt64) {
     guard let slot = binding(forKoid: koid) else { return }
+    bindings[slot].everMapped = true
     bindings[slot].mappedBytes = bindings[slot].mappedBytes > UInt64.max - bytes
       ? UInt64.max : bindings[slot].mappedBytes + bytes
+  }
+
+  /// Record a successful private mapping without claiming the clone's bytes.
+  public func notePrivateMapping(_ koid: UInt64) {
+    guard let slot = binding(forKoid: koid) else { return }
+    bindings[slot].everMapped = true
+  }
+
+  /// Whether a mapping of this source has ever been published.
+  public func hasEverBeenMapped(_ koid: UInt64) -> Bool {
+    guard let slot = binding(forKoid: koid) else { return false }
+    return bindings[slot].everMapped
   }
 
   public func noteUnmapped(_ koid: UInt64, bytes: UInt64) {
@@ -780,11 +794,13 @@ public struct MemorySyncCalls<C: MemoryCallContext>: CallProvider {
       guard context.memory.hasInternalObjectSlot(),
         let clone = context.cloneMemoryObject(object)
       else { return memoryCallError(30) }
-      return mapInternalObject(
+      let result = mapInternalObject(
         clone, backing: nil, queryKoid: koid, objectOffset: offset, length: length,
         protection: protection, writeRight: writeRight,
         executeRight: executeRight, fixed: fixed, dynamicBase: dynamicBase,
         guardBelow: guardBelow, guardAbove: guardAbove)
+      if result.status == 0 { context.memory.notePrivateMapping(koid) }
+      return result
     }, fileBody: { fileKoid, backing, rights in
       let writeRight = isPrivate || rights & TarwinRights.write != 0
       let executeRight = rights & TarwinRights.execute != 0
@@ -1075,10 +1091,8 @@ public struct MemorySyncCalls<C: MemoryCallContext>: CallProvider {
     guard policy <= 2 else { return memoryCallError(1) }
     if context.callerEntitlements() & TarwinEntitlement.driver == 0 { return memoryCallError(5) }
     return withMemory(words[0], need: TarwinRights.manage) { koid, object in
-      // Only before the first mapping: afterwards already-published
-      // translations would diverge from the new policy without a device-level
-      // remap the spec does not define.
-      guard !self.context.memory.hasMappings(koid) else { return memoryCallError(22) }
+      // Unmapping does not undo the first publication of the object.
+      guard !self.context.memory.hasEverBeenMapped(koid) else { return memoryCallError(22) }
       let cachePolicy: MemoryCachePolicy
       switch policy {
       case 0: cachePolicy = .writeBack

@@ -451,14 +451,37 @@ final class MemoryCallTests: XCTestCase {
     XCTAssertEqual(shrinkUnmappedTail.status, 0)
     let busyResize = invoke(&provider, TarwinCall.memoryResize, [handle, 4096])
     XCTAssertEqual(busyResize.status, syscallStatus(22, 1))
-    // Unmapping releases the cache-policy gate.
+    // A successful mapping permanently closes the cache-policy gate.
     let unmapped = invoke(&provider, TarwinCall.memoryUnmap, [floor, 4096])
     XCTAssertEqual(unmapped.status, 0)
     let freePolicy = invoke(&provider, TarwinCall.memorySetCachePolicy, [handle, 0])
-    XCTAssertEqual(freePolicy.status, 0)
+    XCTAssertEqual(freePolicy.status, syscallStatus(22, 1))
     // Shared-window slices use write-through aliasing; CopyOnWrite remains a snapshot.
     let shared = invoke(&provider, TarwinCall.memorySlice, [handle, 0, 4096, 0])
     XCTAssertEqual(shared.status, 0)
+  }
+
+  func testPrivateMappingPermanentlyClosesCachePolicyGate() {
+    let storage = HarnessStorage()
+    guard let context = storage.makeContext() else {
+      XCTFail("context")
+      return
+    }
+    var provider = MemorySyncCalls(context)
+    let memory = invoke(&provider, TarwinCall.memoryCreate, [4096, 0])
+    XCTAssertEqual(memory.status, 0)
+    let floor: UInt64 = 1 << 43
+    let failed = invoke(
+      &provider, TarwinCall.memoryMap, [memory.first, 4096, 4096, 3, 2, floor])
+    XCTAssertEqual(failed.status, syscallStatus(6, 1))
+    XCTAssertEqual(invoke(&provider, TarwinCall.memorySetCachePolicy, [memory.first, 1]).status, 0)
+    let mapped = invoke(
+      &provider, TarwinCall.memoryMap, [memory.first, 0, 4096, 3, 2, floor])
+    XCTAssertEqual(mapped.status, 0)
+    XCTAssertEqual(invoke(&provider, TarwinCall.memoryUnmap, [mapped.first, 4096]).status, 0)
+    XCTAssertEqual(
+      invoke(&provider, TarwinCall.memorySetCachePolicy, [memory.first, 0]).status,
+      syscallStatus(22, 1))
   }
 
   func testSharedSliceAliasesParentWindow() {

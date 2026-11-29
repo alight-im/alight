@@ -958,6 +958,30 @@ public struct TcpConnection: ~Copyable {
     return true
   }
 
+  /// RFC 8684 §3.5 option R: send the peer's key on a TCP RST and retain
+  /// the subflow on publication failure so the required reset can retry.
+  mutating func resetWithMultipathFastClose(
+    receiverKey: UInt64, emit: ([UInt8]) -> Bool
+  ) -> Bool {
+    guard mpSendIdsn != 0 else { return false }
+    switch state {
+    case .idle, .closed, .reset, .timedOut:
+      return false
+    case .synSent, .synReceived, .established, .closeWait, .finWait1, .finWait2,
+      .closing, .lastAck, .timeWait:
+      break
+    }
+    let body = MpFastClose(receiverKey: receiverKey).encode()
+    var options: [UInt8] = [30, UInt8(2 + body.count)] + body
+    while options.count % 4 != 0 { options.append(1) }
+    let ack = rx.acknowledgement
+    let frame = path.encode(
+      next, ack.next, 0x04, UInt32(min(65535, ack.window >> receiveShift)), options, [], ae: false)
+    guard emit(frame) else { return false }
+    abort()
+    return true
+  }
+
   /// Drain inbound control options (subtypes 3–7) in wire order.
   mutating func drainMultipathControl() -> [(subtype: UInt8, body: [UInt8])] {
     let out = mpControlEvents
