@@ -315,18 +315,78 @@ public struct MemoryObjectSpace: ~Copyable {
       var end = start
       while end < start + count && pages[end].references == 0 && pageReserved(end) && !pagePhysical(end) { end += 1 }
       if end == start + count {
-        for page in start..<start + count {
-          pages[page].references = 1
-          pages[page].pins = 0
-          pages[page].dirty = false
-          clearTags(page)
-          zeroPage(page)
-        }
+        for page in start..<start + count { claimContiguousPage(page) }
         return start
       }
       start = end + 1
     }
     return nil
+  }
+
+  private func claimContiguousPage(_ page: Int) {
+    pages[page].references = 1
+    pages[page].pins = 0
+    pages[page].dirty = false
+    clearTags(page)
+    zeroPage(page)
+  }
+
+  /// Resize a physically contiguous object without moving its existing base.
+  /// Shrinking releases exactly the removed tail back to the reserve. Growth
+  /// is in-place: a DMA object cannot silently change physical addresses, so
+  /// it succeeds only while the adjacent reserve frames are free. A zero-page
+  /// object has no base to preserve and allocates a fresh run if grown again.
+  private func resizeContiguous(_ object: Int, pages count: Int) -> Bool {
+    let oldCount = objects[object].pages
+    if count == oldCount { return true }
+    if count < oldCount {
+      for page in count..<oldCount {
+        let entry = entries[entryIndex(object, page: page)]
+        guard entry.aliasObject < 0, entry.compressed == nil, entry.swapSlot < 0,
+          entry.fileLease == 0, entry.framePins == 0, entry.filePins == 0,
+          entry.page >= 0, pages[entry.page].pins == 0
+        else { return false }
+      }
+      for page in count..<oldCount {
+        let index = entryIndex(object, page: page)
+        releasePage(entries[index].page)
+        entries[index] = MemoryObjectPage()
+      }
+      objects[object].pages = count
+      if count == 0 { objects[object].physicalBase = 0 }
+      return true
+    }
+
+    let additional = count - oldCount
+    if oldCount == 0 {
+      guard let start = allocateContiguousPages(count) else { return false }
+      for page in 0..<count {
+        entries[entryIndex(object, page: page)].page = start + page
+      }
+      objects[object].physicalBase = UInt64(start * pageSize)
+      objects[object].pages = count
+      return true
+    }
+
+    guard objects[object].physicalBase % UInt64(pageSize) == 0 else { return false }
+    let first = Int(objects[object].physicalBase / UInt64(pageSize))
+    guard first <= pages.count - oldCount else { return false }
+    for page in 0..<oldCount {
+      let entry = entries[entryIndex(object, page: page)]
+      guard entry.aliasObject < 0, entry.page == first + page else { return false }
+    }
+    let extensionStart = first + oldCount
+    guard extensionStart <= pages.count - additional else { return false }
+    for frame in extensionStart..<(extensionStart + additional) {
+      guard pages[frame].references == 0, pageReserved(frame), !pagePhysical(frame)
+      else { return false }
+    }
+    for frame in extensionStart..<(extensionStart + additional) { claimContiguousPage(frame) }
+    for page in oldCount..<count {
+      entries[entryIndex(object, page: page)].page = first + page
+    }
+    objects[object].pages = count
+    return true
   }
 
   private func releasePage(_ page: Int) {
@@ -1925,10 +1985,11 @@ public struct MemoryObjectSpace: ~Copyable {
   ) -> Bool {
     guard let object = objectIndex(handle), !objects[object].sealed,
       count >= 0, count <= pageCapacity, !fileBacked(object),
-      objects[object].kind != .contiguous, objects[object].kind != .physical,
+      objects[object].kind != .physical,
       objects[object].kind != .shared,
       count >= objects[object].pages || !aliasBlocksResize(object, newCount: count)
     else { return false }
+    if objects[object].kind == .contiguous { return resizeContiguous(object, pages: count) }
     if count < objects[object].pages {
       for page in count..<objects[object].pages {
         let entry = entryIndex(object, page: page)
@@ -1962,10 +2023,11 @@ public struct MemoryObjectSpace: ~Copyable {
   ) -> Bool {
     guard let object = objectIndex(handle), !objects[object].sealed,
       count >= 0, count <= pageCapacity, !fileBacked(object),
-      objects[object].kind != .contiguous, objects[object].kind != .physical,
+      objects[object].kind != .physical,
       objects[object].kind != .shared,
       count >= objects[object].pages || !aliasBlocksResize(object, newCount: count)
     else { return false }
+    if objects[object].kind == .contiguous { return resizeContiguous(object, pages: count) }
     if count < objects[object].pages {
       for page in count..<objects[object].pages {
         let entry = entries[entryIndex(object, page: page)]
@@ -2000,10 +2062,11 @@ public struct MemoryObjectSpace: ~Copyable {
   ) -> Bool {
     guard let object = objectIndex(handle), !objects[object].sealed,
       count >= 0, count <= pageCapacity, !fileBacked(object),
-      objects[object].kind != .contiguous, objects[object].kind != .physical,
+      objects[object].kind != .physical,
       objects[object].kind != .shared,
       count >= objects[object].pages || !aliasBlocksResize(object, newCount: count)
     else { return false }
+    if objects[object].kind == .contiguous { return resizeContiguous(object, pages: count) }
     if count < objects[object].pages {
       for page in count..<objects[object].pages {
         let entry = entries[entryIndex(object, page: page)]
