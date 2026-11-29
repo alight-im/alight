@@ -19,7 +19,7 @@ let swiftSettings: [SwiftSetting] = [
 /// the Codex backend is not a public API.
 let package = Package(
   name: "AISubscriptions",
-  platforms: [.macOS(.v13), .iOS(.v16), .tvOS(.v16), .watchOS(.v9)],
+  platforms: [.macOS(.v26), .iOS(.v16), .tvOS(.v16), .watchOS(.v9)],
   products: [.library(name: "AISubscriptions", targets: ["AISubscriptions"])],
   dependencies: [
     .package(path: "../ai-sdk/ai-core"),
