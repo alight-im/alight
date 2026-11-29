@@ -209,6 +209,17 @@ public final class NetPump {
   @discardableResult
   public func pump(_ id: UInt64, at now: UInt64, publish: (NetEgress) -> Bool) -> Bool {
     guard let ctx = egressContext(id) else { return false }
+    if let binding = connectionSession[id], let box = sessions[binding.session],
+      box.pipe.hasPendingFailureReset(binding.subflow)
+    {
+      _ = table.withConnection(id) { conn in
+        box.pipe.service(subflow: binding.subflow, connection: &conn, at: now, limit: 0) { bytes in
+          self.emitPacket(id, now, ctx.flow, ctx.background, bytes, publish)
+        }
+      }
+      rearm(id)
+      return !box.pipe.hasPendingFailureReset(binding.subflow)
+    }
     let progressed = table.withConnection(id) { conn in
       conn.pump(at: now) { bytes in
         self.emitPacket(id, now, ctx.flow, ctx.background, bytes, publish)
