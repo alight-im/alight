@@ -3,6 +3,10 @@ public enum VirtioNetworkFeature {
   public static let checksum: UInt64 = 1 << 0
   public static let guestChecksum: UInt64 = 1 << 1
   public static let guestTso4: UInt64 = 1 << 7
+  public static let hostTso4: UInt64 = 1 << 11
+  public static let hostTso6: UInt64 = 1 << 12
+  public static let hostEcn: UInt64 = 1 << 13
+  public static let guestHeaderLength: UInt64 = 1 << 59
   public static let mtu: UInt64 = 1 << 3
   public static let mac: UInt64 = 1 << 5
   public static let mergeableReceiveBuffers: UInt64 = 1 << 15
@@ -31,10 +35,37 @@ public enum VirtioNetworkError: Error, Equatable, Sendable {
   case lengthDoesNotFitHost
 }
 
+/// One packet at the device/link boundary. A segmented packet is still the
+/// whole TCP superframe the guest supplied; the link owns whether to segment
+/// it, tunnel it or drop it after acceptance. The checksum fields carry the
+/// pseudo-header seed for such a packet. `.max` means no checksum completion
+/// remains at this boundary.
+public struct VirtioNetworkTxPacket: Equatable, Sendable {
+  public var frame: [UInt8]
+  public var checksumStart: UInt16
+  public var checksumOffset: UInt16
+  public var gsoType: UInt8
+  /// Exact bytes through the transport header, derived from the packet itself.
+  public var headerLength: UInt16
+  public var segmentSize: UInt16
+
+  public init(
+    frame: [UInt8], checksumStart: UInt16 = .max, checksumOffset: UInt16 = 0,
+    gsoType: UInt8 = 0, headerLength: UInt16 = 0, segmentSize: UInt16 = 0
+  ) {
+    self.frame = frame
+    self.checksumStart = checksumStart
+    self.checksumOffset = checksumOffset
+    self.gsoType = gsoType
+    self.headerLength = headerLength
+    self.segmentSize = segmentSize
+  }
+}
+
 /// The host end of the virtual Ethernet link. Transmit completion means the
-/// frame was consumed by the device, never that an unreliable network delivered it.
+/// packet was consumed by the device, never that an unreliable network delivered it.
 public protocol VirtioNetworkBackend: Sendable {
-  func transmitNetworkFrame(_ frame: [UInt8], queuePair: Int)
+  func transmitNetworkPacket(_ packet: VirtioNetworkTxPacket, queuePair: Int)
   func networkLinkStatusDidChange(up: Bool)
 }
 
@@ -77,11 +108,13 @@ public struct VirtioNetworkRxPacket: Equatable, Sendable {
 }
 
 /// virtio-net device ID 1. This reference configuration implements modern
-/// 12-byte headers, transmit checksum completion, receive checksum validation
-/// and completion signalling, TCP/IPv4 receive segmentation offload, mergeable
-/// receive buffers, multi-queue automatic steering, status/announce, MAC/RX/VLAN
-/// filtering and speed/duplex reporting. It deliberately does not offer
-/// transmit GSO, IPv6/UDP receive GSO, ECN marking, RSS or notification
+/// 12-byte headers, transmit checksum completion, TCP/IPv4 and TCP/IPv6
+/// transmit segmentation offload with negotiated ECN marking, receive checksum
+/// validation and completion signalling, TCP/IPv4 receive segmentation
+/// offload, exact transmit header-length publication, mergeable receive
+/// buffers, multi-queue automatic steering, status/announce, MAC/RX/VLAN
+/// filtering and speed/duplex reporting. It deliberately does not offer UDP
+/// segmentation or fragmentation, IPv6/UDP receive GSO, RSS or notification
 /// coalescing.
 public struct VirtioNetworkDevice: Equatable, Sendable {
   public static let deviceID: UInt16 = 1
@@ -124,6 +157,8 @@ public struct VirtioNetworkDevice: Equatable, Sendable {
     precondition(maximumQueuePairs >= 1 && maximumQueuePairs <= 0x8000)
     var features = commonFeatures | VirtioNetworkFeature.checksum
       | VirtioNetworkFeature.guestChecksum | VirtioNetworkFeature.guestTso4
+      | VirtioNetworkFeature.hostTso4 | VirtioNetworkFeature.hostTso6
+      | VirtioNetworkFeature.hostEcn | VirtioNetworkFeature.guestHeaderLength
       | VirtioNetworkFeature.mtu
       | VirtioNetworkFeature.mac | VirtioNetworkFeature.mergeableReceiveBuffers
       | VirtioNetworkFeature.status
@@ -172,6 +207,8 @@ public struct VirtioNetworkDevice: Equatable, Sendable {
     // whose dependent bits cannot be honored.
     let pairs: [(UInt64, UInt64)] = [
       (VirtioNetworkFeature.guestTso4, VirtioNetworkFeature.guestChecksum),
+      (VirtioNetworkFeature.hostTso4, VirtioNetworkFeature.checksum),
+      (VirtioNetworkFeature.hostTso6, VirtioNetworkFeature.checksum),
       (VirtioNetworkFeature.controlReceive, VirtioNetworkFeature.controlQueue),
       (VirtioNetworkFeature.controlVLAN, VirtioNetworkFeature.controlQueue),
       (VirtioNetworkFeature.guestAnnounce, VirtioNetworkFeature.controlQueue),
@@ -181,6 +218,9 @@ public struct VirtioNetworkDevice: Equatable, Sendable {
     for (dependent, required) in pairs where selection & dependent != 0 && selection & required == 0 {
       throw VirtioDeviceStateError.unofferedFeature
     }
+    if selection & VirtioNetworkFeature.hostEcn != 0,
+      selection & (VirtioNetworkFeature.hostTso4 | VirtioNetworkFeature.hostTso6) == 0
+    { throw VirtioDeviceStateError.unofferedFeature }
     try state.selectFeatures(selection)
   }
 
@@ -265,19 +305,40 @@ public struct VirtioNetworkDevice: Equatable, Sendable {
     let checksumOffset = le16(bytes[8..<10])
     let numBuffers = le16(bytes[10..<12])
     guard numBuffers == 0 else { throw VirtioNetworkError.transmitFrameMalformed }
-    guard gsoType == 0 else { throw VirtioNetworkError.transmitGsoUnsupported }
     var frame = Array(bytes.dropFirst(12))
-    guard frameLengthValid(frame.count) else { throw VirtioNetworkError.transmitFrameMalformed }
-    if flags & 1 != 0 {
-      guard state.acceptedFeatures & VirtioNetworkFeature.checksum != 0 else {
-        throw VirtioNetworkError.transmitFrameMalformed
+    var packet = VirtioNetworkTxPacket(frame: frame)
+    if gsoType == 0 {
+      guard frameLengthValid(frame.count) else { throw VirtioNetworkError.transmitFrameMalformed }
+      if flags & 1 != 0 {
+        guard state.acceptedFeatures & VirtioNetworkFeature.checksum != 0 else {
+          throw VirtioNetworkError.transmitFrameMalformed
+        }
+        guard Self.checksumCompleted(
+          &frame, start: Int(checksumStart), offset: Int(checksumOffset))
+        else { throw VirtioNetworkError.transmitChecksumOffsetInvalid }
+        packet.frame = frame
       }
-      guard Self.checksumCompleted(
-        &frame, start: Int(checksumStart), offset: Int(checksumOffset))
-      else { throw VirtioNetworkError.transmitChecksumOffsetInvalid }
+    } else {
+      // A segmentation request has no meaning without its partial checksum or
+      // MSS. hdr_len is not trusted: the model parses the frame and publishes
+      // the real replicated-header length to the link. When GUEST_HDRLEN was
+      // negotiated the supplied field is contractual and must agree with it.
+      guard flags & 1 != 0, gsoSize != 0,
+        let exactHeaderLength = VirtioNetworkOffload.transmitSegmentationHeaderLength(
+          frame: frame, gsoType: gsoType,
+          checksumStart: checksumStart, checksumOffset: checksumOffset,
+          acceptedFeatures: state.acceptedFeatures)
+      else { throw VirtioNetworkError.transmitGsoUnsupported }
+      if state.acceptedFeatures & VirtioNetworkFeature.guestHeaderLength != 0,
+        headerLength != exactHeaderLength
+      { throw VirtioNetworkError.transmitFrameMalformed }
+      packet.checksumStart = checksumStart
+      packet.checksumOffset = checksumOffset
+      packet.gsoType = gsoType
+      packet.headerLength = exactHeaderLength
+      packet.segmentSize = gsoSize
     }
-    _ = (headerLength, gsoSize) // Hint-only when no segmentation offload is offered.
-    backend.transmitNetworkFrame(frame, queuePair: queuePair)
+    backend.transmitNetworkPacket(packet, queuePair: queuePair)
     return try transmitQueues[queuePair].complete(
       chain, bytesWritten: 0, layout: layout, memory: memory,
       features: state.acceptedFeatures)
