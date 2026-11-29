@@ -588,6 +588,40 @@ private func withMemorySpace(
 }
 
 
+@Test func memoryTagWritesRespectSharedSealsAndCowSnapshots() {
+  withMemorySpace { space in
+    guard let parent = space.create(kind: .anonymous, pages: 2) else {
+      Issue.record("parent")
+      return
+    }
+    let input = [UInt8](repeating: 0x5a, count: 1)
+    let firstWritten = input.withUnsafeBytes { space.write(parent, offset: 0, from: $0) }
+    let secondWritten = input.withUnsafeBytes { space.write(parent, offset: 4096, from: $0) }
+    let initialTag = space.setMemoryTag(parent, page: 0, granule: 0, tag: 5)
+    #expect(firstWritten && secondWritten && initialTag)
+    guard let shared = space.sliceShared(parent, offset: 0, count: 1),
+      let copy = space.sliceCopyOnWrite(parent, offset: 0, count: 2)
+    else {
+      Issue.record("slices")
+      return
+    }
+    let retagged = space.setMemoryTag(shared, page: 0, granule: 0, tag: 7)
+    let parentTag = space.memoryTag(parent, page: 0, granule: 0)
+    let sharedTag = space.memoryTag(shared, page: 0, granule: 0)
+    let copyTag = space.memoryTag(copy, page: 0, granule: 0)
+    #expect(retagged && parentTag == 7 && sharedTag == 7 && copyTag == 5)
+    let sealed = space.seal(shared)
+    let deniedParent = space.setMemoryTag(parent, page: 0, granule: 0, tag: 8)
+    let deniedShared = space.setMemoryTag(shared, page: 0, granule: 0, tag: 8)
+    let otherPage = space.setMemoryTag(parent, page: 1, granule: 0, tag: 9)
+    let independent = space.setMemoryTag(copy, page: 0, granule: 0, tag: 10)
+    let finalParentTag = space.memoryTag(parent, page: 0, granule: 0)
+    let finalCopyTag = space.memoryTag(copy, page: 0, granule: 0)
+    #expect(sealed && !deniedParent && !deniedShared && otherPage && independent)
+    #expect(finalParentTag == 7 && finalCopyTag == 10)
+  }
+}
+
 @Test func cachePolicyChangePreservesPinnedAndSharedFramesOnFailure() {
   withMemorySpace(pageSlots: 3, reserveCount: 1) { space in
     guard let parent = space.create(kind: .anonymous, pages: 1) else {

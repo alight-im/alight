@@ -11,13 +11,28 @@ struct LoaderExtent {
   }
 }
 
+private func disjointHandoffRegions(
+  _ regions: UnsafeBufferPointer<FirmwareRegion>, _ output: UnsafeMutableRawBufferPointer
+) -> Bool {
+  guard regions.count <= Int.max / MemoryLayout<FirmwareRegion>.stride else { return false }
+  let regionSize = UInt(regions.count * MemoryLayout<FirmwareRegion>.stride)
+  if regionSize == 0 || output.isEmpty { return true }
+  guard let regionBase = regions.baseAddress, let outputBase = output.baseAddress else { return false }
+  let start = UInt(bitPattern: regionBase), destination = UInt(bitPattern: outputBase)
+  let outputSize = UInt(output.count)
+  guard regionSize <= UInt.max - start, outputSize <= UInt.max - destination else { return false }
+  return start + regionSize <= destination || destination + outputSize <= start
+}
+
 // Only exact, held EFI reservations become typed boot information or boot-set
 // entries. Adjacent, unrelated LoaderData pages never inherit either type.
 func writeHandoffMap(
   _ regions: UnsafeBufferPointer<FirmwareRegion>, archive: LoaderExtent,
   handoff: LoaderExtent, into output: UnsafeMutableRawBufferPointer
 ) -> Int? {
-  guard archive.valid, handoff.valid, archive.kind == 7, handoff.kind == 8 else { return nil }
+  guard archive.valid, handoff.valid, archive.kind == 7, handoff.kind == 8,
+    disjointHandoffRegions(regions, output)
+  else { return nil }
   let first = archive.base < handoff.base ? archive : handoff
   let second = archive.base < handoff.base ? handoff : archive
   guard first.base + first.length <= second.base else { return nil }
@@ -69,7 +84,11 @@ func writeHandoffMap(
   ) -> Bool {
     guard storage.length >= 8192, storage.length <= UInt64(Int.max),
       let destination = UnsafeMutableRawPointer(bitPattern: UInt(storage.base)),
-      archiveBytes > 0, archiveBytes <= archive.length
+      archiveBytes > 0, archiveBytes <= archive.length,
+      validExtent(storage.base, length: storage.length), validExtent(archive.base, length: archive.length),
+      storage.base + storage.length <= archive.base || archive.base + archive.length <= storage.base,
+      disjointHandoffRegions(
+        regions, .init(start: destination, count: Int(storage.length)))
     else { return false }
     let block = UnsafeMutableRawBufferPointer(start: destination, count: 4096)
     block[0] = 0

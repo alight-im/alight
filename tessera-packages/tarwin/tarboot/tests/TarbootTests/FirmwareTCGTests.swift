@@ -1,3 +1,4 @@
+import TarwinBoot
 import Testing
 
 @testable import Tarboot
@@ -22,10 +23,10 @@ import Testing
 
   @Test func capturedLogSurvivesRejectedAliasedExit() {
     let log = UnsafeMutableRawPointer.allocate(byteCount: 4096, alignment: 4096)
-    let storage = UnsafeMutableRawPointer.allocate(byteCount: 4096, alignment: 4096)
+    let storage = UnsafeMutableRawPointer.allocate(byteCount: 8192, alignment: 4096)
     defer { log.deallocate(); storage.deallocate() }
     log.initializeMemory(as: UInt8.self, repeating: 0, count: 4096)
-    storage.initializeMemory(as: UInt8.self, repeating: 0xa5, count: 4096)
+    storage.initializeMemory(as: UInt8.self, repeating: 0xa5, count: 8192)
     let spec = Array("Spec ID Event03".utf8) + [0] + [0,0,0,0,0,2,0,2,1,0,0,0,11,0,32,0,0]
     let source = UnsafeMutableRawBufferPointer(start: log, count: 4096)
     source[4] = 3
@@ -58,7 +59,7 @@ import Testing
     }
     let allocate: @convention(c) (UInt32, UInt32, UInt, UnsafeMutablePointer<UInt64>) -> UInt = {
       _, _, count, address in
-      guard count == 1, let fixture = captureFixture else { return 1 }
+      guard (count == 1 || count == 2), let fixture = captureFixture else { return 1 }
       address.pointee = UInt64(UInt(bitPattern: fixture.pointee.storage))
       return 0
     }
@@ -115,10 +116,17 @@ import Testing
               map.withUnsafeMutableBytes { raw in
                 regions.withUnsafeMutableBufferPointer { view in
                   guard var fw = FirmwareBootServices(image: s.baseAddress!, system: s.baseAddress!),
-                    let pages = fw.reserveLoaderPages(1) else {
+                    let pages = fw.reserveLoaderPages(1),
+                    let handoff = fw.reserveLoaderPages(2) else {
                     Issue.record("invalid firmware fixture")
                     return
                   }
+                  let beforeHandoff = Array(UnsafeRawBufferPointer(start: storage, count: 8192))
+                  let handedOff = writeHandoff(
+                    emptyBootInfo(), regions: UnsafeBufferPointer(view), storage: handoff,
+                    archive: handoff, archiveBytes: 1)
+                  #expect(!handedOff)
+                  #expect(Array(UnsafeRawBufferPointer(start: storage, count: 8192)) == beforeHandoff)
                   var archive: UInt8 = 1
                   let measured = withUnsafeBytes(of: &archive) { input in
                     fw.measureBootSet(input, configuration: input)

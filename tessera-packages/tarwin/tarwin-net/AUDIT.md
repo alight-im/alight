@@ -77,7 +77,10 @@ within each section.
    endpoint writes move through the scheduler, joined subflows attach, and
    session counters are endpoint-surface totals. The worker enables
    automatic adoption, refreshes endpoint bindings before operations, and
-   immediately services accepted session writes and closes. A backpressured
+   immediately services accepted session writes and closes. Ordinary TCP
+   endpoints now offer or answer MP_CAPABLE with fresh worker entropy and
+   fall back to plain TCP for peers without it; passive MP_JOIN lookup
+   still needs worker integration. A backpressured
    mapping arms a retry deadline while its full slice is writable; a
    smaller window does not cause a partial mapping write. Session
    zero-window probing and resegmentation after an MSS decrease remain

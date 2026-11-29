@@ -66,7 +66,8 @@ public final class NetWorker {
   private var operations: [Operation] = []
   /// Wire frames ingress hooks hand the loop, oldest first.
   private var ingressQueue: [[UInt8]] = []
-  /// Entropy source for listener promotion (unpredictable ISS).
+  /// Independent, unpredictable 32-bit draws for listener ISS, MPTCP
+  /// keys and join nonce seeds. Test compositions may inject fixed draws.
   private let entropy: () -> (UInt32, UInt32?)
   /// Composition-owned Fast Open server key rotation. The authority reads
   /// this closure on every issue/validation so rotation never requires
@@ -140,7 +141,9 @@ public final class NetWorker {
     case .stream(let connection, let session)?:
       let deadline = linger == 0 ? 0 : clock &+ UInt64(linger) &* 1_000_000_000
       if let session {
-        _ = pump.finishSession(session)
+        if pump.finishSession(session) {
+          _ = pump.serviceSession(session, at: clock, publish: { self.publishEgress($0) })
+        }
         for subflow in pump.sessionConnections(session) {
           closingStreams[subflow] = deadline
         }
@@ -364,6 +367,8 @@ public final class NetWorker {
   /// endpointListen: register the endpoint as a pump listener. Requires
   /// networkServer; the endpoint must be unbound or bound — a bound tuple
   /// fixes local/port, an unbound one needs them here.
+  /// Ordinary TCP listeners negotiate MPTCP when offered; nil selects a
+  /// fresh key from the worker's entropy source, not TCP-only operation.
   @discardableResult
   public func listenEndpoint(
     _ koid: UInt64, local: [UInt8], port: UInt16, backlog: Int, receiveBytes: Int,
@@ -399,7 +404,7 @@ public final class NetWorker {
         serverEntitled: true, local: local, port: port, interface: UInt64(interface),
         epoch: epoch, backlog: backlog, receiveBytes: receiveBytes, control: control,
         fastOpen: fastOpenAuthority,
-        multipathKeys: multipathKeys, multipathJoin: multipathJoin)
+        multipathKeys: multipathKeys ?? pump.sessionEntropy, multipathJoin: multipathJoin)
     else { return .invalidTuple }
     let id = pump.addListener(consume listener)
     endpoints[koid] = .listener(id)
@@ -410,7 +415,8 @@ public final class NetWorker {
   /// the handshake. Requires networkClient (or networkServer — servers
   /// connect back). Completion is asynchronous — the operation slice polls
   /// handshake state; this is only the synchronous initiation surface.
-  /// Returns the pump connection id on success.
+  /// Returns the pump connection id on success. A nil multipath key draws
+  /// a fresh one; a peer without MP_CAPABLE falls back to ordinary TCP.
   @discardableResult
   public func connectEndpoint(
     _ koid: UInt64, remote: [UInt8], remotePort: UInt16, localPort: UInt16,
@@ -434,7 +440,7 @@ public final class NetWorker {
     guard
       let connection = TcpConnection(
         path: path, initialSequence: initialSequence, receiveBytes: receiveBytes,
-        retries: retries, multipathKey: multipathKey)
+        retries: retries, multipathKey: multipathKey ?? pump.sessionEntropy())
     else { return .failure(.invalidTuple) }
     guard let id = pump.add(consume connection) else { return .failure(.tableFull) }
     let fastOpen = fastOpenStart(
