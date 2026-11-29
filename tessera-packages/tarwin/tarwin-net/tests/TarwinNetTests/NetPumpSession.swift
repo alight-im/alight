@@ -17,7 +17,7 @@ final class NetPumpSessionTests: XCTestCase {
 
   /// An established multipath-capable connection inside the pump, with
   /// its scheduler installed. Mirrors the wire() tuple direction.
-  private func multipathConnection(_ pump: NetPump) -> UInt64? {
+  private func multipathConnection(_ pump: NetPump, checksum: Bool = false) -> UInt64? {
     let path = TcpPath(
       local: [192, 0, 2, 2], remote: [192, 0, 2, 1], localPort: 0x8144, remotePort: 80,
       mtu: 1500)!
@@ -28,9 +28,10 @@ final class NetPumpSessionTests: XCTestCase {
     guard let id = pump.add(conn) else { return nil }
     let sink = Sink()
     pump.connect(id, at: 0) { e in sink.publish(e) }
-    // SYN/ACK with MP_CAPABLE: server key, no checksum.
+    // SYN/ACK with MP_CAPABLE and optional checksum negotiation.
     let body = MpCapable(
-      version: 1, flags: MpCapable.flagHmacSha256, senderKey: serverKey, receiverKey: nil,
+      version: 1, flags: MpCapable.flagHmacSha256 | (checksum ? MpCapable.flagChecksum : 0),
+      senderKey: serverKey, receiverKey: nil,
       dataLevelLength: nil
     ).encode(role: .synAck, checksum: false)
     var options: [UInt8] = [2, 4, 5, 0xb4, 30, UInt8(2 + body.count)] + body
@@ -94,6 +95,52 @@ final class NetPumpSessionTests: XCTestCase {
     XCTAssertEqual(pump.readSession(session, upTo: 100), payload)
     XCTAssertEqual(pump.sessionInfo(session)?.bytesReceived, 60)
     XCTAssertEqual(pump.sessionReadable(session), 0)
+  }
+
+  func testChecksumFailureResetPrecedesOrdinaryPumpOutput() {
+    let pump = NetPump(capacity: 4)
+    guard let id = multipathConnection(pump, checksum: true) else {
+      return XCTFail("no connection")
+    }
+    let session = sessionOne(pump, connection: id)
+    let path = TcpPath(
+      local: [192, 0, 2, 2], remote: [192, 0, 2, 1], localPort: 0x8145,
+      remotePort: 80, mtu: 1500)!
+    guard let other = TcpConnection(
+      path: path, initialSequence: 2000, receiveBytes: 65536, retries: 3),
+      let otherId = pump.add(other)
+    else { return XCTFail("no second subflow") }
+    XCTAssertTrue(pump.attachSubflow(session: session, connection: otherId, subflow: 2, mss: 1000))
+    let payload: [UInt8] = [1, 2, 3]
+    let sum = mpDssChecksum(
+      dsn: serverIdsn, subflowSequence: 71, dataLevelLength: 3, payload: payload) ^ 0xffff
+    let body = DssOption(
+      dataAck: nil, dataSequence: serverIdsn, subflowSequence: 71,
+      dataLevelLength: 3, checksum: sum, dataFin: false
+    ).encode(ack64: false, dsn64: true)
+    var options: [UInt8] = [30, UInt8(2 + body.count)] + body
+    while options.count % 4 != 0 { options.append(1) }
+    let packet = tcpSegment(
+      wire(71, payload, flags: 16, options: options, ack: 1001, window: 60000))!
+    XCTAssertTrue(pump.input(packet, at: 5))
+    var attempted: [TcpSegment] = []
+    XCTAssertFalse(pump.pump(id, at: 6) { egress in
+      if let segment = tcpSegment(egress.bytes) { attempted.append(segment) }
+      return false
+    })
+    XCTAssertEqual(attempted.count, 1)
+    XCTAssertTrue(attempted[0].flags & 4 != 0)
+    XCTAssertTrue(attempted[0].options.multipath.contains { $0.subtype == 6 })
+    XCTAssertEqual(pump.state(of: id), .established)
+    let sink = Sink()
+    XCTAssertTrue(pump.pump(id, at: 7) { e in sink.publish(e) })
+    XCTAssertEqual(sink.packets.count, 1)
+    guard let emitted = sink.packets.first.flatMap({ tcpSegment($0.bytes) }) else {
+      return XCTFail("reset not emitted")
+    }
+    XCTAssertTrue(emitted.flags & 4 != 0)
+    XCTAssertTrue(emitted.options.multipath.contains { $0.subtype == 6 })
+    XCTAssertEqual(pump.state(of: id), .reset)
   }
 
   func testUnboundConnectionInputDoesNotTouchSessions() {

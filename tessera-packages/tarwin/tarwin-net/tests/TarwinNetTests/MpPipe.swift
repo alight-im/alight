@@ -538,6 +538,31 @@ final class MpPipeTests: XCTestCase {
     XCTAssertEqual(decoded.dataSequence, serverIdsn)
   }
 
+  func testChecksumFailureDiscardsBufferedSuffixAcrossSubflows() {
+    guard var failed = openExternalChecksum(), var survivor = openExternalChecksum() else {
+      return XCTFail("no connection")
+    }
+    var pipe = makePipe()
+    pipe.addSubflow(1, mss: 1000, first: true)
+    pipe.addSubflow(2, mss: 1000)
+    feedInboundChecksummed(
+      &survivor, seq: 71, dsn: serverIdsn &+ 3, payload: [7, 8, 9], corrupt: false, at: 3)
+    pipe.input(subflow: 2, connection: &survivor)
+    XCTAssertEqual(pipe.readableBytes, 0)
+    feedInboundChecksummed(
+      &failed, seq: 71, dsn: serverIdsn &+ 4, payload: [8, 9], corrupt: true, at: 4)
+    pipe.input(subflow: 1, connection: &failed)
+    feedInboundChecksummed(
+      &survivor, seq: 74, dsn: serverIdsn, payload: [1, 2, 3], corrupt: false, at: 5)
+    pipe.input(subflow: 2, connection: &survivor)
+    XCTAssertEqual(pipe.read(upTo: 10), [1, 2, 3, 7])
+    XCTAssertEqual(pipe.dataAckPosition, serverIdsn &+ 4)
+    feedInboundChecksummed(
+      &survivor, seq: 77, dsn: serverIdsn &+ 4, payload: [8, 9], corrupt: false, at: 6)
+    pipe.input(subflow: 2, connection: &survivor)
+    XCTAssertEqual(pipe.read(upTo: 10), [8, 9])
+  }
+
   func testMpFailResetBackpressureRetriesBeforeLocalClose() {
     guard var c = openExternalChecksum() else { return XCTFail("no connection") }
     var pipe = makePipe()

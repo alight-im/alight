@@ -80,6 +80,11 @@ public struct NativePageIndex {
     guard nodes.count >= nodeCount, covers(offset: offset, pageSize: pageSize)
     else { return nil }
     var used = 0
+    func put(_ value: UInt32, at offset: Int) {
+      for byte in 0..<4 {
+        output[offset + byte] = UInt8(truncatingIfNeeded: value >> UInt32(byte * 8))
+      }
+    }
     let first = Int(offset / 1024)
     for leaf in first..<first + Int(pageSize / 1024) {
       var at = leaf
@@ -90,14 +95,14 @@ public struct NativePageIndex {
         if sibling < width {
           guard output.count - used >= 32 else { return nil }
           let cv = nodes[base + sibling]
-          output.storeBytes(of: cv.w0.littleEndian, toByteOffset: used, as: UInt32.self)
-          output.storeBytes(of: cv.w1.littleEndian, toByteOffset: used + 4, as: UInt32.self)
-          output.storeBytes(of: cv.w2.littleEndian, toByteOffset: used + 8, as: UInt32.self)
-          output.storeBytes(of: cv.w3.littleEndian, toByteOffset: used + 12, as: UInt32.self)
-          output.storeBytes(of: cv.w4.littleEndian, toByteOffset: used + 16, as: UInt32.self)
-          output.storeBytes(of: cv.w5.littleEndian, toByteOffset: used + 20, as: UInt32.self)
-          output.storeBytes(of: cv.w6.littleEndian, toByteOffset: used + 24, as: UInt32.self)
-          output.storeBytes(of: cv.w7.littleEndian, toByteOffset: used + 28, as: UInt32.self)
+          put(cv.w0, at: used)
+          put(cv.w1, at: used + 4)
+          put(cv.w2, at: used + 8)
+          put(cv.w3, at: used + 12)
+          put(cv.w4, at: used + 16)
+          put(cv.w5, at: used + 20)
+          put(cv.w6, at: used + 24)
+          put(cv.w7, at: used + 28)
           used += 32
         }
         base += width

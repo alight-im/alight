@@ -60,9 +60,9 @@ within each section.
    session counters are endpoint-surface totals. Multi-subflow checksum
    failure now closes the affected subflow with a TCP RST carrying MP_FAIL
    at the exact failing DSN. A checksum failure stops further payload on
-   that subflow, but checksum validation still assumes each mapping is
-   contained in one segment; mapping-spanning reassembly and discarding
-   already buffered connection-level data after a failure remain open.
+   that subflow and discards buffered connection-level data from the failed
+   DSN onward. Checksum validation still assumes each mapping is contained
+   in one segment; mapping-spanning reassembly remains open.
    Remaining: the single-subflow MP_FAIL /
    infinite-mapping exchange, reverse-direction MP_FAIL handling, and
    composition teardown policy after MP_FASTCLOSE.

@@ -218,6 +218,17 @@ public struct MpReceivePlane {
   }
   /// The cumulative data acknowledgment for the next outgoing DSS option.
   public var dataAck: UInt64 { tip }
+  /// Discard unacknowledged held data at and beyond a failed mapping.
+  /// Already delivered bytes cannot be recalled; the cumulative ACK never
+  /// moves backwards. Comparisons use the data sequence's wrapping space.
+  mutating func discardHeld(from position: UInt64) {
+    segments = segments.compactMap { segment in
+      let keep = dsnDelta(position, segment.dsn)
+      guard keep > 0 else { return nil }
+      guard keep <= Int64(segment.bytes.count) else { return segment }
+      return (segment.dsn, Array(segment.bytes.prefix(Int(keep))), false)
+    }
+  }
   /// Ingest one mapping. Payload contiguous with the tip delivers through
   /// `emit` in connection order; anything ahead of it is held within
   /// `capacity` bytes, and beyond that discarded — never data-acknow-
