@@ -37,7 +37,7 @@ import Testing
   #expect(CandidateSpan(FirmwareRegion(base: .max-4095, length: 4096, type: 7, attributes: 8), bytes: p, alignment: p) == nil)
 }
 
-#if arch(arm64)
+#if arch(arm64) || (arch(x86_64) && TARBOOT_EFI_PE_COFF)
   nonisolated(unsafe) private var rngTable: UnsafeRawPointer?
   @Test func failedFirmwareSeedIsNeverPublished() {
     let locate: LocateProtocol = { id, _, out in
@@ -46,7 +46,9 @@ import Testing
       return 0
     }
     let generate: RandomBytes = { _, algorithm, count, output in
-      precondition(algorithm?.load(as: UInt64.self) == 0x4827_b6e8_e431_76d7 && count == 64)
+      precondition(algorithm?.load(as: UInt64.self) == 0x4827_b6e8_e431_76d7
+        && algorithm?.load(fromByteOffset: 8, as: UInt64.self) == 0x6185_b6c4_fd7f_84b7
+        && count == 64)
       output.storeBytes(of: UInt64.max, as: UInt64.self)
       return 1
     }
@@ -62,6 +64,36 @@ import Testing
       }
     }
     #expect(storage[0] == 127 && storage[65] == 127 && storage[1...64].allSatisfy { $0 == 0 })
+    let refusedWord: RandomBytes = { _, algorithm, count, output in
+      let id = algorithm?.load(as: UInt64.self)
+      let tail = algorithm?.load(fromByteOffset: 8, as: UInt64.self)
+      precondition(count == 8 && ((id == 0x4045_4d8c_44f0_de6e && tail == 0x9e6b_8568_d14d_c7a8)
+        || (id == 0x4f53_ae85_c514_9b43 && tail == 0xe7a9_d335_43b9_8299)
+        || (id == 0x4d42_603b_a7af_67cb && tail == 0x963f_29b6_bf70_21ba)))
+      output.storeBytes(of: UInt64.max, as: UInt64.self)
+      return 1
+    }
+    table.withUnsafeMutableBytes { raw in
+      raw.storeBytes(of: refusedWord, toByteOffset: 8, as: RandomBytes.self)
+      rngTable = UnsafeRawPointer(raw.baseAddress!)
+      defer { rngTable = nil }
+      #expect(FirmwareRNG.readWord(locate) == nil)
+    }
+    let hmacWord: RandomBytes = { _, algorithm, count, output in
+      precondition(count == 8)
+      let id = algorithm?.load(as: UInt64.self)
+      let tail = algorithm?.load(fromByteOffset: 8, as: UInt64.self)
+      if id == 0x4045_4d8c_44f0_de6e { return 1 }
+      precondition(id == 0x4f53_ae85_c514_9b43 && tail == 0xe7a9_d335_43b9_8299)
+      output.storeBytes(of: UInt64(0x5555_5555_5555_5555), as: UInt64.self)
+      return 0
+    }
+    table.withUnsafeMutableBytes { raw in
+      raw.storeBytes(of: hmacWord, toByteOffset: 8, as: RandomBytes.self)
+      rngTable = UnsafeRawPointer(raw.baseAddress!)
+      defer { rngTable = nil }
+      #expect(FirmwareRNG.readWord(locate) == 0x5555_5555_5555_5555)
+    }
     if #available(macOS 26, *) {
       let handles: LocateHandles = { kind, _, _, length, out in
         precondition(kind == 2 && length.pointee >= 8)
@@ -75,7 +107,11 @@ import Testing
         return 0
       }
       let fill: RandomBytes = { _, alg, count, output in
-        precondition(alg?.load(as: UInt64.self) == 0x4827_b6e8_e431_76d7 && count == 64)
+        let id = alg?.load(as: UInt64.self)
+        let tail = alg?.load(fromByteOffset: 8, as: UInt64.self)
+        precondition((count == 64 && id == 0x4827_b6e8_e431_76d7
+          && tail == 0x6185_b6c4_fd7f_84b7)
+          || (count == 8 && id == 0x4045_4d8c_44f0_de6e && tail == 0x9e6b_8568_d14d_c7a8))
         for i in 0..<Int(count) { output.storeBytes(of: UInt8(i), toByteOffset: i, as: UInt8.self) }
         return 0
       }
@@ -87,6 +123,9 @@ import Testing
           #expect(FirmwareRNG.readSeed(nil, handles: handles, protocolFor: lookup,
             into: .init(rebasing: bytes[1...64])))
         }
+        #expect(FirmwareRNG.readWord(locate) == 0x0706_0504_0302_0100)
+        #expect(FirmwareRNG.readWord(nil, handles: handles, protocolFor: lookup)
+          == 0x0706_0504_0302_0100)
       }
       #expect(storage == [127] + (0..<64).map(UInt8.init) + [127])
     }
