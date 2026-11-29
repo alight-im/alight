@@ -198,15 +198,47 @@ final class CallContext: HandleCallContext, EventNamespace, ChannelCreateContext
     switch clock { case 0: return time.monotonic; case 1: return time.boot; case 2: return time.utc; default: return nil }
   }
   struct Word: PinnedWaitWord {
-    let bytes: UnsafeMutableRawBufferPointer
+    let bytes: UnsafeMutableRawBufferPointer?
+    let width: UInt32
     let physical: WaitAddress
+    var objectLoad: (() -> UInt64?)?
     func load() -> UInt64? {
-      bytes.count == 4 ? UInt64(bytes.loadUnaligned(as: UInt32.self)) : bytes.loadUnaligned(as: UInt64.self)
+      if let objectLoad { return objectLoad() }
+      guard let bytes else { return nil }
+      return bytes.count == 4 ? UInt64(bytes.loadUnaligned(as: UInt32.self)) : bytes.loadUnaligned(as: UInt64.self)
     }
   }
   func withReadable<R>(_ address: UInt64, width: UInt32, _ body: (Word) -> R) -> R? {
-    guard let span = process.span(address, count: UInt64(width)) else { return nil }
-    return body(Word(bytes: span, physical: WaitAddress(frame: address / 4096, offset: UInt32(address % 4096))))
+    if let span = process.span(address, count: UInt64(width)) {
+      return body(Word(bytes: span, width: width,
+        physical: WaitAddress(frame: address / 4096, offset: UInt32(address % 4096))))
+    }
+    // Memory-object-backed user memory: every spec user mapping is object
+    // backed, so the object bytes ARE the user memory content. The wait key
+    // is the backing identity — object slot and 4096-byte page — exactly the
+    // physical-page keying Sync.wake needs to connect waiters across
+    // processes that mapped the same object. Shared slices alias the backing
+    // under their own object identity; that aliasing edge is a harness
+    // approximation, same-object mappings key exactly.
+    guard let userSpace = process.userSpace,
+      let info = userSpace.space.pointee.lookup(address, write: false, execute: false)
+    else { return nil }
+    let objectOffset = info.objectOffset
+    let frame = (UInt64(info.object.slot) << 32) | (objectOffset / 4096)
+    let key = WaitAddress(frame: frame, offset: UInt32(objectOffset % 4096))
+    let composition = state.memoryComposition
+    let handle = info.object
+    let load: () -> UInt64? = {
+      var bytes = [UInt8](repeating: 0, count: Int(width))
+      let ok = bytes.withUnsafeMutableBytes {
+        composition.objects.read(handle, offset: Int(objectOffset), into: $0)
+      }
+      guard ok else { return nil }
+      var value: UInt64 = 0
+      for i in 0..<Int(width) { value |= UInt64(bytes[i]) << UInt64(i * 8) }
+      return value
+    }
+    return body(Word(bytes: nil, width: width, physical: key, objectLoad: load))
   }
   func critical<R>(_ body: () -> R) -> R { body() }
   func monotonic() -> UInt64 { state.now().monotonic }

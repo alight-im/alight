@@ -192,6 +192,23 @@ final class HostedMemoryCallContext: MemoryCallContext {
     state.retired.append(object)
   }
 
+  /// File-backed mappings fail closed in the hosted kernel: no File kernel
+  /// objects exist here at all (the TRFS pager boundary is lane-blocked), so
+  /// there is never a stable backing to acquire.
+  func acquireFileBacking(_ header: UnsafePointer<ObjectHeader>) -> MemoryFileBacking? { nil }
+  func releaseFileBacking(_ backing: MemoryFileBacking) {}
+
+  /// Private-map clones and their destruction carry the composition's
+  /// compressed/swap ownership in the full kernel; the hosted harness wires
+  /// neither compression nor swap, so the plain object-space operations are
+  /// exactly the composition's ownership here.
+  func cloneMemoryObject(_ object: MemoryObjectHandle) -> MemoryObjectHandle? {
+    state.memoryComposition.objects.clone(object)
+  }
+  func destroyMemoryObject(_ object: MemoryObjectHandle) -> Bool {
+    state.memoryComposition.objects.destroy(object)
+  }
+
   func withCallerSpace<R>(_ body: (borrowing UserAddressSpace) -> R) -> R {
     body(process.userSpace!.space.pointee)
   }

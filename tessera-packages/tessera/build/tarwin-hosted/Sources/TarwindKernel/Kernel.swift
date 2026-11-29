@@ -120,7 +120,9 @@ final class KernelState: @unchecked Sendable {
     else { throw TarwindError.unavailable }
     memoryComposition = MemoryComposition(
       objects: consume space,
-      bindings: arena.uninitialized(MemoryComposition.Binding.self, count: KernelState.memoryBindingCapacity))
+      bindings: arena.uninitialized(MemoryComposition.Binding.self, count: KernelState.memoryBindingCapacity),
+      internalObjects: arena.uninitialized(
+        MemoryComposition.InternalObject.self, count: KernelState.memoryBindingCapacity))
     host.bootStage("syscalls")
     host.bootStage("storage")
     dataVolume = try openDataVolume(path: config.diskPath)
