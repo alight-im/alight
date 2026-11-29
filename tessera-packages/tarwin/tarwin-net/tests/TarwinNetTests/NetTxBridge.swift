@@ -107,6 +107,10 @@ final class NetTxBridgeZeroCopyTests: XCTestCase {
   func testReferencedPacketDrainsWithoutPoolConsumption() {
     let b = bridge()
     let payload: [UInt8] = Array(repeating: 0x5a, count: 100)
+    let pinned = UnsafeMutableRawBufferPointer.allocate(byteCount: payload.count, alignment: 1)
+    defer { pinned.deallocate() }
+    payload.withUnsafeBytes { pinned.copyMemory(from: $0) }
+    let referenced = UnsafeRawBufferPointer(pinned)
     var released: [(UInt64, TxDisposition)] = []
     XCTAssertTrue(b.publishReferenced(packet(flow: 1), pin: 42) { pin, d in
       released.append((pin, d))
@@ -115,14 +119,19 @@ final class NetTxBridgeZeroCopyTests: XCTestCase {
     XCTAssertTrue(b.publish(NetEgress(connection: 1, bytes: [1], notBefore: 0, flow: 2, background: false)))
     XCTAssertTrue(b.publish(NetEgress(connection: 1, bytes: [2], notBefore: 0, flow: 3, background: false)))
     var out: [[UInt8]] = []
+    var sawPinnedBytes = false
     let sent = b.drain(at: 0, congested: false, read: { pin in
-      pin == 42 ? payload[...] : nil
+      pin == 42 ? referenced : nil
     }) { bytes, _ in
+      if bytes.count == payload.count && bytes.baseAddress == referenced.baseAddress {
+        sawPinnedBytes = true
+      }
       out.append(Array(bytes))
       return true
     }
     XCTAssertEqual(sent, 3)
     XCTAssertTrue(out.contains(payload))
+    XCTAssertTrue(sawPinnedBytes)
     // completion reported the pin back to its owner
     XCTAssertEqual(released.count, 1)
     XCTAssertEqual(released[0].0, 42)
@@ -135,7 +144,14 @@ final class NetTxBridgeZeroCopyTests: XCTestCase {
     // no reader: nothing dispatches, nothing is lost
     XCTAssertEqual(b.drain(at: 0, congested: false) { _, _ in true }, 0)
     // with a reader the same packet transmits
-    XCTAssertEqual(b.drain(at: 0, congested: false, read: { _ in [9][...] }) { _, _ in true }, 1)
+    let pinned = UnsafeMutableRawBufferPointer.allocate(byteCount: 100, alignment: 1)
+    defer { pinned.deallocate() }
+    for i in pinned.indices { pinned[i] = 9 }
+    XCTAssertEqual(
+      b.drain(
+        at: 0, congested: false,
+        read: { _ in UnsafeRawBufferPointer(pinned) }
+      ) { _, _ in true }, 1)
     _ = released
   }
 
@@ -146,9 +162,26 @@ final class NetTxBridgeZeroCopyTests: XCTestCase {
 
   func testReferencedObeysDepartureTimes() {
     let b = bridge()
+    let pinned = UnsafeMutableRawBufferPointer.allocate(byteCount: 100, alignment: 1)
+    defer { pinned.deallocate() }
+    for i in pinned.indices { pinned[i] = 1 }
+    let referenced = UnsafeRawBufferPointer(pinned)
     XCTAssertTrue(b.publishReferenced(packet(flow: 1, notBefore: 500), pin: 42) { _, _ in })
-    XCTAssertEqual(b.drain(at: 499, congested: false, read: { _ in [1][...] }) { _, _ in true }, 0)
-    XCTAssertEqual(b.drain(at: 500, congested: false, read: { _ in [1][...] }) { _, _ in true }, 1)
+    XCTAssertEqual(b.drain(at: 499, congested: false, read: { _ in referenced }) { _, _ in true }, 0)
+    XCTAssertEqual(b.drain(at: 500, congested: false, read: { _ in referenced }) { _, _ in true }, 1)
+  }
+
+  func testReferencedReaderLengthMismatchStaysQueued() {
+    let b = bridge()
+    let pinned = UnsafeMutableRawBufferPointer.allocate(byteCount: 99, alignment: 1)
+    defer { pinned.deallocate() }
+    for i in pinned.indices { pinned[i] = 1 }
+    XCTAssertTrue(b.publishReferenced(packet(flow: 1), pin: 42) { _, _ in })
+    XCTAssertEqual(
+      b.drain(
+        at: 0, congested: false,
+        read: { _ in UnsafeRawBufferPointer(pinned) }
+      ) { _, _ in true }, 0)
   }
 
   func testQueueFullReleasesOwnershipBackToCaller() {
