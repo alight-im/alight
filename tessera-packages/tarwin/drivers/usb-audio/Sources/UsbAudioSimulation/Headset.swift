@@ -18,6 +18,10 @@ public final class SimulatedHeadset: SimulatedUsbDevice {
     /// Playback runs on the device's own clock, which it reports on a
     /// feedback endpoint; otherwise the device adapts to the host.
     public var asynchronous = false
+    /// Playback runs on the device's own clock and is paced by an input
+    /// data endpoint of its own setting (implicit feedback), not by a
+    /// feedback endpoint. This implies `asynchronous`.
+    public var implicitFeedback = false
     /// How far the device's clock is from the nominal rate, in parts per
     /// million.
     public var clockOffset = 0
@@ -66,6 +70,7 @@ public final class SimulatedHeadset: SimulatedUsbDevice {
   private var notifications: [[UInt8]] = []
   private var playbackBalance = 0  // 16.16 frames ahead of the device's clock
   private var captureCarry: UInt64 = 0
+  private var implicitCarry: UInt64 = 0
   private var captureSample: UInt16 = 0
   private var driftReported = false
 
@@ -75,7 +80,7 @@ public final class SimulatedHeadset: SimulatedUsbDevice {
   /// The rate the device's own clock gives, in frames a second, 16.16.
   private var deviceRate: UInt64 {
     let nominal = UInt64(rate) << 16
-    guard options.asynchronous else { return nominal }
+    guard options.asynchronous || options.implicitFeedback else { return nominal }
     return UInt64(Int64(nominal) + Int64(nominal) * Int64(options.clockOffset) / 1_000_000)
   }
 
@@ -163,13 +168,23 @@ public final class SimulatedHeadset: SimulatedUsbDevice {
       return endpoint
     }
     func playback(_ alternate: UInt8, bytes: UInt8) -> SimulatedInterface {
+      let asynchronous = options.asynchronous || options.implicitFeedback
       var endpoints = [
-        data(0x01, options.asynchronous ? 0x05 : 0x09, 2 * Int(bytes), synch: options.asynchronous ? 0x81 : 0)
+        data(
+          0x01, asynchronous ? 0x05 : 0x09, 2 * Int(bytes),
+          synch: options.implicitFeedback ? 0x84 : asynchronous ? 0x81 : 0)
       ]
-      if options.asynchronous {
+      if options.asynchronous && !options.implicitFeedback {
         var feedback = SimulatedEndpoint(
           address: 0x81, attributes: 0x11, maxPacket: two ? 4 : 3, interval: interval)
         if !two { feedback.audio = (2, 0) }
+        endpoints.append(feedback)
+      }
+      if options.implicitFeedback {
+        // Usage 2: this input carries the data the output is timed by.
+        var feedback = SimulatedEndpoint(
+          address: 0x84, attributes: 0x25, maxPacket: packet(2 * Int(bytes)), interval: interval)
+        if !two { feedback.audio = (0, 0) }
         endpoints.append(feedback)
       }
       return SimulatedInterface(
@@ -219,6 +234,7 @@ public final class SimulatedHeadset: SimulatedUsbDevice {
   private func restart() {
     playbackBalance = 0
     captureCarry = 0
+    implicitCarry = 0
   }
 
   /// The person turns the headphones' volume wheel.
@@ -407,6 +423,14 @@ public final class SimulatedHeadset: SimulatedUsbDevice {
       }
       let value = (deviceRate / 1000) >> 2
       return (0..<3).map { UInt8(truncatingIfNeeded: value >> (8 * $0)) }
+    case 0x84:
+      // The implicit-feedback input carries audio data whose packet size
+      // is the device's playback rate. Its contents are not the point.
+      let frameBytes = alternates[1] == 2 ? 6 : 4
+      implicitCarry += deviceRate * UInt64(servicePeriod) / 1_000_000
+      let frames = min(Int(implicitCarry >> 16), length / frameBytes)
+      implicitCarry &= 0xffff
+      return [UInt8](repeating: 0, count: frames * frameBytes)
     case 0x82:
       guard !captureSilent else { return nil }
       captureCarry += (UInt64(rate) << 16) * UInt64(servicePeriod) / 1_000_000

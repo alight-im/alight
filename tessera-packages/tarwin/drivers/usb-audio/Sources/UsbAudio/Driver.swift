@@ -129,6 +129,12 @@ private final class Stream {
   var slotBusy: [Bool]
   var slotFrames: [Int]
   var feedbackBusy = [false, false]
+  var implicitBusy = [false, false]
+  /// Frame counts read from the implicit-feedback endpoint, one for each
+  /// service interval, oldest first from `implicitHead`.
+  var implicitFrames: [Int] = []
+  var implicitHead = 0
+  var implicitFailures = 0
   var position = AudioBufferPosition()
   var nextPeriod: UInt64 = 0
   var packets = 1
@@ -191,7 +197,7 @@ public final class UsbAudioDriver {
   // MARK: USB requests
 
   private enum Kind: UInt64 {
-    case control = 1, status, data, feedback, startInterface, stopInterface, idleInterface, cancel
+    case control = 1, status, data, feedback, implicit, startInterface, stopInterface, idleInterface, cancel
   }
   private static func tag(_ kind: Kind, stream: Int = 0, generation: UInt16 = 0, slot: Int = 0)
     -> UInt64
@@ -272,10 +278,12 @@ public final class UsbAudioDriver {
     var data = 0
     for stream in function.streams {
       for setting in stream.settings {
-        data = max(
-          data,
-          packets(setting, speed: speed, microseconds: configuration.transferMicroseconds)
-            * servicePayload(setting.endpoint))
+        let transferPackets = packets(
+          setting, speed: speed, microseconds: configuration.transferMicroseconds)
+        data = max(data, transferPackets * servicePayload(setting.endpoint))
+        if let implicit = setting.implicitFeedback {
+          data = max(data, transferPackets * servicePayload(implicit))
+        }
       }
     }
     return UsbAudioLayout.tableBytes + (data + 3) & ~3
@@ -284,7 +292,9 @@ public final class UsbAudioDriver {
   private static func laneBytes(
     function: UsbAudioFunction, speed: UsbSpeed, configuration: UsbAudioConfiguration
   ) -> Int {
-    UsbAudioLayout.feedbackBytes + configuration.transfers
+    // Two slots of the data size hold the transfers that read an
+    // implicit-feedback endpoint.
+    UsbAudioLayout.feedbackBytes + (configuration.transfers + 2)
       * slotBytes(function: function, speed: speed, configuration: configuration)
   }
 
@@ -412,6 +422,7 @@ public final class UsbAudioDriver {
       if let setting = stream.setting {
         send(.cancel(setting.endpoint.address))
         if let feedback = setting.feedback { send(.cancel(feedback.address)) }
+        if let implicit = setting.implicitFeedback { send(.cancel(implicit.address)) }
       }
     }
     if let status = function.status { send(.cancel(status.address)) }
@@ -762,7 +773,7 @@ public final class UsbAudioDriver {
     case .control: controlCompleted(completion, &result)
     case .status: statusCompleted(completion)
     case .cancel, .idleInterface: break
-    case .data, .feedback, .startInterface, .stopInterface:
+    case .data, .feedback, .implicit, .startInterface, .stopInterface:
       guard streams.indices.contains(index) else { return }
       let stream = streams[index]
       // What a stream left on the bus when it stopped is not its
@@ -771,6 +782,7 @@ public final class UsbAudioDriver {
       switch kind {
       case .data: dataCompleted(stream, slot, completion, &result)
       case .feedback: feedbackCompleted(stream, slot, completion)
+      case .implicit: implicitCompleted(stream, slot, completion)
       case .startInterface: startInterfaceCompleted(stream, completion)
       default: stopInterfaceCompleted(stream, completion)
       }
@@ -795,8 +807,12 @@ public final class UsbAudioDriver {
   // MARK: Streams
 
   private func lane(_ stream: Stream) -> Int { UsbAudioLayout.lanes + stream.index * laneBytes }
-  private func table(_ stream: Stream, _ slot: Int) -> Int {
+  private func implicitTable(_ stream: Stream, _ slot: Int) -> Int {
     lane(stream) + UsbAudioLayout.feedbackBytes + slot * slotBytes
+  }
+
+  private func table(_ stream: Stream, _ slot: Int) -> Int {
+    lane(stream) + UsbAudioLayout.feedbackBytes + 2 * slotBytes + slot * slotBytes
   }
 
   /// Whether a setting's endpoint carries `rate`, with room for the
@@ -984,6 +1000,10 @@ public final class UsbAudioDriver {
     stream.failures = 0
     for slot in stream.slotBusy.indices { stream.slotBusy[slot] = false }
     stream.feedbackBusy = [false, false]
+    stream.implicitBusy = [false, false]
+    stream.implicitFrames = []
+    stream.implicitHead = 0
+    stream.implicitFailures = 0
     stream.state = .running
     stream.buffer.setState(.running)
     stream.owed.append(.reply(tag: tag, .done, value: 0))
@@ -1036,7 +1056,46 @@ public final class UsbAudioDriver {
             tag: Self.tag(.feedback, stream: stream.index, generation: stream.generation, slot: slot)))
       }
     }
+    if let implicit = setting.implicitFeedback {
+      for slot in 0..<2 where !stream.implicitBusy[slot] {
+        submitImplicit(stream, slot, implicit)
+      }
+    }
     for slot in stream.slotBusy.indices where !stream.slotBusy[slot] { submit(stream, slot, setting) }
+  }
+
+  /// Reads the data the device plays its output in time with. The input
+  /// transfer covers the same number of service intervals as a playback
+  /// transfer, so its completion is one round of playback packet sizes.
+  private func submitImplicit(_ stream: Stream, _ slot: Int, _ endpoint: UsbEndpointDescription) {
+    stream.implicitBusy[slot] = true
+    let table = UInt32(implicitTable(stream, slot))
+    let payload = servicePayload(endpoint)
+    for packet in 0..<stream.packets {
+      _ = region.setWord(UInt32(payload), at: table + UInt32(4 * packet))
+    }
+    send(
+      .isochronous(
+        endpoint: endpoint.address, offset: table + UInt32(UsbAudioLayout.tableBytes),
+        length: UInt32(stream.packets * payload), packets: UInt32(stream.packets), table: table,
+        tag: Self.tag(.implicit, stream: stream.index, generation: stream.generation, slot: slot)))
+  }
+
+  /// The next playback packet's size from the implicit-feedback endpoint,
+  /// when one has been read. Until the first is read the nominal rate is
+  /// used, so a stream starts instead of waiting on its own feedback.
+  private func takeImplicitFrames(_ stream: Stream) -> Int? {
+    guard stream.implicitHead < stream.implicitFrames.count else { return nil }
+    let frames = stream.implicitFrames[stream.implicitHead]
+    stream.implicitHead += 1
+    if stream.implicitHead == stream.implicitFrames.count {
+      stream.implicitFrames = []
+      stream.implicitHead = 0
+    } else if stream.implicitHead >= 128 {
+      stream.implicitFrames.removeFirst(stream.implicitHead)
+      stream.implicitHead = 0
+    }
+    return frames
   }
 
   private func submit(_ stream: Stream, _ slot: Int, _ setting: UsbAudioSetting) {
@@ -1049,9 +1108,15 @@ public final class UsbAudioDriver {
       let most = stream.payload / frameBytes
       var frames = 0
       for packet in 0..<stream.packets {
-        stream.carry += stream.step
-        let count = min(Int(stream.carry >> 16), most)
-        stream.carry &= 0xffff
+        let count: Int
+        if setting.implicitFeedback != nil, let measured = takeImplicitFrames(stream) {
+          // The input packet is the device's own measure of this interval.
+          count = min(measured, most)
+        } else {
+          stream.carry += stream.step
+          count = min(Int(stream.carry >> 16), most)
+          stream.carry &= 0xffff
+        }
         frames += count
         _ = region.setWord(UInt32(count * frameBytes), at: table + UInt32(4 * packet))
       }
@@ -1142,6 +1207,48 @@ public final class UsbAudioDriver {
     }
     guard stream.failures <= Self.failureLimit else { return stopFailed(stream) }
     if state == .running { submit(stream, slot, setting) }
+  }
+
+  /// One implicit-feedback transfer has its input packet sizes become
+  /// the next playback packet sizes, in the order the device made them.
+  /// This is implicit feedback's meaning: the output stream is paced by
+  /// the input data itself rather than by a small rate word.
+  private func implicitCompleted(_ stream: Stream, _ slot: Int, _ completion: UsbRingCompletion) {
+    guard stream.state == .running, slot < 2, let setting = stream.setting,
+      let endpoint = setting.implicitFeedback
+    else { return }
+    stream.implicitBusy[slot] = false
+    let table = UInt32(implicitTable(stream, slot))
+    let frameBytes = setting.frameBytes
+    var packetErrors = 0
+    for packet in 0..<stream.packets {
+      let word = region.word(at: table + UInt32(4 * packet)) ?? 0
+      guard let report = UsbRingPacket(word: word), report.status == .completed else {
+        packetErrors += 1
+        // The missing input interval still passes: playback passes with
+        // it, rather than inventing samples the device did not pace.
+        stream.implicitFrames.append(0)
+        continue
+      }
+      stream.implicitFrames.append(min(report.transferred / frameBytes, stream.payload / frameBytes))
+    }
+    stream.counters.packetErrors += UInt64(packetErrors)
+    // The queue is only the pipeline's depth. If more than that gathers,
+    // the oldest input is stale and would make playback late rather than
+    // better timed.
+    let limit = max(32, 2 * stream.packets * configuration.transfers)
+    let excess = stream.implicitFrames.count - stream.implicitHead - limit
+    if excess > 0 { stream.implicitHead += excess }
+    switch completion.status {
+    case .completed, .missed: stream.implicitFailures = 0
+    case .cancelled:
+      if state == .suspended { return }
+      stream.implicitFailures += 1
+    default: stream.implicitFailures += 1
+    }
+    guard stream.implicitFailures <= Self.failureLimit else { return stopFailed(stream) }
+    guard completion.status != .cancelled || state == .running else { return }
+    if state == .running { submitImplicit(stream, slot, endpoint) }
   }
 
   /// An asynchronous playback device says how many frames it takes in
