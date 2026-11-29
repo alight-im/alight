@@ -18,8 +18,12 @@ import XCTest
 final class FolderLink: FsServerLink, ReadOnlyShares {
   var server: HostFolderServer?
   let input: UnsafeMutableRawBufferPointer, output: UnsafeMutableRawBufferPointer
+  var watch: UnsafeMutableRawBufferPointer?
   var granted: [UInt64: FsShare] = [:]
   var refused = 0, grants = 0, revokes = 0, notified = 0
+  /// Server-originated watch deliveries: overflow rescan count and events.
+  var overflows = 0
+  var watchEvents = 0
   /// The server's process ends after this many more requests.
   var dieAfter = Int.max
   /// What the server answers instead of the folder's bytes, once.
@@ -42,6 +46,10 @@ final class FolderLink: FsServerLink, ReadOnlyShares {
     return true
   }
   func notify() { notified += 1 }
+  func watchOverflow() { overflows += 1 }
+  func watchEvent(
+    mask: UInt16, object: UInt64, node: UInt64, cookie: UInt16, name: UnsafeBufferPointer<UInt8>
+  ) { watchEvents += 1 }
   func wait() -> Bool {
     guard dieAfter > 0, server != nil else { return false }
     dieAfter -= 1
@@ -68,7 +76,20 @@ final class FolderLink: FsServerLink, ReadOnlyShares {
       refused += 1
       return false
     }
-    for (index, byte) in bytes.enumerated() { output[index] = byte }
+    let buffer: UnsafeMutableRawBufferPointer
+    switch share {
+    case 2: buffer = output
+    case 3:
+      guard let watch else {
+        refused += 1
+        return false
+      }
+      buffer = watch
+    default:
+      refused += 1
+      return false
+    }
+    for (index, byte) in bytes.enumerated() { buffer[index] = byte }
     return true
   }
 }
@@ -93,8 +114,15 @@ final class FolderMount {
     walk.deallocate()
     input.deallocate()
     output.deallocate()
+    watchBuffer?.deallocate()
   }
-  func mount(_ path: String, readOnly: Bool = false) -> ServerVolume<FolderLink> {
+  /// The dedicated watch stage's backing, allocated when a mount
+  /// subscribes to server-originated events (ST-078).
+  var watchBuffer: UnsafeMutableRawBufferPointer?
+
+  func mount(_ path: String, readOnly: Bool = false, watchStage: Bool = false)
+    -> ServerVolume<FolderLink>
+  {
     let m = IoRingMapping(initializing: raw, count: 64, stride: 64)!
     slots.initialize(repeating: FsPendingSlot())
     let session = FsRingSession(
@@ -104,11 +132,18 @@ final class FolderMount {
       volume: HostFolderVolume(path: path, readOnly: readOnly)!, epoch: 17,
       requests: m.endpoint(completion: false, producer: false)!,
       replies: m.endpoint(completion: true, producer: true)!)!
+    var watch: FsStage?
+    if watchStage {
+      let bytes = UnsafeMutableRawBufferPointer.allocate(byteCount: 4096, alignment: 8)
+      watchBuffer = bytes
+      link.watch = bytes
+      watch = FsStage(id: 3, backing: 42, offset: 0, bytes: bytes)
+    }
     return ServerVolume(
       session: session, root: 1, link: link,
       input: FsStage(id: 1, backing: 40, offset: 0, bytes: input)!,
       output: FsStage(id: 2, backing: 41, offset: 0, bytes: output)!,
-      walk: TrfsWalkStorage(bytes: walk)!)!
+      walk: TrfsWalkStorage(bytes: walk)!, watch: watch)!
   }
 }
 
