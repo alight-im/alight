@@ -588,6 +588,37 @@ private func withMemorySpace(
 }
 
 
+@Test func cachePolicyChangePreservesPinnedAndSharedFramesOnFailure() {
+  withMemorySpace(pageSlots: 3, reserveCount: 1) { space in
+    guard let parent = space.create(kind: .anonymous, pages: 1) else {
+      Issue.record("parent")
+      return
+    }
+    let input = [UInt8](repeating: 0x5a, count: 1)
+    let written = input.withUnsafeBytes { space.write(parent, offset: 0, from: $0) }
+    let tagged = space.setMemoryTag(parent, page: 0, granule: 0, tag: 5)
+    let pinned = space.pin(parent, pageRange: 0..<1)
+    let pinnedChange = space.setCachePolicy(parent, policy: .writeCombining)
+    let unpinned = space.unpin(parent, pageRange: 0..<1)
+    #expect(written && tagged && pinned && !pinnedChange && unpinned)
+    guard let clone = space.clone(parent) else {
+      Issue.record("clone")
+      return
+    }
+    // There is no spare ordinary frame for the required COW separation.
+    let exhaustedChange = space.setCachePolicy(parent, policy: .writeCombining)
+    let shared = space.pageDebugState(parent, page: 0)?.shared
+    let parentPolicy = space.info(parent)?.cachePolicy
+    let clonePolicy = space.info(clone)?.cachePolicy
+    let tag = space.memoryTag(parent, page: 0, granule: 0)
+    #expect(!exhaustedChange && shared == true)
+    #expect(parentPolicy == .writeBack && clonePolicy == .writeBack && tag == 5)
+    let destroyed = space.destroy(clone)
+    let changed = space.setCachePolicy(parent, policy: .writeCombining)
+    #expect(destroyed && changed)
+  }
+}
+
 @Test func compressedMemoryObjectsCloneResolveAndReleaseSafely() {
   withMemorySpace { space in
     var compressedBytes = [UInt8](repeating: 0, count: 4096)
