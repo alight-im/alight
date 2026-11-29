@@ -51,3 +51,13 @@ import Testing
   let stale = armStaleLeafInvalidation(leaf: leaf, va: va, asid: 7, cachePolicy: .device, publishedGeneration: 3, currentGeneration: 4)
   #expect(stale?.0 == .vale1is && stale?.1 == (UInt64(7) << 48) | (va >> 12))
 }
+
+@Test func stage2TlbiOperands() {
+  let ipa: UInt64 = 1 << 20
+  #expect(armStage2TlbiOperand(.ipas2e1is, ipa: ipa) == ipa >> 12)
+  #expect(armStage2TlbiOperand(.ipas2e1is, ipa: ipa + 1) == nil)
+  #expect(armStage2TlbiOperand(.ipas2e1is, ipa: 0) == nil)
+  #expect(armStage2TlbiOperand(.ipas2e1is, ipa: UInt64(1) << 36) == nil)
+  #expect(armStage2TlbiOperand(.vmalls12e1is, ipa: 0) == 0)
+  #expect(armStage2TlbiOperand(.vmalls12e1is, ipa: ipa) == nil)
+}
