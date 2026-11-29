@@ -252,6 +252,22 @@ final class ThreadManagementTests: XCTestCase {
     }
   }
 
+  func testFaultCancelsPendingThreadSleep() throws {
+    let kernel = try boot()
+    defer { kernel.shutdown() }
+    let process = kernel.createKernelProcess(name: "fault-wait")
+    let victim = try XCTUnwrap(seedThread(kernel, process))
+    var registers = TarwinCallRegisters(
+      number: TarwinCall.threadSleep, arguments: CallRegisters(.max), threadID: victim.thread)
+    guard case .blocked(let continuation) = kernel.gate.call(process: process, registers: &registers)
+    else { return XCTFail("sleep did not block") }
+
+    kernel.injectException(process: process, kind: .badAccess)
+    XCTAssertEqual(kernel.gate.completion(continuation)?.code, 26)
+    XCTAssertFalse(kernel.gate.cancel(continuation))
+    XCTAssertNil(kernel.state.lock.withLock { kernel.state.processes[process] })
+  }
+
   func testSetQosRealtimeRequiresEntitlement() throws {
     let kernel = try boot()
     defer { kernel.shutdown() }
