@@ -62,48 +62,155 @@ private struct StagedCPUs {
   }
 }
 
-/// ACPI MADT (signature APIC). Counts firmware-enabled processors only; an
-/// online-capable but disabled processor is not an already usable CPU.
-/// The caller provides private scratch and discards all records on failure.
-public func madtProcessors<S: ByteSource>(
+/// The exact reason an ACPI MADT cannot produce the machine's firmware
+/// processor inventory. Record offsets are byte offsets from the start of
+/// the table, so the evidence survives translation through whichever pinned
+/// physical window carried it.
+public enum MADTProcessorInventoryFailure: Error, Equatable {
+  case invalidProcessorScratch
+  case processorScratchExceedsMaximumCount(provided: Int, maximum: Int)
+  case tableWindowTooSmall(requiredBytes: UInt64, providedBytes: UInt64)
+  case invalidSignature(UInt32)
+  case headerTooSmall(length: UInt64)
+  case tableTruncated(length: UInt64, availableBytes: UInt64)
+  case checksumMismatch
+  case recordTruncated(offset: UInt64, remainingBytes: UInt64)
+  case invalidRecordLength(offset: UInt64, length: UInt8)
+  case processorRecordFamilyMismatch(recordType: UInt8, offset: UInt64)
+  case invalidProcessorRecordLength(recordType: UInt8, offset: UInt64, length: UInt8)
+  case nonzeroProcessorRecordReserved(recordType: UInt8, offset: UInt64)
+  case invalidRISCVRintcVersion(offset: UInt64, version: UInt8)
+  case invalidProcessorHardwareID(recordType: UInt8, offset: UInt64, hardwareID: UInt64)
+  case duplicateProcessorHardwareID(hardwareID: UInt64)
+  case duplicateProcessorACPIUID(acpiUID: UInt32)
+  case processorScratchTooSmall(processorIndex: Int, provided: Int)
+  case emptyInventory
+}
+
+private func stageFirmwareProcessor(
+  _ cpus: inout StagedCPUs, id: UInt64, uid: UInt32,
+  recordType: UInt8, offset: UInt64
+) -> MADTProcessorInventoryFailure? {
+  let validID: Bool
+  switch cpus.family {
+  case .arm64: validID = id & ~UInt64(0xff00_ffffff) == 0
+  case .x64: validID = id < UInt32.max
+  case .rv64: validID = id != .max
+  }
+  guard validID else {
+    return .invalidProcessorHardwareID(recordType: recordType, offset: offset, hardwareID: id)
+  }
+  for index in 0..<cpus.count {
+    let existing = cpus.storage[index]
+    if existing.hardwareID == id { return .duplicateProcessorHardwareID(hardwareID: id) }
+    if existing.acpiUID == uid { return .duplicateProcessorACPIUID(acpiUID: uid) }
+  }
+  guard cpus.count < cpus.storage.count else {
+    return .processorScratchTooSmall(processorIndex: cpus.count, provided: cpus.storage.count)
+  }
+  cpus.storage[cpus.count] = FirmwareProcessor(hardwareID: id, acpiUID: uid)
+  cpus.count += 1
+  return nil
+}
+
+/// Checked form of the MADT inventory parser. The table bytes are exact ACPI
+/// evidence: the checksum covers the length in the header, malformed or
+/// conflicting processor records refuse the whole inventory, and caller
+/// scratch is written only below the count returned.
+public func admitMADTProcessors<S: ByteSource>(
   _ s: S, family: ProcessorFamily,
   into storage: UnsafeMutableBufferPointer<FirmwareProcessor>
-) -> Int? {
-  guard validFirmwareProcessorScratch(storage) else { return nil }
-  guard s.byteCount() >= 44, little(s, at: 0, bytes: 4) == 0x4349_5041 else { return nil }
+) -> Result<Int, MADTProcessorInventoryFailure> {
+  guard storage.count <= FirmwareProcessor.maximumCount else {
+    return .failure(.processorScratchExceedsMaximumCount(
+      provided: storage.count, maximum: FirmwareProcessor.maximumCount))
+  }
+  guard validFirmwareProcessorScratch(storage) else {
+    return .failure(.invalidProcessorScratch)
+  }
+  guard s.byteCount() >= 44 else {
+    return .failure(.tableWindowTooSmall(requiredBytes: 44, providedBytes: s.byteCount()))
+  }
+  let signature = UInt32(truncatingIfNeeded: little(s, at: 0, bytes: 4))
+  guard signature == 0x4349_5041 else { return .failure(.invalidSignature(signature)) }
   let end = little(s, at: 4, bytes: 4)
-  guard end >= 44, end <= s.byteCount() else { return nil }
+  guard end >= 44 else { return .failure(.headerTooSmall(length: end)) }
+  guard end <= s.byteCount() else {
+    return .failure(.tableTruncated(length: end, availableBytes: s.byteCount()))
+  }
   var sum: UInt8 = 0
   for i in 0..<end { sum &+= s.byteAt(i) }
-  guard sum == 0 else { return nil }
+  guard sum == 0 else { return .failure(.checksumMismatch) }
+
   var cpus = StagedCPUs(family: family, storage: storage)
   var pos: UInt64 = 44
   while pos < end {
-    guard end - pos >= 2 else { return nil }
+    guard end - pos >= 2 else {
+      return .failure(.recordTruncated(offset: pos, remainingBytes: end - pos))
+    }
     let n = UInt64(s.byteAt(pos + 1))
-    guard n >= 2, n <= end - pos else { return nil }
+    guard n >= 2 else {
+      return .failure(.invalidRecordLength(offset: pos, length: s.byteAt(pos + 1)))
+    }
+    guard n <= end - pos else {
+      return .failure(.recordTruncated(offset: pos, remainingBytes: end - pos))
+    }
+    let recordType = s.byteAt(pos)
     let flags: UInt64
     let id: UInt64
     let uid: UInt32
-    switch s.byteAt(pos) {
+    switch recordType {
     case 0:  // Local APIC
-      guard family == .x64, n == 8 else { return nil }
+      guard family == .x64 else {
+        return .failure(.processorRecordFamilyMismatch(recordType: recordType, offset: pos))
+      }
+      guard n == 8 else {
+        return .failure(.invalidProcessorRecordLength(
+          recordType: recordType, offset: pos, length: s.byteAt(pos + 1)))
+      }
       flags = little(s, at: pos + 4, bytes: 4)
       uid = UInt32(s.byteAt(pos + 2))
       id = UInt64(s.byteAt(pos + 3))
-      if flags & 1 != 0 && id == 255 { return nil }
+      if flags & 1 != 0 && id == 255 {
+        return .failure(.invalidProcessorHardwareID(
+          recordType: recordType, offset: pos, hardwareID: id))
+      }
     case 9:  // Local x2APIC
-      guard family == .x64, n == 16, little(s, at: pos + 2, bytes: 2) == 0 else { return nil }
+      guard family == .x64 else {
+        return .failure(.processorRecordFamilyMismatch(recordType: recordType, offset: pos))
+      }
+      guard n == 16 else {
+        return .failure(.invalidProcessorRecordLength(
+          recordType: recordType, offset: pos, length: s.byteAt(pos + 1)))
+      }
+      guard little(s, at: pos + 2, bytes: 2) == 0 else {
+        return .failure(.nonzeroProcessorRecordReserved(recordType: recordType, offset: pos))
+      }
       flags = little(s, at: pos + 8, bytes: 4)
       uid = UInt32(little(s, at: pos + 12, bytes: 4))
       id = little(s, at: pos + 4, bytes: 4)
     case 11:  // GICC: ACPI 5.1+ form with MPIDR
-      guard family == .arm64, n >= 76 else { return nil }
+      guard family == .arm64 else {
+        return .failure(.processorRecordFamilyMismatch(recordType: recordType, offset: pos))
+      }
+      guard n >= 76 else {
+        return .failure(.invalidProcessorRecordLength(
+          recordType: recordType, offset: pos, length: s.byteAt(pos + 1)))
+      }
       flags = little(s, at: pos + 12, bytes: 4)
       uid = UInt32(little(s, at: pos + 8, bytes: 4))
       id = little(s, at: pos + 68, bytes: 8)
     case 24:  // RISC-V hart interrupt controller, version 1
-      guard family == .rv64, n >= 36, s.byteAt(pos + 2) == 1 else { return nil }
+      guard family == .rv64 else {
+        return .failure(.processorRecordFamilyMismatch(recordType: recordType, offset: pos))
+      }
+      guard n >= 36 else {
+        return .failure(.invalidProcessorRecordLength(
+          recordType: recordType, offset: pos, length: s.byteAt(pos + 1)))
+      }
+      guard s.byteAt(pos + 2) == 1 else {
+        return .failure(.invalidRISCVRintcVersion(offset: pos, version: s.byteAt(pos + 2)))
+      }
       flags = little(s, at: pos + 4, bytes: 4)
       uid = UInt32(little(s, at: pos + 16, bytes: 4))
       id = little(s, at: pos + 8, bytes: 8)
@@ -111,10 +218,30 @@ public func madtProcessors<S: ByteSource>(
       pos += n
       continue
     }
-    if flags & 1 != 0 && !cpus.append(id, uid: uid) { return nil }
+    if flags & 1 != 0,
+      let failure = stageFirmwareProcessor(
+        &cpus, id: id, uid: uid, recordType: recordType, offset: pos)
+    {
+      return .failure(failure)
+    }
     pos += n
   }
-  return cpus.count == 0 ? nil : cpus.count
+  guard cpus.count != 0 else { return .failure(.emptyInventory) }
+  return .success(cpus.count)
+}
+
+/// ACPI MADT (signature APIC). Counts firmware-enabled processors only; an
+/// online-capable but disabled processor is not an already usable CPU.
+/// The caller provides private scratch and discards all records on failure.
+/// This optional compatibility form collapses the checked parser's exact
+/// evidence; new composition code uses `admitMADTProcessors`.
+public func madtProcessors<S: ByteSource>(
+  _ s: S, family: ProcessorFamily,
+  into storage: UnsafeMutableBufferPointer<FirmwareProcessor>
+) -> Int? {
+  guard case .success(let count) = admitMADTProcessors(s, family: family, into: storage)
+  else { return nil }
+  return count
 }
 
 func matches<S: ByteSource>(
