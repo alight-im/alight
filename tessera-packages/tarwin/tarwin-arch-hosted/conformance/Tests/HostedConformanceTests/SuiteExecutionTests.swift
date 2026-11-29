@@ -320,6 +320,14 @@ final class SuiteExecutionTests: XCTestCase {
       }, "key isolation wrong: \(result.outcome.summary)")
   }
 
+  func testSecurityAttestationChallengeHolds() {
+    let result = run("security.attestation-challenge")
+    XCTAssertTrue(
+      result.outcome.status == .pass && result.outcome.rows.contains {
+        $0 == "security-behavior\tattestation-challenge\tcompleted-passed"
+      }, "attestation challenge wrong: \(result.outcome.summary)")
+  }
+
   func testSecurityUserMemoryHolds() {
     let result = run("security.user-memory")
     XCTAssertTrue(

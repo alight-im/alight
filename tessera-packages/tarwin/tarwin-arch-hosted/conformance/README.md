@@ -74,6 +74,7 @@ Implemented suites so far:
 | `security.user-memory` | Kernel execution and direct access of user memory refused outside the copy window, tarwin-security's production copy gate performing bounded read/write copies, copy-fault containment and exact window closure |
 | `security.gated-writer` | Production protected page-table writes through the keyed gated writer: exact hardware-word validation, W^X and physical-role refusal, whole-page clearing, nested-write `busy` exclusion and direct-store protection faults |
 | `security.key-isolation` | Sealed-boot, user and file-system key state isolation, exact measurement/reference proof binding, relock, retirement and backend zeroization ownership |
+| `security.attestation-challenge` | Tarboot's production SoC measurement through the hosted TPM, handoff and whole-log verification against live registers, ordered kernel measurement transitions through the production TPM backend, and the challenge's nonce, measurement-catalog, installation-fact and DICE-chain binding with readiness ended by failure and soft reboot |
 | `power.10000-cycles` | The production suspend-cycle suite at its full 10,000-cycle count over real hosted-CPU parking, memory self-refresh, device-plane ordering and wake-alarm interruption |
 | `power.connected-standby` | Connected-standby admission, maintenance wake handling and return to Running over the same production suspend path |
 | `power.wake` | Wake-source ownership and authority, fixed network-pattern validation, sleep arming rollback and deferred process teardown |
