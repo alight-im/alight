@@ -280,13 +280,25 @@ jobs:
         working-directory: ${{ matrix.bin.path }}
         run: swift build -c release --product "${{ matrix.bin.product }}"
       - name: Stage the binary
+        working-directory: ${{ matrix.bin.path }}
         run: |
           set -euo pipefail
-          mkdir -p out
-          bin=$(find "${{ matrix.bin.path }}/.build" -type f \
-            -name '${{ matrix.bin.product }}' -path '*/release/*' | head -1)
-          [ -n "$bin" ] || { echo "no release binary produced" >&2; exit 1; }
-          cp "$bin" "out/${{ matrix.bin.product }}"
+          mkdir -p "$GITHUB_WORKSPACE/out"
+          # Locate the product through SwiftPM's own bin-path answer rather
+          # than a `find` over `.build`: a restored cache can hold stale
+          # binaries of the same name at other release paths, and `find` has
+          # no way to tell the artifact this build just linked from those.
+          binpath=$(swift build -c release --show-bin-path)
+          bin="$binpath/${{ matrix.bin.product }}"
+          [ -f "$bin" ] || { echo "no release binary produced" >&2; exit 1; }
+          cp "$bin" "$GITHUB_WORKSPACE/out/${{ matrix.bin.product }}"
+      # Byte-level object format and machine validation, the same check
+      # release.yml applies before publishing: a cross-arch or truncated
+      # artifact must fail here rather than ship as the newest main binary.
+      - name: Validate the binary
+        run: |
+          bash .github/scripts/validate_binary.sh \
+            "out/${{ matrix.bin.product }}" "linux-${{ matrix.bin.arch }}"
       - uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.bin.product }}-linux-${{ matrix.bin.arch }}
