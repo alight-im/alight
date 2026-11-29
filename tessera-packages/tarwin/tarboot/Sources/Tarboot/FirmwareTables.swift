@@ -83,19 +83,56 @@ private func rootDirectory(_ rsdp: UInt64, in map: UnsafeBufferPointer<FirmwareR
   return xsdt
 }
 
+private func processorScratchRange(_ scratch: UnsafeMutableBufferPointer<FirmwareProcessor>) -> Range<UInt>? {
+  guard let base = scratch.baseAddress, scratch.count > 0,
+    scratch.count <= Int.max / MemoryLayout<FirmwareProcessor>.stride else { return nil }
+  let start = UInt(bitPattern: base)
+  let size = UInt(scratch.count * MemoryLayout<FirmwareProcessor>.stride)
+  guard size <= UInt.max - start else { return nil }
+  return start..<(start + size)
+}
+
+private func disjointProcessorScratch(_ scratch: Range<UInt>, _ pointer: UnsafeRawPointer?, _ count: UInt64)
+  -> Bool
+{
+  if count == 0 { return true }
+  guard let pointer, count <= UInt64(UInt.max) else { return false }
+  let start = UInt(bitPattern: pointer)
+  let size = UInt(count)
+  guard size <= UInt.max - start else { return false }
+  return !scratch.overlaps(start..<(start + size))
+}
+
 /// Return the enabled physical IDs in private scratch only after a complete
-/// walk. Never try the DT as a fallback for a corrupt supplied ACPI directory.
+/// walk. The map and tables remain immutable; scratch is exclusive and
+/// disjoint from them. Never try the DT as a fallback for corrupt ACPI.
 /// Firmware IDs alone authorize neither CPU startup nor interrupt routing.
 @unsafe public func firmwareProcessors(
   _ locations: FirmwareTableLocations, family: ProcessorFamily,
   in map: UnsafeBufferPointer<FirmwareRegion>,
   into scratch: UnsafeMutableBufferPointer<FirmwareProcessor>
 ) -> Int? {
+  guard let range = processorScratchRange(scratch),
+    map.count <= Int.max / MemoryLayout<FirmwareRegion>.stride,
+    disjointProcessorScratch(range, UnsafeRawPointer(map.baseAddress),
+      UInt64(map.count * MemoryLayout<FirmwareRegion>.stride))
+  else { return nil }
   if locations.rsdp == 0 {
-    guard let tree = view(locations.deviceTree, acpi: false, in: map) else { return nil }
+    guard let tree = view(locations.deviceTree, acpi: false, in: map), tree.length >= 40 else { return nil }
+    var size: UInt64 = 0
+    for i in 4..<8 { size = (size << 8) | UInt64(tree.byteAt(UInt64(i))) }
+    guard size >= 40, size <= tree.length, disjointProcessorScratch(range, tree.data, size)
+    else { return nil }
     return treeProcessors(tree, family: family, into: scratch)
   }
-  guard let madt = childTable(locations.rsdp, signature: 0x4349_5041, in: map) else { return nil }
+  guard let root = rootDirectory(locations.rsdp, in: map),
+    disjointProcessorScratch(range, UnsafeRawPointer(bitPattern: UInt(locations.rsdp)), 36),
+    disjointProcessorScratch(range, root.data, little(root, at: 4, bytes: 4)),
+    let madt = childTable(locations.rsdp, signature: 0x4349_5041, in: map),
+    madt.length >= 44 else { return nil }
+  let size = little(madt, at: 4, bytes: 4)
+  guard size >= 44, size <= madt.length, disjointProcessorScratch(range, madt.data, size)
+  else { return nil }
   return madtProcessors(madt, family: family, into: scratch)
 }
 
