@@ -1,4 +1,5 @@
 @testable import USBMassStorage
+import TarwinDeviceKit
 import UsbHost
 import UsbSimulation
 import XCTest
@@ -236,6 +237,296 @@ private final class SimulatedMassStorage: SimulatedUsbDevice {
   }
 }
 
+
+/// A USB Attached SCSI disk behind the simulated xHCI controller. It uses the
+/// four pipe identities rather than endpoint order, requires a readiness IU
+/// before either data direction, and returns SCSI status in a status IU. In
+/// SuperSpeed mode its status and data pipes are keyed by the command-tag
+/// stream; in high-speed mode every transfer uses stream zero.
+private final class SimulatedUASStorage: SimulatedUsbDevice {
+  static let blockBytes = 512
+  private var medium: [UInt8]
+  private let streamed: Bool
+  private var unitAttention: Bool
+  var corruptNextStatus = false
+  private var informationUnits: [UInt16: [[UInt8]]] = [:]
+  private var phase: Phase = .idle
+  private enum Phase {
+    case idle
+    case inputData(tag: UInt16, cdb: [UInt8], transferBytes: Int)
+    case outputData(tag: UInt16, cdb: [UInt8], bytes: [UInt8], transferBytes: Int)
+  }
+
+  init(blocks: Int = 128, speed: UsbSpeed = .superSpeed, unitAttention: Bool = false) {
+    self.unitAttention = unitAttention
+    medium = [UInt8](repeating: 0, count: blocks * Self.blockBytes)
+    streamed = speed.usesSuperSpeedEndpointCompanions
+    func endpoint(_ address: UInt8, pipe: UInt8) -> SimulatedEndpoint {
+      var endpoint = SimulatedEndpoint(
+        address: address, attributes: 2, maxPacket: speed == .high ? 512 : 1024, interval: 0,
+        companion: speed.usesSuperSpeedEndpointCompanions ? (0, 2, 0) : nil)
+      endpoint.extra = [4, 0x24, pipe, 0]
+      return endpoint
+    }
+    super.init(
+      speed: speed,
+      configurations: [
+        SimulatedConfiguration(interfaces: [
+          SimulatedInterface(
+            number: 0, classCode: 8, subclass: 6, interfaceProtocol: 0x62,
+            endpoints: [
+              endpoint(0x01, pipe: 1), endpoint(0x81, pipe: 2),
+              endpoint(0x82, pipe: 3), endpoint(0x02, pipe: 4),
+            ])
+        ])
+      ], usbVersion: speed.usesSuperSpeedEndpointCompanions ? 0x0310 : 0x0200)
+  }
+
+  override func reset() {
+    super.reset()
+    informationUnits.removeAll()
+    phase = .idle
+  }
+
+  private func big(_ bytes: ArraySlice<UInt8>) -> Int {
+    bytes.reduce(0) { $0 << 8 | Int($1) }
+  }
+  private func stream(for tag: UInt16) -> UInt16 { streamed ? tag : 0 }
+  private func queue(_ bytes: [UInt8], tag: UInt16) {
+    informationUnits[self.stream(for: tag), default: []].append(bytes)
+  }
+  private func ready(_ identifier: UInt8, tag: UInt16) -> [UInt8] {
+    [identifier, 0, UInt8(tag >> 8), UInt8(tag & 0xff)]
+  }
+  private func status(_ status: UInt8, tag: UInt16, senseKey: UInt8 = 5) -> [UInt8] {
+    var unit = [3, 0, UInt8(tag >> 8), UInt8(tag & 0xff), 0, 0, status, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    if status != 0 {
+      // Fixed-format sense for an illegal request. UAS carries it in the
+      // status IU itself, and the host must not lose it by asking again.
+      var sense = [UInt8](repeating: 0, count: 18)
+      sense[0] = 0x70
+      sense[2] = senseKey
+      sense[7] = 10
+      unit[15] = UInt8(sense.count)
+      unit += sense
+    }
+    return unit
+  }
+  private func finish(_ status: UInt8, tag: UInt16, senseKey: UInt8 = 5) {
+    var unit = self.status(status, tag: tag, senseKey: senseKey)
+    if corruptNextStatus {
+      corruptNextStatus = false
+      unit[0] = 9
+    }
+    queue(unit, tag: tag)
+    phase = .idle
+  }
+
+  private func command(_ cdb: [UInt8], inputLength: Int) -> (bytes: [UInt8], status: UInt8) {
+    switch cdb[0] {
+    case 0x12:  // INQUIRY
+      if cdb[1] & 1 != 0 {
+        switch cdb[2] {
+        case 0:
+          return (Array([0, 0, 0, 2, 0xb0, 0xb2].prefix(inputLength)), 0)
+        case 0xb0:
+          var page = [UInt8](repeating: 0, count: 28)
+          page[1] = 0xb0
+          page[3] = 24
+          page[23] = 64
+          page[27] = 1
+          return (Array(page.prefix(inputLength)), 0)
+        case 0xb2:
+          return (Array([0, 0xb2, 0, 4, 0, 0x80, 0, 0].prefix(inputLength)), 0)
+        default:
+          return ([], 1)
+        }
+      }
+      var answer = [UInt8](repeating: 0, count: 36)
+      answer[2] = 5
+      answer[3] = 2
+      answer[4] = 31
+      answer.replaceSubrange(8..<16, with: Array("TARWIN  ".utf8))
+      answer.replaceSubrange(16..<32, with: Array("UAS DISK        ".utf8))
+      return (Array(answer.prefix(inputLength)), 0)
+    case 0x03:  // REQUEST SENSE: no sense data outstanding.
+      var sense = [UInt8](repeating: 0, count: 18)
+      sense[0] = 0x70
+      sense[7] = 10
+      return (Array(sense.prefix(inputLength)), 0)
+    case 0x1a:  // MODE SENSE(6), all pages, DBD: header only in four bytes.
+      return (Array([3, 0, 0, 0].prefix(inputLength)), 0)
+    case 0x25:  // READ CAPACITY(10)
+      var answer = [UInt8](repeating: 0, count: 8)
+      let last = medium.count / Self.blockBytes - 1
+      for index in 0..<4 { answer[index] = UInt8(truncatingIfNeeded: last >> ((3 - index) * 8)) }
+      answer[7] = UInt8(Self.blockBytes & 0xff)
+      answer[6] = UInt8(Self.blockBytes >> 8)
+      return (Array(answer.prefix(inputLength)), 0)
+    case 0x28:  // READ(10)
+      guard cdb.count >= 10 else { return ([], 1) }
+      let lba = big(cdb[2..<6])
+      let count = big(cdb[7..<9])
+      let start = lba * Self.blockBytes
+      let end = start + count * Self.blockBytes
+      guard end <= medium.count, inputLength == count * Self.blockBytes else { return ([], 1) }
+      return (Array(medium[start..<end]), 0)
+    default:
+      return ([], 1)
+    }
+  }
+
+  private enum DataShape {
+    case none
+    case input(Int)
+    case output(Int)
+  }
+  private func dataShape(_ cdb: [UInt8]) -> DataShape {
+    switch cdb[0] {
+    case 0, 0x35: return .none
+    case 0x03, 0x12, 0x1a: return .input(Int(cdb[4]))
+    case 0x25: return .input(8)
+    case 0x28: return .input(big(cdb[7..<9]) * Self.blockBytes)
+    case 0x2a: return .output(big(cdb[7..<9]) * Self.blockBytes)
+    case 0x42: return .output(big(cdb[7..<9]))
+    default: return .none
+    }
+  }
+
+  override func output(endpoint: UInt8, data: [UInt8], stream: UInt16) -> SimulatedResponse {
+    if endpoint == 0x01 {
+      guard stream == 0 else {
+        noteProtocolError("a command or task IU on stream \(stream)")
+        return .stall
+      }
+      guard data.count >= 4, data[1] == 0 else {
+        noteProtocolError("a malformed command-pipe IU")
+        return .stall
+      }
+      let tag = UInt16(data[2]) << 8 | UInt16(data[3])
+      switch data[0] {
+      case 1:
+        guard data.count == 32, data[4] == 0, data[5] == 0, data[6] == 0,
+          data[8...15].elementsEqual([0, 0, 0, 0, 0, 0, 0, 0])
+        else {
+          noteProtocolError("a malformed command IU")
+          return .stall
+        }
+        let cdb = Array(data[16..<32])
+        switch dataShape(cdb) {
+        case .none:
+          if cdb[0] == 0, unitAttention {
+            unitAttention = false
+            finish(1, tag: tag, senseKey: 6)
+          } else {
+            finish(cdb[0] == 0 || cdb[0] == 0x35 ? 0 : 1, tag: tag)
+          }
+        case .input(let bytes):
+          phase = .inputData(tag: tag, cdb: cdb, transferBytes: bytes)
+          queue(ready(6, tag: tag), tag: tag)
+        case .output(let bytes):
+          phase = .outputData(tag: tag, cdb: cdb, bytes: [], transferBytes: bytes)
+          queue(ready(7, tag: tag), tag: tag)
+        }
+        return .ack
+      case 5:
+        guard data.count == 16, data[4] == 0x08 else {
+          noteProtocolError("an unsupported task-management IU")
+          return .stall
+        }
+        informationUnits[self.stream(for: tag), default: []].append(
+          [4, 0, data[2], data[3], 0, 0, 0, 8])
+        phase = .idle
+        return .ack
+      default:
+        noteProtocolError("an unknown command-pipe IU \(data[0])")
+        return .stall
+      }
+    }
+    guard endpoint == 0x02 else { return .stall }
+    switch phase {
+    case .outputData(let tag, let cdb, var bytes, let transferBytes):
+      guard stream == self.stream(for: tag) else {
+        noteProtocolError("data-out on stream \(stream) for tag \(tag)")
+        return .stall
+      }
+      bytes += data
+      guard bytes.count <= transferBytes else {
+        noteProtocolError("more data-out bytes than the command transfers")
+        phase = .idle
+        return .stall
+      }
+      guard bytes.count == transferBytes else {
+        phase = .outputData(tag: tag, cdb: cdb, bytes: bytes, transferBytes: transferBytes)
+        return .ack
+      }
+      var status: UInt8 = 0
+      if cdb[0] == 0x2a {
+        let lba = big(cdb[2..<6])
+        let count = big(cdb[7..<9])
+        let start = lba * Self.blockBytes
+        let end = start + count * Self.blockBytes
+        if end <= medium.count {
+          medium.replaceSubrange(start..<end, with: bytes)
+        } else {
+          status = 1
+        }
+      } else if cdb[0] == 0x42 {
+        guard bytes.count == 24, bytes[0] == 0, bytes[1] == 22, bytes[2] == 0, bytes[3] == 16
+        else {
+          noteProtocolError("an UNMAP parameter list that is not one descriptor")
+          finish(1, tag: tag)
+          return .ack
+        }
+        let lba = big(bytes[8..<16])
+        let count = big(bytes[16..<20])
+        let start = lba * Self.blockBytes
+        let end = start + count * Self.blockBytes
+        if end <= medium.count {
+          medium.replaceSubrange(start..<end, with: repeatElement(0, count: end - start))
+        } else {
+          status = 1
+        }
+      } else {
+        status = 1
+      }
+      finish(status, tag: tag)
+      return .ack
+    default:
+      noteProtocolError("data-out without WRITE_READY")
+      return .stall
+    }
+  }
+
+  override func input(endpoint: UInt8, length: Int, stream: UInt16) -> SimulatedResponse {
+    if endpoint == 0x81 {
+      guard var queued = informationUnits[stream], !queued.isEmpty else { return .nak }
+      let bytes = queued.removeFirst()
+      informationUnits[stream] = queued
+      return .data(bytes)
+    }
+    guard endpoint == 0x82 else { return .stall }
+    switch phase {
+    case .inputData(let tag, let cdb, let transferBytes):
+      guard stream == self.stream(for: tag) else {
+        noteProtocolError("data-in on stream \(stream) for tag \(tag)")
+        return .stall
+      }
+      guard length == transferBytes else {
+        noteProtocolError("a data-in transfer of \(length) bytes where \(transferBytes) belong to the command")
+        phase = .idle
+        return .stall
+      }
+      let answer = command(cdb, inputLength: transferBytes)
+      finish(answer.status, tag: tag)
+      return .data(answer.bytes)
+    default:
+      noteProtocolError("data-in without READ_READY")
+      return .stall
+    }
+  }
+}
+
 final class XHCIStorageTests: XCTestCase {
   private func machine() throws -> (
     model: SimulatedXHCI, controller: XHCIController, device: SimulatedMassStorage,
@@ -282,6 +573,106 @@ final class XHCIStorageTests: XCTestCase {
     var disk = try USBDisk(
       pipes: XHCIStoragePipes(controller: controller, device: info), interface: interface, lun: 0)
     model.detach(port: 1)
+    _ = try controller.service().get()
+    XCTAssertThrowsError(try disk.read(lba: 0, blocks: 1)) {
+      XCTAssertEqual($0 as? StorageError, .detached)
+    }
+    XCTAssertEqual(model.findings, [])
+    XCTAssertEqual(device.protocolErrors, [])
+  }
+
+  private func uasMachine(speed: UsbSpeed, unitAttention: Bool = false) throws -> (
+    model: SimulatedXHCI, controller: XHCIController, device: SimulatedUASStorage,
+    info: UsbDeviceInfo
+  ) {
+    let model = SimulatedXHCI()
+    let device = SimulatedUASStorage(speed: speed, unitAttention: unitAttention)
+    model.attach(device, port: speed.usesSuperSpeedEndpointCompanions ? 3 : 1)
+    let controller = try XHCIController(registers: model, memory: model, delay: model)
+    var found: UsbDeviceInfo?
+    for _ in 0..<64 where found == nil {
+      for event in try controller.service().get().events {
+        if case .attached(let info) = event { found = info }
+      }
+      model.advance(microseconds: 1000)
+    }
+    return (model, controller, device, try XCTUnwrap(found))
+  }
+
+  private func exerciseUAS(speed: UsbSpeed) throws {
+    let (model, controller, device, info) = try uasMachine(speed: speed, unitAttention: true)
+    XCTAssertNotNil(UASInterface.find(configuration: info.configurationBytes, number: 0))
+    var disk = try USBDisk(
+      uas: XHCIUASTransport(controller: controller, device: info, interfaceNumber: 0, delay: model))
+    XCTAssertGreaterThan(disk.blocks, 4)
+
+    let written = (0..<(2 * SimulatedUASStorage.blockBytes)).map {
+      UInt8(truncatingIfNeeded: $0 * 37 + 11)
+    }
+    try disk.write(lba: 1, blocks: 2, data: written)
+    try disk.flush()
+    XCTAssertEqual(try disk.read(lba: 1, blocks: 2), written)
+    XCTAssertEqual(
+      try disk.read(lba: 0, blocks: 1),
+      [UInt8](repeating: 0, count: SimulatedUASStorage.blockBytes))
+
+    try disk.discard(lba: 1, blocks: 1)
+    XCTAssertEqual(
+      try disk.read(lba: 1, blocks: 1),
+      [UInt8](repeating: 0, count: SimulatedUASStorage.blockBytes))
+    XCTAssertEqual(
+      try disk.read(lba: 2, blocks: 1), Array(written.suffix(SimulatedUASStorage.blockBytes)))
+    XCTAssertEqual(model.findings, [])
+    XCTAssertEqual(device.protocolErrors, [])
+  }
+
+  func testUASDiskRunsThroughSuperSpeedStreams() throws {
+    try exerciseUAS(speed: .superSpeed)
+  }
+
+  func testUASDiskRunsWithoutStreamsAtHighSpeed() throws {
+    try exerciseUAS(speed: .high)
+  }
+
+
+  func testUASCheckConditionDoesNotResetTheTransport() throws {
+    let (model, controller, device, info) = try uasMachine(speed: .superSpeed)
+    let transport = try XHCIUASTransport(
+      controller: controller, device: info, interfaceNumber: 0, delay: model)
+    XCTAssertThrowsError(
+      try transport.run([0x28, 0, 0, 0, 0, 200, 0, 0, 1, 0], .input(SimulatedUASStorage.blockBytes))
+    ) {
+      XCTAssertEqual($0 as? StorageError, .commandFailed)
+    }
+    XCTAssertEqual(transport.automaticSense?.count, 18)
+    XCTAssertEqual(transport.automaticSense?[2], 5)
+    _ = try transport.run([0, 0, 0, 0, 0, 0], .none)
+    let inquiry = try transport.run([0x12, 0, 0, 0, 36, 0], .input(36))
+    XCTAssertEqual(inquiry.count, 36)
+    XCTAssertEqual(model.findings, [])
+    XCTAssertEqual(device.protocolErrors, [])
+  }
+
+  func testUASTransportRecoversAfterAProtocolError() throws {
+    let (model, controller, device, info) = try uasMachine(speed: .superSpeed)
+    let transport = try XHCIUASTransport(
+      controller: controller, device: info, interfaceNumber: 0, delay: model)
+    device.corruptNextStatus = true
+    XCTAssertThrowsError(try transport.run([0, 0, 0, 0, 0, 0], .none)) {
+      XCTAssertEqual($0 as? StorageError, .invalidStatus)
+    }
+    _ = try transport.run([0, 0, 0, 0, 0, 0], .none)
+    let inquiry = try transport.run([0x12, 0, 0, 0, 36, 0], .input(36))
+    XCTAssertEqual(inquiry.count, 36)
+    XCTAssertEqual(model.findings, [])
+    XCTAssertEqual(device.protocolErrors, [])
+  }
+
+  func testUASDetachEndsTheTransport() throws {
+    let (model, controller, device, info) = try uasMachine(speed: .superSpeed)
+    var disk = try USBDisk(
+      uas: XHCIUASTransport(controller: controller, device: info, interfaceNumber: 0, delay: model))
+    model.detach(port: 3)
     _ = try controller.service().get()
     XCTAssertThrowsError(try disk.read(lba: 0, blocks: 1)) {
       XCTAssertEqual($0 as? StorageError, .detached)

@@ -5,11 +5,21 @@ public struct USBDisk: ~Copyable {
   public let blocks: UInt64, blockBytes: Int
   public let readOnly, forceUnitAccess: Bool
   public let maxDiscardBlocks: UInt32
-  private var transport: BulkOnly
+  private var transport: any SCSICommandTransport
   private var offline = false
 
   public init(pipes: any USBStoragePipes, interface: BulkInterface, lun: UInt8) throws {
-    var t = try BulkOnly(pipes, interface, lun: lun)
+    try self.init(scsiTransport: BulkOnly(pipes, interface, lun: lun))
+  }
+
+  /// A disk behind a USB Attached SCSI transport. The transport has already
+  /// selected the interface's UAS setting and streams it uses.
+  public init(uas transport: XHCIUASTransport) throws {
+    try self.init(scsiTransport: transport)
+  }
+
+  private init(scsiTransport initial: any SCSICommandTransport) throws {
+    var t = initial
     let inquiry = try t.run([0x12, 0, 0, 0, 36, 0], .input(36))
     guard inquiry.count >= 36, inquiry[0] == 0, inquiry[4] >= 31 else {
       throw StorageError.unsupported
@@ -51,8 +61,8 @@ public struct USBDisk: ~Copyable {
   // Only enable UNMAP when both provisioning and block-limits pages say
   // that a single non-empty descriptor is supported. Never infer UNMAP or
   // read-zero-after-discard from a device's capacity or media type.
-  private static func discardLimit(_ t: inout BulkOnly) throws -> UInt32 {
-    func page(_ code: UInt8, _ t: inout BulkOnly) throws -> [UInt8]? {
+  private static func discardLimit(_ t: inout any SCSICommandTransport) throws -> UInt32 {
+    func page(_ code: UInt8, _ t: inout any SCSICommandTransport) throws -> [UInt8]? {
       do {
         let data = try t.run([0x12, 1, code, 0, 255, 0], .input(255))
         guard data.count >= 4, data[0] == 0, data[1] == code else { return nil }
@@ -72,14 +82,18 @@ public struct USBDisk: ~Copyable {
     return UInt32(big(limits[20..<24]))
   }
 
-  private static func sense(_ t: inout BulkOnly) throws -> UInt8? {
-    let s = try t.run([3, 0, 0, 0, 18, 0], .input(18))
-    guard s.count >= 8 else { return nil }
-    switch s[0] & 0x7f {
-    case 0x70, 0x71: return s[2] & 15
-    case 0x72, 0x73: return s[1] & 15
+  private static func senseKey(_ sense: [UInt8]) -> UInt8? {
+    guard sense.count >= 8 else { return nil }
+    switch sense[0] & 0x7f {
+    case 0x70, 0x71: return sense[2] & 15
+    case 0x72, 0x73: return sense[1] & 15
     default: return nil
     }
+  }
+
+  private static func sense(_ t: inout any SCSICommandTransport) throws -> UInt8? {
+    if let automatic = t.automaticSense, !automatic.isEmpty { return senseKey(automatic) }
+    return senseKey(try t.run([3, 0, 0, 0, 18, 0], .input(18)))
   }
 
   private func prepare(_ lba: UInt64, _ count: UInt32, write: Bool, fua: Bool) throws -> (
@@ -87,7 +101,7 @@ public struct USBDisk: ~Copyable {
   ) {
     guard !offline else { throw StorageError.detached }
     guard count > 0, lba < blocks, UInt64(count) <= blocks - lba,
-      count <= BulkOnly.limit / blockBytes
+      count <= transport.transferLimit / blockBytes
     else { throw StorageError.bounds }
     guard !write || !readOnly else { throw StorageError.readOnly }
     guard !fua || forceUnitAccess else { throw StorageError.unsupported }
