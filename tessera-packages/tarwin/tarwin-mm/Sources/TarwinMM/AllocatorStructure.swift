@@ -194,8 +194,8 @@ public struct JobChargeSlot {
 }
 
 /// Fixed job-accounting table for kernel memory charged on a job's behalf.
-/// Charges saturate at UInt64.max, but uncharge requires exact accounting and
-/// never wraps below zero.
+/// Charges are exact: arithmetic overflow fails the charge rather than
+/// saturating, because a saturated total can never be uncharged exactly.
 public struct JobMemoryLedger: ~Copyable {
   private let slots: UnsafeMutableBufferPointer<JobChargeSlot>
 
@@ -213,8 +213,10 @@ public struct JobMemoryLedger: ~Copyable {
   }
 
   public borrowing func charge(job: UInt64, bytes: UInt64) -> Bool {
-    guard bytes != 0, let slot = slot(job, create: true) else { return false }
-    slots[slot].bytes = addCharge(slots[slot].bytes, b: bytes)
+    guard bytes != 0, let slot = slot(job, create: true),
+      slots[slot].bytes <= UInt64.max - bytes
+    else { return false }
+    slots[slot].bytes += bytes
     return true
   }
 

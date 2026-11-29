@@ -293,6 +293,23 @@ private func withArenaAndTable(
   }
 }
 
+@Test func jobChargeOverflowFailsInsteadOfSaturating() {
+  var chargeSlots = [JobChargeSlot](repeating: JobChargeSlot(), count: 2)
+  chargeSlots.withUnsafeMutableBufferPointer { slots in
+    let ledger = JobMemoryLedger(slots: slots)
+    let first = ledger.charge(job: 7, bytes: UInt64.max - 5)
+    #expect(first)
+    let overflow = ledger.charge(job: 7, bytes: 10)
+    #expect(!overflow)
+    let charged = ledger.charged(job: 7)
+    #expect(charged == UInt64.max - 5)
+    let uncharged = ledger.uncharge(job: 7, bytes: UInt64.max - 5)
+    #expect(uncharged)
+    let empty = ledger.charged(job: 7)
+    #expect(empty == 0)
+  }
+}
+
 @Test func allocatorStructureRules() {
   let layout = largeAllocationLayout(size: 65537, alignment: 4096, pageSize: 4096)
   #expect(layout?.alignedBytes == 69632)
