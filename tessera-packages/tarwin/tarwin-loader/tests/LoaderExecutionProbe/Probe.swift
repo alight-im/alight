@@ -62,10 +62,48 @@ struct ProcessKeySigner: StoragePointerSigner {
 }
 #endif
 
-/// The probe fixture carries no CPU-feature byte records, so this provider
-/// is present only to satisfy the complete binding composition's interface.
+/// Trusted CPU observations for the probe image's one feature byte. The
+/// provider recognizes exactly the optional dispatch feature and uses one for
+/// present, zero for absent; any other name or unavailable observation is a
+/// binding refusal, never an image-supplied value.
 struct ProbeFeatureProvider: CPUFeatureByteProvider {
-  mutating func value(forFeature name: UnsafeRawBufferPointer) -> UInt8? { nil }
+  var featurePresent = false
+  var refuse = false
+  var values = 0
+
+  /// Observe the same trusted feature snapshot dispatch selection receives.
+  /// Malformed input merely leaves the feature absent here; the dispatch
+  /// validator independently refuses that malformed snapshot before feature
+  /// bytes are reached.
+  mutating func observe(_ trusted: UnsafeRawBufferPointer) {
+    featurePresent = false
+    guard trusted.count >= 2 else { return }
+    let count = Int(trusted[0]) | Int(trusted[1]) << 8
+    var at = 2
+    for _ in 0..<count {
+      guard at + 2 <= trusted.count else { return }
+      let length = Int(trusted[at]) | Int(trusted[at + 1]) << 8
+      at += 2
+      guard length <= trusted.count - at else { return }
+      if length == dispatchFeature.utf8CodeUnitCount {
+        var same = true
+        for index in 0..<length where trusted[at + index] != dispatchFeature.utf8Start[index] {
+          same = false
+        }
+        featurePresent = featurePresent || same
+      }
+      at += length
+    }
+  }
+
+  mutating func value(forFeature name: UnsafeRawBufferPointer) -> UInt8? {
+    guard !refuse, name.count == dispatchFeature.utf8CodeUnitCount else { return nil }
+    for index in 0..<name.count where name[index] != dispatchFeature.utf8Start[index] {
+      return nil
+    }
+    values += 1
+    return featurePresent ? 1 : 0
+  }
 }
 
 /// Bump storage over the harness's zeroed arena.  Nothing is returned to it.
@@ -577,14 +615,14 @@ public func probeMain(
       let rollback = arena.bytes(Int(rollbackBytes)),
       let importResolution = arena.values(UInt64.self, 1),
       let runtimeResolution = arena.values(ResolvedRuntimeBinding.self, 1),
-      let dispatchScratch = arena.bytes(plainDispatchScratchByteCount(signedDirectory))
+      let dispatchScratch = arena.bytes(plainDispatchScratchByteCount(signedDirectory)),
+      let featureScratch = arena.bytes(featureByteScratchCount(signedDirectory))
     {
       importResolution[0] = 0x0000_007f_0000_0000
       runtimeResolution[0] = ResolvedRuntimeBinding(
         identifier: 0x0050, address: 0x0000_005d_0000_0000)
       var provider = ProbeFeatureProvider()
       let signedImageBase: UInt64 = 0x0000_0040_0000_0000
-      let emptyScratch = UnsafeMutableRawBufferPointer(start: nil, count: 0)
       let emptyImport = UnsafeBufferPointer<UInt64>(start: nil, count: 0)
       let trustedFeatureSet = UnsafeRawBufferPointer(rebasing: features[0..<featureBytes])
       let fallbackFeatureSet = UnsafeRawBufferPointer(rebasing: fallbackFeatures[0..<fallbackBytes])
@@ -631,14 +669,18 @@ public func probeMain(
       func bind(
         _ addresses: UnsafeBufferPointer<UInt64>,
         _ runtimes: UnsafeBufferPointer<ResolvedRuntimeBinding>,
-        _ cpuFeatures: UnsafeRawBufferPointer
+        _ cpuFeatures: UnsafeRawBufferPointer,
+        _ refuseFeature: Bool
       ) -> Bool {
-        applyPlainImageBindings(
+        provider.observe(cpuFeatures)
+        provider.refuse = refuseFeature
+        provider.values = 0
+        return applyPlainImageBindings(
           inspected, directory: signedDirectory, file: pristine, section: signedSection,
           memory: signedMemory, imageBase: signedImageBase, machine: ownMachine,
           importAddresses: addresses,
           runtimeBindings: runtimes, trustedFeatures: cpuFeatures, tlsBlockOffset: 0,
-          dispatchScratch: dispatchScratch, featureScratch: emptyScratch,
+          dispatchScratch: dispatchScratch, featureScratch: featureScratch,
           rollback: rollback, provider: &provider)
       }
       func signedBytesRemain() -> Bool {
@@ -649,30 +691,42 @@ public func probeMain(
           && word(boundMemory, 0x8010, 8) == 0
           && word(boundMemory, 0x8018, 8) == 0
           && word(boundMemory, 0x8020, 8) == 0
+          && boundMemory[0x8028] == 0
       }
       // A missing import resolution refuses after RELR and authenticated
       // writes; every writable file-backed byte returns to its signed state.
       let importRolledBack = staged && writeSet
-        && !bind(emptyImport, resolvedRuntime, trustedFeatureSet) && signedBytesRemain()
+        && !bind(emptyImport, resolvedRuntime, trustedFeatureSet, false) && signedBytesRemain()
       let restagedForRuntime = importRolledBack
         && installImageSegments(inspected, file: pristine, memory: signedMemory)
       // With the import resolved but no runtime resolution, refusal happens
       // one table later and still rolls the import write back too.
       let runtimeRolledBack = restagedForRuntime
-        && !bind(UnsafeBufferPointer(importResolution), emptyRuntime, trustedFeatureSet)
+        && !bind(UnsafeBufferPointer(importResolution), emptyRuntime, trustedFeatureSet, false)
         && signedBytesRemain()
-      let restagedForFallback = runtimeRolledBack
+      let restagedForFeature = runtimeRolledBack
+        && installImageSegments(inspected, file: pristine, memory: signedMemory)
+      // Feature observations are the last binding input. When they are
+      // unavailable the refusal happens after relocation, import, runtime
+      // and dispatch writes, and rollback still restores every one of them.
+      let featureRolledBack = restagedForFeature
+        && !bind(
+          UnsafeBufferPointer(importResolution), resolvedRuntime, trustedFeatureSet, true)
+        && signedBytesRemain()
+      let restagedForFallback = featureRolledBack
         && installImageSegments(inspected, file: pristine, memory: signedMemory)
       // Without the preferred candidate's feature the same signed image
       // selects its featureless default. That is a successful bind, not a
       // refusal: every dispatch record must carry that default.
       let fallbackSelected = restagedForFallback
-        && bind(UnsafeBufferPointer(importResolution), resolvedRuntime, fallbackFeatureSet)
+        && bind(UnsafeBufferPointer(importResolution), resolvedRuntime, fallbackFeatureSet, false)
+        && provider.values == 1
         && word(boundMemory, 0x8020, 8) == signedImageBase + inspected.entry + 0x10
+        && boundMemory[0x8028] == 0
       let restaged = fallbackSelected
         && installImageSegments(inspected, file: pristine, memory: signedMemory)
       let applied = restaged
-        && bind(UnsafeBufferPointer(importResolution), resolvedRuntime, trustedFeatureSet)
+        && bind(UnsafeBufferPointer(importResolution), resolvedRuntime, trustedFeatureSet, false)
       signedImageBindings = applied
         && word(boundMemory, 0x8100, 8) == signedImageBase + inspected.entry
         && word(boundMemory, 0x8108, 8) == signedImageBase + inspected.entry + 4
@@ -681,6 +735,7 @@ public func probeMain(
         && word(boundMemory, 0x8010, 8) == 0x0000_007f_0000_0000
         && word(boundMemory, 0x8018, 8) == 0x0000_005d_0000_0000
         && word(boundMemory, 0x8020, 8) == signedImageBase + inspected.entry + 0x30
+        && boundMemory[0x8028] == 1
       #endif
     }
   }
@@ -690,7 +745,7 @@ public func probeMain(
     signedImageBindings)
   #else
   probe.record(
-    "loader-binding", "signed-image-records", "relr-authenticated-import-runtime-dispatch-applied",
+    "loader-binding", "signed-image-records", "relr-authenticated-import-runtime-dispatch-feature-applied",
     signedImageBindings)
   #endif
 

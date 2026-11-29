@@ -1,8 +1,8 @@
-// A complete signed Tessera native image for one machine: one executable
-// page, one writable data page fragment whose slots the loader binds, the
-// loader-record directory describing those bindings and the notes of an
-// initial user process, laid out as IMAGE-WIRE.md orders them and signed
-// with the probe's identity.
+// A complete signed Tessera native image for one machine, laid out as
+// IMAGE-WIRE.md orders it and signed with the probe's identity: one
+// executable page, one writable data page fragment whose slots and feature
+// byte the loader binds, the loader-record directory describing those
+// bindings and the notes of an initial user process.
 import TarwinLoader
 
 /// The code of the image: the indirect-branch landing pad the machine's
@@ -103,9 +103,10 @@ func signedProbeImage(machine: UInt16, identity: ProbeIdentity) -> [UInt8]? {
   }
 
   // The loader-record directory: two explicit RELR slots, two authenticated
-  // slots, one function import, one runtime entry and one dispatch set. Their
-  // slots live in the image's sealed `.tirimport` area; the GPU table is
-  // present only to carry its required zero entry count.
+  // slots, one function import, one runtime entry, one dispatch set and one
+  // CPU feature byte. Import, runtime and dispatch slots live in the image's
+  // sealed `.tirimport` area; the feature byte is the whole sealed `.tirfeat`
+  // section. The GPU table is present only to carry its required zero count.
   let relative = little(UInt64(dataAt + 0x100), 8) + little(UInt64(dataAt + 0x108), 8)
   let authenticated =
     little(UInt64(dataAt + 0x200), 8) + little(firstTag, 4)
@@ -125,8 +126,14 @@ func signedProbeImage(machine: UInt16, identity: ProbeIdentity) -> [UInt8]? {
   let dispatch = little(UInt64(dataAt + 0x20), 8) + little(firstTag, 4) + little(2, 2)
     + little(UInt64(codeAt + 0x30), 8) + featureSet([optionalFeature])
     + little(UInt64(codeAt + 0x10), 8) + featureSet([])
-  let tables = [relative, authenticated, functionImport, runtime, dispatch, [], little(0, 4), []]
-  let counts: [UInt64] = [2, 2, 1, 1, 1, 0, 1, 0]
+  // The feature byte follows the exactly-sized import slot area. Its name is
+  // the same optional CPU feature as the preferred dispatch candidate, so a
+  // CPU snapshot determines both independent forms of dispatch state.
+  let featureBytes = little(UInt64(dataAt + 0x28), 8) + text(optionalFeature)
+  let tables = [
+    relative, authenticated, functionImport, runtime, dispatch, [], little(0, 4), featureBytes,
+  ]
+  let counts: [UInt64] = [2, 2, 1, 1, 1, 0, 1, 1]
   let total = 144 + tables.reduce(0) { $0 + $1.count }
   var directory = little(0x3144_4c54, 4) + little(1, 2) + little(8, 2) + little(UInt64(total), 4)
     + little(0, 4)
@@ -138,7 +145,7 @@ func signedProbeImage(machine: UInt16, identity: ProbeIdentity) -> [UInt8]? {
   }
   for table in tables { directory += table }
 
-  let names = Array("\0.text\0.data\0.tirimport\0.note.tessera\0.tirload\0.shstrtab\0".utf8)
+  let names = Array("\0.text\0.data\0.tirimport\0.tirfeat\0.note.tessera\0.tirload\0.shstrtab\0".utf8)
   let chain = identity.chain
   let envelope = Array("TSG1".utf8) + little(UInt64(chain.count), 4) + chain
     + [UInt8](repeating: 0, count: 64 + 3309)
@@ -151,14 +158,14 @@ func signedProbeImage(machine: UInt16, identity: ProbeIdentity) -> [UInt8]? {
   let directoryAt = metadataAt
   let namesAt = directoryAt + directory.count
   let sectionsAt = (namesAt + names.count + 7) & ~7
-  let notesAt = sectionsAt + 7 * 64
+  let notesAt = sectionsAt + 8 * 64
 
   var file = [UInt8](repeating: 0, count: notesAt + notes.count)
   func put(_ bytes: [UInt8], _ at: Int) { file.replaceSubrange(at..<at + bytes.count, with: bytes) }
   put([0x7f, 0x45, 0x4c, 0x46, 2, 1, 1], 0)
   put(little(3, 2) + little(UInt64(machine), 2) + little(1, 4) + little(UInt64(codeAt), 8)
     + little(64, 8) + little(UInt64(sectionsAt), 8) + little(0, 4) + little(64, 2)
-    + little(56, 2) + little(4, 2) + little(64, 2) + little(7, 2) + little(6, 2), 16)
+    + little(56, 2) + little(4, 2) + little(64, 2) + little(8, 2) + little(7, 2), 16)
   func program(
     _ index: Int, _ kind: UInt64, _ flags: UInt64, _ offset: Int, _ address: Int, _ bytes: Int,
     _ alignment: UInt64
@@ -169,12 +176,13 @@ func signedProbeImage(machine: UInt16, identity: ProbeIdentity) -> [UInt8]? {
   }
   program(0, 1, 5, codeAt, codeAt, code.count, imagePage(machine))
   program(1, 1, 6, dataAt, dataAt, dataBytes, imagePage(machine))
-  program(2, 0x6474_e552, 4, dataAt, dataAt, 0x28, 8)
+  program(2, 0x6474_e552, 4, dataAt, dataAt, 0x29, 8)
   program(3, 4, 4, notesAt, 0, notes.count, 4)
   put(code, codeAt)
   // Original words of the relocation slots: RVAs that become virtual
   // addresses when the image's load bias is added. Import, runtime and
-  // dispatch slots start zero; binding installs their selected addresses.
+  // dispatch slots start zero; binding installs their selected addresses. The
+  // feature byte's signed zero is likewise input state, not CPU evidence.
   put(little(1, 4) + little(0, 4) + little(1, 4) + little(1, 4), dataAt)
   put(little(UInt64(codeAt), 8), dataAt + 0x100)
   put(little(UInt64(codeAt + 4), 8), dataAt + 0x108)
@@ -192,10 +200,11 @@ func signedProbeImage(machine: UInt16, identity: ProbeIdentity) -> [UInt8]? {
   }
   section(1, 1, 1, 6, codeAt, codeAt, code.count, 16)
   section(2, 13, 1, 3, dataAt, dataAt, 0x28, 8)
-  section(3, 7, 1, 3, dataAt + 0x100, dataAt + 0x100, 0x110, 8)
-  section(4, 24, 7, 0, 0, notesAt, notes.count, 4)
-  section(5, 38, 1, 0, 0, directoryAt, directory.count, 8)
-  section(6, 47, 3, 0, 0, namesAt, names.count, 1)
+  section(3, 24, 1, 3, dataAt + 0x28, dataAt + 0x28, 1, 1)
+  section(4, 7, 1, 3, dataAt + 0x100, dataAt + 0x100, 0x110, 8)
+  section(5, 33, 7, 0, 0, notesAt, notes.count, 4)
+  section(6, 47, 1, 0, 0, directoryAt, directory.count, 8)
+  section(7, 56, 3, 0, 0, namesAt, names.count, 1)
   put(notes, notesAt)
 
   // The build identifier covers the laid-out image; the signatures cover the
