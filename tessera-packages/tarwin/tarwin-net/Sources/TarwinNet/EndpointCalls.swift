@@ -407,9 +407,9 @@ public struct EndpointSyncCalls<C: EndpointCallContext>: CallProvider {
               port: port, key: key, error: syscallStatus(1, 6), result0: 0, result1: 0, aux: 0)
             return true
           }
-          let failure = worker.sendDatagramTo(
+          let failure = worker.sendDatagramMore(
             koid, destination: peer.peer, destinationPort: peer.port,
-            payload: payload, hops: worker.hopLimit(koid), at: worker.clock)
+            payload: payload, hops: worker.hopLimit(koid), more: flags & 2 != 0, at: worker.clock)
           if let failure {
             let code: UInt32 = failure == .denied ? 4 : 1
             ctx.postCompletion(
@@ -602,9 +602,9 @@ public struct EndpointSyncCalls<C: EndpointCallContext>: CallProvider {
             port: port, key: key, error: syscallStatus(62, 6), result0: 0, result1: 0, aux: 0)
           return true
         }
-        let failure = worker.sendDatagramTo(
+        let failure = worker.sendDatagramMore(
           koid, destination: address.address, destinationPort: address.port,
-          payload: payload, hops: worker.hopLimit(koid), at: worker.clock)
+          payload: payload, hops: worker.hopLimit(koid), more: flags & 2 != 0, at: worker.clock)
         if let failure {
           let code: UInt32 = failure == .denied ? 4 : 1
           ctx.postCompletion(
@@ -729,11 +729,16 @@ public struct EndpointSyncCalls<C: EndpointCallContext>: CallProvider {
             port: port, key: key, error: syscallStatus(26, 6), result0: 0, result1: 0, aux: 0)
         }, poll: { _ in
         var completed: UInt64 = 0
+        var firstFailure: NetWorker.EndpointError?
         for message in messages {
-          let failure = worker.sendDatagramTo(
+          let failure = worker.sendDatagramMore(
             koid, destination: message.destination, destinationPort: message.port,
-            payload: message.payload, hops: worker.hopLimit(koid), at: worker.clock)
-          guard failure == nil else { continue }
+            payload: message.payload, hops: worker.hopLimit(koid), more: flags & 2 != 0,
+            at: worker.clock)
+          if let failure {
+            if completed == 0 { firstFailure = failure }
+            break
+          }
           completed += 1
           var transferred = [UInt8](repeating: 0, count: 8)
           for j in 0..<8 {
@@ -742,8 +747,14 @@ public struct EndpointSyncCalls<C: EndpointCallContext>: CallProvider {
           _ = ctx.copyOut(
             address: recordsAddress + UInt64(message.recordOffset) + 48, bytes: transferred)
         }
-        ctx.postCompletion(
-          port: port, key: key, error: 0, result0: completed, result1: 0, aux: 0)
+        if completed == 0, let failure = firstFailure {
+          let code: UInt32 = failure == .denied ? 4 : 1
+          ctx.postCompletion(
+            port: port, key: key, error: syscallStatus(code, 6), result0: 0, result1: 0, aux: 0)
+        } else {
+          ctx.postCompletion(
+            port: port, key: key, error: 0, result0: completed, result1: 0, aux: 0)
+        }
         return true
       }))
       return CallResult()

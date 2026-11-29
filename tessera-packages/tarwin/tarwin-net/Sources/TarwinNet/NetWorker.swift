@@ -820,6 +820,34 @@ public final class NetWorker {
     return nil
   }
 
+  /// Datagram send honoring SendFlags.More: fragments accumulate per
+  /// endpoint and destination until a fragment without More, which emits
+  /// exactly one datagram. The accumulated bytes were accepted by earlier
+  /// completions; a close drops them, as socket close drops corked data.
+  @discardableResult
+  public func sendDatagramMore(
+    _ koid: UInt64, destination: [UInt8], destinationPort: UInt16, payload: [UInt8],
+    hops: UInt8, more: Bool, at now: UInt64, background: Bool = false
+  ) -> EndpointError? {
+    guard case .datagram? = endpoints[koid] else {
+      return endpoints[koid] == nil ? .unknownEndpoint : .wrongState
+    }
+    guard let mailbox = pumpMailbox(koid) else { return .unknownEndpoint }
+    guard !mailbox.binding.local.isEmpty,
+      destination.count == (mailbox.binding.family == .v4 ? 4 : 16)
+    else { return .invalidTuple }
+    if destination == [255, 255, 255, 255], !broadcastEndpoints.contains(koid) {
+      return .denied
+    }
+    let cork = mailbox.applyCork(
+      destination: destination, port: destinationPort, chunk: payload, more: more)
+    guard cork.error == 0 else { return .invalidTuple }
+    guard let emit = cork.emit else { return nil }
+    return sendDatagramTo(
+      koid, destination: destination, destinationPort: destinationPort, payload: emit,
+      hops: hops, at: now, background: background)
+  }
+
   /// UDP connect: fixes the peer tuple on the endpoint's binding so plain
   /// endpointSend works without a per-call destination — §15.1 connect is
   /// not TCP-specific. No handshake, no wire traffic; the completion is
