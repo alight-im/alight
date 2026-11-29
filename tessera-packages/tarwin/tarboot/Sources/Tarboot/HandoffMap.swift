@@ -31,8 +31,47 @@ private func disjointHandoffRegions(
 // Only exact, held EFI reservations become typed boot information or boot-set
 // entries, and only the exact measured kernel reservation becomes reserved
 // memory. Adjacent, unrelated LoaderData pages never inherit any of those
-// types. The panic record region, when the machine has one, is the fourth
-// such reservation (decision BO-081).
+// types. A reservation may cross firmware memory-map descriptor boundaries:
+// ownership is the contiguous cover of LoaderData pieces, never one descriptor
+// (decision BO-101). The panic record region, when the machine has one, is
+// the fourth such reservation (decision BO-081).
+private func piecewiseHandoffCoverage(
+  base: UInt64, length: UInt64, in regions: UnsafeBufferPointer<FirmwareRegion>,
+  admitted: (FirmwareRegion) -> Bool
+) -> Bool {
+  guard validExtent(base, length: length) else { return false }
+  var position = base
+  let end = base + length
+  for region in regions {
+    guard validExtent(region.base, length: region.length) else { return false }
+    let regionEnd = region.base + region.length
+    if regionEnd <= position { continue }
+    // Sorted, disjoint input makes a base beyond the position a hole in the
+    // cover. Ownership may be piecewise, but every piece must be admitted.
+    guard region.base <= position, admitted(region) else { return false }
+    position = regionEnd
+    if position >= end { return true }
+  }
+  return false
+}
+
+private func loaderDataCoverage(
+  _ pin: LoaderExtent, in regions: UnsafeBufferPointer<FirmwareRegion>
+) -> Bool {
+  piecewiseHandoffCoverage(base: pin.base, length: pin.length, in: regions) {
+    $0.type == 2 && $0.ordinaryWritableRAM
+  }
+}
+
+private func eventLogCoverage(
+  base: UInt64, length: UInt64, in regions: UnsafeBufferPointer<FirmwareRegion>
+) -> Bool {
+  piecewiseHandoffCoverage(base: base, length: length, in: regions) {
+    let kind = $0.bootMapKind(afterExit: false)
+    return kind == 1 || kind == 4 || kind == 5
+  }
+}
+
 private func handoffMapPass(
   _ regions: UnsafeBufferPointer<FirmwareRegion>, archive: LoaderExtent,
   handoff: LoaderExtent, kernel: LoaderExtent, panicRecord: LoaderExtent?,
@@ -66,6 +105,9 @@ private func handoffMapPass(
   for i in 1..<pinCount {
     guard pins[i - 1].base + pins[i - 1].length <= pins[i].base else { return nil }
   }
+  for i in 0..<pinCount {
+    guard loaderDataCoverage(pins[i], in: regions) else { return nil }
+  }
 
   var pinIndex = 0
   var count = 0
@@ -93,12 +135,17 @@ private func handoffMapPass(
     while pinIndex < pinCount {
       let pin = pins[pinIndex]
       if pin.base >= end { break }
-      guard pin.base >= start, pin.length <= end - pin.base, r.type == 2, r.ordinaryWritableRAM,
-        emit(start, pin.base, kind, r.attributes, &count),
-        emit(pin.base, pin.base + pin.length, pin.kind, r.attributes, &count)
+      let pinEnd = pin.base + pin.length
+      if pinEnd <= r.base { return nil }
+      let segmentStart = pin.base < start ? start : pin.base
+      let segmentEnd = pinEnd < end ? pinEnd : end
+      guard segmentStart < segmentEnd, r.type == 2, r.ordinaryWritableRAM,
+        emit(start, segmentStart, kind, r.attributes, &count),
+        emit(segmentStart, segmentEnd, pin.kind, r.attributes, &count)
       else { return nil }
-      pinIndex += 1
-      start = pin.base + pin.length
+      start = segmentEnd
+      if segmentEnd == pinEnd { pinIndex += 1 }
+      if start == end { break }
     }
     guard emit(start, end, kind, r.attributes, &count) else { return nil }
   }
@@ -180,15 +227,8 @@ func writeCompleteHandoff(
       panicRecord == nil || end <= panicRecord!.base
         || panicRecord!.base + panicRecord!.length <= info.logAddress
     else { return nil }
-    var covered = false
-    for region in regions {
-      let kind = region.bootMapKind(afterExit: false)
-      if (kind == 1 || kind == 4 || kind == 5), info.logAddress >= region.base {
-        let offset = info.logAddress - region.base
-        if offset <= region.length && info.logSize <= region.length - offset { covered = true }
-      }
-    }
-    guard covered else { return nil }
+    guard eventLogCoverage(base: info.logAddress, length: info.logSize, in: regions)
+    else { return nil }
   }
 
   guard
