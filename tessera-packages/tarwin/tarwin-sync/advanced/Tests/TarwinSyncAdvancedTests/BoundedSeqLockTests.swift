@@ -137,6 +137,85 @@ final class BoundedSeqLockTests: XCTestCase {
     XCTAssertEqual(lock.rawSequence(), 2)
   }
 
+  /// The interrupt-safe reader fallback masks before taking the writer gate
+  /// and restores the caller's exact token after the bounded copy. This is
+  /// the edge that prevents an interrupt on the same CPU from spinning on a
+  /// gate held by the lower-priority context it interrupted.
+  func testInterruptMaskingReaderExclusionWrapsCopy() {
+    let lock = KernelBoundedSeqLock()
+    var events: [String] = []
+    let value = lock.withReaderExclusionInterrupts(
+      mask: {
+        events.append("mask")
+        return 77
+      },
+      restore: { events.append("restore:\($0)") }
+    ) {
+      events.append("copy")
+      return 42
+    }
+    XCTAssertEqual(value, 42)
+    XCTAssertEqual(events, ["mask", "copy", "restore:77"])
+  }
+
+  /// A bounded read that exhausts its retry budget uses the interrupt-safe
+  /// fallback rather than taking the writer gate unmasked.
+  func testInterruptReadFallbackMasksOnlyAfterRetryExhaustion() {
+    let lock = KernelBoundedSeqLock()
+    var events: [String] = []
+    let read = lock.readInterrupts(
+      retryLimit: 0,
+      mask: {
+        events.append("mask")
+        return 55
+      },
+      restore: { events.append("restore:\($0)") },
+      copy: {
+        events.append("copy")
+        return 9
+      })
+    XCTAssertEqual(read.value, 9)
+    XCTAssertEqual(read.path, .locked)
+    XCTAssertEqual(read.retries, 0)
+    XCTAssertEqual(events, ["mask", "copy", "restore:55"])
+  }
+
+  /// The sequence fast path never pays for interrupt masking: it takes no
+  /// writer gate and can safely retry if a writer races it.
+  func testInterruptReadSequencePathDoesNotMask() {
+    let lock = KernelBoundedSeqLock()
+    let read = lock.readInterrupts(
+      retryLimit: 1,
+      mask: {
+        XCTFail("sequence read masked interrupts")
+        return 0
+      },
+      restore: { _ in XCTFail("sequence read restored interrupts") },
+      copy: { 12 })
+    XCTAssertEqual(read.value, 12)
+    XCTAssertEqual(read.path, .sequence)
+    XCTAssertEqual(read.retries, 0)
+  }
+
+  /// The backoff interrupt form keeps the same distinction: pauses belong to
+  /// lost sequence attempts outside the gate, while masking belongs only to
+  /// the terminal writer-excluding copy.
+  func testInterruptBackoffReadSequencePathDoesNotMaskOrPause() {
+    let lock = KernelBoundedSeqLock()
+    let read = lock.readInterrupts(
+      retryLimit: 1, backoff: 1,
+      pause: { _ in XCTFail("uncontended read paused") },
+      mask: {
+        XCTFail("sequence read masked interrupts")
+        return 0
+      },
+      restore: { _ in XCTFail("sequence read restored interrupts") },
+      copy: { 13 })
+    XCTAssertEqual(read.value, 13)
+    XCTAssertEqual(read.path, .sequence)
+    XCTAssertEqual(read.retries, 0)
+  }
+
   /// The uncontended fast read must stay a sequence read even as the retry
   /// bound varies; fallback is an exception after writer losses.
   func testUncontendedReadBenchmark() {
