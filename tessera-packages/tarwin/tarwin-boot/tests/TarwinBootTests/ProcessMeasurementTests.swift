@@ -148,6 +148,18 @@ private struct SequencePort: TpmPort {
       processMeasurementExpectation(image: input, log: $0, initialPCR: .init(repeating: 0x3c))
     }
   })
+  var shared = header + image + [UInt8](repeating: 0xa5, count: 100)
+  let sharedBefore = shared
+  var aliasState = MeasurementLog(used: UInt64(header.count), stopped: false)
+  var aliasPort = SequencePort(fault: 0)
+  #expect(!shared.withUnsafeMutableBytes { buffer in
+    measureEarlyProcess(
+      .init(rebasing: buffer[header.count..<header.count + image.count]),
+      expected: trusted, port: &aliasPort, state: &aliasState, log: buffer, label: "init probe")
+  })
+  #expect(aliasState.stopped && aliasState.used == header.count)
+  #expect(aliasPort.codes.isEmpty)
+  #expect(shared == sharedBefore)
   for fault in Array(0...11) + Array(17...23) {
     var log = header + Array(repeating: UInt8(0xa5), count: fault == 6 ? 4 : 100)
     if fault == 7 { log[4] = 0 }
