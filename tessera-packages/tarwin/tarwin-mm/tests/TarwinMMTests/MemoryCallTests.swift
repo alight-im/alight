@@ -25,6 +25,7 @@ private final class MockMemoryContext: MemoryCallContext {
   var releasedBackings: [MemoryFileBacking] = []
   var destroyedObjects: [MemoryObjectHandle] = []
   var destroyFailuresRemaining = 0
+  var returnInvalidMintedKoid = false
 
   func setup() {
     let cells = UnsafeMutableBufferPointer<HandleCell>.allocate(capacity: 16)
@@ -73,7 +74,14 @@ private final class MockMemoryContext: MemoryCallContext {
     objects[header.pointee.koid] = UnsafePointer(header)
     guard let name = installHandle(UnsafePointer(header), rights: rights) else { return nil }
     koidByHandle[name] = header.pointee.koid
-    return (header.pointee.koid, name)
+    return (returnInvalidMintedKoid ? 0 : header.pointee.koid, name)
+  }
+
+  func discardMintedMemory(_ handle: UInt64) -> Bool {
+    guard let table = tablePtr else { return false }
+    let closed = table.pointee.close(handle) { self.retire($0) }
+    if closed { koidByHandle.removeValue(forKey: handle) }
+    return closed
   }
 
   func mintFile(backing: MemoryFileBacking, rights: UInt64) -> UInt64? {
@@ -169,6 +177,95 @@ final class MemoryCallTests: XCTestCase {
     _ provider: inout MemorySyncCalls<MockMemoryContext>, _ number: UInt64, _ args: [UInt64]
   ) -> CallResult {
     args.withUnsafeBufferPointer { provider.invoke(number: number, words: $0) }
+  }
+
+  func testBindingExhaustionDoesNotPublishCreateOrSliceHandles() {
+    let storage = HarnessStorage()
+    guard let context = storage.makeContext(), let table = context.tablePtr else {
+      XCTFail("context")
+      return
+    }
+    var provider = MemorySyncCalls(context)
+    let parent = invoke(&provider, TarwinCall.memoryCreate, [4096, 0])
+    XCTAssertEqual(parent.status, 0)
+    let unusedObject = MemoryObjectHandle(slot: -1, generation: 0)
+    for index in 0..<15 {
+      XCTAssertTrue(context.memory.bind(
+        koid: 1_000 + UInt64(index), object: unusedObject, options: 0))
+    }
+    for _ in 0..<20 {
+      XCTAssertEqual(invoke(&provider, TarwinCall.memoryCreate, [4096, 0]).status, syscallStatus(32, 1))
+      XCTAssertEqual(table.pointee.count, 1)
+      XCTAssertEqual(
+        invoke(&provider, TarwinCall.memorySlice, [parent.first, 0, 4096, 0]).status,
+        syscallStatus(32, 1))
+      XCTAssertEqual(table.pointee.count, 1)
+    }
+    // The failed slices never acquired shared-window references.
+    guard let parentKoid = context.koidByHandle[parent.first],
+      let parentObject = context.memory.object(forKoid: parentKoid)
+    else {
+      XCTFail("parent")
+      return
+    }
+    XCTAssertTrue(context.memory.objects.destroy(parentObject))
+  }
+
+  func testInvalidMintIdentityRollsBackCreateAndSliceHandles() {
+    let storage = HarnessStorage()
+    guard let context = storage.makeContext(), let table = context.tablePtr else {
+      XCTFail("context")
+      return
+    }
+    var provider = MemorySyncCalls(context)
+    let parent = invoke(&provider, TarwinCall.memoryCreate, [4096, 0])
+    XCTAssertEqual(parent.status, 0)
+    context.returnInvalidMintedKoid = true
+    for _ in 0..<20 {
+      XCTAssertEqual(invoke(&provider, TarwinCall.memoryCreate, [4096, 0]).status, syscallStatus(90, 1))
+      XCTAssertEqual(table.pointee.count, 1)
+      XCTAssertEqual(
+        invoke(&provider, TarwinCall.memorySlice, [parent.first, 0, 4096, 0]).status,
+        syscallStatus(90, 1))
+      XCTAssertEqual(table.pointee.count, 1)
+    }
+    guard let koid = context.koidByHandle[parent.first],
+      let object = context.memory.object(forKoid: koid)
+    else {
+      XCTFail("parent")
+      return
+    }
+    XCTAssertTrue(context.memory.objects.destroy(object))
+  }
+
+  func testFailedUnpublishedSliceDestructionIsRetried() {
+    let storage = HarnessStorage()
+    guard let context = storage.makeContext(), let table = context.tablePtr else {
+      XCTFail("context")
+      return
+    }
+    var provider = MemorySyncCalls(context)
+    let parent = invoke(&provider, TarwinCall.memoryCreate, [4096, 0])
+    XCTAssertEqual(parent.status, 0)
+    context.returnInvalidMintedKoid = true
+    context.destroyFailuresRemaining = 1
+    XCTAssertEqual(
+      invoke(&provider, TarwinCall.memorySlice, [parent.first, 0, 4096, 0]).status,
+      syscallStatus(90, 1))
+    XCTAssertEqual(table.pointee.count, 1)
+    guard let child = context.destroyedObjects.last,
+      let koid = context.koidByHandle[parent.first],
+      let parentObject = context.memory.object(forKoid: koid)
+    else {
+      XCTFail("objects")
+      return
+    }
+    XCTAssertNotNil(context.memory.objects.info(child))
+    XCTAssertFalse(context.memory.objects.destroy(parentObject))
+    context.returnInvalidMintedKoid = false
+    XCTAssertEqual(invoke(&provider, TarwinCall.memoryCreate, [4096, 0]).status, 0)
+    XCTAssertNil(context.memory.objects.info(child))
+    XCTAssertTrue(context.memory.objects.destroy(parentObject))
   }
 
   func testCreateValidatesAndMints() {

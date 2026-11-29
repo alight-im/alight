@@ -33,10 +33,11 @@ public protocol MemoryCallContext: AnyObject {
   func copyIn(address: UInt64, bytes: Int) -> [UInt8]?
   /// Copy bytes out to user memory; false on fault.
   func copyOut(address: UInt64, bytes: [UInt8]) -> Bool
-  /// Mint a memory kernel object bound to the MM object identity and install
-  /// a handle for the caller; nil when the object allocator or the caller's
-  /// handle table is full (QuotaExceeded either way).
+  /// Mint a memory kernel object and install a handle for the caller; nil when
+  /// the object allocator or caller's handle table is full.
   func mintMemory(rights: UInt64) -> (koid: UInt64, handle: UInt64)?
+  /// Roll back a freshly minted handle that was never returned to the caller.
+  func discardMintedMemory(_ handle: UInt64) -> Bool
   /// Acquire the stable file backing named by a pinned File kernel object.
   /// Acquisition is a retention handoff: the backing remains valid after the
   /// handle pin drops until releaseFileBacking exactly once. nil means the
@@ -77,6 +78,7 @@ public protocol MemoryCallContext: AnyObject {
 public final class MemoryComposition {
   public struct Binding {
     fileprivate var koid: UInt64 = 0
+    fileprivate var reserved = false
     fileprivate var object = MemoryObjectHandle(slot: -1, generation: 0)
     fileprivate var options: UInt64 = 0
     fileprivate var parentKoid: UInt64 = 0
@@ -115,24 +117,55 @@ public final class MemoryComposition {
     self.internalObjects = internalObjects
   }
 
-  /// Bind a fresh MM object to its kernel object identity. nil when the
-  /// binding table is full — the caller must then destroy the MM object and
-  /// report QuotaExceeded.
-  public func bind(
-    koid: UInt64, object: MemoryObjectHandle, options: UInt64, parentKoid: UInt64 = 0
-  ) -> Bool {
+  /// Reserve ownership before minting a handle. An abandoned reservation
+  /// remains retryable if destruction cannot complete immediately.
+  fileprivate func reserveBinding(
+    options: UInt64, parentKoid: UInt64 = 0
+  ) -> Int? {
     let valid = MemoryCallConstants.optionResizable | MemoryCallConstants.optionContiguous
       | MemoryCallConstants.optionDeviceShareable | MemoryCallConstants.optionDiscardable
       | MemoryCallConstants.optionNoCommit
-    guard koid != 0, options & ~valid == 0,
-      let slot = bindings.indices.first(where: { bindings[$0].koid == 0 })
-    else { return false }
-    bindings[slot].koid = koid
-    bindings[slot].object = object
+    guard options & ~valid == 0,
+      let slot = bindings.indices.first(where: { bindings[$0].koid == 0 && !bindings[$0].reserved })
+    else { return nil }
+    bindings[slot].reserved = true
     bindings[slot].options = options
     bindings[slot].parentKoid = parentKoid
-    bindings[slot].mappedBytes = 0
+    return slot
+  }
+
+  fileprivate func attachReservedObject(_ slot: Int, object: MemoryObjectHandle) {
+    bindings[slot].object = object
+  }
+
+  fileprivate func cancelEmptyReservation(_ slot: Int) {
+    bindings[slot] = Binding()
+  }
+
+  fileprivate func publishBinding(_ slot: Int, koid: UInt64) -> Bool {
+    guard bindings.indices.contains(slot), bindings[slot].reserved, !bindings[slot].retired,
+      koid != 0, !bindings.indices.contains(where: { bindings[$0].koid == koid })
+    else { return false }
+    bindings[slot].koid = koid
+    bindings[slot].reserved = false
     return true
+  }
+
+  fileprivate func abandonBinding(_ slot: Int) {
+    guard bindings.indices.contains(slot), bindings[slot].reserved else { return }
+    bindings[slot].retired = true
+  }
+
+  /// Bind a fresh MM object to its kernel object identity. False means no
+  /// binding was published.
+  public func bind(
+    koid: UInt64, object: MemoryObjectHandle, options: UInt64, parentKoid: UInt64 = 0
+  ) -> Bool {
+    guard koid != 0, !bindings.indices.contains(where: { bindings[$0].koid == koid }),
+      let slot = reserveBinding(options: options, parentKoid: parentKoid)
+    else { return false }
+    attachReservedObject(slot, object: object)
+    return publishBinding(slot, koid: koid)
   }
 
   /// Whether the object was created NoCommit: pre-committing its pages is
@@ -173,6 +206,7 @@ public final class MemoryComposition {
   }
 
   public func object(forKoid koid: UInt64) -> MemoryObjectHandle? {
+    guard koid != 0 else { return nil }
     for i in bindings.indices where bindings[i].koid == koid { return bindings[i].object }
     return nil
   }
@@ -195,7 +229,8 @@ public final class MemoryComposition {
   }
 
   public func binding(forKoid koid: UInt64) -> Int? {
-    bindings.indices.first(where: { bindings[$0].koid == koid })
+    guard koid != 0 else { return nil }
+    return bindings.indices.first(where: { bindings[$0].koid == koid })
   }
 
   public func resizable(_ koid: UInt64) -> Bool {
@@ -503,6 +538,11 @@ public struct MemorySyncCalls<C: MemoryCallContext>: CallProvider {
     }
   }
 
+  private func abandonUnpublishedBinding(_ slot: Int) {
+    context.memory.abandonBinding(slot)
+    context.memory.reclaimRetiredBindings { context.destroyMemoryObject($0) }
+  }
+
   private func create(_ words: UnsafeBufferPointer<UInt64>) -> CallResult {
     let size = words[0], options = words[1]
     let pageSize = UInt64(context.memory.objects.pageSize)
@@ -515,20 +555,29 @@ public struct MemorySyncCalls<C: MemoryCallContext>: CallProvider {
     if contiguous && context.callerEntitlements() & TarwinEntitlement.driver == 0 { return memoryCallError(5) }
     let pages = size / pageSize
     guard pages <= UInt64(Int.max) else { return memoryCallError(1) }
+    context.memory.reclaimRetiredBindings { context.destroyMemoryObject($0) }
+    guard let binding = context.memory.reserveBinding(options: options) else { return memoryCallError(32) }
     guard let object = context.memory.objects.create(
       kind: contiguous ? .contiguous : .anonymous, pages: Int(pages))
-    else { return memoryCallError(30) }
+    else {
+      context.memory.cancelEmptyReservation(binding)
+      return memoryCallError(30)
+    }
+    context.memory.attachReservedObject(binding, object: object)
     if options & MemoryCallConstants.optionDiscardable != 0 {
       guard context.memory.objects.markPurgeable(object, volatile: true) != nil else {
-        _ = context.memory.objects.destroy(object)
+        abandonUnpublishedBinding(binding)
         return memoryCallError(90)
       }
     }
-    guard let minted = context.mintMemory(rights: TarwinRights.defaultCreated | TarwinRights.map),
-      context.memory.bind(koid: minted.koid, object: object, options: options)
-    else {
-      _ = context.memory.objects.destroy(object)
+    guard let minted = context.mintMemory(rights: TarwinRights.defaultCreated | TarwinRights.map) else {
+      abandonUnpublishedBinding(binding)
       return memoryCallError(32)
+    }
+    guard context.memory.publishBinding(binding, koid: minted.koid) else {
+      let removed = context.discardMintedMemory(minted.handle)
+      if removed { abandonUnpublishedBinding(binding) }
+      return memoryCallError(90)
     }
     return CallResult(status: 0, first: minted.handle)
   }
@@ -565,24 +614,35 @@ public struct MemorySyncCalls<C: MemoryCallContext>: CallProvider {
         offset <= UInt64(info.pages) * pageSize,
         length <= UInt64(info.pages) * pageSize - offset
       else { return memoryCallError(6) }
-      let child = options == 0
-        ? self.context.memory.objects.sliceShared(
-          parent, offset: Int(offset / pageSize), count: Int(length / pageSize))
-        : self.context.memory.objects.sliceCopyOnWrite(
-          parent, offset: Int(offset / pageSize), count: Int(length / pageSize))
-      guard let child else { return memoryCallError(30) }
+      self.context.memory.reclaimRetiredBindings { self.context.destroyMemoryObject($0) }
       var inheritedOptions = (self.context.memory.options(forKoid: parentKoid) ?? 0)
         & (MemoryCallConstants.optionDeviceShareable | MemoryCallConstants.optionNoCommit)
       if options == 0 {
         inheritedOptions |= (self.context.memory.options(forKoid: parentKoid) ?? 0)
           & MemoryCallConstants.optionContiguous
       }
-      guard let minted = self.context.mintMemory(rights: TarwinRights.defaultCreated | TarwinRights.map),
-        self.context.memory.bind(
-          koid: minted.koid, object: child, options: inheritedOptions, parentKoid: parentKoid)
+      guard let binding = self.context.memory.reserveBinding(
+        options: inheritedOptions, parentKoid: parentKoid)
+      else { return memoryCallError(32) }
+      let child = options == 0
+        ? self.context.memory.objects.sliceShared(
+          parent, offset: Int(offset / pageSize), count: Int(length / pageSize))
+        : self.context.memory.objects.sliceCopyOnWrite(
+          parent, offset: Int(offset / pageSize), count: Int(length / pageSize))
+      guard let child else {
+        self.context.memory.cancelEmptyReservation(binding)
+        return memoryCallError(30)
+      }
+      self.context.memory.attachReservedObject(binding, object: child)
+      guard let minted = self.context.mintMemory(rights: TarwinRights.defaultCreated | TarwinRights.map)
       else {
-        _ = self.context.memory.objects.destroy(child)
+        self.abandonUnpublishedBinding(binding)
         return memoryCallError(32)
+      }
+      guard self.context.memory.publishBinding(binding, koid: minted.koid) else {
+        let removed = self.context.discardMintedMemory(minted.handle)
+        if removed { self.abandonUnpublishedBinding(binding) }
+        return memoryCallError(90)
       }
       return CallResult(status: 0, first: minted.handle)
     }

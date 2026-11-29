@@ -352,4 +352,146 @@ final class TcpMptcpPassiveTests: XCTestCase {
     let ack = tcpSegment(back.encode(11, 78, 16, 4096, mpOption(badAck), []))!
     XCTAssertTrue(input(&l, ack, path: out, at: 2, emitted: &emitted))
   }
+
+  private func joinListener() -> TcpListener {
+    let localKey = responderKey
+    let remoteKey = initiatorKey
+    let token = mptcpToken(localKey, sha256: TarwinNet.sha256)
+    return TcpListener(
+      serverEntitled: true, local: local, port: port, interface: 7, epoch: 9,
+      backlog: 4, receiveBytes: 4096,
+      multipathJoin: (
+        lookup: { $0 == token ? (localKey: localKey, peerKey: remoteKey) : nil },
+        nonce: { 0x1234_5678 }, addressId: 1))!
+  }
+
+  func testUnknownJoinTokenResetSurvivesBackpressure() {
+    var listener = joinListener()
+    let (out, back) = paths()
+    let body = MpJoin(
+      backup: false, addressId: 1, receiverToken: 0, senderNonce: 123, truncatedHmac: []
+    ).encode(role: .syn)
+    let syn = tcpSegment(back.encode(10, 0, 2, 4096, mpOption(body), []))!
+    guard case .pending = listener.input(
+      syn, path: out, interface: 7, epoch: 9, at: 1, permit: { _ in true },
+      initial: { (77, nil) }, canPromote: { true }, emit: { _, _ in false })
+    else { return XCTFail("reset was not queued") }
+    XCTAssertEqual(listener.pending, 1)
+    XCTAssertEqual(listener.nextDeadline, 1)
+    listener.pump(at: 2) { _, _ in false }
+    XCTAssertEqual(listener.pending, 1)
+    var frames: [[UInt8]] = []
+    listener.pump(at: 3) { _, frame in frames.append(frame); return true }
+    guard let frame = frames.first, let segment = tcpSegment(frame),
+      let option = segment.options.multipath.first(where: { $0.subtype == 8 }),
+      let reset = MpTcpRst.decode(option.body)
+    else { return XCTFail("missing MP_TCPRST") }
+    XCTAssertEqual(segment.flags & 0x14, 0x14)
+    XCTAssertEqual(segment.ack, 11)
+    XCTAssertEqual(reset.reason, 1)
+    XCTAssertEqual(listener.pending, 0)
+    XCTAssertNil(listener.nextDeadline)
+
+    var canceled = joinListener()
+    guard case .pending = canceled.input(
+      syn, path: out, interface: 7, epoch: 9, at: 1, permit: { _ in true },
+      initial: { (77, nil) }, canPromote: { true }, emit: { _, _ in false })
+    else { return XCTFail("reset was not queued") }
+    let peerReset = tcpSegment(back.encode(11, 0, 4, 0, [], []))!
+    var responses = 0
+    _ = canceled.input(
+      peerReset, path: out, interface: 7, epoch: 9, at: 2, permit: { _ in true },
+      initial: { (77, nil) }, canPromote: { true },
+      emit: { _, _ in responses += 1; return true })
+    XCTAssertEqual(responses, 0)
+    XCTAssertEqual(canceled.pending, 0)
+  }
+
+  func testJoinDisabledOnMultipathListenerResets() {
+    var listener = listener(multipath: true)
+    let (out, back) = paths()
+    let body = MpJoin(
+      backup: false, addressId: 1, receiverToken: 0, senderNonce: 123, truncatedHmac: []
+    ).encode(role: .syn)
+    let syn = tcpSegment(back.encode(10, 0, 2, 4096, mpOption(body), []))!
+    var frames: [[UInt8]] = []
+    guard case .pending = listener.input(
+      syn, path: out, interface: 7, epoch: 9, at: 1, permit: { _ in true },
+      initial: { (77, nil) }, canPromote: { true },
+      emit: { _, frame in frames.append(frame); return true })
+    else { return XCTFail("join rejection not handled") }
+    guard let frame = frames.first, let segment = tcpSegment(frame),
+      let option = segment.options.multipath.first(where: { $0.subtype == 8 }),
+      let reset = MpTcpRst.decode(option.body)
+    else { return XCTFail("missing MP_TCPRST") }
+    XCTAssertEqual(segment.flags & 0x14, 0x14)
+    XCTAssertEqual(reset.reason, 3)
+    XCTAssertEqual(listener.pending, 0)
+  }
+
+  func testInvalidJoinProofResetsEvenWhenPromotionIsFull() {
+    let invalid = MpJoin(
+      backup: false, addressId: 0, receiverToken: nil, senderNonce: nil,
+      truncatedHmac: [UInt8](repeating: 0, count: 20)
+    ).encode(role: .ack)
+    for proof in [nil, invalid] as [[UInt8]?] {
+      var listener = joinListener()
+      let (out, back) = paths()
+      let token = mptcpToken(responderKey, sha256: TarwinNet.sha256)
+      let join = MpJoin(
+        backup: false, addressId: 1, receiverToken: token, senderNonce: 123, truncatedHmac: []
+      ).encode(role: .syn)
+      let syn = tcpSegment(back.encode(10, 0, 2, 4096, mpOption(join), []))!
+      guard case .pending = listener.input(
+        syn, path: out, interface: 7, epoch: 9, at: 1, permit: { _ in true },
+        initial: { (77, nil) }, canPromote: { true }, emit: { _, _ in true })
+      else { return XCTFail("join was not admitted") }
+      let ack = tcpSegment(back.encode(11, 78, 16, 4096, proof.map(mpOption) ?? [], []))!
+      guard case .pending = listener.input(
+        ack, path: out, interface: 7, epoch: 9, at: 2, permit: { _ in true },
+        initial: { (77, nil) }, canPromote: { false }, emit: { _, _ in false })
+      else { return XCTFail("invalid proof did not queue reset") }
+      XCTAssertEqual(listener.pending, 1)
+      var frames: [[UInt8]] = []
+      listener.pump(at: 3) { _, frame in frames.append(frame); return true }
+      guard let frame = frames.first, let segment = tcpSegment(frame),
+        let option = segment.options.multipath.first(where: { $0.subtype == 8 }),
+        let reset = MpTcpRst.decode(option.body)
+      else { return XCTFail("missing MP_TCPRST") }
+      XCTAssertEqual(segment.flags & 4, 4)
+      XCTAssertEqual(segment.sequence, 78)
+      XCTAssertEqual(reset.reason, 1)
+      XCTAssertEqual(listener.pending, 0)
+    }
+  }
+
+  func testJoinProofCannotCarryPreEstablishedData() {
+    var listener = joinListener()
+    let (out, back) = paths()
+    var session = MpSession(
+      role: .initiator, localKey: initiatorKey, peerKey: responderKey, entropy: 99)
+    var (join, _) = session.joinInitiator()
+    let syn = tcpSegment(back.encode(10, 0, 2, 4096, mpOption(join.synOptionBody()), []))!
+    var frames: [[UInt8]] = []
+    guard case .pending = listener.input(
+      syn, path: out, interface: 7, epoch: 9, at: 1, permit: { _ in true },
+      initial: { (77, nil) }, canPromote: { true },
+      emit: { _, frame in frames.append(frame); return true })
+    else { return XCTFail("join was not admitted") }
+    guard let synAck = frames.first.flatMap(tcpSegment),
+      let option = synAck.options.multipath.first(where: { $0.subtype == 1 })
+    else { return XCTFail("missing MP_JOIN SYN/ACK") }
+    join.receiveSynAck(option.body)
+    guard let proof = join.ackOptionBody() else { return XCTFail("missing proof") }
+    let ack = tcpSegment(back.encode(11, 78, 16, 4096, mpOption(proof), [1]))!
+    frames.removeAll()
+    guard case .pending = listener.input(
+      ack, path: out, interface: 7, epoch: 9, at: 2, permit: { _ in true },
+      initial: { (77, nil) }, canPromote: { true },
+      emit: { _, frame in frames.append(frame); return true })
+    else { return XCTFail("premature data was not rejected") }
+    guard let reset = frames.first.flatMap(tcpSegment) else { return XCTFail("missing reset") }
+    XCTAssertEqual(reset.flags & 4, 4)
+    XCTAssertEqual(listener.pending, 0)
+  }
 }

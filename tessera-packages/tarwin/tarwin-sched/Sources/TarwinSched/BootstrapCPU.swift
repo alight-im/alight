@@ -117,21 +117,38 @@ public struct BootstrapCPU: ~Copyable {
     return overflow ? .max : sum(whole, runtime % weight * 17 / weight)
   }
 
-  private func effectiveClass(_ i: Int) -> UInt8 {
-    if slots[i].qos == SchedClass.deadline { return SchedClass.deadline }
+  private mutating func effectiveClass(_ i: Int) -> UInt8 {
+    if slots[i].qos == SchedClass.deadline {
+      return slots[i].remainingBudget == 0 ? SchedClass.interactive : SchedClass.deadline
+    }
     return max(slots[i].qos, slots[i].inheritedQos)
   }
 
   private mutating func account(_ now: UInt64) -> Bool {
     guard now >= last else { return false }
     defer { last = now }
-    guard let i = active else { return true }
-    let elapsed = now - last
-    let q = Int(effectiveClass(i))
-    clocks[q] = Self.sum(clocks[q], Self.scaled(elapsed, weights[q]))
-    if slots[i].qos == SchedClass.deadline { chargeDeadline(i, from: last, to: now) }
-    slots[i].served = Self.sum(slots[i].served, elapsed)
-    slots[i].totalService = Self.sum(slots[i].totalService, elapsed)
+    var cursor = last
+    for i in slots.indices where slots[i].state == .ready || slots[i].state == .running {
+      replenishDeadline(i, at: cursor)
+    }
+    while cursor < now {
+      var end = now
+      // A waiting exhausted deadline thread changes the interactive weight
+      // once when its next period begins, even if the timer arrives late.
+      for i in slots.indices where slots[i].state == .ready {
+        if slots[i].qos == SchedClass.deadline && slots[i].deadlineArmed
+          && slots[i].remainingBudget == 0
+        {
+          let release = Self.sum(slots[i].release, slots[i].period)
+          if release > cursor { end = min(end, release) }
+        }
+      }
+      accountInterval(from: cursor, to: end)
+      cursor = end
+      for i in slots.indices where slots[i].state == .ready {
+        replenishDeadline(i, at: cursor)
+      }
+    }
     return true
   }
 
@@ -141,29 +158,75 @@ public struct BootstrapCPU: ~Copyable {
     else { return }
     let elapsed = now - slots[i].release
     guard elapsed >= slots[i].period else { return }
+    let old = effectiveClass(i)
     slots[i].release += elapsed / slots[i].period * slots[i].period
     slots[i].remainingBudget = slots[i].budgetCapacity
+    let new = effectiveClass(i)
+    if old != new, slots[i].state == .ready || slots[i].state == .running {
+      weights[Int(old)] -= slots[i].weight
+      weights[Int(new)] += slots[i].weight
+      request(i, clocks[Int(new)])
+    }
   }
 
-  private mutating func chargeDeadline(_ i: Int, from start: UInt64, to end: UInt64) {
-    guard start < end, slots[i].period != 0 else { return }
-    replenishDeadline(i, at: start)
-    let boundary = Self.sum(slots[i].release, slots[i].period)
-    if end <= boundary {
-      let elapsed = end - start
-      let remaining = slots[i].remainingBudget
-      slots[i].remainingBudget = elapsed >= remaining ? 0 : remaining - elapsed
-    } else {
-      // Complete periods before the last one cannot affect its budget.
-      // Use end - 1 so a charge ending exactly at a release leaves that
-      // release for the next replenishment, as with a split interval.
-      let finalInstant = end - 1
-      let elapsed = finalInstant - slots[i].release
-      slots[i].release = finalInstant - elapsed % slots[i].period
-      let served = end - slots[i].release
-      let capacity = slots[i].budgetCapacity
-      slots[i].remainingBudget = served >= capacity ? 0 : capacity - served
+  private mutating func accountInterval(from start: UInt64, to end: UInt64) {
+    guard let i = active, end > start else { return }
+    let elapsed = end - start
+    let old = effectiveClass(i)
+    if slots[i].qos != SchedClass.deadline {
+      let q = Int(old)
+      clocks[q] = Self.sum(clocks[q], Self.scaled(elapsed, weights[q]))
+      slots[i].served = Self.sum(slots[i].served, elapsed)
+      slots[i].totalService = Self.sum(slots[i].totalService, elapsed)
+      return
     }
+
+    let period = slots[i].period
+    let budget = slots[i].budgetCapacity
+    precondition(slots[i].deadlineArmed && period != 0 && start >= slots[i].release)
+    let untilRelease = period - (start - slots[i].release)
+    let first = min(elapsed, untilRelease)
+    let remaining = slots[i].remainingBudget
+    var deadlineService = min(first, remaining)
+    let crossedRelease = elapsed >= untilRelease
+    let afterRelease = elapsed - first
+    var finalPhase = UInt64(0)
+    if crossedRelease {
+      let fullPeriods = afterRelease / period
+      let tail = afterRelease % period
+      deadlineService += fullPeriods * budget + min(tail, budget)
+      slots[i].release = start + untilRelease + fullPeriods * period
+      slots[i].remainingBudget = budget - min(tail, budget)
+      finalPhase = tail < budget ? tail : tail - budget
+    } else {
+      slots[i].remainingBudget = remaining - deadlineService
+      if remaining != 0 && first >= remaining { finalPhase = first - remaining }
+    }
+    let interactiveService = elapsed - deadlineService
+    let deadline = Int(SchedClass.deadline)
+    let interactive = Int(SchedClass.interactive)
+    let deadlineWeight = weights[deadline] + (old == SchedClass.deadline ? 0 : slots[i].weight)
+    let interactiveWeight = weights[interactive] + (old == SchedClass.interactive ? 0 : slots[i].weight)
+    let deadlineClock = clocks[deadline]
+    let interactiveClock = clocks[interactive]
+    clocks[deadline] = Self.sum(deadlineClock, Self.scaled(deadlineService, deadlineWeight))
+    clocks[interactive] = Self.sum(interactiveClock, Self.scaled(interactiveService, interactiveWeight))
+
+    let new = effectiveClass(i)
+    if old != new {
+      weights[Int(old)] -= slots[i].weight
+      weights[Int(new)] += slots[i].weight
+    }
+    if crossedRelease || (remaining != 0 && first >= remaining) {
+      let service = new == SchedClass.deadline ? deadlineService : interactiveService
+      let clock = new == SchedClass.deadline ? deadlineClock : interactiveClock
+      let weight = new == SchedClass.deadline ? deadlineWeight : interactiveWeight
+      request(i, Self.sum(clock, Self.scaled(service - finalPhase, weight)))
+      slots[i].served = finalPhase
+    } else {
+      slots[i].served = Self.sum(slots[i].served, elapsed)
+    }
+    slots[i].totalService = Self.sum(slots[i].totalService, elapsed)
   }
 
   private mutating func request(_ i: Int, _ start: UInt64) {
@@ -362,15 +425,15 @@ public struct BootstrapCPU: ~Copyable {
   }
 
   private mutating func key(_ i: Int) -> DispatchKey {
-    let s = slots[i]
     let q = effectiveClass(i)
+    let deadline = slots[i].qos == SchedClass.deadline
     return DispatchKey(
-      qos: q, readySince: s.readyAt, virtualStart: s.virtualStart,
-      virtualDeadline: s.virtualDeadline, classVirtualTime: clocks[Int(q)],
-      absoluteDeadline: s.qos == SchedClass.deadline
-        ? Self.sum(s.release, s.relativeDeadline) : 0,
-      remainingBudget: s.qos == SchedClass.deadline ? s.remainingBudget : 0,
-      threadId: s.id)
+      qos: deadline ? SchedClass.deadline : q,
+      readySince: slots[i].readyAt, virtualStart: slots[i].virtualStart,
+      virtualDeadline: slots[i].virtualDeadline, classVirtualTime: clocks[Int(q)],
+      absoluteDeadline: deadline ? Self.sum(slots[i].release, slots[i].relativeDeadline) : 0,
+      remainingBudget: deadline ? slots[i].remainingBudget : 0,
+      threadId: slots[i].id)
   }
 
   /// Call on wake, block, yield or timer expiry; a preemption before the
@@ -426,7 +489,7 @@ public struct BootstrapCPU: ~Copyable {
       }
       end = min(end, Self.sum(slots[i].release, slots[i].period))
     }
-    let runningClass = key(i).effective()
+    let runningClass = effectiveClass(i)
     for j in slots.indices where slots[j].state == .ready {
       hasCompetitor = true
       if slots[j].qos == SchedClass.deadline && slots[j].deadlineArmed

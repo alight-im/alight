@@ -254,6 +254,33 @@ final class MemoryObjectTests: XCTestCase {
     }
   }
 
+  func testBindingExhaustionDoesNotLeakMemoryHandles() throws {
+    let kernel = try boot()
+    defer { kernel.shutdown() }
+    let process = kernel.createKernelProcess(name: "memory-binding-limit")
+    let parent = call(kernel, process, TarwinCall.memoryCreate, [page, 0]).first
+    XCTAssertNotEqual(parent, 0)
+    let baseline: (Int, Int) = try kernel.state.lock.withLock {
+      let record = try XCTUnwrap(kernel.state.processes[process])
+      let parentKoid = try XCTUnwrap(kernel.state.memoryOwners.first { $0.value == process }?.key)
+      let dummy = try XCTUnwrap(kernel.state.memoryComposition.object(forKoid: parentKoid))
+      for index in 0..<(KernelState.memoryBindingCapacity - 1) {
+        XCTAssertTrue(kernel.state.memoryComposition.bind(
+          koid: 10_000 + UInt64(index), object: dummy, options: 0))
+      }
+      return (record.withHandlesWriter { $0.count }, kernel.state.memoryOwners.count)
+    }
+    for _ in 0..<4 {
+      XCTAssertEqual(call(kernel, process, TarwinCall.memoryCreate, [page, 0]).code, 32)
+      XCTAssertEqual(call(kernel, process, TarwinCall.memorySlice, [parent, 0, page, 0]).code, 32)
+      try kernel.state.lock.withLock {
+        let record = try XCTUnwrap(kernel.state.processes[process])
+        XCTAssertEqual(record.withHandlesWriter { $0.count }, baseline.0)
+        XCTAssertEqual(kernel.state.memoryOwners.count, baseline.1)
+      }
+    }
+  }
+
   func testPrivateNoCommitMappingOutlivesSource() throws {
     let kernel = try boot()
     defer { kernel.shutdown() }

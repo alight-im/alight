@@ -69,6 +69,9 @@ private struct HalfOpen {
       fastOpenCookie: fastOpenCookie, omitFastOpen: sent)
   }
 }
+private struct PendingJoinReset {
+  let path: TcpPath, frame: [UInt8], expires: UInt64
+}
 public enum TcpListenInput: ~Copyable {
   case ignored, pending, full
   case established(TcpConnection)
@@ -80,12 +83,15 @@ public struct TcpListener: ~Copyable {
   private let local: [UInt8], port: UInt16, interface: UInt64, epoch: UInt64, limit: Int,
     capacity: Int, control: TcpControlLaw
   private var entries: [HalfOpen] = [], clock: UInt64 = 0, closed = false
-  public var pending: Int { entries.count }
+  private var joinResets: [PendingJoinReset] = []
+  public var pending: Int { entries.count + joinResets.count }
   /// The earliest instant pump() would do work: a half-open's retry or its
   /// expiry. Nil when idle or closed — mirror of TcpConnection.nextDeadline.
   public var nextDeadline: UInt64? {
-    guard !closed, !entries.isEmpty else { return nil }
-    return entries.map { min($0.retryAt, $0.expires) }.min()
+    guard !closed else { return nil }
+    let deadline = entries.map { min($0.retryAt, $0.expires) }.min()
+    guard !joinResets.isEmpty else { return deadline }
+    return min(deadline ?? clock, clock)
   }
   /// Server cookie authority for passive Fast Open. nil disables the
   /// mechanism: cookie options and SYN data fall back to ordinary handshake.
@@ -96,8 +102,9 @@ public struct TcpListener: ~Copyable {
   private let multipathKeys: (() -> UInt64)?
   /// Session registry for MP_JOIN passive admission: resolve a receiver
   /// token to the session's keys, and draw fresh nonce material. nil
-  /// disables joining — MP_JOIN SYNs are noise like any other unknown
-  /// option. The lookup must validate token/key consistency itself.
+  /// disables joining: MPTCP-aware listeners reject it and TCP-only
+  /// listeners treat it as an unknown option. The lookup must validate
+  /// token/key consistency itself.
   private let multipathJoin:
     (lookup: (UInt32) -> (localKey: UInt64, peerKey: UInt64)?, nonce: () -> UInt32, addressId: UInt8)?
   public init?(
@@ -128,12 +135,27 @@ public struct TcpListener: ~Copyable {
   public mutating func close() {
     closed = true
     entries.removeAll()
+    joinResets.removeAll()
   }
   private mutating func advance(_ now: UInt64) -> Bool {
     guard !closed, now >= clock else { return false }
     clock = now
     entries.removeAll { $0.expires <= now }
+    joinResets.removeAll { $0.expires <= now }
     return true
+  }
+  private mutating func rejectJoin(
+    path: TcpPath, sequence: UInt32, acknowledgment: UInt32, flags: UInt8, reason: UInt8 = 1,
+    now: UInt64,
+    emit: (TcpPath, [UInt8]) -> Bool
+  ) -> TcpListenInput {
+    let body = MpTcpRst(transient: false, reason: reason).encode()
+    let options: [UInt8] = [30, UInt8(2 + body.count)] + body
+    let frame = path.encode(sequence, acknowledgment, flags, 0, options, [])
+    if !emit(path, frame), pending < limit {
+      joinResets.append(PendingJoinReset(path: path, frame: frame, expires: tcpLater(now, 60_000_000_000)))
+    }
+    return .pending
   }
   private mutating func reply(_ i: Int, now: UInt64, emit: (TcpPath, [UInt8]) -> Bool) {
     let e = entries[i]
@@ -155,6 +177,14 @@ public struct TcpListener: ~Copyable {
       path.localPort == port,
       path.matches(p), permit(p), advance(now)
     else { return .ignored }
+    if let i = joinResets.firstIndex(where: { $0.path == path }) {
+      if p.flags & 4 != 0 {
+        joinResets.remove(at: i)
+        return .pending
+      }
+      if emit(path, joinResets[i].frame) { joinResets.remove(at: i) }
+      return .pending
+    }
     if let i = entries.firstIndex(where: {
       $0.path.remote == path.remote && $0.path.remotePort == path.remotePort
     }) {
@@ -180,7 +210,6 @@ public struct TcpListener: ~Copyable {
           Int32(bitPattern: ts &- previous) >= 0
         else { return .ignored }
       }
-      guard canPromote() else { return .full }
       var responder = e.mpResponder
       if responder != nil {
         let body = p.options.multipath.first(where: { $0.subtype == 0 })?.body
@@ -190,12 +219,13 @@ public struct TcpListener: ~Copyable {
       if joinResponder != nil {
         let body = p.options.multipath.first(where: { $0.subtype == 1 })?.body
         joinResponder?.receiveAck(body)
-        // A failed proof never admits: the subflow simply does not exist.
-        if joinResponder?.outcome == .failed {
+        if joinResponder?.outcome == .failed || !p.payload.isEmpty || p.flags & 1 != 0 {
           entries.remove(at: i)
-          return .ignored
+          return rejectJoin(
+            path: path, sequence: p.ack, acknowledgment: 0, flags: 4, now: now, emit: emit)
         }
       }
+      guard canPromote() else { return .full }
       guard
         var c = TcpConnection(
           accepted: path, localNext: p.ack, peer: e.peer, capacity: capacity,
@@ -207,12 +237,35 @@ public struct TcpListener: ~Copyable {
       return .established(c)
     }
     guard p.flags & 0x3f == 2 else { return .ignored }
-    guard entries.count < limit else { return .full }
-    let (iss, ts) = initial()
     var syn = TcpPeerSyn(p)
+    var joinResponder: MpJoinResponder?
+    if syn.mpJoinSynBody != nil, multipathJoin == nil, multipathKeys != nil {
+      return rejectJoin(
+        path: path, sequence: 0, acknowledgment: p.sequence &+ 1 &+ UInt32(p.payload.count),
+        flags: 20, reason: 3, now: now, emit: emit)
+    }
+    if let body = syn.mpJoinSynBody, let join = multipathJoin {
+      guard let token = MpJoin.decode(body[...])?.receiverToken, let keys = join.lookup(token) else {
+        return rejectJoin(
+          path: path, sequence: 0, acknowledgment: p.sequence &+ 1 &+ UInt32(p.payload.count),
+          flags: 20, now: now, emit: emit)
+      }
+      var jr = MpJoinResponder(
+        localKey: keys.localKey, peerKey: keys.peerKey, nonce: join.nonce(),
+        addressId: join.addressId)
+      jr.receiveSyn(body[...])
+      guard jr.outcome != .failed else {
+        return rejectJoin(
+          path: path, sequence: 0, acknowledgment: p.sequence &+ 1 &+ UInt32(p.payload.count),
+          flags: 20, now: now, emit: emit)
+      }
+      joinResponder = jr
+    }
+    guard pending < limit else { return .full }
+    let (iss, ts) = initial()
     var issuedCookie: [UInt8]?
     var fastOpenValid = false
-    if let authority = fastOpen {
+    if joinResponder == nil, let authority = fastOpen {
       if syn.fastOpenCookieRequest, p.payload.isEmpty {
         issuedCookie = authority.issue(client: path.remote, at: now)
       } else if let cookie = syn.fastOpenCookie,
@@ -227,18 +280,7 @@ public struct TcpListener: ~Copyable {
     // post-handshake retransmission, never to listener memory.
     syn.payload = Array(syn.payload.prefix(syn.fastOpenAcceptedBytes))
     var responder: MpResponder?
-    var joinResponder: MpJoinResponder?
-    if syn.mpJoinSynBody != nil, let join = multipathJoin,
-      let body = syn.mpJoinSynBody,
-      let token = MpJoin.decode(body[...])?.receiverToken,
-      let keys = join.lookup(token)
-    {
-      var jr = MpJoinResponder(
-        localKey: keys.localKey, peerKey: keys.peerKey, nonce: join.nonce(),
-        addressId: join.addressId)
-      jr.receiveSyn(syn.mpJoinSynBody?[...])
-      joinResponder = jr
-    } else {
+    if joinResponder == nil {
       responder = multipathKeys.flatMap { MpResponder(key: $0()) }
       responder?.receiveSyn(syn.mpSynBody?[...])
     }
@@ -277,6 +319,7 @@ public struct TcpListener: ~Copyable {
   /// TX cannot publish. The caller closes this listener on interface removal.
   public mutating func pump(at now: UInt64, emit: (TcpPath, [UInt8]) -> Bool) {
     guard advance(now) else { return }
+    joinResets = joinResets.filter { !emit($0.path, $0.frame) }
     for i in entries.indices where entries[i].retryAt <= now { reply(i, now: now, emit: emit) }
   }
 }
