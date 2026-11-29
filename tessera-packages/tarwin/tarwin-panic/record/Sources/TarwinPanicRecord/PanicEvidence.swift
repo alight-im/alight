@@ -133,26 +133,22 @@ func validPanicEvidenceTails(
   return true
 }
 
-/// Read one committed panic record as typed evidence.
-///
-/// The CPU closure receives exactly one value per CPU in CPU order. Complete
-/// log entries and non-placeholder trace items are then delivered oldest to
-/// newest as each tail defines that order. The result is nil unless the
-/// committed record, its CPU sections and every complete tail record are
-/// canonical; no closure is invoked for invalid evidence.
-public func readPanicEvidence(
+/// Validate one committed panic record through the canonical interpretation,
+/// optionally delivering its typed evidence after the whole record has
+/// validated. No closure is invoked for invalid evidence.
+func panicEvidence(
   _ capacity: UInt64,
   byte: (UInt64) -> UInt8,
+  deliver: Bool,
   cpu: (PanicRecordCPU) -> Void,
   logEntry: (KernelLogEntry) -> Void,
   traceItem: (PanicTraceTailItem) -> Void
 ) -> PanicRecordEvidence? {
-  let length = panicSize(capacity, byte)
-  guard length != 0,
-    let cause = panicRecordCause(capacity, byte),
-    let tails = panicRecordTails(capacity, byte)
-  else { return nil }
-  let cpuCount = UInt64(byte(2)) | (UInt64(byte(3)) << 8)
+  guard let validation = validatePanicRecord(capacity, byte) else { return nil }
+  let length = validation.length
+  let cause = validation.cause
+  let tails = validation.tails
+  let cpuCount = validation.cpuCount
   guard validPanicEvidenceTails(cpuCount: cpuCount, tails: tails, byte: byte) else { return nil }
 
   var at = PanicLayout.header + PanicLayout.causeRecordBytes
@@ -184,36 +180,71 @@ public func readPanicEvidence(
       panicEvidenceLittleEndian32(byte, backtracePayload) == cpuIndex
     else { return nil }
 
-    cpu(
-      PanicRecordCPU(
-        cpu: UInt32(cpuIndex), status: status, registerByteCount: registerBytes,
-        frameCount: (backtraceLength - 4) / 8,
-        registerBytesOffset: registerPayload + 5,
-        framesOffset: backtracePayload + 4))
+    if deliver {
+      cpu(
+        PanicRecordCPU(
+          cpu: UInt32(cpuIndex), status: status, registerByteCount: registerBytes,
+          frameCount: (backtraceLength - 4) / 8,
+          registerBytesOffset: registerPayload + 5,
+          framesOffset: backtracePayload + 4))
+    }
     at = backtracePayload + backtraceLength
     cpuIndex += 1
   }
 
-  var logIndex = panicLogTailEntries(length: tails.logBytes)
-  while logIndex > 0 {
-    logIndex -= 1
-    guard let entry = panicLogTailEntry(
-      length: tails.logBytes, fromNewest: logIndex,
-      byte: { byte(tails.logOffset + $0) })
-    else { return nil }
-    logEntry(entry)
-  }
+  if deliver {
+    var logIndex = panicLogTailEntries(length: tails.logBytes)
+    while logIndex > 0 {
+      logIndex -= 1
+      guard let entry = panicLogTailEntry(
+        length: tails.logBytes, fromNewest: logIndex,
+        byte: { byte(tails.logOffset + $0) })
+      else { return nil }
+      logEntry(entry)
+    }
 
-  var traceIndex = panicTraceTailItems(length: tails.traceBytes)
-  while traceIndex > 0 {
-    traceIndex -= 1
-    if let item = panicTraceTailItem(
-      length: tails.traceBytes, fromNewest: traceIndex,
-      byte: { byte(tails.traceOffset + $0) })
-    {
-      traceItem(item)
+    var traceIndex = panicTraceTailItems(length: tails.traceBytes)
+    while traceIndex > 0 {
+      traceIndex -= 1
+      if let item = panicTraceTailItem(
+        length: tails.traceBytes, fromNewest: traceIndex,
+        byte: { byte(tails.traceOffset + $0) })
+      {
+        traceItem(item)
+      }
     }
   }
 
   return PanicRecordEvidence(length: length, cpuCount: cpuCount, cause: cause, tails: tails)
+}
+
+/// Validate one committed panic record as exact evidence without delivering
+/// its CPU, log or trace items. This is the same canonical interpretation as
+/// `readPanicEvidence`; sources that only gate preservation of the bytes use
+/// it so validation is one pass over the tails rather than validation plus a
+/// delivery pass no consumer needs.
+public func validatePanicEvidence(
+  _ capacity: UInt64,
+  byte: (UInt64) -> UInt8
+) -> PanicRecordEvidence? {
+  panicEvidence(
+    capacity, byte: byte, deliver: false, cpu: { _ in }, logEntry: { _ in }, traceItem: { _ in })
+}
+
+/// Read one committed panic record as typed evidence.
+///
+/// The CPU closure receives exactly one value per CPU in CPU order. Complete
+/// log entries and non-placeholder trace items are then delivered oldest to
+/// newest as each tail defines that order. The result is nil unless the
+/// committed record, its CPU sections and every complete tail record are
+/// canonical; no closure is invoked for invalid evidence.
+public func readPanicEvidence(
+  _ capacity: UInt64,
+  byte: (UInt64) -> UInt8,
+  cpu: (PanicRecordCPU) -> Void,
+  logEntry: (KernelLogEntry) -> Void,
+  traceItem: (PanicTraceTailItem) -> Void
+) -> PanicRecordEvidence? {
+  panicEvidence(
+    capacity, byte: byte, deliver: true, cpu: cpu, logEntry: logEntry, traceItem: traceItem)
 }

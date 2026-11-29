@@ -47,7 +47,7 @@ emit_sil() { # module, source directory under the kernel packages, extra sources
     shift 2
     strict=
     case $module in
-        TarwinPanic|TarwinPanicRecovery) strict="-strict-memory-safety -warnings-as-errors" ;;
+        TarwinPanic|TarwinPanicRecord|TarwinPanicRecovery) strict="-strict-memory-safety -warnings-as-errors" ;;
     esac
     # shellcheck disable=SC2086
     nice -n 10 "$compiler" \
