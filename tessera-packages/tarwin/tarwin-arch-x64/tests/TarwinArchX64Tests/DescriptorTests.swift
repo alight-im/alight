@@ -52,3 +52,37 @@ import Testing
   #expect(x64StaleLeafInvalidation(leaf: leaf, va: va, la57: false, cachePolicy: .writeBack, publishedGeneration: 1, currentGeneration: 2) == nil)
   #expect(x64StaleLeafInvalidation(leaf: leaf, va: va, la57: false, cachePolicy: .writeCombining, publishedGeneration: 1, currentGeneration: 2) == va)
 }
+
+@Test func userTranslationBuildsTablesWithPolicyLeaves() {
+  let storage = UnsafeMutableRawBufferPointer.allocate(byteCount: 8 * 4096, alignment: 16)
+  defer { storage.deallocate() }
+  let root: UInt64 = 0x100000
+  guard var t = X64UserTranslation(backing: storage, physical: root, paBits: 52) else {
+    Issue.record("init")
+    return
+  }
+  let va: UInt64 = 1 << 32
+  let first = t.insert(virtual: va, physical: 0x40000, write: true, execute: false)
+  let device = t.insertCached(
+    virtual: va + 2 * 4096 * 512, physical: 0x44000, write: true, execute: false,
+    cachePolicy: .device)
+  #expect(first && device)
+  let dupInsert = t.insert(virtual: va, physical: 0x48000, write: true, execute: false)
+  let lowInsert = t.insert(virtual: 1 << 20, physical: 0x40000, write: true, execute: false)
+  let highInsert = t.insert(virtual: UInt64(1) << 47, physical: 0x40000, write: true, execute: false)
+  #expect(!dupInsert && !lowInsert && !highInsert)
+  let leafA = t.leaf(va)
+  let leafB = t.leaf(va + 2 * 4096 * 512)
+  let leafNone = t.leaf(va + 4096)
+  #expect(leafA == x64UserPage(0x40000, paBits: 52, write: true, execute: false))
+  #expect(leafB == x64UserPageCached(0x44000, paBits: 52, write: true, execute: false, cachePolicy: .device))
+  #expect(leafB != nil && x64UserLeafMatchesCachePolicy(leafB!, cachePolicy: .device))
+  #expect(leafNone == nil)
+  let words = storage.bindMemory(to: UInt64.self)
+  #expect(words[0] == root + 4096 + 7)
+  guard let finished = t.finish() else {
+    Issue.record("finish")
+    return
+  }
+  #expect(finished.physical == root && !finished.la57)
+}
