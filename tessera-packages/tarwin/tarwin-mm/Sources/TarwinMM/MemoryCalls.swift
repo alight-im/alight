@@ -966,41 +966,25 @@ public struct MemorySyncCalls<C: MemoryCallContext>: CallProvider {
     // unmap cannot make a still-mapped object look unmapped; internal objects
     // use the same byte count as their lifetime. A reserved range in the span
     // is released as the spec requires.
-    let end = base + length
     var ordinaryBytes: [(object: MemoryObjectHandle, bytes: UInt64)] = []
     var internalBytes: [(object: MemoryObjectHandle, bytes: UInt64)] = []
-    var reservationBases: [UInt64] = []
     context.withCallerSpace { space in
-      var cursor = base
-      while cursor < end {
-        if let info = space.queryMapping(cursor) {
-          let overlapEnd = min(end, info.base + info.size)
-          let removed = overlapEnd - cursor
-          if self.context.memory.isInternalObject(info.object) {
-            if let index = internalBytes.firstIndex(where: { $0.object == info.object }) {
-              internalBytes[index].bytes += removed
-            } else {
-              internalBytes.append((info.object, removed))
-            }
-          } else if let index = ordinaryBytes.firstIndex(where: { $0.object == info.object }) {
-            ordinaryBytes[index].bytes += removed
+      space.forEachMappedOverlap(base: base, size: length) { object, removed in
+        if self.context.memory.isInternalObject(object) {
+          if let index = internalBytes.firstIndex(where: { $0.object == object }) {
+            internalBytes[index].bytes += removed
           } else {
-            ordinaryBytes.append((info.object, removed))
+            internalBytes.append((object, removed))
           }
-          cursor = info.base + info.size
-        } else if let reservation = space.queryReservation(cursor) {
-          if !reservationBases.contains(reservation.base) { reservationBases.append(reservation.base) }
-          cursor = reservation.base + reservation.size
+        } else if let index = ordinaryBytes.firstIndex(where: { $0.object == object }) {
+          ordinaryBytes[index].bytes += removed
         } else {
-          cursor += pageSize
+          ordinaryBytes.append((object, removed))
         }
       }
     }
-    let unmapped = context.withCallerSpace { $0.unmapRange(base: base, size: length) }
+    let unmapped = context.withCallerSpace { $0.unmapAndReleaseRange(base: base, size: length) }
     guard unmapped else { return memoryCallError(1) }
-    for reservationBase in reservationBases {
-      _ = context.withCallerSpace { $0.unreserve(base: reservationBase) }
-    }
     for item in ordinaryBytes {
       if let koid = context.memory.koid(forObject: item.object) {
         context.memory.noteUnmapped(koid, bytes: item.bytes)
