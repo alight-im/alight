@@ -24,7 +24,9 @@ name: CI
 # - The `ci` job aggregates every matrix into one stable check name — the
 #   matrix legs have dynamic names branch protection cannot require — and
 #   fails whenever any leg fails or is cancelled, so a red run can never
-#   read as green.
+#   read as green. Matrix fan-out is bounded so one uncancelled burst cannot
+#   occupy every public runner at once; the bound only orders legs, never
+#   omits or abandons one.
 # - SwiftPM caches are keyed with the toolchain's own version fingerprint
 #   (`swift:` image tags are mutable) and split per purpose, so a debug
 #   build never restores release objects or vice versa and a container
@@ -122,7 +124,25 @@ jobs:
         env:
           BEFORE: ${{ github.event.before || github.event.pull_request.base.sha }}
           AFTER: ${{ github.sha }}
-        run: swift .github/scripts/detect_dirty.swift --before "$BEFORE" --after "$AFTER"
+        run: |
+          # Infrastructure under `.github` is not package source. Treating it
+          # as package input makes every one-line workflow or script adjustment
+          # fan out into the complete matrix on a mirror whose pushes arrive
+          # seconds apart. Strip it, but add one mirrored package with release
+          # products as a smoke input when infrastructure changed so the run
+          # still exercises the build, test, binary and upload steps it defines.
+          all="$RUNNER_TEMP/all-changed-files"
+          files="$RUNNER_TEMP/changed-files"
+          if git cat-file -e "$BEFORE^{commit}" 2>/dev/null; then
+            git diff --name-only --diff-filter=ACMRD "$BEFORE" "$AFTER" > "$all"
+            awk '$0 !~ /^\.github\//' "$all" > "$files"
+            if grep -q '^\.github/' "$all"; then
+              echo infrastructure/meshscale/Package.swift >> "$files"
+            fi
+            swift .github/scripts/detect_dirty.swift --changed-files "$files"
+          else
+            swift .github/scripts/detect_dirty.swift --before "$BEFORE" --after "$AFTER"
+          fi
       - id: matrix
         name: Keep only packages this mirror can build
         env:
@@ -225,7 +245,13 @@ jobs:
           }
 
           func appendFile(at path: String, _ text: String) {
-              guard let handle = FileHandle(forWritingAtPath: path) else { return }
+              if !FileManager.default.fileExists(atPath: path),
+                 !FileManager.default.createFile(atPath: path, contents: nil) {
+                  fatalError("cannot create \(path)")
+              }
+              guard let handle = FileHandle(forWritingAtPath: path) else {
+                  fatalError("cannot open \(path)")
+              }
               handle.seekToEndOfFile()
               handle.write(Data(text.utf8))
               handle.closeFile()
@@ -293,6 +319,10 @@ jobs:
     timeout-minutes: 90
     strategy:
       fail-fast: false
+      # Keep every leg, but bound this run's runner footprint so overlapping
+      # uncancelled pushes can make progress instead of queueing behind one
+      # full monorepo fan-out.
+      max-parallel: 4
       matrix:
         pkg: ${{ fromJSON(needs.detect.outputs.linux) }}
     steps:
@@ -371,6 +401,9 @@ jobs:
     timeout-minutes: 60
     strategy:
       fail-fast: false
+      # Release-mode legs are the heaviest work in the workflow. Bound them
+      # separately from the debug matrix without dropping any product.
+      max-parallel: 2
       matrix:
         bin: ${{ fromJSON(needs.detect.outputs.binaries-linux) }}
     steps:
