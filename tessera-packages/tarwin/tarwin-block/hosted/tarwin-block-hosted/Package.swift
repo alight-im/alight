@@ -31,6 +31,7 @@ let package = Package(
       name: "TarwinBlockHostedTests",
       dependencies: [
         "TarwinBlockHosted", .product(name: "TarwinBlockWire", package: "tarwin-block"),
+        .product(name: "TarwinBlock", package: "tarwin-block"),
         .product(name: "TarwinIPC", package: "tarwin-ipc"),
         .product(name: "TarwinDevice", package: "tarwin-device"),
       ], path: "tests/TarwinBlockHostedTests"),
