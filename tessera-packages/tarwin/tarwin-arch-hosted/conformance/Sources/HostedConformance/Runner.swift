@@ -19,6 +19,12 @@ public struct HostedCaseResult: Sendable {
   public let kase: HostedCase
   public let outcome: HostedCaseOutcome
   public let durationMicroseconds: UInt64
+
+  public init(kase: HostedCase, outcome: HostedCaseOutcome, durationMicroseconds: UInt64) {
+    self.kase = kase
+    self.outcome = outcome
+    self.durationMicroseconds = durationMicroseconds
+  }
 }
 
 /// The runner. Cases are booted one machine at a time, in registry order,

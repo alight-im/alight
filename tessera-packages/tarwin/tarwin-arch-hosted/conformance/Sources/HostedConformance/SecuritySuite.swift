@@ -1,11 +1,14 @@
 import TarwinArchHostedMachine
 
 // Hosted security-mechanism evidence. These are deliberately supplemental
-// `hosted.*` cases: they prove the hosted machine's own execution-protection,
+// `hosted.*` cases: most prove the hosted machine's own execution-protection,
 // shadow-stack and speculation behavior, while the acceptance security keys
 // also require the kernel composition's production policy over those
 // mechanisms. Keeping that distinction in the keys prevents machine evidence
-// from being read as the missing kernel composition evidence.
+// from being read as the missing kernel composition evidence. The boot
+// entropy case is the reverse boundary: it exercises production boot
+// composition, but remains supplemental because the acceptance catalog has
+// no boot-entropy row.
 
 private func securityOutcome(_ behavior: String, holds: Bool) -> HostedCaseOutcome {
   let row = "security-behavior\t\(behavior)\t\(holds ? "completed-passed" : "completed-failed")"
@@ -261,5 +264,6 @@ public func securityCases() -> [HostedCase] {
       behavior: "speculative-execution-per-cpu-model",
       title: "entry history clearing and cross-job prediction barriers",
       body: speculationSequence),
+    makeHostedBootEntropyCase(),
   ]
 }
