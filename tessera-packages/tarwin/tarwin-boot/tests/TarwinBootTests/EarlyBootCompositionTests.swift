@@ -1,3 +1,4 @@
+import KCore
 import TarwinBoot
 import Testing
 
@@ -67,6 +68,76 @@ private func twoUsableRegions() -> [PhysicalRegion] {
     PhysicalRegion(base: 0x100000, length: 0x800000, kind: 0, attributes: 0),
     PhysicalRegion(base: 0x900000, length: 0x800000, kind: 0, attributes: 0),
   ]
+}
+
+private func putLE(_ bytes: inout [UInt8], at offset: Int, value: UInt64, width: Int) {
+  for index in 0..<width {
+    bytes[offset + index] = UInt8(truncatingIfNeeded: value >> UInt64(8 * index))
+  }
+}
+
+private func compositionCRC32(_ bytes: [UInt8], count: Int, zeroing checksumOffset: Int) -> UInt32 {
+  var crc: UInt32 = 0xffff_ffff
+  for index in 0..<count {
+    let byte = (checksumOffset..<(checksumOffset + 4)).contains(index) ? UInt8(0) : bytes[index]
+    crc ^= UInt32(byte)
+    for _ in 0..<8 {
+      crc = (crc & 1) != 0 ? (crc >> 1) ^ 0xedb8_8320 : crc >> 1
+    }
+  }
+  return ~crc
+}
+
+private let compositionSystemTableBase = 0x50040
+private let compositionRuntimeTableBase = 0x50100
+private let compositionSystemTableBytes = 120
+private let compositionRuntimeTableBytes = 24 + 14 * 8
+
+private func uefiRuntimeMemory(requiredAbsent service: UEFIRuntimeService? = nil) -> HostBytes {
+  var bytes = Array(repeating: UInt8(0), count: 0x50200)
+  putLE(
+    &bytes, at: compositionSystemTableBase, value: UEFITableLayout.systemTableSignature, width: 8)
+  putLE(&bytes, at: compositionSystemTableBase + 8, value: UInt64(2 << 16), width: 4)
+  putLE(
+    &bytes, at: compositionSystemTableBase + 12, value: UInt64(compositionSystemTableBytes), width: 4)
+  putLE(
+    &bytes, at: compositionSystemTableBase + Int(UEFITableLayout.runtimeServicesPointerOffset),
+    value: UInt64(compositionRuntimeTableBase), width: 8)
+  putLE(
+    &bytes, at: compositionRuntimeTableBase, value: UEFITableLayout.runtimeServicesSignature, width: 8)
+  putLE(&bytes, at: compositionRuntimeTableBase + 8, value: UInt64(2 << 16), width: 4)
+  putLE(
+    &bytes, at: compositionRuntimeTableBase + 12, value: UInt64(compositionRuntimeTableBytes), width: 4)
+  for raw in UInt8(0)..<UInt8(14) {
+    guard let entry = UEFIRuntimeService(rawValue: raw) else { continue }
+    putLE(
+      &bytes, at: compositionRuntimeTableBase + Int(entry.tableOffset),
+      value: service == entry ? 0 : 0x6000 + UInt64(raw) * 16, width: 8)
+  }
+  putLE(&bytes, at: compositionSystemTableBase + 16, value: 0, width: 4)
+  putLE(&bytes, at: compositionRuntimeTableBase + 16, value: 0, width: 4)
+  let systemSlice = Array(
+    bytes[compositionSystemTableBase..<(compositionSystemTableBase + compositionSystemTableBytes)])
+  putLE(
+    &bytes, at: compositionSystemTableBase + 16,
+    value: UInt64(compositionCRC32(
+      systemSlice, count: compositionSystemTableBytes, zeroing: 16)),
+    width: 4)
+  let runtimeSlice = Array(
+    bytes[compositionRuntimeTableBase..<(compositionRuntimeTableBase + compositionRuntimeTableBytes)])
+  putLE(
+    &bytes, at: compositionRuntimeTableBase + 16,
+    value: UInt64(compositionCRC32(
+      runtimeSlice, count: compositionRuntimeTableBytes, zeroing: 16)),
+    width: 4)
+  return HostBytes(bytes)
+}
+
+private func uefiCompositionFixture() -> CompositionFixture {
+  var fixture = compositionFixture(usableRegions: twoUsableRegions())
+  fixture.info.uefiTable = UInt64(compositionSystemTableBase)
+  fixture.block = (0..<4096).map { bootInfoByte(fixture.info, offset: UInt64($0)) }
+  return fixture
 }
 
 private func startupController(
@@ -344,4 +415,69 @@ private func blankCompositionPublication(_ count: Int) -> [PublishedCPU] {
   #expect(
     admitComposition(fixture, into: &composition)
       == .handoffAdmission(.uncoveredFirmwareTable))
+}
+
+@Test func uefiRuntimeServicesGateTheMemoryInventoryAndBecomeBootEvidence() throws {
+  let fixture = uefiCompositionFixture()
+  var composition = EarlyBootComposition()
+  try #require(admitComposition(fixture, into: &composition) == nil)
+
+  let premature: EarlyBootCompositionFailure? = fixture.map.withUnsafeBytes { map in
+    if case .failure(let exact) = composition.establishMemoryInventory(
+      map: map, at: fixture.mapAddress)
+    { return exact }
+    return nil
+  }
+  #expect(premature == .runtimeServicesNotAdmitted)
+
+  let memory = uefiRuntimeMemory()
+  guard case .success(let table) = composition.admitUEFIRuntimeServices(memory) else {
+    Issue.record("valid runtime services refused")
+    return
+  }
+  #expect(composition.runtimeServices == table && table.entryPoint(.resetSystem) != nil)
+
+  let admitted: EarlyBootCompositionFailure? = fixture.map.withUnsafeBytes { map in
+    if case .failure(let exact) = composition.establishMemoryInventory(
+      map: map, at: fixture.mapAddress)
+    { return exact }
+    return nil
+  }
+  #expect(admitted == nil && composition.usableMemoryBytes == fixture.usableBytes)
+}
+
+@Test func uefiRuntimeServiceAdmissionFailureSurfacesExactlyThroughComposition() throws {
+  let fixture = uefiCompositionFixture()
+  var composition = EarlyBootComposition()
+  try #require(admitComposition(fixture, into: &composition) == nil)
+  var failure: EarlyBootCompositionFailure?
+  if case .failure(let exact) = composition.admitUEFIRuntimeServices(
+    uefiRuntimeMemory(requiredAbsent: .resetSystem))
+  { failure = exact }
+  #expect(failure == .runtimeServicesAdmission(.absentRequiredService(.resetSystem)))
+}
+
+@Test func runtimeServiceAdmissionIsOneShot() throws {
+  let fixture = uefiCompositionFixture()
+  var composition = EarlyBootComposition()
+  try #require(admitComposition(fixture, into: &composition) == nil)
+  let memory = uefiRuntimeMemory()
+  guard case .success = composition.admitUEFIRuntimeServices(memory) else {
+    Issue.record("valid runtime services refused")
+    return
+  }
+  var failure: EarlyBootCompositionFailure?
+  if case .failure(let exact) = composition.admitUEFIRuntimeServices(memory) { failure = exact }
+  #expect(failure == .runtimeServicesAlreadyAdmitted)
+}
+
+@Test func runtimeServiceAdmissionOnARawHandoffIsExactAbsenceEvidence() throws {
+  let fixture = compositionFixture(usableRegions: twoUsableRegions())
+  var composition = EarlyBootComposition()
+  try #require(admitComposition(fixture, into: &composition) == nil)
+  var failure: EarlyBootCompositionFailure?
+  if case .failure(let exact) = composition.admitUEFIRuntimeServices(HostBytes(count: 1)) {
+    failure = exact
+  }
+  #expect(failure == .runtimeServicesAbsentInHandoff)
 }
