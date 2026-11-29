@@ -168,6 +168,16 @@ public struct FirmwareInterruptMapSet: Sendable {
   private let nodes: [FirmwareInterruptTreeNode]
   private let phandles: [FirmwareInterruptPhandleIndex]
 
+  /// Empty topology used only when a caller hands machine inventory a node
+  /// whose source cannot be reparsed. Every reference is then unknown, so
+  /// translation yields no resource rather than untranslated child-domain
+  /// interrupt authority. Correct enumeration never reaches this state.
+  init() {
+    nexuses = []
+    nodes = []
+    phandles = []
+  }
+
   public init?<S: ByteSource>(_ source: S) {
     guard let unordered = firmwareInterruptTreeNodes(source) else { return nil }
     let nodes = unordered.sorted { $0.node < $1.node }
