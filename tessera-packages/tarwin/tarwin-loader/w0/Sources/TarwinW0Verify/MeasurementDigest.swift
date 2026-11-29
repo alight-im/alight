@@ -11,10 +11,12 @@ public func replaySHA256PCR(previous: InlineArray<32, UInt8>, event: InlineArray
   return withUnsafeBytes(of: &block) { measurementDigest($0) }
 }
 
-/// Hash the exact retained archive or configuration bytes, up to 1 MiB.
-/// A digest is an event input, not signature verification or a live PCR value.
+/// Hash the exact retained archive or configuration bytes.
+/// The caller bounds the input by platform policy. A digest is an event input,
+/// not signature verification or a live PCR value.
 public func firmwareMeasurementSHA256(_ bytes: UnsafeRawBufferPointer) -> InlineArray<32, UInt8>? {
-  guard (1...(1 << 20)).contains(bytes.count) else { return nil }
+  guard !bytes.isEmpty, bytes.count <= Int.max - 72,
+    UInt64(bytes.count) <= UInt64.max >> 3 else { return nil }
   return measurementDigest(bytes)
 }
 

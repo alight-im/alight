@@ -817,6 +817,52 @@ final class MemoryCallTests: XCTestCase {
     XCTAssertNil(context.memory.object(forKoid: koid))
   }
 
+  func testCommitPreflightsCoverageAndBackingDenials() {
+    let storage = HarnessStorage()
+    guard let context = storage.makeContext() else {
+      XCTFail("context")
+      return
+    }
+    var provider = MemorySyncCalls(context)
+    let page: UInt64 = 4096
+    let base = UInt64(1) << 43
+    let first = invoke(&provider, TarwinCall.memoryCreate, [page, 0])
+    let noCommit = invoke(&provider, TarwinCall.memoryCreate, [page, 16])
+    let sealed = invoke(&provider, TarwinCall.memoryCreate, [page, 0])
+    XCTAssertEqual(first.status, 0)
+    XCTAssertEqual(noCommit.status, 0)
+    XCTAssertEqual(sealed.status, 0)
+    for (index, handle) in [first.first, noCommit.first, sealed.first].enumerated() {
+      XCTAssertEqual(
+        invoke(&provider, TarwinCall.memoryMap, [handle, 0, page, 1, 0, base + UInt64(index) * page]).status, 0)
+    }
+    guard let firstKoid = context.koidByHandle[first.first],
+      let sealedKoid = context.koidByHandle[sealed.first],
+      let firstObject = context.memory.object(forKoid: firstKoid),
+      let sealedObject = context.memory.object(forKoid: sealedKoid)
+    else {
+      XCTFail("objects")
+      return
+    }
+    XCTAssertEqual(
+      invoke(&provider, TarwinCall.memoryCommit, [base, 2 * page]).status, syscallStatus(23, 1))
+    XCTAssertEqual(context.memory.objects.committedBytes(firstObject, pageRange: 0..<1), 0)
+    context.flatMemoryBox.bytes[0x100] = 0xa5
+    XCTAssertEqual(invoke(&provider, TarwinCall.memoryWrite, [first.first, 0, 0x100, 1]).status, 0)
+    XCTAssertTrue(context.memory.objects.seal(sealedObject))
+    XCTAssertEqual(
+      invoke(&provider, TarwinCall.memoryDecommit, [base, 3 * page]).status, syscallStatus(4, 1))
+    XCTAssertEqual(invoke(&provider, TarwinCall.memoryRead, [first.first, 0, 0x200, 1]).status, 0)
+    XCTAssertEqual(context.flatMemoryBox.bytes[0x200], 0xa5)
+    let isolated = invoke(&provider, TarwinCall.memoryMap, [first.first, 0, page, 1, 0, base + 8 * page])
+    XCTAssertEqual(isolated.status, 0)
+    XCTAssertEqual(
+      invoke(&provider, TarwinCall.memoryDecommit, [isolated.first, 2 * page]).status,
+      syscallStatus(20, 1))
+    XCTAssertEqual(invoke(&provider, TarwinCall.memoryRead, [first.first, 0, 0x200, 1]).status, 0)
+    XCTAssertEqual(context.flatMemoryBox.bytes[0x200], 0xa5)
+  }
+
   func testResizeLockUnlockAndCachePolicyGates() {
     let storage = HarnessStorage()
     guard let context = storage.makeContext() else {
