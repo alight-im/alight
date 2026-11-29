@@ -229,6 +229,51 @@ final class QueueTests: XCTestCase {
     XCTAssertFalse(q.timedOut)
   }
 
+  func testAdmissionReapsCompletionBeforeJudgingTimeout() throws {
+    let m = Memory()
+    var q = Queue(
+      id: 1, depth: 4, sq: 0x1000, cq: 0x2000, stride: 4, commandTimeoutNs: 10)
+    try q.submit(Command(0), 1, m)
+    try q.submit(Command(0), 2, m)
+    m.cqe(0, head: 2, id: 1, phase: 1)
+    m.clock = 10
+    XCTAssertThrowsError(try q.submit(Command(0), 3, m)) {
+      XCTAssertEqual($0 as? NVMeError, .timeout)
+    }
+    XCTAssertEqual(try q.poll(m)?.token, 2)
+    let events = m.events
+    XCTAssertThrowsError(try q.poll(m)) { XCTAssertEqual($0 as? NVMeError, .timeout) }
+    XCTAssertEqual(m.events, events)
+  }
+
+  func testUnrelatedCompletionDoesNotStarveTimeoutDetection() throws {
+    let m = Memory()
+    var q = Queue(
+      id: 1, depth: 4, sq: 0x1000, cq: 0x2000, stride: 4, commandTimeoutNs: 10)
+    try q.submit(Command(0), 1, m)
+    try q.submit(Command(0), 2, m)
+    m.cqe(0, head: 2, id: 1, phase: 1)
+    m.clock = 10
+    XCTAssertThrowsError(try q.poll(m)) { XCTAssertEqual($0 as? NVMeError, .timeout) }
+    XCTAssertEqual(try q.poll(m)?.token, 2)
+  }
+
+  func testValidatedCompletionBeforeProtocolFaultDrainsWithoutDeviceAccess() throws {
+    let m = Memory()
+    var q = Queue(id: 1, depth: 4, sq: 0x1000, cq: 0x2000, stride: 4)
+    try q.submit(Command(0), 1, m)
+    try q.submit(Command(0), 2, m)
+    m.cqe(0, head: 2, id: 1, phase: 1)
+    m.cqe(1, head: 2, id: 3, phase: 1)
+    XCTAssertThrowsError(try q.submit(Command(0), 3, m)) {
+      XCTAssertEqual($0 as? NVMeError, .protocolFault)
+    }
+    XCTAssertEqual(try q.poll(m)?.token, 2)
+    let events = m.events
+    XCTAssertThrowsError(try q.poll(m)) { XCTAssertEqual($0 as? NVMeError, .protocolFault) }
+    XCTAssertEqual(m.events, events)
+  }
+
   func testControllerCommandTimeoutStopsAdmission() throws {
     let m = IdentifyDisk(oncs: 0, nvmStatus: 0, readOnly: false)
     let pages = NVMePages(

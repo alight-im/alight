@@ -39,10 +39,14 @@ the block layer a completion. A malformed completion quarantines the queue.
 The transport supplies coherent, ordered MMIO/DMA access and a monotonic
 clock. Each I/O command carries the `commandTimeoutNs` startup argument
 (five seconds by default), measured from its doorbell publication on the
-transport's clock. A completion already visible at the queue wins a bounded
-poll's race with an expiring deadline; when no completion is visible and any
-live command has reached its deadline, the queue enters terminal timeout and
-neither admissions nor later polls touch the controller again. DeviceKit must
+transport's clock. Admission first takes and validates every completion the
+device has already made visible, buffering it in CQ order for the client, so
+an unpolled completion is never mistaken for a timeout. Completion evidence
+then wins a bounded poll's race with an expiring deadline; when no completion
+is visible and any live command has reached its deadline, the queue enters
+terminal timeout. Admissions stop; once validated completions already buffered
+have drained, later polls only repeat the timeout and no operation touches the
+controller again. DeviceKit must
 retain the slot, domain, queue pages and all authorized buffer grants through
 completion; validation must exclude physical aliases of private pages, not
 just IOVA overlap. Stop admitting requests on removal or timeout. A timeout is
