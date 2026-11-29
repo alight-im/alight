@@ -976,6 +976,12 @@ final class EndpointDatagramProviderTests: XCTestCase {
     return out
   }
 
+  private func u64(_ bytes: [UInt8], _ at: Int) -> UInt64 {
+    var value: UInt64 = 0
+    for j in 0..<8 { value |= UInt64(bytes[at + j]) << UInt64(j * 8) }
+    return value
+  }
+
   func testSendToReceiveFromLoopback() {
     let ctx = MockContext()
     ctx.setup()
@@ -1024,6 +1030,11 @@ final class EndpointDatagramProviderTests: XCTestCase {
     XCTAssertEqual(receiveCompletion.error, 0)
     XCTAssertEqual(receiveCompletion.result0, UInt64(payload.count))
     XCTAssertEqual(Array(ctx.userMemory[0x5000]!.prefix(payload.count)), payload)
+    // EndpointInfo counts accepted send payload and delivered receive payload.
+    let senderInfo = ctx.worker.endpointInfo(ctx.koidByHandle[sender.first]!)!
+    let receiverInfo = ctx.worker.endpointInfo(ctx.koidByHandle[receiver.first]!)!
+    XCTAssertEqual(u64(senderInfo, 80), UInt64(payload.count))
+    XCTAssertEqual(u64(receiverInfo, 88), UInt64(payload.count))
     // source address filled: sender :9091
     let source = ctx.userMemory[0x5100]!
     XCTAssertEqual(source[0], 0)
@@ -1268,6 +1279,10 @@ final class EndpointDatagramProviderTests: XCTestCase {
     XCTAssertEqual(receiveCompletion.error, 0)
     XCTAssertEqual(receiveCompletion.result0, 11)
     XCTAssertEqual(Array(ctx.userMemory[0x5000]!.prefix(11)), Array("cork-joined".utf8))
+    let senderKoid = ctx.koidByHandle[sender.first]!
+    let receiverKoid = ctx.koidByHandle[receiver.first]!
+    XCTAssertEqual(ctx.worker.endpointInfo(of: senderKoid)?.bytesSent, 11)
+    XCTAssertEqual(ctx.worker.endpointInfo(of: receiverKoid)?.bytesReceived, 11)
   }
 
   func testSendToMoreRejectsDestinationChangeAndPreservesCork() {

@@ -677,6 +677,7 @@ public struct EndpointSyncCalls<C: EndpointCallContext>: CallProvider {
         _ = ctx.copyOut(address: sourceOut, bytes: source)
         let truncated: UInt64 = transferred < message.bytes.count ? 1 : 0
         let timestamp: UInt64 = worker.receiveTimestamps(koid) ? message.receivedAt : 0
+        worker.noteDatagramReceived(koid, bytes: transferred)
         ctx.postCompletion(
           port: port, key: key, error: 0, result0: UInt64(transferred), result1: timestamp,
           aux: truncated)
@@ -820,6 +821,7 @@ public struct EndpointSyncCalls<C: EndpointCallContext>: CallProvider {
             }
             offset += n
           }
+          worker.noteDatagramReceived(koid, bytes: transferred)
           // record writeback: flags bit0 TRUNCATED @12, source @16, transferred @48.
           var source = [UInt8](repeating: 0, count: 32)
           source[0] = message.source.count == 4 ? 0 : 1

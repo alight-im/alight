@@ -600,9 +600,13 @@ public final class NetWorker {
       // a UDP-connected endpoint exposes its fixed peer, and the socket
       // semantic of a fixed peer is the closest thing UDP has to
       // Connected — the info state reflects it.
-      if let mailbox = pumpMailbox(koid), !mailbox.binding.peer.isEmpty || mailbox.binding.peerPort != 0 {
-        peer = (mailbox.binding.peer, mailbox.binding.peerPort)
-        state = 4
+      if let mailbox = pumpMailbox(koid) {
+        sent = mailbox.bytesSent
+        received = mailbox.bytesReceived
+        if !mailbox.binding.peer.isEmpty || mailbox.binding.peerPort != 0 {
+          peer = (mailbox.binding.peer, mailbox.binding.peerPort)
+          state = 4
+        }
       }
     case .stream(let connection, _):
       switch pump.state(of: connection) {
@@ -932,7 +936,7 @@ public final class NetWorker {
   @discardableResult
   public func sendDatagramTo(
     _ koid: UInt64, destination: [UInt8], destinationPort: UInt16, payload: [UInt8],
-    hops: UInt8, at now: UInt64, background: Bool = false
+    hops: UInt8, at now: UInt64, background: Bool = false, countApplicationBytes: Bool = true
   ) -> EndpointError? {
     guard case .datagram? = endpoints[koid] else {
       return endpoints[koid] == nil ? .unknownEndpoint : .wrongState
@@ -966,6 +970,7 @@ public final class NetWorker {
     guard case .packet = pump.sendDatagram(route, payload, at: now, background: background,
       publish: { self.publishEgress($0) })
     else { return .invalidTuple }
+    if countApplicationBytes { mailbox.noteSent(bytes: payload.count) }
     return nil
   }
 
@@ -996,10 +1001,15 @@ public final class NetWorker {
     let cork = mailbox.applyCork(
       destination: destination, port: destinationPort, chunk: payload, more: more)
     guard cork.error == 0 else { return .invalidTuple }
-    guard let emit = cork.emit else { return nil }
-    return sendDatagramTo(
+    guard let emit = cork.emit else {
+      mailbox.noteSent(bytes: payload.count)
+      return nil
+    }
+    let result = sendDatagramTo(
       koid, destination: destination, destinationPort: destinationPort, payload: emit,
-      hops: hops, at: now, background: background)
+      hops: hops, at: now, background: background, countApplicationBytes: false)
+    if result == nil { mailbox.noteSent(bytes: payload.count) }
+    return result
   }
 
   /// UDP connect: fixes the peer tuple on the endpoint's binding so plain
@@ -1052,6 +1062,14 @@ public final class NetWorker {
     let copy = (message.bytes, message.source, message.sourcePort, message.receivedAt)
     mailbox.dequeue()
     return copy
+  }
+
+
+  /// Record payload bytes a datagram receive operation successfully copied.
+  /// Dequeue itself does not count: close purges and failed copies are not
+  /// application delivery.
+  public func noteDatagramReceived(_ koid: UInt64, bytes: Int) {
+    pumpMailbox(koid)?.noteReceived(bytes: bytes)
   }
 
   /// §15.2 Broadcast per endpoint: limited-broadcast destinations
@@ -1311,7 +1329,10 @@ public final class NetWorker {
     case .listener:
       return EndpointInfoSnapshot(state: .listening, bytesSent: 0, bytesReceived: 0, subflows: 0)
     case .datagram:
-      return EndpointInfoSnapshot(state: .bound, bytesSent: 0, bytesReceived: 0, subflows: 0)
+      let mailbox = pumpMailbox(koid)
+      return EndpointInfoSnapshot(
+        state: .bound, bytesSent: mailbox?.bytesSent ?? 0,
+        bytesReceived: mailbox?.bytesReceived ?? 0, subflows: 0)
     case .stream(let connection, let session):
       guard
         let (tcpState, sent, received) = pump.withConnectionAccess(connection, { c in
