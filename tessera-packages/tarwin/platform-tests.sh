@@ -678,15 +678,19 @@ if [ "$(uname -s)" = Darwin ]; then
         --scratch-path "$out/host-tarwind-hosted" --filter HostedConformanceTests
     run_script "$root/conformance/hosted-e2e/check.sh"
     # Hosted user-mode package integration: exercise the production hosted
-    # machine, pager, loader, syscall gate, scheduler, clock, security,
-    # counter, block, network and file-system paths on the real host kernel.
-    # These are the packages the user-mode boot composes; the aggregate
-    # conformance runner below is not a substitute for their own integration
-    # tests. HostedPanic lives under tests because it is the panic package's
-    # hosted integration probe rather than a product package.
+    # machine, secure-element root, pager, loader, syscall gate, scheduler,
+    # clock, security, counter, block, network, file-system, observation and
+    # nested-virtualization paths on the real host kernel. These are the
+    # hosted integration points of the boot and platform composition; the
+    # aggregate conformance runner below is not a substitute for their own
+    # integration tests. HostedPanic
+    # and SecureElement live under tests because they are their packages'
+    # hosted integration probes rather than product packages.
     for hosted_package in \
+        tarboot/tests/SecureElement:secure-element \
         tarwin-arch-hosted:arch \
         tarwin-block/hosted/tarwin-block-hosted:block \
+        tarwin-hv/nested:hv-nested \
         tarwin-loader/hosted/TarwinLoaderHosted:loader \
         tarwin-loader/hosted/TarwinLoaderProtected:loader-protected \
         tarwin-loader/hosted/integration:loader-integration \
@@ -702,6 +706,7 @@ if [ "$(uname -s)" = Darwin ]; then
         tarwin-syscall/hosted/trap-decode:trap-decode \
         tarwin-time/hosted:time \
         tarwin-trace/counters/hosted:counters \
+        tarwin-trace/observe:observe \
         trfs/hosted/trfs-hosted:trfs
     do
         package=${hosted_package%%:*}
