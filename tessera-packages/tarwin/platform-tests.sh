@@ -295,6 +295,11 @@ if [ "$(uname -s)" = Darwin ]; then
         --scratch-path "$out/host-kernel-ports"
     swift test --package-path "$root/tarwin-arch-hosted/conformance" \
         --scratch-path "$out/hosted-conformance"
+    # Hosted Metal presentation validation: the guest-driver presentation
+    # encoder, TVMM and MosaicMetal run against this Mac's actual Metal queue
+    # with every pixel read back. Hosted development evidence, not a booted
+    # guest or physical scanout.
+    run_script "$root/conformance/check-metal-host.sh"
 else
     echo "hosted user-mode Tarwin integration requires macOS; not run on $(uname -s)" >&2
 fi
