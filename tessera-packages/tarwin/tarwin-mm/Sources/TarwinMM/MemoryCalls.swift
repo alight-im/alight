@@ -260,14 +260,10 @@ public struct MemorySyncCalls<C: MemoryCallContext>: CallProvider {
     else { return memoryCallError(1) }
     let contiguous = options & MemoryCallConstants.optionContiguous != 0
     if contiguous && context.callerEntitlements() == 0 { return memoryCallError(5) }
-    // Contiguous creation requires a caller-supplied physical base the
-    // composition sources from the contiguous reserve; until the device-memory
-    // composition wires that supply, the honest answer is Unsupported rather
-    // than a silently non-contiguous object.
-    if contiguous { return memoryCallError(10) }
     let pages = size / pageSize
     guard pages <= UInt64(Int.max) else { return memoryCallError(1) }
-    guard let object = context.memory.objects.create(kind: .anonymous, pages: Int(pages))
+    guard let object = context.memory.objects.create(
+      kind: contiguous ? .contiguous : .anonymous, pages: Int(pages))
     else { return memoryCallError(30) }
     if options & MemoryCallConstants.optionDiscardable != 0 {
       guard context.memory.objects.markPurgeable(object, volatile: true) != nil else {

@@ -363,32 +363,33 @@ public struct MemoryObjectSpace: ~Copyable {
       guard fileObject == 0, fileSize == 0 else { return nil }
     }
     var physicalFirstPage = -1
-    if kind == .physical || kind == .contiguous {
-      guard let physicalBase, alignedTo(physicalBase, alignment: UInt64(pageSize)) else { return nil }
-      if kind == .physical {
-        guard physicalUse != nil, count != 0 else { return nil }
-        let first = physicalBase / UInt64(pageSize)
-        guard first <= UInt64(Int.max), count <= pages.count else { return nil }
-        physicalFirstPage = Int(first)
-        guard physicalFirstPage <= pages.count - count else { return nil }
-        for page in physicalFirstPage..<physicalFirstPage + count {
-          guard pagePhysical(page), pages[page].references == 0 else { return nil }
-        }
-      } else {
-        guard physicalUse == nil else { return nil }
+    var contiguousFirstPage = -1
+    if kind == .physical {
+      guard let physicalBase, alignedTo(physicalBase, alignment: UInt64(pageSize)),
+        physicalUse != nil, count != 0
+      else { return nil }
+      let first = physicalBase / UInt64(pageSize)
+      guard first <= UInt64(Int.max), count <= pages.count else { return nil }
+      physicalFirstPage = Int(first)
+      guard physicalFirstPage <= pages.count - count else { return nil }
+      for page in physicalFirstPage..<physicalFirstPage + count {
+        guard pagePhysical(page), pages[page].references == 0 else { return nil }
       }
-      if kind == .contiguous {
-        let byteCount = UInt64(count) * UInt64(pageSize)
-        guard count != 0,
-          let order = contiguousOrder(bytes: byteCount, pageSize: UInt64(pageSize)),
-          alignedTo(physicalBase, alignment: UInt64(pageSize) << UInt64(order))
-        else { return nil }
-      }
+    } else if kind == .contiguous {
+      // A contiguous object is the owner of whatever free reserve run the
+      // object space selects. User creation cannot choose a physical base:
+      // the base is derived from that run after allocation, never supplied
+      // through the syscall surface.
+      guard physicalBase == nil, physicalUse == nil, count != 0,
+        let base = allocateContiguousPages(count)
+      else { return nil }
+      contiguousFirstPage = base
     } else if physicalBase != nil || physicalUse != nil { return nil }
     objects[slot].kind = kind
     objects[slot].pages = count
     objects[slot].generation += 1
-    objects[slot].physicalBase = physicalBase ?? 0
+    objects[slot].physicalBase = kind == .contiguous
+      ? UInt64(contiguousFirstPage) * UInt64(pageSize) : physicalBase ?? 0
     objects[slot].physicalUse = physicalUse
     objects[slot].cachePolicy = kind == .physical ? .device : .writeBack
     objects[slot].purge = PurgeState(isVolatile: false, lost: false)
@@ -399,12 +400,8 @@ public struct MemoryObjectSpace: ~Copyable {
     objects[slot].fileAccessStride = 0
     objects[slot].fileAccessPattern = .random
     if kind == .contiguous {
-      guard let base = allocateContiguousPages(count) else {
-        objects[slot] = MemoryObjectRecord()
-        return nil
-      }
       for page in 0..<count {
-        entries[entryIndex(slot, page: page)].page = base + page
+        entries[entryIndex(slot, page: page)].page = contiguousFirstPage + page
       }
     } else if kind == .physical {
       for page in 0..<count {

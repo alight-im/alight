@@ -92,11 +92,14 @@ private struct HarnessStorage {
   let mappings = UnsafeMutableBufferPointer<MappingRecord>.allocate(capacity: 16)
   let reservations = UnsafeMutableBufferPointer<ReservationRecord>.allocate(capacity: 4)
   let bindings = UnsafeMutableBufferPointer<MemoryComposition.Binding>.allocate(capacity: 16)
+  let reserveWords = UnsafeMutableBufferPointer<UInt64>.allocate(capacity: 1)
 
   func makeContext() -> MockMemoryContext? {
+    reserveWords[0] = (UInt64(1) << 6) | (UInt64(1) << 7)
+    let reserve = UnsafeBufferPointer(start: reserveWords.baseAddress, count: reserveWords.count)
     guard let objects = MemoryObjectSpace(
       objects: objects, entries: entries, pages: pages, bytes: bytes,
-      pageCapacity: 8, pageSize: 4096),
+      pageCapacity: 8, pageSize: 4096, contiguousReserve: reserve),
       let space = UserAddressSpace(
         mappings: mappings, reservations: reservations, architecture: .x64, userBits: 47)
     else { return nil }
@@ -136,10 +139,24 @@ final class MemoryCallTests: XCTestCase {
     XCTAssertEqual(misaligned.status, syscallStatus(1, 1))
     let unknownOption = invoke(&provider, TarwinCall.memoryCreate, [4096, 1 << 12])
     XCTAssertEqual(unknownOption.status, syscallStatus(1, 1))
-    // Contiguous requires the driver entitlement path and is unsupported
-    // until the contiguous-reserve composition wires the physical supply.
-    let contiguous = invoke(&provider, TarwinCall.memoryCreate, [4096, 2])
-    XCTAssertEqual(contiguous.status, syscallStatus(10, 1))
+    context.entitlements = 0
+    let unentitledContiguous = invoke(&provider, TarwinCall.memoryCreate, [4096, 2])
+    XCTAssertEqual(unentitledContiguous.status, syscallStatus(5, 1))
+    context.entitlements = 0xff
+    let contiguous = invoke(&provider, TarwinCall.memoryCreate, [8192, 2])
+    XCTAssertEqual(contiguous.status, 0)
+    XCTAssertNotEqual(contiguous.first, 0)
+    if let koid = context.koidByHandle[contiguous.first],
+      let object = context.memory.object(forKoid: koid),
+      let info = context.memory.objects.info(object)
+    {
+      XCTAssertEqual(info.kind, .contiguous)
+      XCTAssertEqual(info.physicalBase, 6 * 4096)
+    } else {
+      XCTFail("contiguous object binding")
+    }
+    let reserveExhausted = invoke(&provider, TarwinCall.memoryCreate, [4096, 2])
+    XCTAssertEqual(reserveExhausted.status, syscallStatus(30, 1))
   }
 
   func testWriteReadRoundTripThroughHandleRights() {

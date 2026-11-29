@@ -181,8 +181,9 @@ private func withMemorySpace(
     #expect(unmarkedPhysical == nil && outsidePhysical == nil && unalignedPhysical == nil)
     let misusedContiguous = space.create(
       kind: .contiguous, pages: 2, physicalBase: 1 << 20, physicalUse: .mmioRange)
-    #expect(misusedContiguous == nil)
-    guard let contiguous = space.create(kind: .contiguous, pages: 2, physicalBase: 1 << 20),
+    let suppliedBaseContiguous = space.create(kind: .contiguous, pages: 2, physicalBase: 1 << 20)
+    #expect(misusedContiguous == nil && suppliedBaseContiguous == nil)
+    guard let contiguous = space.create(kind: .contiguous, pages: 2),
       let physical = space.create(
         kind: .physical, pages: 1, physicalBase: physicalBase, physicalUse: .mmioRange)
     else {
@@ -201,6 +202,8 @@ private func withMemorySpace(
     #expect(physicalResident == true)
     #expect(!physicalResize && !physicalDecommit)
     #expect(physicalCommit)
+    let contiguousInfo = space.info(contiguous)
+    #expect(contiguousInfo?.physicalBase == UInt64(7 * 4096))
     let contiguousClone = space.clone(contiguous)
     #expect(contiguousClone == nil)
     let physicalByte = UnsafeMutablePointer<UInt8>.allocate(capacity: 1)
