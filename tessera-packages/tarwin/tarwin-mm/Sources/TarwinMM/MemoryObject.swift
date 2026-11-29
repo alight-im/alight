@@ -42,6 +42,7 @@ public struct MemoryObjectRecord {
   fileprivate var physicalUse: PhysicalMemoryUse?
   fileprivate var cachePolicy = MemoryCachePolicy.writeBack
   fileprivate var cachePolicyGeneration: UInt64 = 0
+  fileprivate var everMapped = false
   fileprivate var purge = PurgeState(isVolatile: false, lost: false)
   fileprivate var sealed = false
   fileprivate var fileObject: UInt64 = 0
@@ -492,6 +493,7 @@ public struct MemoryObjectSpace: ~Copyable {
       ? UInt64(contiguousFirstPage) * UInt64(pageSize) : physicalBase ?? 0
     objects[slot].physicalUse = physicalUse
     objects[slot].cachePolicy = kind == .physical ? .device : .writeBack
+    objects[slot].everMapped = false
     objects[slot].purge = PurgeState(isVolatile: false, lost: false)
     objects[slot].sealed = false
     objects[slot].fileObject = kind == .file ? fileObject : 0
@@ -768,6 +770,7 @@ public struct MemoryObjectSpace: ~Copyable {
     objects[slot].fileAccessStride = 0
     objects[slot].fileAccessPattern = .random
     objects[slot].cachePolicy = objects[source].cachePolicy
+    objects[slot].everMapped = false
     objects[slot].purge = PurgeState(isVolatile: false, lost: false)
     objects[slot].sealed = false
     return MemoryObjectHandle(slot: slot, generation: objects[slot].generation)
@@ -872,6 +875,7 @@ public struct MemoryObjectSpace: ~Copyable {
     objects[slot].physicalBase = physicalBase
     objects[slot].physicalUse = nil
     objects[slot].cachePolicy = objects[source].cachePolicy
+    objects[slot].everMapped = false
     objects[slot].purge = PurgeState(isVolatile: false, lost: false)
     objects[slot].sealed = false
     objects[slot].fileObject = 0
@@ -2444,15 +2448,71 @@ public struct MemoryObjectSpace: ~Copyable {
     return true
   }
 
+  private func cachePolicyOwner(_ object: Int) -> Int? {
+    guard objects[object].kind == .shared else { return object }
+    guard objects[object].pages > 0, let location = backingLocation(object, page: 0) else {
+      return nil
+    }
+    return location.object
+  }
+
+  /// Record the first mapping of an object or any shared view of its backing.
+  public borrowing func noteMapping(_ handle: MemoryObjectHandle) {
+    guard let object = objectIndex(handle), let owner = cachePolicyOwner(object) else { return }
+    objects[owner].everMapped = true
+  }
+
+  /// Shared views have the same first-mapping gate as their backing object.
+  public borrowing func hasEverBeenMapped(_ handle: MemoryObjectHandle) -> Bool {
+    guard let object = objectIndex(handle), let owner = cachePolicyOwner(object) else { return true }
+    return objects[owner].everMapped
+  }
+
   public borrowing func setCachePolicy(
     _ handle: MemoryObjectHandle, policy: MemoryCachePolicy
   ) -> Bool {
-    guard let object = objectIndex(handle), !objects[object].sealed,
-      objects[object].cachePolicyGeneration != .max
+    guard let object = objectIndex(handle), let owner = cachePolicyOwner(object),
+      !objects[owner].sealed
     else { return false }
-    if objects[object].kind == .physical && policy == .writeBack { return false }
-    objects[object].cachePolicy = policy
-    objects[object].cachePolicyGeneration += 1
+    if objects[owner].kind == .physical && policy == .writeBack { return false }
+    for candidate in objects.indices where objects[candidate].kind != .empty {
+      guard cachePolicyOwner(candidate) == owner else { continue }
+      guard !objects[candidate].sealed, objects[candidate].cachePolicyGeneration != .max else {
+        return false
+      }
+    }
+    if objects[owner].cachePolicy != policy {
+      // Independent COW snapshots must not map one frame with different
+      // attributes. The caller excludes published mappings of this domain.
+      guard !fileBacked(owner) else { return false }
+      var copies = 0
+      for page in 0..<objects[owner].pages {
+        let entry = entries[entryIndex(owner, page: page)]
+        if entry.fileLease != 0 || (entry.page >= 0 && pages[entry.page].pins != 0) { return false }
+        guard entry.page >= 0, pages[entry.page].references > 1 else { continue }
+        guard objects[owner].kind != .contiguous, objects[owner].kind != .physical
+        else { return false }
+        copies += 1
+      }
+      guard copies <= ordinaryFreeCount() else { return false }
+      for page in 0..<objects[owner].pages {
+        let index = entryIndex(owner, page: page)
+        let old = entries[index].page
+        guard old >= 0, pages[old].references > 1 else { continue }
+        guard let copy = allocatePage() else { return false }
+        pagePointer(copy).copyMemory(from: pagePointer(old), byteCount: pageSize)
+        pages[copy].tags = pages[old].tags
+        pages[copy].dirty = pages[old].dirty
+        pages[copy].accessAge = pages[old].accessAge
+        entries[index].page = copy
+        releasePage(old)
+      }
+    }
+    for candidate in objects.indices where objects[candidate].kind != .empty {
+      guard cachePolicyOwner(candidate) == owner else { continue }
+      objects[candidate].cachePolicy = policy
+      objects[candidate].cachePolicyGeneration += 1
+    }
     return true
   }
 

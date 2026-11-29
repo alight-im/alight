@@ -563,6 +563,43 @@ final class MemoryObjectTests: XCTestCase {
     XCTAssertEqual(second.first, base + 2 * page)
   }
 
+  func testCachePolicyFollowsSharedBackingAndSeparatesCowFrames() throws {
+    let kernel = try boot()
+    defer { kernel.shutdown() }
+    let process = kernel.createKernelProcess(name: "memory-cache-aliases")
+    let source = call(kernel, process, TarwinCall.memoryCreate, [page, 0])
+    let data = try XCTUnwrap(kernel.allocateKernelBuffer(process: process, count: 1))
+    data.withUnsafeMutableBytes { $0[0] = 0x5a }
+    XCTAssertEqual(call(kernel, process, TarwinCall.memoryWrite, [source.first, 0, data.address, 1]).code, 0)
+    let shared = call(kernel, process, TarwinCall.memorySlice, [source.first, 0, page, 0])
+    let copy = call(kernel, process, TarwinCall.memorySlice, [source.first, 0, page, 1])
+    XCTAssertEqual(shared.code, 0)
+    XCTAssertEqual(copy.code, 0)
+    let copyMap = call(kernel, process, TarwinCall.memoryMap,
+      [copy.first, 0, page, 1, 0, (UInt64(1) << 43) + 8 * page])
+    XCTAssertEqual(copyMap.code, 0)
+    XCTAssertEqual(call(kernel, process, TarwinCall.memorySetCachePolicy, [shared.first, 1]).code, 0)
+    let info = try XCTUnwrap(kernel.allocateKernelBuffer(process: process, count: 48))
+    for (handle, expected): (UInt64, UInt32) in [
+      (source.first, 1), (shared.first, 1), (copy.first, 0)
+    ] {
+      XCTAssertEqual(call(kernel, process, TarwinCall.objectInfo,
+        [handle, UInt64(TarwinKind.memory), 1, info.address, 48]).code, 0)
+      info.withUnsafeMutableBytes { XCTAssertEqual($0.load(fromByteOffset: 20, as: UInt32.self), expected) }
+    }
+    data.withUnsafeMutableBytes { $0[0] = 0 }
+    XCTAssertEqual(call(kernel, process, TarwinCall.memoryRead, [copy.first, 0, data.address, 1]).code, 0)
+    data.withUnsafeMutableBytes { XCTAssertEqual($0[0], 0x5a) }
+    let mapped = call(kernel, process, TarwinCall.memoryMap, [shared.first, 0, page, 1, 0, UInt64(1) << 43])
+    XCTAssertEqual(mapped.code, 0)
+    XCTAssertEqual(call(kernel, process, TarwinCall.memoryUnmap, [mapped.first, page]).code, 0)
+    XCTAssertEqual(call(kernel, process, TarwinCall.handleClose, [shared.first]).code, 0)
+    XCTAssertEqual(call(kernel, process, TarwinCall.memorySetCachePolicy, [source.first, 0]).code, 22)
+    let later = call(kernel, process, TarwinCall.memorySlice, [source.first, 0, page, 0])
+    XCTAssertEqual(later.code, 0)
+    XCTAssertEqual(call(kernel, process, TarwinCall.memorySetCachePolicy, [later.first, 0]).code, 22)
+  }
+
   func testDecommitRequiresBackingWriteAuthority() throws {
     let kernel = try boot()
     defer { kernel.shutdown() }

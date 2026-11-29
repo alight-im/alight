@@ -129,6 +129,11 @@ public struct MpPipe {
       || fastCloseResets.contains(id)
       || outboundFastCloseResets.contains(id)
   }
+  func hasPendingService(_ id: UInt64, writableBytes: Int) -> Bool {
+    if hasPendingControl(id) { return true }
+    guard let chunk = pending[id], writableBytes > 0 else { return false }
+    return chunk.payload.count <= writableBytes
+  }
   func hasSubflow(_ id: UInt64) -> Bool { integrity[id] != nil }
 
   private mutating func scheduleInterferenceReset(_ id: UInt64) {
@@ -277,6 +282,9 @@ public struct MpPipe {
       pending.removeValue(forKey: id)
       return 0
     }
+    // A window or MSS change after assignment must not turn a retry into
+    // a partial write with a mapping for the original, longer slice.
+    guard connection.writableBytes >= chunk.payload.count else { return 0 }
     let written = connection.write(chunk.payload[...], at: now, emit: emit)
     if written == chunk.payload.count {
       pending.removeValue(forKey: id)

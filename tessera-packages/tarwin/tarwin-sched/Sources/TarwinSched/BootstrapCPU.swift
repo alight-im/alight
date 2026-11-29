@@ -245,6 +245,7 @@ public struct BootstrapCPU: ~Copyable {
   }
 
   private mutating func makeReady(_ i: Int, now: UInt64) {
+    let old = effectiveClass(i)
     if slots[i].qos == SchedClass.deadline {
       if !slots[i].deadlineArmed {
         slots[i].release = now
@@ -253,7 +254,9 @@ public struct BootstrapCPU: ~Copyable {
       }
       replenishDeadline(i, at: now)
     }
-    let q = Int(effectiveClass(i))
+    let new = effectiveClass(i)
+    moveClass(i, from: old, to: new)
+    let q = Int(new)
     request(i, max(clocks[q], slots[i].virtualStart))
     slots[i].state = .ready
     slots[i].readyAt = now
@@ -268,10 +271,28 @@ public struct BootstrapCPU: ~Copyable {
     starvationQuantum = false
   }
 
+  private mutating func moveClass(_ i: Int, from old: UInt8, to new: UInt8) {
+    guard old != new else { return }
+    if slots[i].state == .ready || slots[i].state == .running {
+      weights[Int(old)] -= slots[i].weight
+      weights[Int(new)] += slots[i].weight
+    }
+    // Each class has its own clock. Preserve the request's lag relative to
+    // its old clock rather than comparing absolute timestamps across classes.
+    let start = slots[i].virtualStart
+    let oldClock = clocks[Int(old)]
+    let newClock = clocks[Int(new)]
+    let rebased =
+      start >= oldClock ? Self.sum(newClock, start - oldClock)
+      : newClock - min(newClock, oldClock - start)
+    slots[i].virtualStart = rebased
+    slots[i].virtualDeadline = Self.sum(
+      rebased, virtualSlice(slots[i].slice, Int(slots[i].weight) - 17))
+  }
+
   /// Install or clear the temporary class computed by WaitPropagation.
-  /// Virtual service remains comparable across classes; only subsequent
-  /// accounting and ordering move to the inherited class. Passing nil ends
-  /// propagation when the wait ends. Deadline threads already outrank QoS.
+  /// Passing nil ends propagation when the wait ends. Deadline threads already
+  /// outrank QoS.
   public mutating func propagateQoS(_ id: UInt64, to inherited: UInt8?, now: UInt64) -> Bool {
     guard account(now), let i = find(id), slots[i].state != .free else { return false }
     if let inherited,
@@ -280,10 +301,7 @@ public struct BootstrapCPU: ~Copyable {
     let old = effectiveClass(i)
     slots[i].inheritedQos = inherited ?? 0
     let new = effectiveClass(i)
-    if old != new, slots[i].state == .ready || slots[i].state == .running {
-      weights[Int(old)] -= slots[i].weight
-      weights[Int(new)] += slots[i].weight
-    }
+    moveClass(i, from: old, to: new)
     return true
   }
 
@@ -302,9 +320,8 @@ public struct BootstrapCPU: ~Copyable {
   }
 
   /// Change the base class of a live thread, ending any realtime reservation
-  /// it held. Virtual service remains comparable across classes exactly as in
-  /// propagateQoS; the reservation total is repaid before the class moves, so
-  /// a revoked realtime thread rejoins its new band with no deadline state.
+  /// it held. The reservation total is repaid before the class moves, so a
+  /// revoked realtime thread rejoins its new band with no deadline state.
   public mutating func reclassify(_ id: UInt64, qos: UInt8, now: UInt64) -> Bool {
     guard account(now), let i = find(id), slots[i].state != .free,
       (SchedClass.idle...SchedClass.interactive).contains(qos)
@@ -321,10 +338,7 @@ public struct BootstrapCPU: ~Copyable {
     }
     slots[i].qos = qos
     let new = effectiveClass(i)
-    if old != new, slots[i].state == .ready || slots[i].state == .running {
-      weights[Int(old)] -= slots[i].weight
-      weights[Int(new)] += slots[i].weight
-    }
+    moveClass(i, from: old, to: new)
     return true
   }
 
@@ -381,10 +395,7 @@ public struct BootstrapCPU: ~Copyable {
       slots[i].deadlineArmed = true
     }
     let new = effectiveClass(i)
-    if old != new, slots[i].state == .ready || slots[i].state == .running {
-      weights[Int(old)] -= slots[i].weight
-      weights[Int(new)] += slots[i].weight
-    }
+    moveClass(i, from: old, to: new)
     return true
   }
 
