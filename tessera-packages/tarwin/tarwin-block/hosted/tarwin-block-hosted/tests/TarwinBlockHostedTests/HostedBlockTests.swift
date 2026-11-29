@@ -231,6 +231,59 @@ final class HostedBlockTests: XCTestCase {
       vectors.withUnsafeBufferPointer { drv.serve(write, vectors: $0, map: map) }.status,
       .unsupported)
   }
+  func testDriverWriteZeroesAndDiscard() throws {
+    let dev = try HostedBlockDevice.create(path: dir + "/zd.img", blocks: 32)
+    let drv = HostedBlockDriver(device: dev)
+    let p = page(0x5A)
+    defer { p.deallocate() }
+    for block in 4..<8 { XCTAssertTrue(dev.write(UInt64(block), from: .init(p))) }
+    let noVectors = UnsafeBufferPointer<BlockDmaVector>(start: nil, count: 0)
+    let refused: HostedBlockDriver.Map = { _, _, _ in nil }
+    let zero = BlockRequest(
+      id: 1, epoch: 1, lba: 4, blocks: 2, queue: 0, op: .zero,
+      qos: .standard, payload: .init())!
+    XCTAssertEqual(drv.serve(zero, vectors: noVectors, map: refused).status, .ok)
+    let check = page(0xFF)
+    defer { check.deallocate() }
+    XCTAssertTrue(dev.read(4, into: check))
+    XCTAssertTrue(check.allSatisfy { $0 == 0 }, "write-zeroes reads back as zeros")
+    XCTAssertTrue(dev.read(6, into: check))
+    XCTAssertTrue(check.allSatisfy { $0 == 0x5A }, "zeroing stops at its own range")
+    let discard = BlockRequest(
+      id: 2, epoch: 1, lba: 6, blocks: 2, queue: 0, op: .discard,
+      qos: .standard, payload: .init())!
+    XCTAssertEqual(drv.serve(discard, vectors: noVectors, map: refused).status, .ok)
+    XCTAssertTrue(dev.read(7, into: check))
+    XCTAssertTrue(check.allSatisfy { $0 == 0 }, "discarded blocks read back as zeros")
+    let pastEnd = BlockRequest(
+      id: 3, epoch: 1, lba: 30, blocks: 3, queue: 0, op: .zero,
+      qos: .standard, payload: .init())!
+    XCTAssertEqual(
+      drv.serve(pastEnd, vectors: noVectors, map: refused).status, .unsupported)
+  }
+
+  func testReadOnlyMediaRefusesZeroAndDiscard() throws {
+    let path = dir + "/ro.img"
+    _ = try HostedBlockDevice.create(path: path, blocks: 16)
+    let dev = try HostedBlockDevice.open(path: path, readOnly: true)
+    let drv = HostedBlockDriver(device: dev)
+    XCTAssertFalse(drv.limits.discard)
+    XCTAssertFalse(drv.limits.zero)
+    let noVectors = UnsafeBufferPointer<BlockDmaVector>(start: nil, count: 0)
+    let refused: HostedBlockDriver.Map = { _, _, _ in nil }
+    let zero = BlockRequest(
+      id: 1, epoch: 1, lba: 0, blocks: 1, queue: 0, op: .zero,
+      qos: .standard, payload: .init())!
+    XCTAssertEqual(drv.serve(zero, vectors: noVectors, map: refused).status, .unsupported)
+    let discard = BlockRequest(
+      id: 2, epoch: 1, lba: 0, blocks: 1, queue: 0, op: .discard,
+      qos: .standard, payload: .init())!
+    XCTAssertEqual(drv.serve(discard, vectors: noVectors, map: refused).status, .unsupported)
+    let write = BlockRequest(
+      id: 3, epoch: 1, lba: 0, blocks: 1, queue: 0, op: .write,
+      qos: .standard, payload: BlockPayload(list: 0x1000, vectors: 1))!
+    XCTAssertEqual(drv.serve(write, vectors: noVectors, map: refused).status, .unsupported)
+  }
 }
 
 func removeTree(_ path: String) {
