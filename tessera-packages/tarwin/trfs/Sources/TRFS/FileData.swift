@@ -130,13 +130,8 @@ public enum TrfsFileData {
     // of the zeroed range.
     guard offset < size else { return true }
     let zeroEnd = min(end, size)
-    let count = zeroEnd - offset
-    guard count <= UInt64(Int.max) else { return false }
-    return volume.writeRange(
-      file, start: offset, count: Int(count), mergePage: mergePage,
-      fill: { _, page in
-        for index in page.indices { page[index] = 0 }
-      })
+    return volume.zeroRange(
+      file, start: offset, count: zeroEnd - offset, mergePage: mergePage)
   }
 
   /// Read a positional range. The result is short at EOF. An integrity or
