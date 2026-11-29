@@ -3,6 +3,7 @@ import PackageDescription
 
 let package = Package(
   name: "ProbeAnalysis",
+  platforms: [.macOS("26.0")],
   products: [
     .library(name: "ProbeAnalysis", targets: ["ProbeAnalysis"]),
     .library(name: "ProbeFrontend", targets: ["ProbeFrontend"]),
