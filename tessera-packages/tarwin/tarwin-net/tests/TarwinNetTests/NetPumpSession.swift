@@ -141,6 +141,37 @@ final class NetPumpSessionTests: XCTestCase {
     XCTAssertTrue(emitted.flags & 4 != 0)
     XCTAssertTrue(emitted.options.multipath.contains { $0.subtype == 6 })
     XCTAssertEqual(pump.state(of: id), .reset)
+    XCTAssertEqual(pump.sessionConnections(session), [otherId])
+    XCTAssertEqual(pump.sessionInfo(session)?.subflows, 1)
+    XCTAssertNil(pump.sessionFor(connection: id))
+  }
+
+  func testRemovingConnectionDetachesSessionSubflow() {
+    let pump = NetPump(capacity: 4)
+    guard let id = multipathConnection(pump) else { return XCTFail("no connection") }
+    let session = sessionOne(pump, connection: id)
+    pump.remove(id)
+    XCTAssertEqual(pump.sessionInfo(session)?.subflows, 0)
+    XCTAssertTrue(pump.sessionConnections(session).isEmpty)
+    XCTAssertNil(pump.sessionFor(connection: id))
+  }
+
+  func testDuplicateSubflowIdDoesNotReplaceExistingBinding() {
+    let pump = NetPump(capacity: 4)
+    guard let id = multipathConnection(pump) else { return XCTFail("no connection") }
+    let session = sessionOne(pump, connection: id)
+    let path = TcpPath(
+      local: [192, 0, 2, 2], remote: [192, 0, 2, 1], localPort: 0x8145,
+      remotePort: 80, mtu: 1500)!
+    guard let other = TcpConnection(
+      path: path, initialSequence: 2000, receiveBytes: 65536, retries: 3),
+      let otherId = pump.add(other)
+    else { return XCTFail("no second connection") }
+    XCTAssertFalse(pump.attachSubflow(session: session, connection: otherId, subflow: 1, mss: 1000))
+    XCTAssertEqual(pump.sessionConnections(session), [id])
+    XCTAssertNil(pump.sessionFor(connection: otherId))
+    XCTAssertTrue(pump.attachSubflow(session: session, connection: otherId, subflow: 2, mss: 1000))
+    XCTAssertEqual(pump.sessionInfo(session)?.subflows, 2)
   }
 
   func testUnboundConnectionInputDoesNotTouchSessions() {

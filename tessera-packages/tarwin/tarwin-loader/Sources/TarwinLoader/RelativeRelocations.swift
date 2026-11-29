@@ -62,8 +62,10 @@ public struct RelativeCursor {
 
 /// Apply a validated relative table to the exclusive, private memory image
 /// starting at its load bias. `section` must be the same immutable TLD1 bytes
-/// that produced `directory`. The first pass checks every slot, original word
-/// and addition before any write; on false the caller must discard the image.
+/// that produced `directory`, disjoint from `memory`. Whole-image validation
+/// must already have checked destinations and cross-table overlaps. The first
+/// pass checks every slot, original word and addition before any write; on
+/// false the caller must discard the image.
 public func applyRelativeRelocations(
   _ directory: LoaderDirectory, section: UnsafeRawBufferPointer,
   memory: UnsafeMutableRawBufferPointer, imageBase: UInt64
@@ -101,13 +103,17 @@ public func applyRelativeRelocations(
 /// Apply a validated plain authenticated relative table on x64 or RV64. Each valid
 /// slot's original word is the target RVA; the stored result is that RVA plus
 /// the load bias. AArch64 uses process-key signing instead and is refused for
-/// nonempty tables here. Validation and arithmetic complete before any write.
+/// nonempty tables here. `section` must be the immutable TLD1 bytes that
+/// produced `directory`, disjoint from `memory`. Whole-image validation must
+/// already have checked writable destinations and non-overlapping writes.
+/// Validation and arithmetic complete before any write.
 public func applyPlainAuthenticatedRelocations(
   _ directory: LoaderDirectory, section: UnsafeRawBufferPointer,
   memory: UnsafeMutableRawBufferPointer, imageBase: UInt64, machine: UInt16
 ) -> Bool {
   let table = directory[.authenticated]
-  guard table.bytes.upperBound <= section.count, table.bytes.count == Int(table.count) * 12,
+  guard table.bytes.lowerBound >= 0, table.bytes.upperBound <= section.count,
+    table.bytes.count == Int(table.count) * 12,
     machine == ElfMachine.x64 || machine == ElfMachine.rv64 || machine == ElfMachine.aarch64,
     machine != ElfMachine.aarch64 || table.count == 0
   else { return false }
@@ -118,7 +124,7 @@ public func applyPlainAuthenticatedRelocations(
       guard let h = cursor.take(8), let tag = cursor.take(4), WireCursor.functionTag(reader.u32(tag))
       else { return false }
       let slot = reader.u64(h)
-      guard imageContains(UInt64(memory.count), slot, 8) else { return false }
+      guard slot & 7 == 0, imageContains(UInt64(memory.count), slot, 8) else { return false }
       let at = Int(slot)
       let current = UInt64(littleEndian: memory.loadUnaligned(fromByteOffset: at, as: UInt64.self))
       guard current <= UInt64.max - imageBase else { return false }

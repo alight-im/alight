@@ -294,20 +294,17 @@ public struct StreamAssembly: Sendable {
     pendingTools[key]?.json
   }
 
-  /// Parses and closes one pending tool call.
+  /// Parses and closes one pending tool call. Argument text that is not
+  /// valid JSON (usually output cut off by the token limit) does not fail the
+  /// response: the call is kept with empty input and its ``ToolCall/inputError``,
+  /// so the agent answers the model and it can call again.
   ///
   /// - Parameter key: The provider's identifier for this call.
   /// - Returns: A tool-call-end event when the call was open.
-  /// - Throws: AIError.malformed if the accumulated argument text is invalid JSON.
   public mutating func endTool(key: String) throws(AIError) -> [StreamEvent] {
     guard let pending = pendingTools.removeValue(forKey: key) else { return [] }
     pendingToolOrder.removeAll { $0 == key }
-    let data = pending.json.isEmpty ? Data("{}".utf8) : Data(pending.json.utf8)
-    let value: JSONValue
-    do { value = try JSONValue.parse(data) } catch {
-      throw AIError.malformed("Tool arguments were not valid JSON: \(error.localizedDescription)")
-    }
-    let call = ToolCall(id: pending.id, name: pending.name, input: value)
+    let call = ToolCall(id: pending.id, name: pending.name, arguments: pending.json)
     output.append(.call(call))
     return [.toolCallEnd(call)]
   }
