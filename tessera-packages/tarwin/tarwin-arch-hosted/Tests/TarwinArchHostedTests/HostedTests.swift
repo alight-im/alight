@@ -1,3 +1,4 @@
+#if os(macOS)
 import Darwin
 import Dispatch
 import Foundation
@@ -199,3 +200,4 @@ final class HostedTests: XCTestCase {
     } catch {}
   }
 }
+#endif

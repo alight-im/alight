@@ -84,8 +84,9 @@ public struct AddressQueue: ~Copyable {
     sleepers[i].next = -1
   }
 
-  /// load and now are sampled after taking the key lock, never before.
-  /// owner must come from a resolved PI mutex owner, not an unchecked user ID.
+  /// load and now are sampled after taking the key lock, never before. A
+  /// nonzero owner is accepted only when it is exactly the owner encoded in
+  /// the live 32-bit PI word; callers cannot forge another thread's boost.
   public func arm(
     slot: Int, key: WaitAddress, width: UInt32, expected: UInt64,
     deadline: UInt64, owner: UInt64 = 0, load: () -> UInt64?,
@@ -100,6 +101,9 @@ public struct AddressQueue: ~Copyable {
     defer { buckets[b].release() }
     guard let word = load() else { return .fault }
     guard word == expected else { return .badState }
+    if width == 4 && owner != 0 {
+      guard WaitAddress.owner32(word) == owner else { return .invalidArgument }
+    }
     guard deadline == .max || now() < deadline else { return .timeout }
     guard
       sleepers[slot].bucket.compareExchange(

@@ -1,0 +1,199 @@
+#if os(Linux)
+import CHostLinux
+import Foundation
+import Glibc
+
+/// An opaque registration identity, unique within its event queue.
+public struct HostEventToken: Hashable, Sendable {
+  public let rawValue: UInt64
+}
+
+/// A readiness notification; descriptor bytes remain unread.
+public struct HostEvent: Sendable {
+  /// The host mechanism which became ready.
+  public enum Kind: Sendable { case machPort, read, write, processExit, timer }
+  public let token: HostEventToken
+  public let kind: Kind
+  public let data: Int64
+}
+
+/// A concurrent epoll queue with serialized registration and independent waiters.
+public final class HostEventQueue: @unchecked Sendable {
+  private struct Registration {
+    let fd: Int32
+    let events: UInt32
+    let kind: HostEvent.Kind
+    let once: Bool
+    let ownedFD: Bool
+  }
+  private let descriptor: Int32
+  private let lock = NSLock()
+  private var next: UInt64 = 1
+  private var registrations: [HostEventToken: Registration] = [:]
+  private var masks: [Int32: UInt32] = [:]
+
+  /// Creates an empty queue; descriptor exhaustion is reported to the caller.
+  public init() throws {
+    descriptor = thl_epoll_create()
+    guard descriptor >= 0 else { throw HostError("epoll_create", code: errno) }
+  }
+  deinit {
+    for entry in registrations.values where entry.ownedFD { close(entry.fd) }
+    close(descriptor)
+  }
+
+  /// Mach ports do not exist on Linux; registration fails closed.
+  public func registerMachPort(_ port: borrowing HostPort) throws -> HostEventToken {
+    throw HostError("mach port registration unsupported", code: ENOSYS)
+  }
+
+  /// Borrows a descriptor until cancellation; duplicate direction registrations are rejected.
+  public func registerFileDescriptor(_ fd: Int32, write: Bool = false) throws -> HostEventToken {
+    guard fd >= 0 else { throw HostError("descriptor", code: EBADF) }
+    let events = UInt32(write ? THL_EPOLL_OUT : THL_EPOLL_IN) | UInt32(THL_EPOLL_RDHUP)
+    return try addFD(fd, events: events, kind: write ? .write : .read, once: false, ownedFD: false)
+  }
+
+  /// Watches an existing process once through pidfd; register before allowing it to exit.
+  public func registerProcessExit(_ pid: Int32) throws -> HostEventToken {
+    guard pid > 0 else { throw HostError("pid", code: EINVAL) }
+    let fd = thl_pidfd_open(pid)
+    guard fd >= 0 else { throw HostError("pidfd_open", code: errno) }
+    do {
+      return try addFD(fd, events: UInt32(THL_EPOLL_IN), kind: .processExit, once: true, ownedFD: true)
+    } catch {
+      close(fd)
+      throw error
+    }
+  }
+
+  /// Schedules an absolute monotonic deadline; an optional positive interval repeats thereafter.
+  public func registerTimer(deadlineNanos: UInt64, repeatingNanos: UInt64? = nil) throws -> HostEventToken {
+    if let interval = repeatingNanos, interval == 0 || interval > UInt64(Int.max) {
+      throw HostError("timer interval", code: EINVAL)
+    }
+    let fd = thl_timerfd_create()
+    guard fd >= 0 else { throw HostError("timerfd_create", code: errno) }
+    guard thl_timerfd_set_absolute(fd, deadlineNanos, repeatingNanos ?? 0) == 0 else {
+      let code = errno
+      close(fd)
+      throw HostError("timerfd_settime", code: code)
+    }
+    do {
+      return try addFD(fd, events: UInt32(THL_EPOLL_IN), kind: .timer, once: repeatingNanos == nil, ownedFD: true)
+    } catch {
+      close(fd)
+      throw error
+    }
+  }
+
+  /// Removes a registration; cancellation is idempotent, including after a one-shot fires.
+  public func cancel(_ token: HostEventToken) throws {
+    lock.lock()
+    defer { lock.unlock() }
+    guard let entry = registrations[token] else { return }
+    try unregisterLocked(token, entry)
+  }
+
+  /// Waits for up to 64 events; nil blocks, zero polls, and interruptions return an empty batch.
+  public func wait(timeoutNanos: UInt64? = nil) throws -> [HostEvent] {
+    var events = [thl_event](repeating: thl_event(), count: 64)
+    let timeoutMS: Int32
+    if let timeoutNanos {
+      timeoutMS = timeoutNanos == 0 ? 0 : timeoutNanos > UInt64(Int32.max) * 1_000_000
+        ? Int32.max : Int32((timeoutNanos + 999_999) / 1_000_000)
+    } else {
+      timeoutMS = -1
+    }
+    let count = thl_epoll_wait(descriptor, &events, Int32(events.count), timeoutMS)
+    if count < 0 {
+      if errno == EINTR { return [] }
+      throw HostError("epoll wait", code: errno)
+    }
+
+    lock.lock()
+    defer { lock.unlock() }
+    var output: [HostEvent] = []
+    for event in events.prefix(Int(count)) {
+      let fd = Int32(event.user)
+      for (token, entry) in registrations where entry.fd == fd {
+        let hangup = event.events & UInt32(THL_EPOLL_ERR | THL_EPOLL_HUP | THL_EPOLL_RDHUP) != 0
+        guard event.events & entry.events != 0 || hangup else { continue }
+        var data: Int64 = 0
+        switch entry.kind {
+        case .read:
+          var bytes: Int32 = 0
+          if thl_fionread(fd, &bytes) == 0 { data = Int64(bytes) }
+        case .write:
+          data = 1
+        case .processExit, .machPort:
+          data = 0
+        case .timer:
+          var expirations: UInt64 = 0
+          _ = withUnsafeMutablePointer(to: &expirations) {
+            read(fd, $0, MemoryLayout<UInt64>.size)
+          }
+          data = Int64(min(expirations, UInt64(Int64.max)))
+        }
+        if entry.once { try unregisterLocked(token, entry) }
+        output.append(HostEvent(token: token, kind: entry.kind, data: data))
+      }
+    }
+    return output
+  }
+
+  private func addFD(
+    _ fd: Int32, events: UInt32, kind: HostEvent.Kind, once: Bool, ownedFD: Bool
+  ) throws -> HostEventToken {
+    lock.lock()
+    defer { lock.unlock() }
+    guard !registrations.values.contains(where: { $0.fd == fd && $0.kind == kind }) else {
+      throw HostError("duplicate registration", code: EEXIST)
+    }
+    let token = HostEventToken(rawValue: next)
+    next += 1
+    let key = UInt64(UInt(bitPattern: Int(fd)))
+    if let existing = masks[fd] {
+      let combined = existing | events
+      guard thl_epoll_modify(descriptor, fd, combined, key) == 0 else {
+        throw HostError("epoll modify", code: errno)
+      }
+      masks[fd] = combined
+    } else {
+      guard thl_epoll_add(descriptor, fd, events, key) == 0 else {
+        throw HostError("epoll add", code: errno)
+      }
+      masks[fd] = events
+    }
+    registrations[token] = Registration(fd: fd, events: events, kind: kind, once: once, ownedFD: ownedFD)
+    return token
+  }
+
+  private func unregisterLocked(_ token: HostEventToken, _ entry: Registration) throws {
+    registrations.removeValue(forKey: token)
+    guard masks[entry.fd] != nil else {
+      if entry.ownedFD { close(entry.fd) }
+      return
+    }
+    let remaining = registrations.values.reduce(UInt32(0)) { partial, other in
+      other.fd == entry.fd ? partial | other.events : partial
+    }
+    if remaining == 0 {
+      if thl_epoll_delete(descriptor, entry.fd) < 0 && errno != ENOENT && errno != EBADF {
+        registrations[token] = entry
+        throw HostError("epoll delete", code: errno)
+      }
+      masks.removeValue(forKey: entry.fd)
+      if entry.ownedFD { close(entry.fd) }
+    } else {
+      let key = UInt64(UInt(bitPattern: Int(entry.fd)))
+      guard thl_epoll_modify(descriptor, entry.fd, remaining, key) == 0 else {
+        registrations[token] = entry
+        throw HostError("epoll modify", code: errno)
+      }
+      masks[entry.fd] = remaining
+      if entry.ownedFD { close(entry.fd) }
+    }
+  }
+}
+#endif

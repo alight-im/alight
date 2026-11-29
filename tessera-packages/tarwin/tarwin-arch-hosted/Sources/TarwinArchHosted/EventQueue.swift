@@ -1,3 +1,4 @@
+#if os(macOS)
 import CHostDarwin
 import Darwin
 import Foundation
@@ -176,3 +177,4 @@ public final class HostEventQueue: @unchecked Sendable {
     if entry.portSet != 0 { mach_port_mod_refs(mach_task_self_, entry.portSet, MACH_PORT_RIGHT_PORT_SET, -1) }
   }
 }
+#endif
