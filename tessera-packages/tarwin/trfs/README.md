@@ -55,7 +55,7 @@ The kernel supplies a `FileCallMachine`: the completion ports (`IoPorts`), exclu
 
 `TrfsFileData` composes the volume's authenticated page operations into positional contiguous and scatter/gather File-like byte ranges. Writes grow sparsely beyond EOF, merge unaligned edge pages through a caller-owned private 4 KiB page and publish the whole range, contiguous or scatter/gather, under one anchor: a failure before it publishes none of the write, and a write costs two flushes whatever its size. Offset `UInt64.max` is the normative append position and uses the serialized EOF as its atomic reservation. Reads are short only at true EOF; media or integrity damage is never converted into EOF, zeros or a prefix of the failing page. A multi-page read is not one transaction; a multi-page write is.
 
-`File.allocate` is supported without moving EOF: preallocation publishes authenticated zero-page mappings only in holes (one anchor for each contiguous run), while punch-hole and zero-range copy-on-write canonical zeros over the in-file range. TRFS v1 has no interior extent deletion or sector reclamation, so punch-hole is a logical zeroing operation rather than physical reclamation.
+`File.allocate` is supported without moving EOF: preallocation publishes authenticated zero-page mappings only in holes, while punch-hole and zero-range copy-on-write canonical zeros over the in-file range. Every allocate call is one anchor transaction however many holes or pages it covers, so a crash or backend failure exposes the operation whole or not at all. TRFS v1 has no interior extent deletion or sector reclamation, so punch-hole is a logical zeroing operation rather than physical reclamation.
 
 ## Advisory byte-range locks
 

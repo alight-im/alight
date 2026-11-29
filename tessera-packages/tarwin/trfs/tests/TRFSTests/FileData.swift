@@ -321,4 +321,92 @@ final class FileDataTests: XCTestCase {
       volume: &v, file: file, offset: 8192, length: 8192, options: 0, mergePage: merge))
     XCTAssertNotEqual(v.snapshot, before)
   }
+
+  /// A multi-page zeroing request is one publication, not one publication per
+  /// page; a preallocation over holes separated by existing backing is one
+  /// publication, not one per contiguous run. Generation equality is the
+  /// volume's own transaction evidence here.
+  func testAllocateOperationsAreOnePublicationEach() throws {
+    let disk = DataDisk()
+    var v = volume(disk)
+    let zeroed = try XCTUnwrap(v.create(1, name: [105], kind: .file))
+    let payload = Data(repeating: 0x5c, count: 8192)
+    XCTAssertTrue(payload.withUnsafeBytes {
+      TrfsFileData.write(volume: &v, file: zeroed, offset: 0, bytes: $0, mergePage: merge) == 8192
+    })
+    let beforeZero = try XCTUnwrap(v.state?.generation)
+    XCTAssertTrue(TrfsFileData.allocate(
+      volume: &v, file: zeroed, offset: 997, length: 5003,
+      options: TrfsAllocateOptions.zeroRange, mergePage: merge))
+    XCTAssertEqual(v.state?.generation, beforeZero + 1)
+
+    let allocated = try XCTUnwrap(v.create(1, name: [106], kind: .file))
+    let first = Data(repeating: 1, count: 4096)
+    let third = Data(repeating: 3, count: 4096)
+    XCTAssertTrue(first.withUnsafeBytes {
+      TrfsFileData.write(volume: &v, file: allocated, offset: 0, bytes: $0, mergePage: merge) == 4096
+    })
+    XCTAssertTrue(third.withUnsafeBytes {
+      TrfsFileData.write(volume: &v, file: allocated, offset: 8192, bytes: $0, mergePage: merge) == 4096
+    })
+    let beforeAllocate = try XCTUnwrap(v.state?.generation)
+    XCTAssertTrue(TrfsFileData.allocate(
+      volume: &v, file: allocated, offset: 4096, length: 12288, options: 0, mergePage: merge))
+    XCTAssertEqual(v.state?.generation, beforeAllocate + 1)
+
+    switch v.resize(allocated, to: 16_384, limit: 16_384, isUnmapped: { _ in true }) {
+    case .ok: break
+    default: return XCTFail("resize after preallocation failed")
+    }
+    var output = Data(repeating: 0xaa, count: 16_384)
+    XCTAssertTrue(output.withUnsafeMutableBytes {
+      TrfsFileData.read(
+        volume: v, file: allocated, offset: 0, into: $0, mergePage: merge, in: v.snapshot!) == 16_384
+    })
+    XCTAssertTrue(output[0..<4096].allSatisfy { $0 == 1 })
+    XCTAssertTrue(output[4096..<8192].allSatisfy { $0 == 0 })
+    XCTAssertTrue(output[8192..<12288].allSatisfy { $0 == 3 })
+    XCTAssertTrue(output[12288...].allSatisfy { $0 == 0 })
+  }
+
+  /// Inject a failed sector write at every point of a two-page zeroing
+  /// transaction. Recovery may expose the old or the complete new state (the
+  /// latter when the anchor reached media but its answer was lost), never a
+  /// state with only some pages zeroed.
+  func testZeroRangeFailureNeverPublishesAPrefix() throws {
+    let initial = Data((0..<8192).map { UInt8(truncatingIfNeeded: $0 * 37 + 11) })
+    var zeroed = initial
+    zeroed.replaceSubrange(997..<6000, with: repeatElement(0, count: 5003))
+    var sawFailure = false
+
+    for cut in 0..<80 {
+      let disk = DataDisk()
+      var v = volume(disk)
+      let file = try XCTUnwrap(v.create(1, name: [107], kind: .file))
+      XCTAssertTrue(initial.withUnsafeBytes {
+        TrfsFileData.write(volume: &v, file: file, offset: 0, bytes: $0, mergePage: merge) == 8192
+      })
+      disk.successfulWrites = 0
+      disk.failAfterSuccessfulWrites = cut
+      let succeeded = TrfsFileData.allocate(
+        volume: &v, file: file, offset: 997, length: 5003,
+        options: TrfsAllocateOptions.zeroRange, mergePage: merge)
+      sawFailure = sawFailure || !succeeded
+
+      let remountScratch = UnsafeMutableRawBufferPointer.allocate(byteCount: 4096, alignment: 4096)
+      defer { remountScratch.deallocate() }
+      var remounted = TrfsVolume(media: disk, scratch: remountScratch)!
+      XCTAssertTrue(remounted.mount())
+      var output = Data(repeating: 0xaa, count: 8192)
+      XCTAssertTrue(output.withUnsafeMutableBytes {
+        TrfsFileData.read(
+          volume: remounted, file: file, offset: 0, into: $0, mergePage: merge,
+          in: remounted.snapshot!) == 8192
+      })
+      XCTAssertTrue(
+        output == initial || output == zeroed,
+        "cut \(cut) exposed a state that was neither before nor after the whole range")
+    }
+    XCTAssertTrue(sawFailure, "the write-failure ordinals never covered the transaction")
+  }
 }

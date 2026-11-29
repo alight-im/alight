@@ -1406,6 +1406,43 @@ public struct TrfsVolume<M: TrfsMedia>: ~Copyable {
     return commit(head, a, tree)
   }
 
+  /// Allocate every unmapped page in the inclusive page range, skipping pages
+  /// that already have backing. Unlike `allocateZeroPages`, the holes need
+  /// not be contiguous. The whole allocation is one transaction: page blobs,
+  /// page mappings and the terminal inode record are published under one
+  /// anchor. That inode repeats the length unchanged because a transaction's
+  /// index reference belongs on its last record; it is not a size mutation.
+  mutating func allocateZeroPageHoles(_ file: UInt64, first: UInt64, last: UInt64) -> Bool {
+    guard first <= last, let (a, base) = begin(), let size = length(file, in: a.head)
+    else { return false }
+    var head = a.head
+    var tree = base
+    var wrote = false
+    var index = first
+    while true {
+      guard let mapped = pageIsMapped(file, index: index, in: a.head) else { return false }
+      if !mapped {
+        clear()
+        guard let blob = appendPage(p),
+          indexSet(&tree, Self.pageEntry(file, index, blob)),
+          let data = appendBytes(
+            head, tag: 3, id: file, key: index, name: Self.emptyBytes, blob: blob)
+        else { return false }
+        head = data
+        wrote = true
+      }
+      if index == last { break }
+      index += 1
+    }
+    guard wrote else { return true }
+    guard indexSet(&tree, Self.fileEntry(file, length: size)),
+      let inode = appendBytes(
+        head, tag: 2, id: file, value: size, name: Self.emptyBytes, kind: 1, index: tree),
+      commit(inode, a, tree)
+    else { return false }
+    return true
+  }
+
   /// src is private cache memory, disjoint from volume scratch. Bytes past
   /// EOF are always canonical zeros; callers may extend sparsely.
   public mutating func writePage(_ file: UInt64, index: UInt64, bytes: UnsafeRawBufferPointer)

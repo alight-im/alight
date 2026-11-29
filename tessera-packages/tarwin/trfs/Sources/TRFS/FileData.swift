@@ -103,9 +103,8 @@ public enum TrfsFileData {
   /// has no interior extent deletion or space reclamation, so punch-hole and
   /// zero-range both publish canonical zero pages over the live byte range;
   /// preallocation publishes full zero pages only for holes. Existing nonzero
-  /// data is never rewritten by preallocation. Allocation holes are grouped
-  /// into one anchor transaction per contiguous run, while zeroing an existing
-  /// range is page-atomic like other positional writes.
+  /// data is never rewritten by preallocation. Each allocate operation is one
+  /// anchor transaction, however many holes or pages it covers.
   public static func allocate<M: TrfsMedia>(
     volume: inout TrfsVolume<M>, file: UInt64, offset: UInt64, length: UInt64,
     options: UInt32, mergePage: UnsafeMutableRawBufferPointer
@@ -121,54 +120,23 @@ public enum TrfsFileData {
     volume.beginMutation()
     let end = offset + length
     if options == 0 {
-      let first = offset / 4096
-      let last = (end - 1) / 4096
-      var index = first
-      while index <= last {
-        guard let mapped = volume.pageIsMapped(file, index: index, in: root) else { return false }
-        if mapped {
-          if index == last { break }
-          index += 1
-          continue
-        }
-        var count: UInt64 = 1
-        while index + count <= last {
-          guard let nextMapped = volume.pageIsMapped(file, index: index + count, in: root)
-          else { return false }
-          if nextMapped { break }
-          count += 1
-        }
-        guard volume.allocateZeroPages(file, first: index, count: count) else { return false }
-        if index + count > last { break }
-        index += count
-      }
-      return true
+      return volume.allocateZeroPageHoles(file, first: offset / 4096, last: (end - 1) / 4096)
     }
 
     // Punch-hole and zero-range have no bytes to change beyond EOF. The
-    // in-file part is overwritten with zeros while bytes outside the exact
-    // caller range keep their previous contents through the private merge page.
+    // in-file part is one positional range transaction: bytes outside the
+    // exact caller range keep their previous contents through the private
+    // merge page, and a power cut or backend failure cannot expose a prefix
+    // of the zeroed range.
     guard offset < size else { return true }
     let zeroEnd = min(end, size)
-    var position = offset
-    while position < zeroEnd {
-      let index = position / 4096
-      let interior = Int(position % 4096)
-      let count64 = min(UInt64(4096 - interior), zeroEnd - position)
-      let count = Int(count64)
-      guard volume.readPage(file, index: index, in: root, into: mergePage) != nil else {
-        return false
-      }
-      for i in interior..<(interior + count) { mergePage[i] = 0 }
-      let pageStart = index * 4096
-      let valid = Int(min(UInt64(4096), size - pageStart))
-      guard volume.writePage(
-        file, index: index,
-        bytes: UnsafeRawBufferPointer(rebasing: mergePage[..<valid]))
-      else { return false }
-      position += UInt64(count)
-    }
-    return true
+    let count = zeroEnd - offset
+    guard count <= UInt64(Int.max) else { return false }
+    return volume.writeRange(
+      file, start: offset, count: Int(count), mergePage: mergePage,
+      fill: { _, page in
+        for index in page.indices { page[index] = 0 }
+      })
   }
 
   /// Read a positional range. The result is short at EOF. An integrity or
