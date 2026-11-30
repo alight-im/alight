@@ -22,11 +22,16 @@ Files at the top:
   therefore covers every package, giving environmental drift in otherwise
   undisturbed packages a full-matrix verdict that belongs to no push. Runs
   upload the dirty registered release products' Linux binaries as Actions
-  artifacts retained for 30 days; an incremental run does not carry artifacts
-  for packages it did not build. A `.github`-only push uses MeshScale as a
-  smoke input rather than fanning out the full matrix. `release.yml` makes a
-  tagged binary release of one published package on demand, after registered
-  validation, reproducible scratch builds and exact asset verification pass.
+  artifacts retained for 30 days. Products of one package and architecture
+  share a grouped build job and its incremental object tree, while upload
+  still publishes one `<product>-linux-<arch>` artifact per product; an
+  incremental run does not carry artifacts for packages it did not build.
+  A `.github`-only push uses MeshScale as a smoke input rather than fanning
+  out the full matrix. `release.yml` makes a tagged binary release of one
+  published package on demand, after registered validation, reproducible
+  scratch builds and exact asset verification pass. Its checkouts, artifact
+  transfers and idempotent publication step retry once across transient
+  network loss without weakening the exact-tag and asset-set contract.
 - `AGENTS.md`: rules for every agent working here.
 - `README.md`: what is here and how to build it.
 - `RELEASES.md`: the release policy: CI publication gates, Tarwin train
