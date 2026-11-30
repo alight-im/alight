@@ -56,6 +56,22 @@ private struct TestStorageSigner: StoragePointerSigner {
 }
 
 final class LoaderRecordTests: XCTestCase {
+  func testRuntimeTableRejectsReservedIdentifiers() throws {
+    let valid = Records().serialized()
+    let directory = try XCTUnwrap(readRecords(valid))
+    let identifierAt = directory[.runtime].bytes.lowerBound + 8
+    for id: UInt16 in [0x0013, 0x0022, 0x0066, 0x0083, 0x0098, 0x00a1, 0x0863, 0x08e3] {
+      var bytes = valid
+      bytes[identifierAt..<(identifierAt + 2)] = le(UInt64(id), 2)[...]
+      XCTAssertNil(readRecords(bytes), "reserved runtime id \(String(id, radix: 16))")
+    }
+    for id: UInt16 in [0x0001, 0x0065, 0x0082, 0x0170, 0x0182, 0x0097, 0x00a0, 0x0862, 0x08e2, 0xf000] {
+      var bytes = valid
+      bytes[identifierAt..<(identifierAt + 2)] = le(UInt64(id), 2)[...]
+      XCTAssertNotNil(readRecords(bytes), "assigned runtime id \(String(id, radix: 16))")
+    }
+  }
+
   func testRecordReadersRejectWrappingSnapshot() throws {
     let directory = try XCTUnwrap(readRecords(Records().serialized()))
     let wrapping = UnsafeRawBufferPointer(start: UnsafeRawPointer(bitPattern: UInt.max - 3), count: 4096)

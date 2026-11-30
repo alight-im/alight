@@ -153,7 +153,7 @@ struct WireCursor {
           text() != nil, text() != nil
         else { return false }
       case .runtime:
-        guard slot(limit), take(2) != nil else { return false }
+        guard slot(limit), let h = take(2), knownRuntimeIdentifier(reader.u16(h)) else { return false }
       case .dispatch:
         guard slot(limit), let h = take(6), Self.functionTag(reader.u32(h)) else { return false }
         let n = reader.u16(h + 4)
