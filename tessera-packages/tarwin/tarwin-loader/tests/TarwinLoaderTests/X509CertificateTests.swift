@@ -67,6 +67,28 @@ final class X509CertificateTests: XCTestCase {
     XCTAssertNil(time("500101000060Z"))
   }
 
+  private func certificateWithIssuerUniqueID(_ content: [UInt8]) -> [UInt8] {
+    var bytes = der(rootBase64)
+    let item = [0x81, UInt8(content.count)] + content
+    bytes.insert(contentsOf: item, at: 232)
+    for lengthAt in [2, 6] {
+      let length = ((Int(bytes[lengthAt]) << 8) | Int(bytes[lengthAt + 1])) + item.count
+      bytes[lengthAt] = UInt8(length >> 8)
+      bytes[lengthAt + 1] = UInt8(length & 255)
+    }
+    return bytes
+  }
+
+  func testValidatesUniqueIdentifierBitStrings() {
+    certificateWithIssuerUniqueID([0]).withUnsafeBytes { XCTAssertNotNil(X509Certificate($0)) }
+    certificateWithIssuerUniqueID([7, 0x80]).withUnsafeBytes {
+      XCTAssertNotNil(X509Certificate($0))
+    }
+    for content in [[], [8, 0], [7, 0xff]] as [[UInt8]] {
+      certificateWithIssuerUniqueID(content).withUnsafeBytes { XCTAssertNil(X509Certificate($0)) }
+    }
+  }
+
   func testRejectsNonpositiveSerialNumbers() throws {
     var bytes = der(rootBase64)
     bytes[15] = 0

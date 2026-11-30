@@ -595,6 +595,10 @@ final class LoaderRecordTests: XCTestCase {
       bindings[0], ResolvedRuntimeBinding(identifier: 33, address: 0x5678),
     ]))
     XCTAssertFalse(knownRuntimeIdentifier(0x13))
+    XCTAssertFalse(knownRuntimeIdentifier(0x016f))
+    XCTAssertTrue(knownRuntimeIdentifier(0x0170))
+    XCTAssertTrue(knownRuntimeIdentifier(0x0182))
+    XCTAssertFalse(knownRuntimeIdentifier(0x0183))
     XCTAssertFalse(knownRuntimeIdentifier(0x0803))
     XCTAssertTrue(knownRuntimeIdentifier(0x0802))
     XCTAssertTrue(knownRuntimeIdentifier(0x0862))
