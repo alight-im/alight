@@ -70,12 +70,35 @@ private func exceptionFixture() -> [UInt8] {
 }
 
 final class ImageExceptionTablesTests: XCTestCase {
-  private func inspect(_ file: [UInt8]) -> ImageExceptionTables? {
+  private func inspect(_ file: [UInt8], machine: UInt16 = ElfMachine.x64) -> ImageExceptionTables? {
     file.withUnsafeBytes { bytes in
       let image = InspectedImage(
         entry: 0x10, notes: ImageNotes(), programHeaders: 64..<176, loaderRecords: nil)
-      return inspectImageExceptionTables(image, file: bytes, machine: ElfMachine.x64)
+      return inspectImageExceptionTables(image, file: bytes, machine: machine)
     }
+  }
+
+  private func rv64TrapFixture(code: UInt16) -> [UInt8] {
+    var file = exceptionFixture()
+    file[18] = UInt8(ElfMachine.rv64)
+    file[19] = 0
+    func put32(_ value: UInt32, _ at: Int) {
+      for i in 0..<4 { file[at + i] = UInt8(truncatingIfNeeded: value >> (8 * i)) }
+    }
+    for i in 0x1008..<0x1018 { file[i] = 0 }
+    if code < 2048 {
+      put32(UInt32(code) << 20 | 0x293, 0x100c)
+    } else {
+      let c = UInt32(code)
+      let high = (c + 0x800) >> 12
+      let low = c &- (high << 12)
+      put32(high << 12 | 0x2b7, 0x1008)
+      put32((low & 0xfff) << 20 | 5 << 15 | 0x29b, 0x100c)
+    }
+    put32(0x0010_0073, 0x1010)
+    file[0x2008] = UInt8(truncatingIfNeeded: code)
+    file[0x2009] = UInt8(truncatingIfNeeded: code >> 8)
+    return file
   }
 
   func testDiscoversValidatedTrapAndPairedUnwindTables() throws {
@@ -90,6 +113,20 @@ final class ImageExceptionTablesTests: XCTestCase {
     XCTAssertEqual(entry.offset, 0x10)
     XCTAssertEqual(entry.code, 0x4321)
     XCTAssertNil(cursor.next())
+  }
+
+  func testValidatesRV64TrapCodeSequence() throws {
+    for code: UInt16 in [0x321, 0x4321, 0x4800] {
+      let tables = try XCTUnwrap(inspect(rv64TrapFixture(code: code), machine: ElfMachine.rv64))
+      var cursor = try XCTUnwrap(tables.trap)
+      XCTAssertEqual(cursor.next()?.code, code)
+    }
+    var small = rv64TrapFixture(code: 0x321)
+    small[0x100e] ^= 1
+    XCTAssertNil(inspect(small, machine: ElfMachine.rv64))
+    var large = rv64TrapFixture(code: 0x4321)
+    large[0x100c] ^= 1
+    XCTAssertNil(inspect(large, machine: ElfMachine.rv64))
   }
 
   func testRejectsWrongTrapBytesAndMalformedEntryPadding() {
