@@ -10,8 +10,6 @@ public struct FirmwareProcessor {
   public internal(set) var sstcFrequency: UInt32? = nil
   public internal(set) var usesPSCI = false
   public internal(set) var supervisorAIA = false
-  /// Tarwin §32's architectural firmware-inventory bound.
-  public static let maximumCount = 4096
   public static var empty: Self { .init(hardwareID: 0, acpiUID: nil) }
 }
 
@@ -21,7 +19,7 @@ private struct StagedCPUs {
   var count = 0
 
   mutating func append(_ id: UInt64, uid: UInt32?) -> Bool {
-    guard count < storage.count, count < FirmwareProcessor.maximumCount else { return false }
+    guard count < storage.count else { return false }
     switch family {
     case .arm64: guard id & ~UInt64(0xff00_ffffff) == 0 else { return false }
     case .x64: guard id < UInt32.max else { return false }
@@ -37,24 +35,14 @@ private struct StagedCPUs {
   }
 }
 
-private func validProcessorScratch(_ storage: UnsafeMutableBufferPointer<FirmwareProcessor>) -> Bool {
-  guard let base = storage.baseAddress, storage.count > 0,
-    storage.count <= Int.max / MemoryLayout<FirmwareProcessor>.stride else { return false }
-  let start = UInt(bitPattern: base)
-  return start % UInt(MemoryLayout<FirmwareProcessor>.alignment) == 0
-    && UInt(storage.count * MemoryLayout<FirmwareProcessor>.stride) <= UInt.max - start
-}
-
 /// ACPI MADT (signature APIC). Counts firmware-enabled processors only; an
 /// online-capable but disabled processor is not an already usable CPU.
-/// The caller provides private scratch disjoint from the source and discards
-/// all records on failure.
+/// The caller provides private scratch and discards all records on failure.
 public func madtProcessors<S: ByteSource>(
   _ s: S, family: ProcessorFamily,
   into storage: UnsafeMutableBufferPointer<FirmwareProcessor>
 ) -> Int? {
-  guard validProcessorScratch(storage), s.byteCount() >= 44,
-    little(s, at: 0, bytes: 4) == 0x4349_5041 else { return nil }
+  guard s.byteCount() >= 44, little(s, at: 0, bytes: 4) == 0x4349_5041 else { return nil }
   let end = little(s, at: 4, bytes: 4)
   guard end >= 44, end <= s.byteCount() else { return nil }
   var sum: UInt8 = 0
@@ -113,13 +101,11 @@ func matches<S: ByteSource>(
 
 /// DTSpec /cpus: one complete reg tuple per enabled CPU. Non-CPU children
 /// (cpu-map, idle-states, caches) and subnodes of a CPU never create a CPU.
-/// The caller provides private scratch disjoint from the source and discards
-/// all records on failure.
 public func treeProcessors<S: ByteSource>(
   _ s: S, family: ProcessorFamily,
   into storage: UnsafeMutableBufferPointer<FirmwareProcessor>
 ) -> Int? {
-  guard family != .x64, validProcessorScratch(storage) else { return nil }
+  guard family != .x64 else { return nil }
   var cpus = StagedCPUs(family: family, storage: storage)
   var c = openTree(s)
   var parent = false

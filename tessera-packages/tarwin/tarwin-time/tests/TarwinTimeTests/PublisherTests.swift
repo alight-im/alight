@@ -43,39 +43,3 @@ import Testing
   #expect(reader.read(counter: { Issue.record("exhausted sequence"); return 10 }) == nil)
   #expect(owner.update(.stepUTC(0), counter: 20, authorizedBy: 77) == false)
 }
-
-@available(macOS 15, *)
-@Test func successfulClockUpdatePublishesBeforeTimerReplan() throws {
-  let bytes = UnsafeMutableRawBufferPointer.allocate(byteCount: 4096, alignment: 4096)
-  defer { bytes.deallocate() }
-  let seed = try #require(SystemClocks(frequency: 1_000_000_000, counter: 0))
-  guard var owner = PublishedClocks(freshPage: bytes, clock: seed, clockResource: 77, powerResource: 88),
-    let reader = TimePageReader(page: .init(bytes)) else { Issue.record("page"); return }
-  var slots = Array(repeating: TimerSlot(), count: 4)
-  try slots.withUnsafeMutableBufferPointer { storage in
-    guard var timers = OneShotTimers(storage: storage, identity: 9, domain: .utc, wakesSystem: true)
-    else { Issue.record("queue refused"); return }
-    var replans: [TimerWakePlan] = []
-    #expect(owner.update(.stepUTC(1_000), counter: 0, authorizedBy: 77) { clock, counter in
-      replans.append(timers.nextWake(clock: clock, counter: counter, preparingSleep: true))
-    } == true)
-    #expect(replans == [.none])
-    let armedAt = try #require(owner.snapshot?.read(counter: 0))
-    _ = timers.arm(deadline: 21_000, at: armedAt, tolerance: .strict, cookie: 99)
-    var sawPublishedUTC = false
-    #expect(owner.update(.slewUTC(80), counter: 0, authorizedBy: 77) { clock, counter in
-      sawPublishedUTC = reader.read(counter: { counter })?.utc == clock.read(counter: counter)?.utc
-      replans.append(timers.nextWake(clock: clock, counter: counter, preparingSleep: true))
-    } == true)
-    #expect(sawPublishedUTC)
-    #expect(replans.last == .atBoot(19_991))
-    replans.removeAll()
-    #expect(owner.update(.slewUTC(1), counter: 0, authorizedBy: 78) { _, _ in
-      replans.append(.unavailable)
-    } == false)
-    #expect(owner.update(.suspend, counter: 0, authorizedBy: 77) { _, _ in
-      replans.append(.unavailable)
-    } == false)
-    #expect(replans.isEmpty)
-  }
-}

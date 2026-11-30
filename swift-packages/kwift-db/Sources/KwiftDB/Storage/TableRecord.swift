@@ -11,11 +11,11 @@ internal struct TableRecord: Sendable, Equatable {
 
   /// Whether this table's inclusive key range contains `key`.
   func covers(_ key: [UInt8]) -> Bool {
-    !key.lexicographicallyPrecedes(smallest) && !largest.lexicographicallyPrecedes(key)
+    !KeyOrder.precedes(key, smallest) && !KeyOrder.precedes(largest, key)
   }
 
   /// Whether this table intersects an inclusive key range.
   func overlaps(_ lower: [UInt8], _ upper: [UInt8]) -> Bool {
-    !upper.lexicographicallyPrecedes(smallest) && !largest.lexicographicallyPrecedes(lower)
+    !KeyOrder.precedes(upper, smallest) && !KeyOrder.precedes(largest, lower)
   }
 }

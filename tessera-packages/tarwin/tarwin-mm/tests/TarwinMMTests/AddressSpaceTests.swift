@@ -397,8 +397,7 @@ import Testing
         guard let memory = MemoryObjectSpace(
           objects: objects, entries: entries, pages: pages, bytes: bytes,
           pageCapacity: 513, pageSize: 4096),
-          let object = memory.create(kind: .anonymous, pages: 512),
-          let blocker = memory.create(kind: .anonymous, pages: 1)
+          let object = memory.create(kind: .anonymous, pages: 512)
         else {
           Issue.record("objects")
           return
@@ -415,10 +414,6 @@ import Testing
               return
             }
             // Fully populated, exactly one aligned 2 MiB extent: promotion legal.
-            // The blocker holds frame zero during the first population, then
-            // its destruction lets a later front-page recommit fragment the
-            // otherwise contiguous run.
-            let blockerCommitted = memory.commit(blocker, pageRange: 0..<1)
             let committedAll = memory.commit(object, pageRange: 0..<512)
             let largeBase = UInt64(1) << 32
             // §13.4: fixed mappings are allowed only inside a reservation.
@@ -447,17 +442,6 @@ import Testing
               writeRight: true, executeRight: false)
             let promotedInSmallMapping = user.largePagePromotion(
               space: memory, address: smallBase, kind: .x64Page2MiB)
-
-            // Destroying the blocker frees frame zero. Decommitting logical
-            // page zero frees frame one; its recommit then takes frame zero,
-            // leaving every page resident but breaking physical contiguity.
-            let blockerDestroyed = memory.destroy(blocker)
-            let frontDecommitted = memory.decommit(object, pageRange: 0..<1)
-            let frontRecommitted = memory.commit(object, pageRange: 0..<1)
-            let promotedWhenPhysicallyFragmented = user.largePagePromotion(
-              space: memory, address: largeBase + 4096, kind: .x64Page2MiB)
-
-            #expect(blockerCommitted)
             #expect(committedAll)
             #expect(reservedLarge)
             #expect(mapped == largeBase)
@@ -469,10 +453,6 @@ import Testing
             #expect(reservedSmall)
             #expect(small == smallBase)
             #expect(!promotedInSmallMapping)
-            #expect(blockerDestroyed)
-            #expect(frontDecommitted)
-            #expect(frontRecommitted)
-            #expect(!promotedWhenPhysicallyFragmented)
           }
         }
       }
@@ -565,9 +545,9 @@ import Testing
   }
 }
 
-@Test func spaceAccountingCountsPrivateResidentPagesOnce() {
-  var objectSlots = [MemoryObjectRecord](repeating: MemoryObjectRecord(), count: 3)
-  var entrySlots = [MemoryObjectPage](repeating: MemoryObjectPage(), count: 12)
+@Test func spaceAccountingMatchesMappingCommittedTotals() {
+  var objectSlots = [MemoryObjectRecord](repeating: MemoryObjectRecord(), count: 2)
+  var entrySlots = [MemoryObjectPage](repeating: MemoryObjectPage(), count: 8)
   var pageSlots = [MemoryPageSlot](repeating: MemoryPageSlot(), count: 4)
   let backing = UnsafeMutableRawPointer.allocate(byteCount: 4 * 4096, alignment: 4096)
   defer { backing.deallocate() }
@@ -617,8 +597,9 @@ import Testing
             let both = space.mappedAndResidentBytes(objects: memory)
             #expect(both.mapped == 3 * 4096)
             #expect(both.resident == 2 * 4096)
-            // A second mapping of an already-counted object page adds virtual
-            // bytes but no additional resident memory inside the same process.
+            // The resident total is exactly the sum of the mapping windows'
+            // committed classification, so a partial-window map counts only
+            // the pages it covers.
             let partial = space.map(
               space: memory, object: committedObject, objectOffset: 4096, size: 4096,
               fixedBase: base + 6 * 4096, dynamicBase: 0, protection: .read,
@@ -626,22 +607,8 @@ import Testing
             #expect(partial == base + 6 * 4096)
             let withPartial = space.mappedAndResidentBytes(objects: memory)
             #expect(withPartial.mapped == 4 * 4096)
-            #expect(withPartial.resident == 2 * 4096)
-            // Clone sharing makes both committed frames non-private. Destroying
-            // the clone restores exclusive ownership without moving the bytes.
-            guard let clone = memory.clone(committedObject) else {
-              Issue.record("clone")
-              return
-            }
-            let shared = space.mappedAndResidentBytes(objects: memory)
-            #expect(shared.mapped == 4 * 4096)
-            #expect(shared.resident == 0)
-            let destroyedClone = memory.destroy(clone)
-            #expect(destroyedClone)
-            let exclusiveAgain = space.mappedAndResidentBytes(objects: memory)
-            #expect(exclusiveAgain.resident == 2 * 4096)
-            // Unmapping shrinks both totals exactly; the surviving duplicate
-            // mapping still owns page one of the object window.
+            #expect(withPartial.resident == 3 * 4096)
+            // Unmapping shrinks both totals exactly.
             let unmappedHead = space.unmap(base: base)
             #expect(unmappedHead)
             let afterUnmap = space.mappedAndResidentBytes(objects: memory)

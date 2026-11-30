@@ -4,18 +4,9 @@ import TarwinNetWire
 public struct TxPacket {
   public let process: UInt64, flow: UInt64, memory: UInt64, offset: UInt64, bytes: UInt32
   public let notBefore: UInt64, background: Bool
-  /// Hardware action requests (§21.4), carried into the ring descriptor at
-  /// publish. Zero means software-always behavior, exactly as before
-  /// offload metadata existed.
-  public let offloads: UInt32, segmentSize: UInt32
-  /// Zero is a contiguous frame at memory+offset. Nonzero means memory+offset
-  /// names the pinned scatter-vector list instead; bytes remains the whole
-  /// frame and the pin covers scatterVectors × 16 list bytes.
-  public let scatterVectors: UInt32
   public init(
     process: UInt64, flow: UInt64, memory: UInt64, offset: UInt64, bytes: UInt32,
-    notBefore: UInt64, background: Bool, offloads: UInt32 = 0, segmentSize: UInt32 = 0,
-    scatterVectors: UInt32 = 0
+    notBefore: UInt64, background: Bool
   ) {
     self.process = process
     self.flow = flow
@@ -24,9 +15,6 @@ public struct TxPacket {
     self.bytes = bytes
     self.notBefore = notBefore
     self.background = background
-    self.offloads = offloads
-    self.segmentSize = segmentSize
-    self.scatterVectors = scatterVectors
   }
 }
 public struct TxSlot {
@@ -62,14 +50,7 @@ public struct InterfaceTxQueue: ~Copyable {
     _ p: TxPacket, allowed: (UInt64, UInt64) -> Bool,
     pin: (UInt64, UInt64, UInt64, UInt32) -> UInt64
   ) -> UInt64 {
-    // An unsatisfiable offload shape must never occupy a queue slot: the
-    // wire record could not encode it, so it would wedge its flow forever.
-    let pinnedBytes = p.scatterVectors == 0 ? UInt64(p.bytes) : UInt64(p.scatterVectors) * 16
-    let scatterValid =
-      p.scatterVectors == 0
-      || (p.scatterVectors <= 65_536 && p.offset % 8 == 0 && pinnedBytes - 1 <= .max - p.offset)
     guard phase != .removed, p.process != 0, p.flow != 0, p.memory != 0, p.bytes != 0,
-      netFrameOffloadsValid(p.offloads, p.segmentSize), scatterValid,
       p.offset <= .max - UInt64(p.bytes - 1), issued < .max, allowed(p.process, p.flow),
       let i = packets.indices.first(where: { packets[$0].key == 0 }),
       let f = flows.indices.first(where: {
@@ -77,7 +58,7 @@ public struct InterfaceTxQueue: ~Copyable {
       })
         ?? flows.indices.first(where: { flows[$0].id == 0 })
     else { return 0 }
-    let token = pin(p.process, p.memory, p.offset, UInt32(pinnedBytes))
+    let token = pin(p.process, p.memory, p.offset, p.bytes)
     guard token != 0 else { return 0 }
     issued += 1
     flows[f].process = p.process
@@ -142,21 +123,10 @@ public struct InterfaceTxQueue: ~Copyable {
     iova: (UInt64, UInt64, UInt64, UInt32) -> UInt64?, ring: inout RingEndpoint
   ) -> RingStep? {
     var step: RingStep?
-    // The slot still owns its request while publish runs: dispatch only
-    // unlinks after a successful transfer. Read through a copied buffer
-    // pointer so the closure does not overlap the mutating self access.
-    let slotBuffer = packets
     _ = dispatch(wireQueue: queue, now: now, congested: congested) { e, key, pin, n in
-      let slot = slotBuffer.indices.first { slotBuffer[$0].key == key }
-      let vectors = slot.map { slotBuffer[$0].request?.scatterVectors ?? 0 } ?? 0
-      let mappedBytes = vectors == 0 ? n : UInt32(vectors * 16)
-      guard let address = iova(e, key, pin, mappedBytes),
+      guard let address = iova(e, key, pin, n),
         let f = NetFrame(
-          direction: .transmit, queue: queue, id: key, epoch: e,
-          iova: vectors == 0 ? address : 0, bytes: n,
-          offloads: slot.map { slotBuffer[$0].request?.offloads ?? 0 } ?? 0,
-          segmentSize: slot.map { slotBuffer[$0].request?.segmentSize ?? 0 } ?? 0,
-          scatterList: vectors == 0 ? 0 : address, scatterVectors: vectors)
+          direction: .transmit, queue: queue, id: key, epoch: e, iova: address, bytes: n)
       else { return false }
       let result = ring.push(f.record())
       step = result

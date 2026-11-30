@@ -70,7 +70,7 @@ public struct LoadSegment {
     if page == 0 || alignment < page || (alignment & (alignment - 1)) != 0 { return false }
     if fileOffset % page != 0 || virtualAddress % page != 0 { return false }
     if (virtualAddress % alignment) != (fileOffset % alignment) { return false }
-    if flags & ~0x7 != 0 || (flags & 3) == 3 || fileBytes > memoryBytes { return false }
+    if (flags & 3) == 3 || fileBytes > memoryBytes { return false }
     return imageContains(fileSize, fileOffset, fileBytes)
       && imageContains(addressLimit, virtualAddress, memoryBytes)
   }

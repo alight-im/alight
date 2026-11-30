@@ -4,7 +4,6 @@ public enum ExtendedVectorUnit: UInt8, Equatable, Sendable {
 
 public enum ExtendedFirstUse: Equatable, Sendable {
   case trapOnceAndEnable
-  case trapOnceAndEnableXFD
   case alreadyEnabled
   case unsupported
 }
@@ -63,7 +62,7 @@ public struct ThreadRuntimeState: Equatable, Sendable {
     case .sme: smeEnabled = true
     case .amx: amxEnabled = true
     }
-    return unit == .amx ? .trapOnceAndEnableXFD : .trapOnceAndEnable
+    return .trapOnceAndEnable
   }
 
   /// The architecture must copy the exact mask returned here at every switch.

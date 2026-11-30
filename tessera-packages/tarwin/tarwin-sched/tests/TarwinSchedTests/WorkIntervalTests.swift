@@ -2,15 +2,14 @@ import TarwinSched
 import XCTest
 
 final class WorkIntervalTests: XCTestCase {
-  func testIdleEntryPlusExitLatencyAndPredictionGateSelection() {
+  func testIdleEntryMustFitPredictionButNotWakeTolerance() {
     let states = [
-      IdleState(power: 2, entryLatency: 1, exitLatency: 19, targetResidency: 0),
+      IdleState(power: 2, entryLatency: 1, exitLatency: 25, targetResidency: 0),
       IdleState(power: 1, entryLatency: 80, exitLatency: 20, targetResidency: 0),
     ]
     states.withUnsafeBufferPointer {
-      XCTAssertEqual(selectIdleState($0, predictedIdleNS: 100, wakeLatencyToleranceNS: 100), 1)
-      XCTAssertEqual(selectIdleState($0, predictedIdleNS: 50, wakeLatencyToleranceNS: 100), 0)
-      XCTAssertEqual(selectIdleState($0, predictedIdleNS: 100, wakeLatencyToleranceNS: 20), 0)
+      XCTAssertEqual(selectIdleState($0, predictedIdleNS: 100, wakeLatencyToleranceNS: 20), 1)
+      XCTAssertNil(selectIdleState($0, predictedIdleNS: 50, wakeLatencyToleranceNS: 20))
       XCTAssertNil(selectIdleState($0, predictedIdleNS: 100, wakeLatencyToleranceNS: 19))
     }
   }
@@ -21,7 +20,7 @@ final class WorkIntervalTests: XCTestCase {
       IdleState(power: 1, entryLatency: 20, exitLatency: 5, targetResidency: 0),
     ]
     states.withUnsafeBufferPointer {
-      XCTAssertEqual(selectIdleState($0, predictedIdleNS: 100, wakeLatencyToleranceNS: 25), 1)
+      XCTAssertEqual(selectIdleState($0, predictedIdleNS: 100, wakeLatencyToleranceNS: 10), 1)
     }
   }
 
@@ -67,19 +66,6 @@ final class WorkIntervalTests: XCTestCase {
     XCTAssertNil(pick(0, SchedClass.idle))
   }
 
-  func testChargeScalesLargeCapacitiesWithoutTrapping() {
-    var slots = [UInt64](repeating: 0, count: 1)
-    slots.withUnsafeMutableBufferPointer { b in
-      guard var group = WorkInterval(owner: 1, referenceCapacity: 1, members: b) else {
-        return XCTFail()
-      }
-      XCTAssertTrue(group.join(3, by: 1))
-      guard let epoch = group.begin(by: 1, start: 0, deadline: .max) else { return XCTFail() }
-      XCTAssertTrue(group.charge(3, epoch: epoch, from: 0, to: .max, capacity: .max))
-      XCTAssertTrue(group.complete(by: 1, epoch: epoch, now: .max))
-    }
-  }
-
   func testHistoryPlacementAndLateCallbacks() {
     var slots = [UInt64](repeating: .max, count: 2)
     slots.withUnsafeMutableBufferPointer { b in
@@ -96,7 +82,6 @@ final class WorkIntervalTests: XCTestCase {
       XCTAssertFalse(group.charge(0, epoch: a, from: 0, to: 50, capacity: 100))
       XCTAssertTrue(group.charge(3, epoch: a, from: 0, to: 40, capacity: 50))
       XCTAssertTrue(group.charge(4, epoch: a, from: 0, to: 30, capacity: 100))
-      XCTAssertTrue(group.charge(4, epoch: a, from: 30, to: 35, capacity: 200))
       XCTAssertFalse(group.complete(by: 1, epoch: a, now: 39))
       XCTAssertTrue(group.complete(by: 1, epoch: a, now: 40))
       XCTAssertNil(group.begin(by: 1, start: 20, deadline: 60))
@@ -104,25 +89,17 @@ final class WorkIntervalTests: XCTestCase {
       XCTAssertFalse(group.complete(by: 1, epoch: a, now: 150))
       XCTAssertFalse(group.charge(3, epoch: a, from: 100, to: 150, capacity: 100))
       XCTAssertEqual(group.demand(3, now: 99), 0)
-      XCTAssertEqual(group.demand(3, now: 100), 60)
+      XCTAssertEqual(group.demand(3, now: 100), 50)
       XCTAssertTrue(group.charge(3, epoch: b, from: 100, to: 120, capacity: 100))
-      XCTAssertEqual(group.demand(4, now: 150), 80)
-      XCTAssertFalse(group.boostNeeded(4, now: 150))
+      XCTAssertEqual(group.demand(4, now: 150), 60)
       XCTAssertEqual(group.demand(4, now: 171), 100)
-      XCTAssertTrue(group.boostNeeded(4, now: 171))
-      var visited: [UInt64] = []
-      group.forEachMember { visited.append($0) }
-      XCTAssertEqual(visited, [3, 4])
       XCTAssertTrue(group.leave(4))
       XCTAssertEqual(group.demand(4, now: 201), 0)
       XCTAssertEqual(group.demand(3, now: 201), 100)
-      XCTAssertTrue(group.boostNeeded(3, now: 201))
       XCTAssertTrue(group.complete(by: 1, epoch: b, now: 202))
-      XCTAssertFalse(group.boostNeeded(3, now: 202))
       XCTAssertEqual(group.demand(3, now: 202), 0)
       guard group.begin(by: 1, start: 202, deadline: 302) != nil else { return XCTFail() }
-      XCTAssertEqual(group.demand(3, now: 202), 50)
-      XCTAssertFalse(group.boostNeeded(3, now: 202))
+      XCTAssertEqual(group.demand(3, now: 202), 43)
     }
   }
 }

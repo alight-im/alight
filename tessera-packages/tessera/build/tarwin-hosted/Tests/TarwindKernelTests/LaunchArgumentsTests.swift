@@ -215,7 +215,7 @@ final class LaunchArgumentsTests: XCTestCase {
     try kernel.state.lock.withLock {
       let record = kernel.state.processes[process]!
       let header = try XCTUnwrap(kernel.state.createMemoryObject(
-        bytes: contents, ownerJob: record.execution.pointee.job.id))
+        bytes: contents, owner: process, ownerJob: record.execution.pointee.job.id))
       let koid = header.pointee.koid
       let back = try XCTUnwrap(kernel.state.readMemoryObjectBytes(koid: koid))
       // Page-rounded, zero-padded: the content prefix is exact, the rest zero.

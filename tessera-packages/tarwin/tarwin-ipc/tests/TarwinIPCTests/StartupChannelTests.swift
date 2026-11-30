@@ -83,12 +83,12 @@ final class StartupChannelTests: XCTestCase {
         }
       }
     }
-    // Kernel startup assembly moves already narrowed launcher authority;
-    // unlike a user Channel.write it does not require Transfer on that grant.
-    guard case .installed(let pass) = staging.install(.init(heads), rights: 256)
+    guard case .installed(let denied) = staging.install(.init(heads), rights: 256),
+      case .installed(let pass) = staging.install(.init(heads), rights: 258)
     else { return XCTFail() }
+    XCTAssertNil(install([13], [denied]))
     XCTAssertEqual(p.withHandles(tree: tree) { $0.count }, 0)
-    XCTAssertEqual(staging.count, 1)
+    XCTAssertEqual(staging.count, 2)
     guard let token = install([13], [pass]),
       let name = pair.entryName(token, child: p, tree: tree, initialMap: 0x4000)
     else { return XCTFail() }
@@ -98,8 +98,10 @@ final class StartupChannelTests: XCTestCase {
     // Even an identical local integer bound to the same endpoint in a
     // sibling table cannot authorize a frame for that sibling.
     guard
+      case .installed(let first)? = other.withHandles(
+        tree: tree, { $0.install(.init(heads + 4), rights: 4) }),
       case .installed(let same)? = other.withHandles(
-        tree: tree, { $0.install(.init(heads + 4), rights: 4) })
+        tree: tree, { $0.derive(first, rights: 4, duplicate: false) })
     else { return XCTFail() }
     XCTAssertEqual(name, same)
     XCTAssertNil(pair.entryName(token, child: other, tree: tree, initialMap: 0x4000))

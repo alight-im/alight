@@ -44,17 +44,9 @@ final class HostedTaskInstance {
   var exitState: ExitState = .running
   var faultPending = false
 
-  convenience init(task: SpawnedTask, onTransportFailure: @escaping (TaskTransportError) -> Void) throws {
-    try self.init(
-      task: task,
-      mappings: HostedTaskCommandMappings(task: task, onTransportFailure: onTransportFailure))
-  }
-
-  /// Test harnesses can substitute the command exchange while preserving the
-  /// same task/address-space ownership shape. Production uses the task seam above.
-  init(task: SpawnedTask, mappings: HostedTaskCommandMappings) throws {
+  init(task: SpawnedTask, onTransportFailure: @escaping (TaskTransportError) -> Void) throws {
     self.task = task
-    self.mappings = mappings
+    mappings = HostedTaskCommandMappings(task: task, onTransportFailure: onTransportFailure)
     space = try HostedAddressSpace(
       window: TaskWindow.base..<TaskGatePage.address, task: mappings)
   }
@@ -320,7 +312,7 @@ extension CallContext: ThreadSpawnContext {
       unwindExecutionObject()
       return .quotaExceeded
     }
-    let oldFootprint = state.exactFootprint(of: process)
+    let oldFootprint = hosted.space.footprint
     guard mappedBytes <= UInt64.max - oldFootprint,
       state.jobTree.pointee.resizeFootprint(
         process.execution.pointee.member, to: oldFootprint + mappedBytes)

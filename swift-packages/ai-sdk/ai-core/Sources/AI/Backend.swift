@@ -46,6 +46,22 @@ public protocol AIBackend: Sendable {
   /// - Throws: An AIError when the event contains a provider or decoding error.
   func decodeEvent(_ event: ServerSentEvent, assembly: inout StreamAssembly) throws -> [StreamEvent]
 
+  /// How the service frames a streamed response: server-sent events (the
+  /// default) or length-prefixed envelopes (Connect's streaming RPCs).
+  var streamFraming: StreamFraming { get }
+
+  /// Decodes one length-prefixed envelope of a stream whose framing is
+  /// `.lengthPrefixedEnvelopes`, and updates the in-progress response.
+  ///
+  /// The default implementation throws `AIError.unsupportedCapability`.
+  ///
+  /// - Parameters:
+  ///   - envelope: One envelope: its flags byte and its payload.
+  ///   - assembly: Mutable state shared across this response's envelopes.
+  /// - Returns: Zero or more canonical stream events.
+  /// - Throws: An AIError when the envelope carries a provider or decoding error.
+  func decodeEnvelope(_ envelope: StreamEnvelope, assembly: inout StreamAssembly) throws -> [StreamEvent]
+
   /// Encodes the request that fetches one page of the service's model list.
   ///
   /// The default implementation throws `AIError.unsupportedCapability`.
@@ -68,6 +84,14 @@ public protocol AIBackend: Sendable {
 }
 
 extension AIBackend {
+  /// Server-sent events, the framing of most services.
+  public var streamFraming: StreamFraming { .serverSentEvents }
+
+  /// Reports that this backend does not stream envelopes.
+  public func decodeEnvelope(_ envelope: StreamEnvelope, assembly: inout StreamAssembly) throws -> [StreamEvent] {
+    throw AIError.unsupportedCapability("length-prefixed stream envelopes")
+  }
+
   /// Reports that this backend cannot list models.
   public func listModelsRequest(after cursor: String?) throws -> URLRequest {
     throw AIError.unsupportedCapability("model listing")
@@ -254,6 +278,10 @@ public struct StreamAssembly: Sendable {
     if let source { part.source = source }
     output[index] = .reasoning(part)
   }
+
+  /// The key of the most recently opened pending tool call, for protocols
+  /// whose later argument fragments omit the call's identifier.
+  public var latestToolKey: String? { pendingToolOrder.last }
 
   /// Opens or updates a pending tool call.
   ///

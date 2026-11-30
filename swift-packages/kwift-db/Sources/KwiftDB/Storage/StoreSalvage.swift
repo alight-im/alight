@@ -105,13 +105,13 @@ extension Store {
         number: "\(record.number)", level: record.level, blocks: recovered.blocks + lost.count,
         filterFailure: nil, lost: lost, indexFailure: "\(error)"))
     }
-    var cache = KeptBlocks()
+    let cache = KeptBlocks()
     var entries: [Entry] = []
     var lost: [LostBlock] = []
     do {
       for block in 0..<table.blockCount {
         do {
-          entries.append(contentsOf: try table.entries(inBlock: block, cache: &cache))
+          entries.append(contentsOf: try table.entries(inBlock: block, cache: cache))
         } catch let error as KwiftDBError {
           guard case .corruptStorage = error else { throw error }
           lost.append(lostBlock(block, of: table, reason: "\(error)"))

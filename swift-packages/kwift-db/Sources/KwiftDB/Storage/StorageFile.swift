@@ -5,11 +5,17 @@ import Foundation
 /// Files are kept open only while their owning `Store` is active. The write-ahead
 /// log calls `synchronize()` before acknowledging a batch; immutable table
 /// writers sync once after their final footer has been written.
-internal final class StorageFile {
+internal final class StorageFile: @unchecked Sendable {
   private let url: URL
   private let handle: FileHandle
   private let writable: Bool
   private var closed = false
+  /// `FileHandle` keeps one file offset, so a positional read is really a
+  /// seek followed by a read. Immutable tables are read concurrently through
+  /// store snapshots; this narrow lock protects only that seek/read pair.
+  /// Writers are serialized by the owning store, and table lifetime rules
+  /// keep a read snapshot's file open for the snapshot's life.
+  private let readLock = NSLock()
 
   private init(url: URL, handle: FileHandle, writable: Bool) {
     self.url = url
@@ -67,6 +73,8 @@ internal final class StorageFile {
 
   /// Reads exactly `count` bytes beginning at `offset`.
   func read(at offset: UInt64, count: Int) throws -> Data {
+    readLock.lock()
+    defer { readLock.unlock() }
     guard !closed else { throw KwiftDBError.io("file is closed") }
     guard count >= 0 else { throw KwiftDBError.io("negative read length") }
     do {

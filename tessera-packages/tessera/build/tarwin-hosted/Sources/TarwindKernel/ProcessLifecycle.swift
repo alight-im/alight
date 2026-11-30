@@ -1,6 +1,4 @@
-import TarwinMMHosted
 import TarwinObject
-import TarwinIPCChannels
 import TarwinObjectCalls
 import TarwinTaskTransport
 
@@ -21,39 +19,6 @@ extension KernelState {
     for thread in stops { exitThread(thread, code: code) }
     cleanupProcessIfReady(process)
     return true
-  }
-
-
-  /// Reconcile registered job objects at a serialized kernel boundary. A job
-  /// registration holds one kernel reference, so ordinary object destruction
-  /// cannot observe the last user handle by refcount alone. Queued IPC grants
-  /// are still user reachability for this purpose; kernel references are not.
-  /// Once no user handle remains, the close transition is one-way. Empty jobs
-  /// are removed from the tree and their registration reference released.
-  @discardableResult
-  func reconcileJobLifetimes() -> Bool {
-    var changed = false
-    var terminate: [ProcessKey] = []
-    for header in headers where header.pointee.kind == TarwinKind.job {
-      guard let key = jobTree.pointee.key(ofKoid: header.pointee.koid), key != jobTree.pointee.root
-      else { continue }
-      let inHandleTable = processes.values.contains {
-        $0.handleReader.containsObject(UnsafePointer(header))
-      }
-      var scannedPairs: [UnsafeMutablePointer<ChannelPair>] = []
-      for pair in channelObjects.values where !scannedPairs.contains(pair) { scannedPairs.append(pair) }
-      let inIPC = scannedPairs.contains { $0.pointee.containsObject(UnsafePointer(header)) }
-      guard !inHandleTable && !inIPC else { continue }
-      if jobTree.pointee.lastHandleClosed(key) {
-        jobTree.pointee.visitMembers(of: key) { terminate.append($0) }
-      }
-      if jobTree.pointee.remove(key) {
-        changed = true
-        if header.pointee.release() == .destroy { retired.append(UnsafePointer(header)) }
-      }
-    }
-    for member in terminate { stopProcessMember(member) }
-    return changed
   }
 
   func stopProcessMember(_ member: ProcessKey) {
@@ -114,10 +79,6 @@ extension KernelState {
     if record.processHeader.pointee.release() == .destroy {
       retired.append(UnsafePointer(record.processHeader))
     }
-    // Losing this member can make a previously shared backing family private
-    // to a survivor. Recharge survivors only after this process's handles,
-    // mappings and job membership have all been removed.
-    synchronizeAllFootprints()
   }
 
   /// A lost policy reply may follow a successful host mutation. Stop the
@@ -227,41 +188,13 @@ extension KernelState {
 
   /// Keep job memory accounting synchronized with the hosted address-space's
   /// exact charged footprint. Increases are quota-checked; decreases always
-  /// succeed for a live member. When the exact footprint has already crossed
-  /// the process's effective policy limit, §13.10.4 requires footprint jetsam
-  /// rather than merely dropping the accounting update. A failure below that
-  /// limit means parent-job accounting can no longer represent memory that
-  /// exists; that is a kernel-consistency failure, not a successful resize.
-  /// Memory-object backing is charged by live owner family in
-  /// MemoryFootprint.swift; object length is never backing.
-  func synchronizeFootprint(
-    _ record: KernelProcess, memoryObjects: [TarwindProcessID: UInt64]? = nil,
-    ipcBuffers: [TarwindProcessID: UInt64]? = nil,
-    fixedMetadata: [TarwindProcessID: UInt64]? = nil
-  ) {
-    let exactFootprint = exactFootprint(
-      of: record, memoryObjects: memoryObjects, ipcBuffers: ipcBuffers,
-      fixedMetadata: fixedMetadata)
-    guard !jobTree.pointee.resizeFootprint(
-      record.execution.pointee.member, to: exactFootprint)
-    else { return }
-    let koid = record.processHeader.pointee.koid
-    guard let process = processObjects[koid],
-      let policy = jobTree.pointee.policy(record.execution.pointee.job)
-    else {
-      host.console("unable to resolve footprint policy for process object \(koid)")
-      stopped = true
-      return
-    }
-    let pressureProcess = HostedPressureProcess(
-      id: koid, band: policy.jetsamBand, footprint: exactFootprint, limit: policy.footprint)
-    guard HostedJetsam.enforceLimit(of: pressureProcess, terminate: { event in
-      terminateForJetsam(event, processID: process, band: policy.jetsamBand)
-    }) != .noAction else {
-      host.console("unable to charge footprint \(exactFootprint) for process object \(koid)")
-      stopped = true
-      return
-    }
+  /// succeed for a live member. Memory-object byte charging belongs to the
+  /// commit/mapping composition, where backing-exact accounting is meaningful;
+  /// object length is not backing.
+  func synchronizeFootprint(_ record: KernelProcess) {
+    guard let hosted = record.hosted else { return }
+    _ = jobTree.pointee.resizeFootprint(
+      record.execution.pointee.member, to: hosted.space.footprint)
   }
 }
 

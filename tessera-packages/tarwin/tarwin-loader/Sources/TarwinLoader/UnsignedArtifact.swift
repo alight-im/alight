@@ -7,7 +7,7 @@ public struct UnsignedArtifact {
   public let section: Range<Int>
 }
 
-struct JSONNameBytes {
+private struct JSONNameBytes {
   let r: ELFReader
   var pos: Int
   let end: Int
@@ -139,7 +139,6 @@ extension ELFReader {
     default: return false
     }
     return bytes[at] == (scale == 0 ? 0 : 1) && bytes[at + 1] == scale
-      && targetFeatureClosureMatches(.init(rebasing: bytes[extent]), machine: machine)
   }
 }
 
@@ -268,13 +267,6 @@ func validatedMetadata(
   guard validPassThroughSection(".tirdeps"), validPassThroughSection(".tirbridge"),
     validPassThroughSection(".tirrt")
   else { return nil }
-  switch r.findMetadataSection(".ridlmeta", programs: image.programHeaders, unloaded: true) {
-  case .invalid: return nil
-  case .absent: break
-  case .found(let metadata):
-    guard RIDLMetadata(bytes: .init(rebasing: bytes[metadata])).isStructurallyValid()
-    else { return nil }
-  }
   let count = gpuEntries
   switch r.findMetadataSection(".tirgpu", programs: image.programHeaders, unloaded: true) {
   case .invalid: return nil
@@ -285,8 +277,7 @@ func validatedMetadata(
       r.u32(g + 8) == count,
       bytes[g + 4] == bytes[train.lowerBound + 3],
       bytes[g + 5] == bytes[train.lowerBound + 4],
-      bytes[g + 6] == bytes[train.lowerBound + 5], bytes[g + 7] == 0,
-      count != 0 || (r.u32(g + 12) == 0 && gpu.count == 16)
+      bytes[g + 6] == bytes[train.lowerBound + 5]
     else { return nil }
   }
   let pId = id.lowerBound

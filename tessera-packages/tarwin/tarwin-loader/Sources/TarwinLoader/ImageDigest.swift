@@ -51,12 +51,7 @@ func digestImage(
 ) -> BlakeCv? {
   guard zeros.lowerBound >= 0, zeros.upperBound <= bytes.count,
     omit.lowerBound >= 0, omit.upperBound <= bytes.count, !omit.overlaps(zeros),
-    bytes.count <= Int.max - 1024,
-    stack.count <= Int.max / MemoryLayout<BlakeCv>.stride,
-    let inputRange = relocationExtent(bytes.baseAddress, bytes.count),
-    let stackRange = relocationExtent(
-      UnsafeRawPointer(stack.baseAddress), stack.count * MemoryLayout<BlakeCv>.stride),
-    !inputRange.overlaps(stackRange)
+    bytes.count <= Int.max - 1024
   else { return nil }
   let size = UInt64(bytes.count - omit.count)
   let last = size == 0 ? 0 : (Int(size) - 1) / 1024

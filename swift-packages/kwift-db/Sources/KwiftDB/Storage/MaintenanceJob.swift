@@ -13,9 +13,9 @@ struct MaintenanceJob: Sendable {
     /// Writes a frozen memory table as one level-0 table.
     case flush(MemoryTable)
     /// Merges `inputs` into tables at the job's level, keeping each key's
-    /// newest version and, when `dropsDeletions`, dropping deletions that no
-    /// deeper table needs to hide anything.
-    case compact(inputs: [TableRecord], dropsDeletions: Bool)
+    /// newest version and dropping every deletion that no table in
+    /// `shadowing` needs it to hide.
+    case compact(inputs: [TableRecord], shadowing: [TableRecord])
   }
 
   let work: Work
@@ -31,8 +31,8 @@ struct MaintenanceJob: Sendable {
     case .flush(let memory):
       guard !memory.entries.isEmpty, let number = numbers.first else { return [] }
       return [try write(memory.entries, number: number)]
-    case .compact(let inputs, let dropsDeletions):
-      return try compact(inputs, dropsDeletions: dropsDeletions)
+    case .compact(let inputs, let shadowing):
+      return try compact(inputs, shadowing: shadowing)
     }
   }
 
@@ -47,13 +47,22 @@ struct MaintenanceJob: Sendable {
   /// Runs ``run()`` off the caller's actor.
   @concurrent func runConcurrently() async throws -> [WrittenTable] { try run() }
 
-  private func compact(_ inputs: [TableRecord], dropsDeletions: Bool) throws -> [WrittenTable] {
+  private func compact(_ inputs: [TableRecord], shadowing: [TableRecord]) throws -> [WrittenTable] {
     let tables = try inputs.map {
       try SortedTable.open(record: $0, at: Store.tableURL(directory, number: $0.number), toleratingFilter: true)
     }
-    defer { for table in tables { try? table.close() } }
+    let shadows = try shadowing.map {
+      try SortedTable.open(record: $0, at: Store.tableURL(directory, number: $0.number), toleratingFilter: true)
+    }
+    defer {
+      for table in tables { try? table.close() }
+      for table in shadows { try? table.close() }
+    }
     var cursors = tables.map(TableCursor.init)
-    var cache = KeptBlocks()
+    let smallestInput = inputs.map(\.smallest).min { $0.lexicographicallyPrecedes($1) } ?? []
+    var shadowKeys = ShadowKeys(tables: shadows, from: smallestInput)
+    let cache = KeptBlocks()
+    let shadowCache = KeptBlocks()
     var written: [WrittenTable] = []
     var pending: [Entry] = []
     var pendingBytes = 0
@@ -73,12 +82,12 @@ struct MaintenanceJob: Sendable {
     // Merge by key ascending, newest version first; the first version of a
     // key is the one to keep.
     var lastKey: [UInt8]?
-    while let index = try Self.smallest(&cursors, cache: &cache) {
-      guard let entry = try cursors[index].current(cache: &cache) else { break }
+    while let index = try Self.smallest(&cursors, cache: cache) {
+      guard let entry = try cursors[index].current(cache: cache) else { break }
       cursors[index].advance()
       if entry.key == lastKey { continue }
       lastKey = entry.key
-      if case .delete = entry.version, dropsDeletions { continue }
+      if case .delete = entry.version, !(try shadowKeys.contains(entry.key, cache: shadowCache)) { continue }
       // Cut only between keys, and never in the last reserved table.
       if pendingBytes >= Tuning.tableBytes, nextNumber < numbers.count - 1 { try cut() }
       pending.append(entry)
@@ -88,12 +97,41 @@ struct MaintenanceJob: Sendable {
     return written
   }
 
+  /// A forward merge over the deeper tables whose keys a compaction input
+  /// can shadow. Input keys arrive ascending, so each shadow cursor advances
+  /// through its sorted table once; checking a tombstone costs no point reads
+  /// and the whole check stays linear in the compaction plus overlap size.
+  private struct ShadowKeys {
+    var cursors: [TableCursor]
+
+    init(tables: [SortedTable], from start: [UInt8]) {
+      cursors = tables.map { TableCursor($0, from: start) }
+    }
+
+    /// Whether any deeper table physically holds `key`, so its deletion
+    /// still has something to hide. `key` must never decrease between calls.
+    mutating func contains(_ key: [UInt8], cache: KeptBlocks) throws -> Bool {
+      var found = false
+      for index in cursors.indices {
+        while let entry = try cursors[index].current(cache: cache) {
+          if entry.key.lexicographicallyPrecedes(key) {
+            cursors[index].advance()
+            continue
+          }
+          if entry.key == key { found = true }
+          break
+        }
+      }
+      return found
+    }
+  }
+
   /// The cursor whose current entry comes first, or nil when all are done.
-  private static func smallest(_ cursors: inout [TableCursor], cache: inout KeptBlocks) throws -> Int? {
+  private static func smallest(_ cursors: inout [TableCursor], cache: KeptBlocks) throws -> Int? {
     var best: Int?
     var bestEntry: Entry?
     for index in cursors.indices {
-      guard let entry = try cursors[index].current(cache: &cache) else { continue }
+      guard let entry = try cursors[index].current(cache: cache) else { continue }
       if let current = bestEntry, !entry.precedes(key: current.key, sequence: current.sequence) { continue }
       best = index
       bestEntry = entry

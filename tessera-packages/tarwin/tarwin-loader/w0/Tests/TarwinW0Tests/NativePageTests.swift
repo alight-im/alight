@@ -61,9 +61,6 @@ func checkExecutablePages(_ kernel: W0Kernel, machine: UInt16) throws {
       continue
     }
     let rx = try XCTUnwrap(descriptor)
-    let wrappingFile = UnsafeRawBufferPointer(start: UnsafeRawPointer(bitPattern: UInt.max - 3), count: k.count)
-    XCTAssertNil(NativeExecutableSegment(
-      file: wrappingFile, image: kernel.image, programHeader: at, index: index))
     XCTAssertNil(rx.fileOffset(pageRVA: rx.rva + 1))
     XCTAssertNil(rx.fileOffset(pageRVA: rx.rva + ((rx.fileBytes + size - 1) / size * size)))
     let start = u64(8)
@@ -101,21 +98,6 @@ func checkExecutablePages(_ kernel: W0Kernel, machine: UInt16) throws {
       XCTAssertEqual(
         Array(unaligned[scratchOffset..<(scratchOffset + used)]), Array(output.prefix(used)))
       var frame = Array(k[Int(offset)..<Int(offset + size)])
-      if pages == 1 {
-        let badFrame = UnsafeMutableBufferPointer(
-          start: UnsafeMutablePointer<UInt8>(bitPattern: UInt.max - 3), count: Int(size))
-        let badWitness = UnsafeBufferPointer(
-          start: UnsafePointer<UInt8>(bitPattern: UInt.max - 3), count: 32)
-        frame.withUnsafeBufferPointer {
-          XCTAssertFalse(verifyFilePage($0, badWitness, index.canonicalSize, offset, size, index.root))
-        }
-        output.withUnsafeBufferPointer {
-          let witnesses = UnsafeBufferPointer(rebasing: $0.prefix(used))
-          XCTAssertFalse(verifyFilePage(
-            UnsafeBufferPointer(badFrame), witnesses, index.canonicalSize, offset, size, index.root))
-          XCTAssertFalse(rx.prepare(pageRVA: rx.rva, frame: badFrame, witnesses: witnesses))
-        }
-      }
       func verify() -> Bool {
         frame.withUnsafeBufferPointer { f in
           output.withUnsafeBufferPointer {

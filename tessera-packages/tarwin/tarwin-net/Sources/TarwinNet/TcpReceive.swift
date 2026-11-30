@@ -40,8 +40,6 @@ public struct TcpReceiveWindow: ~Copyable {
         } : [])
   }
   public var readable: Int { ready }
-  /// TCP sequence number of the first contiguous retained byte.
-  var firstSequence: UInt32 { base }
   var capacity: Int { bytes.count }
   var finished: Bool { fin == ready }
   func peek(upTo: Int, copy: (ArraySlice<UInt8>) -> Void) -> Int {

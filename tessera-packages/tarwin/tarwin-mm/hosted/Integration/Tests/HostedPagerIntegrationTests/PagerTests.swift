@@ -1,4 +1,3 @@
-#if os(macOS)
 import Darwin
 import Dispatch
 import Foundation
@@ -153,5 +152,3 @@ private final class PagerBinding: @unchecked Sendable {
   #expect(space.footprint == 3 * page)
   #expect(kernel.containsProcess(process))
 }
-
-#endif

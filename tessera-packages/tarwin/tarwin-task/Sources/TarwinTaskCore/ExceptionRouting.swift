@@ -30,9 +30,8 @@ public enum SynchronousFaultKind: Equatable, Sendable {
     case .stackProtector: TIRRuntimeFault.stackProtector
     case .stackOverflowGuard: TIRRuntimeFault.stackOverflowGuard
     case .tagCheck: TIRRuntimeFault.tagCheck
-    case .shadowStack: TIRRuntimeFault.returnAddressIntegrity
     case .unmappedPage, .permission, .alignment, .undefinedInstruction, .breakpoint,
-      .pointerAuthentication, .controlFlow: nil
+      .pointerAuthentication, .controlFlow, .shadowStack: nil
     }
   }
 }
@@ -101,30 +100,5 @@ public enum ExceptionRouter {
     }
     if let result = attempt(systemCrashHandler) { return result }
     return .processTerminated(recordCrashReport: true)
-  }
-
-  /// Collect the owning job's chain from the job table and route through it.
-  /// `ancestorScratch` only provides pinned storage for the synchronous walk;
-  /// it is not delivered to a handler and does not retain message state. If it
-  /// cannot hold the full chain, routing fails closed as an unhandled
-  /// exception rather than skipping a nearer job handler through truncation.
-  public static func route(
-    _ message: ExceptionMessage,
-    threadChannel: UInt64?,
-    processChannel: UInt64?,
-    job: UInt64,
-    in jobs: borrowing JobTable,
-    ancestorScratch: UnsafeMutableBufferPointer<UInt64>,
-    systemCrashHandler: UInt64?,
-    deliver: (UInt64, ExceptionMessage) -> ExceptionHandlerResult
-  ) -> ExceptionResolution {
-    guard let count = jobs.exceptionChannelChain(of: job, into: ancestorScratch) else {
-      return .processTerminated(recordCrashReport: true)
-    }
-    let ancestors = UnsafeBufferPointer(rebasing: ancestorScratch[..<count])
-    return route(
-      message, threadChannel: threadChannel, processChannel: processChannel,
-      ancestorJobChannels: ancestors, systemCrashHandler: systemCrashHandler,
-      deliver: deliver)
   }
 }

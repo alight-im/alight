@@ -489,7 +489,7 @@ final class TcpMptcpPassiveTests: XCTestCase {
       initial: { (77, nil) }, canPromote: { true },
       emit: { _, frame in frames.append(frame); return true })
     else { return XCTFail("join was not admitted") }
-    guard let synAck = frames.first.flatMap({ tcpSegment($0) }),
+    guard let synAck = frames.first.flatMap(tcpSegment),
       let option = synAck.options.multipath.first(where: { $0.subtype == 1 })
     else { return XCTFail("missing MP_JOIN SYN/ACK") }
     join.receiveSynAck(option.body)
@@ -501,7 +501,7 @@ final class TcpMptcpPassiveTests: XCTestCase {
       initial: { (77, nil) }, canPromote: { true },
       emit: { _, frame in frames.append(frame); return true })
     else { return XCTFail("premature data was not rejected") }
-    guard let reset = frames.first.flatMap({ tcpSegment($0) }) else { return XCTFail("missing reset") }
+    guard let reset = frames.first.flatMap(tcpSegment) else { return XCTFail("missing reset") }
     XCTAssertEqual(reset.flags & 4, 4)
     XCTAssertEqual(listener.pending, 0)
   }

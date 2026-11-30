@@ -31,8 +31,13 @@ public actor Database: DatabaseSession {
   }
 
   /// Reads the bytes stored for an encoded storage key.
-  public func readKey(_ key: [UInt8]) async throws -> [UInt8]? {
-    try await store.get(key)
+  ///
+  /// The store actor supplies only a consistent immutable snapshot; decoding
+  /// and merging happen outside it, so reads do not queue behind writes or
+  /// other readers.
+  public nonisolated func readKey(_ key: [UInt8]) async throws -> [UInt8]? {
+    let snapshot = try await store.readSnapshot()
+    return try snapshot.get(key)
   }
 
   /// Reads many keys in one turn of the store, answering in `keys` order.
@@ -40,21 +45,24 @@ public actor Database: DatabaseSession {
   /// A service that needs a page of records by key (a query's candidates,
   /// a change feed's records) pays one actor hop for the page instead of one
   /// per key, and every read sees the same committed state.
-  public func readKeys(_ keys: [[UInt8]]) async throws -> [[UInt8]?] {
-    try await store.getAll(keys)
+  public nonisolated func readKeys(_ keys: [[UInt8]]) async throws -> [[UInt8]?] {
+    let snapshot = try await store.readSnapshot()
+    return try snapshot.getAll(keys)
   }
 
   /// Visits every visible pair in `[start, end)` in key order without
   /// materializing the range, for passes over databases whose values are
   /// large (``Store/scanEach(from:to:_:)``).
-  public func scanEach(from start: [UInt8], to end: [UInt8], _ visit: sending (KeyValue) throws -> Void) async throws {
-    try await store.scanEach(from: start, to: end, visit)
+  public nonisolated func scanEach(from start: [UInt8], to end: [UInt8], _ visit: sending (KeyValue) throws -> Void) async throws {
+    let snapshot = try await store.readSnapshot()
+    try snapshot.scanEach(from: start, to: end, visit)
   }
 
   /// Visits visible pairs in `[start, end)` in key order until `visit`
   /// answers false (``Store/scan(from:to:visitingWhile:)``).
-  public func scan(from start: [UInt8], to end: [UInt8], visitingWhile visit: sending (KeyValue) throws -> Bool) async throws {
-    try await store.scan(from: start, to: end, visitingWhile: visit)
+  public nonisolated func scan(from start: [UInt8], to end: [UInt8], visitingWhile visit: sending (KeyValue) throws -> Bool) async throws {
+    let snapshot = try await store.readSnapshot()
+    try snapshot.scan(from: start, to: end, visitingWhile: visit)
   }
 
   /// Rewrites the database in bulk: the pairs of `ranges` go through
@@ -77,8 +85,9 @@ public actor Database: DatabaseSession {
   }
 
   /// Scans the encoded-key range `[start, end)` in byte order.
-  public func scanKeys(from start: [UInt8], to end: [UInt8]) async throws -> [KeyValue] {
-    try await store.scan(from: start, to: end)
+  public nonisolated func scanKeys(from start: [UInt8], to end: [UInt8]) async throws -> [KeyValue] {
+    let snapshot = try await store.readSnapshot()
+    return try snapshot.scanPairs(from: start, to: end)
   }
 
   /// Commits the supplied operations as one durable sequence.
@@ -266,7 +275,8 @@ public actor RecordedRun: DatabaseSession {
       if case .put(_, let value) = operation { return value }
       return nil
     }
-    return try await store.get(storageKey)
+    let snapshot = try await store.readSnapshot()
+    return try snapshot.get(storageKey)
   }
 
   /// Scans a range and overlays all held puts and deletes on the store result.
@@ -276,8 +286,9 @@ public actor RecordedRun: DatabaseSession {
     let range = KeyRange(start: start, end: end)
     ranges.append(isolateCatalog ? CatalogKeySpace.remoteRange(range) : range)
     let storageRange = isolateCatalog ? CatalogKeySpace.remoteRange(range) : range
+    let snapshot = try await store.readSnapshot()
     var values = Dictionary(
-      uniqueKeysWithValues: try await store.scan(from: storageRange.start, to: storageRange.end).map { (Data($0.key), $0.value) }
+      uniqueKeysWithValues: try snapshot.scanPairs(from: storageRange.start, to: storageRange.end).map { (Data($0.key), $0.value) }
     )
     for operation in held.operations where operation.key.lexicographicallyPrecedes(storageRange.end)
       && !operation.key.lexicographicallyPrecedes(storageRange.start) {
@@ -297,18 +308,24 @@ public actor RecordedRun: DatabaseSession {
   /// keep that prefix current. A following insertion or deletion invalidates
   /// the page, but rows after the first `count` keys are not replicated.
   ///
-  /// The storage engine currently materializes the range on the server; the
-  /// bounded dependency here prevents unrequested rows from reaching replicas.
+  /// The storage scan stops after the page plus enough extra rows for pending
+  /// writes to shadow, so unrequested rows after the page are never read.
   public func scanPrefix(from start: [UInt8], to end: [UInt8], count: Int) async throws -> [KeyValue] {
     try ensureActive()
     guard count > 0, start.lexicographicallyPrecedes(end) else { return [] }
     let range = KeyRange(start: start, end: end)
     let storageRange = isolateCatalog ? CatalogKeySpace.remoteRange(range) : range
-    var values = Dictionary(
-      uniqueKeysWithValues: try await store.scan(from: storageRange.start, to: storageRange.end).map { (Data($0.key), $0.value) }
-    )
-    for operation in held.operations where operation.key.lexicographicallyPrecedes(storageRange.end)
-      && !operation.key.lexicographicallyPrecedes(storageRange.start) {
+    let overlapping = held.operations.filter {
+      $0.key.lexicographicallyPrecedes(storageRange.end) && !$0.key.lexicographicallyPrecedes(storageRange.start)
+    }
+    let snapshot = try await store.readSnapshot()
+    var committed: [KeyValue] = []
+    try snapshot.scan(from: storageRange.start, to: storageRange.end) { pair in
+      committed.append(pair)
+      return committed.count < count + overlapping.count
+    }
+    var values = Dictionary(uniqueKeysWithValues: committed.map { (Data($0.key), $0.value) })
+    for operation in overlapping {
       switch operation {
       case .put(let key, let value): values[Data(key)] = value
       case .delete(let key): values.removeValue(forKey: Data(key))

@@ -464,7 +464,7 @@ public struct MpAddAddr: Equatable {
   /// the length, or a middlebox is rewriting options.
   public static func decode(_ body: ArraySlice<UInt8>) -> MpAddAddr? {
     let b = Array(body)
-    guard b.count >= 6, b[0] & 0xf0 == 0x30 else { return nil }
+    guard b.count >= 6, b[0] & 0xf0 == 0x30, b[0] & 0x0e == 0 else { return nil }
     let echoing = b[0] & 1 != 0
     // After the flag octet and the address ID: the address, optionally
     // the port, and the HMAC exactly when E=0. What remains must shape

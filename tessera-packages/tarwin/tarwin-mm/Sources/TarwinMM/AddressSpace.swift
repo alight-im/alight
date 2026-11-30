@@ -308,10 +308,11 @@ public struct UserAddressSpace: ~Copyable {
   /// address. This is the mm-visible half of the predicate: the whole large
   /// page must lie inside one mapping (which is uniform in protection by
   /// construction) and every base page in the extent must be backed by a
-  /// resident frame in consecutive physical frame slots — holes, compressed
-  /// pages, swapped pages and pager-owned leases are not promotable here.
-  /// Copy-on-write frames count as populated because the large translation is
-  /// split again before any private copy replaces part of the extent.
+  /// resident frame — holes, compressed pages and swapped pages are not
+  /// populated. Physical contiguity of the frames is the allocator's
+  /// property; copy-on-write frames count as populated because the large
+  /// translation is split again before any private copy replaces part of the
+  /// extent.
   public borrowing func largePagePromotion(
     space: borrowing MemoryObjectSpace, address: UInt64, kind: LargePageKind
   ) -> Bool {
@@ -328,12 +329,16 @@ public struct UserAddressSpace: ~Copyable {
     // the large extent's first byte is that offset minus the distance the
     // faulting address sits above the extent base.
     let firstPage = Int((info.objectOffset - (address - largeBase)) / UInt64(space.pageSize))
-    guard space.residentPhysicallyContiguous(
-      info.object, pageRange: firstPage..<(firstPage + pagesPerLarge))
-    else { return false }
+    var populated = 0
+    for page in firstPage..<(firstPage + pagesPerLarge) {
+      guard let backing = space.faultBacking(info.object, page: page),
+        backing == .resident || backing == .copyOnWrite
+      else { return false }
+      populated += 1
+    }
     return canPromoteLargePage(
       architecture: architecture, kind: kind, mappingBase: info.base, mappingSize: info.size,
-      largeBase: largeBase, populatedBytes: size,
+      largeBase: largeBase, populatedBytes: UInt64(populated) * pageSize,
       uniformPermissions: true)
   }
 
@@ -611,8 +616,9 @@ public struct UserAddressSpace: ~Copyable {
   /// §13.13 process memory accounting for ProcessInfo production. mapped is
   /// the sum of active mapping extents, excluding guard pages because they
   /// own no object bytes; reservations are unmapped address space and count
-  /// in neither total. resident is private resident memory, deduplicated by
-  /// object page across overlapping mappings in this one address space.
+  /// in neither total. resident sums the object space's committed
+  /// classification over each mapping window, so a process total is exactly
+  /// the sum of the MappingInfo.committed values its mappings report.
   public borrowing func mappedAndResidentBytes(
     objects: borrowing MemoryObjectSpace
   ) -> (mapped: UInt64, resident: UInt64) {
@@ -622,23 +628,8 @@ public struct UserAddressSpace: ~Copyable {
       mapped = addCharge(mapped, b: mappings[i].size)
       let firstPage = Int(mappings[i].objectOffset / pageSize)
       let lastPage = Int((mappings[i].objectOffset + mappings[i].size) / pageSize)
-      for page in firstPage..<lastPage {
-        var alreadyCounted = false
-        for earlier in mappings.indices where earlier < i && mappings[earlier].active
-          && mappings[earlier].object == mappings[i].object
-        {
-          let earlierFirst = Int(mappings[earlier].objectOffset / pageSize)
-          let earlierLast = Int((mappings[earlier].objectOffset + mappings[earlier].size) / pageSize)
-          if page >= earlierFirst && page < earlierLast {
-            alreadyCounted = true
-            break
-          }
-        }
-        if !alreadyCounted,
-          let bytes = objects.residentPrivateBytes(mappings[i].object, pageRange: page..<(page + 1))
-        {
-          resident = addCharge(resident, b: bytes)
-        }
+      if let bytes = objects.committedBytes(mappings[i].object, pageRange: firstPage..<lastPage) {
+        resident = addCharge(resident, b: bytes)
       }
     }
     return (mapped, resident)

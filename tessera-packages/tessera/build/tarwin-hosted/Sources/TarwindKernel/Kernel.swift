@@ -15,7 +15,6 @@ import TRFSHosted
 import TarwinNet
 import TarwinNetHosted
 import TarwinMM
-import TarwinMMHosted
 
 final class KernelState: @unchecked Sendable {
   let lock = NSLock()
@@ -55,16 +54,6 @@ final class KernelState: @unchecked Sendable {
   /// destination port, deferred out of the close's queue scope.
   var pendingPortDisarms: [(UInt64, UInt64, TarwinIPC.PortOperation)] = []
   var schedulerHeart: SchedulerHeart<HostedSchedulerMachine>
-  let waitPropagation: WaitPropagation
-  var memoryPressure: HostMemoryPressure?
-  var pendingHostPressureLevel: HostPressureLevel?
-  var hostPressureLevel: HostPressureLevel = .normal
-  let jetsamLedger: UnsafeMutablePointer<JetsamEventLedger>
-  /// Internal composition seam for the future lifecycle service. Tests may
-  /// observe it; the per-process state remains the kernel-owned record.
-  var pressureNoticeSink: ((UInt64, HostPressureLevel) -> Void)?
-  /// Test-only termination observer. Production nil uses process termination.
-  var pressureTerminationHandler: ((HostedJetsamEvent, TarwindProcessID) -> Void)?
   var worker: HostThread?
   var tick: HostEventToken?
   var exceptionService: HostExceptionPort?
@@ -78,6 +67,10 @@ final class KernelState: @unchecked Sendable {
   var channelObjects: [UInt64: UnsafeMutablePointer<ChannelPair>] = [:]
   var portObjects: [UInt64: UnsafeMutablePointer<PortObject>] = [:]
   var threadObjects: [UInt64: HostedThreadRegistration] = [:]
+  /// Owning process per minted memory kernel object, for retirement. The
+  /// composition binding table holds the object identity; this holds the
+  /// ownership the lane composition deliberately does not know.
+  var memoryOwners: [UInt64: TarwindProcessID] = [:]
   let memoryComposition: MemoryComposition
   let networkWorker: NetWorker
   var headers: [UnsafeMutablePointer<ObjectHeader>] = []
@@ -120,8 +113,6 @@ final class KernelState: @unchecked Sendable {
       (UInt32.random(in: UInt32.min...UInt32.max), nil)
     }
     schedulerHeart = SchedulerHeart(now: 0, identity: 1, machine: HostedSchedulerMachine())
-    waitPropagation = WaitPropagation(
-      storage: arena.initialized(WaitPropagationSlot(), count: 256))
     host.bootStage("objects")
     guard let rootJob = ObjectHeader(
       source: source, ownerJob: 0, kind: TarwinKind.job,
@@ -156,8 +147,6 @@ final class KernelState: @unchecked Sendable {
       bindings: arena.uninitialized(MemoryComposition.Binding.self, count: KernelState.memoryBindingCapacity),
       internalObjects: arena.uninitialized(
         MemoryComposition.InternalObject.self, count: KernelState.memoryBindingCapacity))
-    jetsamLedger = arena.store(JetsamEventLedger(
-      entries: arena.initialized(JetsamEvent(), count: 64)))
     host.bootStage("syscalls")
     host.bootStage("storage")
     dataVolume = try openDataVolume(path: config.diskPath)
@@ -169,9 +158,6 @@ final class KernelState: @unchecked Sendable {
 
   func start() throws {
     host.bootStage("scheduler")
-    memoryPressure = HostMemoryPressure { [weak self] level in
-      self?.noteHostPressure(level)
-    }
     networkWorker.signalSink = { [weak self] koid, bits in
       guard let self, let header = headers.first(where: { $0.pointee.koid == koid }) else { return }
       _ = header.pointee.updateSignals(clear: 7, set: bits & 7)
@@ -204,7 +190,6 @@ final class KernelState: @unchecked Sendable {
           serviceHostedProcessExits()
           serviceNetwork()
           serviceTimers()
-          serviceMemoryPressure()
         }
       } catch {
         host.console("hosted event service failed: \(error)")
@@ -265,58 +250,13 @@ final class KernelState: @unchecked Sendable {
       headers.append(stored)
       processes[id] = process
       processObjects[stored.pointee.koid] = id
-      synchronizeFootprint(process)
       return id
     }
   }
 
-  private func waitClass(_ thread: UInt64) -> UInt8? {
-    guard let registration = threadObjects[thread], !registration.terminated else { return nil }
-    return hostedBaseSchedulingClass(registration.qos)
-  }
-
-  /// Recompute every live donation target after one edge change. The graph is
-  /// transitive, so refreshing only the immediate owner can leave a chain stale.
-  func refreshWaitPropagation() {
-    let time = now().monotonic
-    for thread in threadObjects.keys {
-      guard let base = waitClass(thread) else { continue }
-      _ = waitPropagation.reclassify(waiter: thread, to: base)
-      let inherited = waitPropagation.propagatedClass(for: thread, baseClass: base)
-      _ = schedulerHeart.propagateQoS(
-        thread, to: inherited == base ? nil : inherited, now: time)
-    }
-  }
-
-  func beginWaitPropagation(waiter: UInt64, owner: UInt64) {
-    guard owner != 0, let waiterClass = waitClass(waiter), let ownerClass = waitClass(owner)
-    else { return }
-    _ = waitPropagation.begin(
-      .waitOnAddress, waiter: waiter, owner: owner, waiterClass: waiterClass,
-      ownerClass: ownerClass)
-    refreshWaitPropagation()
-  }
-
-  func endWaitPropagation(waiter: UInt64, owner: UInt64) {
-    guard owner != 0 else { return }
-    _ = waitPropagation.end(.waitOnAddress, waiter: waiter, owner: owner)
-    refreshWaitPropagation()
-  }
-
   func changed(_ event: AddressChange) {
-    if case .move(let ticket, _, _, let oldOwner, let newOwner) = event,
-      let wait = pending.values.first(where: { $0.ticket == ticket })
-    {
-      if newOwner != 0 {
-        beginWaitPropagation(waiter: wait.threadID, owner: newOwner)
-      } else if oldOwner != 0 {
-        endWaitPropagation(waiter: wait.threadID, owner: oldOwner)
-      }
-      return
-    }
-    guard case .ready(let ticket, _, let owner, let reason) = event,
+    guard case .ready(let ticket, _, _, let reason) = event,
       let wait = pending.values.first(where: { $0.ticket == ticket }) else { return }
-    endWaitPropagation(waiter: wait.threadID, owner: owner)
     pending.removeValue(forKey: wait.id)
     if let timer = wait.timer { _ = timers.pointee.cancel(timer) }
     if wait.isPortWait {
@@ -390,43 +330,39 @@ final class KernelState: @unchecked Sendable {
   }
 
   func drainRetired() {
-    while true {
-      while !retired.isEmpty {
-        let object = retired.removeLast()
-        var observerPorts = KernelSignalPorts(state: self)
-        signalRegistry.pointee.destroy(object.pointee.koid, at: now().monotonic, ports: &observerPorts)
-        if let event = eventObjects[object.pointee.koid] {
-          event.pointee.destroy(object, notify: { notify($0) })
-        }
-        if let pair = channelObjects[object.pointee.koid], let end = pair.pointee.end(of: object) {
-          pair.pointee.close(end, retire: { retired.append($0) }, notify: { notify($0) })
-        }
-        if object.pointee.kind == TarwinKind.endpoint {
-          networkWorker.destroyEndpoint(koid: object.pointee.koid)
-        }
-        if let port = portObjects.removeValue(forKey: object.pointee.koid) {
-          let portKoid = object.pointee.koid
-          port.pointee.withQueue(notify: { _ in }) {
-            $0.close(disarmSignal: { source, op in
-              pendingPortDisarms.append((portKoid, source, op))
-            })
-          }
-        }
-        if object.pointee.kind == TarwinKind.timer {
-          var ports = KernelSignalPorts(state: self)
-          timerTable.pointee.unregister(object.pointee.koid, at: now().monotonic, ports: &ports)
-          timerClocks.removeValue(forKey: object.pointee.koid)
-        }
-        if object.pointee.kind == TarwinKind.memory {
-          retireMemoryObject(koid: object.pointee.koid)
-        }
-        let deadThreads = threadObjects.filter {
-          $0.value.header.pointee.koid == object.pointee.koid
-        }.map { $0.key }
-        for thread in deadThreads { threadObjects.removeValue(forKey: thread) }
+    while !retired.isEmpty {
+      let object = retired.removeLast()
+      var observerPorts = KernelSignalPorts(state: self)
+      signalRegistry.pointee.destroy(object.pointee.koid, at: now().monotonic, ports: &observerPorts)
+      if let event = eventObjects[object.pointee.koid] {
+        event.pointee.destroy(object, notify: { notify($0) })
       }
-      let jobsChanged = reconcileJobLifetimes()
-      if retired.isEmpty && !jobsChanged { break }
+      if let pair = channelObjects[object.pointee.koid], let end = pair.pointee.end(of: object) {
+        pair.pointee.close(end, retire: { retired.append($0) }, notify: { notify($0) })
+      }
+      if object.pointee.kind == TarwinKind.endpoint {
+        networkWorker.destroyEndpoint(koid: object.pointee.koid)
+      }
+      if let port = portObjects.removeValue(forKey: object.pointee.koid) {
+        let portKoid = object.pointee.koid
+        port.pointee.withQueue(notify: { _ in }) {
+          $0.close(disarmSignal: { source, op in
+            pendingPortDisarms.append((portKoid, source, op))
+          })
+        }
+      }
+      if object.pointee.kind == TarwinKind.timer {
+        var ports = KernelSignalPorts(state: self)
+        timerTable.pointee.unregister(object.pointee.koid, at: now().monotonic, ports: &ports)
+        timerClocks.removeValue(forKey: object.pointee.koid)
+      }
+      if object.pointee.kind == TarwinKind.memory {
+        retireMemoryObject(koid: object.pointee.koid)
+      }
+      let deadThreads = threadObjects.filter {
+        $0.value.header.pointee.koid == object.pointee.koid
+      }.map { $0.key }
+      for thread in deadThreads { threadObjects.removeValue(forKey: thread) }
     }
     drainRearmEvents()
   }
@@ -589,8 +525,6 @@ final class KernelState: @unchecked Sendable {
   func shutdown() {
     let (thread, tasks): (HostThread?, [SpawnedTask]) = lock.withLock {
       stopped = true
-      memoryPressure = nil
-      pendingHostPressureLevel = nil
       var found: [ObjectIdentifier: SpawnedTask] = [:]
       for watch in hostedProcessWatches.values {
         found[ObjectIdentifier(watch.task)] = watch.task

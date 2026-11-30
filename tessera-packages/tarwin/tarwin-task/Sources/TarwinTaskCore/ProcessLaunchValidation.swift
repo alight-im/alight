@@ -22,12 +22,9 @@ public enum ProcessLaunchValidation {
     return (startupMessagePresent ? handlesInMessage : 0) == contract.startupHandles
   }
 
-  /// `executableBase` is the child address corresponding to byte zero of
-  /// `executableRX`; the loader must supply the verified executable mapping.
   public static func validateMainThread(
     contract: ProcessLaunchContract,
     executableRX: UnsafeRawBufferPointer,
-    executableBase: UInt64,
     entryOffset: Int,
     entryAddress: UInt64,
     mainThread: ThreadCreateContract,
@@ -35,10 +32,8 @@ public enum ProcessLaunchValidation {
     startupMessagePresent: Bool,
     handlesInMessage: UInt32
   ) -> Bool {
-    guard let offset = UInt64(exactly: entryOffset), entryAddress >= offset,
-      entryAddress - offset == executableBase, entryAddress % 16 == 0,
-      mainThread.phase == .suspended, mainThread.isa == contract.isa,
-      mainThread.entry == entryAddress, mainThread.argument == contract.bootstrapChannel,
+    guard mainThread.phase == .suspended, mainThread.isa == contract.isa,
+      mainThread.entry == entryAddress,
       FirstEntryValidation.validate(isa: contract.isa, executableRX: executableRX, entryOffset: entryOffset),
       validateStartupAuthority(
         contract: contract, channelInHandleTable: channelInHandleTable,
@@ -50,7 +45,6 @@ public enum ProcessLaunchValidation {
   public static func aarch64Frame(
     contract: ProcessLaunchContract,
     executableRX: UnsafeRawBufferPointer,
-    executableBase: UInt64,
     entryOffset: Int,
     entryAddress: UInt64,
     mainThread: ThreadCreateContract,
@@ -62,7 +56,7 @@ public enum ProcessLaunchValidation {
   ) -> AArch64FirstEntryFrame? {
     guard contract.isa == .aarch64,
       validateMainThread(
-        contract: contract, executableRX: executableRX, executableBase: executableBase, entryOffset: entryOffset,
+        contract: contract, executableRX: executableRX, entryOffset: entryOffset,
         entryAddress: entryAddress, mainThread: mainThread,
         channelInHandleTable: channelInHandleTable,
         startupMessagePresent: startupMessagePresent, handlesInMessage: handlesInMessage)
@@ -71,14 +65,12 @@ public enum ProcessLaunchValidation {
       entry: entryAddress, channel: contract.bootstrapChannel,
       stack: mainThread.stackPointer, tcb: mainThread.tcb,
       processKeysInstalled: processKeysInstalled,
-      guardedControlStack: guardedControlStack,
-      userShadowStack: mainThread.userShadowStack)
+      guardedControlStack: guardedControlStack)
   }
 
   public static func x64Frame(
     contract: ProcessLaunchContract,
     executableRX: UnsafeRawBufferPointer,
-    executableBase: UInt64,
     entryOffset: Int,
     entryAddress: UInt64,
     mainThread: ThreadCreateContract,
@@ -90,7 +82,7 @@ public enum ProcessLaunchValidation {
   ) -> X64FirstEntryFrame? {
     guard contract.isa == .x64,
       validateMainThread(
-        contract: contract, executableRX: executableRX, executableBase: executableBase, entryOffset: entryOffset,
+        contract: contract, executableRX: executableRX, entryOffset: entryOffset,
         entryAddress: entryAddress, mainThread: mainThread,
         channelInHandleTable: channelInHandleTable,
         startupMessagePresent: startupMessagePresent, handlesInMessage: handlesInMessage)
@@ -98,14 +90,12 @@ public enum ProcessLaunchValidation {
     return X64FirstEntryFrame(
       entry: entryAddress, channel: contract.bootstrapChannel,
       stack: mainThread.stackPointer, tcb: mainThread.tcb,
-      ibtActive: ibtActive, shadowStackActive: shadowStackActive,
-      userShadowStack: mainThread.userShadowStack)
+      ibtActive: ibtActive, shadowStackActive: shadowStackActive)
   }
 
   public static func rv64Frame(
     contract: ProcessLaunchContract,
     executableRX: UnsafeRawBufferPointer,
-    executableBase: UInt64,
     entryOffset: Int,
     entryAddress: UInt64,
     mainThread: ThreadCreateContract,
@@ -117,7 +107,7 @@ public enum ProcessLaunchValidation {
   ) -> Rv64FirstEntryFrame? {
     guard contract.isa == .rv64,
       validateMainThread(
-        contract: contract, executableRX: executableRX, executableBase: executableBase, entryOffset: entryOffset,
+        contract: contract, executableRX: executableRX, entryOffset: entryOffset,
         entryAddress: entryAddress, mainThread: mainThread,
         channelInHandleTable: channelInHandleTable,
         startupMessagePresent: startupMessagePresent, handlesInMessage: handlesInMessage)
@@ -125,7 +115,6 @@ public enum ProcessLaunchValidation {
     return Rv64FirstEntryFrame(
       entry: entryAddress, channel: contract.bootstrapChannel,
       stack: mainThread.stackPointer, tcb: mainThread.tcb,
-      zicfilpActive: zicfilpActive, zicfissActive: zicfissActive,
-      userShadowStack: mainThread.userShadowStack)
+      zicfilpActive: zicfilpActive, zicfissActive: zicfissActive)
   }
 }

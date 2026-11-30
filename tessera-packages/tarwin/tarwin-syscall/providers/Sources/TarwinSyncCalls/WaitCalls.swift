@@ -93,13 +93,6 @@ public struct SplitWaitCalls<C: WaitQueueContext> {
   private func aligned(_ address: UInt64, _ width: UInt32) -> Bool {
     address != 0 && address % UInt64(width) == 0 && address <= UInt64.max - UInt64(width - 1)
   }
-  /// Requeue has no caller-supplied expected target word. Read the pinned word,
-  /// then let the scheduler validate that the same live word still encodes the
-  /// owner before donating. Non-32-bit or changing words fail closed to ordinary waits.
-  private func requeueOwner(of word: C.Word) -> UInt64 {
-    guard let observed = word.load(), let expected = UInt32(exactly: observed) else { return 0 }
-    return context.owner(of: word, ifEqualTo: expected)
-  }
   public func begin(number: UInt64, words: UnsafeBufferPointer<UInt64>) -> SplitWaitResult {
     guard let arity = argumentCount(for: number) else { return error(10) }
     guard words.count == Int(arity) else { return error(1) }
@@ -151,7 +144,6 @@ public struct SplitWaitCalls<C: WaitQueueContext> {
             let n = context.critical({
               q.pointee.requeue(
                 from: source.physical, wake: wake, to: dest.physical, move: move,
-                newOwner: requeueOwner(of: dest),
                 change: { context.change($0, deadline: .max) })
             })
           else { return error(1) }

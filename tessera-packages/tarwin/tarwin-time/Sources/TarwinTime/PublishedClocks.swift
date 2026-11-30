@@ -30,16 +30,8 @@ public struct PublishedClocks: ~Copyable {
 
   /// Bad inputs leave both views unchanged. Sequence exhaustion instead
   /// closes both until the page can be replaced after all readers retire.
-  /// After a successful publication, invoke timer reprogramming with the new
-  /// kernel clock and same counter sample before dropping the clock lock. The
-  /// publication precedes the callback: an IRQ arriving in between rechecks
-  /// the new clock under that lock, while a publication failure leaves the
-  /// old comparator safely closed with the clock. Timerless boot callers may
-  /// use the empty default; every owner with timer queues must supply the
-  /// replanning edge rather than leaving the architectural comparator stale.
   public mutating func update(
-    _ change: ClockUpdate, counter: UInt64, authorizedBy resource: UInt64? = nil,
-    replanTimers: (SystemClocks, UInt64) -> Void = { _, _ in }
+    _ change: ClockUpdate, counter: UInt64, authorizedBy resource: UInt64? = nil
   ) -> Bool {
     guard var next = snapshot else { return false }
     switch change {
@@ -58,7 +50,6 @@ public struct PublishedClocks: ~Copyable {
     guard ok else { return false }
     guard writer.publish(next) else { snapshot = nil; return false }
     snapshot = next
-    replanTimers(next, counter)
     return true
   }
 }

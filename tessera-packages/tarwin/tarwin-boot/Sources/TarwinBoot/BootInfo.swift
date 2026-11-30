@@ -92,13 +92,8 @@ public func validBootInfo(_ info: BootInfo) -> Bool {
   if info.bootSet == 0 || !validExtent(info.bootSet, length: info.bootSetSize) { return false }
   if (info.logAddress == 0) != (info.logSize == 0) { return false }
   if info.logSize != 0 && !validExtent(info.logAddress, length: info.logSize) { return false }
-  if info.kernelVirtual < 1 << 63 || info.kernelVirtual & 4095 != 0
-    || info.kernelPhysical & 4095 != 0
-  {
-    return false
-  }
-  return info.slot <= 2 && (info.security & 0xe0) == 0 && info.year >= 1 && info.year <= 99
-    && info.month >= 1 && info.month <= 12 && info.week >= 1 && info.week <= 5
+  return info.slot <= 2 && (info.security & 0xe0) == 0 && info.month >= 1 && info.month <= 12
+    && info.week >= 1
 }
 
 func packedBootWord(_ info: BootInfo, offset: UInt64) -> UInt64 {
@@ -239,8 +234,8 @@ public func acceptBootByte(_ state: inout BootDecoder, byte: UInt8) -> Bool {
   return !state.invalid
 }
 
-// completeBootInfo validates only the block itself. The handoff reader also
-// checks the producing train against the approved release window before use.
+// The caller checks the producing train against the 52-entry release history
+// and validates all external physical spans before handing these to the MM.
 public func completeBootInfo(_ state: BootDecoder) -> Bool {
   return !state.invalid && state.nextByte == 4096 && validBootInfo(state.info)
 }

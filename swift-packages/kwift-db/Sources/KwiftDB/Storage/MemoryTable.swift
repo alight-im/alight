@@ -70,7 +70,7 @@ internal struct MemoryTable: Sendable {
   /// Finds the newest version of `key` that is visible at `snapshot`.
   func find(_ key: [UInt8], at snapshot: DatabaseUInt) -> Version? {
     var index = lowerBound(for: key)
-    while index < entries.count && entries[index].key == key {
+    while index < entries.count && KeyOrder.compare(entries[index].key, key) == 0 {
       if entries[index].sequence <= snapshot { return entries[index].version }
       index += 1
     }
@@ -79,12 +79,12 @@ internal struct MemoryTable: Sendable {
 
   /// Returns all entries in the half-open key range visible at `snapshot`.
   func entries(from start: [UInt8], to end: [UInt8], at snapshot: DatabaseUInt) -> [Entry] {
-    guard start.lexicographicallyPrecedes(end) else { return [] }
+    guard KeyOrder.precedes(start, end) else { return [] }
     var result: [Entry] = []
     var index = lowerBound(for: start)
     while index < entries.count {
       let entry = entries[index]
-      guard entry.key.lexicographicallyPrecedes(end) else { break }
+      guard KeyOrder.precedes(entry.key, end) else { break }
       if entry.sequence <= snapshot { result.append(entry) }
       index += 1
     }
@@ -102,7 +102,7 @@ internal struct MemoryTable: Sendable {
     var upper = entries.count
     while lower < upper {
       let middle = lower + (upper - lower) / 2
-      if entries[middle].key.lexicographicallyPrecedes(key) {
+      if KeyOrder.precedes(entries[middle].key, key) {
         lower = middle + 1
       } else {
         upper = middle
