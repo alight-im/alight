@@ -139,6 +139,7 @@ extension ELFReader {
     default: return false
     }
     return bytes[at] == (scale == 0 ? 0 : 1) && bytes[at + 1] == scale
+      && targetFeatureClosureMatches(.init(rebasing: bytes[extent]), machine: machine)
   }
 }
 
