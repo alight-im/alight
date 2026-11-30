@@ -71,7 +71,7 @@ private func purposeConstraints(
   var pathLength: UInt64?
   if let (first, afterFirst) = purposeElement(bytes, at: pos, end: end) {
     if first.tag == 0x01 {
-      guard let value = purposeBoolean(bytes, first) else { return nil }
+      guard let value = purposeBoolean(bytes, first), value else { return nil }
       ca = value
       pos = afterFirst
     }
