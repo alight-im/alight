@@ -17,9 +17,13 @@ public enum ArmStage1PermissionOverlay {
 
   /// POR permission encodings used by the gate. Protected data remains
   /// readable while closed and becomes readable and writable while open;
-  /// execution is never added by the overlay.
+  /// execution is never added by the overlay. The overlay masks the leaf's
+  /// permissions, so an index that must not restrict its memory at all —
+  /// every index but the gate's, starting with ordinary memory's index
+  /// zero — reads, writes and executes.
   public static let closedPermission: UInt64 = 1  // POE_R
   public static let openPermission: UInt64 = 5  // POE_RW
+  public static let unrestrictedPermission: UInt64 = 7  // POE_RWX
 
   /// The POIndex bits of `index`, or nil outside the architectural range.
   public static func indexBits(_ index: UInt8) -> UInt64? {

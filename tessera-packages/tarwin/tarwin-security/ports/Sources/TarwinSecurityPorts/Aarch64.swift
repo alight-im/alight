@@ -98,8 +98,37 @@
     }
 
     /// Enable the overlay on this CPU and leave writes refused. False when
-    /// the control register did not take or the overlay cannot be closed.
+    /// the permission register did not take, the control register did not
+    /// take or the overlay cannot be closed.
+    ///
+    /// POR_EL2's reset value is not architected, so enabling POE before the
+    /// register is initialized risks closing index zero — the overlay index
+    /// of every ordinary page — and with it all unindexed memory. The
+    /// register is therefore written first, with every index unrestricted
+    /// except this port's, before the control bit turns the mechanism on.
+    /// Unrestricted reads, writes and executes: the overlay masks the
+    /// leaf's permissions, so anything less would strip execution from
+    /// ordinary memory the moment the mechanism turns on.
     public func install() -> Bool {
+      var initial: UInt64 = 0
+      for entry in 0..<UInt64(ArmStage1PermissionOverlay.indexCount) {
+        let permission =
+          entry == UInt64(index)
+          ? ArmStage1PermissionOverlay.closedPermission
+          : ArmStage1PermissionOverlay.unrestrictedPermission
+        initial |= permission << (entry * 4)
+      }
+      writePermissionOverlay(initial)
+      for entry in 0..<UInt64(ArmStage1PermissionOverlay.indexCount) {
+        let expected =
+          entry == UInt64(index)
+          ? ArmStage1PermissionOverlay.closedPermission
+          : ArmStage1PermissionOverlay.unrestrictedPermission
+        guard
+          ArmStage1PermissionOverlay.permission(
+            in: readPermissionOverlay(), index: UInt8(entry)) == expected
+        else { return false }
+      }
       let current = armReadEL2TranslationControl2()
       if !ArmStage1PermissionOverlay.translationControlHasOverlay(current) {
         let enabled = ArmStage1PermissionOverlay.translationControlEnablingOverlay(current)
