@@ -15,7 +15,8 @@ Tarwin.md §21.2/§21.4/§21.5, DeviceKit.md §11.2, LibTessera.md §15.
   (DeviceKit §11.2 registration); **new**: offload enumeration struct, since
   today checksum is software-always and `UdpOffload` is unwired
 - queues: one TX/RX ring pair per hardware queue (`InterfaceTx`, `RxRing`
-  mechanism exists); RSS hashing/steering is composition-new
+  mechanism exists); RSS input steering is composition-owned by
+  `RssIngress`
 - addresses: assigned v4/v6 addresses with lifetimes from `RouterDiscovery`
   (SLAAC) and DHCP (user space, arrives via service)
 - link state and speed, statistics counters
@@ -94,5 +95,6 @@ ICMPv6-ND (`Neighbors`) sits beside this chain as before.
 3. Endpoint connect plumbing + option map
 4. ~~ICMP error demux + PMTUD~~ done (NetPump.inputIcmpError, reduceMtu)
 5. UDP offload integration (capabilities-gated)
-6. RSS input steering
+6. ~~RSS input steering~~ logical staging landed (`RssIngress`); physical
+   RX-ring ownership/refill remains part of interface composition
 7. MPTCP composition (largest; has its own design round)

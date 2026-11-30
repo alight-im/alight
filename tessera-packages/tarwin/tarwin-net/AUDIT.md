@@ -222,9 +222,14 @@ quiet-time policy across worker generations remains a composition concern.
 ## §21.4 Interfaces and drivers
 
 17. Ring-pair-per-hardware-queue exists and `RssKey` implements the
-    Toeplitz hash used for queue selection. Remaining gap: no multi-queue
-    input composition consumes the hash for steering — input demux is still
-    single-stream.
+    Toeplitz hash used for queue selection. `NetInterface` can now carry
+    the driver-programmed RSS key and expose `RssIngress`; `NetWorker`
+    accepts queue-tagged frames, reclassifies proven TCP/UDP tuples into
+    logical hash lanes, preserves per-lane FIFO and drains lanes
+    round-robin rather than as one global FIFO. Remaining gaps: no
+    composition object yet owns physical RX-ring posting, completion and
+    buffer refill across those lanes, and queue counts remain constrained
+    by the existing power-of-two `RssKey` indirection model.
 18. `InterfaceOffloads` now enumerates checksum, TCP segmentation, UDP
     segmentation, receive coalescing and VLAN capabilities, and loopback is
     a first-class driverless interface kind. Remaining gap: the endpoint and

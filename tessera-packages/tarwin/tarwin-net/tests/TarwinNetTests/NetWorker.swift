@@ -724,6 +724,55 @@ final class NetWorkerDatagramTests: XCTestCase {
       .wrongState)
   }
 
+  func testRssIngressReordersIndependentHardwareLanesInsideWorker() {
+    let key = RssKey((0..<40).map { UInt8($0) })!
+    let registration = NetInterface(
+      index: 1, kind: .hardware, hardwareAddress: [0x02, 0, 0, 0, 0, 1],
+      mtuRange: 68...9000, queueCount: 2, rssKey: key)!
+    let worker = NetWorker(
+      capacity: 8, interface: registration.index, epoch: registration.epoch,
+      entropy: { (77, nil) }, rssIngress: registration.rssIngress()!)
+    _ = worker.createEndpoint(koid: 34)
+    XCTAssertNil(
+      worker.bindDatagramEndpoint(
+        34, process: 7, local: [10, 0, 0, 1], port: 5000, packets: 4, bytes: 8192,
+        entitlements: clientBits))
+
+    func frame(_ sourcePort: UInt16, _ payload: UInt8) -> [UInt8] {
+      let route = UdpRoute(
+        family: .v4, source: [10, 0, 0, 2], destination: [10, 0, 0, 1],
+        sourcePort: sourcePort, destinationPort: 5000, hops: 64, mtu: 1500)
+      guard case .packet(let encoded) = udpOutput(route, [payload]) else {
+        XCTFail("no datagram")
+        return []
+      }
+      return encoded
+    }
+    func lane(_ sourcePort: UInt16) -> Int {
+      key.queue(
+        of: 2, source: [10, 0, 0, 2], destination: [10, 0, 0, 1],
+        sourcePort: sourcePort, destinationPort: 5000)!
+    }
+    var lane0: UInt16?, lane1: UInt16?
+    for port: UInt16 in 6000..<6100 {
+      if lane(port) == 0, lane0 == nil { lane0 = port }
+      if lane(port) == 1, lane1 == nil { lane1 = port }
+      if lane0 != nil && lane1 != nil { break }
+    }
+    guard let p0 = lane0, let p1 = lane1 else { return XCTFail("no two-lane ports") }
+
+    // The lane-1 frame is submitted first. Multi-queue input is not a
+    // single global FIFO: lane 0 is first in the initial round-robin cycle,
+    // so its datagram reaches the mailbox first.
+    XCTAssertTrue(worker.deliver(frame(p1, 0x11), queue: 1))
+    XCTAssertTrue(worker.deliver(frame(p0, 0x10), queue: 0))
+    worker.runPass(at: 1)
+    XCTAssertEqual(worker.pumpMailbox(34)?.count, 2)
+    XCTAssertEqual(worker.pumpMailbox(34)?.message(at: 0).bytes, [0x10])
+    XCTAssertEqual(worker.pumpMailbox(34)?.message(at: 1).bytes, [0x11])
+    XCTAssertFalse(worker.deliver(frame(p0, 0x12), queue: 2))
+  }
+
   func testInboundDatagramReachesMailbox() {
     let worker = makeWorker()
     _ = worker.createEndpoint(koid: 33)
