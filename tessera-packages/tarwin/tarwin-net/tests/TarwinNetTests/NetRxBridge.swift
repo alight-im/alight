@@ -53,12 +53,12 @@ final class NetRxBridgeTests: XCTestCase {
 
     var delivered: [(Int, UInt64, UInt64, UInt32)] = []
     XCTAssertTrue(
-      bridge.deliver(queue: 0, id: frame0.id, sync: { $0 == 31 }) {
-        delivered.append((0, $0, $1, $2))
+      bridge.deliver(queue: 0, id: frame0.id, sync: { $0 == 31 }) { pin, iova, bytes, _, _ in
+        delivered.append((0, pin, iova, bytes))
       })
     XCTAssertTrue(
-      bridge.deliver(queue: 1, id: frame1.id, sync: { $0 == 32 }) {
-        delivered.append((1, $0, $1, $2))
+      bridge.deliver(queue: 1, id: frame1.id, sync: { $0 == 32 }) { pin, iova, bytes, _, _ in
+        delivered.append((1, pin, iova, bytes))
       })
     XCTAssertEqual(delivered.count, 2)
     XCTAssertEqual(delivered[0].0, 0)
@@ -108,5 +108,50 @@ final class NetRxBridgeTests: XCTestCase {
     XCTAssertEqual(reclaimed[0].1, 41)
     XCTAssertEqual(reclaimed[1].0, 1)
     XCTAssertEqual(reclaimed[1].1, 42)
+  }
+
+  func testReceiveOffloadReportReachesConsumer() {
+    let raw = UnsafeMutableRawBufferPointer.allocate(byteCount: 12288, alignment: 4096)
+    defer { raw.deallocate() }
+    guard let mapping = IoRingMapping(initializing: raw, count: 64, stride: 64),
+      var producer = mapping.endpoint(completion: false, producer: true),
+      var consumer = mapping.endpoint(completion: false, producer: false)
+    else { return XCTFail("no ring") }
+    let bridge = NetRxBridge(queueCount: 1, slotsPerQueue: 2, maximumFrameBytes: 9216)!
+    XCTAssertEqual(
+      bridge.post(queue: 0, pin: 31, iova: 31 * 4096, ring: &producer),
+      .transferred(notifyPeer: false))
+    XCTAssertEqual(
+      bridge.post(queue: 0, pin: 32, iova: 32 * 4096, ring: &producer),
+      .transferred(notifyPeer: false))
+    var r0 = RingRecord(), r1 = RingRecord()
+    XCTAssertEqual(consumer.pop(into: &r0), .transferred(notifyPeer: false))
+    XCTAssertEqual(consumer.pop(into: &r1), .transferred(notifyPeer: false))
+    let frame0 = NetFrame(record: r0)!
+    let frame1 = NetFrame(record: r1)!
+    // A coalesced UDP train completion reports both flags and the segment
+    // size the driver used; an ordinary frame reports zero metadata.
+    let train = NetFrameDone(
+      direction: .receive, queue: 0, id: frame0.id, epoch: frame0.epoch, bytes: 4900,
+      offloads: 12, segmentSize: 1200)!.record()
+    XCTAssertEqual(bridge.receive(train)?.queue, 0)
+    let plain = NetFrameDone(
+      direction: .receive, queue: 0, id: frame1.id, epoch: frame1.epoch, bytes: 900)!.record()
+    XCTAssertEqual(bridge.receive(plain)?.queue, 0)
+    var report: (UInt32, UInt32, UInt32)?
+    XCTAssertTrue(
+      bridge.deliver(queue: 0, id: frame0.id, sync: { $0 == 31 }) { _, _, bytes, offloads, size in
+        report = (bytes, offloads, size)
+      })
+    XCTAssertEqual(report?.0, 4900)
+    XCTAssertEqual(report?.1, 12)
+    XCTAssertEqual(report?.2, 1200)
+    var zeros: (UInt32, UInt32)?
+    XCTAssertTrue(
+      bridge.deliver(queue: 0, id: frame1.id, sync: { $0 == 32 }) { _, _, _, offloads, size in
+        zeros = (offloads, size)
+      })
+    XCTAssertEqual(zeros?.0, 0)
+    XCTAssertEqual(zeros?.1, 0)
   }
 }

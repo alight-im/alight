@@ -3,7 +3,7 @@ import TarwinNetWire
 
 public struct RxSlot {
   fileprivate var id: UInt64 = 0, pin: UInt64 = 0, iova: UInt64 = 0, bytes: UInt32 = 0,
-    received: UInt32 = 0
+    received: UInt32 = 0, offloads: UInt32 = 0, segmentSize: UInt32 = 0
   public init() {}
 }
 /// One queue per hardware RX ring. A caller transfers a distinct writable
@@ -42,19 +42,25 @@ public struct InterfaceRxQueue: ~Copyable {
       d.bytes <= slots[i].bytes
     else { return nil }
     slots[i].received = d.bytes
+    slots[i].offloads = d.offloads
+    slots[i].segmentSize = d.segmentSize
     return d.id
   }
   /// sync removes device write access and performs cache maintenance. On
   /// failure nothing is delivered and the buffer stays pinned for retry.
+  /// The consume closure receives pin, IOVA, byte count and the offload
+  /// report the driver completed with — composition decides whether a
+  /// coalesced train needs splitting from those flags, this layer only
+  /// carries them.
   public mutating func deliver(
-    id: UInt64, sync: (UInt64) -> Bool, consume: (UInt64, UInt64, UInt32) -> Void
+    id: UInt64, sync: (UInt64) -> Bool, consume: (UInt64, UInt64, UInt32, UInt32, UInt32) -> Void
   ) -> Bool {
     guard phase == .running, id != 0, let i = slots.indices.first(where: { slots[$0].id == id }),
       slots[i].received > 0, sync(slots[i].pin)
     else { return false }
     let slot = slots[i]
     slots[i] = RxSlot()
-    consume(slot.pin, slot.iova, slot.received)
+    consume(slot.pin, slot.iova, slot.received, slot.offloads, slot.segmentSize)
     return true
   }
   public mutating func stop() { if phase == .running { phase = .stopped } }
@@ -76,11 +82,16 @@ public struct InterfaceRxQueue: ~Copyable {
   }
 }
 extension RxSlot {
-  fileprivate init(id: UInt64, pin: UInt64, iova: UInt64, bytes: UInt32, received: UInt32) {
+  fileprivate init(
+    id: UInt64, pin: UInt64, iova: UInt64, bytes: UInt32, received: UInt32, offloads: UInt32 = 0,
+    segmentSize: UInt32 = 0
+  ) {
     self.id = id
     self.pin = pin
     self.iova = iova
     self.bytes = bytes
     self.received = received
+    self.offloads = offloads
+    self.segmentSize = segmentSize
   }
 }

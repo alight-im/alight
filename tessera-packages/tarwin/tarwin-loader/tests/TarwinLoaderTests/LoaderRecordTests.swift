@@ -562,14 +562,14 @@ final class LoaderRecordTests: XCTestCase {
 
   func testApplyPlainRuntimeBindingsRequiresMatchingResolvedIdentifiers() throws {
     var records = Records()
-    records.tables = [[], [], [], le(0, 8) + le(7, 2) + le(8, 8) + le(19, 2),
+    records.tables = [[], [], [], le(0, 8) + le(7, 2) + le(8, 8) + le(32, 2),
       [], [], le(0, 4), []]
     records.counts = [0, 0, 0, 2, 0, 0, 1, 0]
     let section = records.serialized()
     let directory = try XCTUnwrap(readRecords(section))
     let bindings = [
       ResolvedRuntimeBinding(identifier: 7, address: 0x1234),
-      ResolvedRuntimeBinding(identifier: 19, address: 0x5678),
+      ResolvedRuntimeBinding(identifier: 32, address: 0x5678),
     ]
     var memory = [UInt8](repeating: 0xa5, count: 16)
     func apply(_ machine: UInt16, _ resolved: [ResolvedRuntimeBinding]) -> Bool {
@@ -592,8 +592,13 @@ final class LoaderRecordTests: XCTestCase {
     XCTAssertFalse(apply(0, bindings))
     XCTAssertFalse(apply(ElfMachine.x64, [bindings[0]]))
     XCTAssertFalse(apply(ElfMachine.x64, [
-      bindings[0], ResolvedRuntimeBinding(identifier: 20, address: 0x5678),
+      bindings[0], ResolvedRuntimeBinding(identifier: 33, address: 0x5678),
     ]))
+    XCTAssertFalse(knownRuntimeIdentifier(0x13))
+    XCTAssertFalse(knownRuntimeIdentifier(0x0803))
+    XCTAssertTrue(knownRuntimeIdentifier(0x0802))
+    XCTAssertTrue(knownRuntimeIdentifier(0x0862))
+    XCTAssertFalse(knownRuntimeIdentifier(0x0863))
     XCTAssertEqual(memory, before)
     var small = [UInt8](repeating: 0xa5, count: 8)
     XCTAssertFalse(section.withUnsafeBytes { bytes in

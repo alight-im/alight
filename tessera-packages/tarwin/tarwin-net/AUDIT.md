@@ -241,9 +241,11 @@ quiet-time policy across worker generations remains a composition concern.
     record words (zero-filled legacy records decode unchanged). Remaining
     gap: the transmit queue propagates validated offload requests from each
     TxPacket into the ring descriptor (invalid shapes are rejected at
-    enqueue, never wedging a flow), but no composition layer yet decides
-    hardware segmentation from interface capabilities — checksum is
-    software-always in the wire codecs, and UDP GSO/GRO remains
+    enqueue, never wedging a flow), and receive delivery carries the
+    driver's offload report — flags and segment size — verbatim to the
+    consumer. Remaining gap: no composition layer yet decides hardware
+    segmentation or train splitting from interface capabilities, checksum
+    is software-always in the wire codecs, and UDP GSO/GRO remains
     disconnected from interface offload state.
 
 ## §21.5 Queueing
