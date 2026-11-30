@@ -59,7 +59,7 @@ private func acpiPropertyValue(_ value: AMLValue, namespace: AMLNamespace, depth
 /// object is the specification's alternating UUID-buffer/data-package pairs.
 /// Other well-formed UUIDs are left to the subsystem that owns them; malformed
 /// device-property data is nil, never a partial list a driver could trust.
-func acpiDeviceProperties(_ value: AMLValue, namespace: AMLNamespace)
+public func acpiDeviceProperties(_ value: AMLValue, namespace: AMLNamespace)
   -> [PlatformACPIProperty]?
 {
   guard case .package(let entries) = value, !entries.isEmpty, entries.count % 2 == 0
