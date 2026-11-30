@@ -178,8 +178,9 @@ final class VirtTranslationRevocationBatchTests: XCTestCase {
       guard case .transaction(let transaction, .revokeTranslations(backingID, .allConsumers)) = started
       else { return XCTFail("copy-on-write fault must begin with revocation") }
 
-      let report = director.executeTranslationRevocationBatch(
-        backingID, scope: .allConsumers, invalidate: { _ in true })
+      guard let report = director.executeTranslationRevocationBatch(
+        transaction, invalidate: { _ in true })
+      else { return XCTFail("transaction revocation batch must be valid") }
       XCTAssertEqual(report.completed, 2)
       XCTAssertTrue(report.exhaustedTargets)
       guard case .restoreBacking(.copyOnWrite, backingID) = director.finishRevocation(
@@ -257,6 +258,127 @@ final class VirtTranslationRevocationBatchTests: XCTestCase {
       XCTAssertEqual(director.shares.activeCount(), 32)
       XCTAssertEqual(director.handoffs.snapshot(of: backingID)?.writeConsumers, 0)
       XCTAssertEqual(director.handoffs.snapshot(of: backingID)?.consumers, 32)
+    }
+  }
+
+  func testCursorDoesNotRescanNonTargetPrefixAcrossSparseScopedQuanta() {
+    withDirector(shareCapacity: 160) { director in
+      // Insert writers first and readers second. Chain order is newest first,
+      // so the exact backing chain has a large read-only prefix followed by
+      // all writable revocation targets. The first quantum must pass that
+      // prefix once; later quanta must resume at the remaining writers rather
+      // than paying the prefix again.
+      for index in 0..<64 {
+        _ = admit(
+          director, virtualAddress: UInt64(0x20_000 + index * 0x1000), write: true)
+      }
+      for index in 0..<64 {
+        _ = admit(
+          director, virtualAddress: UInt64(0x120_000 + index * 0x1000), write: false)
+      }
+      XCTAssertEqual(
+        director.beginBackingTransfer(
+          backingID, kind: .copyOnWrite, lease: nil, mutation: .protectToReadExecute),
+        .revokeRequired(64))
+
+      var cursor = VirtTranslationRevocationCursor()
+      let first = director.executeTranslationRevocationBatch(
+        backingID, scope: .writableConsumers, cursor: &cursor, invalidate: { _ in true })
+      XCTAssertEqual(first.targetCount, 32)
+      XCTAssertEqual(first.completed, 32)
+      XCTAssertFalse(first.exhaustedTargets)
+      XCTAssertEqual(director.shares.revocationTargetProbeCount(), 96)
+
+      let second = director.executeTranslationRevocationBatch(
+        backingID, scope: .writableConsumers, cursor: &cursor, invalidate: { _ in true })
+      XCTAssertEqual(second.targetCount, 32)
+      XCTAssertEqual(second.completed, 32)
+      XCTAssertTrue(second.exhaustedTargets)
+      XCTAssertFalse(translationRevocationBatchWorkRemains(second))
+      XCTAssertEqual(second.lastStatus, .ready)
+      XCTAssertEqual(director.shares.revocationTargetProbeCount(), 32)
+      XCTAssertEqual(director.handoffs.snapshot(of: backingID)?.writeConsumers, 0)
+      XCTAssertEqual(director.handoffs.snapshot(of: backingID)?.consumers, 64)
+      XCTAssertEqual(director.shares.activeCount(), 64)
+    }
+  }
+
+  func testRefusalRewindsCursorToTheRefusedTargetOnly() {
+    withDirector(shareCapacity: 48) { director in
+      for index in 0..<3 {
+        _ = admit(
+          director, virtualAddress: UInt64(0x20_000 + index * 0x1000), write: true)
+      }
+      for index in 0..<32 {
+        _ = admit(
+          director, virtualAddress: UInt64(0x60_000 + index * 0x1000), write: false)
+      }
+      XCTAssertEqual(
+        director.beginBackingTransfer(
+          backingID, kind: .copyOnWrite, lease: nil, mutation: .protectToReadExecute),
+        .revokeRequired(3))
+
+      var cursor = VirtTranslationRevocationCursor()
+      var calls = 0
+      let refused = director.executeTranslationRevocationBatch(
+        backingID, scope: .writableConsumers, cursor: &cursor,
+        invalidate: { _ in
+          calls += 1
+          return calls != 2
+        })
+      XCTAssertEqual(refused.targetCount, 3)
+      XCTAssertEqual(refused.completed, 1)
+      XCTAssertEqual(refused.failed, 1)
+      XCTAssertTrue(refused.invalidationRefused)
+      XCTAssertEqual(director.shares.revocationTargetProbeCount(), 35)
+
+      let retried = director.executeTranslationRevocationBatch(
+        backingID, scope: .writableConsumers, cursor: &cursor, invalidate: { _ in true })
+      XCTAssertEqual(retried.targetCount, 2)
+      XCTAssertEqual(retried.completed, 2)
+      XCTAssertTrue(retried.exhaustedTargets)
+      XCTAssertEqual(retried.lastStatus, .ready)
+      // The retry resumed at the refused writer: the already invalidated
+      // writer and the read-only prefix were not walked again.
+      XCTAssertEqual(director.shares.revocationTargetProbeCount(), 2)
+      XCTAssertEqual(director.handoffs.snapshot(of: backingID)?.writeConsumers, 0)
+    }
+  }
+
+  func testCancellationInvalidatesCursorAcrossANewTransferAttempt() {
+    withDirector(shareCapacity: 64) { director in
+      for index in 0..<40 {
+        _ = admit(
+          director, virtualAddress: UInt64(0x20_000 + index * 0x1000), write: true)
+      }
+      XCTAssertEqual(
+        director.beginBackingTransfer(
+          backingID, kind: .copyOnWrite, lease: nil, mutation: .protectToReadExecute),
+        .revokeRequired(40))
+
+      var cursor = VirtTranslationRevocationCursor()
+      let first = director.executeTranslationRevocationBatch(
+        backingID, scope: .writableConsumers, cursor: &cursor, invalidate: { _ in true })
+      XCTAssertEqual(first.completed, 32)
+      XCTAssertFalse(first.exhaustedTargets)
+      XCTAssertTrue(director.cancelBackingTransfer(backingID, mutation: .protectToReadExecute))
+
+      // Cancellation reopens admission. A writable consumer published now is
+      // inserted ahead of the old cursor position, so only transfer-epoch
+      // keying can prevent that cursor from skipping it on the next attempt.
+      _ = admit(director, virtualAddress: 0x80_000, write: true)
+      XCTAssertEqual(
+        director.beginBackingTransfer(
+          backingID, kind: .copyOnWrite, lease: nil, mutation: .protectToReadExecute),
+        .revokeRequired(9))
+
+      let second = director.executeTranslationRevocationBatch(
+        backingID, scope: .writableConsumers, cursor: &cursor, invalidate: { _ in true })
+      XCTAssertEqual(second.targetCount, 9)
+      XCTAssertEqual(second.completed, 9)
+      XCTAssertTrue(second.exhaustedTargets)
+      XCTAssertEqual(second.lastStatus, .ready)
+      XCTAssertEqual(director.handoffs.snapshot(of: backingID)?.writeConsumers, 0)
     }
   }
 
