@@ -58,6 +58,11 @@ public final class NetPump {
   /// Loopback-kind interfaces never set it — their frames are validated
   /// entirely in software.
   public var udpChecksumOffload = false
+  /// Interface TCP checksum-offload consumption: composition sets this
+  /// once when the worker's interface completes TCP checksums in hardware.
+  /// Stamped onto every path the pump constructs or adopts and passed to
+  /// reset encoding; loopback-kind interfaces never set it.
+  public var tcpChecksumOffload = false
   /// Interface segmentation-offload consumption: when set, an oversized
   /// datagram is emitted as one merged frame and the hardware re-segments
   /// it; when clear, the software train fallback emits per-segment wire
@@ -623,9 +628,11 @@ public final class NetPump {
       box.pipe.dssPathValidated,
       box.pipe.session.permitsPeerJoin(address: path.remote, port: path.remotePort)
     else { return nil }
+    var stampedPath = path
+    stampedPath.checksumOffload = tcpChecksumOffload
     guard let machine = box.pipe.mintJoin(localAddress: path.local, backup: backup),
       let conn = TcpConnection(
-      path: path, initialSequence: initialSequence, receiveBytes: receiveBytes, retries: 5,
+      path: stampedPath, initialSequence: initialSequence, receiveBytes: receiveBytes, retries: 5,
       multipathJoin: machine)
     else { return nil }
     guard let id = add(consume conn) else { return nil }
@@ -1646,7 +1653,7 @@ public final class NetPump {
       if listening { return .listener }
       // No connection, no listener: RFC 793 §3.4 reset, paced like all
       // egress. tcpResetPacket itself declines resets in response to resets.
-      if let reply = tcpResetPacket(segment, hops: 64) {
+      if let reply = tcpResetPacket(segment, hops: 64, checksumOffload: tcpChecksumOffload) {
         let flow = flowKey(
           family: segment.family, source: segment.destination, destination: segment.source,
           sourcePort: segment.destinationPort, destinationPort: segment.sourcePort,

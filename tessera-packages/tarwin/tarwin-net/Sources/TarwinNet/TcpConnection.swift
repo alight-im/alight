@@ -1,6 +1,14 @@
 /// An established route is supplied by the network policy/route owner. It
 /// reserves the source port and prevents reuse of a live or TIME-WAIT tuple.
 public struct TcpPath: Equatable {
+  /// Offload-consumption state is a property of the interface generation,
+  /// never of the connection's identity: two paths with the same tuple and
+  /// route facts are the same path whether or not hardware completes their
+  /// checksums.
+  public static func == (a: TcpPath, b: TcpPath) -> Bool {
+    a.local == b.local && a.remote == b.remote && a.localPort == b.localPort
+      && a.remotePort == b.remotePort && a.mtu == b.mtu && a.hops == b.hops && a.dscp == b.dscp
+  }
   public let local: [UInt8], remote: [UInt8], localPort: UInt16, remotePort: UInt16, mtu: Int
   /// Endpoint-controlled emission fields. They are mutable because Ttl and
   /// TypeOfService are live endpoint options; addresses, ports and MTU are
@@ -9,6 +17,11 @@ public struct TcpPath: Equatable {
   /// DSCP in the upper six bits of the IP traffic class. The low two ECN
   /// bits belong to congestion control and are never part of this value.
   public var dscp: UInt8
+  /// Transmit checksum-offload consumption for this path: when set, encode
+  /// writes only the pseudo-header partial sum and the interface hardware
+  /// completes it (same contract as UDP, EX-103). Composition stamps it
+  /// once per connection when the egress interface has the capability.
+  public var checksumOffload = false
   public init?(
     local: [UInt8], remote: [UInt8], localPort: UInt16, remotePort: UInt16, mtu: Int,
     hops: UInt8 = 64, dscp: UInt8 = 0
@@ -83,7 +96,11 @@ public struct TcpPath: Equatable {
     b.replaceSubrange(ip + 20..<ip + 20 + options.count, with: options)
     b.append(contentsOf: data)
     let pseudo = sumBytes(b, addr, local.count * 2, 0) + UInt32(tcp) + 6
-    putWord(&b, ip + 16, 0xffff ^ sumBytes(b, ip, tcp, (pseudo & 0xffff) + (pseudo >> 16)))
+    if checksumOffload {
+      putWord(&b, ip + 16, (pseudo & 0xffff) + (pseudo >> 16) & 0xffff)
+    } else {
+      putWord(&b, ip + 16, 0xffff ^ sumBytes(b, ip, tcp, (pseudo & 0xffff) + (pseudo >> 16)))
+    }
     return b
   }
 }

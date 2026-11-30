@@ -418,7 +418,7 @@ public final class NetWorker {
       addressId: 0
     )
     guard
-      let listener = TcpListener(
+      var listener = TcpListener(
         serverEntitled: true, local: local, port: port, interface: UInt64(interface),
         epoch: epoch, backlog: backlog, receiveBytes: receiveBytes, control: control,
         fastOpen: fastOpenAuthority,
@@ -428,6 +428,7 @@ public final class NetWorker {
             pump?.joinParameters(forToken: token, localAddress: address)
           } : nil)
     else { return .invalidTuple }
+    listener.checksumOffload = pump.tcpChecksumOffload
     let id = pump.addListener(consume listener)
     endpoints[koid] = .listener(id)
     return nil
@@ -494,9 +495,11 @@ public final class NetWorker {
     } else {
       key = pump.freshMultipathKey(draw: pump.sessionEntropy)
     }
+    var stampedPath = path
+    stampedPath.checksumOffload = pump.tcpChecksumOffload
     guard
       let connection = TcpConnection(
-        path: path, initialSequence: initialSequence ?? self.initialSequence(for: path, at: now),
+        path: stampedPath, initialSequence: initialSequence ?? self.initialSequence(for: path, at: now),
         receiveBytes: receiveBytes,
         retries: retries, multipathKey: key)
     else { return .failure(.invalidTuple) }
@@ -1573,6 +1576,7 @@ public final class NetWorker {
     if egress.bytes.count >= 20 {
       let v4 = egress.bytes[0] == 0x45
       let proto = v4 ? egress.bytes[9] : egress.bytes[6]
+      if proto == 6, pump.tcpChecksumOffload { offloads |= 1 }
       if proto == 17 {
         if pump.udpChecksumOffload { offloads |= 1 }
         // Segmentation marking is exact for the same reason as checksum:
