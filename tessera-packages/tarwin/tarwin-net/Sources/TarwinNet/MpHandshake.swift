@@ -23,6 +23,7 @@ public struct MpHandshake {
   private let requireChecksum: Bool
   private var peerKey: UInt64?
   private var ackFlags: UInt8?
+  private(set) var peerProhibitsSourceJoins = false
 
   public init(key: UInt64, requireChecksum: Bool = false) {
     localKey = key
@@ -53,6 +54,7 @@ public struct MpHandshake {
     }
     peerKey = key
     ackFlags = flags
+    peerProhibitsSourceJoins = reply.flags & MpCapable.flagNoSubflowsToSource != 0
     outcome = .capable(checksum: MpCapableNegotiation.checksumRequired(ackFlags: flags))
   }
 
@@ -119,6 +121,11 @@ public struct MpResponder {
   public let localKey: UInt64
   private var synFlags: UInt8?
   private var peerKey: UInt64?
+
+  var peerProhibitsSourceJoins: Bool {
+    guard case .capable = outcome, let synFlags else { return false }
+    return synFlags & MpCapable.flagNoSubflowsToSource != 0
+  }
 
   /// nil key means the listener does not speak multipath: outcome stays
   /// proposed and every emission is nil, which encodes no option at all.
@@ -227,6 +234,8 @@ public struct MpJoinHandshake {
   }
   public private(set) var outcome = Outcome.proposed
   public let addressId: UInt8, backup: Bool
+  /// The responder's address ID, available after its proof validates.
+  public private(set) var peerAddressId: UInt8?
   private let localKey: UInt64, peerKey: UInt64, peerToken: UInt32, nonce: UInt32
   /// Session keys the join was minted from — composition correlates the
   /// validated subflow to its session through exactly this.
@@ -278,6 +287,7 @@ public struct MpJoinHandshake {
       return
     }
     responderHmac = reply.truncatedHmac
+    peerAddressId = reply.addressId
     outcome = .joined(peerNonce: peerNonce)
   }
 
@@ -384,4 +394,6 @@ public struct MpJoinResponder {
   /// The initiator's advertised address id, for the session's removal
   /// signalling once MP_RST/ADD_ADDR composition lands.
   public var initiatorAddressId: UInt8 { peerAddressId }
+  /// The local address ID sent in the SYN/ACK.
+  public var responderAddressId: UInt8 { addressId }
 }

@@ -8,24 +8,26 @@ final class MpPipeTests: XCTestCase {
   private var clientIdsn: UInt64 { mptcpIdsn(clientKey, sha256: TarwinNet.sha256) &+ 1 }
   private var serverIdsn: UInt64 { mptcpIdsn(serverKey, sha256: TarwinNet.sha256) &+ 1 }
 
-  private func confirmCapable(_ connection: inout TcpConnection) -> Bool {
+  private func confirmCapable(_ connection: inout TcpConnection, timestamp: Bool = false) -> Bool {
     let body = DssOption(
       dataAck: clientIdsn, dataSequence: nil, subflowSequence: nil,
       dataLevelLength: nil, checksum: nil, dataFin: false
     ).encode(ack64: true, dsn64: false)
     var options: [UInt8] = [30, UInt8(2 + body.count)] + body
+    if timestamp { options += tcpTimestamp(51, echo: 10) }
     while options.count % 4 != 0 { options.append(1) }
     guard let segment = tcpSegment(wire(71, [], flags: 16, options: options, ack: 1001, window: 60000))
     else { return false }
     return connection.input(segment, at: 2) { _ in true }
   }
 
-  private func openExternal(confirmed: Bool = true) -> TcpConnection? {
+  private func openExternal(confirmed: Bool = true, timestamp: Bool = false) -> TcpConnection? {
     let synAckBody = MpCapable(
       version: 1, flags: MpCapable.flagHmacSha256, senderKey: serverKey, receiverKey: nil,
       dataLevelLength: nil
     ).encode(role: .synAck, checksum: false)
     var options: [UInt8] = [2, 4, 5, 0xb4, 30, UInt8(2 + synAckBody.count)] + synAckBody
+    if timestamp { options += tcpTimestamp(50, echo: 10) }
     while options.count % 4 != 0 { options.append(1) }
     let synAckBytes = wire(70, [], flags: 18, options: options, ack: 1001, window: 60000)
     guard let synAck = tcpSegment(synAckBytes),
@@ -34,13 +36,14 @@ final class MpPipeTests: XCTestCase {
         remotePort: synAck.sourcePort, mtu: 1500),
       var c = TcpConnection(
         path: path, initialSequence: 1000, receiveBytes: 65536, retries: 3,
+        timestampOffset: timestamp ? 10 : nil,
         multipathKey: clientKey)
     else { return nil }
     guard (c.connect(at: 0) { _ in true }), (c.input(synAck, at: 1) { _ in true }) else {
       return nil
     }
     _ = c.pump(at: 2) { _ in true }
-    guard !confirmed || confirmCapable(&c) else { return nil }
+    guard !confirmed || confirmCapable(&c, timestamp: timestamp) else { return nil }
     guard c.installScheduler() else { return nil }
     return c
   }
@@ -348,8 +351,9 @@ final class MpPipeTests: XCTestCase {
   }
 
   /// Feed a control-only inbound segment carrying one multipath option body.
-  private func feedControl(_ c: inout TcpConnection, body: [UInt8], at: UInt64) {
+  private func feedControl(_ c: inout TcpConnection, body: [UInt8], at: UInt64, timestamp: UInt32? = nil) {
     var options: [UInt8] = [30, UInt8(2 + body.count)] + body
+    if let timestamp { options += tcpTimestamp(timestamp, echo: 10) }
     while options.count % 4 != 0 { options.append(1) }
     let segment = tcpSegment(
       wire(71, [], flags: 16, options: options, ack: 1001, window: 60000))!
@@ -606,21 +610,144 @@ final class MpPipeTests: XCTestCase {
     feedControl(&c, body: forged.encode(), at: 5)
     pipe.input(subflow: 1, connection: &c)
     XCTAssertTrue(pipe.drainControl().isEmpty)
+    XCTAssertTrue(pipe.session.advertisedPeerAddresses(for: 9).isEmpty)
   }
 
   func testAddAddrValidHmacSurfaces() {
     guard var c = openExternal() else { return XCTFail("no connection") }
     var pipe = makePipe()
     pipe.addSubflow(1, mss: 1000)
+    XCTAssertTrue(pipe.write([1, 2][...]))
+    XCTAssertEqual(pipe.service(subflow: 1, connection: &c, at: 4, limit: 1000) { _ in true }, 2)
     // the peer (serverKey) proves toward us (clientKey)
     let hmac = mpAddAddrHmac(
       ownKey: serverKey, peerKey: clientKey, addressId: 9, address: [10, 0, 0, 1], port: nil,
       sha256: TarwinNet.sha256)
     let valid = MpAddAddr(
       echoing: false, addressId: 9, address: [10, 0, 0, 1], port: nil, truncatedHmac: hmac)
-    feedControl(&c, body: valid.encode(), at: 5)
+    var body = valid.encode()
+    body[0] |= 0x0e
+    feedControl(&c, body: body, at: 5)
     pipe.input(subflow: 1, connection: &c)
     XCTAssertEqual(pipe.drainControl(), [.addressAdded(id: 9, address: [10, 0, 0, 1], port: nil, echo: false)])
+    XCTAssertEqual(pipe.session.advertisedPeerAddresses(for: 9), [
+      .init(address: [10, 0, 0, 1], port: 80)
+    ])
+    XCTAssertTrue(pipe.hasPendingControl(1))
+    _ = pipe.service(subflow: 1, connection: &c, at: 6, limit: 0) { _ in false }
+    XCTAssertTrue(pipe.hasPendingControl(1))
+    var reply: TcpSegment?
+    _ = pipe.service(subflow: 1, connection: &c, at: 7, limit: 0) { bytes in
+      reply = tcpSegment(bytes)
+      return true
+    }
+    XCTAssertFalse(pipe.hasPendingControl(1))
+    XCTAssertEqual(reply?.sequence, 1003)
+    guard let option = reply?.options.multipath.first(where: { $0.subtype == 3 }),
+      let echo = MpAddAddr.decode(option.body)
+    else { return XCTFail("missing ADD_ADDR echo") }
+    XCTAssertEqual(echo, MpAddAddr(
+      echoing: true, addressId: 9, address: [10, 0, 0, 1], port: nil, truncatedHmac: []))
+    feedControl(&c, body: echo.encode(), at: 8)
+    pipe.input(subflow: 1, connection: &c)
+    XCTAssertFalse(pipe.hasPendingControl(1))
+  }
+
+  func testAddAddrEchoSurvivesSubflowRemoval() {
+    guard var first = openExternal(), var survivor = openExternal() else {
+      return XCTFail("no connections")
+    }
+    var pipe = makePipe()
+    pipe.addSubflow(1, mss: 1000, first: true)
+    pipe.addSubflow(2, mss: 1000)
+    let address: [UInt8] = [10, 0, 0, 1]
+    let hmac = mpAddAddrHmac(
+      ownKey: serverKey, peerKey: clientKey, addressId: 9, address: address, port: nil,
+      sha256: TarwinNet.sha256)
+    let body = MpAddAddr(
+      echoing: false, addressId: 9, address: address, port: nil, truncatedHmac: hmac).encode()
+    feedControl(&first, body: body, at: 5)
+    pipe.input(subflow: 1, connection: &first)
+    pipe.removeSubflow(1)
+    XCTAssertTrue(pipe.hasPendingControl(2))
+    var reply: TcpSegment?
+    _ = pipe.service(subflow: 2, connection: &survivor, at: 6, limit: 0) {
+      reply = tcpSegment($0)
+      return true
+    }
+    XCTAssertFalse(pipe.hasPendingControl(2))
+    XCTAssertTrue(reply?.options.multipath.contains { $0.subtype == 3 } == true)
+  }
+
+  func testAuthenticatedAdvertisementIdCannotChangeUntilRemoved() {
+    guard var connection = openExternal() else { return XCTFail("no connection") }
+    var pipe = makePipe()
+    pipe.addSubflow(1, mss: 1000, first: true)
+    let first: [UInt8] = [10, 0, 0, 1]
+    let second: [UInt8] = [10, 0, 0, 2]
+    func advertisement(_ address: [UInt8]) -> [UInt8] {
+      let hmac = mpAddAddrHmac(
+        ownKey: serverKey, peerKey: clientKey, addressId: 9, address: address, port: nil,
+        sha256: TarwinNet.sha256)
+      return MpAddAddr(
+        echoing: false, addressId: 9, address: address, port: nil, truncatedHmac: hmac).encode()
+    }
+    feedControl(&connection, body: advertisement(first), at: 5)
+    pipe.input(subflow: 1, connection: &connection)
+    XCTAssertEqual(pipe.drainControl(), [.addressAdded(id: 9, address: first, port: nil, echo: false)])
+    feedControl(&connection, body: advertisement(second), at: 6)
+    pipe.input(subflow: 1, connection: &connection)
+    XCTAssertTrue(pipe.drainControl().isEmpty)
+    XCTAssertEqual(pipe.session.advertisedPeerAddresses(for: 9), [.init(address: first, port: 80)])
+    feedControl(&connection, body: MpRemoveAddr(addressIds: [3, 9]).encode(), at: 7)
+    pipe.input(subflow: 1, connection: &connection)
+    XCTAssertEqual(pipe.drainControl(), [.addressRemoved(ids: [9])])
+    XCTAssertTrue(pipe.session.advertisedPeerAddresses(for: 9).isEmpty)
+    feedControl(&connection, body: advertisement(second), at: 8)
+    pipe.input(subflow: 1, connection: &connection)
+    XCTAssertEqual(pipe.drainControl(), [.addressAdded(id: 9, address: second, port: nil, echo: false)])
+    XCTAssertEqual(pipe.session.advertisedPeerAddresses(for: 9), [.init(address: second, port: 80)])
+  }
+
+  func testAddressControlsKeepNegotiatedTimestamps() {
+    guard var connection = openExternal(timestamp: true) else { return XCTFail("no connection") }
+    var pipe = makePipe()
+    pipe.addSubflow(1, mss: 1000, first: true)
+    let address: [UInt8] = [10, 0, 0, 1]
+    let hmac = mpAddAddrHmac(
+      ownKey: serverKey, peerKey: clientKey, addressId: 9, address: address, port: nil,
+      sha256: TarwinNet.sha256)
+    let body = MpAddAddr(
+      echoing: false, addressId: 9, address: address, port: nil, truncatedHmac: hmac).encode()
+    feedControl(&connection, body: body, at: 5, timestamp: 52)
+    pipe.input(subflow: 1, connection: &connection)
+    var reply: TcpSegment?
+    _ = pipe.service(subflow: 1, connection: &connection, at: 6, limit: 0) {
+      reply = tcpSegment($0)
+      return true
+    }
+    XCTAssertNotNil(reply?.options.timestamp)
+    XCTAssertEqual(reply?.options.timestampEcho, 52)
+    XCTAssertTrue(reply?.options.multipath.contains { $0.subtype == 3 } == true)
+
+    let v6 = MpAddAddr(
+      echoing: false, addressId: 10, address: [UInt8](repeating: 1, count: 16),
+      port: 443, truncatedHmac: [UInt8](repeating: 1, count: 8)).encode()
+    var advertisement: TcpSegment?
+    XCTAssertTrue(connection.sendMultipathControl(body: v6, at: 7) {
+      advertisement = tcpSegment($0)
+      return true
+    })
+    XCTAssertNotNil(advertisement?.options.timestamp)
+    XCTAssertEqual(advertisement?.options.multipath.first(where: { $0.subtype == 3 })?.body, v6[...])
+    var failure: TcpSegment?
+    XCTAssertTrue(connection.sendMultipathFail(dataSequence: 123, at: 8) {
+      failure = tcpSegment($0)
+      return true
+    })
+    XCTAssertNotNil(failure?.options.timestamp)
+    let option = failure?.options.multipath.first(where: { $0.subtype == 6 })
+    XCTAssertEqual(option.flatMap { MpFail.decode($0.body) }?.dataSequence, 123)
   }
 
   func testSubflowDeathRetransmitsOnSurvivor() {
@@ -1133,7 +1260,7 @@ final class MpPipeTests: XCTestCase {
     XCTAssertEqual(c.readable, 0)
   }
 
-  func testControlEventsSurfaceTyped() {
+  func testControlEventsIgnoreUnknownAddressRemoval() {
     guard var c = openExternal() else { return XCTFail("no connection") }
     var pipe = makePipe()
     pipe.addSubflow(1, mss: 1000)
@@ -1148,8 +1275,94 @@ final class MpPipeTests: XCTestCase {
     XCTAssertTrue(c.input(segment, at: 5) { _ in true })
     pipe.input(subflow: 1, connection: &c)
     let events = pipe.drainControl()
-    XCTAssertEqual(events, [.priority(backup: true), .addressRemoved(ids: [3])])
+    XCTAssertEqual(events, [.priority(backup: true)])
     XCTAssertTrue(pipe.drainControl().isEmpty)
+  }
+
+  func testAddressRemovalFiltersUnknownIdsWithoutClosingLiveSubflow() {
+    guard var connection = openExternal() else { return XCTFail("no connection") }
+    var pipe = makePipe()
+    pipe.addSubflow(1, mss: 1000, first: true)
+    let subflow = MpSession.Subflow(
+      local: connection.path.local, remote: connection.path.remote,
+      localPort: connection.path.localPort, remotePort: connection.path.remotePort,
+      localAddressId: 0, remoteAddressId: 7, active: true)
+    XCTAssertTrue(pipe.attachSessionSubflow(subflow, id: 1))
+    feedControl(&connection, body: MpRemoveAddr(addressIds: [3, 7, 7]).encode(), at: 5)
+    pipe.input(subflow: 1, connection: &connection)
+    XCTAssertEqual(pipe.drainControl(), [.addressRemoved(ids: [7])])
+    XCTAssertEqual(pipe.session.subflowCount, 1)
+    XCTAssertEqual(pipe.session.observedPeerAddresses(for: 7), [subflow.remote])
+    XCTAssertTrue(pipe.hasPendingControl(1))
+    _ = pipe.service(subflow: 1, connection: &connection, at: 6, limit: 0) { _ in false }
+    XCTAssertTrue(pipe.hasPendingControl(1))
+    var probe: TcpSegment?
+    _ = pipe.service(subflow: 1, connection: &connection, at: 7, limit: 0) {
+      probe = tcpSegment($0)
+      return true
+    }
+    XCTAssertFalse(pipe.hasPendingControl(1))
+    XCTAssertEqual(probe?.sequence, 1000)
+    XCTAssertEqual(connection.state, .established)
+    feedControl(&connection, body: MpRemoveAddr(addressIds: [7]).encode(), at: 8)
+    pipe.input(subflow: 1, connection: &connection)
+    XCTAssertTrue(pipe.drainControl().isEmpty)
+  }
+
+  func testRemovalProbeDisarmsWhenPathAlreadyReset() {
+    guard var connection = openExternal() else { return XCTFail("no connection") }
+    var pipe = makePipe()
+    pipe.addSubflow(1, mss: 1000, first: true)
+    let subflow = MpSession.Subflow(
+      local: connection.path.local, remote: connection.path.remote,
+      localPort: connection.path.localPort, remotePort: connection.path.remotePort,
+      localAddressId: 0, remoteAddressId: 7, active: true)
+    XCTAssertTrue(pipe.attachSessionSubflow(subflow, id: 1))
+    feedControl(&connection, body: MpRemoveAddr(addressIds: [7]).encode(), at: 5)
+    pipe.input(subflow: 1, connection: &connection)
+    XCTAssertTrue(pipe.hasPendingControl(1))
+    connection.abort()
+    var emitted = false
+    _ = pipe.service(subflow: 1, connection: &connection, at: 6, limit: 0) { _ in
+      emitted = true
+      return true
+    }
+    XCTAssertFalse(emitted)
+    XCTAssertFalse(pipe.hasPendingControl(1))
+  }
+
+  func testRemoveAddrProbesEveryMatchingSubflowOnly() {
+    guard var first = openExternal(), var second = openExternal(), var other = openExternal()
+    else { return XCTFail("no connections") }
+    var pipe = makePipe()
+    for (id, peerId) in [(UInt64(1), UInt8(7)), (2, 7), (3, 8)] {
+      pipe.addSubflow(id, mss: 1000, first: id == 1)
+      let subflow = MpSession.Subflow(
+        local: first.path.local, remote: first.path.remote,
+        localPort: first.path.localPort + UInt16(id), remotePort: first.path.remotePort,
+        localAddressId: 0, remoteAddressId: peerId, active: true)
+      XCTAssertTrue(pipe.attachSessionSubflow(subflow, id: id))
+    }
+    feedControl(&first, body: MpRemoveAddr(addressIds: [7]).encode(), at: 5)
+    pipe.input(subflow: 1, connection: &first)
+    XCTAssertTrue(pipe.hasPendingControl(1))
+    XCTAssertTrue(pipe.hasPendingControl(2))
+    XCTAssertFalse(pipe.hasPendingControl(3))
+    var probes = 0
+    _ = pipe.service(subflow: 1, connection: &first, at: 6, limit: 0) { _ in
+      probes += 1
+      return true
+    }
+    _ = pipe.service(subflow: 2, connection: &second, at: 6, limit: 0) { _ in
+      probes += 1
+      return true
+    }
+    _ = pipe.service(subflow: 3, connection: &other, at: 6, limit: 0) { _ in
+      XCTFail("unaffected path emitted a probe")
+      return true
+    }
+    XCTAssertEqual(probes, 2)
+    XCTAssertEqual(pipe.session.subflowCount, 3)
   }
 
   func testPipeFinCompletes() {
