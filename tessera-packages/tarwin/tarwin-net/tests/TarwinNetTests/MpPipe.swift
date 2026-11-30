@@ -1559,6 +1559,56 @@ final class MpPipeTests: XCTestCase {
     XCTAssertEqual(pipe.dataAckPosition, serverIdsn &+ 6)
   }
 
+  func testInboundInfiniteMappingKeepsOneSubflowAndResetsTheRest() {
+    guard var carrying = openExternalChecksum(), var extra = openExternalChecksum() else {
+      return XCTFail("no connection")
+    }
+    var pipe = makePipe()
+    pipe.addSubflow(1, mss: 1000, first: true)
+    pipe.addSubflow(2, mss: 1000)
+    let infinite = DssOption(
+      dataAck: nil, dataSequence: serverIdsn, subflowSequence: 1,
+      dataLevelLength: 0, checksum: 0, dataFin: false
+    ).encode(ack64: false, dsn64: true)
+    var options: [UInt8] = [30, UInt8(2 + infinite.count)] + infinite
+    while options.count % 4 != 0 { options.append(1) }
+    let first = tcpSegment(
+      wire(71, [1, 2, 3], flags: 16, options: options, ack: 1001, window: 60000))!
+    XCTAssertTrue(carrying.input(first, at: 5) { _ in true })
+    pipe.input(subflow: 1, connection: &carrying)
+
+    XCTAssertTrue(pipe.fellBackToTcp)
+    XCTAssertEqual(pipe.read(upTo: 10), [1, 2, 3])
+    XCTAssertTrue(pipe.hasPendingControl(2))
+
+    // Reset publication is retryable: backpressure must not strand the extra
+    // subflow half-open, and success closes exactly that subflow.
+    XCTAssertEqual(pipe.service(subflow: 2, connection: &extra, at: 6, limit: 1000) { _ in false }, 0)
+    XCTAssertEqual(extra.state, .established)
+    var resets: [TcpSegment] = []
+    XCTAssertEqual(pipe.service(subflow: 2, connection: &extra, at: 7, limit: 1000) { frame in
+      resets.append(tcpSegment(frame)!)
+      return true
+    }, 0)
+    XCTAssertEqual(extra.state, .reset)
+    XCTAssertEqual((resets.last?.flags ?? 0) & 4, 4)
+    XCTAssertNil(resets.last?.options.multipath.first(where: { $0.subtype == 2 }))
+
+    // The carrying subflow remains the sole data path and starts its own
+    // infinite-mapping signaling normally.
+    XCTAssertTrue(pipe.write([UInt8](repeating: 9, count: 3)[...]))
+    var frames: [[UInt8]] = []
+    XCTAssertEqual(pipe.service(subflow: 1, connection: &carrying, at: 8, limit: 1000) { frame in
+      frames.append(frame)
+      return true
+    }, 3)
+    guard let dataFrame = frames.last, let data = tcpSegment(dataFrame),
+      let option = data.options.multipath.first(where: { $0.subtype == 2 }),
+      let outbound = DssOption.decode(option.body[...], checksumNegotiated: true)
+    else { return XCTFail("missing survivor infinite mapping") }
+    XCTAssertEqual(outbound.dataLevelLength, 0)
+  }
+
   func testInboundMpFailAnswersReverseAndFallsBackBehindInfiniteMapping() {
     guard var c = openExternalChecksum() else { return XCTFail("no connection") }
     var pipe = makePipe()

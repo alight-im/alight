@@ -1933,10 +1933,28 @@ public struct MemoryObjectSpace: ~Copyable {
   /// compressed pages are not resident.
   public borrowing func residentPrivateBytes(_ handle: MemoryObjectHandle) -> UInt64? {
     guard let object = objectIndex(handle), objects[object].kind != .empty else { return nil }
+    return residentPrivateBytes(handle, pageRange: 0..<objects[object].pages)
+  }
+
+  /// Resident private bytes in one logical page window. Only an exclusively
+  /// owned resident frame counts: clone/shared frames have references above
+  /// one, file leases are cache ownership rather than private memory, and
+  /// compressed or swapped pages are not resident. Shared slices resolve to
+  /// the backing entry so aliasing the view cannot manufacture private bytes.
+  public borrowing func residentPrivateBytes(
+    _ handle: MemoryObjectHandle, pageRange: Range<Int>
+  ) -> UInt64? {
+    guard let object = objectIndex(handle), pageRange.lowerBound >= 0,
+      pageRange.upperBound >= pageRange.lowerBound,
+      pageRange.upperBound <= objects[object].pages
+    else { return nil }
     var total: UInt64 = 0
-    for page in 0..<objects[object].pages {
-      let resident = entries[entryIndex(object, page: page)].page
-      if resident >= 0, pages[resident].references == 1 {
+    for page in pageRange {
+      guard let location = backingLocation(object, page: page) else { return nil }
+      let entry = entries[location.index]
+      if entry.fileLease == 0, entry.compressed == nil, entry.swapSlot < 0,
+        entry.page >= 0, pages[entry.page].references == 1
+      {
         total = addCharge(total, b: UInt64(pageSize))
       }
     }
@@ -1961,6 +1979,35 @@ public struct MemoryObjectSpace: ~Copyable {
       return fileBacked(location.object) && !entry.privateZero ? .file : .demandZero
     }
     return pages[entry.page].references > 1 ? .copyOnWrite : .resident
+  }
+
+  /// Whether every page in the range is resident in consecutive physical
+  /// frame slots. Copy-on-write frames count because they are resident now;
+  /// file leases do not because their physical identities belong to the pager
+  /// and cannot be ordered here. Shared slices resolve to the backing entries
+  /// that own their frames.
+  public borrowing func residentPhysicallyContiguous(
+    _ handle: MemoryObjectHandle, pageRange: Range<Int>
+  ) -> Bool {
+    guard let object = objectIndex(handle), pageRange.lowerBound >= 0,
+      pageRange.upperBound > pageRange.lowerBound,
+      pageRange.upperBound <= objects[object].pages
+    else { return false }
+    var expected = -1
+    for page in pageRange {
+      guard let location = backingLocation(object, page: page) else { return false }
+      let entry = entries[location.index]
+      guard entry.compressed == nil, entry.swapSlot < 0, entry.fileLease == 0,
+        entry.page >= 0
+      else { return false }
+      if expected < 0 {
+        expected = entry.page
+      } else {
+        guard entry.page == expected else { return false }
+      }
+      expected += 1
+    }
+    return true
   }
 
   /// Bytes in the range whose current backing is a resident physical frame.

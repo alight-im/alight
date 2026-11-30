@@ -77,6 +77,10 @@ public struct MpPipe {
   /// Peer/local IDs associated with attached subflows, and paths awaiting probes.
   private var subflowPeerIds: [UInt64: UInt8] = [:]
   private var subflowLocalIds: [UInt64: UInt8] = [:]
+  /// Non-surviving subflows owed ordinary TCP resets after connection-wide
+  /// infinite fallback. RFC 8684 leaves only the carrying subflow alive;
+  /// the reset is deliberately plain because MPTCP signaling has ended.
+  private var fallbackResets: Set<UInt64> = []
   /// Live subflows being closed because their local address was withdrawn.
   /// They are removed from new scheduling immediately but drain any already
   /// assigned chunk before the required ordinary TCP FIN.
@@ -182,6 +186,7 @@ public struct MpPipe {
     outboundFastCloseResets.remove(id)
     subflowPeerIds.removeValue(forKey: id)
     subflowLocalIds.removeValue(forKey: id)
+    fallbackResets.remove(id)
     withdrawalClosures.remove(id)
     removalProbes.removeValue(forKey: id)
     scheduler.removeSubflow(id)
@@ -199,6 +204,7 @@ public struct MpPipe {
       || protocolResets.contains(id)
       || fastCloseResets.contains(id)
       || outboundFastCloseResets.contains(id)
+      || fallbackResets.contains(id)
       || withdrawalClosures.contains(id)
       || isRemovalProbeOwed(id)
       || isRemovalResetOwed(id)
@@ -246,10 +252,20 @@ public struct MpPipe {
   /// the next service point; the pipe records the irreversible session
   /// decision here so input, scheduling and join policy share one truth.
   private mutating func beginInfiniteFallback(_ id: UInt64, reverseFail: Bool) {
-    guard infiniteFallbackSubflow == nil, integrity.count == 1, integrity[id] != nil else { return }
+    guard infiniteFallbackSubflow == nil, integrity[id] != nil else { return }
     infiniteFallbackSubflow = id
     infiniteFallbackSession = true
     initialMappingRequired = false
+    // Once the infinite mapping speaks, only one subflow may carry data.
+    // Remove every other path from scheduling immediately, return its
+    // unacknowledged connection data to the survivor's schedulable set, and
+    // owe a retryable plain TCP reset at that subflow's service point.
+    for other in integrity.keys where other != id {
+      pending.removeValue(forKey: other)
+      scheduler.removeSubflow(other)
+      scheduler.subflowFailed(other)
+      fallbackResets.insert(other)
+    }
     if reverseFail { reverseFailAcks.insert(id) }
   }
 
@@ -356,6 +372,11 @@ public struct MpPipe {
     }
     if interferenceResets.contains(id) {
       guard connection.resetForMultipathError(reason: 6, at: now, emit: emit) else { return 0 }
+      removeSubflow(id)
+      return 0
+    }
+    if fallbackResets.contains(id) {
+      guard connection.resetForSubflow(at: now, emit: emit) else { return 0 }
       removeSubflow(id)
       return 0
     }
@@ -633,7 +654,14 @@ public struct MpPipe {
           // Either way the whole session falls back behind infinite mappings.
           let expectingReverse = failAcks[id] != nil
           failAcks.removeValue(forKey: id)
-          beginInfiniteFallback(id, reverseFail: !expectingReverse)
+          // With multiple subflows an MP_FAIL is the affected subflow's
+          // failure signal and its data reinjects elsewhere. The reverse-
+          // MP_FAIL session fallback exchange exists for the contiguous
+          // single-subflow case; multi-subflow termination is keyed by the
+          // infinite mapping itself.
+          if integrity.count == 1 {
+            beginInfiniteFallback(id, reverseFail: !expectingReverse)
+          }
           controlEvents.append(.fail)
         }
       case 7:

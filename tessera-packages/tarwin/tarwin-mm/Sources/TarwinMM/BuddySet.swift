@@ -97,6 +97,9 @@ public struct LargeAllocationSlot {
   fileprivate var offset = 0
   fileprivate var totalBytes = 0
   fileprivate var payloadBytes = 0
+  fileprivate var alignedBytes = 0
+  fileprivate var payloadOffset = 0
+  fileprivate var alignment: UInt64 = 0
   fileprivate var generation: UInt64 = 0
   fileprivate var pending = false
   fileprivate var draining = false
@@ -144,11 +147,14 @@ public struct LargeObjectAllocator: ~Copyable {
     guard typeID != 0, let layout = largeAllocationLayout(
       size: UInt64(size), alignment: UInt64(alignment), pageSize: UInt64(pageSize))
     else { return nil }
+    guard layout.totalBytes <= UInt64(Int.max), layout.alignedBytes <= UInt64(Int.max)
+    else { return nil }
     let needed = Int(layout.totalBytes)
     var selected = -1
     for i in slots.indices {
       if slots[i].everUsed && !slots[i].active && !slots[i].pending && !slots[i].draining
         && slots[i].typeID == typeID && slots[i].totalBytes == needed
+        && slots[i].alignment == layout.alignment
       {
         selected = i
         break
@@ -163,20 +169,37 @@ public struct LargeObjectAllocator: ~Copyable {
       slots[selected].typeID = typeID
       slots[selected].offset = tail
       slots[selected].totalBytes = needed
+      slots[selected].alignment = layout.alignment
       tail += needed
     }
     guard slots[selected].generation != .max else { return nil }
+    let slotBaseValue = UInt(bitPattern: memory.baseAddress!) + UInt(slots[selected].offset)
+    let firstPayloadValue = slotBaseValue + UInt(pageSize)
+    let alignmentValue = UInt(layout.alignment)
+    let remainder = firstPayloadValue % alignmentValue
+    let padding = remainder == 0 ? 0 : alignmentValue - remainder
+    let payloadSum = firstPayloadValue.addingReportingOverflow(padding)
+    guard !payloadSum.overflow else { return nil }
+    let payloadValue = payloadSum.partialValue
+    let payloadDisplacement = Int(payloadValue - slotBaseValue)
+    guard payloadDisplacement >= pageSize,
+      payloadDisplacement + slots[selected].alignedBytes + pageSize <= slots[selected].totalBytes,
+      let payload = UnsafeMutableRawPointer(bitPattern: payloadValue)
+    else { return nil }
     slots[selected].active = true
     slots[selected].payloadBytes = size
+    slots[selected].alignedBytes = Int(layout.alignedBytes)
+    slots[selected].payloadOffset = payloadDisplacement
     slots[selected].generation += 1
-    let payload = memory.baseAddress! + slots[selected].offset + pageSize
-    payload.initializeMemory(as: UInt8.self, repeating: 0, count: Int(layout.alignedBytes))
+    payload.initializeMemory(as: UInt8.self, repeating: 0, count: slots[selected].alignedBytes)
     // Guard extents are zero-canaries in this logical model: the architecture
     // layer owns actual unmapping, while zeroing here lets validation detect
     // any nonzero write into either guard region.
-    (payload - pageSize).initializeMemory(as: UInt8.self, repeating: 0, count: pageSize)
-    (payload + Int(layout.alignedBytes)).initializeMemory(
-      as: UInt8.self, repeating: 0, count: pageSize)
+    let slotStart = memory.baseAddress! + slots[selected].offset
+    slotStart.initializeMemory(as: UInt8.self, repeating: 0, count: payloadDisplacement)
+    let trailingCount = slots[selected].totalBytes - payloadDisplacement - slots[selected].alignedBytes
+    (payload + slots[selected].alignedBytes).initializeMemory(
+      as: UInt8.self, repeating: 0, count: trailingCount)
     if policy == .synchronousMTE {
       guard let randomTag else { return nil }
       if !slots[selected].tagged {
@@ -200,7 +223,7 @@ public struct LargeObjectAllocator: ~Copyable {
     guard value >= base else { return false }
     let displacement = Int(value - base)
     for i in slots.indices where slots[i].active {
-      if displacement == slots[i].offset + pageSize {
+      if displacement == slots[i].offset + slots[i].payloadOffset {
         if policy == .synchronousMTE,
           !HeapTags.check(presented, expected: slots[i].tag, mode: .synchronousMTE)
         {
@@ -219,7 +242,7 @@ public struct LargeObjectAllocator: ~Copyable {
     guard value >= base else { return false }
     let displacement = Int(value - base)
     for i in slots.indices where slots[i].active {
-      if displacement == slots[i].offset + pageSize {
+      if displacement == slots[i].offset + slots[i].payloadOffset {
         guard let payload = UnsafeMutableRawPointer(bitPattern: value) else { return false }
         if policy == .synchronousMTE {
           guard let randomTag,
@@ -230,7 +253,7 @@ public struct LargeObjectAllocator: ~Copyable {
           slots[i].pending = true
         }
         slots[i].active = false
-        payload.initializeMemory(as: UInt8.self, repeating: 0, count: slots[i].totalBytes - 2 * pageSize)
+        payload.initializeMemory(as: UInt8.self, repeating: 0, count: slots[i].alignedBytes)
         return true
       }
     }
@@ -270,14 +293,17 @@ public struct LargeObjectAllocator: ~Copyable {
     guard value >= base else { return false }
     let displacement = Int(value - base)
     for i in slots.indices where slots[i].active {
-      if displacement == slots[i].offset + pageSize {
-        guard displacement >= pageSize, slots[i].totalBytes >= 2 * pageSize,
-          let leading = UnsafeMutableRawPointer(bitPattern: value - UInt(pageSize)),
-          let trailing = UnsafeMutableRawPointer(
-            bitPattern: value + UInt(slots[i].totalBytes - 2 * pageSize))
+      if displacement == slots[i].offset + slots[i].payloadOffset {
+        let leadingCount = slots[i].payloadOffset
+        let trailingCount = slots[i].totalBytes - slots[i].payloadOffset - slots[i].alignedBytes
+        guard leadingCount >= pageSize, trailingCount >= pageSize,
+          let leading = UnsafeMutableRawPointer(bitPattern: value - UInt(leadingCount)),
+          let trailing = UnsafeMutableRawPointer(bitPattern: value + UInt(slots[i].alignedBytes))
         else { return false }
-        for byte in 0..<pageSize {
+        for byte in 0..<leadingCount {
           if leading.load(fromByteOffset: byte, as: UInt8.self) != 0 { return false }
+        }
+        for byte in 0..<trailingCount {
           if trailing.load(fromByteOffset: byte, as: UInt8.self) != 0 { return false }
         }
         return true

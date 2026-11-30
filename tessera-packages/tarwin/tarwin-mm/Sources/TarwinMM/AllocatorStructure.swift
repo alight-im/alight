@@ -113,13 +113,16 @@ public struct LargeAllocationLayout: Equatable, Sendable {
 public func largeAllocationLayout(size: UInt64, alignment: UInt64, pageSize: UInt64)
   -> LargeAllocationLayout?
 {
-  guard size > 65536, size <= UInt64.max / 2, alignment != 0, isPowerOfTwo(alignment),
-    alignment <= pageSize, pageSize == 4096 || pageSize == 16384
+  guard size != 0, size <= UInt64.max / 2, alignment != 0, isPowerOfTwo(alignment),
+    size > 65536 || alignment > 65536, pageSize == 4096 || pageSize == 16384
   else { return nil }
   let rounded = (size + pageSize - 1) & ~(pageSize - 1)
-  guard rounded <= UInt64.max - 2 * pageSize else { return nil }
+  let leadingCapacity = max(alignment, pageSize)
+  guard rounded <= UInt64.max - leadingCapacity else { return nil }
+  let withLeading = rounded + leadingCapacity
+  guard withLeading <= UInt64.max - pageSize else { return nil }
   return LargeAllocationLayout(
-    payloadBytes: size, alignedBytes: rounded, totalBytes: rounded + 2 * pageSize,
+    payloadBytes: size, alignedBytes: rounded, totalBytes: withLeading + pageSize,
     alignment: alignment, guardBytes: pageSize)
 }
 

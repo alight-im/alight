@@ -104,7 +104,7 @@ public enum JetsamAction: Equatable, Sendable {
 public func jetsamAction(
   freeMemory: UInt64, criticalThreshold: UInt64, victim: PressureCandidate
 ) -> JetsamAction {
-  guard freeMemory < criticalThreshold else { return .none }
+  guard freeMemory <= criticalThreshold else { return .none }
   if victim.koid != 0 { return .terminate(victim.koid) }
   return .panicMisconfigured
 }
