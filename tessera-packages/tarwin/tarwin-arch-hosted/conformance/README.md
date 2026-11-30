@@ -68,6 +68,9 @@ Implemented suites so far:
 | `allocator.type-isolation` | Exact type-keyed heap zones: a freed slot is never reissued to another type, while the owning type can reuse it after quarantine |
 | `allocator.zero-tag-quarantine` | Allocation zero-fill, synchronous memory-tag issue/free/reuse access behavior, and the untagged heap's quarantine grace interval |
 | `allocator.failure` | Invalid-shape refusal, clean exhaustion without phantom charging, single-attempt contexts and externally driven reclamation retry |
+| `sync.mutex-inheritance` | FIFO sleeping-mutex handoff under inverted waiter precedences over the production run queue, exact donation publication and recomputation at cancellation, ownership transfer at handoff rather than wake, capacity refusal and invalid-use refusal |
+| `sync.rwlock-writer-preference` | Writer preference over active readers, donation to every blocking owner, drain handoff to the earliest writer alone, batched reader grants and immediate reader readmission at writer cancellation |
+| `sync.wait-queue` | FIFO counted wakes, exact queued cardinality, generation-checked exactly-once cancellation and permanent completion waking every waiter once with late waiters completing immediately |
 | `security.speculation-cpu-model` | Train-versioned CPU mitigation-table admission, mandatory per-model mitigation completeness, sibling-job confinement and cross-job predictor-barrier policy |
 | `security.capability-only` | Capability-only sandbox authority: every ambient-authority form refused, malformed/missing/escaped capabilities rejected and exact family/right admission |
 | `security.cpu-admission` | Mandatory aarch64, x64 and rv64 feature admission, exact virtualization-backend alternatives, cross-architecture refusal and whole-SMP-set rejection |
