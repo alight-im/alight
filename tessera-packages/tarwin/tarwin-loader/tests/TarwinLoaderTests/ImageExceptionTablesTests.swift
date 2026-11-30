@@ -1,0 +1,112 @@
+import XCTest
+@testable import TarwinLoader
+
+private func exceptionFixture() -> [UInt8] {
+  var file = [UInt8](repeating: 0, count: 0x4000)
+  func put(_ value: UInt64, _ at: Int, _ bytes: Int) {
+    for i in 0..<bytes { file[at + i] = UInt8(truncatingIfNeeded: value >> (8 * i)) }
+  }
+  put(0x464c_457f, 0, 4)
+  file[4...6] = [2, 1, 1]
+  put(3, 16, 2)
+  put(UInt64(ElfMachine.x64), 18, 2)
+  put(1, 20, 4)
+  put(64, 32, 8)
+  put(0x3000, 40, 8)
+  put(64, 52, 2)
+  put(56, 54, 2)
+  put(2, 56, 2)
+  put(64, 58, 2)
+  put(6, 60, 2)
+  put(5, 62, 2)
+  func program(_ index: Int, _ flags: UInt64, _ offset: UInt64, _ address: UInt64) {
+    let at = 64 + index * 56
+    put(1, at, 4)
+    put(flags, at + 4, 4)
+    put(offset, at + 8, 8)
+    put(address, at + 16, 8)
+    put(0x100, at + 32, 8)
+    put(0x100, at + 40, 8)
+    put(0x1000, at + 48, 8)
+  }
+  program(0, 5, 0x1000, 0)
+  program(1, 4, 0x2000, 0x1000)
+  file[0x1010..<0x1017] = [0x0f, 0xb9, 0x80, 0x21, 0x43, 0, 0]
+  put(1, 0x2000, 4)
+  put(0x10, 0x2004, 4)
+  put(0x4321, 0x2008, 2)
+  file[0x2040] = 1
+  file[0x2080] = 2
+
+  var names: [UInt8] = [0]
+  func name(_ text: String) -> UInt64 {
+    let at = names.count
+    names += Array(text.utf8) + [0]
+    return UInt64(at)
+  }
+  let textName = name(".text")
+  let trapName = name(".tirtrap")
+  let indexName = name(".eh_frame_hdr")
+  let frameName = name(".eh_frame")
+  let stringsName = name(".shstrtab")
+  file[0x2800..<(0x2800 + names.count)] = names[...]
+  func section(_ index: Int, _ name: UInt64, _ type: UInt64, _ flags: UInt64,
+    _ address: UInt64, _ offset: UInt64, _ size: UInt64)
+  {
+    let at = 0x3000 + index * 64
+    put(name, at, 4)
+    put(type, at + 4, 4)
+    put(flags, at + 8, 8)
+    put(address, at + 16, 8)
+    put(offset, at + 24, 8)
+    put(size, at + 32, 8)
+  }
+  section(1, textName, 1, 6, 0, 0x1000, 0x100)
+  section(2, trapName, 1, 2, 0x1000, 0x2000, 12)
+  section(3, indexName, 1, 2, 0x1040, 0x2040, 4)
+  section(4, frameName, 1, 2, 0x1080, 0x2080, 4)
+  section(5, stringsName, 3, 0, 0, 0x2800, UInt64(names.count))
+  return file
+}
+
+final class ImageExceptionTablesTests: XCTestCase {
+  private func inspect(_ file: [UInt8]) -> ImageExceptionTables? {
+    file.withUnsafeBytes { bytes in
+      let image = InspectedImage(
+        entry: 0x10, notes: ImageNotes(), programHeaders: 64..<176, loaderRecords: nil)
+      return inspectImageExceptionTables(image, file: bytes, machine: ElfMachine.x64)
+    }
+  }
+
+  func testDiscoversValidatedTrapAndPairedUnwindTables() throws {
+    let tables = try XCTUnwrap(inspect(exceptionFixture()))
+    XCTAssertEqual(tables.unwindIndex?.fileRange, 0x2040..<0x2044)
+    XCTAssertEqual(tables.unwindIndex?.imageAddress, 0x1040)
+    XCTAssertEqual(tables.unwindFrame?.fileRange, 0x2080..<0x2084)
+    XCTAssertEqual(tables.unwindFrame?.imageAddress, 0x1080)
+    var cursor = try XCTUnwrap(tables.trap)
+    XCTAssertEqual(cursor.count, 1)
+    let entry = try XCTUnwrap(cursor.next())
+    XCTAssertEqual(entry.offset, 0x10)
+    XCTAssertEqual(entry.code, 0x4321)
+    XCTAssertNil(cursor.next())
+  }
+
+  func testRejectsWrongTrapBytesAndMalformedEntryPadding() {
+    var wrongCode = exceptionFixture()
+    wrongCode[0x1014] ^= 1
+    XCTAssertNil(inspect(wrongCode))
+    var wrongPadding = exceptionFixture()
+    wrongPadding[0x200a] = 1
+    XCTAssertNil(inspect(wrongPadding))
+  }
+
+  func testRejectsTablesOutsideMatchingReadOnlyLoad() {
+    var wrongAddress = exceptionFixture()
+    for i in 0..<8 { wrongAddress[0x3090 + i] = 0 }
+    XCTAssertNil(inspect(wrongAddress))
+    var wrongOffset = exceptionFixture()
+    for i in 0..<8 { wrongOffset[0x3098 + i] = UInt8(truncatingIfNeeded: UInt64(0x2100) >> (8 * i)) }
+    XCTAssertNil(inspect(wrongOffset))
+  }
+}

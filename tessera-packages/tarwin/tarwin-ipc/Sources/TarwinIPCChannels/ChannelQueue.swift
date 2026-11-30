@@ -45,6 +45,20 @@ public struct ChannelQueue: ~Copyable {
     self.grants = grants
   }
 
+  /// Whether any unread queued grant names `header`. This is an ownership
+  /// audit only: grants neither move nor drop, and the caller already holds
+  /// the pair serialization that protects the queue slots.
+  public func containsObject(_ header: UnsafePointer<ObjectHeader>) -> Bool {
+    guard let base = grants.baseAddress else { return false }
+    for message in 0..<count {
+      let slot = (first + message) % lengths.count
+      for index in 0..<lengths[slot].handles {
+        if (base + slot * 64 + index).pointee.header == header { return true }
+      }
+    }
+    return false
+  }
+
   public var readable: Bool { count != 0 && !receiverClosed }
   public var writable: Bool {
     !senderClosed && !receiverClosed && count < lengths.count && usedBytes < payload.count

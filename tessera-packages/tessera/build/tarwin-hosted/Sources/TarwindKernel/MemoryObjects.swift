@@ -45,8 +45,7 @@ extension KernelState {
 
   /// Header retirement does not end mappings or shared-slice ownership.
   func retireMemoryObject(koid: UInt64) {
-    memoryOwners.removeValue(forKey: koid)
-    memoryComposition.retireBinding(koid)
+      memoryComposition.retireBinding(koid)
     memoryComposition.reclaimRetiredBindings { memoryComposition.objects.destroy($0) }
   }
 
@@ -85,11 +84,11 @@ extension KernelState {
     return ok ? bytes : nil
   }
 
-  /// Create a memory object holding exact bytes (page-rounded, zero-padded),
-  /// mint its kernel object header and record the owner — without installing
-  /// any handle. Startup-entry assembly installs the header into the child's
-  /// staging table with narrowed rights. On any failure nothing leaks.
-  func createMemoryObject(bytes: [UInt8], owner: TarwindProcessID, ownerJob: UInt64)
+  /// Create a memory object holding exact bytes (page-rounded, zero-padded)
+  /// and mint its kernel object header without installing any handle.
+  /// Startup-entry assembly installs the header into the child's staging table
+  /// with narrowed rights. On any failure nothing leaks.
+  func createMemoryObject(bytes: [UInt8], ownerJob: UInt64)
     -> UnsafePointer<ObjectHeader>?
   {
     let pageSize = Int(KernelState.memoryPageSize)
@@ -119,7 +118,6 @@ extension KernelState {
       _ = memoryComposition.objects.destroy(object)
       return nil
     }
-    memoryOwners[stored.pointee.koid] = owner
     return UnsafePointer(stored)
   }
 }
@@ -131,12 +129,10 @@ extension KernelState {
 final class HostedMemoryCallContext: MemoryCallContext {
   let state: KernelState
   let process: KernelProcess
-  let owner: TarwindProcessID
 
-  init(state: KernelState, process: KernelProcess, owner: TarwindProcessID) {
+  init(state: KernelState, process: KernelProcess) {
     self.state = state
     self.process = process
-    self.owner = owner
   }
 
   var memory: MemoryComposition { state.memoryComposition }
@@ -181,9 +177,9 @@ final class HostedMemoryCallContext: MemoryCallContext {
     return true
   }
 
-  /// Mint a memory kernel object and install a handle in the caller's table,
-  /// recording the owner for retirement. The handle table's capacity failure
-  /// is QuotaExceeded exactly as the lane documents.
+  /// Mint a memory kernel object and install a handle in the caller's table.
+  /// The handle table's capacity failure is QuotaExceeded exactly as the lane
+  /// documents.
   func mintMemory(rights: UInt64) -> (koid: UInt64, handle: UInt64)? {
     guard let header = ObjectHeader(
       source: state.source, ownerJob: process.execution.pointee.job.id,
@@ -202,7 +198,6 @@ final class HostedMemoryCallContext: MemoryCallContext {
       if stored.pointee.release() == .destroy { state.retired.append(UnsafePointer(stored)) }
       return nil
     }
-    state.memoryOwners[stored.pointee.koid] = owner
     // The installed handle owns the reference; the creation reference must
     // not keep the object alive after its last handle closes.
     if stored.pointee.release() == .destroy { state.retired.append(UnsafePointer(stored)) }

@@ -320,7 +320,7 @@ extension CallContext: ThreadSpawnContext {
       unwindExecutionObject()
       return .quotaExceeded
     }
-    let oldFootprint = hosted.space.footprint
+    let oldFootprint = state.exactFootprint(of: process)
     guard mappedBytes <= UInt64.max - oldFootprint,
       state.jobTree.pointee.resizeFootprint(
         process.execution.pointee.member, to: oldFootprint + mappedBytes)

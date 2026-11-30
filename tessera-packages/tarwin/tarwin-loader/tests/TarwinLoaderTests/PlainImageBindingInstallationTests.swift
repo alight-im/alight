@@ -94,7 +94,9 @@ final class PlainImageBindingInstallationTests: XCTestCase {
   ) -> Bool {
     let file = fileOverride ?? compositionFile()
     let section = CompositionRecords(tlsSymbol: install ? 0 : 128).serialized()
-    let image = InspectedImage(entry: 0, notes: ImageNotes(), programHeaders: 64..<176, loaderRecords: nil)
+    let image = InspectedImage(
+      entry: 0, notes: ImageNotes(), programHeaders: install ? 64..<232 : 64..<176,
+      loaderRecords: nil)
     return file.withUnsafeBytes { fileBytes in
       section.withUnsafeBytes { sectionBytes in
         guard let directory = inspectLoaderRecords(sectionBytes, addressLimit: 4096) else {
@@ -133,13 +135,15 @@ final class PlainImageBindingInstallationTests: XCTestCase {
                           let reservation = reserveInitialImageTLS(
                             image, file: fileBytes, layout: &layout)
                         else { return false }
-                        return installPlainImageWithBindings(
+                        guard let tables = installPlainImageWithBindings(
                           image, directory: directory, file: fileBytes, section: sectionBytes,
                           memory: memoryBytes, imageBase: 0x1000, machine: machine,
                           importAddresses: importBuffer, runtimeBindings: runtimeBuffer,
                           trustedFeatures: trustedBytes, tls: reservation,
                           dispatchScratch: dispatchBytes, featureScratch: featureBytes,
                           rollback: rollbackBytes, provider: &provider)
+                        else { return false }
+                        return tables.trap?.count == 0 && tables.unwindIndex != nil
                       }
                       return applyPlainImageBindings(
                         image, directory: directory, file: fileBytes, section: sectionBytes,
@@ -202,25 +206,30 @@ final class PlainImageBindingInstallationTests: XCTestCase {
   }
 
   private func installableFile() -> [UInt8] {
-    var file = compositionFile() + [UInt8](repeating: 0, count: 4096)
+    var file = compositionFile() + [UInt8](repeating: 0, count: 8192)
     for i in 0..<8 { file[72 + i] = UInt8(truncatingIfNeeded: UInt64(4096) >> (8 * i)) }
     for i in 0..<8 { file[128 + i] = UInt8(truncatingIfNeeded: UInt64(4096 + 128) >> (8 * i)) }
     for (at, value) in [(8, UInt64(16)), (16, UInt64(32))] {
       for i in 0..<8 { file[4096 + at + i] = UInt8(truncatingIfNeeded: value >> (8 * i)) }
     }
+    addFinalizedRegistrationSections(
+      file: &file, programAt: 176, fileOffset: 8192, virtualAddress: 4096,
+      sectionTableAt: 0x2800, namesAt: 0x2b00, alignment: 4096)
     return file
   }
 
   private func stagedImage() -> [UInt8] {
-    var memory = [UInt8](repeating: 0, count: 4096)
+    var memory = [UInt8](repeating: 0, count: 8192)
     for (at, value) in [(8, UInt64(16)), (16, UInt64(32))] {
       for i in 0..<8 { memory[at + i] = UInt8(truncatingIfNeeded: value >> (8 * i)) }
     }
+    memory[4096 + 8] = 1
+    memory[4096 + 16] = 2
     return memory
   }
 
   func testFullPlainInstallationStagesThenBinds() {
-    var memory = [UInt8](repeating: 0xcc, count: 4096)
+    var memory = [UInt8](repeating: 0xcc, count: 8192)
     var provider = CompositionProvider()
     XCTAssertTrue(run(
       memory: &memory, provider: &provider, install: true, fileOverride: installableFile()))
@@ -234,7 +243,7 @@ final class PlainImageBindingInstallationTests: XCTestCase {
   }
 
   func testFailedFullPlainInstallationLeavesOnlyStagedBytes() {
-    var memory = [UInt8](repeating: 0xcc, count: 4096)
+    var memory = [UInt8](repeating: 0xcc, count: 8192)
     var provider = CompositionProvider(fail: true)
     XCTAssertFalse(run(
       memory: &memory, provider: &provider, install: true, fileOverride: installableFile()))
@@ -272,9 +281,9 @@ final class PlainImageBindingInstallationTests: XCTestCase {
   func testInstallationRefusesTLSRecordsWithoutTemplate() {
     var noTLS = installableFile()
     noTLS[120] = 0
-    var memory = [UInt8](repeating: 0xcc, count: 4096)
+    var memory = [UInt8](repeating: 0xcc, count: 8192)
     var provider = CompositionProvider()
     XCTAssertFalse(run(memory: &memory, provider: &provider, install: true, fileOverride: noTLS))
-    XCTAssertEqual(memory, [UInt8](repeating: 0xcc, count: 4096))
+    XCTAssertEqual(memory, [UInt8](repeating: 0xcc, count: 8192))
   }
 }
