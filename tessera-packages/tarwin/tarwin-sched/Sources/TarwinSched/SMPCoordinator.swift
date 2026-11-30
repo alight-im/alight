@@ -118,7 +118,7 @@ public enum SchedulerDeadlineRejection: Equatable, Sendable {
 
 public enum SchedulerDeadlineMutationOutcome: Equatable, Sendable {
   case admitted(cpu: Int)
-  case reclassified(cpu: Int)
+  case reclassified(cpu: Int, transition: SchedulerSwitch)
   case removed(cpu: Int, transition: SchedulerSwitch)
   case rejected(SchedulerDeadlineRejection)
 }
@@ -244,7 +244,40 @@ public struct SchedulerSMPCoordinator<Machine: SchedulerMachine>: ~Copyable, @un
         jobUsedPpb: jobUsedPpb, jobLimitPpb: jobLimitPpb, entitled: entitled)
       return deadlineRejection(.queueRejected)
     }
-    return .reclassified(cpu: cpu)
+    let transition = cpus[cpu].heart.pointee.dispatch(now: now)
+    return .reclassified(cpu: cpu, transition: transition)
+  }
+
+  /// Change a live thread's non-realtime base class, revoking any deadline
+  /// reservation first. The queue repays the reservation before the cluster
+  /// ledger releases it, matching teardown order; the redispatch happens only
+  /// after both accounting records agree. Job-object release remains the
+  /// caller's cross-package transaction under the same composition lock.
+  public borrowing func reclassify(
+    thread: UInt64, qos: UInt8, now: UInt64,
+    ledger: inout DeadlineClusterLedger
+  ) -> SchedulerDeadlineMutationOutcome {
+    guard thread != 0, (SchedClass.background...SchedClass.interactive).contains(qos) else {
+      return deadlineRejection(.invalidRequest)
+    }
+    guard let location = residentCPU(of: thread) else {
+      return deadlineRejection(.ambiguousThread)
+    }
+    guard let cpu = location else { return deadlineRejection(.unknownThread) }
+    guard let reservation = cpus[cpu].heart.pointee.realtimeReservationPpb(of: thread) else {
+      return deadlineRejection(.unknownThread)
+    }
+    guard reservation == 0 || ledger.canRelease(reservation, from: cpus[cpu].cluster) else {
+      return deadlineRejection(.ledgerRejected)
+    }
+    guard cpus[cpu].heart.pointee.canReclassify(thread, qos: qos, now: now),
+      cpus[cpu].heart.pointee.reclassify(thread, qos: qos, now: now)
+    else { return deadlineRejection(.queueRejected) }
+    if reservation != 0 {
+      _ = ledger.release(reservation, from: cpus[cpu].cluster)
+    }
+    let transition = cpus[cpu].heart.pointee.dispatch(now: now)
+    return .reclassified(cpu: cpu, transition: transition)
   }
 
   /// Remove a thread and release its exact cluster reservation. Ledger

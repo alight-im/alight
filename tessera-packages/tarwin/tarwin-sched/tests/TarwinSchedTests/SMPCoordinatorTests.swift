@@ -264,7 +264,7 @@ final class SMPCoordinatorTests: XCTestCase {
         let reclassified = coordinator.reclassifyDeadline(
           thread: 6, budget: 2_000_000, period: 10_000_000, deadline: 6_000_000,
           now: 0, jobUsedPpb: 0, jobLimitPpb: .max, entitled: true, ledger: &ledger)
-        XCTAssertEqual(reclassified, .reclassified(cpu: 0))
+        XCTAssertEqual(reclassified, .reclassified(cpu: 0, transition: .remainedIdle))
         XCTAssertEqual(ledger.usedPpb(of: 0), new)
         XCTAssertEqual(fixture.heart(0).pointee.realtimeReservationPpb(of: 6), new)
 
@@ -291,6 +291,54 @@ final class SMPCoordinatorTests: XCTestCase {
         XCTAssertEqual(rejected, .rejected(.admissionRejected))
         XCTAssertEqual(ledger.usedPpb(of: 0), old)
         XCTAssertEqual(fixture.heart(0).pointee.realtimeReservationPpb(of: 7), old)
+      }
+    }
+  }
+
+  func testDeadlineReclassifyRedispatchesRunningThread() {
+    let fixture = SMPFixture([SMPTopology(cluster: 0, energy: 1)])
+    threeClusterLedger { ledger in
+      fixture.withCoordinator { coordinator in
+        XCTAssertTrue(fixture.heart(0).pointee.create(id: 1, qos: SchedClass.interactive))
+        let created = coordinator.createDeadline(
+          thread: 8, cpu: 0, budget: 2_000_000, period: 10_000_000, deadline: 10_000_000,
+          jobUsedPpb: 0, jobLimitPpb: .max, entitled: true, ledger: &ledger)
+        XCTAssertEqual(created, .admitted(cpu: 0))
+        XCTAssertEqual(fixture.heart(0).pointee.wake(1, now: 0), .leftIdle(to: 1))
+        XCTAssertEqual(fixture.heart(0).pointee.wake(8, now: 0), .switched(from: 1, to: 8))
+
+        let reclassified = coordinator.reclassifyDeadline(
+          thread: 8, budget: 1_000_000, period: 10_000_000, deadline: 10_000_000,
+          now: 1_000_000, jobUsedPpb: 0, jobLimitPpb: .max, entitled: true, ledger: &ledger)
+        XCTAssertEqual(reclassified, .reclassified(cpu: 0, transition: .switched(from: 8, to: 1)))
+        XCTAssertEqual(fixture.heart(0).pointee.running, 1)
+      }
+    }
+  }
+
+  func testRealtimeRevocationReleasesClusterLedgerAndRedispatches() {
+    let fixture = SMPFixture([SMPTopology(cluster: 0, energy: 1)])
+    threeClusterLedger { ledger in
+      fixture.withCoordinator { coordinator in
+        let created = coordinator.createDeadline(
+          thread: 8, cpu: 0, budget: 8_000_000, period: 10_000_000, deadline: 10_000_000,
+          jobUsedPpb: 0, jobLimitPpb: .max, entitled: true, ledger: &ledger)
+        XCTAssertEqual(created, .admitted(cpu: 0))
+        XCTAssertEqual(fixture.heart(0).pointee.wake(8, now: 0), .leftIdle(to: 8))
+        let old = reservationPpb(8_000_000, 10_000_000, 10_000_000)
+        XCTAssertEqual(ledger.usedPpb(of: 0), old)
+
+        let revoked = coordinator.reclassify(
+          thread: 8, qos: SchedClass.normal, now: 2_000_000, ledger: &ledger)
+        XCTAssertEqual(revoked, .reclassified(cpu: 0, transition: .unchanged(thread: 8)))
+        XCTAssertEqual(ledger.usedPpb(of: 0), 0)
+        XCTAssertEqual(fixture.heart(0).pointee.realtimeReservationPpb(of: 8), 0)
+
+        let refill = coordinator.createDeadline(
+          thread: 9, cpu: 0, budget: 9_000_000, period: 10_000_000, deadline: 10_000_000,
+          jobUsedPpb: 0, jobLimitPpb: .max, entitled: true, ledger: &ledger)
+        XCTAssertEqual(refill, .admitted(cpu: 0))
+        XCTAssertEqual(ledger.usedPpb(of: 0), 900_000_000)
       }
     }
   }
