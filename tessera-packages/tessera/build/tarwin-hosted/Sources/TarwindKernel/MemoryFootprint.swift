@@ -176,6 +176,40 @@ extension KernelState {
     return totals
   }
 
+  private func uniqueEventEndpoints() -> [UnsafeMutablePointer<EventEndpoints>] {
+    var scanned: [UnsafeMutablePointer<EventEndpoints>] = []
+    for endpoints in eventObjects.values where !scanned.contains(endpoints) {
+      scanned.append(endpoints)
+    }
+    return scanned
+  }
+
+  /// Event endpoint records are fixed kernel state distinct from the event
+  /// object headers. A standalone event has one endpoint family; a pair uses
+  /// the union of both live endpoint families. Dead endpoints contribute no
+  /// owner, while sharing or IPC transit makes the record external.
+  func eventMetadataFootprints() -> [TarwindProcessID: UInt64] {
+    var totals: [TarwindProcessID: UInt64] = [:]
+    let bytes = UInt64(MemoryLayout<EventEndpoints>.stride)
+    for endpoints in uniqueEventEndpoints() {
+      var family = Set<TarwindProcessID?>()
+      for (koid, candidate) in eventObjects where candidate == endpoints {
+        guard let header = headers.first(where: { $0.pointee.koid == koid }) else { continue }
+        let endpoint = UnsafePointer(header)
+        for (process, record) in processes where record.handleReader.containsObject(endpoint) {
+          family.insert(process)
+        }
+        if externallyQueued(endpoint) { family.insert(nil) }
+      }
+      if family.isEmpty { family.insert(nil) }
+      guard family.count == 1, let owner = family.first.flatMap({ $0 }) else { continue }
+      var total = totals[owner] ?? 0
+      addFootprintBytes(bytes, to: &total)
+      totals[owner] = total
+    }
+    return totals
+  }
+
   /// A port is one movable kernel object, unlike a channel pair. Its fixed
   /// payload is the port wrapper plus the complete preallocated completion
   /// slot slab; the user ring bytes are not kernel memory and are already
@@ -261,6 +295,11 @@ extension KernelState {
   func fixedMetadataFootprints() -> [TarwindProcessID: UInt64] {
     var totals = handleMetadataFootprints()
     for (process, bytes) in threadMetadataFootprints() {
+      var total = totals[process] ?? 0
+      addFootprintBytes(bytes, to: &total)
+      totals[process] = total
+    }
+    for (process, bytes) in eventMetadataFootprints() {
       var total = totals[process] ?? 0
       addFootprintBytes(bytes, to: &total)
       totals[process] = total

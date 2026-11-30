@@ -32,16 +32,42 @@ public func netFrameOffloadsValid(_ offloads: UInt32, _ segmentSize: UInt32) -> 
   return segmentation ? segmentSize > 0 : segmentSize == 0
 }
 
+/// One 16-byte network DMA vector: IOVA, byte count, zero. This mirrors the
+/// block protocol's vector shape so driver scatter/gather validation has one
+/// memory-list convention across §19 rings.
+public struct NetDmaVector: Equatable {
+  public let address: UInt64, bytes: UInt32
+  public init(address: UInt64, bytes: UInt32) {
+    self.address = address
+    self.bytes = bytes
+  }
+}
+
 public struct NetFrame: Equatable {
   public let direction: NetDirection, queue: UInt32, id: UInt64, epoch: UInt64, iova: UInt64,
     bytes: UInt32
   public let offloads: UInt32, segmentSize: UInt32
+  /// Transmit scatter/gather extension: when `scatterVectors` is nonzero,
+  /// `scatterList` is the IOVA of a pinned list of 16-byte vectors
+  /// (`u64 address`, `u32 bytes`, `u32 zero`, little-endian), shaped like the
+  /// block protocol's DMA vector list. `bytes` remains the whole frame's byte
+  /// count; the driver validates that the vector lengths sum to it exactly.
+  /// Zero in both fields is the legacy contiguous-frame encoding and the only
+  /// encoding a receive post uses.
+  public let scatterList: UInt64, scatterVectors: UInt32
   public init?(
     direction: NetDirection, queue: UInt32, id: UInt64, epoch: UInt64, iova: UInt64, bytes: UInt32,
-    offloads: UInt32 = 0, segmentSize: UInt32 = 0
+    offloads: UInt32 = 0, segmentSize: UInt32 = 0, scatterList: UInt64 = 0,
+    scatterVectors: UInt32 = 0
   ) {
+    let scatterBytes = UInt64(scatterVectors) * 16
+    let scatterValid =
+      scatterVectors == 0
+      ? scatterList == 0
+      : scatterList != 0 && scatterList % 8 == 0 && scatterVectors <= 65_536
+        && scatterBytes - 1 <= UInt64.max - scatterList
     guard id != 0, epoch != 0, bytes >= 14, bytes <= 65553, UInt64(bytes) - 1 <= .max - iova,
-      netFrameOffloadsValid(offloads, segmentSize)
+      netFrameOffloadsValid(offloads, segmentSize), scatterValid
     else {
       return nil
     }
@@ -53,12 +79,15 @@ public struct NetFrame: Equatable {
     self.bytes = bytes
     self.offloads = offloads
     self.segmentSize = segmentSize
+    self.scatterList = scatterList
+    self.scatterVectors = scatterVectors
   }
   public init?(record r: borrowing RingRecord) {
-    guard let d = header(r, used: 11) else { return nil }
+    guard let d = header(r, used: 14) else { return nil }
     self.init(
       direction: d, queue: r.words[1], id: get(r, 2), epoch: get(r, 4), iova: get(r, 6),
-      bytes: r.words[8], offloads: r.words[9], segmentSize: r.words[10])
+      bytes: r.words[8], offloads: r.words[9], segmentSize: r.words[10],
+      scatterList: get(r, 11), scatterVectors: r.words[13])
   }
   public func record() -> RingRecord {
     var r = RingRecord()
@@ -70,6 +99,8 @@ public struct NetFrame: Equatable {
     r.words[8] = bytes
     r.words[9] = offloads
     r.words[10] = segmentSize
+    put(&r, 11, scatterList)
+    r.words[13] = scatterVectors
     return r
   }
 }
