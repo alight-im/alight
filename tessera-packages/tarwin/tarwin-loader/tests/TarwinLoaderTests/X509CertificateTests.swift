@@ -1,0 +1,78 @@
+import TarwinLoader
+import XCTest
+
+final class X509CertificateTests: XCTestCase {
+  private let rootBase64 = "MIIBnjCCASSgAwIBAgIBATAKBggqhkjOPQQDAzAYMRYwFAYDVQQDDA1LTEYgVGVzdCBSb290MB4XDTI2MTEyMTA2MTk1MVoXDTQ2MTExNjA2MTk1MVowGDEWMBQGA1UEAwwNS0xGIFRlc3QgUm9vdDB2MBAGByqGSM49AgEGBSuBBAAiA2IABL3DWIyn33NivBeFFKaniEl5j1ge6hfaRSsPgWeRvp7xjzkBTQ3zBM6opCEnMcGpy47SBHoD05E7FrOxvZw116xUi+m/moH7WIOJ04o3Wj7fazPbbYzQ5dDAHcZKrCBQ6qNCMEAwDwYDVR0TAQH/BAUwAwEB/zAOBgNVHQ8BAf8EBAMCAQYwHQYDVR0OBBYEFAK90lO8Be39nIO4yP12CdDtQaKvMAoGCCqGSM49BAMDA2gAMGUCMBR2zKyDpqIl716zGs808fx9yksFCCV3/VVGHnNK0dLXmjKPahcwMrZsXK3sMjHDFgIxANbTY8lgFOCoIAJvkAMZnFfr+wRovyMHtuARdi81WEk3uE8AtawY2RlqliAdI/otKA=="
+
+  private func der(_ text: String) -> [UInt8] {
+    var output: [UInt8] = []
+    var table: [Character: UInt8] = [:]
+    for i in 0..<26 {
+      table[Character(UnicodeScalar(65 + i)!)] = UInt8(i)
+      table[Character(UnicodeScalar(97 + i)!)] = UInt8(26 + i)
+    }
+    for i in 0..<10 { table[Character(UnicodeScalar(48 + i)!)] = UInt8(52 + i) }
+    table["+"] = 62; table["/"] = 63
+    let chars = Array(text.filter { $0 != "=" })
+    var at = 0
+    while at < chars.count {
+      let a = Int(table[chars[at]]!), b = Int(table[chars[at + 1]]!)
+      output.append(UInt8(a << 2 | b >> 4))
+      if at + 2 < chars.count {
+        let c = Int(table[chars[at + 2]]!)
+        output.append(UInt8((b & 15) << 4 | c >> 2))
+        if at + 3 < chars.count {
+          let d = Int(table[chars[at + 3]]!)
+          output.append(UInt8((c & 3) << 6 | d))
+        }
+      }
+      at += 4
+    }
+    return output
+  }
+
+  func testParsesStrictCertificateFields() throws {
+    var bytes = der(rootBase64)
+    try bytes.withUnsafeBytes { raw in
+      let cert = try XCTUnwrap(X509Certificate(raw))
+      XCTAssertTrue(derBytesEqual(raw, cert.issuer, cert.subject))
+      XCTAssertGreaterThan(cert.tbs.count, 100)
+      XCTAssertFalse(cert.signature.isEmpty)
+      XCTAssertFalse(cert.publicKey.isEmpty)
+    }
+    bytes[1] += 1
+    bytes.withUnsafeBytes { XCTAssertNil(X509Certificate($0)) }
+  }
+
+
+  func testParsesStrictValidityTimesAndRejectsMalformedForms() throws {
+    let bytes = der(rootBase64)
+    try bytes.withUnsafeBytes { raw in
+      let cert = try XCTUnwrap(X509Certificate(raw))
+      let validity = try XCTUnwrap(x509Validity(raw, certificate: cert))
+      XCTAssertEqual(validity.notBefore, 1_795_241_991)
+      XCTAssertEqual(validity.notAfter, 2_425_961_991)
+    }
+    func time(_ text: String, tag: UInt8 = 0x17) -> Int64? {
+      let bytes = Array(text.utf8)
+      return bytes.withUnsafeBytes { x509TimeSeconds($0, tag: tag, range: 0..<$0.count) }
+    }
+    XCTAssertEqual(time("500101000000Z"), -631_152_000)
+    XCTAssertEqual(time("491231235959Z"), 2_524_607_999)
+    XCTAssertEqual(time("20500101000000Z", tag: 0x18), 2_524_608_000)
+    XCTAssertNil(time("500101000000"))
+    XCTAssertNil(time("5001010000Z"))
+    XCTAssertNil(time("500230000000Z"))
+    XCTAssertNil(time("500101240000Z"))
+    XCTAssertNil(time("500101000060Z"))
+  }
+
+  func testRejectsTrailingAndTruncatedDER() throws {
+    var bytes = der(rootBase64)
+    bytes.withUnsafeBytes { XCTAssertNotNil(X509Certificate($0)) }
+    bytes.append(0)
+    bytes.withUnsafeBytes { XCTAssertNil(X509Certificate($0)) }
+    bytes.removeLast(2)
+    bytes.withUnsafeBytes { XCTAssertNil(X509Certificate($0)) }
+  }
+}

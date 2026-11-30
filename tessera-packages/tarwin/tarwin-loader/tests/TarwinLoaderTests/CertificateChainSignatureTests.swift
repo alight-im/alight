@@ -12,6 +12,7 @@ final class CertificateChainSignatureTests: XCTestCase {
   }
 
   private func validate(
+    at: Int64? = nil,
     verify: @escaping (CertificateSignatureVerification) -> Bool
   ) -> Bool {
     let bytes = Array(chain().utf8)
@@ -26,7 +27,67 @@ final class CertificateChainSignatureTests: XCTestCase {
             workB.withUnsafeMutableBytes { b in
               validateCertificateChainSignatures(
                 chain, ed25519LeafSubject: ed, mldsa65LeafSubject: ml,
-                workA: a, workB: b, verify: verify)
+                workA: a, workB: b, at: at, verify: verify)
+            }
+          }
+        }
+      }
+    }
+  }
+
+
+  private func replacingSecondDateYear(_ encoded: String) -> String {
+    let input = Array(encoded.utf8)
+    var output = [UInt8](repeating: 0, count: input.count)
+    var count = 0
+    input.withUnsafeBytes { bytes in
+      output.withUnsafeMutableBytes { destination in
+        count = decodeCanonicalBase64(bytes, range: 0..<bytes.count, into: destination) ?? 0
+      }
+    }
+    var der = Array(output.prefix(count))
+    let needle = Array("261122044800".utf8)
+    var seen = 0
+    for i in 0..<der.count - needle.count where Array(der[i..<i + needle.count]) == needle {
+      seen += 1
+      if seen == 1 { der[i + 1] = UInt8(ascii: "7") }
+    }
+    var encodedOutput = [UInt8]()
+    let alphabet = Array("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/".utf8)
+    var at = 0
+    while at < der.count {
+      let a = der[at]
+      let b = at + 1 < der.count ? der[at + 1] : 0
+      let c = at + 2 < der.count ? der[at + 2] : 0
+      encodedOutput.append(alphabet[Int(a >> 2)])
+      encodedOutput.append(alphabet[Int((a & 3) << 4 | b >> 4)])
+      encodedOutput.append(at + 1 < der.count ? alphabet[Int((b & 15) << 2 | c >> 6)] : 61)
+      encodedOutput.append(at + 2 < der.count ? alphabet[Int(c & 63)] : 61)
+      at += 3
+    }
+    return String(decoding: encodedOutput, as: UTF8.self)
+  }
+
+  private func chain(ed: String, ml: String) -> String {
+    let q = String(Character(UnicodeScalar(34)))
+    return "{" + q + "ed25519" + q + ":[" + q + ed + q + "," + q + root + q + "],"
+      + q + "mldsa65" + q + ":[" + q + ml + q + "," + q + root + q + "]}"
+  }
+
+  private func validateChain(_ text: String, at: Int64) -> Bool {
+    let bytes = Array(text.utf8)
+    var edLeaf = [UInt8](repeating: 0, count: bytes.count)
+    var mlLeaf = [UInt8](repeating: 0, count: bytes.count)
+    var workA = [UInt8](repeating: 0, count: bytes.count)
+    var workB = [UInt8](repeating: 0, count: bytes.count)
+    return bytes.withUnsafeBytes { chain in
+      edLeaf.withUnsafeMutableBytes { ed in
+        mlLeaf.withUnsafeMutableBytes { ml in
+          workA.withUnsafeMutableBytes { a in
+            workB.withUnsafeMutableBytes { b in
+              validateCertificateChainSignatures(
+                chain, ed25519LeafSubject: ed, mldsa65LeafSubject: ml,
+                workA: a, workB: b, at: at) { _ in true }
             }
           }
         }
@@ -49,6 +110,22 @@ final class CertificateChainSignatureTests: XCTestCase {
       return true
     })
     XCTAssertEqual(checked, 4)
+  }
+
+
+  func testEnforcesCurrentValidityAndRejectsExpiredChain() {
+    XCTAssertTrue(validate(at: 1_795_236_480) { _ in true })
+    XCTAssertTrue(validate(at: 1_795_322_880) { _ in true })
+    XCTAssertFalse(validate(at: 1_795_236_479) { _ in true })
+    XCTAssertFalse(validate(at: 1_795_322_881) { _ in true })
+  }
+
+
+  func testRejectsDeveloperLeafValidityOver182Days() {
+    XCTAssertFalse(validateChain(
+      chain(ed: replacingSecondDateYear(edLeaf), ml: mlLeaf), at: 1_795_236_480))
+    XCTAssertFalse(validateChain(
+      chain(ed: edLeaf, ml: replacingSecondDateYear(mlLeaf)), at: 1_795_236_480))
   }
 
   func testVerifierRejectionRejectsChain() {

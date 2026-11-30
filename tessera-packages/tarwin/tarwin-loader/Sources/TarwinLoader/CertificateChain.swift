@@ -274,7 +274,7 @@ private func validateOneCertificateChain(
   algorithm: CertificateChainAlgorithm,
   leafSubject: UnsafeMutableRawBufferPointer,
   workA: UnsafeMutableRawBufferPointer, workB: UnsafeMutableRawBufferPointer,
-  verify: (CertificateSignatureVerification) -> Bool
+  at: Int64?, verify: (CertificateSignatureVerification) -> Bool
 ) -> Int? {
   var cursor = chain.certificates(in: bytes, algorithm: algorithm)
   var previousIssuer: Range<Int>?
@@ -302,6 +302,12 @@ private func validateOneCertificateChain(
       let signature = chainSignatureAlgorithm(decoded, encoded: certificate.signatureAlgorithm),
       let key = chainPublicKey(decoded, certificate: certificate)
     else { return nil }
+    if let at {
+      guard let validity = x509Validity(decoded, certificate: certificate),
+        validity.notBefore <= at, at <= validity.notAfter,
+        index != 0 || validity.notAfter - validity.notBefore <= 182 * 86400
+      else { return nil }
+    }
     if index == 0 {
       guard chainLeafKeyMatches(algorithm, key: key) else { return nil }
       guard certificate.subject.count <= leafSubject.count else { return nil }
@@ -388,10 +394,10 @@ public func validateCertificateChainStructure(
     memoryDisjoint(workA, workB),
     let edCount = validateOneCertificateChain(
       chain, bytes: bytes, algorithm: .ed25519,
-      leafSubject: ed25519LeafSubject, workA: workA, workB: workB, verify: { _ in true }),
+      leafSubject: ed25519LeafSubject, workA: workA, workB: workB, at: nil, verify: { _ in true }),
     let mlCount = validateOneCertificateChain(
       chain, bytes: bytes, algorithm: .mldsa65,
-      leafSubject: mldsa65LeafSubject, workA: workA, workB: workB, verify: { _ in true }),
+      leafSubject: mldsa65LeafSubject, workA: workA, workB: workB, at: nil, verify: { _ in true }),
     edCount == mlCount
   else { return false }
   for i in 0..<edCount where ed25519LeafSubject[i] != mldsa65LeafSubject[i] { return false }
@@ -399,6 +405,8 @@ public func validateCertificateChainStructure(
 }
 
 /// Validate chain structure, algorithm profile and every certificate signature.
+/// When `at` is supplied, every certificate must be valid at that Unix time
+/// and each developer leaf validity interval must not exceed 182 days.
 /// `verify` must perform the exact cryptographic primitive named by each
 /// obligation and must not mutate or retain the borrowed inputs. Returning
 /// false rejects the chain. Leaf-subject and work buffers remain caller-pinned
@@ -409,6 +417,7 @@ public func validateCertificateChainSignatures(
   mldsa65LeafSubject: UnsafeMutableRawBufferPointer,
   workA: UnsafeMutableRawBufferPointer,
   workB: UnsafeMutableRawBufferPointer,
+  at: Int64? = nil,
   verify: (CertificateSignatureVerification) -> Bool
 ) -> Bool {
   guard let chain = CertificateChainJSON(bytes),
@@ -420,10 +429,10 @@ public func validateCertificateChainSignatures(
     memoryDisjoint(workA, workB),
     let edCount = validateOneCertificateChain(
       chain, bytes: bytes, algorithm: .ed25519,
-      leafSubject: ed25519LeafSubject, workA: workA, workB: workB, verify: verify),
+      leafSubject: ed25519LeafSubject, workA: workA, workB: workB, at: at, verify: verify),
     let mlCount = validateOneCertificateChain(
       chain, bytes: bytes, algorithm: .mldsa65,
-      leafSubject: mldsa65LeafSubject, workA: workA, workB: workB, verify: verify),
+      leafSubject: mldsa65LeafSubject, workA: workA, workB: workB, at: at, verify: verify),
     edCount == mlCount
   else { return false }
   for i in 0..<edCount where ed25519LeafSubject[i] != mldsa65LeafSubject[i] { return false }
