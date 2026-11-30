@@ -200,6 +200,12 @@ final class CertificateChainStructureTests: XCTestCase {
 
     let explicitFalseCA = try explicitFalseBasicConstraints(edLeaf)
     XCTAssertFalse(validate(chain(ed: [explicitFalseCA, root], ml: [mlLeaf, root])))
+
+    let explicitFalseCritical = try replacingBytes(
+      edLeaf,
+      needle: [0x30, 0x0c, 0x06, 0x03, 0x55, 0x1d, 0x13, 0x01, 0x01, 0xff],
+      replacements: [(9, 0)])
+    XCTAssertFalse(validate(chain(ed: [explicitFalseCritical, root], ml: [mlLeaf, root])))
   }
 
 }
