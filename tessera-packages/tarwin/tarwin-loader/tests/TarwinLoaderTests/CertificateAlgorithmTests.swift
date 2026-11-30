@@ -77,6 +77,18 @@ final class CertificateAlgorithmTests: XCTestCase {
       XCTAssertFalse(chainProfileAllows(signature: .mldsa65, issuerKey: .ed25519(0..<32)))
       XCTAssertTrue(chainProfileAllows(signature: .ecdsa(.sha256), issuerKey: .ecdsaP384(0..<97)))
       XCTAssertFalse(chainProfileAllows(signature: .rsaPSS(.sha256), issuerKey: .ecdsaP256(0..<65)))
+      for bits in [2048, 8192] {
+        XCTAssertTrue(chainProfileAllows(
+          signature: .rsaPKCS1(.sha256), issuerKey: .rsa(modulusBits: bits, exponent: 0..<1, modulus: 0..<1)))
+        XCTAssertTrue(chainProfileAllows(
+          signature: .rsaPSS(.sha256), issuerKey: .rsa(modulusBits: bits, exponent: 0..<1, modulus: 0..<1)))
+      }
+      for bits in [2047, 8193] {
+        XCTAssertFalse(chainProfileAllows(
+          signature: .rsaPKCS1(.sha256), issuerKey: .rsa(modulusBits: bits, exponent: 0..<1, modulus: 0..<1)))
+        XCTAssertFalse(chainProfileAllows(
+          signature: .rsaPSS(.sha256), issuerKey: .rsa(modulusBits: bits, exponent: 0..<1, modulus: 0..<1)))
+      }
     }
   }
 

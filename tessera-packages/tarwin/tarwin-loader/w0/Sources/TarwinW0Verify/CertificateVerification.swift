@@ -8,8 +8,7 @@ private func keyBytes(
 }
 
 /// Cryptographic verification for the certificate algorithms implemented by
-/// W0. RSA and ECDSA chain members remain rejected here rather than treated as
-/// valid without primitive evidence. `work` is the same private ML-DSA-65
+/// W0. `work` is the same private ML-DSA-65
 /// polynomial workspace used for package signatures.
 public func verifyCertificateSignature(
   _ obligation: CertificateSignatureVerification,
@@ -26,6 +25,24 @@ public func verifyCertificateSignature(
       key: key, message: obligation.signedBytes,
       context: UnsafeRawBufferPointer(start: nil, count: 0), signature: obligation.signature,
       work: work)
+  case (.rsaPKCS1(let digest), .rsa(let bits, let exponent, let modulus)):
+    return verifyRSACertificateSignature(
+      kind: digest, pss: false, modulusBits: bits,
+      issuerCertificate: obligation.issuerCertificate, modulusRange: modulus,
+      exponentRange: exponent, message: obligation.signedBytes, signature: obligation.signature)
+  case (.rsaPSS(let digest), .rsa(let bits, let exponent, let modulus)):
+    return verifyRSACertificateSignature(
+      kind: digest, pss: true, modulusBits: bits,
+      issuerCertificate: obligation.issuerCertificate, modulusRange: modulus,
+      exponentRange: exponent, message: obligation.signedBytes, signature: obligation.signature)
+  case (.ecdsa(let digest), .ecdsaP256(let publicKey)):
+    return verifyECDSACertificateSignature(
+      kind: digest, p384: false, issuerCertificate: obligation.issuerCertificate,
+      publicKeyRange: publicKey, message: obligation.signedBytes, signature: obligation.signature)
+  case (.ecdsa(let digest), .ecdsaP384(let publicKey)):
+    return verifyECDSACertificateSignature(
+      kind: digest, p384: true, issuerCertificate: obligation.issuerCertificate,
+      publicKeyRange: publicKey, message: obligation.signedBytes, signature: obligation.signature)
   default:
     return false
   }

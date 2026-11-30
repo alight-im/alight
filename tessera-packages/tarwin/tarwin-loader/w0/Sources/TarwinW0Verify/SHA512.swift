@@ -23,10 +23,18 @@ let roundConstants: InlineArray<80, UInt64> = [
 ]
 private func rotate(_ word: UInt64, _ n: Int) -> UInt64 { (word >> n) | (word << (64 - n)) }
 struct SHA512 {
-  private var state: InlineArray<8, UInt64> = [
-    0x6a09_e667_f3bc_c908, 0xbb67_ae85_84ca_a73b, 0x3c6e_f372_fe94_f82b, 0xa54f_f53a_5f1d_36f1,
-    0x510e_527f_ade6_82d1, 0x9b05_688c_2b3e_6c1f, 0x1f83_d9ab_fb41_bd6b, 0x5be0_cd19_137e_2179,
-  ]
+  private var state: InlineArray<8, UInt64>
+  init(sha384: Bool = false) {
+    state = sha384
+      ? [
+        0xcbbb_9d5d_c105_9ed8, 0x629a_292a_367c_d507, 0x9159_015a_3070_dd17, 0x152f_ecd8_f70e_5939,
+        0x6733_2667_ffc0_0b31, 0x8eb4_4a87_6858_1511, 0xdb0c_2e0d_64f9_8fa7, 0x47b5_481d_befa_4fa4,
+      ]
+      : [
+        0x6a09_e667_f3bc_c908, 0xbb67_ae85_84ca_a73b, 0x3c6e_f372_fe94_f82b, 0xa54f_f53a_5f1d_36f1,
+        0x510e_527f_ade6_82d1, 0x9b05_688c_2b3e_6c1f, 0x1f83_d9ab_fb41_bd6b, 0x5be0_cd19_137e_2179,
+      ]
+  }
   private var block = InlineArray<16, UInt64>(repeating: 0)
   private var length: UInt64 = 0
   mutating func put(_ byte: UInt8) {
