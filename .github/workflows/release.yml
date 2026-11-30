@@ -18,6 +18,9 @@ name: Release
 # - the plan job refuses unknown packages, malformed tags and tags that
 #   conflict with another commit, so a bad invocation fails in seconds instead
 #   of after the whole build matrix has run;
+# - the same plan enforces the public mirror boundary across the package's
+#   whole local dependency closure, so a private checkout that can resolve an
+#   unmirrored dependency still cannot publish its code in a public binary;
 # - the plan first runs the release automation's fixture regression suite, so
 #   a validator that stopped refusing bad input cannot be used to publish a
 #   release merely because the workflow itself still parses. Changes to the
