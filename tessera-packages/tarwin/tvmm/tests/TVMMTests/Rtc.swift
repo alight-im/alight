@@ -393,6 +393,25 @@ private func alarmFreeClocks() throws -> [VirtioRTCClock] {
     #expect(
       port.crossTimestamp(clockID: 0, clock: utc, counter: .x86Tsc) == nil)
 
+    // With a host counter clock the same exact sample is the monotonic
+    // reading and both clocks' cross-timestamps. A UTC stamp is absent when
+    // the sample carries no realtime half, and no other counter is invented.
+    let sample = TvmmHostClockSample(realtime: 1_700_000_000_000_000_001, monotonic: 42, counterCycles: 77)
+    let stamped = PrecisionClock(
+      memory: ram, lane: lane, deliver: { _, _ in true }, counterClock: { sample })
+    #expect(stamped.clockReading(clockID: 1, clock: monotonic) == 42)
+    #expect(
+      stamped.crossTimestamp(clockID: 1, clock: monotonic, counter: .x86Tsc)
+        == VirtioRTCCrossTimestamp(clockReading: 42, counterCycles: 77))
+    #expect(
+      stamped.crossTimestamp(clockID: 0, clock: utc, counter: .x86Tsc)
+        == VirtioRTCCrossTimestamp(clockReading: 1_700_000_000_000_000_001, counterCycles: 77))
+    #expect(stamped.crossTimestamp(clockID: 1, clock: monotonic, counter: .armVirtualCount) == nil)
+    let monotonicOnly = TvmmHostClockSample(realtime: nil, monotonic: 43, counterCycles: 78)
+    let stampedMonotonic = PrecisionClock(
+      memory: ram, lane: lane, deliver: { _, _ in true }, counterClock: { monotonicOnly })
+    #expect(stampedMonotonic.crossTimestamp(clockID: 0, clock: utc, counter: .x86Tsc) == nil)
+
     // The hosted clock owns real alarm generations. An already passed time
     // expires atomically, a future time arms, and disable consumes that
     // generation. A clock profile that does not offer alarms still fails.

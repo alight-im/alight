@@ -208,6 +208,43 @@ public final class KvmCallGate: TvmmCallGate, @unchecked Sendable {
   /// host's mapping, in every guest registration over the range.
   public var showsFiles: Bool { true }
 
+  /// Whether the hosting kernel's clocksource is the invariant x86 counter.
+  /// Only then can KVM promise that its kvmclock and counter sample is the
+  /// exact one every vCPU sees; otherwise the device must not advertise the
+  /// capability. This is Linux's clocksource interface, not a machine-local
+  /// configuration path.
+  public var offersCounterClockSamples: Bool {
+    let fd = open("/sys/devices/system/clocksource/clocksource0/current_clocksource", O_RDONLY | O_CLOEXEC)
+    guard fd >= 0 else { return false }
+    defer { Glibc.close(fd) }
+    var bytes = [UInt8](repeating: 0, count: 16)
+    let count = bytes.withUnsafeMutableBytes { read(fd, $0.baseAddress, $0.count) }
+    guard count >= 4 else { return false }
+    return bytes[0] == UInt8(ascii: "t") && bytes[1] == UInt8(ascii: "s")
+      && bytes[2] == UInt8(ascii: "c") && bytes[3] == UInt8(ascii: "\n")
+  }
+
+  /// KVM's simultaneous kvmclock/realtime/host-TSC sample. The realtime
+  /// field and counter are trusted only when KVM says they belong to the
+  /// same instant; without those flags tvmm offers no cross-timestamp
+  /// rather than making an approximate pair in user space.
+  public func counterClockSample(machine handle: UInt64) -> TvmmHostClockSample? {
+    let machineFD: Int32? = locked {
+      guard case .machine(let machine)? = objects[handle] else { return nil }
+      return machine.fd
+    }
+    guard let machineFD, let bytes = structure(machineFD, KVM.getClock, 48) else { return nil }
+    func word(_ at: Int) -> UInt64 {
+      bytes.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: at, as: UInt64.self) }
+    }
+    let flags = bytes.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: 8, as: UInt32.self) }
+    // KVM_CLOCK_TSC_STABLE, KVM_CLOCK_REALTIME and KVM_CLOCK_HOST_TSC.
+    guard flags & 2 != 0, flags & 8 != 0 else { return nil }
+    return TvmmHostClockSample(
+      realtime: flags & 4 != 0 ? word(16) : nil,
+      monotonic: word(0), counterCycles: word(24))
+  }
+
   public func show(
     file descriptor: Int32, fileOffset: UInt64, writable: Bool, inMemory handle: UInt64,
     offset: UInt64, length: UInt64

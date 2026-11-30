@@ -240,7 +240,8 @@ private func transferNanoseconds() -> UInt64 {
   #expect(transfer.cancelled)
   #expect(emissions == 0)
   #expect(transfer.checkpoint.phase == .running)
-  #expect(transfer.abort())
+  let aborted = transfer.abort()
+  #expect(aborted)
   #expect(transfer.checkpoint.phase == .aborted)
 }
 
@@ -274,7 +275,8 @@ private func transferNanoseconds() -> UInt64 {
     emit: { _, _ in true })
   #expect(!continued)
   #expect(transfer.memorySequence == 1)
-  #expect(transfer.abort())
+  let abortedAgain = transfer.abort()
+  #expect(abortedAgain)
   #expect(transfer.checkpoint.phase == .aborted)
 }
 
@@ -313,7 +315,8 @@ private func transferNanoseconds() -> UInt64 {
   #expect(stateFrames.map(\.sequence) == [0, 1, 2])
   #expect(transfer.stateSequence == 3 && transfer.stateObjectCount == 3)
   #expect(transfer.checkpoint.nextCpu == 1 && transfer.checkpoint.savedDevices == 1)
-  #expect(transfer.abort())
+  let abortedAtEnd = transfer.abort()
+  #expect(abortedAtEnd)
   #expect(transfer.checkpoint.phase == .aborted)
 }
 
