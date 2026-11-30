@@ -287,6 +287,55 @@ final class LinkageValidationTests: XCTestCase {
     }
   }
 
+  func testImportResolutionRollbackCannotOverwriteLoaderRecords() {
+    var records = LinkRecords()
+    records.imports = [(LinkFixtureImage.rwSlot(0), "module", "symbol")]
+    let image = LinkFixtureImage(records: records)
+    let fileCopy = UnsafeMutableRawBufferPointer.allocate(
+      byteCount: image.bytes.count, alignment: 16)
+    fileCopy.initializeMemory(as: UInt8.self, repeating: 0)
+    fileCopy.copyBytes(from: image.bytes)
+    defer { fileCopy.deallocate() }
+    let file = UnsafeRawBufferPointer(fileCopy)
+    guard
+      let inspected = inspectELF(
+        file, target: ElfMachine.x64, addressLimit: 1 << 32, finalized: false,
+        requiresEntry: false, requiresLoaderRecords: true)
+    else {
+      XCTFail("fixture does not inspect")
+      return
+    }
+    var scratch = [LoaderWriteDestination](
+      repeating: LoaderWriteDestination(start: 0, bytes: 0), count: 64)
+    guard
+      let validated = scratch.withUnsafeMutableBufferPointer({
+        validateLinkImage(
+          inspected, file: file, machine: ElfMachine.x64,
+          reservationBytes: reservationBytes, writeScratch: $0)
+      })
+    else {
+      XCTFail("well-formed image refused")
+      return
+    }
+
+    let prefix = Array(validated.section.prefix(8))
+    let overlapping = UnsafeMutableBufferPointer<UInt64>(
+      start: UnsafeMutableRawPointer(mutating: validated.section.baseAddress)?
+        .bindMemory(to: UInt64.self, capacity: 1),
+      count: 1)
+    var storage = [ImageModuleRecord](repeating: ImageModuleRecord(), count: 2)
+    storage.withUnsafeMutableBufferPointer { records in
+      var table = ImageModuleTable(records: records)
+      guard case .invalid = resolveLinkedImageImports(
+        validated, modules: &table, addresses: overlapping)
+      else {
+        XCTFail("an import-output overlap was resolved")
+        return
+      }
+    }
+    XCTAssertEqual(Array(validated.section.prefix(8)), prefix)
+  }
+
   func testModuleImageViewCarriesTheSameSectionAndDirectory() {
     var records = LinkRecords()
     records.imports = [(LinkFixtureImage.rwSlot(0), "module", "symbol")]

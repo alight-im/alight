@@ -11,7 +11,12 @@ public struct LinkClosureImage {
   public let validated: LinkValidatedImage
   /// Pinned immutable module-name bytes; empty for the executable.
   public let name: UnsafeRawBufferPointer
-  public let exports: ImageExportIndex?
+  /// The export index of the image's instance. A placement-first consumer
+  /// that holds the image's authoritative instance resources (as
+  /// `ProcessImageMemoryInstaller.installLinkClosure` does) overwrites it
+  /// before resolution so caller-held closure assembly storage cannot
+  /// substitute another image's exports.
+  public var exports: ImageExportIndex?
   /// The image's load bias in the process: where its first byte is mapped.
   /// A placement-first consumer (one that fixes every base before
   /// resolving, as `ProcessImageMemoryInstaller.installLinkClosure` does)
@@ -237,10 +242,19 @@ public func resolveLinkClosure(
     resolutionSeparate(handlesExtent, marksExtent)
   else { return .invalid }
 
-  for image in images {
+  for index in 0..<count {
+    let image = images[index]
     guard outputSeparate(from: resolutionRawExtent(image.validated.file)),
       outputSeparate(from: resolutionRawExtent(image.validated.section)),
       outputSeparate(from: resolutionRawExtent(image.name))
+    else { return .invalid }
+    // A slice of the flat output is the image's import-address list by
+    // contract. Prove that shape before the first scratch write rather than
+    // letting a later per-image resolution discover it after earlier modules
+    // were bound and rolled back. The validated directory's count is exact:
+    // `validateLinkImage` has already made the table consume its bytes.
+    guard UInt64(image.validated.directory[.imports].count)
+      == addresses.starts[index + 1] - addresses.starts[index]
     else { return .invalid }
   }
 
