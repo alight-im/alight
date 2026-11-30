@@ -86,6 +86,7 @@ Implemented suites so far:
 | `power.thermal` | Thermal-zone band selection, fail-closed frequency actuation, escalation allowances and scheduler-class protection |
 | `device.interrupts` | Production enumeration, MSI and MSI-X programming and activation over the hosted hierarchy: exact remapped delivery on the target CPU, pending while masked, substituted-message refusal and level-pin in-service masking |
 | `trace.per-cpu-events` | Per-processor ring identity, disabled classes evaluating nothing, exact publication and decode of all nine kernel event classes, wrong-class/unencodable/unknown-processor refusals, reentered-emission loss accounting, complete ordered concurrent exchange with exact loss counts, and full-ring/impossible-tail loss without overwrite |
+| `trace.user-ring` | Per-thread user rings without system calls: disabled and foreign-thread writes evaluate nothing, all five LibTessera operation shapes round-trip through the service drain, invalid shapes take no slot, full/impossible-tail drops preserve evidence, reused slots are canonical, and per-processor threads fill independent rings in order |
 | `trace.monotonic` | Concurrent per-CPU ring publication through production `KernelTraceRings` on hosted virtual CPUs, machine-clock bounded ordering, stale-reading clamping, cross-CPU emission order and producer refusal of older records |
 
 Supplemental hosted development evidence (deliberately not acceptance-catalog

@@ -718,3 +718,530 @@ func makePerCPUEventsCase() -> HostedCase {
     return .failed(failures.joined(separator: ","), rows: rows)
   }
 }
+
+
+// MARK: - User trace rings
+
+/// Pattern bytes are never zero, so a byte left from an older record cannot
+/// pass for canonical padding.
+private func hostedUserTraceCategoryByte(_ index: UInt64) -> UInt8 {
+  UInt8(truncatingIfNeeded: index % 26) &+ 97
+}
+
+private func hostedUserTraceNameByte(_ index: UInt64) -> UInt8 {
+  UInt8(truncatingIfNeeded: index % 26) &+ 65
+}
+
+private func hostedUserTraceArgumentByte(_ index: UInt64) -> UInt8 {
+  UInt8(truncatingIfNeeded: index % 127) &+ 128
+}
+
+/// Page-aligned canonical user-ring storage. Initialization uses the
+/// production memory format once for every ring; the buffers remain owned
+/// here for the whole concurrent exchange.
+private final class HostedUserTraceRingStorage: @unchecked Sendable {
+  private let buffers: [UnsafeMutableRawBufferPointer]
+  private let memories: [UserTraceRingMemory]
+
+  init?(count: Int, capacity: UInt64) {
+    guard count > 0, let bytes = UserTraceRingLayout.regionBytes(capacity: capacity),
+      bytes <= UInt64(Int.max)
+    else { return nil }
+    var madeBuffers: [UnsafeMutableRawBufferPointer] = []
+    var madeMemories: [UserTraceRingMemory] = []
+    for _ in 0..<count {
+      let buffer = UnsafeMutableRawBufferPointer.allocate(
+        byteCount: Int(bytes), alignment: Int(UserTraceRingLayout.pageBytes))
+      guard let memory = UserTraceRingMemory(region: buffer, capacity: capacity) else {
+        buffer.deallocate()
+        for made in madeBuffers { made.deallocate() }
+        return nil
+      }
+      madeBuffers.append(buffer)
+      madeMemories.append(memory)
+    }
+    buffers = madeBuffers
+    memories = madeMemories
+  }
+
+  deinit {
+    for buffer in buffers { buffer.deallocate() }
+  }
+
+  func buffer(_ index: Int) -> UnsafeMutableRawBufferPointer? {
+    index >= 0 && index < buffers.count ? buffers[index] : nil
+  }
+
+  func memory(_ index: Int) -> UserTraceRingMemory? {
+    index >= 0 && index < memories.count ? memories[index] : nil
+  }
+}
+
+/// Write through the production producer and canonical shared-memory ring in
+/// exactly the composition `UserTraceThreadRing` makes: shared tail, full
+/// fixed-slot write, release publication and one shared dropped count.
+private func hostedUserTraceWrite(
+  producer: inout UserTraceProducer, memory: UserTraceRingMemory,
+  thread: UInt64, at instant: UInt64, _ kind: UserTraceKind,
+  value: UInt64 = 0, phase: UInt8 = 0, category: UInt64, name: UInt64,
+  arguments: UInt64 = 0
+) -> UserTraceWriteResult {
+  let result = producer.write(
+    enabled: true, currentThread: thread, { instant }, kind, value, phase,
+    category, { hostedUserTraceCategoryByte($0) },
+    name, { hostedUserTraceNameByte($0) },
+    arguments, { hostedUserTraceArgumentByte($0) },
+    tail: { memory.consumed() },
+    writeByte: { memory.write($0, $1, $2) },
+    publish: { memory.publish($0) })
+  if result == .full { memory.countDropped() }
+  return result
+}
+
+/// Whether the stable service-side record copy is exactly the event and
+/// pattern bytes emitted for it.
+private func hostedUserTraceMatches(
+  _ record: UserTraceRecord, kind: UserTraceKind, instant: UInt64, value: UInt64,
+  phase: UInt8, categoryBytes: UInt64, nameBytes: UInt64, argsBytes: UInt64
+) -> Bool {
+  let header = record.header
+  guard header.kind == kind, header.monotonicNanos == instant, header.value == value,
+    header.phase == phase, header.categoryBytes == categoryBytes,
+    header.nameBytes == nameBytes, header.argsBytes == argsBytes
+  else { return false }
+  var index: UInt64 = 0
+  while index < categoryBytes {
+    guard record.byte(header.categoryOffset + index) == hostedUserTraceCategoryByte(index)
+    else { return false }
+    index += 1
+  }
+  index = 0
+  while index < nameBytes {
+    guard record.byte(header.nameOffset + index) == hostedUserTraceNameByte(index)
+    else { return false }
+    index += 1
+  }
+  index = 0
+  while index < argsBytes {
+    guard record.byte(header.argsOffset + index) == hostedUserTraceArgumentByte(index)
+    else { return false }
+    index += 1
+  }
+  return true
+}
+
+/// Parse the record at absolute ring position `position` through the service
+/// view, reducing the position to its slot exactly as the ring format does.
+private func hostedUserTraceParsed(
+  _ view: UserTraceRingView, at position: UInt64
+) -> UserTraceRecordHeader? {
+  let slot = position & (view.capacity - 1)
+  var missing = false
+  let parsed = parseUserTraceRecord { index in
+    guard let byte = view.copyByte(slot, index) else {
+      missing = true
+      return 0
+    }
+    return byte
+  }
+  return missing ? nil : parsed
+}
+
+/// Whether the shared bytes at `position` still hold the exact pattern of the
+/// event described by `header`.
+private func hostedUserTraceHolds(
+  _ view: UserTraceRingView, at position: UInt64, header: UserTraceRecordHeader
+) -> Bool {
+  let slot = position & (view.capacity - 1)
+  var index: UInt64 = 0
+  while index < header.categoryBytes {
+    guard view.copyByte(slot, header.categoryOffset + index) == hostedUserTraceCategoryByte(index)
+    else { return false }
+    index += 1
+  }
+  index = 0
+  while index < header.nameBytes {
+    guard view.copyByte(slot, header.nameOffset + index) == hostedUserTraceNameByte(index)
+    else { return false }
+    index += 1
+  }
+  index = 0
+  while index < header.argsBytes {
+    guard view.copyByte(slot, header.argsOffset + index) == hostedUserTraceArgumentByte(index)
+    else { return false }
+    index += 1
+  }
+  return true
+}
+
+/// `trace.user-ring` (Tarwin.md section 34.1; section 28.2): user trace
+/// operations publish without a kernel entry into per-thread canonical rings.
+/// The case runs the producer side on hosted CPUs and reads only through the
+/// service-side view and drain cursor: disabled and foreign-thread writes
+/// evaluate nothing, every LibTessera operation shape round-trips exactly,
+/// impossible shapes take no slot, a full or impossible-tail ring drops and
+/// counts without overwriting unread evidence, a reused slot is canonical
+/// zero outside the new record, and producers on different hosted processors
+/// fill independent rings completely and in order.
+func makeUserRingCase() -> HostedCase {
+  HostedCase(
+    key: "trace.user-ring", suite: "trace",
+    title: "per-thread user trace rings without system calls",
+    cpuCount: 2
+  ) { context in
+    let machine = context.machine
+    var rows: [String] = []
+    var failures: [String] = []
+
+    var capacityProbe = UInt64(64)
+    while capacityProbe <= 65_536, !UserTraceRingLayout.validCapacity(capacityProbe) {
+      capacityProbe <<= 1
+    }
+    guard UserTraceRingLayout.validCapacity(capacityProbe),
+      let sequentialStorage = HostedUserTraceRingStorage(count: 1, capacity: capacityProbe),
+      let sequentialBuffer = sequentialStorage.buffer(0),
+      let sequentialMemory = sequentialStorage.memory(0),
+      let sequentialView = UserTraceRingView(mapping: sequentialBuffer)
+    else { return .notVerified("the user trace rings refused their boot-time geometry") }
+    let capacity = capacityProbe
+    let thread: UInt64 = 7
+
+    let sequential = machine.run(cpu: 0, {
+      () -> (
+        disabled: Bool, operations: Bool, invalid: Bool, full: Bool, reuse: Bool
+      ) in
+      guard var producer = UserTraceProducer(thread: thread, capacity: capacity),
+        var service = UserTraceServiceRing(mapping: sequentialBuffer)
+      else { return (false, false, false, false, false) }
+
+      // A disabled category and a foreign thread return before timestamp,
+      // content, tail or ring evaluation.
+      var evaluated = false
+      let disabled = producer.write(
+        enabled: false, currentThread: thread,
+        {
+          evaluated = true
+          return 1
+        }, .instant, 0, 0,
+        4, {
+          evaluated = true
+          return hostedUserTraceCategoryByte($0)
+        },
+        4, {
+          evaluated = true
+          return hostedUserTraceNameByte($0)
+        },
+        0, { _ in
+          evaluated = true
+          return 0
+        },
+        tail: {
+          evaluated = true
+          return 0
+        }, writeByte: { _, _, _ in evaluated = true }, publish: { _ in evaluated = true })
+      let foreign = producer.write(
+        enabled: true, currentThread: thread + 1,
+        {
+          evaluated = true
+          return 1
+        }, .instant, 0, 0,
+        4, {
+          evaluated = true
+          return hostedUserTraceCategoryByte($0)
+        },
+        4, {
+          evaluated = true
+          return hostedUserTraceNameByte($0)
+        },
+        0, { _ in
+          evaluated = true
+          return 0
+        },
+        tail: {
+          evaluated = true
+          return 0
+        }, writeByte: { _, _, _ in evaluated = true }, publish: { _ in evaluated = true })
+      let accessDiscipline =
+        disabled == .disabled && foreign == .wrongThread && !evaluated
+        && producer.produced == 0 && sequentialView.head() == 0
+
+      // Every operation shape LibTessera emits, at the geometry extremes the
+      // fixed record admits, then drained through the production service end.
+      let room =
+        UserTraceLayout.recordBytes - UserTraceLayout.payloadBase - UserTraceLayout.maxCategory
+        - UserTraceLayout.maxName
+      let begin = hostedUserTraceWrite(
+        producer: &producer, memory: sequentialMemory, thread: thread, at: 100, .begin,
+        category: UserTraceLayout.maxCategory, name: UserTraceLayout.maxName, arguments: room)
+      let counter = hostedUserTraceWrite(
+        producer: &producer, memory: sequentialMemory, thread: thread, at: 101, .counter,
+        value: .max, category: 3, name: 5)
+      let flow = hostedUserTraceWrite(
+        producer: &producer, memory: sequentialMemory, thread: thread, at: 102, .flow,
+        value: 0x77, phase: 2, category: 3, name: 5)
+      let instant = hostedUserTraceWrite(
+        producer: &producer, memory: sequentialMemory, thread: thread, at: 103, .instant,
+        category: 1, name: 1, arguments: 9)
+      let end = hostedUserTraceWrite(
+        producer: &producer, memory: sequentialMemory, thread: thread, at: 104, .end,
+        category: 3, name: 0)
+
+      var drained: [UserTraceRecord] = []
+      var backpressured = false
+      while drained.count < 5 {
+        let step = service.step { _, record in
+          drained.append(record)
+          return true
+        }
+        if step != .progress {
+          backpressured = true
+          break
+        }
+      }
+      let empty = service.step { _, _ in false }
+      let writesStored =
+        begin == .stored && counter == .stored && flow == .stored && instant == .stored
+        && end == .stored && producer.produced == 5 && sequentialView.head() == 5
+      var operations = writesStored && !backpressured && empty == .empty && drained.count == 5
+        && sequentialView.tail() == 5
+      if operations {
+        operations =
+          hostedUserTraceMatches(
+            drained[0], kind: .begin, instant: 100, value: 0, phase: 0,
+            categoryBytes: UserTraceLayout.maxCategory, nameBytes: UserTraceLayout.maxName,
+            argsBytes: room)
+          && hostedUserTraceMatches(
+            drained[1], kind: .counter, instant: 101, value: .max, phase: 0,
+            categoryBytes: 3, nameBytes: 5, argsBytes: 0)
+          && hostedUserTraceMatches(
+            drained[2], kind: .flow, instant: 102, value: 0x77, phase: 2,
+            categoryBytes: 3, nameBytes: 5, argsBytes: 0)
+          && hostedUserTraceMatches(
+            drained[3], kind: .instant, instant: 103, value: 0, phase: 0,
+            categoryBytes: 1, nameBytes: 1, argsBytes: 9)
+          && hostedUserTraceMatches(
+            drained[4], kind: .end, instant: 104, value: 0, phase: 0,
+            categoryBytes: 3, nameBytes: 0, argsBytes: 0)
+      }
+
+      // Shapes no LibTessera trace operation produces are refused before a
+      // slot is reserved, including payload shapes that cannot fit.
+      let producedBeforeInvalid = producer.produced
+      var invalid = true
+      if hostedUserTraceWrite(
+        producer: &producer, memory: sequentialMemory, thread: thread, at: 105, .end,
+        category: 3, name: 1) != .invalid
+      { invalid = false }
+      if hostedUserTraceWrite(
+        producer: &producer, memory: sequentialMemory, thread: thread, at: 105, .end,
+        value: 1, category: 3, name: 0) != .invalid
+      { invalid = false }
+      if hostedUserTraceWrite(
+        producer: &producer, memory: sequentialMemory, thread: thread, at: 105, .counter,
+        category: 3, name: 1, arguments: 1) != .invalid
+      { invalid = false }
+      if hostedUserTraceWrite(
+        producer: &producer, memory: sequentialMemory, thread: thread, at: 105, .flow,
+        phase: 3, category: 3, name: 1) != .invalid
+      { invalid = false }
+      if hostedUserTraceWrite(
+        producer: &producer, memory: sequentialMemory, thread: thread, at: 105, .begin,
+        value: 1, category: 3, name: 1) != .invalid
+      { invalid = false }
+      if hostedUserTraceWrite(
+        producer: &producer, memory: sequentialMemory, thread: thread, at: 105, .instant,
+        category: 0, name: 1) != .invalid
+      { invalid = false }
+      if hostedUserTraceWrite(
+        producer: &producer, memory: sequentialMemory, thread: thread, at: 105, .instant,
+        category: 3, name: 0) != .invalid
+      { invalid = false }
+      if hostedUserTraceWrite(
+        producer: &producer, memory: sequentialMemory, thread: thread, at: 105, .instant,
+        category: UserTraceLayout.maxCategory + 1, name: 1) != .invalid
+      { invalid = false }
+      if hostedUserTraceWrite(
+        producer: &producer, memory: sequentialMemory, thread: thread, at: 105, .instant,
+        category: 1, name: UserTraceLayout.maxName + 1) != .invalid
+      { invalid = false }
+      if hostedUserTraceWrite(
+        producer: &producer, memory: sequentialMemory, thread: thread, at: 105, .begin,
+        category: UserTraceLayout.maxCategory, name: UserTraceLayout.maxName,
+        arguments: room + 1) != .invalid
+      { invalid = false }
+      invalid =
+        invalid && producer.produced == producedBeforeInvalid
+        && sequentialView.head() == producedBeforeInvalid && producer.dropped == 0
+
+      // Fill every outstanding slot with the largest record, then stop the
+      // consumer. The first five events were drained, so the full ring is
+      // `tail + capacity` publications rather than merely `capacity`: slots
+      // whose evidence the service already took are reused first. The next
+      // event is dropped once, unread evidence remains, and a consumer tail
+      // ahead of the producer can never invent space.
+      var filled = true
+      while producer.produced - sequentialView.tail() < capacity {
+        if hostedUserTraceWrite(
+          producer: &producer, memory: sequentialMemory, thread: thread,
+          at: 200 + producer.produced, .begin,
+          category: UserTraceLayout.maxCategory, name: UserTraceLayout.maxName,
+          arguments: room) != .stored
+        {
+          filled = false
+          break
+        }
+      }
+      let overflow = hostedUserTraceWrite(
+        producer: &producer, memory: sequentialMemory, thread: thread, at: 300, .end,
+        category: 1, name: 0)
+      let oldest = sequentialView.tail()
+      var oldestIntact = false
+      if let header = hostedUserTraceParsed(sequentialView, at: oldest) {
+        oldestIntact = header.kind == .begin && header.monotonicNanos == 200 + oldest
+          && hostedUserTraceHolds(sequentialView, at: oldest, header: header)
+      }
+      let headAfterFull = sequentialView.head()
+      let producerDropsAfterOverflow = producer.dropped
+      let sharedDropsAfterOverflow = sequentialView.dropped
+      sequentialView.releaseTail(headAfterFull + 1)
+      let impossibleTail = hostedUserTraceWrite(
+        producer: &producer, memory: sequentialMemory, thread: thread, at: 300, .end,
+        category: 1, name: 0)
+      let full =
+        filled && overflow == .full && producerDropsAfterOverflow == 1
+        && sharedDropsAfterOverflow == 1 && headAfterFull == oldest + capacity && oldestIntact
+        && impossibleTail == .full && sequentialView.head() == headAfterFull
+        && producer.dropped == 2 && sequentialView.dropped == 2
+
+      // Once the consumer catches up, the slot of the oldest unread record
+      // is reused. The short end record is a full fixed-slot write: no byte
+      // of the largest begin record that occupied it survives outside the new
+      // payload.
+      sequentialView.releaseTail(headAfterFull)
+      let reused = hostedUserTraceWrite(
+        producer: &producer, memory: sequentialMemory, thread: thread, at: 301, .end,
+        category: 1, name: 0)
+      var reuse = reused == .stored
+      if let header = hostedUserTraceParsed(sequentialView, at: headAfterFull) {
+        if header.kind != .end || header.monotonicNanos != 301 { reuse = false }
+        var index = UserTraceLayout.payloadBase + 1
+        while index < UserTraceLayout.recordBytes {
+          if sequentialView.copyByte(headAfterFull & (capacity - 1), index) != 0 {
+            reuse = false
+          }
+          index += 1
+        }
+      } else {
+        reuse = false
+      }
+
+      return (accessDiscipline, operations, invalid, full, reuse)
+    })
+
+    guard let sequential else {
+      return .notVerified("hosted CPU zero could not execute the user-ring sequence")
+    }
+    hostedTraceEvidence(
+      &rows, &failures, behavior: "disabled-and-foreign-thread-evaluate-nothing",
+      passed: sequential.disabled)
+    hostedTraceEvidence(
+      &rows, &failures, behavior: "five-operations-published-and-service-decoded",
+      passed: sequential.operations)
+    hostedTraceEvidence(
+      &rows, &failures, behavior: "invalid-operation-shapes-take-no-slot",
+      passed: sequential.invalid)
+    hostedTraceEvidence(
+      &rows, &failures, behavior: "full-and-impossible-tail-drop-without-overwriting",
+      passed: sequential.full)
+    hostedTraceEvidence(
+      &rows, &failures, behavior: "reused-slot-carries-no-previous-record",
+      passed: sequential.reuse)
+
+    // One ring per thread, written by that thread on its own hosted CPU. The
+    // neighbour thread identity is refused on every attempt, and after the
+    // concurrent fill every ring is complete and ordered exactly.
+    let actors = 2
+    guard let concurrentStorage = HostedUserTraceRingStorage(count: actors, capacity: capacity)
+    else { return .notVerified("the concurrent user trace rings could not be built") }
+    let synchronization = HostedTraceSynchronization()
+    let resultMemory = HostedTallyMemory<Bool>(
+      pointer: UnsafeMutablePointer<Bool>.allocate(capacity: actors))
+    defer { resultMemory.pointer.deallocate() }
+
+    var threads: [HostedCPUThread] = []
+    for actor in 0..<actors {
+      guard let memory = concurrentStorage.memory(actor),
+        let thread = machine.start(cpu: actor, {
+          guard synchronization.arriveAndWait(actors: actors) else { return }
+          guard var producer = UserTraceProducer(
+            thread: UInt64(actor) + 100, capacity: capacity)
+          else {
+            synchronization.fail()
+            return
+          }
+          var good = true
+          var sequence: UInt64 = 0
+          while sequence < capacity {
+            if hostedUserTraceWrite(
+              producer: &producer, memory: memory, thread: UInt64(actor) + 100,
+              at: sequence + 1, .counter, value: sequence,
+              category: UInt64(actor) + 1, name: 2) != .stored
+            {
+              good = false
+            }
+            if hostedUserTraceWrite(
+              producer: &producer, memory: memory, thread: UInt64(actor + actors) + 100,
+              at: 0, .counter, value: sequence, category: 1, name: 2) != .wrongThread
+            {
+              good = false
+            }
+            sequence += 1
+          }
+          resultMemory.pointer[actor] = good && producer.produced == capacity
+        })
+      else {
+        synchronization.fail()
+        break
+      }
+      threads.append(thread)
+    }
+    for started in threads { started.join() }
+
+    var concurrent = threads.count == actors && !synchronization.failed
+    if concurrent {
+      for actor in 0..<actors {
+        guard resultMemory.pointer[actor], let buffer = concurrentStorage.buffer(actor),
+          let view = UserTraceRingView(mapping: buffer)
+        else {
+          concurrent = false
+          break
+        }
+        if view.head() != capacity || view.dropped != 0 { concurrent = false }
+        var last: UInt64 = 0
+        for position in 0..<capacity {
+          guard let header = hostedUserTraceParsed(view, at: position),
+            header.kind == .counter, header.value == position,
+            header.categoryBytes == UInt64(actor) + 1,
+            header.monotonicNanos > last,
+            hostedUserTraceHolds(view, at: position, header: header)
+          else {
+            concurrent = false
+            break
+          }
+          last = header.monotonicNanos
+        }
+      }
+    }
+    hostedTraceEvidence(
+      &rows, &failures, behavior: "per-processor-thread-rings-complete-in-order",
+      passed: concurrent)
+    rows.append("trace-user-ring\tring-capacity\t\(capacity)")
+
+    if failures.isEmpty {
+      return .passed(
+        "user trace rings carried every operation without system calls or cross-thread access",
+        rows: rows)
+    }
+    return .failed(failures.joined(separator: ","), rows: rows)
+  }
+}
