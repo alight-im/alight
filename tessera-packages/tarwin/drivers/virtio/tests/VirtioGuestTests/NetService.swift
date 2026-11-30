@@ -41,6 +41,41 @@ final class NetServiceTests: XCTestCase {
     XCTAssertEqual(reported.segmentSize, 0)
     XCTAssertNil(checksummed.complete(cookie: 5, written: 1526, flags: 2, gso: 1))
   }
+  func testTransmitChecksumRequestBecomesExactVirtioHeaderPlacement() {
+    var frame = [UInt8](repeating: 0, count: 54)
+    frame[12] = 8
+    frame[14] = 0x45
+    frame[23] = 6
+    let f = NetFrame(
+      direction: .transmit, queue: 1, id: 7, epoch: 2, iova: 0x2000, bytes: 54,
+      offloads: 1)!.record()
+    func prepare(checksum: Bool = true, bytes: [UInt8]? = nil) -> PendingNetFrame? {
+      prepareNetFrame(
+        f, epoch: 2, queue: 1, direction: .transmit, maximum: 1514, header: 0x1000,
+        transmitChecksum: checksum,
+        read: { address, count in
+          let source = bytes ?? frame
+          guard address == 0x2000, count <= source.count else { return nil }
+          return Array(source.prefix(Int(count)))
+        }, grant: { $0 == 0x2000 && $1 == 54 && !$2 })
+    }
+    XCTAssertNil(prepare(checksum: false))
+    let pending = prepare()!
+    XCTAssertEqual(pending.packet.checksumStart, 34)
+    XCTAssertEqual(pending.packet.checksumOffset, 16)
+    var fragmented = frame
+    fragmented[20] = 0x20
+    XCTAssertNil(prepare(bytes: fragmented))
+    let segmented = NetFrame(
+      direction: .transmit, queue: 1, id: 7, epoch: 2, iova: 0x2000, bytes: 54,
+      offloads: 5, segmentSize: 1200)!.record()
+    XCTAssertNil(
+      prepareNetFrame(
+        segmented, epoch: 2, queue: 1, direction: .transmit, maximum: 1514, header: 0x1000,
+        transmitChecksum: true,
+        read: { _, _ in frame }, grant: { _, _, _ in true }))
+  }
+
   func testWireRejectsMalformedReservedOrWrappedRecord() {
     XCTAssertNil(
       NetFrame(direction: .transmit, queue: 1, id: 2, epoch: 1, iova: .max - 11, bytes: 14))

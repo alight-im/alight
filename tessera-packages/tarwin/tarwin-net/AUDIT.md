@@ -55,8 +55,8 @@ quiet-time policy across worker generations remains a composition concern.
    datagrams merge only when the interface advertises re-segmentation, and
    driver-reported coalesced trains split through ordinary receive demux.
    Driver coverage remains partial: virtio-net consumes receive checksum
-   reports, while no driver yet consumes transmit checksum or segmentation
-   requests or negotiates receive coalescing.
+   reports and simple transmit checksum requests, while no driver yet consumes
+   segmentation requests or negotiates receive coalescing.
 8. MPTCP v1: composed through the session layer. MP_CAPABLE negotiates on
    active and passive opens with silent fallback; the DSS data plane runs
    on the first subflow with table-driven mappings (retransmissions
@@ -302,9 +302,12 @@ quiet-time policy across worker generations remains a composition concern.
     at construction, resets encode partial through the same contract, and
     the TX publication marks the bit exactly per frame. The virtio-net
     driver now negotiates GUEST_CSUM and translates NEEDS_CSUM/DATA_VALID
-    receive reports into ring checksum-validation metadata. Remaining
-    driver gap: no transmit checksum or segmentation request is consumed,
-    and no receive coalescing feature is negotiated.
+    receive reports into ring checksum-validation metadata. It also
+    negotiates CSUM and translates simple TCP/UDP transmit checksum requests
+    into exact virtio csum_start/csum_offset header fields. Remaining driver
+    gap: no segmentation request is consumed, no receive coalescing feature
+    is negotiated, and checksum offload does not yet cover VLAN or IPv6
+    extension-header shapes.
 
 ## §21.5 Queueing
 
