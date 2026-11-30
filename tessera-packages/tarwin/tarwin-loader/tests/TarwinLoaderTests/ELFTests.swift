@@ -268,6 +268,9 @@ final class ELFTests: XCTestCase {
       bad.put(value, at: at, width: width)
       XCTAssertNil(bad.inspect(ElfMachine.x64, records: true), "offset \(at)")
     }
+    var allocated = good
+    allocated.put(2, at: 1160, width: 8)
+    XCTAssertNil(allocated.inspect(ElfMachine.x64, records: true))
     good.bytes[1355..<1363] = Array(".tirtrap".utf8)[...]
     XCTAssertNil(good.inspect(ElfMachine.x64, records: true))
     XCTAssertNotNil(good.inspect(ElfMachine.x64))
