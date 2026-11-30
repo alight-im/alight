@@ -259,6 +259,13 @@ func validatedMetadata(
   else {
     return nil
   }
+  switch r.findMetadataSection(".ridlmeta", programs: image.programHeaders, unloaded: true) {
+  case .invalid: return nil
+  case .absent: break
+  case .found(let metadata):
+    guard RIDLMetadata(bytes: .init(rebasing: bytes[metadata])).isStructurallyValid()
+    else { return nil }
+  }
   let count = gpuEntries
   switch r.findMetadataSection(".tirgpu", programs: image.programHeaders, unloaded: true) {
   case .invalid: return nil
