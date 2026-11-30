@@ -14,6 +14,7 @@ with `dt.*` or `acpi.*` properties and the resources each device was given.
 | `acpiDeviceProperties` | Decodes the Device Properties pairs of `_DSD` into ordered typed values, keeping key bytes and namespace references exact while leaving other well-formed device-data UUIDs to their owners |
 | `designWareGPIODescription(acpi:controller:)` | Reads a DesignWare GPIO controller's port indexes and widths from the `_DSD` device properties of its child devices, including children too data-like to become platform nodes themselves |
 | `PlatformGPIORegistry` | Joins a consumer node's GPIO interrupt resource to the controller's registry node and validates the scoped line a manager hands back; device-tree interrupts resolved to a GPIO controller are carried in the same `gpioInterrupt` form as ACPI `GpioInt` |
+| `PlatformPowerRegistry` | Joins a consumer node's power-plane dependencies — clocks, resets, power domains, interconnect paths and supplies — to the registry nodes of the controllers firmware names, so the manager learns exactly which dependencies the implementation it connects answers for; GPIO lines and pin-control states are dependencies of their own families, not of this index |
 | `platformInventory` | Composes either source into a `PlatformInventory`, indexed by path, parent and identity |
 
 A node's identities are ordered most specific first (each `compatible`
@@ -57,6 +58,20 @@ others) are carried where firmware gave one, as are the pin-control state
 nodes a `pinctrl-N` property lists. A reference to an unknown or ambiguous
 phandle resolves to nothing; references already whole before it are kept
 (decision PD-118).
+
+`PlatformPower`'s `PlatformPowerRegistry` is the indexed power-plane view of
+a binding, built as `PlatformGPIORegistry` is: one entry per bound node at
+construction, lookups that never walk unrelated devices. `dependencies(of:)`
+answers every power-plane dependency of a consumer in dependency order,
+each joined to its controller's registry node; `dependencies(of:on:)`
+selects exactly those one controller implementation answers for, which is
+what a family connection carries no discriminator for. A controller path
+that joins to no bound node refuses the whole list rather than silently
+dropping firmware evidence, and a controller node the registry does not
+hold is refused rather than guessed. GPIO lines and pin-control states are
+carried in the same `dependencies` list but are not power-plane services:
+the GPIO and PinControl families resolve them, so this index never answers
+them.
 
 Firmware is not trusted. A malformed tree is refused whole. AML runs under a
 step budget, a nesting bound and size bounds, and reaches hardware only

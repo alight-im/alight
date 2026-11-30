@@ -8,6 +8,7 @@ let package = Package(
     .library(name: "PlatformClocks", targets: ["PlatformClocks"]),
     .library(name: "PlatformBuses", targets: ["PlatformBuses"]),
     .library(name: "PlatformGPIO", targets: ["PlatformGPIO"]),
+    .library(name: "PlatformPower", targets: ["PlatformPower"]),
   ],
   dependencies: [
     .package(path: "../../tarwin-device"), .package(path: "../rtc"), .package(path: "../../kcore"),
@@ -24,6 +25,9 @@ let package = Package(
         .product(name: "DesignWareGPIO", package: "gpio"),
       ]),
     .target(
+      name: "PlatformPower",
+      dependencies: ["PlatformDevices"]),
+    .target(
       name: "PlatformClocks",
       dependencies: [
         "PlatformDevices", .product(name: "RealTimeClockDriver", package: "rtc"),
@@ -39,7 +43,7 @@ let package = Package(
     .testTarget(
       name: "PlatformDevicesTests",
       dependencies: [
-        "PlatformDevices", "PlatformClocks", "PlatformBuses", "PlatformGPIO",
+        "PlatformDevices", "PlatformClocks", "PlatformBuses", "PlatformGPIO", "PlatformPower",
         .product(name: "GPIOBus", package: "gpio"), .product(name: "PL061GPIO", package: "gpio"),
         .product(name: "PL061Simulation", package: "gpio"),
         .product(name: "DesignWareGPIO", package: "gpio"),
