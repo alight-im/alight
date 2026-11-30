@@ -95,6 +95,62 @@ public enum EarlyBootCompositionFailure: Error, Equatable {
   /// architecture transaction failure does not prove its doorbell never
   /// reached the machine.
   case secondaryStartupAlreadyDriven
+  /// Heap establishment requires the admitted boot entropy evidence. The
+  /// randomized allocator-range draw has no authority on a machine whose
+  /// boot seed was never validated, because nothing proves the draw is not
+  /// a caller-chosen fixed layout.
+  case bootEntropyNotAdmitted
+  /// The boot entropy evidence is already admitted. Re-validation cannot
+  /// replace it because the seed's authority is the immutable admitted
+  /// block, not whichever reading a later caller prefers.
+  case bootEntropyAlreadyAdmitted
+  /// Every entropy word of the admitted immutable block is zero. The boot
+  /// loader's entropy collection fails closed rather than handing over an
+  /// absent seed, so zero words in an admitted block are corruption or
+  /// substitution evidence, never an empty machine secret.
+  case zeroBootEntropy
+  /// The admitted seed was already handed to its one consumer. A second
+  /// handout would copy the machine's boot secret into a second owner, so
+  /// the composition refuses exactly rather than aliasing it.
+  case bootSeedAlreadyTaken
+}
+
+/// The kernel's boot entropy evidence: the exact 64 seed bytes the boot
+/// loader transferred into the handoff block, validated nonzero by the
+/// composition. The seed is evidence for exactly one consumer, the kernel
+/// randomness establishment; it is never a general-purpose random word
+/// store for callers of the composition.
+public struct BootEntropySeed: Equatable, Sendable {
+  public var entropy0: UInt64
+  public var entropy1: UInt64
+  public var entropy2: UInt64
+  public var entropy3: UInt64
+  public var entropy4: UInt64
+  public var entropy5: UInt64
+  public var entropy6: UInt64
+  public var entropy7: UInt64
+
+  public init(
+    entropy0: UInt64, entropy1: UInt64, entropy2: UInt64, entropy3: UInt64,
+    entropy4: UInt64, entropy5: UInt64, entropy6: UInt64, entropy7: UInt64
+  ) {
+    self.entropy0 = entropy0
+    self.entropy1 = entropy1
+    self.entropy2 = entropy2
+    self.entropy3 = entropy3
+    self.entropy4 = entropy4
+    self.entropy5 = entropy5
+    self.entropy6 = entropy6
+    self.entropy7 = entropy7
+  }
+
+  /// True when every word is zero, which an admitted handoff can never
+  /// legitimately carry: the loader's collection failure is terminal there,
+  /// so a zero seed reached the block only through corruption or
+  /// substitution after the loader wrote it.
+  public var isZero: Bool {
+    (entropy0 | entropy1 | entropy2 | entropy3 | entropy4 | entropy5 | entropy6 | entropy7) == 0
+  }
 }
 
 /// The exact reason the composition's secondary-startup drive cannot
@@ -160,6 +216,17 @@ public struct EarlyBootComposition {
   /// physical memory. Machines without the mechanism, and every non-x64
   /// machine, carry no such object.
   public private(set) var x64WakeupMailbox: X64WakeupMailboxBinding?
+  /// The validated boot entropy evidence, present once the seed words of
+  /// the immutable admitted block have been proven nonzero. Validation is
+  /// one-shot and changes no machine state, so it is not an IM-044 phase,
+  /// but heap establishment cannot occur without it: the randomized
+  /// allocator-range draw has no authority over a machine whose seed was
+  /// never validated.
+  public private(set) var bootEntropy: BootEntropySeed?
+  /// Whether the admitted seed has been handed to its one consumer. The
+  /// handout is exact-once so the machine's boot secret never gains a
+  /// second owner through this composition.
+  private var bootSeedConsumed = false
   /// The number of processors publication wrote in immutable firmware order.
   public private(set) var publishedProcessorCount: Int?
   /// The completion evidence of the composition's secondary-startup drive,
@@ -317,6 +384,38 @@ public struct EarlyBootComposition {
       x64WakeupMailbox = binding
       return .success(binding)
     }
+  }
+
+  /// Admit the boot entropy seed of the immutable handoff block as boot
+  /// evidence. The seed needs no firmware table or pinned memory beyond the
+  /// block itself: admission proves only that the words are not all zero,
+  /// which is every legitimate seed the loader can transfer because its
+  /// collection failure is terminal rather than a zero handoff. Validation
+  /// is one-shot and changes no machine state and is therefore not an
+  /// IM-044 phase, but heap establishment cannot occur without this
+  /// artifact.
+  public mutating func admitBootEntropy() -> Result<BootEntropySeed, EarlyBootCompositionFailure> {
+    guard let info = bootInfo else { return .failure(.ordering(.handoffNotAdmitted)) }
+    guard bootEntropy == nil else { return .failure(.bootEntropyAlreadyAdmitted) }
+    let seed = BootEntropySeed(
+      entropy0: info.entropy0, entropy1: info.entropy1, entropy2: info.entropy2,
+      entropy3: info.entropy3, entropy4: info.entropy4, entropy5: info.entropy5,
+      entropy6: info.entropy6, entropy7: info.entropy7)
+    guard !seed.isZero else { return .failure(.zeroBootEntropy) }
+    bootEntropy = seed
+    return .success(seed)
+  }
+
+  /// Hand the admitted seed to its one consumer, the kernel randomness
+  /// establishment. The handout is exact-once: a second take is exact
+  /// refusal evidence rather than a second copy of the machine's boot
+  /// secret, and a take before admission is the same absent-artifact
+  /// evidence heap establishment produces.
+  public mutating func takeBootEntropySeed() -> Result<BootEntropySeed, EarlyBootCompositionFailure> {
+    guard let seed = bootEntropy else { return .failure(.bootEntropyNotAdmitted) }
+    guard !bootSeedConsumed else { return .failure(.bootSeedAlreadyTaken) }
+    bootSeedConsumed = true
+    return .success(seed)
   }
 
   /// Establish the physical memory inventory from the same pinned map bytes
@@ -565,6 +664,7 @@ public struct EarlyBootComposition {
       return .failure(.ordering(.processorPopulationNotPublished))
     }
     guard heapLayout == nil else { return .failure(.ordering(.heapAlreadyEstablished)) }
+    guard bootEntropy != nil else { return .failure(.bootEntropyNotAdmitted) }
     switch ordering.establishHeap(
       usableMemoryBytes: usable,
       allocatorRangeBase: allocatorRangeBase,
