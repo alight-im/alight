@@ -1,4 +1,230 @@
 # Tarwin specification audit
+Round 127, first increment, at 16679: fold the Tarwin-affecting landed
+changes of 16615 to 16679. They are 16615 (the native channel-call provider
+enforcing the same operand contract as the other `Channel.call` forms: exact
+message dimensions, eight-aligned nonempty handle arrays, kernel-indexable
+response capacities, user-range access proofs and no access at all for empty
+arrays before capture, send or completion; sections 10 and 16), 16616 (the
+NVMe driver discovering and submitting atomic writes: controller AWUPF is the
+cross-namespace power-fail floor, a namespace NAWUPF may raise it only when
+the exact aligned unit can never straddle its boundary size and offset phase,
+malformed namespace evidence falls back to the controller floor, and an
+atomic request is submitted as a write only when its exact aligned length is
+inside the exposed unit; section 20), 16617 (hosted networking making
+endpoint families exact: IPv6 sockets are IPv6-only, an unscoped
+IPv4-mapped IPv6 peer is normalized to the IPv4 transport it names, numeric
+RFC 4007 zones are carried into `sin6_scope_id` without interface-name
+lookup, and scoped prefixes match their exact zone while unscoped link
+prefixes span every zone; sections 21 and 34), 16621 (memory footprints
+charging page-table storage to their address space under section 13.13:
+attachment publishes the initial table term, faults, revocations and
+teardown resynchronize growth and release from the translation owner, and
+footprint-change publication reaches the machine rather than keeping a
+high-water mark; sections 13 and 34), 16626 (`DeviceKitManagerRuntime`, the
+serialized manager lifecycle composition over node supervisors, process
+membership, health schedulers and restart backoff timers: ordered batches
+answer discovery, probe, start, power, exit, health, ping, timer and removal
+events, manager-ordered exits do not consume the restart budget twice,
+nonzero instance tokens keep a late exit of an old instance from unbinding
+its replacement, per-node timer generations make stale fires inert, removal
+retires hot-plug history and indexed lookup keeps health and exit fan-out
+flat beside thousands of nodes; sections 19 and 34), 16628 (scheduler core
+topology construction rejecting one run queue supplied for two CPUs before
+the first attach, including otherwise unisolated single-thread cores, so a
+refused topology changes no queue; section 12), 16629 (the hosted machine
+treating `releaseExtendedVectors(thread:)` as permanent thread removal
+rather than migration: the hook runs exactly once, drops used-unit masks and
+saved state only after the thread is unloaded, and releasing a still-loaded
+thread is counted as a frame fault; sections 12 and 34), 16634 (TRFS volume
+media composed through the kernel keyring: keying and media binding are one
+operation so cipher and identity cannot be paired across volumes, failure
+leaves no initialized key schedule, key bytes never leave the keyring, and
+the three-boot QEMU guest formats, mounts, swaps, remounts and checks an
+encrypted volume while plaintext searches of the disk fail; sections 20, 25
+and 34), 16635 (hosted Metal scanout backing lifetime made exact: live
+backing registration follows output-pool membership plus undrained copy,
+presentation or latch use, generation retirement and composition drain
+unregister the one backing directly and import protection does not scan
+backing history; sections 22 and 34), 16636 (KMetal verified device-program
+admission: source, intermediate and unverified machine code are refused by
+form, a program exists only from a nonzero verifier identity and digest
+matching the exact family, revision, engine, live context class and
+executable device-readable buffer extent, admission holds the binary buffer
+until release, every use resolves the generation ticket again against the
+live context and epoch, and close ends new admission while slot, execution
+and device-translation evidence drain;
+sections 22 and 34), 16637 (closure-link rollback evidence: successful
+resolution exposes handles by image index for install rollback, a malformed
+rollback order clears duplicated slots at most once, and the final sweep
+withdraws every remaining handle exactly once rather than leaving a
+half-bound closure; sections 7 and 34), 16638 (interrupt-safe edge waiting
+and parking, recorded centrally as SY-039: admission, timed admission, FIFO
+and selective wake, owner consumption, timeout or cancellation and
+wake-evidence reads mask only around queue-gate ownership, restore the exact
+caller token, preserve the two-phase atomic edge and exactly-once wake or
+timeout ordering, while token fast paths that take no gate stay outside the
+mask; section 15), 16639 (nested-memory guest stores probing every
+destination and preserving original bytes so failure in the second half of a
+page-spanning store restores the first half instead of publishing a partial
+write; section 23), 16640 (exact panic evidence required before archiving,
+exporting or clearing RAM: `validatePanicRecordEvidence` moved to the trace
+format owner and validates the fixed capture structure plus every complete
+log and trace tail record, `collectPanic`, recovery's `BootDiagnosticSource`
+and the typed panic-record reader consume the same proof, checksum-valid but
+malformed tails are absent evidence rather than exportable bytes, recorded
+centrally as OB-112 and PN-070; sections 28 and 30), 16642 (the hosted block
+backend making one unit-sized aligned write crash-atomic through a
+write-ahead `<image>.journal` sidecar: journal data, commit, image copy and
+clear are synchronized in order, replay at open finishes a committed unit
+exactly once, torn headers are clean, the raw image stays byte-for-byte the
+guest-visible medium, and the wire's atomic operation gathers vectors in
+logical order and completes only after the journal sequence is durable;
+sections 20 and 34), 16643 (hosted control-flow conformance suites for
+production forward-edge and backward-edge hardening admission, shadow-stack
+and landing-pad attack behavior, SMP exclusion of incomplete CPUs,
+user-fault versus kernel-panic disposition and AArch64 code-pointer
+authentication key, modifier, signature and tamper binding; sections 25 and
+34), 16644 (TarwinBoot binding x64 processor publication to the ACPI
+inventory admitted through the immutable handoff RSDP root, recorded
+centrally as BO-112: complete root-chain admission is one-shot into
+caller-pinned scratch, publication without it is exact refusal evidence, and
+population count plus hardware and ACPI identities must match before any
+publication write; sections 5 and 6), 16645 (`tarwin-image-verify` and
+`verifyImageArtifact` independently verifying linked and signed image
+artifacts through the loader's own consumer inspections: unsigned images by
+the unsigned-artifact inspection, signed images only when structure,
+recomputed build identifier, transcript and hybrid proof verify, role note 7
+is cross-checked, and stable output reports build identifier, trains,
+target, features, scalable vectors, entitlements and segment census while
+chain enrollment and platform policy remain outside the tool, recorded
+centrally as IM-060; sections 7 and 29), 16648 (the tvmm virtio-net model
+completing exact TCP/IPv6 receive segmentation offload and ECN: feature
+dependencies are enforced, large-packet parsing walks VLAN/provider tags and
+IPv6 extension headers, segmentation rewrites IPv6 payload length and the
+thirty-two-byte-address pseudo-header checksum while preserving IPv4 length,
+identification and header checksum rewriting, and an ECN-marked superframe
+is segmented rather than delivered whole when the driver did not negotiate
+GUEST_ECN; sections 21 and 24), 16649 (ring-channel read capacities narrowed
+to one maximum legal message before pinning (65,536 bytes and 64 handles),
+so bytes beyond what the kernel can write are never accessed, while write
+counts remain input dimensions and oversized writes are malformed rather
+than truncated; section 16), 16652 (bootable recovery volume images:
+`tarwin-package-pack bootimage` authenticates the package and recovery boot
+set before creating output, formats one deterministic whole-disk FAT16 or
+FAT32 image natively with fixed serial, ordering, timestamps and geometry,
+stages it under a temporary sibling and renames it only when synchronized,
+and `bootimagecheck` authenticates again, validates the whole FAT structure,
+requires exactly the recovery namespace and compares every object byte for
+byte; sections 29 and 30), 16654 (withdrawal of the separate HMAC-DRBG
+entropy pool and hosted platform seeding, recorded centrally as SE-076:
+Tarwin has one canonical ChaCha20 kernel random generator seeded from the
+protected boot seed and checked hardware entropy, continuously reseeded and
+tied to trusted virtual-machine generation evidence, with neither
+`TarwinSecurity` nor `TarwinSecurityService` exposing a second output-producing
+randomness state; sections 25 and 31), 16655 (KMetal explicit video-session
+admission: decode or encode creation composes immutable codec, profile,
+level, output-format, resolution-range, reference-capacity and protectedness
+evidence with trusted family hardware isolation and context operation
+classes, textures are admitted only on the correct side of the protected
+boundary in the session's own live context, bitstreams remain explicit input
+buffers rather than scanned memory, and close ends new use while reference,
+reconstruction, entropy and firmware execution evidence drains; sections 22
+and 34), 16657 (`platform-tests.sh` wiring the x64 user-fault and read-only
+storage boot probes into the hosted integration sweep and materializing
+ordinary toolchain shims so Embedded Swift probes find the selected compiler
+and companion LLVM tools without toolchain-manager or installation-shape
+knowledge; section 34), 16660 (repairing the UEFI platform stand-in's
+published device tree into a well-formed version-17 flattened tree and
+pinning it by tests that read the production bytes, validate the tree and
+prove the QEMU boot-set overlay merges; a zero-sized structure block remains
+refused rather than looking like an empty tree; sections 6 and 34), 16662
+(usb-video frame timestamps taken from the camera's own presentation and
+source-clock stamps: capture is the first-payload clock reference's arrival
+less the tick difference in `dwClockFrequency` units with 32-bit wrap
+cancelling, implausibly distant or absent stamps fall back to first-byte
+arrival time, and the simulation covers sensor pipeline delay and clock
+drift; sections 19 and 34), 16663 (object revocation edges coordinated as
+one exact close, replacement and destruction propagation, recorded centrally
+as RV-004: route lookup precedes object-lock acquisition, close withdraws
+and scans exactly the owning object once, replacement settles each cancelled
+completion exactly once while leaving unaffected operations admitted,
+destruction drains in registration order by exact process/handle pair, and
+the router shard is never held while waiting for the object lock; section
+9), 16665 (NVMe PRP list chaining across per-queue pools: each outstanding
+command owns its whole chain until validated completion, non-final pages end
+in the next list page's address, DSM descriptors share the same pool and
+lifetime, insufficient free pages return busy without touching another
+command, and device-wide vector and transfer ceilings use the smallest pool
+of an established queue pair; section 20), 16669 (usb-serial distinguishing
+the PL2303TA from the PL2303GT at the ambiguous original release-3.00
+identity through the legacy HX-status control probe before bring-up, then
+driving TA alternate divisor coding to its 6 MBd ceiling while a GT keeps
+the later HXN-family coding and 12 MBd ceiling; section 19), 16671 (an x64
+hard-lockup NMI probe executing the production performance-counter choice,
+MSR programming and claim path on QEMU: ordinary interrupts remain masked,
+two real counter overflows arrive as NMIs, the second proves the claim
+rearmed the next period and reopened the local-APIC performance entry, and
+machines without a usable counter or x2APIC report NOT RUN rather than
+failing; sections 30 and 34), 16672 (the rv64 user-fault round-trip probe
+entering a complete user frame on a hart with Zicfilp and Zicfiss, raising
+illegal-instruction, breakpoint, load-access, store-access and
+instruction-access faults through the real entry object, validating complete
+frames, trap evidence, exception-stack transition and exact state, skipping
+or redirecting only the faulting instruction and proving integer,
+floating-point and vector state after every resumption; sections 10, 11 and
+34), 16673 (user translation-table writes moved behind the protected-data
+gate: loads still use the read-only direct map, initialization and stores
+translate frames into region-local protected pages only when one protected
+page is exactly one table, role lookup runs inside the gate's validating
+window without allocation or locking inversion, and malformed hardware
+encodings, impermissible mappings, wrong target roles or frames outside the
+protected geometry are refused before the writable alias is used; sections
+13 and 25), 16675 (hosted UDP multicast and local discovery policy: the
+`local` entitlement covers link-local and multicast discovery but not
+limited broadcast, multicast join is a filtered listen decision before any
+`setsockopt`, interface indexes are numeric with IPv6 zones supplying them,
+IPv4 multicast is exactly 224/4, IPv6 multicast ff00::/8, only
+255.255.255.255 is limited broadcast and directed broadcast is never
+inferred without interface-prefix state; sections 21 and 34), 16676
+(TarwinBoot binding processor publication to authoritative firmware
+inventories, recorded centrally as BO-113: device-tree `/cpus` admission has
+checked malformed-structure, property, duplicate-identity, empty-inventory
+and scratch evidence, arm64 and rv64 use the immutable device-tree inventory
+when its root exists and otherwise the immutable ACPI inventory, x64 always
+uses ACPI, both roots never become two opinions, and publication refuses a
+missing, wrong-family, wrong-population or substituted identity before any
+write; sections 5 and 6) and 16679 (conformance host-validation wiring
+repair: the host registry names the power halt/idle probe, block and journal
+fuzz suites, syscall dispatch fuzzing, object revocation and loader-memory
+suites with their related cases; compile and assembly gates route compiler
+invocations through `swiftq` under lowered priority, hosted Metal checking
+does likewise, composition and W0 scripts renice their own child trees,
+registry tests pin script shape and QEMU requirements, and the cache-control
+encoding pin is corrected to exact device, write-combining, uncached and
+tagged memory types; section 34). Sequence 16664 is a merged repetition of the
+virtio-net receive offload work whose rebased revision lists no remaining
+file change; 16668 is the same for the explicit video-session work. Sequence
+16658 is this audit's own landing and has no implementation change.
+Sequences 16618, 16620, 16623, 16624, 16625, 16631, 16646, 16650, 16651,
+16653, 16656, 16661, 16666, 16667, 16670, 16674, 16677 and 16678 are KiOS
+work with no Tarwin implementation change in their landed paths; 16647 is
+KwiftDB work in swift-packages; 16619, 16627, 16630, 16632 and 16633 are
+Cairn or service infrastructure. Sequences 16622, 16641 and 16659 are
+repository inventory, release or CI metadata. Sequences from 16680 remain
+unaudited. Run here: nothing; every fold is read-only source evidence. No
+status word changed. No specification text changed; the
+implementation-decision repair is recorded below.
+
+Decision-log integrity repaired in this increment: BO-112 and BO-113 are
+copied from the tarwin-boot bullets and recast as table rows with their
+reasons stated from the firmware-inventory composition contract. OB-112,
+PN-070, RV-004, SE-076 and SY-039 are copied verbatim from their package
+rows. IM-060, cited by the tarwin-image README and verification tests but
+never before written into this log, is composed here from the verification
+implementation and command contract. The tarwin-time TS numbering collision
+recorded in round 122 and distinct colliding identifiers AR-045, RC-014,
+SY-001 and SY-028 still require implementer renumbering.
+
 Round 126, first increment, at 16614: fold the Tarwin-affecting landed
 changes of 16556 to 16614. They are 16556 (the hosted Metal driver treating
 an empty imported-placement list as a valid opaque black frame, matching an
