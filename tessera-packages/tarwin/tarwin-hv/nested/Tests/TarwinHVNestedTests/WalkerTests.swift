@@ -94,6 +94,79 @@ final class WalkerTests: XCTestCase {
     XCTAssertTrue(leaf & (1 << 6) == 0)
   }
 
+  private func makeX64LargeLeafWalk(
+    _ memory: FlatMemory, root: UInt64, pdpt: UInt64, pd: UInt64, leaf: UInt64, va: UInt64
+  ) {
+    func index(_ level: Int) -> UInt64 { (va >> UInt64(12 + 9 * level)) & 511 }
+    _ = memory.store64(root + index(3) * 8, x64Entry(pdpt))
+    _ = memory.store64(pdpt + index(2) * 8, x64Entry(pd))
+    _ = memory.store64(pd + index(1) * 8, leaf)
+  }
+
+  func testX64LargeLeafPATBitIsMetadataNotPhysicalAddress() {
+    var (memory, stage2) = makeIdentityMachine(memorySize: 1 << 22, limit: 1 << 22)
+    let root: UInt64 = 0x10000
+    let pdpt: UInt64 = 0x11000
+    let pd: UInt64 = 0x12000
+    let data: UInt64 = 0x20_0000
+    let va: UInt64 = 0x123456
+    makeX64LargeLeafWalk(
+      memory, root: root, pdpt: pdpt, pd: pd,
+      leaf: x64Entry(data, leaf: true) | 1 << 12, va: va)
+
+    let walker = X64StageOneWalker(configuration: X64StageOneConfiguration())
+    XCTAssertEqual(
+      walker.translate(
+        virtualAddress: va, rootIntermediateAddress: root, operation: .read,
+        privilege: .user, stage2: stage2, memory: memory),
+      .translated(
+        hostAddress: data + (va & 0x1f_ffff), intermediateAddress: data + (va & 0x1f_ffff),
+        permissions: .all))
+  }
+
+  func testX64LargeLeafRejectsLowAddressBitsOutsidePAT() {
+    var (memory, stage2) = makeIdentityMachine(memorySize: 1 << 22, limit: 1 << 22)
+    let root: UInt64 = 0x10000
+    let pdpt: UInt64 = 0x11000
+    let pd: UInt64 = 0x12000
+    let data: UInt64 = 0x20_0000
+    let va: UInt64 = 0x123456
+    makeX64LargeLeafWalk(
+      memory, root: root, pdpt: pdpt, pd: pd,
+      leaf: x64Entry(data, leaf: true) | 1 << 13, va: va)
+
+    let walker = X64StageOneWalker(configuration: X64StageOneConfiguration())
+    XCTAssertEqual(
+      walker.translate(
+        virtualAddress: va, rootIntermediateAddress: root, operation: .read,
+        privilege: .user, stage2: stage2, memory: memory),
+      .fault(.stage1Reserved(va)))
+  }
+
+  func testX64SoftwareMetadataBitsDoNotAlterTranslation() {
+    var (memory, stage2) = makeIdentityMachine()
+    let root: UInt64 = 0x10000
+    let pdpt: UInt64 = 0x11000
+    let pd: UInt64 = 0x12000
+    let pt: UInt64 = 0x13000
+    let data: UInt64 = 0x20000
+    let va: UInt64 = 0x3456
+    func index(_ level: Int) -> UInt64 { (va >> UInt64(12 + 9 * level)) & 511 }
+    _ = memory.store64(root + index(3) * 8, x64Entry(pdpt))
+    _ = memory.store64(pdpt + index(2) * 8, x64Entry(pd))
+    _ = memory.store64(pd + index(1) * 8, x64Entry(pt))
+    _ = memory.store64(pt + index(0) * 8, x64Entry(data) | 1 << 52)
+
+    let walker = X64StageOneWalker(configuration: X64StageOneConfiguration())
+    XCTAssertEqual(
+      walker.translate(
+        virtualAddress: va, rootIntermediateAddress: root, operation: .read,
+        privilege: .user, stage2: stage2, memory: memory),
+      .translated(
+        hostAddress: data + (va & 0xfff), intermediateAddress: data + (va & 0xfff),
+        permissions: .all))
+  }
+
   private func armTable(_ next: UInt64) -> UInt64 { next | 3 }
   private func armLeaf(_ physical: UInt64, ap: UInt64, af: Bool, dbm: Bool = false, xn: Bool = false) -> UInt64 {
     physical | 3 | (ap & 3) << 6 | (af ? 1 << 10 : 0) | (dbm ? 1 << 51 : 0)
