@@ -1,0 +1,167 @@
+@testable import TarwinLoader
+import XCTest
+
+final class NativeExecutableSegmentTests: XCTestCase {
+  private func fixture() throws -> [UInt8] {
+    var file = [UInt8](repeating: 0, count: 0x9000)
+    func put(_ value: UInt64, _ at: Int, _ bytes: Int) {
+      for i in 0..<bytes { file[at + i] = UInt8(truncatingIfNeeded: value >> (8 * i)) }
+    }
+    put(0x464c_457f, 0, 4)
+    file[4...6] = [2, 1, 1]
+    put(3, 16, 2)
+    put(UInt64(ElfMachine.aarch64), 18, 2)
+    put(1, 20, 4)
+    put(0x4000, 24, 8)
+    put(64, 32, 8)
+    put(64, 52, 2)
+    put(56, 54, 2)
+    put(2, 56, 2)
+    func program(_ index: Int, _ type: UInt64, _ flags: UInt64, _ offset: UInt64,
+      _ address: UInt64, _ bytes: UInt64)
+    {
+      let at = 64 + index * 56
+      put(type, at, 4)
+      put(flags, at + 4, 4)
+      put(offset, at + 8, 8)
+      put(address, at + 16, 8)
+      put(bytes, at + 32, 8)
+      put(bytes, at + 40, 8)
+      put(type == 1 ? 0x4000 : 1, at + 48, 8)
+    }
+    program(0, 1, 5, 0x4000, 0x4000, 0x100)
+    var notePosition = 0x8000
+    func note(_ type: UInt64, _ desc: [UInt8], _ patch: ((Int) -> Void)? = nil) {
+      let at = notePosition
+      put(8, at, 4)
+      put(UInt64(desc.count), at + 4, 4)
+      put(type, at + 8, 4)
+      file[at + 12..<at + 20] = Array("Tessera\0".utf8)[...]
+      file[at + 20..<at + 20 + desc.count] = desc[...]
+      patch?(at + 20)
+      notePosition += 20 + ((desc.count + 3) & ~3)
+    }
+    var buildIDAt = 0
+    note(1, [UInt8](repeating: 0, count: 32)) { buildIDAt = $0 }
+    var signature = [UInt8](repeating: 0, count: 3382)
+    signature[0] = 0x54; signature[1] = 0x53; signature[2] = 0x47; signature[3] = 0x31
+    signature[4] = 1
+    note(2, signature)
+    note(3, Array("[]".utf8))
+    note(4, [26, 11, 1, 26, 11, 1, 26, 11, 1])
+    note(5, [0])
+    note(7, [0, 0])
+    let noteBytes = notePosition - 0x8000
+    program(1, 4, 4, 0x8000, 0, UInt64(noteBytes))
+    // Canonical non-segment bytes on the first code page prove that prepare
+    // verifies the signed file page before erasing bytes outside p_filesz.
+    for i in 0x100..<0x180 { file[0x4000 + i] = UInt8(truncatingIfNeeded: i) }
+    let zero = BlakeCv(w0: 0, w1: 0, w2: 0, w3: 0, w4: 0, w5: 0, w6: 0, w7: 0)
+    let root = try file.withUnsafeBytes { bytes in
+      let image = try XCTUnwrap(inspectELF(
+        bytes, target: ElfMachine.aarch64, addressLimit: 1 << 32,
+        finalized: false, requiresEntry: true))
+      var stack = [BlakeCv](repeating: zero, count: 54)
+      return try stack.withUnsafeMutableBufferPointer {
+        try XCTUnwrap(nativeSigningID(bytes, image: image, scratch: $0))
+      }
+    }
+    let words = [root.w0, root.w1, root.w2, root.w3, root.w4, root.w5, root.w6, root.w7]
+    for word in 0..<8 {
+      for byte in 0..<4 {
+        file[buildIDAt + word * 4 + byte] = UInt8(truncatingIfNeeded: words[word] >> (byte * 8))
+      }
+    }
+    return file
+  }
+
+  private func segment(_ file: [UInt8]) throws -> (NativeExecutableSegment, [BlakeCv], InspectedImage) {
+    try file.withUnsafeBytes { fileBytes in
+      let image = try XCTUnwrap(inspectELF(
+        fileBytes, target: ElfMachine.aarch64, addressLimit: 1 << 32,
+        finalized: false, requiresEntry: true))
+      let zero = BlakeCv(w0: 0, w1: 0, w2: 0, w3: 0, w4: 0, w5: 0, w6: 0, w7: 0)
+      var nodes = [BlakeCv](repeating: zero,
+        count: try XCTUnwrap(NativePageIndex.capacity(fileBytes: file.count)))
+      let index = try nodes.withUnsafeMutableBufferPointer {
+        try XCTUnwrap(NativePageIndex(file: fileBytes, image: image, storage: $0))
+      }
+      let segment = try XCTUnwrap(NativeExecutableSegment(
+        file: fileBytes, image: image, programHeader: 64, index: index))
+      return (segment, nodes, image)
+    }
+  }
+
+  func testDescriptorEmitsWitnessesForExactFaultPage() throws {
+    let file = try fixture()
+    let (segment, nodes, _) = try segment(file)
+    try file.withUnsafeBytes { fileBytes in
+      let offset = try XCTUnwrap(segment.fileOffset(pageRVA: segment.rva))
+      var witnessBytes = [UInt8](repeating: 0xa5, count: 4096)
+      let witnessCount = try nodes.withUnsafeBufferPointer { nodeBytes in
+        try witnessBytes.withUnsafeMutableBytes { output in
+          try XCTUnwrap(segment.witnesses(pageRVA: segment.rva, nodes: nodeBytes, into: output))
+        }
+      }
+      XCTAssertGreaterThan(witnessCount, 0)
+      var frame = [UInt8](repeating: 0, count: Int(segment.pageSize))
+      for i in 0..<frame.count { frame[i] = fileBytes[Int(offset) + i] }
+      frame.withUnsafeMutableBufferPointer { mutableFrame in
+        witnessBytes.withUnsafeBufferPointer { allWitnesses in
+          let witnesses = UnsafeBufferPointer(start: allWitnesses.baseAddress, count: witnessCount)
+          XCTAssertTrue(segment.prepare(pageRVA: segment.rva, frame: mutableFrame,
+            witnesses: witnesses))
+        }
+      }
+      XCTAssertEqual(Array(frame[Int(segment.fileBytes)...]), [UInt8](repeating: 0,
+        count: frame.count - Int(segment.fileBytes)))
+    }
+  }
+
+  func testFaultStateInvalidatesPermanentlyAndReportsOnce() throws {
+    let file = try fixture()
+    let (segment, nodes, _) = try segment(file)
+    try file.withUnsafeBytes { fileBytes in
+      let offset = try XCTUnwrap(segment.fileOffset(pageRVA: segment.rva))
+      var witnessBytes = [UInt8](repeating: 0, count: 4096)
+      let witnessCount = try nodes.withUnsafeBufferPointer { nodeBytes in
+        try witnessBytes.withUnsafeMutableBytes { output in
+          try XCTUnwrap(segment.witnesses(pageRVA: segment.rva, nodes: nodeBytes, into: output))
+        }
+      }
+      var frame = [UInt8](repeating: 0, count: Int(segment.pageSize))
+      for i in 0..<frame.count { frame[i] = fileBytes[Int(offset) + i] }
+      var state = NativeCodeFaultState()
+      frame.withUnsafeMutableBufferPointer { mutableFrame in
+        witnessBytes.withUnsafeBufferPointer { allWitnesses in
+          let witnesses = UnsafeBufferPointer(start: allWitnesses.baseAddress, count: witnessCount)
+          XCTAssertEqual(state.prepare(
+            segment: segment, pageRVA: segment.rva, frame: mutableFrame,
+            witnesses: witnesses), .prepared)
+          mutableFrame[0] ^= 1
+          XCTAssertEqual(state.prepare(
+            segment: segment, pageRVA: segment.rva, frame: mutableFrame,
+            witnesses: witnesses), .invalidated)
+          mutableFrame[0] ^= 1
+          XCTAssertEqual(state.prepare(
+            segment: segment, pageRVA: segment.rva, frame: mutableFrame,
+            witnesses: witnesses), .alreadyInvalid)
+        }
+      }
+      XCTAssertTrue(state.invalid)
+    }
+  }
+
+  func testWitnessesRefuseNonFaultPagesWithoutWritingOutput() throws {
+    let file = try fixture()
+    let (segment, nodes, _) = try segment(file)
+    var witnessBytes = [UInt8](repeating: 0xa5, count: 4096)
+    nodes.withUnsafeBufferPointer { nodeBytes in
+      witnessBytes.withUnsafeMutableBytes { output in
+        XCTAssertNil(segment.witnesses(
+          pageRVA: segment.rva + UInt64(segment.fileBytes), nodes: nodeBytes, into: output))
+      }
+    }
+    XCTAssertEqual(witnessBytes, [UInt8](repeating: 0xa5, count: witnessBytes.count))
+  }
+}

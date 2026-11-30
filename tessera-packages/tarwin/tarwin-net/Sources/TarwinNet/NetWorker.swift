@@ -1015,6 +1015,7 @@ public final class NetWorker {
         koid: koid, binding: binding, interface: interface, epoch: epoch,
         packets: packets, bytes: bytes)
     else { return .invalidTuple }
+    mailbox.checksumOffload = pump.udpChecksumOffload
     if let receiveBytes = datagramReceiveBuffers[koid] {
       mailbox.setReceiveBufferBytes(Int(receiveBytes))
     } else {
@@ -1563,7 +1564,17 @@ public final class NetWorker {
   /// Egress publication seam: with a bridge attached, frames enter the
   /// fair queue; without one they accumulate for direct driver drain.
   private func publishEgress(_ egress: NetEgress) -> Bool {
-    if let bridge { return bridge.publish(egress) }
+    // Checksum-offload marking is exact, never heuristic: only UDP frames
+    // are partial-encoded in this composition, and only when the interface
+    // completes checksums in hardware. A full-checksummed frame must never
+    // carry the bit — hardware would finalize an already-correct sum.
+    var offloads: UInt32 = 0
+    if pump.udpChecksumOffload, egress.bytes.count >= 20 {
+      let v4 = egress.bytes[0] == 0x45
+      let proto = v4 ? egress.bytes[9] : egress.bytes[6]
+      if proto == 17 { offloads = 1 }
+    }
+    if let bridge { return bridge.publish(egress, offloads: offloads) }
     driverQueue.append(egress)
     return true
   }

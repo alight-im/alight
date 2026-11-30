@@ -232,7 +232,7 @@ public func installPlainImageWithBindings<P: CPUFeatureByteProvider>(
   memory: UnsafeMutableRawBufferPointer, imageBase: UInt64, machine: UInt16,
   importAddresses: UnsafeBufferPointer<UInt64>,
   runtimeBindings: UnsafeBufferPointer<ResolvedRuntimeBinding>,
-  trustedFeatures: UnsafeRawBufferPointer, tlsBlockOffset: Int64,
+  trustedFeatures: UnsafeRawBufferPointer, tls: ImageTLSReservation,
   dispatchScratch: UnsafeMutableRawBufferPointer,
   featureScratch: UnsafeMutableRawBufferPointer,
   rollback: UnsafeMutableRawBufferPointer,
@@ -243,12 +243,14 @@ public func installPlainImageWithBindings<P: CPUFeatureByteProvider>(
     importAddresses: importAddresses, runtimeBindings: runtimeBindings,
     trustedFeatures: trustedFeatures, dispatchScratch: dispatchScratch,
     featureScratch: featureScratch, rollback: rollback),
+    imageTLSReservationMatches(tls, image: image, file: file),
+    directory[.tls].count == 0 || tls.hasTemplate,
     installImageSegments(image, file: file, memory: memory),
     applyPlainImageBindings(
       image, directory: directory, file: file, section: section, memory: memory,
       imageBase: imageBase, machine: machine, importAddresses: importAddresses,
       runtimeBindings: runtimeBindings, trustedFeatures: trustedFeatures,
-      tlsBlockOffset: tlsBlockOffset, dispatchScratch: dispatchScratch,
+      tlsBlockOffset: tls.blockOffset, dispatchScratch: dispatchScratch,
       featureScratch: featureScratch, rollback: rollback, provider: &provider)
   else { return false }
   return true
