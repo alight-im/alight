@@ -143,6 +143,18 @@ public struct DeadlineClusterLedger: ~Copyable {
     return true
   }
 
+  /// Whether move would succeed, without changing anything. Migration
+  /// composition preflights this before disturbing the source run queue;
+  /// under the composition lock the later move then cannot fail.
+  public func canMove(_ request: UInt64, from source: UInt32, to destination: UInt32) -> Bool {
+    guard request != 0, let s = index(of: source), slots[s].usedPpb >= request
+    else { return false }
+    if source == destination { return true }
+    guard let d = index(of: destination) else { return false }
+    let limit = slots[d].capacityPpb / 10 * 9 + slots[d].capacityPpb % 10 * 9 / 10
+    return slots[d].usedPpb <= limit && request <= limit - slots[d].usedPpb
+  }
+
   /// Move one admitted reservation between clusters for run-queue migration.
   /// The job cap is not rechecked: the job's total reservation does not
   /// change when a thread migrates, and rechecking would double-count the
@@ -151,12 +163,9 @@ public struct DeadlineClusterLedger: ~Copyable {
   /// cluster is admission-neutral and only validates the reservation.
   @discardableResult
   public mutating func move(_ request: UInt64, from source: UInt32, to destination: UInt32) -> Bool {
-    guard request != 0, let s = index(of: source), slots[s].usedPpb >= request
-    else { return false }
+    guard canMove(request, from: source, to: destination) else { return false }
     if source == destination { return true }
-    guard let d = index(of: destination) else { return false }
-    let limit = slots[d].capacityPpb / 10 * 9 + slots[d].capacityPpb % 10 * 9 / 10
-    guard slots[d].usedPpb <= limit, request <= limit - slots[d].usedPpb else { return false }
+    guard let s = index(of: source), let d = index(of: destination) else { return false }
     slots[s].usedPpb -= request
     slots[d].usedPpb += request
     return true

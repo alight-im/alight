@@ -578,4 +578,55 @@ final class SchedulerHeartTests: XCTestCase {
     XCTAssertEqual(heart.dispatch(now: 100_000_000), .unchanged(thread: 1))
     XCTAssertEqual(heart.nextSliceEnd(now: 100_000_000), 103_000_000)
   }
+
+  func testPullReadyMigrationKeepsClusterDeadlineLedgerConsistent() throws {
+    let sourceMachine = Machine()
+    var source = SchedulerHeart(now: 0, identity: 1, machine: sourceMachine)
+    let destinationMachine = Machine()
+    var destination = SchedulerHeart(now: 0, identity: 2, machine: destinationMachine)
+    XCTAssertTrue(source.createDeadline(
+      id: 1, budget: 2_000_000, period: 10_000_000, deadline: 5_000_000,
+      jobUsedPpb: 0, jobLimitPpb: .max, entitled: true))
+    XCTAssertTrue(source.createDeadline(
+      id: 2, budget: 2_000_000, period: 10_000_000, deadline: 10_000_000,
+      jobUsedPpb: 200_000_000, jobLimitPpb: .max, entitled: true))
+    XCTAssertEqual(source.wake(1, now: 0), .leftIdle(to: 1))
+    _ = source.wake(2, now: 0)
+    XCTAssertEqual(source.readyMigrationCandidate(now: 1), 2)
+
+    var storage = [DeadlineClusterSlot](repeating: DeadlineClusterSlot(), count: 2)
+    storage.withUnsafeMutableBufferPointer { buffer in
+      var ledger = DeadlineClusterLedger(storage: buffer)
+      XCTAssertTrue(ledger.addCluster(0, capacityPpb: 1_000_000_000))
+      XCTAssertTrue(ledger.addCluster(1, capacityPpb: 1_000_000_000))
+      XCTAssertTrue(ledger.admit(
+        200_000_001, into: 0, jobUsedPpb: 0, jobLimitPpb: .max, entitled: true))
+      let reservation = reservationPpb(2_000_000, 10_000_000, 10_000_000)
+      XCTAssertTrue(ledger.admit(
+        reservation, into: 0, jobUsedPpb: 0, jobLimitPpb: .max, entitled: true))
+      let sourceBefore = ledger.usedPpb(of: 0)
+
+      // Destination cluster full to its 90% cap: nothing migrates.
+      XCTAssertTrue(ledger.admit(
+        900_000_000, into: 1, jobUsedPpb: 0, jobLimitPpb: .max, entitled: true))
+      XCTAssertNil(destination.pullReadyMigration(
+        from: &source, now: 1, jobUsedPpb: 0, jobLimitPpb: .max, entitled: true,
+        ledger: &ledger, sourceCluster: 0, destinationCluster: 1))
+      XCTAssertEqual(ledger.usedPpb(of: 0), sourceBefore)
+      XCTAssertEqual(ledger.usedPpb(of: 1), 900_000_000)
+      XCTAssertEqual(source.readyMigrationCandidate(now: 1), 2)
+
+      // Releasing one reservation at the destination opens exactly enough
+      // room for the migrating thread.
+      XCTAssertTrue(ledger.release(700_000_000, from: 1))
+      XCTAssertEqual(destination.pullReadyMigration(
+        from: &source, now: 1, jobUsedPpb: 0, jobLimitPpb: .max, entitled: true,
+        ledger: &ledger, sourceCluster: 0, destinationCluster: 1),
+        .leftIdle(to: 2))
+      XCTAssertEqual(ledger.usedPpb(of: 0), sourceBefore.map { $0 - reservation })
+      XCTAssertEqual(ledger.usedPpb(of: 1), 200_000_000 + reservation)
+      XCTAssertNil(source.readyMigrationCandidate(now: 1))
+      XCTAssertEqual(destination.cpu.deadlineUsedPpb, reservation)
+    }
+  }
 }
