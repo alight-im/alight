@@ -80,6 +80,17 @@ public enum CameraControl: UInt8, Sendable, CaseIterable {
   case zoom
   /// One while the camera's shutter is closed. Never set by the host.
   case privacyShutter
+  /// 0 interlaced, 1 progressive.
+  case scanningMode
+  /// The aperture, in the device's units.
+  case iris
+  /// Rotation around the lens's axis; negative the other way.
+  case roll
+  /// One when the camera sets the hue itself.
+  case hueAutomatic
+  /// The digital magnification the image processor applies, in the
+  /// device's units.
+  case digitalMultiplier
 }
 
 public struct CameraControlDescription: Equatable, Sendable {

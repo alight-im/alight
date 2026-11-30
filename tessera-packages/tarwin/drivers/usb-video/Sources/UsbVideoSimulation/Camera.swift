@@ -137,14 +137,16 @@ public final class SimulatedCamera: SimulatedUsbDevice {
     // The control interface's entities.
     let has: UInt8 = options.controls ? 1 : 0
     var entities: [UInt8] = []
-    // Camera terminal: exposure mode (D1), exposure time (D3), privacy (D18).
-    entities += [18, 0x24, 2, 1, 0x01, 0x02, 0, 0, 0, 0, 0, 0, 0, 0, 3, has * 0x0a, 0, has * 0x04]
+    // Camera terminal: scanning mode (D0), exposure mode (D1), exposure
+    // time (D3), iris (D7), roll (D13), privacy (D18).
+    entities += [18, 0x24, 2, 1, 0x01, 0x02, 0, 0, 0, 0, 0, 0, 0, 0, 3, has * 0x8b, has * 0x20, has * 0x04]
     // Processing unit: brightness (D0), contrast (D1), white balance
-    // temperature (D6) and its automatic mode (D12).
+    // temperature (D6) and its automatic mode (D12), the hue's automatic
+    // mode (D11) and the digital multiplier (D14).
     if options.version >= 0x0110 {
-      entities += [13, 0x24, 5, 2, 1, 0, 0, 3, has * 0x43, has * 0x10, 0, 0, 0]
+      entities += [13, 0x24, 5, 2, 1, 0, 0, 3, has * 0x43, has * 0x58, 0, 0, 0]
     } else {
-      entities += [11, 0x24, 5, 2, 1, 0, 0, 2, has * 0x43, has * 0x10, 0]
+      entities += [11, 0x24, 5, 2, 1, 0, 0, 2, has * 0x43, has * 0x58, 0]
     }
     entities += [9, 0x24, 3, 3, 0x01, 0x01, 0, 2, 0]
     let total = 13 + entities.count
@@ -461,23 +463,34 @@ public final class SimulatedCamera: SimulatedUsbDevice {
     var plain = false
   }
 
+  static let scanningMode: UInt16 = 0x0101
   static let exposureMode: UInt16 = 0x0102
   static let exposureTime: UInt16 = 0x0104
+  static let iris: UInt16 = 0x0109
+  static let roll: UInt16 = 0x010f
   static let privacy: UInt16 = 0x0111
   static let brightness: UInt16 = 0x0202
   static let contrast: UInt16 = 0x0203
   static let whiteBalance: UInt16 = 0x020a
   static let whiteBalanceAutomatic: UInt16 = 0x020b
+  static let digitalMultiplier: UInt16 = 0x020e
+  static let hueAutomatic: UInt16 = 0x0210
 
   static let controls: [UInt16: ControlModel] = [
+    // Progressive scan.
+    scanningMode: .init(size: 1, minimum: 0, maximum: 1, step: 1, initial: 1),
     // Manual and aperture priority.
     exposureMode: .init(size: 1, minimum: 1, maximum: 8, step: 0x09, initial: 8, plain: true),
     exposureTime: .init(size: 4, minimum: 1, maximum: 10_000, step: 1, initial: 156),
+    iris: .init(size: 2, minimum: 100, maximum: 1100, step: 50, initial: 400),
+    roll: .init(size: 2, minimum: -1800, maximum: 1800, step: 10, initial: 0),
     privacy: .init(size: 1, minimum: 0, maximum: 1, step: 1, initial: 0, readOnly: true, plain: true),
     brightness: .init(size: 2, minimum: -64, maximum: 64, step: 1, initial: 0),
     contrast: .init(size: 2, minimum: 0, maximum: 100, step: 5, initial: 50),
     whiteBalance: .init(size: 2, minimum: 2800, maximum: 6500, step: 10, initial: 4600),
     whiteBalanceAutomatic: .init(size: 1, minimum: 0, maximum: 1, step: 1, initial: 1, plain: true),
+    digitalMultiplier: .init(size: 2, minimum: 100, maximum: 800, step: 5, initial: 100),
+    hueAutomatic: .init(size: 1, minimum: 0, maximum: 1, step: 1, initial: 0, plain: true),
   ]
 
   /// Whether the camera holds the control itself for the moment.
