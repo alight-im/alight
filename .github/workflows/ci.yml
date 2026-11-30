@@ -87,6 +87,13 @@ name: CI
 #   surface weeks later against an innocent push. A weekly scheduled run has
 #   no event base, so detection treats every package as dirty and the whole
 #   matrix gets a verdict that belongs to no push.
+# - Mirror-boundary omissions are never a verdict, but a breakage inside the
+#   boundary is: a package whose local dependency closure is absent from the
+#   checkout is omitted only while the missing tree is one the mirror never
+#   published. When the missing tree is one the mirror carries, the absence
+#   means this push deleted or renamed the dependency — or the export itself
+#   is inconsistent — and filtering the broken dependents out of every matrix
+#   would let that push pass green, so detection fails the run instead.
 
 on:
   push:
@@ -412,6 +419,43 @@ jobs:
               return missing.sorted()
           }
 
+          // The mirror publishes exactly the trees its allow-list names, so a
+          // missing local dependency sorts one of two ways. Outside every
+          // allow-listed tree it is the deliberate mirror boundary: the package
+          // was never part of this checkout and omission is correct. Under an
+          // allow-listed tree the dependency should be here — this push deleted
+          // or renamed it, or the export itself is inconsistent — and treating
+          // that as the boundary would let a push that breaks SwiftPM resolution
+          // for its dependents pass green, because the broken dependents would
+          // be filtered out of every matrix instead of failing. The allow-list
+          // is the boundary oracle rather than the push diff so the verdict
+          // holds on the everything-dirty fallback paths too, where no diff
+          // exists. An absent allow-list carries no boundary information and
+          // reclassifies nothing.
+          func mirrorAllowList() -> [String] {
+              guard let contents = try? String(
+                  contentsOfFile: "GITHUB_MIRROR_ALLOW_LIST.txt",
+                  encoding: .utf8)
+              else { return [] }
+              var entries: [String] = []
+              for rawLine in contents.split(separator: "\n") {
+                  let line = rawLine.trimmingCharacters(in: .whitespaces)
+                  if line.isEmpty || line.hasPrefix("#") { continue }
+                  guard let entry = line.split(separator: " ")
+                      .first.map(String.init), !entry.isEmpty
+                  else { continue }
+                  entries.append(entry)
+              }
+              return entries
+          }
+
+          func insideMirror(_ path: String, allowList: [String]) -> Bool {
+              for entry in allowList {
+                  if path == entry || path.hasPrefix(entry + "/") { return true }
+              }
+              return false
+          }
+
           func matrix(_ environmentName: String) -> [[String: Any]] {
               guard let text = ProcessInfo.processInfo.environment[environmentName],
                     !text.isEmpty
@@ -509,6 +553,8 @@ jobs:
               (name: "binaries-linux", entries: matrix("MATRIX_BINARIES_LINUX")),
           ]
           var omitted: [String: [String]] = [:]
+          var broken: [String: [String]] = [:]
+          let allowList = mirrorAllowList()
           for input in inputs {
               var complete: [[String: Any]] = []
               for entry in input.entries {
@@ -519,12 +565,45 @@ jobs:
                       completeEntry["cacheKey"] = cacheKey(for: path)
                       complete.append(completeEntry)
                   } else {
-                      omitted[path] = missing
+                      let mirrored = missing.filter {
+                          insideMirror($0, allowList: allowList)
+                      }
+                      if mirrored.isEmpty {
+                          omitted[path] = missing
+                      } else {
+                          broken[path] = mirrored
+                      }
                   }
               }
               writeOutput(input.name,
                           input.name == "binaries-linux"
                               ? groupedReleaseProducts(complete) : complete)
+          }
+
+          if !broken.isEmpty {
+              var lines = [
+                  "## Broken local dependencies inside the mirror",
+                  "",
+                  "These packages declare `.package(path:)` dependencies on trees the",
+                  "mirror publishes, but the dependency is absent from this checkout.",
+                  "SwiftPM cannot even resolve these packages, so the push that removed",
+                  "or renamed the dependency — or the mirror export that dropped it — is",
+                  "a failure, not a mirror-boundary omission. Omitting the packages from",
+                  "the matrices is precisely what must not pass green here, so detection",
+                  "fails instead.",
+                  "",
+              ]
+              for package in broken.keys.sorted() {
+                  let missing = broken[package]?.joined(separator: "`, `") ?? ""
+                  lines.append("- `\(package)`: missing `\(missing)`")
+              }
+              let report = lines.joined(separator: "\n") + "\n"
+              FileHandle.standardError.write(Data(report.utf8))
+              if let summaryPath = ProcessInfo.processInfo
+                  .environment["GITHUB_STEP_SUMMARY"] {
+                  appendFile(at: summaryPath, report + "\n")
+              }
+              exit(1)
           }
 
           if !omitted.isEmpty {
