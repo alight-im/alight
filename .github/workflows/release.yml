@@ -55,10 +55,15 @@ name: Release
 # - checkout and artifact transfer use the current Node action generation,
 #   matching ci.yml, so GitHub's retirement of an older action runtime cannot
 #   fail publication before the first build or strand verified binaries at
-#   the upload boundary. Uploads treat an empty staging directory as an error
-#   and may replace their own uniquely named artifact, so retrying a leg after
-#   an uncertain upload response cannot strand the run behind an immutable
-#   artifact name.
+#   the upload boundary. Each checkout, upload and artifact download retries
+#   once after a short backoff so a transient network outage is not mistaken
+#   for a release verdict; download retries discard partial extraction first.
+#   Uploads treat an empty staging directory as an error and may replace
+#   their own uniquely named artifact, so retrying a leg after an uncertain
+#   upload response cannot strand the run behind an immutable artifact name.
+#   Publication itself is idempotent and retried once: a response lost after
+#   GitHub applied a create or upload resumes through the existing release
+#   and clobbering upload instead of hiding that partial success.
 
 on:
   workflow_dispatch:
@@ -89,7 +94,17 @@ jobs:
       validations: ${{ steps.info.outputs.validations }}
       release_paths: ${{ steps.info.outputs.release_paths }}
     steps:
-      - uses: actions/checkout@v7
+      # Checkout crosses the network before any release evidence can run.
+      # Retry a failed action once after a short backoff, as ci.yml does: a
+      # transient outage must not red-mark a release whose code never even
+      # reached the runner, while a genuine outage fails the retry too.
+      - id: checkout-first
+        uses: actions/checkout@v7
+        continue-on-error: true
+      - if: steps.checkout-first.outcome == 'failure'
+        run: sleep 15
+      - if: steps.checkout-first.outcome == 'failure'
+        uses: actions/checkout@v7
       - id: info
         env:
           PKG: ${{ inputs.package }}
@@ -121,7 +136,17 @@ jobs:
     container: swift:6.4.2-noble
     timeout-minutes: 90
     steps:
-      - uses: actions/checkout@v7
+      # Checkout crosses the network before any release evidence can run.
+      # Retry a failed action once after a short backoff, as ci.yml does: a
+      # transient outage must not red-mark a release whose code never even
+      # reached the runner, while a genuine outage fails the retry too.
+      - id: checkout-first
+        uses: actions/checkout@v7
+        continue-on-error: true
+      - if: steps.checkout-first.outcome == 'failure'
+        run: sleep 15
+      - if: steps.checkout-first.outcome == 'failure'
+        uses: actions/checkout@v7
       - name: Run the registered validation suites
         env:
           PKG: ${{ inputs.package }}
@@ -144,7 +169,17 @@ jobs:
     runs-on: xcode-27
     timeout-minutes: 90
     steps:
-      - uses: actions/checkout@v7
+      # Checkout crosses the network before any release evidence can run.
+      # Retry a failed action once after a short backoff, as ci.yml does: a
+      # transient outage must not red-mark a release whose code never even
+      # reached the runner, while a genuine outage fails the retry too.
+      - id: checkout-first
+        uses: actions/checkout@v7
+        continue-on-error: true
+      - if: steps.checkout-first.outcome == 'failure'
+        run: sleep 15
+      - if: steps.checkout-first.outcome == 'failure'
+        uses: actions/checkout@v7
       - name: Use the newest Xcode 27
         run: sudo xcode-select -s "$(ls -d /Applications/Xcode_27*.app | sort -V | tail -1)"
       - name: Run the registered validation suites
@@ -174,7 +209,17 @@ jobs:
       matrix:
         bin: ${{ fromJSON(needs.plan.outputs.macos) }}
     steps:
-      - uses: actions/checkout@v7
+      # Checkout crosses the network before any release evidence can run.
+      # Retry a failed action once after a short backoff, as ci.yml does: a
+      # transient outage must not red-mark a release whose code never even
+      # reached the runner, while a genuine outage fails the retry too.
+      - id: checkout-first
+        uses: actions/checkout@v7
+        continue-on-error: true
+      - if: steps.checkout-first.outcome == 'failure'
+        run: sleep 15
+      - if: steps.checkout-first.outcome == 'failure'
+        uses: actions/checkout@v7
       - name: Use the newest Xcode 27
         run: sudo xcode-select -s "$(ls -d /Applications/Xcode_27*.app | sort -V | tail -1)"
       - name: Build ${{ matrix.bin.product }} reproducibly
@@ -188,7 +233,22 @@ jobs:
         run: |
           bash .github/scripts/validate_binary.sh \
             "out/${{ matrix.bin.product }}-macos-arm64" macos-arm64
-      - uses: actions/upload-artifact@v7
+      # The upload is the leg's only network mutation. Retry it once after a
+      # backoff; overwrite is already true, so a truncated artifact left by
+      # a dropped first attempt cannot turn the retry into a collision.
+      - id: upload-first
+        uses: actions/upload-artifact@v7
+        continue-on-error: true
+        with:
+          name: rel-${{ matrix.bin.product }}-macos-arm64
+          path: out/
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 7
+      - if: steps.upload-first.outcome == 'failure'
+        run: sleep 15
+      - if: steps.upload-first.outcome == 'failure'
+        uses: actions/upload-artifact@v7
         with:
           name: rel-${{ matrix.bin.product }}-macos-arm64
           path: out/
@@ -208,7 +268,17 @@ jobs:
       matrix:
         bin: ${{ fromJSON(needs.plan.outputs.linux) }}
     steps:
-      - uses: actions/checkout@v7
+      # Checkout crosses the network before any release evidence can run.
+      # Retry a failed action once after a short backoff, as ci.yml does: a
+      # transient outage must not red-mark a release whose code never even
+      # reached the runner, while a genuine outage fails the retry too.
+      - id: checkout-first
+        uses: actions/checkout@v7
+        continue-on-error: true
+      - if: steps.checkout-first.outcome == 'failure'
+        run: sleep 15
+      - if: steps.checkout-first.outcome == 'failure'
+        uses: actions/checkout@v7
       - name: Build ${{ matrix.bin.product }} reproducibly
         env:
           RELEASE_PATHS: ${{ needs.plan.outputs.release_paths }}
@@ -221,7 +291,20 @@ jobs:
           bash .github/scripts/validate_binary.sh \
             "out/${{ matrix.bin.product }}-linux-${{ matrix.bin.arch }}" \
             "linux-${{ matrix.bin.arch }}"
-      - uses: actions/upload-artifact@v7
+      # Same transient-outage isolation as the macOS artifact upload.
+      - id: upload-first
+        uses: actions/upload-artifact@v7
+        continue-on-error: true
+        with:
+          name: rel-${{ matrix.bin.product }}-linux-${{ matrix.bin.arch }}
+          path: out/
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 7
+      - if: steps.upload-first.outcome == 'failure'
+        run: sleep 15
+      - if: steps.upload-first.outcome == 'failure'
+        uses: actions/upload-artifact@v7
         with:
           name: rel-${{ matrix.bin.product }}-linux-${{ matrix.bin.arch }}
           path: out/
@@ -285,8 +368,33 @@ jobs:
             echo "release dependencies did not complete successfully; refusing publication" >&2
             exit 1
           fi
-      - uses: actions/checkout@v7
-      - uses: actions/download-artifact@v7
+      # Checkout crosses the network before any release evidence can run.
+      # Retry a failed action once after a short backoff, as ci.yml does: a
+      # transient outage must not red-mark a release whose code never even
+      # reached the runner, while a genuine outage fails the retry too.
+      - id: checkout-first
+        uses: actions/checkout@v7
+        continue-on-error: true
+      - if: steps.checkout-first.outcome == 'failure'
+        run: sleep 15
+      - if: steps.checkout-first.outcome == 'failure'
+        uses: actions/checkout@v7
+      # A dropped artifact download is environmental, not evidence against
+      # the binaries. Clear any partial extraction before the retry so the
+      # exact artifact-set check below never mixes two incomplete attempts.
+      - id: download-first
+        uses: actions/download-artifact@v7
+        continue-on-error: true
+        with:
+          pattern: rel-*
+          path: dist
+          merge-multiple: true
+      - if: steps.download-first.outcome == 'failure'
+        run: |
+          sleep 15
+          rm -rf dist
+      - if: steps.download-first.outcome == 'failure'
+        uses: actions/download-artifact@v7
         with:
           pattern: rel-*
           path: dist
@@ -347,7 +455,7 @@ jobs:
           else
             echo "file=" >> "$GITHUB_OUTPUT"
           fi
-      - name: Create the release
+      - name: Publish the release
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ inputs.tag }}
@@ -357,20 +465,33 @@ jobs:
           # Check again after the build matrix: the tag must not have moved
           # or been created at another commit while the binaries were built.
           bash .github/scripts/check_release_tag.sh "$TAG" "$GITHUB_SHA"
-          if gh release view "$TAG" >/dev/null 2>&1; then
-            # A previous run can create the release and then fail while
-            # uploading. Re-running at the same commit replaces every
-            # generated asset instead of being permanently blocked by the tag.
-            # Assets a superseded plan left behind are not a reason to refuse
-            # the resume: reconciliation below restores the exact planned set.
-            echo "release $TAG exists; replacing its generated assets"
-            gh release upload "$TAG" dist/* --clobber
-          elif [ -n "$NOTES_FILE" ]; then
-            gh release create "$TAG" --target "$GITHUB_SHA" --title "$TAG" \
-              --notes-file "$NOTES_FILE" dist/*
-          else
-            gh release create "$TAG" --target "$GITHUB_SHA" --title "$TAG" \
-              --generate-notes dist/*
+
+          publish_release() {
+            if gh release view "$TAG" >/dev/null 2>&1; then
+              # A previous attempt can create the release and then fail while
+              # uploading. Resuming at the same commit replaces every generated
+              # asset instead of being permanently blocked by the tag. Assets a
+              # superseded plan left behind are reconciled below.
+              echo "release $TAG exists; replacing its generated assets"
+              gh release upload "$TAG" dist/* --clobber || return
+            elif [ -n "$NOTES_FILE" ]; then
+              gh release create "$TAG" --target "$GITHUB_SHA" --title "$TAG" \
+                --notes-file "$NOTES_FILE" dist/* || return
+            else
+              gh release create "$TAG" --target "$GITHUB_SHA" --title "$TAG" \
+                --generate-notes dist/* || return
+            fi
+          }
+
+          # Publication is idempotent: creation includes the deterministic
+          # notes and asset bytes, while upload uses --clobber. If the network
+          # drops a response after GitHub applied the mutation, the retry sees
+          # the release and completes the upload rather than either missing
+          # that partial success or masking a persistent failure as green.
+          if ! publish_release; then
+            echo "publication attempt failed; retrying once after a backoff" >&2
+            sleep 20
+            publish_release
           fi
       - name: Reconcile the published asset set
         env:
@@ -381,13 +502,47 @@ jobs:
           # A resumed publication can carry assets an earlier revision of the
           # plan generated but this run did not. The release must hold exactly
           # the planned artifact set, so anything not in dist is deleted.
+          assets=
+          fetched=0
+          for attempt in 1 2; do
+            if assets=$(gh release view "$TAG" --json assets \
+                --jq '.assets[].name'); then
+              fetched=1
+              break
+            fi
+            echo "asset-list attempt $attempt failed" >&2
+            [ "$attempt" -lt 2 ] && sleep 10
+          done
+          [ "$fetched" -eq 1 ] || {
+            echo "could not list published assets" >&2; exit 1; }
+
+          delete_asset() {
+            asset=$1
+            if gh release delete-asset "$TAG" "$asset" --yes; then
+              return 0
+            fi
+            # The delete mutation is small enough that a dropped response can
+            # mean GitHub nevertheless applied it. Treat that as success only
+            # after a fresh read proves the asset is gone; if it remains, the
+            # first failure was real and one retry is safe.
+            echo "delete of $asset failed; checking whether it was applied" >&2
+            sleep 10
+            remaining=$(gh release view "$TAG" --json assets \
+              --jq '.assets[].name') || return
+            if ! printf '%s\n' "$remaining" | grep -Fxq -- "$asset"; then
+              echo "delete of $asset was applied despite the failed response"
+              return 0
+            fi
+            gh release delete-asset "$TAG" "$asset" --yes
+          }
+
           while IFS= read -r asset; do
             [ -n "$asset" ] || continue
             if [ ! -f "dist/$asset" ]; then
               echo "deleting stale asset $asset"
-              gh release delete-asset "$TAG" "$asset" --yes
+              delete_asset "$asset"
             fi
-          done < <(gh release view "$TAG" --json assets --jq '.assets[].name')
+          done <<<"$assets"
       - name: Verify the published assets round-trip
         env:
           GH_TOKEN: ${{ github.token }}
@@ -399,7 +554,17 @@ jobs:
           # that `gh` did not flag surfaces here instead of in a user's
           # broken download.
           mkdir -p verify
-          gh release download "$TAG" --dir verify --skip-existing
+          if ! gh release download "$TAG" --dir verify --skip-existing; then
+            # A partial download is not a clean base for --skip-existing:
+            # retrying over it could preserve a truncated file and condemn an
+            # otherwise good upload. Discard it before the one retry.
+            echo "asset download failed; discarding partial files" \
+              "and retrying once" >&2
+            sleep 15
+            rm -rf verify
+            mkdir -p verify
+            gh release download "$TAG" --dir verify --skip-existing
+          fi
           failed=0
           for f in dist/*; do
             name=$(basename "$f")
