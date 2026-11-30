@@ -89,6 +89,15 @@ public func intersectCPUFeatureSets(
   return needed.bytes
 }
 
+/// CPU-feature admission outcome. `unsupportedCPUFeature` carries the exact
+/// runtime report identity `TVISA-RT-0004`; malformed target or trusted
+/// feature evidence has no assigned runtime cause and is `invalid`.
+public enum LoaderTargetFeatureAdmissionResult: Equatable {
+  case admitted
+  case invalid
+  case unsupportedCPUFeature
+}
+
 /// Check every feature explicitly required by a target note against trusted CPU evidence.
 ///
 /// `target` is the complete type-5 note payload from an already authenticated,
@@ -100,43 +109,51 @@ public func intersectCPUFeatureSets(
 /// structure again but does not define modifier semantics or process svec
 /// admission. Inputs whose storage overlaps are rejected: trusted CPU evidence
 /// must be independent of the note it is checking.
-public func targetFeatureSetIsSupported(
+public func targetFeatureSetAdmission(
   _ target: UnsafeRawBufferPointer, machine: UInt16,
   trustedFeatures: UnsafeRawBufferPointer
-) -> Bool {
+) -> LoaderTargetFeatureAdmissionResult {
   guard target.count > 0, trustedFeatures.count > 0,
     let targetMemory = relocationExtent(target.baseAddress, target.count),
     let trustedMemory = relocationExtent(trustedFeatures.baseAddress, trustedFeatures.count),
     !targetMemory.overlaps(trustedMemory)
-  else { return false }
+  else { return .invalid }
   let targetReader = ELFReader(bytes: target)
   let trustedReader = ELFReader(bytes: trustedFeatures)
-  guard targetReader.validTarget(0..<target.count, machine: machine) else { return false }
+  guard targetReader.validTarget(0..<target.count, machine: machine) else { return .invalid }
   var validate = WireCursor(reader: trustedReader, pos: 0, end: trustedFeatures.count)
-  guard validate.features(), validate.pos == validate.end else { return false }
+  guard validate.features(), validate.pos == validate.end else { return .invalid }
 
   var required = WireCursor(reader: targetReader, pos: 0, end: target.count)
-  guard required.text() != nil, let requiredCountAt = required.take(2) else { return false }
+  guard required.text() != nil, let requiredCountAt = required.take(2) else { return .invalid }
   var available = WireCursor(reader: trustedReader, pos: 0, end: trustedFeatures.count)
-  guard let availableCountAt = available.take(2) else { return false }
+  guard let availableCountAt = available.take(2) else { return .invalid }
   let availableCount = Int(trustedReader.u16(availableCountAt))
   var availableIndex = 0
   for _ in 0..<Int(targetReader.u16(requiredCountAt)) {
-    guard let need = required.text() else { return false }
+    guard let need = required.text() else { return .invalid }
     var equal = false
     while availableIndex < availableCount {
-      guard let have = available.text() else { return false }
+      guard let have = available.text() else { return .invalid }
       availableIndex += 1
       let order = compareFeatureNames(need, target, have, trustedFeatures)
       if order == 0 {
         equal = true
         break
       }
-      if order < 0 { return false }
+      if order < 0 { return .unsupportedCPUFeature }
     }
-    guard equal else { return false }
+    guard equal else { return .unsupportedCPUFeature }
   }
-  return true
+  return .admitted
+}
+
+/// Boolean compatibility wrapper over `targetFeatureSetAdmission`.
+public func targetFeatureSetIsSupported(
+  _ target: UnsafeRawBufferPointer, machine: UInt16,
+  trustedFeatures: UnsafeRawBufferPointer
+) -> Bool {
+  targetFeatureSetAdmission(target, machine: machine, trustedFeatures: trustedFeatures) == .admitted
 }
 
 /// Validate a signing candidate and its complete CPU-target feature closure.
