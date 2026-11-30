@@ -36,12 +36,12 @@ public struct LifecycleProcessRecord: IntrusiveTreeNode {
   var pressureRetired = false
   var pressure: PressureProcessToken? = nil
   /// The last total footprint published to pressure and job accounting:
-  /// tarwin-mm memory, this lifecycle record's fixed kernel storage and the
-  /// external non-memory terms, saturated at `UInt64.max`.
+  /// tarwin-mm memory, this process registration's fixed kernel storage and
+  /// the external non-memory terms, saturated at `UInt64.max`.
   var footprint: UInt64 = 0
   /// tarwin-mm's term of `footprint` (resident private plus compressed at
   /// compressed size). GPU and owner-provided kernel-memory terms together
-  /// are the external term below; lifecycle registry storage is a separate
+  /// are the external term below; process-registration storage is a separate
   /// kernel-memory term added by this composition (Tarwin §13.13).
   var memoryFootprint: UInt64 = 0
   var externalFootprint: UInt64 = 0
@@ -200,16 +200,23 @@ public struct TaskLifecycleRegistry<Lock: KernelSleepLockBackend>: ~Copyable, @u
   private let liveCount = Atomic<Int>(0)
 
   /// Kernel memory held by one occupied lifecycle process registration: its
-  /// fixed record plus the footprint-report and teardown-completion index
-  /// nodes reserved for the same process. The slabs are caller-pinned, but an
-  /// occupied registration is still kernel memory held on that process's
-  /// behalf and therefore consumes its job memory ceiling (Tarwin §13.13).
+  /// fixed record, the footprint-report and teardown-completion index nodes
+  /// reserved for the same process, and the memory-pressure record and victim
+  /// membership capacity admission reserves for it. The slabs are
+  /// caller-pinned, but an occupied registration is still kernel memory held
+  /// on that process's behalf and therefore consumes its job memory ceiling
+  /// (Tarwin §13.13). Victim capacity belongs to the registration even before
+  /// the process is jetsam-eligible: its band can narrow later, and the index
+  /// is constructed with one slot for every pressure record precisely so that
+  /// transition cannot exhaust membership storage.
   public static var occupiedProcessMemory: UInt64 {
     @_semantics("tarwin.context.any")
     get {
       UInt64(
         MemoryLayout<LifecycleProcessRecord>.stride
-          + 2 * MemoryLayout<LifecycleAddressNode>.stride)
+          + 2 * MemoryLayout<LifecycleAddressNode>.stride
+          + MemoryLayout<PressureProcessRecord>.stride
+          + MemoryLayout<PressureVictimSlot>.stride)
     }
   }
 
