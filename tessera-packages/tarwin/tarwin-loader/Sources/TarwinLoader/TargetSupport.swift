@@ -143,7 +143,8 @@ public func targetFeatureSetIsSupported(
 ///
 /// This is still structural admission, not signature verification or authority
 /// to execute. The caller must separately authenticate both signatures, the
-/// identity chain, platform policy, train and actual CPU provenance.
+/// identity chain, platform policy and actual CPU provenance. `currentTrain`
+/// is independently established device-train evidence used for note-4 admission.
 /// `architectureBaselineSupported` is the architecture layer's evidence for
 /// the entire baseline, including requirements that have no TVISA feature
 /// name. `trustedFeatures` must be independently derived from the CPU in the
@@ -155,7 +156,7 @@ public func inspectSigningCandidateForCPU(
   _ bytes: UnsafeRawBufferPointer, machine: UInt16, addressLimit: UInt64, finalized: Bool,
   requiresEntry: Bool, architectureBaselineSupported: Bool,
   trustedFeatures: UnsafeRawBufferPointer, processVScale: UInt8?,
-  scratch: UnsafeMutableBufferPointer<BlakeCv>
+  currentTrain: LoaderTrainVersion, scratch: UnsafeMutableBufferPointer<BlakeCv>
 ) -> InspectedImage? {
   guard architectureBaselineSupported,
     let imageMemory = relocationExtent(bytes.baseAddress, bytes.count),
@@ -164,7 +165,13 @@ public func inspectSigningCandidateForCPU(
     let (image, _, _) = parsedSigningCandidate(
       bytes, machine: machine, addressLimit: addressLimit, finalized: finalized,
       requiresEntry: requiresEntry, scratch: scratch),
-    let target = image.notes.target,
+    let target = image.notes.target, let train = image.notes.train,
+    let profile = image.notes.profile,
+    train.lowerBound >= 0, train.upperBound <= bytes.count,
+    profile.lowerBound >= 0, profile.upperBound <= bytes.count, profile.count == 2,
+    trainNoteIsAdmitted(
+      UnsafeRawBufferPointer(rebasing: bytes[train]), profile: bytes[profile.lowerBound],
+      current: currentTrain),
     targetFeatureSetIsSupported(
       UnsafeRawBufferPointer(rebasing: bytes[target]), machine: machine,
       trustedFeatures: trustedFeatures),
