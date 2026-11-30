@@ -1,3 +1,5 @@
+import TarwinTime
+
 /// One frequency supported by a CPU cluster. Capacity and energy use the
 /// platform model's units at that frequency; capacity demand is ppb of the
 /// cluster's maximum capacity.
@@ -327,6 +329,87 @@ public func prepareIdleGovernor<Machine: SchedulerMachine>(
     latencyPolicy: latencyPolicy)
   heart.armIdleState(plan.state)
   return plan
+}
+
+/// The architectural one-shot comparator program after composing scheduler
+/// and timer wake-ups. `none` disarms it. `unavailable` fails closed: the
+/// caller must disarm the comparator and must not use a deep idle or system
+/// sleep state that would discard the wake source.
+public enum SchedulerWakeProgramming: Equatable, Sendable {
+  case none
+  case atMonotonic(UInt64)
+  case unavailable
+}
+
+/// Convert an absolute Boot-clock timer wake plan into the scheduler's
+/// Monotonic-clock comparator domain while the system is awake. Boot and
+/// Monotonic advance together outside system sleep; their offset is the
+/// current time sample, never a separate estimate.
+public func monotonicWakeProgramming(
+  _ timerWake: TimerWakePlan, at time: SystemTime
+) -> SchedulerWakeProgramming {
+  switch timerWake {
+  case .none: return .none
+  case .unavailable: return .unavailable
+  case .atBoot(let boot):
+    if boot <= time.boot { return .atMonotonic(time.monotonic) }
+    let delta = boot - time.boot
+    guard delta <= UInt64.max - time.monotonic else { return .unavailable }
+    return .atMonotonic(time.monotonic + delta)
+  }
+}
+
+/// Choose the earliest of the scheduler's own next event and the timer
+/// wake plan. An unrepresentable or unavailable timer dominates because
+/// dropping it would lose a timer rather than merely wake early.
+public func combinedWakeProgramming(
+  schedulerSliceEnd: UInt64?, timerWake: TimerWakePlan, at time: SystemTime
+) -> SchedulerWakeProgramming {
+  switch monotonicWakeProgramming(timerWake, at: time) {
+  case .unavailable: return .unavailable
+  case .none:
+    if let schedulerSliceEnd { return .atMonotonic(schedulerSliceEnd) }
+    return .none
+  case .atMonotonic(let timer):
+    if let schedulerSliceEnd { return .atMonotonic(min(schedulerSliceEnd, timer)) }
+    return .atMonotonic(timer)
+  }
+}
+
+/// The idle-governor decision plus the exact one-shot deadline that must be
+/// programmed before the CPU enters the selected idle state.
+public struct IdleGovernorWakeComposition: Equatable, Sendable {
+  public let governor: IdleGovernorPlan
+  public let wake: SchedulerWakeProgramming
+
+  public init(governor: IdleGovernorPlan, wake: SchedulerWakeProgramming) {
+    self.governor = governor
+    self.wake = wake
+  }
+}
+
+/// Compose section 12.7.2 with section 17.2.3 under the CPU queue lock: use
+/// the earlier of the scheduler's tickless event and the coalesced timer
+/// slack horizon for both idle-duration prediction and the architectural
+/// comparator. An unavailable timer predicts zero idle time, so the governor
+/// cannot choose a deep state from which that timer would be lost.
+@discardableResult
+public func prepareIdleGovernor<Machine: SchedulerMachine>(
+  heart: inout SchedulerHeart<Machine>, now: UInt64, timerWake: TimerWakePlan,
+  time: SystemTime, states: UnsafeBufferPointer<IdleState>, latencyPolicy: IdleLatencyPolicy
+) -> IdleGovernorWakeComposition {
+  let wake = combinedWakeProgramming(
+    schedulerSliceEnd: heart.nextSliceEnd(now: now), timerWake: timerWake, at: time)
+  let governorWakeAt: UInt64?
+  switch wake {
+  case .none: governorWakeAt = nil
+  case .atMonotonic(let deadline): governorWakeAt = deadline
+  case .unavailable: governorWakeAt = now
+  }
+  let governor = prepareIdleGovernor(
+    heart: &heart, now: now, nextWakeAt: governorWakeAt, states: states,
+    latencyPolicy: latencyPolicy)
+  return IdleGovernorWakeComposition(governor: governor, wake: wake)
 }
 
 /// One CPU's balancing view. Load is model-relative but uses one ordering
