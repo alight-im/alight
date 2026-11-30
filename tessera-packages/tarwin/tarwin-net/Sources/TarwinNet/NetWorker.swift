@@ -1516,7 +1516,8 @@ public final class NetWorker {
         permit: permit, initial: entropy,
         initialForPath: { (self.initialSequence(for: $0, at: now), self.entropy().1) },
         canPromote: { true },
-        accept: { self.promotions.append((connection: $0, listener: $1)) }, datagramPermit: datagramPermit, publish: publish)
+        accept: { self.promotions.append((connection: $0, listener: $1)) }, datagramPermit: datagramPermit,
+        publish: publish, checksumValidated: input.offloads & 1 != 0)
     }
 
     for koid in Array(endpoints.keys) { adoptSession(for: koid) }

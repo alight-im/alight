@@ -139,10 +139,12 @@ public final class UdpMailbox: EndpointPayload {
   /// one queue slot. Never retain padding or the input driver's frame storage.
   public func input(
     _ ip: [UInt8], interface: UInt32, epoch: UInt64, at now: UInt64,
-    permit: (UInt64, UInt32, [UInt8]) -> Bool, looped: Bool = false
+    permit: (UInt64, UInt32, [UInt8]) -> Bool, looped: Bool = false,
+    checksumValidated: Bool = false
   ) -> DatagramAdmission {
     guard !closed, self.interface == interface, self.epoch == epoch,
-      case .accepted(let d) = decodeUdp(ip), binding.matches(d, ip, UInt64(interface))
+      case .accepted(let d) = decodeUdp(ip, checksumValidated: checksumValidated),
+      binding.matches(d, ip, UInt64(interface))
     else { return .ignored }
     // IP_MULTICAST_LOOP enforcement: a looped multicast copy whose source
     // port is this endpoint's own suppresses delivery here when the

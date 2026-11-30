@@ -45,7 +45,11 @@ func sumBytes(_ bytes: [UInt8], _ start: Int, _ length: Int, _ initial: UInt32) 
   return (sum & 0xffff) + (sum >> 16)
 }
 
-public func decodeUdp(_ bytes: [UInt8]) -> UdpDecode {
+/// `checksumValidated` is the driver’s receive-offload report: hardware
+/// already proved the checksum, so the software pass is skipped rather
+/// than repeated. Only the UDP checksum comparison is affected; every
+/// structural check still applies.
+public func decodeUdp(_ bytes: [UInt8], checksumValidated: Bool = false) -> UdpDecode {
   if bytes.count < 1 { return .invalid }
   let version = bytes[0] >> 4
   var family: IpFamily = .v4
@@ -112,7 +116,7 @@ public func decodeUdp(_ bytes: [UInt8]) -> UdpDecode {
   if destination == 0 { return .invalid }
   if word(bytes, start + 6) == 0 {
     if family == .v6 { return .invalid }
-  } else {
+  } else if !checksumValidated {
     sum += UInt32(length) + 17
     sum = (sum & 0xffff) + (sum >> 16)
     if sumBytes(bytes, start, length, sum) != 0xffff { return .invalid }
