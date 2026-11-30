@@ -332,9 +332,12 @@ final class NodeDriverTests: XCTestCase {
       XCTAssertEqual(
         endpoint.description.modes.map(\.width), bench.bus.camera.modes.map { UInt16($0.width) })
       XCTAssertTrue(endpoint.description.controls.contains { $0.control == .brightness })
+      XCTAssertTrue(endpoint.description.controls.contains { $0.control == .pan })
+      XCTAssertTrue(endpoint.description.controls.contains { $0.control == .tilt })
       let state = try endpoint.state().get()
       XCTAssertEqual(state.stream, .closed)
       XCTAssertEqual(state.controls[.brightness], 0)
+      XCTAssertEqual(state.controls[.tilt], 0)
       // The region asked for is the one the function needs.
       XCTAssertEqual(
         bench.environment.regionAsked,
@@ -363,10 +366,13 @@ final class NodeDriverTests: XCTestCase {
     XCTAssertGreaterThan(bench.bus.signals, 0)
 
     XCTAssertEqual(bench.ask { .setControl(.brightness, 12, tag: $0) }, .done)
+    XCTAssertEqual(bench.ask { .setControl(.tilt, 3_600, tag: $0) }, .done)
     let state = try bench.endpoints[0].state().get()
     XCTAssertEqual(state.stream, .running)
     XCTAssertEqual(state.format, small)
     XCTAssertEqual(state.controls[.brightness], 12)
+    XCTAssertEqual(state.controls[.tilt], 3_600)
+    XCTAssertEqual(bench.bus.camera.panTiltPosition.tilt, 3_600)
     XCTAssertGreaterThanOrEqual(state.counters.frames, 6)
     // The camera's own shutter is told to the endpoint's client.
     bench.bus.camera.setPrivacy(true)

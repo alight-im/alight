@@ -10,6 +10,7 @@ final class FamilyTests: XCTestCase {
     let requests: [CameraRequest] = [
       .configure(format, tag: 7), .start(tag: 8), .stop(tag: 9), .close(tag: 10),
       .setControl(.brightness, .min, tag: 11), .setControl(.privacyShutter, .max, tag: .max),
+      .setControl(.pan, -72_000, tag: 12), .setControl(.tilt, 18_000, tag: 13),
     ]
     for request in requests { XCTAssertEqual(CameraRequest(record: request.record()), request) }
     let events: [CameraEvent] = [
