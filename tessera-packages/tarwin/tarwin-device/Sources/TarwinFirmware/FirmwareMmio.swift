@@ -89,6 +89,20 @@ public struct FirmwarePlatformNode: Equatable {
   /// node carries the property: it marks the node as translation evidence for
   /// the IOMMU owner, never as DMA authority.
   public let iommuCells: UInt32?
+  /// PCI host-bridge enumeration evidence. `addressCells` and `sizeCells` are
+  /// the node's own child-address widths, `parentAddressCells` the width of
+  /// the address space its `ranges` rows translate into, `busRanges` those raw
+  /// rows, `pciBusRange` the raw two-cell `bus-range` property, `pciDomain`
+  /// the `linux,pci-domain` segment number and `isPciBus` whether
+  /// `device_type` is exactly `pci`. They remain firmware evidence; the PCI
+  /// owner validates their shapes before any configuration walk uses them.
+  public let addressCells: UInt32
+  public let sizeCells: UInt32
+  public let parentAddressCells: UInt32
+  public let busRanges: FdtBytes?
+  public let pciBusRange: FdtBytes?
+  public let pciDomain: UInt32?
+  public let isPciBus: Bool
   /// The APLIC domain's exact implemented source count when firmware carries
   /// `riscv,num-sources`. This is controller-capacity evidence, not a grant.
   public let riscvNumSources: UInt32?
@@ -107,7 +121,10 @@ public struct FirmwarePlatformNode: Equatable {
     isVirtioMmio: Bool, phandle: UInt32? = nil, interruptController: Bool = false,
     interruptCells: UInt32? = nil, riscvNumSources: UInt32? = nil, riscvNdev: UInt32? = nil,
     isProcessor: Bool = false, interruptMap: FdtBytes? = nil, interruptMapMask: FdtBytes? = nil,
-    interruptUnitAddress: [UInt32] = [], iommuCells: UInt32? = nil
+    interruptUnitAddress: [UInt32] = [], iommuCells: UInt32? = nil,
+    addressCells: UInt32 = 2, sizeCells: UInt32 = 1, parentAddressCells: UInt32 = 2,
+    busRanges: FdtBytes? = nil, pciBusRange: FdtBytes? = nil, pciDomain: UInt32? = nil,
+    isPciBus: Bool = false
   ) {
     self.node = node
     self.parent = parent
@@ -135,6 +152,13 @@ public struct FirmwarePlatformNode: Equatable {
     self.riscvNumSources = riscvNumSources
     self.riscvNdev = riscvNdev
     self.isProcessor = isProcessor
+    self.addressCells = addressCells
+    self.sizeCells = sizeCells
+    self.parentAddressCells = parentAddressCells
+    self.busRanges = busRanges
+    self.pciBusRange = pciBusRange
+    self.pciDomain = pciDomain
+    self.isPciBus = isPciBus
   }
 }
 
@@ -170,7 +194,9 @@ private struct Frame {
   var riscvNdev: UInt32?
   var interruptMap: FdtBytes?, interruptMapMask: FdtBytes?
   var iommuCells: UInt32?
-  var seen: UInt64 = 0, simple = false, virtio = false, processor = false
+  var busRange: FdtBytes?
+  var pciDomain: UInt32?
+  var seen: UInt64 = 0, simple = false, virtio = false, processor = false, pciBus = false
 
   init(node: UInt64, name: FdtBytes, enabled: Bool, interruptParent: UInt32?, addressCells: UInt64, sizeCells: UInt64) {
     self.node = node
@@ -353,6 +379,15 @@ private func property<S: ByteSource>(_ s: S, _ item: FdtItem, _ f: inout Frame) 
   } else if isName("device_type") {
     guard f.take(1 << 25), n > 0, s.byteAt(p + n - 1) == 0 else { return false }
     f.processor = same(s, p, n - 1, "cpu")
+    f.pciBus = same(s, p, n - 1, "pci")
+  } else if isName("bus-range") {
+    guard f.take(1 << 29), n == 8 else { return false }
+    f.busRange = bytes
+  } else if isName("linux,pci-domain") {
+    guard f.take(1 << 30), n == 4 else { return false }
+    let domain = number(s, p, 4)
+    guard domain <= UInt64(UInt16.max) else { return false }
+    f.pciDomain = UInt32(domain)
   } else if isName("interrupt-map") {
     // Whole entries only; an empty map routes nothing. Per-entry shape is
     // validated by the interrupt owner because each parent specifier's width
@@ -631,7 +666,11 @@ private func inventory<S: ByteSource>(_ s: S) -> InventoryResult? {
               interruptCells: frame.interruptCells, riscvNumSources: frame.riscvNumSources,
               riscvNdev: frame.riscvNdev, isProcessor: frame.processor,
               interruptMap: frame.interruptMap, interruptMapMask: frame.interruptMapMask,
-              interruptUnitAddress: unitAddress, iommuCells: frame.iommuCells),
+              interruptUnitAddress: unitAddress, iommuCells: frame.iommuCells,
+              addressCells: UInt32(frame.addressCells), sizeCells: UInt32(frame.sizeCells),
+              parentAddressCells: UInt32(stack[stack.count - 2].addressCells),
+              busRanges: frame.ranges, pciBusRange: frame.busRange,
+              pciDomain: frame.pciDomain, isPciBus: frame.pciBus),
             depth: stack.count - 1))
       } else if frame.enabled, frame.reg != nil {
         // Even an enabled node which is not emitted must have well-formed
