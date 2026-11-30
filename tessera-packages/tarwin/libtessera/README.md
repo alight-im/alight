@@ -331,7 +331,12 @@ port, posts packets until the queue is full, takes them back in order as
 user completions stamped by the kernel, finds an empty port by poll and by
 a deadline that has passed, sees a completion kept when its destination
 cannot be written, and posts and waits through duplicates that hold only
-the right for one of the two. It reads the handle to its own job that it
+the right for one of the two. It creates memory over the kernel's memory
+manager, reads and writes it across pages, resizes it, takes shared and
+copy-on-write slices, locks and unlocks it, narrows a duplicate's rights,
+reads exact `MemoryInfo` records for the parent and slice through generic
+`Object.info`, and sees contiguous memory and cache-policy changes refused
+without the driver entitlement. It reads the handle to its own job that it
 was started with, makes a job beneath it, sees a looser policy refused at
 creation and afterwards, a tighter one taken once, a job call refused
 without `Manage` or on a process, `Process.current` name the process the
@@ -346,12 +351,13 @@ table, event pool, object and address wait tables), the channel providers
 over the kernel's channel space and the port providers over its port space
 (both `TarwinIPCKernel`), the job and current-process providers over its
 task space (`KernelTaskSpace`) plus the log, time and system-information
-providers. The probe has no memory manager, so a message
-crosses between the process and the kernel through a kernel copy moved with
-the unprivileged accessors. At the end it compares its own record with
+providers, and the memory providers over the kernel's object space,
+address space and composition (`TarwinMM`). A message crosses between the
+process and the kernel through a kernel copy moved with the unprivileged
+accessors. At the end it compares its own record with
 the process's verdict: the log digest, the clock reads, the handle table
 holding only the process's borrowed name for itself, every event, channel,
-port and job the process made reclaimed, and the number of kernel entries
+port, memory object and job the process made reclaimed, and the number of kernel entries
 equal to the number the process's gate counted. The run passes on
 `LIBTESSERA-PROBE-PASSED`.
 The machine bring-up (boot code, page tables, trap entry) is the one of

@@ -279,6 +279,29 @@ struct ProbeMachine: CallMachine {
     bytesAvailable: UInt64
   ) -> ObjectInfoOutcome {
     guard version == 1 else { return .unsupported }
+    if object.pointee.kind == TarwinKind.memory {
+      // Section 6.2's MemoryInfo v1 record is the memory composition's,
+      // not the generic diagnostic record other objects produce here.
+      let required = 48
+      guard bytesAvailable >= UInt64(required) else {
+        return .bufferTooSmall(UInt64(required))
+      }
+      var storage = InlineArray<48, UInt8>(repeating: 0)
+      let written = withUnsafeMutableBytes(of: &storage) { raw -> Bool in
+        guard let base = raw.baseAddress else { return false }
+        let output = UnsafeMutableBufferPointer(
+          start: base.assumingMemoryBound(to: UInt8.self), count: required)
+        return Layout.state.pointee.memoryComposition.pointee.writeMemoryInfo(
+          object.pointee.koid, into: output)
+      }
+      guard written else { fail("LIBTESSERA-PROBE-FAILED memory information\n") }
+      return withUnsafeBytes(of: &storage) { raw in
+        guard
+          copyBytesToUser(to: address, from: raw, range: userRange, primitive: copy)
+        else { return .fault }
+        return .written(UInt64(required))
+      }
+    }
     let record = Layout.state.pointee.record
     guard bytesAvailable >= UInt64(record.count) else {
       return .bufferTooSmall(UInt64(record.count))
@@ -327,15 +350,18 @@ struct ProbeMachine: CallMachine {
       // The memory composition is the object's owner: its binding retires
       // with the last name, and a retired object the teardown can destroy
       // goes back to the page pool in the same serialized pass.
-        let state = Layout.state
-      var context = ProbeMemoryContext(
+      let state = Layout.state
+      let context = ProbeMemoryContext(
         state: state,
         calls: KernelCallContext(
           space: UnsafePointer(state.pointee.space), process: state.pointee.process,
           machine: ProbeMachine()))
+      // A rollback close can race ahead of publication and name no binding;
+      // count only retirements the composition actually had.
+      let bound = context.memory.object(forKoid: koid) != nil
       context.memory.retireBinding(koid)
       context.memory.reclaimRetiredBindings { context.destroyMemoryObject($0) }
-      Layout.state.pointee.memoryBindingsRetired += 1
+      if bound { Layout.state.pointee.memoryBindingsRetired += 1 }
       return
     }
     Layout.state.pointee.lastClosed += 1
@@ -723,9 +749,9 @@ struct ProbeMemoryContext: MemoryCallContext {
   // kernel start; the probe's single thread makes every access exclusive.
   var memory: MemoryComposition {
     @inline(__always)
-    unsafeAddress { unsafe UnsafePointer(state.pointee.memoryComposition) }
+    _read { yield state.pointee.memoryComposition.pointee }
     @inline(__always)
-    nonmutating unsafeMutableAddress { unsafe state.pointee.memoryComposition }
+    nonmutating _modify { yield &state.pointee.memoryComposition.pointee }
   }
 
   func pinCaller(_ visit: (HandleReadView) -> PinResult) -> PinResult {
@@ -794,8 +820,9 @@ struct ProbeMemoryContext: MemoryCallContext {
     memory.cloneObject(object)
   }
   func destroyMemoryObject(_ object: MemoryObjectHandle) -> Bool {
-    state.pointee.memoryObjectsDestroyed += 1
-    return memory.destroyObject(object)
+    let destroyed = memory.destroyObject(object)
+    if destroyed { state.pointee.memoryObjectsDestroyed += 1 }
+    return destroyed
   }
   func retire(_ object: UnsafePointer<ObjectHeader>) {}
   func withCallerSpace<R>(_ body: (borrowing UserAddressSpace) -> R) -> R {
@@ -1139,6 +1166,7 @@ func processTerminatedForOrigin() -> Never {
   // Every minted memory object was destroyed and every pool header is
   // free again: nothing the process opened outlives it.
   guard state.pointee.memoryObjectsMinted == state.pointee.memoryObjectsDestroyed,
+    state.pointee.memoryBindingsRetired == state.pointee.memoryObjectsMinted,
     state.pointee.memoryObjectsMinted > 0, state.pointee.memoryHeaderUsed == 0
   else { fail("LIBTESSERA-PROBE-FAILED memory objects\n") }
   guard verdict >= userPassVerdict else {
