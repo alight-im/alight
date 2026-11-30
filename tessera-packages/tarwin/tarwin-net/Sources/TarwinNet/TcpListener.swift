@@ -85,6 +85,17 @@ public struct TcpListener: ~Copyable {
   private var entries: [HalfOpen] = [], clock: UInt64 = 0, closed = false
   private var joinResets: [PendingJoinReset] = []
   public var pending: Int { entries.count + joinResets.count }
+  /// Tokens reserved by half-open MP_CAPABLE negotiations.
+  func multipathTokens() -> Set<UInt32> {
+    Set(entries.compactMap { entry in
+      guard let responder = entry.mpResponder, responder.outcome != .fallback else { return nil }
+      return mptcpToken(responder.localKey, sha256: sha256)
+    })
+  }
+  /// Whether a half-open MP_CAPABLE negotiation already uses this token.
+  func hasMultipathToken(_ token: UInt32) -> Bool {
+    multipathTokens().contains(token)
+  }
   /// The earliest instant pump() would do work: a half-open's retry or its
   /// expiry. Nil when idle or closed — mirror of TcpConnection.nextDeadline.
   public var nextDeadline: UInt64? {
@@ -170,13 +181,28 @@ public struct TcpListener: ~Copyable {
       entries[i].retryAt = tcpLater(now, entries[i].rto)
     }
   }
+  /// Draw a unique token for this host. The listener checks its own
+  /// half-open keys directly; composition supplies a snapshot covering the
+  /// other live connections and listeners so the draw never re-enters the
+  /// listener currently being mutated.
+  private func drawMultipathResponder(tokenInUse: ((UInt32) -> Bool)?) -> MpResponder? {
+    guard let draw = multipathKeys else { return nil }
+    for _ in 0..<16 {
+      let key = draw()
+      let token = mptcpToken(key, sha256: sha256)
+      if !hasMultipathToken(token), tokenInUse?(token) != true { return MpResponder(key: key) }
+    }
+    return nil
+  }
+
   /// The route provider excludes reserved/established tuples. Generate fresh
   /// unpredictable ISS and (if offered) timestamp offsets only on admission.
   /// Egress authorization and pacing are mandatory inside emit, even on retries.
   public mutating func input(
     _ p: TcpSegment, path: TcpPath, interface: UInt64, epoch: UInt64,
     at now: UInt64, permit: (TcpSegment) -> Bool, initial: () -> (UInt32, UInt32?),
-    canPromote: () -> Bool, emit: (TcpPath, [UInt8]) -> Bool
+    canPromote: () -> Bool, emit: (TcpPath, [UInt8]) -> Bool,
+    multipathTokenInUse: ((UInt32) -> Bool)? = nil
   ) -> TcpListenInput {
     guard interface == self.interface, epoch == self.epoch, path.local == local,
       path.localPort == port,
@@ -298,7 +324,7 @@ public struct TcpListener: ~Copyable {
     syn.payload = Array(syn.payload.prefix(syn.fastOpenAcceptedBytes))
     var responder: MpResponder?
     if joinResponder == nil {
-      responder = multipathKeys.flatMap { MpResponder(key: $0()) }
+      responder = drawMultipathResponder(tokenInUse: multipathTokenInUse)
       responder?.receiveSyn(syn.mpSynBody?[...])
     }
     if fastOpenValid, canPromote() {

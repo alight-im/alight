@@ -934,6 +934,13 @@ public struct TcpConnection: ~Copyable {
   public var multipathSessionKeys: (localKey: UInt64, peerKey: UInt64)? {
     multipath?.sessionKeys ?? mpPassive?.sessionKeys
   }
+  /// The local key while this connection's multipath negotiation is live.
+  /// Fallback connections do not reserve a token because they never sent it.
+  var multipathLocalKey: UInt64? {
+    if let mpJoinPassive { return mpJoinPassive.localKey }
+    guard multipathOutcome != .fallback else { return nil }
+    return multipath?.localKey ?? mpPassive?.localKey
+  }
   var multipathPeerProhibitsSourceJoins: Bool {
     multipath?.peerProhibitsSourceJoins ?? mpPassive?.peerProhibitsSourceJoins ?? false
   }

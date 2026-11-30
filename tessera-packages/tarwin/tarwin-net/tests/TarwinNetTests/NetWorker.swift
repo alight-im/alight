@@ -3,6 +3,108 @@ import XCTest
 @testable import TarwinNet
 
 final class NetWorkerTests: XCTestCase {
+  private final class KeyDraws {
+    var values: [UInt64]
+    var count = 0
+    init(_ values: [UInt64]) { self.values = values }
+    func next() -> UInt64 {
+      count += 1
+      if values.count > 1 { return values.removeFirst() }
+      return values[0]
+    }
+  }
+
+  private let collisionKey: UInt64 = 0xaaaa_bbbb_cccc_dddd
+  private let replacementKey: UInt64 = 0x5555_6666_7777_8888
+  private let collisionServer: [UInt8] = [192, 0, 2, 2]
+  private let collisionClient: [UInt8] = [192, 0, 2, 1]
+
+  private func occupyMultipathToken(_ worker: NetWorker) {
+    let path = TcpPath(
+      local: collisionServer, remote: [192, 0, 2, 9], localPort: 4000, remotePort: 5000,
+      mtu: 1500)!
+    let connection = worker.pump.add(TcpConnection(
+      path: path, initialSequence: 1000, receiveBytes: 4096, multipathKey: collisionKey)!)!
+    XCTAssertTrue(worker.pump.connect(connection, at: 0) { _ in true })
+  }
+
+  private func capableSynFrame(sourcePort: UInt16 = 5000) -> [UInt8] {
+    let body = MpCapable(
+      version: 1, flags: MpCapable.flagHmacSha256, senderKey: nil, receiverKey: nil,
+      dataLevelLength: nil
+    ).encode(role: .syn, checksum: false)
+    var options: [UInt8] = [30, UInt8(body.count + 2)] + body
+    while options.count % 4 != 0 { options.append(1) }
+    let path = TcpPath(
+      local: collisionClient, remote: collisionServer, localPort: sourcePort, remotePort: 80, mtu: 1500)!
+    return path.encode(100, 0, 2, 4096, options, [])
+  }
+
+  private func collisionSynAck(draws: KeyDraws) -> TcpSegment? {
+    let worker = NetWorker(capacity: 8, interface: 1, epoch: 1, entropy: { (0x1234_5678, nil) })
+    occupyMultipathToken(worker)
+    XCTAssertTrue(worker.createEndpoint(koid: 1))
+    XCTAssertNil(worker.listenEndpoint(
+      1, local: collisionServer, port: 80, backlog: 4, receiveBytes: 4096,
+      entitlements: NetWorker.networkServer, multipathKeys: { draws.next() }))
+    worker.deliver(capableSynFrame())
+    worker.runPass(at: 1)
+    return worker.drainDriver().compactMap { tcpSegment($0.bytes) }.first
+  }
+
+  func testMultipathTokenCollisionDrawsReplacementKey() {
+    let draws = KeyDraws([collisionKey, replacementKey])
+    guard let synAck = collisionSynAck(draws: draws) else { return XCTFail("no SYN/ACK") }
+    guard let option = synAck.options.multipath.first(where: { $0.subtype == 0 }),
+      let capable = MpCapable.decode(option.body[...])
+    else { return XCTFail("SYN/ACK is not MP_CAPABLE") }
+    XCTAssertEqual(capable.senderKey, replacementKey)
+    XCTAssertEqual(draws.count, 2)
+  }
+
+  func testMultipathTokenCollisionWithoutAlternativeFallsBackToTcp() {
+    let draws = KeyDraws([collisionKey])
+    guard let synAck = collisionSynAck(draws: draws) else { return XCTFail("no SYN/ACK") }
+    XCTAssertFalse(synAck.options.multipath.contains { $0.subtype == 0 })
+    XCTAssertEqual(draws.count, 16)
+  }
+
+  func testMultipathCollisionAcrossHalfOpenListenersDrawsReplacement() {
+    let draws = KeyDraws([collisionKey, replacementKey])
+    let worker = NetWorker(capacity: 8, interface: 1, epoch: 1, entropy: { (0x1234_5678, nil) })
+    XCTAssertTrue(worker.createEndpoint(koid: 1))
+    XCTAssertNil(worker.listenEndpoint(
+      1, local: collisionServer, port: 80, backlog: 4, receiveBytes: 4096,
+      entitlements: NetWorker.networkServer, multipathKeys: { draws.next() }))
+    worker.deliver(capableSynFrame(sourcePort: 5000))
+    worker.runPass(at: 1)
+    worker.deliver(capableSynFrame(sourcePort: 5001))
+    worker.runPass(at: 2)
+    let replies = worker.drainDriver().compactMap { tcpSegment($0.bytes) }
+    XCTAssertEqual(replies.count, 2)
+    let keys = replies.compactMap { segment in
+      segment.options.multipath.first(where: { $0.subtype == 0 }).flatMap {
+        MpCapable.decode($0.body[...])?.senderKey
+      }
+    }
+    XCTAssertEqual(keys, [collisionKey, replacementKey])
+    XCTAssertEqual(draws.count, 2)
+  }
+
+  func testActiveOpenWithCollidingExplicitKeyFallsBackToTcp() {
+    let worker = NetWorker(capacity: 8, interface: 1, epoch: 1, entropy: { (0x1234_5678, nil) })
+    occupyMultipathToken(worker)
+    XCTAssertTrue(worker.createEndpoint(koid: 2))
+    guard case .success = worker.connectEndpoint(
+      2, remote: collisionClient, remotePort: 5000, localPort: 6000,
+      receiveBytes: 4096, retries: 3, entitlements: NetWorker.networkClient,
+      multipathKey: collisionKey, at: 1)
+    else { return XCTFail("connect refused") }
+    guard let syn = worker.drainDriver().compactMap({ tcpSegment($0.bytes) }).first
+    else { return XCTFail("no SYN") }
+    XCTAssertFalse(syn.options.multipath.contains { $0.subtype == 0 })
+  }
+
   /// Loopback pair: both ends local. The client connects from
   /// 127.0.0.1:9999 to the listener on 127.0.0.1:80.
   private let server: [UInt8] = [127, 0, 0, 1]
