@@ -65,7 +65,7 @@ final class MemoryPressureTests: XCTestCase {
   }
   private var processMetadataBytes: UInt64 {
     UInt64(256 * MemoryLayout<ThreadSlot>.stride) + UInt64(MemoryLayout<ProcessExecution>.stride)
-      + UInt64(MemoryLayout<UserAddressSpace>.stride)
+      + UInt64(MemoryLayout<JobMember>.stride) + UInt64(MemoryLayout<UserAddressSpace>.stride)
       + UInt64(128 * MemoryLayout<MappingRecord>.stride)
       + UInt64(32 * MemoryLayout<ReservationRecord>.stride)
   }
