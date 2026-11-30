@@ -716,6 +716,39 @@ final class ProcessImageInstallTests: XCTestCase {
     XCTAssertEqual(kernel.cache.holds, 0)
   }
 
+  func testARefusedLateTLSImageKeepsNoConsumedInstance() throws {
+    let kernel = try InstallKernel()
+    try kernel.framework("LateKit", variant: 6, tls: true)
+    let executable = try kernel.executable()
+    let protected = try protectedData(images: 8)
+    try protected.machine.run(cpu: 0) {
+      let process = try InstallProcess(kernel, in: protected)
+      XCTAssertEqual(process.launch(executable).load, .loaded(first: 0, count: 1))
+      _ = process.state.addThread()
+      process.installer.context = .loadingThread
+      process.state.failLateTLSWrites = true
+
+      let opened = Array("LateKit".utf8).withUnsafeBytes {
+        process.installer.open(module: $0)
+      }
+      guard case .opened(let image, _) = opened else { return XCTFail("LateKit did not open") }
+      let imports = UnsafeBufferPointer<UInt64>(start: nil, count: 0)
+      XCTAssertNil(process.installer.install(image, imports: imports))
+      guard case .threadInitialization = process.installer.lastRefusal else {
+        return XCTFail("\(String(describing: process.installer.lastRefusal))")
+      }
+
+      // The rollback inside the refused install already consumed the process's
+      // attachment and instance hold. The still-open image owns only its cache
+      // hold and provider resources; it cannot expose or later end that instance.
+      XCTAssertNil(process.installer.instance(of: image))
+      process.installer.close(image)
+      process.images.unloadAll(installer: &process.installer)
+      XCTAssertTrue(process.isEmpty)
+    }
+    XCTAssertEqual(kernel.cache.holds, 0)
+  }
+
   func testALateTLSWriteFailureUnloadsTheImageAndLeavesTheLayoutUnpublished() throws {
     let kernel = try InstallKernel()
     try kernel.framework("LateKit", variant: 4, tls: true)
