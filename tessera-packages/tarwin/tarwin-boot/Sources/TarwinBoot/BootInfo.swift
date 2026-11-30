@@ -92,6 +92,11 @@ public func validBootInfo(_ info: BootInfo) -> Bool {
   if info.bootSet == 0 || !validExtent(info.bootSet, length: info.bootSetSize) { return false }
   if (info.logAddress == 0) != (info.logSize == 0) { return false }
   if info.logSize != 0 && !validExtent(info.logAddress, length: info.logSize) { return false }
+  if info.kernelVirtual < 1 << 63 || info.kernelVirtual & 4095 != 0
+    || info.kernelPhysical & 4095 != 0
+  {
+    return false
+  }
   return info.slot <= 2 && (info.security & 0xe0) == 0 && info.month >= 1 && info.month <= 12
     && info.week >= 1
 }

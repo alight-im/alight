@@ -47,6 +47,17 @@ import Testing
   info.logAddress = 0
   #expect(!validBootInfo(info))
   info.logSize = 0
+  let kernelVirtual = info.kernelVirtual
+  info.kernelVirtual = 0x1000
+  #expect(!validBootInfo(info))
+  info.kernelVirtual = kernelVirtual + 1
+  #expect(!validBootInfo(info))
+  info.kernelVirtual = kernelVirtual
+  #expect(validBootInfo(info))
+  info.kernelPhysical = 1
+  #expect(!validBootInfo(info))
+  info.kernelPhysical = 0
+  #expect(validBootInfo(info))
   #expect(!bootBlockFits(1, capacity: 4096))
   #expect(!bootBlockFits(4096, capacity: 4095))
   #expect(bootInfoByte(info, offset: 0) == 0x54)
