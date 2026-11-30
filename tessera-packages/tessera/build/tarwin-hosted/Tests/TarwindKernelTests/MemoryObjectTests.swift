@@ -165,7 +165,7 @@ final class MemoryObjectTests: XCTestCase {
   }
   private var processMetadataBytes: UInt64 {
     UInt64(256 * MemoryLayout<ThreadSlot>.stride) + UInt64(MemoryLayout<ProcessExecution>.stride)
-      + UInt64(MemoryLayout<UserAddressSpace>.stride)
+      + UInt64(MemoryLayout<JobMember>.stride) + UInt64(MemoryLayout<UserAddressSpace>.stride)
       + UInt64(128 * MemoryLayout<MappingRecord>.stride)
       + UInt64(32 * MemoryLayout<ReservationRecord>.stride)
   }
@@ -221,6 +221,23 @@ final class MemoryObjectTests: XCTestCase {
     handleCharges = kernel.state.lock.withLock { kernel.state.handleMetadataFootprints() }
     XCTAssertEqual(handleCharges[owner], handleTableBytes)
     XCTAssertEqual(handleCharges[peer], handleTableBytes)
+  }
+
+  func testJobMemberMetadataIsChargedPerLiveProcessAndReleasedAtExit() throws {
+    let kernel = try boot()
+    defer { kernel.shutdown() }
+    let owner = kernel.createKernelProcess(name: "job-member-footprint-owner")
+    XCTAssertEqual(rootFootprint(kernel), fixedProcessBytes)
+    var charges = kernel.state.lock.withLock { kernel.state.processMetadataFootprints() }
+    XCTAssertEqual(charges[owner], processMetadataBytes)
+
+    XCTAssertTrue(kernel.state.lock.withLock {
+      kernel.state.requestProcessExit(owner, cause: TaskExit(.exited, code: 0))
+    })
+    kernel.state.lock.withLock { kernel.state.synchronizeAllFootprints() }
+    charges = kernel.state.lock.withLock { kernel.state.processMetadataFootprints() }
+    XCTAssertNil(charges[owner])
+    XCTAssertEqual(rootFootprint(kernel), 0)
   }
 
   func testObserverMetadataFollowsObservedObjectFamilyAndLifetime() throws {

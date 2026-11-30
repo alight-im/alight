@@ -99,11 +99,13 @@ final class KernelProcess {
   var handleTableStorageBytes: UInt64 {
     UInt64(cells.count) * UInt64(MemoryLayout<HandleCell>.stride)
   }
-  /// Fixed process execution and thread-table storage. Like the handle table,
-  /// this storage is allocated with the process and cannot move or shrink.
+  /// Fixed process execution, thread-table and job-membership storage. Like
+  /// the handle table, this storage is allocated with the process and cannot
+  /// move or shrink.
   var executionMetadataStorageBytes: UInt64 {
     UInt64(threadSlots.count) * UInt64(MemoryLayout<ThreadSlot>.stride)
       + UInt64(MemoryLayout<ProcessExecution>.stride)
+      + UInt64(MemoryLayout<JobMember>.stride)
   }
   deinit { cells.deinitialize() }
   func withHandles<R>(_ tree: borrowing JobTree, _ body: (inout HandleTable) -> R) -> R? {
