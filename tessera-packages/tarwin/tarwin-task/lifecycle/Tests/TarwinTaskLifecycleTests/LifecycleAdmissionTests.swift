@@ -199,9 +199,26 @@ private final class AdmissionFixture {
   }
 }
 
+private var lifecycleRegistryCharge: UInt64 {
+  TaskLifecycleRegistry<AdmissionLock>.occupiedProcessMemory
+}
+
+private var memberRegistryCharge: UInt64 {
+  UInt64(MemoryLayout<JobMember>.stride)
+}
+
+private func lifecycleCharge(image memory: UInt64) -> UInt64 {
+  memory + lifecycleRegistryCharge
+}
+
 final class LifecycleAdmissionTests: XCTestCase {
   func testInitialImageFootprintConsumesTheJobCeilingAtAdmission() {
-    let fixture = AdmissionFixture(footprintLimit: 10_000, pressureCapacity: 4)
+    let lifecycle = lifecycleCharge(image: 4_000)
+    let member = memberRegistryCharge
+    // Two admitted processes exactly fill the ceiling; the third may occupy
+    // its job-member slot but cannot then admit image plus lifecycle memory.
+    let fixture = AdmissionFixture(
+      footprintLimit: 2 * (member + lifecycle) + member, pressureCapacity: 4)
     fixture.withRegistry { registry in
       let first = fixture.makeProcess()
       switch registry.admitCreated(process: first, tasks: fixture.tasks, initialMemoryFootprint: 4_000) {
@@ -224,7 +241,12 @@ final class LifecycleAdmissionTests: XCTestCase {
   }
 
   func testDuplicateAdmissionKeepsTheLiveProcessCharge() {
-    let fixture = AdmissionFixture(footprintLimit: 10_000, pressureCapacity: 3)
+    let lifecycle = lifecycleCharge(image: 6_000)
+    let member = memberRegistryCharge
+    // After the first admission there is room for a second process's member
+    // slot, but not for its image and lifecycle registration as well.
+    let fixture = AdmissionFixture(
+      footprintLimit: member + lifecycle + member, pressureCapacity: 3)
     fixture.withRegistry { registry in
       let first = fixture.makeProcess()
       switch registry.admitCreated(process: first, tasks: fixture.tasks, initialMemoryFootprint: 6_000) {
@@ -240,7 +262,8 @@ final class LifecycleAdmissionTests: XCTestCase {
       }
 
       // The failed duplicate must not roll back the live process's charge:
-      // with it intact, a second 6000-byte image cannot fit under the ceiling.
+      // with it intact, a second 6000-byte image and registration cannot fit
+      // beneath the ceiling even though its member slot can.
       let second = fixture.makeProcess()
       switch registry.admitCreated(process: second, tasks: fixture.tasks, initialMemoryFootprint: 6_000) {
       case .success:
@@ -252,7 +275,14 @@ final class LifecycleAdmissionTests: XCTestCase {
   }
 
   func testRefusedLifecycleAdmissionRollsBackTheInitialJobCharge() {
-    let fixture = AdmissionFixture(footprintLimit: 10_000, pressureCapacity: 1)
+    let lifecycle = lifecycleCharge(image: 4_000)
+    let member = memberRegistryCharge
+    // Correct rollback leaves the first process's image/lifecycle charge and
+    // two member slots committed, so the third image/lifecycle charge exactly
+    // fits before pressure refuses. Without rollback the third charge cannot
+    // fit and the failure is jobMemoryLimit instead.
+    let fixture = AdmissionFixture(
+      footprintLimit: 3 * member + 2 * lifecycle, pressureCapacity: 1)
     fixture.withRegistry { registry in
       let first = fixture.makeProcess()
       switch registry.admitCreated(process: first, tasks: fixture.tasks, initialMemoryFootprint: 4_000) {
@@ -262,7 +292,8 @@ final class LifecycleAdmissionTests: XCTestCase {
 
       // The only pressure record is occupied, so lifecycle admission fails
       // after the initial job-memory charge has been proved admissible. Its
-      // rollback, not pressure capacity, decides what the next process meets.
+      // rollback, not pressure capacity, decides which failure the next
+      // process meets.
       let second = fixture.makeProcess()
       switch registry.admitCreated(process: second, tasks: fixture.tasks, initialMemoryFootprint: 4_000) {
       case .success:
@@ -277,6 +308,24 @@ final class LifecycleAdmissionTests: XCTestCase {
         XCTFail("admission unexpectedly succeeded with no pressure record")
       case .failure(let failure):
         XCTAssertEqual(failure, .pressureFull, "a rolled-back charge still consumes the ceiling")
+      }
+    }
+  }
+
+  func testLifecycleRegistrationStorageIsPartOfPublishedFootprint() {
+    let fixture = AdmissionFixture(footprintLimit: 1 << 20, pressureCapacity: 2)
+    fixture.withRegistry { registry in
+      let process = fixture.makeProcess()
+      switch registry.admitCreated(process: process, tasks: fixture.tasks, initialMemoryFootprint: 0) {
+      case .success(let token):
+        let application = registry.setExternalFootprint(of: token, to: 0, tasks: fixture.tasks)
+        XCTAssertEqual(application?.memoryBytes, 0)
+        XCTAssertEqual(application?.externalBytes, 0)
+        XCTAssertEqual(application?.totalBytes, lifecycleRegistryCharge)
+        XCTAssertEqual(application?.pressureApplied, true)
+        XCTAssertEqual(application?.jobAccountingApplied, true)
+      case .failure(let failure):
+        XCTFail("zero-image admission failed: \(failure)")
       }
     }
   }
