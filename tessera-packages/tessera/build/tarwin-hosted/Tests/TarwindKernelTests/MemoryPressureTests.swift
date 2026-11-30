@@ -70,6 +70,11 @@ final class MemoryPressureTests: XCTestCase {
       + UInt64(32 * MemoryLayout<ReservationRecord>.stride)
   }
   private var fixedProcessBytes: UInt64 { handleTableBytes + processMetadataBytes }
+  private func memoryObjectKernelBytes(pages: UInt64) -> UInt64 {
+    UInt64(MemoryLayout<MemoryObjectRecord>.stride)
+      + pages * UInt64(MemoryLayout<MemoryObjectPage>.stride)
+      + UInt64(MemoryLayout<MemoryComposition.Binding>.stride)
+  }
 
 
   private func call(_ kernel: Tarwind, _ process: TarwindProcessID,
@@ -113,7 +118,8 @@ final class MemoryPressureTests: XCTestCase {
     XCTAssertEqual(hosted.space.footprint, 0)
     XCTAssertEqual(terminated.count, 1)
     let event = kernel.state.lock.withLock { kernel.state.jetsamLedger.pointee.event(1) }
-    XCTAssertEqual(event?.bytes, 2 * objectPage + fixedProcessBytes + objectHeaderBytes)
+    XCTAssertEqual(event?.bytes,
+      2 * objectPage + fixedProcessBytes + objectHeaderBytes + memoryObjectKernelBytes(pages: 2))
   }
 
   func testWarningSignalsProcessAndReclaimsVolatileMemoryWithoutJetsam() throws {
