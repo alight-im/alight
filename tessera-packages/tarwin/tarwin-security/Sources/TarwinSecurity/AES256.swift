@@ -208,13 +208,18 @@ public func aesKeyWrapByteCount(keyByteCount: Int) -> Int? {
 private let keyWrapInitialValue: UInt8 = 0xa6
 
 /// RFC 3394 key wrap of `key` (16 to 64 bytes, a multiple of 8) under the
-/// 32-byte `wrappingKey`. `output` is exactly eight bytes longer than `key`.
+/// 32-byte `wrappingKey`. `output` is exactly eight bytes longer than `key`
+/// and disjoint from both inputs; an overlap is a write-nothing refusal, not
+/// an in-place operation.
 func aesKeyWrap(
   wrappingKey: UnsafeRawBufferPointer, key: UnsafeRawBufferPointer,
   into output: UnsafeMutableRawBufferPointer
 ) -> Bool {
   guard let wrappedCount = aesKeyWrapByteCount(keyByteCount: key.count),
-    output.count == wrappedCount, var cipher = AES256(key: wrappingKey)
+    output.count == wrappedCount,
+    outputDisjoint(from: wrappingKey, into: output),
+    outputDisjoint(from: key, into: output),
+    var cipher = AES256(key: wrappingKey)
   else { return false }
   let blocks = key.count / 8
   for index in 0..<8 { output[index] = keyWrapInitialValue }
@@ -242,15 +247,19 @@ func aesKeyWrap(
   return true
 }
 
-/// RFC 3394 unwrap. `output` is exactly eight bytes shorter than `wrapped`.
-/// False, with `output` cleared, when the integrity check fails: the wrapping
-/// key is not the one that wrapped these bytes, or the bytes were changed.
+/// RFC 3394 unwrap. `output` is exactly eight bytes shorter than `wrapped`
+/// and disjoint from both inputs; an overlap is a write-nothing refusal, not
+/// an in-place operation. False, with `output` cleared, when the integrity
+/// check fails: the wrapping key is not the one that wrapped these bytes, or
+/// the bytes were changed.
 func aesKeyUnwrap(
   wrappingKey: UnsafeRawBufferPointer, wrapped: UnsafeRawBufferPointer,
   into output: UnsafeMutableRawBufferPointer
 ) -> Bool {
   guard wrapped.count >= 24, let wrappedCount = aesKeyWrapByteCount(keyByteCount: wrapped.count - 8),
     wrappedCount == wrapped.count, output.count == wrapped.count - 8,
+    outputDisjoint(from: wrappingKey, into: output),
+    outputDisjoint(from: wrapped, into: output),
     var cipher = AES256(key: wrappingKey)
   else { return false }
   let blocks = output.count / 8
