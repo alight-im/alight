@@ -158,6 +158,7 @@ func inspectLayout(
     UInt64(signatureRecord.lowerBound) < nextFilePage
   { return nil }
   let programs = start..<end
+  guard r.validSectionInventory(programs: programs) else { return nil }
   switch r.findMetadataSection(".tirload", programs: programs, unloaded: false) {
   case .invalid: return nil
   case .absent:
