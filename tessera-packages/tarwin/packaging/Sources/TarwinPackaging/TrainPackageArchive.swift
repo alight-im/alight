@@ -320,6 +320,8 @@ public func packTrainPublication(directory: String, output: String) throws -> Tr
 private struct ParsedArchive {
   var contents: TrainPackageContents
   var dataStart: UInt64
+  var header: Data
+  var records: Data
 }
 
 private func parseTrainPackage(path: String) throws -> ParsedArchive {
@@ -396,7 +398,11 @@ private func parseTrainPackage(path: String) throws -> ParsedArchive {
     guard entry.dataOffset == expectedOffset else {
       throw TrainPackageArchiveError.malformedArchive("non-canonical data offsets")
     }
-    expectedOffset += entry.size
+    let advanced = expectedOffset.addingReportingOverflow(entry.size)
+    guard !advanced.overflow else {
+      throw TrainPackageArchiveError.malformedArchive("size")
+    }
+    expectedOffset = advanced.partialValue
     if index != 0 {
       let before = Array(entries[index - 1].path.utf8)
       let after = Array(entry.path.utf8)
@@ -405,7 +411,10 @@ private func parseTrainPackage(path: String) throws -> ParsedArchive {
       }
     }
   }
-  guard totalBytes == indexBytes + expectedOffset + UInt64(trainPackageTrailerBytes) else {
+  let dataEnd = indexBytes.addingReportingOverflow(expectedOffset)
+  let expectedTotal = dataEnd.partialValue.addingReportingOverflow(
+    UInt64(trainPackageTrailerBytes))
+  guard !dataEnd.overflow, !expectedTotal.overflow, totalBytes == expectedTotal.partialValue else {
     throw TrainPackageArchiveError.malformedArchive("size")
   }
   guard let train = TarwinTrainVersion(year: parsed.1, month: parsed.2, week: parsed.3) else {
@@ -415,7 +424,7 @@ private func parseTrainPackage(path: String) throws -> ParsedArchive {
     contents: TrainPackageContents(
       train: train, securityVersion: parsed.4, systemRoot: parsed.5, entries: entries,
       packageDigest: .zero, packageBytes: totalBytes),
-    dataStart: indexBytes)
+    dataStart: indexBytes, header: headerData, records: recordsData)
 }
 
 /// Verify a train package archive in one streaming pass over its bytes: the
@@ -433,9 +442,14 @@ public func verifyTrainPackage(path: String) throws -> TrainPackageContents {
 
   let objectEnd = parsed.contents.packageBytes - UInt64(trainPackageTrailerBytes)
   var hash = SHA256()
-  var position: UInt64 = 0
-  while position < objectEnd {
-    let amount = min(UInt64(1024 * 1024), objectEnd - position)
+  parsed.header.withUnsafeBytes { hash.update($0) }
+  parsed.records.withUnsafeBytes { hash.update($0) }
+  var position = parsed.dataStart
+  do { try handle.seek(toOffset: parsed.dataStart) } catch {
+    throw TrainPackageArchiveError.unreadable(path)
+  }
+
+  func readPiece(_ amount: UInt64) throws -> Data {
     let piece: Data
     do { piece = try readChunk(handle, count: Int(amount)) } catch {
       throw TrainPackageArchiveError.unreadable(path)
@@ -443,8 +457,36 @@ public func verifyTrainPackage(path: String) throws -> TrainPackageContents {
     guard UInt64(piece.count) == amount else {
       throw TrainPackageArchiveError.malformedArchive("short read")
     }
-    piece.withUnsafeBytes { hash.update($0) }
-    position += amount
+    return piece
+  }
+
+  // Parsing has read the header and index exactly once; they are part of the
+  // package digest but not of any object. Objects are canonical, contiguous
+  // and in index order, so object digests and the whole-package digest share
+  // one sequential pass over the data. Remember a mismatch instead of
+  // throwing it immediately: a package whose trailer does not reproduce is
+  // a package-digest failure first, while an attacker who rewrote the trailer
+  // is still held to every indexed object digest.
+  var firstObjectMismatch: String?
+  for entry in parsed.contents.entries {
+    var objectHash = SHA256()
+    var remaining = entry.size
+    while remaining != 0 {
+      let amount = min(UInt64(1024 * 1024), remaining)
+      let piece = try readPiece(amount)
+      piece.withUnsafeBytes { bytes in
+        hash.update(bytes)
+        objectHash.update(bytes)
+      }
+      position += amount
+      remaining -= amount
+    }
+    if objectHash.finish() != entry.digest, firstObjectMismatch == nil {
+      firstObjectMismatch = entry.path
+    }
+  }
+  guard position == objectEnd else {
+    throw TrainPackageArchiveError.malformedArchive("size")
   }
   guard let trailerData = try? readChunk(handle, count: trainPackageTrailerBytes),
     trailerData.count == trainPackageTrailerBytes
@@ -454,26 +496,8 @@ public func verifyTrainPackage(path: String) throws -> TrainPackageContents {
   guard packageDigest == trailerDigest else {
     throw TrainPackageArchiveError.packageDigestMismatch
   }
-
-  // Per-object digests are verified object by object, streaming, so a
-  // corrupt object is named exactly rather than failing the whole archive.
-  for entry in parsed.contents.entries {
-    do { try handle.seek(toOffset: parsed.dataStart + entry.dataOffset) } catch {
-      throw TrainPackageArchiveError.unreadable(path)
-    }
-    var objectHash = SHA256()
-    var remaining = entry.size
-    while remaining != 0 {
-      let amount = min(UInt64(1024 * 1024), remaining)
-      guard let piece = try? readChunk(handle, count: Int(amount)),
-        UInt64(piece.count) == amount
-      else { throw TrainPackageArchiveError.malformedArchive("short object " + entry.path) }
-      piece.withUnsafeBytes { objectHash.update($0) }
-      remaining -= amount
-    }
-    guard objectHash.finish() == entry.digest else {
-      throw TrainPackageArchiveError.objectDigestMismatch(entry.path)
-    }
+  if let object = firstObjectMismatch {
+    throw TrainPackageArchiveError.objectDigestMismatch(object)
   }
   var contents = parsed.contents
   contents.packageDigest = packageDigest
