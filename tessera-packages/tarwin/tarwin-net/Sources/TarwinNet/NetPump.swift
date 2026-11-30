@@ -50,9 +50,29 @@ public final class NetPump {
   /// Registered UDP mailboxes by koid, scanned in input-demux order.
   private var mailboxes: [UInt64: UdpMailbox] = [:]
   private var mailboxOrder: [UInt64] = []
+  /// Registered raw/ICMP endpoint mailboxes. These are independent taps:
+  /// every matching endpoint receives a copy and normal protocol demux
+  /// always continues afterward.
+  private var rawMailboxes: [UInt64: RawMailbox] = [:]
+  private var rawMailboxOrder: [UInt64] = []
   /// UDP pacing state by flow hash: datagrams have no connection object,
   /// but the fair queue still needs per-flow departure spacing.
   private var udpPacers: [UInt64: FlowPacer] = [:]
+  /// Interface checksum-offload consumption: composition sets this once
+  /// when the worker's interface completes UDP checksums in hardware.
+  /// Loopback-kind interfaces never set it — their frames are validated
+  /// entirely in software.
+  public var udpChecksumOffload = false
+  /// Interface TCP checksum-offload consumption: composition sets this
+  /// once when the worker's interface completes TCP checksums in hardware.
+  /// Stamped onto every path the pump constructs or adopts and passed to
+  /// reset encoding; loopback-kind interfaces never set it.
+  public var tcpChecksumOffload = false
+  /// Interface segmentation-offload consumption: when set, an oversized
+  /// datagram is emitted as one merged frame and the hardware re-segments
+  /// it; when clear, the software train fallback emits per-segment wire
+  /// packets instead. Composition sets this once per worker generation.
+  public var udpSegmentationOffload = false
   /// Fragment reassembly in front of protocol demux. Bounded; expiry rides
   /// the input path and the pump's timer cycle.
   private var reassembler = IpReassembler()!
@@ -67,6 +87,23 @@ public final class NetPump {
   /// Whether echo requests are answered (the ping service). Composition's
   /// policy knob; default on per the ICMP host requirements.
   public var echoAnswers = true
+  /// Outstanding ping echo requests, keyed by sequence: the composition
+  /// ping client uses one fixed identifier, so sequence alone disambiguates.
+  /// Values are (sentAt, deadline) in the pump's nanosecond clock.
+  private var pingOutstanding: [UInt16: (sentAt: UInt64, deadline: UInt64)] = [:]
+  private var pingSequence: UInt16 = 0
+  /// Completed pings in wire order: replies carry the round-trip time,
+  /// timeouts the expired sequence.
+  public enum PingResult: Equatable {
+    case reply(sequence: UInt16, roundTrip: UInt64)
+    case timeout(sequence: UInt16)
+  }
+  private var pingResults: [PingResult] = []
+  /// Ping replies are hopeless after three seconds: long past any
+  /// reasonable path RTT, and bounded so the registry cannot grow without
+  /// limit even if every request is lost.
+  private static let pingTimeout: UInt64 = 3_000_000_000
+  private static let pingIdentifier: UInt16 = 0x5457
   /// Entropy source for session creation (join nonces). Composition must
   /// inject cryptographic-quality material — the default is a counter
   /// correct only for single-host testing.
@@ -101,6 +138,8 @@ public final class NetPump {
   private var sessions: [UInt64: SessionBox] = [:]
   /// connectionId → (session, subflow) for input post-processing.
   private var connectionSession: [UInt64: (session: UInt64, subflow: UInt64)] = [:]
+  /// Active joins minted but not yet sent must recheck session path policy.
+  private var pendingJoinSessions: [UInt64: UInt64] = [:]
   private var nextSessionOrdinal: UInt64 = 0
   /// Listener ids carry the top bit so they can never collide with
   /// connection-table ids (generation occupies at most bits 32...62).
@@ -127,6 +166,7 @@ public final class NetPump {
       _ = detachSubflow(session: binding.session, connection: id)
     }
     _ = table.remove(id)
+    pendingJoinSessions.removeValue(forKey: id)
     pacers[id] = nil
     background.remove(id)
     states[id] = nil
@@ -165,6 +205,16 @@ public final class NetPump {
       }
     }
     var deadline = state?.0
+    if let binding = connectionSession[id], let box = sessions[binding.session],
+      let probe = box.pipe.removalProbeDeadline(binding.subflow)
+    {
+      deadline = deadline.map { min($0, probe) } ?? probe
+    }
+    if let binding = connectionSession[id], let box = sessions[binding.session],
+      let failAck = box.pipe.failAckDeadline(binding.subflow)
+    {
+      deadline = deadline.map { min($0, failAck) } ?? failAck
+    }
     if let binding = connectionSession[id], let box = sessions[binding.session],
       let retry = table.withConnection(id, { ($0.serviceClock, $0.writableBytes, $0.canQueuePersistByte) }),
       box.pipe.hasPendingService(binding.subflow, writableBytes: retry.1, canPersist: retry.2)
@@ -265,12 +315,21 @@ public final class NetPump {
     data: ArraySlice<UInt8> = [], publish: (NetEgress) -> Bool
   ) -> Bool {
     guard let ctx = egressContext(id) else { return false }
+    if let session = pendingJoinSessions[id] {
+      guard let box = sessions[session], !box.pipe.fastClosed,
+        table.withConnection(id, {
+          box.pipe.session.permitsPeerJoin(address: $0.path.remote, port: $0.path.remotePort)
+        }) == true
+      else { return false }
+    }
     defer { rearm(id) }
-    return table.withConnection(id) { conn in
+    let connected = table.withConnection(id) { conn in
       conn.connect(at: now, fastOpen: fastOpen, data: data) { bytes in
         self.emitPacket(id, now, ctx.flow, ctx.background, bytes, publish)
       }
     } ?? false
+    if connected { pendingJoinSessions.removeValue(forKey: id) }
+    return connected
   }
 
   @discardableResult
@@ -428,6 +487,18 @@ public final class NetPump {
   public func sessionConnections(_ session: UInt64) -> [UInt64] {
     sessions[session]?.subflows.map { $0.connection } ?? []
   }
+  /// Address identities and tuples of the session's attached subflows.
+  public func sessionSubflows(_ session: UInt64) -> [MpSession.Subflow] {
+    sessions[session]?.pipe.session.subflows ?? []
+  }
+  /// Source addresses observed on the wire for a peer address ID.
+  public func sessionPeerAddresses(_ session: UInt64, id: UInt8) -> [[UInt8]] {
+    sessions[session]?.pipe.session.observedPeerAddresses(for: id) ?? []
+  }
+  /// Authenticated peer advertisements retained for one address ID.
+  public func sessionPeerAdvertisements(_ session: UInt64, id: UInt8) -> [MpSession.PeerAdvertisement] {
+    sessions[session]?.pipe.session.advertisedPeerAddresses(for: id) ?? []
+  }
 
   /// Bind one established, scheduler-armed connection as a session
   /// subflow. The connection must already be in the table and armed
@@ -436,9 +507,21 @@ public final class NetPump {
   @discardableResult
   public func attachSubflow(session: UInt64, connection id: UInt64, subflow: UInt64, mss: UInt64) -> Bool {
     guard let box = sessions[session], table.withConnection(id, { _ in true }) == true,
-      !box.pipe.fastClosed, connectionSession[id] == nil,
+      !box.pipe.fastClosed, !box.pipe.fellBackToTcp, connectionSession[id] == nil,
       !box.subflows.contains(where: { $0.subflow == subflow })
     else { return false }
+    guard let identity = table.withConnection(id, { conn in
+      let ids = conn.multipathJoinAddressIds
+      return MpSession.Subflow(
+        local: conn.path.local, remote: conn.path.remote,
+        localPort: conn.path.localPort, remotePort: conn.path.remotePort,
+        localAddressId: subflow == 1 ? 0 : ids?.local,
+        remoteAddressId: subflow == 1 ? 0 : ids?.remote,
+        active: !conn.multipathIsPassive)
+    }), !box.pipe.session.subflows.contains(where: {
+      $0.local == identity.local && $0.remote == identity.remote
+        && $0.localPort == identity.localPort && $0.remotePort == identity.remotePort
+    }) else { return false }
     box.pipe.addSubflow(subflow, mss: mss, first: subflow == 1)
     box.subflows.append((subflow: subflow, connection: id))
     connectionSession[id] = (session: session, subflow: subflow)
@@ -447,11 +530,15 @@ public final class NetPump {
     let adopted = table.withConnection(id) { conn in
       if subflow == 1 {
         guard box.pipe.setInitialLocalAddress(conn.path.local) else { return false }
+        if conn.multipathPeerProhibitsSourceJoins {
+          box.pipe.restrictPeerSourceJoins(address: conn.path.remote, port: conn.path.remotePort)
+        }
         let sent = conn.bytesSent, received = conn.bytesReceived
         guard box.pipe.adoptFastOpen(subflow: subflow, connection: &conn) else { return false }
         box.bytesSent += sent
         box.bytesReceived += received
       }
+      guard box.pipe.attachSessionSubflow(identity, id: subflow) else { return false }
       box.pipe.input(subflow: subflow, connection: &conn)
       return true
     } ?? false
@@ -469,6 +556,7 @@ public final class NetPump {
     guard let box = sessions[session], let binding = connectionSession[id],
       binding.session == session
     else { return false }
+    _ = table.withConnection(id) { box.pipe.detachSessionSubflow(path: $0.path) }
     box.pipe.removeSubflow(binding.subflow)
     box.subflows.removeAll { $0.connection == id }
     connectionSession[id] = nil
@@ -558,14 +646,20 @@ public final class NetPump {
     session: UInt64, path: TcpPath, initialSequence: UInt32, receiveBytes: Int,
     backup: Bool = false
   ) -> UInt64? {
-    guard let box = sessions[session], !box.pipe.fastClosed, box.pipe.dssPathValidated
+    guard let box = sessions[session], !box.pipe.fastClosed, !box.pipe.fellBackToTcp,
+      box.pipe.dssPathValidated,
+      box.pipe.session.permitsPeerJoin(address: path.remote, port: path.remotePort)
     else { return nil }
+    var stampedPath = path
+    stampedPath.checksumOffload = tcpChecksumOffload
     guard let machine = box.pipe.mintJoin(localAddress: path.local, backup: backup),
       let conn = TcpConnection(
-      path: path, initialSequence: initialSequence, receiveBytes: receiveBytes, retries: 5,
+      path: stampedPath, initialSequence: initialSequence, receiveBytes: receiveBytes, retries: 5,
       multipathJoin: machine)
     else { return nil }
-    return add(consume conn)
+    guard let id = add(consume conn) else { return nil }
+    pendingJoinSessions[id] = session
+    return id
   }
 
   /// Typed session control events (fast-close, resets, address
@@ -594,6 +688,62 @@ public final class NetPump {
     return match
   }
 
+  /// Whether any live multipath connection, half-open listener exchange or
+  /// session already uses this receiver token. Sessions count even with no
+  /// currently attached subflow: break-before-make may still rejoin them.
+  func multipathTokenInUse(_ token: UInt32) -> Bool {
+    for box in sessions.values where box.pipe.session.receiverToken == token { return true }
+    for id in table.liveIds() {
+      let used = table.withConnection(id) { conn in
+        switch conn.state {
+        case .idle, .closed, .reset, .timedOut:
+          return false
+        case .synSent, .synReceived, .established, .closeWait, .finWait1, .finWait2, .closing,
+          .lastAck, .timeWait:
+          break
+        }
+        guard let key = conn.multipathLocalKey else { return false }
+        return mptcpToken(key, sha256: sha256) == token
+      } ?? false
+      if used { return true }
+    }
+    for box in listeners.values where box.listener.hasMultipathToken(token) { return true }
+    return false
+  }
+
+  /// Snapshot every token currently reserved by sessions, connections and
+  /// half-open listener exchanges. inputListening computes this before
+  /// mutating a listener, avoiding re-entrant access during key generation.
+  private func multipathTokenSnapshot() -> Set<UInt32> {
+    var tokens: Set<UInt32> = []
+    for box in sessions.values { tokens.insert(box.pipe.session.receiverToken) }
+    for id in table.liveIds() {
+      let key = table.withConnection(id, { conn -> UInt64? in
+        switch conn.state {
+        case .idle, .closed, .reset, .timedOut:
+          return nil
+        case .synSent, .synReceived, .established, .closeWait, .finWait1, .finWait2, .closing,
+          .lastAck, .timeWait:
+          return conn.multipathLocalKey
+        }
+      }).flatMap { $0 }
+      if let key { tokens.insert(mptcpToken(key, sha256: sha256)) }
+    }
+    for box in listeners.values { tokens.formUnion(box.listener.multipathTokens()) }
+    return tokens
+  }
+
+  /// Draw a replacement until the token is unique. The bounded budget keeps
+  /// a broken entropy source from suspending input processing; nil is the
+  /// RFC 8684 no-alternative case and composition answers with plain TCP.
+  func freshMultipathKey(draw: () -> UInt64) -> UInt64? {
+    for _ in 0..<16 {
+      let key = draw()
+      if !multipathTokenInUse(mptcpToken(key, sha256: sha256)) { return key }
+    }
+    return nil
+  }
+
   func joinParameters(forToken token: UInt32, localAddress: [UInt8])
     -> (nonce: UInt32, addressId: UInt8)?
   {
@@ -618,7 +768,7 @@ public final class NetPump {
     for entry in box.subflows {
       guard let ctx = egressContext(entry.connection) else { continue }
       let sent = table.withConnection(entry.connection) { conn in
-        conn.sendMultipathControl(body: body) { wire in
+        conn.sendMultipathControl(body: body, at: now) { wire in
           self.emitPacket(entry.connection, now, ctx.flow, ctx.background, wire, publish)
         }
       } ?? false
@@ -663,7 +813,7 @@ public final class NetPump {
     else { return false }
     let body = MpPrio(backup: backup).encode()
     let sent = table.withConnection(entry.connection) { conn in
-      conn.sendMultipathControl(body: body) { wire in
+      conn.sendMultipathControl(body: body, at: now) { wire in
         self.emitPacket(entry.connection, now, ctx.flow, ctx.background, wire, publish)
       }
     } ?? false
@@ -672,15 +822,20 @@ public final class NetPump {
   }
 
   /// Withdraw addresses (RFC 8684 §3.4.2): REMOVE_ADDR carries no proof —
-  /// the ids themselves are the whole option. Subflows using a removed
-  /// address die by the peer's MP_TCPRST or ordinary close, not here.
+  /// the ids themselves are the whole option. Live local subflows using a
+  /// removed address stop receiving new mappings and close with the ordinary
+  /// TCP FIN exchange required for functioning paths.
   @discardableResult
   public func removeAddress(
     session: UInt64, ids: [UInt8], at now: UInt64, publish: (NetEgress) -> Bool
   ) -> Bool {
     guard !ids.isEmpty else { return false }
-    return emitSessionControl(
+    let sent = emitSessionControl(
       session, body: MpRemoveAddr(addressIds: ids).encode(), at: now, publish: publish)
+    if let box = sessions[session], !box.pipe.withdrawLocalAddresses(Set(ids)).isEmpty {
+      _ = serviceSession(session, at: now, publish: publish)
+    }
+    return sent
   }
 
   /// Begin RFC 8684 option R and attempt one MP_FASTCLOSE RST on each
@@ -827,13 +982,15 @@ public final class NetPump {
     initialForPath: ((TcpPath) -> (UInt32, UInt32?))? = nil, canPromote: () -> Bool,
     accept: (UInt64, UInt64) -> Void, publish: (NetEgress) -> Bool
   ) -> Bool {
+    let reservedMultipathTokens = multipathTokenSnapshot()
     for (id, box) in listeners.sorted(by: { $0.key < $1.key }) {
       let result = box.listener.input(
         segment, path: path, interface: interface, epoch: epoch, at: now,
         permit: permit, initial: { initialForPath?(path) ?? initial() }, canPromote: canPromote,
         emit: { p, bytes in
           self.emitPacket(id, now, self.flow(of: p), false, bytes, publish)
-        })
+        },
+        multipathTokenInUse: { reservedMultipathTokens.contains($0) })
       rearmListener(id)
       switch consume result {
       case .ignored:
@@ -994,7 +1151,8 @@ public final class NetPump {
   @discardableResult
   public func inputDatagram(
     _ ip: [UInt8], interface: UInt32, epoch: UInt64, at now: UInt64,
-    permit: (UInt64, UInt32, [UInt8]) -> Bool, looped: Bool = false
+    permit: (UInt64, UInt32, [UInt8]) -> Bool, looped: Bool = false,
+    checksumValidated: Bool = false
   ) -> DatagramAdmission {
     // Multicast/broadcast destinations replicate: every matching mailbox
     // gets its own copy (one receive queue per endpoint, never shared
@@ -1009,7 +1167,8 @@ public final class NetPump {
     for koid in mailboxOrder {
       guard let mailbox = mailboxes[koid] else { continue }
       let result = mailbox.input(
-        ip, interface: interface, epoch: epoch, at: now, permit: permit, looped: looped)
+        ip, interface: interface, epoch: epoch, at: now, permit: permit, looped: looped,
+        checksumValidated: checksumValidated)
       if result != .ignored {
         if !replicating { return result }
         if case .queued = result { best = .queued }
@@ -1028,8 +1187,74 @@ public final class NetPump {
     _ route: UdpRoute, _ payload: [UInt8], at now: UInt64, background: Bool = false,
     publish: (NetEgress) -> Bool
   ) -> OutputResult {
-    let result = udpOutput(route, payload)
+    let overhead = route.family == .v4 ? 28 : 48
+    if payload.count + overhead > Int(route.mtu), !payload.isEmpty {
+      // Oversize datagram: hardware re-segmentation when the interface
+      // completes it, per-segment wire packets otherwise. Either way the
+      // datagram is carried — UDP semantics bound sends only at the
+      // 65507-byte protocol limit, not at the link MTU.
+      if udpSegmentationOffload {
+        return sendDatagramMerged(route, payload, overhead: overhead, at: now,
+          background: background, publish: publish)
+      }
+      let segmentSize = Int(route.mtu) - overhead
+      guard case .packets(let packets) = udpSegmentedOutput(route, payload, segmentSize: segmentSize)
+      else { return .tooLarge }
+      for bytes in packets { publishDatagram(route, bytes, at: now, background: background, publish: publish) }
+      // The result carries the final segment as proof of encoding: the
+      // callers contract uses the packet case only as a validity signal.
+      return .packet(packets[packets.count - 1])
+    }
+    let result = udpOutput(route, payload, checksumOffload: udpChecksumOffload)
     guard case .packet(let bytes) = result else { return result }
+    publishDatagram(route, bytes, at: now, background: background, publish: publish)
+    return .packet(bytes)
+  }
+
+  /// One merged frame for hardware re-segmentation: a single large UDP
+  /// datagram whose length field covers the whole payload. The frame is
+  /// not yet valid wire traffic — it exceeds the link MTU by design — and
+  /// becomes valid only when the hardware emits per-segment packets. The
+  /// TX ring entry carries the segmentation bit and segment size so the
+  /// driver knows how to split it.
+  private func sendDatagramMerged(
+    _ route: UdpRoute, _ payload: [UInt8], overhead: Int, at now: UInt64,
+    background: Bool, publish: (NetEgress) -> Bool
+  ) -> OutputResult {
+    var mergedRoute = route
+    // The route MTU is a wire limit; a merged frame exists precisely
+    // because hardware restores that limit downstream. The 65507-byte
+    // protocol bound still applies inside udpOutput.
+    mergedRoute = UdpRoute(
+      family: route.family, source: route.source, destination: route.destination,
+      sourcePort: route.sourcePort, destinationPort: route.destinationPort,
+      hops: route.hops, mtu: 65535 + UInt32(overhead), dscp: route.dscp)
+    let result = udpOutput(mergedRoute, payload, checksumOffload: udpChecksumOffload)
+    guard case .packet(let bytes) = result else { return result }
+    publishDatagram(route, bytes, at: now, background: background, publish: publish)
+    return .packet(bytes)
+  }
+
+  /// Departure-time state for one UDP frame whose bytes are referenced
+  /// rather than materialized. This is the same per-5-tuple pacing decision
+  /// as publishDatagram; only packet ownership differs.
+  public func scheduleDatagram(
+    _ route: UdpRoute, bytes: Int, at now: UInt64
+  ) -> (flow: UInt64, notBefore: UInt64) {
+    let flow = flowKey(
+      family: route.family, source: route.source, destination: route.destination,
+      sourcePort: route.sourcePort, destinationPort: route.destinationPort,
+      transportProtocol: 17)
+    var pacer = udpPacers[flow] ?? FlowPacer()
+    let notBefore = pacer.schedule(bytes: UInt32(bytes), now: now)
+    udpPacers[flow] = pacer
+    return (flow, notBefore)
+  }
+
+  private func publishDatagram(
+    _ route: UdpRoute, _ bytes: [UInt8], at now: UInt64, background: Bool,
+    publish: (NetEgress) -> Bool
+  ) {
     let flow = flowKey(
       family: route.family, source: route.source, destination: route.destination,
       sourcePort: route.sourcePort, destinationPort: route.destinationPort,
@@ -1042,7 +1267,6 @@ public final class NetPump {
     // loss, so the encoded packet stands as the result either way.
     _ = publish(
       NetEgress(connection: 0, bytes: bytes, notBefore: notBefore, flow: flow, background: background))
-    return .packet(bytes)
   }
 
   /// Segmented UDP egress for payloads beyond one MTU: the software
@@ -1255,6 +1479,96 @@ public final class NetPump {
     }
   }
 
+  /// Emit one ping echo request. Composition authorizes source and
+  /// destination — the network service owns addressing, this layer never
+  /// invents a source. The request is paced like all ICMP egress. Returns
+  /// the sequence tracking the request, nil for invalid tuples.
+  @discardableResult
+  public func ping(
+    source: [UInt8], destination: [UInt8], body: [UInt8] = [], at now: UInt64,
+    publish: (NetEgress) -> Bool
+  ) -> UInt16? {
+    let v6 = source.count == 16
+    guard v6 || source.count == 4, destination.count == source.count else { return nil }
+    if v6 {
+      guard destination[0] != 0xff, source[0] != 0xff else { return nil }
+    } else {
+      guard destination[0] & 0xf0 != 0xe0, destination != [255, 255, 255, 255],
+        destination != [0, 0, 0, 0]
+      else { return nil }
+    }
+    let ipHeader = v6 ? 40 : 20
+    let icmp = 8 + body.count
+    let total = ipHeader + icmp
+    guard total <= 65535 else { return nil }
+    var bytes = [UInt8](repeating: 0, count: total)
+    let a0 = v6 ? 8 : 12
+    if v6 {
+      bytes[0] = 0x60
+      putWord(&bytes, 4, UInt32(icmp))
+      bytes[6] = 58
+      bytes[7] = 64
+    } else {
+      bytes[0] = 0x45
+      putWord(&bytes, 2, UInt32(total))
+      bytes[6] = 0x40
+      bytes[8] = 64
+      bytes[9] = 1
+    }
+    for i in 0..<source.count {
+      bytes[a0 + i] = source[i]
+      bytes[a0 + source.count + i] = destination[i]
+    }
+    pingSequence &+= 1
+    let sequence = pingSequence
+    _ = icmpEchoEncode(
+      &bytes, at: ipHeader, v6: v6, request: true, identifier: NetPump.pingIdentifier,
+      sequence: sequence, body: body[...],
+      v6Source: v6 ? source : [], v6Destination: v6 ? destination : [])
+    if !v6 { putWord(&bytes, 10, 0xffff ^ sumBytes(bytes, 0, 20, 0)) }
+    let flow = flowKey(
+      family: v6 ? .v6 : .v4, source: source, destination: destination,
+      sourcePort: 0, destinationPort: 0, transportProtocol: v6 ? 58 : 1)
+    var pacer = udpPacers[flow] ?? FlowPacer()
+    let notBefore = pacer.schedule(bytes: UInt32(bytes.count), now: now)
+    udpPacers[flow] = pacer
+    guard publish(
+      NetEgress(connection: 0, bytes: bytes, notBefore: notBefore, flow: flow, background: false))
+    else { return nil }
+    pingOutstanding[sequence] = (sentAt: now, deadline: now &+ NetPump.pingTimeout)
+    return sequence
+  }
+
+  /// Match an inbound echo reply against outstanding requests. Replies
+  /// that match nothing — foreign pings, duplicates, late arrivals past
+  /// timeout — are dropped silently, as ping semantics require.
+  private func inputEchoReply(
+    identifier: UInt16, sequence: UInt16, at now: UInt64
+  ) -> Bool {
+    guard identifier == NetPump.pingIdentifier,
+      let outstanding = pingOutstanding.removeValue(forKey: sequence)
+    else { return false }
+    pingResults.append(.reply(sequence: sequence, roundTrip: now &- outstanding.sentAt))
+    return true
+  }
+
+  /// Expire outstanding requests past deadline. The pump's serialized pass
+  /// calls this once per cycle; composition may also call it directly.
+  public func sweepPings(at now: UInt64) {
+    for (sequence, outstanding) in pingOutstanding
+    where now &- outstanding.sentAt >= NetPump.pingTimeout || now >= outstanding.deadline {
+      pingOutstanding.removeValue(forKey: sequence)
+      pingResults.append(.timeout(sequence: sequence))
+    }
+  }
+
+  /// Completed pings in emission order; drained once, like all pump queues.
+  public func drainPingResults() -> [PingResult] {
+    let results = pingResults
+    pingResults = []
+    return results
+  }
+
   /// Build the echo reply for a validated request: addresses swap, the
   /// identifier/sequence/body echo exactly. nil for multicast/broadcast
   /// destinations and malformed lengths — the smurf rule.
@@ -1405,6 +1719,80 @@ public final class NetPump {
     return count
   }
 
+  /// Register/remove raw endpoint taps in worker binding order.
+  public func addRawMailbox(_ mailbox: RawMailbox) {
+    if rawMailboxes[mailbox.koid] == nil { rawMailboxOrder.append(mailbox.koid) }
+    rawMailboxes[mailbox.koid] = mailbox
+  }
+
+  public func removeRawMailbox(_ koid: UInt64) {
+    rawMailboxes[koid]?.close()
+    rawMailboxes[koid] = nil
+    rawMailboxOrder.removeAll { $0 == koid }
+  }
+
+  public func rawMailbox(_ koid: UInt64) -> RawMailbox? {
+    rawMailboxes[koid]
+  }
+
+  /// Pace one non-UDP packet with the same per-flow token state datagram
+  /// egress uses. The protocol number is part of flow identity, not a
+  /// transport-port pair.
+  public func scheduleRawPacket(
+    family: IpFamily, source: [UInt8], destination: [UInt8], transportProtocol: UInt8,
+    bytes: Int, at now: UInt64
+  ) -> (flow: UInt64, notBefore: UInt64) {
+    let flow = flowKey(
+      family: family, source: source, destination: destination,
+      sourcePort: 0, destinationPort: 0, transportProtocol: transportProtocol)
+    var pacer = udpPacers[flow] ?? FlowPacer()
+    let notBefore = pacer.schedule(bytes: UInt32(bytes), now: now)
+    udpPacers[flow] = pacer
+    return (flow, notBefore)
+  }
+
+  static func wildcard(_ address: [UInt8]) -> Bool {
+    address.allSatisfy { $0 == 0 }
+  }
+
+  /// Deliver copies to matching raw/ICMP endpoint taps. False from the
+  /// composition policy probe suppresses only that endpoint's copy. The
+  /// result is deliberately unused: tap fullness is ordinary datagram loss
+  /// and never changes the packet's protocol-demux disposition.
+  private func inputRawEndpoints(
+    _ packet: [UInt8], interface: UInt32, epoch: UInt64, at now: UInt64,
+    permit: (UInt64, UInt32, [UInt8]) -> Bool
+  ) {
+    guard !rawMailboxOrder.isEmpty, let view = ipPayloadView(packet) else { return }
+    for koid in rawMailboxOrder {
+      guard let mailbox = rawMailboxes[koid], !mailbox.closed,
+        mailbox.interface == interface, mailbox.epoch == epoch, mailbox.family == view.family
+      else { continue }
+      let protocolMatches: Bool
+      switch mailbox.kind {
+      case .raw:
+        protocolMatches = mailbox.protocolNumber == 0 || mailbox.protocolNumber == view.transportProtocol
+      case .icmp:
+        protocolMatches = view.transportProtocol == (view.family == .v4 ? 1 : 58)
+      }
+      guard protocolMatches else { continue }
+      guard Self.wildcard(mailbox.local) || mailbox.local == view.destination else { continue }
+      guard permit(mailbox.process, interface, packet) else { continue }
+      var payload = Array(packet[view.header..<view.end])
+      if mailbox.kind == .icmp {
+        guard icmpChecksumValid(payload[...], v6: view.family == .v6,
+          source: view.source, destination: view.destination)
+        else { continue }
+        guard payload.count >= 4 else { continue }
+        payload[2] = 0
+        payload[3] = 0
+      }
+      _ = mailbox.enqueue(
+        payload, source: view.source,
+        sourcePort: mailbox.kind == .raw ? UInt16(view.transportProtocol) : 0, at: now)
+    }
+  }
+
   /// One raw IP packet (no Ethernet) into the demux chain: TCP connections
   /// first, listeners on tuple miss, UDP mailboxes, ICMP errors. TCP input
   /// admission is `permit`; listener promotion needs the same entropy and
@@ -1416,7 +1804,7 @@ public final class NetPump {
     permit: (TcpSegment) -> Bool, initial: () -> (UInt32, UInt32?),
     initialForPath: ((TcpPath) -> (UInt32, UInt32?))? = nil, canPromote: () -> Bool,
     accept: (UInt64, UInt64) -> Void, datagramPermit: (UInt64, UInt32, [UInt8]) -> Bool,
-    publish: (NetEgress) -> Bool, looped: Bool = false
+    publish: (NetEgress) -> Bool, looped: Bool = false, checksumValidated: Bool = false
   ) -> WireInput {
     var packet = packet
     switch reassembler.input(packet, at: now) {
@@ -1436,9 +1824,11 @@ public final class NetPump {
     guard v4 || packet[0] >> 4 == 6 else { return .malformed }
     let ipHeader = v4 ? 20 : 40
     let proto = v4 ? packet[9] : packet[6]
+    inputRawEndpoints(packet, interface: interface, epoch: epoch, at: now, permit: datagramPermit)
     switch proto {
     case 6:
-      guard let segment = tcpSegment(packet) else { return .malformed }
+      guard let segment = tcpSegment(packet, checksumValidated: checksumValidated)
+      else { return .malformed }
       if input(segment, at: now, admit: permit) {
         // Owed ACKs — the handshake-completing one above all — emit in
         // this same pass. nextDeadline deliberately ignores ackPending
@@ -1466,7 +1856,7 @@ public final class NetPump {
       if listening { return .listener }
       // No connection, no listener: RFC 793 §3.4 reset, paced like all
       // egress. tcpResetPacket itself declines resets in response to resets.
-      if let reply = tcpResetPacket(segment, hops: 64) {
+      if let reply = tcpResetPacket(segment, hops: 64, checksumOffload: tcpChecksumOffload) {
         let flow = flowKey(
           family: segment.family, source: segment.destination, destination: segment.source,
           sourcePort: segment.destinationPort, destinationPort: segment.sourcePort,
@@ -1479,8 +1869,12 @@ public final class NetPump {
       }
       return .undeliverable
     case 17:
+      // The wire codec validates the UDP checksum in software unless the
+      // driver’s receive offload already proved it — checksumValidated
+      // reaches the decoder rather than bypassing any structural check.
       let admission = inputDatagram(
-        packet, interface: interface, epoch: epoch, at: now, permit: datagramPermit, looped: looped)
+        packet, interface: interface, epoch: epoch, at: now, permit: datagramPermit, looped: looped,
+        checksumValidated: checksumValidated)
       // A valid datagram nothing claimed gets a port-unreachable, rate
       // limited, when the UDP header itself decodes. Anything malformed
       // drops silently as the wire requires.
@@ -1510,6 +1904,15 @@ public final class NetPump {
       // multicast or broadcast destination (RFC 1122 §3.2.2.6 smurf rule),
       // which here means: only when the enclosing packet was not a reply
       // and the reply can be built. Everything else falls to error demux.
+      if let echo = icmpEcho(
+        Array(packet[ipHeader...]), v6: v6, v6Source: source, v6Destination: destination),
+        !echo.request
+      {
+        // Echo replies terminate at the ping client registry — they carry
+        // no error semantics and must not fall through to the error parser.
+        _ = inputEchoReply(identifier: echo.identifier, sequence: echo.sequence, at: now)
+        return .undeliverable
+      }
       if let echo = icmpEcho(
         Array(packet[ipHeader...]), v6: v6, v6Source: source, v6Destination: destination),
         echo.request, echoAnswers,

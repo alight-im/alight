@@ -16,6 +16,16 @@ public enum UserReturnResult: Equatable, Sendable {
   case invalid
   case resumed
   case stoppedByFreeze
+  case stopNotificationFailed
+}
+
+/// Exact thaw outcome. `complete` means every stop whose whole ancestry
+/// thawed was released. `pending` means at least one such stop remains in the
+/// fail-closed state because scheduler release refused it; repeating thaw is
+/// the retry path, even though the job word itself is already thawed.
+public enum JobThawResult: Equatable, Sendable {
+  case complete(released: Int)
+  case pending(released: Int, unreleased: Int)
 }
 
 /// Per-thread realization of Job.freeze's stop-at-user-return rule. The
@@ -65,19 +75,28 @@ public struct JobFreezeController: ~Copyable {
     table.freeze(job)
   }
 
-  /// Release only threads that were stopped by the freeze. Threads in jobs
-  /// still frozen through another ancestor remain stopped.
-  public mutating func thaw(_ job: UInt64, in table: inout JobTable) -> UInt32? {
+  /// Release thawed stops through the scheduler before clearing controller
+  /// visibility. A failed release leaves that thread stopped and is reported
+  /// as retryable work rather than being indistinguishable from an empty thaw.
+  /// Repeating thaw remains valid after the job word has already cleared.
+  public mutating func thaw(
+    _ job: UInt64, in table: inout JobTable, releaseStop: (UInt64) -> Bool
+  ) -> JobThawResult? {
     guard table.thaw(job) else { return nil }
-    var released: UInt32 = 0
+    var released = 0, unreleased = 0
     for i in slots.indices {
       guard slots[i].thread != 0, slots[i].location == .stoppedAtUserReturn,
         !table.isFrozen(slots[i].job)
       else { continue }
-      slots[i].location = .outsideKernel
-      released = released == .max ? .max : released + 1
+      if releaseStop(slots[i].thread) {
+        slots[i].location = .outsideKernel
+        released += 1
+      } else {
+        unreleased += 1
+      }
     }
-    return released
+    return unreleased == 0 ? .complete(released: released) : .pending(
+      released: released, unreleased: unreleased)
   }
 
   public mutating func enterKernel(_ thread: UInt64, in table: borrowing JobTable) -> Bool {
@@ -102,5 +121,31 @@ public struct JobFreezeController: ~Copyable {
     }
     slots[i].location = .outsideKernel
     return .resumed
+  }
+
+  /// Commit the same user-return stop and then install the scheduler veto.
+  /// Notification failure leaves the committed controller state intact; the
+  /// caller retries through notifyUserReturnStop rather than letting the
+  /// thread execute or discarding the stop record.
+  @discardableResult
+  public mutating func returnToUser(
+    _ thread: UInt64, in table: borrowing JobTable, installStop: (UInt64) -> Bool
+  ) -> UserReturnResult {
+    let result = returnToUser(thread, in: table)
+    guard result == .stoppedByFreeze else { return result }
+    return installStop(thread) ? .stoppedByFreeze : .stopNotificationFailed
+  }
+
+  /// Retry scheduler-veto installation for a thread already committed to the
+  /// user-return stop. Success is idempotent at this boundary because the
+  /// scheduler bit itself is idempotent visibility state.
+  @discardableResult
+  public mutating func notifyUserReturnStop(
+    _ thread: UInt64, installStop: (UInt64) -> Bool
+  ) -> Bool {
+    guard let i = index(of: thread), slots[i].location == .stoppedAtUserReturn else {
+      return false
+    }
+    return installStop(thread)
   }
 }

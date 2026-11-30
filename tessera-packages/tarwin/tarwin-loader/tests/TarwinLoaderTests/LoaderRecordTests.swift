@@ -72,6 +72,14 @@ final class LoaderRecordTests: XCTestCase {
     }
   }
 
+  func testRecordReadersRejectWrappingSnapshot() throws {
+    let directory = try XCTUnwrap(readRecords(Records().serialized()))
+    let wrapping = UnsafeRawBufferPointer(start: UnsafeRawPointer(bitPattern: UInt.max - 3), count: 4096)
+    XCTAssertNil(inspectLoaderRecords(wrapping, addressLimit: 4096))
+    XCTAssertNil(LoaderImportCursor(directory, section: wrapping))
+    XCTAssertNil(LoaderRuntimeCursor(directory, section: wrapping))
+  }
+
   func testPlainRelocationsAndBindingsRejectAliasedInputs() throws {
     let text = recordText(Array("symbol".utf8))
     var records = Records()
@@ -570,14 +578,14 @@ final class LoaderRecordTests: XCTestCase {
 
   func testApplyPlainRuntimeBindingsRequiresMatchingResolvedIdentifiers() throws {
     var records = Records()
-    records.tables = [[], [], [], le(0, 8) + le(7, 2) + le(8, 8) + le(19, 2),
+    records.tables = [[], [], [], le(0, 8) + le(7, 2) + le(8, 8) + le(32, 2),
       [], [], le(0, 4), []]
     records.counts = [0, 0, 0, 2, 0, 0, 1, 0]
     let section = records.serialized()
     let directory = try XCTUnwrap(readRecords(section))
     let bindings = [
       ResolvedRuntimeBinding(identifier: 7, address: 0x1234),
-      ResolvedRuntimeBinding(identifier: 19, address: 0x5678),
+      ResolvedRuntimeBinding(identifier: 32, address: 0x5678),
     ]
     var memory = [UInt8](repeating: 0xa5, count: 16)
     func apply(_ machine: UInt16, _ resolved: [ResolvedRuntimeBinding]) -> Bool {
@@ -600,8 +608,17 @@ final class LoaderRecordTests: XCTestCase {
     XCTAssertFalse(apply(0, bindings))
     XCTAssertFalse(apply(ElfMachine.x64, [bindings[0]]))
     XCTAssertFalse(apply(ElfMachine.x64, [
-      bindings[0], ResolvedRuntimeBinding(identifier: 20, address: 0x5678),
+      bindings[0], ResolvedRuntimeBinding(identifier: 33, address: 0x5678),
     ]))
+    XCTAssertFalse(knownRuntimeIdentifier(0x13))
+    XCTAssertFalse(knownRuntimeIdentifier(0x016f))
+    XCTAssertTrue(knownRuntimeIdentifier(0x0170))
+    XCTAssertTrue(knownRuntimeIdentifier(0x0182))
+    XCTAssertFalse(knownRuntimeIdentifier(0x0183))
+    XCTAssertFalse(knownRuntimeIdentifier(0x0803))
+    XCTAssertTrue(knownRuntimeIdentifier(0x0802))
+    XCTAssertTrue(knownRuntimeIdentifier(0x0862))
+    XCTAssertFalse(knownRuntimeIdentifier(0x0863))
     XCTAssertEqual(memory, before)
     var small = [UInt8](repeating: 0xa5, count: 8)
     XCTAssertFalse(section.withUnsafeBytes { bytes in
@@ -1660,5 +1677,77 @@ final class LoaderRecordTests: XCTestCase {
       f.tables[7] = le(0, 8) + recordText(invalid)
       XCTAssertNil(readRecords(f.serialized()))
     }
+  }
+}
+
+final class RelocationWriteSetTests: XCTestCase {
+  private func separatedRecords() -> Records {
+    var records = Records()
+    let tag = le(0x1234_5678, 4)
+    let text = recordText([0x41])
+    let uuid = [UInt8](repeating: 1, count: 16)
+    let candidate = le(32, 8) + le(0, 2)
+    records.tables = [
+      le(0, 8),
+      le(8, 8) + tag,
+      le(16, 8) + [0, 0] + uuid + tag + text + text,
+      le(24, 8) + le(7, 2),
+      le(32, 8) + tag + le(1, 2) + candidate,
+      le(40, 8) + le(0, 8),
+      le(0, 4),
+      le(48, 8) + text,
+    ]
+    records.counts = [1, 1, 1, 1, 1, 1, 1, 1]
+    return records
+  }
+
+  private func validate(_ records: Records, scratchCount: Int = 16) -> Bool {
+    let section = records.serialized()
+    guard let directory = readRecords(section) else { return false }
+    var storage = [LoaderWriteDestination](
+      repeating: LoaderWriteDestination(start: 0, bytes: 0), count: scratchCount)
+    return section.withUnsafeBytes { bytes in
+      storage.withUnsafeMutableBufferPointer {
+        validateLoaderWriteSet(directory, section: bytes, imageSize: 4096, scratch: $0)
+      }
+    }
+  }
+
+  func testWriteSetAcceptsExactlyDisjointDestinations() throws {
+    let records = separatedRecords()
+    let section = records.serialized()
+    let directory = try XCTUnwrap(readRecords(section))
+    let count = try section.withUnsafeBytes {
+      try XCTUnwrap(loaderWriteSetEntryCount(directory, section: $0, imageSize: 4096))
+    }
+    XCTAssertEqual(count, 7)
+    XCTAssertTrue(validate(records, scratchCount: count))
+    XCTAssertFalse(validate(records, scratchCount: count - 1))
+  }
+
+  func testWriteSetRejectsSlotAndFeatureByteOverlap() {
+    var duplicate = separatedRecords()
+    duplicate.tables[1] = le(0, 8) + le(0x1234_5678, 4)
+    XCTAssertFalse(validate(duplicate))
+
+    var feature = separatedRecords()
+    feature.tables[7] = le(1, 8) + recordText([0x41])
+    XCTAssertFalse(validate(feature))
+
+    var adjacent = separatedRecords()
+    adjacent.tables[7] = le(47, 8) + recordText([0x41])
+    XCTAssertFalse(validate(adjacent))
+    adjacent.tables[7] = le(48, 8) + recordText([0x41])
+    XCTAssertTrue(validate(adjacent))
+  }
+
+  func testDispatchFieldReferenceIsNotAWriteButFieldDestinationIs() {
+    var records = separatedRecords()
+    records.tables.append(le(56, 8) + le(32, 8))
+    records.counts.append(1)
+    XCTAssertTrue(validate(records, scratchCount: 8))
+
+    records.tables[8] = le(32, 8) + le(32, 8)
+    XCTAssertFalse(validate(records, scratchCount: 8))
   }
 }

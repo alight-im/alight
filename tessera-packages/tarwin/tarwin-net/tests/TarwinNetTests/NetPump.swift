@@ -486,6 +486,117 @@ final class NetPumpUdpTests: XCTestCase {
     XCTAssertEqual(sink.packets[1].notBefore, 201)
   }
 
+  func testInputWireAdmitsValidUdpAndDropsCorrupt() {
+    let pump = NetPump(capacity: 4)
+    let box = mailbox()
+    pump.addMailbox(box)
+    let inbound = UdpRoute(
+      family: .v4, source: peer, destination: local, sourcePort: 0x1234, destinationPort: 9,
+      hops: 64, mtu: 1500)
+    guard case .packet(let ip) = udpOutput(inbound, [9, 9, 9]) else { return XCTFail() }
+    let sink0 = BoxSink()
+    let result = pump.inputWire(
+      ip, interface: 5, epoch: 1, mtu: 1500, at: 21,
+      permit: { _ in true }, initial: { (77, nil) }, canPromote: { true },
+      accept: { _, _ in }, datagramPermit: { _, _, _ in true }, publish: { e in sink0.publish(e) })
+    guard case .datagram(let admission) = result else {
+      return XCTFail("wire input \(result)")
+    }
+    XCTAssertEqual(admission, .queued)
+    XCTAssertEqual(box.count, 1)
+    var corrupt = ip
+    corrupt[26] ^= 0xff
+    let sink1 = BoxSink()
+    let drop = pump.inputWire(
+      corrupt, interface: 5, epoch: 1, mtu: 1500, at: 22,
+      permit: { _ in true }, initial: { (77, nil) }, canPromote: { true },
+      accept: { _, _ in }, datagramPermit: { _, _, _ in true }, publish: { e in sink1.publish(e) })
+    // The codec rejects checksum failure structurally: no mailbox admits
+    // it, and no port-unreachable is generated because the header itself
+    // does not decode — the wire result is silent discard.
+    XCTAssertEqual(drop, .datagram(.ignored))
+    XCTAssertEqual(box.count, 1)  // unchanged: only the valid datagram
+    // A driver-validated frame skips the software check.
+    let sink = BoxSink()
+    let skip = pump.inputWire(
+      corrupt, interface: 5, epoch: 1, mtu: 1500, at: 23,
+      permit: { _ in true }, initial: { (77, nil) }, canPromote: { true },
+      accept: { _, _ in }, datagramPermit: { _, _, _ in true },
+      publish: { e in sink.publish(e) }, checksumValidated: true)
+    guard case .datagram = skip else { return XCTFail("offload skip \(skip)") }
+  }
+
+  func testPingRoundTripThroughLoopbackInput() {
+    let pump = NetPump(capacity: 4)
+    let sink = BoxSink()
+    let sequence = pump.ping(
+      source: [10, 0, 0, 1], destination: [10, 0, 0, 2], body: [1, 2, 3], at: 1_000,
+      publish: { e in sink.publish(e) })
+    XCTAssertNotNil(sequence)
+    XCTAssertEqual(sink.packets.count, 1)
+    let request = sink.packets[0].bytes
+    // The request is a complete v4 echo-request packet.
+    XCTAssertEqual(request[0], 0x45)
+    XCTAssertEqual(request[9], 1)
+    XCTAssertEqual(request[20], 8)
+    // Looping the request back as input answers it one-for-one.
+    let answerSink = BoxSink()
+    _ = pump.inputWire(
+      request, interface: 5, epoch: 1, mtu: 1500, at: 2_000,
+      permit: { _ in true }, initial: { (77, nil) }, canPromote: { true },
+      accept: { _, _ in }, datagramPermit: { _, _, _ in true },
+      publish: { e in answerSink.publish(e) })
+    XCTAssertEqual(answerSink.packets.count, 1)
+    let reply = answerSink.packets[0].bytes
+    XCTAssertEqual(reply[20], 0)  // echo reply type
+    // The reply arrives from the pinged address: swap it back so the
+    // packet reads as a reply inbound to the pinger.
+    XCTAssertEqual(Array(reply[12..<16]), [10, 0, 0, 2])
+    // Feeding the reply into input completes the ping with its RTT.
+    let sink2 = BoxSink()
+    _ = pump.inputWire(
+      reply, interface: 5, epoch: 1, mtu: 1500, at: 3_500,
+      permit: { _ in true }, initial: { (77, nil) }, canPromote: { true },
+      accept: { _, _ in }, datagramPermit: { _, _, _ in true },
+      publish: { e in sink2.publish(e) })
+    XCTAssertEqual(
+      pump.drainPingResults(), [.reply(sequence: sequence!, roundTrip: 2_500)])
+    XCTAssertEqual(pump.drainPingResults(), [])
+  }
+
+  func testPingTimeoutSweeps() {
+    let pump = NetPump(capacity: 4)
+    let sink = BoxSink()
+    let sequence = pump.ping(
+      source: [10, 0, 0, 1], destination: [10, 0, 0, 2], at: 1_000,
+      publish: { e in sink.publish(e) })
+    XCTAssertNotNil(sequence)
+    pump.sweepPings(at: 1_000 + 2_999_999_999)
+    XCTAssertEqual(pump.drainPingResults(), [])
+    pump.sweepPings(at: 1_000 + 3_000_000_000)
+    XCTAssertEqual(pump.drainPingResults(), [.timeout(sequence: sequence!)])
+    // A late reply after timeout matches nothing and is silently dropped.
+    XCTAssertEqual(pump.drainPingResults(), [])
+  }
+
+  func testPingRejectsInvalidTuples() {
+    let pump = NetPump(capacity: 4)
+    let sink = BoxSink()
+    XCTAssertNil(
+      pump.ping(
+        source: [10, 0, 0, 1], destination: [255, 255, 255, 255], at: 0,
+        publish: { e in sink.publish(e) }))
+    XCTAssertNil(
+      pump.ping(
+        source: [10, 0, 0, 1], destination: [224, 0, 0, 1], at: 0,
+        publish: { e in sink.publish(e) }))
+    XCTAssertNil(
+      pump.ping(
+        source: [10, 0, 0, 1], destination: [10, 0, 0, 2, 9], at: 0,
+        publish: { e in sink.publish(e) }))
+    XCTAssertEqual(sink.packets.count, 0)
+  }
+
   func testInputDemuxReachesRegisteredMailbox() {
     let pump = NetPump(capacity: 4)
     let box = mailbox()

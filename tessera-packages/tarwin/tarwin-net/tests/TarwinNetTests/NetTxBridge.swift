@@ -1,3 +1,4 @@
+import TarwinNetWire
 import XCTest
 @testable import TarwinNet
 
@@ -274,6 +275,66 @@ final class NetTxBridgeZeroCopyTests: XCTestCase {
       XCTFail("release must not fire for a packet never enqueued")
     })
   }
+
+  func testScatterPacketDrainsAsVectorsWithoutPayloadAccess() {
+    let b = bridge()
+    let packet = TxPacket(
+      process: 100, flow: 9, memory: 7, offset: 4096, bytes: 4096,
+      notBefore: 0, background: false, scatterVectors: 2)
+    var released: [(UInt64, TxDisposition)] = []
+    XCTAssertTrue(b.publishReferenced(packet, pin: 42) { pin, disposition in
+      released.append((pin, disposition))
+    })
+    let vectors = [
+      NetDmaVector(address: 0x1000, bytes: 2048),
+      NetDmaVector(address: 0x4000, bytes: 2048),
+    ]
+    var transmitted: [[NetDmaVector]] = []
+    var flow: UInt64 = 0
+    let sent = b.drainScatter(at: 0, congested: false, readVectors: { pin in
+      pin == 42 ? vectors : nil
+    }) { out, outFlow in
+      transmitted.append(out)
+      flow = outFlow
+      return true
+    }
+    XCTAssertEqual(sent, 1)
+    XCTAssertEqual(transmitted, [vectors])
+    XCTAssertEqual(flow, 9)
+    XCTAssertEqual(released.count, 1)
+  }
+
+  func testScatterVectorShapeMismatchStaysQueued() {
+    let b = bridge()
+    let packet = TxPacket(
+      process: 100, flow: 9, memory: 7, offset: 4096, bytes: 4096,
+      notBefore: 0, background: false, scatterVectors: 2)
+    XCTAssertTrue(b.publishReferenced(packet, pin: 42) { _, _ in })
+    let shortSum = [
+      NetDmaVector(address: 0x1000, bytes: 2048),
+      NetDmaVector(address: 0x4000, bytes: 2047),
+    ]
+    XCTAssertEqual(b.drainScatter(at: 0, congested: false, readVectors: { _ in shortSum }) { _, _ in
+      XCTFail("invalid scatter shape must not transmit")
+      return true
+    }, 0)
+    let wrongCount = [NetDmaVector(address: 0x1000, bytes: 4096)]
+    XCTAssertEqual(b.drainScatter(at: 0, congested: false, readVectors: { _ in wrongCount }) { _, _ in
+      XCTFail("invalid scatter shape must not transmit")
+      return true
+    }, 0)
+    // The contiguous-byte drain must never reinterpret a scatter packet as
+    // one payload range; it remains queued for the vector-list path.
+    let contiguous = UnsafeMutableRawBufferPointer.allocate(byteCount: 4096, alignment: 1)
+    defer { contiguous.deallocate() }
+    XCTAssertEqual(b.drain(at: 0, congested: false, read: { _ in
+      UnsafeRawBufferPointer(contiguous)
+    }) { _, _ in
+      XCTFail("scatter packets must not drain as contiguous bytes")
+      return true
+    }, 0)
+  }
+
 }
 
 // MARK: - pump composition integration
@@ -315,7 +376,7 @@ final class NetTxBridgePumpTests: XCTestCase {
       return true
     }
     // exactly one data segment; payload intact after the queue roundtrip
-    let dataFrames = wire.compactMap(tcpSegment).filter { !$0.payload.isEmpty }
+    let dataFrames = wire.compactMap { tcpSegment($0) }.filter { !$0.payload.isEmpty }
     XCTAssertEqual(dataFrames.count, 1)
     XCTAssertEqual(Array(dataFrames[0].payload), [UInt8](repeating: 5, count: 20))
   }

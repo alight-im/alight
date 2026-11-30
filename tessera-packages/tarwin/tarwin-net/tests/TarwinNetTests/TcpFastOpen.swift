@@ -190,6 +190,58 @@ final class TcpFastOpenHandshakeTests: XCTestCase {
     XCTAssertEqual(connection.state, .established)
   }
 
+  func testValidCookieAllowsServerDataBeforeFinalAck() {
+    let authority = authority()
+    var l = listener(authority)
+    let cookie = authority.issue(client: path().remote, at: 100)!
+    var emitted: [TcpSegment] = []
+    guard case .established(var connection) = input(
+      &l, syn(500, [1, 2, 3], cookie: cookie), emitted: &emitted)
+    else { return XCTFail() }
+
+    XCTAssertEqual(connection.write([9, 8][...], at: 101) { wire in
+      emitted.append(tcpSegment(wire)!)
+      return true
+    }, 2)
+    guard let data = emitted.last else { return XCTFail("no early server data") }
+    XCTAssertEqual(data.sequence, 78)
+    XCTAssertEqual(Array(data.payload), [9, 8])
+    XCTAssertEqual(data.flags & 0x3f, 0x18)
+    XCTAssertTrue(connection.outputStateAllowed)
+
+    // A client that has not yet received that data may still complete the
+    // handshake by acknowledging only the SYN. The data flight remains
+    // outstanding and retransmits under ordinary TCP reliability.
+    let completion = tcpSegment(wire(504, [], flags: 16, ack: 78))!
+    XCTAssertTrue(connection.input(completion, at: 102, admit: { _ in true }))
+    XCTAssertEqual(connection.state, .established)
+    guard let deadline = connection.nextDeadline else { return XCTFail("no data retransmission timer") }
+    XCTAssertTrue(connection.pump(at: deadline) { wire in
+      emitted.append(tcpSegment(wire)!)
+      return true
+    })
+    XCTAssertEqual(emitted.last.map { Array($0.payload) }, [9, 8])
+  }
+
+  func testValidCookieFinalAckCanSettleEarlyServerData() {
+    let authority = authority()
+    var l = listener(authority)
+    let cookie = authority.issue(client: path().remote, at: 100)!
+    var emitted: [TcpSegment] = []
+    guard case .established(var connection) = input(
+      &l, syn(500, [1, 2, 3], cookie: cookie), emitted: &emitted)
+    else { return XCTFail() }
+    XCTAssertEqual(connection.write([9, 8][...], at: 101) { wire in
+      emitted.append(tcpSegment(wire)!)
+      return true
+    }, 2)
+
+    let completion = tcpSegment(wire(504, [], flags: 16, ack: 80))!
+    XCTAssertTrue(connection.input(completion, at: 102, admit: { _ in true }))
+    XCTAssertEqual(connection.state, .established)
+    XCTAssertNil(connection.nextDeadline)
+  }
+
   func testInvalidOrAbsentCookieDropsSynDataForPostHandshakeRetransmission() {
     for useInvalidCookie in [false, true] {
       let authority = authority()
@@ -269,8 +321,8 @@ final class TcpFastOpenActiveTests: XCTestCase {
       initialSequence: 100, receiveBytes: 64)!
   }
 
-  private func synAck(_ ack: UInt32, cookie: [UInt8]? = nil) -> TcpSegment {
-    var options: [UInt8] = [2, 4, 0, 8, 4, 2, 1, 1]
+  private func synAck(_ ack: UInt32, cookie: [UInt8]? = nil, mss: UInt16 = 8) -> TcpSegment {
+    var options: [UInt8] = [2, 4, UInt8(mss >> 8), UInt8(truncatingIfNeeded: mss), 4, 2, 1, 1]
     if let cookie {
       options += [34, 18] + cookie + [0, 0]
     }
@@ -367,6 +419,34 @@ final class TcpFastOpenActiveTests: XCTestCase {
       })
     XCTAssertEqual(emitted.last?.sequence, 102)
     XCTAssertEqual(Array(emitted.last!.payload), [2, 3])
+  }
+
+  func testLargeUnacknowledgedSuffixSegmentsWithinServerMss() {
+    var c = connection()
+    var emitted: [TcpSegment] = []
+    let payload = (0..<536).map { UInt8(truncatingIfNeeded: $0) }
+    XCTAssertTrue(
+      c.connect(at: 0, fastOpen: .cookie(cookie), data: payload[...]) { bytes in
+        emitted.append(tcpSegment(bytes)!)
+        return true
+      })
+    XCTAssertEqual(emitted[0].payload.count, 536)
+
+    // The server advertises MSS 512 and acknowledges only the SYN. RFC 7413
+    // puts the unacknowledged suffix after SND.UNA in the first ACK; because
+    // that sequence range is already committed, segmentation continues into
+    // the following packet rather than waiting for loss recovery.
+    input(&c, synAck(101, mss: 512), at: 1)
+    emitted.removeAll()
+    XCTAssertTrue(
+      c.pump(at: 1) { bytes in
+        emitted.append(tcpSegment(bytes)!)
+        return true
+      })
+    let frames = emitted.filter { $0.flags & 0x3f == 0x18 }
+    XCTAssertEqual(frames.map { $0.sequence }, [101, 613])
+    XCTAssertEqual(frames.map { $0.payload.count }, [512, 24])
+    XCTAssertEqual(frames.last.map { Array($0.payload) }, Array(payload[512..<536]))
   }
 
   func testSynRetransmissionOmitsFastOpenButPreservesFallbackData() {

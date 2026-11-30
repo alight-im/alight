@@ -1,3 +1,4 @@
+import KCore
 import TarwinABI
 import TarwinObject
 import TarwinSyscall
@@ -51,11 +52,22 @@ public protocol MemoryCallContext: AnyObject {
   /// resource exhaustion or a pinned-frame clone exclusion, never silent
   /// aliasing or dropped compressed/swap references.
   func cloneMemoryObject(_ object: MemoryObjectHandle) -> MemoryObjectHandle?
+  /// Snapshot a page window, retaining compressed and swapped backing.
+  func sliceMemoryObjectCopyOnWrite(_ object: MemoryObjectHandle, offset: Int, count: Int) -> MemoryObjectHandle?
+  /// Resize using the composition's compressed, swap and pager ownership.
+  func resizeMemoryObject(_ object: MemoryObjectHandle, pages: Int) -> Bool
   /// Destroy an internally owned mapping object with the full compressed,
   /// swap and file-pager resource ownership of the memory composition. These
   /// objects have no user handle; false leaves the internal record live so a
   /// later serialized cleanup can retry rather than leaking it silently.
   func destroyMemoryObject(_ object: MemoryObjectHandle) -> Bool
+  /// Commit using the composition's backing providers where available.
+  /// Success guarantees that every page in the range is resident.
+  func commitMemoryObject(_ object: MemoryObjectHandle, pageRange: Range<Int>) -> Bool
+  /// Copy object bytes, restoring any backing owned by the composition.
+  func readMemoryObject(_ object: MemoryObjectHandle, offset: Int, into: UnsafeMutableRawBufferPointer) -> Bool
+  /// Copy into object bytes, restoring and privately materializing backing as needed.
+  func writeMemoryObject(_ object: MemoryObjectHandle, offset: Int, from: UnsafeRawBufferPointer) -> Bool
   /// Decommit with the composition's pager and backing ownership, when
   /// available. The composition must revoke published translations before
   /// releasing backing. A failure must not silently substitute file
@@ -70,13 +82,52 @@ public protocol MemoryCallContext: AnyObject {
   /// Check every process address space, not only the caller's, before
   /// truncating an object that may have been shared.
   func objectRangeIsMapped(_ object: MemoryObjectHandle, offset: UInt64, length: UInt64) -> Bool
+  /// Revoke every published caller translation in the exact page-aligned
+  /// range and complete the corresponding TLB shootdown before returning.
+  /// The implementation owns the architecture page-table edit and the
+  /// MemoryTranslationRevocation composition; this call surface never emits
+  /// ISA instructions. Returning false leaves metadata and backing ownership
+  /// unchanged. The default below is correct only for compositions such as
+  /// the hosted harness where no guest translations are ever published.
+  func revokeCallerTranslations(base: UInt64, size: UInt64) -> Bool
   /// The serialized memory composition state.
   var memory: MemoryComposition { get }
 }
 
 extension MemoryCallContext {
+  public func revokeCallerTranslations(base: UInt64, size: UInt64) -> Bool {
+    validExtent(base, length: size) && alignedTo(base, alignment: UInt64(memory.objects.pageSize))
+      && alignedTo(size, alignment: UInt64(memory.objects.pageSize))
+  }
+
+  public func resizeMemoryObject(_ object: MemoryObjectHandle, pages: Int) -> Bool {
+    memory.resizeObject(object, pages: pages)
+  }
+
+  public func sliceMemoryObjectCopyOnWrite(
+    _ object: MemoryObjectHandle, offset: Int, count: Int
+  ) -> MemoryObjectHandle? {
+    memory.sliceObjectCopyOnWrite(object, offset: offset, count: count)
+  }
+
+  public func commitMemoryObject(_ object: MemoryObjectHandle, pageRange: Range<Int>) -> Bool {
+    memory.commitObject(object, pageRange: pageRange)
+  }
+
+  public func readMemoryObject(
+    _ object: MemoryObjectHandle, offset: Int, into output: UnsafeMutableRawBufferPointer
+  ) -> Bool {
+    memory.readObject(object, offset: offset, into: output)
+  }
+
+  public func writeMemoryObject(
+    _ object: MemoryObjectHandle, offset: Int, from input: UnsafeRawBufferPointer
+  ) -> Bool {
+    memory.writeObject(object, offset: offset, from: input)
+  }
+
   public func decommitMemoryObject(_ object: MemoryObjectHandle, pageRange: Range<Int>) -> Bool {
-    memory.objects.decommit(object, pageRange: pageRange)
+    memory.decommitObject(object, pageRange: pageRange)
   }
 }
 
@@ -115,16 +166,19 @@ public final class MemoryComposition {
   }
 
   public let objects: MemoryObjectSpace
+  public let backingProviders: MemoryBackingProviders?
   private let bindings: UnsafeMutableBufferPointer<Binding>
   private let internalObjects: UnsafeMutableBufferPointer<InternalObject>
 
   public init(
     objects: consuming MemoryObjectSpace, bindings: UnsafeMutableBufferPointer<Binding>,
-    internalObjects: UnsafeMutableBufferPointer<InternalObject>
+    internalObjects: UnsafeMutableBufferPointer<InternalObject>,
+    backingProviders: MemoryBackingProviders? = nil
   ) {
     for i in bindings.indices { bindings[i] = Binding() }
     for i in internalObjects.indices { internalObjects[i] = InternalObject() }
     self.objects = objects
+    self.backingProviders = backingProviders
     self.bindings = bindings
     self.internalObjects = internalObjects
   }
@@ -625,7 +679,7 @@ public struct MemorySyncCalls<C: MemoryCallContext>: CallProvider {
         guard !busy, !self.context.memory.objects.sharedSliceBlocksResize(object, pages: Int(pages))
         else { return memoryCallError(22) }
       }
-      return self.context.memory.objects.resize(object, pages: Int(pages))
+      return self.context.resizeMemoryObject(object, pages: Int(pages))
         ? CallResult(status: 0) : memoryCallError(30)
     }
   }
@@ -655,7 +709,7 @@ public struct MemorySyncCalls<C: MemoryCallContext>: CallProvider {
       let child = options == 0
         ? self.context.memory.objects.sliceShared(
           parent, offset: Int(offset / pageSize), count: Int(length / pageSize))
-        : self.context.memory.objects.sliceCopyOnWrite(
+        : self.context.sliceMemoryObjectCopyOnWrite(
           parent, offset: Int(offset / pageSize), count: Int(length / pageSize))
       guard let child else {
         self.context.memory.cancelEmptyReservation(binding)
@@ -716,15 +770,15 @@ public struct MemorySyncCalls<C: MemoryCallContext>: CallProvider {
             return memoryCallError(1)
           }
           let written = bytes.withUnsafeBytes {
-            self.context.memory.objects.write(object, offset: objectOffset, from: $0)
+            self.context.writeMemoryObject(object, offset: objectOffset, from: $0)
           }
-          guard written else { return memoryCallError(6) }
+          guard written else { return memoryCallError(10) }
         } else {
           var bytes = [UInt8](repeating: 0, count: count)
           let read = bytes.withUnsafeMutableBytes {
-            self.context.memory.objects.read(object, offset: objectOffset, into: $0)
+            self.context.readMemoryObject(object, offset: objectOffset, into: $0)
           }
-          guard read else { return memoryCallError(6) }
+          guard read else { return memoryCallError(10) }
           guard self.context.copyOut(address: userAddress, bytes: bytes) else {
             return memoryCallError(1)
           }
@@ -1064,6 +1118,9 @@ public struct MemorySyncCalls<C: MemoryCallContext>: CallProvider {
         }
       }
     }
+    guard context.revokeCallerTranslations(base: base, size: length) else {
+      return memoryCallError(30)
+    }
     let unmapped = context.withCallerSpace { $0.unmapAndReleaseRange(base: base, size: length) }
     guard unmapped else { return memoryCallError(1) }
     for item in ordinaryBytes {
@@ -1126,6 +1183,9 @@ public struct MemorySyncCalls<C: MemoryCallContext>: CallProvider {
       }
     }
     if failure != 0 { return memoryCallError(failure) }
+    guard context.revokeCallerTranslations(base: base, size: length) else {
+      return memoryCallError(30)
+    }
     let changed = context.withCallerSpace {
       $0.protectRange(
         base: base, size: length, protection: protection,
@@ -1169,15 +1229,22 @@ public struct MemorySyncCalls<C: MemoryCallContext>: CallProvider {
           failure = 90
           return
         }
-        guard self.context.memory.objects.permitsWriting(object, pageRange: firstPage..<lastPage)
-        else {
-          failure = 4
-          return
+        if !commit {
+          guard self.context.memory.objects.permitsWriting(object, pageRange: firstPage..<lastPage)
+          else {
+            failure = 4
+            return
+          }
         }
         cursor = overlapEnd
       }
     }
     if failure != 0 { return memoryCallError(failure) }
+    if !commit {
+      guard context.revokeCallerTranslations(base: base, size: length) else {
+        return memoryCallError(30)
+      }
+    }
     context.withCallerSpace { space in
       var cursor = base
       while cursor < end && failure == 0 {
@@ -1191,11 +1258,11 @@ public struct MemorySyncCalls<C: MemoryCallContext>: CallProvider {
         let object = info.object
         let ok: Bool
         if commit {
-          ok = self.context.memory.objects.commit(object, pageRange: firstPage..<lastPage)
+          ok = self.context.commitMemoryObject(object, pageRange: firstPage..<lastPage)
         } else {
           ok = self.context.decommitMemoryObject(object, pageRange: firstPage..<lastPage)
         }
-        if !ok { failure = commit ? 30 : 1 }
+        if !ok { failure = commit ? 30 : 10 }
         cursor = overlapEnd
       }
     }
@@ -1294,6 +1361,8 @@ public struct MemorySyncCalls<C: MemoryCallContext>: CallProvider {
     return withMemory(words[0], need: TarwinRights.manage) { koid, object, _ in
       // Unmapping does not undo the first publication of the object.
       guard !self.context.memory.hasEverBeenMapped(koid) else { return memoryCallError(22) }
+      guard policy != 2 || self.context.memory.objects.isDeviceMemory(object)
+      else { return memoryCallError(23) }
       let cachePolicy: MemoryCachePolicy
       switch policy {
       case 0: cachePolicy = .writeBack

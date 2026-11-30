@@ -2,11 +2,31 @@
 public let imageWindow: Range<UInt64> = (1 << 32)..<(1 << 43)
 public let minimumImagePositions: UInt64 = 1 << 28
 
+/// An image reservation selected by `ImagePlacementSpace`.
+///
+/// The range is public for the process map owner. The machine, span and
+/// alignment remain implementation state so a caller outside the loader cannot
+/// fabricate a proof for an arbitrary base address.
+public struct ImagePlacementReservation {
+  public let range: Range<UInt64>
+  let machine: UInt16
+  let span: UInt64
+  let alignment: UInt64
+
+  init(range: Range<UInt64>, machine: UInt16, span: UInt64, alignment: UInt64) {
+    self.range = range
+    self.machine = machine
+    self.span = span
+    self.alignment = alignment
+  }
+}
+
 /// Borrows the complete, sorted image reservations under the process map
 /// lock. Do not mutate the snapshot between counting, selecting and commit.
 public struct ImagePlacementSpace {
   private let occupied: UnsafeBufferPointer<Range<UInt64>>
   private let extra: Range<UInt64>?
+  private let machine: UInt16
   private let span, alignment: UInt64
   public private(set) var positions: UInt64
 
@@ -30,6 +50,7 @@ public struct ImagePlacementSpace {
     }
     self.occupied = occupied
     self.extra = extra
+    self.machine = machine
     self.span = span
     self.alignment = alignment
     positions = 0
@@ -43,7 +64,7 @@ public struct ImagePlacementSpace {
 
   /// Returns nil only for insufficient positions or a rejected random word.
   /// In the latter case use a fresh CSPRNG draw, never increment the word.
-  public func reservation(randomWord: UInt64) -> Range<UInt64>? {
+  public func reservation(randomWord: UInt64) -> ImagePlacementReservation? {
     guard positions >= minimumImagePositions, randomWord >= (0 &- positions) % positions
     else { return nil }
     var rank = randomWord % positions
@@ -57,7 +78,9 @@ public struct ImagePlacementSpace {
       result = base..<base + span
       return false
     }
-    return result
+    guard let result else { return nil }
+    return ImagePlacementReservation(
+      range: result, machine: machine, span: span, alignment: alignment)
   }
 
   private func visit(_ run: (UInt64, UInt64) -> Bool) -> Bool {
@@ -84,4 +107,38 @@ public struct ImagePlacementSpace {
     }
     return gap(at, imageWindow.upperBound)
   }
+}
+
+/// Check that a placement proof matches this exact image reservation.
+///
+/// The span is the caller's reservation size. The selected alignment must be
+/// at least every PT_LOAD alignment; otherwise the uniformly chosen base does
+/// not satisfy the ELF congruence constraints when the bias is applied.
+func imagePlacementReservationMatches(
+  _ reservation: ImagePlacementReservation,
+  image: InspectedImage, file: UnsafeRawBufferPointer,
+  machine: UInt16, reservationBytes: Int
+) -> Bool {
+  guard reservationBytes > 0, reservation.machine == machine,
+    reservation.span == UInt64(reservationBytes),
+    reservation.range.upperBound - reservation.range.lowerBound == reservation.span,
+    file.count >= 64
+  else { return false }
+  let headers = image.programHeaders
+  guard headers.lowerBound >= 64, headers.upperBound <= file.count,
+    headers.count > 0, headers.count % 56 == 0
+  else { return false }
+  let reader = ELFReader(bytes: file)
+  var order = LoadOrder(afterLastPage: 0, seen: false)
+  for at in stride(from: headers.lowerBound, to: headers.upperBound, by: 56)
+  where reader.u32(at) == 1 {
+    let segment = LoadSegment(
+      fileOffset: reader.u64(at + 8), fileBytes: reader.u64(at + 32),
+      virtualAddress: reader.u64(at + 16), memoryBytes: reader.u64(at + 40),
+      alignment: reader.u64(at + 48), flags: reader.u32(at + 4))
+    guard segment.alignment <= reservation.alignment,
+      order.append(segment, machine, UInt64(file.count), UInt64(reservationBytes))
+    else { return false }
+  }
+  return order.seen
 }
