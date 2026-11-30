@@ -21,13 +21,9 @@ if [ -z "$compiler" ]; then
     echo "swiftc is required for the freestanding compile gate" >&2
     exit 2
 fi
-command -v nice >/dev/null 2>&1 || {
-    echo "nice is required for shared build machines" >&2
-    exit 2
-}
 . "$root/conformance/swiftq.sh"
 compile() {
-    nice -n 10 tarwin_conformance_swiftq "$compiler" "$@"
+    tarwin_conformance_swiftq "$compiler" "$@"
 }
 failures=
 for target in aarch64-none-none-elf x86_64-unknown-none-elf riscv64-none-none-eabi; do
