@@ -74,7 +74,9 @@ quiet-time policy across worker generations remains a composition concern.
    sending DATA_FIN, including after a lost third ACK; retransmitted
    SYN/ACKs also receive the unconfirmed MP_CAPABLE. Early server TFO
    output enters TCP before the final ACK with ordinary cumulative-ACK
-   retransmission semantics. Large TFO suffix segmentation remains open.
+   retransmission semantics. An unacknowledged active suffix continues
+   immediately in contiguous post-handshake segments; in multipath use
+   those fragments share one immutable MP_CAPABLE first-data mapping.
    MP_JOIN
    handshakes validate HMAC both directions on active and passive sides;
    a missing or invalid active SYN/ACK proof schedules a retryable
@@ -136,7 +138,10 @@ quiet-time policy across worker generations remains a composition concern.
    MPTCP-specific TCP reset and reinjection on surviving subflows.
    Session-mode checksum validation reassembles finite mappings spanning
    TCP segments before validating or exposing their bytes, including
-   fragments retained out-of-order by the TCP receive window.
+   fragments retained out-of-order by the TCP receive window. MP_CAPABLE
+   first-data mappings use the same spanning rule; ACK-only DSS does not
+   compete with a pending span, while identical immutable mapping repeats
+   remain tolerated retransmissions.
    A valid inbound MP_FASTCLOSE terminates the endpoint and schedules
    retryable TCP resets on the remaining subflows; outbound fast close uses
    option R with a retryable MP_FASTCLOSE RST on each active subflow.

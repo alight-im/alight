@@ -2461,6 +2461,85 @@ final class NetPumpMultipathFastOpenTests: XCTestCase {
     }
   }
 
+  func testLargeFastOpenSuffixSegmentsUnderOneImmutableMapping() {
+    let client = NetPump(capacity: 8)
+    let server = NetPump(capacity: 8)
+    client.automaticSessions = true
+    server.automaticSessions = true
+    let authority = TcpFastOpenCookieAuthority(lifetime: 10_000) {
+      ([UInt8](repeating: 7, count: 32), nil)
+    }!
+    let cookie = authority.issue(client: clientIp, at: 0)!
+    let listener = TcpListener(
+      serverEntitled: true, local: serverIp, port: 80, interface: 7, epoch: 9,
+      backlog: 4, receiveBytes: 65536,
+      fastOpen: nil, multipathKeys: { self.serverKey })!
+    _ = server.addListener(listener)
+    let clientPath = TcpPath(
+      local: clientIp, remote: serverIp, localPort: 5000, remotePort: 80, mtu: 1500)!
+    // A small server MSS forces the retained 536-byte suffix to continue in
+    // more than one post-handshake segment.
+    let serverPath = TcpPath(
+      local: serverIp, remote: clientIp, localPort: 80, remotePort: 5000, mtu: 600)!
+    let payload = (0..<536).map { UInt8(truncatingIfNeeded: $0) }
+    let connection = client.add(TcpConnection(
+      path: clientPath, initialSequence: 1000, receiveBytes: 65536,
+      multipathKey: clientKey, multipathRequireChecksum: true)!)!
+    let outbound = Sink(), replies = Sink()
+    XCTAssertTrue(client.connect(
+      connection, at: 0, fastOpen: .cookie(cookie), data: payload[...]
+    ) { outbound.publish($0) })
+    guard let syn = outbound.packets.first.flatMap({ tcpSegment($0.bytes) })
+    else { return XCTFail("missing SYN") }
+    outbound.packets.removeAll()
+    var peer: UInt64?
+    XCTAssertTrue(server.inputListening(
+      syn, path: serverPath, interface: 7, epoch: 9, at: 1, permit: { _ in true },
+      initial: { (7000, nil) }, canPromote: { true }, accept: { first, _ in peer = first },
+      publish: { replies.publish($0) }))
+    guard let synAck = replies.packets.first.flatMap({ tcpSegment($0.bytes) })
+    else { return XCTFail("missing SYN/ACK") }
+    XCTAssertEqual(synAck.ack, 1001)
+    replies.packets.removeAll()
+
+    XCTAssertTrue(client.input(synAck, at: 2))
+    guard client.sessionFor(connection: connection) != nil
+    else { return XCTFail("no client session") }
+    XCTAssertTrue(client.pump(connection, at: 3) { outbound.publish($0) })
+    let frames = outbound.packets.compactMap { tcpSegment($0.bytes) }.filter { !$0.payload.isEmpty }
+    XCTAssertGreaterThan(frames.count, 1)
+    XCTAssertEqual(frames.map(\.payload.count).reduce(0, +), 536)
+    XCTAssertEqual(frames.first?.sequence, 1001)
+    for pair in zip(frames, frames.dropFirst()) {
+      XCTAssertEqual(pair.1.sequence, pair.0.sequence &+ UInt32(pair.0.payload.count))
+    }
+    guard let first = frames.first,
+      let firstOption = first.options.multipath.first(where: { $0.subtype == 0 }),
+      let capable = MpCapable.decode(firstOption.body)
+    else { return XCTFail("first continuation segment lacks MP_CAPABLE") }
+    XCTAssertEqual(capable.dataLevelLength, 536)
+    XCTAssertEqual(
+      capable.dataChecksum,
+      mpDssChecksum(
+        dsn: mptcpIdsn(clientKey, sha256: TarwinNet.sha256) &+ 1,
+        subflowSequence: 1, dataLevelLength: 536, payload: payload))
+    for frame in frames.dropFirst() {
+      XCTAssertFalse(frame.options.multipath.contains { $0.subtype == 0 })
+    }
+
+    XCTAssertTrue(server.inputListening(
+      first, path: serverPath, interface: 7, epoch: 9, at: 5, permit: { _ in true },
+      initial: { (7000, nil) }, canPromote: { true }, accept: { first, _ in peer = first },
+      publish: { replies.publish($0) }))
+    // A retransmitted first fragment repeats the same immutable mapping
+    // while the span is pending; it must not look like a competing mapping.
+    XCTAssertTrue(server.input(first, at: 6))
+    for frame in frames.dropFirst() { XCTAssertTrue(server.input(frame, at: 6)) }
+    guard let serverConnection = peer, let session = server.sessionFor(connection: serverConnection)
+    else { return XCTFail("no server session") }
+    XCTAssertEqual(server.readSession(session, upTo: 600), payload)
+  }
+
   private func verifyFastOpen(accepted: Int, checksum: Bool, earlyRead: Int) {
     let client = NetPump(capacity: 8)
     let server = NetPump(capacity: 8)
