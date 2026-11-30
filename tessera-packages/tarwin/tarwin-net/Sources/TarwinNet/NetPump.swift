@@ -174,6 +174,11 @@ public final class NetPump {
       deadline = deadline.map { min($0, probe) } ?? probe
     }
     if let binding = connectionSession[id], let box = sessions[binding.session],
+      let failAck = box.pipe.failAckDeadline(binding.subflow)
+    {
+      deadline = deadline.map { min($0, failAck) } ?? failAck
+    }
+    if let binding = connectionSession[id], let box = sessions[binding.session],
       let retry = table.withConnection(id, { ($0.serviceClock, $0.writableBytes, $0.canQueuePersistByte) }),
       box.pipe.hasPendingService(binding.subflow, writableBytes: retry.1, canPersist: retry.2)
     {

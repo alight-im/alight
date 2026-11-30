@@ -1255,3 +1255,94 @@ private func withFileMemorySpace(
     }
   }
 }
+
+@Test func combinedBackingDecommitHandlesFileAndCompressedPages() {
+  withFileMemorySpace { space in
+    var pager = MockFilePager(fileBytes: [UInt8](repeating: 0x5a, count: 8192))
+    defer { pager.deallocateFrames() }
+    let pin: FilePagePin = { object, offset, validBytes, pageSize, write in
+      pager.pin(object: object, offset: offset, validBytes: validBytes, pageSize: pageSize, write: write)
+    }
+    let unpin: FilePageUnpin = { token, dirty in pager.unpin(token, dirty) }
+    let upgrade: FilePageUpgrade = { token in pager.upgrade(token) }
+    guard let file = space.create(kind: .file, pages: 2, fileObject: 7, fileSize: 8192) else {
+      Issue.record("file object")
+      return
+    }
+
+    var compressedBytes = [UInt8](repeating: 0, count: 4096)
+    var compressedSlots = [CompressedSlot](repeating: .init(), count: 2)
+    var swapSlots = [SwapSlot](repeating: SwapSlot(), count: 1)
+    let keyMemory = UnsafeMutablePointer<UInt8>.allocate(capacity: 32)
+    let nonceMemory = UnsafeMutablePointer<UInt8>.allocate(capacity: 24)
+    let scratchMemory = UnsafeMutablePointer<UInt8>.allocate(capacity: 4096)
+    let secondScratchMemory = UnsafeMutablePointer<UInt8>.allocate(capacity: 4096)
+    defer {
+      keyMemory.deallocate()
+      nonceMemory.deallocate()
+      scratchMemory.deallocate()
+      secondScratchMemory.deallocate()
+    }
+    let keyBuffer = UnsafeMutableBufferPointer(start: keyMemory, count: 32)
+    let nonceScratch = UnsafeMutableBufferPointer(start: nonceMemory, count: 24)
+    guard let swapKey = BootSwapKey(key: keyBuffer) else {
+      Issue.record("swap key")
+      return
+    }
+    compressedBytes.withUnsafeMutableBufferPointer { poolStorage in
+      compressedSlots.withUnsafeMutableBufferPointer { slotBuffer in
+        swapSlots.withUnsafeMutableBufferPointer { swapSlotBuffer in
+          guard var pool = CompressedSegment(identity: 78, storage: poolStorage, slots: slotBuffer)
+          else {
+            Issue.record("pool")
+            return
+          }
+          var ledger = SwapLedger(slots: swapSlotBuffer)
+          let scratch = UnsafeMutableBufferPointer(start: scratchMemory, count: 4096)
+          let secondScratch = UnsafeMutableBufferPointer(start: secondScratchMemory, count: 4096)
+
+          // A shared file object is decommitted through an exclusive pager
+          // lease: zeroes are written back before the file hole is restored.
+          let fileDecommit = space.decommit(
+            file, pageRange: 0..<2, compressedPool: &pool, swapLedger: &ledger,
+            pinFilePage: pin, unpinFilePage: unpin, upgradeFilePage: upgrade)
+          #expect(fileDecommit)
+          #expect(space.faultBacking(file, page: 0) == .file)
+          #expect(pager.fileBytes[0] == 0 && pager.fileBytes[4096] == 0)
+          #expect(pager.leases.isEmpty)
+
+          // A private file clone can contain compressed anonymous copy-on-write
+          // data next to file holes. The same composition path drops that
+          // compressed reference exactly once instead of choosing a pager-only
+          // decommit operation that cannot understand compression.
+          guard let clone = space.clone(file) else {
+            Issue.record("clone")
+            return
+          }
+          let writableFault = space.resolveFault(
+            clone, page: 0, writable: true, frameScratch: scratch,
+            compressedPool: &pool, ledger: &ledger, key: swapKey,
+            swapInput: { _ in nil }, compressedScratch: secondScratch,
+            nonceScratch: nonceScratch, pinFilePage: pin, unpinFilePage: unpin,
+            upgradeFilePage: upgrade)
+          var byte: UInt8 = 0x63
+          let written = withUnsafeBytes(of: &byte) {
+            space.write(clone, offset: 0, from: $0)
+          }
+          var table = TestTable()
+          let compressed = space.compressPage(
+            clone, page: 0, tagged: false, scratch: scratch, pool: &pool, table: &table)
+          let usedBefore = pool.usedBytes
+          let cloneDecommit = space.decommit(
+            clone, pageRange: 0..<1, compressedPool: &pool, swapLedger: &ledger,
+            pinFilePage: pin, unpinFilePage: unpin, upgradeFilePage: upgrade)
+          #expect(writableFault == .mapWritable && written && compressed)
+          #expect(usedBefore > 0 && cloneDecommit && pool.usedBytes == 0)
+          #expect(space.faultBacking(clone, page: 0) == .demandZero)
+          #expect(space.destroy(clone, compressedPool: &pool, swapLedger: &ledger, unpinFilePage: unpin))
+          #expect(space.destroy(file, compressedPool: &pool, swapLedger: &ledger, unpinFilePage: unpin))
+        }
+      }
+    }
+  }
+}
