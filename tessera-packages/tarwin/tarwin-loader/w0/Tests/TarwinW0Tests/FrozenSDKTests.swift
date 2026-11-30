@@ -84,6 +84,63 @@ final class FrozenSDKTests: XCTestCase {
     }
   }
 
+  func testRIDLBindingReportsExactLinkFailureCause() throws {
+    let base = try XCTUnwrap(Bundle.module.resourceURL).appendingPathComponent("InteropW1")
+    let archive = try Data(contentsOf: base.appendingPathComponent("TEST-ONLY.TIR"))
+    var hashes = [BlakeCv](
+      repeating: .init(w0: 0, w1: 0, w2: 0, w3: 0, w4: 0, w5: 0, w6: 0, w7: 0), count: 54)
+    let (processRange, libraryRange) = try archive.withUnsafeBytes { bytes in
+      try hashes.withUnsafeMutableBufferPointer { scratch in
+        (
+          try XCTUnwrap(member(bytes, "tessera.init", scratch)),
+          try XCTUnwrap(member(bytes, "LibTessera", scratch))
+        )
+      }
+    }
+    let process = Data(archive[processRange])
+    let library = Data(archive[libraryRange])
+    let uuid = withUnsafeBytes(of: UUID(uuidString: "ea5d84f9-32ca-1647-888d-f1c1d07d950f")!.uuid) {
+      Data($0)
+    }
+    let symbol = Data("_RIDL110LibTessera17tessera_test_openF_vea5d84f932ca1647".utf8)
+    let digest = Data(SHA256.hash(data: Data("function tessera_test_open() -> U32\n".utf8)))
+    uuid.withUnsafeBytes { id in
+      symbol.withUnsafeBytes { name in
+        digest.withUnsafeBytes { hash in
+          let contract = EarlyRIDLContract(
+            uuid: id, symbol: name, textSHA256: hash, typeTag: 0x5e57_0002)
+          process.withUnsafeBytes { executable in
+            library.withUnsafeBytes { framework in
+              hashes.withUnsafeMutableBufferPointer { scratch in
+                let result = earlyRIDLBinding(
+                  executable: executable, framework: framework, machine: ElfMachine.aarch64,
+                  addressLimit: 1 << 32, scratch: scratch, contract: contract)
+                guard case .bound(let binding) = result else {
+                  XCTFail("expected a bound RIDL import, got \(result)")
+                  return
+                }
+                XCTAssertEqual(binding.typeTag, contract.typeTag)
+                let wrong = EarlyRIDLContract(
+                  uuid: contract.uuid, symbol: contract.symbol, textSHA256: contract.textSHA256,
+                  typeTag: contract.typeTag ^ 1)
+                XCTAssertEqual(
+                  earlyRIDLBinding(
+                    executable: executable, framework: framework, machine: ElfMachine.aarch64,
+                    addressLimit: 1 << 32, scratch: scratch, contract: wrong), .linkFailure)
+                Data().withUnsafeBytes { empty in
+                  XCTAssertEqual(
+                    earlyRIDLBinding(
+                      executable: empty, framework: framework, machine: ElfMachine.aarch64,
+                      addressLimit: 1 << 32, scratch: scratch, contract: contract), .invalid)
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+
   // Optional producer cross-check only; do not sign, enroll or execute these files.
   func testUnsignedPairFromWriter() throws {
     let env = ProcessInfo.processInfo.environment
