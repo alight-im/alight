@@ -68,6 +68,17 @@ public struct BootstrapCPU: ~Copyable {
     }
   }
 
+  /// Exact storage stride of one thread slot for memory-ownership audit.
+  /// The type stays private; only its size crosses the module boundary.
+  public static var slotStorageBytes: Int { MemoryLayout<Slot>.stride }
+
+  /// Visit the thread id of every occupied slot exactly once for ownership
+  /// audit. A slot is occupied from create until remove, regardless of
+  /// whether the thread is ready, sleeping, suspended or migrating.
+  public func forEachOccupiedSlot(_ body: (UInt64) -> Void) {
+    for i in slots.indices where slots[i].state != .free { body(slots[i].id) }
+  }
+
   /// Instantaneous runnable load used only as a model-relative balancing
   /// tiebreak. Sleeping, suspended, receiving and donated-server slots are
   /// not independently runnable and therefore contribute nothing.

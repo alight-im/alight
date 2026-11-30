@@ -472,4 +472,44 @@ final class CertificateVerificationTests: XCTestCase {
     XCTAssertEqual(calls, 6)
   }
 
+  func testRejectsViolatedCAPathLengthConstraint() throws {
+    let rootURL = try XCTUnwrap(Bundle.module.resourceURL)
+    let chainData = try Data(contentsOf: rootURL.appendingPathComponent("MixedChain.json"))
+    let object = try XCTUnwrap(JSONSerialization.jsonObject(with: chainData) as? [String: [String]])
+    let edChain = try XCTUnwrap(object["ed25519"])
+    let rootText = try XCTUnwrap(edChain.last)
+    var rootDER = try XCTUnwrap(Data(base64Encoded: rootText))
+    let needle: [UInt8] = [0x30, 0x06, 0x01, 0x01, 0xff, 0x02, 0x01, 0x01]
+    var found: Int?
+    for i in 0...(rootDER.count - needle.count)
+    where Array(rootDER[i..<(i + needle.count)]) == needle {
+      found = i
+      break
+    }
+    rootDER[try XCTUnwrap(found) + 7] = 0
+    let original = String(decoding: chainData, as: UTF8.self)
+    let altered = original.replacingOccurrences(of: rootText, with: rootDER.base64EncodedString())
+    let bytes = Array(altered.utf8)
+    var edSubject = [UInt8](repeating: 0, count: bytes.count)
+    var mlSubject = [UInt8](repeating: 0, count: bytes.count)
+    var workA = [UInt8](repeating: 0, count: bytes.count)
+    var workB = [UInt8](repeating: 0, count: bytes.count)
+    let valid = bytes.withUnsafeBytes { chain in
+      edSubject.withUnsafeMutableBytes { ed in
+        mlSubject.withUnsafeMutableBytes { ml in
+          workA.withUnsafeMutableBytes { a in
+            workB.withUnsafeMutableBytes { b in
+              validateCertificateChainSignatures(
+                chain, ed25519LeafSubject: ed, mldsa65LeafSubject: ml,
+                workA: a, workB: b, at: 1_796_035_771
+              ) { _ in true }
+            }
+          }
+        }
+      }
+    }
+    XCTAssertFalse(valid)
+  }
+
+
 }
