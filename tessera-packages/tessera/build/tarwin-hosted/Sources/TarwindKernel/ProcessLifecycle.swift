@@ -1,5 +1,6 @@
 import TarwinMMHosted
 import TarwinObject
+import TarwinIPCChannels
 import TarwinObjectCalls
 import TarwinTaskTransport
 
@@ -20,6 +21,39 @@ extension KernelState {
     for thread in stops { exitThread(thread, code: code) }
     cleanupProcessIfReady(process)
     return true
+  }
+
+
+  /// Reconcile registered job objects at a serialized kernel boundary. A job
+  /// registration holds one kernel reference, so ordinary object destruction
+  /// cannot observe the last user handle by refcount alone. Queued IPC grants
+  /// are still user reachability for this purpose; kernel references are not.
+  /// Once no user handle remains, the close transition is one-way. Empty jobs
+  /// are removed from the tree and their registration reference released.
+  @discardableResult
+  func reconcileJobLifetimes() -> Bool {
+    var changed = false
+    var terminate: [ProcessKey] = []
+    for header in headers where header.pointee.kind == TarwinKind.job {
+      guard let key = jobTree.pointee.key(ofKoid: header.pointee.koid), key != jobTree.pointee.root
+      else { continue }
+      let inHandleTable = processes.values.contains {
+        $0.handleReader.containsObject(UnsafePointer(header))
+      }
+      var scannedPairs: [UnsafeMutablePointer<ChannelPair>] = []
+      for pair in channelObjects.values where !scannedPairs.contains(pair) { scannedPairs.append(pair) }
+      let inIPC = scannedPairs.contains { $0.pointee.containsObject(UnsafePointer(header)) }
+      guard !inHandleTable && !inIPC else { continue }
+      if jobTree.pointee.lastHandleClosed(key) {
+        jobTree.pointee.visitMembers(of: key) { terminate.append($0) }
+      }
+      if jobTree.pointee.remove(key) {
+        changed = true
+        if header.pointee.release() == .destroy { retired.append(UnsafePointer(header)) }
+      }
+    }
+    for member in terminate { stopProcessMember(member) }
+    return changed
   }
 
   func stopProcessMember(_ member: ProcessKey) {
