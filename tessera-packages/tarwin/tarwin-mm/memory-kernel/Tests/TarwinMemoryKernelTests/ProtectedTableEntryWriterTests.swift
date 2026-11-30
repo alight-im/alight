@@ -1,4 +1,5 @@
 import TarwinMemoryKernel
+import TarwinMM
 import TarwinSecurity
 import XCTest
 
@@ -163,5 +164,125 @@ final class ProtectedTableEntryWriterTests: XCTestCase {
     let aarch64 = RecordingGate(pageWordCount: 2048)
     XCTAssertNotNil(makeWriter(gate: aarch64, roles: roles, architecture: .aarch64))
     XCTAssertNil(makeWriter(gate: exact, roles: roles, architecture: .aarch64))
+  }
+}
+
+
+final class PhysicalPageRoleTests: XCTestCase {
+  private final class SpaceStorage {
+    var objects = [MemoryObjectRecord](repeating: MemoryObjectRecord(), count: 3)
+    var entries = [MemoryObjectPage](repeating: MemoryObjectPage(), count: 12)
+    var pages = [MemoryPageSlot](repeating: MemoryPageSlot(), count: 8)
+    var index = MemoryObjectSpaceIndex()
+    var reserve = [UInt64](repeating: 0, count: 1)
+    var physical = [UInt64](repeating: 0, count: 1)
+    let bytes: UnsafeMutableRawBufferPointer
+
+    init() {
+      bytes = .allocate(byteCount: 8 * 4096, alignment: 4096)
+      bytes.initializeMemory(as: UInt8.self, repeating: 0)
+      reserve[0] = UInt64(1) << 7
+      physical[0] = UInt64(1) << 6
+    }
+
+    deinit { bytes.deallocate() }
+
+    func withSpace<R>(_ body: (borrowing MemoryObjectSpace) -> R) -> R? {
+      objects.withUnsafeMutableBufferPointer { objectBuffer in
+        entries.withUnsafeMutableBufferPointer { entryBuffer in
+          pages.withUnsafeMutableBufferPointer { pageBuffer in
+            reserve.withUnsafeBufferPointer { reserveBuffer in
+              physical.withUnsafeBufferPointer { physicalBuffer in
+                guard let space = MemoryObjectSpace(
+                  objects: objectBuffer, entries: entryBuffer, pages: pageBuffer,
+                  bytes: bytes, index: &index, pageCapacity: 4, pageSize: 4096,
+                  contiguousReserve: reserveBuffer, physicalMemory: physicalBuffer)
+                else { return nil }
+                return body(space)
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+
+  func testResidentFrameRolesComeFromOwningMemoryObjects() {
+    let storage = SpaceStorage()
+    let outcome = storage.withSpace { space -> (Bool, Bool, Bool) in
+      guard let anonymous = space.create(kind: .anonymous, pages: 1),
+        let code = space.create(kind: .code, pages: 1)
+      else { return (false, false, false) }
+      var byte: UInt8 = 1
+      let wroteAnonymous = withUnsafeBytes(of: &byte) { space.write(anonymous, offset: 0, from: $0) }
+      let wroteCode = withUnsafeBytes(of: &byte) { space.write(code, offset: 0, from: $0) }
+      guard wroteAnonymous, wroteCode,
+        let anonymousFrame = space.translationFrame(anonymous, page: 0),
+        case .frame(let anon) = anonymousFrame.location,
+        let codeFrame = space.translationFrame(code, page: 0),
+        case .frame(let codePage) = codeFrame.location
+      else { return (false, false, false) }
+      let anonOwnership = space.residentFrameOwnership(anon)
+      let codeOwnership = space.residentFrameOwnership(codePage)
+      return (
+        anonOwnership?.kind == .anonymous,
+        codeOwnership?.kind == .code,
+        space.residentFrameOwnership(7) == nil)
+    }
+    XCTAssertEqual(outcome?.0, true)
+    XCTAssertEqual(outcome?.1, true)
+    XCTAssertEqual(outcome?.2, true)
+  }
+
+  func testOracleClassifiesTablesAndUniformlyOwnedLeavesAndFailsClosed() {
+    let storage = SpaceStorage()
+    let outcome = storage.withSpace { space -> (Bool, Bool, Bool, Bool) in
+      guard let object = space.create(kind: .anonymous, pages: 2) else {
+        return (false, false, false, false)
+      }
+      let bytes = [UInt8](repeating: 2, count: 8192)
+      let wrote = bytes.withUnsafeBytes { space.write(object, offset: 0, from: $0) }
+      guard wrote, let translation = space.translationFrame(object, page: 0),
+        case .frame(let first) = translation.location,
+        let secondTranslation = space.translationFrame(object, page: 1),
+        case .frame(let second) = secondTranslation.location,
+        second == first + 1
+      else { return (false, false, false, false) }
+      return withUnsafePointer(to: space) { pointer in
+        guard let roles = MemoryObjectPageRoles(
+          objects: pointer, frameBase: 0x1000_0000,
+          tableRegionBase: 0x2000_0000, tableRegionBytes: 0x4000)
+        else { return (false, false, false, false) }
+        let frame = 0x1000_0000 + UInt64(first) * 4096
+        return (
+          roles.pageRole(physicalAddress: 0x2000_0000, byteCount: 4096) == .pageTable,
+          roles.pageRole(physicalAddress: frame, byteCount: 4096) == .anonymous,
+          roles.pageRole(physicalAddress: frame, byteCount: 8192) == .anonymous,
+          roles.pageRole(physicalAddress: 0x1000_0000, byteCount: 4096) == nil
+        )
+      }
+    }
+    XCTAssertEqual(outcome?.0, true)
+    XCTAssertEqual(outcome?.1, true)
+    XCTAssertEqual(outcome?.2, true)
+    XCTAssertEqual(outcome?.3, true)
+  }
+
+  func testOracleRejectsOverlappingGeometryAndUnknownExtents() {
+    let storage = SpaceStorage()
+    let outcome = storage.withSpace { space -> Bool in
+      withUnsafePointer(to: space) { pointer in
+        guard MemoryObjectPageRoles(
+          objects: pointer, frameBase: 0x1000_0000,
+          tableRegionBase: 0x1000_1000, tableRegionBytes: 0x1000) == nil,
+          let roles = MemoryObjectPageRoles(
+            objects: pointer, frameBase: 0x1000_0000,
+            tableRegionBase: 0x2000_0000, tableRegionBytes: 0x1000)
+        else { return false }
+        return roles.pageRole(physicalAddress: 0x1000_0001, byteCount: 4096) == nil
+          && roles.pageRole(physicalAddress: 0x1800_0000, byteCount: 4096) == nil
+      }
+    }
+    XCTAssertEqual(outcome, true)
   }
 }
