@@ -163,13 +163,9 @@ private func pssDigest(
     let salt = soleChild(bytes, saltField),
     integerByte(bytes, salt, UInt8(digest.byteCount))
   else { return nil }
-  if afterSalt == end { return digest }
-  guard let (trailerField, afterTrailerField) = child(bytes, at: afterSalt, end: end),
-    trailerField.tag == 0xa3,
-    let trailer = soleChild(bytes, trailerField),
-    integerByte(bytes, trailer, 1), afterTrailerField == end
-  else { return nil }
-  return digest
+  // trailerField defaults to trailerBC (1); DER requires that default to be
+  // absent, and the TIR profile admits no other value.
+  return afterSalt == end ? digest : nil
 }
 
 /// Parse a certificate signature AlgorithmIdentifier under the exact TIR

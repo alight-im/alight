@@ -65,6 +65,24 @@ final class CertificateAlgorithmTests: XCTestCase {
   }
 
 
+  func testRejectsExplicitDefaultRSAPSSTrailerField() {
+    let (bytes, certificate) = certificate(leaf)
+    bytes.withUnsafeBytes { raw in
+      guard let certificate else { return XCTFail() }
+      var algorithm = Array(bytes[certificate.signatureAlgorithm])
+      algorithm.withUnsafeBytes {
+        guard case .rsaPSS(.sha256)? = chainSignatureAlgorithm($0, encoded: 0..<$0.count)
+        else { return XCTFail("unmutated RSA-PSS algorithm") }
+      }
+      algorithm[1] += 5
+      algorithm[14] += 5
+      algorithm += [0xa3, 0x03, 0x02, 0x01, 0x01]
+      algorithm.withUnsafeBytes {
+        XCTAssertNil(chainSignatureAlgorithm($0, encoded: 0..<$0.count))
+      }
+    }
+  }
+
   func testMLDSAPublicKeyAndIssuerCompatibility() {
     let (bytes, certificate) = certificate(qemuMLLeaf)
     bytes.withUnsafeBytes { raw in
