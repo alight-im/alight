@@ -31,10 +31,10 @@ sockets, no name lookups (addresses are numeric).
   looked up. IPv4 multicast is exactly 224/4 (240/4 is reserved), IPv6
   multicast is ff00::/8, and only 255.255.255.255 is limited broadcast — a
   directed broadcast cannot be recognized without interface-prefix state.
-  Multicast egress exposes Tarwin's endpoint controls: hop limit (default
-  1, with zero valid), loopback of the sender's own copy (default on) and
-  a numeric output interface index, independently of unicast TTL or hop
-  limit state.
+  Multicast egress exposes Tarwin's MulticastTtl and MulticastLoop
+  endpoint controls — hop limit default 1 with zero valid, sender-copy
+  loopback default on — plus the hosted numeric output-interface selection
+  needed to place host multicast egress without interface-name lookups.
 - Filtered peers are closed at `accept`, and UDP datagrams from denied
   sources are dropped unless the app sent to that peer first. A denied flow
   never reaches `socket()`.

@@ -127,6 +127,16 @@ private struct MulticastMembership: Hashable, Sendable {
   let interfaceIndex: UInt32
 }
 
+/// Fixed ancillary-data room for one datagram receive. Keeping it inline
+/// avoids a heap allocation on every datagram while giving the control
+/// header natural eight-byte alignment.
+private struct ControlStorage {
+  var words: (
+    UInt64, UInt64, UInt64, UInt64, UInt64, UInt64, UInt64, UInt64,
+    UInt64, UInt64, UInt64, UInt64, UInt64, UInt64, UInt64, UInt64
+  ) = (0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
+}
+
 public enum NetError: Error, Equatable {
   case denied(String), limit, closed, wouldBlock, host(Int32)
 }
@@ -471,12 +481,13 @@ public final class HostedSocketEndpoint: @unchecked Sendable {
     guard kind == .datagram, !isClosed else { throw NetError.closed }
     while true {
       var ss = sockaddr_storage()
-      var control = [UInt8](repeating: 0, count: 128)
-      let received: (bytes: Int, destination: NetAddress?) = withUnsafeMutablePointer(to: &ss) { storage in
-        storage.withMemoryRebound(to: sockaddr.self, capacity: 1) { source in
-          var iov = iovec(iov_base: buf.baseAddress, iov_len: buf.count)
-          return withUnsafeMutablePointer(to: &iov) { iovPointer in
-            control.withUnsafeMutableBytes { controlBytes in
+      var control = ControlStorage()
+      let received: (bytes: Int, destination: NetAddress?) = withUnsafeMutableBytes(of: &control) {
+        controlBytes in
+        withUnsafeMutablePointer(to: &ss) { storage in
+          storage.withMemoryRebound(to: sockaddr.self, capacity: 1) { source in
+            var iov = iovec(iov_base: buf.baseAddress, iov_len: buf.count)
+            return withUnsafeMutablePointer(to: &iov) { iovPointer in
               var message = msghdr(
                 msg_name: source,
                 msg_namelen: socklen_t(MemoryLayout<sockaddr_storage>.size),
