@@ -143,17 +143,19 @@ public struct X64FREDEventInfo: RawRepresentable, Equatable, Sendable {
 }
 
 /// IA32_FRED_CONFIG as Tarwin programs it. The low twelve bits are shared
-/// between control fields and the page-aligned entry point: bits [5:0] and
-/// bit 11 are reserved, bits [8:6] reserve redzone frames of 64 bytes, and
-/// bits [10:9] are the stack level of events that have no vector-specific
-/// level. The architectural user entry is the 4 KiB-aligned address in the
-/// upper bits; the kernel entry is exactly 256 bytes later.
+/// between control fields and the page-aligned entry point: bits [1:0] are
+/// the live current stack level, bit 3 requests the eight-byte shadow-stack
+/// decrement when delivery does not change stacks, bits [8:6] reserve
+/// redzone frames of 64 bytes, and bits [10:9] are the stack level of events
+/// that have no vector-specific level. Bit 2, bits [5:4] and bit 11 are
+/// reserved. The architectural user entry is the 4 KiB-aligned address in
+/// the upper bits; the kernel entry is exactly 256 bytes later.
 public struct X64FREDConfiguration: Equatable, Sendable {
   public let rawValue: UInt64
 
   @_semantics("tarwin.context.any")
   public init?(rawValue: UInt64, la57: Bool = false) {
-    guard rawValue & 0x83f == 0 else { return nil }
+    guard rawValue & 0x834 == 0 else { return nil }
     let entry = rawValue & ~UInt64(0xfff)
     guard entry != 0, x64CanonicalKernelAddress(entry, la57: la57),
       x64CanonicalKernelAddress(entry + 256, la57: la57)
@@ -180,6 +182,10 @@ public struct X64FREDConfiguration: Equatable, Sendable {
   public var userEntryPoint: UInt64 { rawValue & ~UInt64(0xfff) }
   @_semantics("tarwin.context.any")
   public var kernelEntryPoint: UInt64 { userEntryPoint + 256 }
+  @_semantics("tarwin.context.any")
+  public var currentStackLevel: UInt8 { UInt8(rawValue & 3) }
+  @_semantics("tarwin.context.any")
+  public var decrementsShadowStack: Bool { rawValue & 8 != 0 }
   @_semantics("tarwin.context.any")
   public var redzoneBytes: UInt64 { ((rawValue >> 6) & 7) * 64 }
   @_semantics("tarwin.context.any")
