@@ -54,21 +54,37 @@
           guard !applyX64Deadline(123, features: f, vector: 64, registers: &port) else { return false }
           writeDiagnostic("TARWIN-X64-DEADLINE-REFUSED\r\n", console: console, output: output)
         #endif
-        guard let admission = admitX64ProcessorEvidence(UnsafeBufferPointer(v)) else { return false }
-        #if TARBOOT_TEST_X64_REFUSAL
-          if !admission.shadowStack { writeDiagnostic("TARWIN-X64-MISSING-SHSTK\r\n",console:console,output:output) }
-          if !admission.indirectBranchTracking { writeDiagnostic("TARWIN-X64-MISSING-IBT\r\n",console:console,output:output) }
-          if !admission.vectorCarrylessMultiply { writeDiagnostic("TARWIN-X64-MISSING-VPCLMULQDQ\r\n",console:console,output:output) }
-          if !admission.invariantCounter { writeDiagnostic("TARWIN-X64-MISSING-INVTSC\r\n",console:console,output:output) }
-          if !admission.deadlineTimer { writeDiagnostic("TARWIN-X64-MISSING-TSC-DEADLINE\r\n",console:console,output:output) }
-          if !admission.supervisorMemoryProtections { writeDiagnostic("TARWIN-X64-MISSING-SUPERVISOR-PROTECTIONS\r\n",console:console,output:output) }
-          if !admission.virtualization { writeDiagnostic("TARWIN-X64-MISSING-VIRTUALIZATION\r\n",console:console,output:output) }
+        // The stage-0 primitive's fixed ABI is the older 36-word snapshot:
+        // CPUID rows through leaf 0x8000000a in words 0...31 and the two VMX
+        // capability words at 32/33. Tarboot admission's 44-word contract
+        // widened the snapshot with CPUID leaves 7:1 and 0x24:0 at words
+        // 32...39 and moved the VMX words to 40/41. Re-pack what this probe
+        // can prove instead of handing admission the wrong wire format. The
+        // two added rows remain zero evidence here, so the optional AVX10/APX
+        // closures are never manufactured; they are not mandatory x64 boot
+        // evidence.
+        var widened = InlineArray<44, UInt64>(repeating: 0)
+        return withUnsafeMutableBytes(of: &widened) { wideRaw in
+          let wide = wideRaw.bindMemory(to: UInt64.self)
+          for index in 0..<32 { wide[index] = v[index] }
+          wide[40] = v[32]
+          wide[41] = v[33]
+          guard let admission = admitX64ProcessorEvidence(UnsafeBufferPointer(wide)) else { return false }
+          #if TARBOOT_TEST_X64_REFUSAL
+            if !admission.shadowStack { writeDiagnostic("TARWIN-X64-MISSING-SHSTK\r\n",console:console,output:output) }
+            if !admission.indirectBranchTracking { writeDiagnostic("TARWIN-X64-MISSING-IBT\r\n",console:console,output:output) }
+            if !admission.vectorCarrylessMultiply { writeDiagnostic("TARWIN-X64-MISSING-VPCLMULQDQ\r\n",console:console,output:output) }
+            if !admission.invariantCounter { writeDiagnostic("TARWIN-X64-MISSING-INVTSC\r\n",console:console,output:output) }
+            if !admission.deadlineTimer { writeDiagnostic("TARWIN-X64-MISSING-TSC-DEADLINE\r\n",console:console,output:output) }
+            if !admission.supervisorMemoryProtections { writeDiagnostic("TARWIN-X64-MISSING-SUPERVISOR-PROTECTIONS\r\n",console:console,output:output) }
+            if !admission.virtualization { writeDiagnostic("TARWIN-X64-MISSING-VIRTUALIZATION\r\n",console:console,output:output) }
+            if !admission.mandatory { writeDiagnostic("TARWIN-B0004\r\n",console:console,output:output) }
+            return admission.mandatory
+          #else
           if !admission.mandatory { writeDiagnostic("TARWIN-B0004\r\n",console:console,output:output) }
           return admission.mandatory
-        #else
-        if !admission.mandatory { writeDiagnostic("TARWIN-B0004\r\n",console:console,output:output) }
-        return admission.mandatory
-        #endif
+          #endif
+        }
       #else
         guard v[0] == 0, v[1] >= 2, v[8] == 0, v[9] != 0 else { return false }
         writeDiagnostic("TARWIN-CPU-SBI-SNAPSHOT\r\n", console: console, output: output)
