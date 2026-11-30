@@ -16,6 +16,9 @@ public API.
   `openSystem` mounts the signed system volume read-only through
   `mountSystem(bootSetRoot:measure:)` and fails closed. Each live volume
   has its own 4096-byte scratch page, and `withVolume` serializes access.
+  TRFS's advisory discards, including the once-a-boot swap-extent discard,
+  reach the file-backed block device rather than stopping at the media
+  adapter.
 - `TarwinHostFolder`: a Mac folder the user picked, served as an A.5
   (`TarwinFsWire`) volume. `HostFolderGrant` keeps the picker's
   security-scoped bookmark; `HostFolderVolume` walks every path from the
