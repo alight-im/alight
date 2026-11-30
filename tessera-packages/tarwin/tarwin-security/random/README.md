@@ -4,7 +4,10 @@
 collected 32-byte checked hardware sample, policy and current epoch with
 domain-separated BLAKE3 derive_key. Its ChaCha20 generator uses a fresh key
 for each block: the first half replaces the key, only the second supplies
-output. Do not copy generator storage, log seeds or expose its state.
+output. The output is the continuous concatenation of those second halves, so
+a partially consumed block is kept until its remaining bytes are delivered;
+output never depends on how callers split their fills. Do not copy generator
+storage, log seeds or expose its state.
 
 The platform serializes all access, calls `reseed` with new checked samples
 throughout operation (before the per-sample budget of 32,768 output blocks
