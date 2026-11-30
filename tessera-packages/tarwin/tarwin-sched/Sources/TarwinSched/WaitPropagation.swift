@@ -73,6 +73,12 @@ public struct WaitPropagation: ~Copyable {
     return false
   }
 
+  /// Visit each active edge's waiter exactly once for ownership audit. The
+  /// graph invariant already guarantees at most one active edge per waiter.
+  public func forEachActiveWaiter(_ body: (UInt64) -> Void) {
+    for i in edges.indices where edges[i].active { body(edges[i].waiter) }
+  }
+
   public func end(
     _ channel: WaitPropagationChannel, waiter: UInt64, owner: UInt64
   ) -> Bool {

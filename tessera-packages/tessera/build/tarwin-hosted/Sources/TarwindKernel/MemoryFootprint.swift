@@ -3,6 +3,7 @@ import TarwinIPCChannels
 import TarwinIPCObservers
 import TarwinMM
 import TarwinObject
+import TarwinSched
 
 extension KernelState {
   private func addFootprintBytes(_ bytes: UInt64, to total: inout UInt64) {
@@ -340,8 +341,28 @@ extension KernelState {
     return totals
   }
 
+  /// Active wait-donation edge storage belongs to the process executing the
+  /// waiting thread. The donation target may live in another process, but it
+  /// neither allocates nor controls the waiter-side edge slot.
+  func waitPropagationMetadataFootprints() -> [TarwindProcessID: UInt64] {
+    var totals: [TarwindProcessID: UInt64] = [:]
+    waitPropagation.forEachActiveWaiter { waiter in
+      guard let registration = threadObjects[waiter], processes[registration.process] != nil
+      else { return }
+      var total = totals[registration.process] ?? 0
+      addFootprintBytes(UInt64(MemoryLayout<WaitPropagationSlot>.stride), to: &total)
+      totals[registration.process] = total
+    }
+    return totals
+  }
+
   func fixedMetadataFootprints() -> [TarwindProcessID: UInt64] {
     var totals = handleMetadataFootprints()
+    for (process, bytes) in waitPropagationMetadataFootprints() {
+      var total = totals[process] ?? 0
+      addFootprintBytes(bytes, to: &total)
+      totals[process] = total
+    }
     for (process, bytes) in threadMetadataFootprints() {
       var total = totals[process] ?? 0
       addFootprintBytes(bytes, to: &total)
