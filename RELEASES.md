@@ -165,7 +165,14 @@ The dependency boundary currently keeps Cairn out of the Linux build and
 binary-artifact matrices even though its source is published, and the
 release planner refuses a tagged Cairn release for the same reason. No
 current Cairn binary is published by the mirror until its public dependency
-split is complete.
+split is complete. Two more published packages sit outside the buildable
+closure for the same reason: the Tessera system-build preflight checks under
+`tessera-packages/tessera/build/` (`tarwin-profile` and `tarwin-stage0`) are
+macOS host tools that compile against the Swift compiler toolchain the
+mirror does not publish, so closure filtering omits them from every Linux
+matrix and reports the omission rather than failing. Their omission is a
+mirror boundary verdict, not a broken export: every other local dependency
+of theirs resolves inside the fully mirrored `tessera-packages` tree.
 
 The high-frequency workflow runs on main pushes, pull requests, manual
 dispatches and a weekly schedule. Push and pull-request runs use the event
