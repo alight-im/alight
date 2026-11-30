@@ -10,6 +10,11 @@ public enum X64TrapLayout {
   public static let error = 160, vector = 168, cr2 = 176, fromUser = 184
   public static let fred = 192, fredEventInfo = 200, fredEventData = 208
   public static let fredCS = 216
+  /// IA32_U_CET and IA32_PL3_SSP captured from a ring-3 entry and restored
+  /// before that thread returns to ring three. They occupy the otherwise
+  /// reserved words between the architectural event evidence and the aligned
+  /// XSAVE image, so the frame allocation and alignment contract are unchanged.
+  public static let userCET = 224, userSSP = 232
   public static let xsave = 256
   public static let xsaveBytes = 1024
   public static let iretTail = 1280
@@ -129,6 +134,49 @@ public struct X64TrapFrame: ~Copyable {
   public var fredCS: X64FREDCS? {
     guard usesFRED else { return nil }
     return X64FREDCS(rawValue: loadWord(X64TrapLayout.fredCS))
+  }
+
+  /// The IA32_U_CET control word captured at this user entry, or nil for a
+  /// kernel entry. On a machine where CR4.CET was active the assembly captured
+  /// it before dispatch, making it thread state across sleeps and CPU migration.
+  @_semantics("tarwin.context.any")
+  public var userControlFlow: UInt64? {
+    isUserException ? loadWord(X64TrapLayout.userCET) : nil
+  }
+
+  /// The IA32_PL3_SSP user shadow-stack pointer captured at this user entry,
+  /// or nil for a kernel entry. The value is architectural thread state, not
+  /// proof that its address is currently mapped or owned by the thread.
+  @_semantics("tarwin.context.any")
+  public var userShadowStackPointer: UInt64? {
+    isUserException ? loadWord(X64TrapLayout.userSSP) : nil
+  }
+
+  /// Whether the two captured control-flow words have the architectural and
+  /// Tarwin policy shape required for a ring-3 return. Memory ownership and
+  /// the shadow-stack page encoding remain composition obligations.
+  @_semantics("tarwin.context.any")
+  public func validUserControlFlow(la57: Bool) -> Bool {
+    guard let control = userControlFlow, let pointer = userShadowStackPointer else { return false }
+    return x64ValidUserControlFlowState(control: control, shadowStackPointer: pointer, la57: la57)
+  }
+
+  /// Replace the stopped user frame's control-flow state. This is deliberately
+  /// narrower than a raw frame write: reserved bits and the architectural
+  /// WRSS/legacy-interworking/NOTRACK bypasses are refused, as are null,
+  /// misaligned, kernel-half and noncanonical shadow-stack pointers.
+  @discardableResult
+  @_semantics("tarwin.context.any")
+  public mutating func setUserControlFlow(
+    control: UInt64, shadowStackPointer: UInt64, la57: Bool
+  ) -> Bool {
+    guard isUserException,
+      x64ValidUserControlFlowState(
+        control: control, shadowStackPointer: shadowStackPointer, la57: la57)
+    else { return false }
+    storeWord(X64TrapLayout.userCET, control)
+    storeWord(X64TrapLayout.userSSP, shadowStackPointer)
+    return true
   }
 
   /// Update the four syscall result registers exactly as §10.2 requires:
