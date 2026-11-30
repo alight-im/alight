@@ -56,6 +56,22 @@ public func derBytesEqual(
   return true
 }
 
+private func validCertificateSerialNumber(
+  _ bytes: UnsafeRawBufferPointer, _ content: Range<Int>
+) -> Bool {
+  guard content.count >= 1, content.count <= 20, content.upperBound <= bytes.count else {
+    return false
+  }
+  let first = bytes[content.lowerBound]
+  guard first & 0x80 == 0 else { return false }
+  if first == 0 {
+    guard content.count > 1 else { return false }
+    guard bytes[content.lowerBound + 1] & 0x80 != 0 else { return false }
+  }
+  for i in content where bytes[i] != 0 { return true }
+  return false
+}
+
 /// The X.509 certificate fields needed by TIR chain validation. This is strict
 /// structural DER evidence only; it does not verify any signature or trust.
 /// Parsing borrows the input and allocates no storage.
@@ -103,7 +119,7 @@ public struct X509Certificate {
     }
     guard let version = read(0xa0), let versionValue = exactlyOneChild(version, 0x02),
       versionValue.content.count == 1, bytes[versionValue.content.lowerBound] == 2,
-      read(0x02) != nil,
+      let serial = read(0x02), validCertificateSerialNumber(bytes, serial.content),
       let innerAlgorithm = read(0x30),
       derBytesEqual(bytes, innerAlgorithm.encoded, outerAlgorithm.encoded),
       let issuer = read(0x30),
