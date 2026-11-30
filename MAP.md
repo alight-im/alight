@@ -21,7 +21,17 @@ Files at the top:
   the Linux matrix. Only a package whose transitive local dependency closure
   is present in the mirror enters that matrix; one outside the closure is
   omitted and reported in the run summary rather than failing later in
-  SwiftPM resolution. A manual or weekly scheduled run has no event base and
+  SwiftPM resolution. Build and release-binary legs restore SwiftPM object
+  caches keyed by toolchain, purpose, architecture and a fingerprint of the
+  package's local dependency closure. An unchanged input reuses its newest
+  generation without saving a duplicate; a changed input may seed from the
+  newest generation for the same package and toolchain. When external
+  dependency resolution is not pinned in the checkout, or a manifest
+  interpolates a local dependency path the static graph cannot fingerprint,
+  same-input reuse is disabled so an invisible input cannot hide in the cache.
+  Cache restore and save failures never decide the push's verdict, and a compile
+  failure with incremental-cache corruption signatures is rebuilt once from
+  a clean tree. A manual or weekly scheduled run has no event base and
   therefore detects every package, giving environmental drift in otherwise
   undisturbed packages a full-matrix verdict that belongs to no push wherever
   their dependency closure is mirrored. Runs upload the dirty registered
