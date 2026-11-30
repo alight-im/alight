@@ -202,10 +202,12 @@ extension KernelState {
   /// MemoryFootprint.swift; object length is never backing.
   func synchronizeFootprint(
     _ record: KernelProcess, memoryObjects: [TarwindProcessID: UInt64]? = nil,
-    ipcBuffers: [TarwindProcessID: UInt64]? = nil
+    ipcBuffers: [TarwindProcessID: UInt64]? = nil,
+    fixedMetadata: [TarwindProcessID: UInt64]? = nil
   ) {
     let exactFootprint = exactFootprint(
-      of: record, memoryObjects: memoryObjects, ipcBuffers: ipcBuffers)
+      of: record, memoryObjects: memoryObjects, ipcBuffers: ipcBuffers,
+      fixedMetadata: fixedMetadata)
     guard !jobTree.pointee.resizeFootprint(
       record.execution.pointee.member, to: exactFootprint)
     else { return }

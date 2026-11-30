@@ -99,21 +99,21 @@ final class ProcessLifecycleTests: XCTestCase {
     let address = memory.address
 
     writePolicy(memory, processes: 2, threads: 4, handles: 16,
-      footprint: 1024, cpu: 500, qos: 2)
+      footprint: 64 * 1024, cpu: 500, qos: 2)
     guard case .completed(let tightened) = outcome(
       kernel, process, TarwinCall.jobSetPolicy, [rootHandle, address])
     else { return XCTFail() }
     XCTAssertEqual(tightened.status, 0)
 
     writePolicy(memory, processes: 1, threads: 2, handles: 8,
-      footprint: 512, cpu: 250, qos: 3)
+      footprint: 32 * 1024, cpu: 250, qos: 3)
     guard case .completed(let loosened) = outcome(
       kernel, process, TarwinCall.jobCreate, [rootHandle, address])
     else { return XCTFail() }
     XCTAssertEqual(loosened.code, 4)
 
     writePolicy(memory, processes: 1, threads: 2, handles: 8,
-      footprint: 512, cpu: 250, qos: 2)
+      footprint: 32 * 1024, cpu: 250, qos: 2)
     guard case .completed(let created) = outcome(
       kernel, process, TarwinCall.jobCreate, [rootHandle, address])
     else { return XCTFail() }
