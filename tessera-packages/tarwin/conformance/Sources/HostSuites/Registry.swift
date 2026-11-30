@@ -1017,6 +1017,11 @@ let hostSuiteEntries: [HostSuiteEntry] = [
     relatedCases: ["train.kernel-profile"],
     requirements: [.qemu, .timeout]),
   HostSuiteEntry(
+    script: "probe.rv64.user-fault", suite: "platform",
+    path: "tarwin-arch-rv64/tests/UserFaultProbe/run.sh",
+    relatedCases: ["train.kernel-profile"],
+    requirements: [.qemu, .timeout]),
+  HostSuiteEntry(
     script: "probe.rv64.live-translation", suite: "memory",
     path: "tarwin-arch-rv64/tests/LiveTranslationProbe/run.sh",
     relatedCases: ["memory.large-pages"],
@@ -1809,6 +1814,12 @@ let hostSuiteEntries: [HostSuiteEntry] = [
   HostSuiteEntry(
     script: "probe.rv64.hard-lockup", suite: "devices",
     path: "tarwin-arch-rv64/tests/HardLockupProbe/run.sh",
+    relatedCases: ["device.interrupts"],
+    additionalSuites: ["platform"],
+    requirements: [.qemu, .timeout]),
+  HostSuiteEntry(
+    script: "probe.rv64.wired-interrupt", suite: "devices",
+    path: "tarwin-arch-rv64/tests/WiredInterruptProbe/run.sh",
     relatedCases: ["device.interrupts"],
     additionalSuites: ["platform"],
     requirements: [.qemu, .timeout]),
