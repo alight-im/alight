@@ -250,6 +250,25 @@ final class ELFTests: XCTestCase {
       XCTAssertNil(image.inspect(machine))
     }
   }
+  func testRejectsNonzeroNoteDescriptorPadding() {
+    var image = ImageFixture(ElfMachine.x64, finalizer: false)
+    image.bytes[585] = 1
+    XCTAssertNil(image.inspect(ElfMachine.x64))
+  }
+
+  func testRejectsNonzeroNoteNamePadding() {
+    var image = ImageFixture(ElfMachine.x64, finalizer: false)
+    let pos = image.bytes.count
+    image.bytes += [UInt8](repeating: 0, count: 16)
+    image.put(2, at: pos, width: 4)
+    image.put(0, at: pos + 4, width: 4)
+    image.put(1, at: pos + 8, width: 4)
+    image.bytes[pos + 12] = 88
+    image.bytes[pos + 14] = 1
+    image.put(UInt64(pos + 16 - 512), at: 152, width: 8)
+    XCTAssertNil(image.inspect(ElfMachine.x64))
+  }
+
   func testRejectsUnknownTesseraNoteType() {
     var image = ImageFixture(ElfMachine.x64, finalizer: false)
     let pos = image.bytes.count
