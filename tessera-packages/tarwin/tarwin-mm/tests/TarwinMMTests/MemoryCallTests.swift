@@ -35,6 +35,9 @@ private final class MockMemoryContext: MemoryCallContext {
   var sliceAction: ((MemoryObjectHandle, Int, Int) -> MemoryObjectHandle?)?
   var resizeAction: ((MemoryObjectHandle, Int) -> Bool)?
   var decommitAction: ((MemoryObjectHandle, Range<Int>) -> Bool)?
+  var revokedTranslationRanges: [(base: UInt64, size: UInt64)] = []
+  var translationRevocationSucceeds = true
+  var translationRevocationAction: ((UInt64, UInt64) -> Bool)?
 
   func setup() {
     let cells = UnsafeMutableBufferPointer<HandleCell>.allocate(capacity: 16)
@@ -179,6 +182,12 @@ private final class MockMemoryContext: MemoryCallContext {
 
   func objectRangeIsMapped(_ object: MemoryObjectHandle, offset: UInt64, length: UInt64) -> Bool {
     spacePtr!.pointee.objectRangeIsMapped(object, offset: offset, length: length)
+  }
+
+  func revokeCallerTranslations(base: UInt64, size: UInt64) -> Bool {
+    revokedTranslationRanges.append((base, size))
+    if let translationRevocationAction { return translationRevocationAction(base, size) }
+    return translationRevocationSucceeds
   }
 }
 
@@ -1966,6 +1975,91 @@ final class MemoryCallTests: XCTestCase {
     XCTAssertTrue(context.destroyedObjects.contains(state.object))
   }
 
+
+  func testTranslationRevocationPrecedesUnmapAndFailureIsAtomic() {
+    let storage = HarnessStorage()
+    guard let context = storage.makeContext() else {
+      XCTFail("context")
+      return
+    }
+    var provider = MemorySyncCalls(context)
+    let created = invoke(&provider, TarwinCall.memoryCreate, [4096, 0])
+    XCTAssertEqual(created.status, 0)
+    let floor = UInt64(1) << 43
+    let mapped = invoke(&provider, TarwinCall.memoryMap, [created.first, 0, 4096, 3, 0, floor])
+    XCTAssertEqual(mapped.status, 0)
+
+    var mappedDuringRevocation = false
+    context.translationRevocationAction = { base, size in
+      XCTAssertEqual(base, floor)
+      XCTAssertEqual(size, 4096)
+      mappedDuringRevocation = context.withCallerSpace { $0.queryMapping(floor) != nil }
+      return false
+    }
+    XCTAssertEqual(
+      invoke(&provider, TarwinCall.memoryUnmap, [floor, 4096]).status,
+      syscallStatus(30, 1))
+    XCTAssertTrue(mappedDuringRevocation)
+    XCTAssertNotNil(context.withCallerSpace { $0.queryMapping(floor) })
+
+    context.translationRevocationAction = { _, _ in true }
+    XCTAssertEqual(invoke(&provider, TarwinCall.memoryUnmap, [floor, 4096]).status, 0)
+    XCTAssertNil(context.withCallerSpace { $0.queryMapping(floor) })
+    XCTAssertEqual(context.revokedTranslationRanges.count, 2)
+  }
+
+  func testTranslationRevocationPrecedesProtectAndDecommitBackingRelease() {
+    let storage = HarnessStorage()
+    guard let context = storage.makeContext() else {
+      XCTFail("context")
+      return
+    }
+    var provider = MemorySyncCalls(context)
+    let created = invoke(&provider, TarwinCall.memoryCreate, [8192, 0])
+    XCTAssertEqual(created.status, 0)
+    let floor = UInt64(1) << 43
+    let mapped = invoke(&provider, TarwinCall.memoryMap, [created.first, 0, 8192, 3, 0, floor])
+    XCTAssertEqual(mapped.status, 0)
+    XCTAssertEqual(invoke(&provider, TarwinCall.memoryCommit, [floor, 8192]).status, 0)
+    guard let object = context.withCallerSpace({ $0.queryMapping(floor)?.object }) else {
+      XCTFail("mapping object")
+      return
+    }
+    XCTAssertEqual(context.memory.objects.committedBytes(object, pageRange: 0..<2), 8192)
+
+    var protectionsDuringRevocation: [MemoryProtection] = []
+    context.translationRevocationAction = { _, _ in
+      if let info = context.withCallerSpace({ $0.queryMapping(floor) }) {
+        protectionsDuringRevocation.append(info.protection)
+      }
+      return true
+    }
+    XCTAssertEqual(invoke(&provider, TarwinCall.memoryProtect, [floor, 8192, 3]).status, 0)
+    XCTAssertEqual(protectionsDuringRevocation, [.readWrite])
+    XCTAssertEqual(context.withCallerSpace { $0.queryMapping(floor)?.protection }, .readWrite)
+
+    protectionsDuringRevocation.removeAll()
+    XCTAssertEqual(invoke(&provider, TarwinCall.memoryProtect, [floor, 8192, 1]).status, 0)
+    XCTAssertEqual(protectionsDuringRevocation, [.readWrite])
+    XCTAssertEqual(context.withCallerSpace { $0.queryMapping(floor)?.protection }, .read)
+
+    var committedDuringRevocation: UInt64?
+    context.translationRevocationAction = { base, size in
+      XCTAssertEqual(base, floor)
+      XCTAssertEqual(size, 8192)
+      committedDuringRevocation = context.memory.objects.committedBytes(object, pageRange: 0..<2)
+      return false
+    }
+    XCTAssertEqual(
+      invoke(&provider, TarwinCall.memoryDecommit, [floor, 8192]).status,
+      syscallStatus(30, 1))
+    XCTAssertEqual(committedDuringRevocation, 8192)
+    XCTAssertEqual(context.memory.objects.committedBytes(object, pageRange: 0..<2), 8192)
+
+    context.translationRevocationAction = { _, _ in true }
+    XCTAssertEqual(invoke(&provider, TarwinCall.memoryDecommit, [floor, 8192]).status, 0)
+    XCTAssertEqual(context.memory.objects.committedBytes(object, pageRange: 0..<2), 0)
+  }
 
   func testProtectAcrossMappingsInReverseSlotOrder() {
     let storage = HarnessStorage()

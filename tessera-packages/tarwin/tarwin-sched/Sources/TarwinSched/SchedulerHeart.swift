@@ -180,6 +180,43 @@ public struct SchedulerHeart<Machine: SchedulerMachine>: ~Copyable {
     return nil
   }
 
+  /// Idle-CPU pull that keeps the cluster-wide deadline ledger of section
+  /// 12.3 consistent with the run-queue transfer. The ledger move is
+  /// preflighted before the source queue is disturbed; under the composition
+  /// lock the post-import move then cannot fail. A thread without a deadline
+  /// reservation costs no ledger operation. When the destination cluster
+  /// cannot hold the reservation nothing migrates and neither the source
+  /// queue nor the ledger changes.
+  @discardableResult
+  public mutating func pullReadyMigration(
+    from source: inout SchedulerHeart, now: UInt64,
+    jobUsedPpb: UInt64, jobLimitPpb: UInt64, entitled: Bool,
+    ledger: inout DeadlineClusterLedger, sourceCluster: UInt32, destinationCluster: UInt32
+  ) -> SchedulerSwitch? {
+    guard cpu.running == 0, let id = source.readyMigrationCandidate(now: now),
+      let migration = source.migrationSnapshot(id, now: now),
+      canImportMigration(
+        migration, now: now, jobUsedPpb: jobUsedPpb, jobLimitPpb: jobLimitPpb,
+        entitled: entitled)
+    else { return nil }
+    let reservation = migration.realtimeReservationPpb
+    guard reservation == 0
+      || ledger.canMove(reservation, from: sourceCluster, to: destinationCluster)
+    else { return nil }
+    guard source.exportMigration(migration, now: now) else { return nil }
+    guard let transition = importMigration(
+      migration, now: now, jobUsedPpb: jobUsedPpb, jobLimitPpb: jobLimitPpb, entitled: entitled)
+    else {
+      _ = source.importMigration(
+        migration, now: now, jobUsedPpb: jobUsedPpb, jobLimitPpb: jobLimitPpb, entitled: entitled)
+      return nil
+    }
+    if reservation != 0 {
+      _ = ledger.move(reservation, from: sourceCluster, to: destinationCluster)
+    }
+    return transition
+  }
+
   /// Import a preflighted migration and dispatch when it is runnable. The
   /// destination machine switch follows the same accounting-then-save-then-
   /// restore order as every other scheduler transition.
