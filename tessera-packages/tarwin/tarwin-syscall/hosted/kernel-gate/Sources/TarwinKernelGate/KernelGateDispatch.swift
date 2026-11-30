@@ -5,6 +5,8 @@ import TarwinHostedGate
 import TarwindKernel
 
 public enum KernelGateDisposition: Equatable {
+  /// The caller is gone: its exit was accepted, so no reply resumes it.
+  case stopped
   case rejected, replied, blocked, replyFailed
 }
 
@@ -71,6 +73,12 @@ public final class KernelGateDispatch: Sendable {
       case .blocked(let continuation):
         state.waiting[continuation] = call.reply
         return .blocked
+      case .stopped:
+        // A stopped caller never runs the veneer's reply path again. Sending
+        // a reply would only consume the right into a receive port whose owner
+        // is leaving; cancel it instead and report the exact terminal edge.
+        call.reply.cancel()
+        return .stopped
       }
     }
   }
