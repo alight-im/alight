@@ -275,6 +275,25 @@ final class ELFTests: XCTestCase {
     XCTAssertNil(good.inspect(ElfMachine.x64, records: true))
     XCTAssertNotNil(good.inspect(ElfMachine.x64))
   }
+  func testRejectsNoteSegmentBeginningBeforeLoadedFilePages() {
+    var image = ImageFixture(ElfMachine.x64, finalizer: false)
+    let noteStart = Int(imagePage(ElfMachine.x64)) - 512
+    var pos = noteStart
+    func note(_ kind: UInt64, _ size: Int) {
+      image.put(8, at: pos, width: 4)
+      image.put(UInt64(size), at: pos + 4, width: 4)
+      image.put(kind, at: pos + 8, width: 4)
+      image.bytes[(pos + 12)..<(pos + 20)] = Array("Tessera\0".utf8)[...]
+      pos += 20 + ((size + 3) & ~3)
+    }
+    note(3, 500)
+    note(1, 32)
+    for kind in [UInt64(2), 4, 5, 7] { note(kind, 1) }
+    image.put(UInt64(noteStart), at: 128, width: 8)
+    image.put(UInt64(pos - noteStart), at: 152, width: 8)
+    XCTAssertNil(image.inspect(ElfMachine.x64))
+  }
+
   func testNoteSectionMirrorsPTNoteExtent() {
     var image = ImageFixture(ElfMachine.x64, finalizer: false)
     image.addSections()
