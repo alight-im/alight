@@ -393,12 +393,15 @@ private func alarmFreeClocks() throws -> [VirtioRTCClock] {
     #expect(
       port.crossTimestamp(clockID: 0, clock: utc, counter: .x86Tsc) == nil)
 
-    // With a host counter clock the same exact sample is the monotonic
-    // reading and both clocks' cross-timestamps. A UTC stamp is absent when
-    // the sample carries no realtime half, and no other counter is invented.
+    // With a host counter clock the same machine-time sample is the
+    // monotonic reading and both clocks' cross-timestamps. A UTC stamp is
+    // absent when the sample carries no realtime half, and no other counter
+    // is invented.
+    let timeSample = TvmmHostTimeSample(realtime: 1_700_000_000_000_000_001, monotonic: 42)
     let sample = TvmmHostClockSample(realtime: 1_700_000_000_000_000_001, monotonic: 42, counterCycles: 77)
     let stamped = PrecisionClock(
-      memory: ram, lane: lane, deliver: { _, _ in true }, counterClock: { sample })
+      memory: ram, lane: lane, deliver: { _, _ in true },
+      machineClock: { timeSample }, counterClock: { sample })
     #expect(stamped.clockReading(clockID: 1, clock: monotonic) == 42)
     #expect(
       stamped.crossTimestamp(clockID: 1, clock: monotonic, counter: .x86Tsc)
@@ -411,6 +414,54 @@ private func alarmFreeClocks() throws -> [VirtioRTCClock] {
     let stampedMonotonic = PrecisionClock(
       memory: ram, lane: lane, deliver: { _, _ in true }, counterClock: { monotonicOnly })
     #expect(stampedMonotonic.crossTimestamp(clockID: 0, clock: utc, counter: .x86Tsc) == nil)
+
+    // Ordinary monotonic readings use the machine clock directly. They do
+    // not pay for the counter translation only a cross-timestamp needs.
+    let counterTranslations = Mutex(0)
+    let split = PrecisionClock(
+      memory: ram, lane: lane, deliver: { _, _ in true },
+      machineClock: { timeSample },
+      counterClock: {
+        counterTranslations.withLock { $0 += 1 }
+        return sample
+      })
+    #expect(split.clockReading(clockID: 1, clock: monotonic) == 42)
+    #expect(counterTranslations.withLock { $0 } == 0)
+    #expect(split.crossTimestamp(clockID: 1, clock: monotonic, counter: .x86Tsc) != nil)
+    #expect(counterTranslations.withLock { $0 } == 1)
+
+    // Bounded translation noise never makes the architectural counter move
+    // backwards in request order. Device reset does not reset the machine's
+    // hardware counter, so that ordering survives the reset as well.
+    let decreasingCounter = Mutex<UInt64>(100)
+    let decreasing = PrecisionClock(
+      memory: ram, lane: lane, deliver: { _, _ in true },
+      counterClock: {
+        decreasingCounter.withLock { cycles in
+          defer { cycles -= 1 }
+          return TvmmHostClockSample(realtime: nil, monotonic: 44, counterCycles: cycles)
+        }
+      })
+    let firstDecreasing = try #require(
+      decreasing.crossTimestamp(clockID: 1, clock: monotonic, counter: .x86Tsc))
+    let secondDecreasing = try #require(
+      decreasing.crossTimestamp(clockID: 1, clock: monotonic, counter: .x86Tsc))
+    #expect(secondDecreasing.counterCycles == firstDecreasing.counterCycles)
+    #expect(decreasing.reset())
+    let afterReset = try #require(
+      decreasing.crossTimestamp(clockID: 1, clock: monotonic, counter: .x86Tsc))
+    #expect(afterReset.counterCycles == firstDecreasing.counterCycles)
+
+    // A monotonic alarm is armed in the machine counter clock's time base,
+    // not in the host's unrelated CLOCK_MONOTONIC epoch.
+    let alarmedMonotonic = try #require(
+      VirtioRTCClock(kind: .monotonic, alarm: true, crossCounters: []))
+    var armedMonotonic = false
+    if case .armed = stamped.setAlarm(
+      clockID: 1, clock: alarmedMonotonic, time: 100, enabled: true)
+    { armedMonotonic = true }
+    #expect(armedMonotonic)
+    stamped.stopAlarms()
 
     // The hosted clock owns real alarm generations. An already passed time
     // expires atomically, a future time arms, and disable consumes that
