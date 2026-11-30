@@ -166,6 +166,12 @@ public struct OneShotTimers: ~Copyable {
     return true
   }
 
+  /// Visit every occupied slot's kernel cookie exactly once for ownership
+  /// audit. Cookies are kernel identities, never caller-supplied addresses.
+  public func forEachActiveCookie(_ body: (UInt64) -> Void) {
+    for i in slots.indices where slots[i].generation != 0 { body(slots[i].cookie) }
+  }
+
   /// Drain after resume or from an awake CPU only. Recheck the clock rather
   /// than delivering on an old comparator or an early/spurious wakeup.
   public mutating func takeDue(at now: SystemTime) -> UInt64? {
