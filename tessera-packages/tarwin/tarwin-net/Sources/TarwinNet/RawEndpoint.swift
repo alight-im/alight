@@ -1,0 +1,122 @@
+/// Raw/ICMP endpoint receive state. Raw endpoint units are transport
+/// payloads below IP; NetAddress.port carries the IP protocol number. ICMP
+/// endpoint units are ICMP type/code/body messages with checksum bytes
+/// kernel-owned and zeroed on receive. Mailboxes are copy taps: delivery to
+/// one never consumes or steals the packet from normal protocol demux.
+public enum RawEndpointKind {
+  case raw
+  case icmp
+}
+
+public struct RawEndpointMessage {
+  public let bytes: [UInt8]
+  public let source: [UInt8]
+  public let sourcePort: UInt16
+  public let receivedAt: UInt64
+}
+
+public final class RawMailbox: EndpointPayload {
+  public let koid: UInt64
+  public let process: UInt64
+  public let kind: RawEndpointKind
+  public let family: IpFamily
+  public let local: [UInt8]
+  /// Raw protocol selector; zero is wildcard. ICMP is always family-fixed
+  /// protocol 1 or 58 and does not use this selector.
+  public let protocolNumber: UInt8
+  public let interface: UInt32
+  public let epoch: UInt64
+  private let packetLimit: Int
+  private var byteLimit: Int
+  public private(set) var closed = false
+  public private(set) var count = 0
+  public private(set) var bytesQueued = 0
+  public private(set) var bytesSent: UInt64 = 0
+  public private(set) var bytesReceived: UInt64 = 0
+  private var messages: [RawEndpointMessage] = []
+
+  public init?(
+    koid: UInt64, process: UInt64, kind: RawEndpointKind, family: IpFamily,
+    local: [UInt8], protocolNumber: UInt8, interface: UInt32, epoch: UInt64,
+    packets: Int, bytes: Int
+  ) {
+    let width = family == .v4 ? 4 : 16
+    guard koid != 0, process != 0, local.count == width, interface != 0, epoch != 0,
+      (1...4096).contains(packets), (0...16 * 1024 * 1024).contains(bytes)
+    else { return nil }
+    self.koid = koid
+    self.process = process
+    self.kind = kind
+    self.family = family
+    self.local = local
+    self.protocolNumber = protocolNumber
+    self.interface = interface
+    self.epoch = epoch
+    packetLimit = packets
+    byteLimit = bytes
+  }
+
+  func acceptsIo(object: UInt64) -> Bool { object == koid && !closed }
+
+  public func close() {
+    closed = true
+    messages.removeAll()
+    count = 0
+    bytesQueued = 0
+  }
+
+  public func noteSent(bytes: Int) { bytesSent += UInt64(bytes) }
+  public func noteReceived(bytes: Int) { bytesReceived += UInt64(bytes) }
+
+  /// Live receive-byte budget mutation. Shrinking never drops queued units;
+  /// it only refuses later admission until the older queue drains.
+  func setReceiveBufferBytes(_ bytes: Int) { byteLimit = bytes }
+
+  public func message(at offset: Int) -> RawEndpointMessage {
+    precondition(offset >= 0 && offset < count)
+    return messages[offset]
+  }
+
+  public func dequeue(deliveredBytes: Int? = nil) {
+    precondition(count > 0)
+    let message = messages.removeFirst()
+    if let deliveredBytes { bytesReceived += UInt64(deliveredBytes) }
+    bytesQueued -= message.bytes.count
+    count -= 1
+  }
+
+  /// Admit one already validated input unit. A zero-length payload still
+  /// costs a packet slot; byte admission follows the datagram budget rule.
+  @discardableResult
+  func enqueue(_ bytes: [UInt8], source: [UInt8], sourcePort: UInt16, at now: UInt64) -> Bool {
+    guard !closed, count < packetLimit, bytes.count <= byteLimit - bytesQueued else { return false }
+    messages.append(RawEndpointMessage(bytes: bytes, source: source, sourcePort: sourcePort, receivedAt: now))
+    count += 1
+    bytesQueued += bytes.count
+    return true
+  }
+}
+
+/// Payload bounds and addresses of one IP packet after reassembly. Only
+/// header-level structure is validated here; transport validity remains the
+/// protocol demux's business. v4 options are part of the header and the
+/// payload begins after them.
+func ipPayloadView(_ packet: [UInt8]) -> (
+  family: IpFamily, header: Int, end: Int, transportProtocol: UInt8, source: [UInt8], destination: [UInt8]
+)? {
+  guard packet.count >= 20 else { return nil }
+  if packet[0] >> 4 == 4 {
+    let header = Int(packet[0] & 0x0f) * 4
+    guard header >= 20, packet.count >= header else { return nil }
+    let end = Int(word(packet, 2))
+    guard end >= header, end <= packet.count, sumBytes(packet, 0, header, 0) == 0xffff
+    else { return nil }
+    return (
+      .v4, header, end, packet[9], Array(packet[12..<16]), Array(packet[16..<20])
+    )
+  }
+  guard packet[0] >> 4 == 6, packet.count >= 40 else { return nil }
+  let end = 40 + Int(word(packet, 4))
+  guard end <= packet.count else { return nil }
+  return (.v6, 40, end, packet[6], Array(packet[8..<24]), Array(packet[24..<40]))
+}

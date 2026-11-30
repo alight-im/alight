@@ -29,7 +29,7 @@ through port rings.
 
 ### 2.1 Endpoint objects
 
-`TarwinKind.endpoint` objects come in three binding states:
+`TarwinKind.endpoint` objects come in these binding states:
 
 1. **unbound** — fresh from `endpointCreate`; options settable, nothing else
 2. **bound listener** — after `endpointListen`; owns a `TcpService`-level
@@ -37,11 +37,17 @@ through port rings.
 3. **stream** — either an outbound connection (`endpointConnect`) or an
    accepted inbound stream (`endpointAccept` completion). Owns a pump
    connection id or an MPTCP session id.
+4. **datagram** — UDP after `endpointBind`; owns a `UdpMailbox`.
+5. **raw** — Raw/ICMP after `endpointBind`; owns a bounded `RawMailbox`
+   copy tap. Raw units are transport payloads and `NetAddress.port` carries
+   the IP protocol selector; ICMP units are checksumless ICMP messages whose
+   wire checksum the kernel owns. The tap copies validated input without
+   consuming normal protocol demux.
 
-Datagram endpoints (UDP) bind a `UdpMailbox`; `endpointSendTo/ReceiveFrom`
-and the Many variants operate on those. The object header's koid is the
-identity key throughout — handle resolution gives the object pointer, the
-worker table maps object koid → binding.
+Datagram and raw endpoints implement `endpointSendTo/ReceiveFrom` and the
+Many variants. Connected `send`/`connect` remain stream/UDP-shaped only.
+The object header's koid is the identity key throughout — handle resolution
+gives the object pointer, the worker table maps object koid → binding.
 
 ### 2.2 Stream identity for accept
 
@@ -211,8 +217,10 @@ Update at sequence 683 — the copy-mode ceiling is reached, deliberately:
   lifecycle. Receive counts payload bytes; send counts wire bytes held in
   egress or cork state. Stream buffer resizing stays Unsupported honestly —
   window scaling is fixed at handshake and resizing is mechanism the backend
-  lacks; DualStack likewise (no mechanism), as are Raw/ICMP endpoint
-  objects until a raw backend exists. TcpFastOpen is pre-handshake
+  lacks; DualStack likewise (no mechanism). Raw/ICMP endpoints now have a
+  bounded copy-tap backend: raw SendBuffer/More, multicast membership and
+  ReceiveErrorQueue remain Unsupported where no exact mechanism exists.
+  TcpFastOpen is pre-handshake
   option 20: last-set wins on unbound endpoints, enabled listeners use
   composition-supplied rotating cookie keys, and active connects request or
   replay cookies through a bounded exact-remote worker cache. EndpointSend
