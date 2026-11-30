@@ -3,7 +3,7 @@ import PackageDescription
 
 let package = Package(
     name: "KCompression",
-    platforms: [.macOS("13.0"), .iOS("16.0"), .macCatalyst("16.0")],
+    platforms: [.macOS("27.0"), .iOS("27.0"), .macCatalyst("27.0")],
     products: [
         .library(name: "KCompression", targets: ["KCompression"]),
     ],
