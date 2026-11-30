@@ -231,9 +231,11 @@ quiet-time policy across worker generations remains a composition concern.
     to the named queue, synchronizes before delivery and recovers all
     queues through one atomic domain-drain decision. Non-power-of-two
     queue counts steer through the registered hash-slot indirection table.
-    Remaining gap: driver-runtime composition does not yet wire bridge
-    delivery, pin memory resolution and automatic buffer reposting into
-    the worker task loop.
+    Driver-runtime composition now exists: NetRxDriver owns the DMA frame
+    pool, keeps each hardware queue filled, resolves completed pins into
+    wire bytes for the worker pass with the offload report verbatim, and
+    reposts every consumed buffer automatically — sync failure retains
+    the completion for retry without re-receiving.
 18. `InterfaceOffloads` now enumerates checksum, TCP segmentation, UDP
     segmentation, receive coalescing and VLAN capabilities, loopback is
     a first-class driverless interface kind, and network ring entries carry
