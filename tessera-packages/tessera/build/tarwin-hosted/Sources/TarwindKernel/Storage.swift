@@ -1,5 +1,6 @@
 import Foundation
 import TarwinABI
+import TarwinArchHosted
 import TarwinIPCChannels
 import TarwinNetHosted
 import TarwinObject
@@ -54,6 +55,9 @@ final class KernelProcess {
   var tlsBases: [UInt64: UInt64] = [:]
   var networkDecisions: [TarwindNetDecision] = []
   var hosted: HostedTaskInstance?
+  /// Latest kernel-generated pressure notice. The lifecycle service owns
+  /// user-space delivery; this state is the kernel-side handoff.
+  var lastPressureNotice: HostPressureLevel?
   var hasRealtimeSchedulingGrant = false
   /// tessera.power.wake grant record, same pattern as the realtime scheduling
   /// grant: installed by grant machinery, consulted by the timer Wake flag.

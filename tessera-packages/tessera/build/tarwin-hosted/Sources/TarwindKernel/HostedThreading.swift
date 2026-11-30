@@ -44,9 +44,17 @@ final class HostedTaskInstance {
   var exitState: ExitState = .running
   var faultPending = false
 
-  init(task: SpawnedTask, onTransportFailure: @escaping (TaskTransportError) -> Void) throws {
+  convenience init(task: SpawnedTask, onTransportFailure: @escaping (TaskTransportError) -> Void) throws {
+    try self.init(
+      task: task,
+      mappings: HostedTaskCommandMappings(task: task, onTransportFailure: onTransportFailure))
+  }
+
+  /// Test harnesses can substitute the command exchange while preserving the
+  /// same task/address-space ownership shape. Production uses the task seam above.
+  init(task: SpawnedTask, mappings: HostedTaskCommandMappings) throws {
     self.task = task
-    mappings = HostedTaskCommandMappings(task: task, onTransportFailure: onTransportFailure)
+    self.mappings = mappings
     space = try HostedAddressSpace(
       window: TaskWindow.base..<TaskGatePage.address, task: mappings)
   }
