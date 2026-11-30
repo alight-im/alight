@@ -258,6 +258,23 @@ final class LinkClosureResolutionTests: XCTestCase {
     steps explicitSteps: [LoaderImageLoadStep]? = nil,
     markCount: Int? = nil
   ) -> (LinkClosureResolution, [[UInt64]]) {
+    let detailed = resolveDetailed(
+      images: images, modules: modules, steps: explicitSteps, markCount: markCount)
+    return (detailed.result, detailed.lists)
+  }
+
+  /// `resolve`, also exposing the bindings and order install rollback would
+  /// receive. The addresses themselves remain valid only inside the helper,
+  /// but handles and steps are ownership state and are safe to inspect after it.
+  private func resolveDetailed(
+    images: [(image: PinnedClosureImage, name: String, base: UInt64, reuse: Bool)],
+    modules: Modules,
+    steps explicitSteps: [LoaderImageLoadStep]? = nil,
+    markCount: Int? = nil
+  ) -> (
+    result: LinkClosureResolution, lists: [[UInt64]], handles: [ImageModuleHandle?],
+    steps: [LoaderImageLoadStep]
+  ) {
     // Pinned name bytes, one copy per image.
     let pinnedNames = images.map { element -> UnsafeMutableRawBufferPointer in
       let copy = UnsafeMutableBufferPointer<UInt8>.allocate(
@@ -319,7 +336,7 @@ final class LinkClosureResolutionTests: XCTestCase {
     let lists = zip(counts, pinnedLists).map { count, storage in
       Array(UnsafeBufferPointer(start: storage.baseAddress, count: count))
     }
-    return (result, lists)
+    return (result, lists, handleStorage, steps)
   }
 
 
@@ -511,6 +528,89 @@ final class LinkClosureResolutionTests: XCTestCase {
     let (result, _) = resolve(
       images: [(root, "", 0x8000_0000, false)], modules: modules, markCount: 0)
     XCTAssertEqual(result, .invalid)
+  }
+
+
+  func testSuccessfulResolutionReturnsHandlesByImageIndexForInstallRollback() {
+    let frameworkFixture = ClosureFixture(imports: [], exports: ["object"])
+    let rootFixture = ClosureFixture(
+      imports: [(ClosureFixture.rwSlot(0), "framework", "object")])
+    let framework = PinnedClosureImage(
+      fixture: frameworkFixture, reservationBytes: reservationBytes)
+    let root = PinnedClosureImage(fixture: rootFixture, reservationBytes: reservationBytes)
+    guard framework.validated != nil, root.validated != nil else {
+      XCTFail("fixtures do not validate")
+      return
+    }
+    let modules = Modules(capacity: 4)
+    let resolved = resolveDetailed(
+      images: [
+        (root, "", 0x8000_0000, false),
+        (framework, "framework", 0x4000_0000, false),
+      ], modules: modules)
+    XCTAssertEqual(resolved.result, .resolved)
+    XCTAssertNil(resolved.handles[0])
+    XCTAssertNotNil(resolved.handles[1])
+
+    var handles = resolved.handles
+    handles.withUnsafeMutableBufferPointer { handleBuffer in
+      resolved.steps.withUnsafeBufferPointer { order in
+        withdrawLinkClosureBindings(
+          handles: handleBuffer, order: order, modules: &modules.table)
+      }
+    }
+    XCTAssertTrue(handles.allSatisfy { $0 == nil })
+    if case .absent = modules.state("framework") {} else {
+      XCTFail("install rollback left the framework bound")
+    }
+  }
+
+  func testInstallRollbackSweepWithdrawsEveryHandleExactlyOnceForAMalformedOrder() {
+    let frameworkFixture = ClosureFixture(imports: [], exports: ["object"])
+    let rootFixture = ClosureFixture(
+      imports: [(ClosureFixture.rwSlot(0), "framework", "object")])
+    let framework = PinnedClosureImage(
+      fixture: frameworkFixture, reservationBytes: reservationBytes)
+    let root = PinnedClosureImage(fixture: rootFixture, reservationBytes: reservationBytes)
+    guard framework.validated != nil, root.validated != nil else {
+      XCTFail("fixtures do not validate")
+      return
+    }
+    let modules = Modules(capacity: 4)
+    let resolved = resolveDetailed(
+      images: [
+        (root, "", 0x8000_0000, false),
+        (framework, "framework", 0x4000_0000, false),
+      ], modules: modules)
+    XCTAssertEqual(resolved.result, .resolved)
+
+    // A corrupted rollback order names the root twice and never the framework.
+    // The ordered pass clears the duplicated slot at most once; the final sweep
+    // still reaches the framework handle instead of leaving a half-bound closure.
+    let malformed = [
+      LoaderImageLoadStep(image: 0, reuseExisting: false),
+      LoaderImageLoadStep(image: 0, reuseExisting: false),
+    ]
+    var handles = resolved.handles
+    handles.withUnsafeMutableBufferPointer { handleBuffer in
+      malformed.withUnsafeBufferPointer { order in
+        withdrawLinkClosureBindings(
+          handles: handleBuffer, order: order, modules: &modules.table)
+      }
+    }
+    XCTAssertTrue(handles.allSatisfy { $0 == nil })
+    if case .absent = modules.state("framework") {} else {
+      XCTFail("a malformed rollback order left the framework bound")
+    }
+
+    // Repeating the withdrawal is a no-op: no handle is withdrawn twice.
+    handles.withUnsafeMutableBufferPointer { handleBuffer in
+      malformed.withUnsafeBufferPointer { order in
+        withdrawLinkClosureBindings(
+          handles: handleBuffer, order: order, modules: &modules.table)
+      }
+    }
+    XCTAssertTrue(handles.allSatisfy { $0 == nil })
   }
 
   func testAlreadyLoadedModuleIsNotBoundAgain() {
