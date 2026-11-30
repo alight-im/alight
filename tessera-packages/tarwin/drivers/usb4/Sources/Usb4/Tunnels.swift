@@ -629,6 +629,51 @@ public final class Usb4Tunneling {
     discardTunnel(downstream: paths.downstream, upstream: paths.upstream, now: &now)
   }
 
+  /// Tears down the tunnels whose target router is at or below `root`
+  /// after the link into that subtree is gone. The dead routers are never
+  /// written — each such write would cost the channel's full retry time
+  /// for nothing, since the receiver is off the fabric. Hop entries are
+  /// cleared only in the routers that survive, whose input adapters would
+  /// otherwise keep forwarding the tunnels' HopIDs into a void, and every
+  /// HopID is given back so the next device on the same port is not
+  /// starved by the one that left.
+  public func removeUnpluggedTunnels(below root: Usb4Route, now: inout UInt64) {
+    var dead = Usb4HopEntry()
+    dead.enable = false
+
+    func clearHops(_ paths: (downstream: [Usb4AllocatedHop], upstream: [Usb4AllocatedHop])) {
+      for hop in paths.downstream + paths.upstream where !hop.leg.router.isAtOrBelow(root) {
+        _ = writeHop(
+          route: hop.leg.router, adapter: hop.leg.input, hopID: hop.inputHop, entry: dead, now: &now)
+      }
+      releaseAllocated(paths.downstream)
+      releaseAllocated(paths.upstream)
+    }
+
+    for key in pciPaths.keys.filter({ Usb4Route(raw: $0).isAtOrBelow(root) }) {
+      guard let paths = pciPaths.removeValue(forKey: key) else { continue }
+      pciTunnels.removeValue(forKey: key)
+      // The host end always survives; the device end is inside the dead
+      // subtree by definition, so only the host adapter is cleared.
+      if let first = paths.downstream.first {
+        _ = setAdapterBit(
+          router: .host, adapter: first.leg.input, register: Usb4PcieAdapter.stateRegister,
+          bit: Usb4PcieAdapter.pathEnable, enabled: false, now: &now)
+      }
+      clearHops(paths)
+    }
+    for key in usb3Paths.keys.filter({ Usb4Route(raw: $0).isAtOrBelow(root) }) {
+      guard let paths = usb3Paths.removeValue(forKey: key) else { continue }
+      usb3Tunnels.remove(key)
+      if let first = paths.downstream.first {
+        _ = setAdapterBit(
+          router: .host, adapter: first.leg.input, register: Usb4Usb3Adapter.stateRegister,
+          bit: Usb4Usb3Adapter.pathEnable, enabled: false, now: &now)
+      }
+      clearHops(paths)
+    }
+  }
+
   private func setAdapterBit(
     router: Usb4Route, adapter: UInt8, register: Int, bit: UInt32, enabled: Bool,
     now: inout UInt64
@@ -679,6 +724,14 @@ public struct Usb4TunnelManager {
 
   /// Routers whose PCIe tunnel waits on approval, by route.
   public private(set) var pendingApproval: Set<UInt64> = []
+
+  /// Drops the pending-approval entries of the routers at or below `root`:
+  /// a device that left while its approval was undecided must not be
+  /// remembered against the next device on the same port, which is another
+  /// identity even at the same route.
+  public mutating func forgetPending(below root: Usb4Route) {
+    pendingApproval = pendingApproval.filter { !Usb4Route(raw: $0).isAtOrBelow(root) }
+  }
 
   /// Walks the topology and establishes every USB3 tunnel and every
   /// approvable PCIe tunnel. Returns the routes newly given either tunnel.

@@ -63,6 +63,26 @@ system service alone decides, a locked system is never even asked, and a
 router the policy does not approve waits in `pendingApproval` with no
 PCIe tunnel programmed.
 
+`Usb4ConnectionManager` (`Hotplug.swift`) is the fabric's hot-plug answer.
+`begin()` enumerates once and connects what is there; from then on the
+driver hands it each round's plug events. A plug re-reads only the subtree
+that appeared — one access per router and adapter below the new link,
+never the fabric again — and the policy is applied to the newcomers. An
+unplug retracts the subtree that left: its tunnels are torn down without
+writing to the dead routers (each such write would cost the channel's
+whole retry time), hop entries are cleared only in the routers that
+survive, every HopID is given back, and a pending approval is forgotten
+rather than remembered against the next device on the same port, which is
+another identity even at the same route. `retryPending` asks again for
+what approval deferred, for when the system leaves the locked state.
+
+A plug event is acknowledged with the shaped error packet the
+specification wants, and the acknowledgement is fire-and-forget: it is
+transmitted once and forgotten, never through the request machinery,
+whose sequence slots and retransmissions exist for packets that expect
+an answer. (An acknowledgement queued as a request held its sequence
+slot for the whole time limit, and four events silenced the channel.)
+
 ## What is not here yet
 
 DisplayPort tunnels, USB3 isochronous bandwidth allocation and reclaim,
@@ -79,4 +99,10 @@ answers and with plug events the routers raise, and can be told to corrupt
 a frame or go silent. Tests cover the wire formats (including the CRC32C
 vector), read/write round trips, refusal of absent routers, retries after
 corruption, timeout of a dead fabric, fabric enumeration with bounded
-access counts, and plug/unplug events in both directions.
+access counts, and plug/unplug events in both directions. `HotplugTests`
+runs the connection manager over it: a router plugged in later is
+enumerated and tunneled, an unplugged one loses its tunnels, its HopIDs
+and its pending approval without a write to the dead, a replacement on
+the same port is asked and connected anew, a locked system's deferrals
+are retried at unlock, and a rescan costs the accesses of the subtree
+that appeared rather than the fabric's.
