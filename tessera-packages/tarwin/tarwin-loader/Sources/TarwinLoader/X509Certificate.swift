@@ -56,6 +56,18 @@ public func derBytesEqual(
   return true
 }
 
+private func validDERBitStringContent(
+  _ bytes: UnsafeRawBufferPointer, _ content: Range<Int>
+) -> Bool {
+  guard content.count >= 1, content.upperBound <= bytes.count else { return false }
+  let unused = bytes[content.lowerBound]
+  guard unused <= 7 else { return false }
+  if content.count == 1 { return unused == 0 }
+  guard unused != 0 else { return true }
+  let mask = UInt8((UInt16(1) << UInt16(unused)) - 1)
+  return bytes[content.upperBound - 1] & mask == 0
+}
+
 private func validCertificateSerialNumber(
   _ bytes: UnsafeRawBufferPointer, _ content: Range<Int>
 ) -> Bool {
@@ -151,10 +163,12 @@ public struct X509Certificate {
     while pos < tbsElement.content.upperBound {
       guard let (item, next) = element(at: pos) else { return nil }
       if item.tag == 0x81 {
-        guard !sawIssuerUnique, !sawSubjectUnique else { return nil }
+        guard !sawIssuerUnique, !sawSubjectUnique,
+          validDERBitStringContent(bytes, item.content)
+        else { return nil }
         sawIssuerUnique = true
       } else if item.tag == 0x82 {
-        guard !sawSubjectUnique else { return nil }
+        guard !sawSubjectUnique, validDERBitStringContent(bytes, item.content) else { return nil }
         sawSubjectUnique = true
       } else if item.tag == 0xa3 {
         guard next == tbsElement.content.upperBound,

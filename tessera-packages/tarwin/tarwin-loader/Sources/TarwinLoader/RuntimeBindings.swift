@@ -18,8 +18,8 @@ public func knownRuntimeIdentifier(_ identifier: UInt16) -> Bool {
   if (0x0001...0x0012).contains(identifier) || (0x0020...0x0021).contains(identifier)
     || (0x0030...0x0033).contains(identifier) || (0x0040...0x0041).contains(identifier)
     || (0x0050...0x0053).contains(identifier) || (0x0060...0x0065).contains(identifier)
-    || (0x0070...0x0082).contains(identifier) || (0x0088...0x0097).contains(identifier)
-    || identifier == 0x00a0 || identifier == 0x00a8 || identifier == 0x00b0
+    || (0x0070...0x0082).contains(identifier) || (0x0170...0x0182).contains(identifier)
+    || (0x0088...0x0097).contains(identifier) || identifier == 0x00a0 || identifier == 0x00a8 || identifier == 0x00b0
     || (0xf000...0xffff).contains(identifier)
   {
     return true
