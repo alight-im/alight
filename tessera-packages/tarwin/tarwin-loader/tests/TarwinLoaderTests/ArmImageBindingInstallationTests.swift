@@ -1,0 +1,131 @@
+import XCTest
+@testable import TarwinLoader
+
+private func armLE(_ value: UInt64, _ bytes: Int) -> [UInt8] {
+  (0..<bytes).map { UInt8(truncatingIfNeeded: value >> ($0 * 8)) }
+}
+
+private func armText(_ string: String) -> [UInt8] {
+  let bytes = Array(string.utf8)
+  return armLE(UInt64(bytes.count), 2) + bytes
+}
+
+private struct ArmSigner: StoragePointerSigner {
+  mutating func sign(target: UInt64, modifier: UInt64) -> UInt64? { target + 1 }
+}
+
+private struct ArmProvider: CPUFeatureByteProvider {
+  var fail = false
+  mutating func value(forFeature name: UnsafeRawBufferPointer) -> UInt8? {
+    fail ? nil : 0x5a
+  }
+}
+
+private func armRecords() -> [UInt8] {
+  let tables: [[UInt8]] = [
+    [], armLE(8, 8) + armLE(0x1234_5678, 4), [], [], [], [], armLE(0, 4),
+    armLE(96, 8) + armText("feature"),
+  ]
+  let counts: [UInt32] = [0, 1, 0, 0, 0, 0, 1, 1]
+  var position = 16 + 16 * tables.count
+  let total = position + tables.reduce(0) { $0 + $1.count }
+  var bytes: [UInt8] = [84, 76, 68, 49, 1, 0, UInt8(tables.count), 0]
+  bytes += armLE(UInt64(total), 4) + [0, 0, 0, 0]
+  for (index, table) in tables.enumerated() {
+    bytes += armLE(UInt64(position), 4) + armLE(UInt64(table.count), 4)
+      + armLE(UInt64(counts[index]), 4) + [0, 0, 0, 0]
+    position += table.count
+  }
+  for table in tables { bytes += table }
+  return bytes
+}
+
+private func armFile() -> [UInt8] {
+  var file = [UInt8](repeating: 0, count: 16_384)
+  func put(_ value: UInt64, at: Int, bytes: Int) {
+    for i in 0..<bytes { file[at + i] = UInt8(truncatingIfNeeded: value >> (8 * i)) }
+  }
+  put(UInt64(ElfMachine.aarch64), at: 18, bytes: 2)
+  put(1, at: 64, bytes: 4)
+  put(6, at: 68, bytes: 4)
+  put(256, at: 96, bytes: 8)
+  put(256, at: 104, bytes: 8)
+  put(16_384, at: 112, bytes: 8)
+  return file
+}
+
+private func armWord(_ memory: [UInt8], _ at: Int) -> UInt64 {
+  var value: UInt64 = 0
+  for i in 0..<8 { value |= UInt64(memory[at + i]) << UInt64(i * 8) }
+  return value
+}
+
+final class ArmImageBindingInstallationTests: XCTestCase {
+  private func run(memory: inout [UInt8], provider: inout ArmProvider) -> Bool {
+    let file = armFile()
+    let section = armRecords()
+    let image = InspectedImage(entry: 0, notes: ImageNotes(), programHeaders: 64..<120, loaderRecords: nil)
+    return file.withUnsafeBytes { fileBytes in
+      section.withUnsafeBytes { sectionBytes in
+        guard let directory = inspectLoaderRecords(sectionBytes, addressLimit: 16_384) else {
+          return false
+        }
+        let imports: [UInt64] = []
+        let runtime: [ResolvedArmRuntimeBinding] = []
+        let trusted = armLE(0, 2)
+        var scratch = [UInt8](repeating: 0, count: 9)
+        var rollback = [UInt8](repeating: 0, count: 256)
+        var signer = ArmSigner()
+        return imports.withUnsafeBufferPointer { importBuffer in
+          runtime.withUnsafeBufferPointer { runtimeBuffer in
+            trusted.withUnsafeBytes { trustedBytes in
+              memory.withUnsafeMutableBytes { memoryBytes in
+                scratch.withUnsafeMutableBytes { scratchBytes in
+                  rollback.withUnsafeMutableBytes { rollbackBytes in
+                    applyArmImageBindings(
+                      image, directory: directory, file: fileBytes, section: sectionBytes,
+                      memory: memoryBytes, imageBase: 0x1000,
+                      importAddresses: importBuffer, runtimeBindings: runtimeBuffer,
+                      trustedFeatures: trustedBytes, tlsBlockOffset: 0,
+                      scratch: scratchBytes, rollback: rollbackBytes,
+                      signer: &signer, provider: &provider)
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+
+  func testArmCompositionSignsAndInitializesAtomically() throws {
+    var memory = [UInt8](repeating: 0, count: 16_384)
+    for i in 0..<8 { memory[8 + i] = UInt8(truncatingIfNeeded: UInt64(32) >> (8 * i)) }
+    var provider = ArmProvider()
+    let file = armFile()
+    file.withUnsafeBytes { fileBytes in
+      let image = InspectedImage(
+        entry: 0, notes: ImageNotes(), programHeaders: 64..<120, loaderRecords: nil)
+      XCTAssertEqual(
+        plainImageBindingRollbackByteCount(image, file: fileBytes, memoryBytes: 16_384), 256)
+    }
+    try armRecords().withUnsafeBytes {
+      XCTAssertEqual(
+        armImageBindingScratchByteCount(
+          try XCTUnwrap(inspectLoaderRecords($0, addressLimit: 16_384))), 9)
+    }
+    XCTAssertTrue(run(memory: &memory, provider: &provider))
+    XCTAssertEqual(armWord(memory, 8), 0x1021)
+    XCTAssertEqual(memory[96], 0x5a)
+  }
+
+  func testArmLateFailureRestoresSignedWrites() {
+    var memory = [UInt8](repeating: 0, count: 16_384)
+    for i in 0..<8 { memory[8 + i] = UInt8(truncatingIfNeeded: UInt64(32) >> (8 * i)) }
+    let original = memory
+    var provider = ArmProvider(fail: true)
+    XCTAssertFalse(run(memory: &memory, provider: &provider))
+    XCTAssertEqual(memory, original)
+  }
+}

@@ -149,12 +149,13 @@ public func targetFeatureSetIsSupported(
 /// name. `trustedFeatures` must be independently derived from the CPU in the
 /// wire feature-set encoding and must not share storage with the image. The
 /// note's complete closure (including inherited and modifier features) must be
-/// a subset of those trusted features. Process `svec` admission remains a
-/// separate check.
+/// a subset of those trusted features. `processVScale` is the caller-established
+/// fixed process scale used by `targetSVecIsAdmitted`.
 public func inspectSigningCandidateForCPU(
   _ bytes: UnsafeRawBufferPointer, machine: UInt16, addressLimit: UInt64, finalized: Bool,
   requiresEntry: Bool, architectureBaselineSupported: Bool,
-  trustedFeatures: UnsafeRawBufferPointer, scratch: UnsafeMutableBufferPointer<BlakeCv>
+  trustedFeatures: UnsafeRawBufferPointer, processVScale: UInt8?,
+  scratch: UnsafeMutableBufferPointer<BlakeCv>
 ) -> InspectedImage? {
   guard architectureBaselineSupported,
     let imageMemory = relocationExtent(bytes.baseAddress, bytes.count),
@@ -166,7 +167,10 @@ public func inspectSigningCandidateForCPU(
     let target = image.notes.target,
     targetFeatureSetIsSupported(
       UnsafeRawBufferPointer(rebasing: bytes[target]), machine: machine,
-      trustedFeatures: trustedFeatures)
+      trustedFeatures: trustedFeatures),
+    targetSVecIsAdmitted(
+      UnsafeRawBufferPointer(rebasing: bytes[target]), machine: machine,
+      processVScale: processVScale)
   else { return nil }
   return image
 }
