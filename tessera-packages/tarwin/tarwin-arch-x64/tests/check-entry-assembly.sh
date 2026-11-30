@@ -454,10 +454,10 @@ python3 - "$root/Sources/TarwinArchX64Asm/Entry.S" "$root/Sources/TarwinArchX64/
 import sys
 text = open(sys.argv[1]).read()
 swift = open(sys.argv[2]).read()
-for offset in ('userCET = 224', 'userSSP = 232'):
+for offset in ('userCET = 224', 'userSSP = 232', 'xfdError = 240'):
     if offset not in swift:
         raise SystemExit('trap-frame layout is missing ' + offset)
-for equ in ('.equ TARWIN_X64_FRAME_USER_CET, 224', '.equ TARWIN_X64_FRAME_USER_SSP, 232'):
+for equ in ('.equ TARWIN_X64_FRAME_USER_CET, 224', '.equ TARWIN_X64_FRAME_USER_SSP, 232', '.equ TARWIN_X64_FRAME_XFD_ERROR, 240'):
     if equ not in text:
         raise SystemExit('entry assembly is missing ' + equ)
 start = text.index('tarwin_x64_exception_common:')
@@ -465,9 +465,19 @@ end = text.index('tarwin_x64_entry_speculation:', start)
 common = text[start:end]
 capture_u = common.index('mov $TARWIN_X64_MSR_U_CET, %ecx\n    rdmsr')
 capture_ssp = common.index('mov $TARWIN_X64_MSR_PL3_SSP, %ecx\n    rdmsr')
+capture_xfd = common.index('mov $TARWIN_X64_MSR_XFD_ERR, %ecx\n    rdmsr')
 xsave = common.index('xsave64 TARWIN_X64_FRAME_XSAVE(%rsp)')
-if not capture_u < capture_ssp < xsave:
-    raise SystemExit('user CET capture is not complete before trap-frame XSAVE')
+if not capture_u < capture_ssp < capture_xfd < xsave:
+    raise SystemExit('user machine-state capture is not complete before trap-frame XSAVE')
+xfd_window = common[capture_xfd:xsave]
+for required in (
+    'movq $0, TARWIN_X64_FRAME_XFD_ERROR(%rsp)', 'cmpq $7, TARWIN_X64_FRAME_VECTOR(%rsp)',
+    'mov $0xd, %eax', 'mov $1, %ecx', 'cpuid', 'test $0x10, %eax',
+    'mov %rax, TARWIN_X64_FRAME_XFD_ERROR(%rsp)', 'wrmsr'):
+    if required not in common[:xsave]:
+        raise SystemExit('XFD trap capture is missing ' + required)
+if xfd_window.count('wrmsr') != 1 or 'xor %edx, %edx' not in xfd_window:
+    raise SystemExit('entry does not clear IA32_XFD_ERR exactly once after preserving it')
 restore_u = common.index('mov TARWIN_X64_FRAME_USER_CET(%rsp), %rax')
 restore_ssp = common.index('mov TARWIN_X64_FRAME_USER_SSP(%rsp), %rax')
 xrstor = common.index('xrstor64 TARWIN_X64_FRAME_XSAVE(%rsp)')
