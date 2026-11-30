@@ -164,14 +164,17 @@ public struct EndpointSyncCalls<C: EndpointCallContext>: CallProvider {
   private mutating func create(_ words: UnsafeBufferPointer<UInt64>) -> CallResult {
     let family = words[0], proto = words[1], options = words[2]
     guard family <= 1, proto <= 3, options & ~3 == 0 else { return endpointCallError(1) }
-    // Raw/ICMP endpoints and IPv4-mapped dual-stack have no backend in this
-    // package. §15.3 permits Unsupported for a backend lack; silently
-    // treating either as TCP/IPv6-only would be a correctness bug.
-    guard proto <= 1 else { return endpointCallError(10) }
+    // IPv4-mapped dual-stack has no backend in this package. §15.3 permits
+    // Unsupported for a backend lack; silently treating it as IPv6-only
+    // would be a correctness bug.
     if options & 2 != 0 { return endpointCallError(family == 1 ? 10 : 1) }
     let entitlements = context.callerEntitlements()
-    let anyNetwork = entitlements & (NetWorker.networkClient | NetWorker.networkServer | (1 << 3))
-    guard anyNetwork != 0 else { return endpointCallError(5) }
+    if proto >= 2 {
+      guard entitlements & NetWorker.networkRaw != 0 else { return endpointCallError(5) }
+    } else {
+      let anyNetwork = entitlements & (NetWorker.networkClient | NetWorker.networkServer | (1 << 3))
+      guard anyNetwork != 0 else { return endpointCallError(5) }
+    }
     guard let minted = context.mintEndpoint(rights: TarwinRights.defaultCreated) else { return endpointCallError(32) }
     guard context.worker.createEndpoint(
       koid: minted.koid, family: UInt32(family), proto: UInt32(proto))
@@ -195,6 +198,8 @@ public struct EndpointSyncCalls<C: EndpointCallContext>: CallProvider {
         result = worker.bindDatagramEndpoint(
           koid, process: koid, local: address.address, port: address.port,
           packets: 64, bytes: 1 << 20, entitlements: entitlements)
+      } else if worker.endpointProtocol(koid) ?? 0 >= 2 {
+        return endpointCallError(10)
       } else {
         result = worker.bindEndpoint(
           koid, local: address.address, port: address.port, entitlements: entitlements)

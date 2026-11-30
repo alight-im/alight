@@ -170,11 +170,24 @@ final class EndpointCallsTests: XCTestCase {
     // unsupported family refused
     result = invoke(&provider, TarwinCall.endpointCreate, [9, 0, 0])
     XCTAssertNotEqual(result.status, 0)
-    // Raw/ICMP endpoint objects have no backend here: Unsupported, never
-    // silently TCP-shaped.
+    // Raw/ICMP endpoint objects require the raw entitlement. They are
+    // creatable objects, but their packet backend remains deliberately
+    // unsupported rather than silently TCP-shaped.
     for proto: UInt64 in [2, 3] {
       result = invoke(&provider, TarwinCall.endpointCreate, [0, proto, 0])
-      XCTAssertEqual(result.status, 10 | (6 << 32))
+      XCTAssertEqual(result.status, 5 | (6 << 32))
+    }
+    ctx.entitlements |= NetWorker.networkRaw
+    for proto: UInt64 in [2, 3] {
+      result = invoke(&provider, TarwinCall.endpointCreate, [0, proto, 0])
+      XCTAssertEqual(result.status, 0)
+      XCTAssertNotEqual(result.first, 0)
+      let koid = ctx.koidByHandle[result.first]!
+      XCTAssertEqual(ctx.worker.endpointProtocol(koid), UInt32(proto))
+      ctx.userMemory[0x1800 + proto * 0x100] = netAddress(0, 0, [127, 0, 0, 1])
+      XCTAssertEqual(
+        invoke(&provider, TarwinCall.endpointBind, [result.first, 0x1800 + proto * 0x100]).status,
+        10 | (6 << 32))
     }
     // DualStack is meaningful only on IPv6 and is unsupported with no
     // IPv4-mapped backend; on IPv4 it is malformed.

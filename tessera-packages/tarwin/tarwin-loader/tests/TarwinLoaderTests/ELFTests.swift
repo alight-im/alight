@@ -188,6 +188,20 @@ final class ELFTests: XCTestCase {
     gpu.put(1, at: 3008, width: 4)
     try setID(&gpu)
     XCTAssertNil(inspect(gpu))
+    var trailing = file
+    trailing.bytes[1364..<(1364 + gpuName.count)] = gpuName[...]
+    trailing.put(UInt64(20 + gpuName.count), at: 1120, width: 8)
+    trailing.put(1, at: 1220, width: 4)
+    trailing.put(3000, at: 1240, width: 8)
+    trailing.put(17, at: 1248, width: 8)
+    trailing.bytes[3000..<3008] = [84, 71, 80, 85, 26, 11, 1, 0]
+    try setID(&trailing)
+    XCTAssertNil(inspect(trailing))
+    var wrongBinaryCount = trailing
+    wrongBinaryCount.put(16, at: 1248, width: 8)
+    wrongBinaryCount.put(1, at: 3012, width: 4)
+    try setID(&wrongBinaryCount)
+    XCTAssertNil(inspect(wrongBinaryCount))
     var corrupt = file
     corrupt.bytes[256] ^= 1
     XCTAssertNil(inspect(corrupt))

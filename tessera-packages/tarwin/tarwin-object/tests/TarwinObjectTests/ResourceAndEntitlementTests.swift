@@ -74,8 +74,10 @@ final class ResourceAndEntitlementTests: XCTestCase {
         jobCeiling: .max))
     XCTAssertFalse(
       TarwinEntitlement.permits(required: 0, executable: .max, jobCeiling: .max))
+    XCTAssertTrue(
+      TarwinEntitlement.permits(required: TarwinEntitlement.networkRaw, executable: .max, jobCeiling: .max))
     XCTAssertFalse(
-      TarwinEntitlement.permits(required: 1 << 9, executable: .max, jobCeiling: .max))
+      TarwinEntitlement.permits(required: 1 << 10, executable: .max, jobCeiling: .max))
     XCTAssertFalse(
       TarwinEntitlement.permits(required: 1 << 31, executable: .max, jobCeiling: .max))
     XCTAssertEqual(

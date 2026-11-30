@@ -414,6 +414,7 @@ public final class NetWorker {
   public static var networkClient: UInt64 { 1 << 1 }
   public static var networkServer: UInt64 { 1 << 2 }
   public static var networkLocal: UInt64 { 1 << 3 }
+  public static var networkRaw: UInt64 { 1 << 9 }
 
   /// Bound local tuple per endpoint koid, fixed by bindEndpoint.
   private var boundTuples: [UInt64: (local: [UInt8], port: UInt16)] = [:]
