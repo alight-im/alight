@@ -721,15 +721,20 @@ public final class NetPump {
   }
 
   /// Withdraw addresses (RFC 8684 §3.4.2): REMOVE_ADDR carries no proof —
-  /// the ids themselves are the whole option. Subflows using a removed
-  /// address die by the peer's MP_TCPRST or ordinary close, not here.
+  /// the ids themselves are the whole option. Live local subflows using a
+  /// removed address stop receiving new mappings and close with the ordinary
+  /// TCP FIN exchange required for functioning paths.
   @discardableResult
   public func removeAddress(
     session: UInt64, ids: [UInt8], at now: UInt64, publish: (NetEgress) -> Bool
   ) -> Bool {
     guard !ids.isEmpty else { return false }
-    return emitSessionControl(
+    let sent = emitSessionControl(
       session, body: MpRemoveAddr(addressIds: ids).encode(), at: now, publish: publish)
+    if let box = sessions[session], !box.pipe.withdrawLocalAddresses(Set(ids)).isEmpty {
+      _ = serviceSession(session, at: now, publish: publish)
+    }
+    return sent
   }
 
   /// Begin RFC 8684 option R and attempt one MP_FASTCLOSE RST on each
