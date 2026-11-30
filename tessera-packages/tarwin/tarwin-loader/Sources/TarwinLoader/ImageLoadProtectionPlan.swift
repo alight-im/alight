@@ -7,6 +7,31 @@ private func protectionSeparate(_ left: Range<UInt>?, _ right: Range<UInt>?) -> 
   return !left.overlaps(right)
 }
 
+/// Caller-owned buffers for a complete post-load protection plan.
+///
+/// Each buffer must have one element per page of the reservation. They are
+/// independent typed ranges so the loader neither allocates nor imposes a
+/// packed scratch layout. `output` is the persistent final protection byte
+/// range; the other three are scratch and may be reused after installation.
+public struct ImageProtectionPlanBuffers {
+  public var sharingPlan: UnsafeMutableBufferPointer<UInt8>
+  public var relroPlan: UnsafeMutableBufferPointer<UInt8>
+  public var coverage: UnsafeMutableBufferPointer<UInt16>
+  public var output: UnsafeMutableBufferPointer<UInt8>
+
+  public init(
+    sharingPlan: UnsafeMutableBufferPointer<UInt8>,
+    relroPlan: UnsafeMutableBufferPointer<UInt8>,
+    coverage: UnsafeMutableBufferPointer<UInt16>,
+    output: UnsafeMutableBufferPointer<UInt8>
+  ) {
+    self.sharingPlan = sharingPlan
+    self.relroPlan = relroPlan
+    self.coverage = coverage
+    self.output = output
+  }
+}
+
 /// Produce the complete post-load page-protection plan for a validated image.
 ///
 /// This composes the section 7.2 sharing classification, exact RELRO sealing

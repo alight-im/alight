@@ -822,6 +822,73 @@ final class NetWorkerDatagramTests: XCTestCase {
     XCTAssertEqual(received(offloaded, 42), [[1, 2, 3]])
   }
 
+  func testOversizedDatagramSoftwareSplitsWithoutOffload() {
+    let worker = makeWorker()
+    _ = worker.createEndpoint(koid: 45)
+    XCTAssertNil(
+      worker.bindDatagramEndpoint(
+        45, process: 7, local: [10, 0, 0, 1], port: 5000, packets: 8, bytes: 65536,
+        entitlements: clientBits))
+    let payload = [UInt8](repeating: 7, count: 3000)
+    XCTAssertNil(
+      worker.sendDatagramTo(
+        45, destination: [10, 0, 0, 2], destinationPort: 6000, payload: payload,
+        hops: 64, at: 0))
+    let egress = worker.drainDriver()
+    // 3000 payload bytes at 1472 per segment: two full interior segments
+    // and a short final one — each an independently valid wire packet.
+    XCTAssertEqual(egress.count, 3)
+    var reassembled: [UInt8] = []
+    for frame in egress {
+      XCTAssertLessThanOrEqual(frame.bytes.count, 1500)
+      guard case .accepted(let datagram) = decodeUdp(frame.bytes) else {
+        XCTFail("each segment must be valid wire traffic")
+        return
+      }
+      reassembled.append(contentsOf: frame.bytes[datagram.payload..<datagram.payload + datagram.length])
+    }
+    XCTAssertEqual(reassembled, payload)
+  }
+
+  func testOversizedDatagramMergesWithSegmentationOffload() {
+    let worker = makeWorker()
+    worker.pump.udpSegmentationOffload = true
+    _ = worker.createEndpoint(koid: 45)
+    XCTAssertNil(
+      worker.bindDatagramEndpoint(
+        45, process: 7, local: [10, 0, 0, 1], port: 5000, packets: 8, bytes: 65536,
+        entitlements: clientBits))
+    let payload = [UInt8](repeating: 9, count: 3000)
+    XCTAssertNil(
+      worker.sendDatagramTo(
+        45, destination: [10, 0, 0, 2], destinationPort: 6000, payload: payload,
+        hops: 64, at: 0))
+    let egress = worker.drainDriver()
+    // One merged frame: a single large UDP datagram the hardware
+    // re-segments. Its length field covers the whole payload.
+    XCTAssertEqual(egress.count, 1)
+    let frame = egress[0].bytes
+    XCTAssertEqual(frame.count, 3000 + 28)
+    XCTAssertEqual(Int(frame[24]) << 8 | Int(frame[25]), 3000 + 8)
+  }
+
+  func testUndersizedDatagramUnaffectedBySegmentationOffload() {
+    let worker = makeWorker()
+    worker.pump.udpSegmentationOffload = true
+    _ = worker.createEndpoint(koid: 45)
+    XCTAssertNil(
+      worker.bindDatagramEndpoint(
+        45, process: 7, local: [10, 0, 0, 1], port: 5000, packets: 8, bytes: 65536,
+        entitlements: clientBits))
+    XCTAssertNil(
+      worker.sendDatagramTo(
+        45, destination: [10, 0, 0, 2], destinationPort: 6000, payload: [1, 2, 3],
+        hops: 64, at: 0))
+    let egress = worker.drainDriver()
+    XCTAssertEqual(egress.count, 1)
+    XCTAssertEqual(egress[0].bytes.count, 3 + 28)
+  }
+
   func testChecksumOffloadEncodesPartialAndMarksEgress() {
     func sendOne(_ offload: Bool) -> [UInt8] {
       let worker = makeWorker()

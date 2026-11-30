@@ -252,11 +252,12 @@ quiet-time policy across worker generations remains a composition concern.
     checksum comparison when the driver reported validation, never any
     structural check. Transmit checksum offload is consumed for UDP:
     checksum-capable interfaces receive partial-encoded frames and the TX
-    publication marks the offload request exactly per frame. Remaining
-    gap: no composition layer yet decides transmit hardware segmentation
-    from interface capabilities, TCP transmit checksums remain
-    software-always, and endpoint datagrams beyond one MTU never reach
-    the segmentation paths at all.
+    publication marks the offload request exactly per frame. Transmit
+    segmentation is decided per datagram: oversized datagrams merge for
+    hardware re-segmentation when the interface reports the offload and
+    expand in software into per-segment wire packets otherwise. Remaining
+    gap: TCP transmit checksums remain software-always, and no driver yet
+    consumes the segmentation metadata the rings now carry.
 
 ## §21.5 Queueing
 
