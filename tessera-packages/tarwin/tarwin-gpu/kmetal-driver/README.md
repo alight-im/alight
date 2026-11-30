@@ -21,8 +21,9 @@ KMetal's API and `MTL4Driver` protocols are stated in `kios/KMetal`.
   advance only on exact completion or failure (section 22.9), serial
   presentation queues with work-interval deadlines and separate GPU
   completion and compositor release (sections 22.8 and 22.9), verified
-  device-program admission (sections 22.5, 22.7 and 22.11), performance
-  counters as device resources and ordered logging control (section 22.10).
+  device-program admission (sections 22.5, 22.7 and 22.11), explicit video
+  session admission (sections 22.6 and 22.11), performance counters as
+  device resources and ordered logging control (section 22.10).
   API-visible state is validated before anything is encoded (section 22.5).
   The target has no dependencies, allocates nothing after setup and compiles
   for Embedded Swift. It also holds the driver's allocator of a GPU address
@@ -33,9 +34,10 @@ KMetal's API and `MTL4Driver` protocols are stated in `kios/KMetal`.
   with the profile's exact uncompressed linear BGRA8 source texture admitted
   before publication.
 
-Pipelines, compute, video sessions and capture are not implemented here, and no KMetal family in `kios/KMetal` uses these
-modules yet: KMetal has no `tessera.tvgpu` family, so nothing here has run
-beneath KMetal's `MTL4Driver`.
+Pipelines, compute and capture are not implemented here, and no KMetal
+family in `kios/KMetal` uses these modules yet: KMetal has no
+`tessera.tvgpu` family, so nothing here has run beneath KMetal's
+`MTL4Driver`.
 
 ## Evidence
 
@@ -96,6 +98,35 @@ the binary. The table records admission only; verification, compilation and
 pipeline or dispatch construction remain the loader and family backend's
 work. Tests: `KMetalProgramTests`; scale evidence:
 `KMetalProgramScaleBenchmarkTests`.
+
+## Video sessions
+
+`KMetalVideoSessionTable` is the driver-side admission boundary for explicit
+video sessions (Tarwin.md sections 22.6 and 22.11). A session names decode
+or encode and an immutable descriptor: exact family codec, profile, level
+and output-format identifiers, a resolution range, a reference-frame
+capacity and its protectedness. Creation succeeds only when trusted family
+hardware evidence exactly admits that shape — the resolution range inside
+the hardware's, the reference capacity no more than the hardware's — and
+the hardware reports session isolation, plus a protected path for a
+protected session; hardware without the codec, isolation or protected path
+fails creation rather than emulating it with weaker memory lifetime. The
+live context must hold the matching video operation class, and the
+protected class for a protected session. `validate(texture:in:…)` admits an
+object into a session's command only when the texture resolves in the
+session's own live context, carries the video-reference usage and sits on
+the correct side of the protected boundary — protected memory never enters
+an unprotected session and a protected session never uses unprotected
+memory. Bitstreams are input buffers of explicit commands; the table never
+scans memory for headers or frames, and bitstream parsing, reference,
+reconstruction, entropy and output roles remain the family's command
+validation. Every use resolves the generation ticket again against the live
+context and epoch. Closing ends the client reference at once while the slot
+drains behind submitted uses and the family's evidence that reference
+frames, reconstruction buffers, entropy state and firmware execution
+references are gone, so session memory is not reused while the device may
+still read it. Tests: `KMetalVideoSessionTests`; scale evidence:
+`KMetalVideoSessionScaleBenchmarkTests`.
 
 ## Performance counters
 
