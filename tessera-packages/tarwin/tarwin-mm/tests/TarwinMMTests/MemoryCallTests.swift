@@ -32,6 +32,9 @@ private final class MockMemoryContext: MemoryCallContext {
   var commitAction: ((MemoryObjectHandle, Range<Int>) -> Bool)?
   var readAction: ((MemoryObjectHandle, Int, UnsafeMutableRawBufferPointer) -> Bool)?
   var writeAction: ((MemoryObjectHandle, Int, UnsafeRawBufferPointer) -> Bool)?
+  var sliceAction: ((MemoryObjectHandle, Int, Int) -> MemoryObjectHandle?)?
+  var resizeAction: ((MemoryObjectHandle, Int) -> Bool)?
+  var decommitAction: ((MemoryObjectHandle, Range<Int>) -> Bool)?
 
   func setup() {
     let cells = UnsafeMutableBufferPointer<HandleCell>.allocate(capacity: 16)
@@ -118,6 +121,18 @@ private final class MockMemoryContext: MemoryCallContext {
     memory.objects.clone(object)
   }
 
+  func sliceMemoryObjectCopyOnWrite(
+    _ object: MemoryObjectHandle, offset: Int, count: Int
+  ) -> MemoryObjectHandle? {
+    if let sliceAction { return sliceAction(object, offset, count) }
+    return memory.objects.sliceCopyOnWrite(object, offset: offset, count: count)
+  }
+
+  func resizeMemoryObject(_ object: MemoryObjectHandle, pages: Int) -> Bool {
+    if let resizeAction { return resizeAction(object, pages) }
+    return memory.objects.resize(object, pages: pages)
+  }
+
   func destroyMemoryObject(_ object: MemoryObjectHandle) -> Bool {
     destroyedObjects.append(object)
     if destroyFailuresRemaining != 0 {
@@ -128,6 +143,7 @@ private final class MockMemoryContext: MemoryCallContext {
   }
 
   func decommitMemoryObject(_ object: MemoryObjectHandle, pageRange: Range<Int>) -> Bool {
+    if let decommitAction { return decommitAction(object, pageRange) }
     guard let pinFilePage, let unpinFilePage, let upgradeFilePage else {
       return memory.objects.decommit(object, pageRange: pageRange)
     }
@@ -182,13 +198,17 @@ private struct HarnessStorage {
   let bindings = UnsafeMutableBufferPointer<MemoryComposition.Binding>.allocate(capacity: 16)
   let internalObjects = UnsafeMutableBufferPointer<MemoryComposition.InternalObject>.allocate(capacity: 8)
   let reserveWords = UnsafeMutableBufferPointer<UInt64>.allocate(capacity: 1)
+  let physicalWords = UnsafeMutableBufferPointer<UInt64>.allocate(capacity: 1)
 
-  func makeContext() -> MockMemoryContext? {
+  func makeContext(physicalBitmap: UInt64 = 0) -> MockMemoryContext? {
     reserveWords[0] = (UInt64(1) << 6) | (UInt64(1) << 7)
+    physicalWords[0] = physicalBitmap
     let reserve = UnsafeBufferPointer(start: reserveWords.baseAddress, count: reserveWords.count)
+    let physical: UnsafeBufferPointer<UInt64>? = physicalBitmap == 0
+      ? nil : UnsafeBufferPointer(start: physicalWords.baseAddress, count: physicalWords.count)
     guard let objects = MemoryObjectSpace(
       objects: objects, entries: entries, pages: pages, bytes: bytes,
-      pageCapacity: 8, pageSize: 4096, contiguousReserve: reserve),
+      pageCapacity: 8, pageSize: 4096, contiguousReserve: reserve, physicalMemory: physical),
       let space = UserAddressSpace(
         mappings: mappings, reservations: reservations, architecture: .x64, userBits: 47)
     else { return nil }
@@ -922,6 +942,41 @@ final class MemoryCallTests: XCTestCase {
     }
   }
 
+  func testSealedDiscardableLockReportsEarlierLoss() {
+    let storage = HarnessStorage()
+    guard let context = storage.makeContext() else {
+      XCTFail("context")
+      return
+    }
+    var provider = MemorySyncCalls(context)
+    let memory = invoke(&provider, TarwinCall.memoryCreate, [4096, 8])
+    XCTAssertEqual(memory.status, 0)
+    context.flatMemoryBox.bytes[0x100] = 0x5a
+    XCTAssertEqual(invoke(&provider, TarwinCall.memoryWrite, [memory.first, 0, 0x100, 1]).status, 0)
+    guard let koid = context.koidByHandle[memory.first],
+      let object = context.memory.object(forKoid: koid)
+    else {
+      XCTFail("object")
+      return
+    }
+    XCTAssertEqual(invoke(&provider, TarwinCall.memoryUnlock, [memory.first]).status, 0)
+    XCTAssertEqual(context.memory.objects.discardVolatile(object), 1)
+    XCTAssertTrue(context.memory.objects.seal(object))
+    let lost = invoke(&provider, TarwinCall.memoryLock, [memory.first])
+    XCTAssertEqual(lost.status, 0)
+    XCTAssertEqual(lost.first, 0)
+    XCTAssertEqual(invoke(&provider, TarwinCall.memoryRead, [memory.first, 0, 0x200, 1]).status, 0)
+    XCTAssertEqual(context.flatMemoryBox.bytes[0x200], 0)
+    XCTAssertEqual(invoke(&provider, TarwinCall.memoryUnlock, [memory.first]).status, 0)
+    XCTAssertEqual(context.memory.objects.discardVolatile(object), 0)
+    let survived = invoke(&provider, TarwinCall.memoryLock, [memory.first])
+    XCTAssertEqual(survived.status, 0)
+    XCTAssertEqual(survived.first, 1)
+    XCTAssertEqual(
+      invoke(&provider, TarwinCall.memoryWrite, [memory.first, 0, 0x100, 1]).status,
+      syscallStatus(4, 1))
+  }
+
   func testDecommitRequiresBackingWriteAuthority() {
     let storage = HarnessStorage()
     guard let context = storage.makeContext(), let table = context.tablePtr else {
@@ -959,7 +1014,7 @@ final class MemoryCallTests: XCTestCase {
     XCTAssertEqual(context.flatMemoryBox.bytes[0x200], 0)
   }
 
-  func testCommitDoesNotClaimCompressedPagesAreResident() {
+  func testBackingProvidersHandleMemoryObjectCalls() {
     let storage = HarnessStorage()
     guard let context = storage.makeContext() else {
       XCTFail("context")
@@ -1023,6 +1078,9 @@ final class MemoryCallTests: XCTestCase {
             context.commitAction = nil
             context.readAction = nil
             context.writeAction = nil
+            context.sliceAction = nil
+            context.resizeAction = nil
+            context.decommitAction = nil
             keyPointer.deinitialize(count: 1)
             keyPointer.deallocate()
           }
@@ -1036,7 +1094,11 @@ final class MemoryCallTests: XCTestCase {
           let frameScratch = scratch
           XCTAssertEqual(
             invoke(&provider, TarwinCall.memoryRead, [memory.first, 0, 0x200, 1]).status,
-            syscallStatus(6, 1))
+            syscallStatus(10, 1))
+          context.flatMemoryBox.bytes[0x100] = 0x61
+          XCTAssertEqual(
+            invoke(&provider, TarwinCall.memoryWrite, [memory.first, 0, 0x100, 1]).status,
+            syscallStatus(10, 1))
           context.readAction = { object, offset, output in
             context.memory.objects.read(
               object, offset: offset, into: output, frameScratch: frameScratch,
@@ -1059,6 +1121,23 @@ final class MemoryCallTests: XCTestCase {
           XCTAssertEqual(invoke(&provider, TarwinCall.memoryWrite, [memory.first, 0, 0x180, 1]).status, 0)
           XCTAssertTrue(context.memory.objects.compressPage(
             object, page: 0, tagged: false, scratch: scratch, pool: &poolPointer.pointee, table: &table))
+          XCTAssertTrue(context.memory.objects.seal(object))
+          XCTAssertEqual(
+            invoke(&provider, TarwinCall.memoryWrite, [memory.first, 0, 0x180, 1]).status,
+            syscallStatus(4, 1))
+          XCTAssertEqual(
+            invoke(&provider, TarwinCall.memorySlice, [memory.first, 0, page, 1]).status,
+            syscallStatus(30, 1))
+          context.sliceAction = { object, offset, count in
+            context.memory.objects.sliceCopyOnWrite(
+              object, offset: offset, count: count,
+              compressedPool: &poolPointer.pointee, swapLedger: &ledgerPointer.pointee)
+          }
+          let slice = invoke(&provider, TarwinCall.memorySlice, [memory.first, 0, page, 1])
+          XCTAssertEqual(slice.status, 0)
+          XCTAssertEqual(invoke(&provider, TarwinCall.memoryRead, [slice.first, 0, 0x300, 1]).status, 0)
+          XCTAssertEqual(context.flatMemoryBox.bytes[0x300], 0x7e)
+          XCTAssertEqual(context.memory.objects.pageCompressed(object, page: 0), true)
           context.commitAction = { object, range in
             context.memory.objects.commit(
               object, pageRange: range, frameScratch: frameScratch,
@@ -1070,6 +1149,58 @@ final class MemoryCallTests: XCTestCase {
           XCTAssertEqual(context.memory.objects.committedBytes(object, pageRange: 0..<2), 2 * page)
           XCTAssertEqual(invoke(&provider, TarwinCall.memoryRead, [memory.first, 0, 0x200, 1]).status, 0)
           XCTAssertEqual(context.flatMemoryBox.bytes[0x200], 0x7e)
+
+          let resizable = invoke(&provider, TarwinCall.memoryCreate, [2 * page, 1])
+          XCTAssertEqual(resizable.status, 0)
+          guard let resizableKoid = context.koidByHandle[resizable.first],
+            let resizableObject = context.memory.object(forKoid: resizableKoid)
+          else {
+            XCTFail("resizable object")
+            return
+          }
+          let tailWritten = input.withUnsafeBytes {
+            context.memory.objects.write(resizableObject, offset: Int(page), from: $0)
+          }
+          XCTAssertTrue(tailWritten)
+          XCTAssertTrue(context.memory.objects.compressPage(
+            resizableObject, page: 1, tagged: false, scratch: scratch,
+            pool: &poolPointer.pointee, table: &table))
+          XCTAssertEqual(
+            invoke(&provider, TarwinCall.memoryResize, [resizable.first, page]).status,
+            syscallStatus(30, 1))
+          XCTAssertEqual(context.memory.objects.info(resizableObject)?.pages, 2)
+          context.resizeAction = { object, count in
+            context.memory.objects.resize(
+              object, pages: count, compressedPool: &poolPointer.pointee,
+              swapLedger: &ledgerPointer.pointee)
+          }
+          XCTAssertEqual(invoke(&provider, TarwinCall.memoryResize, [resizable.first, page]).status, 0)
+          XCTAssertEqual(poolPointer.pointee.usedBytes, 0)
+          XCTAssertEqual(invoke(&provider, TarwinCall.memoryResize, [resizable.first, 2 * page]).status, 0)
+          XCTAssertEqual(invoke(&provider, TarwinCall.memoryRead, [resizable.first, page, 0x400, 1]).status, 0)
+          XCTAssertEqual(context.flatMemoryBox.bytes[0x400], 0)
+          let rewrittenTail = input.withUnsafeBytes {
+            context.memory.objects.write(resizableObject, offset: Int(page), from: $0)
+          }
+          XCTAssertTrue(rewrittenTail)
+          XCTAssertTrue(context.memory.objects.compressPage(
+            resizableObject, page: 1, tagged: false, scratch: scratch,
+            pool: &poolPointer.pointee, table: &table))
+          let tailMapping = invoke(
+            &provider, TarwinCall.memoryMap, [resizable.first, page, page, 1, 0, (UInt64(1) << 43) + 4 * page])
+          XCTAssertEqual(tailMapping.status, 0)
+          XCTAssertEqual(
+            invoke(&provider, TarwinCall.memoryDecommit, [tailMapping.first, page]).status,
+            syscallStatus(10, 1))
+          context.decommitAction = { object, range in
+            context.memory.objects.decommit(
+              object, pageRange: range, compressedPool: &poolPointer.pointee,
+              swapLedger: &ledgerPointer.pointee)
+          }
+          XCTAssertEqual(invoke(&provider, TarwinCall.memoryDecommit, [tailMapping.first, page]).status, 0)
+          XCTAssertEqual(poolPointer.pointee.usedBytes, 0)
+          XCTAssertEqual(invoke(&provider, TarwinCall.memoryRead, [resizable.first, page, 0x400, 1]).status, 0)
+          XCTAssertEqual(context.flatMemoryBox.bytes[0x400], 0)
         }
       }
     }
@@ -1108,6 +1239,10 @@ final class MemoryCallTests: XCTestCase {
     context.flatMemoryBox.bytes[0x100] = 0xa5
     XCTAssertEqual(invoke(&provider, TarwinCall.memoryWrite, [first.first, 0, 0x100, 1]).status, 0)
     XCTAssertTrue(context.memory.objects.seal(sealedObject))
+    XCTAssertEqual(invoke(&provider, TarwinCall.memoryCommit, [base + 2 * page, page]).status, 0)
+    XCTAssertEqual(context.memory.objects.committedBytes(sealedObject, pageRange: 0..<1), page)
+    XCTAssertEqual(invoke(&provider, TarwinCall.memoryRead, [sealed.first, 0, 0x201, 1]).status, 0)
+    XCTAssertEqual(context.flatMemoryBox.bytes[0x201], 0)
     XCTAssertEqual(
       invoke(&provider, TarwinCall.memoryDecommit, [base, 3 * page]).status, syscallStatus(4, 1))
     XCTAssertEqual(invoke(&provider, TarwinCall.memoryRead, [first.first, 0, 0x200, 1]).status, 0)
@@ -1150,6 +1285,9 @@ final class MemoryCallTests: XCTestCase {
     let networkOnlyPolicy = invoke(&provider, TarwinCall.memorySetCachePolicy, [handle, 1])
     XCTAssertEqual(networkOnlyPolicy.status, syscallStatus(5, 1))
     context.entitlements = TarwinEntitlement.validMask
+    XCTAssertEqual(
+      invoke(&provider, TarwinCall.memorySetCachePolicy, [ordinary.first, 2]).status,
+      syscallStatus(23, 1))
     let policy = invoke(&provider, TarwinCall.memorySetCachePolicy, [handle, 1])
     XCTAssertEqual(policy.status, 0)
     // After mapping the second page, cache-policy change is Busy because any
@@ -1174,6 +1312,36 @@ final class MemoryCallTests: XCTestCase {
     // Shared-window slices use write-through aliasing; CopyOnWrite remains a snapshot.
     let shared = invoke(&provider, TarwinCall.memorySlice, [handle, 0, 4096, 0])
     XCTAssertEqual(shared.status, 0)
+  }
+
+  func testUncachedPolicyRequiresDeviceMemoryAcrossSharedViews() {
+    let storage = HarnessStorage()
+    guard let context = storage.makeContext(physicalBitmap: (1 << 4) | (1 << 5)),
+      let device = context.memory.objects.create(
+        kind: .physical, pages: 1, physicalBase: 5 * 4096, physicalUse: .mmioRange),
+      let firmware = context.memory.objects.create(
+        kind: .physical, pages: 1, physicalBase: 4 * 4096, physicalUse: .firmwareTable),
+      let deviceHandle = context.mintMemory(rights: TarwinRights.defaultCreated | TarwinRights.map),
+      let firmwareHandle = context.mintMemory(rights: TarwinRights.defaultCreated | TarwinRights.map)
+    else {
+      XCTFail("physical memory setup")
+      return
+    }
+    XCTAssertTrue(context.memory.bind(koid: deviceHandle.koid, object: device, options: 0))
+    XCTAssertTrue(context.memory.bind(koid: firmwareHandle.koid, object: firmware, options: 0))
+    var provider = MemorySyncCalls(context)
+    XCTAssertEqual(invoke(&provider, TarwinCall.memorySetCachePolicy, [deviceHandle.handle, 2]).status, 0)
+    XCTAssertEqual(
+      invoke(&provider, TarwinCall.memorySetCachePolicy, [firmwareHandle.handle, 2]).status,
+      syscallStatus(23, 1))
+    let deviceView = invoke(&provider, TarwinCall.memorySlice, [deviceHandle.handle, 0, 4096, 0])
+    let firmwareView = invoke(&provider, TarwinCall.memorySlice, [firmwareHandle.handle, 0, 4096, 0])
+    XCTAssertEqual(deviceView.status, 0)
+    XCTAssertEqual(firmwareView.status, 0)
+    XCTAssertEqual(invoke(&provider, TarwinCall.memorySetCachePolicy, [deviceView.first, 2]).status, 0)
+    XCTAssertEqual(
+      invoke(&provider, TarwinCall.memorySetCachePolicy, [firmwareView.first, 2]).status,
+      syscallStatus(23, 1))
   }
 
   func testCachePolicyFollowsSharedBackingAndSeparatesCowFrames() {
@@ -1564,7 +1732,7 @@ final class MemoryCallTests: XCTestCase {
     XCTAssertEqual(fault, .mapReadOnly)
     XCTAssertEqual(invoke(&provider, TarwinCall.memoryCommit, [floor, 4096]).status, 0)
     XCTAssertEqual(context.memory.objects.committedBytes(state.object, pageRange: 1..<2), 4096)
-    XCTAssertEqual(invoke(&provider, TarwinCall.memoryDecommit, [floor, 4096]).status, syscallStatus(1, 1))
+    XCTAssertEqual(invoke(&provider, TarwinCall.memoryDecommit, [floor, 4096]).status, syscallStatus(10, 1))
     context.pinFilePage = pin
     context.unpinFilePage = unpin
     context.upgradeFilePage = { token in

@@ -51,6 +51,10 @@ public protocol MemoryCallContext: AnyObject {
   /// resource exhaustion or a pinned-frame clone exclusion, never silent
   /// aliasing or dropped compressed/swap references.
   func cloneMemoryObject(_ object: MemoryObjectHandle) -> MemoryObjectHandle?
+  /// Snapshot a page window, retaining compressed and swapped backing.
+  func sliceMemoryObjectCopyOnWrite(_ object: MemoryObjectHandle, offset: Int, count: Int) -> MemoryObjectHandle?
+  /// Resize using the composition's compressed, swap and pager ownership.
+  func resizeMemoryObject(_ object: MemoryObjectHandle, pages: Int) -> Bool
   /// Destroy an internally owned mapping object with the full compressed,
   /// swap and file-pager resource ownership of the memory composition. These
   /// objects have no user handle; false leaves the internal record live so a
@@ -82,6 +86,16 @@ public protocol MemoryCallContext: AnyObject {
 }
 
 extension MemoryCallContext {
+  public func resizeMemoryObject(_ object: MemoryObjectHandle, pages: Int) -> Bool {
+    memory.objects.resize(object, pages: pages)
+  }
+
+  public func sliceMemoryObjectCopyOnWrite(
+    _ object: MemoryObjectHandle, offset: Int, count: Int
+  ) -> MemoryObjectHandle? {
+    memory.objects.sliceCopyOnWrite(object, offset: offset, count: count)
+  }
+
   public func commitMemoryObject(_ object: MemoryObjectHandle, pageRange: Range<Int>) -> Bool {
     memory.objects.commit(object, pageRange: pageRange)
   }
@@ -648,7 +662,7 @@ public struct MemorySyncCalls<C: MemoryCallContext>: CallProvider {
         guard !busy, !self.context.memory.objects.sharedSliceBlocksResize(object, pages: Int(pages))
         else { return memoryCallError(22) }
       }
-      return self.context.memory.objects.resize(object, pages: Int(pages))
+      return self.context.resizeMemoryObject(object, pages: Int(pages))
         ? CallResult(status: 0) : memoryCallError(30)
     }
   }
@@ -678,7 +692,7 @@ public struct MemorySyncCalls<C: MemoryCallContext>: CallProvider {
       let child = options == 0
         ? self.context.memory.objects.sliceShared(
           parent, offset: Int(offset / pageSize), count: Int(length / pageSize))
-        : self.context.memory.objects.sliceCopyOnWrite(
+        : self.context.sliceMemoryObjectCopyOnWrite(
           parent, offset: Int(offset / pageSize), count: Int(length / pageSize))
       guard let child else {
         self.context.memory.cancelEmptyReservation(binding)
@@ -741,13 +755,13 @@ public struct MemorySyncCalls<C: MemoryCallContext>: CallProvider {
           let written = bytes.withUnsafeBytes {
             self.context.writeMemoryObject(object, offset: objectOffset, from: $0)
           }
-          guard written else { return memoryCallError(6) }
+          guard written else { return memoryCallError(10) }
         } else {
           var bytes = [UInt8](repeating: 0, count: count)
           let read = bytes.withUnsafeMutableBytes {
             self.context.readMemoryObject(object, offset: objectOffset, into: $0)
           }
-          guard read else { return memoryCallError(6) }
+          guard read else { return memoryCallError(10) }
           guard self.context.copyOut(address: userAddress, bytes: bytes) else {
             return memoryCallError(1)
           }
@@ -1192,10 +1206,12 @@ public struct MemorySyncCalls<C: MemoryCallContext>: CallProvider {
           failure = 90
           return
         }
-        guard self.context.memory.objects.permitsWriting(object, pageRange: firstPage..<lastPage)
-        else {
-          failure = 4
-          return
+        if !commit {
+          guard self.context.memory.objects.permitsWriting(object, pageRange: firstPage..<lastPage)
+          else {
+            failure = 4
+            return
+          }
         }
         cursor = overlapEnd
       }
@@ -1218,7 +1234,7 @@ public struct MemorySyncCalls<C: MemoryCallContext>: CallProvider {
         } else {
           ok = self.context.decommitMemoryObject(object, pageRange: firstPage..<lastPage)
         }
-        if !ok { failure = commit ? 30 : 1 }
+        if !ok { failure = commit ? 30 : 10 }
         cursor = overlapEnd
       }
     }
@@ -1317,6 +1333,8 @@ public struct MemorySyncCalls<C: MemoryCallContext>: CallProvider {
     return withMemory(words[0], need: TarwinRights.manage) { koid, object, _ in
       // Unmapping does not undo the first publication of the object.
       guard !self.context.memory.hasEverBeenMapped(koid) else { return memoryCallError(22) }
+      guard policy != 2 || self.context.memory.objects.isDeviceMemory(object)
+      else { return memoryCallError(23) }
       let cachePolicy: MemoryCachePolicy
       switch policy {
       case 0: cachePolicy = .writeBack

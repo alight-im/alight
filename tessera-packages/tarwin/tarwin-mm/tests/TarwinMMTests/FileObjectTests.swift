@@ -268,6 +268,61 @@ private func withFileMemorySpace(
               pinFilePage: pin, unpinFilePage: unpin, upgradeFilePage: upgrade)
           }
           #expect(tailRead && tailMemory[0] == 90)
+          guard let fileWindow = space.sliceShared(file, offset: 1, count: 1),
+            let fileSnapshot = space.sliceCopyOnWrite(fileWindow, offset: 0, count: 1),
+            let nestedSnapshot = space.clone(fileSnapshot)
+          else {
+            Issue.record("partial file snapshots")
+            return
+          }
+          var snapshotBytes = [UInt8](repeating: 0xff, count: 2)
+          let windowRead = snapshotBytes.withUnsafeMutableBytes { output in
+            swapImage.withUnsafeBufferPointer { image in
+              space.read(
+                fileSnapshot, offset: 903, into: output, frameScratch: scratch,
+                compressedPool: &pool, ledger: &ledger, key: swapKey,
+                swapInput: { _ in UnsafeRawBufferPointer(image) },
+                compressedScratch: secondScratch, nonceScratch: nonceScratch,
+                pinFilePage: pin, unpinFilePage: unpin, upgradeFilePage: upgrade)
+            }
+          }
+          #expect(windowRead && snapshotBytes == [90, 0])
+          var nestedBytes = [UInt8](repeating: 0xff, count: 2)
+          let nestedRead = nestedBytes.withUnsafeMutableBytes { output in
+            swapImage.withUnsafeBufferPointer { image in
+              space.read(
+                nestedSnapshot, offset: 903, into: output, frameScratch: scratch,
+                compressedPool: &pool, ledger: &ledger, key: swapKey,
+                swapInput: { _ in UnsafeRawBufferPointer(image) },
+                compressedScratch: secondScratch, nonceScratch: nonceScratch,
+                pinFilePage: pin, unpinFilePage: unpin, upgradeFilePage: upgrade)
+            }
+          }
+          #expect(nestedRead && nestedBytes == [90, 0])
+          var changedTail: UInt8 = 0x24
+          let nestedWrite = withUnsafeBytes(of: &changedTail) { input in
+            swapImage.withUnsafeBufferPointer { image in
+              space.write(
+                nestedSnapshot, offset: 903, from: input, frameScratch: scratch,
+                compressedPool: &pool, ledger: &ledger, key: swapKey,
+                swapInput: { _ in UnsafeRawBufferPointer(image) },
+                compressedScratch: secondScratch, nonceScratch: nonceScratch,
+                pinFilePage: pin, unpinFilePage: unpin, upgradeFilePage: upgrade)
+            }
+          }
+          let fileSnapshotRead = snapshotBytes.withUnsafeMutableBytes {
+            space.read(fileSnapshot, offset: 903, into: $0)
+          }
+          let nestedAfterWrite = nestedBytes.withUnsafeMutableBytes {
+            space.read(nestedSnapshot, offset: 903, into: $0)
+          }
+          let destroyedNested = space.destroy(nestedSnapshot, unpinFilePage: unpin)
+          let destroyedFileSnapshot = space.destroy(fileSnapshot, unpinFilePage: unpin)
+          let destroyedFileWindow = space.destroy(fileWindow)
+          #expect(nestedWrite && fileSnapshotRead && snapshotBytes == [90, 0])
+          #expect(nestedAfterWrite && nestedBytes == [0x24, 0])
+          #expect(pager.fileBytes[4999] == 90)
+          #expect(destroyedNested && destroyedFileSnapshot && destroyedFileWindow)
           for i in 1..<10 { #expect(tailMemory[i] == 0) }
 
           // Releasing a shared file lease is not decommit: it leaves file
@@ -811,6 +866,43 @@ private func withFileMemorySpace(
           #expect(space.faultBacking(sequential, page: 2) == .file)
           let destroyedSequential = space.destroy(sequential, unpinFilePage: unpin)
           #expect(destroyedSequential)
+          pager.deallocateFrames()
+
+          guard let original = space.create(
+            kind: .file, pages: 28, fileObject: 7, fileSize: UInt64(fileByteCount)),
+            let window = space.sliceCopyOnWrite(original, offset: 5, count: 12)
+          else {
+            Issue.record("file readahead window")
+            return
+          }
+          let zeroed = space.decommit(window, pageRange: 2..<3)
+          let firstWindowFault = swapImage.withUnsafeBufferPointer { image in
+            space.resolveFault(
+              window, page: 0, writable: false, frameScratch: scratch,
+              compressedPool: &pool, ledger: &ledger, key: swapKey,
+              swapInput: { _ in UnsafeRawBufferPointer(image) },
+              compressedScratch: secondScratch, nonceScratch: nonceScratch,
+              pinFilePage: pin, unpinFilePage: unpin, upgradeFilePage: upgrade,
+              fileReadAhead: interactive)
+          }
+          let secondWindowFault = swapImage.withUnsafeBufferPointer { image in
+            space.resolveFault(
+              window, page: 1, writable: false, frameScratch: scratch,
+              compressedPool: &pool, ledger: &ledger, key: swapKey,
+              swapInput: { _ in UnsafeRawBufferPointer(image) },
+              compressedScratch: secondScratch, nonceScratch: nonceScratch,
+              pinFilePage: pin, unpinFilePage: unpin, upgradeFilePage: upgrade,
+              fileReadAhead: interactive)
+          }
+          let fifthPageKey = UInt64(7) ^ (UInt64(5) << 32)
+          let seventhPageKey = UInt64(7) ^ (UInt64(7) << 32)
+          let eighthPageKey = UInt64(7) ^ (UInt64(8) << 32)
+          #expect(zeroed && firstWindowFault == .mapReadOnly && secondWindowFault == .mapReadOnly)
+          #expect(pager.pages[fifthPageKey] != nil && pager.pages[eighthPageKey] != nil)
+          #expect(pager.pages[seventhPageKey] == nil)
+          let destroyedWindow = space.destroy(window, unpinFilePage: unpin)
+          let destroyedOriginal = space.destroy(original, unpinFilePage: unpin)
+          #expect(destroyedWindow && destroyedOriginal)
           pager.deallocateFrames()
 
           // A repeated nonzero forward stride becomes strided only after the
