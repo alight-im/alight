@@ -101,7 +101,7 @@ public struct VirtHandoffLedger: ~Copyable {
 
   private func bucket(_ identity: VirtBackingIdentity) -> Int? {
     guard !records.isEmpty, identity.valid else { return nil }
-    return Int(virtAvalanche(identity.backing) % UInt64(records.count))
+    return Int(virtAvalanche(identity.backing.chainHash) % UInt64(records.count))
   }
 
   private func link(_ slot: Int) {
