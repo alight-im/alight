@@ -406,6 +406,7 @@ extension CallContext: ThreadManagementContext {
         guard result == .ok else { return .applied(result) }
         registration.qos = qos
         registration.realtimePolicy = nil
+        state.refreshWaitPropagation()
         _ = state.schedulerHeart.dispatch(now: state.now().monotonic)
         return .applied(.ok)
       case .setRealtime(let period, let computation, let constraint):
@@ -420,6 +421,7 @@ extension CallContext: ThreadManagementContext {
         guard result == .ok else { return .applied(result) }
         registration.qos = 5
         registration.realtimePolicy = (period, computation, constraint)
+        state.refreshWaitPropagation()
         _ = state.schedulerHeart.dispatch(now: state.now().monotonic)
         return .applied(.ok)
       }

@@ -264,10 +264,11 @@ final class KernelState: @unchecked Sendable {
 
   /// Recompute every live donation target after one edge change. The graph is
   /// transitive, so refreshing only the immediate owner can leave a chain stale.
-  private func refreshWaitPropagation() {
+  func refreshWaitPropagation() {
     let time = now().monotonic
     for thread in threadObjects.keys {
       guard let base = waitClass(thread) else { continue }
+      _ = waitPropagation.reclassify(waiter: thread, to: base)
       let inherited = waitPropagation.propagatedClass(for: thread, baseClass: base)
       _ = schedulerHeart.propagateQoS(
         thread, to: inherited == base ? nil : inherited, now: time)
