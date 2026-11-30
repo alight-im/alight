@@ -91,6 +91,36 @@ public func selectFrequency(
   return best
 }
 
+/// Per-cluster frequency governor state. One accounting window's busy time
+/// decays into utilization; QoS boost and work-interval demand combine per
+/// section 12.7, and the thermal ceiling is reapplied to every selection.
+/// Input failure changes neither the utilization history nor the last pick.
+public struct ClusterFrequencyGovernor: Equatable, Sendable {
+  public private(set) var utilization = ClusterUtilization()
+  public private(set) var selectedPoint: Int?
+
+  public init() {}
+
+  /// Charge one accounting window and reselect. `qosBoostPpb` is the boost
+  /// of the running threads and `workIntervalPpb` the deepest active
+  /// work-interval demand, both computed by their owners. Returns nil when
+  /// the window is invalid or no point survives the ceiling.
+  @discardableResult
+  public mutating func update(
+    busyNS: UInt64, elapsedNS: UInt64, qosBoostPpb: UInt32, workIntervalPpb: UInt32,
+    points: UnsafeBufferPointer<FrequencyPoint>, thermalCeilingHz: UInt64
+  ) -> Int? {
+    guard utilization.charge(busyNS: busyNS, elapsedNS: elapsedNS) != nil else { return nil }
+    let demand = frequencyDemandPpb(
+      decayedUtilizationPpb: utilization.ppb, qosBoostPpb: qosBoostPpb,
+      workIntervalPpb: workIntervalPpb)
+    guard let pick = selectFrequency(points, demandPpb: demand, thermalCeilingHz: thermalCeilingHz)
+    else { return nil }
+    selectedPoint = pick
+    return pick
+  }
+}
+
 /// A platform idle state. Power is model-relative, latency and residency are
 /// nanoseconds. The caller supplies the tightest wake latency tolerated by
 /// the currently runnable QoS mix.
