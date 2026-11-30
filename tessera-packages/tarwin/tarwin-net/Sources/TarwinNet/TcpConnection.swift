@@ -294,6 +294,25 @@ public struct TcpConnection: ~Copyable {
   private var sampleDelivery: (flight: Flight, now: UInt64)?
   private var ecnRx = AccEcnReceiver()
   private var ecnTx = AccEcnSender()
+  private var ecnRxBytes = AccEcnByteReceiver()
+  private var ecnTxBytes = AccEcnByteSender()
+  private var accEcnInitialSent = false
+  /// Active-open client path probe owed again on the first data segment:
+  /// the pure handshake ACK is unreliable, so RFC 9768 repeats the probe
+  /// when forward data first leaves.
+  private var accEcnDataProbePending = false
+  /// Sequence span of the client first-data probe after its first emission.
+  /// A retransmission overlapping it suppresses the option as possible
+  /// evidence that a middlebox drops packets carrying unknown TCP options.
+  private var accEcnProbeDataRange: (start: UInt32, end: UInt32)?
+  /// RFC 9768 §3.2.3.2.4: incorrectly zeroed initial EE0B/EE1B values are
+  /// middlebox-mangling evidence. Once detected, this half-connection uses
+  /// conservative ACE-only interpretation and never consumes later options.
+  private var accEcnOptionsIgnored = false
+  /// Feedback mangling proof: CE bytes advanced while the reconciled CE
+  /// packet counter did not. RFC 9768 §3.2.3.2.5 then requires Not-ECT
+  /// for the remainder of this half-connection.
+  private var ecnCapableSendingDisabled = false
   /// The IP-ECN field that arrived on the SYN/ACK, for the Table 3
   /// handshake encoding on its pure ACK.
   private var synAckMark: IpEcn = .notEct
@@ -639,6 +658,10 @@ public struct TcpConnection: ~Copyable {
   private func aceBits() -> UInt8 {
     handshakeAcePending ? accEcnHandshakeAce(synAckMark) : ecnRx.ace
   }
+  private mutating func validateInitialAccEcnOption(_ option: AccEcnOption?) {
+    guard let option else { return }
+    if option.e0b == 0 || option.e1b == 0 { accEcnOptionsIgnored = true }
+  }
   private func synBaseOptions() -> [UInt8] {
     var options = tcpSynOptions(
       path, sack: true, shift: offeredShift, timestamp: localTimestamp, echo: 0)
@@ -690,7 +713,7 @@ public struct TcpConnection: ~Copyable {
       : nil
     return multipath.firstDataOptionBody(length: length, checksum: sum)
   }
-  private func packet(
+  private mutating func packet(
     _ seq: UInt32, _ flags: UInt8, _ data: [UInt8], omitFastOpen: Bool = false,
     joinProof: Bool = false, capableProof: Bool = false
   ) -> [UInt8] {
@@ -699,7 +722,7 @@ public struct TcpConnection: ~Copyable {
         path: path, sequence: seq, capacity: capacity, stamp: localTimestamp,
         accurate: accurate,
         mpBody: mpPassive?.synAckOptionBody() ?? mpJoinPassive?.synAckOptionBody(),
-        omitFastOpen: true)
+        omitFastOpen: true, omitAccEcn: true)
     }
     if flags == 2 {
       // SYN: AccECN-capable openers request with (AE,CWR,ECE) = (1,1,1).
@@ -713,6 +736,27 @@ public struct TcpConnection: ~Copyable {
     let ts = recent.map { tcpTimestamp(localTimestamp, echo: $0) } ?? []
     let room = min(40, (data.isEmpty ? path.mss : effectiveMss) - data.count)
     var opts = ts + ack.sackOption(available: (room & ~3) - ts.count)
+    // Congestion feedback has priority over optional signaling after loss
+    // feedback. A full three-field option is always used: truncation is an
+    // option-space optimization, never a wire requirement.
+    let optionLimit = min(40, room & ~3)
+    let probeOwed = !accEcnInitialSent || (accEcnDataProbePending && !data.isEmpty)
+    let dataEnd = seq &+ UInt32(data.count)
+    let probeRetransmission =
+      accEcnProbeDataRange.map { range in
+        delta(seq, range.end) < 0 && delta(dataEnd, range.start) > 0
+      } ?? false
+    if accurate, !probeRetransmission, let acc = ecnRxBytes.option(force: probeOwed),
+      opts.count + acc.count <= optionLimit
+    {
+      opts += acc
+      ecnRxBytes.noteOptionSent()
+      accEcnInitialSent = true
+      if accEcnDataProbePending, !data.isEmpty {
+        accEcnProbeDataRange = (start: seq, end: dataEnd)
+        accEcnDataProbePending = false
+      }
+    }
     // Repeat the negotiated keys on pure ACKs while their delivery is
     // unconfirmed, including the response to a retransmitted SYN/ACK.
     if let body = firstCapableData(seq: seq, data: data) {
@@ -745,7 +789,7 @@ public struct TcpConnection: ~Copyable {
     let ecnFlags: UInt8 = accurate ? (ace & 2 != 0 ? TcpEcnBit.cwr : 0) | (ace & 1 != 0 ? TcpEcnBit.ece : 0) : 0
     return path.encode(
       seq, ack.next, flags | ecnFlags, min(65535, ack.window >> receiveShift), opts, data,
-      ae: accurate && ace & 4 != 0, mark: accurate ? .ect1 : nil)
+      ae: accurate && ace & 4 != 0, mark: accurate && !ecnCapableSendingDisabled ? .ect1 : nil)
   }
   /// Fix the data-plane constants once negotiation completed. Idempotent.
   private mutating func armMultipath() {
@@ -1677,9 +1721,21 @@ public struct TcpConnection: ~Copyable {
     _ seq: UInt32, _ flags: UInt8, _ bytes: [UInt8], _ emit: ([UInt8]) -> Bool,
     omitFastOpen: Bool = false, joinProof: Bool = false, capableProof: Bool = false
   ) -> Bool {
+    let feedbackBefore = ecnRxBytes
+    let initialProbeBefore = accEcnInitialSent
+    let dataProbeBefore = accEcnDataProbePending
+    let probeRangeBefore = accEcnProbeDataRange
     guard emit(packet(
       seq, flags, bytes, omitFastOpen: omitFastOpen, joinProof: joinProof, capableProof: capableProof))
-    else { return false }
+    else {
+      // A frame declined by egress was never feedback. Keep the byte-counter
+      // deltas pending so the next emitted ACK carries the most recent values.
+      ecnRxBytes = feedbackBefore
+      accEcnInitialSent = initialProbeBefore
+      accEcnDataProbePending = dataProbeBefore
+      accEcnProbeDataRange = probeRangeBefore
+      return false
+    }
     if !bytes.isEmpty || flags & 1 != 0,
       case .pending(let dsn, let subflowSequence) = mpInfiniteSend
     {
@@ -1962,6 +2018,8 @@ public struct TcpConnection: ~Copyable {
           let synAckAce = aceValue(ae: p.ae, cwr: p.flags & 0x80 != 0, ece: p.flags & 0x40 != 0)
           if case .accurate = AccEcnNegotiation.clientMode(synAckAce: synAckAce) {
             accurate = true
+            accEcnDataProbePending = true
+            validateInitialAccEcnOption(p.options.accEcn)
             synAckMark = p.ecn
             if p.ecn == .ce { ecnRx.ceSynAck() }
             handshakeAcePending = true
@@ -2093,11 +2151,17 @@ public struct TcpConnection: ~Copyable {
     // RFC 9768 §3.2: every CE-marked Acceptable segment counts, control
     // packets and retransmissions included. SYN-bearing segments returned
     // above, so everything reaching here is countable.
-    if accurate, p.ecn == .ce { ecnRx.cePacket() }
+    if accurate {
+      ecnRxBytes.data(p.ecn, bytes: len)
+      if p.ecn == .ce { ecnRx.cePacket() }
+    }
     let advance = delta(p.ack, una)
     if advance > Int(unacknowledged) || advance < -maxPeerWindow {
       ackPending = true
       return true
+    }
+    if let probe = accEcnProbeDataRange, delta(p.ack, probe.end) >= 0 {
+      accEcnProbeDataRange = nil
     }
     var newlyAckedTime = false
     if let echo = p.options.timestampEcho {
@@ -2107,6 +2171,14 @@ public struct TcpConnection: ~Copyable {
         newlyAckedTime = true
       }
       if newlyAckedTime { latestTimestampEcho = echo }
+    }
+    // Decode byte-counter feedback once per non-superseded ACK. Presence of
+    // ECEB is exact byte feedback (including an exact zero); absent fields
+    // leave the ACE estimator as fallback.
+    var accByteDecode: (e0Bytes: UInt64?, ceBytes: UInt64?, e1Bytes: UInt64?)?
+    if accurate, !accEcnOptionsIgnored, let option = p.options.accEcn {
+      accByteDecode = ecnTxBytes.decode(
+        option, newlyAckedBytes: max(0, advance), newlyAckedTime: newlyAckedTime)
     }
     recordPeerActivity(now)
     if case .awaiting = joinConfirmation, p.ack == next {
@@ -2178,6 +2250,7 @@ public struct TcpConnection: ~Copyable {
     // ACK is undecodable and conservatively drops the inference.
     if accurate, expectHandshakeAce {
       expectHandshakeAce = false
+      validateInitialAccEcnOption(p.options.accEcn)
       if len == 0, p.options.sacks.isEmpty {
         let ace = aceValue(ae: p.ae, cwr: p.flags & 0x80 != 0, ece: p.flags & 0x40 != 0)
         if case .some(.ce) = ecnTx.serverHandshake(ace: ace) {
@@ -2200,13 +2273,17 @@ public struct TcpConnection: ~Copyable {
           // send timestamp, the RFC's freshness tie-break when bytes do not advance.
           var ceBytes = pendingCeBytes
           pendingCeBytes = 0
+          var aceMarks: Int?
           if accurate {
             let ace = aceValue(ae: p.ae, cwr: p.flags & 0x80 != 0, ece: p.flags & 0x40 != 0)
-            if let delta = ecnTx.decode(
+            aceMarks = ecnTx.decode(
               ace: ace, newlyAckedBytes: advance, newlyAckedTime: newlyAckedTime, mss: mss)
-            {
-              ceBytes += Int64(delta) * Int64(mss)
-            }
+          }
+          if let byteDelta = accByteDecode, let exact = byteDelta.ceBytes {
+            ceBytes += Int64(exact)
+            if exact > 0, aceMarks == .some(0) { ecnCapableSendingDisabled = true }
+          } else if let delta = aceMarks {
+            ceBytes += Int64(delta) * Int64(mss)
           }
           let roundEnd = delta(p.ack, roundSeq) >= 0
           if roundEnd { roundSeq = next }
@@ -2229,9 +2306,16 @@ public struct TcpConnection: ~Copyable {
     if prague != nil, advance <= 0, accurate, newlyAckedTime {
       let mss = max(1, effectiveMss - (recent == nil ? 0 : 12))
       let ace = aceValue(ae: p.ae, cwr: p.flags & 0x80 != 0, ece: p.flags & 0x40 != 0)
-      if let marks = ecnTx.decode(
-        ace: ace, newlyAckedBytes: 0, newlyAckedTime: true, mss: mss), marks > 0
-      {
+      let marks = ecnTx.decode(
+        ace: ace, newlyAckedBytes: 0, newlyAckedTime: true, mss: mss)
+      if let byteDelta = accByteDecode, let exact = byteDelta.ceBytes {
+        if exact > 0, marks == .some(0) { ecnCapableSendingDisabled = true }
+        if exact > 0 {
+          prague?.onAck(
+            ackedBytes: 0, ceBytes: Int64(exact), mss: Int64(mss),
+            srtt: (srtt ?? 1_000_000_000) / 1_000_000, roundEnd: false)
+        }
+      } else if let marks, marks > 0 {
         prague?.onAck(
           ackedBytes: 0, ceBytes: Int64(marks) * Int64(mss), mss: Int64(mss),
           srtt: (srtt ?? 1_000_000_000) / 1_000_000, roundEnd: false)
@@ -2446,7 +2530,12 @@ public struct TcpConnection: ~Copyable {
   var outputLimit: Int {
     let multipathBytes =
       needsFirstCapableData && next == mpSendBase ? 24 : (mpSendIdsn != 0 ? 28 : 0)
-    return max(0, effectiveMss - (recent == nil ? 0 : 12) - multipathBytes)
+    // Reserve the padded length-11 AccECN option whenever this data segment
+    // must carry feedback or the client first-data path probe. Otherwise a
+    // full-sized payload would leave no MTU bytes for the required option.
+    let accEcnBytes =
+      accurate && (accEcnDataProbePending || ecnRxBytes.hasPendingFeedback) ? 12 : 0
+    return max(0, effectiveMss - (recent == nil ? 0 : 12) - multipathBytes - accEcnBytes)
   }
 
   /// RFC 1191/4443 path-MTU feedback from an ICMP error quoting one of this

@@ -168,8 +168,18 @@ quiet-time policy across worker generations remains a composition concern.
 9. RACK-TLP is integrated. AccECN feedback now tracks freshness through
    strictly advancing echoed send timestamps: fresh duplicate ACKs feed
    Prague with zero newly acknowledged bytes, while same/older echoes remain
-   superseded and are ignored. The AccECN byte-counter TCP option remains
-   absent, so feedback is per-packet exact but per-byte approximate.
+   superseded and are ignored. The RFC 9768 byte-counter TCP option now has
+   wire parsing for both orders and legal truncated prefixes, receiver byte
+   counting, full three-field emission, handshake path probes, modulo-2^24
+   sender decode, and exact ECEB input to Prague. Active clients repeat the
+   handshake probe on the first data segment with MTU space reserved, omit
+   the option when that probe retransmits, ignore the incoming option stream
+   after incorrectly zeroed initial EE0B/EE1B fields, and disable ECN-capable
+   sending when CE bytes advance without the reconciled CE packet counter.
+   Remaining partial behavior is operational rather than wire-format absence:
+   emission never truncates fields to fit tight option space, repetition
+   scheduling is simple every-changed-ACK feedback, and generalized
+   option-loss detection/disablement beyond the first-data probe is absent.
 10. ~~No SYN-data / TCP Fast Open~~ FIXED. RFC 7413 wire handling,
     passive and active promotion/fallback behavior, composition-owned key
     rotation, exact remote cookie caching, endpoint option 20 and
