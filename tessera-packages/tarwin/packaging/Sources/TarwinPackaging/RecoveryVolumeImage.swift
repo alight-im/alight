@@ -359,7 +359,7 @@ private func volumeImageObjectSize(_ url: URL) -> UInt64? {
 /// Stage the authenticated layout into one formatted raw FAT volume image.
 /// The staging image has a random temporary name, while every byte inside it
 /// is deterministic; it is renamed only after the filesystem is synchronized.
-private func stageRecoveryVolumeImage(
+func stageRecoveryVolumeImage(
   from publication: URL, output: String,
   recoveryBootSet: (archive: [UInt8], signature: [UInt8])
 ) throws {
@@ -525,7 +525,7 @@ private func checkVolumeObject(
   }
 }
 
-private func checkBootableVolumeImage(
+func checkBootableVolumeImage(
   _ image: String, against publication: URL,
   recoveryArchive: [UInt8], recoverySignature: [UInt8]
 ) throws {

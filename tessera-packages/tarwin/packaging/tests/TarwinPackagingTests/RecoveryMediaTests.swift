@@ -832,4 +832,220 @@ final class RecoveryMediaTests: XCTestCase {
     let names = try FileManager.default.contentsOfDirectory(atPath: trainDirectory(output).path)
     XCTAssertEqual(Set(names), Set(trainRecoveryMediaObjectNames))
   }
+
+  private func mutateReleaseObject(_ root: URL, _ name: String, offset: UInt64 = 0) throws {
+    let url = root.appendingPathComponent(name)
+    let handle = try XCTUnwrap(FileHandle(forUpdatingAtPath: url.path))
+    defer { try? handle.close() }
+    try handle.seek(toOffset: offset)
+    let byte = try XCTUnwrap(try handle.read(upToCount: 1))
+    try handle.seek(toOffset: offset)
+    try handle.write(contentsOf: Data([byte[0] ^ 0xff]))
+    try handle.synchronize()
+  }
+
+  private func stageReleaseFixture(
+    fixture: RecoveryPackageFixture,
+    input: (directory: URL, archive: String, signature: String, kernel: Digest256),
+    output: URL
+  ) throws -> TrainReleaseLayoutReport {
+    try stageTrainReleaseLayout(
+      package: fixture.archive, recoveryBootSet: input.archive,
+      recoverySignature: input.signature, output: output.path,
+      authority: fixture.authority,
+      authenticateRecovery: recoveryAuthentication(
+        targetRoot: fixture.targetRoot, kernel: input.kernel))
+  }
+
+  private func validateReleaseFixture(
+    fixture: RecoveryPackageFixture,
+    input: (directory: URL, archive: String, signature: String, kernel: Digest256),
+    output: URL
+  ) throws -> TrainReleaseLayoutReport {
+    try validateTrainReleaseLayout(
+      release: output.path, authority: fixture.authority,
+      authenticateRecovery: recoveryAuthentication(
+        targetRoot: fixture.targetRoot, kernel: input.kernel))
+  }
+
+  func testTrainReleaseLayoutStagesAndValidatesEndToEnd() throws {
+    let fixture = try preparePackage()
+    defer { remove(fixture) }
+    let input = try writeRecoveryInputs(targetRoot: fixture.targetRoot)
+    defer { try? FileManager.default.removeItem(at: input.directory) }
+    let output = temporaryMediaRoot()
+    defer { try? FileManager.default.removeItem(at: output.deletingLastPathComponent()) }
+
+    let staged = try stageReleaseFixture(fixture: fixture, input: input, output: output)
+    XCTAssertEqual(staged.train.systemRoot, fixture.targetRoot)
+    XCTAssertEqual(staged.bootSet.kernelDigest, input.kernel)
+    let names = try FileManager.default.contentsOfDirectory(atPath: output.path)
+    XCTAssertEqual(
+      Set(names), Set(trainReleaseLayoutObjectNames + [trainReleaseInventoryObjectName]))
+    let inventoryBytes = try XCTUnwrap(
+      FileManager.default.contents(
+        atPath: output.appendingPathComponent(trainReleaseInventoryObjectName).path))
+    XCTAssertEqual(
+      try decodeTrainReleaseInventory([UInt8](inventoryBytes)), staged.inventory)
+    XCTAssertEqual(
+      FileManager.default.contents(atPath: fixture.archive),
+      FileManager.default.contents(
+        atPath: output.appendingPathComponent(trainReleasePackageObjectName).path))
+
+    let validated = try validateReleaseFixture(fixture: fixture, input: input, output: output)
+    XCTAssertEqual(validated.inventory, staged.inventory)
+    XCTAssertEqual(validated.train.systemRoot, fixture.targetRoot)
+  }
+
+  func testTrainReleaseLayoutBytesAreReproducible() throws {
+    let fixture = try preparePackage()
+    defer { remove(fixture) }
+    let input = try writeRecoveryInputs(targetRoot: fixture.targetRoot)
+    defer { try? FileManager.default.removeItem(at: input.directory) }
+    let first = temporaryMediaRoot()
+    let second = temporaryMediaRoot()
+    defer {
+      try? FileManager.default.removeItem(at: first.deletingLastPathComponent())
+      try? FileManager.default.removeItem(at: second.deletingLastPathComponent())
+    }
+    _ = try stageReleaseFixture(fixture: fixture, input: input, output: first)
+    _ = try stageReleaseFixture(fixture: fixture, input: input, output: second)
+
+    for name in trainReleaseLayoutObjectNames + [trainReleaseInventoryObjectName] {
+      XCTAssertEqual(
+        FileManager.default.contents(atPath: first.appendingPathComponent(name).path),
+        FileManager.default.contents(atPath: second.appendingPathComponent(name).path),
+        name)
+    }
+  }
+
+  func testATamperedReleaseArtifactIsRejectedByItsInventory() throws {
+    let fixture = try preparePackage()
+    defer { remove(fixture) }
+    let input = try writeRecoveryInputs(targetRoot: fixture.targetRoot)
+    defer { try? FileManager.default.removeItem(at: input.directory) }
+    let output = temporaryMediaRoot()
+    defer { try? FileManager.default.removeItem(at: output.deletingLastPathComponent()) }
+    _ = try stageReleaseFixture(fixture: fixture, input: input, output: output)
+    try mutateReleaseObject(output, trainReleaseMetadataObjectName)
+
+    XCTAssertThrowsError(try validateReleaseFixture(fixture: fixture, input: input, output: output)) {
+      error in
+      XCTAssertEqual(
+        error as? TrainReleaseLayoutError,
+        .objectDigestMismatch(trainReleaseMetadataObjectName))
+    }
+  }
+
+  func testANonreproducedReleaseImageIsRejectedEvenWhenItsInventoryMatches() throws {
+    let fixture = try preparePackage()
+    defer { remove(fixture) }
+    let input = try writeRecoveryInputs(targetRoot: fixture.targetRoot)
+    defer { try? FileManager.default.removeItem(at: input.directory) }
+    let output = temporaryMediaRoot()
+    defer { try? FileManager.default.removeItem(at: output.deletingLastPathComponent()) }
+    let staged = try stageReleaseFixture(fixture: fixture, input: input, output: output)
+    let imageURL = output.appendingPathComponent(trainReleaseRecoveryImageObjectName)
+    let imageSize = try XCTUnwrap(
+      FileManager.default.attributesOfItem(atPath: imageURL.path)[.size] as? NSNumber)
+    try mutateReleaseObject(
+      output, trainReleaseRecoveryImageObjectName, offset: imageSize.uint64Value - 1)
+    let imageBytes = try XCTUnwrap(FileManager.default.contents(atPath: imageURL.path))
+    var inventory = staged.inventory
+    inventory.recoveryImage = TrainReleaseObjectInventory(
+      size: UInt64(imageBytes.count), digest: sha256([UInt8](imageBytes)))
+    try Data(encodeTrainReleaseInventory(inventory)).write(
+      to: output.appendingPathComponent(trainReleaseInventoryObjectName))
+
+    XCTAssertThrowsError(try validateReleaseFixture(fixture: fixture, input: input, output: output)) {
+      error in
+      XCTAssertEqual(
+        error as? TrainReleaseLayoutError,
+        .artifactMismatch(trainReleaseRecoveryImageObjectName))
+    }
+  }
+
+  func testATamperedReleaseInventoryIsRejected() throws {
+    let fixture = try preparePackage()
+    defer { remove(fixture) }
+    let input = try writeRecoveryInputs(targetRoot: fixture.targetRoot)
+    defer { try? FileManager.default.removeItem(at: input.directory) }
+    let output = temporaryMediaRoot()
+    defer { try? FileManager.default.removeItem(at: output.deletingLastPathComponent()) }
+    _ = try stageReleaseFixture(fixture: fixture, input: input, output: output)
+    try mutateReleaseObject(output, trainReleaseInventoryObjectName, offset: 40)
+
+    XCTAssertThrowsError(try validateReleaseFixture(fixture: fixture, input: input, output: output)) {
+      error in
+      XCTAssertEqual(error as? TrainReleaseLayoutError, .inventoryDigestMismatch)
+    }
+  }
+
+  func testAForeignReleaseObjectIsRejected() throws {
+    let fixture = try preparePackage()
+    defer { remove(fixture) }
+    let input = try writeRecoveryInputs(targetRoot: fixture.targetRoot)
+    defer { try? FileManager.default.removeItem(at: input.directory) }
+    let output = temporaryMediaRoot()
+    defer { try? FileManager.default.removeItem(at: output.deletingLastPathComponent()) }
+    _ = try stageReleaseFixture(fixture: fixture, input: input, output: output)
+    try Data([1]).write(to: output.appendingPathComponent("foreign.bin"))
+
+    XCTAssertThrowsError(try validateReleaseFixture(fixture: fixture, input: input, output: output)) {
+      error in
+      XCTAssertEqual(error as? TrainReleaseLayoutError, .unexpectedObject("foreign.bin"))
+    }
+  }
+
+  func testReleaseStagingWritesAuthenticatedRecoveryBytesRatherThanRereadingInputs() throws {
+    let fixture = try preparePackage()
+    defer { remove(fixture) }
+    let input = try writeRecoveryInputs(targetRoot: fixture.targetRoot)
+    defer { try? FileManager.default.removeItem(at: input.directory) }
+    let output = temporaryMediaRoot()
+    defer { try? FileManager.default.removeItem(at: output.deletingLastPathComponent()) }
+    let original = try XCTUnwrap(FileManager.default.contents(atPath: input.archive))
+    let authentication: RecoveryBootSetAuthentication = { archive, _, _ in
+      var mutated = archive
+      mutated[0] ^= 0xff
+      try? Data(mutated).write(to: URL(fileURLWithPath: input.archive))
+      return RecoveryBootSetReport(
+        securityVersion: 7, systemRoot: fixture.targetRoot, kernelDigest: input.kernel,
+        kernelOptions: 0, debugImage: false)
+    }
+
+    _ = try stageTrainReleaseLayout(
+      package: fixture.archive, recoveryBootSet: input.archive,
+      recoverySignature: input.signature, output: output.path,
+      authority: fixture.authority, authenticateRecovery: authentication)
+    XCTAssertEqual(
+      original,
+      FileManager.default.contents(
+        atPath: output.appendingPathComponent(trainReleaseRecoveryArchiveObjectName).path))
+  }
+
+  func testTrainReleaseLayoutStagingAndValidationBenchmark() throws {
+    let fixture = try preparePackage(imageSectors: 128)
+    defer { remove(fixture) }
+    let input = try writeRecoveryInputs(targetRoot: fixture.targetRoot)
+    defer { try? FileManager.default.removeItem(at: input.directory) }
+    let output = temporaryMediaRoot()
+    defer { try? FileManager.default.removeItem(at: output.deletingLastPathComponent()) }
+
+    var start = Date()
+    let staged = try stageReleaseFixture(fixture: fixture, input: input, output: output)
+    let stagedElapsed = Date().timeIntervalSince(start)
+    let bytes = staged.inventory.objectsInCanonicalOrder.reduce(UInt64(0)) { $0 + $1.size }
+    let megabytes = Double(bytes) / (1024 * 1024)
+    print(
+      "release layout staging benchmark: wrote \(megabytes) MB in \(stagedElapsed)s "
+        + "(\(megabytes / stagedElapsed) MB/s)")
+    start = Date()
+    _ = try validateReleaseFixture(fixture: fixture, input: input, output: output)
+    let validationElapsed = Date().timeIntervalSince(start)
+    print(
+      "release layout validation benchmark: checked \(megabytes) MB in \(validationElapsed)s "
+        + "(\(megabytes / validationElapsed) MB/s)")
+    XCTAssertEqual(staged.train.systemRoot, fixture.targetRoot)
+  }
 }
