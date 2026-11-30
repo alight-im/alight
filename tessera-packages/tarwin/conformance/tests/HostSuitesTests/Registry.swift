@@ -105,6 +105,7 @@ private func tarwinRoot() -> URL {
     "integration.qemu-boot-guest", "integration.qemu-syscalls-guest",
     "integration.qemu-network-guest", "integration.metal-hosted",
     "integration.hosted-io-preflight", "platform.composition-boundaries", "boot.w0-boundaries",
+    "boot.section6-chain", "boot.section6-scenarios", "boot.section6-probes",
   ])
   #expect(scripts.contains { $0.id == "platform.embedded-compile" && $0.suite == "platform" && $0.requirements.isEmpty })
   #expect(scripts.contains { $0.id == "platform.entry-assembly" && $0.suite == "platform" && $0.requirements.isEmpty })
