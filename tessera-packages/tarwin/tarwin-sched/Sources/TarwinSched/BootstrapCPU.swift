@@ -1,3 +1,9 @@
+/// Where one thread resides in a CPU's run queue. This is observational
+/// scheduler state for the SMP composition; it carries no mutable access.
+public enum SchedulerThreadResidence: Equatable, Sendable {
+  case absent, suspended, ready, running, sleeping, receiving, serving
+}
+
 /// Single-CPU queue for early kernel threads before the SMP scheduler is
 /// online. The boot CPU owns all mutations with interrupts masked. Returns
 /// a thread ID for the architecture switch; zero selects the idle context.
@@ -26,6 +32,7 @@ public struct BootstrapCPU: ~Copyable {
     var periodService: UInt64 = 0
     var reservation: UInt64 = 0
     var deadlineArmed = false
+    var userReturnStopped = false
   }
   private var slots = InlineArray<64, Slot>(repeating: Slot())
   private var clocks = InlineArray<7, UInt64>(repeating: 0)
@@ -36,11 +43,15 @@ public struct BootstrapCPU: ~Copyable {
   private let identity: UInt64
   private var receiveEpoch: UInt64 = 0
   public private(set) var deadlineUsedPpb: UInt64 = 0
+  private var thermalPolicy: ThermalThrottlePolicy?
+  private var thermalWindowStart: UInt64 = 0
+  private var thermalService = InlineArray<7, UInt64>(repeating: 0)
 
   /// Supply the stable, unique nonzero CPU identity for direct service calls.
   public init(now: UInt64, identity: UInt64 = 0) {
     self.identity = identity
     last = now
+    thermalWindowStart = now
   }
   // Mutating reads let Embedded Swift borrow individual inline slots in place.
   public var running: UInt64 {
@@ -55,6 +66,67 @@ public struct BootstrapCPU: ~Copyable {
       if let i = active { return slots[i].id }
       return 0
     }
+  }
+
+  /// Instantaneous runnable load used only as a model-relative balancing
+  /// tiebreak. Sleeping, suspended, receiving and donated-server slots are
+  /// not independently runnable and therefore contribute nothing.
+  public var runnableLoad: UInt32 {
+    mutating get {
+      var load: UInt32 = 0
+      for i in slots.indices
+      where (slots[i].state == .ready || slots[i].state == .running)
+        && !slots[i].userReturnStopped
+      {
+        load += 1
+      }
+      return load
+    }
+  }
+
+  /// Locate a thread without accounting or otherwise mutating queue state.
+  public mutating func residence(of id: UInt64) -> SchedulerThreadResidence {
+    guard let i = find(id) else { return .absent }
+    switch slots[i].state {
+    case .free: return .absent
+    case .suspended: return .suspended
+    case .ready: return .ready
+    case .running: return .running
+    case .sleeping: return .sleeping
+    case .receiving: return .receiving
+    case .serving: return .serving
+    }
+  }
+
+  /// Visit the effective class of every resident thread once. This is an
+  /// observational snapshot under the caller's queue lock: sleeping and
+  /// suspended threads count because a later wake can still target this CPU,
+  /// and donated or interval-boosted precedence is the class that matters.
+  public mutating func forEachResidentEffectiveClass(_ body: (UInt8) -> Void) {
+    for i in slots.indices where slots[i].state != .free {
+      body(effectiveClass(i))
+    }
+  }
+
+  /// Whether this resident thread is stopped at the user-return boundary by
+  /// job freezing. The bit is independent of wait state: wake, migration and
+  /// QoS propagation preserve it, and only the job thaw path may clear it.
+  public mutating func isStoppedAtUserReturn(_ id: UInt64) -> Bool? {
+    guard let i = find(id), slots[i].state != .free else { return nil }
+    return slots[i].userReturnStopped
+  }
+
+  /// Mark the scheduler-visible result of the job-freeze user-return gate.
+  /// The caller sets this only when the architecture is at that boundary;
+  /// freezing a job while a thread runs inside the kernel does not itself
+  /// truncate kernel execution. Selection treats the bit as a hard veto.
+  @discardableResult
+  public mutating func setStoppedAtUserReturn(
+    _ id: UInt64, stopped: Bool, now: UInt64
+  ) -> Bool {
+    guard account(now), let i = find(id), slots[i].state != .free else { return false }
+    slots[i].userReturnStopped = stopped
+    return true
   }
 
   private mutating func find(_ id: UInt64) -> Int? {
@@ -113,6 +185,56 @@ public struct BootstrapCPU: ~Copyable {
     return overflow ? .max : v
   }
 
+  private mutating func resetThermalService() {
+    for i in thermalService.indices { thermalService[i] = 0 }
+  }
+
+  private mutating func advanceThermalWindow(now: UInt64, cursor: inout UInt64) {
+    guard let policy = thermalPolicy else { return }
+    let boundary = Self.sum(thermalWindowStart, policy.windowNS)
+    guard now >= boundary else { return }
+    let elapsed = now - thermalWindowStart
+    let windows = elapsed / policy.windowNS
+    guard windows != 0 else { return }
+    thermalWindowStart += windows * policy.windowNS
+    resetThermalService()
+    if cursor < thermalWindowStart { cursor = thermalWindowStart }
+  }
+
+  private mutating func chargeThermal(_ qos: UInt8, elapsed: UInt64) {
+    guard thermalPolicy != nil, qos < 7 else { return }
+    thermalService[Int(qos)] = Self.sum(thermalService[Int(qos)], elapsed)
+  }
+
+  private func thermalCapPpb(for qos: UInt8) -> UInt32? {
+    thermalPolicy?.capPpb(for: qos)
+  }
+
+  private func thermalLimit(for qos: UInt8) -> UInt64? {
+    guard let policy = thermalPolicy, let cap = thermalCapPpb(for: qos) else { return nil }
+    return thermalRuntimeLimit(windowNS: policy.windowNS, capPpb: cap)
+  }
+
+  private mutating func thermalAllows(_ i: Int) -> Bool {
+    let qos = effectiveClass(i)
+    guard let limit = thermalLimit(for: qos) else { return true }
+    return thermalService[Int(qos)] < limit
+  }
+
+  /// Install the CPU-time caps selected by the thermal composer. Installing
+  /// a policy starts a fresh accounting window; the composer owns the thermal
+  /// state machine and cadence, while the run queue owns enforcement.
+  public mutating func setThermalThrottlePolicy(
+    _ policy: ThermalThrottlePolicy?, now: UInt64
+  ) -> Bool {
+    if let policy, !policy.isValid { return false }
+    guard account(now) else { return false }
+    thermalPolicy = policy
+    thermalWindowStart = now
+    resetThermalService()
+    return true
+  }
+
   // Compute floor(17 * runtime / weight) without overflowing at long uptimes.
   private static func scaled(_ runtime: UInt64, _ weight: UInt64) -> UInt64 {
     let (whole, overflow) = (runtime / weight).multipliedReportingOverflow(by: 17)
@@ -130,6 +252,7 @@ public struct BootstrapCPU: ~Copyable {
     guard now >= last else { return false }
     defer { last = now }
     var cursor = last
+    advanceThermalWindow(now: now, cursor: &cursor)
     for i in slots.indices where slots[i].state == .ready || slots[i].state == .running {
       replenishDeadline(i, at: cursor)
     }
@@ -181,6 +304,7 @@ public struct BootstrapCPU: ~Copyable {
       clocks[q] = Self.sum(clocks[q], Self.scaled(elapsed, weights[q]))
       slots[i].served = Self.sum(slots[i].served, elapsed)
       slots[i].totalService = Self.sum(slots[i].totalService, elapsed)
+      chargeThermal(old, elapsed: elapsed)
       return
     }
 
@@ -232,6 +356,8 @@ public struct BootstrapCPU: ~Copyable {
       slots[i].served = Self.sum(slots[i].served, elapsed)
     }
     slots[i].totalService = Self.sum(slots[i].totalService, elapsed)
+    chargeThermal(SchedClass.deadline, elapsed: deadlineService)
+    chargeThermal(SchedClass.interactive, elapsed: interactiveService)
   }
 
   private mutating func request(_ i: Int, _ start: UInt64) {
@@ -545,6 +671,10 @@ public struct BootstrapCPU: ~Copyable {
     return end
   }
 
+  private mutating func dispatchEligible(_ i: Int) -> Bool {
+    !slots[i].userReturnStopped && thermalAllows(i)
+  }
+
   /// Call on wake, block, yield or timer expiry; a preemption before the
   /// end of a request preserves the outstanding virtual deadline.
   public mutating func select(now: UInt64, yield: Bool = false) -> UInt64 {
@@ -553,7 +683,7 @@ public struct BootstrapCPU: ~Copyable {
       replenishDeadline(i, at: now)
     }
     if let i = active {
-      if yield || slots[i].served >= slots[i].slice {
+      if yield || slots[i].served >= slots[i].slice || !dispatchEligible(i) {
         deschedule(i, now: now)
       } else {
         if starvationQuantum {
@@ -573,11 +703,11 @@ public struct BootstrapCPU: ~Copyable {
       slots[i].state = .ready
     }
     var highest: UInt8 = SchedClass.idle
-    for i in slots.indices where slots[i].state == .ready {
+    for i in slots.indices where slots[i].state == .ready && dispatchEligible(i) {
       highest = max(highest, effectiveClass(i))
     }
     var next: Int?
-    for i in slots.indices where slots[i].state == .ready {
+    for i in slots.indices where slots[i].state == .ready && dispatchEligible(i) {
       if let old = next, !dispatchBefore(key(i), key(old), now, highestClass: highest) { continue }
       next = i
     }
@@ -590,18 +720,40 @@ public struct BootstrapCPU: ~Copyable {
     return running
   }
 
-  /// A lone ordinary thread is tickless. Deadline state changes still need
-  /// one-shot budget and replenishment events without a competing thread.
+  /// A lone ordinary thread is tickless unless thermal policy caps its
+  /// class. Deadline state changes and thermal cap exhaustion or window
+  /// renewal still need one-shot events without a competing thread.
   public mutating func nextSliceEnd(now: UInt64) -> UInt64? {
-    guard account(now), let i = active else { return nil }
+    guard account(now) else { return nil }
+    var end = UInt64.max
+    var needsEvent = false
+    if let policy = thermalPolicy {
+      let boundary = Self.sum(thermalWindowStart, policy.windowNS)
+      for i in slots.indices
+      where slots[i].state == .ready || slots[i].state == .running {
+        if thermalCapPpb(for: effectiveClass(i)) != nil {
+          end = min(end, boundary)
+          needsEvent = true
+          break
+        }
+      }
+    }
+    guard let i = active else { return needsEvent ? end : nil }
     replenishDeadline(i, at: now)
     var hasCompetitor = false
-    var end = UInt64.max
     if slots[i].qos == SchedClass.deadline {
       if slots[i].remainingBudget != 0 {
         end = min(end, Self.sum(now, slots[i].remainingBudget))
+        needsEvent = true
       }
       end = min(end, Self.sum(slots[i].release, slots[i].period))
+      needsEvent = true
+    }
+    let runningClass = effectiveClass(i)
+    if let limit = thermalLimit(for: runningClass) {
+      let service = thermalService[Int(runningClass)]
+      end = min(end, service >= limit ? now : Self.sum(now, limit - service))
+      needsEvent = true
     }
     for j in slots.indices where slots[j].state == .ready {
       hasCompetitor = true
@@ -611,7 +763,9 @@ public struct BootstrapCPU: ~Copyable {
       end = min(end, Self.sum(now, slots[i].slice - min(slots[i].slice, slots[i].served)))
       return end
     }
-    return slots[i].qos == SchedClass.deadline && end > now ? end : nil
+    guard needsEvent else { return nil }
+    if end == now && now == .max { return nil }
+    return end
   }
 }
 
@@ -642,6 +796,7 @@ extension BootstrapCPU {
     fileprivate let periodService: UInt64
     fileprivate let reservation: UInt64
     fileprivate let deadlineArmed: Bool
+    fileprivate let userReturnStopped: Bool
 
     /// Whether importing this migration makes the thread runnable. Sleeping
     /// and suspended transfers never dispatch by themselves.
@@ -650,9 +805,23 @@ extension BootstrapCPU {
     /// Base scheduling class used by the composition's placement filter.
     public var schedulingClass: UInt8 { qos }
 
+    /// Effective class after donation, work-interval boost and deadline
+    /// budget exhaustion. Wake placement follows this class because section
+    /// 12.2 makes the donation the thread's current scheduling precedence.
+    public var effectiveSchedulingClass: UInt8 {
+      BootstrapCPU.migrationClass(
+        qos: qos, inherited: inheritedQos, workInterval: workIntervalQos,
+        remainingBudget: remainingBudget)
+    }
+
     /// Realtime reservation in parts per billion. This is accounting
     /// metadata, not authority: import still performs admission preflight.
     public var realtimeReservationPpb: UInt64 { reservation }
+
+    /// Job-freeze stop state. This travels with the queue slot so thawing the
+    /// job cannot accidentally release the thread on the wrong CPU or drop
+    /// the stop bit during migration.
+    public var isStoppedAtUserReturn: Bool { userReturnStopped }
   }
 
   private static func migrationClass(
@@ -701,11 +870,13 @@ extension BootstrapCPU {
       replenishDeadline(i, at: now)
     }
     var highest: UInt8 = SchedClass.idle
-    for i in slots.indices where slots[i].state == .ready {
+    for i in slots.indices where slots[i].state == .ready && dispatchEligible(i) {
       highest = max(highest, effectiveClass(i))
     }
     var best: Int?
-    for i in slots.indices where slots[i].state == .ready && slots[i].executor == .max {
+    for i in slots.indices
+    where slots[i].state == .ready && slots[i].executor == .max && dispatchEligible(i)
+    {
       if let old = best, !dispatchBefore(key(i), key(old), now, highestClass: highest) { continue }
       best = i
     }
@@ -744,7 +915,8 @@ extension BootstrapCPU {
       remainingBudget: slots[i].remainingBudget,
       periodService: slots[i].periodService,
       reservation: slots[i].reservation,
-      deadlineArmed: slots[i].deadlineArmed)
+      deadlineArmed: slots[i].deadlineArmed,
+      userReturnStopped: slots[i].userReturnStopped)
   }
 
   private mutating func matches(_ migration: Migration, _ i: Int) -> Bool {
@@ -767,6 +939,7 @@ extension BootstrapCPU {
       && slots[i].periodService == migration.periodService
       && slots[i].reservation == migration.reservation
       && slots[i].deadlineArmed == migration.deadlineArmed
+      && slots[i].userReturnStopped == migration.userReturnStopped
   }
 
   /// Preflight destination capacity and realtime admission. The caller holds
@@ -823,7 +996,8 @@ extension BootstrapCPU {
       relativeDeadline: migration.relativeDeadline, period: migration.period,
       budgetCapacity: migration.budgetCapacity, release: migration.release,
       remainingBudget: migration.remainingBudget, periodService: migration.periodService,
-      reservation: migration.reservation, deadlineArmed: migration.deadlineArmed)
+      reservation: migration.reservation, deadlineArmed: migration.deadlineArmed,
+      userReturnStopped: migration.userReturnStopped)
 
     let oldClass = Self.migrationClass(
       qos: slot.qos, inherited: slot.inheritedQos, workInterval: slot.workIntervalQos,

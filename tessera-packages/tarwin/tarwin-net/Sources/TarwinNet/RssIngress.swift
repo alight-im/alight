@@ -7,8 +7,10 @@
 /// Lanes drain round-robin. Frames whose transport tuple cannot be proven
 /// (non-TCP/UDP traffic, fragments, malformed or checksum-invalid packets)
 /// stay on their arrival lane; the input chain remains responsible for
-/// reassembly and validation. Queue counts follow the RssKey indirection
-/// model and must be powers of two.
+/// reassembly and validation. Power-of-two queue counts use the hash's low
+/// bits directly. Other counts require the driver-programmed indirection
+/// table those low bits index, exactly as receive-side scaling hardware
+/// maps hash slots onto physical queues.
 public struct RssIngress: Equatable, Sendable {
   public struct Frame: Equatable, Sendable {
     public let bytes: [UInt8]
@@ -20,14 +22,26 @@ public struct RssIngress: Equatable, Sendable {
 
   public let key: RssKey?
   public let queueCount: Int
+  /// Hash-slot indirection entries. Nil means the queue count itself is a
+  /// power of two and the masked hash is already the queue number.
+  public let indirection: [Int]?
   private var lanes: [[Frame]]
   private var nextLane = 0
 
-  public init?(key: RssKey? = nil, queueCount: Int) {
-    guard queueCount > 0, queueCount & (queueCount - 1) == 0 else { return nil }
+  public init?(key: RssKey? = nil, queueCount: Int, indirection: [Int]? = nil) {
+    guard queueCount > 0 else { return nil }
+    if let indirection {
+      guard !indirection.isEmpty,
+        indirection.count & (indirection.count - 1) == 0,
+        indirection.allSatisfy({ $0 >= 0 && $0 < queueCount })
+      else { return nil }
+    } else {
+      guard queueCount & (queueCount - 1) == 0 else { return nil }
+    }
     if queueCount > 1, key == nil { return nil }
     self.key = key
     self.queueCount = queueCount
+    self.indirection = indirection
     lanes = Array(repeating: [], count: queueCount)
   }
 
@@ -38,9 +52,16 @@ public struct RssIngress: Equatable, Sendable {
   public func steeringQueue(for packet: [UInt8], arrivalQueue: Int) -> Int? {
     guard arrivalQueue >= 0, arrivalQueue < queueCount else { return nil }
     guard let key, let tuple = transportTuple(packet),
-      let queue = key.queue(
-        of: queueCount, source: tuple.source, destination: tuple.destination,
+      let hash = key.hash(
+        source: tuple.source, destination: tuple.destination,
         sourcePort: tuple.sourcePort, destinationPort: tuple.destinationPort)
+    else { return arrivalQueue }
+    if let indirection {
+      return indirection[Int(hash & UInt32(indirection.count - 1))]
+    }
+    guard let queue = key.queue(
+      of: queueCount, source: tuple.source, destination: tuple.destination,
+      sourcePort: tuple.sourcePort, destinationPort: tuple.destinationPort)
     else { return arrivalQueue }
     return queue
   }

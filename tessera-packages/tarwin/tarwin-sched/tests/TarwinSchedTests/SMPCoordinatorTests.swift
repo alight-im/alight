@@ -1,0 +1,626 @@
+import TarwinSched
+import XCTest
+
+private final class SMPMachine: SchedulerMachine {
+  func save(thread: UInt64) {}
+  func restore(thread: UInt64) {}
+  func enterIdle() {}
+}
+
+private struct SMPTopology {
+  var cluster: UInt32
+  var features: UInt64 = .max
+  var capacity: UInt32 = 1_000
+  var energy: UInt32
+  var efficiency = false
+  var isolatedSiblings = false
+}
+
+private final class SMPFixture {
+  let count: Int
+  let hearts: UnsafeMutablePointer<SchedulerHeart<SMPMachine>>
+  let references: UnsafeMutableBufferPointer<SchedulerCPUReference<SMPMachine>>
+
+  init(_ topology: [SMPTopology]) {
+    count = topology.count
+    hearts = UnsafeMutablePointer<SchedulerHeart<SMPMachine>>.allocate(capacity: topology.count)
+    let referenceMemory = UnsafeMutablePointer<SchedulerCPUReference<SMPMachine>>.allocate(
+      capacity: topology.count)
+    references = UnsafeMutableBufferPointer(start: referenceMemory, count: topology.count)
+    for i in topology.indices {
+      hearts.advanced(by: i).initialize(
+        to: SchedulerHeart(now: 0, identity: UInt64(i + 1), machine: SMPMachine()))
+      referenceMemory.advanced(by: i).initialize(
+        to: SchedulerCPUReference(
+          heart: hearts.advanced(by: i), cluster: topology[i].cluster,
+          features: topology[i].features, capacity: topology[i].capacity,
+          energy: topology[i].energy, efficiency: topology[i].efficiency,
+          isolatedSiblings: topology[i].isolatedSiblings))
+    }
+  }
+
+  deinit {
+    for i in 0..<count {
+      hearts.advanced(by: i).deinitialize(count: 1)
+      references.baseAddress?.advanced(by: i).deinitialize(count: 1)
+    }
+    hearts.deallocate()
+    references.baseAddress?.deallocate()
+  }
+
+  func heart(_ cpu: Int) -> UnsafeMutablePointer<SchedulerHeart<SMPMachine>> {
+    hearts.advanced(by: cpu)
+  }
+
+  func withCoordinator<Result>(
+    _ body: (borrowing SchedulerSMPCoordinator<SMPMachine>) throws -> Result
+  ) rethrows -> Result {
+    let immutable = UnsafeBufferPointer(rebasing: references[..<count])
+    guard let coordinator = SchedulerSMPCoordinator(cpus: immutable) else {
+      preconditionFailure("fixture references failed SMP coordinator validation")
+    }
+    return try body(coordinator)
+  }
+
+  func environments() -> [SchedulerCPUEnvironment] {
+    (0..<count).map { _ in
+      SchedulerCPUEnvironment(online: true, thermalHeadroom: true, runningSiblingJob: 0)
+    }
+  }
+}
+
+private func emptyOffer() -> CpuOffer {
+  CpuOffer(
+    online: false, features: 0, capacity: 0, energy: 0, load: 0,
+    efficiency: false, idle: false, thermalHeadroom: false,
+    runningSiblingJob: 0, isolatedSiblings: false)
+}
+
+final class SMPCoordinatorTests: XCTestCase {
+  private func wakeOutcome(
+    fixture: SMPFixture,
+    thread: UInt64,
+    environments: [SchedulerCPUEnvironment],
+    ledger: inout DeadlineClusterLedger,
+    jobUsedPpb: UInt64 = 0,
+    migrateMachineFrame: (UInt64, Int, Int) -> Bool = { _, _, _ in true }
+  ) -> SchedulerWakeOutcome {
+    let environments = environments
+    var scratch = [CpuOffer](repeating: emptyOffer(), count: fixture.count)
+    return fixture.withCoordinator { coordinator in
+      environments.withUnsafeBufferPointer { environmentBuffer in
+        scratch.withUnsafeMutableBufferPointer { scratchBuffer in
+          coordinator.wake(
+            thread: thread, now: 100, job: 7, requiredFeatures: 0,
+            demand: 100, jobUsedPpb: jobUsedPpb, jobLimitPpb: .max, entitled: true,
+            environments: environmentBuffer, scratch: scratchBuffer, ledger: &ledger,
+            migrateMachineFrame: migrateMachineFrame)
+        }
+      }
+    }
+  }
+
+  private func balanceOutcome(
+    fixture: SMPFixture,
+    cluster: UInt32,
+    environments: [SchedulerCPUEnvironment],
+    ledger: inout DeadlineClusterLedger,
+    migrateMachineFrame: (UInt64, Int, Int) -> Bool = { _, _, _ in true }
+  ) -> SchedulerBalanceOutcome {
+    var queues = [CpuRunQueue](
+      repeating: CpuRunQueue(cluster: 0, load: 0, online: false), count: fixture.count)
+    var offers = [CpuOffer](repeating: emptyOffer(), count: fixture.count)
+    return fixture.withCoordinator { coordinator in
+      environments.withUnsafeBufferPointer { environmentBuffer in
+        queues.withUnsafeMutableBufferPointer { queueBuffer in
+          offers.withUnsafeMutableBufferPointer { offerBuffer in
+            coordinator.balanceCluster(
+              cluster, now: 100, environments: environmentBuffer,
+              queueScratch: queueBuffer, offerScratch: offerBuffer, ledger: &ledger,
+              placement: { _, _ in
+                SchedulerThreadPlacement(
+                  job: 7, requiredFeatures: 0, demand: 100,
+                  jobUsedPpb: 0, jobLimitPpb: .max, entitled: true)
+              },
+              migrateMachineFrame: migrateMachineFrame)
+          }
+        }
+      }
+    }
+  }
+
+  private func pullOutcome(
+    fixture: SMPFixture,
+    idleCPU: Int,
+    environments: [SchedulerCPUEnvironment],
+    ledger: inout DeadlineClusterLedger,
+    placement: (UInt64, BootstrapCPU.Migration) -> SchedulerThreadPlacement = { _, _ in
+      SchedulerThreadPlacement(
+        job: 7, requiredFeatures: 0, demand: 100,
+        jobUsedPpb: 0, jobLimitPpb: .max, entitled: true)
+    },
+    migrateMachineFrame: (UInt64, Int, Int) -> Bool = { _, _, _ in true }
+  ) -> SchedulerBalanceOutcome {
+    var queues = [CpuRunQueue](
+      repeating: CpuRunQueue(cluster: 0, load: 0, online: false), count: fixture.count)
+    return fixture.withCoordinator { coordinator in
+      environments.withUnsafeBufferPointer { environmentBuffer in
+        queues.withUnsafeMutableBufferPointer { queueBuffer in
+          coordinator.pullIntoIdleCPU(
+            idleCPU, now: 100, environments: environmentBuffer,
+            queueScratch: queueBuffer, ledger: &ledger,
+            placement: placement, migrateMachineFrame: migrateMachineFrame)
+        }
+      }
+    }
+  }
+
+  private func threeClusterLedger(
+    _ body: (inout DeadlineClusterLedger) throws -> Void
+  ) rethrows {
+    var slots = [DeadlineClusterSlot](repeating: DeadlineClusterSlot(), count: 3)
+    try slots.withUnsafeMutableBufferPointer { storage in
+      var ledger = DeadlineClusterLedger(storage: storage)
+      XCTAssertTrue(ledger.addCluster(0, capacityPpb: 1_000_000_000))
+      XCTAssertTrue(ledger.addCluster(1, capacityPpb: 1_000_000_000))
+      XCTAssertTrue(ledger.addCluster(2, capacityPpb: 1_000_000_000))
+      try body(&ledger)
+    }
+  }
+
+  func testSleepingWakeMigratesToLeastEnergyCPUAndMovesMachineFrameFirst() throws {
+    let fixture = SMPFixture([
+      SMPTopology(cluster: 0, energy: 8),
+      SMPTopology(cluster: 0, energy: 3),
+    ])
+    let source = fixture.heart(0)
+    XCTAssertTrue(source.pointee.create(id: 9, qos: SchedClass.normal))
+    XCTAssertEqual(source.pointee.wake(9, now: 0), .leftIdle(to: 9))
+    XCTAssertEqual(source.pointee.blockRunning(now: 10), .enteredIdle(from: 9))
+
+    var frameMoves: [(UInt64, Int, Int)] = []
+    threeClusterLedger { ledger in
+      let outcome = wakeOutcome(
+        fixture: fixture, thread: 9, environments: fixture.environments(), ledger: &ledger
+      ) { thread, source, destination in
+        frameMoves.append((thread, source, destination))
+        XCTAssertEqual(fixture.heart(0).pointee.residence(of: 9), .sleeping)
+        XCTAssertEqual(fixture.heart(1).pointee.residence(of: 9), .absent)
+        return true
+      }
+      XCTAssertEqual(outcome, .migrated(from: 0, to: 1, transition: .leftIdle(to: 9)))
+    }
+    XCTAssertEqual(frameMoves.count, 1)
+    XCTAssertEqual(frameMoves.first?.0, 9)
+    XCTAssertEqual(frameMoves.first?.1, 0)
+    XCTAssertEqual(frameMoves.first?.2, 1)
+    XCTAssertEqual(fixture.heart(0).pointee.residence(of: 9), .absent)
+    XCTAssertEqual(fixture.heart(1).pointee.residence(of: 9), .running)
+    XCTAssertEqual(fixture.heart(1).pointee.running, 9)
+  }
+
+  func testSleepingWakeStaysWhenSourceIsAlreadyBest() throws {
+    let fixture = SMPFixture([
+      SMPTopology(cluster: 0, energy: 2),
+      SMPTopology(cluster: 0, energy: 8),
+    ])
+    let source = fixture.heart(0)
+    XCTAssertTrue(source.pointee.create(id: 9, qos: SchedClass.normal))
+    XCTAssertEqual(source.pointee.wake(9, now: 0), .leftIdle(to: 9))
+    XCTAssertEqual(source.pointee.blockRunning(now: 10), .enteredIdle(from: 9))
+
+    var frameMoves = 0
+    threeClusterLedger { ledger in
+      let outcome = wakeOutcome(
+        fixture: fixture, thread: 9, environments: fixture.environments(), ledger: &ledger
+      ) { _, _, _ in
+        frameMoves += 1
+        return true
+      }
+      XCTAssertEqual(outcome, .woke(cpu: 0, transition: .leftIdle(to: 9)))
+    }
+    XCTAssertEqual(frameMoves, 0)
+    XCTAssertEqual(fixture.heart(0).pointee.residence(of: 9), .running)
+    XCTAssertEqual(fixture.heart(1).pointee.residence(of: 9), .absent)
+  }
+
+  func testRunnableLoadBreaksEnergyTiesTowardEmptierCPU() throws {
+    let fixture = SMPFixture([
+      SMPTopology(cluster: 0, energy: 8),
+      SMPTopology(cluster: 0, energy: 3),
+      SMPTopology(cluster: 0, energy: 3),
+    ])
+    let source = fixture.heart(0)
+    XCTAssertTrue(source.pointee.create(id: 9, qos: SchedClass.normal))
+    XCTAssertEqual(source.pointee.wake(9, now: 0), .leftIdle(to: 9))
+    XCTAssertEqual(source.pointee.blockRunning(now: 10), .enteredIdle(from: 9))
+    let loaded = fixture.heart(1)
+    XCTAssertTrue(loaded.pointee.create(id: 20, qos: SchedClass.normal))
+    XCTAssertEqual(loaded.pointee.wake(20, now: 0), .leftIdle(to: 20))
+
+    threeClusterLedger { ledger in
+      let outcome = wakeOutcome(
+        fixture: fixture, thread: 9, environments: fixture.environments(), ledger: &ledger)
+      XCTAssertEqual(outcome, .migrated(from: 0, to: 2, transition: .leftIdle(to: 9)))
+    }
+    XCTAssertEqual(fixture.heart(2).pointee.running, 9)
+  }
+
+  func testSuspendedWakeMigratesWithoutMachineFrame() throws {
+    let fixture = SMPFixture([
+      SMPTopology(cluster: 0, energy: 8),
+      SMPTopology(cluster: 0, energy: 2),
+    ])
+    XCTAssertTrue(fixture.heart(0).pointee.create(id: 9, qos: SchedClass.normal))
+    threeClusterLedger { ledger in
+      let outcome = wakeOutcome(
+        fixture: fixture, thread: 9, environments: fixture.environments(), ledger: &ledger
+      ) { _, _, _ in
+        XCTFail("a never-entered suspended thread has no machine frame")
+        return false
+      }
+      XCTAssertEqual(outcome, .migrated(from: 0, to: 1, transition: .leftIdle(to: 9)))
+    }
+    XCTAssertEqual(fixture.heart(1).pointee.running, 9)
+  }
+
+  func testMachineFrameFailureLeavesEveryQueueUntouched() throws {
+    let fixture = SMPFixture([
+      SMPTopology(cluster: 0, energy: 8),
+      SMPTopology(cluster: 0, energy: 2),
+    ])
+    let source = fixture.heart(0)
+    XCTAssertTrue(source.pointee.create(id: 9, qos: SchedClass.normal))
+    XCTAssertEqual(source.pointee.wake(9, now: 0), .leftIdle(to: 9))
+    XCTAssertEqual(source.pointee.blockRunning(now: 10), .enteredIdle(from: 9))
+
+    threeClusterLedger { ledger in
+      let outcome = wakeOutcome(
+        fixture: fixture, thread: 9, environments: fixture.environments(), ledger: &ledger
+      ) { _, _, _ in false }
+      XCTAssertEqual(
+        outcome, .rejected(.machineFrameMigrationFailed(from: 0, to: 1)))
+    }
+    XCTAssertEqual(fixture.heart(0).pointee.residence(of: 9), .sleeping)
+    XCTAssertEqual(fixture.heart(1).pointee.residence(of: 9), .absent)
+  }
+
+  func testDeadlineWakeSkipsClusterWithoutLedgerCapacity() throws {
+    let fixture = SMPFixture([
+      SMPTopology(cluster: 0, energy: 8),
+      SMPTopology(cluster: 1, energy: 2),
+      SMPTopology(cluster: 2, energy: 4),
+    ])
+    let source = fixture.heart(0)
+    XCTAssertTrue(source.pointee.createDeadline(
+      id: 9, budget: 1_000_000, period: 10_000_000, deadline: 10_000_000,
+      jobUsedPpb: 0, jobLimitPpb: .max, entitled: true))
+    XCTAssertEqual(source.pointee.wake(9, now: 0), .leftIdle(to: 9))
+    XCTAssertEqual(source.pointee.blockRunning(now: 10), .enteredIdle(from: 9))
+    let reservation = reservationPpb(1_000_000, 10_000_000, 10_000_000)
+
+    var clusterZeroUse: UInt64?
+    var clusterOneUse: UInt64?
+    var clusterTwoUse: UInt64?
+    threeClusterLedger { ledger in
+      XCTAssertTrue(ledger.admit(
+        reservation, into: 0, jobUsedPpb: 0, jobLimitPpb: .max, entitled: true))
+      XCTAssertTrue(ledger.admit(
+        900_000_000, into: 1, jobUsedPpb: 0, jobLimitPpb: .max, entitled: true))
+      let outcome = wakeOutcome(
+        fixture: fixture, thread: 9, environments: fixture.environments(), ledger: &ledger)
+      XCTAssertEqual(outcome, .migrated(from: 0, to: 2, transition: .leftIdle(to: 9)))
+      clusterZeroUse = ledger.usedPpb(of: 0)
+      clusterOneUse = ledger.usedPpb(of: 1)
+      clusterTwoUse = ledger.usedPpb(of: 2)
+    }
+    XCTAssertEqual(clusterZeroUse, 0)
+    XCTAssertEqual(clusterOneUse, 900_000_000)
+    XCTAssertEqual(clusterTwoUse, reservation)
+    XCTAssertEqual(fixture.heart(2).pointee.running, 9)
+  }
+
+  func testFeatureConfinementOverridesEnergyOrdering() throws {
+    let fixture = SMPFixture([
+      SMPTopology(cluster: 0, features: 1, energy: 8),
+      SMPTopology(cluster: 0, features: 1, energy: 2),
+      SMPTopology(cluster: 0, features: 3, energy: 5),
+    ])
+    XCTAssertTrue(fixture.heart(0).pointee.create(id: 9, qos: SchedClass.normal))
+
+    let environments = fixture.environments()
+    var scratch = [CpuOffer](repeating: emptyOffer(), count: fixture.count)
+    let outcome = fixture.withCoordinator { coordinator in
+      environments.withUnsafeBufferPointer { environmentBuffer in
+        scratch.withUnsafeMutableBufferPointer { scratchBuffer in
+          var slots = [DeadlineClusterSlot](repeating: DeadlineClusterSlot(), count: 1)
+          return slots.withUnsafeMutableBufferPointer { storage in
+            var ledger = DeadlineClusterLedger(storage: storage)
+            XCTAssertTrue(ledger.addCluster(0, capacityPpb: 3_000_000_000))
+            return coordinator.wake(
+              thread: 9, now: 100, job: 7, requiredFeatures: 3,
+              demand: 100, jobUsedPpb: 0, jobLimitPpb: .max, entitled: true,
+              environments: environmentBuffer, scratch: scratchBuffer, ledger: &ledger,
+              migrateMachineFrame: { _, _, _ in true })
+          }
+        }
+      }
+    }
+    XCTAssertEqual(outcome, .migrated(from: 0, to: 2, transition: .leftIdle(to: 9)))
+  }
+
+  func testRunnableUnknownAndDuplicateThreadsFailClosed() throws {
+    let fixture = SMPFixture([
+      SMPTopology(cluster: 0, energy: 3),
+      SMPTopology(cluster: 0, energy: 3),
+    ])
+    XCTAssertTrue(fixture.heart(0).pointee.create(id: 9, qos: SchedClass.normal))
+    XCTAssertEqual(fixture.heart(0).pointee.wake(9, now: 0), .leftIdle(to: 9))
+    XCTAssertTrue(fixture.heart(1).pointee.create(id: 10, qos: SchedClass.normal))
+
+    threeClusterLedger { ledger in
+      XCTAssertEqual(
+        wakeOutcome(fixture: fixture, thread: 9, environments: fixture.environments(), ledger: &ledger),
+        .rejected(.notRunnable(cpu: 0)))
+      XCTAssertEqual(
+        wakeOutcome(fixture: fixture, thread: 99, environments: fixture.environments(), ledger: &ledger),
+        .rejected(.unknownThread))
+    }
+
+    XCTAssertTrue(fixture.heart(1).pointee.create(id: 9, qos: SchedClass.normal))
+    threeClusterLedger { ledger in
+      XCTAssertEqual(
+        wakeOutcome(fixture: fixture, thread: 9, environments: fixture.environments(), ledger: &ledger),
+        .rejected(.ambiguousThread))
+    }
+  }
+  func testPeriodicBalanceMovesOneReadyThreadWithinCluster() throws {
+    let fixture = SMPFixture([
+      SMPTopology(cluster: 0, energy: 8),
+      SMPTopology(cluster: 0, energy: 3),
+      SMPTopology(cluster: 1, energy: 1),
+    ])
+    let source = fixture.heart(0)
+    XCTAssertTrue(source.pointee.create(id: 1, qos: SchedClass.normal))
+    XCTAssertTrue(source.pointee.create(id: 2, qos: SchedClass.normal))
+    XCTAssertEqual(source.pointee.wake(1, now: 0), .leftIdle(to: 1))
+    XCTAssertEqual(source.pointee.wake(2, now: 0), .unchanged(thread: 1))
+
+    var frameMoves: [(UInt64, Int, Int)] = []
+    threeClusterLedger { ledger in
+      let outcome = balanceOutcome(
+        fixture: fixture, cluster: 0, environments: fixture.environments(), ledger: &ledger,
+        migrateMachineFrame: { thread, source, destination in
+          frameMoves.append((thread, source, destination))
+          XCTAssertEqual(fixture.heart(0).pointee.residence(of: 2), .ready)
+          XCTAssertEqual(fixture.heart(1).pointee.residence(of: 2), .absent)
+          return true
+        })
+      guard case .migrated(let thread, let from, let to, let transition) = outcome else {
+        XCTFail("expected periodic migration, got \(outcome)")
+        return
+      }
+      XCTAssertEqual(thread, 2)
+      XCTAssertEqual(from, 0)
+      XCTAssertEqual(to, 1)
+      XCTAssertEqual(transition, .leftIdle(to: 2))
+      XCTAssertEqual(source.pointee.residence(of: 1), .running)
+      XCTAssertEqual(source.pointee.residence(of: 2), .absent)
+      XCTAssertEqual(fixture.heart(1).pointee.residence(of: 2), .running)
+      XCTAssertEqual(fixture.heart(2).pointee.residence(of: 2), .absent)
+    }
+    XCTAssertEqual(frameMoves.count, 1)
+    XCTAssertEqual(frameMoves.first?.0, 2)
+    XCTAssertEqual(frameMoves.first?.1, 0)
+    XCTAssertEqual(frameMoves.first?.2, 1)
+  }
+
+  func testPeriodicBalanceMachineFrameFailureLeavesQueueUntouched() {
+    let fixture = SMPFixture([
+      SMPTopology(cluster: 0, energy: 8),
+      SMPTopology(cluster: 0, energy: 3),
+    ])
+    let source = fixture.heart(0)
+    XCTAssertTrue(source.pointee.create(id: 1, qos: SchedClass.normal))
+    XCTAssertTrue(source.pointee.create(id: 2, qos: SchedClass.normal))
+    XCTAssertEqual(source.pointee.wake(1, now: 0), .leftIdle(to: 1))
+    XCTAssertEqual(source.pointee.wake(2, now: 0), .unchanged(thread: 1))
+
+    threeClusterLedger { ledger in
+      let outcome = balanceOutcome(
+        fixture: fixture, cluster: 0, environments: fixture.environments(), ledger: &ledger,
+        migrateMachineFrame: { _, _, _ in false })
+      XCTAssertEqual(outcome, .rejected(.machineFrameMigrationFailed(from: 0, to: 1)))
+    }
+    XCTAssertEqual(source.pointee.residence(of: 2), .ready)
+    XCTAssertEqual(fixture.heart(1).pointee.residence(of: 2), .absent)
+  }
+
+  func testPeriodicBalanceDoesNotCrossClusterOrMoveFrozenReadyWork() throws {
+    let fixture = SMPFixture([
+      SMPTopology(cluster: 0, energy: 8),
+      SMPTopology(cluster: 1, energy: 1),
+    ])
+    let source = fixture.heart(0)
+    XCTAssertTrue(source.pointee.create(id: 1, qos: SchedClass.normal))
+    XCTAssertTrue(source.pointee.create(id: 2, qos: SchedClass.normal))
+    XCTAssertEqual(source.pointee.wake(1, now: 0), .leftIdle(to: 1))
+    XCTAssertEqual(source.pointee.wake(2, now: 0), .unchanged(thread: 1))
+    XCTAssertEqual(source.pointee.stopAtUserReturn(2, now: 10), .unchanged(thread: 1))
+
+    threeClusterLedger { ledger in
+      let outcome = balanceOutcome(
+        fixture: fixture, cluster: 0, environments: fixture.environments(), ledger: &ledger)
+      XCTAssertEqual(outcome, .rejected(.noMigratableThread(cpu: 0)))
+      XCTAssertEqual(source.pointee.residence(of: 2), .ready)
+      XCTAssertEqual(fixture.heart(1).pointee.residence(of: 2), .absent)
+    }
+  }
+
+  func testIdlePullFallsPastEmptyClusterCPUAndMigratesOneReadyThread() {
+    let fixture = SMPFixture([
+      SMPTopology(cluster: 0, energy: 5),
+      SMPTopology(cluster: 0, energy: 4),
+      SMPTopology(cluster: 1, energy: 1),
+    ])
+    let source = fixture.heart(2)
+    XCTAssertTrue(source.pointee.create(id: 1, qos: SchedClass.normal))
+    XCTAssertTrue(source.pointee.create(id: 2, qos: SchedClass.normal))
+    XCTAssertEqual(source.pointee.wake(1, now: 0), .leftIdle(to: 1))
+    XCTAssertEqual(source.pointee.wake(2, now: 0), .unchanged(thread: 1))
+
+    var frameMoves: [(UInt64, Int, Int)] = []
+    threeClusterLedger { ledger in
+      let outcome = pullOutcome(
+        fixture: fixture, idleCPU: 0, environments: fixture.environments(), ledger: &ledger,
+        migrateMachineFrame: { thread, source, destination in
+          frameMoves.append((thread, source, destination))
+          XCTAssertEqual(fixture.heart(2).pointee.residence(of: 2), .ready)
+          XCTAssertEqual(fixture.heart(0).pointee.residence(of: 2), .absent)
+          return true
+        })
+      XCTAssertEqual(outcome, .migrated(thread: 2, from: 2, to: 0, transition: .leftIdle(to: 2)))
+    }
+    XCTAssertEqual(frameMoves.count, 1)
+    XCTAssertEqual(frameMoves.first?.0, 2)
+    XCTAssertEqual(frameMoves.first?.1, 2)
+    XCTAssertEqual(frameMoves.first?.2, 0)
+    XCTAssertEqual(fixture.heart(0).pointee.residence(of: 2), .running)
+    XCTAssertEqual(fixture.heart(2).pointee.residence(of: 1), .running)
+    XCTAssertEqual(fixture.heart(2).pointee.residence(of: 2), .absent)
+    XCTAssertEqual(fixture.heart(1).pointee.residence(of: 2), .absent)
+  }
+
+  func testIdlePullPrefersClusterDonorOverBusierSystemDonor() {
+    let fixture = SMPFixture([
+      SMPTopology(cluster: 0, energy: 5),
+      SMPTopology(cluster: 0, energy: 4),
+      SMPTopology(cluster: 1, energy: 1),
+    ])
+    let clusterDonor = fixture.heart(1)
+    XCTAssertTrue(clusterDonor.pointee.create(id: 1, qos: SchedClass.normal))
+    XCTAssertTrue(clusterDonor.pointee.create(id: 2, qos: SchedClass.normal))
+    XCTAssertEqual(clusterDonor.pointee.wake(1, now: 0), .leftIdle(to: 1))
+    XCTAssertEqual(clusterDonor.pointee.wake(2, now: 0), .unchanged(thread: 1))
+    let systemDonor = fixture.heart(2)
+    for thread: UInt64 in 3...5 {
+      XCTAssertTrue(systemDonor.pointee.create(id: thread, qos: SchedClass.normal))
+      XCTAssertNotNil(systemDonor.pointee.wake(thread, now: 0))
+    }
+
+    threeClusterLedger { ledger in
+      let outcome = pullOutcome(
+        fixture: fixture, idleCPU: 0, environments: fixture.environments(), ledger: &ledger)
+      XCTAssertEqual(outcome, .migrated(thread: 2, from: 1, to: 0, transition: .leftIdle(to: 2)))
+    }
+    XCTAssertEqual(fixture.heart(0).pointee.residence(of: 2), .running)
+    XCTAssertEqual(fixture.heart(1).pointee.residence(of: 2), .absent)
+    XCTAssertEqual(fixture.heart(2).pointee.residence(of: 4), .ready)
+  }
+
+  func testIdlePullMachineFrameFailureLeavesEveryQueueUntouched() {
+    let fixture = SMPFixture([
+      SMPTopology(cluster: 0, energy: 5),
+      SMPTopology(cluster: 1, energy: 1),
+    ])
+    let source = fixture.heart(1)
+    XCTAssertTrue(source.pointee.create(id: 1, qos: SchedClass.normal))
+    XCTAssertTrue(source.pointee.create(id: 2, qos: SchedClass.normal))
+    XCTAssertEqual(source.pointee.wake(1, now: 0), .leftIdle(to: 1))
+    XCTAssertEqual(source.pointee.wake(2, now: 0), .unchanged(thread: 1))
+
+    threeClusterLedger { ledger in
+      let outcome = pullOutcome(
+        fixture: fixture, idleCPU: 0, environments: fixture.environments(), ledger: &ledger,
+        migrateMachineFrame: { _, _, _ in false })
+      XCTAssertEqual(outcome, .rejected(.machineFrameMigrationFailed(from: 1, to: 0)))
+    }
+    XCTAssertEqual(fixture.heart(0).pointee.residence(of: 2), .absent)
+    XCTAssertEqual(fixture.heart(1).pointee.residence(of: 1), .running)
+    XCTAssertEqual(fixture.heart(1).pointee.residence(of: 2), .ready)
+  }
+
+  func testIdlePullRejectsIneligibleDestinationBeforeMovingFrameOrQueue() {
+    let fixture = SMPFixture([
+      SMPTopology(cluster: 0, features: 1, energy: 5),
+      SMPTopology(cluster: 1, features: 3, energy: 1),
+    ])
+    let source = fixture.heart(1)
+    XCTAssertTrue(source.pointee.create(id: 1, qos: SchedClass.normal))
+    XCTAssertTrue(source.pointee.create(id: 2, qos: SchedClass.normal))
+    XCTAssertEqual(source.pointee.wake(1, now: 0), .leftIdle(to: 1))
+    XCTAssertEqual(source.pointee.wake(2, now: 0), .unchanged(thread: 1))
+
+    var frameMoves = 0
+    threeClusterLedger { ledger in
+      let outcome = pullOutcome(
+        fixture: fixture, idleCPU: 0, environments: fixture.environments(), ledger: &ledger,
+        placement: { _, _ in
+          SchedulerThreadPlacement(
+            job: 7, requiredFeatures: 2, demand: 100,
+            jobUsedPpb: 0, jobLimitPpb: .max, entitled: true)
+        },
+        migrateMachineFrame: { _, _, _ in
+          frameMoves += 1
+          return true
+        })
+      XCTAssertEqual(outcome, .rejected(.destinationRejected(cpu: 0)))
+    }
+    XCTAssertEqual(frameMoves, 0)
+    XCTAssertEqual(fixture.heart(0).pointee.residence(of: 2), .absent)
+    XCTAssertEqual(fixture.heart(1).pointee.residence(of: 2), .ready)
+  }
+
+  func testIdlePullRequiresIdleDestination() {
+    let fixture = SMPFixture([
+      SMPTopology(cluster: 0, energy: 5),
+      SMPTopology(cluster: 1, energy: 1),
+    ])
+    XCTAssertTrue(fixture.heart(0).pointee.create(id: 1, qos: SchedClass.normal))
+    XCTAssertEqual(fixture.heart(0).pointee.wake(1, now: 0), .leftIdle(to: 1))
+
+    threeClusterLedger { ledger in
+      let outcome = pullOutcome(
+        fixture: fixture, idleCPU: 0, environments: fixture.environments(), ledger: &ledger)
+      XCTAssertEqual(outcome, .rejected(.destinationNotIdle(cpu: 0)))
+    }
+    XCTAssertEqual(fixture.heart(0).pointee.residence(of: 1), .running)
+  }
+
+  func testIdlePullMovesDeadlineReservationAcrossClusterLedger() {
+    let fixture = SMPFixture([
+      SMPTopology(cluster: 1, energy: 5),
+      SMPTopology(cluster: 0, energy: 1),
+    ])
+    let source = fixture.heart(1)
+    XCTAssertTrue(source.pointee.createDeadline(
+      id: 1, budget: 1_000_000, period: 10_000_000, deadline: 5_000_000,
+      jobUsedPpb: 0, jobLimitPpb: .max, entitled: true))
+    XCTAssertTrue(source.pointee.createDeadline(
+      id: 2, budget: 1_000_000, period: 10_000_000, deadline: 9_000_000,
+      jobUsedPpb: 0, jobLimitPpb: .max, entitled: true))
+    XCTAssertEqual(source.pointee.wake(1, now: 0), .leftIdle(to: 1))
+    XCTAssertEqual(source.pointee.wake(2, now: 0), .unchanged(thread: 1))
+    let reservation = reservationPpb(1_000_000, 10_000_000, 9_000_000)
+
+    var sourceUse: UInt64?
+    var destinationUse: UInt64?
+    threeClusterLedger { ledger in
+      XCTAssertTrue(ledger.admit(
+        reservationPpb(1_000_000, 10_000_000, 5_000_000), into: 0,
+        jobUsedPpb: 0, jobLimitPpb: .max, entitled: true))
+      XCTAssertTrue(ledger.admit(
+        reservation, into: 0, jobUsedPpb: 0, jobLimitPpb: .max, entitled: true))
+      let outcome = pullOutcome(
+        fixture: fixture, idleCPU: 0, environments: fixture.environments(), ledger: &ledger)
+      XCTAssertEqual(outcome, .migrated(thread: 2, from: 1, to: 0, transition: .leftIdle(to: 2)))
+      sourceUse = ledger.usedPpb(of: 0)
+      destinationUse = ledger.usedPpb(of: 1)
+    }
+    XCTAssertEqual(sourceUse, reservationPpb(1_000_000, 10_000_000, 5_000_000))
+    XCTAssertEqual(destinationUse, reservation)
+    XCTAssertEqual(fixture.heart(0).pointee.residence(of: 2), .running)
+    XCTAssertEqual(fixture.heart(1).pointee.residence(of: 2), .absent)
+  }
+
+}

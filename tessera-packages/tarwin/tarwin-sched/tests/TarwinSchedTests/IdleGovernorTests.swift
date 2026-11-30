@@ -1,0 +1,117 @@
+import TarwinSched
+import XCTest
+
+private final class IdleMachine: SchedulerMachine {
+  func save(thread: UInt64) {}
+  func restore(thread: UInt64) {}
+  func enterIdle() {}
+}
+
+private final class StatefulIdleMachine: SchedulerMachine {
+  var plainEntries = 0
+  var states: [Int?] = []
+
+  func save(thread: UInt64) {}
+  func restore(thread: UInt64) {}
+  func enterIdle() { plainEntries += 1 }
+  func enterIdle(state: Int?) { states.append(state) }
+}
+
+private func idlePolicy(interactive: UInt64 = 20, background: UInt64 = 1_000) -> IdleLatencyPolicy {
+  IdleLatencyPolicy(
+    background: background, utility: 500, normal: 200, initiated: 100,
+    interactive: interactive, deadline: 5)
+}
+
+private func idleStates() -> [IdleState] {
+  [
+    IdleState(power: 2, entryLatency: 1, exitLatency: 10, targetResidency: 0),
+    IdleState(power: 1, entryLatency: 1, exitLatency: 30, targetResidency: 0),
+  ]
+}
+
+final class IdleGovernorTests: XCTestCase {
+  func testTightestResidentEffectiveClassControlsSelection() {
+    let states = idleStates()
+
+    var backgroundOnly = SchedulerHeart(now: 0, identity: 1, machine: IdleMachine())
+    XCTAssertTrue(backgroundOnly.create(id: 1, qos: SchedClass.background))
+    states.withUnsafeBufferPointer { buffer in
+      let plan = prepareIdleGovernor(
+        heart: &backgroundOnly, now: 100, nextWakeAt: 10_100, states: buffer,
+        latencyPolicy: idlePolicy())
+      XCTAssertEqual(plan.state, 1)
+      XCTAssertEqual(plan.predictedIdleNS, 10_000)
+      XCTAssertEqual(plan.wakeLatencyToleranceNS, 1_000)
+    }
+
+    var mixed = SchedulerHeart(now: 0, identity: 1, machine: IdleMachine())
+    XCTAssertTrue(mixed.create(id: 1, qos: SchedClass.background))
+    XCTAssertTrue(mixed.create(id: 2, qos: SchedClass.interactive))
+    states.withUnsafeBufferPointer { buffer in
+      let plan = prepareIdleGovernor(
+        heart: &mixed, now: 100, nextWakeAt: 10_100, states: buffer,
+        latencyPolicy: idlePolicy())
+      XCTAssertEqual(plan.state, 0)
+      XCTAssertEqual(plan.wakeLatencyToleranceNS, 20)
+    }
+  }
+
+  func testEmptyResidentMixIsUnboundedAndPastWakePredictsZero() {
+    let states = idleStates()
+    var heart = SchedulerHeart(now: 0, identity: 1, machine: IdleMachine())
+    states.withUnsafeBufferPointer { buffer in
+      let open = prepareIdleGovernor(
+        heart: &heart, now: 100, nextWakeAt: nil, states: buffer,
+        latencyPolicy: idlePolicy())
+      XCTAssertEqual(open.state, 1)
+      XCTAssertEqual(open.predictedIdleNS, .max)
+      XCTAssertEqual(open.wakeLatencyToleranceNS, .max)
+
+      let past = prepareIdleGovernor(
+        heart: &heart, now: 100, nextWakeAt: 100, states: buffer,
+        latencyPolicy: idlePolicy())
+      XCTAssertNil(past.state)
+      XCTAssertEqual(past.predictedIdleNS, 0)
+    }
+  }
+
+  func testDeadlineClassUsesItsOwnTighterTolerance() {
+    let states = idleStates()
+    var heart = SchedulerHeart(now: 0, identity: 1, machine: IdleMachine())
+    XCTAssertTrue(heart.createDeadline(
+      id: 3, budget: 1_000, period: 10_000, deadline: 10_000,
+      jobUsedPpb: 0, jobLimitPpb: .max, entitled: true))
+    states.withUnsafeBufferPointer { buffer in
+      let plan = prepareIdleGovernor(
+        heart: &heart, now: 100, nextWakeAt: 10_100, states: buffer,
+        latencyPolicy: idlePolicy())
+      XCTAssertEqual(plan.wakeLatencyToleranceNS, 5)
+      XCTAssertNil(plan.state)
+    }
+  }
+
+  func testStatefulMachineReceivesArmedStateOnlyOnce() {
+    let machine = StatefulIdleMachine()
+    var heart = SchedulerHeart(now: 0, identity: 1, machine: machine)
+    XCTAssertTrue(heart.create(id: 9, qos: SchedClass.interactive))
+    XCTAssertEqual(heart.wake(9, now: 0), .leftIdle(to: 9))
+
+    let states = idleStates()
+    states.withUnsafeBufferPointer { buffer in
+      let plan = prepareIdleGovernor(
+        heart: &heart, now: 10, nextWakeAt: 1_000, states: buffer,
+        latencyPolicy: idlePolicy())
+      XCTAssertEqual(plan.state, 0)
+    }
+    XCTAssertEqual(heart.blockRunning(now: 20), .enteredIdle(from: 9))
+    XCTAssertEqual(machine.plainEntries, 0)
+    XCTAssertEqual(machine.states.count, 1)
+    XCTAssertEqual(machine.states[0], 0)
+
+    XCTAssertEqual(heart.wake(9, now: 30), .leftIdle(to: 9))
+    XCTAssertEqual(heart.blockRunning(now: 40), .enteredIdle(from: 9))
+    XCTAssertEqual(machine.states.count, 2)
+    XCTAssertNil(machine.states[1])
+  }
+}

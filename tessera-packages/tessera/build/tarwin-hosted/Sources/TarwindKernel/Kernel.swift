@@ -54,6 +54,7 @@ final class KernelState: @unchecked Sendable {
   /// destination port, deferred out of the close's queue scope.
   var pendingPortDisarms: [(UInt64, UInt64, TarwinIPC.PortOperation)] = []
   var schedulerHeart: SchedulerHeart<HostedSchedulerMachine>
+  let waitPropagation: WaitPropagation
   var worker: HostThread?
   var tick: HostEventToken?
   var exceptionService: HostExceptionPort?
@@ -113,6 +114,8 @@ final class KernelState: @unchecked Sendable {
       (UInt32.random(in: UInt32.min...UInt32.max), nil)
     }
     schedulerHeart = SchedulerHeart(now: 0, identity: 1, machine: HostedSchedulerMachine())
+    waitPropagation = WaitPropagation(
+      storage: arena.initialized(WaitPropagationSlot(), count: 256))
     host.bootStage("objects")
     guard let rootJob = ObjectHeader(
       source: source, ownerJob: 0, kind: TarwinKind.job,
@@ -254,9 +257,52 @@ final class KernelState: @unchecked Sendable {
     }
   }
 
+  private func waitClass(_ thread: UInt64) -> UInt8? {
+    guard let registration = threadObjects[thread], !registration.terminated else { return nil }
+    return hostedBaseSchedulingClass(registration.qos)
+  }
+
+  /// Recompute every live donation target after one edge change. The graph is
+  /// transitive, so refreshing only the immediate owner can leave a chain stale.
+  private func refreshWaitPropagation() {
+    let time = now().monotonic
+    for thread in threadObjects.keys {
+      guard let base = waitClass(thread) else { continue }
+      let inherited = waitPropagation.propagatedClass(for: thread, baseClass: base)
+      _ = schedulerHeart.propagateQoS(
+        thread, to: inherited == base ? nil : inherited, now: time)
+    }
+  }
+
+  func beginWaitPropagation(waiter: UInt64, owner: UInt64) {
+    guard owner != 0, let waiterClass = waitClass(waiter), let ownerClass = waitClass(owner)
+    else { return }
+    _ = waitPropagation.begin(
+      .waitOnAddress, waiter: waiter, owner: owner, waiterClass: waiterClass,
+      ownerClass: ownerClass)
+    refreshWaitPropagation()
+  }
+
+  func endWaitPropagation(waiter: UInt64, owner: UInt64) {
+    guard owner != 0 else { return }
+    _ = waitPropagation.end(.waitOnAddress, waiter: waiter, owner: owner)
+    refreshWaitPropagation()
+  }
+
   func changed(_ event: AddressChange) {
-    guard case .ready(let ticket, _, _, let reason) = event,
+    if case .move(let ticket, _, _, let oldOwner, let newOwner) = event,
+      let wait = pending.values.first(where: { $0.ticket == ticket })
+    {
+      if newOwner != 0 {
+        beginWaitPropagation(waiter: wait.threadID, owner: newOwner)
+      } else if oldOwner != 0 {
+        endWaitPropagation(waiter: wait.threadID, owner: oldOwner)
+      }
+      return
+    }
+    guard case .ready(let ticket, _, let owner, let reason) = event,
       let wait = pending.values.first(where: { $0.ticket == ticket }) else { return }
+    endWaitPropagation(waiter: wait.threadID, owner: owner)
     pending.removeValue(forKey: wait.id)
     if let timer = wait.timer { _ = timers.pointee.cancel(timer) }
     if wait.isPortWait {

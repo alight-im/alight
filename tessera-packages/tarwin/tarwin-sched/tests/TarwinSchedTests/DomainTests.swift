@@ -78,10 +78,13 @@ final class TarwinSchedTests: XCTestCase {
     }, 1)
     XCTAssertEqual(idleStates.withUnsafeBufferPointer {
       selectIdleState($0, predictedIdleNS: 800, wakeLatencyToleranceNS: 100)
-    }, 1)
-    XCTAssertEqual(idleStates.withUnsafeBufferPointer {
-      selectIdleState($0, predictedIdleNS: 800, wakeLatencyToleranceNS: 20)
     }, 0)
+    XCTAssertEqual(idleStates.withUnsafeBufferPointer {
+      selectIdleState($0, predictedIdleNS: 800, wakeLatencyToleranceNS: 30)
+    }, 0)
+    XCTAssertNil(idleStates.withUnsafeBufferPointer {
+      selectIdleState($0, predictedIdleNS: 800, wakeLatencyToleranceNS: 20)
+    })
     XCTAssertNil(idleStates.withUnsafeBufferPointer {
       selectIdleState($0, predictedIdleNS: 800, wakeLatencyToleranceNS: 19)
     })
@@ -111,6 +114,14 @@ final class TarwinSchedTests: XCTestCase {
     XCTAssertNil(emptyCluster.withUnsafeBufferPointer {
       pullCandidateForIdleCPU($0, idleCPU: 2)
     })
+    let zeroLoadClusterNeighbor = [
+      CpuRunQueue(cluster: 1, load: 0, online: true),
+      CpuRunQueue(cluster: 1, load: 0, online: true),
+      CpuRunQueue(cluster: 2, load: 90, online: true),
+    ]
+    XCTAssertEqual(zeroLoadClusterNeighbor.withUnsafeBufferPointer {
+      pullCandidateForIdleCPU($0, idleCPU: 0)
+    }, 2)
 
     let migrationQueues = [
       CpuRunQueue(cluster: 1, load: 0, online: true),
