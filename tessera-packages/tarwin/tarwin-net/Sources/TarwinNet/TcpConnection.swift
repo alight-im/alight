@@ -244,9 +244,9 @@ public struct TcpConnection: ~Copyable {
     return true
   }
 
-  /// Time of the last admitted input segment; probes measure idleness from
-  /// any sign of peer life, never from our own output.
+  /// Time of the last acceptable peer segment, never our own output.
   private var lastInput: UInt64 = 0
+  private(set) var peerActivityGeneration: UInt64 = 0
   private var keepaliveUnanswered = 0, keepaliveProbeDue: UInt64?
   /// SND.NXT at the last fast retransmit; acknowledgments beyond it end
   /// fast recovery. Zero when not in recovery.
@@ -441,6 +441,7 @@ public struct TcpConnection: ~Copyable {
       ackPending = true
     }
     clock = now
+    lastInput = now
     cubic = CubicControl(initialSegments: 2)!
     if peer.fastOpenAcceptedBytes > 0 {
       rx.acceptInitialContiguous(Array(peer.payload.prefix(peer.fastOpenAcceptedBytes)))
@@ -469,6 +470,7 @@ public struct TcpConnection: ~Copyable {
   public var unacknowledged: UInt32 { next &- una }
   /// Last serialized transport event time, for session control retries.
   var serviceClock: UInt64 { clock }
+  var removalProbeInterval: UInt64 { rto }
   /// Bytes a write() would accept right now: zero when corked, shut, or
   /// the congestion/peer windows close. Session composition sizes chunk
   /// assignments by this so writes always consume their full slice —
@@ -932,6 +934,9 @@ public struct TcpConnection: ~Copyable {
   public var multipathSessionKeys: (localKey: UInt64, peerKey: UInt64)? {
     multipath?.sessionKeys ?? mpPassive?.sessionKeys
   }
+  var multipathPeerProhibitsSourceJoins: Bool {
+    multipath?.peerProhibitsSourceJoins ?? mpPassive?.peerProhibitsSourceJoins ?? false
+  }
   /// True when this connection is the passive side of a multipath
   /// negotiation (accepted through a listener).
   public var multipathIsPassive: Bool { mpPassive != nil || mpJoinPassive != nil }
@@ -945,6 +950,17 @@ public struct TcpConnection: ~Copyable {
     }
     if let mpJoin, case .joined = mpJoin.outcome, case .confirmed = joinConfirmation {
       return mpJoin.sessionKeys
+    }
+    return nil
+  }
+  var multipathJoinAddressIds: (local: UInt8, remote: UInt8)? {
+    if let mpJoinPassive, mpJoinPassive.outcome == .joined {
+      return (mpJoinPassive.responderAddressId, mpJoinPassive.initiatorAddressId)
+    }
+    if let mpJoin, case .joined = mpJoin.outcome, case .confirmed = joinConfirmation,
+      let remote = mpJoin.peerAddressId
+    {
+      return (mpJoin.addressId, remote)
     }
     return nil
   }
@@ -1127,28 +1143,47 @@ public struct TcpConnection: ~Copyable {
   /// REMOVE_ADDR, MP_PRIO, MP_FASTCLOSE — the session's signaling. The
   /// body must be the fully encoded subtype content (first octet carries
   /// the subtype nibble); composition uses the per-option encoders.
-  mutating func sendMultipathControl(body: [UInt8], emit: ([UInt8]) -> Bool) -> Bool {
-    guard mpSendIdsn != 0, !multipathProtocolResetPending, body.count + 2 <= 36 else { return false }
+  mutating func sendMultipathControl(
+    body: [UInt8], at now: UInt64, emit: ([UInt8]) -> Bool
+  ) -> Bool {
+    guard mpSendIdsn != 0, !multipathProtocolResetPending, body.count + 2 <= 40,
+      stamp(now)
+    else { return false }
     var opts: [UInt8] = [30, UInt8(2 + body.count)] + body
+    if let recent {
+      let timestamp = tcpTimestamp(localTimestamp, echo: recent)
+      if opts.count + timestamp.count <= 40 {
+        opts += timestamp
+      } else {
+        // The two alignment NOPs are optional and can make room for IPv6 ADD_ADDR.
+        opts += timestamp.dropFirst(2)
+      }
+    }
     while opts.count % 4 != 0 { opts.append(1) }
+    guard opts.count <= min(40, path.mss) else { return false }
     let ack = rx.acknowledgement
     return emit(
       path.encode(
-        una, ack.next, 16, UInt32(min(65535, ack.window >> receiveShift)), opts, [],
+        next, ack.next, 16, UInt32(min(65535, ack.window >> receiveShift)), opts, [],
         ae: false))
   }
   /// Request checksum fallback on the remaining subflow without closing it.
   mutating func sendMultipathFail(
     dataSequence: UInt64, at now: UInt64, emit: ([UInt8]) -> Bool
   ) -> Bool {
-    guard mpSendIdsn != 0, !multipathProtocolResetPending, stamp(now) else { return false }
     let body = MpFail(dataSequence: dataSequence).encode()
-    var options: [UInt8] = [30, UInt8(2 + body.count)] + body
-    while options.count % 4 != 0 { options.append(1) }
-    let ack = rx.acknowledgement
-    return emit(
-      path.encode(
-        next, ack.next, 16, UInt32(min(65535, ack.window >> receiveShift)), options, [], ae: false))
+    return sendMultipathControl(body: body, at: now, emit: emit)
+  }
+  /// Probe a withdrawn peer path without closing a potentially live subflow.
+  mutating func sendRemovalProbe(at now: UInt64, emit: ([UInt8]) -> Bool) -> Bool {
+    guard canProbeRemovalPath, stamp(now) else { return false }
+    return publish(una &- 1, 16, [], emit)
+  }
+  var canProbeRemovalPath: Bool {
+    switch state {
+    case .established, .closeWait, .finWait1, .finWait2, .closing, .lastAck: return true
+    case .idle, .synSent, .synReceived, .timeWait, .closed, .reset, .timedOut: return false
+    }
   }
   /// Close this subflow with a TCP RST carrying MP_FAIL (RFC 8684 §3.7).
   /// This is the multi-subflow checksum-fallback action: the affected
@@ -1205,8 +1240,8 @@ public struct TcpConnection: ~Copyable {
     return true
   }
 
-  /// A required fast-close response remains pending on publication failure.
-  mutating func resetForMultipathFastClose(at now: UInt64, emit: ([UInt8]) -> Bool) -> Bool {
+  /// A required subflow reset remains pending on publication failure.
+  mutating func resetForSubflow(at now: UInt64, emit: ([UInt8]) -> Bool) -> Bool {
     switch state {
     case .idle, .closed, .reset, .timedOut:
       return false
@@ -1499,6 +1534,13 @@ public struct TcpConnection: ~Copyable {
     crossed = nil
     state = .established
     ackPending = p.flags & 2 != 0
+    recordPeerActivity(clock)
+  }
+  private mutating func recordPeerActivity(_ now: UInt64) {
+    lastInput = now
+    peerActivityGeneration &+= 1
+    keepaliveUnanswered = 0
+    keepaliveProbeDue = nil
   }
   /// Process one already checksum-validated segment. ACK output is scheduled
   /// through pump; a full transmit ring never loses the obligation to ACK.
@@ -1506,9 +1548,6 @@ public struct TcpConnection: ~Copyable {
     guard path.matches(p), state != .idle, state != .closed, state != .timedOut, state != .reset,
       admit(p), stamp(now)
     else { return false }
-    lastInput = now
-    keepaliveUnanswered = 0
-    keepaliveProbeDue = nil
     if state == .synSent {
       let ack = p.flags & 16 != 0
       let ackAdvance = delta(p.ack, una)
@@ -1709,6 +1748,7 @@ public struct TcpConnection: ~Copyable {
       ackPending = true
       return true
     }
+    recordPeerActivity(now)
     if case .awaiting = joinConfirmation, p.ack == next {
       joinConfirmation = .confirmed
       // Composition must attach the subflow before consuming session data.

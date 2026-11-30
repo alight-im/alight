@@ -155,6 +155,221 @@ final class NetPumpSessionTests: XCTestCase {
     XCTAssertEqual(segments.first.map { Array($0.payload) }, [1, 2, 3])
   }
 
+  func testAddAddrEchoRetriesAfterEgressBackpressure() {
+    let pump = NetPump(capacity: 4)
+    guard let id = multipathConnection(pump) else { return XCTFail("no connection") }
+    let session = sessionOne(pump, connection: id)
+    let address: [UInt8] = [203, 0, 113, 9]
+    let hmac = mpAddAddrHmac(
+      ownKey: serverKey, peerKey: clientKey, addressId: 9, address: address, port: 443,
+      sha256: TarwinNet.sha256)
+    let body = MpAddAddr(
+      echoing: false, addressId: 9, address: address, port: 443, truncatedHmac: hmac).encode()
+    var options: [UInt8] = [30, UInt8(body.count + 2)] + body
+    while options.count % 4 != 0 { options.append(1) }
+    guard let segment = tcpSegment(wire(71, [], flags: 16, options: options, ack: 1001, window: 60000))
+    else { return XCTFail("invalid advertisement") }
+    XCTAssertTrue(pump.input(segment, at: 5))
+    XCTAssertEqual(pump.nextDeadline(), 5)
+    pump.expire(at: 6) { _ in false }
+    XCTAssertNotNil(pump.nextDeadline())
+    let sink = Sink()
+    pump.expire(at: 7) { sink.publish($0) }
+    guard let reply = sink.packets.compactMap({ tcpSegment($0.bytes) }).first,
+      let option = reply.options.multipath.first(where: { $0.subtype == 3 }),
+      let echo = MpAddAddr.decode(option.body)
+    else { return XCTFail("missing ADD_ADDR echo") }
+    XCTAssertEqual(echo, MpAddAddr(
+      echoing: true, addressId: 9, address: address, port: 443, truncatedHmac: []))
+    XCTAssertEqual(pump.drainSessionControl(session), [
+      .addressAdded(id: 9, address: address, port: 443, echo: false)
+    ])
+    XCTAssertEqual(pump.sessionPeerAdvertisements(session, id: 9), [.init(address: address, port: 443)])
+  }
+
+  func testWithdrawnAdvertisementBlocksNewJoinsWithoutClosingSubflow() {
+    let pump = NetPump(capacity: 8)
+    guard let id = multipathConnection(pump) else { return XCTFail("no connection") }
+    let session = sessionOne(pump, connection: id)
+    let dss = DssOption(
+      dataAck: mptcpIdsn(clientKey, sha256: TarwinNet.sha256) &+ 1,
+      dataSequence: nil, subflowSequence: nil, dataLevelLength: nil, checksum: nil, dataFin: false
+    ).encode(ack64: true, dsn64: false)
+    var options: [UInt8] = [30, UInt8(dss.count + 2)] + dss
+    while options.count % 4 != 0 { options.append(1) }
+    guard let ack = tcpSegment(wire(71, [], flags: 16, options: options, ack: 1001, window: 60000))
+    else { return XCTFail("invalid DSS") }
+    XCTAssertTrue(pump.input(ack, at: 3))
+    let address: [UInt8] = [203, 0, 113, 9]
+    let hmac = mpAddAddrHmac(
+      ownKey: serverKey, peerKey: clientKey, addressId: 9, address: address, port: 443,
+      sha256: TarwinNet.sha256)
+    let body = MpAddAddr(
+      echoing: false, addressId: 9, address: address, port: 443, truncatedHmac: hmac).encode()
+    options = [30, UInt8(body.count + 2)] + body
+    while options.count % 4 != 0 { options.append(1) }
+    guard let add = tcpSegment(wire(71, [], flags: 16, options: options, ack: 1001, window: 60000))
+    else { return XCTFail("invalid ADD_ADDR") }
+    XCTAssertTrue(pump.input(add, at: 4))
+    let join = TcpPath(
+      local: [192, 0, 2, 2], remote: address, localPort: 0x8145, remotePort: 443, mtu: 1500)!
+    guard let pendingJoin = pump.joinSubflow(
+      session: session, path: join, initialSequence: 2000, receiveBytes: 65536)
+    else { return XCTFail("could not create join") }
+    let remove = MpRemoveAddr(addressIds: [9]).encode()
+    options = [30, UInt8(remove.count + 2)] + remove
+    while options.count % 4 != 0 { options.append(1) }
+    guard let withdrawal = tcpSegment(wire(71, [], flags: 16, options: options, ack: 1001, window: 60000))
+    else { return XCTFail("invalid REMOVE_ADDR") }
+    XCTAssertTrue(pump.input(withdrawal, at: 5))
+    XCTAssertNil(pump.joinSubflow(session: session, path: join, initialSequence: 3000, receiveBytes: 65536))
+    let sink = Sink()
+    XCTAssertFalse(pump.connect(pendingJoin, at: 6) { sink.publish($0) })
+    XCTAssertTrue(sink.packets.isEmpty)
+    XCTAssertEqual(pump.sessionSubflows(session).count, 1)
+    XCTAssertEqual(pump.state(of: id), .established)
+    XCTAssertTrue(pump.input(add, at: 7))
+    XCTAssertTrue(pump.connect(pendingJoin, at: 8) { sink.publish($0) })
+    XCTAssertTrue(sink.packets.contains {
+      tcpSegment($0.bytes)?.options.multipath.contains { $0.subtype == 1 } == true
+    })
+  }
+
+  func testRemoveAddrRetriesAffectedPathProbeAfterBackpressure() {
+    let pump = NetPump(capacity: 4)
+    guard let id = multipathConnection(pump) else { return XCTFail("no connection") }
+    let session = sessionOne(pump, connection: id)
+    let remove = MpRemoveAddr(addressIds: [0]).encode()
+    var options: [UInt8] = [30, UInt8(remove.count + 2)] + remove
+    while options.count % 4 != 0 { options.append(1) }
+    guard let segment = tcpSegment(wire(71, [], flags: 16, options: options, ack: 1001, window: 60000))
+    else { return XCTFail("invalid REMOVE_ADDR") }
+    XCTAssertTrue(pump.input(segment, at: 5))
+    XCTAssertEqual(pump.nextDeadline(), 5)
+    pump.expire(at: 6) { _ in false }
+    XCTAssertNotNil(pump.nextDeadline())
+    let sink = Sink()
+    pump.expire(at: 7) { sink.publish($0) }
+    XCTAssertTrue(sink.packets.contains { tcpSegment($0.bytes)?.sequence == 1000 })
+    XCTAssertEqual(pump.drainSessionControl(session), [.addressRemoved(ids: [0])])
+    XCTAssertEqual(pump.state(of: id), .established)
+    XCTAssertEqual(pump.sessionSubflows(session).count, 1)
+  }
+
+  func testRemoveAddrProbeStopsOnlyForValidPeerActivity() {
+    let pump = NetPump(capacity: 4)
+    guard let id = multipathConnection(pump) else { return XCTFail("no connection") }
+    let session = sessionOne(pump, connection: id)
+    let remove = MpRemoveAddr(addressIds: [0]).encode()
+    var options: [UInt8] = [30, UInt8(remove.count + 2)] + remove
+    while options.count % 4 != 0 { options.append(1) }
+    guard let withdrawal = tcpSegment(wire(71, [], flags: 16, options: options, ack: 1001, window: 60000)),
+      let invalid = tcpSegment(wire(71, [], flags: 16, ack: 9000, window: 60000)),
+      let valid = tcpSegment(wire(71, [], flags: 16, ack: 1001, window: 60000))
+    else { return XCTFail("invalid test packet") }
+    let sink = Sink()
+    XCTAssertTrue(pump.input(withdrawal, at: 5))
+    pump.expire(at: 6) { sink.publish($0) }
+    guard let firstDeadline = pump.nextDeadline() else { return XCTFail("no probe deadline") }
+    XCTAssertTrue(pump.input(invalid, at: 7))
+    XCTAssertEqual(pump.nextDeadline(), firstDeadline)
+    sink.packets.removeAll()
+    pump.expire(at: firstDeadline) { sink.publish($0) }
+    XCTAssertEqual(sink.packets.filter { tcpSegment($0.bytes)?.sequence == 1000 }.count, 1)
+    guard let secondDeadline = pump.nextDeadline() else { return XCTFail("no second probe deadline") }
+    XCTAssertTrue(pump.input(valid, at: firstDeadline))
+    sink.packets.removeAll()
+    pump.expire(at: secondDeadline) { sink.publish($0) }
+    XCTAssertFalse(sink.packets.contains { tcpSegment($0.bytes)?.sequence == 1000 })
+    XCTAssertEqual(pump.state(of: id), .established)
+    XCTAssertEqual(pump.sessionSubflows(session).count, 1)
+  }
+
+  func testRemoveAddrProbeTimeoutResetsAndDetachesDeadPath() {
+    let pump = NetPump(capacity: 4)
+    guard let id = multipathConnection(pump) else { return XCTFail("no connection") }
+    let session = sessionOne(pump, connection: id)
+    let remove = MpRemoveAddr(addressIds: [0]).encode()
+    var options: [UInt8] = [30, UInt8(remove.count + 2)] + remove
+    while options.count % 4 != 0 { options.append(1) }
+    guard let withdrawal = tcpSegment(wire(71, [], flags: 16, options: options, ack: 1001, window: 60000))
+    else { return XCTFail("invalid REMOVE_ADDR") }
+    XCTAssertTrue(pump.input(withdrawal, at: 5))
+    let sink = Sink()
+    pump.expire(at: 6) { sink.publish($0) }
+    guard let firstDeadline = pump.nextDeadline() else { return XCTFail("no probe deadline") }
+    sink.packets.removeAll()
+    pump.expire(at: firstDeadline) { _ in false }
+    XCTAssertEqual(pump.nextDeadline(), firstDeadline)
+    pump.expire(at: firstDeadline + 1) { sink.publish($0) }
+    XCTAssertEqual(sink.packets.filter { tcpSegment($0.bytes)?.sequence == 1000 }.count, 1)
+    guard let secondDeadline = pump.nextDeadline() else { return XCTFail("no second probe deadline") }
+    sink.packets.removeAll()
+    pump.expire(at: secondDeadline) { sink.publish($0) }
+    XCTAssertEqual(sink.packets.filter { tcpSegment($0.bytes)?.sequence == 1000 }.count, 1)
+    guard let finalDeadline = pump.nextDeadline() else { return XCTFail("no final probe deadline") }
+    sink.packets.removeAll()
+    pump.expire(at: finalDeadline) { sink.publish($0) }
+    XCTAssertTrue(sink.packets.contains { (tcpSegment($0.bytes)?.flags ?? 0) & 4 != 0 })
+    XCTAssertEqual(pump.state(of: id), .reset)
+    XCTAssertEqual(pump.sessionSubflows(session).count, 0)
+  }
+
+  func testRemoveAddrDeadPathResetRetriesBeforeLocalCleanup() {
+    let pump = NetPump(capacity: 4)
+    guard let id = multipathConnection(pump) else { return XCTFail("no connection") }
+    let session = sessionOne(pump, connection: id)
+    let remove = MpRemoveAddr(addressIds: [0]).encode()
+    var options: [UInt8] = [30, UInt8(remove.count + 2)] + remove
+    while options.count % 4 != 0 { options.append(1) }
+    guard let withdrawal = tcpSegment(wire(71, [], flags: 16, options: options, ack: 1001, window: 60000))
+    else { return XCTFail("invalid REMOVE_ADDR") }
+    XCTAssertTrue(pump.input(withdrawal, at: 5))
+    let sink = Sink()
+    pump.expire(at: 6) { sink.publish($0) }
+    guard let firstDeadline = pump.nextDeadline() else { return XCTFail("no probe deadline") }
+    pump.expire(at: firstDeadline) { sink.publish($0) }
+    guard let secondDeadline = pump.nextDeadline() else { return XCTFail("no second probe deadline") }
+    pump.expire(at: secondDeadline) { sink.publish($0) }
+    guard let finalDeadline = pump.nextDeadline() else { return XCTFail("no final probe deadline") }
+    sink.packets.removeAll()
+    pump.expire(at: finalDeadline) { _ in false }
+    XCTAssertEqual(pump.state(of: id), .established)
+    XCTAssertEqual(pump.sessionSubflows(session).count, 1)
+    XCTAssertNotNil(pump.nextDeadline())
+    pump.expire(at: finalDeadline + 1) { sink.publish($0) }
+    XCTAssertTrue(sink.packets.contains { (tcpSegment($0.bytes)?.flags ?? 0) & 4 != 0 })
+    XCTAssertEqual(pump.state(of: id), .reset)
+    XCTAssertEqual(pump.sessionSubflows(session).count, 0)
+  }
+
+  func testRemoveAddrValidResponseCancelsPendingDeadPathReset() {
+    let pump = NetPump(capacity: 4)
+    guard let id = multipathConnection(pump) else { return XCTFail("no connection") }
+    let session = sessionOne(pump, connection: id)
+    let remove = MpRemoveAddr(addressIds: [0]).encode()
+    var options: [UInt8] = [30, UInt8(remove.count + 2)] + remove
+    while options.count % 4 != 0 { options.append(1) }
+    guard let withdrawal = tcpSegment(wire(71, [], flags: 16, options: options, ack: 1001, window: 60000)),
+      let valid = tcpSegment(wire(71, [], flags: 16, ack: 1001, window: 60000))
+    else { return XCTFail("invalid test packet") }
+    XCTAssertTrue(pump.input(withdrawal, at: 5))
+    let sink = Sink()
+    pump.expire(at: 6) { sink.publish($0) }
+    guard let firstDeadline = pump.nextDeadline() else { return XCTFail("no probe deadline") }
+    pump.expire(at: firstDeadline) { sink.publish($0) }
+    guard let secondDeadline = pump.nextDeadline() else { return XCTFail("no second probe deadline") }
+    pump.expire(at: secondDeadline) { sink.publish($0) }
+    guard let finalDeadline = pump.nextDeadline() else { return XCTFail("no final probe deadline") }
+    sink.packets.removeAll()
+    pump.expire(at: finalDeadline) { _ in false }
+    XCTAssertTrue(pump.input(valid, at: finalDeadline + 1))
+    pump.expire(at: finalDeadline + 2) { sink.publish($0) }
+    XCTAssertFalse(sink.packets.contains { (tcpSegment($0.bytes)?.flags ?? 0) & 4 != 0 })
+    XCTAssertEqual(pump.state(of: id), .established)
+    XCTAssertEqual(pump.sessionSubflows(session).count, 1)
+  }
+
   func testPendingMappingResegmentsAfterWindowNarrows() {
     let pump = NetPump(capacity: 4)
     guard let id = multipathConnection(pump) else { return XCTFail("no connection") }
@@ -774,9 +989,10 @@ final class NetPumpAdoptionTests: XCTestCase {
   }
 
   /// SYN seq 500 with an MP_CAPABLE initiator offer.
-  private func capableSyn(checksum: Bool = false) -> TcpSegment {
+  private func capableSyn(checksum: Bool = false, prohibitSourceJoins: Bool = false) -> TcpSegment {
     let body = MpCapable(
-      version: 1, flags: MpCapable.flagHmacSha256 | (checksum ? MpCapable.flagChecksum : 0),
+      version: 1, flags: MpCapable.flagHmacSha256 | (checksum ? MpCapable.flagChecksum : 0)
+        | (prohibitSourceJoins ? MpCapable.flagNoSubflowsToSource : 0),
       senderKey: clientKey, receiverKey: nil,
       dataLevelLength: nil
     ).encode(role: .syn, checksum: false)
@@ -786,9 +1002,11 @@ final class NetPumpAdoptionTests: XCTestCase {
   }
 
   /// Completing ACK carrying both keys, echoing the negotiated flags.
-  private func capableAck(ack: UInt32) -> TcpSegment {
+  private func capableAck(ack: UInt32, prohibitSourceJoins: Bool = false) -> TcpSegment {
     let body = MpCapable(
-      version: 1, flags: MpCapable.flagHmacSha256, senderKey: clientKey, receiverKey: serverKey,
+      version: 1, flags: MpCapable.flagHmacSha256
+        | (prohibitSourceJoins ? MpCapable.flagNoSubflowsToSource : 0),
+      senderKey: clientKey, receiverKey: serverKey,
       dataLevelLength: nil
     ).encode(role: .ack, checksum: false)
     var options: [UInt8] = [30, UInt8(2 + body.count)] + body
@@ -825,6 +1043,39 @@ final class NetPumpAdoptionTests: XCTestCase {
     }
     XCTAssertEqual(Array(segment.payload), [UInt8](repeating: 4, count: 80))
     XCTAssertTrue(segment.options.multipath.contains { $0.subtype == 2 })
+  }
+
+  func testPassiveSessionHonorsPeerSourceJoinRestriction() {
+    let pump = NetPump(capacity: 8)
+    pump.automaticSessions = true
+    _ = pump.addListener(makeListener())
+    var accepted: UInt64?
+    XCTAssertTrue(pump.inputListening(
+      capableSyn(prohibitSourceJoins: true), path: outPath(), interface: 7, epoch: 9, at: 100,
+      permit: { _ in true }, initial: { (77, nil) }, canPromote: { true },
+      accept: { first, _ in accepted = first }, publish: { _ in true }))
+    XCTAssertTrue(pump.inputListening(
+      capableAck(ack: 78, prohibitSourceJoins: true), path: outPath(), interface: 7, epoch: 9, at: 200,
+      permit: { _ in true }, initial: { (77, nil) }, canPromote: { true },
+      accept: { first, _ in accepted = first }, publish: { _ in true }))
+    guard let connection = accepted, let session = pump.sessionFor(connection: connection)
+    else { return XCTFail("no session") }
+    let dss = DssOption(
+      dataAck: mptcpIdsn(serverKey, sha256: TarwinNet.sha256) &+ 1,
+      dataSequence: nil, subflowSequence: nil, dataLevelLength: nil, checksum: nil, dataFin: false
+    ).encode(ack64: true, dsn64: false)
+    var options: [UInt8] = [30, UInt8(2 + dss.count)] + dss
+    while options.count % 4 != 0 { options.append(1) }
+    guard let ack = tcpSegment(wire(501, [], flags: 16, options: options, ack: 78, window: 60000))
+    else { return XCTFail("invalid DSS") }
+    XCTAssertTrue(pump.input(ack, at: 300))
+    let path = outPath()
+    let prohibited = TcpPath(
+      local: path.local, remote: path.remote, localPort: 0x8145, remotePort: path.remotePort, mtu: 1500)!
+    let alternative = TcpPath(
+      local: path.local, remote: [192, 0, 2, 3], localPort: 0x8146, remotePort: path.remotePort, mtu: 1500)!
+    XCTAssertNil(pump.joinSubflow(session: session, path: prohibited, initialSequence: 2000, receiveBytes: 65536))
+    XCTAssertNotNil(pump.joinSubflow(session: session, path: alternative, initialSequence: 3000, receiveBytes: 65536))
   }
 
   func testCapableFirstDataTransfersToAdoptedSession() {
@@ -1240,6 +1491,48 @@ final class NetPumpJoinAdoptionTests: XCTestCase {
 final class NetPumpActiveAdoptionTests: XCTestCase {
   private let clientKey: UInt64 = 0x1111_2222_3333_4444
   private let serverKey: UInt64 = 0xaaaa_bbbb_cccc_dddd
+
+  func testPeerSourceJoinRestrictionSurvivesInitialSubflowDetachment() {
+    let pump = NetPump(capacity: 8)
+    pump.automaticSessions = true
+    let path = TcpPath(
+      local: [192, 0, 2, 2], remote: [192, 0, 2, 1], localPort: 0x8144,
+      remotePort: 80, mtu: 1500)!
+    let connection = pump.add(TcpConnection(
+      path: path, initialSequence: 1000, receiveBytes: 65536, multipathKey: clientKey)!)!
+    XCTAssertTrue(pump.connect(connection, at: 0) { _ in true })
+    let capable = MpCapable(
+      version: 1, flags: MpCapable.flagHmacSha256 | MpCapable.flagNoSubflowsToSource,
+      senderKey: serverKey, receiverKey: nil, dataLevelLength: nil
+    ).encode(role: .synAck, checksum: false)
+    var options: [UInt8] = [2, 4, 5, 0xb4, 30, UInt8(2 + capable.count)] + capable
+    while options.count % 4 != 0 { options.append(1) }
+    guard let synAck = tcpSegment(wire(70, [], flags: 18, options: options, ack: 1001, window: 60000))
+    else { return XCTFail("invalid SYN/ACK") }
+    XCTAssertTrue(pump.input(synAck, at: 1))
+    XCTAssertTrue(pump.pump(connection, at: 2) { _ in true })
+    guard let session = pump.sessionFor(connection: connection) else { return XCTFail("no session") }
+    let dss = DssOption(
+      dataAck: mptcpIdsn(clientKey, sha256: TarwinNet.sha256) &+ 1,
+      dataSequence: nil, subflowSequence: nil, dataLevelLength: nil, checksum: nil, dataFin: false
+    ).encode(ack64: true, dsn64: false)
+    options = [30, UInt8(2 + dss.count)] + dss
+    while options.count % 4 != 0 { options.append(1) }
+    guard let ack = tcpSegment(wire(71, [], flags: 16, options: options, ack: 1001, window: 60000))
+    else { return XCTFail("invalid DSS") }
+    XCTAssertTrue(pump.input(ack, at: 3))
+    let prohibited = TcpPath(
+      local: path.local, remote: path.remote, localPort: 0x8145, remotePort: 80, mtu: 1500)!
+    let otherPort = TcpPath(
+      local: path.local, remote: path.remote, localPort: 0x8146, remotePort: 81, mtu: 1500)!
+    let otherAddress = TcpPath(
+      local: path.local, remote: [192, 0, 2, 3], localPort: 0x8147, remotePort: 80, mtu: 1500)!
+    XCTAssertNil(pump.joinSubflow(session: session, path: prohibited, initialSequence: 2000, receiveBytes: 65536))
+    XCTAssertNotNil(pump.joinSubflow(session: session, path: otherPort, initialSequence: 2000, receiveBytes: 65536))
+    XCTAssertNotNil(pump.joinSubflow(session: session, path: otherAddress, initialSequence: 3000, receiveBytes: 65536))
+    XCTAssertTrue(pump.detachSubflow(session: session, connection: connection))
+    XCTAssertNil(pump.joinSubflow(session: session, path: prohibited, initialSequence: 4000, receiveBytes: 65536))
+  }
 
   func testJoinRequiresValidatedDssOnInitialPath() {
     let pump = NetPump(capacity: 8)
@@ -1777,6 +2070,11 @@ final class NetPumpDuplexE2ETests: XCTestCase {
     XCTAssertNil(serverWorker.listenEndpoint(
       1, local: serverIp, port: 80, backlog: 8, receiveBytes: 65536,
       entitlements: NetWorker.networkServer, multipathKeys: { self.serverKey }))
+    let alternateServerIp: [UInt8] = [192, 0, 2, 4]
+    XCTAssertTrue(serverWorker.createEndpoint(koid: 2))
+    XCTAssertNil(serverWorker.listenEndpoint(
+      2, local: alternateServerIp, port: 80, backlog: 8, receiveBytes: 65536,
+      entitlements: NetWorker.networkServer, multipathKeys: { self.serverKey }))
 
     var serverAccepted: [UInt64] = []
     func deliverClientToServer(_ at: UInt64) {
@@ -1785,7 +2083,7 @@ final class NetPumpDuplexE2ETests: XCTestCase {
         guard let segment = tcpSegment(frame.bytes) else { continue }
         if serverPump.input(segment, at: at) { continue }
         let path = TcpPath(
-          local: serverIp, remote: clientIp, localPort: 80,
+          local: segment.destination, remote: segment.source, localPort: 80,
           remotePort: segment.sourcePort, mtu: 1500)!
         _ = serverPump.inputListening(
           segment, path: path, interface: 7, epoch: 9, at: at,
@@ -1842,7 +2140,9 @@ final class NetPumpDuplexE2ETests: XCTestCase {
     deliverServerToClient(13 + rounds * 1000)
 
     // second subflow: the pump mints the join itself
-    let path2 = TcpPath(local: clientIp, remote: serverIp, localPort: 5001, remotePort: 80, mtu: 1500)!
+    let alternateClientIp: [UInt8] = [192, 0, 2, 3]
+    let path2 = TcpPath(
+      local: alternateClientIp, remote: alternateServerIp, localPort: 5001, remotePort: 80, mtu: 1500)!
     guard let clientConn2 = clientPump.joinSubflow(
       session: clientSession, path: path2, initialSequence: 5000, receiveBytes: 65536)
     else { return XCTFail("join minting failed") }
@@ -1871,6 +2171,17 @@ final class NetPumpDuplexE2ETests: XCTestCase {
     XCTAssertEqual(serverAccepted.count, 1)
     XCTAssertEqual(serverPump.sessionFor(connection: serverJoined), serverSession)
     XCTAssertEqual(clientPump.sessionFor(connection: clientConn2), clientSession)
+    let clientSubflows = clientPump.sessionSubflows(clientSession)
+    let serverSubflows = serverPump.sessionSubflows(serverSession)
+    XCTAssertEqual(clientSubflows.first(where: { $0.localPort == 5000 })?.localAddressId, 0)
+    XCTAssertEqual(clientSubflows.first(where: { $0.localPort == 5001 })?.localAddressId, 1)
+    XCTAssertEqual(clientSubflows.first(where: { $0.localPort == 5001 })?.remoteAddressId, 1)
+    XCTAssertEqual(serverSubflows.first(where: { $0.remotePort == 5001 })?.localAddressId, 1)
+    XCTAssertEqual(serverSubflows.first(where: { $0.remotePort == 5001 })?.remoteAddressId, 1)
+    XCTAssertEqual(serverPump.sessionPeerAddresses(serverSession, id: 0), [clientIp])
+    XCTAssertEqual(serverPump.sessionPeerAddresses(serverSession, id: 1), [alternateClientIp])
+    XCTAssertEqual(clientPump.sessionPeerAddresses(clientSession, id: 0), [serverIp])
+    XCTAssertEqual(clientPump.sessionPeerAddresses(clientSession, id: 1), [alternateServerIp])
 
     // bidirectional spread: exceed the first subflow's initial window,
     // both must reassemble exactly across both subflows
@@ -1957,6 +2268,8 @@ final class NetPumpDuplexE2ETests: XCTestCase {
     else { return XCTFail("joined checksum failure did not emit MP_FAIL") }
     XCTAssertEqual(resetSegment.flags & 4, 4)
     XCTAssertEqual(failure.dataSequence, failureDsn)
+    XCTAssertFalse(serverPump.sessionSubflows(serverSession).contains { $0.remotePort == 5001 })
+    XCTAssertEqual(serverPump.sessionPeerAddresses(serverSession, id: 1), [alternateClientIp])
   }
 }
 
