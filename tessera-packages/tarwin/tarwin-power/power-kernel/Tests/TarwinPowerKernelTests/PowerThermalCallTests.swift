@@ -206,6 +206,36 @@ final class PowerThermalCallTests: XCTestCase {
     XCTAssertEqual(state(&service).band, 2, "later evidence does not invent a thermal state")
   }
 
+  /// The enforced evaluation revises the existing PowerInfo page rather
+  /// than reconstructing it: the thermal fields change, the service's
+  /// battery and supply facts survive, and the machine's composition-facing
+  /// choice supplies the machine-wide CPU throttle.
+  func testEvaluationRevisesThePowerPageAfterEnforcement() {
+    let host = Host(userWords: 512, clusters: 2)
+    let resources = Resources(host)
+    var service = Service(host, resources)
+    let zone = register(&service).first
+    host.read { $0.boot = 33_000 }
+    XCTAssertEqual(sample(&service, zone, 85_000), 0)
+
+    XCTAssertEqual(poll(host).band, .serious)
+    let revision = host.thermal.pointee.powerPageRevision
+    XCTAssertEqual(revision?.band, .serious)
+    XCTAssertEqual(revision?.cpuThrottle, 50)
+    XCTAssertEqual(revision?.at, 33_000)
+    XCTAssertEqual(revision?.published, true)
+    let published = readPowerPage(UnsafeRawBufferPointer(host.page))
+    XCTAssertEqual(published?.thermal, .serious)
+    XCTAssertEqual(published?.cpuThrottle, 50)
+    XCTAssertEqual(published?.percent, 71)
+    XCTAssertEqual(published?.state, 1)
+    XCTAssertEqual(published?.external, 0)
+    XCTAssertEqual(published?.timeToEmpty, 3_600)
+    XCTAssertEqual(published?.drawMilliwatts, 4_200)
+    XCTAssertEqual(published?.updated, 33_000)
+    XCTAssertEqual(host.read { $0.infoPublications }, 1)
+  }
+
   /// The System-channel fan-out carries the same visible state that the
   /// kernel stores and enforces. Publication happens after frequency
   /// programming, delivery happens outside the thermal lock, and transitions
