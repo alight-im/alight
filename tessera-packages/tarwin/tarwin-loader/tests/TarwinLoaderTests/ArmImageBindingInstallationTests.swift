@@ -61,8 +61,11 @@ private func armWord(_ memory: [UInt8], _ at: Int) -> UInt64 {
 }
 
 final class ArmImageBindingInstallationTests: XCTestCase {
-  private func run(memory: inout [UInt8], provider: inout ArmProvider) -> Bool {
-    let file = armFile()
+  private func run(
+    memory: inout [UInt8], provider: inout ArmProvider,
+    install: Bool = false, fileOverride: [UInt8]? = nil
+  ) -> Bool {
+    let file = fileOverride ?? armFile()
     let section = armRecords()
     let image = InspectedImage(entry: 0, notes: ImageNotes(), programHeaders: 64..<120, loaderRecords: nil)
     return file.withUnsafeBytes { fileBytes in
@@ -82,7 +85,16 @@ final class ArmImageBindingInstallationTests: XCTestCase {
               memory.withUnsafeMutableBytes { memoryBytes in
                 scratch.withUnsafeMutableBytes { scratchBytes in
                   rollback.withUnsafeMutableBytes { rollbackBytes in
-                    applyArmImageBindings(
+                    if install {
+                      return installArmImageWithBindings(
+                        image, directory: directory, file: fileBytes, section: sectionBytes,
+                        memory: memoryBytes, imageBase: 0x1000,
+                        importAddresses: importBuffer, runtimeBindings: runtimeBuffer,
+                        trustedFeatures: trustedBytes, tlsBlockOffset: 0,
+                        scratch: scratchBytes, rollback: rollbackBytes,
+                        signer: &signer, provider: &provider)
+                    }
+                    return applyArmImageBindings(
                       image, directory: directory, file: fileBytes, section: sectionBytes,
                       memory: memoryBytes, imageBase: 0x1000,
                       importAddresses: importBuffer, runtimeBindings: runtimeBuffer,
@@ -127,5 +139,35 @@ final class ArmImageBindingInstallationTests: XCTestCase {
     var provider = ArmProvider(fail: true)
     XCTAssertFalse(run(memory: &memory, provider: &provider))
     XCTAssertEqual(memory, original)
+  }
+
+  private func installableArmFile() -> [UInt8] {
+    var file = armFile() + [UInt8](repeating: 0, count: 16_384)
+    for i in 0..<8 { file[72 + i] = UInt8(truncatingIfNeeded: UInt64(16_384) >> (8 * i)) }
+    for i in 0..<8 { file[16_384 + 8 + i] = UInt8(truncatingIfNeeded: UInt64(32) >> (8 * i)) }
+    return file
+  }
+
+  private func stagedArmImage() -> [UInt8] {
+    var memory = [UInt8](repeating: 0, count: 16_384)
+    for i in 0..<8 { memory[8 + i] = UInt8(truncatingIfNeeded: UInt64(32) >> (8 * i)) }
+    return memory
+  }
+
+  func testFullArmInstallationStagesThenSigns() {
+    var memory = [UInt8](repeating: 0xcc, count: 16_384)
+    var provider = ArmProvider()
+    XCTAssertTrue(run(
+      memory: &memory, provider: &provider, install: true, fileOverride: installableArmFile()))
+    XCTAssertEqual(armWord(memory, 8), 0x1021)
+    XCTAssertEqual(memory[96], 0x5a)
+  }
+
+  func testFailedFullArmInstallationLeavesOnlyStagedBytes() {
+    var memory = [UInt8](repeating: 0xcc, count: 16_384)
+    var provider = ArmProvider(fail: true)
+    XCTAssertFalse(run(
+      memory: &memory, provider: &provider, install: true, fileOverride: installableArmFile()))
+    XCTAssertEqual(memory, stagedArmImage())
   }
 }

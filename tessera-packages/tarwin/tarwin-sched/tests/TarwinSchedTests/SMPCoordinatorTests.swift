@@ -203,6 +203,52 @@ final class SMPCoordinatorTests: XCTestCase {
     }
   }
 
+  func testDeadlineAdmissionUsesWholeMultiCoreClusterCapacity() {
+    let fixture = SMPFixture([
+      SMPTopology(cluster: 0, energy: 1),
+      SMPTopology(cluster: 0, energy: 2),
+    ])
+    var slots = [DeadlineClusterSlot](repeating: DeadlineClusterSlot(), count: 1)
+    slots.withUnsafeMutableBufferPointer { storage in
+      var ledger = DeadlineClusterLedger(storage: storage)
+      XCTAssertTrue(ledger.addCluster(0, capacityPpb: 2_000_000_000))
+      fixture.withCoordinator { coordinator in
+        let outcome = coordinator.createDeadline(
+          thread: 5, cpu: 0, budget: 10_000_000, period: 10_000_000, deadline: 10_000_000,
+          jobUsedPpb: 0, jobLimitPpb: .max, entitled: true, ledger: &ledger)
+        XCTAssertEqual(outcome, .admitted(cpu: 0))
+        XCTAssertEqual(ledger.usedPpb(of: 0), 1_000_000_000)
+        XCTAssertEqual(fixture.heart(0).pointee.realtimeReservationPpb(of: 5), 1_000_000_000)
+      }
+    }
+  }
+
+  func testDeadlineMigrationUsesWholeMultiCoreClusterCapacity() {
+    let fixture = SMPFixture([
+      SMPTopology(cluster: 0, energy: 2),
+      SMPTopology(cluster: 0, energy: 1),
+    ])
+    var slots = [DeadlineClusterSlot](repeating: DeadlineClusterSlot(), count: 1)
+    slots.withUnsafeMutableBufferPointer { storage in
+      var ledger = DeadlineClusterLedger(storage: storage)
+      XCTAssertTrue(ledger.addCluster(0, capacityPpb: 2_000_000_000))
+      fixture.withCoordinator { coordinator in
+        XCTAssertEqual(
+          coordinator.createDeadline(
+            thread: 5, cpu: 0, budget: 10_000_000, period: 10_000_000, deadline: 10_000_000,
+            jobUsedPpb: 0, jobLimitPpb: .max, entitled: true, ledger: &ledger),
+          .admitted(cpu: 0))
+      }
+      XCTAssertEqual(fixture.heart(0).pointee.wake(5, now: 0), .leftIdle(to: 5))
+      XCTAssertEqual(fixture.heart(0).pointee.blockRunning(now: 10), .enteredIdle(from: 5))
+      let outcome = wakeOutcome(
+        fixture: fixture, thread: 5, environments: fixture.environments(), ledger: &ledger)
+      XCTAssertEqual(outcome, .migrated(from: 0, to: 1, transition: .leftIdle(to: 5)))
+      XCTAssertEqual(ledger.usedPpb(of: 0), 1_000_000_000)
+      XCTAssertEqual(fixture.heart(1).pointee.realtimeReservationPpb(of: 5), 1_000_000_000)
+    }
+  }
+
   func testDeadlineReclassifyAndRemovalKeepClusterLedgerExact() {
     let fixture = SMPFixture([SMPTopology(cluster: 0, energy: 1)])
     threeClusterLedger { ledger in
