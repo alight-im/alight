@@ -2,6 +2,7 @@ import TarwinIPC
 import TarwinIPCChannels
 import TarwinIPCObservers
 import TarwinMM
+import TarwinNet
 import TarwinObject
 import TarwinSched
 import TarwinSync
@@ -333,6 +334,31 @@ extension KernelState {
     return totals
   }
 
+  /// Endpoint worker records are fixed per-endpoint kernel state whose
+  /// occupancy lasts from endpointCreate until object destruction removes
+  /// the binding. The endpoint object is one movable kernel object, so the
+  /// record follows live handle reachability with IPC transit external,
+  /// exactly like timer slots and port payloads. Pump-side protocol state
+  /// (connections, listeners, mailboxes and traffic-driven buffers) is
+  /// dynamic memory outside this fixed-record audit.
+  func endpointWorkerMetadataFootprints() -> [TarwindProcessID: UInt64] {
+    var totals: [TarwindProcessID: UInt64] = [:]
+    networkWorker.forEachEndpointRecord { koid, bytes in
+      guard let stored = headers.first(where: { $0.pointee.koid == koid }) else { return }
+      let header = UnsafePointer(stored)
+      var family = Set<TarwindProcessID?>()
+      for (process, record) in processes where record.handleReader.containsObject(header) {
+        family.insert(process)
+      }
+      if family.isEmpty || externallyQueued(header) { family.insert(nil) }
+      guard family.count == 1, let owner = family.first.flatMap({ $0 }) else { return }
+      var total = totals[owner] ?? 0
+      addFootprintBytes(bytes, to: &total)
+      totals[owner] = total
+    }
+    return totals
+  }
+
   /// A port is one movable kernel object, unlike a channel pair. Its fixed
   /// payload is the port wrapper plus the complete preallocated completion
   /// slot slab; the user ring bytes are not kernel memory and are already
@@ -560,6 +586,11 @@ extension KernelState {
       totals[process] = total
     }
     for (process, bytes) in timerMetadataFootprints() {
+      var total = totals[process] ?? 0
+      addFootprintBytes(bytes, to: &total)
+      totals[process] = total
+    }
+    for (process, bytes) in endpointWorkerMetadataFootprints() {
       var total = totals[process] ?? 0
       addFootprintBytes(bytes, to: &total)
       totals[process] = total

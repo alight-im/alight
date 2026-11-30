@@ -138,6 +138,35 @@ public final class NetWorker {
     readShutEndpoints.insert(koid)
   }
 
+  /// Exact fixed worker storage assigned to one bound endpoint object: the
+  /// binding-table entry key and payload plus the creation-metadata entry.
+  /// Read-shut and linger memberships are edge-state additions present only
+  /// in those states, so they enter the exact bytes only when occupied.
+  /// Pump-side protocol state (connections, listeners, mailboxes and their
+  /// traffic-driven buffers) is dynamic memory outside this fixed-record
+  /// audit.
+  public static func endpointRecordBytes(readShut: Bool, linger: Bool) -> UInt64 {
+    var bytes = UInt64(
+      MemoryLayout<UInt64>.stride + MemoryLayout<Binding>.stride
+        + MemoryLayout<UInt64>.stride + MemoryLayout<(family: UInt32, proto: UInt32)>.stride)
+    if readShut { bytes += UInt64(MemoryLayout<UInt64>.stride) }
+    if linger { bytes += UInt64(MemoryLayout<UInt64>.stride) }
+    return bytes
+  }
+
+  /// Visit every live endpoint binding exactly once for memory-ownership
+  /// audit, yielding the object koid and its exact worker record bytes.
+  /// Occupancy lasts from endpointCreate until object destruction removes
+  /// the binding, regardless of bind, connect or shutdown state.
+  public func forEachEndpointRecord(_ body: (UInt64, UInt64) -> Void) {
+    for (koid, _) in endpoints {
+      body(
+        koid,
+        Self.endpointRecordBytes(
+          readShut: readShutEndpoints.contains(koid), linger: lingerEndpoints[koid] != nil))
+    }
+  }
+
   /// Drop the binding when the endpoint object is destroyed. §2.4: its
   /// in-flight operations complete with Cancelled — the cancel hook posts
   /// exactly that completion, once per operation. Object destruction is the
