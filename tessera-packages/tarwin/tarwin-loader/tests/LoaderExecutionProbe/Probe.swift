@@ -634,16 +634,14 @@ public func probeMain(
       // The same signed image is also the process's first TLS carrier. Derive
       // its block offset through the loader's own initial-layout reservation
       // rather than inventing the architecture's signed TP-relative value.
-      var initialTLSLayout = StaticTLSLayout(machine: ownMachine, threadPointerAlignment: 64)
       var tlsBlockOffset: Int64 = 0
       var tlsReady = false
-      if var layout = initialTLSLayout,
+      if var layout = StaticTLSLayout(machine: ownMachine, threadPointerAlignment: 64),
         let tlsReservation = reserveInitialImageTLS(inspected, file: pristine, layout: &layout)
       {
         tlsBlockOffset = tlsReservation.blockOffset
         tlsReady = tlsReservation.hasTemplate
       }
-      initialTLSLayout = nil
       let tlsSymbol = UInt64(bitPattern: tlsBlockOffset) &+ 4
       #if arch(arm64)
       let emptyRuntime = UnsafeBufferPointer<ResolvedArmRuntimeBinding>(start: nil, count: 0)
@@ -763,7 +761,7 @@ public func probeMain(
     signedImageBindings)
   #else
   probe.record(
-    "loader-binding", "signed-image-records", "relr-authenticated-import-runtime-dispatch-feature-applied",
+    "loader-binding", "signed-image-records", "relr-authenticated-import-runtime-dispatch-tls-feature-applied",
     signedImageBindings)
   #endif
 
