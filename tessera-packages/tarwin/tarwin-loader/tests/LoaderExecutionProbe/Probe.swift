@@ -631,6 +631,20 @@ public func probeMain(
         signedDirectory, section: signedSection, imageSize: reservationBytes,
         scratch: writeScratch)
       let boundMemory = UnsafeRawBufferPointer(signedMemory)
+      // The same signed image is also the process's first TLS carrier. Derive
+      // its block offset through the loader's own initial-layout reservation
+      // rather than inventing the architecture's signed TP-relative value.
+      var initialTLSLayout = StaticTLSLayout(machine: ownMachine, threadPointerAlignment: 64)
+      var tlsBlockOffset: Int64 = 0
+      var tlsReady = false
+      if var layout = initialTLSLayout,
+        let tlsReservation = reserveInitialImageTLS(inspected, file: pristine, layout: &layout)
+      {
+        tlsBlockOffset = tlsReservation.blockOffset
+        tlsReady = tlsReservation.hasTemplate
+      }
+      initialTLSLayout = nil
+      let tlsSymbol = UInt64(bitPattern: tlsBlockOffset) &+ 4
       #if arch(arm64)
       let emptyRuntime = UnsafeBufferPointer<ResolvedArmRuntimeBinding>(start: nil, count: 0)
       if signedDirectory[.imports].count == 1,
@@ -675,11 +689,12 @@ public func probeMain(
         provider.observe(cpuFeatures)
         provider.refuse = refuseFeature
         provider.values = 0
+        guard tlsReady else { return false }
         return applyPlainImageBindings(
           inspected, directory: signedDirectory, file: pristine, section: signedSection,
           memory: signedMemory, imageBase: signedImageBase, machine: ownMachine,
           importAddresses: addresses,
-          runtimeBindings: runtimes, trustedFeatures: cpuFeatures, tlsBlockOffset: 0,
+          runtimeBindings: runtimes, trustedFeatures: cpuFeatures, tlsBlockOffset: tlsBlockOffset,
           dispatchScratch: dispatchScratch, featureScratch: featureScratch,
           rollback: rollback, provider: &provider)
       }
@@ -692,6 +707,7 @@ public func probeMain(
           && word(boundMemory, 0x8018, 8) == 0
           && word(boundMemory, 0x8020, 8) == 0
           && boundMemory[0x8028] == 0
+          && word(boundMemory, 0x8030, 8) == 0
       }
       // A missing import resolution refuses after RELR and authenticated
       // writes; every writable file-backed byte returns to its signed state.
@@ -707,8 +723,8 @@ public func probeMain(
       let restagedForFeature = runtimeRolledBack
         && installImageSegments(inspected, file: pristine, memory: signedMemory)
       // Feature observations are the last binding input. When they are
-      // unavailable the refusal happens after relocation, import, runtime
-      // and dispatch writes, and rollback still restores every one of them.
+      // unavailable the refusal happens after relocation, import, runtime,
+      // dispatch and TLS writes, and rollback still restores every one of them.
       let featureRolledBack = restagedForFeature
         && !bind(
           UnsafeBufferPointer(importResolution), resolvedRuntime, trustedFeatureSet, true)
@@ -723,6 +739,7 @@ public func probeMain(
         && provider.values == 1
         && word(boundMemory, 0x8020, 8) == signedImageBase + inspected.entry + 0x10
         && boundMemory[0x8028] == 0
+        && word(boundMemory, 0x8030, 8) == tlsSymbol
       let restaged = fallbackSelected
         && installImageSegments(inspected, file: pristine, memory: signedMemory)
       let applied = restaged
@@ -736,6 +753,7 @@ public func probeMain(
         && word(boundMemory, 0x8018, 8) == 0x0000_005d_0000_0000
         && word(boundMemory, 0x8020, 8) == signedImageBase + inspected.entry + 0x30
         && boundMemory[0x8028] == 1
+        && word(boundMemory, 0x8030, 8) == tlsSymbol
       #endif
     }
   }
