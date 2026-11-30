@@ -31,6 +31,8 @@ struct SyncHostSession {
 
   let server: SyncServer
   let host: SyncHost
+  let peer: SyncHostPeer
+  let channel: any Channel
   let outbound: NIOAsyncChannelOutboundWriter<ByteBuffer>
   let inputs: AsyncStream<SyncHostInput>.Continuation
 
@@ -41,11 +43,15 @@ struct SyncHostSession {
   init(
     server: SyncServer,
     host: SyncHost,
+    peer: SyncHostPeer,
+    channel: any Channel,
     outbound: NIOAsyncChannelOutboundWriter<ByteBuffer>,
     inputs: AsyncStream<SyncHostInput>.Continuation
   ) {
     self.server = server
     self.host = host
+    self.peer = peer
+    self.channel = channel
     self.outbound = outbound
     self.inputs = inputs
   }
@@ -67,8 +73,9 @@ struct SyncHostSession {
       }
       if refused { break loop }
     }
+    await peer.end()
     if refused {
-      await Self.awaitEnd(of: queue, within: Self.refusalGrace)
+      await Self.awaitEnd(of: queue, within: Self.refusalGrace, logger: host.logger)
       close = .clean
     }
     if let connection {
@@ -108,6 +115,18 @@ struct SyncHostSession {
     switch await server.connect(client: client, credentials: credentials) {
     case .accepted(let id, let welcome):
       connection = id
+      guard case .welcome(let client, let identity) = welcome else {
+        return .failure("sync server accepted without a welcome")
+      }
+      let inputs = inputs
+      let channel = channel
+      guard await server.onSessionReplaced(id, perform: {
+        channel.closeConnection(.failure("sync session replaced"))
+        inputs.yield(.ended(.failure("sync session replaced")))
+      }) else {
+        return .failure("sync session ended before its transport registered")
+      }
+      await peer.authenticate(Caller(client: client, identity: identity))
       await host.register(id, inputs)
       do { try await write([welcome] + (await server.drain(id))) } catch {
         return .failure(String(describing: error))
@@ -128,14 +147,20 @@ struct SyncHostSession {
   }
 
   /// Waits until the stream ends or `grace` passes, whichever is first.
-  private static func awaitEnd(of queue: AsyncStream<SyncHostInput>, within grace: Duration) async {
+  private static func awaitEnd(of queue: AsyncStream<SyncHostInput>, within grace: Duration, logger: Logger) async {
     await withTaskGroup(of: Void.self) { group in
       group.addTask {
         for await input in queue {
           if case .ended = input { return }
         }
       }
-      group.addTask { try? await Task.sleep(for: grace) }
+      group.addTask {
+        do { try await Task.sleep(for: grace) } catch let cancellation as CancellationError {
+          logger.debug("refusal grace cancelled", metadata: ["error": "\(cancellation)"])
+        } catch {
+          logger.warning("refusal grace failed", metadata: ["error": "\(error)"])
+        }
+      }
       await group.next()
       group.cancelAll()
     }

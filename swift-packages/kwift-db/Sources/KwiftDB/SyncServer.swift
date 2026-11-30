@@ -30,6 +30,7 @@ public actor SyncServer {
   let authenticate: Authenticate
   let replication: ReplicationCoordinator?
   var sessions: [UUID: ServerSession] = [:]
+  private var sessionReplacementHandlers: [UUID: @Sendable () -> Void] = [:]
   private var processing = false
   private var processingWaiters: [CheckedContinuation<Void, Never>] = []
   private let outboxContinuation: AsyncStream<UUID>.Continuation
@@ -90,7 +91,10 @@ public actor SyncServer {
 
       // A reconnect replaces any older in-process session for this client.
       let replaced = sessions.compactMap { $0.value.client == client ? $0.key : nil }
-      for id in replaced { sessions.removeValue(forKey: id) }
+      for id in replaced {
+        sessions.removeValue(forKey: id)
+        sessionReplacementHandlers.removeValue(forKey: id)?()
+      }
       let appliedKey = try Self.appliedKey(client)
       let applied = try await readNumber(appliedKey) ?? .zero
       let connection = UUID()
@@ -149,10 +153,21 @@ public actor SyncServer {
     return messages
   }
 
+  /// Registers a synchronous transport notification when this session is
+  /// replaced. Returns false if the session has ended or already has one.
+  public func onSessionReplaced(
+    _ connection: UUID, perform notify: @escaping @Sendable () -> Void
+  ) -> Bool {
+    guard sessions[connection] != nil, sessionReplacementHandlers[connection] == nil else { return false }
+    sessionReplacementHandlers[connection] = notify
+    return true
+  }
+
   /// Ends a session and releases its in-memory subscriptions.
   public func disconnect(_ connection: UUID) async {
     await acquireProcessing()
     sessions.removeValue(forKey: connection)
+    sessionReplacementHandlers.removeValue(forKey: connection)
     releaseProcessing()
   }
 

@@ -20,13 +20,17 @@ final class SyncLinkSession: Sendable {
   private static let closeGrace: Duration = .seconds(2)
 
   private let datagram: any Channel
+  private let connection: QUICConnection<Never>
   private let stream: SyncStreamChannel
+  private let logger: Logger
   private let outgoing: AsyncStream<ByteBuffer>
   private let outgoingSink: AsyncStream<ByteBuffer>.Continuation
 
-  private init(datagram: any Channel, stream: SyncStreamChannel) {
+  private init(datagram: any Channel, connection: QUICConnection<Never>, stream: SyncStreamChannel, logger: Logger) {
     self.datagram = datagram
+    self.connection = connection
     self.stream = stream
+    self.logger = logger
     (outgoing, outgoingSink) = AsyncStream.makeStream(of: ByteBuffer.self, bufferingPolicy: .unbounded)
   }
 
@@ -73,9 +77,11 @@ final class SyncLinkSession: Sendable {
       let stream = try await connection.createBidirectionalStream { parameters in
         SyncStreamChannel.wrapping(parameters.channel)
       }
-      return SyncLinkSession(datagram: datagram, stream: stream)
+      return SyncLinkSession(datagram: datagram, connection: connection, stream: stream, logger: logger)
     } catch {
-      try? await datagram.close()
+      do { try await datagram.close() } catch let closeError {
+        logger.warning("closing failed sync socket failed", metadata: ["error": "\(closeError)"])
+      }
       throw SyncTransportError.connection(String(describing: error))
     }
   }
@@ -92,6 +98,17 @@ final class SyncLinkSession: Sendable {
   /// Queues bytes for the stream, after everything queued before them.
   func write(_ bytes: ByteBuffer) {
     outgoingSink.yield(bytes)
+  }
+
+  func withTransientStream<Result: Sendable>(
+    _ operation: @escaping @Sendable (TransientStream) async throws -> Result
+  ) async throws -> Result {
+    let stream = try await connection.createBidirectionalStream { parameters in
+      SyncStreamChannel.wrapping(parameters.channel)
+    }
+    return try await stream.executeThenClose { incoming, outgoing in
+      try await operation(TransientStream(incoming: incoming, outgoing: outgoing))
+    }
   }
 
   /// Runs the stream until it ends, passing each chunk read to `receive`.
@@ -129,12 +146,24 @@ final class SyncLinkSession: Sendable {
     if let connection = stream.channel.parent {
       stream.channel.closeConnection(close)
       await withTaskGroup(of: Void.self) { group in
-        group.addTask { try? await connection.closeFuture.get() }
-        group.addTask { try? await Task.sleep(for: Self.closeGrace) }
+        group.addTask {
+          do { try await connection.closeFuture.get() } catch {
+            self.logger.warning("waiting for sync connection close failed", metadata: ["error": "\(error)"])
+          }
+        }
+        group.addTask {
+          do { try await Task.sleep(for: Self.closeGrace) } catch let cancellation as CancellationError {
+            self.logger.debug("sync close grace cancelled", metadata: ["error": "\(cancellation)"])
+          } catch {
+            self.logger.warning("sync close grace failed", metadata: ["error": "\(error)"])
+          }
+        }
         await group.next()
         group.cancelAll()
       }
     }
-    try? await datagram.close()
+    do { try await datagram.close() } catch {
+      logger.warning("closing sync link socket failed", metadata: ["error": "\(error)"])
+    }
   }
 }
