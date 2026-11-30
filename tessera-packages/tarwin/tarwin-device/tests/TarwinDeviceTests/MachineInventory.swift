@@ -693,6 +693,12 @@ final class MachineInventoryTests: XCTestCase {
     XCTAssertEqual(function.parent, .firmware(root.node.firmwareLocation))
     XCTAssertNil(firmware("\\_SB_.PCI0.NIC0"), "a companion is its function")
     XCTAssertNotNil(inventory.companions[nic])
+    let nicDescription = try XCTUnwrap(described.first { $0.path == acpiText("\\_SB_.PCI0.NIC0") })
+    XCTAssertEqual(
+      inventory.matchEvidence[nic],
+      .acpi(
+        hardwareID: nicDescription.hardwareID, compatibleIDs: nicDescription.compatibleIDs,
+        uniqueID: nicDescription.uniqueID, address: nicDescription.address))
     // Firmware says NIC0 wakes and can be powered off.
     XCTAssertTrue(function.wakeCapable)
     XCTAssertNotEqual(function.powerStates & DevicePowerState.d3hot.bit, 0)
@@ -704,7 +710,14 @@ final class MachineInventoryTests: XCTestCase {
     // The host bridge is listed and is not a driver's.
     let listed = try XCTUnwrap(firmware("\\_SB_.PCI0"))
     XCTAssertNil(listed.group)
-    // A platform device keeps its memory and interrupts and can be bound.
+    // A platform device keeps its memory, interrupts and exact match evidence.
+    let timerDescription = try XCTUnwrap(described.first { $0.path == acpiText("\\_SB_.HPET") })
+    let timerLocation = DeviceLocation.firmware(timerDescription.node.firmwareLocation)
+    XCTAssertEqual(
+      inventory.matchEvidence[timerLocation],
+      .acpi(
+        hardwareID: timerDescription.hardwareID, compatibleIDs: timerDescription.compatibleIDs,
+        uniqueID: timerDescription.uniqueID, address: timerDescription.address))
     let timer = try XCTUnwrap(firmware("\\_SB_.HPET"))
     XCTAssertNotNil(timer.group)
     XCTAssertEqual(Array(timer.mmio).map(\.range), [DeviceRange(base: 0xfed0_0000, length: 0x400)])
@@ -765,6 +778,9 @@ final class MachineInventoryTests: XCTestCase {
     XCTAssertTrue(serial.wakeCapable)
     XCTAssertEqual(serial.stable, identities()(serialNode.path))
     XCTAssertEqual(serial.identity, firmwareIdentity(Array("vendor,serial-port".utf8)))
+    XCTAssertEqual(
+      inventory.matchEvidence[.firmware(serialNode.node)],
+      .deviceTree(path: serialNode.path, compatibleIDs: [Array("vendor,serial-port".utf8)]))
     // SPI 42 is interrupt 74 at the GIC, level triggered, active high.
     let wired = inventory.wired(.firmware(serialNode.node))
     XCTAssertEqual(wired.count, 1)

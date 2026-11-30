@@ -22,6 +22,29 @@ private func hexadecimal(_ value: UInt64, width: Int) -> String {
   return raw.count >= width ? raw : String(repeating: "0", count: width - raw.count) + raw
 }
 
+private func firmwareText(_ bytes: [UInt8]) -> String? {
+  guard !bytes.isEmpty else { return nil }
+  var decoder = Unicode.UTF8()
+  var input = bytes.makeIterator()
+  var scalars: [Unicode.Scalar] = []
+  while true {
+    switch decoder.decode(&input) {
+    case .scalarValue(let scalar): scalars.append(scalar)
+    case .emptyInput: return String(String.UnicodeScalarView(scalars))
+    case .error: return nil
+    }
+  }
+}
+
+private func firmwareTextList(_ values: [[UInt8]]) -> [String]? {
+  var strings: [String] = []
+  for value in values {
+    guard let string = firmwareText(value) else { return nil }
+    strings.append(string)
+  }
+  return strings
+}
+
 /// Project one trusted hardware record into the registry's node facts.
 ///
 /// Numeric identifiers stay unsigned numbers rather than hexadecimal strings:
@@ -58,4 +81,41 @@ public func projectHardwareNode(_ device: HardwareDevice) -> HardwareNodeProject
     name = "firmware-" + hexadecimal(id, width: 1)
   }
   return HardwareNodeProjection(name: name, properties: properties)
+}
+
+/// Project one hardware record together with the variable-length textual
+/// firmware evidence carried beside the inventory. This evidence may belong
+/// directly to a firmware node or to the ACPI object accompanying a PCI
+/// function. Every string must be nonempty strict UTF-8; malformed transport
+/// evidence is dropped as a whole rather than publishing replacement
+/// characters or a partial identifier a driver could match.
+public func projectHardwareNode(
+  _ device: HardwareDevice, firmwareEvidence: FirmwareMatchEvidence?
+) -> HardwareNodeProjection {
+  let base = projectHardwareNode(device)
+  guard let firmwareEvidence else { return base }
+  var properties = base.properties
+  switch firmwareEvidence {
+  case .acpi(let hardwareID, let compatibleIDs, let uniqueID, let address):
+    guard let compatible = firmwareTextList(compatibleIDs) else { return base }
+    if let hardwareID {
+      guard let hid = firmwareText(hardwareID) else { return base }
+      properties["acpi.hid"] = .string(hid)
+    }
+    if !compatible.isEmpty {
+      properties["acpi.cid"] = .array(compatible.map { .string($0) })
+    }
+    if let uniqueID {
+      guard let uid = firmwareText(uniqueID) else { return base }
+      properties["acpi.uid"] = .string(uid)
+    }
+    if let address { properties["acpi.adr"] = .u64(address) }
+  case .deviceTree(let path, let compatibleIDs):
+    guard let pathText = firmwareText(path), let compatible = firmwareTextList(compatibleIDs),
+      !compatible.isEmpty
+    else { return base }
+    properties["dt.path"] = .string(pathText)
+    properties["dt.compatible"] = .array(compatible.map { .string($0) })
+  }
+  return HardwareNodeProjection(name: base.name, properties: properties)
 }
