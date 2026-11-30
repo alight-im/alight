@@ -195,7 +195,8 @@ public struct SchedulerSMPCoordinator<Machine: SchedulerMachine>: ~Copyable, @un
     guard cpus[cpu].heart.pointee.createDeadline(
       id: thread, budget: budget, period: period, deadline: deadline,
       priority: priority, slice: slice,
-      jobUsedPpb: jobUsedPpb, jobLimitPpb: jobLimitPpb, entitled: entitled)
+      jobUsedPpb: jobUsedPpb, jobLimitPpb: jobLimitPpb, entitled: entitled,
+      clusterCapacityPpb: ledger.capacityPpb(of: cpus[cpu].cluster) ?? 0)
     else {
       _ = ledger.release(request, from: cpus[cpu].cluster)
       return deadlineRejection(.queueRejected)
@@ -223,7 +224,8 @@ public struct SchedulerSMPCoordinator<Machine: SchedulerMachine>: ~Copyable, @un
     }
     guard cpus[cpu].heart.pointee.canReclassifyDeadline(
       thread, budget: budget, period: period, deadline: deadline, now: now,
-      jobUsedPpb: jobUsedPpb, jobLimitPpb: jobLimitPpb, entitled: entitled),
+      jobUsedPpb: jobUsedPpb, jobLimitPpb: jobLimitPpb, entitled: entitled,
+      clusterCapacityPpb: ledger.capacityPpb(of: cpus[cpu].cluster) ?? 0),
       ledger.canReplace(
         old, with: request, in: cpus[cpu].cluster,
         jobUsedPpb: jobUsedPpb, jobLimitPpb: jobLimitPpb, entitled: entitled)
@@ -234,7 +236,8 @@ public struct SchedulerSMPCoordinator<Machine: SchedulerMachine>: ~Copyable, @un
     else { return deadlineRejection(.ledgerRejected) }
     guard cpus[cpu].heart.pointee.reclassifyDeadline(
       thread, budget: budget, period: period, deadline: deadline, now: now,
-      jobUsedPpb: jobUsedPpb, jobLimitPpb: jobLimitPpb, entitled: entitled)
+      jobUsedPpb: jobUsedPpb, jobLimitPpb: jobLimitPpb, entitled: entitled,
+      clusterCapacityPpb: ledger.capacityPpb(of: cpus[cpu].cluster) ?? 0)
     else {
       _ = ledger.replace(
         request, with: old, in: cpus[cpu].cluster,
@@ -318,7 +321,7 @@ public struct SchedulerSMPCoordinator<Machine: SchedulerMachine>: ~Copyable, @un
       if available, i != source {
         available = cpus[i].heart.pointee.canImportMigration(
           migration, now: now, jobUsedPpb: jobUsedPpb, jobLimitPpb: jobLimitPpb,
-          entitled: entitled)
+          entitled: entitled, clusterCapacityPpb: ledger.capacityPpb(of: cpus[i].cluster) ?? 0)
         if available, reservation != 0 {
           available = ledger.canMove(
             reservation, from: cpus[source].cluster, to: cpus[i].cluster)
@@ -362,11 +365,12 @@ public struct SchedulerSMPCoordinator<Machine: SchedulerMachine>: ~Copyable, @un
     }
     guard cpus[destination].heart.pointee.importMigration(
       migration, now: now, jobUsedPpb: jobUsedPpb, jobLimitPpb: jobLimitPpb,
-      entitled: entitled) != nil
+      entitled: entitled,
+      clusterCapacityPpb: ledger.capacityPpb(of: cpus[destination].cluster) ?? 0) != nil
     else {
       _ = cpus[source].heart.pointee.importMigration(
         migration, now: now, jobUsedPpb: jobUsedPpb, jobLimitPpb: jobLimitPpb,
-        entitled: entitled)
+        entitled: entitled, clusterCapacityPpb: ledger.capacityPpb(of: cpus[source].cluster) ?? 0)
       if movesMachineFrame { _ = migrateMachineFrame(thread, destination, source) }
       return rejection(.queueMigrationFailed(from: source, to: destination))
     }
@@ -451,7 +455,8 @@ public struct SchedulerSMPCoordinator<Machine: SchedulerMachine>: ~Copyable, @un
     let reservation = migration.realtimeReservationPpb
     guard cpus[idleCPU].heart.pointee.canImportMigration(
       migration, now: now, jobUsedPpb: threadPlacement.jobUsedPpb,
-      jobLimitPpb: threadPlacement.jobLimitPpb, entitled: threadPlacement.entitled),
+      jobLimitPpb: threadPlacement.jobLimitPpb, entitled: threadPlacement.entitled,
+      clusterCapacityPpb: ledger.capacityPpb(of: cpus[idleCPU].cluster) ?? 0),
       reservation == 0
         || ledger.canMove(reservation, from: cpus[source].cluster, to: cpus[idleCPU].cluster)
     else { return balanceRejection(.destinationRejected(cpu: idleCPU)) }
@@ -465,11 +470,13 @@ public struct SchedulerSMPCoordinator<Machine: SchedulerMachine>: ~Copyable, @un
     }
     guard let transition = cpus[idleCPU].heart.pointee.importMigration(
       migration, now: now, jobUsedPpb: threadPlacement.jobUsedPpb,
-      jobLimitPpb: threadPlacement.jobLimitPpb, entitled: threadPlacement.entitled)
+      jobLimitPpb: threadPlacement.jobLimitPpb, entitled: threadPlacement.entitled,
+      clusterCapacityPpb: ledger.capacityPpb(of: cpus[idleCPU].cluster) ?? 0)
     else {
       _ = cpus[source].heart.pointee.importMigration(
         migration, now: now, jobUsedPpb: threadPlacement.jobUsedPpb,
-        jobLimitPpb: threadPlacement.jobLimitPpb, entitled: threadPlacement.entitled)
+        jobLimitPpb: threadPlacement.jobLimitPpb, entitled: threadPlacement.entitled,
+        clusterCapacityPpb: ledger.capacityPpb(of: cpus[source].cluster) ?? 0)
       _ = migrateMachineFrame(thread, idleCPU, source)
       return balanceRejection(.queueMigrationFailed(from: source, to: idleCPU))
     }
@@ -525,7 +532,8 @@ public struct SchedulerSMPCoordinator<Machine: SchedulerMachine>: ~Copyable, @un
       if available, i != source {
         available = cpus[i].heart.pointee.canImportMigration(
           migration, now: now, jobUsedPpb: threadPlacement.jobUsedPpb,
-          jobLimitPpb: threadPlacement.jobLimitPpb, entitled: threadPlacement.entitled)
+          jobLimitPpb: threadPlacement.jobLimitPpb, entitled: threadPlacement.entitled,
+          clusterCapacityPpb: ledger.capacityPpb(of: cpus[i].cluster) ?? 0)
         if available, reservation != 0 {
           available = ledger.canMove(
             reservation, from: cpus[source].cluster, to: cpus[i].cluster)
@@ -555,7 +563,8 @@ public struct SchedulerSMPCoordinator<Machine: SchedulerMachine>: ~Copyable, @un
 
     guard cpus[destination].heart.pointee.canImportMigration(
       migration, now: now, jobUsedPpb: threadPlacement.jobUsedPpb,
-      jobLimitPpb: threadPlacement.jobLimitPpb, entitled: threadPlacement.entitled),
+      jobLimitPpb: threadPlacement.jobLimitPpb, entitled: threadPlacement.entitled,
+      clusterCapacityPpb: ledger.capacityPpb(of: cpus[destination].cluster) ?? 0),
       reservation == 0
         || ledger.canMove(reservation, from: cpus[source].cluster, to: cpus[destination].cluster)
     else { return balanceRejection(.destinationRejected(cpu: destination)) }
@@ -568,11 +577,13 @@ public struct SchedulerSMPCoordinator<Machine: SchedulerMachine>: ~Copyable, @un
     }
     guard let transition = cpus[destination].heart.pointee.importMigration(
       migration, now: now, jobUsedPpb: threadPlacement.jobUsedPpb,
-      jobLimitPpb: threadPlacement.jobLimitPpb, entitled: threadPlacement.entitled)
+      jobLimitPpb: threadPlacement.jobLimitPpb, entitled: threadPlacement.entitled,
+      clusterCapacityPpb: ledger.capacityPpb(of: cpus[destination].cluster) ?? 0)
     else {
       _ = cpus[source].heart.pointee.importMigration(
         migration, now: now, jobUsedPpb: threadPlacement.jobUsedPpb,
-        jobLimitPpb: threadPlacement.jobLimitPpb, entitled: threadPlacement.entitled)
+        jobLimitPpb: threadPlacement.jobLimitPpb, entitled: threadPlacement.entitled,
+        clusterCapacityPpb: ledger.capacityPpb(of: cpus[source].cluster) ?? 0)
       _ = migrateMachineFrame(thread, destination, source)
       return balanceRejection(.queueMigrationFailed(from: source, to: destination))
     }

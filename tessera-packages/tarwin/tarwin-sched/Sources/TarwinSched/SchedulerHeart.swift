@@ -160,11 +160,13 @@ public struct SchedulerHeart<Machine: SchedulerMachine>: ~Copyable {
   public mutating func createDeadline(
     id: UInt64, budget: UInt64, period: UInt64, deadline: UInt64,
     priority: Int = 0, slice: UInt64 = 3_000_000,
-    jobUsedPpb: UInt64, jobLimitPpb: UInt64, entitled: Bool
+    jobUsedPpb: UInt64, jobLimitPpb: UInt64, entitled: Bool,
+    clusterCapacityPpb: UInt64 = 1_000_000_000
   ) -> Bool {
     cpu.createDeadline(
       id: id, budget: budget, period: period, deadline: deadline, priority: priority,
-      slice: slice, jobUsedPpb: jobUsedPpb, jobLimitPpb: jobLimitPpb, entitled: entitled)
+      slice: slice, jobUsedPpb: jobUsedPpb, jobLimitPpb: jobLimitPpb, entitled: entitled,
+      clusterCapacityPpb: clusterCapacityPpb)
   }
 
   /// Wake a thread and redispatch. If the woken thread does not win the
@@ -224,10 +226,12 @@ public struct SchedulerHeart<Machine: SchedulerMachine>: ~Copyable {
 
   public mutating func canImportMigration(
     _ migration: BootstrapCPU.Migration, now: UInt64,
-    jobUsedPpb: UInt64, jobLimitPpb: UInt64, entitled: Bool
+    jobUsedPpb: UInt64, jobLimitPpb: UInt64, entitled: Bool,
+    clusterCapacityPpb: UInt64 = 1_000_000_000
   ) -> Bool {
     cpu.canImportMigration(
-      migration, now: now, jobUsedPpb: jobUsedPpb, jobLimitPpb: jobLimitPpb, entitled: entitled)
+      migration, now: now, jobUsedPpb: jobUsedPpb, jobLimitPpb: jobLimitPpb, entitled: entitled,
+      clusterCapacityPpb: clusterCapacityPpb)
   }
 
   /// Remove exactly the preflighted source queue state. A ready migration is
@@ -277,11 +281,13 @@ public struct SchedulerHeart<Machine: SchedulerMachine>: ~Copyable {
     jobUsedPpb: UInt64, jobLimitPpb: UInt64, entitled: Bool,
     ledger: inout DeadlineClusterLedger, sourceCluster: UInt32, destinationCluster: UInt32
   ) -> SchedulerSwitch? {
+    let destinationCapacity = ledger.capacityPpb(of: destinationCluster) ?? 0
+    let sourceCapacity = ledger.capacityPpb(of: sourceCluster) ?? 0
     guard cpu.running == 0, let id = source.readyMigrationCandidate(now: now),
       let migration = source.migrationSnapshot(id, now: now),
       canImportMigration(
         migration, now: now, jobUsedPpb: jobUsedPpb, jobLimitPpb: jobLimitPpb,
-        entitled: entitled)
+        entitled: entitled, clusterCapacityPpb: destinationCapacity)
     else { return nil }
     let reservation = migration.realtimeReservationPpb
     guard reservation == 0
@@ -289,10 +295,12 @@ public struct SchedulerHeart<Machine: SchedulerMachine>: ~Copyable {
     else { return nil }
     guard source.exportMigration(migration, now: now) else { return nil }
     guard let transition = importMigration(
-      migration, now: now, jobUsedPpb: jobUsedPpb, jobLimitPpb: jobLimitPpb, entitled: entitled)
+      migration, now: now, jobUsedPpb: jobUsedPpb, jobLimitPpb: jobLimitPpb, entitled: entitled,
+      clusterCapacityPpb: destinationCapacity)
     else {
       _ = source.importMigration(
-        migration, now: now, jobUsedPpb: jobUsedPpb, jobLimitPpb: jobLimitPpb, entitled: entitled)
+        migration, now: now, jobUsedPpb: jobUsedPpb, jobLimitPpb: jobLimitPpb, entitled: entitled,
+        clusterCapacityPpb: sourceCapacity)
       return nil
     }
     if reservation != 0 {
@@ -307,10 +315,12 @@ public struct SchedulerHeart<Machine: SchedulerMachine>: ~Copyable {
   @discardableResult
   public mutating func importMigration(
     _ migration: BootstrapCPU.Migration, now: UInt64,
-    jobUsedPpb: UInt64, jobLimitPpb: UInt64, entitled: Bool
+    jobUsedPpb: UInt64, jobLimitPpb: UInt64, entitled: Bool,
+    clusterCapacityPpb: UInt64 = 1_000_000_000
   ) -> SchedulerSwitch? {
     guard cpu.importMigration(
-      migration, now: now, jobUsedPpb: jobUsedPpb, jobLimitPpb: jobLimitPpb, entitled: entitled)
+      migration, now: now, jobUsedPpb: jobUsedPpb, jobLimitPpb: jobLimitPpb, entitled: entitled,
+      clusterCapacityPpb: clusterCapacityPpb)
     else { return nil }
     guard migration.isReady else { return steady() }
     return dispatch(now: now)
@@ -389,11 +399,13 @@ public struct SchedulerHeart<Machine: SchedulerMachine>: ~Copyable {
   /// Preflight and commit must share the scheduler lock and timestamp.
   public mutating func canReclassifyDeadline(
     _ id: UInt64, budget: UInt64, period: UInt64, deadline: UInt64, now: UInt64,
-    jobUsedPpb: UInt64, jobLimitPpb: UInt64, entitled: Bool
+    jobUsedPpb: UInt64, jobLimitPpb: UInt64, entitled: Bool,
+    clusterCapacityPpb: UInt64 = 1_000_000_000
   ) -> Bool {
     cpu.canReclassifyDeadline(
       id, budget: budget, period: period, deadline: deadline, now: now,
-      jobUsedPpb: jobUsedPpb, jobLimitPpb: jobLimitPpb, entitled: entitled)
+      jobUsedPpb: jobUsedPpb, jobLimitPpb: jobLimitPpb, entitled: entitled,
+      clusterCapacityPpb: clusterCapacityPpb)
   }
 
   /// Install or clear this thread's independent work-interval miss boost.
@@ -414,11 +426,13 @@ public struct SchedulerHeart<Machine: SchedulerMachine>: ~Copyable {
   @discardableResult
   public mutating func reclassifyDeadline(
     _ id: UInt64, budget: UInt64, period: UInt64, deadline: UInt64, now: UInt64,
-    jobUsedPpb: UInt64, jobLimitPpb: UInt64, entitled: Bool
+    jobUsedPpb: UInt64, jobLimitPpb: UInt64, entitled: Bool,
+    clusterCapacityPpb: UInt64 = 1_000_000_000
   ) -> Bool {
     cpu.reclassifyDeadline(
       id, budget: budget, period: period, deadline: deadline, now: now,
-      jobUsedPpb: jobUsedPpb, jobLimitPpb: jobLimitPpb, entitled: entitled)
+      jobUsedPpb: jobUsedPpb, jobLimitPpb: jobLimitPpb, entitled: entitled,
+      clusterCapacityPpb: clusterCapacityPpb)
   }
 
   public mutating func nextSliceEnd(now: UInt64) -> UInt64? {

@@ -118,6 +118,31 @@ func copyWritableRanges(
   }
 }
 
+private func plainBindingStorageIsValid(
+  _ image: InspectedImage, file: UnsafeRawBufferPointer, section: UnsafeRawBufferPointer,
+  memory: UnsafeMutableRawBufferPointer, machine: UInt16,
+  importAddresses: UnsafeBufferPointer<UInt64>,
+  runtimeBindings: UnsafeBufferPointer<ResolvedRuntimeBinding>,
+  trustedFeatures: UnsafeRawBufferPointer,
+  dispatchScratch: UnsafeMutableRawBufferPointer,
+  featureScratch: UnsafeMutableRawBufferPointer,
+  rollback: UnsafeMutableRawBufferPointer
+) -> Bool {
+  guard machine == ElfMachine.x64 || machine == ElfMachine.rv64,
+    file.count >= 64, machine == ELFReader(bytes: file).u16(18),
+    let required = plainImageBindingRollbackByteCount(
+      image, file: file, memoryBytes: UInt64(memory.count)),
+    required <= UInt64(rollback.count),
+    mutableExtentsDisjoint(
+      memory: mutableInputExtent(memory), dispatch: mutableInputExtent(dispatchScratch),
+      feature: mutableInputExtent(featureScratch), rollback: mutableInputExtent(rollback),
+      file: rawInputExtent(file), section: rawInputExtent(section),
+      imports: typedInputExtent(importAddresses), runtime: typedInputExtent(runtimeBindings),
+      trusted: rawInputExtent(trustedFeatures))
+  else { return false }
+  return true
+}
+
 /// Apply every plain x64/RV64 binding table in TLD1 order.
 ///
 /// This composes the already-validated relocation, import, runtime, dispatch,
@@ -150,17 +175,11 @@ public func applyPlainImageBindings<P: CPUFeatureByteProvider>(
   rollback: UnsafeMutableRawBufferPointer,
   provider: inout P
 ) -> Bool {
-  guard machine == ElfMachine.x64 || machine == ElfMachine.rv64,
-    file.count >= 64, machine == ELFReader(bytes: file).u16(18),
-    let required = plainImageBindingRollbackByteCount(
-      image, file: file, memoryBytes: UInt64(memory.count)),
-    required <= UInt64(rollback.count),
-    mutableExtentsDisjoint(
-      memory: mutableInputExtent(memory), dispatch: mutableInputExtent(dispatchScratch),
-      feature: mutableInputExtent(featureScratch), rollback: mutableInputExtent(rollback),
-      file: rawInputExtent(file), section: rawInputExtent(section),
-      imports: typedInputExtent(importAddresses), runtime: typedInputExtent(runtimeBindings),
-      trusted: rawInputExtent(trustedFeatures))
+  guard plainBindingStorageIsValid(
+    image, file: file, section: section, memory: memory, machine: machine,
+    importAddresses: importAddresses, runtimeBindings: runtimeBindings,
+    trustedFeatures: trustedFeatures, dispatchScratch: dispatchScratch,
+    featureScratch: featureScratch, rollback: rollback)
   else { return false }
   guard copyWritableRanges(
     image, file: file, memory: memory, rollback: rollback, restore: false)
@@ -192,4 +211,45 @@ public func applyPlainImageBindings<P: CPUFeatureByteProvider>(
   if applyAll() { return true }
   _ = copyWritableRanges(image, file: file, memory: memory, rollback: rollback, restore: true)
   return false
+}
+
+/// Stage PT_LOAD bytes, then apply every plain x64/RV64 binding table.
+///
+/// This is the complete relocation/binding portion of section 7.2 for a plain
+/// x64 or RV64 image after authentication, CPU admission, placement and mapping
+/// authority have been established elsewhere. `memory` is the exclusive private
+/// reservation indexed by image RVA. All binding inputs have the meanings and
+/// trust requirements of `applyPlainImageBindings`.
+///
+/// Storage and image geometry are validated before staging. If segment staging
+/// fails, memory is unchanged. If binding fails, binding writes are rolled back
+/// but the staged file bytes may remain; the caller must discard the image and
+/// must never execute or share it. Success still does not create page mappings,
+/// seal RELRO or authorize execution.
+public func installPlainImageWithBindings<P: CPUFeatureByteProvider>(
+  _ image: InspectedImage, directory: LoaderDirectory,
+  file: UnsafeRawBufferPointer, section: UnsafeRawBufferPointer,
+  memory: UnsafeMutableRawBufferPointer, imageBase: UInt64, machine: UInt16,
+  importAddresses: UnsafeBufferPointer<UInt64>,
+  runtimeBindings: UnsafeBufferPointer<ResolvedRuntimeBinding>,
+  trustedFeatures: UnsafeRawBufferPointer, tlsBlockOffset: Int64,
+  dispatchScratch: UnsafeMutableRawBufferPointer,
+  featureScratch: UnsafeMutableRawBufferPointer,
+  rollback: UnsafeMutableRawBufferPointer,
+  provider: inout P
+) -> Bool {
+  guard plainBindingStorageIsValid(
+    image, file: file, section: section, memory: memory, machine: machine,
+    importAddresses: importAddresses, runtimeBindings: runtimeBindings,
+    trustedFeatures: trustedFeatures, dispatchScratch: dispatchScratch,
+    featureScratch: featureScratch, rollback: rollback),
+    installImageSegments(image, file: file, memory: memory),
+    applyPlainImageBindings(
+      image, directory: directory, file: file, section: section, memory: memory,
+      imageBase: imageBase, machine: machine, importAddresses: importAddresses,
+      runtimeBindings: runtimeBindings, trustedFeatures: trustedFeatures,
+      tlsBlockOffset: tlsBlockOffset, dispatchScratch: dispatchScratch,
+      featureScratch: featureScratch, rollback: rollback, provider: &provider)
+  else { return false }
+  return true
 }

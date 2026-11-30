@@ -49,6 +49,41 @@ public func armImageBindingScratchByteCount(_ directory: LoaderDirectory) -> Int
   return total
 }
 
+private func armBindingStorageIsValid(
+  _ image: InspectedImage, file: UnsafeRawBufferPointer, section: UnsafeRawBufferPointer,
+  memory: UnsafeMutableRawBufferPointer,
+  importAddresses: UnsafeBufferPointer<UInt64>,
+  runtimeBindings: UnsafeBufferPointer<ResolvedArmRuntimeBinding>,
+  trustedFeatures: UnsafeRawBufferPointer,
+  scratch: UnsafeMutableRawBufferPointer,
+  rollback: UnsafeMutableRawBufferPointer,
+  requiredScratch: Int
+) -> Bool {
+  guard ELFReader(bytes: file).u16(18) == ElfMachine.aarch64,
+    let rollbackRequired = plainImageBindingRollbackByteCount(
+      image, file: file, memoryBytes: UInt64(memory.count)),
+    rollbackRequired <= UInt64(rollback.count), requiredScratch <= scratch.count
+  else { return false }
+  let memoryExtent = armMutableExtent(memory)
+  let scratchExtent = armMutableExtent(scratch)
+  let rollbackExtent = armMutableExtent(rollback)
+  let fileExtent = armRawExtent(file)
+  let sectionExtent = armRawExtent(section)
+  let importExtent = armTypedInputExtent(importAddresses)
+  let runtimeExtent = armTypedInputExtent(runtimeBindings)
+  let trustedExtent = armRawExtent(trustedFeatures)
+  return armSeparate(memoryExtent, scratchExtent) && armSeparate(memoryExtent, rollbackExtent)
+    && armSeparate(scratchExtent, rollbackExtent)
+    && armSeparate(memoryExtent, fileExtent) && armSeparate(memoryExtent, sectionExtent)
+    && armSeparate(memoryExtent, importExtent) && armSeparate(memoryExtent, runtimeExtent)
+    && armSeparate(memoryExtent, trustedExtent) && armSeparate(scratchExtent, fileExtent)
+    && armSeparate(scratchExtent, sectionExtent) && armSeparate(scratchExtent, importExtent)
+    && armSeparate(scratchExtent, runtimeExtent) && armSeparate(scratchExtent, trustedExtent)
+    && armSeparate(rollbackExtent, fileExtent) && armSeparate(rollbackExtent, sectionExtent)
+    && armSeparate(rollbackExtent, importExtent) && armSeparate(rollbackExtent, runtimeExtent)
+    && armSeparate(rollbackExtent, trustedExtent)
+}
+
 /// Compose every AArch64 binding table in TLD1 order.
 ///
 /// The caller has the same whole-image validation and trusted-resolution
@@ -72,30 +107,12 @@ public func armImageBindingScratchByteCount(_ directory: LoaderDirectory) -> Int
   rollback: UnsafeMutableRawBufferPointer,
   signer: inout S, provider: inout P
 ) -> Bool {
-  guard ELFReader(bytes: file).u16(18) == ElfMachine.aarch64,
-    let required = armImageBindingScratchByteCount(directory), required <= scratch.count,
-    let rollbackRequired = plainImageBindingRollbackByteCount(
-      image, file: file, memoryBytes: UInt64(memory.count)),
-    rollbackRequired <= UInt64(rollback.count)
-  else { return false }
-  let memoryExtent = armMutableExtent(memory)
-  let scratchExtent = armMutableExtent(scratch)
-  let rollbackExtent = armMutableExtent(rollback)
-  let fileExtent = armRawExtent(file)
-  let sectionExtent = armRawExtent(section)
-  let importExtent = armTypedInputExtent(importAddresses)
-  let runtimeExtent = armTypedInputExtent(runtimeBindings)
-  let trustedExtent = armRawExtent(trustedFeatures)
-  guard armSeparate(memoryExtent, scratchExtent), armSeparate(memoryExtent, rollbackExtent),
-    armSeparate(scratchExtent, rollbackExtent),
-    armSeparate(memoryExtent, fileExtent), armSeparate(memoryExtent, sectionExtent),
-    armSeparate(memoryExtent, importExtent), armSeparate(memoryExtent, runtimeExtent),
-    armSeparate(memoryExtent, trustedExtent), armSeparate(scratchExtent, fileExtent),
-    armSeparate(scratchExtent, sectionExtent), armSeparate(scratchExtent, importExtent),
-    armSeparate(scratchExtent, runtimeExtent), armSeparate(scratchExtent, trustedExtent),
-    armSeparate(rollbackExtent, fileExtent), armSeparate(rollbackExtent, sectionExtent),
-    armSeparate(rollbackExtent, importExtent), armSeparate(rollbackExtent, runtimeExtent),
-    armSeparate(rollbackExtent, trustedExtent),
+  guard let required = armImageBindingScratchByteCount(directory),
+    armBindingStorageIsValid(
+      image, file: file, section: section, memory: memory,
+      importAddresses: importAddresses, runtimeBindings: runtimeBindings,
+      trustedFeatures: trustedFeatures, scratch: scratch, rollback: rollback,
+      requiredScratch: required),
     copyWritableRanges(image, file: file, memory: memory, rollback: rollback, restore: false)
   else { return false }
 
@@ -145,4 +162,45 @@ public func armImageBindingScratchByteCount(_ directory: LoaderDirectory) -> Int
   if applyAll() { return true }
   _ = copyWritableRanges(image, file: file, memory: memory, rollback: rollback, restore: true)
   return false
+}
+
+/// Stage PT_LOAD bytes, then apply every AArch64 binding table.
+///
+/// This is the complete relocation/binding portion of section 7.2 for an
+/// AArch64 image after authentication, CPU admission, placement, mapping
+/// authority and the process IA-key signer have been established elsewhere.
+/// `memory` is the exclusive private reservation indexed by image RVA. Binding
+/// inputs have the meanings and trust requirements of `applyArmImageBindings`.
+///
+/// Storage and image geometry are validated before staging. If segment staging
+/// fails, memory is unchanged. If binding fails, binding writes are rolled back
+/// but staged file bytes may remain; the caller must discard the image and must
+/// never execute or share it. Success does not create mappings, seal RELRO or
+/// authorize execution.
+@unsafe public func installArmImageWithBindings<S: StoragePointerSigner, P: CPUFeatureByteProvider>(
+  _ image: InspectedImage, directory: LoaderDirectory,
+  file: UnsafeRawBufferPointer, section: UnsafeRawBufferPointer,
+  memory: UnsafeMutableRawBufferPointer, imageBase: UInt64,
+  importAddresses: UnsafeBufferPointer<UInt64>,
+  runtimeBindings: UnsafeBufferPointer<ResolvedArmRuntimeBinding>,
+  trustedFeatures: UnsafeRawBufferPointer, tlsBlockOffset: Int64,
+  scratch: UnsafeMutableRawBufferPointer,
+  rollback: UnsafeMutableRawBufferPointer,
+  signer: inout S, provider: inout P
+) -> Bool {
+  guard let required = armImageBindingScratchByteCount(directory),
+    armBindingStorageIsValid(
+      image, file: file, section: section, memory: memory,
+      importAddresses: importAddresses, runtimeBindings: runtimeBindings,
+      trustedFeatures: trustedFeatures, scratch: scratch, rollback: rollback,
+      requiredScratch: required),
+    installImageSegments(image, file: file, memory: memory),
+    applyArmImageBindings(
+      image, directory: directory, file: file, section: section, memory: memory,
+      imageBase: imageBase, importAddresses: importAddresses,
+      runtimeBindings: runtimeBindings, trustedFeatures: trustedFeatures,
+      tlsBlockOffset: tlsBlockOffset, scratch: scratch, rollback: rollback,
+      signer: &signer, provider: &provider)
+  else { return false }
+  return true
 }
