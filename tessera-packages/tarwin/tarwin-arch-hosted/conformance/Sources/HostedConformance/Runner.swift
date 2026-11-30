@@ -38,9 +38,16 @@ public struct HostedRunner: Sendable {
   /// the case advances it; a case that models a real suspend or interrupt
   /// interaction explicitly asks for the host counter.
   private func boot(for kase: HostedCase) -> HostedMachine? {
-    HostedMachine(
+    var domain: HostedResetDomain?
+    if kase.reservedBytes > 0 {
+      guard let resetDomain = HostedResetDomain(reservedBytes: kase.reservedBytes) else {
+        return nil
+      }
+      domain = resetDomain
+    }
+    return HostedMachine(
       cpuCount: kase.cpuCount, lineCount: kase.lineCount,
-      messageVectorCount: kase.messageVectorCount, counter: kase.counter)
+      messageVectorCount: kase.messageVectorCount, counter: kase.counter, resetDomain: domain)
   }
 
   public func run(_ kase: HostedCase) -> HostedCaseResult {
