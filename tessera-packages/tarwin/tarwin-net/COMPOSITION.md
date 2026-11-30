@@ -95,6 +95,7 @@ ICMPv6-ND (`Neighbors`) sits beside this chain as before.
 3. Endpoint connect plumbing + option map
 4. ~~ICMP error demux + PMTUD~~ done (NetPump.inputIcmpError, reduceMtu)
 5. UDP offload integration (capabilities-gated)
-6. ~~RSS input steering~~ logical staging landed (`RssIngress`); physical
-   RX-ring ownership/refill remains part of interface composition
+6. ~~RSS input steering~~ logical staging landed (`RssIngress`), and
+   physical multi-queue posting/completion ownership landed (`NetRxBridge`);
+   worker-loop memory resolution and automatic refill remain composition work
 7. MPTCP composition (largest; has its own design round)

@@ -226,10 +226,14 @@ quiet-time policy across worker generations remains a composition concern.
     the driver-programmed RSS key and expose `RssIngress`; `NetWorker`
     accepts queue-tagged frames, reclassifies proven TCP/UDP tuples into
     logical hash lanes, preserves per-lane FIFO and drains lanes
-    round-robin rather than as one global FIFO. Remaining gaps: no
-    composition object yet owns physical RX-ring posting, completion and
-    buffer refill across those lanes. Non-power-of-two queue counts steer
-    through the registered hash-slot indirection table.
+    round-robin rather than as one global FIFO. `NetRxBridge` now owns one
+    bounded physical RX queue per hardware queue, routes completions only
+    to the named queue, synchronizes before delivery and recovers all
+    queues through one atomic domain-drain decision. Non-power-of-two
+    queue counts steer through the registered hash-slot indirection table.
+    Remaining gap: driver-runtime composition does not yet wire bridge
+    delivery, pin memory resolution and automatic buffer reposting into
+    the worker task loop.
 18. `InterfaceOffloads` now enumerates checksum, TCP segmentation, UDP
     segmentation, receive coalescing and VLAN capabilities, and loopback is
     a first-class driverless interface kind. Remaining gap: the endpoint and
