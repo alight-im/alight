@@ -61,7 +61,7 @@ private func word<T: FixedWidthInteger>(_ bytes: [UInt8], _ at: Int, _ type: T.T
 /// The public keys of a chain's two leaf certificates, decoded exactly as a
 /// verifier parses them. A leaf that is not a strict certificate of its
 /// algorithm has no key with which a hybrid proof can ever verify.
-private func certificateChainLeafKeys(_ chain: [UInt8]) -> (ed25519: [UInt8], mldsa65: [UInt8])? {
+func certificateChainLeafKeys(_ chain: [UInt8]) -> (ed25519: [UInt8], mldsa65: [UInt8])? {
   chain.withUnsafeBytes { chainBytes in
     guard let parsed = CertificateChainJSON(chainBytes) else { return nil }
     func leafKey(_ range: Range<Int>, algorithm: CertificateChainAlgorithm) -> [UInt8]? {
