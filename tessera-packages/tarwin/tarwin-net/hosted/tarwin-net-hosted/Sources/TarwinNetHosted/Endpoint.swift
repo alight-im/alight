@@ -78,6 +78,54 @@ private var noSignalSendFlags: Int32 {
   Int32(MSG_NOSIGNAL)
   #endif
 }
+#if os(macOS)
+private typealias ControlLength = socklen_t
+// Darwin keeps the RFC 3542 IPv6 constants behind a C compilation opt-in,
+// while the kernel ABI values are stable. Use those values on Darwin; other
+// system libraries expose their spellings directly.
+private var ipv6ReceivePacketInfoOption: Int32 { 61 }
+private var ipv6PacketInfoType: Int32 { 46 }
+#else
+private typealias ControlLength = Int
+private var ipv6ReceivePacketInfoOption: Int32 { Int32(IPV6_RECVPKTINFO) }
+private var ipv6PacketInfoType: Int32 { Int32(IPV6_PKTINFO) }
+#endif
+
+/// Destination-address packet information accompanying one received
+/// datagram. Only packet-info control messages are enabled, so the first
+/// header is authoritative; absence is no evidence rather than a guess.
+private func packetInfoDestination(
+  control: UnsafeRawPointer?, count: Int, family: NetAddress.Family
+) -> NetAddress? {
+  let headerLength = MemoryLayout<cmsghdr>.size
+  guard let control, count >= headerLength else { return nil }
+  var header = cmsghdr()
+  memcpy(&header, control, headerLength)
+  let dataLength = family == .v4 ? MemoryLayout<in_pktinfo>.size : MemoryLayout<in6_pktinfo>.size
+  guard Int(header.cmsg_len) >= headerLength + dataLength, count >= headerLength + dataLength
+  else { return nil }
+  let level = family == .v4 ? Int32(IPPROTO_IP) : Int32(IPPROTO_IPV6)
+  let type = family == .v4 ? IP_PKTINFO : ipv6PacketInfoType
+  guard header.cmsg_level == level, header.cmsg_type == type else { return nil }
+  let data = control.advanced(by: headerLength)
+  if family == .v4 {
+    var info = in_pktinfo()
+    memcpy(&info, data, dataLength)
+    return NetAddress(withUnsafeBytes(of: info.ipi_addr) { Array($0) }, port: 0)
+  }
+  var info = in6_pktinfo()
+  memcpy(&info, data, dataLength)
+  return NetAddress(
+    withUnsafeBytes(of: info.ipi6_addr) { Array($0) }, port: 0, zone: info.ipi6_ifindex)
+}
+
+/// One endpoint-local multicast membership. The port of the address type is
+/// not part of a group; memberships are keyed by the group address and the
+/// numeric interface choice alone.
+private struct MulticastMembership: Hashable, Sendable {
+  let group: NetAddress
+  let interfaceIndex: UInt32
+}
 
 public enum NetError: Error, Equatable {
   case denied(String), limit, closed, wouldBlock, host(Int32)
@@ -101,6 +149,7 @@ public final class HostedSocketEndpoint: @unchecked Sendable {
   /// For streams: the peer. For datagrams: the connected peer, if any.
   public let remote: NetAddress?
   private let closed = Atomic(false)
+  private let memberships = Mutex(Set<MulticastMembership>())
 
   init(
     kind: Kind, app: String, fd: Int32, family: NetAddress.Family, remote: NetAddress?,
@@ -221,11 +270,16 @@ public final class HostedSocketEndpoint: @unchecked Sendable {
 
   /// Joins one any-source multicast group on this datagram endpoint.
   /// Joining is listen authority: it is filtered before the host socket
-  /// option. Interface indexes are numeric; zero lets the host choose the
-  /// default interface, while an IPv6 group zone supplies the index already
-  /// carried by the address. A conflicting explicit index is invalid.
+  /// option. Joins are idempotent because a membership already held is not
+  /// a new grant decision. Interface indexes are numeric; zero lets the host
+  /// choose the default interface, while an IPv6 group zone supplies the
+  /// index already carried by the address. A conflicting explicit index is
+  /// invalid.
   public func joinMulticast(_ group: NetAddress, interfaceIndex: UInt32 = 0) throws {
     let wireGroup = try multicastGroup(group, interfaceIndex: interfaceIndex)
+    let membership = MulticastMembership(
+      group: wireGroup.group, interfaceIndex: wireGroup.interfaceIndex)
+    if memberships.withLock({ $0.contains(membership) }) { return }
     let verdict = network.policy.check(
       NetFlow(app: app, proto: .udp, direction: .listen, address: wireGroup.group))
     guard verdict == .allow else {
@@ -233,23 +287,157 @@ public final class HostedSocketEndpoint: @unchecked Sendable {
       if case .deny(let why) = verdict { throw NetError.denied(why) }
       throw NetError.denied("")
     }
-    try multicastMembership(wireGroup, command: MCAST_JOIN_GROUP)
+    try memberships.withLock { held in
+      guard !held.contains(membership) else { return }
+      try multicastMembership(wireGroup, command: MCAST_JOIN_GROUP)
+      held.insert(membership)
+    }
   }
 
   /// Leaves one multicast group. Leaving only reduces what the endpoint can
-  /// receive, so it is not a new grant decision.
+  /// receive, so it is not a new grant decision; leaving a membership the
+  /// endpoint does not hold is idempotently complete.
   public func leaveMulticast(_ group: NetAddress, interfaceIndex: UInt32 = 0) throws {
     let wireGroup = try multicastGroup(group, interfaceIndex: interfaceIndex)
-    try multicastMembership(wireGroup, command: MCAST_LEAVE_GROUP)
+    let membership = MulticastMembership(
+      group: wireGroup.group, interfaceIndex: wireGroup.interfaceIndex)
+    try memberships.withLock { held in
+      guard held.contains(membership) else { return }
+      try multicastMembership(wireGroup, command: MCAST_LEAVE_GROUP)
+      held.remove(membership)
+    }
+  }
+
+  /// IPv4 multicast controls are byte-sized on Darwin and int-sized on
+  /// Linux; IPv6 hop and loop controls are int-sized in both system
+  /// libraries. The endpoint option accepts every u8 value, including zero,
+  /// exactly as Tarwin's MulticastTtl does.
+  private func ipv4MulticastControl(_ option: Int32, set value: UInt8?) throws -> UInt8 {
+    #if os(macOS)
+    var byte = value ?? 0
+    var length = socklen_t(MemoryLayout<UInt8>.size)
+    let rc = value == nil
+      ? getsockopt(fd, Int32(IPPROTO_IP), option, &byte, &length)
+      : setsockopt(fd, Int32(IPPROTO_IP), option, &byte, length)
+    guard rc == 0 else { throw NetError.host(errno) }
+    return byte
+    #else
+    var word = Int32(value ?? 0)
+    var length = socklen_t(MemoryLayout<Int32>.size)
+    let rc = value == nil
+      ? getsockopt(fd, Int32(IPPROTO_IP), option, &word, &length)
+      : setsockopt(fd, Int32(IPPROTO_IP), option, &word, length)
+    guard rc == 0 else { throw NetError.host(errno) }
+    return UInt8(truncatingIfNeeded: word)
+    #endif
+  }
+
+  private func ipv6MulticastControl(_ option: Int32, set value: UInt8?) throws -> UInt8 {
+    var word = Int32(value ?? 0)
+    var length = socklen_t(MemoryLayout<Int32>.size)
+    let rc = value == nil
+      ? getsockopt(fd, Int32(IPPROTO_IPV6), option, &word, &length)
+      : setsockopt(fd, Int32(IPPROTO_IPV6), option, &word, length)
+    guard rc == 0 else { throw NetError.host(errno) }
+    return UInt8(truncatingIfNeeded: word)
+  }
+
+  private func multicastControl(_ ttlOption: Int32, _ loopOption: Int32, ttl: Bool, set value: UInt8?) throws
+    -> UInt8
+  {
+    guard kind == .datagram, !isClosed else { throw NetError.closed }
+    let option = ttl ? ttlOption : loopOption
+    return family == .v4
+      ? try ipv4MulticastControl(option, set: value)
+      : try ipv6MulticastControl(option, set: value)
+  }
+
+  /// Tarwin's MulticastTtl option: the hop limit multicast egress from this
+  /// endpoint carries, independent of the unicast TTL/hop limit. Zero is a
+  /// valid multicast hop limit.
+  public func setMulticastTTL(_ ttl: UInt8) throws {
+    _ = try multicastControl(IP_MULTICAST_TTL, IPV6_MULTICAST_HOPS, ttl: true, set: ttl)
+  }
+  public func multicastTTL() throws -> UInt8 {
+    try multicastControl(IP_MULTICAST_TTL, IPV6_MULTICAST_HOPS, ttl: true, set: nil)
+  }
+
+  /// Tarwin's MulticastLoop option. True, the socket-standard default,
+  /// loops this endpoint's multicast emission back to joined local sockets;
+  /// false suppresses that copy at the sender.
+  public func setMulticastLoop(_ loop: Bool) throws {
+    _ = try multicastControl(IP_MULTICAST_LOOP, IPV6_MULTICAST_LOOP, ttl: false, set: loop ? 1 : 0)
+  }
+  public func multicastLoop() throws -> Bool {
+    try multicastControl(IP_MULTICAST_LOOP, IPV6_MULTICAST_LOOP, ttl: false, set: nil) != 0
+  }
+
+  /// Selects the interface multicast egress uses, by the host's numeric
+  /// interface index. Zero restores the host's default choice. Interface
+  /// names are never looked up, matching membership and scoped-address
+  /// handling.
+  public func setMulticastInterface(interfaceIndex: UInt32) throws {
+    guard kind == .datagram, !isClosed else { throw NetError.closed }
+    guard interfaceIndex <= UInt32(Int32.max) else { throw NetError.host(EINVAL) }
+    if family == .v6 {
+      var index = interfaceIndex
+      guard setsockopt(fd, Int32(IPPROTO_IPV6), IPV6_MULTICAST_IF, &index, socklen_t(MemoryLayout<UInt32>.size))
+        == 0
+      else { throw NetError.host(errno) }
+      return
+    }
+    #if os(macOS)
+    var index = Int32(interfaceIndex)
+    guard setsockopt(fd, Int32(IPPROTO_IP), IP_MULTICAST_IFINDEX, &index, socklen_t(MemoryLayout<Int32>.size))
+      == 0
+    else { throw NetError.host(errno) }
+    #else
+    var request = ip_mreqn()
+    request.imr_ifindex = Int32(interfaceIndex)
+    guard setsockopt(fd, Int32(IPPROTO_IP), IP_MULTICAST_IF, &request, socklen_t(MemoryLayout<ip_mreqn>.size))
+      == 0
+    else { throw NetError.host(errno) }
+    #endif
+  }
+
+  /// The multicast egress interface index, or zero when the host's default
+  /// choice is in force.
+  public func multicastInterface() throws -> UInt32 {
+    guard kind == .datagram, !isClosed else { throw NetError.closed }
+    if family == .v6 {
+      var index: UInt32 = 0
+      var length = socklen_t(MemoryLayout<UInt32>.size)
+      guard getsockopt(fd, Int32(IPPROTO_IPV6), IPV6_MULTICAST_IF, &index, &length) == 0
+      else { throw NetError.host(errno) }
+      return index
+    }
+    #if os(macOS)
+    var index: Int32 = 0
+    var length = socklen_t(MemoryLayout<Int32>.size)
+    guard getsockopt(fd, Int32(IPPROTO_IP), IP_MULTICAST_IFINDEX, &index, &length) == 0
+    else { throw NetError.host(errno) }
+    return index < 0 ? 0 : UInt32(index)
+    #else
+    var request = ip_mreqn()
+    var length = socklen_t(MemoryLayout<ip_mreqn>.size)
+    guard getsockopt(fd, Int32(IPPROTO_IP), IP_MULTICAST_IF, &request, &length) == 0
+    else { throw NetError.host(errno) }
+    return request.imr_ifindex < 0 ? 0 : UInt32(request.imr_ifindex)
+    #endif
   }
 
   private func multicastGroup(
     _ group: NetAddress, interfaceIndex: UInt32
   ) throws -> (group: NetAddress, interfaceIndex: UInt32) {
     guard kind == .datagram, !isClosed else { throw NetError.closed }
-    let wireGroup = group.unmapped
-    guard wireGroup.family == family else { throw NetError.host(EAFNOSUPPORT) }
-    guard wireGroup.isMulticast else { throw NetError.host(EINVAL) }
+    let unmappedGroup = group.unmapped
+    guard unmappedGroup.family == family else { throw NetError.host(EAFNOSUPPORT) }
+    guard unmappedGroup.isMulticast else { throw NetError.host(EINVAL) }
+    // A multicast group is an address, not a transport endpoint: the port
+    // callers may carry in NetAddress is normalized away before keying or
+    // reaching the host membership API.
+    guard let wireGroup = NetAddress(unmappedGroup.bytes, port: 0, zone: unmappedGroup.zone)
+    else { throw NetError.host(EINVAL) }
     var index = interfaceIndex
     if wireGroup.family == .v6, wireGroup.zone != 0 {
       guard index == 0 || index == wireGroup.zone else { throw NetError.host(EINVAL) }
@@ -275,17 +463,40 @@ public final class HostedSocketEndpoint: @unchecked Sendable {
   }
 
   /// Receives one datagram. Datagrams from sources the filter denies are
-  /// dropped; replies from peers this app sent to are allowed.
+  /// dropped; replies from peers this app sent to are allowed. The receive
+  /// is `recvmsg` rather than `recvfrom` because the destination address is
+  /// evidence: a multicast response usually has a unicast source, and only
+  /// the destination proves that it belongs to an authorized discovery group.
   public func receiveDatagram(into buf: UnsafeMutableRawBufferPointer) throws -> (Int, NetAddress)? {
     guard kind == .datagram, !isClosed else { throw NetError.closed }
     while true {
       var ss = sockaddr_storage()
-      var len = socklen_t(MemoryLayout<sockaddr_storage>.size)
-      let n = withUnsafeMutablePointer(to: &ss) {
-        $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
-          recvfrom(fd, buf.baseAddress, buf.count, 0, $0, &len)
+      var control = [UInt8](repeating: 0, count: 128)
+      let received: (bytes: Int, destination: NetAddress?) = withUnsafeMutablePointer(to: &ss) { storage in
+        storage.withMemoryRebound(to: sockaddr.self, capacity: 1) { source in
+          var iov = iovec(iov_base: buf.baseAddress, iov_len: buf.count)
+          return withUnsafeMutablePointer(to: &iov) { iovPointer in
+            control.withUnsafeMutableBytes { controlBytes in
+              var message = msghdr(
+                msg_name: source,
+                msg_namelen: socklen_t(MemoryLayout<sockaddr_storage>.size),
+                msg_iov: iovPointer,
+                msg_iovlen: 1,
+                msg_control: controlBytes.baseAddress,
+                msg_controllen: ControlLength(controlBytes.count),
+                msg_flags: 0)
+              let n = recvmsg(fd, &message, 0)
+              guard n >= 0 else { return (n, nil) }
+              return (
+                n,
+                packetInfoDestination(
+                  control: controlBytes.baseAddress, count: Int(message.msg_controllen), family: family)
+              )
+            }
+          }
         }
       }
+      let n = received.bytes
       if n < 0 {
         if errno == EINTR { continue }
         if errno == EAGAIN { return nil }
@@ -293,7 +504,8 @@ public final class HostedSocketEndpoint: @unchecked Sendable {
       }
       guard let peer = withUnsafePointer(to: &ss, { NetAddress(storage: $0) }) else { continue }
       if network.replied(app, peer)
-        || network.policy.check(NetFlow(app: app, proto: .udp, direction: .inbound, address: peer))
+        || network.policy.check(NetFlow(
+          app: app, proto: .udp, direction: .inbound, address: peer, local: received.destination))
           == .allow
       {
         return (n, peer)
@@ -437,7 +649,11 @@ public final class HostedNetwork: @unchecked Sendable {
     // option is mechanism, not authority: policy still filters every
     // destination before sendto(), and no entitlement implies broadcast.
     var broadcast: Int32 = 1
-    guard setsockopt(fd, SOL_SOCKET, SO_BROADCAST, &broadcast, 4) == 0,
+    var packetInfo: Int32 = 1
+    let packetInfoEnabled = local.family == .v4
+      ? setsockopt(fd, Int32(IPPROTO_IP), IP_PKTINFO, &packetInfo, 4) == 0
+      : setsockopt(fd, Int32(IPPROTO_IPV6), ipv6ReceivePacketInfoOption, &packetInfo, 4) == 0
+    guard setsockopt(fd, SOL_SOCKET, SO_BROADCAST, &broadcast, 4) == 0, packetInfoEnabled,
       local.withSockaddr({ bind(fd, $0, $1) }) == 0
     else {
       let e = errno

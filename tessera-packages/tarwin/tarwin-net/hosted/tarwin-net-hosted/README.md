@@ -24,11 +24,17 @@ sockets, no name lookups (addresses are numeric).
   explicit allow rule.
 - UDP multicast membership is endpoint-local and policy-mediated: joining a
   group is a listen decision and never reaches `setsockopt` when denied.
-  Membership uses protocol-independent numeric interface indexes; an IPv6
+  Joining a held membership or leaving one already absent is idempotent;
+  the port in a group spelling is not membership state. Membership uses
+  protocol-independent numeric interface indexes; an IPv6
   group's RFC 4007 zone supplies its index, and interface names are never
   looked up. IPv4 multicast is exactly 224/4 (240/4 is reserved), IPv6
   multicast is ff00::/8, and only 255.255.255.255 is limited broadcast — a
   directed broadcast cannot be recognized without interface-prefix state.
+  Multicast egress exposes Tarwin's endpoint controls: hop limit (default
+  1, with zero valid), loopback of the sender's own copy (default on) and
+  a numeric output interface index, independently of unicast TTL or hop
+  limit state.
 - Filtered peers are closed at `accept`, and UDP datagrams from denied
   sources are dropped unless the app sent to that peer first. A denied flow
   never reaches `socket()`.
