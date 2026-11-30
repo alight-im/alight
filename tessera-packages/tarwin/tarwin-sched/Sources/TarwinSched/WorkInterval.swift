@@ -31,6 +31,38 @@ public struct WorkInterval: ~Copyable {
     return nil
   }
 
+  /// Divide `ticks * capacity + carry` by the reference capacity without a
+  /// widening division runtime. Capacity values are 32-bit topology inputs;
+  /// the full product can need 96 bits even though the accumulated result is
+  /// allowed to saturate at UInt64.max.
+  private static func scaleWork(
+    _ ticks: UInt64, capacity: UInt32, reference: UInt32, carry: UInt64
+  ) -> (quotient: UInt64, remainder: UInt64) {
+    let c = UInt64(capacity)
+    let ref = UInt64(reference)
+    var high = ticks.multipliedFullWidth(by: c).high
+    var low = ticks.multipliedFullWidth(by: c).low
+    let (sum, carryOverflow) = low.addingReportingOverflow(carry)
+    low = sum
+    if carryOverflow { high += 1 }
+    if high == 0 { return (low / ref, low % ref) }
+
+    // Base-2^32 long division. Every digit after the first is below 2^32
+    // because its dividend is rem * 2^32 + limb with rem < reference. A
+    // nonzero first digit means the true quotient cannot fit in UInt64; the
+    // accumulator already saturates, while the remainder remains exact.
+    var rem = high % ref
+    let firstDigit = high / ref
+    let middleDividend = (rem << 32) | (low >> 32)
+    let middleDigit = middleDividend / ref
+    rem = middleDividend % ref
+    let lowDividend = (rem << 32) | (low & 0xffff_ffff)
+    let lowDigit = lowDividend / ref
+    rem = lowDividend % ref
+    guard firstDigit == 0 else { return (.max, rem) }
+    return ((middleDigit << 32) | lowDigit, rem)
+  }
+
   public mutating func join(_ thread: UInt64, by caller: UInt64) -> Bool {
     guard caller == owner, thread != 0, slot(thread) == nil, let i = slot(0)
     else { return false }
@@ -60,20 +92,20 @@ public struct WorkInterval: ~Copyable {
 
   /// Charge each scheduler accounting slice once to its interval at its
   /// CPU's actual capacity. A slice straddling an epoch is split by the
-  /// caller. Accumulate in reference-CPU time units (rounded down).
+  /// caller. Accumulate in reference-CPU time units (rounded down); a CPU
+  /// faster than the reference therefore charges proportionally more.
   public mutating func charge(
     _ thread: UInt64, epoch: UInt64, from: UInt64, to: UInt64,
     capacity: UInt32
   ) -> Bool {
     guard active, epoch == generation, thread != 0, slot(thread) != nil,
-      from >= start, to >= from, capacity > 0, capacity <= referenceCapacity
+      from >= start, to >= from, capacity > 0
     else { return false }
     let ticks = to - from
-    let ref = UInt64(referenceCapacity)
-    let c = UInt64(capacity)
-    let fraction = ticks % ref * c + fractionalWork
-    fractionalWork = fraction % ref
-    let n = ticks / ref * c + fraction / ref
+    let scaled = Self.scaleWork(
+      ticks, capacity: capacity, reference: referenceCapacity, carry: fractionalWork)
+    fractionalWork = scaled.remainder
+    let n = scaled.quotient
     let (sum, overflow) = work.addingReportingOverflow(n)
     work = overflow ? .max : sum
     lastEnd = max(lastEnd, to)
@@ -98,6 +130,25 @@ public struct WorkInterval: ~Copyable {
     active = false
     lastEnd = now
     return true
+  }
+
+  /// Visit every live member once in storage order. The scheduler uses this
+  /// under the interval object lock to propagate one consistent boost decision
+  /// for the group; it is not a mutable snapshot and must not outlive the lock.
+  public func forEachMember(_ body: (UInt64) -> Void) {
+    for i in members.indices where members[i] != 0 { body(members[i]) }
+  }
+
+  /// Whether this active member cannot finish its estimated remaining work
+  /// in the remaining window at the reference capacity. The boost remains
+  /// active after the deadline until completion; stopping there would strand
+  /// a frame that has already missed in a low class.
+  public func boostNeeded(_ thread: UInt64, now: UInt64) -> Bool {
+    guard active, thread != 0, slot(thread) != nil, now >= start,
+      let estimate, estimate != 0, estimate > work
+    else { return false }
+    if now >= end { return true }
+    return estimate - work >= end - now
   }
 
   /// Additional demand for this runnable member, not a deadline-class

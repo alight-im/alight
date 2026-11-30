@@ -16,6 +16,13 @@ public struct WaitTicket: Equatable, Sendable {
   fileprivate let serial: UInt64
 }
 
+public enum WaitPrepareResult: Equatable {
+  case queued(WaitTicket)
+  case excluded
+  case full
+  case invalid
+}
+
 public struct WaitWake: Equatable, Sendable {
   public let ticket: WaitTicket
   public let thread: UInt64
@@ -50,10 +57,7 @@ public struct KernelWaitQueue: ~Copyable {
     self.tail = tail
   }
 
-  public borrowing func prepare(thread: UInt64, context: UInt64) -> WaitTicket? {
-    guard thread != 0 else { return nil }
-    gate.lock()
-    defer { gate.unlock() }
+  private func prepareLocked(thread: UInt64, context: UInt64) -> WaitTicket? {
     for i in sleepers.indices where !sleepers[i].queued {
       guard sleepers[i].serial != .max else { return nil }
       sleepers[i].serial += 1
@@ -70,6 +74,28 @@ public struct KernelWaitQueue: ~Copyable {
       return WaitTicket(slot: i, serial: sleepers[i].serial)
     }
     return nil
+  }
+
+  public borrowing func prepare(thread: UInt64, context: UInt64) -> WaitTicket? {
+    guard thread != 0 else { return nil }
+    gate.lock()
+    defer { gate.unlock() }
+    return prepareLocked(thread: thread, context: context)
+  }
+
+  /// Queue exactly as `prepare`, but evaluate `exclude` while holding the
+  /// queue lock. A completion-style producer that stores its predicate before
+  /// waking the queue therefore cannot both wake this waiter and make the
+  /// caller believe no waiter was queued.
+  public borrowing func prepareUnless(
+    thread: UInt64, context: UInt64, exclude: () -> Bool
+  ) -> WaitPrepareResult {
+    guard thread != 0 else { return .invalid }
+    gate.lock()
+    defer { gate.unlock() }
+    if exclude() { return .excluded }
+    guard let ticket = prepareLocked(thread: thread, context: context) else { return .full }
+    return .queued(ticket)
   }
 
   private func unlink(_ slot: Int) -> (thread: UInt64, context: UInt64, serial: UInt64)? {
@@ -155,14 +181,14 @@ public struct KernelCompletion: ~Copyable {
   }
 
   public borrowing func wait(thread: UInt64, context: UInt64) -> CompletionWaitResult {
-    guard thread != 0 else { return .invalid }
-    if done.load(ordering: .acquiring) { return .alreadyComplete }
-    guard let ticket = queue.prepare(thread: thread, context: context) else { return .full }
-    if done.load(ordering: .acquiring) {
-      _ = queue.cancel(ticket)
-      return .alreadyComplete
+    switch queue.prepareUnless(thread: thread, context: context, exclude: {
+      done.load(ordering: .acquiring)
+    }) {
+    case .queued(let ticket): return .queued(CompletionTicket(ticket: ticket))
+    case .excluded: return .alreadyComplete
+    case .full: return .full
+    case .invalid: return .invalid
     }
-    return .queued(CompletionTicket(ticket: ticket))
   }
 
   public borrowing func complete(ready: (WaitWake) -> Void) -> UInt32 {

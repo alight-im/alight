@@ -183,6 +183,15 @@ private func withFileMemorySpace(
           #expect(space.faultBacking(file, page: 0) == .file)
           let missingCommit = space.commit(file, pageRange: 0..<1)
           #expect(!missingCommit && space.faultBacking(file, page: 0) == .file)
+          let pagerCommit = swapImage.withUnsafeBufferPointer { image in
+            space.commit(
+              file, pageRange: 0..<1, frameScratch: scratch,
+              compressedPool: &pool, ledger: &ledger, key: swapKey,
+              swapInput: { _ in UnsafeRawBufferPointer(image) },
+              compressedScratch: secondScratch, nonceScratch: nonceScratch,
+              pinFilePage: pin, unpinFilePage: unpin, upgradeFilePage: upgrade)
+          }
+          #expect(pagerCommit && space.faultBacking(file, page: 0) == .resident)
 
           // A read fault publishes only a read lease. Kernel writes are
           // refused until a write fault or backing-transparent write upgrades
@@ -259,6 +268,61 @@ private func withFileMemorySpace(
               pinFilePage: pin, unpinFilePage: unpin, upgradeFilePage: upgrade)
           }
           #expect(tailRead && tailMemory[0] == 90)
+          guard let fileWindow = space.sliceShared(file, offset: 1, count: 1),
+            let fileSnapshot = space.sliceCopyOnWrite(fileWindow, offset: 0, count: 1),
+            let nestedSnapshot = space.clone(fileSnapshot)
+          else {
+            Issue.record("partial file snapshots")
+            return
+          }
+          var snapshotBytes = [UInt8](repeating: 0xff, count: 2)
+          let windowRead = snapshotBytes.withUnsafeMutableBytes { output in
+            swapImage.withUnsafeBufferPointer { image in
+              space.read(
+                fileSnapshot, offset: 903, into: output, frameScratch: scratch,
+                compressedPool: &pool, ledger: &ledger, key: swapKey,
+                swapInput: { _ in UnsafeRawBufferPointer(image) },
+                compressedScratch: secondScratch, nonceScratch: nonceScratch,
+                pinFilePage: pin, unpinFilePage: unpin, upgradeFilePage: upgrade)
+            }
+          }
+          #expect(windowRead && snapshotBytes == [90, 0])
+          var nestedBytes = [UInt8](repeating: 0xff, count: 2)
+          let nestedRead = nestedBytes.withUnsafeMutableBytes { output in
+            swapImage.withUnsafeBufferPointer { image in
+              space.read(
+                nestedSnapshot, offset: 903, into: output, frameScratch: scratch,
+                compressedPool: &pool, ledger: &ledger, key: swapKey,
+                swapInput: { _ in UnsafeRawBufferPointer(image) },
+                compressedScratch: secondScratch, nonceScratch: nonceScratch,
+                pinFilePage: pin, unpinFilePage: unpin, upgradeFilePage: upgrade)
+            }
+          }
+          #expect(nestedRead && nestedBytes == [90, 0])
+          var changedTail: UInt8 = 0x24
+          let nestedWrite = withUnsafeBytes(of: &changedTail) { input in
+            swapImage.withUnsafeBufferPointer { image in
+              space.write(
+                nestedSnapshot, offset: 903, from: input, frameScratch: scratch,
+                compressedPool: &pool, ledger: &ledger, key: swapKey,
+                swapInput: { _ in UnsafeRawBufferPointer(image) },
+                compressedScratch: secondScratch, nonceScratch: nonceScratch,
+                pinFilePage: pin, unpinFilePage: unpin, upgradeFilePage: upgrade)
+            }
+          }
+          let fileSnapshotRead = snapshotBytes.withUnsafeMutableBytes {
+            space.read(fileSnapshot, offset: 903, into: $0)
+          }
+          let nestedAfterWrite = nestedBytes.withUnsafeMutableBytes {
+            space.read(nestedSnapshot, offset: 903, into: $0)
+          }
+          let destroyedNested = space.destroy(nestedSnapshot, unpinFilePage: unpin)
+          let destroyedFileSnapshot = space.destroy(fileSnapshot, unpinFilePage: unpin)
+          let destroyedFileWindow = space.destroy(fileWindow)
+          #expect(nestedWrite && fileSnapshotRead && snapshotBytes == [90, 0])
+          #expect(nestedAfterWrite && nestedBytes == [0x24, 0])
+          #expect(pager.fileBytes[4999] == 90)
+          #expect(destroyedNested && destroyedFileSnapshot && destroyedFileWindow)
           for i in 1..<10 { #expect(tailMemory[i] == 0) }
 
           // Releasing a shared file lease is not decommit: it leaves file
@@ -804,6 +868,43 @@ private func withFileMemorySpace(
           #expect(destroyedSequential)
           pager.deallocateFrames()
 
+          guard let original = space.create(
+            kind: .file, pages: 28, fileObject: 7, fileSize: UInt64(fileByteCount)),
+            let window = space.sliceCopyOnWrite(original, offset: 5, count: 12)
+          else {
+            Issue.record("file readahead window")
+            return
+          }
+          let zeroed = space.decommit(window, pageRange: 2..<3)
+          let firstWindowFault = swapImage.withUnsafeBufferPointer { image in
+            space.resolveFault(
+              window, page: 0, writable: false, frameScratch: scratch,
+              compressedPool: &pool, ledger: &ledger, key: swapKey,
+              swapInput: { _ in UnsafeRawBufferPointer(image) },
+              compressedScratch: secondScratch, nonceScratch: nonceScratch,
+              pinFilePage: pin, unpinFilePage: unpin, upgradeFilePage: upgrade,
+              fileReadAhead: interactive)
+          }
+          let secondWindowFault = swapImage.withUnsafeBufferPointer { image in
+            space.resolveFault(
+              window, page: 1, writable: false, frameScratch: scratch,
+              compressedPool: &pool, ledger: &ledger, key: swapKey,
+              swapInput: { _ in UnsafeRawBufferPointer(image) },
+              compressedScratch: secondScratch, nonceScratch: nonceScratch,
+              pinFilePage: pin, unpinFilePage: unpin, upgradeFilePage: upgrade,
+              fileReadAhead: interactive)
+          }
+          let fifthPageKey = UInt64(7) ^ (UInt64(5) << 32)
+          let seventhPageKey = UInt64(7) ^ (UInt64(7) << 32)
+          let eighthPageKey = UInt64(7) ^ (UInt64(8) << 32)
+          #expect(zeroed && firstWindowFault == .mapReadOnly && secondWindowFault == .mapReadOnly)
+          #expect(pager.pages[fifthPageKey] != nil && pager.pages[eighthPageKey] != nil)
+          #expect(pager.pages[seventhPageKey] == nil)
+          let destroyedWindow = space.destroy(window, unpinFilePage: unpin)
+          let destroyedOriginal = space.destroy(original, unpinFilePage: unpin)
+          #expect(destroyedWindow && destroyedOriginal)
+          pager.deallocateFrames()
+
           // A repeated nonzero forward stride becomes strided only after the
           // stride repeats; its prefetch positions are stride multiples, not
           // consecutive pages the access pattern did not predict.
@@ -1149,6 +1250,97 @@ private func withFileMemorySpace(
           #expect(sliceDestroy)
           #expect(fileDestroy)
           #expect(pager.fileBytes[4096] == 81)
+        }
+      }
+    }
+  }
+}
+
+@Test func combinedBackingDecommitHandlesFileAndCompressedPages() {
+  withFileMemorySpace { space in
+    var pager = MockFilePager(fileBytes: [UInt8](repeating: 0x5a, count: 8192))
+    defer { pager.deallocateFrames() }
+    let pin: FilePagePin = { object, offset, validBytes, pageSize, write in
+      pager.pin(object: object, offset: offset, validBytes: validBytes, pageSize: pageSize, write: write)
+    }
+    let unpin: FilePageUnpin = { token, dirty in pager.unpin(token, dirty) }
+    let upgrade: FilePageUpgrade = { token in pager.upgrade(token) }
+    guard let file = space.create(kind: .file, pages: 2, fileObject: 7, fileSize: 8192) else {
+      Issue.record("file object")
+      return
+    }
+
+    var compressedBytes = [UInt8](repeating: 0, count: 4096)
+    var compressedSlots = [CompressedSlot](repeating: .init(), count: 2)
+    var swapSlots = [SwapSlot](repeating: SwapSlot(), count: 1)
+    let keyMemory = UnsafeMutablePointer<UInt8>.allocate(capacity: 32)
+    let nonceMemory = UnsafeMutablePointer<UInt8>.allocate(capacity: 24)
+    let scratchMemory = UnsafeMutablePointer<UInt8>.allocate(capacity: 4096)
+    let secondScratchMemory = UnsafeMutablePointer<UInt8>.allocate(capacity: 4096)
+    defer {
+      keyMemory.deallocate()
+      nonceMemory.deallocate()
+      scratchMemory.deallocate()
+      secondScratchMemory.deallocate()
+    }
+    let keyBuffer = UnsafeMutableBufferPointer(start: keyMemory, count: 32)
+    let nonceScratch = UnsafeMutableBufferPointer(start: nonceMemory, count: 24)
+    guard let swapKey = BootSwapKey(key: keyBuffer) else {
+      Issue.record("swap key")
+      return
+    }
+    compressedBytes.withUnsafeMutableBufferPointer { poolStorage in
+      compressedSlots.withUnsafeMutableBufferPointer { slotBuffer in
+        swapSlots.withUnsafeMutableBufferPointer { swapSlotBuffer in
+          guard var pool = CompressedSegment(identity: 78, storage: poolStorage, slots: slotBuffer)
+          else {
+            Issue.record("pool")
+            return
+          }
+          var ledger = SwapLedger(slots: swapSlotBuffer)
+          let scratch = UnsafeMutableBufferPointer(start: scratchMemory, count: 4096)
+          let secondScratch = UnsafeMutableBufferPointer(start: secondScratchMemory, count: 4096)
+
+          // A shared file object is decommitted through an exclusive pager
+          // lease: zeroes are written back before the file hole is restored.
+          let fileDecommit = space.decommit(
+            file, pageRange: 0..<2, compressedPool: &pool, swapLedger: &ledger,
+            pinFilePage: pin, unpinFilePage: unpin, upgradeFilePage: upgrade)
+          #expect(fileDecommit)
+          #expect(space.faultBacking(file, page: 0) == .file)
+          #expect(pager.fileBytes[0] == 0 && pager.fileBytes[4096] == 0)
+          #expect(pager.leases.isEmpty)
+
+          // A private file clone can contain compressed anonymous copy-on-write
+          // data next to file holes. The same composition path drops that
+          // compressed reference exactly once instead of choosing a pager-only
+          // decommit operation that cannot understand compression.
+          guard let clone = space.clone(file) else {
+            Issue.record("clone")
+            return
+          }
+          let writableFault = space.resolveFault(
+            clone, page: 0, writable: true, frameScratch: scratch,
+            compressedPool: &pool, ledger: &ledger, key: swapKey,
+            swapInput: { _ in nil }, compressedScratch: secondScratch,
+            nonceScratch: nonceScratch, pinFilePage: pin, unpinFilePage: unpin,
+            upgradeFilePage: upgrade)
+          var byte: UInt8 = 0x63
+          let written = withUnsafeBytes(of: &byte) {
+            space.write(clone, offset: 0, from: $0)
+          }
+          var table = TestTable()
+          let compressed = space.compressPage(
+            clone, page: 0, tagged: false, scratch: scratch, pool: &pool, table: &table)
+          let usedBefore = pool.usedBytes
+          let cloneDecommit = space.decommit(
+            clone, pageRange: 0..<1, compressedPool: &pool, swapLedger: &ledger,
+            pinFilePage: pin, unpinFilePage: unpin, upgradeFilePage: upgrade)
+          #expect(writableFault == .mapWritable && written && compressed)
+          #expect(usedBefore > 0 && cloneDecommit && pool.usedBytes == 0)
+          #expect(space.faultBacking(clone, page: 0) == .demandZero)
+          #expect(space.destroy(clone, compressedPool: &pool, swapLedger: &ledger, unpinFilePage: unpin))
+          #expect(space.destroy(file, compressedPool: &pool, swapLedger: &ledger, unpinFilePage: unpin))
         }
       }
     }

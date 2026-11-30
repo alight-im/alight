@@ -2,6 +2,29 @@ import TarwinSched
 import XCTest
 
 final class BootstrapTests: XCTestCase {
+  func testSlotStorageBytesExposesOccupiedStrideAndOccupancyOutlivesWaitState() {
+    XCTAssertGreaterThan(BootstrapCPU.slotStorageBytes, 0)
+    var cpu = BootstrapCPU(now: 0, identity: 3)
+    func occupied() -> [UInt64] {
+      var ids: [UInt64] = []
+      cpu.forEachOccupiedSlot { ids.append($0) }
+      return ids
+    }
+    XCTAssertEqual(occupied(), [])
+    XCTAssertTrue(cpu.create(id: 5, qos: SchedClass.normal))
+    XCTAssertEqual(cpu.residence(of: 5), .suspended)
+    XCTAssertEqual(occupied(), [5])
+    XCTAssertTrue(cpu.wake(5, now: 0))
+    XCTAssertEqual(cpu.residence(of: 5), .ready)
+    XCTAssertEqual(occupied(), [5])
+    XCTAssertTrue(cpu.sleep(5, now: 0))
+    XCTAssertEqual(cpu.residence(of: 5), .sleeping)
+    XCTAssertEqual(occupied(), [5])
+    XCTAssertTrue(cpu.remove(5, now: 1))
+    XCTAssertEqual(cpu.residence(of: 5), .absent)
+    XCTAssertEqual(occupied(), [])
+  }
+
   func testDirectSwitchPreservesCallerSliceAndRevokesWhilePreempted() throws {
     var cpu = BootstrapCPU(now: 0, identity: 7)
     for (id, qos) in [
@@ -30,7 +53,7 @@ final class BootstrapTests: XCTestCase {
     XCTAssertFalse(cpu.remove(1, now: 101))
     XCTAssertFalse(cpu.remove(2, now: 101))
     XCTAssertTrue(cpu.wake(3, now: 200))
-    XCTAssertEqual(cpu.nextSliceEnd(now: 200), 1_000_000)
+    XCTAssertEqual(cpu.nextSliceEnd(now: 200), 200)
     XCTAssertEqual(cpu.select(now: 200), 3)
     XCTAssertFalse(
       cpu.reply(loan, now: 201) {
@@ -268,6 +291,24 @@ final class BootstrapTests: XCTestCase {
     XCTAssertNil(cpu.nextSliceEnd(now: .max))
   }
 
+  func testStarvationBoundIsStrictlyExceeded() {
+    var exact = BootstrapCPU(now: 0)
+    XCTAssertTrue(exact.create(id: 1, qos: SchedClass.normal))
+    XCTAssertTrue(exact.create(id: 2, qos: SchedClass.interactive))
+    XCTAssertTrue(exact.wake(1, now: 0))
+    XCTAssertTrue(exact.wake(2, now: 0))
+    XCTAssertEqual(exact.select(now: 0), 2)
+    XCTAssertEqual(exact.select(now: 100_000_000), 2)
+
+    var beyond = BootstrapCPU(now: 0)
+    XCTAssertTrue(beyond.create(id: 1, qos: SchedClass.normal))
+    XCTAssertTrue(beyond.create(id: 2, qos: SchedClass.interactive))
+    XCTAssertTrue(beyond.wake(1, now: 0))
+    XCTAssertTrue(beyond.wake(2, now: 0))
+    XCTAssertEqual(beyond.select(now: 0), 2)
+    XCTAssertEqual(beyond.select(now: 100_000_001), 1)
+  }
+
   func testStarvedDefaultGetsAQuantumDespiteInterveningWake() {
     var cpu = BootstrapCPU(now: 0)
     for (id, qos) in [
@@ -278,10 +319,10 @@ final class BootstrapTests: XCTestCase {
     XCTAssertTrue(cpu.wake(1, now: 0))
     XCTAssertTrue(cpu.wake(2, now: 0))
     XCTAssertEqual(cpu.select(now: 0), 2)
-    XCTAssertEqual(cpu.select(now: 100_000_000), 1)
+    XCTAssertEqual(cpu.select(now: 100_000_001), 1)
     XCTAssertTrue(cpu.wake(3, now: 101_000_000))
     XCTAssertEqual(cpu.select(now: 101_000_000), 1)
-    XCTAssertEqual(cpu.select(now: 103_000_000), 2)
+    XCTAssertEqual(cpu.select(now: 103_000_001), 2)
   }
 
   func testWaitPropagationIsTransitiveTemporaryAndCycleSafe() {
@@ -301,6 +342,15 @@ final class BootstrapTests: XCTestCase {
       XCTAssertEqual(
         propagation.propagatedClass(for: 3, baseClass: SchedClass.utility),
         SchedClass.interactive)
+      XCTAssertTrue(propagation.reclassify(waiter: 1, to: SchedClass.utility))
+      XCTAssertEqual(
+        propagation.propagatedClass(for: 3, baseClass: SchedClass.utility),
+        SchedClass.utility)
+      XCTAssertTrue(propagation.reclassify(waiter: 1, to: SchedClass.interactive))
+      XCTAssertFalse(propagation.reclassify(waiter: 9, to: SchedClass.interactive))
+      XCTAssertEqual(
+        propagation.propagatedClass(for: 3, baseClass: SchedClass.utility),
+        SchedClass.interactive)
       XCTAssertNil(
         propagation.begin(
           .portCompletion, waiter: 3, owner: 3,
@@ -313,6 +363,32 @@ final class BootstrapTests: XCTestCase {
       XCTAssertEqual(
         propagation.propagatedClass(for: 3, baseClass: SchedClass.utility),
         SchedClass.utility)
+    }
+  }
+
+  func testForEachActiveWaiterVisitsExactlyTheLiveEdges() {
+    var slots = [WaitPropagationSlot](repeating: WaitPropagationSlot(), count: 3)
+    slots.withUnsafeMutableBufferPointer { storage in
+      let propagation = WaitPropagation(storage: storage)
+      func waiters() -> [UInt64] {
+        var ids: [UInt64] = []
+        propagation.forEachActiveWaiter { ids.append($0) }
+        return ids.sorted()
+      }
+      XCTAssertEqual(waiters(), [])
+      XCTAssertNotNil(
+        propagation.begin(
+          .mutex, waiter: 1, owner: 2,
+          waiterClass: SchedClass.interactive, ownerClass: SchedClass.background))
+      XCTAssertNotNil(
+        propagation.begin(
+          .waitOnAddress, waiter: 2, owner: 3,
+          waiterClass: SchedClass.normal, ownerClass: SchedClass.background))
+      XCTAssertEqual(waiters(), [1, 2])
+      XCTAssertTrue(propagation.end(.mutex, waiter: 1, owner: 2))
+      XCTAssertEqual(waiters(), [2])
+      XCTAssertTrue(propagation.end(.waitOnAddress, waiter: 2, owner: 3))
+      XCTAssertEqual(waiters(), [])
     }
   }
 

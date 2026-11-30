@@ -34,7 +34,8 @@ struct TcpPeerSyn {
   /// SYN/ACK answers with the Table 2 reflection of the SYN's IP-ECN field.
   func reply(
     path: TcpPath, sequence local: UInt32, capacity: Int, stamp: UInt32?, accurate: Bool = false,
-    mpBody: [UInt8]? = nil, fastOpenCookie: [UInt8]? = nil, omitFastOpen: Bool = false
+    mpBody: [UInt8]? = nil, fastOpenCookie: [UInt8]? = nil, omitFastOpen: Bool = false,
+    omitAccEcn: Bool = false
   ) -> [UInt8] {
     let answer = accurate ? AccEcnNegotiation.serverAnswer(synAce: ace, synMark: mark, accurate: true) : 0
     let offer = accurate && ace == 0b111
@@ -43,6 +44,11 @@ struct TcpPeerSyn {
     var options = tcpSynOptions(
       path, sack: sack, shift: scale == nil ? nil : tcpWindowShift(capacity),
       timestamp: timestamp == nil ? nil : stamp, echo: timestamp ?? 0)
+    // RFC 9768 §3.2.3.2.1: the confirming SYN/ACK carries the initial
+    // byte counters as a path-traversal probe when option space permits.
+    if offer, !omitAccEcn, options.count + 11 <= 40 {
+      options += accEcnOptionBytes(order: 0, e0b: 1, ceb: 0, e1b: 1)
+    }
     if let mpBody {
       options += [30, UInt8(2 + mpBody.count)] + mpBody
     }
@@ -66,7 +72,7 @@ private struct HalfOpen {
     return peer.reply(
       path: path, sequence: sequence, capacity: capacity, stamp: ts, accurate: accurate,
       mpBody: mpResponder?.synAckOptionBody() ?? mpJoinResponder?.synAckOptionBody(),
-      fastOpenCookie: fastOpenCookie, omitFastOpen: sent)
+      fastOpenCookie: fastOpenCookie, omitFastOpen: sent, omitAccEcn: sent)
   }
 }
 private struct PendingJoinReset {
@@ -80,11 +86,26 @@ public enum TcpListenInput: ~Copyable {
 /// A half-open backlog for a single reserved local address, port, interface
 /// and epoch. Serialize with established-connection demux and accept queues.
 public struct TcpListener: ~Copyable {
+  /// Transmit checksum-offload consumption: set once at creation when
+  /// the egress interface completes TCP checksums in hardware; every
+  /// promoted connection inherits it on its path (EX-103 contract).
+  public var checksumOffload = false
   private let local: [UInt8], port: UInt16, interface: UInt64, epoch: UInt64, limit: Int,
     capacity: Int, control: TcpControlLaw
   private var entries: [HalfOpen] = [], clock: UInt64 = 0, closed = false
   private var joinResets: [PendingJoinReset] = []
   public var pending: Int { entries.count + joinResets.count }
+  /// Tokens reserved by half-open MP_CAPABLE negotiations.
+  func multipathTokens() -> Set<UInt32> {
+    Set(entries.compactMap { entry in
+      guard let responder = entry.mpResponder, responder.outcome != .fallback else { return nil }
+      return mptcpToken(responder.localKey, sha256: sha256)
+    })
+  }
+  /// Whether a half-open MP_CAPABLE negotiation already uses this token.
+  func hasMultipathToken(_ token: UInt32) -> Bool {
+    multipathTokens().contains(token)
+  }
   /// The earliest instant pump() would do work: a half-open's retry or its
   /// expiry. Nil when idle or closed — mirror of TcpConnection.nextDeadline.
   public var nextDeadline: UInt64? {
@@ -170,14 +191,33 @@ public struct TcpListener: ~Copyable {
       entries[i].retryAt = tcpLater(now, entries[i].rto)
     }
   }
+  /// Draw a unique token for this host. The listener checks its own
+  /// half-open keys directly; composition supplies a snapshot covering the
+  /// other live connections and listeners so the draw never re-enters the
+  /// listener currently being mutated.
+  private func drawMultipathResponder(tokenInUse: ((UInt32) -> Bool)?) -> MpResponder? {
+    guard let draw = multipathKeys else { return nil }
+    for _ in 0..<16 {
+      let key = draw()
+      let token = mptcpToken(key, sha256: sha256)
+      if !hasMultipathToken(token), tokenInUse?(token) != true { return MpResponder(key: key) }
+    }
+    return nil
+  }
+
   /// The route provider excludes reserved/established tuples. Generate fresh
   /// unpredictable ISS and (if offered) timestamp offsets only on admission.
   /// Egress authorization and pacing are mandatory inside emit, even on retries.
   public mutating func input(
     _ p: TcpSegment, path: TcpPath, interface: UInt64, epoch: UInt64,
     at now: UInt64, permit: (TcpSegment) -> Bool, initial: () -> (UInt32, UInt32?),
-    canPromote: () -> Bool, emit: (TcpPath, [UInt8]) -> Bool
+    canPromote: () -> Bool, emit: (TcpPath, [UInt8]) -> Bool,
+    multipathTokenInUse: ((UInt32) -> Bool)? = nil
   ) -> TcpListenInput {
+    // Offload consumption stamps once at entry: every encode downstream —
+    // SYN/ACK replies, promoted connections, join rejections — inherits it.
+    var path = path
+    path.checksumOffload = checksumOffload
     guard interface == self.interface, epoch == self.epoch, path.local == local,
       path.localPort == port,
       path.matches(p), permit(p), advance(now)
@@ -298,7 +338,7 @@ public struct TcpListener: ~Copyable {
     syn.payload = Array(syn.payload.prefix(syn.fastOpenAcceptedBytes))
     var responder: MpResponder?
     if joinResponder == nil {
-      responder = multipathKeys.flatMap { MpResponder(key: $0()) }
+      responder = drawMultipathResponder(tokenInUse: multipathTokenInUse)
       responder?.receiveSyn(syn.mpSynBody?[...])
     }
     if fastOpenValid, canPromote() {

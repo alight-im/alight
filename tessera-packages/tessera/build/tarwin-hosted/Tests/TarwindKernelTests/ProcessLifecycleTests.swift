@@ -99,21 +99,21 @@ final class ProcessLifecycleTests: XCTestCase {
     let address = memory.address
 
     writePolicy(memory, processes: 2, threads: 4, handles: 16,
-      footprint: 1024, cpu: 500, qos: 2)
+      footprint: 64 * 1024, cpu: 500, qos: 2)
     guard case .completed(let tightened) = outcome(
       kernel, process, TarwinCall.jobSetPolicy, [rootHandle, address])
     else { return XCTFail() }
     XCTAssertEqual(tightened.status, 0)
 
     writePolicy(memory, processes: 1, threads: 2, handles: 8,
-      footprint: 512, cpu: 250, qos: 3)
+      footprint: 32 * 1024, cpu: 250, qos: 3)
     guard case .completed(let loosened) = outcome(
       kernel, process, TarwinCall.jobCreate, [rootHandle, address])
     else { return XCTFail() }
     XCTAssertEqual(loosened.code, 4)
 
     writePolicy(memory, processes: 1, threads: 2, handles: 8,
-      footprint: 512, cpu: 250, qos: 2)
+      footprint: 32 * 1024, cpu: 250, qos: 2)
     guard case .completed(let created) = outcome(
       kernel, process, TarwinCall.jobCreate, [rootHandle, address])
     else { return XCTFail() }
@@ -124,6 +124,83 @@ final class ProcessLifecycleTests: XCTestCase {
       kernel, process, TarwinCall.jobKill, [created.first])
     else { return XCTFail() }
     XCTAssertEqual(killed.status, 0)
+  }
+
+
+  func testEmptyJobIsRemovedOnlyAfterItsLastHandleCloses() throws {
+    let kernel = try boot()
+    defer { kernel.shutdown() }
+    let process = kernel.createKernelProcess(name: "job-close")
+    let rootHandle = installRootJobHandle(kernel, process)
+    guard let memory = kernel.allocateKernelBuffer(process: process, count: 4096)
+    else { return XCTFail("kernel buffer unavailable") }
+    writePolicy(memory, processes: 1, threads: 2, handles: 8,
+      footprint: 32 * 1024, cpu: 250, qos: 2)
+    guard case .completed(let created) = outcome(
+      kernel, process, TarwinCall.jobCreate, [rootHandle, memory.address])
+    else { return XCTFail() }
+    XCTAssertEqual(created.status, 0)
+    let first = created.first
+    guard case .completed(let info) = outcome(
+      kernel, process, TarwinCall.handleInfo, [first, memory.address])
+    else { return XCTFail() }
+    XCTAssertEqual(info.status, 0)
+    var jobKoid: UInt64 = 0
+    memory.withUnsafeMutableBytes { raw in
+      jobKoid = raw.load(fromByteOffset: 16, as: UInt64.self)
+    }
+    XCTAssertNotEqual(jobKoid, 0)
+    func registered() -> Bool {
+      kernel.state.lock.withLock {
+        kernel.state.jobTree.pointee.key(ofKoid: jobKoid) != nil
+      }
+    }
+    XCTAssertTrue(registered())
+
+    guard case .completed(let duplicated) = outcome(
+      kernel, process, TarwinCall.handleDuplicate, [first, UInt64.max])
+    else { return XCTFail() }
+    XCTAssertEqual(duplicated.status, 0)
+    guard case .completed(let closeFirst) = outcome(
+      kernel, process, TarwinCall.handleClose, [first])
+    else { return XCTFail() }
+    XCTAssertEqual(closeFirst.status, 0)
+    XCTAssertTrue(registered(), "a duplicate handle must keep the registration alive")
+
+    guard case .completed(let closeLast) = outcome(
+      kernel, process, TarwinCall.handleClose, [duplicated.first])
+    else { return XCTFail() }
+    XCTAssertEqual(closeLast.status, 0)
+    XCTAssertFalse(registered(), "an empty job must be removed when its last handle closes")
+  }
+
+
+  func testJobNodeMetadataChargesSoleLiveFamilyAndReleasesAtFinalClose() throws {
+    let kernel = try boot()
+    defer { kernel.shutdown() }
+    let process = kernel.createKernelProcess(name: "job-node-footprint")
+    let rootHandle = installRootJobHandle(kernel, process)
+    guard let memory = kernel.allocateKernelBuffer(process: process, count: 4096)
+    else { return XCTFail("kernel buffer unavailable") }
+    writePolicy(memory, processes: 1, threads: 2, handles: 8,
+      footprint: 32 * 1024, cpu: 250, qos: 2)
+    kernel.state.lock.withLock { kernel.state.synchronizeAllFootprints() }
+    guard case .completed(let created) = outcome(
+      kernel, process, TarwinCall.jobCreate, [rootHandle, memory.address])
+    else { return XCTFail() }
+    XCTAssertEqual(created.status, 0)
+    kernel.state.lock.withLock { kernel.state.synchronizeAllFootprints() }
+    let bytes = UInt64(MemoryLayout<JobNode>.stride)
+    var charges = kernel.state.lock.withLock { kernel.state.jobNodeMetadataFootprints() }
+    XCTAssertEqual(charges[process], bytes, "sole handle family owns the live job node")
+
+    guard case .completed(let closed) = outcome(
+      kernel, process, TarwinCall.handleClose, [created.first])
+    else { return XCTFail() }
+    XCTAssertEqual(closed.status, 0)
+    kernel.state.lock.withLock { kernel.state.synchronizeAllFootprints() }
+    charges = kernel.state.lock.withLock { kernel.state.jobNodeMetadataFootprints() }
+    XCTAssertNil(charges[process], "empty unreachable job is removed and releases the charge")
   }
 
   func testProcessCapacityIsJobAccountingNotOnlyRegistryCapacity() throws {
