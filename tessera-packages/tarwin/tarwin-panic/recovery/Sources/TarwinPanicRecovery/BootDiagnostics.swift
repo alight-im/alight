@@ -1,6 +1,5 @@
 import TarwinBoot
 import TarwinPanic
-import TarwinPanicRecord
 import TarwinTrace
 
 // Tarwin §30.3, "export diagnostics", for the recovery kernel itself: where
@@ -40,11 +39,11 @@ public struct NoDiagnosticBytes: DiagnosticBytes {
 ///
 /// The panic record is exported only when it is a committed record whose
 /// fixed format, CPU evidence and complete log and trace tail records all
-/// validate (`validatePanicEvidence`, the validation-only use of
-/// `readPanicEvidence`'s canonical reader, §28.4), and then as exactly the
-/// record's bytes: a region that holds none, a torn one, one whose checksum
-/// fails or one whose tails are not canonical evidence is reported absent, and
-/// nothing outside the memory map's panic-record extent is read on the
+/// validate (`validatePanicRecordEvidence`, the format owner's exact
+/// evidence proof, §28.4), and then as exactly the record's bytes: a region
+/// that holds none, a torn one, one whose checksum fails or one whose tails
+/// are not canonical evidence is reported absent, and nothing outside the
+/// memory map's panic-record extent is read on the
 /// block's word. The record is validated once, when its size is first asked,
 /// which reads each of its bytes a bounded number of times; the map is
 /// searched once, when the source is made.
@@ -137,7 +136,7 @@ public struct BootDiagnosticSource<Memory: DiagnosticMemory, Log: DiagnosticByte
     let capacity = recordCapacity
     // Invariant: memory reads and byte-source reads are bounds-checked before use, and the caller keeps every buffer valid for the call.
     let size = withUnsafeMutableBytes(of: &window) { raw in
-      validatePanicEvidence(
+      validatePanicRecordEvidence(
         capacity,
         byte: { offset in
           guard readable, offset < capacity else { return 0 }

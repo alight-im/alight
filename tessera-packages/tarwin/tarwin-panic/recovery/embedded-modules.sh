@@ -33,7 +33,7 @@ compile_module() { # module, source directory under the kernel packages, further
     shift 2
     strict=
     case $module in
-        TarwinPanic|TarwinPanicRecord|TarwinPanicRecovery) strict="-strict-memory-safety -warnings-as-errors" ;;
+        TarwinPanic|TarwinPanicRecovery) strict="-strict-memory-safety -warnings-as-errors" ;;
     esac
     # shellcheck disable=SC2086
     nice -n 10 "$compiler" \
@@ -74,7 +74,6 @@ TarwinUpdateDigest tarwin-update/Sources/TarwinUpdateDigest
 TarwinUpdateVersion tarwin-update/Sources/TarwinUpdateVersion
 TarwinUpdate tarwin-update/Sources/TarwinUpdate
 TarwinPanic tarwin-panic/Sources/TarwinPanic
-TarwinPanicRecord tarwin-panic/record/Sources/TarwinPanicRecord
 TarwinPanicRecovery tarwin-panic/recovery/Sources/TarwinPanicRecovery
 EOF
 }

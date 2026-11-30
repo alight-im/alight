@@ -90,6 +90,21 @@ private func texts(in tail: [UInt8]) -> [String] {
   }
 }
 
+/// Keep a committed record well-formed after a test deliberately changes its
+/// payload. This isolates tail-evidence validation from checksum validation.
+private func resealPanicRecord(_ bytes: inout [UInt8]) {
+  let length =
+    Int(bytes[4]) | Int(bytes[5]) << 8 | Int(bytes[6]) << 16 | Int(bytes[7]) << 24
+  var crc = crcByte(crcByte(0xffff_ffff, bytes[2]), bytes[3])
+  for index in Int(PanicLayout.header)..<length {
+    crc = crcByte(crc, bytes[index])
+  }
+  let digest = crc ^ 0xffff_ffff
+  for index in 0..<4 {
+    bytes[8 + index] = UInt8((digest >> (index * 8)) & 255)
+  }
+}
+
 // Section 28.4: the panic record holds the tail of the kernel log and of the
 // kernel trace as the rings held them when the machine stopped.
 @Test func aPanicRecordCarriesWhatTheLogAndEveryCPUsTraceRingHeld() throws {
@@ -211,6 +226,62 @@ private func texts(in tail: [UInt8]) -> [String] {
   var open = bytes
   open[0] = 0
   #expect(panicRecordTails(UInt64(open.count), { open[Int($0)] }) == nil)
+}
+
+// A checksum-valid record whose tail bytes are not canonical log or trace
+// evidence is not archived or cleared as a boot-failure record.
+@Test func archivalValidationRejectsMalformedTailEvidence() throws {
+  let machine = try #require(Machine(cpus: 2))
+  #expect(machine.log.write(.boot, .info, cpu: 0, at: { 1 }, "started") == .stored)
+  #expect(machine.wake(cpu: 1, thread: 9, at: 1) == .stored)
+  machine.freeze()
+  var bytes = [UInt8](repeating: 0, count: 65_536)
+  #expect(
+    capturePanic(
+      .kernelAssertionFailed, machine, capacity: UInt64(bytes.count),
+      put: { bytes[Int($0)] = $1 }, persist: {}, mirrorCommitted: { _ in false }) == .ramOnly)
+  let tails = try #require(panicRecordTails(UInt64(bytes.count), { bytes[Int($0)] }))
+  #expect(validatePanicRecordEvidence(UInt64(bytes.count), { bytes[Int($0)] }) != nil)
+
+  var malformedTrace = bytes
+  let traceRecord = Int(
+    tails.traceOffset + tails.traceBytes - PanicTraceTailLayout.itemBytes
+      + PanicTraceTailLayout.cpuBytes)
+  malformedTrace[traceRecord] = 0xff
+  resealPanicRecord(&malformedTrace)
+  #expect(panicSize(UInt64(malformedTrace.count), { malformedTrace[Int($0)] }) != 0)
+  #expect(validatePanicRecordEvidence(UInt64(malformedTrace.count), { malformedTrace[Int($0)] }) == nil)
+
+  var wrongCPU = bytes
+  wrongCPU[Int(tails.traceOffset + tails.traceBytes - PanicTraceTailLayout.itemBytes)] = 0
+  resealPanicRecord(&wrongCPU)
+  #expect(panicSize(UInt64(wrongCPU.count), { wrongCPU[Int($0)] }) != 0)
+  #expect(validatePanicRecordEvidence(UInt64(wrongCPU.count), { wrongCPU[Int($0)] }) == nil)
+
+  var malformedLog = bytes
+  let logRecord = Int(tails.logOffset + tails.logBytes - KernelLogWireLayout.recordBytes)
+  malformedLog[logRecord] = 0xff
+  resealPanicRecord(&malformedLog)
+  #expect(panicSize(UInt64(malformedLog.count), { malformedLog[Int($0)] }) != 0)
+  #expect(validatePanicRecordEvidence(UInt64(malformedLog.count), { malformedLog[Int($0)] }) == nil)
+
+  var began = false
+  var finished = false
+  #expect(
+    !collectPanic(
+      UInt64(malformedTrace.count), { malformedTrace[Int($0)] },
+      beginArchive: { _ in
+        began = true
+        return true
+      },
+      archiveByte: { _, _ in true },
+      finishArchive: {
+        finished = true
+        return true
+      },
+      { _, _ in }, {}))
+  #expect(!began && !finished)
+  #expect(malformedTrace[0] == PanicLayout.committed)
 }
 
 // Section 28.4 with no logger or trace service running: the rings are
