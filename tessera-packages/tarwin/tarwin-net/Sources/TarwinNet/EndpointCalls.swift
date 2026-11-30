@@ -17,6 +17,10 @@ public protocol EndpointCallContext: AnyObject {
   func copyIn(address: UInt64, bytes: Int) -> [UInt8]?
   /// Copy bytes out to user memory; false on fault.
   func copyOut(address: UInt64, bytes: [UInt8]) -> Bool
+  /// Copy bytes out directly from an existing wire slice; false on fault.
+  /// Compositions with a user-memory primitive keyed by contiguous memory
+  /// implement this without materializing a second kernel array.
+  func copyOutSlice(address: UInt64, bytes: ArraySlice<UInt8>) -> Bool
   /// Internet-checksum user memory in network byte order without
   /// materializing it as a packet copy. nil on fault.
   func checksumIn(address: UInt64, bytes: Int) -> UInt32?
@@ -47,6 +51,12 @@ public protocol EndpointCallContext: AnyObject {
   func postCompletion(
     port: UInt64, key: UInt64, error: UInt64, result0: UInt64, result1: UInt64, aux: UInt64
   )
+}
+
+extension EndpointCallContext {
+  func copyOutSlice(address: UInt64, bytes: ArraySlice<UInt8>) -> Bool {
+    copyOut(address: address, bytes: Array(bytes))
+  }
 }
 
 /// Decode helper: NetAddress (§15.2, 32 bytes) copied in from user memory.
@@ -590,6 +600,12 @@ public struct EndpointSyncCalls<C: EndpointCallContext>: CallProvider {
     let worker = ctx.worker
     let port = words[4], key = words[5]
     return withEndpoint(words[0], need: 4) { koid in
+      if case .datagram? = worker.binding(of: koid) {
+        Self.submitDatagramReceive(
+          context: ctx, worker: worker, koid: koid, spans: spans, sourceOut: nil,
+          port: port, key: key)
+        return CallResult()
+      }
       guard case .stream? = worker.binding(of: koid) else { return endpointCallError(23) }
       worker.submit(NetWorker.Operation(endpoint: koid, port: port, key: key, cancel: {
           ctx.postCompletion(
@@ -720,11 +736,102 @@ public struct EndpointSyncCalls<C: EndpointCallContext>: CallProvider {
     }
   }
 
+  /// Submit one datagram receive operation. With no datagram already queued,
+  /// the destination vector registers into the endpoint's bounded direct
+  /// ring: validated input writes payload bytes straight into that pinned
+  /// memory and the serialized operation pass posts only metadata. Already
+  /// queued datagrams keep the copy path so old input is never bypassed.
+  private static func submitDatagramReceive(
+    context ctx: C, worker: NetWorker, koid: UInt64,
+    spans: [(address: UInt64, length: Int)], sourceOut: UInt64?, port: UInt64, key: UInt64
+  ) {
+    let capacity = spans.reduce(0) { $0 + $1.length }
+    func writeSource(_ bytes: [UInt8], port sourcePort: UInt16) {
+      guard let sourceOut else { return }
+      var source = [UInt8](repeating: 0, count: 32)
+      source[0] = bytes.count == 4 ? 0 : 1
+      source[4] = UInt8(sourcePort & 0xff)
+      source[5] = UInt8(sourcePort >> 8)
+      for (i, b) in bytes.enumerated() { source[8 + i] = b }
+      _ = ctx.copyOut(address: sourceOut, bytes: source)
+    }
+    let writePayload: (ArraySlice<UInt8>) -> Bool = { payload in
+      var offset = 0
+      for span in spans where span.length > 0 && offset < payload.count {
+        let n = min(span.length, payload.count - offset)
+        let start = payload.index(payload.startIndex, offsetBy: offset)
+        let end = payload.index(start, offsetBy: n)
+        guard ctx.copyOutSlice(address: span.address, bytes: payload[start..<end]) else {
+          return false
+        }
+        offset += n
+      }
+      return offset == payload.count
+    }
+    let directToken = worker.registerDatagramReceive(
+      koid, capacity: capacity, write: writePayload)
+    worker.submit(NetWorker.Operation(endpoint: koid, port: port, key: key, cancel: {
+        if let directToken { _ = worker.withdrawDatagramReceive(koid, token: directToken) }
+        ctx.postCompletion(
+          port: port, key: key, error: syscallStatus(26, 6), result0: 0, result1: 0, aux: 0)
+      }, poll: { _ in
+      if let directToken {
+        if let completion = worker.takeDatagramDirectCompletion(koid, token: directToken) {
+          guard !completion.fault else {
+            ctx.postCompletion(
+              port: port, key: key, error: syscallStatus(1, 6), result0: 0, result1: 0, aux: 0)
+            return true
+          }
+          writeSource(completion.source, port: completion.sourcePort)
+          let timestamp: UInt64 = worker.receiveTimestamps(koid) ? completion.receivedAt : 0
+          ctx.postCompletion(
+            port: port, key: key, error: 0, result0: UInt64(completion.bytes),
+            result1: timestamp, aux: completion.truncated ? 1 : 0)
+          return true
+        }
+        if worker.takeDatagramError(koid) != nil {
+          _ = worker.withdrawDatagramReceive(koid, token: directToken)
+          ctx.postCompletion(
+            port: port, key: key, error: syscallStatus(62, 6), result0: 0, result1: 0, aux: 0)
+          return true
+        }
+        return false
+      }
+      if worker.takeDatagramError(koid) != nil {
+        ctx.postCompletion(
+          port: port, key: key, error: syscallStatus(62, 6), result0: 0, result1: 0, aux: 0)
+        return true
+      }
+      guard let mailbox = worker.pumpMailbox(koid), mailbox.count > 0 else { return false }
+      let message = worker.readMailboxMessage(koid)
+      guard let message else { return false }
+      let transferred = min(capacity, message.bytes.count)
+      var offset = 0
+      for span in spans where span.length > 0 && offset < transferred {
+        let n = min(span.length, transferred - offset)
+        guard ctx.copyOut(
+          address: span.address, bytes: Array(message.bytes[offset..<offset + n]))
+        else {
+          ctx.postCompletion(
+            port: port, key: key, error: syscallStatus(1, 6), result0: 0, result1: 0, aux: 0)
+          return true
+        }
+        offset += n
+      }
+      writeSource(message.source, port: message.sourcePort)
+      let truncated: UInt64 = transferred < message.bytes.count ? 1 : 0
+      let timestamp: UInt64 = worker.receiveTimestamps(koid) ? message.receivedAt : 0
+      worker.noteDatagramReceived(koid, bytes: transferred)
+      ctx.postCompletion(
+        port: port, key: key, error: 0, result0: UInt64(transferred), result1: timestamp,
+        aux: truncated)
+      return true
+    }))
+  }
+
   /// Endpoint.receiveFrom(endpoint, buffers*, count, source*, flags, port,
-  /// key). Completion copies the oldest queued datagram into the vector,
-  /// truncating at vector capacity with aux bit0 set per §15.3, fills the
-  /// source NetAddress out-pointer, result0 = bytes transferred (the
-  /// truncated count, matching the datagram receiver precedent).
+  /// key). Completion writes the source NetAddress out-pointer, result0 =
+  /// bytes transferred, aux bit0 truncation per §15.3.
   private mutating func receiveFrom(_ words: UnsafeBufferPointer<UInt64>) -> CallResult {
     let count = words[2], flags = words[4]
     guard count >= 1, count <= 64, flags & ~3 == 0 else { return endpointCallError(1) }
@@ -733,51 +840,14 @@ public struct EndpointSyncCalls<C: EndpointCallContext>: CallProvider {
       let vector = context.copyIn(address: words[1], bytes: Int(count) * 24),
       let spans = decodeBufferVector(vector, count: Int(count))
     else { return endpointCallError(1) }
-    let capacity = spans.reduce(0) { $0 + $1.length }
     let ctx = context
     let worker = ctx.worker
     let sourceOut = words[3], port = words[5], key = words[6]
     return withEndpoint(words[0], need: 4) { koid in
       guard case .datagram? = worker.binding(of: koid) else { return endpointCallError(23) }
-      worker.submit(NetWorker.Operation(endpoint: koid, port: port, key: key, cancel: {
-          ctx.postCompletion(
-            port: port, key: key, error: syscallStatus(26, 6), result0: 0, result1: 0, aux: 0)
-        }, poll: { _ in
-        if worker.takeDatagramError(koid) != nil {
-          ctx.postCompletion(
-            port: port, key: key, error: syscallStatus(62, 6), result0: 0, result1: 0, aux: 0)
-          return true
-        }
-        guard let mailbox = worker.pumpMailbox(koid), mailbox.count > 0 else { return false }
-        let message = worker.readMailboxMessage(koid)
-        guard let message else { return false }
-        let transferred = min(capacity, message.bytes.count)
-        var offset = 0
-        for span in spans where span.length > 0 && offset < transferred {
-          let n = min(span.length, transferred - offset)
-          guard ctx.copyOut(
-            address: span.address, bytes: Array(message.bytes[offset..<offset + n]))
-          else {
-            ctx.postCompletion(
-              port: port, key: key, error: syscallStatus(1, 6), result0: 0, result1: 0, aux: 0)
-            return true
-          }
-          offset += n
-        }
-        var source = [UInt8](repeating: 0, count: 32)
-        source[0] = message.source.count == 4 ? 0 : 1
-        source[4] = UInt8(message.sourcePort & 0xff)
-        source[5] = UInt8(message.sourcePort >> 8)
-        for (i, b) in message.source.enumerated() { source[8 + i] = b }
-        _ = ctx.copyOut(address: sourceOut, bytes: source)
-        let truncated: UInt64 = transferred < message.bytes.count ? 1 : 0
-        let timestamp: UInt64 = worker.receiveTimestamps(koid) ? message.receivedAt : 0
-        worker.noteDatagramReceived(koid, bytes: transferred)
-        ctx.postCompletion(
-          port: port, key: key, error: 0, result0: UInt64(transferred), result1: timestamp,
-          aux: truncated)
-        return true
-      }))
+      Self.submitDatagramReceive(
+        context: ctx, worker: worker, koid: koid, spans: spans, sourceOut: sourceOut,
+        port: port, key: key)
       return CallResult()
     }
   }

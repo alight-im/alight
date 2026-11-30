@@ -366,6 +366,32 @@ final class BootstrapTests: XCTestCase {
     }
   }
 
+  func testForEachActiveWaiterVisitsExactlyTheLiveEdges() {
+    var slots = [WaitPropagationSlot](repeating: WaitPropagationSlot(), count: 3)
+    slots.withUnsafeMutableBufferPointer { storage in
+      let propagation = WaitPropagation(storage: storage)
+      func waiters() -> [UInt64] {
+        var ids: [UInt64] = []
+        propagation.forEachActiveWaiter { ids.append($0) }
+        return ids.sorted()
+      }
+      XCTAssertEqual(waiters(), [])
+      XCTAssertNotNil(
+        propagation.begin(
+          .mutex, waiter: 1, owner: 2,
+          waiterClass: SchedClass.interactive, ownerClass: SchedClass.background))
+      XCTAssertNotNil(
+        propagation.begin(
+          .waitOnAddress, waiter: 2, owner: 3,
+          waiterClass: SchedClass.normal, ownerClass: SchedClass.background))
+      XCTAssertEqual(waiters(), [1, 2])
+      XCTAssertTrue(propagation.end(.mutex, waiter: 1, owner: 2))
+      XCTAssertEqual(waiters(), [2])
+      XCTAssertTrue(propagation.end(.waitOnAddress, waiter: 2, owner: 3))
+      XCTAssertEqual(waiters(), [])
+    }
+  }
+
   func testWaitPropagationCyclesAndSingleWaiterReplacementStayBounded() {
     var slots = [WaitPropagationSlot](repeating: WaitPropagationSlot(), count: 3)
     slots.withUnsafeMutableBufferPointer { storage in
