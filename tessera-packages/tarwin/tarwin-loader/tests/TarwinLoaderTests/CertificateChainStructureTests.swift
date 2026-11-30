@@ -150,6 +150,10 @@ final class CertificateChainStructureTests: XCTestCase {
       root, needle: authorityKeyIdentifier, replacements: [(4, 0x2a), (5, 0x03), (6, 0x04)])
     XCTAssertTrue(validate(chain(ed: [edLeaf, unknownNonCritical], ml: [mlLeaf, unknownNonCritical])))
 
+    let malformedNonCriticalOID = try replacingBytes(
+      root, needle: authorityKeyIdentifier, replacements: [(4, 0x80)])
+    XCTAssertFalse(validate(chain(ed: [edLeaf, malformedNonCriticalOID], ml: [mlLeaf, malformedNonCriticalOID])))
+
     let unknownCritical = try replacingBytes(
       root,
       needle: authorityKeyIdentifier,
