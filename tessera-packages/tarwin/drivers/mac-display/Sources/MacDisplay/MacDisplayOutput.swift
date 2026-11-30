@@ -16,6 +16,14 @@ public protocol MacDisplayTransport: AnyObject {
   func presentationFinished(_ result: HostedPresentation)
 }
 
+/// Metal invokes schedule-time presentation callbacks off the caller's actor,
+/// so drawable implementations already have to tolerate cross-thread `present`
+/// calls. This box makes that externally imposed invariant explicit when the
+/// Mosaic path deliberately defers the same call to completion.
+private struct UncheckedSendableDrawable: @unchecked Sendable {
+  let value: any MTLDrawable
+}
+
 @MainActor
 public final class MacDisplayOutput: NSObject, @preconcurrency CAMetalDisplayLinkDelegate {
   public let id: UInt64
@@ -139,8 +147,24 @@ public final class MacDisplayOutput: NSObject, @preconcurrency CAMetalDisplayLin
     blit.endEncoding()
 
     presentation.begin(frame.id, events: MetalPresentationEvents(buffer: buffer, drawable: drawable))
+    Self.presentAfterCompletionAndCommit(buffer, drawable: drawable)
+  }
+
+  /// Scanout is a completion of the copy command buffer, never an independent
+  /// immediate drawable flip and never Metal's schedule-time convenience
+  /// presentation. Registering the flip before commit preserves the ordering
+  /// even for a buffer that completes immediately: the drawable cannot reach
+  /// the window server while its blit is still running, and a failed copy never
+  /// replaces the last intact frame.
+  static func presentAfterCompletionAndCommit(
+    _ buffer: any MTLCommandBuffer, drawable: any MTLDrawable
+  ) {
+    let scanoutDrawable = UncheckedSendableDrawable(value: drawable)
+    buffer.addCompletedHandler { completed in
+      guard completed.status == .completed else { return }
+      scanoutDrawable.value.present()
+    }
     buffer.commit()
-    drawable.present()
   }
 
   private func discardStaleFrames() {

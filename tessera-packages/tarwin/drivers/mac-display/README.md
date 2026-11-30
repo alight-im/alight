@@ -9,7 +9,11 @@ instead supplies the mode and calls `start()` and `stop()`.
 
 The app forwards mode and display-link timing to the driver. On receiving a
 driver-owned composition frame it calls `receive` with the imported IOSurface
-and frame identity. The view reports presentation only after both the window
+and frame identity. Scanout is registered as a command-buffer completion
+handler before that same blit command buffer commits, never through an
+independent immediate `MTLDrawable.present` or Metal's schedule-time
+convenience presentation, either of which could expose the target while its
+copy is still running. The view reports presentation only after both the window
 blit has completed on the GPU and the matching drawable callback carries a
 finite, positive `presentedTime`, in either callback order. The driver copy
 and the window blit alone are not presentation. Host transport (including
