@@ -220,6 +220,17 @@ final class MuxTests: XCTestCase {
       ["4:8", "4:1", "4:2"])
   }
 
+  func testPhysicalAuxiliaryWakeArmsTheMuxDevicesBehindIt() async throws {
+    let chip = MuxChip()
+    let environment = DriverTests.Environment(backend: chip, waiter: chip)
+    let driver = PS2ControllerDriver(environment: environment, port: 70, firstKey: 71, secondKey: 72)
+    try await driver.start(context: DriverContext(backend: DriverTests.Manager()), restart: nil).get()
+    driver.armWake([.second])
+    try await driver.suspend(target: .off).get()
+    XCTAssertEqual(chip.muxEnabled, [true, false, true, false])
+    try await driver.resume().get()
+  }
+
   func testDeviceKitDriverPublishesMuxDevicesOnTheSharedInterrupt() async throws {
     let chip = MuxChip()
     let environment = DriverTests.Environment(backend: chip, waiter: chip)

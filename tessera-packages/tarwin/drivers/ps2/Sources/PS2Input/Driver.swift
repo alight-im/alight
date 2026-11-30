@@ -209,11 +209,14 @@ final class PS2Core: Sendable {
         return .failure(.invalidRequest("driver is not running"))
       }
       // `listening` is physical interrupts. Every multiplexed auxiliary port
-      // shares the second port's interrupt, so that one listening physical
-      // port admits whichever logical auxiliary ports the power service armed.
+      // shares the second port's interrupt. Arming that physical port arms
+      // the logical devices behind it; an arm may also name one logical port.
       var armed = state.wake.intersection(listening)
       if listening.contains(.second) {
         armed.formUnion(state.wake.filter { $0.muxIndex != nil })
+        if state.wake.contains(.second) {
+          armed.formUnion([.mux0, .mux1, .mux2, .mux3])
+        }
       }
       let result = state.controller.suspend(wake: armed)
       if case .success = result { state.phase = .suspended }
