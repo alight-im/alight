@@ -189,8 +189,12 @@ quiet-time policy across worker generations remains a composition concern.
     packetdrill-notation parser and connection harness now verifies active
     and passive handshake, ordered data, syscall return values, established
     no-ACK input rejection, out-of-order acknowledgments, graceful close,
-    fast retransmit and timeout retransmission after ACK loss. The upstream
-    packetdrill corpus, option assertions and timing-tolerance semantics
+    fast retransmit and timeout retransmission after ACK loss. TCP option
+    annotations now cover MSS, SACK-permitted, window-scale, nop/eol and
+    packetdrill's `<...>` wildcard, with inbound wire generation and outbound
+    semantic assertions; an upstream-shaped passive close case runs in that
+    notation. The unmodified upstream corpus, timestamps, blocking-syscall
+    completion modeling, further option kinds and timing-tolerance semantics
     remain absent. Loopback is now composed through the
     worker's interface kind: a loopback generation publishes transmit
     frames into reinjection rather than a bridge or driver queue, and the

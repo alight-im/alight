@@ -12,6 +12,19 @@ enum DrillAction {
   case syscall(String)
 }
 
+struct DrillTcpOptions {
+  /// Exact inbound wire bytes in packetdrill order. Header alignment is
+  /// validated when the packet is injected.
+  let bytes: [UInt8]
+  /// Semantic assertions used for outbound packets. nil means the script did
+  /// not name the semantic; nop/eol carry no semantic assertion here.
+  let mss: UInt16?
+  let sackPermitted: Bool?
+  let windowScale: UInt8?
+  /// `<...>` is packetdrill's wildcard annotation, not an omission.
+  let wildcard: Bool
+}
+
 struct DrillPacket {
   enum Direction { case inbound, outbound }
   let direction: Direction
@@ -21,6 +34,7 @@ struct DrillPacket {
   let payloadLength: Int
   let ack: UInt32?
   let window: UInt16?
+  let options: DrillTcpOptions?
 }
 
 struct DrillEvent {
@@ -58,6 +72,62 @@ enum DrillParse {
     return (start, end, length)
   }
 
+  private static func joinedTokens(_ input: [String]) -> [String]? {
+    var out: [String] = []
+    var i = 0
+    while i < input.count {
+      if input[i] != "<", input[i].hasPrefix("<"), !input[i].hasSuffix(">") {
+        var token = input[i]
+        i += 1
+        while i < input.count {
+          token += " " + input[i]
+          let closed = input[i].hasSuffix(">")
+          i += 1
+          if closed { break }
+        }
+        guard token.hasSuffix(">") else { return nil }
+        out.append(token)
+      } else {
+        out.append(input[i])
+        i += 1
+      }
+    }
+    return out
+  }
+
+  private static func options(_ token: String) -> DrillTcpOptions? {
+    guard token.hasPrefix("<"), token.hasSuffix(">") else { return nil }
+    let inner = token.dropFirst().dropLast().trimmingCharacters(in: .whitespaces)
+    if inner == "..." {
+      return DrillTcpOptions(bytes: [], mss: nil, sackPermitted: nil, windowScale: nil, wildcard: true)
+    }
+    var bytes: [UInt8] = []
+    var mss: UInt16?, sack = false, scale: UInt8?
+    for rawPart in inner.split(separator: ",") {
+      let part = rawPart.trimmingCharacters(in: .whitespaces)
+      if part == "nop" {
+        bytes.append(1)
+      } else if part == "eol" {
+        bytes.append(0)
+      } else if part == "sackOK" {
+        bytes += [4, 2]
+        sack = true
+      } else if part.hasPrefix("mss "), let value = UInt16(part.dropFirst(4)) {
+        bytes += [2, 4, UInt8(value >> 8), UInt8(truncatingIfNeeded: value)]
+        mss = value
+      } else if part.hasPrefix("wscale "), let value = UInt8(part.dropFirst(7)), value <= 14 {
+        bytes += [3, 3, value]
+        scale = value
+      } else {
+        return nil
+      }
+    }
+    guard bytes.count <= 40, (bytes.count + 20) % 4 == 0 else { return nil }
+    return DrillTcpOptions(
+      bytes: bytes, mss: mss, sackPermitted: sack,
+      windowScale: scale, wildcard: false)
+  }
+
   private static func time(_ text: String, previous: Double) -> Double? {
     if text == "*" { return previous }
     if text.hasPrefix("+"), let value = Double(text.dropFirst()) { return previous + value }
@@ -69,38 +139,47 @@ enum DrillParse {
     var now: Double = 0
     for rawLine in text.split(separator: "\n", omittingEmptySubsequences: false) {
       var line = String(rawLine).trimmingCharacters(in: .whitespaces)
-      if line.isEmpty || line.hasPrefix("#") { continue }
+      if line.isEmpty || line.hasPrefix("#") || line.hasPrefix("//") { continue }
       if let comment = line.range(of: " #") { line = String(line[..<comment.lowerBound]) }
-      let parts = line.split(whereSeparator: { $0 == " " || $0 == "\t" }).map(String.init)
-      guard parts.count >= 2, let eventTime = time(parts[0], previous: now) else { return nil }
+      if let comment = line.range(of: " //") { line = String(line[..<comment.lowerBound]) }
+      let simple = line.split(whereSeparator: { $0 == " " || $0 == "\t" }).map(String.init)
+      guard let parts = joinedTokens(simple), parts.count >= 2,
+        let eventTime = time(parts[0], previous: now)
+      else { return nil }
       now = eventTime
       let actionText = parts.dropFirst().joined(separator: " ")
       if actionText.hasPrefix("<") || actionText.hasPrefix(">") {
         guard parts.count >= 4 else { return nil }
         let direction: DrillPacket.Direction = parts[1] == "<" ? .inbound : .outbound
         guard let flags = flags(parts[2]), let seq = sequence(parts[3]) else { return nil }
-        var ack: UInt32?, window: UInt16?
+        var ack: UInt32?, window: UInt16?, packetOptions: DrillTcpOptions?
         var i = 4
-        while i + 1 < parts.count {
-          if parts[i] == "ack", let value = UInt32(parts[i + 1]) {
+        while i < parts.count {
+          if parts[i] == "ack", i + 1 < parts.count, let value = UInt32(parts[i + 1]) {
             ack = value
-          } else if parts[i] == "win", let value = UInt16(parts[i + 1]) {
+            i += 2
+          } else if parts[i] == "win", i + 1 < parts.count, let value = UInt16(parts[i + 1]) {
             window = value
+            i += 2
+          } else if parts[i].hasPrefix("<"), packetOptions == nil,
+            let parsed = options(parts[i])
+          {
+            packetOptions = parsed
+            i += 1
           } else {
             return nil
           }
-          i += 2
         }
-        if i != parts.count { return nil }
         events.append(DrillEvent(time: eventTime, action: .packet(DrillPacket(
           direction: direction, flags: flags, sequence: seq.start, end: seq.end,
-          payloadLength: seq.length, ack: ack, window: window))))
+          payloadLength: seq.length, ack: ack, window: window, options: packetOptions))))
       } else {
         let known = [
           "socket(", "connect(", "write(", "read(", "close(", "bind(", "listen(",
           "accept(",
         ]
-        guard known.contains(where: { actionText.hasPrefix($0) }) else { return nil }
+        let reuseAddress = actionText.hasPrefix("setsockopt(3, SOL_SOCKET, SO_REUSEADDR, [1], 4) = 0")
+        guard known.contains(where: { actionText.hasPrefix($0) }) || reuseAddress else { return nil }
         events.append(DrillEvent(time: eventTime, action: .syscall(actionText)))
       }
     }
@@ -191,7 +270,7 @@ final class DrillHarness {
       if copied != expected { failure = failure ?? "read returned \(copied), expected \(expected)" }
       return
     }
-    // socket/bind/listen/accept and option setup are endpoint-shape events;
+    // socket/bind/accept and the exact reuse-address setup are endpoint-shape events;
     // the connection-level core treats them as ordering markers.
   }
 
@@ -199,7 +278,8 @@ final class DrillHarness {
     let ack = packet.ack.map { localBase + $0 } ?? 0
     let bytes = wire(
       peerBase + packet.sequence, [UInt8](repeating: 0, count: packet.payloadLength),
-      flags: packet.flags, ack: ack, window: packet.window ?? 4096)
+      flags: packet.flags, options: packet.options?.bytes ?? [], ack: ack,
+      window: packet.window ?? 4096)
     guard let segment = tcpSegment(bytes) else {
       failure = failure ?? "harness generated an invalid inbound packet"
       return
@@ -264,6 +344,20 @@ final class DrillHarness {
       failure = failure ?? "outbound ack \(actual.ack &- peerBase), expected \(ack)"
       return
     }
+    if let expected = packet.options, !expected.wildcard {
+      if let mss = expected.mss, actual.options.mss != mss {
+        failure = failure ?? "outbound mss \(actual.options.mss ?? 0), expected \(mss)"
+        return
+      }
+      if actual.options.sackPermitted != expected.sackPermitted {
+        failure = failure ?? "outbound sackOK \(actual.options.sackPermitted), expected \(expected.sackPermitted ?? false)"
+        return
+      }
+      if let scale = expected.windowScale, actual.options.scale != scale {
+        failure = failure ?? "outbound wscale \(actual.options.scale ?? 255), expected \(scale)"
+        return
+      }
+    }
     if let window = packet.window, actual.window != window {
       failure = failure ?? "outbound window \(actual.window), expected \(window)"
     }
@@ -291,7 +385,7 @@ final class PacketdrillTests: XCTestCase {
     let scriptText = """
       0 socket(2, 1, 6) = 3
       +0.001 connect(3, 16) = 0
-      +0.001 > S 0:0(0) win 4096
+      +0.001 > S 0:0(0) win 4096 <...>
       +0.001 < S. 0:0(0) ack 1 win 60000
       +0.001 > . 1:1(0) ack 1 win 4096
       +0.001 write(3, x, 100) = 100
@@ -348,6 +442,33 @@ final class PacketdrillTests: XCTestCase {
     XCTAssertNil(DrillHarness().run(script))
   }
 
+  func testPacketdrillUpstreamShapedPassiveMssAndClose() {
+    let scriptText = """
+      // Shape follows packetdrill's passive close corpus, with fixture-owned
+      // addresses and without Linux-only ioctl assertions.
+      0 socket(..., SOCK_STREAM, IPPROTO_TCP) = 3
+      +0 setsockopt(3, SOL_SOCKET, SO_REUSEADDR, [1], 4) = 0
+      +0 bind(3, ..., ...) = 0
+      +0 listen(3, 1) = 0
+      +0.1 < S 0:0(0) win 32792 <mss 1000,sackOK,nop,nop>
+      +0 > S. 0:0(0) ack 1 win 4096 <mss 1460,nop,nop,sackOK>
+      +0.1 < . 1:1(0) ack 1 win 60000
+      +0 accept(3, ..., ...) = 4
+      +0 write(4, ..., 1000) = 1000
+      +0 > P. 1:1001(1000) ack 1
+      +0 < . 1:1(0) ack 1001 win 60000
+      +0 close(4) = 0
+      +0 > F. 1001:1001(0) ack 1
+      +0 < . 1:1(0) ack 1002 win 60000
+      +0 < F. 1:1(0) ack 1002 win 60000
+      +0 > . 1002:1002(0) ack 2
+      """
+    guard let script = DrillParse.script(scriptText) else {
+      return XCTFail("upstream-shaped passive close script did not parse")
+    }
+    XCTAssertNil(DrillHarness().run(script))
+  }
+
   func testPacketdrillCoreDropsEstablishedSegmentWithoutAckFlag() {
     let scriptText = """
       0 socket(2, 1, 6) = 3
@@ -372,16 +493,16 @@ final class PacketdrillTests: XCTestCase {
       0 socket(2, 1, 6) = 3
       +0.001 connect(3, 16) = 0
       +0.001 > S 0:0(0) win 4096
-      +0.001 < S. 0:0(0) ack 1 win 60000
+      +0.001 < S. 0:0(0) ack 1 win 60000 <mss 1460,nop,nop,sackOK>
       +0.001 > . 1:1(0) ack 1 win 4096
-      +0.001 write(3, x, 536) = 536
-      +0.001 > P. 1:537(536) ack 1
-      +0.001 write(3, x, 536) = 536
-      +0.001 > P. 537:1073(536) ack 1
+      +0.001 write(3, x, 1460) = 1460
+      +0.001 > P. 1:1461(1460) ack 1
+      +0.001 write(3, x, 1460) = 1460
+      +0.001 > P. 1461:2921(1460) ack 1
       +0.001 < . 1:1(0) ack 1 win 60000
       +0.001 < . 1:1(0) ack 1 win 60000
       +0.001 < . 1:1(0) ack 1 win 60000
-      +0.001 > P. 1:537(536) ack 1
+      +0.001 > P. 1:1461(1460) ack 1
       """
     guard let script = DrillParse.script(scriptText) else {
       return XCTFail("packetdrill fast-retransmit script did not parse")
@@ -409,5 +530,8 @@ final class PacketdrillTests: XCTestCase {
 
   func testPacketdrillParserRejectsMalformedSequence() {
     XCTAssertNil(DrillParse.script("+0 > S no-sequence win 4096"))
+    XCTAssertNil(DrillParse.script("+0 > S 0:0(0) win 4096 <unknown 1>"))
+    XCTAssertNil(DrillParse.script("+0 > S 0:0(0) win 4096 <mss 1460,nop"))
+    XCTAssertNotNil(DrillParse.script("+0 > S 0:0(0) win 4096 <...>"))
   }
 }
