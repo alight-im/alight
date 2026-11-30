@@ -63,8 +63,9 @@ public enum NetVerdict: Sendable, Equatable {
 /// Per-app packet filtering in tarwind (HS-012). Order: the user's and
 /// administrator's rules, first match wins; then entitlements: `client`
 /// for outbound flows and replies to them, `server` to listen beyond
-/// loopback and accept non-loopback peers. Anything else is denied.
-/// Multicast and broadcast need an explicit allow rule.
+/// loopback and accept non-loopback peers, and `local` for link-local and
+/// multicast discovery. Anything else is denied. Limited broadcast is not
+/// implied by any entitlement and always needs an explicit allow rule.
 public final class NetPolicy: Sendable {
   private struct State {
     var rules: [NetRule] = []
@@ -85,16 +86,20 @@ public final class NetPolicy: Sendable {
       return r.action == .allow ? .allow : .deny("rule")
     }
     guard let ent else { return .deny("unknown app") }
-    if f.address.isMulticastOrBroadcast { return .deny("multicast") }
+    if f.address.isLimitedBroadcast { return .deny("broadcast") }
+    let discovery = f.address.isLinkLocal || f.address.isMulticast
     switch f.direction {
     case .outbound:
-      return ent.client && !f.address.isUnspecified ? .allow : .deny("no client entitlement")
+      if ent.client && !f.address.isUnspecified { return .allow }
+      return ent.local && discovery ? .allow : .deny("no client entitlement")
     case .listen:
       if f.address.isLoopback && (ent.client || ent.server) { return .allow }
-      return ent.server ? .allow : .deny("no server entitlement")
+      if ent.server { return .allow }
+      return ent.local && discovery ? .allow : .deny("no server entitlement")
     case .inbound:
       if f.address.isLoopback && (ent.client || ent.server) { return .allow }
-      return ent.server ? .allow : .deny("no server entitlement")
+      if ent.server { return .allow }
+      return ent.local && discovery ? .allow : .deny("no server entitlement")
     }
   }
 }
