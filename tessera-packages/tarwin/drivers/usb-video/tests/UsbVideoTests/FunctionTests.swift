@@ -170,6 +170,58 @@ final class FunctionTests: XCTestCase {
       stream.formats[1].frames[0].intervals, .discrete([333_333, 666_666, 1_000_000]))
   }
 
+  func testFrameBasedFormatsAreReadAndWhatCannotBeDeliveredIsLeftOut() throws {
+    func frameBasedFormat(_ index: UInt8, _ code: String) -> [UInt8] {
+      [28, 0x24, 0x10, index, 1] + guid(code) + [16, 1, 0, 0, 0, 0, 1]
+    }
+    func frameBasedFrame(_ index: UInt8, _ width: Int, _ height: Int, discrete: [Int]) -> [UInt8] {
+      var d: [UInt8] = [UInt8(26 + 4 * discrete.count), 0x24, 0x11, index, 0]
+      d += le16(width) + le16(height) + le32(1) + le32(1) + le32(discrete.first ?? 0)
+      d += [UInt8(discrete.count)] + le32(0)
+      for interval in discrete { d += le32(interval) }
+      return d
+    }
+    func frameBasedFrame(_ index: UInt8, _ width: Int, _ height: Int, stepped: (Int, Int, Int))
+      -> [UInt8]
+    {
+      var d: [UInt8] = [38, 0x24, 0x11, index, 0]
+      d += le16(width) + le16(height) + le32(1) + le32(1) + le32(stepped.0) + [0] + le32(0)
+      d += le32(stepped.0) + le32(stepped.1) + le32(stepped.2)
+      return d
+    }
+    var formats: [UInt8] = []
+    formats += frameBasedFormat(1, "H264")
+    formats += frameBasedFrame(1, 1280, 720, discrete: [333_333, 666_666])
+    // A codec this driver does not know, with its frame.
+    formats += frameBasedFormat(2, "AV01")
+    formats += frameBasedFrame(1, 640, 480, discrete: [333_333])
+    formats += frameBasedFormat(3, "VP90")
+    formats += frameBasedFrame(1, 640, 480, stepped: (166_666, 2_000_000, 166_666))
+    let found = try functions(
+      [control(members: [1])] + streaming(1, extra: input(formats, count: 3)))
+    let stream = try XCTUnwrap(found.first?.streams.first)
+    XCTAssertEqual(stream.formats.map(\.index), [1, 3])
+    XCTAssertEqual(stream.formats.map(\.pixel), [.h264, .vp9])
+    XCTAssertEqual(stream.formats[0].frames.map(\.width), [1280])
+    XCTAssertEqual(
+      stream.formats[0].frames[0].intervals, .discrete([333_333, 666_666]))
+    XCTAssertEqual(
+      stream.formats[1].frames[0].intervals,
+      .stepped(minimum: 166_666, maximum: 2_000_000, step: 166_666))
+  }
+
+  func testTheSimulatedCameraH264FormatIsReadAsItIsBuilt() throws {
+    var options = SimulatedCamera.Options()
+    options.h264 = true
+    let rig = try Rig(options)
+    let stream = try XCTUnwrap(rig.function.streams.first)
+    XCTAssertEqual(stream.formats.map(\.pixel), [.yuy2, .mjpeg, .h264])
+    XCTAssertEqual(stream.formats.map(\.index), [1, 2, 3])
+    XCTAssertEqual(stream.formats[2].frames.map(\.index), [1])
+    XCTAssertEqual(stream.formats[2].frames[0].width, 640)
+    XCTAssertEqual(stream.formats[2].frames[0].intervals, .discrete(SimulatedCamera.intervals))
+  }
+
   func testEachFunctionHasItsOwnStreamsAndUnusableStreamsAreNone() throws {
     let yuy2 = uncompressed(1, "YUY2", bits: 16) + frame(1, 640, 480, discrete: [333_333])
     let unknown = uncompressed(1, "I420", bits: 12) + frame(1, 640, 480, discrete: [333_333])

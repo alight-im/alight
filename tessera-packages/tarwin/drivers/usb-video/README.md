@@ -14,7 +14,8 @@ Video Class 1.0, 1.1 and 1.5) and the `Camera` family it offers.
   driver and without a lock.
 - `UsbVideo` is the driver. `UsbVideoFunction` reads a function out of the
   configuration descriptor: the VideoControl interface's terminals and
-  units, and each VideoStreaming interface's formats (YUY2, NV12, MJPEG),
+  units, and each VideoStreaming interface's formats (YUY2, NV12, MJPEG
+  and the frame-based compressed formats H.264, HEVC, VP8 and VP9),
   frames and settings, with the camera terminal and processing unit on the
   path to the stream. `UsbVideoDriver` runs it over a `UsbDevice` ring
   session: it reads which controls the camera has and their ranges,
@@ -46,8 +47,9 @@ Video Class 1.0, 1.1 and 1.5) and the `Camera` family it offers.
   given up has its node unpublished and its endpoint answers with an
   error; stop closes the session and gives everything back.
 - `UsbVideoSimulation` is a camera for tests, written from the class
-  specification: uncompressed and MJPEG frames over isochronous settings
-  or a bulk endpoint, in any of the three revisions, with controls, a
+  specification: uncompressed, MJPEG and frame-based H.264 frames over
+  isochronous settings or a bulk endpoint, in any of the three revisions,
+  with controls, a
   status endpoint and frames that go wrong on request. It checks the
   negotiation, the setting chosen and every control request against the
   class rules.
@@ -66,8 +68,8 @@ bulk transfers.
 
 - A conformer of `UsbVideoEnvironment` over the driver runtime, which does
   not exist yet.
-- Frame-based and stream-based formats (H.264, H.265 and the others that
-  come as payload formats of their own), still image capture, extension
-  units, and the controls `CameraControl` does not name: pan and tilt,
-  which the class carries as one pair a control, the relative and
-  momentary controls, the digital window and the region of interest.
+- Stream-based formats (the payload formats of their own that are not
+  frame-based), still image capture, extension units, and the controls
+  `CameraControl` does not name: pan and tilt, which the class carries
+  as one pair a control, the relative and momentary controls, the
+  digital window and the region of interest.
