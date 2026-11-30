@@ -15,7 +15,10 @@ granting fewer is created with only what it granted and never more than was
 requested, whatever its answer claims. Each pair is created completion queue
 before submission queue, in identifier order, and owns its private
 device-readable PRP list pool: two queues complete independently, so no list
-page is ever shared across pairs. A record's queue word names its hardware
+page is ever shared across pairs. Device-wide vector and transfer ceilings
+use the smallest pool of a pair actually established, so a request admitted
+under them is within every hardware queue's list capacity; larger pools add
+concurrency on their own queue. A record's queue word names its hardware
 queue; a queue the composition never established is refused before anything
 is written. Completions are polled per queue and carry the wire queue they
 completed on. A single-queue composition is byte-for-byte the composition
@@ -51,14 +54,20 @@ the smaller of the reported single-range and total limits, or one block when
 the optional NVM-specific Identify limits are unavailable. Read-only media
 and out-of-bounds requests are refused before queue publication.
 One- and two-page transfers use direct PRPs. For larger requests, supply
-private device-readable PRP list pages at startup. Each outstanding command
-owns its list until its validated completion, even after the controller has
-fetched the submission. DSM descriptors share that pool and lifetime. A full
-pool returns busy without touching another command's descriptor or list.
+private device-readable PRP list pages at startup. One list page holds 512
+data-page entries. A larger transfer chains list pages: the last entry of
+every non-final page is the next list page's address, so a chain of two
+pages carries 1,023 data entries, three carry 1,534 and so on. Each
+outstanding command owns its whole chain until its validated completion,
+even after the controller has fetched the submission. DSM descriptors share
+that pool and lifetime. A pool without enough free pages for the whole
+chain returns busy without touching another command's descriptor or list.
 The first address may have a dword-aligned offset; discontiguous grants meet
-only at page boundaries. The driver enforces Identify Controller's MDTS and
-a 2 MiB limit (8 KiB without lists). Split larger requests above this layer;
-chained PRP lists are not supported. Admin and I/O queues use 64-byte submissions,
+only at page boundaries. The driver enforces Identify Controller's MDTS,
+the command's 16-bit logical-block count and the largest power-of-two
+4 KiB-page count the smallest per-queue pool can represent: 8 KiB without
+lists, 2 MiB with one list page and 4 MiB with two. Split larger requests
+above this layer. Admin and I/O queues use 64-byte submissions,
 16-byte completions and 2–64 entries. Completion is keyed by CID, not FIFO
 order; phase, reported submission head and queue ID are checked before giving
 the block layer a completion. A malformed completion quarantines the queue.
