@@ -11,6 +11,13 @@
 
 ## Added
 
+- `SyncHost` can opt in to transient bidirectional streams on an authenticated
+  sync connection. `SyncLink.withTransientStream` opens one after the welcome;
+  bytes are not stored or replayed, writes respect backpressure, and the
+  application negotiates support and frames its own data. Existing sync-only
+  hosts still reject additional streams. Replacing or ending a session closes
+  its streams, and a per-connection limit bounds the number in use.
+
 - `Replica.keepLingering(_:)`: keeps up to a given number of queries subscribed after `unsubscribe`, newest kept. Subscribing again with the same name and arguments takes the lingering query back with its current result and readiness, so a page opened again shows at once with no round trip. Lingering queries report no events; the oldest past the limit are unsubscribed for real. The default, 0, keeps the spec's behaviour. `names` limits it to some queries, so one-off subscriptions (a search per keystroke) end at once instead of pushing the others out.
 
 - `ReplicationCoordinator.changeMembers(_:)`: appends one addition or removal to the group membership as the leader and answers with the committed index once this member has applied it, so applications can change the group without reaching past the coordinator to `ReplicationNode`.
