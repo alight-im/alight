@@ -311,6 +311,22 @@ final class HostFolderTests: XCTestCase {
     #else
     XCTAssertEqual(allocate(2, 4, 2), .ok)
     XCTAssertEqual(readFile(dir + "/data"), "01\u{0}\u{0}\u{0}\u{0}6789abcdef")
+    // macOS punches only exact filesystem-block ranges. Where the backing
+    // volume offers F_PUNCHHOLE the size is unchanged and surrounding bytes
+    // survive; where it does not the server truthfully answers unsupported.
+    XCTAssertEqual(call(.setAttributes, f, offset: 8192).0, .ok)
+    XCTAssertEqual(call(.write, f, offset: 4096, input: [120]).0, .ok)
+    XCTAssertEqual(call(.write, f, offset: 8191, input: [121]).0, .ok)
+    let punch = allocate(0, 4096, 1)
+    if punch == .ok {
+      let bytes = Array((readFile(dir + "/data") ?? "").utf8)
+      XCTAssertEqual(bytes.count, 8192)
+      XCTAssertTrue(bytes[..<4096].allSatisfy { $0 == 0 })
+      XCTAssertEqual(bytes[4096], 120)
+      XCTAssertEqual(bytes[8191], 121)
+    } else {
+      XCTAssertEqual(punch, .unsupported)
+    }
     XCTAssertEqual(allocate(10, 2, 1), .unsupported)
     XCTAssertEqual(allocate(0, 65536, 0), .unsupported)
     #endif
