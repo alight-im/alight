@@ -67,6 +67,7 @@ extension ELFReader {
     var dynsymAt: Int?
     var dynstrAt: Int?
     var dynstrIndex = 0
+    var noteAt: Int?
     for index in 1..<count where index != strings {
       let at = table.lowerBound + index * 64
       let name = Int(u32(at))
@@ -85,9 +86,28 @@ extension ELFReader {
         dynstrAt = at
         dynstrIndex = index
       }
+      if bit == UInt32(1) << 21 {
+        noteAt = at
+      }
       seen |= bit
     }
     guard (dynsymAt == nil) == (dynstrAt == nil) else { return false }
+    if let noteAt {
+      guard u32(noteAt + 4) == 7, u64(noteAt + 8) == 0, u64(noteAt + 16) == 0,
+        let noteBytes = extent(at: noteAt + 24), !noteBytes.isEmpty
+      else { return false }
+      var matchesNoteProgram = false
+      for program in stride(from: programs.lowerBound, to: programs.upperBound, by: 56)
+      where u32(program) == 4 {
+        if u64(program + 8) == UInt64(noteBytes.lowerBound),
+          u64(program + 32) == UInt64(noteBytes.count)
+        {
+          matchesNoteProgram = true
+          break
+        }
+      }
+      guard matchesNoteProgram else { return false }
+    }
     guard let symAt = dynsymAt, let strAt = dynstrAt else { return true }
     guard u32(symAt + 4) == 11, u32(strAt + 4) == 3,
       u64(symAt + 8) & ~2 == 0, u64(strAt + 8) & ~2 == 0,
@@ -101,20 +121,124 @@ extension ELFReader {
       dynamicStrings.count >= 2, bytes[dynamicStrings.lowerBound] == 0,
       bytes[dynamicStrings.upperBound - 1] == 0
     else { return false }
+    func validDynamicPlacement(_ header: Int, _ extent: Range<Int>) -> Bool {
+      let flags = u64(header + 8)
+      let address = u64(header + 16)
+      let start = UInt64(extent.lowerBound)
+      let length = UInt64(extent.count)
+      if flags == 0 {
+        guard address == 0 else { return false }
+        for program in stride(from: programs.lowerBound, to: programs.upperBound, by: 56)
+        where u32(program) == 1 {
+          let fileOffset = u64(program + 8)
+          let fileSize = u64(program + 32)
+          if start < fileOffset + fileSize && fileOffset < start + length { return false }
+        }
+        return true
+      }
+      for program in stride(from: programs.lowerBound, to: programs.upperBound, by: 56)
+      where u32(program) == 1 && u32(program + 4) == 4 {
+        let fileOffset = u64(program + 8)
+        let virtual = u64(program + 16)
+        guard start >= fileOffset, address >= virtual else { continue }
+        let fileDisplacement = start - fileOffset
+        let virtualDisplacement = address - virtual
+        if fileDisplacement == virtualDisplacement,
+          imageContains(u64(program + 32), fileDisplacement, length),
+          imageContains(u64(program + 40), virtualDisplacement, length)
+        {
+          return true
+        }
+      }
+      return false
+    }
+    guard validDynamicPlacement(symAt, symbols), validDynamicPlacement(strAt, dynamicStrings)
+    else { return false }
     for i in 0..<24 where bytes[symbols.lowerBound + i] != 0 { return false }
+    func sectionName(_ header: Int) -> Range<Int>? {
+      let name = Int(u32(header))
+      guard name < names.count else { return nil }
+      let start = names.lowerBound + name
+      let limit = min(names.upperBound, start + 14)
+      var end = start
+      while end < limit && bytes[end] != 0 { end += 1 }
+      guard end < limit, end != start else { return nil }
+      return start..<end
+    }
     for at in stride(from: symbols.lowerBound + 24, to: symbols.upperBound, by: 24) {
       let name = Int(u32(at))
       let targetIndex = Int(u16(at + 6))
-      guard name < dynamicStrings.count, bytes[at + 4] == 0x12, bytes[at + 5] == 0,
-        targetIndex > 0, targetIndex < count
+      let info = bytes[at + 4]
+      guard name < dynamicStrings.count, bytes[at + 5] == 0,
+        info == 0x12 || info == 0x11, targetIndex > 0, targetIndex < count
       else { return false }
       let target = table.lowerBound + targetIndex * 64
+      let targetType = u32(target + 4)
+      let targetFlags = u64(target + 8)
       let targetAddress = u64(target + 16)
       let targetSize = u64(target + 32)
+      let targetFile = u64(target + 24)
       let value = u64(at + 8)
-      guard u32(target + 4) == 1, u64(target + 8) == 6, value >= targetAddress,
-        imageContains(targetSize, value - targetAddress, u64(at + 16))
+      guard value >= targetAddress,
+        imageContains(targetSize, value - targetAddress, u64(at + 16)),
+        let targetName = sectionName(target)
       else { return false }
+      if info == 0x12 {
+        guard targetType == 1, targetFlags == 6, value & 15 == 0 else { return false }
+        var inExecutableLoad = false
+        for program in stride(from: programs.lowerBound, to: programs.upperBound, by: 56)
+        where u32(program) == 1 && u32(program + 4) == 5 {
+          let fileOffset = u64(program + 8)
+          let virtual = u64(program + 16)
+          guard targetFile >= fileOffset, targetAddress >= virtual else { continue }
+          let fileDisplacement = targetFile - fileOffset
+          let virtualDisplacement = targetAddress - virtual
+          if fileDisplacement == virtualDisplacement,
+            imageContains(u64(program + 32), fileDisplacement, targetSize),
+            imageContains(u64(program + 40), virtualDisplacement, targetSize)
+          {
+            inExecutableLoad = true
+            break
+          }
+        }
+        guard inExecutableLoad else { return false }
+      } else {
+        let readOnly = nameEquals(targetName, ".rodata")
+        let relocated = nameEquals(targetName, ".data.rel.ro")
+        let writable = nameEquals(targetName, ".data")
+        let zeroed = nameEquals(targetName, ".bss")
+        guard (readOnly && targetType == 1 && targetFlags == 2)
+          || (relocated && targetType == 1 && targetFlags == 3)
+          || (writable && targetType == 1 && targetFlags == 3)
+          || (zeroed && targetType == 8 && targetFlags == 3)
+        else { return false }
+        let loadFlags: UInt32 = readOnly ? 4 : 6
+        var inDataLoad = false
+        for program in stride(from: programs.lowerBound, to: programs.upperBound, by: 56)
+        where u32(program) == 1 && u32(program + 4) == loadFlags {
+          let fileOffset = u64(program + 8)
+          let virtual = u64(program + 16)
+          guard targetAddress >= virtual else { continue }
+          let virtualDisplacement = targetAddress - virtual
+          if targetType == 8 {
+            if imageContains(u64(program + 40), virtualDisplacement, targetSize) {
+              inDataLoad = true
+              break
+            }
+          } else {
+            guard targetFile >= fileOffset else { continue }
+            let fileDisplacement = targetFile - fileOffset
+            if fileDisplacement == virtualDisplacement,
+              imageContains(u64(program + 32), fileDisplacement, targetSize),
+              imageContains(u64(program + 40), virtualDisplacement, targetSize)
+            {
+              inDataLoad = true
+              break
+            }
+          }
+        }
+        guard inDataLoad else { return false }
+      }
       let start = dynamicStrings.lowerBound + name
       guard start < dynamicStrings.upperBound - 1, bytes[start] != 0 else { return false }
       var end = start
