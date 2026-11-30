@@ -58,6 +58,11 @@ public final class NetPump {
   /// Loopback-kind interfaces never set it — their frames are validated
   /// entirely in software.
   public var udpChecksumOffload = false
+  /// Interface segmentation-offload consumption: when set, an oversized
+  /// datagram is emitted as one merged frame and the hardware re-segments
+  /// it; when clear, the software train fallback emits per-segment wire
+  /// packets instead. Composition sets this once per worker generation.
+  public var udpSegmentationOffload = false
   /// Fragment reassembly in front of protocol demux. Bounded; expiry rides
   /// the input path and the pump's timer cycle.
   private var reassembler = IpReassembler()!
@@ -1153,8 +1158,58 @@ public final class NetPump {
     _ route: UdpRoute, _ payload: [UInt8], at now: UInt64, background: Bool = false,
     publish: (NetEgress) -> Bool
   ) -> OutputResult {
+    let overhead = route.family == .v4 ? 28 : 48
+    if payload.count + overhead > Int(route.mtu), !payload.isEmpty {
+      // Oversize datagram: hardware re-segmentation when the interface
+      // completes it, per-segment wire packets otherwise. Either way the
+      // datagram is carried — UDP semantics bound sends only at the
+      // 65507-byte protocol limit, not at the link MTU.
+      if udpSegmentationOffload {
+        return sendDatagramMerged(route, payload, overhead: overhead, at: now,
+          background: background, publish: publish)
+      }
+      let segmentSize = Int(route.mtu) - overhead
+      guard case .packets(let packets) = udpSegmentedOutput(route, payload, segmentSize: segmentSize)
+      else { return .tooLarge }
+      for bytes in packets { publishDatagram(route, bytes, at: now, background: background, publish: publish) }
+      // The result carries the final segment as proof of encoding: the
+      // callers contract uses the packet case only as a validity signal.
+      return .packet(packets[packets.count - 1])
+    }
     let result = udpOutput(route, payload, checksumOffload: udpChecksumOffload)
     guard case .packet(let bytes) = result else { return result }
+    publishDatagram(route, bytes, at: now, background: background, publish: publish)
+    return .packet(bytes)
+  }
+
+  /// One merged frame for hardware re-segmentation: a single large UDP
+  /// datagram whose length field covers the whole payload. The frame is
+  /// not yet valid wire traffic — it exceeds the link MTU by design — and
+  /// becomes valid only when the hardware emits per-segment packets. The
+  /// TX ring entry carries the segmentation bit and segment size so the
+  /// driver knows how to split it.
+  private func sendDatagramMerged(
+    _ route: UdpRoute, _ payload: [UInt8], overhead: Int, at now: UInt64,
+    background: Bool, publish: (NetEgress) -> Bool
+  ) -> OutputResult {
+    var mergedRoute = route
+    // The route MTU is a wire limit; a merged frame exists precisely
+    // because hardware restores that limit downstream. The 65507-byte
+    // protocol bound still applies inside udpOutput.
+    mergedRoute = UdpRoute(
+      family: route.family, source: route.source, destination: route.destination,
+      sourcePort: route.sourcePort, destinationPort: route.destinationPort,
+      hops: route.hops, mtu: 65535 + UInt32(overhead), dscp: route.dscp)
+    let result = udpOutput(mergedRoute, payload, checksumOffload: udpChecksumOffload)
+    guard case .packet(let bytes) = result else { return result }
+    publishDatagram(route, bytes, at: now, background: background, publish: publish)
+    return .packet(bytes)
+  }
+
+  private func publishDatagram(
+    _ route: UdpRoute, _ bytes: [UInt8], at now: UInt64, background: Bool,
+    publish: (NetEgress) -> Bool
+  ) {
     let flow = flowKey(
       family: route.family, source: route.source, destination: route.destination,
       sourcePort: route.sourcePort, destinationPort: route.destinationPort,
@@ -1167,7 +1222,6 @@ public final class NetPump {
     // loss, so the encoded packet stands as the result either way.
     _ = publish(
       NetEgress(connection: 0, bytes: bytes, notBefore: notBefore, flow: flow, background: background))
-    return .packet(bytes)
   }
 
   /// Segmented UDP egress for payloads beyond one MTU: the software

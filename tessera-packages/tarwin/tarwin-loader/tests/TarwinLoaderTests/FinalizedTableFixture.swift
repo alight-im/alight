@@ -1,3 +1,5 @@
+@testable import TarwinLoader
+
 func addFinalizedRegistrationSections(
   file: inout [UInt8], programAt: Int, fileOffset: Int, virtualAddress: Int,
   sectionTableAt: Int, namesAt: Int, alignment: UInt64
@@ -48,4 +50,14 @@ func addFinalizedRegistrationSections(
   section(2, indexName, 1, 2, UInt64(virtualAddress + 8), UInt64(fileOffset + 8), 4)
   section(3, frameName, 1, 2, UInt64(virtualAddress + 16), UInt64(fileOffset + 16), 4)
   section(4, stringsName, 3, 0, 0, UInt64(namesAt), UInt64(names.count))
+}
+
+func testImagePlacement(machine: UInt16, span: Int, alignment: UInt64) -> ImagePlacementReservation? {
+  let occupied: [Range<UInt64>] = []
+  return occupied.withUnsafeBufferPointer { buffer in
+    guard let space = ImagePlacementSpace(
+      machine: machine, span: UInt64(span), alignment: alignment, occupied: buffer)
+    else { return nil }
+    return space.reservation(randomWord: space.positions)
+  }
 }

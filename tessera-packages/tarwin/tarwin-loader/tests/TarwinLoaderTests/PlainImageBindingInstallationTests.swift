@@ -90,7 +90,9 @@ final class PlainImageBindingInstallationTests: XCTestCase {
     provider: inout CompositionProvider,
     overlapRollbackWithMemory: Bool = false,
     install: Bool = false,
-    fileOverride: [UInt8]? = nil
+    fileOverride: [UInt8]? = nil,
+    shortProtectionOutput: Bool = false,
+    placementOverride: ImagePlacementReservation? = nil
   ) -> Bool {
     let file = fileOverride ?? compositionFile()
     let section = CompositionRecords(tlsSymbol: install ? 0 : 128).serialized()
@@ -135,15 +137,35 @@ final class PlainImageBindingInstallationTests: XCTestCase {
                           let reservation = reserveInitialImageTLS(
                             image, file: fileBytes, layout: &layout)
                         else { return false }
-                        guard let tables = installPlainImageWithBindings(
-                          image, directory: directory, file: fileBytes, section: sectionBytes,
-                          memory: memoryBytes, imageBase: 0x1000, machine: machine,
-                          importAddresses: importBuffer, runtimeBindings: runtimeBuffer,
-                          trustedFeatures: trustedBytes, tls: reservation,
-                          dispatchScratch: dispatchBytes, featureScratch: featureBytes,
-                          rollback: rollbackBytes, provider: &provider)
-                        else { return false }
-                        return tables.trap?.count == 0 && tables.unwindIndex != nil
+                        var protectionSharing = [UInt8](repeating: 0, count: memoryBytes.count / 4096)
+                        var protectionRelro = [UInt8](repeating: 0, count: memoryBytes.count / 4096)
+                        var protectionCoverage = [UInt16](repeating: 0, count: memoryBytes.count / 4096)
+                        var protectionOutput = [UInt8](
+                          repeating: 0,
+                          count: memoryBytes.count / 4096 - (shortProtectionOutput ? 1 : 0))
+                        return protectionSharing.withUnsafeMutableBufferPointer { sharingBuffer in
+                          protectionRelro.withUnsafeMutableBufferPointer { relroBuffer in
+                            protectionCoverage.withUnsafeMutableBufferPointer { coverageBuffer in
+                              protectionOutput.withUnsafeMutableBufferPointer { outputBuffer in
+                                let protection = ImageProtectionPlanBuffers(
+                                  sharingPlan: sharingBuffer, relroPlan: relroBuffer,
+                                  coverage: coverageBuffer, output: outputBuffer)
+                                guard let placement = placementOverride ?? testImagePlacement(
+                                  machine: machine, span: memoryBytes.count, alignment: 4096),
+                                  let tables = installPlainImageWithBindings(
+                                    image, directory: directory, file: fileBytes, section: sectionBytes,
+                                    memory: memoryBytes, placement: placement, machine: machine,
+                                    importAddresses: importBuffer, runtimeBindings: runtimeBuffer,
+                                    trustedFeatures: trustedBytes, tls: reservation,
+                                    dispatchScratch: dispatchBytes, featureScratch: featureBytes,
+                                    rollback: rollbackBytes, protection: protection, provider: &provider)
+                                else { return false }
+                                XCTAssertEqual(Array(outputBuffer), [11, 9])
+                                return tables.trap?.count == 0 && tables.unwindIndex != nil
+                              }
+                            }
+                          }
+                        }
                       }
                       return applyPlainImageBindings(
                         image, directory: directory, file: fileBytes, section: sectionBytes,
@@ -233,13 +255,33 @@ final class PlainImageBindingInstallationTests: XCTestCase {
     var provider = CompositionProvider()
     XCTAssertTrue(run(
       memory: &memory, provider: &provider, install: true, fileOverride: installableFile()))
-    XCTAssertEqual(compositionWord(memory, 8), 0x1010)
-    XCTAssertEqual(compositionWord(memory, 16), 0x1020)
+    XCTAssertEqual(compositionWord(memory, 8), 0x1_0000_0010)
+    XCTAssertEqual(compositionWord(memory, 16), 0x1_0000_0020)
     XCTAssertEqual(compositionWord(memory, 24), 0x5000)
     XCTAssertEqual(compositionWord(memory, 32), 0x6000)
-    XCTAssertEqual(compositionWord(memory, 40), 0x1040)
+    XCTAssertEqual(compositionWord(memory, 40), 0x1_0000_0040)
     XCTAssertEqual(compositionWord(memory, 48), UInt64(bitPattern: -8))
     XCTAssertEqual(memory[96], 0xa5)
+  }
+
+  func testMismatchedPlacementMachineFailsBeforeStaging() throws {
+    let badPlacement = try XCTUnwrap(testImagePlacement(
+      machine: ElfMachine.rv64, span: 8192, alignment: 4096))
+    var memory = [UInt8](repeating: 0xcc, count: 8192)
+    var provider = CompositionProvider()
+    XCTAssertFalse(run(
+      memory: &memory, provider: &provider, install: true, fileOverride: installableFile(),
+      placementOverride: badPlacement))
+    XCTAssertEqual(memory, [UInt8](repeating: 0xcc, count: 8192))
+  }
+
+  func testShortProtectionOutputFailsBeforeStaging() {
+    var memory = [UInt8](repeating: 0xcc, count: 8192)
+    var provider = CompositionProvider()
+    XCTAssertFalse(run(
+      memory: &memory, provider: &provider, install: true, fileOverride: installableFile(),
+      shortProtectionOutput: true))
+    XCTAssertEqual(memory, [UInt8](repeating: 0xcc, count: 8192))
   }
 
   func testFailedFullPlainInstallationLeavesOnlyStagedBytes() {

@@ -1569,12 +1569,24 @@ public final class NetWorker {
     // completes checksums in hardware. A full-checksummed frame must never
     // carry the bit — hardware would finalize an already-correct sum.
     var offloads: UInt32 = 0
-    if pump.udpChecksumOffload, egress.bytes.count >= 20 {
+    var segmentSize: UInt32 = 0
+    if egress.bytes.count >= 20 {
       let v4 = egress.bytes[0] == 0x45
       let proto = v4 ? egress.bytes[9] : egress.bytes[6]
-      if proto == 17 { offloads = 1 }
+      if proto == 17 {
+        if pump.udpChecksumOffload { offloads |= 1 }
+        // Segmentation marking is exact for the same reason as checksum:
+        // only the merged-encode path produces a UDP frame beyond the link
+        // MTU in this composition, and it exists only when the interface
+        // re-segments in hardware. Software-split trains never exceed it.
+        let mtu = v4 ? 1500 : 1500
+        if pump.udpSegmentationOffload, egress.bytes.count > mtu {
+          offloads |= 4
+          segmentSize = UInt32(mtu - (v4 ? 28 : 48))
+        }
+      }
     }
-    if let bridge { return bridge.publish(egress, offloads: offloads) }
+    if let bridge { return bridge.publish(egress, offloads: offloads, segmentSize: segmentSize) }
     driverQueue.append(egress)
     return true
   }

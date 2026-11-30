@@ -164,6 +164,36 @@ private func armBindingStorageIsValid(
   return false
 }
 
+private func armProtectionStorageIsValid(
+  file: UnsafeRawBufferPointer, section: UnsafeRawBufferPointer,
+  memory: UnsafeMutableRawBufferPointer,
+  importAddresses: UnsafeBufferPointer<UInt64>,
+  runtimeBindings: UnsafeBufferPointer<ResolvedArmRuntimeBinding>,
+  trustedFeatures: UnsafeRawBufferPointer,
+  scratch: UnsafeMutableRawBufferPointer,
+  rollback: UnsafeMutableRawBufferPointer,
+  protection: ImageProtectionPlanBuffers
+) -> Bool {
+  let memoryExtent = armMutableExtent(memory)
+  let scratchExtent = armMutableExtent(scratch)
+  let rollbackExtent = armMutableExtent(rollback)
+  let fileExtent = armRawExtent(file)
+  let sectionExtent = armRawExtent(section)
+  let importExtent = armTypedInputExtent(importAddresses)
+  let runtimeExtent = armTypedInputExtent(runtimeBindings)
+  let trustedExtent = armRawExtent(trustedFeatures)
+  func separateFromImageState(_ extent: Range<UInt>?) -> Bool {
+    armSeparate(extent, memoryExtent) && armSeparate(extent, scratchExtent)
+      && armSeparate(extent, rollbackExtent) && armSeparate(extent, fileExtent)
+      && armSeparate(extent, sectionExtent) && armSeparate(extent, importExtent)
+      && armSeparate(extent, runtimeExtent) && armSeparate(extent, trustedExtent)
+  }
+  return separateFromImageState(armTypedInputExtent(UnsafeBufferPointer(protection.sharingPlan)))
+    && separateFromImageState(armTypedInputExtent(UnsafeBufferPointer(protection.relroPlan)))
+    && separateFromImageState(armTypedInputExtent(UnsafeBufferPointer(protection.coverage)))
+    && separateFromImageState(armTypedInputExtent(UnsafeBufferPointer(protection.output)))
+}
+
 /// Stage PT_LOAD bytes, then apply every AArch64 binding table.
 ///
 /// This is the complete relocation/binding portion of section 7.2 for an
@@ -181,19 +211,26 @@ private func armBindingStorageIsValid(
 /// A finalized user image must carry `.tirtrap` and paired unwind tables. They
 /// are validated before staging and returned for the process owner to register
 /// with the final load bias. Nil means installation failed or required tables
-/// are absent or malformed.
+/// are absent or malformed. `protection.output` is valid only after a non-nil
+/// return and describes the permissions the mapping owner must apply after all
+/// loader writes and copy-on-write setup.
 @unsafe public func installArmImageWithBindings<S: StoragePointerSigner, P: CPUFeatureByteProvider>(
   _ image: InspectedImage, directory: LoaderDirectory,
   file: UnsafeRawBufferPointer, section: UnsafeRawBufferPointer,
-  memory: UnsafeMutableRawBufferPointer, imageBase: UInt64,
+  memory: UnsafeMutableRawBufferPointer, placement: ImagePlacementReservation,
   importAddresses: UnsafeBufferPointer<UInt64>,
   runtimeBindings: UnsafeBufferPointer<ResolvedArmRuntimeBinding>,
   trustedFeatures: UnsafeRawBufferPointer, tls: ImageTLSReservation,
   scratch: UnsafeMutableRawBufferPointer,
   rollback: UnsafeMutableRawBufferPointer,
+  protection: ImageProtectionPlanBuffers,
   signer: inout S, provider: inout P
 ) -> ImageExceptionTables? {
-  guard let required = armImageBindingScratchByteCount(directory),
+  let imageBase = placement.range.lowerBound
+  guard imagePlacementReservationMatches(
+    placement, image: image, file: file, machine: ElfMachine.aarch64,
+    reservationBytes: memory.count),
+    let required = armImageBindingScratchByteCount(directory),
     armBindingStorageIsValid(
       image, file: file, section: section, memory: memory,
       importAddresses: importAddresses, runtimeBindings: runtimeBindings,
@@ -201,6 +238,14 @@ private func armBindingStorageIsValid(
       requiredScratch: required),
     imageTLSReservationMatches(tls, image: image, file: file),
     directory[.tls].count == 0 || tls.hasTemplate,
+    armProtectionStorageIsValid(
+      file: file, section: section, memory: memory, importAddresses: importAddresses,
+      runtimeBindings: runtimeBindings, trustedFeatures: trustedFeatures,
+      scratch: scratch, rollback: rollback, protection: protection),
+    planImageLoadProtections(
+      image, file: file, machine: ElfMachine.aarch64, reservationBytes: memory.count,
+      sharingPlan: protection.sharingPlan, relroPlan: protection.relroPlan,
+      coverage: protection.coverage, output: protection.output),
     let tables = inspectImageExceptionTables(image, file: file, machine: ElfMachine.aarch64),
     tables.trap != nil, tables.unwindIndex != nil,
     installImageSegments(image, file: file, memory: memory),
