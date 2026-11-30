@@ -354,6 +354,47 @@ final class RevocationRouterTests: XCTestCase {
     }
   }
 
+  func testEdgeCoordinatorMissingObjectAndAccountingMismatchAreFailClosedEvidence() {
+    withRevocationRouter { router in
+      withRouterTestRevocationSet { set in
+        guard case .armed = ObjectRevocationAdmissionCoordinator.begin(
+          router: router, objectKoid: 501, operations: set,
+          operation: 1, handleOwner: 77, handle: 100, key: 1, argument: 0,
+          portToken: 900, requiredRights: TarwinRights.read,
+          admissionValid: { true })
+        else { return XCTFail("missing-object admission refused") }
+        var sink = CompletionListSink()
+        let missing = ObjectRevocationEdgeCoordinator.close(
+          router: router, owner: 77, handle: 100,
+          withOperations: { _, _, _ in nil },
+          sink: &sink)
+        XCTAssertEqual(missing, .objectMissing)
+        XCTAssertEqual(router.activeRouteCount, 1)
+        XCTAssertEqual(router.activeOperationCount, 1)
+        XCTAssertEqual(set.armedCount(), 1)
+      }
+    }
+
+    withRevocationRouter { router in
+      withRouterTestRevocationSet { set in
+        XCTAssertEqual(
+          router.begin(owner: 77, handle: 100, objectKoid: 501),
+          .admitted(inserted: true, activeOperations: 1))
+        var sink = CompletionListSink()
+        let mismatch = ObjectRevocationEdgeCoordinator.close(
+          router: router, owner: 77, handle: 100,
+          withOperations: { koid, operationSink, body in
+            guard koid == 501 else { return nil }
+            return body(set, &operationSink)
+          },
+          sink: &sink)
+        XCTAssertEqual(mismatch, .inconsistent(objectKoid: 501, cancelled: 0))
+        XCTAssertEqual(router.activeRouteCount, 0)
+        XCTAssertEqual(router.activeOperationCount, 0)
+      }
+    }
+  }
+
   func testHashCollisionsRemainExactAndCapacityFailsClosed() {
     withRevocationRouter(capacity: 2, buckets: 1) { router in
       XCTAssertEqual(
