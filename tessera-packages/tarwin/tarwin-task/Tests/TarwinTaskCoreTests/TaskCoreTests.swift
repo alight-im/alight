@@ -109,6 +109,7 @@ private func withJobTable(_ body: (inout JobTable) throws -> Void) throws {
     processKeysInstalled: true, guardedControlStack: true)!
   #expect(aarch64.generalRegisters[0] == 55)
   for i in 1..<31 { #expect(aarch64.generalRegisters[i] == 0) }
+  #expect(aarch64.zeroedFloatingPointAndVectorState)
   #expect(AArch64FirstEntryFrame(
     entry: 0x1000, channel: 0, stack: 0x2000, tcb: 0x3000,
     processKeysInstalled: true, guardedControlStack: true) == nil)

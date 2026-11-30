@@ -33,6 +33,7 @@ public enum FirstEntryValidation: Equatable, Sendable {
 public struct AArch64FirstEntryFrame: Equatable, Sendable {
   public let entry, channel, stack, tcb: UInt64
   public let generalRegisters: InlineArray<31, UInt64>
+  public let zeroedFloatingPointAndVectorState = true
 
   public static func == (lhs: Self, rhs: Self) -> Bool {
     guard lhs.entry == rhs.entry, lhs.channel == rhs.channel, lhs.stack == rhs.stack,
