@@ -133,13 +133,51 @@ public struct DeadlineClusterLedger: ~Copyable {
     return true
   }
 
+  /// Whether release would succeed, without changing anything. Teardown
+  /// composition preflights this so queue state and ledger state cannot be
+  /// half-separated under the scheduler composition lock.
+  public func canRelease(_ request: UInt64, from cluster: UInt32) -> Bool {
+    guard request != 0, let i = index(of: cluster) else { return false }
+    return slots[i].usedPpb >= request
+  }
+
   /// Exact release of a previously admitted reservation. Releasing more than
   /// the cluster holds fails closed without a partial decrement.
   @discardableResult
   public mutating func release(_ request: UInt64, from cluster: UInt32) -> Bool {
-    guard request != 0, let i = index(of: cluster), slots[i].usedPpb >= request
-    else { return false }
+    guard canRelease(request, from: cluster), let i = index(of: cluster) else { return false }
     slots[i].usedPpb -= request
+    return true
+  }
+
+  /// Whether replacement would succeed after subtracting the old reservation.
+  /// `jobUsedPpb` excludes the reservation being replaced, matching run-queue
+  /// reclassification.
+  public func canReplace(
+    _ old: UInt64, with request: UInt64, in cluster: UInt32,
+    jobUsedPpb: UInt64, jobLimitPpb: UInt64, entitled: Bool
+  ) -> Bool {
+    guard let i = index(of: cluster), slots[i].usedPpb >= old else { return false }
+    let netUsed = slots[i].usedPpb - old
+    return canAdmit(
+      request, netUsed, slots[i].capacityPpb,
+      jobUsedPpb: jobUsedPpb, jobLimitPpb: jobLimitPpb, entitled: entitled)
+  }
+
+  /// Replace one admitted reservation atomically in cluster accounting. The
+  /// job inputs exclude the old reservation; migration inside one cluster is
+  /// not a replacement and uses move instead.
+  @discardableResult
+  public mutating func replace(
+    _ old: UInt64, with request: UInt64, in cluster: UInt32,
+    jobUsedPpb: UInt64, jobLimitPpb: UInt64, entitled: Bool
+  ) -> Bool {
+    guard canReplace(
+      old, with: request, in: cluster,
+      jobUsedPpb: jobUsedPpb, jobLimitPpb: jobLimitPpb, entitled: entitled),
+      let i = index(of: cluster)
+    else { return false }
+    slots[i].usedPpb = slots[i].usedPpb - old + request
     return true
   }
 
