@@ -19,8 +19,10 @@ within each section.
    replies subject to the anti-smurf rules. The composition ping client
    exists: paced echo-request emission with composition-authorized tuples,
    reply matching against the outstanding registry with round-trip timing,
-   and bounded timeout sweep. The remaining absent piece is Raw/ICMP
-   endpoint objects; the kernel packet mechanism itself is integrated.
+   and bounded timeout sweep. Raw/ICMP endpoint objects can now be created
+   only with the raw entitlement and carry correct protocol metadata, but
+   bind and packet I/O remain deliberately Unsupported until their semantics
+   are fixed; the kernel packet mechanism itself is integrated.
 2. ~~Urgent data~~ FIXED this pass, pending spec confirmation of the
    semantic: RFC 9293 urgent-pointer processing with in-stream delivery (the
    only consistent reading — LibTessera §15 exposes no out-of-band surface).

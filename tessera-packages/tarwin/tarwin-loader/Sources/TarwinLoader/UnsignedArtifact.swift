@@ -269,7 +269,8 @@ func validatedMetadata(
       r.u32(g + 8) == count,
       bytes[g + 4] == bytes[train.lowerBound + 3],
       bytes[g + 5] == bytes[train.lowerBound + 4],
-      bytes[g + 6] == bytes[train.lowerBound + 5]
+      bytes[g + 6] == bytes[train.lowerBound + 5],
+      count != 0 || (r.u32(g + 12) == 0 && gpu.count == 16)
     else { return nil }
   }
   let pId = id.lowerBound
