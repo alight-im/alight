@@ -286,6 +286,7 @@ private func validateOneCertificateChain(
   var currentBuffer = workB
   var leafCount = 0
   var index = 0
+  var nonSelfIssuedCABelow = 0
   var lastIssuer: Range<Int>?
   var lastSubject: Range<Int>?
   var lastSignature: ChainSignatureAlgorithm?
@@ -299,6 +300,9 @@ private func validateOneCertificateChain(
     else { return nil }
     let decoded = UnsafeRawBufferPointer(rebasing: currentBuffer[0..<decodedCount])
     guard let certificate = X509Certificate(decoded),
+      certificatePurposeAllows(
+        decoded, certificate: certificate, leaf: index == 0,
+        caCertificatesBelow: nonSelfIssuedCABelow),
       let signature = chainSignatureAlgorithm(decoded, encoded: certificate.signatureAlgorithm),
       let key = chainPublicKey(decoded, certificate: certificate)
     else { return nil }
@@ -333,6 +337,9 @@ private func validateOneCertificateChain(
         issuerCertificate: decoded,
         issuerKey: key)
       guard verify(obligation) else { return nil }
+    }
+    if index != 0, !derBytesEqual(decoded, certificate.issuer, certificate.subject) {
+      nonSelfIssuedCABelow += 1
     }
     previousIssuer = certificate.issuer
     previousSignature = signature

@@ -71,6 +71,7 @@ public struct X509Certificate {
   public let notAfter: Range<Int>
   public let publicKeyAlgorithm: Range<Int>
   public let publicKey: Range<Int>
+  public let extensions: Range<Int>?
 
   public init?(_ bytes: UnsafeRawBufferPointer) {
     func element(at pos: Int) -> (DERElement, Int)? {
@@ -130,6 +131,7 @@ public struct X509Certificate {
     // Optional issuer/subject unique identifiers and extensions have a fixed
     // order in TBSCertificate. Reject trailing or out-of-order fields.
     var sawIssuerUnique = false, sawSubjectUnique = false
+    var extensionRange: Range<Int>?
     while pos < tbsElement.content.upperBound {
       guard let (item, next) = element(at: pos) else { return nil }
       if item.tag == 0x81 {
@@ -139,7 +141,10 @@ public struct X509Certificate {
         guard !sawSubjectUnique else { return nil }
         sawSubjectUnique = true
       } else if item.tag == 0xa3 {
-        guard next == tbsElement.content.upperBound else { return nil }
+        guard next == tbsElement.content.upperBound,
+          let sequence = exactlyOneChild(item, 0x30), !sequence.content.isEmpty
+        else { return nil }
+        extensionRange = sequence.encoded
       } else {
         return nil
       }
@@ -157,6 +162,7 @@ public struct X509Certificate {
     self.notAfter = notAfter.content
     publicKeyAlgorithm = keyAlgorithm.encoded
     publicKey = keyBits.content.lowerBound + 1..<keyBits.content.upperBound
+    extensions = extensionRange
   }
 }
 

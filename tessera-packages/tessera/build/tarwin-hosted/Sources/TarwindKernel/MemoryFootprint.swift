@@ -415,6 +415,24 @@ extension KernelState {
     return totals
   }
 
+  /// An occupied scheduler slot belongs to the process executing the
+  /// registered thread, exactly like `ThreadExecution` storage. The slot is
+  /// occupied from scheduler create until remove no matter how the thread
+  /// migrates, sleeps or loses realtime admission; sleeping or migrating
+  /// state does not release the storage. Slots for threads without a live
+  /// executing process are external.
+  func schedulerSlotMetadataFootprints() -> [TarwindProcessID: UInt64] {
+    var totals: [TarwindProcessID: UInt64] = [:]
+    schedulerHeart.cpu.forEachOccupiedSlot { thread in
+      guard let registration = threadObjects[thread], processes[registration.process] != nil
+      else { return }
+      var total = totals[registration.process] ?? 0
+      addFootprintBytes(UInt64(BootstrapCPU.slotStorageBytes), to: &total)
+      totals[registration.process] = total
+    }
+    return totals
+  }
+
   /// Active wait-donation edge storage belongs to the process executing the
   /// waiting thread. The donation target may live in another process, but it
   /// neither allocates nor controls the waiter-side edge slot.
@@ -517,6 +535,11 @@ extension KernelState {
       totals[process] = total
     }
     for (process, bytes) in operationTimeoutMetadataFootprints() {
+      var total = totals[process] ?? 0
+      addFootprintBytes(bytes, to: &total)
+      totals[process] = total
+    }
+    for (process, bytes) in schedulerSlotMetadataFootprints() {
       var total = totals[process] ?? 0
       addFootprintBytes(bytes, to: &total)
       totals[process] = total
