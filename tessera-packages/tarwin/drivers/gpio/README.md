@@ -81,8 +81,8 @@ on `PATH` (or named by `TARWIN_QEMU_AARCH64`).
 
 - Other controllers (Intel and AMD pad controllers, I2C expanders), pin
   multiplexing, pull resistors, debounce and wake configuration.
-- A conformer of `PL061Environment` or `DesignWareGPIOEnvironment`, and the manager code that builds a
-  `GPIOScopedLine` from a node's GPIO resource: the driver runtime does
-  not exist yet.
+- A conformer of `PL061Environment` or `DesignWareGPIOEnvironment`, and the
+  driver runtime that calls `drivers/platform`'s `PlatformGPIORegistry` while
+  answering `connect`: that runtime does not exist yet.
 - Real hardware: nothing has run on a physical PL061 or DesignWare
   controller.

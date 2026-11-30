@@ -29,6 +29,7 @@ private struct RawNode {
   var interruptsExtended: [UInt8] = []
   var interruptParent: UInt32?
   var interruptCells: UInt32?
+  var gpioController = false
   var interruptMap: [UInt8]?
   var interruptMapMask: [UInt8]?
   var phandle: UInt32?
@@ -246,6 +247,7 @@ public func deviceTreePlatformNodes(_ blob: [UInt8]) -> Result<[PlatformNode], D
       case "interrupts-extended": nodes[current].interruptsExtended = value
       case "interrupt-parent": nodes[current].interruptParent = cell()
       case "#interrupt-cells": nodes[current].interruptCells = cell()
+      case "gpio-controller": nodes[current].gpioController = true
       case "interrupt-map": nodes[current].interruptMap = value
       case "interrupt-map-mask": nodes[current].interruptMapMask = value
       case "phandle", "linux,phandle": nodes[current].phandle = cell()
@@ -448,7 +450,7 @@ public func deviceTreePlatformNodes(_ blob: [UInt8]) -> Result<[PlatformNode], D
   /// row resolves to nothing rather than being given to the wrong parent.
   func resolvedInterrupt(
     child index: Int, parent handle: UInt32, specifier: [UInt32]
-  ) -> (parent: UInt32, cells: [UInt32])? {
+  ) -> (parent: UInt32, node: Int, cells: [UInt32])? {
     guard var parent = nodeByHandle[handle] else { return nil }
     var unitAddress = interruptUnitAddress(index)
     var cells = specifier
@@ -466,7 +468,28 @@ public func deviceTreePlatformNodes(_ blob: [UInt8]) -> Result<[PlatformNode], D
       cells = entry.parentSpecifier
     }
     guard let final = nodes[parent].phandle else { return nil }
-    return (final, cells)
+    return (final, parent, cells)
+  }
+
+  /// The GPIO interrupt form of a standard two-cell specifier, when the
+  /// controller it reaches is a GPIO controller. Anything else stays the
+  /// controller-domain interrupt evidence it was.
+  func gpioInterrupt(parent handle: UInt32, cells: [UInt32]) -> PlatformResource? {
+    guard let controller = nodeByHandle[handle], nodes[controller].gpioController,
+      cells.count == 2, cells[0] <= UInt32(UInt16.max)
+    else { return nil }
+    let trigger: PlatformInterruptTrigger
+    let activeLow: Bool
+    switch cells[1] {
+    case 1: (trigger, activeLow) = (.edge, false)
+    case 2: (trigger, activeLow) = (.edge, true)
+    case 4: (trigger, activeLow) = (.level, false)
+    case 8: (trigger, activeLow) = (.level, true)
+    default: return nil
+    }
+    return .gpioInterrupt(
+      controller: nodes[controller].path, pin: UInt16(cells[0]), trigger: trigger,
+      activeLow: activeLow, shared: false)
   }
 
   /// Carries a child-bus address of `bus`'s children up to the root.
@@ -568,7 +591,9 @@ public func deviceTreePlatformNodes(_ blob: [UInt8]) -> Result<[PlatformNode], D
         else { break }
         let specifier = Array(extended[entry + 1..<entry + 1 + Int(count)])
         if let resolved = resolvedInterrupt(child: index, parent: extended[entry], specifier: specifier) {
-          resources.append(.interruptCells(parent: resolved.parent, cells: resolved.cells))
+          resources.append(
+            gpioInterrupt(parent: resolved.parent, cells: resolved.cells)
+              ?? .interruptCells(parent: resolved.parent, cells: resolved.cells))
         }
         entry += 1 + Int(count)
       }
@@ -597,7 +622,9 @@ public func deviceTreePlatformNodes(_ blob: [UInt8]) -> Result<[PlatformNode], D
         while entry < specifiers.count, resources.count < PlatformLimits.resources {
           let specifier = Array(specifiers[entry..<entry + Int(count)])
           if let resolved = resolvedInterrupt(child: index, parent: handle, specifier: specifier) {
-            resources.append(.interruptCells(parent: resolved.parent, cells: resolved.cells))
+            resources.append(
+              gpioInterrupt(parent: resolved.parent, cells: resolved.cells)
+                ?? .interruptCells(parent: resolved.parent, cells: resolved.cells))
           }
           entry += Int(count)
         }

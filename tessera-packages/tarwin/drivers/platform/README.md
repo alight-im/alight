@@ -13,6 +13,7 @@ with `dt.*` or `acpi.*` properties and the resources each device was given.
 | `acpiResources` | Decodes a resource template into memory blocks, port blocks, interrupts, I2C, SPI and UART serial-bus connections (`I2cSerialBus`, `SpiSerialBus`, `UartSerialBus`) and interrupts that are a GPIO controller's pin (`GpioInt`) |
 | `acpiDeviceProperties` | Decodes the Device Properties pairs of `_DSD` into ordered typed values, keeping key bytes and namespace references exact while leaving other well-formed device-data UUIDs to their owners |
 | `designWareGPIODescription(acpi:controller:)` | Reads a DesignWare GPIO controller's port indexes and widths from the `_DSD` device properties of its child devices, including children too data-like to become platform nodes themselves |
+| `PlatformGPIORegistry` | Joins a consumer node's GPIO interrupt resource to the controller's registry node and validates the scoped line a manager hands back; device-tree interrupts resolved to a GPIO controller are carried in the same `gpioInterrupt` form as ACPI `GpioInt` |
 | `platformInventory` | Composes either source into a `PlatformInventory`, indexed by path, parent and identity |
 
 A node's identities are ordered most specific first (each `compatible`
