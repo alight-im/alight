@@ -28,6 +28,14 @@ final class UserSpaceBox {
     mappingsBuf = mappings
     reservationsBuf = reservations
   }
+  /// Exact fixed address-space decision storage allocated for the process.
+  /// The hosted harness has no guest page tables; these records are still
+  /// real kernel metadata owned by the process for its whole lifetime.
+  var decisionStorageBytes: UInt64 {
+    UInt64(MemoryLayout<UserAddressSpace>.stride)
+      + UInt64(mappingsBuf.count) * UInt64(MemoryLayout<MappingRecord>.stride)
+      + UInt64(reservationsBuf.count) * UInt64(MemoryLayout<ReservationRecord>.stride)
+  }
   deinit {
     space.deinitialize(count: 1)
     space.deallocate()

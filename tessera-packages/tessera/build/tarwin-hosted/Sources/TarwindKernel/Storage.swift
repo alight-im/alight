@@ -83,6 +83,7 @@ final class KernelProcess {
     let cells = arena.uninitialized(HandleCell.self, count: 256)
     self.cells = cells
     let threadSlots = arena.initialized(ThreadSlot(), count: 256)
+    self.threadSlots = threadSlots
     guard let lifecycle = ProcessExecution(
       header: UnsafePointer(processHeader), job: job, tree: tree,
       slots: threadSlots, cells: cells, salt: salt,
@@ -91,11 +92,18 @@ final class KernelProcess {
     execution = arena.store(consume lifecycle)
   }
   private let cells: UnsafeMutableBufferPointer<HandleCell>
+  private let threadSlots: UnsafeMutableBufferPointer<ThreadSlot>
   /// Exact fixed handle-table storage allocated for this process. The hosted
   /// composition preallocates the table at process creation, so every slot's
   /// storage is kernel memory whether or not a handle currently occupies it.
   var handleTableStorageBytes: UInt64 {
     UInt64(cells.count) * UInt64(MemoryLayout<HandleCell>.stride)
+  }
+  /// Fixed process execution and thread-table storage. Like the handle table,
+  /// this storage is allocated with the process and cannot move or shrink.
+  var executionMetadataStorageBytes: UInt64 {
+    UInt64(threadSlots.count) * UInt64(MemoryLayout<ThreadSlot>.stride)
+      + UInt64(MemoryLayout<ProcessExecution>.stride)
   }
   deinit { cells.deinitialize() }
   func withHandles<R>(_ tree: borrowing JobTree, _ body: (inout HandleTable) -> R) -> R? {
