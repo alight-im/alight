@@ -88,6 +88,24 @@ public enum EarlyBootCompositionFailure: Error, Equatable {
   /// The unchanged failure evidence of mailbox binding against the
   /// immutable handoff memory map and caller-pinned physical memory.
   case wakeupMailboxBinding(X64WakeupMailboxBindingFailure)
+  /// The composition's one secondary-startup drive attempt is already
+  /// consumed. Consumption happens before the first machine-visible
+  /// doorbell and is never reset, whether the drive completed or failed:
+  /// a second attempt could start the same processor twice, because an
+  /// architecture transaction failure does not prove its doorbell never
+  /// reached the machine.
+  case secondaryStartupAlreadyDriven
+}
+
+/// The exact reason the composition's secondary-startup drive cannot
+/// complete. Composition cases are the drive's own precondition and
+/// pre-doorbell validation refusals in the composition's evidence terms;
+/// drive cases are the unchanged terminal evidence of the one-at-a-time
+/// startup drive itself, carrying the architecture transaction's failure.
+public enum SecondaryStartupCompositionFailure<IssueFailure>: Error, Equatable
+where IssueFailure: Error & Equatable {
+  case composition(EarlyBootCompositionFailure)
+  case drive(SecondaryCPUStartupDriveFailure<IssueFailure>)
 }
 
 /// The kernel's early-boot composition: the one machine-reaching sequence
@@ -144,6 +162,13 @@ public struct EarlyBootComposition {
   public private(set) var x64WakeupMailbox: X64WakeupMailboxBinding?
   /// The number of processors publication wrote in immutable firmware order.
   public private(set) var publishedProcessorCount: Int?
+  /// The completion evidence of the composition's secondary-startup drive,
+  /// present once every secondary has completed kernel entry through it.
+  public private(set) var secondaryStartupReport: SecondaryCPUStartupDriveReport?
+  /// Whether the composition's one drive attempt is consumed. Set before
+  /// the first doorbell the drive issues and never cleared, so a terminal
+  /// drive failure cannot be retried into a double processor start.
+  private var startupDriveConsumed = false
   /// The established heap layout, present once the heap is established.
   public private(set) var heapLayout: KernelHeapLayout?
 
@@ -364,55 +389,8 @@ public struct EarlyBootComposition {
     guard publishedProcessorCount == nil else {
       return .failure(.ordering(.processorPopulationAlreadyPublished))
     }
-    let inventory: UnsafeBufferPointer<FirmwareProcessor>
-    let inventoryFamily: ProcessorFamily
-    switch controller.family {
-    case .x64:
-      guard let info = bootInfo, info.rsdp != 0 else {
-        return .failure(.processorInventoryAbsentInHandoff)
-      }
-      guard let acpiInventory = acpiProcessorInventory,
-        let acpiFamily = acpiProcessorInventoryFamily
-      else { return .failure(.processorInventoryNotAdmitted) }
-      if controller.transport == .x64AcpiWakeupMailbox, x64WakeupMailbox == nil {
-        return .failure(.wakeupMailboxNotAdmitted)
-      }
-      inventory = acpiInventory
-      inventoryFamily = acpiFamily
-    case .arm64, .rv64:
-      guard let info = bootInfo else { return .failure(.ordering(.handoffNotAdmitted)) }
-      if info.deviceTree != 0 {
-        guard let treeInventory = deviceTreeProcessorInventory,
-          let treeFamily = deviceTreeProcessorInventoryFamily
-        else { return .failure(.processorInventoryNotAdmitted) }
-        inventory = treeInventory
-        inventoryFamily = treeFamily
-      } else if info.rsdp != 0 {
-        guard let acpiInventory = acpiProcessorInventory,
-          let acpiFamily = acpiProcessorInventoryFamily
-        else { return .failure(.processorInventoryNotAdmitted) }
-        inventory = acpiInventory
-        inventoryFamily = acpiFamily
-      } else {
-        return .failure(.processorInventoryAbsentInHandoff)
-      }
-    }
-    guard inventoryFamily == controller.family else {
-      return .failure(.processorInventoryFamilyMismatch(
-        admitted: inventoryFamily, startup: controller.family))
-    }
-    guard inventory.count == controller.processorCount else {
-      return .failure(
-        .processorInventoryPopulationMismatch(
-          admittedProcessors: inventory.count, startupProcessors: controller.processorCount))
-    }
-    for index in inventory.indices {
-      let processor = inventory[index]
-      guard controller.inventoryEntryMatches(
-        index, hardwareID: processor.hardwareID, acpiUID: processor.acpiUID)
-      else {
-        return .failure(.processorInventoryIdentityMismatch(inventoryIndex: index))
-      }
+    if let refusal = validateStartupControllerAgainstInventory(controller) {
+      return .failure(refusal)
     }
     switch controller.publishKernelEnteredCPUs(into: publication) {
     case .failure(let failure):
@@ -423,6 +401,119 @@ public struct EarlyBootComposition {
       }
       publishedProcessorCount = count
       return .success(count)
+    }
+  }
+
+  /// Compare a startup controller against the composition's admitted
+  /// firmware inventory without changing any state. This is the one
+  /// validation both the secondary-startup drive and publication perform:
+  /// the drive runs it before the first machine-visible doorbell so a
+  /// substituted controller never reaches the machine, and publication runs
+  /// it again because the controller presented there is caller input.
+  private func validateStartupControllerAgainstInventory(
+    _ controller: CPUStartupController
+  ) -> EarlyBootCompositionFailure? {
+    let inventory: UnsafeBufferPointer<FirmwareProcessor>
+    let inventoryFamily: ProcessorFamily
+    switch controller.family {
+    case .x64:
+      guard let info = bootInfo, info.rsdp != 0 else {
+        return .processorInventoryAbsentInHandoff
+      }
+      guard let acpiInventory = acpiProcessorInventory,
+        let acpiFamily = acpiProcessorInventoryFamily
+      else { return .processorInventoryNotAdmitted }
+      if controller.transport == .x64AcpiWakeupMailbox, x64WakeupMailbox == nil {
+        return .wakeupMailboxNotAdmitted
+      }
+      inventory = acpiInventory
+      inventoryFamily = acpiFamily
+    case .arm64, .rv64:
+      guard let info = bootInfo else { return .ordering(.handoffNotAdmitted) }
+      if info.deviceTree != 0 {
+        guard let treeInventory = deviceTreeProcessorInventory,
+          let treeFamily = deviceTreeProcessorInventoryFamily
+        else { return .processorInventoryNotAdmitted }
+        inventory = treeInventory
+        inventoryFamily = treeFamily
+      } else if info.rsdp != 0 {
+        guard let acpiInventory = acpiProcessorInventory,
+          let acpiFamily = acpiProcessorInventoryFamily
+        else { return .processorInventoryNotAdmitted }
+        inventory = acpiInventory
+        inventoryFamily = acpiFamily
+      } else {
+        return .processorInventoryAbsentInHandoff
+      }
+    }
+    guard inventoryFamily == controller.family else {
+      return .processorInventoryFamilyMismatch(
+        admitted: inventoryFamily, startup: controller.family)
+    }
+    guard inventory.count == controller.processorCount else {
+      return .processorInventoryPopulationMismatch(
+        admittedProcessors: inventory.count, startupProcessors: controller.processorCount)
+    }
+    for index in inventory.indices {
+      let processor = inventory[index]
+      guard controller.inventoryEntryMatches(
+        index, hardwareID: processor.hardwareID, acpiUID: processor.acpiUID)
+      else {
+        return .processorInventoryIdentityMismatch(inventoryIndex: index)
+      }
+    }
+    return nil
+  }
+
+  /// Drive every secondary processor of the machine from issuance through
+  /// security evidence and kernel entry, one at a time in immutable
+  /// firmware inventory order. This is the composition's machine-reaching
+  /// startup transition: the controller is validated against the admitted
+  /// firmware inventory before the first doorbell, so a substituted,
+  /// wrong-population or wrong-family controller, and an x64 mailbox
+  /// transport whose mechanism was never admitted, are exact refusal
+  /// evidence that never reaches the machine.
+  ///
+  /// Starting processors is part of the publication path, so the memory
+  /// inventory must be established first: a kernel-entered secondary runs
+  /// in a machine whose inventory already exists. The attempt is consumed
+  /// before the first doorbell and never repeated, whether the drive
+  /// completes or fails, because an architecture transaction failure does
+  /// not prove its doorbell never started the processor. `issue` is the
+  /// architecture transaction for one admitted request; the evidence
+  /// closures are non-destructive polling readers of the per-processor
+  /// publication the boot composition owns, and `now` is monotonic
+  /// nanoseconds on the boot processor.
+  @_semantics("tarwin.context.any")
+  public mutating func driveSecondaryStartup<IssueFailure: Error & Equatable>(
+    controller: inout CPUStartupController,
+    issue: (CPUStartupRequest) -> Result<Void, IssueFailure>,
+    securityEvidence: (CPUStartupRequest) -> CPUStartupSecurityFeatureSet?,
+    kernelEntryEvidence: (CPUStartupRequest) -> Bool,
+    now: () -> UInt64
+  ) -> Result<SecondaryCPUStartupDriveReport, SecondaryStartupCompositionFailure<IssueFailure>> {
+    guard bootInfo != nil else {
+      return .failure(.composition(.ordering(.handoffNotAdmitted)))
+    }
+    guard usableMemoryBytes != nil else {
+      return .failure(.composition(.ordering(.memoryInventoryNotEstablished)))
+    }
+    guard !startupDriveConsumed else {
+      return .failure(.composition(.secondaryStartupAlreadyDriven))
+    }
+    if let refusal = validateStartupControllerAgainstInventory(controller) {
+      return .failure(.composition(refusal))
+    }
+    startupDriveConsumed = true
+    switch driveSecondaryCPUStartup(
+      controller: &controller, issue: issue, securityEvidence: securityEvidence,
+      kernelEntryEvidence: kernelEntryEvidence, now: now)
+    {
+    case .failure(let failure):
+      return .failure(.drive(failure))
+    case .success(let report):
+      secondaryStartupReport = report
+      return .success(report)
     }
   }
 

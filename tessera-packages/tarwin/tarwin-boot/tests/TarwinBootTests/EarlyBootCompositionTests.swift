@@ -1067,3 +1067,194 @@ private func admitCompositionWakeupMailbox(
   }
   #expect(published && composition.publishedProcessorCount == 2)
 }
+
+private enum CompositionDriveIssue: Error, Equatable {
+  case refused
+}
+
+private func establishedComposition(
+  _ fixture: CompositionFixture, scratch: CompositionACPIInventoryScratch
+) throws -> EarlyBootComposition {
+  var composition = EarlyBootComposition()
+  try #require(admitComposition(fixture, into: &composition) == nil)
+  try #require(establishCompositionInventory(fixture, composition: &composition) == nil)
+  try #require(admitCompositionACPIInventory(into: &composition, scratch: scratch) == nil)
+  return composition
+}
+
+private func compositionDrive(
+  _ composition: inout EarlyBootComposition,
+  controller: inout CPUStartupController,
+  securityEvidence: CPUStartupSecurityFeatureSet?? = nil,
+  entryEvidence: Bool = true,
+  issueAccepted: Bool = true,
+  issued: ((UInt64) -> Void)? = nil,
+  tickNanos: UInt64 = 1_000_000_000
+) -> Result<SecondaryCPUStartupDriveReport, SecondaryStartupCompositionFailure<CompositionDriveIssue>> {
+  var tick: UInt64 = 0
+  return composition.driveSecondaryStartup(
+    controller: &controller,
+    issue: { request -> Result<Void, CompositionDriveIssue> in
+      issued?(request.hardwareID)
+      return issueAccepted ? .success(()) : .failure(.refused)
+    },
+    securityEvidence: { _ in securityEvidence ?? CPUStartupSecurityFeatureSet.required(for: .x64) },
+    kernelEntryEvidence: { _ in entryEvidence },
+    now: { defer { tick &+= tickNanos }; return tick })
+}
+
+@Test func compositionDriveStartsTheSecondaryAndPublishesTheMachine() throws {
+  let fixture = compositionFixture(usableRegions: twoUsableRegions())
+  let scratch = CompositionACPIInventoryScratch()
+  var composition = try establishedComposition(fixture, scratch: scratch)
+
+  var states = [UInt8](repeating: 0, count: compositionInventory().count)
+  var publication = blankCompositionPublication(compositionInventory().count)
+  var issuedOrder: [UInt64] = []
+  var report: SecondaryCPUStartupDriveReport?
+  var published = false
+  startupController(compositionInventory(), states: &states) { controller in
+    if case .success(let completed) = compositionDrive(
+      &composition, controller: &controller, issued: { issuedOrder.append($0) })
+    { report = completed }
+    publication.withUnsafeMutableBufferPointer { output in
+      if case .success = composition.publishProcessorPopulation(
+        controller: controller, into: output)
+      { published = true }
+    }
+  }
+  try #require(report != nil)
+  #expect(
+    report?.enteredSecondaryCount == 1 && report?.probeCount == 1
+      && issuedOrder == [22] && composition.secondaryStartupReport == report
+      && published && composition.publishedProcessorCount == 2)
+}
+
+@Test func compositionDriveBeforeTheHandoffIsNamedExactly() throws {
+  var composition = EarlyBootComposition()
+  var states = [UInt8](repeating: 0, count: compositionInventory().count)
+  var failure: SecondaryStartupCompositionFailure<CompositionDriveIssue>?
+  startupController(compositionInventory(), states: &states) { controller in
+    if case .failure(let exact) = compositionDrive(&composition, controller: &controller) {
+      failure = exact
+    }
+  }
+  #expect(failure == .composition(.ordering(.handoffNotAdmitted)))
+}
+
+@Test func compositionDriveBeforeTheInventoryIsNamedExactly() throws {
+  let fixture = compositionFixture(usableRegions: twoUsableRegions())
+  var composition = EarlyBootComposition()
+  try #require(admitComposition(fixture, into: &composition) == nil)
+  var states = [UInt8](repeating: 0, count: compositionInventory().count)
+  var failure: SecondaryStartupCompositionFailure<CompositionDriveIssue>?
+  startupController(compositionInventory(), states: &states) { controller in
+    if case .failure(let exact) = compositionDrive(&composition, controller: &controller) {
+      failure = exact
+    }
+  }
+  #expect(failure == .composition(.ordering(.memoryInventoryNotEstablished)))
+}
+
+@Test func compositionDriveWithoutTheAdmittedInventoryIsNamedExactly() throws {
+  let fixture = compositionFixture(usableRegions: twoUsableRegions())
+  var composition = EarlyBootComposition()
+  try #require(admitComposition(fixture, into: &composition) == nil)
+  try #require(establishCompositionInventory(fixture, composition: &composition) == nil)
+  var states = [UInt8](repeating: 0, count: compositionInventory().count)
+  var doorbells = 0
+  var failure: SecondaryStartupCompositionFailure<CompositionDriveIssue>?
+  startupController(compositionInventory(), states: &states) { controller in
+    if case .failure(let exact) = compositionDrive(
+      &composition, controller: &controller, issued: { _ in doorbells += 1 })
+    { failure = exact }
+  }
+  #expect(failure == .composition(.processorInventoryNotAdmitted) && doorbells == 0)
+}
+
+@Test func aSubstitutedControllerNeverReachesTheMachine() throws {
+  let fixture = compositionFixture(usableRegions: twoUsableRegions())
+  let scratch = CompositionACPIInventoryScratch()
+  var composition = try establishedComposition(fixture, scratch: scratch)
+
+  let wrongInventory = [
+    FirmwareProcessor(hardwareID: 11, acpiUID: 11),
+    FirmwareProcessor(hardwareID: 22, acpiUID: 23),
+  ]
+  var states = [UInt8](repeating: 0, count: wrongInventory.count)
+  var doorbells = 0
+  var failure: SecondaryStartupCompositionFailure<CompositionDriveIssue>?
+  startupController(wrongInventory, states: &states) { controller in
+    if case .failure(let exact) = compositionDrive(
+      &composition, controller: &controller, issued: { _ in doorbells += 1 })
+    { failure = exact }
+  }
+  #expect(
+    failure == .composition(.processorInventoryIdentityMismatch(inventoryIndex: 1))
+      && doorbells == 0 && composition.secondaryStartupReport == nil)
+}
+
+@Test func theMailboxTransportCannotDriveWithoutTheBinding() throws {
+  let fixture = wakeupCompositionFixture()
+  var composition = EarlyBootComposition()
+  try #require(admitComposition(fixture, into: &composition) == nil)
+  try #require(establishCompositionInventory(fixture, composition: &composition) == nil)
+  let memory = compositionWakeupMemory()
+  let scratch = CompositionACPIInventoryScratch()
+  try #require(
+    admitCompositionACPIInventory(into: &composition, scratch: scratch, memory: memory) == nil)
+
+  var states = [UInt8](repeating: 0, count: compositionInventory().count)
+  var doorbells = 0
+  var failure: SecondaryStartupCompositionFailure<CompositionDriveIssue>?
+  compositionInventory().withUnsafeBufferPointer { processors in
+    states.withUnsafeMutableBufferPointer { state in
+      guard var controller = CPUStartupController(
+        family: .x64, transport: .x64AcpiWakeupMailbox, processors: processors,
+        states: state, bootHardwareID: 11)
+      else { return }
+      if case .failure(let exact) = compositionDrive(
+        &composition, controller: &controller, issued: { _ in doorbells += 1 })
+      { failure = exact }
+    }
+  }
+  #expect(failure == .composition(.wakeupMailboxNotAdmitted) && doorbells == 0)
+}
+
+@Test func aTerminalDriveFailureConsumesTheOneAttempt() throws {
+  let fixture = compositionFixture(usableRegions: twoUsableRegions())
+  let scratch = CompositionACPIInventoryScratch()
+  var composition = try establishedComposition(fixture, scratch: scratch)
+
+  var states = [UInt8](repeating: 0, count: compositionInventory().count)
+  var failure: SecondaryStartupCompositionFailure<CompositionDriveIssue>?
+  var second: SecondaryStartupCompositionFailure<CompositionDriveIssue>?
+  startupController(compositionInventory(), states: &states) { controller in
+    if case .failure(let exact) = compositionDrive(
+      &composition, controller: &controller, issueAccepted: false)
+    { failure = exact }
+    if case .failure(let exact) = compositionDrive(&composition, controller: &controller) {
+      second = exact
+    }
+  }
+  #expect(
+    failure == .drive(.startupIssueFailure(inventoryIndex: 1, hardwareID: 22, failure: .refused))
+      && second == .composition(.secondaryStartupAlreadyDriven)
+      && composition.secondaryStartupReport == nil)
+}
+
+@Test func aSecondaryThatNeverAnswersIsExactTimeoutEvidence() throws {
+  let fixture = compositionFixture(usableRegions: twoUsableRegions())
+  let scratch = CompositionACPIInventoryScratch()
+  var composition = try establishedComposition(fixture, scratch: scratch)
+
+  var states = [UInt8](repeating: 0, count: compositionInventory().count)
+  var failure: SecondaryStartupCompositionFailure<CompositionDriveIssue>?
+  startupController(compositionInventory(), states: &states) { controller in
+    if case .failure(let exact) = compositionDrive(
+      &composition, controller: &controller, securityEvidence: .some(nil), entryEvidence: false)
+    { failure = exact }
+  }
+  #expect(
+    failure == .drive(.securityEvidenceTimeout(inventoryIndex: 1, hardwareID: 22, polls: 10)))
+}
