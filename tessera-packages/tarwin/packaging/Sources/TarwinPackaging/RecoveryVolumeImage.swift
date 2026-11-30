@@ -608,6 +608,7 @@ public func stageBootableRecoveryVolumeImage(
   return try withValidatedTrainPackage(path: path, options: options) { extraction, report in
     let bootSet = try authenticateRecoveryBootSet(
       archive: input.archive, signature: input.signature, options: options, train: report.train)
+    try requireMatchingRecoveryArchitecture(train: report, bootSet: bootSet)
     try stageRecoveryVolumeImage(
       from: extraction, output: output, recoveryBootSet: input)
     return BootableRecoveryMediaReport(train: report, bootSet: bootSet)
@@ -628,6 +629,7 @@ public func validateBootableRecoveryVolumeImage(
   return try withValidatedTrainPackage(path: path, options: options) { extraction, report in
     let bootSet = try authenticateRecoveryBootSet(
       archive: input.archive, signature: input.signature, options: options, train: report.train)
+    try requireMatchingRecoveryArchitecture(train: report, bootSet: bootSet)
     try checkBootableVolumeImage(
       image, against: extraction,
       recoveryArchive: input.archive, recoverySignature: input.signature)

@@ -506,6 +506,7 @@ public func stageTrainReleaseLayout(
   return try withValidatedTrainPackage(path: path, options: options) { extraction, report in
     let bootSet = try authenticateRecoveryBootSet(
       archive: input.archive, signature: input.signature, options: options, train: report.train)
+    try requireMatchingRecoveryArchitecture(train: report, bootSet: bootSet)
     let inventory = try stageReleaseTree(
       from: extraction, output: output, train: report.train,
       securityVersion: report.securityVersion, recoveryBootSet: input)
@@ -558,6 +559,7 @@ public func validateTrainReleaseLayout(
   ) { extraction, report in
     let bootSet = try authenticateRecoveryBootSet(
       archive: input.archive, signature: input.signature, options: options, train: report.train)
+    try requireMatchingRecoveryArchitecture(train: report, bootSet: bootSet)
     guard report.train == inventory.train else {
       throw TrainReleaseLayoutError.artifactMismatch("train")
     }

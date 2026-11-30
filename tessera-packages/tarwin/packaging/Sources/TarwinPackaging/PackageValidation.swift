@@ -115,7 +115,8 @@ func withValidatedTrainPackage<R>(
         options: options, train: train, signatureBytes: maximumSignatureBytes(extraction)
       ) { authority in
         try validateTrainPublication(
-          directory: extraction, authority: authority, securityFloor: options.securityFloor)
+          directory: extraction, authority: authority, securityFloor: options.securityFloor,
+          artifactDrivers: options.bootDrivers)
       }
     },
     body: body)
