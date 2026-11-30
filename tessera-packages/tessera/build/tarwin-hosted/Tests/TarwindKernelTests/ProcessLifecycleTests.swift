@@ -174,6 +174,35 @@ final class ProcessLifecycleTests: XCTestCase {
     XCTAssertFalse(registered(), "an empty job must be removed when its last handle closes")
   }
 
+
+  func testJobNodeMetadataChargesSoleLiveFamilyAndReleasesAtFinalClose() throws {
+    let kernel = try boot()
+    defer { kernel.shutdown() }
+    let process = kernel.createKernelProcess(name: "job-node-footprint")
+    let rootHandle = installRootJobHandle(kernel, process)
+    guard let memory = kernel.allocateKernelBuffer(process: process, count: 4096)
+    else { return XCTFail("kernel buffer unavailable") }
+    writePolicy(memory, processes: 1, threads: 2, handles: 8,
+      footprint: 32 * 1024, cpu: 250, qos: 2)
+    kernel.state.lock.withLock { kernel.state.synchronizeAllFootprints() }
+    guard case .completed(let created) = outcome(
+      kernel, process, TarwinCall.jobCreate, [rootHandle, memory.address])
+    else { return XCTFail() }
+    XCTAssertEqual(created.status, 0)
+    kernel.state.lock.withLock { kernel.state.synchronizeAllFootprints() }
+    let bytes = UInt64(MemoryLayout<JobNode>.stride)
+    var charges = kernel.state.lock.withLock { kernel.state.jobNodeMetadataFootprints() }
+    XCTAssertEqual(charges[process], bytes, "sole handle family owns the live job node")
+
+    guard case .completed(let closed) = outcome(
+      kernel, process, TarwinCall.handleClose, [created.first])
+    else { return XCTFail() }
+    XCTAssertEqual(closed.status, 0)
+    kernel.state.lock.withLock { kernel.state.synchronizeAllFootprints() }
+    charges = kernel.state.lock.withLock { kernel.state.jobNodeMetadataFootprints() }
+    XCTAssertNil(charges[process], "empty unreachable job is removed and releases the charge")
+  }
+
   func testProcessCapacityIsJobAccountingNotOnlyRegistryCapacity() throws {
     let kernel = try boot()
     defer { kernel.shutdown() }

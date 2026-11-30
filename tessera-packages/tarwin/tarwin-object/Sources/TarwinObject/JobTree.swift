@@ -267,6 +267,13 @@ public struct JobTree: ~Copyable {
     }
     return !alive ? .terminate : (frozen ? .frozen : .run)
   }
+  /// Visit every live job exactly once for ownership audit. Includes the
+  /// root. The visitor must not reenter the tree or release objects.
+  public func forEachJob(_ visit: (JobKey) -> Void) {
+    for i in jobs.indices where jobs[i].id != 0 {
+      visit(JobKey(slot: i, generation: jobs[i].generation, id: jobs[i].id))
+    }
+  }
   /// Identify the threads' processes to kick after a subtree policy or state
   /// change. The visitor must not sleep, reenter the tree or release objects.
   public func visitMembers(of job: JobKey, _ visit: (ProcessKey) -> Void) {
