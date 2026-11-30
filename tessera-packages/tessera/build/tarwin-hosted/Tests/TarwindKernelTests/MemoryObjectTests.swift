@@ -182,6 +182,9 @@ final class MemoryObjectTests: XCTestCase {
   private var timerSlotBytes: UInt64 {
     UInt64(MemoryLayout<TarwinIPCObservers.TimerSlot>.stride)
   }
+  private var observerBytes: UInt64 {
+    TarwinIPCObservers.SignalRegistry.metadataBytesPerObject
+  }
 
 
   func testFixedHandleAndObjectMetadataFollowLiveFamily() throws {
@@ -218,6 +221,42 @@ final class MemoryObjectTests: XCTestCase {
     handleCharges = kernel.state.lock.withLock { kernel.state.handleMetadataFootprints() }
     XCTAssertEqual(handleCharges[owner], handleTableBytes)
     XCTAssertEqual(handleCharges[peer], handleTableBytes)
+  }
+
+  func testObserverMetadataFollowsObservedObjectFamilyAndLifetime() throws {
+    let kernel = try boot()
+    defer { kernel.shutdown() }
+    let owner = kernel.createKernelProcess(name: "observer-footprint-owner")
+    let peer = kernel.createKernelProcess(name: "observer-footprint-peer")
+    let event = call(kernel, owner, TarwinCall.eventCreate, [0]).first
+    let port = call(kernel, owner, TarwinCall.portCreate, [0]).first
+    XCTAssertNotEqual(event, 0)
+    XCTAssertNotEqual(port, 0)
+    var charges = kernel.state.lock.withLock { kernel.state.observerMetadataFootprints() }
+    XCTAssertNil(charges[owner])
+
+    XCTAssertEqual(call(kernel, owner, TarwinCall.objectWaitAsync,
+      [event, 0x1000000, 0, port, 92]).status, 0)
+    charges = kernel.state.lock.withLock { kernel.state.observerMetadataFootprints() }
+    XCTAssertEqual(charges[owner], observerBytes)
+    XCTAssertNil(charges[peer])
+
+    let peerEvent = installEventHandle(kernel, named: event, from: owner, in: peer)
+    XCTAssertNotEqual(peerEvent, 0)
+    kernel.state.lock.withLock { kernel.state.synchronizeAllFootprints() }
+    charges = kernel.state.lock.withLock { kernel.state.observerMetadataFootprints() }
+    XCTAssertNil(charges[owner])
+    XCTAssertNil(charges[peer])
+
+    XCTAssertEqual(call(kernel, owner, TarwinCall.handleClose, [event]).code, 0)
+    charges = kernel.state.lock.withLock { kernel.state.observerMetadataFootprints() }
+    XCTAssertNil(charges[owner])
+    XCTAssertEqual(charges[peer], observerBytes)
+
+    XCTAssertEqual(call(kernel, peer, TarwinCall.handleClose, [peerEvent]).code, 0)
+    charges = kernel.state.lock.withLock { kernel.state.observerMetadataFootprints() }
+    XCTAssertNil(charges[owner])
+    XCTAssertNil(charges[peer])
   }
 
   func testTimerSlotMetadataFollowsTimerHandleNotDestinationPort() throws {

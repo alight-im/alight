@@ -76,10 +76,12 @@ private func matches(_ cv: BlakeCv, _ b: UnsafeRawBufferPointer, _ p: Int) -> Bo
 func authenticated(
   _ envelope: UnsafeRawBufferPointer, _ enrolled: UnsafeRawBufferPointer,
   _ msg: UnsafeRawBufferPointer, _ stack: UnsafeMutableBufferPointer<BlakeCv>,
-  _ work: UnsafeMutableBufferPointer<Int32>
+  _ work: UnsafeMutableBufferPointer<Int32>, chainWork: UnsafeMutableRawBufferPointer
 ) -> Bool {
   guard envelope.count <= 65536, let e = HybridEnvelope(envelope, descriptor: 0..<envelope.count),
-    let chain = bootSetDigest(view(envelope, e.chain), scratch: stack), matches(chain, enrolled, 20)
+    let chain = bootSetDigest(view(envelope, e.chain), scratch: stack), matches(chain, enrolled, 20),
+    validatePinnedCertificateChain(
+      view(envelope, e.chain), enrollment: enrolled, chainWork: chainWork, polynomials: work)
   else { return false }
   return verifyEd25519(
     key: view(enrolled, 52..<84), message: msg, signature: view(envelope, e.ed25519))
@@ -104,11 +106,12 @@ func member(
 public func authorizeQEMUStage0(
   archive: UnsafeRawBufferPointer, signature: UnsafeRawBufferPointer,
   enrollment: UnsafeRawBufferPointer, policy: W0Policy, hashes: UnsafeMutableBufferPointer<BlakeCv>,
-  polynomials: UnsafeMutableBufferPointer<Int32>, message: UnsafeMutableRawBufferPointer
+  polynomials: UnsafeMutableBufferPointer<Int32>, message: UnsafeMutableRawBufferPointer,
+  chainWork: UnsafeMutableRawBufferPointer
 ) -> W0Kernel? {
   authorizedKernel(
     archive: archive, signature: signature, enrollment: enrollment, policy: policy,
-    hashes: hashes, polynomials: polynomials, message: message, members: 2)?.0
+    hashes: hashes, polynomials: polynomials, message: message, chainWork: chainWork, members: 2)?.0
 }
 
 func validPin(_ enrollment: UnsafeRawBufferPointer, utc: UInt64) -> Bool {
@@ -119,20 +122,22 @@ func validPin(_ enrollment: UnsafeRawBufferPointer, utc: UInt64) -> Bool {
 func authenticatedImage(
   _ file: UnsafeRawBufferPointer, _ image: InspectedImage,
   enrollment: UnsafeRawBufferPointer, hashes: UnsafeMutableBufferPointer<BlakeCv>,
-  polynomials: UnsafeMutableBufferPointer<Int32>, message: UnsafeMutableRawBufferPointer
+  polynomials: UnsafeMutableBufferPointer<Int32>, message: UnsafeMutableRawBufferPointer,
+  chainWork: UnsafeMutableRawBufferPointer
 ) -> Bool {
   guard let sig = image.notes.signature,
     let n = nativeSigningMessage(file, notes: image.notes, into: message)
   else { return false }
   return authenticated(
-    view(file, sig), enrollment, view(.init(message), 0..<n), hashes, polynomials)
+    view(file, sig), enrollment, view(.init(message), 0..<n), hashes, polynomials,
+    chainWork: chainWork)
 }
 
 func authorizedKernel(
   archive: UnsafeRawBufferPointer, signature: UnsafeRawBufferPointer,
   enrollment: UnsafeRawBufferPointer, policy: W0Policy, hashes: UnsafeMutableBufferPointer<BlakeCv>,
   polynomials: UnsafeMutableBufferPointer<Int32>, message: UnsafeMutableRawBufferPointer,
-  members: UInt32
+  chainWork: UnsafeMutableRawBufferPointer, members: UInt32
 ) -> (W0Kernel, Range<Int>)? {
   guard policy.debugEmulator, policy.baselineSupported, policy.slot <= 1,
     let utc = policy.trustedUTC, let floor = policy.securityFloor,
@@ -146,7 +151,9 @@ func authorizedKernel(
   message[domain.count] = 0
   for i in 0..<32 { message[domain.count + 1 + i] = digestByte(digest, i) }
   let msg = UnsafeRawBufferPointer(message)
-  guard authenticated(signature, enrollment, view(msg, 0..<domain.count + 33), hashes, polynomials),
+  guard authenticated(
+      signature, enrollment, view(msg, 0..<domain.count + 33), hashes, polynomials,
+      chainWork: chainWork),
     let conf = member(archive, "boot.json", hashes), let range = member(archive, "kernel", hashes),
     !conf.overlaps(range),
     let settings = DebugBootConfig(view(archive, conf)), settings.slot == policy.slot,
@@ -159,7 +166,7 @@ func authorizedKernel(
       addressLimit: policy.addressLimit, scratch: hashes),
     authenticatedImage(
       kernel, image, enrollment: enrollment, hashes: hashes,
-      polynomials: polynomials, message: message)
+      polynomials: polynomials, message: message, chainWork: chainWork)
   else { return nil }
   return (
     W0Kernel(
