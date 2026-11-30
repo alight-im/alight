@@ -4,6 +4,7 @@ import TarwinIPCObservers
 import TarwinMM
 import TarwinObject
 import TarwinSched
+import TarwinTime
 
 extension KernelState {
   private func addFootprintBytes(_ bytes: UInt64, to total: inout UInt64) {
@@ -356,8 +357,28 @@ extension KernelState {
     return totals
   }
 
+  /// An armed internal timeout slot belongs to the process that owns the
+  /// pending continuation. Unlike user timer objects, these slots are not
+  /// movable kernel objects and cannot be armed independently of a wait.
+  func operationTimeoutMetadataFootprints() -> [TarwindProcessID: UInt64] {
+    var totals: [TarwindProcessID: UInt64] = [:]
+    timers.pointee.forEachActiveCookie { cookie in
+      let continuation = TarwindContinuationID(value: cookie)
+      guard let wait = pending[continuation], processes[wait.process] != nil else { return }
+      var total = totals[wait.process] ?? 0
+      addFootprintBytes(UInt64(MemoryLayout<TarwinTime.TimerSlot>.stride), to: &total)
+      totals[wait.process] = total
+    }
+    return totals
+  }
+
   func fixedMetadataFootprints() -> [TarwindProcessID: UInt64] {
     var totals = handleMetadataFootprints()
+    for (process, bytes) in operationTimeoutMetadataFootprints() {
+      var total = totals[process] ?? 0
+      addFootprintBytes(bytes, to: &total)
+      totals[process] = total
+    }
     for (process, bytes) in waitPropagationMetadataFootprints() {
       var total = totals[process] ?? 0
       addFootprintBytes(bytes, to: &total)
