@@ -7,7 +7,7 @@ public struct UnsignedArtifact {
   public let section: Range<Int>
 }
 
-private struct JSONNameBytes {
+struct JSONNameBytes {
   let r: ELFReader
   var pos: Int
   let end: Int

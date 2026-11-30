@@ -156,17 +156,20 @@ public func inspectSigningCandidateForCPU(
   _ bytes: UnsafeRawBufferPointer, machine: UInt16, addressLimit: UInt64, finalized: Bool,
   requiresEntry: Bool, architectureBaselineSupported: Bool,
   trustedFeatures: UnsafeRawBufferPointer, processVScale: UInt8?,
+  authorizedEntitlements: UnsafeRawBufferPointer,
   currentTrain: LoaderTrainVersion, scratch: UnsafeMutableBufferPointer<BlakeCv>
 ) -> InspectedImage? {
   guard architectureBaselineSupported,
     let imageMemory = relocationExtent(bytes.baseAddress, bytes.count),
     let trustedMemory = relocationExtent(trustedFeatures.baseAddress, trustedFeatures.count),
-    !imageMemory.overlaps(trustedMemory),
+    let policyMemory = relocationExtent(
+      authorizedEntitlements.baseAddress, authorizedEntitlements.count),
+    !imageMemory.overlaps(trustedMemory), !imageMemory.overlaps(policyMemory),
     let (image, _, _) = parsedSigningCandidate(
       bytes, machine: machine, addressLimit: addressLimit, finalized: finalized,
       requiresEntry: requiresEntry, scratch: scratch),
     let target = image.notes.target, let train = image.notes.train,
-    let profile = image.notes.profile,
+    let profile = image.notes.profile, let entitlements = image.notes.entitlements,
     train.lowerBound >= 0, train.upperBound <= bytes.count,
     profile.lowerBound >= 0, profile.upperBound <= bytes.count, profile.count == 2,
     trainNoteIsAdmitted(
@@ -177,7 +180,10 @@ public func inspectSigningCandidateForCPU(
       trustedFeatures: trustedFeatures),
     targetSVecIsAdmitted(
       UnsafeRawBufferPointer(rebasing: bytes[target]), machine: machine,
-      processVScale: processVScale)
+      processVScale: processVScale),
+    entitlementGrantsWithinPolicy(
+      UnsafeRawBufferPointer(rebasing: bytes[entitlements]),
+      authorizedEntitlements: authorizedEntitlements)
   else { return nil }
   return image
 }

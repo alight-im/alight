@@ -158,19 +158,32 @@ final class TargetSupportTests: XCTestCase {
       "bti crc dotprod fcma flagm flagm2 fp16 frintts jscvt lse lse2 pauth rcpc rcpc2 rdm sb ssbs"
       .split(separator: " ").map(String.init).sorted()
     let current = try XCTUnwrap(LoaderTrainVersion(year: 26, month: 11, week: 1))
+    let entitlementPolicy: [UInt8] = try initial.withUnsafeBytes { image in
+      let inspected = stack.withUnsafeMutableBufferPointer { scratch in
+        inspectSigningCandidate(
+          image, machine: ElfMachine.aarch64, addressLimit: UInt64.max, finalized: false,
+          requiresEntry: true, scratch: scratch)
+      }
+      let range = try XCTUnwrap(try XCTUnwrap(inspected).notes.entitlements)
+      return Array(image[range])
+    }
     func admit(
       baseline: Bool, features: [String], processVScale: UInt8? = 1,
-      train: LoaderTrainVersion = current
+      entitlements: [UInt8]? = nil, train: LoaderTrainVersion = current
     ) -> Bool {
       let trusted = featureSet(features)
+      let policy = entitlements ?? entitlementPolicy
       return initial.withUnsafeBytes { image in
         trusted.withUnsafeBytes { cpu in
-          stack.withUnsafeMutableBufferPointer { scratch in
-            inspectSigningCandidateForCPU(
-              image, machine: ElfMachine.aarch64, addressLimit: UInt64.max, finalized: false,
-              requiresEntry: true, architectureBaselineSupported: baseline,
-              trustedFeatures: cpu, processVScale: processVScale,
-              currentTrain: train, scratch: scratch) != nil
+          policy.withUnsafeBytes { grants in
+            stack.withUnsafeMutableBufferPointer { scratch in
+              inspectSigningCandidateForCPU(
+                image, machine: ElfMachine.aarch64, addressLimit: UInt64.max, finalized: false,
+                requiresEntry: true, architectureBaselineSupported: baseline,
+                trustedFeatures: cpu, processVScale: processVScale,
+                authorizedEntitlements: grants,
+                currentTrain: train, scratch: scratch) != nil
+            }
           }
         }
       }
@@ -180,6 +193,8 @@ final class TargetSupportTests: XCTestCase {
     XCTAssertFalse(admit(baseline: true, features: armFeatures, processVScale: 2))
     XCTAssertTrue(admit(baseline: true, features: ["aaa"] + armFeatures + ["zzz"]))
     XCTAssertFalse(admit(baseline: false, features: armFeatures))
+    XCTAssertFalse(admit(
+      baseline: true, features: armFeatures, entitlements: Array("[] trailing".utf8)))
     var missing = armFeatures
     missing.remove(at: 0)
     XCTAssertFalse(admit(baseline: true, features: missing))
