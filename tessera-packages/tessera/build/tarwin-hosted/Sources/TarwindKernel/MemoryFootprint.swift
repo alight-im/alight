@@ -210,6 +210,30 @@ extension KernelState {
     return totals
   }
 
+  /// Each live timer object owns one fixed slot in the shared timer table.
+  /// Unused table capacity is global kernel slack, not an object payload; the
+  /// occupied slot follows the movable timer handle family. Arming into a
+  /// port does not transfer ownership: closing the last timer handle unregisters
+  /// the slot even when its destination port belongs to another process.
+  func timerMetadataFootprints() -> [TarwindProcessID: UInt64] {
+    var totals: [TarwindProcessID: UInt64] = [:]
+    let bytes = UInt64(MemoryLayout<TarwinIPCObservers.TimerSlot>.stride)
+    for koid in timerClocks.keys {
+      guard let stored = headers.first(where: { $0.pointee.koid == koid }) else { continue }
+      let header = UnsafePointer(stored)
+      var family = Set<TarwindProcessID?>()
+      for (process, record) in processes where record.handleReader.containsObject(header) {
+        family.insert(process)
+      }
+      if family.isEmpty || externallyQueued(header) { family.insert(nil) }
+      guard family.count == 1, let owner = family.first.flatMap({ $0 }) else { continue }
+      var total = totals[owner] ?? 0
+      addFootprintBytes(bytes, to: &total)
+      totals[owner] = total
+    }
+    return totals
+  }
+
   /// A port is one movable kernel object, unlike a channel pair. Its fixed
   /// payload is the port wrapper plus the complete preallocated completion
   /// slot slab; the user ring bytes are not kernel memory and are already
@@ -295,6 +319,11 @@ extension KernelState {
   func fixedMetadataFootprints() -> [TarwindProcessID: UInt64] {
     var totals = handleMetadataFootprints()
     for (process, bytes) in threadMetadataFootprints() {
+      var total = totals[process] ?? 0
+      addFootprintBytes(bytes, to: &total)
+      totals[process] = total
+    }
+    for (process, bytes) in timerMetadataFootprints() {
       var total = totals[process] ?? 0
       addFootprintBytes(bytes, to: &total)
       totals[process] = total
