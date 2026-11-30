@@ -91,6 +91,17 @@ public struct ObjectRightsOperationCompletion: Equatable {
   }
 }
 
+/// A synchronous terminal-completion consumer used when one composition edge
+/// must pass through several fixed registries. Unlike a function value, the
+/// sink can cross nested object and route lookups as mutable composition state
+/// without becoming an escaping closure or allocating a closure context.
+/// Implementations only enqueue completion evidence; they do not reenter the
+/// operation registry or object lock that is publishing to them.
+public protocol ObjectRightsOperationCompletionSink {
+  @_semantics("tarwin.context.any")
+  mutating func postRevocationCompletion(_ completion: ObjectRightsOperationCompletion)
+}
+
 /// The propagation rule attached to each handle-table edge. This is the
 /// object-rights revocation contract of the package:
 ///
@@ -110,6 +121,15 @@ public enum ObjectRevocationPropagation: Equatable, Sendable {
   case exactHandleRights(owner: UInt64, handle: UInt64, rights: UInt64)
   case admissionOnly(owner: UInt64, handle: UInt64)
   case objectWide
+}
+
+/// Summary of a mass-cancellation scan whose cancellations also retired
+/// exact route entries. `consistent` is false only when route metadata no
+/// longer corresponds to the operation registry, which is composition
+/// corruption rather than an ordinary revocation race.
+public struct ObjectRevocationRouteSettlementReport: Equatable, Sendable {
+  public let cancelled: Int
+  public let consistent: Bool
 }
 
 public enum ObjectRevocationPlanner {
@@ -375,6 +395,29 @@ public struct ObjectRightsRevocationSet: ~Copyable {
     return cancelled
   }
 
+  /// The allocation-free sink form of close propagation used by composition
+  /// edges that already carry mutable completion state through object lookup.
+  @_semantics("tarwin.context.any")
+  @discardableResult
+  public func closeHandle<Sink: ObjectRightsOperationCompletionSink>(
+    owner: UInt64, handle: UInt64, sink: inout Sink
+  ) -> Int {
+    guard owner != 0, handle != 0 else { return 0 }
+    var cancelled = 0
+    let bucket = handleBucketIndex(owner, handle)
+    var slot = handleBuckets[bucket].first
+    while slot != -1 {
+      let next = operations[slot].nextInHandle
+      if operations[slot].handleOwner == owner, operations[slot].handle == handle {
+        sink.postRevocationCompletion(completion(slot, end: .handleClosed))
+        unlink(slot)
+        cancelled += 1
+      }
+      slot = next
+    }
+    return cancelled
+  }
+
   /// Propagate a replacement downgrade. Only operations whose recorded
   /// admission dependency intersects `revokedRights` lose their authority;
   /// unaffected operations continue because replacement is not close and the
@@ -404,6 +447,86 @@ public struct ObjectRightsRevocationSet: ~Copyable {
       slot = next
     }
     return cancelled
+  }
+
+  /// Replacement cancellation with exact route settlement in the same object
+  /// operation lock. This entry point exists for the edge coordinator: unlike
+  /// the general callback form, no completion can escape before its router
+  /// accounting edge has been applied exactly once.
+  @_semantics("tarwin.context.any")
+  @discardableResult
+  public func downgradeHandleSettlingRoutes<Sink: ObjectRightsOperationCompletionSink>(
+    owner: UInt64, handle: UInt64, revokedRights: UInt64,
+    objectKoid: UInt64, router: borrowing ObjectRevocationRouter,
+    sink: inout Sink
+  ) -> ObjectRevocationRouteSettlementReport {
+    guard owner != 0, handle != 0, objectKoid != 0 else {
+      return ObjectRevocationRouteSettlementReport(cancelled: 0, consistent: false)
+    }
+    let revoked = revokedRights & TarwinRights.validMask
+    guard revoked != 0 else {
+      return ObjectRevocationRouteSettlementReport(cancelled: 0, consistent: true)
+    }
+    var cancelled = 0
+    var consistent = true
+    let bucket = handleBucketIndex(owner, handle)
+    var slot = handleBuckets[bucket].first
+    while slot != -1 {
+      let next = operations[slot].nextInHandle
+      if operations[slot].handleOwner == owner, operations[slot].handle == handle,
+        operations[slot].requiredRights & revoked != 0
+      {
+        let terminal = completion(slot, end: .rightsDowngraded)
+        sink.postRevocationCompletion(terminal)
+        switch router.finish(
+          owner: terminal.handleOwner, handle: terminal.handle, objectKoid: objectKoid)
+        {
+        case .active, .removed:
+          break
+        case .invalid, .missing, .objectMismatch, .inconsistent:
+          consistent = false
+        }
+        unlink(slot)
+        cancelled += 1
+      }
+      slot = next
+    }
+    return ObjectRevocationRouteSettlementReport(cancelled: cancelled, consistent: consistent)
+  }
+
+  /// Object destruction cancellation with exact settlement of every route a
+  /// drained operation used. Completions retain registration order; each
+  /// terminal publication is followed by its one route mutation before the
+  /// operation slot is recycled.
+  @_semantics("tarwin.context.any")
+  @discardableResult
+  public func drainSettlingRoutes<Sink: ObjectRightsOperationCompletionSink>(
+    objectKoid: UInt64, router: borrowing ObjectRevocationRouter,
+    sink: inout Sink
+  ) -> ObjectRevocationRouteSettlementReport {
+    guard objectKoid != 0 else {
+      return ObjectRevocationRouteSettlementReport(cancelled: 0, consistent: false)
+    }
+    var cancelled = 0
+    var consistent = true
+    var slot = state.pointee.head
+    while slot != -1 {
+      let next = operations[slot].next
+      let terminal = completion(slot, end: .objectDestroyed)
+      sink.postRevocationCompletion(terminal)
+      switch router.finish(
+        owner: terminal.handleOwner, handle: terminal.handle, objectKoid: objectKoid)
+      {
+      case .active, .removed:
+        break
+      case .invalid, .missing, .objectMismatch, .inconsistent:
+        consistent = false
+      }
+      unlink(slot)
+      cancelled += 1
+      slot = next
+    }
+    return ObjectRevocationRouteSettlementReport(cancelled: cancelled, consistent: consistent)
   }
 
   /// Object destruction cancellation. Operations publish Cancelled in

@@ -49,6 +49,13 @@ private func routerArmed(_ result: ObjectRightsOperationArm) -> ObjectRightsOper
   return nil
 }
 
+private struct CompletionListSink: ObjectRightsOperationCompletionSink {
+  var completions: [ObjectRightsOperationCompletion] = []
+  mutating func postRevocationCompletion(_ completion: ObjectRightsOperationCompletion) {
+    completions.append(completion)
+  }
+}
+
 final class RevocationRouterTests: XCTestCase {
   func testAdmissionAggregatesOneExactPairAndKeepsOtherCapabilitiesIndependent() {
     withRevocationRouter { router in
@@ -232,6 +239,117 @@ final class RevocationRouterTests: XCTestCase {
             .removed)
         })
         XCTAssertEqual(router.activeRouteCount, 0)
+      }
+    }
+  }
+
+  func testEdgeCoordinatorCloseWithdrawsAndScansInsideOneObjectLookup() {
+    withRevocationRouter { router in
+      withRouterTestRevocationSet { firstObject in
+        withRouterTestRevocationSet { secondObject in
+          for operation: UInt64 in 1...2 {
+            guard case .armed = ObjectRevocationAdmissionCoordinator.begin(
+              router: router, objectKoid: 501, operations: firstObject,
+              operation: operation, handleOwner: 77, handle: 100, key: operation,
+              argument: 0, portToken: 900, requiredRights: TarwinRights.read,
+              admissionValid: { true })
+            else { return XCTFail("first-object admission refused") }
+          }
+          guard case .armed = ObjectRevocationAdmissionCoordinator.begin(
+            router: router, objectKoid: 502, operations: secondObject,
+            operation: 3, handleOwner: 78, handle: 100, key: 3,
+            argument: 0, portToken: 901, requiredRights: TarwinRights.read,
+            admissionValid: { true })
+          else { return XCTFail("second-object admission refused") }
+
+          var sink = CompletionListSink()
+          let result = ObjectRevocationEdgeCoordinator.close(
+            router: router, owner: 77, handle: 100,
+            withOperations: { koid, operationSink, body in
+              if koid == 501 { return body(firstObject, &operationSink) }
+              if koid == 502 { return body(secondObject, &operationSink) }
+              return nil
+            },
+            sink: &sink)
+          let completions = sink.completions
+
+          XCTAssertEqual(result, .propagated(objectKoid: 501, cancelled: 2))
+          XCTAssertEqual(completions.map(\.operation), [1, 2])
+          XCTAssertEqual(completions.map(\.end), [.handleClosed, .handleClosed])
+          XCTAssertEqual(firstObject.armedCount(), 0)
+          XCTAssertEqual(secondObject.armedCount(), 1)
+          XCTAssertEqual(router.activeRouteCount, 1)
+          XCTAssertEqual(router.activeOperationCount, 1)
+          XCTAssertEqual(router.edge(owner: 77, handle: 100), .missing)
+        }
+      }
+    }
+  }
+
+  func testEdgeCoordinatorDowngradeSettlesOnlyWithdrawnCompletions() {
+    withRevocationRouter { router in
+      withRouterTestRevocationSet { set in
+        guard case .armed(let reader) = ObjectRevocationAdmissionCoordinator.begin(
+          router: router, objectKoid: 501, operations: set,
+          operation: 1, handleOwner: 77, handle: 100, key: 1, argument: 0,
+          portToken: 900, requiredRights: TarwinRights.read,
+          admissionValid: { true })
+        else { return XCTFail("reader admission refused") }
+        guard case .armed = ObjectRevocationAdmissionCoordinator.begin(
+          router: router, objectKoid: 501, operations: set,
+          operation: 2, handleOwner: 77, handle: 100, key: 2, argument: 0,
+          portToken: 900, requiredRights: TarwinRights.write,
+          admissionValid: { true })
+        else { return XCTFail("writer admission refused") }
+
+        var sink = CompletionListSink()
+        let result = ObjectRevocationEdgeCoordinator.downgrade(
+          router: router, owner: 77, handle: 100, revokedRights: TarwinRights.write,
+          withOperations: { koid, operationSink, body in
+            guard koid == 501 else { return nil }
+            return body(set, &operationSink)
+          },
+          sink: &sink)
+        let completions = sink.completions
+
+        XCTAssertEqual(result, .propagated(objectKoid: 501, cancelled: 1))
+        XCTAssertEqual(completions.map(\.operation), [2])
+        XCTAssertEqual(completions.first?.end, .rightsDowngraded)
+        XCTAssertEqual(router.activeOperationCount, 1)
+        XCTAssertTrue(set.complete(reader) { completion in
+          XCTAssertEqual(
+            ObjectRevocationEdgeCoordinator.settleCompletion(
+              router: router, objectKoid: 501, completion: completion),
+            .removed)
+        })
+        XCTAssertEqual(router.activeRouteCount, 0)
+      }
+    }
+  }
+
+  func testEdgeCoordinatorObjectDrainSettlesEveryExactRoute() {
+    withRevocationRouter { router in
+      withRouterTestRevocationSet { set in
+        for operation: UInt64 in 1...3 {
+          guard case .armed = ObjectRevocationAdmissionCoordinator.begin(
+            router: router, objectKoid: 501, operations: set,
+            operation: operation, handleOwner: 77, handle: 100 + operation,
+            key: operation, argument: 0, portToken: 900,
+            requiredRights: TarwinRights.read, admissionValid: { true })
+          else { return XCTFail("destruction admission refused") }
+        }
+
+        var sink = CompletionListSink()
+        let result = ObjectRevocationEdgeCoordinator.drainObject(
+          router: router, objectKoid: 501, operations: set,
+          sink: &sink)
+        let completions = sink.completions
+
+        XCTAssertEqual(result, .propagated(objectKoid: 501, cancelled: 3))
+        XCTAssertEqual(completions.map(\.operation), [1, 2, 3])
+        XCTAssertEqual(Set(completions.map(\.end)), [.objectDestroyed])
+        XCTAssertEqual(router.activeRouteCount, 0)
+        XCTAssertEqual(router.activeOperationCount, 0)
       }
     }
   }
