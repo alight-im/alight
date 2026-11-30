@@ -4,6 +4,7 @@ import TarwinIPCObservers
 import TarwinMM
 import TarwinObject
 import TarwinSched
+import TarwinSync
 import TarwinTime
 
 extension KernelState {
@@ -357,6 +358,20 @@ extension KernelState {
     return totals
   }
 
+  /// Every pending continuation occupies exactly one queue sleeper slot.
+  /// That slot belongs to the process whose syscall is blocked; the wait key,
+  /// object, port or donation target does not control its lifetime.
+  func waitSleeperMetadataFootprints() -> [TarwindProcessID: UInt64] {
+    var totals: [TarwindProcessID: UInt64] = [:]
+    for wait in pending.values {
+      guard processes[wait.process] != nil else { continue }
+      var total = totals[wait.process] ?? 0
+      addFootprintBytes(UInt64(MemoryLayout<AddressSleeper>.stride), to: &total)
+      totals[wait.process] = total
+    }
+    return totals
+  }
+
   /// An armed internal timeout slot belongs to the process that owns the
   /// pending continuation. Unlike user timer objects, these slots are not
   /// movable kernel objects and cannot be armed independently of a wait.
@@ -374,6 +389,11 @@ extension KernelState {
 
   func fixedMetadataFootprints() -> [TarwindProcessID: UInt64] {
     var totals = handleMetadataFootprints()
+    for (process, bytes) in waitSleeperMetadataFootprints() {
+      var total = totals[process] ?? 0
+      addFootprintBytes(bytes, to: &total)
+      totals[process] = total
+    }
     for (process, bytes) in operationTimeoutMetadataFootprints() {
       var total = totals[process] ?? 0
       addFootprintBytes(bytes, to: &total)
