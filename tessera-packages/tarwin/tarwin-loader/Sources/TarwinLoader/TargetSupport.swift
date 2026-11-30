@@ -12,6 +12,83 @@ private func compareFeatureNames(
   return left.count < right.count ? -1 : 1
 }
 
+/// Intersect two trusted per-CPU feature sets in the wire encoding.
+///
+/// Tarwin §5.1 counts a feature as present on a heterogeneous system only when
+/// every core has it. Applying this pairwise over the complete CPU inventory
+/// yields exactly that common set. Both inputs and the output must use
+/// disjoint storage. Inputs are fully validated before anything is written;
+/// the result is canonical strictly sorted wire format and may be empty.
+/// The returned count is the encoded byte count, including the count field.
+public func intersectCPUFeatureSets(
+  _ left: UnsafeRawBufferPointer, _ right: UnsafeRawBufferPointer,
+  into output: UnsafeMutableRawBufferPointer
+) -> Int? {
+  func validEncoding(_ bytes: UnsafeRawBufferPointer) -> Bool {
+    guard bytes.count >= 2 else { return false }
+    var cursor = WireCursor(reader: ELFReader(bytes: bytes), pos: 0, end: bytes.count)
+    return cursor.features() && cursor.pos == cursor.end
+  }
+  guard let leftMemory = relocationExtent(left.baseAddress, left.count),
+    let rightMemory = relocationExtent(right.baseAddress, right.count),
+    let outputMemory = relocationExtent(UnsafeRawPointer(output.baseAddress), output.count),
+    !leftMemory.overlaps(rightMemory), !leftMemory.overlaps(outputMemory),
+    !rightMemory.overlaps(outputMemory), validEncoding(left), validEncoding(right)
+  else { return nil }
+
+  let leftReader = ELFReader(bytes: left)
+  let rightReader = ELFReader(bytes: right)
+  func merge(write: Bool) -> (bytes: Int, count: Int) {
+    var l = WireCursor(reader: leftReader, pos: 0, end: left.count)
+    var r = WireCursor(reader: rightReader, pos: 0, end: right.count)
+    guard let lh = l.take(2), let rh = r.take(2) else { return (2, 0) }
+    var lRemain = Int(leftReader.u16(lh))
+    var rRemain = Int(rightReader.u16(rh))
+    var lName: Range<Int>?
+    var rName: Range<Int>?
+    var count = 0
+    var bytes = 2
+    var out = 2
+    while (lRemain != 0 || lName != nil) && (rRemain != 0 || rName != nil) {
+      if lName == nil {
+        lName = l.text()
+        lRemain -= 1
+      }
+      if rName == nil {
+        rName = r.text()
+        rRemain -= 1
+      }
+      guard let ln = lName, let rn = rName else { return (bytes, count) }
+      switch compareFeatureNames(ln, left, rn, right) {
+      case 0:
+        if write {
+          output[out] = UInt8(truncatingIfNeeded: ln.count)
+          output[out + 1] = UInt8(truncatingIfNeeded: ln.count >> 8)
+          for i in 0..<ln.count { output[out + 2 + i] = left[ln.lowerBound + i] }
+        }
+        out += 2 + ln.count
+        bytes += 2 + ln.count
+        count += 1
+        lName = nil
+        rName = nil
+      case -1:
+        lName = nil
+      default:
+        rName = nil
+      }
+    }
+    return (bytes, count)
+  }
+
+  let needed = merge(write: false)
+  guard output.count >= needed.bytes else { return nil }
+  output[0] = UInt8(truncatingIfNeeded: needed.count)
+  output[1] = UInt8(truncatingIfNeeded: needed.count >> 8)
+  let written = merge(write: true)
+  guard written == needed else { return nil }
+  return needed.bytes
+}
+
 /// Check every feature explicitly required by a target note against trusted CPU evidence.
 ///
 /// `target` is the complete type-5 note payload from an already authenticated,
