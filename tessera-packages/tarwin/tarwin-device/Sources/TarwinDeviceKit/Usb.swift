@@ -31,6 +31,12 @@ private func usbLE16(_ bytes: [UInt8], _ offset: Int) -> UInt16 {
   UInt16(bytes[offset]) | (UInt16(bytes[offset + 1]) << 8)
 }
 
+@inline(__always)
+private func usbLE32(_ bytes: [UInt8], _ offset: Int) -> UInt32 {
+  UInt32(bytes[offset]) | (UInt32(bytes[offset + 1]) << 8) | (UInt32(bytes[offset + 2]) << 16)
+    | (UInt32(bytes[offset + 3]) << 24)
+}
+
 private func usbValidBcd(_ value: UInt16) -> Bool {
   guard value != 0 else { return false }
   for shift in stride(from: 0, through: 12, by: 4) {
@@ -125,8 +131,11 @@ public enum UsbEndpointCompanion: Equatable, Sendable {
   /// not supported; the USB 3.x encoding permits at most 65,536 streams.
   case bulk(maximumStreams: UInt32)
   /// Isochronous and interrupt companions carry the burst count, service
-  /// opportunities per burst and bytes in one service interval.
-  case periodic(maximumBurst: UInt8, opportunitiesPerBurst: UInt8, bytesPerServiceInterval: UInt16)
+  /// opportunities per burst and the effective payload bytes in one service
+  /// interval. A SuperSpeedPlus isochronous endpoint's count comes from its
+  /// secondary companion's 32-bit field and may exceed one 16-bit burst
+  /// capacity word; every other endpoint's count fits the primary field.
+  case periodic(maximumBurst: UInt8, opportunitiesPerBurst: UInt8, bytesPerServiceInterval: UInt32)
 }
 
 public struct UsbEndpointDescription: Equatable, Sendable {
@@ -243,6 +252,9 @@ public enum UsbEnumerationError: Error, Equatable, Sendable {
   case misplacedEndpointCompanion(offset: Int)
   case missingEndpointCompanion(interface: UInt8, alternateSetting: UInt8, address: UInt8)
   case malformedEndpointCompanion(offset: Int)
+  case misplacedSuperSpeedPlusCompanion(offset: Int)
+  case missingSuperSpeedPlusCompanion(interface: UInt8, alternateSetting: UInt8, address: UInt8)
+  case malformedSuperSpeedPlusCompanion(offset: Int)
 }
 
 private func usbValidateEndpoint(
@@ -340,7 +352,7 @@ private func usbValidateEndpoint(
 private func usbValidateCompanion(
   _ bytes: [UInt8], offset: Int, transferType: UsbEndpointTransferType,
   maxPacketBytes: UInt16, speed: UsbSpeed
-) -> UsbEndpointCompanion? {
+) -> (companion: UsbEndpointCompanion, owesSuperSpeedPlusCompanion: Bool)? {
   guard bytes[offset] == 6 else { return nil }
   let encodedMaxBurst = bytes[offset + 2]
   let attributes = bytes[offset + 3]
@@ -357,7 +369,8 @@ private func usbValidateCompanion(
     let encodedStreams = attributes & 0x1f
     guard attributes & 0xe0 == 0, encodedStreams <= 16, bytesPerInterval == 0
     else { return nil }
-    return .bulk(maximumStreams: encodedStreams == 0 ? 0 : UInt32(1) << UInt32(encodedStreams))
+    return (
+      .bulk(maximumStreams: encodedStreams == 0 ? 0 : UInt32(1) << UInt32(encodedStreams)), false)
   case .interrupt:
     // Interrupt companions do not use the isochronous Mult field: every
     // attribute bit is reserved. Their interval byte count is bounded by one
@@ -365,32 +378,64 @@ private func usbValidateCompanion(
     let capacity = UInt32(maxPacketBytes) * UInt32(maximumBurst)
     guard attributes == 0, bytesPerInterval != 0, UInt32(bytesPerInterval) <= capacity
     else { return nil }
-    return .periodic(
-      maximumBurst: maximumBurst, opportunitiesPerBurst: 1,
-      bytesPerServiceInterval: bytesPerInterval)
+    return (
+      .periodic(
+        maximumBurst: maximumBurst, opportunitiesPerBurst: 1,
+        bytesPerServiceInterval: UInt32(bytesPerInterval)), false)
   case .isochronous:
-    // Isochronous Mult is the zero-based value in bits 1...0. The Mult=4
-    // encoding exists only with the SuperSpeedPlus companion-present bit;
-    // bits 6...2 are always reserved. This core does not silently drop that
-    // companion: because its secondary descriptor is not yet part of the
-    // validated model, the bit is refused here rather than half-consumed.
+    // Isochronous Mult is the zero-based value in bits 1...0; bits 6...2 are
+    // always reserved. Bit 7 declares that a SuperSpeedPlus isochronous
+    // endpoint companion descriptor immediately follows: only a device
+    // operating at SuperSpeedPlus may make that declaration, only then is the
+    // four-opportunity Mult encoding representable, and the primary 16-bit
+    // byte count is superseded by the secondary descriptor's 32-bit field,
+    // so it carries zero here.
     let multBits = attributes & 0x03
-    guard attributes & 0x7c == 0, attributes & 0x80 == 0,
-      multBits <= 2, speed.usesSuperSpeedEndpointCompanions
+    let declaresSecondary = attributes & 0x80 != 0
+    guard attributes & 0x7c == 0, speed.usesSuperSpeedEndpointCompanions
     else { return nil }
+    if declaresSecondary {
+      guard speed == .superSpeedPlus, bytesPerInterval == 0 else { return nil }
+    } else {
+      guard multBits <= 2 else { return nil }
+    }
     let opportunities = multBits + 1
     let capacity = UInt32(maxPacketBytes) * UInt32(maximumBurst) * UInt32(opportunities)
     if maxPacketBytes == 0 {
       // Zero-bandwidth alternate-zero isochronous endpoints have no service
       // interval payload even though the companion itself remains mandatory.
       guard bytesPerInterval == 0 else { return nil }
-    } else {
+    } else if !declaresSecondary {
       guard bytesPerInterval != 0, UInt32(bytesPerInterval) <= capacity else { return nil }
     }
-    return .periodic(
-      maximumBurst: maximumBurst, opportunitiesPerBurst: opportunities,
-      bytesPerServiceInterval: bytesPerInterval)
+    // A declared secondary companion owns the byte-count evidence: the
+    // interim zero is replaced when that descriptor is validated.
+    return (
+      .periodic(
+        maximumBurst: maximumBurst, opportunitiesPerBurst: opportunities,
+        bytesPerServiceInterval: UInt32(bytesPerInterval)), declaresSecondary)
   }
+}
+
+/// Validate one SuperSpeedPlus isochronous endpoint companion descriptor.
+/// Its only evidence is the 32-bit service-interval byte count that the
+/// primary companion's 16-bit field cannot carry; both reserved bytes are
+/// architecturally zero. The count is bounded by the endpoint's packet,
+/// burst and opportunity capacity, whose product can reach 65,536 bytes and
+/// therefore genuinely needs the wide field.
+private func usbValidateSuperSpeedPlusCompanion(
+  _ bytes: [UInt8], offset: Int, maxPacketBytes: UInt16,
+  maximumBurst: UInt8, opportunitiesPerBurst: UInt8
+) -> UInt32? {
+  guard bytes[offset] == 8, bytes[offset + 2] == 0, bytes[offset + 3] == 0 else { return nil }
+  let bytesPerInterval = usbLE32(bytes, offset + 4)
+  let capacity = UInt32(maxPacketBytes) * UInt32(maximumBurst) * UInt32(opportunitiesPerBurst)
+  if maxPacketBytes == 0 {
+    guard bytesPerInterval == 0 else { return nil }
+  } else {
+    guard bytesPerInterval != 0, bytesPerInterval <= capacity else { return nil }
+  }
+  return bytesPerInterval
 }
 
 /// Parse exactly the bytes of one standard configuration descriptor hierarchy.
@@ -418,6 +463,7 @@ public func parseUsbConfiguration(
   var seenInterfaces = Set<UInt16>()
   var currentInterface: Int?
   var endpointAwaitingCompanion: (interface: Int, endpoint: Int, address: UInt8)?
+  var endpointAwaitingSecondary: (interface: Int, endpoint: Int, address: UInt8)?
   var offset = 9
 
   func missingCompanionError() -> UsbEnumerationError? {
@@ -426,6 +472,18 @@ public func parseUsbConfiguration(
     return .missingEndpointCompanion(
       interface: interface.number, alternateSetting: interface.alternateSetting,
       address: pending.address)
+  }
+
+  func missingSecondaryError() -> UsbEnumerationError? {
+    guard let pending = endpointAwaitingSecondary else { return nil }
+    let interface = interfaces[pending.interface]
+    return .missingSuperSpeedPlusCompanion(
+      interface: interface.number, alternateSetting: interface.alternateSetting,
+      address: pending.address)
+  }
+
+  func missingOwedDescriptorError() -> UsbEnumerationError? {
+    missingCompanionError() ?? missingSecondaryError()
   }
 
   while offset < bytes.count {
@@ -440,7 +498,7 @@ public func parseUsbConfiguration(
     switch type {
     case 4:
       guard length == 9 else { return .failure(.malformedInterfaceDescriptor(offset: offset)) }
-      if let error = missingCompanionError() { return .failure(error) }
+      if let error = missingOwedDescriptorError() { return .failure(error) }
       let number = bytes[offset + 2]
       let alternate = bytes[offset + 3]
       let key = UInt16(number) << 8 | UInt16(alternate)
@@ -458,7 +516,7 @@ public func parseUsbConfiguration(
       guard let interfaceIndex = currentInterface else {
         return .failure(.endpointWithoutInterface(offset: offset))
       }
-      if let error = missingCompanionError() { return .failure(error) }
+      if let error = missingOwedDescriptorError() { return .failure(error) }
       guard let endpoint = usbValidateEndpoint(
         bytes, offset: offset, length: length, speed: speed,
         alternateSetting: interfaces[interfaceIndex].alternateSetting)
@@ -482,29 +540,56 @@ public func parseUsbConfiguration(
       }
 
     case 48:
+      // A primary companion cannot take the position of an owed SuperSpeedPlus
+      // secondary companion either: the endpoint that declared one never
+      // received it.
+      if let error = missingSecondaryError() { return .failure(error) }
       guard speed.usesSuperSpeedEndpointCompanions, let pending = endpointAwaitingCompanion
       else { return .failure(.misplacedEndpointCompanion(offset: offset)) }
       guard length == 6 else { return .failure(.malformedEndpointCompanion(offset: offset)) }
       let endpointIndex = pending.endpoint
       let type = interfaces[pending.interface].endpoints[endpointIndex].transferType
       let maxPacket = interfaces[pending.interface].endpoints[endpointIndex].maxPacketBytes
-      guard let companion = usbValidateCompanion(
+      guard let validated = usbValidateCompanion(
         bytes, offset: offset, transferType: type, maxPacketBytes: maxPacket, speed: speed)
       else { return .failure(.malformedEndpointCompanion(offset: offset)) }
-      interfaces[pending.interface].endpoints[endpointIndex].companion = companion
+      interfaces[pending.interface].endpoints[endpointIndex].companion = validated.companion
       endpointAwaitingCompanion = nil
+      if validated.owesSuperSpeedPlusCompanion {
+        endpointAwaitingSecondary = pending
+      }
+
+    case 49:
+      // The SuperSpeedPlus isochronous companion is architecturally part of
+      // the same endpoint descriptor sequence, immediately after the primary
+      // companion that declared it. Any other position is malformed evidence.
+      if let error = missingCompanionError() { return .failure(error) }
+      guard let pending = endpointAwaitingSecondary
+      else { return .failure(.misplacedSuperSpeedPlusCompanion(offset: offset)) }
+      guard length == 8 else { return .failure(.malformedSuperSpeedPlusCompanion(offset: offset)) }
+      let endpointIndex = pending.endpoint
+      let endpoint = interfaces[pending.interface].endpoints[endpointIndex]
+      guard case .periodic(let maximumBurst, let opportunities, _) = endpoint.companion,
+        let bytesPerInterval = usbValidateSuperSpeedPlusCompanion(
+          bytes, offset: offset, maxPacketBytes: endpoint.maxPacketBytes,
+          maximumBurst: maximumBurst, opportunitiesPerBurst: opportunities)
+      else { return .failure(.malformedSuperSpeedPlusCompanion(offset: offset)) }
+      interfaces[pending.interface].endpoints[endpointIndex].companion = .periodic(
+        maximumBurst: maximumBurst, opportunitiesPerBurst: opportunities,
+        bytesPerServiceInterval: bytesPerInterval)
+      endpointAwaitingSecondary = nil
 
     default:
       // Class-specific descriptors may describe the interface or endpoint,
       // but a SuperSpeed companion is architecturally part of the endpoint
       // descriptor sequence. If one is owed, no other descriptor may take its
       // position and then silently leave the endpoint without capabilities.
-      if let error = missingCompanionError() { return .failure(error) }
+      if let error = missingOwedDescriptorError() { return .failure(error) }
     }
     offset += length
   }
 
-  if let error = missingCompanionError() { return .failure(error) }
+  if let error = missingOwedDescriptorError() { return .failure(error) }
 
   var distinctInterfaceNumbers = Set<UInt8>()
   for interface in interfaces {
