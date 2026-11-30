@@ -184,10 +184,14 @@ quiet-time policy across worker generations remains a composition concern.
     passive and active promotion/fallback behavior, composition-owned key
     rotation, exact remote cookie caching, endpoint option 20 and
     pre-handshake mutation rules are implemented and tested. Packetdrill
-    conformance remains absent. Loopback now exists as a driverless
-    `NetInterface` kind, but the ≤ 8 µs round-trip target remains
-    unmeasured and the worker still uses direct loopback reinjection rather
-    than a fully composed loopback interface data path.
+    conformance remains absent. Loopback is now composed through the
+    worker's interface kind: a loopback generation publishes transmit
+    frames into reinjection rather than a bridge or driver queue, and the
+    same-pass drain completes the loopback handshake without a cross-pass
+    hop. An endpoint-visible request-response microbenchmark measures the
+    host path, but host debug timing is not the §21.6 reference-device
+    release gate; the ≤ 8 µs target remains unverified until the native
+    performance gate runs on reference hardware.
 
 ## §21.2 Endpoints — zero copy
 
