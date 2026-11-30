@@ -1,3 +1,4 @@
+import Foundation
 import TarwinLoader
 import XCTest
 
@@ -17,6 +18,46 @@ private func supported(
       targetFeatureSetIsSupported(note, machine: machine, trustedFeatures: features)
     }
   }
+}
+
+private func little(_ bytes: [UInt8], _ at: Int, _ width: Int) -> UInt64 {
+  var value: UInt64 = 0
+  for i in 0..<width { value |= UInt64(bytes[at + i]) << UInt64(i * 8) }
+  return value
+}
+
+private func uncompressedArchiveMember(_ archive: [UInt8], _ member: String) -> Range<Int>? {
+  guard archive.count >= 24 else { return nil }
+  var pos = Int(little(archive, 16, 8))
+  let count = Int(little(archive, 8, 4))
+  for _ in 0..<count {
+    guard pos < archive.count else { return nil }
+    let length = Int(archive[pos])
+    pos += 1
+    guard length < 128, pos + length + 57 <= archive.count else { return nil }
+    let path = Array(archive[pos..<(pos + length)])
+    pos += length
+    let offset = Int(little(archive, pos, 8))
+    let size = Int(little(archive, pos + 16, 8))
+    let compression = archive[pos + 24]
+    if path == Array(member.utf8) {
+      guard compression == 0, offset >= 0, size >= 0, offset <= archive.count,
+        size <= archive.count - offset
+      else { return nil }
+      return offset..<(offset + size)
+    }
+    pos += 57
+  }
+  return nil
+}
+
+private func signedX64Kernel() throws -> [UInt8] {
+  let root = URL(fileURLWithPath: #filePath)
+    .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+  let archive = try Array(Data(contentsOf: root.appendingPathComponent(
+    "w0/Tests/TarwinW0Tests/SignedX64/BOOT.TIR")))
+  let range = try XCTUnwrap(uncompressedArchiveMember(archive, "kernel"))
+  return Array(archive[range])
 }
 
 final class TargetSupportTests: XCTestCase {
@@ -52,6 +93,32 @@ final class TargetSupportTests: XCTestCase {
       target, machine: ElfMachine.x64, trustedFeatures: featureSet(required + ["zzz"])))
     XCTAssertFalse(supported(target, machine: ElfMachine.x64, trustedFeatures: featureSet(["avx512f"])))
     XCTAssertFalse(supported(target, machine: ElfMachine.aarch64, trustedFeatures: featureSet(required)))
+  }
+
+  func testSigningCandidateAdmissionRequiresTrustedTargetFeatures() throws {
+    let kernel = try signedX64Kernel()
+    let zero = BlakeCv(w0: 0, w1: 0, w2: 0, w3: 0, w4: 0, w5: 0, w6: 0, w7: 0)
+    var stack = [BlakeCv](repeating: zero, count: 54)
+    func admit(baseline: Bool, features: [String]) -> Bool {
+      let trusted = featureSet(features)
+      return kernel.withUnsafeBytes { image in
+        trusted.withUnsafeBytes { cpu in
+          stack.withUnsafeMutableBufferPointer { scratch in
+            inspectSigningCandidateForCPU(
+              image, machine: ElfMachine.x64, addressLimit: UInt64.max, finalized: false,
+              requiresEntry: true, architectureBaselineSupported: baseline,
+              trustedFeatures: cpu, scratch: scratch) != nil
+          }
+        }
+      }
+    }
+    XCTAssertTrue(admit(baseline: true, features: x64Features))
+    XCTAssertTrue(admit(baseline: true, features: ["aaa"] + x64Features + ["zzz"]))
+    XCTAssertFalse(admit(baseline: false, features: x64Features))
+    var missing = x64Features
+    missing.remove(at: 0)
+    XCTAssertFalse(admit(baseline: true, features: missing))
+    XCTAssertFalse(admit(baseline: true, features: Array(x64Features.reversed())))
   }
 
   func testWrappingViewsAreRejectedBeforeInspection() {
