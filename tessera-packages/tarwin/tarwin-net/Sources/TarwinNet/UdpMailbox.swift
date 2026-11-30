@@ -36,6 +36,10 @@ struct UdpMessage {
 /// The network worker serializes admission, reads and revocation. The object
 /// is bound to one authorized interface generation, not just an address.
 public final class UdpMailbox: EndpointPayload {
+  /// Interface checksum-offload consumption for transmit: when the
+  /// interface completes UDP checksums in hardware, datagrams are encoded
+  /// partial and the TX ring entry carries the offload request bit.
+  public var checksumOffload = false
   public let koid: UInt64, epoch: UInt64, interface: UInt32
   var binding: UdpEndpoint
   private var byteLimit: Int

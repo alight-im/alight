@@ -86,11 +86,16 @@ final class ArmImageBindingInstallationTests: XCTestCase {
                 scratch.withUnsafeMutableBytes { scratchBytes in
                   rollback.withUnsafeMutableBytes { rollbackBytes in
                     if install {
+                      guard var layout = StaticTLSLayout(
+                        machine: ElfMachine.aarch64, threadPointerAlignment: 64),
+                        let reservation = reserveInitialImageTLS(
+                          image, file: fileBytes, layout: &layout)
+                      else { return false }
                       return installArmImageWithBindings(
                         image, directory: directory, file: fileBytes, section: sectionBytes,
                         memory: memoryBytes, imageBase: 0x1000,
                         importAddresses: importBuffer, runtimeBindings: runtimeBuffer,
-                        trustedFeatures: trustedBytes, tlsBlockOffset: 0,
+                        trustedFeatures: trustedBytes, tls: reservation,
                         scratch: scratchBytes, rollback: rollbackBytes,
                         signer: &signer, provider: &provider)
                     }
