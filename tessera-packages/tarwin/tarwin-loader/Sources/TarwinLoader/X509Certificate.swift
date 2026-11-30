@@ -209,7 +209,9 @@ public struct X509Certificate {
       notBefore.tag == 0x17 || notBefore.tag == 0x18,
       let (notAfter, afterNotAfter) = element(at: afterNotBefore),
       notAfter.tag == 0x17 || notAfter.tag == 0x18,
-      afterNotAfter == validity.content.upperBound
+      afterNotAfter == validity.content.upperBound,
+      x509TimeSeconds(bytes, tag: notBefore.tag, range: notBefore.content) != nil,
+      x509TimeSeconds(bytes, tag: notAfter.tag, range: notAfter.content) != nil
     else { return nil }
 
     guard let (keyAlgorithm, afterKeyAlgorithm) = element(at: spki.content.lowerBound),
