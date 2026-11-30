@@ -1,6 +1,8 @@
 // The machine description the platform stand-in publishes as a flattened
 // device tree (decision BO-098): the QEMU virt machine's memory, processors,
-// GICv3 interrupt controller, SMMUv3, PCIe host bridge, timer, PSCI, console
+// GICv3 interrupt controller with its maintenance interrupt, SMMUv3, PCIe
+// host bridge, timer, performance monitor, real-time clock, GPIO power key,
+// platform bus with its virtio-mmio transports, flash banks, PSCI, console
 // UART and firmware configuration device, so a kernel composition that reads
 // its interrupt controller, processors and PCI translation evidence from the
 // device tree finds the machine it is really running on. What varies with
@@ -169,6 +171,18 @@ struct TreeWriter {
     endProperty(length: 0)
   }
 
+  /// Two NUL-terminated strings in sequence.
+  mutating func propertyList2(_ name: StaticString, _ a: StaticString, _ b: StaticString) {
+    let la = a.utf8CodeUnitCount + 1
+    let lb = b.utf8CodeUnitCount + 1
+    let length = la + lb
+    let at = beginProperty(name, length: length)
+    guard !failed else { return }
+    _ = putBytes(structure.advanced(by: at), a)
+    _ = putBytes(structure.advanced(by: at + la), b)
+    endProperty(length: length)
+  }
+
   /// A string-list property: each string NUL-terminated in sequence.
   mutating func propertyList3(
     _ name: StaticString, _ a: StaticString, _ b: StaticString, _ c: StaticString
@@ -202,6 +216,25 @@ struct TreeWriter {
     _ = putBytes(structure.advanced(by: at + la + lb), c)
     _ = putBytes(structure.advanced(by: at + la + lb + lc), d)
     endProperty(length: length)
+  }
+
+  /// One interrupt specifier: kind, number and trigger cells.
+  mutating func interrupt(_ name: StaticString, kind: UInt32, number: UInt32, trigger: UInt32) {
+    let at = beginProperty(name, length: 12)
+    guard !failed else { return }
+    be32(structure.advanced(by: at), kind)
+    be32(structure.advanced(by: at + 4), number)
+    be32(structure.advanced(by: at + 8), trigger)
+    endProperty(length: 12)
+  }
+
+  /// A 16-byte `reg` of one entry in the root bus's two-cell form.
+  mutating func reg64(_ name: StaticString, base: UInt64, bytes: UInt64) {
+    let at = beginProperty(name, length: 16)
+    guard !failed else { return }
+    put64be(structure.advanced(by: at), base)
+    put64be(structure.advanced(by: at + 8), bytes)
+    endProperty(length: 16)
   }
 
   mutating func finish() {
@@ -431,6 +464,9 @@ func buildMachineTree(
   writer.propertyCell("#redistributor-regions", 1)
   writer.propertyCell("phandle", 1)
   writer.propertyEmpty("ranges")
+  // The virtual-interface maintenance interrupt every processor shares:
+  // PPI 9, level-triggered high, as QEMU states it for this machine.
+  writer.interrupt("interrupts", kind: 1, number: 9, trigger: 4)
   let reg = writer.beginProperty("reg", length: 32)
   guard !writer.failed else { return 0 }
   put64be(writer.structure.advanced(by: reg), facts.distributor)
@@ -469,6 +505,13 @@ func buildMachineTree(
     be32(cell.advanced(by: 8), 4)
   }
   writer.endProperty(length: 48)
+  writer.endNode()
+
+  // The performance monitor the machine's processors share: PPI 7,
+  // level-triggered high, as QEMU states it for this machine.
+  writer.beginNode("pmu")
+  writer.property("compatible", "arm,armv8-pmuv3")
+  writer.interrupt("interrupts", kind: 1, number: 7, trigger: 4)
   writer.endNode()
 
   // The machine-wide SMMUv3. Its interrupt ordering in the tree is the
@@ -583,28 +626,114 @@ func buildMachineTree(
   // The machine's console UART and firmware configuration device, at the
   // addresses the `virt` design fixes for them.
   writer.beginNodeAt("pl011", unit: 0x900_0000)
-  writer.property("compatible", "arm,pl011")
-  let uartReg = writer.beginProperty("reg", length: 16)
-  guard !writer.failed else { return 0 }
-  put64be(writer.structure.advanced(by: uartReg), 0x900_0000)
-  put64be(writer.structure.advanced(by: uartReg + 8), 0x1000)
-  writer.endProperty(length: 16)
-  let uartInts = writer.beginProperty("interrupts", length: 12)
-  guard !writer.failed else { return 0 }
-  be32(writer.structure.advanced(by: uartInts), 0)
-  be32(writer.structure.advanced(by: uartInts + 4), 1)
-  be32(writer.structure.advanced(by: uartInts + 8), 4)
-  writer.endProperty(length: 12)
+  writer.propertyList2("compatible", "arm,pl011", "arm,primecell")
+  writer.reg64("reg", base: 0x900_0000, bytes: 0x1000)
+  writer.interrupt("interrupts", kind: 0, number: 1, trigger: 4)
+  writer.propertyList2("clock-names", "uartclk", "apb_pclk")
+  do {
+    let at = writer.beginProperty("clocks", length: 8)
+    guard !writer.failed else { return 0 }
+    be32(writer.structure.advanced(by: at), 5)
+    be32(writer.structure.advanced(by: at + 4), 5)
+    writer.endProperty(length: 8)
+  }
+  writer.endNode()
+
+  // The real-time clock and the GPIO the power key is wired to, at the
+  // addresses the `virt` design fixes for them; both run on the machine's
+  // 24 MHz peripheral clock.
+  writer.beginNodeAt("pl031", unit: 0x901_0000)
+  writer.propertyList2("compatible", "arm,pl031", "arm,primecell")
+  writer.reg64("reg", base: 0x901_0000, bytes: 0x1000)
+  writer.interrupt("interrupts", kind: 0, number: 2, trigger: 4)
+  writer.property("clock-names", "apb_pclk")
+  writer.propertyCell("clocks", 5)
+  writer.endNode()
+
+  writer.beginNodeAt("pl061", unit: 0x903_0000)
+  writer.propertyList2("compatible", "arm,pl061", "arm,primecell")
+  writer.reg64("reg", base: 0x903_0000, bytes: 0x1000)
+  writer.interrupt("interrupts", kind: 0, number: 7, trigger: 4)
+  writer.propertyEmpty("gpio-controller")
+  writer.propertyCell("#gpio-cells", 2)
+  writer.property("clock-names", "apb_pclk")
+  writer.propertyCell("clocks", 5)
+  writer.propertyCell("phandle", 4)
+  writer.endNode()
+
+  // The machine's power key: GPIO line 3 of the pl061, as QEMU wires it.
+  writer.beginNode("gpio-keys")
+  writer.property("compatible", "gpio-keys")
+  writer.beginNode("poweroff")
+  writer.property("label", "GPIO Key Poweroff")
+  do {
+    let at = writer.beginProperty("gpios", length: 12)
+    guard !writer.failed else { return 0 }
+    be32(writer.structure.advanced(by: at), 4)
+    be32(writer.structure.advanced(by: at + 4), 3)
+    be32(writer.structure.advanced(by: at + 8), 0)
+    writer.endProperty(length: 12)
+  }
+  writer.propertyCell("linux,code", 0x74)
+  writer.endNode()
   writer.endNode()
 
   writer.beginNodeAt("fw-cfg", unit: 0x902_0000)
   writer.property("compatible", "qemu,fw-cfg-mmio")
   writer.propertyEmpty("dma-coherent")
-  let fwReg = writer.beginProperty("reg", length: 16)
-  guard !writer.failed else { return 0 }
-  put64be(writer.structure.advanced(by: fwReg), 0x902_0000)
-  put64be(writer.structure.advanced(by: fwReg + 8), 0x18)
-  writer.endProperty(length: 16)
+  writer.reg64("reg", base: 0x902_0000, bytes: 0x18)
+  writer.endNode()
+
+  // The platform bus and the machine's thirty-two virtio-mmio transports,
+  // each with its edge-triggered interrupt as QEMU wires them. A transport
+  // no device is attached to is still part of the machine.
+  writer.beginNodeAt("platform-bus", unit: 0xc00_0000)
+  writer.propertyList2("compatible", "qemu,platform", "simple-bus")
+  writer.propertyCell("#address-cells", 1)
+  writer.propertyCell("#size-cells", 1)
+  writer.propertyCell("interrupt-parent", 1)
+  do {
+    let at = writer.beginProperty("ranges", length: 16)
+    guard !writer.failed else { return 0 }
+    be32(writer.structure.advanced(by: at), 0)
+    be32(writer.structure.advanced(by: at + 4), 0)
+    be32(writer.structure.advanced(by: at + 8), 0x0c00_0000)
+    be32(writer.structure.advanced(by: at + 12), 0x200_0000)
+    writer.endProperty(length: 16)
+  }
+  writer.endNode()
+
+  for slot: UInt64 in 0..<32 {
+    writer.beginNodeAt("virtio_mmio", unit: 0xa00_0000 + slot * 0x200)
+    writer.property("compatible", "virtio,mmio")
+    writer.propertyEmpty("dma-coherent")
+    writer.reg64("reg", base: 0xa00_0000 + slot * 0x200, bytes: 0x200)
+    writer.interrupt("interrupts", kind: 0, number: UInt32(16 + slot), trigger: 1)
+    writer.endNode()
+  }
+
+  // The two fixed flash banks firmware is booted from.
+  writer.beginNodeAt("flash", unit: 0)
+  writer.property("compatible", "cfi-flash")
+  writer.propertyCell("bank-width", 4)
+  do {
+    let at = writer.beginProperty("reg", length: 32)
+    guard !writer.failed else { return 0 }
+    put64be(writer.structure.advanced(by: at), 0)
+    put64be(writer.structure.advanced(by: at + 8), 0x400_0000)
+    put64be(writer.structure.advanced(by: at + 16), 0x400_0000)
+    put64be(writer.structure.advanced(by: at + 24), 0x400_0000)
+    writer.endProperty(length: 32)
+  }
+  writer.endNode()
+
+  // The 24 MHz fixed peripheral clock the primecell devices run on.
+  writer.beginNode("apb-pclk")
+  writer.property("compatible", "fixed-clock")
+  writer.propertyCell("#clock-cells", 0)
+  writer.propertyCell("clock-frequency", 0x016e_3600)
+  writer.property("clock-output-names", "clk24mhz")
+  writer.propertyCell("phandle", 5)
   writer.endNode()
 
   writer.endNode()  // the root
