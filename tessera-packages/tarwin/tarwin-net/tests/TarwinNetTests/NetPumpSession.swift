@@ -463,6 +463,64 @@ final class NetPumpSessionTests: XCTestCase {
     }
   }
 
+  func testPublishedMappingResegmentsAfterMtuDecrease() {
+    let pump = NetPump(capacity: 4)
+    guard let id = multipathConnection(pump, checksum: true) else { return XCTFail("no connection") }
+    let session = sessionOne(pump, connection: id)
+    let payload = (0..<700).map { UInt8($0 % 251) }
+    XCTAssertTrue(pump.writeSession(session, payload[...]))
+    let sink = Sink()
+    XCTAssertEqual(pump.serviceSession(session, at: 5) { sink.publish($0) }, payload.count)
+    XCTAssertEqual(pump.withConnectionAccess(id) { $0.reduceMtu(700) } ?? nil, 660)
+    guard let firstDeadline = pump.nextDeadline() else { return XCTFail("no retransmit timer") }
+    sink.packets.removeAll()
+    pump.expire(at: firstDeadline) { sink.publish($0) }
+    guard let first = sink.packets.compactMap({ tcpSegment($0.bytes) }).first(where: { !$0.payload.isEmpty }),
+      let option = first.options.multipath.first(where: { $0.subtype == 2 }),
+      let mapping = DssOption.decode(option.body, checksumNegotiated: true),
+      let dsn = mapping.dataSequence, let subflow = mapping.subflowSequence,
+      let length = mapping.dataLevelLength
+    else { return XCTFail("no retransmitted mapping") }
+    XCTAssertLessThan(first.payload.count, payload.count)
+    XCTAssertEqual(length, UInt16(payload.count))
+    XCTAssertEqual(mapping.checksum, mpDssChecksum(
+      dsn: dsn, subflowSequence: subflow, dataLevelLength: length, payload: payload))
+
+    let firstEnd = first.sequence &+ UInt32(first.payload.count)
+    XCTAssertTrue(pump.input(tcpSegment(wire(71, [], flags: 16, ack: firstEnd, window: 60000))!, at: firstDeadline + 1))
+    guard let secondDeadline = pump.nextDeadline() else { return XCTFail("no second retransmit timer") }
+    sink.packets.removeAll()
+    pump.expire(at: secondDeadline) { sink.publish($0) }
+    let rest = sink.packets.compactMap { tcpSegment($0.bytes) }.filter { !$0.payload.isEmpty }
+    XCTAssertEqual(rest.count, 1)
+    XCTAssertEqual(Array(rest[0].payload), Array(payload.dropFirst(first.payload.count)))
+  }
+
+  func testPublishedMappingProbeKeepsFullMappingChecksum() {
+    let pump = NetPump(capacity: 4)
+    guard let id = multipathConnection(pump, checksum: true) else { return XCTFail("no connection") }
+    let session = sessionOne(pump, connection: id)
+    let payload: [UInt8] = [1, 2, 3]
+    XCTAssertTrue(pump.writeSession(session, payload[...]))
+    let sink = Sink()
+    XCTAssertEqual(pump.serviceSession(session, at: 5) { sink.publish($0) }, payload.count)
+    sink.packets.removeAll()
+    let closed = tcpSegment(wire(71, [], flags: 16, ack: 1001, window: 0))!
+    XCTAssertTrue(pump.input(closed, at: 6))
+    guard let deadline = pump.nextDeadline() else { return XCTFail("no persist timer") }
+    pump.expire(at: deadline) { sink.publish($0) }
+    guard let probe = sink.packets.first.flatMap({ tcpSegment($0.bytes) }),
+      let option = probe.options.multipath.first(where: { $0.subtype == 2 }),
+      let mapping = DssOption.decode(option.body, checksumNegotiated: true),
+      let dsn = mapping.dataSequence, let subflow = mapping.subflowSequence,
+      let length = mapping.dataLevelLength
+    else { return XCTFail("no mapped probe") }
+    XCTAssertEqual(Array(probe.payload), [1])
+    XCTAssertEqual(length, UInt16(payload.count))
+    XCTAssertEqual(mapping.checksum, mpDssChecksum(
+      dsn: dsn, subflowSequence: subflow, dataLevelLength: length, payload: payload))
+  }
+
   func testSessionZeroWindowProbeMapsOneByteAndResumes() {
     let pump = NetPump(capacity: 4)
     guard let id = multipathConnection(pump) else { return XCTFail("no connection") }

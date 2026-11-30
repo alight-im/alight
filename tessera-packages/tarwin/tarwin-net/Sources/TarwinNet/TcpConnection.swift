@@ -332,10 +332,31 @@ public struct TcpConnection: ~Copyable {
   /// Session mode: mappings arrive from the scheduler instead of being
   /// derived linearly. Set once by composition before data flows.
   private var mpExternalMappings = false
+  /// Outbound infinite-mapping fallback. Pending mappings ride data or FIN
+  /// segments until TCP acknowledgment proves one carrier arrived; active
+  /// means MPTCP signaling has ended for the remainder of the connection.
+  private enum MpInfiniteSend {
+    case pending(dsn: UInt64, subflowSequence: UInt32)
+    case signaled(dsn: UInt64, subflowSequence: UInt32, carrierEnd: UInt32)
+    case active
+  }
+  private var mpInfiniteSend: MpInfiniteSend?
+  /// Inbound infinite-mapping anchor, translated to absolute subflow TCP
+  /// sequence space. Later plain-TCP payload synthesizes linear mapping
+  /// events from this single wire fact.
+  private var mpInfiniteReceive: (ssn: UInt32, dsn: UInt64)?
+  private var mpInfiniteFallbackNoticed = false
   /// Inbound mapping events for the session's receive plane, drained by
   /// composition after input(). Only collected in session mode — the
   /// first-subflow linear plane handles everything internally.
   private var mpInbound: [(dsn: UInt64, ssn: UInt32, length: UInt16, fin: Bool)] = []
+  /// A finite inbound mapping whose payload spans several contiguous TCP
+  /// segments. Payload copies are bounded by the 16-bit wire length and
+  /// retained only until the checksum can be validated; no byte enters the
+  /// session plane before the whole mapping proves intact.
+  private var mpSpanInbound:
+    (startSsn: UInt32, dsn: UInt64, ssn: UInt32, length: UInt16, fin: Bool,
+      checksum: UInt16?, validatePath: Bool)?
   /// Session-plane acknowledgment position overriding the connection's
   /// own when the session reassembles across subflows.
   private var mpDataAckOverride: UInt64?
@@ -475,6 +496,18 @@ public struct TcpConnection: ~Copyable {
   /// Last serialized transport event time, for session control retries.
   var serviceClock: UInt64 { clock }
   var removalProbeInterval: UInt64 { rto }
+  /// RFC 7413 server Fast Open: a cookie-validated passive connection may
+  /// send response data before the final ACK. Ordinary simultaneous-open
+  /// SYN-RECEIVED state does not gain this permission.
+  private var fastOpenServerDataAllowed: Bool {
+    state == .synReceived && (crossed?.fastOpenAcceptedBytes ?? 0) > 0
+  }
+  /// Endpoint sends may enter the TCP output plane in synchronized states,
+  /// plus the RFC 7413 cookie-validated server Fast Open case before the
+  /// final ACK. SYN-RECEIVED without Fast Open data remains unwritable.
+  var outputStateAllowed: Bool {
+    state == .established || state == .closeWait || fastOpenServerDataAllowed
+  }
   /// Bytes a write() would accept right now: zero when corked, shut, or
   /// the congestion/peer windows close. Session composition sizes chunk
   /// assignments by this so writes always consume their full slice —
@@ -482,7 +515,7 @@ public struct TcpConnection: ~Copyable {
   public var writableBytes: Int {
     guard joinCanSend, !mpJoinRejectPending, !multipathProtocolResetPending, emptyCloseProof == nil,
       !writeShut, output.isEmpty,
-      state == .established || state == .closeWait,
+      outputStateAllowed,
       deferred == nil, !retransmitNeeded
     else { return 0 }
     let payload = outputLimit
@@ -492,7 +525,7 @@ public struct TcpConnection: ~Copyable {
   /// it yet. The ordinary persist timer owns subsequent retransmissions.
   var canQueuePersistByte: Bool {
     joinCanSend && !mpJoinRejectPending && !multipathProtocolResetPending && emptyCloseProof == nil
-      && !writeShut && output.isEmpty && (state == .established || state == .closeWait)
+      && !writeShut && output.isEmpty && outputStateAllowed
       && deferred == nil && flights.isEmpty && !retransmitNeeded && peerWindow == 0 && outputLimit > 0
   }
   /// The earliest time at which pump() can produce new work, for the
@@ -608,21 +641,31 @@ public struct TcpConnection: ~Copyable {
   /// The initiator's first data retransmits the MP_CAPABLE proof until a
   /// valid Data ACK confirms that the peer received it.
   private var needsFirstCapableData: Bool {
-    multipath != nil && mpSendIdsn != 0 && !mpCapableConfirmed
+    multipath != nil && mpSendIdsn != 0 && !mpCapableConfirmed && mpInfiniteSend == nil
   }
   var needsInitialCapableData: Bool { needsFirstCapableData && next == mpSendBase }
   private func firstCapableData(seq: UInt32, data: [UInt8]) -> [UInt8]? {
-    guard needsFirstCapableData, seq == mpSendBase, !data.isEmpty,
+    guard mpInfiniteSend == nil, needsFirstCapableData, seq == mpSendBase, !data.isEmpty,
       data.count <= Int(UInt16.max), let multipath
     else { return nil }
+    var covered = data
+    var coveredLength = data.count
     if let mapping = mpMappings.first(where: { $0.ssn == seq }) {
       guard mapping.dsn == mpSendIdsn &+ 1, !mapping.fin else { return nil }
+      coveredLength = Int(mapping.length)
+      if coveredLength != data.count {
+        guard let original = flights.first(where: { $0.sequence == seq }),
+          original.data.count == coveredLength
+        else { return nil }
+        covered = original.data
+      }
     } else if mpExternalMappings {
       return nil
     }
-    let length = UInt16(data.count)
+    guard coveredLength <= Int(UInt16.max) else { return nil }
+    let length = UInt16(coveredLength)
     let sum = mpChecksum
-      ? mpDssChecksum(dsn: mpSendIdsn &+ 1, subflowSequence: 1, dataLevelLength: length, payload: data)
+      ? mpDssChecksum(dsn: mpSendIdsn &+ 1, subflowSequence: 1, dataLevelLength: length, payload: covered)
       : nil
     return multipath.firstDataOptionBody(length: length, checksum: sum)
   }
@@ -654,7 +697,8 @@ public struct TcpConnection: ~Copyable {
     if let body = firstCapableData(seq: seq, data: data) {
       if opts.count + body.count + 2 > min(40, room & ~3) { opts = ts }
       opts += [30, UInt8(2 + body.count)] + body
-    } else if (mpAckOwed || capableProof || (needsInitialCapableData && seq == next)),
+    } else if mpInfiniteSend == nil,
+      (mpAckOwed || capableProof || (needsInitialCapableData && seq == next)),
       data.isEmpty, flags & 0x3f == 16,
       let body = multipath?.ackOptionBody()
     {
@@ -721,9 +765,36 @@ public struct TcpConnection: ~Copyable {
   }
   /// The DSS option bytes for an outgoing segment: mapping when it carries
   /// payload, always the current data acknowledgment. nil when the data
-  /// plane is not armed.
+  /// plane is not armed. Infinite fallback supersedes finite table entries:
+  /// its zero-length mapping covers the remainder of the subflow, repeats
+  /// until one carrier is TCP-acknowledged, and then all DSS emission ends.
   private func dssBytes(seq: UInt32, payloadBytes: Int, fin: Bool = false, payload: [UInt8] = []) -> [UInt8]? {
     guard mpSendIdsn != 0 else { return nil }
+    let ackNow = mpDataAckOverride ?? mpRecvTip
+    if mpInfiniteSend != nil {
+      if case .active = mpInfiniteSend { return nil }
+      guard payloadBytes > 0 || fin else { return nil }
+      let infiniteDsn: UInt64
+      let infiniteSsn: UInt32
+      switch mpInfiniteSend {
+      case .pending(let dsn, let ssn), .signaled(let dsn, let ssn, _):
+        infiniteDsn = dsn
+        infiniteSsn = ssn
+      case .active, nil:
+        return nil
+      }
+      // RFC 8684 §3.3.1: length zero is the reserved infinite mapping and
+      // its checksum field, when present, is zero rather than computed.
+      // Once the peer has fallen back too, Data ACK generation stops here.
+      let dss = DssOption(
+        dataAck: mpInfiniteReceive == nil ? ackNow : nil,
+        dataSequence: infiniteDsn, subflowSequence: infiniteSsn,
+        dataLevelLength: 0, checksum: mpChecksum ? 0 : nil, dataFin: false)
+      let ack64 = ackNow > UInt64(UInt32.max)
+      let dsn64 = infiniteDsn > UInt64(UInt32.max)
+      let body = dss.encode(ack64: ack64, dsn64: dsn64)
+      return [30, UInt8(2 + body.count)] + body
+    }
     // The table is authoritative: first-subflow entries are linear because
     // start() made them so, not because the wire format cares.
     let entry = mpMappings.first { $0.ssn == seq }
@@ -733,23 +804,38 @@ public struct TcpConnection: ~Copyable {
     // a data chunk is the entry's truth, not the segment's TCP flags —
     // write() emits data frames without the FIN flag even when the chunk
     // carries the connection-level fin.
+    let insidePublishedMapping =
+      entry == nil
+      && mpMappings.contains {
+        let offset = delta(seq, $0.ssn)
+        return offset > 0 && offset < Int($0.length)
+      }
     let mapping = (payloadBytes > 0 || fin) && !(mpExternalMappings && entry == nil)
+      && !insidePublishedMapping
     let dsn = entry?.dsn ?? (mapping ? mpDsn(forSubflowSeq: seq) : nil)
     let length = entry.map { Int($0.length) } ?? (payloadBytes + (fin ? 1 : 0))
     let dataFin = entry?.fin ?? fin
-    let ackNow = mpDataAckOverride ?? mpRecvTip
     // DSS subflow sequence numbers are relative to the subflow SYN, not
     // the absolute TCP sequence numbers kept in the retransmission table.
     let relativeSeq: UInt32 =
       mapping && dataFin && length == 1 && payloadBytes == 0 ? 0 : seq &- mpSendBase &+ 1
     // RFC 8684 §3.3.1: when negotiated, every mapping carries the checksum
-    // of its pseudo-header and covered payload. Mappings never span
-    // segments in this implementation — the emitted payload IS the
-    // covered range, retransmissions included.
+    // of its pseudo-header and whole covered payload. A persist probe or
+    // other partial retransmission repeats the immutable full mapping; its
+    // checksum therefore comes from the original flight bytes, not from the
+    // partial payload carried by this segment.
+    var checksumPayload = payload
+    if mapping, let entry, payloadBytes < length - (entry.fin ? 1 : 0),
+      let original = flights.first(where: { $0.sequence == seq }),
+      original.data.count == length - (entry.fin ? 1 : 0)
+    {
+      checksumPayload = original.data
+    }
     let checksum: UInt16? =
       mpChecksum && mapping
       ? mpDssChecksum(
-        dsn: dsn ?? 0, subflowSequence: relativeSeq, dataLevelLength: UInt16(length), payload: payload)
+        dsn: dsn ?? 0, subflowSequence: relativeSeq, dataLevelLength: UInt16(length),
+        payload: checksumPayload)
       : nil
     let dss = DssOption(
       dataAck: ackNow,
@@ -778,6 +864,75 @@ public struct TcpConnection: ~Copyable {
     else if reference > v, reference - v > 0x8000_0000 { v = v &+ 0x1_0000_0000 }
     return v
   }
+  private func advanceDsn(_ dsn: UInt64, by offset: Int) -> UInt64 {
+    offset >= 0 ? dsn &+ UInt64(offset) : dsn &- UInt64(-offset)
+  }
+  /// Convert newly contiguous plain-TCP sequence space after an infinite
+  /// mapping into the session plane's mapping-event shape. `before` is the
+  /// cumulative subflow receive position before TCP ingestion; afterward,
+  /// the advancement may include bytes that arrived out of order earlier and
+  /// were unlocked by this segment. A newly contiguous TCP FIN becomes
+  /// connection-level end-of-stream because fallback restores regular TCP
+  /// close semantics.
+  private mutating func appendInfiniteInboundContiguous(before: UInt32, finishedBefore: Bool) {
+    guard let anchor = mpInfiniteReceive else { return }
+    let acknowledgment = rx.acknowledgement
+    let advancement = delta(acknowledgment.next, before)
+    guard advancement > 0 else { return }
+    let fin = acknowledgment.finished && !finishedBefore
+    let payloadBytes = advancement - (fin ? 1 : 0)
+    guard payloadBytes >= 0 else { return }
+    guard payloadBytes > 0 || fin else { return }
+    // Mapping-event lengths are 16-bit. A hole fill may unlock far more
+    // than one wire chunk, so split the linear range; only the final event
+    // carries the FIN mark.
+    var sequence = before
+    var dsn = advanceDsn(anchor.dsn, by: delta(before, anchor.ssn))
+    var left = payloadBytes
+    while left > 0 {
+      let n = min(left, Int(UInt16.max) - 1)
+      let final = left == n && fin
+      mpInbound.append(
+        (dsn: dsn, ssn: sequence &- mpRecvBase &+ 1,
+          length: UInt16(n + (final ? 1 : 0)), fin: final))
+      sequence = sequence &+ UInt32(n)
+      dsn = dsn &+ UInt64(n)
+      left -= n
+    }
+    if payloadBytes == 0, fin {
+      mpInbound.append(
+        (dsn: dsn, ssn: sequence &- mpRecvBase &+ 1, length: 1, fin: true))
+    }
+  }
+  /// Complete a spanning finite mapping once the TCP receive window holds
+  /// its whole payload contiguously. Bytes remain unread until this point:
+  /// validating only a prefix could expose data the mapping checksum later
+  /// condemns. The first contiguous byte must be the mapping start; pipe
+  /// input drains prior mappings before later input arrives.
+  private mutating func completeSpanningInbound() {
+    guard let span = mpSpanInbound else { return }
+    let payloadLength = max(0, Int(span.length) - (span.fin ? 1 : 0))
+    guard payloadLength > 0, delta(span.startSsn, rx.firstSequence) == 0,
+      rx.readable >= payloadLength
+    else { return }
+    var bytes: [UInt8] = []
+    _ = rx.peek(upTo: payloadLength) { bytes.append(contentsOf: $0) }
+    guard bytes.count == payloadLength else { return }
+    var intact = true
+    if mpChecksum, let wired = span.checksum {
+      intact = wired == mpDssChecksum(
+        dsn: span.dsn, subflowSequence: span.ssn,
+        dataLevelLength: span.length, payload: bytes)
+    }
+    if intact {
+      mpInbound.append((dsn: span.dsn, ssn: span.ssn, length: span.length, fin: span.fin))
+      if span.validatePath { multipathDssValidated = true }
+    } else {
+      mpChecksumFailures.append(span.dsn)
+      mpChecksumFailed = true
+    }
+    mpSpanInbound = nil
+  }
   private mutating func inputDss(_ p: TcpSegment) {
     guard mpSendIdsn != 0 else { return }
     if let rst = p.options.multipath.first(where: { $0.subtype == 8 }),
@@ -788,6 +943,31 @@ public struct TcpConnection: ~Copyable {
     for opt in p.options.multipath where [3, 4, 5, 6, 7].contains(opt.subtype) {
       mpControlEvents.append((subtype: opt.subtype, body: Array(opt.body)))
     }
+    if mpSpanInbound != nil {
+      // A new finite mapping cannot begin before the prior span completes:
+      // the wire's sequence-space binding would be ambiguous. The reserved
+      // infinite mapping is the fallback escape and may supersede it.
+      if let option = p.options.multipath.first(where: { $0.subtype == 2 }) {
+        guard let dss = DssOption.decode(option.body, checksumNegotiated: mpChecksum),
+          dss.dataLevelLength == 0
+        else {
+          mpSegmentRejected = true
+          mpSpanInbound = nil
+          return
+        }
+        mpSpanInbound = nil
+      } else {
+        // Continuation bytes are reassembled from the TCP receive window
+        // after in-order ingestion below, so out-of-order fragments held by
+        // TCP complete when their hole fills.
+        return
+      }
+    }
+    // After the peer's infinite mapping, ordinary DSS processing is over:
+    // Data ACKs are no longer meaningful and the linear anchor alone maps
+    // the plain-TCP remainder. Control options above still surface because
+    // a reordered reverse MP_FAIL may complete the fallback exchange.
+    if mpInfiniteReceive != nil { return }
     let dss: DssOption
     let flags: UInt8
     let initialCapable: Bool
@@ -844,17 +1024,23 @@ public struct TcpConnection: ~Copyable {
     // corrupt space, so honest peers retransmit; the MP_FAIL decision
     // itself is the integrity machine's.
     if mpChecksum, let dsn = dss.dataSequence, let ssn = dss.subflowSequence,
-      let length = dss.dataLevelLength, let wired = dss.checksum
+      let length = dss.dataLevelLength, length != 0, let wired = dss.checksum
     {
-      let fullDsn =
-        flags & DssOption.flagDsn64 != 0
-        ? dsn : expandDss32(dsn, reference: mpDataAckOverride ?? mpRecvTip)
-      let expect = mpDssChecksum(
-        dsn: fullDsn, subflowSequence: ssn, dataLevelLength: length, payload: Array(p.payload))
-      if wired != expect {
-        mpChecksumFailures.append(fullDsn)
-        mpChecksumFailed = true
-        return
+      let payloadLength = max(0, Int(length) - (dss.dataFin ? 1 : 0))
+      // A spanning mapping cannot be validated yet. Its accumulator below
+      // performs exactly this check once the final contiguous byte arrives.
+      if payloadLength <= p.payload.count {
+        let fullDsn =
+          flags & DssOption.flagDsn64 != 0
+          ? dsn : expandDss32(dsn, reference: mpDataAckOverride ?? mpRecvTip)
+        let expect = mpDssChecksum(
+          dsn: fullDsn, subflowSequence: ssn, dataLevelLength: length,
+          payload: Array(p.payload.prefix(payloadLength)))
+        if wired != expect {
+          mpChecksumFailures.append(fullDsn)
+          mpChecksumFailed = true
+          return
+        }
       }
     }
     // Widths come from the flags octet; 32-bit values widen against the
@@ -871,6 +1057,28 @@ public struct TcpConnection: ~Copyable {
       }
     }
     guard let dsn = dss.dataSequence, let ssn = dss.subflowSequence else { return }
+    guard let mappingLength = dss.dataLevelLength else { return }
+    if mappingLength == 0 {
+      // RFC 8684 §3.3.1: length zero is the reserved infinite mapping; its
+      // checksum is zero when the checksum field exists. It is the one
+      // mapping accepted after a checksum failure because it re-establishes
+      // linear sequence truth instead of trusting the corrupted finite one.
+      guard ssn != 0, !dss.dataFin, !mpChecksum || dss.checksum == 0 else {
+        mpSegmentRejected = true
+        return
+      }
+      let fullDsn =
+        flags & DssOption.flagDsn64 != 0
+        ? dsn : expandDss32(dsn, reference: mpDataAckOverride ?? mpRecvTip)
+      mpInfiniteReceive = (ssn: mpRecvBase &+ ssn &- 1, dsn: fullDsn)
+      mpInfiniteFallbackNoticed = true
+      mpChecksumFailed = false
+      return
+    }
+    // Finite mappings after an unresolved checksum failure remain poisoned.
+    // They cannot re-ingest the stream; only the infinite fallback above or
+    // subflow teardown may resolve the failure.
+    if mpChecksumFailed, !p.payload.isEmpty { return }
     if mpExternalMappings {
       // Session mode: cross-subflow ordering is the session plane's
       // business, but within the subflow only bytes accepted exactly in
@@ -881,6 +1089,17 @@ public struct TcpConnection: ~Copyable {
       guard let length = dss.dataLevelLength else { return }
       guard delta(p.sequence, rx.acknowledgement.next) == 0 else { return }
       let fullDsn = flags & DssOption.flagDsn64 != 0 ? dsn : expandDss32(dsn, reference: mpDataAckOverride ?? mpRecvTip)
+      let payloadLength = max(0, Int(length) - (dss.dataFin ? 1 : 0))
+      let validatePath = !initialCapable && dss.dataAck == nil
+        && ssn == p.sequence &- mpRecvBase &+ 1
+        && Int(length) > 0 && p.payload.count <= Int(rx.acknowledgement.window)
+      if payloadLength > p.payload.count {
+        mpSpanInbound = (
+          startSsn: mpRecvBase &+ ssn &- 1, dsn: fullDsn, ssn: ssn,
+          length: length, fin: dss.dataFin, checksum: dss.checksum,
+          validatePath: validatePath)
+        return
+      }
       mpInbound.append((dsn: fullDsn, ssn: ssn, length: length, fin: dss.dataFin))
       if !initialCapable, dss.dataAck == nil,
         (standaloneFin || ssn == p.sequence &- mpRecvBase &+ 1),
@@ -1026,6 +1245,36 @@ public struct TcpConnection: ~Copyable {
     return mpJoinPassive.peerBackup
   }
 
+  /// Start RFC 8684 §3.7 infinite-mapping fallback for this subflow's
+  /// outbound direction. The anchor is the current data-acknowledged
+  /// position; on a contiguous single subflow its linear subflow position
+  /// is exact, and mapping from there onward duplicates no ordering fact.
+  /// The final mapping is carried by data or FIN segments until one such
+  /// carrier is TCP-acknowledged, after which no MPTCP options are emitted.
+  @discardableResult
+  mutating func beginMultipathInfiniteFallback() -> Bool {
+    guard mpSendIdsn != 0 else { return false }
+    if mpInfiniteSend != nil { return true }
+    let first = mpSendIdsn &+ 1
+    guard Int64(bitPattern: mpSendAcked &- first) >= 0 else { return false }
+    let relative = UInt32(truncatingIfNeeded: (mpSendAcked &- first) &+ 1)
+    mpInfiniteSend = .pending(dsn: mpSendAcked, subflowSequence: relative)
+    return true
+  }
+  /// Whether the infinite mapping is confirmed on the wire and MPTCP
+  /// signaling has ended outbound.
+  var multipathInfiniteFallbackActive: Bool {
+    if case .active = mpInfiniteSend { return true }
+    return false
+  }
+  /// Inbound infinite mappings are session decisions, drained once by the
+  /// pipe even though the connection retains the translation anchor.
+  mutating func drainMultipathInfiniteFallback() -> Bool {
+    let out = mpInfiniteFallbackNoticed
+    mpInfiniteFallbackNoticed = false
+    return out
+  }
+
   /// Install a scheduler-assigned mapping and switch the connection to
   /// session mode: emission from here on consults the table only. Must
   /// happen before any data emission; the first subflow never needs this.
@@ -1160,6 +1409,10 @@ public struct TcpConnection: ~Copyable {
     guard mpSendIdsn != 0, !multipathProtocolResetPending, body.count + 2 <= 40,
       stamp(now)
     else { return false }
+    // Fallback permits only the required MP_FAIL exchange. Address and
+    // priority signaling belong to MPTCP operation that the infinite
+    // mapping has ended.
+    if mpInfiniteSend != nil, body.first.map({ $0 & 0xf0 != 0x60 }) ?? true { return false }
     var opts: [UInt8] = [30, UInt8(2 + body.count)] + body
     if let recent {
       let timestamp = tcpTimestamp(localTimestamp, echo: recent)
@@ -1359,6 +1612,13 @@ public struct TcpConnection: ~Copyable {
     guard emit(packet(
       seq, flags, bytes, omitFastOpen: omitFastOpen, joinProof: joinProof, capableProof: capableProof))
     else { return false }
+    if !bytes.isEmpty || flags & 1 != 0,
+      case .pending(let dsn, let subflowSequence) = mpInfiniteSend
+    {
+      let end = seq &+ UInt32(bytes.count + (flags & 1 != 0 ? 1 : 0))
+      mpInfiniteSend = .signaled(
+        dsn: dsn, subflowSequence: subflowSequence, carrierEnd: end)
+    }
     if flags & 16 != 0 { lastAckSent = rx.acknowledgement.next }
     // RFC 9768 §3.2.2.1: the handshake encoding is owed once, on the first
     // pure ACK of the SYN/ACK. Later segments carry the live counter.
@@ -1439,7 +1699,7 @@ public struct TcpConnection: ~Copyable {
   {
     guard joinCanSend, !mpJoinRejectPending, !multipathProtocolResetPending, emptyCloseProof == nil,
       !writeShut, output.isEmpty,
-      state == .established || state == .closeWait,
+      outputStateAllowed,
       deferred == nil, !retransmitNeeded, stamp(now)
     else { return 0 }
     let payload = outputLimit
@@ -1529,14 +1789,16 @@ public struct TcpConnection: ~Copyable {
   }
   private mutating func establish(
     _ p: TcpSegment, una acknowledged: UInt32? = nil, retainedFlight: Flight? = nil,
-    fastOpenDelivered: Int = 0
+    fastOpenDelivered: Int = 0, preserveFlightsForAcknowledgment: Bool = false
   ) {
     if let f = flights.first, f.retries > 0 { rto = max(rto, 3_000_000_000) }
     armMultipath()
-    una = acknowledged ?? next
     wl1 = p.sequence
     wl2 = p.ack
-    flights.removeAll()
+    if !preserveFlightsForAcknowledgment {
+      una = acknowledged ?? next
+      flights.removeAll()
+    }
     if let retainedFlight {
       flights.append(retainedFlight)
       retransmitNeeded = true
@@ -1656,7 +1918,7 @@ public struct TcpConnection: ~Copyable {
         // Keep the original deadline and receive state on a duplicate SYN.
         return p.sequence == peer.sequence && p.payload.isEmpty
       }
-      guard p.flags & 16 != 0, p.ack == next else { return false }
+      guard p.flags & 16 != 0 else { return false }
       if let ts = recent {
         guard let stamp = p.options.timestamp, delta(stamp, ts) >= 0 else { return false }
       }
@@ -1673,7 +1935,11 @@ public struct TcpConnection: ~Copyable {
         establish(p)
         return true
       }
+      let earlyResponseInFlight = fastOpenServerDataAllowed && next != mpSendBase
+      let ackAdvance = delta(p.ack, una)
+      let maximumAckAdvance = earlyResponseInFlight ? delta(next, una) : 1
       guard f.flags == 18, p.flags & 0x10 == 0x10, p.sequence == seq,
+        ackAdvance >= 1, ackAdvance <= maximumAckAdvance,
         p.payload.count + (p.flags & 1 != 0 ? 1 : 0) <= min(capacity, 65535)
       else { return false }
       if mpPassive != nil {
@@ -1688,7 +1954,11 @@ public struct TcpConnection: ~Copyable {
       }
       // The peer may have established on our SYN-ACK. Its final ACK can
       // carry data and FIN; process those below in synchronized state.
-      establish(p)
+      // Preserve the SYN/ACK and any early Fast Open response flights so
+      // ordinary established-state ACK processing below settles exactly the
+      // cumulative range the final ACK names. RFC 7413 permits that ACK to
+      // acknowledge only the SYN even when response data is already owed.
+      establish(p, preserveFlightsForAcknowledgment: earlyResponseInFlight)
       armPassiveMultipath()
       if mpJoinPassive?.outcome == .joined {
         joinReplyPending = true
@@ -1796,7 +2066,12 @@ public struct TcpConnection: ~Copyable {
       recentAt = now
     }
     mpSegmentRejected = false
-    if !mpChecksumFailed || len == 0 { inputDss(p) }
+    let infiniteReceiveBefore = rx.acknowledgement.next
+    let infiniteFinishedBefore = rx.acknowledgement.finished
+    // DSS parsing must remain live after a checksum failure: the infinite
+    // fallback mapping is precisely the wire signal that can restore linear
+    // sequence truth. Finite mappings stay poisoned inside inputDss.
+    inputDss(p)
     if multipathProtocolResetPending { return true }
     if mpSegmentRejected { ackPending = true; return true }
     // Fallback detection facts (RFC 8684 §3.7): an acknowledgment of new
@@ -1895,6 +2170,9 @@ public struct TcpConnection: ~Copyable {
     }
     if advance > 0, !flights.isEmpty {
       una = p.ack
+      if case .signaled(_, _, let carrierEnd) = mpInfiniteSend, delta(una, carrierEnd) >= 0 {
+        mpInfiniteSend = .active
+      }
       var finAcked = false
       while let f = flights.first {
         let end = f.sequence &+ UInt32(f.length)
@@ -1971,6 +2249,9 @@ public struct TcpConnection: ~Copyable {
     if len > 0 {
       if !mpChecksumFailed {
         _ = rx.receive(p) { _ in true }
+        completeSpanningInbound()
+        appendInfiniteInboundContiguous(
+          before: infiniteReceiveBefore, finishedBefore: infiniteFinishedBefore)
         if readShut { discardShutInput() }
       }
       ackPending = true
@@ -2168,6 +2449,23 @@ public struct TcpConnection: ~Copyable {
     if output.isEmpty { output = [] }
     corkUntil = nil
   }
+  /// Frame one retransmission within the current MTU and option budget. A
+  /// previously published MPTCP mapping remains immutable when this splits
+  /// its payload: the first fragment repeats the original full mapping and
+  /// checksum, while the immutable binding lets later contiguous fragments
+  /// complete the same mapping. Clearing FIN on a truncated frame preserves
+  /// TCP sequence-space truth; the final fragment carries it.
+  private func retransmissionFrame(_ f: Flight) -> (flags: UInt8, data: [UInt8])? {
+    guard f.flags & 2 == 0 else { return (f.flags, []) }
+    guard !f.data.isEmpty else { return (f.flags, []) }
+    let limit = outputLimit
+    guard limit > 0 else { return nil }
+    let count = min(f.data.count, limit)
+    var flags = f.flags
+    if count < f.data.count { flags &= ~1 }
+    return (flags, Array(f.data.prefix(count)))
+  }
+
   /// Called at incoming events, writable-device notifications and timer expiry.
   /// Egress policy, pacing and challenge-ACK rate limiting precede publication.
   @discardableResult public mutating func pump(at now: UInt64, emit: ([UInt8]) -> Bool) -> Bool {
@@ -2297,8 +2595,12 @@ public struct TcpConnection: ~Copyable {
         retransmitNeeded = false
         return pumpTail(at: now, emit: emit)
       }
-      let firstCapable = firstCapableData(seq: f.sequence, data: f.data) != nil
-      guard publish(f.sequence, f.flags, f.data, emit) else { return false }
+      guard let frame = retransmissionFrame(f) else {
+        retransmitNeeded = false
+        return pumpTail(at: now, emit: emit)
+      }
+      let firstCapable = firstCapableData(seq: f.sequence, data: frame.data) != nil
+      guard publish(f.sequence, frame.flags, frame.data, emit) else { return false }
       retransmitNeeded = false
       ackPending = firstCapable
       return true
@@ -2311,7 +2613,9 @@ public struct TcpConnection: ~Copyable {
       let f = flights[i]
       if !f.lost { continue }
       if f.length > sendAllowance { break }
-      guard publish(f.sequence, f.flags, f.data, emit) else { return rackProgress }
+      guard let frame = retransmissionFrame(f),
+        publish(f.sequence, frame.flags, frame.data, emit)
+      else { return rackProgress }
       var g = f
       g.lost = false
       g.lastSent = now
@@ -2329,8 +2633,8 @@ public struct TcpConnection: ~Copyable {
       // force an acknowledgment that feeds RACK.
       probeDeadline = nil
       if output.isEmpty || sendAllowance <= 0 {
-        guard let last = flights.last,
-          publish(last.sequence, last.flags, last.data, emit)
+        guard let last = flights.last, let frame = retransmissionFrame(last),
+          publish(last.sequence, frame.flags, frame.data, emit)
         else { return false }
         var g = last
         let stamp = localTimestamp
@@ -2351,8 +2655,9 @@ public struct TcpConnection: ~Copyable {
       // RFC 7413 compatibility: SYN retransmissions omit Fast Open data and
       // cookie options. The original data remains sequence-space committed
       // in the flight and falls back to post-handshake retransmission.
-      guard publish(
-        f.sequence, f.flags, synResend ? [] : f.data, emit, omitFastOpen: synResend)
+      let frame = synResend ? (flags: f.flags, data: [UInt8]()) : retransmissionFrame(f)
+      guard let frame,
+        publish(f.sequence, frame.flags, frame.data, emit, omitFastOpen: synResend)
       else { return false }
       let stamp = localTimestamp
       f.stamp = stamp == f.stamp ? nil : stamp

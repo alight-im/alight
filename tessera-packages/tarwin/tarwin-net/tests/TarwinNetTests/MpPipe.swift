@@ -116,6 +116,28 @@ final class MpPipeTests: XCTestCase {
     XCTAssertEqual(fin.subflowSequence, 0)
   }
 
+  func testPublishedFirstCapableProbeKeepsOriginalMappingLength() {
+    guard var connection = openExternal(confirmed: false),
+      let closed = tcpSegment(wire(71, [], flags: 16, ack: 1001, window: 0))
+    else { return XCTFail("no connection") }
+    var pipe = makePipe()
+    pipe.addSubflow(1, mss: 1000, first: true)
+    XCTAssertTrue(pipe.write([1, 2, 3][...]))
+    XCTAssertEqual(pipe.service(subflow: 1, connection: &connection, at: 3, limit: 1000) { _ in true }, 3)
+    XCTAssertTrue(connection.input(closed, at: 4) { _ in true })
+    guard let deadline = connection.nextDeadline else { return XCTFail("no persist timer") }
+    var probe: TcpSegment?
+    XCTAssertTrue(connection.pump(at: deadline) {
+      probe = tcpSegment($0)
+      return true
+    })
+    guard let option = probe?.options.multipath.first(where: { $0.subtype == 0 }),
+      let capable = MpCapable.decode(option.body)
+    else { return XCTFail("no first-data probe mapping") }
+    XCTAssertEqual(probe.map { Array($0.payload) }, [1])
+    XCTAssertEqual(capable.dataLevelLength, 3)
+  }
+
   func testEmptyCloseRetriesConfirmationAfterEgressBackpressure() {
     guard var connection = openExternal(confirmed: false) else { return XCTFail("no connection") }
     var pipe = makePipe()
@@ -1451,4 +1473,226 @@ final class MpPipeTests: XCTestCase {
     XCTAssertEqual(c.drainMultipathSubflowAcked(), [dsn])
     XCTAssertTrue(c.drainMultipathSubflowAcked().isEmpty)
   }
+
+  func testMissingDataAckStartsInfiniteMappingThenStopsMultipathOptions() {
+    guard var c = openExternal() else { return XCTFail("no connection") }
+    var pipe = makePipe()
+    pipe.addSubflow(1, mss: 1000, first: true)
+    XCTAssertTrue(pipe.write([UInt8](repeating: 1, count: 10)[...]))
+    XCTAssertEqual(pipe.service(subflow: 1, connection: &c, at: 3, limit: 1000) { _ in true }, 10)
+
+    let strippedAck = tcpSegment(wire(71, [], flags: 16, ack: 1011, window: 60000))!
+    XCTAssertTrue(c.input(strippedAck, at: 4) { _ in true })
+    pipe.input(subflow: 1, connection: &c)
+
+    XCTAssertTrue(pipe.write([UInt8](repeating: 2, count: 5)[...]))
+    var frames: [[UInt8]] = []
+    XCTAssertEqual(pipe.service(subflow: 1, connection: &c, at: 5, limit: 1000) { frame in
+      frames.append(frame)
+      return true
+    }, 5)
+    guard let frame = frames.last, let segment = tcpSegment(frame),
+      let option = segment.options.multipath.first(where: { $0.subtype == 2 }),
+      let infinite = DssOption.decode(option.body[...], checksumNegotiated: false)
+    else { return XCTFail("missing infinite fallback mapping") }
+    XCTAssertEqual(infinite.dataSequence, clientIdsn)
+    XCTAssertEqual(infinite.subflowSequence, 1)
+    XCTAssertEqual(infinite.dataLevelLength, 0)
+    XCTAssertFalse(infinite.dataFin)
+
+    let acked = tcpSegment(wire(71, [], flags: 16, ack: 1016, window: 60000))!
+    XCTAssertTrue(c.input(acked, at: 6) { _ in true })
+    pipe.input(subflow: 1, connection: &c)
+    XCTAssertEqual(pipe.bufferedBytes, 0)
+
+    XCTAssertTrue(pipe.write([UInt8](repeating: 3, count: 5)[...]))
+    frames.removeAll()
+    XCTAssertEqual(pipe.service(subflow: 1, connection: &c, at: 7, limit: 1000) { frame in
+      frames.append(frame)
+      return true
+    }, 5)
+    guard let last = frames.last, let plain = tcpSegment(last) else {
+      return XCTFail("missing post-fallback data")
+    }
+    XCTAssertNil(plain.options.multipath.first(where: { $0.subtype == 2 }))
+  }
+
+  func testInboundInfiniteMappingAcceptsPlainTcpAndStopsDataAcks() {
+    guard var c = openExternalChecksum() else { return XCTFail("no connection") }
+    var pipe = makePipe()
+    pipe.addSubflow(1, mss: 1000, first: true)
+    let infinite = DssOption(
+      dataAck: nil, dataSequence: serverIdsn, subflowSequence: 1,
+      dataLevelLength: 0, checksum: 0, dataFin: false
+    ).encode(ack64: false, dsn64: true)
+    var options: [UInt8] = [30, UInt8(2 + infinite.count)] + infinite
+    while options.count % 4 != 0 { options.append(1) }
+    let first = tcpSegment(
+      wire(71, [1, 2, 3], flags: 16, options: options, ack: 1001, window: 60000))!
+    XCTAssertTrue(c.input(first, at: 5) { _ in true })
+    pipe.input(subflow: 1, connection: &c)
+    XCTAssertEqual(pipe.read(upTo: 10), [1, 2, 3])
+    XCTAssertEqual(pipe.dataAckPosition, serverIdsn &+ 3)
+
+    var acknowledgments: [TcpSegment] = []
+    XCTAssertTrue(c.pump(at: 6) { frame in
+      acknowledgments.append(tcpSegment(frame)!)
+      return true
+    })
+    guard let acknowledgment = acknowledgments.last else { return XCTFail("missing ACK") }
+    XCTAssertNil(acknowledgment.options.multipath.first(where: { $0.subtype == 2 }))
+
+    let outOfOrder = tcpSegment(wire(75, [5], flags: 16, ack: 1001, window: 60000))!
+    XCTAssertTrue(c.input(outOfOrder, at: 7) { _ in true })
+    pipe.input(subflow: 1, connection: &c)
+    XCTAssertEqual(pipe.readableBytes, 0)
+    let hole = tcpSegment(wire(74, [4], flags: 16, ack: 1001, window: 60000))!
+    XCTAssertTrue(c.input(hole, at: 8) { _ in true })
+    pipe.input(subflow: 1, connection: &c)
+    XCTAssertEqual(pipe.read(upTo: 10), [4, 5])
+    XCTAssertEqual(pipe.dataAckPosition, serverIdsn &+ 5)
+
+    let fin = tcpSegment(wire(76, [], flags: 17, ack: 1001, window: 60000))!
+    XCTAssertTrue(c.input(fin, at: 9) { _ in true })
+    pipe.input(subflow: 1, connection: &c)
+    XCTAssertTrue(pipe.finished)
+    XCTAssertEqual(pipe.dataAckPosition, serverIdsn &+ 6)
+  }
+
+  func testInboundMpFailAnswersReverseAndFallsBackBehindInfiniteMapping() {
+    guard var c = openExternalChecksum() else { return XCTFail("no connection") }
+    var pipe = makePipe()
+    pipe.addSubflow(1, mss: 1000, first: true)
+    feedControl(&c, body: MpFail(dataSequence: serverIdsn).encode(), at: 5)
+    pipe.input(subflow: 1, connection: &c)
+
+    var frames: [[UInt8]] = []
+    XCTAssertEqual(pipe.service(subflow: 1, connection: &c, at: 6, limit: 1000) { frame in
+      frames.append(frame)
+      return true
+    }, 0)
+    guard let responseFrame = frames.first, let response = tcpSegment(responseFrame),
+      let responseOption = response.options.multipath.first(where: { $0.subtype == 6 }),
+      let reverse = MpFail.decode(responseOption.body[...])
+    else { return XCTFail("missing reverse MP_FAIL") }
+    XCTAssertEqual(response.flags & 0x14, 0x10)
+    XCTAssertEqual(reverse.dataSequence, clientIdsn)
+
+    XCTAssertTrue(pipe.write([UInt8](repeating: 4, count: 6)[...]))
+    frames.removeAll()
+    XCTAssertEqual(pipe.service(subflow: 1, connection: &c, at: 7, limit: 1000) { frame in
+      frames.append(frame)
+      return true
+    }, 6)
+    guard let dataFrame = frames.last, let data = tcpSegment(dataFrame),
+      let dssOption = data.options.multipath.first(where: { $0.subtype == 2 }),
+      let infinite = DssOption.decode(dssOption.body[...], checksumNegotiated: true)
+    else { return XCTFail("missing infinite mapping after MP_FAIL") }
+    XCTAssertEqual(infinite.dataSequence, clientIdsn)
+    XCTAssertEqual(infinite.subflowSequence, 1)
+    XCTAssertEqual(infinite.dataLevelLength, 0)
+    XCTAssertEqual(infinite.checksum, 0)
+  }
+
+  func testChecksumFailureCompletesBehindReverseFailAndInfiniteMapping() {
+    guard var c = openExternalChecksum() else { return XCTFail("no connection") }
+    var pipe = makePipe()
+    pipe.addSubflow(1, mss: 1000, first: true)
+    feedInboundChecksummed(&c, seq: 71, dsn: serverIdsn, payload: [1, 2, 3], corrupt: true, at: 5)
+    pipe.input(subflow: 1, connection: &c)
+    XCTAssertEqual(pipe.readableBytes, 0)
+
+    var frames: [[UInt8]] = []
+    _ = pipe.service(subflow: 1, connection: &c, at: 6, limit: 1000) { frame in
+      frames.append(frame)
+      return true
+    }
+    guard let failFrame = frames.first, let failSegment = tcpSegment(failFrame),
+      failSegment.options.multipath.contains(where: { $0.subtype == 6 })
+    else { return XCTFail("missing checksum MP_FAIL") }
+
+    feedControl(&c, body: MpFail(dataSequence: clientIdsn).encode(), at: 7)
+    pipe.input(subflow: 1, connection: &c)
+    let infinite = DssOption(
+      dataAck: nil, dataSequence: serverIdsn, subflowSequence: 1,
+      dataLevelLength: 0, checksum: 0, dataFin: false
+    ).encode(ack64: false, dsn64: true)
+    var options: [UInt8] = [30, UInt8(2 + infinite.count)] + infinite
+    while options.count % 4 != 0 { options.append(1) }
+    let repaired = tcpSegment(
+      wire(71, [1, 2, 3], flags: 16, options: options, ack: 1001, window: 60000))!
+    XCTAssertTrue(c.input(repaired, at: 8) { _ in true })
+    pipe.input(subflow: 1, connection: &c)
+    XCTAssertEqual(pipe.read(upTo: 10), [1, 2, 3])
+
+    XCTAssertTrue(pipe.write([UInt8](repeating: 9, count: 4)[...]))
+    frames.removeAll()
+    XCTAssertEqual(pipe.service(subflow: 1, connection: &c, at: 9, limit: 1000) { frame in
+      frames.append(frame)
+      return true
+    }, 4)
+    guard let dataFrame = frames.last, let data = tcpSegment(dataFrame),
+      let dssOption = data.options.multipath.first(where: { $0.subtype == 2 }),
+      let outbound = DssOption.decode(dssOption.body[...], checksumNegotiated: true)
+    else { return XCTFail("missing outbound infinite mapping") }
+    XCTAssertEqual(outbound.dataLevelLength, 0)
+    XCTAssertEqual(outbound.checksum, 0)
+  }
+
+
+  func testSpanningChecksumMappingReassemblesBeforeValidation() {
+    guard var c = openExternalChecksum() else { return XCTFail("no connection") }
+    var pipe = makePipe()
+    pipe.addSubflow(1, mss: 1000, first: true)
+    let payload: [UInt8] = [1, 2, 3, 4, 5]
+    let sum = mpDssChecksum(
+      dsn: serverIdsn, subflowSequence: 1, dataLevelLength: UInt16(payload.count), payload: payload)
+    let dss = DssOption(
+      dataAck: nil, dataSequence: serverIdsn, subflowSequence: 1,
+      dataLevelLength: UInt16(payload.count), checksum: sum, dataFin: false
+    ).encode(ack64: false, dsn64: true)
+    var options: [UInt8] = [30, UInt8(2 + dss.count)] + dss
+    while options.count % 4 != 0 { options.append(1) }
+    let first = tcpSegment(
+      wire(71, [1, 2], flags: 16, options: options, ack: 1001, window: 60000))!
+    XCTAssertTrue(c.input(first, at: 5) { _ in true })
+    pipe.input(subflow: 1, connection: &c)
+    XCTAssertEqual(pipe.readableBytes, 0)
+
+    let rest = tcpSegment(wire(73, [3, 4, 5], flags: 16, ack: 1001, window: 60000))!
+    XCTAssertTrue(c.input(rest, at: 6) { _ in true })
+    pipe.input(subflow: 1, connection: &c)
+    XCTAssertEqual(pipe.read(upTo: 10), payload)
+  }
+
+
+  func testSpanningChecksumMappingReassemblesOutOfOrderFragments() {
+    guard var c = openExternalChecksum() else { return XCTFail("no connection") }
+    var pipe = makePipe()
+    pipe.addSubflow(1, mss: 1000, first: true)
+    let payload: [UInt8] = [1, 2, 3, 4, 5]
+    let sum = mpDssChecksum(
+      dsn: serverIdsn, subflowSequence: 1, dataLevelLength: UInt16(payload.count), payload: payload)
+    let dss = DssOption(
+      dataAck: nil, dataSequence: serverIdsn, subflowSequence: 1,
+      dataLevelLength: UInt16(payload.count), checksum: sum, dataFin: false
+    ).encode(ack64: false, dsn64: true)
+    var options: [UInt8] = [30, UInt8(2 + dss.count)] + dss
+    while options.count % 4 != 0 { options.append(1) }
+    let first = tcpSegment(
+      wire(71, [1, 2], flags: 16, options: options, ack: 1001, window: 60000))!
+    XCTAssertTrue(c.input(first, at: 5) { _ in true })
+    pipe.input(subflow: 1, connection: &c)
+
+    let tail = tcpSegment(wire(74, [4, 5], flags: 16, ack: 1001, window: 60000))!
+    XCTAssertTrue(c.input(tail, at: 6) { _ in true })
+    pipe.input(subflow: 1, connection: &c)
+    XCTAssertEqual(pipe.readableBytes, 0)
+
+    let hole = tcpSegment(wire(73, [3], flags: 16, ack: 1001, window: 60000))!
+    XCTAssertTrue(c.input(hole, at: 7) { _ in true })
+    pipe.input(subflow: 1, connection: &c)
+    XCTAssertEqual(pipe.read(upTo: 10), payload)
+  }
+
 }
