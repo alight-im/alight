@@ -5798,6 +5798,14 @@ spec. Other call signature and operand type errors retain V2. Formatting and
 `cargo check -p tir-verify -p tvisa-verify -p klf-services -p klf-defsvc -p
 klf-cli` pass with Cargo defaults; no tests were run.
 
+### 2026-11-30 continuation: strict signing certificate times
+
+`tirc package --sign` now rejects malformed X.509 UTCTime and GeneralizedTime
+values exactly: seconds-only `Z` encoding, valid Gregorian calendar fields,
+and RFC 5280 UTC/Generalized century selection are checked numerically rather
+than relying on Foundation's calendar normalization. Scoped
+`TIRPackageTests.certificateTimesAreStrictDERTimes` passes.
+
 ### 2026-11-04 continuation: TIR V12 exported ABI constraint
 
 Text and binary verification now reject exported functions declared with the
