@@ -64,13 +64,14 @@ private func policy(
   cpuPpb: UInt64 = 1_000_000_000,
   cpuWindow: UInt64 = 1_000,
   entitlements: UInt64 = .max,
-  kill: Bool = false
+  kill: Bool = false,
+  realtimePpb: UInt64 = .max
 ) -> JobPolicy {
   JobPolicy(
     memoryLimit: memory, jetsamBand: 3, qosCeiling: 5, cpuLimitPpb: cpuPpb,
     cpuWindowNS: cpuWindow, ioCeiling: 5, maximumProcesses: processes,
     maximumThreadsPerProcess: 4, maximumHandlesPerProcess: 8,
-    entitlementCeiling: entitlements, killOnClose: kill)!
+    entitlementCeiling: entitlements, killOnClose: kill, realtimeLimitPpb: realtimePpb)!
 }
 
 private func withJobTable(_ body: (inout JobTable) throws -> Void) throws {
@@ -288,6 +289,31 @@ private func withJobTable(_ body: (inout JobTable) throws -> Void) throws {
     userGuardBytes: good.userGuardBytes, userGuardBelow: true, shadowStackBytes: good.shadowStackBytes,
     shadowGuardBelow: true, shadowGuardAbove: true, kernelStackBytes: good.kernelStackBytes,
     kernelGuardBelow: true, kernelShadowStackBytes: 0) == nil)
+}
+
+@Test func jobRealtimeCapIsInheritedAndTightestWins() throws {
+  try withJobTable { table in
+    let root = table.createRoot(id: 1, policy: policy(realtimePpb: 600_000_000))
+    let rootCap = table.realtimeLimitPpb(for: 1)
+    let widened = table.createJob(parent: 1, id: 2, policy: policy(realtimePpb: 700_000_000))
+    let narrowed = table.createJob(parent: 1, id: 2, policy: policy(realtimePpb: 400_000_000))
+    let childCap = table.realtimeLimitPpb(for: 2)
+    let unlimitedGrandchild = table.createJob(parent: 2, id: 3, policy: policy(realtimePpb: .max))
+    let grandchildCap = table.realtimeLimitPpb(for: 3)
+    let defaulted = table.createJob(parent: 2, id: 4, policy: policy(realtimePpb: 100_000_000))
+    let defaultedCap = table.realtimeLimitPpb(for: 4)
+    let missingCap = table.realtimeLimitPpb(for: 99)
+    #expect(root)
+    #expect(rootCap == 600_000_000)
+    #expect(!widened)
+    #expect(narrowed)
+    #expect(childCap == 400_000_000)
+    #expect(!unlimitedGrandchild)
+    #expect(grandchildCap == nil)
+    #expect(defaulted)
+    #expect(defaultedCap == 100_000_000)
+    #expect(missingCap == nil)
+  }
 }
 
 @Test func jobTreeEnforcesInheritedCeilingsAndAccounting() throws {

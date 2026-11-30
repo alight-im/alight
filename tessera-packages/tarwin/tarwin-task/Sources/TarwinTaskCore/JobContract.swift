@@ -14,6 +14,11 @@ public struct JobPolicy: Equatable, Sendable {
   public let maximumHandlesPerProcess: UInt32
   public let entitlementCeiling: UInt64
   public let killOnClose: Bool
+  /// Cap on the total deadline-class reservation, in the same parts per
+  /// billion of one core as reservationPpb, that processes in this job may
+  /// hold at once. Section 12.3 permits the cap but does not require one;
+  /// a large value is simply a loose ceiling, not a distinct unlimited mode.
+  public let realtimeLimitPpb: UInt64
 
   public init?(
     memoryLimit: UInt64,
@@ -26,7 +31,8 @@ public struct JobPolicy: Equatable, Sendable {
     maximumThreadsPerProcess: UInt32,
     maximumHandlesPerProcess: UInt32,
     entitlementCeiling: UInt64,
-    killOnClose: Bool
+    killOnClose: Bool,
+    realtimeLimitPpb: UInt64 = .max
   ) {
     guard cpuLimitPpb <= 1_000_000_000,
       cpuLimitPpb == 1_000_000_000 || cpuWindowNS != 0,
@@ -43,6 +49,7 @@ public struct JobPolicy: Equatable, Sendable {
     self.maximumHandlesPerProcess = maximumHandlesPerProcess
     self.entitlementCeiling = entitlementCeiling
     self.killOnClose = killOnClose
+    self.realtimeLimitPpb = realtimeLimitPpb
   }
 
   /// Whether this policy can live beneath `ceiling`. A child may narrow any
@@ -61,6 +68,7 @@ public struct JobPolicy: Equatable, Sendable {
       && maximumHandlesPerProcess <= ceiling.maximumHandlesPerProcess
       && entitlementCeiling & ~ceiling.entitlementCeiling == 0
       && (!ceiling.killOnClose || killOnClose)
+      && realtimeLimitPpb <= ceiling.realtimeLimitPpb
   }
 }
 
@@ -286,6 +294,19 @@ public struct JobTable: ~Copyable {
       guard let policy = slots[i].policy else { return false }
       return qos <= policy.qosCeiling
     }
+  }
+
+  /// Tightest realtime reservation cap on the ancestry. Admission of a
+  /// deadline thread passes this as jobLimitPpb together with the job's
+  /// current reserved total as jobUsedPpb.
+  public func realtimeLimitPpb(for job: UInt64) -> UInt64? {
+    var result: UInt64 = .max
+    guard ancestors(of: job, body: { i in
+      guard let policy = slots[i].policy else { return false }
+      result = min(result, policy.realtimeLimitPpb)
+      return true
+    }) else { return nil }
+    return result
   }
 
   public func allowsIOPriority(in job: UInt64, priority: UInt8) -> Bool {
