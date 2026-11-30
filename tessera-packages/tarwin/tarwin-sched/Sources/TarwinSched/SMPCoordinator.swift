@@ -105,6 +105,24 @@ public enum SchedulerWakeOutcome: Equatable, Sendable {
   case rejected(SchedulerWakeRejection)
 }
 
+public enum SchedulerDeadlineRejection: Equatable, Sendable {
+  case invalidRequest
+  case invalidCPU
+  case unknownThread
+  case ambiguousThread
+  case admissionRejected
+  case ledgerRejected
+  case queueRejected
+  case removalRejected
+}
+
+public enum SchedulerDeadlineMutationOutcome: Equatable, Sendable {
+  case admitted(cpu: Int)
+  case reclassified(cpu: Int)
+  case removed(cpu: Int, transition: SchedulerSwitch)
+  case rejected(SchedulerDeadlineRejection)
+}
+
 /// SMP wake-time load balancing composition. The coordinator owns neither
 /// the per-CPU hearts nor their machine frames. Its exact contract is the
 /// section 12.8 wake routing order: find the sleeping or suspended thread's
@@ -138,6 +156,120 @@ public struct SchedulerSMPCoordinator<Machine: SchedulerMachine>: ~Copyable, @un
   }
 
   public var count: Int { cpus.count }
+
+  private func deadlineRejection(_ reason: SchedulerDeadlineRejection) -> SchedulerDeadlineMutationOutcome {
+    .rejected(reason)
+  }
+
+  private func residentCPU(of thread: UInt64) -> Int?? {
+    var found: Int?
+    for i in cpus.indices {
+      guard cpus[i].heart.pointee.residence(of: thread) != .absent else { continue }
+      if found != nil { return nil }
+      found = i
+    }
+    return .some(found)
+  }
+
+  /// Admit a suspended deadline thread onto one explicit CPU while keeping
+  /// the cluster ledger and per-CPU queue exactly paired. The job inputs are
+  /// the job-side total excluding this new reservation and its tightest
+  /// inherited cap. Cluster charging precedes queue creation; queue failure
+  /// releases exactly that charge. Job-object charging remains the caller's
+  /// cross-package transaction under the same composition lock.
+  public borrowing func createDeadline(
+    thread: UInt64, cpu: Int, budget: UInt64, period: UInt64, deadline: UInt64,
+    priority: Int = 0, slice: UInt64 = 3_000_000,
+    jobUsedPpb: UInt64, jobLimitPpb: UInt64, entitled: Bool,
+    ledger: inout DeadlineClusterLedger
+  ) -> SchedulerDeadlineMutationOutcome {
+    guard thread != 0, cpus.indices.contains(cpu) else {
+      return deadlineRejection(thread == 0 ? .invalidRequest : .invalidCPU)
+    }
+    let request = reservationPpb(budget, period, deadline)
+    guard request != 0 else { return deadlineRejection(.invalidRequest) }
+    guard ledger.admit(
+      request, into: cpus[cpu].cluster,
+      jobUsedPpb: jobUsedPpb, jobLimitPpb: jobLimitPpb, entitled: entitled)
+    else { return deadlineRejection(.admissionRejected) }
+    guard cpus[cpu].heart.pointee.createDeadline(
+      id: thread, budget: budget, period: period, deadline: deadline,
+      priority: priority, slice: slice,
+      jobUsedPpb: jobUsedPpb, jobLimitPpb: jobLimitPpb, entitled: entitled)
+    else {
+      _ = ledger.release(request, from: cpus[cpu].cluster)
+      return deadlineRejection(.queueRejected)
+    }
+    return .admitted(cpu: cpu)
+  }
+
+  /// Replace a deadline reservation with matching cluster-ledger accounting.
+  /// Both queue admission and ledger replacement are preflighted before any
+  /// mutation. The job inputs exclude the reservation being replaced.
+  public borrowing func reclassifyDeadline(
+    thread: UInt64, budget: UInt64, period: UInt64, deadline: UInt64, now: UInt64,
+    jobUsedPpb: UInt64, jobLimitPpb: UInt64, entitled: Bool,
+    ledger: inout DeadlineClusterLedger
+  ) -> SchedulerDeadlineMutationOutcome {
+    guard thread != 0 else { return deadlineRejection(.invalidRequest) }
+    let request = reservationPpb(budget, period, deadline)
+    guard request != 0 else { return deadlineRejection(.invalidRequest) }
+    guard let location = residentCPU(of: thread) else {
+      return deadlineRejection(.ambiguousThread)
+    }
+    guard let cpu = location else { return deadlineRejection(.unknownThread) }
+    guard let old = cpus[cpu].heart.pointee.realtimeReservationPpb(of: thread) else {
+      return deadlineRejection(.unknownThread)
+    }
+    guard cpus[cpu].heart.pointee.canReclassifyDeadline(
+      thread, budget: budget, period: period, deadline: deadline, now: now,
+      jobUsedPpb: jobUsedPpb, jobLimitPpb: jobLimitPpb, entitled: entitled),
+      ledger.canReplace(
+        old, with: request, in: cpus[cpu].cluster,
+        jobUsedPpb: jobUsedPpb, jobLimitPpb: jobLimitPpb, entitled: entitled)
+    else { return deadlineRejection(.admissionRejected) }
+    guard ledger.replace(
+      old, with: request, in: cpus[cpu].cluster,
+      jobUsedPpb: jobUsedPpb, jobLimitPpb: jobLimitPpb, entitled: entitled)
+    else { return deadlineRejection(.ledgerRejected) }
+    guard cpus[cpu].heart.pointee.reclassifyDeadline(
+      thread, budget: budget, period: period, deadline: deadline, now: now,
+      jobUsedPpb: jobUsedPpb, jobLimitPpb: jobLimitPpb, entitled: entitled)
+    else {
+      _ = ledger.replace(
+        request, with: old, in: cpus[cpu].cluster,
+        jobUsedPpb: jobUsedPpb, jobLimitPpb: jobLimitPpb, entitled: entitled)
+      return deadlineRejection(.queueRejected)
+    }
+    return .reclassified(cpu: cpu)
+  }
+
+  /// Remove a thread and release its exact cluster reservation. Ledger
+  /// release is preflighted before queue removal, so an inconsistent ledger
+  /// cannot orphan the queue state; under the composition lock the release
+  /// after successful removal cannot fail.
+  public borrowing func removeThread(
+    _ thread: UInt64, now: UInt64, ledger: inout DeadlineClusterLedger
+  ) -> SchedulerDeadlineMutationOutcome {
+    guard thread != 0 else { return deadlineRejection(.invalidRequest) }
+    guard let location = residentCPU(of: thread) else {
+      return deadlineRejection(.ambiguousThread)
+    }
+    guard let cpu = location else { return deadlineRejection(.unknownThread) }
+    guard let reservation = cpus[cpu].heart.pointee.realtimeReservationPpb(of: thread) else {
+      return deadlineRejection(.unknownThread)
+    }
+    guard reservation == 0 || ledger.canRelease(reservation, from: cpus[cpu].cluster) else {
+      return deadlineRejection(.ledgerRejected)
+    }
+    guard let transition = cpus[cpu].heart.pointee.remove(thread, now: now) else {
+      return deadlineRejection(.removalRejected)
+    }
+    if reservation != 0 {
+      _ = ledger.release(reservation, from: cpus[cpu].cluster)
+    }
+    return .removed(cpu: cpu, transition: transition)
+  }
 
   private func rejection(_ reason: SchedulerWakeRejection) -> SchedulerWakeOutcome {
     .rejected(reason)

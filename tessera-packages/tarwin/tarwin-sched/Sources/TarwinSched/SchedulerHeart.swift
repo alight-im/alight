@@ -143,6 +143,12 @@ public struct SchedulerHeart<Machine: SchedulerMachine>: ~Copyable {
     cpu.isStoppedAtUserReturn(id)
   }
 
+  /// Observational realtime reservation used by SMP admission composition
+  /// before replacement or teardown. Zero means no deadline reservation.
+  public mutating func realtimeReservationPpb(of id: UInt64) -> UInt64? {
+    cpu.realtimeReservationPpb(of: id)
+  }
+
   /// Create a suspended thread in the run queue. It cannot dispatch until
   /// wake; creation itself therefore never causes a machine switch.
   @discardableResult

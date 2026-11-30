@@ -168,6 +168,87 @@ final class SMPCoordinatorTests: XCTestCase {
     }
   }
 
+  func testDeadlineCreateRollsBackLedgerWhenQueueRejectsDuplicate() {
+    let fixture = SMPFixture([SMPTopology(cluster: 0, energy: 1)])
+    threeClusterLedger { ledger in
+      fixture.withCoordinator { coordinator in
+        let outcome = coordinator.createDeadline(
+          thread: 4, cpu: 0, budget: 1_000_000, period: 10_000_000, deadline: 5_000_000,
+          jobUsedPpb: 0, jobLimitPpb: .max, entitled: true, ledger: &ledger)
+        XCTAssertEqual(outcome, .admitted(cpu: 0))
+        let request = reservationPpb(1_000_000, 10_000_000, 5_000_000)
+        XCTAssertEqual(ledger.usedPpb(of: 0), request)
+        XCTAssertEqual(fixture.heart(0).pointee.realtimeReservationPpb(of: 4), request)
+
+        let duplicate = coordinator.createDeadline(
+          thread: 4, cpu: 0, budget: 1_000_000, period: 10_000_000, deadline: 5_000_000,
+          jobUsedPpb: 0, jobLimitPpb: .max, entitled: true, ledger: &ledger)
+        XCTAssertEqual(duplicate, .rejected(.queueRejected))
+        XCTAssertEqual(ledger.usedPpb(of: 0), request)
+      }
+    }
+  }
+
+  func testDeadlineClusterAdmissionFailureCreatesNoQueueOrLedgerCharge() {
+    let fixture = SMPFixture([SMPTopology(cluster: 0, energy: 1)])
+    threeClusterLedger { ledger in
+      fixture.withCoordinator { coordinator in
+        let outcome = coordinator.createDeadline(
+          thread: 5, cpu: 0, budget: 1_000_000, period: 10_000_000, deadline: 5_000_000,
+          jobUsedPpb: 0, jobLimitPpb: 10_000_000, entitled: true, ledger: &ledger)
+        XCTAssertEqual(outcome, .rejected(.admissionRejected))
+        XCTAssertEqual(ledger.usedPpb(of: 0), 0)
+        XCTAssertEqual(fixture.heart(0).pointee.residence(of: 5), .absent)
+      }
+    }
+  }
+
+  func testDeadlineReclassifyAndRemovalKeepClusterLedgerExact() {
+    let fixture = SMPFixture([SMPTopology(cluster: 0, energy: 1)])
+    threeClusterLedger { ledger in
+      fixture.withCoordinator { coordinator in
+        let created = coordinator.createDeadline(
+          thread: 6, cpu: 0, budget: 1_000_000, period: 10_000_000, deadline: 5_000_000,
+          jobUsedPpb: 0, jobLimitPpb: .max, entitled: true, ledger: &ledger)
+        XCTAssertEqual(created, .admitted(cpu: 0))
+        let old = reservationPpb(1_000_000, 10_000_000, 5_000_000)
+        let new = reservationPpb(2_000_000, 10_000_000, 6_000_000)
+        XCTAssertEqual(ledger.usedPpb(of: 0), old)
+
+        let reclassified = coordinator.reclassifyDeadline(
+          thread: 6, budget: 2_000_000, period: 10_000_000, deadline: 6_000_000,
+          now: 0, jobUsedPpb: 0, jobLimitPpb: .max, entitled: true, ledger: &ledger)
+        XCTAssertEqual(reclassified, .reclassified(cpu: 0))
+        XCTAssertEqual(ledger.usedPpb(of: 0), new)
+        XCTAssertEqual(fixture.heart(0).pointee.realtimeReservationPpb(of: 6), new)
+
+        let removed = coordinator.removeThread(6, now: 1, ledger: &ledger)
+        XCTAssertEqual(removed, .removed(cpu: 0, transition: .remainedIdle))
+        XCTAssertEqual(ledger.usedPpb(of: 0), 0)
+        XCTAssertEqual(fixture.heart(0).pointee.residence(of: 6), .absent)
+      }
+    }
+  }
+
+  func testDeadlineReclassifyFailureLeavesLedgerAndQueueUnchanged() {
+    let fixture = SMPFixture([SMPTopology(cluster: 0, energy: 1)])
+    threeClusterLedger { ledger in
+      fixture.withCoordinator { coordinator in
+        let created = coordinator.createDeadline(
+          thread: 7, cpu: 0, budget: 1_000_000, period: 10_000_000, deadline: 5_000_000,
+          jobUsedPpb: 0, jobLimitPpb: .max, entitled: true, ledger: &ledger)
+        XCTAssertEqual(created, .admitted(cpu: 0))
+        let old = reservationPpb(1_000_000, 10_000_000, 5_000_000)
+        let rejected = coordinator.reclassifyDeadline(
+          thread: 7, budget: 9_000_000, period: 10_000_000, deadline: 9_000_000,
+          now: 0, jobUsedPpb: 0, jobLimitPpb: 100_000_000, entitled: true, ledger: &ledger)
+        XCTAssertEqual(rejected, .rejected(.admissionRejected))
+        XCTAssertEqual(ledger.usedPpb(of: 0), old)
+        XCTAssertEqual(fixture.heart(0).pointee.realtimeReservationPpb(of: 7), old)
+      }
+    }
+  }
+
   func testSleepingWakeMigratesToLeastEnergyCPUAndMovesMachineFrameFirst() throws {
     let fixture = SMPFixture([
       SMPTopology(cluster: 0, energy: 8),

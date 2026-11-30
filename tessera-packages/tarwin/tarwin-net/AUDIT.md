@@ -235,11 +235,13 @@ quiet-time policy across worker generations remains a composition concern.
     delivery, pin memory resolution and automatic buffer reposting into
     the worker task loop.
 18. `InterfaceOffloads` now enumerates checksum, TCP segmentation, UDP
-    segmentation, receive coalescing and VLAN capabilities, and loopback is
-    a first-class driverless interface kind. Remaining gap: the endpoint and
-    ring data paths do not yet negotiate or consume those capabilities —
-    checksum is software-always in the wire codecs, and UDP GSO/GRO remains
-    disconnected from interface offload state.
+    segmentation, receive coalescing and VLAN capabilities, loopback is
+    a first-class driverless interface kind, and network ring entries carry
+    validated offload flags plus segment size in the previously unused
+    record words (zero-filled legacy records decode unchanged). Remaining
+    gap: the endpoint and queue data paths do not yet propagate or consume
+    that metadata — checksum is software-always in the wire codecs, and
+    UDP GSO/GRO remains disconnected from interface offload state.
 
 ## §21.5 Queueing
 

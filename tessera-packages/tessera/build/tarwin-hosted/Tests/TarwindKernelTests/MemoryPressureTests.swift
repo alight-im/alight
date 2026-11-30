@@ -146,5 +146,64 @@ final class MemoryPressureTests: XCTestCase {
     XCTAssertEqual(host.lock.withLock { host.panics }, 1)
     XCTAssertTrue(kernel.state.lock.withLock { kernel.state.stopped })
   }
+  func testExactFootprintAboveLimitJetsamsProcess() throws {
+    let kernel = try boot()
+    defer { kernel.shutdown() }
+    makeRootCached(kernel)
+    kernel.state.lock.withLock {
+      var policy = kernel.state.jobTree.pointee.policy(kernel.state.jobTree.pointee.root)!
+      policy.footprint = hostedPageSize
+      XCTAssertTrue(kernel.state.jobTree.pointee.tighten(kernel.state.jobTree.pointee.root, to: policy))
+    }
+    let process = kernel.createKernelProcess(name: "footprint-limit")
+    let hosted = try attachHosted(kernel, process)
+    try mapAnonymous(hosted, pages: 2)
+    XCTAssertEqual(hosted.space.footprint, 2 * hostedPageSize)
+
+    let record = try XCTUnwrap(kernel.state.lock.withLock { kernel.state.processes[process] })
+    var terminated: [(UInt64, TarwindProcessID)] = []
+    kernel.state.lock.withLock {
+      kernel.state.pressureTerminationHandler = { event, process in terminated.append((event.process, process)) }
+      kernel.state.synchronizeFootprint(record)
+    }
+
+    let koid = kernel.state.lock.withLock { kernel.state.processes[process]?.processHeader.pointee.koid }
+    XCTAssertEqual(terminated.count, 1)
+    XCTAssertEqual(terminated.first?.0, koid)
+    XCTAssertEqual(terminated.first?.1, process)
+    let event = kernel.state.lock.withLock { kernel.state.jetsamLedger.pointee.event(1) }
+    XCTAssertEqual(event?.koid, koid)
+    XCTAssertEqual(event?.band, 0)
+    XCTAssertEqual(event?.bytes, 2 * hostedPageSize)
+    XCTAssertEqual(event?.reason, .footprintLimit)
+    XCTAssertFalse(kernel.state.lock.withLock { kernel.state.stopped })
+  }
+
+  func testExactFootprintAtLimitSynchronizesWithoutJetsam() throws {
+    let kernel = try boot()
+    defer { kernel.shutdown() }
+    makeRootCached(kernel)
+    kernel.state.lock.withLock {
+      var policy = kernel.state.jobTree.pointee.policy(kernel.state.jobTree.pointee.root)!
+      policy.footprint = hostedPageSize
+      XCTAssertTrue(kernel.state.jobTree.pointee.tighten(kernel.state.jobTree.pointee.root, to: policy))
+    }
+    let process = kernel.createKernelProcess(name: "footprint-at-limit")
+    let hosted = try attachHosted(kernel, process)
+    try mapAnonymous(hosted)
+
+    let record = try XCTUnwrap(kernel.state.lock.withLock { kernel.state.processes[process] })
+    var terminated: [UInt64] = []
+    kernel.state.lock.withLock {
+      kernel.state.pressureTerminationHandler = { event, _ in terminated.append(event.process) }
+      kernel.state.synchronizeFootprint(record)
+      XCTAssertEqual(
+        kernel.state.jobTree.pointee.usage(kernel.state.jobTree.pointee.root)?.footprint,
+        hostedPageSize)
+    }
+    XCTAssertTrue(terminated.isEmpty)
+    XCTAssertFalse(kernel.state.lock.withLock { kernel.state.stopped })
+  }
+
 }
 #endif

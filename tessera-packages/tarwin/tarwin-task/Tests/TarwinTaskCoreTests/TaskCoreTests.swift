@@ -458,6 +458,145 @@ private func withJobTable(_ body: (inout JobTable) throws -> Void) throws {
   }
 }
 
+@Test func jobRealtimeAccountingChargesAndReleasesWholeAncestryAtomically() throws {
+  try withJobTable { table in
+    let rootCreated = table.createRoot(id: 1, policy: policy(realtimePpb: 500_000_000))
+    let childCreated = table.createJob(parent: 1, id: 2, policy: policy(realtimePpb: 300_000_000))
+    let siblingCreated = table.createJob(parent: 1, id: 3, policy: policy(realtimePpb: 300_000_000))
+    #expect(rootCreated)
+    #expect(childCreated)
+    #expect(siblingCreated)
+
+    let reserved = table.reserveRealtime(in: 2, request: 200_000_000)
+    #expect(reserved)
+    #expect(table.realtimeUsedPpb(for: 1) == 200_000_000)
+    #expect(table.realtimeUsedPpb(for: 2) == 200_000_000)
+    #expect(table.realtimeUsedPpb(for: 3) == 0)
+    let overChild = table.reserveRealtime(in: 2, request: 100_000_001)
+    #expect(!overChild)
+    #expect(table.realtimeUsedPpb(for: 1) == 200_000_000)
+    #expect(table.realtimeUsedPpb(for: 2) == 200_000_000)
+    let enlarged = table.replaceRealtime(in: 2, old: 200_000_000, with: 250_000_000)
+    let impossibleReplacement = table.replaceRealtime(in: 2, old: 250_000_000, with: 300_000_001)
+    let reduced = table.replaceRealtime(in: 2, old: 250_000_000, with: 100_000_000)
+    #expect(enlarged)
+    #expect(!impossibleReplacement)
+    #expect(reduced)
+    #expect(table.realtimeUsedPpb(for: 1) == 100_000_000)
+    #expect(table.realtimeUsedPpb(for: 2) == 100_000_000)
+
+    let siblingReserved = table.reserveRealtime(in: 3, request: 300_000_000)
+    #expect(siblingReserved)
+    #expect(table.realtimeUsedPpb(for: 1) == 400_000_000)
+    let fillRoot = table.reserveRealtime(in: 2, request: 100_000_000)
+    #expect(fillRoot)
+    #expect(table.realtimeUsedPpb(for: 1) == 500_000_000)
+    let overRoot = table.reserveRealtime(in: 2, request: 1)
+    let overRelease = table.releaseRealtime(in: 2, request: 200_000_001)
+    let released = table.releaseRealtime(in: 2, request: 200_000_000)
+    #expect(!overRoot)
+    #expect(!overRelease)
+    #expect(released)
+    #expect(table.realtimeUsedPpb(for: 1) == 300_000_000)
+    #expect(table.realtimeUsedPpb(for: 2) == 0)
+  }
+}
+
+@Test func jobExceptionChannelsCollectOwningJobThenAncestorsWithoutTruncation() throws {
+  try withJobTable { table in
+    let rootCreated = table.createRoot(id: 1, policy: policy())
+    let childCreated = table.createJob(parent: 1, id: 2, policy: policy())
+    let grandchildCreated = table.createJob(parent: 2, id: 3, policy: policy())
+    let rootChannel = table.setExceptionChannel(of: 1, to: 10)
+    let childChannel = table.setExceptionChannel(of: 2, to: 20)
+    let grandchildChannel = table.setExceptionChannel(of: 3, to: 30)
+    #expect(rootCreated)
+    #expect(childCreated)
+    #expect(grandchildCreated)
+    #expect(rootChannel)
+    #expect(childChannel)
+    #expect(grandchildChannel)
+
+    var channels = [UInt64](repeating: 0, count: 4)
+    let collected = channels.withUnsafeMutableBufferPointer { buffer in
+      table.exceptionChannelChain(of: 3, into: buffer)
+    }
+    #expect(collected == 3)
+    #expect(Array(channels[..<3]) == [30, 20, 10])
+
+    let cleared = table.setExceptionChannel(of: 2, to: 0)
+    let skippingZero = channels.withUnsafeMutableBufferPointer { buffer in
+      table.exceptionChannelChain(of: 3, into: buffer)
+    }
+    #expect(cleared)
+    #expect(skippingZero == 2)
+    #expect(Array(channels[..<2]) == [30, 10])
+
+    var short = [UInt64](repeating: 99, count: 2)
+    let truncated = short.withUnsafeMutableBufferPointer { buffer in
+      table.exceptionChannelChain(of: 3, into: buffer)
+    }
+    #expect(truncated == nil)
+    #expect(short == [99, 99])
+    var empty = [UInt64]()
+    let unknown = empty.withUnsafeMutableBufferPointer { buffer in
+      table.exceptionChannelChain(of: 99, into: buffer)
+    }
+    #expect(unknown == nil)
+  }
+}
+
+@Test func jobFreezeSchedulerStopsCommitBeforeNotificationAndReleaseBeforeClearing() throws {
+  try withJobTable { table in
+    let rootCreated = table.createRoot(id: 1, policy: policy())
+    #expect(rootCreated)
+    var freezeSlots = [JobFreezeSlot](repeating: JobFreezeSlot(), count: 2)
+    freezeSlots.withUnsafeMutableBufferPointer { buffer in
+      var controller = JobFreezeController(storage: buffer)
+      let added = controller.addThread(10, to: 1, in: table)
+      let entered = controller.enterKernel(10, in: table)
+      let frozen = controller.freeze(1, in: &table)
+      #expect(added)
+      #expect(entered)
+      #expect(frozen)
+
+      var installed = false
+      let failedInstall = controller.returnToUser(10, in: table) { thread in
+        #expect(thread == 10)
+        return false
+      }
+      #expect(failedInstall == .stopNotificationFailed)
+      #expect(controller.location(of: 10) == .stoppedAtUserReturn)
+      #expect(!installed)
+      let failedRetry = controller.notifyUserReturnStop(10) { _ in false }
+      let retry = controller.notifyUserReturnStop(10) { thread in
+        installed = thread == 10
+        return true
+      }
+      #expect(!failedRetry)
+      #expect(retry)
+
+      var releaseCalls = 0
+      let failedThaw = controller.thaw(1, in: &table) { thread in
+        #expect(thread == 10)
+        releaseCalls += 1
+        return false
+      }
+      #expect(failedThaw == 0)
+      #expect(controller.location(of: 10) == .stoppedAtUserReturn)
+      let released = controller.thaw(1, in: &table) { thread in
+        #expect(thread == 10)
+        releaseCalls += 1
+        return true
+      }
+      #expect(released == 1)
+      #expect(releaseCalls == 2)
+      #expect(controller.location(of: 10) == .outsideKernel)
+      #expect(installed)
+    }
+  }
+}
+
 @Test func killOnCloseIsReportedOnlyWhenTheLastJobHandleCloses() throws {
   try withJobTable { table in
     let created = table.createRoot(id: 1, policy: policy(kill: true))
@@ -533,6 +672,58 @@ private func withJobTable(_ body: (inout JobTable) throws -> Void) throws {
   #expect(SynchronousFaultKind.pointerAuthentication.runtimeCode == nil)
   #expect(SynchronousFaultKind.controlFlow.runtimeCode == nil)
   #expect(SynchronousFaultKind.tagCheck.runtimeCode == TIRRuntimeFault.tagCheck)
+}
+
+@Test func exceptionRoutingCollectsJobChannelsBeforeRouting() throws {
+  try withJobTable { table in
+    let rootCreated = table.createRoot(id: 1, policy: policy())
+    let childCreated = table.createJob(parent: 1, id: 2, policy: policy())
+    let rootChannel = table.setExceptionChannel(of: 1, to: 10)
+    let childChannel = table.setExceptionChannel(of: 2, to: 20)
+    #expect(rootCreated)
+    #expect(childCreated)
+    #expect(rootChannel)
+    #expect(childChannel)
+
+    var registers = [UInt64](repeating: 0, count: 31)
+    let backtrace: [UInt64] = [0x100]
+    var scratch = [UInt64](repeating: 0, count: 4)
+    var delivered: [UInt64] = []
+    let resolution = registers.withUnsafeBufferPointer { regs in
+      backtrace.withUnsafeBufferPointer { trace in
+        scratch.withUnsafeMutableBufferPointer { ancestors in
+          guard let message = ExceptionMessage(
+            kind: .breakpoint, faultingAddress: 0x2000, registers: regs, backtrace: trace)
+          else { return ExceptionResolution.processTerminated(recordCrashReport: false) }
+          return ExceptionRouter.route(
+            message, threadChannel: nil, processChannel: 5, job: 2, in: table,
+            ancestorScratch: ancestors, systemCrashHandler: 99
+          ) { channel, _ in
+            delivered.append(channel)
+            return channel == 10 ? .resumeThread : .unavailable
+          }
+        }
+      }
+    }
+    #expect(delivered == [5, 20, 10])
+    #expect(resolution == .threadResumed(channel: 10))
+
+    var short = [UInt64](repeating: 0, count: 1)
+    let truncated = registers.withUnsafeBufferPointer { regs in
+      backtrace.withUnsafeBufferPointer { trace in
+        short.withUnsafeMutableBufferPointer { ancestors in
+          guard let message = ExceptionMessage(
+            kind: .breakpoint, faultingAddress: 0x2000, registers: regs, backtrace: trace)
+          else { return ExceptionResolution.processTerminated(recordCrashReport: false) }
+          return ExceptionRouter.route(
+            message, threadChannel: nil, processChannel: nil, job: 2, in: table,
+            ancestorScratch: ancestors, systemCrashHandler: 99
+          ) { _, _ in .unavailable }
+        }
+      }
+    }
+    #expect(truncated == .processTerminated(recordCrashReport: true))
+  }
 }
 
 @Test func terminationIsOnceOnlyAndRequiresManageForKill() {

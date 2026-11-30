@@ -116,6 +116,14 @@ public struct BootstrapCPU: ~Copyable {
     return slots[i].userReturnStopped
   }
 
+  /// Current realtime reservation of one resident thread, zero for a thread
+  /// outside the deadline class. SMP admission composition reads this before
+  /// replacement or teardown; it does not mutate accounting.
+  public mutating func realtimeReservationPpb(of id: UInt64) -> UInt64? {
+    guard let i = find(id), slots[i].state != .free else { return nil }
+    return slots[i].reservation
+  }
+
   /// Mark the scheduler-visible result of the job-freeze user-return gate.
   /// The caller sets this only when the architecture is at that boundary;
   /// freezing a job while a thread runs inside the kernel does not itself
