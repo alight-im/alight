@@ -22,9 +22,10 @@
 #
 # Revisited on 2026-12-02 with the owner: the projects already public on
 # GitHub through their own mirrors, plus our open-source infrastructure
-# (Cairn, MeshScale, kcode) and the dependencies they need to build. Only
-# genuinely open-source Swift libraries are listed; the design system, the
-# account packages and the other subscription clients stay private.
+# (Cairn, MeshScale, kcode) and those dependencies of theirs that are
+# themselves open source. Only genuinely open-source Swift libraries are
+# listed; the design system, the account packages and the other subscription
+# clients stay private.
 
 # The front door: the README, the release policy, the public maps enumerated
 # below and the top-level agent rules. Maps are explicit rather than a glob so
@@ -75,7 +76,9 @@ swift-packages/alight-keys since 16315
 swift-packages/kwift-log since 1654
 
 # Infrastructure: Cairn (version control and review), MeshScale (the mesh
-# VPN) and kcode (the build tool). The cloud services stay private.
+# VPN) and kcode (the build tool). The cloud services stay private. Cairn is
+# source-published ahead of a complete public dependency split; do not add
+# its private implementation dependencies merely to make the mirror build it.
 infrastructure/cairn-swift since 1654
 infrastructure/meshscale since 1654
 apps/kcode since 1654
