@@ -12,6 +12,7 @@ with `dt.*` or `acpi.*` properties and the resources each device was given.
 | `acpiPlatformNodes` | Walks the namespace as ACPI initialization does (`_INI`, `_STA`) and describes each present device from `_HID`, `_CID`, `_UID`, `_ADR`, `_CRS` and `_PRW` |
 | `acpiResources` | Decodes a resource template into memory blocks, port blocks, interrupts, I2C, SPI and UART serial-bus connections (`I2cSerialBus`, `SpiSerialBus`, `UartSerialBus`) and interrupts that are a GPIO controller's pin (`GpioInt`) |
 | `acpiDeviceProperties` | Decodes the Device Properties pairs of `_DSD` into ordered typed values, keeping key bytes and namespace references exact while leaving other well-formed device-data UUIDs to their owners |
+| `designWareGPIODescription(acpi:controller:)` | Reads a DesignWare GPIO controller's port indexes and widths from the `_DSD` device properties of its child devices, including children too data-like to become platform nodes themselves |
 | `platformInventory` | Composes either source into a `PlatformInventory`, indexed by path, parent and identity |
 
 A node's identities are ordered most specific first (each `compatible`
