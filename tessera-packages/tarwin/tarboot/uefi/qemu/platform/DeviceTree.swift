@@ -1,0 +1,450 @@
+// The machine description the platform stand-in publishes as a flattened
+// device tree (decision BO-098): the QEMU virt machine's memory, processors,
+// GICv3 interrupt controller, timer, PSCI, console UART and firmware
+// configuration device, so a kernel composition that reads its interrupt
+// controller and processors from the device tree finds the machine it is
+// really running on. What varies with the machine's configuration — the
+// memory size, the processors and the GIC — is read from the machine's own
+// ACPI MADT and memory map; what is fixed in the machine's design carries
+// the same values QEMU's own device tree statement of `virt` carries.
+//
+// Everything here is byte work over caller-owned memory: no allocation, no
+// runtime, so the same source compiles into the freestanding application
+// and into the host check (check-tree.sh).
+
+/// A big-endian 32-bit store.
+func be32(_ at: UnsafeMutableRawPointer, _ value: UInt32) {
+  at.storeBytes(of: UInt8(truncatingIfNeeded: value >> 24), as: UInt8.self)
+  at.storeBytes(of: UInt8(truncatingIfNeeded: value >> 16), toByteOffset: 1, as: UInt8.self)
+  at.storeBytes(of: UInt8(truncatingIfNeeded: value >> 8), toByteOffset: 2, as: UInt8.self)
+  at.storeBytes(of: UInt8(truncatingIfNeeded: value), toByteOffset: 3, as: UInt8.self)
+}
+
+func put64be(_ at: UnsafeMutableRawPointer, _ value: UInt64) {
+  be32(at, UInt32(truncatingIfNeeded: value >> 32))
+  be32(at.advanced(by: 4), UInt32(truncatingIfNeeded: value))
+}
+
+/// Writes `text` without its terminator, returning the bytes written.
+func putBytes(_ at: UnsafeMutableRawPointer, _ text: StaticString) -> Int {
+  let count = text.utf8CodeUnitCount
+  for index in 0..<count {
+    at.storeBytes(of: text.utf8Start[index], toByteOffset: index, as: UInt8.self)
+  }
+  return count
+}
+
+/// Lowercase hexadecimal of the low 32 bits of `value` written into `at`
+/// (room for 8 digits); the digit count is returned.
+func putHex(_ at: UnsafeMutableRawPointer, _ value: UInt64) -> Int {
+  var digits = InlineArray<8, UInt8>(repeating: 0)
+  var number = UInt32(truncatingIfNeeded: value)
+  var count = 0
+  if number == 0 {
+    at.storeBytes(of: 0x30, as: UInt8.self)
+    return 1
+  }
+  while number != 0 {
+    let digit = UInt8(number & 0xf)
+    digits[count] = digit < 10 ? 0x30 + digit : 0x61 &+ digit &- 10
+    number >>= 4
+    count += 1
+  }
+  for index in 0..<count {
+    at.storeBytes(of: digits[count - 1 - index], toByteOffset: index, as: UInt8.self)
+  }
+  return count
+}
+
+/// An FDT writer: the structure block grows forwards in `structure`, the
+/// strings block forwards in `strings`. Both buffers are caller-owned and
+/// never overrun; overflow is a hard failure because a truncated tree is
+/// malformed input, not a description of anything.
+struct TreeWriter {
+  let structure: UnsafeMutableRawPointer
+  let structureCapacity: Int
+  let strings: UnsafeMutableRawPointer
+  let stringsCapacity: Int
+  var structureLength = 0
+  var stringsLength = 0
+  var failed = false
+
+  mutating func token(_ value: UInt32) {
+    guard structureLength + 4 <= structureCapacity else { failed = true; return }
+    be32(structure.advanced(by: structureLength), value)
+    structureLength += 4
+  }
+
+  mutating func alignStructure() {
+    while structureLength & 3 != 0 { structureLength += 1 }
+  }
+
+  /// Offset of `name` in the strings block, appending it when not present.
+  mutating func nameOffset(_ name: StaticString) -> UInt32 {
+    let count = name.utf8CodeUnitCount
+    var at = 0
+    while at + count < stringsLength {
+      var same = true
+      for index in 0..<count
+      where strings.load(fromByteOffset: at + index, as: UInt8.self) != name.utf8Start[index] {
+        same = false
+      }
+      if same, strings.load(fromByteOffset: at + count, as: UInt8.self) == 0 {
+        return UInt32(at)
+      }
+      at += 1
+    }
+    guard stringsLength + count + 1 <= stringsCapacity else { failed = true; return 0 }
+    for index in 0..<count {
+      strings.storeBytes(of: name.utf8Start[index], toByteOffset: stringsLength + index, as: UInt8.self)
+    }
+    strings.storeBytes(of: 0, toByteOffset: stringsLength + count, as: UInt8.self)
+    let start = stringsLength
+    stringsLength += count + 1
+    return UInt32(start)
+  }
+
+  mutating func beginNode(_ name: StaticString) {
+    token(1)
+    guard !failed, structureLength + name.utf8CodeUnitCount + 8 <= structureCapacity else {
+      failed = true
+      return
+    }
+    let written = putBytes(structure.advanced(by: structureLength), name)
+    structureLength += written + 1  // the terminator byte
+    alignStructure()
+  }
+
+  /// A node name of a static part, `@` and the hexadecimal unit address.
+  mutating func beginNodeAt(_ name: StaticString, unit: UInt64) {
+    token(1)
+    guard !failed, structureLength + name.utf8CodeUnitCount + 16 <= structureCapacity else {
+      failed = true
+      return
+    }
+    let written = putBytes(structure.advanced(by: structureLength), name)
+    structure.storeBytes(of: 0x40, toByteOffset: structureLength + written, as: UInt8.self)
+    let digits = putHex(structure.advanced(by: structureLength + written + 1), unit)
+    structureLength += written + 1 + digits + 1
+    alignStructure()
+  }
+
+  mutating func endNode() {
+    token(2)
+  }
+
+  mutating func beginProperty(_ name: StaticString, length: Int) -> Int {
+    token(3)
+    guard structureLength + 8 + length <= structureCapacity else { failed = true; return 0 }
+    be32(structure.advanced(by: structureLength), UInt32(length))
+    be32(structure.advanced(by: structureLength + 4), nameOffset(name))
+    structureLength += 8
+    return structureLength
+  }
+
+  mutating func endProperty(length: Int) {
+    structureLength += length
+    alignStructure()
+  }
+
+  mutating func property(_ name: StaticString, _ text: StaticString) {
+    let count = text.utf8CodeUnitCount + 1
+    let at = beginProperty(name, length: count)
+    guard !failed else { return }
+    _ = putBytes(structure.advanced(by: at), text)
+    structure.storeBytes(of: 0, toByteOffset: at + count - 1, as: UInt8.self)
+    endProperty(length: count)
+  }
+
+  mutating func propertyCell(_ name: StaticString, _ value: UInt32) {
+    let at = beginProperty(name, length: 4)
+    guard !failed else { return }
+    be32(structure.advanced(by: at), value)
+    endProperty(length: 4)
+  }
+
+  mutating func propertyEmpty(_ name: StaticString) {
+    _ = beginProperty(name, length: 0)
+    endProperty(length: 0)
+  }
+
+  /// A string-list property: each string NUL-terminated in sequence.
+  mutating func propertyList3(
+    _ name: StaticString, _ a: StaticString, _ b: StaticString, _ c: StaticString
+  ) {
+    let la = a.utf8CodeUnitCount + 1
+    let lb = b.utf8CodeUnitCount + 1
+    let lc = c.utf8CodeUnitCount + 1
+    let length = la + lb + lc
+    let at = beginProperty(name, length: length)
+    guard !failed else { return }
+    _ = putBytes(structure.advanced(by: at), a)
+    _ = putBytes(structure.advanced(by: at + la), b)
+    _ = putBytes(structure.advanced(by: at + la + lb), c)
+    endProperty(length: length)
+  }
+
+  mutating func finish() {
+    token(9)
+  }
+}
+
+// MARK: - ACPI evidence
+
+/// Facts collected from the machine's ACPI MADT.
+struct MachineInterruptFacts {
+  var processorCount = 0
+  var distributor: UInt64 = 0
+  var redistributorBase: UInt64 = 0
+  var redistributorBytes: UInt64 = 0
+  var translationService: UInt64 = 0
+
+  init() {}
+}
+
+/// Reads the enabled processors' MPIDR values and the machine's GIC facts
+/// out of a MADT (`table` at its first byte, `bytes` its stated length or
+/// more). Writes at most `capacity` MPIDR values to `processors` and
+/// returns the facts; anything absent is zero. Entry layouts follow ACPI's
+/// interrupt controller structure definitions: GICC type 11 with flags at
+/// offset 12 (bit 0 enabled) and MPIDR at 68, GICD type 12 with its base
+/// at 8, GICR type 14 with the region base at 4 and length at 12, ITS type
+/// 15 with its base at 8.
+func readMADT(
+  _ table: UnsafeRawPointer, bytes: Int,
+  processors: UnsafeMutablePointer<UInt64>, capacity: Int
+) -> MachineInterruptFacts {
+  var facts = MachineInterruptFacts()
+  guard bytes >= 44 else { return facts }
+  var cursor = 44
+  while cursor + 2 <= bytes {
+    let type = table.load(fromByteOffset: cursor, as: UInt8.self)
+    let length = Int(table.load(fromByteOffset: cursor + 1, as: UInt8.self))
+    guard length >= 2, cursor + length <= bytes else { break }
+    if type == 11, length >= 76 {
+      let flags = table.loadUnaligned(fromByteOffset: cursor + 12, as: UInt32.self)
+      // Enabled, or online-capable without being enabled (ACPI 6.5: the two
+      // exclude each other); both are processors the machine states.
+      let usable = flags & 1 != 0 || (flags & 8 != 0 && flags & 1 == 0)
+      if usable {
+        if facts.processorCount < capacity {
+          processors[facts.processorCount] = table.loadUnaligned(
+            fromByteOffset: cursor + 68, as: UInt64.self)
+        }
+        // Past capacity the count still rises, so the caller fails closed
+        // rather than publish a tree missing processors.
+        facts.processorCount += 1
+      }
+    } else if type == 12, length >= 24, facts.distributor == 0 {
+      facts.distributor = table.loadUnaligned(fromByteOffset: cursor + 8, as: UInt64.self)
+    } else if type == 14, length >= 16, facts.redistributorBase == 0 {
+      facts.redistributorBase = table.loadUnaligned(fromByteOffset: cursor + 4, as: UInt64.self)
+      facts.redistributorBytes = UInt64(
+        table.loadUnaligned(fromByteOffset: cursor + 12, as: UInt32.self))
+    } else if type == 15, length >= 20, facts.translationService == 0 {
+      facts.translationService = table.loadUnaligned(fromByteOffset: cursor + 8, as: UInt64.self)
+    }
+    cursor += length
+  }
+  return facts
+}
+
+/// The machine's RAM size for the memory node: QEMU `virt` RAM is one
+/// contiguous block at 0x4000_0000, so the size is the highest end of any
+/// conventional-memory descriptor minus that base. `descriptors` is the
+/// memory map's first descriptor, `mapBytes` the bytes the call filled and
+/// `stride` the descriptor size it reported. Zero when no conventional
+/// memory covers the base.
+func machineMemoryBytes(
+  _ descriptors: UnsafeRawPointer, mapBytes: Int, stride: Int
+) -> UInt64 {
+  let base: UInt64 = 0x4000_0000
+  guard stride >= 40, mapBytes >= stride else { return 0 }
+  var end: UInt64 = 0
+  var covered = false
+  var cursor = 0
+  while cursor + stride <= mapBytes {
+    let entry = descriptors.advanced(by: cursor)
+    let type = entry.loadUnaligned(as: UInt32.self)
+    let start = entry.loadUnaligned(fromByteOffset: 8, as: UInt64.self)
+    let pages = entry.loadUnaligned(fromByteOffset: 24, as: UInt64.self)
+    if type == 7, pages != 0 {
+      let limit = start &+ (pages &<< 12)
+      if limit > end { end = limit }
+      if start <= base, limit > base { covered = true }
+    }
+    cursor += stride
+  }
+  guard covered, end > base else { return 0 }
+  return end - base
+}
+
+// MARK: - The tree
+
+/// Writes the machine's flattened device tree into `output` (zero-filled by
+/// the caller, `capacity` bytes, at least 8 KiB) using `strings` as scratch
+/// for the strings block (1 KiB serves every machine). Returns the tree's
+/// length, or zero when the buffers do not hold it or the facts are not a
+/// machine: memory, at least one processor and a GIC are required. The
+/// phandle of the interrupt controller is 1, referenced from the root.
+func buildMachineTree(
+  output: UnsafeMutableRawPointer, capacity: Int,
+  strings: UnsafeMutableRawPointer, stringsCapacity: Int,
+  memoryBase: UInt64, memoryBytes: UInt64,
+  processors: UnsafePointer<UInt64>, processorCount: Int,
+  facts: MachineInterruptFacts
+) -> Int {
+  guard memoryBase != 0, memoryBytes != 0, processorCount > 0,
+    facts.distributor != 0, facts.redistributorBase != 0, facts.redistributorBytes != 0
+  else { return 0 }
+  // The 40-byte header and the 16 bytes of an empty memory reserve map
+  // precede the structure block, which is written in place.
+  let structureAt = 56
+  var writer = TreeWriter(
+    structure: output.advanced(by: structureAt), structureCapacity: capacity - structureAt,
+    strings: strings, stringsCapacity: stringsCapacity)
+
+  writer.beginNode("")
+  writer.propertyCell("#address-cells", 2)
+  writer.propertyCell("#size-cells", 2)
+  writer.propertyCell("interrupt-parent", 1)
+  writer.property("compatible", "linux,dummy-virt")
+  writer.property("model", "linux,dummy-virt")
+  writer.propertyEmpty("dma-coherent")
+
+  // memory@<base>: the RAM block the memory map states.
+  writer.beginNodeAt("memory", unit: memoryBase)
+  writer.property("device_type", "memory")
+  let at = writer.beginProperty("reg", length: 16)
+  guard !writer.failed else { return 0 }
+  put64be(writer.structure.advanced(by: at), memoryBase)
+  put64be(writer.structure.advanced(by: at + 8), memoryBytes)
+  writer.endProperty(length: 16)
+  writer.endNode()
+
+  // cpus: one node per MADT-enabled processor, as QEMU states them.
+  writer.beginNode("cpus")
+  writer.propertyCell("#address-cells", 1)
+  writer.propertyCell("#size-cells", 0)
+  for index in 0..<processorCount {
+    let mpidr = processors[index]
+    writer.beginNodeAt("cpu", unit: mpidr & 0xffff_ffff)
+    writer.property("device_type", "cpu")
+    writer.property("compatible", "arm,cortex-a15")
+    writer.property("enable-method", "psci")
+    writer.propertyCell("reg", UInt32(truncatingIfNeeded: mpidr))
+    writer.endNode()
+  }
+  writer.endNode()
+
+  // PSCI as QEMU declares it: HVC conduit, v1.0 function identifiers.
+  writer.beginNode("psci")
+  writer.propertyList3("compatible", "arm,psci-1.0", "arm,psci-0.2", "arm,psci")
+  writer.property("method", "hvc")
+  writer.propertyCell("cpu_suspend", 0x8400_0001)
+  writer.propertyCell("cpu_off", 0x8400_0002)
+  writer.propertyCell("cpu_on", 0x8400_0003)
+  writer.propertyCell("migrate", 0x8400_0005)
+  writer.endNode()
+
+  // The GICv3 the MADT states, with its redistributor region and, when the
+  // machine has one, the interrupt translation service as its child.
+  writer.beginNodeAt("intc", unit: facts.distributor)
+  writer.property("compatible", "arm,gic-v3")
+  writer.propertyEmpty("interrupt-controller")
+  writer.propertyCell("#interrupt-cells", 3)
+  writer.propertyCell("#address-cells", 2)
+  writer.propertyCell("#size-cells", 2)
+  writer.propertyCell("#redistributor-regions", 1)
+  writer.propertyCell("phandle", 1)
+  writer.propertyEmpty("ranges")
+  let reg = writer.beginProperty("reg", length: 32)
+  guard !writer.failed else { return 0 }
+  put64be(writer.structure.advanced(by: reg), facts.distributor)
+  put64be(writer.structure.advanced(by: reg + 8), 0x1_0000)
+  put64be(writer.structure.advanced(by: reg + 16), facts.redistributorBase)
+  put64be(writer.structure.advanced(by: reg + 24), facts.redistributorBytes)
+  writer.endProperty(length: 32)
+  if facts.translationService != 0 {
+    writer.beginNodeAt("its", unit: facts.translationService)
+    writer.property("compatible", "arm,gic-v3-its")
+    writer.propertyEmpty("msi-controller")
+    writer.propertyCell("#msi-cells", 1)
+    let itsReg = writer.beginProperty("reg", length: 16)
+    guard !writer.failed else { return 0 }
+    put64be(writer.structure.advanced(by: itsReg), facts.translationService)
+    put64be(writer.structure.advanced(by: itsReg + 8), 0x2_0000)
+    writer.endProperty(length: 16)
+    writer.endNode()
+  }
+  writer.endNode()
+
+  // The architectural timer: PPI specifiers in the binding's order
+  // (secure EL1, non-secure EL1, virtual, EL2 physical), level-triggered
+  // high, matching what QEMU's own statement carries.
+  writer.beginNode("timer")
+  writer.property("compatible", "arm,armv8-timer")
+  writer.propertyEmpty("always-on")
+  let timerInts = writer.beginProperty("interrupts", length: 48)
+  guard !writer.failed else { return 0 }
+  for index in 0..<4 {
+    let number: UInt32 = index == 0 ? 13 : index == 1 ? 14 : index == 2 ? 11 : 10
+    let cell = writer.structure.advanced(by: timerInts + index * 12)
+    be32(cell, 1)
+    be32(cell.advanced(by: 4), number)
+    be32(cell.advanced(by: 8), 4)
+  }
+  writer.endProperty(length: 48)
+  writer.endNode()
+
+  // The machine's console UART and firmware configuration device, at the
+  // addresses the `virt` design fixes for them.
+  writer.beginNodeAt("pl011", unit: 0x900_0000)
+  writer.property("compatible", "arm,pl011")
+  let uartReg = writer.beginProperty("reg", length: 16)
+  guard !writer.failed else { return 0 }
+  put64be(writer.structure.advanced(by: uartReg), 0x900_0000)
+  put64be(writer.structure.advanced(by: uartReg + 8), 0x1000)
+  writer.endProperty(length: 16)
+  let uartInts = writer.beginProperty("interrupts", length: 12)
+  guard !writer.failed else { return 0 }
+  be32(writer.structure.advanced(by: uartInts), 0)
+  be32(writer.structure.advanced(by: uartInts + 4), 1)
+  be32(writer.structure.advanced(by: uartInts + 8), 4)
+  writer.endProperty(length: 12)
+  writer.endNode()
+
+  writer.beginNodeAt("fw-cfg", unit: 0x902_0000)
+  writer.property("compatible", "qemu,fw-cfg-mmio")
+  writer.propertyEmpty("dma-coherent")
+  let fwReg = writer.beginProperty("reg", length: 16)
+  guard !writer.failed else { return 0 }
+  put64be(writer.structure.advanced(by: fwReg), 0x902_0000)
+  put64be(writer.structure.advanced(by: fwReg + 8), 0x18)
+  writer.endProperty(length: 16)
+  writer.endNode()
+
+  writer.endNode()  // the root
+  writer.finish()
+  guard !writer.failed else { return 0 }
+
+  let stringsAt = structureAt + writer.structureLength
+  let total = stringsAt + writer.stringsLength
+  guard total <= capacity else { return 0 }
+  for index in 0..<writer.stringsLength {
+    output.storeBytes(
+      of: strings.load(fromByteOffset: index, as: UInt8.self),
+      toByteOffset: stringsAt + index, as: UInt8.self)
+  }
+  be32(output, 0xd00d_feed)
+  be32(output.advanced(by: 4), UInt32(total))
+  be32(output.advanced(by: 8), UInt32(structureAt))
+  be32(output.advanced(by: 12), UInt32(stringsAt))
+  be32(output.advanced(by: 16), 40)
+  be32(output.advanced(by: 20), 17)
+  be32(output.advanced(by: 24), 16)
+  be32(output.advanced(by: 28), 0)
+  be32(output.advanced(by: 32), UInt32(writer.stringsLength))
+  be32(output.advanced(by: 36), UInt32(writer.structureLength))
+  return total
+}
