@@ -60,6 +60,15 @@ private func signedX64Kernel() throws -> [UInt8] {
   return Array(archive[range])
 }
 
+private func signedW1Init() throws -> [UInt8] {
+  let root = URL(fileURLWithPath: #filePath)
+    .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+  let archive = try Array(Data(contentsOf: root.appendingPathComponent(
+    "w0/Tests/TarwinW0Tests/InteropW1/TEST-ONLY.TIR")))
+  let range = try XCTUnwrap(uncompressedArchiveMember(archive, "tessera.init"))
+  return Array(archive[range])
+}
+
 final class TargetSupportTests: XCTestCase {
   func testTargetFeatureSetMustBeCoveredByIndependentTrustedFeatures() {
     let baseline = targetNote("x64.v3", x64Features, 2)
@@ -141,32 +150,46 @@ final class TargetSupportTests: XCTestCase {
       trustedFeatures: featureSet(x64Modified)))
   }
 
-  func testSigningCandidateAdmissionRequiresTrustedTargetFeatures() throws {
-    let kernel = try signedX64Kernel()
+  func testSigningCandidateAdmissionRequiresTrainAndTrustedTargetFeatures() throws {
+    let initial = try signedW1Init()
     let zero = BlakeCv(w0: 0, w1: 0, w2: 0, w3: 0, w4: 0, w5: 0, w6: 0, w7: 0)
     var stack = [BlakeCv](repeating: zero, count: 54)
-    func admit(baseline: Bool, features: [String], processVScale: UInt8? = 2) -> Bool {
+    let armFeatures =
+      "bti crc dotprod fcma flagm flagm2 fp16 frintts jscvt lse lse2 pauth rcpc rcpc2 rdm sb ssbs"
+      .split(separator: " ").map(String.init).sorted()
+    let current = try XCTUnwrap(LoaderTrainVersion(year: 26, month: 11, week: 1))
+    func admit(
+      baseline: Bool, features: [String], processVScale: UInt8? = 1,
+      train: LoaderTrainVersion = current
+    ) -> Bool {
       let trusted = featureSet(features)
-      return kernel.withUnsafeBytes { image in
+      return initial.withUnsafeBytes { image in
         trusted.withUnsafeBytes { cpu in
           stack.withUnsafeMutableBufferPointer { scratch in
             inspectSigningCandidateForCPU(
-              image, machine: ElfMachine.x64, addressLimit: UInt64.max, finalized: false,
+              image, machine: ElfMachine.aarch64, addressLimit: UInt64.max, finalized: false,
               requiresEntry: true, architectureBaselineSupported: baseline,
-              trustedFeatures: cpu, processVScale: processVScale, scratch: scratch) != nil
+              trustedFeatures: cpu, processVScale: processVScale,
+              currentTrain: train, scratch: scratch) != nil
           }
         }
       }
     }
-    XCTAssertTrue(admit(baseline: true, features: x64Features))
-    XCTAssertFalse(admit(baseline: true, features: x64Features, processVScale: nil))
-    XCTAssertFalse(admit(baseline: true, features: x64Features, processVScale: 4))
-    XCTAssertTrue(admit(baseline: true, features: ["aaa"] + x64Features + ["zzz"]))
-    XCTAssertFalse(admit(baseline: false, features: x64Features))
-    var missing = x64Features
+    XCTAssertTrue(admit(baseline: true, features: armFeatures))
+    XCTAssertFalse(admit(baseline: true, features: armFeatures, processVScale: nil))
+    XCTAssertFalse(admit(baseline: true, features: armFeatures, processVScale: 2))
+    XCTAssertTrue(admit(baseline: true, features: ["aaa"] + armFeatures + ["zzz"]))
+    XCTAssertFalse(admit(baseline: false, features: armFeatures))
+    var missing = armFeatures
     missing.remove(at: 0)
     XCTAssertFalse(admit(baseline: true, features: missing))
-    XCTAssertFalse(admit(baseline: true, features: Array(x64Features.reversed())))
+    XCTAssertFalse(admit(baseline: true, features: Array(armFeatures.reversed())))
+    XCTAssertFalse(admit(
+      baseline: true, features: armFeatures,
+      train: try XCTUnwrap(LoaderTrainVersion(year: 26, month: 10, week: 4))))
+    XCTAssertFalse(admit(
+      baseline: true, features: armFeatures,
+      train: try XCTUnwrap(LoaderTrainVersion(year: 26, month: 11, week: 2))))
   }
 
   func testCPUFeatureIntersectionIsCanonicalAndComplete() {
