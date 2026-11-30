@@ -652,6 +652,160 @@ func clockChecks(_ kernel: inout Kernel, passed: inout UInt64) -> UInt64 {
 }
 
 
+/// One byte read of a memory object, or nil when the call does not return.
+func memoryByte(_ kernel: inout Kernel, _ memory: Handle, _ offset: UInt64) -> UInt8? {
+  var byte: UInt8 = 0
+  var ok = false
+  withUnsafeMutableBytes(of: &byte) { out in
+    ok = (try? kernel.memoryRead(memory, offset: offset, out: out)) != nil
+  }
+  return ok ? byte : nil
+}
+
+/// One byte written to a memory object: whether the call returned.
+func memoryByteWritten(
+  _ kernel: inout Kernel, _ memory: Handle, _ offset: UInt64, _ value: UInt8
+) -> Bool {
+  var byte = value
+  var ok = false
+  withUnsafeBytes(of: &byte) { input in
+    ok = (try? kernel.memoryWrite(memory, offset: offset, in: input)) != nil
+  }
+  return ok
+}
+
+/// Section 31 "Memory": memory objects over the kernel's pool. Creation,
+/// the zero fill, writes and reads across a page boundary, range and size
+/// refusals, resize, shared and copy-on-write slices, locking, and rights
+/// narrowing. No mapping: this probe's process never maps the objects it
+/// holds. Returns the number of the first check that failed, or zero.
+func memoryChecks(_ kernel: inout Kernel, kernelAddress: UInt64) -> UInt64 {
+  // A fresh object reads back zeros, in whole pages and across the seam.
+  guard let memory = try? kernel.memoryCreate(size: 8192, options: .resizable) else { return 100 }
+  var zeros = InlineArray<64, UInt8>(repeating: 1)
+  var readsZero = true
+  withUnsafeMutableBytes(of: &zeros) { bytes in
+    guard (try? kernel.memoryRead(memory, offset: 8160, out: bytes)) != nil else {
+      readsZero = false
+      return
+    }
+    for byte in bytes where byte != 0 { readsZero = false }
+  }
+  guard readsZero else { return 101 }
+  // Written bytes come back exactly, across the page boundary, and the
+  // pages neither side of the written seam keep their zeros.
+  var pattern = InlineArray<64, UInt8>(repeating: 0)
+  for index in 0..<64 { pattern[index] = UInt8(truncatingIfNeeded: index &* 7 &+ 3) }
+  var written = false
+  withUnsafeBytes(of: &pattern) { input in
+    written = (try? kernel.memoryWrite(memory, offset: 8160, in: input)) != nil
+  }
+  var echo = InlineArray<64, UInt8>(repeating: 0)
+  var matches = true
+  withUnsafeMutableBytes(of: &echo) { out in
+    guard written, (try? kernel.memoryRead(memory, offset: 8160, out: out)) != nil else {
+      matches = false
+      return
+    }
+    for index in 0..<64 where out[index] != UInt8(truncatingIfNeeded: index &* 7 &+ 3) {
+      matches = false
+    }
+  }
+  guard matches else { return 102 }
+  // A byte neither side of the seam keeps its zero.
+  guard memoryByte(&kernel, memory, 8159) == 0, memoryByte(&kernel, memory, 8224) == 0
+  else { return 120 }
+  // Past the end is out of range, for reads and writes alike; a zero-length
+  // object cannot be created, and LibTessera itself refuses it without
+  // entering the kernel.
+  var byte: UInt8 = 0
+  var outOfRange = ErrorCode.ok
+  var writeOutOfRange = ErrorCode.ok
+  withUnsafeMutableBytes(of: &byte) { bytes in
+    outOfRange = refusal { () throws(TesseraError) in
+      try kernel.memoryRead(memory, offset: 8192, out: bytes) }
+    writeOutOfRange = refusal { () throws(TesseraError) in
+      try kernel.memoryWrite(memory, offset: 8192, in: UnsafeRawBufferPointer(bytes)) }
+  }
+  let entries = kernel.gate.entries
+  guard outOfRange != .ok, writeOutOfRange != .ok,
+    refusal({ () throws(TesseraError) in
+      _ = try kernel.memoryCreate(size: 0) }) == .invalidArgument,
+    kernel.gate.entries == entries
+  else { return 103 }
+  // The kernel's own memory is not a buffer the process can read into or
+  // write from.
+  let copyRefused = refusal { () throws(TesseraError) in
+    try kernel.memoryRead(
+      memory, offset: 0,
+      out: UnsafeMutableRawBufferPointer(
+        start: UnsafeMutableRawPointer(bitPattern: UInt(kernelAddress)), count: 1)) }
+  let writeCopyRefused = refusal { () throws(TesseraError) in
+    try kernel.memoryWrite(
+      memory, offset: 0,
+      in: UnsafeRawBufferPointer(
+        start: UnsafeRawPointer(bitPattern: UInt(kernelAddress)), count: 1)) }
+  guard copyRefused != .ok, writeCopyRefused != .ok else { return 104 }
+  // Resize grows within the pool and shrinks back; the bytes below the
+  // shrink survive it.
+  guard refusal({ () throws(TesseraError) in try kernel.memoryResize(memory, size: 16384) }) == .ok,
+    refusal({ () throws(TesseraError) in try kernel.memoryResize(memory, size: 8192) }) == .ok
+  else { return 105 }
+  guard memoryByte(&kernel, memory, 8160) == UInt8(truncatingIfNeeded: 3) else { return 118 }
+  // An object created without the resizable option stays its size.
+  guard let fixed = try? kernel.memoryCreate(size: 4096),
+    refusal({ () throws(TesseraError) in try kernel.memoryResize(fixed, size: 8192) }) != .ok,
+    refusal({ () throws(TesseraError) in try kernel.handleClose(fixed) }) == .ok
+  else { return 106 }
+  // A shared slice sees what the parent holds: the byte written at the seam
+  // above is the parent's byte at 8160, the slice's at 4064.
+  guard let shared = try? kernel.memorySlice(memory, offset: 4096, length: 4096, options: .shared)
+  else { return 107 }
+  guard memoryByte(&kernel, shared, 4064) == UInt8(truncatingIfNeeded: 3) else { return 108 }
+  // Write through the slice, read back through the parent.
+  guard memoryByteWritten(&kernel, shared, 0, 0x5a),
+    memoryByte(&kernel, memory, 4096) == 0x5a,
+    refusal({ () throws(TesseraError) in try kernel.handleClose(shared) }) == .ok
+  else { return 109 }
+  // A copy-on-write slice starts as a copy of the parent but a write to it
+  // does not reach the parent. The marker is written before the slice is
+  // taken: the slice is a copy of the parent as it then was.
+  guard memoryByteWritten(&kernel, memory, 100, 0x3c) else { return 119 }
+  guard let copy = try? kernel.memorySlice(memory, offset: 0, length: 4096, options: .copyOnWrite)
+  else { return 110 }
+  guard memoryByte(&kernel, copy, 100) == 0x3c else { return 111 }
+  guard memoryByteWritten(&kernel, copy, 0, 0xa5),
+    memoryByte(&kernel, copy, 0) == 0xa5,
+    let parentZero = memoryByte(&kernel, memory, 0), parentZero != 0xa5,
+    refusal({ () throws(TesseraError) in try kernel.handleClose(copy) }) == .ok
+  else { return 112 }
+  // A slice beyond the parent's end is out of range.
+  guard refusal({ () throws(TesseraError) in
+    _ = try kernel.memorySlice(memory, offset: 8192, length: 4096, options: .shared)
+  }) != .ok else { return 113 }
+  // Locking pins the object and unlocking releases it.
+  guard let survived = try? kernel.memoryLock(memory),
+    refusal({ () throws(TesseraError) in try kernel.memoryUnlock(memory) }) == .ok
+  else { return 114 }
+  _ = survived
+  // A handle replaced by a read-only one may still read but not write, and
+  // the object survives the replacement.
+  guard let readOnly = try? kernel.handleReplace(
+    memory, rights: Rights(rawValue: Rights.inspect.rawValue | Rights.read.rawValue))
+  else { return 115 }
+  guard memoryByte(&kernel, readOnly, 0) != nil else { return 116 }
+  var roByte: UInt8 = 1
+  var roRefused = ErrorCode.ok
+  withUnsafeBytes(of: &roByte) { input in
+    roRefused = refusal { () throws(TesseraError) in
+      try kernel.memoryWrite(readOnly, offset: 0, in: input) }
+  }
+  guard roRefused == .accessDenied,
+    refusal({ () throws(TesseraError) in try kernel.handleClose(readOnly) }) == .ok
+  else { return 117 }
+  return 0
+}
+
 func probeGenerationPage() -> GenerationPage? {
   GenerationPage(
     page: UnsafeRawBufferPointer(
@@ -876,6 +1030,10 @@ public func userMain(_ first: UInt64, _ kernelAddress: UInt64, _ unmappedAddress
   // 11. Jobs under the process's own, and the process's name for itself.
   let failedJob = jobChecks(&kernel, job: job, passed: t0)
   guard failedJob == 0 else { stop(failedJob) }
+
+  // 11b. Memory objects: creation, reads and writes, resize, slices, lock.
+  let failedMemory = memoryChecks(&kernel, kernelAddress: kernelAddress)
+  guard failedMemory == 0 else { stop(failedMemory) }
 
   // 12. Close-many takes its names from this process's memory; afterwards
   // every name is dead.

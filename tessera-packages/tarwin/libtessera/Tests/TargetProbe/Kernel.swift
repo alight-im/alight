@@ -17,6 +17,8 @@ import TarwinIPCChannels
 import TarwinIPCKernel
 import TarwinIPCObservers
 import TarwinKernelCalls
+import TarwinMM
+import TarwinMMCalls
 import TarwinObject
 import TarwinObjectCalls
 import TarwinRandomCalls
@@ -34,6 +36,9 @@ func finish(_ line: UnsafePointer<UInt8>, _ failed: UInt64) -> Never {
   while true {}
 }
 @_extern(c, "probe_kernel_memory") func kernelMemory() -> UnsafeMutableRawPointer
+/// The memory-object region of `machine.S`: sixteen backing pages followed
+/// by the slab room the memory composition's fixed storage is carved from.
+@_extern(c, "probe_memory_region") func memoryRegion() -> UnsafeMutableRawPointer
 /// Where the process image starts: its header holds LibTessera's code range
 /// and the verdict word.
 @_extern(c, "probe_image_base") func imageBase() -> UInt64
@@ -130,6 +135,22 @@ struct KernelState {
   let scratch: UnsafeMutableBufferPointer<UInt64>
   /// Where an `Object.info` record is put together before it is copied out.
   let record: UnsafeMutableRawBufferPointer
+  /// The koid source of the kernel's objects, so minted memory objects are
+  /// numbered by the same authority as every other object.
+  let koids: UnsafeMutablePointer<KoidSource>
+  /// The memory composition and the process's address space, in pinned
+  /// storage of the memory region; the pool of object headers memory
+  /// objects are minted on, one bit of `memoryHeaderUsed` per slot.
+  let memoryComposition: UnsafeMutablePointer<MemoryComposition>
+  let memorySpace: UnsafeMutablePointer<UserAddressSpace>
+  let memoryHeaders: UnsafeMutableBufferPointer<ObjectHeader>
+  var memoryHeaderUsed: UInt64 = 0
+  /// Exact lifecycle evidence: objects the composition was asked to create
+  /// against objects its teardown destroyed, and the koids whose last
+  /// handle close retired a binding.
+  var memoryObjectsMinted: UInt64 = 0
+  var memoryObjectsDestroyed: UInt64 = 0
+  var memoryBindingsRetired: UInt64 = 0
 }
 
 /// The probe's kernel memory is one zeroed region the boot code reserves.
@@ -158,6 +179,19 @@ enum Layout {
   /// enough for the process to fill.
   static let portCount = 1
   static let portCompletions = 2
+  /// The memory-object probe pool: sixteen backing pages of the machine's
+  /// region, six object records of at most sixteen pages, eight bindings
+  /// and headers so a parent and its slices live at once, and the slab room
+  /// behind the backing pages the records are carved from.
+  static let memoryBackingPages = 16
+  static let memoryObjectCount = 6
+  static let memoryPageCapacity = 16
+  static let memoryBindingCount = 8
+  static let memoryInternalCount = 4
+  static let memoryMappingCount = 8
+  static let memoryReservationCount = 2
+  static let memorySlabOffset = memoryBackingPages * 4096
+  static let memoryRegionBytes = 131072
   /// The most handles one message carries (Tarwin section 32).
   static let messageHandles = 64
   static var state: UnsafeMutablePointer<KernelState> {
@@ -174,6 +208,22 @@ func carve<T: ~Copyable>(_ cursor: inout Int, _ type: T.Type, _ count: Int)
   let start = (base + cursor + mask) & ~mask
   cursor = start - base + MemoryLayout<T>.stride * count
   guard cursor <= Layout.bytes else { fail("LIBTESSERA-PROBE-FAILED kernel memory layout\n") }
+  return UnsafeMutableBufferPointer(
+    start: UnsafeMutableRawPointer(bitPattern: start)!.assumingMemoryBound(to: T.self), count: count)
+}
+
+/// Take room for `count` values of `type` from the slab half of the memory
+/// region: everything the memory composition owns, carved once at start.
+func memoryCarve<T: ~Copyable>(_ cursor: inout Int, _ type: T.Type, _ count: Int)
+  -> UnsafeMutableBufferPointer<T>
+{
+  let base = Int(bitPattern: memoryRegion()) + Layout.memorySlabOffset
+  let mask = MemoryLayout<T>.alignment - 1
+  let start = (base + cursor + mask) & ~mask
+  cursor = start - base + MemoryLayout<T>.stride * count
+  guard Layout.memorySlabOffset + cursor <= Layout.memoryRegionBytes else {
+    fail("LIBTESSERA-PROBE-FAILED memory region layout\n")
+  }
   return UnsafeMutableBufferPointer(
     start: UnsafeMutableRawPointer(bitPattern: start)!.assumingMemoryBound(to: T.self), count: count)
 }
@@ -249,6 +299,19 @@ struct ProbeMachine: CallMachine {
   func destroy(_ header: UnsafePointer<ObjectHeader>) {
     if Layout.state.pointee.channels.pointee.destroy(header) { return }
     if Layout.state.pointee.ports.pointee.destroy(header) { return }
+    let state = Layout.state
+    let stride = UInt(MemoryLayout<ObjectHeader>.stride)
+    if let base = state.pointee.memoryHeaders.baseAddress {
+      let first = UInt(bitPattern: base)
+      let at = UInt(bitPattern: header)
+      if at >= first, (at - first) % stride == 0 {
+        let slot = (at - first) / stride
+        if slot < UInt(state.pointee.memoryHeaders.count) {
+          state.pointee.memoryHeaderUsed &= ~(1 << slot)
+          return
+        }
+      }
+    }
     Layout.state.pointee.destroyed += 1
   }
   func lastHandleClosed(koid: UInt64, kind: UInt32) {
@@ -258,6 +321,21 @@ struct ProbeMachine: CallMachine {
     }
     if kind == TarwinKind.port {
       Layout.state.pointee.ports.pointee.lastHandleClosed(koid: koid)
+      return
+    }
+    if kind == TarwinKind.memory {
+      // The memory composition is the object's owner: its binding retires
+      // with the last name, and a retired object the teardown can destroy
+      // goes back to the page pool in the same serialized pass.
+        let state = Layout.state
+      var context = ProbeMemoryContext(
+        state: state,
+        calls: KernelCallContext(
+          space: UnsafePointer(state.pointee.space), process: state.pointee.process,
+          machine: ProbeMachine()))
+      context.memory.retireBinding(koid)
+      context.memory.reclaimRetiredBindings { context.destroyMemoryObject($0) }
+      Layout.state.pointee.memoryBindingsRetired += 1
       return
     }
     Layout.state.pointee.lastClosed += 1
@@ -630,6 +708,104 @@ struct ProbeRandomContext: KernelRandomCallContext {
   }
 }
 
+/// The memory composition as the memory calls see it: the object space,
+/// address space, handle table and user copies of this one-process machine.
+/// Nothing here allocates: the composition and every slab it works on were
+/// carved from the machine's region at start. The probe has no pager, no
+/// file backing and no published user translations, so the backing hooks
+/// refuse and the revocation defaults, which answer true where no
+/// translation exists, are exact.
+struct ProbeMemoryContext: MemoryCallContext {
+  let state: UnsafeMutablePointer<KernelState>
+  let calls: KernelCallContext<ProbeMachine>
+
+  // Invariant: the composition pointer is pinned storage carved once at
+  // kernel start; the probe's single thread makes every access exclusive.
+  var memory: MemoryComposition {
+    @inline(__always)
+    unsafeAddress { unsafe UnsafePointer(state.pointee.memoryComposition) }
+    @inline(__always)
+    nonmutating unsafeMutableAddress { unsafe state.pointee.memoryComposition }
+  }
+
+  func pinCaller(_ visit: (HandleReadView) -> PinResult) -> PinResult {
+    var calls = calls
+    var found = PinResult.invalidHandle
+    calls.withRead { reader, _ in found = visit(reader) }
+    return found
+  }
+  /// The probe's job carries no entitlements: nothing contiguous, nothing
+  /// device-shareable. The calls the process makes never need one.
+  func callerEntitlements() -> UInt64 { 0 }
+
+  func copyIn(address: UInt64, into output: UnsafeMutableRawBufferPointer) -> Bool {
+    copyBytesFromUser(
+      from: address, into: output, range: rangeBegin()..<rangeEnd(), primitive: unprivileged())
+  }
+  func copyOut(address: UInt64, from input: UnsafeRawBufferPointer) -> Bool {
+    copyBytesToUser(
+      to: address, from: input, range: rangeBegin()..<rangeEnd(), primitive: unprivileged())
+  }
+
+  /// Mint a memory kernel object on a header of the fixed pool and install
+  /// its handle in the process's table. The object space owns the header's
+  /// lifetime from here; `destroy` returns the slot.
+  // Invariant: A pool header is written only while its bit is free, and the
+  // bit is taken before the header is published to the table.
+  func mintMemory(rights: UInt64) -> (koid: UInt64, handle: UInt64)? {
+    let state = state
+    guard state.pointee.memoryHeaderUsed != 0xff else { return nil }
+    var slot = 0
+    while state.pointee.memoryHeaderUsed & (1 << UInt64(slot)) != 0 { slot += 1 }
+    guard slot < state.pointee.memoryHeaders.count,
+      let header = ObjectHeader(
+        source: state.pointee.koids[0], ownerJob: state.pointee.process.pointee.job,
+        kind: TarwinKind.memory,
+        maximumRights: TarwinRights.defaultCreated | TarwinRights.map)
+    else { return nil }
+    let koid = header.koid
+    state.pointee.memoryHeaders.initializeElement(at: slot, to: header)
+    state.pointee.memoryHeaderUsed |= 1 << UInt64(slot)
+    let installed = state.pointee.process.pointee.withTable(
+      space: UnsafePointer(state.pointee.space), machine: ProbeMachine()
+    ) { table, _ in
+      table.install(UnsafePointer(state.pointee.memoryHeaders.baseAddress! + slot), rights: rights)
+    }
+    guard case .installed(let name) = installed else {
+      state.pointee.memoryHeaderUsed &= ~(1 << UInt64(slot))
+      return nil
+    }
+    state.pointee.memoryObjectsMinted += 1
+    return (koid, name)
+  }
+
+  func discardMintedMemory(_ handle: UInt64) -> Bool {
+    state.pointee.process.pointee.withTable(
+      space: UnsafePointer(state.pointee.space), machine: ProbeMachine()
+    ) { table, _ in
+      table.close(handle) { _ in }
+    }
+  }
+
+  /// This machine has no storage composition: no file backing exists.
+  func acquireFileBacking(_ header: UnsafePointer<ObjectHeader>) -> MemoryFileBacking? { nil }
+  func releaseFileBacking(_ backing: MemoryFileBacking) {}
+  func cloneMemoryObject(_ object: MemoryObjectHandle) -> MemoryObjectHandle? {
+    memory.cloneObject(object)
+  }
+  func destroyMemoryObject(_ object: MemoryObjectHandle) -> Bool {
+    state.pointee.memoryObjectsDestroyed += 1
+    return memory.destroyObject(object)
+  }
+  func retire(_ object: UnsafePointer<ObjectHeader>) {}
+  func withCallerSpace<R>(_ body: (borrowing UserAddressSpace) -> R) -> R {
+    body(state.pointee.memorySpace.pointee)
+  }
+  func objectRangeIsMapped(_ object: MemoryObjectHandle, offset: UInt64, length: UInt64) -> Bool {
+    state.pointee.memorySpace.pointee.objectRangeIsMapped(object, offset: offset, length: length)
+  }
+}
+
 /// The composition: each provider owns its own call numbers, and the one
 /// adapter around them copies an argument block that did not fit in
 /// registers through the unprivileged accessors.
@@ -668,7 +844,7 @@ typealias Composition = UserCopyProvider<
             WaitCalls<ObjectContext>,
             Router<
               LogCalls<ServiceContext>,
-              Router<TimeCalls<ServiceContext>, SystemAndRandom>
+              Router<TimeCalls<ServiceContext>, Router<SystemAndRandom, MemorySyncCalls<ProbeMemoryContext>>>
             >
           >
         >
@@ -703,6 +879,8 @@ func composition() -> Composition {
   let systemAndRandom = SystemAndRandom(
     first: SystemInfoCalls(context: ServiceContext()),
     second: RandomCalls(context: ProbeRandomContext(state: state)))
+  let systemRandomAndMemory = Router(
+    first: systemAndRandom, second: MemorySyncCalls(ProbeMemoryContext(state: state, calls: context)))
   return UserCopyProvider(
     domain: Router(
       first: HandleCalls(context: channels),
@@ -736,7 +914,7 @@ func composition() -> Composition {
                 first: LogCalls(context: ServiceContext()),
                 second: Router(
                   first: TimeCalls(clock: ServiceContext()),
-                  second: systemAndRandom))))))))))))))),
+                  second: systemRandomAndMemory))))))))))))))),
     primitive: unprivileged(), userRange: rangeBegin()..<rangeEnd())
 }
 
@@ -853,6 +1031,52 @@ public func kernelStart() -> UInt64 {
       cells: carve(&cursor, HandleCell.self, Layout.cellCount), salt: 7, machine: ProbeMachine())
   else { fail("LIBTESSERA-PROBE-FAILED process\n") }
 
+  // The memory-object pool and the process's address space, every byte of
+  // it in the machine's region: backing pages in front, fixed records in
+  // the slab behind. Sixteen pages of four kilobytes on every target keep
+  // the region small; the address space takes the target's own page size.
+  var slabCursor = 0
+  let memoryBytes = UnsafeMutableRawBufferPointer(
+    start: memoryRegion(), count: Layout.memoryBackingPages * 4096)
+  let memoryObjectIndex = memoryCarve(&slabCursor, MemoryObjectSpaceIndex.self, 1)
+  memoryObjectIndex.initializeElement(at: 0, to: MemoryObjectSpaceIndex())
+  guard
+    let memoryObjects = MemoryObjectSpace(
+      objects: memoryCarve(&slabCursor, MemoryObjectRecord.self, Layout.memoryObjectCount),
+      entries: memoryCarve(
+        &slabCursor, MemoryObjectPage.self, Layout.memoryObjectCount * Layout.memoryPageCapacity),
+      pages: memoryCarve(&slabCursor, MemoryPageSlot.self, Layout.memoryBackingPages),
+      bytes: memoryBytes, index: memoryObjectIndex.baseAddress!,
+      pageCapacity: Layout.memoryPageCapacity, pageSize: 4096)
+  else { fail("LIBTESSERA-PROBE-FAILED memory object space\n") }
+  let addressIndex = memoryCarve(&slabCursor, UserAddressSpaceIndex.self, 1)
+  addressIndex.initializeElement(at: 0, to: UserAddressSpaceIndex())
+  #if arch(arm64)
+    let memoryArchitecture = MemoryArchitecture.aarch64
+  #elseif arch(x86_64)
+    let memoryArchitecture = MemoryArchitecture.x64
+  #elseif arch(riscv64)
+    let memoryArchitecture = MemoryArchitecture.rv64
+  #endif
+  guard
+    let memoryAddressSpace = UserAddressSpace(
+      mappings: memoryCarve(&slabCursor, MappingRecord.self, Layout.memoryMappingCount),
+      reservations: memoryCarve(&slabCursor, ReservationRecord.self, Layout.memoryReservationCount),
+      index: addressIndex.baseAddress!, architecture: memoryArchitecture, userBits: 47)
+  else { fail("LIBTESSERA-PROBE-FAILED memory address space\n") }
+  let memorySpacePointer = memoryCarve(&slabCursor, UserAddressSpace.self, 1)
+  memorySpacePointer.initializeElement(at: 0, to: memoryAddressSpace)
+  let memoryCompositionPointer = memoryCarve(&slabCursor, MemoryComposition.self, 1)
+  memoryCompositionPointer.initializeElement(
+    at: 0,
+    to: MemoryComposition(
+      objects: memoryObjects,
+      bindings: memoryCarve(&slabCursor, MemoryComposition.Binding.self, Layout.memoryBindingCount),
+      internalObjects: memoryCarve(
+        &slabCursor, MemoryComposition.InternalObject.self, Layout.memoryInternalCount),
+      backingProviders: nil))
+  let memoryHeaders = memoryCarve(&slabCursor, ObjectHeader.self, Layout.memoryBindingCount)
+
   // Its first object, owned by another part of the kernel.
   let object = carve(&cursor, ObjectHeader.self, 1)
   guard
@@ -868,7 +1092,9 @@ public func kernelStart() -> UInt64 {
       bounceBytes: UnsafeMutableRawBufferPointer(carve(&cursor, UInt8.self, Layout.channelBytes)),
       bounceNames: carve(&cursor, UInt64.self, Layout.messageHandles), process: process,
       scratch: carve(&cursor, UInt64.self, Layout.scratchWords),
-      record: UnsafeMutableRawBufferPointer(carve(&cursor, UInt8.self, Layout.recordBytes))))
+      record: UnsafeMutableRawBufferPointer(carve(&cursor, UInt8.self, Layout.recordBytes)),
+      koids: koids.baseAddress!, memoryComposition: memoryCompositionPointer.baseAddress!,
+      memorySpace: memorySpacePointer.baseAddress!, memoryHeaders: memoryHeaders))
 
   let installed = process.pointee.withTable(
     space: UnsafePointer(space.baseAddress!), machine: ProbeMachine()
@@ -910,6 +1136,11 @@ func processTerminatedForOrigin() -> Never {
   let verdict = processVerdict()
   // A failed check left its number; a pass left the pass word plus the
   // number of times LibTessera entered the kernel.
+  // Every minted memory object was destroyed and every pool header is
+  // free again: nothing the process opened outlives it.
+  guard state.pointee.memoryObjectsMinted == state.pointee.memoryObjectsDestroyed,
+    state.pointee.memoryObjectsMinted > 0, state.pointee.memoryHeaderUsed == 0
+  else { fail("LIBTESSERA-PROBE-FAILED memory objects\n") }
   guard verdict >= userPassVerdict else {
     let line: StaticString = "LIBTESSERA-PROBE-FAILED process check ??\n"
     let text = UnsafeMutableRawPointer(Layout.state.pointee.scratch.baseAddress!).assumingMemoryBound(
