@@ -9,8 +9,9 @@ the application's own `uefi/x64/Machine.swift` and `uefi/x64/Entry.S`. It:
 1. has firmware run the processor read on every application processor;
 2. reserves the identity-map tables and the switch routine, exits boot
    services through `FirmwareBootServices.finish`;
-3. resets every other processor, enters tarboot's identity map, checks the
-   state with TarwinBoot's `x64KernelEntryStateValid`;
+3. resets every other processor, enters tarboot's identity map with
+   firmware's global translations evicted, checks the state with
+   TarwinBoot's `x64KernelEntryStateValid`;
 4. enters a stand-in kernel through `tarboot_enter_kernel`, which reports
    the registers it was entered with.
 

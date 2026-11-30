@@ -201,7 +201,9 @@ tarboot_map_switch:
 // firmware's map and the new one both map this page to itself. Interrupts
 // stay off throughout. Control-flow enforcement and process-context
 // identifiers, if firmware had them on, are turned off: both forbid the
-// transition, and the kernel sets up its own.
+// transition, and the kernel sets up its own. Global paging is turned off
+// as well: loading CR3 does not evict global translations of firmware's old
+// root, and the kernel enables global pages only for its own map.
         .p2align 4
 switch_begin:
         push    %rbx
@@ -223,6 +225,7 @@ switch_begin:
         mov     %cr4, %rax
         btr     $23, %rax               // CET
         btr     $17, %rax               // PCIDE
+        btr     $7, %rax                // PGE: drop firmware's global translations
         mov     %rax, %cr4
         lea     1f(%rip), %rax
         pushq   $0x10

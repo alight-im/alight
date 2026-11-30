@@ -101,8 +101,12 @@ public func transferX64MeasuredKernel<S: ByteSource>(
   let kernelStart = handoff.installed.physicalBase
   let kernel = kernelStart..<(kernelStart + handoff.installed.reservationBytes)
   let valid = withSingleLoadedExtent(kernel) { extents in
+    // CR4.PGE must be clear at the boundary: clearing it is what evicted
+    // firmware's global translations when tarboot switched roots, while a
+    // boundary with it still set can retain those translations across CR3.
     x64KernelEntryStateValid(
       evidence: evidence, loadedImageExtents: extents, physicalMemory: physicalMemory)
+      && (evidence.cr4 & (1 << 7)) == 0
       && evidence.tbibPhysical == handoff.tbibPhysical
   }
   return finishKernelControlTransfer(valid: valid, handoff: handoff, transfer: transfer)
