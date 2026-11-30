@@ -104,8 +104,16 @@ extension ELFReader {
     for i in 0..<24 where bytes[symbols.lowerBound + i] != 0 { return false }
     for at in stride(from: symbols.lowerBound + 24, to: symbols.upperBound, by: 24) {
       let name = Int(u32(at))
+      let targetIndex = Int(u16(at + 6))
       guard name < dynamicStrings.count, bytes[at + 4] == 0x12, bytes[at + 5] == 0,
-        u16(at + 6) > 0, Int(u16(at + 6)) < count
+        targetIndex > 0, targetIndex < count
+      else { return false }
+      let target = table.lowerBound + targetIndex * 64
+      let targetAddress = u64(target + 16)
+      let targetSize = u64(target + 32)
+      let value = u64(at + 8)
+      guard u32(target + 4) == 1, u64(target + 8) == 6, value >= targetAddress,
+        imageContains(targetSize, value - targetAddress, u64(at + 16))
       else { return false }
       let start = dynamicStrings.lowerBound + name
       guard start < dynamicStrings.upperBound - 1, bytes[start] != 0 else { return false }
