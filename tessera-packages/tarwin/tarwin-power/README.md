@@ -408,8 +408,9 @@ Run `swift test --filter TarwinPowerPolicyTests` (the tests drive the real
 `RingPollDirectory`, `ResourceDirectory`, `SystemSleep` and `SystemShutdown`,
 and measure the polling operations on 16 and 4,096 CPUs) and
 `sh check-policy-profile.sh` for the non-allocating Embedded build on the
-three ISAs. No system call reaches these operations yet: Tarwin §10 assigns
-none (spec-audit open question 9), and no kernel composition pins the policy.
+three ISAs. The power service reaches these operations through the
+train-private calls of banks `0x10920` to `0x10980` below; no kernel
+composition pins the policy yet.
 
 ### The hosted machine as the suspend platform
 
@@ -879,3 +880,37 @@ resource holder reaches the plane. The sleep benchmark in
 `PowerSpaceBenchmarkTests` holds the fixed-plane call level from 16 to 4,096
 table slots. No kernel composition wires its real timer tables, wake-source
 registry or board suspend primitive into the machine requirements yet.
+
+### Publishing the power page (§26.4 rule 2)
+
+The PowerInfo page every client maps read-only has two producers of one
+process-visible record: the power service owns the battery or supply facts
+(percentage, power state, external supply, low-power mode, the time and
+rate fields, the GPU throttle) and the kernel's thermal policy owns the
+band and the CPU throttle. Neither may erase the other's fields, so both
+publish through the one serialized `PowerPageWriter` (PW-003's sequence
+protocol), owned in the kernel by `KernelPowerPage`
+(`power-kernel/Sources/TarwinPowerKernel/KernelPowerPage.swift`) over the
+composition's pinned page memory, under a leaf lock of its own.
+
+- `Power.publishInfo(power, packed, times, rates)` (bank `0x10980`,
+  decision PW-135) is the service's publication: percent low and power
+  state high in the first word, external supply low and low-power high in
+  the second, the time-to-empty and time-to-full words, draw milliwatts
+  low and GPU throttle high in the last — six words, x64's call limit.
+  `PowerPageWriter.publishServiceState` revises the record exactly as
+  PW-129's thermal revision does for the other half: the kernel's thermal
+  band and CPU throttle survive every service publication, the publication
+  is stamped with the machine's Boot clock rather than anything the service
+  states, and a first baseline takes the thermal band in force from the
+  thermal space. An out-of-range field is `InvalidArgument` and changes
+  nothing. The composition's `powerInfoPublished` machine requirement is
+  the publication hook, bounded and non-sleeping under the page's leaf
+  lock; what it wakes is the composition's.
+
+`swift test --filter PowerPublishInfoCallTests` runs the publication
+through the real handle tables, resource directory and writer: the service
+facts land on the page with the kernel's clock, a thermal revision's band
+and throttle survive the next publication, out-of-range fields publish
+nothing, and only the Power resource holder publishes. Nothing composes
+the page memory or the publication hook into a kernel yet.

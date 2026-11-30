@@ -15,7 +15,11 @@ final class PowerSpaceTests: XCTestCase {
     var client = Client(host)
     XCTAssertEqual(client.powerCalls.call(TarwinCall.powerRead, [Host.userBase]).status, 0)
     let first = host.bytes(at: Host.userBase, count: 64)
-    XCTAssertTrue(host.writer.publish(Host.sample(percent: 12, updated: 99), notify: {}))
+    XCTAssertTrue(
+      host.powerPage.pointee.publishService(
+        percent: 12, state: 1, external: 0, lowPower: false, timeToEmpty: 3_600,
+        timeToFull: 0, drawMilliwatts: 4_200, gpuThrottle: 0, thermal: .nominal, at: 99,
+        notify: {}))
     XCTAssertEqual(client.powerCalls.call(TarwinCall.powerRead, [Host.userBase]).status, 0)
     let second = host.bytes(at: Host.userBase, count: 64)
     XCTAssertNotEqual(first, second, "a new sample must be what the next read returns")

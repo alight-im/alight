@@ -44,7 +44,8 @@ final class Host: @unchecked Sendable {
   /// serialized with their dispatches and programmed through the machine.
   let frequencyClusters: UnsafeMutableBufferPointer<ClusterGovernor>
   let page: UnsafeMutableRawBufferPointer
-  var writer: PowerPageWriter
+  let powerPageState: UnsafeMutablePointer<KernelPowerPageState>
+  let powerPage: UnsafeMutablePointer<KernelPowerPage>
 
   final class Port {
     let header: UnsafeMutablePointer<ObjectHeader>
@@ -112,6 +113,7 @@ final class Host: @unchecked Sendable {
   private(set) var audits: [WakeHolder] = []
   private(set) var resumed: [(process: UInt64, deadline: UInt64)] = []
   private(set) var announced: [UInt64] = []
+  private(set) var infoPublications = 0
   private(set) var signalChanges = 0
   private(set) var destroyedElsewhere = 0
   var recording = true
@@ -191,8 +193,20 @@ final class Host: @unchecked Sendable {
     }
     frequencyClusters = clusters
     page = .allocate(byteCount: 4096, alignment: 4096)
-    writer = PowerPageWriter(initializing: page)!
-    precondition(writer.publish(Host.sample(), notify: {}))
+    powerPageState = .allocate(capacity: 1)
+    storage.append(UnsafeMutableRawPointer(powerPageState))
+    powerPageState.initialize(to: KernelPowerPageState(page: page)!)
+    powerPage = .allocate(capacity: 1)
+    storage.append(UnsafeMutableRawPointer(powerPage))
+    powerPage.initialize(to: KernelPowerPage(state: powerPageState))
+    let baseline = Host.sample()
+    precondition(
+      powerPage.pointee.publishService(
+        percent: baseline.percent, state: baseline.state, external: baseline.external,
+        lowPower: baseline.lowPower, timeToEmpty: baseline.timeToEmpty,
+        timeToFull: baseline.timeToFull, drawMilliwatts: baseline.drawMilliwatts,
+        gpuThrottle: baseline.gpuThrottle, thermal: baseline.thermal, at: baseline.updated,
+        notify: {}))
     powerState.initialize(
       to: SystemPowerStateMachine(
         bootNow: 1_000,
@@ -679,6 +693,9 @@ final class Host: @unchecked Sendable {
     }
     func powerDeadlineChanged(_ deadline: UInt64) {
       host.record { if $0.recording { $0.announced.append(deadline) } }
+    }
+    func powerInfoPublished() {
+      host.record { if $0.recording { $0.infoPublications += 1 } }
     }
     func powerSystemService(process: UInt64) -> Bool {
       host.read { $0.systemServices.contains(process) }
