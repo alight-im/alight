@@ -76,11 +76,17 @@ public final class KernelGateDispatch: Sendable {
   }
 
   /// Nonblocking pump for the host event loop. Pending replies do not hold workers.
+  /// Completion ownership is settled in two passes: mutating the waiting table
+  /// while iterating it is not valid Swift and can skip a reply that was ready.
   @discardableResult public func completeReady() -> Int {
     state.withLock { state in
-      var count = 0
+      var ready: [(TarwindContinuationID, PendingGateReply, CallResult)] = []
       for (continuation, reply) in state.waiting {
         guard let result = gate.completion(continuation) else { continue }
+        ready.append((continuation, reply, result))
+      }
+      var count = 0
+      for (continuation, reply, result) in ready {
         state.waiting.removeValue(forKey: continuation)
         if case .success = reply.send(GateReply(result: result)) { count += 1 }
       }
