@@ -31,7 +31,10 @@ public func verifyFilePage(
   _ pageSize: UInt64,
   _ signedRoot: BlakeCv
 ) -> Bool {
-  if UInt64(frame.count) != pageSize { return false }
+  guard UInt64(frame.count) == pageSize,
+    relocationExtent(UnsafeRawPointer(frame.baseAddress), frame.count) != nil,
+    relocationExtent(UnsafeRawPointer(witnesses.baseAddress), witnesses.count) != nil
+  else { return false }
   var page = pageIntegrity(size, fileOffset, pageSize, signedRoot)
   if page.failed { return false }
   var valid = size - fileOffset

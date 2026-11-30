@@ -2,7 +2,7 @@
 // separate protected installation input, never the framework's section.
 public func withW1SDKContract<R>(_ sdk: UnsafeRawBufferPointer,
   _ body: (EarlyRIDLContract) -> R) -> R? {
-  guard sdk.count == 83 else { return nil }
+  guard sdk.count == 83, relocationExtent(sdk.baseAddress, sdk.count) != nil else { return nil }
   let symbol: StaticString = "_RIDL110LibTessera14processCurrentF_v6f1b36cbca464ed8"
   let module: StaticString = "LibTessera"
   let c = EarlyRIDLContract(uuid: .init(rebasing: sdk[26..<42]),
@@ -21,7 +21,7 @@ public func debugW1SDKMessage(_ sdk: UnsafeRawBufferPointer, machine: UInt16,
   into output: UnsafeMutableRawBufferPointer) -> Int? {
   let domain: StaticString = "Tarwin QEMU debug W1 SDK v1"
   let d = domain.utf8CodeUnitCount
-  guard imagePage(machine) != 0 else { return nil }
+  guard imagePage(machine) != 0, disjointRelocationInput(sdk, memory: output) else { return nil }
   return withW1SDKContract(sdk) { c -> Int? in
     let end = d + 13 + sdk.count + c.symbol.count
     guard output.count >= end else { return nil }
