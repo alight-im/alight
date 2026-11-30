@@ -32,8 +32,13 @@ public protocol ECDriverEnvironment: Sendable {
   func ports(_ slot: DeviceSlotHandle) -> Result<ECPortBlock, DriverError>
   /// The controller's event line (its general-purpose event, or the
   /// interrupt of a hardware-reduced platform), unbound. Nil when the slot
-  /// has none: the address space works and no event is ever reported.
+  /// has none: the controller is then polled through `schedulePoll`.
   func interrupt(_ slot: DeviceSlotHandle) -> Result<InterruptSource?, DriverError>
+  /// Asks for the driver's `poll()` to be run once, this long from now; nil
+  /// cancels the ask. The driver asks only for a controller that has no
+  /// event line, and never has more than one ask outstanding: the process
+  /// runs `poll()` when the timer it keeps for the ask fires.
+  func schedulePoll(afterMilliseconds: UInt32?)
   func delay() -> any ECDelay
   /// Takes the lock firmware's own code holds while it uses the controller
   /// (the ACPI global lock, through the slot's firmware call). Called only
@@ -67,18 +72,30 @@ final class ECCore: EmbeddedControllerEndpoint {
   let slot: DeviceSlotHandle
   let shared: Bool
   let interrupt: InterruptSource?
+  /// How often a controller without an event line is asked for its events.
+  let pollMilliseconds: UInt32
   let state: Mutex<State>
 
   init(
     environment: any ECDriverEnvironment, log: any DriverLog, slot: DeviceSlotHandle, shared: Bool,
-    interrupt: InterruptSource?, controller: sending EmbeddedControllerPorts
+    interrupt: InterruptSource?, pollMilliseconds: UInt32,
+    controller: sending EmbeddedControllerPorts
   ) {
     self.environment = environment
     self.log = log
     self.slot = slot
     self.shared = shared
     self.interrupt = interrupt
+    self.pollMilliseconds = pollMilliseconds
     state = Mutex(State(controller: controller))
+  }
+
+  /// Arms or cancels the one-shot poll of a controller that has no event
+  /// line: armed while running, cancelled in every other phase. Each poll
+  /// asks again, so the ask is always outstanding exactly once.
+  private func updatePoll(_ phase: Phase) {
+    guard interrupt == nil else { return }
+    environment.schedulePoll(afterMilliseconds: phase == .running ? pollMilliseconds : nil)
   }
 
   /// Runs `body` on the controller, holding the firmware lock when the
@@ -164,6 +181,20 @@ final class ECCore: EmbeddedControllerEndpoint {
   /// line was pulled for them already and will not be pulled again.
   func begin() { finish(state.withLock { pump(&$0) }) }
 
+  /// The poll the process was asked for is due. Nothing for a controller
+  /// that has an event line, nor while the driver is not running: sleep and
+  /// shutdown cancel the ask rather than being chased by it.
+  func poll() {
+    guard interrupt == nil else { return }
+    let outcome = state.withLock { state -> ((complete: Bool, signal: Bool), Phase)? in
+      guard state.phase == .running else { return nil }
+      return (pump(&state), state.phase)
+    }
+    guard let (pumped, phase) = outcome else { return }
+    finish(pumped)
+    updatePoll(phase)
+  }
+
   /// One delivery of the event line. While suspended the events are read
   /// once resumed; once given up or closing, the line stays masked.
   func service() {
@@ -187,13 +218,15 @@ final class ECCore: EmbeddedControllerEndpoint {
   }
 
   func suspend() -> Result<Void, DriverError> {
-    state.withLock { state in
+    let result: Result<Void, DriverError> = state.withLock { state in
       guard state.phase == .running else {
         return .failure(.invalidRequest("controller is not running"))
       }
       state.phase = .suspended
       return .success(())
     }
+    if case .success = result { updatePoll(.suspended) }
+    return result
   }
 
   /// Back from sleep: what the controller raised meanwhile (the lid, the
@@ -206,13 +239,15 @@ final class ECCore: EmbeddedControllerEndpoint {
     }
     guard let pumped else { return .failure(.invalidRequest("controller is not suspended")) }
     finish(pumped)
+    updatePoll(.running)
     return .success(())
   }
 
   /// Closes the service. With `quiesce` the controller is taken out of
   /// burst mode; a removed controller is not touched.
   func close(to phase: Phase, quiesce: Bool) -> Result<Void, DriverError> {
-    state.withLock { state in
+    updatePoll(phase)
+    return state.withLock { state in
       let was = state.phase
       guard was != .removed else { return .success(()) }
       state.phase = phase
@@ -241,16 +276,24 @@ public final class EmbeddedControllerDriver: Driver {
   private let environment: any ECDriverEnvironment
   private let port: UInt64
   private let key: UInt64
+  private let pollMilliseconds: UInt32
   private let running = Mutex<ECCore?>(nil)
 
   public static let hardwareID = "PNP0C09"
 
   /// `port` is the driver process's completion port and `key` the key its
-  /// loop will see for the event line.
-  public init(environment: any ECDriverEnvironment, port: UInt64, key: UInt64) {
+  /// loop will see for the event line. `pollMilliseconds` is how often a
+  /// controller without an event line is asked for its events: twenty
+  /// milliseconds keeps the lid, the keys and the charger within human
+  /// perception while costing the process one short exchange per poll.
+  public init(
+    environment: any ECDriverEnvironment, port: UInt64, key: UInt64,
+    pollMilliseconds: UInt32 = 20
+  ) {
     self.environment = environment
     self.port = port
     self.key = key
+    self.pollMilliseconds = pollMilliseconds
   }
 
   /// The driver's entry for its package manifest (DeviceKit.md A.1). The
@@ -315,6 +358,7 @@ public final class EmbeddedControllerDriver: Driver {
       core = ECCore(
         environment: environment, log: context.log(), slot: slot,
         shared: block.sharedWithFirmware, interrupt: interrupt,
+        pollMilliseconds: pollMilliseconds,
         controller: try EmbeddedControllerPorts(
           ports: block.ports, delay: environment.delay(), dataPort: block.dataPort,
           commandPort: block.commandPort))
@@ -334,8 +378,9 @@ public final class EmbeddedControllerDriver: Driver {
         return .failure(error)
       }
       context.setProperty(key: "power.wakeCapable", value: .bool(true))
-      core.begin()
     }
+    core.begin()
+    if interrupt == nil { environment.schedulePoll(afterMilliseconds: pollMilliseconds) }
     core.log.write(
       level: .info, category: "lifecycle",
       message: "started: " + core.summary() + (restart.map { ", restart \($0.count)" } ?? ""))
@@ -349,6 +394,13 @@ public final class EmbeddedControllerDriver: Driver {
       interrupt.noteDelivery() == .pending
     else { return }
     core.service()
+  }
+
+  /// The timer the process keeps for `schedulePoll` fired: a controller
+  /// without an event line is asked for its events.
+  public func poll() {
+    guard let core = running.withLock({ $0 }) else { return }
+    core.poll()
   }
 
   /// The family endpoint registered on the controller's node.

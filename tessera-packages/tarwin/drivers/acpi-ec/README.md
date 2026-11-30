@@ -55,6 +55,15 @@ spins. A controller that keeps claiming an event and names none loses its
 line (left masked, reported in the log and the `state` diagnostics) and
 keeps its address space.
 
+A controller whose slot grants no event line (a hardware-reduced platform
+that wires none) is polled instead: the process's timer runs `poll()`
+twenty milliseconds after the last ask, through the environment's one-shot
+`schedulePoll`. Events are read exactly as on an interrupt — paced by
+whoever takes them, nothing dropped — and twenty milliseconds keeps the
+lid, the keys and the charger within human perception for one short
+exchange per poll. Suspending cancels the ask and a timer already armed
+fires to no effect; resume reads what was raised meanwhile and arms again.
+
 Across suspend the controller stays as it is, since it is what wakes the
 system on lid, key and battery events. The address space is refused while
 suspended; an interrupt that arrives then is completed after resume has
@@ -96,5 +105,3 @@ the interface.
 - Using the controller before its driver starts. `ECBootResources` reads
   the `ECDT`, but firmware that touches the region while tables load is
   refused until the driver is attached.
-- Polling a controller that has no interrupt. Its address space works; its
-  events are not read.
