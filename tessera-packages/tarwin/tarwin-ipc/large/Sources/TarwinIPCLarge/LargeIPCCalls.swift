@@ -54,13 +54,34 @@ public struct LargeIPCCalls<
     }
   }
 
-  /// None of the composed channel calls copies an argument tail. Failing
-  /// closed here keeps the dispatcher from reading user memory outside the
-  /// memory serialization, as in `LargeChannelCalls`.
+  /// `Channel.call` is the one composed surface with an Appendix A.3
+  /// argument tail. Copy that immutable block through the same user-input
+  /// boundary a request uses, before the invocation can take an object lock.
+  /// This is only the dispatcher's argument gather: it is not a message
+  /// capture and therefore is not part of the large-message serialization.
+  /// The span rule is the syscall tail rule exactly, not a channel-buffer rule.
   public mutating func copyUserWords(
     from address: UInt64, into destination: UnsafeMutableBufferPointer<UInt64>
   ) -> Bool {
-    false
+    guard !destination.isEmpty else { return true }
+    guard destination.count <= Int(UInt64.max / 8), address & 7 == 0 else { return false }
+    let byteCount = UInt64(destination.count) * 8
+    var memory = bytes.write.memory
+    guard syscallTailInRange(
+      address, byteCount, memory.userRange.lowerBound, memory.userRange.upperBound)
+    else { return false }
+    let range = address..<(address + byteCount)
+    var copied = false
+    let captured = unsafe memory.withCaptured(names: range, bytes: nil) { words, _ in
+      guard words.count == destination.count else {
+        return CallResult(status: syscallStatus(1, 1))
+      }
+      for index in destination.indices { unsafe destination[index] = words[index] }
+      copied = true
+      return CallResult()
+    }
+    bytes.write.memory = memory
+    return captured != nil && copied
   }
 
   public mutating func invoke(number: UInt64, words: UnsafeBufferPointer<UInt64>) -> CallResult {
