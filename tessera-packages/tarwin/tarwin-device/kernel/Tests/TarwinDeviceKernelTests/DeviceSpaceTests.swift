@@ -378,12 +378,19 @@ final class DeviceSpaceTests: XCTestCase {
       status(3))
     XCTAssertTrue(host.board.isolated.isEmpty)
     // A device outside every IOMMU group and an unknown node are refused.
+    // The coverage refusal is the TARWIN-D0001 diagnostic, raised exactly
+    // once for the refused creation with the node as its identity; the
+    // authority, type and unknown-node refusals above raise none.
     XCTAssertEqual(
       manager.devices.createSlot(root: manager.root, node: host.node(2), driver: manager.me).status,
       status(10))
     XCTAssertEqual(
+      host.board.diagnostics,
+      [DeviceDiagnostic(code: .deviceWithoutIommuCoverage, group: 0, epoch: 0, node: host.node(2))])
+    XCTAssertEqual(
       manager.devices.createSlot(root: manager.root, node: 9_999, driver: manager.me).status,
       status(20))
+    XCTAssertEqual(host.board.diagnostics.count, 1)
     // Isolation that fails assigns nothing.
     host.board.refuseIsolation = true
     XCTAssertEqual(

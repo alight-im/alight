@@ -448,6 +448,9 @@ final class Host: @unchecked Sendable {
     func recordConfig(lease: GroupLease, payload: DeviceRecordingPayload) {
       host.board.note { $0.recorded.append(lease) }
     }
+    func reportDeviceDiagnostic(_ diagnostic: DeviceDiagnostic) {
+      host.board.note { $0.diagnostics.append(diagnostic) }
+    }
     // The task half of the machine. A test ends a driver process that has no
     // threads, so there is nothing to kick or stop.
     func kick(process: UnsafeMutablePointer<ProcessCallState>) {}
