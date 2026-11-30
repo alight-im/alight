@@ -1,0 +1,150 @@
+#if os(Linux)
+import Foundation
+import XCTest
+import TarwinArchHosted
+import TarwinMMHosted
+import TarwinObject
+import TarwinTaskProtocol
+@testable import TarwindKernel
+@testable import TarwinTaskTransport
+
+final class MemoryPressureTests: XCTestCase {
+  var directory: URL!
+  override func setUpWithError() throws {
+    directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+  }
+  override func tearDownWithError() throws { try FileManager.default.removeItem(at: directory) }
+
+  private func boot(_ host: RecordingHost = RecordingHost()) throws -> Tarwind {
+    try Tarwind.boot(.init(
+      diskPath: directory.appendingPathComponent("disk").path,
+      systemImagePath: directory.appendingPathComponent("system").path,
+      panicRecordPath: "panic", taskExecutablePath: "task"), host: host)
+  }
+
+  private func attachHosted(_ kernel: Tarwind, _ process: TarwindProcessID) throws -> HostedTaskInstance {
+    let task = SpawnedTask(pid: 1, ports: KernelTaskPorts(commandSend: 0, gateReceive: 0, taskControl: 0))
+    let mappings = HostedTaskCommandMappings { _, _ in TaskCommandReply(status: 0) }
+    return try kernel.state.lock.withLock {
+      let record = try XCTUnwrap(kernel.state.processes[process])
+      let hosted = try HostedTaskInstance(task: task, mappings: mappings)
+      record.hosted = hosted
+      return hosted
+    }
+  }
+
+  private func makeRootCached(_ kernel: Tarwind) {
+    kernel.state.lock.withLock {
+      var policy = kernel.state.jobTree.pointee.policy(kernel.state.jobTree.pointee.root)!
+      policy.jetsamBand = 0
+      XCTAssertTrue(kernel.state.jobTree.pointee.tighten(kernel.state.jobTree.pointee.root, to: policy))
+    }
+  }
+
+  private func mapAnonymous(_ hosted: HostedTaskInstance, pages: UInt64 = 1) throws {
+    let size = pages * hostedPageSize
+    let memory = try HostedMemoryEntry.anonymous(size: size)
+    try hosted.space.map(try HostedMapCommand(
+      address: hosted.space.window.lowerBound, size: size, entry: memory,
+      protection: [.read, .write]))
+  }
+
+  private func servicePressure(_ kernel: Tarwind, _ level: HostPressureLevel) {
+    kernel.injectHostMemoryPressure(level)
+    kernel.state.lock.withLock { kernel.state.serviceMemoryPressure() }
+  }
+
+  func testWarningSignalsProcessAndReclaimsVolatileMemoryWithoutJetsam() throws {
+    let kernel = try boot()
+    defer { kernel.shutdown() }
+    makeRootCached(kernel)
+    let process = kernel.createKernelProcess(name: "pressure-warning")
+    let hosted = try attachHosted(kernel, process)
+    let purgeable = try HostedPurgeableMemory(size: hostedPageSize)
+    try purgeable.makeVolatile()
+    try hosted.space.map(try HostedMapCommand(
+      address: hosted.space.window.lowerBound, size: hostedPageSize, entry: purgeable.entry,
+      protection: [.read, .write]))
+    XCTAssertEqual(hosted.space.footprint, hostedPageSize)
+
+    var notices: [(UInt64, HostPressureLevel)] = []
+    var terminated: [UInt64] = []
+    kernel.state.lock.withLock {
+      kernel.state.pressureNoticeSink = { notices.append(($0, $1)) }
+      kernel.state.pressureTerminationHandler = { event, _ in terminated.append(event.process) }
+    }
+    servicePressure(kernel, .warning)
+
+    let koid = kernel.state.lock.withLock { kernel.state.processes[process]?.processHeader.pointee.koid }
+    XCTAssertEqual(notices.count, 1)
+    XCTAssertEqual(notices.first?.0, koid)
+    XCTAssertEqual(notices.first?.1, .warning)
+    XCTAssertEqual(hosted.space.footprint, 0)
+    XCTAssertEqual(try purgeable.state(), .empty)
+    XCTAssertTrue(terminated.isEmpty)
+    XCTAssertEqual(kernel.state.lock.withLock { kernel.state.jetsamLedger.pointee.count() }, 0)
+    XCTAssertEqual(
+      kernel.state.lock.withLock { kernel.state.processes[process]?.lastPressureNotice }, .warning)
+  }
+
+  func testCriticalTerminatesLowestBandVictimAndRecordsJetsamEvent() throws {
+    let kernel = try boot()
+    defer { kernel.shutdown() }
+    makeRootCached(kernel)
+    let process = kernel.createKernelProcess(name: "pressure-critical")
+    let hosted = try attachHosted(kernel, process)
+    try mapAnonymous(hosted)
+    XCTAssertEqual(hosted.space.footprint, hostedPageSize)
+
+    var terminated: [(UInt64, TarwindProcessID)] = []
+    kernel.state.lock.withLock {
+      kernel.state.pressureTerminationHandler = { event, process in terminated.append((event.process, process)) }
+    }
+    servicePressure(kernel, .critical)
+
+    let koid = kernel.state.lock.withLock { kernel.state.processes[process]?.processHeader.pointee.koid }
+    XCTAssertEqual(terminated.count, 1)
+    XCTAssertEqual(terminated.first?.0, koid)
+    XCTAssertEqual(terminated.first?.1, process)
+    let event = kernel.state.lock.withLock { kernel.state.jetsamLedger.pointee.event(1) }
+    XCTAssertEqual(event?.koid, koid)
+    XCTAssertEqual(event?.band, 0)
+    XCTAssertEqual(event?.bytes, hostedPageSize)
+    XCTAssertEqual(event?.reason, .memoryPressure)
+  }
+
+
+  func testCriticalReclaimsSystemCriticalMemoryWithoutPanic() throws {
+    let host = RecordingHost()
+    let kernel = try boot(host)
+    defer { kernel.shutdown() }
+    let process = kernel.createKernelProcess(name: "pressure-system-reclaim")
+    let hosted = try attachHosted(kernel, process)
+    let purgeable = try HostedPurgeableMemory(size: hostedPageSize)
+    try purgeable.makeVolatile()
+    try hosted.space.map(try HostedMapCommand(
+      address: hosted.space.window.lowerBound, size: hostedPageSize, entry: purgeable.entry,
+      protection: [.read, .write]))
+    XCTAssertEqual(hosted.space.footprint, hostedPageSize)
+
+    servicePressure(kernel, .critical)
+    XCTAssertEqual(hosted.space.footprint, 0)
+    XCTAssertEqual(host.lock.withLock { host.panics }, 0)
+    XCTAssertFalse(kernel.state.lock.withLock { kernel.state.stopped })
+  }
+
+  func testCriticalWithoutNoncriticalVictimPanics() throws {
+    let host = RecordingHost()
+    let kernel = try boot(host)
+    defer { kernel.shutdown() }
+    let process = kernel.createKernelProcess(name: "pressure-system-critical")
+    let hosted = try attachHosted(kernel, process)
+    try mapAnonymous(hosted)
+
+    servicePressure(kernel, .critical)
+    XCTAssertEqual(host.lock.withLock { host.panics }, 1)
+    XCTAssertTrue(kernel.state.lock.withLock { kernel.state.stopped })
+  }
+}
+#endif
