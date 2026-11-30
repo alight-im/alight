@@ -223,9 +223,18 @@ public struct RVStageOneWalker: Sendable {
     case .permission: return .fault(.stage2Permission(ipa, operation))
     case .translated(let host, let stage2Permissions):
       var stage1: NestedPermissions = []
-      if leafEntry & Self.read != 0 { stage1.insert(.read) }
-      if leafEntry & Self.write != 0, !shadowStackPage { stage1.insert(.write) }
-      if leafEntry & Self.execute != 0 { stage1.insert(.execute) }
+      // SUM is a data-access filter for supervisor mode on user pages, and
+      // supervisor execution of a user page is never one of the rights the
+      // leaf can grant. Report the page's effective ring-filtered rights so
+      // an execute-only walk cannot be reused as a data translation.
+      let dataAccessible = privilege == .user || !userPage
+        || configuration.supervisorUserMemoryAccess
+      if dataAccessible {
+        if leafEntry & Self.read != 0 { stage1.insert(.read) }
+        if leafEntry & Self.write != 0, !shadowStackPage { stage1.insert(.write) }
+      }
+      let executeRingAllowed = privilege == .user || !userPage
+      if executeRingAllowed, leafEntry & Self.execute != 0 { stage1.insert(.execute) }
       return .translated(
         hostAddress: host, intermediateAddress: ipa,
         permissions: stage1.intersection(stage2Permissions))
