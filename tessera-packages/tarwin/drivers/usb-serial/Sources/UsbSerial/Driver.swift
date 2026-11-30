@@ -98,7 +98,7 @@ public final class UsbSerialDriver {
     familiesOffered: [SerialFamily.familyName], familiesUsed: [UsbDeviceFamily.familyName],
     power: DriverPowerCapabilities(runtimeIdleMilliseconds: 0, wakeEvents: ["serial"]))
 
-  public let function: UsbSerialFunction
+  public private(set) var function: UsbSerialFunction
   public let configuration: UsbSerialConfiguration
   public private(set) var state = State.idle
   public private(set) var counters = SerialPortCounters()
@@ -135,6 +135,8 @@ public final class UsbSerialDriver {
 
   private enum Purpose: Equatable {
     case lowerLines, readCoding
+    /// The HX-status probe that tells a PL2303TA from a PL2303GT.
+    case probePL2303
     /// A bridge chip's bring-up, which leaves it with this coding.
     case bringUp(SerialLineCoding)
     case setCoding(SerialLineCoding, tag: UInt32)
@@ -222,7 +224,14 @@ public final class UsbSerialDriver {
     state = .starting
     // Both lines down: nothing is the port's client yet. A bridge chip is
     // also given a line, having none to tell.
-    if let requests = function.bringUp(UsbSerialFunction.initialCoding) {
+    if case .pl2303(.gtOrTa) = function.dialect {
+      // A release 3.00 chip under the original PL2303 identity is a GT or
+      // a TA. Only the TA answers the legacy HX-status read; the byte's
+      // value is not itself evidence.
+      run(
+        .probePL2303,
+        [UsbSerialControl(requestType: 0xc0, request: 1, value: 0x8080, inputLength: 1)])
+    } else if let requests = function.bringUp(UsbSerialFunction.initialCoding) {
       run(.bringUp(UsbSerialFunction.initialCoding), requests)
     } else {
       run(.lowerLines, function.lineRequests([]))
@@ -439,6 +448,24 @@ public final class UsbSerialDriver {
             requestType: 0xa1, request: 0x21, index: UInt16(function.controlInterface),
             inputLength: 7)
         ])
+    case .probePL2303:
+      let variant: PL2303Variant
+      if ok, completion.transferred == 1 {
+        variant = .ta
+      } else if completion.status == .stalled {
+        variant = .hxn
+      } else {
+        return fail(.hardware(0x01, "the chip does not answer its release probe"), &result)
+      }
+      function = UsbSerialFunction(
+        dialect: .pl2303(variant), controlInterface: function.controlInterface,
+        dataInterface: function.dataInterface, dataSetting: function.dataSetting,
+        notification: function.notification, bulkIn: function.bulkIn, bulkOut: function.bulkOut,
+        capabilities: function.capabilities)
+      guard let requests = function.bringUp(UsbSerialFunction.initialCoding) else {
+        return fail(.hardware(0x01, "the chip's resolved release has no bring-up"), &result)
+      }
+      run(.bringUp(UsbSerialFunction.initialCoding), requests)
     case .bringUp(let coding):
       guard ok else {
         return fail(

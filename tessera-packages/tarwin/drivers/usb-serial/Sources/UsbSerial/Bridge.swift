@@ -37,8 +37,13 @@ public enum PL2303Variant: Equatable, Sendable {
   case h
   /// HX, or HXD whose ceiling is higher.
   case hx(hxd: Bool)
+  /// TA, with the alternate divisor encoding and a lower ceiling than TB.
+  case ta
   /// TB, with the alternate divisor encoding.
   case tb
+  /// A USB 2 release 3.00 chip under the original product identity, which
+  /// is either a GT or a TA until the HX-status probe answers.
+  case gtOrTa
   /// The GC, GT, GL, GE, GS, GR and later releases with no divisor
   /// encoding; every rate is written directly.
   case hxn
@@ -106,8 +111,8 @@ public struct UsbSerialBridge: Equatable, Sendable {
       // in bcdDevice. Releases 3.00 and 5.00 are two families under one
       // number there; the product identity separates the GT and TB from
       // the GE and the HXN releases. A release 3.00 chip under the
-      // original product identity is ambiguous with the TA and is
-      // declined rather than spoken to with the wrong clocking.
+      // original product identity is ambiguous with the TA; the driver
+      // resolves it with the HX-status control probe before bring-up.
       if device.deviceClass == 0x02 || device.maxPacketZeroBytes != 64 { return .pl2303(.h) }
       switch device.usbVersion {
       case 0x0101, 0x0110: return .pl2303(.hx(hxd: device.deviceVersion == 0x0400))
@@ -116,7 +121,7 @@ public struct UsbSerialBridge: Equatable, Sendable {
         case 0x0100, 0x0105, 0x0305, 0x0400, 0x0405, 0x0505, 0x0600, 0x0605, 0x0700,
           0x0705, 0x0905, 0x1005:
           return .pl2303(.hxn)
-        case 0x0300: return device.product == 0x23c3 ? .pl2303(.hxn) : nil
+        case 0x0300: return .pl2303(device.product == 0x23c3 ? .hxn : .gtOrTa)
         case 0x0500: return .pl2303(device.product == 0x2304 ? .tb : .hxn)
         default: return nil
         }
@@ -388,7 +393,9 @@ extension UsbSerialFunction {
     switch variant {
     case .h: maximum = 1_228_800
     case .hx(let hxd): maximum = hxd ? 12_000_000 : 6_000_000
+    case .ta: maximum = 6_000_000
     case .tb, .hxn: maximum = 12_000_000
+    case .gtOrTa: return nil
     }
     guard rate <= maximum else { return nil }
     func direct(_ value: UInt32) -> [UInt8] {
@@ -403,7 +410,7 @@ extension UsbSerialFunction {
     let directRates: [UInt32] = [
       75, 150, 300, 600, 1200, 1800, 2400, 3600, 4800, 7200, 9600, 14_400, 19_200,
       28_800, 38_400, 57_600, 115_200, 230_400, 460_800, 614_400, 921_600, 1_228_800,
-      2_457_600, 3_000_000, 6_000_000, 12_000_000,
+      2_457_600, 3_000_000, 6_000_000,
     ]
     if directRates.contains(rate) { return direct(rate) }
     let baseline: UInt64 = 384_000_000
@@ -411,7 +418,7 @@ extension UsbSerialFunction {
     var exponent: UInt64 = 0
     var bytes: [UInt8]
     var actual: UInt64
-    if variant == .tb {
+    if variant == .ta || variant == .tb {
       // TB: rate = baseline / (mantissa * 2^exponent), with eleven
       // mantissa bits and a four-bit exponent split over bytes 1 and 2.
       while mantissa >= 2048, exponent < 15 {

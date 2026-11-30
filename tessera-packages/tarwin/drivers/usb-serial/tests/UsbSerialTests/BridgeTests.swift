@@ -370,12 +370,37 @@ final class BridgeTests: XCTestCase {
     rig.assertClean()
   }
 
+  /// The original product identity at release 3.00 hides both a TA and a
+  /// GT. The control probe decides which clocking the chip has before its
+  /// port is offered.
+  func testPL2303TAAndGTAreToldApartByProbe() throws {
+    let ta = try BridgeRig(SimulatedPL2303(release: .ta))
+    XCTAssertEqual(ta.function.dialect, .pl2303(.gtOrTa))
+    XCTAssertNotNil(try ta.start())
+    XCTAssertEqual(ta.driver.function.dialect, .pl2303(.ta))
+    XCTAssertEqual(try ta.set(coding(5_000_000), tag: 1), .done)
+    assertLine(ta.chip, is: coding(5_000_000))
+    XCTAssertEqual(try ta.set(coding(6_000_001), tag: 2), .unsupported)
+    ta.assertClean()
+
+    let gt = try BridgeRig(SimulatedPL2303(release: .gt))
+    XCTAssertEqual(gt.function.dialect, .pl2303(.gtOrTa))
+    XCTAssertNotNil(try gt.start())
+    XCTAssertEqual(gt.driver.function.dialect, .pl2303(.hxn))
+    XCTAssertEqual(try gt.set(coding(5_000_000), tag: 1), .done)
+    assertLine(gt.chip, is: coding(5_000_000))
+    XCTAssertEqual(try gt.set(coding(12_000_000), tag: 2), .done)
+    gt.assertClean()
+  }
+
   func testEveryPL2303ReleaseComesUpOnItsOwnClocking() throws {
     let releases: [(SimulatedPL2303Release, rates: [UInt32])] = [
       (.h, [110, 300, 9600, 115_200, 921_600, 1_000_000]),
       (.hx, [110, 300, 9600, 115_200, 1_000_000, 3_000_000, 6_000_000]),
       (.hxd, [110, 300, 9600, 115_200, 1_000_000, 6_000_000, 12_000_000]),
+      (.ta, [110, 300, 9600, 115_200, 1_000_000, 3_000_000, 6_000_000]),
       (.tb, [110, 300, 9600, 115_200, 1_000_000, 6_000_000, 12_000_000]),
+      (.gt, [110, 300, 9600, 115_200, 1_000_000, 6_000_000, 12_000_000]),
     ]
     for (release, rates) in releases {
       let rig = try BridgeRig(

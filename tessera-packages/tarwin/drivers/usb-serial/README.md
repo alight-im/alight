@@ -81,8 +81,7 @@ after millions of bytes and thousands of requests as at the start.
 
 ## Not written
 
-- The PL2303TA (whose descriptor is the GT's and is told from it only by
-  a control probe), the multi-port PL256x family, FTDI's multi-port chips
+- The multi-port PL256x family, FTDI's multi-port chips
   (FT2232, FT4232) and the FT8U232AM, bridges sold under another vendor
   and product than the chip maker's, and the other PSTN models.
 - Break on a bridge chip (it is a level the driver would have to time, and

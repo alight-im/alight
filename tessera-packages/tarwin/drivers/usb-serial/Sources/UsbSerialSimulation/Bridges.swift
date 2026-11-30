@@ -498,7 +498,7 @@ public final class SimulatedCH340: SimulatedSerialBridge {
 
 /// A release of Prolific's PL2303 family as its descriptor announces it.
 public enum SimulatedPL2303Release: Equatable, Sendable {
-  case h, hx, hxd, tb, hxn
+  case h, hx, hxd, ta, tb, gt, hxn
 }
 
 /// A single-port PL2303-family bridge. The line coding is the class-shaped
@@ -523,7 +523,7 @@ public final class SimulatedPL2303: SimulatedSerialBridge {
     let highSpeed: Bool
     switch release {
     case .h, .hx, .hxd: highSpeed = false
-    case .tb, .hxn: highSpeed = true
+    case .ta, .tb, .gt, .hxn: highSpeed = true
     }
     let packet = UInt16(highSpeed ? 512 : 64)
     let interrupt = SimulatedEndpoint(address: 0x81, attributes: 3, maxPacket: 10, interval: 1)
@@ -553,9 +553,15 @@ public final class SimulatedPL2303: SimulatedSerialBridge {
     case .hxd:
       product = 0x2303
       self.release = 0x0400
+    case .ta:
+      product = 0x2303
+      self.release = 0x0300
     case .tb:
       product = 0x2304
       self.release = 0x0500
+    case .gt:
+      product = 0x2303
+      self.release = 0x0300
     case .hxn:
       product = 0x23d3
       self.release = 0x0400
@@ -579,7 +585,8 @@ public final class SimulatedPL2303: SimulatedSerialBridge {
     switch releaseKind {
     case .h: return 1_228_800
     case .hx: return 6_000_000
-    case .hxd, .tb, .hxn: return 12_000_000
+    case .ta: return 6_000_000
+    case .hxd, .tb, .gt, .hxn: return 12_000_000
     }
   }
 
@@ -588,12 +595,20 @@ public final class SimulatedPL2303: SimulatedSerialBridge {
   private func rate(_ bytes: [UInt8]) -> UInt32? {
     let raw = UInt32(bytes[0]) | UInt32(bytes[1]) << 8 | UInt32(bytes[2]) << 16
       | UInt32(bytes[3]) << 24
-    if raw & 0x8000_0000 == 0 { return raw <= maximumRate ? raw : nil }
-    if releaseKind == .hxn { return nil }
+    if raw & 0x8000_0000 == 0 {
+      if releaseKind == .gt || releaseKind == .hxn { return raw <= maximumRate ? raw : nil }
+      let direct: [UInt32] = [
+        75, 150, 300, 600, 1200, 1800, 2400, 3600, 4800, 7200, 9600, 14_400, 19_200,
+        28_800, 38_400, 57_600, 115_200, 230_400, 460_800, 614_400, 921_600, 1_228_800,
+        2_457_600, 3_000_000, 6_000_000,
+      ]
+      return direct.contains(raw) && raw <= maximumRate ? raw : nil
+    }
+    if releaseKind == .gt || releaseKind == .hxn { return nil }
     let baseline: UInt64 = 384_000_000
     let mantissa: UInt64
     let shift: UInt64
-    if releaseKind == .tb {
+    if releaseKind == .ta || releaseKind == .tb {
       mantissa = UInt64(bytes[0]) | UInt64(bytes[1] & 0x07) << 8
       let exponent = UInt64(bytes[2] & 1) | UInt64(bytes[1] >> 4)
       shift = exponent
@@ -640,14 +655,19 @@ public final class SimulatedPL2303: SimulatedSerialBridge {
       line.requestToSend = setup.value & 2 != 0
       return .ack
     case (0x40, 1), (0x40, 0x80):  // Vendor write
-      guard releaseKind != .hxn || setup.request == 0x80 else {
+      guard (releaseKind != .hxn && releaseKind != .gt) || setup.request == 0x80 else {
         noteProtocolError("the old vendor write request on a new release")
         return .stall
       }
       registers[setup.value] = UInt8(truncatingIfNeeded: setup.index)
       return .ack
     case (0xc0, 1), (0xc0, 0x81):  // Vendor read
-      guard releaseKind != .hxn || setup.request == 0x81 else {
+      if (releaseKind == .hxn || releaseKind == .gt) && setup.request == 1 && setup.value == 0x8080 {
+        // The HX-status probe is how a driver asks whether the chip is a
+        // TA; declining it is the answer, not a protocol violation.
+        return .stall
+      }
+      guard (releaseKind != .hxn && releaseKind != .gt) || setup.request == 0x81 else {
         noteProtocolError("the old vendor read request on a new release")
         return .stall
       }
