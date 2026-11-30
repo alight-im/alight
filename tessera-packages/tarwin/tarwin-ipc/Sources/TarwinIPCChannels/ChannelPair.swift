@@ -30,6 +30,16 @@ public struct ChannelPair: ~Copyable {
     toA.containsObject(header) || toB.containsObject(header)
   }
 
+  /// The endpoint whose unread receive queue is being audited and that
+  /// queue's exact allocated storage. Incoming storage is attributed to the
+  /// receiving endpoint because only that endpoint's owner can drain it.
+  public func incomingStorage(at end: ChannelEnd) -> (endpoint: UnsafePointer<ObjectHeader>, bytes: UInt64) {
+    switch end {
+    case .a: return (a, toA.storageBytes)
+    case .b: return (b, toB.storageBytes)
+    }
+  }
+
   public func peek(at end: ChannelEnd) -> ChannelSize? {
     end == .a ? toA.nextSize : toB.nextSize
   }

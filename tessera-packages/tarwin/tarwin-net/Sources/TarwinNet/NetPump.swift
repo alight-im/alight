@@ -1617,7 +1617,8 @@ public final class NetPump {
     let proto = v4 ? packet[9] : packet[6]
     switch proto {
     case 6:
-      guard let segment = tcpSegment(packet) else { return .malformed }
+      guard let segment = tcpSegment(packet, checksumValidated: checksumValidated)
+      else { return .malformed }
       if input(segment, at: now, admit: permit) {
         // Owed ACKs — the handshake-completing one above all — emit in
         // this same pass. nextDeadline deliberately ignores ackPending

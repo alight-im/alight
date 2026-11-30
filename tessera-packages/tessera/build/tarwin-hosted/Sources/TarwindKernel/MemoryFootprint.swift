@@ -32,15 +32,6 @@ extension KernelState {
       let index = register(object)
       families[index].processes.insert(process)
     }
-    func externallyQueued(_ header: UnsafePointer<ObjectHeader>) -> Bool {
-      var scanned: [UnsafeMutablePointer<ChannelPair>] = []
-      for pair in channelObjects.values where !scanned.contains(pair) {
-        scanned.append(pair)
-        if pair.pointee.containsObject(header) { return true }
-      }
-      return false
-    }
-
     func scanMappings(_ object: MemoryObjectHandle, bytes: UInt64) {
       guard bytes != 0 else { return }
       for (process, record) in processes {
@@ -117,13 +108,56 @@ extension KernelState {
     return totals
   }
 
+
+  private func uniqueChannelPairs() -> [UnsafeMutablePointer<ChannelPair>] {
+    var scanned: [UnsafeMutablePointer<ChannelPair>] = []
+    for pair in channelObjects.values where !scanned.contains(pair) { scanned.append(pair) }
+    return scanned
+  }
+
+  private func externallyQueued(_ header: UnsafePointer<ObjectHeader>) -> Bool {
+    uniqueChannelPairs().contains { $0.pointee.containsObject(header) }
+  }
+
+  /// Recompute IPC receive-buffer ownership from the live endpoint family.
+  /// Each directional queue is charged to the process that can drain it: the
+  /// sole live process able to reach that receiving endpoint. Duplicate
+  /// handles in one process count once; an endpoint shared by processes,
+  /// queued in IPC, or no longer reachable by a live process makes the queue
+  /// external rather than falsely private. The hosted queue storage is
+  /// allocated at channel creation, so the exact charge is its fixed payload,
+  /// length-record and grant-slot capacity, not merely currently queued bytes.
+  func ipcBufferFootprints() -> [TarwindProcessID: UInt64] {
+    var totals: [TarwindProcessID: UInt64] = [:]
+    for pair in uniqueChannelPairs() {
+      for end in [ChannelEnd.a, ChannelEnd.b] {
+        let storage = pair.pointee.incomingStorage(at: end)
+        var family = Set<TarwindProcessID?>()
+        for (process, record) in processes where record.handleReader.containsObject(storage.endpoint) {
+          family.insert(process)
+        }
+        if family.isEmpty || externallyQueued(storage.endpoint) { family.insert(nil) }
+        guard family.count == 1, let owner = family.first.flatMap({ $0 }) else { continue }
+        var total = totals[owner] ?? 0
+        addFootprintBytes(storage.bytes, to: &total)
+        totals[owner] = total
+      }
+    }
+    return totals
+  }
+
   func exactFootprint(
-    of record: KernelProcess, memoryObjects: [TarwindProcessID: UInt64]? = nil
+    of record: KernelProcess, memoryObjects: [TarwindProcessID: UInt64]? = nil,
+    ipcBuffers: [TarwindProcessID: UInt64]? = nil
   ) -> UInt64 {
     var total = record.hosted?.space.footprint ?? 0
-    if let process = processObjects[record.processHeader.pointee.koid],
-      let bytes = (memoryObjects ?? memoryObjectFootprints())[process] {
-      addFootprintBytes(bytes, to: &total)
+    if let process = processObjects[record.processHeader.pointee.koid] {
+      if let bytes = (memoryObjects ?? memoryObjectFootprints())[process] {
+        addFootprintBytes(bytes, to: &total)
+      }
+      if let bytes = (ipcBuffers ?? ipcBufferFootprints())[process] {
+        addFootprintBytes(bytes, to: &total)
+      }
     }
     return total
   }
@@ -136,9 +170,10 @@ extension KernelState {
   func synchronizeAllFootprints() {
     let records = processes.map { $0.value }
     let memoryObjects = memoryObjectFootprints()
+    let ipcBuffers = ipcBufferFootprints()
     for record in records {
       guard processes.values.contains(where: { $0 === record }) else { continue }
-      synchronizeFootprint(record, memoryObjects: memoryObjects)
+      synchronizeFootprint(record, memoryObjects: memoryObjects, ipcBuffers: ipcBuffers)
     }
   }
 }
