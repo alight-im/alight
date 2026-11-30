@@ -78,10 +78,6 @@ final class KernelState: @unchecked Sendable {
   var channelObjects: [UInt64: UnsafeMutablePointer<ChannelPair>] = [:]
   var portObjects: [UInt64: UnsafeMutablePointer<PortObject>] = [:]
   var threadObjects: [UInt64: HostedThreadRegistration] = [:]
-  /// Owning process per minted memory kernel object, for retirement. The
-  /// composition binding table holds the object identity; this holds the
-  /// ownership the lane composition deliberately does not know.
-  var memoryOwners: [UInt64: TarwindProcessID] = [:]
   let memoryComposition: MemoryComposition
   let networkWorker: NetWorker
   var headers: [UnsafeMutablePointer<ObjectHeader>] = []

@@ -29,6 +29,7 @@ extension KernelState {
     var processIDs: [UInt64: TarwindProcessID] = [:]
     var bands: [UInt64: UInt8] = [:]
     var spaces: [HostedPressureAddressSpace] = []
+    let memoryObjects = memoryObjectFootprints()
     for (processID, record) in processes {
       guard record.execution.pointee.exit == nil, let hosted = record.hosted,
         hosted.exitState != .reaped,
@@ -37,8 +38,11 @@ extension KernelState {
       let koid = record.processHeader.pointee.koid
       processIDs[koid] = processID
       bands[koid] = policy.jetsamBand
+      let exact = exactFootprint(of: record, memoryObjects: memoryObjects)
+      let additional = exact >= hosted.space.footprint ? exact - hosted.space.footprint : 0
       spaces.append(HostedPressureAddressSpace(
-        id: koid, band: policy.jetsamBand, limit: policy.footprint, space: hosted.space))
+        id: koid, band: policy.jetsamBand, additionalFootprint: additional,
+        limit: policy.footprint, space: hosted.space))
     }
     guard !spaces.isEmpty else { return }
 
@@ -55,7 +59,7 @@ extension KernelState {
           guard let processID = processIDs[event.process] else { return }
           terminateForJetsam(event, processID: processID, band: bands[event.process] ?? 0)
         })
-      let systemMemoryRemaining = spaces.contains { $0.band == 6 && $0.space.footprint != 0 }
+      let systemMemoryRemaining = spaces.contains { $0.band == 6 && $0.footprint != 0 }
       if result == .noEligibleProcess, level == .critical, systemMemoryRemaining {
         memoryPressureMisconfigured()
       }

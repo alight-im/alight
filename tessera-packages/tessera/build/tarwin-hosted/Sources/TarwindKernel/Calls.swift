@@ -548,7 +548,7 @@ extension CallContext: ObjectPropertyContext {
 }
 
 private func memoryCalls(for context: CallContext) -> MemorySyncCalls<HostedMemoryCallContext> {
-  MemorySyncCalls(HostedMemoryCallContext(state: context.state, process: context.process, owner: context.id))
+  MemorySyncCalls(HostedMemoryCallContext(state: context.state, process: context.process))
 }
 
 struct KernelCalls: CallProvider {
@@ -670,6 +670,7 @@ extension KernelState {
     }
     drainRearmEvents()
     drainRetired()
+    synchronizeAllFootprints()
     if let continuation = context.blocked {
       if registers.threadID != 0 { _ = schedulerHeart.block(registers.threadID, now: now().monotonic) }
       return .blocked(continuation)

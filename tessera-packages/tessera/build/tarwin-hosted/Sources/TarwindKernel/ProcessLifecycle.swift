@@ -80,6 +80,10 @@ extension KernelState {
     if record.processHeader.pointee.release() == .destroy {
       retired.append(UnsafePointer(record.processHeader))
     }
+    // Losing this member can make a previously shared backing family private
+    // to a survivor. Recharge survivors only after this process's handles,
+    // mappings and job membership have all been removed.
+    synchronizeAllFootprints()
   }
 
   /// A lost policy reply may follow a successful host mutation. Stop the
@@ -194,11 +198,12 @@ extension KernelState {
   /// rather than merely dropping the accounting update. A failure below that
   /// limit means parent-job accounting can no longer represent memory that
   /// exists; that is a kernel-consistency failure, not a successful resize.
-  /// Memory-object byte charging belongs to the commit/mapping composition,
-  /// where backing-exact accounting is meaningful; object length is not backing.
-  func synchronizeFootprint(_ record: KernelProcess) {
-    guard let hosted = record.hosted else { return }
-    let exactFootprint = hosted.space.footprint
+  /// Memory-object backing is charged by live owner family in
+  /// MemoryFootprint.swift; object length is never backing.
+  func synchronizeFootprint(
+    _ record: KernelProcess, memoryObjects: [TarwindProcessID: UInt64]? = nil
+  ) {
+    let exactFootprint = exactFootprint(of: record, memoryObjects: memoryObjects)
     guard !jobTree.pointee.resizeFootprint(
       record.execution.pointee.member, to: exactFootprint)
     else { return }

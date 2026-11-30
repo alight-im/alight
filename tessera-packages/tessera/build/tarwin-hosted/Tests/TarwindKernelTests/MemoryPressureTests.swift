@@ -4,6 +4,7 @@ import XCTest
 import TarwinArchHosted
 import TarwinMMHosted
 import TarwinObject
+import TarwinSyscall
 import TarwinTaskProtocol
 @testable import TarwindKernel
 @testable import TarwinTaskTransport
@@ -53,6 +54,50 @@ final class MemoryPressureTests: XCTestCase {
   private func servicePressure(_ kernel: Tarwind, _ level: HostPressureLevel) {
     kernel.injectHostMemoryPressure(level)
     kernel.state.lock.withLock { kernel.state.serviceMemoryPressure() }
+  }
+
+  private func call(_ kernel: Tarwind, _ process: TarwindProcessID,
+    _ number: UInt64, _ arguments: [UInt64] = []) -> CallResult {
+    var words = arguments
+    words.append(contentsOf: repeatElement(0, count: max(0, 6 - words.count)))
+    var registers = TarwinCallRegisters(number: number, arguments: CallRegisters(
+      words[0], words[1], words[2], words[3], words[4], words[5]))
+    guard case .completed(let result) = kernel.gate.call(process: process, registers: &registers)
+    else { XCTFail("call unexpectedly blocked"); return CallResult(status: .max) }
+    return result
+  }
+
+  func testCriticalVictimFootprintIncludesMemoryObjectsAfterVolatileReclaim() throws {
+    let kernel = try boot()
+    defer { kernel.shutdown() }
+    makeRootCached(kernel)
+    let process = kernel.createKernelProcess(name: "pressure-memory-object-footprint")
+    let objectPage: UInt64 = 16384
+    let memory = call(kernel, process, TarwinCall.memoryCreate, [2 * objectPage, 0]).first
+    let input = try XCTUnwrap(kernel.allocateKernelBuffer(process: process, count: 1))
+    input.withUnsafeMutableBytes { $0[0] = 1 }
+    for page in 0..<2 {
+      XCTAssertEqual(call(kernel, process, TarwinCall.memoryWrite,
+        [memory, UInt64(page) * objectPage, input.address, 1]).code, 0)
+    }
+
+    let hosted = try attachHosted(kernel, process)
+    let purgeable = try HostedPurgeableMemory(size: hostedPageSize)
+    try purgeable.makeVolatile()
+    try hosted.space.map(try HostedMapCommand(
+      address: hosted.space.window.lowerBound, size: hostedPageSize, entry: purgeable.entry,
+      protection: [.read, .write]))
+
+    var terminated: [UInt64] = []
+    kernel.state.lock.withLock {
+      kernel.state.pressureTerminationHandler = { event, _ in terminated.append(event.process) }
+    }
+    servicePressure(kernel, .critical)
+
+    XCTAssertEqual(hosted.space.footprint, 0)
+    XCTAssertEqual(terminated.count, 1)
+    let event = kernel.state.lock.withLock { kernel.state.jetsamLedger.pointee.event(1) }
+    XCTAssertEqual(event?.bytes, 2 * objectPage)
   }
 
   func testWarningSignalsProcessAndReclaimsVolatileMemoryWithoutJetsam() throws {

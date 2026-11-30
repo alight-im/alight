@@ -34,6 +34,13 @@ public struct MemoryObjectHandle: Equatable, Sendable {
   }
 }
 
+/// Opaque identity of one resident physical frame, valid only while an object
+/// entry continues to hold that frame. Equality lets a process integrator
+/// deduplicate clone/slice aliases before applying cross-process ownership.
+public struct ResidentPage: Equatable, Sendable {
+  fileprivate let frame: Int
+}
+
 public struct MemoryObjectRecord {
   fileprivate var kind = MemoryObjectKind.empty
   fileprivate var pages = 0
@@ -1926,6 +1933,23 @@ public struct MemoryObjectSpace: ~Copyable {
     }
     guard let location = backingLocation(object, page: page) else { return nil }
     return entries[location.index].compressed
+  }
+
+  /// Opaque identity of one resident anonymous frame, including copy-on-write
+  /// shared frames. File leases, compressed entries, swapped entries and
+  /// nonresident entries have no resident-process frame identity. Shared
+  /// slices resolve to the backing entry, so aliases produce equal identities.
+  public borrowing func residentReference(
+    _ handle: MemoryObjectHandle, page: Int
+  ) -> ResidentPage? {
+    guard let object = objectIndex(handle), page >= 0, page < objects[object].pages else {
+      return nil
+    }
+    guard let location = backingLocation(object, page: page) else { return nil }
+    let entry = entries[location.index]
+    guard entry.fileLease == 0, entry.compressed == nil, entry.swapSlot < 0, entry.page >= 0
+    else { return nil }
+    return ResidentPage(frame: entry.page)
   }
 
   /// Resident private bytes of one object: only exclusively owned resident

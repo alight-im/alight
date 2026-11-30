@@ -25,6 +25,11 @@ public struct ChannelPair: ~Copyable {
     refresh { _ in }
   }
 
+  /// Whether either direction holds an unread queued grant for `header`.
+  public func containsObject(_ header: UnsafePointer<ObjectHeader>) -> Bool {
+    toA.containsObject(header) || toB.containsObject(header)
+  }
+
   public func peek(at end: ChannelEnd) -> ChannelSize? {
     end == .a ? toA.nextSize : toB.nextSize
   }
