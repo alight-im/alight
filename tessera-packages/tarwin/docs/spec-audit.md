@@ -1,4 +1,214 @@
 # Tarwin specification audit
+Round 133, first increment, at 16924: fold the Tarwin-affecting landed
+changes of 16883 to 16924. They are 16883 (the aarch64 UEFI stand-in now
+publishes the machine it really runs on as a flattened device tree: RAM
+size comes from the memory map, processors and the GIC distributor,
+redistributor region and translation service come from the machine's own
+MADT, and the architectural timer, PSCI, console UART and firmware
+configuration device use the QEMU virt machine's fixed description.
+Unknown machine evidence leaves the tree empty, as it remains on x64 and
+rv64; the host check builds a synthetic tree through the same
+freestanding source and the kernel composition's
+`armFirmwareInterrupts(deviceTree:)` reader accepts it, finding the
+distributor and every timer interrupt; sections 5 and 6), 16884 (x64
+user control-flow state became architectural thread state across sleeps
+and CPU migration: ring-3 entry captures `IA32_U_CET` and `IA32_PL3_SSP`
+in otherwise reserved trap-frame words, return restores them,
+indirect-branch-tracking SUPPRESS and WAIT_ENDBR survive exactly,
+replacement state is validated fail-closed against reserved bits and the
+WRSS, legacy-interworking and NOTRACK bypasses, and null, misaligned,
+kernel-half or noncanonical shadow-stack pointers are refused; sections
+5 and 25), 16885 (user trace rings gained their Perfetto export
+composition, recorded centrally as OB-115: one canonical per-thread ring
+binds to one service-allocated track, the thread declaration precedes
+the first accepted event, counter descriptors are interned service-wide
+before use, backpressure holds the shared tail until the complete packet
+is accepted, malformed UTF-8, timestamp regression and uninternable
+counters stop the drain as invalid evidence, and replacement exports
+resume at the published tail without replaying taken records; section
+28), 16886 (the TRFS block guest now checks power-loss durability on
+real virtual machines: the writer formats an encrypted volume and
+acknowledges each numbered page only after its anchor is durable, the
+harness kills QEMU mid-stream with SIGKILL, the next boot mounts what
+reached stable media, recovers a whole prefix of the numbered writes and
+proves every write acknowledged before the kill is inside that prefix,
+while unacknowledged writes may be lost exactly as device-cache contents
+are; sections 20 and 34), 16887 (job freeze gained the scheduler's
+user-return veto composition: `stopAtUserReturn` and
+`releaseFromUserReturnStop` mutate the run queue that owns the thread, a
+remote processor applies the change through its reschedule interrupt, a
+same-processor mutation is settled before normal execution resumes,
+release never clears a genuine wait state, freeze and thaw are
+idempotent, and dispatch really vetoes the stopped thread's user return;
+sections 11 and 12), 16888 (tvmm gained a transport-independent virtio
+RTC model: up to eight precise-time clocks expose dense clock
+identifiers, UTC/TAI/monotonic/raw kinds, alarm capability and at most
+one cross-timestamp counter per clock; request chains answer exact
+clock, reading, capability and cross-timestamp records without touching
+bytes past the architectural fixed records, malformed, unsupported or
+unknown-clock requests fail in band, alarm buffers are held so
+expiration notifies exactly once, and replacement, disable, reset or
+incoherent host answers invalidate stale alarm generations without
+committing new state; section 24), 16890 (USB4 fabric management answers
+hot plug: a plug re-reads only the subtree that appeared, applies policy
+to the newcomers and allocates distinct HopIDs; an unplug retracts the
+subtree's tunnels, topology entries, HopIDs and pending approvals
+without writing to dead routers, clears hop entries only in survivors,
+forgets approval state rather than applying it to a replacement
+identity, retries deferrals when the system unlocks, and acknowledges
+plug events as fire-and-forget transmissions so they cannot occupy
+request sequence slots until the control channel stalls; section 19),
+16891 (lifecycle admission charges a newly created process's already
+resident image footprint to its job before fixed lifecycle or pressure
+storage admission, recorded centrally as TA-007: a ceiling refusal is
+`jobMemoryLimit`, later storage refusal shrinks the charge back to zero
+before failure returns, and duplicate admission is recognized before any
+resize so the live record's charge is untouched; sections 11 and 13),
+16892 (hosted conformance gained `device.dma-isolation` over the
+production kernel DMA composition and hosted IOMMU: blocked requesters
+reach nothing before a lease, production address choice installs exact
+pinned frames and directions, a foreign group's empty domain cannot
+reach them, close drives detach, unit invalidation, device-cache
+invalidation and write drain before pin release, a deliberately refused
+first device-cache step proves the stale-cache hazard, and only
+completed retirement permits safe IOVA reuse; sections 19 and 34), 16896
+(memory reclamation gained bounded pool-wide background recompression
+victim passes: victim selection uses the directory's codec-specific
+coldest LZ4 record, every victim receives only the remaining fixed
+conversion budget, post-batch occupancy and codec coldness are
+republished before reselection, a drained or zstd-only victim cannot
+keep attracting idle passes, reappearance after exact republication is
+zero-progress evidence rather than a spin, conversion failure ends the
+pass, and continuation is reported only when the whole budget was spent
+without exhaustion or invariant failure; section 13), 16900 (the loader
+execution probe exercises signed native initializers: the signed image
+carries canonical-order `.tirinit` records, its sealed invocation plan
+emits nothing before the one-way seal and then emits exactly the signed
+`(priority, function index)` order rather than text order, while process
+creation and the user-thread handoff consuming those records remain
+outside the probe; section 7), 16902 (the Tarwin KMetal driver gained
+section 22.10 frame capture: a session binds to one live context's exact
+process, context and epoch and only one session is live at a time;
+recording copies validated private command copies of committed
+unfinished batches, including GPU addresses, bindings, dispatch geometry
+and frozen pipeline facts in exact submission order, payload bytes enter
+only through device-read memory of the capturing context with exact
+extent and nonprotected-memory evidence, saturation marks an honest
+prefix and refuses rather than half-writing fixed storage, and epoch end
+stops recording while captured evidence remains readable until `end`;
+section 22), 16903 (memory-object backing coordination tests now prove
+exact generation identities: copy-on-write aliases share one
+resident-frame generation, a private write gives the writer a distinct
+exclusive generation while the clone keeps the original frame, and
+compression replaces the resident generation with exact compressed
+segment, mutation-serial, slot, stored-byte and tag evidence rather than
+leaving coordination keyed to storage that no longer owns the data;
+section 13), 16906 (the conformance compile gates were repaired for
+queued execution: the swiftq entry point is a shell function invoked
+directly rather than hidden behind `nice`, `env` or `timeout` launchers
+that cannot execute functions, so compilation really reaches the
+machine-wide queue instead of failing before validation; section 34),
+16907 (boot-set verification now authenticates configuration policy: the
+internal TIRA proof includes canonical configuration and exact member
+digests, detached-signature verification composes tarboot's TSG1
+authentication over the complete archive digest with independently
+enrolled roots, revocations and a trusted instant, early-console and
+verbose-bootstrap detail are admissible only when the same signed
+configuration makes the image a debug image, unsigned composition uses
+the release-signer allowance because no authenticated signer exists yet,
+and signed verification uses the enrolled signer class the proof returns
+exactly as tarboot does; section 6), 16912 (secondary CPU startup gained
+its bounded boot composition, recorded centrally as BO-118: processors
+are driven one at a time in immutable inventory order through the
+architecture transaction, security evidence and kernel-entry evidence;
+the ten-second budget begins when firmware or the architectural doorbell
+accepts the start, evidence readers never mutate startup state, kernel
+entry before security is an ordering violation, missing or wrong
+security evidence and either timeout are exact terminal failures with
+probe counts, architecture issue failure is never retried because a
+second doorbell could online the same processor twice, and success
+counts entered secondaries without counting the boot processor; sections
+5 and 6), 16914 (PS/2 input gained active multiplexing: the auxiliary
+multiplexer is probed with the controller loopback command, four logical
+ports are independently enabled, addressed for output and reported as
+ports 2 through 5 while sharing the second port's interrupt, either
+physical interrupt causes both sides to be drained, multiplexer error
+bytes become decoder overruns, and bytes arriving with the error bit but
+otherwise valid data are assigned to the port delivering immediately
+before them because some controllers report the wrong port in that case;
+section 19), 16918 (DeviceKit USB parsing now models the SuperSpeedPlus
+isochronous endpoint companion exactly: the primary companion's
+declaration bit is valid only at SuperSpeedPlus, the four-opportunity
+Mult encoding is admitted only when set, that declaration supersedes the
+primary byte count, which must then be zero, the declared secondary
+descriptor must occupy the next position with both reserved bytes zero,
+and its 32-bit service-interval count is bounded by exact packet, burst
+and opportunity capacity, which reaches 65,536 bytes and therefore
+genuinely exceeds the primary field; section 19), 16919 (the rv64 idle
+port itself now runs on QEMU, recorded centrally as PW-138: the probe
+reuses the architecture package's firmware-idle machine harness while
+entering WFI and SBI `hart_suspend` through `RvIdlePort`, proving timer
+wake without a firmware call, admission differences between
+firmware-capable and blockless ports, refusal of MONITOR/MWAIT and
+port-read entries, pre-unmasked-interrupt refusal, retentive and
+non-retentive comparator wakes, pending-wake refusal, reserved-parameter
+rejection, firmware `notSupported` mapping and restoration of registers,
+interrupt file, hypervisor state and shadow stack after firmware really
+discards the hart; sections 26 and 34), 16920 (loader closure
+installation now proves its complete input and output ownership contract
+before the first placement: counts and ordering, resolution-storage
+shape, reused or missing steps, open uninstalled images and image
+evidence are checked up front, every caller-pinned output extent must be
+disjoint from the inputs and from one another, and install-evidence
+clearing cannot overwrite import addresses or image records, so
+malformed storage can no longer turn a refused batch into a partial one
+and a duplicated order step is invalid before any placement is drawn;
+sections 7 and 13), 16921 (nested stage-two walkers now report exact
+privilege-filtered rights rather than operation-local answers: x64 SMAP
+removes supervisor data rights on user pages even for instruction-fetch
+walks, CR0.WP decides the supervisor write right and SMEP removes
+execution of user pages; Arm WXN removes supervisor execute permission
+when the leaf is writable, and RISC-V SUM filters supervisor data access
+to user pages while supervisor execution of a user page is never
+granted, so an execute-only walk cannot be reused as data translation
+evidence; section 23), 16922
+(`KernelSpinLock` acquisition became wrapping-ticket FIFO, recorded
+centrally as SY-043: arrival claims the next ticket by one atomic
+compare-exchange, waiting reads only the owner ticket, release advances
+the owner once, and `tryLock` succeeds only by compare-exchanging the
+next ticket from the current owner so failure consumes no ticket and
+success cannot overtake a queued waiter; section 15), and 16924 (large
+channel calls now copy the Appendix A.3 argument tail through the
+caller's immutable-input boundary before invocation: the copy uses the
+exact system-call tail span rule rather than a channel-buffer rule,
+happens before object-lock invocation, is not a message capture or part
+of large-message serialization, and lets the twelve-word call form reach
+the provider exactly instead of failing at the register/tail split;
+section 16).
+
+Sequences 16893, 16894, 16895, 16897, 16898, 16905, 16908, 16909, 16910,
+16915 and 16923 are KiOS work with no Tarwin implementation change in
+their landed paths. Sequence 16899 is shared swift-log integration
+outside Tarwin implementation. Sequences 16889, 16901 and 16911 are
+continuous-integration or release automation, 16904 and 16917 are
+release and mirror documentation, and 16913 is Cairn infrastructure;
+none changes Tarwin implementation. Sequence 16916 is this audit's own
+previous landing and has no implementation change. Sequences from 16925
+remain unaudited. Run here: nothing; every fold is read-only source
+evidence. No status word changed. No specification text changed; the
+implementation-decision repair is recorded below.
+
+Decision-log integrity repaired in this increment: OB-115, TA-007,
+PW-138 and SY-043 are copied from their package rows. BO-118 is recorded
+centrally from `tarwin-boot/decisions.md`, which uses that package's
+proposed-decision ledger rather than the central row format. PW-138's
+package row carries rejected alternatives as a fourth table cell; they
+are preserved inside the central row's reason cell because this ledger
+has exactly Id/Decision/Reason, while the malformed package table shape
+remains outside this request's owned paths. The tarwin-time TS numbering
+collision recorded in round 122 and distinct colliding identifiers
+AR-045, RC-014, SY-001 and SY-028 still require implementer renumbering.
+
 Round 132, first increment, at 16882: fold the Tarwin-affecting landed
 changes of 16851 to 16882. They are 16853 (DesignWare GPIO controllers
 gain ACPI port enumeration: device children directly below a known ACPI
