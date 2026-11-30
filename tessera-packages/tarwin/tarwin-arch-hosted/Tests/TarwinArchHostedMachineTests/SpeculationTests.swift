@@ -41,6 +41,22 @@ final class SpeculationTests: XCTestCase {
     }
   }
 
+  /// A CPU already online but not yet admitted has resolved nothing that
+  /// depends on its model, so reconfiguring the machine's hardware applies
+  /// to it at once: an exposed model's user training steers the kernel
+  /// before admission even when the CPU came online before the install.
+  func testInstallOnAnUnadmittedOnlineCPUTakesEffectAtOnce() throws {
+    let machine = try XCTUnwrap(HostedMachine(cpuCount: 1))
+    let row = try XCTUnwrap(HostedSpeculationModelTable.row(at: 1))
+    machine.run(cpu: 0) {
+      machine.installProcessorModel(exposed(row.identifier, depth: row.sequenceLength))
+      XCTAssertNil(machine.entrySpeculationControl)
+      XCTAssertEqual(kernelTargetSeenInHandler(machine), 0xBAD)
+      XCTAssertEqual(machine.admitSpeculation(), .mitigated(.branchSequence(row.sequenceLength)))
+      XCTAssertNil(kernelTargetSeenInHandler(machine))
+    }
+  }
+
   func testEveryTableRowClearsTheHistoryOfItsModel() throws {
     for index in 0..<HostedSpeculationModelTable.count {
       let row = try XCTUnwrap(HostedSpeculationModelTable.row(at: index))

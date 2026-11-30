@@ -109,11 +109,22 @@ private func allocatorTypeIsolationHolds() -> Bool {
   let wrongTypeKeptOut = otherType != first
   fixture.allocator.free(otherType)
 
-  guard let sameType = fixture.allocator.allocate(
-    size: 48, alignment: 16, type: 91, flags: .anyContext)
-  else { return false }
-  let sameTypeReused = sameType == first
-  fixture.allocator.free(sameType)
+  // Small allocations are fronted by the per-CPU cache, so the quarantined
+  // slot is not the next one its type hands out: the cache's own slots come
+  // first, and the freed slot surfaces once a refill carries it into the
+  // cache. Reuse is proved by allocating until it reappears, freeing every
+  // non-match at once so nothing here exhausts the fixture. The bound is the
+  // cache drain plus one refilled line: memory the grace interval released
+  // must reappear within it, memory it did not release never can.
+  var sameTypeReused = false
+  for _ in 0..<16 {
+    guard let sameType = fixture.allocator.allocate(
+      size: 48, alignment: 16, type: 91, flags: .anyContext)
+    else { return false }
+    if sameType == first { sameTypeReused = true }
+    fixture.allocator.free(sameType)
+    if sameTypeReused { break }
+  }
   fixture.allocator.free(second)
   return wrongTypeKeptOut && sameTypeReused
 }
