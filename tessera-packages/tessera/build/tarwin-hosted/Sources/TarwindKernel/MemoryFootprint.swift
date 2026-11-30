@@ -210,6 +210,30 @@ extension KernelState {
     return totals
   }
 
+  /// An active async-observer entry is fixed object payload of the observed
+  /// object: final source-object destruction withdraws every waiter and
+  /// releases the slab. Waiter destination ports consume their own port slot
+  /// capacity, already charged with that port, so they do not move ownership
+  /// of the source object's observer list.
+  func observerMetadataFootprints() -> [TarwindProcessID: UInt64] {
+    var totals: [TarwindProcessID: UInt64] = [:]
+    let bytes = TarwinIPCObservers.SignalRegistry.metadataBytesPerObject
+    for koid in signalRegistry.pointee.liveObservedObjects() {
+      guard let stored = headers.first(where: { $0.pointee.koid == koid }) else { continue }
+      let header = UnsafePointer(stored)
+      var family = Set<TarwindProcessID?>()
+      for (process, record) in processes where record.handleReader.containsObject(header) {
+        family.insert(process)
+      }
+      if family.isEmpty || externallyQueued(header) { family.insert(nil) }
+      guard family.count == 1, let owner = family.first.flatMap({ $0 }) else { continue }
+      var total = totals[owner] ?? 0
+      addFootprintBytes(bytes, to: &total)
+      totals[owner] = total
+    }
+    return totals
+  }
+
   /// Each live timer object owns one fixed slot in the shared timer table.
   /// Unused table capacity is global kernel slack, not an object payload; the
   /// occupied slot follows the movable timer handle family. Arming into a
@@ -319,6 +343,11 @@ extension KernelState {
   func fixedMetadataFootprints() -> [TarwindProcessID: UInt64] {
     var totals = handleMetadataFootprints()
     for (process, bytes) in threadMetadataFootprints() {
+      var total = totals[process] ?? 0
+      addFootprintBytes(bytes, to: &total)
+      totals[process] = total
+    }
+    for (process, bytes) in observerMetadataFootprints() {
       var total = totals[process] ?? 0
       addFootprintBytes(bytes, to: &total)
       totals[process] = total

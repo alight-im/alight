@@ -60,9 +60,11 @@ final class ArchiveAuthorizationTests: XCTestCase {
               work.withUnsafeMutableBufferPointer { w in
                 msg.withUnsafeMutableBytes { m in
                   guard
-                    let result = authorizeQEMUStage0(
-                      archive: aa, signature: ss, enrollment: kk, policy: p, hashes: h,
-                      polynomials: w, message: m)
+                    let result = withChainWork({ cw in
+                      authorizeQEMUStage0(
+                        archive: aa, signature: ss, enrollment: kk, policy: p, hashes: h,
+                        polynomials: w, message: m, chainWork: cw)
+                    })
                   else { return false }
                   XCTAssertEqual(
                     result.bytes.baseAddress, aa.baseAddress! + result.range.lowerBound)
