@@ -71,7 +71,8 @@ public enum ProcessLaunchValidation {
       entry: entryAddress, channel: contract.bootstrapChannel,
       stack: mainThread.stackPointer, tcb: mainThread.tcb,
       processKeysInstalled: processKeysInstalled,
-      guardedControlStack: guardedControlStack)
+      guardedControlStack: guardedControlStack,
+      userShadowStack: mainThread.userShadowStack)
   }
 
   public static func x64Frame(
@@ -97,7 +98,8 @@ public enum ProcessLaunchValidation {
     return X64FirstEntryFrame(
       entry: entryAddress, channel: contract.bootstrapChannel,
       stack: mainThread.stackPointer, tcb: mainThread.tcb,
-      ibtActive: ibtActive, shadowStackActive: shadowStackActive)
+      ibtActive: ibtActive, shadowStackActive: shadowStackActive,
+      userShadowStack: mainThread.userShadowStack)
   }
 
   public static func rv64Frame(
@@ -123,6 +125,7 @@ public enum ProcessLaunchValidation {
     return Rv64FirstEntryFrame(
       entry: entryAddress, channel: contract.bootstrapChannel,
       stack: mainThread.stackPointer, tcb: mainThread.tcb,
-      zicfilpActive: zicfilpActive, zicfissActive: zicfissActive)
+      zicfilpActive: zicfilpActive, zicfissActive: zicfissActive,
+      userShadowStack: mainThread.userShadowStack)
   }
 }

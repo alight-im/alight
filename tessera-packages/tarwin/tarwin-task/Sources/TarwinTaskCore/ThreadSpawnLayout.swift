@@ -71,7 +71,7 @@ public struct ThreadSpawnLayout: Equatable, Sendable {
       userStackBase: userBase, userStackBytes: userStackBytes,
       userGuardBytes: userGuardBytes, userGuardBelow: true,
       shadowStackBytes: shadowStackBytes,
-      shadowGuardBelow: true, shadowGuardAbove: true,
+      shadowGuardBelow: true, shadowGuardAbove: true, userShadowStackPrivate: true,
       kernelStackBytes: kernelStackBytes, kernelGuardBelow: true,
       kernelShadowStackBytes: kernelShadowStackBytes)
   }
