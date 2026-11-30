@@ -474,9 +474,8 @@ public func deviceTreePlatformNodes(_ blob: [UInt8]) -> Result<[PlatformNode], D
   /// The GPIO interrupt form of a standard two-cell specifier, when the
   /// controller it reaches is a GPIO controller. Anything else stays the
   /// controller-domain interrupt evidence it was.
-  func gpioInterrupt(parent handle: UInt32, cells: [UInt32]) -> PlatformResource? {
-    guard let controller = nodeByHandle[handle], nodes[controller].gpioController,
-      cells.count == 2, cells[0] <= UInt32(UInt16.max)
+  func gpioInterrupt(controller: Int, cells: [UInt32]) -> PlatformResource? {
+    guard nodes[controller].gpioController, cells.count == 2, cells[0] <= UInt32(UInt16.max)
     else { return nil }
     let trigger: PlatformInterruptTrigger
     let activeLow: Bool
@@ -592,7 +591,7 @@ public func deviceTreePlatformNodes(_ blob: [UInt8]) -> Result<[PlatformNode], D
         let specifier = Array(extended[entry + 1..<entry + 1 + Int(count)])
         if let resolved = resolvedInterrupt(child: index, parent: extended[entry], specifier: specifier) {
           resources.append(
-            gpioInterrupt(parent: resolved.parent, cells: resolved.cells)
+            gpioInterrupt(controller: resolved.node, cells: resolved.cells)
               ?? .interruptCells(parent: resolved.parent, cells: resolved.cells))
         }
         entry += 1 + Int(count)
@@ -623,7 +622,7 @@ public func deviceTreePlatformNodes(_ blob: [UInt8]) -> Result<[PlatformNode], D
           let specifier = Array(specifiers[entry..<entry + Int(count)])
           if let resolved = resolvedInterrupt(child: index, parent: handle, specifier: specifier) {
             resources.append(
-              gpioInterrupt(parent: resolved.parent, cells: resolved.cells)
+              gpioInterrupt(controller: resolved.node, cells: resolved.cells)
                 ?? .interruptCells(parent: resolved.parent, cells: resolved.cells))
           }
           entry += Int(count)
