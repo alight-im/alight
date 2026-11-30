@@ -771,6 +771,57 @@ final class NetWorkerDatagramTests: XCTestCase {
     XCTAssertNotEqual(ordinary, [first, second, third])
   }
 
+  func testUdpChecksumValidationAndOffloadBypass() {
+    func datagram(_ payload: [UInt8]) -> [UInt8] {
+      let route = UdpRoute(
+        family: .v4, source: [10, 0, 0, 2], destination: [10, 0, 0, 1],
+        sourcePort: 6000, destinationPort: 5000, hops: 64, mtu: 1500)
+      guard case .packet(let encoded) = udpOutput(route, payload) else {
+        XCTFail("no datagram")
+        return []
+      }
+      return encoded
+    }
+    func binding(_ worker: NetWorker, _ koid: UInt64) {
+      _ = worker.createEndpoint(koid: koid)
+      XCTAssertNil(
+        worker.bindDatagramEndpoint(
+          koid, process: 7, local: [10, 0, 0, 1], port: 5000, packets: 4, bytes: 8192,
+          entitlements: clientBits))
+    }
+    func received(_ worker: NetWorker, _ koid: UInt64) -> [[UInt8]] {
+      var out: [[UInt8]] = []
+      while let message = worker.readMailboxMessage(koid) { out.append(message.bytes) }
+      return out
+    }
+    let valid = datagram([1, 2, 3])
+    var corrupt = valid
+    corrupt[26] ^= 0xff  // UDP checksum field: v4 header 20 + 6
+
+    // Valid checksum admits.
+    let worker = makeWorker()
+    binding(worker, 40)
+    XCTAssertTrue(worker.deliver(valid, queue: 0))
+    worker.runPass(at: 1)
+    XCTAssertEqual(received(worker, 40), [[1, 2, 3]])
+
+    // Corrupt checksum drops silently — no demux, nothing readable.
+    let dropped = makeWorker()
+    binding(dropped, 41)
+    XCTAssertTrue(dropped.deliver(corrupt, queue: 0))
+    dropped.runPass(at: 1)
+    XCTAssertEqual(received(dropped, 41), [])
+
+    // The same corrupt frame passes when the driver reported checksum
+    // validation: the offload report is the proof, software does not
+    // second-guess it.
+    let offloaded = makeWorker()
+    binding(offloaded, 42)
+    XCTAssertTrue(offloaded.deliver(corrupt, queue: 0, offloads: 1, segmentSize: 0))
+    offloaded.runPass(at: 1)
+    XCTAssertEqual(received(offloaded, 42), [[1, 2, 3]])
+  }
+
   func testRssIngressReordersIndependentHardwareLanesInsideWorker() {
     let key = RssKey((0..<40).map { UInt8($0) })!
     let registration = NetInterface(
