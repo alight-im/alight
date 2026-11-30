@@ -50,7 +50,7 @@ private struct ImageFixture {
     put(64, at: 58, width: 2)
     put(4, at: 60, width: 2)
     put(1, at: 62, width: 2)
-    let names = Array("\0.shstrtab\0.tirload\0.other\0".utf8)
+    let names = Array("\0.shstrtab\0.tirload\0.tirdeps\0".utf8)
     bytes[1344..<(1344 + names.count)] = names[...]
     put(1, at: 1088, width: 4)
     put(3, at: 1092, width: 4)
@@ -239,10 +239,18 @@ final class ELFTests: XCTestCase {
       bad.put(value, at: at, width: width)
       XCTAssertNil(bad.inspect(ElfMachine.x64, records: true), "offset \(at)")
     }
-    good.bytes[1344 + 19] = 120  // .tirloadx is not .tirload
+    good.bytes[1355..<1363] = Array(".tirtrap".utf8)[...]
     XCTAssertNil(good.inspect(ElfMachine.x64, records: true))
     XCTAssertNotNil(good.inspect(ElfMachine.x64))
   }
+  func testRejectsSectionOutsideTesseraInventory() {
+    var image = ImageFixture(ElfMachine.x64, finalizer: false)
+    image.addSections()
+    XCTAssertNotNil(image.inspect(ElfMachine.x64))
+    image.bytes[1364..<1371] = Array(".other\0".utf8)[...]
+    XCTAssertNil(image.inspect(ElfMachine.x64))
+  }
+
   func testNotesAndEntryOnSupportedMachines() throws {
     for machine in [ElfMachine.aarch64, ElfMachine.x64, ElfMachine.rv64] {
       var image = ImageFixture(machine, finalizer: false)

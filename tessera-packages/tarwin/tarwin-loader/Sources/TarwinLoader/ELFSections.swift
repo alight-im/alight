@@ -16,6 +16,69 @@ enum SectionLookup {
 }
 
 extension ELFReader {
+  func tesseraSectionBit(_ name: Range<Int>) -> UInt32? {
+    if nameEquals(name, ".text.startup") { return UInt32(1) << 0 }
+    if nameEquals(name, ".text") { return UInt32(1) << 1 }
+    if nameEquals(name, ".text.cold") { return UInt32(1) << 2 }
+    if nameEquals(name, ".rodata") { return UInt32(1) << 3 }
+    if nameEquals(name, ".eh_frame_hdr") { return UInt32(1) << 4 }
+    if nameEquals(name, ".eh_frame") { return UInt32(1) << 5 }
+    if nameEquals(name, ".tirlsda") { return UInt32(1) << 6 }
+    if nameEquals(name, ".tirtrap") { return UInt32(1) << 7 }
+    if nameEquals(name, ".data.rel.ro") { return UInt32(1) << 8 }
+    if nameEquals(name, ".tirimport") { return UInt32(1) << 9 }
+    if nameEquals(name, ".tirfeat") { return UInt32(1) << 10 }
+    if nameEquals(name, ".data") { return UInt32(1) << 11 }
+    if nameEquals(name, ".bss") { return UInt32(1) << 12 }
+    if nameEquals(name, ".tdata") { return UInt32(1) << 13 }
+    if nameEquals(name, ".tbss") { return UInt32(1) << 14 }
+    if nameEquals(name, ".tirgpu") { return UInt32(1) << 15 }
+    if nameEquals(name, ".ridlmeta") { return UInt32(1) << 16 }
+    if nameEquals(name, ".tirdeps") { return UInt32(1) << 17 }
+    if nameEquals(name, ".tirbridge") { return UInt32(1) << 18 }
+    if nameEquals(name, ".tirrt") { return UInt32(1) << 19 }
+    if nameEquals(name, ".tirload") { return UInt32(1) << 20 }
+    if nameEquals(name, ".note.tessera") { return UInt32(1) << 21 }
+    if nameEquals(name, ".dynsym") { return UInt32(1) << 22 }
+    if nameEquals(name, ".dynstr") { return UInt32(1) << 23 }
+    return nil
+  }
+
+  /// Validate that every nonzero, non-string-table section belongs to the
+  /// Tessera native-image inventory. The string-table and Tessera note sections are ELF
+  /// structural metadata; the string-table section is exempt by index. A missing section table is empty.
+  func validSectionInventory(programs: Range<Int>) -> Bool {
+    let offset = u64(40)
+    let count = Int(u16(60))
+    let strings = Int(u16(62))
+    if offset == 0 { return count == 0 && strings == 0 }
+    guard (1..<0xff00).contains(count), u16(58) == 64, offset >= 64, offset & 7 == 0,
+      imageContains(UInt64(bytes.count), offset, UInt64(count) * 64),
+      strings > 0, strings < count
+    else { return false }
+    let table = Int(offset)..<(Int(offset) + count * 64)
+    guard !table.overlaps(programs), u32(table.lowerBound + 4) == 0 else { return false }
+    let shstr = table.lowerBound + strings * 64
+    guard u32(shstr + 4) == 3, u64(shstr + 8) & 0x800 == 0, let names = extent(at: shstr + 24),
+      !names.isEmpty, bytes[names.lowerBound] == 0, bytes[names.upperBound - 1] == 0
+    else { return false }
+    var seen: UInt32 = 0
+    for index in 1..<count where index != strings {
+      let at = table.lowerBound + index * 64
+      let name = Int(u32(at))
+      guard name < names.count else { return false }
+      let start = names.lowerBound + name
+      let limit = min(names.upperBound, start + 14)
+      var end = start
+      while end < limit && bytes[end] != 0 { end += 1 }
+      guard end < limit, end != start, let bit = tesseraSectionBit(start..<end),
+        seen & bit == 0
+      else { return false }
+      seen |= bit
+    }
+    return true
+  }
+
   func extent(at: Int) -> Range<Int>? {
     let start = u64(at)
     let size = u64(at + 8)
