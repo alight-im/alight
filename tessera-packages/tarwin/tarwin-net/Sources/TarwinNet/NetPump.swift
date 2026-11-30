@@ -50,6 +50,11 @@ public final class NetPump {
   /// Registered UDP mailboxes by koid, scanned in input-demux order.
   private var mailboxes: [UInt64: UdpMailbox] = [:]
   private var mailboxOrder: [UInt64] = []
+  /// Registered raw/ICMP endpoint mailboxes. These are independent taps:
+  /// every matching endpoint receives a copy and normal protocol demux
+  /// always continues afterward.
+  private var rawMailboxes: [UInt64: RawMailbox] = [:]
+  private var rawMailboxOrder: [UInt64] = []
   /// UDP pacing state by flow hash: datagrams have no connection object,
   /// but the fair queue still needs per-flow departure spacing.
   private var udpPacers: [UInt64: FlowPacer] = [:]
@@ -1714,6 +1719,80 @@ public final class NetPump {
     return count
   }
 
+  /// Register/remove raw endpoint taps in worker binding order.
+  public func addRawMailbox(_ mailbox: RawMailbox) {
+    if rawMailboxes[mailbox.koid] == nil { rawMailboxOrder.append(mailbox.koid) }
+    rawMailboxes[mailbox.koid] = mailbox
+  }
+
+  public func removeRawMailbox(_ koid: UInt64) {
+    rawMailboxes[koid]?.close()
+    rawMailboxes[koid] = nil
+    rawMailboxOrder.removeAll { $0 == koid }
+  }
+
+  public func rawMailbox(_ koid: UInt64) -> RawMailbox? {
+    rawMailboxes[koid]
+  }
+
+  /// Pace one non-UDP packet with the same per-flow token state datagram
+  /// egress uses. The protocol number is part of flow identity, not a
+  /// transport-port pair.
+  public func scheduleRawPacket(
+    family: IpFamily, source: [UInt8], destination: [UInt8], transportProtocol: UInt8,
+    bytes: Int, at now: UInt64
+  ) -> (flow: UInt64, notBefore: UInt64) {
+    let flow = flowKey(
+      family: family, source: source, destination: destination,
+      sourcePort: 0, destinationPort: 0, transportProtocol: transportProtocol)
+    var pacer = udpPacers[flow] ?? FlowPacer()
+    let notBefore = pacer.schedule(bytes: UInt32(bytes), now: now)
+    udpPacers[flow] = pacer
+    return (flow, notBefore)
+  }
+
+  static func wildcard(_ address: [UInt8]) -> Bool {
+    address.allSatisfy { $0 == 0 }
+  }
+
+  /// Deliver copies to matching raw/ICMP endpoint taps. False from the
+  /// composition policy probe suppresses only that endpoint's copy. The
+  /// result is deliberately unused: tap fullness is ordinary datagram loss
+  /// and never changes the packet's protocol-demux disposition.
+  private func inputRawEndpoints(
+    _ packet: [UInt8], interface: UInt32, epoch: UInt64, at now: UInt64,
+    permit: (UInt64, UInt32, [UInt8]) -> Bool
+  ) {
+    guard !rawMailboxOrder.isEmpty, let view = ipPayloadView(packet) else { return }
+    for koid in rawMailboxOrder {
+      guard let mailbox = rawMailboxes[koid], !mailbox.closed,
+        mailbox.interface == interface, mailbox.epoch == epoch, mailbox.family == view.family
+      else { continue }
+      let protocolMatches: Bool
+      switch mailbox.kind {
+      case .raw:
+        protocolMatches = mailbox.protocolNumber == 0 || mailbox.protocolNumber == view.transportProtocol
+      case .icmp:
+        protocolMatches = view.transportProtocol == (view.family == .v4 ? 1 : 58)
+      }
+      guard protocolMatches else { continue }
+      guard Self.wildcard(mailbox.local) || mailbox.local == view.destination else { continue }
+      guard permit(mailbox.process, interface, packet) else { continue }
+      var payload = Array(packet[view.header..<view.end])
+      if mailbox.kind == .icmp {
+        guard icmpChecksumValid(payload[...], v6: view.family == .v6,
+          source: view.source, destination: view.destination)
+        else { continue }
+        guard payload.count >= 4 else { continue }
+        payload[2] = 0
+        payload[3] = 0
+      }
+      _ = mailbox.enqueue(
+        payload, source: view.source,
+        sourcePort: mailbox.kind == .raw ? UInt16(view.transportProtocol) : 0, at: now)
+    }
+  }
+
   /// One raw IP packet (no Ethernet) into the demux chain: TCP connections
   /// first, listeners on tuple miss, UDP mailboxes, ICMP errors. TCP input
   /// admission is `permit`; listener promotion needs the same entropy and
@@ -1745,6 +1824,7 @@ public final class NetPump {
     guard v4 || packet[0] >> 4 == 6 else { return .malformed }
     let ipHeader = v4 ? 20 : 40
     let proto = v4 ? packet[9] : packet[6]
+    inputRawEndpoints(packet, interface: interface, epoch: epoch, at: now, permit: datagramPermit)
     switch proto {
     case 6:
       guard let segment = tcpSegment(packet, checksumValidated: checksumValidated)

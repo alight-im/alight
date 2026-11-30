@@ -24,6 +24,8 @@ public final class NetWorker {
     case stream(connection: UInt64, session: UInt64?)
     /// A datagram endpoint: the mailbox koid is the key itself.
     case datagram
+    /// A raw or ICMP network-layer endpoint: the raw mailbox koid is the key itself.
+    case raw
   }
 
   /// One outstanding asynchronous operation. `poll` returns true once the
@@ -199,6 +201,9 @@ public final class NetWorker {
     case .datagram?:
       pumpMailbox(koid)?.close()
       pump.removeMailbox(koid)
+    case .raw?:
+      pump.rawMailbox(koid)?.close()
+      pump.removeRawMailbox(koid)
     case .unbound?, .none:
       break
     }
@@ -214,6 +219,7 @@ public final class NetWorker {
     dscpMarks[koid] = nil
     datagramReceiveBuffers[koid] = nil
     datagramSendBuffers[koid] = nil
+    rawReceiveBuffers[koid] = nil
     receiveErrorQueueEndpoints.remove(koid)
     lingerEndpoints[koid] = nil
     bindToInterfaces[koid] = nil
@@ -711,6 +717,10 @@ public final class NetWorker {
       var bits: UInt32 = writable
       if let mailbox = pumpMailbox(koid), mailbox.count > 0 { bits |= readable }
       return bits
+    case .raw:
+      var bits: UInt32 = writable
+      if let mailbox = pump.rawMailbox(koid), mailbox.count > 0 { bits |= readable }
+      return bits
     case .stream(let connection, let session):
       var bits: UInt32 = 0
       if streamReadable(koid) > 0 { bits |= readable }
@@ -780,6 +790,13 @@ public final class NetWorker {
           peer = (mailbox.binding.peer, mailbox.binding.peerPort)
           state = 4
         }
+      }
+    case .raw:
+      state = 1
+      if let tuple = boundTuples[koid] { local = (tuple.local, tuple.port) }
+      if let mailbox = pump.rawMailbox(koid) {
+        sent = mailbox.bytesSent
+        received = mailbox.bytesReceived
       }
     case .stream(let connection, let session):
       switch streamState(koid) {
@@ -885,7 +902,7 @@ public final class NetWorker {
     case .stream(let connection, _):
       if case .tcpFastOpen = option { return .wrongState }
       return applyOption(option, to: connection)
-    case .listener, .datagram:
+    case .listener, .datagram, .raw:
       return .wrongState
     }
   }
@@ -941,7 +958,7 @@ public final class NetWorker {
       case 4: return params.count
       default: return nil
       }
-    case .listener, .datagram:
+    case .listener, .datagram, .raw:
       return nil
     }
   }
@@ -967,7 +984,7 @@ public final class NetWorker {
           return nil
         }
       } ?? nil
-    case .listener, .datagram:
+    case .listener, .datagram, .raw:
       return nil
     }
   }
@@ -1322,6 +1339,113 @@ public final class NetWorker {
     return (mailbox.binding.peer, mailbox.binding.peerPort)
   }
 
+  /// Bind a raw or ICMP endpoint. Raw NetAddress.port is the IP protocol
+  /// selector (zero wildcard); ICMP has a family-fixed protocol and requires
+  /// port zero. Raw endpoints are copy taps, so equal tuples do not conflict.
+  @discardableResult
+  public func bindRawEndpoint(
+    _ koid: UInt64, process: UInt64, local: [UInt8], port: UInt16, packets: Int, bytes: Int,
+    entitlements: UInt64
+  ) -> EndpointError? {
+    guard case .unbound? = endpoints[koid] else {
+      return endpoints[koid] == nil ? .unknownEndpoint : .wrongState
+    }
+    guard entitlements & Self.networkRaw != 0 else { return .denied }
+    guard let proto = endpointProtocol(koid), proto == 2 || proto == 3,
+      let endpointFamily = endpointMeta[koid]?.family
+    else { return .unknownEndpoint }
+    let family: IpFamily = endpointFamily == 1 ? .v6 : .v4
+    let width = family == .v4 ? 4 : 16
+    guard local.count == width else { return .invalidTuple }
+    let kind: RawEndpointKind = proto == 2 ? .raw : .icmp
+    if kind == .raw {
+      guard port <= 255 else { return .invalidTuple }
+    } else {
+      guard port == 0 else { return .invalidTuple }
+    }
+    guard
+      let mailbox = RawMailbox(
+        koid: koid, process: process, kind: kind, family: family, local: local,
+        protocolNumber: UInt8(port), interface: interface, epoch: epoch,
+        packets: packets, bytes: bytes)
+    else { return .invalidTuple }
+    if let configured = rawReceiveBuffers[koid] { mailbox.setReceiveBufferBytes(Int(configured)) }
+    pump.addRawMailbox(mailbox)
+    boundTuples[koid] = (local, port)
+    endpoints[koid] = .raw
+    return nil
+  }
+
+  /// Live raw mailbox accessor for endpoint receive operations.
+  public func rawMailbox(_ koid: UInt64) -> RawMailbox? {
+    pump.rawMailbox(koid)
+  }
+
+  /// Send one raw or ICMP endpoint unit. Raw output wraps caller transport
+  /// bytes in a kernel-owned IP header. ICMP output additionally owns the
+  /// ICMP checksum bytes. Publication loss is ordinary datagram loss.
+  @discardableResult
+  public func sendRawTo(
+    _ koid: UInt64, destination: [UInt8], destinationPort: UInt16, payload: [UInt8],
+    hops: UInt8, at now: UInt64, background: Bool = false
+  ) -> EndpointError? {
+    guard case .raw? = endpoints[koid] else {
+      return endpoints[koid] == nil ? .unknownEndpoint : .wrongState
+    }
+    guard let mailbox = rawMailbox(koid) else { return .unknownEndpoint }
+    let width = mailbox.family == .v4 ? 4 : 16
+    guard destination.count == width, !NetPump.wildcard(mailbox.local) else { return .invalidTuple }
+    if destination == [255, 255, 255, 255], !broadcastEndpoints.contains(koid) {
+      return .denied
+    }
+    let transportProtocol: UInt8
+    let output: OutputResult
+    let baseRoute = RawRoute(
+      family: mailbox.family, source: mailbox.local, destination: destination,
+      transportProtocol: 0, hops: hops, mtu: 1500, dscp: dscpMarks[koid] ?? 0)
+    switch mailbox.kind {
+    case .raw:
+      if mailbox.protocolNumber != 0 {
+        guard destinationPort == UInt16(mailbox.protocolNumber) else { return .invalidTuple }
+        transportProtocol = mailbox.protocolNumber
+      } else {
+        guard destinationPort >= 1, destinationPort <= 255 else { return .invalidTuple }
+        transportProtocol = UInt8(destinationPort)
+      }
+      let route = RawRoute(
+        family: mailbox.family, source: mailbox.local, destination: destination,
+        transportProtocol: transportProtocol, hops: hops, mtu: 1500, dscp: dscpMarks[koid] ?? 0)
+      output = rawOutput(route, payload)
+    case .icmp:
+      guard destinationPort == 0 else { return .invalidTuple }
+      transportProtocol = mailbox.family == .v4 ? 1 : 58
+      output = icmpOutput(baseRoute, payload)
+    }
+    guard case .packet(let packet) = output else { return .invalidTuple }
+    let schedule = pump.scheduleRawPacket(
+      family: mailbox.family, source: mailbox.local, destination: destination,
+      transportProtocol: transportProtocol, bytes: packet.count, at: now)
+    _ = publishEgress(
+      NetEgress(connection: 0, bytes: packet, notBefore: schedule.notBefore,
+        flow: schedule.flow, background: background))
+    mailbox.noteSent(bytes: payload.count)
+    return nil
+  }
+
+  /// Copy and dequeue the oldest raw endpoint message atomically inside
+  /// worker serialization.
+  public func readRawMessage(_ koid: UInt64) -> RawEndpointMessage? {
+    guard let mailbox = rawMailbox(koid), mailbox.count > 0 else { return nil }
+    let message = mailbox.message(at: 0)
+    mailbox.dequeue()
+    return message
+  }
+
+  /// Record payload bytes a raw receive operation successfully copied.
+  public func noteRawReceived(_ koid: UInt64, bytes: Int) {
+    rawMailbox(koid)?.noteReceived(bytes: bytes)
+  }
+
   /// Endpoint multicast membership: the pump owns wire-side IGMP/MLD
   /// reporting; this composes the endpoint state the §15.2 MulticastJoin/
   /// MulticastLeave options mutate.
@@ -1550,6 +1674,28 @@ public final class NetWorker {
     return (receive ? datagramReceiveBuffers[koid] : datagramSendBuffers[koid]) ?? 1 << 20
   }
 
+  /// Raw/ICMP endpoint receive-byte budgets have the same endpoint-from-
+  /// creation lifecycle as datagram budgets. SendBuffer stays unsupported:
+  /// raw output is built and published immediately and has no endpoint-owned
+  /// egress accumulation whose budget could be exact.
+  private var rawReceiveBuffers: [UInt64: UInt32] = [:]
+
+  @discardableResult
+  public func setRawReceiveBuffer(_ koid: UInt64, bytes: UInt32) -> Bool {
+    guard endpoints[koid] != nil, let proto = endpointProtocol(koid), proto == 2 || proto == 3,
+      bytes <= 16 * 1024 * 1024
+    else { return false }
+    rawReceiveBuffers[koid] = bytes
+    rawMailbox(koid)?.setReceiveBufferBytes(Int(bytes))
+    return true
+  }
+
+  public func rawReceiveBuffer(_ koid: UInt64) -> UInt32? {
+    guard endpoints[koid] != nil, let proto = endpointProtocol(koid), proto == 2 || proto == 3
+    else { return nil }
+    return rawReceiveBuffers[koid] ?? 1 << 20
+  }
+
   /// §15.2 ReceiveErrorQueue toggle for datagram endpoints. Like the buffer
   /// budgets it is endpoint state from creation onward. Disabling purges a
   /// queued transient extended error; fatal errors are independent of the
@@ -1640,6 +1786,11 @@ public final class NetWorker {
       return EndpointInfoSnapshot(state: .listening, bytesSent: 0, bytesReceived: 0, subflows: 0)
     case .datagram:
       let mailbox = pumpMailbox(koid)
+      return EndpointInfoSnapshot(
+        state: .bound, bytesSent: mailbox?.bytesSent ?? 0,
+        bytesReceived: mailbox?.bytesReceived ?? 0, subflows: 0)
+    case .raw:
+      let mailbox = pump.rawMailbox(koid)
       return EndpointInfoSnapshot(
         state: .bound, bytesSent: mailbox?.bytesSent ?? 0,
         bytesReceived: mailbox?.bytesReceived ?? 0, subflows: 0)

@@ -10,19 +10,18 @@ within each section.
 
 ### Real divergences from the spec text
 
-1. **ICMP wire integration now exists; the remaining gap is service shape,
-   not mechanism.** `NetPump.input` decodes ICMP/ICMPv6 errors from the wire
-   and feeds `inputIcmpError`: embedded-tuple demux applies PMTUD, hardens
-   SYN-SENT unreachables into connect failure, and records UDP fatal or
-   extended errors. Generation is wired for UDP port-unreachable, TCP reset
+1. ~~ICMP wire integration and Raw/ICMP endpoint objects absent~~ FIXED.
+   `NetPump.input` decodes ICMP/ICMPv6 errors from the wire and feeds
+   `inputIcmpError`: embedded-tuple demux applies PMTUD, hardens SYN-SENT
+   unreachables into connect failure, and records UDP fatal or extended
+   errors. Generation is wired for UDP port-unreachable, TCP reset
    generation answers unclaimed TCP input, and echo requests receive paced
    replies subject to the anti-smurf rules. The composition ping client
-   exists: paced echo-request emission with composition-authorized tuples,
-   reply matching against the outstanding registry with round-trip timing,
-   and bounded timeout sweep. Raw/ICMP endpoint objects can now be created
-   only with the raw entitlement and carry correct protocol metadata, but
-   bind and packet I/O remain deliberately Unsupported until their semantics
-   are fixed; the kernel packet mechanism itself is integrated.
+   exists. Raw/ICMP endpoints are raw-entitled copy-tap objects with
+   bounded mailboxes, packet I/O, checksum ownership and batch operations.
+   Their remaining boundaries are explicit: no multicast membership or
+   ReceiveErrorQueue mechanism, no More corking, no connected-send meaning,
+   and kernel-staged rather than registered-ring receive copies.
 2. ~~Urgent data~~ FIXED this pass, pending spec confirmation of the
    semantic: RFC 9293 urgent-pointer processing with in-stream delivery (the
    only consistent reading — LibTessera §15 exposes no out-of-band surface).
@@ -229,18 +228,21 @@ quiet-time policy across worker generations remains a composition concern.
     budgets, Ttl/HopLimit including live stream mutation, Broadcast, Linger,
     TcpUserTimeout, TypeOfService/DSCP including live stream mutation,
     BindToInterface, ReceiveErrorQueue, TcpFastOpen, ReuseAddress, multicast
-    options and receive timestamps. Deliberate `Unsupported` results rather
-    than silent no-ops remain where the backend lacks the mechanism: stream
-    buffer resizing (fixed handshake window scaling), IpV6Only/DualStack
-    (no IPv4-mapped backend), and Raw/ICMP endpoint objects.
-14. ~~UDP broadcast send absent~~ FIXED. Broadcast is a datagram-only u32
+    options and receive timestamps. Raw/ICMP endpoints implement
+    ReceiveBuffer, Broadcast, HopLimit/Ttl, TypeOfService and timestamps.
+    Deliberate `Unsupported` results rather than silent no-ops remain where
+    the backend lacks the mechanism: stream buffer resizing (fixed handshake
+    window scaling), IpV6Only/DualStack (no IPv4-mapped backend), raw
+    SendBuffer/More, and raw multicast membership, multicast loop/ttl and
+    ReceiveErrorQueue knobs.
+14. ~~UDP broadcast send absent~~ FIXED. Broadcast is a datagram/raw u32
     gate; limited-broadcast egress rejects unless enabled, while multicast
     is never miscounted as broadcast.
 15. `EndpointInfo` exists in the 96-byte topic shape with state, local and
-    peer tuples. Stream, datagram and multipath byte counters count accepted
-    application payload and delivered application payload at their endpoint
-    surface. Multipath state and tuple remain leading-subflow facts; the
-    byte counters are session totals.
+    peer tuples. Stream, datagram, raw/ICMP and multipath byte counters count
+    accepted application payload and delivered application payload at their
+    endpoint surface. Multipath state and tuple remain leading-subflow facts;
+    the byte counters are session totals.
 16. Entitlement checks are per-operation in the syscall layer that exists
     (accept); the full client/server/local/raw matrix is composition-layer.
     VPN tunnel endpoints and packet-filter probes are out of scope for this
