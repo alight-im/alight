@@ -30,11 +30,14 @@ Files at the top:
   the broken dependents pass green by omission. The allow list rather than
   the push diff is the oracle, so the verdict holds on the everything-dirty
   fallback paths where no diff exists. Matrix filtering itself fails closed:
-  a missing detector output, a malformed entry, a matrix package whose own
-  manifest is absent, duplicate Linux artifact names or a product set wider
-  than the explicit upload fanout fail detection rather than becoming a
-  no-work pass, an untested build, one binary overwriting another or a built
-  product with no artifact upload. Build and release-binary legs restore
+  a missing detector output, a malformed entry, an unsupported Linux
+  runner/architecture pair, a cache slug shared by two packages, a matrix
+  package whose own manifest is absent, a release-product name outside the
+  artifact and shell-word contract, duplicate Linux artifact names or a
+  product set wider than the explicit upload fanout fail detection rather
+  than becoming a no-work pass, cross-package cache contamination, an
+  untested build, one binary overwriting another or a built product with no
+  artifact upload. Build and release-binary legs restore
   SwiftPM object caches keyed by toolchain, purpose, architecture and a
   fingerprint of the package's local dependency closure. An unchanged input
   reuses its newest generation without saving a duplicate; a changed input

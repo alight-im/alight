@@ -126,9 +126,14 @@ into no-work passes. A missing detector output or malformed matrix entry
 fails the run; in particular the `tests` boolean is required so a build
 cannot silently lose its test step. A matrix package whose own manifest is
 absent is a detection or export failure even when that package sits outside
-the mirror boundary. Duplicate Linux artifact names and a product set wider
-than the workflow's explicit upload fanout are refused before one binary can
-overwrite another or a product can be built with no artifact upload.
+the mirror boundary. An unsupported Linux runner/architecture pair, a cache
+slug shared by two packages or a release-product name outside the artifact
+and shell-word contract is refused before a leg can strand in a runner queue,
+one package's incremental objects can be restored into another or a product
+can break artifact and file naming. Duplicate Linux artifact names and a
+product set wider than the workflow's explicit upload fanout are refused
+before one binary can overwrite another or a product can be built with no
+artifact upload.
 
 The dependency boundary currently keeps Cairn out of the Linux build and
 binary-artifact matrices even though its source is published, and the
