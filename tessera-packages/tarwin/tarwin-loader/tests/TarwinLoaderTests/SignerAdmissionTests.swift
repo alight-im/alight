@@ -58,36 +58,69 @@ final class SignerAdmissionTests: XCTestCase {
   private let developer = LoaderSignerContext(
     installationKind: .certified, deviceKeyIsThisDevice: true, developerMode: true)
 
+
+  func testFinalizationEvidenceMatchesBothNoteHashesExactly() {
+    let input = BlakeCv(w0: 1, w1: 2, w2: 3, w3: 4, w4: 5, w5: 6, w6: 7, w7: 8)
+    let runtime = BlakeCv(
+      w0: 0x11, w1: 0x12, w2: 0x13, w3: 0x14, w4: 0x15, w5: 0x16, w6: 0x17, w7: 0x18)
+    let evidence = LoaderFinalizationEvidence(tvisaInput: input, libtirrtBuild: runtime)
+    var note = [UInt8](repeating: 0, count: 64)
+    func put(_ cv: BlakeCv, _ start: Int) {
+      let words = [cv.w0, cv.w1, cv.w2, cv.w3, cv.w4, cv.w5, cv.w6, cv.w7]
+      for (i, word) in words.enumerated() {
+        for byte in 0..<4 { note[start + i * 4 + byte] = UInt8((word >> UInt32(byte * 8)) & 255) }
+      }
+    }
+    put(input, 0)
+    put(runtime, 32)
+    note.withUnsafeBytes { bytes in
+      XCTAssertTrue(loaderFinalizationEvidenceMatches(bytes, note: 0..<64, evidence: evidence))
+      var wrongInput = evidence
+      wrongInput = LoaderFinalizationEvidence(
+        tvisaInput: BlakeCv(w0: 2, w1: input.w1, w2: input.w2, w3: input.w3, w4: input.w4,
+          w5: input.w5, w6: input.w6, w7: input.w7),
+        libtirrtBuild: runtime)
+      XCTAssertFalse(loaderFinalizationEvidenceMatches(bytes, note: 0..<64, evidence: wrongInput))
+      let wrongRuntime = LoaderFinalizationEvidence(
+        tvisaInput: input,
+        libtirrtBuild: BlakeCv(w0: runtime.w0, w1: runtime.w1, w2: runtime.w2, w3: runtime.w3,
+          w4: runtime.w4, w5: runtime.w5, w6: runtime.w6, w7: runtime.w7 + 1))
+      XCTAssertFalse(loaderFinalizationEvidenceMatches(bytes, note: 0..<64, evidence: wrongRuntime))
+      XCTAssertFalse(loaderFinalizationEvidenceMatches(bytes, note: 0..<63, evidence: evidence))
+      XCTAssertFalse(loaderFinalizationEvidenceMatches(bytes, note: 1..<65, evidence: evidence))
+    }
+  }
+
   func testSignerAcceptanceMatrix() {
     for profile in UInt8(0)...UInt8(3) {
       XCTAssertTrue(nativeImageSignerAdmission(
-        profile: profile, finalized: false, signerClass: .tesseraRelease, context: certified))
+        profile: profile, validatedFinalization: false, signerClass: .tesseraRelease, context: certified))
     }
 
     XCTAssertTrue(nativeImageSignerAdmission(
-      profile: 0, finalized: true, signerClass: .device, context: certified))
+      profile: 0, validatedFinalization: true, signerClass: .device, context: certified))
     XCTAssertFalse(nativeImageSignerAdmission(
-      profile: 0, finalized: false, signerClass: .device, context: certified))
+      profile: 0, validatedFinalization: false, signerClass: .device, context: certified))
     XCTAssertFalse(nativeImageSignerAdmission(
-      profile: 0, finalized: true, signerClass: .device,
+      profile: 0, validatedFinalization: true, signerClass: .device,
       context: LoaderSignerContext(
         installationKind: .certified, deviceKeyIsThisDevice: false, developerMode: false)))
 
     XCTAssertTrue(nativeImageSignerAdmission(
-      profile: 0, finalized: false, signerClass: .developer, context: developer))
+      profile: 0, validatedFinalization: false, signerClass: .developer, context: developer))
     XCTAssertFalse(nativeImageSignerAdmission(
-      profile: 0, finalized: false, signerClass: .developer, context: certified))
+      profile: 0, validatedFinalization: false, signerClass: .developer, context: certified))
 
     XCTAssertTrue(nativeImageSignerAdmission(
-      profile: 1, finalized: false, signerClass: .userPlatform, context: standard))
+      profile: 1, validatedFinalization: false, signerClass: .userPlatform, context: standard))
     XCTAssertFalse(nativeImageSignerAdmission(
-      profile: 0, finalized: false, signerClass: .userPlatform, context: standard))
+      profile: 0, validatedFinalization: false, signerClass: .userPlatform, context: standard))
     XCTAssertFalse(nativeImageSignerAdmission(
-      profile: 2, finalized: false, signerClass: .userPlatform, context: standard))
+      profile: 2, validatedFinalization: false, signerClass: .userPlatform, context: standard))
     XCTAssertFalse(nativeImageSignerAdmission(
-      profile: 3, finalized: false, signerClass: .userPlatform, context: standard))
+      profile: 3, validatedFinalization: false, signerClass: .userPlatform, context: standard))
     XCTAssertFalse(nativeImageSignerAdmission(
-      profile: 1, finalized: false, signerClass: .userPlatform, context: certified))
+      profile: 1, validatedFinalization: false, signerClass: .userPlatform, context: certified))
   }
 
   func testExecutionAdmissionAppliesSignerClassToValidatedImage() throws {
@@ -119,7 +152,7 @@ final class SignerAdmissionTests: XCTestCase {
                 trustedFeatures: cpu, processVScale: 1,
                 authorizedEntitlements: grants,
                 currentTrain: current, signerClass: signer,
-                signerContext: context, scratch: scratch) != nil
+                signerContext: context, finalizationEvidence: nil, scratch: scratch) != nil
             }
           }
         }
