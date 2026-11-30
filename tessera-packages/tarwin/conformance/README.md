@@ -288,15 +288,16 @@ never substitutes host test results for a guest frame.
 `swift run --package-path conformance tarwin-qemu-matrix /path/to/tarwin /new/output-dir`
 is the three-ISA emulator matrix. It discovers a complete Embedded Swift
 toolchain (`swift`, `swiftc`, `clang`, `ld.lld` and `llvm-objcopy`) and the three QEMU system
-emulators from `PATH` (`SWIFT_TOOLCHAIN` may name the toolchain directory; a
-named but incomplete toolchain blocks the run rather than falling back to a
-different compiler), then sequentially executes the existing freestanding
+emulators and the `swiftq` compile queue from `PATH` (`SWIFT_TOOLCHAIN` may name
+the toolchain directory; a named but incomplete toolchain blocks the run rather
+than falling back to a different compiler, and `TARWIN_SWIFTQ` names the queue
+command), then sequentially executes the existing freestanding
 stage-two, debug-kernel
 allocator/scheduler/console, IRQ/timer, and intact/payload-fault
 read-only TRFS storage diagnostics for aarch64, x64 and rv64 under `nice -n 10`. A diagnostic whose freestanding harness is not yet implemented remains a planned `not-verified` row rather than disappearing from the matrix. It writes `matrix.tsv` with one machine-readable row per
 development case, preserves UART and runner logs, never runs matrix rows in
 parallel on shared build machines, and exits nonzero with `not-verified` rows
-when an emulator, shell, priority tool or diagnostic is absent. Each diagnostic runs in its own process group so timeout termination reaches both the monitor shell and its emulator. Each emulator run has a 600-second
+when an emulator, shell, priority tool, compile queue or diagnostic is absent. Each diagnostic runs in its own process group so timeout termination reaches both the monitor shell and its emulator. Each emulator run has a 600-second
 default timeout, adjustable as `TARWIN_QEMU_TIMEOUT_SECONDS` for slow shared
 hosts. These rows are emulator-development
 evidence only: they are not W0/W1 signed-boot receipts, not §34 suite passes
