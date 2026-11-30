@@ -82,6 +82,23 @@ public final class NetPump {
   /// Whether echo requests are answered (the ping service). Composition's
   /// policy knob; default on per the ICMP host requirements.
   public var echoAnswers = true
+  /// Outstanding ping echo requests, keyed by sequence: the composition
+  /// ping client uses one fixed identifier, so sequence alone disambiguates.
+  /// Values are (sentAt, deadline) in the pump's nanosecond clock.
+  private var pingOutstanding: [UInt16: (sentAt: UInt64, deadline: UInt64)] = [:]
+  private var pingSequence: UInt16 = 0
+  /// Completed pings in wire order: replies carry the round-trip time,
+  /// timeouts the expired sequence.
+  public enum PingResult: Equatable {
+    case reply(sequence: UInt16, roundTrip: UInt64)
+    case timeout(sequence: UInt16)
+  }
+  private var pingResults: [PingResult] = []
+  /// Ping replies are hopeless after three seconds: long past any
+  /// reasonable path RTT, and bounded so the registry cannot grow without
+  /// limit even if every request is lost.
+  private static let pingTimeout: UInt64 = 3_000_000_000
+  private static let pingIdentifier: UInt16 = 0x5457
   /// Entropy source for session creation (join nonces). Composition must
   /// inject cryptographic-quality material — the default is a counter
   /// correct only for single-host testing.
@@ -1441,6 +1458,96 @@ public final class NetPump {
     }
   }
 
+  /// Emit one ping echo request. Composition authorizes source and
+  /// destination — the network service owns addressing, this layer never
+  /// invents a source. The request is paced like all ICMP egress. Returns
+  /// the sequence tracking the request, nil for invalid tuples.
+  @discardableResult
+  public func ping(
+    source: [UInt8], destination: [UInt8], body: [UInt8] = [], at now: UInt64,
+    publish: (NetEgress) -> Bool
+  ) -> UInt16? {
+    let v6 = source.count == 16
+    guard v6 || source.count == 4, destination.count == source.count else { return nil }
+    if v6 {
+      guard destination[0] != 0xff, source[0] != 0xff else { return nil }
+    } else {
+      guard destination[0] & 0xf0 != 0xe0, destination != [255, 255, 255, 255],
+        destination != [0, 0, 0, 0]
+      else { return nil }
+    }
+    let ipHeader = v6 ? 40 : 20
+    let icmp = 8 + body.count
+    let total = ipHeader + icmp
+    guard total <= 65535 else { return nil }
+    var bytes = [UInt8](repeating: 0, count: total)
+    let a0 = v6 ? 8 : 12
+    if v6 {
+      bytes[0] = 0x60
+      putWord(&bytes, 4, UInt32(icmp))
+      bytes[6] = 58
+      bytes[7] = 64
+    } else {
+      bytes[0] = 0x45
+      putWord(&bytes, 2, UInt32(total))
+      bytes[6] = 0x40
+      bytes[8] = 64
+      bytes[9] = 1
+    }
+    for i in 0..<source.count {
+      bytes[a0 + i] = source[i]
+      bytes[a0 + source.count + i] = destination[i]
+    }
+    pingSequence &+= 1
+    let sequence = pingSequence
+    _ = icmpEchoEncode(
+      &bytes, at: ipHeader, v6: v6, request: true, identifier: NetPump.pingIdentifier,
+      sequence: sequence, body: body[...],
+      v6Source: v6 ? source : [], v6Destination: v6 ? destination : [])
+    if !v6 { putWord(&bytes, 10, 0xffff ^ sumBytes(bytes, 0, 20, 0)) }
+    let flow = flowKey(
+      family: v6 ? .v6 : .v4, source: source, destination: destination,
+      sourcePort: 0, destinationPort: 0, transportProtocol: v6 ? 58 : 1)
+    var pacer = udpPacers[flow] ?? FlowPacer()
+    let notBefore = pacer.schedule(bytes: UInt32(bytes.count), now: now)
+    udpPacers[flow] = pacer
+    guard publish(
+      NetEgress(connection: 0, bytes: bytes, notBefore: notBefore, flow: flow, background: false))
+    else { return nil }
+    pingOutstanding[sequence] = (sentAt: now, deadline: now &+ NetPump.pingTimeout)
+    return sequence
+  }
+
+  /// Match an inbound echo reply against outstanding requests. Replies
+  /// that match nothing — foreign pings, duplicates, late arrivals past
+  /// timeout — are dropped silently, as ping semantics require.
+  private func inputEchoReply(
+    identifier: UInt16, sequence: UInt16, at now: UInt64
+  ) -> Bool {
+    guard identifier == NetPump.pingIdentifier,
+      let outstanding = pingOutstanding.removeValue(forKey: sequence)
+    else { return false }
+    pingResults.append(.reply(sequence: sequence, roundTrip: now &- outstanding.sentAt))
+    return true
+  }
+
+  /// Expire outstanding requests past deadline. The pump's serialized pass
+  /// calls this once per cycle; composition may also call it directly.
+  public func sweepPings(at now: UInt64) {
+    for (sequence, outstanding) in pingOutstanding
+    where now &- outstanding.sentAt >= NetPump.pingTimeout || now >= outstanding.deadline {
+      pingOutstanding.removeValue(forKey: sequence)
+      pingResults.append(.timeout(sequence: sequence))
+    }
+  }
+
+  /// Completed pings in emission order; drained once, like all pump queues.
+  public func drainPingResults() -> [PingResult] {
+    let results = pingResults
+    pingResults = []
+    return results
+  }
+
   /// Build the echo reply for a validated request: addresses swap, the
   /// identifier/sequence/body echo exactly. nil for multicast/broadcast
   /// destinations and malformed lengths — the smurf rule.
@@ -1701,6 +1808,15 @@ public final class NetPump {
       // multicast or broadcast destination (RFC 1122 §3.2.2.6 smurf rule),
       // which here means: only when the enclosing packet was not a reply
       // and the reply can be built. Everything else falls to error demux.
+      if let echo = icmpEcho(
+        Array(packet[ipHeader...]), v6: v6, v6Source: source, v6Destination: destination),
+        !echo.request
+      {
+        // Echo replies terminate at the ping client registry — they carry
+        // no error semantics and must not fall through to the error parser.
+        _ = inputEchoReply(identifier: echo.identifier, sequence: echo.sequence, at: now)
+        return .undeliverable
+      }
       if let echo = icmpEcho(
         Array(packet[ipHeader...]), v6: v6, v6Source: source, v6Destination: destination),
         echo.request, echoAnswers,
