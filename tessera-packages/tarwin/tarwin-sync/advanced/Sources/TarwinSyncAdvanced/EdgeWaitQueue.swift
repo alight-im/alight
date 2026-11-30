@@ -266,20 +266,15 @@ public struct KernelEdgeWaitQueue: ~Copyable {
     freeHead.store(slot, ordering: .relaxed)
   }
 
-  /// Admit a waiter unless the edge sample is already satisfied. `selector` is
-  /// the bit-interest set used by `wakeMatching`; pass zero for a waiter used
-  /// only through unconditional FIFO wake.
+  // Caller holds the gate. Run the two-phase admission edge exactly as the
+  // public forms document it.
   @_semantics("tarwin.context.any")
-  public borrowing func prepare(
+  private borrowing func prepareLocked(
     thread: UInt64,
     context: UInt64,
-    selector: UInt64 = 0,
+    selector: UInt64,
     sample: () -> UInt64?
   ) -> EdgeWaitPrepareResult {
-    guard thread != 0, context != 0 else { return .invalid }
-    gate.lock()
-    defer { gate.unlock() }
-
     if let first = sample() { return .satisfied(first) }
     guard let slot = takeFreeSlot() else { return .full }
     sleepers[slot].thread = thread
@@ -297,6 +292,42 @@ public struct KernelEdgeWaitQueue: ~Copyable {
       return .satisfied(second)
     }
     return .queued(EdgeWaitTicket(slot: slot, serial: sleepers[slot].serial))
+  }
+
+  /// Admit a waiter unless the edge sample is already satisfied. `selector` is
+  /// the bit-interest set used by `wakeMatching`; pass zero for a waiter used
+  /// only through unconditional FIFO wake. Use `prepareInterrupts` instead
+  /// where an interrupt context on the same CPU can enter this queue.
+  @_semantics("tarwin.context.any")
+  public borrowing func prepare(
+    thread: UInt64,
+    context: UInt64,
+    selector: UInt64 = 0,
+    sample: () -> UInt64?
+  ) -> EdgeWaitPrepareResult {
+    guard thread != 0, context != 0 else { return .invalid }
+    gate.lock()
+    defer { gate.unlock() }
+    return prepareLocked(thread: thread, context: context, selector: selector, sample: sample)
+  }
+
+  /// Interrupt-safe admission. `mask` runs before the queue gate is taken and
+  /// the matching `restore` runs immediately after it is released. The two
+  /// condition samples remain inside that one critical section, because the
+  /// edge race is defined by gate order; they must obey the same bounded,
+  /// non-sleeping and non-locking contract as in `prepare`.
+  @_semantics("tarwin.context.any")
+  public borrowing func prepareInterrupts(
+    thread: UInt64,
+    context: UInt64,
+    selector: UInt64 = 0,
+    mask: () -> UInt64, restore: (UInt64) -> Void,
+    sample: () -> UInt64?
+  ) -> EdgeWaitPrepareResult {
+    guard thread != 0, context != 0 else { return .invalid }
+    let ticket = gate.lockInterrupts(mask: mask)
+    defer { gate.unlockInterrupts(ticket, restore: restore) }
+    return prepareLocked(thread: thread, context: context, selector: selector, sample: sample)
   }
 
   /// Admit a waiter with a monotonic-clock deadline. `deadline == UInt64.max`
@@ -319,19 +350,17 @@ public struct KernelEdgeWaitQueue: ~Copyable {
   /// same monotonic clock the scheduler's timer uses. Once `.queued` is
   /// returned, the timer uses `finish(_:as:)`; the queue gate then gives the
   /// usual exactly-once race against wake and cancellation.
+  // Caller holds the gate. Run the timed two-phase admission edge exactly as
+  // the public forms document it.
   @_semantics("tarwin.context.any")
-  public borrowing func prepareTimed(
+  private borrowing func prepareTimedLocked(
     thread: UInt64,
     context: UInt64,
-    selector: UInt64 = 0,
+    selector: UInt64,
     deadline: UInt64,
     now: () -> UInt64,
     sample: () -> UInt64?
   ) -> EdgeWaitTimedPrepareResult {
-    guard thread != 0, context != 0 else { return .invalid }
-    gate.lock()
-    defer { gate.unlock() }
-
     if let first = sample() { return .satisfied(first) }
     if deadline != .max, now() >= deadline { return .timeout }
     guard let slot = takeFreeSlot() else { return .full }
@@ -354,16 +383,55 @@ public struct KernelEdgeWaitQueue: ~Copyable {
     return .queued(EdgeWaitTicket(slot: slot, serial: sleepers[slot].serial))
   }
 
-  /// Wake up to `count` waiters in strict FIFO order. Count zero is a valid
-  /// no-op; `UInt32.max` is wake-all. `snapshot` is the publisher's evidence
-  /// for the condition and is frozen into every completed ticket.
+  /// Unmasked timed admission with the atomic insertion/deadline edge
+  /// documented on the private gate-held implementation above. Use the
+  /// interrupt-safe form when this queue is shared with interrupt context.
   @_semantics("tarwin.context.any")
-  public borrowing func wake(
-    count: UInt32, snapshot: UInt64 = 0, ready: (EdgeWake) -> Void
-  ) -> UInt32 {
-    guard count != 0 else { return 0 }
+  public borrowing func prepareTimed(
+    thread: UInt64,
+    context: UInt64,
+    selector: UInt64 = 0,
+    deadline: UInt64,
+    now: () -> UInt64,
+    sample: () -> UInt64?
+  ) -> EdgeWaitTimedPrepareResult {
+    guard thread != 0, context != 0 else { return .invalid }
     gate.lock()
     defer { gate.unlock() }
+    return prepareTimedLocked(
+      thread: thread, context: context, selector: selector, deadline: deadline,
+      now: now, sample: sample)
+  }
+
+  /// Interrupt-safe timed admission. Interrupts are masked before the queue
+  /// gate is taken and restored immediately after it is released. The clock
+  /// and condition samples remain inside the gate for the same atomic-edge
+  /// reason as in `prepareTimed`; they must be bounded, non-sleeping and
+  /// non-locking.
+  @_semantics("tarwin.context.any")
+  public borrowing func prepareTimedInterrupts(
+    thread: UInt64,
+    context: UInt64,
+    selector: UInt64 = 0,
+    deadline: UInt64,
+    mask: () -> UInt64, restore: (UInt64) -> Void,
+    now: () -> UInt64,
+    sample: () -> UInt64?
+  ) -> EdgeWaitTimedPrepareResult {
+    guard thread != 0, context != 0 else { return .invalid }
+    let ticket = gate.lockInterrupts(mask: mask)
+    defer { gate.unlockInterrupts(ticket, restore: restore) }
+    return prepareTimedLocked(
+      thread: thread, context: context, selector: selector, deadline: deadline,
+      now: now, sample: sample)
+  }
+
+  // Caller holds the gate. Remove up to `count` waiters in strict FIFO order
+  // and publish each wake through `ready` before the gate is released.
+  @_semantics("tarwin.context.any")
+  private borrowing func wakeLocked(
+    count: UInt32, snapshot: UInt64, ready: (EdgeWake) -> Void
+  ) -> UInt32 {
     var woken: UInt32 = 0
     while woken < count, head.pointee != -1 {
       let slot = head.pointee
@@ -378,18 +446,45 @@ public struct KernelEdgeWaitQueue: ~Copyable {
     return woken
   }
 
-  /// Wake waiters whose admission selector intersects `bits`, preserving the
-  /// relative FIFO order of the matching waiters and leaving nonmatching
-  /// waiters in place. `snapshot` is the complete publication word that held
-  /// `bits`, so a later change cannot erase the evidence that completed the
-  /// wait. A zero bit set matches nobody.
+  /// Wake up to `count` waiters in strict FIFO order. Count zero is a valid
+  /// no-op; `UInt32.max` is wake-all. `snapshot` is the publisher's evidence
+  /// for the condition and is frozen into every completed ticket. Use
+  /// `wakeInterrupts` instead where an interrupt context on the same CPU can
+  /// enter this queue.
   @_semantics("tarwin.context.any")
-  public borrowing func wakeMatching(
-    count: UInt32, bits: UInt64, snapshot: UInt64, ready: (EdgeWake) -> Void
+  public borrowing func wake(
+    count: UInt32, snapshot: UInt64 = 0, ready: (EdgeWake) -> Void
   ) -> UInt32 {
-    guard count != 0, bits != 0 else { return 0 }
+    guard count != 0 else { return 0 }
     gate.lock()
     defer { gate.unlock() }
+    return wakeLocked(count: count, snapshot: snapshot, ready: ready)
+  }
+
+  /// Interrupt-safe wake publication. The mask covers gate ownership and the
+  /// exact FIFO removal/ready publication sequence; the ready callback has the
+  /// same bounded non-sleeping contract as the unmasked form. Keeping the
+  /// sequence inside one masked critical section preserves the publication
+  /// edge against the same-CPU interrupt that could otherwise spin on the
+  /// interrupted gate holder.
+  @_semantics("tarwin.context.any")
+  public borrowing func wakeInterrupts(
+    count: UInt32, snapshot: UInt64 = 0,
+    mask: () -> UInt64, restore: (UInt64) -> Void,
+    ready: (EdgeWake) -> Void
+  ) -> UInt32 {
+    guard count != 0 else { return 0 }
+    let ticket = gate.lockInterrupts(mask: mask)
+    defer { gate.unlockInterrupts(ticket, restore: restore) }
+    return wakeLocked(count: count, snapshot: snapshot, ready: ready)
+  }
+
+  // Caller holds the gate. Remove the matching waiters in their relative FIFO
+  // order while leaving nonmatching waiters linked in place.
+  @_semantics("tarwin.context.any")
+  private borrowing func wakeMatchingLocked(
+    count: UInt32, bits: UInt64, snapshot: UInt64, ready: (EdgeWake) -> Void
+  ) -> UInt32 {
     var woken: UInt32 = 0
     var slot = head.pointee
     while slot != -1, woken < count {
@@ -409,6 +504,38 @@ public struct KernelEdgeWaitQueue: ~Copyable {
     return woken
   }
 
+  /// Wake waiters whose admission selector intersects `bits`, preserving the
+  /// relative FIFO order of the matching waiters and leaving nonmatching
+  /// waiters in place. `snapshot` is the complete publication word that held
+  /// `bits`, so a later change cannot erase the evidence that completed the
+  /// wait. A zero bit set matches nobody. Use `wakeMatchingInterrupts`
+  /// instead where an interrupt context on the same CPU can enter this queue.
+  @_semantics("tarwin.context.any")
+  public borrowing func wakeMatching(
+    count: UInt32, bits: UInt64, snapshot: UInt64, ready: (EdgeWake) -> Void
+  ) -> UInt32 {
+    guard count != 0, bits != 0 else { return 0 }
+    gate.lock()
+    defer { gate.unlock() }
+    return wakeMatchingLocked(count: count, bits: bits, snapshot: snapshot, ready: ready)
+  }
+
+  /// Interrupt-safe selective wake publication. The sequence fast path does
+  /// not exist for an edge queue: matching and removal are serialized through
+  /// the gate, so the entire bounded scan/publication operation is masked
+  /// when the queue is shared with interrupt context.
+  @_semantics("tarwin.context.any")
+  public borrowing func wakeMatchingInterrupts(
+    count: UInt32, bits: UInt64, snapshot: UInt64,
+    mask: () -> UInt64, restore: (UInt64) -> Void,
+    ready: (EdgeWake) -> Void
+  ) -> UInt32 {
+    guard count != 0, bits != 0 else { return 0 }
+    let ticket = gate.lockInterrupts(mask: mask)
+    defer { gate.unlockInterrupts(ticket, restore: restore) }
+    return wakeMatchingLocked(count: count, bits: bits, snapshot: snapshot, ready: ready)
+  }
+
   /// Consume the owner-side completion of a wake. Wake removal and this
   /// consumption are separate edges because the scheduler first readies the
   /// owner and the owner later establishes that it has observed the wake. The
@@ -416,11 +543,10 @@ public struct KernelEdgeWaitQueue: ~Copyable {
   /// capacity-constrained queue from erasing completion evidence underneath a
   /// woken owner or a losing timer. The gate makes the consumption idempotent:
   /// a repeated call reports `.alreadyConsumed`, never a second notification.
+  // Caller holds the gate. Consume the owner-side completion edge exactly
+  // once and only then release the fixed slot for re-arming.
   @_semantics("tarwin.context.any")
-  public borrowing func consumeWake(_ ticket: EdgeWaitTicket) -> EdgeWakeConsumeResult {
-    guard sleepers.indices.contains(ticket.slot) else { return .invalid }
-    gate.lock()
-    defer { gate.unlock() }
+  private borrowing func consumeWakeLocked(_ ticket: EdgeWaitTicket) -> EdgeWakeConsumeResult {
     guard sleepers[ticket.slot].serial == ticket.serial else { return .stale }
     switch sleepers[ticket.slot].state {
     case EdgeWaitState.woken.rawValue:
@@ -437,14 +563,38 @@ public struct KernelEdgeWaitQueue: ~Copyable {
     }
   }
 
-  /// Resolve a timeout or cancellation against the exact ticket. The queue
-  /// gate is the linearization point with wake: whichever side removes the
-  /// queued slot owns the outcome.
+  /// Unmasked owner-side wake consumption with the exact completion and
+  /// fixed-slot ownership contract documented above. Use the interrupt-safe
+  /// form when this queue is shared with interrupt context.
   @_semantics("tarwin.context.any")
-  public borrowing func finish(_ ticket: EdgeWaitTicket, as end: EdgeWaitEnd) -> EdgeWaitFinishResult {
+  public borrowing func consumeWake(_ ticket: EdgeWaitTicket) -> EdgeWakeConsumeResult {
     guard sleepers.indices.contains(ticket.slot) else { return .invalid }
     gate.lock()
     defer { gate.unlock() }
+    return consumeWakeLocked(ticket)
+  }
+
+  /// Interrupt-safe owner-side wake consumption. The exact token is restored
+  /// as soon as the fixed-slot state transition and free-chain publication
+  /// are complete.
+  @_semantics("tarwin.context.any")
+  public borrowing func consumeWakeInterrupts(
+    _ ticket: EdgeWaitTicket,
+    mask: () -> UInt64, restore: (UInt64) -> Void
+  ) -> EdgeWakeConsumeResult {
+    guard sleepers.indices.contains(ticket.slot) else { return .invalid }
+    let interruptTicket = gate.lockInterrupts(mask: mask)
+    defer { gate.unlockInterrupts(interruptTicket, restore: restore) }
+    return consumeWakeLocked(ticket)
+  }
+
+  /// Resolve a timeout or cancellation against the exact ticket. The queue
+  /// gate is the linearization point with wake: whichever side removes the
+  /// queued slot owns the outcome.
+  // Caller holds the gate. Linearize timeout or cancellation against wake:
+  // whichever side removes the queued slot owns the outcome.
+  @_semantics("tarwin.context.any")
+  private borrowing func finishLocked(_ ticket: EdgeWaitTicket) -> EdgeWaitFinishResult {
     guard sleepers[ticket.slot].serial == ticket.serial else { return .stale }
     switch sleepers[ticket.slot].state {
     case EdgeWaitState.queued.rawValue:
@@ -457,19 +607,67 @@ public struct KernelEdgeWaitQueue: ~Copyable {
     }
   }
 
+  /// Unmasked timeout or cancellation. The queue gate is the exactly-once
+  /// linearization point against wake publication described above. Use the
+  /// interrupt-safe form when this queue is shared with interrupt context.
+  @_semantics("tarwin.context.any")
+  public borrowing func finish(_ ticket: EdgeWaitTicket, as end: EdgeWaitEnd) -> EdgeWaitFinishResult {
+    guard sleepers.indices.contains(ticket.slot) else { return .invalid }
+    gate.lock()
+    defer { gate.unlock() }
+    return finishLocked(ticket)
+  }
+
+  /// Interrupt-safe timeout or cancellation. The mask is held only through
+  /// the gate linearization and bounded slot retraction; no scheduler wakeup
+  /// or memory reclamation is added to the masked section.
+  @_semantics("tarwin.context.any")
+  public borrowing func finishInterrupts(
+    _ ticket: EdgeWaitTicket, as end: EdgeWaitEnd,
+    mask: () -> UInt64, restore: (UInt64) -> Void
+  ) -> EdgeWaitFinishResult {
+    guard sleepers.indices.contains(ticket.slot) else { return .invalid }
+    let interruptTicket = gate.lockInterrupts(mask: mask)
+    defer { gate.unlockInterrupts(interruptTicket, restore: restore) }
+    return finishLocked(ticket)
+  }
+
   /// The frozen publication evidence of a ticket whose wake completion has
   /// not been consumed. Nil means the ticket is stale, still queued, ended
   /// without a wake, already consumed, or its slot has since been re-armed;
   /// callers must not substitute a later sample.
+  // Caller holds the gate. Read only the frozen publication evidence of an
+  // unconsumed wake, never a later condition sample.
+  @_semantics("tarwin.context.any")
+  private borrowing func wakeSnapshotLocked(_ ticket: EdgeWaitTicket) -> UInt64? {
+    guard sleepers[ticket.slot].serial == ticket.serial,
+      sleepers[ticket.slot].state == EdgeWaitState.woken.rawValue
+    else { return nil }
+    return sleepers[ticket.slot].snapshot
+  }
+
+  /// Unmasked read of a wake's frozen publication evidence under the queue
+  /// gate. Use the interrupt-safe form when this queue is shared with
+  /// interrupt context.
   @_semantics("tarwin.context.any")
   public borrowing func wakeSnapshot(_ ticket: EdgeWaitTicket) -> UInt64? {
     guard sleepers.indices.contains(ticket.slot) else { return nil }
     gate.lock()
     defer { gate.unlock() }
-    guard sleepers[ticket.slot].serial == ticket.serial,
-      sleepers[ticket.slot].state == EdgeWaitState.woken.rawValue
-    else { return nil }
-    return sleepers[ticket.slot].snapshot
+    return wakeSnapshotLocked(ticket)
+  }
+
+  /// Interrupt-safe wake-evidence read. The exact frozen snapshot remains
+  /// serialized with timeout, cancellation, owner consumption and re-arming.
+  @_semantics("tarwin.context.any")
+  public borrowing func wakeSnapshotInterrupts(
+    _ ticket: EdgeWaitTicket,
+    mask: () -> UInt64, restore: (UInt64) -> Void
+  ) -> UInt64? {
+    guard sleepers.indices.contains(ticket.slot) else { return nil }
+    let interruptTicket = gate.lockInterrupts(mask: mask)
+    defer { gate.unlockInterrupts(interruptTicket, restore: restore) }
+    return wakeSnapshotLocked(ticket)
   }
 
   @_semantics("tarwin.context.any")
