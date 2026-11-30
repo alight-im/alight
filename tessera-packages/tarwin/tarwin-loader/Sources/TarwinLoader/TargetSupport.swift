@@ -61,3 +61,35 @@ public func targetFeatureSetIsSupported(
   }
   return true
 }
+
+/// Validate a signing candidate and its complete CPU-target feature closure.
+///
+/// This is still structural admission, not signature verification or authority
+/// to execute. The caller must separately authenticate both signatures, the
+/// identity chain, platform policy, train and actual CPU provenance.
+/// `architectureBaselineSupported` is the architecture layer's evidence for
+/// the entire baseline, including requirements that have no TVISA feature
+/// name. `trustedFeatures` must be independently derived from the CPU in the
+/// wire feature-set encoding and must not share storage with the image. The
+/// note's complete closure (including inherited and modifier features) must be
+/// a subset of those trusted features. Process `svec` admission remains a
+/// separate check.
+public func inspectSigningCandidateForCPU(
+  _ bytes: UnsafeRawBufferPointer, machine: UInt16, addressLimit: UInt64, finalized: Bool,
+  requiresEntry: Bool, architectureBaselineSupported: Bool,
+  trustedFeatures: UnsafeRawBufferPointer, scratch: UnsafeMutableBufferPointer<BlakeCv>
+) -> InspectedImage? {
+  guard architectureBaselineSupported,
+    let imageMemory = relocationExtent(bytes.baseAddress, bytes.count),
+    let trustedMemory = relocationExtent(trustedFeatures.baseAddress, trustedFeatures.count),
+    !imageMemory.overlaps(trustedMemory),
+    let (image, _, _) = parsedSigningCandidate(
+      bytes, machine: machine, addressLimit: addressLimit, finalized: finalized,
+      requiresEntry: requiresEntry, scratch: scratch),
+    let target = image.notes.target,
+    targetFeatureSetIsSupported(
+      UnsafeRawBufferPointer(rebasing: bytes[target]), machine: machine,
+      trustedFeatures: trustedFeatures)
+  else { return nil }
+  return image
+}
