@@ -16,7 +16,7 @@ private func fixtureChain() throws -> [UInt8] {
 }
 
 /// A trusted instant inside the fixture certificates' validity window.
-private let testChainValidAt: Int64 = 1_796_443_646
+let testChainValidAt: Int64 = 1_796_443_646
 
 /// Base64-encode bytes canonically, padded.
 func base64(_ bytes: [UInt8]) -> String {

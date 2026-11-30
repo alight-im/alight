@@ -6,7 +6,7 @@ import TarwinImageLink
 import Testing
 
 private let bootSetTrain = KernelImageVersion(year: 26, month: 11, week: 1)
-private let bootDriverPath = "drivers/nvme"
+let bootDriverPath = "drivers/nvme"
 
 private func bootSetImage(_ role: ImageRole) throws -> [UInt8] {
   var link = StaticLink(architecture: .aarch64)
@@ -35,7 +35,7 @@ private func kernelOffset(in archive: [UInt8]) -> Int? {
   return Int(member.offset)
 }
 
-private func verificationBootSet(driver: [UInt8]? = nil) throws -> (archive: [UInt8], kernel: [UInt8]) {
+func verificationBootSet(driver: [UInt8]? = nil) throws -> (archive: [UInt8], kernel: [UInt8]) {
   let kernel = try bootSetImage(.kernel)
   let configuration =
     "{\"flags\":[\"debug\"],\"kernelOptions\":[0,1,4],\"securityVersion\":3,\"slot\":\"A\"}"
