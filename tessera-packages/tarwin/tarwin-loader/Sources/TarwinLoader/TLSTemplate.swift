@@ -1,5 +1,5 @@
 /// The file initializer and memory geometry of one PT_TLS template.
-public struct ImageTLSTemplate: Sendable {
+public struct ImageTLSTemplate: Equatable, Sendable {
   public let fileRange: Range<Int>
   public let imageAddress: UInt64
   public let memoryBytes: UInt64
@@ -7,7 +7,7 @@ public struct ImageTLSTemplate: Sendable {
 }
 
 /// A structurally inspected image either has one TLS template or none.
-public enum ImageTLS: Sendable {
+public enum ImageTLS: Equatable, Sendable {
   case absent
   case template(ImageTLSTemplate)
 }
