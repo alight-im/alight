@@ -113,8 +113,26 @@ extension ELFReader {
       let targetSize = u64(target + 32)
       let value = u64(at + 8)
       guard u32(target + 4) == 1, u64(target + 8) == 6, value >= targetAddress,
-        imageContains(targetSize, value - targetAddress, u64(at + 16))
+        value & 15 == 0, imageContains(targetSize, value - targetAddress, u64(at + 16))
       else { return false }
+      let targetFile = u64(target + 24)
+      var inExecutableLoad = false
+      for program in stride(from: programs.lowerBound, to: programs.upperBound, by: 56)
+      where u32(program) == 1 && u32(program + 4) == 5 {
+        let fileOffset = u64(program + 8)
+        let virtual = u64(program + 16)
+        guard targetFile >= fileOffset, targetAddress >= virtual else { continue }
+        let fileDisplacement = targetFile - fileOffset
+        let virtualDisplacement = targetAddress - virtual
+        if fileDisplacement == virtualDisplacement,
+          imageContains(u64(program + 32), fileDisplacement, targetSize),
+          imageContains(u64(program + 40), virtualDisplacement, targetSize)
+        {
+          inExecutableLoad = true
+          break
+        }
+      }
+      guard inExecutableLoad else { return false }
       let start = dynamicStrings.lowerBound + name
       guard start < dynamicStrings.upperBound - 1, bytes[start] != 0 else { return false }
       var end = start
