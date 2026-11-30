@@ -51,9 +51,12 @@ quiet-time policy across worker generations remains a composition concern.
    detection state machine, no RFC 7217 identifiers, no temporary addresses.
 6. IGMPv2/MLDv1 only: no v3/v2 source filtering, no querier election, no
    multicast routing.
-7. UDP GSO/GRO (`UdpOffload`) is mechanism-only: neither segmentation nor
-   coalescing is integrated into the endpoint send/receive path or the
-   interface ring negotiation.
+7. UDP GSO/GRO is composed through the interface ring contract: oversized
+   datagrams merge only when the interface advertises re-segmentation, and
+   driver-reported coalesced trains split through ordinary receive demux.
+   Driver coverage remains partial: virtio-net consumes receive checksum
+   reports, while no driver yet consumes transmit checksum or segmentation
+   requests or negotiates receive coalescing.
 8. MPTCP v1: composed through the session layer. MP_CAPABLE negotiates on
    active and passive opens with silent fallback; the DSS data plane runs
    on the first subflow with table-driven mappings (retransmissions
@@ -297,9 +300,11 @@ quiet-time policy across worker generations remains a composition concern.
     expand in software into per-segment wire packets otherwise. TCP
     transmit checksum offload is consumed the same way: paths are stamped
     at construction, resets encode partial through the same contract, and
-    the TX publication marks the bit exactly per frame. Remaining gap: no
-    driver yet consumes the segmentation or checksum metadata the rings
-    now carry.
+    the TX publication marks the bit exactly per frame. The virtio-net
+    driver now negotiates GUEST_CSUM and translates NEEDS_CSUM/DATA_VALID
+    receive reports into ring checksum-validation metadata. Remaining
+    driver gap: no transmit checksum or segmentation request is consumed,
+    and no receive coalescing feature is negotiated.
 
 ## §21.5 Queueing
 
