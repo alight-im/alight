@@ -35,6 +35,15 @@ public actor Database: DatabaseSession {
     try await store.get(key)
   }
 
+  /// Reads many keys in one turn of the store, answering in `keys` order.
+  ///
+  /// A service that needs a page of records by key (a query's candidates,
+  /// a change feed's records) pays one actor hop for the page instead of one
+  /// per key, and every read sees the same committed state.
+  public func readKeys(_ keys: [[UInt8]]) async throws -> [[UInt8]?] {
+    try await store.getAll(keys)
+  }
+
   /// Visits every visible pair in `[start, end)` in key order without
   /// materializing the range, for passes over databases whose values are
   /// large (``Store/scanEach(from:to:_:)``).
