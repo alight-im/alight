@@ -91,7 +91,9 @@ private struct MeasurementBuffer: ByteBuffer {
 ) -> Bool {
   guard !state.stopped else { return false }
   state.stopped = true
-  guard state.used <= UInt64(log.count), port.byteCount() >= 65 else { return false }
+  guard let base = log.baseAddress,
+    UInt(log.count) <= UInt.max - UInt(bitPattern: base),
+    state.used <= UInt64(log.count), port.byteCount() >= 65 else { return false }
   let prefix = UnsafeRawBufferPointer(rebasing: UnsafeRawBufferPointer(log)[..<Int(state.used)])
   guard let format = EventLogFormat(prefix), format.banks == 2,
     let before = replayMeasuredPCR(prefix, index: measurement.pcr, initial: initialPCR),
