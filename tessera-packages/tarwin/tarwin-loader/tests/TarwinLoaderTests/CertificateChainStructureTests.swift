@@ -71,6 +71,31 @@ final class CertificateChainStructureTests: XCTestCase {
     return String(decoding: encodedOutput, as: UTF8.self)
   }
 
+  private func explicitFalseBasicConstraints(_ encoded: String) throws -> String {
+    var der = try XCTUnwrap(Data(base64Encoded: encoded))
+    let needle: [UInt8] = [0x04, 0x02, 0x30, 0x00]
+    var found: Int?
+    if needle.count <= der.count {
+      for i in 0...(der.count - needle.count) {
+        if Array(der[i..<(i + needle.count)]) == needle {
+          found = i
+          break
+        }
+      }
+    }
+    let at = try XCTUnwrap(found)
+    der[at - 9] = 0x0f
+    der[at - 11] = 0x76
+    der[at - 13] = 0x78
+    for pair in [(2, 3), (6, 7)] {
+      let length = (Int(der[pair.0]) << 8) | Int(der[pair.1])
+      der[pair.0] = UInt8((length + 3) >> 8)
+      der[pair.1] = UInt8((length + 3) & 0xff)
+    }
+    der.replaceSubrange(at..<(at + needle.count), with: [0x04, 0x05, 0x30, 0x03, 0x01, 0x01, 0x00])
+    return der.base64EncodedString()
+  }
+
   private func replacingBytes(
     _ encoded: String, needle: [UInt8], replacements: [(Int, UInt8)]
   ) throws -> String {
@@ -172,6 +197,9 @@ final class CertificateChainStructureTests: XCTestCase {
     let duplicateKeyUsage = try replacingBytes(
       root, needle: [0x06, 0x03, 0x55, 0x1d, 0x13], replacements: [(4, 0x0f)])
     XCTAssertFalse(validate(chain(ed: [edLeaf, duplicateKeyUsage], ml: [mlLeaf, duplicateKeyUsage])))
+
+    let explicitFalseCA = try explicitFalseBasicConstraints(edLeaf)
+    XCTAssertFalse(validate(chain(ed: [explicitFalseCA, root], ml: [mlLeaf, root])))
   }
 
 }
