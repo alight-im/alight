@@ -111,12 +111,15 @@ private func packetInfoDestination(
   if family == .v4 {
     var info = in_pktinfo()
     memcpy(&info, data, dataLength)
-    return NetAddress(withUnsafeBytes(of: info.ipi_addr) { Array($0) }, port: 0)
+    guard let bytes = Swift.withUnsafeBytes(of: info.ipi_addr, { NetAddressBytes($0) })
+    else { return nil }
+    return NetAddress(bytes, port: 0)
   }
   var info = in6_pktinfo()
   memcpy(&info, data, dataLength)
-  return NetAddress(
-    withUnsafeBytes(of: info.ipi6_addr) { Array($0) }, port: 0, zone: info.ipi6_ifindex)
+  guard let bytes = Swift.withUnsafeBytes(of: info.ipi6_addr, { NetAddressBytes($0) })
+  else { return nil }
+  return NetAddress(bytes, port: 0, zone: info.ipi6_ifindex)
 }
 
 /// One endpoint-local multicast membership. The port of the address type is

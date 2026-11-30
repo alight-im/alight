@@ -4,6 +4,79 @@ import Darwin
 import Glibc
 #endif
 
+/// The bytes of one IP address, held inline rather than in a heap array.
+/// Endpoint receive and filter paths construct addresses for every packet;
+/// keeping their four or sixteen bytes in the value itself leaves those
+/// paths free of address-storage allocation.
+public struct NetAddressBytes: Hashable, Sendable, RandomAccessCollection {
+  public typealias Element = UInt8
+  public typealias Index = Int
+
+  private var storage: (
+    UInt8, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8,
+    UInt8, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8
+  )
+  public let count: Int
+
+  public init?<Bytes: Collection>(_ bytes: Bytes) where Bytes.Element == UInt8 {
+    guard bytes.count == 4 || bytes.count == 16 else { return nil }
+    count = bytes.count
+    storage = (0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
+    var offset = 0
+    for byte in bytes {
+      write(byte, at: offset)
+      offset += 1
+    }
+  }
+
+  public init(repeating byte: UInt8, count: Int) {
+    precondition(count == 4 || count == 16, "IP address byte count out of range")
+    self.count = count
+    storage = (0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
+    for offset in 0..<count { write(byte, at: offset) }
+  }
+
+  public var startIndex: Int { 0 }
+  public var endIndex: Int { count }
+  public func index(after index: Int) -> Int { index + 1 }
+  public func index(before index: Int) -> Int { index - 1 }
+  public func index(_ index: Int, offsetBy distance: Int) -> Int { index + distance }
+
+  public subscript(position: Int) -> UInt8 {
+    precondition(position >= 0 && position < count, "address byte index out of range")
+    return Swift.withUnsafeBytes(of: storage) { $0[position] }
+  }
+
+  /// The address bytes exactly as they lie in network order. The exposed
+  /// range is `count` bytes even though the inline storage is always sixteen.
+  public func withUnsafeBytes<R>(_ body: (UnsafeRawBufferPointer) throws -> R) rethrows -> R {
+    try Swift.withUnsafeBytes(of: storage) { raw in
+      try body(UnsafeRawBufferPointer(start: raw.baseAddress, count: count))
+    }
+  }
+
+  private mutating func write(_ byte: UInt8, at offset: Int) {
+    Swift.withUnsafeMutableBytes(of: &storage) { $0[offset] = byte }
+  }
+
+  public static func == (left: Self, right: Self) -> Bool {
+    guard left.count == right.count else { return false }
+    for index in 0..<left.count where left[index] != right[index] { return false }
+    return true
+  }
+
+  public func hash(into hasher: inout Hasher) {
+    hasher.combine(count)
+    for byte in self { hasher.combine(byte) }
+  }
+
+  static let loopbackIPv4 = NetAddressBytes([127, 0, 0, 1])!
+  static let loopbackIPv6 = NetAddressBytes([
+    0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 1,
+  ])!
+}
+
 /// An IPv4 or IPv6 address and port, as Tarwin endpoints name peers.
 /// IPv6 scoped addresses carry their numeric zone (RFC 4007); zone zero
 /// is the unspecified zone. Zones are numeric because endpoint parsing
@@ -11,19 +84,25 @@ import Glibc
 public struct NetAddress: Hashable, Sendable, CustomStringConvertible {
   public enum Family: Sendable { case v4, v6 }
   public let family: Family
-  /// 4 or 16 bytes, network order.
-  public let bytes: [UInt8]
+  /// 4 or 16 bytes, network order, in fixed inline storage.
+  public let bytes: NetAddressBytes
   public let port: UInt16
   public let zone: UInt32
 
-  public init?(_ bytes: [UInt8], port: UInt16, zone: UInt32 = 0) {
-    guard bytes.count == 4 || bytes.count == 16 else { return nil }
+  public init?(_ bytes: NetAddressBytes, port: UInt16, zone: UInt32 = 0) {
     family = bytes.count == 4 ? .v4 : .v6
     guard family == .v6 || zone == 0 else { return nil }
     self.bytes = bytes
     self.port = port
     self.zone = zone
   }
+
+  public init?<Bytes: Collection>(_ bytes: Bytes, port: UInt16, zone: UInt32 = 0)
+  where Bytes.Element == UInt8 {
+    guard let inline = NetAddressBytes(bytes) else { return nil }
+    self.init(inline, port: port, zone: zone)
+  }
+
   /// Numeric text only ("127.0.0.1", "::1", "fe80::1%3"); never a
   /// host-name or interface-name lookup.
   public init?(_ text: String, port: UInt16) {
@@ -39,20 +118,25 @@ public struct NetAddress: Hashable, Sendable, CustomStringConvertible {
     }
     var a4 = in_addr(), a6 = in6_addr()
     if inet_pton(AF_INET, addressText, &a4) == 1 {
-      guard zone == 0 else { return nil }
-      self.init(withUnsafeBytes(of: a4) { Array($0) }, port: port)
+      guard zone == 0,
+        let parsed = Swift.withUnsafeBytes(of: a4, { NetAddressBytes($0) })
+      else { return nil }
+      self.init(parsed, port: port)
     } else if inet_pton(AF_INET6, addressText, &a6) == 1 {
-      self.init(withUnsafeBytes(of: a6) { Array($0) }, port: port, zone: zone)
+      guard let parsed = Swift.withUnsafeBytes(of: a6, { NetAddressBytes($0) })
+      else { return nil }
+      self.init(parsed, port: port, zone: zone)
     } else {
       return nil
     }
   }
   public static func any(_ family: Family, port: UInt16 = 0) -> NetAddress {
-    NetAddress([UInt8](repeating: 0, count: family == .v4 ? 4 : 16), port: port)!
+    NetAddress(NetAddressBytes(repeating: 0, count: family == .v4 ? 4 : 16), port: port)!
   }
   public static func loopback(_ family: Family, port: UInt16 = 0) -> NetAddress {
-    family == .v4 ? NetAddress([127, 0, 0, 1], port: port)!
-      : NetAddress([UInt8](repeating: 0, count: 15) + [1], port: port)!
+    NetAddress(
+      family == .v4 ? NetAddressBytes.loopbackIPv4 : NetAddressBytes.loopbackIPv6,
+      port: port)!
   }
 
   /// Unscoped IPv4-mapped IPv6 addresses are judged as the IPv4 address
@@ -62,11 +146,11 @@ public struct NetAddress: Hashable, Sendable, CustomStringConvertible {
     guard family == .v6, zone == 0, bytes[0..<10].allSatisfy({ $0 == 0 }), bytes[10] == 0xff,
       bytes[11] == 0xff
     else { return self }
-    return NetAddress(Array(bytes[12...]), port: port)!
+    return NetAddress(bytes[12...], port: port)!
   }
   public var isLoopback: Bool {
     let a = unmapped
-    return a.family == .v4 ? a.bytes[0] == 127 : a.bytes == NetAddress.loopback(.v6).bytes
+    return a.family == .v4 ? a.bytes[0] == 127 : a.bytes == NetAddressBytes.loopbackIPv6
   }
   public var isUnspecified: Bool { unmapped.bytes.allSatisfy { $0 == 0 } }
   /// IPv4 169.254/16 or IPv6 fe80::/10 link-local. A scoped IPv6
@@ -128,12 +212,14 @@ public struct NetAddress: Hashable, Sendable, CustomStringConvertible {
     switch Int32(storage.pointee.ss_family) {
     case AF_INET:
       let s = UnsafeRawPointer(storage).load(as: sockaddr_in.self)
-      self.init(withUnsafeBytes(of: s.sin_addr) { Array($0) }, port: UInt16(bigEndian: s.sin_port))
+      guard let parsed = Swift.withUnsafeBytes(of: s.sin_addr, { NetAddressBytes($0) })
+      else { return nil }
+      self.init(parsed, port: UInt16(bigEndian: s.sin_port))
     case AF_INET6:
       let s = UnsafeRawPointer(storage).load(as: sockaddr_in6.self)
-      self.init(
-        withUnsafeBytes(of: s.sin6_addr) { Array($0) }, port: UInt16(bigEndian: s.sin6_port),
-        zone: s.sin6_scope_id)
+      guard let parsed = Swift.withUnsafeBytes(of: s.sin6_addr, { NetAddressBytes($0) })
+      else { return nil }
+      self.init(parsed, port: UInt16(bigEndian: s.sin6_port), zone: s.sin6_scope_id)
     default: return nil
     }
   }
