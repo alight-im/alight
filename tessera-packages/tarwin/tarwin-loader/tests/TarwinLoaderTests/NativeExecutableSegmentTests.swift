@@ -43,9 +43,11 @@ final class NativeExecutableSegmentTests: XCTestCase {
     }
     var buildIDAt = 0
     note(1, [UInt8](repeating: 0, count: 32)) { buildIDAt = $0 }
-    var signature = [UInt8](repeating: 0, count: 3382)
+    let chain = Array(#"{"ed25519":["AQ==","Ag=="],"mldsa65":["Aw==","Ag=="]}"#.utf8)
+    var signature = [UInt8](repeating: 0, count: 8 + chain.count + 64 + 3309)
     signature[0] = 0x54; signature[1] = 0x53; signature[2] = 0x47; signature[3] = 0x31
-    signature[4] = 1
+    for i in 0..<4 { signature[4 + i] = UInt8(truncatingIfNeeded: chain.count >> (8 * i)) }
+    signature[8..<8 + chain.count] = chain[...]
     note(2, signature)
     note(3, Array("[]".utf8))
     note(4, [26, 11, 1, 26, 11, 1, 26, 11, 1])
@@ -141,7 +143,7 @@ final class NativeExecutableSegmentTests: XCTestCase {
           mutableFrame[0] ^= 1
           XCTAssertEqual(state.prepare(
             segment: segment, pageRVA: segment.rva, frame: mutableFrame,
-            witnesses: witnesses), .invalidated)
+            witnesses: witnesses), .invalidated(.codeSignatureInvalid))
           mutableFrame[0] ^= 1
           XCTAssertEqual(state.prepare(
             segment: segment, pageRVA: segment.rva, frame: mutableFrame,
