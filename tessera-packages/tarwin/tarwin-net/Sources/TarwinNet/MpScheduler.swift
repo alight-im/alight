@@ -133,6 +133,13 @@ public struct MpScheduler {
   public mutating func subflowFailed(_ subflow: UInt64) {
     plane.subflowFailed(subflow)
   }
+  /// Enter infinite-mapping fallback: the sole remaining subflow's TCP
+  /// acknowledgments become the send-buffer settling truth.
+  mutating func beginInfiniteFallback() {
+    plane.beginInfiniteFallback()
+  }
+  /// The next unsent connection-level position, including a written fin.
+  var nextDataSequence: UInt64 { plane.nextDataSequence }
   /// Unfreed connection-level payload bytes — the session's send-buffer
   /// occupancy for endpoint backpressure.
   public var bufferedBytes: Int { plane.bufferedBytes }

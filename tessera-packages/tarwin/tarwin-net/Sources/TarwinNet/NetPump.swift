@@ -470,7 +470,7 @@ public final class NetPump {
   @discardableResult
   public func attachSubflow(session: UInt64, connection id: UInt64, subflow: UInt64, mss: UInt64) -> Bool {
     guard let box = sessions[session], table.withConnection(id, { _ in true }) == true,
-      !box.pipe.fastClosed, connectionSession[id] == nil,
+      !box.pipe.fastClosed, !box.pipe.fellBackToTcp, connectionSession[id] == nil,
       !box.subflows.contains(where: { $0.subflow == subflow })
     else { return false }
     guard let identity = table.withConnection(id, { conn in
@@ -609,7 +609,8 @@ public final class NetPump {
     session: UInt64, path: TcpPath, initialSequence: UInt32, receiveBytes: Int,
     backup: Bool = false
   ) -> UInt64? {
-    guard let box = sessions[session], !box.pipe.fastClosed, box.pipe.dssPathValidated,
+    guard let box = sessions[session], !box.pipe.fastClosed, !box.pipe.fellBackToTcp,
+      box.pipe.dssPathValidated,
       box.pipe.session.permitsPeerJoin(address: path.remote, port: path.remotePort)
     else { return nil }
     guard let machine = box.pipe.mintJoin(localAddress: path.local, backup: backup),

@@ -54,6 +54,16 @@ public struct MpPipe {
     case awaiting(dsn: UInt64, deadline: UInt64, interval: UInt64)
   }
   private var failAcks: [UInt64: FailAck] = [:]
+  /// Reverse MP_FAIL responses owed after an unsolicited peer MP_FAIL.
+  /// Unlike the checksum-initiated signal, RFC 8684 requires one response
+  /// without a peer acknowledgment proof; wire backpressure alone retries it.
+  private var reverseFailAcks: Set<UInt64> = []
+  /// The sole subflow carrying infinite-mapping fallback. The session-wide
+  /// decision is separate and irreversible: even if that subflow later dies,
+  /// RFC 8684 §3.7 forbids returning to MPTCP or joining replacement paths.
+  private var infiniteFallbackSubflow: UInt64?
+  private var infiniteFallbackSession = false
+  public var fellBackToTcp: Bool { infiniteFallbackSession }
   /// Joined subflows awaiting a middlebox-interference reset.
   private var interferenceResets: Set<UInt64> = []
   /// Subflows that violated the negotiated DSS checksum format.
@@ -164,6 +174,8 @@ public struct MpPipe {
     pending.removeValue(forKey: id)
     failResets.removeValue(forKey: id)
     failAcks.removeValue(forKey: id)
+    reverseFailAcks.remove(id)
+    if infiniteFallbackSubflow == id { infiniteFallbackSubflow = nil }
     interferenceResets.remove(id)
     protocolResets.remove(id)
     fastCloseResets.remove(id)
@@ -182,7 +194,8 @@ public struct MpPipe {
   /// Test/introspection surface: the scheduler's current backup marking.
   public func isBackup(_ id: UInt64) -> Bool { scheduler.isBackup(id) }
   func hasPendingControl(_ id: UInt64) -> Bool {
-    failResets[id] != nil || isFailAckOwed(id) || interferenceResets.contains(id)
+    failResets[id] != nil || isFailAckOwed(id) || reverseFailAcks.contains(id)
+      || interferenceResets.contains(id)
       || protocolResets.contains(id)
       || fastCloseResets.contains(id)
       || outboundFastCloseResets.contains(id)
@@ -227,6 +240,18 @@ public struct MpPipe {
       || scheduler.canShortenUnsent(chunk.mapping, to: room))
   }
   func hasSubflow(_ id: UInt64) -> Bool { integrity[id] != nil }
+
+  /// Enter connection-wide infinite fallback on the sole live subflow.
+  /// The outbound infinite mapping itself is connection mechanics armed at
+  /// the next service point; the pipe records the irreversible session
+  /// decision here so input, scheduling and join policy share one truth.
+  private mutating func beginInfiniteFallback(_ id: UInt64, reverseFail: Bool) {
+    guard infiniteFallbackSubflow == nil, integrity.count == 1, integrity[id] != nil else { return }
+    infiniteFallbackSubflow = id
+    infiniteFallbackSession = true
+    initialMappingRequired = false
+    if reverseFail { reverseFailAcks.insert(id) }
+  }
 
   private mutating func scheduleInterferenceReset(_ id: UInt64) {
     controlEvents.append(.subflowReset(id: id, transient: false, reason: 6))
@@ -335,6 +360,17 @@ public struct MpPipe {
       return 0
     }
     guard !fastClosed else { return 0 }
+    if infiniteFallbackSubflow == id, !connection.beginMultipathInfiniteFallback() { return 0 }
+    if reverseFailAcks.contains(id) {
+      // The reverse option names this direction's current fallback boundary.
+      // There was no reverse checksum failure, so the first unsent data
+      // position is the exact point from which the infinite mapping speaks.
+      guard connection.sendMultipathFail(
+        dataSequence: scheduler.nextDataSequence, at: now, emit: emit)
+      else { return 0 }
+      reverseFailAcks.remove(id)
+      return 0
+    }
     if let failure = failAcks[id] {
       var due = false
       var dsn: UInt64 = 0
@@ -517,6 +553,9 @@ public struct MpPipe {
       _ = connection.drainMultipathSubflowAcked()
       return
     }
+    if connection.drainMultipathInfiniteFallback() {
+      beginInfiniteFallback(id, reverseFail: false)
+    }
     for event in connection.drainMultipathInbound() {
       let payloadLength = max(0, Int(event.length) - (event.fin ? 1 : 0))
       var bytes: [UInt8] = []
@@ -587,11 +626,14 @@ public struct MpPipe {
         }
       case 6:
         if MpFail.decode(event.body[...]) != nil {
-          // RFC 8684 §3.7 makes reverse MP_FAIL the peer's proof that the
-          // single-subflow fallback exchange has been received. Any valid
-          // reverse signal ends retransmission; fallback itself remains
-          // connection-wide rather than tied to one direction's DSN.
+          // RFC 8684 §3.7 makes reverse MP_FAIL the peer's proof when we
+          // initiated the checksum-fallback exchange. Without such a pending
+          // exchange the same option is unsolicited proof of failure in the
+          // other direction, and this host MUST answer MP_FAIL in reverse.
+          // Either way the whole session falls back behind infinite mappings.
+          let expectingReverse = failAcks[id] != nil
           failAcks.removeValue(forKey: id)
+          beginInfiniteFallback(id, reverseFail: !expectingReverse)
           controlEvents.append(.fail)
         }
       case 7:
@@ -635,7 +677,9 @@ public struct MpPipe {
           if joinedSubflowAdded {
             scheduleInterferenceReset(id)
           } else {
-            // The remaining infinite-mapping exchange is composition-owned.
+            // Option stripping before any join permits regular-TCP fallback:
+            // arm the sole subflow's infinite mapping rather than dying.
+            beginInfiniteFallback(id, reverseFail: false)
             controlEvents.append(.fail)
           }
         case .resetMiddleboxInterference:
@@ -682,6 +726,10 @@ public struct MpPipe {
     if initialSubflow == id {
       if connection.multipathDssValidated { dssPathValidated = true }
       if !connection.needsInitialCapableData { initialMappingRequired = false }
+    }
+    if infiniteFallbackSubflow == id {
+      _ = connection.beginMultipathInfiniteFallback()
+      if connection.multipathInfiniteFallbackActive { scheduler.beginInfiniteFallback() }
     }
     connection.overrideDataAck(plane.dataAck)
   }

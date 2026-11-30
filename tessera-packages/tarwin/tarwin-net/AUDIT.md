@@ -72,8 +72,10 @@ quiet-time policy across worker generations remains a composition concern.
    and maps an unaccepted SYN suffix as the first session flight. An
    empty-stream close retries MP_CAPABLE and probes for a Data ACK before
    sending DATA_FIN, including after a lost third ACK; retransmitted
-   SYN/ACKs also receive the unconfirmed MP_CAPABLE. Mapping-spanning
-   input, large TFO suffix segmentation and early server TFO output remain open. MP_JOIN
+   SYN/ACKs also receive the unconfirmed MP_CAPABLE. Early server TFO
+   output enters TCP before the final ACK with ordinary cumulative-ACK
+   retransmission semantics. Large TFO suffix segmentation remains open.
+   MP_JOIN
    handshakes validate HMAC both directions on active and passive sides;
    a missing or invalid active SYN/ACK proof schedules a retryable
    MPTCP-specific RST. Active joins wait for confirmation and retransmit
@@ -121,8 +123,10 @@ quiet-time policy across worker generations remains a composition concern.
    DATA_FIN for later assignment. DSS option space is reserved inside the
    path MTU. When a zero
    window blocks unscheduled session data, one mapped byte enters TCP's
-   persist machinery and is retransmitted until the window opens. Probing
-   and resegmenting an already-published multi-byte mapping remain open.
+   persist machinery and is retransmitted until the window opens. Probes and
+   MTU-driven retransmission fragments of an already-published mapping retain
+   the original immutable coverage and whole-mapping checksum; following
+   in-span fragments carry no fresh mapping.
    Joined subflows inherit the MP_CAPABLE checksum decision in both
    directions. Multi-subflow checksum
    failure now closes the affected subflow with a TCP RST carrying MP_FAIL
@@ -130,8 +134,9 @@ quiet-time policy across worker generations remains a composition concern.
    that subflow and discards buffered connection-level data from the failed
    DSN onward. Missing or unexpected mapping checksums cause a retryable
    MPTCP-specific TCP reset and reinjection on surviving subflows.
-   Checksum validation still assumes each mapping is contained
-   in one segment; mapping-spanning reassembly remains open.
+   Session-mode checksum validation reassembles finite mappings spanning
+   TCP segments before validating or exposing their bytes, including
+   fragments retained out-of-order by the TCP receive window.
    A valid inbound MP_FASTCLOSE terminates the endpoint and schedules
    retryable TCP resets on the remaining subflows; outbound fast close uses
    option R with a retryable MP_FASTCLOSE RST on each active subflow.
@@ -139,9 +144,15 @@ quiet-time policy across worker generations remains a composition concern.
    A sole subflow now requests checksum fallback with an MP_FAIL ACK carrying
    the exact failing DSN. Published MP_FAIL ACKs retransmit with TCP-RTO
    backoff until a reverse MP_FAIL or subflow teardown ends the exchange.
-   Remaining: the rest of the single-subflow infinite-mapping exchange,
-   including reverse-direction MP_FAIL handling. An unconfirmed joined
-   subflow, or initial subflow
+   Unsolicited inbound MP_FAIL receives the required reverse-direction
+   MP_FAIL. Both checksum and option-stripping fallback arm a zero-length
+   infinite mapping, repeat that immutable mapping on data or FIN until one
+   carrier is TCP-acknowledged, then end MPTCP signaling permanently. The
+   inbound infinite mapping restores linear sequence truth after checksum
+   failure, maps subsequent plain-TCP payload and FIN into the session,
+   stops Data ACK generation, and switches send-buffer settling to subflow
+   acknowledgments alone. New joins are refused once fallback begins.
+   An unconfirmed joined subflow, or initial subflow
    after any join, whose data is acknowledged without DSS is removed from
    scheduling and closed with a retryable middlebox-interference MP_TCPRST.
 9. RACK-TLP is integrated. AccECN feedback now tracks freshness through
