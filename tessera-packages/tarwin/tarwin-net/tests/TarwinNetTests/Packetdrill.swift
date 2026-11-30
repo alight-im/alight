@@ -42,6 +42,7 @@ enum DrillParse {
       case "R": out |= 4
       case "P": out |= 8
       case ".": out |= 16
+      case "-": break
       default: return nil
       }
     }
@@ -81,14 +82,25 @@ enum DrillParse {
         var ack: UInt32?, window: UInt16?
         var i = 4
         while i + 1 < parts.count {
-          if parts[i] == "ack", let value = UInt32(parts[i + 1]) { ack = value }
-          if parts[i] == "win", let value = UInt16(parts[i + 1]) { window = value }
+          if parts[i] == "ack", let value = UInt32(parts[i + 1]) {
+            ack = value
+          } else if parts[i] == "win", let value = UInt16(parts[i + 1]) {
+            window = value
+          } else {
+            return nil
+          }
           i += 2
         }
+        if i != parts.count { return nil }
         events.append(DrillEvent(time: eventTime, action: .packet(DrillPacket(
           direction: direction, flags: flags, sequence: seq.start, end: seq.end,
           payloadLength: seq.length, ack: ack, window: window))))
       } else {
+        let known = [
+          "socket(", "connect(", "write(", "read(", "close(", "bind(", "listen(",
+          "accept(",
+        ]
+        guard known.contains(where: { actionText.hasPrefix($0) }) else { return nil }
         events.append(DrillEvent(time: eventTime, action: .syscall(actionText)))
       }
     }
@@ -102,6 +114,7 @@ enum DrillParse {
 /// silent extra or missing packets are conformance failures, not noise.
 final class DrillHarness {
   private var connection: TcpConnection?
+  private var listener: TcpListener?
   private var emitted: [TcpSegment] = []
   private var outboundIndex = 0
   private let localBase: UInt32 = 1000
@@ -117,13 +130,31 @@ final class DrillHarness {
     return true
   }
 
+  private func emitFrame(_ path: TcpPath, _ bytes: [UInt8]) -> Bool {
+    emit(bytes)
+  }
+
   private func integerArgument(_ text: String, ordinal: Int) -> Int? {
     let pieces = text.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }
     guard pieces.count > ordinal else { return nil }
     return Int(pieces[ordinal].prefix(while: { $0.isNumber }))
   }
 
+  private func expectedResult(_ text: String) -> Int? {
+    guard let equals = text.lastIndex(of: "=") else { return nil }
+    return Int(text[text.index(after: equals)...].trimmingCharacters(in: .whitespaces).prefix(while: {
+      $0.isNumber
+    }))
+  }
+
   private func syscall(_ text: String, at now: UInt64) {
+    if text.hasPrefix("listen(") {
+      listener = TcpListener(
+        serverEntitled: true, local: [192, 0, 2, 2], port: 0x8144, interface: 1, epoch: 1,
+        backlog: 4, receiveBytes: 4096, control: .cubic)
+      if listener == nil { failure = failure ?? "listen fixture was rejected" }
+      return
+    }
     if text.hasPrefix("connect(") {
       let path = TcpPath(
         local: [192, 0, 2, 2], remote: [192, 0, 2, 1], localPort: 0x8144,
@@ -139,7 +170,8 @@ final class DrillHarness {
     if text.hasPrefix("write("), let length = integerArgument(text, ordinal: 2) {
       let accepted = connection?.write(
         [UInt8](repeating: 0, count: length)[...], at: now, emit: emit) ?? 0
-      if accepted != length { failure = failure ?? "write accepted \(accepted), expected \(length)" }
+      let expected = expectedResult(text) ?? length
+      if accepted != expected { failure = failure ?? "write accepted \(accepted), expected \(expected)" }
       return
     }
     if text.hasPrefix("close(") {
@@ -155,7 +187,8 @@ final class DrillHarness {
         copied += slice.count
         return true
       }
-      if copied != length { failure = failure ?? "read returned \(copied), expected \(length)" }
+      let expected = expectedResult(text) ?? length
+      if copied != expected { failure = failure ?? "read returned \(copied), expected \(expected)" }
       return
     }
     // socket/bind/listen/accept and option setup are endpoint-shape events;
@@ -163,10 +196,6 @@ final class DrillHarness {
   }
 
   private func input(_ packet: DrillPacket, at now: UInt64) {
-    guard connection != nil else {
-      failure = failure ?? "inbound packet before connect"
-      return
-    }
     let ack = packet.ack.map { localBase + $0 } ?? 0
     let bytes = wire(
       peerBase + packet.sequence, [UInt8](repeating: 0, count: packet.payloadLength),
@@ -175,16 +204,44 @@ final class DrillHarness {
       failure = failure ?? "harness generated an invalid inbound packet"
       return
     }
-    _ = connection?.input(segment, at: now) { _ in true }
-    _ = connection?.pump(at: now, emit: emit)
+    if connection != nil {
+      _ = connection?.input(segment, at: now) { _ in true }
+      _ = connection?.pump(at: now, emit: emit)
+      return
+    }
+    guard listener != nil else {
+      failure = failure ?? "passive input before listen"
+      return
+    }
+    let path = TcpPath(
+      local: [192, 0, 2, 2], remote: [192, 0, 2, 1], localPort: 0x8144,
+      remotePort: 80, mtu: 1500)!
+    let result = listener!.input(
+      segment, path: path, interface: 1, epoch: 1, at: now, permit: { _ in true },
+      initial: { (self.localBase, nil) }, canPromote: { true }, emit: emitFrame)
+    switch result {
+    case .established(var established):
+      _ = established.pump(at: now, emit: emit)
+      connection = consume established
+    case .ignored:
+      break
+    case .pending:
+      break
+    case .full:
+      break
+    }
   }
 
   private func expect(_ packet: DrillPacket, at now: UInt64) {
-    if connection == nil {
-      failure = failure ?? "outbound expectation before connect"
+    if connection == nil, listener == nil {
+      failure = failure ?? "outbound expectation before connect or listen"
       return
     }
-    _ = connection?.pump(at: now, emit: emit)
+    if connection != nil {
+      _ = connection?.pump(at: now, emit: emit)
+    } else {
+      listener?.pump(at: now, emit: emitFrame)
+    }
     guard outboundIndex < emitted.count else {
       failure = failure ?? "missing outbound packet at expectation \(outboundIndex)"
       return
@@ -248,6 +305,25 @@ final class PacketdrillTests: XCTestCase {
     XCTAssertNil(failure)
   }
 
+  func testPacketdrillCorePassiveOpenAcceptAndWrite() {
+    let scriptText = """
+      0 socket(2, 1, 6) = 3
+      +0.001 bind(3, 16) = 0
+      +0.001 listen(3, 4) = 0
+      +0.001 < S 0:0(0) win 60000
+      +0.001 > S. 0:0(0) ack 1 win 4096
+      +0.001 < . 1:1(0) ack 1 win 60000
+      +0.001 accept(3, 16) = 4
+      +0.001 write(4, x, 100) = 100
+      +0.001 > P. 1:101(100) ack 1 win 4096
+      +0.001 < . 1:1(0) ack 101 win 60000
+      """
+    guard let script = DrillParse.script(scriptText) else {
+      return XCTFail("packetdrill passive-open script did not parse")
+    }
+    XCTAssertNil(DrillHarness().run(script))
+  }
+
   func testPacketdrillCoreOutOfOrderAckAndClose() {
     let scriptText = """
       0 socket(2, 1, 6) = 3
@@ -268,6 +344,47 @@ final class PacketdrillTests: XCTestCase {
       """
     guard let script = DrillParse.script(scriptText) else {
       return XCTFail("packetdrill out-of-order script did not parse")
+    }
+    XCTAssertNil(DrillHarness().run(script))
+  }
+
+  func testPacketdrillCoreDropsEstablishedSegmentWithoutAckFlag() {
+    let scriptText = """
+      0 socket(2, 1, 6) = 3
+      +0.001 connect(3, 16) = 0
+      +0.001 > S 0:0(0) win 4096
+      +0.001 < S. 0:0(0) ack 1 win 60000
+      +0.001 > . 1:1(0) ack 1 win 4096
+      +0.001 < - 1:1001(1000) win 60000
+      +0.001 read(3, x, 1) = 0
+      +0.001 < . 1:1001(1000) ack 1 win 60000
+      +0.001 > . 1:1(0) ack 1001
+      +0.001 read(3, x, 1000) = 1000
+      """
+    guard let script = DrillParse.script(scriptText) else {
+      return XCTFail("packetdrill no-ACK validation script did not parse")
+    }
+    XCTAssertNil(DrillHarness().run(script))
+  }
+
+  func testPacketdrillCoreFastRetransmitAfterThreeDuplicateAcks() {
+    let scriptText = """
+      0 socket(2, 1, 6) = 3
+      +0.001 connect(3, 16) = 0
+      +0.001 > S 0:0(0) win 4096
+      +0.001 < S. 0:0(0) ack 1 win 60000
+      +0.001 > . 1:1(0) ack 1 win 4096
+      +0.001 write(3, x, 536) = 536
+      +0.001 > P. 1:537(536) ack 1
+      +0.001 write(3, x, 536) = 536
+      +0.001 > P. 537:1073(536) ack 1
+      +0.001 < . 1:1(0) ack 1 win 60000
+      +0.001 < . 1:1(0) ack 1 win 60000
+      +0.001 < . 1:1(0) ack 1 win 60000
+      +0.001 > P. 1:537(536) ack 1
+      """
+    guard let script = DrillParse.script(scriptText) else {
+      return XCTFail("packetdrill fast-retransmit script did not parse")
     }
     XCTAssertNil(DrillHarness().run(script))
   }
