@@ -15,15 +15,30 @@ public enum HostedDiskError: Error, Equatable {
 public final class HostedBlockDevice: @unchecked Sendable {
   public static let blockBytes = 4096
   public let path: String, blocks: UInt64, readOnly: Bool
+  /// The atomic write unit in blocks, zero when the image carries no
+  /// journal. A nonzero unit is fixed at creation and recorded in the
+  /// journal header; opening validates the two agree.
+  public let atomicUnit: UInt32
   private let fd: Int32
+  private let journalFd: Int32
+  private var generation: UInt64
 
-  private init(fd: Int32, path: String, blocks: UInt64, readOnly: Bool) {
+  private init(
+    fd: Int32, path: String, blocks: UInt64, readOnly: Bool, atomicUnit: UInt32 = 0,
+    journalFd: Int32 = -1, generation: UInt64 = 0
+  ) {
     self.fd = fd
     self.path = path
     self.blocks = blocks
     self.readOnly = readOnly
+    self.atomicUnit = atomicUnit
+    self.journalFd = journalFd
+    self.generation = generation
   }
-  deinit { close(fd) }
+  deinit {
+    close(fd)
+    if journalFd >= 0 { close(journalFd) }
+  }
 
   /// `~/Library/Application Support/Tessera/Disks`, created on demand.
   public static func disksDirectory(home: String? = nil) throws -> String {
@@ -37,8 +52,16 @@ public final class HostedBlockDevice: @unchecked Sendable {
   }
 
   /// Creates a new, all-zero sparse image. Never reuses an existing file.
-  public static func create(path: String, blocks: UInt64) throws -> HostedBlockDevice {
-    guard blocks >= 4, blocks <= UInt64(Int64.max) / UInt64(blockBytes) else {
+  /// A nonzero `atomicUnit` also creates the write-ahead journal beside the
+  /// image that makes a unit-sized aligned write crash-atomic; the unit is
+  /// a permanent property of the image.
+  public static func create(path: String, blocks: UInt64, atomicUnit: UInt32 = 0) throws
+    -> HostedBlockDevice
+  {
+    guard blocks >= 4, blocks <= UInt64(Int64.max) / UInt64(blockBytes),
+      atomicUnit == 0
+        || (atomicUnit <= HostedAtomicJournal.maxUnitBlocks && UInt64(atomicUnit) <= blocks)
+    else {
       throw HostedDiskError.badGeometry
     }
     #if os(macOS)
@@ -47,19 +70,48 @@ public final class HostedBlockDevice: @unchecked Sendable {
     let fd = Glibc.open(path, O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0o600)
     #endif
     guard fd >= 0 else { throw errno == EEXIST ? HostedDiskError.exists : .io(errno) }
-    guard flock(fd, LOCK_EX | LOCK_NB) == 0 else {
+    func abandon(_ error: HostedDiskError) throws -> Never {
       close(fd)
       unlink(path)
-      throw HostedDiskError.locked
+      throw error
+    }
+    guard flock(fd, LOCK_EX | LOCK_NB) == 0 else {
+      try abandon(.locked)
     }
     guard ftruncate(fd, off_t(blocks) * off_t(blockBytes)) == 0, fullSync(fd) else {
-      let e = errno
-      close(fd)
-      unlink(path)
-      throw HostedDiskError.io(e)
+      try abandon(.io(errno))
+    }
+    var journalFd: Int32 = -1
+    if atomicUnit != 0 {
+      let journalPath = HostedAtomicJournal.path(forImage: path)
+      #if os(macOS)
+      journalFd = Darwin.open(journalPath, O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0o600)
+      #else
+      journalFd = Glibc.open(journalPath, O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0o600)
+      #endif
+      guard journalFd >= 0 else {
+        try abandon(errno == EEXIST ? .exists : .io(errno))
+      }
+      let journalBytes = HostedAtomicJournal.journalBlocks(atomicUnit) * UInt64(blockBytes)
+      let header = UnsafeMutableRawBufferPointer.allocate(byteCount: blockBytes, alignment: 16)
+      HostedAtomicJournal.writeHeaderBlock(
+        into: header, unit: atomicUnit, state: HostedAtomicJournal.clean, lba: 0, generation: 0,
+        dataCRC: 0)
+      let written = HostedAtomicJournal.writeFully(journalFd, .init(header), at: 0)
+      header.deallocate()
+      guard
+        ftruncate(journalFd, off_t(journalBytes)) == 0, written, fullSync(journalFd)
+      else {
+        let e = errno
+        close(journalFd)
+        unlink(journalPath)
+        try abandon(.io(e))
+      }
     }
     syncDirectory(of: path)
-    return HostedBlockDevice(fd: fd, path: path, blocks: blocks, readOnly: false)
+    return HostedBlockDevice(
+      fd: fd, path: path, blocks: blocks, readOnly: false, atomicUnit: atomicUnit,
+      journalFd: journalFd)
   }
 
   /// Opens an existing image. Its size must be a whole number of blocks.
@@ -81,8 +133,95 @@ public final class HostedBlockDevice: @unchecked Sendable {
       close(fd)
       throw HostedDiskError.badGeometry
     }
-    return HostedBlockDevice(
-      fd: fd, path: path, blocks: UInt64(st.st_size) / UInt64(blockBytes), readOnly: readOnly)
+    let blocks = UInt64(st.st_size) / UInt64(blockBytes)
+    if readOnly {
+      // A read-only open cannot replay an interrupted transaction, so it
+      // does not open the journal at all and advertises no atomic unit.
+      // Read-only opens are inspection, never the serving backend.
+      return HostedBlockDevice(fd: fd, path: path, blocks: blocks, readOnly: true)
+    }
+    var stj = stat()
+    let journalPath = HostedAtomicJournal.path(forImage: path)
+    guard stat(journalPath, &stj) == 0 else {
+      return HostedBlockDevice(fd: fd, path: path, blocks: blocks, readOnly: false)
+    }
+    #if os(macOS)
+    let journalFd = Darwin.open(journalPath, O_RDWR | O_CLOEXEC | O_NOFOLLOW)
+    #else
+    let journalFd = Glibc.open(journalPath, O_RDWR | O_CLOEXEC | O_NOFOLLOW)
+    #endif
+    guard journalFd >= 0 else {
+      close(fd)
+      throw HostedDiskError.io(errno)
+    }
+    do {
+      // The unit comes from the journal's file size, fixed once at creation:
+      // unlike the header block it cannot tear, so even a journal whose
+      // only header write was interrupted still describes its own geometry.
+      // A file whose size is not exactly one header plus a valid unit of
+      // data blocks is not a hosted journal at all.
+      var stf = stat()
+      guard fstat(journalFd, &stf) == 0, stf.st_size > off_t(blockBytes),
+        stf.st_size % off_t(blockBytes) == 0
+      else { throw HostedDiskError.badGeometry }
+      let unit = UInt32(UInt64(stf.st_size) / UInt64(blockBytes) - 1)
+      guard unit >= 1, unit <= HostedAtomicJournal.maxUnitBlocks, UInt64(unit) <= blocks
+      else { throw HostedDiskError.badGeometry }
+      // The header itself is rewritten on every commit and clear, so a
+      // crash can leave it torn. Every write the journal file has ever
+      // received is a whole valid header of one transaction or none, so a
+      // header whose checksum does not validate is a torn write — a commit
+      // that never happened or a clear whose unit is already durable — and
+      // the journal is clean either way. Only a checksummed committed
+      // header is replayed.
+      var generation: UInt64 = 0
+      let block = UnsafeMutableRawBufferPointer.allocate(byteCount: blockBytes, alignment: 16)
+      defer { block.deallocate() }
+      if HostedAtomicJournal.readFully(journalFd, block, at: 0),
+        let header = HostedAtomicJournal.readHeaderBlock(.init(block))
+      {
+        guard header.unit == unit else { throw HostedDiskError.badGeometry }
+        generation = header.generation
+        if header.state == HostedAtomicJournal.committed {
+          try replayJournal(fd: fd, journalFd: journalFd, header: header, blocks: blocks)
+        }
+      }
+      return HostedBlockDevice(
+        fd: fd, path: path, blocks: blocks, readOnly: false, atomicUnit: unit,
+        journalFd: journalFd, generation: generation)
+    } catch {
+      close(fd)
+      close(journalFd)
+      throw error
+    }
+  }
+
+  /// Finish one committed transaction the crash interrupted: copy the
+  /// journaled unit into the image, make it durable and mark the journal
+  /// clean. The copy is exactly the bytes the committed header covers, so
+  /// replay after a second crash inside recovery is the same copy again.
+  private static func replayJournal(
+    fd: Int32, journalFd: Int32, header: HostedAtomicJournal.Header, blocks: UInt64
+  ) throws {
+    let unitBytes = HostedAtomicJournal.dataBytes(header.unit, blockBytes: blockBytes)
+    guard header.lba < blocks, header.lba % UInt64(header.unit) == 0,
+      UInt64(header.unit) <= blocks - header.lba
+    else { throw HostedDiskError.badGeometry }
+    let data = UnsafeMutableRawBufferPointer.allocate(byteCount: unitBytes, alignment: 4096)
+    defer { data.deallocate() }
+    guard HostedAtomicJournal.readFully(journalFd, data, at: off_t(blockBytes)),
+      HostedCRC32.checksum(.init(data)) == header.dataCRC
+    else { throw HostedDiskError.badGeometry }
+    guard HostedAtomicJournal.writeFully(fd, .init(data), at: off_t(header.lba) * off_t(blockBytes)),
+      fullSync(fd)
+    else { throw HostedDiskError.io(errno) }
+    let clean = UnsafeMutableRawBufferPointer.allocate(byteCount: blockBytes, alignment: 16)
+    defer { clean.deallocate() }
+    HostedAtomicJournal.writeHeaderBlock(
+      into: clean, unit: header.unit, state: HostedAtomicJournal.clean, lba: 0,
+      generation: header.generation, dataCRC: 0)
+    guard HostedAtomicJournal.writeFully(journalFd, .init(clean), at: 0), fullSync(journalFd)
+    else { throw HostedDiskError.io(errno) }
   }
 
   private func range(_ block: UInt64, _ bytes: Int) -> off_t? {
@@ -116,6 +255,45 @@ public final class HostedBlockDevice: @unchecked Sendable {
       guard n > 0 else { return false }
       done += n
     }
+    return true
+  }
+
+  /// One crash-atomic unit write: either every block of the unit reaches
+  /// stable storage or none does, however the host dies mid-sequence. The
+  /// unit is the write-ahead journal's one transaction: journal the data,
+  /// sync, commit the header, sync, copy into the image, sync the image and
+  /// only then mark the journal clean. Torn or half-finished sequences are
+  /// finished or discarded by the replay at the next open, never served as
+  /// data. `src` is exactly one unit; the target must be unit-aligned,
+  /// matching the wire's atomic shape rule.
+  public func writeAtomic(_ block: UInt64, from src: UnsafeRawBufferPointer) -> Bool {
+    guard !readOnly, atomicUnit != 0, journalFd >= 0,
+      src.count == HostedAtomicJournal.dataBytes(atomicUnit, blockBytes: Self.blockBytes),
+      block % UInt64(atomicUnit) == 0, block < blocks,
+      UInt64(atomicUnit) <= blocks - block
+    else { return false }
+    generation += 1
+    let dataOffset = off_t(Self.blockBytes)
+    guard HostedAtomicJournal.writeFully(journalFd, src, at: dataOffset),
+      Self.fullSync(journalFd)
+    else { return false }
+    let header = UnsafeMutableRawBufferPointer.allocate(byteCount: Self.blockBytes, alignment: 16)
+    defer { header.deallocate() }
+    HostedAtomicJournal.writeHeaderBlock(
+      into: header, unit: atomicUnit, state: HostedAtomicJournal.committed, lba: block,
+      generation: generation, dataCRC: HostedCRC32.checksum(src))
+    guard HostedAtomicJournal.writeFully(journalFd, .init(header), at: 0),
+      Self.fullSync(journalFd)
+    else { return false }
+    guard HostedAtomicJournal.writeFully(
+      fd, src, at: off_t(block) * off_t(Self.blockBytes)), Self.fullSync(fd)
+    else { return false }
+    HostedAtomicJournal.writeHeaderBlock(
+      into: header, unit: atomicUnit, state: HostedAtomicJournal.clean, lba: 0,
+      generation: generation, dataCRC: 0)
+    guard HostedAtomicJournal.writeFully(journalFd, .init(header), at: 0),
+      Self.fullSync(journalFd)
+    else { return false }
     return true
   }
 
