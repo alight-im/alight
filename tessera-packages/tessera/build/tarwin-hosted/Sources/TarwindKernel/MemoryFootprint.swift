@@ -147,6 +147,33 @@ extension KernelState {
   }
 
 
+  /// The channel pair record is a fixed kernel allocation separate from the
+  /// two endpoint object headers and from queue backing storage. Its lifetime
+  /// is governed by the pair as a whole, so charge it only when every live
+  /// endpoint family reduces to the same single process. A dead endpoint adds
+  /// no owner, while a live endpoint shared across processes or queued in IPC
+  /// makes the pair external.
+  func channelPairMetadataFootprints() -> [TarwindProcessID: UInt64] {
+    var totals: [TarwindProcessID: UInt64] = [:]
+    let bytes = UInt64(MemoryLayout<ChannelPair>.stride)
+    for pair in uniqueChannelPairs() {
+      var family = Set<TarwindProcessID?>()
+      for end in [ChannelEnd.a, ChannelEnd.b] {
+        let endpoint = pair.pointee.incomingStorage(at: end).endpoint
+        for (process, record) in processes where record.handleReader.containsObject(endpoint) {
+          family.insert(process)
+        }
+        if externallyQueued(endpoint) { family.insert(nil) }
+      }
+      if family.isEmpty { family.insert(nil) }
+      guard family.count == 1, let owner = family.first.flatMap({ $0 }) else { continue }
+      var total = totals[owner] ?? 0
+      addFootprintBytes(bytes, to: &total)
+      totals[owner] = total
+    }
+    return totals
+  }
+
   /// Fixed per-process handle-table storage. Unlike object reachability this
   /// storage cannot move between processes: the table is allocated with the
   /// process and destroyed with it, so its exact capacity is charged directly.
@@ -208,6 +235,11 @@ extension KernelState {
   func fixedMetadataFootprints() -> [TarwindProcessID: UInt64] {
     var totals = handleMetadataFootprints()
     for (process, bytes) in threadMetadataFootprints() {
+      var total = totals[process] ?? 0
+      addFootprintBytes(bytes, to: &total)
+      totals[process] = total
+    }
+    for (process, bytes) in channelPairMetadataFootprints() {
       var total = totals[process] ?? 0
       addFootprintBytes(bytes, to: &total)
       totals[process] = total
