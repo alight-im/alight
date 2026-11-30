@@ -85,14 +85,15 @@ final class Usb4HostCore: @unchecked Sendable {
   }
 
   /// Clear the control rings' interrupt status. Legacy MSI status is
-  /// clear-on-read in the contiguous notify bitfields; per-vector status is
-  /// cleared explicitly in the clear bitfields. Doing both is deliberate: the
-  /// slot abstraction does not expose which interrupt shape firmware and the
-  /// kernel chose, and each write is harmless to the other shape.
+  /// clear-on-read in the transmit, receive and overflow notify bitfields;
+  /// the interface raises a new legacy interrupt only after every one of
+  /// those registers has been read, including banks holding no enabled ring.
+  /// Per-vector status is cleared explicitly in the clear bitfields. Doing
+  /// both is deliberate: the slot abstraction does not expose which interrupt
+  /// shape firmware and the kernel chose, and each is harmless to the other.
   func clearControlInterruptStatus() {
-    var notifyBanks: Set<Int> = [0]
-    notifyBanks.insert(hopCount / 32)
-    for bank in notifyBanks {
+    let notifyBanks = (31 + 3 * hopCount) / 32
+    for bank in 0..<notifyBanks {
       _ = registers.read32(Usb4Registers.ringNotifyBase + UInt64(bank * 4))
     }
     registers.write32(Usb4Registers.ringInterruptClearBase, 1)
@@ -363,6 +364,9 @@ public final class Usb4HostDriver: Driver {
 
   public func suspend(target: NodePowerState) async -> Result<Void, DriverError> {
     guard target != .on else { return .failure(.invalidRequest("on is not a suspended state")) }
+    guard target != .off else {
+      return .failure(.unsupported("host interface power-down state restoration is not implemented"))
+    }
     guard let core = running.withLock({ $0 }) else {
       return .failure(.invalidRequest("driver is not started"))
     }
