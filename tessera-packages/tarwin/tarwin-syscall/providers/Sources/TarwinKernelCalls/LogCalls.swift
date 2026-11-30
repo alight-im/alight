@@ -23,7 +23,27 @@ public struct LogCalls<C: LogCallContext>: CallProvider {
   public func argumentCount(for number: UInt64) -> UInt32? {
     number == TarwinCall.logWrite ? 7 : nil
   }
-  public func copyUserWords(from: UInt64, into: UnsafeMutableBufferPointer<UInt64>) -> Bool { false }
+  /// Copy an Appendix A.3 argument tail through the same fault-recoverable
+  /// byte input the log record uses. The dispatcher has already proved the
+  /// tail's alignment and user-range containment; this hook performs the
+  /// copy before `invoke` can inspect or copy the message fields.
+  // Invariant: `into` is the dispatcher's kernel scratch. A user address is
+  // never made a pointer here; every byte comes through the context's copy.
+  public mutating func copyUserWords(
+    from address: UInt64, into destination: UnsafeMutableBufferPointer<UInt64>
+  ) -> Bool {
+    for index in destination.indices {
+      var bytes = InlineArray<8, UInt8>(repeating: 0)
+      let copied = withUnsafeMutableBytes(of: &bytes) { raw in
+        unsafe context.readBytes(from: address + UInt64(index) * 8, into: raw)
+      }
+      guard copied else { return false }
+      var word: UInt64 = 0
+      for byte in 0..<8 { word |= UInt64(bytes[byte]) << UInt64(byte * 8) }
+      unsafe destination[index] = word
+    }
+    return true
+  }
 
   private static func error(_ code: UInt32) -> CallResult {
     CallResult(status: syscallStatus(code, 1))
