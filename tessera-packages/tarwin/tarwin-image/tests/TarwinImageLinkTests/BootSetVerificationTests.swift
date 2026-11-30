@@ -6,6 +6,8 @@ import TarwinImageLink
 import Testing
 
 private let bootSetTrain = KernelImageVersion(year: 26, month: 11, week: 1)
+private let verificationBootConfiguration =
+  "{\"flags\":[\"debug\"],\"kernelOptions\":[0,1,4],\"securityVersion\":3,\"slot\":\"A\"}"
 let bootDriverPath = "drivers/nvme"
 
 private func bootSetImage(_ role: ImageRole) throws -> [UInt8] {
@@ -35,10 +37,10 @@ private func kernelOffset(in archive: [UInt8]) -> Int? {
   return Int(member.offset)
 }
 
-func verificationBootSet(driver: [UInt8]? = nil) throws -> (archive: [UInt8], kernel: [UInt8]) {
+func verificationBootSet(
+  driver: [UInt8]? = nil, configuration: String = verificationBootConfiguration
+) throws -> (archive: [UInt8], kernel: [UInt8]) {
   let kernel = try bootSetImage(.kernel)
-  let configuration =
-    "{\"flags\":[\"debug\"],\"kernelOptions\":[0,1,4],\"securityVersion\":3,\"slot\":\"A\"}"
   let archive = try packCompleteBootSetArchive(
     [
       BootSetMember(path: "kernel", bytes: kernel),
@@ -92,5 +94,50 @@ func verificationBootSet(driver: [UInt8]? = nil) throws -> (archive: [UInt8], ke
       try verifyBootSetArtifact(
         fixture.archive, architecture: .aarch64, driverNames: [bootDriverPath])
     }
+  }
+
+  /// Keeping the early console and verbose bootstrap detail exist only when
+  /// the same signed configuration makes this a debug image; without that
+  /// flag the artifact asks the kernel for a handoff it must refuse.
+  @Test func debugOnlyKernelOptionsNeedTheDebugImageFlag() throws {
+    let configuration =
+      "{\"flags\":[],\"kernelOptions\":[2],\"securityVersion\":3,\"slot\":\"A\"}"
+    let archive = try verificationBootSet(configuration: configuration).archive
+    #expect(throws: BootSetVerificationRejection.debugKernelOptionsWithoutDebugImage) {
+      try verifyBootSetArtifact(archive, architecture: .aarch64, driverNames: [bootDriverPath])
+    }
+  }
+
+  /// The same debug-only effects are coherent artifact evidence when the
+  /// signed configuration carries the debug-image flag.
+  @Test func debugImageFlagAdmitsDebugKernelOptions() throws {
+    let configuration =
+      "{\"flags\":[\"debug\"],\"kernelOptions\":[2,3],\"securityVersion\":3,\"slot\":\"A\"}"
+    let archive = try verificationBootSet(configuration: configuration).archive
+    let verified = try verifyBootSetArtifact(
+      archive, architecture: .aarch64, driverNames: [bootDriverPath])
+    #expect(verified.flags == 1 && verified.kernelOptions == 0x0c)
+  }
+
+  /// Once the detached signature has authenticated, its enrolled signer
+  /// class is the configuration policy: a device or developer root does not
+  /// authorize the release signer's debug flag or any kernel option.
+  @Test func authenticatedSignerClassBoundsConfigurationPolicy() throws {
+    let archive = try verificationBootSet().archive
+    #expect(throws: BootSetVerificationRejection.inventory(.malformed(.configuration))) {
+      try verifyBootSetArtifact(
+        archive, architecture: .aarch64, driverNames: [bootDriverPath],
+        authenticatedSigner: .device)
+    }
+  }
+
+  /// User-platform release authority admits the same assigned configuration
+  /// effects as the Tessera release signer.
+  @Test func userPlatformSignerAdmitsTheReleaseConfigurationPolicy() throws {
+    let archive = try verificationBootSet().archive
+    let verified = try verifyBootSetArtifact(
+      archive, architecture: .aarch64, driverNames: [bootDriverPath],
+      authenticatedSigner: .userPlatform)
+    #expect(verified.flags == 1 && verified.kernelOptions == 0x13)
   }
 }
