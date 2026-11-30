@@ -2,6 +2,29 @@ import TarwinSched
 import XCTest
 
 final class BootstrapTests: XCTestCase {
+  func testSlotStorageBytesExposesOccupiedStrideAndOccupancyOutlivesWaitState() {
+    XCTAssertGreaterThan(BootstrapCPU.slotStorageBytes, 0)
+    var cpu = BootstrapCPU(now: 0, identity: 3)
+    func occupied() -> [UInt64] {
+      var ids: [UInt64] = []
+      cpu.forEachOccupiedSlot { ids.append($0) }
+      return ids
+    }
+    XCTAssertEqual(occupied(), [])
+    XCTAssertTrue(cpu.create(id: 5, qos: SchedClass.normal))
+    XCTAssertEqual(cpu.residence(of: 5), .suspended)
+    XCTAssertEqual(occupied(), [5])
+    XCTAssertTrue(cpu.wake(5, now: 0))
+    XCTAssertEqual(cpu.residence(of: 5), .ready)
+    XCTAssertEqual(occupied(), [5])
+    XCTAssertTrue(cpu.sleep(5, now: 0))
+    XCTAssertEqual(cpu.residence(of: 5), .sleeping)
+    XCTAssertEqual(occupied(), [5])
+    XCTAssertTrue(cpu.remove(5, now: 1))
+    XCTAssertEqual(cpu.residence(of: 5), .absent)
+    XCTAssertEqual(occupied(), [])
+  }
+
   func testDirectSwitchPreservesCallerSliceAndRevokesWhilePreempted() throws {
     var cpu = BootstrapCPU(now: 0, identity: 7)
     for (id, qos) in [
