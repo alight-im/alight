@@ -84,6 +84,70 @@ private func validCertificateSerialNumber(
   return false
 }
 
+private func validOIDContent(_ bytes: UnsafeRawBufferPointer, _ content: Range<Int>) -> Bool {
+  guard content.lowerBound >= 0, content.upperBound <= bytes.count, !content.isEmpty else {
+    return false
+  }
+  var pos = content.lowerBound
+  func subidentifier() -> Bool {
+    var first = true
+    while pos < content.upperBound {
+      let byte = bytes[pos]
+      if first, byte == 0x80 { return false }
+      first = false
+      pos += 1
+      if byte & 0x80 == 0 { return true }
+    }
+    return false
+  }
+  guard subidentifier() else { return false }
+  while pos < content.upperBound {
+    guard subidentifier() else { return false }
+  }
+  return true
+}
+
+private func encodedPrecedes(
+  _ bytes: UnsafeRawBufferPointer, _ left: Range<Int>, _ right: Range<Int>
+) -> Bool {
+  for i in 0..<min(left.count, right.count) {
+    let a = bytes[left.lowerBound + i]
+    let b = bytes[right.lowerBound + i]
+    if a != b { return a < b }
+  }
+  return left.count < right.count
+}
+
+private func validCertificateName(_ bytes: UnsafeRawBufferPointer, _ range: Range<Int>) -> Bool {
+  guard range.lowerBound >= 0, range.upperBound <= bytes.count,
+    let (name, afterName) = DERElement.element(in: bytes, at: range.lowerBound),
+    afterName == range.upperBound, name.encoded == range, name.tag == 0x30
+  else { return false }
+  var pos = name.content.lowerBound
+  while pos < name.content.upperBound {
+    guard let (rdn, afterRDN) = DERElement.element(in: bytes, at: pos),
+      afterRDN <= name.content.upperBound, rdn.tag == 0x31, !rdn.content.isEmpty
+    else { return false }
+    var atvPosition = rdn.content.lowerBound
+    var previous: Range<Int>?
+    while atvPosition < rdn.content.upperBound {
+      guard let (atv, afterATV) = DERElement.element(in: bytes, at: atvPosition),
+        afterATV <= rdn.content.upperBound, atv.tag == 0x30
+      else { return false }
+      if let previous, !encodedPrecedes(bytes, previous, atv.encoded) { return false }
+      previous = atv.encoded
+      guard let (type, afterType) = DERElement.element(in: bytes, at: atv.content.lowerBound),
+        type.tag == 0x06, validOIDContent(bytes, type.content),
+        let (_, afterValue) = DERElement.element(in: bytes, at: afterType),
+        afterValue == atv.content.upperBound
+      else { return false }
+      atvPosition = afterATV
+    }
+    pos = afterRDN
+  }
+  return true
+}
+
 /// The X.509 certificate fields needed by TIR chain validation. This is strict
 /// structural DER evidence only; it does not verify any signature or trust.
 /// Parsing borrows the input and allocates no storage.
@@ -137,6 +201,7 @@ public struct X509Certificate {
       let issuer = read(0x30),
       let validity = read(0x30),
       let subject = read(0x30),
+      validCertificateName(bytes, issuer.encoded), validCertificateName(bytes, subject.encoded),
       let spki = read(0x30)
     else { return nil }
 
