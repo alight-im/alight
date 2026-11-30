@@ -39,14 +39,70 @@ private func compareClosureModuleNames(
   return left.count < right.count ? -1 : 1
 }
 
+/// Flat, caller-pinned import-address storage for one closure.
+///
+/// `starts` has one element more than the closure has images. For image `i`,
+/// `starts[i]..<starts[i + 1]` is its slice of `words`, in import record
+/// order. Keeping the output in one validated extent makes overlap between
+/// per-image address lists impossible to miss without a quadratic proof:
+/// resolution checks that the starts are zero-based, monotone and end exactly
+/// at the word count before writing anything.
+public struct LinkClosureImportAddresses {
+  public let words: UnsafeMutableBufferPointer<UInt64>
+  public let starts: UnsafeBufferPointer<UInt64>
+
+  public init(
+    words: UnsafeMutableBufferPointer<UInt64>, starts: UnsafeBufferPointer<UInt64>
+  ) {
+    self.words = words
+    self.starts = starts
+  }
+
+  fileprivate func list(at image: Int) -> UnsafeMutableBufferPointer<UInt64> {
+    let lower = Int(starts[image])
+    let upper = Int(starts[image + 1])
+    return UnsafeMutableBufferPointer(rebasing: words[lower..<upper])
+  }
+}
+
+private func resolutionExtent(_ base: UnsafeRawPointer?, _ bytes: Int) -> Range<UInt>? {
+  guard bytes >= 0 else { return nil }
+  if bytes == 0 { return 0..<0 }
+  guard let base else { return nil }
+  let start = UInt(bitPattern: base)
+  guard UInt(bytes) <= UInt.max - start else { return nil }
+  return start..<(start + UInt(bytes))
+}
+
+private func resolutionTypedExtent<T>(_ buffer: UnsafeBufferPointer<T>) -> Range<UInt>? {
+  guard buffer.count <= Int.max / MemoryLayout<T>.stride else { return nil }
+  return resolutionExtent(
+    UnsafeRawPointer(buffer.baseAddress), buffer.count * MemoryLayout<T>.stride)
+}
+
+private func resolutionMutableTypedExtent<T>(
+  _ buffer: UnsafeMutableBufferPointer<T>
+) -> Range<UInt>? {
+  resolutionTypedExtent(UnsafeBufferPointer(buffer))
+}
+
+private func resolutionRawExtent(_ buffer: UnsafeRawBufferPointer) -> Range<UInt>? {
+  resolutionExtent(buffer.baseAddress, buffer.count)
+}
+
+private func resolutionSeparate(_ left: Range<UInt>?, _ right: Range<UInt>?) -> Bool {
+  guard let left, let right else { return false }
+  return !left.overlaps(right)
+}
+
 public enum LinkClosureResolution: Equatable {
   /// Every image's address list is written in import record order, and every
   /// closure module is bound in the process's module table at its base, its
   /// handle recorded in `handles` at the image's index.
   case resolved
-  /// Storage sizes disagree, the order is not a permutation of the images,
-  /// an image's records are malformed or a module the plan marked as already
-  /// loaded is not loaded in the table.
+  /// Storage sizes or extents disagree, the order is not a permutation of the
+  /// images, an image's records are malformed or a module the plan marked as
+  /// already loaded is not loaded in the table.
   case invalid
   /// Two closure images share a module name, or a closure module's name is
   /// already the name of another loaded module in the process.
@@ -113,12 +169,21 @@ public func withdrawLinkClosureBindings(
 /// `alreadyLoaded` must already be bound in the table and are neither
 /// resolved again nor bound again.
 ///
-/// `addressLists` and `handles` are parallel to `images` and pinned, disjoint
-/// from every image section. `addressLists[i]` has exactly the import count
-/// of image `i`; for images without imports it may be empty. `orderMarks` is
-/// pinned scratch parallel to `images`; its contents are unspecified after the
-/// call. Before any module is reserved or any address written, the order must
-/// be proved to contain every image exactly once: a duplicated reusable or
+/// `addresses` is the closure's flat pinned import-address output. Its starts
+/// must be zero-based, monotone, one longer than `images` and end exactly at
+/// the word count; image `i` then has exactly the import count recorded in its
+/// directory. `handles` is parallel to `images` and `orderMarks` is pinned
+/// scratch parallel to `images`; mark contents are unspecified after the call.
+/// All three output extents are proved disjoint from the image, order and
+/// start inputs, from each other, and from every immutable image file and
+/// module-name extent before anything is written. The flat representation is
+/// deliberate: it gives exact memory ownership in linear time, where a table
+/// of independent nested buffers cannot prove pairwise overlap without a
+/// quadratic scan. Export indexes remain caller-pinned immutable objects and
+/// must not share storage with loader outputs.
+///
+/// Before any module is reserved or any address written, the order must be
+/// proved to contain every image exactly once: a duplicated reusable or
 /// empty-named step must not let resolution omit another closure image. The
 /// proof is linear in the closure and uses the scratch the dependency planner
 /// already requires. On `.resolved` the handles of the modules this call bound
@@ -130,15 +195,48 @@ public func withdrawLinkClosureBindings(
 public func resolveLinkClosure(
   images: UnsafeBufferPointer<LinkClosureImage>,
   order: UnsafeBufferPointer<LoaderImageLoadStep>,
-  addressLists: UnsafeMutableBufferPointer<UnsafeMutableBufferPointer<UInt64>>,
+  addresses: LinkClosureImportAddresses,
   handles: UnsafeMutableBufferPointer<ImageModuleHandle?>,
   orderMarks: UnsafeMutableBufferPointer<UInt32>,
   modules: inout ImageModuleTable
 ) -> LinkClosureResolution {
   let count = images.count
-  guard order.count == count, addressLists.count == count, handles.count == count,
-    orderMarks.count == count
+  guard count != 0, count <= Int(UInt32.max), order.count == count,
+    handles.count == count, orderMarks.count == count,
+    addresses.starts.count == count + 1, addresses.starts[0] == 0,
+    addresses.starts[count] == UInt64(addresses.words.count)
   else { return .invalid }
+  for at in 0..<count {
+    guard addresses.starts[at] <= addresses.starts[at + 1] else { return .invalid }
+  }
+
+  guard
+    let imageExtent = resolutionTypedExtent(images),
+    let orderExtent = resolutionTypedExtent(order),
+    let startsExtent = resolutionTypedExtent(addresses.starts),
+    let wordsExtent = resolutionMutableTypedExtent(addresses.words),
+    let handlesExtent = resolutionMutableTypedExtent(handles),
+    let marksExtent = resolutionMutableTypedExtent(orderMarks)
+  else { return .invalid }
+
+  func outputSeparate(from input: Range<UInt>?) -> Bool {
+    resolutionSeparate(input, wordsExtent)
+      && resolutionSeparate(input, handlesExtent)
+      && resolutionSeparate(input, marksExtent)
+  }
+  guard outputSeparate(from: imageExtent), outputSeparate(from: orderExtent),
+    outputSeparate(from: startsExtent),
+    resolutionSeparate(wordsExtent, handlesExtent),
+    resolutionSeparate(wordsExtent, marksExtent),
+    resolutionSeparate(handlesExtent, marksExtent)
+  else { return .invalid }
+
+  for image in images {
+    guard outputSeparate(from: resolutionRawExtent(image.validated.file)),
+      outputSeparate(from: resolutionRawExtent(image.validated.section)),
+      outputSeparate(from: resolutionRawExtent(image.name))
+    else { return .invalid }
+  }
 
   for at in 0..<count { orderMarks[at] = 0 }
   for step in order {
@@ -179,9 +277,9 @@ public func resolveLinkClosure(
       continue
     }
     let section = image.validated.section
-    let addresses = addressLists[index]
+    let imageAddresses = addresses.list(at: index)
     switch modules.resolve(
-      image.validated.directory, section: section, addresses: addresses)
+      image.validated.directory, section: section, addresses: imageAddresses)
     {
     case .resolved: break
     case .invalid:

@@ -256,10 +256,13 @@ final class LinkClosureResolutionTests: XCTestCase {
     images: [(image: PinnedClosureImage, name: String, base: UInt64, reuse: Bool)],
     modules: Modules,
     steps explicitSteps: [LoaderImageLoadStep]? = nil,
-    markCount: Int? = nil
+    markCount: Int? = nil,
+    firstStart: UInt64 = 0,
+    overlapStartsWithWords: Bool = false
   ) -> (LinkClosureResolution, [[UInt64]]) {
     let detailed = resolveDetailed(
-      images: images, modules: modules, steps: explicitSteps, markCount: markCount)
+      images: images, modules: modules, steps: explicitSteps, markCount: markCount,
+      firstStart: firstStart, overlapStartsWithWords: overlapStartsWithWords)
     return (detailed.result, detailed.lists)
   }
 
@@ -270,7 +273,9 @@ final class LinkClosureResolutionTests: XCTestCase {
     images: [(image: PinnedClosureImage, name: String, base: UInt64, reuse: Bool)],
     modules: Modules,
     steps explicitSteps: [LoaderImageLoadStep]? = nil,
-    markCount: Int? = nil
+    markCount: Int? = nil,
+    firstStart: UInt64 = 0,
+    overlapStartsWithWords: Bool = false
   ) -> (
     result: LinkClosureResolution, lists: [[UInt64]], handles: [ImageModuleHandle?],
     steps: [LoaderImageLoadStep]
@@ -311,30 +316,49 @@ final class LinkClosureResolutionTests: XCTestCase {
       while cursor.next() != nil { count += 1 }
       return count
     }
-    var pinnedLists = counts.map { count -> UnsafeMutableBufferPointer<UInt64> in
-      let storage = UnsafeMutableBufferPointer<UInt64>.allocate(capacity: max(count, 1))
-      storage.initialize(repeating: 0)
-      return UnsafeMutableBufferPointer(start: storage.baseAddress, count: count)
+    var starts = [UInt64](repeating: 0, count: elements.count + 1)
+    var total = 0
+    for index in counts.indices {
+      total += counts[index]
+      starts[index + 1] = UInt64(total)
     }
-    defer { pinnedLists.forEach { $0.deallocate() } }
+    starts[0] = firstStart
+    let wordCapacity = max(total, overlapStartsWithWords ? elements.count + 1 : 1)
+    let wordAllocation = UnsafeMutableBufferPointer<UInt64>.allocate(capacity: wordCapacity)
+    wordAllocation.initialize(repeating: 0)
+    defer { wordAllocation.deallocate() }
+    let words = UnsafeMutableBufferPointer(start: wordAllocation.baseAddress, count: total)
     var handleStorage = [ImageModuleHandle?](repeating: nil, count: elements.count)
     var marks = [UInt32](repeating: 0, count: markCount ?? elements.count)
     var result: LinkClosureResolution = .invalid
-    elements.withUnsafeBufferPointer { imageBuffer in
-      steps.withUnsafeBufferPointer { stepBuffer in
-        pinnedLists.withUnsafeMutableBufferPointer { listTable in
+    func invokeResolution(starts startBuffer: UnsafeBufferPointer<UInt64>) {
+      elements.withUnsafeBufferPointer { imageBuffer in
+        steps.withUnsafeBufferPointer { stepBuffer in
           handleStorage.withUnsafeMutableBufferPointer { handles in
             marks.withUnsafeMutableBufferPointer { orderMarks in
               result = resolveLinkClosure(
-                images: imageBuffer, order: stepBuffer, addressLists: listTable,
+                images: imageBuffer, order: stepBuffer,
+                addresses: LinkClosureImportAddresses(words: words, starts: startBuffer),
                 handles: handles, orderMarks: orderMarks, modules: &modules.table)
             }
           }
         }
       }
     }
-    let lists = zip(counts, pinnedLists).map { count, storage in
-      Array(UnsafeBufferPointer(start: storage.baseAddress, count: count))
+    if overlapStartsWithWords {
+      for index in 0..<starts.count { wordAllocation[index] = starts[index] }
+      invokeResolution(
+        starts: UnsafeBufferPointer(
+          start: wordAllocation.baseAddress, count: starts.count))
+    } else {
+      starts.withUnsafeBufferPointer { invokeResolution(starts: $0) }
+    }
+    let lists = images.indices.map { index in
+      let lower = Int(starts[index])
+      let upper = Int(starts[index + 1])
+      return Array(
+        UnsafeBufferPointer(
+          start: wordAllocation.baseAddress?.advanced(by: lower), count: upper - lower))
     }
     return (result, lists, handleStorage, steps)
   }
@@ -611,6 +635,43 @@ final class LinkClosureResolutionTests: XCTestCase {
       }
     }
     XCTAssertTrue(handles.allSatisfy { $0 == nil })
+  }
+
+
+  func testFlatImportAddressStartsMustBeZeroBased() {
+    let rootFixture = ClosureFixture(
+      imports: [(ClosureFixture.rwSlot(0), "framework", "object")])
+    let root = PinnedClosureImage(fixture: rootFixture, reservationBytes: reservationBytes)
+    guard root.validated != nil else {
+      XCTFail("fixture does not validate")
+      return
+    }
+    let modules = Modules(capacity: 4)
+    let (result, _) = resolve(
+      images: [(root, "", 0x8000_0000, false)], modules: modules, firstStart: 1)
+    XCTAssertEqual(result, .invalid)
+  }
+
+  func testFlatImportAddressWordsCannotOverlapTheirStartTable() {
+    let rootFixture = ClosureFixture(
+      imports: [(ClosureFixture.rwSlot(0), "framework", "object")])
+    let root = PinnedClosureImage(fixture: rootFixture, reservationBytes: reservationBytes)
+    guard root.validated != nil else {
+      XCTFail("fixture does not validate")
+      return
+    }
+    let modules = Modules(capacity: 4)
+    let (result, _) = resolve(
+      images: [(root, "", 0x8000_0000, false)], modules: modules,
+      overlapStartsWithWords: true)
+    XCTAssertEqual(result, .invalid)
+  }
+
+  func testEmptyClosureIsInvalid() {
+    let modules = Modules(capacity: 4)
+    let (result, lists) = resolve(images: [], modules: modules, steps: [])
+    XCTAssertEqual(result, .invalid)
+    XCTAssertTrue(lists.isEmpty)
   }
 
   func testAlreadyLoadedModuleIsNotBoundAgain() {
