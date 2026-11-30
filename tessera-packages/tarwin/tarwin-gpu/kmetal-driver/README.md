@@ -35,10 +35,9 @@ KMetal's API and `MTL4Driver` protocols are stated in `kios/KMetal`.
   with the profile's exact uncompressed linear BGRA8 source texture admitted
   before publication.
 
-Indirect compute dispatch and capture are not implemented here, and no
-KMetal family in `kios/KMetal` uses these modules yet: KMetal has no
-`tessera.tvgpu` family, so nothing here has run beneath KMetal's
-`MTL4Driver`.
+Capture is not implemented here, and no KMetal family in `kios/KMetal` uses
+these modules yet: KMetal has no `tessera.tvgpu` family, so nothing here has
+run beneath KMetal's `MTL4Driver`.
 
 ## Evidence
 
@@ -86,11 +85,24 @@ whole groups and their multiplied grid; overflow or a zero threadgroup-axis
 refuses encoding. Resource binding, family opcode and hardware-limit
 validation remain the family backend's command validation, since the
 generic pipeline admission deliberately does not interpret family-private
-state. `KMetalCommandBufferTests` runs the recorded blit commands through a
-memory executor keyed by GPU address and checks the bytes, the refusals and
-the drain, plus flat encode/commit/finish cost over thousands of retired
-batches. `KMetalComputeDispatchTests` checks exact dispatch geometry, frozen
-pipeline evidence, pipeline-aware lifetime drain and flat dispatch cost. Run
+state. Indirect compute dispatch is recorded in both KMetal forms: three
+execution-time `UInt32` threadgroup counts with a fixed positive threadgroup
+size, or six execution-time `UInt32` values carrying the thread grid and
+threadgroup size. Encoding never copies or trusts those argument bytes; it
+validates the live context and compute pipeline, then resolves the exact
+12- or 24-byte device-read range either as buffer plus offset or as a GPU
+address inside one admitted buffer of the context's address space. The first
+GPU address must be 4-byte aligned. Commit revalidates the pipeline and the
+arguments buffer and counts both, so neither the program memory nor the
+arguments memory can be reused while the device may still read the command;
+the pipeline-aware commit and finish forms are mandatory exactly as they are
+for a direct dispatch. `KMetalCommandBufferTests` runs the recorded blit
+commands through a memory executor keyed by GPU address and checks the bytes,
+the refusals and the drain, plus flat encode/commit/finish cost over
+thousands of retired batches. `KMetalComputeDispatchTests` checks exact
+direct and indirect dispatch geometry, frozen pipeline evidence, GPU-address
+resolution, pipeline-aware lifetime drain of both pipeline and indirect
+arguments memory, and flat dispatch cost. Run
 `nice -n 10 swift test -j 2 --filter "KMetalCommandBuffer|KMetalComputeDispatch"`.
 
 ## Verified programs

@@ -6,6 +6,9 @@ public enum KMetalCommandKind: UInt8 {
   case copy = 2
   /// Run a compute pipeline over an explicit thread space.
   case dispatch = 3
+  /// Run a compute pipeline whose thread space the device reads from a
+  /// validated indirect-arguments buffer when execution reaches the command.
+  case indirectDispatch = 4
 }
 
 /// Why a command was not recorded or a buffer not committed.
@@ -100,6 +103,41 @@ public struct KMetalRecordedDispatch: Equatable {
   public let pipeline: KMetalRecordedPipeline
 }
 
+/// Which indirect compute layout the device reads when execution reaches the
+/// command. The words are unsigned 32-bit little-endian values in the layout
+/// KMetal's indirect dispatch arguments use.
+public enum KMetalIndirectDispatchForm: UInt8, Equatable {
+  /// Three threadgroup counts; the threadgroup size was fixed when the
+  /// command was encoded.
+  case threadgroups = 1
+  /// Three thread counts of the grid followed by three thread counts of one
+  /// threadgroup.
+  case threads = 2
+
+  /// Bytes of indirect arguments the form reads.
+  public var argumentBytes: UInt64 {
+    switch self {
+    case .threadgroups: return 12
+    case .threads: return 24
+    }
+  }
+}
+
+/// One indirect compute dispatch. `arguments` is the validated device-read
+/// range the device reads when execution reaches the command; its contents
+/// deliberately are not copied or treated as command evidence at encode time.
+/// `threadsPerThreadgroup` is the fixed group size of the threadgroups form
+/// and nil when the memory itself carries it. Resource binding and
+/// hardware-limit validation are the family backend's command validation;
+/// this record carries the exact memory, pipeline, context and lifetime
+/// evidence every implementation needs.
+public struct KMetalRecordedIndirectDispatch: Equatable {
+  public let form: KMetalIndirectDispatchForm
+  public let arguments: KMetalBufferRange
+  public let threadsPerThreadgroup: KMetalDispatchSize?
+  public let pipeline: KMetalRecordedPipeline
+}
+
 /// One recorded command, validated and copied into private storage when it
 /// was encoded (Tarwin.md section 22.5 rule 3: validation happens on private
 /// copies). What it carries is the driver's evidence — the local object
@@ -114,8 +152,11 @@ public struct KMetalRecordedCommand: Equatable {
   public let source: KMetalBufferRange?
   /// The fill byte.
   public let value: UInt8
-  /// The frozen compute dispatch; nil for a fill or copy.
+  /// The frozen direct compute dispatch; nil for a fill, copy or indirect
+  /// dispatch.
   public let dispatch: KMetalRecordedDispatch?
+  /// The frozen indirect compute dispatch; nil for every other command.
+  public let indirectDispatch: KMetalRecordedIndirectDispatch?
 }
 
 /// Caller-owned storage of one command.
@@ -127,6 +168,7 @@ public struct KMetalCommandSlot {
   internal var source: KMetalBufferRange?
   internal var value: UInt8 = 0
   internal var dispatch: KMetalRecordedDispatch?
+  internal var indirectDispatch: KMetalRecordedIndirectDispatch?
 
   public init() {}
 }
@@ -194,7 +236,7 @@ public struct KMetalCommandBuffer: ~Copyable {
     let slot = slots[index]
     return KMetalRecordedCommand(
       kind: slot.kind, destination: slot.destination, source: slot.source, value: slot.value,
-      dispatch: slot.dispatch)
+      dispatch: slot.dispatch, indirectDispatch: slot.indirectDispatch)
   }
 
   /// Whether `context` is the one this buffer records for, still live.
@@ -207,7 +249,8 @@ public struct KMetalCommandBuffer: ~Copyable {
 
   private mutating func record(
     kind: KMetalCommandKind, destination: KMetalBufferRange, source: KMetalBufferRange?,
-    value: UInt8, dispatch: KMetalRecordedDispatch? = nil
+    value: UInt8, dispatch: KMetalRecordedDispatch? = nil,
+    indirectDispatch: KMetalRecordedIndirectDispatch? = nil
   ) -> KMetalCommandRefusal? {
     guard count < slots.count else { return .full }
     slots[count].live = true
@@ -216,6 +259,7 @@ public struct KMetalCommandBuffer: ~Copyable {
     slots[count].source = source
     slots[count].value = value
     slots[count].dispatch = dispatch
+    slots[count].indirectDispatch = indirectDispatch
     count += 1
     return nil
   }
@@ -371,8 +415,150 @@ public struct KMetalCommandBuffer: ~Copyable {
       context: context, pipelines: pipelines)
   }
 
+  private static func emptyRange() -> KMetalBufferRange {
+    KMetalBufferRange(buffer: KMetalBuffer(raw: 0), binding: 0, offset: 0, address: 0, bytes: 0)
+  }
+
+  private func admitsComputeDispatch(
+    _ context: borrowing KMetalContext
+  ) -> KMetalCommandRefusal? {
+    guard !committed else { return .committed }
+    if let refusal = admits(context) { return refusal }
+    guard context.permits(KMetalOperation.compute) else { return .missingOperationClass }
+    return nil
+  }
+
+  private func computePipelineDescription(
+    _ pipeline: KMetalPipeline, context: borrowing KMetalContext,
+    pipelines: borrowing KMetalPipelineTable
+  ) -> KMetalPipelineDescription? {
+    guard
+      let description = pipelines.resolve(pipeline, context: context),
+      description.kind == .compute, description.operation == KMetalOperation.compute
+    else { return nil }
+    return description
+  }
+
+  private mutating func recordIndirectDispatch(
+    pipeline: KMetalPipeline, description: KMetalPipelineDescription,
+    form: KMetalIndirectDispatchForm,
+    threadsPerThreadgroup: KMetalDispatchSize?, arguments: KMetalBufferRange
+  ) -> KMetalCommandRefusal? {
+    guard arguments.address & 3 == 0 else { return .invalidDispatch }
+    let indirect = KMetalRecordedIndirectDispatch(
+      form: form, arguments: arguments, threadsPerThreadgroup: threadsPerThreadgroup,
+      pipeline: KMetalRecordedPipeline(ticket: pipeline, description: description))
+    return record(
+      kind: .indirectDispatch, destination: Self.emptyRange(), source: nil, value: 0,
+      indirectDispatch: indirect)
+  }
+
+  /// Record an indirect dispatch in whole threadgroups. When execution
+  /// reaches the command the device reads three unsigned 32-bit threadgroup
+  /// counts from `indirectOffset` of `indirectBuffer`; those bytes are not
+  /// copied or trusted at encode time. What is validated now is exactly what
+  /// can be validated before publication: the live context and compute
+  /// pipeline, the positive fixed threadgroup size, and a naturally aligned
+  /// twelve-byte device-read range of one buffer of the same context.
+  /// Hardware limits and the resources the pipeline uses remain the family
+  /// backend's command validation.
+  public mutating func dispatchThreadgroups(
+    pipeline: KMetalPipeline, indirectBuffer: KMetalBuffer, indirectOffset: UInt64,
+    threadsPerThreadgroup: KMetalDispatchSize,
+    context: borrowing KMetalContext, buffers: borrowing KMetalBufferTable,
+    pipelines: borrowing KMetalPipelineTable
+  ) -> KMetalCommandRefusal? {
+    guard Self.positive(threadsPerThreadgroup) else { return .invalidDispatch }
+    if let refusal = admitsComputeDispatch(context) { return refusal }
+    guard let description = computePipelineDescription(pipeline, context: context, pipelines: pipelines)
+    else { return .invalidPipeline }
+    guard
+      let range = buffers.range(
+        of: indirectBuffer, offset: indirectOffset,
+        bytes: KMetalIndirectDispatchForm.threadgroups.argumentBytes,
+        access: KMetalBufferAccess.deviceRead, context: context)
+    else { return .invalidRange }
+    return recordIndirectDispatch(
+      pipeline: pipeline, description: description, form: .threadgroups,
+      threadsPerThreadgroup: threadsPerThreadgroup, arguments: range)
+  }
+
+  /// Record an indirect dispatch in whole threadgroups, naming the indirect
+  /// arguments by GPU address as KMetal's encoder does. The whole twelve-byte
+  /// range must resolve inside one device-read buffer of the asking context's
+  /// address space, and its first GPU address must be 4-byte aligned.
+  public mutating func dispatchThreadgroups(
+    pipeline: KMetalPipeline, indirectAddress: UInt64,
+    threadsPerThreadgroup: KMetalDispatchSize,
+    context: borrowing KMetalContext, buffers: borrowing KMetalBufferTable,
+    space: borrowing KMetalAddressAllocator, pipelines: borrowing KMetalPipelineTable
+  ) -> KMetalCommandRefusal? {
+    guard Self.positive(threadsPerThreadgroup) else { return .invalidDispatch }
+    if let refusal = admitsComputeDispatch(context) { return refusal }
+    guard let description = computePipelineDescription(pipeline, context: context, pipelines: pipelines)
+    else { return .invalidPipeline }
+    guard
+      let range = buffers.range(
+        at: indirectAddress, bytes: KMetalIndirectDispatchForm.threadgroups.argumentBytes,
+        access: KMetalBufferAccess.deviceRead, context: context, space: space)
+    else { return .invalidRange }
+    return recordIndirectDispatch(
+      pipeline: pipeline, description: description, form: .threadgroups,
+      threadsPerThreadgroup: threadsPerThreadgroup, arguments: range)
+  }
+
+  /// Record an indirect non-uniform dispatch. When execution reaches the
+  /// command the device reads six unsigned 32-bit values from `indirectOffset`
+  /// of `indirectBuffer`: three thread counts of the grid followed by three
+  /// thread counts of one threadgroup. The same memory, pipeline, context and
+  /// family validation rules as the threadgroup form apply; because the
+  /// threadgroup size itself is execution-time data, only the exact 24-byte
+  /// device-read range and its alignment are validated here.
+  public mutating func dispatchThreads(
+    pipeline: KMetalPipeline, indirectBuffer: KMetalBuffer, indirectOffset: UInt64,
+    context: borrowing KMetalContext, buffers: borrowing KMetalBufferTable,
+    pipelines: borrowing KMetalPipelineTable
+  ) -> KMetalCommandRefusal? {
+    if let refusal = admitsComputeDispatch(context) { return refusal }
+    guard let description = computePipelineDescription(pipeline, context: context, pipelines: pipelines)
+    else { return .invalidPipeline }
+    guard
+      let range = buffers.range(
+        of: indirectBuffer, offset: indirectOffset,
+        bytes: KMetalIndirectDispatchForm.threads.argumentBytes,
+        access: KMetalBufferAccess.deviceRead, context: context)
+    else { return .invalidRange }
+    return recordIndirectDispatch(
+      pipeline: pipeline, description: description, form: .threads,
+      threadsPerThreadgroup: nil, arguments: range)
+  }
+
+  /// Record an indirect non-uniform dispatch, naming the indirect arguments
+  /// by GPU address. The whole 24-byte range must resolve inside one
+  /// device-read buffer of the asking context's address space, and its first
+  /// GPU address must be 4-byte aligned.
+  public mutating func dispatchThreads(
+    pipeline: KMetalPipeline, indirectAddress: UInt64,
+    context: borrowing KMetalContext, buffers: borrowing KMetalBufferTable,
+    space: borrowing KMetalAddressAllocator, pipelines: borrowing KMetalPipelineTable
+  ) -> KMetalCommandRefusal? {
+    if let refusal = admitsComputeDispatch(context) { return refusal }
+    guard let description = computePipelineDescription(pipeline, context: context, pipelines: pipelines)
+    else { return .invalidPipeline }
+    guard
+      let range = buffers.range(
+        at: indirectAddress, bytes: KMetalIndirectDispatchForm.threads.argumentBytes,
+        access: KMetalBufferAccess.deviceRead, context: context, space: space)
+    else { return .invalidRange }
+    return recordIndirectDispatch(
+      pipeline: pipeline, description: description, form: .threads,
+      threadsPerThreadgroup: nil, arguments: range)
+  }
+
   private func recordsDispatch() -> Bool {
-    for index in 0..<count where slots[index].live && slots[index].kind == .dispatch {
+    for index in 0..<count
+    where slots[index].live && (slots[index].kind == .dispatch || slots[index].kind == .indirectDispatch)
+    {
       return true
     }
     return false
@@ -382,7 +568,13 @@ public struct KMetalCommandBuffer: ~Copyable {
     of slot: KMetalCommandSlot, context: borrowing KMetalContext,
     buffers: borrowing KMetalBufferTable
   ) -> Bool {
-    guard slot.kind != .dispatch else { return true }
+    if slot.kind == .dispatch { return true }
+    if slot.kind == .indirectDispatch {
+      guard let indirect = slot.indirectDispatch,
+        buffers.resolve(indirect.arguments.buffer, context: context) != nil
+      else { return false }
+      return true
+    }
     guard buffers.resolve(slot.destination.buffer, context: context) != nil else { return false }
     if let source = slot.source, buffers.resolve(source.buffer, context: context) == nil {
       return false
@@ -394,11 +586,18 @@ public struct KMetalCommandBuffer: ~Copyable {
     of slot: KMetalCommandSlot, context: borrowing KMetalContext,
     pipelines: borrowing KMetalPipelineTable
   ) -> Bool {
-    guard slot.kind == .dispatch, let dispatch = slot.dispatch else { return slot.kind != .dispatch }
-    guard
-      let description = pipelines.resolve(dispatch.pipeline.ticket, context: context),
+    let pipeline: KMetalRecordedPipeline?
+    if slot.kind == .dispatch {
+      pipeline = slot.dispatch?.pipeline
+    } else if slot.kind == .indirectDispatch {
+      pipeline = slot.indirectDispatch?.pipeline
+    } else {
+      return true
+    }
+    guard let pipeline,
+      let description = pipelines.resolve(pipeline.ticket, context: context),
       description.kind == .compute, description.operation == KMetalOperation.compute,
-      dispatch.pipeline.matches(description)
+      pipeline.matches(description)
     else { return false }
     return true
   }
@@ -407,7 +606,11 @@ public struct KMetalCommandBuffer: ~Copyable {
     of slot: KMetalCommandSlot, context: borrowing KMetalContext,
     buffers: inout KMetalBufferTable
   ) -> Bool {
-    guard slot.kind != .dispatch else { return true }
+    if slot.kind == .dispatch { return true }
+    if slot.kind == .indirectDispatch {
+      guard let indirect = slot.indirectDispatch else { return false }
+      return buffers.beginUse(indirect.arguments.buffer, context: context)
+    }
     guard buffers.beginUse(slot.destination.buffer, context: context) else { return false }
     if let source = slot.source, !buffers.beginUse(source.buffer, context: context) {
       buffers.endUse(slot.destination.buffer)
@@ -419,7 +622,11 @@ public struct KMetalCommandBuffer: ~Copyable {
   private static func endBufferUses(
     of slot: KMetalCommandSlot, buffers: inout KMetalBufferTable
   ) {
-    guard slot.kind != .dispatch else { return }
+    if slot.kind == .dispatch { return }
+    if slot.kind == .indirectDispatch {
+      if let indirect = slot.indirectDispatch { buffers.endUse(indirect.arguments.buffer) }
+      return
+    }
     buffers.endUse(slot.destination.buffer)
     if let source = slot.source { buffers.endUse(source.buffer) }
   }
@@ -428,15 +635,26 @@ public struct KMetalCommandBuffer: ~Copyable {
     of slot: KMetalCommandSlot, context: borrowing KMetalContext,
     pipelines: inout KMetalPipelineTable
   ) -> Bool {
-    guard slot.kind == .dispatch, let dispatch = slot.dispatch else { return slot.kind != .dispatch }
-    return pipelines.beginUse(dispatch.pipeline.ticket, context: context)
+    let ticket: KMetalPipeline?
+    if slot.kind == .dispatch {
+      ticket = slot.dispatch?.pipeline.ticket
+    } else if slot.kind == .indirectDispatch {
+      ticket = slot.indirectDispatch?.pipeline.ticket
+    } else {
+      return true
+    }
+    guard let ticket else { return false }
+    return pipelines.beginUse(ticket, context: context)
   }
 
   private static func endPipelineUse(
     of slot: KMetalCommandSlot, pipelines: inout KMetalPipelineTable
   ) {
-    guard slot.kind == .dispatch, let dispatch = slot.dispatch else { return }
-    pipelines.endUse(dispatch.pipeline.ticket)
+    if slot.kind == .dispatch, let dispatch = slot.dispatch {
+      pipelines.endUse(dispatch.pipeline.ticket)
+    } else if slot.kind == .indirectDispatch, let indirect = slot.indirectDispatch {
+      pipelines.endUse(indirect.pipeline.ticket)
+    }
   }
 
   /// Submit explicitly (Tarwin.md section 22.8 rule 1) a batch with no
