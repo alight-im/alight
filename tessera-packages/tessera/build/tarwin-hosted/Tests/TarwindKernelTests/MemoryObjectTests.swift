@@ -57,6 +57,25 @@ final class MemoryObjectTests: XCTestCase {
     }
   }
 
+  private func installEventHandle(
+    _ kernel: Tarwind, named name: UInt64, from owner: TarwindProcessID, in peer: TarwindProcessID
+  ) -> UInt64 {
+    kernel.state.lock.withLock {
+      guard let ownerRecord = kernel.state.processes[owner],
+        let peerRecord = kernel.state.processes[peer]
+      else { return 0 }
+      guard case .found(let grant) = ownerRecord.handleReader.pinWithinEpoch(
+        name, kind: TarwinKind.event, need: TarwinRights.duplicate)
+      else { return 0 }
+      let result = peerRecord.withHandlesWriter { table in
+        table.install(grant.header, rights: grant.rights)
+      }
+      grant.drop { kernel.state.retired.append($0) }
+      if case .installed(let installed) = result { return installed }
+      return 0
+    }
+  }
+
   private func installPortHandle(
     _ kernel: Tarwind, named name: UInt64, from owner: TarwindProcessID, in peer: TarwindProcessID
   ) -> UInt64 {
@@ -138,6 +157,9 @@ final class MemoryObjectTests: XCTestCase {
   private var portBytes: UInt64 {
     UInt64(MemoryLayout<PortObject>.stride) + UInt64(256 * MemoryLayout<PortSlot>.stride)
   }
+  private var eventBytes: UInt64 {
+    UInt64(MemoryLayout<EventEndpoints>.stride)
+  }
 
 
   func testFixedHandleAndObjectMetadataFollowLiveFamily() throws {
@@ -174,6 +196,49 @@ final class MemoryObjectTests: XCTestCase {
     handleCharges = kernel.state.lock.withLock { kernel.state.handleMetadataFootprints() }
     XCTAssertEqual(handleCharges[owner], handleTableBytes)
     XCTAssertEqual(handleCharges[peer], handleTableBytes)
+  }
+
+  func testEventMetadataFollowsLiveHandleFamily() throws {
+    let kernel = try boot()
+    defer { kernel.shutdown() }
+    let owner = kernel.createKernelProcess(name: "event-footprint-owner")
+    let peer = kernel.createKernelProcess(name: "event-footprint-peer")
+    let event = call(kernel, owner, TarwinCall.eventCreate, [0]).first
+    XCTAssertNotEqual(event, 0)
+    var charges = kernel.state.lock.withLock { kernel.state.eventMetadataFootprints() }
+    XCTAssertEqual(charges[owner], eventBytes)
+    XCTAssertNil(charges[peer])
+
+    XCTAssertNotEqual(installEventHandle(kernel, named: event, from: owner, in: peer), 0)
+    kernel.state.lock.withLock { kernel.state.synchronizeAllFootprints() }
+    charges = kernel.state.lock.withLock { kernel.state.eventMetadataFootprints() }
+    XCTAssertNil(charges[owner])
+    XCTAssertNil(charges[peer])
+
+    XCTAssertEqual(call(kernel, owner, TarwinCall.handleClose, [event]).code, 0)
+    charges = kernel.state.lock.withLock { kernel.state.eventMetadataFootprints() }
+    XCTAssertNil(charges[owner])
+    XCTAssertEqual(charges[peer], eventBytes)
+  }
+
+  func testEventMetadataIsExternalWhileHandleIsQueuedInIpc() throws {
+    let kernel = try boot()
+    defer { kernel.shutdown() }
+    let process = kernel.createKernelProcess(name: "event-footprint-transit")
+    let event = call(kernel, process, TarwinCall.eventCreate, [0]).first
+    let pair = call(kernel, process, TarwinCall.channelCreate, [])
+    XCTAssertEqual(pair.code, 0)
+    XCTAssertEqual(
+      kernel.state.lock.withLock { kernel.state.eventMetadataFootprints()[process] }, eventBytes)
+    let duplicate = call(kernel, process, TarwinCall.handleDuplicate, [event, UInt64.max]).first
+    XCTAssertNotEqual(duplicate, 0)
+    let names = try XCTUnwrap(kernel.allocateKernelBuffer(process: process, count: 8))
+    names.withUnsafeMutableBytes { $0.storeBytes(of: duplicate, as: UInt64.self) }
+
+    XCTAssertEqual(call(kernel, process, TarwinCall.channelWrite,
+      [pair.second, 0, 0, names.address, 1]).code, 0)
+    let charges = kernel.state.lock.withLock { kernel.state.eventMetadataFootprints() }
+    XCTAssertNil(charges[process])
   }
 
   func testPortMetadataFollowsLiveHandleFamily() throws {

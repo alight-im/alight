@@ -146,4 +146,53 @@ final class NetRingTests: XCTestCase {
     XCTAssertEqual(f2.offloads, 0)
     XCTAssertEqual(f2.segmentSize, 0)
   }
+
+  func testTransmitScatterVectorMetadataReachesRingDescriptor() {
+    let raw = UnsafeMutableRawBufferPointer.allocate(byteCount: 12288, alignment: 4096)
+    defer { raw.deallocate() }
+    let m = IoRingMapping(initializing: raw, count: 64, stride: 64)!
+    var producer = m.endpoint(completion: false, producer: true)!
+    var consumer = m.endpoint(completion: false, producer: false)!
+    let slots = UnsafeMutableBufferPointer<TxSlot>.allocate(capacity: 1)
+    let flows = UnsafeMutableBufferPointer<TxFlow>.allocate(capacity: 1)
+    slots.initialize(repeating: TxSlot())
+    flows.initialize(repeating: TxFlow())
+    defer {
+      slots.deinitialize()
+      slots.deallocate()
+      flows.deinitialize()
+      flows.deallocate()
+    }
+    var q = InterfaceTxQueue(packets: slots, flows: flows)
+    var pinnedBytes: UInt32 = 0
+    let id = q.enqueue(
+      TxPacket(
+        process: 1, flow: 2, memory: 9, offset: 128, bytes: 4096, notBefore: 0,
+        background: false, scatterVectors: 3),
+      allowed: { _, _ in true },
+      pin: { _, _, _, bytes in
+        pinnedBytes = bytes
+        return 77
+      })
+    XCTAssertNotEqual(id, 0)
+    // The pinned object is the scatter list (3 × 16 bytes), not the payload.
+    XCTAssertEqual(pinnedBytes, 48)
+    var mappedBytes: UInt32 = 0
+    XCTAssertEqual(
+      q.publish(queue: 3, now: 1, congested: false, iova: { _, _, pin, bytes in
+        XCTAssertEqual(pin, 77)
+        mappedBytes = bytes
+        return 0x5000
+      }, ring: &producer),
+      .transferred(notifyPeer: false))
+    XCTAssertEqual(mappedBytes, 48)
+    var record = RingRecord()
+    XCTAssertEqual(consumer.pop(into: &record), .transferred(notifyPeer: false))
+    let frame = NetFrame(record: record)!
+    XCTAssertEqual(frame.iova, 0)
+    XCTAssertEqual(frame.bytes, 4096)
+    XCTAssertEqual(frame.scatterList, 0x5000)
+    XCTAssertEqual(frame.scatterVectors, 3)
+  }
+
 }

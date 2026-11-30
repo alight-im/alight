@@ -182,14 +182,17 @@ quiet-time policy across worker generations remains a composition concern.
 ## §21.2 Endpoints — zero copy
 
 11. **No end-to-end zero-copy transmit.** Spec: "Sends of large buffers pin
-    pages and transmit without copying." `NetTxBridge` referenced packets now
-    dispatch as borrowed pinned memory rather than being copied at drain time,
-    but endpoint, TCP and UDP emission still materialize complete contiguous
-    wire byte arrays before publication. Both `EndpointSend` (stream) and the
-    UDP send path copy into bounded kernel staging/egress storage and complete
-    the Net operation at copy time. The copying is deliberate backpressure
-    design, but there is no large-buffer pin-and-transmit path at any size.
-    This remains the largest structural gap against §21.2.
+    pages and transmit without copying." The transmit substrate now has a
+    scatter/gather contract: ring entries can carry a pinned vector list,
+    `InterfaceTxQueue` pins/maps that list rather than payload bytes, and
+    `NetTxBridge` can drain validated DMA vectors without exposing or copying
+    payload memory. Endpoint, TCP and UDP emission still materialize complete
+    contiguous wire byte arrays before publication, however. Both
+    `EndpointSend` (stream) and the UDP send path copy into bounded kernel
+    staging/egress storage and complete the Net operation at copy time. The
+    copying is deliberate backpressure design, but there is no endpoint-driven
+    large-buffer pin-and-transmit path at any size. This remains the largest
+    structural gap against §21.2.
 12. Receive is closer: `EndpointReceive`/`DatagramReceive` fill pinned
     scatter buffers directly, but "buffers registered in advance, which the
     network stack fills directly" implies a registered-buffer ring the stack
