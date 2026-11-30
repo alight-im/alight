@@ -8,6 +8,7 @@ import TarwinImageStage
 // tarwin-image-stage <aarch64|x64|rv64> <kernel-image> <memory-image>
 //     --load <address> --ram <start>:<bytes> [--seed <hex>] [--firmware-table <address>]
 //     [--device-tree <file>] [--boot-set <file>]
+//     [--driver <archive-path>...]
 //     [--panic-record <bytes>] [--machine-entry] [--machine-reset <address>]
 //     [--machine-clint <address>] [--debug-console]
 //
@@ -42,10 +43,13 @@ import TarwinImageStage
 // historical empty set, or a dedicated page after a real archive.
 //
 // --boot-set copies one TIRA archive into the handoff and publishes its exact
-// byte count. The archive must carry the fixed section 6.3 members and its
-// kernel member must be exactly the kernel image being staged; the staging
-// tool does not enroll chains or authenticate the archive's detached
-// signature, which remain tarboot and platform-policy work.
+// byte count. The archive must verify as a complete section 6.3 boot set for
+// the target under the installation's ordered --driver policy, and its kernel
+// member must be exactly the kernel image being staged. Its admitted
+// configuration supplies the TBIB slot, kernel options and debug-image bit,
+// as tarboot's measured handoff does. The staging tool does not enroll chains
+// or authenticate the archive's detached signature, which remain tarboot and
+// platform-policy work.
 //
 // --panic-record reserves that many bytes at the end of --ram as the memory
 // map's panic-record extent (§28.4). The staged image does not cover it, so
@@ -53,8 +57,10 @@ import TarwinImageStage
 //
 // --debug-console reserves a 640 by 480, format-0 framebuffer immediately
 // before the panic-record extent, describes it in the block and sets the
-// block's debug-image bit, as a signed debug boot set would (§6.6). The
-// memory map keeps the aperture reserved, never usable.
+// block's debug-image bit, as a signed debug boot set would (§6.6). With a
+// real boot set the archive's configuration must carry that signed debug
+// flag; the tool never manufactures debug evidence a release configuration
+// refused. The memory map keeps the aperture reserved, never usable.
 //
 // --machine-entry (rv64) enters in M-mode with no supervisor firmware: the
 // staging code is then the machine-mode stand-in of MachineFirmware.swift.
@@ -85,6 +91,7 @@ func number(_ text: String) -> UInt64? {
 
 var positional: [String] = []
 var options: [String: String] = [:]
+var driverNames: [String] = []
 var arguments = CommandLine.arguments.dropFirst().makeIterator()
 while let argument = arguments.next() {
   if argument.hasPrefix("--") {
@@ -93,14 +100,18 @@ while let argument = arguments.next() {
       continue
     }
     guard let value = arguments.next() else { fail("\(argument) needs a value") }
-    options[String(argument.dropFirst(2))] = value
+    if argument == "--driver" {
+      driverNames.append(value)
+    } else {
+      options[String(argument.dropFirst(2))] = value
+    }
   } else {
     positional.append(argument)
   }
 }
 guard positional.count == 3 else {
   fail(
-    "usage: tarwin-image-stage <aarch64|x64|rv64> <kernel-image> <memory-image> --load <address> --ram <start>:<bytes> [--seed <hex>] [--firmware-table <address>] [--device-tree <file>] [--boot-set <file>] [--panic-record <bytes>] [--machine-entry] [--machine-reset <address>] [--machine-clint <address>] [--debug-console]"
+    "usage: tarwin-image-stage <aarch64|x64|rv64> <kernel-image> <memory-image> --load <address> --ram <start>:<bytes> [--seed <hex>] [--firmware-table <address>] [--device-tree <file>] [--boot-set <file> [--driver <archive-path>...]] [--panic-record <bytes>] [--machine-entry] [--machine-reset <address>] [--machine-clint <address>] [--debug-console]"
   )
 }
 let architecture: KernelImageArchitecture
@@ -113,6 +124,9 @@ default: fail("unknown architecture \(positional[0])")
 for key in options.keys where !["load", "ram", "seed", "firmware-table", "device-tree", "boot-set", "machine-entry", "panic-record", "machine-reset", "machine-clint", "debug-console"]
   .contains(key) {
   fail("unknown option --\(key)")
+}
+guard driverNames.isEmpty || options["boot-set"] != nil else {
+  fail("--driver needs --boot-set")
 }
 let page = architecture.pageBytes
 guard let load = options["load"].flatMap(number), load % page == 0, load != 0 else {
@@ -188,23 +202,32 @@ guard let file = FileManager.default.contents(atPath: positional[1]) else {
 let fileBytes = [UInt8](file)
 
 // Without an archive the historical staged boot set is one zero page. With
-// --boot-set the archive is admitted against the exact kernel bytes before
-// anything is laid out: the handoff never pairs one kernel with another
-// boot set's measurement.
+// --boot-set the archive is verified against the exact kernel bytes and the
+// installation's driver policy before anything is laid out: the handoff
+// never pairs one kernel with another boot set's measurement or copies
+// configuration a malformed native-image set could not authenticate.
 var bootSetArchive = [UInt8](repeating: 0, count: Int(page))
 var bootSetExactBytes = page
+var verifiedBootSet: VerifiedStagedBootSet?
 if let path = options["boot-set"] {
   guard let contents = FileManager.default.contents(atPath: path), !contents.isEmpty else {
     fail("cannot read \(path)")
   }
   do {
-    let stagedBootSet = try StagedBootSet(
-      archive: [UInt8](contents), kernelImage: fileBytes)
-    bootSetArchive = stagedBootSet.archive
-    bootSetExactBytes = UInt64(stagedBootSet.archive.count)
+    let admitted = try VerifiedStagedBootSet(
+      archive: [UInt8](contents), kernelImage: fileBytes, architecture: architecture,
+      driverNames: driverNames)
+    verifiedBootSet = admitted
+    bootSetArchive = admitted.staged.archive
+    bootSetExactBytes = UInt64(admitted.staged.archive.count)
   } catch {
     fail("\(path) cannot be staged with this kernel: \(error)")
   }
+}
+if debugConsole, let verifiedBootSet,
+  verifiedBootSet.verification.flags & debugImageBootFlag == 0
+{
+  fail("--debug-console needs the boot set's signed debug flag")
 }
 
 // Placement (§7.6). The draws come from a host generator, not from the seed
@@ -373,6 +396,9 @@ info.entropy6 = seedWord(6)
 info.entropy7 = seedWord(7)
 info.kernelVirtual = staged.virtualBase
 info.kernelPhysical = staged.physicalBase
+if let verifiedBootSet {
+  info = bootInfoForVerifiedStagedBootSet(info, bootSet: verifiedBootSet)
+}
 if debugConsole {
   info.framebuffer = framebufferBase
   info.width = framebufferWidth
@@ -380,7 +406,7 @@ if debugConsole {
   info.stride = framebufferStride
   info.format = framebufferFormat
   // Bit 1 is the signed debug-image flag of the security state (BO-077).
-  info.security = 2
+  info.security |= 2
 }
 guard validBootInfo(info) else { fail("the boot information block is not valid") }
 

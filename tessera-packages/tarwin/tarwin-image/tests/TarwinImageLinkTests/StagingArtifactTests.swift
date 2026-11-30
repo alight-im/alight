@@ -1,4 +1,5 @@
 import TarbootSet
+import TarwinBoot
 import TarwinImage
 import TarwinImageLink
 import TarwinImageStage
@@ -63,6 +64,49 @@ private func stagingBootSet(kernel: [UInt8]) throws -> [UInt8] {
     let kernelOnly = try packBootSetArchive([BootSetMember(path: "kernel", bytes: kernel)])
     #expect(throws: StagedBootSetRejection.missingMember("boot.json")) {
       try StagedBootSet(archive: kernelOnly, kernelImage: kernel)
+    }
+  }
+
+  /// A verified staged boot set hands the kernel the configuration tarboot
+  /// would publish: its admitted option word and selected slot verbatim, and
+  /// its debug-image security bit without disturbing the platform's other
+  /// security evidence.
+  @Test func verifiedBootSetConfigurationPopulatesTheHandoff() throws {
+    let configuration =
+      "{\"flags\":[],\"kernelOptions\":[4],\"securityVersion\":9,\"slot\":\"B\"}"
+    let fixture = try verificationBootSet(configuration: configuration)
+    let admitted = try VerifiedStagedBootSet(
+      archive: fixture.archive, kernelImage: fixture.kernel, architecture: .aarch64,
+      driverNames: [bootDriverPath])
+    var initial = emptyBootInfo()
+    initial.security = 1 | 2 | 8
+
+    let handoff = bootInfoForVerifiedStagedBootSet(initial, bootSet: admitted)
+    #expect(handoff.options == 0x10 && handoff.slot == 1 && handoff.security == (1 | 8))
+  }
+
+  /// A signed debug configuration sets the handoff's debug-image bit while
+  /// preserving the platform security evidence around it.
+  @Test func debugBootSetConfigurationSetsTheDebugHandoffBit() throws {
+    let fixture = try verificationBootSet()
+    let admitted = try VerifiedStagedBootSet(
+      archive: fixture.archive, kernelImage: fixture.kernel, architecture: .aarch64,
+      driverNames: [bootDriverPath])
+    var initial = emptyBootInfo()
+    initial.security = 1 | 8
+
+    let handoff = bootInfoForVerifiedStagedBootSet(initial, bootSet: admitted)
+    #expect(handoff.security == (1 | 2 | 8))
+  }
+
+  /// The installation's driver policy is part of staging admission: an
+  /// archive carrying a boot driver cannot be staged as a driverless set.
+  @Test func verifiedBootSetRequiresTheInstallationDriverPolicy() throws {
+    let fixture = try verificationBootSet()
+    #expect(throws: StagedBootSetRejection.self) {
+      try VerifiedStagedBootSet(
+        archive: fixture.archive, kernelImage: fixture.kernel, architecture: .aarch64,
+        driverNames: [])
     }
   }
 
