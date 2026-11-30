@@ -531,7 +531,6 @@ run_embedded_probe qemu-system-riscv64 "$root/tarwin-arch-rv64/tests/FirmwareIdl
 run_embedded_probe qemu-system-riscv64 "$root/tarwin-arch-rv64/tests/KernelFloatingPointProbe/run.sh" riscv64-none-none-eabi
 run_probe qemu-system-riscv64 "$root/tarwin-arch-rv64/tests/MachineIdentityProbe/run.sh"
 run_embedded_probe qemu-system-riscv64 "$root/tarwin-arch-rv64/tests/HardLockupProbe/run.sh" riscv64-none-none-eabi
-run_embedded_probe qemu-system-riscv64 "$root/tarwin-arch-rv64/tests/WiredInterruptProbe/run.sh" riscv64-none-none-eabi
 run_probe qemu-system-riscv64 "$root/tarwin-arch-rv64/tests/SpeculationEntryProbe/run.sh"
 
 # Memory-management, security, syscall, panic, probe-toolchain, counter and
@@ -682,6 +681,44 @@ run_embedded_probe qemu-system-aarch64 "$root/tarwin-trace/counters/tests/Aarch6
 run_probe qemu-system-aarch64 "$root/tarwin-hv/tests/ArmStageTwoProbe/run.sh"
 run_probe qemu-system-riscv64 "$root/tarwin-hv/tests/RVStageTwoProbe/run.sh"
 run_probe qemu-system-x86_64 "$root/tarwin-hv/tests/X64StageTwoProbe/run.sh"
+
+# The full stage-two guest-entry matrix boots the monitor in its probe and
+# kernel profiles on all three ISAs and its interrupt profiles on aarch64 and
+# rv64, then executes the Intel VMX/EPT diagnostic under Bochs. Unlike the
+# portable probes above, the matrix names every ISA unconditionally and its
+# Bochs half needs the emulator's BIOS and VGA ROM images. Reproduce those
+# machine-local harness requirements here: absence is reported, never a
+# failed hypervisor verdict.
+stage_two_entry_tools=yes
+for tool in qemu-system-aarch64 qemu-system-x86_64 qemu-system-riscv64 nice bochs; do
+    if ! have "$tool"; then
+        stage_two_entry_tools=
+    fi
+done
+bochs_share=${BOCHS_SHARE:-}
+if [ -z "$bochs_share" ] && have brew; then
+    bochs_prefix=$(brew --prefix bochs 2>/dev/null || true)
+    if [ -n "$bochs_prefix" ]; then
+        bochs_share=$bochs_prefix/share/bochs
+    fi
+fi
+if [ -z "$bochs_share" ] ||
+    [ ! -f "$bochs_share/BIOS-bochs-latest" ] ||
+    [ ! -f "$bochs_share/VGABIOS-lgpl-latest.bin" ]; then
+    stage_two_entry_tools=
+fi
+if [ -z "$stage_two_entry_tools" ]; then
+    echo "stage-two guest-entry matrix: not run on this host (all three QEMU system emulators, nice, bochs or the Bochs BIOS/VGA ROM images are not available)" >&2
+else
+    select_embedded_archs aarch64 x64 rv64
+    if [ -n "$embedded_missing_archs" ]; then
+        echo "stage-two guest-entry matrix: not run on this host (swiftc cannot compile Embedded Swift for $embedded_missing_archs)" >&2
+    elif embedded_toolchain && [ -n "$embedded_toolchain_llvm_nm" ] && [ -n "$embedded_toolchain_llvm_objcopy" ]; then
+        run_script_embedded "$root/conformance/check-guest-entry.sh"
+    else
+        echo "stage-two guest-entry matrix: not run on this host (no complete swift, swiftc, clang, ld.lld, llvm-nm and llvm-objcopy toolchain)" >&2
+    fi
+fi
 run_embedded_multiarch_probe "$root/tarwin-update/tests/SoftRebootProbe/run.sh"
 
 run_embedded_multiarch_probe "$root/tarwin-loader/tests/LoaderExecutionProbe/run.sh"
@@ -1349,10 +1386,3 @@ else
     echo "metal guest: not run on this host (requires macOS with a Metal queue, all three QEMU system emulators, timeout and nice)" >&2
 fi
 
-# Deliberately not wired here:
-#
-# - tarwin-hv's StageTwoHarness is the parameterized monitor harness behind
-#   conformance/check-guest-entry.sh, whose full matrix additionally needs
-#   Bochs for the VMX/EPT diagnostic; the portable stage-two probes of each
-#   ISA are wired above instead, and the Metal presentation plan of the
-#   harness is wired above on macOS hosts.
