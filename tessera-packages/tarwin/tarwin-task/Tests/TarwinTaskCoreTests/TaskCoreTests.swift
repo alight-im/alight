@@ -449,9 +449,9 @@ private func withJobTable(_ body: (inout JobTable) throws -> Void) throws {
       let releasedLocation = controller.location(of: 10)
       let thawedRank = table.reclamationRank(of: 2)
       #expect(frozeRoot)
-      #expect(childThawReleased == 0)
+      #expect(childThawReleased == .complete(released: 0))
       #expect(stillStopped == .stoppedAtUserReturn)
-      #expect(rootThawReleased == 1)
+      #expect(rootThawReleased == .complete(released: 1))
       #expect(releasedLocation == .outsideKernel)
       #expect(thawedRank == 1)
     }
@@ -582,14 +582,14 @@ private func withJobTable(_ body: (inout JobTable) throws -> Void) throws {
         releaseCalls += 1
         return false
       }
-      #expect(failedThaw == 0)
+      #expect(failedThaw == .pending(released: 0, unreleased: 1))
       #expect(controller.location(of: 10) == .stoppedAtUserReturn)
       let released = controller.thaw(1, in: &table) { thread in
         #expect(thread == 10)
         releaseCalls += 1
         return true
       }
-      #expect(released == 1)
+      #expect(released == .complete(released: 1))
       #expect(releaseCalls == 2)
       #expect(controller.location(of: 10) == .outsideKernel)
       #expect(installed)
