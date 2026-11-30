@@ -84,7 +84,7 @@ private func validCertificateSerialNumber(
   return false
 }
 
-private func validOIDContent(_ bytes: UnsafeRawBufferPointer, _ content: Range<Int>) -> Bool {
+func validOIDContent(_ bytes: UnsafeRawBufferPointer, _ content: Range<Int>) -> Bool {
   guard content.lowerBound >= 0, content.upperBound <= bytes.count, !content.isEmpty else {
     return false
   }

@@ -146,7 +146,7 @@ public func certificatePurposeAllows(
       item.tag == 0x30,
       let (oid, afterOID) = purposeElement(
         bytes, at: item.content.lowerBound, end: item.content.upperBound),
-      oid.tag == 0x06
+      oid.tag == 0x06, validOIDContent(bytes, oid.content)
     else { return false }
     var priorPosition = extensions.content.lowerBound
     while priorPosition < item.encoded.lowerBound {
@@ -154,7 +154,7 @@ public func certificatePurposeAllows(
         prior.tag == 0x30,
         let (priorOID, _) = purposeElement(
           bytes, at: prior.content.lowerBound, end: prior.content.upperBound),
-        priorOID.tag == 0x06
+        priorOID.tag == 0x06, validOIDContent(bytes, priorOID.content)
       else { return false }
       if purposeSame(bytes, oid.content, priorOID.content) { return false }
       priorPosition = afterPrior
