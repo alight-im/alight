@@ -13,6 +13,36 @@ public enum LoaderSignerClass {
   case userPlatform
 }
 
+/// Independent hashes of the TVISA input and `libtirrt` build whose finalization
+/// produced one native image. BLAKE3 digest words use the note's little-endian order.
+public struct LoaderFinalizationEvidence {
+  public let tvisaInput: BlakeCv
+  public let libtirrtBuild: BlakeCv
+
+  public init(tvisaInput: BlakeCv, libtirrtBuild: BlakeCv) {
+    self.tvisaInput = tvisaInput
+    self.libtirrtBuild = libtirrtBuild
+  }
+}
+
+func blakeCvAt(_ bytes: UnsafeRawBufferPointer, _ at: Int) -> BlakeCv {
+  let r = ELFReader(bytes: bytes)
+  return BlakeCv(
+    w0: r.u32(at), w1: r.u32(at + 4), w2: r.u32(at + 8), w3: r.u32(at + 12),
+    w4: r.u32(at + 16), w5: r.u32(at + 20), w6: r.u32(at + 24), w7: r.u32(at + 28))
+}
+
+/// Check note 6's two BLAKE3-256 hashes against independently established
+/// finalization evidence. The note carries the TVISA-input hash first and the
+/// `libtirrt` build hash second.
+public func loaderFinalizationEvidenceMatches(
+  _ bytes: UnsafeRawBufferPointer, note: Range<Int>, evidence: LoaderFinalizationEvidence
+) -> Bool {
+  guard note.count == 64, note.lowerBound >= 0, note.upperBound <= bytes.count else { return false }
+  return blakeCvAt(bytes, note.lowerBound).matches(evidence.tvisaInput)
+    && blakeCvAt(bytes, note.lowerBound + 32).matches(evidence.libtirrtBuild)
+}
+
 /// Device policy evidence needed by the §25.3 signer acceptance matrix.
 public struct LoaderSignerContext {
   public let installationKind: LoaderInstallationKind
@@ -29,18 +59,18 @@ public struct LoaderSignerContext {
 }
 
 /// Apply Tarwin §25.3's signer acceptance matrix to one native image.
-/// `profile` is note 7's first byte. `finalized` is true only when the image
-/// carries validated note-6 finalization evidence. Boot sets, probes and JIT
-/// code memory are outside this native-image admission function.
+/// `profile` is note 7's first byte. `validatedFinalization` is true only when
+/// note 6 was checked against independent finalization evidence. Boot sets,
+/// probes and JIT code memory are outside this native-image admission function.
 public func nativeImageSignerAdmission(
-  profile: UInt8, finalized: Bool, signerClass: LoaderSignerClass,
+  profile: UInt8, validatedFinalization: Bool, signerClass: LoaderSignerClass,
   context: LoaderSignerContext
 ) -> Bool {
   switch signerClass {
   case .tesseraRelease:
     return true
   case .device:
-    return finalized && context.deviceKeyIsThisDevice
+    return validatedFinalization && context.deviceKeyIsThisDevice
   case .developer:
     return context.developerMode
   case .userPlatform:
@@ -58,7 +88,8 @@ public func inspectSigningCandidateForExecution(
   trustedFeatures: UnsafeRawBufferPointer, processVScale: UInt8?,
   authorizedEntitlements: UnsafeRawBufferPointer,
   currentTrain: LoaderTrainVersion, signerClass: LoaderSignerClass,
-  signerContext: LoaderSignerContext, scratch: UnsafeMutableBufferPointer<BlakeCv>
+  signerContext: LoaderSignerContext,
+  finalizationEvidence: LoaderFinalizationEvidence?, scratch: UnsafeMutableBufferPointer<BlakeCv>
 ) -> InspectedImage? {
   guard
     let image = inspectSigningCandidateForCPU(
@@ -68,10 +99,15 @@ public func inspectSigningCandidateForExecution(
       authorizedEntitlements: authorizedEntitlements,
       currentTrain: currentTrain, scratch: scratch),
     let profile = image.notes.profile, profile.lowerBound >= 0,
-    profile.upperBound <= bytes.count, profile.count == 2,
-    nativeImageSignerAdmission(
-      profile: bytes[profile.lowerBound], finalized: image.notes.finalizer != nil,
-      signerClass: signerClass, context: signerContext)
+    profile.upperBound <= bytes.count, profile.count == 2
+  else { return nil }
+  var validatedFinalization = false
+  if let note = image.notes.finalizer, let evidence = finalizationEvidence {
+    validatedFinalization = loaderFinalizationEvidenceMatches(bytes, note: note, evidence: evidence)
+  }
+  guard nativeImageSignerAdmission(
+    profile: bytes[profile.lowerBound], validatedFinalization: validatedFinalization,
+    signerClass: signerClass, context: signerContext)
   else { return nil }
   return image
 }
