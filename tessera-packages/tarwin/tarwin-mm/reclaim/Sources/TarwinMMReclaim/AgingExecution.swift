@@ -75,12 +75,10 @@ public func executeCompressedSegmentAgingEpoch(
 }
 
 /// Execute one complete aging epoch for one memory object space and one
-/// compressed segment. Multi-segment compositions call
-/// `executeCompressedSegmentAgingEpoch` for every registered segment after
-/// the resident half; this convenience is the exact single-segment case and
-/// exists so the smallest composition cannot accidentally reorder the two
-/// halves. The returned segment report is the state later swap and compactor
-/// policy reads.
+/// compressed segment. Multi-segment compositions use `executePoolAgingEpoch`;
+/// this convenience is the exact single-segment case and exists so the
+/// smallest composition cannot accidentally reorder the two halves. The
+/// returned segment report is the state later swap and compactor policy reads.
 @discardableResult
 public func executeAgingEpoch(
   space: borrowing MemoryObjectSpace,
@@ -91,4 +89,100 @@ public func executeAgingEpoch(
   executeResidentAgingEpoch(space: space)
   return executeCompressedSegmentAgingEpoch(
     segment: &segment, segmentIndex: segmentIndex, directory: &directory)
+}
+
+/// What the compressed-pool half of one multi-segment aging epoch did. The
+/// scan is over the directory's fixed segment records, never compressed
+/// blocks: each segment's own aging then visits exactly its live blocks
+/// through their age lists. `coldestAge` is the coldest block reported by any
+/// segment aged in this epoch, or 255 when no segment aged.
+public struct PoolCompressedAgingReport: Equatable, Sendable {
+  /// Directory record slots inspected before the epoch finished or stopped.
+  /// This is bounded by the pool's fixed segment cardinality, never by the
+  /// number of compressed pages or their free slots.
+  public var recordsExamined: UInt32 = 0
+  /// Records selected because their state still denotes memory-resident
+  /// compressed storage: active, sealed or compacting. Swapped segments are
+  /// already write-out state rather than compressed memory to age.
+  public var segmentsSelected: UInt32 = 0
+  /// Selected segments whose aging epoch completed and whose absolute
+  /// accounting and coldest-age summary were republished.
+  public var segmentsAged: UInt32 = 0
+  /// Compressed logical pages held by the segments that completed aging.
+  public var compressedPagesAged: UInt64 = 0
+  /// The coldest live block age across all aged segments, 255 when none aged.
+  public var coldestAge: UInt8 = 255
+  /// A selected directory record named no live segment in the composition.
+  /// Aging cannot be rolled back, so segments already aged remain aged; the
+  /// epoch stops here because later records can no longer be trusted to form
+  /// one complete pool-wide epoch.
+  public var segmentMissing = false
+
+  public init() {}
+}
+
+/// Execute the compressed-pool half of one aging epoch across every segment
+/// whose directory state still denotes memory-resident compressed storage.
+/// Active and sealed segments are ordinary compressed memory; a compacting
+/// segment still holds blocks while the compactor empties it, so all three
+/// age. A swapped segment is already write-out state: its pages fault from
+/// swap rather than from the compressed representation, and aging its dead or
+/// empty compressed copy would manufacture coldness no swap decision may use.
+///
+/// Record order is the directory's fixed slot order. That order carries no
+/// reclamation meaning; it exists only so one epoch visits every segment
+/// exactly once without allocating a cursor. Every successful segment access
+/// performs the complete single-segment aging contract before the next record
+/// is examined, including absolute accounting and coldest-age republication.
+/// A missing segment stops the epoch as composition-invariant evidence rather
+/// than silently producing a partial epoch indistinguishable from a complete
+/// one.
+public func executeCompressedPoolAgingEpoch(
+  directory: inout CompressedPoolDirectory,
+  withPoolSegment: PoolSegmentAccess
+) -> PoolCompressedAgingReport {
+  var report = PoolCompressedAgingReport()
+  for index in 0..<directory.capacity {
+    report.recordsExamined += 1
+    guard let record = directory.slotRecord(index) else { continue }
+    switch record.state {
+    case .active, .sealed, .compacting:
+      break
+    case .free, .swapped:
+      continue
+    }
+    report.segmentsSelected += 1
+
+    var aged: CompressedSegmentAgingReport? = nil
+    let accessed = withPoolSegment(index) { segment in
+      aged = executeCompressedSegmentAgingEpoch(
+        segment: &segment, segmentIndex: index, directory: &directory)
+    }
+    guard accessed else {
+      report.segmentMissing = true
+      break
+    }
+    guard let aged else { continue }
+    report.segmentsAged += 1
+    report.compressedPagesAged += UInt64(aged.pageCount)
+    if aged.coldestAge < report.coldestAge { report.coldestAge = aged.coldestAge }
+  }
+  return report
+}
+
+/// Execute one complete aging epoch for one memory object space and the whole
+/// compressed pool. Resident pages age first, then every memory-resident
+/// compressed segment ages once and republishes the directory evidence swap
+/// victim selection reads. Keeping this ordering in one place prevents a
+/// multi-segment composition from accidentally running the resident half after
+/// some segments have already crossed the epoch boundary.
+@discardableResult
+public func executePoolAgingEpoch(
+  space: borrowing MemoryObjectSpace,
+  directory: inout CompressedPoolDirectory,
+  withPoolSegment: PoolSegmentAccess
+) -> PoolCompressedAgingReport {
+  executeResidentAgingEpoch(space: space)
+  return executeCompressedPoolAgingEpoch(
+    directory: &directory, withPoolSegment: withPoolSegment)
 }
