@@ -364,6 +364,8 @@ public struct DeepDeadlineCenter: ~Copyable {
     }
   }
 
+  // Invariant: as `rootIndex`; `index` is a live slot index, so the reads of
+  // `slots[index]` below stay inside the pinned backing.
   @_semantics("tarwin.context.any")
   private func candidate(_ domain: DeepDeadlineDomain, at now: SystemTime) -> DeepNextDeadline? {
     guard let index = rootIndex(domain) else { return nil }
