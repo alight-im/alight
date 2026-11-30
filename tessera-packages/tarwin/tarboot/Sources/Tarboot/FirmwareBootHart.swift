@@ -22,6 +22,7 @@ import TarwinBoot
     /// validated MADT/FDT inventory, not a selected subset. Only STARTED/STOPPED are final.
     public func verifiedID(in inventory: UnsafeBufferPointer<FirmwareProcessor>,
       hsmStatus: (UInt64) -> UInt64?) -> UInt64? {
+      guard inventory.count <= FirmwareProcessor.maximumCount else { return nil }
       var found = false
       for i in inventory.indices {
         let hart = inventory[i].hardwareID

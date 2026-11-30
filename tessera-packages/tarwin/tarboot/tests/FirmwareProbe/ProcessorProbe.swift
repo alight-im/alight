@@ -7,8 +7,9 @@
     @_extern(c, "tarboot_affinity_id") private func mpidr() -> UInt64
 
     func bootCPUOnly(_ ids: UnsafeBufferPointer<FirmwareProcessor>) -> Bool {
-      let v = UInt32(truncatingIfNeeded: version())
-      guard v >= 0x10000, v & 0x80000000 == 0 else { return false }
+      let rawVersion = version()
+      guard rawVersion <= UInt64(UInt32.max),
+        validTarwinPSCIVersion(UInt32(rawVersion)) else { return false }
       let bootID = mpidr() & 0xff00_ffffff
       var sawBoot = false
       for cpu in ids {

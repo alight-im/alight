@@ -43,3 +43,13 @@ public func treeSupportsEL2PSCI<S: ByteSource>(_ tree: S) -> Bool {
   }
   return found && smc && compatible
 }
+
+/// Validate the major.minor result of PSCI_VERSION. Error returns have bit
+/// 31 set. Tarwin §5.1 makes PSCI 1.1 the floor; a 1.0 conduit cannot be used
+/// for CPU_ON even if the firmware tree is otherwise well formed.
+public func validTarwinPSCIVersion(_ version: UInt32) -> Bool {
+  guard version & 0x8000_0000 == 0 else { return false }
+  let major = version >> 16
+  let minor = version & 0xffff
+  return major > 1 || (major == 1 && minor >= 1)
+}

@@ -201,6 +201,10 @@ public struct TcpConnection: ~Copyable {
   private(set) var writeShut = false
   private let timestampOffset: UInt32?, offeredShift: UInt8
   private var recent: UInt32?, recentAt: UInt64 = 0, lastAckSent: UInt32 = 0
+  /// Highest echoed send timestamp observed on an acceptable ACK (RFC 9768
+  /// Appendix A: new time can distinguish a fresh duplicate ACK from a
+  /// superseded one when the cumulative ACK number does not advance).
+  private var latestTimestampEcho: UInt32?
   private var sendShift: UInt8 = 0, receiveShift: UInt8 = 0, maxPeerWindow = 0
   /// RFC 9438 congestion law. Bytes in flight are measured in sequence space;
   /// the window is the law's segment count times the effective peer MSS.
@@ -1599,6 +1603,7 @@ public struct TcpConnection: ~Copyable {
           if mpJoin?.ackOptionBody() != nil { joinConfirmation = .proofOwed }
           if mpJoin?.outcome == .failed { mpJoinRejectPending = true }
         }
+        if let echo = p.options.timestampEcho { latestTimestampEcho = echo }
         acknowledged(f, p.options.timestampEcho, now)
         var retained: Flight?
         var fastOpenDelivered = 0
@@ -1755,6 +1760,15 @@ public struct TcpConnection: ~Copyable {
       ackPending = true
       return true
     }
+    var newlyAckedTime = false
+    if let echo = p.options.timestampEcho {
+      if let latest = latestTimestampEcho {
+        newlyAckedTime = delta(echo, latest) > 0
+      } else {
+        newlyAckedTime = true
+      }
+      if newlyAckedTime { latestTimestampEcho = echo }
+    }
     recordPeerActivity(now)
     if case .awaiting = joinConfirmation, p.ack == next {
       joinConfirmation = .confirmed
@@ -1838,14 +1852,14 @@ public struct TcpConnection: ~Copyable {
         let mss = max(1, effectiveMss - (recent == nil ? 0 : 12))
         if prague != nil {
           // RFC 9768 §3.2.2.2: decode the ACE delta once per non-superseded
-          // ACK. Timestamp freshness is not tracked here yet — feedback on
-          // pure duplicate ACKs is conservatively ignored.
+          // ACK. `newlyAckedTime` is the strict advance of the highest echoed
+          // send timestamp, the RFC's freshness tie-break when bytes do not advance.
           var ceBytes = pendingCeBytes
           pendingCeBytes = 0
           if accurate {
             let ace = aceValue(ae: p.ae, cwr: p.flags & 0x80 != 0, ece: p.flags & 0x40 != 0)
             if let delta = ecnTx.decode(
-              ace: ace, newlyAckedBytes: advance, newlyAckedTime: false, mss: mss)
+              ace: ace, newlyAckedBytes: advance, newlyAckedTime: newlyAckedTime, mss: mss)
             {
               ceBytes += Int64(delta) * Int64(mss)
             }
@@ -1861,6 +1875,22 @@ public struct TcpConnection: ~Copyable {
             rtt: srtt ?? 1_000_000_000, now: now)
         }
         dupAcks = 0
+      }
+    }
+    // RFC 9768 Appendix A: a duplicate ACK is not superseded when its
+    // timestamp echo proves that it answers newly received forward data.
+    // Decode its ACE feedback without crediting cumulative bytes a second
+    // time. Loss recovery suppresses duplicate-ACK retransmission accounting,
+    // not AccECN decoding: RFC 9768 has no recovery exemption.
+    if prague != nil, advance <= 0, accurate, newlyAckedTime {
+      let mss = max(1, effectiveMss - (recent == nil ? 0 : 12))
+      let ace = aceValue(ae: p.ae, cwr: p.flags & 0x80 != 0, ece: p.flags & 0x40 != 0)
+      if let marks = ecnTx.decode(
+        ace: ace, newlyAckedBytes: 0, newlyAckedTime: true, mss: mss), marks > 0
+      {
+        prague?.onAck(
+          ackedBytes: 0, ceBytes: Int64(marks) * Int64(mss), mss: Int64(mss),
+          srtt: (srtt ?? 1_000_000_000) / 1_000_000, roundEnd: false)
       }
     }
     if advance > 0, !flights.isEmpty {

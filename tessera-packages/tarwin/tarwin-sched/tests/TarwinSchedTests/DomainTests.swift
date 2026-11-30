@@ -280,4 +280,61 @@ final class TarwinSchedTests: XCTestCase {
     XCTAssertEqual(monitor.exit(.perCPU, at: 99), .closed(.nonMonotonicClock))
     XCTAssertFalse(monitor.enter(.perCPU, at: 100))
   }
+
+  func testDeadlineClusterLedgerAdmitsCapsReleasesAndMoves() throws {
+    var storage = [DeadlineClusterSlot](repeating: DeadlineClusterSlot(), count: 3)
+    storage.withUnsafeMutableBufferPointer { buffer in
+      var ledger = DeadlineClusterLedger(storage: buffer)
+      XCTAssertFalse(ledger.addCluster(.max, capacityPpb: 1_000_000_000))
+      XCTAssertFalse(ledger.addCluster(0, capacityPpb: 0))
+      XCTAssertTrue(ledger.addCluster(0, capacityPpb: 4_000_000_000))
+      XCTAssertFalse(ledger.addCluster(0, capacityPpb: 1_000_000_000))
+      XCTAssertTrue(ledger.addCluster(1, capacityPpb: 1_000_000_000))
+      XCTAssertTrue(ledger.addCluster(2, capacityPpb: 1_000_000_000))
+      XCTAssertFalse(ledger.addCluster(3, capacityPpb: 1_000_000_000))
+      XCTAssertEqual(ledger.usedPpb(of: 0), 0)
+      XCTAssertNil(ledger.usedPpb(of: 9))
+
+      // Four-core cluster caps at 90%: 3.6e9 of 4e9.
+      XCTAssertTrue(ledger.admit(
+        1_000_000_000, into: 0, jobUsedPpb: 0, jobLimitPpb: .max, entitled: true))
+      XCTAssertTrue(ledger.admit(
+        1_000_000_000, into: 0, jobUsedPpb: 1_000_000_000, jobLimitPpb: .max, entitled: true))
+      XCTAssertTrue(ledger.admit(
+        1_000_000_000, into: 0, jobUsedPpb: 2_000_000_000, jobLimitPpb: .max, entitled: true))
+      XCTAssertTrue(ledger.admit(
+        600_000_000, into: 0, jobUsedPpb: 0, jobLimitPpb: 600_000_000, entitled: true))
+      XCTAssertEqual(ledger.usedPpb(of: 0), 3_600_000_000)
+      XCTAssertFalse(ledger.admit(
+        1, into: 0, jobUsedPpb: 0, jobLimitPpb: .max, entitled: true))
+      XCTAssertFalse(ledger.admit(
+        100_000_000, into: 0, jobUsedPpb: 0, jobLimitPpb: .max, entitled: false))
+      XCTAssertFalse(ledger.admit(
+        100_000_000, into: 1, jobUsedPpb: 50_000_000, jobLimitPpb: 100_000_000, entitled: true))
+      XCTAssertEqual(ledger.usedPpb(of: 0), 3_600_000_000)
+      XCTAssertEqual(ledger.usedPpb(of: 1), 0)
+
+      // Exact release only; over-release fails closed.
+      XCTAssertFalse(ledger.release(3_600_000_001, from: 0))
+      XCTAssertFalse(ledger.release(0, from: 0))
+      XCTAssertTrue(ledger.release(600_000_000, from: 0))
+      XCTAssertEqual(ledger.usedPpb(of: 0), 3_000_000_000)
+
+      // Destination check precedes source debit; failure changes nothing.
+      XCTAssertTrue(ledger.admit(
+        900_000_000, into: 1, jobUsedPpb: 0, jobLimitPpb: .max, entitled: true))
+      XCTAssertFalse(ledger.move(1_000_000_000, from: 0, to: 1))
+      XCTAssertEqual(ledger.usedPpb(of: 0), 3_000_000_000)
+      XCTAssertEqual(ledger.usedPpb(of: 1), 900_000_000)
+      XCTAssertFalse(ledger.move(1_000_000_000, from: 0, to: 9))
+      XCTAssertTrue(ledger.move(100_000_000, from: 0, to: 2))
+      XCTAssertEqual(ledger.usedPpb(of: 0), 2_900_000_000)
+      XCTAssertEqual(ledger.usedPpb(of: 1), 900_000_000)
+      XCTAssertEqual(ledger.usedPpb(of: 2), 100_000_000)
+      // Same-cluster move validates the reservation without changing totals.
+      XCTAssertTrue(ledger.move(2_900_000_000, from: 0, to: 0))
+      XCTAssertFalse(ledger.move(2_900_000_001, from: 0, to: 0))
+      XCTAssertEqual(ledger.usedPpb(of: 0), 2_900_000_000)
+    }
+  }
 }
