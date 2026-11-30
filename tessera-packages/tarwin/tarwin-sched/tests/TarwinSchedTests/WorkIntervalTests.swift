@@ -2,14 +2,15 @@ import TarwinSched
 import XCTest
 
 final class WorkIntervalTests: XCTestCase {
-  func testIdleEntryMustFitPredictionButNotWakeTolerance() {
+  func testIdleEntryPlusExitLatencyAndPredictionGateSelection() {
     let states = [
-      IdleState(power: 2, entryLatency: 1, exitLatency: 25, targetResidency: 0),
+      IdleState(power: 2, entryLatency: 1, exitLatency: 19, targetResidency: 0),
       IdleState(power: 1, entryLatency: 80, exitLatency: 20, targetResidency: 0),
     ]
     states.withUnsafeBufferPointer {
-      XCTAssertEqual(selectIdleState($0, predictedIdleNS: 100, wakeLatencyToleranceNS: 20), 1)
-      XCTAssertNil(selectIdleState($0, predictedIdleNS: 50, wakeLatencyToleranceNS: 20))
+      XCTAssertEqual(selectIdleState($0, predictedIdleNS: 100, wakeLatencyToleranceNS: 100), 1)
+      XCTAssertEqual(selectIdleState($0, predictedIdleNS: 50, wakeLatencyToleranceNS: 100), 0)
+      XCTAssertEqual(selectIdleState($0, predictedIdleNS: 100, wakeLatencyToleranceNS: 20), 0)
       XCTAssertNil(selectIdleState($0, predictedIdleNS: 100, wakeLatencyToleranceNS: 19))
     }
   }
@@ -20,7 +21,7 @@ final class WorkIntervalTests: XCTestCase {
       IdleState(power: 1, entryLatency: 20, exitLatency: 5, targetResidency: 0),
     ]
     states.withUnsafeBufferPointer {
-      XCTAssertEqual(selectIdleState($0, predictedIdleNS: 100, wakeLatencyToleranceNS: 10), 1)
+      XCTAssertEqual(selectIdleState($0, predictedIdleNS: 100, wakeLatencyToleranceNS: 25), 1)
     }
   }
 

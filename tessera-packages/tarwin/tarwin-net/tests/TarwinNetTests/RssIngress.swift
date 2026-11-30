@@ -77,9 +77,28 @@ final class RssIngressTests: XCTestCase {
     XCTAssertNil(ingress.dequeue())
   }
 
+  func testIndirectionTableSupportsNonPowerOfTwoQueueCount() {
+    // Four low-bit slots feeding three hardware queues. The table is the
+    // hardware indirection fact; the hash supplies only the slot index.
+    let table = [0, 1, 2, 0]
+    var ingress = RssIngress(key: key, queueCount: 3, indirection: table)!
+    let sourcePort: UInt16 = 6000
+    let frame = udpFrame(sourcePort: sourcePort, payload: [7])
+    let hash = key.hash(
+      source: peer, destination: local, sourcePort: sourcePort, destinationPort: 5000)!
+    let expected = table[Int(hash & UInt32(table.count - 1))]
+    XCTAssertTrue(ingress.enqueue(frame, arrivalQueue: (expected + 1) % 3))
+    let out = ingress.dequeue()
+    XCTAssertEqual(out?.steeringQueue, expected)
+    XCTAssertEqual(out?.bytes.last, 7)
+  }
+
   func testRejectsInvalidShape() {
     XCTAssertNil(RssIngress(key: key, queueCount: 0))
     XCTAssertNil(RssIngress(key: key, queueCount: 3))
+    XCTAssertNil(RssIngress(key: key, queueCount: 3, indirection: []))
+    XCTAssertNil(RssIngress(key: key, queueCount: 3, indirection: [0, 1, 2]))
+    XCTAssertNil(RssIngress(key: key, queueCount: 3, indirection: [0, 1, 3, 0]))
     XCTAssertNil(RssIngress(queueCount: 2))
     var ingress = RssIngress(key: key, queueCount: 2)!
     XCTAssertFalse(ingress.enqueue([1, 2, 3], arrivalQueue: 2))

@@ -148,9 +148,17 @@ final class NetInterfaceTests: XCTestCase {
       index: 1, kind: .hardware, hardwareAddress: mac, mtuRange: 68...9000,
       queueCount: 2)!
     XCTAssertNil(unkeyed.rssIngress())
+    let threeQueue = NetInterface(
+      index: 1, kind: .hardware, hardwareAddress: mac, mtuRange: 68...9000,
+      queueCount: 3, rssKey: key, rssIndirection: [0, 1, 2, 0])!
+    XCTAssertEqual(threeQueue.rssIngress()?.queueCount, 3)
     XCTAssertNil(
       NetInterface(
         index: 0, kind: .loopback, mtuRange: 68...65535, queueCount: 0, rssKey: key))
+    XCTAssertNil(
+      NetInterface(
+        index: 0, kind: .loopback, mtuRange: 68...65535, queueCount: 0,
+        rssIndirection: [0]))
   }
 
   func testOffloadBits() {

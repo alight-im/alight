@@ -26,6 +26,19 @@ final class SchedulerHeartTests: XCTestCase {
     XCTAssertEqual(heart.migrationSnapshot(2, now: 1)?.thread, 2)
   }
 
+  func testReadyMigrationCandidateSkipsThermallyRestrictedWork() throws {
+    let machine = Machine()
+    var heart = SchedulerHeart(now: 0, identity: 1, machine: machine)
+    XCTAssertTrue(heart.create(id: 1, qos: SchedClass.background))
+    XCTAssertTrue(heart.create(id: 2, qos: SchedClass.background))
+    XCTAssertEqual(heart.wake(1, now: 0), .leftIdle(to: 1))
+    XCTAssertEqual(heart.wake(2, now: 0), .unchanged(thread: 1))
+    XCTAssertEqual(heart.applyThermalThrottlePolicy(
+      ThermalThrottlePolicy(windowNS: 100, backgroundCapPpb: 0), now: 10),
+      .enteredIdle(from: 1))
+    XCTAssertNil(heart.readyMigrationCandidate(now: 10))
+  }
+
   func testWorkIntervalBoostIsIndependentAndMigratesWithReadyThread() throws {
     let machine = Machine()
     var heart = SchedulerHeart(now: 0, identity: 1, machine: machine)
