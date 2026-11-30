@@ -11,11 +11,22 @@ import Testing
 
 @Test func cacheAttributeEncodingsAreSpecExact() {
   // MM-050: MAIR byte order is index-major little-endian; normal WB 0xff in
-  // byte 0, normal-NC 0x44 byte 2, device-nGnRnE 0x00 byte 1, device-nGnRE
-  // 0x04 byte 3.
-  #expect(armCacheMair == 0x0000_0000_0444_00ff)
+  // byte 0, device-nGnRE 0x04 in byte 1 (device memory per the MMIO rule),
+  // normal-NC 0x44 in bytes 2 and 3. Write-combining has no architected arm64
+  // memory type: normal non-cacheable is the weakest normal type, so
+  // write-combining (index 2) and uncached (index 3) share the type but keep
+  // separate indices so exact leaf comparison still sees the policy change.
+  #expect(armCacheMair == 0x0000_0000_4444_04ff)
   #expect(armCacheAttrIndex(.writeBack) == 0)
+  #expect(armCacheAttrIndex(.device) == 1)
   #expect(armCacheAttrIndex(.writeCombining) == 2)
+  #expect(armCacheAttrIndex(.uncached) == 3)
+  // MAIR index 4 is the architected tagged write-back type 0xf0, programmed
+  // only once machine-wide FEAT_MTE2 is proved; the untagged MAIR never
+  // carries it.
+  #expect(armTaggedCacheMair == 0x0000_00f0_4444_04ff)
+  #expect(armTaggedMemoryAttrIndex == 4)
+  #expect(armCacheMair & 0xf0_0000_0000 == 0)
   // MM-050 x64: PAT entry 0 WB (reset), 6 reprogrammed WC, 3 UC reset.
   #expect(x64CachePat == 0x0001_0506_0007_0406)
   #expect(x64CacheLeafBits(.writeBack) == 0)

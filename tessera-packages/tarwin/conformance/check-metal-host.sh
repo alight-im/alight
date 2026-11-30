@@ -14,13 +14,17 @@ if [ "$(uname -s)" != Darwin ]; then
   echo "hosted Metal presentation validation requires macOS; not run on $(uname -s)" >&2
   exit 2
 fi
+command -v nice >/dev/null 2>&1 || {
+  echo "nice is required for shared build machines" >&2
+  exit 2
+}
 build=$(mktemp -d)
 trap 'rm -rf "$build"' EXIT
 trap 'exit 1' INT TERM
-tarwin_conformance_swiftq swift build -j 2 --package-path "$here/metal-integration" --scratch-path "$build" --product metal-present-check
+nice -n 10 tarwin_conformance_swiftq swift build -j 2 --package-path "$here/metal-integration" --scratch-path "$build" --product metal-present-check
 checker=$(tarwin_conformance_swiftq swift build --package-path "$here/metal-integration" --scratch-path "$build" --show-bin-path)/metal-present-check
 log="$build/hosted.log"
-if ! "$checker" >"$build/hosted.out" 2>"$log"; then
+if ! nice -n 10 "$checker" >"$build/hosted.out" 2>"$log"; then
   cat "$log" >&2
   echo "hosted Metal presentation check failed" >&2
   exit 1

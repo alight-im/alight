@@ -14,6 +14,17 @@
 # 2 when the compiler, OpenSSL, tools or tree prevented a verdict.
 set -euo pipefail
 
+# Every assembly and evaluation is a child of this script, so lowering the
+# script's own priority lowers all of them on a shared build machine.
+if [ "${TARWIN_W0_CHECK_NICED:-}" != 1 ]; then
+    if ! command -v nice >/dev/null 2>&1; then
+        echo "check-w0-boundaries.sh: nice is required" >&2
+        exit 2
+    fi
+    export TARWIN_W0_CHECK_NICED=1
+    exec nice -n 10 bash "$0" "$@"
+fi
+
 here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 usage="usage: check-w0-boundaries.sh <work directory> [aarch64|x64|rv64]..."
 output=${1:?$usage}
