@@ -822,6 +822,21 @@ final class NetWorkerDatagramTests: XCTestCase {
     XCTAssertEqual(received(offloaded, 42), [[1, 2, 3]])
   }
 
+  func testWorkerPingEmitsAndDrains() {
+    let worker = makeWorker()
+    let sequence = worker.ping(
+      source: [10, 0, 0, 1], destination: [10, 0, 0, 2], at: 1_000)
+    XCTAssertNotNil(sequence)
+    let egress = worker.drainDriver()
+    XCTAssertEqual(egress.count, 1)
+    XCTAssertEqual(egress[0].bytes[20], 8)  // echo request
+    // No completion yet; timeout sweep surfaces through the worker drain.
+    XCTAssertEqual(worker.drainPingResults(at: 2_000), [])
+    XCTAssertEqual(
+      worker.drainPingResults(at: 1_000 + 3_000_000_000),
+      [.timeout(sequence: sequence!)])
+  }
+
   func testOversizedDatagramSoftwareSplitsWithoutOffload() {
     let worker = makeWorker()
     _ = worker.createEndpoint(koid: 45)
