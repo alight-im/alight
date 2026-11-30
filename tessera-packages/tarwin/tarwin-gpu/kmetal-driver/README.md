@@ -21,9 +21,10 @@ KMetal's API and `MTL4Driver` protocols are stated in `kios/KMetal`.
   advance only on exact completion or failure (section 22.9), serial
   presentation queues with work-interval deadlines and separate GPU
   completion and compositor release (sections 22.8 and 22.9), verified
-  device-program admission (sections 22.5, 22.7 and 22.11), explicit video
-  session admission (sections 22.6 and 22.11), performance counters as
-  device resources and ordered logging control (section 22.10).
+  device-program admission (sections 22.5, 22.7 and 22.11), pipeline
+  admission over those programs (sections 22.5, 22.6 and 22.7), explicit
+  video session admission (sections 22.6 and 22.11), performance counters
+  as device resources and ordered logging control (section 22.10).
   API-visible state is validated before anything is encoded (section 22.5).
   The target has no dependencies, allocates nothing after setup and compiles
   for Embedded Swift. It also holds the driver's allocator of a GPU address
@@ -34,7 +35,7 @@ KMetal's API and `MTL4Driver` protocols are stated in `kios/KMetal`.
   with the profile's exact uncompressed linear BGRA8 source texture admitted
   before publication.
 
-Pipelines, compute and capture are not implemented here, and no KMetal
+Compute dispatch and capture are not implemented here, and no KMetal
 family in `kios/KMetal` uses these modules yet: KMetal has no
 `tessera.tvgpu` family, so nothing here has run beneath KMetal's
 `MTL4Driver`.
@@ -98,6 +99,31 @@ the binary. The table records admission only; verification, compilation and
 pipeline or dispatch construction remain the loader and family backend's
 work. Tests: `KMetalProgramTests`; scale evidence:
 `KMetalProgramScaleBenchmarkTests`.
+
+## Pipelines
+
+`KMetalPipelineTable` is the driver-side admission boundary for pipelines
+(Tarwin.md sections 22.5, 22.6 and 22.7). A pipeline exists only as
+validated programs of the same live context plus the nonzero family-private
+token of its validated immutable state; the driver holds no compiler, so
+construction, linking and fixed-function validation remain the loader and
+family backend's work. A compute pipeline binds exactly one admitted
+compute program; a render pipeline binds up to four admitted render
+programs. Every constituent program must carry the operation class of the
+pipeline's kind, which the context must hold, and every one must have been
+admitted for the same single engine. Admission holds each program for the
+pipeline's whole life, so closing the client's program reference cannot
+release memory the pipeline still executes, and the stage facts the
+pipeline captured — binary extent, digest and debug-information fact —
+stay exact however the client's references change. A refusal holds nothing:
+programs already counted are released before the failure answers. Every
+use resolves the generation ticket again against the live context and
+epoch. Closing ends the client reference at once while the slot and its
+program holds drain behind submitted uses and the family/platform's
+evidence that the device translation of the pipeline state is gone, so a
+stale or reused generation cannot admit new work and program memory is not
+reused while the device may still fetch it. Tests: `KMetalPipelineTests`;
+scale evidence: `KMetalPipelineScaleBenchmarkTests`.
 
 ## Video sessions
 
