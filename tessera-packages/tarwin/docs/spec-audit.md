@@ -1,4 +1,100 @@
 # Tarwin specification audit
+Round 128, first increment, at 16778: fold the Tarwin-affecting landed
+changes of 16750 to 16778. They are 16751 (boot-set composition in
+tarwin-image: `tarwin-image-compose` packs the complete TIRA member set
+through tarboot's producer only when the archive inventory and every
+native-image role independently verify, sorts members into
+input-order-independent bytes and refuses any unsigned native image by
+default so a production artifact cannot miss its hybrid signature proof,
+with `--allow-unsigned` as the explicit bring-up exception and the detached
+TSG1 signature, chain enrollment and signer policy remaining separate
+release steps; sections 6 and 33), 16753 (hosted `trace.per-cpu-events`
+conformance: per-processor ring identity, disabled classes evaluating
+nothing, exact publication and decode of all nine kernel event classes,
+wrong-class, unencodable and unknown-processor refusals, reentered-emission
+loss accounting, complete ordered concurrent exchange with exact loss
+counts, and full-ring and impossible-tail loss without overwrite; sections
+28 and 34), 16754 (platform firmware device properties:
+`acpiDeviceProperties` decodes the Device Properties pairs of ACPI `_DSD`
+into ordered typed values, keeping key bytes and namespace references exact
+while leaving other well-formed device-data UUIDs to their owners; section
+19), 16756 (interrupt-safe wait queues and completions, recorded centrally
+as SY-041: admission, excluded admission, cancellation, FIFO wake and
+queued-cardinality reads mask interrupts before taking the queue gate and
+restore the exact caller token only after the gate is released, closing the
+same-CPU spin deadlock shape in which a device interrupt completes a
+completion or wakes a condition while its interrupted victim holds the
+gate, while `isComplete` needs no mask because it reads one atomic word and
+never takes the gate; section 15), 16759 (virtual-backing identities gain a
+typed storage namespace so resident frames, compressed blocks, swap
+generations and pager leases cannot collide when their numeric identifiers
+coincide, legacy integer identities remain source-compatible in their own
+namespace, and every key field mixes into the fixed backing-chain buckets;
+section 13), 16762 (an rv64 wired-interrupt probe booting on the QEMU
+machine and exercising architectural wired interrupt delivery through the
+supervisor interrupt path end to end; sections 5 and 34), 16765 (the x64
+FRED entry probe wired into `platform-tests.sh`: the architectural event
+entry path beside the legacy interrupt path is booted on QEMU and the ERETU
+user round trip verified, with a simulator lacking FRED reported as
+host-tool absence rather than kernel failure; sections 5 and 34), 16767
+(tarboot evicting firmware global x64 translations at the kernel-control
+boundary: CR4.PGE is clear at the boundary because clearing it is what
+evicts the firmware's global translations, so no firmware address-layering
+survives into the kernel's own tables; section 6), 16768 (SMMUv3 stream
+identification discovered through the ACPI IORT: `firmwareIortSmmuv3` reads
+a checksum-valid complete IORT and answers, for each root-complex device,
+the stream identifiers and offsets the architecture gives it on machines
+without a device tree, complementing the existing device-tree half of the
+SMMUv3 backend; section 19), 16771 (the usb-video driver reading and
+setting the scanning mode, iris and roll of the camera terminal and the
+automatic hue mode and digital multiplier of the processing unit, each by
+its class selector and bmControls bit with the ranges, steps and initial
+values the device gives, the signed roll exercised both ways and every
+control through bring-up and setting against the simulated camera; section
+19), 16772 (the x64 wakeup mailbox bound into early-boot composition,
+recorded centrally as BO-115: publication over the ACPI
+multiprocessor-wakeup transport requires the mailbox artifact admitted
+through the immutable handoff before any publication write, rediscovered at
+the point of use through the immutable RSDP root, with absent-handoff-root,
+absent-firmware-record and unchanged discovery and binding failure evidence
+kept exact and the INIT-SIPI-SIPI transport never taxed with mailbox
+evidence; section 6), 16774 (the section 6 boot matrix wired into the host
+suites registry with chain, probe and scenario check scripts, so
+`tarwin-host-suites` binds boot-chain evidence by owning package and
+filtered target rather than folklore invocation; section 34), 16775 (KMetal
+compute dispatch in the kernel-facing driver: dispatch commands record both
+thread-space forms exactly — `dispatchThreads` keeps its exact non-uniform
+grid and rounded-up threadgroup count, `dispatchThreadgroups` keeps its
+exact threadgroup grid — the context class admission keeps a compute-only
+context free of render authority, and indirect dispatch and capture remain
+explicitly unimplemented; section 22), and 16777 (isolated-core scheduling
+composed in the kernel scheduler: a core described as isolated carries its
+sibling run queues attached to one `SchedulerIsolatedCore`, isolation is
+refused for a core with more hardware threads than one isolated core can
+carry or a sibling queue that is not idle, and the SMP scheduling probe
+drives the evacuation and admission scenarios on the composition; section
+12).
+
+Sequence 16769 is power-ports test-directory letter-case normalization with
+no behavior change. Sequence 16773 is this audit's own previous landing and
+has no implementation change.
+
+Sequences 16750, 16752, 16755, 16757, 16758, 16761, 16766, 16770, 16776 and
+16778 are KiOS work with no Tarwin implementation change in their landed
+paths. Sequence 16763 is release and CI automation. Sequence 16760 is
+version-control infrastructure and 16764 shared-library tooling with no
+Tarwin implementation change. Sequences from 16779 remain unaudited. Run
+here: nothing; every fold is read-only source evidence. No status word
+changed. No specification text changed; the implementation-decision repair
+is recorded below.
+
+Decision-log integrity repaired in this increment: SY-041 is copied from
+its package row. BO-115 is recast as a table row from the tarwin-boot
+bullet with its reason stated from the immutable-handoff and
+startup-transport evidence contract. The tarwin-time TS numbering collision
+recorded in round 122 and distinct colliding identifiers AR-045, RC-014,
+SY-001 and SY-028 still require implementer renumbering.
+
 Round 127, second increment, at 16749: fold the Tarwin-affecting landed
 changes of 16680 to 16749. They are 16680 (revocation-edge corruption
 evidence: the exact coordinator now has focused proof that a missing routed
