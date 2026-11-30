@@ -1,4 +1,101 @@
 # Tarwin specification audit
+Round 129, first increment, at 16799: fold the Tarwin-affecting landed
+changes of 16779 to 16799. They are 16779 (the debugger stop escalated to
+the non-maskable signal, recorded centrally as OB-113: `stopAll` gives the
+maskable signal the composition's first budget, then interrupts once
+through `force` every processor whose state word is still untouched and
+waits the second budget, a processor answering neither fails the whole stop
+and withdraws it so there is no partly stopped machine, and entry into
+`hold` is one compare-and-exchange whose top-bit span keeps a racing
+non-maskable entry from counting the processor twice or overwriting the
+interrupted registers the first entry copies; section 28), 16780 (usb-net
+checking NCM frame check sequences: sent blocks can carry the 802.3 CRC-32
+with short frames padded before the check as 802.3 requires and the NDP
+signature saying so, a received frame whose check fails is dropped without
+condemning the rest of its block, and a function with the CRC-mode control
+is asked for the same mode while its data interface is idle; section 21),
+16781 (hosted block multi-queue loopback evidence: one ring pair and one
+worker per hardware queue over a shared image, a queue saturated to its
+depth never holding back another queue's issue or completion, each ring's
+wire records carrying their own queue field, a completion offered to the
+wrong queue's `finish` refused with the operation kept in flight, and a
+driver restart replaying each in-flight operation on the queue its command
+names under the new epoch with stale-epoch completions of either queue
+refused; sections 20 and 34), 16782 (the hosted IOMMU as a production
+`DmaTranslation` unit: one translation unit the kernel's DMA path drives
+exactly as it drives an SMMUv3, a VT-d unit, an AMD-Vi unit or a RISC-V
+IOMMU, its tables inside the hosted machine model rather than published
+table memory of its own, a write-only page encoding so `mapPage` installs
+exactly the access it is given and never widens a device-write page into a
+readable one, and kernel-chosen identifiers the machine's interrupt
+remapping already uses, with a requester's every access the unit's
+no-domain refusal before `activate` as a blocked stream's is on hardware;
+section 19), 16783 (the x64 FRED entry probe extended to external
+interrupt returns: a nested kernel external interrupt returned by ERETS
+and a user external interrupt returned by ERETU proven on QEMU beside the
+ring-3 SYSCALL delivered through FRED; sections 5 and 34), 16786 (the NVMe
+simulation corrected to honour the queue entry sizes the driver programs:
+the simulated controller decodes its submission and completion strides
+from the controller-configuration value the driver writes rather than
+assuming 64-byte submission and 16-byte completion entries, so a driver
+programming wrong sizes can no longer pass against a hard-coded model;
+section 20), 16787 (hosted multicast endpoint control completed: UDP
+multicast membership endpoint-local and policy-mediated with a denied join
+never reaching `setsockopt`, joining a held membership or leaving an
+absent one idempotent, protocol-independent numeric interface indexes with
+an IPv6 group's RFC 4007 zone supplying its index, IPv4 multicast exactly
+224/4 and IPv6 multicast ff00::/8, only 255.255.255.255 limited broadcast,
+and the MulticastTtl and MulticastLoop endpoint controls — hop limit
+default 1 with zero valid, sender-copy loopback default on — plus the
+hosted numeric output-interface selection that places host multicast
+egress without interface-name lookups; section 21), 16788 (the aarch64
+system-call entry probe proving vector state: eret into EL0, svc #0 and a
+nonzero immediate on the real vector entry, exact scalar and vector frame
+capture and exact user-context restoration across a kernel-side
+floating-point bracket that uses the whole vector lane, on QEMU's virt
+machine; sections 5 and 34), 16790 (TLS memory initialization exercised in
+the loader execution probe: the signed fixture's PT_TLS template
+describing file and zero-filled TLS storage staged by the real loader on
+x64 and rv64, the TLS record in the loader-record directory and the TLS
+slot receiving the initial layout's signed TP-relative symbol offset;
+sections 7 and 34), 16793 (the rv64 wired-interrupt probe wired into
+`platform-tests.sh`: the architectural wired interrupt delivery boot of
+16762 now runs in the platform matrix beside the other rv64 embedded
+probes; sections 5 and 34), 16794 (the hosted network endpoint's
+per-datagram receive allocation removed: fixed ancillary-data room for one
+datagram receive kept inline in the endpoint, eight-byte-aligned for the
+control header, so receiving a datagram no longer allocates; section 21),
+16798 (virtio discard propagated through the boot guest: the guest
+virtio-blk driver negotiates the discard feature and supplies range
+records from its own memory, TRFS's format-time whole-volume discard and
+the per-boot swap-extent discard reach the device as exact discards the
+driver must complete across the three-boot encrypted-volume script on
+x64, aarch64 and rv64, and a discard grants the driver nothing, is never
+sent to a device that does not state the command, and its failure changes
+nothing; section 20), and 16799 (served train mirrors validated as devices
+fetch them: `validateTrainMirror` authenticates the package end to end,
+then fetches every object of every edition from the mirror exactly as a
+device fetches it — the same request shape, the same response rules and
+the same `HttpTrainSource` transport the update service composes — and
+byte-compares every delivered byte against the authenticated extraction,
+so a mirror serving one wrong, missing or additional byte fails the check
+before release automation treats the upload as published; sections 29 and
+33).
+
+Sequences 16784, 16785, 16789, 16795, 16796 and 16797 are KiOS work with
+no Tarwin implementation change in their landed paths. Sequence 16791 is
+mirror and release documentation infrastructure with no Tarwin
+implementation change. Sequence 16792 is this audit's own previous landing
+and has no implementation change. Sequences from 16800 remain unaudited.
+Run here: nothing; every fold is read-only source evidence. No status word
+changed. No specification text changed; the implementation-decision repair
+is recorded below.
+
+Decision-log integrity repaired in this increment: OB-113 is copied from
+its package row. The tarwin-time TS numbering collision recorded in round
+122 and distinct colliding identifiers AR-045, RC-014, SY-001 and SY-028
+still require implementer renumbering.
+
 Round 128, first increment, at 16778: fold the Tarwin-affecting landed
 changes of 16750 to 16778. They are 16751 (boot-set composition in
 tarwin-image: `tarwin-image-compose` packs the complete TIRA member set
