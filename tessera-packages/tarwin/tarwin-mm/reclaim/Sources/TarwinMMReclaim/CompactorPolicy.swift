@@ -63,6 +63,28 @@ public func planCompactorPass(
   return .idle
 }
 
+/// What the compactor works on this pass when the pool directory is the
+/// ownership evidence it already maintains. Unlike the caller-candidate form
+/// above, this is pool-wide: the directory's codec-specific aging summary
+/// names the coldest segment that still holds reclaim-path LZ4 storage, so
+/// the compactor never probes every segment merely to find background work.
+public func planCompactorPass(
+  directory: borrowing CompressedPoolDirectory,
+  thresholds: ColdnessThresholds
+) -> CompactorWork {
+  let budget = compactorPassBudget()
+  if let segment = directory.pickRecompressionVictim(thresholds: thresholds) {
+    return .recompress(segment: segment, blocks: budget)
+  }
+  if let victim = directory.pickCompactionVictim(),
+    let record = directory.record(victim),
+    segmentUtilization(record) <= 128
+  {
+    return .compact(victim: victim, blocks: budget)
+  }
+  return .idle
+}
+
 /// The fragmentation measure of the whole pool, in parts per 256 of storage
 /// that compaction could recover: for every segment, what sealing its
 /// scattered live bytes into the fullest possible packing would free,
