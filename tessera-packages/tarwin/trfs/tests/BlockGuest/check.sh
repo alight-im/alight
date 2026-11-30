@@ -8,8 +8,17 @@
 # and write more, mount and check), with the device discarding the unused
 # volume and each boot's swap extent. The disk is searched for plaintext
 # after each. A fourth boot, on a volume stored in
-# the clear, is the control: there the search has to find it. A missing QEMU
-# fails the check. QEMU_SYSTEM_X86_64, QEMU_SYSTEM_AARCH64 and
+# the clear, is the control: there the search has to find it. The fifth pair
+# of boots is the power-loss check on a fresh disk: the writer formats an
+# encrypted volume, announces ready, and writes one numbered page per
+# transaction, acknowledging each on the serial line only once its anchor is
+# durable; the script kills the virtual machine with SIGKILL after a random
+# delay, boots the verifier on the same disk and requires the recovered
+# stream to be a whole, intact prefix covering every acknowledged write.
+# Writes QEMU never issued are lost exactly as a device's unflushed writes
+# are; writes it had issued survive in the host's pages, so a lost
+# acknowledged write is a defect in the volume's ordering, not in the model.
+# A missing QEMU fails the check. QEMU_SYSTEM_X86_64, QEMU_SYSTEM_AARCH64 and
 # QEMU_SYSTEM_RISCV64 name other emulator commands.
 set -eu
 d=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
@@ -110,6 +119,63 @@ boot() {
     exit 1
   fi
 }
+# Power loss of a live machine: the writer boots on a fresh disk, the script
+# kills it with SIGKILL inside a random window after it announces ready, and
+# the verifier boots on the same disk. The serial log's acknowledgements are
+# the durability contract: each one names a write whose anchor was durable
+# before the machine died.
+powercut() {
+  target=$1
+  shift
+  disk="$out/$target/crash.img"
+  console5="$out/$target/console5"
+  dd if=/dev/zero of="$disk" bs=1048576 count=32 2>/dev/null
+  printf "\\005" | dd of="$disk" bs=1 count=1 conv=notrunc 2>/dev/null
+  # No timeout wrapper: the script owns this machine's lifetime exactly, and
+  # SIGKILL must reach the emulator, not a supervising process.
+  "$@" -display none -monitor none -serial stdio \
+    -global virtio-mmio.force-legacy=false \
+    -drive "file=$disk,if=none,format=raw,id=disk,discard=unmap" \
+    -device virtio-blk-device,drive=disk,discard_granularity=4096 \
+    -kernel "$out/$target/guest.elf" \
+    >"$console5" 2>&1 &
+  pid=$!
+  waited=0
+  while ! grep -q "BLOCKGUEST READY" "$console5" 2>/dev/null; do
+    waited=$((waited + 1))
+    if [ "$waited" -gt 600 ] || ! kill -0 "$pid" 2>/dev/null; then
+      echo "$target: the power-loss writer never became ready" >&2
+      cat "$console5" >&2
+      kill -9 "$pid" 2>/dev/null || true
+      exit 1
+    fi
+    sleep 0.1
+  done
+  ms=$((1200 + RANDOM % 1500))
+  sleep "$(printf '%d.%03d' $((ms / 1000)) $((ms % 1000)))"
+  kill -9 "$pid" 2>/dev/null || true
+  wait "$pid" 2>/dev/null || true
+  boot "$target" "$disk" 6 "$@"
+  acked=$(grep -c '^ACK ' "$console5" || true)
+  stream=$(sed -n 's/^STREAM \([0-9a-f]\{16\}\).*/\1/p' "$out/$target/console" | head -n 1)
+  if [ -z "$stream" ]; then
+    echo "$target: the power-loss verifier reported no stream" >&2
+    cat "$out/$target/console" >&2
+    exit 1
+  fi
+  present=$((16#$stream))
+  if [ "$acked" -lt 1 ]; then
+    echo "$target: the writer acknowledged nothing before the kill" >&2
+    cat "$console5" >&2
+    exit 1
+  fi
+  if [ "$present" -lt "$acked" ]; then
+    echo "$target: power loss lost durable writes: $acked acknowledged, $present present" >&2
+    exit 1
+  fi
+  echo "$target: power loss after $ms ms: $acked writes acknowledged mid-stream, $present pages recovered whole"
+}
+
 run() {
   target=$1
   shift
@@ -136,6 +202,7 @@ run() {
     echo "$target: the control volume left no plaintext, so the search proves nothing" >&2
     exit 1
   fi
+  powercut "$target" "$@"
   echo "$target: three boots mounted, discarded, wrote and swapped on an encrypted volume through the block driver; the disk holds no plaintext"
 }
 build x86_64-unknown-none-elf x86_64-unknown-none-elf
