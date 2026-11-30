@@ -192,6 +192,10 @@ final class ELFTests: XCTestCase {
     gpu.bytes[3000..<3008] = [84, 71, 80, 85, 26, 11, 1, 0]
     try setID(&gpu)
     XCTAssertNotNil(inspect(gpu))
+    var wrongRevision = gpu
+    wrongRevision.bytes[3007] = 1
+    try setID(&wrongRevision)
+    XCTAssertNil(inspect(wrongRevision))
     gpu.put(1, at: 3008, width: 4)
     try setID(&gpu)
     XCTAssertNil(inspect(gpu))
