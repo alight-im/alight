@@ -34,12 +34,39 @@ let imageOffset: UInt64 = 0xffff_8000_0000_0000
 let directMapOffset: UInt64 = 0xffff_9000_0000_0000
 let aliasBase: UInt64 = 0xffff_a000_0000_0000
 
+#if RV64_SV57_PROBE
+// The five-level form must prove an address Sv48 cannot name. This low-half
+// Sv57 address has a nonzero index at every walk level, so its translation
+// cannot accidentally pass through a mostly-zero root spine.
+let translationSv57 = true
+let userVA: UInt64 = 0x0001_2345_6789_a000
+#else
+let translationSv57 = false
+let userVA: UInt64 = 0x1_0000_0000
+#endif
+let userLeafTablePage: UInt64 = translationSv57 ? 4 : 3
+
+/// satp for one finished user root in the translation regime this image runs.
+func satpForRoot(rootPhysical: UInt64, asid: UInt16) -> UInt64? {
+  translationSv57
+    ? Rv64Satp.sv57(rootPhysical: rootPhysical, asid: asid)
+    : Rv64Satp.sv48(rootPhysical: rootPhysical, asid: asid)
+}
+
+/// Direct-map address of the final-level entry translating `userVA` in
+/// `root`. The first insertion allocates one table chain in allocation order,
+/// so the final table is page 3 of an Sv48 root and page 4 of an Sv57 root.
+func userLeafEntry(_ root: UInt64) -> UInt64 {
+  directMapOffset + root + userLeafTablePage * 4096
+    + rvWalkIndex(userVA, levelFromLeaf: 0, sv57: translationSv57) * 8
+}
+
 // run.sh gives the machine 2 GiB of RAM from 0x8000_0000. The image is in
 // the first 16 MiB; the tables the direct map must not cover follow it. The
 // direct map runs from 32 MiB into RAM to its end: 2 MiB leaves up to
 // 0xc000_0000, then one 1 GiB leaf.
 let kernelTables: UInt64 = 0x8100_0000
-let kernelTablePages = 16
+let kernelTablePages = 24
 let transitionTables: UInt64 = 0x8110_0000
 let transitionTablePages = 8
 let directMapStart: UInt64 = 0x8200_0000
@@ -60,7 +87,6 @@ let asidRecordStorage: UInt64 = 0x8710_0000
 let asidContexts: UInt64 = 0x8720_0000
 let frameA: UInt64 = 0x8600_0000
 let frameB: UInt64 = 0x8600_1000
-let userVA: UInt64 = 0x1_0000_0000
 let userASID: UInt16 = 1
 
 // scause of the three page faults.
@@ -101,11 +127,11 @@ public func probeBoot() -> UInt64 {
   guard
     var kernel = unsafe RvKernelTranslation(
       backing: UnsafeMutableRawBufferPointer(start: kernelBase, count: kernelTablePages * 4096),
-      physical: kernelTables),
+      physical: kernelTables, sv57: translationSv57),
     var transition = unsafe RvTransitionTranslation(
       backing: UnsafeMutableRawBufferPointer(
         start: transitionBase, count: transitionTablePages * 4096),
-      physical: transitionTables)
+      physical: transitionTables, sv57: translationSv57)
   else { return 3 }
 
   // The image at its linked addresses, W^X: text read-execute, constants
@@ -156,9 +182,10 @@ public func probeBoot() -> UInt64 {
     let userBase = unsafe UnsafeMutableRawPointer(bitPattern: UInt(userTables)),
     var user = unsafe RvUserTranslation(
       backing: UnsafeMutableRawBufferPointer(start: userBase, count: userTablePages * 4096),
-      physical: userTables),
+      physical: userTables, sv57: translationSv57),
     user.insert(virtual: userVA, physical: frameA, write: true, execute: false),
-    user.usedPages == 4, user.importKernelHalf(kernel), user.finish() != nil
+    user.usedPages == (translationSv57 ? 5 : 4), user.importKernelHalf(kernel),
+    user.finish() != nil
   else { return 12 }
   // A second address space that maps the same address to the other frame,
   // for the ASID switches.
@@ -168,7 +195,7 @@ public func probeBoot() -> UInt64 {
     let secondBase = unsafe UnsafeMutableRawPointer(bitPattern: UInt(secondUserTables)),
     var second = unsafe RvUserTranslation(
       backing: UnsafeMutableRawBufferPointer(start: secondBase, count: userTablePages * 4096),
-      physical: secondUserTables),
+      physical: secondUserTables, sv57: translationSv57),
     second.insert(virtual: userVA, physical: frameB, write: true, execute: false),
     second.importKernelHalf(kernel), second.finish() != nil
   else { return 13 }
@@ -206,7 +233,7 @@ func read(_ address: UInt64) -> UInt64? {
 func liveEdit(entry: UInt64, virtual: UInt64, new: UInt64, expecting: RvLiveEdit) -> Int? {
   guard let old = read(entry),
     var sequence = RvLiveEditSequence(
-      old: old, new: new, virtual: virtual, level: 0, global: false, sv57: false,
+      old: old, new: new, virtual: virtual, level: 0, global: false, sv57: translationSv57,
       svvptc: false),
     sequence.edit == expecting
   else { return nil }
@@ -219,8 +246,8 @@ func liveEdit(entry: UInt64, virtual: UInt64, new: UInt64, expecting: RvLiveEdit
       // Invariant: The fence names a page of the address space this hart
       // runs and removes cached translations only.
       let done = unsafe everyASID
-        ? invalidateRv64GlobalTranslations(va: page)
-        : invalidateRv64Translations(va: page, asid: userASID)
+        ? invalidateRv64GlobalTranslations(va: page, sv57: translationSv57)
+        : invalidateRv64Translations(va: page, asid: userASID, sv57: translationSv57)
       guard done, page != 0 else { return nil }
     case .invalidate:
       return nil
@@ -234,8 +261,8 @@ func liveEdit(entry: UInt64, virtual: UInt64, new: UInt64, expecting: RvLiveEdit
 public func probeHigh(_ kernelRoot: UInt64) -> UInt64 {
   // Running at the linked address, translated by the transition root.
   guard textStart() >= imageOffset,
-    let transitionSatp = rvKernelSatp(rootPhysical: transitionTables, sv57: false),
-    let kernelSatp = rvKernelSatp(rootPhysical: kernelRoot, sv57: false),
+    let transitionSatp = rvKernelSatp(rootPhysical: transitionTables, sv57: translationSv57),
+    let kernelSatp = rvKernelSatp(rootPhysical: kernelRoot, sv57: translationSv57),
     rv64Satp() == transitionSatp
   else { return 16 }
 
@@ -248,10 +275,11 @@ public func probeHigh(_ kernelRoot: UInt64) -> UInt64 {
   // upper-half trap vector.
   guard
     unsafe !retireRv64TransitionRoot(
-      transitionRoot: transitionTables + 4096, kernelRoot: kernelRoot),
+      transitionRoot: transitionTables + 4096, kernelRoot: kernelRoot, sv57: translationSv57),
     rv64Satp() == transitionSatp
   else { return 20 }
-  guard unsafe retireRv64TransitionRoot(transitionRoot: transitionTables, kernelRoot: kernelRoot),
+  guard unsafe retireRv64TransitionRoot(
+    transitionRoot: transitionTables, kernelRoot: kernelRoot, sv57: translationSv57),
     rv64Satp() == kernelSatp, kernelRoot == kernelTables
   else { return 18 }
   guard read(identity) == nil, lastFault() == loadFault else { return 19 }
@@ -291,12 +319,12 @@ public func probeHigh(_ kernelRoot: UInt64) -> UInt64 {
   // keeps running, plus the user page, under an ASID nothing has used.
   // Invariant: `userTables` is the finished user root `probe_boot` built,
   // which imported the frozen kernel template.
-  guard unsafe activateRv64UserRoot(rootPhysical: userTables, asid: userASID),
-    rv64Satp() == Rv64Satp.sv48(rootPhysical: userTables, asid: userASID)
+  guard unsafe activateRv64UserRoot(rootPhysical: userTables, asid: userASID, sv57: translationSv57),
+    rv64Satp() == satpForRoot(rootPhysical: userTables, asid: userASID)
   else { return 28 }
-  // The leaf is entry 0 of the fourth table page (root and three levels in
-  // allocation order), reached through the direct map.
-  let entry = directMapOffset + userTables + 3 * 4096
+  // The leaf is in the last table of the allocated walk chain, reached
+  // through the direct map.
+  let entry = userLeafEntry(userTables)
   let writable = rvUserPage(frameA, write: true, execute: false)
   guard read(entry) == writable else { return 29 }
 
@@ -364,12 +392,12 @@ func asidSwitches(markA: UInt64, markB: UInt64) -> UInt64 {
   // Invariant: Both roots were finished by `probe_boot` with the kernel
   // half the probe runs in, mapped globally; the probe is the only hart and
   // runs with interrupts masked.
-  guard unsafe !switchRv64UserRootUntagged(rootPhysical: secondUserTables + 1, sv57: false),
+  guard unsafe !switchRv64UserRootUntagged(rootPhysical: secondUserTables + 1, sv57: translationSv57),
     rv64Satp() == live,
-    unsafe switchRv64UserRootUntagged(rootPhysical: secondUserTables, sv57: false),
-    rv64Satp() == Rv64Satp.sv48(rootPhysical: secondUserTables, asid: 0), read(userVA) == markB,
-    unsafe switchRv64UserRootUntagged(rootPhysical: userTables, sv57: false),
-    rv64Satp() == Rv64Satp.sv48(rootPhysical: userTables, asid: 0), read(userVA) == markA
+    unsafe switchRv64UserRootUntagged(rootPhysical: secondUserTables, sv57: translationSv57),
+    rv64Satp() == satpForRoot(rootPhysical: secondUserTables, asid: 0), read(userVA) == markB,
+    unsafe switchRv64UserRootUntagged(rootPhysical: userTables, sv57: translationSv57),
+    rv64Satp() == satpForRoot(rootPhysical: userTables, asid: 0), read(userVA) == markA
   else { return 41 }
   guard let capacity = rvASIDCapacity(bits: bits), capacity > 2 else { return 0 }
   noteASIDs()
@@ -426,11 +454,11 @@ func asidSwitches(markA: UInt64, markB: UInt64) -> UInt64 {
   let before = rv64Satp()
   guard
     unsafe !switchRv64UserRoot(
-      rootPhysical: userTables, sv57: false, context: contexts.pointee,
+      rootPhysical: userTables, sv57: translationSv57, context: contexts.pointee,
       identifiers: allocator.pointee, cpu: 0, epoch: epochs.pointee,
       processor: &record.pointee, asidBits: bits - 1),
     unsafe !switchRv64UserRoot(
-      rootPhysical: userTables + 1, sv57: false, context: contexts.pointee,
+      rootPhysical: userTables + 1, sv57: translationSv57, context: contexts.pointee,
       identifiers: allocator.pointee, cpu: 0, epoch: epochs.pointee,
       processor: &record.pointee, asidBits: bits),
     rv64Satp() == before, unsafe contexts.pointee.assigned() == nil
@@ -440,22 +468,22 @@ func asidSwitches(markA: UInt64, markB: UInt64) -> UInt64 {
   // frame; going back to the first one reuses its ASID.
   guard
     unsafe switchRv64UserRoot(
-      rootPhysical: userTables, sv57: false, context: contexts.pointee,
+      rootPhysical: userTables, sv57: translationSv57, context: contexts.pointee,
       identifiers: allocator.pointee, cpu: 0, epoch: epochs.pointee,
       processor: &record.pointee, asidBits: bits),
     let firstID = unsafe contexts.pointee.assigned(), firstID.generation == 1,
     firstID.identifier != 0,
-    rv64Satp() == Rv64Satp.sv48(rootPhysical: userTables, asid: firstID.identifier),
+    rv64Satp() == satpForRoot(rootPhysical: userTables, asid: firstID.identifier),
     read(userVA) == markA
   else { return 46 }
   guard
     unsafe switchRv64UserRoot(
-      rootPhysical: secondUserTables, sv57: false, context: (contexts + 1).pointee,
+      rootPhysical: secondUserTables, sv57: translationSv57, context: (contexts + 1).pointee,
       identifiers: allocator.pointee, cpu: 0, epoch: (epochs + 1).pointee,
       processor: &record.pointee, asidBits: bits),
     let secondID = unsafe (contexts + 1).pointee.assigned(), secondID.generation == 1,
     secondID.identifier != 0, secondID.identifier != firstID.identifier,
-    rv64Satp() == Rv64Satp.sv48(rootPhysical: secondUserTables, asid: secondID.identifier),
+    rv64Satp() == satpForRoot(rootPhysical: secondUserTables, asid: secondID.identifier),
     read(userVA) == markB
   else { return 47 }
   // This hart has seen both address spaces at their current epochs.
@@ -468,17 +496,17 @@ func asidSwitches(markA: UInt64, markB: UInt64) -> UInt64 {
   // the entry is stored through the direct map and the epoch advanced; no
   // invalidation is sent here. The address reads the new frame once the
   // first address space is switched back in, and the record has moved on.
-  let entry = directMapOffset + userTables + 3 * 4096
+  let entry = userLeafEntry(userTables)
   let moved = rvUserPage(frameB, write: true, execute: false)
   let original = rvUserPage(frameA, write: true, execute: false)
   guard tryWrite(entry, moved) == 1 else { return 49 }
   let edited = unsafe epochs.pointee.advance()
   guard unsafe record.pointee.lastSeen(identifier: firstID.identifier) != edited,
     unsafe switchRv64UserRoot(
-      rootPhysical: userTables, sv57: false, context: contexts.pointee,
+      rootPhysical: userTables, sv57: translationSv57, context: contexts.pointee,
       identifiers: allocator.pointee, cpu: 0, epoch: epochs.pointee,
       processor: &record.pointee, asidBits: bits),
-    rv64Satp() == Rv64Satp.sv48(rootPhysical: userTables, asid: firstID.identifier),
+    rv64Satp() == satpForRoot(rootPhysical: userTables, asid: firstID.identifier),
     read(userVA) == markB,
     unsafe record.pointee.lastSeen(identifier: firstID.identifier) == edited,
     unsafe allocator.pointee.currentGeneration() == 1
@@ -487,7 +515,7 @@ func asidSwitches(markA: UInt64, markB: UInt64) -> UInt64 {
   // fences the page itself, under the allocator's ASID, and acknowledges the
   // new epoch, so its next switch to the address space keeps the ASID.
   guard tryWrite(entry, original) == 1,
-    unsafe invalidateRv64Translations(va: userVA, asid: firstID.identifier)
+    unsafe invalidateRv64Translations(va: userVA, asid: firstID.identifier, sv57: translationSv57)
   else { return 51 }
   let restored = unsafe epochs.pointee.advance()
   unsafe record.pointee.acknowledge(
@@ -517,22 +545,22 @@ func asidSwitches(markA: UInt64, markB: UInt64) -> UInt64 {
   // follows the generation.
   guard
     unsafe switchRv64UserRoot(
-      rootPhysical: secondUserTables, sv57: false, context: (contexts + 1).pointee,
+      rootPhysical: secondUserTables, sv57: translationSv57, context: (contexts + 1).pointee,
       identifiers: allocator.pointee, cpu: 0, epoch: (epochs + 1).pointee,
       processor: &record.pointee, asidBits: bits),
     let secondNew = unsafe (contexts + 1).pointee.assigned(), secondNew.generation == 2,
-    rv64Satp() == Rv64Satp.sv48(rootPhysical: secondUserTables, asid: secondNew.identifier),
+    rv64Satp() == satpForRoot(rootPhysical: secondUserTables, asid: secondNew.identifier),
     read(userVA) == markB, unsafe record.pointee.generation == 2
   else { return 56 }
   guard
     unsafe switchRv64UserRoot(
-      rootPhysical: userTables, sv57: false, context: contexts.pointee,
+      rootPhysical: userTables, sv57: translationSv57, context: contexts.pointee,
       identifiers: allocator.pointee, cpu: 0, epoch: epochs.pointee,
       processor: &record.pointee, asidBits: bits),
     let firstNew = unsafe contexts.pointee.assigned(), firstNew.generation == 2,
     firstNew.identifier != secondNew.identifier, firstNew.identifier != 0,
     secondNew.identifier != 0,
-    rv64Satp() == Rv64Satp.sv48(rootPhysical: userTables, asid: firstNew.identifier),
+    rv64Satp() == satpForRoot(rootPhysical: userTables, asid: firstNew.identifier),
     read(userVA) == markA
   else { return 57 }
   return 0
