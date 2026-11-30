@@ -76,6 +76,9 @@ public final class NetWorker {
   /// Independent, unpredictable 32-bit draws for the ISS secret, MPTCP
   /// keys and join nonce seeds. Test compositions may inject fixed draws.
   private let entropy: () -> (UInt32, UInt32?)
+  /// Worker-local one-shot direct datagram registration tokens. Wrapped
+  /// zero is skipped; per-mailbox duplicate validation remains authoritative.
+  private var nextDirectDatagramToken: UInt64 = 1
   private var initialSequenceSecret: [UInt8]?
   /// Composition-owned Fast Open server key rotation. The authority reads
   /// this closure on every issue/validation so rotation never requires
@@ -1574,6 +1577,28 @@ public final class NetWorker {
   /// their own registered-receive delivery.
   public func pumpMailbox(_ koid: UInt64) -> UdpMailbox? {
     pump.mailbox(koid)
+  }
+
+  /// Register a posted receiveFrom destination for direct input fill when
+  /// the endpoint has no already queued datagrams. Queued bytes keep the
+  /// legacy copy path so older input is never bypassed by a later call.
+  func registerDatagramReceive(
+    _ koid: UInt64, capacity: Int, write: @escaping (ArraySlice<UInt8>) -> Bool
+  ) -> UInt64? {
+    guard let mailbox = pumpMailbox(koid), mailbox.count == 0 else { return nil }
+    let token = nextDirectDatagramToken
+    nextDirectDatagramToken = nextDirectDatagramToken &+ 1
+    if nextDirectDatagramToken == 0 { nextDirectDatagramToken = 1 }
+    return mailbox.postDirectReceive(token: token, capacity: capacity, write: write) ? token : nil
+  }
+
+  @discardableResult
+  func withdrawDatagramReceive(_ koid: UInt64, token: UInt64) -> Bool {
+    pumpMailbox(koid)?.withdrawDirectReceive(token: token) == true
+  }
+
+  func takeDatagramDirectCompletion(_ koid: UInt64, token: UInt64) -> DirectDatagramCompletion? {
+    pumpMailbox(koid)?.takeDirectCompletion(token: token)
   }
 
   // MARK: - endpoint info (WORKER.md §6)
