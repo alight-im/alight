@@ -45,8 +45,15 @@ public struct MpPipe {
   /// The emission needs the service cycle's wire closure, so input records
   /// the exact failing DSN here and service performs the close first.
   private var failResets: [UInt64: UInt64] = [:]
-  /// Single-subflow checksum failures awaiting an MP_FAIL ACK.
-  private var failAcks: [UInt64: UInt64] = [:]
+  /// Single-subflow checksum-fallback MP_FAIL state. `owed` needs local
+  /// publication; `awaiting` has reached the wire and retransmits with
+  /// TCP-RTO backoff until a reverse MP_FAIL or subflow teardown ends the
+  /// fallback exchange.
+  private enum FailAck {
+    case owed(dsn: UInt64)
+    case awaiting(dsn: UInt64, deadline: UInt64, interval: UInt64)
+  }
+  private var failAcks: [UInt64: FailAck] = [:]
   /// Joined subflows awaiting a middlebox-interference reset.
   private var interferenceResets: Set<UInt64> = []
   /// Subflows that violated the negotiated DSS checksum format.
@@ -175,7 +182,7 @@ public struct MpPipe {
   /// Test/introspection surface: the scheduler's current backup marking.
   public func isBackup(_ id: UInt64) -> Bool { scheduler.isBackup(id) }
   func hasPendingControl(_ id: UInt64) -> Bool {
-    failResets[id] != nil || failAcks[id] != nil || interferenceResets.contains(id)
+    failResets[id] != nil || isFailAckOwed(id) || interferenceResets.contains(id)
       || protocolResets.contains(id)
       || fastCloseResets.contains(id)
       || outboundFastCloseResets.contains(id)
@@ -183,6 +190,14 @@ public struct MpPipe {
       || isRemovalProbeOwed(id)
       || isRemovalResetOwed(id)
       || !addressEchoes.isEmpty
+  }
+  private func isFailAckOwed(_ id: UInt64) -> Bool {
+    if case .owed = failAcks[id] { return true }
+    return false
+  }
+  func failAckDeadline(_ id: UInt64) -> UInt64? {
+    if case .awaiting(_, let deadline, _) = failAcks[id] { return deadline }
+    return nil
   }
   private func isRemovalProbeOwed(_ id: UInt64) -> Bool {
     if case .owed = removalProbes[id] { return true }
@@ -321,9 +336,31 @@ public struct MpPipe {
     }
     guard !fastClosed else { return 0 }
     if let failure = failAcks[id] {
-      guard connection.sendMultipathFail(dataSequence: failure, at: now, emit: emit) else { return 0 }
-      failAcks.removeValue(forKey: id)
-      return 0
+      var due = false
+      var dsn: UInt64 = 0
+      var nextInterval = connection.removalProbeInterval
+      switch failure {
+      case .owed(let failingDsn):
+        due = true
+        dsn = failingDsn
+      case .awaiting(let failingDsn, let deadline, let interval):
+        if now >= deadline {
+          due = true
+          dsn = failingDsn
+          nextInterval = min(60_000_000_000, interval * 2)
+        }
+      }
+      if due {
+        guard connection.sendMultipathFail(dataSequence: dsn, at: now, emit: emit) else {
+          // Wire backpressure is not network loss: return to the immediate
+          // publication state rather than consuming a retransmission slot.
+          if case .awaiting = failure { failAcks[id] = .owed(dsn: dsn) }
+          return 0
+        }
+        failAcks[id] = .awaiting(
+          dsn: dsn, deadline: tcpLater(now, nextInterval), interval: nextInterval)
+        return 0
+      }
     }
     if let probe = removalProbes[id] {
       if !connection.canProbeRemovalPath {
@@ -549,7 +586,14 @@ public struct MpPipe {
           controlEvents.append(.priority(backup: decoded.backup))
         }
       case 6:
-        if MpFail.decode(event.body[...]) != nil { controlEvents.append(.fail) }
+        if MpFail.decode(event.body[...]) != nil {
+          // RFC 8684 §3.7 makes reverse MP_FAIL the peer's proof that the
+          // single-subflow fallback exchange has been received. Any valid
+          // reverse signal ends retransmission; fallback itself remains
+          // connection-wide rather than tied to one direction's DSN.
+          failAcks.removeValue(forKey: id)
+          controlEvents.append(.fail)
+        }
       case 7:
         // The option carries the key WE declared — a forged key never
         // closes the session (RFC 8684 §3.5).
@@ -575,7 +619,7 @@ public struct MpPipe {
           break
         case .infiniteMappingFallback:
           controlEvents.append(.fail)
-          failAcks[id] = failure
+          failAcks[id] = .owed(dsn: failure)
         case .sendFail(let dataSequence):
           controlEvents.append(.fail)
           failResets[id] = dataSequence

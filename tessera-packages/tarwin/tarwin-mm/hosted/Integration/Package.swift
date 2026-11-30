@@ -7,6 +7,7 @@ var testDependencies: [Target.Dependency] = [
   .product(name: "TarwinTaskProtocol", package: "tarwin-task"),
   .product(name: "TarwinTaskTransport", package: "tarwin-task"),
   .product(name: "TRFSHosted", package: "trfs-hosted"),
+  .product(name: "TRFS", package: "trfs"),
   .product(name: "TarwindKernel", package: "tarwin-hosted"),
 ]
 
@@ -21,6 +22,7 @@ let package = Package(
     .package(name: "TarwinMMHosted", path: "../TarwinMMHosted"),
     .package(path: "../../../tarwin-task"),
     .package(path: "../../../tarwin-arch-hosted"),
+    .package(path: "../../../trfs"),
     .package(path: "../../../trfs/hosted/trfs-hosted"),
     .package(path: "../../../../tessera/build/tarwin-hosted"),
   ],

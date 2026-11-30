@@ -118,19 +118,19 @@ private final class MockMemoryContext: MemoryCallContext {
   }
 
   func cloneMemoryObject(_ object: MemoryObjectHandle) -> MemoryObjectHandle? {
-    memory.objects.clone(object)
+    memory.cloneObject(object)
   }
 
   func sliceMemoryObjectCopyOnWrite(
     _ object: MemoryObjectHandle, offset: Int, count: Int
   ) -> MemoryObjectHandle? {
     if let sliceAction { return sliceAction(object, offset, count) }
-    return memory.objects.sliceCopyOnWrite(object, offset: offset, count: count)
+    return memory.sliceObjectCopyOnWrite(object, offset: offset, count: count)
   }
 
   func resizeMemoryObject(_ object: MemoryObjectHandle, pages: Int) -> Bool {
     if let resizeAction { return resizeAction(object, pages) }
-    return memory.objects.resize(object, pages: pages)
+    return memory.resizeObject(object, pages: pages)
   }
 
   func destroyMemoryObject(_ object: MemoryObjectHandle) -> Bool {
@@ -139,36 +139,36 @@ private final class MockMemoryContext: MemoryCallContext {
       destroyFailuresRemaining -= 1
       return false
     }
-    return memory.objects.destroy(object)
+    return memory.destroyObject(object)
   }
 
   func decommitMemoryObject(_ object: MemoryObjectHandle, pageRange: Range<Int>) -> Bool {
     if let decommitAction { return decommitAction(object, pageRange) }
-    guard let pinFilePage, let unpinFilePage, let upgradeFilePage else {
-      return memory.objects.decommit(object, pageRange: pageRange)
+    if memory.backingProviders == nil, let pinFilePage, let unpinFilePage, let upgradeFilePage {
+      return memory.objects.decommit(
+        object, pageRange: pageRange, pinFilePage: pinFilePage,
+        unpinFilePage: unpinFilePage, upgradeFilePage: upgradeFilePage)
     }
-    return memory.objects.decommit(
-      object, pageRange: pageRange, pinFilePage: pinFilePage,
-      unpinFilePage: unpinFilePage, upgradeFilePage: upgradeFilePage)
+    return memory.decommitObject(object, pageRange: pageRange)
   }
 
   func commitMemoryObject(_ object: MemoryObjectHandle, pageRange: Range<Int>) -> Bool {
     if let commitAction { return commitAction(object, pageRange) }
-    return memory.objects.commit(object, pageRange: pageRange)
+    return memory.commitObject(object, pageRange: pageRange)
   }
 
   func readMemoryObject(
     _ object: MemoryObjectHandle, offset: Int, into output: UnsafeMutableRawBufferPointer
   ) -> Bool {
     if let readAction { return readAction(object, offset, output) }
-    return memory.objects.read(object, offset: offset, into: output)
+    return memory.readObject(object, offset: offset, into: output)
   }
 
   func writeMemoryObject(
     _ object: MemoryObjectHandle, offset: Int, from input: UnsafeRawBufferPointer
   ) -> Bool {
     if let writeAction { return writeAction(object, offset, input) }
-    return memory.objects.write(object, offset: offset, from: input)
+    return memory.writeObject(object, offset: offset, from: input)
   }
 
   func retire(_ object: UnsafePointer<ObjectHeader>) {}
@@ -200,7 +200,9 @@ private struct HarnessStorage {
   let reserveWords = UnsafeMutableBufferPointer<UInt64>.allocate(capacity: 1)
   let physicalWords = UnsafeMutableBufferPointer<UInt64>.allocate(capacity: 1)
 
-  func makeContext(physicalBitmap: UInt64 = 0) -> MockMemoryContext? {
+  func makeContext(
+    physicalBitmap: UInt64 = 0, backingProviders: MemoryBackingProviders? = nil
+  ) -> MockMemoryContext? {
     reserveWords[0] = (UInt64(1) << 6) | (UInt64(1) << 7)
     physicalWords[0] = physicalBitmap
     let reserve = UnsafeBufferPointer(start: reserveWords.baseAddress, count: reserveWords.count)
@@ -213,7 +215,8 @@ private struct HarnessStorage {
         mappings: mappings, reservations: reservations, architecture: .x64, userBits: 47)
     else { return nil }
     let composition = MemoryComposition(
-      objects: objects, bindings: bindings, internalObjects: internalObjects)
+      objects: objects, bindings: bindings, internalObjects: internalObjects,
+      backingProviders: backingProviders)
     let cp = UnsafeMutablePointer<MemoryComposition>.allocate(capacity: 1)
     cp.initialize(to: composition)
     let sp = UnsafeMutablePointer<UserAddressSpace>.allocate(capacity: 1)
@@ -2237,4 +2240,208 @@ final class MemoryCallTests: XCTestCase {
     return value
   }
 
+}
+
+/// Fixed backing-provider storage for composition-level syscall tests. The
+/// in-memory swap image is only a test backing store; ownership, encryption,
+/// compression and ledger behavior are the production components.
+private final class BackingProviderHarness {
+  let poolBytes = UnsafeMutableRawBufferPointer.allocate(byteCount: 4096, alignment: 16)
+  let compressedSlots = UnsafeMutableBufferPointer<CompressedSlot>.allocate(capacity: 4)
+  let swapSlots = UnsafeMutableBufferPointer<SwapSlot>.allocate(capacity: 4)
+  let swapImage = UnsafeMutableRawBufferPointer.allocate(byteCount: 4 * 4096, alignment: 16)
+  let keyBytes = UnsafeMutableBufferPointer<UInt8>.allocate(capacity: 32)
+  let frameScratch = UnsafeMutableBufferPointer<UInt8>.allocate(capacity: 4096 + 512)
+  let compressedScratch = UnsafeMutableBufferPointer<UInt8>.allocate(capacity: 4096)
+  let nonceScratch = UnsafeMutableBufferPointer<UInt8>.allocate(capacity: 24)
+  let tableEntries = UnsafeMutableBufferPointer<UInt16>.allocate(capacity: 4096)
+  let poolPointer = UnsafeMutablePointer<CompressedSegment>.allocate(capacity: 1)
+  let ledgerPointer = UnsafeMutablePointer<SwapLedger>.allocate(capacity: 1)
+  let keyPointer = UnsafeMutablePointer<BootSwapKey>.allocate(capacity: 1)
+  let tablePointer = UnsafeMutablePointer<PageMatchTable>.allocate(capacity: 1)
+  let providers: MemoryBackingProviders
+
+  init?() {
+    poolBytes.initializeMemory(as: UInt8.self, repeating: 0)
+    compressedSlots.initialize(repeating: CompressedSlot())
+    swapSlots.initialize(repeating: SwapSlot())
+    swapImage.initializeMemory(as: UInt8.self, repeating: 0)
+    keyBytes.initialize(repeating: 0x53)
+    frameScratch.initialize(repeating: 0)
+    compressedScratch.initialize(repeating: 0)
+    nonceScratch.initialize(repeating: 0)
+    tableEntries.initialize(repeating: 0)
+    let poolStorage = UnsafeMutableBufferPointer(
+      start: poolBytes.baseAddress?.assumingMemoryBound(to: UInt8.self), count: poolBytes.count)
+    guard let pool = CompressedSegment(
+      identity: 41, storage: poolStorage, slots: compressedSlots),
+      let key = BootSwapKey(key: keyBytes),
+      let table = PageMatchTable(tableEntries)
+    else { return nil }
+    poolPointer.initialize(to: consume pool)
+    ledgerPointer.initialize(to: SwapLedger(slots: swapSlots))
+    keyPointer.initialize(to: consume key)
+    tablePointer.initialize(to: table)
+    let ledger = ledgerPointer
+    let image = swapImage
+    let stride = 4096
+    providers = MemoryBackingProviders(
+      compressedPool: poolPointer, swapLedger: ledgerPointer,
+      swapKey: UnsafePointer(keyPointer),
+      frameScratch: frameScratch, compressedScratch: compressedScratch,
+      nonceScratch: nonceScratch,
+      swapInput: { slot in
+        guard slot >= 0, slot < 4, let metadata = ledger.pointee.metadata(slot),
+          let base = image.baseAddress
+        else { return nil }
+        return UnsafeRawBufferPointer(
+          start: base + slot * stride, count: metadata.compressedBytes)
+      },
+      swapOutput: { slot in
+        guard slot >= 0, slot < 4, let base = image.baseAddress else { return nil }
+        return UnsafeMutableBufferPointer(
+          start: (base + slot * stride).assumingMemoryBound(to: UInt8.self), count: stride)
+      },
+      matchTable: tablePointer)
+  }
+
+  deinit {
+    tablePointer.deinitialize(count: 1)
+    tablePointer.deallocate()
+    keyPointer.deinitialize(count: 1)
+    keyPointer.deallocate()
+    ledgerPointer.deinitialize(count: 1)
+    ledgerPointer.deallocate()
+    poolPointer.deinitialize(count: 1)
+    poolPointer.deallocate()
+    tableEntries.deinitialize()
+    tableEntries.deallocate()
+    nonceScratch.deinitialize()
+    nonceScratch.deallocate()
+    compressedScratch.deinitialize()
+    compressedScratch.deallocate()
+    frameScratch.deinitialize()
+    frameScratch.deallocate()
+    keyBytes.deinitialize()
+    keyBytes.deallocate()
+    swapImage.deallocate()
+    swapSlots.deinitialize()
+    swapSlots.deallocate()
+    compressedSlots.deinitialize()
+    compressedSlots.deallocate()
+    poolBytes.deallocate()
+  }
+}
+
+
+extension MemoryCallTests {
+  func testCompositionBackingProvidersDriveObjectCalls() {
+    guard let backing = BackingProviderHarness() else {
+      XCTFail("backing harness")
+      return
+    }
+    let storage = HarnessStorage()
+    guard let context = storage.makeContext(backingProviders: backing.providers) else {
+      XCTFail("context")
+      return
+    }
+    var provider = MemorySyncCalls(context)
+    let page: UInt64 = 4096
+    let created = invoke(&provider, TarwinCall.memoryCreate, [2 * page, 0])
+    XCTAssertEqual(created.status, 0)
+    guard let koid = context.koidByHandle[created.first],
+      let object = context.memory.object(forKoid: koid)
+    else {
+      XCTFail("object")
+      return
+    }
+    let input = [UInt8](repeating: 0x61, count: Int(page))
+    XCTAssertTrue(input.withUnsafeBytes {
+      context.memory.objects.write(object, offset: 0, from: $0)
+    })
+    XCTAssertTrue(context.memory.objects.compressPage(
+      object, page: 0, tagged: false, scratch: backing.compressedScratch,
+      pool: &backing.poolPointer.pointee, table: &backing.tablePointer.pointee))
+    XCTAssertEqual(context.memory.objects.pageCompressed(object, page: 0), true)
+
+    // The syscall provider has no per-operation backing closures in this
+    // test: composition-owned providers must be enough to restore compressed
+    // contents, copy them into slices, and write through them.
+    XCTAssertEqual(invoke(&provider, TarwinCall.memoryRead, [created.first, 0, 0x200, 1]).status, 0)
+    XCTAssertEqual(context.flatMemoryBox.bytes[0x200], 0x61)
+
+    let slice = invoke(&provider, TarwinCall.memorySlice, [created.first, 0, page, 1])
+    XCTAssertEqual(slice.status, 0)
+    XCTAssertEqual(invoke(&provider, TarwinCall.memoryRead, [slice.first, 0, 0x300, 1]).status, 0)
+    XCTAssertEqual(context.flatMemoryBox.bytes[0x300], 0x61)
+
+    context.flatMemoryBox.bytes[0x180] = 0x7e
+    XCTAssertEqual(invoke(&provider, TarwinCall.memoryWrite, [created.first, 0, 0x180, 1]).status, 0)
+    XCTAssertTrue(context.memory.objects.compressPage(
+      object, page: 0, tagged: false, scratch: backing.compressedScratch,
+      pool: &backing.poolPointer.pointee, table: &backing.tablePointer.pointee))
+    XCTAssertEqual(invoke(&provider, TarwinCall.memoryRead, [created.first, 0, 0x400, 1]).status, 0)
+    XCTAssertEqual(context.flatMemoryBox.bytes[0x400], 0x7e)
+
+    let mapping = invoke(
+      &provider, TarwinCall.memoryMap, [created.first, 0, 2 * page, 1, 0, UInt64(1) << 43])
+    XCTAssertEqual(mapping.status, 0)
+    XCTAssertEqual(invoke(&provider, TarwinCall.memoryCommit, [mapping.first, 2 * page]).status, 0)
+    XCTAssertEqual(context.memory.objects.committedBytes(object, pageRange: 0..<2), 2 * page)
+    XCTAssertEqual(invoke(&provider, TarwinCall.memoryRead, [created.first, 0, 0x500, 1]).status, 0)
+    XCTAssertEqual(context.flatMemoryBox.bytes[0x500], 0x7e)
+  }
+
+  func testCompositionBackingProvidersResizeDecommitAndReclaim() {
+    guard let backing = BackingProviderHarness() else {
+      XCTFail("backing harness")
+      return
+    }
+    let storage = HarnessStorage()
+    guard let context = storage.makeContext(backingProviders: backing.providers) else {
+      XCTFail("context")
+      return
+    }
+    var provider = MemorySyncCalls(context)
+    let page: UInt64 = 4096
+    let created = invoke(&provider, TarwinCall.memoryCreate, [2 * page, 1])
+    XCTAssertEqual(created.status, 0)
+    guard let koid = context.koidByHandle[created.first],
+      let object = context.memory.object(forKoid: koid)
+    else {
+      XCTFail("object")
+      return
+    }
+    let input = [UInt8](repeating: 0x62, count: Int(page))
+    XCTAssertTrue(input.withUnsafeBytes {
+      context.memory.objects.write(object, offset: Int(page), from: $0)
+    })
+    XCTAssertTrue(context.memory.objects.compressPage(
+      object, page: 1, tagged: false, scratch: backing.compressedScratch,
+      pool: &backing.poolPointer.pointee, table: &backing.tablePointer.pointee))
+    let usedBefore = backing.poolPointer.pointee.usedBytes
+    XCTAssertGreaterThan(usedBefore, 0)
+    XCTAssertEqual(invoke(&provider, TarwinCall.memoryResize, [created.first, page]).status, 0)
+    XCTAssertEqual(backing.poolPointer.pointee.usedBytes, 0)
+    XCTAssertEqual(invoke(&provider, TarwinCall.memoryResize, [created.first, 2 * page]).status, 0)
+
+    XCTAssertTrue(input.withUnsafeBytes {
+      context.memory.objects.write(object, offset: Int(page), from: $0)
+    })
+    XCTAssertTrue(context.memory.objects.compressPage(
+      object, page: 1, tagged: false, scratch: backing.compressedScratch,
+      pool: &backing.poolPointer.pointee, table: &backing.tablePointer.pointee))
+    let mapping = invoke(
+      &provider, TarwinCall.memoryMap, [created.first, page, page, 1, 0, (UInt64(1) << 43) + 4 * page])
+    XCTAssertEqual(mapping.status, 0)
+    XCTAssertEqual(invoke(&provider, TarwinCall.memoryDecommit, [mapping.first, page]).status, 0)
+    XCTAssertEqual(backing.poolPointer.pointee.usedBytes, 0)
+    XCTAssertEqual(invoke(&provider, TarwinCall.memoryRead, [created.first, page, 0x600, 1]).status, 0)
+    XCTAssertEqual(context.flatMemoryBox.bytes[0x600], 0)
+
+    XCTAssertTrue(input.withUnsafeBytes {
+      context.memory.objects.write(object, offset: 0, from: $0)
+    })
+    XCTAssertNotNil(context.memory.reclaimStep(device: .laptop, coldThreshold: 0))
+  }
 }

@@ -2545,6 +2545,68 @@ public struct MemoryObjectSpace: ~Copyable {
     return true
   }
 
+  /// Decommit with the composition's complete backing ownership. Shared file
+  /// pages are zeroed through exclusive pager leases; private file copies and
+  /// anonymous pages become zero holes; compressed and swap references are
+  /// validated before any resident backing is released and dropped exactly
+  /// once. Validation of the whole range precedes all mutation.
+  public borrowing func decommit(
+    _ handle: MemoryObjectHandle, pageRange: Range<Int>,
+    compressedPool pool: inout CompressedSegment, swapLedger ledger: inout SwapLedger,
+    pinFilePage: @escaping FilePagePin, unpinFilePage: @escaping FilePageUnpin,
+    upgradeFilePage: @escaping FilePageUpgrade
+  ) -> Bool {
+    guard let object = objectIndex(handle), permitsWriting(handle, pageRange: pageRange),
+      pageRange.lowerBound >= 0, pageRange.upperBound <= objects[object].pages,
+      pageRange.lowerBound < pageRange.upperBound
+    else { return false }
+    for page in pageRange {
+      guard let location = backingLocation(object, page: page),
+        objects[location.object].kind != .contiguous, objects[location.object].kind != .physical
+      else { return false }
+      let entry = entries[location.index]
+      if let compressed = entry.compressed, pool.codec(compressed) == nil { return false }
+      if entry.swapSlot >= 0,
+        ledger.nonce(entry.swapSlot) != entry.swapNonce || ledger.metadata(entry.swapSlot) == nil
+      { return false }
+      if entry.page >= 0 && pages[entry.page].pins != 0 { return false }
+      if objects[location.object].kind == .file && entry.page >= 0 { return false }
+    }
+    if leaseBlocking(object, pageRange: pageRange, unpinFilePage: unpinFilePage) { return false }
+    // Acquire every exclusive file lease before changing any contents or
+    // dropping backing references. A failed acquisition leaves the range and
+    // already-owned leases unchanged.
+    for page in pageRange {
+      guard let location = backingLocation(object, page: page) else { return false }
+      if objects[location.object].kind == .file {
+        guard prepareFileAccess(
+          location.object, page: location.page, write: true, pinFilePage: pinFilePage,
+          unpinFilePage: unpinFilePage, upgradeFilePage: upgradeFilePage)
+        else { return false }
+      }
+    }
+    for page in pageRange {
+      guard let location = backingLocation(object, page: page) else { return false }
+      if objects[location.object].kind == .file {
+        let index = location.index
+        leasePointer(entries[index].leasePhysical).initializeMemory(
+          as: UInt8.self, repeating: 0, count: pageSize)
+        entries[index].leaseDirty = true
+      }
+    }
+    releaseLeases(object, pageRange: pageRange, unpinFilePage: unpinFilePage)
+    for page in pageRange {
+      guard let location = backingLocation(object, page: page) else { return false }
+      let index = location.index
+      let entry = entries[index]
+      if entry.page >= 0 { releasePage(entry.page) }
+      if let compressed = entry.compressed { _ = pool.discard(compressed) }
+      if entry.swapSlot >= 0 { _ = ledger.retire(entry.swapSlot) }
+      entries[index] = decommittedPage(location.object)
+    }
+    return true
+  }
+
   public borrowing func pin(_ handle: MemoryObjectHandle, pageRange: Range<Int>) -> Bool {
     // DMA may write the pinned memory. File-backed pages therefore pin only
     // writable backing: shared file pages need the pager's writable lease and

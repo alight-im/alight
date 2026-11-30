@@ -13,6 +13,40 @@ public struct FrequencyPoint {
   }
 }
 
+/// Decayed utilization of one CPU cluster in parts per billion. Each
+/// accounting window blends into the history with weight 1/4, the same
+/// estimator family as work-interval history, biased upward so frequency
+/// provisioning never under-estimates a rising load. A window with no
+/// elapsed time or more busy time than elapsed time is rejected.
+public struct ClusterUtilization: Equatable, Sendable {
+  public private(set) var ppb: UInt32 = 0
+  private var hasSample = false
+
+  public init() {}
+
+  @discardableResult
+  public mutating func charge(busyNS: UInt64, elapsedNS: UInt64) -> UInt32? {
+    guard elapsedNS != 0, busyNS <= elapsedNS else { return nil }
+    let product = busyNS.multipliedFullWidth(by: 1_000_000_000)
+    let sample = UInt32(min(
+      elapsedNS.dividingFullWidth(product).quotient, 1_000_000_000))
+    guard hasSample else {
+      ppb = sample
+      hasSample = true
+      return ppb
+    }
+    // EWMA with weight 1/4; bias upward in both directions so a falling
+    // load decays no faster than the exact rational value.
+    if sample >= ppb {
+      let delta = sample - ppb
+      ppb += delta / 4 + (delta % 4 != 0 ? 1 : 0)
+    } else {
+      ppb -= (ppb - sample) / 4
+    }
+    return ppb
+  }
+}
+
 /// Combine the decayed cluster load, QoS boost and work-interval demand.
 /// QoS raises utilization demand while a work interval supplies an independent
 /// floor; all saturation is at one full cluster.

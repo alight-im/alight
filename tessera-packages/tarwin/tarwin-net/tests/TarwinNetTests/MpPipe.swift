@@ -1182,6 +1182,58 @@ final class MpPipeTests: XCTestCase {
     }
   }
 
+  func testSingleSubflowMpFailRetransmitsUntilReverseFail() {
+    guard var c = openExternalChecksum() else { return XCTFail("no connection") }
+    var pipe = makePipe()
+    pipe.addSubflow(1, mss: 1000, first: true)
+    feedInboundChecksummed(&c, seq: 71, dsn: serverIdsn, payload: [1, 2, 3], corrupt: true, at: 5)
+    pipe.input(subflow: 1, connection: &c)
+    var sent: [[UInt8]] = []
+    _ = pipe.service(subflow: 1, connection: &c, at: 7, limit: 1000) {
+      sent.append($0)
+      return true
+    }
+    XCTAssertEqual(sent.count, 1)
+
+    var early: [[UInt8]] = []
+    _ = pipe.service(subflow: 1, connection: &c, at: 1_000_000_006, limit: 1000) {
+      early.append($0)
+      return true
+    }
+    XCTAssertEqual(early.count, 0)
+    _ = pipe.service(subflow: 1, connection: &c, at: 1_000_000_007, limit: 1000) {
+      sent.append($0)
+      return true
+    }
+    XCTAssertEqual(sent.count, 2)
+    early.removeAll()
+    _ = pipe.service(subflow: 1, connection: &c, at: 3_000_000_006, limit: 1000) {
+      early.append($0)
+      return true
+    }
+    XCTAssertEqual(early.count, 0)
+    _ = pipe.service(subflow: 1, connection: &c, at: 3_000_000_007, limit: 1000) {
+      sent.append($0)
+      return true
+    }
+    XCTAssertEqual(sent.count, 3)
+
+    let reverseDsn = clientIdsn
+    let body = MpFail(dataSequence: reverseDsn).encode()
+    var options: [UInt8] = [30, UInt8(2 + body.count)] + body
+    while options.count % 4 != 0 { options.append(1) }
+    let reverse = tcpSegment(wire(74, [], flags: 16, options: options, ack: 1001, window: 60000))!
+    XCTAssertTrue(c.input(reverse, at: 3_000_000_008) { _ in true })
+    pipe.input(subflow: 1, connection: &c)
+
+    var afterReverse: [[UInt8]] = []
+    _ = pipe.service(subflow: 1, connection: &c, at: 9_000_000_008, limit: 1000) {
+      afterReverse.append($0)
+      return true
+    }
+    XCTAssertEqual(afterReverse.count, 0)
+  }
+
   func testChecksumFailureDiscardsBufferedSuffixAcrossSubflows() {
     guard var failed = openExternalChecksum(), var survivor = openExternalChecksum() else {
       return XCTFail("no connection")

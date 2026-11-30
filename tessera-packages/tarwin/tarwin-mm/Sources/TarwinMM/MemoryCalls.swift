@@ -87,33 +87,33 @@ public protocol MemoryCallContext: AnyObject {
 
 extension MemoryCallContext {
   public func resizeMemoryObject(_ object: MemoryObjectHandle, pages: Int) -> Bool {
-    memory.objects.resize(object, pages: pages)
+    memory.resizeObject(object, pages: pages)
   }
 
   public func sliceMemoryObjectCopyOnWrite(
     _ object: MemoryObjectHandle, offset: Int, count: Int
   ) -> MemoryObjectHandle? {
-    memory.objects.sliceCopyOnWrite(object, offset: offset, count: count)
+    memory.sliceObjectCopyOnWrite(object, offset: offset, count: count)
   }
 
   public func commitMemoryObject(_ object: MemoryObjectHandle, pageRange: Range<Int>) -> Bool {
-    memory.objects.commit(object, pageRange: pageRange)
+    memory.commitObject(object, pageRange: pageRange)
   }
 
   public func readMemoryObject(
     _ object: MemoryObjectHandle, offset: Int, into output: UnsafeMutableRawBufferPointer
   ) -> Bool {
-    memory.objects.read(object, offset: offset, into: output)
+    memory.readObject(object, offset: offset, into: output)
   }
 
   public func writeMemoryObject(
     _ object: MemoryObjectHandle, offset: Int, from input: UnsafeRawBufferPointer
   ) -> Bool {
-    memory.objects.write(object, offset: offset, from: input)
+    memory.writeObject(object, offset: offset, from: input)
   }
 
   public func decommitMemoryObject(_ object: MemoryObjectHandle, pageRange: Range<Int>) -> Bool {
-    memory.objects.decommit(object, pageRange: pageRange)
+    memory.decommitObject(object, pageRange: pageRange)
   }
 }
 
@@ -152,16 +152,19 @@ public final class MemoryComposition {
   }
 
   public let objects: MemoryObjectSpace
+  public let backingProviders: MemoryBackingProviders?
   private let bindings: UnsafeMutableBufferPointer<Binding>
   private let internalObjects: UnsafeMutableBufferPointer<InternalObject>
 
   public init(
     objects: consuming MemoryObjectSpace, bindings: UnsafeMutableBufferPointer<Binding>,
-    internalObjects: UnsafeMutableBufferPointer<InternalObject>
+    internalObjects: UnsafeMutableBufferPointer<InternalObject>,
+    backingProviders: MemoryBackingProviders? = nil
   ) {
     for i in bindings.indices { bindings[i] = Binding() }
     for i in internalObjects.indices { internalObjects[i] = InternalObject() }
     self.objects = objects
+    self.backingProviders = backingProviders
     self.bindings = bindings
     self.internalObjects = internalObjects
   }

@@ -137,9 +137,11 @@ quiet-time policy across worker generations remains a composition concern.
    option R with a retryable MP_FASTCLOSE RST on each active subflow.
    Pending session control output arms a retry deadline when egress is full.
    A sole subflow now requests checksum fallback with an MP_FAIL ACK carrying
-   the exact failing DSN. Remaining: MP_FAIL retransmission and the rest of
-   the single-subflow infinite-mapping exchange, including reverse-direction
-   MP_FAIL handling. An unconfirmed joined subflow, or initial subflow
+   the exact failing DSN. Published MP_FAIL ACKs retransmit with TCP-RTO
+   backoff until a reverse MP_FAIL or subflow teardown ends the exchange.
+   Remaining: the rest of the single-subflow infinite-mapping exchange,
+   including reverse-direction MP_FAIL handling. An unconfirmed joined
+   subflow, or initial subflow
    after any join, whose data is acknowledged without DSS is removed from
    scheduling and closed with a retryable middlebox-interference MP_TCPRST.
 9. RACK-TLP is integrated, but timestamp freshness is not tracked when
