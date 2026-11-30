@@ -724,6 +724,53 @@ final class NetWorkerDatagramTests: XCTestCase {
       .wrongState)
   }
 
+  func testCoalescedUdpTrainSplitsIntoIndependentDatagrams() {
+    let worker = makeWorker()
+    _ = worker.createEndpoint(koid: 36)
+    XCTAssertNil(
+      worker.bindDatagramEndpoint(
+        36, process: 7, local: [10, 0, 0, 1], port: 5000, packets: 4, bytes: 8192,
+        entitlements: clientBits))
+    let route = UdpRoute(
+      family: .v4, source: [10, 0, 0, 2], destination: [10, 0, 0, 1],
+      sourcePort: 6000, destinationPort: 5000, hops: 64, mtu: 1500)
+    let first = [UInt8](repeating: 0xaa, count: 100)
+    let second = [UInt8](repeating: 0xbb, count: 100)
+    let third = [UInt8](repeating: 0xcc, count: 40)
+    guard case .packet(let head) = udpOutput(route, first) else { return XCTFail("no datagram") }
+    // One coalesced wire frame: the singleton header over merged payload —
+    // interior slices exactly segmentSize, only the last short.
+    var train = head + second + third
+    // IP total length covers the whole merged payload.
+    let total = train.count
+    train[2] = UInt8(total >> 8)
+    train[3] = UInt8(total & 0xff)
+    // zero checksum like udpOutput leaves it; inputDatagramTrain re-heads
+    XCTAssertTrue(worker.deliver(train, queue: 0, offloads: 12, segmentSize: 100))
+    worker.runPass(at: 1)
+    var received: [[UInt8]] = []
+    while let message = worker.readMailboxMessage(36) {
+      received.append(message.bytes)
+    }
+    XCTAssertEqual(received, [first, second, third])
+
+    // The same frame without the offload report is one ordinary — invalid
+    // singleton — input, never a train.
+    let worker2 = makeWorker()
+    _ = worker2.createEndpoint(koid: 37)
+    XCTAssertNil(
+      worker2.bindDatagramEndpoint(
+        37, process: 7, local: [10, 0, 0, 1], port: 5000, packets: 4, bytes: 8192,
+        entitlements: clientBits))
+    XCTAssertTrue(worker2.deliver(train, queue: 0))
+    worker2.runPass(at: 1)
+    var ordinary: [[UInt8]] = []
+    while let message = worker2.readMailboxMessage(37) {
+      ordinary.append(message.bytes)
+    }
+    XCTAssertNotEqual(ordinary, [first, second, third])
+  }
+
   func testRssIngressReordersIndependentHardwareLanesInsideWorker() {
     let key = RssKey((0..<40).map { UInt8($0) })!
     let registration = NetInterface(

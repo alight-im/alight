@@ -18,6 +18,10 @@ public struct RssIngress: Equatable, Sendable {
     public let arrivalQueue: Int
     /// Logical input lane selected for processing.
     public let steeringQueue: Int
+    /// Driver receive-offload report, carried verbatim from the ring
+    /// completion. Zero is an ordinary frame.
+    public let offloads: UInt32
+    public let segmentSize: UInt32
   }
 
   public let key: RssKey?
@@ -70,9 +74,14 @@ public struct RssIngress: Equatable, Sendable {
   /// registered interface shape; ownership of the frame remains with the
   /// caller rather than silently entering the wrong lane.
   @discardableResult
-  public mutating func enqueue(_ bytes: [UInt8], arrivalQueue: Int) -> Bool {
+  public mutating func enqueue(
+    _ bytes: [UInt8], arrivalQueue: Int, offloads: UInt32 = 0, segmentSize: UInt32 = 0
+  ) -> Bool {
     guard let lane = steeringQueue(for: bytes, arrivalQueue: arrivalQueue) else { return false }
-    lanes[lane].append(Frame(bytes: bytes, arrivalQueue: arrivalQueue, steeringQueue: lane))
+    lanes[lane].append(
+      Frame(
+        bytes: bytes, arrivalQueue: arrivalQueue, steeringQueue: lane,
+        offloads: offloads, segmentSize: segmentSize))
     return true
   }
 
