@@ -124,6 +124,78 @@ extension KernelState {
     uniqueChannelPairs().contains { $0.pointee.containsObject(header) }
   }
 
+  /// Kernel metadata of memory objects themselves: one occupied
+  /// `MemoryObjectRecord`, that object's `MemoryObjectPage` entries (the
+  /// hosted page-table analog), and one `MemoryComposition.Binding` for
+  /// handle-named objects. Ownership follows exactly the backing's live
+  /// family — the records exist for precisely as long as the object whose
+  /// frames they describe. Mapping-owned internal objects have no binding
+  /// and no handle, so their records are private only while exactly one
+  /// process still maps them.
+  func memoryObjectKernelMetadataFootprints() -> [TarwindProcessID: UInt64] {
+    var families: [(object: MemoryObjectHandle, processes: Set<TarwindProcessID?>, named: Bool)] = []
+
+    func register(_ object: MemoryObjectHandle, named: Bool) -> Int {
+      if let index = families.firstIndex(where: { $0.object == object }) { return index }
+      families.append((object, [], named))
+      return families.count - 1
+    }
+    func add(_ process: TarwindProcessID, to object: MemoryObjectHandle, named: Bool) {
+      let index = register(object, named: named)
+      families[index].processes.insert(process)
+    }
+    func scanMappings(_ object: MemoryObjectHandle, bytes: UInt64, named: Bool) {
+      guard bytes != 0 else { return }
+      for (process, record) in processes {
+        guard let space = record.userSpace,
+          space.space.pointee.objectRangeIsMapped(object, offset: 0, length: bytes)
+        else { continue }
+        add(process, to: object, named: named)
+      }
+    }
+
+    for header in headers where header.pointee.kind == TarwinKind.memory {
+      let koid = header.pointee.koid
+      guard let object = memoryComposition.object(forKoid: koid),
+        let info = memoryComposition.objects.info(object)
+      else { continue }
+      _ = register(object, named: true)
+      for (process, record) in processes where record.handleReader.containsObject(header) {
+        add(process, to: object, named: true)
+      }
+      if externallyQueued(header) {
+        families[register(object, named: true)].processes.insert(nil)
+      }
+      scanMappings(
+        object, bytes: UInt64(info.pages) * UInt64(memoryComposition.objects.pageSize), named: true)
+    }
+    for internalObject in memoryComposition.internalObjectStates() {
+      guard let info = memoryComposition.objects.info(internalObject.object) else { continue }
+      _ = register(internalObject.object, named: false)
+      scanMappings(
+        internalObject.object,
+        bytes: UInt64(info.pages) * UInt64(memoryComposition.objects.pageSize), named: false)
+    }
+
+    var totals: [TarwindProcessID: UInt64] = [:]
+    for family in families {
+      guard let info = memoryComposition.objects.info(family.object) else { continue }
+      var bytes = UInt64(MemoryLayout<MemoryObjectRecord>.stride)
+      addFootprintBytes(
+        UInt64(MemoryLayout<MemoryObjectPage>.stride) * UInt64(info.pages), to: &bytes)
+      if family.named {
+        addFootprintBytes(UInt64(MemoryLayout<MemoryComposition.Binding>.stride), to: &bytes)
+      }
+      var owners = family.processes
+      if owners.isEmpty { owners.insert(nil) }
+      guard owners.count == 1, let owner = owners.first.flatMap({ $0 }) else { continue }
+      var total = totals[owner] ?? 0
+      addFootprintBytes(bytes, to: &total)
+      totals[owner] = total
+    }
+    return totals
+  }
+
   /// Recompute IPC receive-buffer ownership from the live endpoint family.
   /// Each directional queue is charged to the process that can drain it: the
   /// sole live process able to reach that receiving endpoint. Duplicate
@@ -429,6 +501,11 @@ extension KernelState {
 
   func fixedMetadataFootprints() -> [TarwindProcessID: UInt64] {
     var totals = handleMetadataFootprints()
+    for (process, bytes) in memoryObjectKernelMetadataFootprints() {
+      var total = totals[process] ?? 0
+      addFootprintBytes(bytes, to: &total)
+      totals[process] = total
+    }
     for (process, bytes) in jobNodeMetadataFootprints() {
       var total = totals[process] ?? 0
       addFootprintBytes(bytes, to: &total)
