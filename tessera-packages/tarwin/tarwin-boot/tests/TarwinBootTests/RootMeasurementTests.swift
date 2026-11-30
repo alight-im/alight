@@ -86,6 +86,21 @@ private struct RootTestPort: TpmPort {
 }
 
 @available(macOS 26, *)
+@Test func rootMeasurementRejectsWrappingLogBeforeTPMWrite() {
+  let log = UnsafeMutableRawBufferPointer(
+    start: UnsafeMutableRawPointer(bitPattern: UInt.max - 127), count: 256)
+  var state = MeasurementLog(used: 64, stopped: false)
+  var port = RootTestPort(
+    pcr: 11, digest: [UInt8](repeating: 0, count: 32), before: [UInt8](repeating: 0, count: 32),
+    after: [UInt8](repeating: 0, count: 32), fault: 0)
+  #expect(!measureRoot(
+    .systemSnapshot, digest: .init(repeating: 0), initialPCR: .init(repeating: 0),
+    port: &port, state: &state, log: log, label: "root"))
+  #expect(state.stopped && state.used == 64)
+  #expect(port.codes.isEmpty)
+}
+
+@available(macOS 26, *)
 @Test func rootMeasurementRefusesMultipleBanksBeforeTPMWrite() {
   let spec = Array("Spec ID Event03".utf8) + [0] + [0,0,0,0,0,2,0,2,2,0,0,0]
     + [11,0,32,0,4,0,20,0,0]
