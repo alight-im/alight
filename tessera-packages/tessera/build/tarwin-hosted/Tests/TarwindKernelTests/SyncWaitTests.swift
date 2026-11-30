@@ -279,4 +279,47 @@ final class SyncWaitTests: XCTestCase {
     }, "timeout must revoke the donation edge")
   }
 
+  func testWaiterReclassificationRefreshesPriorityInheritance() throws {
+    let kernel = try boot()
+    defer { kernel.shutdown() }
+    let process = kernel.createKernelProcess(name: "sync-pi-reclassify")
+    let owner = try XCTUnwrap(seedThread(kernel, process, qos: 0))
+    let waiter = try XCTUnwrap(seedThread(kernel, process, qos: 1))
+    let (_, address) = try mappedWord(kernel, process, value: owner.thread)
+    guard case .blocked = outcome(
+      kernel, process, thread: waiter.thread, TarwinCall.syncWait32,
+      [address, owner.thread, .max])
+    else { return XCTFail("PI wait must block") }
+    let ownerBase = hostedBaseSchedulingClass(0)
+    let initial = kernel.state.lock.withLock {
+      kernel.state.waitPropagation.propagatedClass(for: owner.thread, baseClass: ownerBase)
+    }
+    XCTAssertEqual(initial, hostedBaseSchedulingClass(1))
+    XCTAssertEqual(call(kernel, process, TarwinCall.threadSetQos, [waiter.handle, 4]).status, 0)
+    let raised = kernel.state.lock.withLock {
+      kernel.state.waitPropagation.propagatedClass(for: owner.thread, baseClass: ownerBase)
+    }
+    XCTAssertEqual(raised, hostedBaseSchedulingClass(4))
+    XCTAssertEqual(call(kernel, process, TarwinCall.syncWake, [address, 1]).first, 1)
+  }
+
+  func testFatalExceptionCancelsPriorityInheritanceWait() throws {
+    let kernel = try boot()
+    defer { kernel.shutdown() }
+    let process = kernel.createKernelProcess(name: "sync-pi-fault")
+    let owner = try XCTUnwrap(seedThread(kernel, process, qos: 0))
+    let waiter = try XCTUnwrap(seedThread(kernel, process, qos: 4))
+    let (_, address) = try mappedWord(kernel, process, value: owner.thread)
+    guard case .blocked = outcome(
+      kernel, process, thread: waiter.thread, TarwinCall.syncWait32,
+      [address, owner.thread, .max])
+    else { return XCTFail("PI wait must block") }
+    kernel.injectException(process: process, kind: .badAccess)
+    let ownerBase = hostedBaseSchedulingClass(0)
+    let cleared = kernel.state.lock.withLock {
+      kernel.state.waitPropagation.propagatedClass(for: owner.thread, baseClass: ownerBase)
+    }
+    XCTAssertEqual(cleared, ownerBase)
+  }
+
 }

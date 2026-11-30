@@ -62,6 +62,17 @@ public struct WaitPropagation: ~Copyable {
     return nil
   }
 
+  /// Update the donated class of a waiter's existing edge after that waiter is
+  /// reclassified. Returns false when the waiter has no active edge.
+  public func reclassify(waiter: UInt64, to waiterClass: UInt8) -> Bool {
+    guard valid(waiterClass) else { return false }
+    for i in edges.indices where edges[i].active && edges[i].waiter == waiter {
+      edges[i].waiterClass = waiterClass
+      return true
+    }
+    return false
+  }
+
   public func end(
     _ channel: WaitPropagationChannel, waiter: UInt64, owner: UInt64
   ) -> Bool {
