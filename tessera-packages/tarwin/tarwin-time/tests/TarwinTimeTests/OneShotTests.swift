@@ -134,3 +134,26 @@ private func withTimers(
     #expect(queue.takeDue(at: stepped) == nil)
   }
 }
+
+@Test func coalescedBatchDrainIsBoundedAndOrdered() throws {
+  let clock = try #require(SystemClocks(frequency: 1_000_000_000, counter: 0))
+  let origin = try #require(clock.read(counter: 0))
+  try withTimers(.boot) { queue in
+    _ = queue.arm(deadline: 20, at: origin, tolerance: .strict, cookie: 22)
+    _ = queue.arm(deadline: 10, at: origin, tolerance: .strict, cookie: 11)
+    let due = try #require(clock.read(counter: 20))
+    var one = [UInt64(0)]
+    #expect(one.withUnsafeMutableBufferPointer {
+      queue.takeDueBatch(at: due, into: $0)
+    } == 1)
+    #expect(one == [11])
+    #expect(queue.count == 1)
+    var two = [UInt64(0), 0]
+    #expect(two.withUnsafeMutableBufferPointer {
+      queue.takeDueBatch(at: due, into: $0)
+    } == 1)
+    #expect(two[0] == 22)
+    #expect(queue.count == 0)
+  }
+}
+

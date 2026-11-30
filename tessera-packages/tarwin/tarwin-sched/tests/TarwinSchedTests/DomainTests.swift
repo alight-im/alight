@@ -98,6 +98,88 @@ final class TarwinSchedTests: XCTestCase {
     XCTAssertEqual(queues.withUnsafeBufferPointer {
       busiestPullCandidate($0, cluster: nil, excluding: 0)
     }, 2)
+    XCTAssertEqual(queues.withUnsafeBufferPointer {
+      pullCandidateForIdleCPU($0, idleCPU: 0)
+    }, 1)
+    let emptyCluster = [
+      CpuRunQueue(cluster: 1, load: 0, online: true),
+      CpuRunQueue(cluster: 2, load: 90, online: true),
+    ]
+    XCTAssertEqual(emptyCluster.withUnsafeBufferPointer {
+      pullCandidateForIdleCPU($0, idleCPU: 0)
+    }, 1)
+    XCTAssertNil(emptyCluster.withUnsafeBufferPointer {
+      pullCandidateForIdleCPU($0, idleCPU: 2)
+    })
+
+    let migrationQueues = [
+      CpuRunQueue(cluster: 1, load: 0, online: true),
+      CpuRunQueue(cluster: 1, load: 80, online: true),
+      CpuRunQueue(cluster: 2, load: 90, online: true),
+    ]
+    func migrationCPU(_ features: UInt64, sibling: UInt64 = 0) -> CpuOffer {
+      CpuOffer(
+        online: true, features: features, capacity: 500, energy: 1,
+        load: 0, efficiency: false, idle: true, thermalHeadroom: true,
+        runningSiblingJob: sibling, isolatedSiblings: true)
+    }
+    let migrationCpus = [migrationCPU(1), migrationCPU(1), migrationCPU(1)]
+    XCTAssertEqual(migrationQueues.withUnsafeBufferPointer { queues in
+      migrationCpus.withUnsafeBufferPointer { cpus in
+        pullMigrationPlanForIdleCPU(
+          queues, cpus: cpus, idleCPU: 0, required: 1, job: 7,
+          qos: SchedClass.normal, haveEfficiency: false)
+      }
+    }?.source, 1)
+    XCTAssertEqual(migrationQueues.withUnsafeBufferPointer { queues in
+      migrationCpus.withUnsafeBufferPointer { cpus in
+        pullMigrationPlanForIdleCPU(
+          queues, cpus: cpus, idleCPU: 0, required: 1, job: 7,
+          qos: SchedClass.normal, haveEfficiency: false)
+      }
+    }?.destination, 0)
+    let wrongFeatures = [migrationCPU(0), migrationCPU(1), migrationCPU(1)]
+    XCTAssertNil(migrationQueues.withUnsafeBufferPointer { queues in
+      wrongFeatures.withUnsafeBufferPointer { cpus in
+        pullMigrationPlanForIdleCPU(
+          queues, cpus: cpus, idleCPU: 0, required: 1, job: 7,
+          qos: SchedClass.normal, haveEfficiency: false)
+      }
+    })
+    XCTAssertEqual(migrationQueues.withUnsafeBufferPointer { queues in
+      migrationCpus.withUnsafeBufferPointer { cpus in
+        periodicClusterMigrationPlan(
+          queues, cpus: cpus, cluster: 1, required: 1, job: 7,
+          qos: SchedClass.normal, demand: 100, haveEfficiency: false)
+      }
+    }?.source, 1)
+    XCTAssertEqual(migrationQueues.withUnsafeBufferPointer { queues in
+      migrationCpus.withUnsafeBufferPointer { cpus in
+        periodicClusterMigrationPlan(
+          queues, cpus: cpus, cluster: 1, required: 1, job: 7,
+          qos: SchedClass.normal, demand: 100, haveEfficiency: false)
+      }
+    }?.destination, 0)
+    let balancedQueues = [
+      CpuRunQueue(cluster: 1, load: 80, online: true),
+      CpuRunQueue(cluster: 1, load: 80, online: true),
+      CpuRunQueue(cluster: 1, load: 90, online: false),
+    ]
+    XCTAssertNil(balancedQueues.withUnsafeBufferPointer { queues in
+      migrationCpus.withUnsafeBufferPointer { cpus in
+        periodicClusterMigrationPlan(
+          queues, cpus: cpus, cluster: 1, required: 1, job: 7,
+          qos: SchedClass.normal, demand: 100, haveEfficiency: false)
+      }
+    })
+    let wrongSibling = [migrationCPU(1, sibling: 8), migrationCPU(1), migrationCPU(1)]
+    XCTAssertNil(migrationQueues.withUnsafeBufferPointer { queues in
+      wrongSibling.withUnsafeBufferPointer { cpus in
+        pullMigrationPlanForIdleCPU(
+          queues, cpus: cpus, idleCPU: 0, required: 1, job: 7,
+          qos: SchedClass.normal, haveEfficiency: false)
+      }
+    })
 
     let wakeCpus = [
       CpuOffer(
@@ -150,5 +232,16 @@ final class TarwinSchedTests: XCTestCase {
     XCTAssertEqual(critical.status(exitedAt: 20_100), .withinBudget)
     XCTAssertEqual(critical.status(exitedAt: 20_101), .exceeded)
     XCTAssertEqual(critical.status(exitedAt: 99), .nonMonotonicClock)
+    var monitor = PreemptionBudgetMonitor()
+    XCTAssertTrue(monitor.enter(.perCPU, at: 100))
+    XCTAssertTrue(monitor.enter(.spinlock, at: 110))
+    XCTAssertEqual(monitor.exit(.spinlock, at: 20_000), .stillDisabled)
+    XCTAssertEqual(monitor.exit(.perCPU, at: 20_100), .closed(.withinBudget))
+    XCTAssertTrue(monitor.enter(.spinlock, at: 0))
+    XCTAssertEqual(monitor.exit(.spinlock, at: 20_001), .closed(.exceeded))
+    XCTAssertEqual(monitor.exit(.perCPU, at: 0), .invalid)
+    XCTAssertTrue(monitor.enter(.perCPU, at: 100))
+    XCTAssertEqual(monitor.exit(.perCPU, at: 99), .closed(.nonMonotonicClock))
+    XCTAssertFalse(monitor.enter(.perCPU, at: 100))
   }
 }

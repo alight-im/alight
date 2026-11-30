@@ -12,6 +12,178 @@ private final class Machine: SchedulerMachine {
 }
 
 final class SchedulerHeartTests: XCTestCase {
+
+  func testReadyMigrationCandidateUsesDispatchOrderAndSkipsRunningThread() throws {
+    let machine = Machine()
+    var heart = SchedulerHeart(now: 0, identity: 1, machine: machine)
+    XCTAssertTrue(heart.create(id: 1, qos: SchedClass.interactive))
+    XCTAssertTrue(heart.create(id: 2, qos: SchedClass.normal))
+    XCTAssertTrue(heart.create(id: 3, qos: SchedClass.background))
+    XCTAssertEqual(heart.wake(3, now: 0), .leftIdle(to: 3))
+    XCTAssertEqual(heart.wake(2, now: 0), .switched(from: 3, to: 2))
+    XCTAssertEqual(heart.wake(1, now: 0), .switched(from: 2, to: 1))
+    XCTAssertEqual(heart.readyMigrationCandidate(now: 1), 2)
+    XCTAssertEqual(heart.migrationSnapshot(2, now: 1)?.thread, 2)
+  }
+
+  func testWorkIntervalBoostIsIndependentAndMigratesWithReadyThread() throws {
+    let machine = Machine()
+    var heart = SchedulerHeart(now: 0, identity: 1, machine: machine)
+    XCTAssertTrue(heart.create(id: 1, qos: SchedClass.interactive))
+    XCTAssertTrue(heart.create(id: 2, qos: SchedClass.background))
+    XCTAssertTrue(heart.create(id: 3, qos: SchedClass.normal))
+    XCTAssertEqual(heart.wake(2, now: 0), .leftIdle(to: 2))
+    XCTAssertEqual(heart.wake(3, now: 0), .switched(from: 2, to: 3))
+    XCTAssertEqual(heart.wake(1, now: 0), .switched(from: 3, to: 1))
+    XCTAssertEqual(heart.readyMigrationCandidate(now: 1), 3)
+
+    XCTAssertTrue(heart.propagateWorkIntervalBoost(2, enabled: true, now: 1))
+    XCTAssertEqual(heart.readyMigrationCandidate(now: 1), 2)
+    XCTAssertTrue(heart.propagateQoS(2, to: SchedClass.initiated, now: 1))
+    XCTAssertTrue(heart.propagateWorkIntervalBoost(2, enabled: false, now: 1))
+    XCTAssertEqual(heart.readyMigrationCandidate(now: 1), 2)
+    XCTAssertTrue(heart.propagateQoS(2, to: nil, now: 1))
+    XCTAssertEqual(heart.readyMigrationCandidate(now: 1), 3)
+
+    XCTAssertTrue(heart.propagateWorkIntervalBoost(2, enabled: true, now: 1))
+    XCTAssertEqual(heart.readyMigrationCandidate(now: 1), 2)
+    guard let migration = heart.migrationSnapshot(2, now: 1) else { return XCTFail() }
+    XCTAssertTrue(heart.exportMigration(migration, now: 1))
+    let destinationMachine = Machine()
+    var destination = SchedulerHeart(now: 0, identity: 2, machine: destinationMachine)
+    XCTAssertEqual(destination.importMigration(
+      migration, now: 1, jobUsedPpb: 0, jobLimitPpb: 1_000_000_000, entitled: true),
+      .leftIdle(to: 2))
+  }
+
+  func testPullReadyMigrationMovesDispatchOrderedWorkToIdleCPU() throws {
+    let sourceMachine = Machine()
+    var source = SchedulerHeart(now: 0, identity: 1, machine: sourceMachine)
+    let destinationMachine = Machine()
+    var destination = SchedulerHeart(now: 0, identity: 2, machine: destinationMachine)
+    XCTAssertTrue(source.create(id: 1, qos: SchedClass.interactive))
+    XCTAssertTrue(source.create(id: 2, qos: SchedClass.normal))
+    XCTAssertTrue(source.create(id: 3, qos: SchedClass.background))
+    XCTAssertEqual(source.wake(3, now: 0), .leftIdle(to: 3))
+    XCTAssertEqual(source.wake(2, now: 0), .switched(from: 3, to: 2))
+    XCTAssertEqual(source.wake(1, now: 0), .switched(from: 2, to: 1))
+
+    XCTAssertEqual(destination.pullReadyMigration(
+      from: &source, now: 10, jobUsedPpb: 0, jobLimitPpb: 1_000_000_000, entitled: true),
+      .leftIdle(to: 2))
+    XCTAssertEqual(destination.running, 2)
+    XCTAssertNil(source.serviceTime(2, now: 10))
+    XCTAssertEqual(source.readyMigrationCandidate(now: 10), 3)
+
+    let busyMachine = Machine()
+    var busy = SchedulerHeart(now: 0, identity: 3, machine: busyMachine)
+    XCTAssertTrue(busy.create(id: 9, qos: SchedClass.interactive))
+    XCTAssertEqual(busy.wake(9, now: 0), .leftIdle(to: 9))
+    XCTAssertNil(busy.pullReadyMigration(
+      from: &source, now: 10, jobUsedPpb: 0, jobLimitPpb: 1_000_000_000, entitled: true))
+    XCTAssertEqual(source.readyMigrationCandidate(now: 10), 3)
+  }
+
+  func testMigrationMovesReadyThreadAndRejectsDuplicateImport() throws {
+    let sourceMachine = Machine()
+    var source = SchedulerHeart(now: 0, identity: 1, machine: sourceMachine)
+    let destinationMachine = Machine()
+    var destination = SchedulerHeart(now: 0, identity: 2, machine: destinationMachine)
+    XCTAssertTrue(source.create(id: 1, qos: SchedClass.interactive))
+    XCTAssertTrue(source.create(id: 2, qos: SchedClass.background))
+    XCTAssertEqual(source.wake(2, now: 0), .leftIdle(to: 2))
+    XCTAssertEqual(source.wake(1, now: 0), .switched(from: 2, to: 1))
+
+    let migration = try XCTUnwrap(source.migrationSnapshot(2, now: 10))
+    XCTAssertTrue(migration.isReady)
+    XCTAssertEqual(migration.schedulingClass, SchedClass.background)
+    XCTAssertEqual(migration.realtimeReservationPpb, 0)
+    XCTAssertTrue(destination.canImportMigration(
+      migration, now: 10, jobUsedPpb: 0, jobLimitPpb: 1_000_000_000, entitled: true))
+    XCTAssertTrue(source.exportMigration(migration, now: 10))
+    XCTAssertNil(source.serviceTime(2, now: 10))
+    XCTAssertFalse(source.exportMigration(migration, now: 10))
+
+    XCTAssertEqual(destination.importMigration(
+      migration, now: 10, jobUsedPpb: 0, jobLimitPpb: 1_000_000_000, entitled: true),
+      .leftIdle(to: 2))
+    XCTAssertEqual(destination.running, 2)
+    XCTAssertEqual(destination.serviceTime(2, now: 10), 0)
+    XCTAssertNil(destination.importMigration(
+      migration, now: 10, jobUsedPpb: 0, jobLimitPpb: 1_000_000_000, entitled: true))
+  }
+
+  func testMigrationPreservesStarvationAgeAcrossCPUs() throws {
+    let sourceMachine = Machine()
+    var source = SchedulerHeart(now: 0, identity: 1, machine: sourceMachine)
+    let destinationMachine = Machine()
+    var destination = SchedulerHeart(now: 0, identity: 2, machine: destinationMachine)
+    XCTAssertTrue(source.create(id: 1, qos: SchedClass.interactive))
+    XCTAssertTrue(source.create(id: 2, qos: SchedClass.normal))
+    XCTAssertEqual(source.wake(2, now: 0), .leftIdle(to: 2))
+    XCTAssertEqual(source.wake(1, now: 0), .switched(from: 2, to: 1))
+    let migration = try XCTUnwrap(source.migrationSnapshot(2, now: 10))
+    XCTAssertTrue(source.exportMigration(migration, now: 10))
+
+    XCTAssertTrue(destination.create(id: 9, qos: SchedClass.interactive))
+    XCTAssertEqual(destination.wake(9, now: 0), .leftIdle(to: 9))
+    XCTAssertEqual(destination.importMigration(
+      migration, now: 101_000_000,
+      jobUsedPpb: 0, jobLimitPpb: 1_000_000_000, entitled: true),
+      .switched(from: 9, to: 2))
+  }
+
+  func testMigrationPreservesSleepingDeadlineBudgetAndReservation() throws {
+    let sourceMachine = Machine()
+    var source = SchedulerHeart(now: 0, identity: 1, machine: sourceMachine)
+    let destinationMachine = Machine()
+    var destination = SchedulerHeart(now: 0, identity: 2, machine: destinationMachine)
+    XCTAssertTrue(source.createDeadline(
+      id: 1, budget: 2_000_000, period: 10_000_000, deadline: 10_000_000,
+      jobUsedPpb: 0, jobLimitPpb: 1_000_000_000, entitled: true))
+    let reservation = reservationPpb(2_000_000, 10_000_000, 10_000_000)
+    XCTAssertEqual(source.cpu.deadlineUsedPpb, reservation)
+    XCTAssertEqual(source.wake(1, now: 0), .leftIdle(to: 1))
+    XCTAssertEqual(source.blockRunning(now: 1_000_000), .enteredIdle(from: 1))
+
+    let migration = try XCTUnwrap(source.migrationSnapshot(1, now: 1_000_000))
+    XCTAssertFalse(migration.isReady)
+    XCTAssertEqual(migration.schedulingClass, SchedClass.deadline)
+    XCTAssertEqual(migration.realtimeReservationPpb, reservation)
+    XCTAssertFalse(destination.canImportMigration(
+      migration, now: 1_000_000, jobUsedPpb: 0, jobLimitPpb: 0, entitled: true))
+    XCTAssertFalse(destination.canImportMigration(
+      migration, now: 1_000_000, jobUsedPpb: 0, jobLimitPpb: 1_000_000_000, entitled: false))
+    XCTAssertTrue(destination.canImportMigration(
+      migration, now: 1_000_000, jobUsedPpb: 0, jobLimitPpb: 1_000_000_000, entitled: true))
+    XCTAssertTrue(source.exportMigration(migration, now: 1_000_000))
+    XCTAssertEqual(source.cpu.deadlineUsedPpb, 0)
+
+    XCTAssertEqual(destination.importMigration(
+      migration, now: 1_000_000,
+      jobUsedPpb: 0, jobLimitPpb: 1_000_000_000, entitled: true), .remainedIdle)
+    XCTAssertEqual(destination.cpu.deadlineUsedPpb, reservation)
+    XCTAssertEqual(destination.wake(1, now: 1_000_000), .leftIdle(to: 1))
+    XCTAssertEqual(destination.serviceTime(1, now: 1_000_000), 1_000_000)
+    XCTAssertEqual(destination.nextSliceEnd(now: 1_000_000), 2_000_000)
+  }
+
+  func testMigrationRejectsRunningThreadAndStaleSnapshot() throws {
+    let machine = Machine()
+    var heart = SchedulerHeart(now: 0, identity: 1, machine: machine)
+    XCTAssertTrue(heart.create(id: 1, qos: SchedClass.normal))
+    XCTAssertTrue(heart.create(id: 2, qos: SchedClass.normal))
+    XCTAssertEqual(heart.wake(2, now: 0), .leftIdle(to: 2))
+    XCTAssertEqual(heart.wake(1, now: 0), .switched(from: 2, to: 1))
+    XCTAssertNil(heart.migrationSnapshot(1, now: 0))
+
+    let stale = try XCTUnwrap(heart.migrationSnapshot(2, now: 0))
+    XCTAssertEqual(heart.dispatch(now: 10), .unchanged(thread: 1))
+    XCTAssertFalse(heart.exportMigration(stale, now: 10))
+    let fresh = try XCTUnwrap(heart.migrationSnapshot(2, now: 10))
+    XCTAssertTrue(heart.exportMigration(fresh, now: 10))
+  }
+
   func testDirectServiceCallAndReplySwitchMachineContexts() throws {
     let machine = Machine()
     var heart = SchedulerHeart(now: 0, identity: 1, machine: machine)
@@ -330,6 +502,22 @@ final class SchedulerHeartTests: XCTestCase {
     XCTAssertEqual(heart.wake(1, now: 0), .unchanged(thread: 2))
     XCTAssertEqual(heart.nextSliceEnd(now: 1_000_000), 2_000_000)
     XCTAssertEqual(heart.dispatch(now: 2_000_000), .switched(from: 2, to: 1))
+  }
+
+  func testLoneDeadlineSchedulesBudgetAndReplenishmentEvents() {
+    let machine = Machine()
+    var heart = SchedulerHeart(now: 0, identity: 1, machine: machine)
+    XCTAssertTrue(heart.createDeadline(
+      id: 1, budget: 2_000_000, period: 10_000_000, deadline: 10_000_000,
+      jobUsedPpb: 0, jobLimitPpb: 1_000_000_000, entitled: true))
+    XCTAssertEqual(heart.wake(1, now: 0), .leftIdle(to: 1))
+    XCTAssertEqual(heart.nextSliceEnd(now: 0), 2_000_000)
+    XCTAssertEqual(heart.dispatch(now: 2_000_000), .unchanged(thread: 1))
+    XCTAssertEqual(heart.nextSliceEnd(now: 2_000_000), 10_000_000)
+    XCTAssertEqual(heart.dispatch(now: 10_000_000), .unchanged(thread: 1))
+    XCTAssertEqual(heart.nextSliceEnd(now: 10_000_000), 12_000_000)
+    XCTAssertTrue(heart.reclassify(1, qos: SchedClass.normal, now: 10_000_000))
+    XCTAssertNil(heart.nextSliceEnd(now: 10_000_000))
   }
 
   func testThrottledDeadlineReleasesBeforeIncumbentSliceEnds() {
