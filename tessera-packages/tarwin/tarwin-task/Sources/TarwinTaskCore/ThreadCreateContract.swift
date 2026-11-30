@@ -2,11 +2,30 @@ public enum NewThreadPhase: UInt8, Equatable, Sendable {
   case suspended, started
 }
 
+/// Proof that one user shadow-stack allocation belongs to this thread alone
+/// and is guarded on both sides. The allocation address remains architecture
+/// state; this contract carries the ownership and guard proof, not a layout.
+public struct UserShadowStackProof: Equatable, Sendable {
+  public let bytes: UInt64
+  public let privateToThread: Bool
+  public let guardBelow: Bool
+  public let guardAbove: Bool
+
+  public init?(bytes: UInt64, privateToThread: Bool, guardBelow: Bool, guardAbove: Bool) {
+    guard bytes != 0, privateToThread, guardBelow, guardAbove else { return nil }
+    self.bytes = bytes
+    self.privateToThread = privateToThread
+    self.guardBelow = guardBelow
+    self.guardAbove = guardAbove
+  }
+}
+
 public struct ThreadCreateContract: Equatable, Sendable {
   public let isa: TaskISA
   public let entry, argument, stackPointer, tcb: UInt64
   public let userStackBase, userStackBytes, userGuardBytes: UInt64
-  public let shadowStackBytes: UInt64
+  public let userShadowStack: UserShadowStackProof
+  public var shadowStackBytes: UInt64 { userShadowStack.bytes }
   public let kernelStackBytes: UInt64
   public let kernelShadowStackBytes: UInt64
   public private(set) var phase: NewThreadPhase
@@ -38,17 +57,20 @@ public struct ThreadCreateContract: Equatable, Sendable {
     shadowStackBytes: UInt64,
     shadowGuardBelow: Bool,
     shadowGuardAbove: Bool,
+    userShadowStackPrivate: Bool,
     kernelStackBytes: UInt64,
     kernelGuardBelow: Bool,
     kernelShadowStackBytes: UInt64
   ) {
     let page = isa.pageSize
-    guard userStackBase % page == 0, userStackBytes != 0, userStackBytes % page == 0,
+    guard let userShadowStack = UserShadowStackProof(
+      bytes: shadowStackBytes, privateToThread: userShadowStackPrivate,
+      guardBelow: shadowGuardBelow, guardAbove: shadowGuardAbove),
+      userStackBase % page == 0, userStackBytes != 0, userStackBytes % page == 0,
       userStackBytes <= UInt64.max - userStackBase,
       userGuardBytes >= 64 * 1024, userGuardBytes % page == 0, userGuardBelow,
       userStackBase >= userGuardBytes,
       shadowStackBytes == Self.requiredShadowStackBytes(forStack: userStackBytes, isa: isa),
-      shadowGuardBelow, shadowGuardAbove,
       kernelStackBytes == Self.requiredKernelStackBytes(for: isa), kernelGuardBelow,
       kernelShadowStackBytes != 0, kernelShadowStackBytes % page == 0,
       tcb % 64 == 0,
@@ -69,7 +91,7 @@ public struct ThreadCreateContract: Equatable, Sendable {
     self.userStackBase = userStackBase
     self.userStackBytes = userStackBytes
     self.userGuardBytes = userGuardBytes
-    self.shadowStackBytes = shadowStackBytes
+    self.userShadowStack = userShadowStack
     self.kernelStackBytes = kernelStackBytes
     self.kernelShadowStackBytes = kernelShadowStackBytes
     phase = .suspended

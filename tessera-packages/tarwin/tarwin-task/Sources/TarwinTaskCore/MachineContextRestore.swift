@@ -39,7 +39,8 @@ public struct ProcessAccessControlState: Equatable, Sendable {
 /// state the restore must carry independently of that process state.
 public struct MachineContextRestoreContract: Equatable, Sendable {
   public let accessControl: ProcessAccessControlState
-  public let userShadowStackBytes: UInt64
+  public let userShadowStack: UserShadowStackProof
+  public var userShadowStackBytes: UInt64 { userShadowStack.bytes }
   public let kernelShadowStackBytes: UInt64
   public let threadPointer: UInt64
   public let saveMask: ThreadStateSaveMask
@@ -53,7 +54,7 @@ public struct MachineContextRestoreContract: Equatable, Sendable {
       runtime.threadPointerValue() == thread.tcb
     else { return nil }
     accessControl = ProcessAccessControlState(contract: process)
-    userShadowStackBytes = thread.shadowStackBytes
+    userShadowStack = thread.userShadowStack
     kernelShadowStackBytes = thread.kernelShadowStackBytes
     threadPointer = runtime.threadPointerValue()
     saveMask = runtime.saveMaskForSwitch()
