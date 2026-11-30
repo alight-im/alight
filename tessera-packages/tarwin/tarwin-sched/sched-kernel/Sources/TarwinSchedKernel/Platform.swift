@@ -50,6 +50,10 @@ public enum KernelSchedulerFault: UInt8, Equatable, Sendable {
   case removedThreadResumed
   /// A thread the run queues hold has no record.
   case threadRecordMissing
+  /// Scheduler code was entered somewhere that executes for no processor.
+  case processorMissing
+  /// The architecture could not complete the register switch it selected.
+  case contextSwitchRefused
 }
 
 /// What programming the processor's wake source did. `programmed` carries
