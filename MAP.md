@@ -58,6 +58,9 @@ Files at the top:
   so validation cannot pass as a silent no-op. `release.yml` makes a tagged
   binary release of one published package on demand, after registered
   validation, reproducible scratch builds and exact asset verification pass.
+  Its plan refuses any local dependency in the release export closure that
+  the allow list does not publish, even when a private monorepo checkout can
+  resolve it, so unpublished code cannot be compiled into a public binary.
   Its checkouts, artifact transfers and idempotent publication step retry
   once across transient network loss without weakening the exact-tag and
   asset-set contract.
