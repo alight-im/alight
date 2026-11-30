@@ -8,15 +8,17 @@ import KwiftLog
 /// `POST <endpoint>` with a bearer token and `{"events": ["entry", …]}`,
 /// each entry formatted by ``TextLogBackend``.
 ///
-/// Entries are sent every ``flushInterval`` or once ``batchSize`` wait. A
-/// batch the service does not take is kept and sent again with the next,
-/// up to ``bufferLimit`` entries; past that the oldest go. The shipper
-/// cannot report its own trouble through KwiftLog (the report would wait
-/// behind the entries that are not going out), so outages and drops go to
-/// standard error, once per outage.
+/// Entries are sent every ``flushInterval`` or once ``batchSize`` wait, in
+/// batches of at most ``batchSize``. A batch the service does not take stays
+/// in the bounded buffer and is sent again with the next. Once ``bufferLimit``
+/// entries are waiting or in flight the oldest waiting ones go, so an outage
+/// cannot grow memory without bound. The shipper cannot report its own trouble
+/// through KwiftLog (the report would wait behind the entries that are not
+/// going out), so outages go to standard error once per outage and drops are
+/// reported there when a batch next succeeds.
 public actor HTTPLogShipper {
-  enum Item: Sendable {
-    case entry(String)
+  enum Signal: Sendable {
+    case entry
     case flush
   }
 
@@ -39,51 +41,61 @@ public actor HTTPLogShipper {
 
   public nonisolated let destination: Destination
   private let session: URLSession
-  private let items: AsyncStream<Item>
-  private let queue: AsyncStream<Item>.Continuation
-  private var pending: [String] = []
-  private var dropped = 0
+  private let entries: BoundedLogEntries
+  private let signals: AsyncStream<Signal>
+  private let signalContinuation: AsyncStream<Signal>.Continuation
+  private var reportedDrops = 0
   /// Why the last batch was not taken, while sending keeps failing.
   private var failing: String?
 
   public init(destination: Destination, session: URLSession = .shared) {
     self.destination = destination
     self.session = session
-    (items, queue) = AsyncStream.makeStream(of: Item.self, bufferingPolicy: .unbounded)
+    // One in-flight batch is part of the advertised buffer bound, so the
+    // waiting half reserves room for it rather than exceeding the bound
+    // whenever a network attempt overlaps a burst of new entries.
+    entries = BoundedLogEntries(limit: Self.bufferLimit - Self.batchSize)
+    (signals, signalContinuation) = AsyncStream.makeStream(of: Signal.self, bufferingPolicy: .bufferingNewest(1))
   }
 
   /// The backend whose events this shipper sends. Writing to it never
-  /// blocks: the formatted entry joins an unbounded queue.
-  public nonisolated var backend: HTTPLogBackend { HTTPLogBackend(queue: queue) }
+  /// blocks: the formatted entry joins the bounded buffer and one coalesced
+  /// signal wakes the shipping loop.
+  public nonisolated var backend: HTTPLogBackend {
+    HTTPLogBackend(entries: entries, signalContinuation: signalContinuation)
+  }
 
   /// Sends entries until cancelled, then sends what is left once.
   public func run() async {
-    let queue = queue
+    let signalContinuation = signalContinuation
+    let entries = entries
     await withTaskGroup(of: Void.self) { group in
       group.addTask {
         while !Task.isCancelled {
           do { try await Task.sleep(for: Self.flushInterval) } catch { break }
-          queue.yield(.flush)
+          signalContinuation.yield(.flush)
         }
-        queue.finish()
+        entries.finish()
+        signalContinuation.finish()
       }
-      for await item in items {
-        switch item {
-        case .entry(let entry):
-          pending.append(entry)
-          if pending.count >= Self.batchSize { await send() }
+      for await signal in signals {
+        switch signal {
+        case .entry:
+          await sendFullBatches()
         case .flush:
-          await send()
+          if await send() { await sendFullBatches() }
         }
       }
     }
-    await send()
+    await sendAll()
   }
 
-  /// Sends every pending entry; keeps them when the service refuses.
-  private func send() async {
-    guard !pending.isEmpty else { return }
-    let batch = pending
+  /// Sends the oldest waiting entries; keeps them when the service refuses.
+  /// Returns whether the service took the batch.
+  @discardableResult
+  private func send() async -> Bool {
+    let batch = entries.takeFirst(limit: Self.batchSize)
+    guard !batch.isEmpty else { return true }
     var request = URLRequest(url: destination.endpoint)
     request.httpMethod = "POST"
     request.timeoutInterval = 10
@@ -95,47 +107,73 @@ public actor HTTPLogShipper {
       let (_, response) = try await session.data(for: request)
       let status = (response as? HTTPURLResponse)?.statusCode ?? 0
       guard (200..<300).contains(status) else {
+        entries.requeueFront(batch)
         keep(reason: "\(destination.endpoint.absoluteString) answered \(status)")
-        return
+        return false
       }
-      pending.removeFirst(batch.count)
       if let failing {
         TextLogBackend.writeStandardError("log shipper: \(destination.endpoint.absoluteString) takes entries again after: \(failing)")
         self.failing = nil
       }
-      if dropped > 0 {
-        TextLogBackend.writeStandardError("log shipper: \(dropped) entries were dropped while it was unreachable")
-        dropped = 0
+      let totalDrops = entries.droppedCount
+      if totalDrops > reportedDrops {
+        TextLogBackend.writeStandardError(
+          "log shipper: \(totalDrops - reportedDrops) entries were dropped because the buffer was full"
+        )
+        reportedDrops = totalDrops
       }
+      return true
     } catch {
+      entries.requeueFront(batch)
       keep(reason: "\(destination.endpoint.absoluteString): \(error)")
+      return false
     }
   }
 
-  /// Leaves the entries pending, past the limit dropping the oldest.
+  /// Sends batches while enough entries are waiting for a full one. Coalesced
+  /// signals mean one wake can represent many writes; stopping after one
+  /// batch would leave the backlog asleep until the next flush.
+  private func sendFullBatches() async {
+    while entries.count >= Self.batchSize {
+      guard await send() else { return }
+    }
+  }
+
+  /// Sends every buffered entry after the input stream finishes, stopping at
+  /// the first batch the service does not take.
+  private func sendAll() async {
+    while entries.count > 0 {
+      guard await send() else { return }
+    }
+  }
+
+  /// Leaves the entries buffered for the next send.
   private func keep(reason: String) {
     if failing == nil {
       TextLogBackend.writeStandardError("log shipper: entries are held: \(reason)")
     }
     failing = reason
-    guard pending.count > Self.bufferLimit else { return }
-    let excess = pending.count - Self.bufferLimit
-    pending.removeFirst(excess)
-    dropped += excess
   }
 }
 
 /// The KwiftLog backend of an ``HTTPLogShipper``.
 public struct HTTPLogBackend: LogBackend {
-  private let queue: AsyncStream<HTTPLogShipper.Item>.Continuation
+  private let entries: BoundedLogEntries
+  private let signalContinuation: AsyncStream<HTTPLogShipper.Signal>.Continuation
   private let text = TextLogBackend { _ in }
 
-  init(queue: AsyncStream<HTTPLogShipper.Item>.Continuation) {
-    self.queue = queue
+  init(
+    entries: BoundedLogEntries,
+    signalContinuation: AsyncStream<HTTPLogShipper.Signal>.Continuation
+  ) {
+    self.entries = entries
+    self.signalContinuation = signalContinuation
   }
 
   public func write(_ event: LogEvent) {
-    queue.yield(.entry(text.format(event)))
+    if entries.append(text.format(event)) {
+      signalContinuation.yield(.entry)
+    }
   }
 }
 
