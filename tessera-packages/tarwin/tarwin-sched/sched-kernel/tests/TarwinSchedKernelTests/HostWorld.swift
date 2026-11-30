@@ -330,11 +330,20 @@ final class HostWorld: @unchecked Sendable {
     host.start()
   }
 
+  /// Create a thread without making it runnable. Called from a context.
+  @discardableResult
+  func spawnSuspended(
+    _ thread: UInt64, qos: UInt8, _ body: @escaping @Sendable (HostWorld) -> Void
+  ) -> Bool {
+    guard scheduler.create(thread: thread, qos: qos) else { return false }
+    host(thread, body)
+    return true
+  }
+
   /// Create a thread and make it runnable. Called from a context.
   @discardableResult
   func spawn(_ thread: UInt64, qos: UInt8, _ body: @escaping @Sendable (HostWorld) -> Void) -> Bool {
-    guard scheduler.create(thread: thread, qos: qos) else { return false }
-    host(thread, body)
+    guard spawnSuspended(thread, qos: qos, body) else { return false }
     return scheduler.wake(thread)
   }
 

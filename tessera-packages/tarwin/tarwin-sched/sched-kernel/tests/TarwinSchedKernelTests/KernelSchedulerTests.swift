@@ -241,6 +241,78 @@ final class KernelSchedulerTests: XCTestCase {
     XCTAssertEqual(result.withLock { $0 }, [true, true, true, true, true, true])
   }
 
+  /// Sections 11.1 and 12.2: the scheduler's job-freeze veto stops a
+  /// running thread from receiving more processor time until thaw releases
+  /// exactly that veto. The operation is idempotent and refuses a thread
+  /// the scheduler does not hold.
+  func testUserReturnStopFreezesRunningThreadUntilReleased() {
+    let world = HostWorld(cpus: 4)
+    let stop = Atomic<Bool>(false)
+    let work = Atomic<UInt64>(0)
+    let result = Mutex<[Bool]>([])
+    world.boot { [millisecond] world in
+      let scheduler = world.scheduler!
+      world.spawn(2, qos: SchedClass.normal) { world in
+        _ = world.spin {
+          work.add(1, ordering: .relaxed)
+          return stop.load(ordering: .relaxed)
+        }
+      }
+      var checks = [world.spin { work.load(ordering: .relaxed) > 0 }]
+      checks.append(scheduler.isStoppedAtUserReturn(2) == false)
+      checks.append(scheduler.stopAtUserReturn(2))
+      checks.append(scheduler.stopAtUserReturn(2))
+      checks.append(scheduler.isStoppedAtUserReturn(2) == true)
+      _ = scheduler.sleep(until: scheduler.monotonic() + 30 * millisecond, tolerance: .strict)
+      let frozenWork = work.load(ordering: .relaxed)
+      _ = scheduler.sleep(until: scheduler.monotonic() + 30 * millisecond, tolerance: .strict)
+      checks.append(work.load(ordering: .relaxed) == frozenWork)
+      checks.append(scheduler.releaseFromUserReturnStop(2))
+      checks.append(scheduler.isStoppedAtUserReturn(2) == false)
+      checks.append(world.spin { work.load(ordering: .relaxed) > frozenWork })
+      stop.store(true, ordering: .relaxed)
+      let unknown = UInt64(world.threadLimit) + 1
+      checks.append(!scheduler.stopAtUserReturn(unknown))
+      checks.append(scheduler.isStoppedAtUserReturn(unknown) == nil)
+      result.withLock { $0 = checks }
+      world.done.signal()
+    }
+    XCTAssertTrue(world.finish())
+    XCTAssertEqual(result.withLock { $0.count }, 11)
+    XCTAssertTrue(result.withLock { $0.allSatisfy { $0 } })
+  }
+
+  /// A wake does not launder a frozen thread back into execution: the
+  /// thread may become runnable in the run queue, but the independent
+  /// user-return veto keeps it off every processor until thaw.
+  func testWokenThreadStaysFrozenUntilUserReturnStopIsReleased() {
+    let world = HostWorld(cpus: 2)
+    let stop = Atomic<Bool>(false)
+    let work = Atomic<UInt64>(0)
+    let result = Mutex<[Bool]>([])
+    world.boot { [millisecond] world in
+      let scheduler = world.scheduler!
+      var checks = [
+        world.spawnSuspended(2, qos: SchedClass.normal) { world in
+          work.add(1, ordering: .relaxed)
+          _ = world.spin { stop.load(ordering: .relaxed) }
+        },
+      ]
+      checks.append(scheduler.stopAtUserReturn(2))
+      checks.append(scheduler.wake(2))
+      _ = scheduler.sleep(until: scheduler.monotonic() + 30 * millisecond, tolerance: .strict)
+      checks.append(work.load(ordering: .relaxed) == 0)
+      checks.append(scheduler.releaseFromUserReturnStop(2))
+      checks.append(world.spin { work.load(ordering: .relaxed) != 0 })
+      stop.store(true, ordering: .relaxed)
+      result.withLock { $0 = checks }
+      world.done.signal()
+    }
+    XCTAssertTrue(world.finish())
+    XCTAssertEqual(result.withLock { $0.count }, 6)
+    XCTAssertTrue(result.withLock { $0.allSatisfy { $0 } })
+  }
+
   /// A processor taken out of placement gets no woken thread.
   func testOfflineProcessorReceivesNoWokenThread() {
     let world = HostWorld(cpus: 4)

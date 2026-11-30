@@ -196,6 +196,90 @@ extension KernelScheduler {
     return true
   }
 
+  /// Install or clear a thread's job-freeze user-return veto. The mutation
+  /// is made on the run queue that owns the thread; when that is another
+  /// processor its reschedule interrupt performs the machine switch there,
+  /// while a mutation on this processor is settled before normal execution
+  /// resumes. The result is whether the thread exists in the scheduler, not
+  /// whether the bit changed: freeze and thaw are idempotent because the
+  /// job controller retries them after an unrelated failure.
+  // Invariant: The storage, the processor indices and the thread's record
+  // are as this file's header states, used under the scheduler lock.
+  @_semantics("tarwin.context.any")
+  private func stateUserReturnStopLocked(
+    _ thread: UInt64, stopped: Bool, now: UInt64
+  ) -> (applied: Bool, changed: Bool, resident: Int) {
+    guard let record = unsafe Platform.record(of: thread) else { return (false, false, -1) }
+    let resident = unsafe record.pointee.resident
+    guard resident >= 0, resident < cpuCount else { return (false, false, -1) }
+    guard let before = unsafe heart(resident).pointee.isStoppedAtUserReturn(thread),
+      unsafe heart(resident).pointee.stateUserReturnStop(thread, stopped: stopped, now: now)
+    else { return (false, false, -1) }
+    return (true, before != stopped, resident)
+  }
+
+  /// Mark a thread stopped at its user-return boundary. The job/first-entry
+  /// composer calls this only after its own freeze gate has committed the
+  /// stop. A running thread on another processor is taken off that processor
+  /// by its reschedule interrupt; a mutation on this processor is reflected
+  /// in dispatch before normal execution resumes. False only when the
+  /// scheduler does not hold the thread.
+  // Invariant: as this file's header states.
+  @_semantics("tarwin.context.any")
+  @discardableResult
+  public func stopAtUserReturn(_ thread: UInt64) -> Bool {
+    let mask = enter()
+    let cpu = Platform.currentCPU()
+    let now = monotonic()
+    let result = stateUserReturnStopLocked(thread, stopped: true, now: now)
+    if result.changed {
+      notify(result.resident, from: cpu)
+      settle(cpu)
+    }
+    leave(mask)
+    return result.applied
+  }
+
+  /// Release a thread's job-freeze user-return veto after the whole job
+  /// ancestry has thawed. Releasing never clears a genuine wait state; it
+  /// only removes the independent scheduler veto. False only when the
+  /// scheduler does not hold the thread.
+  // Invariant: as this file's header states.
+  @_semantics("tarwin.context.any")
+  @discardableResult
+  public func releaseFromUserReturnStop(_ thread: UInt64) -> Bool {
+    let mask = enter()
+    let cpu = Platform.currentCPU()
+    let now = monotonic()
+    let result = stateUserReturnStopLocked(thread, stopped: false, now: now)
+    if result.changed {
+      notify(result.resident, from: cpu)
+      settle(cpu)
+    }
+    leave(mask)
+    return result.applied
+  }
+
+  /// Whether the scheduler vetoes the thread's return to user for a job
+  /// freeze, or nil when the scheduler does not hold it.
+  // Invariant: as this file's header states.
+  @_semantics("tarwin.context.any")
+  public func isStoppedAtUserReturn(_ thread: UInt64) -> Bool? {
+    let mask = enter()
+    guard let record = unsafe Platform.record(of: thread) else {
+      leave(mask)
+      return nil
+    }
+    let resident = unsafe record.pointee.resident
+    guard resident >= 0, resident < cpuCount else {
+      leave(mask)
+      return nil
+    }
+    let stopped = unsafe heart(resident).pointee.isStoppedAtUserReturn(thread)
+    leave(mask)
+    return stopped
+  }
+
   /// Take a thread out of the scheduler for good, releasing its reservation
   /// and its sleep timer, ending the wait it was in on another thread's
   /// work, and wait until its processor has let go of it. A thread that

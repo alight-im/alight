@@ -210,6 +210,19 @@ final class KernelSchedulerBenchmarks: XCTestCase {
     }
   }
 
+  /// Stop and release one thread at the user-return boundary beside the
+  /// thread limit's worth of residents. Each operation touches only the
+  /// resident queue and its processor's completion path.
+  func testUserReturnStopBenchmarkAtThreadLimit() {
+    let scheduler = filled()
+    measure {
+      for _ in 0..<1_024 {
+        XCTAssertTrue(scheduler.stopAtUserReturn(1))
+        XCTAssertTrue(scheduler.releaseFromUserReturnStop(1))
+      }
+    }
+  }
+
   /// Create and remove a thread beside the thread limit's worth of others.
   func testCreateAndRemoveBenchmarkAtThreadLimit() {
     let scheduler = filled()
