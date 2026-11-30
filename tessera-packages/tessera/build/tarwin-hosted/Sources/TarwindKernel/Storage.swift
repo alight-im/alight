@@ -91,6 +91,12 @@ final class KernelProcess {
     execution = arena.store(consume lifecycle)
   }
   private let cells: UnsafeMutableBufferPointer<HandleCell>
+  /// Exact fixed handle-table storage allocated for this process. The hosted
+  /// composition preallocates the table at process creation, so every slot's
+  /// storage is kernel memory whether or not a handle currently occupies it.
+  var handleTableStorageBytes: UInt64 {
+    UInt64(cells.count) * UInt64(MemoryLayout<HandleCell>.stride)
+  }
   deinit { cells.deinitialize() }
   func withHandles<R>(_ tree: borrowing JobTree, _ body: (inout HandleTable) -> R) -> R? {
     execution.pointee.withHandles(tree: tree, body)

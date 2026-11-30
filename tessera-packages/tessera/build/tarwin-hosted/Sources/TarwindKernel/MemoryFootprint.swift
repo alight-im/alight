@@ -146,9 +146,52 @@ extension KernelState {
     return totals
   }
 
+
+  /// Fixed per-process handle-table storage. Unlike object reachability this
+  /// storage cannot move between processes: the table is allocated with the
+  /// process and destroyed with it, so its exact capacity is charged directly.
+  func handleMetadataFootprints() -> [TarwindProcessID: UInt64] {
+    var totals: [TarwindProcessID: UInt64] = [:]
+    for (process, record) in processes { totals[process] = record.handleTableStorageBytes }
+    return totals
+  }
+
+  /// Object-header storage follows live reachability, not the minting job or
+  /// creator. Duplicate handles in one process count once; cross-process
+  /// sharing, IPC transit and kernel-only references are external. A dead or
+  /// unreachable header therefore leaves process footprint even though the
+  /// hosted arena reclamation itself is deferred.
+  func objectMetadataFootprints() -> [TarwindProcessID: UInt64] {
+    var totals: [TarwindProcessID: UInt64] = [:]
+    let bytes = UInt64(MemoryLayout<ObjectHeader>.stride)
+    for header in headers {
+      var family = Set<TarwindProcessID?>()
+      for (process, record) in processes where record.handleReader.containsObject(UnsafePointer(header)) {
+        family.insert(process)
+      }
+      if family.isEmpty || externallyQueued(UnsafePointer(header)) { family.insert(nil) }
+      guard family.count == 1, let owner = family.first.flatMap({ $0 }) else { continue }
+      var total = totals[owner] ?? 0
+      addFootprintBytes(bytes, to: &total)
+      totals[owner] = total
+    }
+    return totals
+  }
+
+  func fixedMetadataFootprints() -> [TarwindProcessID: UInt64] {
+    var totals = handleMetadataFootprints()
+    for (process, bytes) in objectMetadataFootprints() {
+      var total = totals[process] ?? 0
+      addFootprintBytes(bytes, to: &total)
+      totals[process] = total
+    }
+    return totals
+  }
+
   func exactFootprint(
     of record: KernelProcess, memoryObjects: [TarwindProcessID: UInt64]? = nil,
-    ipcBuffers: [TarwindProcessID: UInt64]? = nil
+    ipcBuffers: [TarwindProcessID: UInt64]? = nil,
+    fixedMetadata: [TarwindProcessID: UInt64]? = nil
   ) -> UInt64 {
     var total = record.hosted?.space.footprint ?? 0
     if let process = processObjects[record.processHeader.pointee.koid] {
@@ -156,6 +199,9 @@ extension KernelState {
         addFootprintBytes(bytes, to: &total)
       }
       if let bytes = (ipcBuffers ?? ipcBufferFootprints())[process] {
+        addFootprintBytes(bytes, to: &total)
+      }
+      if let bytes = (fixedMetadata ?? fixedMetadataFootprints())[process] {
         addFootprintBytes(bytes, to: &total)
       }
     }
@@ -171,9 +217,12 @@ extension KernelState {
     let records = processes.map { $0.value }
     let memoryObjects = memoryObjectFootprints()
     let ipcBuffers = ipcBufferFootprints()
+    let fixedMetadata = fixedMetadataFootprints()
     for record in records {
       guard processes.values.contains(where: { $0 === record }) else { continue }
-      synchronizeFootprint(record, memoryObjects: memoryObjects, ipcBuffers: ipcBuffers)
+      synchronizeFootprint(
+        record, memoryObjects: memoryObjects, ipcBuffers: ipcBuffers,
+        fixedMetadata: fixedMetadata)
     }
   }
 }

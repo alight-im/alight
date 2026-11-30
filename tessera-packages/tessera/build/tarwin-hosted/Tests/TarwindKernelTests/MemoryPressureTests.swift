@@ -56,6 +56,13 @@ final class MemoryPressureTests: XCTestCase {
     kernel.state.lock.withLock { kernel.state.serviceMemoryPressure() }
   }
 
+  private var handleTableBytes: UInt64 {
+    UInt64(256 * MemoryLayout<HandleCell>.stride)
+  }
+  private var objectHeaderBytes: UInt64 {
+    UInt64(MemoryLayout<ObjectHeader>.stride)
+  }
+
   private func call(_ kernel: Tarwind, _ process: TarwindProcessID,
     _ number: UInt64, _ arguments: [UInt64] = []) -> CallResult {
     var words = arguments
@@ -97,7 +104,7 @@ final class MemoryPressureTests: XCTestCase {
     XCTAssertEqual(hosted.space.footprint, 0)
     XCTAssertEqual(terminated.count, 1)
     let event = kernel.state.lock.withLock { kernel.state.jetsamLedger.pointee.event(1) }
-    XCTAssertEqual(event?.bytes, 2 * objectPage)
+    XCTAssertEqual(event?.bytes, 2 * objectPage + handleTableBytes + objectHeaderBytes)
   }
 
   func testWarningSignalsProcessAndReclaimsVolatileMemoryWithoutJetsam() throws {
@@ -155,12 +162,12 @@ final class MemoryPressureTests: XCTestCase {
     let event = kernel.state.lock.withLock { kernel.state.jetsamLedger.pointee.event(1) }
     XCTAssertEqual(event?.koid, koid)
     XCTAssertEqual(event?.band, 0)
-    XCTAssertEqual(event?.bytes, hostedPageSize)
+    XCTAssertEqual(event?.bytes, hostedPageSize + handleTableBytes)
     XCTAssertEqual(event?.reason, .memoryPressure)
   }
 
 
-  func testCriticalReclaimsSystemCriticalMemoryWithoutPanic() throws {
+  func testCriticalReclaimsSystemCriticalMemoryThenPanicsOnUnreclaimableFootprint() throws {
     let host = RecordingHost()
     let kernel = try boot(host)
     defer { kernel.shutdown() }
@@ -175,8 +182,8 @@ final class MemoryPressureTests: XCTestCase {
 
     servicePressure(kernel, .critical)
     XCTAssertEqual(hosted.space.footprint, 0)
-    XCTAssertEqual(host.lock.withLock { host.panics }, 0)
-    XCTAssertFalse(kernel.state.lock.withLock { kernel.state.stopped })
+    XCTAssertEqual(host.lock.withLock { host.panics }, 1)
+    XCTAssertTrue(kernel.state.lock.withLock { kernel.state.stopped })
   }
 
   func testCriticalWithoutNoncriticalVictimPanics() throws {
@@ -197,7 +204,7 @@ final class MemoryPressureTests: XCTestCase {
     makeRootCached(kernel)
     kernel.state.lock.withLock {
       var policy = kernel.state.jobTree.pointee.policy(kernel.state.jobTree.pointee.root)!
-      policy.footprint = hostedPageSize
+      policy.footprint = hostedPageSize + handleTableBytes
       XCTAssertTrue(kernel.state.jobTree.pointee.tighten(kernel.state.jobTree.pointee.root, to: policy))
     }
     let process = kernel.createKernelProcess(name: "footprint-limit")
@@ -219,7 +226,7 @@ final class MemoryPressureTests: XCTestCase {
     let event = kernel.state.lock.withLock { kernel.state.jetsamLedger.pointee.event(1) }
     XCTAssertEqual(event?.koid, koid)
     XCTAssertEqual(event?.band, 0)
-    XCTAssertEqual(event?.bytes, 2 * hostedPageSize)
+    XCTAssertEqual(event?.bytes, 2 * hostedPageSize + handleTableBytes)
     XCTAssertEqual(event?.reason, .footprintLimit)
     XCTAssertFalse(kernel.state.lock.withLock { kernel.state.stopped })
   }
@@ -230,7 +237,7 @@ final class MemoryPressureTests: XCTestCase {
     makeRootCached(kernel)
     kernel.state.lock.withLock {
       var policy = kernel.state.jobTree.pointee.policy(kernel.state.jobTree.pointee.root)!
-      policy.footprint = hostedPageSize
+      policy.footprint = hostedPageSize + handleTableBytes
       XCTAssertTrue(kernel.state.jobTree.pointee.tighten(kernel.state.jobTree.pointee.root, to: policy))
     }
     let process = kernel.createKernelProcess(name: "footprint-at-limit")
@@ -244,7 +251,7 @@ final class MemoryPressureTests: XCTestCase {
       kernel.state.synchronizeFootprint(record)
       XCTAssertEqual(
         kernel.state.jobTree.pointee.usage(kernel.state.jobTree.pointee.root)?.footprint,
-        hostedPageSize)
+        hostedPageSize + handleTableBytes)
     }
     XCTAssertTrue(terminated.isEmpty)
     XCTAssertFalse(kernel.state.lock.withLock { kernel.state.stopped })

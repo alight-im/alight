@@ -265,6 +265,7 @@ final class KernelState: @unchecked Sendable {
       headers.append(stored)
       processes[id] = process
       processObjects[stored.pointee.koid] = id
+      synchronizeFootprint(process)
       return id
     }
   }
