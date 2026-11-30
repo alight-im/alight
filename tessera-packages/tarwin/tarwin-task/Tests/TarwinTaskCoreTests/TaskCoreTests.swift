@@ -685,7 +685,7 @@ private func withJobTable(_ body: (inout JobTable) throws -> Void) throws {
     #expect(rootChannel)
     #expect(childChannel)
 
-    var registers = [UInt64](repeating: 0, count: 31)
+    let registers = [UInt64](repeating: 0, count: 31)
     let backtrace: [UInt64] = [0x100]
     var scratch = [UInt64](repeating: 0, count: 4)
     var delivered: [UInt64] = []
@@ -799,6 +799,64 @@ private func withJobTable(_ body: (inout JobTable) throws -> Void) throws {
   #expect(events == [
     "handles:3", "memory:4096", "memory:4096", "observers:2", "job:9",
   ])
+}
+
+@Test func machineContextRestoreCarriesProcessAccessControlExactlyOncePerProcess() {
+  func contract(
+    process: UInt64, isa: TaskISA, range: SyscallRange? = nil
+  ) -> ProcessLaunchContract {
+    ProcessLaunchContract(
+      isa: isa,
+      identity: ProcessIdentity(
+        application: 7, process: process, team: 9,
+        signingSource: .tessera, developerMode: false),
+      entitlements: 0x33, entitlementCeiling: 0xff,
+      keys: keys(), memoryTagging: .disabled, vscale: 0,
+      syscallRange: range ?? SyscallRange(first: 1, last: 200)!,
+      bootstrapChannel: 55, startupHandles: 2,
+      launchResource: 77, addressSpace: 61, handleTable: 62,
+      processHandle: 63, launcherChannel: 64)!
+  }
+
+  let process = contract(process: 108, isa: .aarch64)
+  let thread = threadContract(.aarch64)
+  var runtime = ThreadRuntimeState(isa: .aarch64, tcb: thread.tcb)!
+  #expect(runtime.firstUse(.sve) == .trapOnceAndEnable)
+  let restore = MachineContextRestoreContract(process: process, thread: thread, runtime: runtime)
+  #expect(restore != nil)
+  #expect(restore?.accessControl.process == 108)
+  #expect(restore?.accessControl.keys == process.keys)
+  #expect(restore?.accessControl.memoryTagging == process.memoryTagging)
+  #expect(restore?.accessControl.vscale == process.vscale)
+  #expect(restore?.accessControl.syscallRange == process.syscallRange)
+  #expect(restore?.userShadowStackBytes == thread.shadowStackBytes)
+  #expect(restore?.kernelShadowStackBytes == thread.kernelShadowStackBytes)
+  #expect(restore?.threadPointer == thread.tcb)
+  #expect(restore?.saveMask.baseFloatingPointAndVector == true)
+  #expect(restore?.saveMask.sve == true)
+  #expect(restore?.processInstall(after: nil) == .installProcessState)
+
+  let secondThread = threadContract(.aarch64, entry: 0x21_0000, argument: 77)
+  let secondRuntime = ThreadRuntimeState(isa: .aarch64, tcb: secondThread.tcb)!
+  let sameProcess = MachineContextRestoreContract(
+    process: process, thread: secondThread, runtime: secondRuntime)
+  #expect(sameProcess?.processInstall(after: restore?.accessControl) == .retainProcessState)
+
+  let otherProcess = contract(process: 109, isa: .aarch64)
+  let other = MachineContextRestoreContract(
+    process: otherProcess, thread: thread, runtime: runtime)
+  #expect(other?.processInstall(after: restore?.accessControl) == .installProcessState)
+
+  let inconsistent = contract(
+    process: 108, isa: .aarch64, range: SyscallRange(first: 1, last: 199)!)
+  let inconsistentRestore = MachineContextRestoreContract(
+    process: inconsistent, thread: thread, runtime: runtime)
+  #expect(inconsistentRestore?.processInstall(after: restore?.accessControl) == nil)
+
+  let x64Process = contract(process: 110, isa: .x64)
+  #expect(MachineContextRestoreContract(process: x64Process, thread: thread, runtime: runtime) == nil)
+  let wrongRuntime = ThreadRuntimeState(isa: .aarch64, tcb: thread.tcb + 64)!
+  #expect(MachineContextRestoreContract(process: process, thread: thread, runtime: wrongRuntime) == nil)
 }
 
 @Test func lazyExtendedVectorStateIsPerThreadWhileBaseStateIsEager() {

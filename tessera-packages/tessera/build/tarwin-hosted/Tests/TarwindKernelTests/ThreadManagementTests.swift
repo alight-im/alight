@@ -89,6 +89,37 @@ final class ThreadManagementTests: XCTestCase {
     kernel.state.lock.withLock { kernel.state.threadObjects[thread] }
   }
 
+  func testThreadExecutionMetadataChargesExecutingProcessNotHandleFamily() throws {
+    let kernel = try boot()
+    defer { kernel.shutdown() }
+    let process = kernel.createKernelProcess(name: "thread-metadata-owner")
+    let peer = kernel.createKernelProcess(name: "thread-metadata-peer")
+    let seeded = try XCTUnwrap(seedThread(kernel, process))
+    let bytes = UInt64(MemoryLayout<ThreadExecution>.stride)
+    var charges = kernel.state.lock.withLock { kernel.state.threadMetadataFootprints() }
+    XCTAssertEqual(charges[process], bytes)
+    XCTAssertNil(charges[peer])
+
+    try kernel.state.lock.withLock {
+      let state = kernel.state
+      let source = try XCTUnwrap(state.processes[process])
+      let target = try XCTUnwrap(state.processes[peer])
+      let header = try XCTUnwrap(state.threadObjects[seeded.thread]?.header)
+      guard case .found(let grant) = source.handleReader.pinWithinEpoch(
+        seeded.handle, kind: TarwinKind.thread, need: TarwinRights.duplicate)
+      else { return XCTFail("thread handle pin failed") }
+      let result = target.withHandlesWriter { table in
+        table.install(grant.header, rights: grant.rights)
+      }
+      grant.drop { state.retired.append($0) }
+      guard case .installed = result else { return XCTFail("peer thread handle install failed") }
+      state.synchronizeAllFootprints()
+    }
+    charges = kernel.state.lock.withLock { kernel.state.threadMetadataFootprints() }
+    XCTAssertEqual(charges[process], bytes)
+    XCTAssertNil(charges[peer])
+  }
+
   func testThreadIdReturnsObjectKoid() throws {
     let kernel = try boot()
     defer { kernel.shutdown() }
