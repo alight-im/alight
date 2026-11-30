@@ -680,7 +680,9 @@ public struct BootstrapCPU: ~Copyable {
     if !starvationQuantum && runningClass != SchedClass.deadline
       && readyClass < runningClass && bound != 0
     {
-      end = min(end, max(now, Self.sum(slots[j].readyAt, bound)))
+      let exactBoundary = Self.sum(slots[j].readyAt, bound)
+      let strictBoundary = exactBoundary == .max ? .max : exactBoundary + 1
+      end = min(end, max(now, strictBoundary))
     }
     return end
   }

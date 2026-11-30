@@ -33,8 +33,9 @@ final class TarwinSchedTests: XCTestCase {
     let interactive = key(SchedClass.interactive, 2)
     let deadline = key(SchedClass.deadline, 3)
     XCTAssertTrue(dispatchBefore(interactive, normal, 100_000_009))
-    XCTAssertTrue(dispatchBefore(normal, interactive, 100_000_010))
-    XCTAssertFalse(dispatchBefore(normal, deadline, 100_000_010))
+    XCTAssertFalse(dispatchBefore(normal, interactive, 100_000_010))
+    XCTAssertTrue(dispatchBefore(normal, interactive, 100_000_011))
+    XCTAssertFalse(dispatchBefore(normal, deadline, 100_000_011))
     XCTAssertEqual(virtualSlice(3_000_000, 0), 3_000_000)
     XCTAssertGreaterThan(virtualSlice(3_000_000, -16), virtualSlice(3_000_000, 15))
     let cpu = CpuOffer(

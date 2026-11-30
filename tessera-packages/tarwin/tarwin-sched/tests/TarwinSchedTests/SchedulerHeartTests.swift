@@ -492,14 +492,14 @@ final class SchedulerHeartTests: XCTestCase {
       jobUsedPpb: 0, jobLimitPpb: 1_000_000_000, entitled: true))
     XCTAssertEqual(heart.wake(1, now: 0), .leftIdle(to: 1))
     XCTAssertEqual(heart.wake(2, now: 0), .switched(from: 1, to: 2))
-    XCTAssertEqual(heart.dispatch(now: 100_000_000), .switched(from: 2, to: 1))
-    XCTAssertEqual(heart.nextSliceEnd(now: 100_000_000), 103_000_000)
+    XCTAssertEqual(heart.dispatch(now: 100_000_001), .switched(from: 2, to: 1))
+    XCTAssertEqual(heart.nextSliceEnd(now: 100_000_001), 103_000_001)
     heart.machine.events.removeAll()
     XCTAssertEqual(heart.wake(3, now: 101_000_000), .switched(from: 1, to: 3))
     XCTAssertEqual(heart.machine.events, [.save(1), .restore(3)])
     // Deadline precedence interrupts, rather than cancels, the owed quantum.
     XCTAssertEqual(heart.dispatch(now: 102_000_000), .switched(from: 3, to: 1))
-    guard case .switched(from: 1, to: _) = heart.dispatch(now: 104_000_000) else {
+    guard case .switched(from: 1, to: _) = heart.dispatch(now: 104_000_001) else {
       return XCTFail("the completed starvation quantum must yield to a higher class")
     }
   }
@@ -575,8 +575,8 @@ final class SchedulerHeartTests: XCTestCase {
     for tick: UInt64 in [20, 40, 60, 80, 100] {
       XCTAssertEqual(heart.dispatch(now: tick * 1_000_000), .unchanged(thread: 1))
     }
-    XCTAssertEqual(heart.nextSliceEnd(now: 100_000_000), 105_000_000)
-    XCTAssertEqual(heart.dispatch(now: 105_000_000), .switched(from: 1, to: 2))
+    XCTAssertEqual(heart.nextSliceEnd(now: 100_000_000), 105_000_001)
+    XCTAssertEqual(heart.dispatch(now: 105_000_001), .switched(from: 1, to: 2))
   }
 
   func testStarvationTimerDoesNotPreemptDeadlineBudget() {

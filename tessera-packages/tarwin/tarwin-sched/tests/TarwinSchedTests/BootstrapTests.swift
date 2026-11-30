@@ -268,6 +268,24 @@ final class BootstrapTests: XCTestCase {
     XCTAssertNil(cpu.nextSliceEnd(now: .max))
   }
 
+  func testStarvationBoundIsStrictlyExceeded() {
+    var exact = BootstrapCPU(now: 0)
+    XCTAssertTrue(exact.create(id: 1, qos: SchedClass.normal))
+    XCTAssertTrue(exact.create(id: 2, qos: SchedClass.interactive))
+    XCTAssertTrue(exact.wake(1, now: 0))
+    XCTAssertTrue(exact.wake(2, now: 0))
+    XCTAssertEqual(exact.select(now: 0), 2)
+    XCTAssertEqual(exact.select(now: 100_000_000), 2)
+
+    var beyond = BootstrapCPU(now: 0)
+    XCTAssertTrue(beyond.create(id: 1, qos: SchedClass.normal))
+    XCTAssertTrue(beyond.create(id: 2, qos: SchedClass.interactive))
+    XCTAssertTrue(beyond.wake(1, now: 0))
+    XCTAssertTrue(beyond.wake(2, now: 0))
+    XCTAssertEqual(beyond.select(now: 0), 2)
+    XCTAssertEqual(beyond.select(now: 100_000_001), 1)
+  }
+
   func testStarvedDefaultGetsAQuantumDespiteInterveningWake() {
     var cpu = BootstrapCPU(now: 0)
     for (id, qos) in [
@@ -278,10 +296,10 @@ final class BootstrapTests: XCTestCase {
     XCTAssertTrue(cpu.wake(1, now: 0))
     XCTAssertTrue(cpu.wake(2, now: 0))
     XCTAssertEqual(cpu.select(now: 0), 2)
-    XCTAssertEqual(cpu.select(now: 100_000_000), 1)
+    XCTAssertEqual(cpu.select(now: 100_000_001), 1)
     XCTAssertTrue(cpu.wake(3, now: 101_000_000))
     XCTAssertEqual(cpu.select(now: 101_000_000), 1)
-    XCTAssertEqual(cpu.select(now: 103_000_000), 2)
+    XCTAssertEqual(cpu.select(now: 103_000_001), 2)
   }
 
   func testWaitPropagationIsTransitiveTemporaryAndCycleSafe() {
