@@ -284,6 +284,25 @@ public final class NetWorker {
     return out
   }
 
+  /// Ping service surface for the network service layer: paced echo
+  /// emission through the worker's egress path. Source and destination are
+  /// caller-authorized — the worker never invents a source address.
+  @discardableResult
+  public func ping(
+    source: [UInt8], destination: [UInt8], body: [UInt8] = [], at now: UInt64
+  ) -> UInt16? {
+    pump.ping(source: source, destination: destination, body: body, at: now) {
+      self.publishEgress($0)
+    }
+  }
+
+  /// Completed pings in emission order. Sweeps timeouts first so a drained
+  /// result set is exact at the supplied time.
+  public func drainPingResults(at now: UInt64) -> [NetPump.PingResult] {
+    pump.sweepPings(at: now)
+    return pump.drainPingResults()
+  }
+
   // MARK: - endpoint lifecycle (WORKER.md §3, §3.1)
 
   /// Why an endpoint operation was refused. Status mapping to syscall
