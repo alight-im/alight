@@ -200,6 +200,21 @@ public struct JobTree: ~Copyable {
   private let members: PinnedSlab<JobMember>
   public let root: JobKey
 
+  /// The kernel memory ownership charge of one occupied registry slot. These
+  /// slabs are caller-pinned rather than dynamically allocated, but a slot is
+  /// held on behalf of exactly one object while occupied; charging it while
+  /// occupied is what makes object population consume the owner job's memory
+  /// ceiling instead of making kernel object creation free (§13.13). The root
+  /// job slot is kernel-owned and is never charged to a user job.
+  private static var occupiedJobMemory: UInt64 {
+    @_semantics("tarwin.context.any")
+    get { UInt64(MemoryLayout<JobNode>.stride) }
+  }
+  private static var occupiedMemberMemory: UInt64 {
+    @_semantics("tarwin.context.any")
+    get { UInt64(MemoryLayout<JobMember>.stride) }
+  }
+
   // Invariant: The caller's promise, taken once (see the type's comment): the
   // storage is pinned, reached only through this value and stays alive for as
   // long as it exists.
@@ -657,8 +672,13 @@ public struct JobTree: ~Copyable {
     let id = header.koid
     guard header.kind == TarwinKind.job, header.ownerJob == parent.id, let ceiling = policy(parent),
       limits.valid, limits == limits.bounded(by: ceiling), walk(parent.slot, { !jobs[$0].killed }),
-      jobIndexFind(id) == nil, let i = takeFreeJob()
+      jobIndexFind(id) == nil,
+      chargeKernelMemory(parent, bytes: Self.occupiedJobMemory)
     else { return nil }
+    guard let i = takeFreeJob() else {
+      _ = unchargeKernelMemory(parent, bytes: Self.occupiedJobMemory)
+      return nil
+    }
     jobs[i].generation += 1
     jobs[i].id = id
     jobs[i].parent = parent.slot
@@ -690,8 +710,12 @@ public struct JobTree: ~Copyable {
         {
           !jobs[$0].killed && jobs[$0].limits!.denials & 1 == 0
             && jobs[$0].usage.processes < jobs[$0].limits!.processes
-        }), let i = takeFreeMember()
+        }), chargeKernelMemory(job, bytes: Self.occupiedMemberMemory)
     else { return nil }
+    guard let i = takeFreeMember() else {
+      _ = unchargeKernelMemory(job, bytes: Self.occupiedMemberMemory)
+      return nil
+    }
     members[i].generation += 1
     members[i].id = id
     members[i].job = job.slot
@@ -838,6 +862,7 @@ public struct JobTree: ~Copyable {
     _ = walk(m.job) {
       jobs[$0].usage.footprint -= m.footprint
       jobs[$0].usage.processes -= 1
+      jobs[$0].usage.kernelMemory -= Self.occupiedMemberMemory
       return true
     }
     let previous = members[process.slot].prevInJob
@@ -873,6 +898,14 @@ public struct JobTree: ~Copyable {
       jobs[job.slot].usage.footprint == 0
     else { return false }
     if let parent = jobs[job.slot].parent {
+      // The occupied child slot was charged to its owner parent at creation.
+      // Release exactly that charge at the destruction edge before unlinking,
+      // even when the parent is killed; the tree invariant that a parent with
+      // a live child cannot be removed makes the subtraction exact.
+      _ = walk(parent) {
+        jobs[$0].usage.kernelMemory -= Self.occupiedJobMemory
+        return true
+      }
       let previous = jobs[job.slot].prevSibling
       let next = jobs[job.slot].nextSibling
       if previous >= 0 { jobs[previous].nextSibling = next } else { jobs[parent].firstChild = next }
