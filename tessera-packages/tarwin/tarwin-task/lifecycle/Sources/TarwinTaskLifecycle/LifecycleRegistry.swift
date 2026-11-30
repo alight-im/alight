@@ -96,6 +96,9 @@ public enum LifecycleAdmissionFailure: Error, Equatable, Sendable {
   case pressureFull
   case invalidAddressSpace
   case noStanding
+  /// The job memory ceiling refused the footprint the process already had at
+  /// the lifecycle admission edge.
+  case jobMemoryLimit
 }
 
 public struct LifecycleStandingApplication: Equatable, Sendable {
@@ -506,9 +509,36 @@ public struct TaskLifecycleRegistry<Lock: KernelSleepLockBackend>: ~Copyable, @u
       else { return .failure(.invalidAddressSpace) }
       memoryFootprint = bytes
     }
-    return unsafe admit(
+    // A repeated admission must not resize the live process's charge before
+    // the duplicate edge reports that it owns the record. Admission is a
+    // pre-escape creation edge, so this exact koid index check is the duplicate
+    // the caller can legally observe; `admit` remains the serialization point
+    // for any internal race.
+    gate.lock()
+    let alreadyAdmitted = index.find(process.pointee.koid) != nil
+    gate.unlock()
+    if alreadyAdmitted { return .failure(.duplicate) }
+
+    // The image's memory already exists before lifecycle admission. Charge it
+    // to the job at the same creation edge, not whenever the first memory
+    // report happens to arrive; until the process can escape, failure of that
+    // accounting is failure of admission itself.
+    if memoryFootprint != 0 {
+      let charged = unsafe tasks.pointee.setFootprint(of: process, to: memoryFootprint)
+      guard charged else { return .failure(.jobMemoryLimit) }
+    }
+    let admission = unsafe admit(
       koid: process.pointee.koid, process: process, map: map,
       standing: standing, footprint: memoryFootprint)
+    if case .failure(let failure) = admission, failure != .duplicate, memoryFootprint != 0 {
+      // Admission failure leaves the never-published process with no memory
+      // charge, except for a duplicate race: that record owns this same
+      // idempotent charge and must keep it. Shrinking cannot be refused for
+      // job state or ceiling width, and the caller's required teardown
+      // detaches the zeroed member exactly.
+      _ = unsafe tasks.pointee.setFootprint(of: process, to: 0)
+    }
+    return admission
   }
 
   /// Resolve the live generation `koid` names. The result is a token, so a

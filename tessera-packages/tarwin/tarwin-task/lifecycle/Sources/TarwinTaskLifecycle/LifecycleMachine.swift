@@ -148,7 +148,7 @@ public struct LifecycleMachine<Base: MemoryCallMachine, Lock: KernelSleepLockBac
         switch failure {
         case .invalidArgument, .duplicate, .duplicateAddressSpace, .invalidAddressSpace:
           return .invalidArgument
-        case .tableFull, .pressureFull, .noStanding:
+        case .tableFull, .pressureFull, .noStanding, .jobMemoryLimit:
           return .outOfMemory
         }
       }
