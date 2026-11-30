@@ -181,18 +181,19 @@ quiet-time policy across worker generations remains a composition concern.
 
 ## §21.2 Endpoints — zero copy
 
-11. **No end-to-end zero-copy transmit.** Spec: "Sends of large buffers pin
-    pages and transmit without copying." The transmit substrate now has a
-    scatter/gather contract: ring entries can carry a pinned vector list,
-    `InterfaceTxQueue` pins/maps that list rather than payload bytes, and
-    `NetTxBridge` can drain validated DMA vectors without exposing or copying
-    payload memory. Endpoint, TCP and UDP emission still materialize complete
-    contiguous wire byte arrays before publication, however. Both
-    `EndpointSend` (stream) and the UDP send path copy into bounded kernel
-    staging/egress storage and complete the Net operation at copy time. The
-    copying is deliberate backpressure design, but there is no endpoint-driven
-    large-buffer pin-and-transmit path at any size. This remains the largest
-    structural gap against §21.2.
+11. **Zero-copy transmit is partial.** Spec: "Sends of large buffers pin
+    pages and transmit without copying." UDP now has an endpoint-driven
+    contiguous pin-and-transmit path: one nonempty contiguous Buffer can be
+    checksummed in place, grouped with the kernel-owned IP/UDP header as the
+    first EX-108 scatter vector, published through `NetTxBridge` without a
+    payload copy, and completed only after bridge completion releases the
+    pin. Cancellation likewise cannot complete before the pin is released.
+    The path is deliberately narrow: empty payloads, multi-vector gather,
+    corked sends, `sendMany`, oversize datagrams and all TCP emission remain
+    copy-mode. TCP still needs a separate ownership decision because
+    retransmission requires stable payload until acknowledgment. Thus §21.2
+    is implemented for contiguous UDP datagrams, not yet as the general
+    large-buffer endpoint contract.
 12. Receive is closer: `EndpointReceive`/`DatagramReceive` fill pinned
     scatter buffers directly, but "buffers registered in advance, which the
     network stack fills directly" implies a registered-buffer ring the stack

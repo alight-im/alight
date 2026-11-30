@@ -1,3 +1,5 @@
+import TarwinNetWire
+
 /// Serialized network worker (WORKER.md): the object a tarwind network task
 /// instantiates per interface generation. Owns the pump, the transmit
 /// bridge, the endpoint object table and the outstanding-operation queues;
@@ -314,6 +316,24 @@ public final class NetWorker {
     case invalidTuple
     case tableFull
     case addressInUse
+  }
+
+  /// Result of attempting referenced UDP transmission. `dropped` is a
+  /// successful UDP send whose publication was refused: unreliable transport
+  /// makes loss invisible, and the pin has already been released.
+  public enum ReferencedDatagramSubmission: Equatable {
+    case inFlight(pin: UInt64)
+    case dropped
+    case failed(EndpointError)
+    case unavailable
+  }
+
+  /// Logical scatter lists for referenced transmits outstanding in the
+  /// bridge. Keys are grouped transmit pin tokens, never queue pins.
+  private var referencedTransmitVectorLists: [UInt64: [NetDmaVector]] = [:]
+
+  public func referencedTransmitVectors(pin: UInt64) -> [NetDmaVector]? {
+    referencedTransmitVectorLists[pin]
   }
 
   /// True for link-local or multicast destinations — the only tuples a
@@ -1098,6 +1118,107 @@ public final class NetWorker {
     else { return .invalidTuple }
     if countApplicationBytes { mailbox.noteSent(bytes: payload.count) }
     return nil
+  }
+
+  /// Referenced zero-copy UDP transmission for one contiguous user payload.
+  /// The caller supplies checksum and pin composition closures. The pin is
+  /// acquired only after route and wire-shape validation, covers header plus
+  /// grouped payload vectors, and is released exactly once: immediately when
+  /// publication never takes ownership, or from the bridge completion when
+  /// the referenced frame leaves the transmit domain. UDP retransmission
+  /// does not exist, so bridge completion ends the memory-validity need.
+  @discardableResult
+  public func sendDatagramReferenced(
+    _ koid: UInt64, destination: [UInt8], destinationPort: UInt16, payloadBytes: Int,
+    hops: UInt8, at now: UInt64, background: Bool = false,
+    checksum: () -> UInt32?,
+    pin: ([UInt8]) -> TransmitScatterPin?,
+    releasePin: @escaping (UInt64) -> Void,
+    completion: @escaping (TxDisposition) -> Void
+  ) -> ReferencedDatagramSubmission {
+    guard case .datagram? = endpoints[koid] else {
+      return .failed(endpoints[koid] == nil ? .unknownEndpoint : .wrongState)
+    }
+    guard let mailbox = pumpMailbox(koid) else { return .failed(.unknownEndpoint) }
+    guard let bridge else { return .unavailable }
+    let local = mailbox.binding.local
+    guard !local.isEmpty, payloadBytes > 0 else { return .failed(.invalidTuple) }
+    if destination == [255, 255, 255, 255], !broadcastEndpoints.contains(koid) {
+      return .failed(.denied)
+    }
+    let multicast =
+      destination.count == 4
+      ? destination[0] & 0xf0 == 224
+      : destination.count == 16 && destination[0] == 0xff
+    let effectiveHops = multicast ? mailbox.binding.multicastTtl : hops
+    let overhead = local.count == 4 ? 28 : 48
+    let frameBytes = payloadBytes + overhead
+    guard frameBytes <= mailbox.egress.byteLimit - mailbox.egress.bytes else {
+      return .failed(.invalidTuple)
+    }
+    let route = UdpRoute(
+      family: local.count == 4 ? .v4 : .v6, source: local, destination: destination,
+      sourcePort: mailbox.binding.port, destinationPort: destinationPort, hops: effectiveHops,
+      mtu: 1500, dscp: dscpMarks[koid] ?? 0)
+    // Oversize datagrams use the existing copy-mode segmentation path. Make
+    // that decision before the payload checksum scan: fallback must not pay
+    // one in-place pass and then one copy pass for the same bytes.
+    guard frameBytes <= Int(route.mtu) else { return .unavailable }
+    let payloadSum: UInt32?
+    if pump.udpChecksumOffload {
+      payloadSum = nil
+    } else {
+      guard let sum = checksum() else { return .unavailable }
+      payloadSum = sum
+    }
+    let header: [UInt8]
+    switch udpOutputHeader(
+      route, payloadBytes: payloadBytes, payloadChecksum: payloadSum,
+      checksumOffload: pump.udpChecksumOffload)
+    {
+    case .invalid:
+      return .failed(.invalidTuple)
+    case .tooLarge:
+      // Oversize datagrams use the existing copy-mode segmentation path.
+      return .unavailable
+    case .header(let encoded):
+      header = encoded
+    }
+    guard let scatter = pin(header) else { return .unavailable }
+    var vectorBytes: UInt64 = 0
+    var shapeValid = scatter.token != 0 && scatter.memory != 0 && scatter.listOffset % 8 == 0
+      && scatter.vectors.count >= 2 && scatter.vectors.count <= 65_536
+      && scatter.vectors.first?.bytes == UInt32(header.count)
+    for vector in scatter.vectors where shapeValid {
+      shapeValid = vector.bytes != 0 && UInt64(vector.bytes) - 1 <= UInt64.max - vector.address
+      vectorBytes += UInt64(vector.bytes)
+      shapeValid = shapeValid && vectorBytes <= UInt64(frameBytes)
+    }
+    shapeValid = shapeValid && vectorBytes == UInt64(frameBytes)
+    guard shapeValid else {
+      releasePin(scatter.token)
+      return .unavailable
+    }
+
+    let schedule = pump.scheduleDatagram(route, bytes: frameBytes, at: now)
+    let packet = TxPacket(
+      process: mailbox.binding.process, flow: schedule.flow, memory: scatter.memory,
+      offset: scatter.listOffset, bytes: UInt32(frameBytes), notBefore: schedule.notBefore,
+      background: background, offloads: pump.udpChecksumOffload ? 1 : 0, segmentSize: 0,
+      scatterVectors: UInt32(scatter.vectors.count))
+    referencedTransmitVectorLists[scatter.token] = scatter.vectors
+    let published = bridge.publishReferenced(packet, pin: scatter.token) { [weak self] token, disposition in
+      self?.referencedTransmitVectorLists[token] = nil
+      releasePin(token)
+      completion(disposition)
+    }
+    mailbox.noteSent(bytes: payloadBytes)
+    guard published else {
+      referencedTransmitVectorLists[scatter.token] = nil
+      releasePin(scatter.token)
+      return .dropped
+    }
+    return .inFlight(pin: scatter.token)
   }
 
   /// Datagram send honoring SendFlags.More: fragments accumulate per
