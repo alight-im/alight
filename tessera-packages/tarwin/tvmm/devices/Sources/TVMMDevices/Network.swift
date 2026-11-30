@@ -3,6 +3,8 @@ public enum VirtioNetworkFeature {
   public static let checksum: UInt64 = 1 << 0
   public static let guestChecksum: UInt64 = 1 << 1
   public static let guestTso4: UInt64 = 1 << 7
+  public static let guestTso6: UInt64 = 1 << 8
+  public static let guestEcn: UInt64 = 1 << 9
   public static let hostTso4: UInt64 = 1 << 11
   public static let hostTso6: UInt64 = 1 << 12
   public static let hostEcn: UInt64 = 1 << 13
@@ -81,8 +83,8 @@ public struct VirtioNetworkRxPacket: Equatable, Sendable {
   /// the transport header and the checksum field holds its pseudo-header sum.
   public var checksumStart: UInt16
   public var checksumOffset: UInt16
-  /// TCP/IPv4 large-packet description: header bytes before the first
-  /// payload byte, and the payload bytes in each non-final segment.
+  /// TCP large-packet description: header bytes before the first payload
+  /// byte, and the payload bytes in each non-final segment.
   public var headerLength: UInt16
   public var segmentSize: UInt16
 
@@ -110,12 +112,12 @@ public struct VirtioNetworkRxPacket: Equatable, Sendable {
 /// virtio-net device ID 1. This reference configuration implements modern
 /// 12-byte headers, transmit checksum completion, TCP/IPv4 and TCP/IPv6
 /// transmit segmentation offload with negotiated ECN marking, receive checksum
-/// validation and completion signalling, TCP/IPv4 receive segmentation
-/// offload, exact transmit header-length publication, mergeable receive
-/// buffers, multi-queue automatic steering, status/announce, MAC/RX/VLAN
-/// filtering and speed/duplex reporting. It deliberately does not offer UDP
-/// segmentation or fragmentation, IPv6/UDP receive GSO, RSS or notification
-/// coalescing.
+/// validation and completion signalling, TCP/IPv4 and TCP/IPv6 receive
+/// segmentation offload with negotiated ECN marking, exact transmit
+/// header-length publication, mergeable receive buffers, multi-queue
+/// automatic steering, status/announce, MAC/RX/VLAN filtering and
+/// speed/duplex reporting. It deliberately does not offer UDP segmentation
+/// or fragmentation, UDP receive GSO, RSS or notification coalescing.
 public struct VirtioNetworkDevice: Equatable, Sendable {
   public static let deviceID: UInt16 = 1
 
@@ -157,6 +159,7 @@ public struct VirtioNetworkDevice: Equatable, Sendable {
     precondition(maximumQueuePairs >= 1 && maximumQueuePairs <= 0x8000)
     var features = commonFeatures | VirtioNetworkFeature.checksum
       | VirtioNetworkFeature.guestChecksum | VirtioNetworkFeature.guestTso4
+      | VirtioNetworkFeature.guestTso6 | VirtioNetworkFeature.guestEcn
       | VirtioNetworkFeature.hostTso4 | VirtioNetworkFeature.hostTso6
       | VirtioNetworkFeature.hostEcn | VirtioNetworkFeature.guestHeaderLength
       | VirtioNetworkFeature.mtu
@@ -207,6 +210,7 @@ public struct VirtioNetworkDevice: Equatable, Sendable {
     // whose dependent bits cannot be honored.
     let pairs: [(UInt64, UInt64)] = [
       (VirtioNetworkFeature.guestTso4, VirtioNetworkFeature.guestChecksum),
+      (VirtioNetworkFeature.guestTso6, VirtioNetworkFeature.guestChecksum),
       (VirtioNetworkFeature.hostTso4, VirtioNetworkFeature.checksum),
       (VirtioNetworkFeature.hostTso6, VirtioNetworkFeature.checksum),
       (VirtioNetworkFeature.controlReceive, VirtioNetworkFeature.controlQueue),
@@ -220,6 +224,9 @@ public struct VirtioNetworkDevice: Equatable, Sendable {
     }
     if selection & VirtioNetworkFeature.hostEcn != 0,
       selection & (VirtioNetworkFeature.hostTso4 | VirtioNetworkFeature.hostTso6) == 0
+    { throw VirtioDeviceStateError.unofferedFeature }
+    if selection & VirtioNetworkFeature.guestEcn != 0,
+      selection & (VirtioNetworkFeature.guestTso4 | VirtioNetworkFeature.guestTso6) == 0
     { throw VirtioDeviceStateError.unofferedFeature }
     try state.selectFeatures(selection)
   }
@@ -381,12 +388,22 @@ public struct VirtioNetworkDevice: Equatable, Sendable {
   /// the checksum offload is completed here. Malformed offload descriptions
   /// are consumed by the virtual link, never reinterpreted as plain packets.
   private func normalizedForReceive(_ packet: VirtioNetworkRxPacket) -> [VirtioNetworkRxPacket] {
-    let guestChecksum = state.acceptedFeatures & VirtioNetworkFeature.guestChecksum != 0
-    let guestLarge = guestChecksum
-      && state.acceptedFeatures & VirtioNetworkFeature.guestTso4 != 0
+    let accepted = state.acceptedFeatures
+    let guestChecksum = accepted & VirtioNetworkFeature.guestChecksum != 0
     if packet.large {
-      guard VirtioNetworkOffload.validLargePacket(packet) else { return [] }
-      if guestLarge { return [packet] }
+      guard VirtioNetworkOffload.validLargePacket(packet),
+        let version = VirtioNetworkOffload.largePacketVersion(packet)
+      else { return [] }
+      let versionAccepted = version == 6
+        ? accepted & VirtioNetworkFeature.guestTso6 != 0
+        : accepted & VirtioNetworkFeature.guestTso4 != 0
+      // A driver that did not negotiate the ECN offload is never handed a
+      // large packet whose IP header carries ECN marks: it would segment it
+      // clearing them. The device segments such a packet itself instead,
+      // which reproduces the marks in every segment's header exactly.
+      let ecnAdmitted = !VirtioNetworkOffload.largePacketECNCapable(packet)
+        || accepted & VirtioNetworkFeature.guestEcn != 0
+      if guestChecksum, versionAccepted, ecnAdmitted { return [packet] }
       guard let frames = VirtioNetworkOffload.segmentFrames(of: packet),
         frames.allSatisfy({ frameLengthValid($0.count) })
       else { return [] }
