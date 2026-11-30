@@ -1,10 +1,17 @@
+/// The process-termination cause produced by native code-page verification.
+public enum NativeCodeTerminationCause: Equatable {
+  /// A verified-image code page failed its exact page proof.
+  case codeSignatureInvalid
+}
+
 /// Result of one native code page-in attempt for a verified-image process.
-public enum NativeCodePageResult {
+public enum NativeCodePageResult: Equatable {
   /// The exact faulted page verified and is ready for executable publication.
   case prepared
-  /// This is the first verification failure. The caller must terminate the
-  /// owning process once and never execute or retry any page from the image.
-  case invalidated
+  /// This is the first verification failure. The payload is the exact
+  /// termination cause the caller must deliver once; never execute or retry
+  /// any page from the image.
+  case invalidated(NativeCodeTerminationCause)
   /// The image was already invalidated by an earlier page. No additional
   /// termination event is represented and no retry is permitted.
   case alreadyInvalid
@@ -30,6 +37,6 @@ public struct NativeCodeFaultState {
       return .prepared
     }
     invalid = true
-    return .invalidated
+    return .invalidated(.codeSignatureInvalid)
   }
 }
