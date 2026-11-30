@@ -126,3 +126,62 @@ private func checkedMADTFailure(
   rintc[2] = 2
   #expect(ids(madt(rintc), .rv64) == nil)
 }
+
+private func checkedTreeFailure(
+  _ tree: [UInt8], _ family: ProcessorFamily, capacity: Int = 4
+) -> DeviceTreeProcessorInventoryFailure? {
+  var output = Array(repeating: FirmwareProcessor.empty, count: capacity)
+  return output.withUnsafeMutableBufferPointer {
+    if case .failure(let failure) = admitTreeProcessors(HostBytes(tree), family: family, into: $0) {
+      return failure
+    }
+    return nil
+  }
+}
+
+@Test func checkedDeviceTreeInventoryCarriesArchitectureEvidence() {
+  let armTree = bootInventoryMachine(cpus: [
+    bootInventoryCPU(0, enableMethod: "psci"), bootInventoryCPU(1, enableMethod: "psci"),
+  ])
+  var arm = Array(repeating: FirmwareProcessor.empty, count: 2)
+  let armCount = arm.withUnsafeMutableBufferPointer {
+    admitTreeProcessors(HostBytes(armTree), family: .arm64, into: $0)
+  }
+  guard case .success(let armTotal) = armCount else {
+    Issue.record("valid arm64 device-tree inventory refused")
+    return
+  }
+  #expect(armTotal == 2 && arm.allSatisfy(\.usesPSCI))
+
+  let rvTree = bootInventoryMachine(cpus: [
+    bootInventoryCPU(0, extensions: ["i", "sstc", "zicntr", "ssaia"]),
+    bootInventoryCPU(1, extensions: ["i", "sstc", "zicntr"]),
+  ], timebaseFrequency: 10_000_000)
+  var rv = Array(repeating: FirmwareProcessor.empty, count: 2)
+  let rvCount = rv.withUnsafeMutableBufferPointer {
+    admitTreeProcessors(HostBytes(rvTree), family: .rv64, into: $0)
+  }
+  guard case .success(let rvTotal) = rvCount else {
+    Issue.record("valid rv64 device-tree inventory refused")
+    return
+  }
+  #expect(
+    rvTotal == 2 && rv[0].sstcFrequency == 10_000_000 && rv[0].supervisorAIA
+      && !rv[1].supervisorAIA)
+}
+
+@Test func checkedDeviceTreeInventoryNamesDuplicateAndMalformedEvidence() {
+  let duplicate = bootInventoryMachine(cpus: [bootInventoryCPU(1), bootInventoryCPU(1)])
+  #expect(
+    checkedTreeFailure(duplicate, .arm64) == .duplicateProcessorHardwareID(hardwareID: 1))
+  let badReg = bootInventoryMachine(cpus: [
+    bootInventoryCPU(0, regBytes: bootInventoryTreeWord(0) + bootInventoryTreeWord(0))
+  ])
+  #expect(checkedTreeFailure(badReg, .rv64) == .malformedCPUReg)
+}
+
+@Test func checkedDeviceTreeInventoryDistinguishesAbsentAndEmptyCPUInventory() {
+  let rootOnly = bootInventoryFlatten(BootInventoryTreeNode(name: ""))
+  #expect(checkedTreeFailure(rootOnly, .arm64) == .missingCPUsNode)
+  #expect(checkedTreeFailure(bootInventoryMachine(cpus: []), .rv64) == .emptyInventory)
+}

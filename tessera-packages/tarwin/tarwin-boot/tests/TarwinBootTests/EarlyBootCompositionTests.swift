@@ -164,6 +164,16 @@ private func compositionLocalAPIC(uid: UInt8, id: UInt8) -> [UInt8] {
   [0, 8, uid, id, 1, 0, 0, 0]
 }
 
+private func compositionGICC(mpidr: UInt64, uid: UInt32) -> [UInt8] {
+  var record = Array(repeating: UInt8(0), count: 80)
+  record[0] = 11
+  record[1] = 80
+  putLE(&record, at: 8, value: UInt64(uid), width: 4)
+  putLE(&record, at: 12, value: 1, width: 4)
+  putLE(&record, at: 68, value: mpidr, width: 8)
+  return record
+}
+
 private func compositionACPIMemory(records: [UInt8]? = nil) -> HostBytes {
   var memory = HostBytes(count: 0x51000)
   let records = records
@@ -705,4 +715,170 @@ private func blankCompositionPublication(_ count: Int) -> [PublishedCPU] {
   #expect(
     admitCompositionACPIInventory(into: &composition, scratch: scratch)
       == .processorInventoryAlreadyAdmitted)
+}
+
+private func compositionDeviceTreeMemory(tree: [UInt8]? = nil) -> HostBytes {
+  var memory = HostBytes(count: 0x51000)
+  let tree = tree ?? bootInventoryMachine(cpus: [
+    bootInventoryCPU(0, enableMethod: "psci"), bootInventoryCPU(1, enableMethod: "psci"),
+  ])
+  for (index, byte) in tree.enumerated() {
+    memory.putByte(UInt64(0x50000 + index), value: byte)
+  }
+  return memory
+}
+
+private func compositionDeviceTreeInventory() -> [FirmwareProcessor] {
+  [FirmwareProcessor(hardwareID: 0, acpiUID: nil), FirmwareProcessor(hardwareID: 1, acpiUID: nil)]
+}
+
+private final class CompositionDeviceTreeInventoryScratch {
+  let storage: UnsafeMutableBufferPointer<FirmwareProcessor>
+
+  init(capacity: Int = 4) {
+    storage = UnsafeMutableBufferPointer<FirmwareProcessor>.allocate(capacity: capacity)
+    storage.initialize(repeating: .empty)
+  }
+
+  deinit { storage.deallocate() }
+}
+
+private func admitCompositionDeviceTreeInventory(
+  into composition: inout EarlyBootComposition,
+  scratch: CompositionDeviceTreeInventoryScratch,
+  memory: HostBytes? = nil
+) -> EarlyBootCompositionFailure? {
+  if case .failure(let failure) = composition.admitDeviceTreeProcessorInventory(
+    memory ?? compositionDeviceTreeMemory(), family: .arm64, into: scratch.storage)
+  { return failure }
+  return nil
+}
+
+private func establishCompositionInventory(
+  _ fixture: CompositionFixture, composition: inout EarlyBootComposition
+) -> EarlyBootCompositionFailure? {
+  fixture.map.withUnsafeBytes { map in
+    if case .failure(let exact) = composition.establishMemoryInventory(
+      map: map, at: fixture.mapAddress)
+    { return exact }
+    return nil
+  }
+}
+
+private func publishARMCompositionPopulation(
+  inventory: [FirmwareProcessor], composition: inout EarlyBootComposition
+) -> EarlyBootCompositionFailure? {
+  var states = [UInt8](repeating: 0, count: inventory.count)
+  var publication = blankCompositionPublication(inventory.count)
+  return inventory.withUnsafeBufferPointer { processors in
+    states.withUnsafeMutableBufferPointer { state in
+      publication.withUnsafeMutableBufferPointer { output in
+        guard var controller = CPUStartupController(
+          family: .arm64, transport: .psciCPUOn, processors: processors, states: state,
+          bootHardwareID: 0)
+        else { return .processorPublication(.secondaryNotEntered(inventoryIndex: 0, hardwareID: 0)) }
+        let required = CPUStartupSecurityFeatureSet.required(for: .arm64)
+        while let request = controller.nextStartup() {
+          guard controller.securityFeaturesReady(request, features: required),
+            controller.enterKernel(request)
+          else { return .processorPublication(.secondaryNotEntered(
+            inventoryIndex: request.inventoryIndex, hardwareID: request.hardwareID)) }
+        }
+        if case .failure(let failure) = composition.publishProcessorPopulation(
+          controller: controller, into: output)
+        { return failure }
+        return nil
+      }
+    }
+  }
+}
+
+@Test func armPublicationIsBoundToTheHandoffDeviceTreeInventory() throws {
+  let fixture = compositionFixture(usableRegions: twoUsableRegions())
+  var composition = EarlyBootComposition()
+  try #require(admitComposition(fixture, into: &composition) == nil)
+  try #require(establishCompositionInventory(fixture, composition: &composition) == nil)
+  let scratch = CompositionDeviceTreeInventoryScratch()
+  try #require(admitCompositionDeviceTreeInventory(into: &composition, scratch: scratch) == nil)
+  #expect(composition.admittedDeviceTreeProcessorCount == 2)
+
+  let failure = publishARMCompositionPopulation(
+    inventory: compositionDeviceTreeInventory(), composition: &composition)
+  #expect(failure == nil && composition.publishedProcessorCount == 2)
+}
+
+@Test func armPublicationWithoutTheDeviceTreeInventoryIsNamedExactly() throws {
+  let fixture = compositionFixture(usableRegions: twoUsableRegions())
+  var composition = EarlyBootComposition()
+  try #require(admitComposition(fixture, into: &composition) == nil)
+  try #require(establishCompositionInventory(fixture, composition: &composition) == nil)
+  #expect(
+    publishARMCompositionPopulation(
+      inventory: compositionDeviceTreeInventory(), composition: &composition)
+      == .processorInventoryNotAdmitted)
+}
+
+@Test func armPublicationFallsBackToACPIWhenNoDeviceTreeRootExists() throws {
+  var fixture = compositionFixture(usableRegions: twoUsableRegions())
+  fixture.info.deviceTree = 0
+  fixture.block = (0..<4096).map { bootInfoByte(fixture.info, offset: UInt64($0)) }
+  var composition = EarlyBootComposition()
+  try #require(admitComposition(fixture, into: &composition) == nil)
+  try #require(establishCompositionInventory(fixture, composition: &composition) == nil)
+  let acpiMemory = compositionACPIMemory(records:
+    compositionGICC(mpidr: 0, uid: 0) + compositionGICC(mpidr: 1, uid: 1))
+  let scratch = CompositionACPIInventoryScratch()
+  if case .failure(let failure) = composition.admitACPIProcessorInventory(
+    acpiMemory, family: .arm64, into: scratch.storage)
+  {
+    Issue.record("valid arm64 ACPI inventory refused: \(failure)")
+    return
+  }
+  let inventory = [
+    FirmwareProcessor(hardwareID: 0, acpiUID: 0),
+    FirmwareProcessor(hardwareID: 1, acpiUID: 1),
+  ]
+  #expect(publishARMCompositionPopulation(inventory: inventory, composition: &composition) == nil)
+}
+
+@Test func deviceTreeInventoryAdmissionFailureSurfacesExactlyThroughComposition() throws {
+  let fixture = compositionFixture(usableRegions: twoUsableRegions())
+  var composition = EarlyBootComposition()
+  try #require(admitComposition(fixture, into: &composition) == nil)
+  let duplicateTree = bootInventoryMachine(cpus: [bootInventoryCPU(0), bootInventoryCPU(0)])
+  let scratch = CompositionDeviceTreeInventoryScratch()
+  #expect(
+    admitCompositionDeviceTreeInventory(
+      into: &composition, scratch: scratch,
+      memory: compositionDeviceTreeMemory(tree: duplicateTree))
+      == .deviceTreeInventoryAdmission(.duplicateProcessorHardwareID(hardwareID: 0)))
+}
+
+@Test func deviceTreeInventoryAdmissionIsOneShot() throws {
+  let fixture = compositionFixture(usableRegions: twoUsableRegions())
+  var composition = EarlyBootComposition()
+  try #require(admitComposition(fixture, into: &composition) == nil)
+  let scratch = CompositionDeviceTreeInventoryScratch()
+  try #require(admitCompositionDeviceTreeInventory(into: &composition, scratch: scratch) == nil)
+  #expect(
+    admitCompositionDeviceTreeInventory(into: &composition, scratch: scratch)
+      == .processorInventoryAlreadyAdmitted)
+}
+
+@Test func publicationRejectsAnInventoryParsedForAnotherProcessorFamily() throws {
+  let fixture = compositionFixture(usableRegions: twoUsableRegions())
+  var composition = EarlyBootComposition()
+  try #require(admitComposition(fixture, into: &composition) == nil)
+  try #require(establishCompositionInventory(fixture, composition: &composition) == nil)
+  let scratch = CompositionDeviceTreeInventoryScratch()
+  if case .failure = composition.admitDeviceTreeProcessorInventory(
+    compositionDeviceTreeMemory(), family: .rv64, into: scratch.storage)
+  {
+    Issue.record("valid rv64 device-tree inventory refused")
+    return
+  }
+  #expect(
+    publishARMCompositionPopulation(
+      inventory: compositionDeviceTreeInventory(), composition: &composition)
+      == .processorInventoryFamilyMismatch(admitted: .rv64, startup: .arm64))
 }
