@@ -1,5 +1,3 @@
-import TarwinNetWire
-
 /// Serialized network worker (WORKER.md): the object a tarwind network task
 /// instantiates per interface generation. Owns the pump, the transmit
 /// bridge, the endpoint object table and the outstanding-operation queues;
@@ -24,8 +22,6 @@ public final class NetWorker {
     case stream(connection: UInt64, session: UInt64?)
     /// A datagram endpoint: the mailbox koid is the key itself.
     case datagram
-    /// A raw or ICMP network-layer endpoint: the raw mailbox koid is the key itself.
-    case raw
   }
 
   /// One outstanding asynchronous operation. `poll` returns true once the
@@ -63,24 +59,16 @@ public final class NetWorker {
   public let interface: UInt32
   public let epoch: UInt64
   public let interfaceName: [UInt8]?
-  /// True when this generation serves the driverless loopback interface:
-  /// transmit is input reinjection, never bridge or driver-ring publication.
-  public let loopback: Bool
   /// Endpoint object koid → binding.
   private(set) var endpoints: [UInt64: Binding] = [:]
   /// Outstanding operations in submission order. FIFO polling is fair
   /// across connections because every operation polls once per pass.
   private var operations: [Operation] = []
-  /// RSS-staged wire frames ingress hooks hand the loop. One queue count
-  /// is the existing single-stream behavior; multi-queue compositions pass
-  /// the interface's RssIngress at construction.
-  private var ingress: RssIngress
+  /// Wire frames ingress hooks hand the loop, oldest first.
+  private var ingressQueue: [[UInt8]] = []
   /// Independent, unpredictable 32-bit draws for the ISS secret, MPTCP
   /// keys and join nonce seeds. Test compositions may inject fixed draws.
   private let entropy: () -> (UInt32, UInt32?)
-  /// Worker-local one-shot direct datagram registration tokens. Wrapped
-  /// zero is skipped; per-mailbox duplicate validation remains authoritative.
-  private var nextDirectDatagramToken: UInt64 = 1
   private var initialSequenceSecret: [UInt8]?
   /// Composition-owned Fast Open server key rotation. The authority reads
   /// this closure on every issue/validation so rotation never requires
@@ -93,8 +81,7 @@ public final class NetWorker {
     capacity: Int, interface: UInt32, epoch: UInt64, bridge: NetTxBridge? = nil,
     entropy: @escaping () -> (UInt32, UInt32?), interfaceName: [UInt8]? = nil,
     fastOpenKeys: (() -> TcpFastOpenCookieAuthority.Keys)? = nil,
-    fastOpenCookieLifetime: UInt64 = 900_000_000_000,
-    rssIngress: RssIngress? = nil, loopback: Bool = false
+    fastOpenCookieLifetime: UInt64 = 900_000_000_000
   ) {
     pump = NetPump(capacity: capacity)
     self.interface = interface
@@ -104,8 +91,6 @@ public final class NetWorker {
     self.interfaceName = interfaceName
     self.fastOpenKeys = fastOpenKeys
     self.fastOpenCookieLifetime = fastOpenCookieLifetime
-    self.loopback = loopback
-    ingress = rssIngress ?? RssIngress(queueCount: 1)!
     pump.automaticSessions = true
     pump.sessionEntropy = {
       (UInt64(entropy().0) << 32) | UInt64(entropy().0)
@@ -143,35 +128,6 @@ public final class NetWorker {
     readShutEndpoints.insert(koid)
   }
 
-  /// Exact fixed worker storage assigned to one bound endpoint object: the
-  /// binding-table entry key and payload plus the creation-metadata entry.
-  /// Read-shut and linger memberships are edge-state additions present only
-  /// in those states, so they enter the exact bytes only when occupied.
-  /// Pump-side protocol state (connections, listeners, mailboxes and their
-  /// traffic-driven buffers) is dynamic memory outside this fixed-record
-  /// audit.
-  public static func endpointRecordBytes(readShut: Bool, linger: Bool) -> UInt64 {
-    var bytes = UInt64(
-      MemoryLayout<UInt64>.stride + MemoryLayout<Binding>.stride
-        + MemoryLayout<UInt64>.stride + MemoryLayout<(family: UInt32, proto: UInt32)>.stride)
-    if readShut { bytes += UInt64(MemoryLayout<UInt64>.stride) }
-    if linger { bytes += UInt64(MemoryLayout<UInt64>.stride) }
-    return bytes
-  }
-
-  /// Visit every live endpoint binding exactly once for memory-ownership
-  /// audit, yielding the object koid and its exact worker record bytes.
-  /// Occupancy lasts from endpointCreate until object destruction removes
-  /// the binding, regardless of bind, connect or shutdown state.
-  public func forEachEndpointRecord(_ body: (UInt64, UInt64) -> Void) {
-    for (koid, _) in endpoints {
-      body(
-        koid,
-        Self.endpointRecordBytes(
-          readShut: readShutEndpoints.contains(koid), linger: lingerEndpoints[koid] != nil))
-    }
-  }
-
   /// Drop the binding when the endpoint object is destroyed. §2.4: its
   /// in-flight operations complete with Cancelled — the cancel hook posts
   /// exactly that completion, once per operation. Object destruction is the
@@ -201,9 +157,6 @@ public final class NetWorker {
     case .datagram?:
       pumpMailbox(koid)?.close()
       pump.removeMailbox(koid)
-    case .raw?:
-      pump.rawMailbox(koid)?.close()
-      pump.removeRawMailbox(koid)
     case .unbound?, .none:
       break
     }
@@ -219,7 +172,6 @@ public final class NetWorker {
     dscpMarks[koid] = nil
     datagramReceiveBuffers[koid] = nil
     datagramSendBuffers[koid] = nil
-    rawReceiveBuffers[koid] = nil
     receiveErrorQueueEndpoints.remove(koid)
     lingerEndpoints[koid] = nil
     bindToInterfaces[koid] = nil
@@ -282,16 +234,9 @@ public final class NetWorker {
   }
 
   /// Queue one ingress wire frame — RX-ring delivery or loopback
-  /// reinjection both arrive here; the pass orders them. `queue` is the
-  /// hardware ring that delivered the frame. False means the queue is not
-  /// part of this interface's RSS shape, so the frame is not accepted into
-  /// the input pipeline at all.
-  @discardableResult
-  /// `offloads`/`segmentSize` are the driver's receive-completion report,
-  /// carried verbatim from the ring: a UDP segmentation bit means the frame
-  /// is one coalesced train the pass must split before endpoint demux.
-  public func deliver(_ frame: [UInt8], queue: Int = 0, offloads: UInt32 = 0, segmentSize: UInt32 = 0) -> Bool {
-    ingress.enqueue(frame, arrivalQueue: queue, offloads: offloads, segmentSize: segmentSize)
+  /// reinjection both arrive here; the pass orders them.
+  public func deliver(_ frame: [UInt8]) {
+    ingressQueue.append(frame)
   }
 
   /// Promoted connection ids in completion order — the accept queue of
@@ -328,25 +273,6 @@ public final class NetWorker {
     return out
   }
 
-  /// Ping service surface for the network service layer: paced echo
-  /// emission through the worker's egress path. Source and destination are
-  /// caller-authorized — the worker never invents a source address.
-  @discardableResult
-  public func ping(
-    source: [UInt8], destination: [UInt8], body: [UInt8] = [], at now: UInt64
-  ) -> UInt16? {
-    pump.ping(source: source, destination: destination, body: body, at: now) {
-      self.publishEgress($0)
-    }
-  }
-
-  /// Completed pings in emission order. Sweeps timeouts first so a drained
-  /// result set is exact at the supplied time.
-  public func drainPingResults(at now: UInt64) -> [NetPump.PingResult] {
-    pump.sweepPings(at: now)
-    return pump.drainPingResults()
-  }
-
   // MARK: - endpoint lifecycle (WORKER.md §3, §3.1)
 
   /// Why an endpoint operation was refused. Status mapping to syscall
@@ -358,24 +284,6 @@ public final class NetWorker {
     case invalidTuple
     case tableFull
     case addressInUse
-  }
-
-  /// Result of attempting referenced UDP transmission. `dropped` is a
-  /// successful UDP send whose publication was refused: unreliable transport
-  /// makes loss invisible, and the pin has already been released.
-  public enum ReferencedDatagramSubmission: Equatable {
-    case inFlight(pin: UInt64)
-    case dropped
-    case failed(EndpointError)
-    case unavailable
-  }
-
-  /// Logical scatter lists for referenced transmits outstanding in the
-  /// bridge. Keys are grouped transmit pin tokens, never queue pins.
-  private var referencedTransmitVectorLists: [UInt64: [NetDmaVector]] = [:]
-
-  public func referencedTransmitVectors(pin: UInt64) -> [NetDmaVector]? {
-    referencedTransmitVectorLists[pin]
   }
 
   /// True for link-local or multicast destinations — the only tuples a
@@ -420,7 +328,6 @@ public final class NetWorker {
   public static var networkClient: UInt64 { 1 << 1 }
   public static var networkServer: UInt64 { 1 << 2 }
   public static var networkLocal: UInt64 { 1 << 3 }
-  public static var networkRaw: UInt64 { 1 << 9 }
 
   /// Bound local tuple per endpoint koid, fixed by bindEndpoint.
   private var boundTuples: [UInt64: (local: [UInt8], port: UInt16)] = [:]
@@ -500,7 +407,7 @@ public final class NetWorker {
       addressId: 0
     )
     guard
-      var listener = TcpListener(
+      let listener = TcpListener(
         serverEntitled: true, local: local, port: port, interface: UInt64(interface),
         epoch: epoch, backlog: backlog, receiveBytes: receiveBytes, control: control,
         fastOpen: fastOpenAuthority,
@@ -510,7 +417,6 @@ public final class NetWorker {
             pump?.joinParameters(forToken: token, localAddress: address)
           } : nil)
     else { return .invalidTuple }
-    listener.checksumOffload = pump.tcpChecksumOffload
     let id = pump.addListener(consume listener)
     endpoints[koid] = .listener(id)
     return nil
@@ -571,19 +477,11 @@ public final class NetWorker {
         local: local, remote: remote, localPort: localPort, remotePort: remotePort, mtu: 1500,
         hops: hopLimits[koid] ?? 64, dscp: dscpMarks[koid] ?? 0)
     else { return .failure(.invalidTuple) }
-    let key: UInt64?
-    if let multipathKey {
-      key = pump.multipathTokenInUse(mptcpToken(multipathKey, sha256: sha256)) ? nil : multipathKey
-    } else {
-      key = pump.freshMultipathKey(draw: pump.sessionEntropy)
-    }
-    var stampedPath = path
-    stampedPath.checksumOffload = pump.tcpChecksumOffload
     guard
       let connection = TcpConnection(
-        path: stampedPath, initialSequence: initialSequence ?? self.initialSequence(for: path, at: now),
+        path: path, initialSequence: initialSequence ?? self.initialSequence(for: path, at: now),
         receiveBytes: receiveBytes,
-        retries: retries, multipathKey: key)
+        retries: retries, multipathKey: multipathKey ?? pump.sessionEntropy())
     else { return .failure(.invalidTuple) }
     guard let id = pump.add(consume connection) else { return .failure(.tableFull) }
     let fastOpen = fastOpenStart(
@@ -717,10 +615,6 @@ public final class NetWorker {
       var bits: UInt32 = writable
       if let mailbox = pumpMailbox(koid), mailbox.count > 0 { bits |= readable }
       return bits
-    case .raw:
-      var bits: UInt32 = writable
-      if let mailbox = pump.rawMailbox(koid), mailbox.count > 0 { bits |= readable }
-      return bits
     case .stream(let connection, let session):
       var bits: UInt32 = 0
       if streamReadable(koid) > 0 { bits |= readable }
@@ -790,13 +684,6 @@ public final class NetWorker {
           peer = (mailbox.binding.peer, mailbox.binding.peerPort)
           state = 4
         }
-      }
-    case .raw:
-      state = 1
-      if let tuple = boundTuples[koid] { local = (tuple.local, tuple.port) }
-      if let mailbox = pump.rawMailbox(koid) {
-        sent = mailbox.bytesSent
-        received = mailbox.bytesReceived
       }
     case .stream(let connection, let session):
       switch streamState(koid) {
@@ -902,7 +789,7 @@ public final class NetWorker {
     case .stream(let connection, _):
       if case .tcpFastOpen = option { return .wrongState }
       return applyOption(option, to: connection)
-    case .listener, .datagram, .raw:
+    case .listener, .datagram:
       return .wrongState
     }
   }
@@ -958,7 +845,7 @@ public final class NetWorker {
       case 4: return params.count
       default: return nil
       }
-    case .listener, .datagram, .raw:
+    case .listener, .datagram:
       return nil
     }
   }
@@ -984,7 +871,7 @@ public final class NetWorker {
           return nil
         }
       } ?? nil
-    case .listener, .datagram, .raw:
+    case .listener, .datagram:
       return nil
     }
   }
@@ -1111,7 +998,6 @@ public final class NetWorker {
         koid: koid, binding: binding, interface: interface, epoch: epoch,
         packets: packets, bytes: bytes)
     else { return .invalidTuple }
-    mailbox.checksumOffload = pump.udpChecksumOffload
     if let receiveBytes = datagramReceiveBuffers[koid] {
       mailbox.setReceiveBufferBytes(Int(receiveBytes))
     } else {
@@ -1172,107 +1058,6 @@ public final class NetWorker {
     else { return .invalidTuple }
     if countApplicationBytes { mailbox.noteSent(bytes: payload.count) }
     return nil
-  }
-
-  /// Referenced zero-copy UDP transmission for one contiguous user payload.
-  /// The caller supplies checksum and pin composition closures. The pin is
-  /// acquired only after route and wire-shape validation, covers header plus
-  /// grouped payload vectors, and is released exactly once: immediately when
-  /// publication never takes ownership, or from the bridge completion when
-  /// the referenced frame leaves the transmit domain. UDP retransmission
-  /// does not exist, so bridge completion ends the memory-validity need.
-  @discardableResult
-  public func sendDatagramReferenced(
-    _ koid: UInt64, destination: [UInt8], destinationPort: UInt16, payloadBytes: Int,
-    hops: UInt8, at now: UInt64, background: Bool = false,
-    checksum: () -> UInt32?,
-    pin: ([UInt8]) -> TransmitScatterPin?,
-    releasePin: @escaping (UInt64) -> Void,
-    completion: @escaping (TxDisposition) -> Void
-  ) -> ReferencedDatagramSubmission {
-    guard case .datagram? = endpoints[koid] else {
-      return .failed(endpoints[koid] == nil ? .unknownEndpoint : .wrongState)
-    }
-    guard let mailbox = pumpMailbox(koid) else { return .failed(.unknownEndpoint) }
-    guard let bridge else { return .unavailable }
-    let local = mailbox.binding.local
-    guard !local.isEmpty, payloadBytes > 0 else { return .failed(.invalidTuple) }
-    if destination == [255, 255, 255, 255], !broadcastEndpoints.contains(koid) {
-      return .failed(.denied)
-    }
-    let multicast =
-      destination.count == 4
-      ? destination[0] & 0xf0 == 224
-      : destination.count == 16 && destination[0] == 0xff
-    let effectiveHops = multicast ? mailbox.binding.multicastTtl : hops
-    let overhead = local.count == 4 ? 28 : 48
-    let frameBytes = payloadBytes + overhead
-    guard frameBytes <= mailbox.egress.byteLimit - mailbox.egress.bytes else {
-      return .failed(.invalidTuple)
-    }
-    let route = UdpRoute(
-      family: local.count == 4 ? .v4 : .v6, source: local, destination: destination,
-      sourcePort: mailbox.binding.port, destinationPort: destinationPort, hops: effectiveHops,
-      mtu: 1500, dscp: dscpMarks[koid] ?? 0)
-    // Oversize datagrams use the existing copy-mode segmentation path. Make
-    // that decision before the payload checksum scan: fallback must not pay
-    // one in-place pass and then one copy pass for the same bytes.
-    guard frameBytes <= Int(route.mtu) else { return .unavailable }
-    let payloadSum: UInt32?
-    if pump.udpChecksumOffload {
-      payloadSum = nil
-    } else {
-      guard let sum = checksum() else { return .unavailable }
-      payloadSum = sum
-    }
-    let header: [UInt8]
-    switch udpOutputHeader(
-      route, payloadBytes: payloadBytes, payloadChecksum: payloadSum,
-      checksumOffload: pump.udpChecksumOffload)
-    {
-    case .invalid:
-      return .failed(.invalidTuple)
-    case .tooLarge:
-      // Oversize datagrams use the existing copy-mode segmentation path.
-      return .unavailable
-    case .header(let encoded):
-      header = encoded
-    }
-    guard let scatter = pin(header) else { return .unavailable }
-    var vectorBytes: UInt64 = 0
-    var shapeValid = scatter.token != 0 && scatter.memory != 0 && scatter.listOffset % 8 == 0
-      && scatter.vectors.count >= 2 && scatter.vectors.count <= 65_536
-      && scatter.vectors.first?.bytes == UInt32(header.count)
-    for vector in scatter.vectors where shapeValid {
-      shapeValid = vector.bytes != 0 && UInt64(vector.bytes) - 1 <= UInt64.max - vector.address
-      vectorBytes += UInt64(vector.bytes)
-      shapeValid = shapeValid && vectorBytes <= UInt64(frameBytes)
-    }
-    shapeValid = shapeValid && vectorBytes == UInt64(frameBytes)
-    guard shapeValid else {
-      releasePin(scatter.token)
-      return .unavailable
-    }
-
-    let schedule = pump.scheduleDatagram(route, bytes: frameBytes, at: now)
-    let packet = TxPacket(
-      process: mailbox.binding.process, flow: schedule.flow, memory: scatter.memory,
-      offset: scatter.listOffset, bytes: UInt32(frameBytes), notBefore: schedule.notBefore,
-      background: background, offloads: pump.udpChecksumOffload ? 1 : 0, segmentSize: 0,
-      scatterVectors: UInt32(scatter.vectors.count))
-    referencedTransmitVectorLists[scatter.token] = scatter.vectors
-    let published = bridge.publishReferenced(packet, pin: scatter.token) { [weak self] token, disposition in
-      self?.referencedTransmitVectorLists[token] = nil
-      releasePin(token)
-      completion(disposition)
-    }
-    mailbox.noteSent(bytes: payloadBytes)
-    guard published else {
-      referencedTransmitVectorLists[scatter.token] = nil
-      releasePin(scatter.token)
-      return .dropped
-    }
-    return .inFlight(pin: scatter.token)
   }
 
   /// Datagram send honoring SendFlags.More: fragments accumulate per
@@ -1337,113 +1122,6 @@ public final class NetWorker {
       !mailbox.binding.peer.isEmpty, mailbox.binding.peerPort != 0
     else { return nil }
     return (mailbox.binding.peer, mailbox.binding.peerPort)
-  }
-
-  /// Bind a raw or ICMP endpoint. Raw NetAddress.port is the IP protocol
-  /// selector (zero wildcard); ICMP has a family-fixed protocol and requires
-  /// port zero. Raw endpoints are copy taps, so equal tuples do not conflict.
-  @discardableResult
-  public func bindRawEndpoint(
-    _ koid: UInt64, process: UInt64, local: [UInt8], port: UInt16, packets: Int, bytes: Int,
-    entitlements: UInt64
-  ) -> EndpointError? {
-    guard case .unbound? = endpoints[koid] else {
-      return endpoints[koid] == nil ? .unknownEndpoint : .wrongState
-    }
-    guard entitlements & Self.networkRaw != 0 else { return .denied }
-    guard let proto = endpointProtocol(koid), proto == 2 || proto == 3,
-      let endpointFamily = endpointMeta[koid]?.family
-    else { return .unknownEndpoint }
-    let family: IpFamily = endpointFamily == 1 ? .v6 : .v4
-    let width = family == .v4 ? 4 : 16
-    guard local.count == width else { return .invalidTuple }
-    let kind: RawEndpointKind = proto == 2 ? .raw : .icmp
-    if kind == .raw {
-      guard port <= 255 else { return .invalidTuple }
-    } else {
-      guard port == 0 else { return .invalidTuple }
-    }
-    guard
-      let mailbox = RawMailbox(
-        koid: koid, process: process, kind: kind, family: family, local: local,
-        protocolNumber: UInt8(port), interface: interface, epoch: epoch,
-        packets: packets, bytes: bytes)
-    else { return .invalidTuple }
-    if let configured = rawReceiveBuffers[koid] { mailbox.setReceiveBufferBytes(Int(configured)) }
-    pump.addRawMailbox(mailbox)
-    boundTuples[koid] = (local, port)
-    endpoints[koid] = .raw
-    return nil
-  }
-
-  /// Live raw mailbox accessor for endpoint receive operations.
-  public func rawMailbox(_ koid: UInt64) -> RawMailbox? {
-    pump.rawMailbox(koid)
-  }
-
-  /// Send one raw or ICMP endpoint unit. Raw output wraps caller transport
-  /// bytes in a kernel-owned IP header. ICMP output additionally owns the
-  /// ICMP checksum bytes. Publication loss is ordinary datagram loss.
-  @discardableResult
-  public func sendRawTo(
-    _ koid: UInt64, destination: [UInt8], destinationPort: UInt16, payload: [UInt8],
-    hops: UInt8, at now: UInt64, background: Bool = false
-  ) -> EndpointError? {
-    guard case .raw? = endpoints[koid] else {
-      return endpoints[koid] == nil ? .unknownEndpoint : .wrongState
-    }
-    guard let mailbox = rawMailbox(koid) else { return .unknownEndpoint }
-    let width = mailbox.family == .v4 ? 4 : 16
-    guard destination.count == width, !NetPump.wildcard(mailbox.local) else { return .invalidTuple }
-    if destination == [255, 255, 255, 255], !broadcastEndpoints.contains(koid) {
-      return .denied
-    }
-    let transportProtocol: UInt8
-    let output: OutputResult
-    let baseRoute = RawRoute(
-      family: mailbox.family, source: mailbox.local, destination: destination,
-      transportProtocol: 0, hops: hops, mtu: 1500, dscp: dscpMarks[koid] ?? 0)
-    switch mailbox.kind {
-    case .raw:
-      if mailbox.protocolNumber != 0 {
-        guard destinationPort == UInt16(mailbox.protocolNumber) else { return .invalidTuple }
-        transportProtocol = mailbox.protocolNumber
-      } else {
-        guard destinationPort >= 1, destinationPort <= 255 else { return .invalidTuple }
-        transportProtocol = UInt8(destinationPort)
-      }
-      let route = RawRoute(
-        family: mailbox.family, source: mailbox.local, destination: destination,
-        transportProtocol: transportProtocol, hops: hops, mtu: 1500, dscp: dscpMarks[koid] ?? 0)
-      output = rawOutput(route, payload)
-    case .icmp:
-      guard destinationPort == 0 else { return .invalidTuple }
-      transportProtocol = mailbox.family == .v4 ? 1 : 58
-      output = icmpOutput(baseRoute, payload)
-    }
-    guard case .packet(let packet) = output else { return .invalidTuple }
-    let schedule = pump.scheduleRawPacket(
-      family: mailbox.family, source: mailbox.local, destination: destination,
-      transportProtocol: transportProtocol, bytes: packet.count, at: now)
-    _ = publishEgress(
-      NetEgress(connection: 0, bytes: packet, notBefore: schedule.notBefore,
-        flow: schedule.flow, background: background))
-    mailbox.noteSent(bytes: payload.count)
-    return nil
-  }
-
-  /// Copy and dequeue the oldest raw endpoint message atomically inside
-  /// worker serialization.
-  public func readRawMessage(_ koid: UInt64) -> RawEndpointMessage? {
-    guard let mailbox = rawMailbox(koid), mailbox.count > 0 else { return nil }
-    let message = mailbox.message(at: 0)
-    mailbox.dequeue()
-    return message
-  }
-
-  /// Record payload bytes a raw receive operation successfully copied.
-  public func noteRawReceived(_ koid: UInt64, bytes: Int) {
-    rawMailbox(koid)?.noteReceived(bytes: bytes)
   }
 
   /// Endpoint multicast membership: the pump owns wire-side IGMP/MLD
@@ -1674,28 +1352,6 @@ public final class NetWorker {
     return (receive ? datagramReceiveBuffers[koid] : datagramSendBuffers[koid]) ?? 1 << 20
   }
 
-  /// Raw/ICMP endpoint receive-byte budgets have the same endpoint-from-
-  /// creation lifecycle as datagram budgets. SendBuffer stays unsupported:
-  /// raw output is built and published immediately and has no endpoint-owned
-  /// egress accumulation whose budget could be exact.
-  private var rawReceiveBuffers: [UInt64: UInt32] = [:]
-
-  @discardableResult
-  public func setRawReceiveBuffer(_ koid: UInt64, bytes: UInt32) -> Bool {
-    guard endpoints[koid] != nil, let proto = endpointProtocol(koid), proto == 2 || proto == 3,
-      bytes <= 16 * 1024 * 1024
-    else { return false }
-    rawReceiveBuffers[koid] = bytes
-    rawMailbox(koid)?.setReceiveBufferBytes(Int(bytes))
-    return true
-  }
-
-  public func rawReceiveBuffer(_ koid: UInt64) -> UInt32? {
-    guard endpoints[koid] != nil, let proto = endpointProtocol(koid), proto == 2 || proto == 3
-    else { return nil }
-    return rawReceiveBuffers[koid] ?? 1 << 20
-  }
-
   /// §15.2 ReceiveErrorQueue toggle for datagram endpoints. Like the buffer
   /// budgets it is endpoint state from creation onward. Disabling purges a
   /// queued transient extended error; fatal errors are independent of the
@@ -1724,28 +1380,6 @@ public final class NetWorker {
   /// their own registered-receive delivery.
   public func pumpMailbox(_ koid: UInt64) -> UdpMailbox? {
     pump.mailbox(koid)
-  }
-
-  /// Register a posted receiveFrom destination for direct input fill when
-  /// the endpoint has no already queued datagrams. Queued bytes keep the
-  /// legacy copy path so older input is never bypassed by a later call.
-  func registerDatagramReceive(
-    _ koid: UInt64, capacity: Int, write: @escaping (ArraySlice<UInt8>) -> Bool
-  ) -> UInt64? {
-    guard let mailbox = pumpMailbox(koid), mailbox.count == 0 else { return nil }
-    let token = nextDirectDatagramToken
-    nextDirectDatagramToken = nextDirectDatagramToken &+ 1
-    if nextDirectDatagramToken == 0 { nextDirectDatagramToken = 1 }
-    return mailbox.postDirectReceive(token: token, capacity: capacity, write: write) ? token : nil
-  }
-
-  @discardableResult
-  func withdrawDatagramReceive(_ koid: UInt64, token: UInt64) -> Bool {
-    pumpMailbox(koid)?.withdrawDirectReceive(token: token) == true
-  }
-
-  func takeDatagramDirectCompletion(_ koid: UInt64, token: UInt64) -> DirectDatagramCompletion? {
-    pumpMailbox(koid)?.takeDirectCompletion(token: token)
   }
 
   // MARK: - endpoint info (WORKER.md §6)
@@ -1786,11 +1420,6 @@ public final class NetWorker {
       return EndpointInfoSnapshot(state: .listening, bytesSent: 0, bytesReceived: 0, subflows: 0)
     case .datagram:
       let mailbox = pumpMailbox(koid)
-      return EndpointInfoSnapshot(
-        state: .bound, bytesSent: mailbox?.bytesSent ?? 0,
-        bytesReceived: mailbox?.bytesReceived ?? 0, subflows: 0)
-    case .raw:
-      let mailbox = pump.rawMailbox(koid)
       return EndpointInfoSnapshot(
         state: .bound, bytesSent: mailbox?.bytesSent ?? 0,
         bytesReceived: mailbox?.bytesReceived ?? 0, subflows: 0)
@@ -1852,26 +1481,14 @@ public final class NetWorker {
     let publish = publishEgress
 
     // 1. ingress: every queued frame through the wire chain.
-    while let input = ingress.dequeue() {
-      let frame = input.bytes
-      // A driver-reported coalesced train never enters the wire chain as
-      // one frame: its merged payload is not a valid singleton datagram.
-      // Splitting re-heads each slice into an independent wire packet and
-      // admits it through the ordinary mailbox demux — endpoint-visible
-      // semantics are exactly those of uncoalesced traffic.
-      if input.offloads & 4 != 0, input.segmentSize > 0 {
-        _ = pump.inputDatagramTrain(
-          frame, segmentSize: Int(input.segmentSize), interface: interface, epoch: epoch,
-          at: now, permit: datagramPermit)
-        continue
-      }
+    while !ingressQueue.isEmpty {
+      let frame = ingressQueue.removeFirst()
       _ = pump.inputWire(
         frame, interface: interface, epoch: epoch, mtu: 1500, at: now,
         permit: permit, initial: entropy,
         initialForPath: { (self.initialSequence(for: $0, at: now), self.entropy().1) },
         canPromote: { true },
-        accept: { self.promotions.append((connection: $0, listener: $1)) }, datagramPermit: datagramPermit,
-        publish: publish, checksumValidated: input.offloads & 1 != 0)
+        accept: { self.promotions.append((connection: $0, listener: $1)) }, datagramPermit: datagramPermit, publish: publish)
     }
 
     for koid in Array(endpoints.keys) { adoptSession(for: koid) }
@@ -1917,31 +1534,7 @@ public final class NetWorker {
   /// Egress publication seam: with a bridge attached, frames enter the
   /// fair queue; without one they accumulate for direct driver drain.
   private func publishEgress(_ egress: NetEgress) -> Bool {
-    // Checksum-offload marking is exact, never heuristic: only UDP frames
-    // are partial-encoded in this composition, and only when the interface
-    // completes checksums in hardware. A full-checksummed frame must never
-    // carry the bit — hardware would finalize an already-correct sum.
-    var offloads: UInt32 = 0
-    var segmentSize: UInt32 = 0
-    if egress.bytes.count >= 20 {
-      let v4 = egress.bytes[0] == 0x45
-      let proto = v4 ? egress.bytes[9] : egress.bytes[6]
-      if proto == 6, pump.tcpChecksumOffload { offloads |= 1 }
-      if proto == 17 {
-        if pump.udpChecksumOffload { offloads |= 1 }
-        // Segmentation marking is exact for the same reason as checksum:
-        // only the merged-encode path produces a UDP frame beyond the link
-        // MTU in this composition, and it exists only when the interface
-        // re-segments in hardware. Software-split trains never exceed it.
-        let mtu = v4 ? 1500 : 1500
-        if pump.udpSegmentationOffload, egress.bytes.count > mtu {
-          offloads |= 4
-          segmentSize = UInt32(mtu - (v4 ? 28 : 48))
-        }
-      }
-    }
-    if loopback { return pump.publishLoopback(egress.bytes) }
-    if let bridge { return bridge.publish(egress, offloads: offloads, segmentSize: segmentSize) }
+    if let bridge { return bridge.publish(egress) }
     driverQueue.append(egress)
     return true
   }

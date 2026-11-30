@@ -43,12 +43,12 @@ struct SortedTableFormatTests {
     defer { try? FileManager.default.removeItem(at: root) }
     let written = entries(count: 2_000)
     let table = try write(written, format: .v2, to: root)
-    var cache = KeptBlocks()
-    #expect(try table.allEntries(cache: &cache) == written)
+    let cache = KeptBlocks()
+    #expect(try table.allEntries(cache: cache) == written)
     for entry in [written.first!, written[1_000], written.last!] {
-      #expect(try table.find(entry.key, at: DatabaseUInt(UInt64.max), cache: &cache) == entry.version)
+      #expect(try table.find(entry.key, at: DatabaseUInt(UInt64.max), cache: cache) == entry.version)
     }
-    #expect(try table.find(Array("docs/9/records/99999999".utf8), at: DatabaseUInt(UInt64.max), cache: &cache) == nil)
+    #expect(try table.find(Array("docs/9/records/99999999".utf8), at: DatabaseUInt(UInt64.max), cache: cache) == nil)
     try table.close()
   }
 
@@ -58,9 +58,9 @@ struct SortedTableFormatTests {
     defer { try? FileManager.default.removeItem(at: root) }
     let written = entries(count: 500)
     let table = try write(written, format: .v1, to: root)
-    var cache = KeptBlocks()
-    #expect(try table.allEntries(cache: &cache) == written)
-    #expect(try table.find(written[100].key, at: DatabaseUInt(UInt64.max), cache: &cache) == written[100].version)
+    let cache = KeptBlocks()
+    #expect(try table.allEntries(cache: cache) == written)
+    #expect(try table.find(written[100].key, at: DatabaseUInt(UInt64.max), cache: cache) == written[100].version)
     try table.close()
   }
 
@@ -89,10 +89,10 @@ struct SortedTableFormatTests {
     }
     written.sort { $0.precedes(key: $1.key, sequence: $1.sequence) }
     let table = try write(written, format: .v2, to: root)
-    var cache = KeptBlocks()
-    #expect(try table.allEntries(cache: &cache) == written)
-    #expect(try table.find(shared, at: DatabaseUInt(UInt64.max), cache: &cache) == .put(value(1_000)))
-    #expect(try table.find(shared, at: DatabaseUInt(700), cache: &cache) == .put(value(700)))
+    let cache = KeptBlocks()
+    #expect(try table.allEntries(cache: cache) == written)
+    #expect(try table.find(shared, at: DatabaseUInt(UInt64.max), cache: cache) == .put(value(1_000)))
+    #expect(try table.find(shared, at: DatabaseUInt(700), cache: cache) == .put(value(700)))
     try table.close()
   }
 

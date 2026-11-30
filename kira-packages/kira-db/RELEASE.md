@@ -5,13 +5,6 @@
 
 ## Highlights
 
-## Transient sync streams
-
-- Specified optional authenticated, ephemeral byte streams alongside the
-  existing sync stream (section 8.7), without changing the sync message
-  format or the durable stream representation. Applications negotiate support
-  through normal sync and supply their own framing and authorisation.
-
 ## KIRADB02 dense table format
 
 - Documented and implemented the **KIRADB02** sorted-table format (SPEC section 5.5): entries store only their key's suffix past the previous key's shared prefix, data blocks carry a codec tag and may hold an LZ4-compressed block, and block handles index each block's shortest separator instead of its full last key. Tables written as KIRADB01 remain fully readable; every implementation reads both formats.

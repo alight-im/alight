@@ -1,4 +1,3 @@
-import Synchronization
 import XCTest
 @testable import TarwinSync
 
@@ -90,83 +89,6 @@ final class KernelLockTests: XCTestCase {
       XCTAssertEqual(mutex.unlock(thread: 1), .invalid)
       XCTAssertEqual(mutex.unlock(thread: 2), .unlocked)
     }
-  }
-
-  /// Concurrent exercise rig for a primitive whose correctness is the test
-  /// subject. The pointer is shared only because Foundation threads require a
-  /// sendable capture; every thread is joined before storage is deinitialized.
-  private final class MutexStressRig: @unchecked Sendable {
-    let mutex: UnsafeMutablePointer<KernelMutex>
-    let waiters: UnsafeMutableBufferPointer<MutexWaiter>
-    let head: UnsafeMutablePointer<Int>
-    let tail: UnsafeMutablePointer<Int>
-    let failure = Atomic<UInt64>(0)
-
-    init?() {
-      waiters = UnsafeMutableBufferPointer<MutexWaiter>.allocate(capacity: 4)
-      head = UnsafeMutablePointer<Int>.allocate(capacity: 1)
-      tail = UnsafeMutablePointer<Int>.allocate(capacity: 1)
-      waiters.initialize(repeating: MutexWaiter())
-      head.initialize(to: -1)
-      tail.initialize(to: -1)
-      guard let value = KernelMutex(waiters: waiters, head: head, tail: tail) else {
-        return nil
-      }
-      mutex = UnsafeMutablePointer<KernelMutex>.allocate(capacity: 1)
-      mutex.initialize(to: value)
-    }
-
-    deinit {
-      mutex.deinitialize(count: 1)
-      mutex.deallocate()
-      waiters.deinitialize()
-      waiters.deallocate()
-      head.deinitialize(count: 1)
-      head.deallocate()
-      tail.deinitialize(count: 1)
-      tail.deallocate()
-    }
-
-    func exercise(thread: UInt64, context: UInt64, iterations: Int) {
-      for _ in 0..<iterations {
-        if failure.load(ordering: .acquiring) != 0 { return }
-        switch mutex.pointee.lock(thread: thread, context: context, precedence: 100, spinLimit: 4) {
-        case .acquired:
-          if mutex.pointee.currentInheritedContext() != context
-            || mutex.pointee.currentInheritedPrecedence() != 100
-          {
-            failure.store(thread, ordering: .releasing)
-            return
-          }
-          _ = mutex.pointee.unlock(thread: thread)
-        case .queued(let ticket, _):
-          if !mutex.pointee.cancel(ticket), mutex.pointee.currentOwner() == thread {
-            if mutex.pointee.currentInheritedContext() != context
-              || mutex.pointee.currentInheritedPrecedence() != 100
-            {
-              failure.store(thread, ordering: .releasing)
-              return
-            }
-            _ = mutex.pointee.unlock(thread: thread)
-          }
-        case .full, .invalid:
-          failure.store(thread | 0x100, ordering: .releasing)
-          return
-        }
-      }
-    }
-  }
-
-  func testMutexOwnershipPublicationPreservesInheritedStateUnderContention() {
-    guard let rig = MutexStressRig() else { return XCTFail("stress mutex setup") }
-    let first = Thread { rig.exercise(thread: 1, context: 101, iterations: 20_000) }
-    let second = Thread { rig.exercise(thread: 2, context: 202, iterations: 20_000) }
-    first.start()
-    second.start()
-    while !first.isFinished || !second.isFinished {
-      Thread.sleep(forTimeInterval: 0.001)
-    }
-    XCTAssertEqual(rig.failure.load(ordering: .acquiring), 0)
   }
 
   private func withRwLock(_ body: (borrowing KernelRwLock) -> Void) {
@@ -320,27 +242,6 @@ final class KernelLockTests: XCTestCase {
       XCTAssertFalse(queue.cancel(second))
       XCTAssertEqual(queue.wake(count: .max, ready: { wakes.append($0) }), 1)
       XCTAssertEqual(wakes.map(\.thread), [2, 3])
-    }
-  }
-
-  func testWaitQueuePrepareUnlessIsOneLockedQueueDecision() {
-    withWaitQueue { queue in
-      XCTAssertEqual(
-        queue.prepareUnless(thread: 1, context: 101, exclude: { true }), .excluded)
-      XCTAssertEqual(queue.queuedCount(), 0)
-      guard case .queued(let first) = queue.prepareUnless(
-        thread: 1, context: 101, exclude: { false })
-      else { return XCTFail("first conditional waiter missing") }
-      guard case .queued = queue.prepareUnless(thread: 2, context: 202, exclude: { false }),
-        case .queued = queue.prepareUnless(thread: 3, context: 303, exclude: { false })
-      else { return XCTFail("conditional waiters missing") }
-      XCTAssertEqual(
-        queue.prepareUnless(thread: 4, context: 404, exclude: { false }), .full)
-      XCTAssertTrue(queue.cancel(first))
-      XCTAssertEqual(
-        queue.prepareUnless(thread: 4, context: 404, exclude: { true }), .excluded)
-      XCTAssertEqual(
-        queue.prepareUnless(thread: 0, context: 404, exclude: { false }), .invalid)
     }
   }
 

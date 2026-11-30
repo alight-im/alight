@@ -1,5 +1,3 @@
-import TarwinNetWire
-
 /// Copy-mode bridge from pump egress to the interface transmit queue
 /// (COMPOSITION.md §4): the publication adapter that makes NetEgress real
 /// on an InterfaceTxQueue. Each egress is copied into a bounded frame pool
@@ -31,7 +29,7 @@ public final class NetTxBridge {
   /// flow identity per pin, for the transmit handoff.
   private var flowOfPin: [UInt64: UInt64] = [:]
   private struct ReferencedPin {
-    let external: UInt64, flow: UInt64, scatterVectors: UInt32
+    let external: UInt64, flow: UInt64
     let released: (UInt64, TxDisposition) -> Void
   }
   /// Queue tokens are bridge-owned; caller pin identifiers occupy a
@@ -78,10 +76,7 @@ public final class NetTxBridge {
   /// Copy one egress into the pool and enqueue it. False when the packet is
   /// malformed for the queue or the pool/queue is full — the pump keeps its
   /// output retryable, so a full queue is backpressure, not loss.
-  /// Offload metadata is a property of the interface capability decision,
-  /// not of the pump egress: composition decides hardware segmentation at
-  /// this seam and passes the request through, defaulting to software-always.
-  public func publish(_ egress: NetEgress, offloads: UInt32 = 0, segmentSize: UInt32 = 0) -> Bool {
+  public func publish(_ egress: NetEgress) -> Bool {
     guard egress.bytes.count <= slotBytes, !free.isEmpty, let process = Optional(attribute(egress.connection)),
       process != 0
     else { return false }
@@ -95,7 +90,7 @@ public final class NetTxBridge {
       TxPacket(
         process: process, flow: egress.flow, memory: memoryId, offset: UInt64(offset),
         bytes: UInt32(egress.bytes.count), notBefore: egress.notBefore,
-        background: egress.background, offloads: offloads, segmentSize: segmentSize),
+        background: egress.background),
       allowed: { _, _ in true },
       pin: { _, _, _, _ in
         guard nextPin < .max else { return 0 }
@@ -135,8 +130,7 @@ public final class NetTxBridge {
       pin: { _, _, _, _ in
         guard nextPin < .max else { return 0 }
         nextPin += 1
-        pins[nextPin] = ReferencedPin(
-          external: pin, flow: packet.flow, scatterVectors: packet.scatterVectors, released: released)
+        pins[nextPin] = ReferencedPin(external: pin, flow: packet.flow, released: released)
         externalPins.insert(pin)
         return nextPin
       })
@@ -155,10 +149,9 @@ public final class NetTxBridge {
   /// into the caller-pinned memory resolved by `read`. Neither path copies
   /// the frame here — copying a referenced packet at dispatch would defeat
   /// the pin contract. `read` must return exactly the enqueued byte count
-  /// and memory that remains valid while its pin is outstanding. Contiguous
-  /// referenced packets without a reader stay queued (the publish closure
-  /// declines, preserving order); scatter packets never use this byte view and
-  /// must drain through drainScatter instead.
+  /// and memory that remains valid while its pin is outstanding. Referenced
+  /// packets without a reader stay queued (the publish closure declines,
+  /// preserving order).
   @discardableResult
   public func drain(
     at now: UInt64, congested: Bool,
@@ -180,8 +173,8 @@ public final class NetTxBridge {
           bytes = UnsafeRawBufferPointer(
             rebasing: pool[slot * slotBytes..<slot * slotBytes + Int(n)])
           flow = f
-        } else if let entry = pins[pin], entry.scatterVectors == 0,
-          let referenced = read?(entry.external), referenced.count == Int(n)
+        } else if let entry = pins[pin], let referenced = read?(entry.external),
+          referenced.count == Int(n)
         {
           bytes = referenced
           flow = entry.flow
@@ -206,57 +199,4 @@ public final class NetTxBridge {
     }
     return sent
   }
-  /// Drain scatter/gather referenced packets as DMA vectors. The vector
-  /// list is the contract the ring carries; payload memory is never exposed
-  /// to or copied by the bridge. `readVectors` resolves the caller pin to a
-  /// private snapshot of exactly the enqueued vector count. False transmit
-  /// is backpressure and leaves the packet queued.
-  @discardableResult
-  public func drainScatter(
-    at now: UInt64, congested: Bool,
-    readVectors: (UInt64) -> [NetDmaVector]?,
-    transmit: ([NetDmaVector], UInt64) -> Bool
-  ) -> Int {
-    var sent = 0
-    while true {
-      var key: UInt64 = 0
-      var epoch: UInt64 = 0
-      let dispatched = box.queue.dispatch(now: now, congested: congested) { e, k, pin, n in
-        guard let entry = pins[pin], entry.scatterVectors != 0,
-          let vectors = readVectors(entry.external), vectors.count == Int(entry.scatterVectors)
-        else { return false }
-        var total: UInt64 = 0
-        var valid = true
-        for vector in vectors {
-          guard vector.bytes != 0, UInt64(vector.bytes) - 1 <= UInt64.max - vector.address else {
-            valid = false
-            break
-          }
-          total += UInt64(vector.bytes)
-          guard total <= UInt64(n) else {
-            valid = false
-            break
-          }
-        }
-        guard valid, total == UInt64(n), transmit(vectors, entry.flow) else { return false }
-        key = k
-        epoch = e
-        return true
-      }
-      guard dispatched else { break }
-      sent += 1
-      _ = box.queue.complete(epoch: epoch, key: key) { _, pin, disposition in
-        if let slot = self.slotOfPin.removeValue(forKey: pin) {
-          self.free.append(slot)
-        }
-        self.flowOfPin.removeValue(forKey: pin)
-        if let entry = self.pins.removeValue(forKey: pin) {
-          self.externalPins.remove(entry.external)
-          entry.released(entry.external, disposition)
-        }
-      }
-    }
-    return sent
-  }
-
 }

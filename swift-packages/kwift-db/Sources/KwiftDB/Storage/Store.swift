@@ -28,7 +28,13 @@ public actor Store {
   /// Full memory tables waiting to be written out, oldest first.
   var frozen: [FrozenMemory] = []
   var tables: [SortedTable]
+  /// Tables retired from the manifest whose files still have read-snapshot
+  /// pins. They close and disappear once the last reader releases them.
+  var retiringTables: [SortedTable] = []
   var cache = KeptBlocks()
+  /// Decoded blocks shared by scans, separate from point reads so a streaming
+  /// scan cannot evict the hot point-read set.
+  var scanCache = KeptBlocks(count: Tuning.cachedScanBlocks)
   private var closed = false
   /// Wakes the running ``maintain()``; nil when none runs.
   var maintenanceWake: AsyncStream<Void>.Continuation?
@@ -198,7 +204,7 @@ public actor Store {
       if let version = held.memory.find(key, at: snapshot) { return value(of: version) }
     }
     for table in tables where table.record.covers(key) {
-      if let version = try table.find(key, at: snapshot, cache: &cache) {
+      if let version = try table.find(key, at: snapshot, cache: cache) {
         return value(of: version)
       }
     }
@@ -229,7 +235,7 @@ public actor Store {
     var entries = memory.entries(from: start, to: end, at: snapshot)
     for held in frozen { entries.append(contentsOf: held.memory.entries(from: start, to: end, at: snapshot)) }
     for table in tables where table.record.overlaps(start, end) {
-      entries.append(contentsOf: try table.entries(from: start, to: end, cache: &cache))
+      entries.append(contentsOf: try table.entries(from: start, to: end, cache: cache))
     }
     entries.sort(by: Self.entryPrecedes)
 
@@ -256,7 +262,7 @@ public actor Store {
   ///   order is wrong.
   public func verify() throws {
     try ensureOpen()
-    for table in tables { _ = try table.allEntries(cache: &cache) }
+    for table in tables { _ = try table.allEntries(cache: cache) }
   }
 
   /// Materializes every key in the byte keyspace, used when installing a snapshot.
@@ -327,12 +333,21 @@ public actor Store {
   /// is safe.
   ///
   /// - Throws: The first close failure reported by Foundation.
-  public func close() throws {
+  public func close() async throws {
     guard !closed else { return }
     // The rewrite is reading the tables; it ends, or fails, before closing.
     try ensureNotRewriting()
     closed = true
+    // Read snapshots pin every table they use and finish outside this actor.
+    // Closing must not pull an immutable file from under one; the pins are
+    // short-lived scan/page lifetimes, so wait for them before closing files.
+    while tables.contains(where: { !$0.isIdleForClose }) || retiringTables.contains(where: { !$0.isIdleForClose }) {
+      try Task.checkCancellation()
+      try await Task.sleep(for: .milliseconds(1))
+    }
     var firstError: any Error?
+    do { try closeIdleRetiredTables() }
+    catch { if firstError == nil { firstError = error } }
     for table in tables {
       do { try table.close() }
       catch { if firstError == nil { firstError = error } }

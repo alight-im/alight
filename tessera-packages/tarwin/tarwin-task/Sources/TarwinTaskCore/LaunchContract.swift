@@ -82,11 +82,6 @@ public struct ProcessLaunchContract: Equatable, Sendable {
   public let handleTable: UInt64
   public let processHandle: UInt64
   public let launcherChannel: UInt64
-  /// Union of the optional ISA feature bits (TVISA section 30.4) every image
-  /// in the process was built for, computed by the loader. Section 12.6
-  /// confines the process's threads to CPUs carrying every bit; zero means
-  /// no optional feature is required and placement is unconstrained.
-  public let requiredIsaFeatures: UInt64
 
   public init?(
     isa: TaskISA,
@@ -103,8 +98,7 @@ public struct ProcessLaunchContract: Equatable, Sendable {
     addressSpace: UInt64,
     handleTable: UInt64,
     processHandle: UInt64,
-    launcherChannel: UInt64,
-    requiredIsaFeatures: UInt64 = 0
+    launcherChannel: UInt64
   ) {
     guard identity.process != 0, bootstrapChannel != 0, launchResource != 0, addressSpace != 0, handleTable != 0, processHandle != 0, launcherChannel != 0,
       entitlements & ~entitlementCeiling == 0
@@ -126,6 +120,5 @@ public struct ProcessLaunchContract: Equatable, Sendable {
     self.handleTable = handleTable
     self.processHandle = processHandle
     self.launcherChannel = launcherChannel
-    self.requiredIsaFeatures = requiredIsaFeatures
   }
 }

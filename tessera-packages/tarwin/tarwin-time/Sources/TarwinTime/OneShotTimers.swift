@@ -166,12 +166,6 @@ public struct OneShotTimers: ~Copyable {
     return true
   }
 
-  /// Visit every occupied slot's kernel cookie exactly once for ownership
-  /// audit. Cookies are kernel identities, never caller-supplied addresses.
-  public func forEachActiveCookie(_ body: (UInt64) -> Void) {
-    for i in slots.indices where slots[i].generation != 0 { body(slots[i].cookie) }
-  }
-
   /// Drain after resume or from an awake CPU only. Recheck the clock rather
   /// than delivering on an old comparator or an early/spurious wakeup.
   public mutating func takeDue(at now: SystemTime) -> UInt64? {
@@ -181,21 +175,6 @@ public struct OneShotTimers: ~Copyable {
     let cookie = slots[i].cookie
     remove(i)
     return cookie
-  }
-
-
-  /// Drain one bounded batch of coalesced due timers. A short output leaves
-  /// the remaining timers armed; the owner calls again after posting this
-  /// batch. Delivery order remains earliest deadline first.
-  @unsafe public mutating func takeDueBatch(
-    at now: SystemTime, into output: UnsafeMutableBufferPointer<UInt64>
-  ) -> Int {
-    var delivered = 0
-    while delivered < output.count, let cookie = takeDue(at: now) {
-      output[delivered] = cookie
-      delivered += 1
-    }
-    return delivered
   }
 
   /// Greedy interval coalescing: by the earliest closing window all timers

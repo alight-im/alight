@@ -1,26 +1,4 @@
 import TarwinBoot
-
-private func currentReadHandoff(
-  block: UnsafeRawBufferPointer, at blockAddress: UInt64,
-  map: UnsafeRawBufferPointer, at mapAddress: UInt64
-) -> BootInfo? {
-  [TarwinTrainVersion.current].withUnsafeBufferPointer {
-    TarwinBoot.readHandoff(
-      block: block, at: blockAddress, map: map, at: mapAddress,
-      currentTrain: .current, trainHistory: $0)
-  }
-}
-
-private func currentReadFixedDebugQEMUHandoff(
-  block: UnsafeRawBufferPointer, at blockAddress: UInt64,
-  map: UnsafeRawBufferPointer, at mapAddress: UInt64
-) -> (boot: BootInfo, generation: DebugQEMUFixedGeneration)? {
-  [TarwinTrainVersion.current].withUnsafeBufferPointer {
-    TarwinBoot.readFixedDebugQEMUHandoff(
-      block: block, at: blockAddress, map: map, at: mapAddress,
-      currentTrain: .current, trainHistory: $0)
-  }
-}
 import Testing
 
 @testable import Tarboot
@@ -207,15 +185,15 @@ import Testing
                     #expect(normal)
                     let block = UnsafeRawBufferPointer(start: storage, count: 4096)
                     let handoffMap = UnsafeRawBufferPointer(start: storage.advanced(by: 4096), count: 4096)
-                    #expect(currentReadHandoff(block: block, at: handoffBase, map: handoffMap,
+                    #expect(readHandoff(block: block, at: handoffBase, map: handoffMap,
                       at: handoffBase + 4096) != nil)
                     info.security = 2
                     let debug = writeHandoff(info, regions: regions, storage: handoff,
                       archive: archivePages, archiveBytes: 1, debugFixedGeneration: fixed)
                     #expect(debug)
-                    #expect(currentReadFixedDebugQEMUHandoff(block: block, at: handoffBase, map: handoffMap,
+                    #expect(readFixedDebugQEMUHandoff(block: block, at: handoffBase, map: handoffMap,
                       at: handoffBase + 4096)?.generation == fixed)
-                    #expect(currentReadHandoff(block: block, at: handoffBase, map: handoffMap,
+                    #expect(readHandoff(block: block, at: handoffBase, map: handoffMap,
                       at: handoffBase + 4096) == nil)
                   }
                   var archive: UInt8 = 1

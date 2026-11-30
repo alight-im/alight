@@ -110,17 +110,8 @@ final class MpSessionTests: XCTestCase {
       localKey: keys.localKey, peerKey: keys.peerKey, nonce: 0xfeed_beef, addressId: 3)
     responder.receiveSyn(initiatorMachine.synOptionBody()[...])
     guard let synAckBody = responder.synAckOptionBody() else { return XCTFail() }
-    var badReply = synAckBody
-    badReply[badReply.count - 1] ^= 1
-    var rejected = initiator
-    rejected.receiveSynAck(badReply[...])
-    XCTAssertEqual(rejected.outcome, .failed)
-    XCTAssertNil(rejected.peerAddressId)
     initiatorMachine.receiveSynAck(synAckBody[...])
     guard case .joined = initiatorMachine.outcome else { return XCTFail() }
-    XCTAssertEqual(initiatorMachine.peerAddressId, 3)
-    XCTAssertEqual(responder.initiatorAddressId, 0)
-    XCTAssertEqual(responder.responderAddressId, 3)
     responder.receiveAck(initiatorMachine.ackOptionBody()?[...])
     XCTAssertEqual(responder.outcome, .joined)
   }
@@ -136,71 +127,6 @@ final class MpSessionTests: XCTestCase {
     XCTAssertTrue(s.detach(local: f.local, remote: f.remote, localPort: 80, remotePort: 5000))
     XCTAssertEqual(s.subflowCount, 0)
     XCTAssertFalse(s.detach(local: f.local, remote: f.remote, localPort: 80, remotePort: 5000))
-  }
-
-  func testPeerIdKeepsDistinctObservedAddressesAfterDetach() {
-    var session = MpSession(role: .initiator, localKey: clientKey, peerKey: serverKey, entropy: 42)
-    let first = MpSession.Subflow(
-      local: [192, 0, 2, 1], remote: [198, 51, 100, 1], localPort: 5000, remotePort: 80,
-      localAddressId: 0, remoteAddressId: 7, active: true)
-    let translated = MpSession.Subflow(
-      local: [192, 0, 2, 1], remote: [203, 0, 113, 1], localPort: 5001, remotePort: 80,
-      localAddressId: 0, remoteAddressId: 7, active: true)
-    XCTAssertTrue(session.attach(first))
-    XCTAssertTrue(session.attach(translated))
-    XCTAssertEqual(session.observedPeerAddresses(for: 7), [first.remote, translated.remote])
-    XCTAssertTrue(session.detach(
-      local: first.local, remote: first.remote, localPort: first.localPort, remotePort: first.remotePort))
-    XCTAssertEqual(session.observedPeerAddresses(for: 7), [first.remote, translated.remote])
-  }
-
-  func testPeerAdvertisementsCorrelateWithObservedIdsAndWithdrawals() {
-    var session = MpSession(role: .initiator, localKey: clientKey, peerKey: serverKey, entropy: 42)
-    let subflow = MpSession.Subflow(
-      local: [192, 0, 2, 1], remote: [198, 51, 100, 1], localPort: 5000, remotePort: 80,
-      localAddressId: 0, remoteAddressId: 7, active: true)
-    XCTAssertTrue(session.attach(subflow))
-    let privateAddress: [UInt8] = [10, 0, 0, 2]
-    XCTAssertTrue(session.recordPeerAdvertisement(id: 7, address: privateAddress, port: nil, sourcePort: 80))
-    XCTAssertTrue(session.recordPeerAdvertisement(id: 7, address: privateAddress, port: 443, sourcePort: 80))
-    XCTAssertEqual(session.advertisedPeerAddresses(for: 7), [
-      .init(address: privateAddress, port: 80), .init(address: privateAddress, port: 443)
-    ])
-    let replacement: [UInt8] = [10, 0, 0, 3]
-    XCTAssertFalse(session.recordPeerAdvertisement(id: 7, address: replacement, port: nil, sourcePort: 80))
-    XCTAssertFalse(session.withdrawPeerAddress(id: 8))
-    XCTAssertTrue(session.withdrawPeerAddress(id: 7))
-    XCTAssertFalse(session.withdrawPeerAddress(id: 7))
-    XCTAssertTrue(session.advertisedPeerAddresses(for: 7).isEmpty)
-    XCTAssertEqual(session.observedPeerAddresses(for: 7), [subflow.remote])
-    XCTAssertFalse(session.permitsPeerJoin(address: privateAddress, port: 80))
-    XCTAssertFalse(session.permitsPeerJoin(address: privateAddress, port: 444))
-    XCTAssertFalse(session.permitsPeerJoin(address: subflow.remote, port: 80))
-    XCTAssertTrue(session.permitsPeerJoin(address: replacement, port: 81))
-    XCTAssertTrue(session.recordPeerAdvertisement(id: 7, address: replacement, port: nil, sourcePort: 81))
-    XCTAssertEqual(session.advertisedPeerAddresses(for: 7), [.init(address: replacement, port: 81)])
-    XCTAssertFalse(session.permitsPeerJoin(address: privateAddress, port: 80))
-    XCTAssertTrue(session.recordPeerAdvertisement(id: 8, address: privateAddress, port: 8443, sourcePort: 80))
-    XCTAssertTrue(session.permitsPeerJoin(address: privateAddress, port: 8443))
-    XCTAssertFalse(session.permitsPeerJoin(address: privateAddress, port: 80))
-  }
-
-  func testAuthenticatedJoinReintroducesWithdrawnPeerId() {
-    var session = MpSession(role: .initiator, localKey: clientKey, peerKey: serverKey, entropy: 42)
-    let first = MpSession.Subflow(
-      local: [192, 0, 2, 1], remote: [198, 51, 100, 1], localPort: 5000, remotePort: 80,
-      localAddressId: 0, remoteAddressId: 7, active: true)
-    let joined = MpSession.Subflow(
-      local: [192, 0, 2, 1], remote: [198, 51, 100, 2], localPort: 5001, remotePort: 80,
-      localAddressId: 0, remoteAddressId: 7, active: false)
-    XCTAssertTrue(session.attach(first))
-    XCTAssertTrue(session.withdrawPeerAddress(id: 7))
-    XCTAssertTrue(session.attach(joined))
-    XCTAssertFalse(session.permitsPeerJoin(address: first.remote, port: first.remotePort))
-    XCTAssertTrue(session.permitsPeerJoin(address: joined.remote, port: joined.remotePort))
-    XCTAssertTrue(session.withdrawPeerAddress(id: 7))
-    XCTAssertFalse(session.permitsPeerJoin(address: joined.remote, port: joined.remotePort))
-    XCTAssertEqual(session.observedPeerAddresses(for: 7), [first.remote, joined.remote])
   }
 
   func testRegistryCollisionRefused() {

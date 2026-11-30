@@ -15,8 +15,7 @@ Tarwin.md §21.2/§21.4/§21.5, DeviceKit.md §11.2, LibTessera.md §15.
   (DeviceKit §11.2 registration); **new**: offload enumeration struct, since
   today checksum is software-always and `UdpOffload` is unwired
 - queues: one TX/RX ring pair per hardware queue (`InterfaceTx`, `RxRing`
-  mechanism exists); RSS input steering is composition-owned by
-  `RssIngress`
+  mechanism exists); RSS hashing/steering is composition-new
 - addresses: assigned v4/v6 addresses with lifetimes from `RouterDiscovery`
   (SLAAC) and DHCP (user space, arrives via service)
 - link state and speed, statistics counters
@@ -94,14 +93,6 @@ ICMPv6-ND (`Neighbors`) sits beside this chain as before.
    notification. UDP integrated: mailbox registration and input demux, paced datagram egress with per-flow shaping. Interface queue publication proven: pump egress publishes onto NetTxBridge and the queue scheduler drains wire frames honoring departure times, pool-full backpressure reaching the pump closure (NetTxBridgePumpTests). MPTCP composition landed ahead of order (item 7): session adoption, pipe data plane, scheduler, FASTCLOSE/TCPRST/PRIO/ADD_ADDR lifecycle, checksums, loopback reinjection — all pump-level and wire-proven.
 3. Endpoint connect plumbing + option map
 4. ~~ICMP error demux + PMTUD~~ done (NetPump.inputIcmpError, reduceMtu)
-5. ~~UDP offload integration (capabilities-gated)~~ LANDED: ring wire
-   metadata, TX/RX propagation, GRO train splitting in the worker pass,
-   checksum-offload consumption in both decoders, partial-sum transmit
-   encoding for UDP and TCP, and per-datagram segmentation decisions —
-   merged for hardware re-segmentation or software-expanded otherwise
-6. ~~RSS input steering~~ logical staging landed (`RssIngress`),
-   physical multi-queue posting/completion ownership landed (`NetRxBridge`),
-   and worker-loop memory resolution with automatic refill landed
-   (`NetRxDriver`); task-loop integration into the serialized network task
-   remains runtime work
+5. UDP offload integration (capabilities-gated)
+6. RSS input steering
 7. MPTCP composition (largest; has its own design round)

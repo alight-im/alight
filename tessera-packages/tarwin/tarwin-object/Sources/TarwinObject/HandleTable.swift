@@ -50,23 +50,6 @@ public struct HandleReadView {
     guard header.pointee.retainIfLive() else { return .invalidHandle }
     return .found(ObjectGrant(header: header, rights: rights))
   }
-
-  /// Whether any live cell names `header`. This is an ownership scan only: it
-  /// never dereferences or retains the object, so a concurrent close cannot
-  /// create a use-after-free. Pointer equality remains meaningful for the
-  /// retired header while the process-table epoch keeps storage mapped.
-  public func containsObject(_ header: UnsafePointer<ObjectHeader>) -> Bool {
-    let wanted = UnsafeRawPointer(header)
-    for i in 0..<cells.count {
-      guard let base = cells.baseAddress else { return false }
-      let cell = base + i
-      if cell.pointee.published.load(ordering: .sequentiallyConsistent) != 0,
-        cell.pointee.object.load(ordering: .sequentiallyConsistent) == wanted {
-        return true
-      }
-    }
-    return false
-  }
 }
 
 public enum HandleMutation {

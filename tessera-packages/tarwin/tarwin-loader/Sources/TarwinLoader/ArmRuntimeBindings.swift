@@ -44,7 +44,6 @@ public struct ResolvedArmRuntimeBinding: Sendable {
     let slot = reader.u64(record)
     guard slot & 7 == 0, imageContains(UInt64(memory.count), slot, 8),
       slot <= UInt64.max - imageBase, reader.u16(record + 8) == bindings[i].identifier,
-      knownRuntimeIdentifier(bindings[i].identifier),
       WireCursor.functionTag(bindings[i].typeTag)
     else { return false }
   }

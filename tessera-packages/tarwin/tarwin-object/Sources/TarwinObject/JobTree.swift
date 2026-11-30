@@ -66,7 +66,7 @@ public enum ReturnGate: Equatable { case run, frozen, terminate }
 public struct JobNode {
   fileprivate var generation: UInt64 = 0
   fileprivate var id: UInt64 = 0, parent: Int? = nil, limits: JobLimits? = nil
-  fileprivate var usage = JobUsage(), frozen = false, killed = false, handleClosed = false
+  fileprivate var usage = JobUsage(), frozen = false, killed = false
   public init() {}
 }
 public struct JobMember {
@@ -248,14 +248,8 @@ public struct JobTree: ~Copyable {
     return true
   }
   /// Notify after the last *handle* closes, not after the last kernel reference.
-  /// The transition is one-way: a handle received later cannot revive the job's
-  /// closed state. Returns true only for the first valid closure notification.
-  @discardableResult
-  public func lastHandleClosed(_ job: JobKey) -> Bool {
-    guard valid(job), !jobs[job.slot].handleClosed else { return false }
-    jobs[job.slot].handleClosed = true
+  public func lastHandleClosed(_ job: JobKey) {
     if policy(job)?.killOnClose == true { _ = kill(job) }
-    return true
   }
   /// Scheduler rechecks at the safe point before returning to user mode.
   public func returnGate(_ process: ProcessKey) -> ReturnGate {
@@ -266,13 +260,6 @@ public struct JobTree: ~Copyable {
       return !jobs[$0].killed
     }
     return !alive ? .terminate : (frozen ? .frozen : .run)
-  }
-  /// Visit every live job exactly once for ownership audit. Includes the
-  /// root. The visitor must not reenter the tree or release objects.
-  public func forEachJob(_ visit: (JobKey) -> Void) {
-    for i in jobs.indices where jobs[i].id != 0 {
-      visit(JobKey(slot: i, generation: jobs[i].generation, id: jobs[i].id))
-    }
   }
   /// Identify the threads' processes to kick after a subtree policy or state
   /// change. The visitor must not sleep, reenter the tree or release objects.

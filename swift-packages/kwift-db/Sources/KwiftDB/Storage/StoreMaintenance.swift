@@ -73,6 +73,7 @@ extension Store {
   /// level's compaction, else nil.
   func nextJob() throws -> MaintenanceJob? {
     try ensureOpen()
+    try closeIdleRetiredTables()
     // A bulk rewrite replaces every table when it ends; nothing is planned
     // over the tables it is reading.
     guard !rewriting else { return nil }
@@ -87,15 +88,17 @@ extension Store {
     let selected = Set(inputs.map(\.record.number))
     let smallest = inputs.map(\.record.smallest).min { $0.lexicographicallyPrecedes($1) }!
     let largest = inputs.map(\.record.largest).max { $0.lexicographicallyPrecedes($1) }!
-    // A deletion still hides something only while a deeper table holds its key.
-    let deeper = tables.contains {
+    // A deletion still hides something only while a deeper table holds its
+    // key. The job receives those overlapping deeper tables so it can answer
+    // that question key by key instead of keeping every tombstone in the range.
+    let shadowing = tables.filter {
       $0.record.level > target && !selected.contains($0.record.number) && $0.record.overlaps(smallest, largest)
-    }
+    }.map(\.record)
     let bytes = inputs.reduce(UInt64(0)) { $0 + $1.size }
     let count = Int(bytes / UInt64(Tuning.tableBytes)) + 2
     compactionPointers[level] = largest
     return MaintenanceJob(
-      work: .compact(inputs: inputs.map(\.record), dropsDeletions: !deeper),
+      work: .compact(inputs: inputs.map(\.record), shadowing: shadowing),
       level: target, numbers: (0..<count).map { _ in manifest.takeFileNumber() }, directory: directory)
   }
 
@@ -140,13 +143,38 @@ extension Store {
     manifest = proposed
     let retiredNumbers = Set(retiredTables.map(\.record.number))
     tables = Self.newestFirst(tables.filter { !retiredNumbers.contains($0.record.number) } + opened)
-    for table in retiredTables {
-      try table.close()
-      try removeFile(Self.tableURL(directory, number: table.record.number))
-    }
+    retiringTables.append(contentsOf: retiredTables)
+    try closeIdleRetiredTables()
     for number in retiredLogs { try removeLog(number) }
     // A compaction can leave the next level crowded.
     maintenanceWake?.yield()
+  }
+
+  /// Closes and removes retired tables no read snapshot still uses. A pinned
+  /// table stays in `retiringTables` for a later upkeep pass; its bytes remain
+  /// valid for the snapshot because immutable table files are not closed
+  /// underneath a reader.
+  func closeIdleRetiredTables() throws {
+    guard !retiringTables.isEmpty else { return }
+    var waiting: [SortedTable] = []
+    var firstFailure: (table: SortedTable, error: any Error)?
+    for table in retiringTables {
+      guard table.isIdleForClose else {
+        waiting.append(table)
+        continue
+      }
+      do {
+        try table.close()
+        try removeFile(Self.tableURL(directory, number: table.record.number))
+      } catch {
+        waiting.append(table)
+        if firstFailure == nil { firstFailure = (table, error) }
+      }
+    }
+    retiringTables = waiting
+    if let firstFailure {
+      throw KwiftDBError.io("could not retire table \(firstFailure.table.record.number): \(firstFailure.error)")
+    }
   }
 
   private func crowdedLevel() -> Int? {

@@ -12,7 +12,8 @@ internal struct Entry: Sendable, Equatable {
   /// Keys sort ascending. Versions of one key sort by sequence descending so
   /// the newest version is encountered first during a read.
   func precedes(key otherKey: [UInt8], sequence otherSequence: DatabaseUInt) -> Bool {
-    if key != otherKey { return key.lexicographicallyPrecedes(otherKey) }
+    let order = KeyOrder.compare(key, otherKey)
+    if order != 0 { return order < 0 }
     return sequence > otherSequence
   }
 }

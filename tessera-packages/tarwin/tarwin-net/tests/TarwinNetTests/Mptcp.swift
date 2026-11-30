@@ -290,16 +290,14 @@ final class MptcpTests: XCTestCase {
           XCTAssertEqual(back?.address, address)
           XCTAssertEqual(back?.port, port)
           XCTAssertEqual(back?.truncatedHmac ?? [], hmac)
-          var reserved = a.encode()
-          reserved[0] |= 0x0e
-          XCTAssertEqual(MpAddAddr.decode(reserved[...]), a)
         }
       }
     }
   }
 
   func testAddAddrRejectsBrokenShapes() {
-    // Truncated anywhere, lengths that fit no combination, bad subtype.
+    // Truncated anywhere, lengths that fit no combination, bad subtype,
+    // reserved bits.
     let good = MpAddAddr(
       echoing: false, addressId: 5, address: [192, 0, 2, 77], port: 8080,
       truncatedHmac: [UInt8](repeating: 0xab, count: 8)
@@ -314,6 +312,9 @@ final class MptcpTests: XCTestCase {
     }
     var bad = good
     bad[0] = 0x40
+    XCTAssertNil(MpAddAddr.decode(bad[...]))
+    bad = good
+    bad[0] |= 0x02
     XCTAssertNil(MpAddAddr.decode(bad[...]))
   }
 

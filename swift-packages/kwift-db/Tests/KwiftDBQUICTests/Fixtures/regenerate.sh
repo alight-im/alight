@@ -1,6 +1,5 @@
 #!/bin/sh
-# Generates the ignored loopback TLS material used by the QUIC sync tests.
-# CI runs this before SwiftPM copies the fixtures into its test bundle.
+# Regenerates the loopback TLS material used by the QUIC sync tests.
 #
 # SwiftNIO QUIC signs with P-256 keys and reads PEM files, so this makes:
 #   loopback-root.pem   a P-256 certificate authority the link trusts

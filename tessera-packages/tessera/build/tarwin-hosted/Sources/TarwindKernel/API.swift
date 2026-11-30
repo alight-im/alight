@@ -90,11 +90,6 @@ public final class Tarwind: @unchecked Sendable {
     return kernel
   }
   public func shutdown() { state.shutdown() }
-  /// Linux has no portable pressure source; tests and platform harnesses use
-  /// the same serialized input the macOS dispatch source writes.
-  public func injectHostMemoryPressure(_ level: HostPressureLevel) {
-    state.noteHostPressure(level)
-  }
   /// Creates a handle namespace without an OS task; quota exhaustion returns a non-live identity.
   public func createKernelProcess(name: String) -> TarwindProcessID { state.createProcess(name: name) }
   public func containsProcess(_ process: TarwindProcessID) -> Bool {

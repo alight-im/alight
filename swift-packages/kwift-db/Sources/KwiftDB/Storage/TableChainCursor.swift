@@ -19,7 +19,7 @@ struct TableChainCursor {
   }
 
   /// The entry under the cursor, or nil past the chain's last one.
-  mutating func current(cache: inout KeptBlocks) throws -> Entry? {
+  mutating func current(cache: KeptBlocks) throws -> Entry? {
     while true {
       if cursor == nil {
         guard position < tables.count else { return nil }
@@ -28,7 +28,7 @@ struct TableChainCursor {
         cursor = TableCursor(tables[position], from: start)
         position += 1
       }
-      if let entry = try cursor?.current(cache: &cache) { return entry }
+      if let entry = try cursor?.current(cache: cache) { return entry }
       cursor = nil
     }
   }

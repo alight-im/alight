@@ -186,8 +186,7 @@ public func inspectLoaderRecords(_ section: UnsafeRawBufferPointer, addressLimit
   -> LoaderDirectory?
 {
   let r = ELFReader(bytes: section)
-  guard section.count >= 144, relocationExtent(section.baseAddress, section.count) != nil,
-    r.u32(0) == 0x3144_4c54,
+  guard section.count >= 144, r.u32(0) == 0x3144_4c54,
     Int(r.u32(8)) == section.count, r.u32(12) == 0
   else { return nil }
   let n = Int(r.u16(6))

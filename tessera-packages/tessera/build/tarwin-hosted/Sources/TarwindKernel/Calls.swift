@@ -242,15 +242,9 @@ final class CallContext: HandleCallContext, EventNamespace, ChannelCreateContext
   }
   func critical<R>(_ body: () -> R) -> R { body() }
   func monotonic() -> UInt64 { state.now().monotonic }
-  func owner(of word: Word, ifEqualTo expected: UInt32) -> UInt64 {
-    guard word.width == 4, let observed = word.load(), observed == UInt64(expected),
-      let owner = WaitAddress.owner32(observed),
-      let registration = state.threadObjects[owner], !registration.terminated
-    else { return 0 }
-    return owner
-  }
+  func owner(of: Word, ifEqualTo: UInt32) -> UInt64 { 0 }
   func change(_ event: AddressChange, deadline: UInt64) {
-    if case .block(let ticket, _, let owner) = event {
+    if case .block(let ticket, _, _) = event {
       state.nextContinuation += 1
       let continuation = TarwindContinuationID(value: state.nextContinuation)
       let pending = PendingCall(id: continuation, process: id, threadID: threadID, ticket: ticket,
@@ -261,7 +255,6 @@ final class CallContext: HandleCallContext, EventNamespace, ChannelCreateContext
       }
       state.pending[continuation] = pending
       blocked = continuation
-      state.beginWaitPropagation(waiter: threadID, owner: owner)
     } else { state.changed(event) }
   }
   func withWaitObject(name: UInt64, mask: UInt32,
@@ -406,7 +399,6 @@ extension CallContext: ThreadManagementContext {
         guard result == .ok else { return .applied(result) }
         registration.qos = qos
         registration.realtimePolicy = nil
-        state.refreshWaitPropagation()
         _ = state.schedulerHeart.dispatch(now: state.now().monotonic)
         return .applied(.ok)
       case .setRealtime(let period, let computation, let constraint):
@@ -421,7 +413,6 @@ extension CallContext: ThreadManagementContext {
         guard result == .ok else { return .applied(result) }
         registration.qos = 5
         registration.realtimePolicy = (period, computation, constraint)
-        state.refreshWaitPropagation()
         _ = state.schedulerHeart.dispatch(now: state.now().monotonic)
         return .applied(.ok)
       }
@@ -548,7 +539,7 @@ extension CallContext: ObjectPropertyContext {
 }
 
 private func memoryCalls(for context: CallContext) -> MemorySyncCalls<HostedMemoryCallContext> {
-  MemorySyncCalls(HostedMemoryCallContext(state: context.state, process: context.process))
+  MemorySyncCalls(HostedMemoryCallContext(state: context.state, process: context.process, owner: context.id))
 }
 
 struct KernelCalls: CallProvider {
@@ -670,7 +661,6 @@ extension KernelState {
     }
     drainRearmEvents()
     drainRetired()
-    synchronizeAllFootprints()
     if let continuation = context.blocked {
       if registers.threadID != 0 { _ = schedulerHeart.block(registers.threadID, now: now().monotonic) }
       return .blocked(continuation)

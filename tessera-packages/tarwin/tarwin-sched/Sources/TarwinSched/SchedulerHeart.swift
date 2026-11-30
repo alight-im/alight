@@ -12,17 +12,6 @@ public protocol SchedulerMachine {
   /// Enter the architecture's idle context. No user frame is loaded for the
   /// idle context and no user frame is saved into it.
   mutating func enterIdle()
-  /// Enter idle in the platform state selected by the scheduler's idle
-  /// governor. `nil` means no governor-selected state is available; the
-  /// architecture uses its shallowest compatible wait. Implementations that
-  /// predate idle-state selection use the default forwarding implementation.
-  mutating func enterIdle(state: Int?)
-}
-
-extension SchedulerMachine {
-  public mutating func enterIdle(state: Int?) {
-    enterIdle()
-  }
 }
 
 public enum SchedulerSwitch: Equatable, Sendable {
@@ -41,7 +30,6 @@ public enum SchedulerSwitch: Equatable, Sendable {
 public struct SchedulerHeart<Machine: SchedulerMachine>: ~Copyable {
   public private(set) var cpu: BootstrapCPU
   public var machine: Machine
-  private var pendingIdleState: Int?
 
   public init(now: UInt64, identity: UInt64, machine: Machine) {
     cpu = BootstrapCPU(now: now, identity: identity)
@@ -52,44 +40,16 @@ public struct SchedulerHeart<Machine: SchedulerMachine>: ~Copyable {
     mutating get { cpu.running }
   }
 
-  /// Instantaneous runnable count for SMP load ordering. This is a balancing
-  /// tiebreak, not a utilization estimate.
-  public var runnableLoad: UInt32 {
-    mutating get { cpu.runnableLoad }
-  }
-
-  /// Observational thread residence used by the SMP composition to find the
-  /// queue that currently owns a sleeping or suspended thread.
-  public mutating func residence(of id: UInt64) -> SchedulerThreadResidence {
-    cpu.residence(of: id)
-  }
-
-  /// Observational resident-class mix used by the idle governor. The closure
-  /// does not outlive the queue lock and is not a mutable snapshot.
-  public mutating func forEachResidentEffectiveClass(_ body: (UInt8) -> Void) {
-    cpu.forEachResidentEffectiveClass(body)
-  }
-
-  /// Arm the governor-selected platform idle state for the next machine
-  /// switch. The value is consumed even when that switch does not enter idle,
-  /// so callers arm it only immediately before the transition they govern.
-  public mutating func armIdleState(_ state: Int?) {
-    pendingIdleState = state
-  }
-
-
   private mutating func steady() -> SchedulerSwitch {
     let current = cpu.running
     return current == 0 ? .remainedIdle : .unchanged(thread: current)
   }
 
   private mutating func performSwitch(from old: UInt64, to next: UInt64) -> SchedulerSwitch {
-    let idleState = pendingIdleState
-    pendingIdleState = nil
     if old == next { return steady() }
     if old != 0 { machine.save(thread: old) }
     if next == 0 {
-      machine.enterIdle(state: idleState)
+      machine.enterIdle()
       return .enteredIdle(from: old)
     }
     machine.restore(thread: next)
@@ -105,50 +65,6 @@ public struct SchedulerHeart<Machine: SchedulerMachine>: ~Copyable {
     return performSwitch(from: old, to: next)
   }
 
-  /// Install the thermal class caps and redispatch immediately. A running
-  /// thread whose effective class exhausted or lost its cap is switched out
-  /// under the same accounting-save-restore ordering as every other switch.
-  @discardableResult
-  public mutating func applyThermalThrottlePolicy(
-    _ policy: ThermalThrottlePolicy?, now: UInt64
-  ) -> SchedulerSwitch? {
-    let old = cpu.running
-    guard cpu.setThermalThrottlePolicy(policy, now: now) else { return nil }
-    let next = cpu.select(now: now)
-    return performSwitch(from: old, to: next)
-  }
-
-  /// Mark a thread stopped at its user-return boundary and redispatch. The
-  /// job/first-entry composer calls this only after its own freeze gate has
-  /// committed the stop; the heart then performs the machine switch instead
-  /// of letting the thread execute one more user instruction.
-  @discardableResult
-  public mutating func stopAtUserReturn(_ id: UInt64, now: UInt64) -> SchedulerSwitch? {
-    guard cpu.setStoppedAtUserReturn(id, stopped: true, now: now) else { return nil }
-    return dispatch(now: now)
-  }
-
-  /// Release a job-freeze user-return stop after the whole job ancestry has
-  /// thawed, then redispatch. Releasing never clears a genuine wait state;
-  /// it only removes the independent scheduler veto.
-  @discardableResult
-  public mutating func releaseFromUserReturnStop(_ id: UInt64, now: UInt64) -> SchedulerSwitch? {
-    guard cpu.setStoppedAtUserReturn(id, stopped: false, now: now) else { return nil }
-    return dispatch(now: now)
-  }
-
-  /// Observational stop state used by the job-freeze composition when it
-  /// migrates or tears down a thread.
-  public mutating func isStoppedAtUserReturn(_ id: UInt64) -> Bool? {
-    cpu.isStoppedAtUserReturn(id)
-  }
-
-  /// Observational realtime reservation used by SMP admission composition
-  /// before replacement or teardown. Zero means no deadline reservation.
-  public mutating func realtimeReservationPpb(of id: UInt64) -> UInt64? {
-    cpu.realtimeReservationPpb(of: id)
-  }
-
   /// Create a suspended thread in the run queue. It cannot dispatch until
   /// wake; creation itself therefore never causes a machine switch.
   @discardableResult
@@ -160,13 +76,11 @@ public struct SchedulerHeart<Machine: SchedulerMachine>: ~Copyable {
   public mutating func createDeadline(
     id: UInt64, budget: UInt64, period: UInt64, deadline: UInt64,
     priority: Int = 0, slice: UInt64 = 3_000_000,
-    jobUsedPpb: UInt64, jobLimitPpb: UInt64, entitled: Bool,
-    clusterCapacityPpb: UInt64 = 1_000_000_000
+    jobUsedPpb: UInt64, jobLimitPpb: UInt64, entitled: Bool
   ) -> Bool {
     cpu.createDeadline(
       id: id, budget: budget, period: period, deadline: deadline, priority: priority,
-      slice: slice, jobUsedPpb: jobUsedPpb, jobLimitPpb: jobLimitPpb, entitled: entitled,
-      clusterCapacityPpb: clusterCapacityPpb)
+      slice: slice, jobUsedPpb: jobUsedPpb, jobLimitPpb: jobLimitPpb, entitled: entitled)
   }
 
   /// Wake a thread and redispatch. If the woken thread does not win the
@@ -209,121 +123,6 @@ public struct SchedulerHeart<Machine: SchedulerMachine>: ~Copyable {
     guard wasRunning else { return steady() }
     let next = cpu.select(now: now)
     return performSwitch(from: old, to: next)
-  }
-
-  /// First donor-side ready thread in dispatcher order, or nil when no
-  /// quiesced runnable work can migrate.
-  public mutating func readyMigrationCandidate(now: UInt64) -> UInt64? {
-    cpu.readyMigrationCandidate(now: now)
-  }
-
-  /// Capture a quiesced thread for migration to another CPU. The migration
-  /// itself carries no machine frame; the architecture remains the owner of
-  /// frame lifetime and must move or recreate it under its own locks.
-  public mutating func migrationSnapshot(_ id: UInt64, now: UInt64) -> BootstrapCPU.Migration? {
-    cpu.migrationSnapshot(id, now: now)
-  }
-
-  public mutating func canImportMigration(
-    _ migration: BootstrapCPU.Migration, now: UInt64,
-    jobUsedPpb: UInt64, jobLimitPpb: UInt64, entitled: Bool,
-    clusterCapacityPpb: UInt64 = 1_000_000_000
-  ) -> Bool {
-    cpu.canImportMigration(
-      migration, now: now, jobUsedPpb: jobUsedPpb, jobLimitPpb: jobLimitPpb, entitled: entitled,
-      clusterCapacityPpb: clusterCapacityPpb)
-  }
-
-  /// Remove exactly the preflighted source queue state. A ready migration is
-  /// not running on this CPU, so removal itself never switches the machine.
-  @discardableResult
-  public mutating func exportMigration(_ migration: BootstrapCPU.Migration, now: UInt64) -> Bool {
-    cpu.exportMigration(migration, now: now)
-  }
-
-  /// Pull one ready thread from a donor into this idle CPU. The architecture
-  /// must already have arranged ownership of the thread's machine frame for
-  /// the destination; the migration moves only run-queue state. Admission is
-  /// preflighted before source export. If a later import unexpectedly fails,
-  /// the same snapshot is reimported into the donor before reporting failure.
-  @discardableResult
-  public mutating func pullReadyMigration(
-    from source: inout SchedulerHeart, now: UInt64,
-    jobUsedPpb: UInt64, jobLimitPpb: UInt64, entitled: Bool
-  ) -> SchedulerSwitch? {
-    guard cpu.running == 0, let id = source.readyMigrationCandidate(now: now),
-      let migration = source.migrationSnapshot(id, now: now),
-      canImportMigration(
-        migration, now: now, jobUsedPpb: jobUsedPpb, jobLimitPpb: jobLimitPpb,
-        entitled: entitled),
-      source.exportMigration(migration, now: now)
-    else { return nil }
-    if let transition = importMigration(
-      migration, now: now, jobUsedPpb: jobUsedPpb, jobLimitPpb: jobLimitPpb, entitled: entitled)
-    {
-      return transition
-    }
-    _ = source.importMigration(
-      migration, now: now, jobUsedPpb: jobUsedPpb, jobLimitPpb: jobLimitPpb, entitled: entitled)
-    return nil
-  }
-
-  /// Idle-CPU pull that keeps the cluster-wide deadline ledger of section
-  /// 12.3 consistent with the run-queue transfer. The ledger move is
-  /// preflighted before the source queue is disturbed; under the composition
-  /// lock the post-import move then cannot fail. A thread without a deadline
-  /// reservation costs no ledger operation. When the destination cluster
-  /// cannot hold the reservation nothing migrates and neither the source
-  /// queue nor the ledger changes.
-  @discardableResult
-  public mutating func pullReadyMigration(
-    from source: inout SchedulerHeart, now: UInt64,
-    jobUsedPpb: UInt64, jobLimitPpb: UInt64, entitled: Bool,
-    ledger: inout DeadlineClusterLedger, sourceCluster: UInt32, destinationCluster: UInt32
-  ) -> SchedulerSwitch? {
-    let destinationCapacity = ledger.capacityPpb(of: destinationCluster) ?? 0
-    let sourceCapacity = ledger.capacityPpb(of: sourceCluster) ?? 0
-    guard cpu.running == 0, let id = source.readyMigrationCandidate(now: now),
-      let migration = source.migrationSnapshot(id, now: now),
-      canImportMigration(
-        migration, now: now, jobUsedPpb: jobUsedPpb, jobLimitPpb: jobLimitPpb,
-        entitled: entitled, clusterCapacityPpb: destinationCapacity)
-    else { return nil }
-    let reservation = migration.realtimeReservationPpb
-    guard reservation == 0
-      || ledger.canMove(reservation, from: sourceCluster, to: destinationCluster)
-    else { return nil }
-    guard source.exportMigration(migration, now: now) else { return nil }
-    guard let transition = importMigration(
-      migration, now: now, jobUsedPpb: jobUsedPpb, jobLimitPpb: jobLimitPpb, entitled: entitled,
-      clusterCapacityPpb: destinationCapacity)
-    else {
-      _ = source.importMigration(
-        migration, now: now, jobUsedPpb: jobUsedPpb, jobLimitPpb: jobLimitPpb, entitled: entitled,
-        clusterCapacityPpb: sourceCapacity)
-      return nil
-    }
-    if reservation != 0 {
-      _ = ledger.move(reservation, from: sourceCluster, to: destinationCluster)
-    }
-    return transition
-  }
-
-  /// Import a preflighted migration and dispatch when it is runnable. The
-  /// destination machine switch follows the same accounting-then-save-then-
-  /// restore order as every other scheduler transition.
-  @discardableResult
-  public mutating func importMigration(
-    _ migration: BootstrapCPU.Migration, now: UInt64,
-    jobUsedPpb: UInt64, jobLimitPpb: UInt64, entitled: Bool,
-    clusterCapacityPpb: UInt64 = 1_000_000_000
-  ) -> SchedulerSwitch? {
-    guard cpu.importMigration(
-      migration, now: now, jobUsedPpb: jobUsedPpb, jobLimitPpb: jobLimitPpb, entitled: entitled,
-      clusterCapacityPpb: clusterCapacityPpb)
-    else { return nil }
-    guard migration.isReady else { return steady() }
-    return dispatch(now: now)
   }
 
   /// Park the running receiver and switch to the next runnable thread.
@@ -399,19 +198,11 @@ public struct SchedulerHeart<Machine: SchedulerMachine>: ~Copyable {
   /// Preflight and commit must share the scheduler lock and timestamp.
   public mutating func canReclassifyDeadline(
     _ id: UInt64, budget: UInt64, period: UInt64, deadline: UInt64, now: UInt64,
-    jobUsedPpb: UInt64, jobLimitPpb: UInt64, entitled: Bool,
-    clusterCapacityPpb: UInt64 = 1_000_000_000
+    jobUsedPpb: UInt64, jobLimitPpb: UInt64, entitled: Bool
   ) -> Bool {
     cpu.canReclassifyDeadline(
       id, budget: budget, period: period, deadline: deadline, now: now,
-      jobUsedPpb: jobUsedPpb, jobLimitPpb: jobLimitPpb, entitled: entitled,
-      clusterCapacityPpb: clusterCapacityPpb)
-  }
-
-  /// Install or clear this thread's independent work-interval miss boost.
-  @discardableResult
-  public mutating func propagateWorkIntervalBoost(_ id: UInt64, enabled: Bool, now: UInt64) -> Bool {
-    cpu.propagateWorkIntervalBoost(id, enabled: enabled, now: now)
+      jobUsedPpb: jobUsedPpb, jobLimitPpb: jobLimitPpb, entitled: entitled)
   }
 
   /// Mutate the queue without switching. After committing related policy
@@ -426,13 +217,11 @@ public struct SchedulerHeart<Machine: SchedulerMachine>: ~Copyable {
   @discardableResult
   public mutating func reclassifyDeadline(
     _ id: UInt64, budget: UInt64, period: UInt64, deadline: UInt64, now: UInt64,
-    jobUsedPpb: UInt64, jobLimitPpb: UInt64, entitled: Bool,
-    clusterCapacityPpb: UInt64 = 1_000_000_000
+    jobUsedPpb: UInt64, jobLimitPpb: UInt64, entitled: Bool
   ) -> Bool {
     cpu.reclassifyDeadline(
       id, budget: budget, period: period, deadline: deadline, now: now,
-      jobUsedPpb: jobUsedPpb, jobLimitPpb: jobLimitPpb, entitled: entitled,
-      clusterCapacityPpb: clusterCapacityPpb)
+      jobUsedPpb: jobUsedPpb, jobLimitPpb: jobLimitPpb, entitled: entitled)
   }
 
   public mutating func nextSliceEnd(now: UInt64) -> UInt64? {

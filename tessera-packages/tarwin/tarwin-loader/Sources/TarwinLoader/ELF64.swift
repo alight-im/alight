@@ -2,8 +2,6 @@
 public struct ImageNotes {
   public fileprivate(set) var buildID: Range<Int>?
   public fileprivate(set) var signature: Range<Int>?
-  var buildIDRecord: Range<Int>?
-  var signatureRecord: Range<Int>?
   public fileprivate(set) var entitlements: Range<Int>?
   public fileprivate(set) var train: Range<Int>?
   public fileprivate(set) var target: Range<Int>?
@@ -61,7 +59,6 @@ struct ELFReader {
     let end = extent.upperBound
     while pos < end {
       guard end - pos >= 12 else { return false }
-      let record = pos
       let names = Int(u32(pos))
       let size = Int(u32(pos + 4))
       let kind = u32(pos + 8)
@@ -69,16 +66,11 @@ struct ELFReader {
       let namePad = (names + 3) & ~3
       let descPad = (size + 3) & ~3
       guard namePad + descPad <= end - pos else { return false }
-      for i in (pos + names)..<(pos + namePad) where bytes[i] != 0 { return false }
-      let desc = pos + namePad
-      for i in (desc + size)..<(desc + descPad) where bytes[i] != 0 { return false }
-      let recordEnd = pos + namePad + descPad
       if names == 8 && u64(pos) == 0x0061_7265_7373_6554 {
+        let desc = pos + namePad
         guard notes.capture(kind, desc..<(desc + size)) else { return false }
-        if kind == 1 { notes.buildIDRecord = record..<recordEnd }
-        if kind == 2 { notes.signatureRecord = record..<recordEnd }
       }
-      pos = recordEnd
+      pos += namePad + descPad
     }
     return true
   }
@@ -104,8 +96,7 @@ func inspectLayout(
   _ bytes: UnsafeRawBufferPointer, target: UInt16, addressLimit: UInt64,
   finalized: Bool, requiresEntry: Bool, requiresLoaderRecords: Bool
 ) -> InspectedImage? {
-  guard bytes.count >= 64, relocationExtent(bytes.baseAddress, bytes.count) != nil else { return nil }
-  for index in 9..<16 where bytes[index] != 0 { return nil }
+  guard bytes.count >= 64 else { return nil }
   let r = ELFReader(bytes: bytes)
   let header = ImageHeader(
     magic: r.u32(0), wordClass: bytes[4], encoding: bytes[5], identVersion: bytes[6],
@@ -150,16 +141,11 @@ func inspectLayout(
     default: break
     }
   }
-  guard order.seen, mappedEntry, let buildIDRecord = notes.buildIDRecord,
-    UInt64(buildIDRecord.lowerBound) >= nextFilePage,
+  guard order.seen, mappedEntry, notes.buildID != nil,
     notes.entitlements != nil, notes.train != nil, notes.target != nil, notes.profile != nil,
     finalized || notes.finalizer == nil, !finalized || notes.finalizer != nil
   else { return nil }
-  if let signatureRecord = notes.signatureRecord,
-    UInt64(signatureRecord.lowerBound) < nextFilePage
-  { return nil }
   let programs = start..<end
-  guard r.validSectionInventory(programs: programs) else { return nil }
   switch r.findMetadataSection(".tirload", programs: programs, unloaded: false) {
   case .invalid: return nil
   case .absent:

@@ -7,28 +7,47 @@ import Foundation
 /// so cache eviction needs no linked list or timestamp bookkeeping. A block is
 /// read, checked and decoded once when it enters its slot; a hit costs
 /// nothing more than the slot lookup.
-internal struct KeptBlocks {
+///
+/// The cache is a reference type with one lock per slot because store read
+/// snapshots use it concurrently. Holding a slot lock through the decode makes
+/// two readers of the same block do the work once; readers whose blocks map
+/// to different slots proceed in parallel. Entries are immutable value-type
+/// arrays once installed, so handing an array to a reader never shares mutable
+/// state.
+internal final class KeptBlocks: @unchecked Sendable {
   private struct Slot {
     var table: DatabaseUInt
     var block: Int
     var entries: [Entry]
   }
 
-  private var slots: [Slot?] = Array(repeating: nil, count: Tuning.cachedBlocks)
+  private final class SlotState: @unchecked Sendable {
+    let lock = NSLock()
+    var slot: Slot?
+  }
+
+  private let slots: [SlotState]
+
+  init(count: Int = Tuning.cachedBlocks) {
+    slots = (0..<count).map { _ in SlotState() }
+  }
 
   /// Returns a block's entries in table order, from its slot or read,
   /// checked, decoded and installed there.
-  mutating func entries(
+  func entries(
     table: DatabaseUInt,
     number: Int,
     handle: BlockHandle,
     file: StorageFile,
     format: TableCodec.Format
   ) throws -> [Entry] {
-    let tablePart = table.remainder(dividingBy: UInt64(Tuning.cachedBlocks))
-    let slotIndex = (number % Tuning.cachedBlocks + 61 * Int(tablePart) % Tuning.cachedBlocks)
-      % Tuning.cachedBlocks
-    if let slot = slots[slotIndex], slot.table == table, slot.block == number {
+    let tablePart = table.remainder(dividingBy: UInt64(slots.count))
+    let slotIndex = (number % slots.count + 61 * Int(tablePart) % slots.count)
+      % slots.count
+    let state = slots[slotIndex]
+    state.lock.lock()
+    defer { state.lock.unlock() }
+    if let slot = state.slot, slot.table == table, slot.block == number {
       return slot.entries
     }
 
@@ -52,7 +71,7 @@ internal struct KeptBlocks {
     case .v2: block = try BlockCompression.load(Data(content))
     }
     let entries = try Self.decode(block, format: format)
-    slots[slotIndex] = Slot(table: table, block: number, entries: entries)
+    state.slot = Slot(table: table, block: number, entries: entries)
     return entries
   }
 

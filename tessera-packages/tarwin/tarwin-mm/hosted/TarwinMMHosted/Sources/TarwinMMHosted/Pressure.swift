@@ -73,8 +73,8 @@ public enum HostedJetsam {
     reclaimed: () throws -> Bool, terminate: (HostedJetsamEvent) throws -> Void
   ) rethrows -> HostedJetsamResult {
     guard level != .normal else { return .noAction }
-    let ordered = processes.filter { $0.id != 0 && $0.band < 6 }.sorted {
-      $0.band != $1.band ? $0.band < $1.band : $0.id < $1.id
+    let ordered = processes.filter { $0.id != 0 && $0.band <= 6 }.sorted {
+      $0.band != $1.band ? $0.band > $1.band : $0.id < $1.id
     }
     for process in ordered { signal(process.id, level) }
     let enough = try reclaimed()
@@ -89,8 +89,8 @@ public enum HostedJetsam {
   ) throws -> HostedJetsamResult {
     guard level != .normal else { return .noAction }
     let spaces = addressSpaces.filter { $0.id != 0 }
-    let eligible = spaces.filter { $0.band < 6 }.sorted {
-      $0.band != $1.band ? $0.band < $1.band : $0.id < $1.id
+    let eligible = spaces.filter { $0.band <= 6 }.sorted {
+      $0.band != $1.band ? $0.band > $1.band : $0.id < $1.id
     }
     for space in eligible { signal(space.id, level) }
     if try reclaimed() { return .noAction }

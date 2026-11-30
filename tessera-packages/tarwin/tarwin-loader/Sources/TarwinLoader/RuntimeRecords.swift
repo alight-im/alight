@@ -18,8 +18,7 @@ public struct LoaderRuntimeCursor {
   /// Returns nil for a truncated or malformed runtime table.
   public init?(_ directory: LoaderDirectory, section: UnsafeRawBufferPointer) {
     let table = directory[.runtime]
-    guard table.bytes.lowerBound >= 0, table.bytes.upperBound <= section.count,
-      relocationExtent(section.baseAddress, section.count) != nil else { return nil }
+    guard table.bytes.lowerBound >= 0, table.bytes.upperBound <= section.count else { return nil }
     let reader = ELFReader(bytes: section)
     var validation = WireCursor(reader: reader, pos: table.bytes.lowerBound, end: table.bytes.upperBound)
     guard validation.validate(.runtime, count: table.count, limit: UInt64.max) else { return nil }
