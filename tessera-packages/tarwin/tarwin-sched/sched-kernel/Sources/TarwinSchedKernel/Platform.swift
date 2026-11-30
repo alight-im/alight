@@ -337,11 +337,19 @@ public struct KernelSchedulerPolicy: Equatable, Sendable {
   /// Sleepers one interrupt wakes before it lets the processor be
   /// preempted again (section 12.9).
   public var timerBatch: Int
+  /// Whether vulnerable hardware threads of one physical core are held to
+  /// one job or idle (section 25.8). A platform without the hardening
+  /// requirement may clear it; the scheduler never clears it for one.
+  public var coreSchedulingRequired: Bool
 
   @_semantics("tarwin.context.any")
-  public init(clusterPeriodNS: UInt64 = 8_000_000, timerBatch: Int = 16) {
+  public init(
+    clusterPeriodNS: UInt64 = 8_000_000, timerBatch: Int = 16,
+    coreSchedulingRequired: Bool = true
+  ) {
     self.clusterPeriodNS = clusterPeriodNS
     self.timerBatch = timerBatch
+    self.coreSchedulingRequired = coreSchedulingRequired
   }
 }
 
@@ -391,20 +399,25 @@ public struct KernelSchedulerCPU: Equatable, Sendable {
   public let capacity: UInt32
   public let energy: UInt32
   public let efficiency: Bool
-  /// Whether it shares a core with another processor (section 25.8).
-  public let isolatedSiblings: Bool
+  /// Its physical core, normalized at the platform boundary to the compact
+  /// identifiers `0..<c`, and whether its processor model leaks between the
+  /// hardware threads of one core (section 25.8). Single-threaded machines
+  /// may leave both at their defaults.
+  public let core: UInt32
+  public let vulnerableToSiblingLeak: Bool
 
   @_semantics("tarwin.context.any")
   public init(
     cluster: UInt32, features: UInt64, capacity: UInt32, energy: UInt32, efficiency: Bool,
-    isolatedSiblings: Bool
+    core: UInt32 = 0, vulnerableToSiblingLeak: Bool = false
   ) {
     self.cluster = cluster
     self.features = features
     self.capacity = capacity
     self.energy = energy
     self.efficiency = efficiency
-    self.isolatedSiblings = isolatedSiblings
+    self.core = core
+    self.vulnerableToSiblingLeak = vulnerableToSiblingLeak
   }
 }
 

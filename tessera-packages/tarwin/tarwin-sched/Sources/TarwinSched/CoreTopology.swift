@@ -22,6 +22,8 @@ public struct SchedulerCoreSlot {
   var first: UInt32 = 0
   var count: UInt8 = 0
   var isolated = false
+  /// The logical CPU attached at each hardware-thread lane, or `UInt16.max`.
+  var members = InlineArray<8, UInt16>(repeating: .max)
   @_semantics("tarwin.context.any")
   public init() {}
 }
@@ -151,6 +153,7 @@ public struct SchedulerCoreTopology<Machine: SchedulerMachine & ~Copyable>: ~Cop
       let lane = unsafe cores[c].count
       let start = unsafe Int(cores[c].first)
       unsafe siblings[start + Int(lane)] = unsafe hearts[i]
+      unsafe cores[c].members[Int(lane)] = UInt16(i)
       unsafe lanes[i] = SchedulerCPULane()
       unsafe lanes[i].core = unsafe descriptions[i].core
       unsafe lanes[i].lane = lane
@@ -233,6 +236,19 @@ public struct SchedulerCoreTopology<Machine: SchedulerMachine & ~Copyable>: ~Cop
   public borrowing func hardwareThreads(ofCoreContaining cpu: Int) -> Int {
     guard cpu >= 0, unsafe cpu < lanes.count else { return 0 }
     return unsafe Int(cores[Int(lanes[cpu].core)].count)
+  }
+
+  /// The logical CPU attached at `lane` of the core `cpu` belongs to. The
+  /// lane count is `hardwareThreads(ofCoreContaining:)`; invalid input is nil.
+  // Invariant: as `hardwareThreads(ofCoreContaining:)`; every lane below a
+  // core's count was given its logical CPU by `build`.
+  @_semantics("tarwin.context.any")
+  public borrowing func siblingCPU(of cpu: Int, lane: Int) -> Int? {
+    guard cpu >= 0, unsafe cpu < lanes.count, lane >= 0 else { return nil }
+    let core = unsafe Int(lanes[cpu].core)
+    guard unsafe lane < Int(cores[core].count) else { return nil }
+    let member = unsafe cores[core].members[lane]
+    return member == .max ? nil : Int(member)
   }
 
   /// The job a sibling hardware thread of `cpu`'s isolated core executes,
