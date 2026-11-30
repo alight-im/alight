@@ -144,7 +144,7 @@ private func capabilityOnly(_ checks: inout HostedSecurityChecks) -> Bool {
 
 // MARK: security.cpu-admission
 
-private func aarch64AdmissionFeatures() -> CpuFeatures {
+func aarch64AdmissionFeatures() -> CpuFeatures {
   CpuFeatures(
     rawValue: CpuFeatures.aarch64Base.rawValue | CpuFeatures.aarch64VHE.rawValue
       | CpuFeatures.aarch64PAN.rawValue | CpuFeatures.aarch64PAN2.rawValue
@@ -152,7 +152,7 @@ private func aarch64AdmissionFeatures() -> CpuFeatures {
       | CpuFeatures.genericTimer.rawValue | CpuFeatures.psci11.rawValue)
 }
 
-private func x64AdmissionFeatures() -> CpuFeatures {
+func x64AdmissionFeatures() -> CpuFeatures {
   CpuFeatures(
     rawValue: CpuFeatures.x64v3.rawValue | CpuFeatures.cetUser.rawValue
       | CpuFeatures.cetSupervisor.rawValue | CpuFeatures.smep.rawValue
@@ -676,7 +676,7 @@ private func keyIsolation(_ checks: inout HostedSecurityChecks) -> Bool {
 
 /// The implemented acceptance security cases, in catalog order.
 func securityAcceptanceCases() -> [HostedCase] {
-  [
+  controlFlowAcceptanceCases() + [
     hostedAcceptanceSecurityCase(
       key: "security.speculation-cpu-model",
       behavior: "speculative-execution-per-cpu-model",
