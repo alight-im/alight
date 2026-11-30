@@ -4,10 +4,10 @@
 public enum GuestRadixFormat {
   case sv48x4, npt, ept
 
-  fileprivate var rootFrames: Int { self == .sv48x4 ? 4 : 1 }
+  var rootFrames: Int { self == .sv48x4 ? 4 : 1 }
   public var ipaLimit: UInt64 { 1 << (self == .sv48x4 ? 50 : 48) }
 
-  fileprivate func branch(_ pa: UInt64) -> UInt64 {
+  func branch(_ pa: UInt64) -> UInt64 {
     self == .sv48x4 ? (pa >> 2) | 1 : pa | 7
   }
   fileprivate func leaf(_ pa: UInt64, _ rights: UInt64) -> UInt64 {
@@ -152,5 +152,15 @@ public struct GuestRadixTables: ~Copyable {
       }
     }
     return true
+  }
+}
+
+extension GuestRadixTables {
+  /// Make a copyable live view for the nested engine. The arena has the same
+  /// owner and lifetime as the tables themselves; copying the view copies no
+  /// translation, only where the published table memory is.
+  public func makeNestedStageTwoView() -> GuestRadixStageTwoView {
+    GuestRadixStageTwoView(
+      format: format, rootPA: rootPA, tableWords: words.baseAddress!, frameCount: capacity)
   }
 }
