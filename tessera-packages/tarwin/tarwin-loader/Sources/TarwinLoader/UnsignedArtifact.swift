@@ -259,6 +259,15 @@ func validatedMetadata(
   else {
     return nil
   }
+  func validPassThroughSection(_ name: StaticString) -> Bool {
+    switch r.findMetadataSection(name, programs: image.programHeaders, unloaded: true) {
+    case .invalid: return false
+    case .absent, .found: return true
+    }
+  }
+  guard validPassThroughSection(".tirdeps"), validPassThroughSection(".tirbridge"),
+    validPassThroughSection(".tirrt")
+  else { return nil }
   switch r.findMetadataSection(".ridlmeta", programs: image.programHeaders, unloaded: true) {
   case .invalid: return nil
   case .absent: break
