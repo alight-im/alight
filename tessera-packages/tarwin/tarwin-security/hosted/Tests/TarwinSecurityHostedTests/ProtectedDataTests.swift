@@ -52,18 +52,28 @@ private func identity(_ n: UInt64) -> CodeSigningIdentity { CodeSigningIdentity(
 private let resourceLayout = ResourceRightsDirectoryLayout(
   slotCount: 8, kindCount: 4, maximumRights: 0xff)!
 
+private func x64Entry(
+  address: UInt64, writable: Bool = false, user: Bool = false, executable: Bool = false
+) -> UInt64 {
+  var word = address | 1
+  if writable { word |= 2 }
+  if user { word |= 4 }
+  if !executable { word |= UInt64(1) << 63 }
+  return word
+}
+
 /// Section 25.2 and 25.2.1 on the hosted machine: code-signing state,
 /// entitlement records and the rights of resources live in pages the kernel
 /// cannot write, and change only through the gated writer.
 final class ProtectedDataTests: XCTestCase {
   private func data(
-    cpus: Int = 1, images: Int = 4, processes: Int = 4
+    cpus: Int = 1, images: Int = 4, processes: Int = 4, tables: Int = 0
   ) throws -> HostedProtectedData {
     let machine = try XCTUnwrap(HostedMachine(cpuCount: cpus))
     return try XCTUnwrap(
       HostedProtectedData(
         machine: machine, imageCapacity: images, processCapacity: processes,
-        resources: resourceLayout))
+        resources: resourceLayout, pageTablePageCount: tables))
   }
 
   private func named(_ naming: CodeSigningNaming) throws -> CodeSigningReference {
@@ -77,6 +87,38 @@ final class ProtectedDataTests: XCTestCase {
   private func name(_ data: HostedProtectedData, _ n: UInt64) -> CodeSigningNaming {
     data.nameImage(
       source: .verifiedImage, identity: identity(n), canonicalByteCount: 0x4000, train: 26)
+  }
+
+  func testAliasCompositionProtectsWholeTranslationTablePages() throws {
+    let data = try data(tables: 2)
+    let pageWords = data.memory.pageBytes / MemoryLayout<UInt64>.size
+    XCTAssertEqual(data.pageTablePages.wordCount, 2 * pageWords)
+
+    try data.machine.run(cpu: 0) {
+      data.machine.restoreInterrupts(0)
+      let entry = x64Entry(address: 0x4000_0000, writable: true, user: true)
+      XCTAssertEqual(
+        data.kernel.writeProtectedPageTableEntry(
+          3, value: entry, architecture: .x64, depthFromLeaf: 0, space: .user,
+          targetRole: { _, _ in .anonymous }),
+        .written)
+      XCTAssertEqual(data.kernel.readPageTableEntry(3), entry)
+
+      let writableExecutable = x64Entry(
+        address: 0x4000_0000, writable: true, user: true, executable: true)
+      XCTAssertEqual(
+        data.kernel.writeProtectedPageTableEntry(
+          3, value: writableExecutable, architecture: .x64, depthFromLeaf: 0,
+          space: .user, targetRole: { _, _ in .anonymous }),
+        .invalid)
+      XCTAssertEqual(data.kernel.readPageTableEntry(3), entry)
+
+      XCTAssertEqual(data.kernel.clearProtectedPageTablePage(1), .written)
+      XCTAssertEqual(data.kernel.readPageTableEntry(pageWords), 0)
+      XCTAssertEqual(data.kernel.clearProtectedPageTablePage(2), .invalid)
+      XCTAssertFalse(data.machine.protectedAliasOpen)
+      XCTAssertFalse(data.machine.interruptsMasked)
+    }
   }
 
   func testAnImageIsExecutableOnlyBetweenMarkingAndInvalidation() throws {

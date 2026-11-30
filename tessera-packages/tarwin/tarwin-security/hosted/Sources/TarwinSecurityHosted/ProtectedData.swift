@@ -70,18 +70,19 @@ public final class HostedProtectedData: @unchecked Sendable {
   private let writers: UnsafeMutableBufferPointer<GatedWriter>
 
   /// Protected data for `imageCapacity` loaded image instances,
-  /// `processCapacity` processes and the resource directory `resources`.
+  /// `processCapacity` processes, the resource directory `resources` and
+  /// `pageTablePageCount` translation-table pages after the fixed records.
   /// Nil when a capacity is zero, the directory does not fit in one host
   /// page, or the host cannot provide the pages.
   public init?(
     machine: HostedMachine, imageCapacity: Int, processCapacity: Int,
-    resources layout: ResourceRightsDirectoryLayout
+    resources layout: ResourceRightsDirectoryLayout, pageTablePageCount: Int = 0
   ) {
     let word = MemoryLayout<UInt64>.size
     guard let probe = HostedProtectedMemory(machine: machine, pageCount: 1),
       let tables = ProtectedDataLayout(
         imageCapacity: imageCapacity, processCapacity: processCapacity,
-        pageWordCount: probe.pageBytes / word),
+        pageWordCount: probe.pageBytes / word, pageTablePageCount: pageTablePageCount),
       let memory = HostedProtectedMemory(
         machine: machine, pageCount: tables.wordCount / tables.pageWordCount)
     else { return nil }
@@ -92,7 +93,8 @@ public final class HostedProtectedData: @unchecked Sendable {
     guard
       let kernel = KernelProtectedData(
         port: HostedProtectedPort(machine: machine, memory: memory), resources: layout,
-        state: state, imageLinks: imageLinks, processLinks: processLinks, writers: writers)
+        state: state, imageLinks: imageLinks, processLinks: processLinks, writers: writers,
+        pageTablePageCount: pageTablePageCount)
     else {
       state.deallocate()
       imageLinks.deallocate()
@@ -118,10 +120,11 @@ public final class HostedProtectedData: @unchecked Sendable {
     processLinks.deallocate()
   }
 
-  /// The three runs of protected words, for reading.
+  /// The four runs of protected words, for reading.
   public var codeSigningPages: HostedProtectedRecordPages { kernel.codeSigningPages }
   public var entitlementPages: HostedProtectedRecordPages { kernel.entitlementPages }
   public var resourcePages: HostedProtectedRecordPages { kernel.resourcePages }
+  public var pageTablePages: HostedProtectedRecordPages { kernel.pageTablePages }
   public var resources: ProtectedResourceDirectory { kernel.resources }
 
   public var imageCapacity: Int { kernel.imageCapacity }
