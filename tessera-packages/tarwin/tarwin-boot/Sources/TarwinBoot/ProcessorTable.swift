@@ -10,6 +10,8 @@ public struct FirmwareProcessor {
   public internal(set) var sstcFrequency: UInt32? = nil
   public internal(set) var usesPSCI = false
   public internal(set) var supervisorAIA = false
+  /// Tarwin §32's architectural firmware-inventory bound.
+  public static let maximumCount = 4096
   public static var empty: Self { .init(hardwareID: 0, acpiUID: nil) }
 }
 
@@ -19,7 +21,7 @@ private struct StagedCPUs {
   var count = 0
 
   mutating func append(_ id: UInt64, uid: UInt32?) -> Bool {
-    guard count < storage.count else { return false }
+    guard count < storage.count, count < FirmwareProcessor.maximumCount else { return false }
     switch family {
     case .arm64: guard id & ~UInt64(0xff00_ffffff) == 0 else { return false }
     case .x64: guard id < UInt32.max else { return false }

@@ -118,7 +118,8 @@ public struct CPUStartupController {
     processors: UnsafeBufferPointer<FirmwareProcessor>,
     states: UnsafeMutableBufferPointer<UInt8>, bootHardwareID: UInt64
   ) {
-    guard transport.supports(family), processors.count > 0, states.count >= processors.count,
+    guard transport.supports(family), processors.count > 0,
+      processors.count <= FirmwareProcessor.maximumCount, states.count >= processors.count,
       processors.count <= Int.max / MemoryLayout<FirmwareProcessor>.stride,
       let processorMemory = cpuStartupExtent(
         UnsafeRawPointer(processors.baseAddress),
