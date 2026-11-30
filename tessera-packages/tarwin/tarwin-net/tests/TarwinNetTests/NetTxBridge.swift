@@ -315,7 +315,7 @@ final class NetTxBridgePumpTests: XCTestCase {
       return true
     }
     // exactly one data segment; payload intact after the queue roundtrip
-    let dataFrames = wire.compactMap(tcpSegment).filter { !$0.payload.isEmpty }
+    let dataFrames = wire.compactMap { tcpSegment($0) }.filter { !$0.payload.isEmpty }
     XCTAssertEqual(dataFrames.count, 1)
     XCTAssertEqual(Array(dataFrames[0].payload), [UInt8](repeating: 5, count: 20))
   }

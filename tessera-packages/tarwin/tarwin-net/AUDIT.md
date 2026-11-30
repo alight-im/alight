@@ -248,9 +248,9 @@ quiet-time policy across worker generations remains a composition concern.
     consumer. Receive GRO is now consumed end to end: the worker pass
     splits a driver-reported coalesced train into independent datagrams
     through the ordinary mailbox demux, preserving RSS flow affinity, and
-    receive checksum offload is consumed: the wire decoder skips only the
-    checksum comparison when the driver reported validation, never any
-    structural check. Transmit checksum offload is consumed for UDP:
+    receive checksum offload is consumed for UDP and TCP alike: each wire
+    decoder skips only the checksum comparison when the driver reported
+    validation, never any structural check. Transmit checksum offload is consumed for UDP:
     checksum-capable interfaces receive partial-encoded frames and the TX
     publication marks the offload request exactly per frame. Transmit
     segmentation is decided per datagram: oversized datagrams merge for

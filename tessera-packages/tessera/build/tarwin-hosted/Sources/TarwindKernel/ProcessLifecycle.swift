@@ -201,9 +201,11 @@ extension KernelState {
   /// Memory-object backing is charged by live owner family in
   /// MemoryFootprint.swift; object length is never backing.
   func synchronizeFootprint(
-    _ record: KernelProcess, memoryObjects: [TarwindProcessID: UInt64]? = nil
+    _ record: KernelProcess, memoryObjects: [TarwindProcessID: UInt64]? = nil,
+    ipcBuffers: [TarwindProcessID: UInt64]? = nil
   ) {
-    let exactFootprint = exactFootprint(of: record, memoryObjects: memoryObjects)
+    let exactFootprint = exactFootprint(
+      of: record, memoryObjects: memoryObjects, ipcBuffers: ipcBuffers)
     guard !jobTree.pointee.resizeFootprint(
       record.execution.pointee.member, to: exactFootprint)
     else { return }

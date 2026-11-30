@@ -107,7 +107,7 @@ final class MpJoinPassiveTests: XCTestCase {
       initial: { (77, nil) }, canPromote: { true },
       emit: { _, bytes in rig.transmissions.append(bytes); return true })
     guard case .pending = result else { return XCTFail("forged proof admitted") }
-    guard let reset = rig.transmissions.first.flatMap(tcpSegment) else {
+    guard let reset = rig.transmissions.first.flatMap({ tcpSegment($0) }) else {
       return XCTFail("missing reset")
     }
     XCTAssertEqual(reset.flags & 4, 4)
