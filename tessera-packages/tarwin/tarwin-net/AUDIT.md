@@ -239,9 +239,12 @@ quiet-time policy across worker generations remains a composition concern.
     a first-class driverless interface kind, and network ring entries carry
     validated offload flags plus segment size in the previously unused
     record words (zero-filled legacy records decode unchanged). Remaining
-    gap: the endpoint and queue data paths do not yet propagate or consume
-    that metadata — checksum is software-always in the wire codecs, and
-    UDP GSO/GRO remains disconnected from interface offload state.
+    gap: the transmit queue propagates validated offload requests from each
+    TxPacket into the ring descriptor (invalid shapes are rejected at
+    enqueue, never wedging a flow), but no composition layer yet decides
+    hardware segmentation from interface capabilities — checksum is
+    software-always in the wire codecs, and UDP GSO/GRO remains
+    disconnected from interface offload state.
 
 ## §21.5 Queueing
 
