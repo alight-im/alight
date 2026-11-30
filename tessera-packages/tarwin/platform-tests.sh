@@ -546,6 +546,7 @@ run_probe qemu-system-aarch64 "$root/tarwin-arch-aarch64/tests/ContextSwitchProb
 run_probe qemu-system-aarch64 "$root/tarwin-arch-aarch64/tests/ControlFlowProbe/run.sh"
 run_probe qemu-system-aarch64 "$root/tarwin-arch-aarch64/tests/ExceptionVectorProbe/run.sh"
 run_probe qemu-system-aarch64 "$root/tarwin-arch-aarch64/tests/GICInterruptProbe/run.sh"
+run_probe qemu-system-aarch64 "$root/tarwin-arch-aarch64/tests/GuestEntryProbe/run.sh"
 run_probe qemu-system-aarch64 "$root/tarwin-arch-aarch64/tests/KernelEntryProbe/run.sh"
 run_embedded_probe qemu-system-aarch64 "$root/tarwin-arch-aarch64/tests/KernelFloatingPointProbe/run.sh" aarch64-none-none-elf
 run_embedded_probe qemu-system-aarch64 "$root/tarwin-arch-aarch64/tests/KernelShadowStackProbe/run.sh" aarch64-none-none-elf
