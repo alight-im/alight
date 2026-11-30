@@ -143,6 +143,10 @@ private struct Flight {
   var appLimited = false
   /// RACK declared this flight lost; a retransmission is owed.
   var lost = false
+  /// Retained TCP Fast Open suffix whose post-handshake transmission has not
+  /// yet been segmented onto the wire. The sequence range was committed in
+  /// the SYN, so emitting it is continuation, not fresh admission.
+  var fastOpenContinuation = false
   /// Sequence space occupied: payload plus one each for SYN and FIN.
   var length: Int { data.count + (flags & 3 != 0 ? 1 : 0) }
 }
@@ -945,17 +949,47 @@ public struct TcpConnection: ~Copyable {
     }
     if mpSpanInbound != nil {
       // A new finite mapping cannot begin before the prior span completes:
-      // the wire's sequence-space binding would be ambiguous. The reserved
-      // infinite mapping is the fallback escape and may supersede it.
+      // the wire's sequence-space binding would be ambiguous. ACK-only DSS
+      // remains ordinary reverse-direction signaling, and the reserved
+      // infinite mapping is the fallback escape that may supersede the span.
       if let option = p.options.multipath.first(where: { $0.subtype == 2 }) {
-        guard let dss = DssOption.decode(option.body, checksumNegotiated: mpChecksum),
-          dss.dataLevelLength == 0
+        guard let dss = DssOption.decode(option.body, checksumNegotiated: mpChecksum)
         else {
           mpSegmentRejected = true
           mpSpanInbound = nil
           return
         }
-        mpSpanInbound = nil
+        if let dsn = dss.dataSequence, let ssn = dss.subflowSequence,
+          let length = dss.dataLevelLength, length != 0, let span = mpSpanInbound
+        {
+          // TCP retransmission may repeat the original immutable mapping
+          // while the span is still incomplete. That repeat is the same wire
+          // fact, not a competing mapping; TCP reassembly owns the duplicate
+          // payload bytes. Any different finite mapping remains ambiguous.
+          let flags = option.body.count > 1 ? option.body[option.body.index(option.body.startIndex, offsetBy: 1)] : 0
+          let fullDsn = flags & DssOption.flagDsn64 != 0
+            ? dsn : expandDss32(dsn, reference: mpDataAckOverride ?? mpRecvTip)
+          let payloadLength = max(0, Int(length) - (dss.dataFin ? 1 : 0))
+          let start = mpRecvBase &+ ssn &- 1
+          let offset = delta(p.sequence, start)
+          if fullDsn == span.dsn, ssn == span.ssn, length == span.length,
+            dss.dataFin == span.fin, dss.checksum == span.checksum,
+            start == span.startSsn, offset >= 0, offset < payloadLength
+          {
+            return
+          }
+          mpSegmentRejected = true
+          mpSpanInbound = nil
+          return
+        }
+        if dss.dataSequence != nil {
+          guard dss.dataLevelLength == 0 else {
+            mpSegmentRejected = true
+            mpSpanInbound = nil
+            return
+          }
+          mpSpanInbound = nil
+        }
       } else {
         // Continuation bytes are reassembled from the TCP receive window
         // after in-order ingestion below, so out-of-order fragments held by
@@ -997,9 +1031,10 @@ public struct TcpConnection: ~Copyable {
         multipathProtocolResetPending = true
         return
       }
-      // Until mapping-spanning reassembly is available, do not TCP-ACK
-      // a partial first-data mapping or associate it with the wrong bytes.
-      guard p.sequence == mpRecvBase, Int(length) == p.payload.count,
+      // A first-data mapping may span TCP segments just like a DSS mapping.
+      // The first fragment must start the mapping and never overrun it; the
+      // spanning accumulator below owns validation until the suffix arrives.
+      guard p.sequence == mpRecvBase, p.payload.count <= Int(length),
         Int(length) <= Int(rx.acknowledgement.window)
       else {
         mpSegmentRejected = true
@@ -1079,6 +1114,22 @@ public struct TcpConnection: ~Copyable {
     // They cannot re-ingest the stream; only the infinite fallback above or
     // subflow teardown may resolve the failure.
     if mpChecksumFailed, !p.payload.isEmpty { return }
+    let spanningPayloadLength = max(0, Int(mappingLength) - (dss.dataFin ? 1 : 0))
+    if spanningPayloadLength > p.payload.count {
+      // Hold every spanning mapping before role-specific ingestion. This
+      // matters for MP_CAPABLE first data, which is decoded before listener
+      // promotion installs session mode but must still enter the pipe as one
+      // checksummed mapping after its final contiguous TCP byte arrives.
+      guard delta(p.sequence, rx.acknowledgement.next) == 0 else { return }
+      let fullDsn = flags & DssOption.flagDsn64 != 0 ? dsn : expandDss32(dsn, reference: mpDataAckOverride ?? mpRecvTip)
+      mpSpanInbound = (
+        startSsn: mpRecvBase &+ ssn &- 1, dsn: fullDsn, ssn: ssn,
+        length: mappingLength, fin: dss.dataFin, checksum: dss.checksum,
+        validatePath: !initialCapable && dss.dataAck == nil
+          && ssn == p.sequence &- mpRecvBase &+ 1
+          && Int(mappingLength) > 0 && p.payload.count <= Int(rx.acknowledgement.window))
+      return
+    }
     if mpExternalMappings {
       // Session mode: cross-subflow ordering is the session plane's
       // business, but within the subflow only bytes accepted exactly in
@@ -1882,6 +1933,7 @@ public struct TcpConnection: ~Copyable {
             g.deadline = tcpLater(now, rto)
             g.lost = false
             g.sacked = false
+            g.fastOpenContinuation = true
             retained = g
           }
         }
@@ -2591,9 +2643,50 @@ public struct TcpConnection: ~Copyable {
     if retransmitNeeded {
       // Fast retransmit: one resend of the oldest outstanding flight, no
       // backoff, no retry-count cost.
-      guard let f = flights.first else {
+      guard var f = flights.first else {
         retransmitNeeded = false
         return pumpTail(at: now, emit: emit)
+      }
+      if f.fastOpenContinuation {
+        // RFC 7413 §5.1: data after SND.UNA belongs in the first ACK. That
+        // sequence space was already committed in the SYN, so when it is
+        // larger than one post-handshake segment the continuation drains in
+        // consecutive MSS-sized packets rather than becoming loss recovery.
+        var offset = 0
+        var emitted = false
+        var firstCapable = false
+        while offset < f.data.count {
+          guard outputLimit > 0 else {
+            flights[0] = f
+            ackPending = firstCapable
+            return emitted
+          }
+          let count = min(outputLimit, f.data.count - offset)
+          let end = offset + count
+          var flags = f.flags
+          if end < f.data.count { flags &= ~1 }
+          let sequence = f.sequence &+ UInt32(offset)
+          let chunk = Array(f.data[offset..<end])
+          if firstCapableData(seq: sequence, data: chunk) != nil { firstCapable = true }
+          guard publish(sequence, flags, chunk, emit) else {
+            // A publisher refusal after earlier chunks leaves the marker set;
+            // retrying from the head duplicates already emitted bytes, which
+            // TCP permits and is safer than skipping unemitted suffix bytes.
+            if emitted {
+              flights[0] = f
+              ackPending = firstCapable
+              return true
+            }
+            return false
+          }
+          emitted = true
+          offset = end
+        }
+        f.fastOpenContinuation = false
+        flights[0] = f
+        retransmitNeeded = false
+        ackPending = firstCapable
+        return emitted
       }
       guard let frame = retransmissionFrame(f) else {
         retransmitNeeded = false
