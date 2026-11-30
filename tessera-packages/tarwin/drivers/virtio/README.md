@@ -24,15 +24,20 @@ On the Arm and RISC-V models the harness reads QEMU's generated DTB for the conf
 
 ### Network configuration
 
-The network checks negotiate MAC, STATUS, MTU and GUEST_CSUM, snapshot the
-configuration across the generation counter, and require a live link with the
-configured 1500-byte MTU. A short config, invalid MAC or continually changing
-generation is not used. Receive NEEDS_CSUM/DATA_VALID reports are translated
-into Tarwin ring checksum-validation metadata; unsupported virtio flags are
-ignored as the specification requires, while any segmentation report remains
-invalid because no receive-segmentation feature is negotiated. This is the
-single-pair path: no RSS, transmit checksum or segmentation offload, guest
-boot or hardware throughput claim.
+The network checks negotiate MAC, STATUS, MTU, CSUM and GUEST_CSUM, snapshot
+the configuration across the generation counter, and require a live link with
+the configured 1500-byte MTU. A short config, invalid MAC or continually
+changing generation is not used. Receive NEEDS_CSUM/DATA_VALID reports are
+translated into Tarwin ring checksum-validation metadata; unsupported virtio
+flags are ignored as the specification requires, while any segmentation report
+remains invalid because no receive-segmentation feature is negotiated. A
+transmit checksum request is accepted only for a simple unfragmented IPv4 or
+extension-free IPv6 TCP/UDP frame whose transport checksum placement can be
+derived exactly; the virtio header carries NEEDS_CSUM, csum_start and
+csum_offset. Unsupported transmit offload bits are rejected rather than
+silently dropped. This is the single-pair path: no RSS, segmentation offload,
+VLAN or IPv6-extension checksum offload, guest boot or hardware throughput
+claim.
 
 ### Fenced virtio-gpu 2D scanout
 

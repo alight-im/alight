@@ -1,10 +1,12 @@
-// Modern single-buffer virtio-net. Receive checksum validation is negotiated;
-// merge, transmit checksum/segmentation offload, HASH_REPORT and GUEST_HDRLEN
-// remain absent. The virtio 1.x base header is twelve bytes.
+// Modern single-buffer virtio-net. Receive checksum validation and transmit
+// checksum completion are negotiated; merge, segmentation offload,
+// HASH_REPORT and GUEST_HDRLEN remain absent. The virtio 1.x base header is
+// twelve bytes.
+public let virtioNetChecksumFeature: UInt64 = 1
 public let virtioNetGuestChecksumFeature: UInt64 = 1 << 1
 
 public struct NetConfiguration: Equatable {
-  public static let deviceBits: UInt32 = (1 << 16) | (1 << 5) | (1 << 3) | (1 << 1)  // STATUS, MAC, MTU, GUEST_CSUM
+  public static let deviceBits: UInt32 = (1 << 16) | (1 << 5) | (1 << 3) | (1 << 1) | 1  // STATUS, MAC, MTU, GUEST_CSUM, CSUM
   public let mac: [UInt8], linkUp: Bool?, mtu: UInt16?
 
   /// Re-snapshot on configuration change. An unnegotiated field is unknown,
@@ -33,17 +35,55 @@ public struct NetPacket: Equatable {
   public let header: UInt64
   public let frame: UInt64
   public let bytes: UInt32
+  /// Transport checksum placement in the frame for VIRTIO_NET_F_CSUM. Both
+  /// fields are present together on transmit and both absent otherwise.
+  public let checksumStart: UInt16?
+  public let checksumOffset: UInt16?
 
-  public init(header: UInt64, frame: UInt64, bytes: UInt32) {
+  public init(
+    header: UInt64, frame: UInt64, bytes: UInt32, checksumStart: UInt16? = nil,
+    checksumOffset: UInt16? = nil
+  ) {
     self.header = header
     self.frame = frame
     self.bytes = bytes
+    self.checksumStart = checksumStart
+    self.checksumOffset = checksumOffset
   }
+}
+
+/// Locate the transport checksum in a simple Ethernet/IPv4/IPv6 frame. The
+/// current Tarwin egress composition emits no VLAN tags or IPv6 extension
+/// headers; those shapes return nil rather than guessing a virtio csum_start.
+public func netTransportChecksumOffsets(_ frame: [UInt8]) -> (start: UInt16, offset: UInt16)? {
+  guard frame.count >= 14 else { return nil }
+  let type = UInt16(frame[12]) << 8 | UInt16(frame[13])
+  let start: Int
+  let proto: UInt8
+  if type == 0x0800 {
+    guard frame.count >= 34, frame[14] >> 4 == 4 else { return nil }
+    let ihl = Int(frame[14] & 15) * 4
+    guard ihl >= 20, 14 + ihl <= frame.count else { return nil }
+    let fragment = UInt16(frame[20]) << 8 | UInt16(frame[21])
+    guard fragment & 0x3fff == 0 else { return nil }
+    start = 14 + ihl
+    proto = frame[23]
+  } else if type == 0x86dd {
+    guard frame.count >= 54, frame[14] >> 4 == 6 else { return nil }
+    start = 54
+    proto = frame[20]
+  } else {
+    return nil
+  }
+  let offset: Int
+  if proto == 6 { offset = 16 } else if proto == 17 { offset = 6 } else { return nil }
+  guard start + offset + 1 < frame.count, start <= 65535, offset <= 65535 else { return nil }
+  return (UInt16(start), UInt16(offset))
 }
 
 public func submitFrame(
   _ queue: inout SplitQueue, _ cookie: UInt64, _ packet: NetPacket, _ receive: Bool,
-  _ maximumFrame: UInt32, _ clearHeader: (UInt64, UInt32) -> Void,
+  _ maximumFrame: UInt32, _ writeHeader: (UInt64, [UInt8]) -> Void,
   _ descriptor: (Int, UInt64, UInt32, UInt16, UInt16) -> Void,
   _ putAvailable: (Int, UInt16) -> Void, _ releaseAvailable: (UInt16) -> Void
 ) -> Bool {
@@ -54,11 +94,23 @@ public func submitFrame(
   {
     return false
   }
+  guard (packet.checksumStart == nil) == (packet.checksumOffset == nil),
+    receive || packet.checksumStart == nil
+      || UInt32(packet.checksumStart!) + UInt32(packet.checksumOffset!) + 1 < packet.bytes
+  else { return false }
   let parts = [
     Segment(iova: packet.header, length: 12, deviceWrites: receive),
     Segment(iova: packet.frame, length: packet.bytes, deviceWrites: receive),
   ]
-  clearHeader(packet.header, 12)
+  var bytes = [UInt8](repeating: 0, count: 12)
+  if !receive, let start = packet.checksumStart, let offset = packet.checksumOffset {
+    bytes[0] = 1  // VIRTIO_NET_HDR_F_NEEDS_CSUM
+    bytes[8] = UInt8(truncatingIfNeeded: start)
+    bytes[9] = UInt8(start >> 8)
+    bytes[10] = UInt8(truncatingIfNeeded: offset)
+    bytes[11] = UInt8(offset >> 8)
+  }
+  writeHeader(packet.header, bytes)
   return queue.submit(cookie, parts, descriptor, putAvailable, releaseAvailable)
 }
 
