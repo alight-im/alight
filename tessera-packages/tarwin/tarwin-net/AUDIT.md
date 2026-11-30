@@ -16,9 +16,11 @@ within each section.
    SYN-SENT unreachables into connect failure, and records UDP fatal or
    extended errors. Generation is wired for UDP port-unreachable, TCP reset
    generation answers unclaimed TCP input, and echo requests receive paced
-   replies subject to the anti-smurf rules. Remaining absent pieces are a
-   dedicated ping client/service surface and Raw/ICMP endpoint objects; the
-   kernel packet mechanism itself is integrated.
+   replies subject to the anti-smurf rules. The composition ping client
+   exists: paced echo-request emission with composition-authorized tuples,
+   reply matching against the outstanding registry with round-trip timing,
+   and bounded timeout sweep. The remaining absent piece is Raw/ICMP
+   endpoint objects; the kernel packet mechanism itself is integrated.
 2. ~~Urgent data~~ FIXED this pass, pending spec confirmation of the
    semantic: RFC 9293 urgent-pointer processing with in-stream delivery (the
    only consistent reading — LibTessera §15 exposes no out-of-band surface).
