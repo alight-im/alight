@@ -501,6 +501,12 @@ run_embedded_probe qemu-system-x86_64 "$root/tarwin-arch-x64/tests/MachineCheckP
 run_probe qemu-system-x86_64 "$root/tarwin-arch-x64/tests/ContextSwitchProbe/run.sh"
 run_probe qemu-system-x86_64 "$root/tarwin-arch-x64/tests/ExceptionVectorProbe/run.sh"
 run_probe qemu-system-x86_64 "$root/tarwin-arch-x64/tests/KernelEntryProbe/run.sh"
+# FRED is the architectural x64 event-entry path beside the legacy interrupt
+# gates above: boot the production entry object, deliver a ring-3 system call
+# through it and verify the ERETU user round trip. A simulator without FRED
+# reports the probe as missing harness evidence through the script's own
+# unsupported boundary.
+run_probe qemu-system-x86_64 "$root/tarwin-arch-x64/tests/FredEntryProbe/run.sh"
 run_probe qemu-system-x86_64 "$root/tarwin-arch-x64/tests/UserCopyProbe/run.sh"
 run_probe qemu-system-x86_64 "$root/tarwin-arch-x64/tests/UserFaultProbe/run.sh"
 run_probe qemu-system-x86_64 "$root/tarwin-arch-x64/tests/SyscallEntryProbe/run.sh"
