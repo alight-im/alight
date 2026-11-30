@@ -61,6 +61,9 @@ private struct ImageFixture {
     put(1440, at: 1176, width: 8)
     put(24, at: 1184, width: 8)
     put(20, at: 1216, width: 4)
+    put(1, at: 1220, width: 4)
+    put(1520, at: 1240, width: 8)
+    put(1, at: 1248, width: 8)
   }
   func inspect(
     _ machine: UInt16, finalized: Bool = false, requiresEntry: Bool = true,
@@ -178,6 +181,10 @@ final class ELFTests: XCTestCase {
     try setID(&file)
     XCTAssertEqual(inspect(file)?.section, section..<(section + 148))
     XCTAssertNil(file.inspect(ElfMachine.x64))
+    var badPassThrough = file
+    badPassThrough.put(0, at: 1220, width: 4)
+    try setID(&badPassThrough)
+    XCTAssertNil(inspect(badPassThrough))
     var orphan = file
     orphan.put(2, at: section + 144, width: 4)
     try setID(&orphan)
