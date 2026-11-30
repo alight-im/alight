@@ -31,6 +31,15 @@ final class NetServiceTests: XCTestCase {
     XCTAssertNil(p.complete(cookie: 5, written: 1527, flags: 0, gso: 0))
     let done = p.complete(cookie: 5, written: 1526, flags: 0, gso: 0)!
     XCTAssertEqual(NetFrameDone(record: done.record())?.bytes, 1514)
+    XCTAssertEqual(done.offloads, 0)
+    let checksummed = prepareNetFrame(
+      r, epoch: 3, queue: 2, direction: .receive, maximum: 1514, header: 0x1000,
+      receiveChecksum: true, grant: { $0 == 0x2000 && $1 == 1514 && $2 })!
+    let reported = checksummed.complete(cookie: 5, written: 1526, flags: 2, gso: 0)!
+    XCTAssertEqual(reported.bytes, 1514)
+    XCTAssertEqual(reported.offloads, 1)
+    XCTAssertEqual(reported.segmentSize, 0)
+    XCTAssertNil(checksummed.complete(cookie: 5, written: 1526, flags: 2, gso: 1))
   }
   func testWireRejectsMalformedReservedOrWrappedRecord() {
     XCTAssertNil(
@@ -42,7 +51,7 @@ final class NetServiceTests: XCTestCase {
     r.words[0] |= 1 << 16
     XCTAssertNil(NetFrame(record: r))
     r = f.record()
-    r.words[9] = 1
+    r.words[9] = 32
     XCTAssertNil(NetFrame(record: r))
     var c = NetFrameDone(direction: .receive, queue: 1, id: 2, epoch: 1, bytes: 14)!.record()
     c.words[7] = 42

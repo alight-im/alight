@@ -41,9 +41,9 @@ func testNeighbors(
   func take() throws -> [UInt8] {
     let used = try queueCompleted(q, &rx, read)
     guard used.cookie == 42,
-      case .received(let n) = frameResult(
+      case .received(let n, _, _) = frameResult(
         true, inbound.bytes, used.written, UInt8(q.read("b", rxHeader)),
-        UInt8(q.read("b", rxHeader + 1)))
+        UInt8(q.read("b", rxHeader + 1)), checksumOffload: nic.features & virtioNetGuestChecksumFeature != 0)
     else { throw Failure("Bad NIC receive") }
     let bytes = (0..<Int(n)).map { UInt8(q.read("b", inbound.frame + UInt64($0))) }
     try q.require(q.read("b", inbound.frame + UInt64(n)) == 0xcd, "Overwritten receive sentinel")

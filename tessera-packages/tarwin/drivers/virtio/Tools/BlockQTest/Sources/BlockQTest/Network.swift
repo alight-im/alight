@@ -124,7 +124,7 @@ func testNetwork(_ q: QTest, _ machine: Machine, paddedIPv6: Bool = false) throw
     case .transferred = rxChannel.service.pop(into: &record),
     let read = prepareNetFrame(
       record, epoch: inbound.epoch, queue: 0, direction: .receive, maximum: 1514, header: base,
-      grant: { $0 == rxFrame && $1 == 1514 && $2 })
+      receiveChecksum: right.features & virtioNetGuestChecksumFeature != 0, grant: { $0 == rxFrame && $1 == 1514 && $2 })
   else { throw Failure("Receive credit did not reach driver") }
   var rx = SplitQueue()
   var tx = SplitQueue()
