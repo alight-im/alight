@@ -299,6 +299,46 @@ final class ELFTests: XCTestCase {
       XCTAssertNil(image.inspect(machine))
     }
   }
+  func testRejectsMalformedDynamicSymbolTable() {
+    var image = ImageFixture(ElfMachine.x64, finalizer: false)
+    image.addSections()
+    if image.bytes.count < 1600 {
+      image.bytes += [UInt8](repeating: 0, count: 1600 - image.bytes.count)
+    }
+    let dynamicString = Array(".dynstr\0".utf8)
+    image.bytes[1373..<(1373 + dynamicString.count)] = dynamicString[...]
+    image.put(UInt64(29 + dynamicString.count), at: 1120, width: 8)
+    image.put(5, at: 60, width: 2)
+    image.bytes[1364..<1372] = Array(".dynsym\0".utf8)[...]
+    image.put(11, at: 1220, width: 4)
+    image.put(1500, at: 1240, width: 8)
+    image.put(48, at: 1248, width: 8)
+    image.put(4, at: 1256, width: 4)
+    image.put(1, at: 1260, width: 4)
+    image.put(8, at: 1264, width: 8)
+    image.put(24, at: 1272, width: 8)
+    image.put(29, at: 1280, width: 4)
+    image.put(3, at: 1284, width: 4)
+    image.put(1560, at: 1304, width: 8)
+    image.put(3, at: 1312, width: 8)
+    image.put(1, at: 1328, width: 8)
+    image.bytes[1560...1562] = [0, 120, 0]
+    image.put(1, at: 1524, width: 4)
+    image.bytes[1528] = 0x12
+    image.put(1, at: 1530, width: 2)
+    image.put(0x4010, at: 1532, width: 8)
+    image.put(4, at: 1540, width: 8)
+    XCTAssertNotNil(image.inspect(ElfMachine.x64))
+    for (at, value, width): (Int, UInt64, Int) in [
+      (1220, 1, 4), (1256, 1, 4), (1260, 0, 4), (1272, 0, 8),
+      (1500, 1, 1), (1528, 0x22, 1), (1530, 5, 2), (1562, 1, 1),
+    ] {
+      var bad = image
+      bad.put(value, at: at, width: width)
+      XCTAssertNil(bad.inspect(ElfMachine.x64), "offset \(at)")
+    }
+  }
+
   func testRejectsNonzeroELFIdentificationPadding() {
     let image = ImageFixture(ElfMachine.x64, finalizer: false)
     XCTAssertNotNil(image.inspect(ElfMachine.x64))

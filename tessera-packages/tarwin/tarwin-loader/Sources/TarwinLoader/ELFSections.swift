@@ -64,6 +64,9 @@ extension ELFReader {
       !names.isEmpty, bytes[names.lowerBound] == 0, bytes[names.upperBound - 1] == 0
     else { return false }
     var seen: UInt32 = 0
+    var dynsymAt: Int?
+    var dynstrAt: Int?
+    var dynstrIndex = 0
     for index in 1..<count where index != strings {
       let at = table.lowerBound + index * 64
       let name = Int(u32(at))
@@ -75,7 +78,40 @@ extension ELFReader {
       guard end < limit, end != start, let bit = tesseraSectionBit(start..<end),
         seen & bit == 0
       else { return false }
+      if bit == UInt32(1) << 22 {
+        dynsymAt = at
+      }
+      if bit == UInt32(1) << 23 {
+        dynstrAt = at
+        dynstrIndex = index
+      }
       seen |= bit
+    }
+    guard (dynsymAt == nil) == (dynstrAt == nil) else { return false }
+    guard let symAt = dynsymAt, let strAt = dynstrAt else { return true }
+    guard u32(symAt + 4) == 11, u32(strAt + 4) == 3,
+      u64(symAt + 8) & ~2 == 0, u64(strAt + 8) & ~2 == 0,
+      Int(u32(symAt + 40)) == dynstrIndex, u32(symAt + 44) == 1,
+      u64(symAt + 48) == 8, u64(symAt + 56) == 24,
+      let symbols = extent(at: symAt + 24), let dynamicStrings = extent(at: strAt + 24),
+      symbols.count >= 24, symbols.count % 24 == 0,
+      !symbols.overlaps(table), !symbols.overlaps(names), !symbols.overlaps(programs),
+      !dynamicStrings.overlaps(table), !dynamicStrings.overlaps(names),
+      !dynamicStrings.overlaps(programs), !symbols.overlaps(dynamicStrings),
+      dynamicStrings.count >= 2, bytes[dynamicStrings.lowerBound] == 0,
+      bytes[dynamicStrings.upperBound - 1] == 0
+    else { return false }
+    for i in 0..<24 where bytes[symbols.lowerBound + i] != 0 { return false }
+    for at in stride(from: symbols.lowerBound + 24, to: symbols.upperBound, by: 24) {
+      let name = Int(u32(at))
+      guard name < dynamicStrings.count, bytes[at + 4] == 0x12, bytes[at + 5] == 0,
+        u16(at + 6) > 0, Int(u16(at + 6)) < count
+      else { return false }
+      let start = dynamicStrings.lowerBound + name
+      guard start < dynamicStrings.upperBound - 1, bytes[start] != 0 else { return false }
+      var end = start
+      while end < dynamicStrings.upperBound && bytes[end] != 0 { end += 1 }
+      guard end < dynamicStrings.upperBound else { return false }
     }
     return true
   }
