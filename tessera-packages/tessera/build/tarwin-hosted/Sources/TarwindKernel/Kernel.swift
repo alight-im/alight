@@ -390,39 +390,43 @@ final class KernelState: @unchecked Sendable {
   }
 
   func drainRetired() {
-    while !retired.isEmpty {
-      let object = retired.removeLast()
-      var observerPorts = KernelSignalPorts(state: self)
-      signalRegistry.pointee.destroy(object.pointee.koid, at: now().monotonic, ports: &observerPorts)
-      if let event = eventObjects[object.pointee.koid] {
-        event.pointee.destroy(object, notify: { notify($0) })
-      }
-      if let pair = channelObjects[object.pointee.koid], let end = pair.pointee.end(of: object) {
-        pair.pointee.close(end, retire: { retired.append($0) }, notify: { notify($0) })
-      }
-      if object.pointee.kind == TarwinKind.endpoint {
-        networkWorker.destroyEndpoint(koid: object.pointee.koid)
-      }
-      if let port = portObjects.removeValue(forKey: object.pointee.koid) {
-        let portKoid = object.pointee.koid
-        port.pointee.withQueue(notify: { _ in }) {
-          $0.close(disarmSignal: { source, op in
-            pendingPortDisarms.append((portKoid, source, op))
-          })
+    while true {
+      while !retired.isEmpty {
+        let object = retired.removeLast()
+        var observerPorts = KernelSignalPorts(state: self)
+        signalRegistry.pointee.destroy(object.pointee.koid, at: now().monotonic, ports: &observerPorts)
+        if let event = eventObjects[object.pointee.koid] {
+          event.pointee.destroy(object, notify: { notify($0) })
         }
+        if let pair = channelObjects[object.pointee.koid], let end = pair.pointee.end(of: object) {
+          pair.pointee.close(end, retire: { retired.append($0) }, notify: { notify($0) })
+        }
+        if object.pointee.kind == TarwinKind.endpoint {
+          networkWorker.destroyEndpoint(koid: object.pointee.koid)
+        }
+        if let port = portObjects.removeValue(forKey: object.pointee.koid) {
+          let portKoid = object.pointee.koid
+          port.pointee.withQueue(notify: { _ in }) {
+            $0.close(disarmSignal: { source, op in
+              pendingPortDisarms.append((portKoid, source, op))
+            })
+          }
+        }
+        if object.pointee.kind == TarwinKind.timer {
+          var ports = KernelSignalPorts(state: self)
+          timerTable.pointee.unregister(object.pointee.koid, at: now().monotonic, ports: &ports)
+          timerClocks.removeValue(forKey: object.pointee.koid)
+        }
+        if object.pointee.kind == TarwinKind.memory {
+          retireMemoryObject(koid: object.pointee.koid)
+        }
+        let deadThreads = threadObjects.filter {
+          $0.value.header.pointee.koid == object.pointee.koid
+        }.map { $0.key }
+        for thread in deadThreads { threadObjects.removeValue(forKey: thread) }
       }
-      if object.pointee.kind == TarwinKind.timer {
-        var ports = KernelSignalPorts(state: self)
-        timerTable.pointee.unregister(object.pointee.koid, at: now().monotonic, ports: &ports)
-        timerClocks.removeValue(forKey: object.pointee.koid)
-      }
-      if object.pointee.kind == TarwinKind.memory {
-        retireMemoryObject(koid: object.pointee.koid)
-      }
-      let deadThreads = threadObjects.filter {
-        $0.value.header.pointee.koid == object.pointee.koid
-      }.map { $0.key }
-      for thread in deadThreads { threadObjects.removeValue(forKey: thread) }
+      let jobsChanged = reconcileJobLifetimes()
+      if retired.isEmpty && !jobsChanged { break }
     }
     drainRearmEvents()
   }
