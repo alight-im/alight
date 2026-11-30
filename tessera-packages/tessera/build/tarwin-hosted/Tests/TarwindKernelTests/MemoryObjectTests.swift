@@ -1,6 +1,8 @@
 import Foundation
 import XCTest
+import TarwinIPC
 import TarwinIPCChannels
+import TarwinIPCObservers
 import TarwinMM
 import TarwinObject
 import TarwinSyscall
@@ -45,6 +47,25 @@ final class MemoryObjectTests: XCTestCase {
       else { return 0 }
       guard case .found(let grant) = ownerRecord.handleReader.pinWithinEpoch(
         name, kind: TarwinKind.memory, need: TarwinRights.duplicate)
+      else { return 0 }
+      let result = peerRecord.withHandlesWriter { table in
+        table.install(grant.header, rights: grant.rights)
+      }
+      grant.drop { kernel.state.retired.append($0) }
+      if case .installed(let installed) = result { return installed }
+      return 0
+    }
+  }
+
+  private func installPortHandle(
+    _ kernel: Tarwind, named name: UInt64, from owner: TarwindProcessID, in peer: TarwindProcessID
+  ) -> UInt64 {
+    kernel.state.lock.withLock {
+      guard let ownerRecord = kernel.state.processes[owner],
+        let peerRecord = kernel.state.processes[peer]
+      else { return 0 }
+      guard case .found(let grant) = ownerRecord.handleReader.pinWithinEpoch(
+        name, kind: TarwinKind.port, need: TarwinRights.duplicate)
       else { return 0 }
       let result = peerRecord.withHandlesWriter { table in
         table.install(grant.header, rights: grant.rights)
@@ -114,6 +135,9 @@ final class MemoryObjectTests: XCTestCase {
   private var channelPairBytes: UInt64 {
     UInt64(MemoryLayout<ChannelPair>.stride)
   }
+  private var portBytes: UInt64 {
+    UInt64(MemoryLayout<PortObject>.stride) + UInt64(256 * MemoryLayout<PortSlot>.stride)
+  }
 
 
   func testFixedHandleAndObjectMetadataFollowLiveFamily() throws {
@@ -150,6 +174,49 @@ final class MemoryObjectTests: XCTestCase {
     handleCharges = kernel.state.lock.withLock { kernel.state.handleMetadataFootprints() }
     XCTAssertEqual(handleCharges[owner], handleTableBytes)
     XCTAssertEqual(handleCharges[peer], handleTableBytes)
+  }
+
+  func testPortMetadataFollowsLiveHandleFamily() throws {
+    let kernel = try boot()
+    defer { kernel.shutdown() }
+    let owner = kernel.createKernelProcess(name: "port-footprint-owner")
+    let peer = kernel.createKernelProcess(name: "port-footprint-peer")
+    let port = call(kernel, owner, TarwinCall.portCreate, [0]).first
+    XCTAssertNotEqual(port, 0)
+    var charges = kernel.state.lock.withLock { kernel.state.portMetadataFootprints() }
+    XCTAssertEqual(charges[owner], portBytes)
+    XCTAssertNil(charges[peer])
+
+    XCTAssertNotEqual(installPortHandle(kernel, named: port, from: owner, in: peer), 0)
+    kernel.state.lock.withLock { kernel.state.synchronizeAllFootprints() }
+    charges = kernel.state.lock.withLock { kernel.state.portMetadataFootprints() }
+    XCTAssertNil(charges[owner])
+    XCTAssertNil(charges[peer])
+
+    XCTAssertEqual(call(kernel, owner, TarwinCall.handleClose, [port]).code, 0)
+    charges = kernel.state.lock.withLock { kernel.state.portMetadataFootprints() }
+    XCTAssertNil(charges[owner])
+    XCTAssertEqual(charges[peer], portBytes)
+  }
+
+  func testPortMetadataIsExternalWhileHandleIsQueuedInIpc() throws {
+    let kernel = try boot()
+    defer { kernel.shutdown() }
+    let process = kernel.createKernelProcess(name: "port-footprint-transit")
+    let port = call(kernel, process, TarwinCall.portCreate, [0]).first
+    let pair = call(kernel, process, TarwinCall.channelCreate, [])
+    XCTAssertEqual(pair.code, 0)
+    XCTAssertEqual(
+      kernel.state.lock.withLock { kernel.state.portMetadataFootprints()[process] }, portBytes)
+    let duplicate = call(kernel, process, TarwinCall.handleDuplicate, [port, UInt64.max]).first
+    XCTAssertNotEqual(duplicate, 0)
+    let names = try XCTUnwrap(kernel.allocateKernelBuffer(process: process, count: 8))
+    names.withUnsafeMutableBytes { $0.storeBytes(of: duplicate, as: UInt64.self) }
+
+    XCTAssertEqual(call(kernel, process, TarwinCall.channelWrite,
+      [pair.second, 0, 0, names.address, 1]).code, 0)
+    let charges = kernel.state.lock.withLock { kernel.state.portMetadataFootprints() }
+    XCTAssertNil(charges[process])
   }
 
   func testChannelPairMetadataFollowsUnionOfLiveEndpointFamilies() throws {

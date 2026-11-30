@@ -1,4 +1,6 @@
+import TarwinIPC
 import TarwinIPCChannels
+import TarwinIPCObservers
 import TarwinMM
 import TarwinObject
 
@@ -174,6 +176,30 @@ extension KernelState {
     return totals
   }
 
+  /// A port is one movable kernel object, unlike a channel pair. Its fixed
+  /// payload is the port wrapper plus the complete preallocated completion
+  /// slot slab; the user ring bytes are not kernel memory and are already
+  /// represented in the owning address space. Follow live handle reachability,
+  /// with IPC transit external, exactly as for other singular objects.
+  func portMetadataFootprints() -> [TarwindProcessID: UInt64] {
+    var totals: [TarwindProcessID: UInt64] = [:]
+    let bytes = UInt64(MemoryLayout<PortObject>.stride)
+      + UInt64(256 * MemoryLayout<PortSlot>.stride)
+    for object in portObjects.values {
+      let header = object.pointee.header
+      var family = Set<TarwindProcessID?>()
+      for (process, record) in processes where record.handleReader.containsObject(header) {
+        family.insert(process)
+      }
+      if family.isEmpty || externallyQueued(header) { family.insert(nil) }
+      guard family.count == 1, let owner = family.first.flatMap({ $0 }) else { continue }
+      var total = totals[owner] ?? 0
+      addFootprintBytes(bytes, to: &total)
+      totals[owner] = total
+    }
+    return totals
+  }
+
   /// Fixed per-process handle-table storage. Unlike object reachability this
   /// storage cannot move between processes: the table is allocated with the
   /// process and destroyed with it, so its exact capacity is charged directly.
@@ -235,6 +261,11 @@ extension KernelState {
   func fixedMetadataFootprints() -> [TarwindProcessID: UInt64] {
     var totals = handleMetadataFootprints()
     for (process, bytes) in threadMetadataFootprints() {
+      var total = totals[process] ?? 0
+      addFootprintBytes(bytes, to: &total)
+      totals[process] = total
+    }
+    for (process, bytes) in portMetadataFootprints() {
       var total = totals[process] ?? 0
       addFootprintBytes(bytes, to: &total)
       totals[process] = total
