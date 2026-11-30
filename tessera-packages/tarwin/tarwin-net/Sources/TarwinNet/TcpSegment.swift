@@ -16,6 +16,8 @@ public struct TcpOptions {
   /// occurrences are ignored as the RFC requires.
   public fileprivate(set) var fastOpenCookieRequest = false
   public fileprivate(set) var fastOpenCookie: [UInt8]?
+  /// First AccECN byte-counter option (kinds 172/174), ignored on SYN.
+  public fileprivate(set) var accEcn: AccEcnOption?
   /// Multipath options (kind 30) as (subtype, body) pairs in wire order.
   /// Bodies start at the subtype octet itself — exactly what the per-subtype
   /// decoders (MpCapable.decode, MpJoin.decode, DssOption.decode) consume.
@@ -119,6 +121,12 @@ public func tcpSegment(_ b: [UInt8], checksumValidated: Bool = false) -> TcpSegm
       guard n == 10, opt.timestamp == nil else { return nil }
       opt.timestamp = tcpLong(b, at + 2)
       opt.timestampEcho = tcpLong(b, at + 6)
+    case 172, 174:
+      if !(syn && flags & 16 == 0), opt.accEcn == nil,
+        let decoded = decodeAccEcnOption(kind: kind, body: b[at + 2..<at + n])
+      {
+        opt.accEcn = decoded
+      }
     case 30:
       // RFC 8684: subtype is the high nibble of the first body octet.
       guard n >= 3 else { return nil }

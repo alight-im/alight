@@ -75,13 +75,6 @@ public struct JobFreezeController: ~Copyable {
     table.freeze(job)
   }
 
-  /// Release only threads that were stopped by the freeze. Threads in jobs
-  /// still frozen through another ancestor remain stopped and are not an
-  /// unreleased failure of this thaw.
-  public mutating func thaw(_ job: UInt64, in table: inout JobTable) -> JobThawResult? {
-    thaw(job, in: &table) { _ in true }
-  }
-
   /// Release thawed stops through the scheduler before clearing controller
   /// visibility. A failed release leaves that thread stopped and is reported
   /// as retryable work rather than being indistinguishable from an empty thaw.

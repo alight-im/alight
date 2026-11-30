@@ -444,9 +444,9 @@ private func withJobTable(_ body: (inout JobTable) throws -> Void) throws {
       #expect(frozenRank == 0)
 
       let frozeRoot = controller.freeze(1, in: &table)
-      let childThawReleased = controller.thaw(2, in: &table)
+      let childThawReleased = controller.thaw(2, in: &table) { _ in true }
       let stillStopped = controller.location(of: 10)
-      let rootThawReleased = controller.thaw(1, in: &table)
+      let rootThawReleased = controller.thaw(1, in: &table) { _ in true }
       let releasedLocation = controller.location(of: 10)
       let thawedRank = table.reclamationRank(of: 2)
       #expect(frozeRoot)

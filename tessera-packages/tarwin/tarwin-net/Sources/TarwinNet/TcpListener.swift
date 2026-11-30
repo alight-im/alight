@@ -34,7 +34,8 @@ struct TcpPeerSyn {
   /// SYN/ACK answers with the Table 2 reflection of the SYN's IP-ECN field.
   func reply(
     path: TcpPath, sequence local: UInt32, capacity: Int, stamp: UInt32?, accurate: Bool = false,
-    mpBody: [UInt8]? = nil, fastOpenCookie: [UInt8]? = nil, omitFastOpen: Bool = false
+    mpBody: [UInt8]? = nil, fastOpenCookie: [UInt8]? = nil, omitFastOpen: Bool = false,
+    omitAccEcn: Bool = false
   ) -> [UInt8] {
     let answer = accurate ? AccEcnNegotiation.serverAnswer(synAce: ace, synMark: mark, accurate: true) : 0
     let offer = accurate && ace == 0b111
@@ -43,6 +44,11 @@ struct TcpPeerSyn {
     var options = tcpSynOptions(
       path, sack: sack, shift: scale == nil ? nil : tcpWindowShift(capacity),
       timestamp: timestamp == nil ? nil : stamp, echo: timestamp ?? 0)
+    // RFC 9768 §3.2.3.2.1: the confirming SYN/ACK carries the initial
+    // byte counters as a path-traversal probe when option space permits.
+    if offer, !omitAccEcn, options.count + 11 <= 40 {
+      options += accEcnOptionBytes(order: 0, e0b: 1, ceb: 0, e1b: 1)
+    }
     if let mpBody {
       options += [30, UInt8(2 + mpBody.count)] + mpBody
     }
@@ -66,7 +72,7 @@ private struct HalfOpen {
     return peer.reply(
       path: path, sequence: sequence, capacity: capacity, stamp: ts, accurate: accurate,
       mpBody: mpResponder?.synAckOptionBody() ?? mpJoinResponder?.synAckOptionBody(),
-      fastOpenCookie: fastOpenCookie, omitFastOpen: sent)
+      fastOpenCookie: fastOpenCookie, omitFastOpen: sent, omitAccEcn: sent)
   }
 }
 private struct PendingJoinReset {

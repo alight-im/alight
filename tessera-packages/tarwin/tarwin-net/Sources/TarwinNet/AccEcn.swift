@@ -186,3 +186,139 @@ public struct AccEcnSender: Equatable {
     }
   }
 }
+
+/// RFC 9768 AccECN TCP option, kinds 172 (order 0) and 174 (order 1).
+/// Fields are present in wire-prefix order; nil means the field was not
+/// carried in this occurrence. Values are the low 24 bits of the echoed
+/// receiver byte counters.
+public struct AccEcnOption: Equatable {
+  public let order: UInt8
+  public let e0b: UInt32?
+  public let ceb: UInt32?
+  public let e1b: UInt32?
+  public init(order: UInt8, e0b: UInt32?, ceb: UInt32?, e1b: UInt32?) {
+    self.order = order
+    self.e0b = e0b
+    self.ceb = ceb
+    self.e1b = e1b
+  }
+}
+
+private func be24(_ value: UInt32) -> [UInt8] {
+  [UInt8((value >> 16) & 0xff), UInt8((value >> 8) & 0xff), UInt8(value & 0xff)]
+}
+
+private func readBe24(_ bytes: ArraySlice<UInt8>, _ at: Int) -> UInt32 {
+  UInt32(bytes[at]) << 16 | UInt32(bytes[at + 1]) << 8 | UInt32(bytes[at + 2])
+}
+
+/// Full length-11 AccECN option. Sending all three fields is always valid;
+/// truncation is an optimization, never a requirement.
+func accEcnOptionBytes(order: UInt8, e0b: UInt32, ceb: UInt32, e1b: UInt32) -> [UInt8] {
+  let first = order == 1 ? be24(e1b) : be24(e0b)
+  let last = order == 1 ? be24(e0b) : be24(e1b)
+  return [order == 1 ? 174 : 172, 11] + first + be24(ceb) + last
+}
+
+/// Decode one option body (the bytes after kind/length). RFC forward
+/// compatibility consumes every whole 24-bit field the length carries and
+/// treats a trailing partial field as padding.
+func decodeAccEcnOption(kind: UInt8, body: ArraySlice<UInt8>) -> AccEcnOption? {
+  guard kind == 172 || kind == 174 else { return nil }
+  let order: UInt8 = kind == 172 ? 0 : 1
+  var fields: [UInt32] = []
+  var at = body.startIndex
+  while at + 2 < body.endIndex {
+    fields.append(readBe24(body, at))
+    at += 3
+  }
+  guard !fields.isEmpty else { return AccEcnOption(order: order, e0b: nil, ceb: nil, e1b: nil) }
+  if order == 0 {
+    return AccEcnOption(
+      order: order, e0b: fields.count > 0 ? fields[0] : nil,
+      ceb: fields.count > 1 ? fields[1] : nil, e1b: fields.count > 2 ? fields[2] : nil)
+  }
+  return AccEcnOption(
+    order: order, e0b: fields.count > 2 ? fields[2] : nil,
+    ceb: fields.count > 1 ? fields[1] : nil, e1b: fields.count > 0 ? fields[0] : nil)
+}
+
+/// Data Receiver byte counters. ECT(0)/ECT(1) start at one and CE at zero
+/// exactly as RFC 9768 §3.2.1 requires; only TCP payload octets count.
+public struct AccEcnByteReceiver: Equatable {
+  public internal(set) var e0b: UInt64 = 1
+  public internal(set) var ceb: UInt64 = 0
+  public internal(set) var e1b: UInt64 = 1
+  private var pendingE0 = false, pendingCe = false, pendingE1 = false
+  var hasPendingFeedback: Bool { pendingE0 || pendingCe || pendingE1 }
+  public init() {}
+
+  public mutating func data(_ mark: IpEcn, bytes: Int) {
+    guard bytes > 0 else { return }
+    switch mark {
+    case .ect0:
+      e0b += UInt64(bytes)
+      pendingE0 = true
+    case .ce:
+      ceb += UInt64(bytes)
+      pendingCe = true
+    case .ect1:
+      e1b += UInt64(bytes)
+      pendingE1 = true
+    case .notEct:
+      break
+    }
+  }
+
+  /// A full option when any counter has advanced since the last emitted
+  /// feedback, or when force owes the handshake path-traversal probe.
+  func option(force: Bool) -> [UInt8]? {
+    guard force || pendingE0 || pendingCe || pendingE1 else { return nil }
+    return accEcnOptionBytes(
+      order: 0, e0b: UInt32(e0b & 0xff_ffff), ceb: UInt32(ceb & 0xff_ffff),
+      e1b: UInt32(e1b & 0xff_ffff))
+  }
+
+  mutating func noteOptionSent() {
+    pendingE0 = false
+    pendingCe = false
+    pendingE1 = false
+  }
+}
+
+/// Data Sender byte-counter tracker. Decode uses forward modulo-2^24
+/// arithmetic independently for every field present in the option.
+public struct AccEcnByteSender: Equatable {
+  public internal(set) var e0b: UInt64 = 1
+  public internal(set) var ceb: UInt64 = 0
+  public internal(set) var e1b: UInt64 = 1
+  public init() {}
+
+  private func forward(_ field: UInt32, _ current: UInt64) -> UInt64 {
+    let divisor: UInt64 = 1 << 24
+    return (UInt64(field) + divisor - current % divisor) % divisor
+  }
+
+  public mutating func decode(
+    _ option: AccEcnOption, newlyAckedBytes: Int, newlyAckedTime: Bool
+  ) -> (e0Bytes: UInt64?, ceBytes: UInt64?, e1Bytes: UInt64?)? {
+    guard newlyAckedBytes > 0 || newlyAckedTime else { return nil }
+    var e0: UInt64?, ce: UInt64?, e1: UInt64?
+    if let field = option.e0b {
+      let delta = forward(field, e0b)
+      e0b += delta
+      e0 = delta
+    }
+    if let field = option.ceb {
+      let delta = forward(field, ceb)
+      ceb += delta
+      ce = delta
+    }
+    if let field = option.e1b {
+      let delta = forward(field, e1b)
+      e1b += delta
+      e1 = delta
+    }
+    return (e0, ce, e1)
+  }
+}
