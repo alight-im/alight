@@ -36,7 +36,8 @@ public struct KMetalBufferSlot {
   internal var address: UInt64 = 0
   internal var bytes: UInt64 = 0
   internal var access: UInt64 = 0
-  /// Submitted GPU work that names the buffer and has not completed.
+  /// Submitted GPU work or object admissions that name the buffer and have
+  /// not completed.
   internal var uses: UInt32 = 0
 
   public init() {}
@@ -90,9 +91,10 @@ public enum KMetalBufferRelease: Equatable {
 /// granule rounded the allocation up.
 ///
 /// Closing a buffer ends the reference at once and the memory later: the
-/// addresses return to the allocator only when no submitted work names the
-/// buffer, the caller's evidence says CPU and DMA mappings drained, and the
-/// device and its IOMMU hold no translation of the range.
+/// addresses return to the allocator only when no submitted work or object
+/// admission names the buffer, the caller's evidence says CPU and DMA
+/// mappings drained, and the device and its IOMMU hold no translation of the
+/// range.
 ///
 /// Every operation is a direct index plus a generation, and the address
 /// form one descent of the allocator's tree; nothing grows with the buffers
@@ -129,6 +131,9 @@ public struct KMetalBufferTable: ~Copyable {
     else { return nil }
     return index
   }
+
+  /// Whether this table still holds the buffer's memory, closed or not.
+  internal func holds(_ buffer: KMetalBuffer) -> Bool { held(buffer.raw) != nil }
 
   /// The slot of a buffer `context` may name in new work.
   private func open(_ raw: UInt64, context: borrowing KMetalContext) -> Int? {
@@ -212,10 +217,12 @@ public struct KMetalBufferTable: ~Copyable {
       access: access, context: context)
   }
 
-  /// Count submitted GPU work that names the buffer. The family backend
-  /// calls it for every buffer of a command it publishes, and `endUse` when
-  /// that work completed or was discarded. false when the buffer is closed
-  /// or not this context's.
+  /// Count one use whose completion must precede memory release. Submission
+  /// paths count every buffer of a command they publish, and object
+  /// admission that depends on the memory (a verified program's binary, for
+  /// instance) holds one for the admission's life. `endUse` answers each
+  /// when the work or dependent admission ended. false when the buffer is
+  /// closed or not this context's.
   public mutating func beginUse(
     _ buffer: KMetalBuffer, context: borrowing KMetalContext
   ) -> Bool {
@@ -226,13 +233,13 @@ public struct KMetalBufferTable: ~Copyable {
   }
 
   /// One use ended. It is counted for a closed buffer too, since work
-  /// submitted before the close still completes.
+  /// submitted or admissions made before the close still drain.
   public mutating func endUse(_ buffer: KMetalBuffer) {
     guard let index = held(buffer.raw), slots[index].uses != 0 else { return }
     slots[index].uses -= 1
   }
 
-  /// Whether submitted GPU work still names the buffer.
+  /// Whether submitted work or an object admission still names the buffer.
   public func inUse(_ buffer: KMetalBuffer) -> Bool {
     guard let index = held(buffer.raw) else { return false }
     return slots[index].uses != 0
