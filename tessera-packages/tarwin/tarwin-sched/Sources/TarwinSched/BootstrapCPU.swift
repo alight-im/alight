@@ -865,9 +865,7 @@ extension BootstrapCPU {
     }
     return (SchedClass.background...SchedClass.interactive).contains(migration.qos)
       && migration.reservation == 0 && migration.relativeDeadline == 0
-      && migration.period == 0 && migration.budgetCapacity == 0
-      && migration.remainingBudget == 0 && migration.periodService == 0
-      && !migration.deadlineArmed
+      && migration.budgetCapacity == 0 && migration.remainingBudget == 0
   }
 
   private func hasMigrationSlot() -> Bool {
