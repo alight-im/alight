@@ -95,8 +95,10 @@ quiet-time policy across worker generations remains a composition concern.
    fall back to plain TCP for peers without it. Passive MP_JOIN resolves
    live session tokens, refuses collisions, and attaches without creating
    a second accepted endpoint; a session lost during the handshake gets a
-   retryable reset. Generating a replacement key on a token collision
-   remains open. Worker-managed MP_JOIN handshakes use session-scoped,
+   retryable reset. Worker-managed MP_CAPABLE keys check live sessions,
+   connections and half-open negotiations for token collisions, redraw a
+   bounded number of replacements, and fall back to ordinary TCP when no
+   unique key is available. Worker-managed MP_JOIN handshakes use session-scoped,
    single-use PRF nonces on both sides and stable source-address IDs;
    the initial address has ID zero, ADD_ADDR uses the same local bindings,
    and exhaustion rejects new addresses. IDs remain reserved after
