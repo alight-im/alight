@@ -101,6 +101,39 @@ extension ELFReader {
       dynamicStrings.count >= 2, bytes[dynamicStrings.lowerBound] == 0,
       bytes[dynamicStrings.upperBound - 1] == 0
     else { return false }
+    func validDynamicPlacement(_ header: Int, _ extent: Range<Int>) -> Bool {
+      let flags = u64(header + 8)
+      let address = u64(header + 16)
+      let start = UInt64(extent.lowerBound)
+      let length = UInt64(extent.count)
+      if flags == 0 {
+        guard address == 0 else { return false }
+        for program in stride(from: programs.lowerBound, to: programs.upperBound, by: 56)
+        where u32(program) == 1 {
+          let fileOffset = u64(program + 8)
+          let fileSize = u64(program + 32)
+          if start < fileOffset + fileSize && fileOffset < start + length { return false }
+        }
+        return true
+      }
+      for program in stride(from: programs.lowerBound, to: programs.upperBound, by: 56)
+      where u32(program) == 1 && u32(program + 4) == 4 {
+        let fileOffset = u64(program + 8)
+        let virtual = u64(program + 16)
+        guard start >= fileOffset, address >= virtual else { continue }
+        let fileDisplacement = start - fileOffset
+        let virtualDisplacement = address - virtual
+        if fileDisplacement == virtualDisplacement,
+          imageContains(u64(program + 32), fileDisplacement, length),
+          imageContains(u64(program + 40), virtualDisplacement, length)
+        {
+          return true
+        }
+      }
+      return false
+    }
+    guard validDynamicPlacement(symAt, symbols), validDynamicPlacement(strAt, dynamicStrings)
+    else { return false }
     for i in 0..<24 where bytes[symbols.lowerBound + i] != 0 { return false }
     for at in stride(from: symbols.lowerBound + 24, to: symbols.upperBound, by: 24) {
       let name = Int(u32(at))
