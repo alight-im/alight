@@ -18,6 +18,12 @@ open.
   received block, which is checked whole before anything in it is used. The
   driver keeps the interoperable initial 16-bit format wherever the
   function has it and selects the 32-bit format for a function without it.
+  Frame check sequences follow the NDP signature: sent blocks can carry
+  them (`UsbNetworkConfiguration.frameChecks`), short frames are padded
+  before the check as 802.3 requires, and a received frame whose check
+  fails is dropped without condemning the rest of its block. A function
+  with the CRC-mode control is asked for the same mode while its data
+  interface is idle.
 - `UsbNetworkDriver` is the driver of one function. It holds the client end
   of a `UsbDevice` ring session (`drivers/usb`, `UsbDeviceRing`) scoped to
   the function's interfaces and serves the driver end of one network ring
@@ -74,4 +80,4 @@ benchmark of a frame's cost through the interface.
 ## Not written
 
 A conformer of `UsbNetworkEnvironment` over the driver runtime, which does
-not exist yet. Frame check sequences in blocks are not implemented.
+not exist yet.

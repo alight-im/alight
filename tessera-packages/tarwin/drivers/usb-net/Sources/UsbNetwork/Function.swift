@@ -45,6 +45,7 @@ public struct UsbNetworkFunction: Equatable, Sendable {
   /// NCM capability bits.
   static let canSetPacketFilter: UInt8 = 1 << 0
   static let canSetDatagramSize: UInt8 = 1 << 3
+  static let canSetFrameCheckMode: UInt8 = 1 << 4
 
   /// The function whose communication interface is `controlInterface`.
   /// Nil when that interface is not one: not class 2 with the ECM or NCM
