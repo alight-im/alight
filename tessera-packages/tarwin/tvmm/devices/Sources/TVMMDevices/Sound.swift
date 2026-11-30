@@ -1,0 +1,597 @@
+/// virtio sound device model (virtio 1.3 section 5.14), device ID 25. The
+/// reference profile is message-based PCM only: mono/stereo interleaved S16
+/// samples at 48 kHz over the transmit and receive queues, with zero jacks,
+/// zero channel maps and no control elements, shared-memory transport,
+/// polling suppression or event generation. Stream lifecycle transitions
+/// commit only after the backend's host audio-service transition commits.
+///
+/// Host starvation is exact: a `.wait` answer consumes nothing. The chain
+/// head is retained inside the device and retried by the next service call
+/// before any younger chain is consumed, so guest memory, stream accounting
+/// and ring publication are all untouched by the wait.
+
+/// Control and status words of the sound wire protocol.
+public enum VirtioSoundControl {
+  public static let jackInfo: UInt32 = 1
+  public static let pcmInfo: UInt32 = 0x0100
+  public static let pcmSetParams: UInt32 = 0x0101
+  public static let pcmPrepare: UInt32 = 0x0102
+  public static let pcmRelease: UInt32 = 0x0103
+  public static let pcmStart: UInt32 = 0x0104
+  public static let pcmStop: UInt32 = 0x0105
+  public static let chmapInfo: UInt32 = 0x0200
+}
+
+public enum VirtioSoundStatus {
+  public static let ok: UInt32 = 0x8000
+  public static let badMessage: UInt32 = 0x8001
+  public static let notSupported: UInt32 = 0x8002
+  public static let ioError: UInt32 = 0x8003
+}
+
+public enum VirtioSoundStreamState: Equatable, Sendable {
+  case idle, configured, prepared, started, stopped
+}
+
+/// One fixed PCM stream. Identifiers are the stream's configuration index;
+/// the profile advertises only mono/stereo S16 at 48 kHz. `buffer`, `period`
+/// and `frame` are byte counts committed by a successful SET_PARAMS, and
+/// `pending` counts the bytes the host service currently owns.
+public struct VirtioSoundStream: Equatable, Sendable {
+  public let id: UInt32
+  public let maxBuffer: UInt32
+  public let input: Bool
+  public internal(set) var state: VirtioSoundStreamState = .idle
+  public internal(set) var period: UInt32 = 0
+  public internal(set) var buffer: UInt32 = 0
+  public internal(set) var frame: UInt32 = 0
+  public internal(set) var pending: UInt32 = 0
+
+  public init(id: UInt32, maxBuffer: UInt32, input: Bool) {
+    self.id = id
+    self.maxBuffer = maxBuffer
+    self.input = input
+  }
+
+  /// Apply one PCM control message exactly as the wire contract requires.
+  /// The trailing closure performs the host audio-service transition; the
+  /// stream state commits only when it answers true, and false is IO_ERR.
+  public mutating func control(
+    _ message: [UInt8], granted: Bool,
+    transition: (UInt32, UInt32, UInt32, UInt32) -> Bool
+  ) -> UInt32 {
+    if !granted { return VirtioSoundStatus.ioError }
+    if message.count < 8 || le32(message[4..<8]) != id { return VirtioSoundStatus.badMessage }
+    let operation = le32(message[0..<4])
+    if operation == VirtioSoundControl.pcmSetParams {
+      if message.count != 24
+        || !(state == .idle || state == .configured || state == .prepared)
+        || pending != 0
+      {
+        return VirtioSoundStatus.badMessage
+      }
+      let bytes = le32(message[8..<12])
+      let step = le32(message[12..<16])
+      let channels = UInt32(message[20])
+      if channels < 1 || channels > 2 || message[21] != 5 || message[22] != 7 || message[23] != 0
+        || le32(message[16..<20]) != 0
+      {
+        return VirtioSoundStatus.notSupported
+      }
+      if step == 0 || bytes < step || bytes > maxBuffer || bytes % step != 0
+        || step % (channels * 2) != 0
+      {
+        return VirtioSoundStatus.badMessage
+      }
+      if !transition(operation, bytes, step, channels) { return VirtioSoundStatus.ioError }
+      buffer = bytes
+      period = step
+      frame = channels * 2
+      state = .configured
+      return VirtioSoundStatus.ok
+    }
+    if message.count != 8 { return VirtioSoundStatus.badMessage }
+    let next: VirtioSoundStreamState
+    switch operation {
+    case VirtioSoundControl.pcmPrepare:
+      if state != .configured && state != .prepared { return VirtioSoundStatus.badMessage }
+      next = .prepared
+    case VirtioSoundControl.pcmRelease:
+      if (state != .prepared && state != .stopped) || pending != 0 {
+        return VirtioSoundStatus.badMessage
+      }
+      next = .configured
+    case VirtioSoundControl.pcmStart:
+      if state != .prepared && state != .stopped { return VirtioSoundStatus.badMessage }
+      next = .started
+    case VirtioSoundControl.pcmStop:
+      if state != .started { return VirtioSoundStatus.badMessage }
+      next = .stopped
+    default:
+      return VirtioSoundStatus.notSupported
+    }
+    if !transition(operation, buffer, period, frame / 2) { return VirtioSoundStatus.ioError }
+    state = next
+    return VirtioSoundStatus.ok
+  }
+
+  /// Pure admission check for one I/O message. The queue owner uses this
+  /// before touching the host service so definite backpressure or an I/O
+  /// error leaves both stream accounting and the descriptor head uncommitted.
+  public func accepts(_ bytes: UInt32, receive: Bool, granted: Bool) -> Bool {
+    granted && receive == input && (state == .prepared || state == .started) && frame != 0
+      && bytes != 0 && bytes % frame == 0 && pending <= buffer && bytes <= buffer - pending
+  }
+
+  public mutating func submit(_ bytes: UInt32, receive: Bool, granted: Bool) -> Bool {
+    guard accepts(bytes, receive: receive, granted: granted) else { return false }
+    pending += bytes
+    return true
+  }
+
+  /// Call after the host has consumed or filled the entire pinned transfer.
+  public mutating func complete(_ bytes: UInt32) -> Bool {
+    if bytes == 0 || bytes > pending || frame == 0 || bytes % frame != 0 { return false }
+    pending -= bytes
+    return true
+  }
+}
+
+/// The output transfer ownership answer of the host audio service.
+public enum VirtioSoundOutputAnswer: Equatable, Sendable {
+  /// The complete frame bytes changed ownership exactly once.
+  case consumed
+  /// Definite pre-transfer backpressure: nothing changed hands.
+  case wait
+  case failure
+}
+
+/// The input production answer of the host audio service. A short frame
+/// array is valid only when `final` is true, representing the end-of-stream
+/// exception of the virtio receive queue.
+public enum VirtioSoundInputAnswer: Equatable, Sendable {
+  case frames([UInt8], final: Bool)
+  case wait
+  case failure
+}
+
+/// The VM-scoped host audio service behind one sound device. All calls are
+/// serialized, nonblocking and atomic.
+public protocol VirtioSoundBackend: Sendable {
+  var soundGranted: Bool { get }
+  /// Apply a PCM control transition in the host audio service. The stream
+  /// state in the device commits only when this returns true.
+  func soundTransition(
+    stream: UInt32, operation: UInt32, bufferBytes: UInt32, periodBytes: UInt32,
+    channels: UInt32
+  ) -> Bool
+  /// Consume the complete output frame bytes or consume nothing.
+  func soundConsumeOutput(stream: UInt32, bytes: [UInt8]) -> VirtioSoundOutputAnswer
+  /// Produce input frames for one posted receive buffer.
+  func soundProduceInput(stream: UInt32, count: Int) -> VirtioSoundInputAnswer
+}
+
+public enum VirtioSoundError: Error, Equatable, Sendable {
+  case controlRequestEmpty
+  case controlResponseCapacityMissing
+  case transmitShapeInvalid
+  case receiveShapeInvalid
+  case eventShapeInvalid
+}
+
+/// What one queue service call did. `.waiting` means a chain head is
+/// retained inside the device behind definite host backpressure and nothing
+/// was published; the next call retries it before consuming younger work.
+public enum VirtioSoundQueueResult: Equatable, Sendable {
+  case idle
+  case waiting
+  case completed(interrupt: Bool)
+}
+
+/// virtio sound device. Four virtqueues in the specification's order:
+/// control, event, transmit and receive. The transport-independent state
+/// machine owns the exact wire validation, stream accounting and ownership
+/// boundaries; presentation over PCI/MSI-X or MMIO belongs to the transport.
+public struct VirtioSoundDevice: Equatable, Sendable {
+  public static let deviceID: UInt16 = 25
+  public static let streamLimit = 64
+  /// The device-wide pinned-I/O bound mirrored into payload validation.
+  public static let ioByteLimit: UInt64 = 1 << 20
+
+  public private(set) var state: VirtioDeviceState
+  public private(set) var controlQueue: SplitVirtqueue
+  public private(set) var eventQueue: SplitVirtqueue
+  public private(set) var transmitQueue: SplitVirtqueue
+  public private(set) var receiveQueue: SplitVirtqueue
+  public private(set) var streams: [VirtioSoundStream]
+  private let initialStreams: [VirtioSoundStream]
+  private var retainedTransmit: VirtioDescriptorChain?
+  private var retainedReceive: VirtioDescriptorChain?
+  private var retainedEvent: VirtioDescriptorChain?
+
+  public init?(
+    streams: [VirtioSoundStream],
+    commonFeatures: UInt64 = VirtioFeature.ringIndirectDescriptor | VirtioFeature.ringEventIndex
+  ) {
+    guard (1...Self.streamLimit).contains(streams.count),
+      streams.indices.allSatisfy({ streams[$0].id == UInt32($0) }),
+      streams.allSatisfy({ $0.maxBuffer >= 2 && UInt64($0.maxBuffer) <= Self.ioByteLimit })
+    else { return nil }
+    state = VirtioDeviceState(offeredFeatures: commonFeatures)
+    controlQueue = SplitVirtqueue()
+    eventQueue = SplitVirtqueue()
+    transmitQueue = SplitVirtqueue()
+    receiveQueue = SplitVirtqueue()
+    self.streams = streams
+    initialStreams = streams
+  }
+
+  public mutating func reset() {
+    state.reset()
+    controlQueue.reset()
+    eventQueue.reset()
+    transmitQueue.reset()
+    receiveQueue.reset()
+    streams = initialStreams
+    retainedTransmit = nil
+    retainedReceive = nil
+    retainedEvent = nil
+  }
+
+  public mutating func writeStatus(_ value: UInt8) throws {
+    if value == 0 { reset() } else { try state.writeStatus(value) }
+  }
+
+  public mutating func selectFeatures(_ selection: UInt64) throws {
+    try state.selectFeatures(selection)
+  }
+
+  /// The 16-byte configuration snapshot: zero jacks, the fixed stream count,
+  /// zero channel maps and zero control elements.
+  public func configurationBytes() -> [UInt8] {
+    bytesLE32(0) + bytesLE32(UInt32(initialStreams.count)) + bytesLE32(0) + bytesLE32(0)
+  }
+
+  // MARK: - control queue
+
+  private func pcmInfoPayload(start: UInt32, count: UInt32, stride: UInt32) -> [UInt8]? {
+    guard count == 0 || stride >= 32, UInt64(stride) <= Self.ioByteLimit else { return nil }
+    let length = count == 0 ? 0 : UInt64(count) * UInt64(stride)
+    guard length <= Self.ioByteLimit else { return nil }
+    var payload: [UInt8] = []
+    if count == 0 { return payload }
+    for item in 0..<Int(count) {
+      var info = [UInt8](repeating: 0, count: Int(stride))
+      let stream = streams[Int(start) + item]
+      // One virtual HDA function group for the whole device.
+      info[0] = 1
+      // features: message transport only, no optional PCM features (zero).
+      // formats: bit 5 is VIRTIO_SND_PCM_FMT_S16.
+      info[8] = 1 << 5
+      // rates: bit 7 is VIRTIO_SND_PCM_RATE_48000.
+      info[16] = 1 << 7
+      info[24] = stream.input ? 1 : 0
+      info[25] = 1
+      info[26] = 2
+      payload.append(contentsOf: info)
+    }
+    return payload
+  }
+
+  /// Scatter a control response. When the payload does not fit the writable
+  /// capacity next to its four status bytes, the payload is dropped whole; a
+  /// success status degrades to BAD_MSG because a truncated information
+  /// record is not a valid answer.
+  private func controlCompletion(
+    status: UInt32, payload: [UInt8], writable: UInt64,
+    into chain: VirtioDescriptorChain, memory: any VirtioMemory
+  ) throws -> UInt64 {
+    var bytes = bytesLE32(status)
+    var finalStatus = status
+    if UInt64(payload.count) + 4 <= writable {
+      bytes.append(contentsOf: payload)
+    } else if status == VirtioSoundStatus.ok {
+      finalStatus = VirtioSoundStatus.badMessage
+      bytes = bytesLE32(finalStatus)
+    }
+    try writeWritableBytes(bytes, at: 0, into: chain, memory: memory)
+    return UInt64(bytes.count)
+  }
+
+  /// Service one controlq entry. Query validation is exact: information
+  /// requests are 16 bytes, out-of-range start/count pairs are BAD_MSG, and
+  /// jack/channel-map queries answer OK with an empty result because both
+  /// item counts in this profile are zero.
+  @discardableResult
+  public mutating func processControl(
+    layout: SplitVirtqueueLayout, memory: any VirtioMemory,
+    backend: any VirtioSoundBackend
+  ) throws -> Bool? {
+    guard let chain = try controlQueue.pop(
+      layout: layout, memory: memory, features: state.acceptedFeatures)
+    else { return nil }
+    guard chain.readableBytes != 0 else { throw VirtioSoundError.controlRequestEmpty }
+    guard chain.writableBytes >= 4 else { throw VirtioSoundError.controlResponseCapacityMissing }
+
+    let request = try gatherReadableBytes(chain, memory: memory)
+    guard request.count >= 4 else { throw VirtioSoundError.controlRequestEmpty }
+    let operation = le32(request[0..<4])
+    let writable = chain.writableBytes
+    let usedLength: UInt64
+
+    if operation == VirtioSoundControl.pcmInfo {
+      if request.count != 16 {
+        usedLength = try controlCompletion(
+          status: VirtioSoundStatus.badMessage, payload: [], writable: writable,
+          into: chain, memory: memory)
+      } else {
+        let start = le32(request[4..<8])
+        let count = le32(request[8..<12])
+        let stride = le32(request[12..<16])
+        let total = UInt32(streams.count)
+        if start > total || count > total - start {
+          usedLength = try controlCompletion(
+            status: VirtioSoundStatus.badMessage, payload: [], writable: writable,
+            into: chain, memory: memory)
+        } else if let payload = pcmInfoPayload(start: start, count: count, stride: stride) {
+          usedLength = try controlCompletion(
+            status: VirtioSoundStatus.ok, payload: payload, writable: writable,
+            into: chain, memory: memory)
+        } else {
+          usedLength = try controlCompletion(
+            status: VirtioSoundStatus.badMessage, payload: [], writable: writable,
+            into: chain, memory: memory)
+        }
+      }
+    } else if operation == VirtioSoundControl.jackInfo || operation == VirtioSoundControl.chmapInfo {
+      // Both item counts are zero in this profile; only the empty query is well formed.
+      if request.count != 16 || le32(request[4..<8]) != 0 || le32(request[8..<12]) != 0 {
+        usedLength = try controlCompletion(
+          status: VirtioSoundStatus.badMessage, payload: [], writable: writable,
+          into: chain, memory: memory)
+      } else {
+        usedLength = try controlCompletion(
+          status: VirtioSoundStatus.ok, payload: [], writable: writable,
+          into: chain, memory: memory)
+      }
+    } else if (VirtioSoundControl.pcmSetParams...VirtioSoundControl.pcmStop).contains(operation) {
+      if request.count < 8 {
+        usedLength = try controlCompletion(
+          status: VirtioSoundStatus.badMessage, payload: [], writable: writable,
+          into: chain, memory: memory)
+      } else {
+        let streamID = le32(request[4..<8])
+        if streamID >= UInt32(streams.count) {
+          usedLength = try controlCompletion(
+            status: VirtioSoundStatus.badMessage, payload: [], writable: writable,
+            into: chain, memory: memory)
+        } else {
+          let index = Int(streamID)
+          let status = streams[index].control(request, granted: backend.soundGranted) {
+            operation, buffer, period, channels in
+            backend.soundTransition(
+              stream: streamID, operation: operation, bufferBytes: buffer,
+              periodBytes: period, channels: channels)
+          }
+          usedLength = try controlCompletion(
+            status: status, payload: [], writable: writable,
+            into: chain, memory: memory)
+        }
+      }
+    } else {
+      usedLength = try controlCompletion(
+        status: VirtioSoundStatus.notSupported, payload: [], writable: writable,
+        into: chain, memory: memory)
+    }
+
+    return try controlQueue.complete(
+      chain, bytesWritten: usedLength, layout: layout,
+      memory: memory, features: state.acceptedFeatures)
+  }
+
+  // MARK: - stream I/O queues
+
+  private func ioCompletion(
+    status: UInt32, frames: [UInt8],
+    into chain: VirtioDescriptorChain, memory: any VirtioMemory
+  ) throws -> UInt64 {
+    var body = frames
+    body.append(contentsOf: bytesLE32(status) + bytesLE32(0))
+    try writeWritableBytes(body, at: 0, into: chain, memory: memory)
+    return UInt64(body.count)
+  }
+
+  private struct IOShape {
+    var readable: UInt64 = 0
+    var writable: UInt64 = 0
+  }
+
+  private static func shape(_ chain: VirtioDescriptorChain) -> IOShape {
+    var shape = IOShape()
+    for segment in chain.segments {
+      if segment.writable {
+        shape.writable += segment.length
+      } else {
+        shape.readable += segment.length
+      }
+    }
+    return shape
+  }
+
+  /// Service one transmitq entry. A transmit message is a four-byte stream
+  /// header followed by the output frame bytes in driver-readable memory and
+  /// exactly eight device-writable bytes for the trailing status record.
+  /// Frame bytes change ownership only when the host consumes the complete
+  /// message; `.wait` retains the chain head inside the device.
+  public mutating func processTransmit(
+    layout: SplitVirtqueueLayout, memory: any VirtioMemory,
+    backend: any VirtioSoundBackend
+  ) throws -> VirtioSoundQueueResult {
+    var chain: VirtioDescriptorChain
+    if let retained = retainedTransmit {
+      chain = retained
+    } else {
+      guard let popped = try transmitQueue.pop(
+        layout: layout, memory: memory, features: state.acceptedFeatures)
+      else { return .idle }
+      chain = popped
+    }
+    let sizes = Self.shape(chain)
+    guard sizes.readable > 4, sizes.writable == 8 else {
+      throw VirtioSoundError.transmitShapeInvalid
+    }
+
+    let request = try gatherReadableBytes(chain, memory: memory)
+    let streamID = le32(request[0..<4])
+    guard streamID < UInt32(streams.count) else {
+      retainedTransmit = nil
+      let used = try ioCompletion(
+        status: VirtioSoundStatus.ioError, frames: [], into: chain, memory: memory)
+      let interrupt = try transmitQueue.complete(
+        chain, bytesWritten: used, layout: layout, memory: memory,
+        features: state.acceptedFeatures)
+      return .completed(interrupt: interrupt)
+    }
+    let index = Int(streamID)
+    guard !streams[index].input else {
+      retainedTransmit = nil
+      let used = try ioCompletion(
+        status: VirtioSoundStatus.ioError, frames: [], into: chain, memory: memory)
+      let interrupt = try transmitQueue.complete(
+        chain, bytesWritten: used, layout: layout, memory: memory,
+        features: state.acceptedFeatures)
+      return .completed(interrupt: interrupt)
+    }
+
+    let frames = Array(request.dropFirst(4))
+    guard UInt64(frames.count) <= UInt64(UInt32.max),
+      streams[index].accepts(UInt32(frames.count), receive: false, granted: backend.soundGranted)
+    else {
+      retainedTransmit = nil
+      let used = try ioCompletion(
+        status: VirtioSoundStatus.ioError, frames: [], into: chain, memory: memory)
+      let interrupt = try transmitQueue.complete(
+        chain, bytesWritten: used, layout: layout, memory: memory,
+        features: state.acceptedFeatures)
+      return .completed(interrupt: interrupt)
+    }
+
+    switch backend.soundConsumeOutput(stream: streamID, bytes: frames) {
+    case .wait:
+      retainedTransmit = chain
+      return .waiting
+    case .failure:
+      retainedTransmit = nil
+      let used = try ioCompletion(
+        status: VirtioSoundStatus.ioError, frames: [], into: chain, memory: memory)
+      let interrupt = try transmitQueue.complete(
+        chain, bytesWritten: used, layout: layout, memory: memory,
+        features: state.acceptedFeatures)
+      return .completed(interrupt: interrupt)
+    case .consumed:
+      retainedTransmit = nil
+      let count = UInt32(frames.count)
+      guard streams[index].submit(count, receive: false, granted: backend.soundGranted),
+        streams[index].complete(count)
+      else { throw VirtioSoundError.transmitShapeInvalid }
+      let used = try ioCompletion(
+        status: VirtioSoundStatus.ok, frames: [], into: chain, memory: memory)
+      let interrupt = try transmitQueue.complete(
+        chain, bytesWritten: used, layout: layout, memory: memory,
+        features: state.acceptedFeatures)
+      return .completed(interrupt: interrupt)
+    }
+  }
+
+  /// Service one receiveq entry. A receive post is exactly four readable
+  /// header bytes and writable capacity for frames plus the eight-byte
+  /// trailing status. Posts are filled completely except for an explicit
+  /// final short input; capacity beyond the stream buffer is an I/O error
+  /// rather than a truncation the wire format cannot represent.
+  public mutating func processReceive(
+    layout: SplitVirtqueueLayout, memory: any VirtioMemory,
+    backend: any VirtioSoundBackend
+  ) throws -> VirtioSoundQueueResult {
+    var chain: VirtioDescriptorChain
+    if let retained = retainedReceive {
+      chain = retained
+    } else {
+      guard let popped = try receiveQueue.pop(
+        layout: layout, memory: memory, features: state.acceptedFeatures)
+      else { return .idle }
+      chain = popped
+    }
+    let sizes = Self.shape(chain)
+    guard sizes.readable == 4, sizes.writable > 8 else {
+      throw VirtioSoundError.receiveShapeInvalid
+    }
+
+    let request = try gatherReadableBytes(chain, memory: memory)
+    let streamID = le32(request[0..<4])
+
+    func completeIOError() throws -> VirtioSoundQueueResult {
+      retainedReceive = nil
+      let used = try ioCompletion(
+        status: VirtioSoundStatus.ioError, frames: [], into: chain, memory: memory)
+      let interrupt = try receiveQueue.complete(
+        chain, bytesWritten: used, layout: layout, memory: memory,
+        features: state.acceptedFeatures)
+      return .completed(interrupt: interrupt)
+    }
+
+    guard streamID < UInt32(streams.count), streams[Int(streamID)].input else {
+      return try completeIOError()
+    }
+    let index = Int(streamID)
+    let capacity = sizes.writable - 8
+    guard capacity <= UInt64(UInt32.max),
+      streams[index].accepts(UInt32(capacity), receive: true, granted: backend.soundGranted)
+    else {
+      return try completeIOError()
+    }
+
+    switch backend.soundProduceInput(stream: streamID, count: Int(capacity)) {
+    case .wait:
+      retainedReceive = chain
+      return .waiting
+    case .failure:
+      return try completeIOError()
+    case .frames(let frames, let final):
+      guard frames.count <= Int(capacity), !frames.isEmpty,
+        frames.count == Int(capacity) || final,
+        streams[index].frame != 0 && frames.count % Int(streams[index].frame) == 0,
+        streams[index].submit(UInt32(frames.count), receive: true, granted: backend.soundGranted),
+        streams[index].complete(UInt32(frames.count))
+      else {
+        return try completeIOError()
+      }
+      retainedReceive = nil
+      let used = try ioCompletion(
+        status: VirtioSoundStatus.ok, frames: frames, into: chain, memory: memory)
+      let interrupt = try receiveQueue.complete(
+        chain, bytesWritten: used, layout: layout, memory: memory,
+        features: state.acceptedFeatures)
+      return .completed(interrupt: interrupt)
+    }
+  }
+
+  /// Service one eventq entry. No jack, PCM-period, xrun or control-element
+  /// event surface is offered, so a correctly posted event buffer stays owned
+  /// by the device: completing it empty would fabricate a notification the
+  /// host never raised. The first valid buffer is retained for the life of
+  /// the device reset generation and younger buffers are never consumed.
+  public mutating func processEvent(
+    layout: SplitVirtqueueLayout, memory: any VirtioMemory
+  ) throws -> VirtioSoundQueueResult {
+    if retainedEvent != nil { return .waiting }
+    guard let chain = try eventQueue.pop(
+      layout: layout, memory: memory, features: state.acceptedFeatures)
+    else { return .idle }
+    let sizes = Self.shape(chain)
+    guard sizes.readable == 0, sizes.writable >= 8 else {
+      throw VirtioSoundError.eventShapeInvalid
+    }
+    retainedEvent = chain
+    return .waiting
+  }
+}
