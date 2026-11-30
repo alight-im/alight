@@ -486,6 +486,7 @@ run_probe qemu-system-riscv64 "$root/tarwin-arch-rv64/tests/GuestEntryProbe/run.
 run_embedded_probe qemu-system-riscv64 "$root/tarwin-arch-rv64/tests/LiveTranslationProbe/run.sh" riscv64-none-none-eabi
 run_embedded_probe qemu-system-riscv64 "$root/tarwin-arch-rv64/tests/PreemptionProbe/run.sh" riscv64-none-none-eabi
 run_embedded_probe qemu-system-riscv64 "$root/tarwin-arch-rv64/tests/IPIProbe/run.sh" riscv64-none-none-eabi
+run_embedded_probe qemu-system-riscv64 "$root/tarwin-arch-rv64/tests/WiredInterruptProbe/run.sh" riscv64-none-none-eabi
 run_embedded_probe qemu-system-riscv64 "$root/tarwin-arch-rv64/tests/ShootdownProbe/run.sh" riscv64-none-none-eabi
 run_embedded_probe qemu-system-x86_64 "$root/tarwin-arch-x64/tests/MemoryRoutinesProbe/run.sh" x86_64-unknown-none-elf
 run_probe qemu-system-x86_64 "$root/tarwin-arch-x64/tests/GuestEntryProbe/run.sh"
