@@ -156,7 +156,10 @@ quiet-time policy across worker generations remains a composition concern.
    inbound infinite mapping restores linear sequence truth after checksum
    failure, maps subsequent plain-TCP payload and FIN into the session,
    stops Data ACK generation, and switches send-buffer settling to subflow
-   acknowledgments alone. New joins are refused once fallback begins.
+   acknowledgments alone. If fallback begins with multiple subflows, the
+   carrying subflow survives and the others leave scheduling, return
+   unacknowledged connection data, and close with retryable plain TCP RSTs.
+   New joins are refused once fallback begins.
    An unconfirmed joined subflow, or initial subflow
    after any join, whose data is acknowledged without DSS is removed from
    scheduling and closed with a retryable middlebox-interference MP_TCPRST.
