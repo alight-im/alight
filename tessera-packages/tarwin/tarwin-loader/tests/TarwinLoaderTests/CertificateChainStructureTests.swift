@@ -146,6 +146,19 @@ final class CertificateChainStructureTests: XCTestCase {
     let wrongIssuer = wrongIssuerPurpose.base64EncodedString()
     XCTAssertFalse(validate(chain(ed: [edLeaf, wrongIssuer], ml: [mlLeaf, wrongIssuer])))
 
+    let unknownNonCritical = try replacingBytes(
+      root, needle: authorityKeyIdentifier, replacements: [(4, 0x2a), (5, 0x03), (6, 0x04)])
+    XCTAssertTrue(validate(chain(ed: [edLeaf, unknownNonCritical], ml: [mlLeaf, unknownNonCritical])))
+
+    let unknownCritical = try replacingBytes(
+      root,
+      needle: authorityKeyIdentifier,
+      replacements: [
+        (4, 0x2a), (5, 0x03), (6, 0x04),
+        (7, 0x01), (8, 0x01), (9, 0xff), (10, 0x04), (11, 0x15),
+      ])
+    XCTAssertFalse(validate(chain(ed: [edLeaf, unknownCritical], ml: [mlLeaf, unknownCritical])))
+
     let badCritical = try replacingBytes(
       root,
       needle: [0x30, 0x12, 0x06, 0x03, 0x55, 0x1d, 0x13, 0x01, 0x01, 0xff],
