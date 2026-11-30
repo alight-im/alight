@@ -18,7 +18,7 @@ public final class HostedBlockDevice: @unchecked Sendable {
   public let path: String, blocks: UInt64, readOnly: Bool
   /// The atomic write unit in blocks, zero when the image carries no
   /// journal. A nonzero unit is fixed at creation and recorded in the
-  /// journal header; opening validates the two agree.
+  /// journal identity; opening validates the two agree.
   public let atomicUnit: UInt32
   private let fd: Int32
   private let journalFd: Int32
@@ -100,11 +100,16 @@ public final class HostedBlockDevice: @unchecked Sendable {
       }
       let journalBytes = HostedAtomicJournal.journalBlocks(atomicUnit) * UInt64(blockBytes)
       let header = UnsafeMutableRawBufferPointer.allocate(byteCount: blockBytes, alignment: 16)
+      let identity = UnsafeMutableRawBufferPointer.allocate(byteCount: blockBytes, alignment: 16)
       HostedAtomicJournal.writeHeaderBlock(
         into: header, unit: atomicUnit, state: HostedAtomicJournal.clean, lba: 0, generation: 0,
         dataCRC: 0)
+      HostedAtomicJournal.writeIdentityBlock(into: identity, unit: atomicUnit)
+      let identityOffset = off_t(UInt64(atomicUnit + 1) * UInt64(blockBytes))
       let written = HostedAtomicJournal.writeFully(journalFd, .init(header), at: 0)
+        && HostedAtomicJournal.writeFully(journalFd, .init(identity), at: identityOffset)
       header.deallocate()
+      identity.deallocate()
       guard
         ftruncate(journalFd, off_t(journalBytes)) == 0, written, fullSync(journalFd)
       else {
@@ -161,36 +166,88 @@ public final class HostedBlockDevice: @unchecked Sendable {
       throw HostedDiskError.io(error)
     }
     do {
-      // The unit comes from the journal's file size, fixed once at creation:
-      // unlike the header block it cannot tear, so even a journal whose
-      // only header write was interrupted still describes its own geometry.
-      // A file whose size is not exactly one header plus a valid unit of
-      // data blocks is not a hosted journal at all.
+      // The file size fixes a journal's geometry but is not its identity:
+      // the rewriteable transaction header can tear, so version 2 carries a
+      // written-once identity trailer after the data area. Version-1 files
+      // predate that trailer and are admitted only through their intact
+      // checksummed header; an unauthenticated fragment is foreign data,
+      // never a clean atomic journal.
       var stf = stat()
       guard fstat(journalFd, &stf) == 0, (stf.st_mode & S_IFMT) == S_IFREG,
-        stf.st_size > off_t(blockBytes), stf.st_size % off_t(blockBytes) == 0
+        stf.st_size >= off_t(blockBytes)
       else { throw HostedDiskError.badGeometry }
-      let unit = UInt32(UInt64(stf.st_size) / UInt64(blockBytes) - 1)
-      guard unit >= 1, unit <= HostedAtomicJournal.maxUnitBlocks, UInt64(unit) <= blocks
-      else { throw HostedDiskError.badGeometry }
-      // The header itself is rewritten on every commit and clear, so a
-      // crash can leave it torn. Every write the journal file has ever
-      // received is a whole valid header of one transaction or none, so a
-      // header whose checksum does not validate is a torn write — a commit
-      // that never happened or a clear whose unit is already durable — and
-      // the journal is clean either way. Only a checksummed committed
-      // header is replayed.
-      var generation: UInt64 = 0
+      let journalSize = UInt64(stf.st_size)
       let block = UnsafeMutableRawBufferPointer.allocate(byteCount: blockBytes, alignment: 16)
       defer { block.deallocate() }
-      if HostedAtomicJournal.readFully(journalFd, block, at: 0),
-        let header = HostedAtomicJournal.readHeaderBlock(.init(block))
-      {
-        guard header.unit == unit else { throw HostedDiskError.badGeometry }
+      guard HostedAtomicJournal.readFully(journalFd, block, at: 0)
+      else { throw HostedDiskError.badGeometry }
+      let firstHeader = HostedAtomicJournal.readHeaderBlock(.init(block))
+
+      var identifiedUnit: UInt32?
+      if journalSize % UInt64(blockBytes) == 0 {
+        let journalBlockCount = journalSize / UInt64(blockBytes)
+        if journalBlockCount >= 3 {
+          let trailerOffset = off_t((journalBlockCount - 1) * UInt64(blockBytes))
+          guard HostedAtomicJournal.readFully(journalFd, block, at: trailerOffset)
+          else { throw HostedDiskError.badGeometry }
+          identifiedUnit = HostedAtomicJournal.readIdentityUnit(.init(block))
+        }
+      }
+
+      let unit: UInt32
+      var generation: UInt64 = 0
+      var needsIdentityMigration = false
+      if let identityUnit = identifiedUnit {
+        guard HostedAtomicJournal.journalBlocks(identityUnit) * UInt64(blockBytes) == journalSize,
+          UInt64(identityUnit) <= blocks
+        else { throw HostedDiskError.badGeometry }
+        unit = identityUnit
+        if let header = firstHeader {
+          guard header.unit == unit,
+            header.state == HostedAtomicJournal.clean || header.state == HostedAtomicJournal.committed
+          else { throw HostedDiskError.badGeometry }
+          generation = header.generation
+          if header.state == HostedAtomicJournal.committed {
+            try replayJournal(fd: fd, journalFd: journalFd, header: header, blocks: blocks)
+          }
+        }
+      } else {
+        // A legacy journal has no identity apart from its intact header.
+        // Requiring that header keeps a foreign or partially created
+        // sidecar from being mistaken for the torn header of a real
+        // transaction. The size may be anywhere from the legacy end through
+        // the identified end: migration extends the file before overwriting
+        // the identity block, so a crash inside migration leaves a partial
+        // or zero trailer beside the untouched legacy header and the next
+        // open retries the same migration.
+        guard let header = firstHeader, UInt64(header.unit) <= blocks,
+          header.state == HostedAtomicJournal.clean || header.state == HostedAtomicJournal.committed
+        else { throw HostedDiskError.badGeometry }
+        let legacyBytes = HostedAtomicJournal.legacyJournalBlocks(header.unit) * UInt64(blockBytes)
+        let identifiedBytes = HostedAtomicJournal.journalBlocks(header.unit) * UInt64(blockBytes)
+        guard journalSize >= legacyBytes, journalSize <= identifiedBytes
+        else { throw HostedDiskError.badGeometry }
+        unit = header.unit
         generation = header.generation
+        needsIdentityMigration = true
         if header.state == HostedAtomicJournal.committed {
           try replayJournal(fd: fd, journalFd: journalFd, header: header, blocks: blocks)
         }
+      }
+
+      if needsIdentityMigration {
+        let legacyBytes = HostedAtomicJournal.legacyJournalBlocks(unit) * UInt64(blockBytes)
+        let identifiedBytes = HostedAtomicJournal.journalBlocks(unit) * UInt64(blockBytes)
+        let identity = UnsafeMutableRawBufferPointer.allocate(byteCount: blockBytes, alignment: 16)
+        HostedAtomicJournal.writeIdentityBlock(into: identity, unit: unit)
+        guard ftruncate(journalFd, off_t(identifiedBytes)) == 0 else {
+          identity.deallocate()
+          throw HostedDiskError.io(errno)
+        }
+        let written = HostedAtomicJournal.writeFully(
+          journalFd, .init(identity), at: off_t(legacyBytes))
+        identity.deallocate()
+        guard written, fullSync(journalFd) else { throw HostedDiskError.io(errno) }
       }
       return HostedBlockDevice(
         fd: fd, path: path, blocks: blocks, readOnly: false, atomicUnit: unit,

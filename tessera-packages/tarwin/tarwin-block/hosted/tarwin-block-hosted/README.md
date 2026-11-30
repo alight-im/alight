@@ -11,11 +11,16 @@ HS-011, section 12 piece H4). Regular Swift on macOS and Linux.
   stays sparse. An image created with an atomic unit also carries a
   write-ahead journal in a `<image>.journal` sidecar: one unit-sized
   aligned write is crash-atomic (journaled, committed, copied, then
-  cleared, with the unit recovered from the tear-proof file size and an
-  interrupted commit replayed exactly once at the next open). Transactions
-  through that one sidecar are serialized even when concurrent hosted
-  workers write disjoint units, and a foreign or unreadable sidecar fails
-  a read-write open rather than silently downgrading the image to one
+  cleared, with an interrupted commit replayed exactly once at the next
+  open). The sidecar ends in an immutable identity trailer separate from
+  the rewriteable transaction header, so a regular foreign file of a
+  plausible size cannot pose as a torn journal. Version-1 sidecars without
+  that trailer are admitted only through their intact checksummed header,
+  recovered and then migrated in place, with an interrupted migration
+  retried at the next open; unauthenticated fragments fail closed.
+  Transactions through that one sidecar are serialized even when concurrent
+  hosted workers write disjoint units, and a foreign or unreadable sidecar
+  fails a read-write open rather than silently downgrading the image to one
   without atomic writes. The raw image stays byte-for-byte the guest-visible
   medium; the journal is host-internal crash-consistency state.
 - `HostedBlockDriver`: serves `TarwinBlockWire` requests (read, write, FUA,

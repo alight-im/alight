@@ -28,8 +28,12 @@ enum HostedCRC32 {
 /// The write-ahead journal backing hosted atomic write units. One journal
 /// file sits beside the disk image at `<image>.journal` and holds exactly
 /// one outstanding transaction: header block 0 followed by `atomicUnit`
-/// data blocks. A raw image stays mountable byte-for-byte; the journal is
-/// host-internal crash-consistency state, never guest-visible data.
+/// data blocks. The final block is an identity trailer written once at
+/// creation or migration; because the transaction header is deliberately
+/// rewriteable and may tear, the trailer is what authenticates the sidecar
+/// as this format at open. A raw image stays mountable byte-for-byte; the
+/// journal is host-internal crash-consistency state, never guest-visible
+/// data.
 ///
 /// Header layout, little endian, inside one 4096-byte block:
 /// - 0: magic u32 `TBJ1` (0x314A4254) and format version u32 1
@@ -37,14 +41,25 @@ enum HostedCRC32 {
 /// - 16: target LBA u64, generation u64
 /// - 32: CRC-32 of the whole data area, then CRC-32 of header bytes [0, 36)
 ///
+/// Identity-trailer layout, little endian, inside the final 4096-byte block:
+/// - 0: magic u32 `TBJ2` (0x324A4254) and format version u32 2
+/// - 8: atomic unit in blocks u32, then a zero u32
+/// - 16: CRC-32 of identity bytes [0, 16); every later byte is zero
+///
 /// The protocol order is write data, sync, write the committed header, sync,
 /// copy into the image, sync the image, then write the clean header. Replay
-/// is an idempotent copy of one whole unit: a header whose CRC does not
-/// validate is a torn commit or a torn clear and is clean either way,
-/// because the clear is written only after the image copy is durable.
+/// is an idempotent copy of one whole unit: in an identified journal a
+/// header whose CRC does not validate is a torn commit or a torn clear and
+/// is clean either way, because the clear is written only after the image
+/// copy is durable. Version-1 journals had no identity trailer; one is
+/// admitted only through its intact checksummed header, replayed if
+/// necessary and then extended with the trailer; an interrupted extension
+/// is authenticated by the same untouched header and retried.
 enum HostedAtomicJournal {
   static let magic: UInt32 = 0x314A_4254
   static let version: UInt32 = 1
+  static let identityMagic: UInt32 = 0x324A_4254
+  static let identityVersion: UInt32 = 2
   static let clean: UInt32 = 0
   static let committed: UInt32 = 1
   /// Hosted atomic units are bounded so one transaction's staging stays a
@@ -54,7 +69,12 @@ enum HostedAtomicJournal {
 
   static func path(forImage image: String) -> String { image + ".journal" }
 
-  static func journalBlocks(_ unit: UInt32) -> UInt64 { UInt64(unit) + 1 }
+  /// Blocks in the current identified format: transaction header, data and
+  /// the immutable identity trailer.
+  static func journalBlocks(_ unit: UInt32) -> UInt64 { UInt64(unit) + 2 }
+
+  /// Blocks in the version-1 format accepted for migration.
+  static func legacyJournalBlocks(_ unit: UInt32) -> UInt64 { UInt64(unit) + 1 }
 
   private static func store32(_ buffer: UnsafeMutableRawBufferPointer, _ at: Int, _ value: UInt32) {
     for byte in 0..<4 { buffer[at + byte] = UInt8(truncatingIfNeeded: value >> (byte * 8)) }
@@ -110,6 +130,33 @@ enum HostedAtomicJournal {
     return Header(
       unit: unit, state: load32(block, 12), lba: load64(block, 16),
       generation: load64(block, 24), dataCRC: load32(block, 32))
+  }
+
+  /// Serialize the immutable identity trailer. It is written only while
+  /// creating or migrating the sidecar, never as part of a transaction, so
+  /// a torn transaction header cannot erase the sidecar's format identity.
+  static func writeIdentityBlock(into block: UnsafeMutableRawBufferPointer, unit: UInt32) {
+    if let base = block.baseAddress { memset(base, 0, block.count) }
+    store32(block, 0, identityMagic)
+    store32(block, 4, identityVersion)
+    store32(block, 8, unit)
+    store32(block, 12, 0)
+    store32(block, 16, HostedCRC32.checksum(UnsafeRawBufferPointer(start: block.baseAddress, count: 16)))
+  }
+
+  /// Parse the immutable identity trailer. Nil means the sidecar is not an
+  /// identified version-2 journal; the caller decides whether it is a
+  /// migratable legacy journal or foreign data.
+  static func readIdentityUnit(_ block: UnsafeRawBufferPointer) -> UInt32? {
+    guard block.count >= 4096, load32(block, 0) == identityMagic,
+      load32(block, 4) == identityVersion, load32(block, 12) == 0,
+      load32(block, 16) == HostedCRC32.checksum(
+        UnsafeRawBufferPointer(start: block.baseAddress, count: 16))
+    else { return nil }
+    let unit = load32(block, 8)
+    guard unit >= 1, unit <= maxUnitBlocks else { return nil }
+    for index in 20..<4096 where block[index] != 0 { return nil }
+    return unit
   }
 
   static func writeFully(_ fd: Int32, _ buffer: UnsafeRawBufferPointer, at offset: off_t) -> Bool {
