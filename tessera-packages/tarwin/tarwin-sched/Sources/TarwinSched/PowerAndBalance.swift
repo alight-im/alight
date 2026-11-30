@@ -131,3 +131,88 @@ public func busiestPullCandidate(
   }
   return best
 }
+
+/// Choose a pull donor for an idle CPU in the order required by section
+/// 12.8: first the busiest online CPU in the idle CPU's cluster, then the
+/// busiest online CPU in the system. Migration filtering remains a separate
+/// placement decision for each candidate thread.
+public func pullCandidateForIdleCPU(
+  _ queues: UnsafeBufferPointer<CpuRunQueue>, idleCPU: Int
+) -> Int? {
+  guard queues.indices.contains(idleCPU), queues[idleCPU].online else { return nil }
+  let cluster = queues[idleCPU].cluster
+  return busiestPullCandidate(queues, cluster: cluster, excluding: idleCPU)
+    ?? busiestPullCandidate(queues, cluster: nil, excluding: idleCPU)
+}
+
+/// A concrete pull-migration candidate. `source` is only the donor CPU selected
+/// by cluster-first load ordering; the balancer must still choose a quiesced,
+/// migratable thread there and use the exact run-queue migration protocol.
+public struct PullMigrationPlan: Equatable, Sendable {
+  public let source, destination: Int
+  public init(source: Int, destination: Int) {
+    self.source = source
+    self.destination = destination
+  }
+}
+
+/// Compose section 12.8 pull balancing with section 12.6 hard placement.
+/// Demand is a preference, as in wake selection, not a hard migration gate;
+/// features, online state and sibling isolation are hard gates.
+public func pullMigrationPlanForIdleCPU(
+  _ queues: UnsafeBufferPointer<CpuRunQueue>, cpus: UnsafeBufferPointer<CpuOffer>,
+  idleCPU: Int, required: UInt64, job: UInt64, qos: UInt8, haveEfficiency: Bool
+) -> PullMigrationPlan? {
+  guard queues.count == cpus.count, queues.indices.contains(idleCPU), job != 0,
+    (SchedClass.background...SchedClass.deadline).contains(qos),
+    cpuEligible(cpus[idleCPU], required, job, qos, 0, haveEfficiency),
+    let source = pullCandidateForIdleCPU(queues, idleCPU: idleCPU), queues[source].load != 0
+  else { return nil }
+  return PullMigrationPlan(source: source, destination: idleCPU)
+}
+
+/// Choose a periodic intra-cluster migration candidate. The source is the
+/// busiest nonempty online CPU in the cluster; the destination is the best
+/// hard-eligible CPU under the same demand/energy ordering as wake placement.
+/// No migration is useful when the source is not more loaded. The caller owns
+/// the balance period and still migrates one exact quiesced thread snapshot.
+public func periodicClusterMigrationPlan(
+  _ queues: UnsafeBufferPointer<CpuRunQueue>, cpus: UnsafeBufferPointer<CpuOffer>,
+  cluster: UInt32, required: UInt64, job: UInt64, qos: UInt8, demand: UInt32,
+  haveEfficiency: Bool
+) -> PullMigrationPlan? {
+  guard queues.count == cpus.count, job != 0,
+    (SchedClass.background...SchedClass.deadline).contains(qos)
+  else { return nil }
+  var source: Int?
+  for i in queues.indices {
+    guard queues[i].cluster == cluster, queues[i].online, queues[i].load != 0 else { continue }
+    if let old = source, queues[i].load <= queues[old].load { continue }
+    source = i
+  }
+  guard let busy = source else { return nil }
+  var destination: Int?
+  for i in queues.indices {
+    guard i != busy, queues[i].cluster == cluster, queues[i].online,
+      cpuEligible(cpus[i], required, job, qos, 0, haveEfficiency)
+    else { continue }
+    if let oldIndex = destination {
+      let cpu = cpus[i], old = cpus[oldIndex]
+      let meets = cpu.capacity >= demand
+      let oldMeets = old.capacity >= demand
+      if meets != oldMeets {
+        if meets { destination = i }
+        continue
+      }
+      if !meets && cpu.capacity != old.capacity {
+        if cpu.capacity > old.capacity { destination = i }
+        continue
+      }
+      if !cpuBefore(cpu, old, qos) { continue }
+    }
+    destination = i
+  }
+  guard let target = destination, queues[busy].load > queues[target].load else { return nil }
+  return PullMigrationPlan(source: busy, destination: target)
+}
+

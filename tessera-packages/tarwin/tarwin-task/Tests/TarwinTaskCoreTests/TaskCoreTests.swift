@@ -43,7 +43,7 @@ private func entryImage(_ isa: TaskISA) -> [UInt8] {
   return bytes
 }
 
-private func threadContract(_ isa: TaskISA, entry: UInt64 = 0x20_0000) -> ThreadCreateContract {
+private func threadContract(_ isa: TaskISA, entry: UInt64 = 0x20_0000, argument: UInt64 = 55) -> ThreadCreateContract {
   let page = isa.pageSize
   let base = page * 16
   let stackBytes = page * 8
@@ -51,7 +51,7 @@ private func threadContract(_ isa: TaskISA, entry: UInt64 = 0x20_0000) -> Thread
   let sp = isa == .x64 ? top - 8 : top
   let shadow = ThreadCreateContract.requiredShadowStackBytes(forStack: stackBytes, isa: isa)!
   return ThreadCreateContract(
-    isa: isa, entry: entry, argument: 99, stackPointer: sp, tcb: page * 4,
+    isa: isa, entry: entry, argument: argument, stackPointer: sp, tcb: page * 4,
     userStackBase: base, userStackBytes: stackBytes, userGuardBytes: 64 * 1024,
     userGuardBelow: true, shadowStackBytes: shadow, shadowGuardBelow: true,
     shadowGuardAbove: true, kernelStackBytes: ThreadCreateContract.requiredKernelStackBytes(for: isa),
@@ -157,18 +157,35 @@ private func withJobTable(_ body: (inout JobTable) throws -> Void) throws {
     let thread = threadContract(isa)
     let valid = image.withUnsafeBytes {
       ProcessLaunchValidation.validateMainThread(
-        contract: contract, executableRX: $0, entryOffset: 16,
+        contract: contract, executableRX: $0, executableBase: 0x1f_fff0, entryOffset: 16,
         entryAddress: 0x20_0000, mainThread: thread,
         channelInHandleTable: contract.bootstrapChannel,
         startupMessagePresent: true, handlesInMessage: contract.startupHandles)
     }
     #expect(valid)
+    let mismatchedThread = threadContract(isa, entry: 0x30_0000)
+    let wrongAddress = image.withUnsafeBytes {
+      ProcessLaunchValidation.validateMainThread(
+        contract: contract, executableRX: $0, executableBase: 0x1f_fff0, entryOffset: 16,
+        entryAddress: 0x30_0000, mainThread: mismatchedThread,
+        channelInHandleTable: contract.bootstrapChannel,
+        startupMessagePresent: true, handlesInMessage: contract.startupHandles)
+    }
+    #expect(!wrongAddress)
+    let wrongArgument = image.withUnsafeBytes {
+      ProcessLaunchValidation.validateMainThread(
+        contract: contract, executableRX: $0, executableBase: 0x1f_fff0, entryOffset: 16,
+        entryAddress: 0x20_0000, mainThread: threadContract(isa, argument: 99),
+        channelInHandleTable: contract.bootstrapChannel,
+        startupMessagePresent: true, handlesInMessage: contract.startupHandles)
+    }
+    #expect(!wrongArgument)
     var started = thread
     let didStart = started.start()
     #expect(didStart)
     let refused = image.withUnsafeBytes {
       ProcessLaunchValidation.validateMainThread(
-        contract: contract, executableRX: $0, entryOffset: 16,
+        contract: contract, executableRX: $0, executableBase: 0x1f_fff0, entryOffset: 16,
         entryAddress: 0x20_0000, mainThread: started,
         channelInHandleTable: contract.bootstrapChannel,
         startupMessagePresent: true, handlesInMessage: contract.startupHandles)
@@ -181,7 +198,8 @@ private func withJobTable(_ body: (inout JobTable) throws -> Void) throws {
   let thread = threadContract(.x64)
   let frame = image.withUnsafeBytes {
     ProcessLaunchValidation.x64Frame(
-      contract: contract, executableRX: $0, entryOffset: 16, entryAddress: 0x20_0000,
+      contract: contract, executableRX: $0, executableBase: 0x1f_fff0,
+      entryOffset: 16, entryAddress: 0x20_0000,
       mainThread: thread, channelInHandleTable: contract.bootstrapChannel,
       startupMessagePresent: true, handlesInMessage: contract.startupHandles,
       ibtActive: true, shadowStackActive: true)
@@ -191,7 +209,8 @@ private func withJobTable(_ body: (inout JobTable) throws -> Void) throws {
   #expect(frame?.fsBase == thread.tcb)
   let noAuthorityFrame = image.withUnsafeBytes {
     ProcessLaunchValidation.x64Frame(
-      contract: contract, executableRX: $0, entryOffset: 16, entryAddress: 0x20_0000,
+      contract: contract, executableRX: $0, executableBase: 0x1f_fff0,
+      entryOffset: 16, entryAddress: 0x20_0000,
       mainThread: thread, channelInHandleTable: contract.bootstrapChannel,
       startupMessagePresent: false, handlesInMessage: contract.startupHandles,
       ibtActive: true, shadowStackActive: true)
@@ -530,7 +549,7 @@ private func withJobTable(_ body: (inout JobTable) throws -> Void) throws {
   var x64 = ThreadRuntimeState(isa: .x64, tcb: 0x4000)!
   let firstAMX = x64.firstUse(.amx)
   let unsupportedSVE = x64.firstUse(.sve)
-  #expect(firstAMX == .trapOnceAndEnable)
+  #expect(firstAMX == .trapOnceAndEnableXFD)
   #expect(unsupportedSVE == .unsupported)
   #expect(x64.saveMaskForSwitch().baseFloatingPointAndVector)
 }
