@@ -11,6 +11,31 @@ import TarwinArchRv64
 import TarwinW0Verify
 #endif
 
+
+private func currentReadHandoff(
+  block: UnsafeRawBufferPointer, at blockAddress: UInt64,
+  map: UnsafeRawBufferPointer, at mapAddress: UInt64
+) -> BootInfo? {
+  var trains = InlineArray<1, TarwinTrainVersion>(repeating: .current)
+  return withUnsafeBytes(of: &trains) {
+    TarwinBoot.readHandoff(
+      block: block, at: blockAddress, map: map, at: mapAddress,
+      currentTrain: .current, trainHistory: $0.bindMemory(to: TarwinTrainVersion.self))
+  }
+}
+
+private func currentReadFixedDebugQEMUHandoff(
+  block: UnsafeRawBufferPointer, at blockAddress: UInt64,
+  map: UnsafeRawBufferPointer, at mapAddress: UInt64
+) -> (boot: BootInfo, generation: DebugQEMUFixedGeneration)? {
+  var trains = InlineArray<1, TarwinTrainVersion>(repeating: .current)
+  return withUnsafeBytes(of: &trains) {
+    TarwinBoot.readFixedDebugQEMUHandoff(
+      block: block, at: blockAddress, map: map, at: mapAddress,
+      currentTrain: .current, trainHistory: $0.bindMemory(to: TarwinTrainVersion.self))
+  }
+}
+
 typealias Output = @convention(c) (UnsafeRawPointer, UnsafePointer<UInt16>) -> UInt
 private typealias Reset = @convention(c) (UInt32, UInt, UInt, UnsafeRawPointer?) -> Void
 nonisolated(unsafe) private var storage = InlineArray<4096, UInt64>(repeating: 0)
@@ -313,9 +338,9 @@ public func efiMain(_ image: UnsafeRawPointer?, _ system: UnsafeRawPointer?) -> 
           let p = UnsafeRawPointer(bitPattern: UInt(storage.base)) else { return false }
         let block = UnsafeRawBufferPointer(start: p, count: 4096)
         let map = UnsafeRawBufferPointer(start: p + 4096, count: mapCapacity ?? Int(storage.length) - 4096)
-        let standard = readHandoff(block: block, at: storage.base, map: map, at: storage.base + 4096)
+        let standard = currentReadHandoff(block: block, at: storage.base, map: map, at: storage.base + 4096)
         #if TARBOOT_TEST_FIXED_GENID
-          guard standard == nil, let debug = readFixedDebugQEMUHandoff(block: block, at: storage.base,
+          guard standard == nil, let debug = currentReadFixedDebugQEMUHandoff(block: block, at: storage.base,
             map: map, at: storage.base + 4096), debug.generation == fixed, reportFixedClaim(debug.generation)
           else { return false }
           let received = debug.boot

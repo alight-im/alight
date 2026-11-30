@@ -6,25 +6,32 @@ import KCore
 /// Walk and validate firmware tables, event log, framebuffer and kernel separately.
 @unsafe public func readHandoff(
   block: UnsafeRawBufferPointer, at address: UInt64,
-  map: UnsafeRawBufferPointer, at mapAddress: UInt64
+  map: UnsafeRawBufferPointer, at mapAddress: UInt64,
+  currentTrain: TarwinTrainVersion, trainHistory: UnsafeBufferPointer<TarwinTrainVersion>
 ) -> BootInfo? {
-  validatedHandoff(block: block, at: address, map: map, at: mapAddress, fixed: nil)
+  validatedHandoff(
+    block: block, at: address, map: map, at: mapAddress, fixed: nil,
+    currentTrain: currentTrain, trainHistory: trainHistory)
 }
 
 /// Only for an independently selected, non-restorable debug QEMU profile.
 /// The TBIB carries the ID, never the authority to select that profile.
 @unsafe public func readFixedDebugQEMUHandoff(
   block: UnsafeRawBufferPointer, at address: UInt64,
-  map: UnsafeRawBufferPointer, at mapAddress: UInt64
+  map: UnsafeRawBufferPointer, at mapAddress: UInt64,
+  currentTrain: TarwinTrainVersion, trainHistory: UnsafeBufferPointer<TarwinTrainVersion>
 ) -> (boot: BootInfo, generation: DebugQEMUFixedGeneration)? {
   guard let claim = DebugQEMUFixedGeneration.decode(block),
-    let info = validatedHandoff(block: block, at: address, map: map, at: mapAddress, fixed: claim)
+    let info = validatedHandoff(
+      block: block, at: address, map: map, at: mapAddress, fixed: claim,
+      currentTrain: currentTrain, trainHistory: trainHistory)
   else { return nil }
   return (info, claim)
 }
 
 private func validatedHandoff(block: UnsafeRawBufferPointer, at address: UInt64,
-  map: UnsafeRawBufferPointer, at mapAddress: UInt64, fixed: DebugQEMUFixedGeneration?) -> BootInfo? {
+  map: UnsafeRawBufferPointer, at mapAddress: UInt64, fixed: DebugQEMUFixedGeneration?,
+  currentTrain: TarwinTrainVersion, trainHistory: UnsafeBufferPointer<TarwinTrainVersion>) -> BootInfo? {
   guard address != 0, block.count >= 4096, validBootMapping(block), validBootMapping(map),
     bootBlockFits(address, capacity: UInt64(block.count))
   else { return nil }
@@ -36,8 +43,11 @@ private func validatedHandoff(block: UnsafeRawBufferPointer, at address: UInt64,
     else { byte = block[i] }
     guard acceptBootByte(&state, byte: byte) else { return nil }
   }
-  guard let info = state.decoded, info.mapAddress == mapAddress,
-    info.mapCount <= UInt64(map.count / 32),
+  guard let info = state.decoded,
+    bootTrainAccepted(
+      producerYear: info.year, producerMonth: info.month, producerWeek: info.week,
+      current: currentTrain, history: trainHistory),
+    info.mapAddress == mapAddress, info.mapCount <= UInt64(map.count / 32),
     address + 4096 <= mapAddress || mapAddress + info.mapCount * 32 <= address
   else { return nil }
   var cursor = beginMemoryMap(info.mapCount, available: UInt64(map.count))
