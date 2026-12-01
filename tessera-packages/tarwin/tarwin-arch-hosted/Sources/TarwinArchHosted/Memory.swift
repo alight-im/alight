@@ -92,14 +92,16 @@ public struct HostMemory: ~Copyable, Sendable {
   }
 
   /// Creates an anonymous memory object whose maximum access is `access`.
+  /// The object holds whole host pages: a byte count inside a page rounds up
+  /// to that page, with the padding zeroed like the rest of the object.
   /// With `purgeable`, XNU may discard the object's volatile pages under
   /// pressure and every mapping of it can drive that state.
   public static func anonymous(
-    bytes: UInt64, maximumAccess access: HostMemoryAccess = [.read, .write],
+    bytes requestedBytes: UInt64, maximumAccess access: HostMemoryAccess = [.read, .write],
     purgeable: Bool = false
   ) throws -> HostMemory {
-    guard validMemoryRange(address: 0, bytes: bytes, requireAddressAlignment: false),
-      access.isValid, !access.isEmpty, bytes <= UInt64(Int.max)
+    guard requestedBytes > 0, access.isValid, !access.isEmpty,
+      let bytes = hostMemoryPageRoundedUp(requestedBytes), bytes <= UInt64(Int.max)
     else { throw HostError("memory entry size", code: KERN_INVALID_ARGUMENT) }
     var size = mach_vm_size_t(bytes)
     var entry: mach_port_t = 0
