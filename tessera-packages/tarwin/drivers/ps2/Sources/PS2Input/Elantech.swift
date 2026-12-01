@@ -191,7 +191,7 @@ struct PS2ElantechDecoder {
     let rawY = Int(bytes[4] & 0x0f) << 8 | Int(bytes[5])
     contacts[id].x = clampedX(rawX)
     contacts[id].y = clampedY(info.yMaximum - rawY)
-    contacts[id].pressure = Int(bytes[1] & 0xf0) | Int(bytes[4] & 0xf0) >> 4
+    contacts[id].pressure = Int(bytes[1] & 0xf0) | (Int(bytes[4] & 0xf0) >> 4)
     contacts[id].width = Int(bytes[0] >> 4) * info.width
     contacts[id].active = true
     return true

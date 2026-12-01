@@ -882,13 +882,11 @@ public final class I8042Controller {
                 // be trusted as the same absolute packet format. Register 7
                 // is rewritten even when it survived sleep: the write is
                 // idempotent and some firmware drops it across power states.
-                if try elantechDetected(port) {
-                  try elantechReset(port, preservingInput: true)
-                  if (try? elantechHardware(port)) == information {
-                    kept = true
-                    try elantechStart(port)
-                    try send(port, [0xf4])
-                  }
+                try elantechReset(port, preservingInput: true)
+                if try elantechDetected(port), (try? elantechHardware(port)) == information {
+                  kept = true
+                  try elantechStart(port)
+                  try send(port, [0xf4])
                 }
               }
             } catch {

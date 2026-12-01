@@ -28,6 +28,7 @@ private final class ElantechChip: PS2PortBackend, PS2Delay, @unchecked Sendable 
   private var lastSliced: UInt8 = 0
   private var customNext = false
   private var customSequence: [UInt8] = []
+  private(set) var commands: [UInt8] = []
   private(set) var registerWrite: [UInt8]?
   private(set) var registerWriteCount = 0
   private(set) var scanning = false
@@ -92,6 +93,7 @@ private final class ElantechChip: PS2PortBackend, PS2Delay, @unchecked Sendable 
   }
 
   private func touchpad(_ value: UInt8) {
+    commands.append(value)
     if let command = expectArgument {
       expectArgument = nil
       answer([0xfa])
@@ -264,7 +266,13 @@ final class ElantechTests: XCTestCase {
     }
     try controller.suspend(wake: []).get()
     let writesBeforeSleep = chip.registerWriteCount
+    let commandsBeforeSleep = chip.commands.count
     XCTAssertEqual(try controller.resume().get(), [])
+    let resumedCommands = chip.commands.dropFirst(commandsBeforeSleep)
+    guard let reset = resumedCommands.firstIndex(of: 0xff),
+      let knock = resumedCommands.firstIndex(of: 0xe6)
+    else { return XCTFail("resume did not reset and redetect the touchpad") }
+    XCTAssertLessThan(reset, knock)
     XCTAssertEqual(controller.devices[.second], .elantechTouchpad(before))
     XCTAssertEqual(chip.registerWrite, [0x00, 0x07, 0x00, 0x01])
     XCTAssertEqual(chip.registerWriteCount, writesBeforeSleep + 1)
