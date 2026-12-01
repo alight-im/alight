@@ -108,3 +108,62 @@ private func withDirectMapMemory(
       directMapBase: directMapBase + 1, physicalBase: 0x2000, physicalEnd: 0x3000,
       atomics: atomics) == nil)
 }
+
+private final class NestedAtomicOperationCounts {
+  var loads = 0
+  var stores = 0
+  var ors = 0
+  var updates = 0
+}
+
+private struct RecordingNestedAtomicOperations: NestedDirectMapAtomicOperations {
+  let counts: NestedAtomicOperationCounts
+  private var operations = NestedKernelAtomicOperations()
+
+  @unsafe func atomicLoad64(directMapAddress: UInt) -> UInt64 {
+    counts.loads += 1
+    return unsafe operations.atomicLoad64(directMapAddress: directMapAddress)
+  }
+
+  @unsafe func atomicStore64(directMapAddress: UInt, value: UInt64) {
+    counts.stores += 1
+    unsafe operations.atomicStore64(directMapAddress: directMapAddress, value: value)
+  }
+
+  @unsafe func atomicOr64(directMapAddress: UInt, bits: UInt64) {
+    counts.ors += 1
+    unsafe operations.atomicOr64(directMapAddress: directMapAddress, bits: bits)
+  }
+
+  @unsafe func atomicUpdate64(directMapAddress: UInt, setBits: UInt64, clearBits: UInt64) {
+    counts.updates += 1
+    unsafe operations.atomicUpdate64(
+      directMapAddress: directMapAddress, setBits: setBits, clearBits: clearBits)
+  }
+}
+
+@Test func nestedDirectMapMemoryUsesAtomicFormsForEveryWordAccess() {
+  let physicalBase = UInt64(0x80_0000)
+  let allocation = UnsafeMutableRawPointer.allocate(byteCount: 4096, alignment: 4096)
+  unsafe allocation.initializeMemory(as: UInt8.self, repeating: 0, count: 4096)
+  defer { unsafe allocation.deallocate() }
+  let counts = NestedAtomicOperationCounts()
+  guard let memory = NestedDirectMapMemory(
+    directMapBase: UInt(bitPattern: allocation),
+    physicalBase: physicalBase,
+    physicalEnd: physicalBase + 4096,
+    atomics: RecordingNestedAtomicOperations(counts: counts))
+  else {
+    Issue.record("valid direct-map memory was refused")
+    return
+  }
+
+  #expect(memory.store64(physicalBase, 0x55))
+  #expect(memory.load64(physicalBase) == 0x55)
+  #expect(memory.atomicOr64(physicalBase, 0x20))
+  #expect(memory.atomicUpdate64(physicalBase, setBits: 0x80, clearBits: 0x40))
+  #expect(counts.loads == 1)
+  #expect(counts.stores == 1)
+  #expect(counts.ors == 1)
+  #expect(counts.updates == 1)
+}
