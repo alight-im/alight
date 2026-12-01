@@ -56,6 +56,8 @@ struct ClosureImageFixture {
   static let roAt = 4096
   static let rwAt = 8192
   static let rwBytes = 256
+  static let importAt = rwAt + 128
+  static let relroBytes = 128
   static let notesAt = 12288
 
   let bytes: [UInt8]
@@ -63,6 +65,11 @@ struct ClosureImageFixture {
 
   static func rwSlot(_ index: UInt64) -> UInt64 {
     base + UInt64(rwAt) + index * 8
+  }
+
+  /// The virtual address of data-import slot `index` in `.tirimport`.
+  static func importSlot(_ index: UInt64) -> UInt64 {
+    base + UInt64(importAt) + 16 + index * 8
   }
 
   init(imports: [(slot: UInt64, module: String, symbol: String)], exports: [String]) throws {
@@ -79,15 +86,15 @@ struct ClosureImageFixture {
     put(64, 32, 8)
     put(64, 52, 2)
     put(56, 54, 2)
-    put(4, 56, 2)
+    put(5, 56, 2)
     func program(_ index: Int, _ type: UInt64, _ flags: UInt64, _ offset: Int, _ size: Int) {
       let at = 64 + index * 56
       put(type, at, 4)
       put(flags, at + 4, 4)
       put(UInt64(offset), at + 8, 8)
-      put(type == 1 ? Self.base + UInt64(offset) : 0, at + 16, 8)
+      put(type == 4 ? 0 : Self.base + UInt64(offset), at + 16, 8)
       put(UInt64(size), at + 32, 8)
-      put(type == 1 ? UInt64(size) : 0, at + 40, 8)
+      put(type == 4 ? 0 : UInt64(size), at + 40, 8)
       put(type == 1 ? 4096 : 4, at + 48, 8)
     }
     // Empty but present exception tables: the x64 profile requires a trap
@@ -101,6 +108,12 @@ struct ClosureImageFixture {
     program(0, 1, 5, 0, Self.textAt + Self.textBytes)
     program(1, 1, 4, Self.roAt, roBytes)
     program(2, 1, 6, Self.rwAt, Self.rwBytes)
+    program(3, 0x6474_e552, 4, Self.importAt, Self.relroBytes)
+    // `.tirimport` is the A.2 header followed by its zeroed data-import slots.
+    put(0, Self.importAt, 4)
+    put(UInt64(imports.count), Self.importAt + 4, 4)
+    put(0, Self.importAt + 8, 4)
+    put(0, Self.importAt + 12, 4)
     for (index, byte) in records.enumerated() { file[Self.roAt + index] = byte }
     put(0, trapAt, 4)
     file[unwindHeaderAt] = 1
@@ -136,7 +149,7 @@ struct ClosureImageFixture {
       .sorted()
     note(5, field("x64.avx2") + [UInt8(features.count), 0] + features.flatMap(field) + [1, 1])
     note(7, [1, 1])
-    program(3, 4, 4, Self.notesAt, file.count - Self.notesAt)
+    program(4, 4, 4, Self.notesAt, file.count - Self.notesAt)
 
     var symbols = [UInt8](repeating: 0, count: 24)
     var strings: [UInt8] = [0]
@@ -156,26 +169,33 @@ struct ClosureImageFixture {
     let stringsAt = file.count
     file += strings
     aligned()
-    let names = Array(
-      "\0.shstrtab\0.dynsym\0.dynstr\0.text\0.data\0.rodata\0.tirload\0.tirtrap\0.eh_frame_hdr\0.eh_frame\0"
-        .utf8)
+    let orderedNames = [
+      ".shstrtab", ".dynsym", ".dynstr", ".text", ".rodata", ".eh_frame_hdr", ".eh_frame",
+      ".tirtrap", ".tirimport", ".data", ".tirload",
+    ]
+    var names: [UInt8] = [0]
+    var nameOffsets: [String: Int] = [:]
+    for name in orderedNames {
+      nameOffsets[name] = names.count
+      names += Array(name.utf8) + [0]
+    }
     let shstrAt = file.count
     file += names
     aligned()
     let tableAt = file.count
-    let sectionCount = 11
+    let sectionCount = 12
     file += [UInt8](repeating: 0, count: 64 * sectionCount)
     put(UInt64(tableAt), 40, 8)
     put(64, 58, 2)
     put(UInt64(sectionCount), 60, 2)
     put(1, 62, 2)
     func writeSection(
-      _ index: Int, _ name: Int, _ type: UInt64, _ flags: UInt64, _ address: UInt64,
+      _ index: Int, _ name: String, _ type: UInt64, _ flags: UInt64, _ address: UInt64,
       _ offset: Int, _ size: Int, link: UInt64 = 0, info: UInt64 = 0, align: UInt64 = 1,
       entry: UInt64 = 0
     ) {
       let at = tableAt + index * 64
-      put(UInt64(name), at, 4)
+      put(UInt64(nameOffsets[name]!), at, 4)
       put(type, at + 4, 4)
       put(flags, at + 8, 8)
       put(address, at + 16, 8)
@@ -186,17 +206,20 @@ struct ClosureImageFixture {
       put(align, at + 48, 8)
       put(entry, at + 56, 8)
     }
-    writeSection(1, 1, 3, 0, 0, shstrAt, names.count)
+    writeSection(1, ".shstrtab", 3, 0, 0, shstrAt, names.count)
     writeSection(
-      2, 11, 11, 0, 0, symbolsAt, symbols.count, link: 3, info: 1, align: 8, entry: 24)
-    writeSection(3, 19, 3, 0, 0, stringsAt, strings.count)
-    writeSection(4, 27, 1, 6, Self.base + UInt64(Self.textAt), Self.textAt, Self.textBytes)
-    writeSection(5, 39, 1, 2, Self.base + UInt64(objectsAt), objectsAt, objectBytes)
-    writeSection(6, 65, 1, 2, Self.base + UInt64(unwindHeaderAt), unwindHeaderAt, 12)
-    writeSection(7, 79, 1, 2, Self.base + UInt64(unwindFrameAt), unwindFrameAt, 4)
-    writeSection(8, 56, 1, 2, Self.base + UInt64(trapAt), trapAt, 4)
-    writeSection(9, 33, 1, 3, Self.base + UInt64(Self.rwAt), Self.rwAt, Self.rwBytes)
-    writeSection(10, 47, 1, 2, Self.base + UInt64(Self.roAt), Self.roAt, records.count)
+      2, ".dynsym", 11, 0, 0, symbolsAt, symbols.count, link: 3, info: 1, align: 8, entry: 24)
+    writeSection(3, ".dynstr", 3, 0, 0, stringsAt, strings.count)
+    writeSection(4, ".text", 1, 6, Self.base + UInt64(Self.textAt), Self.textAt, Self.textBytes)
+    writeSection(5, ".rodata", 1, 2, Self.base + UInt64(objectsAt), objectsAt, objectBytes)
+    writeSection(6, ".eh_frame_hdr", 1, 2, Self.base + UInt64(unwindHeaderAt), unwindHeaderAt, 12)
+    writeSection(7, ".eh_frame", 1, 2, Self.base + UInt64(unwindFrameAt), unwindFrameAt, 4)
+    writeSection(8, ".tirtrap", 1, 2, Self.base + UInt64(trapAt), trapAt, 4)
+    writeSection(
+      9, ".tirimport", 1, 3, Self.base + UInt64(Self.importAt), Self.importAt,
+      16 + imports.count * 8)
+    writeSection(10, ".data", 1, 3, Self.base + UInt64(Self.rwAt), Self.rwAt, 128)
+    writeSection(11, ".tirload", 1, 2, Self.base + UInt64(Self.roAt), Self.roAt, records.count)
 
     // The build identifier is the signing identifier of the image with a
     // zero identifier: hash once with zeros, then patch the note.
@@ -659,7 +682,7 @@ final class ProcessImageClosureLoadTests: XCTestCase {
     guard
       let aaaFixture = try? ClosureImageFixture(imports: [], exports: ["object"]),
       let bbbFixture = try? ClosureImageFixture(
-        imports: [(ClosureImageFixture.rwSlot(0), missingImport ? "absent" : "aaa", "object")],
+        imports: [(ClosureImageFixture.importSlot(0), missingImport ? "absent" : "aaa", "object")],
         exports: ["other"]),
       let aaa = ClosureImage(fixture: aaaFixture, name: "aaa", reservationBytes: reservationBytes),
       let bbb = ClosureImage(fixture: bbbFixture, name: "bbb", reservationBytes: reservationBytes)
