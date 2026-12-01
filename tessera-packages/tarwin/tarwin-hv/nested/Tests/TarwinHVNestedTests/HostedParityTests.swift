@@ -163,16 +163,25 @@ final class HostedParityTests: XCTestCase {
   /// stage-two layout the interpreted side uses.
   private func runHosted(
     _ program: [TVISAInstruction],
+    rawBytes: [(address: UInt64, bytes: [UInt8])] = [],
+    protections: [(address: UInt64, bytes: UInt64, access: HostedGuestAccess)] = [],
+    portIO: Bool = false,
     budget: UInt64 = .max,
     configure: (HostedGuestCPU) -> Void = { _ in }
   ) throws -> Outcome {
     let machine = try XCTUnwrap(HostedMachine(cpuCount: 1, lineCount: 0))
-    let unit = try XCTUnwrap(HostedVirtualizationUnit(machine: machine, nested: false))
+    let unit = try XCTUnwrap(
+      HostedVirtualizationUnit(machine: machine, nested: false, portIO: portIO))
     // Sixteen kibibytes satisfies the host-page alignment of every host.
     let memory = UnsafeMutableRawPointer.allocate(
       byteCount: memorySize, alignment: 16384)
     defer { memory.deallocate() }
     memory.initializeMemory(as: UInt8.self, repeating: 0, count: memorySize)
+    for raw in rawBytes {
+      for (index, byte) in raw.bytes.enumerated() {
+        memory.storeBytes(of: byte, toByteOffset: Int(raw.address) + index, as: UInt8.self)
+      }
+    }
     HostedGuestInstruction.assemble(
       program.map(hostedInstruction), into: memory.advanced(by: Int(codeAddress)))
     let space = unit.makeSpace()
@@ -180,6 +189,12 @@ final class HostedParityTests: XCTestCase {
       space.map(
         0, host: memory, pageCount: Int(mappedLimit) / space.pageBytes,
         access: [.read, .write, .execute]))
+    for protection in protections {
+      XCTAssertTrue(
+        space.protect(
+          protection.address, pageCount: Int(protection.bytes) / space.pageBytes,
+          access: protection.access))
+    }
     let cpu = HostedGuestCPU()
     XCTAssertTrue(cpu.setProgramCounter(codeAddress))
     configure(cpu)
@@ -190,7 +205,8 @@ final class HostedParityTests: XCTestCase {
     for index in 0..<HostedGuestCPU.registerCount {
       registers[index] = try XCTUnwrap(cpu.register(index))
     }
-    let data = (0..<256).map { memory.load(fromByteOffset: Int(dataAddress) + $0, as: UInt8.self) }
+    let data = Array(
+      UnsafeBufferPointer(start: memory.assumingMemoryBound(to: UInt8.self), count: memorySize))
     return Outcome(
       exit: normalized(exit), registers: registers,
       pc: try XCTUnwrap(cpu.programCounter),
@@ -202,17 +218,33 @@ final class HostedParityTests: XCTestCase {
   private func runInterpreted(
     _ program: [TVISAInstruction],
     rawBytes: [(address: UInt64, bytes: [UInt8])] = [],
+    protections: [(address: UInt64, bytes: UInt64, access: HostedGuestAccess)] = [],
+    portIO: Bool = false,
     budget: UInt64 = .max,
     configure: (inout TVISAGuestState) -> Void = { _ in }
   ) -> Outcome {
     let memory = FlatMemory(size: memorySize)
     var stage2 = FlatStage2()
     stage2.map(intermediate: 0, host: 0, length: mappedLimit)
+    for protection in protections {
+      var access = NestedPermissions()
+      if protection.access.contains(.read) { access.insert(.read) }
+      if protection.access.contains(.write) { access.insert(.write) }
+      if protection.access.contains(.execute) { access.insert(.execute) }
+      var page = protection.address
+      let end = protection.address + protection.bytes
+      while page < end {
+        if let entry = stage2.entries[page / stage2.pageBytes] {
+          stage2.entries[page / stage2.pageBytes] = (host: entry.host, permissions: access)
+        }
+        page += stage2.pageBytes
+      }
+    }
     var state = TVISAGuestState()
     state.pc = codeAddress
     configure(&state)
     var hardware = TestHardware()
-    var interpreter = TVISAInterpreter()
+    var interpreter = TVISAInterpreter(hasPortIO: portIO)
     for (index, instruction) in program.enumerated() {
       memory.writeInstruction(codeAddress + UInt64(index * TVISAInstruction.byteCount), instruction)
     }
@@ -223,28 +255,32 @@ final class HostedParityTests: XCTestCase {
       state: &state, memory: bus, hardware: &hardware, instructionBudget: budget)
     var registers = [UInt64](repeating: 0, count: TVISAInstruction.registerCount)
     for index in 0..<TVISAInstruction.registerCount { registers[index] = state.registers[index] }
-    let data = (0..<256).map { memory.bytes[Int(dataAddress) + $0] }
     return Outcome(
       exit: normalized(exit), registers: registers, pc: state.pc,
-      executed: state.executed, data: data)
+      executed: state.executed, data: memory.bytes)
   }
 
   private func compare(
     _ program: [TVISAInstruction],
     rawBytes: [(address: UInt64, bytes: [UInt8])] = [],
+    protections: [(address: UInt64, bytes: UInt64, access: HostedGuestAccess)] = [],
+    portIO: Bool = false,
     budget: UInt64 = .max,
     configureHosted: (HostedGuestCPU) -> Void = { _ in },
     configureNested: (inout TVISAGuestState) -> Void = { _ in },
     file: StaticString = #filePath, line: UInt = #line
   ) throws {
-    let hosted = try runHosted(program, budget: budget, configure: configureHosted)
+    let hosted = try runHosted(
+      program, rawBytes: rawBytes, protections: protections, portIO: portIO,
+      budget: budget, configure: configureHosted)
     let interpreted = runInterpreted(
-      program, rawBytes: rawBytes, budget: budget, configure: configureNested)
+      program, rawBytes: rawBytes, protections: protections, portIO: portIO,
+      budget: budget, configure: configureNested)
     XCTAssertEqual(interpreted.exit, hosted.exit, "exit", file: file, line: line)
     XCTAssertEqual(interpreted.registers, hosted.registers, "registers", file: file, line: line)
     XCTAssertEqual(interpreted.pc, hosted.pc, "program counter", file: file, line: line)
     XCTAssertEqual(interpreted.executed, hosted.executed, "instruction count", file: file, line: line)
-    XCTAssertEqual(interpreted.data, hosted.data, "data memory", file: file, line: line)
+    XCTAssertEqual(interpreted.data, hosted.data, "machine memory", file: file, line: line)
   }
 
   func testScalarMemoryArithmeticAndHypercallAgree() throws {
@@ -385,4 +421,158 @@ final class HostedParityTests: XCTestCase {
     try compare([.reset])
     try compare([.breakpoint])
   }
+
+  /// The machine is whole memory on both sides: a page-crossing load inside
+  /// the mapped region reassembles little-endian bytes across the boundary,
+  /// with the staged initial bytes identical on the hardware and the
+  /// interpreter.
+  func testPageCrossingLoadReassemblesBytesOnBothSides() throws {
+    try compare(
+      [
+        .move(register: 1, value: 0x4FFC),
+        .load(register: 2, base: 1, offset: 0, width: 8),
+        .move(register: 3, value: dataAddress),
+        .store(register: 2, base: 3, offset: 0, width: 8),
+        .hypercall(0),
+      ],
+      rawBytes: [(address: 0x4FFC, bytes: [0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88])])
+  }
+
+  /// A store whose bytes cross into an unmapped page is a fault and writes
+  /// no byte, including the bytes of the mapped first page.
+  func testCrossingStoreIntoUnmappedMemoryWritesNothingOnBothSides() throws {
+    try compare([
+      .move(register: 1, value: 0x5FFFC),
+      .move(register: 2, value: UInt64.max),
+      .store(register: 2, base: 1, offset: 0, width: 8),
+      .hypercall(0),
+    ])
+  }
+
+  func testCrossingLoadIntoUnmappedMemoryFaultsOnBothSides() throws {
+    try compare([
+      .move(register: 1, value: 0x5FFFC),
+      .load(register: 2, base: 1, offset: 0, width: 8),
+      .hypercall(0),
+    ])
+  }
+
+  /// The fault's width, register and stored-value detail is part of the
+  /// exit shape at every access width.
+  func testNarrowFaultShapeAgrees() throws {
+    for width in [1, 2, 4] {
+      try compare([
+        .move(register: 1, value: 0x70000),
+        .move(register: 9, value: 0xABCD),
+        .load(register: 9, base: 1, offset: 0, width: width),
+        .hypercall(0),
+      ])
+      try compare([
+        .move(register: 1, value: 0x70000),
+        .move(register: 9, value: 0xABCD),
+        .store(register: 9, base: 1, offset: 0, width: width),
+        .hypercall(0),
+      ])
+    }
+  }
+
+  func testStoreToReadOnlyMemoryIsAPermissionFaultWritingNothing() throws {
+    try compare(
+      [
+        .move(register: 1, value: dataAddress),
+        .move(register: 2, value: UInt64.max),
+        .store(register: 2, base: 1, offset: 0, width: 8),
+        .hypercall(0),
+      ],
+      protections: [(address: dataAddress, bytes: 0x4000, access: [.read])])
+  }
+
+  func testLoadFromWriteOnlyMemoryIsAPermissionFault() throws {
+    try compare(
+      [
+        .move(register: 1, value: dataAddress),
+        .load(register: 2, base: 1, offset: 0, width: 8),
+        .hypercall(0),
+      ],
+      protections: [(address: dataAddress, bytes: 0x4000, access: [.write])])
+  }
+
+  /// Fetching an instruction from a page without execute permission is the
+  /// execute fault, never a decode of its bytes.
+  func testExecutionFromNonExecutableMemoryIsAnExecuteFault() throws {
+    try compare(
+      [.branch(to: dataAddress)],
+      protections: [(address: dataAddress, bytes: 0x4000, access: [.read, .write])])
+  }
+
+  func testLoadWidthsZeroExtendOnBothSides() throws {
+    try compare(
+      [
+        .move(register: 1, value: dataAddress),
+        .load(register: 2, base: 1, offset: 0, width: 1),
+        .load(register: 3, base: 1, offset: 0, width: 2),
+        .load(register: 4, base: 1, offset: 0, width: 4),
+        .hypercall(0),
+      ],
+      rawBytes: [
+        (address: dataAddress, bytes: [0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF])
+      ])
+  }
+
+  func testUnalignedAccessWithinOnePageAgrees() throws {
+    try compare([
+      .move(register: 1, value: dataAddress),
+      .move(register: 2, value: 0xDEAD_BEEF),
+      .store(register: 2, base: 1, offset: 3, width: 4),
+      .load(register: 3, base: 1, offset: 3, width: 4),
+      .hypercall(0),
+    ])
+  }
+
+  func testWritePortExitMasksTheValueToItsWidth() throws {
+    try compare(
+      [
+        .move(register: 3, value: 0x1FF),
+        .writePort(port: 0x42, register: 3, width: 1),
+      ], portIO: true)
+    try compare(
+      [
+        .move(register: 3, value: 0x1_FFFF),
+        .writePort(port: 0x43, register: 3, width: 2),
+      ], portIO: true)
+    try compare(
+      [
+        .move(register: 3, value: 0x1_FFFF_FFFF),
+        .writePort(port: 0x44, register: 3, width: 4),
+      ], portIO: true)
+  }
+
+  func testReadPortExitShapeAgrees() throws {
+    try compare(
+      [.readPort(port: 0x1234, register: 5, width: 4)],
+      portIO: true)
+  }
+
+  /// Neither implementation offers port instructions on a machine without
+  /// port I/O: they are the undefined-instruction exception, not an exit.
+  func testPortInstructionsAreUndefinedWithoutPortSupport() throws {
+    try compare([.writePort(port: 1, register: 1, width: 4)])
+    try compare([.readPort(port: 1, register: 1, width: 4)])
+  }
+
+  func testAcknowledgeWithoutAnInterruptIsSpuriousOnBothSides() throws {
+    try compare([
+      .acknowledgeInterrupt(register: 4),
+      .hypercall(0),
+    ])
+  }
+
+  func testEndInterruptWithoutAMatchingActiveInterruptIsANoop() throws {
+    try compare([
+      .move(register: 4, value: 77),
+      .endInterrupt(register: 4),
+      .hypercall(0),
+    ])
+  }
 }
+
