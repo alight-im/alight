@@ -36,6 +36,27 @@ import Testing
   #expect(value.wrappingAddRelease(1) == (4, 5))
 }
 
+@Test func kernelAtomicBitwiseAndOrderedOperationsAreExact() {
+  let value32 = KernelAtomicUInt32(0xf0f0_ff00)
+  #expect(value32.bitwiseOrAcqRel(0x0000_00ff) == (0xf0f0_ff00, 0xf0f0_ffff))
+  #expect(value32.bitwiseAndAcqRel(0x0fff_0ff0) == (0xf0f0_ffff, 0x00f0_0ff0))
+  #expect(value32.bitwiseXorAcqRel(0x00ff_00ff) == (0x00f0_0ff0, 0x000f_0f0f))
+  #expect(value32.wrappingSubAcqRel(0x000f_0f10) == (0x000f_0f0f, 0xffff_ffff))
+  #expect(value32.compareExchangeAcqRel(expected: 0xffff_ffff, desired: 3) == (true, 0xffff_ffff))
+  #expect(value32.compareExchangeSeqCst(expected: 4, desired: 5) == (false, 3))
+  #expect(value32.compareExchangeSeqCst(expected: 3, desired: 5) == (true, 3))
+  #expect(value32.loadRelaxed() == 5)
+
+  let value64 = KernelAtomicUInt64(0xf0f0_ff00_0000_0000)
+  #expect(value64.bitwiseOrAcqRel(0x0000_00ff_ffff_ffff) == (0xf0f0_ff00_0000_0000, 0xf0f0_ffff_ffff_ffff))
+  #expect(value64.bitwiseAndAcqRel(0x0fff_0ff0_00ff_00ff) == (0xf0f0_ffff_ffff_ffff, 0x00f0_0ff0_00ff_00ff))
+  #expect(value64.bitwiseXorAcqRel(0x00ff_00ff_0f0f_0f0f) == (0x00f0_0ff0_00ff_00ff, 0x000f_0f0f_0ff0_0ff0))
+  #expect(value64.wrappingSubAcqRel(0x000f_0f0f_0ff0_0ff1) == (0x000f_0f0f_0ff0_0ff0, UInt64.max))
+  #expect(value64.compareExchangeAcqRel(expected: UInt64.max, desired: 3) == (true, UInt64.max))
+  #expect(value64.compareExchangeSeqCst(expected: 3, desired: 5) == (true, 3))
+  #expect(value64.loadRelaxed() == 5)
+}
+
 @Test func kernelAtomicsHaveRawMachineWordLayout() {
   #expect(MemoryLayout<KernelAtomicUInt32>.size == 4)
   #expect(MemoryLayout<KernelAtomicUInt32>.alignment == 4)

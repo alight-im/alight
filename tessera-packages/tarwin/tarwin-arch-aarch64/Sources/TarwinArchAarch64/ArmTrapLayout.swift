@@ -4,6 +4,13 @@ public enum ArmTrapLayout {
   public static let sp = 248, elr = 256, spsr = 264, esr = 272, tpidr = 280
   public static let fpcr = 288, fpsr = 296, vectors = 304
   public static let size = vectors + 32 * 16
+
+  /// Entry-owned metadata inside the assembly's 832-byte frame allocation.
+  /// The vector slot is at 816; FAR_EL2 is preserved at 824 because it is
+  /// synchronous-fault evidence, not architectural state restored by eret.
+  public static let vectorSlotKind = 816
+  public static let faultAddress = 824
+  public static let allocationSize = 832
 }
 
 private func userWordSpan(_ address: UInt64, _ range: Range<UInt64>, _ count: Int) -> Bool {

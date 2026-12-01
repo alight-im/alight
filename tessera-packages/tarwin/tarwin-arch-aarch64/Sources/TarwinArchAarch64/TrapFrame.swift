@@ -44,6 +44,15 @@ public struct ArmTrapFrame: ~Copyable {
   public var exceptionSyndrome: ArmExceptionSyndrome {
     ArmExceptionSyndrome(rawValue: loadWord(ArmTrapLayout.esr))
   }
+
+  /// FAR_EL2 captured at entry. It is present only when this view covers the
+  /// assembly's complete 832-byte trap allocation; a caller that deliberately
+  /// passes just the 816-byte architectural state cannot prove the metadata
+  /// word is in bounds, so absence is explicit rather than a zero invention.
+  public var faultAddress: UInt64? {
+    bytes.count >= ArmTrapLayout.allocationSize ? loadWord(ArmTrapLayout.faultAddress) : nil
+  }
+
   public var userThreadPointer: UInt64 { loadWord(ArmTrapLayout.tpidr) }
   public var floatingPointControl: UInt64 { loadWord(ArmTrapLayout.fpcr) }
   public var floatingPointStatus: UInt64 { loadWord(ArmTrapLayout.fpsr) }

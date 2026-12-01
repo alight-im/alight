@@ -1,0 +1,142 @@
+import TarwinIPC
+import TarwinIPCChannels
+import TarwinObject
+import XCTest
+
+#if canImport(Glibc)
+  import Glibc
+#elseif canImport(Darwin)
+  import Darwin
+#endif
+
+/// §34.2 makes IPC cost a conformance gate and the workspace rules require
+/// every operation to stay constant as history grows. These benchmarks prove
+/// the channel write/read and port reserve/finish/take state machines do not
+/// degrade as operations accrue: the circular queue and the fixed slab reuse
+/// storage, so the last batch of iterations must cost what the first did.
+final class OperationScaleBenchmarkTests: XCTestCase {
+
+  private static func nanoseconds() -> UInt64 {
+    var ts = timespec()
+    clock_gettime(CLOCK_MONOTONIC, &ts)
+    return UInt64(ts.tv_sec) &* 1_000_000_000 &+ UInt64(ts.tv_nsec)
+  }
+
+  private static func checkScale(
+    _ batchTimes: [UInt64], batch: Int, iterations: Int, _ name: String,
+    file: StaticString = #filePath, line: UInt = #line
+  ) {
+    XCTAssertEqual(batchTimes.count, iterations / batch, file: file, line: line)
+    guard let first = batchTimes.first, let last = batchTimes.last else { return }
+    let perOp = Double(last) / Double(batch)
+    print("\(name): \(perOp) ns per operation")
+    print("\(name) batch times (ns per \(batch)): \(batchTimes)")
+    XCTAssertLessThanOrEqual(
+      last, first * 3,
+      "\(name) cost grew from \(first) to \(last) ns per batch over \(iterations) iterations",
+      file: file, line: line)
+    XCTAssertLessThan(
+      perOp, 200_000,
+      "\(name) cost \(perOp) ns exceeds the constant-time bound for the state machine",
+      file: file, line: line)
+  }
+
+  /// One operation is a 64-byte channel message written and read back. The
+  /// circular byte buffer and per-slot grant storage must wrap without any
+  /// cost growth; a scan over consumed messages or bytes would diverge.
+  func testChannelWriteReadCostDoesNotGrowAtScale() {
+    let lengths = UnsafeMutableBufferPointer<ChannelSize>.allocate(capacity: 8)
+    let payload = UnsafeMutableRawBufferPointer.allocate(byteCount: 1024, alignment: 8)
+    let grants = UnsafeMutableBufferPointer<ObjectGrant>.allocate(capacity: 8 * 64)
+    let sendCells = UnsafeMutableBufferPointer<HandleCell>.allocate(capacity: 4)
+    let receiveCells = UnsafeMutableBufferPointer<HandleCell>.allocate(capacity: 4)
+    lengths.initialize(repeating: ChannelSize())
+    defer {
+      lengths.deinitialize()
+      lengths.deallocate()
+      payload.deallocate()
+      grants.deallocate()
+      sendCells.deinitialize()
+      sendCells.deallocate()
+      receiveCells.deinitialize()
+      receiveCells.deallocate()
+    }
+    var src = HandleTable(storage: sendCells, salt: 41)!
+    var dst = HandleTable(storage: receiveCells, salt: 42)!
+    defer {
+      src.drain { _ in XCTFail() }
+      dst.drain { _ in XCTFail() }
+    }
+    var queue = ChannelQueue(lengths: lengths, bytes: payload, grants: grants)!
+    defer { queue.closeReceiver { _ in XCTFail() } }
+
+    let iterations = 4000
+    let batch = 500
+    var batchTimes: [UInt64] = []
+    var failures = 0
+    var message = [UInt8](repeating: 0x33, count: 64)
+    var output = [UInt8](repeating: 0, count: 64)
+    message.withUnsafeBytes { messageBytes in
+      output.withUnsafeMutableBytes { outputBytes in
+        var size = ChannelSize()
+        var start = Self.nanoseconds()
+        for iteration in 0..<iterations {
+          if queue.write(
+            messageBytes, names: UnsafeBufferPointer<UInt64>(start: nil, count: 0),
+            from: &src, invalidate: { _ in failures &+= 1 }, retire: { _ in failures &+= 1 })
+            != .ok
+          { failures &+= 1 }
+          if queue.read(
+            into: outputBytes, names: UnsafeMutableBufferPointer<UInt64>(start: nil, count: 0),
+            to: &dst, size: &size) != .ok
+          { failures &+= 1 }
+          if size.bytes != 64 { failures &+= 1 }
+          if (iteration + 1) % batch == 0 {
+            let end = Self.nanoseconds()
+            batchTimes.append(end - start)
+            start = end
+          }
+        }
+      }
+    }
+    XCTAssertEqual(failures, 0)
+    Self.checkScale(batchTimes, batch: batch, iterations: iterations, "channel write+read")
+  }
+
+  /// One operation is a one-shot completion reserved, finished and taken.
+  /// The slot must recycle through the free list in constant time regardless
+  /// of how many operations the port has already completed.
+  func testPortCompletionCostDoesNotGrowAtScale() {
+    var slab = [PortSlot](repeating: PortSlot(), count: 64)
+    let iterations = 4000
+    let batch = 500
+    var batchTimes: [UInt64] = []
+    var failures = 0
+    slab.withUnsafeMutableBufferPointer { storage in
+      var port = CompletionPort(storage: storage)!
+      var start = Self.nanoseconds()
+      for iteration in 0..<iterations {
+        guard let op = port.reserve(object: 9, key: 1, kind: 2) else {
+          failures &+= 1
+          continue
+        }
+        var packet = PortPacket()
+        packet.result0 = UInt64(iteration)
+        if port.finish(op, at: UInt64(iteration), result: { packet }) != 1 { failures &+= 1 }
+        guard let taken = port.take() else {
+          failures &+= 1
+          continue
+        }
+        if taken.result0 != UInt64(iteration) { failures &+= 1 }
+        if (iteration + 1) % batch == 0 {
+          let end = Self.nanoseconds()
+          batchTimes.append(end - start)
+          start = end
+        }
+      }
+      port.close()
+    }
+    XCTAssertEqual(failures, 0)
+    Self.checkScale(batchTimes, batch: batch, iterations: iterations, "port reserve+finish+take")
+  }
+}

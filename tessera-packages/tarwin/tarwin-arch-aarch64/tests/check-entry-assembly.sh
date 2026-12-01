@@ -23,7 +23,17 @@ for symbol in \
   tarwin_aarch64_sttr8 \
   tarwin_aarch64_tlbi \
   tarwin_aarch64_icc_read_iar1 \
-  tarwin_aarch64_icc_write_sgi1r; do
+  tarwin_aarch64_icc_write_sgi1r \
+  tarwin_aarch64_mmio_load8 \
+  tarwin_aarch64_mmio_load16 \
+  tarwin_aarch64_mmio_load32 \
+  tarwin_aarch64_mmio_load64 \
+  tarwin_aarch64_mmio_store8 \
+  tarwin_aarch64_mmio_store16 \
+  tarwin_aarch64_mmio_store32 \
+  tarwin_aarch64_mmio_store64 \
+  tarwin_aarch64_mmio_order \
+  tarwin_aarch64_mmio_sync; do
   grep -q " $symbol\$" "$defined"
 done
 
@@ -35,5 +45,13 @@ tarwin_kernel_bootstrap
 tarwin_kernel_thread_exit
 EOF
 cmp "$out/expected-undefined" "$undefined"
+
+# The trap dispatcher cannot re-read FAR_EL2 reliably after nested exceptions.
+# The entry itself must capture it into the frame allocation's metadata word.
+llvm-objdump -d "$out/Entry.o" | grep -Eiq 'mrs[[:space:]]+x9,[[:space:]]*far_el2'
+llvm-objdump -d "$out/Entry.o" | grep -Eq 'str[[:space:]]+x9,[[:space:]]*\[sp,[[:space:]]*#0x338\]'
+# Every vector stub starts with the baseline speculation barrier required at
+# the user-to-kernel boundary before model-specific mitigation policy can run.
+test "$(llvm-objdump -d "$out/Entry.o" | grep -cE '[[:space:]]sb$')" -ge 16
 
 echo "aarch64 entry assembly: cross-assembled and link boundary checked"
