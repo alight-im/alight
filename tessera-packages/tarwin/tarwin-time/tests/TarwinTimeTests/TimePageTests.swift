@@ -2,6 +2,16 @@ import TarwinTime
 import Testing
 
 @available(macOS 15, *)
+@Test func timePageSharedAddressFollowsTheUserRangeWidth() {
+  #expect(TimePageReader.address47 == 0x0000_7ff0_0000_0000)
+  #expect(TimePageReader.address56 == 0x00ff_fff0_0000_0000)
+  #expect(TimePageReader.address(userRangeBits: 47) == TimePageReader.address47)
+  #expect(TimePageReader.address(userRangeBits: 56) == TimePageReader.address56)
+  #expect(TimePageReader.address(userRangeBits: 48) == nil)
+  #expect(TimePageReader.address(userRangeBits: 57) == nil)
+}
+
+@available(macOS 15, *)
 @Test func timePageRetriesAcrossPublicationAndSuspend() throws {
   let bytes = UnsafeMutableRawBufferPointer.allocate(byteCount: 4096, alignment: 4096)
   defer { bytes.deallocate() }
