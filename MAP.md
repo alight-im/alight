@@ -133,10 +133,14 @@ Files at the top:
   bytes in the tagged commit.
   Its checkouts, artifact transfers and idempotent publication step retry
   once across transient network loss without weakening the exact-tag and
-  asset-set contract. Publication resumes only into non-draft release state
-  at the same target commit with the prerelease flag implied by the tag;
-  semver-suffixed tags publish as GitHub prereleases, and no workflow
-  concurrency group can replace a pending release dispatch.
+  asset-set contract. Publication atomically creates or verifies the tag
+  ref at the planned commit before creating the release without assets,
+  verifies the release target, prerelease state and automation marker
+  before upload and re-verifies the mutable tag immediately before binaries
+  upload. Publication resumes only into non-draft release state at the same
+  target commit with the prerelease flag implied by the tag and a valid
+  automation marker; semver-suffixed tags publish as GitHub prereleases,
+  and no workflow concurrency group can replace a pending release dispatch.
 - `AGENTS.md`: rules for every agent working here.
 - `README.md`: what is here and how to build it.
 - `RELEASES.md`: the release policy: CI publication gates, Tarwin train
