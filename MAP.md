@@ -115,7 +115,11 @@ Files at the top:
   checkout can resolve it, so unpublished code cannot be compiled into a
   public binary. Remote dependencies and computed local dependency paths are
   refused outright because their bytes are not statically carried by the
-  tagged export.
+  tagged export. Before either reproducibility export is extracted, the
+  automation inspects every committed object in that closure and refuses
+  symbolic links, submodules and other non-regular objects: a link can reach
+  runner state outside the export, and a submodule does not carry its source
+  bytes in the tagged commit.
   Its checkouts, artifact transfers and idempotent publication step retry
   once across transient network loss without weakening the exact-tag and
   asset-set contract. Publication resumes only into non-draft release state
