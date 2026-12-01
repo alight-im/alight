@@ -92,8 +92,9 @@ bytes without holding an image in memory. `pack` refuses incomplete
 `*.partial` objects, non-regular publication entries and directories whose
 `TRAIN-A.MAN` is not one decodable train manifest. Archive, metadata and
 extraction outputs must not already exist: output bytes are written under a
-temporary sibling, synchronized and moved into place only when complete, so
-failure never replaces or exposes a partial artifact.
+temporary sibling and moved into place only when complete, with file
+artifacts synchronized before that rename, so failure never replaces or
+exposes a partial artifact.
 
 
 ## End-to-end archive authentication
