@@ -543,7 +543,7 @@ public func inspectImageExceptionTables(
                   }
                 }
                 pos = personality.next
-              case 0x53, 0x54, 0x42, 0x47:
+              case 0x53, 0x42:
                 break
               default:
                 walking = false
