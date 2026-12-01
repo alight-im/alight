@@ -87,7 +87,9 @@ Files at the top:
   failure rather than passing green as no work. When no smoke package exists,
   detection falls back to every package. `release.yml` makes a tagged binary
   release of one published package on demand, after registered validation,
-  reproducible scratch builds and exact asset verification pass. Planning
+  reproducible scratch builds in scrubbed, deliberately varied environments
+  pinned to the commit's `SOURCE_DATE_EPOCH` and exact asset verification
+  pass. Planning
   resolves every validation filter to a test target or suite type the tagged
   checkout declares, so a renamed or phantom suite fails the plan before any
   build starts. Its plan refuses any local dependency in the release export
