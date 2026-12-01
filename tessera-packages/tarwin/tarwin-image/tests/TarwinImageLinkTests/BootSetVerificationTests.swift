@@ -10,7 +10,7 @@ private let verificationBootConfiguration =
   "{\"flags\":[\"debug\"],\"kernelOptions\":[0,1,4],\"securityVersion\":3,\"slot\":\"A\"}"
 let bootDriverPath = "drivers/nvme"
 
-private func bootSetImage(_ role: ImageRole) throws -> [UInt8] {
+func bootSetImage(_ role: ImageRole) throws -> [UInt8] {
   var link = StaticLink(architecture: .aarch64)
   link.relocatedSlots = 64
   var metadata = KernelImageMetadata.baseline(
@@ -26,7 +26,7 @@ private struct VerificationArchiveBytes: ByteSource {
   func byteAt(_ offset: UInt64) -> UInt8 { bytes[Int(offset)] }
 }
 
-private func kernelOffset(in archive: [UInt8]) -> Int? {
+func kernelOffset(in archive: [UInt8]) -> Int? {
   let member = archive.withUnsafeBytes { raw in
     Array("kernel".utf8).withUnsafeBytes { name in
       findBootMember(
@@ -38,9 +38,10 @@ private func kernelOffset(in archive: [UInt8]) -> Int? {
 }
 
 func verificationBootSet(
-  driver: [UInt8]? = nil, configuration: String = verificationBootConfiguration
+  driver: [UInt8]? = nil, configuration: String = verificationBootConfiguration,
+  kernel kernelOverride: [UInt8]? = nil
 ) throws -> (archive: [UInt8], kernel: [UInt8]) {
-  let kernel = try bootSetImage(.kernel)
+  let kernel = try kernelOverride ?? bootSetImage(.kernel)
   let archive = try packCompleteBootSetArchive(
     [
       BootSetMember(path: "kernel", bytes: kernel),
