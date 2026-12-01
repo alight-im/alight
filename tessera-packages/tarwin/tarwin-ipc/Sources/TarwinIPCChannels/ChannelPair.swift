@@ -1,6 +1,5 @@
 import TarwinABI
 import TarwinObject
-import TarwinSched
 
 public enum ChannelEnd { case a, b }
 
@@ -60,10 +59,10 @@ public struct ChannelPair: ~Copyable {
 
   /// The service owner holds the channel lock across parking the receiver
   /// and publishing its pinned per-thread message area.
-  public func waitForRequest(
-    at end: ChannelEnd, into area: ServiceArea, cpu: inout BootstrapCPU, now: UInt64
+  public func waitForRequest<CPU: DirectSwitchCPU & ~Copyable>(
+    at end: ChannelEnd, into area: ServiceArea, cpu: inout CPU, now: UInt64
   )
-    -> WaitingService?
+    -> WaitingService<CPU>?
   {
     guard let endpoint = waitingEndpoint(at: end), let wait = cpu.waitForService(endpoint, now: now)
     else { return nil }
@@ -72,12 +71,12 @@ public struct ChannelPair: ~Copyable {
 
   /// An older queued message always wins. On nil nothing was sent: continue
   /// through the ordinary channel path, including its handle error semantics.
-  public func directCall(
-    from end: ChannelEnd, waiting: WaitingService,
-    transaction: UInt64, deadline: UInt64, now: UInt64, cpu: inout BootstrapCPU,
+  public func directCall<CPU: DirectSwitchCPU & ~Copyable>(
+    from end: ChannelEnd, waiting: WaitingService<CPU>,
+    transaction: UInt64, deadline: UInt64, now: UInt64, cpu: inout CPU,
     message: ServiceMessage, replyTo area: ServiceArea, sender: inout HandleTable,
     receiver: inout HandleTable, invalidate: (UInt64) -> Void
-  ) -> DirectServiceCall? {
+  ) -> DirectServiceCall<CPU>? {
     guard transaction != 0, deadline == .max || now < deadline, sender.owns(area.table),
       !receiver.owns(area.table),
       let endpoint = waitingEndpoint(at: end == .a ? .b : .a),
@@ -88,7 +87,7 @@ public struct ChannelPair: ~Copyable {
             to: waiting.area, sender: &sender, receiver: &receiver, invalidate: invalidate)
         })
     else { return nil }
-    return DirectServiceCall(
+    return DirectServiceCall<CPU>(
       loan: loan, transaction: transaction, deadline: deadline,
       replyArea: area, serverTable: waiting.area.table)
   }
@@ -115,6 +114,19 @@ public struct ChannelPair: ~Copyable {
       guard table.count == 0, table.freeCount > names.count,
         case .installed(let name) = table.install(b, rights: 1 << 2)
       else { return nil }
+      // Startup installation is kernel-mediated only in its destination: the
+      // Launcher still needs Transfer on every source handle. Preflight the
+      // whole batch after taking the bootstrap slot and before the privileged
+      // move; failure withdraws that slot and leaves no visible handle.
+      for source in names {
+        guard case .found(let pin) = staging.reader.pinWithinEpoch(
+          source, kind: 0, need: TarwinRights.transfer)
+        else {
+          _ = table.close(name, retire: retire)
+          return nil
+        }
+        pin.drop { _ in preconditionFailure("lost locked startup source") }
+      }
       // Preload happens before either end is published: no waiter can exist.
       let result = toB.writeKernel(
         bytes, names: names, from: &staging,

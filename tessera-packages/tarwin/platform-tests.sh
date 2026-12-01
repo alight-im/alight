@@ -22,7 +22,9 @@ if [ -n "${EMBEDDED_SWIFTC:-}" ]; then
         "$bin/swift" build "$@" --target TarwinW1Bootstrap -Xswiftc -wmo \
             -Xswiftc -enable-experimental-feature -Xswiftc Embedded \
             -Xswiftc -enable-experimental-feature -Xswiftc Extern \
-            -Xswiftc -enable-experimental-feature -Xswiftc Volatile
+            -Xswiftc -enable-experimental-feature -Xswiftc Volatile \
+            -Xswiftc -enable-experimental-feature -Xswiftc RawLayout \
+            -Xswiftc -enable-builtin-module
         modules=$("$bin/swift" build "$@" --show-bin-path)/Modules
         for src in "$root/kcore/Sources/KCore" "$root/tarwin-boot/Sources/TarwinBoot" \
             "$root/tarboot/Sources/Tarboot" "$root/tarwin-arch-aarch64/Sources/TarwinArchAarch64" \
@@ -33,6 +35,7 @@ if [ -n "${EMBEDDED_SWIFTC:-}" ]; then
             module=$(basename "$src")
             "$bin/swiftc" -target "$target" -enable-experimental-feature Embedded \
                 -enable-experimental-feature Extern -enable-experimental-feature Volatile \
+                -enable-experimental-feature RawLayout -enable-builtin-module \
                 -no-allocations -wmo -Osize -parse-as-library -module-name "$module" \
                 -I "$modules" -emit-object -o "$dest/$module.o" "$src"/*.swift
         done
