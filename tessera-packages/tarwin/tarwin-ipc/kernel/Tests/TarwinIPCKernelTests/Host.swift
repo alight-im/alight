@@ -495,7 +495,7 @@ final class Host: @unchecked Sendable {
     func ringBackend(_ notifications: KernelPortNotifications<Machine>) -> RingBackend {
       RingBackend(
         observers: UnsafePointer(host.observers), timers: UnsafePointer(host.timers),
-        machine: self, channels: RingRefusedChannels(), calls: RingSumCalls(host: host),
+        channels: RingRefusedChannels(), calls: RingSumCalls(host: host),
         notifications: notifications)
     }
     // The task half of the machine. No channel test kills, stops or exits
