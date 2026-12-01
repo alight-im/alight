@@ -127,4 +127,25 @@ final class PortSubmissionTests: XCTestCase {
     XCTAssertNotEqual(result ?? 0, 0)
     XCTAssertEqual(ports.retained, 1)
   }
+
+  func testAuthenticatedSubmissionCarriesOwnerToPortCancellation() {
+    let queueSlab = QosTestSlotSlab(count: 16)
+    let portSlab = QosTestPortSlab(count: 2)
+    var q = makeQueue(queueSlab)
+    var ports = makePorts(portSlab)
+    var threading = ModelThreading(
+      effective: BlockThreadClass.interactive, ceiling: BlockThreadClass.deadline)
+    let owner = OperationHandle(process: 44, name: 91)!
+
+    let result = BlockQosSubmission.stamped(
+      &q, cmd(0, .background), requested: nil,
+      object: 9, key: 11, owner: owner, port: 7, ports: &ports, threading: &threading)
+    guard let id = result, id != 0 else {
+      XCTFail("authenticated owner submission was refused")
+      return
+    }
+    var token: PortOperation?
+    XCTAssertEqual(ports.port.cancel(owner: owner) { token = $0 }, 1)
+    XCTAssertEqual(q.cancel(port: 7, operation: token!), id)
+  }
 }

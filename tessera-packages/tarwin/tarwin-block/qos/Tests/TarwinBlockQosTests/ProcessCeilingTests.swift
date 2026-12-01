@@ -147,6 +147,56 @@ final class ProcessCeilingTests: XCTestCase {
     XCTAssertNil(threading.threadReport())
   }
 
+  func testTerminatingPublicationUnauthenticatesBeforeTeardown() {
+    let storage = QosCeilingStorage(slotCount: 2, bucketCount: 2)
+    let ceilings = BlockQosProcessCeilings(slots: storage.slots, buckets: storage.buckets)!
+    let context = ModelExecutionContext(
+      report: BlockQosExecutionReport(
+        effectiveClass: BlockThreadClass.interactive, process: 77))
+    var threading = BlockQosProcessThreading(context: context, ceilings: ceilings)
+    XCTAssertTrue(threading.apply(ioCeiling: BlockThreadClass.utility, process: 77))
+    XCTAssertNotNil(threading.threadReport())
+
+    // TA-005's bounded interval: the terminal job standing is published
+    // before process teardown can drain. New mediated client I/O loses its
+    // authentication in that interval instead of continuing to look like
+    // ordinary runnable work under the old ceiling.
+    XCTAssertTrue(threading.apply(
+      ioCeiling: BlockThreadClass.utility, process: 77, terminating: true))
+    XCTAssertNil(threading.threadReport())
+    XCTAssertNil(BlockQosEnforcement.stampedClass(requested: nil, threading: &threading))
+
+    // Terminate is one-way. Even a later nonterminal update of the same
+    // projection cannot reauthenticate it; only the exact teardown removal
+    // erases the level-state generation.
+    XCTAssertTrue(threading.apply(ioCeiling: BlockThreadClass.deadline, process: 77))
+    XCTAssertNil(threading.threadReport())
+    XCTAssertTrue(threading.remove(process: 77))
+
+    // Removal resets the fixed slot completely, so the next generation
+    // admitted into it is ordinary live work rather than inheriting the
+    // condemned bit.
+    XCTAssertTrue(threading.apply(ioCeiling: BlockThreadClass.utility, process: 78))
+    threading.context.report = BlockQosExecutionReport(
+      effectiveClass: BlockThreadClass.interactive, process: 78)
+    XCTAssertEqual(threading.threadReport()?.ioCeiling, BlockThreadClass.utility)
+  }
+
+  func testTerminalFirstPublicationIsRetainedForExactRemoval() {
+    let storage = QosCeilingStorage(slotCount: 1, bucketCount: 1)
+    var ceilings = BlockQosProcessCeilings(slots: storage.slots, buckets: storage.buckets)!
+    XCTAssertTrue(ceilings.apply(
+      ioCeiling: BlockThreadClass.interactive, process: 91, terminating: true))
+
+    // A collapsed lifecycle delivery may first see a process already
+    // condemned. That projection authenticates no ceiling, but it still
+    // occupies exactly one level-state record until teardown removal.
+    XCTAssertNil(ceilings.ceiling(forProcess: 91))
+    XCTAssertEqual(ceilings.count, 1)
+    XCTAssertTrue(ceilings.remove(process: 91))
+    XCTAssertEqual(ceilings.count, 0)
+  }
+
   func testProjectionReachedSchedulerEnforcementEndToEnd() {
     let storage = QosCeilingStorage(slotCount: 2, bucketCount: 2)
     let ceilings = BlockQosProcessCeilings(slots: storage.slots, buckets: storage.buckets)!
