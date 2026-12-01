@@ -229,4 +229,30 @@ struct DatabaseMigratorTests {
     #expect(try await Self.value("kept", in: database) == "before")
     try await database.close()
   }
+
+  @Test("two restores displace the databases they replace into separate directories")
+  func restoresUseSeparateDisplacedDirectories() async throws {
+    let fixture = Fixture()
+    defer { fixture.remove() }
+    let migrator = try fixture.migrator([])
+    let firstCheckpoint = fixture.checkpoints.appending(path: "first-checkpoint")
+    let secondCheckpoint = fixture.checkpoints.appending(path: "second-checkpoint")
+
+    let first = try Database(directory: fixture.directory)
+    try await Self.put("state", "first", in: first)
+    try await first.close()
+    try migrator.checkpoint(into: firstCheckpoint)
+    let second = try Database(directory: fixture.directory)
+    try await Self.put("state", "second", in: second)
+    try await second.close()
+    try migrator.checkpoint(into: secondCheckpoint)
+
+    try await migrator.restore(firstCheckpoint) { _ in }
+    try await migrator.restore(secondCheckpoint) { _ in }
+
+    let displaced = try FileManager.default.contentsOfDirectory(atPath: fixture.checkpoints.path)
+      .filter { $0.contains("-displaced-") }
+    #expect(displaced.count == 2)
+    #expect(Set(displaced).count == 2)
+  }
 }
