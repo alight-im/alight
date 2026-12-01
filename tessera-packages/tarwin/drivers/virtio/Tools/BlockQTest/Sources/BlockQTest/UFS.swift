@@ -86,7 +86,7 @@ func testUFS(binary: String, disk: URL, translated: Bool) throws {
     }
     try q.require(
       disk.limits.capacity == 256 && disk.limits.blockBytes == 4096, "Bad UFS unit geometry")
-    let channel = BlockChannel(capacity: disk.limits.capacity, blockBytes: disk.limits.blockBytes)
+    let channel = BlockChannel(limits: disk.limits)
     let table: UInt64 = 0x110000
     let spans: [(UInt64, Int)] = [(0x124ffc, 4), (0x120008, 2048), (0x12a2a0, 2044)]
     for (epoch, addr, writable) in [

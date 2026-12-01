@@ -152,7 +152,8 @@ func enumerateQ35(_ q: QTest) throws -> [RegistryNode] {
       location: location(p), parent: p.parent < 0 ? nil : location(functions[p.parent]),
       stable: StableDeviceID(high: 1, low: UInt64(p.bus << 8 | p.device << 3 | p.functionNumber)),
       identity: UInt64(p.identity), deviceClass: p.classRevision >> 8,
-      group: nil, mmio: [], wiredInterrupts: 0, powerStates: 0, wakeCapable: false)
+      group: UInt64(p.bus << 8 | p.device << 3 | p.functionNumber) + 1, mmio: [],
+      wiredInterrupts: 0, powerStates: DevicePowerState.d0.bit, wakeCapable: false)
   }
   var r = HardwareRegistry(limit: 4096)!
   var provider = InventoryOnly()

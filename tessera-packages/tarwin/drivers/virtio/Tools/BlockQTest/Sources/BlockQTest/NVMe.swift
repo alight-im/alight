@@ -63,7 +63,7 @@ func testNVMe(binary: String, disk: URL, translated: Bool, discard: Bool = false
     try q.require(
       dev.limits.capacity == 2048 && dev.limits.blockBytes == 512 && dev.limits.zero,
       "Missing expected namespace geometry or Write Zeroes support")
-    let channel = BlockChannel(capacity: dev.limits.capacity, blockBytes: dev.limits.blockBytes)
+    let channel = BlockChannel(limits: dev.limits)
     if let volume, let dma {
       try volume.run(q, controller: &dev, dma: dma, channel: channel)
       try dev.shutdown(timeoutNs: 2_000_000_000)
