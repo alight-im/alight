@@ -2,8 +2,9 @@
 # Exercise the rv64 system-call boundary contract through the real entry
 # object on a hart with Zicfilp and Zicfiss: four consecutive user ecalls
 # with a complete integer evidence file each, the composition's fold,
-# complement and unknown-selector answers returning through frame a0, and
-# exact floating-point and vector state preservation across every crossing.
+# complement and unknown-selector answers returning through frame a0...a3 as
+# status, detail and both value words, and exact floating-point and vector
+# state preservation across every crossing.
 set -eu
 
 here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
@@ -73,4 +74,4 @@ if grep -Fq 'RV64-SYSCALL-ENTRY-FAIL' "$out/qemu.log"; then
   exit 1
 fi
 
-echo "rv64 syscall entry: four-call boundary contract, argument capture, result return and exact state preservation passed"
+echo "rv64 syscall entry: four-call boundary contract, argument capture, four-register result return and exact state preservation passed"

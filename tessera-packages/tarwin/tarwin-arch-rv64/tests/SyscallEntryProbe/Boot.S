@@ -7,13 +7,14 @@
  * convention of Tarwin's syscall interface:
  *
  *   - a7 is the call selector and a0...a6 the seven register input words,
- *     captured bit-exact
- *     in the supervisor trap frame on every one of four consecutive calls;
- *   - the composition's result written into the frame reaches user a0
- *     exactly (an argument fold, a bitwise complement and the error result
- *     of an unknown selector), while every other integer register, the
- *     floating-point file and control state and the complete vector state
- *     survive each boundary crossing unchanged;
+ *     captured bit-exact in the supervisor trap frame on every one of four
+ *     consecutive calls;
+ *   - the composition's four architectural result words written into the
+ *     frame reach user a0...a3 exactly (status, detail and both values for
+ *     an argument fold, a bitwise complement and the error result of an
+ *     unknown selector), while every integer register not used for results,
+ *     the floating-point file and control state and the complete vector
+ *     state survive each boundary crossing unchanged;
  *   - the kernel-side dispatcher may destroy every integer and scalar FP
  *     register it owns between capture and return, on every call;
  *   - sepc completion, the user shadow-stack pointer, tp/sscratch discipline
@@ -74,14 +75,18 @@
 .equ PERCPU_SPECULATION, 88
 
 /* Probe-owned calling convention: a7 selects, a0...a6 carry the seven input
- * words of Tarwin section 10.2's rv64 register capacity, and a0 carries the
- * composition's result back. FOLD sums the seven input words and the fixed bias;
- * COMPLEMENT inverts a0; any other selector is the unknown-call error path.
+ * words of Tarwin section 10.2's rv64 register capacity, and a0...a3 carry
+ * status, detail and both value words back. FOLD sums the seven input words
+ * and the fixed bias into value zero and complements that sum into value one;
+ * COMPLEMENT inverts input a0 and a1 into the two values; any other selector
+ * is the unknown-call error path. Success status is zero.
  */
 .equ PROBE_CALL_FOLD, 1
 .equ PROBE_CALL_COMPLEMENT, 2
 .equ PROBE_CALL_UNKNOWN, 0x7777
 .equ PROBE_FOLD_BIAS, 0x5151
+.equ PROBE_FOLD_DETAIL, 0x514f4c44
+.equ PROBE_COMPLEMENT_DETAIL, 0x434f4d50
 .equ USER_PASS_CALL, 0x5454
 .equ USER_FAIL_CALL, 0x5555
 
@@ -213,14 +218,21 @@
 .endm
 
 /* Verify the captured image against its evidence entry in every slot but
-   a0, which must carry the composition's result. The scratch clobber is
-   harmless: the next call reloads the complete file from its own entry. */
+   a0...a3, which must carry the composition's four result words. The scratch
+   clobber is harmless: the next call reloads the complete file from its own
+   entry. */
 .macro VERIFY_IMAGE entry
     la t0, \entry
     li t1, 0
     li t2, 248
 1:
     li t3, 72
+    beq t1, t3, 2f
+    li t3, 80
+    beq t1, t3, 2f
+    li t3, 88
+    beq t1, t3, 2f
+    li t3, 96
     beq t1, t3, 2f
     add t3, t0, t1
     ld t4, 0(t3)
@@ -230,14 +242,23 @@
 2:
     addi t1, t1, 8
     bne t1, t2, 1b
+    la t3, expected_results
     ld t4, 72(sp)
-    la t3, expected_result
     ld t5, 0(t3)
+    bne t4, t5, user_verify_failed
+    ld t4, 80(sp)
+    ld t5, 8(t3)
+    bne t4, t5, user_verify_failed
+    ld t4, 88(sp)
+    ld t5, 16(t3)
+    bne t4, t5, user_verify_failed
+    ld t4, 96(sp)
+    ld t5, 24(t3)
     bne t4, t5, user_verify_failed
 .endm
 
-/* The fold the composition performs, computed user-side from the same
-   evidence words so no expectation is ever copied by hand. */
+/* The successful fold the composition performs, computed user-side from
+   the same evidence words so no varying expectation is ever copied by hand. */
 .macro EXPECT_FOLD entry
     la t6, \entry
     ld t0, 72(t6)
@@ -255,16 +276,40 @@
     add t0, t0, t1
     li t1, PROBE_FOLD_BIAS
     add t0, t0, t1
-    la t6, expected_result
-    sd t0, 0(t6)
+    la t6, expected_results
+    sd zero, 0(t6)
+    li t1, PROBE_FOLD_DETAIL
+    sd t1, 8(t6)
+    sd t0, 16(t6)
+    not t0, t0
+    sd t0, 24(t6)
 .endm
 
 .macro EXPECT_COMPLEMENT entry
     la t6, \entry
     ld t0, 72(t6)
     not t0, t0
-    la t6, expected_result
+    ld t1, 80(t6)
+    not t1, t1
+    la t6, expected_results
+    sd zero, 0(t6)
+    li t2, PROBE_COMPLEMENT_DETAIL
+    sd t2, 8(t6)
+    sd t0, 16(t6)
+    sd t1, 24(t6)
+.endm
+
+.macro EXPECT_ERROR
+    la t6, error_result_values
+    ld t0, 0(t6)
+    ld t1, 8(t6)
+    ld t2, 16(t6)
+    ld t3, 24(t6)
+    la t6, expected_results
     sd t0, 0(t6)
+    sd t1, 8(t6)
+    sd t2, 16(t6)
+    sd t3, 24(t6)
 .endm
 
 .section .text.boot,"ax",@progbits
@@ -379,10 +424,7 @@ user_code:
     VERIFY_IMAGE evidence_call1
 
     /* Call three: an unknown selector takes the composition's error path. */
-    la t6, error_result_value
-    ld t0, 0(t6)
-    la t6, expected_result
-    sd t0, 0(t6)
+    EXPECT_ERROR
     LOAD_EVIDENCE evidence_call2
     ecall
     CAPTURE_IMAGE
@@ -536,17 +578,23 @@ tarwin_rv64_exception_dispatch:
     addi t1, t1, 8
     bne t1, t2, 1b
 
-    /* Answer through frame a0 by selector. */
+    /* Answer through frame a0...a3 by selector. */
     ld t0, FRAME_A7(a0)
     li t1, PROBE_CALL_FOLD
     beq t0, t1, answer_fold
     li t1, PROBE_CALL_COMPLEMENT
     beq t0, t1, answer_complement
 
-    /* Unknown selectors take the composition's error path unchanged. */
-    la t1, error_result_value
+    /* Unknown selectors take the composition's four-word error answer. */
+    la t1, error_result_values
     ld t0, 0(t1)
     sd t0, FRAME_A0(a0)
+    ld t0, 8(t1)
+    sd t0, FRAME_A1(a0)
+    ld t0, 16(t1)
+    sd t0, FRAME_A2(a0)
+    ld t0, 24(t1)
+    sd t0, FRAME_A3(a0)
     j complete_call
 
 .balign 4
@@ -566,14 +614,25 @@ answer_fold:
     add t0, t0, t1
     li t1, PROBE_FOLD_BIAS
     add t0, t0, t1
-    sd t0, FRAME_A0(a0)
+    sd zero, FRAME_A0(a0)
+    li t1, PROBE_FOLD_DETAIL
+    sd t1, FRAME_A1(a0)
+    sd t0, FRAME_A2(a0)
+    not t0, t0
+    sd t0, FRAME_A3(a0)
     j complete_call
 
 .balign 4
 answer_complement:
     ld t0, FRAME_A0(a0)
     not t0, t0
-    sd t0, FRAME_A0(a0)
+    ld t1, FRAME_A1(a0)
+    not t1, t1
+    sd zero, FRAME_A0(a0)
+    li t2, PROBE_COMPLEMENT_DETAIL
+    sd t2, FRAME_A1(a0)
+    sd t0, FRAME_A2(a0)
+    sd t1, FRAME_A3(a0)
 
 .balign 4
 complete_call:
@@ -655,9 +714,14 @@ pass_message: .asciz "RV64-SYSCALL-ENTRY-EXACT\n"
 failure_message: .asciz "RV64-SYSCALL-ENTRY-FAIL user state or result\n"
 trap_fail_message: .asciz "RV64-SYSCALL-ENTRY-FAIL trap frame\n"
 
-/* The composition's fixed error answer for a selector it does not know. */
+/* The composition's fixed four-word error answer for a selector it does
+   not know: status, detail and both value words. */
 .balign 8
-error_result_value: .quad 0x0badc0de0badc0de
+error_result_values:
+    .quad 0x0badc0de0badc0de
+    .quad 0x0badde7a11
+    .quad 0x0badc0de0001
+    .quad 0x0badc0de0002
 
 /* Four evidence entries in register order ra, sp, gp, tp, t0...t2, s0, s1,
    a0...a7, s2...s11, t3...t6. sp is the constant user base; a7 carries each
@@ -728,7 +792,7 @@ boot_block: .quad 0x5442494254424954
 .section .data,"aw",@progbits
 .balign 8
 call_count: .quad 0
-expected_result: .quad 0
+expected_results: .quad 0, 0, 0, 0
 
 .section .bss
 .balign 16
