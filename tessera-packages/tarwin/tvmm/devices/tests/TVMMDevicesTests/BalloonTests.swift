@@ -4,14 +4,30 @@ import XCTest
 private final class BalloonBackend: VirtioBalloonBackend, @unchecked Sendable {
   var inflated: [[UInt32]] = []
   var deflated: [[UInt32]] = []
+  var inflateAttempts: [[UInt32]] = []
+  var deflateAttempts: [[UInt32]] = []
+  var inflateAnswers: [VirtioBalloonMemoryAnswer] = []
+  var deflateAnswers: [VirtioBalloonMemoryAnswer] = []
   var statistics: [[VirtioBalloonStatistic]] = []
   var begun: [UInt32] = []
   var hinted: [(UInt32, [VirtioBalloonPageExtent])] = []
   var stops = 0
   var reported: [([VirtioBalloonPageExtent], UInt32?)] = []
+  var reportAttempts: [([VirtioBalloonPageExtent], UInt32?)] = []
+  var reportAnswers: [VirtioBalloonMemoryAnswer] = []
 
-  func inflateBalloon(pages: [UInt32]) { inflated.append(pages) }
-  func deflateBalloon(pages: [UInt32]) { deflated.append(pages) }
+  func inflateBalloon(pages: [UInt32]) -> VirtioBalloonMemoryAnswer {
+    inflateAttempts.append(pages)
+    let answer = inflateAnswers.isEmpty ? .completed : inflateAnswers.removeFirst()
+    if answer == .completed { inflated.append(pages) }
+    return answer
+  }
+  func deflateBalloon(pages: [UInt32]) -> VirtioBalloonMemoryAnswer {
+    deflateAttempts.append(pages)
+    let answer = deflateAnswers.isEmpty ? .completed : deflateAnswers.removeFirst()
+    if answer == .completed { deflated.append(pages) }
+    return answer
+  }
   func consumeBalloonStatistics(_ statistics: [VirtioBalloonStatistic]) {
     self.statistics.append(statistics)
   }
@@ -20,8 +36,13 @@ private final class BalloonBackend: VirtioBalloonBackend, @unchecked Sendable {
     hinted.append((commandID, extents))
   }
   func stopFreePageHinting() { stops += 1 }
-  func reportFreePages(_ extents: [VirtioBalloonPageExtent], poisonValue: UInt32?) {
-    reported.append((extents, poisonValue))
+  func reportFreePages(
+    _ extents: [VirtioBalloonPageExtent], poisonValue: UInt32?
+  ) -> VirtioBalloonMemoryAnswer {
+    reportAttempts.append((extents, poisonValue))
+    let answer = reportAnswers.isEmpty ? .completed : reportAnswers.removeFirst()
+    if answer == .completed { reported.append((extents, poisonValue)) }
+    return answer
   }
 }
 
@@ -75,17 +96,125 @@ final class BalloonTests: XCTestCase {
     let backend = BalloonBackend()
     var device = try device()
     try publishReadable(memory, layout: layout, bytes: bytesLE32(0x100) + bytesLE32(0x202))
-    _ = try XCTUnwrap(
-      device.processInflateOrDeflate(.inflate, layout: layout, memory: memory, backend: backend))
+    XCTAssertEqual(
+      try device.processInflateOrDeflate(.inflate, layout: layout, memory: memory, backend: backend),
+      .completed(interrupt: true))
     XCTAssertEqual(backend.inflated, [[0x100, 0x202]])
     XCTAssertEqual(try memory.readUInt32(at: layout.usedRingAddress(0) + 4), 0)
 
     try memory.writeBytes(at: 0x1000, bytes: [UInt8](repeating: 0, count: 64))
     try publishReadable(memory, layout: layout, bytes: bytesLE32(0x100))
     try memory.writeUInt16(at: layout.availableIndexAddress, value: 2)
-    _ = try XCTUnwrap(
-      device.processInflateOrDeflate(.deflate, layout: layout, memory: memory, backend: backend))
+    XCTAssertEqual(
+      try device.processInflateOrDeflate(.deflate, layout: layout, memory: memory, backend: backend),
+      .completed(interrupt: true))
     XCTAssertEqual(backend.deflated, [[0x100]])
+  }
+
+  func testInflateWaitRetainsExactPagesAheadOfYoungerWork() throws {
+    let memory = ByteMemory(size: 0x8000)
+    let layout = layout()
+    let backend = BalloonBackend()
+    var device = try device()
+    let first = bytesLE32(0x100) + bytesLE32(0x202)
+    let second = bytesLE32(0x303)
+    try memory.writeBytes(at: 0x4000, bytes: first)
+    try memory.writeBytes(at: 0x4100, bytes: second)
+    try descriptor(memory, index: 0, address: 0x4000, length: UInt32(first.count), flags: 0)
+    try descriptor(memory, index: 1, address: 0x4100, length: UInt32(second.count), flags: 0)
+    try memory.writeUInt16(at: layout.availableRingAddress(0), value: 0)
+    try memory.writeUInt16(at: layout.availableRingAddress(1), value: 1)
+    try memory.writeUInt16(at: layout.availableIndexAddress, value: 2)
+
+    backend.inflateAnswers = [.wait]
+    XCTAssertEqual(
+      try device.processInflateOrDeflate(.inflate, layout: layout, memory: memory, backend: backend),
+      .waiting)
+    XCTAssertEqual(backend.inflateAttempts, [[0x100, 0x202]])
+    XCTAssertTrue(backend.inflated.isEmpty)
+    XCTAssertEqual(try memory.readUInt16(at: layout.usedIndexAddress), 0)
+
+    // Even if the driver wrongly mutates the still-uncompleted command, the
+    // retry is the exact ownership batch the memory service already refused.
+    try memory.writeBytes(at: 0x4000, bytes: bytesLE32(0xffff) + bytesLE32(0xffff))
+    XCTAssertEqual(
+      try device.processInflateOrDeflate(.inflate, layout: layout, memory: memory, backend: backend),
+      .completed(interrupt: true))
+    XCTAssertEqual(backend.inflateAttempts, [[0x100, 0x202], [0x100, 0x202]])
+    XCTAssertEqual(backend.inflated, [[0x100, 0x202]])
+
+    XCTAssertEqual(
+      try device.processInflateOrDeflate(.inflate, layout: layout, memory: memory, backend: backend),
+      .completed(interrupt: true))
+    XCTAssertEqual(backend.inflated, [[0x100, 0x202], [0x303]])
+    XCTAssertEqual(try memory.readUInt16(at: layout.usedIndexAddress), 2)
+  }
+
+  func testDeflateWaitRetriesTheExactRetainedPages() throws {
+    let memory = ByteMemory(size: 0x8000)
+    let layout = layout()
+    let backend = BalloonBackend()
+    var device = try device()
+    try publishReadable(memory, layout: layout, bytes: bytesLE32(0x100) + bytesLE32(0x202))
+    backend.deflateAnswers = [.wait, .wait]
+
+    XCTAssertEqual(
+      try device.processInflateOrDeflate(.deflate, layout: layout, memory: memory, backend: backend),
+      .waiting)
+    try memory.writeBytes(at: 0x4000, bytes: bytesLE32(0xffff) + bytesLE32(0xffff))
+    XCTAssertEqual(
+      try device.processInflateOrDeflate(.deflate, layout: layout, memory: memory, backend: backend),
+      .waiting)
+    XCTAssertEqual(
+      try device.processInflateOrDeflate(.deflate, layout: layout, memory: memory, backend: backend),
+      .completed(interrupt: true))
+
+    XCTAssertEqual(backend.deflateAttempts, [
+      [0x100, 0x202], [0x100, 0x202], [0x100, 0x202],
+    ])
+    XCTAssertEqual(backend.deflated, [[0x100, 0x202]])
+    XCTAssertEqual(try memory.readUInt16(at: layout.usedIndexAddress), 1)
+  }
+
+  func testInflateResetCancelsRetainedMemoryTransfer() throws {
+    let memory = ByteMemory(size: 0x8000)
+    let layout = layout()
+    let backend = BalloonBackend()
+    var device = try device()
+    try publishReadable(memory, layout: layout, bytes: bytesLE32(0x100))
+    backend.inflateAnswers = [.wait]
+
+    XCTAssertEqual(
+      try device.processInflateOrDeflate(.inflate, layout: layout, memory: memory, backend: backend),
+      .waiting)
+    try device.writeStatus(0)
+
+    XCTAssertEqual(backend.inflateAttempts, [[0x100]])
+    XCTAssertTrue(backend.inflated.isEmpty)
+    XCTAssertEqual(try memory.readUInt16(at: layout.usedIndexAddress), 0)
+    XCTAssertEqual(device.inflateQueue.nextAvailableIndex, 0)
+  }
+
+  func testMalformedInflateBreaksQueueUntilReset() throws {
+    let memory = ByteMemory(size: 0x8000)
+    let layout = layout()
+    let backend = BalloonBackend()
+    var device = try device()
+    try publishReadable(memory, layout: layout, bytes: [1, 2, 3])
+
+    XCTAssertThrowsError(
+      try device.processInflateOrDeflate(.inflate, layout: layout, memory: memory, backend: backend)
+    ) { error in
+      XCTAssertEqual(error as? VirtioBalloonDeviceError, .pageArrayLengthInvalid)
+    }
+    XCTAssertTrue(device.inflateQueue.broken)
+    XCTAssertThrowsError(
+      try device.processInflateOrDeflate(.inflate, layout: layout, memory: memory, backend: backend)
+    ) { error in
+      XCTAssertEqual(error as? SplitVirtqueueError, .descriptorLoop)
+    }
+    try device.writeStatus(0)
+    XCTAssertFalse(device.inflateQueue.broken)
   }
 
   func testStatisticsPreserveWireOrderAndUnknownTags() throws {
@@ -140,10 +269,50 @@ final class BalloonTests: XCTestCase {
     try descriptor(memory, index: 0, address: 0x6000, length: 8192, flags: 2)
     try memory.writeUInt16(at: layout.availableRingAddress(0), value: 0)
     try memory.writeUInt16(at: layout.availableIndexAddress, value: 1)
-    _ = try XCTUnwrap(device.processFreePageReporting(layout: layout, memory: memory, backend: backend))
+    XCTAssertEqual(
+      try device.processFreePageReporting(layout: layout, memory: memory, backend: backend),
+      .completed(interrupt: true))
     XCTAssertEqual(backend.reported.count, 1)
     XCTAssertEqual(backend.reported[0].0, [VirtioBalloonPageExtent(address: 0x6000, length: 8192)])
     XCTAssertEqual(backend.reported[0].1, 0xaa, "poison_val cannot change after DRIVER_OK")
+  }
+
+  func testReportingWaitRetainsExactExtentsAheadOfYoungerWork() throws {
+    let memory = ByteMemory(size: 0xa000)
+    let layout = layout()
+    let backend = BalloonBackend()
+    var device = try device()
+    try descriptor(memory, index: 0, address: 0x6000, length: 4096, flags: 2)
+    try descriptor(memory, index: 1, address: 0x7000, length: 8192, flags: 2)
+    try memory.writeUInt16(at: layout.availableRingAddress(0), value: 0)
+    try memory.writeUInt16(at: layout.availableRingAddress(1), value: 1)
+    try memory.writeUInt16(at: layout.availableIndexAddress, value: 2)
+
+    backend.reportAnswers = [.wait]
+    XCTAssertEqual(
+      try device.processFreePageReporting(layout: layout, memory: memory, backend: backend),
+      .waiting)
+    XCTAssertEqual(backend.reportAttempts.count, 1)
+    XCTAssertTrue(backend.reported.isEmpty)
+    XCTAssertEqual(try memory.readUInt16(at: layout.usedIndexAddress), 0)
+
+    // The descriptor chain is uncompleted guest memory while the report
+    // waits. Mutating it cannot replace the extents of the retained report.
+    try descriptor(memory, index: 0, address: 0x9000, length: 4096, flags: 2)
+    XCTAssertEqual(
+      try device.processFreePageReporting(layout: layout, memory: memory, backend: backend),
+      .completed(interrupt: true))
+    XCTAssertEqual(backend.reportAttempts.count, 2)
+    XCTAssertEqual(backend.reported.count, 1)
+    XCTAssertEqual(backend.reported[0].0, [VirtioBalloonPageExtent(address: 0x6000, length: 4096)])
+    XCTAssertEqual(backend.reported[0].1, 0xaa)
+
+    XCTAssertEqual(
+      try device.processFreePageReporting(layout: layout, memory: memory, backend: backend),
+      .completed(interrupt: true))
+    XCTAssertEqual(backend.reported.count, 2)
+    XCTAssertEqual(backend.reported[1].0, [VirtioBalloonPageExtent(address: 0x7000, length: 8192)])
+    XCTAssertEqual(try memory.readUInt16(at: layout.usedIndexAddress), 2)
   }
 
   func testTargetChangeIsConfigurationChangeAndActualIsDriverWritable() throws {
