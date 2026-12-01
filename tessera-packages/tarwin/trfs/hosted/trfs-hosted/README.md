@@ -25,6 +25,13 @@ public API.
   TRFS's advisory discards, including
   the once-a-boot swap-extent discard, reach the file-backed block device
   rather than stopping at the media adapter.
+  `HostedBlockSectorMedia` exposes the same image as 4096-byte sectors for
+  removable storage: `SectorVolumeMedia` turns those sectors into the
+  byte-range medium FAT and exFAT mount, including exact partial-sector
+  merges and the hosted full-sync flush. `HostedRemovableServer.fat` and
+  `.exFat` mount such an image before constructing its A.5 ring server;
+  malformed media constructs no server rather than answering a request from
+  a partial mount.
 - `TarwinHostFolder`: a Mac folder the user picked, served as an A.5
   (`TarwinFsWire`) volume. `HostFolderGrant` keeps the picker's
   security-scoped bookmark; `HostFolderVolume` walks every path from the
