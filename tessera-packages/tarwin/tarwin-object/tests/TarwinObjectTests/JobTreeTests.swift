@@ -220,6 +220,99 @@ final class JobTreeTests: XCTestCase {
     }
   }
 
+  func testKoidIndexesSurviveLargeInsertionRemovalAndReuse() {
+    let jobCount = 1200
+    let memberCount = 900
+    let jobs = UnsafeMutableBufferPointer<JobNode>.allocate(capacity: jobCount)
+    let members = UnsafeMutableBufferPointer<JobMember>.allocate(capacity: memberCount)
+    jobs.initialize(repeating: JobNode())
+    members.initialize(repeating: JobMember())
+    defer {
+      jobs.deinitialize()
+      members.deinitialize()
+      jobs.deallocate()
+      members.deallocate()
+    }
+    let source = KoidSource()
+    let rootObject = ObjectHeader(source: source, ownerJob: 0, kind: TarwinKind.job, maximumRights: 0)!
+    var wide = ceiling
+    wide.processes = 4096
+    let tree = JobTree(jobs: jobs, members: members, root: rootObject, limits: wide)!
+
+    var liveJobs: [JobKey] = []
+    for _ in 1..<jobCount {
+      let object = ObjectHeader(
+        source: source, ownerJob: tree.root.id, kind: TarwinKind.job, maximumRights: 0)!
+      guard let key = tree.create(object, under: tree.root, policy: wide) else {
+        return XCTFail("job index population stopped early")
+      }
+      liveJobs.append(key)
+    }
+    for key in liveJobs {
+      XCTAssertEqual(tree.key(ofKoid: key.id), key)
+    }
+
+    // Remove in an order uncorrelated with insertion order. The treap must
+    // rotate every shape back to a leaf without losing unrelated keys.
+    var removedJobs: [JobKey] = []
+    var state: UInt64 = 0x9e37_79b9_7f4a_7c15
+    while liveJobs.count > jobCount / 2 {
+      state ^= state << 13
+      state ^= state >> 7
+      state ^= state << 17
+      let index = Int(state % UInt64(liveJobs.count))
+      let key = liveJobs.remove(at: index)
+      XCTAssertTrue(tree.remove(key))
+      XCTAssertNil(tree.key(ofKoid: key.id))
+      removedJobs.append(key)
+    }
+    for key in liveJobs {
+      XCTAssertEqual(tree.key(ofKoid: key.id), key)
+    }
+
+    // Member deletion uses an independent treap in the same fixed storage.
+    // Live keys must remain valid while every detached key is generation-dead.
+    var liveMembers: [ProcessKey] = []
+    for _ in 0..<memberCount {
+      let object = ObjectHeader(
+        source: source, ownerJob: tree.root.id, kind: TarwinKind.process, maximumRights: 0)!
+      guard let key = tree.attach(object, to: tree.root) else {
+        return XCTFail("member index population stopped early")
+      }
+      liveMembers.append(key)
+    }
+    while liveMembers.count > memberCount / 2 {
+      state ^= state << 13
+      state ^= state >> 7
+      state ^= state << 17
+      let index = Int(state % UInt64(liveMembers.count))
+      let key = liveMembers.remove(at: index)
+      XCTAssertTrue(tree.detach(key))
+      XCTAssertEqual(tree.returnGate(key), .terminate)
+    }
+    for key in liveMembers {
+      XCTAssertEqual(tree.returnGate(key), .run)
+    }
+
+    // Free-list reuse after both kinds of removal cannot resurrect generation-
+    // stale keys or corrupt the indexes of still-live objects.
+    for _ in removedJobs {
+      let object = ObjectHeader(
+        source: source, ownerJob: tree.root.id, kind: TarwinKind.job, maximumRights: 0)!
+      guard let replacement = tree.create(object, under: tree.root, policy: wide) else {
+        return XCTFail("job slot reuse failed")
+      }
+      XCTAssertEqual(tree.key(ofKoid: replacement.id), replacement)
+      XCTAssertTrue(tree.remove(replacement))
+    }
+    for key in liveJobs {
+      XCTAssertEqual(tree.key(ofKoid: key.id), key)
+    }
+    for key in liveMembers {
+      XCTAssertEqual(tree.returnGate(key), .run)
+    }
+  }
+
   func testLaunchRollbackDoesNotReviveOutstandingKeysToTheSameObject() {
     graph { tree, ids in
       let h = header(ids, tree.root, TarwinKind.job)
