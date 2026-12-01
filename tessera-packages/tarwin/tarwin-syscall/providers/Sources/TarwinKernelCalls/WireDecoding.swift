@@ -16,6 +16,30 @@ func wireUInt32(_ bytes: UnsafeRawBufferPointer, at offset: Int) -> UInt32 {
   return value
 }
 
+/// Copy an Appendix A.3 system-call argument tail word by word through the
+/// context's fault-recoverable byte input. The dispatcher has already proved
+/// the tail's alignment and user-range containment; this performs the copy
+/// before `invoke` can inspect or act on the argument words.
+// Invariant: `into` is the dispatcher's kernel scratch. A user address is
+// never made a pointer here; every byte comes through the context's copy.
+@inlinable
+func copyTailWordsThroughBytes(
+  from address: UInt64, into destination: UnsafeMutableBufferPointer<UInt64>,
+  readBytes: (UInt64, UnsafeMutableRawBufferPointer) -> Bool
+) -> Bool {
+  for index in destination.indices {
+    var bytes = InlineArray<8, UInt8>(repeating: 0)
+    let copied = withUnsafeMutableBytes(of: &bytes) { raw in
+      unsafe readBytes(address + UInt64(index) * 8, raw)
+    }
+    guard copied else { return false }
+    var word: UInt64 = 0
+    for byte in 0..<8 { word |= UInt64(bytes[byte]) << UInt64(byte * 8) }
+    unsafe destination[index] = word
+  }
+  return true
+}
+
 /// Validate the tags of a copied parent-supplied StartupEntry list. Tags 1
 /// and 2 are minted only by the Launcher, 15...4095 are reserved for Tessera,
 /// and zero is not a StartupTag. Validation intentionally does not resolve
