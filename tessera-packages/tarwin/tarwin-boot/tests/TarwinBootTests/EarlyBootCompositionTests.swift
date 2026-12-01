@@ -176,6 +176,7 @@ private func uefiCompositionFixture() -> CompositionFixture {
 private let compositionACPIRSDP = 0x50800
 private let compositionACPIXSDT = 0x50840
 private let compositionACPIMADT = 0x50880
+private let compositionACPIFADT = 0x50A00
 
 private func putHostLE(_ memory: inout HostBytes, at offset: Int, value: UInt64, width: Int) {
   for index in 0..<width {
@@ -206,7 +207,9 @@ private func compositionGICC(mpidr: UInt64, uid: UInt32) -> [UInt8] {
   return record
 }
 
-private func compositionACPIMemory(records: [UInt8]? = nil, count: Int = 0x51000) -> HostBytes {
+private func compositionACPIMemory(
+  records: [UInt8]? = nil, count: Int = 0x51000, includeFADT: Bool = false
+) -> HostBytes {
   var memory = HostBytes(count: count)
   let records = records
     ?? (compositionLocalAPIC(uid: 11, id: 11) + compositionLocalAPIC(uid: 22, id: 22))
@@ -220,14 +223,27 @@ private func compositionACPIMemory(records: [UInt8]? = nil, count: Int = 0x51000
   checksumHostACPI(&memory, start: compositionACPIRSDP, length: 20, checksumOffset: 8)
   checksumHostACPI(&memory, start: compositionACPIRSDP, length: 36, checksumOffset: 32)
 
-  let xsdtBytes = 36 + 8
+  var entries = [compositionACPIMADT]
+  if includeFADT { entries.append(compositionACPIFADT) }
+  let xsdtBytes = 36 + 8 * entries.count
   putHostLE(
     &memory, at: compositionACPIXSDT, value: UInt64(ACPIFirmwareTableLayout.xsdtSignature),
     width: 4)
   putHostLE(&memory, at: compositionACPIXSDT + 4, value: UInt64(xsdtBytes), width: 4)
   putHostLE(&memory, at: compositionACPIXSDT + 8, value: 2, width: 1)
-  putHostLE(&memory, at: compositionACPIXSDT + 36, value: UInt64(compositionACPIMADT), width: 8)
+  for (index, entry) in entries.enumerated() {
+    putHostLE(&memory, at: compositionACPIXSDT + 36 + 8 * index, value: UInt64(entry), width: 8)
+  }
   checksumHostACPI(&memory, start: compositionACPIXSDT, length: xsdtBytes, checksumOffset: 9)
+
+  if includeFADT {
+    let fadtBytes = 116
+    putHostLE(&memory, at: compositionACPIFADT, value: 0x5043_4146, width: 4)
+    putHostLE(&memory, at: compositionACPIFADT + 4, value: UInt64(fadtBytes), width: 4)
+    putHostLE(&memory, at: compositionACPIFADT + 8, value: 6, width: 1)
+    putHostLE(&memory, at: compositionACPIFADT + 109, value: 1, width: 2)
+    checksumHostACPI(&memory, start: compositionACPIFADT, length: fadtBytes, checksumOffset: 9)
+  }
 
   let madtBytes = 44 + records.count
   putHostLE(
@@ -811,11 +827,31 @@ private func blankCompositionPublication(_ count: Int) -> [PublishedCPU] {
       == .processorInventoryAlreadyAdmitted)
 }
 
+private func compositionDeviceTree(inventoryOnly: Bool = false) -> [UInt8] {
+  var parent = BootInventoryTreeNode(name: "cpus")
+  parent.properties = [
+    ("#address-cells", bootInventoryTreeWord(1)),
+    ("#size-cells", bootInventoryTreeWord(0)),
+  ]
+  parent.children = [
+    bootInventoryCPU(0, enableMethod: "psci"), bootInventoryCPU(1, enableMethod: "psci"),
+  ]
+  var root = BootInventoryTreeNode(name: "")
+  root.children = [parent]
+  if !inventoryOnly {
+    var psci = BootInventoryTreeNode(name: "psci")
+    psci.properties = [
+      ("compatible", bootInventoryTreeList(["arm,psci-1.0"])),
+      ("method", bootInventoryTreeText("smc")),
+    ]
+    root.children.append(psci)
+  }
+  return bootInventoryFlatten(root)
+}
+
 private func compositionDeviceTreeMemory(tree: [UInt8]? = nil) -> HostBytes {
   var memory = HostBytes(count: 0x51000)
-  let tree = tree ?? bootInventoryMachine(cpus: [
-    bootInventoryCPU(0, enableMethod: "psci"), bootInventoryCPU(1, enableMethod: "psci"),
-  ])
+  let tree = tree ?? compositionDeviceTree()
   for (index, byte) in tree.enumerated() {
     memory.putByte(UInt64(0x50000 + index), value: byte)
   }
@@ -844,6 +880,15 @@ private func admitCompositionDeviceTreeInventory(
 ) -> EarlyBootCompositionFailure? {
   if case .failure(let failure) = composition.admitDeviceTreeProcessorInventory(
     memory ?? compositionDeviceTreeMemory(), family: .arm64, into: scratch.storage)
+  { return failure }
+  return nil
+}
+
+private func admitCompositionPSCI(
+  into composition: inout EarlyBootComposition, memory: HostBytes? = nil
+) -> EarlyBootCompositionFailure? {
+  if case .failure(let failure) = composition.admitAArch64PSCI(
+    memory ?? compositionDeviceTreeMemory())
   { return failure }
   return nil
 }
@@ -884,6 +929,8 @@ private func publishARMCompositionPopulation(
   let scratch = CompositionDeviceTreeInventoryScratch()
   try #require(admitCompositionDeviceTreeInventory(into: &composition, scratch: scratch) == nil)
   #expect(composition.admittedDeviceTreeProcessorCount == 2)
+  try #require(admitCompositionPSCI(into: &composition) == nil)
+  #expect(composition.aarch64PSCIDiscovery == .deviceTree)
 
   let failure = publishARMCompositionPopulation(
     inventory: compositionDeviceTreeInventory(), composition: &composition)
@@ -908,8 +955,9 @@ private func publishARMCompositionPopulation(
   var composition = EarlyBootComposition()
   try #require(admitComposition(fixture, into: &composition) == nil)
   try #require(establishCompositionInventory(fixture, into: &composition) == nil)
-  let acpiMemory = compositionACPIMemory(records:
-    compositionGICC(mpidr: 0, uid: 0) + compositionGICC(mpidr: 1, uid: 1))
+  let acpiMemory = compositionACPIMemory(
+    records: compositionGICC(mpidr: 0, uid: 0) + compositionGICC(mpidr: 1, uid: 1),
+    includeFADT: true)
   let scratch = CompositionACPIInventoryScratch()
   if case .failure(let failure) = composition.admitACPIProcessorInventory(
     acpiMemory, family: .arm64, into: scratch.storage)
@@ -917,6 +965,8 @@ private func publishARMCompositionPopulation(
     Issue.record("valid arm64 ACPI inventory refused: \(failure)")
     return
   }
+  try #require(admitCompositionPSCI(into: &composition, memory: acpiMemory) == nil)
+  #expect(composition.aarch64PSCIDiscovery == .acpiFixedTable)
   let inventory = [
     FirmwareProcessor(hardwareID: 0, acpiUID: 0),
     FirmwareProcessor(hardwareID: 1, acpiUID: 1),
@@ -960,6 +1010,9 @@ private func publishARMCompositionPopulation(
     Issue.record("valid rv64 device-tree inventory refused")
     return
   }
+  // The PSCI artifact is admitted so the family mismatch, not the missing
+  // transport evidence, is the refusal under test.
+  try #require(admitCompositionPSCI(into: &composition) == nil)
   #expect(
     publishARMCompositionPopulation(
       inventory: compositionDeviceTreeInventory(), composition: &composition)
@@ -1338,4 +1391,64 @@ private func compositionDrive(
   }
   #expect(
     failure == .drive(.securityEvidenceTimeout(inventoryIndex: 1, hardwareID: 22, polls: 10)))
+}
+
+@Test func psciAdmissionRequiresTheHandoffAndIsOneShot() throws {
+  var composition = EarlyBootComposition()
+  #expect(admitCompositionPSCI(into: &composition) == .ordering(.handoffNotAdmitted))
+
+  let fixture = compositionFixture(usableRegions: twoUsableRegions())
+  try #require(admitComposition(fixture, into: &composition) == nil)
+  try #require(admitCompositionPSCI(into: &composition) == nil)
+  #expect(admitCompositionPSCI(into: &composition) == .psciAlreadyAdmitted)
+}
+
+@Test func psciTreeAdmissionFailureSurfacesExactlyThroughComposition() throws {
+  let fixture = compositionFixture(usableRegions: twoUsableRegions())
+  var composition = EarlyBootComposition()
+  try #require(admitComposition(fixture, into: &composition) == nil)
+  let hvcTree = bootInventoryMachine(cpus: [bootInventoryCPU(0), bootInventoryCPU(1)])
+  #expect(
+    admitCompositionPSCI(into: &composition, memory: compositionDeviceTreeMemory(tree: hvcTree))
+      == .psciTreeAdmission(.absentPSCINode))
+}
+
+@Test func armPublicationWithoutThePSCIArtifactIsNamedExactly() throws {
+  let fixture = compositionFixture(usableRegions: twoUsableRegions())
+  var composition = EarlyBootComposition()
+  try #require(admitComposition(fixture, into: &composition) == nil)
+  try #require(establishCompositionInventory(fixture, into: &composition) == nil)
+  let scratch = CompositionDeviceTreeInventoryScratch()
+  try #require(admitCompositionDeviceTreeInventory(into: &composition, scratch: scratch) == nil)
+  #expect(
+    publishARMCompositionPopulation(
+      inventory: compositionDeviceTreeInventory(), composition: &composition)
+      == .psciNotAdmitted)
+}
+
+@Test func armDriveWithoutThePSCIArtifactNeverReachesTheMachine() throws {
+  let fixture = compositionFixture(usableRegions: twoUsableRegions())
+  var composition = EarlyBootComposition()
+  try #require(admitComposition(fixture, into: &composition) == nil)
+  try #require(establishCompositionInventory(fixture, into: &composition) == nil)
+  let scratch = CompositionDeviceTreeInventoryScratch()
+  try #require(admitCompositionDeviceTreeInventory(into: &composition, scratch: scratch) == nil)
+
+  var states = [UInt8](repeating: 0, count: compositionDeviceTreeInventory().count)
+  var doorbells = 0
+  var failure: SecondaryStartupCompositionFailure<CompositionDriveIssue>?
+  compositionDeviceTreeInventory().withUnsafeBufferPointer { processors in
+    states.withUnsafeMutableBufferPointer { state in
+      guard var controller = CPUStartupController(
+        family: .arm64, transport: .psciCPUOn, processors: processors, states: state,
+        bootHardwareID: 0)
+      else { return }
+      if case .failure(let exact) = compositionDrive(
+        &composition, controller: &controller,
+        securityEvidence: CPUStartupSecurityFeatureSet.required(for: .arm64),
+        issued: { _ in doorbells += 1 })
+      { failure = exact }
+    }
+  }
+  #expect(failure == .composition(.psciNotAdmitted) && doorbells == 0)
 }
