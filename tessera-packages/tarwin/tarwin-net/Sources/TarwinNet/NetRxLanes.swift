@@ -127,7 +127,7 @@ public struct NetRxLanes {
       // count is below the map's exact total-slot capacity whenever a lane
       // has just accepted one more.
       let position = pins.insert(pin)
-      precondition(position != nil, "receive pin index smaller than the lanes it indexes")
+      precondition(position != nil)
       pins[position!, 0] = UInt64(queue + 1)
     }
     return step

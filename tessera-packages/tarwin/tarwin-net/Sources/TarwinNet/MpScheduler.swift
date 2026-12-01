@@ -77,7 +77,7 @@ public struct MpSendSchedule {
   /// A connection has a handful of subflows, so one is found by walking
   /// them.
   private func index(_ id: UInt64, _ flights: UnsafeMutableBufferPointer<UInt64>) -> Int? {
-    precondition(2 * subflowCount <= flights.count, "flights are not this schedule's storage")
+    precondition(2 * subflowCount <= flights.count)
     var index = 0
     while index < subflowCount {
       if flights[2 * index] == id { return index }

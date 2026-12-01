@@ -55,7 +55,7 @@ public struct TcpWireOptions {
 
   /// SACK block `index` in wire order.
   public func sack(_ index: Int) -> SackBlock {
-    precondition(index >= 0 && index < sackCount, "SACK index out of range")
+    precondition(index >= 0 && index < sackCount)
     return SackBlock(
       parsedLeft: UInt32(truncatingIfNeeded: sacks[index] >> 32),
       right: UInt32(truncatingIfNeeded: sacks[index]))
@@ -63,7 +63,7 @@ public struct TcpWireOptions {
 
   /// Multipath option `index` in wire order.
   public func multipathOption(_ index: Int) -> TcpMultipathOption {
-    precondition(index >= 0 && index < multipathCount, "multipath index out of range")
+    precondition(index >= 0 && index < multipathCount)
     let packed = multipath[index]
     return TcpMultipathOption(
       subtype: UInt8(truncatingIfNeeded: packed >> 24),

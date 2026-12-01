@@ -117,7 +117,7 @@ public struct PingTracker {
   // both initializers proved the storage holds `capacity` entries and
   // `capacity` outcome slots after the header.
   private func entry(_ name: UInt64) -> Int {
-    precondition(name >= 1 && name <= words[1], "ping entry out of range")
+    precondition(name >= 1 && name <= words[1])
     return Self.header + (Int(name) - 1) * Self.entryWords
   }
 
@@ -163,7 +163,7 @@ public struct PingTracker {
     words[3] = name
     words[0] &+= 1
     guard let position = bySequence.insert(key) else {
-      preconditionFailure("the sequence index holds what the entries hold")
+      preconditionFailure()
     }
     bySequence[position, 0] = name
     return true
@@ -275,7 +275,7 @@ public struct PingTracker {
       let sentAt = words[e + 1], deadline = words[e + 2]
       current = words[e + 3]
       guard other.record(sequence: sequence, sentAt: sentAt, deadline: deadline) else {
-        preconditionFailure("a sized target holds every moved request")
+        preconditionFailure()
       }
     }
     while let outcome = firstOutcome {

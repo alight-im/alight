@@ -118,7 +118,7 @@ public struct TxBridge: ~Copyable {
       freeCount += 1
       return false
     }
-    precondition(issuedPin != 0, "an enqueued bridge packet has no pin")
+    precondition(issuedPin != 0)
     return true
   }
 
@@ -151,7 +151,7 @@ public struct TxBridge: ~Copyable {
       })
     nextPin = next
     guard key != 0 else { return false }
-    precondition(issuedPin != 0, "an enqueued referenced packet has no pin")
+    precondition(issuedPin != 0)
     return true
   }
 
@@ -165,7 +165,7 @@ public struct TxBridge: ~Copyable {
   ) {
     guard let entry = pins.remove(pin) else { return }
     if let slot = entry.poolSlot {
-      precondition(freeCount < freeSlots.count, "transmit pool slot freed twice")
+      precondition(freeCount < freeSlots.count)
       freeSlots[freeCount] = UInt32(slot)
       freeCount += 1
     }

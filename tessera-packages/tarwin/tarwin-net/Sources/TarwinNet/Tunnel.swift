@@ -779,7 +779,7 @@ public struct TunnelRing {
 
   /// The packet `offset` packets after the oldest one held.
   public func packet(at offset: Int) -> HeldTunnelPacket {
-    precondition(offset >= 0 && offset < queuedPackets, "packet out of range")
+    precondition(offset >= 0 && offset < queuedPackets)
     let s = slot(offset)
     let held = pieces(Int(words[s] & ~Self.background), Int(words[s + 1] & 0xffff_ffff))
     return HeldTunnelPacket(
@@ -796,7 +796,7 @@ public struct TunnelRing {
 
   /// Drop the oldest packet: the application has it.
   public func removeFirst() {
-    precondition(queuedPackets > 0, "no packet held")
+    precondition(queuedPackets > 0)
     let length = words[slot(0) + 1] & 0xffff_ffff
     words[2] = UInt64((Int(words[2]) + 1) % packetLimit)
     words[0] -= 1

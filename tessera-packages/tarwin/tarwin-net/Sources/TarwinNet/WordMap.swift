@@ -105,11 +105,11 @@ public struct WordMap {
   /// Value word `word` of the key at `position`.
   public subscript(position: Int, word: Int) -> UInt64 {
     get {
-      precondition(holds(position, word), "map position out of range")
+      precondition(holds(position, word))
       return words[record(position) + 2 + word]
     }
     nonmutating set {
-      precondition(holds(position, word), "map position out of range")
+      precondition(holds(position, word))
       words[record(position) + 2 + word] = newValue
     }
   }

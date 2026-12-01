@@ -109,8 +109,7 @@ public struct MpSendStream {
 
   private func check(_ ring: Int, _ words: Int) {
     precondition(
-      ring >= capacity && words >= maxChunks * Self.chunkWords + rangeSlots * 2,
-      "send storage shorter than the plane's")
+      ring >= capacity && words >= maxChunks * Self.chunkWords + rangeSlots * 2)
   }
 
   private struct Chunk {
@@ -603,7 +602,7 @@ public struct MpReceiveStream {
   public var dataAck: UInt64 { tip }
 
   private func check(_ ring: Int, _ runs: Int) {
-    precondition(ring >= capacity && runs >= maxRuns, "receive storage shorter than the plane's")
+    precondition(ring >= capacity && runs >= maxRuns)
   }
   private static func run(_ lower: Int, _ upper: Int) -> UInt64 {
     UInt64(lower) << 32 | UInt64(upper)

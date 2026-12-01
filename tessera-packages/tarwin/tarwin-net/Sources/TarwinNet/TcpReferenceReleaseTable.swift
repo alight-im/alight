@@ -148,7 +148,7 @@ struct TcpReferenceReleaseTable {
   /// Report `source`, oldest last. Nil, changing nothing, when full.
   @discardableResult
   func append(source: UInt64, delivered: Bool) -> Int? {
-    precondition(number(of: source) == nil, "reference source reported twice")
+    precondition(number(of: source) == nil)
     guard words[2] != 0 else { return nil }
     let name = Int(words[2])
     let r = record(name)

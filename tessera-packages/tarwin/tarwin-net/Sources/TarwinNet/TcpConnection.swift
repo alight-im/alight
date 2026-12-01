@@ -76,8 +76,7 @@ private struct TcpOutputSlab: ~Copyable {
     self.bytes = bytes
     precondition(
       TcpOutputRing(
-        formatting: words, bytes: bytes, references: TcpConnectionLayout.referenceRecords) != nil,
-      "output slab slice does not format")
+        formatting: words, bytes: bytes, references: TcpConnectionLayout.referenceRecords) != nil)
   }
 
   private func withRing<R>(_ body: (TcpOutputRing) -> R) -> R {
@@ -114,7 +113,7 @@ private struct TcpOutputSlab: ~Copyable {
   func append(_ range: TcpReference) -> Bool { withRing { $0.append(range) } }
   /// Remove `n` bytes of the head run; the run is never shorter.
   func removeFirst(_ n: Int) {
-    precondition(withRing { $0.removeFirst(n) }, "consuming past the head run")
+    precondition(withRing { $0.removeFirst(n) })
   }
 
   /// Replace every queued range of `source` with owned copies of its
@@ -158,8 +157,7 @@ private struct TcpFlightSlab: ~Copyable {
     self.words = words
     self.bytes = bytes
     precondition(
-      TcpFlightRing(formatting: words, bytes: bytes, flights: flights) != nil,
-      "flight slab slice does not format")
+      TcpFlightRing(formatting: words, bytes: bytes, flights: flights) != nil)
   }
 
   /// A view over the storage. The ring is a value because copies name the
@@ -185,13 +183,13 @@ private struct TcpFlightSlab: ~Copyable {
   subscript(index: Int) -> TcpFlight {
     get {
       guard let flight = withRing({ $0.flight(index) }) else {
-        preconditionFailure("no such flight")
+        preconditionFailure()
       }
       return flight
     }
     nonmutating set {
       let replaced = withRing { $0.replace(index, with: newValue) }
-      precondition(replaced, "no such flight")
+      precondition(replaced)
     }
   }
 
@@ -304,8 +302,7 @@ private struct TcpReferenceHoldSlab: ~Copyable {
   init(words: UnsafeMutableBufferPointer<UInt64>) {
     self.words = words
     precondition(
-      TcpReferenceHolds(formatting: words, holds: TcpConnectionLayout.holdRecords) != nil,
-      "reference hold slab slice does not format")
+      TcpReferenceHolds(formatting: words, holds: TcpConnectionLayout.holdRecords) != nil)
   }
 
   private func withHolds<R>(_ body: (TcpReferenceHolds) -> R) -> R {
@@ -347,14 +344,14 @@ private struct TcpSegmentScratchSlab: ~Copyable {
   /// Attach to the layout's scratch slice of the connection slab, fixed
   /// for the connection's life.
   init(bytes: UnsafeMutableRawBufferPointer) {
-    precondition(bytes.count > 0, "segment scratch capacity out of range")
+    precondition(bytes.count > 0)
     self.bytes = bytes
   }
 
   /// Exactly `room` bytes of the fixed memory. A larger request is a sizing
   /// proof failure in the connection, not input and never a reason to grow.
   func slice(room: Int) -> UnsafeMutableRawBufferPointer {
-    precondition(room >= 0 && room <= bytes.count, "segment emission exceeds fixed scratch")
+    precondition(room >= 0 && room <= bytes.count)
     return UnsafeMutableRawBufferPointer(rebasing: bytes[..<room])
   }
 }
@@ -386,8 +383,8 @@ private struct TcpReceiveSlab: ~Copyable {
         next: next, capacity: capacity, maxGaps: maxGaps, sackNegotiated: sackNegotiated,
         swsMss: swsMss)
     else { return nil }
-    precondition(capacity <= ring.count, "receive window wider than the slab ring")
-    precondition(maxGaps <= runs.count, "receive gaps wider than the slab runs")
+    precondition(capacity <= ring.count)
+    precondition(maxGaps <= runs.count)
     self.core = core
     self.ring = ring
     self.runs = runs
@@ -471,8 +468,7 @@ private struct MpMappingSlab: ~Copyable {
   init(words: UnsafeMutableBufferPointer<UInt64>, mappings: Int = TcpConnectionLayout.mappingRecords) {
     self.words = words
     precondition(
-      MpMappingRing(formatting: words, mappings: mappings) != nil,
-      "mapping slab slice does not format")
+      MpMappingRing(formatting: words, mappings: mappings) != nil)
   }
 
   private func withRing<R>(_ body: (MpMappingRing) -> R) -> R {
@@ -529,8 +525,7 @@ private struct MpSubflowEventSlab: ~Copyable {
   ) {
     self.words = words
     precondition(
-      MpSubflowEvents(formatting: words, capacity) != nil,
-      "event slab slice does not format")
+      MpSubflowEvents(formatting: words, capacity) != nil)
   }
 
   private func withEvents<R>(_ body: (MpSubflowEvents) -> R) -> R {
@@ -589,8 +584,8 @@ private struct MpConnectionPlane {
   init(idsn: UInt64, runs: UnsafeMutableBufferPointer<UInt64>) {
     guard let core = MpReceiveStream(
       idsn: idsn, capacity: 0, maxRuns: TcpConnectionLayout.planeRunWords)
-    else { preconditionFailure("connection plane capacity out of range") }
-    precondition(runs.count >= TcpConnectionLayout.planeRunWords, "plane runs shorter than the layout")
+    else { preconditionFailure() }
+    precondition(runs.count >= TcpConnectionLayout.planeRunWords)
     self.core = core
     self.runs = runs
   }
@@ -986,8 +981,7 @@ public struct TcpConnection: ~Copyable {
         scratchBytes: Self.segmentScratchBytes(path: path))
     else { return nil }
     precondition(
-      slabWords.count >= layout.wordCount && slabBytes.count >= layout.byteCount,
-      "connection slab smaller than its layout")
+      slabWords.count >= layout.wordCount && slabBytes.count >= layout.byteCount)
     guard
       let window = TcpReceiveSlab(
         next: 0, capacity: receiveBytes, sackNegotiated: false,
@@ -1067,8 +1061,7 @@ public struct TcpConnection: ~Copyable {
         scratchBytes: Self.segmentScratchBytes(path: path))
     else { return nil }
     precondition(
-      slabWords.count >= layout.wordCount && slabBytes.count >= layout.byteCount,
-      "connection slab smaller than its layout")
+      slabWords.count >= layout.wordCount && slabBytes.count >= layout.byteCount)
     guard let accepted = payload.slice(0, peer.fastOpenAcceptedBytes),
       let window = TcpReceiveSlab(
         next: peer.sequence &+ 1,
@@ -1133,7 +1126,7 @@ public struct TcpConnection: ~Copyable {
         lastSent: now, stamp: localTimestamp)
       synAck.deliveredAtFirst = deliveredTotal
       // A fresh fixed ring always has room for the handshake flight.
-      precondition(flights.append(synAck), "fresh flight ring has no SYN/ACK record")
+      precondition(flights.append(synAck))
     } else {
       armPassiveMultipath()
     }
@@ -2254,7 +2247,7 @@ public struct TcpConnection: ~Copyable {
   }
   mutating func shortenUnsentMapping(_ mapping: MpMapping, to length: Int) {
     guard let index = unsentMappingIndex(mapping), mpMappings.shorten(index, to: length) else {
-      preconditionFailure("unpublished mapping changed during serialized service")
+      preconditionFailure()
     }
   }
 
@@ -2540,7 +2533,7 @@ public struct TcpConnection: ~Copyable {
             seq, flags, bytes, omitFastOpen: omitFastOpen, joinProof: joinProof,
             capableProof: capableProof, segmentedChecksumSeed: segmentedChecksumSeed,
             referencedBytes: reference?.count ?? 0, to: &writer)
-        else { preconditionFailure("segment exceeds what its path can carry") }
+        else { preconditionFailure() }
         return hand(writer.written)
       }
     }
@@ -2611,7 +2604,7 @@ public struct TcpConnection: ~Copyable {
       !bindsMapping || !mpMappings.isFull,
       publish(next, flags, bytes, emit, reference: reference)
     else { return false }
-    precondition(flights.append(flight, payload: bytes), "probed flight record is not free")
+    precondition(flights.append(flight, payload: bytes))
     if bindsMapping {
       let bound = mpMappings.append(
         MpSubflowMapping(
@@ -2620,7 +2613,7 @@ public struct TcpConnection: ~Copyable {
           fin: flags & 1 != 0))
       // The flight starts at `next`, where the last mapping ended, and the
       // ring's room was probed.
-      precondition(bound, "a flight's mapping follows the mappings before it")
+      precondition(bound)
     }
     next = next &+ UInt32(bytes.count + (reference?.count ?? 0) + (flags & 3 != 0 ? 1 : 0))
     ackPending = firstCapable
@@ -2705,7 +2698,7 @@ public struct TcpConnection: ~Copyable {
       flight.appLimited = offset + count == total
       let committed = flights.append(
         flight, payload: reference == nil ? bytes.slice(offset, count) ?? TcpPayload() : TcpPayload())
-      precondition(committed, "probed TSO flight record is not free")
+      precondition(committed)
       offset += count
     }
     next = next &+ UInt32(total)
@@ -3702,7 +3695,7 @@ public struct TcpConnection: ~Copyable {
     // Invariant: admission bounded queued occupancy inside the budget,
     // and the byte ring is sized to the largest budget the connection
     // admits, so the room is always there.
-    precondition(output.append(bytes), "admitted output exceeds the ring")
+    precondition(output.append(bytes))
     bytesSent += UInt64(bytes.count)
     if flags & 2 == 0 || flags & 1 != 0 || output.count == outputLimit {
       corkUntil = nil
@@ -3737,7 +3730,7 @@ public struct TcpConnection: ~Copyable {
     else { return false }
     referenceRelease = release
     // Invariant: `referenceRoom` proved a record is free.
-    precondition(output.append(range), "probed output record is not free")
+    precondition(output.append(range))
     bytesSent += UInt64(range.count)
     corkUntil = nil
     return true
