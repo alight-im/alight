@@ -29,6 +29,16 @@ public struct KernelHardening: OptionSet, Equatable, Sendable {
   /// Page tables, signing state, entitlement records and resource rights are
   /// read-only except through the gated writer.
   public static let protectedDataGating = Self(rawValue: 1 << 7)
+  /// Kernel heap allocations never reuse memory across types.
+  public static let heapTypeIsolation = Self(rawValue: 1 << 8)
+  /// Every kernel heap allocation starts zeroed before its owner receives it.
+  public static let heapZeroInitialization = Self(rawValue: 1 << 9)
+  /// Kernel stack frames carry the architecture's stack-protector discipline.
+  public static let stackProtector = Self(rawValue: 1 << 10)
+  /// Freed kernel heap memory is quarantined before reuse. This is a required
+  /// software outcome on x64 and rv64; AArch64 uses MTE where the hardware is
+  /// present, and may additionally use quarantine.
+  public static let heapQuarantine = Self(rawValue: 1 << 11)
 }
 
 private func architectureCpuSupported(_ architecture: CpuArchitecture, _ features: CpuFeatures) -> Bool {
@@ -46,10 +56,14 @@ public func requiredKernelHardening(
   var required: KernelHardening = [
     .userExecutionPrevention, .userAccessPrevention, .forwardEdgeIntegrity,
     .backwardEdgeIntegrity, .readOnlyAfterInitialization, .protectedDataGating,
+    .heapTypeIsolation, .heapZeroInitialization, .stackProtector,
   ]
-  if architecture == .aarch64 {
+  switch architecture {
+  case .aarch64:
     required.insert(.codePointerAuthentication)
     if features.contains(.mte) { required.insert(.memoryTagging) }
+  case .x64, .rv64:
+    required.insert(.heapQuarantine)
   }
   return required
 }

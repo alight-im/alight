@@ -24,5 +24,31 @@ final class TarwinSecurityTests: XCTestCase {
     XCTAssertFalse(signerPermitted(.release, .driver, true, false, false, 0, true))
     XCTAssertTrue(signerPermitted(.device, .finalized, true, false, true, 0, false))
     XCTAssertEqual(processEntitlements(5, 3), 1)
+
+    let dynamicMask = UInt64(1) << KernelEntitlement.dynamicTIR.rawValue
+    XCTAssertTrue(
+      sealedDynamicCodeExecutionPermitted(
+        sealedByCompileServiceRole: true, deviceSignatureValid: true, localDevice: true,
+        targetSignedMask: dynamicMask, targetJobCeiling: dynamicMask))
+    XCTAssertFalse(
+      sealedDynamicCodeExecutionPermitted(
+        sealedByCompileServiceRole: false, deviceSignatureValid: true, localDevice: true,
+        targetSignedMask: dynamicMask, targetJobCeiling: dynamicMask))
+    XCTAssertFalse(
+      sealedDynamicCodeExecutionPermitted(
+        sealedByCompileServiceRole: true, deviceSignatureValid: false, localDevice: true,
+        targetSignedMask: dynamicMask, targetJobCeiling: dynamicMask))
+    XCTAssertFalse(
+      sealedDynamicCodeExecutionPermitted(
+        sealedByCompileServiceRole: true, deviceSignatureValid: true, localDevice: false,
+        targetSignedMask: dynamicMask, targetJobCeiling: dynamicMask))
+    XCTAssertFalse(
+      sealedDynamicCodeExecutionPermitted(
+        sealedByCompileServiceRole: true, deviceSignatureValid: true, localDevice: true,
+        targetSignedMask: 0, targetJobCeiling: dynamicMask))
+    XCTAssertFalse(
+      sealedDynamicCodeExecutionPermitted(
+        sealedByCompileServiceRole: true, deviceSignatureValid: true, localDevice: true,
+        targetSignedMask: dynamicMask, targetJobCeiling: 0))
   }
 }

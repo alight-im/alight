@@ -22,6 +22,10 @@ final class SecurityEnforcementTests: XCTestCase {
     XCTAssertTrue(arm!.contains(.codePointerAuthentication))
     XCTAssertTrue(arm!.contains(.readOnlyAfterInitialization))
     XCTAssertTrue(arm!.contains(.protectedDataGating))
+    XCTAssertTrue(arm!.contains(.heapTypeIsolation))
+    XCTAssertTrue(arm!.contains(.heapZeroInitialization))
+    XCTAssertTrue(arm!.contains(.stackProtector))
+    XCTAssertFalse(arm!.contains(.heapQuarantine))
     XCTAssertFalse(arm!.contains(.memoryTagging))
 
     let tagged = requiredKernelHardening(.aarch64, features: armFeatures.union(.mte))
@@ -31,6 +35,10 @@ final class SecurityEnforcementTests: XCTestCase {
     XCTAssertNotNil(x64)
     XCTAssertFalse(x64!.contains(.codePointerAuthentication))
     XCTAssertFalse(x64!.contains(.memoryTagging))
+    XCTAssertTrue(x64!.contains(.heapTypeIsolation))
+    XCTAssertTrue(x64!.contains(.heapZeroInitialization))
+    XCTAssertTrue(x64!.contains(.stackProtector))
+    XCTAssertTrue(x64!.contains(.heapQuarantine))
   }
 
   func testUnsupportedCpuHasNoWeakenedHardeningRequirement() {
