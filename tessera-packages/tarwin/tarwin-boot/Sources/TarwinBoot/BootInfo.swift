@@ -90,10 +90,19 @@ public func validBootInfo(_ info: BootInfo) -> Bool {
   if !validExtent(info.mapAddress, length: info.mapCount * 32) { return false }
   if info.rsdp == 0 && info.deviceTree == 0 { return false }
   if info.bootSet == 0 || !validExtent(info.bootSet, length: info.bootSetSize) { return false }
+  // Section 7.5 places the kernel in the upper half and section 7.6 places it
+  // at an aligned randomized virtual and physical base. A zero virtual base cannot
+  // name the upper half, while zero is a representable physical address.
+  if info.kernelVirtual == 0 || info.kernelVirtual & (UInt64(1) << 63) == 0
+    || !alignedTo(info.kernelVirtual, alignment: 4096)
+    || !alignedTo(info.kernelPhysical, alignment: 4096)
+  {
+    return false
+  }
   if (info.logAddress == 0) != (info.logSize == 0) { return false }
   if info.logSize != 0 && !validExtent(info.logAddress, length: info.logSize) { return false }
-  return info.slot <= 2 && (info.security & 0xe0) == 0 && info.month >= 1 && info.month <= 12
-    && info.week >= 1
+  return info.slot <= 2 && (info.security & 0xe0) == 0
+    && TarwinTrainVersion(year: info.year, month: info.month, week: info.week) != nil
 }
 
 func packedBootWord(_ info: BootInfo, offset: UInt64) -> UInt64 {

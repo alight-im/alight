@@ -89,3 +89,24 @@ private func bootConfig(
   }
   #expect(bootConfig("{\"flags\":[],\"kernelOptions\":[],\"slot\":\"A\"}") == nil)
 }
+
+@Test func bootConfigurationAdmissionBindsExactSlotAndRollbackFloor() {
+  let a = BootConfiguration(slot: 0, flags: 0, kernelOptions: 0, securityVersion: 7)
+  let b = BootConfiguration(slot: 1, flags: 0, kernelOptions: 0, securityVersion: 7)
+  let recovery = BootConfiguration(slot: 2, flags: 0, kernelOptions: 0, securityVersion: 7)
+
+  #expect(admitBootConfiguration(a, selection: .slot(.a), securityFloor: 7) == .normal(.a))
+  #expect(admitBootConfiguration(b, selection: .slot(.b), securityFloor: 6) == .normal(.b))
+  #expect(admitBootConfiguration(recovery, selection: .recovery, securityFloor: 0) == .recovery)
+
+  #expect(admitBootConfiguration(a, selection: .slot(.b), securityFloor: 0) == .slotMismatch)
+  #expect(admitBootConfiguration(a, selection: .recovery, securityFloor: 0) == .slotMismatch)
+  #expect(admitBootConfiguration(recovery, selection: .slot(.a), securityFloor: 0) == .slotMismatch)
+
+  let old = BootConfiguration(slot: 0, flags: 0, kernelOptions: 0, securityVersion: 6)
+  #expect(admitBootConfiguration(old, selection: .slot(.a), securityFloor: 7) == .rollback)
+  #expect(admitBootConfiguration(a, selection: .slot(.a), securityFloor: nil) == .securityFloorUnavailable)
+  #expect(
+    admitBootConfiguration(a, selection: .persistenceUncertain, securityFloor: 7)
+      == .selectionUnavailable)
+}

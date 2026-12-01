@@ -59,6 +59,44 @@ public func selectProtectedBootSlot<S: ProtectedSlotStore>(
   return .slot(slot)
 }
 
+/// Result of arming a newly installed boot set in a normal slot.
+public enum ProtectedBootArmResult: Equatable, Sendable {
+  case armed
+  case rejected
+  case persistenceUncertain
+}
+
+/// Mark a completely installed, independently verified inactive-slot update as the next boot.
+///
+/// The update service must finish the slot's boot set and system image snapshot and authenticate
+/// both before arming them here. Arming is only the protected A/B state transition: it activates
+/// the slot, gives it exactly three boot attempts and clears any success bit left by the bytes
+/// previously occupying that slot. The other slot is preserved byte-for-byte as the fallback.
+/// Malformed current state refuses the update; an uncertain write or readback is never treated
+/// as armed, since the write may already have committed.
+public func armProtectedBootSlotForUpdate<S: ProtectedSlotStore>(
+  _ store: inout S, slot: BootSlot
+) -> ProtectedBootArmResult {
+  guard let current = store.read(), current.active <= 1,
+    current.a.tries <= 3, current.b.tries <= 3
+  else { return .rejected }
+  let armed = SlotState(tries: 3, confirmed: false)
+  let target = slot == .a ? current.a : current.b
+  if current.active == slot.rawValue {
+    // Only an idempotent retry of a fully committed arming is valid. Rearming
+    // the running slot in any other state would erase its success evidence.
+    return target == armed ? .armed : .rejected
+  }
+  var next = current
+  next.active = slot.rawValue
+  switch slot {
+  case .a: next.a = armed
+  case .b: next.b = armed
+  }
+  guard store.write(next), store.read() == next else { return .persistenceUncertain }
+  return .armed
+}
+
 /// Result of recording that the booted system reached its services.
 public enum ProtectedBootConfirmation: Equatable, Sendable {
   case confirmed
