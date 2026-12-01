@@ -81,6 +81,37 @@ public struct SignalRegistry: ~Copyable {
     return observers.baseAddress! + i
   }
 
+  /// Resolve a ring-carried Object.waitAsync source, vend its observer list
+  /// and arm it in the port whose ring carried the operation. The caller holds
+  /// the registry/object synchronization and the destination port lock. The
+  /// object pin is retained across arming so the lazily vended list cannot
+  /// observe recycled header storage. A list left empty by immediate one-shot
+  /// completion or rejected arming is released again.
+  public mutating func armInPort(
+    process: UInt64, source: UInt64, mask: UInt32, mode: SignalWaitMode,
+    key: UInt64, table: borrowing HandleTable, at now: UInt64,
+    port: UInt64, queue: inout CompletionPort
+  ) -> SignalRingArmResult {
+    guard mask != 0 else { return SignalRingArmResult(status: .invalidArgument, wake: 0) }
+    switch table.reader.pinWithinEpoch(source, kind: 0, need: 128) {
+    case .invalidHandle: return SignalRingArmResult(status: .invalidHandle, wake: 0)
+    case .wrongType: return SignalRingArmResult(status: .wrongType, wake: 0)
+    case .accessDenied: return SignalRingArmResult(status: .denied, wake: 0)
+    case .found(let ref):
+      let koid = ref.header.pointee.koid
+      guard let list = vend(for: ref.header) else {
+        ref.drop { _ in preconditionFailure("lost locked ring-wait source") }
+        return SignalRingArmResult(status: .limit, wake: 0)
+      }
+      let result = list.pointee.armInPort(
+        process: process, source: source, mask: mask, mode: mode,
+        key: key, table: table, at: now, port: port, queue: &queue)
+      ref.drop { _ in preconditionFailure("lost locked ring-wait source") }
+      if list.pointee.count == 0, let index = slot(for: koid) { release(index) }
+      return result
+    }
+  }
+
   /// Evaluate every waiter of the object after a signal change. A missing
   /// entry is the common no-waiters fast path. The caller holds the object's
   /// observer lock and supplies the port registry for completions.

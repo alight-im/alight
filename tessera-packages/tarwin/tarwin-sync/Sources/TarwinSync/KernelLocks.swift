@@ -2,7 +2,9 @@ import Synchronization
 
 /// Normative diagnostic identifiers emitted by synchronization debug checks.
 public enum TarwinSyncDiagnostic {
-  public static let lockOrderCycle = "TARWIN-P0004"
+  // StaticString keeps the identifier in read-only image data: kernel text
+  // must not allocate a Swift String merely to describe a debug panic.
+  public static let lockOrderCycle: StaticString = "TARWIN-P0004"
 }
 
 /// A spinlock for short non-sleeping critical sections. The interrupt-masking
@@ -149,7 +151,10 @@ public struct LockOrderValidator: ~Copyable {
   /// the image panics rather than entering a cycle-forming critical section.
   public borrowing func enterOrPanic(thread: Int, class lockClass: Int) {
     if !enter(thread: thread, class: lockClass) {
-      preconditionFailure("\(TarwinSyncDiagnostic.lockOrderCycle) lock-order cycle")
+      // Interpolating the diagnostic here would instantiate the allocating
+      // String runtime in a no-allocation kernel image. The panic report can
+      // recover the trap site; the normative identifier remains exported above.
+      preconditionFailure()
     }
   }
 }

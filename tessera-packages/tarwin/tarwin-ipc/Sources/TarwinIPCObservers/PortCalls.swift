@@ -74,7 +74,7 @@ public struct PortObject: ~Copyable {
     guard rings?.owner == process else { return .error(4) }
     defer { recordReadiness { work.portEvent($0) } }
     return rings!.turn(
-      process: process, port: header.pointee.koid, queue: &queue,
+      process: process, port: header.pointee.koid, queue: &queue, table: table,
       deadline: deadline, now: now, work: &work)
   }
 

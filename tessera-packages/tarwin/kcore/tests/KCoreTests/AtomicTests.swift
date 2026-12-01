@@ -62,4 +62,25 @@ import Testing
   #expect(MemoryLayout<KernelAtomicUInt32>.alignment == 4)
   #expect(MemoryLayout<KernelAtomicUInt64>.size == 8)
   #expect(MemoryLayout<KernelAtomicUInt64>.alignment == 8)
+  #expect(MemoryLayout<KernelAtomicRawPointer>.size == 8)
+  #expect(MemoryLayout<KernelAtomicRawPointer>.alignment == 8)
+}
+
+@Test func kernelAtomicRawPointerOperationsPreserveExactPointerValues() {
+  var byte: UInt64 = 0
+  let first = withUnsafeMutablePointer(to: &byte) { UnsafeMutableRawPointer($0) }
+  var other: UInt64 = 0
+  let second = withUnsafeMutablePointer(to: &other) { UnsafeMutableRawPointer($0) }
+
+  let slot = KernelAtomicRawPointer()
+  #expect(slot.loadAcquire() == nil)
+  slot.storeRelease(first)
+  #expect(slot.loadRelaxed() == first)
+  #expect(slot.compareExchangeAcquire(expected: second, desired: nil) == (false, first))
+  #expect(slot.compareExchangeAcquire(expected: first, desired: second) == (true, first))
+  #expect(slot.exchangeRelease(nil) == second)
+  #expect(slot.loadAcquire() == nil)
+  #expect(slot.compareExchangeAcqRel(expected: nil, desired: first) == (true, nil))
+  #expect(slot.compareExchangeSeqCst(expected: first, desired: nil) == (true, first))
+  #expect(slot.loadRelaxed() == nil)
 }

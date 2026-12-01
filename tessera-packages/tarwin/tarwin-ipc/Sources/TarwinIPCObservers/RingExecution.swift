@@ -1,0 +1,233 @@
+import TarwinIPC
+import TarwinObject
+
+/// Result of a ring operation whose execution is synchronous at capture time,
+/// or of the submission half of an asynchronous operation. `submitted` means
+/// the backend reserved and now owns exactly one future completion. `capacity`
+/// means a temporary bounded resource was unavailable before ownership moved;
+/// the ring record is left unacknowledged and retried. `finished` is completed
+/// immediately by the interpreter with the supplied error and result lanes.
+public enum RingOperationOutcome: Equatable {
+  case submitted
+  case finished(error: UInt32, result0: UInt64, result1: UInt64, aux: UInt64, detail: UInt64)
+  case capacity
+
+  public static func success(result0: UInt64 = 0, result1: UInt64 = 0, aux: UInt64 = 0)
+    -> RingOperationOutcome
+  {
+    .finished(error: 0, result0: result0, result1: result1, aux: aux, detail: 0)
+  }
+
+  public static func failure(_ error: UInt32, detail: UInt64 = 0) -> RingOperationOutcome {
+    .finished(error: error, result0: 0, result1: 0, aux: 0, detail: detail)
+  }
+}
+
+/// Backend boundary for the core operations carried by a port submission
+/// ring. Implementations resolve objects in the submitting process, enforce
+/// handle rights, pin user memory with fault recovery and invoke the object,
+/// timer, channel and service machinery. They are called while the destination
+/// port and handle-table locks are held; composition must make its object
+/// locking order consistent with that contract.
+///
+/// Channel write and read execute at capture and report their transfer lanes
+/// through RingOperationOutcome. Channel.call is asynchronous: success is
+/// `submitted` after the backend reserves its Service completion, while
+/// validation and immediate terminal outcomes are `finished`.
+public protocol PortRingBackend {
+  mutating func waitSignal(
+    process: UInt64, object: UInt64, mask: UInt32, mode: SignalWaitMode,
+    key: UInt64, table: borrowing HandleTable, at now: UInt64,
+    port: UInt64, queue: inout CompletionPort
+  ) -> SignalRingArmResult
+
+  mutating func setTimer(
+    process: UInt64, object: UInt64, first: UInt64, period: UInt64, slack: UInt64,
+    wake: Bool, key: UInt64, table: borrowing HandleTable, at now: UInt64,
+    port: UInt64, queue: inout CompletionPort
+  ) -> TimerArmResult
+
+  mutating func writeChannel(
+    process: UInt64, object: UInt64, message: ChannelMessageSubmission,
+    key: UInt64, table: borrowing HandleTable, at now: UInt64
+  ) -> RingOperationOutcome
+
+  mutating func readChannel(
+    process: UInt64, object: UInt64, message: ChannelMessageSubmission,
+    key: UInt64, table: borrowing HandleTable, at now: UInt64
+  ) -> RingOperationOutcome
+
+  mutating func callChannel(
+    process: UInt64, object: UInt64, parameterBlock: UInt64, deadline: UInt64,
+    key: UInt64, table: borrowing HandleTable, at now: UInt64,
+    port: UInt64, queue: inout CompletionPort
+  ) -> RingOperationOutcome
+}
+
+private func signalError(_ result: SignalArmResult) -> UInt32 {
+  switch result {
+  case .armed: return 0
+  case .invalidArgument: return 1
+  case .invalidHandle: return 2
+  case .wrongType: return 3
+  case .denied: return 4
+  case .limit: return 33
+  }
+}
+
+private func timerError(_ result: TimerArmResult) -> UInt32 {
+  switch result {
+  case .armed: return 0
+  case .invalidArgument: return 1
+  case .invalidHandle: return 2
+  case .wrongType: return 3
+  case .denied: return 4
+  case .notEntitled: return 5
+  case .limit: return 33
+  }
+}
+
+private func submissionRecordKey(_ record: borrowing RingRecord) -> UInt64 {
+  UInt64(record.words[0]) | UInt64(record.words[1]) << 32
+}
+
+private func coreCompletionKind(_ opcode: UInt32) -> UInt32 {
+  switch PortSubmissionOpcode(rawValue: opcode) {
+  case .signalWait: return 1
+  case .timerSet, .timerSetPeriodic: return 2
+  case .channelWrite, .channelRead: return 3
+  case .channelCall: return 10
+  case nil: return 0
+  }
+}
+
+/// Total interpreter for namespace-zero port submission records. It owns the
+/// ring-specific validation/error-completion policy and delegates object
+/// resolution, memory access and backend execution to PortRingBackend. A
+/// record is consumed exactly when either ownership moved to a backend or its
+/// terminal completion was queued; temporary capacity pressure leaves it
+/// unacknowledged for a later turn.
+public struct CorePortRingWork<Backend: PortRingBackend & PortNotifications>: PortRingWork {
+  public var backend: Backend
+  public init(backend: Backend) { self.backend = backend }
+
+  private func post(
+    queue: inout CompletionPort, key: UInt64, kind: UInt32, error: UInt32,
+    at now: UInt64, result0: UInt64 = 0, result1: UInt64 = 0, aux: UInt64 = 0,
+    detail: UInt64 = 0
+  ) -> Bool {
+    var packet = PortPacket()
+    packet.key = key
+    packet.error = error
+    packet.detail = detail
+    packet.kind = kind
+    packet.result0 = result0
+    packet.result1 = result1
+    packet.aux = aux
+    packet.timestamp = now
+    return queue.postKernel(packet)
+  }
+
+  private mutating func postAndWake(
+    port: UInt64, queue: inout CompletionPort, key: UInt64, kind: UInt32,
+    error: UInt32, at now: UInt64, result0: UInt64 = 0, result1: UInt64 = 0,
+    aux: UInt64 = 0, detail: UInt64 = 0
+  ) -> Bool {
+    guard post(
+      queue: &queue, key: key, kind: kind, error: error, at: now,
+      result0: result0, result1: result1, aux: aux, detail: detail)
+    else { return false }
+    backend.wakeOne(port: port)
+    return true
+  }
+
+  private mutating func finishOutcome(
+    _ outcome: RingOperationOutcome, port: UInt64, queue: inout CompletionPort,
+    key: UInt64, kind: UInt32, at now: UInt64
+  ) -> Bool {
+    switch outcome {
+    case .submitted: return true
+    case .capacity: return false
+    case .finished(let error, let result0, let result1, let aux, let detail):
+      return postAndWake(
+        port: port, queue: &queue, key: key, kind: kind, error: error,
+        at: now, result0: result0, result1: result1, aux: aux, detail: detail)
+    }
+  }
+
+  public mutating func capture(
+    process: UInt64, port: UInt64, record: borrowing RingRecord,
+    table: borrowing HandleTable, at now: UInt64, queue: inout CompletionPort
+  ) -> Bool {
+    guard let frame = PortSubmissionFrame(record: record) else {
+      return postAndWake(
+        port: port, queue: &queue, key: submissionRecordKey(record), kind: 0,
+        error: 1, at: now)
+    }
+    let key = frame.key
+    guard PortSubmissionOpcode.namespace(frame.opcode) == 0 else {
+      return postAndWake(
+        port: port, queue: &queue, key: key, kind: 0, error: 10, at: now,
+        detail: UInt64(frame.opcode))
+    }
+    guard let submission = PortSubmission(frame: frame) else {
+      let known = PortSubmissionOpcode(rawValue: frame.opcode) != nil
+      return postAndWake(
+        port: port, queue: &queue, key: key, kind: coreCompletionKind(frame.opcode),
+        error: known ? 1 : 10, at: now, detail: UInt64(frame.opcode))
+    }
+    switch submission.payload {
+    case .signalWait(let wait):
+      let mode: SignalWaitMode
+      switch wait.options {
+      case .once: mode = .once
+      case .repeat: mode = .level
+      case .edge: mode = .edge
+      }
+      let result = backend.waitSignal(
+        process: process, object: submission.object, mask: wait.mask, mode: mode,
+        key: key, table: table, at: now, port: port, queue: &queue)
+      if result.status == .armed {
+        if result.wake > 0 { backend.wakeOne(port: port) }
+        return true
+      }
+      return postAndWake(
+        port: port, queue: &queue, key: key, kind: 1,
+        error: signalError(result.status), at: now)
+    case .timer(let timer, periodic: let periodic):
+      let result = backend.setTimer(
+        process: process, object: submission.object, first: timer.first,
+        period: periodic ? timer.period : 0, slack: timer.slack, wake: timer.wake,
+        key: key, table: table, at: now, port: port, queue: &queue)
+      if result == .armed { return true }
+      return postAndWake(
+        port: port, queue: &queue, key: key, kind: 2,
+        error: timerError(result), at: now)
+    case .channelWrite(let message):
+      return finishOutcome(
+        backend.writeChannel(
+          process: process, object: submission.object, message: message,
+          key: key, table: table, at: now),
+        port: port, queue: &queue, key: key, kind: 3, at: now)
+    case .channelRead(let message):
+      return finishOutcome(
+        backend.readChannel(
+          process: process, object: submission.object, message: message,
+          key: key, table: table, at: now),
+        port: port, queue: &queue, key: key, kind: 3, at: now)
+    case .channelCall(let parameterBlock):
+      return finishOutcome(
+        backend.callChannel(
+          process: process, object: submission.object, parameterBlock: parameterBlock,
+          deadline: submission.deadline, key: key, table: table, at: now,
+          port: port, queue: &queue),
+        port: port, queue: &queue, key: key, kind: 10, at: now)
+    }
+  }
+
+  public mutating func portEvent(_ event: PortQueueEvent) { backend.portEvent(event) }
+  public mutating func wakeOne(port: UInt64) { backend.wakeOne(port: port) }
+  public mutating func scheduleCancel(port: UInt64, source: UInt64, operation: PortOperation) {
+    backend.scheduleCancel(port: port, source: source, operation: operation)
+  }
+}

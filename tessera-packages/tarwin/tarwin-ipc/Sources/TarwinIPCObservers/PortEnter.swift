@@ -1,5 +1,6 @@
 import Synchronization
 import TarwinIPC
+import TarwinObject
 
 public enum PortEnterDecision: Equatable {
   case ready, wouldSleep
@@ -21,7 +22,7 @@ public enum PortQueueEvent: Equatable {
 public protocol PortRingWork: PortNotifications {
   mutating func capture(
     process: UInt64, port: UInt64, record: borrowing RingRecord,
-    queue: inout CompletionPort
+    table: borrowing HandleTable, at now: UInt64, queue: inout CompletionPort
   ) -> Bool
 }
 
@@ -63,13 +64,14 @@ struct OwnedPortRings: ~Copyable {
   }
 
   mutating func turn<W: PortRingWork>(
-    process: UInt64, port: UInt64, queue: inout CompletionPort, deadline: UInt64,
-    now: UInt64, work: inout W
+    process: UInt64, port: UInt64, queue: inout CompletionPort, table: borrowing HandleTable,
+    deadline: UInt64, now: UInt64, work: inout W
   ) -> PortEnterDecision {
     let before = flush(port: port, queue: &queue) { work.portEvent($0) }
     guard before == 0 else { return .error(before) }
     let submit = submissions.drain(budget: 64) { record in
-      work.capture(process: process, port: port, record: record, queue: &queue)
+      work.capture(
+        process: process, port: port, record: record, table: table, at: now, queue: &queue)
     }
     if submit.notifyPeer { work.portEvent(.notifyPeer(port, completion: false)) }
     switch submit.stop {

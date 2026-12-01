@@ -30,7 +30,7 @@ final class KernelLockTests: XCTestCase {
     XCTAssertTrue(order.exit(thread: 0, class: 1))
     XCTAssertTrue(order.exit(thread: 0, class: 0))
     XCTAssertEqual(order.heldDepth(thread: 0), 0)
-    XCTAssertEqual(TarwinSyncDiagnostic.lockOrderCycle, "TARWIN-P0004")
+    XCTAssertEqual(String(describing: TarwinSyncDiagnostic.lockOrderCycle), "TARWIN-P0004")
   }
 
   private func withMutex(_ body: (borrowing KernelMutex) -> Void) {
@@ -221,6 +221,79 @@ final class KernelLockTests: XCTestCase {
       XCTAssertEqual(lock.unlockWrite(thread: 3, wake: { wakes.append($0) }), .handedOff)
       XCTAssertEqual(wakes, [RwWake(kind: .read, thread: 4, context: 404)])
       XCTAssertEqual(lock.unlockRead(thread: 4), .unlocked)
+    }
+  }
+
+  func testRwLockReaderOwnerSlotsAreNotASemanticReaderLimit() {
+    withRwLock { lock in
+      XCTAssertEqual(lock.readLock(thread: 1, context: 101, precedence: 4), .acquired)
+      XCTAssertEqual(lock.readLock(thread: 2, context: 202, precedence: 4), .acquired)
+      guard case .queued = lock.readLock(thread: 3, context: 303, precedence: 4),
+        case .queued = lock.readLock(thread: 4, context: 404, precedence: 4)
+      else { return XCTFail("readers did not wait for owner slots") }
+
+      var wakes: [RwWake] = []
+      XCTAssertEqual(lock.unlockRead(thread: 1, wake: { wakes.append($0) }), .handedOff)
+      XCTAssertEqual(wakes, [RwWake(kind: .read, thread: 3, context: 303)])
+      XCTAssertEqual(lock.unlockRead(thread: 2, wake: { wakes.append($0) }), .handedOff)
+      XCTAssertEqual(wakes, [
+        RwWake(kind: .read, thread: 3, context: 303),
+        RwWake(kind: .read, thread: 4, context: 404),
+      ])
+      XCTAssertEqual(lock.unlockRead(thread: 3), .unlocked)
+      XCTAssertEqual(lock.unlockRead(thread: 4), .unlocked)
+    }
+  }
+
+  func testRwLockCancellingOnlyWriterWakesReadersBlockedByWriterPreference() {
+    withRwLock { lock in
+      XCTAssertEqual(lock.readLock(thread: 1, context: 101, precedence: 4), .acquired)
+      var writerTicket: RwTicket?
+      switch lock.writeLock(thread: 2, context: 202, precedence: 6) {
+      case .queued(let ticket): writerTicket = ticket
+      default: return XCTFail("writer did not queue")
+      }
+      guard case .queued = lock.readLock(thread: 3, context: 303, precedence: 4)
+      else { return XCTFail("reader did not queue behind writer") }
+      guard let writerTicket else { return XCTFail("writer ticket missing") }
+
+      var wakes: [RwWake] = []
+      XCTAssertTrue(lock.cancel(writerTicket, wake: { wakes.append($0) }))
+      XCTAssertEqual(wakes, [RwWake(kind: .read, thread: 3, context: 303)])
+      XCTAssertEqual(lock.unlockRead(thread: 1), .unlocked)
+      XCTAssertEqual(lock.unlockRead(thread: 3), .unlocked)
+    }
+  }
+
+  func testRwLockWritersStayFifoAcrossCancelledSlotReuse() {
+    withRwLock { lock in
+      XCTAssertEqual(lock.readLock(thread: 1, context: 101, precedence: 4), .acquired)
+      XCTAssertEqual(lock.readLock(thread: 2, context: 202, precedence: 4), .acquired)
+
+      var tickets: [RwTicket] = []
+      for thread: UInt64 in [3, 4, 5] {
+        guard case .queued(let ticket) = lock.writeLock(
+          thread: thread, context: thread * 100 + 3, precedence: 6)
+        else { return XCTFail("writer did not queue") }
+        tickets.append(ticket)
+      }
+      XCTAssertTrue(lock.cancel(tickets[0]))
+      guard case .queued = lock.writeLock(thread: 6, context: 603, precedence: 6)
+      else { return XCTFail("cancelled writer slot was not reusable") }
+
+      var wakes: [RwWake] = []
+      XCTAssertEqual(lock.unlockRead(thread: 1, wake: { wakes.append($0) }), .unlocked)
+      XCTAssertEqual(lock.unlockRead(thread: 2, wake: { wakes.append($0) }), .handedOff)
+      XCTAssertEqual(wakes, [RwWake(kind: .write, thread: 4, context: 403)])
+
+      wakes.removeAll()
+      XCTAssertEqual(lock.unlockWrite(thread: 4, wake: { wakes.append($0) }), .handedOff)
+      XCTAssertEqual(wakes, [RwWake(kind: .write, thread: 5, context: 503)])
+
+      wakes.removeAll()
+      XCTAssertEqual(lock.unlockWrite(thread: 5, wake: { wakes.append($0) }), .handedOff)
+      XCTAssertEqual(wakes, [RwWake(kind: .write, thread: 6, context: 603)])
+      XCTAssertEqual(lock.unlockWrite(thread: 6), .unlocked)
     }
   }
 

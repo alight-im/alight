@@ -8,7 +8,8 @@ import XCTest
 private struct EnterWork: PortRingWork {
   var captured = 0
   mutating func capture(
-    process: UInt64, port: UInt64, record: borrowing RingRecord, queue: inout CompletionPort
+    process: UInt64, port: UInt64, record: borrowing RingRecord,
+    table: borrowing HandleTable, at now: UInt64, queue: inout CompletionPort
   ) -> Bool {
     captured += 1
     return true
