@@ -732,15 +732,19 @@ private func withJobTable(_ body: (inout JobTable) throws -> Void) throws {
     let backtrace: [UInt64] = [0x100]
     var scratch = [UInt64](repeating: 0, count: 4)
     var delivered: [UInt64] = []
+    var chainCount = 0
     let resolution = registers.withUnsafeBufferPointer { regs in
       backtrace.withUnsafeBufferPointer { trace in
-        scratch.withUnsafeMutableBufferPointer { ancestors in
-          guard let message = ExceptionMessage(
-            kind: .breakpoint, faultingAddress: 0x2000, registers: regs, backtrace: trace)
+        scratch.withUnsafeMutableBufferPointer { ancestorStorage in
+          guard let count = table.exceptionChannelChain(of: 2, into: ancestorStorage),
+            let message = ExceptionMessage(
+              kind: .breakpoint, faultingAddress: 0x2000, registers: regs, backtrace: trace)
           else { return ExceptionResolution.processTerminated(recordCrashReport: false) }
+          chainCount = count
+          let ancestors = UnsafeBufferPointer(start: ancestorStorage.baseAddress, count: count)
           return ExceptionRouter.route(
-            message, threadChannel: nil, processChannel: 5, job: 2, in: table,
-            ancestorScratch: ancestors, systemCrashHandler: 99
+            message, threadChannel: nil, processChannel: 5,
+            ancestorJobChannels: ancestors, systemCrashHandler: 99
           ) { channel, _ in
             delivered.append(channel)
             return channel == 10 ? .resumeThread : .unavailable
@@ -748,24 +752,29 @@ private func withJobTable(_ body: (inout JobTable) throws -> Void) throws {
         }
       }
     }
+    #expect(chainCount == 2)
     #expect(delivered == [5, 20, 10])
     #expect(resolution == .threadResumed(channel: 10))
 
     var short = [UInt64](repeating: 0, count: 1)
-    let truncated = registers.withUnsafeBufferPointer { regs in
+    let truncatedCount = short.withUnsafeMutableBufferPointer { ancestors in
+      table.exceptionChannelChain(of: 2, into: ancestors)
+    }
+    #expect(truncatedCount == nil)
+
+    let unrouted = registers.withUnsafeBufferPointer { regs in
       backtrace.withUnsafeBufferPointer { trace in
-        short.withUnsafeMutableBufferPointer { ancestors in
-          guard let message = ExceptionMessage(
-            kind: .breakpoint, faultingAddress: 0x2000, registers: regs, backtrace: trace)
-          else { return ExceptionResolution.processTerminated(recordCrashReport: false) }
-          return ExceptionRouter.route(
-            message, threadChannel: nil, processChannel: nil, job: 2, in: table,
-            ancestorScratch: ancestors, systemCrashHandler: 99
-          ) { _, _ in .unavailable }
-        }
+        guard let message = ExceptionMessage(
+          kind: .breakpoint, faultingAddress: 0x2000, registers: regs, backtrace: trace)
+        else { return ExceptionResolution.threadTerminated(channel: 0) }
+        return ExceptionRouter.route(
+          message, threadChannel: nil, processChannel: nil,
+          ancestorJobChannels: UnsafeBufferPointer(start: nil, count: 0),
+          systemCrashHandler: 99
+        ) { _, _ in .unavailable }
       }
     }
-    #expect(truncated == .processTerminated(recordCrashReport: true))
+    #expect(unrouted == .processTerminated(recordCrashReport: true))
   }
 }
 

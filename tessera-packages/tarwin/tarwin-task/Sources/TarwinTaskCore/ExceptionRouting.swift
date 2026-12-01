@@ -30,8 +30,9 @@ public enum SynchronousFaultKind: Equatable, Sendable {
     case .stackProtector: TIRRuntimeFault.stackProtector
     case .stackOverflowGuard: TIRRuntimeFault.stackOverflowGuard
     case .tagCheck: TIRRuntimeFault.tagCheck
+    case .shadowStack: TIRRuntimeFault.returnAddressIntegrity
     case .unmappedPage, .permission, .alignment, .undefinedInstruction, .breakpoint,
-      .pointerAuthentication, .controlFlow, .shadowStack: nil
+      .pointerAuthentication, .controlFlow: nil
     }
   }
 }

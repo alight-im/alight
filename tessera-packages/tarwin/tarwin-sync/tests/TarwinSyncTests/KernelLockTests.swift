@@ -474,9 +474,16 @@ final class KernelLockTests: XCTestCase {
         slot: 0, key: first, width: 4, expected: piWord, deadline: .max, owner: 19,
         load: { piWord }, now: { 0 }, change: change)
       else { return XCTFail("requeue waiter did not block") }
-      let result = queue.requeue(from: first, wake: 0, to: target, move: 1, newOwner: 23, change: change)
+      var ownerSamples = 0
+      let result = queue.requeue(
+        from: first, wake: 0, to: target, move: 1,
+        newOwner: {
+          ownerSamples += 1
+          return 23
+        }, change: change)
       XCTAssertEqual(result?.woken, 0)
       XCTAssertEqual(result?.moved, 1)
+      XCTAssertEqual(ownerSamples, 1)
       XCTAssertEqual(moved, 1)
       XCTAssertEqual(queue.wake(first, count: 1, change: change), 0)
       XCTAssertEqual(queue.wake(target, count: 1, change: change), 1)
