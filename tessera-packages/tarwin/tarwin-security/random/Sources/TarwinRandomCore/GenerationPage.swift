@@ -163,6 +163,19 @@ public struct RandomGenerationPageWriter: ~Copyable {
 public struct RandomGenerationPageReader {
   private let words: UnsafePointer<GenerationAtomicUInt64>
 
+  /// Where the kernel maps the page: the shared page that follows the time
+  /// page in the region at the top of the user range. The baseline layout
+  /// uses 47 bits; wider 56-bit user ranges use the same region position in
+  /// their wider space. Other widths are not a Tarwin user address-space
+  /// layout and fail closed.
+  @_semantics("tarwin.context.any")
+  public static func address(userRangeBits: UInt64, pageSize: UInt64) -> UInt64? {
+    guard userRangeBits == 47 || userRangeBits == 56,
+      pageSize == 4096 || pageSize == 16_384
+    else { return nil }
+    return (UInt64(1) << userRangeBits) - (UInt64(1) << 36) + pageSize
+  }
+
   /// Nil unless `page` is exactly one naturally aligned 4 KiB or 16 KiB
   /// page whose four first words the writer initialized as atomics.
   @_semantics("tarwin.context.any")
