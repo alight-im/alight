@@ -148,12 +148,15 @@ final class JobControlTests: XCTestCase {
     XCTAssertEqual(calls.argumentCount(for: TarwinCall.jobCreate), 2)
     XCTAssertEqual(calls.argumentCount(for: TarwinCall.jobSetPolicy), 2)
     XCTAssertEqual(calls.argumentCount(for: TarwinCall.jobKill), 1)
-    XCTAssertNil(calls.argumentCount(for: TarwinCall.jobFreeze))
+    XCTAssertEqual(calls.argumentCount(for: TarwinCall.jobFreeze), 1)
+    XCTAssertEqual(calls.argumentCount(for: TarwinCall.jobThaw), 1)
     XCTAssertEqual(f.invoke(&calls, TarwinCall.jobKill, []).code, 1)
     XCTAssertEqual(f.invoke(&calls, TarwinCall.jobKill, [f.rootName, 0]).code, 1)
-    XCTAssertEqual(f.invoke(&calls, TarwinCall.jobFreeze, [f.rootName]).code, 10)
+    XCTAssertEqual(f.invoke(&calls, TarwinCall.jobFreeze, []).code, 1)
+    XCTAssertEqual(f.invoke(&calls, TarwinCall.jobFreeze, [0]).code, 2)
     XCTAssertEqual(f.invoke(&calls, TarwinCall.jobCreate, [0, JobFixture.policyAddress]).code, 2)
     let event = f.installExtraHandle()
+    XCTAssertEqual(f.invoke(&calls, TarwinCall.jobThaw, [event]).code, 3)
     XCTAssertEqual(f.invoke(&calls, TarwinCall.jobCreate, [event, JobFixture.policyAddress]).code, 3)
     // The policy bytes are never copied for a handle without Manage.
     f.fault = true
@@ -249,6 +252,32 @@ final class JobControlTests: XCTestCase {
     // The rolled-back child is not registered in the tree.
     XCTAssertEqual(f.lastUnmintedKoid != 0, true)
     XCTAssertNil(f.tree.key(ofKoid: f.lastUnmintedKoid))
+  }
+
+  func testFreezeAndThawRecheckEveryMemberWithoutKillingThem() {
+    let f = JobFixture()!
+    var calls = JobControlCalls(context: f)
+    f.policy()
+    let created = f.invoke(&calls, TarwinCall.jobCreate, [f.rootName, JobFixture.policyAddress])
+    XCTAssertEqual(created.status, 0)
+    guard let key = f.childKey(of: created.first) else { return XCTFail() }
+    let ids = KoidSource()
+    var member = ObjectHeader(
+      source: ids, ownerJob: key.id, kind: TarwinKind.process, maximumRights: 0)!
+    guard let process = f.tree.attach(member, to: key) else { return XCTFail() }
+    XCTAssertEqual(f.tree.returnGate(process), .run)
+
+    XCTAssertEqual(f.invoke(&calls, TarwinCall.jobFreeze, [created.first]).status, 0)
+    XCTAssertEqual(f.tree.returnGate(process), .frozen)
+    XCTAssertEqual(f.stops, [process])
+    // Freezing is idempotent at the call surface but never turns into a kill.
+    XCTAssertEqual(f.invoke(&calls, TarwinCall.jobFreeze, [created.first]).status, 0)
+    XCTAssertEqual(f.tree.returnGate(process), .frozen)
+
+    XCTAssertEqual(f.invoke(&calls, TarwinCall.jobThaw, [created.first]).status, 0)
+    XCTAssertEqual(f.tree.returnGate(process), .run)
+    XCTAssertEqual(f.stops, [process, process, process])
+    _ = consume member
   }
 
   func testKillStopsMemberProcesses() {
