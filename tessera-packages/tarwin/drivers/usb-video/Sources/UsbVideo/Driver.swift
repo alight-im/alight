@@ -167,6 +167,7 @@ private final class Stream {
     case start(tag: UInt32)
     case stop(tag: UInt32, close: Bool)
     case control(tag: UInt32)
+    case still(tag: UInt32)
   }
 
   let index: Int
@@ -189,6 +190,14 @@ private final class Stream {
   /// dwMaxPayloadTransferSize.
   var payloadLimit = 0
   var counters = CameraCounters()
+
+  /// Whether the streaming interface has the class's still image
+  /// trigger control, read once while the function comes up.
+  var hasStill = false
+  /// A trigger the device accepted whose still frame has yet to arrive.
+  var stilling = false
+  /// Whether the frame being put together carries the still image mark.
+  var frameIsStill = false
 
   var pending: Pending?
   var owed: [CameraEvent] = []
@@ -308,6 +317,11 @@ public final class UsbVideoDriver {
     case probeGet(stream: Int)
     case commit(stream: Int)
     case setControl(stream: Int, control: Int, Int32)
+    case readStillInfo(stream: Int)
+    case stillProbeSet(stream: Int)
+    case stillProbeGet(stream: Int)
+    case stillCommit(stream: Int)
+    case stillTrigger(stream: Int)
   }
   private struct Job {
     var setup: UsbSetup
@@ -435,6 +449,11 @@ public final class UsbVideoDriver {
         }
         for read in reads { enqueue(readJob(stream, slot, read)) }
       }
+      // Whether the streaming interface takes still image triggers.
+      enqueue(
+        Job(
+          setup: streaming(0x86, 5, stream), inputLength: 1,
+          purpose: .readStillInfo(stream: stream.index)))
     }
     pumpControl(&result)
     flush(&result)
@@ -772,7 +791,64 @@ public final class UsbVideoDriver {
             tag: tag, completion.status == .stalled ? .invalid : .failed,
             value: control.current ?? 0))
       }
+    case .readStillInfo(let index):
+      // Bit 1 of the information byte: the trigger can be set, which is
+      // the whole of still capture. A stall means no such control.
+      streams[index].hasStill = ok && !bytes.isEmpty && bytes[0] & 2 != 0
+    case .stillProbeSet(let index):
+      guard case .still? = streams[index].pending else { break }
+      if ok {
+        enqueue(
+          Job(
+            setup: streaming(0x81, 3, streams[index]), inputLength: 11,
+            purpose: .stillProbeGet(stream: index)))
+      } else {
+        stillRefused(index, completion.status == .stalled ? .unsupported : .failed)
+      }
+    case .stillProbeGet(let index):
+      let stream = streams[index]
+      guard case .still? = stream.pending else { break }
+      // The still the device agreed to is the stream's own format and
+      // frame, or there is no capture.
+      guard ok, bytes.count >= 11, bytes[0] == stream.probe[2], bytes[1] == stream.probe[3]
+      else {
+        stillRefused(index, .failed)
+        break
+      }
+      enqueue(
+        Job(
+          setup: streaming(0x01, 4, stream), output: Array(bytes.prefix(11)),
+          purpose: .stillCommit(stream: index)))
+    case .stillCommit(let index):
+      guard case .still? = streams[index].pending else { break }
+      if ok {
+        // 1: transmit one still image.
+        enqueue(
+          Job(
+            setup: streaming(0x01, 5, streams[index]), output: [1],
+            purpose: .stillTrigger(stream: index)))
+      } else {
+        stillRefused(index, .failed)
+      }
+    case .stillTrigger(let index):
+      let stream = streams[index]
+      guard case .still? = stream.pending else { break }
+      if ok {
+        // The still comes as a marked frame of the running stream.
+        stream.stilling = true
+      } else {
+        stillRefused(index, .failed)
+      }
     }
+  }
+
+  /// Answers a capture its device would not carry out or answer.
+  private func stillRefused(_ index: Int, _ status: CameraStatus) {
+    let stream = streams[index]
+    guard case .still(let tag)? = stream.pending else { return }
+    stream.pending = nil
+    stream.stilling = false
+    stream.owed.append(.still(tag: tag, status, frame: 0))
   }
 
   /// Takes the stream parameters the device answered a probe with. The
@@ -872,7 +948,8 @@ public final class UsbVideoDriver {
       }
       return CameraDescription(
         modes: modes, controls: controls,
-        hasButton: stream.shape.hasButton && function.status != nil)
+        hasButton: stream.shape.hasButton && function.status != nil,
+        hasStillCapture: stream.hasStill)
     }
     result.events.append(.ready(descriptions))
     listen()
@@ -1052,6 +1129,29 @@ public final class UsbVideoDriver {
         close(stream)
         reply(.done)
       }
+    case .captureStill(let tag):
+      func answer(_ status: CameraStatus) {
+        stream.owed.append(.still(tag: tag, status, frame: 0))
+      }
+      guard stream.hasStill else { return answer(.unsupported) }
+      // The still travels in the video stream (the class's method 2),
+      // so there is no capture while the stream does not run.
+      guard stream.state == .running else { return answer(.invalid) }
+      stream.pending = .still(tag: tag)
+      // The still has the stream's own format and frame: its first two
+      // bytes are the indexes the video negotiation committed. The rest
+      // is the most the still may move, as the stream agreed it.
+      var parameters = [UInt8](repeating: 0, count: 11)
+      parameters[0] = stream.probe[2]
+      parameters[1] = stream.probe[3]
+      for byte in 0..<4 {
+        parameters[3 + byte] = UInt8(truncatingIfNeeded: stream.frameBytes >> (8 * byte))
+        parameters[7 + byte] = UInt8(truncatingIfNeeded: stream.payloadLimit >> (8 * byte))
+      }
+      enqueue(
+        Job(
+          setup: streaming(0x01, 3, stream), output: parameters,
+          purpose: .stillProbeSet(stream: stream.index)))
     case .setControl(let which, let asked, let tag):
       guard
         let slot = stream.controls.firstIndex(where: { $0.alive && $0.shape.control == which }),
@@ -1089,6 +1189,7 @@ public final class UsbVideoDriver {
     stream.setting = nil
     stream.probe = []
     stream.clockFrequency = 0
+    stream.stilling = false
     stream.buffer.setState(.closed)
   }
 
@@ -1119,6 +1220,7 @@ public final class UsbVideoDriver {
     stream.assembling = false
     stream.ended = nil
     stream.inPayload = false
+    stream.stilling = false
     stream.state = .running
     stream.buffer.setState(.running)
     stream.owed.append(.reply(tag: tag, .done, value: 0))
@@ -1301,6 +1403,8 @@ public final class UsbVideoDriver {
       stream.frameTime = time
       stream.pts = nil
       stream.stc = nil
+      // Bit 5: the frame is a still image capture.
+      stream.frameIsStill = info & 0x20 != 0
       stream.buffer.begin()
     }
     // The presentation stamp is the frame's own in every payload; the
@@ -1391,6 +1495,19 @@ public final class UsbVideoDriver {
       stream.buffer.drop()
       stream.counters.framesDropped += 1
     }
+    // The device transmits one still for a trigger: whether it arrived
+    // whole or not, the capture is answered here. Frames that are no
+    // still pass by while it is waited for.
+    if stream.stilling, stream.frameIsStill {
+      stream.stilling = false
+      if case .still(let tag)? = stream.pending {
+        stream.pending = nil
+        stream.owed.append(
+          .still(
+            tag: tag, whole ? .done : .failed,
+            frame: whole ? stream.buffer.delivered : 0))
+      }
+    }
   }
 
   // MARK: Clients
@@ -1426,11 +1543,13 @@ public final class UsbVideoDriver {
     for stream in streams {
       if let pending = stream.pending {
         stream.pending = nil
-        let tag: UInt32
+        stream.stilling = false
         switch pending {
-        case .configure(let t), .start(let t), .stop(let t, _), .control(let t): tag = t
+        case .configure(let tag), .start(let tag), .stop(let tag, _), .control(let tag):
+          stream.owed.append(.reply(tag: tag, .failed, value: 0))
+        case .still(let tag):
+          stream.owed.append(.still(tag: tag, .failed, frame: 0))
         }
-        stream.owed.append(.reply(tag: tag, .failed, value: 0))
       }
       if stream.state == .running {
         stream.owed.append(.stopped(removed ? .deviceRemoved : .deviceFailed))

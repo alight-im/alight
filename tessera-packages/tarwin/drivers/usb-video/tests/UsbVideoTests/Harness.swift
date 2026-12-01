@@ -44,6 +44,8 @@ final class StreamClient {
   var fromDriver: RingEndpoint
   var buffer: CameraBufferClient!
   var replies: [UInt32: (status: CameraStatus, value: Int32)] = [:]
+  /// The answers to still captures, by tag.
+  var stills: [UInt32: (status: CameraStatus, frame: UInt64)] = [:]
   var events: [CameraEvent] = []
   var malformed = 0
   private var nextTag: UInt32 = 1
@@ -75,6 +77,8 @@ final class StreamClient {
       }
       if case .reply(let tag, let status, let value) = event {
         replies[tag] = (status, value)
+      } else if case .still(let tag, let status, let frame) = event {
+        stills[tag] = (status, frame)
       } else {
         events.append(event)
       }

@@ -5,8 +5,9 @@ Video Class 1.0, 1.1 and 1.5) and the `Camera` family it offers.
 
 - `CameraDevice` is the family: a camera's description (its modes: pixel
   format, size and frame intervals; its controls with their ranges; whether
-  it has a button), the requests and events of its stream (`Wire.swift`:
-  configure, start, stop, close, set a control; replies, controls the
+  it has a button, whether it captures stills), the requests and events of
+  its stream (`Wire.swift`: configure, start, stop, close, set a control,
+  capture a still; replies, controls the
   camera changed itself, the button, unasked stops) and the frame buffer
   the driver and the camera service share (`Buffer.swift`): a round of
   slots the driver writes whole frames into, each with its number and the
@@ -37,6 +38,14 @@ Video Class 1.0, 1.1 and 1.5) and the `Camera` family it offers.
   client. Absolute pan and tilt are separate `Camera` controls in arc
   seconds, as the family exposes them, while the class carries them as one
   eight-byte pair: setting either carries the other's current value unchanged.
+  A camera whose streaming interface has the class's still image trigger
+  control captures stills (`captureStill` while the stream runs): the
+  driver negotiates the still's shape through the still probe and commit
+  controls, triggers one capture, and the still comes as a frame of the
+  running stream whose payloads carry the still image mark (the class's
+  method 2), in the stream's own format and size, answered with its
+  number in the buffer. A still the bus loses fails its capture; one the
+  camera never sends fails with whatever ends the stream.
 - `UsbVideoNodeDriver` is the DeviceKit driver around it (`NodeDriver.swift`),
   bound to the node of the function's VideoControl interface. It opens the
   `UsbDevice` session on that node (refusing a node that does not reach the
@@ -52,7 +61,8 @@ Video Class 1.0, 1.1 and 1.5) and the `Camera` family it offers.
   specification: uncompressed, MJPEG and frame-based H.264 frames over
   isochronous settings or a bulk endpoint, in any of the three revisions,
   with controls, a
-  status endpoint and frames that go wrong on request. It checks the
+  status endpoint, still image capture into the video stream and frames
+  that go wrong on request. It checks the
   negotiation, the setting chosen and every control request against the
   class rules.
 
@@ -71,6 +81,8 @@ bulk transfers.
 - A conformer of `UsbVideoEnvironment` over the driver runtime, which does
   not exist yet.
 - Stream-based formats (the payload formats of their own that are not
-  frame-based), still image capture, extension units, and the controls
+  frame-based), still capture over a dedicated pipe and stills of their
+  own format and size (method 1, and shapes other than the stream's in
+  method 2), extension units, and the controls
   `CameraControl` does not name: the relative and momentary controls, the
   digital window and the region of interest.

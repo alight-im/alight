@@ -607,4 +607,98 @@ final class DriverTests: XCTestCase {
     XCTAssertGreaterThanOrEqual(rig.client.taken.count, before + 2)
     rig.assertClean()
   }
+
+  // MARK: Still capture
+
+  /// Asks for one still and runs until it is answered.
+  private func capture(
+    _ rig: Rig, file: StaticString = #filePath, line: UInt = #line
+  ) throws -> (status: CameraStatus, frame: UInt64)? {
+    let tag = rig.client.tag()
+    XCTAssertTrue(rig.client.send(.captureStill(tag: tag)), file: file, line: line)
+    try rig.run(turns: 40_000) { rig.client.stills[tag] != nil }
+    return rig.client.stills[tag]
+  }
+
+  func testATriggeredStillArrivesWholeAsAFrameOfTheStream() throws {
+    for bulk in [false, true] {
+      var options = SimulatedCamera.Options()
+      options.bulk = bulk
+      let rig = try Rig(options)
+      let description = try XCTUnwrap(try rig.start().first)
+      XCTAssertTrue(description.hasStillCapture, "bulk \(bulk)")
+      try rig.stream(small)
+      try rig.run(turns: 40_000) { rig.client.taken.count >= 2 }
+      let answer = try XCTUnwrap(try capture(rig), "bulk \(bulk)")
+      XCTAssertEqual(answer.status, .done, "bulk \(bulk)")
+      XCTAssertEqual(rig.camera.stillsSent, 1, "bulk \(bulk)")
+      XCTAssertFalse(rig.camera.triggered, "bulk \(bulk)")
+      // The still is a frame of the stream, as whole as every other.
+      XCTAssertGreaterThan(answer.frame, 0, "bulk \(bulk)")
+      let still = try XCTUnwrap(rig.client.buffer.frame(answer.frame), "bulk \(bulk)")
+      XCTAssertTrue(
+        still.bytes == SimulatedCamera.frame(Int(answer.frame), mode: smallMode), "bulk \(bulk)")
+      // The stream carries on past it.
+      try rig.run(turns: 40_000) { rig.client.taken.count >= Int(answer.frame) + 2 }
+      let state = try XCTUnwrap(rig.driver.cameraState(0))
+      XCTAssertEqual(state.counters.framesDropped, 0, "bulk \(bulk)")
+      XCTAssertEqual(state.counters.payloadErrors, 0, "bulk \(bulk)")
+      rig.assertClean()
+    }
+  }
+
+  func testAStillCaptureNeedsARunningStreamAndACameraThatCaptures() throws {
+    var options = SimulatedCamera.Options()
+    options.stillCapture = false
+    let rig = try Rig(options)
+    let description = try XCTUnwrap(try rig.start().first)
+    XCTAssertFalse(description.hasStillCapture)
+    try rig.stream(small)
+    XCTAssertEqual(try capture(rig)?.status, .unsupported)
+    rig.assertClean()
+
+    let running = try Rig()
+    try running.start()
+    // Neither closed nor configured-but-standing-still is running.
+    XCTAssertEqual(try capture(running)?.status, .invalid)
+    XCTAssertEqual(
+      try running.ask { .configure(small, tag: $0) }?.status, .done)
+    XCTAssertEqual(try capture(running)?.status, .invalid)
+    // The camera was never asked for a still it cannot give.
+    XCTAssertNil(running.client.events.first)
+    running.assertClean()
+  }
+
+  func testAStillLostOnTheBusFailsItsCaptureAndTheStreamCarriesOn() throws {
+    let rig = try Rig()
+    try rig.start()
+    try rig.stream(small)
+    // Every frame of the run goes wrong on the camera's own say-so:
+    // whatever frame the still becomes, it does not arrive whole.
+    for number in 1...40 { rig.camera.faults[number] = .errorBit }
+    let answer = try XCTUnwrap(try capture(rig))
+    XCTAssertEqual(answer.status, .failed)
+    XCTAssertEqual(answer.frame, 0)
+    XCTAssertEqual(rig.camera.stillsSent, 1)
+    // The capture was answered once and the driver is none the worse.
+    XCTAssertEqual(rig.driver.state, .running)
+    rig.camera.faults = [:]
+    try rig.run(turns: 40_000) { rig.client.taken.count >= 2 }
+    rig.assertClean()
+  }
+
+  func testUnpluggingAnswersTheCaptureItHeld() throws {
+    let rig = try Rig()
+    try rig.start()
+    try rig.stream(small)
+    try rig.run(turns: 40_000) { rig.client.taken.count >= 1 }
+    let tag = rig.client.tag()
+    XCTAssertTrue(rig.client.send(.captureStill(tag: tag)))
+    rig.model.detach(port: 1)
+    try rig.run { rig.client.stills[tag] != nil }
+    let answer = try XCTUnwrap(rig.client.stills[tag])
+    XCTAssertEqual(answer.status, .failed)
+    XCTAssertEqual(answer.frame, 0)
+    XCTAssertEqual(rig.driver.state, .removed)
+  }
 }

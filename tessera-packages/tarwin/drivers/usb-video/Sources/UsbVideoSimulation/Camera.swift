@@ -36,6 +36,11 @@ public final class SimulatedCamera: SimulatedUsbDevice {
     /// the sensor's exposure and readout pipeline. The frame's
     /// presentation stamp stays its capture instant.
     public var pipelineMicroseconds = 0
+    /// Whether the streaming interface has the still image probe, commit
+    /// and trigger controls. The camera captures into the video stream,
+    /// the class's method 2: a triggered still is the stream's next
+    /// frame, every payload of it carrying the still image mark.
+    public var stillCapture = true
     public init() {}
   }
 
@@ -97,8 +102,14 @@ public final class SimulatedCamera: SimulatedUsbDevice {
   /// The bus time, in microseconds, at which each frame of the current
   /// run was captured, in frame order.
   public private(set) var captureTimes: [UInt64] = []
+  /// Stills transmitted since the stream began.
+  public private(set) var stillsSent = 0
+  /// Whether a triggered still is waiting for its frame.
+  public private(set) var triggered = false
 
   private var probe: [UInt8] = []
+  private var stillProbe: [UInt8] = []
+  private var stillCommitted: [UInt8]?
   private var notifications: [[UInt8]] = []
   // The frame on its way: its payloads, and which is next.
   private var payloads: [[UInt8]] = []
@@ -247,6 +258,10 @@ public final class SimulatedCamera: SimulatedUsbDevice {
     streaming = false
     notifications = []
     payloads = []
+    stillProbe = []
+    stillCommitted = nil
+    triggered = false
+    stillsSent = 0
   }
 
   public override func reset() {
@@ -334,6 +349,13 @@ public final class SimulatedCamera: SimulatedUsbDevice {
     guard let mode else { return }
     frameNumber += 1
     let fault = faults[frameNumber]
+    // A triggered still is the next frame the stream carries, marked in
+    // every payload's header (the class's method 2).
+    let still = triggered
+    if still {
+      triggered = false
+      stillsSent += 1
+    }
     var bytes = Self.frame(frameNumber, mode: mode)
     if case .short? = fault { bytes.removeLast(bytes.count / 3) }
     let most = (options.bulk ? options.bulkPayloadBytes : word(committed!, 22)) - headerBytes
@@ -355,6 +377,7 @@ public final class SimulatedCamera: SimulatedUsbDevice {
       let last = offset + count == bytes.count
       var info: UInt8 = 0x80 | fid
       if options.timestamps { info |= 0x0c }
+      if still { info |= 0x20 }
       if last { info |= 2 }
       if last, case .noEndOfFrame? = fault { info &= ~2 }
       if case .errorBit? = fault, offset == 0 { info |= 0x40 }
@@ -698,9 +721,10 @@ public final class SimulatedCamera: SimulatedUsbDevice {
   private func streamRequest(_ setup: SimulatedSetup, _ selector: UInt8, _ data: [UInt8])
     -> SimulatedResponse
   {
-    guard setup.index >> 8 == 0, setup.value & 0xff == 0, selector == 1 || selector == 2 else {
+    guard setup.index >> 8 == 0, setup.value & 0xff == 0, selector >= 1, selector <= 5 else {
       return .stall
     }
+    if selector >= 3 { return stillRequest(setup, selector, data) }
     switch setup.request {
     case 0x81, 0x82, 0x83, 0x87:
       return .data(selector == 2 ? committed ?? probe : probe)
@@ -733,6 +757,76 @@ public final class SimulatedCamera: SimulatedUsbDevice {
       committed = data
       if options.bulk { begin() }
       return .ack
+    default: return .stall
+    }
+  }
+
+  /// The still image probe, commit and trigger controls (USB Video
+  /// Class 1.5, sections 4.3.1.3 to 4.3.1.5): the host negotiates the
+  /// still's shape, commits it, then triggers one capture. The still
+  /// travels in the video stream, so the capture has no shape of its
+  /// own beyond what was negotiated.
+  private func stillRequest(_ setup: SimulatedSetup, _ selector: UInt8, _ data: [UInt8])
+    -> SimulatedResponse
+  {
+    // A camera without the controls stalls them; asking is no breach.
+    guard options.stillCapture else { return .stall }
+    switch setup.request {
+    case 0x86: return .data([0x03])
+    case 0x85: return .data([UInt8(selector == 5 ? 1 : 11), 0])
+    case 0x81, 0x82, 0x83, 0x87:
+      switch selector {
+      case 3:
+        guard !stillProbe.isEmpty else { return .stall }
+        return .data(stillProbe)
+      case 4:
+        guard let current = stillCommitted ?? (stillProbe.isEmpty ? nil : stillProbe) else {
+          return .stall
+        }
+        return .data(current)
+      default:
+        return .data([triggered ? 1 : 0])
+      }
+    case 0x01:
+      switch selector {
+      case 3:
+        guard data.count == 11, Int(setup.length) == 11 else {
+          noteProtocolError("still parameters of the wrong length")
+          return .stall
+        }
+        guard modes.contains(where: { $0.format == data[0] && $0.frame == data[1] }) else {
+          noteProtocolError("still parameters naming no format and frame the camera has")
+          return .stall
+        }
+        stillProbe = data
+        return .ack
+      case 4:
+        guard data.count == 11, Int(setup.length) == 11 else {
+          noteProtocolError("still parameters of the wrong length")
+          return .stall
+        }
+        guard data == stillProbe else {
+          noteProtocolError("the still committed is not the one negotiated")
+          return .stall
+        }
+        stillCommitted = data
+        return .ack
+      default:
+        guard data.count == 1, Int(setup.length) == 1, data[0] <= 1 else {
+          noteProtocolError("a still image trigger that is no trigger")
+          return .stall
+        }
+        if data[0] == 1 {
+          guard stillCommitted != nil else {
+            noteProtocolError("a still triggered before its parameters were committed")
+            return .stall
+          }
+          triggered = true
+        } else {
+          triggered = false
+        }
+        return .ack
+      }
     default: return .stall
     }
   }
