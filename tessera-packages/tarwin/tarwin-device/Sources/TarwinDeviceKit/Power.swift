@@ -61,3 +61,72 @@ public struct RuntimePowerPolicy: Equatable, Sendable {
     return target == .on ? .keepOn : .suspend(target)
   }
 }
+
+/// One manager action in a system-sleep script. Wake-event selection itself
+/// belongs to the power service (section 16.4); the manager receives that
+/// selection and leaves the selected sources armed while their devices are
+/// suspended.
+public enum SystemSleepStep: Equatable, Sendable {
+  case armWake(node: UInt64, events: [String])
+  case suspend(node: UInt64)
+  case resume(node: UInt64)
+  case disarmWake(node: UInt64)
+}
+
+/// Separate suspend and resume scripts because the power service can arm a
+/// different set on a later sleep without recomputing device topology.
+public struct SystemSleepScript: Equatable, Sendable {
+  public let suspend: [SystemSleepStep]
+  public let resume: [SystemSleepStep]
+}
+
+public extension DeviceKitRegistry {
+  /// All nodes in power-plane order: every dependent before every power
+  /// dependency it uses. Insertion validation rejects dependency cycles, so
+  /// depth-first reverse postorder is a topological order; sorted node and
+  /// dependency identifiers make unrelated portions deterministic.
+  func powerPlaneOrder() -> [UInt64] {
+    enum Mark { case visiting, done }
+    var marks: [UInt64: Mark] = [:]
+    var postorder: [UInt64] = []
+    func visit(_ id: UInt64) {
+      guard marks[id] == nil else { return }
+      marks[id] = .visiting
+      for dependency in nodes[id]?.powerDependencies.sorted() ?? [] {
+        if marks[dependency] == nil { visit(dependency) }
+      }
+      marks[id] = .done
+      postorder.append(id)
+    }
+    for id in nodes.keys.sorted() where marks[id] == nil { visit(id) }
+    return postorder.reversed()
+  }
+
+  /// Script system suspend and resume (section 16.3). Suspension is in
+  /// power-plane order and resume is exactly its reverse. For each selected
+  /// wake-capable node, arming immediately precedes suspension and disarming
+  /// immediately follows resume, so the source is armed for the whole sleep
+  /// and never remains armed in normal running state (DV-024). Unknown nodes
+  /// in `wakeEvents` are ignored rather than producing steps for devices the
+  /// registry does not have.
+  func systemSleepScript(wakeEvents: [UInt64: [String]]) -> SystemSleepScript {
+    let order = powerPlaneOrder()
+    var suspend: [SystemSleepStep] = []
+    var resume: [SystemSleepStep] = []
+    suspend.reserveCapacity(order.count * 2)
+    resume.reserveCapacity(order.count * 2)
+    for node in order {
+      if let events = wakeEvents[node], !events.isEmpty, nodes[node] != nil {
+        suspend.append(.armWake(node: node, events: events))
+      }
+      suspend.append(.suspend(node: node))
+    }
+    for node in order.reversed() {
+      resume.append(.resume(node: node))
+      if let events = wakeEvents[node], !events.isEmpty, nodes[node] != nil {
+        resume.append(.disarmWake(node: node))
+      }
+    }
+    return SystemSleepScript(suspend: suspend, resume: resume)
+  }
+}
