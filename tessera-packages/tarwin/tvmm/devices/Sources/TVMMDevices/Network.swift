@@ -64,10 +64,31 @@ public struct VirtioNetworkTxPacket: Equatable, Sendable {
   }
 }
 
+/// The transmit ownership answer of the host link. `.completed` moves the
+/// whole packet exactly once; `.wait` is definite pre-transfer backpressure,
+/// meaning the link consumed no byte and the device keeps the descriptor head.
+/// A link may drop a packet after accepting it — virtio-net transmit has no
+/// completion status — but it may never answer `.wait` after consuming one.
+public enum VirtioNetworkTransmitAnswer: Equatable, Sendable {
+  case completed
+  case wait
+}
+
+/// What one queue service call did. `.waiting` means a chain head is retained
+/// inside the device behind definite host backpressure and nothing was
+/// published; the next call retries it before consuming younger work on that
+/// queue.
+public enum VirtioNetworkQueueResult: Equatable, Sendable {
+  case idle
+  case waiting
+  case completed(interrupt: Bool)
+}
+
 /// The host end of the virtual Ethernet link. Transmit completion means the
-/// packet was consumed by the device, never that an unreliable network delivered it.
+/// packet was consumed by the link, never that an unreliable network delivered it.
 public protocol VirtioNetworkBackend: Sendable {
   func transmitNetworkPacket(_ packet: VirtioNetworkTxPacket, queuePair: Int)
+    -> VirtioNetworkTransmitAnswer
   func networkLinkStatusDidChange(up: Bool)
 }
 
@@ -109,6 +130,15 @@ public struct VirtioNetworkRxPacket: Equatable, Sendable {
   }
 }
 
+/// A transmit chain whose validated packet is waiting for link capacity. The
+/// packet bytes are device-owned state from the first transfer attempt, so a
+/// retry cannot turn later mutation of the uncompleted guest memory into a
+/// different packet.
+private struct RetainedNetworkTransmit: Equatable, Sendable {
+  var chain: VirtioDescriptorChain
+  var packet: VirtioNetworkTxPacket
+}
+
 /// virtio-net device ID 1. This reference configuration implements modern
 /// 12-byte headers, transmit checksum completion, TCP/IPv4 and TCP/IPv6
 /// transmit segmentation offload with negotiated ECN marking, receive checksum
@@ -144,6 +174,8 @@ public struct VirtioNetworkDevice: Equatable, Sendable {
   public private(set) var multicastFilter: [[UInt8]] = []
   public private(set) var vlanFilter: Set<UInt16> = []
   private var pendingReceive: [[VirtioNetworkRxPacket]]
+  /// Transmit requests held behind link backpressure, one at most a queue.
+  private var retainedTransmit: [RetainedNetworkTransmit?]
   /// Receive buffers already taken from the driver for the packet at the
   /// head of `pendingReceive`, held unpublished until enough buffers exist
   /// to complete the whole packet together. Each chain is one virtio receive
@@ -183,6 +215,7 @@ public struct VirtioNetworkDevice: Equatable, Sendable {
     self.speed = speed
     self.duplex = duplex
     pendingReceive = [[VirtioNetworkRxPacket]](repeating: [], count: maximumQueuePairs)
+    retainedTransmit = [RetainedNetworkTransmit?](repeating: nil, count: maximumQueuePairs)
     pendingReceiveBuffers = [[VirtioDescriptorChain]](repeating: [], count: maximumQueuePairs)
   }
 
@@ -197,6 +230,7 @@ public struct VirtioNetworkDevice: Equatable, Sendable {
     unicastFilter = []; multicastFilter = []; vlanFilter = []
     announceRequested = false
     for i in pendingReceive.indices { pendingReceive[i] = [] }
+    for i in retainedTransmit.indices { retainedTransmit[i] = nil }
     for i in pendingReceiveBuffers.indices { pendingReceiveBuffers[i] = [] }
   }
 
@@ -286,19 +320,13 @@ public struct VirtioNetworkDevice: Equatable, Sendable {
     return true
   }
 
-  /// Consume one transmit buffer. The header is exactly the modern 12-byte
-  /// virtio_net_hdr; `num_buffers` is transmit-side reserved and must be zero.
-  @discardableResult
-  public mutating func processTransmit(
-    queuePair: Int, layout: SplitVirtqueueLayout, memory: any VirtioMemory,
-    backend: any VirtioNetworkBackend
-  ) throws -> Bool? {
-    guard queuePair >= 0 && queuePair < activeQueuePairs else {
-      throw VirtioNetworkError.invalidQueuePair
-    }
-    guard let chain = try transmitQueues[queuePair].pop(
-      layout: layout, memory: memory, features: state.acceptedFeatures)
-    else { return nil }
+  /// Validate and snapshot one transmit chain's packet. Validation happens
+  /// once, when the chain is first consumed; a packet retained behind host
+  /// backpressure is retried from this snapshot rather than reinterpreting
+  /// guest memory as a new transfer.
+  private func transmitPacket(
+    chain: VirtioDescriptorChain, memory: any VirtioMemory
+  ) throws -> VirtioNetworkTxPacket {
     guard chain.writableBytes == 0 else {
       throw VirtioNetworkError.transmitContainsWritableBuffer
     }
@@ -345,10 +373,60 @@ public struct VirtioNetworkDevice: Equatable, Sendable {
       packet.headerLength = exactHeaderLength
       packet.segmentSize = gsoSize
     }
-    backend.transmitNetworkPacket(packet, queuePair: queuePair)
-    return try transmitQueues[queuePair].complete(
-      chain, bytesWritten: 0, layout: layout, memory: memory,
-      features: state.acceptedFeatures)
+    return packet
+  }
+
+  private static func brokenQueue(_ queue: SplitVirtqueue) -> SplitVirtqueue {
+    SplitVirtqueue(
+      nextAvailableIndex: queue.nextAvailableIndex,
+      nextUsedIndex: queue.nextUsedIndex, broken: true)
+  }
+
+  /// Service one transmit buffer. The header is exactly the modern 12-byte
+  /// virtio_net_hdr; `num_buffers` is transmit-side reserved and must be zero.
+  /// Host `.wait` retains the validated chain and packet inside the device:
+  /// no byte changes ownership, no used element is published and no younger
+  /// transmit buffer on this queue may pass it. Device reset is the
+  /// cancellation point.
+  @discardableResult
+  public mutating func processTransmit(
+    queuePair: Int, layout: SplitVirtqueueLayout, memory: any VirtioMemory,
+    backend: any VirtioNetworkBackend
+  ) throws -> VirtioNetworkQueueResult {
+    guard queuePair >= 0 && queuePair < activeQueuePairs else {
+      throw VirtioNetworkError.invalidQueuePair
+    }
+    do {
+      let request: RetainedNetworkTransmit
+      if let retained = retainedTransmit[queuePair] {
+        request = retained
+      } else {
+        guard let chain = try transmitQueues[queuePair].pop(
+          layout: layout, memory: memory, features: state.acceptedFeatures)
+        else { return .idle }
+        request = RetainedNetworkTransmit(
+          chain: chain, packet: try transmitPacket(chain: chain, memory: memory))
+      }
+
+      switch backend.transmitNetworkPacket(request.packet, queuePair: queuePair) {
+      case .wait:
+        retainedTransmit[queuePair] = request
+        return .waiting
+      case .completed:
+        // Completion failure after ownership moved cannot be retried as a
+        // transmit: the link already has the packet exactly once.
+        retainedTransmit[queuePair] = nil
+        let interrupt = try transmitQueues[queuePair].complete(
+          request.chain, bytesWritten: 0, layout: layout, memory: memory,
+          features: state.acceptedFeatures)
+        return .completed(interrupt: interrupt)
+      }
+    } catch {
+      retainedTransmit[queuePair] = nil
+      let queue = transmitQueues[queuePair]
+      if !queue.broken { transmitQueues[queuePair] = Self.brokenQueue(queue) }
+      throw error
+    }
   }
 
   private static func isBroadcast(_ mac: [UInt8]) -> Bool { mac.allSatisfy { $0 == 0xff } }
