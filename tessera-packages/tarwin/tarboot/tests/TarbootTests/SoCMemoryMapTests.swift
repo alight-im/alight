@@ -1,0 +1,363 @@
+import KCore
+import TarwinBoot
+import Testing
+
+@testable import Tarboot
+
+private struct TestBytes: ByteSource {
+  var bytes: [UInt8]
+
+  func byteCount() -> UInt64 { UInt64(bytes.count) }
+  func byteAt(_ offset: UInt64) -> UInt8 { bytes[Int(offset)] }
+}
+
+private struct FdtBuilder {
+  var structure: [UInt8] = []
+  var strings: [UInt8] = []
+  var offsets: [String: UInt32] = [:]
+
+  static func append32(_ value: UInt32, to bytes: inout [UInt8]) {
+    bytes.append(UInt8(value >> 24))
+    bytes.append(UInt8((value >> 16) & 255))
+    bytes.append(UInt8((value >> 8) & 255))
+    bytes.append(UInt8(value & 255))
+  }
+
+  static func append64(_ value: UInt64, to bytes: inout [UInt8]) {
+    append32(UInt32(value >> 32), to: &bytes)
+    append32(UInt32(value & 0xffff_ffff), to: &bytes)
+  }
+
+  static func pad4(_ bytes: inout [UInt8]) {
+    while bytes.count & 3 != 0 { bytes.append(0) }
+  }
+
+  mutating func stringOffset(_ name: String) -> UInt32 {
+    if let offset = offsets[name] { return offset }
+    let offset = UInt32(strings.count)
+    strings.append(contentsOf: name.utf8)
+    strings.append(0)
+    offsets[name] = offset
+    return offset
+  }
+
+  mutating func beginNode(_ name: String) {
+    Self.append32(1, to: &structure)
+    structure.append(contentsOf: name.utf8)
+    structure.append(0)
+    Self.pad4(&structure)
+  }
+
+  mutating func endNode() {
+    Self.append32(2, to: &structure)
+  }
+
+  mutating func property(_ name: String, value: [UInt8]) {
+    let nameOffset = stringOffset(name)
+    Self.append32(3, to: &structure)
+    Self.append32(UInt32(value.count), to: &structure)
+    Self.append32(nameOffset, to: &structure)
+    structure.append(contentsOf: value)
+    Self.pad4(&structure)
+  }
+
+  mutating func property32(_ name: String, values: [UInt32]) {
+    var value: [UInt8] = []
+    for word in values { Self.append32(word, to: &value) }
+    property(name, value: value)
+  }
+
+  mutating func finish(reserveMap customReserveMap: [UInt8]? = nil) -> [UInt8] {
+    Self.append32(9, to: &structure)
+    var bytes: [UInt8] = []
+    let reserveBytes = customReserveMap ?? [UInt8](repeating: 0, count: 16)
+    let structureOffset = 40 + reserveBytes.count
+    let stringsOffset = structureOffset + structure.count
+    Self.append32(0xd00d_feed, to: &bytes)
+    Self.append32(UInt32(stringsOffset + strings.count), to: &bytes)
+    Self.append32(UInt32(structureOffset), to: &bytes)
+    Self.append32(UInt32(stringsOffset), to: &bytes)
+    Self.append32(40, to: &bytes)
+    Self.append32(17, to: &bytes)
+    Self.append32(16, to: &bytes)
+    Self.append32(0, to: &bytes)
+    Self.append32(UInt32(strings.count), to: &bytes)
+    Self.append32(UInt32(structure.count), to: &bytes)
+    bytes.append(contentsOf: reserveBytes)
+    bytes.append(contentsOf: structure)
+    bytes.append(contentsOf: strings)
+    return bytes
+  }
+}
+
+private func fixtureTree(
+  memoryBase: UInt32, memoryLength: UInt32, reserveBase: UInt32, reserveLength: UInt32,
+  reserveMap: [UInt8]? = nil
+) -> [UInt8] {
+  var tree = FdtBuilder()
+  tree.beginNode("")
+  tree.property32("#address-cells", values: [1])
+  tree.property32("#size-cells", values: [1])
+  tree.beginNode("memory@40000000")
+  tree.property("device_type", value: Array("memory\0".utf8))
+  tree.property32("reg", values: [memoryBase, memoryLength])
+  tree.endNode()
+  tree.beginNode("reserved-memory")
+  tree.property32("#address-cells", values: [1])
+  tree.property32("#size-cells", values: [1])
+  tree.property("ranges", value: [])
+  tree.beginNode("carve@40040010")
+  tree.property32("reg", values: [reserveBase, reserveLength])
+  tree.endNode()
+  tree.endNode()
+  tree.endNode()
+  return tree.finish(reserveMap: reserveMap)
+}
+
+private func word(_ bytes: [UInt8], at offset: Int) -> UInt64 {
+  var value: UInt64 = 0
+  for index in 0..<8 { value |= UInt64(bytes[offset + index]) << UInt64(index * 8) }
+  return value
+}
+
+private func entry(_ bytes: [UInt8], at index: Int) -> (base: UInt64, length: UInt64, kind: UInt32) {
+  let offset = index * 32
+  return (
+    word(bytes, at: offset), word(bytes, at: offset + 8),
+    UInt32(word(bytes, at: offset + 16) & 0xffff_ffff)
+  )
+}
+
+private func composeFixture(
+  tree: TestBytes,
+  treeBase: UInt64,
+  bootSet: SoCMemorySpan,
+  bootInformation: SoCMemorySpan,
+  cuts: Int,
+  banks: inout [SoCMemorySpan],
+  reservations: inout [SoCMemorySpan],
+  output: inout [UInt8]
+) -> Int? {
+  var cutWords = [UInt64](repeating: 0, count: cuts)
+  return banks.withUnsafeMutableBufferPointer { bankBuffer in
+    reservations.withUnsafeMutableBufferPointer { reservationBuffer in
+      cutWords.withUnsafeMutableBufferPointer { cutBuffer in
+        output.withUnsafeMutableBytes { outputBuffer in
+          writeSoCMemoryMap(
+            deviceTree: tree,
+            deviceTreePhysicalBase: treeBase,
+            bootSet: bootSet,
+            bootInformation: bootInformation,
+            pageSize: 4096,
+            banks: bankBuffer,
+            reservations: reservationBuffer,
+            cuts: cutBuffer,
+            output: outputBuffer)
+        }
+      }
+    }
+  }
+}
+
+@Test func soCRawPayloadMapCarvesReservationsAndSpecialExtents() {
+  let p: UInt64 = 4096
+  let base: UInt64 = 0x4000_0000
+  let treeBytes = fixtureTree(
+    memoryBase: UInt32(base), memoryLength: 0x10_0000,
+    reserveBase: UInt32(base + 0x4_0010), reserveLength: 0x20)
+  let tree = TestBytes(bytes: treeBytes)
+  let treeBase = base + 0x3_0010
+  let bootSet = SoCMemorySpan(base: base + 0x1_0000, length: 2 * p)
+  let handoff = SoCMemorySpan(base: base + 0x2_0000, length: 2 * p)
+  var banks = [SoCMemorySpan](repeating: SoCMemorySpan(base: 0, length: 0), count: 4)
+  var reservations = [SoCMemorySpan](repeating: SoCMemorySpan(base: 0, length: 0), count: 4)
+  var output = [UInt8](repeating: 0xaa, count: 320)
+  let count = composeFixture(
+    tree: tree, treeBase: treeBase, bootSet: bootSet, bootInformation: handoff,
+    cuts: 10, banks: &banks, reservations: &reservations, output: &output)
+  #expect(count == 9)
+  #expect(output[288...].allSatisfy { $0 == 0xaa })
+  let expected: [(UInt64, UInt64, UInt32)] = [
+    (0, 0x1_0000, 0),
+    (0x1_0000, 0x2000, 7),
+    (0x1_2000, 0xe000, 0),
+    (0x2_0000, 0x2000, 8),
+    (0x2_2000, 0xe000, 0),
+    (0x3_0000, 0x1000, 1),
+    (0x3_1000, 0xf000, 0),
+    (0x4_0000, 0x1000, 1),
+    (0x4_1000, 0xb_f000, 0),
+  ]
+  for (index, want) in expected.enumerated() {
+    let got = entry(output, at: index)
+    #expect(got.base == base + want.0)
+    #expect(got.length == want.1)
+    #expect(got.kind == want.2)
+  }
+}
+
+@Test func soCMemoryMapRejectsAmbiguousInputBeforeWriting() {
+  let p: UInt64 = 4096
+  let base: UInt64 = 0x4000_0000
+  let bank = [SoCMemorySpan(base: base, length: 0x10_0000)]
+  let noReservations = [SoCMemorySpan]()
+  let tree = SoCMemorySpan(base: base + 0x3000, length: 0x100)
+  let bootSet = SoCMemorySpan(base: base + 0x1000, length: p)
+  let handoff = SoCMemorySpan(base: base + 0x2000, length: p)
+  var cuts = [UInt64](repeating: 0, count: 10)
+  var output = [UInt8](repeating: 0xaa, count: 288)
+
+  func compose(
+    banks: [SoCMemorySpan], reservations: [SoCMemorySpan], deviceTree: SoCMemorySpan,
+    bootSet: SoCMemorySpan, handoff: SoCMemorySpan
+  ) -> Int? {
+    banks.withUnsafeBufferPointer { bankBuffer in
+      reservations.withUnsafeBufferPointer { reservationBuffer in
+        cuts.withUnsafeMutableBufferPointer { cutBuffer in
+          output.withUnsafeMutableBytes { outputBuffer in
+            writeSoCMemoryMap(
+              memoryBanks: bankBuffer,
+              reservations: reservationBuffer,
+              deviceTree: deviceTree,
+              bootSet: bootSet,
+              bootInformation: handoff,
+              pageSize: p,
+              cuts: cutBuffer,
+              output: outputBuffer)
+          }
+        }
+      }
+    }
+  }
+
+  #expect(compose(
+    banks: bank, reservations: noReservations, deviceTree: tree, bootSet: bootSet,
+    handoff: SoCMemorySpan(base: bootSet.base, length: p)) == nil)
+  #expect(compose(
+    banks: bank, reservations: noReservations, deviceTree: tree,
+    bootSet: SoCMemorySpan(base: base + 0xf_f000, length: 2 * p), handoff: handoff) == nil)
+  #expect(compose(
+    banks: [SoCMemorySpan(base: base + 0x1000, length: 0x1000), SoCMemorySpan(base: base, length: 0x2000)],
+    reservations: noReservations, deviceTree: tree, bootSet: bootSet, handoff: handoff) == nil)
+  #expect(compose(
+    banks: bank,
+    reservations: [SoCMemorySpan(base: base + 0x4010, length: 0x20)],
+    deviceTree: tree, bootSet: bootSet, handoff: handoff) == nil)
+  #expect(compose(
+    banks: bank,
+    reservations: [SoCMemorySpan(base: bootSet.base, length: p)],
+    deviceTree: tree, bootSet: bootSet, handoff: handoff) == nil)
+  #expect(compose(
+    banks: bank,
+    reservations: [SoCMemorySpan(base: handoff.base, length: p)],
+    deviceTree: tree, bootSet: bootSet, handoff: handoff) == nil)
+  #expect(output.allSatisfy { $0 == 0xaa })
+}
+
+@Test func soCMemoryMapRejectsInvalidReservationExtentAndPageSize() {
+  let p: UInt64 = 4096
+  let base: UInt64 = 0x4000_0000
+  var reserveMap: [UInt8] = []
+  FdtBuilder.append64(0xffff_ffff_ffff_ff00, to: &reserveMap)
+  FdtBuilder.append64(0x200, to: &reserveMap)
+  FdtBuilder.append64(0, to: &reserveMap)
+  FdtBuilder.append64(0, to: &reserveMap)
+  let treeBytes = fixtureTree(
+    memoryBase: UInt32(base), memoryLength: 0x10_0000,
+    reserveBase: UInt32(base + 0x4_0000), reserveLength: 0x1000,
+    reserveMap: reserveMap)
+  let tree = TestBytes(bytes: treeBytes)
+  let bootSet = SoCMemorySpan(base: base + 0x1000, length: p)
+  let handoff = SoCMemorySpan(base: base + 0x2000, length: p)
+  var banks = [SoCMemorySpan](repeating: SoCMemorySpan(base: 0, length: 0), count: 2)
+  var reservations = [SoCMemorySpan](repeating: SoCMemorySpan(base: 0, length: 0), count: 3)
+  var cutWords = [UInt64](repeating: 0, count: 12)
+  var output = [UInt8](repeating: 0xaa, count: 160)
+
+  func compose(pageSize: UInt64) -> Int? {
+    banks.withUnsafeMutableBufferPointer { bankBuffer in
+      reservations.withUnsafeMutableBufferPointer { reservationBuffer in
+        cutWords.withUnsafeMutableBufferPointer { cutBuffer in
+          output.withUnsafeMutableBytes { outputBuffer in
+            writeSoCMemoryMap(
+              deviceTree: tree,
+              deviceTreePhysicalBase: base + 0x3000,
+              bootSet: bootSet,
+              bootInformation: handoff,
+              pageSize: pageSize,
+              banks: bankBuffer,
+              reservations: reservationBuffer,
+              cuts: cutBuffer,
+              output: outputBuffer)
+          }
+        }
+      }
+    }
+  }
+
+  #expect(compose(pageSize: 0) == nil)
+  #expect(compose(pageSize: p) == nil)
+  #expect(output.allSatisfy { $0 == 0xaa })
+}
+
+@Test func soCMemoryMapCapacityFailureIsNotAPartialMap() {
+  let p: UInt64 = 4096
+  let base: UInt64 = 0x4000_0000
+  let banks = [SoCMemorySpan(base: base, length: 0x10_0000)]
+  let tree = SoCMemorySpan(base: base + 0x3000, length: 0x100)
+  let bootSet = SoCMemorySpan(base: base + 0x1000, length: p)
+  let handoff = SoCMemorySpan(base: base + 0x2000, length: p)
+  let noReservations = [SoCMemorySpan]()
+  var cuts = [UInt64](repeating: 0, count: 8)
+  var output = [UInt8](repeating: 0xaa, count: 96)
+  let count = banks.withUnsafeBufferPointer { bankBuffer in
+    noReservations.withUnsafeBufferPointer { reservationBuffer in
+      cuts.withUnsafeMutableBufferPointer { cutBuffer in
+        output.withUnsafeMutableBytes { outputBuffer in
+          writeSoCMemoryMap(
+            memoryBanks: bankBuffer,
+            reservations: reservationBuffer,
+            deviceTree: tree,
+            bootSet: bootSet,
+            bootInformation: handoff,
+            pageSize: p,
+            cuts: cutBuffer,
+            output: outputBuffer)
+        }
+      }
+    }
+  }
+  #expect(count == nil)
+  #expect(output.allSatisfy { $0 == 0xaa })
+}
+
+@Test func soCMemoryMapRejectsAMisalignedDeviceTreeBase() {
+  let p: UInt64 = 4096
+  let base: UInt64 = 0x4000_0000
+  let banks = [SoCMemorySpan(base: base, length: 0x10_0000)]
+  let noReservations = [SoCMemorySpan]()
+  let tree = SoCMemorySpan(base: base + 0x3004, length: 0x100)
+  let bootSet = SoCMemorySpan(base: base + 0x1000, length: p)
+  let handoff = SoCMemorySpan(base: base + 0x2000, length: p)
+  var cuts = [UInt64](repeating: 0, count: 8)
+  var output = [UInt8](repeating: 0xaa, count: 96)
+  let count = banks.withUnsafeBufferPointer { bankBuffer in
+    noReservations.withUnsafeBufferPointer { reservationBuffer in
+      cuts.withUnsafeMutableBufferPointer { cutBuffer in
+        output.withUnsafeMutableBytes { outputBuffer in
+          writeSoCMemoryMap(
+            memoryBanks: bankBuffer,
+            reservations: reservationBuffer,
+            deviceTree: tree,
+            bootSet: bootSet,
+            bootInformation: handoff,
+            pageSize: p,
+            cuts: cutBuffer,
+            output: outputBuffer)
+        }
+      }
+    }
+  }
+  #expect(count == nil)
+  #expect(output.allSatisfy { $0 == 0xaa })
+}
