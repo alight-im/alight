@@ -93,12 +93,14 @@ public struct CompressedSegment: ~Copyable {
   /// Background-compaction zstd level 1 form. It is selected only when the
   /// resulting frame fits below one resident page; otherwise the caller keeps
   /// the older LZ4 block.
-  public mutating func storeZstd<S: ByteSource>(_ frame: S, tagged: Bool) -> CompressedPage? {
+  public mutating func storeZstd<S: ByteSource, H: MatchTable>(
+    _ frame: S, tagged: Bool, table: inout H
+  ) -> CompressedPage? {
     guard frame.byteCount() == frameBytes(UInt64(storage.count), tagged: tagged),
       usedBytes < storage.count, serial != .max, free.first != nil else { return nil }
     let capacity = min(storage.count - usedBytes, storage.count - 1)
     var tail = SegmentBytes(bytes: .init(start: storage.baseAddress! + usedBytes, count: capacity))
-    let result = zstdLevel1Compress(frame, output: &tail)
+    let result = zstdLevel1Compress(frame, output: &tail, table: &table)
     return finishStore(result, tagged: tagged, codec: .zstdLevel1Background)
   }
 
@@ -125,13 +127,13 @@ public struct CompressedSegment: ~Copyable {
   /// Background recompression of one live reclaim-path block. The old block
   /// remains the only published copy until the zstd block is complete; any
   /// failure leaves it intact. Scratch is the full logical frame plus tags.
-  public mutating func recompressZstd<D: ByteBuffer>(
-    _ ref: CompressedPage, scratch: inout D
+  public mutating func recompressZstd<D: ByteBuffer, H: MatchTable>(
+    _ ref: CompressedPage, scratch: inout D, table: inout H
   ) -> CompressedPage? {
     guard let old = slot(ref), old.codec == .lz4Reclaim,
       scratch.byteCount() == frameBytes(UInt64(storage.count), tagged: old.tagged),
       restore(ref, into: &scratch, tagged: old.tagged),
-      let replacement = storeZstd(scratch, tagged: old.tagged)
+      let replacement = storeZstd(scratch, tagged: old.tagged, table: &table)
     else { return nil }
     if discard(ref) { return replacement }
     _ = discard(replacement)

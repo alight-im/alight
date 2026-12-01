@@ -2507,6 +2507,8 @@ extension MemoryCallTests {
       object, page: 0, tagged: false, scratch: backing.compressedScratch,
       pool: &backing.poolPointer.pointee, table: &backing.tablePointer.pointee))
     XCTAssertEqual(context.memory.objects.pageCompressed(object, page: 0), true)
+    XCTAssertEqual(context.memory.zstdRecompressionCandidate(coldThreshold: 255)?.page, 0)
+    XCTAssertTrue(context.memory.recompressCompressedPage(object, page: 0))
 
     // The syscall provider has no per-operation backing closures in this
     // test: composition-owned providers must be enough to restore compressed

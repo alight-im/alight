@@ -173,6 +173,27 @@ extension MemoryComposition {
       unpinFilePage: providers.unpinFilePage, upgradeFilePage: providers.upgradeFilePage)
   }
 
+  /// Select the coldest lz4-compressed page eligible for background zstd
+  /// recompression through the composition's owned compressed pool.
+  public func zstdRecompressionCandidate(
+    coldThreshold: UInt8
+  ) -> (handle: MemoryObjectHandle, page: Int)? {
+    guard let providers = backingProviders else { return nil }
+    return objects.zstdRecompressionCandidate(
+      pool: providers.compressedPool.pointee, coldThreshold: coldThreshold)
+  }
+
+  /// Recompress one compressed page through the composition's complete
+  /// backing ownership, reusing its pinned per-worker match table.
+  public func recompressCompressedPage(
+    _ object: MemoryObjectHandle, page: Int
+  ) -> Bool {
+    guard let providers = backingProviders else { return false }
+    return objects.recompressCompressedPage(
+      object, page: page, pool: &providers.compressedPool.pointee,
+      scratch: providers.frameScratch, table: &providers.matchTable.pointee)
+  }
+
   /// One pressure-reclamation step using the composition's providers. nil
   /// means backing ownership was never wired; the caller must not interpret
   /// that as reclamation exhaustion.
