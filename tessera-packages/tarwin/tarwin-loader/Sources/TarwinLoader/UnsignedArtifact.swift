@@ -7,7 +7,7 @@ public struct UnsignedArtifact {
   public let section: Range<Int>
 }
 
-private struct JSONNameBytes {
+struct JSONNameBytes {
   let r: ELFReader
   var pos: Int
   let end: Int
@@ -99,46 +99,10 @@ extension ELFReader {
   }
 
   func validTarget(_ extent: Range<Int>, machine: UInt16) -> Bool {
-    var c = WireCursor(reader: self, pos: extent.lowerBound, end: extent.upperBound)
-    guard let name = c.text(), c.features(), let at = c.take(2), c.pos == c.end else {
-      return false
-    }
-    var split = name.lowerBound
-    while split < name.upperBound && bytes[split] != 43 && bytes[split] != 58 { split += 1 }
-    let base = name.lowerBound..<split
-    if name == base
-      && (nameEquals(base, "aarch64.base") || nameEquals(base, "x64.v3")
-        || nameEquals(base, "rv64.base"))
-    {
-      return matchesW0Baseline(.init(rebasing: bytes[extent]), machine: machine)
-    }
-    // Full modifier and feature support must be checked against the CPU at launch.
-    var scale: UInt8
-    switch machine {
-    case ElfMachine.aarch64:
-      if nameEquals(base, "aarch64.v9") {
-        scale = 0
-      } else if nameEquals(base, "aarch64.base") || nameEquals(base, "aarch64.v86") {
-        scale = 1
-      } else {
-        return false
-      }
-    case ElfMachine.x64:
-      if nameEquals(base, "x64.v3") {
-        scale = 2
-      } else if nameEquals(base, "x64.v4") || nameEquals(base, "x64.avx10_2")
-        || nameEquals(base, "x64.apx")
-      {
-        scale = 4
-      } else {
-        return false
-      }
-    case ElfMachine.rv64:
-      guard nameEquals(base, "rv64.base") || nameEquals(base, "rv64.zvk") else { return false }
-      scale = 0
-    default: return false
-    }
-    return bytes[at] == (scale == 0 ? 0 : 1) && bytes[at + 1] == scale
+    // A target is not merely a recognized base name: TVISA §30 makes the
+    // feature list the exact complete closure of the base and each semantic
+    // modifier. Check that closure before CPU support is even considered.
+    targetFeatureClosureMatches(.init(rebasing: bytes[extent]), machine: machine)
   }
 }
 
@@ -267,6 +231,12 @@ func validatedMetadata(
   guard validPassThroughSection(".tirdeps"), validPassThroughSection(".tirbridge"),
     validPassThroughSection(".tirrt")
   else { return nil }
+  switch r.findMetadataSection(".ridlmeta", programs: image.programHeaders, unloaded: true) {
+  case .invalid: return nil
+  case .absent: break
+  case .found(let metadata):
+    guard RIDLMetadata(bytes: .init(rebasing: bytes[metadata])).isValid else { return nil }
+  }
   let count = gpuEntries
   switch r.findMetadataSection(".tirgpu", programs: image.programHeaders, unloaded: true) {
   case .invalid: return nil
@@ -274,11 +244,16 @@ func validatedMetadata(
   case .found(let gpu):
     let g = gpu.lowerBound
     guard !gpu.overlaps(section), gpu.count >= 16, r.u32(g) == 0x5550_4754,
-      r.u32(g + 8) == count,
+      bytes[g + 7] == 0,
       bytes[g + 4] == bytes[train.lowerBound + 3],
       bytes[g + 5] == bytes[train.lowerBound + 4],
       bytes[g + 6] == bytes[train.lowerBound + 5]
     else { return nil }
+    if count == 0 {
+      // No GPU entries can reference a binary, a code range or a line table.
+      // The empty container is therefore exactly the 16-byte header.
+      guard gpu.count == 16, r.u32(g + 8) == 0, r.u32(g + 12) == 0 else { return nil }
+    }
   }
   let pId = id.lowerBound
   let expected = BlakeCv(

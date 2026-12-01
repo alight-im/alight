@@ -4,6 +4,8 @@ import XCTest
 private final class SMPMachine: SchedulerMachine {
   func save(thread: UInt64) {}
   func restore(thread: UInt64) {}
+  func saveUserFPForKernel(thread: UInt64) {}
+  func restoreUserFPForKernel(thread: UInt64) {}
   func enterIdle() {}
 }
 
@@ -77,6 +79,76 @@ private func emptyOffer() -> CpuOffer {
 }
 
 final class SMPCoordinatorTests: XCTestCase {
+
+  func testWorkIntervalBoostsApplyAcrossResidentCPUsAndClearAtCompletion() {
+    let fixture = SMPFixture([
+      SMPTopology(cluster: 0, energy: 10),
+      SMPTopology(cluster: 1, energy: 20),
+    ])
+    XCTAssertTrue(fixture.heart(0).pointee.create(id: 1, qos: SchedClass.background))
+    XCTAssertTrue(fixture.heart(1).pointee.create(id: 2, qos: SchedClass.normal))
+    XCTAssertEqual(fixture.heart(0).pointee.wake(1, now: 0), .leftIdle(to: 1))
+    XCTAssertEqual(fixture.heart(1).pointee.wake(2, now: 0), .leftIdle(to: 2))
+
+    var members = [UInt64](repeating: 0, count: 3)
+    members.withUnsafeMutableBufferPointer { storage in
+      guard var interval = WorkInterval(owner: 9, referenceCapacity: 100, members: storage)
+      else { return XCTFail() }
+      XCTAssertTrue(interval.join(1, by: 9))
+      XCTAssertTrue(interval.join(2, by: 9))
+      guard let first = interval.begin(by: 9, start: 0, deadline: 100) else { return XCTFail() }
+      XCTAssertTrue(interval.charge(1, epoch: first, from: 0, to: 20, capacity: 100))
+      XCTAssertTrue(interval.complete(by: 9, epoch: first, now: 100))
+      guard let second = interval.begin(by: 9, start: 100, deadline: 200) else { return XCTFail() }
+      XCTAssertEqual(second, 2)
+
+      fixture.withCoordinator { coordinator in
+        XCTAssertTrue(coordinator.applyWorkIntervalBoosts(interval, now: 181))
+      }
+      var classes: [UInt8] = []
+      fixture.heart(0).pointee.forEachResidentEffectiveClass { classes.append($0) }
+      fixture.heart(1).pointee.forEachResidentEffectiveClass { classes.append($0) }
+      XCTAssertEqual(classes, [SchedClass.interactive, SchedClass.interactive])
+
+      XCTAssertTrue(interval.complete(by: 9, epoch: second, now: 190))
+      fixture.withCoordinator { coordinator in
+        XCTAssertTrue(coordinator.applyWorkIntervalBoosts(interval, now: 190))
+      }
+      classes = []
+      fixture.heart(0).pointee.forEachResidentEffectiveClass { classes.append($0) }
+      fixture.heart(1).pointee.forEachResidentEffectiveClass { classes.append($0) }
+      XCTAssertEqual(classes, [SchedClass.background, SchedClass.normal])
+    }
+  }
+
+  func testWorkIntervalBoostValidationFailureLeavesEveryCPUUnchanged() {
+    let fixture = SMPFixture([
+      SMPTopology(cluster: 0, energy: 10),
+      SMPTopology(cluster: 1, energy: 20),
+    ])
+    XCTAssertTrue(fixture.heart(0).pointee.create(id: 1, qos: SchedClass.background))
+    XCTAssertEqual(fixture.heart(0).pointee.wake(1, now: 0), .leftIdle(to: 1))
+
+    var members = [UInt64](repeating: 0, count: 2)
+    members.withUnsafeMutableBufferPointer { storage in
+      guard var interval = WorkInterval(owner: 9, referenceCapacity: 100, members: storage)
+      else { return XCTFail() }
+      XCTAssertTrue(interval.join(1, by: 9))
+      XCTAssertTrue(interval.join(99, by: 9))
+      guard let first = interval.begin(by: 9, start: 0, deadline: 100) else { return XCTFail() }
+      XCTAssertTrue(interval.charge(1, epoch: first, from: 0, to: 20, capacity: 100))
+      XCTAssertTrue(interval.complete(by: 9, epoch: first, now: 100))
+      guard let second = interval.begin(by: 9, start: 100, deadline: 200) else { return XCTFail() }
+      XCTAssertEqual(second, 2)
+      fixture.withCoordinator { coordinator in
+        XCTAssertFalse(coordinator.applyWorkIntervalBoosts(interval, now: 181))
+      }
+      var classes: [UInt8] = []
+      fixture.heart(0).pointee.forEachResidentEffectiveClass { classes.append($0) }
+      XCTAssertEqual(classes, [SchedClass.background])
+    }
+  }
+
   private func wakeOutcome(
     fixture: SMPFixture,
     thread: UInt64,

@@ -82,6 +82,23 @@ final class SecurityCoreTests: XCTestCase {
     XCTAssertEqual(invalid, .invalid)
     XCTAssertEqual(events, ["mask", "close", "unmask"])
 
+    events = []
+    let closeFailure = writer.write(
+      validate: { true }, maskInterrupts: { events.append("mask") },
+      openAlias: { true }, writeBytes: { true },
+      closeAlias: {
+        events.append("close")
+        return false
+      }, unmaskInterrupts: { events.append("unmask") })
+    XCTAssertEqual(closeFailure, .aliasCloseFailed)
+    XCTAssertEqual(events, ["mask", "close"])
+    XCTAssertEqual(
+      writer.write(
+        validate: { true }, maskInterrupts: { events.append("mask") },
+        openAlias: { true }, writeBytes: { true }, closeAlias: { true },
+        unmaskInterrupts: { events.append("unmask") }),
+      .busy)
+
     XCTAssertFalse(
       protectedWriteAllowed(
         .pageTableEntry, role: .anonymous,

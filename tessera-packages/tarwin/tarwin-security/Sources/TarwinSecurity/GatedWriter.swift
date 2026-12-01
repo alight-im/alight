@@ -65,7 +65,17 @@ public struct GatedWriter {
       } else {
         outcome = .written
       }
-      if !closeAlias() { outcome = .aliasCloseFailed }
+      if !closeAlias() {
+        outcome = .aliasCloseFailed
+        // A close failure can leave a writable alias to protected data
+        // published. Never restore interrupts in that state: the platform
+        // treats the CPU as fatal while it is still masked, rather than
+        // letting ordinary kernel execution continue beside the open alias.
+        // Keep the writer busy as well: if a caller erroneously continues
+        // after this fatal outcome, no further protected write can race the
+        // unknown alias state.
+        return outcome
+      }
     }
     unmaskInterrupts()
     busy = false
