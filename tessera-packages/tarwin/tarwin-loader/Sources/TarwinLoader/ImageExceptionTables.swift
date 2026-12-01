@@ -200,6 +200,21 @@ public func inspectImageExceptionTables(
   if let section = unwindIndex {
     guard section.fileRange.count >= 4, file[section.fileRange.lowerBound] == 1 else { return nil }
   }
+  if let section = unwindFrame {
+    var at = section.fileRange.lowerBound
+    let end = section.fileRange.upperBound
+    while at < end {
+      guard end - at >= 4 else { return nil }
+      let length = Int(reader.u32(at))
+      if length == 0 {
+        guard at + 4 == end else { return nil }
+        at = end
+      } else {
+        guard length >= 4, length <= end - at - 4 else { return nil }
+        at += 4 + length
+      }
+    }
+  }
   if let section = lsda, !containedInReadOnlyLoad(section, image: image, file: file) {
     return nil
   }
