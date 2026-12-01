@@ -6,7 +6,8 @@
  * first-entry state exactness, this probe proves the repeated calling
  * convention of Tarwin's syscall interface:
  *
- *   - a7 is the call selector and a0...a5 the arguments, captured bit-exact
+ *   - a7 is the call selector and a0...a6 the seven register input words,
+ *     captured bit-exact
  *     in the supervisor trap frame on every one of four consecutive calls;
  *   - the composition's result written into the frame reaches user a0
  *     exactly (an argument fold, a bitwise complement and the error result
@@ -72,8 +73,9 @@
 .equ PERCPU_THREAD_STACK_TOP, 80
 .equ PERCPU_SPECULATION, 88
 
-/* Probe-owned calling convention: a7 selects, a0...a5 argue, a0 carries the
- * composition's result back. FOLD sums the six arguments and the fixed bias;
+/* Probe-owned calling convention: a7 selects, a0...a6 carry the seven input
+ * words of Tarwin section 10.2's rv64 register capacity, and a0 carries the
+ * composition's result back. FOLD sums the seven input words and the fixed bias;
  * COMPLEMENT inverts a0; any other selector is the unknown-call error path.
  */
 .equ PROBE_CALL_FOLD, 1
@@ -248,6 +250,8 @@
     ld t1, 104(t6)
     add t0, t0, t1
     ld t1, 112(t6)
+    add t0, t0, t1
+    ld t1, 120(t6)
     add t0, t0, t1
     li t1, PROBE_FOLD_BIAS
     add t0, t0, t1
@@ -557,6 +561,8 @@ answer_fold:
     ld t1, FRAME_A4(a0)
     add t0, t0, t1
     ld t1, FRAME_A5(a0)
+    add t0, t0, t1
+    ld t1, FRAME_A6(a0)
     add t0, t0, t1
     li t1, PROBE_FOLD_BIAS
     add t0, t0, t1
