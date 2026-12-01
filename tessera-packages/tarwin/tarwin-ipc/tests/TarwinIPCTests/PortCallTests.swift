@@ -1,3 +1,4 @@
+import Synchronization
 import TarwinABI
 import TarwinIPC
 import TarwinIPCObservers
@@ -102,6 +103,30 @@ private final class PortFixture: PortNamespace {
 }
 
 final class PortCallTests: XCTestCase {
+  func testInitializeFreshRingBindsWithoutTouchingRejectedMemory() {
+    let count: UInt32 = 64
+    let stride: UInt32 = 64
+    let byteCount = Int(RingFormat.records) + 2 * Int(count) * Int(stride)
+    let raw = UnsafeMutableRawBufferPointer.allocate(byteCount: byteCount, alignment: 4096)
+    defer { raw.deallocate() }
+    for i in raw.indices { raw[i] = 0xa5 }
+    let f = PortFixture()
+
+    XCTAssertFalse(f.entry.initializeFreshRing(process: 0, memory: raw, count: count, stride: stride))
+    XCTAssertEqual(raw[0], 0xa5)
+    XCTAssertTrue(f.entry.initializeFreshRing(process: 22, memory: raw, count: count, stride: stride))
+    let cells = UnsafeMutableBufferPointer<Atomic<UInt32>>(
+      start: raw.baseAddress!.bindMemory(to: Atomic<UInt32>.self, capacity: byteCount / 4),
+      count: byteCount / 4)
+    XCTAssertEqual(cells[0].load(ordering: .acquiring), RingFormat.magic)
+    XCTAssertEqual(cells[2].load(ordering: .acquiring), count)
+    XCTAssertEqual(cells[3].load(ordering: .acquiring), stride)
+    XCTAssertFalse(f.entry.initializeFreshRing(process: 22, memory: raw, count: count, stride: stride))
+
+    let name = f.call(TarwinCall.portCreate, 0).first
+    XCTAssertEqual(f.enter(name), .wouldSleep)
+  }
+
   func testBoundEnterAndEagerPublication() {
     let m = SharedMemory(stride: 64)
     let f = PortFixture()

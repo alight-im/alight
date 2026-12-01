@@ -47,6 +47,20 @@ public struct PortObject: ~Copyable {
     return true
   }
 
+  /// Initialize and bind a still-private ring allocation in one port-lock
+  /// operation. Composition owns the Memory object, its sharing policy and
+  /// the pin; this method never resets memory that may already be live.
+  public mutating func initializeFreshRing(
+    process: UInt64, memory: UnsafeMutableRawBufferPointer, count: UInt32, stride: UInt32
+  ) -> Bool {
+    // Prove that the port can accept a binding before touching memory; a
+    // failure must not erase bytes that composition may already have shared.
+    guard process != 0, !published, !queue.closed, rings == nil,
+      let mapping = RingMapping(initializing: memory, count: count, stride: stride)
+    else { return false }
+    return bindFreshRing(process: process, words: mapping.storage)
+  }
+
   /// Hold the port, mapping and caller table locks. If the result is
   /// wouldSleep, enroll under this same port lock before releasing it.
   /// Never install this as a blocking call without a resumable park path.

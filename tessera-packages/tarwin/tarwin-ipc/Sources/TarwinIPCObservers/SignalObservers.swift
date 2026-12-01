@@ -6,6 +6,15 @@ public enum SignalArmResult: Equatable {
   case armed, invalidArgument, invalidHandle, wrongType, denied, limit
 }
 
+public struct SignalRingArmResult: Equatable {
+  public let status: SignalArmResult
+  public let wake: Int
+  public init(status: SignalArmResult, wake: Int) {
+    self.status = status
+    self.wake = wake
+  }
+}
+
 /// The registry pins the port under its lock, or returns nil for a dead
 /// KOID. Wake and port-side callbacks enqueue work, never re-enter locks.
 public protocol SignalPorts {
@@ -103,6 +112,82 @@ public struct SignalObservers: ~Copyable {
     count += 1
     if !evaluate(i, signals: signals, now: now, ports: &ports) { remove(i, after: prev) }
     return .armed
+  }
+
+  /// Arm an observer submitted through a port ring. The ring binding is the
+  /// destination-port authority, so there is no destination handle operand:
+  /// the operation can target only the port whose submission ring carried it.
+  /// The caller holds that port's lock and supplies its queue directly, while
+  /// the source-object and handle-table validation remain exactly those of
+  /// Object.waitAsync. The returned wake count is the number of newly
+  /// deliverable packets produced by an immediately asserted wait.
+  public mutating func armInPort(
+    process: UInt64, source: UInt64, mask: UInt32, mode: SignalWaitMode,
+    key: UInt64, table: borrowing HandleTable, at now: UInt64,
+    port: UInt64, queue: inout CompletionPort
+  ) -> SignalRingArmResult {
+    guard mask != 0, let owner = OperationHandle(process: process, name: source)
+    else { return SignalRingArmResult(status: mask == 0 ? .invalidArgument : .invalidHandle, wake: 0) }
+    switch table.reader.pinWithinEpoch(source, kind: 0, need: 128) {
+    case .invalidHandle: return SignalRingArmResult(status: .invalidHandle, wake: 0)
+    case .wrongType: return SignalRingArmResult(status: .wrongType, wake: 0)
+    case .accessDenied: return SignalRingArmResult(status: .denied, wake: 0)
+    case .found(let ref):
+      let same = ref.header == object
+      ref.drop { _ in preconditionFailure("lost locked source") }
+      guard same else { return SignalRingArmResult(status: .invalidHandle, wake: 0) }
+    }
+    guard free >= 0 else { return SignalRingArmResult(status: .limit, wake: 0) }
+    let id = object.pointee.koid
+    guard let op = queue.reserve(object: id, key: key, kind: 1, owner: owner, repeating: mode != .once)
+    else { return SignalRingArmResult(status: .limit, wake: 0) }
+    let i = free
+    let prev = last
+    free = slots[i].next
+    slots[i].next = -1
+    slots[i].port = port
+    slots[i].operation = op
+    slots[i].mode = mode
+    slots[i].mask = mask
+    let signals = object.pointee.signals
+    slots[i].previous = signals & mask
+    if prev < 0 { first = i } else { slots[prev].next = i }
+    last = i
+    count += 1
+    let immediate = evaluateInPort(i, signals: signals, now: now, queue: &queue)
+    if !immediate.remains { remove(i, after: prev) }
+    return SignalRingArmResult(status: .armed, wake: immediate.wake)
+  }
+
+  private mutating func evaluateInPort(
+    _ i: Int, signals: UInt32, now: UInt64, queue: inout CompletionPort
+  ) -> (remains: Bool, wake: Int) {
+    let s = slots[i]
+    let op = s.operation!
+    let asserted = signals & s.mask
+    var packet = PortPacket()
+    if s.mode == .edge {
+      slots[i].rising |= asserted & ~s.previous
+      slots[i].previous = asserted
+      packet.result0 = UInt64(slots[i].rising)
+    } else {
+      packet.result0 = UInt64(asserted)
+    }
+    guard packet.result0 != 0 else { return (true, 0) }
+    if s.mode == .once {
+      let wake = queue.finish(op, at: now) { packet }
+      return (false, wake)
+    }
+    switch queue.more(op, at: now, packet) {
+    case .committed(let wake):
+      slots[i].rising = 0
+      return (true, wake)
+    case .inFlight:
+      return (true, 0)
+    case .inactive:
+      let wake = queue.finishCancellation(op, at: now) ?? 0
+      return (false, wake)
+    }
   }
 
   private mutating func evaluate<P: SignalPorts>(

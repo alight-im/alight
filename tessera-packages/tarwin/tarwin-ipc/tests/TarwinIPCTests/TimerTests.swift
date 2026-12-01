@@ -79,6 +79,16 @@ private final class TimerFixture: TimerCaller, SignalPorts {
     timers.fireDue(now, ports: &this)
   }
 
+  func armRing(
+    source: UInt64, first: UInt64, period: UInt64 = 0, wake: Bool = false, key: UInt64
+  ) -> TimerArmResult {
+    var ports = self
+    return timers.armInPort(
+      process: process, source: source, first: first, period: period, wake: wake,
+      wakeEntitled: wakeEntitled, key: key, table: table, at: now,
+      port: portKoid, queue: &queue, ports: &ports)
+  }
+
   func withPort<R>(_ id: UInt64, _ body: (inout CompletionPort) -> R) -> R? {
     id == portKoid ? body(&queue) : nil
   }
@@ -251,5 +261,48 @@ final class TimerTests: XCTestCase {
     //  above and the type checks instead.)
     XCTAssertEqual(f.invoke(&calls, TarwinCall.timerCancel, [timer]).status, 0)
     XCTAssertEqual(reader != 0, true)
+  }
+
+  func testRingArmUsesImplicitDestinationPortAndFires() {
+    let f = TimerFixture()!
+    var calls = TimerCalls(context: f)
+    let timer = f.create(&calls)
+    XCTAssertEqual(f.armRing(source: timer, first: 1100, key: 73), .armed)
+    f.fireDue(1099)
+    XCTAssertNil(f.take())
+    f.fireDue(1150)
+    guard let packet = f.take() else { return XCTFail("ring timer completion missing") }
+    XCTAssertEqual(packet.key, 73)
+    XCTAssertEqual(packet.kind, 2)
+    XCTAssertEqual(packet.error, 0)
+    XCTAssertEqual(packet.result0, 1)
+    XCTAssertEqual(packet.result1, 1150)
+    XCTAssertEqual(f.wakes.map(\.0), [f.portKoid])
+  }
+
+  func testRingRearmCancelsInTheSamePortExactlyOnce() {
+    let f = TimerFixture()!
+    var calls = TimerCalls(context: f)
+    let timer = f.create(&calls)
+    XCTAssertEqual(f.armRing(source: timer, first: 1100, key: 81), .armed)
+    XCTAssertEqual(f.armRing(source: timer, first: 1200, key: 82), .armed)
+    guard let cancelled = f.take() else { return XCTFail("replaced ring arming was not cancelled") }
+    XCTAssertEqual([cancelled.key, UInt64(cancelled.error), UInt64(cancelled.kind)], [81, 26, 2])
+    XCTAssertEqual(f.wakes.map(\.0), [f.portKoid])
+    XCTAssertEqual(f.wakes.map(\.1), [1])
+    f.fireDue(1200)
+    guard let fired = f.take() else { return XCTFail("replacement ring arming did not fire") }
+    XCTAssertEqual([fired.key, UInt64(fired.error)], [82, 0])
+    XCTAssertNil(f.take())
+  }
+
+  func testRingArmValidatesTimerAndWakeAuthority() {
+    let f = TimerFixture()!
+    var calls = TimerCalls(context: f)
+    let timer = f.create(&calls)
+    XCTAssertEqual(f.armRing(source: 0, first: 1100, key: 1), .invalidHandle)
+    XCTAssertEqual(f.armRing(source: timer, first: 1100, wake: true, key: 1), .notEntitled)
+    f.wakeEntitled = true
+    XCTAssertEqual(f.armRing(source: timer, first: 1100, wake: true, key: 1), .armed)
   }
 }

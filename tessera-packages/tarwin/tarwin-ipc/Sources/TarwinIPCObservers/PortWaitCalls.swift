@@ -89,6 +89,14 @@ public enum SplitPortWaitCalls {
     let address = words[1]
     guard let max = UInt32(exactly: words[2]), max != 0 else { return finish(1) }
     let deadline = words[3]
+    // §9.3.2: prove handle type and Wait authority before touching user
+    // memory. Authorization is repeated under the final port/table locks;
+    // this preflight only fixes error ordering and never substitutes for it.
+    let preflight = space.withPort(named: name) { entry, table, _, _ in
+      let status = entry.authorize(name, need: 1 << 7, table: table)
+      return status == 0 ? CallResult() : portWaitFailure(status)
+    }
+    guard preflight.status == 0 else { return .completed(preflight) }
     let byteCount = UInt64(max) * 64
     guard let output = portSpan(address, byteCount, within: memory.userRange) else {
       return finish(1)
