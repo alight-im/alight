@@ -7,20 +7,21 @@
 set -eu
 
 here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+. "$here/../rv64-clang.sh"
 root=$(CDPATH= cd -- "$here/../.." && pwd)
 kcore=$(CDPATH= cd -- "$root/../kcore" && pwd)
 out=$1
 
-clang --target=riscv64-unknown-elf -mabi=lp64 -mno-relax \
+"$clang" --target=riscv64-unknown-elf -mabi=lp64 -mno-relax \
   -menable-experimental-extensions -march=rv64imac_zicsr_zicfilp1p0 \
   -c "$here/Boot.S" -o "$out/Boot.o"
-clang --target=riscv64-unknown-elf -march=rv64imafdc -mabi=lp64 -mno-relax \
+"$clang" --target=riscv64-unknown-elf -march=rv64imafdc -mabi=lp64 -mno-relax \
   -c "$here/Firmware.S" -o "$out/Firmware.o"
 ld.lld -e _start -Ttext=0x80000000 "$out/Firmware.o" -o "$out/firmware.elf"
-clang --target=riscv64-unknown-elf -march=rv64imafdc -mabi=lp64 -mno-relax \
+"$clang" --target=riscv64-unknown-elf -march=rv64imafdc -mabi=lp64 -mno-relax \
   -menable-experimental-extensions -c \
   "$root/Sources/TarwinArchRv64Asm/Entry.S" -o "$out/Entry.o"
-clang --target=riscv64-unknown-elf -march=rv64i -mabi=lp64 -mno-relax \
+"$clang" --target=riscv64-unknown-elf -march=rv64i -mabi=lp64 -mno-relax \
   -menable-experimental-extensions -c \
   "$root/Sources/TarwinArchRv64Asm/Memory.S" -o "$out/Memory.o"
 

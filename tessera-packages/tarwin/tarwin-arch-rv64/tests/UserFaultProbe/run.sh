@@ -10,9 +10,9 @@
 set -eu
 
 here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+. "$here/../rv64-clang.sh"
 root=$(CDPATH= cd -- "$here/../.." && pwd)
 qemu=${RV64_QEMU:-qemu-system-riscv64}
-clang=${RV64_CLANG:-clang}
 cpu=rv64,v=on,zicfilp=on,zicfiss=on,zimop=on,zcmop=on
 
 if ! command -v "$qemu" >/dev/null 2>&1; then

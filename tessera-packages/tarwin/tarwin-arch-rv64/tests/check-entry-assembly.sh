@@ -1,11 +1,13 @@
 #!/bin/sh
 # Cross-assemble the rv64 entry primitives and check their link boundary.
 set -eu
-root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+. "$here/rv64-clang.sh"
+root=$(CDPATH= cd -- "$here/.." && pwd)
 out=$(mktemp -d)
 trap 'rm -rf "$out"' EXIT
 
-clang --target=riscv64-unknown-elf -march=rv64imafdc \
+"$clang" --target=riscv64-unknown-elf -march=rv64imafdc \
   -menable-experimental-extensions -c \
   "$root/Sources/TarwinArchRv64Asm/Entry.S" -o "$out/Entry.o"
 

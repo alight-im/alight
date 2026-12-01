@@ -7,10 +7,10 @@
 set -eu
 
 here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+. "$here/../rv64-clang.sh"
 root=$(CDPATH= cd -- "$here/../.." && pwd)
 kcore=$(CDPATH= cd -- "$root/../kcore" && pwd)
 out=$1
-clang=${RV64_CLANG:-clang}
 
 "$clang" --target=riscv64-unknown-elf -mabi=lp64 -mno-relax \
   -menable-experimental-extensions -march=rv64imafdc_zicsr_zicfilp1p0 \

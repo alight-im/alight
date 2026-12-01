@@ -8,6 +8,7 @@
 set -eu
 
 here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+. "$here/rv64-clang.sh"
 root=$(CDPATH= cd -- "$here/.." && pwd)
 kcore=$(CDPATH= cd -- "$root/../kcore" && pwd)
 out=$(mktemp -d)
@@ -125,7 +126,7 @@ object TarwinArchRv64 -I "$out/object" "$root"/Sources/TarwinArchRv64/*.swift
 image_check() { # name, assembly on standard input
   name=$1
   cat >"$out/$name.S"
-  clang --target=riscv64-unknown-elf -march=rv64imafdcv -mabi=lp64 -c "$out/$name.S" -o "$out/$name.o"
+  "$clang" --target=riscv64-unknown-elf -march=rv64imafdcv -mabi=lp64 -c "$out/$name.S" -o "$out/$name.o"
   sh "$here/check-image-general-registers.sh" "$out/$name.o" "$out/image.symbols" >"$out/$name.out" 2>&1
 }
 printf 'bracket_save\n' >"$out/image.symbols"

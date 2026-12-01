@@ -4,15 +4,16 @@
 set -eu
 
 here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+. "$here/../rv64-clang.sh"
 root=$(CDPATH= cd -- "$here/../.." && pwd)
 out=$(mktemp -d)
 trap 'rm -rf "$out"' EXIT HUP INT TERM
 
-clang --target=riscv64-unknown-elf -march=rv64imac -mabi=lp64 -mno-relax \
+"$clang" --target=riscv64-unknown-elf -march=rv64imac -mabi=lp64 -mno-relax \
   -c "$here/Boot.S" -o "$out/Boot.o"
 # Assembled for the integer base alone: the routines may not rely on any
 # extension beyond the landing-pad hint they name themselves.
-clang --target=riscv64-unknown-elf -march=rv64i -mabi=lp64 -mno-relax \
+"$clang" --target=riscv64-unknown-elf -march=rv64i -mabi=lp64 -mno-relax \
   -menable-experimental-extensions -c \
   "$root/Sources/TarwinArchRv64Asm/Memory.S" -o "$out/Memory.o"
 nice -n 10 swiftc -wmo -parse-as-library -target riscv64-none-none-eabi \
