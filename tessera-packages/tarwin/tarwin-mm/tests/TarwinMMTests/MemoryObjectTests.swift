@@ -2831,6 +2831,17 @@ private func withMemorySpace(
           #expect(wroteLarger && compressedLarger && wroteSmaller && compressedSmaller)
           let firstSwapCandidate = space.swapCandidate(pool: pool, coldThreshold: 255)
           #expect(firstSwapCandidate?.handle == larger)
+          // Compression-cold is not swap-cold. With the compression boundary
+          // hot enough to admit everything but the swap boundary below both
+          // compressed blocks' ages, no compressed page may be written out.
+          let notYetSwapCold = space.reclaimStep(
+            compressedPool: &pool, ledger: &ledger, key: swapKey,
+            device: .laptop, compressionColdThreshold: 255, swapColdThreshold: 63,
+            frameScratch: frameScratch, compressedScratch: compressedScratch,
+            swapOutput: { _ in swapOutput }, nonceScratch: nonceScratch, table: &table)
+          #expect(notYetSwapCold == .exhausted)
+          #expect(space.faultBacking(larger, page: 0) == .compressed)
+          #expect(space.faultBacking(smaller, page: 0) == .compressed)
           let shortSwapOutput = UnsafeMutableBufferPointer(
             start: swapOutputMemory, count: Int(smallBlock.storedBytes))
           let swapFallback = space.reclaimStep(

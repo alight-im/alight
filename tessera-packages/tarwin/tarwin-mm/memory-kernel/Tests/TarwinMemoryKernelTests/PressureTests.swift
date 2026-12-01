@@ -19,7 +19,9 @@ final class Pressure: @unchecked Sendable {
   /// Thresholds are in pages of free memory.
   init(
     _ host: Host, processes: Int = 8, events eventCount: Int = 8, warning: UInt64 = 2,
-    critical: UInt64 = 1, relief: UInt64 = 1, device: SwapDeviceClass = .phone
+    critical: UInt64 = 1, relief: UInt64 = 1, device: SwapDeviceClass = .phone,
+    compressionColdness: UInt8 = .max, recompressionColdness: UInt8 = .max,
+    swapColdness: UInt8 = .max
   ) {
     self.host = host
     records = .allocate(capacity: processes)
@@ -37,8 +39,9 @@ final class Pressure: @unchecked Sendable {
     pointer = .allocate(capacity: 1)
     pointer.initialize(
       to: KernelMemoryPressure(
-        memory: host.memory, state: state, records: records, device: device, coldThreshold: .max,
-        backend: HostLock(sleepers: host.sleepers))!)
+        memory: host.memory, state: state, records: records, device: device,
+        compressionColdThreshold: compressionColdness, recompressionColdThreshold: recompressionColdness,
+        swapColdThreshold: swapColdness, backend: HostLock(sleepers: host.sleepers))!)
   }
 
   deinit {
@@ -384,6 +387,35 @@ final class PressureTests: XCTestCase {
     XCTAssertTrue(drained.aged)
     XCTAssertFalse(drained.maintenancePending)
     XCTAssertEqual(client.read(object, offset: 0, count: 1), [0x5150])
+  }
+
+  func testBackgroundRecompressionWaitsForTheColdestAgeClass() {
+    let host = Host(objects: 8, pages: 8, pagesPerObject: 8)
+    let pressure = Pressure(
+      host, warning: 1 << 20, critical: 0, relief: 1,
+      compressionColdness: .max, recompressionColdness: 3, swapColdness: 3)
+    var client = Client(host)
+    let object = client.create(pages: 1).first
+    XCTAssertEqual(client.write(object, offset: 0, [0x7150]), 0)
+    XCTAssertEqual(pressure.step().pressure.work, .reclaimed(.compress))
+
+    // The block begins hot at age 255. Five epochs cool it through 127, 63,
+    // 31, 15 and 7: compression-cold, but not the coldest class (3 or less),
+    // so maintenance must not churn it into zstd yet.
+    for _ in 0..<5 {
+      pressure.value.kickAgingEpoch()
+      let step = pressure.step()
+      XCTAssertTrue(step.aged)
+      XCTAssertEqual(step.compaction, .noCandidate)
+      XCTAssertEqual(step.compactionReport?.attempted, 0)
+    }
+
+    pressure.value.kickAgingEpoch()
+    let coldest = pressure.step()
+    XCTAssertTrue(coldest.aged)
+    XCTAssertEqual(coldest.compaction, .recompressed)
+    XCTAssertEqual(coldest.compactionReport?.recompressed, 1)
+    XCTAssertEqual(client.read(object, offset: 0, count: 1), [0x7150])
   }
 
   func testAnAgingEpochCompactsABoundedBatchOfColdBlocks() {

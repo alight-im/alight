@@ -182,7 +182,9 @@ public struct KernelMemoryPressure<Lock: KernelSleepLockBackend>: ~Copyable, @un
   let memory: UnsafeMutablePointer<KernelMemorySpace<Lock>>
   let state: UnsafeMutablePointer<KernelMemoryPressureState>
   let device: SwapDeviceClass
-  let coldThreshold: UInt8
+  let compressionColdThreshold: UInt8
+  let recompressionColdThreshold: UInt8
+  let swapColdThreshold: UInt8
 
   private let backend: Lock
   private let turn: KCore.KernelMutex<Lock>
@@ -205,22 +207,26 @@ public struct KernelMemoryPressure<Lock: KernelSleepLockBackend>: ~Copyable, @un
 
   /// `memory` and `state` are pinned and outlive this value; `state` and
   /// `records` are reached through nothing else. `state` was made with one
-  /// victim slot for each of `records`. `device` and `coldThreshold` are
-  /// what every reclamation step is given (`KernelMemorySpace.reclaimStep`).
-  /// nil when `records` is empty.
+  /// victim slot for each of `records`. `device` and the three coldness
+  /// thresholds are what reclamation and aging maintenance are given: cold
+  /// resident pages compress, only coldest LZ4 blocks recompress, and only
+  /// coldest compressed blocks swap. nil when `records` is empty.
   // Invariant: The caller's promise above, taken once.
   @_semantics("tarwin.context.any")
   public init?(
     memory: UnsafeMutablePointer<KernelMemorySpace<Lock>>,
     state: UnsafeMutablePointer<KernelMemoryPressureState>,
     records: UnsafeMutableBufferPointer<PressureProcessRecord>,
-    device: SwapDeviceClass, coldThreshold: UInt8, backend: Lock
+    device: SwapDeviceClass, compressionColdThreshold: UInt8,
+    recompressionColdThreshold: UInt8, swapColdThreshold: UInt8, backend: Lock
   ) {
     guard let slab = unsafe MemorySlab(records) else { return nil }
     unsafe self.memory = memory
     unsafe self.state = state
     self.device = device
-    self.coldThreshold = coldThreshold
+    self.compressionColdThreshold = compressionColdThreshold
+    self.recompressionColdThreshold = recompressionColdThreshold
+    self.swapColdThreshold = swapColdThreshold
     self.backend = backend
     turn = KCore.KernelMutex(backend: backend)
     self.records = slab
@@ -230,6 +236,42 @@ public struct KernelMemoryPressure<Lock: KernelSleepLockBackend>: ~Copyable, @un
       slab.initialize(index, to: record)
     }
     freeHead.store(0, ordering: .relaxed)
+  }
+
+  /// Compatibility form for compositions written before the coldness classes
+  /// were separate: one boundary is applied to every mechanism. New kernel
+  /// composition uses the `ColdnessThresholds` form below so compressed
+  /// memory is neither recompressed nor swapped at merely compression-cold
+  /// ages.
+  // Invariant: as for the exact-threshold initializer above.
+  @_semantics("tarwin.context.any")
+  public init?(
+    memory: UnsafeMutablePointer<KernelMemorySpace<Lock>>,
+    state: UnsafeMutablePointer<KernelMemoryPressureState>,
+    records: UnsafeMutableBufferPointer<PressureProcessRecord>,
+    device: SwapDeviceClass, coldThreshold: UInt8, backend: Lock
+  ) {
+    unsafe self.init(
+      memory: memory, state: state, records: records, device: device,
+      compressionColdThreshold: coldThreshold, recompressionColdThreshold: coldThreshold,
+      swapColdThreshold: coldThreshold, backend: backend)
+  }
+
+  /// The pressure thread's production coldness policy: `cold` gates resident
+  /// compression and `coldest` gates both zstd recompression and swap, as
+  /// section 13.6 and section 13.7 order those mechanisms.
+  // Invariant: as for the exact-threshold initializer above.
+  @_semantics("tarwin.context.any")
+  public init?(
+    memory: UnsafeMutablePointer<KernelMemorySpace<Lock>>,
+    state: UnsafeMutablePointer<KernelMemoryPressureState>,
+    records: UnsafeMutableBufferPointer<PressureProcessRecord>,
+    device: SwapDeviceClass, coldness: ColdnessThresholds, backend: Lock
+  ) {
+    unsafe self.init(
+      memory: memory, state: state, records: records, device: device,
+      compressionColdThreshold: coldness.cold, recompressionColdThreshold: coldness.coldest,
+      swapColdThreshold: coldness.coldest, backend: backend)
   }
 
   /// Processes admitted and not yet retired.
@@ -766,7 +808,7 @@ public struct KernelMemoryPressure<Lock: KernelSleepLockBackend>: ~Copyable, @un
             let batch = unsafe executeObjectRecompressionBatch(
               space: memory.pointee.memory.objects,
               pool: &providers.compressedPool.pointee,
-              coldThreshold: coldThreshold,
+              coldThreshold: recompressionColdThreshold,
               blocks: recompressionExecutionLimit(),
               scratch: providers.frameScratch,
               table: &providers.matchTable.pointee,
@@ -850,7 +892,8 @@ public struct KernelMemoryPressure<Lock: KernelSleepLockBackend>: ~Copyable, @un
   fileprivate func reclaim<Host: MemoryPressureHost>(host: Host) -> ReclaimMechanism?
   where Host.MemoryLock == Lock {
     let step = unsafe memory.pointee.reclaimStep(
-      device: device, coldThreshold: coldThreshold, translations: host.translations
+      device: device, compressionColdThreshold: compressionColdThreshold,
+      swapColdThreshold: swapColdThreshold, translations: host.translations
     ) { device, pasid, base, size in
       host.invalidateDeviceTranslations(device: device, pasid: pasid, base: base, size: size)
     }
