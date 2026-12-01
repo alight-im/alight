@@ -22,6 +22,7 @@ func cases() -> [String] {
     "ring.continuous-fuzz",
     "sched.fairness", "sched.precedence-starvation", "sched.deadline-admission-budget",
     "sched.inheritance-donation", "sched.work-interval", "sched.heterogeneous-placement",
+    "sched.kernel-floating-point", "sched.lazy-extended-vector",
     "memory.cow", "memory.file", "memory.compression-swap", "memory.purge-jetsam",
     "memory.large-pages", "memory.tags", "memory.sva", "allocator.type-isolation",
     "allocator.zero-tag-quarantine", "allocator.failure", "loader.relocations",
@@ -66,17 +67,84 @@ func cases() -> [String] {
     "tvmm.metal-context-grants", "tvmm.metal-clear-blit", "tvmm.metal-ordered-release",
     "tvmm.metal-quarantine", "tvmm.mosaic-present-deadline",
   ] + limitCases + diagnosticCases + probeHooks
-    + (1...22).map {
+    + (1...23).map {
       String(format: "decision.TW-%03d", $0)
     }
 }
 
-private let limitCases = [
-  "cpus", "physical-memory", "numa-nodes", "processes", "threads-default", "threads-policy",
-  "handles-default", "handles-policy", "channel-bytes", "channel-handles", "queue-default",
-  "queue-option", "port-packets", "ring-range-and-power-of-two", "mappings", "memory-object-bytes",
-  "timers", "virtual-machines", "vcpus", "probe-instructions", "probe-map-entries",
-].map { "limits." + $0 }
+struct LimitRequirement {
+  let key, rule, first, second, unit: String
+
+  var row: String {
+    [key, rule, first, second, unit].joined(separator: "\t")
+  }
+}
+
+// §32, in the same order as the normative table except that independent
+// default/policy and message byte/handle rows are separately addressable.
+// The numeric spellings are decimal and exact; adapters must not parse them
+// through a floating-point type.
+let limitRequirements = [
+  LimitRequirement(key: "limits.cpus", rule: "maximum", first: "4096", second: "-", unit: "cpus"),
+  LimitRequirement(
+    key: "limits.physical-memory", rule: "maximum", first: "4503599627370496", second: "-",
+    unit: "bytes"),
+  LimitRequirement(key: "limits.numa-nodes", rule: "maximum", first: "64", second: "-", unit: "nodes"),
+  LimitRequirement(
+    key: "limits.processes", rule: "maximum", first: "1048576", second: "-", unit: "processes"),
+  LimitRequirement(
+    key: "limits.threads-default", rule: "maximum", first: "8192", second: "-",
+    unit: "threads-per-process"),
+  LimitRequirement(
+    key: "limits.threads-policy", rule: "maximum", first: "65536", second: "-",
+    unit: "threads-per-process"),
+  LimitRequirement(
+    key: "limits.handles-default", rule: "maximum", first: "65536", second: "-",
+    unit: "handles-per-process"),
+  LimitRequirement(
+    key: "limits.handles-policy", rule: "maximum", first: "1048576", second: "-",
+    unit: "handles-per-process"),
+  LimitRequirement(
+    key: "limits.channel-bytes", rule: "maximum", first: "65536", second: "-",
+    unit: "bytes-per-message"),
+  LimitRequirement(
+    key: "limits.channel-handles", rule: "maximum", first: "64", second: "-",
+    unit: "handles-per-message"),
+  LimitRequirement(
+    key: "limits.queue-default", rule: "maximum", first: "1024", second: "-",
+    unit: "messages-per-channel"),
+  LimitRequirement(
+    key: "limits.queue-option", rule: "maximum", first: "65536", second: "-",
+    unit: "messages-per-channel"),
+  LimitRequirement(
+    key: "limits.port-packets", rule: "maximum", first: "65536", second: "-",
+    unit: "pending-user-packets-per-port"),
+  LimitRequirement(
+    key: "limits.ring-range-and-power-of-two", rule: "inclusive-power-of-two-range", first: "64",
+    second: "65536", unit: "entries"),
+  LimitRequirement(
+    key: "limits.mappings", rule: "maximum", first: "1048576", second: "-",
+    unit: "mappings-per-process"),
+  LimitRequirement(
+    key: "limits.memory-object-bytes", rule: "maximum", first: "70368744177664", second: "-",
+    unit: "bytes"),
+  LimitRequirement(
+    key: "limits.timers", rule: "maximum", first: "65536", second: "-", unit: "timers-per-process"),
+  LimitRequirement(
+    key: "limits.virtual-machines", rule: "maximum", first: "64", second: "-",
+    unit: "virtual-machines-per-process"),
+  LimitRequirement(
+    key: "limits.vcpus", rule: "maximum", first: "512", second: "-",
+    unit: "virtual-cpus-per-machine"),
+  LimitRequirement(
+    key: "limits.probe-instructions", rule: "maximum", first: "1000000", second: "-",
+    unit: "worst-case-instructions"),
+  LimitRequirement(
+    key: "limits.probe-map-entries", rule: "maximum", first: "16777216", second: "-",
+    unit: "entries-per-map"),
+]
+
+private let limitCases = limitRequirements.map(\.key)
 
 private let diagnosticCases = [
   "K0001", "K0002", "K0003", "S0001", "S0002", "S0003", "S0004", "S0010", "B0001",
@@ -114,44 +182,56 @@ struct Budget {
   let baseline: String
   let limit: Double
   let lower: Bool
+  let unit: String
 }
 
 func budgets(_ battery: Bool) -> [Budget] {
   var all: [Budget] = []
   for key in ["switch", "wake", "ipc.pipe", "ipc.unix-socket", "ipc.futex"] {
-    all.append(Budget(name: key, baseline: "linux", limit: 1, lower: true))
+    all.append(Budget(name: key, baseline: "linux", limit: 1, lower: true, unit: "microseconds"))
   }
   for key in ["fault.anon", "fault.file", "launch.main"] {
-    all.append(Budget(name: key, baseline: "linux", limit: 1.05, lower: true))
+    all.append(Budget(name: key, baseline: "linux", limit: 1.05, lower: true, unit: "microseconds"))
   }
   for key in [
     "fio.read4k.q1", "fio.write4k.q1", "fio.read4k.q32", "fio.write4k.q32",
-    "fio.read1m.seq", "fio.write1m.seq",
   ] {
-    all.append(Budget(name: key, baseline: "linux-io_uring", limit: 0.95, lower: false))
+    all.append(
+      Budget(name: key, baseline: "linux-io_uring", limit: 0.95, lower: false, unit: "operations-per-second"))
+  }
+  for key in ["fio.read1m.seq", "fio.write1m.seq"] {
+    all.append(
+      Budget(name: key, baseline: "linux-io_uring", limit: 0.95, lower: false, unit: "bytes-per-second"))
   }
   for key in ["create", "lookup", "rename", "delete"] {
-    all.append(Budget(name: "metadata." + key, baseline: "best-fs", limit: 0.95, lower: false))
+    all.append(
+      Budget(
+        name: "metadata." + key, baseline: "best-fs", limit: 0.95, lower: false,
+        unit: "operations-per-second"))
   }
-  for key in ["iperf3.tcp", "netperf.tcp_rr", "udp.pps", "tirc.corpus"] {
-    all.append(Budget(name: key, baseline: "linux", limit: 0.95, lower: false))
-  }
+  all.append(Budget(name: "iperf3.tcp", baseline: "linux", limit: 0.95, lower: false, unit: "bits-per-second"))
+  all.append(Budget(name: "netperf.tcp_rr", baseline: "linux", limit: 0.95, lower: false, unit: "transactions-per-second"))
+  all.append(Budget(name: "udp.pps", baseline: "linux", limit: 0.95, lower: false, unit: "packets-per-second"))
+  all.append(Budget(name: "tirc.corpus", baseline: "linux", limit: 0.95, lower: false, unit: "builds-per-second"))
   for key in ["spec2017.rate", "spec2017.speed"] {
-    all.append(Budget(name: key, baseline: "linux", limit: 0.99, lower: false))
+    all.append(Budget(name: key, baseline: "linux", limit: 0.99, lower: false, unit: "spec-score"))
   }
-  all.append(Budget(name: "guest.kernel-build.rate", baseline: "kvm", limit: 0.95, lower: false))
+  all.append(
+    Budget(
+      name: "guest.kernel-build.rate", baseline: "kvm", limit: 0.95, lower: false,
+      unit: "builds-per-second"))
   if battery {
     for key in ["power.idle", "power.video"] {
-      all.append(Budget(name: key, baseline: "linux", limit: 1, lower: true))
+      all.append(Budget(name: key, baseline: "linux", limit: 1, lower: true, unit: "watts"))
     }
   }
-  all.append(Budget(name: "interactive.wake-p99-us", baseline: "absolute", limit: 50, lower: true))
-  all.append(Budget(name: "deadline.release-p999-us", baseline: "absolute", limit: 20, lower: true))
-  all.append(Budget(name: "switch.same-process-us", baseline: "absolute", limit: 0.8, lower: true))
-  all.append(Budget(name: "switch.cross-process-us", baseline: "absolute", limit: 1.2, lower: true))
-  all.append(Budget(name: "hv.mmio-us", baseline: "absolute", limit: 2, lower: true))
-  all.append(Budget(name: "hv.hypercall-us", baseline: "absolute", limit: 0.5, lower: true))
-  all.append(Budget(name: "hv.cpu-bound", baseline: "bare-metal", limit: 0.98, lower: false))
-  all.append(Budget(name: "probe.trivial-ns", baseline: "absolute", limit: 50, lower: true))
+  all.append(Budget(name: "interactive.wake-p99-us", baseline: "absolute", limit: 50, lower: true, unit: "microseconds"))
+  all.append(Budget(name: "deadline.release-p999-us", baseline: "absolute", limit: 20, lower: true, unit: "microseconds"))
+  all.append(Budget(name: "switch.same-process-us", baseline: "absolute", limit: 0.8, lower: true, unit: "microseconds"))
+  all.append(Budget(name: "switch.cross-process-us", baseline: "absolute", limit: 1.2, lower: true, unit: "microseconds"))
+  all.append(Budget(name: "hv.mmio-us", baseline: "absolute", limit: 2, lower: true, unit: "microseconds"))
+  all.append(Budget(name: "hv.hypercall-us", baseline: "absolute", limit: 0.5, lower: true, unit: "microseconds"))
+  all.append(Budget(name: "hv.cpu-bound", baseline: "bare-metal", limit: 0.98, lower: false, unit: "work-per-second"))
+  all.append(Budget(name: "probe.trivial-ns", baseline: "absolute", limit: 50, lower: true, unit: "nanoseconds"))
   return all
 }

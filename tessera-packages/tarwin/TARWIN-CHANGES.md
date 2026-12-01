@@ -10,7 +10,7 @@ Initial development train; not certified. See [coverage](docs/coverage.md).
 
 **Semantic changes:** None relative to a prior shipping Tarwin train.
 
-**Development updates:** The VMM exposes guest PCI configuration, BARs, interrupt delivery and single-port virtio-console queues. Panic records budget backtraces across physical CPUs. The acceptance runner now binds capture hashes to the original inventory and collection; host tests and freestanding object checks do not supply target results.
+**Development updates:** The VMM exposes guest PCI configuration, BARs, interrupt delivery and single-port virtio-console queues. Panic records budget backtraces across physical CPUs. The acceptance runner now binds exact machine-readable section 32/34 definitions and capture hashes to the original inventory and collection, and exposes a distinct three-architecture QEMU functional-suite evidence mode; host tests and freestanding object checks do not supply target results.
 
 **Encoding changes:** Initial TBIB rev. 1, private train-specific syscall index and panic-record rev. 1. The [TRFS disk format](trfs/TRFS.md) is owned by TRFS.
 
@@ -24,7 +24,7 @@ not add these commands to virtio-gpu. Hosted offscreen execution is separate fro
 acceptance. Three QEMU debug kernels also exercise this exchange over a diagnostic monitor
 relay using the Embedded guest driver. Separate receipts follow GPU rendering and the
 compositor's completed offscreen copy; pixels are checked in both textures, not at scanout.
-New acceptance receipts bind W0/W1 QEMU runs separately from physical devices.
+New acceptance receipts bind W0/W1 QEMU runs separately from physical devices. v3 receipts also bind the exact machine-readable section 32/34 test definitions supplied to the lab adapter.
 
 **Probes and tracing:** Bounded fixed-size probe ring writes and source-bound Perfetto ring
 draining are tested in isolation. Live signed probe attachment, PMU delivery and measured
@@ -32,7 +32,7 @@ hook overhead remain unverified.
 
 **Hypervisor diagnostics:** The [three-ISA execution check](tarwin-hv/tests/StageTwoHarness/README.md) enters test guests under QEMU TCG and verifies second-level RAM permissions and revocation. Bochs separately executes the Intel VMX/EPT path. Debug-profile guest kernels exercise the allocator, scheduler and console on all three QEMU targets. Neither signed W1 nor physical acceptance is established.
 
-**Producer notes:** Use train-matched LibTessera and generated call names. Use non-allocating Embedded Swift on pre-heap and interrupt paths, Embedded Swift for other kernel code, and regular Swift for hosted tools. Kernel artifacts still require the KLF Swift TIR kernel profile. Keep debug-only code and host tools out of release images.
+**Producer notes:** Use train-matched LibTessera and generated call names. Use non-allocating Embedded Swift on pre-heap and interrupt paths, Embedded Swift for other kernel code, and regular Swift for hosted tools. Kernel artifacts are Embedded Swift under strict concurrency checking; pre-heap and interrupt paths use the non-allocating subset. Keep debug-only code and host tools out of release images.
 
 **Dirty tracking:** Arm and RV64 debug monitors collect two consecutive write epochs on a
 private guest RAM page without dropping the backing pin. DMA tracking, multi-CPU shootdown

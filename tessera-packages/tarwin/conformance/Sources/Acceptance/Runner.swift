@@ -24,8 +24,13 @@ private func readInventory(_ path: String, _ target: Reference.Target) -> [Refer
   var ids = Set<String>()
   for line in inventory.components(separatedBy: .newlines)
   where !line.isEmpty && !line.hasPrefix("#") {
-    guard let ref = (target == .physical ? reference(line) : qemuReference(line)),
-      ids.insert(ref.serial.lowercased()).inserted
+    let parsed: Reference?
+    switch target {
+    case .physical: parsed = reference(line)
+    case .qemu: parsed = qemuReference(line)
+    case .qemuSuite: parsed = qemuSuiteReference(line)
+    }
+    guard let ref = parsed, ids.insert(ref.serial.lowercased()).inserted
     else { return nil }
     refs.append(ref)
   }
@@ -40,20 +45,23 @@ func sameArmBuilds(_ hardware: [Reference], _ dev: [Reference]) -> Bool {
 private func score(
   _ refs: [Reference], _ root: String, _ adapter: String?, _ target: Reference.Target
 ) -> Int32 {
-  let qemu = target == .qemu
+  let physical = target == .physical
   var blocked = 0
   func report(_ key: String, _ result: Verdict) {
     print("\(result.rawValue) \(key)")
     if result != .passed { blocked += 1 }
   }
   func unknown(_ arch: String, _ ref: Reference? = nil) {
-    if qemu {
+    switch target {
+    case .qemu:
       for key in qemuMilestones { report("qemu " + arch + " " + key, .missing) }
-    } else {
+    case .qemuSuite:
+      for key in qemuSuiteCases(arch) { report("qemu-suite " + arch + " " + key, .missing) }
+    case .physical:
       unverified(arch, ref)
     }
   }
-  for arch in (qemu ? ["aarch64"] : architectures) where !refs.contains(where: { $0.arch == arch })
+  for arch in (target == .qemu ? ["aarch64"] : architectures) where !refs.contains(where: { $0.arch == arch })
   {
     report(target.rawValue + " reference: " + arch, .missing)
     unknown(arch)
@@ -73,7 +81,7 @@ private func score(
     return 1
   }
   func admissible(_ ref: Reference) -> Bool {
-    (qemu || ref.storage != nil) && (ref.arch != "x64" || ref.backend != nil)
+    (!physical || ref.storage != nil) && (!physical || ref.arch != "x64" || ref.backend != nil)
   }
   var failed = Set<String>()
   if let adapter {
@@ -91,8 +99,8 @@ private func score(
   for ref in refs {
     print("reference \(ref.serial) (\(ref.arch))")
     if !admissible(ref) {
-      if !qemu && ref.storage == nil { report("native storage inventory: " + ref.serial, .missing) }
-      if ref.arch == "x64" && ref.backend == nil {
+      if physical && ref.storage == nil { report("native storage inventory: " + ref.serial, .missing) }
+      if physical && ref.arch == "x64" && ref.backend == nil {
         report("unidentified x64 virtualization backend: " + ref.serial, .missing)
       }
       unknown(ref.arch, ref)
@@ -103,11 +111,11 @@ private func score(
       unknown(ref.arch, ref)
       continue
     }
-    for key in (qemu ? qemuMilestones : deviceCases(ref)) {
+    for key in requiredCases(ref) {
       let value = evidence(root, ref, key, "tarwin", 1)
       report(key, value == "pass" ? .passed : value == "fail" ? .missed : .missing)
     }
-    if qemu { continue }
+    if !physical { continue }
     // W10 needs at least one actual x64 desktop and an Arm laptop or
     // development board. Do not infer those from serial strings or battery flags.
     let role = evidence(root, ref, roleKey, "tarwin", 1) ?? ""
@@ -125,7 +133,7 @@ private func score(
     }
     for b in budgets(ref.battery) { report(b.name, budgetVerdict(root, ref, b)) }
   }
-  if !qemu {
+  if physical {
     for arch in ["aarch64", "x64"] where !qualifying.contains(arch) {
       report("w10.reference-class." + arch, .missing)
     }
@@ -135,24 +143,34 @@ private func score(
     return 1
   }
   print(
-    qemu
+    target == .qemu
       ? "QEMU W0/W1 gates passed; no physical acceptance implied."
-      : "Physical-reference gates passed; QEMU W0/W1 archives and integration review are separate.")
+      : target == .qemuSuite
+        ? "QEMU-suite gates passed; no physical or W0/W1 acceptance implied."
+        : "Physical-reference gates passed; QEMU W0/W1 archives and integration review are separate.")
   return 0
 }
 
 public func run(_ args: [String]) -> Int32 {
   if args == ["--unverified"] || args == ["--train", "--unverified"]
-    || args == ["--qemu", "--unverified"]
+    || args == ["--qemu", "--unverified"] || args == ["--qemu-suites", "--unverified"]
   {
-    if args.first != "--qemu" {
+    if args.first != "--qemu" && args.first != "--qemu-suites" {
       for arch in architectures { unverified(arch) }
       for arch in ["aarch64", "x64"] {
         print("NOT VERIFIED\t\(arch)\t-\tw10.reference-class.\(arch)")
       }
     }
     if args.first != "--unverified" {
-      for key in qemuMilestones { print("NOT VERIFIED\tqemu-aarch64\t-\t\(key)") }
+      if args.first == "--qemu-suites" {
+        for arch in architectures {
+          for key in qemuSuiteCases(arch) {
+            print("NOT VERIFIED\tqemu-suite-\(arch)\t-\t\(key)")
+          }
+        }
+      } else {
+        for key in qemuMilestones { print("NOT VERIFIED\tqemu-aarch64\t-\t\(key)") }
+      }
     }
     return 1
   }
@@ -171,20 +189,26 @@ public func run(_ args: [String]) -> Int32 {
     }
     return physical == 0 && qemu == 0 ? 0 : 1
   }
-  let target: Reference.Target = args.first == "--qemu" ? .qemu : .physical
-  let paths = target == .qemu ? Array(args.dropFirst()) : args
+  let target: Reference.Target =
+    args.first == "--qemu" ? .qemu : args.first == "--qemu-suites" ? .qemuSuite : .physical
+  let paths = target == .physical ? args : Array(args.dropFirst())
   guard (2...3).contains(paths.count) else {
     print(
-      "usage: tarwin-conformance [--qemu] <inventory> <archive> [absolute-adapter] | --train <physical-inventory> <physical-archive> <qemu-inventory> <qemu-archive> | --unverified"
+      "usage: tarwin-conformance [--qemu|--qemu-suites] <inventory> <archive> [absolute-adapter] | --train <physical-inventory> <physical-archive> <qemu-inventory> <qemu-archive> | --unverified"
     )
     return 2
   }
   guard let refs = readInventory(paths[0], target) else {
     print("NOT VERIFIED missing or invalid \(target.rawValue) inventory")
-    if target == .physical {
+    switch target {
+    case .physical:
       for arch in architectures { unverified(arch) }
-    } else {
+    case .qemu:
       for key in qemuMilestones { print("NOT VERIFIED qemu " + key) }
+    case .qemuSuite:
+      for arch in architectures {
+        for key in qemuSuiteCases(arch) { print("NOT VERIFIED qemu-suite \(arch) \(key)") }
+      }
     }
     return 2
   }

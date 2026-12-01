@@ -5,6 +5,22 @@ let qemuMilestones = [
 ]
 let roleKey = "platform.form-factor"
 
+// Full section 34 functional cases for an emulator rehearsal. Conditional
+// virtualization cases stay in both execution and refusal forms because the
+// four-field QEMU-suite inventory carries no hardware-discovery claim.
+func qemuSuiteCases(_ arch: String) -> [String] {
+  cases() + platformCases(arch, backend: nil) + nativeStorageCases(nil)
+    + ["hv.nested", "hv.reject-nested", "hv.confidential-attestation", "hv.reject-confidential"]
+}
+
+func requiredCases(_ ref: Reference) -> [String] {
+  switch ref.target {
+  case .physical: deviceCases(ref)
+  case .qemu: qemuMilestones
+  case .qemuSuite: qemuSuiteCases(ref.arch)
+  }
+}
+
 func deviceCases(_ ref: Reference) -> [String] {
   var required =
     cases() + platformCases(ref.arch, backend: ref.backend) + nativeStorageCases(ref.storage)
@@ -22,10 +38,10 @@ struct Sample {
 
 // A controller may batch reboots, but may not reuse another trial's samples.
 func samples(_ ref: Reference) -> [Sample] {
-  if ref.target == .qemu {
-    return qemuMilestones.map { Sample(key: $0, system: "tarwin", trial: 1) }
+  if ref.target != .physical {
+    return requiredCases(ref).map { Sample(key: $0, system: "tarwin", trial: 1) }
   }
-  var plan = deviceCases(ref).map { Sample(key: $0, system: "tarwin", trial: 1) }
+  var plan = requiredCases(ref).map { Sample(key: $0, system: "tarwin", trial: 1) }
   plan.append(Sample(key: roleKey, system: "tarwin", trial: 1))
   for b in budgets(ref.battery) {
     let comparators =
@@ -39,8 +55,47 @@ func samples(_ ref: Reference) -> [Sample] {
   return plan
 }
 
+// The adapter receives machine-readable test definitions next to its plan.
+// They are data input, not evidence: collection seals their exact bytes so a
+// definition cannot be weakened before, during or after the run.
+func requiredDefinitions(_ ref: Reference) -> String {
+  var lines = ["tarwin-conformance-definitions\tv3\t26.11.1"]
+  let keys = ref.target == .physical ? requiredCases(ref) + [roleKey] : requiredCases(ref)
+  for key in keys { lines.append("case\t" + key) }
+  let required = Set(keys)
+  for limit in limitRequirements where required.contains(limit.key) {
+    lines.append("limit\t" + limit.row)
+  }
+  if ref.target == .physical {
+    for budget in budgets(ref.battery) {
+      lines.append(
+        [
+          "budget", budget.name, budget.baseline, String(budget.limit),
+          budget.lower ? "lower-is-better" : "higher-is-better", budget.unit, "10",
+        ].joined(separator: "\t"))
+    }
+  }
+  return lines.joined(separator: "\n") + "\n"
+}
+
+private func definitionsURL(_ root: String, _ ref: Reference) -> URL {
+  URL(fileURLWithPath: root).standardizedFileURL.resolvingSymlinksInPath()
+    .appendingPathComponent(ref.serial + ".definitions.tsv")
+}
+
+private func readExactDefinitions(_ root: String, _ ref: Reference) -> Data? {
+  let url = definitionsURL(root, ref)
+  guard url.resolvingSymlinksInPath().standardizedFileURL.path == url.path,
+    let info = try? url.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey]),
+    info.isRegularFile == true, let size = info.fileSize, size <= 1 << 20,
+    let data = try? Data(contentsOf: url), data == Data(requiredDefinitions(ref).utf8)
+  else { return nil }
+  return data
+}
+
 // Archive evaluation requires proof that the controller observed a clean
-// adapter exit for this inventory and plan, not just a directory of samples.
+// adapter exit for this inventory, exact definitions and plan, not just a
+// directory of samples.
 private func receiptURL(_ root: String, _ ref: Reference) -> URL {
   URL(fileURLWithPath: root).standardizedFileURL.resolvingSymlinksInPath()
     .appendingPathComponent(ref.serial + ".complete.tsv")
@@ -48,8 +103,11 @@ private func receiptURL(_ root: String, _ ref: Reference) -> URL {
 
 private func receipt(_ root: String, _ ref: Reference, _ run: UUID) -> Data? {
   let plan = samples(ref)
-  guard let hashes = captureHashes(root, ref, plan) else { return nil }
-  var data = Data(("v2\t26.11.1\t" + run.uuidString + "\n" + ref.row + "\n").utf8)
+  guard let definitions = readExactDefinitions(root, ref),
+    let hashes = captureHashes(root, ref, plan)
+  else { return nil }
+  var data = Data(("v3\t26.11.1\t" + run.uuidString + "\n" + ref.row + "\n").utf8)
+  data.append(definitions)
   data.append(hashes)
   return data
 }
@@ -67,6 +125,8 @@ func completedCollection(_ root: String, _ ref: Reference, _ run: UUID) -> Bool 
 func collect(_ program: String, _ root: String, _ ref: Reference, _ run: UUID) -> Bool {
   let plan = URL(fileURLWithPath: root).appendingPathComponent(ref.serial + ".plan.tsv")
   do {
+    try requiredDefinitions(ref).write(
+      to: definitionsURL(root, ref), atomically: true, encoding: .utf8)
     try samples(ref).map(\.row).joined().write(to: plan, atomically: true, encoding: .utf8)
     let child = Process()
     child.executableURL = URL(fileURLWithPath: program)
