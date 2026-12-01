@@ -94,7 +94,10 @@ No agent or service listener is installed by this package.
 
 On the main actor create `HIDEventTranslator(channel:)`; call `setFocused(true)`
 only for the focused guest view. Forward its NSEvents using `translate`, providing
-the guest window-coordinate extent. Call `setFocused(false)` on resign-key,
+the coordinate extent the guest treats as its window. When the event position has
+already been converted into that same coordinate system (for example a scanout
+view below the window origin), pass it as `location`; otherwise the event's
+`locationInWindow` is used. Call `setFocused(false)` on resign-key,
 view removal, or disconnect *before* closing the channel. It emits all-released
 keyboard, pointer, and tablet reports and clears local held state. Translation
 while unfocused is ignored. The translator does not consume or install a global

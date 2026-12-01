@@ -95,10 +95,16 @@ public enum HIDKeycodes {
       else if modifiers & (left | right) == 0 { modifiers |= left }
     }
   }
-  public func translate(_ event: NSEvent, windowSize: CGSize, timestampNs: UInt64? = nil) {
+  /// Translate one host event. `location` is the event position in the same
+  /// coordinate system as `windowSize`; nil uses the event's window location.
+  /// Scanout views pass a view-local position so an output embedded below the
+  /// window origin does not shift every absolute pointer report.
+  public func translate(
+    _ event: NSEvent, windowSize: CGSize, location: CGPoint? = nil, timestampNs: UInt64? = nil
+  ) {
     guard focused else { return }
     let time = timestampNs ?? Self.nowNs()
-    let point = event.locationInWindow
+    let point = location ?? event.locationInWindow
     let x = normalized(windowSize.width > 0 ? point.x / windowSize.width : 0)
     let y = normalized(windowSize.height > 0 ? point.y / windowSize.height : 0)
     switch event.type {

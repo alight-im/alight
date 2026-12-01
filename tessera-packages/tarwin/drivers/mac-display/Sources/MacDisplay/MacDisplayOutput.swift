@@ -8,6 +8,26 @@ public struct MacDisplayTiming: Sendable {
   public let deadline, targetPresentation: UInt64
 }
 
+/// One input event delivered in the scanout view's own coordinate system.
+/// `extent` is the view size in points and `location` is already converted
+/// from window coordinates, so an output embedded away from the window origin
+/// does not shift absolute pointer positions.
+@MainActor
+public struct MacDisplayInputEvent {
+  public let event: NSEvent
+  public let extent: CGSize
+  public let location: CGPoint
+
+  public init(event: NSEvent, extent: CGSize, location: CGPoint) {
+    self.event = event
+    self.extent = extent
+    self.location = location
+  }
+}
+
+public typealias MacDisplayInputHandler = @MainActor (MacDisplayInputEvent) -> Void
+public typealias MacDisplayFocusHandler = @MainActor (Bool) -> Void
+
 @MainActor
 public protocol MacDisplayTransport: AnyObject {
   func modeChanged(_ mode: HostedOutputMode)
@@ -44,6 +64,12 @@ public final class MacDisplayOutput: NSObject, @preconcurrency CAMetalDisplayLin
   public private(set) var generation: UInt64
   private var highestSerial: UInt64 = 0
   private weak var hostedView: OutputView?
+  /// Trusted host input binding. The scanout view consumes the events it
+  /// forwards while this is installed. `MacDisplayInputBridge` owns the HID
+  /// use of this hook; a host installing it directly owns focus translation.
+  public var inputHandler: MacDisplayInputHandler?
+  public var focusHandler: MacDisplayFocusHandler?
+  public private(set) var inputFocused = false
 
   public init?(
     id: UInt64, device: any MTLDevice, transport: any MacDisplayTransport,
@@ -80,9 +106,11 @@ public final class MacDisplayOutput: NSObject, @preconcurrency CAMetalDisplayLin
     displayLink.preferredFrameLatency = 2
     displayLink.add(to: .main, forMode: .common)
     link = displayLink
+    hostedView?.synchronizeInputFocus()
   }
 
   public func stop() {
+    updateInputFocus(false)
     link?.invalidate()
     link = nil
     guard let mode else { return }
@@ -181,6 +209,20 @@ public final class MacDisplayOutput: NSObject, @preconcurrency CAMetalDisplayLin
     buffer.commit()
   }
 
+  func deliverInput(_ event: NSEvent, view: NSView) {
+    guard let inputHandler else { return }
+    inputHandler(
+      MacDisplayInputEvent(
+        event: event, extent: view.bounds.size,
+        location: view.convert(event.locationInWindow, from: nil)))
+  }
+
+  func updateInputFocus(_ focused: Bool) {
+    guard inputFocused != focused else { return }
+    inputFocused = focused
+    focusHandler?(focused)
+  }
+
   private func discardStaleFrames() {
     if let frame = pending {
       pending = nil
@@ -199,8 +241,9 @@ public final class MacDisplayOutput: NSObject, @preconcurrency CAMetalDisplayLin
 }
 
 @MainActor
-private final class OutputView: NSView {
+final class OutputView: NSView {
   private weak var output: MacDisplayOutput?
+  private var keyObservers: [NSObjectProtocol] = []
 
   init(output: MacDisplayOutput) {
     self.output = output
@@ -210,19 +253,174 @@ private final class OutputView: NSView {
 
   required init?(coder: NSCoder) { nil }
 
+  isolated deinit {
+    for observer in keyObservers { NotificationCenter.default.removeObserver(observer) }
+  }
+
+  override var acceptsFirstResponder: Bool { true }
+
+  override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
   override func makeBackingLayer() -> CALayer { output?.layer ?? super.makeBackingLayer() }
+
+  override func becomeFirstResponder() -> Bool {
+    let accepted = super.becomeFirstResponder()
+    if accepted { synchronizeInputFocus() }
+    return accepted
+  }
+
+  override func resignFirstResponder() -> Bool {
+    let resigned = super.resignFirstResponder()
+    if resigned { synchronizeInputFocus() }
+    return resigned
+  }
+
+  func synchronizeInputFocus() {
+    output?.updateInputFocus(window?.isKeyWindow == true && window?.firstResponder === self)
+  }
+
+  private func removeKeyObservers() {
+    for observer in keyObservers { NotificationCenter.default.removeObserver(observer) }
+    keyObservers.removeAll()
+  }
+
+  /// Claim input only when the window has no embedded control as its current
+  /// responder. A deliberate host control keeps focus across later activations.
+  private func claimFirstResponderIfAvailable(in window: NSWindow) {
+    let responder = window.firstResponder
+    if responder == nil || responder === window || responder === window.contentView {
+      window.makeFirstResponder(self)
+    }
+  }
+
+  private func observeKeyState(of window: NSWindow) {
+    removeKeyObservers()
+    for (name, becomeKey) in [
+      (NSWindow.didBecomeKeyNotification, true),
+      (NSWindow.didResignKeyNotification, false),
+    ] {
+      keyObservers.append(NotificationCenter.default.addObserver(
+        forName: name, object: window, queue: nil
+      ) { [weak self] _ in
+        Task { @MainActor [weak self] in
+          guard let self else { return }
+          if becomeKey, let window = self.window {
+            self.claimFirstResponderIfAvailable(in: window)
+          }
+          self.synchronizeInputFocus()
+        }
+      })
+    }
+  }
 
   override func viewDidMoveToWindow() {
     super.viewDidMoveToWindow()
     NotificationCenter.default.removeObserver(self, name: NSWindow.didChangeScreenNotification, object: nil)
     guard let window else {
+      removeKeyObservers()
+      output?.updateInputFocus(false)
       output?.stop()
       return
     }
+    window.acceptsMouseMovedEvents = true
+    observeKeyState(of: window)
+    claimFirstResponderIfAvailable(in: window)
     NotificationCenter.default.addObserver(
       self, selector: #selector(refreshMode), name: NSWindow.didChangeScreenNotification, object: window)
     refreshMode()
+    synchronizeInputFocus()
     output?.start()
+  }
+
+  @discardableResult
+  private func forward(_ event: NSEvent) -> Bool {
+    guard let output, output.inputHandler != nil else { return false }
+    output.deliverInput(event, view: self)
+    return true
+  }
+
+  override func keyDown(with event: NSEvent) {
+    if !forward(event) { super.keyDown(with: event) }
+  }
+
+  override func keyUp(with event: NSEvent) {
+    if !forward(event) { super.keyUp(with: event) }
+  }
+
+  override func flagsChanged(with event: NSEvent) {
+    if !forward(event) { super.flagsChanged(with: event) }
+  }
+
+  override func performKeyEquivalent(with event: NSEvent) -> Bool {
+    forward(event) || super.performKeyEquivalent(with: event)
+  }
+
+  override func mouseMoved(with event: NSEvent) {
+    if !forward(event) { super.mouseMoved(with: event) }
+  }
+
+  override func mouseDragged(with event: NSEvent) {
+    if !forward(event) { super.mouseDragged(with: event) }
+  }
+
+  override func rightMouseDragged(with event: NSEvent) {
+    if !forward(event) { super.rightMouseDragged(with: event) }
+  }
+
+  override func otherMouseDragged(with event: NSEvent) {
+    if !forward(event) { super.otherMouseDragged(with: event) }
+  }
+
+  override func mouseDown(with event: NSEvent) {
+    if !forward(event) { super.mouseDown(with: event) }
+  }
+
+  override func mouseUp(with event: NSEvent) {
+    if !forward(event) { super.mouseUp(with: event) }
+  }
+
+  override func rightMouseDown(with event: NSEvent) {
+    if !forward(event) { super.rightMouseDown(with: event) }
+  }
+
+  override func rightMouseUp(with event: NSEvent) {
+    if !forward(event) { super.rightMouseUp(with: event) }
+  }
+
+  override func otherMouseDown(with event: NSEvent) {
+    if !forward(event) { super.otherMouseDown(with: event) }
+  }
+
+  override func otherMouseUp(with event: NSEvent) {
+    if !forward(event) { super.otherMouseUp(with: event) }
+  }
+
+  override func scrollWheel(with event: NSEvent) {
+    if !forward(event) { super.scrollWheel(with: event) }
+  }
+
+  override func magnify(with event: NSEvent) {
+    if !forward(event) { super.magnify(with: event) }
+  }
+
+  override func rotate(with event: NSEvent) {
+    if !forward(event) { super.rotate(with: event) }
+  }
+
+  override func swipe(with event: NSEvent) {
+    if !forward(event) { super.swipe(with: event) }
+  }
+
+  override func smartMagnify(with event: NSEvent) {
+    if !forward(event) { super.smartMagnify(with: event) }
+  }
+
+  override func tabletPoint(with event: NSEvent) {
+    if !forward(event) { super.tabletPoint(with: event) }
+  }
+
+  override func tabletProximity(with event: NSEvent) {
+    if !forward(event) { super.tabletProximity(with: event) }
   }
 
   override func viewDidChangeBackingProperties() {
