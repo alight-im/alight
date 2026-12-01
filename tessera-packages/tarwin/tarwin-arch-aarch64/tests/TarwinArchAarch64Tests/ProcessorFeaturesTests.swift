@@ -51,6 +51,7 @@ import Testing
   v[13] |= 1  // SVE2
   v[15] |= 1  // FEAT_TCR2
   v[15] |= 1 << 8  // FEAT_S1PIE
+  v[15] |= 1 << 16  // FEAT_S1POE
   v[3] |= 2 << 56  // FEAT_TLBIRANGE
   v[3] |= 1 << 60  // FEAT_RNG
 
@@ -68,6 +69,7 @@ import Testing
   #expect(decoded.optionalFeatures.contains(.sme2))
   #expect(decoded.optionalFeatures.contains(.translationControl2))
   #expect(decoded.optionalFeatures.contains(.stage1PermissionIndirection))
+  #expect(decoded.optionalFeatures.contains(.stage1PermissionOverlay))
   #expect(decoded.optionalFeatures.contains(.tlbiRange))
   #expect(decoded.rasVersion == 2)
   #expect(decoded.randomNumberGenerator)
@@ -109,11 +111,17 @@ import Testing
   tlbiOSOnly[3] |= 1 << 56
   let noRange = try #require(tlbiOSOnly.withUnsafeBufferPointer { ArmProcessorFeatures($0) })
   #expect(!noRange.optionalFeatures.contains(.tlbiRange))
+
+  var reservedOverlay = v
+  reservedOverlay[15] &= ~(15 << 16)
+  reservedOverlay[15] |= 2 << 16
+  let noOverlay = try #require(reservedOverlay.withUnsafeBufferPointer { ArmProcessorFeatures($0) })
+  #expect(!noOverlay.optionalFeatures.contains(.stage1PermissionOverlay))
 }
 
 @Test func processorSetIntersectsOptionalFeaturesAndRejectsAnyMandatoryMiss() throws {
   func snapshot(mandatory: Bool, optionalWord: UInt64, mte: UInt64, asid: UInt64,
-    physical: UInt64, ras: UInt64, rng: UInt64 = 1
+    physical: UInt64, ras: UInt64, rng: UInt64 = 1, mmfr3: UInt64 = 0
   ) -> [UInt64] {
     var raw = [UInt64](repeating: 0, count: 17)
     raw[0] = 8
@@ -132,6 +140,7 @@ import Testing
     raw[2] |= mte << 8
     raw[3] |= rng << 60
     raw[6] |= asid << 4 | physical
+    raw[15] |= mmfr3
     return raw
   }
 
@@ -170,6 +179,17 @@ import Testing
   mixedRNG.insert(noRNG)
   #expect(mixedRNG.supportsTarwin)
   #expect(!mixedRNG.randomNumberGeneratorOnEveryCPU)
+
+  let overlayed = try #require(
+    snapshot(
+      mandatory: true, optionalWord: 1 << 24, mte: 2, asid: 2, physical: 6, ras: 2,
+      mmfr3: 1 << 16
+    ).withUnsafeBufferPointer { ArmProcessorFeatures($0) })
+  var overlaySet = ArmProcessorSetFeatures()
+  overlaySet.insert(overlayed)
+  #expect(overlaySet.featureIsMachineWide(.stage1PermissionOverlay))
+  overlaySet.insert(second)
+  #expect(!overlaySet.featureIsMachineWide(.stage1PermissionOverlay))
 
   let reservedASID = try #require(
     snapshot(mandatory: true, optionalWord: 3 << 24, mte: 3, asid: 1, physical: 6, ras: 2)
