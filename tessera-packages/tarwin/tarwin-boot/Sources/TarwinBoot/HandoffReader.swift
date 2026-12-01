@@ -8,7 +8,24 @@ import KCore
   block: UnsafeRawBufferPointer, at address: UInt64,
   map: UnsafeRawBufferPointer, at mapAddress: UInt64
 ) -> BootInfo? {
-  validatedHandoff(block: block, at: address, map: map, at: mapAddress, fixed: nil)
+  validatedHandoff(
+    block: block, at: address, map: map, at: mapAddress, fixed: nil,
+    currentTrain: nil, trainHistory: nil)
+}
+
+/// Decode the physical handoff and reject a producer train outside the
+/// receiver's approved 52-train compatibility window. This is the checked form
+/// kernel composition uses; the four-argument entry point exists only for
+/// composition code that has already performed the same check as part of
+/// authenticating the boot chain.
+@unsafe public func readHandoff(
+  block: UnsafeRawBufferPointer, at address: UInt64,
+  map: UnsafeRawBufferPointer, at mapAddress: UInt64,
+  currentTrain: TarwinTrainVersion, trainHistory: UnsafeBufferPointer<TarwinTrainVersion>
+) -> BootInfo? {
+  validatedHandoff(
+    block: block, at: address, map: map, at: mapAddress, fixed: nil,
+    currentTrain: currentTrain, trainHistory: trainHistory)
 }
 
 /// Only for an independently selected, non-restorable debug QEMU profile.
@@ -18,13 +35,31 @@ import KCore
   map: UnsafeRawBufferPointer, at mapAddress: UInt64
 ) -> (boot: BootInfo, generation: DebugQEMUFixedGeneration)? {
   guard let claim = DebugQEMUFixedGeneration.decode(block),
-    let info = validatedHandoff(block: block, at: address, map: map, at: mapAddress, fixed: claim)
+    let info = validatedHandoff(
+      block: block, at: address, map: map, at: mapAddress, fixed: claim,
+      currentTrain: nil, trainHistory: nil)
+  else { return nil }
+  return (info, claim)
+}
+
+/// Checked form of the fixed-generation debug handoff reader.
+@unsafe public func readFixedDebugQEMUHandoff(
+  block: UnsafeRawBufferPointer, at address: UInt64,
+  map: UnsafeRawBufferPointer, at mapAddress: UInt64,
+  currentTrain: TarwinTrainVersion, trainHistory: UnsafeBufferPointer<TarwinTrainVersion>
+) -> (boot: BootInfo, generation: DebugQEMUFixedGeneration)? {
+  guard let claim = DebugQEMUFixedGeneration.decode(block),
+    let info = validatedHandoff(
+      block: block, at: address, map: map, at: mapAddress, fixed: claim,
+      currentTrain: currentTrain, trainHistory: trainHistory)
   else { return nil }
   return (info, claim)
 }
 
 private func validatedHandoff(block: UnsafeRawBufferPointer, at address: UInt64,
-  map: UnsafeRawBufferPointer, at mapAddress: UInt64, fixed: DebugQEMUFixedGeneration?) -> BootInfo? {
+  map: UnsafeRawBufferPointer, at mapAddress: UInt64, fixed: DebugQEMUFixedGeneration?,
+  currentTrain: TarwinTrainVersion?, trainHistory: UnsafeBufferPointer<TarwinTrainVersion>?
+) -> BootInfo? {
   guard address != 0, block.count >= 4096, validBootMapping(block), validBootMapping(map),
     bootBlockFits(address, capacity: UInt64(block.count))
   else { return nil }
@@ -40,6 +75,12 @@ private func validatedHandoff(block: UnsafeRawBufferPointer, at address: UInt64,
     info.mapCount <= UInt64(map.count / 32),
     address + 4096 <= mapAddress || mapAddress + info.mapCount * 32 <= address
   else { return nil }
+  if let currentTrain, let trainHistory {
+    guard bootTrainAccepted(
+      producerYear: info.year, producerMonth: info.month, producerWeek: info.week,
+      current: currentTrain, history: trainHistory)
+    else { return nil }
+  }
   var cursor = beginMemoryMap(info.mapCount, available: UInt64(map.count))
   var blockCovered = false
   var mapCovered = false
