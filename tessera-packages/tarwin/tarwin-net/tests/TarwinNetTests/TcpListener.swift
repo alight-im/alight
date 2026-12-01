@@ -111,9 +111,14 @@ final class TcpListenerTests: XCTestCase {
 
   func testPromotionFactoryRefusalLeavesHandshakeRetryable() {
     let port: UInt16 = 713
+    let storage = TcpListener.storageWords(backlog: 1)!
+    let halfOpenStorage = UnsafeMutableBufferPointer<UInt64>.allocate(capacity: storage.halfOpen)
+    let joinResetStorage = UnsafeMutableBufferPointer<UInt64>.allocate(capacity: storage.joinReset)
     var l = TcpListener(
-      serverEntitled: true, local: local, port: port, interface: 7, epoch: 9, backlog: 1,
-      receiveBytes: 64)!
+      serverEntitled: true, local: NetAddress(local)!, port: port, interface: 7, epoch: 9,
+      backlog: 1, receiveBytes: 64,
+      halfOpenStorage: halfOpenStorage, halfOpenKey: (1, 2),
+      joinResetStorage: joinResetStorage, joinResetKey: (3, 4), ownsStorage: true)!
     let out = TcpPath(local: local, remote: peer, localPort: port, remotePort: 30, mtu: 1500)!
     let back = TcpPath(local: peer, remote: local, localPort: 30, remotePort: port, mtu: 1500)!
     func feed(_ packet: TcpSegment, promotionMemory: Bool) -> TcpListenInput {
@@ -184,7 +189,7 @@ final class TcpListenerTests: XCTestCase {
     guard case .ignored = feed(syn, promotionMemory: false) else { return XCTFail() }
     XCTAssertEqual(transmissions, 0)
     XCTAssertEqual(l.pending, 0)
-    guard case .established(var c) = feed(syn, promotionMemory: true) else { return XCTFail() }
+    guard case .established(let c) = feed(syn, promotionMemory: true) else { return XCTFail() }
     XCTAssertEqual(transmissions, 1)
     XCTAssertEqual(c.readable, 3)
   }
