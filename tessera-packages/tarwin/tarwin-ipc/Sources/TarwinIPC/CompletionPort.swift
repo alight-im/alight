@@ -67,9 +67,14 @@ public struct PortSlot {
   fileprivate var prev = -1, next = -1, list = -1
   fileprivate var credit = -1, subscription = -1
   fileprivate var firstPending = false
+  fileprivate var cancellationLinked = false
   fileprivate var published: UInt32 = 0
-  // Each slab index also owns an independent hash bucket of object tails.
+  // Each slab index also owns independent hash buckets of object tails and
+  // live cancellation keys. Bucket heads are metadata even when the same slot
+  // is occupied; the prev/next chains link only live operations.
   fileprivate var bucketHead = -1, bucketNext = -1
+  fileprivate var keyHead = -1, keyTail = -1, keyPrev = -1, keyNext = -1
+  fileprivate var ownerHead = -1, ownerTail = -1, ownerPrev = -1, ownerNext = -1
   public init() {}
 }
 
@@ -100,6 +105,60 @@ public struct CompletionPort: ~Copyable {
 
   private func bucket(_ object: UInt64) -> Int { Int(object % UInt64(slots.count)) }
 
+  private func mixedBucket(_ key: UInt64) -> Int {
+    var x = key &+ 0x9e37_79b9_7f4a_7c15
+    x = (x ^ (x >> 30)) &* 0xbf58_476d_1ce4_e5b9
+    x = (x ^ (x >> 27)) &* 0x94d0_49bb_1331_11eb
+    x ^= x >> 31
+    return Int(x % UInt64(slots.count))
+  }
+
+  private func ownerBucket(_ owner: OperationHandle) -> Int {
+    mixedBucket(owner.process ^ (owner.name &* 0x9e37_79b9_7f4a_7c15))
+  }
+
+  /// Cancellation chains contain only pending operations. They are index
+  /// structures, not ownership: finishing or cancelling unlinks a slot before
+  /// its completion-order state machine can recycle it.
+  private mutating func linkCancellation(_ i: Int) {
+    slots[i].cancellationLinked = true
+    let keyHome = mixedBucket(slots[i].packet.key)
+    slots[i].keyPrev = slots[keyHome].keyTail
+    slots[i].keyNext = -1
+    if slots[i].keyPrev >= 0 { slots[slots[i].keyPrev].keyNext = i }
+    else { slots[keyHome].keyHead = i }
+    slots[keyHome].keyTail = i
+    guard let owner = slots[i].owner else { return }
+    let ownerHome = ownerBucket(owner)
+    slots[i].ownerPrev = slots[ownerHome].ownerTail
+    slots[i].ownerNext = -1
+    if slots[i].ownerPrev >= 0 { slots[slots[i].ownerPrev].ownerNext = i }
+    else { slots[ownerHome].ownerHead = i }
+    slots[ownerHome].ownerTail = i
+  }
+
+  private mutating func unlinkCancellation(_ i: Int) {
+    guard slots[i].cancellationLinked else { return }
+    slots[i].cancellationLinked = false
+    let keyHome = mixedBucket(slots[i].packet.key)
+    let keyPrev = slots[i].keyPrev
+    let keyNext = slots[i].keyNext
+    if keyPrev >= 0 { slots[keyPrev].keyNext = keyNext } else { slots[keyHome].keyHead = keyNext }
+    if keyNext >= 0 { slots[keyNext].keyPrev = keyPrev } else { slots[keyHome].keyTail = keyPrev }
+    slots[i].keyPrev = -1
+    slots[i].keyNext = -1
+    guard slots[i].owner != nil else { return }
+    let ownerHome = ownerBucket(slots[i].owner!)
+    let ownerPrev = slots[i].ownerPrev
+    let ownerNext = slots[i].ownerNext
+    if ownerPrev >= 0 { slots[ownerPrev].ownerNext = ownerNext }
+    else { slots[ownerHome].ownerHead = ownerNext }
+    if ownerNext >= 0 { slots[ownerNext].ownerPrev = ownerPrev }
+    else { slots[ownerHome].ownerTail = ownerPrev }
+    slots[i].ownerPrev = -1
+    slots[i].ownerNext = -1
+  }
+
   /// Replaces an object tail in its hash bucket; chains within one object
   /// maintain submission order independently of other objects.
   private func setTail(object: UInt64, to new: Int) -> Int {
@@ -127,8 +186,16 @@ public struct CompletionPort: ~Copyable {
 
   private mutating func recycle(_ i: Int) {
     let bucketHead = slots[i].bucketHead
+    let keyHead = slots[i].keyHead
+    let keyTail = slots[i].keyTail
+    let ownerHead = slots[i].ownerHead
+    let ownerTail = slots[i].ownerTail
     slots[i] = PortSlot()
     slots[i].bucketHead = bucketHead
+    slots[i].keyHead = keyHead
+    slots[i].keyTail = keyTail
+    slots[i].ownerHead = ownerHead
+    slots[i].ownerTail = ownerTail
     slots[i].list = free
     free = i
   }
@@ -153,6 +220,7 @@ public struct CompletionPort: ~Copyable {
     slots[i].serial = serial
     slots[i].packet.key = key
     slots[i].packet.kind = kind
+    linkCancellation(i)
     if repeating {
       let p = free
       free = slots[p].list
@@ -221,13 +289,13 @@ public struct CompletionPort: ~Copyable {
   /// The callback schedules backend cancellation; it must not re-enter
   /// this port. Publish Cancelled only after the backend stops using buffers.
   public mutating func cancel(key: UInt64, schedule: (PortOperation) -> Void) -> Int {
-    cancelWithSource(key: key) { _, op in schedule(op) }
+    cancelKeyChain(key) { object, op in schedule(op) }
   }
 
   public mutating func cancelWithSource(
     key: UInt64, schedule: (UInt64, PortOperation) -> Void
   ) -> Int {
-    cancel(where: { $0.packet.key == key }, schedule: schedule)
+    cancelKeyChain(key, schedule: schedule)
   }
 
   /// Resolve a queued provider callback to its immutable source object.
@@ -246,6 +314,7 @@ public struct CompletionPort: ~Copyable {
   ) -> Int? {
     guard source(of: op) != nil, destroying || slots[op.index].state == .cancelling
     else { return nil }
+    unlinkCancellation(op.index)
     slots[op.index].state = .cancelling
     return finish(op, at: now) { preconditionFailure("cancelled operation committed a result") }
   }
@@ -253,19 +322,43 @@ public struct CompletionPort: ~Copyable {
   /// Closing, replacing or transferring one name does not cancel work
   /// submitted through a duplicate or through a different process's table.
   public mutating func cancel(owner: OperationHandle, schedule: (PortOperation) -> Void) -> Int {
-    cancel(where: { $0.owner == owner }) { _, op in schedule(op) }
+    cancelOwnerChain(owner) { _, op in schedule(op) }
   }
 
-  private mutating func cancel(
-    where matches: (PortSlot) -> Bool,
-    schedule: (UInt64, PortOperation) -> Void
+  private mutating func cancelKeyChain(_ key: UInt64, schedule: (UInt64, PortOperation) -> Void)
+    -> Int
+  {
+    guard !closed else { return 0 }
+    var count = 0
+    var i = slots[mixedBucket(key)].keyHead
+    while i >= 0 {
+      let next = slots[i].keyNext
+      if slots[i].state == .pending && slots[i].packet.key == key {
+        unlinkCancellation(i)
+        slots[i].state = .cancelling
+        count += 1
+        schedule(slots[i].object, PortOperation(index: i, serial: slots[i].serial))
+      }
+      i = next
+    }
+    return count
+  }
+
+  private mutating func cancelOwnerChain(
+    _ owner: OperationHandle, schedule: (UInt64, PortOperation) -> Void
   ) -> Int {
     guard !closed else { return 0 }
     var count = 0
-    for i in slots.indices where slots[i].state == .pending && matches(slots[i]) {
-      slots[i].state = .cancelling
-      count += 1
-      schedule(slots[i].object, PortOperation(index: i, serial: slots[i].serial))
+    var i = slots[ownerBucket(owner)].ownerHead
+    while i >= 0 {
+      let next = slots[i].ownerNext
+      if slots[i].state == .pending && slots[i].owner == owner {
+        unlinkCancellation(i)
+        slots[i].state = .cancelling
+        count += 1
+        schedule(slots[i].object, PortOperation(index: i, serial: slots[i].serial))
+      }
+      i = next
     }
     return count
   }
@@ -282,6 +375,7 @@ public struct CompletionPort: ~Copyable {
     let key = slots[i].packet.key
     let kind = slots[i].packet.kind
     let cancelled = slots[i].state == .cancelling
+    unlinkCancellation(i)
     let p = slots[i].credit
     if p >= 0 {
       slots[p].subscription = -1

@@ -115,7 +115,7 @@ public struct SignalRegistry: ~Copyable {
   /// Evaluate every waiter of the object after a signal change. A missing
   /// entry is the common no-waiters fast path. The caller holds the object's
   /// observer lock and supplies the port registry for completions.
-  public mutating func changed<P: SignalPorts>(
+  public mutating func changed<P: SignalPorts & ~Copyable>(
     _ koid: UInt64, at now: UInt64, ports: inout P
   ) {
     guard let i = slot(for: koid) else { return }
@@ -127,7 +127,7 @@ public struct SignalRegistry: ~Copyable {
   /// before the object's storage is recycled: waiters evaluate through the
   /// header and a recycled header would resurrect them against the wrong
   /// object.
-  public mutating func destroy<P: SignalPorts>(
+  public mutating func destroy<P: SignalPorts & ~Copyable>(
     _ koid: UInt64, at now: UInt64, ports: inout P
   ) {
     guard let i = slot(for: koid) else { return }
@@ -142,7 +142,7 @@ public struct SignalRegistry: ~Copyable {
   }
 
   /// A completion consumed or cancelled on a port routes back to the waiter.
-  public mutating func consumed<P: SignalPorts>(
+  public mutating func consumed<P: SignalPorts & ~Copyable>(
     _ koid: UInt64, op: PortOperation, port: UInt64, at now: UInt64, ports: inout P
   ) {
     guard let i = slot(for: koid) else { return }
@@ -150,7 +150,7 @@ public struct SignalRegistry: ~Copyable {
     if (observers.baseAddress! + i).pointee.count == 0 { release(i) }
   }
 
-  public mutating func cancelled<P: SignalPorts>(
+  public mutating func cancelled<P: SignalPorts & ~Copyable>(
     _ koid: UInt64, op: PortOperation, port: UInt64, at now: UInt64, ports: inout P
   ) {
     guard let i = slot(for: koid) else { return }

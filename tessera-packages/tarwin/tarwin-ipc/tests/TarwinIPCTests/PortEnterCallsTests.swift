@@ -9,7 +9,7 @@ private struct EnterWork: PortRingWork {
   var captured = 0
   mutating func capture(
     process: UInt64, port: UInt64, record: borrowing RingRecord,
-    table: borrowing HandleTable, at now: UInt64, queue: inout CompletionPort
+    table: inout HandleTable, at now: UInt64, queue: inout CompletionPort
   ) -> Bool {
     captured += 1
     return true
@@ -87,10 +87,10 @@ private final class EnterFixture: PortEnterCaller, PortNamespace {
 
   func withPort(
     named: UInt64,
-    _ body: (inout PortObject, borrowing HandleTable, UInt64, inout EnterWork, inout EnterScheduler, UInt64) ->
+    _ body: (inout PortObject, inout HandleTable, UInt64, inout EnterWork, inout EnterScheduler, UInt64) ->
       PortEnterOutcome<EnterScheduler.Ticket>
   ) -> PortEnterOutcome<EnterScheduler.Ticket> {
-    body(&entry, table, process, &work, &scheduler, now)
+    body(&entry, &table, process, &work, &scheduler, now)
   }
 
   // PortNamespace, used only to publish the fixture's port through the real
@@ -166,6 +166,30 @@ final class PortEnterCallsTests: XCTestCase {
     // A completion in the port makes the entry immediately ready.
     f.post()
     XCTAssertEqual(f.invoke(&calls, [name, 0]).status, 0)
+  }
+
+  /// A dedicated polling CPU uses the kernel-owned port reference, not a
+  /// user handle. Even before the port is published, one polling turn consumes
+  /// a valid submission record and acknowledges it in the shared ring.
+  func testDedicatedPollingTurnConsumesWithoutUserHandle() {
+    let (f, m) = fixture()
+    defer { withExtendedLifetime(m) {} }
+    var record = RingRecord()
+    record.words[0] = 77
+    for index in 0..<16 {
+      m.cells[1024 + index].store(record.words[index], ordering: .relaxed)
+    }
+    m.cells[16].store(1, ordering: .releasing)
+    XCTAssertEqual(
+      f.entry.pollRing(process: 22, table: &f.table, now: 1, work: &f.work), .wouldSleep)
+    XCTAssertEqual(f.work.captured, 1)
+    XCTAssertEqual(m.cells[32].load(ordering: .acquiring), 1)
+    XCTAssertEqual(
+      f.entry.pollRing(process: 23, table: &f.table, now: 2, work: &f.work), .error(4))
+    let ringless = EnterFixture()
+    XCTAssertEqual(
+      ringless.entry.pollRing(process: 22, table: &ringless.table, now: 2, work: &ringless.work),
+      .error(10))
   }
 
   func testParkingTimeoutCancelAndWake() {

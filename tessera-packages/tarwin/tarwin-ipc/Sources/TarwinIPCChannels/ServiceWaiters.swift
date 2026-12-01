@@ -6,6 +6,12 @@ import TarwinObject
 public struct ServiceWaiterSlot<CPU: DirectSwitchCPU & ~Copyable> {
   var service: UInt64 = 0
   var waiting: WaitingService<CPU>? = nil
+  /// Bucket heads live in every slot, including occupied ones. The prev/next
+  /// chains below link only occupied slots, so fixed storage needs no side
+  /// table or allocation for service and thread lookup.
+  var serviceHead = -1, servicePrev = -1, serviceNext = -1
+  var threadHead = -1, threadPrev = -1, threadNext = -1
+  var nextFree = -1
 
   public init() {}
 }
@@ -34,25 +40,89 @@ public enum ServiceSubmission<CPU: DirectSwitchCPU & ~Copyable>: ~Copyable {
 /// withdrawn so it can drain that older message before direct calls resume.
 public struct ServiceWaiters<CPU: DirectSwitchCPU & ~Copyable>: ~Copyable {
   private let slots: UnsafeMutableBufferPointer<ServiceWaiterSlot<CPU>>
+  private var freeHead = -1
   public private(set) var count = 0
 
   public init?(slots: UnsafeMutableBufferPointer<ServiceWaiterSlot<CPU>>) {
     guard slots.count != 0, slots.baseAddress != nil else { return nil }
     self.slots = slots
+    for index in slots.indices {
+      slots[index].service = 0
+      slots[index].waiting = nil
+      slots[index].serviceHead = -1
+      slots[index].servicePrev = -1
+      slots[index].serviceNext = -1
+      slots[index].threadHead = -1
+      slots[index].threadPrev = -1
+      slots[index].threadNext = -1
+      slots[index].nextFree = index + 1 == slots.count ? -1 : index + 1
+    }
+    freeHead = 0
   }
 
   public var capacity: Int { slots.count }
 
+  /// Split-mix the boot-unique koid before reducing it to a bucket. The exact
+  /// key remains authoritative; mixing keeps low-bit allocation patterns from
+  /// turning lookup back into a scan over unrelated services.
+  private func bucket(_ key: UInt64) -> Int {
+    var x = key &+ 0x9e37_79b9_7f4a_7c15
+    x = (x ^ (x >> 30)) &* 0xbf58_476d_1ce4_e5b9
+    x = (x ^ (x >> 27)) &* 0x94d0_49bb_1331_11eb
+    x ^= x >> 31
+    return Int(x % UInt64(slots.count))
+  }
+
+  private mutating func link(_ index: Int, service: UInt64, thread: UInt64) {
+    let serviceBucket = bucket(service)
+    slots[index].servicePrev = -1
+    slots[index].serviceNext = slots[serviceBucket].serviceHead
+    if slots[index].serviceNext >= 0 { slots[slots[index].serviceNext].servicePrev = index }
+    slots[serviceBucket].serviceHead = index
+
+    let threadBucket = bucket(thread)
+    slots[index].threadPrev = -1
+    slots[index].threadNext = slots[threadBucket].threadHead
+    if slots[index].threadNext >= 0 { slots[slots[index].threadNext].threadPrev = index }
+    slots[threadBucket].threadHead = index
+  }
+
+  private mutating func unlink(_ index: Int, service: UInt64, thread: UInt64) {
+    let serviceBucket = bucket(service)
+    let servicePrev = slots[index].servicePrev
+    let serviceNext = slots[index].serviceNext
+    if servicePrev >= 0 { slots[servicePrev].serviceNext = serviceNext }
+    else { slots[serviceBucket].serviceHead = serviceNext }
+    if serviceNext >= 0 { slots[serviceNext].servicePrev = servicePrev }
+    slots[index].servicePrev = -1
+    slots[index].serviceNext = -1
+
+    let threadBucket = bucket(thread)
+    let threadPrev = slots[index].threadPrev
+    let threadNext = slots[index].threadNext
+    if threadPrev >= 0 { slots[threadPrev].threadNext = threadNext }
+    else { slots[threadBucket].threadHead = threadNext }
+    if threadNext >= 0 { slots[threadNext].threadPrev = threadPrev }
+    slots[index].threadPrev = -1
+    slots[index].threadNext = -1
+  }
+
   private func firstIndex(of service: UInt64) -> Int? {
-    for index in 0..<slots.count where slots[index].service == service {
-      return index
+    var index = slots[bucket(service)].serviceHead
+    while index >= 0 {
+      if slots[index].service == service { return index }
+      index = slots[index].serviceNext
     }
     return nil
   }
 
   private mutating func clear(_ index: Int) {
+    guard let waiting = slots[index].waiting else { return }
+    unlink(index, service: slots[index].service, thread: waiting.wait.thread)
     slots[index].service = 0
     slots[index].waiting = nil
+    slots[index].nextFree = freeHead
+    freeHead = index
     count -= 1
   }
 
@@ -63,16 +133,15 @@ public struct ServiceWaiters<CPU: DirectSwitchCPU & ~Copyable>: ~Copyable {
     service: ServiceEnd, pair: borrowing ChannelPair, into area: ServiceArea,
     cpu: inout CPU, now: UInt64
   ) -> Bool {
-    var free = -1
-    for index in 0..<slots.count where slots[index].service == 0 {
-      free = index
-      break
-    }
+    let free = freeHead
     guard free >= 0,
       let waiting = pair.waitForRequest(service: service, into: area, cpu: &cpu, now: now)
     else { return false }
+    freeHead = slots[free].nextFree
+    slots[free].nextFree = -1
     slots[free].service = service.service
     slots[free].waiting = waiting
+    link(free, service: service.service, thread: waiting.wait.thread)
     count += 1
     return true
   }
@@ -155,8 +224,16 @@ public struct ServiceWaiters<CPU: DirectSwitchCPU & ~Copyable>: ~Copyable {
   /// cancelled or the thread is being torn down. A false result keeps the
   /// registration visible rather than hiding scheduler/token inconsistency.
   public mutating func withdraw(thread: UInt64, cpu: inout CPU, now: UInt64) -> Bool {
-    for index in 0..<slots.count where slots[index].service != 0 {
-      guard let waiting = slots[index].waiting, waiting.wait.thread == thread else { continue }
+    var index = slots[bucket(thread)].threadHead
+    while index >= 0 {
+      guard let waiting = slots[index].waiting else {
+        index = slots[index].threadNext
+        continue
+      }
+      if waiting.wait.thread != thread {
+        index = slots[index].threadNext
+        continue
+      }
       guard waiting.withdraw(cpu: &cpu, now: now) else { return false }
       clear(index)
       return true
@@ -172,12 +249,16 @@ public struct ServiceWaiters<CPU: DirectSwitchCPU & ~Copyable>: ~Copyable {
   ) -> UInt32 {
     guard service.bound(to: pair) else { return 0 }
     var woken: UInt32 = 0
-    for index in 0..<slots.count where slots[index].service == service.service {
-      guard let waiting = slots[index].waiting, waiting.withdraw(cpu: &cpu, now: now) else {
-        continue
+    var index = slots[bucket(service.service)].serviceHead
+    while index >= 0 {
+      let next = slots[index].serviceNext
+      if slots[index].service == service.service, let waiting = slots[index].waiting,
+        waiting.withdraw(cpu: &cpu, now: now)
+      {
+        clear(index)
+        woken += 1
       }
-      clear(index)
-      woken += 1
+      index = next
     }
     return woken
   }

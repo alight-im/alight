@@ -15,7 +15,7 @@ public protocol PortEnterCaller {
   /// the capture implementation and the monotonic clock.
   mutating func withPort(
     named: UInt64,
-    _ body: (inout PortObject, borrowing HandleTable, UInt64, inout Work, inout Scheduler, UInt64) ->
+    _ body: (inout PortObject, inout HandleTable, UInt64, inout Work, inout Scheduler, UInt64) ->
       PortEnterOutcome<Scheduler.Ticket>
   ) -> PortEnterOutcome<Scheduler.Ticket>
   /// Park a previously enrolled waiter exactly once. The implementation owns
@@ -45,7 +45,7 @@ public enum SplitPortEnterCalls {
     let deadline = words[1]
     return context.withPort(named: name) { entry, table, process, work, scheduler, now in
       switch entry.prepareEnter(
-        name: name, process: process, table: table, deadline: deadline, now: now, work: &work)
+        name: name, process: process, table: &table, deadline: deadline, now: now, work: &work)
       {
       case .error(let code): return .completed(enterError(code))
       case .ready: return .completed(CallResult())

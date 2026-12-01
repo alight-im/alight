@@ -18,8 +18,7 @@ private final class WaiterFixture {
   var receiver: HandleTable
   var pair: ChannelPair
 
-  init() {
-    let ids = KoidSource()
+  init(ids: borrowing KoidSource) {
     for index in 0..<2 {
       (heads + index).initialize(
         to: ObjectHeader(source: ids, ownerJob: 1, kind: TarwinKind.channel, maximumRights: 15)!)
@@ -42,6 +41,11 @@ private final class WaiterFixture {
         grants: .init(start: grants.baseAddress! + index * 64, count: 64))!
     }
     pair = ChannelPair(a: .init(heads), b: .init(heads + 1), toA: queue(0), toB: queue(1))!
+  }
+
+  convenience init() {
+    let ids = KoidSource()
+    self.init(ids: ids)
   }
 
   deinit {
@@ -389,5 +393,141 @@ final class ServiceWaiterTests: XCTestCase {
     XCTAssertEqual(
       waiters.withdrawAll(service: fixture.service, pair: fixture.pair, cpu: &cpu, now: 3), 1)
     XCTAssertEqual(waiters.count, 0)
+  }
+
+  /// Independent services and server threads share one fixed registry. Lookup
+  /// must follow the exact service/thread key rather than slot order: donating
+  /// to the first service leaves the second registered, and withdrawing that
+  /// thread does not disturb reuse of the first service's slot.
+  func testMultipleServicesRemainIndependentAndSlotsReuseExactly() {
+    let ids = KoidSource()
+    let first = WaiterFixture(ids: ids)
+    let second = WaiterFixture(ids: ids)
+    XCTAssertNotEqual(first.service.service, second.service.service)
+    var cpu = DirectSwitchHarness(now: 0, identity: 1)
+    XCTAssertTrue(cpu.create(id: 1, qos: 5))
+    XCTAssertTrue(cpu.create(id: 2, qos: 1))
+    XCTAssertTrue(cpu.create(id: 3, qos: 5))
+    XCTAssertTrue(cpu.wake(1, now: 0))
+    XCTAssertEqual(cpu.select(now: 0), 1)
+    let storage = UnsafeMutableBufferPointer<ServiceWaiterSlot<DirectSwitchHarness>>.allocate(
+      capacity: 3)
+    storage.initialize(repeating: ServiceWaiterSlot())
+    defer {
+      storage.deinitialize()
+      storage.deallocate()
+    }
+    var waiters = ServiceWaiters<DirectSwitchHarness>(slots: storage)!
+    XCTAssertTrue(
+      waiters.receive(
+        service: first.service, pair: first.pair, into: first.serverArea, cpu: &cpu, now: 0))
+    XCTAssertTrue(cpu.wake(3, now: 0))
+    XCTAssertEqual(cpu.select(now: 0), 3)
+    XCTAssertTrue(
+      waiters.receive(
+        service: second.service, pair: second.pair, into: second.serverArea, cpu: &cpu, now: 1))
+    XCTAssertEqual(waiters.count, 2)
+    XCTAssertTrue(waiters.waiting(for: first.service))
+    XCTAssertTrue(waiters.waiting(for: second.service))
+
+    XCTAssertTrue(cpu.wake(2, now: 1))
+    XCTAssertEqual(cpu.select(now: 1), 2)
+    guard var call = waiters.directCall(
+      service: first.service, pair: first.pair, from: .a,
+      transaction: 21, deadline: .max, now: 2, cpu: &cpu,
+      message: emptyMessage(), replyTo: first.clientArea,
+      sender: &first.sender, receiver: &first.receiver,
+      invalidate: { _ in XCTFail() })
+    else { return XCTFail("the first service was not found independently") }
+    XCTAssertEqual(cpu.running, 1)
+    XCTAssertEqual(waiters.count, 1)
+    XCTAssertFalse(waiters.waiting(for: first.service))
+    XCTAssertTrue(waiters.waiting(for: second.service))
+    XCTAssertTrue(
+      call.reply(
+        transaction: 21, channel: first.pair, now: 3, cpu: &cpu, message: emptyMessage(),
+        sender: &first.receiver, receiver: &first.sender,
+        invalidate: { _ in XCTFail() }))
+
+    XCTAssertTrue(waiters.withdraw(thread: 3, cpu: &cpu, now: 4))
+    XCTAssertEqual(waiters.count, 0)
+    XCTAssertEqual(cpu.select(now: 4), 1)
+    XCTAssertTrue(
+      waiters.receive(
+        service: first.service, pair: first.pair, into: first.serverArea, cpu: &cpu, now: 5))
+    XCTAssertEqual(waiters.count, 1)
+    XCTAssertTrue(waiters.waiting(for: first.service))
+    XCTAssertEqual(
+      waiters.withdrawAll(service: first.service, pair: first.pair, cpu: &cpu, now: 6), 1)
+    XCTAssertEqual(waiters.count, 0)
+  }
+
+  /// The thirty-two sequential service keys used here collide in the
+  /// thirty-two-bucket space. The exact-key chains must survive interleaved
+  /// withdrawal and slot reuse without mistaking one service or thread for another.
+  func testHashChainsSurviveCollisionsWithdrawalAndReuse() {
+    let ids = KoidSource()
+    let fixture = WaiterFixture(ids: ids)
+    let serviceCount = 32
+    let serviceHeads = UnsafeMutablePointer<ObjectHeader>.allocate(capacity: serviceCount)
+    for index in 0..<serviceCount {
+      (serviceHeads + index).initialize(
+        to: ObjectHeader(source: ids, ownerJob: 1, kind: TarwinKind.service, maximumRights: 0)!)
+    }
+    defer {
+      for index in 0..<serviceCount {
+        XCTAssertEqual((serviceHeads + index).pointee.release(), .destroy)
+      }
+      serviceHeads.deinitialize(count: serviceCount)
+      serviceHeads.deallocate()
+    }
+    let services = (0..<serviceCount).map {
+      ServiceEnd(object: .init(serviceHeads + $0), pair: fixture.pair, end: .b)!
+    }
+
+    var cpu = DirectSwitchHarness(now: 0, identity: 1)
+    for index in 0..<serviceCount {
+      XCTAssertTrue(cpu.create(id: UInt64(100 + index), qos: 5))
+    }
+    let storage = UnsafeMutableBufferPointer<ServiceWaiterSlot<DirectSwitchHarness>>.allocate(
+      capacity: serviceCount)
+    storage.initialize(repeating: ServiceWaiterSlot())
+    defer {
+      storage.deinitialize()
+      storage.deallocate()
+    }
+    var waiters = ServiceWaiters<DirectSwitchHarness>(slots: storage)!
+    for index in 0..<serviceCount {
+      let thread = UInt64(100 + index)
+      XCTAssertTrue(cpu.wake(thread, now: 0))
+      XCTAssertEqual(cpu.select(now: 0), thread)
+      XCTAssertTrue(
+        waiters.receive(
+          service: services[index], pair: fixture.pair, into: fixture.serverArea,
+          cpu: &cpu, now: 0))
+    }
+    XCTAssertEqual(waiters.count, serviceCount)
+    for service in services { XCTAssertTrue(waiters.waiting(for: service)) }
+
+    let victim = 5
+    XCTAssertEqual(
+      waiters.withdrawAll(service: services[victim], pair: fixture.pair, cpu: &cpu, now: 1), 1)
+    XCTAssertEqual(waiters.count, serviceCount - 1)
+    XCTAssertFalse(waiters.waiting(for: services[victim]))
+    for index in 0..<serviceCount where index != victim {
+      XCTAssertTrue(waiters.waiting(for: services[index]))
+    }
+
+    for index in 0..<serviceCount where index != victim {
+      XCTAssertTrue(waiters.withdraw(thread: UInt64(100 + index), cpu: &cpu, now: 2))
+    }
+    XCTAssertEqual(waiters.count, 0)
+    XCTAssertEqual(cpu.select(now: 3), 100)
+    XCTAssertTrue(
+      waiters.receive(
+        service: services[0], pair: fixture.pair, into: fixture.serverArea, cpu: &cpu, now: 4))
+    XCTAssertEqual(waiters.count, 1)
+    XCTAssertTrue(waiters.waiting(for: services[0]))
+    XCTAssertFalse(waiters.waiting(for: services[1]))
   }
 }

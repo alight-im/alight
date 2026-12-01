@@ -34,8 +34,7 @@ final class DirectSwitchBenchmarkTests: XCTestCase {
     var receiver: HandleTable
     var pair: ChannelPair
 
-    init() {
-      let ids = KoidSource()
+    init(ids: borrowing KoidSource) {
       for index in 0..<2 {
         (heads + index).initialize(
           to: ObjectHeader(source: ids, ownerJob: 1, kind: TarwinKind.channel, maximumRights: 15)!)
@@ -58,6 +57,11 @@ final class DirectSwitchBenchmarkTests: XCTestCase {
           grants: .init(start: grants.baseAddress! + index * 64, count: 64))!
       }
       pair = ChannelPair(a: .init(heads), b: .init(heads + 1), toA: queue(0), toB: queue(1))!
+    }
+
+    convenience init() {
+      let ids = KoidSource()
+      self.init(ids: ids)
     }
 
     deinit {
@@ -107,13 +111,19 @@ final class DirectSwitchBenchmarkTests: XCTestCase {
   /// reply switches back. Batch timings must not grow as iterations accrue;
   /// the state machine touches only fixed slots and per-thread areas.
   func testRoundTripCostDoesNotGrowAtScale() {
-    let fixture = BenchFixture()
+    let ids = KoidSource()
+    let fixture = BenchFixture(ids: ids)
+    let unrelatedCount = 12
+    var unrelated: [BenchFixture] = []
+    for _ in 0..<unrelatedCount { unrelated.append(BenchFixture(ids: ids)) }
     var cpu = BootstrapCPU(now: 0, identity: 1)
     XCTAssertTrue(cpu.create(id: 1, qos: SchedClass.interactive))
     XCTAssertTrue(cpu.create(id: 2, qos: SchedClass.background))
-    XCTAssertTrue(cpu.wake(1, now: 0))
-    XCTAssertEqual(cpu.select(now: 0), 1)
-    let storage = UnsafeMutableBufferPointer<ServiceWaiterSlot<BootstrapCPU>>.allocate(capacity: 4)
+    for index in 0..<unrelatedCount {
+      XCTAssertTrue(cpu.create(id: UInt64(100 + index), qos: SchedClass.utility))
+    }
+    let storage = UnsafeMutableBufferPointer<ServiceWaiterSlot<BootstrapCPU>>.allocate(
+      capacity: unrelatedCount + 4)
     storage.initialize(repeating: ServiceWaiterSlot())
     defer {
       storage.deinitialize()
@@ -121,12 +131,28 @@ final class DirectSwitchBenchmarkTests: XCTestCase {
     }
     var waiters = ServiceWaiters<BootstrapCPU>(slots: storage)!
 
+    // Keep unrelated services parked in lower slots for the whole benchmark.
+    // The measured service is registered after them, so lookup cannot be a
+    // slot-order scan without showing up in the per-round-trip cost.
+    for index in 0..<unrelatedCount {
+      let thread = UInt64(100 + index)
+      XCTAssertTrue(cpu.wake(thread, now: 0))
+      XCTAssertEqual(cpu.select(now: 0), thread)
+      XCTAssertTrue(
+        waiters.receive(
+          service: unrelated[index].service, pair: unrelated[index].pair,
+          into: unrelated[index].serverArea, cpu: &cpu, now: 0))
+    }
+    XCTAssertEqual(waiters.count, unrelatedCount)
+    XCTAssertTrue(cpu.wake(1, now: 0))
+    XCTAssertEqual(cpu.select(now: 0), 1)
+
     let iterations = 4000
     let batch = 500
     var batchTimes: [UInt64] = []
     var failures = 0
-    var request = [UInt8](repeating: 0x5a, count: 64)
-    var response = [UInt8](repeating: 0xa5, count: 64)
+    let request = [UInt8](repeating: 0x5a, count: 64)
+    let response = [UInt8](repeating: 0xa5, count: 64)
 
     request.withUnsafeBytes { requestBytes in
       response.withUnsafeBytes { responseBytes in

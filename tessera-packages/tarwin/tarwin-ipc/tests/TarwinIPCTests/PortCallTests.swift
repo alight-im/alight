@@ -11,7 +11,7 @@ private struct Notifications: PortRingWork {
   var accept = true, submitters: [UInt64] = []
   mutating func capture(
     process: UInt64, port: UInt64, record: borrowing RingRecord,
-    table: borrowing HandleTable, at now: UInt64, queue: inout CompletionPort
+    table: inout HandleTable, at now: UInt64, queue: inout CompletionPort
   ) -> Bool {
     guard accept, let op = queue.reserve(object: port, key: UInt64(record.words[0]), kind: 1)
     else { return false }
@@ -98,7 +98,7 @@ private final class PortFixture: PortNamespace {
   }
   func enter(_ name: UInt64, process: UInt64 = 22, deadline: UInt64 = .max) -> PortEnterDecision {
     entry.prepareEnter(
-      name: name, process: process, table: table, deadline: deadline, now: 9, work: &work)
+      name: name, process: process, table: &table, deadline: deadline, now: 9, work: &work)
   }
 }
 

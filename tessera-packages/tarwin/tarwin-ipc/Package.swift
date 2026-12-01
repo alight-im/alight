@@ -17,7 +17,7 @@ let package = Package(
     .target(
       name: "TarwinIPCObservers",
       dependencies: [
-        "TarwinIPC", .product(name: "TarwinObject", package: "tarwin-object"),
+        "TarwinIPC", "TarwinIPCChannels", .product(name: "TarwinObject", package: "tarwin-object"),
         .product(name: "TarwinABI", package: "tarwin-syscall"),
         .product(name: "TarwinSyscall", package: "tarwin-syscall"),
       ]),
