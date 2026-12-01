@@ -65,11 +65,13 @@ public enum ProcessThreadAreaResult: Equatable {
   case made(UInt64)
   /// The process already has its area.
   case alreadyMade
-  /// The layout has no surplus yet, or `base` does not give a thread
-  /// pointer of the layout's alignment.
+  /// The layout has no surplus yet, `base` does not give a thread pointer
+  /// of the layout's alignment, or the image, scratch and area extents are
+  /// not exactly separate.
   case layoutRefused
   /// An image's block is not inside the layout, not after the previous
-  /// image's, or its template is not in data the process holds written.
+  /// image's, its template is not in data the process holds written, or its
+  /// data and protection extents overlap memory this call writes.
   case imageRefused
   /// No object or frame for the area.
   case outOfMemory
@@ -88,6 +90,26 @@ public struct ProcessThreadAreaGeometry: Equatable {
   /// The alignment the area's base needs: the larger of the page size and
   /// the thread pointer's alignment.
   public let baseAlignment: UInt64
+}
+
+private func threadAreaExtent(_ base: UnsafeRawPointer?, _ bytes: Int) -> Range<UInt>? {
+  guard bytes >= 0 else { return nil }
+  if bytes == 0 { return 0..<0 }
+  guard let base else { return nil }
+  let start = UInt(bitPattern: base)
+  guard UInt(bytes) <= UInt.max - start else { return nil }
+  return start..<(start + UInt(bytes))
+}
+
+private func threadAreaTypedExtent<T>(_ buffer: UnsafeBufferPointer<T>) -> Range<UInt>? {
+  guard buffer.count <= Int.max / MemoryLayout<T>.stride else { return nil }
+  return threadAreaExtent(
+    UnsafeRawPointer(buffer.baseAddress), buffer.count * MemoryLayout<T>.stride)
+}
+
+private func threadAreaSeparate(_ left: Range<UInt>?, _ right: Range<UInt>?) -> Bool {
+  guard let left, let right else { return false }
+  return !left.overlaps(right)
 }
 
 public enum ProcessMainThreadArea {
@@ -136,6 +158,20 @@ public enum ProcessMainThreadArea {
     let pointerOffset = geometry.pointerOffset
     let above = layout.blocksAboveThreadPointer
 
+    // The image list, process records, protection slices, copy scratch and
+    // output record are exact extents. Copying through scratch must not
+    // corrupt metadata still to be read, and publishing the output record
+    // must not overwrite either input or scratch memory.
+    guard
+      let imagesExtent = threadAreaTypedExtent(images),
+      let scratchExtent = threadAreaExtent(scratch.baseAddress, scratch.count),
+      let areaExtent = threadAreaExtent(
+        UnsafeRawPointer(area), MemoryLayout<ProcessThreadArea>.stride),
+      threadAreaSeparate(imagesExtent, scratchExtent),
+      threadAreaSeparate(imagesExtent, areaExtent),
+      threadAreaSeparate(scratchExtent, areaExtent)
+    else { return .layoutRefused }
+
     // Every block is checked before anything is made. Blocks come in load
     // order, each farther from the control block than the one before, which
     // also keeps them apart from each other and from the control block.
@@ -157,6 +193,16 @@ public enum ProcessMainThreadArea {
         else { return .imageRefused }
         edge = distance
       }
+      guard
+        let dataExtent = threadAreaExtent(
+          UnsafeRawPointer(image.data), MemoryLayout<ImageProcessData>.stride),
+        let protectionsExtent = threadAreaTypedExtent(image.protections),
+        threadAreaSeparate(dataExtent, scratchExtent),
+        threadAreaSeparate(dataExtent, areaExtent),
+        threadAreaSeparate(protectionsExtent, scratchExtent),
+        threadAreaSeparate(protectionsExtent, areaExtent)
+      else { return .imageRefused }
+
       // The template's file-backed bytes are in data pages the process
       // holds: present, not executable, and written by the loader.
       let count = UInt64(template.fileRange.count)

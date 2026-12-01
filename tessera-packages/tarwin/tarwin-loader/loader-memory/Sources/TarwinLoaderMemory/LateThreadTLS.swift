@@ -31,15 +31,41 @@ public enum ProcessLateTLSInitialization: Equatable {
   /// The layout has no surplus, the reservation is not inside it, or the
   /// thread-pointer alignment is not the one a thread pointer has.
   case layoutRefused
-  /// The template is not in data the process holds written.
+  /// The template is not in data the process holds written, or the data and
+  /// protection extents overlap memory this call writes.
   case imageRefused
-  /// The thread list storage is not exact, a thread pointer is unaligned,
-  /// control blocks overlap, or two destination blocks overlap.
+  /// The thread list storage is not exact, the thread, order and scratch
+  /// extents overlap, a thread pointer is unaligned, control blocks overlap,
+  /// or two destination blocks overlap.
   case threadsRefused
   /// The template object could not be read.
   case templateUnreadable
   /// A user-memory chunk could not be written.
   case copyFailed
+}
+
+private func lateTLSExtent(_ base: UnsafeRawPointer?, _ bytes: Int) -> Range<UInt>? {
+  guard bytes >= 0 else { return nil }
+  if bytes == 0 { return 0..<0 }
+  guard let base else { return nil }
+  let start = UInt(bitPattern: base)
+  guard UInt(bytes) <= UInt.max - start else { return nil }
+  return start..<(start + UInt(bytes))
+}
+
+private func lateTLSTypedExtent<T>(_ buffer: UnsafeBufferPointer<T>) -> Range<UInt>? {
+  guard buffer.count <= Int.max / MemoryLayout<T>.stride else { return nil }
+  return lateTLSExtent(
+    UnsafeRawPointer(buffer.baseAddress), buffer.count * MemoryLayout<T>.stride)
+}
+
+private func lateTLSMutableTypedExtent<T>(_ buffer: UnsafeMutableBufferPointer<T>) -> Range<UInt>? {
+  lateTLSTypedExtent(UnsafeBufferPointer(buffer))
+}
+
+private func lateTLSSeparate(_ left: Range<UInt>?, _ right: Range<UInt>?) -> Bool {
+  guard let left, let right else { return false }
+  return !left.overlaps(right)
 }
 
 private func lateTLSBlockAddress(pointer: UInt64, offset: Int64) -> UInt64? {
@@ -149,6 +175,31 @@ public enum ProcessLateTLS {
     guard case .template(let template) = image.reservation.tls else { return .initialized }
     guard layout.hasSurplus, !scratch.isEmpty else { return .layoutRefused }
     guard orderScratch.count == threadPointers.count else { return .threadsRefused }
+
+    // Scratch ownership is part of the thread-list proof: sorting must not
+    // overwrite the pointers being sorted, and preparing one copy chunk must
+    // not overwrite either the list or the order active over it.
+    guard
+      let threadsExtent = lateTLSTypedExtent(threadPointers),
+      let orderExtent = lateTLSMutableTypedExtent(orderScratch),
+      let scratchExtent = lateTLSExtent(scratch.baseAddress, scratch.count),
+      lateTLSSeparate(threadsExtent, orderExtent),
+      lateTLSSeparate(threadsExtent, scratchExtent),
+      lateTLSSeparate(orderExtent, scratchExtent)
+    else { return .threadsRefused }
+
+    // The process data record and protection plan are immutable inputs to
+    // the copy. They must be exactly separate from every extent this
+    // operation writes, even after their evidence has been inspected.
+    guard
+      let dataExtent = lateTLSExtent(
+        UnsafeRawPointer(image.data), MemoryLayout<ImageProcessData>.stride),
+      let protectionsExtent = lateTLSTypedExtent(image.protections),
+      lateTLSSeparate(dataExtent, scratchExtent),
+      lateTLSSeparate(dataExtent, orderExtent),
+      lateTLSSeparate(protectionsExtent, scratchExtent),
+      lateTLSSeparate(protectionsExtent, orderExtent)
+    else { return .imageRefused }
 
     let offset = image.reservation.blockOffset
     if layout.blocksAboveThreadPointer {
