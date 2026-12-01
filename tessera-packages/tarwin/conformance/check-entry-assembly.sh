@@ -15,13 +15,24 @@ for tool in clang python3; do
     exit 2
   }
 done
-# The x64 diagnostic's relocation arithmetic uses the awk strtonum extension.
-# The system awk on macOS does not provide it; that is an incomplete harness,
-# not a defect in the kernel object under test.
-awk 'BEGIN { exit strtonum("0x10") == 16 ? 0 : 1 }' >/dev/null 2>&1 || {
-  echo "entry assembly: awk with strtonum is required" >&2
-  exit 2
-}
+# The diagnostics use only portable awk; the relocation arithmetic that once
+# required the strtonum extension no longer does, so a host without a
+# strtonum-capable awk is not missing harness evidence.
+
+# A complete LLVM installation discovered through the package manager knows
+# every accepted kernel architecture; Xcode's toolchain binutils cannot
+# inspect rv64 objects. Prefer the package manager's installation when its
+# inspection tools are present, exactly as the architecture diagnostics
+# discover their clang, so every diagnostic resolves clang, llvm-nm and
+# llvm-objdump from one capable installation.
+if command -v brew >/dev/null 2>&1; then
+  llvm_prefix=$(brew --prefix llvm 2>/dev/null || true)
+  if [ -n "$llvm_prefix" ] && [ -x "$llvm_prefix/bin/llvm-nm" ] \
+    && [ -x "$llvm_prefix/bin/llvm-objdump" ]; then
+    PATH="$llvm_prefix/bin:$PATH"
+    export PATH
+  fi
+fi
 
 # Xcode keeps the LLVM inspection tools in its toolchain rather than on PATH.
 # Expose the same commands through temporary launchers so the architecture

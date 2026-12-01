@@ -29,6 +29,11 @@ import Testing
       try FileManager.default.copyItem(
         at: packageRoot.appendingPathComponent(name), to: harness.appendingPathComponent(name))
     }
+    // toolchain.sh sources the compile-queue helper beside the harness's
+    // parent, exactly where the production tree holds it.
+    try FileManager.default.copyItem(
+      at: packageRoot.deletingLastPathComponent().appendingPathComponent("swiftq.sh"),
+      to: root.appendingPathComponent("tessera-packages/tarwin/conformance/swiftq.sh"))
     let owner = """
       #!/bin/sh
       printf 'probe=%s\\n' "$0"
