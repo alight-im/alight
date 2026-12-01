@@ -130,6 +130,11 @@ name: CI
 #   reverse-close over, so such a deletion deliberately falls back to the
 #   everything-dirty matrix rather than risking a green run that exercises
 #   none of the dependents it broke.
+# - Rename detection stays off in the validation diff for the same shape of
+#   reason: a rename reports only its destination path, so the package whose
+#   tree lost the file — and the dependents that compile against what the
+#   file exported — would go unbuilt. As deletion-plus-addition the same
+#   move dirties both sides of it.
 
 on:
   pull_request:
@@ -572,7 +577,16 @@ jobs:
           files="$RUNNER_TEMP/changed-files"
           deleted="$RUNNER_TEMP/deleted-files"
           if git cat-file -e "$BEFORE^{commit}" 2>/dev/null; then
-            git diff --name-only --diff-filter=ACMRD "$BEFORE" "$AFTER" > "$all"
+            # Rename detection must stay off here for the same reason the
+            # deletion scan below already disables it: a rename reports only
+            # its destination path, so a file moved out of a package would
+            # dirty the receiving package but never the one whose tree lost
+            # the file. That package's reverse dependency closure would then
+            # go unbuilt although the removal can delete public API its
+            # dependents compile against. As deletion-plus-addition the same
+            # move dirties both sides, which is the fail-safe direction.
+            git diff --no-renames --name-only --diff-filter=ACMRD \
+              "$BEFORE" "$AFTER" > "$all"
             git diff --no-renames --name-only --diff-filter=D \
               "$BEFORE" "$AFTER" > "$deleted"
             awk '$0 !~ /^\.github\//' "$all" > "$files"
