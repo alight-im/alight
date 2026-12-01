@@ -1,0 +1,139 @@
+import TarwinArchHostedMachine
+import TarwinSched
+import TarwinSchedKernel
+import TarwinTime
+import TarwinTimeDeep
+
+/// The hosted machine's per-CPU counter/compare pair as deep-timer hardware.
+/// The compare and counter are the same invariant clock the hosted scheduler
+/// platform programs; a refusal to act because the caller executes for no
+/// virtual CPU is a scheduler composition fault, not timer evidence.
+public struct HostedKernelDeadlineHardware<Owner: HostedKernelSchedulerOwner>:
+  DeepDeadlineTimerHardware
+{
+  private let machine: HostedMachine
+
+  public init(machine: HostedMachine) { self.machine = machine }
+
+  public mutating func readCounter() -> UInt64 { machine.counter() }
+
+  public mutating func programDeadline(_ counter: UInt64) -> Bool {
+    guard machine.armDeadline(counter) else { Owner.fault(.processorMissing) }
+    return true
+  }
+
+  public mutating func cancelDeadline() {
+    guard machine.disarmDeadline() else { Owner.fault(.processorMissing) }
+  }
+}
+
+/// Fixed per-CPU deep-timer lanes for a hosted kernel composition.
+///
+/// Every CPU has the Monotonic and Boot queues timer objects use, a deadline
+/// center with room for the scheduler source the platform publishes and any
+/// further accounting or subsystem sources the kernel registers, and a stable
+/// scheduler registration of that center. The storage is pinned for the
+/// machine's lifetime. Mutating a lane remains serialized exactly as
+/// `DeepTimerLane` requires; these accessors expose the pinned objects and do
+/// not add a second synchronization domain.
+public final class HostedKernelTimerLanes: @unchecked Sendable {
+  /// Stable center token of the scheduler's one coalesced wake source. Tokens
+  /// 1 and 2 are the lane's own Monotonic and Boot queue publications.
+  public static var schedulerToken: UInt64 { 3 }
+
+  public let cpuCount: Int
+  public let timerSlotsPerCPU: Int
+  public let centerSlotsPerCPU: Int
+
+  private let lanes: UnsafeMutablePointer<DeepTimerLane>
+  private var schedulerSources: [DeepDeadlineKey] = []
+  private var initializedLanes = 0
+  private var monotonicStorage: [UnsafeMutableBufferPointer<TimerSlot>] = []
+  private var bootStorage: [UnsafeMutableBufferPointer<TimerSlot>] = []
+  private var centerStorage: [UnsafeMutableBufferPointer<DeepDeadlineSlot>] = []
+  private var allocationsDestroyed = false
+
+  /// Construct lanes for every CPU. Nil when a count is invalid, center
+  /// storage cannot hold the two lane publications plus the scheduler, or a
+  /// lane rejects its fixed storage. On failure every partial allocation is
+  /// released before the initializer returns.
+  public init?(cpuCount: Int, timerSlotsPerCPU: Int, centerSlotsPerCPU: Int, wakesSystem: Bool) {
+    guard cpuCount > 0, cpuCount <= SchedulerPlacementBoard.maximumCPUs,
+      timerSlotsPerCPU > 0,
+      timerSlotsPerCPU <= OneShotTimers.maximumSlots,
+      centerSlotsPerCPU >= 3, centerSlotsPerCPU <= DeepDeadlineCenter.maximumSlots
+    else { return nil }
+    self.cpuCount = cpuCount
+    self.timerSlotsPerCPU = timerSlotsPerCPU
+    self.centerSlotsPerCPU = centerSlotsPerCPU
+    lanes = UnsafeMutablePointer<DeepTimerLane>.allocate(capacity: cpuCount)
+
+    var complete = false
+    defer {
+      if !complete { destroyAllocations() }
+    }
+
+    for cpu in 0..<cpuCount {
+      let monotonic = UnsafeMutableBufferPointer<TimerSlot>.allocate(capacity: timerSlotsPerCPU)
+      monotonic.baseAddress!.initialize(repeating: TimerSlot(), count: timerSlotsPerCPU)
+      let boot = UnsafeMutableBufferPointer<TimerSlot>.allocate(capacity: timerSlotsPerCPU)
+      boot.baseAddress!.initialize(repeating: TimerSlot(), count: timerSlotsPerCPU)
+      let center = UnsafeMutableBufferPointer<DeepDeadlineSlot>.allocate(capacity: centerSlotsPerCPU)
+      center.baseAddress!.initialize(repeating: DeepDeadlineSlot(), count: centerSlotsPerCPU)
+      monotonicStorage.append(monotonic)
+      bootStorage.append(boot)
+      centerStorage.append(center)
+
+      let identityBase = UInt64(cpu + 1) * 4
+      guard let identities = DeepTimerLaneIdentities(
+        monotonicQueue: identityBase, bootQueue: identityBase &+ 1,
+        center: identityBase &+ 2),
+        var lane = unsafe DeepTimerLane(
+          monotonicStorage: monotonic, bootStorage: boot, centerStorage: center,
+          identities: identities, wakesSystem: wakesSystem),
+        let scheduler = registerKernelSchedulerDeadlineSource(
+          lane: &lane, token: Self.schedulerToken)
+      else { return nil }
+      schedulerSources.append(scheduler)
+      lanes.advanced(by: cpu).initialize(to: consume lane)
+      initializedLanes += 1
+    }
+    complete = true
+  }
+
+  private func destroyAllocations() {
+    guard !allocationsDestroyed else { return }
+    allocationsDestroyed = true
+    for index in 0..<initializedLanes {
+      lanes.advanced(by: index).deinitialize(count: 1)
+    }
+    lanes.deallocate()
+    for buffer in monotonicStorage {
+      buffer.deinitialize()
+      buffer.deallocate()
+    }
+    for buffer in bootStorage {
+      buffer.deinitialize()
+      buffer.deallocate()
+    }
+    for buffer in centerStorage {
+      buffer.deinitialize()
+      buffer.deallocate()
+    }
+  }
+
+  deinit { destroyAllocations() }
+
+  /// The pinned lane of one CPU, or nil for a processor the set does not
+  /// have. The caller mutates it only under that CPU's timer serialization.
+  public func lane(on cpu: Int) -> UnsafeMutablePointer<DeepTimerLane>? {
+    guard cpu >= 0, cpu < initializedLanes else { return nil }
+    return lanes.advanced(by: cpu)
+  }
+
+  /// The scheduler's center registration in one CPU's lane.
+  public func schedulerSource(on cpu: Int) -> DeepDeadlineKey? {
+    guard cpu >= 0, cpu < schedulerSources.count else { return nil }
+    return schedulerSources[cpu]
+  }
+}

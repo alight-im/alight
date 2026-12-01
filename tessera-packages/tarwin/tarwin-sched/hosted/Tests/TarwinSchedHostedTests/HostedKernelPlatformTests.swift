@@ -3,6 +3,7 @@ import TarwinSched
 import TarwinSchedKernel
 import TarwinSchedHosted
 import TarwinTime
+import TarwinTimeDeep
 import XCTest
 
 private final class HostedKernelPlatformFixture: @unchecked Sendable {
@@ -11,6 +12,8 @@ private final class HostedKernelPlatformFixture: @unchecked Sendable {
   let records: UnsafeMutableBufferPointer<KernelSchedulerThread>
   let targetStorage: UnsafeMutableBufferPointer<UInt64>
   let targetMeters: [SchedulerTargetMeter]
+  let timerLanes: HostedKernelTimerLanes
+  let clockStorage: UnsafeMutablePointer<SystemClocks>
 
   private static func require<T>(_ value: T?, _ fact: String) -> T {
     guard let value else { preconditionFailure(fact) }
@@ -68,6 +71,15 @@ private final class HostedKernelPlatformFixture: @unchecked Sendable {
         "one fixed CPU's target-meter storage is valid"))
     }
     targetMeters = meters
+
+    timerLanes = Self.require(
+      HostedKernelTimerLanes(
+        cpuCount: 2, timerSlotsPerCPU: 4, centerSlotsPerCPU: 4, wakesSystem: true),
+      "the fixed machine's deep timer lanes are valid")
+    clockStorage = UnsafeMutablePointer<SystemClocks>.allocate(capacity: 1)
+    clockStorage.initialize(to: Self.require(
+      SystemClocks(frequency: machine.counterFrequency, counter: machine.counter()),
+      "the fixed machine's clock is valid"))
   }
 
   deinit {
@@ -75,6 +87,8 @@ private final class HostedKernelPlatformFixture: @unchecked Sendable {
     records.deallocate()
     targetStorage.baseAddress!.deinitialize(count: targetStorage.count)
     targetStorage.deallocate()
+    clockStorage.deinitialize(count: 1)
+    clockStorage.deallocate()
   }
 }
 
@@ -101,6 +115,17 @@ private enum HostedKernelPlatformOwner: HostedKernelSchedulerOwner {
   static func preemptionWindowClosed(_ window: PreemptionWindow, on cpu: Int) {}
   static func timerObjectsWake(on cpu: Int, at now: SystemTime) -> TimerWakePlan { .none }
   static func fireTimerObjects(on cpu: Int, at now: SystemTime) {}
+  static func deepTimerLane(on cpu: Int) -> UnsafeMutablePointer<DeepTimerLane>? {
+    fixture.timerLanes.lane(on: cpu)
+  }
+
+  static func deepTimerSchedulerSource(on cpu: Int) -> DeepDeadlineKey? {
+    fixture.timerLanes.schedulerSource(on: cpu)
+  }
+
+  static func deepTimerClocks() -> UnsafePointer<SystemClocks>? {
+    UnsafePointer(fixture.clockStorage)
+  }
   static func targetMeter(on cpu: Int) -> SchedulerTargetMeter? {
     guard cpu >= 0, cpu < fixture.targetMeters.count else { return nil }
     return fixture.targetMeters[cpu]
@@ -139,6 +164,26 @@ private final class HostedInterruptLog: @unchecked Sendable {
 }
 
 final class HostedKernelPlatformTests: XCTestCase {
+  /// Deep lane construction fails closed on geometry that cannot hold the
+  /// lane queues and scheduler source, and valid lanes are per-CPU objects.
+  func testHostedTimerLanesValidateTheirFixedGeometry() throws {
+    XCTAssertNil(HostedKernelTimerLanes(
+      cpuCount: 0, timerSlotsPerCPU: 1, centerSlotsPerCPU: 3, wakesSystem: true))
+    XCTAssertNil(HostedKernelTimerLanes(
+      cpuCount: 1, timerSlotsPerCPU: 0, centerSlotsPerCPU: 3, wakesSystem: true))
+    XCTAssertNil(HostedKernelTimerLanes(
+      cpuCount: 1, timerSlotsPerCPU: 1, centerSlotsPerCPU: 2, wakesSystem: true))
+
+    let lanes = try XCTUnwrap(HostedKernelTimerLanes(
+      cpuCount: 2, timerSlotsPerCPU: 1, centerSlotsPerCPU: 3, wakesSystem: true))
+    XCTAssertNotNil(lanes.lane(on: 0))
+    XCTAssertNotNil(lanes.lane(on: 1))
+    XCTAssertNil(lanes.lane(on: 2))
+    XCTAssertNotNil(lanes.schedulerSource(on: 0))
+    XCTAssertNotNil(lanes.schedulerSource(on: 1))
+    XCTAssertNil(lanes.schedulerSource(on: 2))
+  }
+
   /// Boot can compose the kernel scheduler against the hosted machine and
   /// borrow stable frequency and idle tables built from its hardware facts.
   func testHostedTablesPinMachineFactsForTheKernelScheduler() throws {
@@ -200,6 +245,69 @@ final class HostedKernelPlatformTests: XCTestCase {
     })
 
     XCTAssertEqual(delivered.sources, [.timer])
+  }
+
+  /// A lane timer object and the scheduler's own wake share one architectural
+  /// comparator through the deadline center. The earlier timer-object window
+  /// wins the compare even though the platform was asked to publish only the
+  /// scheduler source.
+  func testDeepTimerLaneCoalescesTimerObjectsIntoTheMachineComparator() throws {
+    let machine = HostedKernelPlatformOwner.fixture.machine
+    let lanes = HostedKernelPlatformOwner.fixture.timerLanes
+    let lane = try XCTUnwrap(lanes.lane(on: 0))
+    let clocks = HostedKernelPlatformOwner.fixture.clockStorage
+    let counterAtArm = machine.counter()
+    let clock = clocks.pointee
+    let armedTime = try XCTUnwrap(clock.read(counter: counterAtArm))
+    let objectDeadline = armedTime.monotonic + 80
+    let schedulerDeadline = armedTime.monotonic + 150
+    let key = try XCTUnwrap(lane.pointee.arm(
+      on: .monotonic, deadline: objectDeadline, clock: clock, counter: counterAtArm,
+      tolerance: .strict, cookie: 91))
+
+    let delivered = HostedInterruptLog()
+    machine.setInterruptHandler { interrupt in
+      delivered.append(interrupt.source)
+    }
+    defer { machine.setInterruptHandler(nil) }
+
+    var output = Array(
+      repeating: DeepTimerExpiration(
+        domain: .monotonic,
+        expiration: TimerExpiration(cookie: 0, expirations: 0, firedAt: 0, more: false)),
+      count: 1)
+    var programmed: KernelSchedulerWakeResult?
+    var earlySources: [HostedInterruptSource] = []
+    var begin: KernelSchedulerComparatorInterruptBegin?
+    var end: KernelSchedulerComparatorInterruptEnd?
+    var withdrawn: KernelSchedulerWakeResult?
+    try XCTUnwrap(machine.run(cpu: 0) {
+      programmed = HostedTestPlatform.programWake(
+        on: 0, schedulerWake: .atMonotonic(schedulerDeadline), at: armedTime)
+      HostedTestPlatform.restoreInterrupts(0)
+
+      XCTAssertTrue(machine.advanceCounter(by: 79))
+      machine.pollInterrupts()
+      earlySources = delivered.sources
+      XCTAssertTrue(machine.advanceCounter(by: 1))
+      machine.pollInterrupts()
+
+      begin = output.withUnsafeMutableBufferPointer { buffer in
+        HostedTestPlatform.beginDeepTimerInterrupt(on: 0, into: buffer)
+      }
+      end = HostedTestPlatform.finishDeepTimerInterrupt(on: 0)
+      withdrawn = HostedTestPlatform.programWake(on: 0, schedulerWake: .none, at: armedTime)
+    })
+
+    XCTAssertEqual(programmed, .programmed(objectDeadline))
+    XCTAssertEqual(earlySources, [])
+    XCTAssertEqual(delivered.sources, [.timer])
+    XCTAssertEqual(begin?.schedulerWorkDue, false)
+    XCTAssertEqual(begin?.batch.deadline?.source, lane.pointee.laneQueueSource(.monotonic))
+    XCTAssertEqual(output[0].expiration.cookie, 91)
+    XCTAssertEqual(end?.wake, .programmed(schedulerDeadline))
+    XCTAssertEqual(withdrawn, .programmed(nil))
+    XCTAssertFalse(lane.pointee.cancel(key, clock: clock, counter: machine.counter()))
   }
 
   /// A frequency hook reaches the cluster actuator and observes the same
