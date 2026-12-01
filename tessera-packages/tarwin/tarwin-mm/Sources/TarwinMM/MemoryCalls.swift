@@ -30,10 +30,11 @@ public protocol MemoryCallContext: AnyObject {
   func pinCaller(_ visit: (HandleReadView) -> PinResult) -> PinResult
   /// The caller's effective entitlement bits (TarwinEntitlement.effective).
   func callerEntitlements() -> UInt64
-  /// Copy bytes in from user memory; nil on fault.
-  func copyIn(address: UInt64, bytes: Int) -> [UInt8]?
-  /// Copy bytes out to user memory; false on fault.
-  func copyOut(address: UInt64, bytes: [UInt8]) -> Bool
+  /// Copy bytes in from user memory into caller-owned kernel storage; false
+  /// on fault. The fixed destination is the complete requested extent.
+  func copyIn(address: UInt64, into output: UnsafeMutableRawBufferPointer) -> Bool
+  /// Copy bytes out to user memory from caller-owned kernel storage; false on fault.
+  func copyOut(address: UInt64, from input: UnsafeRawBufferPointer) -> Bool
   /// Mint a memory kernel object and install a handle for the caller; nil when
   /// the object allocator or caller's handle table is full.
   func mintMemory(rights: UInt64) -> (koid: UInt64, handle: UInt64)?
@@ -309,17 +310,19 @@ public final class MemoryComposition {
   /// cache policy and option state all change only here. The generic object
   /// provider remains responsible for Inspect rights, version negotiation and
   /// the user copy.
-  public func memoryInfo(_ koid: UInt64) -> [UInt8]? {
-    guard let slot = binding(forKoid: koid), let object = object(forKoid: koid),
+  public func writeMemoryInfo(_ koid: UInt64, into output: UnsafeMutableBufferPointer<UInt8>)
+    -> Bool
+  {
+    guard output.count == 48, let slot = binding(forKoid: koid), let object = object(forKoid: koid),
       let info = objects.info(object),
       let committed = objects.committedBytes(object, pageRange: 0..<info.pages)
-    else { return nil }
-    var bytes = [UInt8](repeating: 0, count: 48)
+    else { return false }
+    for i in output.indices { output[i] = 0 }
     func put32(_ value: UInt32, _ at: Int) {
-      for i in 0..<4 { bytes[at + i] = UInt8((value >> UInt32(8 * i)) & 0xff) }
+      for i in 0..<4 { output[at + i] = UInt8((value >> UInt32(8 * i)) & 0xff) }
     }
     func put64(_ value: UInt64, _ at: Int) {
-      for i in 0..<8 { bytes[at + i] = UInt8((value >> UInt64(8 * i)) & 0xff) }
+      for i in 0..<8 { output[at + i] = UInt8((value >> UInt64(8 * i)) & 0xff) }
     }
     put64(UInt64(info.pages) * UInt64(objects.pageSize), 0)
     put64(committed, 8)
@@ -332,7 +335,7 @@ public final class MemoryComposition {
     put32(cachePolicy, 20)
     put64(koid, 24)
     put64(bindings[slot].parentKoid, 32)
-    return bytes
+    return true
   }
 
   /// Whether any byte of the object is still mapped. Bytes are exact under
@@ -441,16 +444,31 @@ public final class MemoryComposition {
     return (internalObjects[slot].backing, internalObjects[slot].mappedBytes)
   }
 
-  /// Every live internal object record, primarily for composition audit and
-  /// tests. The fixed backing store itself never escapes.
-  public func internalObjectStates() -> [(
+  /// Number of live internal object records, for composition audit and tests.
+  public func internalObjectCount() -> Int {
+    var count = 0
+    for i in internalObjects.indices where internalObjects[i].active { count += 1 }
+    return count
+  }
+
+  /// First live internal object record in fixed-slot order, for audits that
+  /// need a representative without copying the table.
+  public func firstInternalObjectState() -> (
     object: MemoryObjectHandle, backing: MemoryFileBacking?, mappedBytes: UInt64
-  )] {
-    var result: [(MemoryObjectHandle, MemoryFileBacking?, UInt64)] = []
+  )? {
     for i in internalObjects.indices where internalObjects[i].active {
-      result.append((internalObjects[i].object, internalObjects[i].backing, internalObjects[i].mappedBytes))
+      return (internalObjects[i].object, internalObjects[i].backing, internalObjects[i].mappedBytes)
     }
-    return result
+    return nil
+  }
+
+  /// Visit every live internal object record without copying the fixed table.
+  public func forEachInternalObjectState(
+    _ body: (MemoryObjectHandle, MemoryFileBacking?, UInt64) -> Void
+  ) {
+    for i in internalObjects.indices where internalObjects[i].active {
+      body(internalObjects[i].object, internalObjects[i].backing, internalObjects[i].mappedBytes)
+    }
   }
 
   /// Subtract bytes removed by one unmap. Saturating subtraction is deliberate:
@@ -464,18 +482,17 @@ public final class MemoryComposition {
       ? 0 : internalObjects[slot].mappedBytes - bytes
   }
 
-  /// Zero-byte records whose destruction previously failed. The caller retries
-  /// through the context and then clears them with clearInternalObject.
-  public func internalCleanupCandidates() -> [(
-    object: MemoryObjectHandle, backing: MemoryFileBacking?
-  )] {
-    var result: [(MemoryObjectHandle, MemoryFileBacking?)] = []
+  /// Visit zero-byte records whose destruction previously failed. Dependency
+  /// eligibility is evaluated when each record is reached, so a successful
+  /// earlier cleanup in the same serialized pass can unblock a later record.
+  public func forEachInternalCleanupCandidate(
+    _ body: (MemoryObjectHandle, MemoryFileBacking?) -> Void
+  ) {
     for i in internalObjects.indices
     where internalObjects[i].active && internalObjects[i].mappedBytes == 0 {
       if let dependency = internalObjects[i].cleanupAfter, isInternalObject(dependency) { continue }
-      result.append((internalObjects[i].object, internalObjects[i].backing))
+      body(internalObjects[i].object, internalObjects[i].backing)
     }
-    return result
   }
 
   public func clearInternalObject(_ object: MemoryObjectHandle) {
@@ -488,6 +505,28 @@ public final class MemoryComposition {
 
 func memoryCallError(_ code: UInt32) -> CallResult {
   CallResult(status: syscallStatus(code, 1))
+}
+
+/// Fixed copy scratch for user-memory round trips. `InlineArray` keeps the
+/// storage in the caller frame; chunking bounds object-lock hold time and
+/// never grows with the user copy length.
+private let memoryCopyChunkBytes = 512
+
+private func withMemoryCopyChunk<R>(
+  count: Int, _ body: (UnsafeMutableRawBufferPointer) -> R
+) -> R {
+  var chunk = InlineArray<512, UInt8>(repeating: 0)
+  return withUnsafeMutableBytes(of: &chunk) { storage in
+    body(UnsafeMutableRawBufferPointer(start: storage.baseAddress, count: count))
+  }
+}
+
+private func putWire32(_ output: UnsafeMutableRawBufferPointer, _ value: UInt32, _ at: Int) {
+  for i in 0..<4 { output[at + i] = UInt8((value >> UInt32(8 * i)) & 0xff) }
+}
+
+private func putWire64(_ output: UnsafeMutableRawBufferPointer, _ value: UInt64, _ at: Int) {
+  for i in 0..<8 { output[at + i] = UInt8((value >> UInt64(8 * i)) & 0xff) }
 }
 
 /// LibTessera §6.2/§6.3 constants the syscall layer validates against.
@@ -552,13 +591,9 @@ public struct MemorySyncCalls<C: MemoryCallContext>: CallProvider {
   public mutating func copyUserWords(
     from address: UInt64, into words: UnsafeMutableBufferPointer<UInt64>
   ) -> Bool {
-    guard let bytes = context.copyIn(address: address, bytes: words.count * 8) else { return false }
-    for i in 0..<words.count {
-      var value: UInt64 = 0
-      for j in 0..<8 { value |= UInt64(bytes[i * 8 + j]) << UInt64(j * 8) }
-      words[i] = value
-    }
-    return true
+    guard let base = words.baseAddress else { return words.isEmpty }
+    let output = UnsafeMutableRawBufferPointer(start: base, count: words.count * 8)
+    return context.copyIn(address: address, into: output)
   }
 
   /// Pin the memory object of words[0] with the needed rights, run the body
@@ -760,28 +795,28 @@ public struct MemorySyncCalls<C: MemoryCallContext>: CallProvider {
       }
       var copied: UInt64 = 0
       while copied < length {
-        let count = Int(min(length - copied, 64 * 1024))
+        let count = Int(min(length - copied, UInt64(memoryCopyChunkBytes)))
         let objectOffset = Int(offset + copied)
         let userAddress = address + copied
         if isWrite {
-          guard let bytes = self.context.copyIn(address: userAddress, bytes: count),
-            bytes.count == count
-          else {
-            return memoryCallError(1)
+          let failure = withMemoryCopyChunk(count: count) { chunk -> UInt32 in
+            guard self.context.copyIn(address: userAddress, into: chunk) else { return 1 }
+            guard self.context.writeMemoryObject(
+              object, offset: objectOffset, from: UnsafeRawBufferPointer(chunk))
+            else { return 10 }
+            return 0
           }
-          let written = bytes.withUnsafeBytes {
-            self.context.writeMemoryObject(object, offset: objectOffset, from: $0)
-          }
-          guard written else { return memoryCallError(10) }
+          guard failure == 0 else { return memoryCallError(failure) }
         } else {
-          var bytes = [UInt8](repeating: 0, count: count)
-          let read = bytes.withUnsafeMutableBytes {
-            self.context.readMemoryObject(object, offset: objectOffset, into: $0)
+          let failure = withMemoryCopyChunk(count: count) { chunk -> UInt32 in
+            guard self.context.readMemoryObject(object, offset: objectOffset, into: chunk)
+            else { return 10 }
+            guard self.context.copyOut(
+              address: userAddress, from: UnsafeRawBufferPointer(chunk))
+            else { return 1 }
+            return 0
           }
-          guard read else { return memoryCallError(10) }
-          guard self.context.copyOut(address: userAddress, bytes: bytes) else {
-            return memoryCallError(1)
-          }
+          guard failure == 0 else { return memoryCallError(failure) }
         }
         copied += UInt64(count)
       }
@@ -833,10 +868,10 @@ public struct MemorySyncCalls<C: MemoryCallContext>: CallProvider {
     var madeProgress = true
     while madeProgress {
       madeProgress = false
-      for candidate in context.memory.internalCleanupCandidates() {
-        guard context.destroyMemoryObject(candidate.object) else { continue }
-        if let backing = candidate.backing { context.releaseFileBacking(backing) }
-        context.memory.clearInternalObject(candidate.object)
+      context.memory.forEachInternalCleanupCandidate { object, backing in
+        guard context.destroyMemoryObject(object) else { return }
+        if let backing { context.releaseFileBacking(backing) }
+        context.memory.clearInternalObject(object)
         madeProgress = true
       }
     }
@@ -1095,42 +1130,22 @@ public struct MemorySyncCalls<C: MemoryCallContext>: CallProvider {
     guard length != 0, base % pageSize == 0, length % pageSize == 0,
       base <= UInt64.max - length
     else { return memoryCallError(1) }
-    // Ownership bookkeeping follows bytes actually removed. The composition
-    // walks covered records before unmapping because the records are gone or
-    // split afterwards. Ordinary objects keep a byte count so a partial
-    // unmap cannot make a still-mapped object look unmapped; internal objects
-    // use the same byte count as their lifetime. A reserved range in the span
-    // is released as the spec requires.
-    var ordinaryBytes: [(object: MemoryObjectHandle, bytes: UInt64)] = []
-    var internalBytes: [(object: MemoryObjectHandle, bytes: UInt64)] = []
-    context.withCallerSpace { space in
-      space.forEachMappedOverlap(base: base, size: length) { object, removed in
-        if self.context.memory.isInternalObject(object) {
-          if let index = internalBytes.firstIndex(where: { $0.object == object }) {
-            internalBytes[index].bytes += removed
-          } else {
-            internalBytes.append((object, removed))
-          }
-        } else if let index = ordinaryBytes.firstIndex(where: { $0.object == object }) {
-          ordinaryBytes[index].bytes += removed
-        } else {
-          ordinaryBytes.append((object, removed))
-        }
-      }
-    }
+    // Translations are revoked before metadata changes. The address space
+    // reports each removed fragment as it publishes the successful unmap, so
+    // ownership accounting stays exact without a heap-allocated prewalk list.
     guard context.revokeCallerTranslations(base: base, size: length) else {
       return memoryCallError(30)
     }
-    let unmapped = context.withCallerSpace { $0.unmapAndReleaseRange(base: base, size: length) }
-    guard unmapped else { return memoryCallError(1) }
-    for item in ordinaryBytes {
-      if let koid = context.memory.koid(forObject: item.object) {
-        context.memory.noteUnmapped(koid, bytes: item.bytes)
+    let unmapped = context.withCallerSpace {
+      $0.unmapAndReleaseRange(base: base, size: length) { object, removed in
+        if self.context.memory.isInternalObject(object) {
+          self.context.memory.noteInternalUnmapped(object, bytes: removed)
+        } else if let koid = self.context.memory.koid(forObject: object) {
+          self.context.memory.noteUnmapped(koid, bytes: removed)
+        }
       }
     }
-    for item in internalBytes {
-      context.memory.noteInternalUnmapped(item.object, bytes: item.bytes)
-    }
+    guard unmapped else { return memoryCallError(1) }
     cleanupInternalObjects()
     return CallResult(status: 0)
   }
@@ -1292,47 +1307,45 @@ public struct MemorySyncCalls<C: MemoryCallContext>: CallProvider {
     let address = words[0], out = words[1], outLength = words[2]
     guard outLength >= 56 else { return CallResult(status: syscallStatus(7, 1), detail: 56) }
     guard out <= UInt64.max - 55 else { return memoryCallError(1) }
-    let result = context.withCallerSpace { space -> (found: Bool, bytes: [UInt8]) in
-      if let info = space.queryMapping(address) {
-        var bytes = [UInt8](repeating: 0, count: 56)
-        func put64(_ value: UInt64, _ at: Int) {
-          for i in 0..<8 { bytes[at + i] = UInt8((value >> UInt64(8 * i)) & 0xff) }
+    var wire = InlineArray<56, UInt8>(repeating: 0)
+    let outcome = withUnsafeMutableBytes(of: &wire) { storage -> UInt32 in
+      guard let base = storage.baseAddress else { return 90 }
+      let output = UnsafeMutableRawBufferPointer(start: base, count: 56)
+      let found = context.withCallerSpace { space -> Bool in
+        if let info = space.queryMapping(address) {
+          putWire64(output, info.base, 0)
+          putWire64(output, info.size, 8)
+          let protectionBits: UInt32
+          switch info.protection {
+          case .none: protectionBits = 0
+          case .read: protectionBits = 1
+          case .readWrite: protectionBits = 3
+          case .readExecute: protectionBits = 5
+          }
+          putWire32(output, protectionBits, 16)
+          putWire32(output, info.options, 20)
+          putWire64(output, self.context.memory.queryKoid(forObject: info.object) ?? 0, 24)
+          putWire64(output, info.objectOffset, 32)
+          let firstPage = Int(info.objectOffset / UInt64(self.context.memory.objects.pageSize))
+          let lastPage = Int((info.objectOffset + info.size) / UInt64(self.context.memory.objects.pageSize))
+          putWire64(
+            output,
+            self.context.memory.objects.committedBytes(info.object, pageRange: firstPage..<lastPage) ?? 0,
+            40)
+          return true
         }
-        func put32(_ value: UInt32, _ at: Int) {
-          for i in 0..<4 { bytes[at + i] = UInt8((value >> UInt32(8 * i)) & 0xff) }
+        if let reservation = space.queryReservation(address) {
+          putWire64(output, reservation.base, 0)
+          putWire64(output, reservation.size, 8)
+          return true
         }
-        put64(info.base, 0)
-        put64(info.size, 8)
-        let protectionBits: UInt32
-        switch info.protection {
-        case .none: protectionBits = 0
-        case .read: protectionBits = 1
-        case .readWrite: protectionBits = 3
-        case .readExecute: protectionBits = 5
-        }
-        put32(protectionBits, 16)
-        put32(info.options, 20)
-        put64(self.context.memory.queryKoid(forObject: info.object) ?? 0, 24)
-        put64(info.objectOffset, 32)
-        let firstPage = Int(info.objectOffset / UInt64(self.context.memory.objects.pageSize))
-        let lastPage = Int((info.objectOffset + info.size) / UInt64(self.context.memory.objects.pageSize))
-        put64(
-          self.context.memory.objects.committedBytes(info.object, pageRange: firstPage..<lastPage) ?? 0,
-          40)
-        return (true, bytes)
+        return false
       }
-      if let reservation = space.queryReservation(address) {
-        var bytes = [UInt8](repeating: 0, count: 56)
-        for i in 0..<8 {
-          bytes[i] = UInt8((reservation.base >> UInt64(8 * i)) & 0xff)
-          bytes[8 + i] = UInt8((reservation.size >> UInt64(8 * i)) & 0xff)
-        }
-        return (true, bytes)
-      }
-      return (false, [])
+      guard found else { return 20 }
+      guard context.copyOut(address: out, from: UnsafeRawBufferPointer(output)) else { return 1 }
+      return 0
     }
-    guard result.found else { return memoryCallError(20) }
-    guard context.copyOut(address: out, bytes: result.bytes) else { return memoryCallError(1) }
+    guard outcome == 0 else { return memoryCallError(outcome) }
     return CallResult(status: 0)
   }
 
