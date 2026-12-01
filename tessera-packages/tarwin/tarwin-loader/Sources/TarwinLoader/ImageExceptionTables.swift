@@ -197,6 +197,9 @@ public func inspectImageExceptionTables(
   if let section = unwindFrame, !containedInReadOnlyLoad(section, image: image, file: file) {
     return nil
   }
+  if let section = unwindIndex {
+    guard section.fileRange.count >= 4, file[section.fileRange.lowerBound] == 1 else { return nil }
+  }
   if let section = lsda, !containedInReadOnlyLoad(section, image: image, file: file) {
     return nil
   }

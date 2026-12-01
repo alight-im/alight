@@ -2047,11 +2047,13 @@ public struct MemoryObjectSpace: ~Copyable {
     return pages[entry.page].references > 1 ? .copyOnWrite : .resident
   }
 
-  /// Whether every page in the range is resident in consecutive physical
-  /// frame slots. Copy-on-write frames count because they are resident now;
-  /// file leases do not because their physical identities belong to the pager
-  /// and cannot be ordered here. Shared slices resolve to the backing entries
-  /// that own their frames.
+  /// Whether every page in the range is resident in one aligned, consecutive
+  /// physical frame extent. Copy-on-write frames count because they are
+  /// resident now; file leases do not because their physical identities belong
+  /// to the pager and cannot be ordered here. Shared slices resolve to the
+  /// backing entries that own their frames. Large-page extents are powers of
+  /// two on every Tarwin architecture, so the frame-slot index modulo the
+  /// page count exactly models the architected physical-address alignment.
   public borrowing func residentPhysicallyContiguous(
     _ handle: MemoryObjectHandle, pageRange: Range<Int>
   ) -> Bool {
@@ -2059,6 +2061,8 @@ public struct MemoryObjectSpace: ~Copyable {
       pageRange.upperBound > pageRange.lowerBound,
       pageRange.upperBound <= objects[object].pages
     else { return false }
+    let count = pageRange.count
+    guard count & (count - 1) == 0 else { return false }
     var expected = -1
     for page in pageRange {
       guard let location = backingLocation(object, page: page) else { return false }
@@ -2067,6 +2071,7 @@ public struct MemoryObjectSpace: ~Copyable {
         entry.page >= 0
       else { return false }
       if expected < 0 {
+        guard entry.page % count == 0 else { return false }
         expected = entry.page
       } else {
         guard entry.page == expected else { return false }
