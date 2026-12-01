@@ -78,27 +78,22 @@ final class ImageSharingTests: XCTestCase {
     XCTAssertFalse(result)
     XCTAssertEqual(shared, before)
   }
-  func testSharingKeyCombinesVerifiedImageAndCurrentTrain() {
-    var file = [UInt8](repeating: 0, count: 96)
-    file[32..<41] = [1, 1, 1, 26, 11, 1, 27, 4, 1]
+  func testSharingKeyCombinesVerifiedImageAndIndependentRunningTrain() {
+    let train = LoaderTrainVersion(year: 26, month: 11, week: 1)!
     let image = BlakeCv(w0: 1, w1: 2, w2: 3, w3: 4, w4: 5, w5: 6, w6: 7, w7: 8)
-    let key = file.withUnsafeBytes { ImageSharingKey(buildID: image, trainNote: 32..<41, file: $0) }
-    XCTAssertEqual(key?.trainYear, 26)
-    XCTAssertEqual(key?.trainMonth, 11)
-    XCTAssertEqual(key?.trainWeek, 1)
-    XCTAssertTrue(key?.matches(key!) == true)
+    let key = ImageSharingKey(buildID: image, runningTrain: train)
+    XCTAssertEqual(key.trainYear, 26)
+    XCTAssertEqual(key.trainMonth, 11)
+    XCTAssertEqual(key.trainWeek, 1)
+    XCTAssertTrue(key.matches(key))
 
     let otherImage = BlakeCv(w0: 9, w1: 2, w2: 3, w3: 4, w4: 5, w5: 6, w6: 7, w7: 8)
-    let other = file.withUnsafeBytes { ImageSharingKey(buildID: otherImage, trainNote: 32..<41, file: $0) }
-    XCTAssertFalse(key?.matches(other!) == true)
+    let other = ImageSharingKey(buildID: otherImage, runningTrain: train)
+    XCTAssertFalse(key.matches(other))
 
-    file[35] = 2
-    let wrongTrain = file.withUnsafeBytes { ImageSharingKey(buildID: image, trainNote: 32..<41, file: $0) }
-    XCTAssertFalse(key?.matches(wrongTrain!) == true)
-    file[35] = 0
-    XCTAssertNil(file.withUnsafeBytes { ImageSharingKey(buildID: image, trainNote: 32..<41, file: $0) })
-    XCTAssertNil(file.withUnsafeBytes { ImageSharingKey(buildID: image, trainNote: nil, file: $0) })
-    XCTAssertNil(file.withUnsafeBytes { ImageSharingKey(buildID: image, trainNote: 32..<40, file: $0) })
+    let nextTrain = LoaderTrainVersion(year: 26, month: 11, week: 2)!
+    let wrongTrain = ImageSharingKey(buildID: image, runningTrain: nextTrain)
+    XCTAssertFalse(key.matches(wrongTrain))
   }
 
 }

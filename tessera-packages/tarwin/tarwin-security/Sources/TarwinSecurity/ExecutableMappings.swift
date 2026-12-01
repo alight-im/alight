@@ -46,3 +46,37 @@ public func userExecutableMappingAllowed(
   else { return false }
   return userExecutableMappingSourcePermitted(source, role: role)
 }
+
+/// Security admission for a process-initiated protection change on one of its
+/// existing user mappings.
+///
+/// Initial executable mappings are produced by the loader or compile-service
+/// sealing path and use `userExecutableMappingAllowed`. A protection change is
+/// not a new producer: it may narrow or rearrange data permissions, but it can
+/// never add execute authority, and it can never add write authority to a
+/// mapping that is executable. Removing execute or write authority is allowed
+/// when the resulting page-role mapping remains valid. Capability rights of
+/// the underlying memory object are checked separately by the memory system.
+public func userMappingProtectionChangeAllowed(
+  role: PageRole, current: MappingRights, requested: MappingRights,
+  source: UserExecutableMappingSource
+) -> Bool {
+  guard current.user, requested.user,
+    mappingAllowed(role, current), mappingAllowed(role, requested)
+  else { return false }
+
+  // Section 7.4 permits only the authorized producers to create executable
+  // mappings. A process protection change is never such a producer, even when
+  // the caller supplies producer evidence belonging to the original image.
+  guard !requested.executable || current.executable else { return false }
+
+  // Section 7.4's converse is independent of provenance: once executable, a
+  // user mapping cannot become writable while retaining or later restoring
+  // execute authority through this mapping.
+  guard !(current.executable && requested.writable) else { return false }
+
+  if requested.executable {
+    return userExecutableMappingSourcePermitted(source, role: role)
+  }
+  return true
+}
