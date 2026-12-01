@@ -48,6 +48,13 @@ func refusal(_ body: () throws(TesseraError) -> Void) -> ErrorCode {
   }
 }
 
+/// Exact equality of a wire blob and a static ASCII string.
+func sameBytes(_ bytes: UnsafeRawBufferPointer, _ text: StaticString) -> Bool {
+  guard bytes.count == text.utf8CodeUnitCount else { return false }
+  for index in bytes.indices where bytes[index] != text.utf8Start[index] { return false }
+  return true
+}
+
 /// Section 31 "Events" and "Objects and handles": events, pairs, signals,
 /// waits that complete at once, names and info records. Returns the number
 /// of the first check that failed, or zero. `passed` is a Monotonic instant
@@ -954,12 +961,55 @@ func systemInformationChecks(_ kernel: inout Kernel, job: Handle) -> UInt64 {
 @_cdecl("user_main")
 public func userMain(_ first: UInt64, _ kernelAddress: UInt64, _ unmappedAddress: UInt64) -> Never {
   var kernel = LibTessera(gate: CountedGate())
-  let original = Handle(raw: first)
+  let bootstrap = Handle(raw: first)
   // The job handle waits where the verdict will go.
   let job = Handle(raw: inheritedJob())
 
+  // 0. The kernel's bootstrap channel carries the process's one Startup
+  // message. Decoding it yields the executable node and the launch Memory;
+  // the Memory's strict launch record then yields the process's arguments.
+  var original = Handle.invalid
+  var launch = Handle.invalid
+  var startupPassed = false
+  var startupBytes = InlineArray<64, UInt8>(repeating: 0)
+  var startupHandles = InlineArray<2, Handle>(repeating: .invalid)
+  var launchCopy = InlineArray<4096, UInt8>(repeating: 0)
+  withUnsafeMutableBytes(of: &startupBytes) { messageBytes in
+    withUnsafeMutableBytes(of: &startupHandles) { handleBytes in
+      let handles = handleBytes.bindMemory(to: Handle.self)
+      guard let startup = try? kernel.startupMessage(
+        bootstrap, bytes: messageBytes, handles: handles),
+        startup.entryCount == 2, startup.flags.rawValue == 0,
+        startup.appId == 0, startup.processId != 0, startup.jobId != 0,
+        let executable = startup.handle(.executable), let launchHandle = startup.handle(.launch),
+        let launchDescription = try? kernel.handleInfo(launchHandle),
+        launchDescription.rights
+          == Rights(rawValue: Rights.inspect.rawValue | Rights.read.rawValue),
+        startup.handle(.stdOut) == nil
+      else { return }
+      original = executable
+      launch = launchHandle
+      var argumentMarks: UInt64 = 0
+      let argumentsRead = withUnsafeMutableBytes(of: &launchCopy) { copy -> Bool in
+        guard let arguments = try? kernel.processArguments(startup: startup, bytes: copy),
+          arguments.count == 2
+        else { return false }
+        arguments.forEachArgument { argument in
+          if sameBytes(argument, "probe") { argumentMarks |= 1 }
+          if sameBytes(argument, "--startup") { argumentMarks |= 2 }
+        }
+        return argumentMarks == 3
+      }
+      startupPassed = argumentsRead
+    }
+  }
+  guard startupPassed, original.isValid, launch.isValid,
+    refusal({ () throws(TesseraError) in try kernel.handleClose(launch) }) == .ok,
+    refusal({ () throws(TesseraError) in try kernel.handleClose(bootstrap) }) == .ok
+  else { stop(19) }
+
   // 1. Handle.info fills a record on this process's stack; the object is the
-  // one the kernel installed.
+  // executable node the startup message installed.
   guard let info = try? kernel.handleInfo(original), info.type == .node, info.objectId != 0 else {
     stop(1)
   }

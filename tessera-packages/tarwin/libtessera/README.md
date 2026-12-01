@@ -297,7 +297,13 @@ boots a kernel half and a separately linked process under QEMU. The process
 runs in the unprivileged mode and holds a `LibTessera` over a gate that
 counts its entries and forwards to `NativeHardwareGate`; its system-call
 instruction is LibTessera's generated gate, the only code inside the image's
-registered library range (section 10.1). It reads handle information,
+registered library range (section 10.1). Its first handle is the bootstrap
+channel: the kernel half builds the channel, publishes a launch Memory
+object through the memory composition, moves the executable node and launch
+Memory into one kernel-authority startup write before the process runs, and
+the process reads the strict `StartupMessage` and decodes its two arguments
+with `processArguments` over generic `Object.info` and `Memory.read`. It
+then reads handle information,
 duplicates, replaces and closes handles, reads `System.info`, and writes
 log records (seven words, so through the argument block). It reads
 Monotonic and Boottime two thousand times through the time page (section
