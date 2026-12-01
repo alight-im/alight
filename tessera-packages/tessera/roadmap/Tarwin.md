@@ -11,7 +11,7 @@ Contents
 5. Hardware requirements
 6. Boot
 7. Images and the loader
-8. Swift build profiles
+8. The Kira kernel profile
 9. Objects, handles and rights
 10. System calls
 11. Processes, jobs and threads
@@ -66,7 +66,6 @@ This document is the single normative specification of Tarwin, Tessera's kernel.
 | `TRFS.md` | The file system, which runs in the kernel (section 20) |
 | `Ember.md` | The GPU API, whose driver contract relies on section 22 |
 | `MosaicDisplay.md` | The compositor, which owns display configuration |
-| `TarwinHosted.md` | Tarwin as a macOS process: the hosted platform layer, the task host and gate that translate Tarwin to libSystem and XNU, and Tessera.app |
 
 ### 1.3 Scope
 
@@ -75,7 +74,7 @@ Tarwin is the kernel only. It contains no user interface, no policy that belongs
 ### 1.4 Rules for implementing agents
 
 1. Implement behavior exactly as written. Where the document is silent, choose the behavior that is safest first and fastest second, and record the choice in `docs/decisions.md` in the format of Appendix B.
-2. Tarwin is written entirely in Swift. Section 8.1 assigns non-allocating Embedded Swift, Embedded Swift and regular Swift to their execution environments. The KLF Swift compiler lowers kernel code under TIR's kernel profile. Privileged instructions appear only in `[privileged]` assembly inside architecture variant bodies under the all-three rule (TIR.md section 20.3); there is no separate assembly or C implementation.
+2. Tarwin is written entirely in Swift, compiled as Embedded Swift with strict concurrency checking. Assembly appears only in architecture-specific entry, exception and context-switch code, isolated in the `tarwin-arch-*` packages. No other language is used.
 3. No placeholder, stub or hardcoded success counts as an implementation. A section is implemented when its conformance tests (section 34) pass on aarch64, x64 and rv64.
 4. Every kernel subsystem has a performance budget (section 34.2). A change that regresses a budget is not merged.
 5. No compromise: a feature that cannot meet this document's security and isolation rules on some hardware is not offered on that hardware, rather than offered weakened.
@@ -112,7 +111,7 @@ Tarwin is the kernel only. It contains no user interface, no policy that belongs
 3. A modern hybrid design: the performance-critical subsystems (scheduling, memory, IPC, file system, network stack) are in the kernel; device drivers are restartable user-space processes.
 4. Completion-based I/O everywhere, with shared rings so that steady-state I/O needs no system calls.
 5. One kernel for phones, tablets, laptops, desktops, consoles, servers and virtual machines, on aarch64, x64 and rv64.
-6. Memory safety by construction: Swift ownership, lifetime and exclusivity checks, TIR verification, and hardware tagging where present.
+6. Memory safety by construction: Swift's ownership and exclusivity model, strict concurrency checking, and hardware tagging where present.
 
 ### 3.2 Non-goals
 
@@ -223,13 +222,9 @@ firmware (UEFI Secure Boot, or SoC verified boot)
 
 ### 6.2 tarboot
 
-1. `tarboot` is Tarwin's boot loader, written in freestanding Embedded Swift under the kernel profile, built for each architecture as a PE32+ UEFI application and as a raw payload for SoC boot chains. Its pre-allocator and final handoff paths are non-allocating.
+1. `tarboot` is Tarwin's boot loader, written in Swift under the kernel profile, built for each architecture as a PE32+ UEFI application and as a raw payload for SoC boot chains.
 2. It reads the boot configuration, selects a slot (section 6.5), loads the slot's boot set into memory, verifies its signature against the platform key chain (section 25.5), measures it (section 6.4), applies kernel address randomization (section 7.6), exits boot services, and jumps to the kernel entry with the boot information block.
 3. It offers recovery when a key combination, a failed-boot counter or a recovery request selects it; it never offers a shell.
-
-**W1 UEFI handoff.** Authenticate and measure the selected archive and its canonical configuration while EFI services are live. Copy the complete archive and detached signature into disjoint reserved buffers with bounded, exact lengths. Reserve the final log and verification scratch before the first exit attempt. Closing the boot volume is not a DMA fence. A stale map key permits only the map/exit retry: do not reselect, reread or remeasure the archive.
-
-After a successful firmware exit, stop all other submitters, drain outstanding writes and establish acknowledged DMA exclusion. Keep the buffers pinned and exclusion in force through entry. Before installing any image, re-hash the frozen archive and its canonical configuration, check the TPM binding in §6.4, and repeat signature, member and policy verification on these same bytes against independent trust roots. Use only the members and options returned by that final authorization. Failure halts this attempt before kernel transfer, without fallback to a different image.
 
 ### 6.3 Boot set
 
@@ -240,10 +235,6 @@ A boot set is one signed archive (the TIR archive container, TIR.md section 29.6
 1. `tarboot` extends the TPM's PCR 8 with the boot set's hash and PCR 9 with the boot configuration's, and records events in the TCG event log format; on DICE platforms it derives the next compound device identifier from the same measurements.
 2. The kernel extends PCR 10 with each early process's image hash before running it, and PCR 11 with the system image snapshot's root hash before mounting it.
 3. Soft reboots (section 29.3) extend PCR 12 with the new boot set's hash, so the measurement log always describes the running software.
-
-**W1 UEFI/TPM binding.** After DMA exclusion, validate and replay the complete applicable TCG log (including final events) from the platform's trusted initial state. The expected measurement events must occur exactly once in order: PCR 8 for the exact archive and PCR 9 for its canonical configuration. Match both event digests to the frozen bytes and both replayed SHA-256 PCR values to consistent live TPM reads. Do not compare a file hash directly to a PCR, extend either PCR again, or trust a digest in RAM, the log or the boot information block alone.
-
-The launcher must protect the loader code, control state, independent policy anchors and TPM access path. Re-hashing the copy cannot restore a compromised verifier. Missing protection, an ambiguous measurement, an unavailable TPM or any mismatch forbids transfer. This route does not establish equivalent DICE support.
 
 ### 6.5 Slots, counters and rollback
 
@@ -261,8 +252,6 @@ The launcher must protect the loader code, control state, independent policy anc
 | rv64 | S-mode (HS-mode with H), `satp` = 0, interrupts disabled, `a0` = hart identifier, `a1` = physical address of the boot information block, other harts stopped through SBI HSM |
 
 The boot information block is Appendix A.1. It carries the memory map, the firmware tables (RSDP or device tree), the UEFI runtime services table, the framebuffer description (for the early console on debug images and the boot splash), the boot set's location and size, a 64-byte entropy seed from the platform source, the TCG event log, the slot, the security state (Secure Boot enabled, debug image, developer mode), and the randomized kernel base.
-
-Entry transfers CPU control, not permission to issue device requests. Keep the §6.2 DMA exclusion in force through verified kernel entry. The fixed single-CPU, non-restorable W1/PCR 10 debug profile stops with every requester denied; it has no storage-enable transition. Only a separately enrolled profile may allow the verified kernel to delegate a specific storage queue after entry, under §19.4. A TBIB pointer, memory-map reservation, firmware handle, PCR value or EFI discovery result is not a device grant. Signature, measurement, fence continuity and rollback checks still apply.
 
 ### 6.7 Bringing up CPUs
 
@@ -334,21 +323,13 @@ The kernel is an image of profile `kernel`, linked for Tarwin's kernel code mode
 
 ---
 
-## 8. Swift build profiles
+## 8. The Swift kernel profile
 
 ### 8.1 Language
 
-Choose the Swift profile by the context in which the code actually runs, not just by its package:
+Tarwin's code is Swift compiled as Embedded Swift with strict concurrency checking, with these rules:
 
-| Swift profile | Where it runs | Storage and dependencies |
-| --- | --- | --- |
-| Non-allocating Embedded Swift | Early boot before the allocator, final boot handoff, architecture entry and interrupt handlers, context switch, allocator internals and other no-allocation critical sections | Fixed-size values, per-CPU memory and caller-provided buffers. No heap allocation, including implicit allocation by closures, boxing, collections or runtime helpers, anywhere on the reachable path. Verify with the compiler's no-allocation check. |
-| Embedded Swift | Freestanding boot and kernel subsystems, including sleepable object, VM, loader, IPC, device and filesystem paths; low-level native LibTessera entry glue before a user runtime is available | No hosted runtime. Once an allocator exists, kernel allocation is explicit through section 14 and respects the caller's execution context. Code reached from a non-allocating path inherits the stricter profile. |
-| Regular Swift | Hosted user-space components such as `tvmm`, services and driver processes after runtime startup; host generators, tests and benchmarks | May use the user or host runtime. Never link regular Swift, Foundation or host shims into boot, the kernel or pre-runtime entry code. |
-
-Kernel-profile builds use the pure Swift compiler on KLF (`languages/kwift`) and retain TIR's verification and hardening (TIR.md section 31.1). Host `swiftc`/SwiftPM builds can check Swift behavior and allocation restrictions; they are not kernel images or section 34 target results. The following rules apply to all kernel paths:
-
-1. Raw-pointer dereferences, MMIO, privileged assembly and page-table edits are isolated in explicitly unsafe Swift operations. Document the lifetime, isolation or hardware invariant at each unsafe boundary; review rejects an undocumented one.
+1. `unsafe` blocks are the only place where raw pointers are dereferenced, MMIO is accessed, privileged assembly is called, or page tables are edited. Every `unsafe` block carries a comment stating the invariant it relies on; review rejects one without it.
 2. Floating-point and vector types appear only in functions marked `@KernelFloatingPoint` (TIR's `kernel.fp`), which bracket their use with the scheduler's lazy state save (section 12.10). Everything else is compiled with `no_fp_regs`.
 3. Every function declares its context: `@AnyContext` (callable with interrupts disabled and while holding spinlocks), `@Sleepable` (may block). The default is `@Sleepable`. The compiler checks that `@AnyContext` code calls only `@AnyContext` code and never allocates with sleeping allocation flags (`TARWIN-K0001`).
 4. No unwinding: every kernel function is `nounwind`. Recoverable errors are `Result` values; unrecoverable ones panic (section 30).
@@ -356,7 +337,7 @@ Kernel-profile builds use the pure Swift compiler on KLF (`languages/kwift`) and
 
 ### 8.2 The kernel standard library
 
-The freestanding Swift core, `kcore`, provides collections that never allocate implicitly (callers pass allocation contexts), intrusive lists and trees, lock types (section 15), atomic types, per-CPU variables, bit manipulation, checked arithmetic, and the kernel allocator interface (section 14). It uses only the supported Embedded Swift subset.
+The kernel's `std` replacement, `kcore`, provides collections that never allocate implicitly (callers pass allocation contexts), intrusive lists and trees, lock types (section 15), atomic types, per-CPU variables, bit manipulation, checked arithmetic, and the kernel allocator interface (section 14). The general Swift standard library is not linked into the kernel.
 
 ### 8.3 Stacks
 
@@ -496,22 +477,6 @@ There is no `fork`. The Launcher service creates processes with its `Launch` res
 1. The kernel creates the address space, the handle table and the main thread (suspended); records the identity (application identifier, process identifier, developer team, code-signing source, developer mode) and the entitlements; loads the executable and its dependencies (section 7.2); sets the process's pointer-authentication keys, memory-tagging mode, `vscale`, shadow-stack configuration and system-call range; and installs the startup handles the Launcher lists, including the child's bootstrap channel.
 2. The Launcher returns a `Process` handle and a private channel to the parent (LibTessera.md section 11.1).
 3. Each process has fresh random pointer-authentication keys (aarch64: IA, IB, DA, DB, GA), shared by its threads.
-
-**AArch64 first entry to EL0.** In the authorized executable, ELF `e_entry` selects the runtime entry `_tarwin_process_start`, of canonical TIR type `fn(i64) -> never abi(c)`. The entry is 16-byte aligned in RX, with TVISA §17.2 tag `0x4d3e7643` at E−4 and `bti c` at E. It does not return. This is neither a kernel boot entry nor an exported LibTessera RIDL function.
-
-- `x0` is the **sole initial handle**: the nonzero name of a channel in this process's handle table, not a descriptor or pointer. Other startup handles travel in the bootstrap channel's Startup message (LibTessera §11.4). For the first init, the kernel supplies this message under the signed launch policy; a missing channel or message confers no authority.
-- `SP_EL0` points to a 16-byte-aligned user stack with the guard from §11.3; `TPIDR_EL0` points to its initialized user TCB. The kernel selects the verified user entry and EL0 execution state, installs the process keys and guarded control stack, and clears all other user GPRs (including LR) and FP/vector state except architecturally required initial state. No kernel pointers or boot-block address are passed.
-- These rules construct a **first-entry** frame, not a return from a system call; they do not apply to an existing saved frame.
-
-**x64 and rv64 first user entry.** Both use the same authorized, non-returning `_tarwin_process_start` of type `fn(i64) -> never abi(c)` and the same sole child-local bootstrap channel and Startup message as on AArch64. The kernel verifies the full type tag and the architecture's landing instruction in the executable RX bytes before making the thread runnable. An ELF note or a CPU feature bit does not establish that the required controls are active.
-
-| | x64 (ring 3) | rv64 (U-mode) |
-| --- | --- | --- |
-| Entry, aligned to 16 | `B8` at E−5, little-endian `0x4d3e7643` at E−4, `ENDBR64` at E | Little-endian `0x4d3e7643` at E−4, `LPAD 0xe7643` at E (TVISA §17.2) |
-| Initial registers | RDI = channel; FS base = user TCB; RSP points into the guarded stack with RSP ≡ 8 (mod 16) on entry | a0 = channel; tp = user TCB; sp points into the guarded stack, aligned to 16; t2 holds the XLEN sign-extension of the 32-bit `label << 12`, as from `lui t2, label` |
-| Control-flow state | User CET shadow stack and IBT active, with a private guarded shadow stack | Zicfilp active with ELP expecting the selected landing pad on first entry; Zicfiss active with the thread's private guarded shadow stack |
-
-Clear remaining user GPRs and FP/vector state except architecturally required initial state. No return slot, kernel address or handoff pointer grants authority. The rv64 **kernel** entry in §6.6 is a different prototype: a0 = hart ID, a1 = physical TBIB; neither is a user entry argument.
 
 ### 11.3 Threads
 
@@ -858,16 +823,6 @@ Clocks, resets, regulators and pin control that are not firmware-managed are pro
 4. Peer-to-peer DMA between devices (for example, storage to GPU memory) maps one device's memory aperture into another's domain, only when both slots' drivers agree through DeviceKit and the platform's ACS and IOMMU configuration keep the transfer isolated.
 5. Shared virtual addressing for devices uses PASIDs bound to process page tables (section 13.12).
 
-**First native storage queue after measured entry (§6.6).** Start with every requester denied, every queue stopped, outstanding traffic drained and interrupts masked. Serialize admission and revocation against slot changes and hotplug:
-
-1. **Identify the requester.** Match the trusted machine inventory and independently authorized profile to the live registry and topology. Bind the PCI segment and requester ID (or stream ID), all aliases, isolation group, slot generation, driver and queue to this boot. A device class, bus address or driver-supplied ID does not suffice. Refuse if another device shares an inseparable route. Disable or reject bypass, peer routes, substreams and translation caches that cannot be isolated and invalidated.
-2. **Own the pages.** Allocate zeroed, exclusively owned pages from the kernel allocator. Pin and charge them to this slot, generation and purpose for their full DMA lifetime. Keep the boot archive, signature, evidence, verifier, kernel, page tables, allocator and unrelated tasks and queues unreachable. Use separate pages for roles with different device permissions; padding must contain no unrelated data. Applications receive neither physical addresses nor the DMA staging pages.
-3. **Prove the translation.** With bus mastering and queues still stopped, attach only the authorized requester and its validated aliases to a fresh default-deny hardware domain. Map bounded, disjoint IOVAs for the pinned queue and data pages with the minimum device access for each role. A disk read permits device writes to the destination, not to the command descriptors. Check the live requester/domain association and page-table entries against the pins and permissions. Synchronize tables and obtain hardware acknowledgments for configuration, IOTLB and applicable device-cache invalidations. Software bookkeeping, reserved RAM or an IOVA numerically equal to a physical address is not proof. Uncertain completion, unsupported hardware or loss of protection forbids enable.
-4. **Enable one queue.** Revalidate identity, generation, policy and mappings. Publish and synchronize the bounded descriptors; install the authorized interrupt route or select bounded polling. Only then enable bus mastering for that requester and start the selected queue. Every other requester stays denied and every other queue stays stopped. If the transport needs an additional administrative queue or cannot enforce that boundary, this grant is insufficient. Check the first read's generation, descriptor, byte count and device status. Retire the transfer and synchronize the destination for CPU access before copying, authenticating or publishing its contents. Completion does not authorize a mount (§6.4) or a second queue.
-5. **Revoke before reuse.** On owner or topology change, reset, suspend, restore, failure or timeout, prevent new work and mask delivery. Quiesce and drain the requester, restore deny, acknowledge IOMMU and device-cache invalidations and synchronize outstanding writes before releasing mappings, pins, queue IDs or pages. Quarantine indeterminate mappings and pages until retirement is proven. Never fall back to identity DMA, another requester, old pins or an unrestricted retry. A new slot generation requires fresh authorization. A profile that requires this disk cannot start services after admission or retirement fails.
-
-Platform supplies verified entry and profile identity, validated inventory and translation hardware, exclusive allocator pins and interrupt/cache primitives. I/O owns slot generation checks, the hardware domain backend, mapping lifetime, queue sequencing and completion checks. Acceptance is per ISA **and** transport: a bounded read returns the expected bytes; another requester, protected or adjacent pages, and wrong-direction accesses are denied; stale generations never enable a queue and failed invalidation never releases a pin or permits reuse. Hosted I/O and monitor-backed reads do not establish native support.
-
 ### 19.5 Rings
 
 Kernel subsystems exchange requests with drivers through rings (Appendix A.4): fixed-size descriptor rings in shared Memory with producer and consumer indices, one ring pair per hardware queue. Notifications in each direction use an `Event` signal only when the other side has declared itself idle; a busy driver or a busy kernel subsystem polls the indices. The block layer (section 20.2) and the network stack (section 21.4) use rings.
@@ -999,19 +954,6 @@ VirtualCpu.run() -> Exit
 VirtualCpu.requestExit()
 ```
 
-The train-private `VirtualCpu.getRegisters` and `VirtualCpu.setRegisters` calls are synchronous. Each takes four 64-bit words in §10.2 argument order: **vCPU handle, set selector, caller buffer address, word count**. Selector 0 means integer registers; other selectors return `Unsupported`. The count is in words, not bytes. Each word is a little-endian `u64`; the address must be 8-byte aligned and the count must match the **guest** architecture exactly.
-
-| Guest | Words | Buffer order for selector 0 |
-| --- | ---: | --- |
-| aarch64 | 32 | X0 through X30, then guest SP_EL1 |
-| x64 | 16 | RAX, RCX, RDX, RBX, RSP, RBP, RSI, RDI, R8 through R15 |
-| rv64 | 32 | X0 through X31. X0 reads as zero; a nonzero X0 on set rejects the entire write. |
-
-1. Resolve and retain the caller's live `VirtualCpu` handle before touching its buffer. Get requires **Read** on the vCPU and a **writable** caller buffer. Set requires **Manage** on the vCPU and a **readable** caller buffer. Return `InvalidHandle`, `WrongType`, or `AccessDenied` for the corresponding handle failure.
-2. Transfer only the integer words above, never PC, flags, floating-point/vector registers or privileged controls. Validate the entire user range without address wrap and use §10.3 user access checks. Bad alignment, count, range, copy fault or invalid integer value returns `InvalidArgument`. Stage set input in bounded private storage before validating and committing it; a refused set changes no registers.
-3. Take a get snapshot or commit a set only while the vCPU is stopped, under the same lock used by run; return `Busy` if running. For get, ensure the whole output range can be written before publishing the snapshot. Do not hold the vCPU state lock across a faulting user copy.
-4. Return only §10.2 status (zero on success; Kernel subsystem on error); detail and both value words are zero. This is a kernel/LibTessera wire contract, not a public RIDL declaration.
-
 `Exit` reports one of: MMIO access (address, width, direction, data, the target register, decoded by the kernel on x64), port I/O (x64), hypercall (HVC, VMCALL or VMMCALL, SBI `ecall` from VS-mode), system-register or CSR access the kernel does not handle, wait-for-interrupt with no pending interrupt, guest exception the VMM asked to see, debug event, shutdown or reset request, and canceled run.
 
 ### 23.4 In-kernel devices
@@ -1045,7 +987,7 @@ Tarwin detects hypervisors and uses paravirtual devices (virtio and the paravirt
 
 ### 24.1 tvmm
 
-`tvmm` is Tessera's reference VMM, a regular Swift system program over the hypervisor API. It is what Tessera uses for the Android subsystem, development virtual machines, Tessera guests in Tessera Cloud Services, and other operating systems a user runs.
+`tvmm` is Tessera's reference VMM, a system program written in Swift over the hypervisor API. It is what Tessera uses for the Android subsystem, development virtual machines, Tessera guests in Tessera Cloud Services, and other operating systems a user runs.
 
 ### 24.2 Machine
 
@@ -1330,8 +1272,6 @@ Tarwin is LibTessera's native backend. Every LibTessera guarantee is enforced by
 | Random (section 19) | A kernel ChaCha20 generator seeded from the hardware source and the boot seed and reseeded continuously; LibTessera keeps per-thread generators seeded from it and reseeds them when the kernel reports a virtual-machine generation change (snapshot restore) |
 | Diagnostics (section 20) | Logging, tracing and crash reporting (section 28) |
 
-**Randomness in virtual machines.** Certified guests require a trusted generation that changes before any CPU resumes from a restored snapshot. An absent generation is not a physical-machine ID. Only a debug QEMU kernel, independently launched with migration and snapshot save/load disabled for its entire lifetime (`-no-migration` on a harness that enforces it), may use a fixed generation instead. The harness supplies a fresh, nonzero 128-bit ID per cold launch through the protected, debug-labelled TBIB. Neither a boot member nor the TBIB may select this policy. The ID identifies a launch; it contributes no entropy and replaces neither the boot seed nor the fresh hardware sample. A fixed ID is never a fallback for a missing live witness in a restorable or certified guest. Loss or change of the fixed ID invalidates the generator for that launch.
-
 ---
 
 ## 32. Limits
@@ -1420,7 +1360,7 @@ Codes have the form `TARWIN-<AREA><NNNN>`.
 | --- | --- |
 | `TARWIN-K0001` | Kernel code in `@AnyContext` calls sleeping code or allocates with sleeping flags (build error) |
 | `TARWIN-K0002` | A kernel path's stack depth exceeds 80% of its stack (build error) |
-| `TARWIN-K0003` | Unsafe Swift operation without a documented invariant (build error) |
+| `TARWIN-K0003` | `unsafe` block without an invariant comment (build error) |
 | `TARWIN-S0001` | System call from outside LibTessera's code (process terminated) |
 | `TARWIN-S0002` | Code-signature failure at page-in (process terminated) |
 | `TARWIN-S0003` | Attempt to create a writable-and-executable mapping (refused) |
@@ -1460,7 +1400,7 @@ Tarwin is one Swift package tree, layered so that no package depends on a higher
 | 3 | `tarwin-ipc`, `tarwin-syscall`, `tarwin-loader`, `tarwin-security` |
 | 4 | `tarwin-device`, `tarwin-block`, `tarwin-net`, `tarwin-gpu`, `tarwin-power` |
 | 5 | `trfs` (TRFS.md), `tarwin-hv`, `tarwin-probe`, `tarwin-trace` |
-| Separate | `tarboot`, `tvmm`, LibTessera's native backend, `tarwin-arch-hosted` and `tarwin-task` (TarwinHosted.md) |
+| Separate | `tarboot`, `tvmm`, LibTessera's native backend |
 
 ### 36.2 Milestones
 
@@ -1512,12 +1452,10 @@ All fields little-endian, block aligned to 4,096 bytes.
 | Region | aarch64 | x64 | rv64 |
 | --- | --- | --- | --- |
 | Null guard | `0` to `2^32` | `0` to `2^32` | `0` to `2^32` |
-| Images (randomized) | `2^32` to `2^43` | same | same |
-| Heap spans, stacks, mappings (randomized) | `2^43` to `2^46` | same | same |
+| Images (randomized) | `2^32` to `2^40` | same | same |
+| Heap spans, stacks, mappings (randomized) | `2^40` to `2^46` | same | same |
 | GPU address space reservation (Ember, randomized) | `2^46` to `2^47 − 2^36` | same | same |
 | Kernel time page and LibTessera shared pages | Top 2^36 bytes of the user range | same | same |
-
-The intervals are half-open. On all three architectures the kernel chooses each image's load bias uniformly among at least 2^28 legal positions (section 13.9), using fresh kernel CSPRNG output. Count positions after applying the actual ELF alignment, page-rounded reservation size and existing reservations, not pages of an empty window. The entire reservation must fit; reserve under exclusive map ownership or retry against a new map snapshot. If fewer positions remain, fail the load rather than reducing entropy or spilling into the adjacent region.
 
 ### A.3 System-call registers
 
@@ -1548,7 +1486,8 @@ User-space file-system servers (section 20.5) receive requests and return comple
 | Id | Decision | Reason |
 | --- | --- | --- |
 | TW-001 | Hybrid kernel: scheduler, memory, IPC, file system, network stack and hypervisor in the kernel; every device driver in user space | Linux-class performance for the hot paths, isolation and restartability for drivers |
-| TW-002 | Pure Swift: non-allocating Embedded Swift for critical paths, Embedded Swift for freestanding code, regular Swift for hosted code (section 8.1) | One source language without a hosted runtime or implicit allocation in paths that cannot support them; TIR's kernel verification and hardening remain mandatory |
+| TW-002 | Superseded by TW-023 | |
+| TW-023 | Written only in Swift, compiled as Embedded Swift with strict concurrency checking; supersedes TW-002 | Swift is the implementation language of the existing Tessera codebase; Embedded Swift gives the no-alloc, no-runtime kernel profile TIR was meant to provide |
 | TW-003 | Capability handles are the only authority; no user identities in the kernel | No ambient authority; matches LibTessera |
 | TW-004 | QoS classes with EEVDF inside, a deadline class with admission control, work intervals, energy-aware placement | Interactive responsiveness and battery life together |
 | TW-005 | 16 KiB pages on aarch64, 4 KiB on x64 and rv64, transparent large pages | Fewer TLB misses on aarch64; Tessera's long-term architecture |
@@ -1569,3 +1508,4 @@ User-space file-system servers (section 20.5) receive requests and return comple
 | TW-020 | Transparent driver restart with request replay | Driver crashes are invisible to applications |
 | TW-021 | ELF64 as the image container under the Tessera profile, with kernel-processed loader records | Standard tooling for debugging and symbols; no dynamic-linker semantics |
 | TW-022 | Performance gates against mainline Linux block a train | The 5% goal is enforced, not aspirational |
+
