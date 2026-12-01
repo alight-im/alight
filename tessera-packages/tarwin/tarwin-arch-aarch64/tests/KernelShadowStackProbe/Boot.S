@@ -6,7 +6,10 @@
  * the way Tarwin section 6.6 hands the kernel a CPU: EL2, MMU off.
  * Probe.swift builds a kernel root of the guarded permission layout with the
  * package's own code, turns translation on and continues at its linked
- * address.  Semihosting is the harness exit path, not kernel functionality.
+ * address.  It then enters a real EL0 thread whose checked call, syscall and
+ * return prove live user GCSPR_EL0 capture and restoration through the
+ * package's vectors.  Semihosting is the harness exit path, not kernel
+ * functionality.
  */
 .arch armv8.5-a
 
@@ -26,6 +29,8 @@ _start:
     orr x0, x0, #(1 << 31)
     orr x0, x0, #(1 << 27)
     msr hcr_el2, x0
+    msr pan, #1
+    msr ssbs, #1
     isb
     /* FPEN: the context switch saves FPCR and FPSR. */
     mov x0, #(3 << 20)
@@ -118,6 +123,10 @@ address_of probe_exception_stack_top, probe_exception_stack_end
 address_of probe_percpu_address, probe_percpu
 address_of probe_contexts_address, probe_contexts
 address_of probe_vectors_address, tarwin_aarch64_vectors
+address_of probe_user_text_start_address, probe_user_text_start
+address_of probe_user_main_address, probe_user_main
+address_of probe_roots_address, probe_roots
+address_of probe_user_frame_address, probe_user_frame
 
 /* ID registers the admission decision reads. */
 .macro id_register name, register
@@ -149,6 +158,16 @@ probe_call_depth:
     stp x29, x30, [sp, #-16]!
     bl tarwin_aarch64_read_gcspr
     ldp x29, x30, [sp], #16
+    ret
+
+/* void probe_write_user_gcs_control(uint64_t control): GCSCRE0_EL1.  The
+ * probe reaches this only after machine-wide FEAT_GCS evidence. */
+.balign 16
+.globl probe_write_user_gcs_control
+probe_write_user_gcs_control:
+    bti c
+    msr s3_0_c2_c5_2, x0          /* GCSCRE0_EL1 */
+    isb
     ret
 
 /* void probe_kernel_trap(void): a synchronous exception from kernel code
@@ -291,6 +310,34 @@ probe_vectors:
     b probe_unexpected
     .endr
 
+/* User text.  It is position independent and fits in the one page the
+ * probe maps executable into the user root.  The first SVC is made inside a
+ * call, so the trap frame must capture a GCSPR_EL0 one entry below the
+ * initial end marker; returning must restore it exactly or the checked ret
+ * cannot complete.  The second SVC proves the entry was popped back to the
+ * initial pointer. */
+.section .text.user,"ax"
+.balign 16384
+.globl probe_user_text_start
+probe_user_text_start:
+    nop
+    nop
+    nop
+    nop
+.balign 16
+.globl probe_user_main
+probe_user_main:
+    bl probe_user_call
+    svc #0x67
+    brk #0
+.balign 16
+probe_user_call:
+    bti c
+    svc #0x66
+    ret
+
+.section .text.after_user,"ax"
+
 /* The strings and the exit block are read with adr at either address, so
  * they sit with the code. */
 .balign 8
@@ -317,3 +364,6 @@ probe_exception_stack_end:
 .balign 16
 probe_percpu: .skip 64
 probe_contexts: .skip 2 * 1024
+.balign 16
+probe_roots: .skip 128
+probe_user_frame: .skip 848
