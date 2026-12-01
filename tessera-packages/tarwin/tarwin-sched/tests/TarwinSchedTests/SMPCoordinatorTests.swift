@@ -1,85 +1,6 @@
 import TarwinSched
 import XCTest
 
-private final class SMPMachine: SchedulerMachine {
-  func save(thread: UInt64) {}
-  func restore(thread: UInt64) {}
-  func saveUserFPForKernel(thread: UInt64) {}
-  func restoreUserFPForKernel(thread: UInt64) {}
-  func enterIdle() {}
-  func endCPUAccounting(executing: UInt64, charging: UInt64) {}
-  func beginCPUAccounting(executing: UInt64, charging: UInt64) {}
-}
-
-private struct SMPTopology {
-  var cluster: UInt32
-  var features: UInt64 = .max
-  var capacity: UInt32 = 1_000
-  var energy: UInt32
-  var efficiency = false
-  var isolatedSiblings = false
-}
-
-private final class SMPFixture {
-  let count: Int
-  let hearts: UnsafeMutablePointer<SchedulerHeart<SMPMachine>>
-  let references: UnsafeMutableBufferPointer<SchedulerCPUReference<SMPMachine>>
-
-  init(_ topology: [SMPTopology]) {
-    count = topology.count
-    hearts = UnsafeMutablePointer<SchedulerHeart<SMPMachine>>.allocate(capacity: topology.count)
-    let referenceMemory = UnsafeMutablePointer<SchedulerCPUReference<SMPMachine>>.allocate(
-      capacity: topology.count)
-    references = UnsafeMutableBufferPointer(start: referenceMemory, count: topology.count)
-    for i in topology.indices {
-      hearts.advanced(by: i).initialize(
-        to: SchedulerHeart(now: 0, identity: UInt64(i + 1), machine: SMPMachine()))
-      referenceMemory.advanced(by: i).initialize(
-        to: SchedulerCPUReference(
-          heart: hearts.advanced(by: i), cluster: topology[i].cluster,
-          features: topology[i].features, capacity: topology[i].capacity,
-          energy: topology[i].energy, efficiency: topology[i].efficiency,
-          isolatedSiblings: topology[i].isolatedSiblings))
-    }
-  }
-
-  deinit {
-    for i in 0..<count {
-      hearts.advanced(by: i).deinitialize(count: 1)
-      references.baseAddress?.advanced(by: i).deinitialize(count: 1)
-    }
-    hearts.deallocate()
-    references.baseAddress?.deallocate()
-  }
-
-  func heart(_ cpu: Int) -> UnsafeMutablePointer<SchedulerHeart<SMPMachine>> {
-    hearts.advanced(by: cpu)
-  }
-
-  func withCoordinator<Result>(
-    _ body: (borrowing SchedulerSMPCoordinator<SMPMachine>) throws -> Result
-  ) rethrows -> Result {
-    let immutable = UnsafeBufferPointer(rebasing: references[..<count])
-    guard let coordinator = SchedulerSMPCoordinator(cpus: immutable) else {
-      preconditionFailure("fixture references failed SMP coordinator validation")
-    }
-    return try body(coordinator)
-  }
-
-  func environments() -> [SchedulerCPUEnvironment] {
-    (0..<count).map { _ in
-      SchedulerCPUEnvironment(online: true, thermalHeadroom: true, runningSiblingJob: 0)
-    }
-  }
-}
-
-private func emptyOffer() -> CpuOffer {
-  CpuOffer(
-    online: false, features: 0, capacity: 0, energy: 0, load: 0,
-    efficiency: false, idle: false, thermalHeadroom: false,
-    runningSiblingJob: 0, isolatedSiblings: false)
-}
-
 final class SMPCoordinatorTests: XCTestCase {
 
   func testRunningFrequencyBoostUsesOnlyRunningContextsInSelectedCluster() throws {
@@ -205,6 +126,126 @@ final class SMPCoordinatorTests: XCTestCase {
       fixture.heart(0).pointee.forEachResidentEffectiveClass { classes.append($0) }
       fixture.heart(1).pointee.forEachResidentEffectiveClass { classes.append($0) }
       XCTAssertEqual(classes, [SchedClass.background, SchedClass.normal])
+    }
+  }
+
+  func testWorkIntervalFrequencyDemandIsClusterScopedNormalizedAndComposed() throws {
+    let fixture = SMPFixture([
+      SMPTopology(cluster: 0, energy: 10),
+      SMPTopology(cluster: 1, energy: 20),
+    ])
+    XCTAssertTrue(fixture.heart(0).pointee.create(id: 1, qos: SchedClass.background))
+    XCTAssertTrue(fixture.heart(1).pointee.create(id: 2, qos: SchedClass.normal))
+    XCTAssertEqual(fixture.heart(0).pointee.wake(1, now: 0), .leftIdle(to: 1))
+    XCTAssertEqual(fixture.heart(1).pointee.wake(2, now: 0), .leftIdle(to: 2))
+    let policy = try XCTUnwrap(FrequencyBoostPolicy(
+      background: 0, utility: 0, normal: 0, initiated: 0, interactive: 0, deadline: 0))
+
+    var members = [UInt64](repeating: 0, count: 2)
+    members.withUnsafeMutableBufferPointer { storage in
+      guard var interval = WorkInterval(owner: 9, referenceCapacity: 100, members: storage)
+      else { return XCTFail() }
+      XCTAssertTrue(interval.join(1, by: 9))
+      XCTAssertTrue(interval.join(2, by: 9))
+      guard let first = interval.begin(by: 9, start: 0, deadline: 100) else { return XCTFail() }
+      XCTAssertTrue(interval.charge(1, epoch: first, from: 0, to: 80, capacity: 100))
+      XCTAssertTrue(interval.complete(by: 9, epoch: first, now: 100))
+      guard let second = interval.begin(by: 9, start: 100, deadline: 200) else { return XCTFail() }
+      XCTAssertTrue(interval.charge(2, epoch: second, from: 100, to: 140, capacity: 100))
+
+      fixture.withCoordinator { coordinator in
+        XCTAssertEqual(
+          coordinator.workIntervalFrequencyDemand(cluster: 0, interval: interval, now: 150),
+          800_000_000)
+        XCTAssertEqual(
+          coordinator.workIntervalFrequencyDemand(cluster: 1, interval: interval, now: 150),
+          800_000_000)
+        XCTAssertNil(coordinator.workIntervalFrequencyDemand(cluster: 7, interval: interval, now: 150))
+        XCTAssertNil(coordinator.workIntervalFrequencyDemand(cluster: .max, interval: interval, now: 150))
+
+        let points = [
+          FrequencyPoint(hz: 100, capacity: 500_000_000, energy: 1),
+          FrequencyPoint(hz: 200, capacity: 900_000_000, energy: 2),
+        ]
+        var governor = ClusterFrequencyGovernor()
+        points.withUnsafeBufferPointer { points in
+          XCTAssertEqual(
+            coordinator.updateClusterFrequencyGovernor(
+              cluster: 0, now: 150, busyNS: 0, elapsedNS: 1_000,
+              workInterval: interval, points: points, thermalCeilingHz: 200,
+              boostPolicy: policy, governor: &governor), 1)
+        }
+      }
+
+      XCTAssertTrue(interval.complete(by: 9, epoch: second, now: 180))
+      fixture.withCoordinator { coordinator in
+        XCTAssertEqual(
+          coordinator.workIntervalFrequencyDemand(cluster: 0, interval: interval, now: 180), 0)
+      }
+    }
+  }
+
+  func testWorkIntervalFrequencyDemandIgnoresAMemberOutsideTheScheduler() {
+    let fixture = SMPFixture([SMPTopology(cluster: 0, energy: 10)])
+    XCTAssertTrue(fixture.heart(0).pointee.create(id: 1, qos: SchedClass.background))
+    XCTAssertEqual(fixture.heart(0).pointee.wake(1, now: 0), .leftIdle(to: 1))
+
+    var members = [UInt64](repeating: 0, count: 2)
+    members.withUnsafeMutableBufferPointer { storage in
+      guard var interval = WorkInterval(owner: 9, referenceCapacity: 100, members: storage)
+      else { return XCTFail() }
+      XCTAssertTrue(interval.join(1, by: 9))
+      XCTAssertTrue(interval.join(99, by: 9))
+      guard let first = interval.begin(by: 9, start: 0, deadline: 100) else { return XCTFail() }
+      XCTAssertTrue(interval.charge(1, epoch: first, from: 0, to: 20, capacity: 100))
+      XCTAssertTrue(interval.complete(by: 9, epoch: first, now: 100))
+      guard interval.begin(by: 9, start: 100, deadline: 200) != nil else { return XCTFail() }
+      fixture.withCoordinator { coordinator in
+        XCTAssertEqual(
+          coordinator.workIntervalFrequencyDemand(cluster: 0, interval: interval, now: 150),
+          400_000_000)
+      }
+    }
+  }
+
+  func testWorkIntervalFrequencyDemandFollowsMigrationAcrossClusters() {
+    let fixture = SMPFixture([
+      SMPTopology(cluster: 0, energy: 20),
+      SMPTopology(cluster: 1, energy: 10),
+    ])
+    XCTAssertTrue(fixture.heart(0).pointee.create(id: 1, qos: SchedClass.normal))
+    XCTAssertEqual(fixture.heart(0).pointee.wake(1, now: 0), .leftIdle(to: 1))
+    XCTAssertEqual(fixture.heart(0).pointee.blockRunning(now: 10), .enteredIdle(from: 1))
+
+    var members = [UInt64](repeating: 0, count: 1)
+    members.withUnsafeMutableBufferPointer { storage in
+      guard var interval = WorkInterval(owner: 9, referenceCapacity: 100, members: storage)
+      else { return XCTFail() }
+      XCTAssertTrue(interval.join(1, by: 9))
+      guard let first = interval.begin(by: 9, start: 0, deadline: 100) else { return XCTFail() }
+      XCTAssertTrue(interval.charge(1, epoch: first, from: 0, to: 20, capacity: 100))
+      XCTAssertTrue(interval.complete(by: 9, epoch: first, now: 100))
+      guard interval.begin(by: 9, start: 100, deadline: 200) != nil else { return XCTFail() }
+      fixture.withCoordinator { coordinator in
+        XCTAssertEqual(
+          coordinator.workIntervalFrequencyDemand(cluster: 0, interval: interval, now: 150),
+          400_000_000)
+        XCTAssertEqual(
+          coordinator.workIntervalFrequencyDemand(cluster: 1, interval: interval, now: 150), 0)
+      }
+
+      threeClusterLedger { ledger in
+        let outcome = wakeOutcome(
+          fixture: fixture, thread: 1, environments: fixture.environments(), ledger: &ledger)
+        XCTAssertEqual(outcome, .migrated(from: 0, to: 1, transition: .leftIdle(to: 1)))
+      }
+      fixture.withCoordinator { coordinator in
+        XCTAssertEqual(
+          coordinator.workIntervalFrequencyDemand(cluster: 0, interval: interval, now: 150), 0)
+        XCTAssertEqual(
+          coordinator.workIntervalFrequencyDemand(cluster: 1, interval: interval, now: 150),
+          400_000_000)
+      }
     }
   }
 

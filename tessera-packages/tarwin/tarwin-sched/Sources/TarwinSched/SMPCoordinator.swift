@@ -203,6 +203,47 @@ public struct SchedulerSMPCoordinator<Machine: SchedulerMachine>: ~Copyable, @un
     return applied
   }
 
+  /// Normalized frequency demand one active work interval places on a cluster
+  /// at `now`. The interval's estimate is shared group work, so every member
+  /// has the same time-critical demand; finding one resident member in the
+  /// selected cluster is sufficient and a maximum across members would only
+  /// repeat that value. Members absent from this cluster contribute nothing:
+  /// they cannot consume this cluster's frequency. Unknown members are not
+  /// errors here because this is a frequency observation rather than a queue
+  /// mutation; they simply have no resident execution to provision. Only the
+  /// selected cluster is searched, keeping a per-cluster frequency update
+  /// independent of the size of every other cluster. An unknown cluster fails
+  /// closed.
+  public borrowing func workIntervalFrequencyDemand(
+    cluster: UInt32, interval: borrowing WorkInterval, now: UInt64
+  ) -> UInt32? {
+    guard cluster != .max else { return nil }
+    var sawCluster = false
+    for i in cpus.indices where cpus[i].cluster == cluster { sawCluster = true }
+    guard sawCluster else { return nil }
+
+    var representative = UInt64(0)
+    interval.forEachMember { thread in
+      if representative == 0 { representative = thread }
+    }
+    guard representative != 0 else { return 0 }
+    let demand = interval.frequencyDemandPpb(representative, now: now)
+    guard demand != 0 else { return 0 }
+
+    var found = false
+    for i in cpus.indices where cpus[i].cluster == cluster && !found {
+      // Scan each fixed CPU slot table once. Only occupied resident IDs cost
+      // an interval membership lookup; asking every member against every CPU
+      // would multiply the scan by empty or unrelated slots.
+      cpus[i].heart.pointee.forEachOccupiedSlot { resident in
+        if !found, interval.frequencyDemandPpb(resident, now: now) != 0 {
+          found = true
+        }
+      }
+    }
+    return found ? demand : 0
+  }
+
   /// Maximum platform frequency boost among the scheduling contexts currently
   /// running on CPUs in one cluster. The maximum, rather than a sum, is the
   /// urgency floor: concurrent running threads already appear in measured
@@ -242,6 +283,26 @@ public struct SchedulerSMPCoordinator<Machine: SchedulerMachine>: ~Copyable, @un
     return governor.update(
       busyNS: busyNS, elapsedNS: elapsedNS, qosBoostPpb: boost,
       workIntervalPpb: workIntervalPpb, points: points, thermalCeilingHz: thermalCeilingHz)
+  }
+
+  /// Compose one active work interval directly into the frequency governor.
+  /// With several concurrent intervals, the caller takes the maximum of this
+  /// demand across them before update; this overload is the single-interval
+  /// fast path and otherwise exactly the primitive composition above.
+  @discardableResult
+  public borrowing func updateClusterFrequencyGovernor(
+    cluster: UInt32, now: UInt64, busyNS: UInt64, elapsedNS: UInt64,
+    workInterval: borrowing WorkInterval, points: UnsafeBufferPointer<FrequencyPoint>,
+    thermalCeilingHz: UInt64, boostPolicy: FrequencyBoostPolicy,
+    governor: inout ClusterFrequencyGovernor
+  ) -> Int? {
+    guard let demand = workIntervalFrequencyDemand(
+      cluster: cluster, interval: workInterval, now: now)
+    else { return nil }
+    return updateClusterFrequencyGovernor(
+      cluster: cluster, now: now, busyNS: busyNS, elapsedNS: elapsedNS,
+      workIntervalPpb: demand, points: points, thermalCeilingHz: thermalCeilingHz,
+      boostPolicy: boostPolicy, governor: &governor)
   }
 
   /// Admit a suspended deadline thread onto one explicit CPU while keeping

@@ -120,6 +120,65 @@ final class SchedulerPerformanceTests: XCTestCase {
     XCTAssertNotNil(observedPoint)
   }
 
+  /// Work-interval frequency aggregation searches only the selected frequency
+  /// cluster. Use the scheduler's full 64-thread resident set against an
+  /// eight-CPU cluster: 63 members reside outside it and the one contributing
+  /// member is the final member on its final CPU beneath unrelated resident
+  /// work, so the nonzero result takes the longest intended scan without
+  /// depending on unrelated clusters.
+  func testWorkIntervalFrequencyDemandBenchmarkAtFullResidentSet() {
+    let memberCount = 64
+    let fixture = SMPFixture((0..<9).map {
+      SMPTopology(cluster: $0 == 0 ? 0 : 1, energy: UInt32($0 + 1))
+    })
+    for id in UInt64(1)...UInt64(memberCount - 1) {
+      XCTAssertTrue(fixture.heart(0).pointee.create(id: id, qos: SchedClass.normal))
+      XCTAssertNotNil(fixture.heart(0).pointee.wake(id, now: 0))
+    }
+    // Fill the target cluster with unrelated resident work before adding the
+    // one interval member to the final slot of its final CPU. The occupancy
+    // mask therefore cannot skip empty target queues, and every membership
+    // probe takes the binary-search miss path before the final hit.
+    var unrelated = UInt64(1_000)
+    for cpu in 1...8 {
+      let count = cpu == 8 ? 63 : 64
+      for _ in 0..<count {
+        XCTAssertTrue(fixture.heart(cpu).pointee.create(id: unrelated, qos: SchedClass.utility))
+        XCTAssertNotNil(fixture.heart(cpu).pointee.wake(unrelated, now: 0))
+        unrelated += 1
+      }
+    }
+    XCTAssertTrue(fixture.heart(8).pointee.create(id: UInt64(memberCount), qos: SchedClass.normal))
+    XCTAssertNotNil(fixture.heart(8).pointee.wake(UInt64(memberCount), now: 0))
+
+    var members = [UInt64](repeating: 0, count: memberCount)
+    members.withUnsafeMutableBufferPointer { storage in
+      guard var interval = WorkInterval(owner: 999, referenceCapacity: 100, members: storage)
+      else { return XCTFail() }
+      for id in UInt64(1)...UInt64(memberCount) {
+        XCTAssertTrue(interval.join(id, by: 999))
+      }
+      guard let first = interval.begin(by: 999, start: 0, deadline: 100) else { return XCTFail() }
+      XCTAssertTrue(interval.charge(1, epoch: first, from: 0, to: 80, capacity: 100))
+      XCTAssertTrue(interval.complete(by: 999, epoch: first, now: 100))
+      guard interval.begin(by: 999, start: 100, deadline: 200) != nil else { return XCTFail() }
+
+      var observed = UInt32(0)
+      fixture.withCoordinator { coordinator in
+        XCTAssertEqual(
+          coordinator.workIntervalFrequencyDemand(cluster: 1, interval: interval, now: 150),
+          1_000_000_000)
+        measure {
+          for _ in 0..<128 {
+            observed = coordinator.workIntervalFrequencyDemand(
+              cluster: 1, interval: interval, now: 150) ?? 0
+          }
+        }
+      }
+      XCTAssertEqual(observed, 1_000_000_000)
+    }
+  }
+
   /// A deep donation chain is the scheduler's worst propagation shape. The
   /// reverse owner index must scale with the chain being examined, not with a
   /// full-table scan for every step of that chain.

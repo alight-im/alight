@@ -42,6 +42,10 @@ public struct BootstrapCPU: ~Copyable {
     var hasFrozenVirtualPosition = false
   }
   private var slots = InlineArray<64, Slot>(repeating: Slot())
+  /// Occupancy is independent of run state: a bit stays set from create or
+  /// migration import until remove/export. The mask lets observational scans
+  /// visit resident threads without inspecting every fixed empty slot.
+  private var occupiedSlots: UInt64 = 0
   private var clocks = InlineArray<7, UInt64>(repeating: 0)
   private var weights = InlineArray<7, UInt64>(repeating: 0)
   private var active: Int? = nil
@@ -83,7 +87,12 @@ public struct BootstrapCPU: ~Copyable {
   /// audit. A slot is occupied from create until remove, regardless of
   /// whether the thread is ready, sleeping, suspended or migrating.
   public func forEachOccupiedSlot(_ body: (UInt64) -> Void) {
-    for i in slots.indices where slots[i].state != .free { body(slots[i].id) }
+    var bits = occupiedSlots
+    while bits != 0 {
+      let i = bits.trailingZeroBitCount
+      body(slots[i].id)
+      bits &= bits - 1
+    }
   }
 
   /// Instantaneous runnable load used only as a model-relative balancing
@@ -171,6 +180,7 @@ public struct BootstrapCPU: ~Copyable {
     for i in slots.indices where slots[i].state == .free {
       slots[i] = Slot(
         id: id, state: .suspended, qos: qos, weight: UInt64(priority + 17), slice: slice)
+      occupiedSlots |= UInt64(1) << UInt64(i)
       return true
     }
     return false
@@ -202,6 +212,7 @@ public struct BootstrapCPU: ~Copyable {
       slots[i].remainingBudget = budget
       slots[i].reservation = request
       deadlineUsedPpb += request
+      occupiedSlots |= UInt64(1) << UInt64(i)
       return true
     }
     return false
@@ -742,6 +753,7 @@ public struct BootstrapCPU: ~Copyable {
     }
     deadlineUsedPpb -= min(deadlineUsedPpb, slots[i].reservation)
     slots[i] = Slot()
+    occupiedSlots &= ~(UInt64(1) << UInt64(i))
     return true
   }
 
@@ -1124,6 +1136,7 @@ extension BootstrapCPU {
     }
     deadlineUsedPpb -= min(deadlineUsedPpb, slots[i].reservation)
     slots[i] = Slot()
+    occupiedSlots &= ~(UInt64(1) << UInt64(i))
     return true
   }
 
@@ -1197,6 +1210,7 @@ extension BootstrapCPU {
       }
       deadlineUsedPpb += slot.reservation
       slots[i] = slot
+      occupiedSlots |= UInt64(1) << UInt64(i)
       return true
     }
     return false
