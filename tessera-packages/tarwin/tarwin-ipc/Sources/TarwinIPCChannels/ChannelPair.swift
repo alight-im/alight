@@ -222,6 +222,32 @@ public struct ChannelPair: ~Copyable {
     return result
   }
 
+  /// Large-message write using the memory manager's copy-on-write snapshot
+  /// boundary. Signal publication is exactly the same as for `send`: the
+  /// logical byte quota still applies and WRITABLE changes are reported only
+  /// after the queue transition commits.
+  public mutating func sendCopyOnWrite<Transfers: ChannelPageTransfers>(
+    from end: ChannelEnd, address: UInt64, byteCount: Int,
+    names: UnsafeBufferPointer<UInt64>, transfers: inout Transfers, table: inout HandleTable,
+    invalidate: (UInt64) -> Void,
+    retire: (UnsafePointer<ObjectHeader>) -> Void,
+    notify: (UnsafePointer<ObjectHeader>) -> Void
+  ) -> ChannelStatus {
+    let result: ChannelStatus
+    switch end {
+    case .a:
+      result = toB.writeCopyOnWrite(
+        address: address, byteCount: byteCount, names: names, transfers: &transfers,
+        from: &table, invalidate: invalidate, retire: retire)
+    case .b:
+      result = toA.writeCopyOnWrite(
+        address: address, byteCount: byteCount, names: names, transfers: &transfers,
+        from: &table, invalidate: invalidate, retire: retire)
+    }
+    refresh(notify)
+    return result
+  }
+
   public mutating func receive(
     at end: ChannelEnd, into bytes: UnsafeMutableRawBufferPointer,
     names: UnsafeMutableBufferPointer<UInt64>, table: inout HandleTable, size: inout ChannelSize,
@@ -231,6 +257,25 @@ public struct ChannelPair: ~Copyable {
     switch end {
     case .a: result = toA.read(into: bytes, names: names, to: &table, size: &size)
     case .b: result = toB.read(into: bytes, names: names, to: &table, size: &size)
+    }
+    refresh(notify)
+    return result
+  }
+
+  /// Transfer-aware receive. Composition that enables the §16.1 large-message
+  /// path uses this overload for every read on the pair, even when the next
+  /// message happens to be kernel-copied.
+  public mutating func receive<Transfers: ChannelPageTransfers>(
+    at end: ChannelEnd, into bytes: UnsafeMutableRawBufferPointer,
+    names: UnsafeMutableBufferPointer<UInt64>, table: inout HandleTable, size: inout ChannelSize,
+    transfers: inout Transfers, notify: (UnsafePointer<ObjectHeader>) -> Void
+  ) -> ChannelStatus {
+    let result: ChannelStatus
+    switch end {
+    case .a:
+      result = toA.read(into: bytes, names: names, to: &table, size: &size, transfers: &transfers)
+    case .b:
+      result = toB.read(into: bytes, names: names, to: &table, size: &size, transfers: &transfers)
     }
     refresh(notify)
     return result
@@ -246,6 +291,24 @@ public struct ChannelPair: ~Copyable {
       toB.closeSender()
     case .b:
       toB.closeReceiver(retire: retire)
+      toA.closeSender()
+    }
+    refresh(notify)
+  }
+
+  /// Transfer-aware close. Unread copy-on-write captures in the closing
+  /// receiver's incoming queue are released exactly once.
+  public mutating func close<Transfers: ChannelPageTransfers>(
+    _ end: ChannelEnd, transfers: inout Transfers,
+    retire: (UnsafePointer<ObjectHeader>) -> Void,
+    notify: (UnsafePointer<ObjectHeader>) -> Void
+  ) {
+    switch end {
+    case .a:
+      toA.closeReceiver(transfers: &transfers, retire: retire)
+      toB.closeSender()
+    case .b:
+      toB.closeReceiver(transfers: &transfers, retire: retire)
       toA.closeSender()
     }
     refresh(notify)

@@ -157,6 +157,8 @@ final class TimerTests: XCTestCase {
     let port = f.installPort()
     XCTAssertEqual(f.invoke(&calls, TarwinCall.timerSet, [timer, 1100, 0, 0, port, 1]).status, 0)
     XCTAssertEqual(f.invoke(&calls, TarwinCall.timerCancel, [timer]).first, 1)
+    XCTAssertEqual(f.wakes.map(\.0), [f.portKoid])
+    XCTAssertEqual(f.wakes.map(\.1), [1])
     guard let cancelled = f.take() else { return XCTFail() }
     XCTAssertEqual(cancelled.error, 26)
     XCTAssertEqual(cancelled.key, 1)
@@ -167,6 +169,8 @@ final class TimerTests: XCTestCase {
     // Re-arming cancels the pending arming with its own Cancelled completion.
     XCTAssertEqual(f.invoke(&calls, TarwinCall.timerSet, [timer, 1100, 0, 0, port, 7]).status, 0)
     XCTAssertEqual(f.invoke(&calls, TarwinCall.timerSet, [timer, 1200, 0, 0, port, 8]).status, 0)
+    XCTAssertEqual(f.wakes.map(\.0), [f.portKoid, f.portKoid])
+    XCTAssertEqual(f.wakes.map(\.1), [1, 1])
     guard let replaced = f.take() else { return XCTFail() }
     XCTAssertEqual(replaced.error, 26)
     XCTAssertEqual(replaced.key, 7)

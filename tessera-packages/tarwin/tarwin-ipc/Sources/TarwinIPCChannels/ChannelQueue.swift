@@ -1,9 +1,27 @@
 import TarwinIPC
 import TarwinObject
 
+/// Copy-only compatibility caller for the original read/close entry points.
+/// It never captures; encountering a copy-on-write message is a composition
+/// invariant failure because that queue must be drained through its owner.
+private struct NoChannelPageTransfers: ChannelPageTransfers {
+  var pageSize: UInt64 { 0 }
+  func captureCopyOnWrite(address: UInt64, byteCount: Int) -> UInt64? { nil }
+  func readCopyOnWrite(
+    _ token: UInt64, byteCount: Int, into output: UnsafeMutableRawBufferPointer
+  ) -> Bool { false }
+  func releaseCopyOnWrite(_ token: UInt64) {
+    preconditionFailure("copy-on-write channel message without its transfer owner")
+  }
+}
+
 public enum ChannelStatus: Equatable {
   case ok, shouldWait, peerClosed, outOfRange, invalidHandle, accessDenied, handleLimit
   case bufferTooSmall(bytes: Int, handles: Int)
+  /// The memory manager could not capture or read a copy-on-write payload.
+  /// This is not a user wire error; composition maps it to its internal
+  /// fault path after keeping the message and handle ownership exact.
+  case transferFailed
 }
 
 public struct ChannelSize: Equatable {
@@ -25,7 +43,11 @@ public struct ChannelQueue: ~Copyable {
   private let lengths: UnsafeMutableBufferPointer<ChannelSize>
   private let payload: UnsafeMutableRawBufferPointer
   private let grants: UnsafeMutableBufferPointer<ObjectGrant>
-  private var first = 0, readOffset = 0
+  private let transferSlots: UnsafeMutableBufferPointer<UInt64>?
+  private var first = 0, readOffset = 0, storedBytes = 0
+  /// Logical payload bytes queued in both copied and copy-on-write messages.
+  /// This is the backpressure accounting required by LibTessera's channel
+  /// byte quota; `storedBytes` is only the circular kernel-copy occupancy.
   public private(set) var count = 0, usedBytes = 0
   public private(set) var senderClosed = false, receiverClosed = false
 
@@ -34,15 +56,19 @@ public struct ChannelQueue: ~Copyable {
   /// releasing any storage. Smaller channel quotas may be supplied by the job.
   public init?(
     lengths: UnsafeMutableBufferPointer<ChannelSize>,
-    bytes: UnsafeMutableRawBufferPointer, grants: UnsafeMutableBufferPointer<ObjectGrant>
+    bytes: UnsafeMutableRawBufferPointer, grants: UnsafeMutableBufferPointer<ObjectGrant>,
+    transfers: UnsafeMutableBufferPointer<UInt64>? = nil
   ) {
     guard (1...Self.maxMessages).contains(lengths.count), (1...Self.maxBytes).contains(bytes.count),
       grants.count == lengths.count * 64, lengths.baseAddress != nil, bytes.baseAddress != nil,
-      grants.baseAddress != nil
+      grants.baseAddress != nil,
+      transfers == nil
+        || (transfers!.count == lengths.count && transfers!.baseAddress != nil)
     else { return nil }
     self.lengths = lengths
     self.payload = bytes
     self.grants = grants
+    transferSlots = transfers
   }
 
   public var readable: Bool { count != 0 && !receiverClosed }
@@ -116,7 +142,7 @@ public struct ChannelQueue: ~Copyable {
     }
     guard status == .ok else { return status }
     if bytes.count != 0 {
-      let at = (readOffset + usedBytes) % payload.count
+      let at = (readOffset + storedBytes) % payload.count
       let leading = min(bytes.count, payload.count - at)
       (payload.baseAddress! + at).copyMemory(from: bytes.baseAddress!, byteCount: leading)
       if leading != bytes.count {
@@ -126,7 +152,79 @@ public struct ChannelQueue: ~Copyable {
     }
     lengths[slot].bytes = bytes.count
     lengths[slot].handles = n
+    transferSlots?[slot] = 0
+    storedBytes += bytes.count
     usedBytes += bytes.count
+    count += 1
+    return .ok
+  }
+
+  /// Write one large page-aligned payload through the memory manager's
+  /// copy-on-write snapshot boundary. The logical byte quota still applies,
+  /// but no payload bytes enter the circular kernel-copy buffer. As with an
+  /// ordinary write, transferable handles are consumed even when the write
+  /// fails; AccessDenied or an invalid handle list is preflighted before any
+  /// handle moves.
+  public mutating func writeCopyOnWrite<Transfers: ChannelPageTransfers>(
+    address: UInt64, byteCount: Int, names: UnsafeBufferPointer<UInt64>,
+    transfers: inout Transfers, from table: inout HandleTable,
+    invalidate: (UInt64) -> Void,
+    retire: (UnsafePointer<ObjectHeader>) -> Void
+  ) -> ChannelStatus {
+    guard names.count <= 64 else { return .outOfRange }
+    var status: ChannelStatus
+    if !channelCopyOnWriteEligible(
+      address: address, byteCount: byteCount, pageSize: transfers.pageSize)
+      || !channelMessageFits(UInt64(byteCount), UInt64(names.count))
+    {
+      status = .outOfRange
+    } else if senderClosed || receiverClosed {
+      status = .peerClosed
+    } else if !writable || byteCount > payload.count - usedBytes {
+      status = .shouldWait
+    } else {
+      status = .ok
+    }
+    if status == .ok && transferSlots == nil { status = .transferFailed }
+    let slot = (first + count) % lengths.count
+    var token: UInt64 = 0
+    if status == .ok {
+      if let captured = transfers.captureCopyOnWrite(address: address, byteCount: byteCount),
+        captured != 0
+      {
+        token = captured
+      } else {
+        status = .transferFailed
+      }
+    }
+    var n = 0
+    let result = table.moveForChannel(names, invalidate: invalidate) { (g: consuming ObjectGrant) in
+      if status == .ok {
+        (grants.baseAddress! + slot * 64 + n).initialize(to: g)
+        n += 1
+      } else {
+        g.drop(retire: retire)
+      }
+    }
+    var moveAllowed = false
+    switch result {
+    case .allowed: moveAllowed = true
+    default: break
+    }
+    if token != 0, status != .ok || !moveAllowed {
+      transfers.releaseCopyOnWrite(token)
+      token = 0
+    }
+    switch result {
+    case .accessDenied: return .accessDenied
+    case .invalidHandle, .wrongType: return .invalidHandle
+    case .allowed: break
+    }
+    guard status == .ok else { return status }
+    lengths[slot].bytes = byteCount
+    lengths[slot].handles = n
+    transferSlots?[slot] = token
+    usedBytes += byteCount
     count += 1
     return .ok
   }
@@ -136,6 +234,19 @@ public struct ChannelQueue: ~Copyable {
     names: UnsafeMutableBufferPointer<UInt64>, to table: inout HandleTable,
     size: inout ChannelSize
   ) -> ChannelStatus {
+    var none = NoChannelPageTransfers()
+    return read(into: bytes, names: names, to: &table, size: &size, transfers: &none)
+  }
+
+  /// Dequeue one message. A copy-on-write payload is read before its handles
+  /// are installed so a snapshot failure cannot strand those handles in the
+  /// receiver. Correct composition pins both output memory and the snapshot,
+  /// making that failure an invariant violation rather than a user race.
+  public mutating func read<Transfers: ChannelPageTransfers>(
+    into bytes: UnsafeMutableRawBufferPointer,
+    names: UnsafeMutableBufferPointer<UInt64>, to table: inout HandleTable,
+    size: inout ChannelSize, transfers: inout Transfers
+  ) -> ChannelStatus {
     size = ChannelSize()
     guard let next = nextSize else {
       return senderClosed || receiverClosed ? .peerClosed : .shouldWait
@@ -144,6 +255,19 @@ public struct ChannelQueue: ~Copyable {
       return .bufferTooSmall(bytes: next.bytes, handles: next.handles)
     }
     guard table.freeCount >= next.handles else { return .handleLimit }
+    let token = transferSlots?[first] ?? 0
+    if next.bytes != 0 {
+      if token == 0 {
+        let leading = min(next.bytes, payload.count - readOffset)
+        bytes.baseAddress!.copyMemory(from: payload.baseAddress! + readOffset, byteCount: leading)
+        if leading != next.bytes {
+          (bytes.baseAddress! + leading).copyMemory(
+            from: payload.baseAddress!, byteCount: next.bytes - leading)
+        }
+      } else if !transfers.readCopyOnWrite(token, byteCount: next.bytes, into: bytes) {
+        return .transferFailed
+      }
+    }
     for i in 0..<next.handles {
       let g = (grants.baseAddress! + first * 64 + i).move()
       switch table.installMoved(g) {
@@ -151,13 +275,8 @@ public struct ChannelQueue: ~Copyable {
       case .limit: preconditionFailure("handle table lock or free count invariant violated")
       }
     }
-    if next.bytes != 0 {
-      let leading = min(next.bytes, payload.count - readOffset)
-      bytes.baseAddress!.copyMemory(from: payload.baseAddress! + readOffset, byteCount: leading)
-      if leading != next.bytes {
-        (bytes.baseAddress! + leading).copyMemory(
-          from: payload.baseAddress!, byteCount: next.bytes - leading)
-      }
+    if token != 0 {
+      transfers.releaseCopyOnWrite(token)
     }
     size = next
     pop()
@@ -167,7 +286,10 @@ public struct ChannelQueue: ~Copyable {
   private mutating func pop() {
     let n = lengths[first].bytes
     usedBytes -= n
-    readOffset = (readOffset + n) % payload.count
+    if (transferSlots?[first] ?? 0) == 0 {
+      storedBytes -= n
+      readOffset = (readOffset + n) % payload.count
+    }
     first = (first + 1) % lengths.count
     count -= 1
   }
@@ -176,8 +298,20 @@ public struct ChannelQueue: ~Copyable {
   public mutating func closeSender() { senderClosed = true }
 
   public mutating func closeReceiver(retire: (UnsafePointer<ObjectHeader>) -> Void) {
+    var none = NoChannelPageTransfers()
+    closeReceiver(transfers: &none, retire: retire)
+  }
+
+  /// Destroy every unread message. Copy-on-write captures are released with
+  /// the same exactly-once ownership as a successful read.
+  public mutating func closeReceiver<Transfers: ChannelPageTransfers>(
+    transfers: inout Transfers, retire: (UnsafePointer<ObjectHeader>) -> Void
+  ) {
     receiverClosed = true
     while count != 0 {
+      if let token = transferSlots?[first], token != 0 {
+        transfers.releaseCopyOnWrite(token)
+      }
       for i in 0..<lengths[first].handles {
         (grants.baseAddress! + first * 64 + i).move().drop(retire: retire)
       }

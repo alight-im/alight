@@ -1,0 +1,44 @@
+/// Boundary supplied by the memory manager for large channel payloads.
+///
+/// A capture is a copy-on-write snapshot of the user pages containing
+/// `[address, address + byteCount)`. The implementation pins or otherwise
+/// retains that snapshot until exactly one release of the returned nonzero
+/// token. Later writes by the sender must copy unshared pages rather than
+/// mutate the snapshot. Tokens are kernel-private integers; user code never
+/// sees them. Read/write methods are called only under the channel owner's
+/// locks and must not re-enter the channel.
+public protocol ChannelPageTransfers {
+  /// Base page size of the address space whose pages are being captured.
+  var pageSize: UInt64 { get }
+
+  /// Capture exactly `byteCount` bytes beginning at the page-aligned user
+  /// address. The final page may hold trailing bytes outside the message;
+  /// those bytes are never exposed by `readCopyOnWrite`.
+  mutating func captureCopyOnWrite(address: UInt64, byteCount: Int) -> UInt64?
+
+  /// Copy exactly `byteCount` bytes from the front of the captured message
+  /// into the already pinned output. Output may be larger than the message.
+  /// A false return means the snapshot or output pin invariant was broken;
+  /// the channel leaves the message queued.
+  mutating func readCopyOnWrite(
+    _ token: UInt64, byteCount: Int,
+    into output: UnsafeMutableRawBufferPointer
+  ) -> Bool
+
+  /// Release one capture exactly once. This runs after the message was read
+  /// or while its receiver is being destroyed.
+  mutating func releaseCopyOnWrite(_ token: UInt64)
+}
+
+/// Tarwin §16.1's large-message fast path. The size threshold is fixed by
+/// the IPC contract; the alignment quantum is the caller's architecture page
+/// size. Only the start address has to be aligned: the final page may be
+/// partial and remains private to the copy-on-write snapshot.
+public func channelCopyOnWriteEligible(
+  address: UInt64, byteCount: Int, pageSize: UInt64
+) -> Bool {
+  guard byteCount >= 16 * 1024, byteCount <= 65_536, pageSize != 0,
+    pageSize & (pageSize - 1) == 0, address != 0
+  else { return false }
+  return address & (pageSize - 1) == 0
+}

@@ -85,6 +85,9 @@ public struct DirectServiceCall<CPU: DirectSwitchCPU & ~Copyable>: ~Copyable {
       server: loan.receiver.thread, state: .serving)
   }
   public var state: ServiceState { call.state }
+  public var transaction: UInt64 { call.transaction }
+  public var deadline: UInt64 { call.deadline }
+  public var server: UInt64 { call.server }
 
   public mutating func reply(
     transaction: UInt64, channel: borrowing ChannelPair, now: UInt64, cpu: inout CPU,
