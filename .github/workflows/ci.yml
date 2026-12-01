@@ -44,10 +44,10 @@ name: CI
 #   read as green. Matrix fan-out is bounded so one uncancelled burst cannot
 #   occupy every public runner at once; the bound only orders legs, never
 #   omits or abandons one. Release binary matrices are grouped by package
-#   and architecture: a package with several executables pays one container,
-#   checkout and incremental release compile rather than one per product,
-#   while the upload fanout still publishes one `<product>-linux-<arch>`
-#   artifact per product.
+#   and architecture in chunks that fit the fixed upload fanout: a package
+#   with several executables pays one container, checkout and incremental
+#   release compile per chunk rather than one per product, while the upload
+#   fanout still publishes one `<product>-linux-<arch>` artifact per product.
 # - SwiftPM caches are keyed with the toolchain's own version fingerprint
 #   (`swift:` image tags are mutable) and split per purpose, so a debug
 #   build never restores release objects or vice versa and a container
@@ -1271,23 +1271,38 @@ jobs:
                       products[key] = list
                   }
               }
-              return order.compactMap { key in
-                  guard var entry = grouped[key], let list = products[key]
-                  else { return nil }
-                  // Five covers the largest registered Linux product set. Refuse
-                  // a larger one rather than silently building a product whose
-                  // artifact has no upload step below; widening the upload fanout
-                  // is a deliberate workflow edit.
-                  if list.count > 5 {
-                      let package = (entry["path"] as? String) ?? "package"
-                      fatalError("\(package) has \(list.count) Linux products; grouped upload supports at most 5")
+              var result: [[String: Any]] = []
+              for key in order {
+                  guard let base = grouped[key], let list = products[key]
+                  else { continue }
+                  // Workflow steps cannot be generated dynamically, so the
+                  // upload fanout below has a fixed width. Chunk a larger
+                  // product set into another matrix row instead of refusing
+                  // it: each chunk fits the upload slots, and every chunk
+                  // uses the package's shared cache namespace so green chunks
+                  // leave object trees later validation can reuse.
+                  let batchCount = (list.count + 4) / 5
+                  for start in stride(from: 0, to: list.count, by: 5) {
+                      let end = min(start + 5, list.count)
+                      let batch = Array(list[start..<end])
+                      let batchNumber = start / 5 + 1
+                      var entry = base
+                      entry["products"] = batch.joined(separator: " ")
+                      entry["batch"] = batchNumber
+                      if batchCount == 1 {
+                          entry["batchLabel"] = ""
+                      } else {
+                          entry["batchLabel"] =
+                              " batch \(batchNumber) of \(batchCount)"
+                      }
+                      for index in 0..<5 {
+                          entry["product\(index + 1)"] =
+                              index < batch.count ? batch[index] : ""
+                      }
+                      result.append(entry)
                   }
-                  entry["products"] = list.joined(separator: " ")
-                  for index in 0..<5 {
-                      entry["product\(index + 1)"] = index < list.count ? list[index] : ""
-                  }
-                  return entry
               }
+              return result
           }
 
           let inputs: [(name: String, entries: [[String: Any]])] = [
@@ -1551,7 +1566,7 @@ jobs:
           key: v2-build-linux-${{ matrix.pkg.arch }}-${{ matrix.pkg.slug }}-${{ steps.toolchain.outputs.fingerprint }}-${{ matrix.pkg.cacheKey }}-${{ github.run_id }}-${{ github.run_attempt }}
 
   binaries-linux:
-    name: ${{ matrix.bin.name }} binaries (Linux ${{ matrix.bin.arch }})
+    name: ${{ matrix.bin.name }} binaries (Linux ${{ matrix.bin.arch }}${{ matrix.bin.batchLabel }})
     needs: detect
     if: needs.detect.result == 'success' && needs.detect.outputs.binaries-linux != '[]'
     runs-on: ${{ matrix.bin.runner }}
@@ -1583,7 +1598,7 @@ jobs:
         continue-on-error: true
         with:
           path: ${{ matrix.bin.path }}/.build
-          key: v2-release-linux-${{ matrix.bin.arch }}-${{ matrix.bin.slug }}-${{ steps.toolchain.outputs.fingerprint }}-${{ matrix.bin.cacheKey }}-${{ github.run_id }}-${{ github.run_attempt }}
+          key: v2-release-linux-${{ matrix.bin.arch }}-${{ matrix.bin.slug }}-${{ steps.toolchain.outputs.fingerprint }}-${{ matrix.bin.cacheKey }}-${{ github.run_id }}-${{ github.run_attempt }}-batch-${{ matrix.bin.batch }}
           restore-keys: |
             v2-release-linux-${{ matrix.bin.arch }}-${{ matrix.bin.slug }}-${{ steps.toolchain.outputs.fingerprint }}-${{ matrix.bin.cacheKey }}-
             v2-release-linux-${{ matrix.bin.arch }}-${{ matrix.bin.slug }}-${{ steps.toolchain.outputs.fingerprint }}-
@@ -1700,7 +1715,7 @@ jobs:
         continue-on-error: true
         with:
           path: ${{ matrix.bin.path }}/.build
-          key: v2-release-linux-${{ matrix.bin.arch }}-${{ matrix.bin.slug }}-${{ steps.toolchain.outputs.fingerprint }}-${{ matrix.bin.cacheKey }}-${{ github.run_id }}-${{ github.run_attempt }}
+          key: v2-release-linux-${{ matrix.bin.arch }}-${{ matrix.bin.slug }}-${{ steps.toolchain.outputs.fingerprint }}-${{ matrix.bin.cacheKey }}-${{ github.run_id }}-${{ github.run_attempt }}-batch-${{ matrix.bin.batch }}
       # Artifact upload is retried once after a backoff: the upload crosses
       # the network twice the build never does, and a transient outage here
       # would otherwise red-mark a leg whose compile and validation both
