@@ -556,6 +556,11 @@ fi
 # kernel-profile gates above.
 run_embedded_script "$root/drivers/tvgpu/check-embedded.sh" aarch64-none-none-elf x86_64-unknown-none-elf riscv64-none-none-eabi
 run_embedded_script "$root/tarwin-block/tests/BlockProfile/check.sh" aarch64-none-none-elf x86_64-unknown-none-elf riscv64-none-none-eabi
+# The block QoS enforcement module compiles against the real IPC, device
+# completion, block wire and block modules the same way: object-only
+# no-allocation compile evidence for every kernel target, so it gates on
+# all three embedded targets like the block scheduler profile beside it.
+run_embedded_script "$root/tarwin-block/qos/Tests/check-embedded.sh" aarch64-none-none-elf x86_64-unknown-none-elf riscv64-none-none-eabi
 
 # The native LibTessera embedded compile proves the library a native Tarwin
 # program links is no-allocation Embedded Swift on every kernel target:
@@ -1073,6 +1078,19 @@ run_embedded_script "$root/trfs/tests/EarlyRootProfile/check.sh" aarch64-none-no
 run_embedded_script "$root/trfs/tests/KeysProfile/check.sh" aarch64-none-none-elf x86_64-unknown-none-elf riscv64-none-none-eabi
 run_embedded_script "$root/trfs/tests/XtsProfile/check.sh" aarch64-none-none-elf x86_64-unknown-none-elf riscv64-none-none-eabi
 run_embedded_script "$root/trfs/tests/BlockVolumeProfile/check.sh" aarch64-none-none-elf x86_64-unknown-none-elf riscv64-none-none-eabi
+# The crash-consistency journal substrate and the TRFSKernel module that
+# joins TRFS to the kernel compile as freestanding Embedded Swift with heap
+# allocation disabled for every kernel target, the kernel-side modules they
+# join compiled the same way beneath them. Both are object-only evidence of
+# the same family as the profile gates above; every compile inside them
+# runs under nice on the shared machine, so the pair gates on nice once,
+# exactly as the kernel-composition module gates do.
+if have nice; then
+    run_embedded_script "$root/trfs/journal/check-embedded.sh" aarch64-none-none-elf x86_64-unknown-none-elf riscv64-none-none-eabi
+    run_embedded_script "$root/trfs/kernel/check-embedded.sh" aarch64-none-none-elf x86_64-unknown-none-elf riscv64-none-none-eabi
+else
+    echo "TRFS journal and kernel embedded gates: not run on this host (nice is not on PATH)" >&2
+fi
 run_script "$root/trfs/tests/GuestIO/check.sh"
 
 # The TRFS guest boots are boot integration evidence beside the read-only
@@ -1513,6 +1531,18 @@ if [ -n "$firmware_probe_archs" ]; then
     fi
 else
     echo "firmware interop probes (FirmwareProbe, ExecutionProbe, FirmwarePCI) and the virtio guest controller probe: not run on this host (EMBEDDED_SWIFTC, QEMU_FIRMWARE edk2 images or per-ISA QEMU is missing)" >&2
+fi
+
+# The UEFI platform stand-in's device-tree check is host integration
+# evidence of the boot chain's machine description: it compiles the
+# stand-in's DeviceTree.swift with the host compiler, builds the tree of a
+# synthetic machine and validates its structure and contents. It needs only
+# the host swiftc and python3, both machine-local harness equipment detected
+# here rather than failed on.
+if have swiftc && have python3; then
+    run_script "$root/tarboot/uefi/qemu/platform/check-tree.sh"
+else
+    echo "platform stand-in device-tree check: not run on this host (swiftc or python3 is not on PATH)" >&2
 fi
 
 # tarboot's x64 and rv64 transfer probes boot tarboot's real UEFI application
