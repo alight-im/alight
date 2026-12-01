@@ -110,20 +110,16 @@ final class ArmImageBindingInstallationTests: XCTestCase {
                                 coverage: coverageBuffer, output: outputBuffer)
                               guard let placement = placementOverride ?? testImagePlacement(
                                 machine: ElfMachine.aarch64, span: memoryBytes.count, alignment: 16_384),
-                                let registration = installArmImageWithBindings(
+                                let tables = installArmImageWithBindings(
                                   image, directory: directory, file: fileBytes, section: sectionBytes,
                                   memory: memoryBytes, placement: placement,
                                   importAddresses: importBuffer, runtimeBindings: runtimeBuffer,
                                   trustedFeatures: trustedBytes, tls: reservation,
-                                  initializerContext: .processMainThread,
                                   scratch: scratchBytes, rollback: rollbackBytes,
                                   protection: protection, signer: &signer, provider: &provider)
                               else { return false }
                               XCTAssertEqual(Array(outputBuffer), [11, 9])
-                              return registration.exceptionTables.trap?.count == 0
-                                && registration.exceptionTables.unwindIndex != nil
-                                && registration.initializers.count == 0
-                                && registration.initializers.context == .processMainThread
+                              return tables.trap?.count == 0 && tables.unwindIndex != nil
                             }
                           }
                         }

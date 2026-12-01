@@ -1,5 +1,3 @@
-import TarwinSecurity
-
 /// Installation kind established independently by boot measurement and enrollment.
 public enum LoaderInstallationKind {
   case certified
@@ -91,8 +89,7 @@ public func inspectSigningCandidateForExecution(
   authorizedEntitlements: UnsafeRawBufferPointer,
   currentTrain: LoaderTrainVersion, signerClass: LoaderSignerClass,
   signerContext: LoaderSignerContext,
-  finalizationEvidence: LoaderFinalizationEvidence?, revocations: RevocationList,
-  scratch: UnsafeMutableBufferPointer<BlakeCv>
+  finalizationEvidence: LoaderFinalizationEvidence?, scratch: UnsafeMutableBufferPointer<BlakeCv>
 ) -> InspectedImage? {
   guard
     let image = inspectSigningCandidateForCPU(
@@ -103,9 +100,6 @@ public func inspectSigningCandidateForExecution(
       currentTrain: currentTrain, scratch: scratch),
     let profile = image.notes.profile, profile.lowerBound >= 0,
     profile.upperBound <= bytes.count, profile.count == 2
-  else { return nil }
-  guard let buildID = image.notes.buildID,
-    !nativeImageBuildIdentifierRevoked(bytes, note: buildID, revocations: revocations)
   else { return nil }
   var validatedFinalization = false
   if let note = image.notes.finalizer, let evidence = finalizationEvidence {

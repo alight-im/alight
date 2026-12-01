@@ -16,6 +16,7 @@ public struct NativeExecutableSegment {
     let h = programHeader
     let headers = image.programHeaders
     guard file.count >= 64, headers.lowerBound >= 0, headers.upperBound <= file.count,
+      relocationExtent(file.baseAddress, file.count) != nil,
       h >= headers.lowerBound, h <= headers.upperBound - 56, (h - headers.lowerBound) % 56 == 0,
       let id = image.notes.buildID, id.lowerBound >= 0, id.upperBound <= file.count, id.count == 32,
       file.count > 3373, index.canonicalSize == UInt64(file.count - 3373)

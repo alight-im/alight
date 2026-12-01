@@ -95,17 +95,21 @@ final class Stage1Tests: XCTestCase {
                           let contract = EarlyRIDLContract(
                             uuid: u, symbol: n, textSHA256: d, typeTag: type)
                           if publicContract {
-                            return authorizeQEMUStage1(
-                              archive: ar, signature: sig, enrollment: e, systemEnrollment: k,
-                              policy: policy, contract: contract, hashes: h, polynomials: w,
-                              message: m) != nil
+                            return withChainWork { cw in
+                              authorizeQEMUStage1(
+                                archive: ar, signature: sig, enrollment: e, systemEnrollment: k,
+                                policy: policy, contract: contract, hashes: h, polynomials: w,
+                                message: m, chainWork: cw) != nil
+                            }
                           }
                           guard
-                            let r = verifyStage1(
-                              archive: ar, signature: sig, enrollment: e,
-                              systemEnrollment: k, policy: policy, initEntryTag: entry,
-                              contract: contract,
-                              hashes: h, polynomials: w, message: m)
+                            let r = withChainWork({ cw in
+                              verifyStage1(
+                                archive: ar, signature: sig, enrollment: e,
+                                systemEnrollment: k, policy: policy, initEntryTag: entry,
+                                contract: contract,
+                                hashes: h, polynomials: w, message: m, chainWork: cw)
+                            })
                           else { return false }
                           XCTAssertEqual(
                             r.process.bytes.baseAddress,

@@ -266,13 +266,12 @@ public func installPlainImageWithBindings<P: CPUFeatureByteProvider>(
   importAddresses: UnsafeBufferPointer<UInt64>,
   runtimeBindings: UnsafeBufferPointer<ResolvedRuntimeBinding>,
   trustedFeatures: UnsafeRawBufferPointer, tls: ImageTLSReservation,
-  initializerContext: ImageInitializerContext,
   dispatchScratch: UnsafeMutableRawBufferPointer,
   featureScratch: UnsafeMutableRawBufferPointer,
   rollback: UnsafeMutableRawBufferPointer,
   protection: ImageProtectionPlanBuffers,
   provider: inout P
-) -> ImageLoadRegistration? {
+) -> ImageExceptionTables? {
   let imageBase = placement.range.lowerBound
   guard imagePlacementReservationMatches(
     placement, image: image, file: file, machine: machine, reservationBytes: memory.count),
@@ -294,8 +293,6 @@ public func installPlainImageWithBindings<P: CPUFeatureByteProvider>(
       coverage: protection.coverage, output: protection.output),
     let tables = inspectImageExceptionTables(image, file: file, machine: machine),
     tables.trap != nil, tables.unwindIndex != nil,
-    let initializers = inspectImageInitializers(
-      image, file: file, machine: machine, context: initializerContext),
     installImageSegments(image, file: file, memory: memory),
     applyPlainImageBindings(
       image, directory: directory, file: file, section: section, memory: memory,
@@ -304,5 +301,5 @@ public func installPlainImageWithBindings<P: CPUFeatureByteProvider>(
       tlsBlockOffset: tls.blockOffset, dispatchScratch: dispatchScratch,
       featureScratch: featureScratch, rollback: rollback, provider: &provider)
   else { return nil }
-  return ImageLoadRegistration(exceptionTables: tables, initializers: initializers)
+  return tables
 }
