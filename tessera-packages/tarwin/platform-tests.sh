@@ -703,6 +703,11 @@ run_embedded_probe qemu-system-x86_64 "$root/tarwin-arch-x64/tests/ShootdownProb
 # IRQ4 wire to an IDT vector, delivery is taken through the production frame
 # path and the mask, unmask and edge evidence boot on QEMU's q35 machine.
 run_embedded_probe qemu-system-x86_64 "$root/tarwin-arch-x64/tests/WiredInterruptProbe/run.sh" x86_64-unknown-none-elf
+# The remapped-interrupt probe boots the same production x64 entry path with
+# VT-d interrupt remapping enabled: the IRTA/GCMD/GSTS cold start publishes a
+# remappable IOAPIC route, COM1's edge reaches the IRTE vector and x2APIC
+# destination, and the mask edge evidence executes on QEMU's q35 machine.
+run_embedded_probe qemu-system-x86_64 "$root/tarwin-arch-x64/tests/RemappedInterruptProbe/run.sh" x86_64-unknown-none-elf
 run_embedded_probe qemu-system-x86_64 "$root/tarwin-arch-x64/tests/MachineCheckProbe/run.sh" x86_64-unknown-none-elf
 run_probe qemu-system-x86_64 "$root/tarwin-arch-x64/tests/ContextSwitchProbe/run.sh"
 # The exact-vector context switch probe beside the portable context-switch
