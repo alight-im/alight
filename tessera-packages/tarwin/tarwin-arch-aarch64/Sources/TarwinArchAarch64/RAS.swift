@@ -112,23 +112,19 @@ public struct ArmRASErrorStatus: Equatable, Sendable {
   @_semantics("tarwin.context.any")
   public func acknowledgmentValue() -> UInt64 {
     var value: UInt64 = 0
-    @_semantics("tarwin.context.any")
-    func setBit(_ index: UInt8, when condition: Bool) {
-      if condition { value |= UInt64(1) << index }
-    }
-    setBit(31, when: addressValid)
-    setBit(30, when: valid)
-    setBit(29, when: uncorrected)
-    setBit(28, when: errorReported)
-    setBit(27, when: overflow)
-    setBit(26, when: miscellaneousValid)
+    if addressValid { value |= UInt64(1) << 31 }
+    if valid { value |= UInt64(1) << 30 }
+    if uncorrected { value |= UInt64(1) << 29 }
+    if errorReported { value |= UInt64(1) << 28 }
+    if overflow { value |= UInt64(1) << 27 }
+    if miscellaneousValid { value |= UInt64(1) << 26 }
     if corrected != .none { value |= UInt64(3) << 24 }
-    setBit(23, when: deferred)
-    setBit(22, when: poison)
+    if deferred { value |= UInt64(1) << 23 }
+    if poison { value |= UInt64(1) << 22 }
     if uncorrected { value |= UInt64(3) << 20 }
-    setBit(19, when: critical)
-    setBit(18, when: resetValid)
-    setBit(17, when: resetValid2)
+    if critical { value |= UInt64(1) << 19 }
+    if resetValid { value |= UInt64(1) << 18 }
+    if resetValid2 { value |= UInt64(1) << 17 }
     return value
   }
 }
