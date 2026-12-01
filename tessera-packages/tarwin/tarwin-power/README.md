@@ -251,19 +251,19 @@ check-embedded.sh` compiles each port for its target as non-allocating
 Embedded Swift. HLT and port reads themselves are the architecture package's
 `x64HaltWait` and `x64PortWait` (PW-124), so the exception entry recognizes
 the waits the governor uses; `sh
-tests/HaltIdleProbe/run.sh` boots a small kernel on QEMU that enters HLT and
+Tests/HaltIdleProbe/run.sh` boots a small kernel on QEMU that enters HLT and
 port reads through `X64HaltIdlePort` and the idle entry path, emulated and
 under hardware virtualization. The probe needs a swift.org toolchain's
 Embedded Swift compiler: `EMBEDDED_SWIFTC` (or `SWIFTC`) names it when the
 `swiftc` on `PATH` is Xcode's, and `EMBEDDED_CLANG` and `EMBEDDED_LLD`
 override the compiler's sibling tools. QEMU has no processor-control port
 that stops its CPU, so the probe shows everything around such a read and not
-the stop itself. `sh tests/Rv64IdleProbe/run.sh` boots a small rv64 kernel
+the stop itself. `sh Tests/Rv64IdleProbe/run.sh` boots a small rv64 kernel
 on QEMU that enters WFI and SBI `hart_suspend` through `RvIdlePort`; its
 firmware stand-in really discards the hart in a non-retentive state, so the
 probe proves admission, firmware-error rejection, context loss and register
 restoration on the port the kernel uses. `sh
-tests/Aarch64IdleProbe/run.sh` does the same for WFI and PSCI `CPU_SUSPEND`
+Tests/Aarch64IdleProbe/run.sh` does the same for WFI and PSCI `CPU_SUSPEND`
 through `ArmIdlePort`: its EL3 stand-in really discards the CPU for a
 power-down state, proving admission, reserved-parameter rejection,
 firmware-error rejection, context loss and register restoration on the port
