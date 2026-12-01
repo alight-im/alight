@@ -421,6 +421,9 @@ import Testing
     Issue.record("an unknown event was not passed through")
     return
   }
+  // Unknown ordinals pass through only whole wire-format messages; their
+  // opacity is not a licence for a nonaligned final byte count.
+  refused { _ = try decode(future + [0]) }
   var request = [UInt8](repeating: 0, count: 64)
   let length = try request.withUnsafeMutableBytes {
     try SystemProtocol.encodeAckLifecycle(sequence: 12, into: $0)

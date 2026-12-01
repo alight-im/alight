@@ -350,7 +350,9 @@ public enum SystemEvent {
     throws(TesseraError)
   {
     var d = try MessageDecoder(bytes: bytes, handles: handles)
-    guard d.header.flags == .event, d.header.transactionId == 0 else {
+    // Even an opaque or unknown event is a wire-format-v1 message, so its
+    // final padding is part of the bytes and the whole message is aligned.
+    guard bytes.count % 8 == 0, d.header.flags == .event, d.header.transactionId == 0 else {
       throw TesseraError(.invalidArgument)
     }
     func grantId(_ d: inout MessageDecoder) throws(TesseraError) -> GrantId {
