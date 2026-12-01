@@ -1,0 +1,399 @@
+import TarwinMM
+import TarwinMMReclaim
+import TarwinMMVirt
+
+// Volatile-purge backing handoff composition in depth. Volatile discard is
+// object-granular: every backing page of the object — resident frame,
+// compressed block, swap generation or pinned file lease — is about to be
+// destroyed or returned in one survival result, so every published
+// translation of every one of those backing pages must be proven gone first.
+// The unjoined batch proves that through one whole-object revocation port;
+// this composition instead joins each backing page to the virt director's
+// `.purge` backing-transfer machine exactly as compression and swap write-out
+// are joined. Large fan-out on any page costs repeated bounded revocation
+// quanta rather than one unbounded sweep across the object, and a discarded
+// page can never escape the ownership edge that retires its storage.
+//
+// Fixed-capacity discipline is the same as the rest of the coordination
+// surface: the caller pins one backing-identity scratch slot per page of the
+// largest volatile object the composition may meet, exactly as the handoff
+// ledger is provisioned for the largest concurrent backing history. The
+// pre-mutation snapshot of every backing page must survive the atomic discard
+// because the memory owner no longer names storage it has retired, and the
+// finish edge of each page must complete or cancel exactly the transfer whose
+// mutation was attempted.
+
+/// Whether one backing storage class is destroyed or returned by volatile
+/// discard and therefore needs a `.purge` ownership transfer. Hole backing
+/// carries no storage at all: no translation can name it, nothing is handed
+/// to another owner, and the discard only rewrites the memory owner's entry.
+public func virtPurgeStorageNeedsTransfer(_ storage: MemoryBackingIdentity.Storage) -> Bool {
+  switch storage {
+  case .residentFrame, .compressedBlock, .swapSlot, .fileLease:
+    return true
+  case .demandZero, .fileHole:
+    return false
+  }
+}
+
+/// The exact transfer source of one volatile object's backing page: its
+/// coordination identity, the backing kind the ledger itself already proves
+/// or the storage-derived kind a fresh record needs, and the pager lease a
+/// file-lease page carries.
+///
+/// When the ledger already holds a record of this backing the snapshot's kind
+/// is the only correct answer: the record was opened by the fault path with
+/// the mapping's exact private or shared file semantics, which the reclaim
+/// side cannot rederive, and `requestTransfer` refuses a kind that disagrees
+/// with the record. When no record exists there are provably no consumers or
+/// admissions — publication only ever exists inside a record — so the fresh
+/// record is coordination evidence alone and closes at the finish edge
+/// whether the discard completes or is cancelled. Its kind therefore never
+/// constrains a later fault: file leases use the shared-file kind purely as
+/// a storage-derived default, resident frames keep the ownership-derived
+/// resident or copy-on-write distinction, and compressed and swap storage
+/// name their exact kinds.
+private func virtPurgeSource(
+  object: MemoryObjectHandle, page: Int, backing: MemoryBackingIdentity,
+  director: borrowing VirtFaultDirector
+) -> (identity: VirtBackingIdentity, kind: VirtBackingKind, lease: VirtPagerLease?)? {
+  guard virtPurgeStorageNeedsTransfer(backing.storage) else { return nil }
+  let identity = virtBackingIdentity(of: backing, object: object, page: page)
+  guard identity.valid else { return nil }
+  if let existing = director.handoffs.snapshot(of: identity) {
+    var lease: VirtPagerLease? = nil
+    if backing.storage == .fileLease {
+      lease = VirtPagerLease(
+        token: backing.leaseToken, physical: backing.leasePhysical,
+        write: backing.leaseWritable, dirty: backing.leaseDirty)
+    }
+    return (identity, existing.kind, lease)
+  }
+  var lease: VirtPagerLease? = nil
+  let kind: VirtBackingKind
+  switch backing.storage {
+  case .residentFrame:
+    guard backing.frame >= 0 else { return nil }
+    kind = backing.exclusive ? .resident : .copyOnWrite
+  case .compressedBlock:
+    guard backing.compressed != nil else { return nil }
+    kind = .compressed
+  case .swapSlot:
+    guard backing.swapSlot >= 0 else { return nil }
+    kind = .swapped
+  case .fileLease:
+    kind = .fileShared
+    lease = VirtPagerLease(
+      token: backing.leaseToken, physical: backing.leasePhysical,
+      write: backing.leaseWritable, dirty: backing.leaseDirty)
+  case .demandZero, .fileHole:
+    return nil
+  }
+  return (identity, kind, lease)
+}
+
+/// What one bounded purge-revocation step of a single backing page proved.
+/// A step executes at most one director revocation batch. `readyForMutation`
+/// is the only truth the memory mechanism may act on: it means the handoff
+/// ledger itself has entered `readyForMutation` for this backing's purge
+/// transfer.
+public struct VirtPurgeRevocationReport {
+  /// The memory-owner backing snapshot names storage volatile discard
+  /// destroys or returns and can therefore be the source of a purge transfer.
+  public var backingValid = false
+  /// The ledger accepted or continued exactly this purge transfer.
+  public var transferAccepted = false
+  /// Status answered when the transfer was requested or continued.
+  public var initialStatus: VirtTransferStatus? = nil
+  /// The bounded revocation batch executed for this step, when consumers
+  /// remained. Nil means the ledger was already empty and ready.
+  public var batch: VirtTranslationRevocationBatchReport? = nil
+  /// Every consumer of the backing epoch is revoked and volatile discard may
+  /// retire the storage. Anything else means the discard is forbidden for
+  /// this page in this quantum.
+  public var readyForMutation = false
+
+  public init() {}
+}
+
+/// The result of the post-mutation transfer edge of one purged backing page.
+public enum VirtPurgeTransferOutcome: Equatable, Sendable {
+  /// Discard retired the backing and its ownership epoch closed. The release
+  /// is the ledger's exact handoff evidence: a file lease that may now be
+  /// unpinned, or empty proof for anonymous storage.
+  case completed(VirtBackingRelease)
+  /// Discard did not retire this page's backing, so the transfer was
+  /// cancelled and the surviving backing epoch reopened or closed
+  /// unpublished.
+  case cancelled
+  /// The ledger refused the completion or cancellation. Correct serialized
+  /// use cannot produce this after a truthful revocation drain; it is a
+  /// coordination invariant failure and must stop the purge batch.
+  case refused
+  /// The pre-mutation backing snapshot was absent or not discardable storage.
+  case invalidBacking
+}
+
+/// Request or continue purge ownership transfer of one backing page and
+/// execute at most one bounded revocation batch against it. The function
+/// never loops to fan-out size: if 32 consumers are drained and more remain,
+/// `readyForMutation` is false and the caller must refuse the object's
+/// discard in this quantum. Its cursor survives in caller-owned fixed state,
+/// so the next serialized quantum resumes exactly after the nodes this one
+/// had not examined instead of rescanning sharing history.
+///
+/// `invalidate` is the translation owner's CPU or device invalidation port.
+/// It runs inside the caller's memory-owner serialization and must not mutate
+/// the director. The backing snapshot must be the memory owner's pre-revoke
+/// snapshot of the same object page.
+public func executeVirtPurgeRevocation(
+  object: MemoryObjectHandle,
+  page: Int,
+  backing: MemoryBackingIdentity,
+  director: borrowing VirtFaultDirector,
+  cursor: inout VirtTranslationRevocationCursor,
+  invalidate: (VirtShareEntry) -> Bool
+) -> VirtPurgeRevocationReport {
+  var report = VirtPurgeRevocationReport()
+  guard let source = virtPurgeSource(object: object, page: page, backing: backing, director: director)
+  else { return report }
+  report.backingValid = true
+
+  let status = director.beginBackingTransfer(
+    source.identity, kind: source.kind, lease: source.lease, mutation: .purge)
+  report.initialStatus = status
+  switch status {
+  case .ready:
+    report.transferAccepted = true
+    report.readyForMutation = true
+  case .revokeRequired:
+    report.transferAccepted = true
+    let batch = director.executeTranslationRevocationBatch(
+      source.identity, scope: virtBackingMutationRevocationScope(.purge),
+      cursor: &cursor, invalidate: invalidate)
+    report.batch = batch
+    report.readyForMutation = director.handoffs.snapshot(of: source.identity)?.state
+      == .readyForMutation
+  case .invalid, .conflict:
+    break
+  }
+  return report
+}
+
+/// Finish the backing-transfer edge of one purged page. `discarded` is the
+/// memory mechanism's per-page outcome, never the caller's intention: true
+/// completes and closes the backing epoch only after the object entry has
+/// genuinely stopped naming the storage; false cancels the mutation because
+/// the page's backing survived — write-sealed, pinned or otherwise refused
+/// inside the all-or-nothing discard. Cancellation closes the coordination
+/// record when no consumer or in-flight admission names it, so fixed handoff
+/// storage does not accumulate across backing history, while a still-admitted
+/// fault keeps the same open epoch because backing was never replaced.
+public func finishVirtPurgeTransfer(
+  object: MemoryObjectHandle,
+  page: Int,
+  backing: MemoryBackingIdentity?,
+  discarded: Bool,
+  director: borrowing VirtFaultDirector
+) -> VirtPurgeTransferOutcome {
+  guard let backing,
+    let source = virtPurgeSource(object: object, page: page, backing: backing, director: director)
+  else { return .invalidBacking }
+  if discarded {
+    guard let release = director.completeBackingTransfer(source.identity, mutation: .purge)
+    else { return .refused }
+    return .completed(release)
+  }
+  guard director.cancelBackingTransfer(source.identity, mutation: .purge)
+  else { return .refused }
+  _ = director.closeUnpublishedBacking(source.identity)
+  return .cancelled
+}
+
+/// What one bounded virt-joined volatile-purge batch did. Counts are exact
+/// mechanism and coordination outcomes: objects are the unit of selection
+/// because volatile contents survive or are lost as one object, while pages
+/// are the unit the ladder owes.
+public struct VirtVolatilePurgeBatchReport: Equatable, Sendable {
+  /// Indexed volatile objects selected for reclamation.
+  public var objectsAttempted: UInt64 = 0
+  /// Objects whose volatile backing was discarded after every backing page's
+  /// transfer reached `readyForMutation`.
+  public var objectsDiscarded: UInt64 = 0
+  /// Resident, compressed, swapped and file-cache pages whose backing the
+  /// batch released. This may exceed the assignment by less than one object:
+  /// volatile loss is object-granular, and a page range cannot be partly lost
+  /// without violating the object's survival result.
+  public var pagesDiscarded: UInt64 = 0
+  /// Backing pages whose transfer request the ledger refused as invalid or
+  /// conflicting. This is coordination-invariant evidence, never candidate
+  /// failure, and is a batch boundary.
+  public var transferRefusals: UInt64 = 0
+  /// Selected objects whose pinned, sealed or backing state refused discard
+  /// after every page was fully revoked. The object remains volatile and may
+  /// become discardable when that state changes.
+  public var discardRefusals: UInt64 = 0
+  /// Backing-transfer completion or cancellation calls that refused after
+  /// the discard ran: coordination-invariant evidence, never candidate
+  /// failure.
+  public var transferFinishRefusals: UInt64 = 0
+  /// Selected objects whose consumer fan-out did not drain inside this
+  /// quantum. The object is not charged a failure: its revocations are real
+  /// progress the next serialized quantum resumes. Immediate repetition of
+  /// the batch cannot pass over it, so a blocked object ends the batch
+  /// exactly as a refusal does.
+  public var objectsBlocked: UInt64 = 0
+  /// Selected objects whose page count exceeds the caller's backing-scratch
+  /// capacity. Fixed coordination storage sized below the largest volatile
+  /// object is a configuration failure, exactly like handoff-ledger
+  /// exhaustion; the object can never be purged by this composition until
+  /// provisioning matches.
+  public var oversizedObjects: UInt64 = 0
+  /// No indexed volatile object with reclaimable backing remained.
+  public var exhaustedCandidates = false
+  /// Candidates existed, or may still exist, but the batch could not produce
+  /// from the selected head in this pass. Immediate repetition would reselect
+  /// the same evidence rather than reclaim different memory.
+  public var blocked = false
+
+  public init() {}
+}
+
+/// Execute the volatile-purge rung for at most `pages` owed pages with
+/// translation revocation and backing ownership joined through the
+/// virtual-memory director. The candidate walk, stopping discipline and
+/// compressed-pool accounting match the unjoined batch exactly: selection is
+/// tarwin-mm's intrusive volatile class, a successful discard unlinks the
+/// object when its backing is gone, and a refusal or blocked head ends the
+/// batch rather than reselecting the same evidence.
+///
+/// For every selected object the composition runs three exact phases:
+///
+/// 1. a pre-mutation backing snapshot of every page is pinned into the
+///    caller's backing scratch, and every page whose storage the discard
+///    would destroy or retire — resident frames about to be reused,
+///    compressed blocks and swap generations about to be retired, clean file
+///    leases about to return to the pager — has its `.purge` transfer
+///    requested or continued and at most one bounded revocation batch
+///    executed. Hole backing needs none: no translation can name storage
+///    that does not exist. Any page still draining means the object cannot
+///    be discarded in this quantum; the transfers and cursor remain valid
+///    and the batch stops truthfully;
+/// 2. only when every backing page of the object is `readyForMutation` does
+///    tarwin-mm's object-granular volatile discard run, with the compressed
+///    pool and swap ledger present so volatile objects in every backing
+///    state can be reclaimed rather than skipped;
+/// 3. every page's transfer is then finished on its exact pre-mutation
+///    snapshot: a page whose post-discard backing no longer equals the
+///    snapshot genuinely lost its storage and completes, closing the epoch
+///    and releasing any pager lease; a page the all-or-nothing discard
+///    skipped or refused — write-sealed, pinned, or the whole object refused
+///    — cancels, reopening or closing the surviving epoch unpublished.
+///
+/// Compressed-pool accounting is republished as absolute totals after the
+/// batch, exactly as the unjoined executor does.
+// Invariant: backingScratch is the caller's pinned storage for this batch,
+// with at least one slot per page of the largest volatile object the batch
+// may select. It is written only inside the memory owner's serialization of
+// one candidate and reused from the next candidate onwards.
+public func executeVirtVolatilePurgeBatch(
+  space: borrowing MemoryObjectSpace,
+  pages: UInt64,
+  pool: inout CompressedSegment,
+  poolSegment: Int,
+  directory: inout CompressedPoolDirectory,
+  ledger: inout SwapLedger,
+  unpinFilePage: FilePageUnpin?,
+  backingScratch: UnsafeMutableBufferPointer<MemoryBackingIdentity?>,
+  director: borrowing VirtFaultDirector,
+  revocationCursor: inout VirtTranslationRevocationCursor,
+  invalidate: (VirtShareEntry) -> Bool
+) -> VirtVolatilePurgeBatchReport {
+  var report = VirtVolatilePurgeBatchReport()
+  while report.pagesDiscarded < pages {
+    guard let candidate = space.volatileReclaimCandidate() else {
+      report.exhaustedCandidates = true
+      break
+    }
+    report.objectsAttempted += 1
+    guard let info = space.info(candidate) else {
+      // A candidate handle is minted by the object space itself, so a stale
+      // handle here is an object-index invariant failure. It is still a
+      // batch boundary: retrying would select the same head forever.
+      report.discardRefusals += 1
+      report.blocked = true
+      break
+    }
+    guard info.pages <= backingScratch.count else {
+      report.oversizedObjects += 1
+      report.blocked = true
+      break
+    }
+
+    var allReady = true
+    var refused = false
+    for page in 0..<info.pages {
+      let backing = space.backingIdentity(of: candidate, page: page)
+      backingScratch[page] = backing
+      guard let backing, virtPurgeStorageNeedsTransfer(backing.storage) else { continue }
+      let step = executeVirtPurgeRevocation(
+        object: candidate, page: page, backing: backing, director: director,
+        cursor: &revocationCursor, invalidate: invalidate)
+      if step.backingValid, !step.transferAccepted {
+        refused = true
+        break
+      }
+      if !step.readyForMutation { allReady = false }
+    }
+    if refused {
+      report.transferRefusals += 1
+      report.blocked = true
+      break
+    }
+    guard allReady else {
+      report.objectsBlocked += 1
+      report.blocked = true
+      break
+    }
+
+    let discarded = space.discardVolatile(
+      candidate, compressedPool: &pool, swapLedger: &ledger,
+      unpinFilePage: unpinFilePage)
+
+    var finishRefused = false
+    for page in 0..<info.pages {
+      guard let before = backingScratch[page], virtPurgeStorageNeedsTransfer(before.storage)
+      else { continue }
+      let pageDiscarded: Bool
+      if discarded == 0 {
+        pageDiscarded = false
+      } else if let after = space.backingIdentity(of: candidate, page: page) {
+        pageDiscarded = after != before
+      } else {
+        pageDiscarded = true
+      }
+      switch finishVirtPurgeTransfer(
+        object: candidate, page: page, backing: before, discarded: pageDiscarded,
+        director: director)
+      {
+      case .completed, .cancelled:
+        break
+      case .refused, .invalidBacking:
+        report.transferFinishRefusals += 1
+        finishRefused = true
+      }
+    }
+
+    guard discarded != 0 else {
+      report.discardRefusals += 1
+      report.blocked = true
+      break
+    }
+    report.objectsDiscarded += 1
+    report.pagesDiscarded += UInt64(discarded)
+    if finishRefused { break }
+  }
+  _ = noteCompressedSegmentAccounting(
+    directory: &directory, segmentIndex: poolSegment, segment: pool)
+  return report
+}
