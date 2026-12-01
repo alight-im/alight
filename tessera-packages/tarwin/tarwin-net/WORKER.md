@@ -524,11 +524,18 @@ allocation-free for all three targets.
 
 ### Step 2: the pump and worker object graph
 
+Connection object placement LANDED (NET-115): `TcpConnectionObjectTable`
+formats one aligned object slot per `FlowTable` slot in owner memory and
+moves live `TcpConnection` values into, mutably through and back out of
+those slots without a class box. The hosted `ConnectionTable` allocates
+the object bytes and flow-index words once at capacity. This is the object
+half of connection-table conversion; the slab half below remains.
+
 NetPump (2846 lines), NetWorker (3440), UdpMailbox/TcpService/MpPipe
 hosted forms: same treatment, table forms first (most already exist:
 AcceptQueue, MessageRing, DatagramEgress, MpMappingRing…). The listener
 is converted; what remains is the owner graph that must supply its
-factory from connection-table slot memory. Endpoint syscall providers
+factory from connection-table slab memory. Endpoint syscall providers
 (EndpointCalls 1778 lines) convert last: their copyIn/copyOut surface is
 inherently span-based in the kernel (NET-096 direction), the hosted array
 adapters remain hosted.
