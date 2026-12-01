@@ -1,4 +1,5 @@
 #if os(macOS)
+import CHostDarwin
 import Darwin
 import Foundation
 #elseif os(Linux)
@@ -52,6 +53,141 @@ public struct HostMachPortDescriptor: Sendable {
     guard receive.kind == .receive else { throw HostError("mach port descriptor", code: EINVAL) }
     return HostMachPortDescriptor(name: receive.rawName, transfer: .makeSendOnce)
   }
+}
+
+/// One out-of-line byte range carried beside the inline bytes of a complex
+/// Mach message.
+///
+/// The transfer is non-destructive: Mach copies or copy-on-write references
+/// the bytes while the send runs and never deallocates the sender's range
+/// through this transport. The caller keeps the range valid until the send
+/// returns. Received memory is owned by `HostMachReceivedMemory`.
+public struct HostMachOutOfLineDescriptor: Sendable {
+  /// The copy forms Mach carries in an out-of-line descriptor.
+  public enum Copy: UInt32, Sendable {
+    case physical = 0
+    case virtual = 1
+  }
+
+  /// The borrowed address read while the message is being sent.
+  public let address: UInt64
+  /// Bytes read from `address`.
+  public let bytes: Int
+  /// Whether Mach copies or copy-on-write references the bytes.
+  public let copy: Copy
+
+  private init(address: UInt64, bytes: Int, copy: Copy) {
+    self.address = address
+    self.bytes = bytes
+    self.copy = copy
+  }
+
+  /// Carries a borrowed byte range. Empty ranges belong in the inline
+  /// payload: they have no memory ownership to transfer out of line.
+  public static func copying(
+    _ buffer: UnsafeRawBufferPointer, copy: Copy = .physical
+  ) throws -> HostMachOutOfLineDescriptor {
+    guard let base = buffer.baseAddress, buffer.count > 0 else {
+      throw HostError("out-of-line descriptor", code: EINVAL)
+    }
+    return try copying(address: UInt64(UInt(bitPattern: base)), bytes: buffer.count, copy: copy)
+  }
+
+  /// Carries a borrowed range already named by address and byte count.
+  public static func copying(
+    address: UInt64, bytes: Int, copy: Copy = .physical
+  ) throws -> HostMachOutOfLineDescriptor {
+    guard address != 0, bytes > 0, bytes <= Int(UInt32.max) else {
+      throw HostError("out-of-line descriptor", code: EINVAL)
+    }
+    return HostMachOutOfLineDescriptor(address: address, bytes: bytes, copy: copy)
+  }
+}
+
+/// One descriptor in a complex Mach message, in the order the message
+/// carries it.
+public enum HostMachDescriptor: Sendable {
+  case port(HostMachPortDescriptor)
+  case outOfLine(HostMachOutOfLineDescriptor)
+}
+
+#if os(macOS)
+/// Exclusive ownership of one out-of-line memory range received in a Mach
+/// message.
+///
+/// The kernel allocated or referenced the range for this task when it
+/// received the message. Dropping the owner or closing it deallocates exactly
+/// that range exactly once. `withBytes` holds the ownership lock for the
+/// duration of its closure, so the bytes cannot be closed underneath it; the
+/// closure must not call `close` on the same owner.
+public final class HostMachReceivedMemory: @unchecked Sendable {
+  private let lock = NSLock()
+  private var address: mach_vm_address_t
+  /// Bytes in the received range.
+  public let bytes: Int
+  /// The copy form the sender supplied.
+  public let copy: HostMachOutOfLineDescriptor.Copy
+
+  fileprivate init(adopting address: mach_vm_address_t, bytes: Int, copy: HostMachOutOfLineDescriptor.Copy) {
+    self.address = address
+    self.bytes = bytes
+    self.copy = copy
+  }
+
+  /// Whether the range has been closed or destroyed.
+  public var isSpent: Bool {
+    lock.lock()
+    defer { lock.unlock() }
+    return address == 0
+  }
+
+  /// Reads the bytes while this owner keeps them mapped.
+  public func withBytes<R>(_ body: (UnsafeRawBufferPointer) throws -> R) throws -> R {
+    lock.lock()
+    defer { lock.unlock() }
+    guard address != 0, let pointer = UnsafeRawPointer(bitPattern: UInt(address)) else {
+      throw HostError("out-of-line memory", code: ESRCH)
+    }
+    return try body(UnsafeRawBufferPointer(start: pointer, count: bytes))
+  }
+
+  /// Copies the received bytes out of the owned mapping.
+  public func copyBytes() throws -> [UInt8] {
+    try withBytes { Array($0) }
+  }
+
+  /// Deallocates the received range without copying it. Idempotent.
+  public func close() {
+    lock.lock()
+    let range = address
+    address = 0
+    lock.unlock()
+    guard range != 0 else { return }
+    _ = mach_vm_deallocate(mach_task_self_, range, mach_vm_size_t(bytes))
+  }
+
+  deinit { close() }
+}
+#elseif os(Linux)
+/// Mach out-of-line memory does not exist on Linux.
+public final class HostMachReceivedMemory: @unchecked Sendable {
+  public let bytes: Int = 0
+  public let copy: HostMachOutOfLineDescriptor.Copy = .physical
+  public var isSpent: Bool { true }
+  public func withBytes<R>(_ body: (UnsafeRawBufferPointer) throws -> R) throws -> R {
+    throw HostError("out-of-line memory unsupported", code: ENOSYS)
+  }
+  public func copyBytes() throws -> [UInt8] {
+    throw HostError("out-of-line memory unsupported", code: ENOSYS)
+  }
+  public func close() {}
+}
+#endif
+
+/// One descriptor received in a complex Mach message, in message order.
+public enum HostMachReceivedDescriptor: Sendable {
+  case port(HostMachReceivedPort)
+  case outOfLine(HostMachReceivedMemory)
 }
 
 /// Exclusive ownership of one port right received in a complex Mach message.
@@ -178,8 +314,14 @@ public struct HostMachMessage: Sendable {
   public let senderPID: Int32?
   /// The receiving port's sequence number when audit trailers are requested.
   public let sequenceNumber: UInt32?
-  /// Owned port rights carried by a complex message, in descriptor order.
+  /// Owned port rights carried by a complex message, in the order their
+  /// port descriptors appear.
   public let ports: [HostMachReceivedPort]
+  /// Owned out-of-line memory carried by a complex message, in the order
+  /// its memory descriptors appear.
+  public let outOfLineMemory: [HostMachReceivedMemory]
+  /// Every owned descriptor the complex message carried, in message order.
+  public let descriptors: [HostMachReceivedDescriptor]
 }
 
 /// Exclusive ownership of a send-once right received in a Mach message.
@@ -223,7 +365,7 @@ public final class HostSendOnceRight: @unchecked Sendable {
     try HostMachTransport.validateSendPayload(payload.count)
     guard let right = take() else { throw HostError("send-once reply", code: ESRCH) }
     let status = HostMachTransport.sendRaw(
-      payload: payload, portDescriptors: [], bodyBytes: payload.count, id: id,
+      payload: payload, descriptors: [], bodyBytes: payload.count, id: id,
       destination: right, destinationDisposition: MACH_MSG_TYPE_MOVE_SEND_ONCE,
       timeoutMilliseconds: timeoutMilliseconds)
     guard status == KERN_SUCCESS else { throw HostError("send-once reply", code: status) }
@@ -283,11 +425,13 @@ public final class HostPortSet: @unchecked Sendable {
   /// Receives one message carrying up to `maximumPortDescriptors` port rights.
   public func receiveComplex(
     maximumPayloadBytes: Int, maximumPortDescriptors: Int,
+    maximumOutOfLineDescriptors: Int = 0,
     timeoutMilliseconds: UInt32? = nil, auditSender: Bool = false
   ) throws -> HostMachMessage {
     try HostMachTransport.receiveComplex(
       rawPort: rawName, maximumPayloadBytes: maximumPayloadBytes,
       maximumPortDescriptors: maximumPortDescriptors,
+      maximumOutOfLineDescriptors: maximumOutOfLineDescriptors,
       timeoutMilliseconds: timeoutMilliseconds, auditSender: auditSender)
   }
 
@@ -317,7 +461,7 @@ public enum HostMachTransport {
     guard destination.kind == .send else { throw HostError("mach message destination", code: KERN_INVALID_RIGHT) }
     try validateSendPayload(payload.count)
     let status = sendRaw(
-      payload: payload, portDescriptors: [], bodyBytes: payload.count, id: id,
+      payload: payload, descriptors: [], bodyBytes: payload.count, id: id,
       destination: destination.rawName, destinationDisposition: MACH_MSG_TYPE_COPY_SEND,
       timeoutMilliseconds: timeoutMilliseconds)
     guard status == KERN_SUCCESS else { throw HostError("mach message send", code: status) }
@@ -333,26 +477,31 @@ public enum HostMachTransport {
     }
     try validateSendPayload(payload.count)
     let status = sendRaw(
-      payload: payload, portDescriptors: [], bodyBytes: payload.count, id: id,
+      payload: payload, descriptors: [], bodyBytes: payload.count, id: id,
       destination: destination.rawName, destinationDisposition: MACH_MSG_TYPE_COPY_SEND,
       reply: replyPort.rawName, timeoutMilliseconds: timeoutMilliseconds)
     guard status == KERN_SUCCESS else { throw HostError("mach message send", code: status) }
   }
 
   /// Sends a complex message carrying port rights beside its inline bytes.
-  ///
-  /// Only port descriptors are part of this transport. Out-of-line memory is
-  /// copied by the kernel rather than transferred as memory-entry authority,
-  /// so memory entries themselves travel as send-right descriptors.
   public static func sendComplex(
     payload: UnsafeRawBufferPointer, id: Int32, to destination: borrowing HostPort,
     portDescriptors: [HostMachPortDescriptor], timeoutMilliseconds: UInt32? = nil
   ) throws {
+    try sendComplex(payload: payload, id: id, to: destination,
+      descriptors: portDescriptors.map(HostMachDescriptor.port), timeoutMilliseconds: timeoutMilliseconds)
+  }
+
+  /// Sends a complex message carrying port rights and out-of-line memory in
+  /// descriptor order beside its inline bytes.
+  public static func sendComplex(
+    payload: UnsafeRawBufferPointer, id: Int32, to destination: borrowing HostPort,
+    descriptors: [HostMachDescriptor], timeoutMilliseconds: UInt32? = nil
+  ) throws {
     guard destination.kind == .send else { throw HostError("mach message destination", code: KERN_INVALID_RIGHT) }
-    let bodyBytes = try validatedSendBodyBytes(
-      payloadBytes: payload.count, descriptorCount: portDescriptors.count)
+    let bodyBytes = try validatedSendBodyBytes(payloadBytes: payload.count, descriptors: descriptors)
     let status = sendRaw(
-      payload: payload, portDescriptors: portDescriptors, bodyBytes: bodyBytes, id: id,
+      payload: payload, descriptors: descriptors, bodyBytes: bodyBytes, id: id,
       destination: destination.rawName, destinationDisposition: MACH_MSG_TYPE_COPY_SEND,
       timeoutMilliseconds: timeoutMilliseconds)
     guard status == KERN_SUCCESS else { throw HostError("mach message send", code: status) }
@@ -364,13 +513,23 @@ public enum HostMachTransport {
     replyOn replyPort: borrowing HostPort, portDescriptors: [HostMachPortDescriptor],
     timeoutMilliseconds: UInt32? = nil
   ) throws {
+    try sendComplex(payload: payload, id: id, to: destination, replyOn: replyPort,
+      descriptors: portDescriptors.map(HostMachDescriptor.port), timeoutMilliseconds: timeoutMilliseconds)
+  }
+
+  /// Sends a complex message carrying descriptors in order and a send-once
+  /// reply right.
+  public static func sendComplex(
+    payload: UnsafeRawBufferPointer, id: Int32, to destination: borrowing HostPort,
+    replyOn replyPort: borrowing HostPort, descriptors: [HostMachDescriptor],
+    timeoutMilliseconds: UInt32? = nil
+  ) throws {
     guard destination.kind == .send, replyPort.kind == .receive else {
       throw HostError("mach message send port", code: KERN_INVALID_RIGHT)
     }
-    let bodyBytes = try validatedSendBodyBytes(
-      payloadBytes: payload.count, descriptorCount: portDescriptors.count)
+    let bodyBytes = try validatedSendBodyBytes(payloadBytes: payload.count, descriptors: descriptors)
     let status = sendRaw(
-      payload: payload, portDescriptors: portDescriptors, bodyBytes: bodyBytes, id: id,
+      payload: payload, descriptors: descriptors, bodyBytes: bodyBytes, id: id,
       destination: destination.rawName, destinationDisposition: MACH_MSG_TYPE_COPY_SEND,
       reply: replyPort.rawName, timeoutMilliseconds: timeoutMilliseconds)
     guard status == KERN_SUCCESS else { throw HostError("mach message send", code: status) }
@@ -395,7 +554,7 @@ public enum HostMachTransport {
       payloadBytes: max(requestPayload.count, maximumReplyPayloadBytes),
       trailerBytes: MemoryLayout<mach_msg_trailer_t>.size) { packet in
       let size = prepareMessage(
-        packet, id: id, payload: requestPayload, portDescriptors: [],
+        packet, id: id, payload: requestPayload, descriptors: [],
         destination: destination.rawName, destinationDisposition: MACH_MSG_TYPE_COPY_SEND,
         reply: replyPort.rawName)
       var options = MACH_SEND_MSG | MACH_RCV_MSG
@@ -406,7 +565,7 @@ public enum HostMachTransport {
       guard result == KERN_SUCCESS else { throw HostError("mach message call", code: result) }
       return try parseReceived(
         packet, audit: false, maximumPayloadBytes: maximumReplyPayloadBytes,
-        maximumPortDescriptors: nil)
+        maximumPortDescriptors: nil, maximumOutOfLineDescriptors: nil)
     }
   }
 
@@ -417,18 +576,36 @@ public enum HostMachTransport {
     maximumReplyPayloadBytes: Int, maximumReplyPortDescriptors: Int,
     timeoutMilliseconds: UInt32? = nil
   ) throws -> HostMachMessage {
+    try callComplex(
+      requestPayload: requestPayload, id: id, to: destination, replyOn: replyPort,
+      descriptors: portDescriptors.map(HostMachDescriptor.port),
+      maximumReplyPayloadBytes: maximumReplyPayloadBytes,
+      maximumReplyPortDescriptors: maximumReplyPortDescriptors,
+      timeoutMilliseconds: timeoutMilliseconds)
+  }
+
+  /// Sends a complex request carrying descriptors in order and waits for its
+  /// response, accepting the caller's chosen descriptor flavors in reply.
+  public static func callComplex(
+    requestPayload: UnsafeRawBufferPointer, id: Int32, to destination: borrowing HostPort,
+    replyOn replyPort: borrowing HostPort, descriptors: [HostMachDescriptor],
+    maximumReplyPayloadBytes: Int, maximumReplyPortDescriptors: Int,
+    maximumReplyOutOfLineDescriptors: Int = 0,
+    timeoutMilliseconds: UInt32? = nil
+  ) throws -> HostMachMessage {
     guard destination.kind == .send, replyPort.kind == .receive else {
       throw HostError("mach message call port", code: KERN_INVALID_RIGHT)
     }
     let sendBodyBytes = try validatedSendBodyBytes(
-      payloadBytes: requestPayload.count, descriptorCount: portDescriptors.count)
+      payloadBytes: requestPayload.count, descriptors: descriptors)
     let receiveBodyBytes = try validatedReceiveBodyBytes(
-      payloadBytes: maximumReplyPayloadBytes, descriptorCount: maximumReplyPortDescriptors)
+      payloadBytes: maximumReplyPayloadBytes, portDescriptorCount: maximumReplyPortDescriptors,
+      outOfLineDescriptorCount: maximumReplyOutOfLineDescriptors)
     return try withPacket(
       payloadBytes: max(sendBodyBytes, receiveBodyBytes),
       trailerBytes: MemoryLayout<mach_msg_trailer_t>.size) { packet in
       let size = prepareMessage(
-        packet, id: id, payload: requestPayload, portDescriptors: portDescriptors,
+        packet, id: id, payload: requestPayload, descriptors: descriptors,
         destination: destination.rawName, destinationDisposition: MACH_MSG_TYPE_COPY_SEND,
         reply: replyPort.rawName)
       var options = MACH_SEND_MSG | MACH_RCV_MSG
@@ -439,7 +616,8 @@ public enum HostMachTransport {
       guard result == KERN_SUCCESS else { throw HostError("mach message call", code: result) }
       return try parseReceived(
         packet, audit: false, maximumPayloadBytes: maximumReplyPayloadBytes,
-        maximumPortDescriptors: maximumReplyPortDescriptors)
+        maximumPortDescriptors: maximumReplyPortDescriptors,
+        maximumOutOfLineDescriptors: maximumReplyOutOfLineDescriptors)
     }
   }
 
@@ -471,7 +649,7 @@ public enum HostMachTransport {
       guard result == KERN_SUCCESS else { throw HostError("mach message receive", code: result) }
       return try parseReceived(
         packet, audit: auditSender, maximumPayloadBytes: maximumPayloadBytes,
-        maximumPortDescriptors: nil)
+        maximumPortDescriptors: nil, maximumOutOfLineDescriptors: nil)
     }
   }
 
@@ -481,21 +659,25 @@ public enum HostMachTransport {
   /// this transport.
   public static func receiveComplex(
     on port: borrowing HostPort, maximumPayloadBytes: Int, maximumPortDescriptors: Int,
+    maximumOutOfLineDescriptors: Int = 0,
     timeoutMilliseconds: UInt32? = nil, auditSender: Bool = false
   ) throws -> HostMachMessage {
     guard port.kind == .receive else { throw HostError("mach message receive port", code: KERN_INVALID_RIGHT) }
     return try receiveComplex(
       rawPort: port.rawName, maximumPayloadBytes: maximumPayloadBytes,
       maximumPortDescriptors: maximumPortDescriptors,
+      maximumOutOfLineDescriptors: maximumOutOfLineDescriptors,
       timeoutMilliseconds: timeoutMilliseconds, auditSender: auditSender)
   }
 
   static func receiveComplex(
     rawPort: UInt32, maximumPayloadBytes: Int, maximumPortDescriptors: Int,
+    maximumOutOfLineDescriptors: Int,
     timeoutMilliseconds: UInt32?, auditSender: Bool
   ) throws -> HostMachMessage {
     let bodyBytes = try validatedReceiveBodyBytes(
-      payloadBytes: maximumPayloadBytes, descriptorCount: maximumPortDescriptors)
+      payloadBytes: maximumPayloadBytes, portDescriptorCount: maximumPortDescriptors,
+      outOfLineDescriptorCount: maximumOutOfLineDescriptors)
     let trailerBytes = auditSender
       ? MemoryLayout<mach_msg_audit_trailer_t>.size : MemoryLayout<mach_msg_trailer_t>.size
     return try withPacket(payloadBytes: bodyBytes, trailerBytes: trailerBytes) { packet in
@@ -508,7 +690,8 @@ public enum HostMachTransport {
       guard result == KERN_SUCCESS else { throw HostError("mach message receive", code: result) }
       return try parseReceived(
         packet, audit: auditSender, maximumPayloadBytes: maximumPayloadBytes,
-        maximumPortDescriptors: maximumPortDescriptors)
+        maximumPortDescriptors: maximumPortDescriptors,
+        maximumOutOfLineDescriptors: maximumOutOfLineDescriptors)
     }
   }
 
@@ -528,51 +711,71 @@ public enum HostMachTransport {
     }
   }
 
-  private static func validatedSendBodyBytes(payloadBytes: Int, descriptorCount: Int) throws -> Int {
+  private static func validatedSendBodyBytes(
+    payloadBytes: Int, descriptors: [HostMachDescriptor]
+  ) throws -> Int {
     try validateSendPayload(payloadBytes)
-    guard descriptorCount >= 0 else { throw HostError("mach message descriptors", code: EINVAL) }
-    if descriptorCount == 0 { return payloadBytes }
+    if descriptors.isEmpty { return payloadBytes }
+    guard descriptors.count <= Int(UInt32.max) else {
+      throw HostError("mach message descriptors", code: EOVERFLOW)
+    }
+    var descriptorTotal = 0
+    for descriptor in descriptors {
+      let bytes: Int
+      switch descriptor {
+      case .port: bytes = th_mach_port_descriptor_bytes()
+      case .outOfLine: bytes = th_mach_ool_descriptor_bytes()
+      }
+      let (next, overflow) = descriptorTotal.addingReportingOverflow(bytes)
+      guard !overflow else { throw HostError("mach message size", code: EOVERFLOW) }
+      descriptorTotal = next
+    }
     let countBytes = MemoryLayout<mach_msg_body_t>.size
-    let descriptorBytes = MemoryLayout<mach_msg_port_descriptor_t>.size
-    let (descriptorTotal, multiplyOverflow) = descriptorCount.multipliedReportingOverflow(by: descriptorBytes)
     let (withCount, countOverflow) = countBytes.addingReportingOverflow(descriptorTotal)
     let (body, bodyOverflow) = payloadBytes.addingReportingOverflow(withCount)
     let (total, totalOverflow) = headerBytes.addingReportingOverflow(body)
-    guard !multiplyOverflow, !countOverflow, !bodyOverflow, !totalOverflow,
+    guard !countOverflow, !bodyOverflow, !totalOverflow,
       total <= Int(UInt32.max)
     else { throw HostError("mach message size", code: EOVERFLOW) }
     return body
   }
 
-  private static func validatedReceiveBodyBytes(payloadBytes: Int, descriptorCount: Int) throws -> Int {
+  private static func validatedReceiveBodyBytes(
+    payloadBytes: Int, portDescriptorCount: Int, outOfLineDescriptorCount: Int
+  ) throws -> Int {
     try validatePayload(payloadBytes)
-    guard descriptorCount >= 0 else { throw HostError("mach message descriptors", code: EINVAL) }
-    if descriptorCount == 0 { return payloadBytes }
+    guard portDescriptorCount >= 0, outOfLineDescriptorCount >= 0 else {
+      throw HostError("mach message descriptors", code: EINVAL)
+    }
+    if portDescriptorCount == 0, outOfLineDescriptorCount == 0 { return payloadBytes }
     let countBytes = MemoryLayout<mach_msg_body_t>.size
-    // In the 64-bit user ABI the variable-size out-of-line and guarded-port
-    // descriptors are the largest descriptor records. Reserving that stride
-    // for the caller's maximum leaves enough room to reject any flavor.
-    let descriptorStride = max(
-      MemoryLayout<mach_msg_ool_descriptor_t>.size,
-      MemoryLayout<mach_msg_guarded_port_descriptor_t>.size)
-    let (descriptorTotal, multiplyOverflow) = descriptorCount.multipliedReportingOverflow(by: descriptorStride)
+    // Descriptors have variable strides in the 64-bit user ABI. Reserving
+    // the largest stride for each admitted port position leaves enough room
+    // to inspect and reject an unsupported flavor rather than truncating it.
+    let rejectedStride = max(
+      th_mach_port_descriptor_bytes(), th_mach_ool_descriptor_bytes(),
+      th_mach_guarded_port_descriptor_bytes())
+    let (portTotal, portOverflow) = portDescriptorCount.multipliedReportingOverflow(by: rejectedStride)
+    let (memoryTotal, memoryOverflow) = outOfLineDescriptorCount.multipliedReportingOverflow(
+      by: th_mach_ool_descriptor_bytes())
+    let (descriptorTotal, descriptorOverflow) = portTotal.addingReportingOverflow(memoryTotal)
     let (withCount, countOverflow) = countBytes.addingReportingOverflow(descriptorTotal)
     let (body, bodyOverflow) = payloadBytes.addingReportingOverflow(withCount)
     let (total, totalOverflow) = headerBytes.addingReportingOverflow(body)
-    guard !multiplyOverflow, !countOverflow, !bodyOverflow, !totalOverflow,
-      total <= Int(UInt32.max)
+    guard !portOverflow, !memoryOverflow, !descriptorOverflow, !countOverflow,
+      !bodyOverflow, !totalOverflow, total <= Int(UInt32.max)
     else { throw HostError("mach message size", code: EOVERFLOW) }
     return body
   }
 
   fileprivate static func sendRaw(
-    payload: UnsafeRawBufferPointer, portDescriptors: [HostMachPortDescriptor], bodyBytes: Int,
+    payload: UnsafeRawBufferPointer, descriptors: [HostMachDescriptor], bodyBytes: Int,
     id: Int32, destination: mach_port_t, destinationDisposition: Int32,
     reply: mach_port_t = machNullPort, timeoutMilliseconds: UInt32?
   ) -> mach_msg_return_t {
     withPacket(payloadBytes: bodyBytes, trailerBytes: 0) { packet in
       let size = prepareMessage(
-        packet, id: id, payload: payload, portDescriptors: portDescriptors,
+        packet, id: id, payload: payload, descriptors: descriptors,
         destination: destination, destinationDisposition: destinationDisposition, reply: reply)
       var options = MACH_SEND_MSG
       if timeoutMilliseconds != nil { options |= MACH_SEND_TIMEOUT }
@@ -606,23 +809,34 @@ public enum HostMachTransport {
 
   private static func prepareMessage(
     _ packet: UnsafeMutableRawBufferPointer, id: Int32, payload: UnsafeRawBufferPointer,
-    portDescriptors: [HostMachPortDescriptor], destination: mach_port_t,
+    descriptors: [HostMachDescriptor], destination: mach_port_t,
     destinationDisposition: Int32, reply: mach_port_t
   ) -> mach_msg_size_t {
     var bits = UInt32(destinationDisposition)
     if reply != machNullPort { bits |= UInt32(MACH_MSG_TYPE_MAKE_SEND_ONCE) << 8 }
-    if !portDescriptors.isEmpty { bits |= MACH_MSGH_BITS_COMPLEX }
+    if !descriptors.isEmpty { bits |= MACH_MSGH_BITS_COMPLEX }
 
     var offset = headerBytes
-    if !portDescriptors.isEmpty {
-      packet.storeBytes(of: UInt32(portDescriptors.count), toByteOffset: offset, as: UInt32.self)
+    if !descriptors.isEmpty {
+      packet.storeBytes(of: UInt32(descriptors.count), toByteOffset: offset, as: UInt32.self)
       offset += MemoryLayout<mach_msg_body_t>.size
-      for transferred in portDescriptors {
-        let descriptor = mach_msg_port_descriptor_t(
-          name: transferred.name, pad1: 0, pad2: 0,
-          disposition: transferred.transfer.rawValue, type: UInt32(MACH_MSG_PORT_DESCRIPTOR))
-        packet.storeBytes(of: descriptor, toByteOffset: offset, as: mach_msg_port_descriptor_t.self)
-        offset += MemoryLayout<mach_msg_port_descriptor_t>.size
+      for transferred in descriptors {
+        switch transferred {
+        case .port(let port):
+          let descriptor = mach_msg_port_descriptor_t(
+            name: port.name, pad1: 0, pad2: 0,
+            disposition: port.transfer.rawValue, type: UInt32(MACH_MSG_PORT_DESCRIPTOR))
+          packet.storeBytes(of: descriptor, toByteOffset: offset, as: mach_msg_port_descriptor_t.self)
+          offset += th_mach_port_descriptor_bytes()
+        case .outOfLine(let memory):
+          var descriptor = th_mach_ool_descriptor()
+          descriptor.address = memory.address
+          descriptor.size = UInt64(memory.bytes)
+          descriptor.deallocate = 0
+          descriptor.copy = UInt8(memory.copy.rawValue)
+          th_mach_write_ool_descriptor(packet.baseAddress!.advanced(by: offset), &descriptor)
+          offset += th_mach_ool_descriptor_bytes()
+        }
       }
     }
 
@@ -636,9 +850,14 @@ public enum HostMachTransport {
     return UInt32(size)
   }
 
+  private enum ReceivedDescriptorRecord {
+    case port(name: UInt32, kind: HostMachReceivedPort.Kind)
+    case memory(address: mach_vm_address_t, bytes: Int, copy: HostMachOutOfLineDescriptor.Copy)
+  }
+
   private static func parseReceived(
     _ packet: UnsafeMutableRawBufferPointer, audit: Bool, maximumPayloadBytes: Int,
-    maximumPortDescriptors: Int?
+    maximumPortDescriptors: Int?, maximumOutOfLineDescriptors: Int?
   ) throws -> HostMachMessage {
     let head = header(packet)
     let message = head.pointee
@@ -657,33 +876,62 @@ public enum HostMachTransport {
 
     let isComplex = message.msgh_bits & MACH_MSGH_BITS_COMPLEX != 0
     let countBytes = MemoryLayout<mach_msg_body_t>.size
-    let descriptorBytes = MemoryLayout<mach_msg_port_descriptor_t>.size
+    let portDescriptorBytes = th_mach_port_descriptor_bytes()
+    let memoryDescriptorBytes = th_mach_ool_descriptor_bytes()
     var payloadOffset = headerBytes
-    var receivedRights: [(name: UInt32, kind: HostMachReceivedPort.Kind)] = []
+    var receivedRecords: [ReceivedDescriptorRecord] = []
     if isComplex {
-      guard let maximumPortDescriptors, maximumPortDescriptors >= 0,
+      guard let maximumPortDescriptors, let maximumOutOfLineDescriptors,
+        maximumPortDescriptors >= 0, maximumOutOfLineDescriptors >= 0,
         size >= payloadOffset + countBytes
       else { throw invalid() }
       let count = UnsafeRawBufferPointer(packet).loadUnaligned(
         fromByteOffset: payloadOffset, as: UInt32.self)
-      guard UInt64(count) <= UInt64(maximumPortDescriptors) else { throw invalid() }
+      guard UInt64(count) <= UInt64(maximumPortDescriptors) + UInt64(maximumOutOfLineDescriptors)
+      else { throw invalid() }
       payloadOffset += countBytes
+      var portCount = 0
+      var memoryCount = 0
       for _ in 0..<count {
-        guard payloadOffset + descriptorBytes <= size else { throw invalid() }
-        let descriptor = UnsafeRawBufferPointer(packet).loadUnaligned(
-          fromByteOffset: payloadOffset, as: mach_msg_port_descriptor_t.self)
-        guard descriptor.type == UInt32(MACH_MSG_PORT_DESCRIPTOR),
-          descriptor.name != machNullPort, descriptor.name != mach_port_t.max
-        else { throw invalid() }
-        let rightKind: HostMachReceivedPort.Kind
-        switch descriptor.disposition {
-        case UInt32(MACH_MSG_TYPE_PORT_RECEIVE): rightKind = .receive
-        case UInt32(MACH_MSG_TYPE_PORT_SEND): rightKind = .send
-        case UInt32(MACH_MSG_TYPE_PORT_SEND_ONCE): rightKind = .sendOnce
-        default: throw invalid()
+        guard payloadOffset + MemoryLayout<mach_msg_type_descriptor_t>.size <= size else { throw invalid() }
+        let type = UInt32(th_mach_descriptor_type(packet.baseAddress!.advanced(by: payloadOffset)))
+        switch type {
+        case UInt32(MACH_MSG_PORT_DESCRIPTOR):
+          guard portCount < maximumPortDescriptors,
+            payloadOffset + portDescriptorBytes <= size
+          else { throw invalid() }
+          let descriptor = UnsafeRawBufferPointer(packet).loadUnaligned(
+            fromByteOffset: payloadOffset, as: mach_msg_port_descriptor_t.self)
+          guard descriptor.type == UInt32(MACH_MSG_PORT_DESCRIPTOR),
+            descriptor.name != machNullPort, descriptor.name != mach_port_t.max
+          else { throw invalid() }
+          let rightKind: HostMachReceivedPort.Kind
+          switch descriptor.disposition {
+          case UInt32(MACH_MSG_TYPE_PORT_RECEIVE): rightKind = .receive
+          case UInt32(MACH_MSG_TYPE_PORT_SEND): rightKind = .send
+          case UInt32(MACH_MSG_TYPE_PORT_SEND_ONCE): rightKind = .sendOnce
+          default: throw invalid()
+          }
+          receivedRecords.append(.port(name: descriptor.name, kind: rightKind))
+          portCount += 1
+          payloadOffset += portDescriptorBytes
+        case UInt32(MACH_MSG_OOL_DESCRIPTOR):
+          guard memoryCount < maximumOutOfLineDescriptors,
+            payloadOffset + memoryDescriptorBytes <= size
+          else { throw invalid() }
+          var descriptor = th_mach_ool_descriptor()
+          th_mach_read_ool_descriptor(packet.baseAddress!.advanced(by: payloadOffset), &descriptor)
+          guard UInt32(descriptor.type) == UInt32(MACH_MSG_OOL_DESCRIPTOR),
+            descriptor.address != 0, descriptor.size > 0, descriptor.size <= UInt64(Int.max),
+            let copy = HostMachOutOfLineDescriptor.Copy(rawValue: UInt32(descriptor.copy))
+          else { throw invalid() }
+          receivedRecords.append(.memory(
+            address: mach_vm_address_t(descriptor.address), bytes: Int(descriptor.size), copy: copy))
+          memoryCount += 1
+          payloadOffset += memoryDescriptorBytes
+        default:
+          throw invalid()
         }
-        receivedRights.append((name: descriptor.name, kind: rightKind))
-        payloadOffset += descriptorBytes
       }
     }
     guard payloadOffset <= size, size - payloadOffset <= maximumPayloadBytes else { throw invalid() }
@@ -713,10 +961,25 @@ public enum HostMachTransport {
         throw error
       }
     }
-    let ports = receivedRights.map { HostMachReceivedPort(adopting: $0.name, kind: $0.kind) }
+    var ports: [HostMachReceivedPort] = []
+    var memory: [HostMachReceivedMemory] = []
+    var descriptors: [HostMachReceivedDescriptor] = []
+    for record in receivedRecords {
+      switch record {
+      case .port(let name, let kind):
+        let port = HostMachReceivedPort(adopting: name, kind: kind)
+        ports.append(port)
+        descriptors.append(.port(port))
+      case .memory(let address, let bytes, let copy):
+        let range = HostMachReceivedMemory(adopting: address, bytes: bytes, copy: copy)
+        memory.append(range)
+        descriptors.append(.outOfLine(range))
+      }
+    }
     return HostMachMessage(
       id: message.msgh_id, payload: payload, destination: message.msgh_local_port,
-      reply: reply, senderPID: senderPID, sequenceNumber: sequenceNumber, ports: ports)
+      reply: reply, senderPID: senderPID, sequenceNumber: sequenceNumber, ports: ports,
+      outOfLineMemory: memory, descriptors: descriptors)
   }
 }
 #elseif os(Linux)
@@ -731,6 +994,8 @@ public struct HostMachMessage: Sendable {
   public let senderPID: Int32?
   public let sequenceNumber: UInt32?
   public let ports: [HostMachReceivedPort]
+  public let outOfLineMemory: [HostMachReceivedMemory]
+  public let descriptors: [HostMachReceivedDescriptor]
 }
 
 /// Mach send-once rights do not exist on Linux; adoption fails closed.
@@ -766,6 +1031,7 @@ public final class HostPortSet: @unchecked Sendable {
   }
   public func receiveComplex(
     maximumPayloadBytes: Int, maximumPortDescriptors: Int,
+    maximumOutOfLineDescriptors: Int = 0,
     timeoutMilliseconds: UInt32? = nil, auditSender: Bool = false
   ) throws -> HostMachMessage {
     throw HostError("mach message receive unsupported", code: ENOSYS)
@@ -795,7 +1061,20 @@ public enum HostMachTransport {
   }
   public static func sendComplex(
     payload: UnsafeRawBufferPointer, id: Int32, to destination: borrowing HostPort,
+    descriptors: [HostMachDescriptor], timeoutMilliseconds: UInt32? = nil
+  ) throws {
+    throw HostError("mach message send unsupported", code: ENOSYS)
+  }
+  public static func sendComplex(
+    payload: UnsafeRawBufferPointer, id: Int32, to destination: borrowing HostPort,
     replyOn replyPort: borrowing HostPort, portDescriptors: [HostMachPortDescriptor],
+    timeoutMilliseconds: UInt32? = nil
+  ) throws {
+    throw HostError("mach message send unsupported", code: ENOSYS)
+  }
+  public static func sendComplex(
+    payload: UnsafeRawBufferPointer, id: Int32, to destination: borrowing HostPort,
+    replyOn replyPort: borrowing HostPort, descriptors: [HostMachDescriptor],
     timeoutMilliseconds: UInt32? = nil
   ) throws {
     throw HostError("mach message send unsupported", code: ENOSYS)
@@ -815,6 +1094,15 @@ public enum HostMachTransport {
   ) throws -> HostMachMessage {
     throw HostError("mach message call unsupported", code: ENOSYS)
   }
+  public static func callComplex(
+    requestPayload: UnsafeRawBufferPointer, id: Int32, to destination: borrowing HostPort,
+    replyOn replyPort: borrowing HostPort, descriptors: [HostMachDescriptor],
+    maximumReplyPayloadBytes: Int, maximumReplyPortDescriptors: Int,
+    maximumReplyOutOfLineDescriptors: Int = 0,
+    timeoutMilliseconds: UInt32? = nil
+  ) throws -> HostMachMessage {
+    throw HostError("mach message call unsupported", code: ENOSYS)
+  }
   public static func receiveSimple(
     on port: borrowing HostPort, maximumPayloadBytes: Int,
     timeoutMilliseconds: UInt32? = nil, auditSender: Bool = false
@@ -823,6 +1111,7 @@ public enum HostMachTransport {
   }
   public static func receiveComplex(
     on port: borrowing HostPort, maximumPayloadBytes: Int, maximumPortDescriptors: Int,
+    maximumOutOfLineDescriptors: Int = 0,
     timeoutMilliseconds: UInt32? = nil, auditSender: Bool = false
   ) throws -> HostMachMessage {
     throw HostError("mach message receive unsupported", code: ENOSYS)

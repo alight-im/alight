@@ -44,9 +44,13 @@ releases the right exactly once; `adoptPort` moves it into `HostPort`, and
 `adoptMemoryEntry` moves a send right into `HostMemory` after validating the
 byte count and maximum access the message's own protocol supplied. Mach does
 not distinguish memory entries from other send rights at this boundary, so
-that metadata is part of the higher-level protocol. Out-of-line and other
-descriptor flavors are not half-parsed: a message carrying one is destroyed
-as invalid rather than exposing bytes without their ownership.
+that metadata is part of the higher-level protocol. Out-of-line memory
+descriptors are also transferred exactly: senders lend a non-empty range for
+the duration of a non-destructive physical or virtual copy, receivers adopt
+the kernel-provided range in one owner, and `close` or final release
+deallocates it exactly once. Ordered descriptors are exposed as such, while
+unsupported flavors are still destroyed as invalid rather than exposing bytes
+or rights without their ownership.
 
 `HostMemory` adopts exactly one Mach memory-entry send reference. Anonymous
 entries are page-rounded and carry a maximum access; with `purgeable` they
