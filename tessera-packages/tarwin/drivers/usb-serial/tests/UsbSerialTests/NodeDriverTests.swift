@@ -116,35 +116,41 @@ final class NodeDriverTests: XCTestCase {
     }
   }
 
-  /// The driver process around the driver, and the client's end of the stream.
+  /// The driver process around the driver, and the clients' ends of the
+  /// streams. Every grant is kept: a multi-port chip takes one session and
+  /// one stream per port.
   final class Environment: UsbSerialEnvironment, @unchecked Sendable {
     let bus: Bus
-    let usbRing = RingMemory()
-    var streamRing: RingMemory?
-    var client: StreamClient?
-    var regionBytes: UnsafeMutableRawBufferPointer?
+    var usbRings: [RingMemory] = []
+    var streamRings: [RingMemory] = []
+    var clients: [StreamClient] = []
+    var regions: [UnsafeMutableRawBufferPointer] = []
     var clientSignals = 0
     var changes = 0
     var releases = 0
     var refuseStream = false
 
     init(bus: Bus) { self.bus = bus }
-    deinit { regionBytes?.deallocate() }
+    deinit { for region in regions { region.deallocate() } }
+
+    /// The first port's client, for the single-port cases.
+    var client: StreamClient? { clients.first }
 
     func sessionMemory(regionBytes count: Int) -> Result<UsbSerialSessionMemory, DriverError> {
       let bytes = UnsafeMutableRawBufferPointer.allocate(byteCount: count, alignment: 4096)
       bytes.initializeMemory(as: UInt8.self, repeating: 0)
-      regionBytes?.deallocate()
-      regionBytes = bytes
+      regions.append(bytes)
+      let ring = RingMemory()
+      usbRings.append(ring)
       return .success(
-        UsbSerialSessionMemory(ring: UsbRingMapping(usbRing.view), region: UsbTransferRegion(bytes)))
+        UsbSerialSessionMemory(ring: UsbRingMapping(ring.view), region: UsbTransferRegion(bytes)))
     }
     func stream(backlog: Int) -> Result<UsbSerialStream, DriverError> {
       if refuseStream { return .failure(.outOfMemory) }
       let ring = RingMemory(count: UInt32(backlog))
-      streamRing = ring
+      streamRings.append(ring)
       // The client's ends, taken while the ring is fresh.
-      client = StreamClient(ring: ring.view)
+      clients.append(StreamClient(ring: ring.view))
       return .success(UsbSerialStream(words: ring.view))
     }
     func awaitSession(milliseconds: UInt32) -> Bool {
@@ -178,18 +184,29 @@ final class NodeDriverTests: XCTestCase {
     func firmware(name: String) -> Result<MemoryObjectHandle, DriverError> {
       .failure(.firmwareMissing(name))
     }
+    var children: [(handle: NodeHandle, input: NodeDescriptionInput)] = []
+    var unpublished: [NodeHandle] = []
+    var registrations: [(family: String, node: UInt64, endpoint: any SerialPortEndpoint)] = []
+
     func publish(child: NodeDescriptionInput) -> Result<NodeHandle, DriverError> {
-      .failure(.invalidRequest("the driver publishes no children"))
+      let handle = NodeHandle(rawValue: 100 + UInt64(children.count))!
+      children.append((handle, child))
+      return .success(handle)
     }
-    func unpublish(child: NodeHandle) {}
+    func unpublish(child: NodeHandle) {
+      unpublished.append(child)
+      children.removeAll { $0.handle == child }
+    }
     func setProperty(key: String, value: PropertyValue) { properties[key] = value }
     func register(
       family: String, node: NodeHandle, implementation: any Sendable
     ) -> Result<FamilyEndpoint, DriverError> {
-      guard !refuseRegistration, node.rawValue == info.id,
+      let owns = node.rawValue == info.id || children.contains { $0.handle == node }
+      guard !refuseRegistration, owns,
         let endpoint = implementation as? any SerialPortEndpoint
       else { return .failure(.invalidRequest("not registered")) }
       registered = (family, endpoint)
+      registrations.append((family, node.rawValue, endpoint))
       return .success(FamilyEndpoint(rawValue: node.rawValue)!)
     }
     func connect(family: String, node: NodeHandle) async -> Result<any Sendable, DriverError> {
@@ -268,8 +285,8 @@ final class NodeDriverTests: XCTestCase {
     func turn() {
       bus.turn()
       driver.sessionSignalled()
-      _ = endpoint?.streamWaiting()
-      environment.client?.read()
+      for registration in manager.registrations { _ = registration.endpoint.streamWaiting() }
+      for client in environment.clients { client.read() }
     }
     @discardableResult func run(turns: Int = 2000, until finished: () -> Bool) -> Bool {
       for _ in 0..<turns {
@@ -512,4 +529,135 @@ final class NodeDriverTests: XCTestCase {
     again.client.send([4, 2])
     XCTAssertTrue(again.run { again.bus.adapter.sent == [4, 2] })
   }
+
+  // MARK: Multi-port chips
+
+  func testAMultiPortChipServesEveryPortOnItsOwnNode() async throws {
+    let bench = try Bench(chip: SimulatedFTDIMulti(ports: 2, highSpeed: true))
+    guard case .success = await bench.start() else { return XCTFail("did not start") }
+    // Two children, each with the port's interface number, each with a
+    // Serial endpoint.
+    XCTAssertEqual(bench.manager.children.count, 2)
+    XCTAssertEqual(bench.manager.registrations.count, 2)
+    XCTAssertEqual(bench.bus.opened, 2)
+    let byInterface = bench.manager.children.map {
+      ($0.input.properties["usb.interfaceNumber"]?.numeric, $0.handle, $0.input)
+    }
+    XCTAssertEqual(byInterface.compactMap { $0.0 }.sorted(), [0, 1])
+    for registration in bench.manager.registrations {
+      XCTAssertEqual(registration.family, SerialFamily.familyName)
+      XCTAssertTrue(registration.node != bench.manager.info.id)
+    }
+    let chip = try XCTUnwrap(bench.bus.device as? SimulatedFTDIMulti)
+    XCTAssertTrue(chip.ports[0].line.bitsPerSecond != 0)
+    XCTAssertTrue(chip.ports[1].line.bitsPerSecond != 0)
+
+    // Bytes on the second port travel its own stream and no other.
+    let clientB = try XCTUnwrap(bench.environment.clients.dropFirst().first)
+    let outgoing = pattern(1200, seed: 31)
+    let incoming = pattern(900, seed: 32)
+    chip.receive(incoming, port: 1)
+    var sent = 0
+    XCTAssertTrue(
+      bench.run(turns: 10_000) {
+        sent += clientB.send(Array(outgoing[sent...]))
+        return chip.ports[1].sent.count == outgoing.count && clientB.received.count == incoming.count
+      })
+    XCTAssertEqual(chip.ports[1].sent, outgoing)
+    XCTAssertEqual(clientB.received, incoming)
+    XCTAssertEqual(chip.ports[0].sent, [])
+
+    // The first port's stream answers its own client.
+    let clientA = try XCTUnwrap(bench.environment.clients.first)
+    clientA.send([7, 7, 7])
+    chip.receive([8], port: 0)
+    XCTAssertTrue(bench.run { chip.ports[0].sent == [7, 7, 7] && clientA.received == [8] })
+
+    // A line coding on one port leaves the other where it was.
+    let before = chip.ports[0].line.bitsPerSecond
+    clientB.request(
+      .setLineCoding(
+        SerialLineCoding(bitsPerSecond: 38_400, dataBits: 8, parity: .none, stopBits: .one),
+        tag: 5))
+    XCTAssertTrue(bench.run { clientB.replies[5] != nil })
+    XCTAssertEqual(clientB.replies[5], .done)
+    XCTAssertEqual(chip.ports[1].line.bitsPerSecond, 38_400)
+    XCTAssertEqual(chip.ports[0].line.bitsPerSecond, before)
+    bench.assertClean()
+  }
+
+  func testAFourPortChipBringsUpEveryPort() async throws {
+    let bench = try Bench(chip: SimulatedFTDIMulti(ports: 4, highSpeed: true))
+    guard case .success = await bench.start() else { return XCTFail("did not start") }
+    XCTAssertEqual(bench.manager.children.count, 4)
+    XCTAssertEqual(bench.manager.registrations.count, 4)
+    XCTAssertEqual(bench.bus.opened, 4)
+    XCTAssertEqual(
+      bench.manager.children.compactMap { $0.input.properties["usb.interfaceNumber"]?.numeric }
+        .sorted(),
+      [0, 1, 2, 3])
+    let chip = try XCTUnwrap(bench.bus.device as? SimulatedFTDIMulti)
+    for port in chip.ports {
+      XCTAssertTrue(port.line.bitsPerSecond != 0)
+    }
+    // The ports answer state independently.
+    for (index, registration) in bench.manager.registrations.enumerated() {
+      let state = try registration.endpoint.state().get()
+      XCTAssertEqual(state.lineCoding?.bitsPerSecond, 9600, "port \(index)")
+    }
+    bench.assertClean()
+  }
+
+  func testAMultiPortChipStopsAsOneDevice() async throws {
+    let bench = try Bench(chip: SimulatedFTDIMulti(ports: 2, highSpeed: true))
+    guard case .success = await bench.start() else { return XCTFail("did not start") }
+    guard case .success = await bench.driver.stop(reason: .unbind) else {
+      return XCTFail("did not stop")
+    }
+    XCTAssertEqual(bench.bus.opened, bench.bus.closed)
+    XCTAssertTrue(bench.bus.sessions.isEmpty)
+    XCTAssertEqual(bench.environment.releases, 1)
+    // The ports' nodes are gone and their endpoints answer no more.
+    XCTAssertEqual(bench.manager.children.count, 0)
+    XCTAssertEqual(bench.manager.unpublished.count, 2)
+    for registration in bench.manager.registrations {
+      guard case .failure(.deviceRemoved) = registration.endpoint.state() else {
+        return XCTFail("a port still answers")
+      }
+    }
+  }
+
+  func testAMultiPortChipsInterfaceNodesAreNotTheDrivers() async throws {
+    let bench = try Bench(chip: SimulatedFTDIMulti(ports: 2, highSpeed: true), interface: 1)
+    let probed = await bench.driver.probe(node: bench.manager.info)
+    guard case .decline = probed else { return XCTFail("\(probed)") }
+    guard case .failure = await bench.start() else {
+      return XCTFail("an interface node started the multi-port chip's driver")
+    }
+    XCTAssertEqual(bench.bus.opened, 0)
+  }
+
+  func testAMultiPortChipSuspendsAndResumesAsOneDevice() async throws {
+    let bench = try Bench(chip: SimulatedFTDIMulti(ports: 2, highSpeed: true))
+    guard case .success = await bench.start() else { return XCTFail("did not start") }
+    guard case .success = await bench.driver.suspend(target: .standby) else {
+      return XCTFail("did not suspend")
+    }
+    for session in bench.bus.sessions.values {
+      XCTAssertTrue(bench.run { session.outstanding == 0 })
+    }
+    let chip = try XCTUnwrap(bench.bus.device as? SimulatedFTDIMulti)
+    let clientA = try XCTUnwrap(bench.environment.clients.first)
+    let clientB = try XCTUnwrap(bench.environment.clients.dropFirst().first)
+    clientA.send([1])
+    clientB.send([2])
+    bench.run(turns: 50) { false }
+    XCTAssertEqual(chip.ports[0].sent, [])
+    XCTAssertEqual(chip.ports[1].sent, [])
+    guard case .success = await bench.driver.resume() else { return XCTFail("did not resume") }
+    XCTAssertTrue(bench.run { chip.ports[0].sent == [1] && chip.ports[1].sent == [2] })
+    bench.assertClean()
+  }
+
 }
+

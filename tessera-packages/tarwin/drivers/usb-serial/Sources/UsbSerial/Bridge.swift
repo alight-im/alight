@@ -5,7 +5,8 @@ import TarwinDeviceKit
 // with a bulk pair, and the vendor's own control requests for the line.
 // Written from the chips' published interface descriptions: Silicon Labs
 // AN571 (CP210x), FTDI AN232B-05 and the D2XX request set (FT232B, FT232R,
-// FT232H, FT-X), and WCH's CH340/CH341 register description.
+// FT232H, FT-X, FT2232C, FT2232H and FT4232H), and WCH's CH340/CH341
+// register description.
 //
 // The bytes travel exactly as an ACM function's do (`UsbSerialDriver`);
 // what differs is told here: which requests set the line, how the chip
@@ -19,8 +20,13 @@ public enum UsbSerialDialect: Equatable, Sendable {
   /// Silicon Labs CP2101 to CP2108. Requests go to the interface, so each
   /// port of a multi-port chip is a function of its own.
   case cp210x
-  /// FTDI's single-port chips. `highSpeed` chips divide a 120 MHz clock.
-  case ftdi(highSpeed: Bool)
+  /// FTDI's chips. `highSpeed` chips divide a 120 MHz clock. `channelled`
+  /// chips (the FT2232C, FT2232H, FT4232H and FT232H generation) address
+  /// every request to one port: the port's channel, one more than its
+  /// interface number, is the index's low byte and the divisor's high bits
+  /// move to the index's high byte. The older single-port chips have no
+  /// channels and take the divisor's bit 16 in the index's low bits.
+  case ftdi(highSpeed: Bool, channelled: Bool)
   /// WCH CH340 and CH341 in serial mode.
   case ch34x
   /// Prolific PL2303-family single-port chips. The releases differ in
@@ -71,6 +77,13 @@ public struct UsbSerialBridge: Equatable, Sendable {
   /// is the device node's, where an interface's session may not send them.
   public var ownsDevice: Bool { family != .cp210x }
 
+  /// Whether the chip is several ports behind one device: its driver is
+  /// the device node's and serves one serial port per vendor interface.
+  /// The single-port FTDI identities share nothing of this.
+  public var multiport: Bool {
+    family == .ftdi && (product == 0x6010 || product == 0x6011)
+  }
+
   /// The chips this driver knows, by the identities their makers gave
   /// them. A product that carries its own identity on such a chip needs
   /// an entry (or a vendor's driver).
@@ -79,6 +92,8 @@ public struct UsbSerialBridge: Equatable, Sendable {
     UsbSerialBridge(vendor: 0x10c4, product: 0xea70, family: .cp210x),  // CP2105
     UsbSerialBridge(vendor: 0x10c4, product: 0xea71, family: .cp210x),  // CP2108
     UsbSerialBridge(vendor: 0x0403, product: 0x6001, family: .ftdi),  // FT232B, FT232R
+    UsbSerialBridge(vendor: 0x0403, product: 0x6010, family: .ftdi),  // FT2232C, FT2232H
+    UsbSerialBridge(vendor: 0x0403, product: 0x6011, family: .ftdi),  // FT4232H
     UsbSerialBridge(vendor: 0x0403, product: 0x6014, family: .ftdi),  // FT232H
     UsbSerialBridge(vendor: 0x0403, product: 0x6015, family: .ftdi),  // FT-X
     UsbSerialBridge(vendor: 0x1a86, product: 0x7523, family: .ch34x),  // CH340
@@ -129,12 +144,20 @@ public struct UsbSerialBridge: Equatable, Sendable {
       }
     case .ftdi:
       // bcdDevice names the chip generation (AN232B-05 and the data
-      // sheets): 4.00 FT232B, 6.00 FT232R, 9.00 FT232H, 10.00 FT-X. The
-      // older FT8U232AM divides differently, and the multi-port chips
-      // (5.00, 7.00, 8.00) are several ports behind one device.
+      // sheets): 4.00 FT232B, 6.00 FT232R, 9.00 FT232H, 10.00 FT-X, and
+      // the channelled generations: 5.00 FT2232C, 7.00 FT2232H, 8.00
+      // FT4232H and the single-port 9.00 among them. The older FT8U232AM
+      // divides differently.
+      // On a channelled generation every request names its port in the
+      // index's low byte, one more than the port's interface number: the
+      // reference behaviour of these chips, which the single-port FT232H
+      // shares at its one channel, is what the request encodings below
+      // follow.
       switch device.deviceVersion {
-      case 0x0400, 0x0600, 0x1000: return .ftdi(highSpeed: false)
-      case 0x0900: return .ftdi(highSpeed: true)
+      case 0x0400, 0x0600, 0x1000: return .ftdi(highSpeed: false, channelled: false)
+      case 0x0500: return .ftdi(highSpeed: false, channelled: true)  // FT2232C
+      case 0x0700, 0x0800: return .ftdi(highSpeed: true, channelled: true)  // FT2232H, FT4232H
+      case 0x0900: return .ftdi(highSpeed: true, channelled: true)  // FT232H
       default: return nil
       }
     }
@@ -215,9 +238,11 @@ extension UsbSerialFunction {
       return [UsbSerialControl(requestType: 0x41, request: 0x00, value: 1, index: port)] + line
         + lineRequests([])
     case .ftdi:
-      // Reset, then no flow control.
-      return [UsbSerialControl(requestType: 0x40, request: 0, value: 0, index: 0)] + line + [
-        UsbSerialControl(requestType: 0x40, request: 2, value: 0, index: 0)
+      // Reset, then no flow control. Both name the port's channel on the
+      // generations that have channels.
+      let channel = ftdiChannel ?? 0
+      return [UsbSerialControl(requestType: 0x40, request: 0, value: 0, index: channel)] + line + [
+        UsbSerialControl(requestType: 0x40, request: 2, value: 0, index: channel)
       ] + lineRequests([])
     case .ch34x:
       // The chip's version, which starts it listening, then serial mode.
@@ -249,6 +274,13 @@ extension UsbSerialFunction {
 
   private var port: UInt16 { UInt16(controlInterface) }
 
+  /// The FTDI channel of the function's interface: one more than its
+  /// number. Nil for a chip of the generations before channels.
+  private var ftdiChannel: UInt16? {
+    guard case .ftdi(_, let channelled) = dialect, channelled else { return nil }
+    return port + 1
+  }
+
   /// The requests that set `coding`; nil when the chip has no such line.
   func codingRequests(_ coding: SerialLineCoding) -> [UsbSerialControl]? {
     guard coding.isValid else { return nil }
@@ -279,21 +311,25 @@ extension UsbSerialFunction {
           value: UInt16(coding.stopBits.rawValue) | UInt16(coding.parity.rawValue) << 4
             | UInt16(coding.dataBits) << 8, index: port),
       ]
-    case .ftdi(let highSpeed):
+    case .ftdi(let highSpeed, let channelled):
       // The chip frames seven or eight bits.
       guard coding.dataBits >= 7,
         let divisor = Self.ftdiDivisor(bitsPerSecond: rate, highSpeed: highSpeed)
       else { return nil }
-      // The single-port chips take the divisor's bit 16 in the index; the
-      // FT232H takes bits 16 and up in the index's high byte.
-      let index = highSpeed ? UInt16(divisor >> 16) << 8 : UInt16(divisor >> 16)
+      // The chips before channels take the divisor's bit 16 in the
+      // index's low bits. On the channelled generations the low byte is
+      // the port's channel and bits 16 and up of the divisor move to the
+      // index's high byte.
+      let channel = ftdiChannel ?? 0
+      let index = channelled
+        ? UInt16(divisor >> 16) << 8 | channel : UInt16(divisor >> 16)
       return [
         UsbSerialControl(
           requestType: 0x40, request: 3, value: UInt16(divisor & 0xffff), index: index),
         UsbSerialControl(
           requestType: 0x40, request: 4,
           value: UInt16(coding.dataBits) | UInt16(coding.parity.rawValue) << 8
-            | UInt16(coding.stopBits.rawValue) << 11, index: 0),
+            | UInt16(coding.stopBits.rawValue) << 11, index: channel),
       ]
     case .ch34x:
       guard coding.stopBits != .onePointFive,
@@ -337,7 +373,10 @@ extension UsbSerialFunction {
       // SET_MHS: the levels, and above them which of the two to change.
       return [UsbSerialControl(requestType: 0x41, request: 0x07, value: 0x0300 | bits, index: port)]
     case .ftdi:
-      return [UsbSerialControl(requestType: 0x40, request: 1, value: 0x0300 | bits, index: 0)]
+      return [
+        UsbSerialControl(
+          requestType: 0x40, request: 1, value: 0x0300 | bits, index: ftdiChannel ?? 0)
+      ]
     case .ch34x:
       // DTR is bit 5 and RTS bit 6, and the chip takes them inverted.
       let levels: UInt16 = (lines.contains(.dataTerminalReady) ? 0x20 : 0)
