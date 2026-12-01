@@ -1,6 +1,33 @@
 import XCTest
 @testable import TVMMDevices
 
+private struct BlockReadAttempt: Equatable {
+  var byteOffset: UInt64
+  var count: Int
+}
+
+private final class GatedBlockBackend: VirtioBlockBackend, @unchecked Sendable {
+  var readAnswer: VirtioBlockReadAnswer = .wait
+  var writeAnswer: VirtioBlockOperationAnswer = .wait
+  var readAttempts: [BlockReadAttempt] = []
+  var writeAttempts: [(byteOffset: UInt64, bytes: [UInt8])] = []
+  var storage = [UInt8](repeating: 0, count: 16 * 512)
+
+  func readBlocks(at byteOffset: UInt64, count: Int) -> VirtioBlockReadAnswer {
+    readAttempts.append(BlockReadAttempt(byteOffset: byteOffset, count: count))
+    return readAnswer
+  }
+
+  func writeBlocks(at byteOffset: UInt64, bytes: [UInt8]) -> VirtioBlockOperationAnswer {
+    writeAttempts.append((byteOffset, bytes))
+    if writeAnswer == .completed {
+      let start = Int(byteOffset)
+      storage.replaceSubrange(start..<(start + bytes.count), with: bytes)
+    }
+    return writeAnswer
+  }
+}
+
 final class BlockTests: XCTestCase {
   private let descriptorTable: UInt64 = 0x1000
   private let driverArea: UInt64 = 0x2000
@@ -57,13 +84,26 @@ final class BlockTests: XCTestCase {
   }
 
   private func publishTwoPartRequest(
-    memory: ByteMemory, layout: SplitVirtqueueLayout, readable: [UInt8], statusAddress: UInt64
+    memory: ByteMemory, layout: SplitVirtqueueLayout, readable: [UInt8], statusAddress: UInt64,
+    ringIndex: Int = 0, availableIndex: UInt16 = 1
   ) throws {
     try memory.writeBytes(at: 0x4000, bytes: readable)
     try descriptor(memory, index: 0, address: 0x4000, length: UInt32(readable.count), flags: 1, next: 1)
     try descriptor(memory, index: 1, address: statusAddress, length: 1, flags: 2)
-    try memory.writeUInt16(at: layout.availableRingAddress(0), value: 0)
-    try memory.writeUInt16(at: layout.availableIndexAddress, value: 1)
+    try memory.writeUInt16(at: layout.availableRingAddress(ringIndex), value: 0)
+    try memory.writeUInt16(at: layout.availableIndexAddress, value: availableIndex)
+  }
+
+  private func readStorage(_ backend: InMemoryBlockBackend, at offset: UInt64, count: Int) -> [UInt8] {
+    guard case .data(let bytes) = backend.readBlocks(at: offset, count: count) else {
+      XCTFail("in-memory read failed")
+      return []
+    }
+    return bytes
+  }
+
+  private func writeStorage(_ backend: InMemoryBlockBackend, at offset: UInt64, bytes: [UInt8]) {
+    XCTAssertEqual(backend.writeBlocks(at: offset, bytes: bytes), .completed)
   }
 
   func testWriteThenReadUsesExactlyTheDataAndStatusBytes() throws {
@@ -77,10 +117,12 @@ final class BlockTests: XCTestCase {
       memory: memory, layout: layout,
       readable: header(VirtioBlockRequestType.output.rawValue, sector: 2) + payload,
       statusAddress: 0x5000)
-    XCTAssertTrue(try XCTUnwrap(device.processOne(queue: 0, layout: layout, memory: memory, backend: backend)))
+    XCTAssertEqual(
+      try device.processOne(queue: 0, layout: layout, memory: memory, backend: backend),
+      .completed(interrupt: true))
     XCTAssertEqual(try memory.readUInt8(at: 0x5000), VirtioBlockStatus.ok.rawValue)
     XCTAssertEqual(try memory.readUInt32(at: layout.usedRingAddress(0) + 4), 1)
-    XCTAssertEqual(try backend.readBlocks(at: 1024, count: 512), payload)
+    XCTAssertEqual(readStorage(backend, at: 1024, count: 512), payload)
 
     // Reuse descriptor memory for a read: one readable header, one writable
     // data buffer and a final writable status byte.
@@ -91,7 +133,9 @@ final class BlockTests: XCTestCase {
     try descriptor(memory, index: 2, address: 0x5001, length: 1, flags: 2)
     try memory.writeUInt16(at: layout.availableRingAddress(1), value: 0)
     try memory.writeUInt16(at: layout.availableIndexAddress, value: 2)
-    XCTAssertTrue(try XCTUnwrap(device.processOne(queue: 0, layout: layout, memory: memory, backend: backend)))
+    XCTAssertEqual(
+      try device.processOne(queue: 0, layout: layout, memory: memory, backend: backend),
+      .completed(interrupt: true))
     XCTAssertEqual(try memory.readBytes(at: 0x6000, count: 512), payload)
     XCTAssertEqual(try memory.readUInt8(at: 0x5001), VirtioBlockStatus.ok.rawValue)
     XCTAssertEqual(try memory.readUInt32(at: layout.usedRingAddress(1) + 4), 513)
@@ -105,7 +149,9 @@ final class BlockTests: XCTestCase {
     try publishTwoPartRequest(
       memory: memory, layout: layout,
       readable: header(VirtioBlockRequestType.flush.rawValue), statusAddress: 0x5000)
-    _ = try XCTUnwrap(device.processOne(queue: 0, layout: layout, memory: memory, backend: backend))
+    XCTAssertEqual(
+      try device.processOne(queue: 0, layout: layout, memory: memory, backend: backend),
+      .completed(interrupt: true))
     XCTAssertEqual(backend.flushCount, 1)
     XCTAssertEqual(try memory.readUInt8(at: 0x5000), VirtioBlockStatus.ok.rawValue)
   }
@@ -114,7 +160,7 @@ final class BlockTests: XCTestCase {
     let memory = ByteMemory(size: 0x9000)
     let layout = layout()
     let backend = InMemoryBlockBackend(capacitySectors: 16)
-    try backend.writeBlocks(at: 0, bytes: [UInt8](repeating: 0xaa, count: 16 * 512))
+    writeStorage(backend, at: 0, bytes: [UInt8](repeating: 0xaa, count: 16 * 512))
     var device = try device()
 
     let segment = bytesLE64(1) + bytesLE32(2) + bytesLE32(0)
@@ -122,23 +168,27 @@ final class BlockTests: XCTestCase {
       memory: memory, layout: layout,
       readable: header(VirtioBlockRequestType.discard.rawValue) + segment,
       statusAddress: 0x5000)
-    _ = try XCTUnwrap(device.processOne(queue: 0, layout: layout, memory: memory, backend: backend))
+    XCTAssertEqual(
+      try device.processOne(queue: 0, layout: layout, memory: memory, backend: backend),
+      .completed(interrupt: true))
     XCTAssertEqual(try memory.readUInt8(at: 0x5000), VirtioBlockStatus.ok.rawValue)
     XCTAssertEqual(backend.discardLog, [VirtioBlockRange(sector: 1, sectorCount: 2)])
-    XCTAssertEqual(try backend.readBlocks(at: 512, count: 1024), [UInt8](repeating: 0, count: 1024))
+    XCTAssertEqual(readStorage(backend, at: 512, count: 1024), [UInt8](repeating: 0, count: 1024))
 
     try memory.writeBytes(at: descriptorTable, bytes: [UInt8](repeating: 0, count: 16 * 8))
-    try backend.writeBlocks(at: 4 * 512, bytes: [UInt8](repeating: 0xbb, count: 1024))
+    writeStorage(backend, at: 4 * 512, bytes: [UInt8](repeating: 0xbb, count: 1024))
     let zeroSegment = bytesLE64(4) + bytesLE32(2) + bytesLE32(1)
     try publishTwoPartRequest(
       memory: memory, layout: layout,
       readable: header(VirtioBlockRequestType.writeZeroes.rawValue) + zeroSegment,
       statusAddress: 0x5001)
     try memory.writeUInt16(at: layout.availableIndexAddress, value: 2)
-    _ = try XCTUnwrap(device.processOne(queue: 0, layout: layout, memory: memory, backend: backend))
+    XCTAssertEqual(
+      try device.processOne(queue: 0, layout: layout, memory: memory, backend: backend),
+      .completed(interrupt: true))
     XCTAssertEqual(try memory.readUInt8(at: 0x5001), VirtioBlockStatus.ok.rawValue)
     XCTAssertEqual(backend.writeZeroesLog, [VirtioBlockRange(sector: 4, sectorCount: 2, unmap: true)])
-    XCTAssertEqual(try backend.readBlocks(at: 4 * 512, count: 1024), [UInt8](repeating: 0, count: 1024))
+    XCTAssertEqual(readStorage(backend, at: 4 * 512, count: 1024), [UInt8](repeating: 0, count: 1024))
   }
 
   func testReadOnlyWriteCompletesWithIoErrorAndDoesNotWriteBackend() throws {
@@ -151,9 +201,11 @@ final class BlockTests: XCTestCase {
       readable: header(VirtioBlockRequestType.output.rawValue, sector: 0)
         + [UInt8](repeating: 0xff, count: 512),
       statusAddress: 0x5000)
-    _ = try XCTUnwrap(device.processOne(queue: 0, layout: layout, memory: memory, backend: backend))
+    XCTAssertEqual(
+      try device.processOne(queue: 0, layout: layout, memory: memory, backend: backend),
+      .completed(interrupt: true))
     XCTAssertEqual(try memory.readUInt8(at: 0x5000), VirtioBlockStatus.ioError.rawValue)
-    XCTAssertEqual(try backend.readBlocks(at: 0, count: 512), [UInt8](repeating: 0, count: 512))
+    XCTAssertEqual(readStorage(backend, at: 0, count: 512), [UInt8](repeating: 0, count: 512))
   }
 
   func testUnknownRequestTypeIsUnsupportedButStillCompletes() throws {
@@ -163,7 +215,9 @@ final class BlockTests: XCTestCase {
     var device = try device()
     try publishTwoPartRequest(
       memory: memory, layout: layout, readable: header(0xffff), statusAddress: 0x5000)
-    _ = try XCTUnwrap(device.processOne(queue: 0, layout: layout, memory: memory, backend: backend))
+    XCTAssertEqual(
+      try device.processOne(queue: 0, layout: layout, memory: memory, backend: backend),
+      .completed(interrupt: true))
     XCTAssertEqual(try memory.readUInt8(at: 0x5000), VirtioBlockStatus.unsupported.rawValue)
     XCTAssertEqual(try memory.readUInt32(at: layout.usedRingAddress(0) + 4), 1)
   }
@@ -177,9 +231,181 @@ final class BlockTests: XCTestCase {
     try publishTwoPartRequest(
       memory: memory, layout: second,
       readable: header(VirtioBlockRequestType.flush.rawValue), statusAddress: 0x5000)
-    XCTAssertNil(try device.processOne(queue: 0, layout: first, memory: memory, backend: backend))
-    XCTAssertNotNil(try device.processOne(queue: 1, layout: second, memory: memory, backend: backend))
+    XCTAssertEqual(
+      try device.processOne(queue: 0, layout: first, memory: memory, backend: backend), .idle)
+    guard case .completed = try device.processOne(
+      queue: 1, layout: second, memory: memory, backend: backend)
+    else {
+      XCTFail("second queue did not complete its flush")
+      return
+    }
     XCTAssertEqual(backend.flushCount, 1)
     XCTAssertEqual(try memory.readUInt8(at: 0x5000), VirtioBlockStatus.ok.rawValue)
+  }
+
+  func testWriteWaitRetriesTheSnapshottedOperationWithoutPublishing() throws {
+    let memory = ByteMemory(size: 0x9000)
+    let layout = layout()
+    let backend = GatedBlockBackend()
+    var device = try device()
+    let payload = (0..<512).map { UInt8(truncatingIfNeeded: $0 + 17) }
+    try publishTwoPartRequest(
+      memory: memory, layout: layout,
+      readable: header(VirtioBlockRequestType.output.rawValue, sector: 2) + payload,
+      statusAddress: 0x5000)
+
+    XCTAssertEqual(
+      try device.processOne(queue: 0, layout: layout, memory: memory, backend: backend), .waiting)
+    XCTAssertEqual(backend.writeAttempts.map { $0.bytes }, [payload])
+    XCTAssertEqual(try memory.readUInt16(at: layout.usedIndexAddress), 0)
+
+    // Once the device has accepted the chain head, the retry is the operation
+    // snapshot owned by the device. Later guest memory mutation cannot turn it
+    // into a different write.
+    try memory.writeBytes(at: 0x4010, bytes: [UInt8](repeating: 0xff, count: 512))
+    backend.writeAnswer = .completed
+    XCTAssertEqual(
+      try device.processOne(queue: 0, layout: layout, memory: memory, backend: backend),
+      .completed(interrupt: true))
+    XCTAssertEqual(backend.writeAttempts.map { $0.bytes }, [payload, payload])
+    XCTAssertEqual(Array(backend.storage[1024..<1536]), payload)
+    XCTAssertEqual(try memory.readUInt8(at: 0x5000), VirtioBlockStatus.ok.rawValue)
+    XCTAssertEqual(try memory.readUInt16(at: layout.usedIndexAddress), 1)
+  }
+
+  func testReadWaitPublishesNothingAndThenFillsTheOriginalBuffer() throws {
+    let memory = ByteMemory(size: 0x9000)
+    let layout = layout()
+    let backend = GatedBlockBackend()
+    var device = try device()
+    try memory.writeBytes(at: 0x4000, bytes: header(VirtioBlockRequestType.input.rawValue, sector: 1))
+    try descriptor(memory, index: 0, address: 0x4000, length: 16, flags: 1, next: 1)
+    try descriptor(memory, index: 1, address: 0x6000, length: 512, flags: 2 | 1, next: 2)
+    try descriptor(memory, index: 2, address: 0x5000, length: 1, flags: 2)
+    try memory.writeUInt16(at: layout.availableRingAddress(0), value: 0)
+    try memory.writeUInt16(at: layout.availableIndexAddress, value: 1)
+
+    XCTAssertEqual(
+      try device.processOne(queue: 0, layout: layout, memory: memory, backend: backend), .waiting)
+    XCTAssertEqual(backend.readAttempts, [BlockReadAttempt(byteOffset: 512, count: 512)])
+    XCTAssertEqual(try memory.readBytes(at: 0x6000, count: 512), [UInt8](repeating: 0, count: 512))
+    XCTAssertEqual(try memory.readUInt16(at: layout.usedIndexAddress), 0)
+
+    let payload = (0..<512).map { UInt8(truncatingIfNeeded: 255 - $0) }
+    backend.readAnswer = .data(payload)
+    XCTAssertEqual(
+      try device.processOne(queue: 0, layout: layout, memory: memory, backend: backend),
+      .completed(interrupt: true))
+    XCTAssertEqual(
+      backend.readAttempts,
+      [BlockReadAttempt(byteOffset: 512, count: 512), BlockReadAttempt(byteOffset: 512, count: 512)])
+    XCTAssertEqual(try memory.readBytes(at: 0x6000, count: 512), payload)
+    XCTAssertEqual(try memory.readUInt8(at: 0x5000), VirtioBlockStatus.ok.rawValue)
+    XCTAssertEqual(try memory.readUInt32(at: layout.usedRingAddress(0) + 4), 513)
+  }
+
+  func testRetainedWriteKeepsSameQueueOrderAheadOfYoungerWork() throws {
+    let memory = ByteMemory(size: 0xa000)
+    let layout = layout()
+    let backend = GatedBlockBackend()
+    var device = try device()
+    let first = [UInt8](repeating: 0x11, count: 512)
+    let second = [UInt8](repeating: 0x22, count: 512)
+
+    try memory.writeBytes(
+      at: 0x4000, bytes: header(VirtioBlockRequestType.output.rawValue, sector: 0) + first)
+    try descriptor(memory, index: 0, address: 0x4000, length: 528, flags: 1, next: 1)
+    try descriptor(memory, index: 1, address: 0x5000, length: 1, flags: 2)
+    try memory.writeBytes(
+      at: 0x4300, bytes: header(VirtioBlockRequestType.output.rawValue, sector: 2) + second)
+    try descriptor(memory, index: 2, address: 0x4300, length: 528, flags: 1, next: 3)
+    try descriptor(memory, index: 3, address: 0x5001, length: 1, flags: 2)
+    try memory.writeUInt16(at: layout.availableRingAddress(0), value: 0)
+    try memory.writeUInt16(at: layout.availableRingAddress(1), value: 2)
+    try memory.writeUInt16(at: layout.availableIndexAddress, value: 2)
+
+    XCTAssertEqual(
+      try device.processOne(queue: 0, layout: layout, memory: memory, backend: backend), .waiting)
+    XCTAssertEqual(
+      try device.processOne(queue: 0, layout: layout, memory: memory, backend: backend), .waiting)
+    XCTAssertEqual(backend.writeAttempts.map { $0.bytes }, [first, first])
+    XCTAssertEqual(try memory.readUInt16(at: layout.usedIndexAddress), 0)
+
+    backend.writeAnswer = .completed
+    XCTAssertEqual(
+      try device.processOne(queue: 0, layout: layout, memory: memory, backend: backend),
+      .completed(interrupt: true))
+    XCTAssertEqual(
+      try device.processOne(queue: 0, layout: layout, memory: memory, backend: backend),
+      .completed(interrupt: true))
+    XCTAssertEqual(backend.writeAttempts.map { $0.bytes }, [first, first, first, second])
+    XCTAssertEqual(try memory.readUInt16(at: layout.usedIndexAddress), 2)
+    XCTAssertEqual(try memory.readUInt32(at: layout.usedRingAddress(0)), 0)
+    XCTAssertEqual(try memory.readUInt32(at: layout.usedRingAddress(1)), 2)
+  }
+
+  func testResetCancelsARetainedPreOperationRequest() throws {
+    let memory = ByteMemory(size: 0x8000)
+    let layout = layout()
+    let backend = GatedBlockBackend()
+    var device = try device()
+    let oldPayload = [UInt8](repeating: 0xaa, count: 512)
+    try publishTwoPartRequest(
+      memory: memory, layout: layout,
+      readable: header(VirtioBlockRequestType.output.rawValue, sector: 0) + oldPayload,
+      statusAddress: 0x5000)
+    XCTAssertEqual(
+      try device.processOne(queue: 0, layout: layout, memory: memory, backend: backend), .waiting)
+    XCTAssertEqual(backend.writeAttempts.count, 1)
+
+    try device.writeStatus(0)
+    XCTAssertEqual(device.state.status, [])
+    XCTAssertEqual(device.queues[0].nextAvailableIndex, 0)
+    XCTAssertEqual(device.queues[0].nextUsedIndex, 0)
+    XCTAssertEqual(try memory.readUInt16(at: layout.usedIndexAddress), 0)
+
+    // Reinitialize the reset device and give it a new first request. The
+    // cancelled pre-reset write must not be retried ahead of it.
+    try device.writeStatus(VirtioDeviceStatus.acknowledge.rawValue)
+    try device.writeStatus(
+      VirtioDeviceStatus.acknowledge.rawValue | VirtioDeviceStatus.driver.rawValue)
+    try device.selectFeatures(
+      VirtioFeature.version1 | VirtioFeature.ringIndirectDescriptor
+        | VirtioBlockFeature.flush | VirtioBlockFeature.discard
+        | VirtioBlockFeature.writeZeroes)
+    try device.writeStatus(
+      VirtioDeviceStatus.acknowledge.rawValue | VirtioDeviceStatus.driver.rawValue
+        | VirtioDeviceStatus.featuresOK.rawValue)
+    try device.writeStatus(
+      VirtioDeviceStatus.acknowledge.rawValue | VirtioDeviceStatus.driver.rawValue
+        | VirtioDeviceStatus.featuresOK.rawValue | VirtioDeviceStatus.driverOK.rawValue)
+    let newPayload = [UInt8](repeating: 0xbb, count: 512)
+    try memory.writeBytes(
+      at: 0x4000, bytes: header(VirtioBlockRequestType.output.rawValue, sector: 0) + newPayload)
+    backend.writeAnswer = .completed
+    XCTAssertEqual(
+      try device.processOne(queue: 0, layout: layout, memory: memory, backend: backend),
+      .completed(interrupt: true))
+    XCTAssertEqual(backend.writeAttempts.map { $0.bytes }, [oldPayload, newPayload])
+    XCTAssertEqual(Array(backend.storage[0..<512]), newPayload)
+  }
+
+  func testOuterFramingViolationBreaksOnlyThatQueue() throws {
+    let memory = ByteMemory(size: 0x8000)
+    let layout = layout()
+    let backend = InMemoryBlockBackend(capacitySectors: 16)
+    var device = try device()
+    try memory.writeBytes(at: 0x4000, bytes: header(VirtioBlockRequestType.flush.rawValue))
+    try descriptor(memory, index: 0, address: 0x4000, length: 16, flags: 0)
+    try memory.writeUInt16(at: layout.availableRingAddress(0), value: 0)
+    try memory.writeUInt16(at: layout.availableIndexAddress, value: 1)
+
+    XCTAssertThrowsError(
+      try device.processOne(queue: 0, layout: layout, memory: memory, backend: backend)
+    ) { error in
+      XCTAssertEqual(error as? VirtioBlockDeviceError, .requestMissingStatusByte)
+    }
+    XCTAssertTrue(device.queues[0].broken)
+    XCTAssertEqual(try memory.readUInt16(at: layout.usedIndexAddress), 0)
   }
 }
