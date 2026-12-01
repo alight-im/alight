@@ -10,6 +10,43 @@ public struct TaskExit: Equatable, Sendable {
 public enum ThreadPhase: UInt32 { case created, runnable, blocked, terminated }
 public enum ThreadGate: Equatable { case dispatch, hold, stop }
 
+public struct ThreadLaunch: Equatable, Sendable {
+  /// User instruction pointer of the first frame. The composition validates
+  /// that it is executable user code before installing it in a machine context.
+  public let entry: UInt64
+  public let argument: UInt64
+  /// Inclusive low address and byte size of the user stack mapping. The first
+  /// user stack pointer is derived by the architecture layer from the top;
+  /// Tarwin never treats the low base as the initial sp.
+  public let stackBase: UInt64
+  public let stackSize: UInt64
+  /// Architectural thread-pointer value, preserved per thread by the switch path.
+  public let threadControlBlock: UInt64
+  /// Required user shadow-stack payload before page rounding. Tarwin §11.3:
+  /// one eighth of the user stack, rounded up to a byte, at least 16 KiB.
+  public let shadowBytes: UInt64
+  /// The mapping below stackBase must be an inaccessible guard of at least
+  /// this many bytes. The memory layer proves this before creation is joined.
+  public static let minimumGuardBytes: UInt64 = 64 * 1024
+  public static let minimumShadowBytes: UInt64 = 16 * 1024
+
+  public init?(
+    entry: UInt64, argument: UInt64, stackBase: UInt64, stackSize: UInt64,
+    threadControlBlock: UInt64
+  ) {
+    guard entry != 0, stackBase != 0, stackSize != 0, threadControlBlock != 0,
+      stackBase <= UInt64.max - stackSize
+    else { return nil }
+    self.entry = entry
+    self.argument = argument
+    self.stackBase = stackBase
+    self.stackSize = stackSize
+    self.threadControlBlock = threadControlBlock
+    let eighth = (stackSize - 1) / 8 + 1
+    shadowBytes = max(Self.minimumShadowBytes, eighth)
+  }
+}
+
 /// Store beside the thread object at a stable kernel address. The object
 /// owns its header and this state for the entire lifetime of its handles.
 public struct ThreadExecution: ~Copyable {
@@ -18,6 +55,11 @@ public struct ThreadExecution: ~Copyable {
   public private(set) var phase: ThreadPhase = .created
   public private(set) var exitCode: Int64 = 0
   public private(set) var requestedQos: UInt8 = 0
+  /// Suspended-entry state installed exactly once before Thread.start. The
+  /// architecture context owns register encoding; this value is the object
+  /// lifetime proof that a created thread has a complete entry, stack, TCB
+  /// and shadow-stack reservation.
+  public private(set) var launch: ThreadLaunch?
   fileprivate var selfName: UInt64 = 0
   fileprivate var attached = false
   public init?(header: UnsafePointer<ObjectHeader>, process: ProcessKey, job: JobKey) {
@@ -27,6 +69,16 @@ public struct ThreadExecution: ~Copyable {
     self.header = header
     self.process = process
   }
+  /// Bind creation parameters before admission can make the thread startable.
+  /// The composition calls this after validating the user mapping, its guard,
+  /// the TCB and the machine context allocation, all before publication.
+  @discardableResult
+  public mutating func armLaunch(_ launch: ThreadLaunch) -> Bool {
+    guard phase == .created, self.launch == nil else { return false }
+    self.launch = launch
+    return true
+  }
+
   fileprivate mutating func join(qos: UInt8) {
     attached = true
     requestedQos = qos
@@ -228,7 +280,7 @@ public struct ProcessExecution: ~Copyable {
 
   public mutating func start(_ id: UInt64, tree: borrowing JobTree) -> Bool {
     guard exit == nil, tree.returnGate(member) != .terminate, let t = thread(id),
-      t.pointee.phase == .created
+      t.pointee.phase == .created, t.pointee.launch != nil
     else { return false }
     t.pointee.set(.runnable)
     started = true
