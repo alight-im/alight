@@ -901,7 +901,7 @@ private func withMemorySpace(
         #expect(coldMiss == nil && hotHit != nil)
 
         let recompressed = space.recompressCompressedPage(
-          object, page: 0, pool: &pool, scratch: scratch)
+          object, page: 0, pool: &pool, scratch: scratch, table: &table)
         #expect(recompressed)
         guard let afterRef = space.compressedReference(object, page: 0) else {
           Issue.record("converted reference")
@@ -914,7 +914,7 @@ private func withMemorySpace(
         // The converted block is already zstd: never a recompression
         // candidate again, and a second conversion attempt fails cleanly.
         let againCandidate = space.zstdRecompressionCandidate(pool: pool, coldThreshold: 255)
-        let again = space.recompressCompressedPage(object, page: 0, pool: &pool, scratch: scratch)
+        let again = space.recompressCompressedPage(object, page: 0, pool: &pool, scratch: scratch, table: &table)
         #expect(againCandidate == nil && !again)
 
         // Data survives the lz4 → zstd conversion intact.
@@ -940,7 +940,7 @@ private func withMemorySpace(
           return
         }
         let sharedConverted = space.recompressCompressedPage(
-          object, page: 0, pool: &pool, scratch: scratch)
+          object, page: 0, pool: &pool, scratch: scratch, table: &table)
         #expect(sharedConverted)
         // The clone still holds the original lz4 block and decompresses it.
         let cloneRef = space.compressedReference(clone, page: 0)
@@ -1863,7 +1863,7 @@ private func withMemorySpace(
               // zstd conversion of this page compressed block, when cold and
               // lz4: ownership converts in place, content is invariant.
               _ = space.recompressCompressedPage(
-                object, page: page, pool: &pool, scratch: untaggedScratch)
+                object, page: page, pool: &pool, scratch: untaggedScratch, table: &table)
             case 8:
               if volatileOn {
                 // Survival must exactly match whether a purge was observed

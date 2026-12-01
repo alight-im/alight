@@ -1751,19 +1751,22 @@ public struct MemoryObjectSpace: ~Copyable {
   /// keeps the original compressed representation intact. Clone-shared blocks
   /// convert only this object's reference; other sharers keep valid
   /// references to the old block.
-  public borrowing func recompressCompressedPage(
+  public borrowing func recompressCompressedPage<H: MatchTable>(
     _ handle: MemoryObjectHandle, page: Int,
-    pool: inout CompressedSegment, scratch: UnsafeMutableBufferPointer<UInt8>
+    pool: inout CompressedSegment, scratch: UnsafeMutableBufferPointer<UInt8>, table: inout H
   ) -> Bool {
     guard let object = objectIndex(handle), page >= 0, page < objects[object].pages else {
       return false
     }
     let entry = entryIndex(object, page: page)
-    guard let compressed = entries[entry].compressed,
-      scratch.count == Int(frameBytes(UInt64(pageSize), tagged: entries[entry].compressedTagged))
+    let logical = Int(frameBytes(UInt64(pageSize), tagged: entries[entry].compressedTagged))
+    guard entries[entry].compressed != nil, scratch.count >= logical, scratch.baseAddress != nil
     else { return false }
-    var frame = ScratchFrameBuffer(bytes: scratch)
-    guard let replacement = pool.recompressZstd(compressed, scratch: &frame) else { return false }
+    let scratchPrefix = UnsafeMutableBufferPointer(start: scratch.baseAddress, count: logical)
+    var frame = ScratchFrameBuffer(bytes: scratchPrefix)
+    guard let compressed = entries[entry].compressed,
+      let replacement = pool.recompressZstd(compressed, scratch: &frame, table: &table)
+    else { return false }
     entries[entry].compressed = replacement
     return true
   }

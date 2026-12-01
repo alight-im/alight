@@ -57,7 +57,7 @@ import Testing
 
 @Test func backgroundRecompressionPublishesZstdOrKeepsLz4() {
   var backing = [UInt8](repeating: 0, count: 4096)
-  var slots = [CompressedSlot](repeating: .init(), count: 3)
+  var slots = [CompressedSlot](repeating: .init(), count: 5)
   backing.withUnsafeMutableBufferPointer { bytes in
     slots.withUnsafeMutableBufferPointer { meta in
       guard var pool = CompressedSegment(identity: 11, storage: bytes, slots: meta) else {
@@ -73,7 +73,7 @@ import Testing
       }
       #expect(pool.codec(lz4) == .lz4Reclaim)
       var scratch = buffer(4096)
-      guard let zstd = pool.recompressZstd(lz4, scratch: &scratch) else {
+      guard let zstd = pool.recompressZstd(lz4, scratch: &scratch, table: &table) else {
         Issue.record("recompress")
         return
       }
@@ -83,20 +83,49 @@ import Testing
       let restoredOK = pool.restore(zstd, into: &restored, tagged: false)
       #expect(restoredOK)
       #expect(restored.data == frame.data)
-      let missing = pool.recompressZstd(lz4, scratch: &scratch)
+      let missing = pool.recompressZstd(lz4, scratch: &scratch, table: &table)
       #expect(missing == nil)
+      // A periodic sparse frame now gains a real zstd compressed block rather
+      // than falling back to a page-sized raw block.
       var sparse = buffer(4096)
       for i in stride(from: 0, to: 4096, by: 16) { sparse.data[i] = 0x62 }
       guard let sparseLz4 = pool.store(sparse, tagged: false, table: &table) else {
         Issue.record("sparse lz4")
         return
       }
-      let sparseRecompressed = pool.recompressZstd(sparseLz4, scratch: &scratch)
-      #expect(sparseRecompressed == nil)
-      #expect(pool.codec(sparseLz4) == .lz4Reclaim)
+      guard let sparseRecompressed = pool.recompressZstd(sparseLz4, scratch: &scratch, table: &table)
+      else {
+        Issue.record("sparse recompress")
+        return
+      }
+      #expect(sparseRecompressed.storedBytes < 64)
       var sparseRestored = buffer(4096)
-      let sparseOK = pool.restore(sparseLz4, into: &sparseRestored, tagged: false)
+      let sparseOK = pool.restore(sparseRecompressed, into: &sparseRestored, tagged: false)
       #expect(sparseOK && sparseRestored.data == sparse.data)
+
+      // Many disjoint short repetitions leave too little free room in this
+      // already-populated segment for the conservative one-sequence zstd
+      // frame. Capacity failure must leave the published lz4 block untouched.
+      var fragmented = buffer(4096)
+      var x: UInt32 = 29
+      for chunk in stride(from: 0, to: 4096, by: 128) {
+        for i in 0..<64 {
+          x ^= x << 13; x ^= x >> 17; x ^= x << 5
+          let value = UInt8(truncatingIfNeeded: x)
+          fragmented.data[chunk + i] = value
+          fragmented.data[chunk + 64 + i] = value
+        }
+      }
+      guard let fragmentedLz4 = pool.store(fragmented, tagged: false, table: &table) else {
+        Issue.record("fragmented lz4")
+        return
+      }
+      let fragmentedRecompressed = pool.recompressZstd(fragmentedLz4, scratch: &scratch, table: &table)
+      #expect(fragmentedRecompressed == nil)
+      #expect(pool.codec(fragmentedLz4) == .lz4Reclaim)
+      var fragmentedRestored = buffer(4096)
+      let fragmentedOK = pool.restore(fragmentedLz4, into: &fragmentedRestored, tagged: false)
+      #expect(fragmentedOK && fragmentedRestored.data == fragmented.data)
     }
   }
 }
@@ -171,7 +200,7 @@ import Testing
       pool.ageCompressedBlocks()
       #expect(pool.recompressCandidate(coldThreshold: 31) == page)
       var scratch = buffer(4096)
-      guard let zstd = pool.recompressZstd(page, scratch: &scratch) else {
+      guard let zstd = pool.recompressZstd(page, scratch: &scratch, table: &table) else {
         Issue.record("recompress")
         return
       }
