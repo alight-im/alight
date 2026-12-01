@@ -4,8 +4,9 @@ import TarwinUpdate
 
 // The train release layout: the complete self-describing directory release
 // automation ships. A train package archive, its canonical TRM1 metadata, a
-// bootable recovery volume image and the exact signed recovery boot-set pair
-// that image carries are bound together by one canonical inventory object.
+// bootable recovery volume image, the matching GPT-partitioned physical
+// recovery disk image and the exact signed recovery boot-set pair those images
+// carry are bound together by one canonical inventory object.
 // The inventory uses whole-object SHA-256 digests, so a mirror or release
 // host can detect a missing, truncated, reordered or substituted artifact
 // before the slower cryptographic validation starts. Artifact bytes are
@@ -14,21 +15,23 @@ import TarwinUpdate
 //
 // | Offset | Field |
 // | --- | --- |
-// | 0 | magic `54 52 4C 31` ("TRL1"), `u32` format version 1 |
+// | 0 | magic `54 52 4C 31` ("TRL1"), `u32` format version 2 |
 // | 8 | `u8` year, month, week of the train; 5 zero bytes |
 // | 16 | `u64` security version |
-// | 24 | `u64` object record count, exactly 5 |
-// | 32 | five object records, then a 32-byte SHA-256 trailer |
+// | 24 | `u64` object record count, exactly 6 |
+// | 32 | six object records, then a 32-byte SHA-256 trailer |
 //
 // Each object record is 40 bytes: `u64` object size, then the SHA-256 of the
 // complete object bytes. Records are in the fixed order `train.tpk`,
-// `train.trm`, `recovery.img`, `recovery.tir`, `recovery.sig`; the layout
-// names are part of the contract, so names are not repeated in the record.
+// `train.trm`, `recovery.img`, `recovery-disk.img`, `recovery.tir` and
+// `recovery.sig`; the layout names are part of the contract, so names are not
+// repeated in the record.
 // The trailer is SHA-256 of every inventory byte before it.
 
 public let trainReleasePackageObjectName = "train.tpk"
 public let trainReleaseMetadataObjectName = "train.trm"
 public let trainReleaseRecoveryImageObjectName = "recovery.img"
+public let trainReleaseRecoveryDiskImageObjectName = "recovery-disk.img"
 public let trainReleaseRecoveryArchiveObjectName = "recovery.tir"
 public let trainReleaseRecoverySignatureObjectName = "recovery.sig"
 public let trainReleaseInventoryObjectName = "release.trl"
@@ -40,13 +43,14 @@ public let trainReleaseLayoutObjectNames = [
   trainReleasePackageObjectName,
   trainReleaseMetadataObjectName,
   trainReleaseRecoveryImageObjectName,
+  trainReleaseRecoveryDiskImageObjectName,
   trainReleaseRecoveryArchiveObjectName,
   trainReleaseRecoverySignatureObjectName,
 ]
 
 public let trainReleaseInventoryHeaderBytes = 32
 public let trainReleaseInventoryRecordBytes = 40
-public let trainReleaseInventoryObjectCount = 5
+public let trainReleaseInventoryObjectCount = 6
 public let trainReleaseInventoryTrailerBytes = 32
 
 /// The first way staging or checking a release layout fails its contract.
@@ -91,14 +95,15 @@ public struct TrainReleaseObjectInventory: Equatable {
   }
 }
 
-/// What a release inventory establishes. The five fields are in the fixed
-/// artifact order documented at the top of this file.
+/// What a release inventory establishes. The artifact fields are in the fixed
+/// order documented at the top of this file.
 public struct TrainReleaseInventory: Equatable {
   public var train: TarwinTrainVersion
   public var securityVersion: UInt64
   public var package: TrainReleaseObjectInventory
   public var metadata: TrainReleaseObjectInventory
   public var recoveryImage: TrainReleaseObjectInventory
+  public var recoveryDiskImage: TrainReleaseObjectInventory
   public var recoveryArchive: TrainReleaseObjectInventory
   public var recoverySignature: TrainReleaseObjectInventory
 
@@ -106,6 +111,7 @@ public struct TrainReleaseInventory: Equatable {
     train: TarwinTrainVersion, securityVersion: UInt64,
     package: TrainReleaseObjectInventory, metadata: TrainReleaseObjectInventory,
     recoveryImage: TrainReleaseObjectInventory,
+    recoveryDiskImage: TrainReleaseObjectInventory,
     recoveryArchive: TrainReleaseObjectInventory,
     recoverySignature: TrainReleaseObjectInventory
   ) {
@@ -114,12 +120,16 @@ public struct TrainReleaseInventory: Equatable {
     self.package = package
     self.metadata = metadata
     self.recoveryImage = recoveryImage
+    self.recoveryDiskImage = recoveryDiskImage
     self.recoveryArchive = recoveryArchive
     self.recoverySignature = recoverySignature
   }
 
   public var objectsInCanonicalOrder: [TrainReleaseObjectInventory] {
-    [package, metadata, recoveryImage, recoveryArchive, recoverySignature]
+    [
+      package, metadata, recoveryImage, recoveryDiskImage,
+      recoveryArchive, recoverySignature,
+    ]
   }
 }
 
@@ -165,7 +175,7 @@ public func encodeTrainReleaseInventory(_ inventory: TrainReleaseInventory) -> [
   bytes[1] = 0x52
   bytes[2] = 0x4c
   bytes[3] = 0x31
-  writeInventoryWord(&bytes, at: 4, value: 1, count: 4)
+  writeInventoryWord(&bytes, at: 4, value: 2, count: 4)
   bytes[8] = inventory.train.year
   bytes[9] = inventory.train.month
   bytes[10] = inventory.train.week
@@ -190,7 +200,7 @@ public func decodeTrainReleaseInventory(_ bytes: [UInt8]) throws -> TrainRelease
   }
   let parsed = bytes.withUnsafeBytes { raw -> (UInt8, UInt8, UInt8, UInt64, UInt64) in
     guard raw[0] == 0x54, raw[1] == 0x52, raw[2] == 0x4c, raw[3] == 0x31,
-      readInventoryWord(raw, at: 4, count: 4) == 1
+      readInventoryWord(raw, at: 4, count: 4) == 2
     else { return (0, 0, 0, 0, 0) }
     return (
       raw[8], raw[9], raw[10], readInventoryWord(raw, at: 16, count: 8),
@@ -227,7 +237,8 @@ public func decodeTrainReleaseInventory(_ bytes: [UInt8]) throws -> TrainRelease
   return TrainReleaseInventory(
     train: train, securityVersion: parsed.3,
     package: objects[0], metadata: objects[1], recoveryImage: objects[2],
-    recoveryArchive: objects[3], recoverySignature: objects[4])
+    recoveryDiskImage: objects[3], recoveryArchive: objects[4],
+    recoverySignature: objects[5])
 }
 
 private func regularReleaseFile(_ url: URL) -> Bool {
@@ -304,7 +315,8 @@ private func releaseInventory(
   return TrainReleaseInventory(
     train: train, securityVersion: securityVersion,
     package: objects[0], metadata: objects[1], recoveryImage: objects[2],
-    recoveryArchive: objects[3], recoverySignature: objects[4])
+    recoveryDiskImage: objects[3], recoveryArchive: objects[4],
+    recoverySignature: objects[5])
 }
 
 /// Write the complete release tree under a temporary sibling and move it
@@ -315,7 +327,8 @@ private func releaseInventory(
 /// gap.
 private func stageReleaseTree(
   from extraction: URL, output: String, train: TarwinTrainVersion,
-  securityVersion: UInt64, recoveryBootSet: (archive: [UInt8], signature: [UInt8])
+  securityVersion: UInt64, systemRoot: Digest256,
+  recoveryBootSet: (archive: [UInt8], signature: [UInt8])
 ) throws -> TrainReleaseInventory {
   let finalRoot = URL(fileURLWithPath: output, isDirectory: true)
   guard !FileManager.default.fileExists(atPath: finalRoot.path) else {
@@ -334,13 +347,15 @@ private func stageReleaseTree(
   let packageURL = releaseObjectURL(staging, trainReleasePackageObjectName)
   let metadataURL = releaseObjectURL(staging, trainReleaseMetadataObjectName)
   let imageURL = releaseObjectURL(staging, trainReleaseRecoveryImageObjectName)
+  let diskImageURL = releaseObjectURL(staging, trainReleaseRecoveryDiskImageObjectName)
   let archiveURL = releaseObjectURL(staging, trainReleaseRecoveryArchiveObjectName)
   let signatureURL = releaseObjectURL(staging, trainReleaseRecoverySignatureObjectName)
 
   _ = try packTrainPublication(directory: extraction.path, output: packageURL.path)
   _ = try emitTrainReleaseMetadata(package: packageURL.path, output: metadataURL.path)
-  try stageRecoveryVolumeImage(
-    from: extraction, output: imageURL.path, recoveryBootSet: recoveryBootSet)
+  try stageRecoveryVolumeAndDiskImages(
+    from: extraction, volumeOutput: imageURL.path, diskOutput: diskImageURL.path,
+    recoveryBootSet: recoveryBootSet, systemRoot: systemRoot)
   try writeSmallReleaseObject(
     recoveryBootSet.archive, to: archiveURL, path: trainReleaseRecoveryArchiveObjectName)
   try writeSmallReleaseObject(
@@ -457,7 +472,7 @@ private func exactReleaseFileBytes(_ first: URL, _ second: URL) -> Bool {
 /// so a foreign FAT geometry, object order or archive spelling is rejected.
 private func checkExactReleaseArtifacts(
   root: URL, extraction: URL,
-  recoveryBootSet: (archive: [UInt8], signature: [UInt8])
+  recoveryBootSet: (archive: [UInt8], signature: [UInt8]), systemRoot: Digest256
 ) throws -> TrainReleaseMetadata {
   let work = FileManager.default.temporaryDirectory
     .appendingPathComponent(UUID().uuidString, isDirectory: true)
@@ -484,12 +499,29 @@ private func checkExactReleaseArtifacts(
   try checkBootableVolumeImage(
     imagePath, against: extraction,
     recoveryArchive: recoveryBootSet.archive, recoverySignature: recoveryBootSet.signature)
+
+  let diskImagePath = releaseObjectURL(root, trainReleaseRecoveryDiskImageObjectName).path
+  guard let diskMedium = RecoveryVolumeImageFile(updatingAt: diskImagePath) else {
+    throw TrainReleaseLayoutError.unreadable(trainReleaseRecoveryDiskImageObjectName)
+  }
+  defer { try? diskMedium.close() }
+  try checkBootableDiskImage(
+    medium: diskMedium, image: diskImagePath, against: extraction,
+    recoveryArchive: recoveryBootSet.archive, recoverySignature: recoveryBootSet.signature,
+    recoveryBootSet: recoveryBootSet, systemRoot: systemRoot)
+
   let reproducedImage = work.appendingPathComponent(trainReleaseRecoveryImageObjectName)
-  try stageRecoveryVolumeImage(
-    from: extraction, output: reproducedImage.path, recoveryBootSet: recoveryBootSet)
+  let reproducedDiskImage = work.appendingPathComponent(trainReleaseRecoveryDiskImageObjectName)
+  try stageRecoveryVolumeAndDiskImages(
+    from: extraction, volumeOutput: reproducedImage.path,
+    diskOutput: reproducedDiskImage.path,
+    recoveryBootSet: recoveryBootSet, systemRoot: systemRoot)
   guard exactReleaseFileBytes(
     reproducedImage, releaseObjectURL(root, trainReleaseRecoveryImageObjectName))
   else { throw TrainReleaseLayoutError.artifactMismatch(trainReleaseRecoveryImageObjectName) }
+  guard exactReleaseFileBytes(
+    reproducedDiskImage, releaseObjectURL(root, trainReleaseRecoveryDiskImageObjectName))
+  else { throw TrainReleaseLayoutError.artifactMismatch(trainReleaseRecoveryDiskImageObjectName) }
   return metadata
 }
 
@@ -509,7 +541,8 @@ public func stageTrainReleaseLayout(
     try requireMatchingRecoveryArchitecture(train: report, bootSet: bootSet)
     let inventory = try stageReleaseTree(
       from: extraction, output: output, train: report.train,
-      securityVersion: report.securityVersion, recoveryBootSet: input)
+      securityVersion: report.securityVersion, systemRoot: report.systemRoot,
+      recoveryBootSet: input)
     return TrainReleaseLayoutReport(train: report, bootSet: bootSet, inventory: inventory)
   }
 }
@@ -531,7 +564,8 @@ func stageTrainReleaseLayout(
     let bootSet = try authenticateRecovery(input.archive, input.signature, report.train)
     let inventory = try stageReleaseTree(
       from: extraction, output: output, train: report.train,
-      securityVersion: report.securityVersion, recoveryBootSet: input)
+      securityVersion: report.securityVersion, systemRoot: report.systemRoot,
+      recoveryBootSet: input)
     return TrainReleaseLayoutReport(train: report, bootSet: bootSet, inventory: inventory)
   }
 }
@@ -567,7 +601,8 @@ public func validateTrainReleaseLayout(
       throw TrainReleaseLayoutError.artifactMismatch("security version")
     }
     let metadata = try checkExactReleaseArtifacts(
-      root: root, extraction: extraction, recoveryBootSet: input)
+      root: root, extraction: extraction, recoveryBootSet: input,
+      systemRoot: report.systemRoot)
     guard metadata.train == report.train,
       metadata.securityVersion == report.securityVersion,
       metadata.systemRoot == report.systemRoot,
@@ -604,7 +639,8 @@ func validateTrainReleaseLayout(
       throw TrainReleaseLayoutError.artifactMismatch("security version")
     }
     let metadata = try checkExactReleaseArtifacts(
-      root: root, extraction: extraction, recoveryBootSet: input)
+      root: root, extraction: extraction, recoveryBootSet: input,
+      systemRoot: report.systemRoot)
     guard metadata.train == report.train,
       metadata.securityVersion == report.securityVersion,
       metadata.systemRoot == report.systemRoot,
