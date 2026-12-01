@@ -8,8 +8,23 @@ public protocol DatabaseSession: Sendable {
   func readKey(_ key: [UInt8]) async throws -> [UInt8]?
   /// Reads visible pairs from the half-open byte range `[start, end)`.
   func scanKeys(from start: [UInt8], to end: [UInt8]) async throws -> [KeyValue]
+  /// Reads at most `count` visible pairs from the beginning of `[start, end)`.
+  ///
+  /// Implementations with a streaming store stop their scan when the page is
+  /// full, so a bounded page does not scan the rows after it.
+  func scanPrefix(from start: [UInt8], to end: [UInt8], count: Int) async throws -> [KeyValue]
   /// Commits a batch atomically.
   func writeBatch(_ batch: WriteBatch) async throws
+}
+
+extension DatabaseSession {
+  /// Compatibility implementation for sessions written before prefix scans
+  /// were part of the session surface. New storage-backed sessions implement
+  /// the requirement directly so the scan itself is bounded.
+  public func scanPrefix(from start: [UInt8], to end: [UInt8], count: Int) async throws -> [KeyValue] {
+    guard count > 0, start.lexicographicallyPrecedes(end) else { return [] }
+    return Array(try await scanKeys(from: start, to: end).prefix(count))
+  }
 }
 
 /// A durable KwiftDB database with document and table faces.
@@ -88,6 +103,22 @@ public actor Database: DatabaseSession {
   public nonisolated func scanKeys(from start: [UInt8], to end: [UInt8]) async throws -> [KeyValue] {
     let snapshot = try await store.readSnapshot()
     return try snapshot.scanPairs(from: start, to: end)
+  }
+
+  /// Reads at most `count` pairs from the beginning of `[start, end)`.
+  ///
+  /// The store scan stops as soon as the page is full. This is the live-store
+  /// counterpart of ``RecordedRun/scanPrefix(from:to:count:)``: the scan does
+  /// not continue through the rows after a bounded page.
+  public nonisolated func scanPrefix(from start: [UInt8], to end: [UInt8], count: Int) async throws -> [KeyValue] {
+    guard count > 0, start.lexicographicallyPrecedes(end) else { return [] }
+    let snapshot = try await store.readSnapshot()
+    var page: [KeyValue] = []
+    try snapshot.scan(from: start, to: end) { pair in
+      page.append(pair)
+      return page.count < count
+    }
+    return page
   }
 
   /// Commits the supplied operations as one durable sequence.
