@@ -628,6 +628,10 @@ run_embedded_probe qemu-system-aarch64 "$root/tarwin-arch-aarch64/tests/Preempti
 run_embedded_probe qemu-system-aarch64 "$root/tarwin-arch-aarch64/tests/IPIProbe/run.sh" aarch64-none-none-elf
 run_embedded_probe qemu-system-aarch64 "$root/tarwin-arch-aarch64/tests/ShootdownProbe/run.sh" aarch64-none-none-elf
 run_embedded_probe qemu-system-aarch64 "$root/tarwin-arch-aarch64/tests/LPIProbe/run.sh" aarch64-none-none-elf
+# The aarch64 wired-interrupt probe is the GIC SPI analogue of the rv64
+# probe below: software-injected edge wires and the PL031 level wire boot
+# through the production distributor operations and exception entry on QEMU.
+run_embedded_probe qemu-system-aarch64 "$root/tarwin-arch-aarch64/tests/WiredInterruptProbe/run.sh" aarch64-none-none-elf
 run_embedded_probe qemu-system-aarch64 "$root/tarwin-arch-aarch64/tests/EntropyProbe/run.sh" aarch64-none-none-elf
 run_embedded_probe qemu-system-aarch64 "$root/tarwin-arch-aarch64/tests/FirmwareIdleProbe/run.sh" aarch64-none-none-elf
 # The aarch64 and rv64 power-port probes boot the same firmware-idle machine
@@ -1362,6 +1366,7 @@ elif [ "$(uname -s)" = Darwin ]; then
         tarwin-net/hosted/tarwin-net-hosted:net \
         tarwin-panic/tests/HostedPanic:panic \
         tarwin-power/hosted-clocks:power-clocks \
+        tarwin-power/net-wake:power-net-wake \
         tarwin-sched/hosted:sched \
         tarwin-security/hosted:security \
         tarwin-syscall/hosted:syscall-gate \
