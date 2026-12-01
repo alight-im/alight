@@ -20,6 +20,9 @@ public struct TcpOptions {
   /// Bodies start at the subtype octet itself — exactly what the per-subtype
   /// decoders (MpCapable.decode, MpJoin.decode, DssOption.decode) consume.
   public fileprivate(set) var multipath: [(subtype: UInt8, body: ArraySlice<UInt8>)] = []
+  /// RFC 9768 Accurate ECN byte-counter option (kinds 172/174), first
+  /// occurrence only: later repetitions carry nothing the first does not.
+  public fileprivate(set) var accEcn: AccEcnOption?
 }
 public struct TcpSegment {
   public let family: IpFamily, source: [UInt8], destination: [UInt8], sourcePort: UInt16,
@@ -34,7 +37,13 @@ public struct TcpSegment {
 private func tcpLong(_ b: [UInt8], _ at: Int) -> UInt32 { word(b, at) << 16 | word(b, at + 2) }
 /// Complete IP packet, without Ethernet. No checksum-offload exemption:
 /// fragments, IP options and IPv6 extension headers require earlier processing.
-public func tcpSegment(_ b: [UInt8]) -> TcpSegment? {
+/// `checksumValidated` is the driver's receive-offload report (Tarwin §21.4
+/// checksum bit): when the hardware already proved the TCP checksum, the
+/// software verification step is the work the offload exists to save and is
+/// skipped. Everything structural — header shape, length consistency, option
+/// layout — is verified exactly as before; the IPv4 header checksum is not
+/// part of the offload report and is always verified.
+public func tcpSegment(_ b: [UInt8], checksumValidated: Bool = false) -> TcpSegment? {
   guard !b.isEmpty else { return nil }
   let start: Int
   let ip: Int
@@ -66,7 +75,7 @@ public func tcpSegment(_ b: [UInt8]) -> TcpSegment? {
   guard header >= 20, header <= end - ip else { return nil }
   var sum = sumBytes(b, start, width * 2, 0) + UInt32(end - ip) + 6
   sum = (sum & 0xffff) + (sum >> 16)
-  guard sumBytes(b, ip, end - ip, sum) == 0xffff else { return nil }
+  guard checksumValidated || sumBytes(b, ip, end - ip, sum) == 0xffff else { return nil }
   let ae = b[ip + 12] & 1 != 0
   let ecn = ipEcn(b) ?? .notEct
   let syn = flags & 2 != 0
@@ -118,6 +127,12 @@ public func tcpSegment(_ b: [UInt8]) -> TcpSegment? {
       // RFC 8684: subtype is the high nibble of the first body octet.
       guard n >= 3 else { return nil }
       opt.multipath.append((b[at + 2] >> 4, b[at + 2..<at + n]))
+    case 172, 174:
+      if opt.accEcn == nil,
+        let parsed = decodeAccEcnOption(kind: kind, body: b[at + 2..<at + n])
+      {
+        opt.accEcn = parsed
+      }
     case 34:
       if syn {
         if n == 2 {

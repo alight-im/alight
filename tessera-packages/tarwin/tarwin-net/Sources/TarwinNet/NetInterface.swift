@@ -152,18 +152,30 @@ public struct NetInterface: Equatable, Sendable {
   public private(set) var addresses: [InterfaceAddress] = []
   /// Owner-chosen bound on simultaneous addresses, enforced at assignment.
   public let addressLimit: Int
+  /// The driver-programmed receive-side scaling key (Tarwin §21.4). A
+  /// multi-queue interface reproduces hardware flow steering in software
+  /// through exactly this key — input reclassification can never guess it.
+  public let rssKey: RssKey?
+  /// The driver-programmed indirection table the hash's low bits index.
+  /// Required for non-power-of-two queue counts, optional otherwise —
+  /// nil means the masked hash is the queue number directly.
+  public let rssIndirection: [Int]?
 
   public init?(
     index: UInt32, name: [UInt8] = [], kind: InterfaceKind, hardwareAddress: [UInt8] = [],
     mtuRange: ClosedRange<UInt32>, queueCount: UInt32,
     offloads: InterfaceOffloads = [], link: LinkState = .down, speed: UInt64 = 0,
-    addressLimit: Int = 8
+    addressLimit: Int = 8, rssKey: RssKey? = nil, rssIndirection: [Int]? = nil
   ) {
     switch kind {
     case .hardware:
       guard hardwareAddress.count == 6, queueCount > 0 else { return nil }
     case .loopback:
-      guard hardwareAddress.isEmpty, queueCount == 0 else { return nil }
+      // Loopback has no hardware queues: steering state would describe
+      // rings that do not exist.
+      guard hardwareAddress.isEmpty, queueCount == 0, rssKey == nil,
+        rssIndirection == nil
+      else { return nil }
     }
     guard mtuRange.lowerBound >= 68, addressLimit > 0, validUtf8(name) else { return nil }
     self.index = index
@@ -176,6 +188,18 @@ public struct NetInterface: Equatable, Sendable {
     self.link = kind == .loopback ? .up : link
     self.speed = speed
     self.addressLimit = addressLimit
+    self.rssKey = rssKey
+    self.rssIndirection = rssIndirection
+  }
+
+  /// Input steering for this interface's registered shape, ready to hand
+  /// to the worker. nil when the shape cannot reproduce hardware steering —
+  /// a multi-queue registration without its key — and on loopback, whose
+  /// queueless path needs no staging at all.
+  public func rssIngress() -> RssIngress? {
+    guard kind == .hardware else { return nil }
+    return RssIngress(
+      key: rssKey, queueCount: Int(queueCount), indirection: rssIndirection)
   }
 
   /// Driver restart: the epoch invalidates every dependent object. Stats

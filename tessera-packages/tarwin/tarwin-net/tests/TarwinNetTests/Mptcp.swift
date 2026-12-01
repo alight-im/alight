@@ -313,9 +313,11 @@ final class MptcpTests: XCTestCase {
     var bad = good
     bad[0] = 0x40
     XCTAssertNil(MpAddAddr.decode(bad[...]))
-    bad = good
-    bad[0] |= 0x02
-    XCTAssertNil(MpAddAddr.decode(bad[...]))
+    // RFC 8684 §3.4.1: the unassigned flag bits MUST be ignored by the
+    // receiver — a nonzero reserved bit is not a broken shape.
+    var reserved = good
+    reserved[0] |= 0x0e
+    XCTAssertNotNil(MpAddAddr.decode(reserved[...]))
   }
 
   func testAddAddrHmacMatchesIndependentVectors() {

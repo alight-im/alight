@@ -45,7 +45,14 @@ func sumBytes(_ bytes: [UInt8], _ start: Int, _ length: Int, _ initial: UInt32) 
   return (sum & 0xffff) + (sum >> 16)
 }
 
-public func decodeUdp(_ bytes: [UInt8]) -> UdpDecode {
+/// `checksumValidated` is the driver's receive checksum-offload report
+/// (Tarwin §21.4): hardware already proved the UDP checksum, so the software
+/// verification is the exact work the offload exists to save. Everything
+/// structural — header shape, length consistency, the IPv6 zero-checksum
+/// prohibition, extension-header handling — is verified exactly as before;
+/// the IPv4 header checksum is not part of the offload report and is always
+/// verified.
+public func decodeUdp(_ bytes: [UInt8], checksumValidated: Bool = false) -> UdpDecode {
   if bytes.count < 1 { return .invalid }
   let version = bytes[0] >> 4
   var family: IpFamily = .v4
@@ -112,7 +119,7 @@ public func decodeUdp(_ bytes: [UInt8]) -> UdpDecode {
   if destination == 0 { return .invalid }
   if word(bytes, start + 6) == 0 {
     if family == .v6 { return .invalid }
-  } else {
+  } else if !checksumValidated {
     sum += UInt32(length) + 17
     sum = (sum & 0xffff) + (sum >> 16)
     if sumBytes(bytes, start, length, sum) != 0xffff { return .invalid }

@@ -4,7 +4,14 @@
 /// acknowledgement number becomes the reset's sequence; otherwise the
 /// reset acknowledges the incoming sequence space (data plus SYN/FIN)
 /// with sequence zero.
-public func tcpResetPacket(_ segment: TcpSegment, hops: UInt8) -> [UInt8]? {
+/// `checksumOffload` is the transmitting interface's checksum-offload
+/// capability: with it, the checksum field carries the pseudo-header sum
+/// partial exactly as connection output does (TcpConnection.encode), and
+/// the hardware finishes the sum; without it the full checksum is completed
+/// in software.
+public func tcpResetPacket(_ segment: TcpSegment, hops: UInt8, checksumOffload: Bool = false)
+  -> [UInt8]?
+{
   guard hops != 0, segment.flags & 0x04 == 0 else { return nil } // 0x04 = RST
   let v4 = segment.family == .v4
   let width = v4 ? 4 : 16
@@ -50,6 +57,10 @@ public func tcpResetPacket(_ segment: TcpSegment, hops: UInt8) -> [UInt8]? {
   b[ip + 13] = flags
   // window zero: a reset carries no receive resources
   let pseudo = sumBytes(b, addr, width * 2, 0) + UInt32(tcp) + 6
-  putWord(&b, ip + 16, 0xffff ^ sumBytes(b, ip, tcp, (pseudo & 0xffff) + (pseudo >> 16)))
+  if checksumOffload {
+    putWord(&b, ip + 16, (pseudo & 0xffff) + (pseudo >> 16) & 0xffff)
+  } else {
+    putWord(&b, ip + 16, 0xffff ^ sumBytes(b, ip, tcp, (pseudo & 0xffff) + (pseudo >> 16)))
+  }
   return b
 }
