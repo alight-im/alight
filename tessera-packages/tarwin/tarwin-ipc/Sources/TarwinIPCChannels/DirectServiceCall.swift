@@ -71,13 +71,15 @@ public struct DirectServiceCall<CPU: DirectSwitchCPU & ~Copyable>: ~Copyable {
   private var call: ServiceCall
   private let replyArea: ServiceArea
   private let serverTable: HandleReadView
+  private let openService: UInt64
   init(
     loan: CPU.Donation, transaction: UInt64, deadline: UInt64,
-    replyArea: ServiceArea, serverTable: HandleReadView
+    replyArea: ServiceArea, serverTable: HandleReadView, openService: UInt64
   ) {
     self.loan = loan
     self.replyArea = replyArea
     self.serverTable = serverTable
+    self.openService = openService
     self.call = ServiceCall(
       transaction: transaction, deadline: deadline, context: loan.caller,
       server: loan.receiver.thread, state: .serving)
@@ -89,7 +91,7 @@ public struct DirectServiceCall<CPU: DirectSwitchCPU & ~Copyable>: ~Copyable {
     message: ServiceMessage, sender: inout HandleTable,
     receiver: inout HandleTable, invalidate: (UInt64) -> Void
   ) -> Bool {
-    guard let open = channel.serviceOpen(loan.receiver.service) else { return false }
+    guard let open = channel.serviceOpen(openService) else { return false }
     if !open {
       _ = cancel(peerClosed: true, now: now, cpu: &cpu)
       return false

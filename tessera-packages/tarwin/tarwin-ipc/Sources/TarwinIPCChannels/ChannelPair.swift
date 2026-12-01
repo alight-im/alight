@@ -35,6 +35,10 @@ public struct ChannelPair: ~Copyable {
     return nil
   }
 
+  public func endpointKoid(_ end: ChannelEnd) -> UInt64 {
+    end == .a ? a.pointee.koid : b.pointee.koid
+  }
+
   public func peek(at end: ChannelEnd, size: inout ChannelSize) -> ChannelStatus {
     if let next = peek(at: end) {
       size = next
@@ -45,11 +49,15 @@ public struct ChannelPair: ~Copyable {
     return closed ? .peerClosed : .shouldWait
   }
 
-  private func waitingEndpoint(at end: ChannelEnd) -> UInt64? {
+  private func directWaitingOpen(at end: ChannelEnd) -> Bool {
     switch end {
-    case .a: return toA.count == 0 && toA.writable ? a.pointee.koid : nil
-    case .b: return toB.count == 0 && toB.writable ? b.pointee.koid : nil
+    case .a: return toA.count == 0 && toA.writable
+    case .b: return toB.count == 0 && toB.writable
     }
+  }
+
+  private func waitingEndpoint(at end: ChannelEnd) -> UInt64? {
+    directWaitingOpen(at: end) ? endpointKoid(end) : nil
   }
 
   func serviceOpen(_ id: UInt64) -> Bool? {
@@ -69,8 +77,43 @@ public struct ChannelPair: ~Copyable {
     return WaitingService(wait: wait, area: area)
   }
 
+  /// Park a server under the Service object's identity rather than the
+  /// transport endpoint's identity. The endpoint still supplies queue and
+  /// peer-close state; the Service object is what a caller waits on.
+  public func waitForRequest<CPU: DirectSwitchCPU & ~Copyable>(
+    service: ServiceEnd, into area: ServiceArea, cpu: inout CPU, now: UInt64
+  ) -> WaitingService<CPU>? {
+    guard service.bound(to: self), directWaitingOpen(at: service.end),
+      let wait = cpu.waitForService(service.service, now: now)
+    else { return nil }
+    return WaitingService(wait: wait, area: area)
+  }
+
   /// An older queued message always wins. On nil nothing was sent: continue
   /// through the ordinary channel path, including its handle error semantics.
+  public func directCall<CPU: DirectSwitchCPU & ~Copyable>(
+    service: ServiceEnd, from end: ChannelEnd, waiting: WaitingService<CPU>,
+    transaction: UInt64, deadline: UInt64, now: UInt64, cpu: inout CPU,
+    message: ServiceMessage, replyTo area: ServiceArea, sender: inout HandleTable,
+    receiver: inout HandleTable, invalidate: (UInt64) -> Void
+  ) -> DirectServiceCall<CPU>? {
+    guard service.bound(to: self), service.end != end,
+      transaction != 0, deadline == .max || now < deadline, sender.owns(area.table),
+      !receiver.owns(area.table), directWaitingOpen(at: service.end),
+      let loan = cpu.call(
+        service.service, waiting: waiting.wait, now: now,
+        deliver: {
+          message.deliver(
+            to: waiting.area, sender: &sender, receiver: &receiver, invalidate: invalidate)
+        })
+    else { return nil }
+    return DirectServiceCall<CPU>(
+      loan: loan, transaction: transaction, deadline: deadline,
+      replyArea: area, serverTable: waiting.area.table, openService: service.endpoint)
+  }
+
+  /// Compatibility edge for bootstrap and older composition code that has no
+  /// Service object yet. New service implementations use the ServiceEnd form.
   public func directCall<CPU: DirectSwitchCPU & ~Copyable>(
     from end: ChannelEnd, waiting: WaitingService<CPU>,
     transaction: UInt64, deadline: UInt64, now: UInt64, cpu: inout CPU,
@@ -89,7 +132,7 @@ public struct ChannelPair: ~Copyable {
     else { return nil }
     return DirectServiceCall<CPU>(
       loan: loan, transaction: transaction, deadline: deadline,
-      replyArea: area, serverTable: waiting.area.table)
+      replyArea: area, serverTable: waiting.area.table, openService: endpoint)
   }
 
   /// Exclusively owned, unpublished pair. The caller holds the child task,

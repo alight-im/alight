@@ -31,6 +31,7 @@ struct DirectSwitchHarness: DirectSwitchCPU {
   private var slots: [Slot] = []
   private var active: Int? = nil
   private var epoch: UInt64 = 0
+  private(set) var waitedService: UInt64 = 0
 
   init(now: UInt64, identity: UInt64) {
     precondition(identity != 0)
@@ -95,6 +96,7 @@ struct DirectSwitchHarness: DirectSwitchCPU {
       return nil
     }
     let slot = active
+    waitedService = service
     slots[slot].state = .receiving
     self.active = nil
     epoch += 1

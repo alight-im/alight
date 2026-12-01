@@ -436,8 +436,13 @@ public struct UserAddressSpace: ~Copyable {
   /// Unmap every page of [base, base+size), splitting partial edge mappings
   /// exactly once each. Atomic: capacity and alignment are validated before
   /// any record changes, so false leaves every record untouched. The page
-  /// tables and TLB are the composition layer's concern after success.
-  public borrowing func unmapRange(base: UInt64, size: UInt64) -> Bool {
+  /// tables and TLB are the composition layer's concern after success. The
+  /// removal callback is serialized foreign bookkeeping only; it must not
+  /// reenter this address space.
+  public borrowing func unmapRange(
+    base: UInt64, size: UInt64,
+    removedMapping: ((MemoryObjectHandle, UInt64) -> Void)? = nil
+  ) -> Bool {
     guard size != 0, alignedTo(base, alignment: pageSize), alignedTo(size, alignment: pageSize),
       validExtent(base, length: size)
     else { return false }
@@ -487,6 +492,7 @@ public struct UserAddressSpace: ~Copyable {
     }
     for slot in mappings.indices where mappings[slot].active {
       if mappings[slot].base >= base && mappings[slot].base + mappings[slot].size <= end {
+        if let removedMapping { removedMapping(mappings[slot].object, mappings[slot].size) }
         mappings[slot] = MappingRecord()
       }
     }
@@ -495,7 +501,10 @@ public struct UserAddressSpace: ~Copyable {
 
   /// Unmap and release exactly the requested portion of each reservation.
   /// Both mapping and reservation capacity are checked before mutation.
-  public borrowing func unmapAndReleaseRange(base: UInt64, size: UInt64) -> Bool {
+  public borrowing func unmapAndReleaseRange(
+    base: UInt64, size: UInt64,
+    removedMapping: ((MemoryObjectHandle, UInt64) -> Void)? = nil
+  ) -> Bool {
     guard size != 0, alignedTo(base, alignment: pageSize), alignedTo(size, alignment: pageSize),
       validExtent(base, length: size)
     else { return false }
@@ -520,7 +529,9 @@ public struct UserAddressSpace: ~Copyable {
     // Split reservations need one fresh record each. Completely covered
     // reservations become fresh records before any split is consumed, so the
     // capacity check is exact regardless of their order in the fixed table.
-    guard splits <= inactive + whole, unmapRange(base: base, size: size) else { return false }
+    guard splits <= inactive + whole,
+      unmapRange(base: base, size: size, removedMapping: removedMapping)
+    else { return false }
     for i in reservations.indices where reservations[i].active {
       let reservationEnd = reservations[i].base + reservations[i].size
       if base <= reservations[i].base && end >= reservationEnd {
