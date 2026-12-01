@@ -4,7 +4,7 @@ import XCTest
 
 private func structuralInput(
   isa: UInt8 = 1, origin: UInt8 = 1, number: UInt8 = 0, arity: UInt8 = 2,
-  scratch: UInt8 = 0, tail: UInt8 = 0, outcome: UInt8 = 0
+  scratch: UInt8 = 0, tail: UInt8 = 0, outcome: UInt8 = 0, terminalVariant: UInt8 = 0
 ) -> SyscallFuzzInput {
   var bytes = [UInt8](repeating: 0, count: SyscallFuzzInput.byteCount)
   bytes[0] = isa
@@ -14,6 +14,7 @@ private func structuralInput(
   bytes[4] = scratch
   bytes[5] = tail
   bytes[7] = outcome
+  bytes[9] = terminalVariant
   return SyscallFuzzInput(bytes: bytes)
 }
 
@@ -67,6 +68,24 @@ final class SyscallFuzzTests: XCTestCase {
     XCTAssertEqual(evaluation.outcome, .stopped)
     XCTAssertTrue(evaluation.providerInvoked)
     XCTAssertFalse(evaluation.counterexample)
+  }
+
+  func testSuccessfulThreadExitStopsCallerInsteadOfReturning() {
+    let evaluation = evaluateSyscallFuzzInput(
+      structuralInput(number: 1, outcome: 0, terminalVariant: 1))
+    XCTAssertEqual(evaluation.outcome, .stopped)
+    XCTAssertTrue(evaluation.providerInvoked)
+    XCTAssertFalse(evaluation.counterexample)
+    XCTAssertTrue(evaluation.coverageEdges.contains("number.thread-exit"))
+  }
+
+  func testRefusedTerminalExitReturnsRatherThanStopping() {
+    for variant: UInt8 in [0, 1] {
+      let evaluation = evaluateSyscallFuzzInput(
+        structuralInput(number: 1, outcome: 1, terminalVariant: variant))
+      XCTAssertEqual(evaluation.outcome, .resumed)
+      XCTAssertFalse(evaluation.counterexample)
+    }
   }
 
   func testEngineBuildsCoverageCorpusWithoutCounterexamples() {
