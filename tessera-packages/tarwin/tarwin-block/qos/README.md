@@ -76,12 +76,17 @@ the one place the class is chosen:
   loosens, and removes exactly that generation at teardown; admission,
   update, removal and lookup all work through fixed hash buckets in
   caller-pinned storage rather than scanning jobs, processes or submission
-  history. `BlockQosProcessThreading` joins that projection to the
+  history. A publication whose terminating bit is set unauthenticates new
+  mediated client work immediately: a condemned process must not look like
+  ordinary runnable level state while teardown is still draining. The bit
+  is one-way until the exact removal, because a terminate standing never
+  returns to run. `BlockQosProcessThreading` joins that projection to the
   composition's atomic execution snapshot (`BlockQosExecutionContext`: the
   running thread's effective class and process identity) and is the
   production `BlockQosThreading` adapter. It reads both sides fresh at every
-  submission; a missing execution report or ceiling projection is no
-  authenticated thread report, never an invented default ceiling.
+  submission; a missing execution report, a missing ceiling projection or a
+  terminating projection is no authenticated thread report, never an
+  invented default ceiling.
 
 Out-of-scale thread reports clamp to the top of the scale rather than
 wrapping into a low class or faulting submission; the ceiling then applies
