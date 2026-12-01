@@ -88,6 +88,26 @@ final class DriverRestartTests: XCTestCase {
     XCTAssertNil(coordinator.resume(group: 9, epoch: 41, at: 0, platform: &platform))
   }
 
+  func testDmaFaultRestartReportsD0003OnceWithTheFencedEpoch() {
+    var platform = RestartPlatform()
+    var coordinator = DeviceRestartCoordinator(group: 5, epoch: 18, budget: .storage)!
+    var diagnostics: [DeviceDiagnostic] = []
+    XCTAssertTrue(
+      coordinator.begin(failure: .dmaFault, at: 20, platform: &platform) { diagnostic in
+        diagnostics.append(diagnostic)
+      })
+    XCTAssertFalse(
+      coordinator.begin(failure: .terminated, at: 21, platform: &platform) { diagnostic in
+        diagnostics.append(diagnostic)
+      })
+    XCTAssertEqual(diagnostics, [
+      DeviceDiagnostic(code: .dmaFault, group: 5, epoch: 18, failure: .dmaFault)
+    ])
+    guard let report = coordinator.resume(group: 5, epoch: 19, at: 100, platform: &platform)
+    else { return XCTFail() }
+    XCTAssertEqual(report.failure, .dmaFault)
+  }
+
   func testRestartCannotBeginTwiceOrBeforeTeardown() {
     var platform = RestartPlatform()
     var coordinator = DeviceRestartCoordinator(group: 1, epoch: 1, budget: .input)!

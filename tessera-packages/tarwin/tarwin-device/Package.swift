@@ -7,6 +7,7 @@ let package = Package(
   products: [
     .library(name: "TarwinIoCompletion", targets: ["TarwinIoCompletion"]),
     .library(name: "TarwinDevice", targets: ["TarwinDevice"]),
+    .library(name: "TarwinDeviceKit", targets: ["TarwinDeviceKit"]),
   ],
   dependencies: [
     .package(path: "../kcore"), .package(path: "../tarwin-boot"), .package(path: "../tarwin-ipc"),
@@ -27,10 +28,12 @@ let package = Package(
         .product(name: "TarwinABI", package: "tarwin-syscall"),
         .product(name: "TarwinSyscall", package: "tarwin-syscall"),
       ]),
+    .target(name: "TarwinDeviceKit"),
     .testTarget(
       name: "TarwinDeviceTests",
       dependencies: [
-        "TarwinDevice", "TarwinIoCompletion", .product(name: "KCore", package: "kcore"),
+        "TarwinDevice", "TarwinDeviceKit", "TarwinIoCompletion",
+        .product(name: "KCore", package: "kcore"),
         .product(name: "TarwinIPC", package: "tarwin-ipc"),
       ], path: "tests/TarwinDeviceTests"),
   ]
