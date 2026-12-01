@@ -105,7 +105,9 @@ extension Store {
   ///   - checkpoint: A directory ``checkpoint(into:)`` wrote. It is not changed.
   ///   - directory: The database directory. No store may have it open.
   ///   - displaced: Where the directory's current store files go; created when
-  ///     missing. Use a fresh directory for each restore.
+  ///     missing. Use a fresh directory for each restore. Reusing one is still
+  ///     safe: a file already displaced by an interrupted attempt is kept, and
+  ///     the later file moves beside it under a unique suffix.
   /// - Throws: `KwiftDBError.corruptStorage` when the checkpoint is incomplete,
   ///   `KwiftDBError.io` when the directory is open or a file operation fails.
   public static func restoreCheckpoint(_ checkpoint: URL, into directory: URL, displacingInto displaced: URL) throws {
@@ -155,7 +157,7 @@ extension Store {
     do { children = try manager.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil) }
     catch { throw KwiftDBError.io("could not list \(directory.path): \(error)") }
     for child in children where isStoreFile(child.lastPathComponent) {
-      try moveItem(child, to: displaced.appending(path: child.lastPathComponent, directoryHint: .notDirectory))
+      try moveItem(child, to: unoccupiedDestination(in: displaced, named: child.lastPathComponent))
     }
     try synchronizeDirectory(displaced)
 
@@ -176,6 +178,23 @@ extension Store {
     let parts = name.split(separator: ".", omittingEmptySubsequences: false)
     guard parts.count == 2, parts[1] == "log" || parts[1] == "table" else { return false }
     return !parts[0].isEmpty && parts[0].allSatisfy(\.isASCII) && parts[0].allSatisfy(\.isNumber)
+  }
+
+  /// The first unused URL for `name` in `directory`. A rerun of an interrupted
+  /// restore can meet the original file already displaced under the same store
+  /// name while the database directory holds a partial copy of the checkpoint's
+  /// file; both are evidence, so the later one moves beside the first rather
+  /// than replacing it or refusing the recovery.
+  private static func unoccupiedDestination(in directory: URL, named name: String) -> URL {
+    let manager = FileManager.default
+    let first = directory.appending(path: name, directoryHint: .notDirectory)
+    guard manager.fileExists(atPath: first.path) else { return first }
+    var suffix = 1
+    while true {
+      let candidate = directory.appending(path: "\(name).displaced-\(suffix)", directoryHint: .notDirectory)
+      if !manager.fileExists(atPath: candidate.path) { return candidate }
+      suffix += 1
+    }
   }
 
   private static func linkOrCopy(_ source: URL, to destination: URL) throws {

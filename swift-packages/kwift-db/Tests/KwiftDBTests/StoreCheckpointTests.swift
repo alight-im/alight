@@ -59,6 +59,41 @@ struct StoreCheckpointTests {
     #expect(FileManager.default.fileExists(atPath: root.appending(path: "displaced/MANIFEST").path))
   }
 
+  @Test("an interrupted restore finishes when rerun with the same displaced directory")
+  func interruptedRestoreRerunSameDisplacedDirectory() async throws {
+    let root = FileManager.default.temporaryDirectory.appending(path: "checkpoint-\(UUID().uuidString)")
+    defer {
+      do { try FileManager.default.removeItem(at: root) } catch { Issue.record("could not remove \(root.path): \(error)") }
+    }
+    let directory = root.appending(path: "data")
+    let checkpoint = root.appending(path: "checkpoint")
+    let displaced = root.appending(path: "displaced")
+    let database = try Database(directory: directory)
+    try await Self.put("state", "checkpointed", in: database)
+    try await database.checkpoint(into: checkpoint)
+    try await database.close()
+
+    // Recreate the state a crash leaves after the first attempt has displaced
+    // the original store files and copied one checkpoint log back.
+    let manager = FileManager.default
+    try manager.createDirectory(at: displaced, withIntermediateDirectories: true)
+    let originalFiles = try manager.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)
+      .filter { $0.lastPathComponent != ".kwiftdb.lock" }
+    for file in originalFiles {
+      try manager.moveItem(at: file, to: displaced.appending(path: file.lastPathComponent, directoryHint: .notDirectory))
+    }
+    let checkpointFiles = try manager.contentsOfDirectory(at: checkpoint, includingPropertiesForKeys: nil)
+    let partialLog = try #require(checkpointFiles.first { $0.pathExtension == "log" })
+    try manager.copyItem(at: partialLog, to: directory.appending(path: partialLog.lastPathComponent, directoryHint: .notDirectory))
+    try Data(checkpoint.path.utf8).write(to: directory.appending(path: "RESTORE-IN-PROGRESS"))
+
+    try Store.restoreCheckpoint(checkpoint, into: directory, displacingInto: displaced)
+
+    let restored = try Database(directory: directory)
+    #expect(try await Self.value("state", in: restored) == "checkpointed")
+    try await restored.close()
+  }
+
   @Test("a directory whose restore did not finish refuses to open")
   func unfinishedRestoreRefusesOpen() async throws {
     let root = FileManager.default.temporaryDirectory.appending(path: "checkpoint-\(UUID().uuidString)")
