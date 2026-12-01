@@ -52,7 +52,7 @@ private func hostMemoryPageBytes() -> UInt64 {
   return UInt64(value > 0 ? value : 4096)
 }
 
-private func validMemoryRange(address: UInt64, bytes: UInt64, requireAddressAlignment: Bool) -> Bool {
+func validMemoryRange(address: UInt64, bytes: UInt64, requireAddressAlignment: Bool) -> Bool {
   let page = hostMemoryPageBytes()
   return bytes > 0 && bytes & (page - 1) == 0 &&
     (!requireAddressAlignment || address & (page - 1) == 0)
