@@ -140,6 +140,12 @@ A timeout prevents reset and reassignment; retry resumes the stopped phase.
 The device suite exercises the register dispatcher, process table and registry
 with host pin/map callbacks, not a native VM, trap or physical device.
 
+## Peer-to-peer DMA
+
+`SlotDomain.createPeer` implements the kernel half of Tarwin.md §19.4(4). DeviceKit must mint one consent only after both live slot owners agree to the exact source group/epoch, target group/epoch, physical device-memory aperture and access. The domain operation then authenticates that consent and requires the platform's ACS/IOMMU verdict for the exact path; the groups must be distinct, the target lease must be the live owner of the domain, and a stale epoch never reaches the IOMMU. The IOVA is selected by the same unbiased random allocator as ordinary DMA and remains occupied after a failed installation.
+
+Peer entries carry their source group and epoch in the domain. Before a source slot's aperture can be reset or reassigned, the registry composition must sweep every target domain with `retirePeerSource`; target-domain teardown instead uses the existing `revokeAll`. Both paths use the mandatory synchronous sequence — detach, IOTLB invalidation, device ATC invalidation, write drain, consent-reservation release — and a timeout leaves the IOVA and aperture reservation quarantined for retry. There is no deferred invalidation or fallback to a direct peer address. Physical ACS behavior and cross-device timing remain hardware integration evidence.
+
 ## Slot power and reset control
 
 Firmware inventory must report D0 in every slot's power capability mask; a device without an operational state is not assignable. `DevicePowerController` serializes `DeviceSlot.setPowerState`: D0 is state 0 and D3cold state 4. Moving toward D0 configures the ACPI/device-tree power domain before the bus power write; moving deeper writes the bus state before changing the domain. Each platform primitive is idempotent, an uncertain answer retries the same step, and a definite readback mismatch becomes the current hardware state rather than being hidden. The generated call takes the slot handle and state, requires Manage and the live owner epoch, and returns ShouldWait while completion is uncertain.
@@ -148,7 +154,7 @@ Firmware inventory must report D0 in every slot's power capability mask; a devic
 
 ## Transparent driver restart sequencing
 
-`DeviceRestartCoordinator` is the kernel-side ordering machine for Tarwin.md §19.6. The block and network implementations retain the requests; the coordinator proves that outstanding work is preserved, interrupts are quiesced, MMIO is revoked, DMA is retired and the device is reset before a replacement slot is admitted. Every platform step is idempotent and an uncertain result leaves the group fenced at that step for retry. A replacement must present the same IOMMU group and a strictly newer slot epoch. Replay restores ordered block work before network queues resume; only then do user-space streams receive one `OVERRUN` gap. Storage, network, display, audio and input downtimes are measured against their §19.6/DeviceKit budgets without converting a late restart into an application error. Surprise removal instead completes every pending operation with `DeviceRemoved` and permanently rejects replacement for that coordinator. The data-path replay itself is supplied by `tarwin-block` and `tarwin-net`; physical reset timing remains hardware integration evidence.
+`DeviceRestartCoordinator` is the kernel-side ordering machine for Tarwin.md §19.6. The block and network implementations retain the requests; the coordinator proves that outstanding work is preserved, interrupts are quiesced, MMIO is revoked, DMA is retired and the device is reset before a replacement slot is admitted. Every platform step is idempotent and an uncertain result leaves the group fenced at that step for retry. A replacement must present the same IOMMU group and a strictly newer slot epoch. Replay restores ordered block work before network queues resume; only then do user-space streams receive one `OVERRUN` gap. Storage, network, display, audio and input downtimes are measured against their §19.6/DeviceKit budgets without converting a late restart into an application error. Termination and watchdog restarts produce one typed TARWIN-D0002 event; a restart caused by DMA outside the domain produces TARWIN-D0003 with the fenced group and epoch. Surprise removal instead completes every pending operation with `DeviceRemoved` and permanently rejects replacement for that coordinator. The data-path replay itself is supplied by `tarwin-block` and `tarwin-net`; physical reset timing remains hardware integration evidence.
 
 ## Driver rings
 
@@ -238,3 +244,7 @@ command slots at the trusted addresses. QEMU checks both acceptance and
 refusal after endpoint reactivation. A snapshot of matching state does not
 prove that a fence was continuously held, authenticate a handoff or grant
 permission for first user entry; those are separate platform obligations.
+
+## DeviceKit manager core
+
+`TarwinDeviceKit` is the manager's testable decision core. The registry publishes the bus-independent states of DeviceKit.md §16.1 (`On`, `Idle`, `Standby`, `Off`); PCI D-state numbering remains confined to the kernel `DeviceSlot` power call. Its power-plane ordering is deterministic and dependency-correct: dependents suspend before suppliers and suppliers resume before dependents. Runtime suspension decisions are pure functions of the family-supplied idle delay, the first continuously idle instant and the strictest client power assertion. The shell still owns family idle detection, assertion lifetimes, driver suspend/resume calls, wake arming and the §16.3 300 ms hardware measurement.
