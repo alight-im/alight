@@ -34,14 +34,18 @@ public struct FenceObject: ~Copyable {
   private var timeline: GpuTimeline, sequence: UInt64 = 0, removed = false
   public init?(
     header: UnsafePointer<ObjectHeader>, word: UnsafeMutablePointer<Atomic<UInt64>>,
-    waiters: UnsafeMutableBufferPointer<FenceWait>
+    waiters: UnsafeMutableBufferPointer<FenceWait>,
+    priorityWaiters: UnsafeMutableBufferPointer<UInt64>,
+    waiterIndex: UnsafeMutableBufferPointer<FenceWaitIndex>
   ) {
-    guard header.pointee.kind == TarwinKind.fence, word.pointee.load(ordering: .relaxed) == 0 else {
+    guard header.pointee.kind == TarwinKind.fence, word.pointee.load(ordering: .relaxed) == 0,
+      let timeline = GpuTimeline(storage: waiters, priorities: priorityWaiters, index: waiterIndex)
+    else {
       return nil
     }
     self.header = header
     self.word = word
-    timeline = GpuTimeline(storage: waiters)
+    self.timeline = timeline
   }
   private func unpin(_ retire: (UnsafePointer<ObjectHeader>) -> Void) {
     if header.pointee.release() == .destroy { retire(header) }
