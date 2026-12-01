@@ -40,7 +40,7 @@ trap 'rm -rf "$out"' EXIT HUP INT TERM
 sh "$here/build.sh" "$out"
 
 set +e
-timeout 300s qemu-system-riscv64 \
+timeout 300s "$qemu" \
   -machine spike -cpu rv64,sscofpmf=on -accel tcg -smp 1 -m 256M -nodefaults -nographic \
   -serial stdio -monitor none -bios "$out/hard-lockup-monitor.elf" \
   -kernel "$out/hard-lockup-probe.elf" >"$out/qemu.log" 2>&1
