@@ -59,6 +59,8 @@ public struct MemoryObjectRecord {
   fileprivate var fileLastAccess = -1
   fileprivate var fileAccessStride: UInt64 = 0
   fileprivate var fileAccessPattern = FileAccessPattern.random
+  /// Next record in the empty-object list while `kind` is empty; -1 ends it.
+  fileprivate var freeNext = -1
   /// Number of shared-slice entries targeting this object. A positive count
   /// is an ownership reference: the object cannot be finalized while any
   /// window still aliases its entries.
@@ -86,6 +88,15 @@ public struct MemoryObjectPage {
   fileprivate var framePins: UInt64 = 0
   /// Live sealed shared slices that protect this backing page.
   fileprivate var writeSealReferences: UInt64 = 0
+  /// File-lease DMA pins held through shared-slice aliases of this backing
+  /// page. The aggregate is ownership metadata on the backing entry: pin and
+  /// unpin update it in the same serialized operation as the owning view's
+  /// count, so lease lifetime never scans unrelated objects.
+  fileprivate var aliasFilePins: UInt64 = 0
+  /// Shared-slice entries targeting this backing page. Unlike backing bytes,
+  /// this ownership count survives decommit and volatile discard: a hole in a
+  /// live shared window still pins the object's shape against resize.
+  fileprivate var aliasReferences: UInt64 = 0
   /// Write-through alias target. Nonnegative object/page means this entry
   /// owns no backing fields itself; every access resolves the target entry.
   fileprivate var aliasObject = -1
@@ -128,7 +139,22 @@ public struct MemoryPageSlot {
   fileprivate var pins = 0
   fileprivate var dirty = false
   fileprivate var accessAge: UInt8 = 0
+  /// Next slot in the ordinary free-page list while `references` is zero;
+  /// -1 terminates the list. Reserved and physical frames never join it.
+  fileprivate var ordinaryFreeNext = -1
   fileprivate var tags = InlineArray<512, UInt8>(repeating: 0)
+  public init() {}
+}
+
+/// Physical-memory allocator index in caller-owned storage. The space owns
+/// no heap memory, so even the free-list head and count live outside the
+/// noncopyable space value. Initialization builds the index once; allocation
+/// and release then update it with each page operation.
+public struct MemoryObjectSpaceIndex {
+  public fileprivate(set) var ordinaryFreeHead = -1
+  public fileprivate(set) var ordinaryFreeCount = 0
+  public fileprivate(set) var objectFreeHead = -1
+  public fileprivate(set) var objectFreeCount = 0
   public init() {}
 }
 
@@ -143,6 +169,7 @@ public struct MemoryObjectSpace: ~Copyable {
   private let entries: UnsafeMutableBufferPointer<MemoryObjectPage>
   private let pages: UnsafeMutableBufferPointer<MemoryPageSlot>
   private let bytes: UnsafeMutableRawBufferPointer
+  private let index: UnsafeMutablePointer<MemoryObjectSpaceIndex>
   private let contiguousReserve: UnsafeBufferPointer<UInt64>?
   private let physicalMemory: UnsafeBufferPointer<UInt64>?
   public let pageCapacity: Int
@@ -153,6 +180,7 @@ public struct MemoryObjectSpace: ~Copyable {
     entries: UnsafeMutableBufferPointer<MemoryObjectPage>,
     pages: UnsafeMutableBufferPointer<MemoryPageSlot>,
     bytes: UnsafeMutableRawBufferPointer,
+    index: UnsafeMutablePointer<MemoryObjectSpaceIndex>,
     pageCapacity: Int, pageSize: Int,
     contiguousReserve: UnsafeBufferPointer<UInt64>? = nil,
     physicalMemory: UnsafeBufferPointer<UInt64>? = nil
@@ -177,6 +205,30 @@ public struct MemoryObjectSpace: ~Copyable {
     for i in objects.indices { objects[i] = MemoryObjectRecord() }
     for i in entries.indices { entries[i] = MemoryObjectPage() }
     for i in pages.indices { pages[i] = MemoryPageSlot() }
+    var ordinaryFreeHead = -1
+    var ordinaryFreeCount = 0
+    for page in stride(from: pages.count - 1, through: 0, by: -1) {
+      let reserved = contiguousReserve.map {
+        $0[page / 64] & (UInt64(1) << UInt64(page % 64)) != 0
+      } ?? false
+      let physical = physicalMemory.map {
+        $0[page / 64] & (UInt64(1) << UInt64(page % 64)) != 0
+      } ?? false
+      if !reserved && !physical {
+        pages[page].ordinaryFreeNext = ordinaryFreeHead
+        ordinaryFreeHead = page
+        ordinaryFreeCount += 1
+      }
+    }
+    index.pointee.ordinaryFreeHead = ordinaryFreeHead
+    index.pointee.ordinaryFreeCount = ordinaryFreeCount
+    var objectFreeHead = -1
+    for object in stride(from: objects.count - 1, through: 0, by: -1) {
+      objects[object].freeNext = objectFreeHead
+      objectFreeHead = object
+    }
+    index.pointee.objectFreeHead = objectFreeHead
+    index.pointee.objectFreeCount = objects.count
     for page in pages.indices {
       let physical = physicalMemory.map {
         $0[page / 64] & (UInt64(1) << UInt64(page % 64)) != 0
@@ -190,6 +242,7 @@ public struct MemoryObjectSpace: ~Copyable {
     self.entries = entries
     self.pages = pages
     self.bytes = bytes
+    self.index = index
     self.contiguousReserve = contiguousReserve
     self.physicalMemory = physicalMemory
     self.pageCapacity = pageCapacity
@@ -218,6 +271,25 @@ public struct MemoryObjectSpace: ~Copyable {
   private func entryIndex(_ object: Int, page: Int) -> Int {
     object * pageCapacity + page
   }
+
+  /// First empty object record from the caller-owned index. The slot is not
+  /// claimed until creation can no longer fail, so validation never has to
+  /// roll allocator metadata back.
+  private func emptyObjectSlot() -> Int? {
+    let slot = index.pointee.objectFreeHead
+    guard slot >= 0, objects.indices.contains(slot), objects[slot].kind == .empty,
+      index.pointee.objectFreeCount != 0, objects[slot].generation != .max
+    else { return nil }
+    return slot
+  }
+
+  /// Claim a previously validated empty object record in constant time.
+  private func claimEmptyObject(_ slot: Int) {
+    index.pointee.objectFreeHead = objects[slot].freeNext
+    index.pointee.objectFreeCount -= 1
+    objects[slot].freeNext = -1
+  }
+
 
   /// Resolve a possibly aliased object page to the object entry that owns its
   /// backing state. Shared slices are flattened at creation, so the loop is
@@ -256,30 +328,36 @@ public struct MemoryObjectSpace: ~Copyable {
   }
 
   /// Whether a file-cache lease is pinned by its owner or a shared slice.
+  /// Alias pins are reverse ownership metadata on this backing entry, so the
+  /// check is proportional to the page being examined rather than to every
+  /// object in the space.
   private func fileLeaseIsPinned(_ object: Int, page: Int) -> Bool {
-    if entries[entryIndex(object, page: page)].filePins != 0 { return true }
-    for owner in objects.indices where objects[owner].kind != .empty {
-      for ownerPage in 0..<objects[owner].pages {
-        let entry = entries[entryIndex(owner, page: ownerPage)]
-        if entry.aliasObject == object && entry.aliasPage == page && entry.filePins != 0 {
-          return true
-        }
-      }
-    }
-    return false
+    let entry = entries[entryIndex(object, page: page)]
+    return entry.filePins != 0 || entry.aliasFilePins != 0
   }
 
   /// Whether shrinking `object` to `newCount` would cut underneath any shared
   /// slice. Aliased pages stay live windows, so the resize is Busy rather
   /// than silently changing them into holes.
   private func aliasBlocksResize(_ object: Int, newCount: Int) -> Bool {
-    for owner in objects.indices where objects[owner].kind != .empty {
-      for ownerPage in 0..<objects[owner].pages {
-        let entry = entries[entryIndex(owner, page: ownerPage)]
-        if entry.aliasObject == object && entry.aliasPage >= newCount { return true }
-      }
+    // Reverse alias ownership lives on the backing entries themselves. The
+    // check is therefore proportional to the portion of this object being
+    // removed, never to unrelated objects or their pages.
+    guard newCount < objects[object].pages else { return false }
+    for page in newCount..<objects[object].pages {
+      if entries[entryIndex(object, page: page)].aliasReferences != 0 { return true }
     }
     return false
+  }
+
+  /// Replace backing state while preserving shape ownership. Shared-slice
+  /// reverse references are not data backing: decommit, volatile discard and
+  /// file-lease release may empty the page, but they must not make a live
+  /// window invisible to resize.
+  private func replaceBackingEntry(_ index: Int, with replacement: MemoryObjectPage) {
+    var entry = replacement
+    entry.aliasReferences = entries[index].aliasReferences
+    entries[index] = entry
   }
 
   /// Whether shrinking the object would cut off pages used by shared slices.
@@ -334,12 +412,20 @@ public struct MemoryObjectSpace: ~Copyable {
   }
 
   private func ordinaryFreeCount() -> Int {
-    pages.indices.reduce(0) { $0 + (pages[$1].references == 0 && pageOrdinary($1) ? 1 : 0) }
+    index.pointee.ordinaryFreeCount
   }
 
+  /// Allocate one ordinary frame in constant time. The free list is built
+  /// once at initialization and threaded through otherwise unused metadata in
+  /// free page slots; it never scans memory that is already in use.
   private func allocatePage() -> Int? {
-    guard let page = pages.indices.first(where: { pages[$0].references == 0 && pageOrdinary($0) })
+    let page = index.pointee.ordinaryFreeHead
+    guard page >= 0, pages.indices.contains(page), pages[page].references == 0,
+      pageOrdinary(page), index.pointee.ordinaryFreeCount != 0
     else { return nil }
+    index.pointee.ordinaryFreeHead = pages[page].ordinaryFreeNext
+    index.pointee.ordinaryFreeCount -= 1
+    pages[page].ordinaryFreeNext = -1
     pages[page].references = 1
     pages[page].pins = 0
     pages[page].dirty = false
@@ -457,6 +543,11 @@ public struct MemoryObjectSpace: ~Copyable {
         clearTags(page)
         zeroPage(page)
       }
+      if pageOrdinary(page) {
+        pages[page].ordinaryFreeNext = index.pointee.ordinaryFreeHead
+        index.pointee.ordinaryFreeHead = page
+        index.pointee.ordinaryFreeCount += 1
+      }
     }
   }
 
@@ -469,8 +560,7 @@ public struct MemoryObjectSpace: ~Copyable {
     // demand-zero pages as file content. The page count is exactly the size
     // rounding; the pager zeroes the final partial page tail.
     guard kind != .empty && kind != .clone, count >= 0, count <= pageCapacity,
-      let slot = objects.indices.first(where: { objects[$0].kind == .empty }),
-      objects[slot].generation != .max
+      let slot = emptyObjectSlot()
     else { return nil }
     if kind == .file {
       guard fileObject != 0, fileSize != 0, physicalBase == nil, physicalUse == nil,
@@ -503,6 +593,7 @@ public struct MemoryObjectSpace: ~Copyable {
       else { return nil }
       contiguousFirstPage = base
     } else if physicalBase != nil || physicalUse != nil { return nil }
+    claimEmptyObject(slot)
     objects[slot].kind = kind
     objects[slot].pages = count
     objects[slot].generation += 1
@@ -552,9 +643,11 @@ public struct MemoryObjectSpace: ~Copyable {
       let entry = entries[entryIndex(object, page: page)]
       if entry.framePins != 0 || entry.filePins != 0 { return false }
       if entry.aliasObject >= 0 {
+        guard let location = backingLocation(object, page: page),
+          entries[location.index].aliasReferences != 0
+        else { return false }
         if objects[object].sealed {
-          guard let location = backingLocation(object, page: page),
-            entries[location.index].writeSealReferences != 0
+          guard entries[location.index].writeSealReferences != 0
           else { return false }
         }
         continue
@@ -575,10 +668,11 @@ public struct MemoryObjectSpace: ~Copyable {
       let index = entryIndex(object, page: page)
       let entry = entries[index]
       if entry.aliasObject >= 0 {
+        let backing = entryIndex(entry.aliasObject, page: entry.aliasPage)
         if objects[object].sealed {
-          let backing = entryIndex(entry.aliasObject, page: entry.aliasPage)
           entries[backing].writeSealReferences -= 1
         }
+        entries[backing].aliasReferences -= 1
         objects[entry.aliasObject].sliceReferences -= 1
       } else {
         if entry.page >= 0 { releasePage(entry.page) }
@@ -592,6 +686,9 @@ public struct MemoryObjectSpace: ~Copyable {
     objects[object].physicalBase = 0
     objects[object].sealed = false
     objects[object].sliceReferences = 0
+    objects[object].freeNext = index.pointee.objectFreeHead
+    index.pointee.objectFreeHead = object
+    index.pointee.objectFreeCount += 1
     return true
   }
 
@@ -702,8 +799,7 @@ public struct MemoryObjectSpace: ~Copyable {
     guard let source = objectIndex(parent),
       objects[source].kind != .physical,
       offset >= 0, offset <= objects[source].pages,
-      let slot = objects.indices.first(where: { objects[$0].kind == .empty }),
-      objects[slot].generation != .max
+      let slot = emptyObjectSlot()
     else { return nil }
     let count = requestedCount ?? (objects[source].pages - offset)
     guard count >= 0, count <= objects[source].pages - offset, count <= pageCapacity
@@ -783,8 +879,11 @@ public struct MemoryObjectSpace: ~Copyable {
       sourceEntry.filePins = 0
       sourceEntry.framePins = 0
       sourceEntry.writeSealReferences = 0
+      sourceEntry.aliasFilePins = 0
+      sourceEntry.aliasReferences = 0
       entries[destination] = sourceEntry
     }
+    claimEmptyObject(slot)
     objects[slot].kind = .clone
     objects[slot].pages = count
     objects[slot].generation += 1
@@ -877,8 +976,7 @@ public struct MemoryObjectSpace: ~Copyable {
     guard let source = objectIndex(parent), count > 0,
       offset >= 0, offset <= objects[source].pages,
       count <= objects[source].pages - offset, count <= pageCapacity,
-      let slot = objects.indices.first(where: { objects[$0].kind == .empty }),
-      objects[slot].generation != .max
+      let slot = emptyObjectSlot()
     else { return nil }
     var physicalBase = objects[source].physicalBase
     if physicalBase != 0 {
@@ -894,7 +992,11 @@ public struct MemoryObjectSpace: ~Copyable {
         for prior in 0..<created {
           let index = entryIndex(slot, page: prior)
           let target = entries[index].aliasObject
-          if target >= 0 { objects[target].sliceReferences -= 1 }
+          if target >= 0 {
+            objects[target].sliceReferences -= 1
+            let backing = entryIndex(target, page: entries[index].aliasPage)
+            entries[backing].aliasReferences -= 1
+          }
           entries[index] = MemoryObjectPage()
         }
         return nil
@@ -902,10 +1004,25 @@ public struct MemoryObjectSpace: ~Copyable {
       var entry = MemoryObjectPage()
       entry.aliasObject = location.object
       entry.aliasPage = location.page
+      guard entries[location.index].aliasReferences != .max else {
+        for prior in 0..<created {
+          let index = entryIndex(slot, page: prior)
+          let target = entries[index].aliasObject
+          if target >= 0 {
+            objects[target].sliceReferences -= 1
+            let backing = entryIndex(target, page: entries[index].aliasPage)
+            entries[backing].aliasReferences -= 1
+          }
+          entries[index] = MemoryObjectPage()
+        }
+        return nil
+      }
       objects[location.object].sliceReferences += 1
+      entries[location.index].aliasReferences += 1
       entries[entryIndex(slot, page: page)] = entry
       created += 1
     }
+    claimEmptyObject(slot)
     objects[slot].kind = .shared
     objects[slot].pages = count
     objects[slot].generation += 1
@@ -2531,7 +2648,7 @@ public struct MemoryObjectSpace: ~Copyable {
       guard let location = backingLocation(object, page: page) else { return false }
       let entry = location.index
       if entries[entry].page >= 0 { releasePage(entries[entry].page) }
-      entries[entry] = decommittedPage(location.object)
+      replaceBackingEntry(entry, with: decommittedPage(location.object))
     }
     return true
   }
@@ -2584,7 +2701,7 @@ public struct MemoryObjectSpace: ~Copyable {
       guard let location = backingLocation(object, page: page) else { return false }
       let index = location.index
       if entries[index].page >= 0 { releasePage(entries[index].page) }
-      entries[index] = decommittedPage(location.object)
+      replaceBackingEntry(index, with: decommittedPage(location.object))
     }
     return true
   }
@@ -2619,7 +2736,7 @@ public struct MemoryObjectSpace: ~Copyable {
       let entry = entries[index]
       if entry.page >= 0 { releasePage(entry.page) }
       if let compressed = entry.compressed { _ = pool.discard(compressed) }
-      entries[index] = decommittedPage(location.object)
+      replaceBackingEntry(index, with: decommittedPage(location.object))
     }
     return true
   }
@@ -2658,7 +2775,7 @@ public struct MemoryObjectSpace: ~Copyable {
       if entry.page >= 0 { releasePage(entry.page) }
       if let compressed = entry.compressed { _ = pool.discard(compressed) }
       if entry.swapSlot >= 0 { _ = ledger.retire(entry.swapSlot) }
-      entries[index] = decommittedPage(location.object)
+      replaceBackingEntry(index, with: decommittedPage(location.object))
     }
     return true
   }
@@ -2720,7 +2837,7 @@ public struct MemoryObjectSpace: ~Copyable {
       if entry.page >= 0 { releasePage(entry.page) }
       if let compressed = entry.compressed { _ = pool.discard(compressed) }
       if entry.swapSlot >= 0 { _ = ledger.retire(entry.swapSlot) }
-      entries[index] = decommittedPage(location.object)
+      replaceBackingEntry(index, with: decommittedPage(location.object))
     }
     return true
   }
@@ -2744,7 +2861,10 @@ public struct MemoryObjectSpace: ~Copyable {
       let ownerIndex = entryIndex(object, page: page)
       let entry = entries[location.index]
       if entry.fileLease != 0 {
-        guard entry.leaseWritable, entries[ownerIndex].filePins != .max else { return false }
+        let alias = entries[ownerIndex].aliasObject >= 0
+        guard entry.leaseWritable, entries[ownerIndex].filePins != .max,
+          !alias || entry.aliasFilePins != .max
+        else { return false }
       } else if entry.page >= 0 {
         if entries[ownerIndex].framePins == .max || pages[entry.page].pins == .max { return false }
         if pages[entry.page].references > 1 { needed += 1 }
@@ -2760,6 +2880,9 @@ public struct MemoryObjectSpace: ~Copyable {
       let ownerIndex = entryIndex(object, page: page)
       if entries[location.index].fileLease != 0 {
         entries[ownerIndex].filePins += 1
+        if entries[ownerIndex].aliasObject >= 0 {
+          entries[location.index].aliasFilePins += 1
+        }
         entries[location.index].leaseDirty = true
       } else {
         guard let slot = materialize(location.object, page: location.page), pages[slot].pins != .max,
@@ -2796,6 +2919,7 @@ public struct MemoryObjectSpace: ~Copyable {
       let entry = entries[location.index]
       if entry.fileLease != 0 {
         if ownerEntry.filePins == 0 { return false }
+        if ownerEntry.aliasObject >= 0 && entry.aliasFilePins == 0 { return false }
       } else if ownerEntry.framePins == 0 || entry.page < 0 || pages[entry.page].pins == 0 {
         return false
       }
@@ -2806,6 +2930,9 @@ public struct MemoryObjectSpace: ~Copyable {
       let entry = entries[location.index]
       if entry.fileLease != 0 {
         entries[ownerIndex].filePins -= 1
+        if entries[ownerIndex].aliasObject >= 0 {
+          entries[location.index].aliasFilePins -= 1
+        }
       } else {
         entries[ownerIndex].framePins -= 1
         pages[entry.page].pins -= 1
@@ -2951,7 +3078,7 @@ public struct MemoryObjectSpace: ~Copyable {
           releasePage(entries[index].page)
           discarded += 1
         }
-        entries[index] = MemoryObjectPage()
+        replaceBackingEntry(index, with: MemoryObjectPage())
       }
       objects[object].physicalBase = 0
       if discarded != 0 { noteDiscard(&objects[object].purge) }
@@ -2993,7 +3120,7 @@ public struct MemoryObjectSpace: ~Copyable {
           _ = dropSwap(entry.swapSlot)
           discarded += 1
         }
-        entries[index] = decommittedPage(object)
+        replaceBackingEntry(index, with: decommittedPage(object))
       }
       noteDiscard(&objects[object].purge)
       return discarded
@@ -3018,21 +3145,21 @@ public struct MemoryObjectSpace: ~Copyable {
       if entry.writeSealReferences != 0 { continue }
       if entry.fileLease != 0 && !fileLeaseIsPinned(object, page: page), let unpinFilePage {
         unpinFilePage(entry.fileLease, entry.leaseDirty)
-        entries[index] = MemoryObjectPage()
+        replaceBackingEntry(index, with: MemoryObjectPage())
         discarded += 1
       } else if entry.page >= 0 && pages[entry.page].pins == 0 {
         releasePage(entry.page)
-        entries[index] = decommittedPage(object)
+        replaceBackingEntry(index, with: decommittedPage(object))
         discarded += 1
         dataLost = true
       } else if entry.page < 0, let compressed = entry.compressed {
         _ = dropCompressed(compressed)
-        entries[index] = decommittedPage(object)
+        replaceBackingEntry(index, with: decommittedPage(object))
         discarded += 1
         dataLost = true
       } else if entry.page < 0, entry.swapSlot >= 0 {
         _ = dropSwap(entry.swapSlot)
-        entries[index] = decommittedPage(object)
+        replaceBackingEntry(index, with: decommittedPage(object))
         discarded += 1
         dataLost = true
       }

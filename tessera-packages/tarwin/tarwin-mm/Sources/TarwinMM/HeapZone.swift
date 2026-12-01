@@ -17,6 +17,14 @@ public struct HeapSlab {
   fileprivate var tags1: UInt64 = 0
   fileprivate var tags2: UInt64 = 0
   fileprivate var tags3: UInt64 = 0
+  /// Next slab with exactly the same type/size key. The zone tree contains
+  /// one representative per key; this chain holds only same-key duplicates.
+  fileprivate var bucketNext = -1
+  /// Insert-only AVL tree links and height for the representative slab of a
+  /// type/size key. Duplicate slabs do not join the tree themselves.
+  fileprivate var zoneLeft = -1
+  fileprivate var zoneRight = -1
+  fileprivate var zoneHeight = 1
   public init() {}
 }
 
@@ -40,6 +48,10 @@ public struct HeapArena: ~Copyable {
   private var used = 0
   private var epoch: UInt64 = 0
   private var inFlight = false
+  /// Root of an insert-only AVL tree over exact type/size keys. The tree
+  /// links live in the fixed slab records themselves, so lookup is logarithmic
+  /// in provisioned zones without allocating a side index.
+  private var zoneRoot = -1
   private let policy: HeapTagPolicy
   private let randomTag: (() -> UInt8)?
 
@@ -69,6 +81,139 @@ public struct HeapArena: ~Copyable {
     self.randomTag = randomTag
   }
 
+  /// Negative when the key orders before `slab`, zero when exactly equal and
+  /// positive when after it. The complete type identifier participates, so no
+  /// truncated hash can ever mix types.
+  private func zoneOrder(typeID: UInt64, sizeClass: Int, slab: Int) -> Int {
+    if typeID != slabs[slab].typeID { return typeID < slabs[slab].typeID ? -1 : 1 }
+    let size = UInt(sizeClass)
+    if size != slabs[slab].sizeClass { return size < slabs[slab].sizeClass ? -1 : 1 }
+    return 0
+  }
+
+  private func zoneHeight(_ slab: Int) -> Int { slab >= 0 ? slabs[slab].zoneHeight : 0 }
+
+  private mutating func updateZoneHeight(_ slab: Int) {
+    slabs[slab].zoneHeight = 1 + max(zoneHeight(slabs[slab].zoneLeft), zoneHeight(slabs[slab].zoneRight))
+  }
+
+  private mutating func rotateZoneLeft(_ root: Int) -> Int {
+    let right = slabs[root].zoneRight
+    slabs[root].zoneRight = slabs[right].zoneLeft
+    slabs[right].zoneLeft = root
+    updateZoneHeight(root)
+    updateZoneHeight(right)
+    return right
+  }
+
+  private mutating func rotateZoneRight(_ root: Int) -> Int {
+    let left = slabs[root].zoneLeft
+    slabs[root].zoneLeft = slabs[left].zoneRight
+    slabs[left].zoneRight = root
+    updateZoneHeight(root)
+    updateZoneHeight(left)
+    return left
+  }
+
+  private mutating func rebalanceZone(_ root: Int) -> Int {
+    updateZoneHeight(root)
+    let balance = zoneHeight(slabs[root].zoneLeft) - zoneHeight(slabs[root].zoneRight)
+    if balance > 1 {
+      let left = slabs[root].zoneLeft
+      if zoneHeight(slabs[left].zoneLeft) < zoneHeight(slabs[left].zoneRight) {
+        slabs[root].zoneLeft = rotateZoneLeft(left)
+      }
+      return rotateZoneRight(root)
+    }
+    if balance < -1 {
+      let right = slabs[root].zoneRight
+      if zoneHeight(slabs[right].zoneRight) < zoneHeight(slabs[right].zoneLeft) {
+        slabs[root].zoneRight = rotateZoneRight(right)
+      }
+      return rotateZoneLeft(root)
+    }
+    return root
+  }
+
+  /// Insert `new` under the exact-key AVL tree. Equal keys join only that
+  /// key's duplicate chain, so allocation scans slabs of its own type/size but
+  /// never unrelated zones. Metadata capacity is at most 4096, whose AVL
+  /// height is under 20; recursion is therefore statically bounded.
+  private mutating func insertZone(_ root: Int, new: Int) -> Int {
+    let order = zoneOrder(
+      typeID: slabs[new].typeID, sizeClass: Int(slabs[new].sizeClass), slab: root)
+    if order == 0 {
+      slabs[new].bucketNext = slabs[root].bucketNext
+      slabs[root].bucketNext = new
+      return root
+    }
+    if order < 0 {
+      let left = slabs[root].zoneLeft
+      if left < 0 { slabs[root].zoneLeft = new } else { slabs[root].zoneLeft = insertZone(left, new: new) }
+    } else {
+      let right = slabs[root].zoneRight
+      if right < 0 { slabs[root].zoneRight = new } else { slabs[root].zoneRight = insertZone(right, new: new) }
+    }
+    return rebalanceZone(root)
+  }
+
+  /// Find the representative slab for an exact type/size key. The AVL height
+  /// is logarithmic in the provisioned slab count; duplicate chains never add
+  /// unrelated keys to the lookup path.
+  private func zoneRepresentative(
+    typeID: UInt64, sizeClass: Int, probes: UnsafeMutablePointer<Int>? = nil
+  ) -> Int {
+    var node = zoneRoot
+    while node >= 0 {
+      probes?.pointee += 1
+      let order = zoneOrder(typeID: typeID, sizeClass: sizeClass, slab: node)
+      if order == 0 { return node }
+      node = order < 0 ? slabs[node].zoneLeft : slabs[node].zoneRight
+    }
+    return -1
+  }
+
+  /// Locate the slab whose contiguous storage extent contains `p`. Provision
+  /// appends non-overlapping extents in increasing address order, so the fixed
+  /// metadata table is already a binary-search index by address. Pointer-owner
+  /// validation is logarithmic in provisioned zones, never a scan of them.
+  private func slabIndex(containing p: UInt, probes: UnsafeMutablePointer<Int>? = nil) -> Int? {
+    var low = 0
+    var high = used
+    while low < high {
+      probes?.pointee += 1
+      let middle = low + (high - low) / 2
+      let start = slabs[middle].start
+      let size = slabs[middle].sizeClass * UInt(slabs[middle].slots)
+      let end = start + size
+      if p < start {
+        high = middle
+      } else if p >= end {
+        low = middle + 1
+      } else {
+        return middle
+      }
+    }
+    return nil
+  }
+
+  /// Diagnostic evidence for the fixed zone index: number of AVL nodes
+  /// inspected before finding the exact type/size key. Conformance tests use
+  /// this; allocation itself does not expose probe counts.
+  borrowing func zoneLookupProbeCount(typeID: UInt64, sizeClass: Int) -> Int {
+    var probes = 0
+    _ = zoneRepresentative(typeID: typeID, sizeClass: sizeClass, probes: &probes)
+    return probes
+  }
+
+  /// Diagnostic evidence for the address index: number of binary-search
+  /// probes used to identify the slab that owns a pointer.
+  borrowing func addressLookupProbeCount(_ ptr: UnsafeMutableRawPointer) -> Int {
+    var probes = 0
+    _ = slabIndex(containing: UInt(bitPattern: ptr), probes: &probes)
+    return probes
+  }
+
   /// The complete TIR typeid is the bucket key: no two distinct keys share a
   /// slab. There is no operation to remove a slab or change its key.
   public mutating func provision(typeID: UInt64, sizeClass: Int, slots: Int) -> Bool {
@@ -87,6 +232,7 @@ public struct HeapArena: ~Copyable {
     slab.slots = slots
     slab.ready = slots == 64 ? .max : (1 << slots) - 1
     slabs[used] = slab
+    if zoneRoot < 0 { zoneRoot = used } else { zoneRoot = insertZone(zoneRoot, new: used) }
     used += 1
     tail = slab.start + size
     return true
@@ -130,8 +276,12 @@ public struct HeapArena: ~Copyable {
     else { return nil }
     var stride = UInt(max(16, alignment))
     while stride < UInt(size) { stride <<= 1 }
-    for i in 0..<used
-    where slabs[i].sizeClass == stride && slabs[i].typeID == typeID && slabs[i].ready != 0 {
+    var slabIndex = zoneRepresentative(typeID: typeID, sizeClass: Int(stride))
+    while slabIndex >= 0 {
+      let i = slabIndex
+      slabIndex = slabs[i].bucketNext
+      guard slabs[i].sizeClass == stride && slabs[i].typeID == typeID && slabs[i].ready != 0
+      else { continue }
       let slot = slabs[i].ready.trailingZeroBitCount
       let bit: UInt64 = 1 << slot
       let untagged = UnsafeMutableRawPointer(bitPattern: slabs[i].start + UInt(slot) * stride)!
@@ -161,22 +311,19 @@ public struct HeapArena: ~Copyable {
   public borrowing func canFree(_ ptr: UnsafeMutableRawPointer) -> Bool {
     let presented = UInt(bitPattern: ptr)
     let p = policy == .synchronousMTE ? HeapTags.untag(presented) : presented
-    for i in 0..<used where p >= slabs[i].start {
-      let stride = slabs[i].sizeClass
-      let offset = p - slabs[i].start
-      if offset >= UInt(slabs[i].slots) * stride { continue }
-      guard offset & (stride - 1) == 0 else { return false }
-      let slot = Int(offset / stride)
-      let bit = UInt64(1) << slot
-      guard slabs[i].live & bit != 0 else { return false }
-      if policy == .synchronousMTE,
-        !HeapTags.check(presented, expected: readTag(i, slot: slot), mode: .synchronousMTE)
-      {
-        return false
-      }
-      return true
+    guard let i = slabIndex(containing: p) else { return false }
+    let stride = slabs[i].sizeClass
+    let offset = p - slabs[i].start
+    guard offset & (stride - 1) == 0 else { return false }
+    let slot = Int(offset / stride)
+    let bit = UInt64(1) << slot
+    guard slabs[i].live & bit != 0 else { return false }
+    if policy == .synchronousMTE,
+      !HeapTags.check(presented, expected: readTag(i, slot: slot), mode: .synchronousMTE)
+    {
+      return false
     }
-    return false
+    return true
   }
 
   /// Only a live, exact slot start can be returned. The client has already
@@ -184,31 +331,28 @@ public struct HeapArena: ~Copyable {
   @unsafe public mutating func free(_ ptr: UnsafeMutableRawPointer) -> Bool {
     let presented = UInt(bitPattern: ptr)
     let p = policy == .synchronousMTE ? HeapTags.untag(presented) : presented
-    for i in 0..<used where p >= slabs[i].start {
-      let stride = slabs[i].sizeClass
-      let offset = p - slabs[i].start
-      if offset >= UInt(slabs[i].slots) * stride { continue }
-      guard offset & (stride - 1) == 0 else { return false }
-      let slot = Int(offset / stride)
-      let bit = UInt64(1) << slot
-      guard slabs[i].live & bit != 0 else { return false }
-      guard let untagged = UnsafeMutableRawPointer(bitPattern: p) else { return false }
-      if policy == .synchronousMTE {
-        guard let randomTag,
-          HeapTags.check(presented, expected: readTag(i, slot: slot), mode: .synchronousMTE)
-        else { return false }
-        slabs[i].live &= ~bit
-        clear(untagged, count: Int(stride))
-        writeTag(i, slot: slot, tag: HeapTags.retagged(readTag(i, slot: slot), random: randomTag()))
-        slabs[i].ready |= bit
-        return true
-      }
+    guard let i = slabIndex(containing: p) else { return false }
+    let stride = slabs[i].sizeClass
+    let offset = p - slabs[i].start
+    guard offset & (stride - 1) == 0 else { return false }
+    let slot = Int(offset / stride)
+    let bit = UInt64(1) << slot
+    guard slabs[i].live & bit != 0 else { return false }
+    guard let untagged = UnsafeMutableRawPointer(bitPattern: p) else { return false }
+    if policy == .synchronousMTE {
+      guard let randomTag,
+        HeapTags.check(presented, expected: readTag(i, slot: slot), mode: .synchronousMTE)
+      else { return false }
       slabs[i].live &= ~bit
       clear(untagged, count: Int(stride))
-      slabs[i].pending |= bit
+      writeTag(i, slot: slot, tag: HeapTags.retagged(readTag(i, slot: slot), random: randomTag()))
+      slabs[i].ready |= bit
       return true
     }
-    return false
+    slabs[i].live &= ~bit
+    clear(untagged, count: Int(stride))
+    slabs[i].pending |= bit
+    return true
   }
 
   private func clear(_ p: UnsafeMutableRawPointer, count: Int) {
@@ -228,22 +372,21 @@ public struct HeapArena: ~Copyable {
   private func cachedLocation(_ word: UInt, typeID: UInt64, sizeClass: Int) -> (slab: Int, slot: Int, bit: UInt64)? {
     let presented = word
     let p = policy == .synchronousMTE ? HeapTags.untag(presented) : presented
-    for i in 0..<used where slabs[i].typeID == typeID && slabs[i].sizeClass == UInt(sizeClass) {
-      let stride = slabs[i].sizeClass
-      guard p >= slabs[i].start else { continue }
-      let offset = p - slabs[i].start
-      guard offset < UInt(slabs[i].slots) * stride, offset & (stride - 1) == 0 else { continue }
-      let slot = Int(offset / stride)
-      let bit = UInt64(1) << slot
-      guard slabs[i].cached & bit != 0 else { return nil }
-      if policy == .synchronousMTE,
-        !HeapTags.check(presented, expected: readTag(i, slot: slot), mode: .synchronousMTE)
-      {
-        return nil
-      }
-      return (i, slot, bit)
+    guard let i = slabIndex(containing: p),
+      slabs[i].typeID == typeID && slabs[i].sizeClass == UInt(sizeClass)
+    else { return nil }
+    let stride = slabs[i].sizeClass
+    let offset = p - slabs[i].start
+    guard offset & (stride - 1) == 0 else { return nil }
+    let slot = Int(offset / stride)
+    let bit = UInt64(1) << slot
+    guard slabs[i].cached & bit != 0 else { return nil }
+    if policy == .synchronousMTE,
+      !HeapTags.check(presented, expected: readTag(i, slot: slot), mode: .synchronousMTE)
+    {
+      return nil
     }
-    return nil
+    return (i, slot, bit)
   }
 
   private func presentedSlot(_ slab: Int, slot: Int) -> UInt? {
@@ -271,7 +414,11 @@ public struct HeapArena: ~Copyable {
   ) -> Int {
     guard typeID != 0, sizeClass > 0 else { return 0 }
     var moved = 0
-    for i in 0..<used where slabs[i].typeID == typeID && slabs[i].sizeClass == UInt(sizeClass) {
+    var slabIndex = zoneRepresentative(typeID: typeID, sizeClass: sizeClass)
+    while slabIndex >= 0 {
+      let i = slabIndex
+      slabIndex = slabs[i].bucketNext
+      guard slabs[i].typeID == typeID && slabs[i].sizeClass == UInt(sizeClass) else { continue }
       var bits = slabs[i].ready
       while bits != 0 {
         let slot = bits.trailingZeroBitCount

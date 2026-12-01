@@ -12,10 +12,26 @@ public enum AllocatorObjectKind: UInt8, Equatable, Sendable {
   case unique = 3
 }
 
+fileprivate enum AllocatorObjectSlotState: UInt8 {
+  /// Never used by the open-addressed pointer index. A virgin slot terminates
+  /// lookup because no probe chain can continue beyond it.
+  case virgin = 0
+  /// Holds a live object and participates in the pointer index.
+  case occupied = 1
+  /// Previously held an object and may be reused by insertion. It does not
+  /// terminate lookup: later entries in the same probe chain may still be live.
+  case reusable = 2
+  /// A dead counted object retained only by weak references. It is not an
+  /// insertion candidate and is skipped by pointer lookup, but remains part of
+  /// the probe chain until the final weak reference clears it.
+  case deadWeak = 3
+}
+
 /// Out-of-line object metadata. Payload bytes never carry reference counts,
 /// type keys or ownership links.
 public struct AllocatorObject {
   fileprivate var kind = AllocatorObjectKind.empty
+  fileprivate var state = AllocatorObjectSlotState.virgin
   fileprivate var pointer: UInt = 0
   fileprivate var size = 0
   fileprivate var typeID: UInt64 = 0
@@ -89,24 +105,87 @@ public struct AllocatorObjectTable: ~Copyable {
     _ = ledger.uncharge(job: objects[slot].job, bytes: objects[slot].chargeBytes)
   }
 
-  private func slotIndex(_ ptr: UnsafeMutableRawPointer) -> Int? {
-    let value = UInt(bitPattern: ptr)
-    return objects.indices.first {
-      objects[$0].kind != .empty && objects[$0].pointer == value
-    }
+  private func hashIndex(_ pointer: UInt) -> Int? {
+    guard !objects.isEmpty else { return nil }
+    // MurmurHash3's 64-bit finalizer. Pointer values are already unique, but
+    // their low bits are highly regular because zone slots are aligned; the
+    // avalanche mix keeps linear probes distributed across the fixed table.
+    var x = UInt64(pointer)
+    x ^= x >> 33
+    x &*= 0xff51_afd7_ed55_8ccd
+    x ^= x >> 33
+    x &*= 0xc4ce_b9fe_1a85_ec53
+    x ^= x >> 33
+    return Int(x % UInt64(objects.count))
   }
 
-  private func emptySlot() -> Int? {
-    objects.indices.first { objects[$0].kind == .empty }
+  /// Open-addressed lookup in the fixed object table. Occupied, reusable and
+  /// dead-weak slots keep probe chains contiguous; only a never-used virgin
+  /// slot proves absence. This makes retain/release/weak operations depend on
+  /// the table's load factor rather than scanning every unrelated object.
+  private func slotIndex(
+    _ ptr: UnsafeMutableRawPointer, probes: UnsafeMutablePointer<Int>? = nil
+  ) -> Int? {
+    let value = UInt(bitPattern: ptr)
+    guard var probe = hashIndex(value) else { return nil }
+    for _ in 0..<objects.count {
+      probes?.pointee += 1
+      switch objects[probe].state {
+      case .virgin:
+        return nil
+      case .occupied:
+        if objects[probe].pointer == value { return probe }
+      case .reusable, .deadWeak:
+        break
+      }
+      probe = probe + 1 == objects.count ? 0 : probe + 1
+    }
+    return nil
+  }
+
+  /// Diagnostic evidence for the fixed-table index: the number of slots the
+  /// last lookup would inspect. Kernel operations do not depend on this value;
+  /// conformance tests use it to prove that unrelated object count is not the
+  /// cost of retain, release, weak or free entry points.
+  borrowing func lookupProbeCount(_ ptr: UnsafeMutableRawPointer) -> Int {
+    var probes = 0
+    _ = slotIndex(ptr, probes: &probes)
+    return probes
+  }
+
+  /// Find the insertion position for a freshly allocated pointer. Reusable
+  /// slots are preferred but a virgin slot also terminates the duplicate check.
+  /// Dead weak slots cannot be reused until their last weak reference goes,
+  /// yet probing must pass through them so live entries beyond them stay visible.
+  private func insertionSlot(pointer: UInt) -> Int? {
+    guard var probe = hashIndex(pointer) else { return nil }
+    var firstReusable = -1
+    for _ in 0..<objects.count {
+      switch objects[probe].state {
+      case .virgin:
+        return firstReusable >= 0 ? firstReusable : probe
+      case .reusable:
+        if firstReusable < 0 { firstReusable = probe }
+      case .occupied:
+        if objects[probe].pointer == pointer { return nil }
+      case .deadWeak:
+        break
+      }
+      probe = probe + 1 == objects.count ? 0 : probe + 1
+    }
+    return firstReusable >= 0 ? firstReusable : nil
   }
 
   /// Clearing metadata must not reset the slot generation. The generation is
   /// the only defense against a stale weak reference naming the next object
-  /// that reuses this fixed slot.
+  /// that reuses this fixed slot. A cleared slot is a tombstone in the probe
+  /// chain, never a virgin terminator: entries inserted after it must remain
+  /// reachable until it is reused.
   private func clearObject(_ slot: Int) {
     let generation = objects[slot].generation
     objects[slot] = AllocatorObject()
     objects[slot].generation = generation
+    objects[slot].state = .reusable
   }
 
   private func allocate(
@@ -115,15 +194,21 @@ public struct AllocatorObjectTable: ~Copyable {
     chargeBytes: UInt64, allocateBytes: (Int, Int, UInt64) -> UnsafeMutableRawPointer?,
     freeBytes: (UnsafeMutableRawPointer) -> Bool
   ) -> UnsafeMutableRawPointer? {
-    guard typeID != 0, job != 0, size > 0, chargeBytes != 0, let slot = emptySlot(),
-      objects[slot].generation != .max,
+    guard typeID != 0, job != 0, size > 0, chargeBytes != 0,
       let ptr = allocateBytes(size, alignment, typeID)
     else { return nil }
+    guard let slot = insertionSlot(pointer: UInt(bitPattern: ptr)),
+      objects[slot].generation != .max
+    else {
+      _ = freeBytes(ptr)
+      return nil
+    }
     guard ledger.charge(job: job, bytes: chargeBytes) else {
       _ = freeBytes(ptr)
       return nil
     }
     objects[slot].kind = kind
+    objects[slot].state = .occupied
     objects[slot].pointer = UInt(bitPattern: ptr)
     objects[slot].size = size
     objects[slot].typeID = typeID
@@ -348,7 +433,11 @@ public struct AllocatorObjectTable: ~Copyable {
     destroy(ptr)
     guard heap.free(ptr) else { return .invalid }
     uncharge(i)
-    if objects[i].weak == 0 { clearObject(i) }
+    if objects[i].weak == 0 {
+      clearObject(i)
+    } else {
+      objects[i].state = .deadWeak
+    }
     return .destroyed
   }
 
@@ -370,7 +459,11 @@ public struct AllocatorObjectTable: ~Copyable {
     let freed = objects[i].large ? large.free(ptr) : heap.free(ptr)
     guard freed else { return .invalid }
     uncharge(i)
-    if objects[i].weak == 0 { clearObject(i) }
+    if objects[i].weak == 0 {
+      clearObject(i)
+    } else {
+      objects[i].state = .deadWeak
+    }
     return .destroyed
   }
 

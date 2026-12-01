@@ -8,6 +8,7 @@ private func withMemorySpace(
   var objectSlots = [MemoryObjectRecord](repeating: MemoryObjectRecord(), count: objectCount)
   var entrySlots = [MemoryObjectPage](repeating: MemoryObjectPage(), count: objectCount * pageCapacity)
   var pages = [MemoryPageSlot](repeating: MemoryPageSlot(), count: pageSlots)
+  var memoryIndex = MemoryObjectSpaceIndex()
   var reserveWords = [UInt64](repeating: 0, count: (pageSlots + 63) / 64)
   for page in max(0, pageSlots - reserveCount)..<pageSlots {
     reserveWords[page / 64] |= UInt64(1) << UInt64(page % 64)
@@ -25,6 +26,7 @@ private func withMemorySpace(
             let bytes = UnsafeMutableRawBufferPointer(start: backing, count: pageSlots * 4096)
             guard let space = MemoryObjectSpace(
               objects: objects, entries: entries, pages: pageBuffer, bytes: bytes,
+              index: &memoryIndex,
               pageCapacity: pageCapacity, pageSize: 4096, contiguousReserve: reserve,
               physicalMemory: physicalMemory)
             else {
@@ -34,6 +36,67 @@ private func withMemorySpace(
             body(space)
           }
         }
+      }
+    }
+  }
+}
+
+
+@Test func allocatorIndexesSurviveFragmentedLifecycleAtScale() {
+  var objectSlots = [MemoryObjectRecord](repeating: MemoryObjectRecord(), count: 600)
+  var entrySlots = [MemoryObjectPage](repeating: MemoryObjectPage(), count: 600)
+  var pageSlots = [MemoryPageSlot](repeating: MemoryPageSlot(), count: 1024)
+  var memoryIndex = MemoryObjectSpaceIndex()
+  let backing = UnsafeMutableRawPointer.allocate(byteCount: 1024 * 4096, alignment: 4096)
+  defer { backing.deallocate() }
+  objectSlots.withUnsafeMutableBufferPointer { objects in
+    entrySlots.withUnsafeMutableBufferPointer { entries in
+      pageSlots.withUnsafeMutableBufferPointer { pages in
+        let bytes = UnsafeMutableRawBufferPointer(start: backing, count: 1024 * 4096)
+        guard let space = MemoryObjectSpace(
+          objects: objects, entries: entries, pages: pages, bytes: bytes,
+          index: &memoryIndex, pageCapacity: 1, pageSize: 4096)
+        else {
+          Issue.record("scale space")
+          return
+        }
+        var persistent: [MemoryObjectHandle] = []
+        for _ in 0..<512 {
+          guard let object = space.create(kind: .anonymous, pages: 1) else {
+            Issue.record("persistent create")
+            return
+          }
+          var byte = UInt8(1)
+          let written = withUnsafeBytes(of: &byte) { space.write(object, offset: 0, from: $0) }
+          #expect(written)
+          persistent.append(object)
+        }
+        #expect(memoryIndex.objectFreeCount == 88)
+        #expect(memoryIndex.ordinaryFreeCount == 512)
+
+        // Interleaved create/write/destroy cycles against a fragmented front
+        // of the tables exercise the indexed paths rather than allocation
+        // scans. Counts return exactly after every bounded batch.
+        for round in 0..<2048 {
+          guard let object = space.create(kind: .anonymous, pages: 1) else {
+            Issue.record("transient create \(round)")
+            return
+          }
+          var byte = UInt8(round & 0xff)
+          let written = withUnsafeBytes(of: &byte) { space.write(object, offset: 0, from: $0) }
+          let destroyed = space.destroy(object)
+          #expect(written)
+          #expect(destroyed)
+        }
+        #expect(memoryIndex.objectFreeCount == 88)
+        #expect(memoryIndex.ordinaryFreeCount == 512)
+
+        for object in persistent {
+          let persistentDestroyed = space.destroy(object)
+          #expect(persistentDestroyed)
+        }
+        #expect(memoryIndex.objectFreeCount == 600)
+        #expect(memoryIndex.ordinaryFreeCount == 1024)
       }
     }
   }
@@ -569,6 +632,7 @@ private func withMemorySpace(
   var objectSlots = [MemoryObjectRecord](repeating: MemoryObjectRecord(), count: 1)
   var entrySlots = [MemoryObjectPage](repeating: MemoryObjectPage(), count: 4)
   var pages = [MemoryPageSlot](repeating: MemoryPageSlot(), count: 4)
+  var memoryIndex = MemoryObjectSpaceIndex()
   let backing = UnsafeMutableRawPointer.allocate(byteCount: 4 * 4096, alignment: 4096)
   defer { backing.deallocate() }
 
@@ -581,6 +645,7 @@ private func withMemorySpace(
         ) -> Bool {
           MemoryObjectSpace(
             objects: objects, entries: entries, pages: pageBuffer, bytes: bytes,
+            index: &memoryIndex,
             pageCapacity: 4, pageSize: 4096, contiguousReserve: reserve,
             physicalMemory: physical) != nil
         }
@@ -2016,6 +2081,7 @@ private func withMemorySpace(
   var objectSlots = [MemoryObjectRecord](repeating: MemoryObjectRecord(), count: 3)
   var entrySlots = [MemoryObjectPage](repeating: MemoryObjectPage(), count: 6)
   var pageSlots = [MemoryPageSlot](repeating: MemoryPageSlot(), count: 4)
+  var memoryIndex = MemoryObjectSpaceIndex()
   let backing = UnsafeMutableRawPointer.allocate(byteCount: 4 * 16384, alignment: 16384)
   defer { backing.deallocate() }
   objectSlots.withUnsafeMutableBufferPointer { objects in
@@ -2024,6 +2090,7 @@ private func withMemorySpace(
         let bytes = UnsafeMutableRawBufferPointer(start: backing, count: 4 * 16384)
         guard let space = MemoryObjectSpace(
           objects: objects, entries: entries, pages: pageBuffer, bytes: bytes,
+          index: &memoryIndex,
           pageCapacity: 2, pageSize: 16384)
         else {
           Issue.record("16 KiB space")
@@ -2550,13 +2617,19 @@ private func withMemorySpace(
     #expect(outputMemory[0] == 0x62)
 
     // The parent cannot be finalized or resized underneath live aliases.
+    // Decommitting the aliased backing does not end the window's shape
+    // ownership: reverse alias references are independent of resident state.
+    let decommittedAliasedBacking = space.decommit(parent, pageRange: 1..<3)
     let earlyParentDestroy = space.destroy(parent)
     let aliasedResize = space.resize(parent, pages: 1)
+    #expect(decommittedAliasedBacking)
     #expect(!earlyParentDestroy)
     #expect(!aliasedResize)
     let sliceDestroy = space.destroy(slice)
+    let resizeAfterSliceDestroy = space.resize(parent, pages: 1)
     let parentDestroy = space.destroy(parent)
     #expect(sliceDestroy)
+    #expect(resizeAfterSliceDestroy)
     #expect(parentDestroy)
   }
 }
