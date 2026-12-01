@@ -16,7 +16,11 @@ public struct PS2HIDTransport: HIDTransport {
   public let product: UInt16
 
   var descriptor: [UInt8] {
-    kind == .keyboard ? PS2KeyboardFormat.descriptor : PS2MouseFormat.descriptor
+    switch kind {
+    case .keyboard: return PS2KeyboardFormat.descriptor
+    case .mouse: return PS2MouseFormat.descriptor
+    case .synapticsTouchpad(let info): return PS2TouchpadFormat.descriptor(info)
+    }
   }
   public var reportDescriptorLength: Int { descriptor.count }
   public mutating func readReportDescriptor() -> Result<[UInt8], DriverError> {
@@ -69,6 +73,7 @@ public struct PS2HIDDriver: ~Copyable {
   private let controller: I8042Controller
   private var keyboard = PS2KeyboardDecoder()
   private var mouse: PS2MouseDecoder
+  private var touchpad: PS2SynapticsDecoder?
 
   /// The ACPI identities of the controller's two device nodes.
   public static let keyboardHardwareIDs = ["PNP0303", "PNP030B"]
@@ -92,6 +97,9 @@ public struct PS2HIDDriver: ~Copyable {
     } else {
       mouse = PS2MouseDecoder(wheel: false, extraButtons: false)
     }
+    if case .synapticsTouchpad(let info) = kind {
+      touchpad = PS2SynapticsDecoder(info: info)
+    }
     self.device = device
   }
 
@@ -99,7 +107,12 @@ public struct PS2HIDDriver: ~Copyable {
   public mutating func received(_ byte: UInt8, timestampNanoseconds: UInt64)
     -> Result<PS2ByteOutcome, DriverError>
   {
-    let event = kind == .keyboard ? keyboard.accept(byte) : mouse.accept(byte)
+    let event: PS2DecoderEvent?
+    switch kind {
+    case .keyboard: event = keyboard.accept(byte)
+    case .mouse: event = mouse.accept(byte)
+    case .synapticsTouchpad: event = touchpad?.accept(byte)
+    }
     switch event {
     case nil: return .success(.absorbed)
     case .report(let bytes): return .success(deliver(bytes, timestampNanoseconds))
@@ -107,6 +120,9 @@ public struct PS2HIDDriver: ~Copyable {
       // A keyboard forgets what was held when it resets.
       var outcome = PS2ByteOutcome.absorbed
       if kind == .keyboard, case .report(let bytes)? = keyboard.releaseAll() {
+        outcome = deliver(bytes, timestampNanoseconds)
+      }
+      if case .synapticsTouchpad = kind, case .report(let bytes)? = touchpad?.releaseAll() {
         outcome = deliver(bytes, timestampNanoseconds)
       }
       switch controller.replugged(port) {
@@ -120,6 +136,10 @@ public struct PS2HIDDriver: ~Copyable {
   /// half-read packet is not finished by what comes next.
   public mutating func resumed(timestampNanoseconds: UInt64) -> PS2ByteOutcome {
     mouse.resynchronize()
+    if case .report(let bytes)? = touchpad?.releaseAll() {
+      return deliver(bytes, timestampNanoseconds)
+    }
+    touchpad?.resynchronize()
     guard case .report(let bytes)? = keyboard.releaseAll() else { return .absorbed }
     return deliver(bytes, timestampNanoseconds)
   }
