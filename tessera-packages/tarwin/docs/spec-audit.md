@@ -1,4 +1,92 @@
 # Tarwin specification audit
+Round 149, first increment, at 17488: fold the Tarwin-affecting landed
+changes of 17472 to 17488. They are 17472 (`XPCDeviceChannel` gained a
+typed whole-dictionary object wrapper: `tw.object` preserves scalar
+metadata and nested XPC shared-memory objects rather than flattening or
+discarding them, sending refuses a non-dictionary, receiving exposes the
+object in connection order, and the macOS audio-link contract uses a
+synchronous `onObject` attach so later open, configure and start frames
+are handled only after the publication; the end-to-end test attaches
+across a real anonymous XPC pair, exchanges audio samples through the
+shared memory and observes ordered position frames on the same channel;
+sections 19 and 36), 17475 (hosted Mach complex messages carry
+out-of-line memory descriptors in descriptor order beside ports:
+borrowed non-empty sender ranges are non-destructively physically or
+virtually copied, received ranges become owned `HostMachReceivedMemory`
+whose close or final release deallocates exactly once, ordered mixed
+port and memory descriptors round-trip on macOS, empty or oversized
+forms refuse before send, Linux remains fail-closed and unsupported
+flavours are still destroyed as invalid rather than half-parsed;
+sections 10, 34 and 36), 17476 (the fixed block-QoS process-ceiling
+projection carries lifecycle's terminal bit: a terminating publication
+authenticates no ceiling for new mediated client work even before
+teardown removal, termination remains one-way against later nonterminal
+updates, the projection still occupies exact fixed state so removal erases
+one level-state generation and a later process admitted to the slot does not
+inherit condemnation; sections 11 and 20), 17477 (the power-ports
+SwiftPM test target and idle probes are normalized under `Tests`; no
+port behavior changes, but the landed tree also retains a residual
+lowercase `tests/Aarch64IdleProbe` and `platform-tests.sh` still spells
+the probe paths lowercase, so the case normalization is not yet clean
+cross-platform integration; section 34), 17479 (`platform-tests.sh` now
+boots the x64 remapped-interrupt probe beside the wired-interrupt probe:
+with VT-d interrupt remapping enabled the IRTA/GCMD/GSTS cold start
+publishes a remappable IOAPIC route, COM1's edge reaches the IRTE vector
+and x2APIC destination, and mask-edge evidence executes on QEMU's q35
+machine; sections 18 and 34), 17481 (the PS/2 driver detects
+hardware-version-4 Elantech touchpads through the magic knock and
+firmware signature, queries identity, capabilities, samples, resolution,
+bus and sensor-trace geometry, programs register 7 for absolute mode and
+decodes head, weighted-motion and status packets into five-contact
+native HID precision-touchpad reports while excluding embedded
+trackpoint packets, resynchronizing broken packets and releasing held
+state across sleep or reset; section 19), 17482 (a refused lifecycle
+memory-release edge joins a generationed intrusive FIFO retry chain
+before the termination path completes, recorded in the package as
+TA-013: the bounded worker detaches the present chain before retrying
+it, a refusal requeued for a later round cannot consume the rest of that
+pass or starve processes already queued behind it, entries beyond the
+caller's bound are restored ahead of newly queued work in constant time,
+generation validation prevents reattribution to a recycled record and
+the lifecycle worker now drains and reports those retries beside
+standing, termination and footprint-violation work; sections 11 and 13),
+17484 (the XPC audio transport test serializes its attach and position
+observations rather than racing the channel callbacks; this is test
+hygiene with no production behavior change; section 34), 17487 (hosted
+Metal presentation validation gains adversarial input and atomicity
+cases: one-field malformed TMS1 wire defects are rejected before
+resolution or pinning, wrong epoch, surface, source or dimensions and
+source-target aliasing carry no authority, and a command the device
+never accepts releases its pin exactly once with no lease left for a
+later drain; sections 22 and 34), and 17488 (virtio-gpu display ownership
+is exact under host backpressure: backend operations distinguish commit,
+definite failure and pre-commit `.wait`, image allocation distinguishes
+allocation, unavailability and `.wait`, the device retains the descriptor
+chain and the immutable command snapshot copied before its first commit
+attempt without publishing a used element or letting a younger chain pass,
+the identical operation is retried before later queue work, and device
+reset is the retained command's cancellation point; sections 22 and 24).
+
+Sequence 17485 is continuous-integration release automation outside the
+Tarwin implementation: publication atomically creates or verifies the
+Git tag ref at the target commit before release creation, creates the
+release without assets, verifies target, prerelease state and automation
+marker before upload and resumes dropped applied tag, release or upload
+responses without attaching binaries to foreign state. Sequences 17473,
+17474, 17478, 17480 and 17483 are KiOS work with no Tarwin
+implementation change in their landed paths. Sequence 17486 is this
+audit system's own previous landing. Sequences after 17488 remain
+unaudited. Run here: nothing; every fold is read-only source evidence.
+No status word changed. No specification text changed; the coverage
+evidence update and the implementation-decision copy are recorded in
+their own files.
+
+Decision-log integrity repaired in this increment: TA-013 is copied
+exactly from `tarwin-task/decisions.md`. No other new package decision
+row landed in this interval. The central ledger's remaining duplicate
+identifiers AR-045, RC-014 and SY-001 still require implementer
+renumbering.
+
 Round 148, first increment, at 17471: fold the Tarwin-affecting landed
 changes of 17460 to 17471. They are 17463 (the native object ring backend
 is now production package composition rather than a duplicated test
