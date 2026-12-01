@@ -93,10 +93,14 @@ func replyPacketSize(_ send: (UInt8) -> Void, targetXml: Bool) {
     59, 113, 88, 102, 101, 114, 58, 102, 101, 97, 116, 117, 114, 101, 115, 58, 114,
     101, 97, 100, 43,
   ]
+  let vcont: InlineArray<16, UInt8> = [
+    59, 118, 67, 111, 110, 116, 83, 117, 112, 112, 111, 114, 116, 101, 100, 43,
+  ]  // ;vContSupported+
   var out = Reply()
   send(36)
   for i in 0..<15 { out.byte(bytes[i], send) }
   if targetXml { for i in 0..<21 { out.byte(xfer[i], send) } }
+  for i in 0..<16 { out.byte(vcont[i], send) }
   out.finish(send)
 }
 
@@ -545,6 +549,90 @@ public func handleDebugPacket(
       ? setBreakpoint(type, address.value, kind.value)
       : clearBreakpoint(type, address.value, kind.value)
     finishSimpleReply(changed ? 1 : 2, send)
+    return .replied
+  }
+  if command == 118 && n >= 5 && get(1) == 67 && get(2) == 111 && get(3) == 110
+    && get(4) == 116
+  {  // vCont
+    if n == 6 && get(5) == 63 {  // vCont?
+      let reply: InlineArray<9, UInt8> = [118, 67, 111, 110, 116, 59, 99, 59, 115]
+      var out = Reply()
+      send(36)
+      for i in 0..<9 { out.byte(reply[i], send) }
+      out.finish(send)
+      return .replied
+    }
+    // The stub is an all-stop kernel debugger. A continue action with no
+    // thread or the all-thread designator is the whole machine's
+    // transition, which this transport can perform exactly.
+    // A step can name one positive processor, or zero to let the composition
+    // choose. Stepping every processor, continuing only one processor while
+    // the rest remain stopped, and action lists would promise independent
+    // processor control this transport does not have, so those forms are
+    // unsupported rather than approximated.
+    guard n >= 7, get(5) == 59, n == 7 || (n > 8 && get(7) == 58) else {
+      finishSimpleReply(0, send)
+      return .replied
+    }
+    let action = get(6)
+    var thread: UInt64 = 0
+    var threadSpecified = false
+    var allThreads = false
+    if n > 8 {
+      threadSpecified = true
+      if get(8) == 45 {
+        guard n == 10 && get(9) == 49 else {
+          finishSimpleReply(2, send)
+          return .replied
+        }
+        allThreads = true
+      } else {
+        let scanned = scanHex(n, get, 8)
+        guard scanned.valid, scanned.next == n, scanned.value <= threadCount else {
+          finishSimpleReply(2, send)
+          return .replied
+        }
+        thread = scanned.value
+      }
+    }
+    if action == 99 {
+      // Continuing one positive or any one thread while others remain
+      // stopped is not a transition an all-stop kernel composition can make.
+      // The only exact continue forms necessarily run the whole machine.
+      // Zero is any one thread, not every thread, so it cannot be the
+      // whole-machine continue this transport performs.
+      guard !threadSpecified || allThreads else {
+        finishSimpleReply(0, send)
+        return .replied
+      }
+      if continueAll() {
+        session.noteResumed()
+        return .resumed
+      }
+      finishSimpleReply(2, send)
+      return .replied
+    }
+    if action == 115 {
+      // The all-thread form would require simultaneous single stepping of
+      // independent processors; the board's exact evidence is one stepped
+      // processor at a time. A bare step is that same all-thread action under
+      // vCont, not the composition-chosen legacy `s` shorthand.
+      guard n > 8, !allThreads else {
+        finishSimpleReply(0, send)
+        return .replied
+      }
+      guard selectRunThread(thread) else {
+        finishSimpleReply(2, send)
+        return .replied
+      }
+      if stepAll() {
+        session.noteResumed()
+        return .stepped
+      }
+      finishSimpleReply(2, send)
+      return .replied
+    }
+    finishSimpleReply(0, send)
     return .replied
   }
   if command == 99 && n == 1 {  // c
