@@ -192,6 +192,148 @@ private func authenticatedRelocationTargetsValid(
   return true
 }
 
+/// Validate the symbol operand of every TLS-offset relocation. The wire
+/// measures the operand from the start of this image's PT_TLS block, so an
+/// image without a template can have no TLS relocation and an offset at or
+/// beyond the template's memory size names no byte of the block. Only the
+/// process layout can turn a valid symbol offset into the signed TP-relative
+/// value the applier writes.
+private func tlsRelocationSymbolsValid(
+  _ image: InspectedImage, file: UnsafeRawBufferPointer, directory: LoaderDirectory,
+  section: UnsafeRawBufferPointer
+) -> Bool {
+  let table = directory[.tls]
+  guard table.bytes.lowerBound >= 0, table.bytes.upperBound <= section.count,
+    table.bytes.count == Int(table.count) * 16,
+    let inspected = inspectImageTLS(image, file: file)
+  else { return false }
+  switch inspected {
+  case .absent:
+    return table.count == 0
+  case .template(let template):
+    for index in 0..<Int(table.count) {
+      let record = table.bytes.lowerBound + index * 16
+      guard little64(section, record + 8) < template.memoryBytes else { return false }
+    }
+    return true
+  }
+}
+
+private func dispatchFeatureSetEnd(
+  _ section: UnsafeRawBufferPointer, at position: Int, end: Int
+) -> Int? {
+  guard position >= 0, position <= end, end <= section.count, end - position >= 2
+  else { return nil }
+  let count = Int(little16(section, position))
+  var at = position + 2
+  for _ in 0..<count {
+    guard end - at >= 2 else { return nil }
+    let bytes = Int(little16(section, at))
+    at += 2
+    guard bytes != 0, bytes <= end - at else { return nil }
+    at += bytes
+  }
+  return at
+}
+
+/// Validate the code-target and field-binding operands of TLD1 dispatch.
+/// Every candidate must be a valid local entry of its set's tag, every set
+/// must have the featureless fallback IMAGE-WIRE requires, a field must name
+/// one of the image's dispatch slots, and the field's original immutable word
+/// must be that set's fallback RVA. The write scratch is reused after the
+/// destination scan as compact `(slot, fallback)` evidence; its caller-visible
+/// contents are already unspecified. Because every dispatch slot is itself a
+/// write destination, the write set is always large enough for this use.
+private func dispatchOperandsValid(
+  _ image: InspectedImage, file: UnsafeRawBufferPointer, directory: LoaderDirectory,
+  section: UnsafeRawBufferPointer, machine: UInt16,
+  scratch: UnsafeMutableBufferPointer<LoaderWriteDestination>
+) -> Bool {
+  let dispatch = directory[.dispatch]
+  let fields = directory[.dispatchFields]
+  guard dispatch.bytes.lowerBound >= 0, dispatch.bytes.upperBound <= section.count,
+    fields.bytes.lowerBound >= 0, fields.bytes.upperBound <= section.count,
+    fields.bytes.count == Int(fields.count) * 16,
+    fields.count == 0 || dispatch.count != 0,
+    Int(dispatch.count) <= scratch.count
+  else { return false }
+
+  var position = dispatch.bytes.lowerBound
+  let end = dispatch.bytes.upperBound
+  var previousSlot: UInt64? = nil
+  for index in 0..<Int(dispatch.count) {
+    guard end - position >= 14 else { return false }
+    let slot = little64(section, position)
+    let tag = little32(section, position + 8)
+    let candidates = Int(little16(section, position + 12))
+    guard slot & 7 == 0, linkFunctionTag(tag), candidates != 0 else { return false }
+    if let previousSlot, previousSlot >= slot { return false }
+    previousSlot = slot
+    position += 14
+
+    var fallback: UInt64? = nil
+    for _ in 0..<candidates {
+      guard end - position >= 10 else { return false }
+      let entry = little64(section, position)
+      let featureCount = Int(little16(section, position + 8))
+      guard let after = dispatchFeatureSetEnd(section, at: position + 8, end: end)
+      else { return false }
+      position = after
+      guard validLinkLocalEntry(entry, tag: tag, machine: machine, image: image, file: file)
+      else { return false }
+      if featureCount == 0 && fallback == nil { fallback = entry }
+    }
+    guard let fallback else { return false }
+    scratch[index] = LoaderWriteDestination(start: slot, bytes: fallback)
+  }
+  guard position == end else { return false }
+
+  let tlsTemplate: ImageTLSTemplate?
+  if let inspected = inspectImageTLS(image, file: file) {
+    switch inspected {
+    case .absent: tlsTemplate = nil
+    case .template(let template): tlsTemplate = template
+    }
+  } else {
+    return false
+  }
+
+  position = fields.bytes.lowerBound
+  let fieldsEnd = fields.bytes.upperBound
+  var previousField: UInt64? = nil
+  for _ in 0..<Int(fields.count) {
+    guard fieldsEnd - position >= 16 else { return false }
+    let field = little64(section, position)
+    let source = little64(section, position + 8)
+    guard field & 7 == 0, source & 7 == 0, field <= UInt64.max - 8 else { return false }
+    if let previousField, previousField >= field { return false }
+    previousField = field
+    if let template = tlsTemplate {
+      let tlsEnd = template.imageAddress + template.memoryBytes
+      guard field + 8 <= template.imageAddress || field >= tlsEnd else { return false }
+    }
+
+    var low = 0
+    var high = Int(dispatch.count)
+    var fallback: UInt64? = nil
+    while low < high {
+      let middle = low + (high - low) / 2
+      let evidence = scratch[middle]
+      if evidence.start == source {
+        fallback = evidence.bytes
+        break
+      }
+      if evidence.start < source { low = middle + 1 } else { high = middle }
+    }
+    guard let fallback,
+      let at = writableFileBackedOffset(image, file: file, start: field, bytes: 8),
+      little64(file, at) == fallback
+    else { return false }
+    position += 16
+  }
+  return position == fieldsEnd
+}
+
 /// Validate the linkage write contract of one admitted image.
 ///
 /// `image` must be the result of authenticating `file` for `machine` under
@@ -199,7 +341,9 @@ private func authenticatedRelocationTargetsValid(
 /// and the final reservation size, that the `.tirload` section is intact,
 /// every decoded relocation write is inside the image, writes do not overlap
 /// across tables (including RELR bitmap slots, dispatch fields and individual
-/// feature bytes), and every destination is complete file-backed RW data.
+/// feature bytes), every destination is complete file-backed RW data, and
+/// authenticated, TLS and dispatch operands bind to the exact local entries,
+/// template or fallback words the immutable file carries.
 /// `writeScratch` must have at least `linkValidationWriteEntryCount` entries;
 /// its contents are unspecified after the call.
 public func validateLinkImage(
@@ -234,7 +378,12 @@ public func validateLinkImage(
     else { return nil }
   }
   guard authenticatedRelocationTargetsValid(
-    image, file: file, directory: directory, section: section, machine: machine)
+    image, file: file, directory: directory, section: section, machine: machine),
+    tlsRelocationSymbolsValid(
+      image, file: file, directory: directory, section: section),
+    dispatchOperandsValid(
+      image, file: file, directory: directory, section: section, machine: machine,
+      scratch: writeScratch)
   else { return nil }
   return LinkValidatedImage(
     image: image, file: file, directory: directory, section: section,
