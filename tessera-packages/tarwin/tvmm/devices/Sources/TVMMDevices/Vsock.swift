@@ -130,24 +130,56 @@ public enum VirtioVsockError: Error, Equatable, Sendable {
   case eventContainsReadableBuffer
   case transmitPacketTruncatedHeader
   case transmitPacketLengthOverflow
+  case transmitSourceCIDInvalid
+  case transmitDestinationCIDInvalid
+  case transmitTypeNotNegotiated
+  case transmitOperationInvalid
+  case transmitOperationShapeInvalid
   case reservedCIDUsedForGuest
   case lengthDoesNotFitHost
 }
 
-/// The connection-oriented semantics behind the socket device. The device
-/// model owns wire framing, direction rules, the unknown-type RST reply and
-/// the transport-reset event; the backend owns whether connections exist,
-/// what they deliver and how much buffer space each side publishes. This is
-/// the same split as the host socket layer in a VMM: the virtqueues are the
-/// device, the byte streams behind them are not.
-public protocol VirtioVsockBackend: Sendable {
-  /// A validated packet arrived from the guest on the tx queue. Replies the
-  /// backend produces go back through `VirtioVsockDevice.enqueueForReceive`.
-  func vsockDidReceiveFromGuest(_ packet: VirtioVsockPacket)
+/// The transmit ownership answer of the connection backend. `.completed`
+/// means the complete packet changed ownership exactly once; `.wait` is
+/// definite pre-transfer backpressure in which neither the packet nor its
+/// descriptor chain changed ownership.
+public enum VirtioVsockTransmitAnswer: Equatable, Sendable {
+  case completed, wait
 }
 
-extension VirtioVsockBackend {
-  public func vsockDidReceiveFromGuest(_ packet: VirtioVsockPacket) {}
+/// What one queue service call did. `.waiting` means a validated descriptor
+/// head and its immutable packet snapshot are retained inside the device;
+/// nothing was published and the next call retries it before younger work.
+public enum VirtioVsockQueueResult: Equatable, Sendable {
+  case idle
+  case waiting
+  case completed(interrupt: Bool)
+}
+
+/// The connection-oriented semantics behind the socket device. The device
+/// model owns wire framing, endpoint and direction admission, the unknown-type
+/// RST reply and the transport-reset event; the backend owns whether
+/// connections exist, what they deliver and how much buffer space each side
+/// publishes. This is the same split as the host socket layer in a VMM: the
+/// virtqueues are the device, the byte streams behind them are not.
+public protocol VirtioVsockBackend: Sendable {
+  /// Accept one validated packet from the guest on the tx queue, or accept
+  /// nothing. Replies the backend produces go back through
+  /// `VirtioVsockDevice.enqueueForReceive`.
+  func vsockDidReceiveFromGuest(_ packet: VirtioVsockPacket) -> VirtioVsockTransmitAnswer
+}
+
+/// The immutable backend operation of one validated transmit chain. The
+/// packet bytes are copied before the first transfer attempt, so a retry
+/// behind backpressure cannot be changed by later guest memory writes.
+private enum VirtioVsockTransmitOperation: Equatable, Sendable {
+  case forward(VirtioVsockPacket)
+  case resetReply(VirtioVsockPacket)
+}
+
+private struct RetainedVsockTransmit: Equatable, Sendable {
+  var chain: VirtioDescriptorChain
+  var operation: VirtioVsockTransmitOperation
 }
 
 /// virtio-vsock device, device ID 19 (virtio 1.3 section 5.10). Three
@@ -181,6 +213,11 @@ public struct VirtioVsockDevice: Equatable, Sendable {
   /// Events waiting for an eventq buffer.
   private var pendingEvents: [UInt32]
 
+  /// The transmit head retained behind definite backend or rx-resource
+  /// backpressure. Reset is its cancellation point: `.wait` means ownership
+  /// never moved to the backend, so forgetting it cannot drop committed work.
+  private var retainedTransmit: RetainedVsockTransmit?
+
   public static func isReservedCID(_ cid: UInt64) -> Bool {
     cid == 0 || cid == 1 || cid == 2 || cid == 0xffff_ffff || cid == 0xffff_ffff_ffff_ffff
   }
@@ -202,6 +239,7 @@ public struct VirtioVsockDevice: Equatable, Sendable {
     self.maximumPendingReceiveBytes = maximumPendingReceiveBytes
     pendingReceiveBytes = 0
     pendingEvents = []
+    retainedTransmit = nil
   }
 
   public mutating func reset() {
@@ -212,6 +250,7 @@ public struct VirtioVsockDevice: Equatable, Sendable {
     pendingReceive = []
     pendingReceiveBytes = 0
     pendingEvents = []
+    retainedTransmit = nil
   }
 
   public mutating func writeStatus(_ value: UInt8) throws {
@@ -250,57 +289,163 @@ public struct VirtioVsockDevice: Equatable, Sendable {
     return true
   }
 
+  private static func brokenQueue(_ queue: SplitVirtqueue) -> SplitVirtqueue {
+    SplitVirtqueue(
+      nextAvailableIndex: queue.nextAvailableIndex,
+      nextUsedIndex: queue.nextUsedIndex, broken: true)
+  }
+
+  private static func validEndpointCID(_ cid: UInt64) -> Bool {
+    cid == 2 || (cid >= 3 && cid < 0xffff_ffff)
+  }
+
+  /// virtio 1.3 made stream and seqpacket separate feature bits while keeping
+  /// stream as the compatibility default when the old no-feature negotiation
+  /// shape is used. This device offers the explicit bits; the implied forms
+  /// below are the spec's compatibility forms rather than an extra profile.
+  private static func typeAccepted(_ type: UInt16, acceptedFeatures: UInt64) -> Bool {
+    if type == VirtioVsockType.seqpacket {
+      return acceptedFeatures & VirtioVsockFeature.seqpacket != 0
+    }
+    guard type == VirtioVsockType.stream else { return false }
+    let socketFeatures = VirtioVsockFeature.stream | VirtioVsockFeature.seqpacket
+      | VirtioVsockFeature.noImpliedStream
+    return acceptedFeatures & VirtioVsockFeature.stream != 0
+      || acceptedFeatures & socketFeatures == 0
+      || (acceptedFeatures & VirtioVsockFeature.seqpacket != 0
+        && acceptedFeatures & VirtioVsockFeature.noImpliedStream == 0)
+  }
+
+  /// Validate every packet fact the device can judge without connection
+  /// state. Connection credit, shutdown ordering and listener existence stay
+  /// in the backend where the flow state lives. Unknown types are excluded
+  /// here because §5.10.6.4.2 gives them a mandatory RST reply instead.
+  private static func validateTransmitPacket(
+    _ packet: VirtioVsockPacket, guestCID: UInt64, acceptedFeatures: UInt64
+  ) throws {
+    guard packet.sourceCID == guestCID else {
+      throw VirtioVsockError.transmitSourceCIDInvalid
+    }
+    guard validEndpointCID(packet.destinationCID), packet.destinationCID != guestCID else {
+      throw VirtioVsockError.transmitDestinationCIDInvalid
+    }
+    guard packet.type == VirtioVsockType.stream || packet.type == VirtioVsockType.seqpacket
+    else { return }
+    guard typeAccepted(packet.type, acceptedFeatures: acceptedFeatures) else {
+      throw VirtioVsockError.transmitTypeNotNegotiated
+    }
+    guard (UInt16(1)...UInt16(7)).contains(packet.op) else {
+      throw VirtioVsockError.transmitOperationInvalid
+    }
+
+    let validShape: Bool
+    switch packet.op {
+    case VirtioVsockOp.request, VirtioVsockOp.response, VirtioVsockOp.rst,
+      VirtioVsockOp.creditUpdate, VirtioVsockOp.creditRequest:
+      validShape = packet.payload.isEmpty && packet.flags == 0
+    case VirtioVsockOp.shutdown:
+      validShape = packet.payload.isEmpty && packet.flags != 0 && packet.flags <= 3
+    case VirtioVsockOp.rw:
+      validShape = packet.type == VirtioVsockType.stream
+        ? packet.flags == 0
+        : packet.flags <= (VirtioVsockSeqpacketFlag.eom | VirtioVsockSeqpacketFlag.eor)
+    default:
+      validShape = false
+    }
+    guard validShape else { throw VirtioVsockError.transmitOperationShapeInvalid }
+  }
+
   /// Process one tx-queue buffer. The buffer chain is device-readable only;
   /// the first 44 readable bytes are the header, and exactly `length` bytes
   /// after it are payload regardless of further buffer capacity.
   ///
-  /// A packet whose type is neither stream nor seqpacket is consumed and
-  /// answered with RST on the rx path, per the device requirements of
-  /// §5.10.6.4.2; it is not a queue-breaking error.
+  /// A packet whose type is neither stream nor seqpacket is answered with RST
+  /// on the rx path, per the device requirements of §5.10.6.4.2; it is not a
+  /// queue-breaking error. Host `.wait` and an exhausted device-side reply
+  /// budget both retain the validated head with an immutable operation
+  /// snapshot: no packet changes ownership, no used element is published and
+  /// no younger transmit buffer on this queue may pass it. Device reset is
+  /// the cancellation point. A malformed chain or packet breaks the queue
+  /// deterministically rather than being reinterpreted as later input.
   @discardableResult
   public mutating func processTransmitOne(
     layout: SplitVirtqueueLayout, memory: any VirtioMemory,
     backend: any VirtioVsockBackend
-  ) throws -> Bool? {
-    guard let chain = try transmitQueue.pop(
-      layout: layout, memory: memory, features: state.acceptedFeatures)
-    else { return nil }
+  ) throws -> VirtioVsockQueueResult {
+    do {
+      let request: RetainedVsockTransmit
+      if let retained = retainedTransmit {
+        request = retained
+      } else {
+        guard let chain = try transmitQueue.pop(
+          layout: layout, memory: memory, features: state.acceptedFeatures)
+        else { return .idle }
 
-    guard chain.writableBytes == 0 else {
-      throw VirtioVsockError.transmitContainsWritableBuffer
-    }
-    guard chain.readableBytes >= UInt64(VirtioVsockPacket.headerByteCount) else {
-      throw VirtioVsockError.transmitPacketTruncatedHeader
-    }
-    let bytes = try gatherReadableBytes(chain, memory: memory)
-    let headerBytes = Array(bytes[0..<VirtioVsockPacket.headerByteCount])
-    guard let probe = VirtioVsockPacket(headerBytes: headerBytes, payload: []) else {
-      throw VirtioVsockError.transmitPacketTruncatedHeader
-    }
-    let payloadCount = Int(probe.length)
-    guard UInt64(payloadCount) <= UInt64(bytes.count) - UInt64(VirtioVsockPacket.headerByteCount)
-    else { throw VirtioVsockError.transmitPacketLengthOverflow }
-    let payload = Array(
-      bytes[VirtioVsockPacket.headerByteCount..<(VirtioVsockPacket.headerByteCount + payloadCount)])
-    let packet = VirtioVsockPacket(headerBytes: headerBytes, payload: payload)!
+        guard chain.writableBytes == 0 else {
+          throw VirtioVsockError.transmitContainsWritableBuffer
+        }
+        guard chain.readableBytes >= UInt64(VirtioVsockPacket.headerByteCount) else {
+          throw VirtioVsockError.transmitPacketTruncatedHeader
+        }
+        let bytes = try gatherReadableBytes(chain, memory: memory)
+        let headerBytes = Array(bytes[0..<VirtioVsockPacket.headerByteCount])
+        guard let probe = VirtioVsockPacket(headerBytes: headerBytes, payload: []) else {
+          throw VirtioVsockError.transmitPacketTruncatedHeader
+        }
+        let payloadCount = Int(probe.length)
+        guard UInt64(payloadCount) <= UInt64(bytes.count) - UInt64(VirtioVsockPacket.headerByteCount)
+        else { throw VirtioVsockError.transmitPacketLengthOverflow }
+        let payload = Array(
+          bytes[VirtioVsockPacket.headerByteCount..<(VirtioVsockPacket.headerByteCount + payloadCount)])
+        guard let packet = VirtioVsockPacket(headerBytes: headerBytes, payload: payload) else {
+          throw VirtioVsockError.transmitPacketTruncatedHeader
+        }
+        try Self.validateTransmitPacket(
+          packet, guestCID: guestCID, acceptedFeatures: state.acceptedFeatures)
 
-    if packet.type != VirtioVsockType.stream && packet.type != VirtioVsockType.seqpacket {
-      // Device requirement: unknown type is answered with RST, mirrored
-      // back towards the source of the offending packet.
-      var rst = VirtioVsockPacket(
-        sourceCID: packet.destinationCID, destinationCID: packet.sourceCID,
-        sourcePort: packet.destinationPort, destinationPort: packet.sourcePort,
-        type: packet.type, op: VirtioVsockOp.rst)
-      rst.flags = 0
-      enqueueForReceive(rst)
-    } else {
-      backend.vsockDidReceiveFromGuest(packet)
-    }
+        let operation: VirtioVsockTransmitOperation
+        if packet.type != VirtioVsockType.stream && packet.type != VirtioVsockType.seqpacket {
+          // Device requirement: unknown type is answered with RST, mirrored
+          // back towards the source of the offending packet.
+          operation = .resetReply(
+            VirtioVsockPacket(
+              sourceCID: packet.destinationCID, destinationCID: packet.sourceCID,
+              sourcePort: packet.destinationPort, destinationPort: packet.sourcePort,
+              type: packet.type, op: VirtioVsockOp.rst))
+        } else {
+          operation = .forward(packet)
+        }
+        request = RetainedVsockTransmit(chain: chain, operation: operation)
+      }
 
-    // TX buffers complete with used length zero: nothing is written.
-    return try transmitQueue.complete(
-      chain, bytesWritten: 0, layout: layout, memory: memory,
-      features: state.acceptedFeatures)
+      switch request.operation {
+      case .forward(let packet):
+        switch backend.vsockDidReceiveFromGuest(packet) {
+        case .wait:
+          retainedTransmit = request
+          return .waiting
+        case .completed:
+          break
+        }
+      case .resetReply(let packet):
+        guard enqueueForReceive(packet) else {
+          retainedTransmit = request
+          return .waiting
+        }
+      }
+
+      // TX buffers complete with used length zero: nothing is written. Once
+      // ownership moved, completion failure cannot be retried as a transmit.
+      retainedTransmit = nil
+      let interrupt = try transmitQueue.complete(
+        request.chain, bytesWritten: 0, layout: layout, memory: memory,
+        features: state.acceptedFeatures)
+      return .completed(interrupt: interrupt)
+    } catch {
+      retainedTransmit = nil
+      if !transmitQueue.broken { transmitQueue = Self.brokenQueue(transmitQueue) }
+      throw error
+    }
   }
 
   /// Fill rx buffers with pending device-initiated packets, one whole
@@ -313,30 +458,35 @@ public struct VirtioVsockDevice: Equatable, Sendable {
   public mutating func processReceiveOne(
     layout: SplitVirtqueueLayout, memory: any VirtioMemory
   ) throws -> Bool? {
-    guard !pendingReceive.isEmpty else { return nil }
-    guard let chain = try receiveQueue.pop(
-      layout: layout, memory: memory, features: state.acceptedFeatures)
-    else { return nil }
+    do {
+      guard !pendingReceive.isEmpty else { return nil }
+      guard let chain = try receiveQueue.pop(
+        layout: layout, memory: memory, features: state.acceptedFeatures)
+      else { return nil }
 
-    guard chain.readableBytes == 0 else {
-      throw VirtioVsockError.receiveContainsReadableBuffer
-    }
-    let packet = pendingReceive[0]
-    let serialized = packet.serialized
-    guard chain.writableBytes >= UInt64(serialized.count) else {
-      // The chain was popped and must be completed, but the packet does
-      // not fit. Complete the buffer empty (used length zero) so the
-      // driver can post a larger one; the packet stays pending.
+      guard chain.readableBytes == 0 else {
+        throw VirtioVsockError.receiveContainsReadableBuffer
+      }
+      let packet = pendingReceive[0]
+      let serialized = packet.serialized
+      guard chain.writableBytes >= UInt64(serialized.count) else {
+        // The chain was popped and must be completed, but the packet does
+        // not fit. Complete the buffer empty (used length zero) so the
+        // driver can post a larger one; the packet stays pending.
+        return try receiveQueue.complete(
+          chain, bytesWritten: 0, layout: layout, memory: memory,
+          features: state.acceptedFeatures)
+      }
+      try scatterWritableBytes(serialized, into: chain, memory: memory)
+      pendingReceive.removeFirst()
+      pendingReceiveBytes -= serialized.count
       return try receiveQueue.complete(
-        chain, bytesWritten: 0, layout: layout, memory: memory,
-        features: state.acceptedFeatures)
+        chain, bytesWritten: UInt64(serialized.count), layout: layout,
+        memory: memory, features: state.acceptedFeatures)
+    } catch {
+      if !receiveQueue.broken { receiveQueue = Self.brokenQueue(receiveQueue) }
+      throw error
     }
-    try scatterWritableBytes(serialized, into: chain, memory: memory)
-    pendingReceive.removeFirst()
-    pendingReceiveBytes -= serialized.count
-    return try receiveQueue.complete(
-      chain, bytesWritten: UInt64(serialized.count), layout: layout,
-      memory: memory, features: state.acceptedFeatures)
   }
 
   /// Fill one eventq buffer with a pending event. Event buffers are
@@ -346,28 +496,34 @@ public struct VirtioVsockDevice: Equatable, Sendable {
   public mutating func processEventOne(
     layout: SplitVirtqueueLayout, memory: any VirtioMemory
   ) throws -> Bool? {
-    guard !pendingEvents.isEmpty else { return nil }
-    guard let chain = try eventQueue.pop(
-      layout: layout, memory: memory, features: state.acceptedFeatures)
-    else { return nil }
+    do {
+      guard !pendingEvents.isEmpty else { return nil }
+      guard let chain = try eventQueue.pop(
+        layout: layout, memory: memory, features: state.acceptedFeatures)
+      else { return nil }
 
-    guard chain.readableBytes == 0 else {
-      throw VirtioVsockError.eventContainsReadableBuffer
-    }
-    let event = pendingEvents[0]
-    let bytes = bytesLE32(event)
-    guard chain.writableBytes >= 4 else {
+      guard chain.readableBytes == 0 else {
+        throw VirtioVsockError.eventContainsReadableBuffer
+      }
+      let event = pendingEvents[0]
+      let bytes = bytesLE32(event)
+      guard chain.writableBytes >= 4 else {
+        return try eventQueue.complete(
+          chain, bytesWritten: 0, layout: layout, memory: memory,
+          features: state.acceptedFeatures)
+      }
+      try scatterWritableBytes(bytes, into: chain, memory: memory)
+      pendingEvents.removeFirst()
       return try eventQueue.complete(
-        chain, bytesWritten: 0, layout: layout, memory: memory,
+        chain, bytesWritten: 4, layout: layout, memory: memory,
         features: state.acceptedFeatures)
+    } catch {
+      if !eventQueue.broken { eventQueue = Self.brokenQueue(eventQueue) }
+      throw error
     }
-    try scatterWritableBytes(bytes, into: chain, memory: memory)
-    pendingEvents.removeFirst()
-    return try eventQueue.complete(
-      chain, bytesWritten: 4, layout: layout, memory: memory,
-      features: state.acceptedFeatures)
   }
 
+  public var hasPendingTransmitWork: Bool { retainedTransmit != nil }
   public var hasPendingReceiveWork: Bool { !pendingReceive.isEmpty }
   public var hasPendingEventWork: Bool { !pendingEvents.isEmpty }
 
