@@ -199,15 +199,34 @@ public struct TaskLifecycleRegistry<Lock: KernelSleepLockBackend>: ~Copyable, @u
   private var terminationTail = -1
   private let liveCount = Atomic<Int>(0)
 
+  /// Kernel memory held by the task-space registration every created process
+  /// occupies before lifecycle admission: the process object header, its
+  /// process slot and call-state record, and the member-directory entry that
+  /// resolves its job-tree membership back to that state. The task space's
+  /// slabs are caller-pinned, but those occupied entries are still fixed
+  /// kernel memory held on the process's behalf (Tarwin §13.13). The separate
+  /// job-member registry slot is already charged by `JobTree.attach`; the
+  /// caller-pinned thread and handle backing arrays are sized per image and
+  /// are not part of this fixed task-space term.
+  public static var occupiedTaskProcessMemory: UInt64 {
+    @_semantics("tarwin.context.any")
+    get {
+      UInt64(
+        MemoryLayout<ObjectHeader>.stride + MemoryLayout<ProcessSlot>.stride
+          + MemoryLayout<ProcessCallState>.stride + MemoryLayout<Int>.stride)
+    }
+  }
+
   /// Kernel memory held by one occupied lifecycle process registration: its
   /// fixed record, the footprint-report and teardown-completion index nodes
-  /// reserved for the same process, and the memory-pressure record and victim
-  /// membership capacity admission reserves for it. The slabs are
-  /// caller-pinned, but an occupied registration is still kernel memory held
-  /// on that process's behalf and therefore consumes its job memory ceiling
-  /// (Tarwin §13.13). Victim capacity belongs to the registration even before
-  /// the process is jetsam-eligible: its band can narrow later, and the index
-  /// is constructed with one slot for every pressure record precisely so that
+  /// reserved for the same process, the memory-pressure record and victim
+  /// membership capacity admission reserves for it, and the fixed task-space
+  /// object registration lifecycle is admitting. The slabs are caller-pinned,
+  /// but an occupied registration is still kernel memory held on that
+  /// process's behalf and therefore consumes its job memory ceiling (Tarwin
+  /// §13.13). Victim capacity belongs to the registration even before the
+  /// process is jetsam-eligible: its band can narrow later, and the index is
+  /// constructed with one slot for every pressure record precisely so that
   /// transition cannot exhaust membership storage.
   public static var occupiedProcessMemory: UInt64 {
     @_semantics("tarwin.context.any")
@@ -217,6 +236,7 @@ public struct TaskLifecycleRegistry<Lock: KernelSleepLockBackend>: ~Copyable, @u
           + 2 * MemoryLayout<LifecycleAddressNode>.stride
           + MemoryLayout<PressureProcessRecord>.stride
           + MemoryLayout<PressureVictimSlot>.stride)
+        + occupiedTaskProcessMemory
     }
   }
 
