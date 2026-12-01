@@ -1,9 +1,9 @@
-// probe-fixture MACHINE IMAGE ROOT
+// probe-fixture MACHINE IMAGE ROOT LIBRARY
 //
 // Writes the signed image the loader execution probe judges on a guest of
-// MACHINE (`aarch64`, `x64` or `rv64`) and the root certificate that guest
-// pins. Nothing is written unless the loader, run here on the host, admits
-// the image for execution under that root.
+// MACHINE (`aarch64`, `x64` or `rv64`), the signed ProbeLib framework that
+// image imports and the root certificate that guest pins. Nothing is written
+// unless the loader, run here on the host, admits both images under that root.
 import Foundation
 import TarwinLoader
 import TarwinSecurity
@@ -15,14 +15,16 @@ func fail(_ text: String) -> Never {
 
 /// Whether complete execution admission accepts `image` on `machine` with
 /// `root` as the only trust anchor, at an instant inside the leaf's validity.
-func admitted(_ image: [UInt8], machine: UInt16, root: [UInt8]) -> Bool {
+func admitted(_ image: [UInt8], machine: UInt16, root: [UInt8], requiresEntry: Bool) -> Bool {
   image.withUnsafeBytes { bytes in
     guard
       let inspected = inspectELF(
-        bytes, target: machine, addressLimit: UInt64.max, finalized: false, requiresEntry: true),
+        bytes, target: machine, addressLimit: UInt64.max, finalized: false,
+        requiresEntry: requiresEntry, requiresLoaderRecords: true),
       let sizes = nativeImageAuthenticationBufferSizes(bytes, image: inspected),
       let scratchCount = signingInspectionScratchCount(
-        bytes, machine: machine, addressLimit: UInt64.max, finalized: false, requiresEntry: true),
+        bytes, machine: machine, addressLimit: UInt64.max, finalized: false,
+        requiresEntry: requiresEntry),
       let train = LoaderTrainVersion(year: 26, month: 11, week: 1)
     else { return false }
     func raw(_ count: Int) -> UnsafeMutableRawBufferPointer {
@@ -53,7 +55,8 @@ func admitted(_ image: [UInt8], machine: UInt16, root: [UInt8]) -> Bool {
       chainWorkA: raw(sizes.chainWorkBytes), chainWorkB: raw(sizes.chainWorkBytes),
       mldsaWork: values(Int32.self, 2048))
     let admission = nativeImageExecutionAdmission(
-      bytes, machine: machine, addressLimit: UInt64.max, finalized: false, requiresEntry: true,
+      bytes, machine: machine, addressLimit: UInt64.max, finalized: false,
+      requiresEntry: requiresEntry,
       architectureBaselineSupported: true, trustedFeatures: UnsafeRawBufferPointer(features),
       processVScale: machine == ElfMachine.rv64 ? nil : (machine == ElfMachine.x64 ? 2 : 1),
       authorizedEntitlements: UnsafeRawBufferPointer(policy), currentTrain: train,
@@ -75,17 +78,24 @@ func admitted(_ image: [UInt8], machine: UInt16, root: [UInt8]) -> Bool {
 
 let arguments = CommandLine.arguments
 let machines = ["aarch64": ElfMachine.aarch64, "x64": ElfMachine.x64, "rv64": ElfMachine.rv64]
-guard arguments.count == 4, let machine = machines[arguments[1]] else {
-  fail("usage: probe-fixture aarch64|x64|rv64 IMAGE ROOT")
+guard arguments.count == 5, let machine = machines[arguments[1]] else {
+  fail("usage: probe-fixture aarch64|x64|rv64 IMAGE ROOT LIBRARY")
 }
 let identity = ProbeIdentity()
 let root = identity.rootCertificate
 guard let image = signedProbeImage(machine: machine, identity: identity) else {
   fail("the loader does not accept the layout of the \(arguments[1]) probe image")
 }
-guard admitted(image, machine: machine, root: root) else {
+guard let library = signedProbeLibrary(machine: machine, identity: identity) else {
+  fail("the loader does not accept the layout of the \(arguments[1]) probe library")
+}
+guard admitted(image, machine: machine, root: root, requiresEntry: true) else {
   fail("the loader does not admit the \(arguments[1]) probe image")
 }
+guard admitted(library, machine: machine, root: root, requiresEntry: false) else {
+  fail("the loader does not admit the \(arguments[1]) probe library")
+}
 guard FileManager.default.createFile(atPath: arguments[2], contents: Data(image)),
-  FileManager.default.createFile(atPath: arguments[3], contents: Data(root))
+  FileManager.default.createFile(atPath: arguments[3], contents: Data(root)),
+  FileManager.default.createFile(atPath: arguments[4], contents: Data(library))
 else { fail("cannot write the fixture") }

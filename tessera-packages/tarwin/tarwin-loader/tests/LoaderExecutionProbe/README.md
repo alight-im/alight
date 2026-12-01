@@ -21,17 +21,18 @@ root as its only trust anchor.
   this repository's code. `Extract.swift` takes it and its root certificate
   out of the archive on the host.
 - x64 and rv64: `probe-fixture` (`Sources/ProbeFixture`) lays out a minimal
-  image of the machine (one executable page holding a landing pad and a
-  return, a writable data fragment with RELR, authenticated, function-import,
-  runtime-entry, dispatch and TLS slots, one CPU feature byte and one
-  DISPATCH64 data field, file and
-  zero-filled TLS storage described by a small PT_TLS template, the
-  loader-record directory for those slots, dispatch candidates, TLS record
-  and feature byte, two canonical-order native initializer records and the
-  machine's baseline target note) and
-  signs it with the kernel's own
-  Ed25519 and ML-DSA-65 code under a probe-only root (decision LD-128). It
-  writes nothing unless the loader admits the image on the host.
+  executable of the machine and the signed `ProbeLib` framework its one
+  package import resolves. The executable carries one executable page with a
+  landing pad and a return; a writable data fragment with RELR, authenticated,
+  function-import, runtime-entry, dispatch and TLS slots, one CPU feature byte
+  and one DISPATCH64 data field; file and zero-filled TLS storage described by
+  a small PT_TLS template; the loader-record directory for those slots;
+  dispatch candidates, its TLS record and feature byte; two canonical-order
+  native initializer records; and the machine's baseline target note. The
+  framework carries one exported tagged entry and one initializer. Both are
+  signed with the kernel's own Ed25519 and ML-DSA-65 code under a probe-only
+  root (decision LD-128). The fixture writes nothing unless the loader admits
+  both images on the host.
 
 | Suite | Cases |
 | --- | --- |
@@ -42,6 +43,7 @@ root as its only trust anchor.
 | `loader-binding` | on x64/rv64 the signed image's own RELR, authenticated, import, runtime, dispatch, TLS, feature and DISPATCH64 field records stage and bind to their validated destinations, dispatch selects its featureless default without the optional feature and its preferred candidate with it, the slot and referring data field receive the same selected virtual address, the TLS slot receives the initial layout's signed TP-relative symbol offset, the feature byte tracks the same CPU state, and a missing import resolution, missing runtime resolution or unavailable feature observation rolls every earlier write back including the field; on aarch64 the independently signed image's eager import is installed in process-key storage form and a missing resolution rolls the slot back |
 | `loader-tls` | on x64/rv64 the relocated template initializes an initial thread block with its file-backed bytes copied, BSS zeroed and trailing allocator bytes preserved; after the initial layout closes its 64 KiB surplus, a late block gets a distinct signed TP-relative offset and initializes both existing thread blocks, while overlapping thread blocks are refused before any write |
 | `loader-initializers` | on x64/rv64 the signed `.tirinit` plan emits nothing before its one-way seal, then emits exactly the signed canonical `(priority, function index)` order rather than text order |
+| `loader-process` | on x64/rv64 a missing `ProbeLib` is refused as `TIR-RT-0200` with nothing installed; the signed `ProbeLib` framework is then admitted, opened and installed before the executable, the executable import resolves through the framework's real dynamic export index, the process main thread receives the framework initializer before the executable's two canonical initializers, and process unload removes and closes images newest first |
 | relocations | relative (RELR) and authenticated relative applied to staged memory; overflow and untagged records refused without writing |
 
 A passing case prints `suite<TAB>case<TAB>outcome`; a failing one prints
@@ -56,8 +58,9 @@ count of admission, a refusal, one page-in and each relocation pass
 - The x64 and rv64 images are signed by this repository's own signing code,
   so on those two machines signer and verifier share an implementation; only
   the aarch64 image has an independent signer. Their import resolution input
-  is the probe's trusted constant, not a framework loaded through a dependency
-  closure; GPU records remain absent. Dispatch and feature-byte state are
+  is the probe's trusted constant in the direct-binding suite; the process-closure
+  suite separately resolves the same import through the signed framework's real
+  export index. GPU records remain absent. Dispatch and feature-byte state are
   exercised against a trusted CPU snapshot both with and without the optional
   feature, plus a refusal when feature observations are unavailable. Initial
   and later-image TLS memory initialization run through the loader's real
@@ -74,6 +77,8 @@ count of admission, a refusal, one page-in and each relocation pass
   implementation is `TarwinProcessKeys.ArmProcessKeySigner` over the security
   ports' process-IA leaf; this probe still uses its own boot-key signer so the
   loader records are exercised without the process-creation composition.
-- The probe proves the loader's sealed initializer invocation plan directly;
-  process creation and the user-thread handoff that consumes those records in
-  the booted kernel are not covered here.
+- The probe proves the loader's closure ordering and sealed initializer
+  invocation plan directly, including the order a process main thread is given
+  those records. Process creation itself, memory installation by the kernel's
+  real process-memory installer and the user-thread entry handoff in the
+  booted kernel are outside this core-loader probe.

@@ -1,5 +1,5 @@
-/* The signed image under test and the pinned root certificate, as read-only
- * bytes of the probe. */
+/* The signed image under test, its signed dependency framework and the
+ * pinned root certificate, as read-only bytes of the probe. */
 .section .rodata
 .balign 16
 .globl probe_image
@@ -19,3 +19,14 @@ probe_root_end:
 .globl probe_root_bytes
 probe_root_bytes:
     .quad probe_root_end - probe_root
+
+.balign 16
+.globl probe_library
+probe_library:
+    .incbin "library.elf"
+.globl probe_library_end
+probe_library_end:
+.balign 8
+.globl probe_library_bytes
+probe_library_bytes:
+    .quad probe_library_end - probe_library

@@ -17,13 +17,16 @@ trap 'rm -rf "$out"' EXIT HUP INT TERM
 # Each guest judges a signed image of its own machine.  On aarch64 it is the
 # initial-process image of the interoperability boot set, the same bytes the
 # hosted loader tests authenticate, signed outside this repository's code.
-# On x64 and rv64 `probe-fixture` lays one out and signs it; it writes
-# nothing the loader does not admit on the host.
+# On x64 and rv64 `probe-fixture` lays one out with the ProbeLib framework it
+# imports and signs both; it writes nothing the loader does not admit on the
+# host. AArch64's independently signed W1 image has no probe library, so its
+# dependency-closure suite is absent and its library fixture is empty.
 fixture() {
   if [ "$1" = aarch64 ]; then
     [ -x "$out/extract" ] || nice -n 10 swiftc -O "$here/Extract.swift" -o "$out/extract"
     "$out/extract" "$loader/w0/Tests/TarwinW0Tests/InteropW1/TEST-ONLY.TIR" \
       "$2/init.elf" "$2/root.der"
+    : >"$2/library.elf"
   else
     if [ ! -x "$out/build/release/probe-fixture" ]; then
       # TarwinSecurity uses Swift 26 runtime types on the host; without an
@@ -43,7 +46,7 @@ fixture() {
         exit 1
       }
     fi
-    "$out/build/release/probe-fixture" "$1" "$2/init.elf" "$2/root.der"
+    "$out/build/release/probe-fixture" "$1" "$2/init.elf" "$2/root.der" "$2/library.elf"
   fi
 }
 
@@ -155,5 +158,5 @@ LAYOUT
   if [ -n "${CAPTURE_DIR:-}" ]; then
     grep -v '^LOADER-EXECUTION-PROBE ' "$log" >"$CAPTURE_DIR/loader-$isa.capture"
   fi
-  echo "$isa: signed image admitted; tampered, expired, revoked, wrong-train and wrong-target images refused; pages verified at page-in; signed records bound"
+  echo "$isa: signed image admitted; tampered, expired, revoked, wrong-train and wrong-target images refused; pages verified at page-in; signed records bound; signed dependency closure ordered and handed off"
 done
