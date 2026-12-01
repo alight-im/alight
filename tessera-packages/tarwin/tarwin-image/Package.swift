@@ -53,7 +53,12 @@ let package = Package(
       ]),
     // Hosted: verifies a linked or signed image against the loader's own
     // consumer inspections and reports exactly what verification established.
-    .executableTarget(name: "tarwin-image-verify", dependencies: ["TarwinImageLink"]),
+    .executableTarget(
+      name: "tarwin-image-verify",
+      dependencies: [
+        "TarwinImageLink",
+        .product(name: "TarwinLoader", package: "tarwin-loader"),
+      ]),
     // Hosted staging artifact proofs shared by the tool and its tests.
     .target(
       name: "TarwinImageStage",
