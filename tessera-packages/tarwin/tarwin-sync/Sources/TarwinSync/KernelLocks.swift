@@ -1,5 +1,10 @@
 import Synchronization
 
+/// Normative diagnostic identifiers emitted by synchronization debug checks.
+public enum TarwinSyncDiagnostic {
+  public static let lockOrderCycle = "TARWIN-P0004"
+}
+
 /// A spinlock for short non-sleeping critical sections. The interrupt-masking
 /// entry is explicit: the caller supplies the privileged mask operation and the
 /// token consumed by its matching restore operation.
@@ -144,7 +149,7 @@ public struct LockOrderValidator: ~Copyable {
   /// the image panics rather than entering a cycle-forming critical section.
   public borrowing func enterOrPanic(thread: Int, class lockClass: Int) {
     if !enter(thread: thread, class: lockClass) {
-      preconditionFailure("TWN-SYNC-0001 lock-order cycle")
+      preconditionFailure("\(TarwinSyncDiagnostic.lockOrderCycle) lock-order cycle")
     }
   }
 }
