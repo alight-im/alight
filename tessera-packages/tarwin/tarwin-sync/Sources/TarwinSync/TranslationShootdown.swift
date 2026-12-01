@@ -40,13 +40,13 @@ public struct TranslationShootdownCpuState: ~Copyable, Sendable {
     completed.load(ordering: .acquiring)
   }
 
-  /// Record that this CPU invalidated through `ticket`. False means the
-  /// ticket was never requested here (or is not a shootdown ticket), which
-  /// prevents a stray handler from fabricating completion evidence.
+  /// Record that this CPU invalidated through `ticket`. The exact-equality
+  /// request check prevents a handler for an abandoned generation from
+  /// turning itself into evidence for a retry that has already superseded it.
   @_semantics("tarwin.context.any")
   @discardableResult
   public borrowing func acknowledge(_ ticket: UInt64) -> Bool {
-    guard ticket & 1 == 1, ticket <= requested.load(ordering: .acquiring) else { return false }
+    guard ticket & 1 == 1, ticket == requested.load(ordering: .acquiring) else { return false }
     Self.publishMaximum(completed, ticket)
     return true
   }
@@ -95,12 +95,36 @@ public enum TranslationShootdownCompletion: Equatable, Sendable {
   case complete(UInt64)
 }
 
+/// The target-CPU half of one translation-shootdown generation. The local
+/// invalidation is always attempted before acknowledgment; a generation that
+/// is superseded while the target runs is explicit uncertainty and is never
+/// counted as completion evidence for the retry.
+public enum TranslationShootdownTargetOutcome: Equatable, Sendable {
+  /// The CPU has no outstanding unacknowledged invalidation request.
+  case none
+  /// The CPU index does not name a mailbox of the coordinator.
+  case invalid
+  /// The exact ticket was invalidated on this CPU and acknowledged while it
+  /// was still the newest request visible to that CPU.
+  case acknowledged(ticket: UInt64)
+  /// The architecture invalidation refused the ticket. The request remains
+  /// unacknowledged so the memory owner can repair the cause and retry rather
+  /// than treating backing as safe to reuse.
+  case invalidationFailed(ticket: UInt64)
+  /// The invalidation ran, but the ticket sampled at entry was superseded
+  /// before acknowledgment. It is not completion evidence for either
+  /// generation; the newest request remains to be served on this CPU.
+  case superseded(ticket: UInt64)
+}
+
 /// Cross-core TLB shootdown coordination. This type owns no instruction
 /// encodings, IPI mechanism, CPU mask policy or blocking primitive: the
 /// architecture/platform composition supplies those operations. Its exact
 /// contract is the ordering and evidence — target publication, broadcast
 /// versus IPI selection, per-CPU acknowledgment, and no completion before
-/// every CPU that may hold the translation has invalidated. Unchecked
+/// every CPU that may hold the translation has invalidated. A delivered IPI
+/// receiver composes its local architecture operation through `serveTarget`
+/// rather than open-coding ticket sampling and acknowledgment. Unchecked
 /// sendability is the same caller-owned-memory lifetime boundary as its CPU
 /// reference and target-list buffers; all mutable shared state is atomic or
 /// serialized by the coordinator gate.
@@ -277,7 +301,12 @@ public struct TranslationShootdown: ~Copyable, @unchecked Sendable {
         return .finished(.failed)
       }
       // The broadcast contract is synchronous completion evidence for every
-      // target. No per-CPU acknowledgment remains to publish or poll.
+      // target. Publish that evidence into the mailboxes as well as returning
+      // it synchronously, so target service never mistakes the completed
+      // generation for an owed IPI invalidation.
+      for position in 0..<targetCount {
+        _ = cpus[targetScratch[position]].mailbox.acknowledge(ticket)
+      }
       abandonUnpublished(ticket)
       return .finished(.complete(ticket))
     }
@@ -426,9 +455,9 @@ public struct TranslationShootdown: ~Copyable, @unchecked Sendable {
   ///   every barrier needed to make it complete before returning true.
   /// - `localInvalidate` performs the same invalidation on the calling CPU
   ///   before returning true.
-  /// - `sendIpi` arranges for the target CPU to perform that local
-  ///   invalidation and then acknowledge the ticket; true means delivery was
-  ///   accepted, not that invalidation has completed.
+  /// - `sendIpi` arranges for the target CPU to serve the ticket through
+  ///   `serveTarget`, whose local invalidation precedes acknowledgment; true
+  ///   means delivery was accepted, not that invalidation has completed.
   /// The initiating CPU is the caller's current CPU.
   @_semantics("tarwin.context.any")
   public borrowing func begin(
@@ -513,6 +542,60 @@ public struct TranslationShootdown: ~Copyable, @unchecked Sendable {
     return finishPrepared(prepared) {
       completionInterrupts(mask: mask, restore: restore)
     }
+  }
+
+  /// Serve one target CPU's outstanding invalidation request. This is the
+  /// complete remote half of the IPI contract: sample the exact owed ticket,
+  /// perform the architecture invalidation on the CPU that owns that mailbox,
+  /// and only then acknowledge the ticket. A refused invalidation remains
+  /// unacknowledged. If abandonment and retry supersede the ticket while this
+  /// CPU is running, the result is explicit uncertainty and the newest request
+  /// remains to be served; neither generation may count uncertain evidence.
+  ///
+  /// Service deliberately reads the mailbox rather than the coordinator's
+  /// active-generation word. IPI delivery is accepted before that word is
+  /// published, so a prompt target can validly run while a poller still sees
+  /// no active generation. The mailbox ticket is the target's evidence; the
+  /// active word is only the coordinator's completion-scan admission.
+  ///
+  /// The post-acknowledgment request read is the conservative linearization
+  /// check: if it still names the same ticket, any retry request was published
+  /// after the acknowledgment and cannot have been satisfied by it. If it
+  /// names a newer ticket the outcome is reported as superseded even when the
+  /// acknowledgment might have won the race, because backing for a failed or
+  /// abandoned generation already requires the retry to be served exactly.
+  /// Service cost is one indexed mailbox access and the architecture
+  /// invalidation, never a scan of the coordinator's target list or unrelated
+  /// CPUs.
+  @_semantics("tarwin.context.any")
+  public borrowing func serveTarget(
+    on cpu: Int,
+    invalidate: (UInt64) -> Bool
+  ) -> TranslationShootdownTargetOutcome {
+    guard cpu >= 0, cpu < cpus.count else { return .invalid }
+    let ticket = cpus[cpu].mailbox.requestedTicket()
+    guard ticket & 1 == 1, cpus[cpu].mailbox.completedTicket() < ticket else { return .none }
+    guard invalidate(ticket) else { return .invalidationFailed(ticket: ticket) }
+    guard cpus[cpu].mailbox.acknowledge(ticket), cpus[cpu].mailbox.requestedTicket() == ticket
+    else { return .superseded(ticket: ticket) }
+    return .acknowledged(ticket: ticket)
+  }
+
+  /// Interrupt-safe target service. Masking begins before the owed ticket is
+  /// sampled and covers invalidation and acknowledgment, so a nested or
+  /// re-entered shootdown handler on the same CPU cannot split service of one
+  /// generation. The exact token is restored once even when there is no
+  /// request, invalidation refuses, or the ticket was superseded.
+  @_semantics("tarwin.context.any")
+  public borrowing func serveTargetInterrupts(
+    on cpu: Int,
+    invalidate: (UInt64) -> Bool,
+    mask: () -> UInt64,
+    restore: (UInt64) -> Void
+  ) -> TranslationShootdownTargetOutcome {
+    let token = mask()
+    defer { restore(token) }
+    return serveTarget(on: cpu, invalidate: invalidate)
   }
 
   /// Scan the captured target list for `ticket`. The caller owns `gate`, which
