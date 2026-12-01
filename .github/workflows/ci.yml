@@ -671,29 +671,106 @@ jobs:
           cat > .ci-filter-matrix.swift <<'SWIFT'
           import Foundation
 
-          func makeDependencyPattern() -> NSRegularExpression {
-              let pattern = "\\.package\\s*\\(\\s*" +
-                  "(?:name:\\s*\"[^\"]*\"\\s*,\\s*)?" +
-                  "path:\\s*\"([^\"]+)\""
-              do {
-                  return try NSRegularExpression(pattern: pattern)
-              } catch {
-                  fatalError("dependency pattern did not compile: \(error)")
+          // Extract the parenthesised body of each `.package` call the same
+          // way detect_dirty.swift does. Matrix filtering is a second scan of
+          // the same dependency graph, so a narrower regular expression here
+          // would see a different graph whenever a valid manifest orders or
+          // formats the call's arguments differently; an escaping `..` must
+          // also stay visible rather than collapse into an unrelated package.
+          func callBlocks(named needle: String, in manifest: String) -> [String] {
+              var blocks: [String] = []
+              var searchStart = manifest.startIndex
+              while let needleRange = manifest.range(
+                  of: needle, range: searchStart..<manifest.endIndex) {
+                  var index = needleRange.upperBound
+                  while index < manifest.endIndex && manifest[index].isWhitespace {
+                      index = manifest.index(after: index)
+                  }
+                  guard index < manifest.endIndex && manifest[index] == "(" else {
+                      searchStart = needleRange.upperBound
+                      continue
+                  }
+                  let blockStart = index
+                  var depth = 0
+                  var inString = false
+                  var escaped = false
+                  var blockEnd: String.Index?
+                  while index < manifest.endIndex {
+                      let character = manifest[index]
+                      if inString {
+                          if escaped {
+                              escaped = false
+                          } else if character == "\\" {
+                              escaped = true
+                          } else if character == "\"" {
+                              inString = false
+                          }
+                      } else if character == "\"" {
+                          inString = true
+                      } else if character == "(" {
+                          depth += 1
+                      } else if character == ")" {
+                          depth -= 1
+                          if depth == 0 {
+                              blockEnd = index
+                              break
+                          }
+                      }
+                      index = manifest.index(after: index)
+                  }
+                  guard let end = blockEnd else { break }
+                  blocks.append(String(manifest[blockStart...end]))
+                  searchStart = manifest.index(after: end)
+              }
+              return blocks
+          }
+
+          func packageDependencyBlocks(in manifest: String) -> [String] {
+              callBlocks(named: ".package", in: manifest)
+          }
+
+          func groups(_ pattern: String, in text: String) -> [String] {
+              guard let expression = try? NSRegularExpression(pattern: pattern)
+              else { return [] }
+              let range = NSRange(text.startIndex..., in: text)
+              return expression.matches(in: text, range: range).compactMap { match in
+                  let group = match.numberOfRanges > 1 ? 1 : 0
+                  return Range(match.range(at: group), in: text)
+                      .map { String(text[$0]) }
               }
           }
-          let dependencyPattern = makeDependencyPattern()
 
-          func resolve(_ package: String, _ relative: String) -> String {
+          func resolvePath(_ package: String, _ relative: String) -> String {
               var parts: [String] = []
               for component in (package + "/" + relative).split(separator: "/") {
-                  if component == "." { continue }
-                  if component == ".." {
-                      if !parts.isEmpty { parts.removeLast() }
-                  } else {
-                      parts.append(String(component))
+                  switch component {
+                  case ".": break
+                  case "..":
+                      if parts.isEmpty || parts.last == ".." {
+                          // Keep an escape above the checkout root visible as one.
+                          // Dropping it would reinterpret the dependency as a
+                          // different root-relative package and could mirror-check
+                          // the wrong tree.
+                          parts.append("..")
+                      } else {
+                          parts.removeLast()
+                      }
+                  default: parts.append(String(component))
                   }
               }
               return parts.joined(separator: "/")
+          }
+
+          func declaresLocalPath(_ block: String) -> Bool {
+              !groups("path\\s*:", in: block).isEmpty
+          }
+
+          func literalLocalPath(_ block: String) -> String? {
+              guard let relative = groups(
+                  "path\\s*:\\s*\"([^\"]+)\"", in: block).first,
+                  !relative.contains("\\(")
+              else { return nil }
+              return relative
           }
 
           var dependencyCache: [String: [String]] = [:]
@@ -706,17 +783,12 @@ jobs:
                   dependencyCache[package] = []
                   return []
               }
-              let range = NSRange(contents.startIndex..., in: contents)
-              let dependencies = dependencyPattern
-                  .matches(in: contents, range: range)
-                  .compactMap { match -> String? in
-                      guard let group = Range(match.range(at: 1), in: contents)
+              let dependencies = packageDependencyBlocks(in: contents)
+                  .compactMap { block -> String? in
+                      guard declaresLocalPath(block),
+                            let relative = literalLocalPath(block)
                       else { return nil }
-                      let relative = String(contents[group])
-                      // SwiftPM evaluates interpolated manifest paths when it runs
-                      // the manifest, so they are not statically knowable paths.
-                      if relative.contains("\\(") { return nil }
-                      return resolve(package, relative)
+                      return resolvePath(package, relative)
                   }
               dependencyCache[package] = dependencies
               return dependencies
@@ -806,11 +878,14 @@ jobs:
                   guard let contents = try? String(
                       contentsOfFile: path + "/Package.swift", encoding: .utf8)
                   else { continue }
-                  if contents.contains(".package") && contents.contains("url:") {
-                      hasExternalDependencies = true
-                  }
-                  if contents.contains(".package") && contents.contains("\\(") {
-                      hasDynamicDependencies = true
+                  for block in packageDependencyBlocks(in: contents) {
+                      if declaresLocalPath(block) {
+                          if literalLocalPath(block) == nil {
+                              hasDynamicDependencies = true
+                          }
+                      } else {
+                          hasExternalDependencies = true
+                      }
                   }
               }
               if hasDynamicDependencies || (!pinned && hasExternalDependencies) {
