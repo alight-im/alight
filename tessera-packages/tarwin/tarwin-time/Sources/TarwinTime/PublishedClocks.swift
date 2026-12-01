@@ -33,6 +33,17 @@ public struct PublishedClocks: ~Copyable {
   public mutating func update(
     _ change: ClockUpdate, counter: UInt64, authorizedBy resource: UInt64? = nil
   ) -> Bool {
+    update(change, counter: counter, authorizedBy: resource) { _, _ in }
+  }
+
+  /// Apply a clock transition, publish it to the time page, and only then run
+  /// the caller's dependent replanning. Keeping the callback inside this type
+  /// makes the ordering normative: timers and power policy can never observe
+  /// the kernel's new clock state before user readers can observe it.
+  public mutating func update(
+    _ change: ClockUpdate, counter: UInt64, authorizedBy resource: UInt64? = nil,
+    afterPublish: (SystemClocks, UInt64) -> Void
+  ) -> Bool {
     guard var next = snapshot else { return false }
     switch change {
     case .stepUTC, .slewUTC, .leap:
@@ -50,6 +61,7 @@ public struct PublishedClocks: ~Copyable {
     guard ok else { return false }
     guard writer.publish(next) else { snapshot = nil; return false }
     snapshot = next
+    afterPublish(next, counter)
     return true
   }
 }
