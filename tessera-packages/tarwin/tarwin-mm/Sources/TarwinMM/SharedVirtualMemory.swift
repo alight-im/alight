@@ -34,12 +34,34 @@ public struct SharedVirtualBinding {
   fileprivate var pasid: UInt32 = 0
   fileprivate var process: UInt64 = 0
   fileprivate var generation: UInt64 = 0
+  /// Doubly linked exact-match chains for the device/PASID and
+  /// device/process indexes. Chain links belong to the binding node.
+  fileprivate var tupleNext = -1
+  fileprivate var tuplePrevious = -1
+  fileprivate var processNext = -1
+  fileprivate var processPrevious = -1
+  /// Bucket-head storage for the two fixed hash indexes. Every slot carries
+  /// one bucket of each table whether or not its binding payload is active;
+  /// these fields therefore survive payload teardown and reuse.
+  fileprivate var tupleBucketHead = -1
+  fileprivate var processBucketHead = -1
+  /// Intrusive free-list link while inactive.
+  fileprivate var freeNext = -1
   public init() {}
 }
 
 public struct SharedVirtualBindingHandle: Equatable, Sendable {
   public let slot: Int
   fileprivate let generation: UInt64
+}
+
+/// Caller-owned state for the fixed shared-virtual-addressing indexes. The
+/// buckets themselves live in the fixed binding records, so neither binding
+/// nor unbinding allocates or scans unrelated slots.
+public struct SharedVirtualAddressingIndex {
+  public fileprivate(set) var freeHead = -1
+  public fileprivate(set) var activeCount = 0
+  public init() {}
 }
 
 /// Fixed-capacity shared-virtual-addressing bindings. `process` is the kernel
@@ -49,33 +71,174 @@ public struct SharedVirtualBindingHandle: Equatable, Sendable {
 /// handle; the handle is only the owner's unbind capability.
 public struct SharedVirtualAddressingTable: ~Copyable {
   private let bindings: UnsafeMutableBufferPointer<SharedVirtualBinding>
+  private let index: UnsafeMutablePointer<SharedVirtualAddressingIndex>
 
-  public init(bindings: UnsafeMutableBufferPointer<SharedVirtualBinding>) {
-    for i in bindings.indices { bindings[i] = SharedVirtualBinding() }
+  public init(
+    bindings: UnsafeMutableBufferPointer<SharedVirtualBinding>,
+    index: UnsafeMutablePointer<SharedVirtualAddressingIndex>
+  ) {
+    for i in bindings.indices {
+      let generation = bindings[i].generation
+      bindings[i] = SharedVirtualBinding()
+      bindings[i].generation = generation
+      bindings[i].tupleBucketHead = -1
+      bindings[i].processBucketHead = -1
+      bindings[i].freeNext = i + 1 == bindings.count ? -1 : i + 1
+    }
+    index.pointee.freeHead = bindings.isEmpty ? -1 : 0
+    index.pointee.activeCount = 0
     self.bindings = bindings
+    self.index = index
   }
 
-  private func index(device: UInt64, pasid: UInt32) -> Int? {
-    bindings.indices.first {
-      bindings[$0].active && bindings[$0].device == device && bindings[$0].pasid == pasid
+  /// SplitMix-style finalizer. Kernel-controlled device, process and PASID
+  /// identities are avalanche-mixed before choosing a fixed bucket so ordinary
+  /// sequential identities do not form one chain.
+  private static func avalanche(_ input: UInt64) -> UInt64 {
+    var value = input
+    value ^= value >> 30
+    value = value &* 0xbf58_476d_1ce4_e5b9
+    value ^= value >> 27
+    value = value &* 0x94d0_49bb_1331_11eb
+    value ^= value >> 31
+    return value
+  }
+
+  private func bucket(_ mixed: UInt64) -> Int {
+    Int(mixed % UInt64(bindings.count))
+  }
+
+  private func tupleBucket(device: UInt64, pasid: UInt32) -> Int {
+    bucket(Self.avalanche(device ^ (UInt64(pasid) << 32)))
+  }
+
+  private func processBucket(device: UInt64, process: UInt64) -> Int {
+    bucket(Self.avalanche(device ^ (process &* 0x9e37_79b9_7f4a_7c15)))
+  }
+
+  private func linkTuple(_ slot: Int) {
+    let head = tupleBucket(device: bindings[slot].device, pasid: bindings[slot].pasid)
+    let old = bindings[head].tupleBucketHead
+    bindings[slot].tuplePrevious = -1
+    bindings[slot].tupleNext = old
+    if old >= 0 { bindings[old].tuplePrevious = slot }
+    bindings[head].tupleBucketHead = slot
+  }
+
+  private func unlinkTuple(_ slot: Int) {
+    let head = tupleBucket(device: bindings[slot].device, pasid: bindings[slot].pasid)
+    let previous = bindings[slot].tuplePrevious
+    let next = bindings[slot].tupleNext
+    if previous == -1 {
+      bindings[head].tupleBucketHead = next
+    } else {
+      bindings[previous].tupleNext = next
     }
+    if next >= 0 { bindings[next].tuplePrevious = previous }
+    bindings[slot].tuplePrevious = -1
+    bindings[slot].tupleNext = -1
+  }
+
+  private func linkProcess(_ slot: Int) {
+    let head = processBucket(device: bindings[slot].device, process: bindings[slot].process)
+    let old = bindings[head].processBucketHead
+    bindings[slot].processPrevious = -1
+    bindings[slot].processNext = old
+    if old >= 0 { bindings[old].processPrevious = slot }
+    bindings[head].processBucketHead = slot
+  }
+
+  private func unlinkProcess(_ slot: Int) {
+    let head = processBucket(device: bindings[slot].device, process: bindings[slot].process)
+    let previous = bindings[slot].processPrevious
+    let next = bindings[slot].processNext
+    if previous == -1 {
+      bindings[head].processBucketHead = next
+    } else {
+      bindings[previous].processNext = next
+    }
+    if next >= 0 { bindings[next].processPrevious = previous }
+    bindings[slot].processPrevious = -1
+    bindings[slot].processNext = -1
+  }
+
+  private func linkIndexes(_ slot: Int) {
+    linkTuple(slot)
+    linkProcess(slot)
+  }
+
+  private func unlinkIndexes(_ slot: Int) {
+    unlinkTuple(slot)
+    unlinkProcess(slot)
+  }
+
+  private func index(
+    device: UInt64, pasid: UInt32, probes: UnsafeMutablePointer<Int>? = nil
+  ) -> Int? {
+    guard !bindings.isEmpty else { return nil }
+    var slot = bindings[tupleBucket(device: device, pasid: pasid)].tupleBucketHead
+    while slot >= 0 {
+      probes?.pointee += 1
+      if bindings[slot].active && bindings[slot].device == device && bindings[slot].pasid == pasid {
+        return slot
+      }
+      slot = bindings[slot].tupleNext
+    }
+    return nil
+  }
+
+  private func processIndex(
+    device: UInt64, process: UInt64, probes: UnsafeMutablePointer<Int>? = nil
+  ) -> Int? {
+    guard !bindings.isEmpty else { return nil }
+    var slot = bindings[processBucket(device: device, process: process)].processBucketHead
+    while slot >= 0 {
+      probes?.pointee += 1
+      if bindings[slot].active && bindings[slot].device == device && bindings[slot].process == process {
+        return slot
+      }
+      slot = bindings[slot].processNext
+    }
+    return nil
+  }
+
+  /// Diagnostic chain lengths used by scale tests. Production fault servicing
+  /// does not expose or depend on them.
+  borrowing func tupleLookupProbeCount(device: UInt64, pasid: UInt32) -> Int {
+    var probes = 0
+    _ = index(device: device, pasid: pasid, probes: &probes)
+    return probes
+  }
+
+  borrowing func processLookupProbeCount(device: UInt64, process: UInt64) -> Int {
+    var probes = 0
+    _ = processIndex(device: device, process: process, probes: &probes)
+    return probes
   }
 
   public borrowing func bind(device: UInt64, pasid: UInt32, process: UInt64)
     -> SharedVirtualBindingHandle?
   {
-    guard device != 0, process != 0, index(device: device, pasid: pasid) == nil,
-      !bindings.indices.contains(where: {
-        bindings[$0].active && bindings[$0].device == device && bindings[$0].process == process
-      }),
-      let slot = bindings.indices.first(where: { !bindings[$0].active }),
-      bindings[slot].generation != .max
+    // PASID zero is the no-PASID traffic name on supported interconnects and
+    // is never a process binding. Lookup and duplicate checks use exact-match
+    // chains rather than scanning the fixed binding table.
+    guard device != 0, pasid != 0, process != 0,
+      index(device: device, pasid: pasid) == nil,
+      processIndex(device: device, process: process) == nil
     else { return nil }
+    let slot = index.pointee.freeHead
+    guard slot >= 0, bindings.indices.contains(slot), !bindings[slot].active,
+      index.pointee.activeCount < bindings.count, bindings[slot].generation != .max
+    else { return nil }
+    index.pointee.freeHead = bindings[slot].freeNext
+    bindings[slot].freeNext = -1
     bindings[slot].generation += 1
     bindings[slot].active = true
     bindings[slot].device = device
     bindings[slot].pasid = pasid
     bindings[slot].process = process
+    linkIndexes(slot)
+    index.pointee.activeCount += 1
     return SharedVirtualBindingHandle(slot: slot, generation: bindings[slot].generation)
   }
 
@@ -89,13 +252,21 @@ public struct SharedVirtualAddressingTable: ~Copyable {
     guard bindings.indices.contains(handle.slot), bindings[handle.slot].active,
       bindings[handle.slot].generation == handle.generation
     else { return false }
-    let device = bindings[handle.slot].device
-    let pasid = bindings[handle.slot].pasid
-    let process = bindings[handle.slot].process
+    let slot = handle.slot
+    let device = bindings[slot].device
+    let pasid = bindings[slot].pasid
+    let process = bindings[slot].process
     guard invalidateDevice(device, pasid, process) else { return false }
-    let generation = bindings[handle.slot].generation
-    bindings[handle.slot] = SharedVirtualBinding()
-    bindings[handle.slot].generation = generation
+    unlinkIndexes(slot)
+    let generation = bindings[slot].generation
+    bindings[slot].active = false
+    bindings[slot].device = 0
+    bindings[slot].pasid = 0
+    bindings[slot].process = 0
+    bindings[slot].generation = generation
+    bindings[slot].freeNext = index.pointee.freeHead
+    index.pointee.freeHead = slot
+    index.pointee.activeCount -= 1
     return true
   }
 
