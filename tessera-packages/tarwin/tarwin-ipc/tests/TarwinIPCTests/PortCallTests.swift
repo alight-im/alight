@@ -11,7 +11,7 @@ private struct Notifications: PortRingWork {
   var accept = true, submitters: [UInt64] = []
   mutating func capture(
     process: UInt64, port: UInt64, record: borrowing RingRecord,
-    queue: inout CompletionPort
+    table: borrowing HandleTable, at now: UInt64, queue: inout CompletionPort
   ) -> Bool {
     guard accept, let op = queue.reserve(object: port, key: UInt64(record.words[0]), kind: 1)
     else { return false }
