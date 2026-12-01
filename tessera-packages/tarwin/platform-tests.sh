@@ -462,6 +462,91 @@ else
     echo "freestanding compile gate: not run on this host (nice or the swiftq compile queue is not available)" >&2
 fi
 
+# The kernel-composition module gates. The kernel-profile gates above hold
+# each package's portable hot boundary to the kernel profile; the modules
+# the boot image composition actually links beside them — the kernel joins,
+# memory, ring and port bindings, restart and power paths, QoS enforcement,
+# revocation, attestation and the update machinery — carry each package's
+# own embedded compile gate: freestanding Embedded Swift with heap
+# allocation disabled for every kernel target, object-only evidence of the
+# same family as the compile gates above. Every compile inside them runs
+# under nice on the shared machine, so the set gates on nice once rather
+# than failing the kernel property where the harness lacks it. The gates
+# whose scripts inspect their compiled or linked objects with the LLVM
+# binutils group behind the capability their inspection needs, resolving
+# llvm-nm and llvm-objdump through the same machine-local discovery as the
+# security object gates below and the compiler's own ld.lld through the
+# embedded toolchain shims of run_script_embedded.
+if have nice; then
+    run_embedded_script "$root/tarwin-sync/check-embedded.sh" aarch64-none-none-elf x86_64-unknown-none-elf riscv64-none-none-eabi
+    run_embedded_script "$root/tarwin-ipc/check-embedded.sh" aarch64-none-none-elf x86_64-unknown-none-elf riscv64-none-none-eabi
+    run_embedded_script "$root/tarwin-ipc/kernel/check-embedded.sh" aarch64-none-none-elf x86_64-unknown-none-elf riscv64-none-none-eabi
+    run_embedded_script "$root/tarwin-ipc/ring-memory/check-embedded.sh" aarch64-none-none-elf x86_64-unknown-none-elf riscv64-none-none-eabi
+    run_embedded_script "$root/tarwin-ipc/services/check-embedded.sh" aarch64-none-none-elf x86_64-unknown-none-elf riscv64-none-none-eabi
+    run_embedded_script "$root/tarwin-mm/calls/check-embedded.sh" aarch64-none-none-elf x86_64-unknown-none-elf riscv64-none-none-eabi
+    run_embedded_script "$root/tarwin-mm/memory-kernel/check-embedded.sh" aarch64-none-none-elf x86_64-unknown-none-elf riscv64-none-none-eabi
+    run_embedded_script "$root/tarwin-mm/ports/check-embedded.sh" aarch64-none-none-elf x86_64-unknown-none-elf riscv64-none-none-eabi
+    run_embedded_script "$root/tarwin-sched/sched-kernel/check-embedded.sh" aarch64-none-none-elf x86_64-unknown-none-elf riscv64-none-none-eabi
+    run_embedded_script "$root/tarwin-object/revoke/check-embedded.sh" aarch64-none-none-elf x86_64-unknown-none-elf riscv64-none-none-eabi
+    run_embedded_script "$root/tarwin-syscall/diagnostics/check-embedded.sh" aarch64-none-none-elf x86_64-unknown-none-elf riscv64-none-none-eabi
+    run_embedded_script "$root/tarwin-syscall/launch/check-embedded.sh" aarch64-none-none-elf x86_64-unknown-none-elf riscv64-none-none-eabi
+    run_embedded_script "$root/tarwin-syscall/providers/check-embedded.sh" aarch64-none-none-elf x86_64-unknown-none-elf riscv64-none-none-eabi
+    run_embedded_script "$root/tarwin-syscall/streams/check-embedded.sh" aarch64-none-none-elf x86_64-unknown-none-elf riscv64-none-none-eabi
+    run_embedded_script "$root/tarwin-syscall/work-intervals/check-embedded.sh" aarch64-none-none-elf x86_64-unknown-none-elf riscv64-none-none-eabi
+    run_embedded_script "$root/tarwin-security/attest/check-embedded.sh" aarch64-none-none-elf x86_64-unknown-none-elf riscv64-none-none-eabi
+    run_embedded_script "$root/tarwin-security/ports/check-embedded.sh" aarch64-none-none-elf x86_64-unknown-none-elf riscv64-none-none-eabi
+    run_embedded_script "$root/tarwin-security/security-kernel/check-embedded.sh" aarch64-none-none-elf x86_64-unknown-none-elf riscv64-none-none-eabi
+    run_embedded_script "$root/tarwin-probe/probe-kernel/check-embedded.sh" aarch64-none-none-elf x86_64-unknown-none-elf riscv64-none-none-eabi
+    run_embedded_script "$root/tarwin-device/device-memory/check-embedded.sh" aarch64-none-none-elf x86_64-unknown-none-elf riscv64-none-none-eabi
+    run_embedded_script "$root/tarwin-device/kernel/check-embedded.sh" aarch64-none-none-elf x86_64-unknown-none-elf riscv64-none-none-eabi
+    run_embedded_script "$root/tarwin-device/restart-paths/check-embedded.sh" aarch64-none-none-elf x86_64-unknown-none-elf riscv64-none-none-eabi
+    run_embedded_script "$root/tarwin-gpu/gpu-memory/check-embedded.sh" aarch64-none-none-elf x86_64-unknown-none-elf riscv64-none-none-eabi
+    run_embedded_script "$root/tarwin-gpu/kmetal-driver/check-embedded.sh" aarch64-none-none-elf x86_64-unknown-none-elf riscv64-none-none-eabi
+    run_embedded_script "$root/tarwin-gpu/memory/check-embedded.sh" aarch64-none-none-elf x86_64-unknown-none-elf riscv64-none-none-eabi
+    run_embedded_script "$root/tarwin-power/power-kernel/check-embedded.sh" aarch64-none-none-elf x86_64-unknown-none-elf riscv64-none-none-eabi
+    run_embedded_script "$root/tarwin-trace/counters/session-kernel/check-embedded.sh" aarch64-none-none-elf x86_64-unknown-none-elf riscv64-none-none-eabi
+    run_embedded_script "$root/tarwin-update/check-embedded.sh" aarch64-none-none-elf x86_64-unknown-none-elf riscv64-none-none-eabi
+    run_embedded_script "$root/tarwin-block/qos/check-embedded.sh" aarch64-none-none-elf x86_64-unknown-none-elf riscv64-none-none-eabi
+    run_embedded_script "$root/tarwin-power/log/check-profile.sh" aarch64-none-none-elf x86_64-unknown-none-elf riscv64-none-none-eabi
+    run_embedded_script "$root/tarwin-power/kernel-log/check-profile.sh" aarch64-none-none-elf x86_64-unknown-none-elf riscv64-none-none-eabi
+    run_embedded_script "$root/tarwin-power/thermal/check-profile.sh" aarch64-none-none-elf x86_64-unknown-none-elf riscv64-none-none-eabi
+    # The object-inspecting half of the set: each gate below disassembles
+    # or reads the symbols of its compiled objects, so it stands on the
+    # machine-local LLVM binutils beside the compiler. A host without them
+    # reports harness absence rather than failing the kernel property.
+    if llvm_tool llvm-objdump; then
+        run_embedded_script "$root/tarwin-sync/advanced/check-embedded.sh" aarch64-none-none-elf x86_64-unknown-none-elf riscv64-none-none-eabi
+        run_embedded_script "$root/tarwin-time/deep/check-embedded.sh" aarch64-none-none-elf x86_64-unknown-none-elf riscv64-none-none-eabi
+        run_embedded_script "$root/tarwin-panic/record/check-embedded.sh" aarch64-none-none-elf x86_64-unknown-none-elf riscv64-none-none-eabi
+        run_embedded_script "$root/tarwin-gpu/gpu-donation/check-embedded.sh" aarch64-none-none-elf x86_64-unknown-none-elf riscv64-none-none-eabi
+        run_embedded_script "$root/tarwin-gpu/gpu-kernel/check-embedded.sh" aarch64-none-none-elf x86_64-unknown-none-elf riscv64-none-none-eabi
+    else
+        echo "object-disassembling embedded gates: not run on this host (llvm-objdump is not available)" >&2
+    fi
+    if llvm_tool llvm-nm; then
+        run_embedded_script "$root/tarwin-sched/ports/check-embedded.sh" aarch64-none-none-elf x86_64-unknown-none-elf riscv64-none-none-eabi
+        run_embedded_script "$root/tarwin-power/power-ports/check-embedded.sh" aarch64-none-none-elf x86_64-unknown-none-elf riscv64-none-none-eabi
+    else
+        echo "symbol-inspecting embedded gates: not run on this host (llvm-nm is not available)" >&2
+    fi
+    if llvm_tool llvm-nm && llvm_tool llvm-objdump; then
+        run_embedded_script "$root/tarwin-panic/faults/check-embedded.sh" aarch64-none-none-elf x86_64-unknown-none-elf riscv64-none-none-eabi
+    else
+        echo "panic faults embedded gate: not run on this host (llvm-nm or llvm-objdump is not available)" >&2
+    fi
+    # The panic subsystem gate links its kernel panic entries against the
+    # stack protector's runtime with the ld.lld beside the compiler, so it
+    # stands on the complete embedded toolchain exactly as the recovery
+    # embedded compile and link gate above does.
+    if embedded_toolchain && [ -n "$embedded_toolchain_llvm_nm" ]; then
+        run_embedded_script "$root/tarwin-panic/check-embedded.sh" aarch64-none-none-elf x86_64-unknown-none-elf riscv64-none-none-eabi
+    else
+        echo "panic subsystem embedded gate: not run on this host (no complete swiftc, ld.lld and llvm-nm toolchain)" >&2
+    fi
+else
+    echo "kernel-composition module embedded gates: not run on this host (nice is not on PATH)" >&2
+fi
+
 # The guest presentation encoder and shared-memory transport of the tvgpu
 # driver compile as no-allocation Embedded Swift objects for every kernel
 # target; the block scheduler and its completion-port binding compile
@@ -588,6 +673,18 @@ run_embedded_probe qemu-system-riscv64 "$root/tarwin-arch-rv64/tests/KernelDebug
 run_embedded_probe qemu-system-x86_64 "$root/tarwin-arch-x64/tests/ShootdownProbe/run.sh" x86_64-unknown-none-elf
 run_embedded_probe qemu-system-x86_64 "$root/tarwin-arch-x64/tests/MachineCheckProbe/run.sh" x86_64-unknown-none-elf
 run_probe qemu-system-x86_64 "$root/tarwin-arch-x64/tests/ContextSwitchProbe/run.sh"
+# The exact-vector context switch probe beside the portable context-switch
+# probe above: the complete-eager-vector x64 switch executes under a
+# processor model with AVX-512F and every AVX-512 XSAVE component, and a
+# model without them reports the probe's own bounded absence marker rather
+# than failing.
+run_probe qemu-system-x86_64 "$root/tarwin-arch-x64/tests/VectorContextProbe/run.sh"
+# The x64 hard-lockup performance-counter source boots beside its rv64
+# analogue below: the production counter choice and MSR programming re-arm
+# each whole period through the local-APIC performance entry, and a
+# processor model without a usable counter or x2APIC reports NOT RUN
+# through the probe's own boundary rather than failing.
+run_embedded_probe qemu-system-x86_64 "$root/tarwin-arch-x64/tests/HardLockupProbe/run.sh" x86_64-unknown-none-elf
 run_probe qemu-system-x86_64 "$root/tarwin-arch-x64/tests/ExceptionVectorProbe/run.sh"
 run_probe qemu-system-x86_64 "$root/tarwin-arch-x64/tests/KernelEntryProbe/run.sh"
 # FRED is the architectural x64 event-entry path beside the legacy interrupt
