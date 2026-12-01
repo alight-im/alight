@@ -88,6 +88,31 @@ private func zAugmentedFixture() -> [UInt8] {
   return file
 }
 
+private func lsdaFixture() -> [UInt8] {
+  var file = exceptionFixture()
+  file[0x2080..<0x2091] = [13, 0, 0, 0, 0, 0, 0, 0, 1, 0x7a, 0x4c, 0, 1, 1, 0, 1, 3]
+  file[0x2091..<0x20ae] = [25, 0, 0, 0, 21, 0, 0, 0] + [UInt8](repeating: 0, count: 16)
+    + [4, 0xc0, 0x10, 0, 0]
+  file[0x3120] = 46
+  file[60] = 7
+  let lsdaName: [UInt8] = [0x2e, 0x74, 0x69, 0x72, 0x6c, 0x73, 0x64, 0x61, 0]
+  let namesEnd = 0x2800 + 1 + 6 + 9 + 14 + 10 + 10
+  file[namesEnd..<namesEnd + 9] = lsdaName[...]
+  let at = 0x3000 + 6 * 64
+  func put(_ value: UInt64, _ offset: Int, _ bytes: Int) {
+    for i in 0..<bytes { file[offset + i] = UInt8(truncatingIfNeeded: value >> (8 * i)) }
+  }
+  put(UInt64(namesEnd - 0x2800), at, 4)
+  put(1, at + 4, 4)
+  put(2, at + 8, 8)
+  put(0x10c0, at + 16, 8)
+  put(0x20c0, at + 24, 8)
+  put(16, at + 32, 8)
+  file[0x3160] = 59
+  file[0x20c0] = 1
+  return file
+}
+
 final class ImageExceptionTablesTests: XCTestCase {
   private func inspect(_ file: [UInt8], machine: UInt16 = ElfMachine.x64) -> ImageExceptionTables? {
     file.withUnsafeBytes { bytes in
@@ -156,6 +181,51 @@ final class ImageExceptionTablesTests: XCTestCase {
     var missing = zAugmentedFixture()
     missing[0x208f] = 19
     XCTAssertNil(inspect(missing))
+  }
+
+  func testRejectsFDELocationOutsideExecutableLoad() {
+    var outside = exceptionFixture()
+    outside[0x2096] = 2
+    XCTAssertNil(inspect(outside))
+    var inside = exceptionFixture()
+    inside[0x2095] = 0x20
+    XCTAssertNotNil(inspect(inside))
+  }
+
+  func testValidatesFDEAugmentationLSDAPointer() throws {
+    XCTAssertNotNil(inspect(lsdaFixture()))
+    var outside = lsdaFixture()
+    outside[0x20aa] = 0
+    outside[0x20ab] = 0x20
+    XCTAssertNil(inspect(outside))
+    var empty = lsdaFixture()
+    empty[0x20a9] = 0
+    XCTAssertNil(inspect(empty))
+    var badVersion = lsdaFixture()
+    badVersion[0x20c0] = 2
+    XCTAssertNil(inspect(badVersion))
+    var badKind = lsdaFixture()
+    badKind[0x20c1] = 3
+    XCTAssertNil(inspect(badKind))
+    var badReserved = lsdaFixture()
+    badReserved[0x20c2] = 1
+    XCTAssertNil(inspect(badReserved))
+    var sited = lsdaFixture()
+    sited[0x20a1] = 0x30
+    sited[0x20c4] = 1
+    sited[0x20c7] = 0x10
+    sited[0x20c8] = 8
+    sited[0x20c9] = 0x20
+    XCTAssertNotNil(inspect(sited))
+    var overlapping = sited
+    overlapping[0x20c4] = 2
+    overlapping[0x20ca] = 0x14
+    overlapping[0x20cb] = 8
+    overlapping[0x20cc] = 0x28
+    XCTAssertNil(inspect(overlapping))
+    var beyondFunction = sited
+    beyondFunction[0x20c7] = 0x40
+    XCTAssertNil(inspect(beyondFunction))
   }
 
   func testValidatesRV64TrapCodeSequence() throws {
