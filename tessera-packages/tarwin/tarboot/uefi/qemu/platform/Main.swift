@@ -44,8 +44,9 @@ func guid(
 /// freed: the tree must remain owned and resident until tarboot has copied
 /// it into its own loader-owned backing (decision BO-098).
 ///
-/// On aarch64 the tree describes the machine: memory, processors with their
-/// topology and caches, the GIC the MADT states with its maintenance
+/// On aarch64 the tree describes the machine: installed memory from the
+/// SMBIOS memory devices with the memory map as its floor, processors with
+/// their topology and caches, the GIC the MADT states with its maintenance
 /// interrupt, the SMMU the IORT states, the PCI host bridge, timer,
 /// performance monitor, real-time clock, GPIO power key, platform bus and
 /// virtio-mmio transports, flash banks, the fixed peripheral clock, PSCI,
@@ -108,6 +109,30 @@ func installEmptyTree(into base: UnsafeMutableRawPointer) {
 }
 
 #if arch(arm64)
+  /// Memory bytes stated by one SMBIOS entry point, or nil when its chain or
+  /// structure table is malformed.
+  func smbiosEntryMemoryBytes(_ entry: UnsafeRawPointer?) -> UInt64? {
+    guard let entry, let table = smbiosStructureTable(entry),
+      table.length <= UInt64(Int.max),
+      let bytes = UnsafeRawPointer(bitPattern: UInt(table.address))
+    else { return nil }
+    return smbiosMemoryDeviceBytes(bytes, bytes: Int(table.length))
+  }
+
+  /// Installed memory stated by firmware's SMBIOS memory devices, preferring
+  /// the 64-bit entry point and falling back to the 32-bit one only when the
+  /// preferred chain cannot be read.
+  func smbiosMachineMemoryBytes(_ system: UnsafeRawPointer) -> UInt64? {
+    let smbios3 = guid(
+      0xf2fd_1544, 0x9794, 0x4a2c, (0x99, 0x2e, 0xe5, 0xbb, 0xcf, 0x20, 0xe3, 0x94))
+    if let memory = smbiosEntryMemoryBytes(findConfigurationTable(system, identifier: smbios3)) {
+      return memory
+    }
+    let smbios = guid(
+      0xeb9d_2d31, 0x2d88, 0x11d3, (0x9a, 0x16, 0x00, 0x90, 0x27, 0x3f, 0xc1, 0x4d))
+    return smbiosEntryMemoryBytes(findConfigurationTable(system, identifier: smbios))
+  }
+
   /// Builds the machine's device tree into `output` (eight zeroed pages)
   /// with `scratch` (one page, reused after the memory map is read) for the
   /// strings block. Returns the tree's length, or zero when the machine's
@@ -136,9 +161,14 @@ func installEmptyTree(into base: UnsafeMutableRawPointer) {
     guard getMemoryMap(&mapSize, mapBuffer, &mapKey, &descriptorSize, &descriptorVersion) == 0,
       mapSize <= 3 * 4096, descriptorSize >= 40
     else { return 0 }
-    let memory = machineMemoryBytes(
+    let mappedMemory = machineMemoryBytes(
       UnsafeRawPointer(mapBuffer), mapBytes: Int(mapSize), stride: Int(descriptorSize))
-    guard memory != 0 else { return 0 }
+    guard mappedMemory != 0 else { return 0 }
+    // QEMU `virt` RAM is one contiguous block. Firmware may reserve its
+    // framebuffer or management pages out of the map's conventional memory,
+    // so the map is only a floor; SMBIOS memory devices state the installed
+    // memory the machine tree must name (decision BO-083).
+    let memory = max(mappedMemory, smbiosMachineMemoryBytes(system) ?? 0)
 
     var mpidrs = InlineArray<64, UInt64>(repeating: 0)
     let facts = withUnsafeMutablePointer(to: &mpidrs) { buffer in
@@ -181,33 +211,44 @@ func say(_ system: UnsafeRawPointer, _ text: StaticString) {
   }
 }
 
-/// The ACPI table of the given four-byte signature (as the little-endian
-/// word at the table's start) reached from the ACPI 2.0 configuration
-/// table, when the chain to it is well formed.
-func findACPITable(_ system: UnsafeRawPointer, signature: UInt32) -> UnsafeMutableRawPointer? {
-  let acpi20 = guid(0x8868_e871, 0xe4f1, 0x11d3, (0xbc, 0x22, 0x00, 0x80, 0xc7, 0x3c, 0x88, 0x81))
+/// The configuration table with `identifier`, reached from the UEFI system
+/// table's bounded directory. Nil when the directory is malformed or no such
+/// table is published.
+func findConfigurationTable(
+  _ system: UnsafeRawPointer, identifier: InlineArray<16, UInt8>
+) -> UnsafeRawPointer? {
   let count = system.load(fromByteOffset: 104, as: UInt.self)
   guard let entries = system.load(fromByteOffset: 112, as: UnsafeRawPointer?.self), count < 4096
   else { return nil }
   for entry in 0..<Int(count) {
     var same = true
     for index in 0..<16
-    where entries.load(fromByteOffset: entry * 24 + index, as: UInt8.self) != acpi20[index] {
+    where entries.load(fromByteOffset: entry * 24 + index, as: UInt8.self) != identifier[index] {
       same = false
     }
-    guard same,
-      let rsdp = entries.load(fromByteOffset: entry * 24 + 16, as: UnsafeRawPointer?.self),
-      let xsdt = UnsafeRawPointer(
-        bitPattern: UInt(rsdp.loadUnaligned(fromByteOffset: 24, as: UInt64.self)))
-    else { continue }
-    let length = Int(xsdt.loadUnaligned(fromByteOffset: 4, as: UInt32.self))
-    var offset = 36
-    while offset + 8 <= length {
-      let address = xsdt.loadUnaligned(fromByteOffset: offset, as: UInt64.self)
-      offset += 8
-      guard let table = UnsafeMutableRawPointer(bitPattern: UInt(address)) else { continue }
-      if table.loadUnaligned(as: UInt32.self) == signature { return table }
+    if same, let table = entries.load(fromByteOffset: entry * 24 + 16, as: UnsafeRawPointer?.self) {
+      return table
     }
+  }
+  return nil
+}
+
+/// The ACPI table of the given four-byte signature (as the little-endian
+/// word at the table's start) reached from the ACPI 2.0 configuration
+/// table, when the chain to it is well formed.
+func findACPITable(_ system: UnsafeRawPointer, signature: UInt32) -> UnsafeMutableRawPointer? {
+  let acpi20 = guid(0x8868_e871, 0xe4f1, 0x11d3, (0xbc, 0x22, 0x00, 0x80, 0xc7, 0x3c, 0x88, 0x81))
+  guard let rsdp = findConfigurationTable(system, identifier: acpi20),
+    let xsdt = UnsafeRawPointer(
+      bitPattern: UInt(rsdp.loadUnaligned(fromByteOffset: 24, as: UInt64.self)))
+  else { return nil }
+  let length = Int(xsdt.loadUnaligned(fromByteOffset: 4, as: UInt32.self))
+  var offset = 36
+  while offset + 8 <= length {
+    let address = xsdt.loadUnaligned(fromByteOffset: offset, as: UInt64.self)
+    offset += 8
+    guard let table = UnsafeMutableRawPointer(bitPattern: UInt(address)) else { continue }
+    if table.loadUnaligned(as: UInt32.self) == signature { return table }
   }
   return nil
 }

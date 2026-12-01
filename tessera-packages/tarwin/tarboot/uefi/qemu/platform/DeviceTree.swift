@@ -7,10 +7,11 @@
 // device, so a kernel composition that reads
 // its interrupt controller, processors and PCI translation evidence from the
 // device tree finds the machine it is really running on. What varies with
-// the machine's configuration — the memory size, the processors, the GIC and
-// the SMMU — is read from the machine's own ACPI MADT, IORT and memory map;
-// what is fixed in the machine's design carries the same values QEMU's own
-// device tree statement of `virt` carries.
+// the machine's configuration — the installed memory, the processors, the
+// GIC and the SMMU — is read from the machine's own SMBIOS memory devices,
+// ACPI MADT, IORT and memory map; what is fixed in the machine's design
+// carries the same values QEMU's own device tree statement of `virt`
+// carries.
 //
 // Everything here is byte work over caller-owned memory: no allocation, no
 // runtime, so the same source compiles into the freestanding application
@@ -275,6 +276,121 @@ struct TreeWriter {
   mutating func finish() {
     token(9)
   }
+}
+
+// MARK: - SMBIOS memory evidence
+
+func byteAt(_ table: UnsafeRawPointer, _ at: Int) -> UInt64 {
+  UInt64(table.load(fromByteOffset: at, as: UInt8.self))
+}
+
+func little16(_ table: UnsafeRawPointer, _ at: Int) -> UInt64 {
+  byteAt(table, at) | (byteAt(table, at + 1) << 8)
+}
+
+func little32(_ table: UnsafeRawPointer, _ at: Int) -> UInt64 {
+  little16(table, at) | (little16(table, at + 2) << 16)
+}
+
+func little64(_ table: UnsafeRawPointer, _ at: Int) -> UInt64 {
+  little32(table, at) | (little32(table, at + 4) << 32)
+}
+
+/// Volatile bytes one SMBIOS memory device (type 17) of `length` formatted
+/// bytes at `at` provides. An empty socket, an unknown size and a part that
+/// is storage rather than memory provide none.
+func smbiosMemoryDeviceSize(_ table: UnsafeRawPointer, at: Int, length: Int) -> UInt64 {
+  guard length >= 0x0e else { return 0 }
+  // Memory type 0x1f is a logical non-volatile device; technologies 5 to 7
+  // are memory only by the volatile size they state.
+  if length >= 0x13, table.load(fromByteOffset: at + 0x12, as: UInt8.self) == 0x1f { return 0 }
+  if length >= 0x29, (5...7).contains(table.load(fromByteOffset: at + 0x28, as: UInt8.self)) {
+    guard length >= 0x3c else { return 0 }
+    let volatile = little64(table, at + 0x34)
+    return volatile == UInt64.max ? 0 : volatile
+  }
+  let size = little16(table, at + 0x0c)
+  switch size {
+  case 0, 0xffff: return 0
+  case 0x7fff:
+    guard length >= 0x20 else { return 0 }
+    return (little32(table, at + 0x1c) & 0x7fff_ffff) << 20
+  default:
+    return size & 0x8000 != 0 ? (size & 0x7fff) << 10 : size << 20
+  }
+}
+
+/// Bytes of memory the memory devices of an SMBIOS structure table state,
+/// or nil when the table is damaged or holds no memory device. The table is
+/// read up to its end-of-table structure or its stated end.
+func smbiosMemoryDeviceBytes(_ table: UnsafeRawPointer, bytes: Int) -> UInt64? {
+  var at = 0
+  var total: UInt64 = 0
+  var devices = false
+  while at < bytes {
+    guard bytes - at >= 4 else { return nil }
+    let type = table.load(fromByteOffset: at, as: UInt8.self)
+    let length = Int(table.load(fromByteOffset: at + 1, as: UInt8.self))
+    guard length >= 4, length <= bytes - at else { return nil }
+    if type == 127 { break }
+    if type == 17 {
+      devices = true
+      let (sum, overflow) = total.addingReportingOverflow(
+        smbiosMemoryDeviceSize(table, at: at, length: length))
+      total = overflow ? UInt64.max : sum
+    }
+    // The strings behind the formatted area end with two zero bytes.
+    var next = at + length
+    while true {
+      guard bytes - next >= 2 else { return nil }
+      if table.load(fromByteOffset: next, as: UInt8.self) == 0,
+        table.load(fromByteOffset: next + 1, as: UInt8.self) == 0
+      { break }
+      next += 1
+    }
+    at = next + 2
+  }
+  return devices ? total : nil
+}
+
+/// Where an SMBIOS entry point says its structure table is. The 64-bit
+/// entry point is read first by the caller; either form must checksum
+/// exactly before its address is used. A table larger than one MiB is not
+/// QEMU's machine description and is refused rather than scanned.
+func smbiosStructureTable(_ entry: UnsafeRawPointer) -> (address: UInt64, length: UInt64)? {
+  func sums(_ from: Int, _ count: Int) -> Bool {
+    var sum: UInt8 = 0
+    for index in 0..<count { sum &+= entry.load(fromByteOffset: from + index, as: UInt8.self) }
+    return sum == 0
+  }
+  var result: (address: UInt64, length: UInt64)?
+  if entry.load(as: UInt8.self) == 0x5f, entry.load(fromByteOffset: 1, as: UInt8.self) == 0x53,
+    entry.load(fromByteOffset: 2, as: UInt8.self) == 0x4d,
+    entry.load(fromByteOffset: 3, as: UInt8.self) == 0x33,
+    entry.load(fromByteOffset: 4, as: UInt8.self) == 0x5f
+  {
+    let length = Int(entry.load(fromByteOffset: 6, as: UInt8.self))
+    guard length >= 0x18, length <= 0x20, sums(0, length) else { return nil }
+    result = (little64(entry, 0x10), little32(entry, 0x0c))
+  } else if entry.load(as: UInt8.self) == 0x5f, entry.load(fromByteOffset: 1, as: UInt8.self) == 0x53,
+    entry.load(fromByteOffset: 2, as: UInt8.self) == 0x4d,
+    entry.load(fromByteOffset: 3, as: UInt8.self) == 0x5f
+  {
+    let length = Int(entry.load(fromByteOffset: 5, as: UInt8.self))
+    guard length >= 0x1e, length <= 0x1f, sums(0, length),
+      entry.load(fromByteOffset: 0x10, as: UInt8.self) == 0x5f,
+      entry.load(fromByteOffset: 0x11, as: UInt8.self) == 0x44,
+      entry.load(fromByteOffset: 0x12, as: UInt8.self) == 0x4d,
+      entry.load(fromByteOffset: 0x13, as: UInt8.self) == 0x49,
+      entry.load(fromByteOffset: 0x14, as: UInt8.self) == 0x5f,
+      sums(0x10, 0x0f)
+    else { return nil }
+    result = (little32(entry, 0x18), little16(entry, 0x16))
+  }
+  guard let result, result.address != 0, result.length != 0,
+    result.length <= 1_048_576, result.length <= UInt64.max - result.address
+  else { return nil }
+  return result
 }
 
 // MARK: - ACPI evidence
