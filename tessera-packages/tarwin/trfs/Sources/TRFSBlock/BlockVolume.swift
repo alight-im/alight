@@ -2,6 +2,34 @@ import TRFS
 import TarwinBlock
 import TarwinBlockWire
 
+/// One view's channel cell: channel memory a view was handed at
+/// initialization, pinned and initialized by the channel's owner, who keeps
+/// it alive until the last view is gone and serializes every access. Tarwin
+/// section 8.1 rule 1: the unsafe pointer enters here once, so the views
+/// built on it contain no unsafe channel access of their own.
+@safe
+private struct ChannelCell<Link: TrfsBlockLink & ~Copyable> {
+  private let base: UnsafeMutablePointer<TrfsBlockChannel<Link>>
+
+  // Invariant: The caller's promise, taken once: the channel memory is
+  // initialized, outlives every copy of this value and is reached only
+  // under the channel's serialization.
+  @_semantics("tarwin.context.any")
+  init(_ base: UnsafeMutablePointer<TrfsBlockChannel<Link>>) { unsafe self.base = base }
+
+  var pointee: TrfsBlockChannel<Link> {
+    // Invariant: The cell is initialized and alive by the initializer's
+    // contract, and the access runs under the channel's serialization.
+    @_semantics("tarwin.context.any")
+    @inline(__always)
+    unsafeAddress { unsafe UnsafePointer(base) }
+    // Invariant: As for the read accessor.
+    @_semantics("tarwin.context.any")
+    @inline(__always)
+    nonmutating unsafeMutableAddress { unsafe base }
+  }
+}
+
 /// One partition of a block device as TRFS sees it: 4,096-byte sectors
 /// numbered from the partition start, confined to the partition, on one
 /// hardware queue. Each command is issued at the class of the thread it is
@@ -11,8 +39,9 @@ import TarwinBlockWire
 ///
 /// Serialize every view of a channel together; the channel memory stays
 /// pinned and initialized until the last view is gone.
+@safe
 public struct TrfsBlockIO<Link: TrfsBlockLink & ~Copyable>: TrfsRetiredBlockIO {
-  private let channel: UnsafeMutablePointer<TrfsBlockChannel<Link>>
+  private let channel: ChannelCell<Link>
   private let first: UInt64, ratio: UInt64, durableWrites: Bool
   public let blocks: UInt64
   public let partition: TrfsPartitionIdentity
@@ -28,13 +57,18 @@ public struct TrfsBlockIO<Link: TrfsBlockLink & ~Copyable>: TrfsRetiredBlockIO {
     channel: UnsafeMutablePointer<TrfsBlockChannel<Link>>, partition: TrfsPartitionIdentity,
     firstLBA: UInt64, lbaCount: UInt64, qos: IoQos, queue: UInt32, durableWrites: Bool = false
   ) {
-    let limits = channel.pointee.limits
-    guard limits.blockBytes <= 4096, queue < channel.pointee.scheduler.queueCount,
+    // Invariant: the channel memory is pinned and initialized until the
+    // last view is gone and every access is serialized, as the type
+    // contracts of the view and the cell state; the pointer is only ever
+    // followed under that promise, inside the cell.
+    let cell = unsafe ChannelCell(channel)
+    let limits = cell.pointee.limits
+    guard limits.blockBytes <= 4096, queue < cell.pointee.scheduler.queueCount,
       firstLBA < limits.capacity, lbaCount <= limits.capacity - firstLBA
     else { return nil }
     let ratio = UInt64(4096 / limits.blockBytes)
     guard lbaCount / ratio >= 4 else { return nil }
-    self.channel = channel
+    self.channel = cell
     self.partition = partition
     self.first = firstLBA
     self.ratio = ratio
@@ -104,7 +138,9 @@ public struct TrfsBlockIO<Link: TrfsBlockLink & ~Copyable>: TrfsRetiredBlockIO {
   }
 
   public func erase(_ bytes: UnsafeMutableRawBufferPointer) {
-    for index in 0..<bytes.count { bytes[index] = 0 }
+    // Invariant: the loop's indexes are exactly the buffer's own, so every
+    // write is inside it.
+    for index in 0..<bytes.count { unsafe bytes[index] = 0 }
   }
 }
 
@@ -116,37 +152,46 @@ public struct TrfsPlainBlockMedia<IO: TrfsRetiredBlockIO>: TrfsMedia {
   public var blocks: UInt64 { io.blocks }
 
   public init?(io: IO, staging: SectorPin) {
-    guard staging.bytes.count == 4096 else { return nil }
+    guard unsafe staging.bytes.count == 4096 else { return nil }
     self.io = io
     self.stage = staging
   }
 
   private func apart(_ bytes: UnsafeRawBufferPointer) -> Bool {
-    guard bytes.count == 4096, let a = bytes.baseAddress, let b = stage.bytes.baseAddress
+    // Invariant: both addresses are only ever compared, never followed, so
+    // no memory of either buffer is accessed here.
+    guard bytes.count == 4096, let a = bytes.baseAddress,
+      let b = unsafe stage.bytes.baseAddress
     else { return false }
     let x = UInt(bitPattern: a), y = UInt(bitPattern: b)
     return (x > y ? x - y : y - x) >= 4096
   }
 
   public func read(_ block: UInt64, into dst: UnsafeMutableRawBufferPointer) -> Bool {
-    guard block < blocks, apart(.init(dst)) else { return false }
+    guard block < blocks, unsafe apart(.init(dst)) else { return false }
     guard io.transfer(block, physical: stage.physical, count: 4096, read: true) == 4096
     else { return false }
-    dst.copyMemory(from: .init(stage.bytes))
+    // Invariant: both spans are exactly 4,096 bytes and `apart` proved them
+    // disjoint; the stage is pinned for the media's whole life.
+    unsafe dst.copyMemory(from: .init(stage.bytes))
     return true
   }
 
   public func write(_ block: UInt64, from bytes: UnsafeRawBufferPointer) -> Bool {
-    guard block < blocks, apart(bytes) else { return false }
-    stage.bytes.copyMemory(from: bytes)
+    guard block < blocks, unsafe apart(bytes) else { return false }
+    // Invariant: both spans are exactly 4,096 bytes and `apart` proved them
+    // disjoint; the stage is pinned for the media's whole life.
+    unsafe stage.bytes.copyMemory(from: bytes)
     return io.transfer(block, physical: stage.physical, count: 4096, read: false) == 4096
   }
 
   public func flush() -> Bool { io.flush() }
 
   public func writeDurable(_ block: UInt64, from bytes: UnsafeRawBufferPointer) -> Bool {
-    guard block < blocks, apart(bytes) else { return false }
-    stage.bytes.copyMemory(from: bytes)
+    guard block < blocks, unsafe apart(bytes) else { return false }
+    // Invariant: both spans are exactly 4,096 bytes and `apart` proved them
+    // disjoint; the stage is pinned for the media's whole life.
+    unsafe stage.bytes.copyMemory(from: bytes)
     return io.transferDurable(block, physical: stage.physical, count: 4096) == 4096
   }
   @discardableResult public func discard(_ first: UInt64, count: UInt64) -> Bool {
