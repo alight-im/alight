@@ -6,17 +6,19 @@ import TarwinDevice
 import TarwinIPC
 
 private final class NVMeModel: NVMeAccess {
-  let q: QTest, base: UInt64, barBytes: UInt64, bias: UInt64
-  init(_ q: QTest, base: UInt64, bytes: UInt64, bias: UInt64) {
+  let q: QTest, base: UInt64, barBytes: UInt64, bias: UInt64, privateBytes: UInt64
+  init(_ q: QTest, base: UInt64, bytes: UInt64, bias: UInt64, privateBytes: UInt64 = 0x6000) {
     self.q = q
     self.base = base
     barBytes = bytes
     self.bias = bias
+    self.privateBytes = privateBytes
   }
   func register(_ offset: UInt64) -> UInt32 { UInt32(q.read("l", base + offset)) }
   func setRegister(_ offset: UInt64, _ value: UInt32) { q.write("l", base + offset, value) }
   private func privateFrame(_ addr: UInt64) -> UInt64 {
-    precondition((bias + 0x100000..<bias + 0x106000).contains(addr) && addr % 4 == 0)
+    precondition(
+      ((bias + 0x100000)..<(bias + 0x100000 + privateBytes)).contains(addr) && addr % 4 == 0)
     return addr - bias
   }
   func load(_ addr: UInt64) -> UInt32 { UInt32(q.read("l", privateFrame(addr))) }
@@ -26,6 +28,159 @@ private final class NVMeModel: NVMeAccess {
   func nowNs() -> UInt64 { DispatchTime.now().uptimeNanoseconds }
   func pause() { _ = q.send("clock_step 1000000") }
 }
+private struct NVMeMqLane {
+  let lba: UInt64, list: UInt64, data: UInt64
+}
+
+private func nvmeMqPattern(_ lane: UInt32) -> Data {
+  let seed = lane == 0 ? 0xa5 : 0x3c
+  return Data((0..<512).map { UInt8(truncatingIfNeeded: ($0 ^ seed) & 255) })
+}
+
+private func nvmeMqHex(_ data: Data) -> String {
+  data.map { String(format: "%02x", $0) }.joined()
+}
+
+/// Publish one request on each hardware queue before polling either. NVMe
+/// queue pairs complete independently, so completion order is not part of the
+/// fixture: each lane must return exactly its own operation through its own
+/// wire queue.
+private func runNVMeMqPhase(
+  _ q: QTest, io: NVMeModel, dev: inout NVMeController, channel: BlockMultiChannel,
+  lanes: [NVMeMqLane], op: BlockOp, firstKey: UInt64
+) throws {
+  var operations: [(lane: UInt32, id: UInt64, key: UInt64)] = []
+  for index in lanes.indices {
+    let lane = UInt32(index)
+    let fixture = lanes[index]
+    let key = firstKey + UInt64(index)
+    if op == .write {
+      _ = q.send("write \(fixture.data) 512 0x" + nvmeMqHex(nvmeMqPattern(lane)))
+    } else {
+      _ = q.send("memset \(fixture.data) 512 0")
+    }
+    q.write("q", fixture.list, fixture.data)
+    q.write("l", fixture.list + 8, 512)
+    q.write("l", fixture.list + 12, 0)
+    let id = try channel.submit(
+      BlockCommand(op: op, lba: fixture.lba, blocks: 1, qos: .interactive, queue: lane),
+      key: key, payload: BlockPayload(list: fixture.list, vectors: 1))
+    var record = RingRecord()
+    try q.require(
+      channel.publish(queue: lane, record: &record) == id,
+      "Scheduler published the wrong NVMe operation on queue \(lane)")
+    try dev.submit(
+      record,
+      allows: { address, bytes, writable in
+        (address == fixture.list && bytes == 16 && !writable)
+          || (address == fixture.data && bytes == 512 && writable == (op == .read))
+      },
+      readVector: { address in
+        guard q.read("l", address + 12) == 0 else { return nil }
+        return BlockDmaVector(address: q.read("q", address), bytes: UInt32(q.read("l", address + 8)))
+      })
+    operations.append((lane: lane, id: id, key: key))
+  }
+
+  var completions: [UInt32: BlockCompletion] = [:]
+  let deadline = ContinuousClock.now + .seconds(3)
+  while completions.count < operations.count {
+    for operation in operations where completions[operation.lane] == nil {
+      if let done = try dev.poll(queue: operation.lane) {
+        try q.require(
+          done.id == operation.id && done.queue == operation.lane,
+          "NVMe completion crossed hardware queues")
+        completions[operation.lane] = done
+      }
+    }
+    try q.require(.now < deadline, "NVMe multi-queue completion timed out")
+    io.pause()
+  }
+
+  for operation in operations {
+    try channel.finish(completions[operation.lane]!, id: operation.id, key: operation.key, bytes: 512) {
+      $0 == operation.id
+    }
+  }
+  if op == .read {
+    for operation in operations {
+      let fixture = lanes[Int(operation.lane)]
+      try q.require(
+        q.send("read \(fixture.data) 512") == "0x" + nvmeMqHex(nvmeMqPattern(operation.lane)),
+        "NVMe queue \(operation.lane) readback bytes differ")
+    }
+  }
+}
+
+func testNVMeMultiQueue(binary: String, disk: URL) throws {
+  do {
+    let q = try QTest(
+      binary: binary, machine: .x64, disk: disk, translated: false, neighbors: false,
+      storage: .nvme)
+    defer { q.close() }
+    guard let node = q.pciNodes.first(where: { $0.device.deviceClass == 0x010802 }),
+      case .pci(0, let bdf) = node.device.location
+    else { throw Failure("No NVM Express function") }
+    let (_, bars, sizes) = try assignTestBars(q, bdf: bdf, identity: UInt32(node.device.identity))
+    let io = NVMeModel(q, base: bars[0], bytes: sizes[0], bias: 0, privateBytes: 0x9000)
+    guard
+      let extra = NVMeIOQueuePages(
+        submission: 0x106000, completion: 0x107000, prpLists: [0x108000]),
+      let pages = NVMePages(
+        adminSubmission: 0x100000, adminCompletion: 0x101000,
+        submission: 0x102000, completion: 0x103000,
+        identify: 0x104000, prpLists: [0x105000], ioQueues: [extra])
+    else { throw Failure("Invalid two-queue NVMe page composition") }
+    var dev = try NVMeController.start(io, pages: pages, depth: 2, epoch: 1) {
+      $0.count == 1 ? $0[0] : nil
+    }
+    try q.require(dev.queueCount == 2, "QEMU did not establish both NVMe I/O queue pairs")
+    let channel = BlockMultiChannel(limits: dev.limits, queueCount: 2)
+    let lanes = [
+      NVMeMqLane(lba: 7, list: 0x143000, data: 0x141000),
+      NVMeMqLane(lba: 9, list: 0x153000, data: 0x151000),
+    ]
+    try runNVMeMqPhase(
+      q, io: io, dev: &dev, channel: channel, lanes: lanes, op: .write, firstKey: 1)
+    try runNVMeMqPhase(
+      q, io: io, dev: &dev, channel: channel, lanes: lanes, op: .read, firstKey: 11)
+
+    // Flush is device-wide but still travels through exactly the hardware
+    // queue its ring record names. Queue zero therefore proves a zero-length
+    // command beside the multi-queue data path and makes the backing-file
+    // check below a durability check rather than a write-cache accident.
+    var flushRecord = RingRecord()
+    let flushID = try channel.submit(
+      BlockCommand(op: .flush, lba: 0, blocks: 0, qos: .interactive, queue: 0),
+      key: 21, payload: BlockPayload())
+    try q.require(
+      channel.publish(queue: 0, record: &flushRecord) == flushID,
+      "Flush did not reach NVMe queue zero's ring")
+    try dev.submit(flushRecord, allows: { _, _, _ in false }, readVector: { _ in nil })
+    let deadline = ContinuousClock.now + .seconds(3)
+    var flushDone: BlockCompletion?
+    while flushDone == nil {
+      flushDone = try dev.poll(queue: 0)
+      try q.require(.now < deadline, "NVMe multi-queue flush timed out")
+      io.pause()
+    }
+    try q.require(
+      flushDone?.queue == 0, "NVMe flush completed on the wrong hardware queue")
+    try channel.finish(flushDone!, id: flushID, key: 21, bytes: 0) { $0 == flushID }
+    try q.require(channel.notifications == 5, "Expected one wake per NVMe multi-queue operation")
+    try dev.shutdown(timeoutNs: 2_000_000_000)
+    try q.require(io.register(28) & 1 == 0, "NVMe still ready after multi-queue shutdown")
+  }
+  var expected = Data(repeating: 0x6c, count: 1 << 20)
+  for lane in 0..<UInt32(2) {
+    let offset = Int(lane == 0 ? 7 : 9) * 512
+    expected.replaceSubrange(offset..<offset + 512, with: nvmeMqPattern(lane))
+  }
+  guard try Data(contentsOf: disk) == expected else {
+    throw Failure("NVMe multi-queue backing disk differs")
+  }
+}
+
 func testNVMe(binary: String, disk: URL, translated: Bool, discard: Bool = false,
               volume: NVMeVolumeScenario? = nil) throws {
   let pattern = (0..<12288).map { UInt8(truncatingIfNeeded: ($0 &* 37) ^ ($0 >> 8)) }
