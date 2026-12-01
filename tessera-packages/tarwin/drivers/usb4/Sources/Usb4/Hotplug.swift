@@ -98,7 +98,8 @@ extension Usb4Enumerator {
 public final class Usb4ConnectionManager {
   public let channel: Usb4ControlChannel
   public let delay: any UsbDelay
-  public let tunneling: Usb4Tunneling
+  public let policy: any Usb4TunnelPolicy
+  public private(set) var tunneling: Usb4Tunneling
   public private(set) var tunnelManager: Usb4TunnelManager
   public private(set) var topology = Usb4Topology()
 
@@ -107,6 +108,7 @@ public final class Usb4ConnectionManager {
   public init(channel: Usb4ControlChannel, delay: any UsbDelay, policy: any Usb4TunnelPolicy) {
     self.channel = channel
     self.delay = delay
+    self.policy = policy
     tunneling = Usb4Tunneling(channel: channel, delay: delay)
     tunnelManager = Usb4TunnelManager(tunneling: tunneling, policy: policy)
   }
@@ -193,6 +195,34 @@ public final class Usb4ConnectionManager {
     }
     guard changed else { return [] }
     return tunnelManager.apply(topology: topology, now: &now)
+  }
+
+  /// Tears down every tunnel in force, in both directions and with every
+  /// adapter write reaching a live router, for a power state that removes
+  /// the host interface's power. The fabric this leaves behind is clean:
+  /// a device router that keeps its own power through the machine's sleep
+  /// holds no enabled entries of the machine's tunnels, so what resume
+  /// reprograms cannot meet stale state.
+  public func tearDownForPowerDown(now: inout UInt64) {
+    tunneling.removeAllTunnels(topology: topology, now: &now)
+  }
+
+  /// Rebuilds the manager's whole fabric state after the host interface
+  /// returns from power loss and re-runs first enumeration and connection.
+  /// Every tunnel record and pending approval is forgotten rather than
+  /// carried: nothing the old fabric programmed survived the power loss on
+  /// the host's side (the teardown before it cleaned the device side), and
+  /// what arrived or left while the machine slept is exactly what the
+  /// fresh enumeration finds. The policy object is the same live object,
+  /// so a device the user approved before sleep is approved again without
+  /// asking.
+  @discardableResult
+  public func restart(now: inout UInt64) -> [Usb4Route] {
+    let fresh = Usb4Tunneling(channel: channel, delay: delay)
+    tunneling = fresh
+    tunnelManager = Usb4TunnelManager(tunneling: fresh, policy: policy)
+    topology = Usb4Topology()
+    return begin(now: &now)
   }
 
   /// Asks again for the tunnels that wait on approval. The driver calls

@@ -283,6 +283,30 @@ public final class Usb4ControlChannel {
     started = true
   }
 
+  /// Forgets every driver-side ring, frame and request fact after the
+  /// interface lost power. The hardware this bookkeeping described is gone:
+  /// no completion will ever arrive for what was on the wire, the frames it
+  /// was using are free again, and the rings start empty when `start`
+  /// programs the powered interface anew. Plug events a synchronous access
+  /// deferred are dropped with the rest: a connection manager resuming from
+  /// power loss re-reads the whole fabric rather than trusting what the old
+  /// fabric last said.
+  public func resetAfterPowerLoss() {
+    pending = [:]
+    pendingOrder = []
+    waiting = []
+    acknowledgements = []
+    deferredPlugEvents = []
+    txSlotsInFlight = [:]
+    freeTxFrames = Array(0..<16)
+    rxFramesPosted = [:]
+    tx.head = 0
+    tx.tail = 0
+    rx.head = 0
+    rx.tail = 0
+    started = false
+  }
+
   /// Stops both control rings and clears their register entries. After this
   /// the DMA memory the channel holds may be released: hardware is no longer
   /// told where any of it is. Requests still unanswered are abandoned with
