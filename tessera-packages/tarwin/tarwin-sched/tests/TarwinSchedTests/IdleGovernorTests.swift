@@ -8,6 +8,8 @@ private final class IdleMachine: SchedulerMachine {
   func saveUserFPForKernel(thread: UInt64) {}
   func restoreUserFPForKernel(thread: UInt64) {}
   func enterIdle() {}
+  func endCPUAccounting(executing: UInt64, charging: UInt64) {}
+  func beginCPUAccounting(executing: UInt64, charging: UInt64) {}
 }
 
 private final class StatefulIdleMachine: SchedulerMachine {
@@ -20,6 +22,8 @@ private final class StatefulIdleMachine: SchedulerMachine {
   func restoreUserFPForKernel(thread: UInt64) {}
   func enterIdle() { plainEntries += 1 }
   func enterIdle(state: Int?) { states.append(state) }
+  func endCPUAccounting(executing: UInt64, charging: UInt64) {}
+  func beginCPUAccounting(executing: UInt64, charging: UInt64) {}
 }
 
 private func idlePolicy(interactive: UInt64 = 20, background: UInt64 = 1_000) -> IdleLatencyPolicy {
@@ -143,6 +147,80 @@ final class IdleGovernorTests: XCTestCase {
     XCTAssertEqual(
       combinedWakeProgramming(
         schedulerSliceEnd: 100, timerWake: .unavailable, at: time),
+      .unavailable)
+  }
+
+  func testCPUTimerCheckpointUsesEarliestContinuousExecutionTime() throws {
+    let clock = try XCTUnwrap(SystemClocks(frequency: 1_000_000_000, counter: 0))
+    let time = try XCTUnwrap(clock.read(counter: 200))
+    XCTAssertEqual(
+      monotonicCheckpointForCPUAccounting(now: 200, consumedCPU: 50, checkpoint: 90), 240)
+    XCTAssertEqual(
+      monotonicCheckpointForCPUAccounting(now: 200, consumedCPU: 90, checkpoint: 90), 200)
+    XCTAssertEqual(
+      monotonicCheckpointForCPUAccounting(
+        now: 200, consumedCPU: 50, checkpoint: 90, concurrentConsumers: 2), 220)
+    XCTAssertEqual(
+      monotonicCheckpointForCPUAccounting(
+        now: 200, consumedCPU: 50, checkpoint: 91, concurrentConsumers: 2), 221)
+    XCTAssertNil(
+      monotonicCheckpointForCPUAccounting(
+        now: 200, consumedCPU: 50, checkpoint: 90, concurrentConsumers: 0))
+    XCTAssertNil(monotonicCheckpointForCPUAccounting(now: .max - 10, consumedCPU: 0, checkpoint: 20))
+
+    XCTAssertEqual(
+      combinedWakeProgramming(
+        schedulerSliceEnd: 400, timerWake: .none, at: time,
+        cpuTimeConsumed: 50, cpuAccountingCheckpoint: 90),
+      .atMonotonic(240))
+    XCTAssertEqual(
+      combinedWakeProgramming(
+        schedulerSliceEnd: 400, timerWake: .none, at: time,
+        cpuTimeConsumed: 50, cpuAccountingCheckpoint: 90, concurrentCPUTimeConsumers: 2),
+      .atMonotonic(220))
+    XCTAssertEqual(
+      combinedWakeProgramming(
+        schedulerSliceEnd: 200, timerWake: .none, at: time,
+        cpuTimeConsumed: 50, cpuAccountingCheckpoint: 90),
+      .atMonotonic(200))
+    // With no executing consumer the CPU clock is stopped. No architectural
+    // wake is useful; the transition that starts a consumer recomputes it.
+    XCTAssertEqual(
+      combinedWakeProgramming(
+        schedulerSliceEnd: nil, timerWake: .none, at: time,
+        cpuTimeConsumed: 50, cpuAccountingCheckpoint: 90, concurrentCPUTimeConsumers: 0),
+      .none)
+    XCTAssertEqual(
+      combinedWakeProgramming(
+        schedulerSliceEnd: 200, timerWake: .none, at: time,
+        cpuTimeConsumed: 50, cpuAccountingCheckpoint: 90, concurrentCPUTimeConsumers: 0),
+      .atMonotonic(200))
+    XCTAssertEqual(
+      combinedWakeProgramming(
+        schedulerSliceEnd: nil, timerWake: .none, at: time,
+        cpuTimeConsumed: nil, cpuAccountingCheckpoint: 90),
+      .unavailable)
+    XCTAssertEqual(
+      combinedWakeProgramming(
+        schedulerSliceEnd: nil, timerWake: .none, at: time,
+        cpuTimeConsumed: nil, cpuAccountingCheckpoint: nil),
+      .none)
+    XCTAssertEqual(
+      combinedWakeProgramming(
+        schedulerSliceEnd: nil, timerWake: .none, at: time,
+        processCPUAccounting: ProcessCPUAccountingSample(nanoseconds: 50, activeConsumers: 2),
+        cpuAccountingCheckpoint: 90),
+      .atMonotonic(220))
+    XCTAssertEqual(
+      combinedWakeProgramming(
+        schedulerSliceEnd: nil, timerWake: .none, at: time,
+        processCPUAccounting: ProcessCPUAccountingSample(nanoseconds: 50, activeConsumers: 0),
+        cpuAccountingCheckpoint: 90),
+      .none)
+    XCTAssertEqual(
+      combinedWakeProgramming(
+        schedulerSliceEnd: nil, timerWake: .none, at: time,
+        processCPUAccounting: nil, cpuAccountingCheckpoint: 90),
       .unavailable)
   }
 

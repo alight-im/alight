@@ -1,5 +1,7 @@
-/// One lifetime per thread KOID. These clocks measure the executing thread,
-/// not the scheduling context that donated its budget.
+/// One lifetime per thread KOID. These clocks measure the accounting subject
+/// presented by the scheduler switch boundary. That subject is normally the
+/// executing thread; during synchronous-IPC donation it is the caller whose
+/// scheduling context is paying for the server execution.
 public struct ThreadCPUTime: ~Copyable {
   public let id, process: UInt64
   fileprivate var completed: UInt64 = 0
@@ -22,6 +24,21 @@ public struct CPUTimeLane {
 public struct CPUTimeRun {
   fileprivate let process, thread, epoch: UInt64
   fileprivate let cpu: Int
+}
+
+/// One consistent snapshot of a process CPU clock and the number of lanes
+/// presently consuming it. Timer programming needs both facts from the same
+/// scan: converting a ProcessCpu checkpoint as if one thread were running
+/// while several are executing would program the architectural comparator
+/// after the process clock has already crossed the checkpoint.
+public struct ProcessCPUAccountingSample: Equatable, Sendable {
+  public let nanoseconds: UInt64
+  public let activeConsumers: UInt64
+
+  public init(nanoseconds: UInt64, activeConsumers: UInt64) {
+    self.nanoseconds = nanoseconds
+    self.activeConsumers = activeConsumers
+  }
 }
 
 /// Scheduler serializes each transition and snapshot. All counters have the
@@ -88,14 +105,32 @@ public struct ProcessCPUTime: ~Copyable {
   }
 
   public func processNanoseconds(sample: (Int) -> UInt64?) -> UInt64? {
+    processAccounting(sample: sample)?.nanoseconds
+  }
+
+  /// Snapshot process consumption and consumer concurrency under the same
+  /// scheduler serialization. Inactive lanes neither sample their counters
+  /// nor count as consumers. Every per-lane live sample must be nondecreasing;
+  /// any backwards sample or unrepresentable sum invalidates the whole result
+  /// rather than producing a partially ordered clock.
+  public func processAccounting(sample: (Int) -> UInt64?) -> ProcessCPUAccountingSample? {
     var total: UInt64 = 0
+    var active: UInt64 = 0
     for cpu in lanes.indices {
-      guard let live = delta(on: cpu, sample: sample), live <= .max - total else { return nil }
+      var live: UInt64 = 0
+      if lanes[cpu].thread != 0 {
+        guard let now = sample(cpu), now >= lanes[cpu].sample else { return nil }
+        live = now - lanes[cpu].sample
+        active += 1
+      }
+      guard live <= .max - total else { return nil }
       total += live
       guard lanes[cpu].completed <= .max - total else { return nil }
       total += lanes[cpu].completed
     }
-    return ns(total)
+    guard let nanoseconds = ns(total) else { return nil }
+    return ProcessCPUAccountingSample(
+      nanoseconds: nanoseconds, activeConsumers: active)
   }
 
   private func ns(_ ticks: UInt64) -> UInt64? {

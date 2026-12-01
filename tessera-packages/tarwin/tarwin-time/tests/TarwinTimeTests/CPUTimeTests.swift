@@ -12,7 +12,10 @@ import Testing
     #expect(p.begin(&a, on: 0, counter: 2) == nil)
     #expect(p.begin(&other, on: 1, counter: 101) == nil)
     #expect(p.processNanoseconds(sample: { $0 == 1 ? 101 : 4 }) == 1_000_000_000)
+    #expect(p.processAccounting(sample: { $0 == 1 ? 101 : 4 }) == ProcessCPUAccountingSample(
+      nanoseconds: 1_000_000_000, activeConsumers: 2))
     #expect(p.processNanoseconds(sample: { $0 == 1 ? nil : 4 }) == nil)
+    #expect(p.processAccounting(sample: { $0 == 1 ? nil : 4 }) == nil)
     #expect(p.threadNanoseconds(a, sample: { _ in 99 }) == nil)
     #expect(p.threadNanoseconds(b, sample: { _ in 4 }) == 666_666_666)
     #expect(p.end(runA, thread: &a, counter: 99) == false)
@@ -20,6 +23,8 @@ import Testing
     #expect(p.end(runB, thread: &b, counter: 4) == true)
     #expect(p.end(runA, thread: &a, counter: 101) == true)
     #expect(p.processNanoseconds(sample: { _ in Issue.record(); return nil }) == 1_000_000_000)
+    #expect(p.processAccounting(sample: { _ in Issue.record(); return nil }) == ProcessCPUAccountingSample(
+      nanoseconds: 1_000_000_000, activeConsumers: 0))
     #expect(p.begin(&a, on: 0, counter: 3) == nil)
     guard let migrated = p.begin(&a, on: 0, counter: 5) else { Issue.record(); return }
     #expect(p.end(runA, thread: &a, counter: 102) == false)

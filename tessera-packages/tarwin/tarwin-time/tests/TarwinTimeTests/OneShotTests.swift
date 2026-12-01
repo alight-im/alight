@@ -99,8 +99,10 @@ private func withTimers(
       let armed = queue.arm(deadline: start, at: now, tolerance: q, slack: .max, cookie: 3)
       let key = try #require(armed)
       #expect(queue.nextWake(clock: clock, counter: 0, preparingSleep: false) == .atBoot(start + limit))
-      #expect(queue.nextWake(clock: clock, counter: 0, preparingSleep: true) == .unavailable)
-      #expect(queue.nextWake(clock: clock, counter: start, preparingSleep: true) == .atBoot(start))
+      // Monotonic stops with the system, so sleep cannot make this timer
+      // cross its deadline. It neither blocks sleep nor programs a wake.
+      #expect(queue.nextWake(clock: clock, counter: 0, preparingSleep: true) == .none)
+      #expect(queue.nextWake(clock: clock, counter: start, preparingSleep: true) == .none)
       try withTimers(.boot, id: 2) { other in
         _ = other.arm(deadline: 1, at: now, tolerance: .strict, cookie: 3)
         #expect(other.cancel(key) == false)
@@ -155,6 +157,89 @@ private func withTimers(
     let stepped = try #require(clock.read(counter: 110))
     #expect(queue.takeDue(at: stepped) == 99)
     #expect(queue.takeDue(at: stepped) == nil)
+  }
+}
+
+@Test func monotonicTimersDoNotProgramSystemSleepWake() throws {
+  let clock = try #require(SystemClocks(frequency: 1_000_000_000, counter: 0))
+  let now = try #require(clock.read(counter: 0))
+  try withTimers(.monotonic, wake: true, count: 1) { queue in
+    #expect(queue.arm(deadline: 1_000, at: now, tolerance: .strict, cookie: 77) != nil)
+    #expect(queue.nextWake(clock: clock, counter: 0, preparingSleep: false) == .atBoot(1_000))
+    // While awake the per-CPU comparator still uses the Monotonic deadline.
+    // Sleep itself must not be refused or awakened for that deadline because
+    // the Monotonic clock stops for exactly the same interval.
+    #expect(queue.nextWake(clock: clock, counter: 0, preparingSleep: true) == .none)
+    #expect(queue.nextWake(clock: clock, counter: 1_100, preparingSleep: true) == .none)
+  }
+
+  try withTimers(.boot, wake: true, count: 1) { queue in
+    #expect(queue.arm(deadline: 1_000, at: now, tolerance: .strict, cookie: 88) != nil)
+    #expect(queue.nextWake(clock: clock, counter: 0, preparingSleep: true) == .atBoot(1_000))
+  }
+}
+
+@Test func cpuClockTimersConsumeOnlyMeasuredCPUtime() throws {
+  let clock = try #require(SystemClocks(frequency: 1_000_000_000, counter: 0))
+  let system = try #require(clock.read(counter: 0))
+  try withTimers(.threadCpu, count: 4) { queue in
+    #expect(queue.arm(
+      deadline: 10, at: system, tolerance: .strict, cookie: 99) == nil)
+    let start = system.withCPUTime(thread: 100)
+    let first = queue.arm(
+      deadline: 250, at: start, tolerance: .standard, slack: 100, cookie: 11)
+    let second = queue.arm(
+      deadline: 300, at: start, tolerance: .standard, slack: 25, cookie: 22)
+    #expect(first != nil && second != nil)
+    // The earliest closing window is the second timer's 325; delivering then
+    // also covers the first timer's 250...350 window.
+    #expect(queue.nextCPUAccountingCheckpoint(at: start) == 325)
+
+    let wallOnly = SystemTime(monotonic: 60_000_000_000, boot: 60_000_000_000, utc: nil)
+    #expect(queue.takeDue(at: wallOnly) == nil)
+    let before = system.withCPUTime(thread: 249)
+    #expect(queue.takeDue(at: before) == nil)
+    #expect(queue.nextCPUAccountingCheckpoint(at: before) == 325)
+    #expect(queue.takeDue(at: system.withCPUTime(thread: 250)) == 11)
+    #expect(queue.takeDue(at: system.withCPUTime(thread: 299)) == nil)
+    #expect(queue.takeDue(at: system.withCPUTime(thread: 300)) == 22)
+    #expect(queue.nextCPUAccountingCheckpoint(at: system.withCPUTime(thread: 300)) == nil)
+  }
+
+  try withTimers(.processCpu, wake: true, count: 1) { queue in
+    let start = system.withCPUTime(process: 500)
+    #expect(queue.arm(deadline: 800, at: start, tolerance: .strict, cookie: 33) != nil)
+    #expect(queue.nextWake(clock: clock, counter: 0, preparingSleep: true) == .none)
+    #expect(queue.takeDue(at: system.withCPUTime(process: 799)) == nil)
+    #expect(queue.takeDue(at: system.withCPUTime(process: 800)) == 33)
+  }
+
+  try withTimers(.threadCpu, wake: true, count: 1) { queue in
+    let start = system.withCPUTime(thread: 500)
+    #expect(queue.arm(deadline: 500, at: start, tolerance: .strict, cookie: 44) != nil)
+    #expect(queue.nextWake(clock: clock, counter: 0, preparingSleep: true) == .none)
+  }
+}
+
+@Test func processCPUTimerUsesProcessAccountingClock() throws {
+  let clock = try #require(SystemClocks(frequency: 1_000_000_000, counter: 0))
+  let system = try #require(clock.read(counter: 0))
+  var laneStorage = [CPUTimeLane()]
+  try laneStorage.withUnsafeMutableBufferPointer { lanes in
+    guard var processClock = ProcessCPUTime(id: 7, frequency: 1_000_000_000, lanes: lanes),
+      var thread = ThreadCPUTime(id: 71, process: 7)
+    else { Issue.record("CPU clock refused"); return }
+    let run = try #require(processClock.begin(&thread, on: 0, counter: 1_000))
+    #expect(processClock.end(run, thread: &thread, counter: 1_250))
+    let consumed = try #require(processClock.processNanoseconds { cpu in
+      cpu == 0 ? 1_250 : nil
+    })
+    #expect(consumed == 250)
+    try withTimers(.processCpu, count: 1) { queue in
+      let sample = system.withCPUTime(process: consumed)
+      #expect(queue.arm(deadline: 250, at: sample, tolerance: .strict, cookie: 55) != nil)
+      #expect(queue.takeDue(at: sample) == 55)
+    }
   }
 }
 
