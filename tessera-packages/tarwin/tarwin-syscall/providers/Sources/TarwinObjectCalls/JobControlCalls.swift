@@ -52,7 +52,12 @@ private struct JobPolicyWire {
     cpuShare = UInt32(truncatingIfNeeded: words[3])
     maxQos = UInt32(truncatingIfNeeded: words[3] >> 32)
     let flags = UInt32(truncatingIfNeeded: words[4])
-    guard flags & ~7 == 0 else { return nil }
+    // Every reserved wire field must be zero. A nonzero reserved field may
+    // acquire meaning in a later train; accepting it here would silently
+    // enforce a different policy than the caller requested.
+    guard flags & ~7 == 0, words[1] >> 32 == 0, words[4] >> 32 == 0,
+      words[5] == 0, words[6] == 0, words[7] == 0
+    else { return nil }
     denials = flags
     guard maxQos <= 5, handlesPerProcess <= HandleLayout.maximumSlots else { return nil }
   }
