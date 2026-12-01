@@ -372,6 +372,13 @@ private func blankCompositionPublication(_ count: Int) -> [PublishedCPU] {
   guard case .success = composition.admitBootEntropy() else {
     Issue.record("boot entropy admission refused"); return
   }
+  // Kernel randomness consumes the seed before it can draw the allocator
+  // range. The later heap transition therefore relies on admission
+  // evidence, not on the composition retaining the machine secret.
+  guard case .success = composition.takeBootEntropySeed() else {
+    Issue.record("boot entropy handout refused"); return
+  }
+  #expect(composition.bootEntropyAdmitted && !composition.bootEntropySeedHeld)
   guard case .success(let layout) = composition.establishHeap(
     allocatorRangeBase: 0xffff_8000_0000_0000, allocatorRangeLength: 64 << 20, pageSize: 4096)
   else { Issue.record("heap establishment refused"); return }
@@ -565,14 +572,9 @@ private func blankCompositionPublication(_ count: Int) -> [PublishedCPU] {
   if case .failure(let exact) = composition.admitBootEntropy() { beforeHandoff = exact }
   #expect(beforeHandoff == .ordering(.handoffNotAdmitted))
   try #require(admitComposition(fixture, into: &composition) == nil)
-  var admitted: BootEntropySeed?
-  if case .success(let seed) = composition.admitBootEntropy() { admitted = seed }
-  #expect(
-    admitted
-      == BootEntropySeed(
-        entropy0: 0x9e37_79b9_7f4a_7c15, entropy1: 0, entropy2: 0,
-        entropy3: 0x243f_6a88_85a3_08d3, entropy4: 0, entropy5: 0, entropy6: 0, entropy7: 0)
-      && composition.bootEntropy == admitted)
+  var admitted = false
+  if case .success = composition.admitBootEntropy() { admitted = true }
+  #expect(admitted && composition.bootEntropyAdmitted && composition.bootEntropySeedHeld)
   var repeated: EarlyBootCompositionFailure?
   if case .failure(let exact) = composition.admitBootEntropy() { repeated = exact }
   #expect(repeated == .bootEntropyAlreadyAdmitted)
@@ -589,7 +591,7 @@ private func blankCompositionPublication(_ count: Int) -> [PublishedCPU] {
   try #require(admitComposition(fixture, into: &composition) == nil)
   var failure: EarlyBootCompositionFailure?
   if case .failure(let exact) = composition.admitBootEntropy() { failure = exact }
-  #expect(failure == .zeroBootEntropy && composition.bootEntropy == nil)
+  #expect(failure == .zeroBootEntropy && !composition.bootEntropyAdmitted)
 }
 
 @Test func theSeedHandoutIsExactOnceForOneConsumer() throws {
@@ -599,15 +601,22 @@ private func blankCompositionPublication(_ count: Int) -> [PublishedCPU] {
   if case .failure(let exact) = composition.takeBootEntropySeed() { beforeAdmission = exact }
   #expect(beforeAdmission == .bootEntropyNotAdmitted)
   try #require(admitComposition(fixture, into: &composition) == nil)
-  guard case .success(let admitted) = composition.admitBootEntropy() else {
+  guard case .success = composition.admitBootEntropy() else {
     Issue.record("boot entropy admission refused"); return
   }
   var taken: BootEntropySeed?
   if case .success(let seed) = composition.takeBootEntropySeed() { taken = seed }
-  #expect(taken == admitted)
+  #expect(
+    taken
+      == BootEntropySeed(
+        entropy0: 0x9e37_79b9_7f4a_7c15, entropy1: 0, entropy2: 0,
+        entropy3: 0x243f_6a88_85a3_08d3, entropy4: 0, entropy5: 0, entropy6: 0, entropy7: 0)
+      && composition.bootEntropyAdmitted && !composition.bootEntropySeedHeld)
   var second: EarlyBootCompositionFailure?
   if case .failure(let exact) = composition.takeBootEntropySeed() { second = exact }
-  #expect(second == .bootSeedAlreadyTaken)
+  var repeatedAdmission: EarlyBootCompositionFailure?
+  if case .failure(let exact) = composition.admitBootEntropy() { repeatedAdmission = exact }
+  #expect(second == .bootSeedAlreadyTaken && repeatedAdmission == .bootEntropyAlreadyAdmitted)
 }
 
 @Test func compositionHandoffAdmissionCarriesFirmwareBackingEvidence() {
