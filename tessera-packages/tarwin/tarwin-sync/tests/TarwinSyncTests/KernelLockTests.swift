@@ -30,6 +30,7 @@ final class KernelLockTests: XCTestCase {
     XCTAssertTrue(order.exit(thread: 0, class: 1))
     XCTAssertTrue(order.exit(thread: 0, class: 0))
     XCTAssertEqual(order.heldDepth(thread: 0), 0)
+    XCTAssertEqual(TarwinSyncDiagnostic.lockOrderCycle, "TARWIN-P0004")
   }
 
   private func withMutex(_ body: (borrowing KernelMutex) -> Void) {
@@ -496,6 +497,63 @@ final class KernelLockTests: XCTestCase {
       XCTAssertTrue(queue.finish(timeoutTicket, reason: .timeout, change: change))
       XCTAssertFalse(queue.finish(timeoutTicket, reason: .timeout, change: change))
       XCTAssertTrue(ready.contains { $0.slot == 0 && $0.reason == .timeout })
+    }
+  }
+
+  func testObjectWakeSelectsMatchingSignalMasksInArmingOrder() {
+    let objectKey = WaitAddress(frame: 17, offset: 0)
+    withAddressQueue { queue in
+      var ready: [Int] = []
+      let change: (AddressChange) -> Void = { event in
+        if case .ready(let ticket, _, _, _) = event { ready.append(ticket.slot) }
+      }
+      for (slot, mask) in [(0, UInt32(0x8)), (1, UInt32(0x2)), (2, UInt32(0xa))] {
+        guard case .blocked = queue.armObject(
+          slot: slot, key: objectKey, objectMask: mask, deadline: .max,
+          load: { 0 }, now: { 0 }, change: change)
+        else { return XCTFail("object waiter \(slot) did not block") }
+      }
+
+      XCTAssertEqual(queue.wakeObject(objectKey, signals: 0x4, change: change), 0)
+      XCTAssertEqual(ready, [])
+      XCTAssertEqual(queue.wakeObject(objectKey, signals: 0x2, change: change), 2)
+      XCTAssertEqual(ready, [1, 2])
+
+      guard case .blocked(let ticket) = queue.armObject(
+        slot: 1, key: objectKey, objectMask: 0x8, deadline: .max,
+        load: { 0 }, now: { 0 }, change: change)
+      else { return XCTFail("rearmed object waiter did not block") }
+      XCTAssertEqual(queue.wakeObject(objectKey, signals: 0x8, change: change), 2)
+      XCTAssertEqual(ready, [1, 2, 0, 1])
+      XCTAssertFalse(queue.finish(ticket, reason: .timeout, change: change))
+    }
+  }
+
+  func testObjectArmIsLevelTriggeredAcrossSignalChanges() {
+    let objectKey = WaitAddress(frame: 19, offset: 0)
+    withAddressQueue { queue in
+      var word: UInt64 = 0x2
+      let change: (AddressChange) -> Void = { _ in }
+      guard case .blocked(let ticket) = queue.armObject(
+        slot: 0, key: objectKey, objectMask: 0x4, deadline: .max,
+        load: { word }, now: { 0 }, change: change)
+      else { return XCTFail("unmatched object signals did not queue") }
+      XCTAssertEqual(queue.wakeObject(objectKey, signals: 0x2, change: change), 0)
+      XCTAssertTrue(queue.finish(ticket, reason: .cancelled, change: change))
+
+      word = 0x6
+      switch queue.armObject(
+        slot: 0, key: objectKey, objectMask: 0x4, deadline: .max,
+        load: { word }, now: { 0 }, change: change)
+      {
+      case .ready(let signals): XCTAssertEqual(signals, 0x6)
+      default: XCTFail("matching level did not complete immediately")
+      }
+      XCTAssertEqual(
+        queue.armObject(
+          slot: 0, key: objectKey, objectMask: 0, deadline: .max,
+          load: { word }, now: { 0 }, change: change),
+        .invalidArgument)
     }
   }
 

@@ -433,6 +433,36 @@ final class ProviderTests: XCTestCase {
     XCTAssertEqual(synchronous.code, 0)
     XCTAssertEqual(c.parked, 2)
   }
+  func testObjectWaitWakeUsesEachWaitersSignalMask() {
+    let c = QueueContext()
+    let calls = ObjectWaitCalls(context: c)
+    c.value = 0
+    let first = [UInt64(7), 8, 100].withUnsafeBufferPointer {
+      calls.begin(number: TarwinCall.objectWait, words: $0)
+    }
+    guard case .blocked(let firstTicket) = first else { return XCTFail() }
+    c.threadSlot = 1
+    let second = [UInt64(7), 2, 100].withUnsafeBufferPointer {
+      calls.begin(number: TarwinCall.objectWait, words: $0)
+    }
+    guard case .blocked(let secondTicket) = second else { return XCTFail() }
+
+    _ = c.object.pointee.updateSignals(clear: .max, set: 4)
+    XCTAssertEqual(wakeObjectWaiters(
+      c.objectWaits, object: UnsafePointer(c.object), change: { c.change($0, deadline: .max) }), 0)
+    XCTAssertEqual(c.completed.count, 0)
+
+    _ = c.object.pointee.updateSignals(clear: .max, set: 2)
+    XCTAssertEqual(wakeObjectWaiters(
+      c.objectWaits, object: UnsafePointer(c.object), change: { c.change($0, deadline: .max) }), 1)
+    XCTAssertEqual(c.completed.map(\.0), [secondTicket])
+
+    _ = c.object.pointee.updateSignals(clear: .max, set: 8)
+    XCTAssertEqual(wakeObjectWaiters(
+      c.objectWaits, object: UnsafePointer(c.object), change: { c.change($0, deadline: .max) }), 1)
+    XCTAssertEqual(c.completed.map(\.0), [secondTicket, firstTicket])
+  }
+
   func testTimeReadAndInvalidOrUnavailableClock() {
     struct Clock: TimeCallClock {
       func read(clock: UInt32) -> UInt64? { clock == 2 ? nil : 42 + UInt64(clock) }

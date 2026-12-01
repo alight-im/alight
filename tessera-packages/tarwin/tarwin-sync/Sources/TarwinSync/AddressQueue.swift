@@ -24,6 +24,7 @@ public struct AddressSleeper: ~Copyable {
   fileprivate var serial: UInt64 = 0
   fileprivate var key = WaitAddress(frame: 0, offset: 0)
   fileprivate var owner: UInt64 = 0
+  fileprivate var objectMask: UInt32 = 0
   fileprivate var prev = -1, next = -1
   public init() {}
 }
@@ -36,6 +37,11 @@ public struct SleepTicket: Equatable, Sendable {
 public enum WaitEnd { case woken, timeout, cancelled }
 public enum ArmResult {
   case blocked(SleepTicket)
+  case invalidArgument, badState, timeout, fault
+}
+public enum ObjectArmResult: Equatable {
+  case blocked(SleepTicket)
+  case ready(UInt32)
   case invalidArgument, badState, timeout, fault
 }
 public enum AddressChange {
@@ -119,8 +125,47 @@ public struct AddressQueue: ~Copyable {
     let ticket = SleepTicket(slot: slot, serial: sleepers[slot].serial)
     sleepers[slot].key = key
     sleepers[slot].owner = owner
+    sleepers[slot].objectMask = 0
     append(slot, b)
     change(.block(ticket, key: key, owner: owner))
+    return .blocked(ticket)
+  }
+
+  /// Arm a level-triggered synchronous object wait. Unlike Sync.wait there is
+  /// no expected word to match: any signal change is valid queueing behavior.
+  /// If a matching bit is already asserted when the bucket lock is taken, the
+  /// wait completes immediately rather than failing as a stale snapshot.
+  public func armObject(
+    slot: Int, key: WaitAddress, objectMask: UInt32,
+    deadline: UInt64, load: () -> UInt64?,
+    now: () -> UInt64, change: (AddressChange) -> Void
+  ) -> ObjectArmResult {
+    guard sleepers.indices.contains(slot), key.valid(pageBytes, 4), objectMask != 0
+    else { return .invalidArgument }
+    let b = bucket(key)
+    buckets[b].acquire()
+    defer { buckets[b].release() }
+    guard let word = load() else { return .fault }
+    let signals = UInt32(truncatingIfNeeded: word)
+    if signals & objectMask != 0 { return .ready(signals) }
+    guard deadline == .max || now() < deadline else { return .timeout }
+    guard
+      sleepers[slot].bucket.compareExchange(
+        expected: -1, desired: b,
+        ordering: .acquiringAndReleasing
+      ).exchanged
+    else { return .badState }
+    guard sleepers[slot].serial != .max else {
+      sleepers[slot].bucket.store(-1, ordering: .releasing)
+      return .badState
+    }
+    sleepers[slot].serial += 1
+    let ticket = SleepTicket(slot: slot, serial: sleepers[slot].serial)
+    sleepers[slot].key = key
+    sleepers[slot].owner = 0
+    sleepers[slot].objectMask = objectMask
+    append(slot, b)
+    change(.block(ticket, key: key, owner: 0))
     return .blocked(ticket)
   }
 
@@ -128,6 +173,7 @@ public struct AddressQueue: ~Copyable {
     let ticket = SleepTicket(slot: slot, serial: sleepers[slot].serial)
     unlink(slot, b)
     change(.ready(ticket, from: sleepers[slot].key, owner: sleepers[slot].owner, reason: reason))
+    sleepers[slot].objectMask = 0
     sleepers[slot].bucket.store(-1, ordering: .releasing)
   }
 
@@ -157,6 +203,31 @@ public struct AddressQueue: ~Copyable {
     buckets[b].acquire()
     defer { buckets[b].release() }
     return wakeLocked(key, b, count, change)
+  }
+
+  /// Wake every synchronous object waiter whose armed mask intersects the
+  /// object's new signal word. Object waits are level-triggered and do not
+  /// share Sync.wait's permission to complete spuriously, so a change in an
+  /// unrelated signal bit must leave their tickets queued. Iteration follows
+  /// the bucket's FIFO list, which is the objects' arming order.
+  public func wakeObject(
+    _ key: WaitAddress, signals: UInt32, change: (AddressChange) -> Void
+  ) -> UInt32? {
+    guard key.valid(pageBytes, 4) else { return nil }
+    let b = bucket(key)
+    buckets[b].acquire()
+    defer { buckets[b].release() }
+    var i = buckets[b].first
+    var woken: UInt32 = 0
+    while i >= 0 {
+      let next = sleepers[i].next
+      if sleepers[i].key.same(key), sleepers[i].objectMask & signals != 0 {
+        ready(i, b, .woken, change)
+        woken += 1
+      }
+      i = next
+    }
+    return woken
   }
 
   private func wakeLocked(
