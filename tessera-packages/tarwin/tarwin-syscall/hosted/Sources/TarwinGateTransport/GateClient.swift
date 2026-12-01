@@ -3,7 +3,9 @@ import TarwinHostedGate
 
 public enum GateClient {
   /// Uses the calling thread's exclusive receive port and a stack buffer.
-  /// A timed-out call invalidates that receive port for subsequent calls.
+  /// When the receive fails after the request was sent, the kernel's answer
+  /// is still owed to that port: it must never serve a subsequent call.
+  /// `GateReplyPort` is the per-thread owner that enforces the rule.
   public static func call(
     _ request: GateRequest, on gate: mach_port_t, replyPort: mach_port_t,
     timeout: mach_msg_timeout_t? = nil
