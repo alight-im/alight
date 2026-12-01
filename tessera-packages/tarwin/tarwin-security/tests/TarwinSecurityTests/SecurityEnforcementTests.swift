@@ -25,6 +25,7 @@ final class SecurityEnforcementTests: XCTestCase {
     XCTAssertTrue(arm!.contains(.heapTypeIsolation))
     XCTAssertTrue(arm!.contains(.heapZeroInitialization))
     XCTAssertTrue(arm!.contains(.stackProtector))
+    XCTAssertTrue(arm!.contains(.addressRandomization))
     XCTAssertFalse(arm!.contains(.heapQuarantine))
     XCTAssertFalse(arm!.contains(.memoryTagging))
 
@@ -68,6 +69,16 @@ final class SecurityEnforcementTests: XCTestCase {
           ready,
           CpuHardeningState(features: armFeatures.subtracting(.psci11), active: required),
         ]))
+  }
+
+  func testAddressRandomizationRequiresEveryIndependentSurface() {
+    XCTAssertTrue(kernelAddressRandomizationComplete(.complete))
+    for bit in [
+      KernelRandomizationSurfaces.kernelVirtualBase,
+      .kernelPhysicalPlacement, .directMap, .allocatorRegions, .perCpuAreas,
+    ] {
+      XCTAssertFalse(kernelAddressRandomizationComplete(.complete.subtracting(bit)))
+    }
   }
 
   func testNoProcessHardeningExceptionExists() {

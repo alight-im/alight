@@ -9,12 +9,20 @@ let package = Package(
     .executable(name: "inspect-unsigned", targets: ["InspectUnsigned"]),
     .executable(name: "sign-fixture", targets: ["SignFixture"]),
   ],
+  dependencies: [.package(path: "../tarwin-security")],
   targets: [
-    .target(name: "TarwinLoader"),
+    .target(
+      name: "TarwinLoader",
+      dependencies: [.product(name: "TarwinSecurity", package: "tarwin-security")]),
     .executableTarget(name: "SignFixture", dependencies: ["TarwinLoader"]),
     .executableTarget(
       name: "InspectUnsigned", dependencies: ["TarwinLoader"], path: "tests/InspectUnsigned"),
     .testTarget(
-      name: "TarwinLoaderTests", dependencies: ["TarwinLoader"], path: "tests/TarwinLoaderTests",
+      name: "TarwinLoaderTests",
+      dependencies: [
+        "TarwinLoader",
+        .product(name: "TarwinSecurity", package: "tarwin-security"),
+      ],
+      path: "tests/TarwinLoaderTests",
       resources: [.copy("Fixtures")]),
   ])

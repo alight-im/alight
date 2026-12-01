@@ -33,6 +33,7 @@ public struct BootstrapCPU: ~Copyable {
     var reservation: UInt64 = 0
     var deadlineArmed = false
     var userReturnStopped = false
+    var extendedVectorMask: UInt8 = 0
   }
   private var slots = InlineArray<64, Slot>(repeating: Slot())
   private var clocks = InlineArray<7, UInt64>(repeating: 0)
@@ -505,6 +506,33 @@ public struct BootstrapCPU: ~Copyable {
     return slots[i].totalService
   }
 
+  /// Record a lazy extended-vector first-use trap for the architectural
+  /// thread live on this CPU. Returns true exactly when this trap must enable
+  /// the unit, false when the unit is already in the thread's switch mask,
+  /// and nil when the named thread is not the running machine thread. During
+  /// synchronous-IPC donation the machine thread is the server even though
+  /// the caller's scheduling context is executing, and this correctly records
+  /// the state on the server.
+  public mutating func noteExtendedVectorFirstUse(
+    _ unit: ExtendedVectorUnit, thread: UInt64, now: UInt64
+  ) -> Bool? {
+    guard account(now), thread != 0, running == thread,
+      let i = find(thread), slots[i].state != .free
+    else { return nil }
+    let bit = unit.bit
+    if slots[i].extendedVectorMask & bit != 0 { return false }
+    slots[i].extendedVectorMask |= bit
+    return true
+  }
+
+  /// The lazy extended-unit mask that must travel with this thread's machine
+  /// frame and limit what every context switch saves for it. Ordinary
+  /// floating-point/vector state remains eager and is not represented here.
+  public mutating func extendedVectorSaveMask(of id: UInt64) -> UInt8? {
+    guard let i = find(id), slots[i].state != .free else { return nil }
+    return slots[i].extendedVectorMask
+  }
+
   /// Preflight under the same scheduler lock and timestamp as reclassify.
   public mutating func canReclassify(_ id: UInt64, qos: UInt8, now: UInt64) -> Bool {
     now >= last && find(id) != nil && (SchedClass.background...SchedClass.interactive).contains(qos)
@@ -840,6 +868,7 @@ extension BootstrapCPU {
     fileprivate let reservation: UInt64
     fileprivate let deadlineArmed: Bool
     fileprivate let userReturnStopped: Bool
+    fileprivate let extendedVectorMask: UInt8
 
     /// Whether importing this migration makes the thread runnable. Sleeping
     /// and suspended transfers never dispatch by themselves.
@@ -865,6 +894,12 @@ extension BootstrapCPU {
     /// job cannot accidentally release the thread on the wrong CPU or drop
     /// the stop bit during migration.
     public var isStoppedAtUserReturn: Bool { userReturnStopped }
+
+    /// Lazy SVE/SME/AMX units ever used by the thread. Section 12.10 makes
+    /// this exact mask part of migration: the destination machine-frame owner
+    /// saves and restores only these units, never the units the thread has
+    /// not used and never a mask dropped by queue migration.
+    public var extendedVectorSaveMask: UInt8 { extendedVectorMask }
   }
 
   private static func migrationClass(
@@ -885,6 +920,7 @@ extension BootstrapCPU {
       || (SchedClass.background...SchedClass.interactive).contains(migration.inheritedQos),
       migration.workIntervalQos == 0 || migration.workIntervalQos == SchedClass.interactive,
       (1...32).contains(migration.weight), migration.slice != 0,
+      (migration.extendedVectorMask & ~UInt8(0b111)) == 0,
       migration.state != .ready || migration.virtualLength != 0,
       migration.virtualBehind == 0 || migration.virtualAhead == 0
     else { return false }
@@ -957,7 +993,8 @@ extension BootstrapCPU {
       periodService: slots[i].periodService,
       reservation: slots[i].reservation,
       deadlineArmed: slots[i].deadlineArmed,
-      userReturnStopped: slots[i].userReturnStopped)
+      userReturnStopped: slots[i].userReturnStopped,
+      extendedVectorMask: slots[i].extendedVectorMask)
   }
 
   private mutating func matches(_ migration: Migration, _ i: Int) -> Bool {
@@ -981,6 +1018,7 @@ extension BootstrapCPU {
       && slots[i].reservation == migration.reservation
       && slots[i].deadlineArmed == migration.deadlineArmed
       && slots[i].userReturnStopped == migration.userReturnStopped
+      && slots[i].extendedVectorMask == migration.extendedVectorMask
   }
 
   /// Preflight destination capacity and realtime admission. The caller holds
@@ -1041,7 +1079,8 @@ extension BootstrapCPU {
       budgetCapacity: migration.budgetCapacity, release: migration.release,
       remainingBudget: migration.remainingBudget, periodService: migration.periodService,
       reservation: migration.reservation, deadlineArmed: migration.deadlineArmed,
-      userReturnStopped: migration.userReturnStopped)
+      userReturnStopped: migration.userReturnStopped,
+      extendedVectorMask: migration.extendedVectorMask)
 
     let oldClass = Self.migrationClass(
       qos: slot.qos, inherited: slot.inheritedQos, workInterval: slot.workIntervalQos,
