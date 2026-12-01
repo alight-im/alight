@@ -105,11 +105,18 @@ name: Release
 #   upload response cannot strand the run behind an immutable artifact name.
 #   Publication itself is idempotent and retried once: a response lost after
 #   GitHub applied a create or upload resumes through the existing release
-#   and clobbering upload instead of hiding that partial success. Resumption
-#   accepts only the release state this automation would have created — not a
-#   draft, the same target commit and the prerelease flag implied by the tag —
-#   so a concurrent or hand-made release can never receive the binaries by
-#   mistake, and semver-suffixed tags publish as GitHub prereleases.
+#   and clobbering upload instead of hiding that partial success. Creation
+#   writes an invisible workflow-run marker into the release notes, including
+#   generated notes, before the atomic create. Resumption accepts only
+#   non-draft release state at the same target commit with the prerelease
+#   flag implied by the tag and a valid automation marker. A tag absent during
+#   planning requires this run's marker, so the loser of a same-tag race can
+#   never receive the winner's release or report success. A tag that already
+#   existed keeps the documented same-commit resume path through an earlier
+#   run's automation marker. A hand-made release without that marker is
+#   foreign state and is refused. Re-running a failed job keeps the same run
+#   id and can resume its earlier partial attempt either way. Semver-suffixed
+#   tags publish as GitHub prereleases.
 
 on:
   workflow_dispatch:
@@ -169,6 +176,7 @@ jobs:
       artifacts: ${{ steps.info.outputs.artifacts }}
       validations: ${{ steps.info.outputs.validations }}
       release_paths: ${{ steps.info.outputs.release_paths }}
+      tag_state: ${{ steps.tag-state.outputs.state }}
     steps:
       # Checkout crosses the network before any release evidence can run.
       # Retry a failed action once after a short backoff, as ci.yml does: a
@@ -194,8 +202,10 @@ jobs:
           swift .github/scripts/detect_dirty.swift \
             --release-info "$PKG" --tag "$TAG"
       - name: Refuse a conflicting existing tag
+        id: tag-state
         env:
           TAG: ${{ inputs.tag }}
+          EMIT_TAG_STATE: "1"
         run: |
           bash .github/scripts/check_release_tag.sh "$TAG" "$GITHUB_SHA"
       - name: Validate the stored release notes
@@ -474,6 +484,8 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ inputs.tag }}
           NOTES_FILE: ${{ steps.notes.outputs.file }}
+          RELEASE_RUN_ID: ${{ github.run_id }}
+          RELEASE_TAG_STATE: ${{ needs.plan.outputs.tag_state }}
         run: |
           set -euo pipefail
           # Check again after the build matrix: the tag must not have moved
