@@ -245,6 +245,13 @@ public enum FirmwareExit {
       return FirmwareDisplay.current(locate)
     }
 
+    /// Whether the already queued firmware console input contains Tarwin's
+    /// recovery key combination. This is a non-interactive poll, not a boot
+    /// menu, shell or delayed keyboard wait.
+    @unsafe public func recoveryKeySelected() -> Bool {
+      pollFirmwareRecoveryKey(system: system)
+    }
+
     /// Measure pinned, authenticated archive and canonical config bytes before exit.
     /// Does not verify their authenticity. Any failure is terminal for this boot:
     /// firmware may have extended a PCR even if it failed to log the event.
