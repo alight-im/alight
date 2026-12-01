@@ -18,6 +18,8 @@
 .equ TARWIN_X64_CONTEXT_RIP, 56
 .equ TARWIN_X64_CONTEXT_SHADOW_TOKEN, 64
 .equ TARWIN_X64_CONTEXT_XSAVE, 128
+.equ TARWIN_X64_CONTEXT_XSAVE_MXCSR, (TARWIN_X64_CONTEXT_XSAVE + 24)
+.equ TARWIN_X64_MXCSR_RESET, 0x1f80
 .equ TARWIN_X64_CONTEXT_SIZE, 1152
 .equ TARWIN_X64_CONTEXT_ALIGN, 64
 .equ TARWIN_X64_XSAVE_EAGER_AVX512_MASK, 0xe7
@@ -1019,9 +1021,12 @@ tarwin_x64_thread_entry:
  *   rdx = thread entry, rcx = thread argument
  *   r8  = shadow-stack restore-token address, or zero while CET is inactive
  * Result: eax = 1 on exact validation, zero otherwise.
- * The context XSAVE image is architecturally zero. Its zero XSTATE_BV header
- * makes XRSTOR initialize x87, SSE and AVX state rather than copying any stale
- * legacy-area bytes.
+ * The context XSAVE image is zero except for the reset MXCSR value. Its zero
+ * XSTATE_BV header makes standard-form XRSTOR initialize x87 state, every XMM
+ * register and every AVX high lane. Standard-form XRSTOR is deliberately
+ * special here: it still loads MXCSR from the legacy image even when the SSE
+ * component bit is clear, so a zeroed image without this reset control word
+ * would not produce architectural initial state.
  */
 .balign 16
 .globl tarwin_x64_context_init
@@ -1050,6 +1055,7 @@ tarwin_x64_context_init:
     mov %r9, (%rsi)               /* first context switch returns here */
     mov %r9, TARWIN_X64_CONTEXT_RIP(%rdi)
     mov %r8, TARWIN_X64_CONTEXT_SHADOW_TOKEN(%rdi)
+    movl $TARWIN_X64_MXCSR_RESET, TARWIN_X64_CONTEXT_XSAVE_MXCSR(%rdi)
     mov $1, %eax
     ret
 9:  xor %eax, %eax
@@ -1188,8 +1194,10 @@ tarwin_x64_context_switch_process_xsave:
  * file is saved before the incoming image is restored.  The incoming image
  * is restored before the final register handoff: no kernel floating-point or
  * vector instruction executes in the interval, so architectural state never
- * becomes visible to the wrong thread, and a first-entered thread starts
- * from its zero-XSTATE_BV initial image rather than inheriting stale lanes.
+ * becomes visible to the wrong thread.  A first-entered thread starts from a
+ * zero-XSTATE_BV initial image whose legacy MXCSR field carries the reset
+ * value: standard-form XRSTOR initializes the clear components but still
+ * consumes that control word from memory.
  */
 .balign 16
 .globl tarwin_x64_context_switch_xsave

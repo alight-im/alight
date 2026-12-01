@@ -1,12 +1,14 @@
 /// First user-thread state only, never a frame for resuming a trapped thread.
-/// The zeroed XSAVE image makes XRSTOR initialize the architectural x87/SSE/
-/// AVX components because XSTATE_BV is zero; user entry therefore starts in
-/// the architecture's reset floating-point state rather than inheriting kernel
-/// or image-loader state.
+/// The XSAVE image has a zero XSTATE_BV so XRSTOR initializes the x87 state,
+/// XMM registers and AVX high lanes. Standard-form XRSTOR still loads MXCSR
+/// from the legacy image even when the SSE component bit is clear, so word 3
+/// carries the reset MXCSR value; user entry therefore starts in the
+/// architecture's reset floating-point state rather than inheriting kernel or
+/// image-loader state.
 @available(macOS 26, *)
 public struct X64InitialState {
   public private(set) var gpr = InlineArray<16, UInt64>(repeating: 0)
-  public let xsaveWords = InlineArray<128, UInt64>(repeating: 0)
+  public private(set) var xsaveWords = InlineArray<128, UInt64>(repeating: 0)
   public let rip: UInt64, rsp: UInt64
   public let rflags: UInt64 = 0x202
   public let cs: UInt64 = X64SegmentLayout.userCode
@@ -70,6 +72,10 @@ public struct X64InitialState {
     rsp = stack.upperBound
     gpr[5] = bootstrapChannel  // rdi is the native first-argument register.
     gpr[7] = rsp
+    // MXCSR is bytes 24 through 27 of the legacy XSAVE image, in word 3 here.
+    // Standard-form XRSTOR always consumes that field when SSE is requested,
+    // even while the clear XSTATE_BV bit initializes the XMM registers.
+    xsaveWords[3] = 0x1f80
   }
 
   /// Serialize this validated first-entry state in the exact trap-frame
