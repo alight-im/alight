@@ -168,13 +168,24 @@ public struct ImageInstanceMapping<Machine: ImageMemoryMachine>: ImageInstanceMe
       frame.count == Int(code.pageSize), code.rva % code.pageSize == 0,
       code.fileBytes != 0, code.fileBytes <= UInt64.max - (code.pageSize - 1)
     else { return nil }
+    let pages = (code.fileBytes + code.pageSize - 1) / code.pageSize
+    let objectBytes = pages * code.pageSize
+    let base = attachments[attachment].base
+    // Every later page-in, mapping and withdrawal forms addresses from this
+    // one extent. Prove here that neither the image-relative end nor the
+    // process-address end can wrap; a fixed mapping failure must never be
+    // turned into revocation of the low end of the address space.
+    guard objectBytes <= UInt64.max - code.rva,
+      code.rva <= UInt64.max - base,
+      objectBytes <= UInt64.max - (base + code.rva)
+    else { return nil }
     self.objects = objects
     self.state = state
     self.attachments = attachments
     self.frame = frame
     self.attachment = attachment
     self.codeRVA = code.rva
-    self.codePages = (code.fileBytes + code.pageSize - 1) / code.pageSize
+    self.codePages = pages
     self.pageSize = code.pageSize
     self.machine = machine
   }

@@ -397,6 +397,37 @@ final class ImageInstanceAttachmentOwnershipTests: XCTestCase {
     _ = mapping.detach()
   }
 
+  // The attachment base is part of the mapping's page-in geometry. A base
+  // so high that the code object's end wraps is not a mapping failure after
+  // pages are published: the mapping itself is never made.
+  func testAMappingRefusesAnAttachmentWhoseCodeExtentWraps() throws {
+    let segment = try codeSegment()
+    let world = try OwnershipMemoryWorld()
+    let space = try world.process()
+    let state = UnsafeMutablePointer<ImageCodeState>.allocate(capacity: 1)
+    state.initialize(to: ImageCodeState())
+    let attachments = UnsafeMutableBufferPointer<ImageAttachment>.allocate(capacity: 1)
+    attachments.initialize(repeating: ImageAttachment())
+    let frame = UnsafeMutableBufferPointer<UInt8>.allocate(capacity: OwnershipMemoryWorld.page)
+    frame.initialize(repeating: 0)
+    defer {
+      frame.deallocate()
+      attachments.deallocate()
+      state.deallocate()
+    }
+
+    let page = UInt64(OwnershipMemoryWorld.page)
+    let highBase = UInt64.max - (UInt64.max % page)
+    let slot = try XCTUnwrap(ImageInstanceAttachments.attach(
+      space: space, base: highBase, state: state, attachments: attachments))
+    XCTAssertEqual(attachments[slot].base, highBase)
+    XCTAssertNil(ImageInstanceMapping(
+      code: segment, objects: UnsafePointer(world.objects), state: state,
+      attachments: attachments, attachment: slot, frame: frame,
+      machine: OwnershipMachine()))
+    _ = ImageInstanceAttachments.release(slot, state: state, attachments: attachments)
+  }
+
   // Page-in ownership is a three-way separation proof: the page frame,
   // witness output and immutable chaining-value input. Each overlapping pair
   // is refused before any population read or write.
