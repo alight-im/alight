@@ -88,6 +88,11 @@ final class RegistryTests: XCTestCase {
     XCTAssertFalse(r.permits(old, process: 3, node: 1))
     XCTAssertFalse(r.stage([a, a], reason: .orderly))
     XCTAssertFalse(r.stage([dev(2, 5, parent: 9)], reason: .orderly))
+    let noD0 = HardwareDevice(
+      location: .firmware(77), parent: nil, stable: StableDeviceID(high: 1, low: 77),
+      identity: 77, deviceClass: 0, group: 7, mmio: [], wiredInterrupts: 0,
+      powerStates: DevicePowerState.d1.bit, wakeCapable: false)
+    XCTAssertFalse(r.stage([noD0], reason: .orderly))
     XCTAssertTrue(r.stage([a, b], reason: .orderly))
     p.result = true
     XCTAssertTrue(r.commit(&p))

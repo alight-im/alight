@@ -140,6 +140,16 @@ A timeout prevents reset and reassignment; retry resumes the stopped phase.
 The device suite exercises the register dispatcher, process table and registry
 with host pin/map callbacks, not a native VM, trap or physical device.
 
+## Slot power and reset control
+
+Firmware inventory must report D0 in every slot's power capability mask; a device without an operational state is not assignable. `DevicePowerController` serializes `DeviceSlot.setPowerState`: D0 is state 0 and D3cold state 4. Moving toward D0 configures the ACPI/device-tree power domain before the bus power write; moving deeper writes the bus state before changing the domain. Each platform primitive is idempotent, an uncertain answer retries the same step, and a definite readback mismatch becomes the current hardware state rather than being hidden. The generated call takes the slot handle and state, requires Manage and the live owner epoch, and returns ShouldWait while completion is uncertain.
+
+`DeviceResetController` serializes `DeviceSlot.reset` in the same ownership boundary. Its wire kinds are function = 1, bus = 2 and platform = 3; the kernel never substitutes a broader or narrower kind. A start whose completion is uncertain remains pending and is polled idempotently, so a second kind cannot overlap it. Kernel restart teardown still performs the interrupt, MMIO and DMA fencing of §19.6 before invoking the platform reset primitive; the driver-initiated reset call only serializes the exact request and its completion evidence. Physical power and reset timing remain hardware integration evidence.
+
+## Transparent driver restart sequencing
+
+`DeviceRestartCoordinator` is the kernel-side ordering machine for Tarwin.md §19.6. The block and network implementations retain the requests; the coordinator proves that outstanding work is preserved, interrupts are quiesced, MMIO is revoked, DMA is retired and the device is reset before a replacement slot is admitted. Every platform step is idempotent and an uncertain result leaves the group fenced at that step for retry. A replacement must present the same IOMMU group and a strictly newer slot epoch. Replay restores ordered block work before network queues resume; only then do user-space streams receive one `OVERRUN` gap. Storage, network, display, audio and input downtimes are measured against their §19.6/DeviceKit budgets without converting a late restart into an application error. Surprise removal instead completes every pending operation with `DeviceRemoved` and permanently rejects replacement for that coordinator. The data-path replay itself is supplied by `tarwin-block` and `tarwin-net`; physical reset timing remains hardware integration evidence.
+
 ## Driver rings
 
 A fresh pinned, cache-coherent Memory mapping contains the A.4 ring pair. Initialize it before sharing, then open exactly one lane per direction and role. The mapping is initialized as atomic words and attaches TarwinIPC RingEndpoint directly: that shared implementation owns geometry validation, private cursors, record snapshots and the idle handshake. Use a latched Event so a notification just before sleeping is retained. Any impossible peer cursor poisons the lane. Reattach only to a **new**, quiesced epoch, never reset a live ring. Device-specific records, object grants and process mappings remain the subsystem's responsibility.

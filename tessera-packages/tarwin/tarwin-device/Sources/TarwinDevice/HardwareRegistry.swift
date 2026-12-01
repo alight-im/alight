@@ -105,7 +105,7 @@ public struct HardwareRegistry: ~Copyable {
     var ranges: [DeviceRange] = []
     for (i, d) in snapshot.enumerated() {
       guard d.stable.high != 0 || d.stable.low != 0, d.group != 0, d.mmio.count <= 16,
-        d.powerStates & ~31 == 0,
+        d.powerStates & ~31 == 0, d.powerStates & DevicePowerState.d0.bit != 0,
         !snapshot[..<i].contains(where: { $0.stable == d.stable || $0.location == d.location }),
         d.parent == nil || snapshot[..<i].contains(where: { $0.location == d.parent })
       else { return false }

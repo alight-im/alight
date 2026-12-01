@@ -38,4 +38,30 @@ public struct ArmInitialState {
     self.tpidr = tcb
     self.gpr[0] = bootstrapChannel
   }
+
+  /// Serialize this validated first-entry state in the exact trap-frame
+  /// layout consumed by `tarwin_aarch64_eret_frame`.  The caller owns pinned,
+  /// private kernel storage and excludes user access, DMA and every other CPU
+  /// until the eret transition has consumed the frame.
+  @unsafe public func writeTrapFrame(into frame: UnsafeMutableRawBufferPointer) -> Bool {
+    guard frame.count >= ArmTrapLayout.size, let base = frame.baseAddress,
+      UInt(bitPattern: base) & 15 == 0
+    else { return false }
+    for index in 0..<ArmTrapLayout.size { frame[index] = 0 }
+    for index in 0..<31 {
+      base.storeBytes(of: gpr[index], toByteOffset: index * 8, as: UInt64.self)
+    }
+    base.storeBytes(of: sp, toByteOffset: ArmTrapLayout.sp, as: UInt64.self)
+    base.storeBytes(of: elr, toByteOffset: ArmTrapLayout.elr, as: UInt64.self)
+    base.storeBytes(of: spsr, toByteOffset: ArmTrapLayout.spsr, as: UInt64.self)
+    base.storeBytes(of: tpidr, toByteOffset: ArmTrapLayout.tpidr, as: UInt64.self)
+    base.storeBytes(of: fpcr, toByteOffset: ArmTrapLayout.fpcr, as: UInt64.self)
+    base.storeBytes(of: fpsr, toByteOffset: ArmTrapLayout.fpsr, as: UInt64.self)
+    for index in 0..<64 {
+      base.storeBytes(
+        of: vectorHalves[index], toByteOffset: ArmTrapLayout.vectors + index * 8,
+        as: UInt64.self)
+    }
+    return true
+  }
 }
