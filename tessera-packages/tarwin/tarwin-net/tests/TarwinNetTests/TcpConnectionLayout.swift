@@ -30,7 +30,7 @@ final class TcpConnectionLayoutTests: XCTestCase {
     else { return XCTFail("layout refused ordinary parameters") }
     let words = [
       layout.outputWords, layout.flightWords, layout.holdWords, layout.runWords,
-      layout.mappingWords, layout.eventWords,
+      layout.mappingWords, layout.eventWords, layout.planeWords,
     ]
     for pair in zip(words, words.dropFirst()) {
       XCTAssertEqual(pair.0.upperBound, pair.1.lowerBound)

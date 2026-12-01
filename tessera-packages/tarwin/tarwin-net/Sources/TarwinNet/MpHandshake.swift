@@ -63,6 +63,14 @@ public struct MpHandshake {
     outcome = .capable(checksum: MpCapableNegotiation.checksumRequired(ackFlags: flags))
   }
 
+  /// Whether negotiation completed and the third handshake segment owes
+  /// this machine's key confirmation — exactly when `writeAckOption`
+  /// writes, asked without writing.
+  public var ackOptionOwed: Bool {
+    guard case .capable = outcome, peerKey != nil, ackFlags != nil else { return false }
+    return true
+  }
+
   /// MP_CAPABLE body for the third handshake segment: both keys, the
   /// negotiated flags. Writes nothing unless negotiation completed.
   public func writeAckOption(to writer: inout PacketWriter) -> Bool {
@@ -296,6 +304,13 @@ public struct MpJoinHandshake {
     }
     peerAddressId = reply.addressId
     outcome = .joined(peerNonce: peerNonce)
+  }
+
+  /// Whether the join completed and the final ACK owes the initiator's
+  /// proof — exactly when `writeAckOption` writes, asked without writing.
+  public var ackOptionOwed: Bool {
+    guard case .joined = outcome else { return false }
+    return true
   }
 
   /// The final ACK: HMAC(key=(A,B), msg=(nonce-A, nonce-B)) truncated to
