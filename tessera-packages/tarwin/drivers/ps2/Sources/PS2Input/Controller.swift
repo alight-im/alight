@@ -66,6 +66,8 @@ public enum PS2DeviceKind: Equatable, Sendable {
   case mouse(wheel: Bool, extraButtons: Bool)
   /// A Synaptics touchpad in its native absolute mode.
   case synapticsTouchpad(PS2SynapticsTouchpadInfo)
+  /// A hardware-version-4 Elantech touchpad in its native absolute mode.
+  case elantechTouchpad(PS2ElantechTouchpadInfo)
 }
 
 public enum PS2Limits {
@@ -549,6 +551,156 @@ public final class I8042Controller {
     }
   }
 
+  /// One three-byte query in the form version-3-and-later Elantech firmware
+  /// understands: the custom-command prefix, the query, then GET_INFO.
+  private func elantechQuery(_ port: PS2Port, _ query: UInt8) throws(DriverError) -> [UInt8] {
+    try send(port, [0xf8, query])
+    let answer = try send(port, [0xe9], expecting: 3)
+    guard answer.count == 3 else { throw .deviceNotResponding }
+    return answer
+  }
+
+  private func elantechSignatureValid(_ answer: [UInt8]) -> Bool {
+    guard answer.count == 3, answer[0] != 0 else { return false }
+    if answer[1] == 0 { return true }
+    // Newer hardware may use revision numbers below 40 that collide with
+    // the ordinary sample rates; those rates are not evidence against it.
+    if (answer[0] & 0x0f) >= 0x06, (answer[1] & 0xaf) == 0x0f, answer[2] < 40 { return true }
+    return ![200, 100, 80, 60, 40, 20, 10].contains(answer[2])
+  }
+
+  /// The Elantech magic knock: scaling 1:1 three times makes the firmware's
+  /// GET_INFO answer its fixed signature. The firmware-version query then
+  /// keeps mice that imitate the knock from being misidentified.
+  private func elantechDetected(_ port: PS2Port) throws(DriverError) -> Bool {
+    try send(port, [0xf6, 0xf5, 0xe6, 0xe6, 0xe6])
+    let knock = try send(port, [0xe9], expecting: 3)
+    guard knock.count == 3, knock[0] == 0x3c, knock[1] == 0x03,
+      knock[2] == 0xc8 || knock[2] == 0x00
+    else { return false }
+    let version: [UInt8]
+    do throws(DriverError) {
+      version = try synapticsQuery(port, 1)
+    } catch {
+      if error == .deviceRemoved { throw error }
+      return false
+    }
+    return elantechSignatureValid(version)
+  }
+
+  /// Reads the firmware facts of a hardware-version-4 touchpad. Earlier
+  /// Elantech generations use different packet forms and remain their
+  /// relative-mouse emulations here.
+  private func elantechHardware(_ port: PS2Port) throws(DriverError) -> PS2ElantechTouchpadInfo {
+    let firmware = try synapticsQueryValue(port, 1)
+    let firmwareIC = firmware >> 16 & 0x0f
+    guard firmware >= 0x020030, firmware != 0x020600, (6...15).contains(firmwareIC) else {
+      throw .unsupported("not a hardware-version-4 Elantech touchpad")
+    }
+    let pattern: UInt32 = firmwareIC == 0x0f && (firmware & 0xff) <= 0x02 ? firmware & 0xff : 0
+
+    let capabilities = try elantechQuery(port, 2)
+    let samples = try elantechQuery(port, 3)
+    var icVersion = firmwareIC
+    if pattern != 0 {
+      let body = try elantechQuery(port, 5)
+      icVersion = UInt32(body[0]) << 8 | UInt32(body[1])
+    }
+
+    var xResolution = 31
+    var yResolution = 31
+    var bus = 0
+    if let resolution = try? elantechQuery(port, 4) {
+      func dotsPerMillimetre(_ value: Int) -> Int { (value * 10 + 790) * 10 / 254 }
+      xResolution = dotsPerMillimetre(Int(resolution[1] & 0x0f))
+      yResolution = dotsPerMillimetre(Int(resolution[1] >> 4))
+      bus = Int(resolution[2])
+    }
+
+    let identity = try elantechQuery(port, 0)
+    let xMaximum = Int(identity[0] & 0x0f) << 8 | Int(identity[1])
+    let yMaximum = Int(identity[0] & 0xf0) << 4 | Int(identity[2])
+    let xTraces = Int(capabilities[1])
+    guard xMaximum > 0, yMaximum > 0, xTraces >= 2, xTraces <= xMaximum else {
+      throw .unsupported("touchpad trace geometry is not valid")
+    }
+    let yTraces: Int
+    let rowTraces = Int(capabilities[2])
+    if rowTraces >= 2, rowTraces <= yMaximum {
+      yTraces = rowTraces
+    } else {
+      yTraces = 0
+    }
+
+    var product = Int(samples[0]) << 8 | Int(samples[1])
+    if pattern == 0 { product &= 0xff }
+    let clickpad = firmware & 0x1000 != 0
+    let hostNotify = (firmware & 0x0f2000) == 0x0f2000 && (firmware & 0xff) != 0
+    return PS2ElantechTouchpadInfo(
+      firmwareVersion: firmware,
+      icVersion: icVersion,
+      productID: UInt16(truncatingIfNeeded: product),
+      capabilities: UInt32(capabilities[0]) << 16 | UInt32(capabilities[1]) << 8 | UInt32(capabilities[2]),
+      samples: UInt32(samples[0]) << 16 | UInt32(samples[1]) << 8 | UInt32(samples[2]),
+      crcEnabled: firmware & 0x4000 != 0,
+      xResolution: xResolution,
+      yResolution: yResolution,
+      xMaximum: xMaximum,
+      yMaximum: yMaximum,
+      width: xMaximum / (xTraces - 1),
+      xTraces: xTraces,
+      yTraces: yTraces,
+      bus: bus,
+      clickpad: clickpad,
+      hasMiddleButton: hostNotify && !clickpad,
+      hasTrackpoint: capabilities[0] & 0x80 != 0)
+  }
+
+  /// Writes one version-4 register through the read/write command pair.
+  /// Register 7 bit 0 selects absolute mode.
+  private func elantechWriteRegister4(_ port: PS2Port, _ register: UInt8, _ value: UInt8)
+    throws(DriverError)
+  {
+    try send(port, [
+      0xf8, 0x00, 0xf8, register,
+      0xf8, 0x00, 0xf8, value,
+      0xe6,
+    ])
+  }
+
+  private func elantechStart(_ port: PS2Port) throws(DriverError) {
+    try elantechWriteRegister4(port, 0x07, 0x01)
+  }
+
+  /// Resets the touchpad after its detection knock, before its firmware is
+  /// queried. The identity byte that follows the power-on test is reset
+  /// noise, not input.
+  private func elantechReset(_ port: PS2Port, preservingInput: Bool = false) throws(DriverError) {
+    let held = preservingInput ? backlog.filter { $0.port == port } : []
+    if preservingInput { backlog.removeAll { $0.port == port } }
+    let test = try send(port, [0xff], expecting: 1, within: PS2Limits.resetMicroseconds)
+    guard test.first == 0xaa else { throw .deviceNotResponding }
+    try send(port, [0xf5])
+    backlog.removeAll { $0.port == port }
+    if preservingInput { backlog.insert(contentsOf: held, at: 0) }
+  }
+
+  /// Detects and starts a version-4 Elantech touchpad. Nil is both no such
+  /// touchpad and one whose native mode cannot be started; the device is
+  /// then served as the relative mouse it still emulates.
+  private func elantechTouchpad(_ port: PS2Port) throws(DriverError) -> PS2ElantechTouchpadInfo? {
+    guard try elantechDetected(port) else { return nil }
+    do throws(DriverError) {
+      try elantechReset(port)
+      let info = try elantechHardware(port)
+      try elantechStart(port)
+      return info
+    } catch {
+      _ = try? elantechReset(port)
+      return nil
+    }
+  }
+
   /// Resets and identifies whatever is on `port` and sets it reporting.
   /// Input already taken from the controller is normally an old device's
   /// and is dropped with it. `preservingInput` is for a wake or resume
@@ -585,6 +737,9 @@ public final class I8042Controller {
       if let touchpad = try synapticsTouchpad(port) {
         devices[port] = .synapticsTouchpad(touchpad)
         identities[port] = touchpad.product
+      } else if let touchpad = try elantechTouchpad(port) {
+        devices[port] = .elantechTouchpad(touchpad)
+        identities[port] = touchpad.productID
       } else {
         // The wheel and five-button forms are unlocked by sample-rate
         // sequences; the identity then says which form the mouse took.
@@ -721,6 +876,19 @@ public final class I8042Controller {
                   kept = true
                   try synapticsStart(port, information)
                   try send(port, [0xf4])
+                }
+              case .elantechTouchpad(let information):
+                // Every query has to answer the same before the stream can
+                // be trusted as the same absolute packet format. Register 7
+                // is rewritten even when it survived sleep: the write is
+                // idempotent and some firmware drops it across power states.
+                if try elantechDetected(port) {
+                  try elantechReset(port, preservingInput: true)
+                  if (try? elantechHardware(port)) == information {
+                    kept = true
+                    try elantechStart(port)
+                    try send(port, [0xf4])
+                  }
                 }
               }
             } catch {
