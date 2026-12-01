@@ -333,6 +333,113 @@ final class TranslationShootdownTests: XCTestCase {
     XCTAssertEqual(shootdown.completion(), .complete(ticket))
   }
 
+  /// The interrupt-safe explicit-target form masks exactly the scratch copy
+  /// and completion scan. Architecture invalidation, IPI delivery and the
+  /// final ticket transition are outside those gate sections.
+  func testExplicitInterruptFormMasksOnlyGateCriticalSections() {
+    let fixture = ShootdownFixture(3)
+    defer { fixture.deallocate() }
+    guard let shootdown = TranslationShootdown(
+      cpus: fixture.buffer, targetScratch: fixture.targetScratch)
+    else {
+      XCTFail("shootdown")
+      return
+    }
+    var events: [String] = []
+    var nextToken: UInt64 = 0
+    let mask = {
+      nextToken += 1
+      events.append("mask\(nextToken)")
+      return nextToken
+    }
+    let restore = { (token: UInt64) in
+      events.append("restore\(token)")
+    }
+    let targets = [0, 2]
+    let result = targets.withUnsafeBufferPointer { targetBuffer in
+      unsafe shootdown.beginInterrupts(
+        initiatingCpu: 0,
+        targets: targetBuffer,
+        broadcastAvailable: false,
+        broadcastInvalidate: { _ in true },
+        localInvalidate: { _ in
+          events.append("local")
+          return true
+        },
+        sendIpi: { _, _ in
+          events.append("ipi")
+          return true
+        },
+        mask: mask,
+        restore: restore)
+    }
+    guard case .pending(let ticket) = result else {
+      XCTFail("result \(result)")
+      return
+    }
+    XCTAssertEqual(events, [
+      "mask1", "restore1", "local", "ipi", "mask2", "restore2",
+    ])
+
+    XCTAssertTrue(fixture.acknowledge(2, ticket: ticket))
+    XCTAssertEqual(
+      shootdown.completionInterrupts(mask: mask, restore: restore),
+      .complete(ticket))
+    XCTAssertEqual(Array(events.suffix(2)), ["mask3", "restore3"])
+    XCTAssertEqual(
+      shootdown.completionInterrupts(mask: mask, restore: restore), .idle)
+    XCTAssertEqual(events.count, 8)
+  }
+
+  /// Predicate evaluation belongs to memory management and can take its own
+  /// locks, so it remains unmasked and outside the shootdown gate even in the
+  /// interrupt-safe form. Only the scratch writes and evidence scan mask.
+  func testPredicateInterruptFormNeverMasksResidencyEvaluation() {
+    let fixture = ShootdownFixture(3)
+    defer { fixture.deallocate() }
+    guard let shootdown = TranslationShootdown(
+      cpus: fixture.buffer, targetScratch: fixture.targetScratch)
+    else {
+      XCTFail("shootdown")
+      return
+    }
+    var events: [String] = []
+    var nextToken: UInt64 = 0
+    let result = shootdown.beginInterrupts(
+      initiatingCpu: 0,
+      broadcastAvailable: false,
+      isTarget: { cpu in
+        events.append("predicate\(cpu)")
+        return cpu != 2
+      },
+      broadcastInvalidate: { _ in true },
+      localInvalidate: { _ in
+        events.append("local")
+        return true
+      },
+      sendIpi: { _, _ in
+        events.append("ipi")
+        return true
+      },
+      mask: {
+        nextToken += 1
+        events.append("mask\(nextToken)")
+        return nextToken
+      },
+      restore: { token in
+        events.append("restore\(token)")
+      })
+    guard case .pending = result else {
+      XCTFail("result \(result)")
+      return
+    }
+    XCTAssertEqual(events, [
+      "predicate0", "mask1", "restore1",
+      "predicate1", "mask2", "restore2",
+      "predicate2", "local", "ipi", "mask3", "restore3",
+    ])
+  }
+
   /// Reference-type owner for the noncopyable coordinator so the escaping
   /// benchmark closure captures only the owner. Destruction order is exact:
   /// the coordinator dies before the CPU mailboxes and pinned target scratch.
