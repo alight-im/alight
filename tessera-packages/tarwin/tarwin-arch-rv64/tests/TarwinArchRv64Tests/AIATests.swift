@@ -35,6 +35,26 @@ import Testing
     groupIndexShift: 24, hartIndex: 1) == nil)
 }
 
+@Test func imsicInterruptFileAddressValidationNeverOverflowsOnFirmwareFacts() {
+  let base: UInt64 = 0x0000_0040_0000_0000
+  // A shift at the top of UInt8 used to overflow the validator's own narrow
+  // addition before the architectural 56-bit rejection. Firmware facts are
+  // untrusted input: every malformed width/shift pair is simply nil.
+  #expect(RvIMSIC.interruptFileAddress(
+    base: base, guestIndexBits: 0, hartIndexBits: 0, groupIndexBits: 16,
+    groupIndexShift: 255, hartIndex: 0) == nil)
+  #expect(RvIMSIC.interruptFileAddress(
+    base: base, guestIndexBits: 12, hartIndexBits: 16, groupIndexBits: 16,
+    groupIndexShift: 255, hartIndex: 0) == nil)
+  #expect(RvIMSIC.interruptFileAddress(
+    base: base, guestIndexBits: 0, hartIndexBits: 0, groupIndexBits: 1,
+    groupIndexShift: 56, hartIndex: 0) == nil)
+  // The widest legal one-bit group field ends at architectural bit 55.
+  #expect(RvIMSIC.interruptFileAddress(
+    base: base, guestIndexBits: 0, hartIndexBits: 0, groupIndexBits: 1,
+    groupIndexShift: 55, hartIndex: 0, groupIndex: 1) == base | (UInt64(1) << 55))
+}
+
 @Test func aplicRegisterAndControlEncodings() {
   #expect(RvAPLICRegister.sourceConfigOffset(source: 1, sources: 1023) == 4)
   #expect(RvAPLICRegister.sourceConfigOffset(source: 11, sources: 96) == 0x2c)
