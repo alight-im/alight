@@ -161,9 +161,19 @@ zero pressure/tilt, and the normalized window coordinates.
 
 Tablet flags bit 0 is tip, bit 1 in-range; pressure is 0…65535, tilt in signed
 degrees, twist 0…360 degrees. Forward tabletProximity as well as tabletPoint.
-Gesture types: 1 magnify, 2 rotate, 3 swipe, 4 smartMagnify. Deltas are signed
+Gesture types: 1 magnify, 2 rotate, 3 swipe, 4 smartMagnify, 5 force pressure.
+Deltas are signed
 16.16 (magnification factor delta, rotation degrees, or swipe X/Y respectively).
 SmartMagnify has no delta semantics. Phase fields contain NSEvent phase bits.
+Type 5 reinterprets the fields for Force Touch trackpad pressure gestures:
+delta X is the pressure magnitude in signed 16.16 (1.0 at a full stage-1 press),
+delta Y is the fractional stage transition in signed 16.16 (positive while
+approaching the next stage, negative while releasing the current one), the phase
+field carries the integer stage instead of phase bits, and momentum is zero.
+macOS exposes no constructor or event-tap posting path for pressure events, so
+this type has no offline or posted-event evidence: it is delivered only by real
+Force Touch hardware to the first responder, through the same 17-byte gesture
+encoding path the other subtypes use.
 
 Reports and payloads have the same layout except the pointer conversion above.
 Driver rejects incorrect payload sizes and ignores unknown kinds.
