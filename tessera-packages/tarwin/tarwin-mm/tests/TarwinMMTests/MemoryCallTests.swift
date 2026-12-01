@@ -12,6 +12,8 @@ private final class MockMemoryContext: MemoryCallContext {
   var memory: MemoryComposition { compositionPtr!.pointee }
   var compositionPtr: UnsafeMutablePointer<MemoryComposition>?
   var spacePtr: UnsafeMutablePointer<UserAddressSpace>?
+  var memoryIndexPtr: UnsafeMutablePointer<MemoryObjectSpaceIndex>?
+  var addressIndexPtr: UnsafeMutablePointer<UserAddressSpaceIndex>?
   var entitlements: UInt64 = TarwinEntitlement.validMask
   let flatMemoryBox = FlatMemoryBox()
   var headers: [UnsafeMutablePointer<ObjectHeader>] = []
@@ -216,11 +218,17 @@ private struct HarnessStorage {
     let reserve = UnsafeBufferPointer(start: reserveWords.baseAddress, count: reserveWords.count)
     let physical: UnsafeBufferPointer<UInt64>? = physicalBitmap == 0
       ? nil : UnsafeBufferPointer(start: physicalWords.baseAddress, count: physicalWords.count)
+    let memoryIndex = UnsafeMutablePointer<MemoryObjectSpaceIndex>.allocate(capacity: 1)
+    memoryIndex.initialize(to: MemoryObjectSpaceIndex())
+    let addressIndex = UnsafeMutablePointer<UserAddressSpaceIndex>.allocate(capacity: 1)
+    addressIndex.initialize(to: UserAddressSpaceIndex())
     guard let objects = MemoryObjectSpace(
       objects: objects, entries: entries, pages: pages, bytes: bytes,
-      pageCapacity: 8, pageSize: 4096, contiguousReserve: reserve, physicalMemory: physical),
+      index: memoryIndex, pageCapacity: 8, pageSize: 4096,
+      contiguousReserve: reserve, physicalMemory: physical),
       let space = UserAddressSpace(
-        mappings: mappings, reservations: reservations, architecture: .x64, userBits: 47)
+        mappings: mappings, reservations: reservations, index: addressIndex,
+        architecture: .x64, userBits: 47)
     else { return nil }
     let composition = MemoryComposition(
       objects: objects, bindings: bindings, internalObjects: internalObjects,
@@ -232,6 +240,8 @@ private struct HarnessStorage {
     let context = MockMemoryContext()
     context.compositionPtr = cp
     context.spacePtr = sp
+    context.memoryIndexPtr = memoryIndex
+    context.addressIndexPtr = addressIndex
     context.setup()
     return context
   }

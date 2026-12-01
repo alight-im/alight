@@ -96,6 +96,7 @@ private func withFileMemorySpace(
   var objectSlots = [MemoryObjectRecord](repeating: MemoryObjectRecord(), count: objectCount)
   var entrySlots = [MemoryObjectPage](repeating: MemoryObjectPage(), count: objectCount * pageCapacity)
   var pages = [MemoryPageSlot](repeating: MemoryPageSlot(), count: pageSlots)
+  var memoryIndex = MemoryObjectSpaceIndex()
   let backing = UnsafeMutableRawPointer.allocate(byteCount: pageSlots * 4096, alignment: 4096)
   defer { backing.deallocate() }
   objectSlots.withUnsafeMutableBufferPointer { objects in
@@ -104,7 +105,7 @@ private func withFileMemorySpace(
         let bytes = UnsafeMutableRawBufferPointer(start: backing, count: pageSlots * 4096)
         guard let space = MemoryObjectSpace(
           objects: objects, entries: entries, pages: pageBuffer, bytes: bytes,
-          pageCapacity: pageCapacity, pageSize: 4096)
+          index: &memoryIndex, pageCapacity: pageCapacity, pageSize: 4096)
         else {
           Issue.record("memory object space setup")
           return
@@ -587,7 +588,9 @@ private func withFileMemorySpace(
           }
           #expect(sharedReadFault == .mapReadOnly)
           #expect(space.markPurgeable(file, volatile: true) == true)
-          guard let window = space.sliceShared(file, offset: 0, count: 1) else {
+          guard let window = space.sliceShared(file, offset: 0, count: 1),
+            let secondWindow = space.sliceShared(file, offset: 0, count: 1)
+          else {
             Issue.record("shared window")
             return
           }
@@ -599,12 +602,28 @@ private func withFileMemorySpace(
               compressedScratch: secondScratch, nonceScratch: nonceScratch,
               pinFilePage: pin, unpinFilePage: unpin, upgradeFilePage: upgrade)
           }
+          let secondWindowPinned = swapImage.withUnsafeBufferPointer { image in
+            space.pin(
+              secondWindow, pageRange: 0..<1, frameScratch: scratch,
+              compressedPool: &pool, ledger: &ledger, key: swapKey,
+              swapInput: { _ in UnsafeRawBufferPointer(image) },
+              compressedScratch: secondScratch, nonceScratch: nonceScratch,
+              pinFilePage: pin, unpinFilePage: unpin, upgradeFilePage: upgrade)
+          }
           let pinnedDiscard = space.discardVolatile(file, unpinFilePage: unpin)
           let retainedLeaseCount = pager.leases.count
-          let windowUnpinned = space.unpin(window, pageRange: 0..<1)
+          let firstWindowUnpinned = space.unpin(window, pageRange: 0..<1)
+          // The backing lease remains DMA-visible through the second slice:
+          // reverse pin ownership is a count of independent view pins, not a
+          // boolean cleared by the first unpin.
+          let stillPinnedDiscard = space.discardVolatile(file, unpinFilePage: unpin)
+          let leaseCountAfterFirstUnpin = pager.leases.count
+          let windowUnpinned = space.unpin(secondWindow, pageRange: 0..<1)
           let windowDestroyed = space.destroy(window)
-          #expect(windowPinned && pinnedDiscard == 0 && retainedLeaseCount == 1)
-          #expect(windowUnpinned && windowDestroyed)
+          let secondWindowDestroyed = space.destroy(secondWindow)
+          #expect(windowPinned && secondWindowPinned && pinnedDiscard == 0 && retainedLeaseCount == 1)
+          #expect(firstWindowUnpinned && stillPinnedDiscard == 0 && leaseCountAfterFirstUnpin == 1)
+          #expect(windowUnpinned && windowDestroyed && secondWindowDestroyed)
           #expect(space.volatileReclaimCandidate() == file)
           #expect(space.discardVolatile(file) == 0)
           var table = TestTable()

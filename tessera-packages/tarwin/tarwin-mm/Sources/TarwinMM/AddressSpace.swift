@@ -57,9 +57,26 @@ public struct MappingRecord {
   fileprivate var executeRight = false
   fileprivate var guardBefore: UInt64 = 0
   fileprivate var guardAfter: UInt64 = 0
-  /// Serialized range-operation scratch. Zero outside the operation; the
-  /// fixed record itself carries the mark so range splitting never allocates.
-  fileprivate var rangeMark: UInt8 = 0
+  /// Mapping-index links. While the record is inactive `indexNext` threads the
+  /// caller-owned free list. While active, left/right and height form the AVL
+  /// lookup tree; the free link is then unused.
+  fileprivate var indexNext = -1
+  fileprivate var indexLeft = -1
+  fileprivate var indexRight = -1
+  fileprivate var indexHeight: UInt8 = 0
+  public init() {}
+}
+
+/// Caller-owned index state for one user address space. Active mappings form
+/// a self-balancing AVL tree keyed by base address, while inactive records
+/// form an intrusive free list. Lookup, insertion and removal are therefore
+/// logarithmic or constant in unrelated mapping count; no mapping operation
+/// rebuilds the index.
+public struct UserAddressSpaceIndex {
+  fileprivate var treeRoot = -1
+  fileprivate var mappingFreeHead = -1
+  public fileprivate(set) var activeMappings = 0
+  public fileprivate(set) var freeMappings = 0
   public init() {}
 }
 
@@ -88,6 +105,7 @@ public struct MappingInfo: Equatable, Sendable {
 public struct UserAddressSpace: ~Copyable {
   private let mappings: UnsafeMutableBufferPointer<MappingRecord>
   private let reservations: UnsafeMutableBufferPointer<ReservationRecord>
+  private let index: UnsafeMutablePointer<UserAddressSpaceIndex>
   public let architecture: MemoryArchitecture
   public let pageSize: UInt64
   public let userBits: UInt8
@@ -95,6 +113,7 @@ public struct UserAddressSpace: ~Copyable {
   public init?(
     mappings: UnsafeMutableBufferPointer<MappingRecord>,
     reservations: UnsafeMutableBufferPointer<ReservationRecord>,
+    index: UnsafeMutablePointer<UserAddressSpaceIndex>,
     architecture: MemoryArchitecture, userBits: UInt8
   ) {
     guard !mappings.isEmpty, !reservations.isEmpty,
@@ -103,22 +122,292 @@ public struct UserAddressSpace: ~Copyable {
     let pageSize: UInt64 = architecture == .aarch64 ? 16384 : 4096
     for i in mappings.indices { mappings[i] = MappingRecord() }
     for i in reservations.indices { reservations[i] = ReservationRecord() }
+    index.pointee = UserAddressSpaceIndex()
     self.mappings = mappings
     self.reservations = reservations
+    self.index = index
     self.architecture = architecture
     self.pageSize = pageSize
     self.userBits = userBits
+    rebuildFreeMappingList()
+  }
+
+  /// Rebuild the intrusive free-list half of the index after wholesale record
+  /// initialization or teardown. Ordinary insertions and removals update both
+  /// halves incrementally and never scan the fixed mapping table.
+  private func rebuildFreeMappingList() {
+    var head = -1
+    for slot in stride(from: mappings.count - 1, through: 0, by: -1) {
+      mappings[slot].indexNext = head
+      head = slot
+    }
+    index.pointee.mappingFreeHead = head
+    index.pointee.freeMappings = mappings.count
+    index.pointee.activeMappings = 0
+  }
+
+  /// Claim one inactive mapping record in constant time.
+  private func claimFreeMappingSlot() -> Int? {
+    let slot = index.pointee.mappingFreeHead
+    guard slot >= 0, mappings.indices.contains(slot), !mappings[slot].active,
+      index.pointee.freeMappings != 0
+    else { return nil }
+    index.pointee.mappingFreeHead = mappings[slot].indexNext
+    index.pointee.freeMappings -= 1
+    mappings[slot].indexNext = -1
+    return slot
+  }
+
+  /// Return a mapping record to the free list after its AVL node has already
+  /// been unlinked. The record is fully reset before publication so no stale
+  /// object or rights metadata can reach a later mapping.
+  private func releaseMappingSlot(_ slot: Int) {
+    mappings[slot] = MappingRecord()
+    mappings[slot].indexNext = index.pointee.mappingFreeHead
+    index.pointee.mappingFreeHead = slot
+    index.pointee.freeMappings += 1
+  }
+
+  private func height(_ slot: Int) -> Int {
+    slot < 0 ? 0 : Int(mappings[slot].indexHeight)
+  }
+
+  private func updateHeight(_ slot: Int) {
+    mappings[slot].indexHeight = UInt8(
+      1 + max(height(mappings[slot].indexLeft), height(mappings[slot].indexRight)))
+  }
+
+  private func rotateLeft(_ root: Int) -> Int {
+    let right = mappings[root].indexRight
+    let transferred = mappings[right].indexLeft
+    mappings[root].indexRight = transferred
+    mappings[right].indexLeft = root
+    updateHeight(root)
+    updateHeight(right)
+    return right
+  }
+
+  private func rotateRight(_ root: Int) -> Int {
+    let left = mappings[root].indexLeft
+    let transferred = mappings[left].indexRight
+    mappings[root].indexLeft = transferred
+    mappings[left].indexRight = root
+    updateHeight(root)
+    updateHeight(left)
+    return left
+  }
+
+  /// Restore the AVL height invariant at one node. Rotations move only the
+  /// fixed record links; object handles, rights and backing state never copy.
+  private func rebalanced(_ root: Int) -> Int {
+    updateHeight(root)
+    let balance = height(mappings[root].indexLeft) - height(mappings[root].indexRight)
+    if balance > 1 {
+      let left = mappings[root].indexLeft
+      if height(mappings[left].indexLeft) < height(mappings[left].indexRight) {
+        mappings[root].indexLeft = rotateLeft(left)
+      }
+      return rotateRight(root)
+    }
+    if balance < -1 {
+      let right = mappings[root].indexRight
+      if height(mappings[right].indexRight) < height(mappings[right].indexLeft) {
+        mappings[root].indexRight = rotateRight(right)
+      }
+      return rotateLeft(root)
+    }
+    return root
+  }
+
+  /// Insert one active record keyed by its unique base. AVL height over the
+  /// §32 maximum of 1,048,576 mappings is below 30, so the recursion has the
+  /// static 64-frame kernel bound required by §8.1 even for any representable
+  /// capacity on a 64-bit machine.
+  private func insertNode(_ root: Int, slot: Int) -> Int {
+    guard root >= 0 else { return slot }
+    if mappings[slot].base < mappings[root].base {
+      mappings[root].indexLeft = insertNode(mappings[root].indexLeft, slot: slot)
+    } else {
+      mappings[root].indexRight = insertNode(mappings[root].indexRight, slot: slot)
+    }
+    return rebalanced(root)
+  }
+
+  /// Remove and return the minimum node in a subtree, preserving the actual
+  /// records rather than copying mapping payloads between slots.
+  private func removeMinimum(_ root: Int) -> (minimum: Int, root: Int) {
+    let left = mappings[root].indexLeft
+    guard left >= 0 else {
+      return (root, mappings[root].indexRight)
+    }
+    let removed = removeMinimum(left)
+    mappings[root].indexLeft = removed.root
+    return (removed.minimum, rebalanced(root))
+  }
+
+  /// Delete one node by base. Two-child deletion splices the inorder
+  /// successor into the deleted node's position structurally; slot identity
+  /// and payload ownership therefore remain stable for every live mapping.
+  private func removeNode(_ root: Int, base: UInt64) -> Int {
+    guard root >= 0 else { return -1 }
+    if base < mappings[root].base {
+      mappings[root].indexLeft = removeNode(mappings[root].indexLeft, base: base)
+      return rebalanced(root)
+    }
+    if base > mappings[root].base {
+      mappings[root].indexRight = removeNode(mappings[root].indexRight, base: base)
+      return rebalanced(root)
+    }
+    let left = mappings[root].indexLeft
+    let right = mappings[root].indexRight
+    if left < 0 { return right }
+    if right < 0 { return left }
+    let successor = removeMinimum(right)
+    mappings[successor.minimum].indexLeft = left
+    mappings[successor.minimum].indexRight = successor.root
+    return rebalanced(successor.minimum)
+  }
+
+  private func insertIndex(_ slot: Int) {
+    mappings[slot].indexNext = -1
+    mappings[slot].indexLeft = -1
+    mappings[slot].indexRight = -1
+    mappings[slot].indexHeight = 1
+    index.pointee.treeRoot = insertNode(index.pointee.treeRoot, slot: slot)
+    index.pointee.activeMappings += 1
+  }
+
+  private func removeIndex(_ slot: Int) {
+    index.pointee.treeRoot = removeNode(index.pointee.treeRoot, base: mappings[slot].base)
+    mappings[slot].indexNext = -1
+    mappings[slot].indexLeft = -1
+    mappings[slot].indexRight = -1
+    mappings[slot].indexHeight = 0
+    index.pointee.activeMappings -= 1
+  }
+
+  private func clearIndex() {
+    index.pointee.treeRoot = -1
+    rebuildFreeMappingList()
+  }
+
+  /// Balanced-tree lookup. Because mappings never overlap, ordering by base is
+  /// sufficient: an address below this base goes left, one at or after the end
+  /// goes right, and anything else is inside this mapping.
+  private func lookupSlot(_ address: UInt64, probes: UnsafeMutablePointer<Int>? = nil) -> Int? {
+    var slot = index.pointee.treeRoot
+    while slot >= 0 {
+      probes?.pointee += 1
+      if address < mappings[slot].base {
+        slot = mappings[slot].indexLeft
+      } else if address >= mappings[slot].base + mappings[slot].size {
+        slot = mappings[slot].indexRight
+      } else {
+        return slot
+      }
+    }
+    return nil
+  }
+
+  /// Diagnostic evidence that lookup cost is tree depth, not unrelated mapping
+  /// count. Conformance tests use this; production fault handling does not.
+  borrowing func lookupProbeCount(_ address: UInt64) -> Int {
+    var probes = 0
+    _ = lookupSlot(address, probes: &probes)
+    return probes
+  }
+
+  /// Visit every live mapping overlapping `[base, end)`. The AVL ordering and
+  /// the no-overlap invariant make the pruning exact: everything in the left
+  /// subtree ends no later than this mapping starts, and everything in the
+  /// right subtree starts no earlier than this mapping ends. The cost is tree
+  /// depth plus overlapping mappings, never unrelated mappings elsewhere in
+  /// the address space.
+  private func walkOverlappingMappings(
+    _ node: Int, base: UInt64, end: UInt64, visit: (Int) -> Void
+  ) {
+    guard node >= 0 else { return }
+    let mappingBase = mappings[node].base
+    let mappingEnd = mappings[node].base + mappings[node].size
+    if base < mappingBase {
+      walkOverlappingMappings(mappings[node].indexLeft, base: base, end: end, visit: visit)
+    }
+    if base < mappingEnd && end > mappingBase { visit(node) }
+    if end > mappingEnd {
+      walkOverlappingMappings(mappings[node].indexRight, base: base, end: end, visit: visit)
+    }
+  }
+
+  private func forEachOverlappingMapping(
+    base: UInt64, size: UInt64, visit: (Int) -> Void
+  ) {
+    guard size != 0, validExtent(base, length: size) else { return }
+    walkOverlappingMappings(
+      index.pointee.treeRoot, base: base, end: base + size, visit: visit)
+  }
+
+  /// First mapping whose base is not below `base`. Mappings do not overlap,
+  /// so after edge splitting repeated lower-bound removal visits exactly the
+  /// mappings contained in a range without scanning holes or unrelated slots.
+  private func lowerBoundSlot(_ base: UInt64) -> Int? {
+    var node = index.pointee.treeRoot
+    var candidate = -1
+    while node >= 0 {
+      if mappings[node].base >= base {
+        candidate = node
+        node = mappings[node].indexLeft
+      } else {
+        node = mappings[node].indexRight
+      }
+    }
+    return candidate >= 0 ? candidate : nil
+  }
+
+  /// Exact collision test over guarded mapping extents. Guard intervals are
+  /// part of the same non-overlapping ordered extents as their mappings, so
+  /// the AVL tree prunes this search in the same way as an access lookup.
+  private func occupiedNode(_ node: Int, base: UInt64, end: UInt64) -> Bool {
+    guard node >= 0 else { return false }
+    let first = mappings[node].base - mappings[node].guardBefore
+    let last = mappings[node].base + mappings[node].size + mappings[node].guardAfter
+    if base < first,
+      occupiedNode(mappings[node].indexLeft, base: base, end: end)
+    { return true }
+    if base < last && end > first { return true }
+    if end > last {
+      return occupiedNode(mappings[node].indexRight, base: base, end: end)
+    }
+    return false
   }
 
   private func occupied(_ base: UInt64, length: UInt64) -> Bool {
     guard validExtent(base, length: length) else { return true }
-    let end = base + length
-    for i in mappings.indices where mappings[i].active {
-      let first = mappings[i].base - mappings[i].guardBefore
-      let last = mappings[i].base + mappings[i].size + mappings[i].guardAfter
-      if base < last && end > first { return true }
-    }
-    return false
+    return occupiedNode(index.pointee.treeRoot, base: base, end: base + length)
+  }
+
+  /// Furthest end of any guarded mapping extent overlapping `[base, end)`.
+  /// The tree pruning is the same as `occupiedNode`: guarded extents are
+  /// non-overlapping and therefore ordered with their mapping bases. Placement
+  /// uses this to skip directly over blockers rather than scanning unrelated
+  /// mappings elsewhere in the fixed table.
+  private func overlappingOccupiedEndNode(_ node: Int, base: UInt64, end: UInt64) -> UInt64? {
+    guard node >= 0 else { return nil }
+    let first = mappings[node].base - mappings[node].guardBefore
+    let last = mappings[node].base + mappings[node].size + mappings[node].guardAfter
+    var result: UInt64? = nil
+    if base < first,
+      let left = overlappingOccupiedEndNode(mappings[node].indexLeft, base: base, end: end)
+    { result = left }
+    if base < last && end > first { result = max(result ?? 0, last) }
+    if end > last,
+      let right = overlappingOccupiedEndNode(mappings[node].indexRight, base: base, end: end)
+    { result = max(result ?? 0, right) }
+    return result
+  }
+
+  private func overlappingOccupiedEnd(_ base: UInt64, length: UInt64) -> UInt64? {
+    guard validExtent(base, length: length) else { return nil }
+    return overlappingOccupiedEndNode(index.pointee.treeRoot, base: base, end: base + length)
   }
 
   private func reserved(_ base: UInt64, length: UInt64) -> Bool {
@@ -162,14 +451,11 @@ public struct UserAddressSpace: ~Copyable {
     guard let slot = reservations.indices.first(where: {
       reservations[$0].active && reservations[$0].base == base
     }) else { return false }
-    for i in mappings.indices where mappings[i].active {
-      if fitsReservation(
-        mappings[i].base, size: mappings[i].size, reservedBase: reservations[slot].base,
-        reservedSize: reservations[slot].size)
-      {
-        return false
-      }
-    }
+    var hasMapping = false
+    forEachOverlappingMapping(
+      base: reservations[slot].base, size: reservations[slot].size
+    ) { _ in hasMapping = true }
+    if hasMapping { return false }
     reservations[slot] = ReservationRecord()
     return true
   }
@@ -214,8 +500,7 @@ public struct UserAddressSpace: ~Copyable {
       alignedTo(guardBefore, alignment: pageSize), alignedTo(guardAfter, alignment: pageSize),
       validateObject(
         space, object: object, offset: objectOffset, size: size, protection: protection,
-        readRight: readRight, writeRight: writeRight, executeRight: executeRight),
-      let slot = mappings.indices.first(where: { !mappings[$0].active })
+        readRight: readRight, writeRight: writeRight, executeRight: executeRight)
     else { return nil }
     let base: UInt64
     if let fixed = fixedBase {
@@ -234,6 +519,9 @@ public struct UserAddressSpace: ~Copyable {
       else { return nil }
       base = dynamicBase
     }
+    // Claim capacity only after every placement rule has passed. A failed
+    // fixed or dynamic placement must not consume a fixed mapping record.
+    guard let slot = claimFreeMappingSlot() else { return nil }
     mappings[slot].active = true
     mappings[slot].base = base
     mappings[slot].size = size
@@ -250,28 +538,25 @@ public struct UserAddressSpace: ~Copyable {
     mappings[slot].executeRight = executeRight
     mappings[slot].guardBefore = guardBefore
     mappings[slot].guardAfter = guardAfter
+    insertIndex(slot)
     return base
   }
 
   public borrowing func lookup(_ address: UInt64, write: Bool, execute: Bool) -> MappingInfo? {
-    for i in mappings.indices where mappings[i].active {
-      if address >= mappings[i].base && address < mappings[i].base + mappings[i].size {
-        let offset = address - mappings[i].base
-        let protection = mappings[i].protection
-        if protection == .none { return nil }
-        if execute && protection != .readExecute { return nil }
-        if write && protection != .readWrite { return nil }
-        if !execute && protection == .readExecute && write { return nil }
-        return MappingInfo(
-          base: mappings[i].base, size: mappings[i].size,
-          objectOffset: mappings[i].objectOffset + offset, protection: protection,
-          options: mappings[i].options,
-          readRight: mappings[i].readRight, writeRight: mappings[i].writeRight,
-          executeRight: mappings[i].executeRight,
-          object: mappings[i].object)
-      }
-    }
-    return nil
+    guard let i = lookupSlot(address) else { return nil }
+    let offset = address - mappings[i].base
+    let protection = mappings[i].protection
+    if protection == .none { return nil }
+    if execute && protection != .readExecute { return nil }
+    if write && protection != .readWrite { return nil }
+    if !execute && protection == .readExecute && write { return nil }
+    return MappingInfo(
+      base: mappings[i].base, size: mappings[i].size,
+      objectOffset: mappings[i].objectOffset + offset, protection: protection,
+      options: mappings[i].options,
+      readRight: mappings[i].readRight, writeRight: mappings[i].writeRight,
+      executeRight: mappings[i].executeRight,
+      object: mappings[i].object)
   }
 
   /// §13.5 end-to-end user fault composition: the architecture layer supplies
@@ -357,56 +642,15 @@ public struct UserAddressSpace: ~Copyable {
   /// object-offset accounting and any transparent large-page state without an
   /// explicit spec operation.
   public borrowing func unmap(base: UInt64) -> Bool {
-    guard let slot = mappings.indices.first(where: {
-      mappings[$0].active && mappings[$0].base == base
-    }) else { return false }
-    mappings[slot] = MappingRecord()
+    guard let slot = lookupSlot(base), mappings[slot].base == base else { return false }
+    removeIndex(slot)
+    releaseMappingSlot(slot)
     return true
   }
 
   /// The mapping record holding a bisected fragment, for range operations.
   private func freeMappingSlots() -> Int {
-    var count = 0
-    for i in mappings.indices where !mappings[i].active { count += 1 }
-    return count
-  }
-
-  /// Mark every mapping overlapping [base, base+size) in its fixed record.
-  /// The operation is serialized and clears each mark before transforming the
-  /// record, so this supplies hit storage without a heap-allocated slot list.
-  private func markOverlapping(_ base: UInt64, size: UInt64) -> Int {
-    let end = base + size
-    var count = 0
-    for i in mappings.indices {
-      mappings[i].rangeMark = 0
-      guard mappings[i].active else { continue }
-      if base < mappings[i].base + mappings[i].size && end > mappings[i].base {
-        mappings[i].rangeMark = 1
-        count += 1
-      }
-    }
-    return count
-  }
-
-  private func clearRangeMarks() {
-    for i in mappings.indices { mappings[i].rangeMark = 0 }
-  }
-
-  /// Bytes of [base, base+size) covered by mappings. Mappings cannot overlap
-  /// one another, so a sum exact to `size` proves contiguous coverage without
-  /// sorting their records by address.
-  private func coveredBytes(_ base: UInt64, size: UInt64) -> UInt64? {
-    let end = base + size
-    var covered: UInt64 = 0
-    for i in mappings.indices where mappings[i].active {
-      let start = max(base, mappings[i].base)
-      let finish = min(end, mappings[i].base + mappings[i].size)
-      guard start < finish else { continue }
-      let (sum, overflow) = covered.addingReportingOverflow(finish - start)
-      guard !overflow else { return nil }
-      covered = sum
-    }
-    return covered
+    index.pointee.freeMappings
   }
 
   /// Split the mapping in slot at the interior boundary `at`, keeping the
@@ -416,10 +660,9 @@ public struct UserAddressSpace: ~Copyable {
   private func splitMapping(_ slot: Int, at boundary: UInt64) -> Int? {
     let headLength = boundary - mappings[slot].base
     guard headLength != 0, headLength < mappings[slot].size,
-      let tail = mappings.indices.first(where: { !mappings[$0].active })
+      let tail = claimFreeMappingSlot()
     else { return nil }
     mappings[tail] = mappings[slot]
-    mappings[tail].rangeMark = 0
     mappings[tail].base = boundary
     mappings[tail].size = mappings[slot].size - headLength
     mappings[tail].objectOffset = mappings[slot].objectOffset + headLength
@@ -430,15 +673,42 @@ public struct UserAddressSpace: ~Copyable {
     mappings[tail].guardBefore = 0
     mappings[slot].options &= ~UInt32(MemoryCallConstants.mapGuardAbove)
     mappings[tail].options &= ~UInt32(MemoryCallConstants.mapGuardBelow)
+    insertIndex(tail)
     return tail
   }
 
+  /// Number of additional records needed to make `base` and `end` exact
+  /// mapping boundaries. One original straddler consumes two records: the
+  /// first split creates the in-range tail and the second divides that tail.
+  private func edgeSplitCount(base: UInt64, end: UInt64) -> Int {
+    var extra = 0
+    if let head = lookupSlot(base), mappings[head].base < base { extra += 1 }
+    if let tail = lookupSlot(end - 1), mappings[tail].base < end,
+      mappings[tail].base + mappings[tail].size > end
+    { extra += 1 }
+    return extra
+  }
+
+  /// Split the at-most-two mappings crossed by the range boundaries. After
+  /// this succeeds every overlapping mapping either lies wholly inside the
+  /// range or wholly outside it.
+  private func splitRangeEdges(base: UInt64, end: UInt64) -> Bool {
+    if let head = lookupSlot(base), mappings[head].base < base {
+      guard splitMapping(head, at: base) != nil else { return false }
+    }
+    if let tail = lookupSlot(end - 1), mappings[tail].base < end,
+      mappings[tail].base + mappings[tail].size > end
+    {
+      guard splitMapping(tail, at: end) != nil else { return false }
+    }
+    return true
+  }
+
   /// Unmap every page of [base, base+size), splitting partial edge mappings
-  /// exactly once each. Atomic: capacity and alignment are validated before
-  /// any record changes, so false leaves every record untouched. The page
-  /// tables and TLB are the composition layer's concern after success. The
-  /// removal callback is serialized foreign bookkeeping only; it must not
-  /// reenter this address space.
+  /// exactly once each. Capacity and alignment are validated before any record
+  /// changes. Removal repeatedly uses the first mapping at or after the range
+  /// base, so the cost is logarithmic index work plus the mappings actually
+  /// removed — never a scan of unrelated mappings or empty fixed slots.
   public borrowing func unmapRange(
     base: UInt64, size: UInt64,
     removedMapping: ((MemoryObjectHandle, UInt64) -> Void)? = nil
@@ -446,55 +716,22 @@ public struct UserAddressSpace: ~Copyable {
     guard size != 0, alignedTo(base, alignment: pageSize), alignedTo(size, alignment: pageSize),
       validExtent(base, length: size)
     else { return false }
-    let hitCount = markOverlapping(base, size: size)
-    if hitCount == 0 { return true }
     let end = base + size
-    // A straddling mapping (both edges inside) needs two records: the
-    // existing slot plus two free slots. Interior-edge mappings need one.
-    var extra = 0
-    for slot in mappings.indices where mappings[slot].active && mappings[slot].rangeMark != 0 {
-      let m = mappings[slot]
-      let coversHead = m.base < base
-      let coversTail = m.base + m.size > end
-      if coversHead && coversTail { extra += 2 }
-      else if coversHead || coversTail { extra += 1 }
-    }
-    guard extra <= freeMappingSlots() else {
-      clearRangeMarks()
-      return false
-    }
-    // Split straddlers and edge mappings first so removal is exact. Marks are
-    // cleared before splitting because the new fragments must not be mistaken
-    // for additional original hits when their slots appear later in the table.
-    for slot in mappings.indices {
-      guard mappings[slot].active, mappings[slot].rangeMark != 0 else { continue }
-      let originalBase = mappings[slot].base
-      let originalEnd = mappings[slot].base + mappings[slot].size
-      mappings[slot].rangeMark = 0
-      if originalBase < base && originalEnd > end {
-        guard let tailSlot = splitMapping(slot, at: base),
-          splitMapping(tailSlot, at: end) != nil
-        else {
-          clearRangeMarks()
-          return false
-        }
-      } else if originalBase < base {
-        guard splitMapping(slot, at: base) != nil else {
-          clearRangeMarks()
-          return false
-        }
-      } else if originalEnd > end {
-        guard splitMapping(slot, at: end) != nil else {
-          clearRangeMarks()
-          return false
-        }
-      }
-    }
-    for slot in mappings.indices where mappings[slot].active {
-      if mappings[slot].base >= base && mappings[slot].base + mappings[slot].size <= end {
-        if let removedMapping { removedMapping(mappings[slot].object, mappings[slot].size) }
-        mappings[slot] = MappingRecord()
-      }
+    var hitCount = 0
+    forEachOverlappingMapping(base: base, size: size) { _ in hitCount += 1 }
+    if hitCount == 0 { return true }
+    guard edgeSplitCount(base: base, end: end) <= freeMappingSlots(),
+      splitRangeEdges(base: base, end: end)
+    else { return false }
+    while let slot = lowerBoundSlot(base), mappings[slot].base < end {
+      let mappingEnd = mappings[slot].base + mappings[slot].size
+      // Edge splitting makes every overlapping fragment wholly interior. A
+      // partial fragment here is internal index corruption; stop rather than
+      // widening the removal beyond the caller's exact range.
+      guard mappingEnd <= end else { return false }
+      if let removedMapping { removedMapping(mappings[slot].object, mappings[slot].size) }
+      removeIndex(slot)
+      releaseMappingSlot(slot)
     }
     return true
   }
@@ -566,18 +803,19 @@ public struct UserAddressSpace: ~Copyable {
   ) {
     guard size != 0, validExtent(base, length: size) else { return }
     let end = base + size
-    for i in mappings.indices where mappings[i].active {
-      let mappingEnd = mappings[i].base + mappings[i].size
-      let start = max(base, mappings[i].base)
+    forEachOverlappingMapping(base: base, size: size) { slot in
+      let mappingEnd = mappings[slot].base + mappings[slot].size
+      let start = max(base, mappings[slot].base)
       let finish = min(end, mappingEnd)
-      if start < finish { visit(mappings[i].object, finish - start) }
+      visit(mappings[slot].object, finish - start)
     }
   }
 
   /// Change protection on every page of [base, base+size), splitting partial
-  /// edge mappings as unmapRange does. Every fragment must satisfy the same
-  /// object-state validation as a fresh map with the new protection; any
-  /// failure leaves all records unchanged.
+  /// edge mappings as unmapRange does. Validation and coverage traversal are
+  /// proportional to tree depth plus overlapping mappings. Every fragment
+  /// must satisfy the same object-state validation as a fresh map with the
+  /// new protection; any validation failure leaves all records unchanged.
   public borrowing func protectRange(
     base: UInt64, size: UInt64, protection: MemoryProtection,
     space: borrowing MemoryObjectSpace
@@ -586,65 +824,38 @@ public struct UserAddressSpace: ~Copyable {
       validExtent(base, length: size)
     else { return false }
     let end = base + size
-    let hitCount = markOverlapping(base, size: size)
+    var hitCount = 0
+    var covered: UInt64 = 0
+    var coverageOverflow = false
+    forEachOverlappingMapping(base: base, size: size) { slot in
+      hitCount += 1
+      let start = max(base, mappings[slot].base)
+      let finish = min(end, mappings[slot].base + mappings[slot].size)
+      let (sum, overflow) = covered.addingReportingOverflow(finish - start)
+      if overflow { coverageOverflow = true } else { covered = sum }
+    }
     // The whole range must be covered: protecting an unmapped page is never
     // a silent partial success. Non-overlapping mappings make the exact byte
     // sum equivalent to contiguous coverage, without sorting or allocating.
-    guard hitCount != 0, coveredBytes(base, size: size) == size else {
-      clearRangeMarks()
-      return false
-    }
-    var extra = 0
-    for slot in mappings.indices where mappings[slot].active && mappings[slot].rangeMark != 0 {
-      let m = mappings[slot]
-      let coversHead = m.base < base
-      let coversTail = m.base + m.size > end
-      if coversHead && coversTail { extra += 2 }
-      else if coversHead || coversTail { extra += 1 }
-      let overlapStart = max(base, m.base)
-      let overlapEnd = min(end, m.base + m.size)
-      guard validateObject(
-        space, object: m.object, offset: m.objectOffset + overlapStart - m.base,
+    guard hitCount != 0, !coverageOverflow, covered == size else { return false }
+    var valid = true
+    forEachOverlappingMapping(base: base, size: size) { slot in
+      let overlapStart = max(base, mappings[slot].base)
+      let overlapEnd = min(end, mappings[slot].base + mappings[slot].size)
+      if !validateObject(
+        space, object: mappings[slot].object,
+        offset: mappings[slot].objectOffset + overlapStart - mappings[slot].base,
         size: overlapEnd - overlapStart,
-        protection: protection, readRight: m.readRight,
-        writeRight: m.writeRight, executeRight: m.executeRight)
-      else {
-        clearRangeMarks()
-        return false
-      }
+        protection: protection, readRight: mappings[slot].readRight,
+        writeRight: mappings[slot].writeRight, executeRight: mappings[slot].executeRight)
+      { valid = false }
     }
-    guard extra <= freeMappingSlots() else {
-      clearRangeMarks()
-      return false
-    }
-    for slot in mappings.indices {
-      guard mappings[slot].active, mappings[slot].rangeMark != 0 else { continue }
-      let originalBase = mappings[slot].base
-      let originalEnd = mappings[slot].base + mappings[slot].size
-      mappings[slot].rangeMark = 0
-      if originalBase < base && originalEnd > end {
-        guard let tailSlot = splitMapping(slot, at: base),
-          splitMapping(tailSlot, at: end) != nil
-        else {
-          clearRangeMarks()
-          return false
-        }
-      } else if originalBase < base {
-        guard splitMapping(slot, at: base) != nil else {
-          clearRangeMarks()
-          return false
-        }
-      } else if originalEnd > end {
-        guard splitMapping(slot, at: end) != nil else {
-          clearRangeMarks()
-          return false
-        }
-      }
-    }
-    for slot in mappings.indices where mappings[slot].active {
-      if mappings[slot].base >= base && mappings[slot].base + mappings[slot].size <= end {
-        mappings[slot].protection = protection
-      }
+    guard valid,
+      edgeSplitCount(base: base, end: end) <= freeMappingSlots(),
+      splitRangeEdges(base: base, end: end)
+    else { return false }
+    forEachOverlappingMapping(base: base, size: size) { slot in
+      mappings[slot].protection = protection
     }
     return true
   }
@@ -667,18 +878,14 @@ public struct UserAddressSpace: ~Copyable {
   /// Describe the mapping or reservation containing `address` without
   /// access-type filtering: nil when nothing covers it.
   public borrowing func queryMapping(_ address: UInt64) -> MappingInfo? {
-    for i in mappings.indices where mappings[i].active {
-      if address >= mappings[i].base && address < mappings[i].base + mappings[i].size {
-        return MappingInfo(
-          base: mappings[i].base, size: mappings[i].size,
-          objectOffset: mappings[i].objectOffset, protection: mappings[i].protection,
-          options: mappings[i].options,
-          readRight: mappings[i].readRight, writeRight: mappings[i].writeRight,
-          executeRight: mappings[i].executeRight,
-          object: mappings[i].object)
-      }
-    }
-    return nil
+    guard let i = lookupSlot(address) else { return nil }
+    return MappingInfo(
+      base: mappings[i].base, size: mappings[i].size,
+      objectOffset: mappings[i].objectOffset, protection: mappings[i].protection,
+      options: mappings[i].options,
+      readRight: mappings[i].readRight, writeRight: mappings[i].writeRight,
+      executeRight: mappings[i].executeRight,
+      object: mappings[i].object)
   }
 
   /// Retire every mapping when its owning address space is torn down.
@@ -687,6 +894,7 @@ public struct UserAddressSpace: ~Copyable {
       visit(mappings[i].object, mappings[i].size)
       mappings[i] = MappingRecord()
     }
+    clearIndex()
   }
 
   /// The reservation extent containing `address`, for query and release
@@ -760,13 +968,9 @@ public struct UserAddressSpace: ~Copyable {
     {
       var blocked = false
       var skip = candidate
-      for i in mappings.indices where mappings[i].active {
-        let first = mappings[i].base - mappings[i].guardBefore
-        let last = mappings[i].base + mappings[i].size + mappings[i].guardAfter
-        if candidate < last && candidate + guardedSize > first {
-          blocked = true
-          skip = max(skip, last)
-        }
+      if let occupiedEnd = overlappingOccupiedEnd(candidate, length: guardedSize) {
+        blocked = true
+        skip = max(skip, occupiedEnd)
       }
       for i in reservations.indices where reservations[i].active {
         let rEnd = reservations[i].base + reservations[i].size

@@ -5,6 +5,7 @@ import Testing
   var objectSlots = [MemoryObjectRecord](repeating: MemoryObjectRecord(), count: 2)
   var entrySlots = [MemoryObjectPage](repeating: MemoryObjectPage(), count: 4)
   var pageSlots = [MemoryPageSlot](repeating: MemoryPageSlot(), count: 2)
+  var memoryIndex = MemoryObjectSpaceIndex()
   let backing = UnsafeMutableRawPointer.allocate(byteCount: 8192, alignment: 4096)
   defer { backing.deallocate() }
   objectSlots.withUnsafeMutableBufferPointer { objects in
@@ -13,6 +14,7 @@ import Testing
         let bytes = UnsafeMutableRawBufferPointer(start: backing, count: 8192)
         guard let memory = MemoryObjectSpace(
           objects: objects, entries: entries, pages: pages, bytes: bytes,
+          index: &memoryIndex,
           pageCapacity: 2, pageSize: 4096),
           let data = memory.create(kind: .anonymous, pages: 1),
           let code = memory.create(kind: .code, pages: 1)
@@ -26,8 +28,9 @@ import Testing
         mappingSlots.withUnsafeMutableBufferPointer { mappings in
           reservationSlots.withUnsafeMutableBufferPointer { reservations in
             bindingSlots.withUnsafeMutableBufferPointer { bindingBuffer in
+              var addressIndex = UserAddressSpaceIndex()
               guard let user = UserAddressSpace(
-                mappings: mappings, reservations: reservations, architecture: .x64, userBits: 47)
+                mappings: mappings, reservations: reservations, index: &addressIndex, architecture: .x64, userBits: 47)
               else {
                 Issue.record("address space")
                 return
@@ -129,6 +132,7 @@ import Testing
   var objectSlots = [MemoryObjectRecord](repeating: MemoryObjectRecord(), count: 1)
   var entrySlots = [MemoryObjectPage](repeating: MemoryObjectPage(), count: 2)
   var pageSlots = [MemoryPageSlot](repeating: MemoryPageSlot(), count: 3)
+  var memoryIndex = MemoryObjectSpaceIndex()
   let backing = UnsafeMutableRawPointer.allocate(byteCount: 3 * 4096, alignment: 4096)
   defer { backing.deallocate() }
   objectSlots.withUnsafeMutableBufferPointer { objects in
@@ -137,6 +141,7 @@ import Testing
         let bytes = UnsafeMutableRawBufferPointer(start: backing, count: 3 * 4096)
         guard let memory = MemoryObjectSpace(
           objects: objects, entries: entries, pages: pages, bytes: bytes,
+          index: &memoryIndex,
           pageCapacity: 2, pageSize: 4096),
           let data = memory.create(kind: .anonymous, pages: 1)
         else {
@@ -194,8 +199,9 @@ import Testing
               mappingSlots.withUnsafeMutableBufferPointer { mappings in
                 reservationSlots.withUnsafeMutableBufferPointer { reservations in
                   bindingSlots.withUnsafeMutableBufferPointer { bindingBuffer in
+                    var addressIndex = UserAddressSpaceIndex()
                     guard let user = UserAddressSpace(
-                      mappings: mappings, reservations: reservations, architecture: .x64,
+                      mappings: mappings, reservations: reservations, index: &addressIndex, architecture: .x64,
                       userBits: 47)
                     else {
                       Issue.record("user space")
@@ -273,6 +279,7 @@ import Testing
   var objectSlots = [MemoryObjectRecord](repeating: MemoryObjectRecord(), count: 1)
   var entrySlots = [MemoryObjectPage](repeating: MemoryObjectPage(), count: 2)
   var pageSlots = [MemoryPageSlot](repeating: MemoryPageSlot(), count: 3)
+  var memoryIndex = MemoryObjectSpaceIndex()
   let backing = UnsafeMutableRawPointer.allocate(byteCount: 3 * 4096, alignment: 4096)
   defer { backing.deallocate() }
   objectSlots.withUnsafeMutableBufferPointer { objects in
@@ -281,6 +288,7 @@ import Testing
         let bytes = UnsafeMutableRawBufferPointer(start: backing, count: 3 * 4096)
         guard let memory = MemoryObjectSpace(
           objects: objects, entries: entries, pages: pages, bytes: bytes,
+          index: &memoryIndex,
           pageCapacity: 2, pageSize: 4096),
           let data = memory.create(kind: .anonymous, pages: 1)
         else {
@@ -356,8 +364,9 @@ import Testing
               mappingSlots.withUnsafeMutableBufferPointer { mappings in
                 reservationSlots.withUnsafeMutableBufferPointer { reservations in
                   bindingSlots.withUnsafeMutableBufferPointer { bindingBuffer in
+                    var addressIndex = UserAddressSpaceIndex()
                     guard let user = UserAddressSpace(
-                      mappings: mappings, reservations: reservations, architecture: .x64,
+                      mappings: mappings, reservations: reservations, index: &addressIndex, architecture: .x64,
                       userBits: 47)
                     else {
                       Issue.record("user space")

@@ -201,9 +201,16 @@ public func allocatorContext(_ flags: AllocatorFlags) -> AllocatorContext? {
   return nil
 }
 
+fileprivate enum JobChargeSlotState: UInt8 {
+  case virgin = 0
+  case occupied = 1
+  case reusable = 2
+}
+
 public struct JobChargeSlot {
   fileprivate var job: UInt64 = 0
   fileprivate var bytes: UInt64 = 0
+  fileprivate var state = JobChargeSlotState.virgin
   public init() {}
 }
 
@@ -218,12 +225,54 @@ public struct JobMemoryLedger: ~Copyable {
     self.slots = slots
   }
 
-  private func slot(_ job: UInt64, create: Bool) -> Int? {
-    guard job != 0 else { return nil }
-    if let existing = slots.indices.first(where: { slots[$0].job == job }) { return existing }
-    guard create, let empty = slots.indices.first(where: { slots[$0].job == 0 }) else { return nil }
-    slots[empty].job = job
-    return empty
+  private func hashIndex(_ job: UInt64) -> Int? {
+    guard !slots.isEmpty else { return nil }
+    var x = job
+    x ^= x >> 33
+    x &*= 0xff51_afd7_ed55_8ccd
+    x ^= x >> 33
+    x &*= 0xc4ce_b9fe_1a85_ec53
+    x ^= x >> 33
+    return Int(x % UInt64(slots.count))
+  }
+
+  /// Open-addressed lookup over the fixed charge table. A cleared charge is
+  /// a tombstone rather than a virgin terminator, preserving probes for jobs
+  /// inserted after it while keeping charge and uncharge independent of the
+  /// number of unrelated jobs in the table.
+  private func slot(
+    _ job: UInt64, create: Bool, probes: UnsafeMutablePointer<Int>? = nil
+  ) -> Int? {
+    guard job != 0, var probe = hashIndex(job) else { return nil }
+    var firstReusable = -1
+    for _ in 0..<slots.count {
+      probes?.pointee += 1
+      switch slots[probe].state {
+      case .virgin:
+        guard create else { return nil }
+        let selected = firstReusable >= 0 ? firstReusable : probe
+        slots[selected].job = job
+        slots[selected].state = .occupied
+        return selected
+      case .occupied:
+        if slots[probe].job == job { return probe }
+      case .reusable:
+        if firstReusable < 0 { firstReusable = probe }
+      }
+      probe = probe + 1 == slots.count ? 0 : probe + 1
+    }
+    guard create, firstReusable >= 0 else { return nil }
+    slots[firstReusable].job = job
+    slots[firstReusable].state = .occupied
+    return firstReusable
+  }
+
+  /// Diagnostic probe count used by conformance evidence; not part of the
+  /// allocator's operation semantics.
+  borrowing func lookupProbeCount(job: UInt64) -> Int {
+    var probes = 0
+    _ = slot(job, create: false, probes: &probes)
+    return probes
   }
 
   public borrowing func charge(job: UInt64, bytes: UInt64) -> Bool {
@@ -239,7 +288,10 @@ public struct JobMemoryLedger: ~Copyable {
       return false
     }
     slots[slot].bytes -= bytes
-    if slots[slot].bytes == 0 { slots[slot].job = 0 }
+    if slots[slot].bytes == 0 {
+      slots[slot].job = 0
+      slots[slot].state = .reusable
+    }
     return true
   }
 
