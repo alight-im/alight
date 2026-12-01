@@ -980,6 +980,84 @@ if have_swiftq; then
         --scratch-path "$out/host-boot-update" --filter TarwinUpdateTests
     run_swiftq swift test --package-path "$root/tarwin-panic/recovery" \
         --scratch-path "$out/host-panic-recovery" --filter TarwinPanicRecoveryTests
+
+    # Driver unit integration: every driver package's host suite exercises its
+    # production logic — queue geometry, wire formats, validation and state
+    # machines — against simulated device surfaces. These are portable host
+    # component tests of the same driver binaries the QEMU boots and the
+    # device-restart guest evidence above load; guest boot evidence never
+    # substitutes for each driver's own unit evidence. drivers/rtc and
+    # drivers/usb are absent: their test graphs pull the NativeDriverKit and
+    # LibTesseraTarwin packages, whose macOS v15 floor conflicts with the
+    # train's macOS v26 products, so their suites cannot compile until those
+    # packages' platforms are raised.
+    for driver_package in \
+        drivers/acpi-ec \
+        drivers/acpi-power \
+        drivers/acpi-thermal \
+        drivers/adreno-gpu \
+        drivers/gpio \
+        drivers/hid-sensors \
+        drivers/i2c-designware \
+        drivers/i2c-hid \
+        drivers/input \
+        drivers/nvme \
+        drivers/pinctrl \
+        drivers/platform \
+        drivers/ps2 \
+        drivers/scmi \
+        drivers/ufs \
+        drivers/usb-audio \
+        drivers/usb-bluetooth \
+        drivers/usb-ccid \
+        drivers/usb-dfu \
+        drivers/usb-net \
+        drivers/usb-printer \
+        drivers/usb-serial \
+        drivers/usb-storage \
+        drivers/usb-typec \
+        drivers/usb-video \
+        drivers/usb4
+    do
+        driver_scratch=$(echo "$driver_package" | tr / -)
+        run_swiftq swift test --package-path "$root/$driver_package" \
+            --scratch-path "$out/host-driver-$driver_scratch"
+    done
+
+    # Kernel sub-package and user-mode VMM unit integration: the split
+    # packages of the kernel primitives (IPC large messages, memory
+    # reclamation and virtualization, IPv6 and TCP, probe compilation and
+    # verification, scheduler energy, randomness, syscall channel, edge and
+    # wait-donation paths, trace debug-image and Perfetto export and the TRFS
+    # external reference) plus the reference VMM and its device models all
+    # carry portable host suites over their production implementations. The
+    # aggregate package tests above do not reach these targets: their own
+    # suites are the host component evidence for the paths the boots exercise.
+    # The kmetal-driver address and fence packages are absent for the same
+    # NativeDriverKit platform-floor conflict as drivers/rtc above.
+    for unit_package in \
+        tarwin-ipc/large \
+        tarwin-mm/reclaim \
+        tarwin-mm/virt \
+        tarwin-net/ipv6 \
+        tarwin-net/tcp \
+        tarwin-probe/compiler \
+        tarwin-probe/verified \
+        tarwin-sched/energy \
+        tarwin-security/random \
+        tarwin-syscall/channel-calls \
+        tarwin-syscall/edge \
+        tarwin-syscall/wait-donation \
+        tarwin-trace/debug-image \
+        tarwin-trace/export \
+        trfs/external-reference \
+        tvmm \
+        tvmm/devices
+    do
+        unit_scratch=$(echo "$unit_package" | tr / -)
+        run_swiftq swift test --package-path "$root/$unit_package" \
+            --scratch-path "$out/host-unit-$unit_scratch"
+    done
 else
     echo "host SwiftPM and release packaging integration: not run on this host (the swiftq compile queue is not available)" >&2
 fi
