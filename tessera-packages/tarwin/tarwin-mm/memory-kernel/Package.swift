@@ -16,6 +16,7 @@ let package = Package(
   dependencies: [
     .package(name: "TarwinMM", path: ".."),
     .package(name: "TarwinMMCalls", path: "../calls"),
+    .package(name: "TarwinMMReclaim", path: "../reclaim"),
     .package(path: "../../kcore"),
     .package(path: "../../tarwin-syscall"),
     .package(name: "TarwinProviders", path: "../../tarwin-syscall/providers"),
@@ -30,6 +31,7 @@ let package = Package(
       dependencies: [
         .product(name: "TarwinMM", package: "TarwinMM"),
         .product(name: "TarwinMMCalls", package: "TarwinMMCalls"),
+        .product(name: "TarwinMMReclaim", package: "TarwinMMReclaim"),
         .product(name: "KCore", package: "kcore"),
         .product(name: "TarwinABI", package: "tarwin-syscall"),
         .product(name: "TarwinSyscall", package: "tarwin-syscall"),
@@ -45,6 +47,7 @@ let package = Package(
         "TarwinMemoryKernel",
         .product(name: "TarwinMM", package: "TarwinMM"),
         .product(name: "TarwinMMCalls", package: "TarwinMMCalls"),
+        .product(name: "TarwinMMReclaim", package: "TarwinMMReclaim"),
         .product(name: "KCore", package: "kcore"),
         .product(name: "TarwinABI", package: "tarwin-syscall"),
         .product(name: "TarwinSyscall", package: "tarwin-syscall"),
