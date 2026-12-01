@@ -11,7 +11,7 @@ Contents
 5. Hardware requirements
 6. Boot
 7. Images and the loader
-8. The Kira kernel profile
+8. The Swift kernel profile
 9. Objects, handles and rights
 10. System calls
 11. Processes, jobs and threads
@@ -60,7 +60,7 @@ This document is the single normative specification of Tarwin, Tessera's kernel.
 | Document | Relationship |
 | --- | --- |
 | `LibTessera.md` | The system interface. Tarwin implements every LibTessera object and call natively (section 31). LibTessera is the only code that issues Tarwin system calls |
-| `TIR.md` | The kernel profile (TIR.md section 31.1) under which Tarwin is compiled; the device runtime whose loader Tarwin hosts (section 7) |
+| `TIR.md` | The device runtime whose loader Tarwin hosts (section 7), including its archive container and compile-service formats |
 | `TVISA.md` | The native image contents, thread control block, trap-site tables and hardening sequences Tarwin relies on and enforces |
 | `DeviceKit.md` | The driver model. Tarwin provides the kernel mechanisms drivers use (section 19); DeviceKit defines the driver API, matching and lifecycle |
 | `TRFS.md` | The file system, which runs in the kernel (section 20) |
@@ -330,7 +330,7 @@ The kernel is an image of profile `kernel`, linked for Tarwin's kernel code mode
 Tarwin's code is Swift compiled as Embedded Swift with strict concurrency checking, with these rules:
 
 1. `unsafe` blocks are the only place where raw pointers are dereferenced, MMIO is accessed, privileged assembly is called, or page tables are edited. Every `unsafe` block carries a comment stating the invariant it relies on; review rejects one without it.
-2. Floating-point and vector types appear only in functions marked `@KernelFloatingPoint` (TIR's `kernel.fp`), which bracket their use with the scheduler's lazy state save (section 12.10). Everything else is compiled with `no_fp_regs`.
+2. Floating-point and vector types appear only in functions marked `@KernelFloatingPoint`, which bracket their use with the scheduler's lazy state save (section 12.10). Everything else is compiled with `no_fp_regs`.
 3. Every function declares its context: `@AnyContext` (callable with interrupts disabled and while holding spinlocks), `@Sleepable` (may block). The default is `@Sleepable`. The compiler checks that `@AnyContext` code calls only `@AnyContext` code and never allocates with sleeping allocation flags (`TARWIN-K0001`).
 4. No unwinding: every kernel function is `nounwind`. Recoverable errors are `Result` values; unrecoverable ones panic (section 30).
 5. Recursion is allowed only where a static bound on depth is stated and checked by the stack analysis (section 8.3).
@@ -345,7 +345,7 @@ Each thread has a kernel stack of 32 KiB on aarch64 (two 16 KiB pages) and 24 Ki
 
 ### 8.4 Per-CPU data
 
-Per-CPU variables are globals with the `percpu` flag (TIR.md section 31.1). The per-CPU base is `TPIDR_EL1` on aarch64, `GS` base on x64, and on rv64 the `sscratch`-addressed per-CPU block whose address the kernel loads into `tp` on kernel entry (user `tp` is saved in the thread's trap frame).
+Per-CPU variables are globals with the kernel profile's `percpu` attribute. The per-CPU base is `TPIDR_EL1` on aarch64, `GS` base on x64, and on rv64 the `sscratch`-addressed per-CPU block whose address the kernel loads into `tp` on kernel entry (user `tp` is saved in the thread's trap frame).
 
 ---
 
@@ -663,9 +663,9 @@ The kernel maps physical memory in a non-executable direct map, keeps kernel sta
 
 ### 14.1 Entry points
 
-TIR's heap instructions in the kernel profile (TIR.md section 31.1) lower to these entry points:
+The Swift kernel profile's allocation operations lower to these entry points:
 
-| Entry point | TIR instruction |
+| Entry point | Kernel-profile operation |
 | --- | --- |
 | `Tarwin.Allocator.allocate(size, alignment, type, flags) -> ptr` | `heap.alloc.raw` |
 | `Tarwin.Allocator.allocateCounted(size, alignment, descriptor, type, flags) -> ptr` | `heap.alloc.counted` |
@@ -675,7 +675,7 @@ TIR's heap instructions in the kernel profile (TIR.md section 31.1) lower to the
 | `Tarwin.Allocator.retain(ptr)`, `release(ptr)` | Counted references |
 | `Tarwin.Allocator.weakNew(ptr)`, `weakLoad(ptr)`, `weakRelease(ptr)` | Weak references |
 
-`type` is the `typeid` of the allocated TIR type; `flags` select `Sleepable` or `AnyContext` allocation.
+`type` is the `typeid` of the allocated Swift type; `flags` select `Sleepable` or `AnyContext` allocation.
 
 ### 14.2 Type isolation
 
