@@ -216,7 +216,16 @@ func resolvePath(_ package: String, _ relative: String) -> String {
     for component in (package + "/" + relative).split(separator: "/") {
         switch component {
         case ".": break
-        case "..": if !parts.isEmpty { parts.removeLast() }
+        case "..":
+            if parts.isEmpty || parts.last == ".." {
+                // Keep an escape above the checkout root visible as one.
+                // Dropping it would reinterpret the dependency as a different
+                // root-relative package and could mirror-check or export the
+                // wrong tree.
+                parts.append("..")
+            } else {
+                parts.removeLast()
+            }
         default: parts.append(String(component))
         }
     }
@@ -290,13 +299,13 @@ func emitLines(_ name: String, _ values: [String]) {
     print("\(name)=\(values.joined(separator: " "))")
 }
 
-// Extract the parenthesised body of each `.testTarget` call. Manifests nest
-// arrays and product references inside those calls, so a regex that stops at
-// the first closing parenthesis cannot reliably find the target's custom
-// path. String contents do not count toward the nesting: interpolation in a
-// manifest string is data to this static scan, not a checkout path.
-func testTargetBlocks(in manifest: String) -> [String] {
-    let needle = ".testTarget"
+// Extract the parenthesised body of each call to one manifest API. Manifests
+// nest arrays and product references inside those calls, so a regex that
+// stops at the first closing parenthesis cannot reliably find a target's
+// custom path or a dependency's location. String contents do not count toward
+// the nesting: interpolation in a manifest string is data to this static
+// scan, not a checkout path.
+func callBlocks(named needle: String, in manifest: String) -> [String] {
     var blocks: [String] = []
     var searchStart = manifest.startIndex
     while let needleRange = manifest.range(
@@ -342,6 +351,14 @@ func testTargetBlocks(in manifest: String) -> [String] {
         searchStart = manifest.index(after: end)
     }
     return blocks
+}
+
+func testTargetBlocks(in manifest: String) -> [String] {
+    callBlocks(named: ".testTarget", in: manifest)
+}
+
+func packageDependencyBlocks(in manifest: String) -> [String] {
+    callBlocks(named: ".package", in: manifest)
 }
 
 // The test identifiers a release-validation filter may name: whole test
@@ -407,24 +424,37 @@ for package in packageDirs {
 
 var deps: [String: Set<String>] = [:]
 var unresolvedDeps: [String: Set<String>] = [:]
+var nonExportableDeps: [String: Set<String>] = [:]
 for (package, manifest) in manifests {
     var packageDeps: Set<String> = []
     var missing: Set<String> = []
-    for relative in groups(
-        "\\.package\\s*\\(\\s*(?:name:\\s*\"[^\"]*\"\\s*,\\s*)?path:\\s*\"([^\"]+)\"",
-        in: manifest) {
-        // SwiftPM evaluates interpolated manifest paths when it runs the
-        // manifest, so they are not statically knowable checkout paths.
-        if relative.contains("\\(") { continue }
-        let resolved = resolvePath(package, relative)
-        if known.contains(resolved) {
-            packageDeps.insert(resolved)
+    var nonExportable: Set<String> = []
+    for block in packageDependencyBlocks(in: manifest) {
+        let declaresLocalPath = !groups("path\\s*:", in: block).isEmpty
+        if declaresLocalPath {
+            if let relative = groups("path\\s*:\\s*\"([^\"]+)\"", in: block).first,
+               !relative.contains("\\(") {
+                let resolved = resolvePath(package, relative)
+                if known.contains(resolved) {
+                    packageDeps.insert(resolved)
+                } else {
+                    missing.insert(resolved)
+                }
+            } else {
+                // SwiftPM evaluates computed manifest paths when it runs the
+                // manifest, so they are not statically knowable checkout
+                // paths a release export can prove or mirror-check.
+                nonExportable.insert("a dynamic local dependency path")
+            }
         } else {
-            missing.insert(resolved)
+            let identity = groups("(?:url|id)\\s*:\\s*\"([^\"]+)\"", in: block).first
+                ?? "an external dependency with no literal identity"
+            nonExportable.insert(identity)
         }
     }
     deps[package] = packageDeps
     unresolvedDeps[package] = missing
+    nonExportableDeps[package] = nonExportable
 }
 
 if let releaseInfo = releaseInfoPath {
@@ -472,6 +502,7 @@ if let releaseInfo = releaseInfoPath {
     var dependencyQueue = [releaseInfo]
     var dependenciesSeen: Set<String> = []
     var missingReleaseDeps: Set<String> = []
+    var nonExportableReleaseDeps: Set<String> = []
     while let package = dependencyQueue.popLast() {
         for dependency in deps[package] ?? [] {
             if dependenciesSeen.insert(dependency).inserted {
@@ -479,10 +510,24 @@ if let releaseInfo = releaseInfoPath {
             }
         }
         missingReleaseDeps.formUnion(unresolvedDeps[package] ?? [])
+        for dependency in nonExportableDeps[package] ?? [] {
+            nonExportableReleaseDeps.insert("\(package) depends on \(dependency)")
+        }
     }
     if !missingReleaseDeps.isEmpty {
         releaseError("\(releaseInfo) has local dependencies missing from " +
             "this checkout: " + missingReleaseDeps.sorted().joined(separator: ", "))
+    }
+    // A release must be reproducible from the tagged commit alone. Remote
+    // package dependencies fetch bytes outside that commit at build time,
+    // while computed local paths cannot be statically exported or checked
+    // against the mirror boundary. Either provenance hole would make the
+    // artifact depend on state the release does not carry, so planning fails
+    // before any builder starts.
+    if !nonExportableReleaseDeps.isEmpty {
+        releaseError("\(releaseInfo) has package dependencies outside the " +
+            "exported tagged commit: " +
+            nonExportableReleaseDeps.sorted().joined(separator: ", "))
     }
     // Checking only the release package against the mirror allow list is not
     // enough in a private checkout: every package its products compile in is
