@@ -701,6 +701,36 @@ EOF
     fi
     expect_in "malformed tag refusal explains the shape" "major"
 
+    set +e
+    (cd "$mirror" && GITHUB_OUTPUT="$work/out-wrong-tag" \
+        swift "$scripts/detect_dirty.swift" --release-info infrastructure/meshscale \
+        --tag cairn-26.11.4) >"$work/last-out" 2>&1
+    status=$?
+    set -e
+    if [ "$status" -eq 1 ]; then
+        passes=$((passes + 1))
+        echo "ok   another package's well-formed tag refused"
+    else
+        failures=$((failures + 1))
+        echo "FAIL another package's well-formed tag refused (status $status)"
+    fi
+    expect_in "wrong-package refusal names the required prefix" \
+        "meshscale-<major>.<minor>[.patch]"
+
+    set +e
+    (cd "$mirror" && GITHUB_OUTPUT="$work/out-prerelease-tag" \
+        swift "$scripts/detect_dirty.swift" --release-info infrastructure/meshscale \
+        --tag meshscale-26.11.4-rc.1) >"$work/last-out" 2>&1
+    status=$?
+    set -e
+    if [ "$status" -eq 0 ]; then
+        passes=$((passes + 1))
+        echo "ok   matching prerelease tag accepted"
+    else
+        failures=$((failures + 1))
+        echo "FAIL matching prerelease tag accepted (status $status)"
+    fi
+
     # Remove the mirror allow list coverage and the same package must fail.
     printf 'languages/kmir\n' > "$mirror/GITHUB_MIRROR_ALLOW_LIST.txt"
     set +e
