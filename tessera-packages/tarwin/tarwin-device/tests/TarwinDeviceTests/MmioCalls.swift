@@ -152,8 +152,6 @@ final class MmioCallTests: XCTestCase {
       return
     }
     var provider = MmioCalls(harness)
-    var tableProbe = [UInt64](repeating: 0, count: 8)
-    _ = tableProbe
     // Install the slot handle through the process table writer.
     let installed = harness.process.withHandlesWriter { table -> UInt64 in
       guard case .installed(let name) = table.install(UnsafePointer(world.h + 2), rights: 0x7ff)
