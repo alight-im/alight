@@ -94,6 +94,46 @@ public enum UserTraceRecord {
   }
 }
 
+/// The canonical shared-memory form of one per-thread user trace ring
+/// (Tarwin.md section 28.2): one page-aligned region whose first page
+/// carries the header both sides agree on, with records at offset 4096.
+/// All fields are little-endian:
+///
+///   0     u32 magic 54 55 54 52 ("TUTR"), u16 version 1, u16 record bytes (256)
+///   8     u32 record capacity (a power of two, 64 to 65,536), u32 zero
+///   64    u64 producer head: records published since the ring was created
+///   128   u64 consumer tail: records the service has taken
+///   192   u64 enabled events the producer could not record
+///   4096  capacity records of `UserTraceRecord.byteCount` bytes
+///
+/// Head and tail increase without wrapping and are reduced modulo the
+/// capacity. The thread publishes the head with release ordering after the
+/// record's bytes; the service reads it with acquire ordering. Which thread
+/// a ring belongs to is association state of the kernel and the trace
+/// service, never a byte of this writable region.
+public enum UserTraceRingLayout {
+  public static let magic: UInt32 = 0x5254_5554
+  public static let version: UInt16 = 1
+  public static let pageBytes: UInt64 = 4096
+  public static let headOffset: UInt64 = 64
+  public static let tailOffset: UInt64 = 128
+  public static let droppedOffset: UInt64 = 192
+  public static let recordsOffset: UInt64 = 4096
+
+  /// The capacity rule of section 32's ring geometry.
+  public static func validCapacity(_ capacity: UInt64) -> Bool {
+    capacity >= 64 && capacity <= 65_536 && capacity & (capacity - 1) == 0
+  }
+
+  /// Whole pages one ring of `capacity` records occupies; nil for a
+  /// capacity no ring may have.
+  public static func regionBytes(capacity: UInt64) -> UInt64? {
+    guard validCapacity(capacity) else { return nil }
+    let bytes = recordsOffset + capacity &* UInt64(UserTraceRecord.byteCount)
+    return (bytes + pageBytes - 1) & ~(pageBytes - 1)
+  }
+}
+
 /// A thread's trace ring, its writing end. One thread owns it and is its
 /// only writer. No method enters the kernel.
 public struct ThreadTraceRing<C: CounterSource>: ~Copyable {
@@ -102,13 +142,11 @@ public struct ThreadTraceRing<C: CounterSource>: ~Copyable {
   private let slots: UnsafeMutableRawBufferPointer
   private let head: UnsafeMutablePointer<Atomic<UInt64>>
   private let tail: UnsafePointer<Atomic<UInt64>>
+  private let droppedWord: UnsafeMutablePointer<Atomic<UInt64>>
   private let enables: TraceEnableMap
   private let clock: TimePage<C>
   /// Events written so far.
   public private(set) var produced: UInt64
-  /// Events of enabled categories that were not written: the ring was full
-  /// or the time page could not give the instant.
-  public private(set) var dropped: UInt64 = 0
 
   public enum Outcome: Equatable, Sendable {
     /// Nobody records the category; nothing else was looked at.
@@ -124,24 +162,59 @@ public struct ThreadTraceRing<C: CounterSource>: ~Copyable {
     case invalid
   }
 
-  /// `slots` is the ring's storage, `capacity` records of 256 bytes, mapped
-  /// for writing; `head` the count this thread publishes and `tail` the
-  /// count the trace service releases.
+  /// Initialize `region` as this thread's canonical trace ring of
+  /// `capacity` records: the kernel has created and mapped the ring's
+  /// Memory object, and this composition is what initializes it. The whole
+  /// region is zeroed before the header is written, so a slot no event has
+  /// reached never shows the trace service what the memory held before.
+  /// Nil when the capacity is not one a ring may have, the region is not
+  /// page-aligned or does not hold the whole ring.
   public init?(
-    capacity: UInt64, slots: UnsafeMutableRawBufferPointer,
-    head: UnsafeMutablePointer<Atomic<UInt64>>, tail: UnsafePointer<Atomic<UInt64>>,
+    region: UnsafeMutableRawBufferPointer, capacity: UInt64,
     enables: TraceEnableMap, clock: TimePage<C>
   ) {
-    guard capacity >= 64, capacity <= 65_536, capacity & (capacity - 1) == 0,
-      slots.baseAddress != nil, slots.count == Int(capacity) * UserTraceRecord.byteCount
+    guard let bytes = UserTraceRingLayout.regionBytes(capacity: capacity),
+      let base = region.baseAddress, UInt64(region.count) >= bytes,
+      UInt(bitPattern: base) % UInt(UserTraceRingLayout.pageBytes) == 0,
+      MemoryLayout<Atomic<UInt64>>.stride == 8
     else { return nil }
+    region[0..<Int(bytes)].initializeMemory(as: UInt8.self, repeating: 0)
+    Wire.put(UserTraceRingLayout.magic, region, 0)
+    Wire.put(UserTraceRingLayout.version, region, 4)
+    Wire.put(UInt16(UserTraceRecord.byteCount), region, 6)
+    Wire.put(UInt32(capacity), region, 8)
+    Wire.put(UInt32(0), region, 12)
+    let head = (base + Int(UserTraceRingLayout.headOffset)).assumingMemoryBound(
+      to: Atomic<UInt64>.self)
+    let tail = (base + Int(UserTraceRingLayout.tailOffset)).assumingMemoryBound(
+      to: Atomic<UInt64>.self)
+    let dropped = (base + Int(UserTraceRingLayout.droppedOffset)).assumingMemoryBound(
+      to: Atomic<UInt64>.self)
+    head.initialize(to: Atomic<UInt64>(0))
+    tail.initialize(to: Atomic<UInt64>(0))
+    dropped.initialize(to: Atomic<UInt64>(0))
     self.capacity = capacity
-    self.slots = slots
+    let recordsStart = Int(UserTraceRingLayout.recordsOffset)
+    slots = UnsafeMutableRawBufferPointer(
+      rebasing: region[recordsStart..<recordsStart + Int(capacity) * UserTraceRecord.byteCount])
     self.head = head
-    self.tail = tail
+    self.tail = UnsafePointer(tail)
+    droppedWord = dropped
     self.enables = enables
     self.clock = clock
-    produced = head.pointee.load(ordering: .relaxed)
+    produced = 0
+  }
+
+  /// Events of enabled categories that were not written: the ring was full
+  /// or the time page could not give the instant. Read from the shared
+  /// header, where the trace service reads it.
+  public var dropped: UInt64 { droppedWord.pointee.load(ordering: .relaxed) }
+
+  /// Count one enabled event that did not reach the ring, in the shared
+  /// header the trace service reads.
+  @inline(__always)
+  private func countDropped() {
+    droppedWord.pointee.wrappingAdd(1, ordering: .relaxed)
   }
 
   /// `Trace.enabled`: one load from the shared bitmap.
@@ -213,7 +286,7 @@ public struct ThreadTraceRing<C: CounterSource>: ~Copyable {
     // that makes no sense leaves no slot to write.
     let consumed = tail.pointee.load(ordering: .acquiring)
     guard consumed <= produced, produced - consumed < capacity, produced != UInt64.max else {
-      if dropped != UInt64.max { dropped += 1 }
+      countDropped()
       return .full
     }
     var now: UInt64?
@@ -222,7 +295,7 @@ public struct ThreadTraceRing<C: CounterSource>: ~Copyable {
       if now != nil { break }
     }
     guard let now else {
-      if dropped != UInt64.max { dropped += 1 }
+      countDropped()
       return .noTime
     }
     let start = Int(produced & (capacity - 1)) * UserTraceRecord.byteCount
