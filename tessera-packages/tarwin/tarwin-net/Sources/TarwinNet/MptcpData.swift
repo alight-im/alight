@@ -53,6 +53,13 @@ public struct MpSendPlane {
   /// has been assigned to a chunk.
   private var finAt: UInt64?
   private var finScheduled = false
+  /// RFC 8684 §3.7 infinite-mapping fallback: once the surviving subflow's
+  /// infinite mapping is TCP-acknowledged, data-level acknowledgments no
+  /// longer arrive for the outbound direction, so the both-levels freeing
+  /// rule of §3.3.2 degenerates to its subflow half — a chunk the subflow
+  /// TCP acknowledged frees its bytes without waiting for a data ACK that
+  /// can never come. Data ACKs that do arrive keep their settling effect.
+  private var infiniteFallback = false
   private struct Chunk {
     var dsn: UInt64, subflow: UInt64, payload: Int, fin: Bool, subflowAcked = false
     var end: UInt64 { dsn &+ UInt64(payload + (fin ? 1 : 0)) }
@@ -179,10 +186,23 @@ public struct MpSendPlane {
   /// Free the settled prefix: positions below the data ACK that no
   /// unacknowledged chunk covers. In-order scheduling keeps chunks
   /// disjoint, so the lowest unacknowledged chunk start bounds the trim.
+  /// Infinite fallback lifts the data-ACK ceiling to the assigned end —
+  /// the degenerated rule settles a chunk purely on its subflow
+  /// acknowledgment, exactly as plain TCP would.
   private mutating func trim() {
     var freeable = dataAcked
+    if infiniteFallback, dsnDelta(assignedEnd, freeable) > 0 { freeable = assignedEnd }
     for c in chunks where !c.subflowAcked && dsnDelta(c.dsn, freeable) < 0 {
       freeable = c.dsn
+    }
+    // Never free unsent data: positions a failed subflow returned to the
+    // schedulable set sit below the assigned end, so the fallback ceiling
+    // alone would free bytes that still owe transmission. Schedulable
+    // positions are never below the data ACK in any mode, so this clamp
+    // is a no-op outside fallback.
+    if let lowest = schedulable.first {
+      let position = base &+ UInt64(lowest.offset)
+      if dsnDelta(position, freeable) < 0 { freeable = position }
     }
     let shift = Int(dsnDelta(freeable, base))
     guard shift > 0 else { return }
@@ -245,6 +265,22 @@ public struct MpSendPlane {
     var end = base &+ UInt64(bytes.count)
     if finAt != nil { end = end &+ 1 }
     return dsnDelta(end, dataAcked) > 0 ? dataAcked : nil
+  }
+  /// The position from which infinite-mapping fallback re-streaming speaks
+  /// (RFC 8684 §3.7): the current data-acknowledged position while anything
+  /// written remains unsettled — everything at and beyond it may need
+  /// retransmission as plain stream — and the stream end once fully
+  /// settled, where the plain stream simply continues.
+  public var nextDataSequence: UInt64 {
+    var end = base &+ UInt64(bytes.count)
+    if finAt != nil { end = end &+ 1 }
+    return dsnDelta(end, dataAcked) > 0 ? dataAcked : end
+  }
+  /// Enter infinite-fallback settling: data-level acknowledgment has ended
+  /// outbound, so chunks settle on subflow acknowledgment alone.
+  public mutating func beginInfiniteFallback() {
+    infiniteFallback = true
+    trim()
   }
 }
 

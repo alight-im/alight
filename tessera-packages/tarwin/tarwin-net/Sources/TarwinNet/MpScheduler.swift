@@ -136,6 +136,18 @@ public struct MpScheduler {
   /// Unfreed connection-level payload bytes — the session's send-buffer
   /// occupancy for endpoint backpressure.
   public var bufferedBytes: Int { plane.bufferedBytes }
+  /// The first connection position infinite-fallback re-streaming speaks
+  /// from: the data-acknowledged position while anything is unsettled,
+  /// the stream end once settled (RFC 8684 §3.7). Composition puts exactly
+  /// this in the reverse MP_FAIL and the infinite mapping it anchors.
+  public var nextDataSequence: UInt64 { plane.nextDataSequence }
+  /// The surviving subflow's infinite mapping is TCP-acknowledged: MPTCP
+  /// signaling has ended outbound and the both-levels freeing rule
+  /// degenerates to its subflow half. Irreversible, exactly like the
+  /// session decision it follows.
+  public mutating func beginInfiniteFallback() {
+    plane.beginInfiniteFallback()
+  }
   /// Lowest written-not-yet-data-acknowledged position, nil when settled.
   public var unacknowledgedTip: UInt64? { plane.unacknowledgedTip }
   /// Coupled congestion window of one subflow, nil when unregistered.

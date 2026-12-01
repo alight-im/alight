@@ -23,6 +23,12 @@ public struct MpHandshake {
   private let requireChecksum: Bool
   private var peerKey: UInt64?
   private var ackFlags: UInt8?
+  /// The responder's MP_CAPABLE C bit (RFC 8684 §3.1): when set, the peer
+  /// prohibits additional subflows to the source address it spoke from —
+  /// a NAT or proxy in the path makes them useless or wrong. Captured from
+  /// the SYN/ACK exactly as sent on the wire; composition enforces it in
+  /// the session's join policy.
+  public private(set) var peerProhibitsSourceJoins = false
 
   public init(key: UInt64, requireChecksum: Bool = false) {
     localKey = key
@@ -53,6 +59,7 @@ public struct MpHandshake {
     }
     peerKey = key
     ackFlags = flags
+    peerProhibitsSourceJoins = reply.flags & MpCapable.flagNoSubflowsToSource != 0
     outcome = .capable(checksum: MpCapableNegotiation.checksumRequired(ackFlags: flags))
   }
 
@@ -140,7 +147,13 @@ public struct MpResponder {
       return
     }
     synFlags = offer.flags
+    peerProhibitsSourceJoins = offer.flags & MpCapable.flagNoSubflowsToSource != 0
   }
+
+  /// The initiator's MP_CAPABLE C bit: it prohibits additional subflows to
+  /// the source address it spoke from. Same enforcement as the initiator
+  /// side — the session's join policy honors it either way.
+  public private(set) var peerProhibitsSourceJoins = false
 
   /// MP_CAPABLE body for the SYN/ACK: this host's key, HMAC-SHA256 chosen,
   /// checksum bit when either side requires it.
@@ -234,6 +247,10 @@ public struct MpJoinHandshake {
     (localKey: localKey, peerKey: peerKey)
   }
   private var responderHmac: [UInt8]?
+  /// The responder's advertised address id, captured from the SYN/ACK's
+  /// MP_JOIN once authentication succeeds. nil while the join is proposed
+  /// or failed — a rejected handshake publishes no addressing facts.
+  public private(set) var peerAddressId: UInt8?
 
   /// peerKey/peerToken come from the first subflow: the token validates
   /// against the key exactly — composition must not mix sessions.
@@ -278,6 +295,7 @@ public struct MpJoinHandshake {
       return
     }
     responderHmac = reply.truncatedHmac
+    peerAddressId = reply.addressId
     outcome = .joined(peerNonce: peerNonce)
   }
 
@@ -384,4 +402,9 @@ public struct MpJoinResponder {
   /// The initiator's advertised address id, for the session's removal
   /// signalling once MP_RST/ADD_ADDR composition lands.
   public var initiatorAddressId: UInt8 { peerAddressId }
+
+  /// This responder's own address id — the one it advertises in the
+  /// SYN/ACK. The session records it as the subflow's local id exactly as
+  /// the peer will echo it in REMOVE_ADDR or MP_PRIO.
+  public var responderAddressId: UInt8 { addressId }
 }

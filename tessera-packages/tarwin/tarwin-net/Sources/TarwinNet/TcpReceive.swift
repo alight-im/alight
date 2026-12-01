@@ -40,6 +40,10 @@ public struct TcpReceiveWindow: ~Copyable {
         } : [])
   }
   public var readable: Int { ready }
+  /// Wire sequence number of the first byte the window holds: the base the
+  /// contiguous region starts at. MPTCP spanning mappings validate their
+  /// start against exactly this.
+  var firstSequence: UInt32 { base }
   var capacity: Int { bytes.count }
   var finished: Bool { fin == ready }
   func peek(upTo: Int, copy: (ArraySlice<UInt8>) -> Void) -> Int {
