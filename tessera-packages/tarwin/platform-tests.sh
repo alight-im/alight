@@ -5,7 +5,7 @@ root=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 out=$(mktemp -d)
 trap 'rm -rf "$out"' EXIT
 "$root/tarwin-arch-aarch64/tests/check-entry-assembly.sh"
-for pkg in kcore tarboot tarwin-boot tarwin-arch-aarch64 tarwin-arch-x64 tarwin-arch-rv64 tarwin-mm tarwin-time; do
+for pkg in kcore tarboot tarwin-boot tarwin-arch-aarch64 tarwin-arch-x64 tarwin-arch-rv64 tarwin-mm tarwin-time tarwin-sched; do
     swift test --package-path "$root/$pkg" --scratch-path "$out/host-$pkg"
 done
 swift test --package-path "$root/../tessera/build/tarwin" --scratch-path "$out/host-bootstrap"
@@ -23,9 +23,7 @@ if [ -n "${EMBEDDED_SWIFTC:-}" ]; then
         "$bin/swift" build "$@" --target TarwinW1Bootstrap -Xswiftc -wmo \
             -Xswiftc -enable-experimental-feature -Xswiftc Embedded \
             -Xswiftc -enable-experimental-feature -Xswiftc Extern \
-            -Xswiftc -enable-experimental-feature -Xswiftc Volatile \
-            -Xswiftc -enable-experimental-feature -Xswiftc RawLayout \
-            -Xswiftc -enable-builtin-module
+            -Xswiftc -enable-experimental-feature -Xswiftc Volatile
         modules=$("$bin/swift" build "$@" --show-bin-path)/Modules
         for src in "$root/kcore/Sources/KCore" "$root/tarwin-boot/Sources/TarwinBoot" \
             "$root/tarboot/Sources/Tarboot" "$root/tarwin-arch-aarch64/Sources/TarwinArchAarch64" \
@@ -36,7 +34,6 @@ if [ -n "${EMBEDDED_SWIFTC:-}" ]; then
             module=$(basename "$src")
             "$bin/swiftc" -target "$target" -enable-experimental-feature Embedded \
                 -enable-experimental-feature Extern -enable-experimental-feature Volatile \
-                -enable-experimental-feature RawLayout -enable-builtin-module \
                 -no-allocations -wmo -Osize -parse-as-library -module-name "$module" \
                 -I "$modules" -emit-object -o "$dest/$module.o" "$src"/*.swift
         done
