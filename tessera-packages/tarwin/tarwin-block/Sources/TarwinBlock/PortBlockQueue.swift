@@ -13,12 +13,13 @@ public typealias BlockPortSlot = BlockSlot
 struct BlockReservation: ~Copyable {
   private let port: UInt64, token: PortOperation
   init?<P: IoPorts & ~Copyable>(
-    port: UInt64, object: UInt64, key: UInt64, operation: UInt64, ports: inout P
+    port: UInt64, object: UInt64, key: UInt64, owner: OperationHandle?, operation: UInt64,
+    ports: inout P
   ) {
     guard port != 0, ports.retainPort(port) else { return nil }
     var token: PortOperation?
     ports.withLockedPort(port) {
-      token = $0.reserve(object: object, key: key, kind: 3, attachment: operation)
+      token = $0.reserve(object: object, key: key, kind: 3, owner: owner, attachment: operation)
     }
     guard let token else {
       ports.releasePort(port)
@@ -75,8 +76,13 @@ public struct PortBlockQueue: ~Copyable {
       verifiedLimits: limits, queueCount: queueCount, pendingLimit: slots.count,
       depth: depth, slots: slots)
   }
+  /// Submit one client operation and reserve its completion before the
+  /// scheduler can expose it to the driver. `owner` is the operation-handle
+  /// identity through which the client submitted the work when one exists;
+  /// keeping it in the port reservation lets handle teardown cancellation
+  /// reach this block operation rather than only cancellation by key.
   public mutating func submit<P: IoPorts & ~Copyable>(
-    _ c: BlockCommand, object: UInt64, key: UInt64,
+    _ c: BlockCommand, object: UInt64, key: UInt64, owner: OperationHandle? = nil,
     port: UInt64, ports: inout P
   ) -> UInt64 {
     guard requests.accepts(c), let i = requests.vacant else { return 0 }
@@ -87,7 +93,7 @@ public struct PortBlockQueue: ~Copyable {
     guard id != 0 else { return 0 }
     guard
       let reservation = BlockReservation(
-        port: port, object: object, key: key, operation: id, ports: &ports)
+        port: port, object: object, key: key, owner: owner, operation: id, ports: &ports)
     else {
       // The request was never exposed to the driver. Remove the scheduler
       // state before resetting the unified slot; dropping a reservation is
