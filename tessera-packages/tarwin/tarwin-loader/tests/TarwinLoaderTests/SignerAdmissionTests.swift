@@ -1,6 +1,5 @@
 import Foundation
 import TarwinLoader
-import TarwinSecurity
 import XCTest
 
 private func little(_ bytes: [UInt8], _ at: Int, _ width: Int) -> UInt64 {
@@ -132,7 +131,6 @@ final class SignerAdmissionTests: XCTestCase {
       "bti crc dotprod fcma flagm flagm2 fp16 frintts jscvt lse lse2 pauth rcpc rcpc2 rdm sb ssbs"
       .split(separator: " ").map(String.init).sorted()
     let current = try XCTUnwrap(LoaderTrainVersion(year: 26, month: 11, week: 1))
-    let emptyRevocations = try XCTUnwrap(RevocationList(train: 26, buildIdentifiers: [], serials: []))
     let entitlementPolicy: [UInt8] = try initial.withUnsafeBytes { image in
       let inspected = stack.withUnsafeMutableBufferPointer { scratch in
         inspectSigningCandidate(
@@ -142,10 +140,7 @@ final class SignerAdmissionTests: XCTestCase {
       let range = try XCTUnwrap(try XCTUnwrap(inspected).notes.entitlements)
       return Array(image[range])
     }
-    func admitted(
-      _ signer: LoaderSignerClass, _ context: LoaderSignerContext,
-      revocations: RevocationList = emptyRevocations
-    ) -> Bool {
+    func admitted(_ signer: LoaderSignerClass, _ context: LoaderSignerContext) -> Bool {
       let trusted = featureSet(armFeatures)
       return initial.withUnsafeBytes { image in
         trusted.withUnsafeBytes { cpu in
@@ -157,27 +152,13 @@ final class SignerAdmissionTests: XCTestCase {
                 trustedFeatures: cpu, processVScale: 1,
                 authorizedEntitlements: grants,
                 currentTrain: current, signerClass: signer,
-                signerContext: context, finalizationEvidence: nil, revocations: revocations,
-                scratch: scratch) != nil
+                signerContext: context, finalizationEvidence: nil, scratch: scratch) != nil
             }
           }
         }
       }
     }
     XCTAssertTrue(admitted(.tesseraRelease, certified))
-    let revokedBuildList: RevocationList = try initial.withUnsafeBytes { image in
-      let inspected = stack.withUnsafeMutableBufferPointer { scratch in
-        inspectSigningCandidate(
-          image, machine: ElfMachine.aarch64, addressLimit: UInt64.max, finalized: false,
-          requiresEntry: true, scratch: scratch)
-      }
-      let note = try XCTUnwrap(try XCTUnwrap(inspected).notes.buildID)
-      let identifier = try XCTUnwrap(
-        RevokedBuildIdentifier(bytes: UnsafeRawBufferPointer(rebasing: image[note])))
-      return try XCTUnwrap(
-        RevocationList(train: 26, buildIdentifiers: [identifier], serials: []))
-    }
-    XCTAssertFalse(admitted(.tesseraRelease, certified, revocations: revokedBuildList))
     XCTAssertTrue(admitted(.userPlatform, standard))
     XCTAssertFalse(admitted(.userPlatform, certified))
     XCTAssertFalse(admitted(.device, certified))

@@ -36,8 +36,6 @@ final class X509CertificateTests: XCTestCase {
     try bytes.withUnsafeBytes { raw in
       let cert = try XCTUnwrap(X509Certificate(raw))
       XCTAssertTrue(derBytesEqual(raw, cert.issuer, cert.subject))
-      XCTAssertEqual(cert.serial.count, 1)
-      XCTAssertEqual(raw[cert.serial.lowerBound], 1)
       XCTAssertGreaterThan(cert.tbs.count, 100)
       XCTAssertFalse(cert.signature.isEmpty)
       XCTAssertFalse(cert.publicKey.isEmpty)

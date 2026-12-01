@@ -42,7 +42,6 @@ extension ELFReader {
     if nameEquals(name, ".note.tessera") { return UInt32(1) << 21 }
     if nameEquals(name, ".dynsym") { return UInt32(1) << 22 }
     if nameEquals(name, ".dynstr") { return UInt32(1) << 23 }
-    if nameEquals(name, ".tirinit") { return UInt32(1) << 24 }
     return nil
   }
 

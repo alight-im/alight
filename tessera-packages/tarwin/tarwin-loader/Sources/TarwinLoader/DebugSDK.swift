@@ -21,11 +21,7 @@ public func debugW1SDKMessage(_ sdk: UnsafeRawBufferPointer, machine: UInt16,
   into output: UnsafeMutableRawBufferPointer) -> Int? {
   let domain: StaticString = "Tarwin QEMU debug W1 SDK v1"
   let d = domain.utf8CodeUnitCount
-  guard imagePage(machine) != 0,
-    let inputRange = relocationExtent(sdk.baseAddress, sdk.count),
-    let outputRange = relocationExtent(UnsafeRawPointer(output.baseAddress), output.count),
-    !inputRange.overlaps(outputRange)
-  else { return nil }
+  guard imagePage(machine) != 0, disjointRelocationInput(sdk, memory: output) else { return nil }
   return withW1SDKContract(sdk) { c -> Int? in
     let end = d + 13 + sdk.count + c.symbol.count
     guard output.count >= end else { return nil }

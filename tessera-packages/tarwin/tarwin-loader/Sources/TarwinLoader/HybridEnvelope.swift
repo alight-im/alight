@@ -25,6 +25,8 @@ public func nativeSigningID(
   guard let id = image.notes.buildID, let range = image.notes.signature,
     let env = HybridEnvelope(bytes, descriptor: range)
   else { return nil }
+  let chainBytes = UnsafeRawBufferPointer(rebasing: bytes[env.chain])
+  guard CertificateChainJSON(chainBytes) != nil else { return nil }
   return digestImage(
     bytes, zeros: id, omit: env.ed25519.lowerBound..<env.mldsa65.upperBound, stack: scratch)
 }

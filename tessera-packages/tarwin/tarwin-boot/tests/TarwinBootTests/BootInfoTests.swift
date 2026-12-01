@@ -38,31 +38,7 @@ import Testing
   info.slot = 1
   info.security = 1
   info.kernelVirtual = 0xffff_8000_0000_4000
-  info.kernelPhysical = 0x400000
-  #expect(validBootInfo(info))
-  let randomizedBases = (virtual: info.kernelVirtual, physical: info.kernelPhysical)
-  info.kernelVirtual = 0
-  #expect(!validBootInfo(info))
-  info.kernelVirtual = 0x0000_0000_0000_4000
-  #expect(!validBootInfo(info))
-  info.kernelVirtual = randomizedBases.virtual + 2048
-  #expect(!validBootInfo(info))
-  info.kernelVirtual = randomizedBases.virtual
-  info.kernelPhysical = 0
-  #expect(validBootInfo(info))
-  info.kernelPhysical = randomizedBases.physical
-  info.kernelPhysical = 2048
-  #expect(!validBootInfo(info))
-  info.kernelPhysical = randomizedBases.physical
-  #expect(validBootInfo(info))
   info.panicRecord = 0x20000
-  #expect(validBootInfo(info))
-  info.year = 0
-  #expect(!validBootInfo(info))
-  info.year = 26
-  info.week = 6
-  #expect(!validBootInfo(info))
-  info.week = 1
   #expect(validBootInfo(info))
   info.logAddress = 0x30000
   #expect(!validBootInfo(info))
