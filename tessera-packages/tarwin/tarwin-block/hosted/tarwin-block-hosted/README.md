@@ -23,8 +23,27 @@ HS-011, section 12 piece H4). Regular Swift on macOS and Linux.
   fails a read-write open rather than silently downgrading the image to one
   without atomic writes. The raw image stays byte-for-byte the guest-visible
   medium; the journal is host-internal crash-consistency state.
+  An image created with `zoneBlocks` is a zoned device and carries a second
+  `<image>.zones` sidecar. That sidecar is fixed geometry plus two
+  generation-checksummed copies of every zone record, so a power loss can
+  tear at most the copy being replaced and the older acknowledged state
+  survives. Zone records carry the empty/open/closed/full condition and the
+  zone-relative write pointer. Writes, FUA writes, write-zeroes and atomic
+  writes are sequential within one zone, never cross a zone boundary and
+  implicitly open an empty or closed zone; finish moves the pointer to the
+  end and reset zeroes the zone for reuse. The image is synchronized before
+  a pointer advance is committed, so durable control state cannot claim
+  non-durable data. If a completion is lost after the pointer advanced, the
+  scheduler's byte-exact replay ends at the pointer; the hosted device
+  compares the payload with the medium and acknowledges only identical
+  bytes without moving the pointer twice, while a different rewrite is
+  still refused. Zone-management operations are idempotent when their
+  result is already the zone state. Discard is not advertised on zoned
+  hosted media: reset is the zone reuse operation. Zoned support is a
+  hosted medium model for integration and conformance, not evidence of a
+  physical host-managed drive behind the image.
 - `HostedBlockDriver`: serves `TarwinBlockWire` requests (read, write, FUA,
-  flush, discard, zero, atomic) against the image. tarwind passes the request, its
+  flush, discard, zero, zone, atomic) against the image. tarwind passes the request, its
   private vector snapshot and a `map` that returns pinned host memory for
   each granted range, including the vector list; the driver validates shape,
   directions and pairwise-disjoint vectors before DMA-copying. A driver bound
@@ -75,7 +94,15 @@ records of each ring carry their own queue field, that a completion offered
 to the wrong queue's `finish` is refused with the operation kept in flight,
 and that a driver restart replays each in-flight operation on the queue its
 command names under the new epoch — never migrated across ring pairs — with
-stale-epoch completions of either queue refused. `HostedIommuLoopbackTests`
+stale-epoch completions of either queue refused. `HostedZoneTests` exercises
+the zoned medium itself: durable state across close/open, sequential write
+pointer advancement, byte-exact lost-completion replay without a double
+advance, refusal of gaps, rewrites and cross-zone writes, write-zero
+pointer accounting and finish/reset reuse. `HostedZoneLoopbackTests` wires
+the same zoned device through the real scheduler, ring pair and service,
+proving zone actions arrive in their payload state, a full zone refuses a
+wire-shaped write, reset returns it to empty and the zone can then be
+written sequentially again. `HostedIommuLoopbackTests`
 puts the hosted IOMMU beneath that same scheduler/wire/service composition:
 write sources are device-read pages, read destinations are device-write
 pages, a read offered a read-only destination completes unsupported with the
