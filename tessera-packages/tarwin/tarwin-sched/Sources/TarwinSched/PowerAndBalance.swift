@@ -145,9 +145,8 @@ public struct ThermalThrottlePolicy: Equatable, Sendable {
   }
 
   public var isValid: Bool {
-    windowNS != 0 && [backgroundCapPpb, utilityCapPpb, initiatedCapPpb].allSatisfy {
-      $0.map { $0 <= 1_000_000_000 } ?? true
-    }
+    func valid(_ cap: UInt32?) -> Bool { cap.map { $0 <= 1_000_000_000 } ?? true }
+    return windowNS != 0 && valid(backgroundCapPpb) && valid(utilityCapPpb) && valid(initiatedCapPpb)
   }
 
   public func capPpb(for qos: UInt8) -> UInt32? {
