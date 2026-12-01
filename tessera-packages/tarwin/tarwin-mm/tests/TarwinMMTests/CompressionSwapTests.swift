@@ -150,6 +150,58 @@ import Testing
   #expect((0..<130).allSatisfy { bytes[$0] == original[$0] })
 }
 
+@Test func xchacha20VectorAndCounterBoundary() {
+  let expectedHex = "b3f5fd44d1f0b4cd44afa4b98830d98ead81604d42128e4e119af97db2184d008a7f2997cdd1525a933634d0eb00b693694af58d4b129c479dc06f90d4847661816c253c7265420165c483438a488077ad7198e2876ea21fb914fbca98efefdf4b589e0142a428b1764a402a41013839dbd8821cd051f2531b6e7adb16cd79d2dccd"
+  var expected: [UInt8] = []
+  var hexIndex = expectedHex.startIndex
+  while hexIndex < expectedHex.endIndex {
+    let next = expectedHex.index(hexIndex, offsetBy: 2)
+    guard let byte = UInt8(expectedHex[hexIndex..<next], radix: 16) else {
+      Issue.record("bad test vector")
+      return
+    }
+    expected.append(byte)
+    hexIndex = next
+  }
+
+  let keyMemory = UnsafeMutablePointer<UInt8>.allocate(capacity: 32)
+  let nonceMemory = UnsafeMutablePointer<UInt8>.allocate(capacity: 24)
+  let byteMemory = UnsafeMutablePointer<UInt8>.allocate(capacity: 130)
+  defer {
+    keyMemory.deallocate()
+    nonceMemory.deallocate()
+    byteMemory.deallocate()
+  }
+  for i in 0..<32 { keyMemory[i] = UInt8(i &+ 1) }
+  for i in 0..<130 { byteMemory[i] = UInt8((i * 7) & 255) }
+  let key = UnsafeMutableBufferPointer(start: keyMemory, count: 32)
+  let nonce = UnsafeMutableBufferPointer(start: nonceMemory, count: 24)
+  let bytes = UnsafeMutableBufferPointer(start: byteMemory, count: 130)
+  guard swapNonceBytes(1, output: nonce), let swapKey = BootSwapKey(key: key) else {
+    Issue.record("key setup")
+    return
+  }
+  let encrypted = swapKey.apply(bytes: bytes, nonce: nonce, counter: 0)
+  #expect(encrypted)
+  #expect((0..<130).allSatisfy { bytes[$0] == expected[$0] })
+  let decrypted = swapKey.apply(bytes: bytes, nonce: nonce, counter: 0)
+  #expect(decrypted)
+  #expect((0..<130).allSatisfy { bytes[$0] == UInt8(($0 * 7) & 255) })
+
+  // The counter exhausts exactly at UInt32.max: one final block may use it,
+  // but a second block would wrap to zero and reuse key stream.
+  for i in 0..<65 { byteMemory[i] = UInt8(0x40 &+ i) }
+  let boundaryBytes = UnsafeMutableBufferPointer(start: byteMemory, count: 65)
+  var original = [UInt8](repeating: 0, count: 65)
+  for i in 0..<65 { original[i] = boundaryBytes[i] }
+  let overflowing = swapKey.apply(bytes: boundaryBytes, nonce: nonce, counter: UInt32.max)
+  #expect(!overflowing)
+  #expect((0..<65).allSatisfy { boundaryBytes[$0] == original[$0] })
+  let oneBlockBytes = UnsafeMutableBufferPointer(start: byteMemory, count: 64)
+  let finalBlock = swapKey.apply(bytes: oneBlockBytes, nonce: nonce, counter: UInt32.max)
+  #expect(finalBlock)
+}
+
 @Test func executableFileFaultsStillUseTheFilePager() {
   #expect(faultAction(.file, writable: false, executable: true) == .filePage)
   #expect(faultAction(nil, writable: false, executable: true) == .exception)

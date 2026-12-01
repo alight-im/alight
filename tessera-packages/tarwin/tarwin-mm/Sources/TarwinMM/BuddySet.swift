@@ -9,6 +9,10 @@ public struct ArenaAssignment {
   fileprivate var cpu = 0
   fileprivate var use = ArenaUse.ordinary
   fileprivate var assigned = false
+  /// Head of the fixed exact-address hash bucket represented by this
+  /// assignment slot. The chain nodes themselves live in PageArena metadata;
+  /// keeping bucket heads in caller-owned records avoids implicit allocation.
+  fileprivate var lookupBucketHead = -1
   public init() {}
 }
 
@@ -16,77 +20,239 @@ public struct ArenaAssignment {
 /// allocation tries the caller's CPU list before remote leaves; contiguous DMA
 /// order allocations come only from boot-reserved leaves and never consume the
 /// general per-CPU supply. Interrupt/CPU exclusion is supplied by the caller.
+///
+/// Availability is indexed intrusively: each leaf is on at most one per-order
+/// list (its immutable CPU/use class), and that list's head either satisfies
+/// the order or is removed before allocation. Lookup of a free therefore does
+/// not scan unrelated leaves. CPU fallback visits at most the architectural
+/// fixed §32 bound of 4,096 CPUs, never memory size.
 public struct PerCPUBuddySet: ~Copyable {
   private let arenas: UnsafeMutableBufferPointer<PageArena>
   private let assignments: UnsafeMutableBufferPointer<ArenaAssignment>
   public let cpuCount: Int
+  /// Heads indexed as ((use * cpuCount + cpu) * 7 + order), in fixed
+  /// caller-owned storage so the index supports the §32 CPU limit without
+  /// heap allocation.
+  private let heads: UnsafeMutableBufferPointer<Int>
+  /// Diagnostic counts used by conformance evidence. A successful indexed
+  /// allocation inspects one leaf; exact-address free inspection counts only
+  /// hash-chain collisions for the queried exact 256 KiB slot bucket.
+  public private(set) var lastAllocationArenaProbes = 0
+  public private(set) var lastFreeLookupProbes = 0
 
   public init?(
     arenas: UnsafeMutableBufferPointer<PageArena>,
-    assignments: UnsafeMutableBufferPointer<ArenaAssignment>, cpuCount: Int
+    assignments: UnsafeMutableBufferPointer<ArenaAssignment>,
+    listHeads: UnsafeMutableBufferPointer<Int>, cpuCount: Int
   ) {
-    guard !arenas.isEmpty, arenas.count == assignments.count, (1...64).contains(cpuCount)
+    guard !arenas.isEmpty, arenas.count == assignments.count, (1...4096).contains(cpuCount),
+      listHeads.count == cpuCount * 14
     else { return nil }
+    for i in assignments.indices { assignments[i] = ArenaAssignment() }
+    for i in arenas.indices {
+      arenas[i].freePrevious = InlineArray<7, Int>(repeating: -1)
+      arenas[i].freeNext = InlineArray<7, Int>(repeating: -1)
+      arenas[i].availabilityMask = 0
+      arenas[i].lookupNext = InlineArray<4, Int>(repeating: -1)
+    }
+    for i in listHeads.indices { listHeads[i] = -1 }
     self.arenas = arenas
     self.assignments = assignments
+    self.heads = listHeads
     self.cpuCount = cpuCount
+  }
+
+  private static func avalanche(_ input: UInt64) -> UInt64 {
+    var x = input
+    x ^= x >> 30
+    x &*= 0xbf58_476d_1ce4_e5b9
+    x ^= x >> 27
+    x &*= 0x94d0_49bb_1331_11eb
+    x ^= x >> 31
+    return x
+  }
+
+  /// Every leaf is aligned to its 64-page span, and both architectural
+  /// spans are multiples of 256 KiB. Hashing that exact slot index lets an
+  /// interior address select the same chain as its owning leaf. A 1 MiB leaf
+  /// is linked into its four constituent slots, so lookup never guesses
+  /// whether the set uses 4 KiB or 16 KiB pages.
+  private func lookupBucket(slotIndex: UInt64) -> Int {
+    Int(Self.avalanche(slotIndex) % UInt64(assignments.count))
+  }
+
+  private func headIndex(use: ArenaUse, cpu: Int, order: UInt8) -> Int {
+    let useIndex = use == .ordinary ? 0 : 1
+    return ((useIndex * cpuCount + cpu) * 7) + Int(order)
+  }
+
+  private func linked(_ arena: Int, order: UInt8) -> Bool {
+    (arenas[arena].availabilityMask & (UInt8(1) << order)) != 0
+  }
+
+  private mutating func linkArena(_ arena: Int, order: UInt8) {
+    guard !linked(arena, order: order), assignments[arena].assigned else { return }
+    let headAt = headIndex(use: assignments[arena].use, cpu: assignments[arena].cpu, order: order)
+    let oldHead = heads[headAt]
+    arenas[arena].freePrevious[Int(order)] = -1
+    arenas[arena].freeNext[Int(order)] = oldHead
+    if oldHead >= 0 {
+      guard arenas.indices.contains(oldHead) else { return }
+      arenas[oldHead].freePrevious[Int(order)] = arena
+    }
+    heads[headAt] = arena
+    arenas[arena].availabilityMask |= UInt8(1) << order
+  }
+
+  private mutating func unlinkArena(_ arena: Int, order: UInt8) {
+    guard linked(arena, order: order), assignments[arena].assigned else { return }
+    let orderIndex = Int(order)
+    let previous = arenas[arena].freePrevious[orderIndex]
+    let next = arenas[arena].freeNext[orderIndex]
+    let headAt = headIndex(use: assignments[arena].use, cpu: assignments[arena].cpu, order: order)
+    if previous >= 0 {
+      guard arenas.indices.contains(previous) else { return }
+      arenas[previous].freeNext[orderIndex] = next
+    } else {
+      heads[headAt] = next
+    }
+    if next >= 0 {
+      guard arenas.indices.contains(next) else { return }
+      arenas[next].freePrevious[orderIndex] = previous
+    }
+    arenas[arena].freePrevious[orderIndex] = -1
+    arenas[arena].freeNext[orderIndex] = -1
+    arenas[arena].availabilityMask &= ~(UInt8(1) << order)
+  }
+
+  /// Bring the intrusive availability lists back into exact agreement with
+  /// one leaf after an allocation or release. Seven fixed orders times the
+  /// leaf's 64-bit bitmap is constant work; no unrelated leaf is visited.
+  private mutating func refreshArena(_ arena: Int) {
+    for order in UInt8(0)...UInt8(6) {
+      let available = arenaCanTake(arenas[arena], order: order)
+      if available && !linked(arena, order: order) {
+        linkArena(arena, order: order)
+      } else if !available && linked(arena, order: order) {
+        unlinkArena(arena, order: order)
+      }
+    }
   }
 
   /// Boot-time composition of one leaf. CPU ownership and reserve use are
   /// immutable because pages already issued under one class must never be
   /// reclassified into another allocator policy.
-  public borrowing func assign(_ arena: Int, cpu: Int, use: ArenaUse) -> Bool {
+  public mutating func assign(_ arena: Int, cpu: Int, use: ArenaUse) -> Bool {
     guard arenas.indices.contains(arena), cpu >= 0, cpu < cpuCount,
       !assignments[arena].assigned
     else { return false }
     assignments[arena].cpu = cpu
     assignments[arena].use = use
     assignments[arena].assigned = true
+
+    let firstSlot = arenas[arena].base >> 18
+    let slotCount = arenas[arena].pageSize == 16384 ? 4 : 1
+    for slotOffset in 0..<slotCount {
+      let bucket = lookupBucket(slotIndex: firstSlot + UInt64(slotOffset))
+      let node = arena * 4 + slotOffset
+      arenas[arena].lookupNext[slotOffset] = assignments[bucket].lookupBucketHead
+      assignments[bucket].lookupBucketHead = node
+    }
+
+    for order in UInt8(0)...UInt8(6) {
+      if arenaCanTake(arenas[arena], order: order) { linkArena(arena, order: order) }
+    }
     return true
   }
 
-  private func take(_ index: Int, order: UInt8) -> Allocation {
-    takePages(&arenas[index], order: order)
-  }
-
-  public borrowing func allocate(cpu: Int, order: UInt8) -> Allocation {
-    guard cpu >= 0, cpu < cpuCount else { return Allocation(ok: false, address: 0) }
-    for i in arenas.indices where assignments[i].assigned && assignments[i].cpu == cpu
-      && assignments[i].use == .ordinary
-    {
-      let result = take(i, order: order)
-      if result.ok { return result }
-    }
-    for i in arenas.indices where assignments[i].assigned && assignments[i].use == .ordinary {
-      let result = take(i, order: order)
-      if result.ok { return result }
-    }
-    return Allocation(ok: false, address: 0)
-  }
-
-  public borrowing func allocateContiguous(cpu: Int, order: UInt8) -> Allocation {
-    guard cpu >= 0, cpu < cpuCount else { return Allocation(ok: false, address: 0) }
-    for i in arenas.indices where assignments[i].assigned && assignments[i].cpu == cpu
-      && assignments[i].use == .contiguousReserve
-    {
-      let result = take(i, order: order)
-      if result.ok { return result }
-    }
-    for i in arenas.indices where assignments[i].assigned && assignments[i].use == .contiguousReserve {
-      let result = take(i, order: order)
-      if result.ok { return result }
-    }
-    return Allocation(ok: false, address: 0)
-  }
-
-  public borrowing func free(address: UInt64, order: UInt8) -> Bool {
-    for i in arenas.indices {
-      let span = arenas[i].pageSize * 64
-      if address >= arenas[i].base && address < arenas[i].base + span {
-        return givePages(&arenas[i], address: address, order: order)
+  private mutating func allocateFromClass(cpu: Int, use: ArenaUse, order: UInt8) -> Allocation {
+    let headAt = headIndex(use: use, cpu: cpu, order: order)
+    while heads[headAt] >= 0 {
+      let arena = heads[headAt]
+      guard arenas.indices.contains(arena) else {
+        heads[headAt] = -1
+        return Allocation(ok: false, address: 0)
       }
+      lastAllocationArenaProbes += 1
+      let result = takePages(&arenas[arena], order: order)
+      if result.ok {
+        refreshArena(arena)
+        return result
+      }
+      // A stale head is outside the allocator's serialized invariant, but
+      // fail safe by resynchronizing it rather than looping forever if the
+      // caller violated that ownership boundary.
+      refreshArena(arena)
+      if heads[headAt] == arena { break }
     }
-    return false
+    return Allocation(ok: false, address: 0)
+  }
+
+  public mutating func allocate(cpu: Int, order: UInt8) -> Allocation {
+    guard cpu >= 0, cpu < cpuCount, order <= 6 else { return Allocation(ok: false, address: 0) }
+    lastAllocationArenaProbes = 0
+    let local = allocateFromClass(cpu: cpu, use: .ordinary, order: order)
+    if local.ok { return local }
+    for remote in 0..<cpuCount where remote != cpu {
+      let result = allocateFromClass(cpu: remote, use: .ordinary, order: order)
+      if result.ok { return result }
+    }
+    return Allocation(ok: false, address: 0)
+  }
+
+  public mutating func allocateContiguous(cpu: Int, order: UInt8) -> Allocation {
+    guard cpu >= 0, cpu < cpuCount, order <= 6 else { return Allocation(ok: false, address: 0) }
+    lastAllocationArenaProbes = 0
+    let local = allocateFromClass(cpu: cpu, use: .contiguousReserve, order: order)
+    if local.ok { return local }
+    for remote in 0..<cpuCount where remote != cpu {
+      let result = allocateFromClass(cpu: remote, use: .contiguousReserve, order: order)
+      if result.ok { return result }
+    }
+    return Allocation(ok: false, address: 0)
+  }
+
+  public mutating func free(address: UInt64, order: UInt8) -> Bool {
+    lastFreeLookupProbes = 0
+    guard let arena = lookupArenaCounting(address: address) else { return false }
+    guard givePages(&arenas[arena], address: address, order: order) else { return false }
+    refreshArena(arena)
+    return true
+  }
+
+  private mutating func lookupArenaCounting(address: UInt64) -> Int? {
+    let slotIndex = address >> 18
+    var cursor = assignments[lookupBucket(slotIndex: slotIndex)].lookupBucketHead
+    var probes = 0
+    let probeLimit = assignments.count * 4
+    while cursor >= 0 && probes < probeLimit {
+      let slotOffset = cursor & 3
+      let arenaIndex = cursor >> 2
+      guard arenas.indices.contains(arenaIndex) else {
+        lastFreeLookupProbes = probes
+        return nil
+      }
+      probes += 1
+      let arena = arenas[arenaIndex]
+      let arenaSpan = arena.pageSize * 64
+      if address >= arena.base && address < arena.base + arenaSpan {
+        lastFreeLookupProbes = probes
+        return arenaIndex
+      }
+      let slotsInArena = arena.pageSize == 16384 ? 4 : 1
+      guard slotOffset < slotsInArena else {
+        // An impossible replica link means the caller mutated the fixed
+        // metadata outside the allocator's serialized ownership boundary.
+        lastFreeLookupProbes = probes
+        return nil
+      }
+      // Hash collisions are ordinary: the encoded replica identifies the
+      // insertion whose chain is being followed, regardless of which slot
+      // the caller is looking up.
+      cursor = arena.lookupNext[slotOffset]
+    }
+    lastFreeLookupProbes = probes
+    return nil
   }
 }
 
