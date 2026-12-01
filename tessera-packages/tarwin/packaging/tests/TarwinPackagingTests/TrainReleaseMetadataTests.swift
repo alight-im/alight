@@ -1,6 +1,9 @@
 import Foundation
+import TarbootSet
 import TarwinBoot
+import TarwinImage
 import TarwinUpdate
+import TarwinUpdateAuthority
 import XCTest
 
 @testable import TarwinPackaging
@@ -14,17 +17,16 @@ private func sha256(_ bytes: [UInt8]) -> Digest256 {
 }
 
 private func makeManifest(
-  train: TarwinTrainVersion, baseRoot: Digest256, targetRoot: Digest256,
-  imageSize: UInt64, imageDigest: Digest256
+  train: TarwinTrainVersion, slot: BootSlot, bootSet: [UInt8], bootSignature: [UInt8],
+  baseRoot: Digest256, targetRoot: Digest256, imageSize: UInt64, imageDigest: Digest256
 ) throws -> [UInt8] {
   let window = TrainWindow(first: train)
-  let bootSet = [UInt8](repeating: 3, count: 200)
-  let signature = [UInt8](repeating: 4, count: 64)
+  let kernelDigest = try XCTUnwrap(bootSet.withUnsafeBytes { kernelImageDigest(ofBootSet: $0) })
   let manifest = TrainManifest(
-    window: window, slot: .a, kernelChanged: true, firmwareChanged: false,
+    window: window, slot: slot, kernelChanged: true, firmwareChanged: false,
     tarbootChanged: false, securityVersion: 7, bootSetSize: UInt64(bootSet.count),
-    bootSetDigest: sha256(bootSet), bootSetSignatureSize: UInt64(signature.count),
-    bootSetSignatureDigest: sha256(signature), kernelDigest: sha256([1, 2, 3]),
+    bootSetDigest: sha256(bootSet), bootSetSignatureSize: UInt64(bootSignature.count),
+    bootSetSignatureDigest: sha256(bootSignature), kernelDigest: kernelDigest,
     systemCallTable: sha256([9]), baseRoot: baseRoot, targetRoot: targetRoot,
     deltaSize: imageSize, deltaDigest: imageDigest)
   guard let manifest else { throw FixtureFailure.invalid }
@@ -58,37 +60,57 @@ private func imageBytes(_ seed: UInt8, count: Int) -> [UInt8] {
   return image
 }
 
-/// A publication-shaped tree whose manifests truthfully describe their
-/// image objects, with the given delta editions.
-private func makePublication(editionBases: [Digest256] = []) throws -> (URL, Digest256) {
+private func makeMetadataBootSet(
+  architecture: KernelImageArchitecture
+) throws -> [UInt8] {
+  try packBootSetArchive([
+    BootSetMember(
+      path: "kernel", bytes: packagingBootSetImage(.kernel, architecture: architecture))
+  ])
+}
+
+/// A publication-shaped tree whose manifests truthfully describe their boot
+/// objects and image objects, with the given delta editions.
+private func makePublication(
+  editionBases: [Digest256] = [], architectureA: KernelImageArchitecture = .aarch64,
+  architectureB: KernelImageArchitecture = .aarch64
+) throws -> (URL, Digest256) {
   let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
   try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
   let train = TarwinTrainVersion(year: 26, month: 11, week: 1)!
   let targetRoot = sha256([UInt8]("system root".utf8))
   let image = imageBytes(5, count: 300_000)
-  let manifest = try makeManifest(
-    train: train, baseRoot: .zero, targetRoot: targetRoot,
-    imageSize: UInt64(image.count), imageDigest: sha256(image))
-  try write(root, "TRAIN-A.MAN", manifest)
-  try write(root, "TRAIN-A.SIG", [21, 22, 23, 24])
-  try write(root, "TRAIN-B.MAN", manifest)
-  try write(root, "TRAIN-B.SIG", [21, 22, 23, 24])
-  try write(root, "BOOT-A.TIR", [UInt8](repeating: 1, count: 4096))
-  try write(root, "BOOT-A.SIG", [11, 12, 13, 14])
-  try write(root, "BOOT-B.TIR", [UInt8](repeating: 2, count: 4096))
-  try write(root, "BOOT-B.SIG", [11, 12, 13, 14])
+  let bootA = try makeMetadataBootSet(architecture: architectureA)
+  let bootB = try makeMetadataBootSet(architecture: architectureB)
+  let bootSignature = [UInt8]([11, 12, 13, 14])
+  let manifestSignature = [UInt8]([21, 22, 23, 24])
+  for slot in [BootSlot.a, BootSlot.b] {
+    let letter = slot == .a ? "A" : "B"
+    let manifest = try makeManifest(
+      train: train, slot: slot, bootSet: slot == .a ? bootA : bootB,
+      bootSignature: bootSignature, baseRoot: .zero, targetRoot: targetRoot,
+      imageSize: UInt64(image.count), imageDigest: sha256(image))
+    try write(root, "TRAIN-\(letter).MAN", manifest)
+    try write(root, "TRAIN-\(letter).SIG", manifestSignature)
+  }
+  try write(root, "BOOT-A.TIR", bootA)
+  try write(root, "BOOT-A.SIG", bootSignature)
+  try write(root, "BOOT-B.TIR", bootB)
+  try write(root, "BOOT-B.SIG", bootSignature)
   try write(root, "IMAGE-A.TDL", image)
   try write(root, "IMAGE-B.TDL", image)
   for (index, base) in editionBases.enumerated() {
     let delta = imageBytes(UInt8(90 + index), count: 40_000 + index)
-    let editionManifest = try makeManifest(
-      train: train, baseRoot: base, targetRoot: targetRoot,
-      imageSize: UInt64(delta.count), imageDigest: sha256(delta))
     let prefix = "FROM-\(hex(base))/"
-    try write(root, prefix + "TRAIN-A.MAN", editionManifest)
-    try write(root, prefix + "TRAIN-A.SIG", [21, 22, 23, 24])
-    try write(root, prefix + "TRAIN-B.MAN", editionManifest)
-    try write(root, prefix + "TRAIN-B.SIG", [21, 22, 23, 24])
+    for slot in [BootSlot.a, BootSlot.b] {
+      let letter = slot == .a ? "A" : "B"
+      let editionManifest = try makeManifest(
+        train: train, slot: slot, bootSet: slot == .a ? bootA : bootB,
+        bootSignature: bootSignature, baseRoot: base, targetRoot: targetRoot,
+        imageSize: UInt64(delta.count), imageDigest: sha256(delta))
+      try write(root, prefix + "TRAIN-\(letter).MAN", editionManifest)
+      try write(root, prefix + "TRAIN-\(letter).SIG", manifestSignature)
+    }
     try write(root, prefix + "IMAGE-A.TDL", delta)
     try write(root, prefix + "IMAGE-B.TDL", delta)
   }
@@ -120,6 +142,7 @@ final class TrainReleaseMetadataTests: XCTestCase {
     defer { try? FileManager.default.removeItem(atPath: output) }
 
     let emitted = try emitTrainReleaseMetadata(package: archive, output: output)
+    XCTAssertEqual(emitted.kernelArchitecture, .aarch64)
     XCTAssertEqual(emitted.editions.count, 2)
     XCTAssertTrue(emitted.editions[0].baseRoot.isZero)
     XCTAssertEqual(emitted.editions[1].baseRoot, base)
@@ -247,8 +270,10 @@ final class TrainReleaseMetadataTests: XCTestCase {
     let image = imageBytes(5, count: 300_000)
     let train = TarwinTrainVersion(year: 26, month: 11, week: 1)!
     let targetRoot = sha256([UInt8]("system root".utf8))
+    let bootA = try makeMetadataBootSet(architecture: .aarch64)
     let wrong = try makeManifest(
-      train: train, baseRoot: .zero, targetRoot: targetRoot,
+      train: train, slot: .a, bootSet: bootA, bootSignature: [11, 12, 13, 14],
+      baseRoot: .zero, targetRoot: targetRoot,
       imageSize: UInt64(image.count) + 1, imageDigest: sha256(image))
     try write(root, "TRAIN-A.MAN", wrong)
     let archive = FileManager.default.temporaryDirectory
@@ -261,6 +286,68 @@ final class TrainReleaseMetadataTests: XCTestCase {
     XCTAssertThrowsError(try emitTrainReleaseMetadata(package: archive, output: output)) { error in
       guard case TrainReleaseMetadataError.imageInconsistent = error else {
         return XCTFail("expected imageInconsistent, got \(error)")
+      }
+    }
+  }
+
+  func testEmissionRefusesMismatchedKernelArchitectures() throws {
+    let (root, _) = try makePublication(architectureB: .x64)
+    defer { try? FileManager.default.removeItem(at: root) }
+    let archive = FileManager.default.temporaryDirectory
+      .appendingPathComponent(UUID().uuidString).path
+    defer { try? FileManager.default.removeItem(atPath: archive) }
+    try packTrainPublication(directory: root.path, output: archive)
+    let output = FileManager.default.temporaryDirectory
+      .appendingPathComponent(UUID().uuidString).path
+    defer { try? FileManager.default.removeItem(atPath: output) }
+    XCTAssertThrowsError(try emitTrainReleaseMetadata(package: archive, output: output)) { error in
+      guard case TrainReleaseMetadataError.bootSetInconsistent = error else {
+        return XCTFail("expected bootSetInconsistent, got \(error)")
+      }
+    }
+  }
+
+  func testEmissionRefusesABootObjectItsManifestDoesNotName() throws {
+    let (root, _) = try makePublication()
+    defer { try? FileManager.default.removeItem(at: root) }
+    try write(root, "BOOT-A.SIG", [99, 98, 97, 96])
+    let archive = FileManager.default.temporaryDirectory
+      .appendingPathComponent(UUID().uuidString).path
+    defer { try? FileManager.default.removeItem(atPath: archive) }
+    try packTrainPublication(directory: root.path, output: archive)
+    let output = FileManager.default.temporaryDirectory
+      .appendingPathComponent(UUID().uuidString).path
+    defer { try? FileManager.default.removeItem(atPath: output) }
+    XCTAssertThrowsError(try emitTrainReleaseMetadata(package: archive, output: output)) { error in
+      guard case TrainReleaseMetadataError.bootSetInconsistent = error else {
+        return XCTFail("expected bootSetInconsistent, got \(error)")
+      }
+    }
+  }
+
+  func testMetadataRejectsAnUnknownKernelArchitecture() throws {
+    let (archive, root) = try packFixture()
+    defer {
+      try? FileManager.default.removeItem(atPath: archive)
+      try? FileManager.default.removeItem(at: root)
+    }
+    let output = FileManager.default.temporaryDirectory
+      .appendingPathComponent(UUID().uuidString).path
+    defer { try? FileManager.default.removeItem(atPath: output) }
+    try emitTrainReleaseMetadata(package: archive, output: output)
+    guard var bytes = FileManager.default.contents(atPath: output).map({ [UInt8]($0) }) else {
+      throw FixtureFailure.invalid
+    }
+    bytes[11] = 255
+    var hash = SHA256()
+    bytes[0..<bytes.count - trainReleaseMetadataTrailerBytes].withUnsafeBytes { hash.update($0) }
+    let trailer = hash.finish()
+    for index in 0..<32 {
+      bytes[bytes.count - trainReleaseMetadataTrailerBytes + index] = trailer.byte(index)
+    }
+    XCTAssertThrowsError(try decodeTrainReleaseMetadata(bytes)) { error in
+      guard case TrainReleaseMetadataError.malformedMetadata = error else {
+        return XCTFail("expected malformedMetadata, got \(error)")
       }
     }
   }
