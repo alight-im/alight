@@ -1,5 +1,3 @@
-import TarwinSync
-
 /// The exact translation extent whose reuse is gated by one shootdown.
 /// `context` means every translation of the revoked ASID/PCID; `pages` is a
 /// page-aligned byte extent in that context. The architecture layer decides

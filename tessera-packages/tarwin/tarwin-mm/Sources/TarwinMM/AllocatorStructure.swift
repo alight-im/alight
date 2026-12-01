@@ -110,16 +110,30 @@ public struct LargeAllocationLayout: Equatable, Sendable {
 
 /// Layout for one individually mapped large allocation: one guard region on
 /// each side, page-rounded payload, no sharing with any other allocation.
+/// Alignments beyond the base-page size reserve their worst-case alignment
+/// slack in the same private extent. The slack is never part of the payload or
+/// either guard, so an over-page-aligned request has a deterministic charge
+/// independent of where the reservation happens to start.
 public func largeAllocationLayout(size: UInt64, alignment: UInt64, pageSize: UInt64)
   -> LargeAllocationLayout?
 {
-  guard size > 65536, size <= UInt64.max / 2, alignment != 0, isPowerOfTwo(alignment),
-    alignment <= pageSize, pageSize == 4096 || pageSize == 16384
+  guard size != 0, alignment != 0, isPowerOfTwo(alignment),
+    pageSize == 4096 || pageSize == 16384,
+    size > 65536 || alignment > 65536
   else { return nil }
-  let rounded = (size + pageSize - 1) & ~(pageSize - 1)
-  guard rounded <= UInt64.max - 2 * pageSize else { return nil }
+  let (sizeBias, sizeOverflow) = size.addingReportingOverflow(pageSize - 1)
+  guard !sizeOverflow else { return nil }
+  let rounded = sizeBias & ~(pageSize - 1)
+  let unit = max(alignment, pageSize)
+  // The first possible payload position is one guard page into the extent.
+  // Its misalignment modulo `unit` is a multiple of pageSize, so this is the
+  // exact worst-case padding needed before the leading guard.
+  let slack = unit == pageSize ? 0 : unit - pageSize
+  let (withGuards, guardOverflow) = rounded.addingReportingOverflow(2 * pageSize)
+  let (total, slackOverflow) = withGuards.addingReportingOverflow(slack)
+  guard !guardOverflow, !slackOverflow, total <= UInt64(Int.max) else { return nil }
   return LargeAllocationLayout(
-    payloadBytes: size, alignedBytes: rounded, totalBytes: rounded + 2 * pageSize,
+    payloadBytes: size, alignedBytes: rounded, totalBytes: total,
     alignment: alignment, guardBytes: pageSize)
 }
 

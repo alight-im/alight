@@ -90,6 +90,10 @@ public struct MemoryObjectPage {
   /// owns no backing fields itself; every access resolves the target entry.
   fileprivate var aliasObject = -1
   fileprivate var aliasPage = -1
+  /// Transient mark for one serialized footprint pass. It is not backing
+  /// state: a pass clears every mark it can set before returning, so no
+  /// allocation or per-pass generation is needed.
+  fileprivate var footprintMarked = false
   public init() {}
 }
 
@@ -1983,6 +1987,44 @@ public struct MemoryObjectSpace: ~Copyable {
       }
     }
     return total
+  }
+
+
+  /// Claim one resident, exclusively owned backing page for the caller's
+  /// serialized footprint pass. The backing entry, rather than its virtual
+  /// mapping, carries the mark; because an exclusive frame cannot have a
+  /// second backing entry, that is sufficient deduplication for every alias
+  /// in one process. File leases, clone-shared frames, compressed blocks,
+  /// swap slots and holes deliberately have no private-footprint claim.
+  public borrowing func claimPrivateResidentPageForFootprint(
+    _ handle: MemoryObjectHandle, page: Int
+  ) -> Bool {
+    guard let object = objectIndex(handle), page >= 0, page < objects[object].pages,
+      let location = backingLocation(object, page: page)
+    else { return false }
+    let entry = entries[location.index]
+    guard entry.fileLease == 0, entry.compressed == nil, entry.swapSlot < 0,
+      entry.page >= 0, pages[entry.page].references == 1,
+      !entries[location.index].footprintMarked
+    else { return false }
+    entries[location.index].footprintMarked = true
+    return true
+  }
+
+  /// Clear footprint-pass marks in one object-page range. The caller clears
+  /// exactly the ranges it scanned; the bit is transient pass state and must
+  /// never alter backing ownership or survive the accounting operation.
+  public borrowing func clearFootprintMarks(
+    _ handle: MemoryObjectHandle, pageRange: Range<Int>
+  ) {
+    guard let object = objectIndex(handle), pageRange.lowerBound >= 0,
+      pageRange.upperBound <= objects[object].pages
+    else { return }
+    for page in pageRange {
+      if let location = backingLocation(object, page: page) {
+        entries[location.index].footprintMarked = false
+      }
+    }
   }
 
   /// §13.5 backing state for one logical page. The fault handler uses this
