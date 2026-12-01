@@ -109,32 +109,77 @@ final class ScaleBenchmarkTests: XCTestCase {
   }
 
   func testAttestationMeasurementCatalogAtScale() {
-    let count = 1_000_000
-    var measurements: [Measurement256] = []
-    measurements.reserveCapacity(count)
-    for i in 0..<count {
-      measurements.append(
-        Measurement256(w0: UInt64(count - i), w1: UInt64(i), w2: 0, w3: 0))
+    // A catalog entry is the complete five-measurement boot state of §6.4,
+    // not one collapsed hash input that could confuse boot-set, early-process
+    // and system-snapshot evidence.
+    func word(_ seed: UInt64, _ lane: UInt64) -> Measurement256 {
+      Measurement256(
+        w0: seed, w1: seed &+ lane, w2: seed &+ lane &* 2, w3: seed &+ lane &* 3)
     }
+    func set(_ seed: UInt64) -> BootMeasurements {
+      BootMeasurements(
+        bootSet: word(seed, 1), bootConfiguration: word(seed, 2), earlyProcesses: word(seed, 3),
+        systemSnapshot: word(seed, 4), softRebootBootSet: word(seed, 5))
+    }
+
+    let count = 100_000
+    var measurements: [BootMeasurements] = []
+    measurements.reserveCapacity(count)
+    for i in 0..<count { measurements.append(set(UInt64(count - i) &* 16)) }
     guard let catalog = AttestationMeasurementCatalog(measurements) else {
-      XCTFail("duplicate-free million-entry catalog rejected")
+      XCTFail("duplicate-free large catalog rejected")
       return
     }
-    XCTAssertTrue(
-      catalog.contains(Measurement256(w0: 1, w1: UInt64(count - 1), w2: 0, w3: 0)))
-    XCTAssertTrue(catalog.contains(Measurement256(w0: UInt64(count), w1: 0, w2: 0, w3: 0)))
-    XCTAssertFalse(catalog.contains(Measurement256(w0: 0, w1: 0, w2: 0, w3: 0)))
+    XCTAssertTrue(catalog.contains(set(16)))
+    XCTAssertTrue(catalog.contains(set(UInt64(count) &* 16)))
+    XCTAssertFalse(catalog.contains(set(8)))
 
-    let probes: [Measurement256] = (0..<20_000).map {
+    let probes: [BootMeasurements] = (0..<20_000).map {
       let index = ($0 &* 397) % count
-      return Measurement256(w0: UInt64(count - index), w1: UInt64(index), w2: 0, w3: 0)
+      return set(UInt64(count - index) &* 16)
     }
     let best = bestOf(3) {
       var hits = 0
       for probe in probes where catalog.contains(probe) { hits += 1 }
       XCTAssertEqual(hits, probes.count)
     }
-    XCTAssertLessThan(best, 1_000_000_000, "attestation membership at 1M measurements")
+    XCTAssertLessThan(best, 1_000_000_000, "attestation membership at 100k exact boot states")
+  }
+
+  func testSandboxAndSecurityAdmissionAtSyscallScale() {
+    // These boundary checks are fixed-cost bit and enum decisions. They sit
+    // on every governed operation, so prove that a million admissions remain
+    // far below a millisecond-scale syscall budget rather than depending on
+    // table scans or object-name comparisons.
+    let capability = SandboxCapabilityEvidence(
+      validObject: true, family: .networkEndpoint, rights: 0b110,
+      maximumRights: 0b110)
+    let allNetwork = (UInt64(1) << KernelEntitlement.networkClient.rawValue)
+      | (UInt64(1) << KernelEntitlement.networkServer.rawValue)
+      | (UInt64(1) << KernelEntitlement.networkLocal.rawValue)
+      | (UInt64(1) << KernelEntitlement.networkVPN.rawValue)
+    let best = bestOf(3) {
+      var admitted = 0
+      for _ in 0..<1_000_000 {
+        if sandboxAccessPermitted(
+          authoritySource: .handle, capability: capability,
+          requiredFamily: .networkEndpoint, requiredRights: 0b010)
+        {
+          admitted += 1
+        }
+        if networkEndpointCreationPermitted(.vpn, signedMask: allNetwork, jobCeiling: allNetwork) {
+          admitted += 1
+        }
+        if admitSecurityOperation(
+          .attestationQuote, securityResourceAuthorized: true, caller: .securityService
+        ) == .admitted
+        {
+          admitted += 1
+        }
+      }
+      XCTAssertEqual(admitted, 3_000_000)
+    }
+    XCTAssertLessThan(best, 1_000_000_000, "fixed-cost security admissions at 1M operations")
   }
 
   func testCanonicalEntitlementQueryAtScale() {
