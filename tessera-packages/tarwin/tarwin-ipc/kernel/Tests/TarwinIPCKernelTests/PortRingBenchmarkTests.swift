@@ -40,7 +40,7 @@ final class PortRingBenchmarkTests: XCTestCase {
       var start = Self.nanoseconds()
       for round in 0..<rounds {
         let frame = PortSubmissionFrame(
-          key: UInt64(round), opcode: PortCallSubmission.opcode(call: RingBackend.sumCall)!,
+          key: UInt64(round), opcode: PortCallSubmission.opcode(call: RingSumCalls.sumCall)!,
           object: UInt64(round), deadline: 0, argument0: 1)
         guard case .transferred = submit.push(frame.record()), user.enter(port) == 0,
           case .transferred = complete.pop(into: &record),
