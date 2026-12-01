@@ -14,13 +14,15 @@ private final class PartiallyFailingReadMedia: TRFSJournalMedia {
 
   var sectors: UInt64 { base.sectors }
 
-  func readSector(_ sector: UInt64, into bytes: UnsafeMutableRawBufferPointer) -> Bool {
-    for i in 0..<min(fillBytes, bytes.count) { bytes[i] = fillValue }
+  // Invariant: `bytes` addresses writable memory for its whole count.
+  @unsafe func readSector(_ sector: UInt64, into bytes: UnsafeMutableRawBufferPointer) -> Bool {
+    for i in 0..<min(fillBytes, bytes.count) { unsafe bytes[i] = fillValue }
     return false
   }
 
-  func writeSector(_ sector: UInt64, from bytes: UnsafeRawBufferPointer) -> Bool {
-    base.writeSector(sector, from: bytes)
+  // Invariant: `bytes` addresses readable memory for its whole count.
+  @unsafe func writeSector(_ sector: UInt64, from bytes: UnsafeRawBufferPointer) -> Bool {
+    unsafe base.writeSector(sector, from: bytes)
   }
 
   func flush() -> Bool { base.flush() }
@@ -40,7 +42,7 @@ final class TRFSJournalAuthenticatedReadTests: XCTestCase {
     var outputBytes = Array(repeating: UInt8(0xaa), count: 4096)
 
     outputBytes.withUnsafeMutableBytes { output in
-      XCTAssertTrue(TRFSJournalAuthenticatedRead.read(
+      XCTAssertTrue(unsafe TRFSJournalAuthenticatedRead.read(
         reference, media: media, before: 3, into: output))
     }
     XCTAssertEqual(outputBytes, bytes)
@@ -55,7 +57,7 @@ final class TRFSJournalAuthenticatedReadTests: XCTestCase {
     var outputBytes = Array(repeating: UInt8(0xaa), count: 4096)
 
     outputBytes.withUnsafeMutableBytes { output in
-      XCTAssertFalse(TRFSJournalAuthenticatedRead.read(
+      XCTAssertFalse(unsafe TRFSJournalAuthenticatedRead.read(
         reference, media: media, before: 3, into: output))
     }
     XCTAssertEqual(outputBytes, Array(repeating: UInt8(0), count: 4096))
@@ -70,7 +72,7 @@ final class TRFSJournalAuthenticatedReadTests: XCTestCase {
     var outputBytes = Array(repeating: UInt8(0xaa), count: 4096)
 
     outputBytes.withUnsafeMutableBytes { output in
-      XCTAssertFalse(TRFSJournalAuthenticatedRead.read(
+      XCTAssertFalse(unsafe TRFSJournalAuthenticatedRead.read(
         reference, media: partial, before: 3, into: output))
     }
     XCTAssertEqual(outputBytes, Array(repeating: UInt8(0), count: 4096))
@@ -84,9 +86,9 @@ final class TRFSJournalAuthenticatedReadTests: XCTestCase {
     var outputBytes = Array(repeating: UInt8(0xaa), count: 4096)
 
     outputBytes.withUnsafeMutableBytes { output in
-      XCTAssertFalse(TRFSJournalAuthenticatedRead.read(
+      XCTAssertFalse(unsafe TRFSJournalAuthenticatedRead.read(
         reference, media: media, before: 2, into: output))
-      XCTAssertFalse(TRFSJournalAuthenticatedRead.read(
+      XCTAssertFalse(unsafe TRFSJournalAuthenticatedRead.read(
         .empty, media: media, before: 8, into: output))
     }
     XCTAssertEqual(outputBytes, Array(repeating: UInt8(0), count: 4096))
@@ -101,7 +103,7 @@ final class TRFSJournalAuthenticatedReadTests: XCTestCase {
     var outputBytes = Array(repeating: UInt8(0), count: 4096)
 
     outputBytes.withUnsafeMutableBytes { output in
-      XCTAssertTrue(TRFSJournalAuthenticatedRead.readHead(
+      XCTAssertTrue(unsafe TRFSJournalAuthenticatedRead.readHead(
         reference, media: media, into: output))
     }
     XCTAssertEqual(outputBytes, bytes)

@@ -43,7 +43,7 @@ final class TRFSJournalMalformedAnchorTests: XCTestCase {
       head: TRFSJournalReference(sector: 2, digest: head.digest))
     var bytes = Array(repeating: UInt8(0xaa), count: 4096)
     bytes.withUnsafeMutableBytes { output in
-      XCTAssertFalse(TRFSJournalAnchors.encode(invalid, into: output))
+      XCTAssertFalse(unsafe TRFSJournalAnchors.encode(invalid, into: output))
     }
     XCTAssertEqual(bytes, Array(repeating: UInt8(0xaa), count: 4096))
   }

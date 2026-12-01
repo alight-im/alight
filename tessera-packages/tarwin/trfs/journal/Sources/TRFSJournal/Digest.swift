@@ -5,12 +5,13 @@
 public struct TRFSJournalDigest: Equatable {
   let a, b, c, d: UInt64
 
-  public init?(_ bytes: UnsafeRawBufferPointer) {
+  // Invariant: `bytes` addresses readable memory for its whole count.
+  @unsafe public init?(_ bytes: UnsafeRawBufferPointer) {
     guard bytes.count == 32 else { return nil }
-    a = bytes.journalWord(0)
-    b = bytes.journalWord(8)
-    c = bytes.journalWord(16)
-    d = bytes.journalWord(24)
+    a = unsafe bytes.journalWord(0)
+    b = unsafe bytes.journalWord(8)
+    c = unsafe bytes.journalWord(16)
+    d = unsafe bytes.journalWord(24)
   }
 
   private init() {
@@ -22,33 +23,37 @@ public struct TRFSJournalDigest: Equatable {
 
   static var zero: Self { Self() }
 
-  public func encode(into bytes: UnsafeMutableRawBufferPointer) -> Bool {
+  // Invariant: `bytes` addresses writable memory for its whole count.
+  @unsafe public func encode(into bytes: UnsafeMutableRawBufferPointer) -> Bool {
     guard bytes.count == 32 else { return false }
-    bytes.journalPut(0, a)
-    bytes.journalPut(8, b)
-    bytes.journalPut(16, c)
-    bytes.journalPut(24, d)
+    unsafe bytes.journalPut(0, a)
+    unsafe bytes.journalPut(8, b)
+    unsafe bytes.journalPut(16, c)
+    unsafe bytes.journalPut(24, d)
     return true
   }
 
-  func encode(into bytes: UnsafeMutableRawBufferPointer, at: Int) {
-    bytes.journalPut(at, a)
-    bytes.journalPut(at + 8, b)
-    bytes.journalPut(at + 16, c)
-    bytes.journalPut(at + 24, d)
+  // Invariant: `at...at + 31` is inside writable memory `bytes` addresses.
+  @unsafe func encode(into bytes: UnsafeMutableRawBufferPointer, at: Int) {
+    unsafe bytes.journalPut(at, a)
+    unsafe bytes.journalPut(at + 8, b)
+    unsafe bytes.journalPut(at + 16, c)
+    unsafe bytes.journalPut(at + 24, d)
   }
 }
 
 extension UnsafeRawBufferPointer {
   // Every caller has already checked the containing buffer's width.
-  func journalWord(_ at: Int) -> UInt64 {
-    UInt64(littleEndian: loadUnaligned(fromByteOffset: at, as: UInt64.self))
+  @unsafe func journalWord(_ at: Int) -> UInt64 {
+    // Invariant: the caller's checked width covers `at...at + 7`.
+    return unsafe UInt64(littleEndian: loadUnaligned(fromByteOffset: at, as: UInt64.self))
   }
 }
 
 extension UnsafeMutableRawBufferPointer {
-  func journalPut(_ at: Int, _ value: UInt64) {
-    storeBytes(of: value.littleEndian, toByteOffset: at, as: UInt64.self)
+  @unsafe func journalPut(_ at: Int, _ value: UInt64) {
+    // Invariant: the caller's checked width covers `at...at + 7`.
+    unsafe storeBytes(of: value.littleEndian, toByteOffset: at, as: UInt64.self)
   }
 }
 
@@ -69,12 +74,15 @@ struct TRFSJournalSHA256 {
   init() {}
 
   @discardableResult
-  mutating func add(_ bytes: UnsafeRawBufferPointer) -> Bool {
+  // Invariant: `bytes` addresses readable memory for its whole count.
+  @unsafe mutating func add(_ bytes: UnsafeRawBufferPointer) -> Bool {
     guard !finished else { return false }
     var index = 0
     if fill != 0 {
       let n = min(64 - fill, bytes.count)
-      for i in 0..<n { block[fill + i] = bytes[i] }
+      // Invariant: `n` is no more than the input count and the block space
+      // left before 64, so both sides stay inside their storage.
+      for i in 0..<n { block[fill + i] = unsafe bytes[i] }
       fill += n
       index += n
       total &+= UInt64(n)
@@ -85,7 +93,9 @@ struct TRFSJournalSHA256 {
     }
     while bytes.count - index >= 64 {
       withUnsafeMutableBytes(of: &block) { output in
-        output.copyMemory(from: UnsafeRawBufferPointer(rebasing: bytes[index..<(index + 64)]))
+        // Invariant: the loop condition proves the whole 64-byte input slice
+        // exists, and `output` is exactly the block's 64 bytes.
+        unsafe output.copyMemory(from: UnsafeRawBufferPointer(rebasing: bytes[index..<(index + 64)]))
       }
       compress()
       total &+= 64
@@ -93,7 +103,9 @@ struct TRFSJournalSHA256 {
     }
     if index < bytes.count {
       let n = bytes.count - index
-      for i in 0..<n { block[i] = bytes[index + i] }
+      // Invariant: `n` is the remaining input count and is below 64 here,
+      // so both sides stay inside their storage.
+      for i in 0..<n { block[i] = unsafe bytes[index + i] }
       fill = n
       total &+= UInt64(n)
     }
@@ -128,13 +140,14 @@ struct TRFSJournalSHA256 {
     return out
   }
 
-  static func hash(_ bytes: UnsafeRawBufferPointer) -> TRFSJournalDigest {
+  // Invariant: `bytes` addresses readable memory for its whole count.
+  @unsafe static func hash(_ bytes: UnsafeRawBufferPointer) -> TRFSJournalDigest {
     var state = TRFSJournalSHA256()
-    _ = state.add(bytes)
+    _ = unsafe state.add(bytes)
     var digest = state.finishTerminal()
     return withUnsafeBytes(of: &digest) { output in
       // InlineArray<32, UInt8> is exactly the 32-byte digest by construction.
-      TRFSJournalDigest(output)!
+      unsafe TRFSJournalDigest(output)!
     }
   }
 
