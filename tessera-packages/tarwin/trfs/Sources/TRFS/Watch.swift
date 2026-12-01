@@ -24,13 +24,14 @@ public enum TrfsWatchRead: Equatable {
 /// partial record. When capacity is exceeded the next read reports one overrun
 /// and discards stale queued events: after a drop the only safe consumer action
 /// is to rescan, not to reconstruct a partial ordering from survivors.
+@safe
 public struct TrfsWatchQueue: ~Copyable {
   private let storage: UnsafeMutableBufferPointer<UInt8>
   private var used = 0
   private var overrunPending = false
 
-  public init(storage: UnsafeMutableBufferPointer<UInt8>) {
-    self.storage = storage
+  @unsafe public init(storage: UnsafeMutableBufferPointer<UInt8>) {
+    unsafe self.storage = storage
   }
 
   public var readable: Bool { used != 0 || overrunPending }
@@ -38,14 +39,14 @@ public struct TrfsWatchQueue: ~Copyable {
   public var queuedBytes: Int { used }
 
   private func put16(_ at: Int, _ value: UInt16) {
-    storage[at] = UInt8(truncatingIfNeeded: value)
-    storage[at + 1] = UInt8(truncatingIfNeeded: value >> 8)
+    unsafe storage[at] = UInt8(truncatingIfNeeded: value)
+    unsafe storage[at + 1] = UInt8(truncatingIfNeeded: value >> 8)
   }
   private func put64(_ at: Int, _ value: UInt64) {
-    for i in 0..<8 { storage[at + i] = UInt8(truncatingIfNeeded: value >> UInt64(i * 8)) }
+    for i in 0..<8 { unsafe storage[at + i] = UInt8(truncatingIfNeeded: value >> UInt64(i * 8)) }
   }
   private func load16(_ at: Int) -> Int {
-    Int(storage[at]) | Int(storage[at + 1]) << 8
+    unsafe Int(storage[at]) | Int(storage[at + 1]) << 8
   }
 
   /// Append one canonical event. The subscription-only Recursive bit and all
@@ -60,7 +61,7 @@ public struct TrfsWatchQueue: ~Copyable {
       name.count <= 255, (mask & TrfsWatchMask.renamed != 0) == (cookie != 0)
     else { return false }
     let size = (16 + name.count + 7) & ~7
-    guard size <= storage.count - used else {
+    guard unsafe size <= storage.count - used else {
       overrunPending = true
       return false
     }
@@ -70,8 +71,8 @@ public struct TrfsWatchQueue: ~Copyable {
     put16(at + 4, UInt16(name.count))
     put16(at + 6, cookie)
     put64(at + 8, node)
-    for i in 0..<name.count { storage[at + 16 + i] = name[i] }
-    for i in 16 + name.count..<size { storage[at + i] = 0 }
+    for i in 0..<name.count { unsafe storage[at + 16 + i] = name[i] }
+    for i in 16 + name.count..<size { unsafe storage[at + i] = 0 }
     used += size
     return true
   }
@@ -89,7 +90,7 @@ public struct TrfsWatchQueue: ~Copyable {
       overrunPending = false
       return .overrun
     }
-    if used == 0 || out.isEmpty { return .empty }
+    if unsafe used == 0 || out.isEmpty { return .empty }
     var end = 0
     while end < used {
       guard end + 16 <= used else {
@@ -107,10 +108,10 @@ public struct TrfsWatchQueue: ~Copyable {
       end += size
     }
     if end == 0 { return .empty }
-    for i in 0..<end { out[i] = storage[i] }
+    for i in 0..<end { unsafe out[i] = storage[i] }
     let remaining = used - end
-    for i in 0..<remaining { storage[i] = storage[end + i] }
-    for i in remaining..<used { storage[i] = 0 }
+    for i in 0..<remaining { unsafe storage[i] = storage[end + i] }
+    for i in remaining..<used { unsafe storage[i] = 0 }
     used = remaining
     return .bytes(end)
   }
@@ -135,7 +136,7 @@ public struct TrfsWatch: ~Copyable {
     self.mount = mount
     self.object = object
     self.mask = mask
-    self.events = TrfsWatchQueue(storage: storage)
+    self.events = unsafe TrfsWatchQueue(storage: storage)
   }
 
   public var readable: Bool { events.readable }
@@ -149,11 +150,11 @@ public struct TrfsWatch: ~Copyable {
     event mask: UInt32, node: UInt64, cookie: UInt16, name: UnsafeBufferPointer<UInt8>
   ) -> Bool {
     guard self.mask & mask != 0 else { return true }
-    return events.post(mask: mask, node: node, cookie: cookie, name: name)
+    return unsafe events.post(mask: mask, node: node, cookie: cookie, name: name)
   }
 
   public mutating func read(into out: UnsafeMutableRawBufferPointer) -> TrfsWatchRead {
-    events.read(into: out)
+    unsafe events.read(into: out)
   }
 
   /// Events for this watch were lost outside the queue (a delivery that

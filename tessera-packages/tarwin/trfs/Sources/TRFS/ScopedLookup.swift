@@ -26,6 +26,7 @@ public enum Walk: Equatable {
 /// interior directory IDs. Symlink expansion uses one
 /// current-path buffer and one target buffer; neither buffer is a copy that
 /// escapes the walk.
+@safe
 public struct TrfsWalkStorage {
   public static var parentSlots: Int { 2048 }
   public static var byteCount: Int { parentSlots * 8 + 4096 + 4096 }
@@ -36,27 +37,27 @@ public struct TrfsWalkStorage {
 
   /// The backing must be pinned, eight-byte aligned and serialized with the
   /// volume walk using it. It remains mutable kernel scratch; no result borrows it.
-  public init?(bytes: UnsafeMutableRawBufferPointer) {
+  @unsafe public init?(bytes: UnsafeMutableRawBufferPointer) {
     guard bytes.count == Self.byteCount, let base = bytes.baseAddress,
       UInt(bitPattern: base) & 7 == 0
     else { return nil }
-    self.bytes = bytes
+    unsafe self.bytes = bytes
   }
 
   fileprivate var path: UnsafeMutableRawBufferPointer {
-    UnsafeMutableRawBufferPointer(
+    unsafe UnsafeMutableRawBufferPointer(
       start: bytes.baseAddress!.advanced(by: Self.pathOffset), count: 4096)
   }
   fileprivate var target: UnsafeMutableBufferPointer<UInt8> {
-    UnsafeMutableBufferPointer(
+    unsafe UnsafeMutableBufferPointer(
       start: bytes.baseAddress!.advanced(by: Self.targetOffset).assumingMemoryBound(to: UInt8.self),
       count: 4096)
   }
   fileprivate func parent(_ index: Int) -> UInt64 {
-    bytes.load(fromByteOffset: index * 8, as: UInt64.self)
+    unsafe bytes.load(fromByteOffset: index * 8, as: UInt64.self)
   }
   fileprivate func setParent(_ index: Int, _ value: UInt64) {
-    bytes.storeBytes(of: value, toByteOffset: index * 8, as: UInt64.self)
+    unsafe bytes.storeBytes(of: value, toByteOffset: index * 8, as: UInt64.self)
   }
 }
 
@@ -102,45 +103,45 @@ public struct ScopedWalk {
       result = .found(root)
       return
     }
-    if relative.count > 4096 || relative[0] == 47 {
+    if unsafe relative.count > 4096 || relative[0] == 47 {
       result = .invalid
       return
     }
     // The public LibTessera path grammar is stricter than link contents.
     var component: Int = 0
     for i in 0..<(relative.count + 1) {
-      if i == relative.count || relative[i] == 47 {
+      if unsafe i == relative.count || relative[i] == 47 {
         let n = i - component
         if n <= 0 || n > 255 {
           result = .invalid
           return
         }
-        if relative[component] == 46 && (n == 1 || (n == 2 && relative[component + 1] == 46)) {
+        if unsafe relative[component] == 46 && (n == 1 || (n == 2 && relative[component + 1] == 46)) {
           result = .invalid
           return
         }
         component = Int(i) + 1
-      } else if relative[i] < 32 {
+      } else if unsafe relative[i] < 32 {
         result = .invalid
         return
       }
     }
-    let path = storage.path
-    for index in 0..<relative.count { path[index] = relative[index] }
+    let path = unsafe storage.path
+    for index in 0..<relative.count { unsafe path[index] = relative[index] }
     pathCount = relative.count
     storage.setParent(0, root)
   }
 
   /// The name of the pending lookup. Valid until `answer`.
   public var name: UnsafeRawBufferPointer {
-    guard waiting, let base = storage.path.baseAddress else {
-      return UnsafeRawBufferPointer(start: nil, count: 0)
+    guard waiting, let base = unsafe storage.path.baseAddress else {
+      return unsafe UnsafeRawBufferPointer(start: nil, count: 0)
     }
-    return UnsafeRawBufferPointer(start: base.advanced(by: nameStart), count: nameCount)
+    return unsafe UnsafeRawBufferPointer(start: base.advanced(by: nameStart), count: nameCount)
   }
 
   /// Where the answerer puts a followed link's target.
-  public var target: UnsafeMutableBufferPointer<UInt8> { storage.target }
+  public var target: UnsafeMutableBufferPointer<UInt8> { unsafe storage.target }
 
   /// Whether the pending lookup names the path's last component.
   public var terminal: Bool { last }
@@ -148,21 +149,21 @@ public struct ScopedWalk {
   public mutating func next() -> ScopedStep {
     if let result { return .done(result) }
     if waiting { return .lookup(parent: storage.parent(depth - 1)) }
-    let path = storage.path
+    let path = unsafe storage.path
     while at < pathCount {
       let start = at
-      while at < pathCount && path[at] != 47 { at += 1 }
+      while unsafe at < pathCount && path[at] != 47 { at += 1 }
       last = at == pathCount
       let n = at - start
       at += 1
       if n < 1 || n > 255 { return finish(.invalid) }
-      if n == 1 && path[start] == 46 { continue }
-      if n == 2 && path[start] == 46 && path[start + 1] == 46 {
+      if unsafe n == 1 && path[start] == 46 { continue }
+      if unsafe n == 2 && path[start] == 46 && path[start + 1] == 46 {
         if depth == 1 { return finish(.escape) }
         depth -= 1
         continue
       }
-      for i in start..<(start + n) where path[i] < 32 { return finish(.invalid) }
+      for i in start..<(start + n) where unsafe path[i] < 32 { return finish(.invalid) }
       nameStart = start
       nameCount = n
       waiting = true
@@ -181,8 +182,8 @@ public struct ScopedWalk {
   public mutating func answer(_ entry: Entry) {
     guard waiting, result == nil else { return }
     waiting = false
-    let path = storage.path
-    let target = storage.target
+    let path = unsafe storage.path
+    let target = unsafe storage.target
     switch entry {
     case .damaged: result = .damaged
     case .missing: result = .notFound
@@ -212,25 +213,25 @@ public struct ScopedWalk {
         result = .invalid
         return
       }
-      if target[0] == 47 {
+      if unsafe target[0] == 47 {
         result = .escape
         return
       }
-      if target[targetCount - 1] == 47 {
+      if unsafe target[targetCount - 1] == 47 {
         result = .invalid
         return
       }
       var targetComponent = 0
       var targetIndex = 0
       while targetIndex <= targetCount {
-        if targetIndex == targetCount || target[targetIndex] == 47 {
+        if unsafe targetIndex == targetCount || target[targetIndex] == 47 {
           let count = targetIndex - targetComponent
           if count == 0 || count > 255 {
             result = .invalid
             return
           }
           targetComponent = targetIndex + 1
-        } else if target[targetIndex] < 32 {
+        } else if unsafe target[targetIndex] < 32 {
           result = .invalid
           return
         }
@@ -251,17 +252,17 @@ public struct ScopedWalk {
         let source = at
         let destination = targetCount + 1
         if destination < source {
-          for index in 0..<remainder { path[destination + index] = path[source + index] }
+          for index in 0..<remainder { unsafe path[destination + index] = path[source + index] }
         } else if destination > source {
           var index = remainder
           while index > 0 {
             index -= 1
-            path[destination + index] = path[source + index]
+            unsafe path[destination + index] = path[source + index]
           }
         }
-        path[targetCount] = 47
+        unsafe path[targetCount] = 47
       }
-      for index in 0..<targetCount { path[index] = target[index] }
+      for index in 0..<targetCount { unsafe path[index] = target[index] }
       pathCount = expanded
       at = 0
     }
@@ -278,12 +279,12 @@ public func scopedLookupBytes(
   _ root: UInt64, relative: UnsafeRawBufferPointer, followLinks: Bool, storage: TrfsWalkStorage,
   lookup: (UInt64, UnsafeRawBufferPointer, UnsafeMutableBufferPointer<UInt8>) -> Entry
 ) -> Walk {
-  var walk = ScopedWalk(
+  var walk = unsafe ScopedWalk(
     root: root, relative: relative, followLinks: followLinks, storage: storage)
   while true {
     switch walk.next() {
     case .done(let result): return result
-    case .lookup(let parent): walk.answer(lookup(parent, walk.name, walk.target))
+    case .lookup(let parent): unsafe walk.answer(lookup(parent, walk.name, walk.target))
     }
   }
 }
@@ -296,7 +297,7 @@ public func scopedLookup(
   lookup: (UInt64, UnsafeRawBufferPointer, UnsafeMutableBufferPointer<UInt8>) -> Entry
 ) -> Walk {
   relative.withUnsafeBytes { bytes in
-    scopedLookupBytes(
+    unsafe scopedLookupBytes(
       root, relative: bytes, followLinks: followLinks, storage: storage, lookup: lookup)
   }
 }

@@ -96,14 +96,14 @@ public struct ServerVolume<Link: FsServerLink>: ~Copyable {
   public static var inputBytes: Int { 2 * FsEntry.maximumNameBytes + 1 }
   public static var outputBytes: Int { MountedLookup.outputBytes }
   /// The most file bytes one request moves.
-  public var transferBytes: Int { min(min(input.bytes.count, output.bytes.count), 1 << 20) }
+  public var transferBytes: Int { unsafe min(min(input.bytes.count, output.bytes.count), 1 << 20) }
 
   public init?(
     session: consuming FsRingSession, root: UInt64, link: Link, input: FsStage, output: FsStage,
     walk: TrfsWalkStorage, watch watchStage: FsStage? = nil
   ) {
-    guard root != 0, input.id != output.id, input.bytes.count >= Self.inputBytes,
-      output.bytes.count >= Self.outputBytes,
+    guard root != 0, input.id != output.id, unsafe input.bytes.count >= Self.inputBytes,
+      unsafe output.bytes.count >= Self.outputBytes,
       let rules = TrfsNamespace(volume: session.volume, mount: session.epoch)
     else { return nil }
     if let watchStage {
@@ -128,8 +128,8 @@ public struct ServerVolume<Link: FsServerLink>: ~Copyable {
 
   private static func overlaps(_ a: FsStage, _ b: FsStage) -> Bool {
     guard a.backing == b.backing else { return false }
-    if a.offset <= b.offset { return b.offset - a.offset < UInt64(a.bytes.count) }
-    return a.offset - b.offset < UInt64(b.bytes.count)
+    if a.offset <= b.offset { return unsafe b.offset - a.offset < UInt64(a.bytes.count) }
+    return unsafe a.offset - b.offset < UInt64(b.bytes.count)
   }
 
   /// The server is gone or broke the protocol: take its access away. Call
@@ -157,10 +157,10 @@ public struct ServerVolume<Link: FsServerLink>: ~Copyable {
   /// are never asked again.
   private mutating func serveWatchArming() -> Bool {
     guard !lost, !watchEnded, watchRequest == 0, let stage = watchStage,
-      stage.bytes.count <= Int(UInt32.max)
+      unsafe stage.bytes.count <= Int(UInt32.max)
     else { return false }
     let link = self.link
-    let share = stage.share(volume: volume, length: UInt32(stage.bytes.count), writable: true)
+    let share = unsafe stage.share(volume: volume, length: UInt32(stage.bytes.count), writable: true)
     guard link.grant(share) else {
       disconnect()
       return false
@@ -196,16 +196,16 @@ public struct ServerVolume<Link: FsServerLink>: ~Copyable {
       watchEnded = true
       return true
     }
-    let count = min(Int(receipt.count), stage.bytes.count)
+    let count = unsafe min(Int(receipt.count), stage.bytes.count)
     let link = self.link
-    let walked = fsForEachWatchEvent(
+    let walked = unsafe fsForEachWatchEvent(
       in: UnsafeBufferPointer(
         start: stage.bytes.baseAddress?.assumingMemoryBound(to: UInt8.self), count: count)
     ) { event in
       if event.overflow {
         link.watchOverflow()
       } else {
-        link.watchEvent(
+        unsafe link.watchEvent(
           mask: event.mask, object: event.object, node: event.node, cookie: event.cookie,
           name: event.name)
       }
@@ -259,7 +259,7 @@ public struct ServerVolume<Link: FsServerLink>: ~Copyable {
     _ op: FsOp, node: UInt64, other: UInt64 = 0, offset: UInt64 = 0, sent: Int = 0, room: Int = 0
   ) -> Result<Int, ServerVolumeError> {
     guard !lost else { return .failure(.unmounted) }
-    guard node != 0, sent <= input.bytes.count, room <= output.bytes.count else {
+    guard node != 0, unsafe sent <= input.bytes.count, unsafe room <= output.bytes.count else {
       return .failure(.invalid)
     }
     if watchWanted, watchRequest == 0 { _ = serveWatchArming() }
@@ -309,7 +309,7 @@ public struct ServerVolume<Link: FsServerLink>: ~Copyable {
 
   private func word(_ at: Int = 0) -> UInt64 {
     var value: UInt64 = 0
-    for index in 0..<8 { value |= UInt64(output.bytes[at + index]) << (UInt64(index) * 8) }
+    for index in 0..<8 { unsafe value |= UInt64(output.bytes[at + index]) << (UInt64(index) * 8) }
     return value
   }
 
@@ -317,8 +317,8 @@ public struct ServerVolume<Link: FsServerLink>: ~Copyable {
     guard name.count >= 1, name.count <= FsEntry.maximumNameBytes else { return false }
     for index in 0..<name.count {
       // A name is one component: the server is never given a path.
-      guard name[index] != 0, name[index] != UInt8(ascii: "/") else { return false }
-      input.bytes[at + index] = name[index]
+      guard unsafe name[index] != 0, unsafe name[index] != UInt8(ascii: "/") else { return false }
+      unsafe input.bytes[at + index] = name[index]
     }
     return true
   }
@@ -328,10 +328,10 @@ public struct ServerVolume<Link: FsServerLink>: ~Copyable {
   /// is the set operation's name/value separator and the list operation's
   /// terminator.
   private func stageXattrName(_ name: UnsafeRawBufferPointer, at: Int = 0) -> Bool {
-    guard name.count >= 1, at <= input.bytes.count, name.count <= input.bytes.count - at
+    guard name.count >= 1, unsafe at <= input.bytes.count, unsafe name.count <= input.bytes.count - at
     else { return false }
-    for index in 0..<name.count where name[index] == 0 { return false }
-    for index in 0..<name.count { input.bytes[at + index] = name[index] }
+    for index in 0..<name.count where unsafe name[index] == 0 { return false }
+    for index in 0..<name.count { unsafe input.bytes[at + index] = name[index] }
     return true
   }
 
@@ -357,7 +357,7 @@ public struct ServerVolume<Link: FsServerLink>: ~Copyable {
     guard !lost else { return .unmounted }
     if watchWanted, watchRequest == 0 { _ = serveWatchArming() }
     guard
-      var walking = MountedLookup(
+      var walking = unsafe MountedLookup(
         volume: volume, epoch: epoch, root: start, relative: relative, followLinks: followLinks,
         storage: walk, input: input, output: output)
     else { return .invalid }
@@ -395,8 +395,8 @@ public struct ServerVolume<Link: FsServerLink>: ~Copyable {
   }
 
   private func entry(_ count: Int) -> FsEntry? {
-    guard count >= 24, count <= output.bytes.count else { return nil }
-    return FsEntry(
+    guard count >= 24, unsafe count <= output.bytes.count else { return nil }
+    return unsafe FsEntry(
       bytes: UnsafeBufferPointer(
         start: output.bytes.baseAddress?.assumingMemoryBound(to: UInt8.self), count: count))
   }
@@ -436,7 +436,7 @@ public struct ServerVolume<Link: FsServerLink>: ~Copyable {
   public mutating func create(in parent: UInt64, name: UnsafeRawBufferPointer, directory: Bool)
     -> Result<UInt64, ServerVolumeError>
   {
-    guard stage(name) else { return .failure(.invalid) }
+    guard unsafe stage(name) else { return .failure(.invalid) }
     switch call(.create, node: parent, offset: directory ? 2 : 1, sent: name.count, room: 8) {
     case .failure(let error): return .failure(error)
     case .success(let count):
@@ -448,7 +448,7 @@ public struct ServerVolume<Link: FsServerLink>: ~Copyable {
   public mutating func remove(from parent: UInt64, name: UnsafeRawBufferPointer)
     -> ServerVolumeError?
   {
-    guard stage(name) else { return .invalid }
+    guard unsafe stage(name) else { return .invalid }
     if case .failure(let error) = call(.remove, node: parent, sent: name.count) { return error }
     return nil
   }
@@ -461,10 +461,10 @@ public struct ServerVolume<Link: FsServerLink>: ~Copyable {
     from parent: UInt64, name: UnsafeRawBufferPointer, to destination: UInt64,
     newName: UnsafeRawBufferPointer, mode: TrfsRenameMode = .replace
   ) -> ServerVolumeError? {
-    guard destination != 0, stage(name), stage(newName, at: name.count + 1) else {
+    guard destination != 0, unsafe stage(name), unsafe stage(newName, at: name.count + 1) else {
       return .invalid
     }
-    input.bytes[name.count] = 0
+    unsafe input.bytes[name.count] = 0
     let wireMode: FsRenameMode =
       mode == .exchange ? .exchange : mode == .noReplace ? .noReplace : .replace
     if case .failure(let error) = call(
@@ -482,7 +482,7 @@ public struct ServerVolume<Link: FsServerLink>: ~Copyable {
   public mutating func link(
     _ node: UInt64, into destination: UInt64, name: UnsafeRawBufferPointer
   ) -> ServerVolumeError? {
-    guard destination != 0, stage(name) else { return .invalid }
+    guard destination != 0, unsafe stage(name) else { return .invalid }
     if case .failure(let error) = call(
       .link, node: node, other: destination, sent: name.count)
     {
@@ -505,7 +505,7 @@ public struct ServerVolume<Link: FsServerLink>: ~Copyable {
       switch call(.read, node: node, offset: offset + UInt64(done), room: want) {
       case .failure(let error): return done == 0 ? .failure(error) : .success(done)
       case .success(let count):
-        for index in 0..<count { bytes[done + index] = output.bytes[index] }
+        for index in 0..<count { unsafe bytes[done + index] = output.bytes[index] }
         done += count
         if count < want { return .success(done) }
       }
@@ -526,10 +526,10 @@ public struct ServerVolume<Link: FsServerLink>: ~Copyable {
       guard offset == .max || want == 0 || UInt64(done + want - 1) <= UInt64.max - offset else {
         return .failure(.invalid)
       }
-      for index in 0..<want { input.bytes[index] = bytes[done + index] }
+      for index in 0..<want { unsafe input.bytes[index] = bytes[done + index] }
       let sent = call(.write, node: node, offset: at, sent: want)
       // The stage held the caller's bytes: nothing of them stays behind.
-      for index in 0..<want { input.bytes[index] = 0 }
+      for index in 0..<want { unsafe input.bytes[index] = 0 }
       switch sent {
       case .failure(let error): return done == 0 ? .failure(error) : .success(done)
       case .success(let count):
@@ -556,13 +556,13 @@ public struct ServerVolume<Link: FsServerLink>: ~Copyable {
   public mutating func getXattr(
     of node: UInt64, name: UnsafeRawBufferPointer, into value: UnsafeMutableRawBufferPointer
   ) -> Result<Int, ServerVolumeError> {
-    guard value.count > 0, value.count <= output.bytes.count, stageXattrName(name)
+    guard value.count > 0, unsafe value.count <= output.bytes.count, unsafe stageXattrName(name)
     else { return .failure(.invalid) }
     switch call(.getXattr, node: node, sent: name.count, room: value.count) {
     case .failure(let error): return .failure(error)
     case .success(let count):
       guard count <= value.count else { return .failure(damagedVolume()) }
-      for index in 0..<count { value[index] = output.bytes[index] }
+      for index in 0..<count { unsafe value[index] = output.bytes[index] }
       return .success(count)
     }
   }
@@ -574,14 +574,14 @@ public struct ServerVolume<Link: FsServerLink>: ~Copyable {
   public mutating func setXattr(
     on node: UInt64, name: UnsafeRawBufferPointer, value: UnsafeRawBufferPointer
   ) -> ServerVolumeError? {
-    guard name.count < input.bytes.count,
-      value.count <= input.bytes.count - name.count - 1,
-      stageXattrName(name)
+    guard unsafe name.count < input.bytes.count,
+      unsafe value.count <= input.bytes.count - name.count - 1,
+      unsafe stageXattrName(name)
     else { return .invalid }
-    input.bytes[name.count] = 0
-    for index in 0..<value.count { input.bytes[name.count + 1 + index] = value[index] }
+    unsafe input.bytes[name.count] = 0
+    for index in 0..<value.count { unsafe input.bytes[name.count + 1 + index] = value[index] }
     let sent = name.count + 1 + value.count
-    defer { for index in 0..<sent { input.bytes[index] = 0 } }
+    defer { for index in 0..<sent { unsafe input.bytes[index] = 0 } }
     if case .failure(let error) = call(.setXattr, node: node, sent: sent) { return error }
     return nil
   }
@@ -590,9 +590,9 @@ public struct ServerVolume<Link: FsServerLink>: ~Copyable {
   public mutating func removeXattr(
     from node: UInt64, name: UnsafeRawBufferPointer
   ) -> ServerVolumeError? {
-    guard stageXattrName(name) else { return .invalid }
+    guard unsafe stageXattrName(name) else { return .invalid }
     let sent = name.count
-    defer { for index in 0..<sent { input.bytes[index] = 0 } }
+    defer { for index in 0..<sent { unsafe input.bytes[index] = 0 } }
     if case .failure(let error) = call(.removeXattr, node: node, sent: sent) { return error }
     return nil
   }
@@ -604,7 +604,7 @@ public struct ServerVolume<Link: FsServerLink>: ~Copyable {
   public mutating func listXattrs(
     of node: UInt64, into names: UnsafeMutableRawBufferPointer
   ) -> Result<Int, ServerVolumeError> {
-    guard names.count > 0, names.count <= output.bytes.count else { return .failure(.invalid) }
+    guard names.count > 0, unsafe names.count <= output.bytes.count else { return .failure(.invalid) }
     switch call(.listXattr, node: node, room: names.count) {
     case .failure(let error): return .failure(error)
     case .success(let count):
@@ -613,13 +613,13 @@ public struct ServerVolume<Link: FsServerLink>: ~Copyable {
         var at = 0
         while at < count {
           let start = at
-          while at < count, output.bytes[at] != 0 { at += 1 }
+          while at < count, unsafe output.bytes[at] != 0 { at += 1 }
           guard at < count, at != start else { return .failure(damagedVolume()) }
           at += 1
         }
         guard at == count else { return .failure(damagedVolume()) }
       }
-      for index in 0..<count { names[index] = output.bytes[index] }
+      for index in 0..<count { unsafe names[index] = output.bytes[index] }
       return .success(count)
     }
   }
@@ -632,10 +632,10 @@ public struct ServerVolume<Link: FsServerLink>: ~Copyable {
   public mutating func allocate(
     _ node: UInt64, at offset: UInt64, length: UInt64, options: UInt32
   ) -> ServerVolumeError? {
-    guard length != 0, length &+ offset >= offset, input.bytes.count >= 12 else { return .invalid }
-    for index in 0..<8 { input.bytes[index] = UInt8(truncatingIfNeeded: length >> (index * 8)) }
+    guard length != 0, length &+ offset >= offset, unsafe input.bytes.count >= 12 else { return .invalid }
+    for index in 0..<8 { unsafe input.bytes[index] = UInt8(truncatingIfNeeded: length >> (index * 8)) }
     for index in 0..<4 {
-      input.bytes[8 + index] = UInt8(truncatingIfNeeded: options >> (index * 8))
+      unsafe input.bytes[8 + index] = UInt8(truncatingIfNeeded: options >> (index * 8))
     }
     if case .failure(let error) = call(.allocate, node: node, offset: offset, sent: 12) {
       return error
@@ -666,7 +666,7 @@ public struct ServerVolume<Link: FsServerLink>: ~Copyable {
     case .failure(let error): return .failure(error)
     case .success(let count):
       guard count == 64,
-        let found = FsVolumeStatistics(
+        let found = unsafe FsVolumeStatistics(
           bytes: UnsafeBufferPointer(
             start: output.bytes.baseAddress?.assumingMemoryBound(to: UInt8.self), count: 64))
       else { return .failure(damagedVolume()) }

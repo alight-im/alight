@@ -36,13 +36,13 @@ public struct TrfsAes256XtsCipher: XtsCipher {
   ) {
     guard keyObject != 0, tweakKey.count == 32, dataKey.count == 32 else { return nil }
     var difference = UInt8(0)
-    for i in 0..<32 { difference |= tweakKey[i] ^ dataKey[i] }
+    for i in 0..<32 { unsafe difference |= tweakKey[i] ^ dataKey[i] }
     guard difference != 0 else { return nil }
     self.keyObject = keyObject
     Self.makeSubstitution(into: &substitution, inverse: &inverseSubstitution)
     makeRoundTables()
-    Self.expand(key: tweakKey, into: &tweakSchedule, substitution: substitution)
-    Self.expand(key: dataKey, into: &dataSchedule, substitution: substitution)
+    unsafe Self.expand(key: tweakKey, into: &tweakSchedule, substitution: substitution)
+    unsafe Self.expand(key: dataKey, into: &dataSchedule, substitution: substitution)
     inverseDataSchedule = Self.inverseMixedSchedule(dataSchedule)
   }
 
@@ -225,7 +225,7 @@ public struct TrfsAes256XtsCipher: XtsCipher {
     key: UnsafeRawBufferPointer, into schedule: inout InlineArray<240, UInt8>,
     substitution: borrowing InlineArray<256, UInt8>
   ) {
-    for i in 0..<32 { schedule[i] = key[i] }
+    for i in 0..<32 { schedule[i] = unsafe key[i] }
     let rcon: InlineArray<7, UInt8> = [1, 2, 4, 8, 16, 32, 64]
     for word in 8..<60 {
       var temp = InlineArray<4, UInt8>(repeating: 0)
