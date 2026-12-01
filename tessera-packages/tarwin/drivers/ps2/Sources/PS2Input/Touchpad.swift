@@ -181,7 +181,9 @@ struct PS2SynapticsDecoder {
     resynchronize()
     touching = false
     slots[0].active = false
+    slots[0].tip = false
     slots[1].active = false
+    slots[1].tip = false
     buttonState = 0
     extendedButtonState = 0
     guard needed else { return nil }
