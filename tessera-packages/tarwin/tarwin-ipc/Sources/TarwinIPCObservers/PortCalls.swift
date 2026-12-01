@@ -64,8 +64,8 @@ public struct PortObject: ~Copyable {
   /// Hold the port, mapping and caller table locks. If the result is
   /// wouldSleep, enroll under this same port lock before releasing it.
   /// Never install this as a blocking call without a resumable park path.
-  public mutating func prepareEnter<W: PortRingWork>(
-    name: UInt64, process: UInt64, table: borrowing HandleTable, deadline: UInt64,
+  public mutating func prepareEnter<W: PortRingWork & ~Copyable>(
+    name: UInt64, process: UInt64, table: inout HandleTable, deadline: UInt64,
     now: UInt64, work: inout W
   ) -> PortEnterDecision {
     let code = authorize(name, need: 128, table: table)
@@ -74,8 +74,25 @@ public struct PortObject: ~Copyable {
     guard rings?.owner == process else { return .error(4) }
     defer { recordReadiness { work.portEvent($0) } }
     return rings!.turn(
-      process: process, port: header.pointee.koid, queue: &queue, table: table,
+      process: process, port: header.pointee.koid, queue: &queue, table: &table,
       deadline: deadline, now: now, work: &work)
+  }
+
+  /// Run one kernel polling turn for a port whose owner process has a
+  /// dedicated polling CPU. Unlike prepareEnter this is not a user call and
+  /// therefore does not authenticate through a handle name; composition has
+  /// already proved both the live port reference and the Power policy that
+  /// permits continuous polling. `.wouldSleep` means the rings are idle: the
+  /// poller never parks through this path.
+  public mutating func pollRing<W: PortRingWork & ~Copyable>(
+    process: UInt64, table: inout HandleTable, now: UInt64, work: inout W
+  ) -> PortEnterDecision {
+    guard rings != nil else { return .error(10) }
+    guard rings?.owner == process else { return .error(4) }
+    defer { recordReadiness { work.portEvent($0) } }
+    return rings!.turn(
+      process: process, port: header.pointee.koid, queue: &queue, table: &table,
+      deadline: .max, now: now, work: &work)
   }
 
   func authorize(_ name: UInt64, need: UInt64, table: borrowing HandleTable) -> UInt32 {
@@ -117,7 +134,7 @@ public struct PortObject: ~Copyable {
 }
 
 /// Queue scheduler/provider work; neither callback may re-enter the port.
-public protocol PortNotifications {
+public protocol PortNotifications: ~Copyable {
   mutating func portEvent(_ event: PortQueueEvent)
   mutating func wakeOne(port: UInt64)
   mutating func scheduleCancel(port: UInt64, source: UInt64, operation: PortOperation)

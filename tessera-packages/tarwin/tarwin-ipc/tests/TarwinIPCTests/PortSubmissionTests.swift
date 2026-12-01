@@ -52,7 +52,10 @@ final class PortSubmissionTests: XCTestCase {
     record.words[16] = 1
     XCTAssertNil(PortSubmissionFrame(record: record))
     record = RingRecord()
-    XCTAssertNil(PortSubmissionFrame(record: record))
+    // Opcode zero is structurally valid framing for an unknown operation;
+    // the dispatcher, not the frame parser, classifies it as Unsupported.
+    XCTAssertNotNil(PortSubmissionFrame(record: record))
+    XCTAssertNil(PortSubmission(record: record))
   }
 
   func testSignalWaitValidation() {
@@ -113,13 +116,15 @@ final class PortSubmissionTests: XCTestCase {
     XCTAssertEqual(empty.byteCount, 0)
     XCTAssertEqual(empty.handleCount, 0)
 
-    // Read dimensions are output capacities, not message sizes: user memory
-    // validation bounds them, while the wire format does not reject large buffers.
-    guard let largeRead = PortSubmission(record: frame(5, object: 8, deadline: 0, 0, .max, 0, .max).record()),
+    // Read dimensions are output capacities, not message sizes. Byte capacity
+    // is a full buffer width, while the public handle capacity is UInt32.
+    guard let largeRead = PortSubmission(
+      record: frame(5, object: 8, deadline: 0, 0, .max, 0, UInt64(UInt32.max)).record()),
       case .channelRead(let large) = largeRead.payload
     else { return XCTFail("large-capacity read did not parse") }
     XCTAssertEqual(large.byteCount, .max)
-    XCTAssertEqual(large.handleCount, .max)
+    XCTAssertEqual(large.handleCount, UInt64(UInt32.max))
+    XCTAssertNil(PortSubmission(record: frame(5, object: 8, deadline: 0, 0, 0, 0, UInt64(UInt32.max) + 1).record()))
 
     XCTAssertNil(PortSubmission(record: frame(4, object: 8, deadline: 1, 1000, 1, 0, 0).record()))
     XCTAssertNil(PortSubmission(record: frame(4, object: 8, deadline: 0, 1000, 65537, 0, 0).record()))
@@ -161,8 +166,10 @@ final class PortSubmissionTests: XCTestCase {
     XCTAssertNil(words.withUnsafeBufferPointer { ChannelCallParameters(words: $0) })
     words[3] = 2
     words[5] = .max
-    words[7] = .max
+    words[7] = UInt64(UInt32.max)
     XCTAssertNotNil(words.withUnsafeBufferPointer { ChannelCallParameters(words: $0) })
+    words[7] = UInt64(UInt32.max) + 1
+    XCTAssertNil(words.withUnsafeBufferPointer { ChannelCallParameters(words: $0) })
   }
 
   func testRingMappingInitializesExactHeaderAndEndpoints() {

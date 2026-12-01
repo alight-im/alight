@@ -19,10 +19,10 @@ public enum PortQueueEvent: Equatable {
 /// do not re-enter a source or port. The submitting process below is fixed
 /// at ring creation; resolve all operation handles in that process. On
 /// capacity refusal, schedule another turn when backend capacity returns.
-public protocol PortRingWork: PortNotifications {
+public protocol PortRingWork: PortNotifications, ~Copyable {
   mutating func capture(
     process: UInt64, port: UInt64, record: borrowing RingRecord,
-    table: borrowing HandleTable, at now: UInt64, queue: inout CompletionPort
+    table: inout HandleTable, at now: UInt64, queue: inout CompletionPort
   ) -> Bool
 }
 
@@ -63,15 +63,15 @@ struct OwnedPortRings: ~Copyable {
     }
   }
 
-  mutating func turn<W: PortRingWork>(
-    process: UInt64, port: UInt64, queue: inout CompletionPort, table: borrowing HandleTable,
+  mutating func turn<W: PortRingWork & ~Copyable>(
+    process: UInt64, port: UInt64, queue: inout CompletionPort, table: inout HandleTable,
     deadline: UInt64, now: UInt64, work: inout W
   ) -> PortEnterDecision {
     let before = flush(port: port, queue: &queue) { work.portEvent($0) }
     guard before == 0 else { return .error(before) }
     let submit = submissions.drain(budget: 64) { record in
       work.capture(
-        process: process, port: port, record: record, table: table, at: now, queue: &queue)
+        process: process, port: port, record: record, table: &table, at: now, queue: &queue)
     }
     if submit.notifyPeer { work.portEvent(.notifyPeer(port, completion: false)) }
     switch submit.stop {

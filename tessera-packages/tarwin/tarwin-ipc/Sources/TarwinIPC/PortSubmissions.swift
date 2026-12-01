@@ -44,7 +44,11 @@ public struct PortSubmissionFrame {
   }
 
   public init?(record r: borrowing RingRecord) {
-    guard r.words[2] != 0, r.words[3] == 0 else { return nil }
+    // Opcode zero is not malformed framing: it is an unknown core operation
+    // and must reach the dispatcher so it can complete Unsupported. Only the
+    // reserved flags word and words outside a fixed 64-byte record are part
+    // of frame validation.
+    guard r.words[3] == 0 else { return nil }
     for i in 16..<32 where r.words[i] != 0 { return nil }
     self.init(
       key: submissionWord(r, 0), opcode: r.words[2], object: submissionWord(r, 4),
@@ -153,7 +157,8 @@ public struct ChannelCallParameters {
     // Response dimensions are only output capacities: a caller may provide a
     // larger buffer or handle array, while the reply itself remains bounded
     // by the channel. Their user ranges are checked by composition.
-    guard (24...65536).contains(requestByteCount), requestHandleCount <= 64
+    guard (24...65536).contains(requestByteCount), requestHandleCount <= 64,
+      responseHandleCapacity <= UInt64(UInt32.max)
     else { return nil }
     self.requestAddress = requestAddress
     self.requestByteCount = requestByteCount
@@ -237,6 +242,10 @@ public struct PortSubmission {
       guard frame.deadline == 0 else { return nil }
       if opcode == .channelWrite {
         guard channelMessageFits(frame.argument1, frame.argument3) else { return nil }
+      } else {
+        // Channel.read's handle capacity is UInt32-width on the public call.
+        // High bits in the fixed record are malformed, not a wider capacity.
+        guard frame.argument3 <= UInt64(UInt32.max) else { return nil }
       }
       let message = ChannelMessageSubmission(
         bytesAddress: frame.argument0, byteCount: frame.argument1,

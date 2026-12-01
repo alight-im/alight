@@ -119,6 +119,48 @@ final class CompletionPortTests: XCTestCase {
     }
   }
 
+  /// Keys 4 and 5 share a mixed bucket in an eight-slot slab. Finishing one
+  /// operation must unlink exactly that node; cancellation then sees only the
+  /// surviving exact key or exact owner, including after slot reuse.
+  func testCancellationIndexesSurviveFinishCollisionAndReuse() {
+    var slab = [PortSlot](repeating: PortSlot(), count: 8)
+    slab.withUnsafeMutableBufferPointer { storage in
+      var port = CompletionPort(storage: storage)!
+      let ownerA = OperationHandle(process: 10, name: 20)!
+      let ownerB = OperationHandle(process: 10, name: 21)!
+      let a = port.reserve(object: 10, key: 4, kind: 1, owner: ownerA)!
+      let b = port.reserve(object: 11, key: 5, kind: 2, owner: ownerB)!
+      let c = port.reserve(object: 12, key: 4, kind: 3, owner: ownerA)!
+      XCTAssertEqual(port.finish(a, at: 1) { PortPacket() }, 1)
+      XCTAssertEqual(port.take()?.key, 4)
+      var scheduled: [PortOperation] = []
+      XCTAssertEqual(port.cancel(key: 4) { scheduled.append($0) }, 1)
+      XCTAssertEqual(scheduled, [c])
+      XCTAssertEqual(
+        port.finish(c, at: 2) {
+          XCTFail("cancelled")
+          return PortPacket()
+        }, 1)
+      XCTAssertEqual(port.take()?.error, 26)
+      XCTAssertEqual(port.finish(b, at: 3) { PortPacket() }, 1)
+      XCTAssertEqual(port.take()?.key, 5)
+
+      let d = port.reserve(object: 20, key: 7, kind: 1, owner: ownerA)!
+      let e = port.reserve(object: 21, key: 7, kind: 2, owner: ownerB)!
+      scheduled.removeAll()
+      XCTAssertEqual(port.cancel(owner: ownerA) { scheduled.append($0) }, 1)
+      XCTAssertEqual(scheduled, [d])
+      XCTAssertEqual(
+        port.finish(d, at: 4) {
+          XCTFail("cancelled")
+          return PortPacket()
+        }, 1)
+      XCTAssertEqual(port.take()?.error, 26)
+      XCTAssertEqual(port.finish(e, at: 5) { PortPacket() }, 1)
+      XCTAssertEqual(port.take()?.error, 0)
+    }
+  }
+
   func testCancelWaitsForProviderAndDoesNotInstallResults() {
     var slab = [PortSlot](repeating: PortSlot(), count: 3)
     slab.withUnsafeMutableBufferPointer { storage in

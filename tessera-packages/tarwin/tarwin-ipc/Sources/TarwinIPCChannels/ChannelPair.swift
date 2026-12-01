@@ -226,7 +226,7 @@ public struct ChannelPair: ~Copyable {
   /// boundary. Signal publication is exactly the same as for `send`: the
   /// logical byte quota still applies and WRITABLE changes are reported only
   /// after the queue transition commits.
-  public mutating func sendCopyOnWrite<Transfers: ChannelPageTransfers>(
+  public mutating func sendCopyOnWrite<Transfers: ChannelPageTransfers & ~Copyable>(
     from end: ChannelEnd, address: UInt64, byteCount: Int,
     names: UnsafeBufferPointer<UInt64>, transfers: inout Transfers, table: inout HandleTable,
     invalidate: (UInt64) -> Void,
@@ -265,7 +265,7 @@ public struct ChannelPair: ~Copyable {
   /// Transfer-aware receive. Composition that enables the §16.1 large-message
   /// path uses this overload for every read on the pair, even when the next
   /// message happens to be kernel-copied.
-  public mutating func receive<Transfers: ChannelPageTransfers>(
+  public mutating func receive<Transfers: ChannelPageTransfers & ~Copyable>(
     at end: ChannelEnd, into bytes: UnsafeMutableRawBufferPointer,
     names: UnsafeMutableBufferPointer<UInt64>, table: inout HandleTable, size: inout ChannelSize,
     transfers: inout Transfers, notify: (UnsafePointer<ObjectHeader>) -> Void
@@ -298,7 +298,7 @@ public struct ChannelPair: ~Copyable {
 
   /// Transfer-aware close. Unread copy-on-write captures in the closing
   /// receiver's incoming queue are released exactly once.
-  public mutating func close<Transfers: ChannelPageTransfers>(
+  public mutating func close<Transfers: ChannelPageTransfers & ~Copyable>(
     _ end: ChannelEnd, transfers: inout Transfers,
     retire: (UnsafePointer<ObjectHeader>) -> Void,
     notify: (UnsafePointer<ObjectHeader>) -> Void

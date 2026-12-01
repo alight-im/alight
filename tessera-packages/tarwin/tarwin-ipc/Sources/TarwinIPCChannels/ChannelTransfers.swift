@@ -7,7 +7,7 @@
 /// mutate the snapshot. Tokens are kernel-private integers; user code never
 /// sees them. Read/write methods are called only under the channel owner's
 /// locks and must not re-enter the channel.
-public protocol ChannelPageTransfers {
+public protocol ChannelPageTransfers: ~Copyable {
   /// Base page size of the address space whose pages are being captured.
   var pageSize: UInt64 { get }
 
