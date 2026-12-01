@@ -30,6 +30,14 @@ public struct LifecycleProcessRecord: IntrusiveTreeNode {
   /// The memory manager has been asked to tear the address space down and
   /// its completion has not come back through `addressSpaceReleased`.
   var memoryReleaseQueued = false
+  /// A release edge that refused before entering the memory manager is
+  /// level-state retry work: the process still owns the map, so exactly one
+  /// intrusive chain entry asks the bounded worker to try the current edge
+  /// again. The generation is queued evidence so recycling can never
+  /// reattribute that work to the slot's next process.
+  var memoryReleaseRetryQueued = false
+  var memoryReleaseRetryGeneration: UInt32 = 0
+  var nextMemoryReleaseRetry = -1
   /// Pressure retirement is the completion edge of lifecycle retirement. It
   /// is separate from `state` because memory teardown can finish while the
   /// pressure token is being retired on another processor.
@@ -160,6 +168,20 @@ public struct LifecycleTerminationDrain: Equatable, Sendable {
   public init() {}
 }
 
+/// The bounded result of one memory-release retry pass. `releaseQueued`
+/// means the memory manager accepted new teardown work. `stillPending`
+/// means the exact process generation still owns its address space without
+/// queued teardown and remains queued for a later round; it never means
+/// successful release, completion or even memory-manager queueing.
+public struct LifecycleMemoryReleaseDrain: Equatable, Sendable {
+  public var popped: Int = 0
+  public var releaseQueued: Int = 0
+  public var stillPending: Int = 0
+  public var remaining = false
+
+  public init() {}
+}
+
 /// The bounded result of one job-footprint enforcement pass. `resolved` means
 /// current job accounting accepted the footprint when retried (another process
 /// may have exited or the footprint may have shrunk); `terminationRequested`
@@ -202,6 +224,8 @@ public struct TaskLifecycleRegistry<Lock: KernelSleepLockBackend>: ~Copyable, @u
   var footprintViolationHead = -1
   private var terminationHead = -1
   private var terminationTail = -1
+  private var memoryReleaseRetryHead = -1
+  private var memoryReleaseRetryTail = -1
   private let liveCount = Atomic<Int>(0)
 
   /// Kernel memory held by the task-space registration every created process
@@ -314,8 +338,9 @@ public struct TaskLifecycleRegistry<Lock: KernelSleepLockBackend>: ~Copyable, @u
     let count = unsafe records.count
     guard token.slot >= 0, token.slot < count else { return false }
     let state = unsafe records[token.slot].state
+    let generation = unsafe records[token.slot].generation
     return (state == LifecycleProcessRecord.live || state == LifecycleProcessRecord.retired)
-      && unsafe records[token.slot].generation == token.generation
+      && generation == token.generation
   }
 
   /// Under `gate`; remove the record from the AVL index and recycle its slot.
@@ -341,6 +366,9 @@ public struct TaskLifecycleRegistry<Lock: KernelSleepLockBackend>: ~Copyable, @u
     let footprintViolationQueued = unsafe records[slot].footprintViolationQueued
     let footprintViolationGeneration = unsafe records[slot].footprintViolationGeneration
     let nextFootprintViolation = unsafe records[slot].nextFootprintViolation
+    let memoryReleaseRetryQueued = unsafe records[slot].memoryReleaseRetryQueued
+    let memoryReleaseRetryGeneration = unsafe records[slot].memoryReleaseRetryGeneration
+    let nextMemoryReleaseRetry = unsafe records[slot].nextMemoryReleaseRetry
     // Unlike standing or footprint level state, an exact death notice owns
     // the record itself: recycling is blocked until publication pops it, so
     // no queued termination chain entry can reach this recycling path.
@@ -364,6 +392,13 @@ public struct TaskLifecycleRegistry<Lock: KernelSleepLockBackend>: ~Copyable, @u
     unsafe records[slot].footprintViolationQueued = footprintViolationQueued
     unsafe records[slot].footprintViolationGeneration = footprintViolationGeneration
     unsafe records[slot].nextFootprintViolation = nextFootprintViolation
+    // A genuinely pending retry pins this record through `hasMap`, so one
+    // still queued at recycling is necessarily an already-satisfied edge.
+    // Preserve the intrusive chain and let its constant-time pop discard it
+    // rather than scanning the chain here.
+    unsafe records[slot].memoryReleaseRetryQueued = memoryReleaseRetryQueued
+    unsafe records[slot].memoryReleaseRetryGeneration = memoryReleaseRetryGeneration
+    unsafe records[slot].nextMemoryReleaseRetry = nextMemoryReleaseRetry
     let generation = unsafe records[slot].generation
     unsafe records[slot].generation = generation == .max ? 1 : generation + 1
     unsafe records[slot].nextFree = freeHead
@@ -768,6 +803,131 @@ public struct TaskLifecycleRegistry<Lock: KernelSleepLockBackend>: ~Copyable, @u
     return nil
   }
 
+  /// Queue address-space release retry work for the exact generation that
+  /// still owns an unqueued map. True means that ownership state still exists;
+  /// false means completion, successful queueing, recycling or staleness has
+  /// made retry work unnecessary. The chain is FIFO so one repeatedly refused
+  /// process cannot jump ahead of another process's pending teardown.
+  @_semantics("tarwin.context.any")
+  @discardableResult
+  mutating func queueMemoryReleaseRetry(slot: Int, generation: UInt32) -> Bool {
+    gate.lock()
+    defer { gate.unlock() }
+    let state = unsafe records[slot].state
+    guard (state == LifecycleProcessRecord.live || state == LifecycleProcessRecord.retired),
+      unsafe records[slot].generation == generation,
+      unsafe records[slot].hasMap,
+      !(unsafe records[slot].memoryReleaseQueued)
+    else { return false }
+    // A preserved chain entry may still carry a prior occupant's generation.
+    // Reusing it for the live generation is exact: the prior occupant's edge
+    // is already satisfied or impossible, while this generation still owns
+    // the map and must not lose its only retry evidence.
+    if !(unsafe records[slot].memoryReleaseRetryQueued) {
+      unsafe records[slot].memoryReleaseRetryQueued = true
+      unsafe records[slot].nextMemoryReleaseRetry = -1
+      if memoryReleaseRetryTail == -1 {
+        memoryReleaseRetryHead = slot
+      } else {
+        unsafe records[memoryReleaseRetryTail].nextMemoryReleaseRetry = slot
+      }
+      memoryReleaseRetryTail = slot
+    }
+    unsafe records[slot].memoryReleaseRetryGeneration = generation
+    return true
+  }
+
+  /// Pop one entry of the detached retry batch. Stale entries are discarded
+  /// in constant time; a live or retired entry is valid only for the exact
+  /// generation whose map still has no queued memory-manager teardown.
+  @_semantics("tarwin.context.any")
+  mutating func takeMemoryReleaseRetry(batchHead: inout Int) -> LifecycleProcessToken? {
+    gate.lock()
+    while batchHead != -1 {
+      let slot = batchHead
+      batchHead = unsafe records[slot].nextMemoryReleaseRetry
+      let expected = unsafe records[slot].memoryReleaseRetryGeneration
+      unsafe records[slot].memoryReleaseRetryQueued = false
+      unsafe records[slot].memoryReleaseRetryGeneration = 0
+      unsafe records[slot].nextMemoryReleaseRetry = -1
+      let state = unsafe records[slot].state
+      let generation = unsafe records[slot].generation
+      let hasMap = unsafe records[slot].hasMap
+      let teardownQueued = unsafe records[slot].memoryReleaseQueued
+      let pending = (state == LifecycleProcessRecord.live || state == LifecycleProcessRecord.retired)
+        && generation == expected
+        && hasMap
+        && !teardownQueued
+      guard pending else { continue }
+      gate.unlock()
+      return LifecycleProcessToken(slot: slot, generation: generation)
+    }
+    gate.unlock()
+    return nil
+  }
+
+  /// Drain at most `maximum` memory-release retries. The present chain is
+  /// detached before any retry runs, so a refused edge requeued for a later
+  /// round cannot be retried again inside the same bounded pass or starve
+  /// another process already queued behind it. Entries beyond the caller's
+  /// bound are put back ahead of newly queued work in constant time.
+  @_semantics("tarwin.context.any")
+  @discardableResult
+  mutating func drainMemoryReleaseRetries(
+    maximum: Int,
+    injectingRetry retry: ((LifecycleProcessToken) -> Bool)? = nil
+  ) -> LifecycleMemoryReleaseDrain {
+    var result = LifecycleMemoryReleaseDrain()
+    gate.lock()
+    var batchHead = memoryReleaseRetryHead
+    let batchTail = memoryReleaseRetryTail
+    memoryReleaseRetryHead = -1
+    memoryReleaseRetryTail = -1
+    gate.unlock()
+
+    while result.popped < maximum {
+      guard let token = takeMemoryReleaseRetry(batchHead: &batchHead) else { break }
+      result.popped += 1
+      let accepted: Bool
+      if let retry {
+        accepted = retry(token)
+      } else {
+        accepted = releaseMemory(of: token, queueRetryOnFailure: false)
+      }
+      if accepted {
+        result.releaseQueued += 1
+      } else if queueMemoryReleaseRetry(slot: token.slot, generation: token.generation) {
+        result.stillPending += 1
+      }
+    }
+
+    if batchHead != -1 {
+      gate.lock()
+      unsafe records[batchTail].nextMemoryReleaseRetry = memoryReleaseRetryHead
+      memoryReleaseRetryHead = batchHead
+      if memoryReleaseRetryTail == -1 { memoryReleaseRetryTail = batchTail }
+      gate.unlock()
+    }
+    result.remaining = hasMemoryReleaseRetries()
+    return result
+  }
+
+  /// The production retry edge. A refusal inside this drain does not queue
+  /// itself recursively: the drain owns requeueing after it knows whether the
+  /// exact generation still has unqueued map ownership.
+  @_semantics("tarwin.context.any")
+  @discardableResult
+  public mutating func drainMemoryReleaseRetries(maximum: Int) -> LifecycleMemoryReleaseDrain {
+    drainMemoryReleaseRetries(maximum: maximum, injectingRetry: nil)
+  }
+
+  @_semantics("tarwin.context.any")
+  func hasMemoryReleaseRetries() -> Bool {
+    gate.lock()
+    defer { gate.unlock() }
+    return memoryReleaseRetryHead != -1
+  }
+
   /// Pop one termination-publication entry. The slot cannot have been
   /// recycled while queued, so its koid is still the exact dead process's
   /// identity. Publication is infallible level-state removal, but the fixed
@@ -1018,10 +1178,14 @@ public struct TaskLifecycleRegistry<Lock: KernelSleepLockBackend>: ~Copyable, @u
   /// completion comes back. Repeated termination callbacks and stale tokens
   /// cannot release a later process's address space. A retired generation may
   /// retry this edge after a refusal; retirement pins the record rather than
-  /// reattributing or recycling its still-owned address space.
+  /// reattributing or recycling its still-owned address space. When
+  /// `queueRetryOnFailure` is true, a refusal after ownership was proved joins
+  /// the bounded retry chain instead of becoming unaccounted pending work.
   @_semantics("tarwin.context.any")
   @discardableResult
-  public mutating func releaseMemory(of token: LifecycleProcessToken) -> Bool {
+  mutating func releaseMemory(
+    of token: LifecycleProcessToken, queueRetryOnFailure: Bool
+  ) -> Bool {
     gate.lock()
     guard isRegistered(token), unsafe records[token.slot].hasMap,
       !(unsafe records[token.slot].memoryReleaseQueued)
@@ -1029,13 +1193,21 @@ public struct TaskLifecycleRegistry<Lock: KernelSleepLockBackend>: ~Copyable, @u
     let map = unsafe records[token.slot].map
     gate.unlock()
 
-    guard let memorySlot = unsafe memory.pointee.slot(ofAddressSpace: map) else { return false }
+    guard let memorySlot = unsafe memory.pointee.slot(ofAddressSpace: map) else {
+      if queueRetryOnFailure {
+        queueMemoryReleaseRetry(slot: token.slot, generation: token.generation)
+      }
+      return false
+    }
     gate.lock()
     guard isRegistered(token), unsafe records[token.slot].hasMap,
       !(unsafe records[token.slot].memoryReleaseQueued),
       unsafe records[token.slot].map == map
     else {
       gate.unlock()
+      if queueRetryOnFailure {
+        queueMemoryReleaseRetry(slot: token.slot, generation: token.generation)
+      }
       return false
     }
     var indexed = false
@@ -1059,6 +1231,9 @@ public struct TaskLifecycleRegistry<Lock: KernelSleepLockBackend>: ~Copyable, @u
     guard indexed
     else {
       gate.unlock()
+      if queueRetryOnFailure {
+        queueMemoryReleaseRetry(slot: token.slot, generation: token.generation)
+      }
       return false
     }
     unsafe records[token.slot].memorySlot = memorySlot
@@ -1089,7 +1264,20 @@ public struct TaskLifecycleRegistry<Lock: KernelSleepLockBackend>: ~Copyable, @u
       }
     }
     gate.unlock()
+    if queueRetryOnFailure {
+      queueMemoryReleaseRetry(slot: token.slot, generation: token.generation)
+    }
     return false
+  }
+
+  /// Queue exactly one address-space teardown and, if that edge refuses before
+  /// entering the memory manager, leave exact retry work for the lifecycle
+  /// worker. Successful queueing never joins the retry chain: completion then
+  /// arrives through `addressSpaceReleased` instead.
+  @_semantics("tarwin.context.any")
+  @discardableResult
+  public mutating func releaseMemory(of token: LifecycleProcessToken) -> Bool {
+    releaseMemory(of: token, queueRetryOnFailure: true)
   }
 
   /// The live generation and pinned task-space process `koid` names, for a
