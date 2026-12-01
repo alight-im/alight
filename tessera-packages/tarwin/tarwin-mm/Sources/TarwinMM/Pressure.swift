@@ -11,8 +11,10 @@ public func footprint(
   return addCharge(addCharge(residentPrivate, b: compressedStored), b: addCharge(gpu, b: kernel))
 }
 
-// Band 0 = system-critical; 1 foreground, 2 visible, 3 audio/media,
-// 4 background, 5 suspended, 6 cached. koid zero denotes no candidate.
+// Band 0 = cached and least protected; 1 suspended, 2 background,
+// 3 audio/media, 4 visible, 5 foreground, 6 system-critical. koid zero
+// denotes no candidate. This numeric order is the job-band contract shared
+// with tarwin-task: lower bands are reclaimed and terminated first.
 public struct PressureCandidate {
   public internal(set) var koid: UInt64
   public internal(set) var band: UInt8
@@ -32,8 +34,8 @@ public func noCandidate() -> PressureCandidate {
 // Run only after reclamation fails. A caller finding no eligible process
 // diagnoses the configuration instead of killing a system-critical service.
 public func selectVictim(_ best: PressureCandidate, next: PressureCandidate) -> PressureCandidate {
-  if next.koid == 0 || next.band == 0 || next.band > 6 { return best }
-  if best.koid == 0 || next.band > best.band { return next }
+  if next.koid == 0 || next.band >= 6 { return best }
+  if best.koid == 0 || next.band < best.band { return next }
   if next.band == best.band
     && (next.bytes > best.bytes || (next.bytes == best.bytes && next.koid < best.koid))
   {
@@ -43,7 +45,7 @@ public func selectVictim(_ best: PressureCandidate, next: PressureCandidate) -> 
 }
 
 public func exceedsFootprint(_ band: UInt8, bytes: UInt64, limit: UInt64) -> Bool {
-  return band > 0 && band <= 6 && bytes > limit
+  return band < 6 && bytes > limit
 }
 
 // Object-locked purge epoch. noteDiscard is called only after actually
@@ -82,8 +84,8 @@ public enum MemoryPressureLevel: UInt8, Equatable, Sendable {
 /// ordering is the kernel-side normative part, while LibTessera performs the
 /// user-space delivery.
 public func pressureSignalRank(_ band: UInt8) -> UInt8? {
-  guard (1...6).contains(band) else { return nil }
-  return 6 - band
+  guard band < 6 else { return nil }
+  return band
 }
 
 public enum JetsamReason: UInt8, Equatable, Sendable {
@@ -104,7 +106,7 @@ public enum JetsamAction: Equatable, Sendable {
 public func jetsamAction(
   freeMemory: UInt64, criticalThreshold: UInt64, victim: PressureCandidate
 ) -> JetsamAction {
-  guard freeMemory < criticalThreshold else { return .none }
+  guard freeMemory <= criticalThreshold else { return .none }
   if victim.koid != 0 { return .terminate(victim.koid) }
   return .panicMisconfigured
 }
@@ -141,7 +143,7 @@ public struct JetsamEventLedger: ~Copyable {
   public mutating func record(
     koid: UInt64, band: UInt8, bytes: UInt64, reason: JetsamReason
   ) -> UInt64? {
-    guard koid != 0, band > 0, band <= 6, used < entries.count, nextSerial != 0
+    guard koid != 0, band < 6, used < entries.count, nextSerial != 0
     else { return nil }
     let serial = nextSerial
     entries[used].serial = serial
