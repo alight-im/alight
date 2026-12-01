@@ -232,6 +232,23 @@ final class ImageExceptionTablesTests: XCTestCase {
     var actionBeyond = sited
     actionBeyond[0x20ca] = 1
     XCTAssertNil(inspect(actionBeyond))
+    var typed = sited
+    typed[0x31a0] = 32
+    typed[0x20c5] = 1
+    typed[0x20c6] = 1
+    typed[0x20cb] = 1
+    typed[0x20cc] = 0
+    XCTAssertNotNil(inspect(typed))
+    var typeBeyond = typed
+    typeBeyond[0x20cb] = 2
+    XCTAssertNil(inspect(typeBeyond))
+    var filtered = typed
+    filtered[0x20cb] = 0x7f
+    filtered[0x20d5] = 0x20
+    XCTAssertNotNil(inspect(filtered))
+    var filterOutside = filtered
+    filterOutside[0x20d6] = 0x40
+    XCTAssertNil(inspect(filterOutside))
   }
 
   func testValidatesRV64TrapCodeSequence() throws {
@@ -276,9 +293,9 @@ final class ImageExceptionTablesTests: XCTestCase {
     file[0x2043] = 0x03
     file[0x2048] = 2
     put32(first, 0x2049)
-    put32(1, 0x204d)
+    put32(0x108d, 0x204d)
     put32(second, 0x2051)
-    put32(2, 0x2055)
+    put32(0x108d, 0x2055)
     for i in 0..<8 { file[0x30e0 + i] = UInt8(truncatingIfNeeded: UInt64(25) >> (8 * i)) }
     return file
   }
@@ -299,8 +316,67 @@ final class ImageExceptionTablesTests: XCTestCase {
   }
 
   func testValidatesSortedBinarySearchTable() {
-    XCTAssertNotNil(inspect(indexTableFixture(0x1000, 0x2000)))
-    XCTAssertNil(inspect(indexTableFixture(0x2000, 0x1000)))
+    XCTAssertNotNil(inspect(indexTableFixture(0x10, 0x20)))
+    XCTAssertNil(inspect(indexTableFixture(0x20, 0x10)))
+  }
+
+  func testValidatesCFIInstructionStreams() {
+    var valid = exceptionFixture()
+    valid[0x208d] = 24
+    valid[0x20a5..<0x20a9] = [0x0c, 0x07, 0x08, 0x00]
+    valid[0x3120] = 41
+    XCTAssertNotNil(inspect(valid))
+    var unknownOp = valid
+    unknownOp[0x20a5] = 0x34
+    XCTAssertNil(inspect(unknownOp))
+    var truncated = exceptionFixture()
+    truncated[0x208d] = 22
+    truncated[0x20a5..<0x20a7] = [0x0c, 0x07]
+    truncated[0x3120] = 39
+    XCTAssertNil(inspect(truncated))
+  }
+
+  func testRejectsTableLocationOutsideExecutableLoad() {
+    var bad = indexTableFixture(0x10, 0x20)
+    bad[0x2049] = 0
+    bad[0x204a] = 0x40
+    XCTAssertNil(inspect(bad))
+  }
+
+  func testValidatesPersonalityPointerTarget() {
+    var file = zAugmentedFixture()
+    file[0x2080..<0x2095] = [17, 0, 0, 0, 0, 0, 0, 0, 1, 0x7a, 0x50, 0, 1, 1, 0, 5, 3]
+      + [0x20, 0, 0, 0]
+    file[0x2095..<0x20ae] = [21, 0, 0, 0, 25, 0, 0, 0] + [UInt8](repeating: 0, count: 16) + [0]
+    file[0x3120] = 46
+    XCTAssertNotNil(inspect(file))
+    var outside = file
+    outside[0x2092] = 0x10
+    XCTAssertNil(inspect(outside))
+  }
+
+  func testValidatesCFIAdvanceWithinFunctionExtent() {
+    var within = exceptionFixture()
+    within[0x209d] = 0x30
+    within[0x208d] = 21
+    within[0x20a5] = 0x42
+    within[0x3120] = 38
+    XCTAssertNotNil(inspect(within))
+    var beyond = within
+    beyond[0x20a5] = 0x7f
+    XCTAssertNil(inspect(beyond))
+    var bigStep = within
+    bigStep[0x208d] = 26
+    bigStep[0x20a5..<0x20ab] = [0x04, 0x31, 0, 0, 0, 0x00]
+    bigStep[0x3120] = 43
+    XCTAssertNil(inspect(bigStep))
+  }
+
+  func testRejectsTableTargetNotAtFDEStart() {
+    var bad = indexTableFixture(0x10, 0x20)
+    bad[0x204d] = 0x8e
+    bad[0x204e] = 0x10
+    XCTAssertNil(inspect(bad))
   }
 
   func testRejectsCIEWithoutDecodableOperands() {
