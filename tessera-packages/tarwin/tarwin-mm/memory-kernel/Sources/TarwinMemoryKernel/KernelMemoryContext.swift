@@ -149,12 +149,22 @@ extension KernelMemoryContext: MemoryCallContext {
   // Section 13.6: the tables lose the range and every processor's cached
   // copy is gone before the mapping metadata changes.
   public func revokeCallerTranslations(base: UInt64, size: UInt64) -> Bool {
+    revokeCallerTranslations(base: base, size: size, revocation: .all)
+  }
+
+  // Section 13.4: only the authority the protection change withdraws is
+  // revoked; the read translation it preserves stays usable. Section 13.12's
+  // device invalidation still names the same range because device caches are
+  // not trusted to enumerate which authority they retained.
+  public func revokeCallerTranslations(
+    base: UInt64, size: UInt64, revocation: TranslationRevocation
+  ) -> Bool {
     let page = UInt64(memory.objects.pageSize)
     guard size != 0, base <= UInt64.max - size, base % page == 0, size % page == 0 else {
       return false
     }
     return unsafe space.pointee.revokeRangeTranslations(
-      slot: map, base: base, size: size, revocation: .all,
+      slot: map, base: base, size: size, revocation: revocation,
       translations: calls.machine.translations
     ) { device, pasid, base, size in
       calls.machine.invalidateDeviceTranslations(device: device, pasid: pasid, base: base, size: size)

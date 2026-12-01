@@ -16,6 +16,12 @@ public protocol KernelAddressTranslations {
   /// Take the write permission off every translation of the range.
   @_semantics("tarwin.context.any")
   func revokeWrite(slot: Int, base: UInt64, size: UInt64) -> Bool
+  /// Take the execute permission off every translation of the range.
+  @_semantics("tarwin.context.any")
+  func revokeExecute(slot: Int, base: UInt64, size: UInt64) -> Bool
+  /// Take write and execute permissions off the translations of the range.
+  @_semantics("tarwin.context.any")
+  func revokeWriteOrExecute(slot: Int, base: UInt64, size: UInt64) -> Bool
   /// Carry out what the fault entry decided for a fault of the address
   /// space.
   @_semantics("tarwin.context.any")
@@ -42,6 +48,21 @@ public protocol KernelAddressTranslations {
   func addressSpaceEnded(slot: Int)
 }
 
+extension KernelAddressTranslations {
+  /// A composition written before scoped execute revocation keeps exact
+  /// safety by removing the range instead. It pays one unnecessary fault for
+  /// read access it could have preserved, never a stale authority.
+  @_semantics("tarwin.context.any")
+  public func revokeExecute(slot: Int, base: UInt64, size: UInt64) -> Bool {
+    remove(slot: slot, base: base, size: size)
+  }
+
+  @_semantics("tarwin.context.any")
+  public func revokeWriteOrExecute(slot: Int, base: UInt64, size: UInt64) -> Bool {
+    remove(slot: slot, base: base, size: size)
+  }
+}
+
 /// The translations of a kernel that publishes none: its memory is reached
 /// through `Memory.read` and `Memory.write` only, as on the hosted machine,
 /// where no processor walks a table. Nothing is ever cached, so every
@@ -54,6 +75,10 @@ public struct NoAddressTranslations: KernelAddressTranslations {
   public func remove(slot: Int, base: UInt64, size: UInt64) -> Bool { true }
   @_semantics("tarwin.context.any")
   public func revokeWrite(slot: Int, base: UInt64, size: UInt64) -> Bool { true }
+  @_semantics("tarwin.context.any")
+  public func revokeExecute(slot: Int, base: UInt64, size: UInt64) -> Bool { true }
+  @_semantics("tarwin.context.any")
+  public func revokeWriteOrExecute(slot: Int, base: UInt64, size: UInt64) -> Bool { true }
   @_semantics("tarwin.context.any")
   public func settle(
     slot: Int, _ outcome: PageFaultOutcome, objects: borrowing MemoryObjectSpace
@@ -234,6 +259,20 @@ extension KernelTranslationSpace: KernelAddressTranslations where Tables: ~Copya
   public func revokeWrite(slot: Int, base: UInt64, size: UInt64) -> Bool {
     guard attached(slot) else { return true }
     let result = translations[slot].revokeWrite(base: base, size: size, memory: &tables[slot])
+    return result == .done || result == .unchanged
+  }
+
+  @_semantics("tarwin.context.any")
+  public func revokeExecute(slot: Int, base: UInt64, size: UInt64) -> Bool {
+    guard attached(slot) else { return true }
+    let result = translations[slot].revokeExecute(base: base, size: size, memory: &tables[slot])
+    return result == .done || result == .unchanged
+  }
+
+  @_semantics("tarwin.context.any")
+  public func revokeWriteOrExecute(slot: Int, base: UInt64, size: UInt64) -> Bool {
+    guard attached(slot) else { return true }
+    let result = translations[slot].revokeWriteOrExecute(base: base, size: size, memory: &tables[slot])
     return result == .done || result == .unchanged
   }
 
