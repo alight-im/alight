@@ -22,7 +22,6 @@ func addFinalizedRegistrationSections(
 
   put(0, fileOffset, 4)
   file[fileOffset + 8] = 1
-  file[fileOffset + 16] = 2
 
   var names: [UInt8] = [0]
   func name(_ text: String) -> UInt64 {

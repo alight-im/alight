@@ -36,7 +36,7 @@ private func exceptionFixture() -> [UInt8] {
   put(0x10, 0x2004, 4)
   put(0x4321, 0x2008, 2)
   file[0x2040] = 1
-  file[0x2080] = 2
+  file[0x2080..<0x2088] = [4, 0, 0, 0, 0, 0, 0, 0]
 
   var names: [UInt8] = [0]
   func name(_ text: String) -> UInt64 {
@@ -64,7 +64,7 @@ private func exceptionFixture() -> [UInt8] {
   section(1, textName, 1, 6, 0, 0x1000, 0x100)
   section(2, trapName, 1, 2, 0x1000, 0x2000, 12)
   section(3, indexName, 1, 2, 0x1040, 0x2040, 4)
-  section(4, frameName, 1, 2, 0x1080, 0x2080, 4)
+  section(4, frameName, 1, 2, 0x1080, 0x2080, 8)
   section(5, stringsName, 3, 0, 0, 0x2800, UInt64(names.count))
   return file
 }
@@ -105,7 +105,7 @@ final class ImageExceptionTablesTests: XCTestCase {
     let tables = try XCTUnwrap(inspect(exceptionFixture()))
     XCTAssertEqual(tables.unwindIndex?.fileRange, 0x2040..<0x2044)
     XCTAssertEqual(tables.unwindIndex?.imageAddress, 0x1040)
-    XCTAssertEqual(tables.unwindFrame?.fileRange, 0x2080..<0x2084)
+    XCTAssertEqual(tables.unwindFrame?.fileRange, 0x2080..<0x2088)
     XCTAssertEqual(tables.unwindFrame?.imageAddress, 0x1080)
     var cursor = try XCTUnwrap(tables.trap)
     XCTAssertEqual(cursor.count, 1)
@@ -127,6 +127,18 @@ final class ImageExceptionTablesTests: XCTestCase {
     var large = rv64TrapFixture(code: 0x4321)
     large[0x100c] ^= 1
     XCTAssertNil(inspect(large, machine: ElfMachine.rv64))
+  }
+
+  func testRejectsMalformedUnwindFrameRecords() {
+    var shortID = exceptionFixture()
+    shortID[0x2080] = 2
+    XCTAssertNil(inspect(shortID))
+    var midTerminator = exceptionFixture()
+    midTerminator[0x2080..<0x2088] = [0, 0, 0, 0, 4, 0, 0, 0]
+    XCTAssertNil(inspect(midTerminator))
+    var overhang = exceptionFixture()
+    overhang[0x2080..<0x2084] = [12, 0, 0, 0]
+    XCTAssertNil(inspect(overhang))
   }
 
   func testRejectsMalformedUnwindIndexVersion() {
