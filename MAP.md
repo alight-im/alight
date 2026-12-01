@@ -19,9 +19,10 @@ it is not part of this mirror.
 Files at the top:
 
 - `.github/workflows/`: the mirror's CI: `ci.yml` builds and tests the
-  published Swift packages a pull request or batched main validation range
-  dirties (`.github/scripts/detect_dirty.swift` walks the mirror's package
-  graph) in the Linux matrix. Mirror pushes do not trigger the workflow:
+  published Swift packages dirtied by a pull request's exact merge input or
+  by a batched main validation range (`.github/scripts/detect_dirty.swift`
+  walks the mirror's package graph) in the Linux matrix. Mirror pushes do not
+  trigger the workflow:
   they are synthetic Cairn backports that can arrive seconds apart, so main
   is validated in batches instead. An hourly batch diffs the newest green
   scheduled or manual validation checkpoint on the same branch to the current
@@ -32,8 +33,14 @@ Files at the top:
   inside every later range; only when no earlier batch is visible does a
   genuinely first batch bootstrap from the tested commit's parent. If that
   checkpoint scan cannot be completed, detection treats every package as
-  dirty rather than risking an unvalidated gap. The weekly full matrix is
-  the whole-tree backstop. A manual dispatch defaults to the full matrix and
+  dirty rather than risking an unvalidated gap. Pull-request validation
+  diffs the checked-out merge commit against its first parent when the
+  checkout really is a merge commit, so a base branch that advanced after
+  the event cannot pull unrelated base changes into the range; a non-merge
+  head checkout falls back to the event's recorded base. Pull requests are
+  never checkpoints because their merge commits are ephemeral rather than
+  durable mirror history. The weekly full matrix is the whole-tree
+  backstop. A manual dispatch defaults to the full matrix and
   can opt into the same checkpointed delta. Only a package whose transitive
   local dependency closure is present in the mirror enters the matrix; one
   outside the closure is omitted and reported in the run summary rather than
@@ -109,12 +116,16 @@ Files at the top:
   pinned to the commit's `SOURCE_DATE_EPOCH` and exact verification of
   executable format, machine architecture and assets pass. Planning
   resolves every validation filter to a test target or suite type the tagged
-  checkout declares, so a renamed or phantom suite fails the plan before any
-  build starts. Its plan refuses any local dependency in the release export
-  closure that the allow list does not publish, even when a private monorepo
-  checkout can resolve it, so unpublished code cannot be compiled into a
-  public binary. Remote dependencies and computed local dependency paths are
-  refused outright because their bytes are not statically carried by the
+  checkout declares, so a renamed or phantom filter fails the plan before any
+  build starts. Tarwin packaging registers its complete test target rather
+  than a hand-maintained suite list, so every publication, recovery-media,
+  archive and metadata contract remains release evidence as the target grows,
+  as does the large-object throughput benchmark. Its plan refuses any local
+  dependency in the release export closure that the allow list does not
+  publish, even when a private monorepo checkout can resolve it, so
+  unpublished code cannot be compiled into a public binary. Remote
+  dependencies and computed local dependency paths are refused outright
+  because their bytes are not statically carried by the
   tagged export. Before either reproducibility export is extracted, the
   automation inspects every committed object in that closure and refuses
   symbolic links, submodules and other non-regular objects: a link can reach
