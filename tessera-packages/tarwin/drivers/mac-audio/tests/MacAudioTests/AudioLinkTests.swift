@@ -1,4 +1,5 @@
 import Darwin
+import Dispatch
 import Foundation
 import XPC
 import XCTest
@@ -7,8 +8,110 @@ import MacAudioWire
 import MacAudioDriver
 import MacAudioHost
 
+private final class AnonymousXPCPair {
+  private final class AcceptedBox: @unchecked Sendable {
+    let lock = NSLock()
+    var connection: xpc_connection_t?
+  }
+
+  let listener: xpc_connection_t
+  let client: xpc_connection_t
+  private let acceptedBox = AcceptedBox()
+
+  init() {
+    let queue = DispatchQueue(label: "tarwin.audio.xpc.test", qos: .userInteractive)
+    let listener = xpc_connection_create(nil, queue)
+    xpc_connection_set_event_handler(listener) { [acceptedBox] event in
+      guard xpc_get_type(event) == XPC_TYPE_CONNECTION else { return }
+      xpc_connection_set_event_handler(event) { _ in }
+      acceptedBox.lock.lock()
+      acceptedBox.connection = event
+      acceptedBox.lock.unlock()
+    }
+    xpc_connection_resume(listener)
+    self.listener = listener
+    client = xpc_connection_create_from_endpoint(xpc_endpoint_create(listener))
+  }
+
+  func acceptedConnection() -> xpc_connection_t? {
+    acceptedBox.lock.lock()
+    defer { acceptedBox.lock.unlock() }
+    return acceptedBox.connection
+  }
+
+  func primeClient() {
+    xpc_connection_send_message(client, xpc_dictionary_create(nil, nil, 0))
+  }
+
+  func close() {
+    xpc_connection_cancel(client)
+    xpc_connection_cancel(listener)
+  }
+}
+
 final class AudioLinkTests: XCTestCase {
   private let config = AudioConfiguration(sampleRate: 48000, channels: 2, format: .f32)!
+
+  private func poll(_ message: String, until condition: @escaping () -> Bool) async {
+    for _ in 0..<100 {
+      if condition() { return }
+      try? await Task.sleep(nanoseconds: 10_000_000)
+    }
+    XCTFail(message)
+  }
+
+  func testManagedLinkCrossesXPCObjectTransportBeforeCommands() async throws {
+    let pair = AnonymousXPCPair()
+    defer { pair.close() }
+    let clientChannel = XPCDeviceChannel(connection: pair.client)
+    defer { clientChannel.close() }
+    let driver = MacAudioDriver(channel: clientChannel)
+    pair.primeClient()
+
+    var peer: xpc_connection_t?
+    for _ in 0..<100 where peer == nil {
+      peer = pair.acceptedConnection()
+      if peer == nil { try? await Task.sleep(nanoseconds: 10_000_000) }
+    }
+    let accepted = try XCTUnwrap(peer, "anonymous XPC listener did not accept a client")
+    let serverChannel = XPCDeviceChannel(connection: accepted)
+    defer { serverChannel.close() }
+    let host = MacAudioHost(channel: serverChannel, useHAL: false, automaticPositions: false)
+    defer { host.shutdown() }
+
+    final class AttachBox: @unchecked Sendable {
+      var endpoint: AudioEndpoint?
+      var error: Error?
+    }
+    let attachBox = AttachBox()
+    serverChannel.onObject = { object in
+      do { attachBox.endpoint = try host.attach(object) }
+      catch { attachBox.error = error }
+    }
+
+    let object = try driver.makeLink(.playback, configuration: config, capacity: 1024)
+    XCTAssertTrue(clientChannel.send(object: object))
+    await poll("typed XPC object did not attach in the host") { attachBox.endpoint != nil || attachBox.error != nil }
+    XCTAssertNil(attachBox.error)
+    XCTAssertEqual(attachBox.endpoint, .playback)
+
+    try driver.open(.playback)
+    try driver.configure(.playback)
+    try driver.start(.playback)
+    await poll("ordered command frames did not start the remotely attached processor") {
+      host.playback?.running.load(ordering: .acquiring) == true
+    }
+
+    let local = try XCTUnwrap(driver.snapshot(.playback).ring)
+    let remote = try XCTUnwrap(host.playback)
+    let input: [Float] = [0.25,-0.5,0.75,-1]
+    input.withUnsafeBufferPointer { XCTAssertEqual(local.write($0, frames: 2), 2) }
+    var output = [Float](repeating: 99, count: 4)
+    output.withUnsafeMutableBufferPointer { XCTAssertEqual(remote.render(into: $0, frames: 2, timestampNs: 42), 2) }
+    XCTAssertEqual(output, input)
+    host.flushPositions()
+    await poll("position publication did not cross the same XPC channel") { driver.playbackPosition == 2 }
+  }
 
   func testMappedLinkAndLifecycle() throws {
     let (a,b) = LoopbackChannel.pair()
