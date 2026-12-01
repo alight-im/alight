@@ -1,10 +1,22 @@
 import TarwinTrace
 import Testing
 
+/// A shape-valid terminal cause record. The payload is opaque to the trace
+/// format's evidence validation; the panic package owns its semantics.
+private func terminalLogRecord() -> [UInt8] {
+  let entry = KernelLogEntry(
+    monotonicNanos: 900, category: .panic, level: .fault, length: 56, truncated: false)
+  var record = [UInt8](repeating: 0, count: Int(KernelLogWireLayout.recordBytes))
+  encodeKernelLogRecord(entry) { record[Int($0)] = $1 }
+  return record
+}
+
 private struct Frozen: PanicSnapshots {
   var cpuCount: UInt32 = 2
   var frames: UInt16 = 1
   var firstStatus: UInt8? = nil
+  var evidenceTails = false
+  private let terminalLog = terminalLogRecord()
   func registerByteCount(cpu: UInt32) -> UInt32 { 2 }
   func registerByte(cpu: UInt32, offset: UInt32) -> UInt8 {
     if offset == 0 { return firstStatus ?? (cpu == 0 ? 1 : 2) }
@@ -12,9 +24,20 @@ private struct Frozen: PanicSnapshots {
   }
   func frameCount(cpu: UInt32) -> UInt16 { frames }
   func frame(cpu: UInt32, index: UInt16) -> UInt64 { UInt64(cpu + 77) }
-  let logBytes: UInt64 = 10, traceBytes: UInt64 = 8
-  func logByte(_ offset: UInt64) -> UInt8 { UInt8(offset) }
-  func traceByte(_ offset: UInt64) -> UInt8 { UInt8(offset + 20) }
+  var logBytes: UInt64 { evidenceTails ? UInt64(terminalLog.count) : 10 }
+  var traceBytes: UInt64 {
+    evidenceTails ? UInt64(cpuCount) * PanicTraceTailLayout.itemBytes : 8
+  }
+  func logByte(_ offset: UInt64) -> UInt8 {
+    evidenceTails ? terminalLog[Int(offset)] : UInt8(offset)
+  }
+  func traceByte(_ offset: UInt64) -> UInt8 {
+    guard evidenceTails else { return UInt8(offset + 20) }
+    let item = offset / PanicTraceTailLayout.itemBytes
+    let within = offset % PanicTraceTailLayout.itemBytes
+    guard within < PanicTraceTailLayout.cpuBytes else { return 0 }
+    return UInt8(truncatingIfNeeded: item >> (within * 8))
+  }
 }
 
 @Test func captureFitsMaximumPhysicalCpuCountWithoutDroppingACpuOrEitherTail() {
@@ -55,50 +78,52 @@ private struct Frozen: PanicSnapshots {
 }
 
 @Test func fullCpuCapturePrioritizesRegistersAndArchivesBeforeClearing() {
-  var bytes = Array(repeating: UInt8(0), count: 101)
+  var bytes = Array(repeating: UInt8(0), count: 456)
   func read(_ i: UInt64) -> UInt8 { bytes[Int(i)] }
   func put(_ i: UInt64, _ b: UInt8) { bytes[Int(i)] = b }
   var mirrors = 0
   func store(_ capacity: UInt64) -> PanicCaptureResult {
     capturePanic(
-      .kernelMemoryCorruption, Frozen(), capacity: capacity, put: put, persist: {},
+      .kernelMemoryCorruption, Frozen(evidenceTails: true), capacity: capacity, put: put,
+      persist: {},
       mirrorCommitted: { n in
-        #expect(n == 101 && panicSize(101, read) == n)
+        #expect(n == 455 && panicSize(456, read) == n)
         mirrors += 1
         return false
       })
   }
-  #expect(store(101) == .ramOnly)
+  #expect(store(456) == .ramOnly)
   // 12 header + 17 cause bytes + 56 CPU bytes (two pairs of TLVs);
-  // 16 bytes for tails and TLV headers.
-  #expect(panicRecordCause(101, read) == .kernelMemoryCorruption)
-  #expect(bytes[85] == 3 && Array(bytes[90..<93]) == [7, 8, 9])
-  #expect(bytes[93] == 4 && Array(bytes[98..<101]) == [25, 26, 27])
+  // 10 TLV header bytes, one 288-byte terminal log record and one 72-byte
+  // two-CPU placeholder trace row.
+  #expect(panicRecordCause(456, read) == .kernelMemoryCorruption)
+  #expect(bytes[85] == 3 && bytes[90] == 1 && bytes[91] == KernelCategory.panic.rawValue)
+  #expect(bytes[378] == 4 && bytes[383] == 0 && bytes[419] == 1)
   #expect(store(94) == .unavailable && mirrors == 1)
   #expect(!collectPanic(
-    101, read, beginArchive: { _ in false }, archiveByte: { _, _ in true },
+    456, read, beginArchive: { _ in false }, archiveByte: { _, _ in true },
     finishArchive: { true }, put, {}))
-  #expect(panicSize(101, read) == 101)
+  #expect(panicSize(456, read) == 455)
   #expect(!collectPanic(
-    101, read, beginArchive: { _ in true }, archiveByte: { _, _ in false },
+    456, read, beginArchive: { _ in true }, archiveByte: { _, _ in false },
     finishArchive: { true }, put, {}))
   #expect(!collectPanic(
-    101, read, beginArchive: { _ in true }, archiveByte: { _, _ in true },
+    456, read, beginArchive: { _ in true }, archiveByte: { _, _ in true },
     finishArchive: { false }, put, {}))
-  #expect(panicSize(101, read) == 101)
+  #expect(panicSize(456, read) == 455)
   // The fixed header carries the machine's CPU-slot count and the checksum
   // covers it, so rewriting that count is torn evidence rather than a complete
   // smaller-machine capture.
   #expect(bytes[2] == 2 && bytes[3] == 0)
   bytes[2] = 1
-  #expect(panicSize(101, read) == 0)
+  #expect(panicSize(456, read) == 0)
   bytes[2] = 2
-  #expect(panicSize(101, read) == 101)
+  #expect(panicSize(456, read) == 455)
   let committedBytes = bytes
   var archived: [UInt8] = []
   var archiveSize: UInt64 = 0
   #expect(collectPanic(
-    101, read,
+    456, read,
     beginArchive: { size in
       archiveSize = size
       return true
@@ -109,7 +134,7 @@ private struct Frozen: PanicSnapshots {
       return true
     },
     finishArchive: { true }, put, {}))
-  #expect(archiveSize == 101)
-  #expect(archived == committedBytes)
-  #expect(panicSize(101, read) == 0)
+  #expect(archiveSize == 455)
+  #expect(archived == Array(committedBytes[0..<455]))
+  #expect(panicSize(456, read) == 0)
 }

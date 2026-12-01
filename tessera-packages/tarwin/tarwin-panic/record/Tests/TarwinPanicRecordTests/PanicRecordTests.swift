@@ -8,6 +8,21 @@ import XCTest
 /// in page-aligned storage, and a reserved region for the record.
 struct Refused: Error {}
 
+/// Restore the outer panic-record checksum after a test deliberately
+/// rewrites evidence bytes, isolating evidence validation from the checksum.
+private func resealRecord(_ bytes: inout [UInt8]) {
+  func step(_ initial: UInt32, _ byte: UInt8) -> UInt32 {
+    var value = initial ^ UInt32(byte)
+    for _ in 0..<8 { value = value & 1 == 0 ? value >> 1 : (value >> 1) ^ 0xedb8_8320 }
+    return value
+  }
+  let length = Int(bytes[4]) | Int(bytes[5]) << 8 | Int(bytes[6]) << 16 | Int(bytes[7]) << 24
+  var crc = step(step(0xffff_ffff, bytes[2]), bytes[3])
+  for index in Int(PanicLayout.header)..<length { crc = step(crc, bytes[index]) }
+  let digest = crc ^ 0xffff_ffff
+  for index in 0..<4 { bytes[8 + index] = UInt8((digest >> (index * 8)) & 255) }
+}
+
 final class Machine {
   static let registerBytes: UInt32 = 16
   static let frameLimit: UInt32 = 4
@@ -382,6 +397,33 @@ final class PanicRecordTests: XCTestCase {
     XCTAssertEqual(items.map(\.record.monotonicNanos), [120, 110, 130])
   }
 
+  /// A structurally canonical terminal log record whose encoded cause is not
+  /// the fixed cause section's diagnostic is exact-looking but contradictory
+  /// evidence. The trace validator accepts its shape; this package refuses it
+  /// before delivery because only here are both encodings understood.
+  func testEvidenceReaderRejectsATerminalCauseThatDoesNotMatchTheFixedCause() throws {
+    let machine = try Machine(cpuCount: 1)
+    machine.stop(0, .panicking)
+    XCTAssertEqual(machine.write(cause, time: 300), .ramOnly)
+    var bytes = machine.region
+    let tails = try XCTUnwrap(panicRecordTails(UInt64(bytes.count)) { bytes[Int($0)] })
+    let payload = Int(
+      tails.logOffset + tails.logBytes - KernelLogWireLayout.recordBytes + 32)
+    let wrong = PanicCause.kernelFault(cpu: 1, pc: 0x4444, address: 0x5555, syndrome: 6)
+    PanicCauseEncoding.encode(wrong, time: 300) { bytes[payload + $0] = $1 }
+    resealRecord(&bytes)
+
+    XCTAssertNotNil(validatePanicRecordEvidence(UInt64(bytes.count)) { bytes[Int($0)] })
+    var delivered = 0
+    XCTAssertNil(
+      readPanicEvidence(
+        UInt64(bytes.count), byte: { bytes[Int($0)] },
+        cpu: { _ in delivered += 1 }, logEntry: { _ in delivered += 1 },
+        traceItem: { _ in delivered += 1 }))
+    XCTAssertNil(validatePanicEvidence(UInt64(bytes.count)) { bytes[Int($0)] })
+    XCTAssertEqual(delivered, 0)
+  }
+
   /// A malformed complete record inside either tail is invalid evidence. The
   /// reader validates both tails before invoking any consumer callback, so a
   /// diagnostic collector never archives a partial interpretation as fact.
@@ -424,7 +466,17 @@ final class PanicRecordTests: XCTestCase {
           2, 4,
           { UInt8(truncatingIfNeeded: cpu >> ($0 * 8)) }, { bytes[Int($0)] = $1 }) && ok
       }
-      ok = writer.section(3, 0, { _ in 0 }, { bytes[Int($0)] = $1 }) && ok
+      var payload = [UInt8](repeating: 0, count: PanicCauseEncoding.byteCount)
+      PanicCauseEncoding.encode(cause, time: 300) { payload[$0] = $1 }
+      let terminal = KernelLogEntry(
+        monotonicNanos: 300, category: .panic, level: .fault,
+        length: UInt16(payload.count), truncated: false)
+      var terminalRecord = [UInt8](repeating: 0, count: Int(KernelLogWireLayout.recordBytes))
+      encodeKernelLogRecord(terminal) { terminalRecord[Int($0)] = $1 }
+      for index in 0..<payload.count { terminalRecord[32 + index] = payload[index] }
+      ok = writer.section(
+        3, UInt64(terminalRecord.count), { terminalRecord[Int($0)] },
+        { bytes[Int($0)] = $1 }) && ok
       ok = writer.section(4, 0, { _ in 0 }, { bytes[Int($0)] = $1 }) && ok
       ok = writer.commit({ bytes[Int($0)] = $1 }, {}) && ok
       XCTAssertTrue(ok)
@@ -442,7 +494,7 @@ final class PanicRecordTests: XCTestCase {
             traceItem: { _ in seen += 1 })
           XCTAssertNotNil(summary)
         }
-        XCTAssertEqual(seen, cpuCount)
+        XCTAssertEqual(seen, cpuCount + 1)
         best = min(best, elapsed)
       }
       return Double(best.components.attoseconds) / 1_000_000_000 / Double(cpuCount)
