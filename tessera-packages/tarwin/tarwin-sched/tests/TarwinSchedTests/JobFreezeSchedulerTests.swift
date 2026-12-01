@@ -4,6 +4,8 @@ import XCTest
 private final class FreezeMachine: SchedulerMachine {
   func save(thread: UInt64) {}
   func restore(thread: UInt64) {}
+  func saveUserFPForKernel(thread: UInt64) {}
+  func restoreUserFPForKernel(thread: UInt64) {}
   func enterIdle() {}
 }
 

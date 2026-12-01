@@ -10,10 +10,10 @@ public enum TimerDomain {
   }
 }
 
-public enum TimerTolerance {
+public enum TimerTolerance: Equatable {
   case strict, interactive, standard, background
 
-  func limit(interval: UInt64) -> UInt64 {
+  public func limit(interval: UInt64) -> UInt64 {
     switch self {
     case .strict: 0
     case .interactive: 1_000_000

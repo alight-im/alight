@@ -13,8 +13,8 @@ final class ImagePlacementTests: XCTestCase {
         ImagePlacementSpace(machine: machine, span: size * 2, alignment: size, occupied: none))
       let count = (hi - lo) / size - 1
       XCTAssertEqual(s.positions, count)
-      XCTAssertEqual(s.reservation(randomWord: count), lo..<lo + size * 2)
-      XCTAssertEqual(s.reservation(randomWord: count * 2 - 1), hi - size * 2..<hi)
+      XCTAssertEqual(s.reservation(randomWord: count)?.range, lo..<lo + size * 2)
+      XCTAssertEqual(s.reservation(randomWord: count * 2 - 1)?.range, hi - size * 2..<hi)
       let threshold = (0 &- count) % count
       XCTAssertNotEqual(threshold, 0)
       XCTAssertNil(s.reservation(randomWord: threshold - 1))
@@ -32,10 +32,10 @@ final class ImagePlacementTests: XCTestCase {
       let s = try XCTUnwrap(
         ImagePlacementSpace(machine: 183, span: 2 * page, alignment: page, occupied: reserved))
       XCTAssertEqual(s.positions, n)
-      XCTAssertEqual(s.reservation(randomWord: 0), lo..<lo + 2 * page)
-      XCTAssertEqual(s.reservation(randomWord: 1), lo + page..<lo + 3 * page)
-      XCTAssertEqual(s.reservation(randomWord: 2), cut..<cut + 2 * page)
-      XCTAssertEqual(s.reservation(randomWord: .max), hi - 2 * page..<hi)
+      XCTAssertEqual(s.reservation(randomWord: 0)?.range, lo..<lo + 2 * page)
+      XCTAssertEqual(s.reservation(randomWord: 1)?.range, lo + page..<lo + 3 * page)
+      XCTAssertEqual(s.reservation(randomWord: 2)?.range, cut..<cut + 2 * page)
+      XCTAssertEqual(s.reservation(randomWord: .max)?.range, hi - 2 * page..<hi)
       for extra in [lo..<lo + page, hi - page..<hi] {
         let short = try XCTUnwrap(
           ImagePlacementSpace(

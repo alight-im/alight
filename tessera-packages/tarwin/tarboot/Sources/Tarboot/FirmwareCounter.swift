@@ -5,7 +5,7 @@
     @convention(c) (UnsafeRawPointer, UInt32, UnsafeRawPointer, UInt32, UnsafeMutableRawPointer) ->
     UInt
 
-  private struct FirmwareCounterPort: TpmPort {
+  struct FirmwareTPMPort: TpmPort {
     let instance: UnsafeRawPointer
     let send: TPMSubmit
     let command, reply: UnsafeMutableRawBufferPointer
@@ -29,7 +29,7 @@
       var reply = InlineArray<62, UInt8>(repeating: 0xff)
       return withUnsafeMutableBytes(of: &command) { c in
         withUnsafeMutableBytes(of: &reply) { r in
-          var port = FirmwareCounterPort(instance: instance, send: send, command: c, reply: r)
+          var port = FirmwareTPMPort(instance: instance, send: send, command: c, reply: r)
           return readTPMSecurityFloor(&port, index: index, name: name)
         }
       }
@@ -46,7 +46,7 @@
       var reply = InlineArray<95, UInt8>(repeating: 0)
       return withUnsafeMutableBytes(of: &command) { c in
         withUnsafeMutableBytes(of: &reply) { r in
-          var port = FirmwareCounterPort(instance: instance, send: send, command: c, reply: r)
+          var port = FirmwareTPMPort(instance: instance, send: send, command: c, reply: r)
           return advanceConfirmedSlotSecurityFloor(
             &port, slot: slot, authenticated: authenticated, version: version, index: index,
             name: name, platformAuthorization: authorization, incrementBudget: budget)

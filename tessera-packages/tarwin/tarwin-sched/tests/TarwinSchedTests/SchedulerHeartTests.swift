@@ -3,15 +3,46 @@ import XCTest
 
 private final class Machine: SchedulerMachine {
   enum Event: Equatable {
-    case save(UInt64), restore(UInt64), idle
+    case save(UInt64), restore(UInt64), fpSave(UInt64), fpRestore(UInt64), idle
   }
   var events: [Event] = []
   func save(thread: UInt64) { events.append(.save(thread)) }
   func restore(thread: UInt64) { events.append(.restore(thread)) }
+  func saveUserFPForKernel(thread: UInt64) { events.append(.fpSave(thread)) }
+  func restoreUserFPForKernel(thread: UInt64) { events.append(.fpRestore(thread)) }
   func enterIdle() { events.append(.idle) }
 }
 
 final class SchedulerHeartTests: XCTestCase {
+
+  func testKernelFloatingPointBracketForwardsLiveUserThread() throws {
+    let machine = Machine()
+    var heart = SchedulerHeart(now: 0, identity: 1, machine: machine)
+    XCTAssertTrue(heart.create(id: 7, qos: SchedClass.normal))
+    XCTAssertEqual(heart.wake(7, now: 0), .leftIdle(to: 7))
+
+    heart.enterKernelFloatingPoint()
+    heart.leaveKernelFloatingPoint()
+    XCTAssertEqual(machine.events.filter {
+      if case .fpSave = $0 { return true }
+      if case .fpRestore = $0 { return true }
+      return false
+    }, [.fpSave(7), .fpRestore(7)])
+  }
+
+  func testWorkIntervalBoostImmediatelyPreemptsLowerClassIncumbent() throws {
+    let machine = Machine()
+    var heart = SchedulerHeart(now: 0, identity: 1, machine: machine)
+    XCTAssertTrue(heart.create(id: 1, qos: SchedClass.background))
+    XCTAssertTrue(heart.create(id: 2, qos: SchedClass.normal))
+    XCTAssertEqual(heart.wake(1, now: 0), .leftIdle(to: 1))
+    XCTAssertEqual(heart.wake(2, now: 0), .switched(from: 1, to: 2))
+
+    XCTAssertTrue(heart.propagateWorkIntervalBoost(1, enabled: true, now: 1))
+    XCTAssertEqual(heart.running, 1)
+    XCTAssertTrue(heart.propagateWorkIntervalBoost(1, enabled: false, now: 2))
+    XCTAssertEqual(heart.running, 2)
+  }
 
   func testReadyMigrationCandidateUsesDispatchOrderAndSkipsRunningThread() throws {
     let machine = Machine()

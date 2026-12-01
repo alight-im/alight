@@ -36,8 +36,24 @@ public func nativeSigningMessage(
 ) -> Int? {
   let domain: StaticString = "Tarwin native image v1"
   guard let id = notes.buildID, let train = notes.train, let target = notes.target,
-    let ent = notes.entitlements,
-    output.count >= domain.utf8CodeUnitCount + 1
+    let ent = notes.entitlements
+  else { return nil }
+  // Preflight the complete message before writing one byte. The output is a
+  // signing input owned by the caller; a short or aliased buffer must not
+  // become a partially formed signature oracle.
+  let ranges: [(Range<Int>, Bool)] = [(id, false), (train, true), (target, true), (ent, true)]
+  var needed = domain.utf8CodeUnitCount + 1
+  for (range, sized) in ranges {
+    guard range.lowerBound >= 0, range.upperBound <= bytes.count,
+      UInt32(exactly: range.count) != nil,
+      range.count <= Int.max - needed - (sized ? 4 : 0)
+    else { return nil }
+    needed += (sized ? 4 : 0) + range.count
+  }
+  guard output.count >= needed,
+    let inputRange = relocationExtent(bytes.baseAddress, bytes.count),
+    let outputRange = relocationExtent(UnsafeRawPointer(output.baseAddress), output.count),
+    !inputRange.overlaps(outputRange)
   else { return nil }
   var pos = 0
   for i in 0..<domain.utf8CodeUnitCount {
@@ -46,27 +62,22 @@ public func nativeSigningMessage(
   }
   output[pos] = 0
   pos += 1
-  func append(_ range: Range<Int>, _ sized: Bool, _ p: inout Int) -> Bool {
-    guard range.lowerBound >= 0, range.upperBound <= bytes.count,
-      UInt32(exactly: range.count) != nil
-    else { return false }
+  func append(_ range: Range<Int>, _ sized: Bool, _ p: inout Int) {
     if sized {
-      guard output.count - p >= 4 else { return false }
       for i in 0..<4 {
         output[p] = UInt8(truncatingIfNeeded: range.count >> (i * 8))
         p += 1
       }
     }
-    guard range.count <= output.count - p else { return false }
     for i in range {
       output[p] = bytes[i]
       p += 1
     }
-    return true
   }
-  guard append(id, false, &pos), append(train, true, &pos), append(target, true, &pos),
-    append(ent, true, &pos)
-  else { return nil }
+  append(id, false, &pos)
+  append(train, true, &pos)
+  append(target, true, &pos)
+  append(ent, true, &pos)
   return pos
 }
 

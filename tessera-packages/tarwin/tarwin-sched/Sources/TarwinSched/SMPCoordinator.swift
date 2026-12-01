@@ -171,6 +171,38 @@ public struct SchedulerSMPCoordinator<Machine: SchedulerMachine>: ~Copyable, @un
     return .some(found)
   }
 
+  /// Apply one work interval's current boost decision to every member on its
+  /// resident CPU. Validation of membership and residency is complete before
+  /// the first queue mutation; the caller holds the composition and interval
+  /// locks, so the second pass cannot observe different residency. Applying
+  /// an inactive or completed interval clears the boost it previously raised.
+  @discardableResult
+  public borrowing func applyWorkIntervalBoosts(
+    _ interval: borrowing WorkInterval, now: UInt64
+  ) -> Bool {
+    var valid = true
+    interval.forEachMember { thread in
+      guard valid else { return }
+      guard let location = residentCPU(of: thread), location != nil else {
+        valid = false
+        return
+      }
+    }
+    guard valid else { return false }
+    var applied = true
+    interval.forEachMember { thread in
+      guard applied, let location = residentCPU(of: thread), let cpu = location else {
+        applied = false
+        return
+      }
+      let needed = interval.boostNeeded(thread, now: now)
+      if !cpus[cpu].heart.pointee.propagateWorkIntervalBoost(thread, enabled: needed, now: now) {
+        applied = false
+      }
+    }
+    return applied
+  }
+
   /// Admit a suspended deadline thread onto one explicit CPU while keeping
   /// the cluster ledger and per-CPU queue exactly paired. The job inputs are
   /// the job-side total excluding this new reservation and its tightest
