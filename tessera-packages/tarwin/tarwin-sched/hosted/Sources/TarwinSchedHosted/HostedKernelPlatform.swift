@@ -157,12 +157,31 @@ public protocol HostedKernelSchedulerOwner {
   static func fireTimerObjects(on cpu: Int, at now: SystemTime)
   /// The processor's section 12.11 target meter, when it has one.
   static func targetMeter(on cpu: Int) -> SchedulerTargetMeter?
+  /// Whether two threads share one address space for the target meter's
+  /// within-process and between-process switch costs.
+  static func targetSharesProcess(_ from: UInt64, _ to: UInt64) -> Bool
   /// A direct wait's deadline passed; the wait owner ends it through `queue`.
   static func directWaitExpired<Platform: KernelSchedulerPlatform>(
     _ thread: UInt64, on queue: inout KernelDirectCPU<Platform>
   )
   /// Stop the kernel on a broken scheduler invariant.
   static func fault(_ fault: KernelSchedulerFault) -> Never
+}
+
+/// The section 12.11 clock of one hosted scheduler machine. Time comes from
+/// the machine's own invariant counter, so the measurement uses the same
+/// Monotonic clock as the scheduler; process identity remains the owner's
+/// thread fact.
+public struct HostedKernelSchedulerTargetClock<Owner: HostedKernelSchedulerOwner>:
+  SchedulerTargetClock
+{
+  public init() {}
+
+  public mutating func monotonicNow() -> UInt64 { Owner.machine.counter() }
+
+  public mutating func sharesProcess(_ from: UInt64, _ to: UInt64) -> Bool {
+    Owner.targetSharesProcess(from, to)
+  }
 }
 
 /// `KernelSchedulerPlatform` over the hosted machine. `Owner` supplies the
@@ -173,9 +192,21 @@ public protocol HostedKernelSchedulerOwner {
 /// restored the exact register frames, a frequency request is the cluster
 /// actuator and an idle plan enters the selected hosted idle state.
 public enum HostedKernelSchedulerPlatform<Owner: HostedKernelSchedulerOwner>: KernelSchedulerPlatform {
-  public typealias Machine = HostedSchedulerMachine
+  public typealias Machine = SchedulerTargetMachine<
+    HostedSchedulerMachine, HostedKernelSchedulerTargetClock<Owner>
+  >
 
   private static var machine: HostedMachine { Owner.machine }
+
+  /// The per-CPU scheduler machine `KernelScheduler.compose` installs. It is
+  /// the hosted register/accounting machine wrapped in the section 12.11
+  /// target meter the owner pins for that CPU, with machine-counter time and
+  /// the owner's process identity.
+  public static func machine(on cpu: Int) -> Machine {
+    Machine(
+      machine: HostedSchedulerMachine(machine: Owner.machine),
+      clock: HostedKernelSchedulerTargetClock<Owner>(), meter: Owner.targetMeter(on: cpu))
+  }
 
   public static func counterTicks() -> UInt64 { machine.counter() }
 
