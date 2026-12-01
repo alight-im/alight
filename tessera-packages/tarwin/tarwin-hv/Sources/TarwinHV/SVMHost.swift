@@ -49,6 +49,16 @@ public enum VMCB {
   public static let tr = 0x490
   public static let cpl = 0x4cb
   public static let efer = 0x4d0
+  // The VMLOAD/VMSAVE area: the SYSCALL, SYSENTER and TLS-adjacent MSRs the
+  // world switch itself does not transfer.
+  public static let star = 0x4d8
+  public static let lstar = 0x4e0
+  public static let cstar = 0x4e8
+  public static let sfmask = 0x4f0
+  public static let kernelGsBase = 0x4f8
+  public static let sysenterCs = 0x500
+  public static let sysenterEsp = 0x508
+  public static let sysenterEip = 0x510
   public static let cr4 = 0x548
   public static let cr3 = 0x550
   public static let cr0 = 0x558
