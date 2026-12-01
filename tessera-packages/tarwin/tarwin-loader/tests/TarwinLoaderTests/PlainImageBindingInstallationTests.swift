@@ -152,16 +152,20 @@ final class PlainImageBindingInstallationTests: XCTestCase {
                                   coverage: coverageBuffer, output: outputBuffer)
                                 guard let placement = placementOverride ?? testImagePlacement(
                                   machine: machine, span: memoryBytes.count, alignment: 4096),
-                                  let tables = installPlainImageWithBindings(
+                                  let registration = installPlainImageWithBindings(
                                     image, directory: directory, file: fileBytes, section: sectionBytes,
                                     memory: memoryBytes, placement: placement, machine: machine,
                                     importAddresses: importBuffer, runtimeBindings: runtimeBuffer,
                                     trustedFeatures: trustedBytes, tls: reservation,
+                                    initializerContext: .loadingThread,
                                     dispatchScratch: dispatchBytes, featureScratch: featureBytes,
                                     rollback: rollbackBytes, protection: protection, provider: &provider)
                                 else { return false }
                                 XCTAssertEqual(Array(outputBuffer), [11, 9])
-                                return tables.trap?.count == 0 && tables.unwindIndex != nil
+                                return registration.exceptionTables.trap?.count == 0
+                                  && registration.exceptionTables.unwindIndex != nil
+                                  && registration.initializers.count == 0
+                                  && registration.initializers.context == .loadingThread
                               }
                             }
                           }

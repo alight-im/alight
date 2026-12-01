@@ -1,0 +1,153 @@
+/// One initializer entry translated by the finalizer from the TVISA image's
+/// initializer list. The function index is the original TVISA global function
+/// index; it participates in the normative `(priority, function index)` order
+/// and is not a native symbol-table index.
+public struct ImageInitializerRecord: Equatable, Sendable {
+  public let imageOffset: UInt64
+  public let typeTag: UInt32
+  public let priority: UInt16
+  public let functionIndex: UInt32
+
+  public init(imageOffset: UInt64, typeTag: UInt32, priority: UInt16, functionIndex: UInt32) {
+    self.imageOffset = imageOffset
+    self.typeTag = typeTag
+    self.priority = priority
+    self.functionIndex = functionIndex
+  }
+}
+
+/// The thread on which Tarwin §7.2 item 5 runs one image's initializers.
+public enum ImageInitializerContext: Equatable, Sendable {
+  /// The image belongs to process creation: initializers run on the process's
+  /// main thread when the process starts.
+  case processMainThread
+  /// The image was loaded after process start: initializers run on the thread
+  /// that performed the load.
+  case loadingThread
+}
+
+/// A validated, immutable initializer invocation plan.
+///
+/// Parsing validates the complete `.tirinit` section and every native function
+/// entry before a plan exists. `sealForExecution` is the explicit state edge
+/// after loader-record writes, RELRO sealing and trap/unwind registration have
+/// completed; no initializer is emitted before it. The plan does not itself
+/// enter user mode, sign a thread entry, or mutate a mapping.
+public struct ImageInitializerPlan {
+  public let context: ImageInitializerContext
+  private let records: [ImageInitializerRecord]
+  private var sealed = false
+  private var nextIndex = 0
+
+  public init(context: ImageInitializerContext, records: [ImageInitializerRecord]) {
+    self.context = context
+    self.records = records
+  }
+
+  public var count: Int { records.count }
+  public var complete: Bool { nextIndex == records.count }
+
+  /// Mark the load fully assembled and protected. This is intentionally
+  /// one-way: a later image mutation or failed load cannot reuse a plan whose
+  /// initializers were made runnable.
+  public mutating func sealForExecution() -> Bool {
+    guard !sealed else { return false }
+    sealed = true
+    return true
+  }
+
+  /// The next initializer in canonical order, or nil when the sequence is
+  /// complete. Returns nil forever before `sealForExecution`.
+  public mutating func next() -> ImageInitializerRecord? {
+    guard sealed, nextIndex < records.count else { return nil }
+    let record = records[nextIndex]
+    nextIndex += 1
+    return record
+  }
+}
+
+/// The per-process registration produced after image staging and binding:
+/// exception tables plus the validated initializer plan. The process owner
+/// registers the tables at the final load bias and may run initializers only
+/// after the protection plan has been installed.
+public struct ImageLoadRegistration {
+  public let exceptionTables: ImageExceptionTables
+  public let initializers: ImageInitializerPlan
+
+  public init(exceptionTables: ImageExceptionTables, initializers: ImageInitializerPlan) {
+    self.exceptionTables = exceptionTables
+    self.initializers = initializers
+  }
+}
+
+/// Inspect the optional non-loaded `.tirinit` section of an already
+/// authenticated image.
+///
+/// Wire format v1, all integers little-endian:
+///
+/// - bytes 0–3: ASCII `TINI`
+/// - bytes 4–5: version 1
+/// - bytes 6–7: zero
+/// - bytes 8–11: record count, nonzero
+/// - bytes 12–15: zero
+/// - then tightly packed 20-byte records: `u64` image RVA, `u32` nonzero
+///   TVISA type tag, `u16` priority, `u16` zero, `u32` TVISA global function
+///   index below 2^28
+///
+/// Records are stored in canonical strictly ascending `(priority, function index)`
+/// order. The loader validates that order rather than sorting attacker input.
+/// Every RVA must name a valid aligned local function entry of the image for
+/// the image's machine, including the architecture landing pad and type tag.
+public func inspectImageInitializers(
+  _ image: InspectedImage, file: UnsafeRawBufferPointer, machine: UInt16,
+  context: ImageInitializerContext
+) -> ImageInitializerPlan? {
+  let reader = ELFReader(bytes: file)
+  let extent: Range<Int>
+  switch reader.findMetadataSection(".tirinit", programs: image.programHeaders, unloaded: true) {
+  case .absent:
+    return ImageInitializerPlan(context: context, records: [])
+  case .invalid:
+    return nil
+  case .found(let found):
+    extent = found
+  }
+
+  guard extent.count >= 16, (extent.count - 16) % 20 == 0,
+    reader.u32(extent.lowerBound) == 0x494e_4954,  // "TINI"
+    reader.u16(extent.lowerBound + 4) == 1,
+    reader.u16(extent.lowerBound + 6) == 0,
+    reader.u32(extent.lowerBound + 12) == 0
+  else { return nil }
+  let count = Int(reader.u32(extent.lowerBound + 8))
+  guard count != 0, count == (extent.count - 16) / 20, count < 1 << 28 else { return nil }
+
+  var records: [ImageInitializerRecord] = []
+  records.reserveCapacity(count)
+  var previousPriority: UInt16 = 0
+  var previousIndex: UInt32 = 0
+  var first = true
+  var hint: Int?
+  for index in 0..<count {
+    let at = extent.lowerBound + 16 + index * 20
+    let entry = reader.u64(at)
+    let tag = reader.u32(at + 8)
+    let priority = reader.u16(at + 12)
+    let functionIndex = reader.u32(at + 16)
+    guard tag != 0, reader.u16(at + 14) == 0, functionIndex < 1 << 28,
+      reader.validLocalEntry(entry, tag: tag, machine: machine, programs: image.programHeaders, hint: &hint)
+    else { return nil }
+    if !first {
+      guard priority > previousPriority
+        || (priority == previousPriority && functionIndex > previousIndex)
+      else { return nil }
+    }
+    first = false
+    previousPriority = priority
+    previousIndex = functionIndex
+    records.append(
+      ImageInitializerRecord(
+        imageOffset: entry, typeTag: tag, priority: priority, functionIndex: functionIndex))
+  }
+  return ImageInitializerPlan(context: context, records: records)
+}
