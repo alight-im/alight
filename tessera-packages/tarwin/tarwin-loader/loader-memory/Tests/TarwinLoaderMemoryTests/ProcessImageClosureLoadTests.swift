@@ -10,9 +10,10 @@ import TarwinSecurityKernel
 // closure is placed first, resolved atomically against the process's module
 // table and installed in dependency order, and a failure at any phase leaves
 // nothing of the batch — no placement, no binding, no open image. These
-// tests drive the batch with a provider whose binder is never made, so the
-// install itself is refused before memory is staged; what they prove is the
-// batch's own ownership: placements, bindings and closes exactly once.
+// tests drive the batch through the plain x64 binder and the memory manager's
+// real object space. The failure tests inject a binder refusal after the first
+// image has been staged, so rollback owns live memory as well as placements,
+// bindings and closes.
 
 private func le(_ value: UInt64, _ n: Int) -> [UInt8] {
   (0..<n).map { UInt8(truncatingIfNeeded: value >> ($0 * 8)) }
@@ -89,13 +90,25 @@ struct ClosureImageFixture {
       put(type == 1 ? UInt64(size) : 0, at + 40, 8)
       put(type == 1 ? 4096 : 4, at + 48, 8)
     }
-    let objectsAt = (Self.roAt + records.count + 7) & ~7
+    // Empty but present exception tables: the x64 profile requires a trap
+    // table and unwind index even when neither has an entry.
+    let trapAt = Self.roAt + records.count
+    let unwindHeaderAt = trapAt + 4
+    let unwindFrameAt = unwindHeaderAt + 12
+    let objectsAt = (unwindFrameAt + 4 + 7) & ~7
     let objectBytes = 8 * max(exports.count, 1)
     let roBytes = objectsAt - Self.roAt + objectBytes
     program(0, 1, 5, 0, Self.textAt + Self.textBytes)
     program(1, 1, 4, Self.roAt, roBytes)
     program(2, 1, 6, Self.rwAt, Self.rwBytes)
     for (index, byte) in records.enumerated() { file[Self.roAt + index] = byte }
+    put(0, trapAt, 4)
+    file[unwindHeaderAt] = 1
+    file[unwindHeaderAt + 1] = 0
+    file[unwindHeaderAt + 2] = 0xff
+    file[unwindHeaderAt + 3] = 0xff
+    put(Self.base + UInt64(unwindFrameAt), unwindHeaderAt + 4, 8)
+    put(0, unwindFrameAt, 4)
 
     var buildIDAt = 0
     func note(_ type: UInt64, _ desc: [UInt8], patch: ((Int) -> Void)? = nil) {
@@ -143,12 +156,14 @@ struct ClosureImageFixture {
     let stringsAt = file.count
     file += strings
     aligned()
-    let names = Array("\0.shstrtab\0.dynsym\0.dynstr\0.text\0.data\0.rodata\0.tirload\0".utf8)
+    let names = Array(
+      "\0.shstrtab\0.dynsym\0.dynstr\0.text\0.data\0.rodata\0.tirload\0.tirtrap\0.eh_frame_hdr\0.eh_frame\0"
+        .utf8)
     let shstrAt = file.count
     file += names
     aligned()
     let tableAt = file.count
-    let sectionCount = 8
+    let sectionCount = 11
     file += [UInt8](repeating: 0, count: 64 * sectionCount)
     put(UInt64(tableAt), 40, 8)
     put(64, 58, 2)
@@ -177,8 +192,11 @@ struct ClosureImageFixture {
     writeSection(3, 19, 3, 0, 0, stringsAt, strings.count)
     writeSection(4, 27, 1, 6, Self.base + UInt64(Self.textAt), Self.textAt, Self.textBytes)
     writeSection(5, 39, 1, 2, Self.base + UInt64(objectsAt), objectsAt, objectBytes)
-    writeSection(6, 33, 1, 3, Self.base + UInt64(Self.rwAt), Self.rwAt, Self.rwBytes)
-    writeSection(7, 47, 1, 2, Self.base + UInt64(Self.roAt), Self.roAt, records.count)
+    writeSection(6, 65, 1, 2, Self.base + UInt64(unwindHeaderAt), unwindHeaderAt, 12)
+    writeSection(7, 79, 1, 2, Self.base + UInt64(unwindFrameAt), unwindFrameAt, 4)
+    writeSection(8, 56, 1, 2, Self.base + UInt64(trapAt), trapAt, 4)
+    writeSection(9, 33, 1, 3, Self.base + UInt64(Self.rwAt), Self.rwAt, Self.rwBytes)
+    writeSection(10, 47, 1, 2, Self.base + UInt64(Self.roAt), Self.roAt, records.count)
 
     // The build identifier is the signing identifier of the image with a
     // zero identifier: hash once with zeros, then patch the note.
@@ -216,6 +234,8 @@ struct ClosureImageFixture {
 /// One framework image with everything a load pins, in memory the test owns.
 final class ClosureImage {
   let name: String
+  let fixtureBytes: [UInt8]
+  let exportedObjects: [String: UInt64]
   let fileCopy: UnsafeMutableRawBufferPointer
   let nameCopy: UnsafeMutableRawBufferPointer
   let validated: LinkValidatedImage
@@ -226,6 +246,8 @@ final class ClosureImage {
 
   init?(fixture: ClosureImageFixture, name: String, reservationBytes: UInt64) {
     self.name = name
+    fixtureBytes = fixture.bytes
+    exportedObjects = fixture.objects
     let zero = BlakeCv(w0: 0, w1: 0, w2: 0, w3: 0, w4: 0, w5: 0, w6: 0, w7: 0)
     let fileCopy = UnsafeMutableRawBufferPointer.allocate(
       byteCount: fixture.bytes.count, alignment: 16)
@@ -302,31 +324,40 @@ final class ClosureImage {
 }
 
 private struct ClosureMachine: ImageDataMachine {
+  var storage: [UInt8] = []
+  var objects: UnsafePointer<MemoryObjectSpace>?
+
   mutating func readImagePage(
     fileOffset: UInt64, into frame: UnsafeMutableBufferPointer<UInt8>
-  ) -> Bool { false }
+  ) -> Bool {
+    guard fileOffset <= UInt64(Int.max), frame.count <= storage.count else { return false }
+    let at = Int(fileOffset)
+    guard at <= storage.count - frame.count else { return false }
+    _ = frame.update(fromContentsOf: storage[at..<(at + frame.count)])
+    return true
+  }
+
   mutating func revokeTranslations(
     space: UnsafePointer<UserAddressSpace>, base: UInt64, size: UInt64)
   {}
-  mutating func destroyCodeObject(_ object: MemoryObjectHandle) {}
-  mutating func destroyDataObject(_ object: MemoryObjectHandle) {}
+  mutating func destroyCodeObject(_ object: MemoryObjectHandle) {
+    if let objects { _ = objects.pointee.destroy(object) }
+  }
+  mutating func destroyDataObject(_ object: MemoryObjectHandle) {
+    if let objects { _ = objects.pointee.destroy(object) }
+  }
 }
 
-private struct ClosureBinder: ImageProcessBinder {
-  var machine: UInt16 { UInt16(ElfMachine.x64) }
-  mutating func bind(
-    _ image: InspectedImage, file: UnsafeRawBufferPointer,
-    memory: UnsafeMutableRawBufferPointer, placement: ImagePlacementReservation,
-    protection: ImageProtectionPlanBuffers
-  ) -> ImageLoadRegistration? { nil }
+private struct NullFeatureProvider: CPUFeatureByteProvider {
+  mutating func value(forFeature name: UnsafeRawBufferPointer) -> UInt8? { 1 }
 }
 
-/// The batch provider: vends prebuilt resources by module name, draws
-/// placements from a fixed counter, fails placement after a set count and
-/// never makes a binder. Every call is logged in order.
+/// The batch provider: vends prebuilt resources by module name, reserves real
+/// placements in the test address space, fails placement after a set count and
+/// makes the production plain x64 binder. Every call is logged in order.
 private final class ClosureProvider: ProcessImageProvider {
   typealias Machine = ClosureMachine
-  typealias Binder = ClosureBinder
+  typealias Binder = PlainImageBinder<NullFeatureProvider>
 
   enum Event: Equatable {
     case place(UInt64)
@@ -337,9 +368,23 @@ private final class ClosureProvider: ProcessImageProvider {
 
   var images: [String: (LoaderExecutionAdmission, ProcessImageResources<ClosureMachine>)] = [:]
   var events: [Event] = []
-  var nextBase: UInt64 = 0x4000_0000
+  var nextBase: UInt64 = 1 << 43
   var placementsLeft = Int.max
   var serial = 0
+  var scratchBuffers: [UnsafeMutableRawBufferPointer] = []
+  var noBinderToken: UInt64?
+  var space: UnsafePointer<UserAddressSpace>?
+
+  private func scratch(_ bytes: Int) -> UnsafeMutableRawBufferPointer {
+    let buffer = UnsafeMutableRawBufferPointer.allocate(byteCount: max(bytes, 1), alignment: 16)
+    buffer.initializeMemory(as: UInt8.self, repeating: 0)
+    scratchBuffers.append(buffer)
+    return buffer
+  }
+
+  deinit {
+    for buffer in scratchBuffers { buffer.deallocate() }
+  }
 
   func find(module: UnsafeRawBufferPointer) -> ProcessImageFound<ClosureMachine> {
     let key = module.map { String(UnicodeScalar($0)) }.joined()
@@ -379,15 +424,17 @@ private final class ClosureProvider: ProcessImageProvider {
     -> ImagePlacementReservation?
   {
     guard placementsLeft > 0 else { return nil }
-    placementsLeft -= 1
     let base = nextBase
-    nextBase += 0x1_0000
+    guard space?.pointee.reserve(base: base, size: bytes) == true else { return nil }
+    placementsLeft -= 1
+    nextBase += 0x2_0000
     events.append(.place(base))
     return ImagePlacementReservation(
       range: base..<(base + bytes), machine: UInt16(ElfMachine.x64), span: bytes, alignment: 4096)
   }
 
   func unplace(_ placement: ImagePlacementReservation) {
+    _ = space?.pointee.unreserve(base: placement.range.lowerBound)
     events.append(.unplace(placement.range.lowerBound))
   }
 
@@ -395,7 +442,26 @@ private final class ClosureProvider: ProcessImageProvider {
     for resources: ProcessImageResources<ClosureMachine>, directory: LoaderDirectory,
     section: UnsafeRawBufferPointer, imports: UnsafeBufferPointer<UInt64>,
     tls: ImageTLSReservation, context: ImageInitializerContext
-  ) -> ClosureBinder? { nil }
+  ) -> PlainImageBinder<NullFeatureProvider>? {
+    guard resources.token != noBinderToken, let validated = resources.validatedLink,
+      let exceptionBytes = imageExceptionFrameScratchByteCount(
+        validated.image, file: resources.file),
+      let rollbackBytes = plainImageBindingRollbackByteCount(
+        validated.image, file: resources.file, memoryBytes: UInt64(resources.staging.count)),
+      rollbackBytes <= UInt64(Int.max)
+    else { return nil }
+    let exceptionScratch = scratch(exceptionBytes)
+    // Even an empty trusted feature set is wire-encoded: a u16 zero count.
+    return PlainImageBinder(
+      machine: UInt16(ElfMachine.x64), directory: directory, section: section,
+      imageRole: .ordinary, importAddresses: imports,
+      runtimeBindings: UnsafeBufferPointer(start: nil, count: 0),
+      trustedFeatures: UnsafeRawBufferPointer(start: scratch(2).baseAddress, count: 2), tls: tls,
+      initializerContext: context,
+      dispatchScratch: scratch(plainDispatchScratchByteCount(directory)),
+      featureScratch: scratch(1), exceptionScratch: exceptionScratch,
+      rollback: scratch(Int(rollbackBytes)), provider: NullFeatureProvider())
+  }
 
   func initializeLateTLS(image: ProcessTLSImage, layout: StaticTLSLayout) -> Bool { true }
 }
@@ -449,29 +515,29 @@ final class ProcessImageClosureLoadTests: XCTestCase {
     private var releases: [() -> Void] = []
 
     init?() {
-      let page = 16384
-      let records = UnsafeMutableBufferPointer<MemoryObjectRecord>.allocate(capacity: 1)
+      let page = 4096
+      let records = UnsafeMutableBufferPointer<MemoryObjectRecord>.allocate(capacity: 8)
       records.initialize(repeating: MemoryObjectRecord())
-      let entries = UnsafeMutableBufferPointer<MemoryObjectPage>.allocate(capacity: 1)
+      let entries = UnsafeMutableBufferPointer<MemoryObjectPage>.allocate(capacity: 160)
       entries.initialize(repeating: MemoryObjectPage())
-      let pages = UnsafeMutableBufferPointer<MemoryPageSlot>.allocate(capacity: 1)
+      let pages = UnsafeMutableBufferPointer<MemoryPageSlot>.allocate(capacity: 64)
       pages.initialize(repeating: MemoryPageSlot())
       let index = UnsafeMutablePointer<MemoryObjectSpaceIndex>.allocate(capacity: 1)
       index.initialize(to: MemoryObjectSpaceIndex())
-      let bytes = UnsafeMutableRawBufferPointer.allocate(byteCount: page, alignment: page)
+      let bytes = UnsafeMutableRawBufferPointer.allocate(byteCount: 64 * page, alignment: page)
       bytes.initializeMemory(as: UInt8.self, repeating: 0)
       guard
         let objects = MemoryObjectSpace(
           objects: records, entries: entries, pages: pages, bytes: bytes, index: index,
-          pageCapacity: 1, pageSize: page)
+          pageCapacity: 20, pageSize: page)
       else { return nil }
       let objectsPointer = UnsafeMutablePointer<MemoryObjectSpace>.allocate(capacity: 1)
       objectsPointer.initialize(to: objects)
       self.objects = objectsPointer
 
-      let mappings = UnsafeMutableBufferPointer<MappingRecord>.allocate(capacity: 4)
+      let mappings = UnsafeMutableBufferPointer<MappingRecord>.allocate(capacity: 32)
       mappings.initialize(repeating: MappingRecord())
-      let reservations = UnsafeMutableBufferPointer<ReservationRecord>.allocate(capacity: 4)
+      let reservations = UnsafeMutableBufferPointer<ReservationRecord>.allocate(capacity: 32)
       reservations.initialize(repeating: ReservationRecord())
       let spaceIndex = UnsafeMutablePointer<UserAddressSpaceIndex>.allocate(capacity: 1)
       spaceIndex.initialize(to: UserAddressSpaceIndex())
@@ -483,6 +549,7 @@ final class ProcessImageClosureLoadTests: XCTestCase {
       let spacePointer = UnsafeMutablePointer<UserAddressSpace>.allocate(capacity: 1)
       spacePointer.initialize(to: made)
       space = spacePointer
+      provider.space = UnsafePointer(spacePointer)
 
       guard let tlsLayout = StaticTLSLayout(machine: UInt16(ElfMachine.x64), threadPointerAlignment: 64)
       else { return nil }
@@ -521,7 +588,8 @@ final class ProcessImageClosureLoadTests: XCTestCase {
 
   /// Resources for one image, in memory the test owns.
   private func resources(
-    for image: ClosureImage, token: UInt64, imports: Int
+    for image: ClosureImage, token: UInt64, imports: Int,
+    objects: UnsafePointer<MemoryObjectSpace>
   ) -> ProcessImageResources<ClosureMachine> {
     let pages = Int(reservationBytes / 4096)
     return ProcessImageResources(
@@ -571,7 +639,7 @@ final class ProcessImageClosureLoadTests: XCTestCase {
         pointer.initialize(to: ImageProcessData())
         return pointer
       }(),
-      machine: ClosureMachine(),
+      machine: ClosureMachine(storage: image.fixtureBytes, objects: objects),
       validatedLink: image.validated,
       token: token)
   }
@@ -593,8 +661,12 @@ final class ProcessImageClosureLoadTests: XCTestCase {
       let aaa = ClosureImage(fixture: aaaFixture, name: "aaa", reservationBytes: reservationBytes),
       let bbb = ClosureImage(fixture: bbbFixture, name: "bbb", reservationBytes: reservationBytes)
     else { return nil }
-    harness.provider.images["aaa"] = (aaa.admission, resources(for: aaa, token: 1, imports: 0))
-    harness.provider.images["bbb"] = (bbb.admission, resources(for: bbb, token: 2, imports: 1))
+    harness.provider.images["aaa"] = (
+      aaa.admission,
+      resources(for: aaa, token: 1, imports: 0, objects: UnsafePointer(harness.objects)))
+    harness.provider.images["bbb"] = (
+      bbb.admission,
+      resources(for: bbb, token: 2, imports: 1, objects: UnsafePointer(harness.objects)))
 
     var slots: [Int] = []
     for name in ["aaa", "bbb"] {
@@ -619,7 +691,7 @@ final class ProcessImageClosureLoadTests: XCTestCase {
     installer: inout ProcessImageMemoryInstaller<ArrayPort, ClosureProvider>,
     closure: inout [LinkClosureImage], slots: [Int], order: [LoaderImageLoadStep],
     starts: [UInt64], modules: inout ImageModuleTable
-  ) -> (ProcessImageClosureInstall, [ProcessImageInstalled?]) {
+  ) -> (ProcessImageClosureInstall, [ProcessImageInstalled?], [UInt64], [ImageModuleHandle?]) {
     let words = UnsafeMutableBufferPointer<UInt64>.allocate(capacity: 4)
     words.initialize(repeating: 0)
     defer { words.deallocate() }
@@ -649,7 +721,8 @@ final class ProcessImageClosureLoadTests: XCTestCase {
         }
       }
     }
-    return (result, installed)
+    let wordCount = Int(starts.last ?? 0)
+    return (result, installed, (0..<wordCount).map { words[$0] }, handles)
   }
 
   private func moduleTable(capacity: Int = 8) -> UnsafeMutableBufferPointer<ImageModuleRecord> {
@@ -661,6 +734,8 @@ final class ProcessImageClosureLoadTests: XCTestCase {
   func testInstallRefusalWithdrawsPlacementsBindingsAndClosesExactlyOnce() throws {
     guard let harness = Harness() else { throw XCTSkip("harness does not build") }
     var installer = harness.installer()
+    // This ownership case still refuses before the first image is staged.
+    harness.provider.noBinderToken = 1
     guard
       let opened = openedClosure(harness, installer: &installer)
     else { throw XCTSkip("closure fixtures do not build") }
@@ -669,7 +744,7 @@ final class ProcessImageClosureLoadTests: XCTestCase {
     defer { records.deallocate() }
     var modules = ImageModuleTable(records: records)
 
-    let (result, _) = runBatch(
+    let (result, _, _, _) = runBatch(
       installer: &installer, closure: &closure, slots: opened.slots, order: opened.order,
       starts: opened.starts, modules: &modules)
 
@@ -707,7 +782,7 @@ final class ProcessImageClosureLoadTests: XCTestCase {
     defer { records.deallocate() }
     var modules = ImageModuleTable(records: records)
 
-    let (result, _) = runBatch(
+    let (result, _, _, _) = runBatch(
       installer: &installer, closure: &closure, slots: opened.slots, order: opened.order,
       starts: opened.starts, modules: &modules)
 
@@ -737,7 +812,7 @@ final class ProcessImageClosureLoadTests: XCTestCase {
     defer { records.deallocate() }
     var modules = ImageModuleTable(records: records)
 
-    let (result, _) = runBatch(
+    let (result, _, _, _) = runBatch(
       installer: &installer, closure: &closure, slots: opened.slots, order: opened.order,
       starts: opened.starts, modules: &modules)
 
@@ -758,6 +833,86 @@ final class ProcessImageClosureLoadTests: XCTestCase {
     }
   }
 
+  func testAClosureBatchInstallsRealMemoryAndResolvesImports() throws {
+    guard let harness = Harness() else { throw XCTSkip("harness does not build") }
+    var installer = harness.installer()
+    guard
+      let opened = openedClosure(harness, installer: &installer)
+    else { throw XCTSkip("closure fixtures do not build") }
+    var closure = opened.closure
+    let records = moduleTable()
+    defer { records.deallocate() }
+    var modules = ImageModuleTable(records: records)
+
+    let (result, installed, words, handles) = runBatch(
+      installer: &installer, closure: &closure, slots: opened.slots, order: opened.order,
+      starts: opened.starts, modules: &modules)
+
+    XCTAssertEqual(result, .installed)
+    XCTAssertEqual(installed.count, 2)
+    XCTAssertNotNil(installed[0])
+    XCTAssertNotNil(installed[1])
+    let object = try XCTUnwrap(opened.images[0].exportedObjects["object"])
+    XCTAssertEqual(words, [closure[0].base + object])
+    XCTAssertEqual(
+      Array("aaa".utf8).withUnsafeBytes { modules.state(of: $0) },
+      .loaded(base: closure[0].base))
+    XCTAssertEqual(
+      Array("bbb".utf8).withUnsafeBytes { modules.state(of: $0) },
+      .loaded(base: closure[1].base))
+
+    var boundHandles = handles
+    opened.order.withUnsafeBufferPointer { orderBuffer in
+      boundHandles.withUnsafeMutableBufferPointer { handleBuffer in
+        withdrawLinkClosureBindings(handles: handleBuffer, order: orderBuffer, modules: &modules)
+      }
+    }
+    for step in opened.order.reversed() {
+      let slot = opened.slots[Int(step.image)]
+      installer.remove(slot)
+      installer.close(slot)
+    }
+    XCTAssertEqual(installer.openCount, 0)
+    for name in ["aaa", "bbb"] {
+      XCTAssertEqual(Array(name.utf8).withUnsafeBytes { modules.state(of: $0) }, .absent)
+    }
+  }
+
+  func testAClosureBatchInstallRefusalRollsBackMemoryInstalledEarlier() throws {
+    guard let harness = Harness() else { throw XCTSkip("harness does not build") }
+    var installer = harness.installer()
+    harness.provider.noBinderToken = 2
+    guard
+      let opened = openedClosure(harness, installer: &installer)
+    else { throw XCTSkip("closure fixtures do not build") }
+    var closure = opened.closure
+    let records = moduleTable()
+    defer { records.deallocate() }
+    var modules = ImageModuleTable(records: records)
+
+    let (result, _, _, _) = runBatch(
+      installer: &installer, closure: &closure, slots: opened.slots, order: opened.order,
+      starts: opened.starts, modules: &modules)
+
+    XCTAssertEqual(result, .installRefused(image: 1))
+    // aaa was really installed before bbb was refused: rollback withdrew both
+    // placements, released both instance holds and closed both opens.
+    let unplaces = harness.provider.events.compactMap { event -> UInt64? in
+      if case .unplace(let base) = event { return base }
+      return nil
+    }
+    XCTAssertEqual(unplaces.count, 2)
+    let giveBacks = harness.provider.events.compactMap { event -> UInt64? in
+      if case .giveBack(let token) = event { return token }
+      return nil
+    }
+    XCTAssertEqual(giveBacks.sorted(), [1, 2])
+    XCTAssertEqual(installer.openCount, 0)
+    for name in ["aaa", "bbb"] {
+      XCTAssertEqual(Array(name.utf8).withUnsafeBytes { modules.state(of: $0) }, .absent)
+    }
+  }
+
   func testMismatchedCountsAreInvalidAndTouchNothing() throws {
     guard let harness = Harness() else { throw XCTSkip("harness does not build") }
     var installer = harness.installer()
@@ -765,7 +920,7 @@ final class ProcessImageClosureLoadTests: XCTestCase {
     let records = moduleTable()
     defer { records.deallocate() }
     var modules = ImageModuleTable(records: records)
-    let (result, _) = runBatch(
+    let (result, _, _, _) = runBatch(
       installer: &installer, closure: &closure, slots: [], order: [], starts: [0],
       modules: &modules)
     XCTAssertEqual(result, .invalid)
@@ -786,7 +941,7 @@ final class ProcessImageClosureLoadTests: XCTestCase {
     let records = moduleTable()
     defer { records.deallocate() }
     var modules = ImageModuleTable(records: records)
-    let (result, _) = runBatch(
+    let (result, _, _, _) = runBatch(
       installer: &installer, closure: &closure, slots: opened.slots, order: order,
       starts: opened.starts, modules: &modules)
     XCTAssertEqual(result, .invalid)
@@ -806,7 +961,7 @@ final class ProcessImageClosureLoadTests: XCTestCase {
     let records = moduleTable()
     defer { records.deallocate() }
     var modules = ImageModuleTable(records: records)
-    let (result, _) = runBatch(
+    let (result, _, _, _) = runBatch(
       installer: &installer, closure: &closure, slots: opened.slots, order: opened.order,
       starts: [0, 0], modules: &modules)
     XCTAssertEqual(result, .invalid)
@@ -826,7 +981,7 @@ final class ProcessImageClosureLoadTests: XCTestCase {
     let records = moduleTable()
     defer { records.deallocate() }
     var modules = ImageModuleTable(records: records)
-    let (result, _) = runBatch(
+    let (result, _, _, _) = runBatch(
       installer: &installer, closure: &closure, slots: opened.slots, order: opened.order,
       starts: [0, 0, 0], modules: &modules)
     XCTAssertEqual(result, .invalid)
@@ -850,12 +1005,21 @@ final class ProcessImageClosureLoadTests: XCTestCase {
     let records = moduleTable()
     defer { records.deallocate() }
     var modules = ImageModuleTable(records: records)
-    let (result, _) = runBatch(
+    let (result, _, _, handles) = runBatch(
       installer: &installer, closure: &closure, slots: opened.slots, order: opened.order,
       starts: opened.starts, modules: &modules)
-    guard case .installRefused = result else {
-      XCTFail("authoritative instance exports did not reach install, got \(result)")
-      return
+    XCTAssertEqual(result, .installed)
+
+    var boundHandles = handles
+    opened.order.withUnsafeBufferPointer { orderBuffer in
+      boundHandles.withUnsafeMutableBufferPointer { handleBuffer in
+        withdrawLinkClosureBindings(handles: handleBuffer, order: orderBuffer, modules: &modules)
+      }
+    }
+    for step in opened.order.reversed() {
+      let slot = opened.slots[Int(step.image)]
+      installer.remove(slot)
+      installer.close(slot)
     }
   }
 
@@ -874,7 +1038,7 @@ final class ProcessImageClosureLoadTests: XCTestCase {
     let records = moduleTable()
     defer { records.deallocate() }
     var modules = ImageModuleTable(records: records)
-    let (result, _) = runBatch(
+    let (result, _, _, _) = runBatch(
       installer: &installer, closure: &closure, slots: opened.slots, order: order,
       starts: opened.starts, modules: &modules)
     XCTAssertEqual(result, .invalid)
