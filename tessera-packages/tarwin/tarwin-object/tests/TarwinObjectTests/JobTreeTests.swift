@@ -7,8 +7,8 @@ private let ceiling = JobLimits(
   denials: 0, killOnClose: false)
 
 private func graph(_ body: (borrowing JobTree, borrowing KoidSource) -> Void) {
-  let jobs = UnsafeMutableBufferPointer<JobNode>.allocate(capacity: 5)
-  let members = UnsafeMutableBufferPointer<JobMember>.allocate(capacity: 5)
+  let jobs = UnsafeMutableBufferPointer<JobNode>.allocate(capacity: 8)
+  let members = UnsafeMutableBufferPointer<JobMember>.allocate(capacity: 8)
   jobs.initialize(repeating: JobNode())
   members.initialize(repeating: JobMember())
   defer {
@@ -22,8 +22,33 @@ private func graph(_ body: (borrowing JobTree, borrowing KoidSource) -> Void) {
   let tree = JobTree(jobs: jobs, members: members, root: root, limits: ceiling)!
   body(tree, source)
 }
+private func largeGraph(_ body: (borrowing JobTree, borrowing KoidSource) -> Void) {
+  let jobs = UnsafeMutableBufferPointer<JobNode>.allocate(capacity: 8)
+  let members = UnsafeMutableBufferPointer<JobMember>.allocate(capacity: 8)
+  jobs.initialize(repeating: JobNode())
+  members.initialize(repeating: JobMember())
+  defer {
+    jobs.deinitialize()
+    members.deinitialize()
+    jobs.deallocate()
+    members.deallocate()
+  }
+  let source = KoidSource()
+  let root = ObjectHeader(source: source, ownerJob: 0, kind: TarwinKind.job, maximumRights: 0)!
+  var wide = ceiling
+  wide.processes = 8
+  let tree = JobTree(jobs: jobs, members: members, root: root, limits: wide)!
+  body(tree, source)
+}
+
 private func header(_ ids: borrowing KoidSource, _ owner: JobKey, _ kind: UInt32) -> ObjectHeader {
   ObjectHeader(source: ids, ownerJob: owner.id, kind: kind, maximumRights: 0)!
+}
+
+private func memberIDs(_ tree: borrowing JobTree, of job: JobKey) -> Set<UInt64> {
+  var result: Set<UInt64> = []
+  tree.visitMembers(of: job) { result.insert($0.id) }
+  return result
 }
 
 final class JobTreeTests: XCTestCase {
@@ -146,6 +171,52 @@ final class JobTreeTests: XCTestCase {
       XCTAssertEqual(tree.returnGate(a), .terminate)
       XCTAssertEqual(tree.returnGate(b), .run)
       XCTAssertFalse(tree.remove(tree.root))
+    }
+  }
+
+  func testSubtreeVisitsFollowOnlyLiveChildAndMemberLinks() {
+    largeGraph { tree, ids in
+      let left = tree.create(header(ids, tree.root, TarwinKind.job), under: tree.root, policy: ceiling)!
+      let right = tree.create(header(ids, tree.root, TarwinKind.job), under: tree.root, policy: ceiling)!
+      let grandA = tree.create(header(ids, left, TarwinKind.job), under: left, policy: ceiling)!
+      let grandB = tree.create(header(ids, left, TarwinKind.job), under: left, policy: ceiling)!
+      let outsideRoot = tree.attach(header(ids, tree.root, TarwinKind.process), to: tree.root)!
+      let inLeft = tree.attach(header(ids, left, TarwinKind.process), to: left)!
+      let inGrandA = tree.attach(header(ids, grandA, TarwinKind.process), to: grandA)!
+      let inGrandB = tree.attach(header(ids, grandB, TarwinKind.process), to: grandB)!
+      let inRight = tree.attach(header(ids, right, TarwinKind.process), to: right)!
+
+      XCTAssertEqual(memberIDs(tree, of: left), [inLeft.id, inGrandA.id, inGrandB.id])
+      XCTAssertEqual(memberIDs(tree, of: right), [inRight.id])
+      XCTAssertEqual(
+        memberIDs(tree, of: tree.root),
+        [outsideRoot.id, inLeft.id, inGrandA.id, inGrandB.id, inRight.id])
+
+      // Detaching either end or the middle of a direct-member list leaves the
+      // remaining members linked and does not admit members of a sibling job.
+      XCTAssertTrue(tree.detach(inGrandA))
+      XCTAssertEqual(memberIDs(tree, of: left), [inLeft.id, inGrandB.id])
+      XCTAssertTrue(tree.detach(inGrandB))
+      XCTAssertEqual(memberIDs(tree, of: left), [inLeft.id])
+      XCTAssertTrue(tree.detach(inLeft))
+      XCTAssertEqual(memberIDs(tree, of: left), [])
+
+      // An empty child unlinks from its parent's sibling list; reuse of the
+      // slot never resurrects the old branch in a later subtree walk.
+      XCTAssertTrue(tree.remove(grandA))
+      let replacement = tree.create(
+        header(ids, right, TarwinKind.job), under: right, policy: ceiling)!
+      let inReplacement = tree.attach(
+        header(ids, replacement, TarwinKind.process), to: replacement)!
+      XCTAssertEqual(memberIDs(tree, of: right), [inRight.id, inReplacement.id])
+      XCTAssertFalse(memberIDs(tree, of: left).contains(inReplacement.id))
+      XCTAssertTrue(tree.detach(inReplacement))
+      XCTAssertTrue(tree.remove(replacement))
+      XCTAssertTrue(tree.detach(inRight))
+      XCTAssertTrue(tree.remove(grandB))
+      XCTAssertTrue(tree.remove(left))
+      XCTAssertTrue(tree.remove(right))
+      XCTAssertTrue(tree.detach(outsideRoot))
     }
   }
 

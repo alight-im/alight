@@ -67,11 +67,16 @@ public struct JobNode {
   fileprivate var generation: UInt64 = 0
   fileprivate var id: UInt64 = 0, parent: Int? = nil, limits: JobLimits? = nil
   fileprivate var usage = JobUsage(), frozen = false, killed = false
+  // Intrusive child and direct-member lists. They let state changes touch the
+  // affected subtree rather than scanning every process in the system.
+  fileprivate var firstChild = -1, nextSibling = -1, prevSibling = -1
+  fileprivate var firstMember = -1
   public init() {}
 }
 public struct JobMember {
   fileprivate var generation: UInt64 = 0
   fileprivate var id: UInt64 = 0, job = 0, footprint: UInt64 = 0
+  fileprivate var nextInJob = -1, prevInJob = -1
   public init() {}
 }
 
@@ -159,6 +164,11 @@ public struct JobTree: ~Copyable {
     jobs[i].id = id
     jobs[i].parent = parent.slot
     jobs[i].limits = limits
+    let sibling = jobs[parent.slot].firstChild
+    jobs[i].nextSibling = sibling
+    jobs[i].prevSibling = -1
+    if sibling >= 0 { jobs[sibling].prevSibling = i }
+    jobs[parent.slot].firstChild = i
     return JobKey(slot: i, generation: jobs[i].generation, id: id)
   }
   public func tighten(_ job: JobKey, to limits: JobLimits) -> Bool {
@@ -183,6 +193,11 @@ public struct JobTree: ~Copyable {
     members[i].id = id
     members[i].job = job.slot
     members[i].footprint = 0
+    let next = jobs[job.slot].firstMember
+    members[i].nextInJob = next
+    members[i].prevInJob = -1
+    if next >= 0 { members[next].prevInJob = i }
+    jobs[job.slot].firstMember = i
     _ = walk(job.slot) {
       jobs[$0].usage.processes += 1
       return true
@@ -225,13 +240,25 @@ public struct JobTree: ~Copyable {
       jobs[$0].usage.processes -= 1
       return true
     }
+    let previous = members[process.slot].prevInJob
+    let next = members[process.slot].nextInJob
+    if previous >= 0 { members[previous].nextInJob = next } else { jobs[m.job].firstMember = next }
+    if next >= 0 { members[next].prevInJob = previous }
     members[process.slot].id = 0
+    members[process.slot].nextInJob = -1
+    members[process.slot].prevInJob = -1
     return true
   }
   public func remove(_ job: JobKey) -> Bool {
-    guard valid(job), job != root, jobs[job.slot].usage.processes == 0
+    guard valid(job), job != root, jobs[job.slot].usage.processes == 0,
+      jobs[job.slot].firstChild == -1
     else { return false }
-    for i in jobs.indices where jobs[i].id != 0 && jobs[i].parent == job.slot { return false }
+    if let parent = jobs[job.slot].parent {
+      let previous = jobs[job.slot].prevSibling
+      let next = jobs[job.slot].nextSibling
+      if previous >= 0 { jobs[previous].nextSibling = next } else { jobs[parent].firstChild = next }
+      if next >= 0 { jobs[next].prevSibling = previous }
+    }
     let generation = jobs[job.slot].generation
     jobs[job.slot] = JobNode()
     jobs[job.slot].generation = generation
@@ -262,12 +289,33 @@ public struct JobTree: ~Copyable {
     return !alive ? .terminate : (frozen ? .frozen : .run)
   }
   /// Identify the threads' processes to kick after a subtree policy or state
-  /// change. The visitor must not sleep, reenter the tree or release objects.
+  /// change. The walk follows the intrusive child/member lists, so its cost is
+  /// the affected subtree rather than every process in the system. The visitor
+  /// must not sleep, reenter the tree or release objects.
   public func visitMembers(of job: JobKey, _ visit: (ProcessKey) -> Void) {
     guard valid(job) else { return }
-    for i in members.indices where members[i].id != 0 {
-      if !walk(members[i].job, { $0 != job.slot }) {
-        visit(ProcessKey(slot: i, generation: members[i].generation, id: members[i].id))
+    var node = job.slot
+    while true {
+      var member = jobs[node].firstMember
+      while member >= 0 {
+        visit(
+          ProcessKey(
+            slot: member, generation: members[member].generation, id: members[member].id))
+        member = members[member].nextInJob
+      }
+      if jobs[node].firstChild >= 0 {
+        node = jobs[node].firstChild
+        continue
+      }
+      while true {
+        if node == job.slot { return }
+        guard let parent = jobs[node].parent else { return }
+        let sibling = jobs[node].nextSibling
+        if sibling >= 0 {
+          node = sibling
+          break
+        }
+        node = parent
       }
     }
   }
