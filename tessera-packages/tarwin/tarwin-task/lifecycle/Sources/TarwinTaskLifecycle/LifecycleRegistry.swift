@@ -45,6 +45,11 @@ public struct LifecycleProcessRecord: IntrusiveTreeNode {
   /// kernel-memory term added by this composition (Tarwin §13.13).
   var memoryFootprint: UInt64 = 0
   var externalFootprint: UInt64 = 0
+  /// The exact preallocated thread-slot and handle-cell backing storage of
+  /// this process. The job tree charges it at process attachment; lifecycle
+  /// carries the same immutable term in every footprint publication so
+  /// pressure victim selection and job accounting never diverge.
+  var backingFootprint: UInt64 = 0
   /// The memory-manager slot the first footprint report proved for this
   /// address space. Later reports from another slot are ignored as stale.
   var memorySlot = -1
@@ -240,6 +245,16 @@ public struct TaskLifecycleRegistry<Lock: KernelSleepLockBackend>: ~Copyable, @u
     }
   }
 
+  /// Fixed process registration memory plus the exact backing arrays one
+  /// image supplied at creation. Saturation mirrors the footprint total:
+  /// memory at the representable ceiling remains there rather than wrapping
+  /// small again.
+  @_semantics("tarwin.context.any")
+  private static func kernelMemory(backingFootprint: UInt64) -> UInt64 {
+    let total = occupiedProcessMemory.addingReportingOverflow(backingFootprint)
+    return total.overflow ? .max : total.partialValue
+  }
+
   /// `memory`, `pressure`, `records` and the node buffers are pinned for
   /// the kernel's life; the buffers are initialized empty, have equal counts
   /// and are used by nothing else. `addressNodes` keys a live address space
@@ -327,6 +342,7 @@ public struct TaskLifecycleRegistry<Lock: KernelSleepLockBackend>: ~Copyable, @u
     unsafe records[slot].footprint = 0
     unsafe records[slot].memoryFootprint = 0
     unsafe records[slot].externalFootprint = 0
+    unsafe records[slot].backingFootprint = 0
     unsafe records[slot].memorySlot = -1
     unsafe records[slot].standing = nil
     unsafe records[slot].standingQueued = standingQueued
@@ -350,7 +366,7 @@ public struct TaskLifecycleRegistry<Lock: KernelSleepLockBackend>: ~Copyable, @u
   @_semantics("tarwin.context.sleepable")
   public mutating func admit(
     koid: UInt64, process: UnsafeMutablePointer<ProcessCallState>, map: UInt64?,
-    standing: ProcessStanding, memoryFootprint: UInt64
+    standing: ProcessStanding, memoryFootprint: UInt64, backingFootprint: UInt64
   ) -> Result<LifecycleProcessToken, LifecycleAdmissionFailure> {
     guard koid != 0 else { return .failure(.invalidArgument) }
     gate.lock()
@@ -375,10 +391,12 @@ public struct TaskLifecycleRegistry<Lock: KernelSleepLockBackend>: ~Copyable, @u
     unsafe records[slot].memoryReleaseQueued = false
     unsafe records[slot].pressureRetired = false
     let initialFootprint = Self.footprintTotal(
-      memory: memoryFootprint, external: 0, kernel: Self.occupiedProcessMemory)
+      memory: memoryFootprint, external: 0,
+      kernel: Self.kernelMemory(backingFootprint: backingFootprint))
     unsafe records[slot].footprint = initialFootprint
     unsafe records[slot].memoryFootprint = memoryFootprint
     unsafe records[slot].externalFootprint = 0
+    unsafe records[slot].backingFootprint = backingFootprint
     unsafe records[slot].memorySlot = -1
     unsafe records[slot].standing = standing
     guard index.insert(slot) else {
@@ -567,27 +585,31 @@ public struct TaskLifecycleRegistry<Lock: KernelSleepLockBackend>: ~Copyable, @u
     gate.unlock()
     if alreadyAdmitted { return .failure(.duplicate) }
 
-    // The image's memory and the fixed lifecycle registration that will
-    // track it already have a cost before admission. Charge both at the same
-    // creation edge, not whenever the first memory report happens to arrive;
-    // until the process can escape, failure of that accounting is failure of
-    // admission itself.
+    // The image's memory, the fixed lifecycle registration that will track
+    // it and the process's preallocated thread/handle backing all have a cost
+    // before admission. The backing term is immutable object membership state
+    // carried by the process key, so this edge needs no side table or scan of
+    // task-space storage to recover the image's exact widths.
+    let backingFootprint = unsafe process.pointee.member.fixedFootprint
     let initialTotal = Self.footprintTotal(
-      memory: memoryFootprint, external: 0, kernel: Self.occupiedProcessMemory)
+      memory: memoryFootprint, external: 0,
+      kernel: Self.kernelMemory(backingFootprint: backingFootprint))
     if initialTotal != 0 {
       let charged = unsafe tasks.pointee.setFootprint(of: process, to: initialTotal)
       guard charged else { return .failure(.jobMemoryLimit) }
     }
     let admission = unsafe admit(
       koid: process.pointee.koid, process: process, map: map,
-      standing: standing, memoryFootprint: memoryFootprint)
+      standing: standing, memoryFootprint: memoryFootprint,
+      backingFootprint: backingFootprint)
     if case .failure(let failure) = admission, failure != .duplicate, initialTotal != 0 {
-      // Admission failure leaves the never-published process with no memory
-      // charge, except for a duplicate race: that record owns this same
-      // idempotent charge and must keep it. Shrinking cannot be refused for
-      // job state or ceiling width, and the caller's required teardown
-      // detaches the zeroed member exactly.
-      _ = unsafe tasks.pointee.setFootprint(of: process, to: 0)
+      // Admission failure rolls back only the image and registration terms.
+      // The backing arrays still exist while the never-published process
+      // awaits its required teardown, so the member cannot shrink below the
+      // immutable charge the tree admitted; teardown's detach reverses that
+      // term exactly once. A duplicate race owns the whole idempotent charge
+      // and must keep it.
+      _ = unsafe tasks.pointee.setFootprint(of: process, to: backingFootprint)
     }
     return admission
   }
@@ -846,8 +868,10 @@ public struct TaskLifecycleRegistry<Lock: KernelSleepLockBackend>: ~Copyable, @u
     if slotMatched { unsafe records[slot].memoryFootprint = bytes }
     let memoryBytes = unsafe records[slot].memoryFootprint
     let externalBytes = unsafe records[slot].externalFootprint
+    let backingBytes = unsafe records[slot].backingFootprint
     let total = Self.footprintTotal(
-      memory: memoryBytes, external: externalBytes, kernel: Self.occupiedProcessMemory)
+      memory: memoryBytes, external: externalBytes,
+      kernel: Self.kernelMemory(backingFootprint: backingBytes))
     unsafe records[slot].footprint = total
     let koid = unsafe records[slot].koid
     let pressureToken = unsafe records[slot].pressure
@@ -890,8 +914,10 @@ public struct TaskLifecycleRegistry<Lock: KernelSleepLockBackend>: ~Copyable, @u
     let slot = token.slot
     unsafe records[slot].externalFootprint = bytes
     let memoryBytes = unsafe records[slot].memoryFootprint
+    let backingBytes = unsafe records[slot].backingFootprint
     let total = Self.footprintTotal(
-      memory: memoryBytes, external: bytes, kernel: Self.occupiedProcessMemory)
+      memory: memoryBytes, external: bytes,
+      kernel: Self.kernelMemory(backingFootprint: backingBytes))
     unsafe records[slot].footprint = total
     let koid = unsafe records[slot].koid
     let pressureToken = unsafe records[slot].pressure

@@ -173,6 +173,34 @@ final class JobTreeTests: XCTestCase {
     }
   }
 
+  func testFixedProcessBackingIsChargedAtomicallyAndReleasedAtDetach() {
+    graph { tree, ids in
+      let fixed = UInt64(128)
+      let memberBytes = UInt64(MemoryLayout<JobMember>.stride)
+      var narrow = ceiling
+      narrow.footprint = fixed + memberBytes
+      XCTAssertTrue(tree.tighten(tree.root, to: narrow))
+
+      let first = tree.attach(
+        header(ids, tree.root, TarwinKind.process), to: tree.root, fixedFootprint: fixed)
+      XCTAssertEqual(first?.fixedFootprint, fixed)
+      XCTAssertEqual(tree.usage(tree.root)?.footprint, fixed)
+      XCTAssertEqual(tree.usage(tree.root)?.kernelMemory, memberBytes)
+
+      // One more member plus even one more byte of immutable backing cannot
+      // fit: population, backing and registry memory share one atomic ceiling.
+      XCTAssertNil(
+        tree.attach(
+          header(ids, tree.root, TarwinKind.process), to: tree.root, fixedFootprint: 1))
+      XCTAssertFalse(tree.resizeFootprint(first!, to: fixed - 1))
+      XCTAssertTrue(tree.resizeFootprint(first!, to: fixed))
+
+      XCTAssertTrue(tree.detach(first!))
+      XCTAssertEqual(tree.usage(tree.root)?.footprint, 0)
+      XCTAssertEqual(tree.usage(tree.root)?.kernelMemory, 0)
+    }
+  }
+
   func testInheritedCeilingsAndDenialsSurviveIndependentChildChanges() {
     graph { tree, ids in
       var lower = ceiling

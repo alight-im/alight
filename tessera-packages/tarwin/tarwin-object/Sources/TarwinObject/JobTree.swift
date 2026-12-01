@@ -107,6 +107,11 @@ public struct ProcessKey: Equatable {
   fileprivate let slot: Int
   fileprivate let generation: UInt64
   public let id: UInt64
+  /// Kernel memory that exists for the process from its creation edge until
+  /// teardown, before any memory-manager or external-owner footprint report.
+  /// It is part of the member's total footprint and can never be resized
+  /// away while the process exists.
+  public let fixedFootprint: UInt64
   /// The process's position in the tree's member storage, below the count
   /// the tree was given; it names another process once this one is detached.
   public var index: Int { @_semantics("tarwin.context.any") get { slot } }
@@ -184,6 +189,10 @@ public struct JobNode {
 public struct JobMember {
   fileprivate var generation: UInt64 = 0
   fileprivate var id: UInt64 = 0, job = 0, footprint: UInt64 = 0
+  /// The immutable creation-time portion of `footprint` (per-process backing
+  /// storage), retained until the same detach that releases the variable
+  /// memory-manager and external-owner terms.
+  fileprivate var fixedFootprint: UInt64 = 0
   fileprivate var nextInJob = -1, prevInJob = -1
   fileprivate var nextFree = -1
   fileprivate var indexLeft = -1, indexRight = -1, indexParent = -1
@@ -702,26 +711,45 @@ public struct JobTree: ~Copyable {
     jobs[job.slot].limits = limits
     return true
   }
+  /// Attach a process object, atomically admitting its population, the
+  /// occupied member-registry slot and the immutable per-process backing
+  /// memory named by `fixedFootprint`. That fixed term is part of the
+  /// process's total footprint until detach; callers resizing the footprint
+  /// continue to include it in the total they publish.
   @_semantics("tarwin.context.any")
-  public func attach(_ header: borrowing ObjectHeader, to job: JobKey) -> ProcessKey? {
+  public func attach(
+    _ header: borrowing ObjectHeader, to job: JobKey, fixedFootprint: UInt64 = 0
+  ) -> ProcessKey? {
     let id = header.koid
     guard valid(job), header.kind == TarwinKind.process, header.ownerJob == job.id,
       memberIndexFind(id) == nil,
       walk(
         job.slot,
-        {
-          !jobs[$0].killed && jobs[$0].limits!.denials & 1 == 0
-            && jobs[$0].usage.processes < jobs[$0].limits!.processes
-        }), chargeKernelMemory(job, bytes: Self.occupiedMemberMemory)
+        { slot in
+          guard !jobs[slot].killed, jobs[slot].limits!.denials & 1 == 0,
+            jobs[slot].usage.processes < jobs[slot].limits!.processes
+          else { return false }
+          let limit = jobs[slot].limits!.footprint
+          // Admit the immutable process backing and the occupied member slot
+          // in the same ancestor walk as population. Fixed backing is process
+          // footprint, while the registry slot is kernel memory; together they
+          // consume one ceiling atomically, with no partially charged edge to
+          // roll back if fixed capacity is exhausted afterwards.
+          guard fixedFootprint <= limit else { return false }
+          let afterFixed = limit - fixedFootprint
+          guard jobs[slot].usage.footprint <= afterFixed else { return false }
+          let afterFootprint = afterFixed - jobs[slot].usage.footprint
+          guard Self.occupiedMemberMemory <= afterFootprint else { return false }
+          return jobs[slot].usage.kernelMemory
+            <= afterFootprint - Self.occupiedMemberMemory
+        })
     else { return nil }
-    guard let i = takeFreeMember() else {
-      _ = unchargeKernelMemory(job, bytes: Self.occupiedMemberMemory)
-      return nil
-    }
+    guard let i = takeFreeMember() else { return nil }
     members[i].generation += 1
     members[i].id = id
     members[i].job = job.slot
-    members[i].footprint = 0
+    members[i].footprint = fixedFootprint
+    members[i].fixedFootprint = fixedFootprint
     let next = jobs[job.slot].firstMember
     members[i].nextInJob = next
     members[i].prevInJob = -1
@@ -731,13 +759,16 @@ public struct JobTree: ~Copyable {
     memberIndexInsert(i, id: id)
     _ = walk(job.slot) {
       jobs[$0].usage.processes += 1
+      jobs[$0].usage.kernelMemory += Self.occupiedMemberMemory
+      jobs[$0].usage.footprint += fixedFootprint
       return true
     }
-    return ProcessKey(slot: i, generation: members[i].generation, id: id)
+    return ProcessKey(
+      slot: i, generation: members[i].generation, id: id, fixedFootprint: fixedFootprint)
   }
   @_semantics("tarwin.context.any")
   public func resizeFootprint(_ process: ProcessKey, to amount: UInt64) -> Bool {
-    guard valid(process) else { return false }
+    guard valid(process), amount >= members[process.slot].fixedFootprint else { return false }
     let old = members[process.slot].footprint
     let job = members[process.slot].job
     if amount > old {
@@ -875,6 +906,7 @@ public struct JobTree: ~Copyable {
     memberIndexRemove(process.slot)
     members[process.slot].id = 0
     members[process.slot].footprint = 0
+    members[process.slot].fixedFootprint = 0
     members[process.slot].nextInJob = -1
     members[process.slot].prevInJob = -1
     retireMember(process.slot)
@@ -1065,7 +1097,8 @@ public struct JobTree: ~Copyable {
       while member >= 0 {
         visit(
           ProcessKey(
-            slot: member, generation: members[member].generation, id: members[member].id))
+            slot: member, generation: members[member].generation, id: members[member].id,
+            fixedFootprint: members[member].fixedFootprint))
         member = members[member].nextInJob
       }
       if jobs[node].firstChild >= 0 {
