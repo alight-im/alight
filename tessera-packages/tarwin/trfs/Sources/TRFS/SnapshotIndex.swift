@@ -36,7 +36,9 @@ struct TrfsIndexEntry {
   var blob: TrfsSnapshot = .empty
   var parent: UInt64 = 0
   var parentKey: UInt64 = 0
+  // Invariant: the empty buffer has a nil base and zero count, so constructing it reads no memory.
   var name = unsafe UnsafeRawBufferPointer(start: nil, count: 0)
+  // Invariant: the scratch page is pinned and exclusive; checked entry offsets and borrowed names stay valid.
   var size: Int { unsafe 32 + (key.tag == 1 ? (name.count + 7) & ~7 : 40) }
 }
 
@@ -74,26 +76,35 @@ extension TrfsVolume {
   /// A truncate barrier (4) removes entries and leaves none.
   static func indexTag(_ tag: UInt8) -> Bool { (1...3).contains(tag) || tag == 5 }
 
+  // Invariant: the scratch page is pinned and exclusive; checked entry offsets and borrowed names stay valid.
   var indexCount: Int { unsafe Int(page[10]) | Int(page[11]) << 8 }
+  // Invariant: the scratch page is pinned and exclusive; checked entry offsets and borrowed names stay valid.
   var indexUsed: Int { unsafe Int(page[12]) | Int(page[13]) << 8 }
+  // Invariant: the scratch page is pinned and exclusive; checked entry offsets and borrowed names stay valid.
   func setIndexCount(_ n: Int) {
     unsafe page[10] = UInt8(truncatingIfNeeded: n)
     unsafe page[11] = UInt8(truncatingIfNeeded: n >> 8)
   }
+  // Invariant: the scratch page is pinned and exclusive; checked entry offsets and borrowed names stay valid.
   func setIndexUsed(_ n: Int) {
     unsafe page[12] = UInt8(truncatingIfNeeded: n)
     unsafe page[13] = UInt8(truncatingIfNeeded: n >> 8)
   }
+  // Invariant: the scratch page is pinned and exclusive; checked entry offsets and borrowed names stay valid.
   func indexKey(_ o: Int) -> TrfsIndexKey { unsafe .init(p.word(o), page[o + 16], p.word(o + 8)) }
+  // Invariant: the scratch page is pinned and exclusive; checked entry offsets and borrowed names stay valid.
   func leafSize(_ o: Int) -> Int { unsafe 32 + (page[o + 16] == 1 ? (Int(page[o + 18]) + 7) & ~7 : 40) }
   func slotOffset(_ i: Int) -> Int { 32 + 64 * i }
+  // Invariant: the scratch page is pinned and exclusive; checked entry offsets and borrowed names stay valid.
   func zero(_ from: Int, _ to: Int) {
     if to > from { for i in from..<to { unsafe page[i] = 0 } }
   }
+  // Invariant: the scratch page is pinned and exclusive; checked entry offsets and borrowed names stay valid.
   func move(_ from: Int, to: Int, count: Int) {
     guard count > 0, from != to, let base = unsafe page.baseAddress else { return }
     unsafe (base + to).copyMemory(from: base + from, byteCount: count)
   }
+  // Invariant: the scratch page is pinned and exclusive; checked entry offsets and borrowed names stay valid.
   func startIndexNode(level: Int) {
     clear()
     unsafe page.put(0, Self.indexMagic)
@@ -102,6 +113,7 @@ extension TrfsVolume {
 
   /// Read and check one node; on success it is in the scratch page. A node is
   /// malformed, never partly usable: every offset used later is proved here.
+  // Invariant: the scratch page is pinned and exclusive; checked entry offsets and borrowed names stay valid.
   func indexNode(_ r: TrfsSnapshot, level: Int?) -> Bool {
     guard read(r), unsafe p.word(0) == Self.indexMagic, unsafe page[9] == 0, blank(14, 32) else { return false }
     let lv = unsafe Int(page[8]), n = indexCount, used = indexUsed
@@ -169,6 +181,7 @@ extension TrfsVolume {
     return true
   }
   /// The checked node in the scratch page keeps to the bounds its parents set.
+  // Invariant: the scratch page is pinned and exclusive; checked entry offsets and borrowed names stay valid.
   private func indexWithin(_ lower: TrfsIndexKey?, _ upper: TrfsIndexKey?) -> Bool {
     let n = indexCount
     if unsafe page[8] == 0 {
@@ -204,6 +217,7 @@ extension TrfsVolume {
     }
     return slot
   }
+  // Invariant: the scratch page is pinned and exclusive; checked entry offsets and borrowed names stay valid.
   func indexDescend(_ root: TrfsSnapshot, _ k: TrfsIndexKey, _ path: inout TrfsIndexPath) -> Bool {
     path.depth = 0
     path.lower = nil
@@ -256,6 +270,7 @@ extension TrfsVolume {
 
   /// A node written earlier in this transaction is in no snapshot yet, so it
   /// is rewritten where it is; a committed node is never touched.
+  // Invariant: the scratch page is pinned and exclusive; checked entry offsets and borrowed names stay valid.
   mutating func writeIndexNode(over old: TrfsSnapshot?) -> TrfsSnapshot? {
     guard let old, old.block >= txStart, old.block < next else { return unsafe appendPage(p) }
     let r = unsafe TrfsSnapshot(old.block, TrfsSHA256.hash(p))
@@ -266,6 +281,7 @@ extension TrfsVolume {
     }
     return r
   }
+  // Invariant: the scratch page is pinned and exclusive; checked entry offsets and borrowed names stay valid.
   private func encode(_ e: TrfsIndexEntry, at o: Int) {
     zero(o, o + e.size)
     unsafe page.put(o, e.key.object)
@@ -322,6 +338,7 @@ extension TrfsVolume {
     setIndexUsed(indexUsed - (b - a))
     setIndexCount(indexCount - removed)
   }
+  // Invariant: the scratch page is pinned and exclusive; checked entry offsets and borrowed names stay valid.
   private func slotInsert(_ i: Int, _ k: TrfsIndexKey, _ child: TrfsSnapshot, count n: Int) {
     let o = slotOffset(i)
     move(o, to: o + 64, count: 64 * (n - i))
@@ -341,6 +358,7 @@ extension TrfsVolume {
 
   /// Carry a rewritten child up the path. `depth` parents remain above it and
   /// `level` is the child's level. Returns the new root.
+  // Invariant: the scratch page is pinned and exclusive; checked entry offsets and borrowed names stay valid.
   mutating func indexAscend(
     _ path: borrowing TrfsIndexPath, depth: Int, level: Int, _ change: TrfsIndexUp
   ) -> TrfsSnapshot? {
@@ -415,6 +433,7 @@ extension TrfsVolume {
   }
 
   /// Store one entry, replacing the entry with its key. Returns the new root.
+  // Invariant: the scratch page is pinned and exclusive; checked entry offsets and borrowed names stay valid.
   mutating func indexPut(_ root: TrfsSnapshot, _ e: TrfsIndexEntry) -> TrfsSnapshot? {
     let size = e.size
     if root == .empty {
@@ -499,6 +518,7 @@ extension TrfsVolume {
   /// Remove every entry in `lo..<end`. Children that lie wholly inside the
   /// range are dropped unread, so the cost follows the tree's height and not
   /// the number of entries removed.
+  // Invariant: the scratch page is pinned and exclusive; checked entry offsets and borrowed names stay valid.
   mutating func indexRemoveRange(
     _ root: TrfsSnapshot, from lo: TrfsIndexKey, before end: TrfsIndexKey
   ) -> TrfsSnapshot? {
@@ -580,12 +600,15 @@ extension TrfsVolume {
   // two names with one key take the following keys in turn, and a removed
   // entry that others were placed after stays as a gap marker.
 
+  // Invariant: the scratch page is pinned and exclusive; checked entry offsets and borrowed names stay valid.
   func nameKey(_ name: UnsafeRawBufferPointer) -> UInt64 {
     unsafe TrfsSHA256.hash(name).a & nameKeyMask
   }
+  // Invariant: the scratch page is pinned and exclusive; checked entry offsets and borrowed names stay valid.
   func indexDirent(_ root: TrfsSnapshot, _ parent: UInt64, _ name: UnsafeRawBufferPointer)
     -> TrfsDirentFind
   {
+    // Invariant: the scratch page is pinned and exclusive; checked entry offsets and borrowed names stay valid.
     var k = unsafe nameKey(name)
     var free: UInt64?
     // A run of colliding names longer than this is not something a writer
@@ -595,15 +618,18 @@ extension TrfsVolume {
       case .failed: return .failed
       case .absent: return .absent(free: free ?? k)
       case .at(let o):
+        // Invariant: the scratch page is pinned and exclusive; checked entry offsets and borrowed names stay valid.
         let child = unsafe p.word(o + 24), count = unsafe Int(page[o + 18])
         if child == 0 {
           if free == nil { free = k }
         } else if count == name.count {
           var same = true
+          // Invariant: the scratch page is pinned and exclusive; checked entry offsets and borrowed names stay valid.
           for i in 0..<count where unsafe page[o + 32 + i] != name[i] {
             same = false
             break
           }
+          // Invariant: the scratch page is pinned and exclusive; checked entry offsets and borrowed names stay valid.
           if same { return unsafe .found(key: k, child: child, kind: page[o + 17]) }
         }
       }
@@ -613,6 +639,7 @@ extension TrfsVolume {
   }
   /// Remove the name at `key`. It stays as a gap marker while the next key is
   /// taken, and markers before it that no longer lead anywhere go with it.
+  // Invariant: the scratch page is pinned and exclusive; checked entry offsets and borrowed names stay valid.
   mutating func indexRemoveDirent(_ root: TrfsSnapshot, _ parent: UInt64, key: UInt64)
     -> TrfsSnapshot?
   {

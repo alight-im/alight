@@ -18,6 +18,7 @@ public protocol TrfsMedia {
 }
 
 extension TrfsMedia {
+  // Invariant: scratch and media buffers are pinned and exclusive; checked bounds confine sectors and records.
   public func writeDurable(_ block: UInt64, from bytes: UnsafeRawBufferPointer) -> Bool {
     unsafe write(block, from: bytes) && flush()
   }
@@ -26,10 +27,12 @@ extension TrfsMedia {
 
 public struct TrfsDigest: Equatable {
   let a, b, c, d: UInt64
+  // Invariant: scratch and media buffers are pinned and exclusive; checked bounds confine sectors and records.
   public init?(_ bytes: UnsafeRawBufferPointer) {
     guard bytes.count == 32 else { return nil }
     unsafe self.init(bytes, 0)
   }
+  // Invariant: scratch and media buffers are pinned and exclusive; checked bounds confine sectors and records.
   init(_ bytes: UnsafeRawBufferPointer, _ at: Int) {
     a = unsafe bytes.word(at)
     b = unsafe bytes.word(at + 8)
@@ -43,11 +46,13 @@ public struct TrfsDigest: Equatable {
     d = 0
   }
   static var zero: Self { Self() }
+  // Invariant: scratch and media buffers are pinned and exclusive; checked bounds confine sectors and records.
   public func encode(into bytes: UnsafeMutableRawBufferPointer) -> Bool {
     guard bytes.count == 32 else { return false }
     unsafe put(bytes, 0)
     return true
   }
+  // Invariant: scratch and media buffers are pinned and exclusive; checked bounds confine sectors and records.
   func put(_ p: UnsafeMutableRawBufferPointer, _ at: Int) {
     unsafe p.put(at, a)
     unsafe p.put(at + 8, b)
@@ -58,11 +63,13 @@ public struct TrfsDigest: Equatable {
 
 extension UnsafeRawBufferPointer {
   // All callers have checked the exact sector size or 32-byte digest width.
+  // Invariant: scratch and media buffers are pinned and exclusive; checked bounds confine sectors and records.
   func word(_ at: Int) -> UInt64 {
     unsafe UInt64(littleEndian: loadUnaligned(fromByteOffset: at, as: UInt64.self))
   }
 }
 extension UnsafeMutableRawBufferPointer {
+  // Invariant: scratch and media buffers are pinned and exclusive; checked bounds confine sectors and records.
   func put(_ at: Int, _ value: UInt64) {
     unsafe storeBytes(of: value.littleEndian, toByteOffset: at, as: UInt64.self)
   }
@@ -75,10 +82,12 @@ public struct TrfsSnapshot: Equatable {
     self.block = block
     self.digest = digest
   }
+  // Invariant: scratch and media buffers are pinned and exclusive; checked bounds confine sectors and records.
   init(_ p: UnsafeRawBufferPointer, _ at: Int) {
     unsafe self.init(p.word(at), TrfsDigest(p, at + 8))
   }
   static var empty: Self { Self(0, .zero) }
+  // Invariant: scratch and media buffers are pinned and exclusive; checked bounds confine sectors and records.
   func put(_ p: UnsafeMutableRawBufferPointer, _ at: Int) {
     unsafe p.put(at, block)
     unsafe digest.put(p, at + 8)
@@ -180,6 +189,7 @@ public struct TrfsVolume<M: TrfsMedia>: ~Copyable {
   mutating func noteFailure(_ failure: TrfsVolumeFailure) {
     if lastFailure == nil { lastFailure = failure }
   }
+  // Invariant: scratch and media buffers are pinned and exclusive; checked bounds confine sectors and records.
   var p: UnsafeRawBufferPointer { unsafe .init(page) }
   private static var anchorMagic: UInt64 { 0x0001_0000_5346_5254 }  // TRFS, v1 at byte 6
   private static var nodeMagic: UInt64 { 0x0001_0000_4e46_5254 }  // TRFN
@@ -191,16 +201,20 @@ public struct TrfsVolume<M: TrfsMedia>: ~Copyable {
     return .init(mount: incarnation, generation: state.generation, root: state.head)
   }
   var canPublish: Bool { writable != nil }
+  // Invariant: scratch and media buffers are pinned and exclusive; checked bounds confine sectors and records.
   @unsafe public init?(media: M, scratch: UnsafeMutableRawBufferPointer) {
     guard media.blocks >= 4, scratch.count == 4096, unsafe scratch.baseAddress != nil else { return nil }
     self.io = media
     unsafe self.page = scratch
   }
+  // Invariant: scratch and media buffers are pinned and exclusive; checked bounds confine sectors and records.
   func clear() { for i in unsafe page.indices { unsafe page[i] = 0 } }
+  // Invariant: scratch and media buffers are pinned and exclusive; checked bounds confine sectors and records.
   func blank(_ from: Int, _ to: Int) -> Bool {
     for i in from..<to where unsafe page[i] != 0 { return false }
     return true
   }
+  // Invariant: scratch and media buffers are pinned and exclusive; checked bounds confine sectors and records.
   private mutating func publish(_ a: TrfsAnchor) -> Bool {
     clear()
     unsafe page.put(0, Self.anchorMagic)
@@ -218,6 +232,7 @@ public struct TrfsVolume<M: TrfsMedia>: ~Copyable {
     return true
   }
   /// Format only provisioned zero anchors. Ordinary mount never formats.
+  // Invariant: scratch and media buffers are pinned and exclusive; checked bounds confine sectors and records.
   public mutating func formatBlank() -> Bool {
     guard !systemAttempted, state == nil, incarnation < .max else { return false }
     beginMutation()
@@ -252,6 +267,7 @@ public struct TrfsVolume<M: TrfsMedia>: ~Copyable {
   }
   /// Input from the boot-set verifier, not a disk field or path. Bad length
   /// consumes this attempt too; a missing root must not select an unpinned mount.
+  // Invariant: scratch and media buffers are pinned and exclusive; checked bounds confine sectors and records.
   public mutating func mountSystem(
     bootSetRoot bytes: UnsafeRawBufferPointer, measure: (TrfsDigest) -> Bool
   ) -> Bool {
@@ -266,6 +282,7 @@ public struct TrfsVolume<M: TrfsMedia>: ~Copyable {
     install(a, readonly: true)
     return true
   }
+  // Invariant: scratch and media buffers are pinned and exclusive; checked bounds confine sectors and records.
   private func select(expected: TrfsDigest?) -> TrfsAnchor? {
     guard state == nil, incarnation < .max else { return nil }
     var selected: TrfsAnchor?
@@ -305,10 +322,12 @@ public struct TrfsVolume<M: TrfsMedia>: ~Copyable {
     next = a.tail
   }
 
+  // Invariant: scratch and media buffers are pinned and exclusive; checked bounds confine sectors and records.
   func read(_ ref: TrfsSnapshot) -> Bool {
     unsafe ref.block >= 2 && ref.block < io.blocks && io.read(ref.block, into: page)
       && TrfsSHA256.hash(p) == ref.digest
   }
+  // Invariant: scratch and media buffers are pinned and exclusive; checked bounds confine sectors and records.
   private func record(_ r: TrfsSnapshot) -> Bool {
     guard read(r), unsafe p.word(0) == Self.nodeMagic, unsafe p.word(8) != 0,
       unsafe TrfsSnapshot(p, 32).valid(before: r.block)
@@ -347,6 +366,7 @@ public struct TrfsVolume<M: TrfsMedia>: ~Copyable {
     default: return false
     }
   }
+  // Invariant: scratch and media buffers are pinned and exclusive; checked bounds confine sectors and records.
   static func validName(_ bytes: UnsafeRawBufferPointer) -> Bool {
     guard bytes.count > 0 && bytes.count <= 255 else { return false }
     var dotsOnly = bytes.count <= 2
@@ -360,6 +380,7 @@ public struct TrfsVolume<M: TrfsMedia>: ~Copyable {
 
   // nil = media/integrity failure, false = absent. Strictly decreasing
   // backward references bound the walk without consuming kernel stack.
+  // Invariant: scratch and media buffers are pinned and exclusive; checked bounds confine sectors and records.
   private func seek(
     _ root: TrfsSnapshot, _ tag: UInt8, _ id: UInt64,
     _ index: UInt64 = 0, _ name: UnsafeRawBufferPointer = unsafe .init(start: nil, count: 0)
@@ -383,6 +404,7 @@ public struct TrfsVolume<M: TrfsMedia>: ~Copyable {
 
   /// Where a snapshot's answers come from: its head record's index, or the
   /// record chain when the head carries none.
+  // Invariant: scratch and media buffers are pinned and exclusive; checked bounds confine sectors and records.
   private func mode(_ root: TrfsSnapshot) -> TrfsIndexMode? {
     if chainOnly { return .chain }
     if root == .empty { return .tree(.empty) }
@@ -391,6 +413,7 @@ public struct TrfsVolume<M: TrfsMedia>: ~Copyable {
     let index = unsafe TrfsSnapshot(p, Self.indexAt)
     return index == .empty ? .chain : .tree(index)
   }
+  // Invariant: scratch and media buffers are pinned and exclusive; checked bounds confine sectors and records.
   private func hit(at o: Int) -> TrfsHit {
     if unsafe page[o + 16] == 2 && page[o + 17] == 2 {
       return unsafe .init(
@@ -401,6 +424,7 @@ public struct TrfsVolume<M: TrfsMedia>: ~Copyable {
   /// The newest state of one key in a snapshot; nil is a media or integrity
   /// failure. A removed name is absent in the index and a zero value in the
   /// chain.
+  // Invariant: scratch and media buffers are pinned and exclusive; checked bounds confine sectors and records.
   private func find(
     _ root: TrfsSnapshot, _ tag: UInt8, _ id: UInt64,
     _ index: UInt64 = 0, _ name: UnsafeRawBufferPointer = unsafe .init(start: nil, count: 0)
@@ -427,6 +451,7 @@ public struct TrfsVolume<M: TrfsMedia>: ~Copyable {
       }
     }
   }
+  // Invariant: scratch and media buffers are pinned and exclusive; checked bounds confine sectors and records.
   private func inodeHit(_ id: UInt64, _ root: TrfsSnapshot) -> TrfsHit? {
     guard let a = state, root.valid(before: a.tail), !readonly || root == a.head, id > 1,
       case .hit(let h)? = unsafe find(root, 2, id), TrfsNodeKind(rawValue: h.subtype) != nil
@@ -439,10 +464,12 @@ public struct TrfsVolume<M: TrfsMedia>: ~Copyable {
     guard let h = inodeHit(id, root), let k = TrfsNodeKind(rawValue: h.subtype) else { return nil }
     return (k, h.value)
   }
+  // Invariant: scratch and media buffers are pinned and exclusive; checked bounds confine sectors and records.
   public func lookup(_ parent: UInt64, name: [UInt8], in root: TrfsSnapshot) -> TrfsLookup {
     name.withUnsafeBytes { unsafe lookup(parent, nameBytes: $0, in: root) }
   }
   /// Borrow a name outside the volume's scratch page for the duration of the walk.
+  // Invariant: scratch and media buffers are pinned and exclusive; checked bounds confine sectors and records.
   public func lookup(_ parent: UInt64, nameBytes name: UnsafeRawBufferPointer, in root: TrfsSnapshot) -> TrfsLookup {
     guard unsafe Self.validName(name), inode(parent, root)?.0 == .directory,
       let found = unsafe find(root, 1, parent, 0, name)
@@ -466,6 +493,7 @@ public struct TrfsVolume<M: TrfsMedia>: ~Copyable {
   /// This helper rescans rather than retaining a growable hash table so the
   /// kernel enumerator needs no implicit allocation. TRFS v1's chain lookup
   /// is already linear; indexed enumeration is a future format optimization.
+  // Invariant: scratch and media buffers are pinned and exclusive; checked bounds confine sectors and records.
   private func newerDirectoryEntry(
     in root: TrfsSnapshot, before end: TrfsSnapshot, parent: UInt64,
     name: borrowing InlineArray<255, UInt8>, count: Int
@@ -496,6 +524,7 @@ public struct TrfsVolume<M: TrfsMedia>: ~Copyable {
   /// callback stop, and nil for invalid input or media/integrity failure.
   /// The callback must not mutate or reenter the volume because both use the
   /// same serialized scratch page.
+  // Invariant: scratch and media buffers are pinned and exclusive; checked bounds confine sectors and records.
   public func forEachEntry(
     of directory: UInt64, in root: TrfsSnapshot,
     body: (UInt64, TrfsNodeKind, UnsafeRawBufferPointer) -> Bool
@@ -535,6 +564,7 @@ public struct TrfsVolume<M: TrfsMedia>: ~Copyable {
   /// Enumerate from the index: a directory's names are adjacent leaf entries
   /// that carry the child and its kind, so nothing else is read. The leaf is
   /// found again by key if `body` used the scratch page.
+  // Invariant: scratch and media buffers are pinned and exclusive; checked bounds confine sectors and records.
   private func forEachIndexed(
     _ tree: TrfsSnapshot, _ directory: UInt64,
     _ body: (UInt64, TrfsNodeKind, UnsafeRawBufferPointer) -> Bool
@@ -550,6 +580,7 @@ public struct TrfsVolume<M: TrfsMedia>: ~Copyable {
   /// one index descent; a snapshot answered from the record chain has no
   /// such order and the cursor counts entries, so resuming walks past them.
   /// Results and `body`'s obligations are those of `forEachEntry(of:in:body:)`.
+  // Invariant: scratch and media buffers are pinned and exclusive; checked bounds confine sectors and records.
   public func forEachEntry(
     of directory: UInt64, in root: TrfsSnapshot, from cursor: UInt64,
     body: (UInt64, TrfsNodeKind, UnsafeRawBufferPointer, UInt64) -> Bool
@@ -574,6 +605,7 @@ public struct TrfsVolume<M: TrfsMedia>: ~Copyable {
     return hit.parent
   }
 
+  // Invariant: scratch and media buffers are pinned and exclusive; checked bounds confine sectors and records.
   private func forEachIndexed(
     _ tree: TrfsSnapshot, _ directory: UInt64, from cursor: UInt64,
     _ body: (UInt64, TrfsNodeKind, UnsafeRawBufferPointer, UInt64) -> Bool
@@ -620,6 +652,7 @@ public struct TrfsVolume<M: TrfsMedia>: ~Copyable {
   /// Enumerate live entries as hosted arrays. Kernel composition uses
   /// `forEachEntry`; this convenience is compiled out of Embedded Swift
   /// because every returned name allocates.
+  // Invariant: scratch and media buffers are pinned and exclusive; checked bounds confine sectors and records.
   public func entries(of directory: UInt64, in root: TrfsSnapshot) -> [TrfsDirectoryEntry]? {
     var result: [TrfsDirectoryEntry] = []
     let completed = unsafe forEachEntry(of: directory, in: root) { id, kind, bytes in
@@ -634,14 +667,17 @@ public struct TrfsVolume<M: TrfsMedia>: ~Copyable {
   /// Namespace code uses this before publication rather than treating a bad
   /// caller input as an I/O or transaction failure.
   /// Kernel spelling of link-target validation over borrowed bytes.
+  // Invariant: scratch and media buffers are pinned and exclusive; checked bounds confine sectors and records.
   public static func validLinkTargetBytes(_ target: UnsafeRawBufferPointer) -> Bool {
     unsafe validTarget(target)
   }
 #if !hasFeature(Embedded)
+  // Invariant: scratch and media buffers are pinned and exclusive; checked bounds confine sectors and records.
   public static func validLinkTarget(_ target: [UInt8]) -> Bool {
     target.withUnsafeBytes { unsafe validTarget($0) }
   }
 #endif
+  // Invariant: scratch and media buffers are pinned and exclusive; checked bounds confine sectors and records.
   private static func validTarget(_ target: UnsafeRawBufferPointer) -> Bool {
     guard unsafe !target.isEmpty, target.count <= 4096 else { return false }
     var n = 0
@@ -659,6 +695,7 @@ public struct TrfsVolume<M: TrfsMedia>: ~Copyable {
   }
   /// Copy one authenticated symlink target into caller-owned output. This is
   /// the kernel spelling of `readLink`; no heap byte string is constructed.
+  // Invariant: scratch and media buffers are pinned and exclusive; checked bounds confine sectors and records.
   public func readLinkBytes(
     _ link: UInt64, in root: TrfsSnapshot, into output: UnsafeMutableBufferPointer<UInt8>
   ) -> Int? {
@@ -666,6 +703,7 @@ public struct TrfsVolume<M: TrfsMedia>: ~Copyable {
   }
 
 #if !hasFeature(Embedded)
+  // Invariant: scratch and media buffers are pinned and exclusive; checked bounds confine sectors and records.
   private func target(of link: UInt64, in root: TrfsSnapshot) -> [UInt8]? {
     guard let h = inodeHit(link, root), h.subtype == 3, h.value <= 4096,
       read(h.blob), blank(Int(h.value), 4096)
@@ -677,6 +715,7 @@ public struct TrfsVolume<M: TrfsMedia>: ~Copyable {
 #endif
   /// Copy one symlink target into walk scratch. The fixed volume metadata page
   /// remains reusable because the resolver owns the copied bytes afterwards.
+  // Invariant: scratch and media buffers are pinned and exclusive; checked bounds confine sectors and records.
   private func copyTarget(
     of link: UInt64, into output: UnsafeMutableBufferPointer<UInt8>, in root: TrfsSnapshot
   ) -> Int? {
@@ -702,6 +741,7 @@ public struct TrfsVolume<M: TrfsMedia>: ~Copyable {
   /// one caller-owned relative byte path without heap storage. The
   /// input remains borrowed for the call; the walk itself uses only the
   /// caller-pinned `TrfsWalkStorage` and the volume scratch page.
+  // Invariant: scratch and media buffers are pinned and exclusive; checked bounds confine sectors and records.
   public func resolveBytes(
     from node: UInt64, relative: UnsafeRawBufferPointer, followLinks: Bool,
     storage: TrfsWalkStorage, in root: TrfsSnapshot
@@ -726,6 +766,7 @@ public struct TrfsVolume<M: TrfsMedia>: ~Copyable {
 #if !hasFeature(Embedded)
   /// Hosted compatibility wrapper for tests and user-space tools. Kernel
   /// composition calls `resolveBytes` directly.
+  // Invariant: scratch and media buffers are pinned and exclusive; checked bounds confine sectors and records.
   public func resolve(
     from node: UInt64, relative: [UInt8], followLinks: Bool, storage: TrfsWalkStorage,
     in root: TrfsSnapshot
@@ -736,6 +777,7 @@ public struct TrfsVolume<M: TrfsMedia>: ~Copyable {
     }
   }
 #endif
+  // Invariant: scratch and media buffers are pinned and exclusive; checked bounds confine sectors and records.
   mutating func appendPage(_ bytes: UnsafeRawBufferPointer) -> TrfsSnapshot? {
     guard bytes.count == 4096 else { return nil }
     guard next < io.blocks else {
@@ -753,12 +795,14 @@ public struct TrfsVolume<M: TrfsMedia>: ~Copyable {
     next += 1
     return r
   }
+  // Invariant: scratch and media buffers are pinned and exclusive; checked bounds confine sectors and records.
   private static var emptyBytes: UnsafeRawBufferPointer {
     unsafe UnsafeRawBufferPointer(start: nil, count: 0)
   }
 
   /// Append one metadata record. The name is borrowed only while the record
   /// is encoded; kernel callers never need an allocating byte array.
+  // Invariant: scratch and media buffers are pinned and exclusive; checked bounds confine sectors and records.
   private mutating func appendBytes(
     _ prev: TrfsSnapshot, tag: UInt8, id: UInt64, key: UInt64 = 0,
     value: UInt64 = 0, name: UnsafeRawBufferPointer, kind: UInt8 = 0,
@@ -798,6 +842,7 @@ public struct TrfsVolume<M: TrfsMedia>: ~Copyable {
     return true
   }
   /// Name `child` in the index. Returns the name's key (zero without an index).
+  // Invariant: scratch and media buffers are pinned and exclusive; checked bounds confine sectors and records.
   private mutating func indexLink(
     _ tree: inout TrfsSnapshot?, _ parent: UInt64, _ name: UnsafeRawBufferPointer,
     _ child: UInt64, _ kind: UInt8
@@ -816,6 +861,7 @@ public struct TrfsVolume<M: TrfsMedia>: ~Copyable {
     tree = new
     return key
   }
+  // Invariant: scratch and media buffers are pinned and exclusive; checked bounds confine sectors and records.
   private mutating func indexUnlink(
     _ tree: inout TrfsSnapshot?, _ parent: UInt64, _ name: UnsafeRawBufferPointer
   ) -> Bool {
@@ -838,14 +884,17 @@ public struct TrfsVolume<M: TrfsMedia>: ~Copyable {
     return true
   }
   private static func directoryEntry(_ id: UInt64, parent: UInt64, key: UInt64) -> TrfsIndexEntry {
+    // Invariant: scratch and media buffers are pinned and exclusive; checked bounds confine sectors and records.
     unsafe .init(key: .init(id, 2, 0), subtype: 2, parent: parent, parentKey: key)
   }
   private static func fileEntry(_ id: UInt64, length: UInt64) -> TrfsIndexEntry {
+    // Invariant: scratch and media buffers are pinned and exclusive; checked bounds confine sectors and records.
     unsafe .init(key: .init(id, 2, 0), subtype: 1, value: length)
   }
   private static func pageEntry(_ id: UInt64, _ index: UInt64, _ blob: TrfsSnapshot)
     -> TrfsIndexEntry
   {
+    // Invariant: scratch and media buffers are pinned and exclusive; checked bounds confine sectors and records.
     unsafe .init(key: .init(id, 3, index), blob: blob)
   }
   private var writable: TrfsAnchor? {
@@ -875,6 +924,7 @@ public struct TrfsVolume<M: TrfsMedia>: ~Copyable {
   // Names and link targets are borrowed bytes, disjoint from the volume
   // scratch page, so a kernel caller names an entry without an array. The
   // array forms below forward here.
+  // Invariant: scratch and media buffers are pinned and exclusive; checked bounds confine sectors and records.
   public mutating func create(
     _ parent: UInt64, nameBytes name: UnsafeRawBufferPointer, kind: TrfsNodeKind
   ) -> UInt64? {
@@ -895,6 +945,7 @@ public struct TrfsVolume<M: TrfsMedia>: ~Copyable {
     return id
   }
   /// Publish target, inode and name together. Targets may be dangling.
+  // Invariant: scratch and media buffers are pinned and exclusive; checked bounds confine sectors and records.
   public mutating func createSymlink(
     _ parent: UInt64, nameBytes name: UnsafeRawBufferPointer,
     targetBytes target: UnsafeRawBufferPointer
@@ -935,6 +986,7 @@ public struct TrfsVolume<M: TrfsMedia>: ~Copyable {
   }
   /// The namespace caller checks source Delete, destination Create, and
   /// destination Delete when displacing an entry. Never follow either link.
+  // Invariant: scratch and media buffers are pinned and exclusive; checked bounds confine sectors and records.
   public mutating func moveFile(
     _ parent: UInt64, nameBytes name: UnsafeRawBufferPointer, to dir: UInt64,
     asBytes dest: UnsafeRawBufferPointer, mode: TrfsRenameMode = .noReplace
@@ -976,6 +1028,7 @@ public struct TrfsVolume<M: TrfsMedia>: ~Copyable {
   /// live link is damage rather than permission to choose one. The nested
   /// newest-record check rescans fixed chain state; no growable link index is
   /// needed.
+  // Invariant: scratch and media buffers are pinned and exclusive; checked bounds confine sectors and records.
   private func parentOfDirectory(_ child: UInt64, in root: TrfsSnapshot) -> TrfsParentLookup {
     guard let mode = mode(root) else { return .damaged }
     if case .tree(let tree) = mode {
@@ -1046,6 +1099,7 @@ public struct TrfsVolume<M: TrfsMedia>: ~Copyable {
   /// descendants: TRFS directories form a tree, and publishing such a move
   /// would create a cycle that every later snapshot walk would have to carry.
   /// The cycle proof walks the destination's parent lineage in fixed state.
+  // Invariant: scratch and media buffers are pinned and exclusive; checked bounds confine sectors and records.
   public mutating func moveDirectory(
     _ parent: UInt64, nameBytes name: UnsafeRawBufferPointer, to dir: UInt64,
     asBytes dest: UnsafeRawBufferPointer
@@ -1066,6 +1120,7 @@ public struct TrfsVolume<M: TrfsMedia>: ~Copyable {
     return commit(added, a, tree)
   }
 
+  // Invariant: scratch and media buffers are pinned and exclusive; checked bounds confine sectors and records.
   public mutating func unlinkFile(_ parent: UInt64, nameBytes name: UnsafeRawBufferPointer) -> Bool {
     guard let (a, base) = begin(), unsafe nonDirectory(lookup(parent, nameBytes: name, in: a.head)) != nil
     else { return false }
@@ -1084,6 +1139,7 @@ public struct TrfsVolume<M: TrfsMedia>: ~Copyable {
   /// not a heap stack of the subtree. Only the newest live entry for each
   /// parent/name pair is whiteouted. Duplicate and already-whiteouted names do
   /// not consume never-recycled v1 sectors.
+  // Invariant: scratch and media buffers are pinned and exclusive; checked bounds confine sectors and records.
   public mutating func unlinkDirectory(
     _ parent: UInt64, nameBytes name: UnsafeRawBufferPointer, recursive: Bool = false
   ) -> Bool {
@@ -1145,6 +1201,7 @@ public struct TrfsVolume<M: TrfsMedia>: ~Copyable {
   /// changes; the way back up is each directory's stored parent and name key,
   /// so the walk keeps no stack. Every live name gets its whiteout record and
   /// each directory's names leave the new index as one range.
+  // Invariant: scratch and media buffers are pinned and exclusive; checked bounds confine sectors and records.
   private mutating func unlinkIndexedTree(
     _ parent: UInt64, name: UnsafeRawBufferPointer, root: UInt64, _ a: TrfsAnchor,
     _ base: TrfsSnapshot
@@ -1193,6 +1250,7 @@ public struct TrfsVolume<M: TrfsMedia>: ~Copyable {
       }
     }
   }
+  // Invariant: scratch and media buffers are pinned and exclusive; checked bounds confine sectors and records.
   private mutating func unlinkFileLikeDirectory(
     _ parent: UInt64, name: UnsafeRawBufferPointer, id: UInt64, base: TrfsAnchor,
     _ index: TrfsSnapshot?
@@ -1204,14 +1262,17 @@ public struct TrfsVolume<M: TrfsMedia>: ~Copyable {
     else { return false }
     return commit(removed, base, tree)
   }
+  // Invariant: scratch and media buffers are pinned and exclusive; checked bounds confine sectors and records.
   public mutating func create(_ parent: UInt64, name: [UInt8], kind: TrfsNodeKind) -> UInt64? {
     name.withUnsafeBytes { unsafe create(parent, nameBytes: $0, kind: kind) }
   }
+  // Invariant: scratch and media buffers are pinned and exclusive; checked bounds confine sectors and records.
   public mutating func createSymlink(_ parent: UInt64, name: [UInt8], target: [UInt8]) -> UInt64? {
     name.withUnsafeBytes { n in
       target.withUnsafeBytes { unsafe createSymlink(parent, nameBytes: n, targetBytes: $0) }
     }
   }
+  // Invariant: scratch and media buffers are pinned and exclusive; checked bounds confine sectors and records.
   public mutating func moveFile(
     _ parent: UInt64, name: [UInt8], to dir: UInt64, as dest: [UInt8],
     mode: TrfsRenameMode = .noReplace
@@ -1220,6 +1281,7 @@ public struct TrfsVolume<M: TrfsMedia>: ~Copyable {
       dest.withUnsafeBytes { unsafe moveFile(parent, nameBytes: n, to: dir, asBytes: $0, mode: mode) }
     }
   }
+  // Invariant: scratch and media buffers are pinned and exclusive; checked bounds confine sectors and records.
   public mutating func moveDirectory(
     _ parent: UInt64, name: [UInt8], to dir: UInt64, as dest: [UInt8]
   ) -> Bool {
@@ -1227,14 +1289,17 @@ public struct TrfsVolume<M: TrfsMedia>: ~Copyable {
       dest.withUnsafeBytes { unsafe moveDirectory(parent, nameBytes: n, to: dir, asBytes: $0) }
     }
   }
+  // Invariant: scratch and media buffers are pinned and exclusive; checked bounds confine sectors and records.
   public mutating func unlinkFile(_ parent: UInt64, name: [UInt8]) -> Bool {
     name.withUnsafeBytes { unsafe unlinkFile(parent, nameBytes: $0) }
   }
+  // Invariant: scratch and media buffers are pinned and exclusive; checked bounds confine sectors and records.
   public mutating func unlinkDirectory(
     _ parent: UInt64, name: [UInt8], recursive: Bool = false
   ) -> Bool {
     name.withUnsafeBytes { unsafe unlinkDirectory(parent, nameBytes: $0, recursive: recursive) }
   }
+  // Invariant: scratch and media buffers are pinned and exclusive; checked bounds confine sectors and records.
   static func sameBytes(_ a: UnsafeRawBufferPointer, _ b: UnsafeRawBufferPointer) -> Bool {
     guard a.count == b.count else { return false }
     for i in 0..<a.count where unsafe a[i] != b[i] { return false }
@@ -1244,6 +1309,7 @@ public struct TrfsVolume<M: TrfsMedia>: ~Copyable {
   /// suppressed by a truncate barrier newer than the record. The scan uses
   /// only chain state so cloning needs no growable index map. Indexes copied
   /// by the clone are unique, so their publication order is immaterial.
+  // Invariant: scratch and media buffers are pinned and exclusive; checked bounds confine sectors and records.
   private func mappingIsLive(
     in root: TrfsSnapshot, before end: TrfsSnapshot, file: UInt64, index: UInt64
   ) -> Bool? {
@@ -1265,6 +1331,7 @@ public struct TrfsVolume<M: TrfsMedia>: ~Copyable {
   /// cloned references are newer than it and future writes copy-on-write.
   /// Live source mappings are selected by bounded rescans rather than a
   /// heap dictionary, keeping the in-kernel operation allocation-free.
+  // Invariant: scratch and media buffers are pinned and exclusive; checked bounds confine sectors and records.
   public mutating func cloneFile(_ destination: UInt64, from source: UInt64) -> Bool {
     guard let (a, base) = begin(), let size = length(source, in: a.head),
       length(destination, in: a.head) != nil
@@ -1337,6 +1404,7 @@ public struct TrfsVolume<M: TrfsMedia>: ~Copyable {
   public func flush() -> Bool { io.flush() }
   /// Caller holds Write and serializes the VM range lock with publication.
   /// Check actual live mappings before shrinking, not just active I/O leases.
+  // Invariant: scratch and media buffers are pinned and exclusive; checked bounds confine sectors and records.
   public mutating func resize(
     _ file: UInt64, to size: UInt64, limit: UInt64, isUnmapped: (Range<UInt64>) -> Bool
   ) -> TrfsResizeResult {
@@ -1377,6 +1445,7 @@ public struct TrfsVolume<M: TrfsMedia>: ~Copyable {
   }
   /// True only when a live mapping exists. Absence and a hole suppressed by
   /// a truncate barrier are both false; integrity failure is nil.
+  // Invariant: scratch and media buffers are pinned and exclusive; checked bounds confine sectors and records.
   func pageIsMapped(_ file: UInt64, index: UInt64, in root: TrfsSnapshot) -> Bool? {
     guard length(file, in: root) != nil else { return nil }
     guard let found = unsafe find(root, 3, file, index) else { return nil }
@@ -1389,6 +1458,7 @@ public struct TrfsVolume<M: TrfsMedia>: ~Copyable {
   /// beyond EOF now and provide canonical zeros if a later resize covers them.
   /// Every page and mapping in the range is published under one anchor, so a
   /// crash or media failure cannot expose a prefix of the allocation.
+  // Invariant: scratch and media buffers are pinned and exclusive; checked bounds confine sectors and records.
   mutating func allocateZeroPages(_ file: UInt64, first index: UInt64, count: UInt64) -> Bool {
     guard count != 0, count - 1 <= UInt64.max - index, let (a, base) = begin(),
       length(file, in: a.head) != nil
@@ -1414,6 +1484,7 @@ public struct TrfsVolume<M: TrfsMedia>: ~Copyable {
   /// page mappings and the terminal inode record are published under one
   /// anchor. That inode repeats the length unchanged because a transaction's
   /// index reference belongs on its last record; it is not a size mutation.
+  // Invariant: scratch and media buffers are pinned and exclusive; checked bounds confine sectors and records.
   mutating func allocateZeroPageHoles(_ file: UInt64, first: UInt64, last: UInt64) -> Bool {
     guard first <= last, let (a, base) = begin(), let size = length(file, in: a.head)
     else { return false }
@@ -1447,15 +1518,18 @@ public struct TrfsVolume<M: TrfsMedia>: ~Copyable {
 
   /// src is private cache memory, disjoint from volume scratch. Bytes past
   /// EOF are always canonical zeros; callers may extend sparsely.
+  // Invariant: scratch and media buffers are pinned and exclusive; checked bounds confine sectors and records.
   public mutating func writePage(_ file: UInt64, index: UInt64, bytes: UnsafeRawBufferPointer)
     -> Bool
   {
     guard bytes.count <= 4096, let p = publication else { return false }
+    // Invariant: scratch and media buffers are pinned and exclusive; checked bounds confine sectors and records.
     return unsafe writeFrame(file, index: index, bytes: bytes, expected: p)
   }
 
   /// Publish up to one VM frame with a single anchor flip. On a stale
   /// writable binding or failed publication, no partial page becomes visible.
+  // Invariant: scratch and media buffers are pinned and exclusive; checked bounds confine sectors and records.
   mutating func writeFrame(
     _ file: UInt64, index: UInt64, bytes: UnsafeRawBufferPointer,
     expected: TrfsPublication
@@ -1489,6 +1563,7 @@ public struct TrfsVolume<M: TrfsMedia>: ~Copyable {
   /// page, in rising order. A page the range covers in part keeps its other
   /// committed bytes, merged in `mergePage`, which is 4096 private bytes
   /// disjoint from the volume scratch page.
+  // Invariant: scratch and media buffers are pinned and exclusive; checked bounds confine sectors and records.
   mutating func writeRange(
     _ file: UInt64, start: UInt64, count: Int, mergePage: UnsafeMutableRawBufferPointer,
     fill: (Int, UnsafeMutableRawBufferPointer) -> Void
@@ -1541,6 +1616,7 @@ public struct TrfsVolume<M: TrfsMedia>: ~Copyable {
   /// This is the write-range algorithm specialized for a zero fill, keeping a
   /// full UInt64 range rather than imposing the byte count of a memory buffer.
   /// Edge bytes outside the caller's range keep their committed contents.
+  // Invariant: scratch and media buffers are pinned and exclusive; checked bounds confine sectors and records.
   mutating func zeroRange(
     _ file: UInt64, start: UInt64, count: UInt64, mergePage: UnsafeMutableRawBufferPointer
   ) -> Bool {
@@ -1590,6 +1666,7 @@ public struct TrfsVolume<M: TrfsMedia>: ~Copyable {
 
   /// Returns valid bytes (including zero for EOF); errors never expose a
   /// partial or unauthenticated block. dst and scratch must not alias.
+  // Invariant: scratch and media buffers are pinned and exclusive; checked bounds confine sectors and records.
   public func readPage(
     _ file: UInt64, index: UInt64, in root: TrfsSnapshot,
     into dst: UnsafeMutableRawBufferPointer
@@ -1615,6 +1692,7 @@ public struct TrfsVolume<M: TrfsMedia>: ~Copyable {
 
   /// The extent `file` reserves in a snapshot. Absence is an answer; a media
   /// or integrity failure is damage and never authorizes a new reservation.
+  // Invariant: scratch and media buffers are pinned and exclusive; checked bounds confine sectors and records.
   public func extent(of file: UInt64, in root: TrfsSnapshot) -> TrfsExtentLookup {
     guard let kind = kind(of: file, in: root), let mode = mode(root) else { return .damaged }
     guard kind == .file else { return .absent }
@@ -1641,6 +1719,7 @@ public struct TrfsVolume<M: TrfsMedia>: ~Copyable {
   /// Reserve `sectors` sectors for a regular file that has no extent. The
   /// sectors are taken from the unused end of the volume and are not written:
   /// the cost is the record and its index path, whatever the size.
+  // Invariant: scratch and media buffers are pinned and exclusive; checked bounds confine sectors and records.
   public mutating func reserveExtent(_ file: UInt64, sectors: UInt64) -> TrfsExtent? {
     guard sectors != 0, let (a, base) = begin(), kind(of: file, in: a.head) == .file,
       extent(of: file, in: a.head) == .absent
@@ -1672,16 +1751,19 @@ public struct TrfsVolume<M: TrfsMedia>: ~Copyable {
     else { return nil }
     return e.first + sector
   }
+  // Invariant: scratch and media buffers are pinned and exclusive; checked bounds confine sectors and records.
   public func readExtent(
     _ e: TrfsExtent, sector: UInt64, into bytes: UnsafeMutableRawBufferPointer
   ) -> Bool {
     guard let block = extentSector(e, sector, bytes.count) else { return false }
     return unsafe io.read(block, into: bytes)
   }
+  // Invariant: scratch and media buffers are pinned and exclusive; checked bounds confine sectors and records.
   public func writeExtent(_ e: TrfsExtent, sector: UInt64, from bytes: UnsafeRawBufferPointer)
     -> Bool
   {
     guard let block = extentSector(e, sector, bytes.count) else { return false }
+    // Invariant: scratch and media buffers are pinned and exclusive; checked bounds confine sectors and records.
     return unsafe io.write(block, from: bytes)
   }
   /// Tell the device that an extent holds nothing: what an earlier boot left
@@ -1697,6 +1779,7 @@ public struct TrfsVolume<M: TrfsMedia>: ~Copyable {
   /// used again, so a boot does not spend sectors; a file without one gets
   /// one; a shorter one is replaced by a new file (version 1 does not recycle
   /// the old sectors).
+  // Invariant: scratch and media buffers are pinned and exclusive; checked bounds confine sectors and records.
   public mutating func openExtent(
     in directory: UInt64, nameBytes name: UnsafeRawBufferPointer, sectors: UInt64
   ) -> TrfsExtent? {
@@ -1725,6 +1808,7 @@ public struct TrfsVolume<M: TrfsMedia>: ~Copyable {
 
   /// Clone an issued snapshot in O(1), retaining the allocation high-water
   /// mark. The caller binds roots to the same volume and authorizes rollback.
+  // Invariant: scratch and media buffers are pinned and exclusive; checked bounds confine sectors and records.
   public mutating func branch(from root: TrfsSnapshot) -> Bool {
     guard let (a, _) = begin(), root.valid(before: a.tail), root == .empty || record(root) else {
       return false

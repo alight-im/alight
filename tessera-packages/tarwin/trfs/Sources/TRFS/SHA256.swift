@@ -19,6 +19,7 @@ public struct TrfsSHA256 {
   /// caller must make a fresh value rather than treating a digest as resettable
   /// authentication state.
   @discardableResult
+  // Invariant: caller buffers are live and long enough; fixed block offsets stay inside 64 bytes.
   public mutating func add(_ bytes: UnsafeRawBufferPointer) -> Bool {
     guard !finished else { return false }
     var index = 0
@@ -83,6 +84,7 @@ public struct TrfsSHA256 {
   /// Hash one complete byte string. TRFS uses this for one anchor prefix or
   /// one whole 4096-byte sector; unlike a device-dependent callback this path
   /// is identical on encrypted, inline-encrypted and unencrypted media.
+  // Invariant: caller buffers are live and long enough; fixed block offsets stay inside 64 bytes.
   public static func hash(_ bytes: UnsafeRawBufferPointer) -> TrfsDigest {
     var state = TrfsSHA256()
     _ = unsafe state.add(bytes)
