@@ -13,6 +13,9 @@ public struct KernelThermalState: ~Copyable {
   var inForce = ThermalZoneEvaluation(
     band: .critical, zoneCount: 0, skinZoneCount: 0, staleCount: 0, complete: false)
   var evaluatedAt: UInt64 = 0
+  // The poll deadline last given to `powerThermalPollDeadlineChanged`;
+  // `UInt64.max` when none was announced, matching no live poll entries.
+  var announcedPollDeadline: UInt64 = .max
   var lastPropagation: ThermalPropagationRound?
   var lastPressurePublication: ThermalPressurePublication?
   var lastPowerPageRevision: KernelThermalPowerPageRevision?
@@ -91,8 +94,11 @@ public enum ThermalZoneChange: Equatable, Sendable {
 /// `registerFirmwareZone`; a sensor driver's zones and samples arrive from
 /// the power service through its `Power` resource (decision PW-111) and are
 /// owned by the service's process, so they go when it exits. The kernel's
-/// thermal timer calls `pollFirmwareAndApply`, which reads due firmware
-/// sensors, evaluates every zone, propagates the answer through the pinned
+/// thermal timer is programmed from `powerThermalPollDeadlineChanged`
+/// exactly: registration, removal, owner teardown and each serviced batch
+/// announce the earliest due instant whenever it moves, and the timer's
+/// fire calls `pollFirmwareAndApply`, which reads due firmware sensors,
+/// evaluates every zone, propagates the answer through the pinned
 /// frequency-cluster table and keeps it: `inForce` and `Power.thermalState`
 /// read that stored answer and never walk the zones.
 ///
@@ -177,10 +183,13 @@ public struct KernelThermalSpace: ~Copyable, @unchecked Sendable {
     }
   }
 
-  public func remove(owner: UInt64, zone: UInt64) -> ThermalZoneChange {
+  public func remove<M: PowerCallMachine>(owner: UInt64, zone: UInt64, machine: M)
+    -> ThermalZoneChange
+  {
     lock.lock()
     let removed = unsafe state.pointee.zones.remove(owner: owner, id: zone)
     if removed { _ = unsafe state.pointee.polls.remove(zone: zone) }
+    announcePollDeadline(machine)
     lock.unlock()
     return removed ? .done : .notFound
   }
@@ -188,7 +197,7 @@ public struct KernelThermalSpace: ~Copyable, @unchecked Sendable {
   /// The process `owner` exited: its zones and any poll entries carrying its
   /// authority go. The kernel calls it for every process; the cost is that
   /// owner's two hash chains.
-  public func processExited(_ owner: UInt64) {
+  public func processExited<M: PowerCallMachine>(_ owner: UInt64, machine: M) {
     lock.lock()
     unsafe state.pointee.polls.dropOwner(owner)
     unsafe state.pointee.zones.dropOwner(owner)
@@ -197,6 +206,7 @@ public struct KernelThermalSpace: ~Copyable, @unchecked Sendable {
       unsafe pressure.pointee.dropOwner(owner)
       pressureLock.unlock()
     }
+    announcePollDeadline(machine)
     lock.unlock()
   }
 
@@ -206,18 +216,33 @@ public struct KernelThermalSpace: ~Copyable, @unchecked Sendable {
   /// protection does not wait a whole period for its first sample. Zero means
   /// malformed firmware input, a full fixed table, or a poll table too small
   /// for the periodic registration (with the zone rolled back in that case).
-  public func registerFirmwareZone(
+  public func registerFirmwareZone<M: PowerCallMachine>(
     owner: UInt64, role: ThermalZoneRole, trips: UnsafeBufferPointer<ThermalTrip>,
     margins: ThermalTripMargins, pollingMilliseconds: UInt32, missedPolls: UInt32,
-    firstDue: UInt64
+    firstDue: UInt64, machine: M
   ) -> UInt64 {
     lock.lock()
     let zone = unsafe state.pointee.polls.registerFirmwareZone(
       zones: &state.pointee.zones, owner: owner, role: role, trips: trips,
       margins: margins, pollingMilliseconds: pollingMilliseconds,
       missedPolls: missedPolls, firstDue: firstDue)
+    announcePollDeadline(machine)
     lock.unlock()
     return zone
+  }
+
+  /// Tell the machine when the earliest firmware poll deadline moved, so
+  /// the thermal poll timer always names the exact instant the next sensor
+  /// read is due and is disarmed when no poll entry remains. Only a change
+  /// is announced: an operation that leaves the earliest deadline where it
+  /// was programs nothing again.
+  // Invariant: The caller holds `lock`; the machine hook is bounded and
+  // non-sleeping and never reenters this space.
+  private func announcePollDeadline<M: PowerCallMachine>(_ machine: M) {
+    let next = unsafe state.pointee.polls.nextDue ?? .max
+    guard unsafe next != state.pointee.announcedPollDeadline else { return }
+    unsafe state.pointee.announcedPollDeadline = next
+    machine.powerThermalPollDeadlineChanged(next)
   }
 
   /// The earliest Boot-time instant at which a firmware zone must be read.
@@ -469,7 +494,11 @@ public struct KernelThermalSpace: ~Copyable, @unchecked Sendable {
   /// thermal propagation hooks run under the thermal lock; they are bounded
   /// non-sleeping hardware/scheduler operations and none reenters this space.
   /// Even when no entry is due the evaluation runs, so a sample that has aged
-  /// out since the previous poll cannot remain enforceably fresh.
+  /// out since the previous poll cannot remain enforceably fresh. This is the
+  /// fire entry of the composition's thermal poll timer: the moved deadline
+  /// is announced through `powerThermalPollDeadlineChanged` before the lock
+  /// is released, so the timer the machine programs never names a stale
+  /// instant.
   // Invariant: As for `withZoneTable`.
   public func pollFirmwareAndApply<M: PowerCallMachine>(
     now: UInt64, limit: Int, machine: M
@@ -488,6 +517,7 @@ public struct KernelThermalSpace: ~Copyable, @unchecked Sendable {
     unsafe state.pointee.lastPowerPageRevision = revision
     unsafe state.pointee.lastPressurePublication = publication
     let nextDue = unsafe state.pointee.polls.nextDue
+    announcePollDeadline(machine)
     lock.unlock()
     return KernelThermalPollOutcome(
       batch: batch, evaluation: evaluation, propagation: round, nextDue: nextDue,

@@ -668,7 +668,8 @@ public struct KernelPowerServiceContext<M: PowerCallMachine>: PowerServiceContex
   // Invariant: As for `registerThermalZone`.
   public mutating func removeThermalZone(resource: UInt64, zone: UInt64) -> PowerServiceOutcome {
     if let refused = refusal(resource) { return refused }
-    let change = unsafe thermal.pointee.remove(owner: calls.process.pointee.koid, zone: zone)
+    let change = unsafe thermal.pointee.remove(
+      owner: calls.process.pointee.koid, zone: zone, machine: calls.machine)
     return change == .done ? .done(first: 0, second: 0) : .notFound
   }
 

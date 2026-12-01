@@ -68,7 +68,8 @@ final class PowerThermalCallTests: XCTestCase {
     let zone = trips.withUnsafeBufferPointer {
       host.thermal.pointee.registerFirmwareZone(
         owner: owner, role: .platform, trips: $0, margins: firmwareMargins(),
-        pollingMilliseconds: pollingMilliseconds, missedPolls: 2, firstDue: firstDue)
+        pollingMilliseconds: pollingMilliseconds, missedPolls: 2, firstDue: firstDue,
+        machine: host.machine)
     }
     return (zone, owner)
   }
@@ -319,7 +320,7 @@ final class PowerThermalCallTests: XCTestCase {
     XCTAssertEqual(firstBatch?.delivered, 1)
     XCTAssertEqual(firstBatch?.remaining, 1)
 
-    host.thermal.pointee.processExited(11)
+    host.thermal.pointee.processExited(11, machine: host.machine)
     XCTAssertNil(host.thermal.pointee.thermalPressureSubscription(id: first))
     XCTAssertNotNil(host.thermal.pointee.thermalPressureSubscription(id: second))
     let afterExit = host.thermal.pointee.drainThermalPressure(limit: 2) { subscriber, _ in
@@ -384,9 +385,12 @@ final class PowerThermalCallTests: XCTestCase {
     XCTAssertEqual(host.read { $0.programmedMaximums[0] }, 500_000_000)
 
     XCTAssertEqual(
-      host.thermal.pointee.remove(owner: registered.owner - 1, zone: zone), .notFound)
+      host.thermal.pointee.remove(owner: registered.owner - 1, zone: zone, machine: host.machine),
+      .notFound)
     XCTAssertNotNil(host.thermal.pointee.nextFirmwarePollDue, "a wrong owner stops no poll")
-    XCTAssertEqual(host.thermal.pointee.remove(owner: registered.owner, zone: zone), .done)
+    XCTAssertEqual(
+      host.thermal.pointee.remove(owner: registered.owner, zone: zone, machine: host.machine),
+      .done)
     XCTAssertNil(host.thermal.pointee.nextFirmwarePollDue)
   }
 
@@ -401,6 +405,108 @@ final class PowerThermalCallTests: XCTestCase {
       now: start, limit: 1, machine: host.machine)
     XCTAssertEqual(outcome.batch.recorded, 1)
     XCTAssertEqual(outcome.evaluation.zoneCount, 1, "the refused second zone was rolled back")
+  }
+
+  /// The thermal poll timer is programmed from the announced deadline
+  /// exactly: registration announces the first due instant, a later or
+  /// rolled-back registration moves nothing, each serviced batch re-announces
+  /// the period boundary the entry coalesced to, and removing the last entry
+  /// disarms the timer. The composition never reads `nextFirmwarePollDue`
+  /// to keep its timer correct.
+  func testFirmwarePollDeadlineIsAnnouncedExactlyWhenItMoves() {
+    let host = Host(userWords: 512, zones: 4, polls: 3, clusters: 1)
+    let start = host.read { $0.boot }
+    XCTAssertEqual(host.read { $0.thermalPollDeadlines }, [], "nothing polled before boot registration")
+
+    // A firstDue in the future so a later registration can move the head
+    // in either direction: the first registration announces, a later one
+    // does not, an earlier one moves the head to its own instant.
+    let trips = firmwareTrips()
+    func register(_ firstDue: UInt64) -> UInt64 {
+      trips.withUnsafeBufferPointer {
+        host.thermal.pointee.registerFirmwareZone(
+          owner: UInt64.max, role: .platform, trips: $0, margins: firmwareMargins(),
+          pollingMilliseconds: 100, missedPolls: 2, firstDue: firstDue,
+          machine: host.machine)
+      }
+    }
+    let first = register(start + 100_000_000)
+    XCTAssertNotEqual(first, 0)
+    XCTAssertEqual(host.read { $0.thermalPollDeadlines }, [start + 100_000_000])
+    let latest = register(start + 250_000_000)
+    XCTAssertNotEqual(latest, 0)
+    let earliest = register(start + 20_000_000)
+    XCTAssertNotEqual(earliest, 0)
+    XCTAssertEqual(
+      host.read { $0.thermalPollDeadlines },
+      [start + 100_000_000, start + 20_000_000],
+      "only the registration that moved the earliest instant announced")
+    XCTAssertEqual(register(start), 0, "the table of three is full")
+    XCTAssertEqual(
+      host.read { $0.thermalPollDeadlines.count }, 2, "a rolled-back registration announces nothing")
+
+    // Firing at the head instant services only what is due and re-announces
+    // the head the batch left behind.
+    host.firmwareTemperature = 30_000
+    let fired = host.thermal.pointee.pollFirmwareAndApply(
+      now: start + 20_000_000, limit: 4, machine: host.machine)
+    XCTAssertEqual(fired.batch.expirations, 1)
+    XCTAssertEqual(
+      host.read { $0.thermalPollDeadlines },
+      [start + 100_000_000, start + 20_000_000, start + 100_000_000],
+      "the first zone's first read is earliest again")
+
+    // Firing late services every due entry once and coalesces each missed
+    // period to its next future boundary; the timer is programmed for the
+    // earliest of those boundaries, never a missed instant.
+    // first: start+100 boundaries, next future start+400; latest: start+250
+    // boundaries, next future start+450; earliest: start+20 boundaries,
+    // next future start+420.
+    let late = start + 370_000_000
+    let coalesced = host.thermal.pointee.pollFirmwareAndApply(now: late, limit: 4, machine: host.machine)
+    XCTAssertEqual(coalesced.batch.expirations, 3)
+    XCTAssertEqual(coalesced.batch.recorded, 3)
+    XCTAssertEqual(coalesced.nextDue, start + 400_000_000)
+    XCTAssertEqual(
+      host.read { $0.thermalPollDeadlines.last }, start + 400_000_000,
+      "the timer is programmed for the coalesced boundary, not a missed one")
+
+    // Removing a zone that is not earliest moves nothing; removing the
+    // earliest re-announces the new head; removing the last entry disarms
+    // the timer with UInt64.max.
+    let beforeRemovals = host.read { $0.thermalPollDeadlines.count }
+    XCTAssertEqual(
+      host.thermal.pointee.remove(owner: UInt64.max, zone: latest, machine: host.machine), .done)
+    XCTAssertEqual(
+      host.read { $0.thermalPollDeadlines.count }, beforeRemovals,
+      "the head was not the removed zone")
+    XCTAssertEqual(
+      host.thermal.pointee.remove(owner: UInt64.max, zone: first, machine: host.machine), .done)
+    XCTAssertEqual(
+      host.read { $0.thermalPollDeadlines.last }, start + 420_000_000,
+      "the next earliest entry's boundary is now programmed")
+    XCTAssertEqual(
+      host.thermal.pointee.remove(owner: UInt64.max, zone: earliest, machine: host.machine), .done)
+    XCTAssertEqual(host.read { $0.thermalPollDeadlines.last }, .max, "no poll entry: disarmed")
+  }
+
+  /// Owner teardown drops the owner's poll entries and announces the moved
+  /// deadline in the same serialization, so the timer never fires for a
+  /// zone whose owner is gone.
+  func testProcessExitReannouncesThePollDeadline() {
+    let host = Host(userWords: 512, zones: 4, polls: 2, clusters: 1)
+    let start = host.read { $0.boot }
+    let registered = registerFirmware(host, firstDue: start)
+    XCTAssertNotEqual(registered.zone, 0)
+    XCTAssertEqual(host.read { $0.thermalPollDeadlines }, [start])
+
+    host.thermal.pointee.processExited(registered.owner, machine: host.machine)
+    XCTAssertNil(host.thermal.pointee.nextFirmwarePollDue)
+    XCTAssertEqual(host.read { $0.thermalPollDeadlines }, [start, .max])
+
+    host.thermal.pointee.processExited(7, machine: host.machine)
+    XCTAssertEqual(
+      host.read { $0.thermalPollDeadlines.count }, 2, "an owner with no entries announces nothing")
   }
 
   /// A sample is as old as the Boot clock says: one that outlives its
@@ -477,12 +583,12 @@ final class PowerThermalCallTests: XCTestCase {
 
     let other = register(&successor).first
     XCTAssertEqual(sample(&successor, other, 30_000), 0)
-    host.thermal.pointee.processExited(service.client.koid)
+    host.thermal.pointee.processExited(service.client.koid, machine: host.machine)
     XCTAssertEqual(sample(&service, zone, 30_000), status(20))
     XCTAssertEqual(poll(host).zoneCount, 1, "the successor's zone stays")
     XCTAssertEqual(sample(&successor, other, 31_000), 0)
     // With the last zone gone the kernel has no input: Critical.
-    host.thermal.pointee.processExited(successor.client.koid)
+    host.thermal.pointee.processExited(successor.client.koid, machine: host.machine)
     XCTAssertEqual(poll(host).band, .critical)
     XCTAssertFalse(state(&service).complete)
   }
@@ -707,7 +813,8 @@ final class PowerThermalCallTests: XCTestCase {
         let outcome = host.thermal.pointee.pollFirmwareAndApply(
           now: host.read { $0.boot }, limit: 1, machine: host.machine)
         guard outcome.batch.recorded == 1, outcome.evaluation.zoneCount == 1,
-          host.thermal.pointee.remove(owner: registered.owner, zone: registered.zone) == .done
+          host.thermal.pointee.remove(
+            owner: registered.owner, zone: registered.zone, machine: host.machine) == .done
         else {
           XCTFail("a firmware poll could not complete and roll back")
           return .infinity
