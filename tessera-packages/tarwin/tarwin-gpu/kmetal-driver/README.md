@@ -144,20 +144,40 @@ batch containing such a copy: commit revalidates the frozen texture facts
 against live admission and counts each texture once per command, so memory
 cannot leave while the device may still read or write it. Compressed-block
 alignment, layout constraints and hardware limits remain the family backend's
-validation because those facts are family-private.
+validation because those facts are family-private. A protected source never
+copies into an unprotected texture destination.
+Buffer/texture copies are recorded in both directions. The caller names the
+exact payload bytes of one row in the texture's format plus the row and image
+strides of the linear layout; encoding rejects zero, overlapping or
+unrepresentable stride arithmetic and derives the exact byte extent itself,
+so no client-supplied byte count can carry the command beyond what the layout
+describes. That extent must resolve as device-read memory for a
+buffer-to-texture copy or device-write memory for a texture-to-buffer copy,
+while the texture must carry the opposite explicit blit usage and the texel
+region must fit its slice and mip level. One shared binding is a refusal
+because linear and tiled views of the same memory cannot be proven disjoint
+by their addresses. Protected texture memory never copies back into ordinary
+linear memory here: the buffer table carries no protected-memory evidence,
+and readback through ordinary memory would expose plaintext. Format density,
+compressed-block alignment and family tiling remain the family backend's
+validation. Commit and finish account for both the texture and the exact
+buffer range before memory can leave.
 `KMetalCommandBufferTests` runs the recorded blit commands through a memory
 executor keyed by GPU address and checks the bytes, the refusals and the
 drain, plus flat encode/commit/finish cost over thousands of retired
 batches. `KMetalTextureCopyTests` checks exact private texture evidence,
 usage and geometry refusals, overlap rejection, texture lifetime drain,
 refusal of texture-unaware submission and exact capture evidence.
+`KMetalTextureBufferCopyTests` checks both copy directions, exact linear
+extent arithmetic, usage and access refusals, aliasing, protection
+boundaries, object lifetime drain and capture evidence.
 `KMetalComputeDispatchTests` checks exact direct and indirect
 dispatch geometry, frozen pipeline evidence, GPU-address resolution,
 pipeline-aware lifetime drain of both pipeline and indirect arguments
 memory, and flat dispatch cost. `KMetalIndirectDrawScaleBenchmarkTests`
 holds indirect-draw encode, commit and finish cost flat over thousands of
 retired batches. Run
-`nice -n 10 swift test -j 2 --filter "KMetalCommandBuffer|KMetalTextureCopy|KMetalComputeDispatch|KMetalDraw|KMetalCapture"`.
+`nice -n 10 swift test -j 2 --filter "KMetalCommandBuffer|KMetalTextureCopy|KMetalTextureBufferCopy|KMetalComputeDispatch|KMetalDraw|KMetalCapture"`.
 
 ## Capture
 
