@@ -65,10 +65,7 @@ for isa in "$@"; do
     rv64)
       triple=riscv64-none-none-eabi
       assemble="clang --target=riscv64-unknown-elf -march=rv64imac -mabi=lp64 -mno-relax -menable-experimental-extensions"
-      # `-Xcc` reaches the Clang importer; `-Xllvm` is what reaches Swift's
-      # RISC-V code generator. LLVM names RISC-V medium-anywhere `medium`;
-      # the high QEMU virt load address requires it.
-      flags="-Xcc -mcmodel=medany -Xllvm -mcmodel=medium"
+      flags="-Xcc -mcmodel=medany"
       arch=tarwin-arch-rv64/Sources/TarwinArchRv64Asm ;;
     *)
       echo "unknown ISA $isa: use aarch64, x64 or rv64" >&2
