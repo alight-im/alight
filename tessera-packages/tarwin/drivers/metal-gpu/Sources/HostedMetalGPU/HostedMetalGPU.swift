@@ -37,7 +37,7 @@ public struct HostedFrameID: Equatable, Sendable {
   }
 }
 
-public struct HostedOutputFrame {
+public struct HostedOutputFrame: Sendable {
   public let id: HostedFrameID
   public let surface: IOSurface
 

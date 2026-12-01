@@ -121,7 +121,14 @@ public final class MacDisplayOutput: NSObject, @preconcurrency CAMetalDisplayLin
 
   @discardableResult
   public func updateMode(width: Int, height: Int, scale: Double, refreshHz: Int) -> Bool {
-    if let mode, mode.width == width, mode.height == height, mode.scale == scale,
+    updateMode(width: width, height: height, scale: scale, refreshHz: refreshHz, force: false)
+  }
+
+  @discardableResult
+  private func updateMode(
+    width: Int, height: Int, scale: Double, refreshHz: Int, force: Bool
+  ) -> Bool {
+    if !force, let mode, mode.width == width, mode.height == height, mode.scale == scale,
       mode.refreshHz == refreshHz
     {
       return true
@@ -138,6 +145,18 @@ public final class MacDisplayOutput: NSObject, @preconcurrency CAMetalDisplayLin
     discardStaleFrames()
     transport?.modeChanged(next)
     return true
+  }
+
+  /// Advance a replacement output past the driver-owned generation seed and
+  /// republish the unchanged physical mode. The remote driver remains the
+  /// authority when a reattached object initially repeats a retired generation.
+  func reseedForTransport(minimumGeneration: UInt64) {
+    guard minimumGeneration < .max, generation <= minimumGeneration else { return }
+    generation = minimumGeneration
+    guard let mode else { return }
+    _ = updateMode(
+      width: mode.width, height: mode.height, scale: mode.scale, refreshHz: mode.refreshHz,
+      force: true)
   }
 
   func receiveForTransport(_ frame: HostedOutputFrame) -> MacDisplayFrameReception {
