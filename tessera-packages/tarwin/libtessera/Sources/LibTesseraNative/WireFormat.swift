@@ -143,6 +143,14 @@ public struct MessageEncoder {
     value.withUTF8Buffer { put(bytes: UnsafeRawBufferPointer($0)) }
   }
 
+  /// A fixed-size record inlined at its natural eight-byte boundary, with
+  /// no element count: the form fixed ABI records such as PowerInfo take in
+  /// an event body. Canonical padding before the record is zero.
+  public mutating func putFixed(bytes value: UnsafeRawBufferPointer) {
+    guard let at = reserve(value.count, alignment: 8), value.count != 0 else { return }
+    UnsafeMutableRawBufferPointer(rebasing: bytes[at..<at + value.count]).copyMemory(from: value)
+  }
+
   /// Opens a Vector<T>: write the element count, then put each element,
   /// then `endVector()`.
   public mutating func beginVector(count elements: Int) { put(UInt64(elements)) }
@@ -225,6 +233,22 @@ public struct MessageDecoder {
     let raw: UInt8 = try get()
     guard raw <= 1 else { throw TesseraError(.invalidArgument) }
     return raw == 1
+  }
+
+  /// A fixed-size record inlined at its natural eight-byte boundary, the
+  /// mirror of `MessageEncoder.putFixed`. The result borrows the message.
+  public mutating func getFixed(size: Int) throws(TesseraError) -> UnsafeRawBufferPointer {
+    let at = try take(size, alignment: 8)
+    return UnsafeRawBufferPointer(rebasing: bytes[at..<at + size])
+  }
+
+  /// Finishes a message whose body has been fully read: zero padding to the
+  /// message's eight-byte boundary, then no trailing bytes. New ordinals,
+  /// rather than unversioned trailing fields, are the protocol's extension
+  /// mechanism.
+  public mutating func finish() throws(TesseraError) {
+    _ = try take(0, alignment: 8)
+    guard offset == bytes.count else { throw TesseraError(.invalidArgument) }
   }
 
   /// A view into the message; valid as long as the message bytes are.

@@ -388,6 +388,45 @@ measure("System attach encode and reply", iterations: iterations) { _ in
 }
 precondition(attachRoundTrips != 0)
 
+// Canonical System event production is fixed-size caller storage work: no
+// allocation and no cost that grows with the number of subscribers.
+var systemEventStorage = [UInt8](repeating: 0, count: 128)
+var encodedSystemEvents = 0
+measure("System lifecycle event encode and decode", iterations: iterations) { i in
+  let written = systemEventStorage.withUnsafeMutableBytes {
+    (try? SystemProtocol.encodeLifecycleEvent(
+      sequence: UInt64(i), state: .foreground, deadline: nil, needsAck: false, into: $0)) ?? 0
+  }
+  guard written != 0 else { return }
+  let decoded = try? systemEventStorage.withUnsafeBytes { raw in
+    try SystemEvent(
+      bytes: UnsafeRawBufferPointer(rebasing: raw[..<written]),
+      handles: UnsafeBufferPointer(start: nil, count: 0))
+  }
+  if case .lifecycle? = decoded { encodedSystemEvents &+= 1 }
+}
+precondition(encodedSystemEvents != 0)
+
+// A network event copies exactly its opaque summary: the producer's cost is
+// linear in the body and otherwise independent of subscriber count.
+for size in [64, 4096] {
+  let summary = [UInt8](repeating: 0x5A, count: size)
+  var networkEventStorage = [UInt8](repeating: 0, count: size + 64)
+  var encodedNetworkEvents = 0
+  measure(
+    "System network event encode, \(size)-byte summary",
+    iterations: size == 64 ? iterations : max(1, iterations / 16)
+  ) { _ in
+    let written = summary.withUnsafeBytes { summaryBytes in
+      networkEventStorage.withUnsafeMutableBytes {
+        (try? SystemProtocol.encodeNetworkChangedEvent(summary: summaryBytes, into: $0)) ?? 0
+      }
+    }
+    if written == size + MessageHeader.byteCount { encodedNetworkEvents &+= 1 }
+  }
+  precondition(encodedNetworkEvents != 0)
+}
+
 // System service discovery is a wire-format vector of String fields. Its
 // strict text validation stays linear in the bytes the reply actually carries.
 for count in [16, 1024] {

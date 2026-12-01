@@ -122,6 +122,198 @@ public enum SystemProtocol {
       body(name, entitlement)
     }
   }
+
+  // MARK: Canonical event production
+
+  private static func eventEncoder(
+    _ ordinal: UInt64, into bytes: UnsafeMutableRawBufferPointer,
+    handles: UnsafeMutableBufferPointer<Handle>
+  ) -> MessageEncoder {
+    MessageEncoder(
+      bytes: bytes, handles: handles,
+      header: MessageHeader(ordinal: ordinal, flags: [.event], version: version))
+  }
+
+  /// Builds a `lifecycle` event. The event carries no handles; the answer
+  /// is the exact message byte count.
+  public static func encodeLifecycleEvent(
+    sequence: UInt64, state: LifecycleState, deadline: UInt64?, needsAck: Bool,
+    into bytes: UnsafeMutableRawBufferPointer
+  ) throws(TesseraError) -> Int {
+    var e = eventEncoder(
+      lifecycle, into: bytes, handles: UnsafeMutableBufferPointer(start: nil, count: 0))
+    e.put(sequence)
+    e.putEnum(state.rawValue)
+    e.putPresence(deadline != nil)
+    if let deadline { e.put(deadline) }
+    e.put(needsAck)
+    return try e.finish()
+  }
+
+  public static func encodeMemoryPressureEvent(
+    _ level: MemoryPressureLevel, into bytes: UnsafeMutableRawBufferPointer
+  ) throws(TesseraError) -> Int {
+    var e = eventEncoder(
+      memoryPressure, into: bytes, handles: UnsafeMutableBufferPointer(start: nil, count: 0))
+    e.putEnum(level.rawValue)
+    return try e.finish()
+  }
+
+  public static func encodeTerminateSoonEvent(
+    deadline: UInt64, reason: UInt32, into bytes: UnsafeMutableRawBufferPointer
+  ) throws(TesseraError) -> Int {
+    var e = eventEncoder(
+      terminateSoon, into: bytes, handles: UnsafeMutableBufferPointer(start: nil, count: 0))
+    e.put(deadline)
+    e.put(reason)
+    return try e.finish()
+  }
+
+  /// Builds a `grantDelivered` event, moving `node` into the first handle
+  /// slot of the message.
+  public static func encodeGrantDeliveredEvent(
+    requestId: UInt64, node: Handle, grantId: GrantId,
+    into bytes: UnsafeMutableRawBufferPointer,
+    handles: UnsafeMutableBufferPointer<Handle>
+  ) throws(TesseraError) -> Int {
+    guard node.isValid else { throw TesseraError(.invalidArgument) }
+    var e = eventEncoder(grantDelivered, into: bytes, handles: handles)
+    e.put(requestId)
+    e.put(handle: node)
+    e.put(grantId.low)
+    e.put(grantId.high)
+    return try e.finish()
+  }
+
+  public static func encodeGrantRevokedEvent(
+    grantId: GrantId, reason: UInt32, into bytes: UnsafeMutableRawBufferPointer
+  ) throws(TesseraError) -> Int {
+    var e = eventEncoder(
+      grantRevoked, into: bytes, handles: UnsafeMutableBufferPointer(start: nil, count: 0))
+    e.put(grantId.low)
+    e.put(grantId.high)
+    e.put(reason)
+    return try e.finish()
+  }
+
+  public static func encodeGrantExpiredEvent(
+    grantId: GrantId, into bytes: UnsafeMutableRawBufferPointer
+  ) throws(TesseraError) -> Int {
+    var e = eventEncoder(
+      grantExpired, into: bytes, handles: UnsafeMutableBufferPointer(start: nil, count: 0))
+    e.put(grantId.low)
+    e.put(grantId.high)
+    return try e.finish()
+  }
+
+  /// Builds an `entitlementChanged` event, moving the replacement page into
+  /// the first handle slot of the message.
+  public static func encodeEntitlementChangedEvent(
+    page: Handle, into bytes: UnsafeMutableRawBufferPointer,
+    handles: UnsafeMutableBufferPointer<Handle>
+  ) throws(TesseraError) -> Int {
+    guard page.isValid else { throw TesseraError(.invalidArgument) }
+    var e = eventEncoder(entitlementChanged, into: bytes, handles: handles)
+    e.put(handle: page)
+    return try e.finish()
+  }
+
+  static func validPowerInfoRecord(_ record: UnsafeRawBufferPointer) -> Bool {
+    guard record.count == PowerInfo.byteCount, PowerInfo(wire: record) != nil,
+      Wire.u8(record, 16) <= 1,
+      wirePaddingIsZero(record, from: 17, to: 24), wirePaddingIsZero(record, from: 52, to: 56)
+    else { return false }
+    return true
+  }
+
+  /// Builds a `powerChanged` event from the canonical 64-byte PowerInfo
+  /// record. Reserved bytes must be zero, exactly as the shared page's
+  /// producer writes them.
+  public static func encodePowerChangedEvent(
+    info record: UnsafeRawBufferPointer, into bytes: UnsafeMutableRawBufferPointer
+  ) throws(TesseraError) -> Int {
+    guard validPowerInfoRecord(record) else { throw TesseraError(.invalidArgument) }
+    var e = eventEncoder(
+      powerChanged, into: bytes, handles: UnsafeMutableBufferPointer(start: nil, count: 0))
+    e.putFixed(bytes: record)
+    return try e.finish()
+  }
+
+  public static func encodeThermalChangedEvent(
+    level: UInt32, into bytes: UnsafeMutableRawBufferPointer
+  ) throws(TesseraError) -> Int {
+    guard level <= 3 else { throw TesseraError(.invalidArgument) }
+    var e = eventEncoder(
+      thermalChanged, into: bytes, handles: UnsafeMutableBufferPointer(start: nil, count: 0))
+    e.put(level)
+    return try e.finish()
+  }
+
+  /// Builds a `networkChanged` event. The summary is the event's raw body;
+  /// because a wire message is eight-byte-aligned and the reader passes the
+  /// whole body through, only an already aligned summary has an exact
+  /// round trip.
+  public static func encodeNetworkChangedEvent(
+    summary: UnsafeRawBufferPointer, into bytes: UnsafeMutableRawBufferPointer
+  ) throws(TesseraError) -> Int {
+    guard summary.count % 8 == 0 else { throw TesseraError(.invalidArgument) }
+    var e = eventEncoder(
+      networkChanged, into: bytes, handles: UnsafeMutableBufferPointer(start: nil, count: 0))
+    e.putFixed(bytes: summary)
+    return try e.finish()
+  }
+
+  public static func encodeDeviceChangedEvent(
+    deviceClass: DeviceClass, deviceId: UInt64, added: Bool,
+    into bytes: UnsafeMutableRawBufferPointer
+  ) throws(TesseraError) -> Int {
+    var e = eventEncoder(
+      deviceChanged, into: bytes, handles: UnsafeMutableBufferPointer(start: nil, count: 0))
+    e.putEnum(deviceClass.rawValue)
+    e.put(deviceId)
+    e.put(added)
+    return try e.finish()
+  }
+
+  public static func encodeVolumeChangedEvent(
+    mounted: Bool, path: UnsafeRawBufferPointer, into bytes: UnsafeMutableRawBufferPointer
+  ) throws(TesseraError) -> Int {
+    guard wireValidUTF8(path) else { throw TesseraError(.invalidArgument) }
+    var e = eventEncoder(
+      volumeChanged, into: bytes, handles: UnsafeMutableBufferPointer(start: nil, count: 0))
+    e.put(mounted)
+    e.put(bytes: path)
+    return try e.finish()
+  }
+
+  public static func encodeLocaleChangedEvent(
+    locale: UnsafeRawBufferPointer, into bytes: UnsafeMutableRawBufferPointer
+  ) throws(TesseraError) -> Int {
+    guard wireValidUTF8(locale) else { throw TesseraError(.invalidArgument) }
+    var e = eventEncoder(
+      localeChanged, into: bytes, handles: UnsafeMutableBufferPointer(start: nil, count: 0))
+    e.put(bytes: locale)
+    return try e.finish()
+  }
+
+  static func validRealtimeDetailsRecord(_ record: UnsafeRawBufferPointer) -> Bool {
+    guard record.count == RealtimeDetails.byteCount, Wire.u8(record, 8) <= 1,
+      wirePaddingIsZero(record, from: 9, to: 16)
+    else { return false }
+    return true
+  }
+
+  /// Builds a `timeChanged` event from the canonical 32-byte
+  /// RealtimeDetails record.
+  public static func encodeTimeChangedEvent(
+    details record: UnsafeRawBufferPointer, into bytes: UnsafeMutableRawBufferPointer
+  ) throws(TesseraError) -> Int {
+    guard validRealtimeDetailsRecord(record) else { throw TesseraError(.invalidArgument) }
+    var e = eventEncoder(
+      timeChanged, into: bytes, handles: UnsafeMutableBufferPointer(start: nil, count: 0))
+    e.putFixed(bytes: record)
+    return try e.finish()
+  }
 }
 
 public enum LifecycleState: UInt32, Sendable {
@@ -165,20 +357,13 @@ public enum SystemEvent {
       let low: UInt64 = try d.get()
       return GrantId(low: low, high: try d.get())
     }
-    func record(_ d: inout MessageDecoder, _ size: Int) throws(TesseraError)
-      -> UnsafeRawBufferPointer
-    {
-      let all = d.bytes
-      let start = (d.offset + 7) & ~7
-      guard start + size <= all.count else { throw TesseraError(.invalidArgument) }
-      return UnsafeRawBufferPointer(rebasing: all[start..<start + size])
-    }
     func enumeration<T: RawRepresentable>(_ d: inout MessageDecoder, _: T.Type)
       throws(TesseraError) -> T where T.RawValue == UInt32
     {
       guard let value = T(rawValue: try d.get()) else { throw TesseraError(.invalidArgument) }
       return value
     }
+    var exactBody = true
     switch d.header.ordinal {
     case SystemProtocol.lifecycle:
       let sequence: UInt64 = try d.get()
@@ -204,7 +389,10 @@ public enum SystemEvent {
       guard let page = try d.getHandle() else { throw TesseraError(.invalidArgument) }
       self = .entitlementChanged(page)
     case SystemProtocol.powerChanged:
-      guard let info = PowerInfo(wire: try record(&d, PowerInfo.byteCount)) else {
+      let powerRecord = try d.getFixed(size: PowerInfo.byteCount)
+      guard SystemProtocol.validPowerInfoRecord(powerRecord),
+        let info = PowerInfo(wire: powerRecord)
+      else {
         throw TesseraError(.invalidArgument)
       }
       self = .powerChanged(info)
@@ -213,6 +401,7 @@ public enum SystemEvent {
       guard level <= 3 else { throw TesseraError(.invalidArgument) }
       self = .thermalChanged(level: level)
     case SystemProtocol.networkChanged:
+      exactBody = false
       self = .networkChanged(
         summary: UnsafeRawBufferPointer(rebasing: bytes[MessageHeader.byteCount...]))
     case SystemProtocol.deviceChanged:
@@ -225,9 +414,15 @@ public enum SystemEvent {
     case SystemProtocol.localeChanged:
       self = .localeChanged(locale: try d.getString())
     case SystemProtocol.timeChanged:
-      self = .timeChanged(RealtimeDetails(wire: try record(&d, RealtimeDetails.byteCount)))
+      let timeRecord = try d.getFixed(size: RealtimeDetails.byteCount)
+      guard SystemProtocol.validRealtimeDetailsRecord(timeRecord) else {
+        throw TesseraError(.invalidArgument)
+      }
+      self = .timeChanged(RealtimeDetails(wire: timeRecord))
     default:
+      exactBody = false
       self = .unknown(ordinal: d.header.ordinal)
     }
+    if exactBody { try d.finish() }
   }
 }
