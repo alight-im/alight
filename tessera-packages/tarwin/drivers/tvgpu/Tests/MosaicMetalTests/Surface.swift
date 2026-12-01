@@ -1,3 +1,4 @@
+#if canImport(Metal)
 import Metal
 import MosaicMetal
 import TvGpuGuest
@@ -124,3 +125,4 @@ final class SurfaceTests: XCTestCase {
     XCTAssertFalse(lane.reusable)
   }
 }
+#endif
