@@ -1,8 +1,9 @@
 import TarwinProbe
 
-// Compiler-side view of verified TIR, not a guest wire format. The structured
-// control-flow pass supplies a postorder DAG. Bounds come from range analysis,
-// not from untrusted module annotations. A leaf is one decoded instruction.
+// Compiler-side view of a verified Embedded Swift probe, not a guest wire
+// format. The structured control-flow pass supplies a postorder DAG. Bounds
+// come from range analysis, not from untrusted module annotations. A leaf is
+// one decoded instruction.
 public struct ByteRead {
   public let offset: UInt64
   public let width: UInt64
@@ -30,23 +31,57 @@ public struct Bound {
     self.bound = bound
   }
 }
+// elementBound is the exclusive upper bound the range proof establishes for
+// the dynamic element index. Direct loads and stores are valid only in array
+// and per-CPU-array maps; hash tables and rings are manipulated through their
+// helpers so probes cannot corrupt their internal ordering or cursors.
+public struct MapAccess {
+  public let map: Int
+  public let elementBound: UInt64
+  public let elementOffset: UInt64
+  public let width: UInt64
+
+  public init(map: Int, elementBound: UInt64, elementOffset: UInt64, width: UInt64) {
+    self.map = map
+    self.elementBound = elementBound
+    self.elementOffset = elementOffset
+    self.width = width
+  }
+}
 public enum ProbeTerm {
   case definedScalar
   case context(ByteRead)
   case helper(ProbeEffect)
+  case mapLoad(MapAccess)
+  case mapStore(MapAccess)
   case sequence(Edges)
   case choice(Edges)
   case counted(Bound)
   case directCall(Int)
+  case assembly, targetIntrinsic, rawPointerConversion, unmanagedInstruction
+  case heapAllocation, indirectCall
   case unprovenLoop, unsupported
 }
 public enum AnalysisFailure: Error {
-  case empty, invalidGraph, bounds, hookEffect, forbidden, budget
+  case empty, invalidGraph, bounds, hookEffect, forbidden, budget, mapAccess
+}
+
+func directMapAccessValid(_ access: MapAccess, _ maps: [ProbeMapShape]) -> Bool {
+  guard access.map >= 0, access.map < maps.count, access.width != 0,
+    access.elementBound != 0
+  else { return false }
+  let shape = maps[access.map]
+  guard shape.kind == .arrayMap || shape.kind == .perCpu,
+    access.elementBound <= shape.capacity,
+    access.elementOffset <= shape.elementSize,
+    access.width <= shape.elementSize - access.elementOffset
+  else { return false }
+  return true
 }
 
 public func worstCase(
   _ terms: [ProbeTerm], _ contextBytes: UInt64,
-  _ hook: ProbeHook
+  _ hook: ProbeHook, maps: [ProbeMapShape] = []
 ) -> Result<UInt64, AnalysisFailure> {
   if terms.count == 0 { return .failure(.empty) }
   if terms.count > 1_000_000 { return .failure(.budget) }
@@ -65,6 +100,11 @@ public func worstCase(
 
     case .helper(let action):
       if !effectAllowed(hook, action) { return .failure(.hookEffect) }
+      n = UInt64(1)
+
+    case .mapLoad(let access), .mapStore(let access):
+      if !effectAllowed(hook, .mapAccess) { return .failure(.hookEffect) }
+      if !directMapAccessValid(access, maps) { return .failure(.mapAccess) }
       n = UInt64(1)
 
     case .sequence(let edges):
@@ -90,7 +130,9 @@ public func worstCase(
       n = loopCost(costs[body], bound)
 
     case .unprovenLoop: return .failure(.bounds)
-    case .unsupported: return .failure(.forbidden)
+    case .assembly, .targetIntrinsic, .rawPointerConversion, .unmanagedInstruction,
+      .heapAllocation, .indirectCall, .unsupported:
+      return .failure(.forbidden)
     }
     if n > ProbeLimit.instructions { return .failure(.budget) }
     costs.append(n)
