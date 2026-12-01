@@ -676,6 +676,46 @@ public struct ProcessImageMemoryInstaller<Port: ProtectedMemoryPort, Provider: P
     return populated
   }
 
+  /// Serve a fault at `address` in the code of an installed image.
+  ///
+  /// The fault address is a process address, not an image RVA: this entry
+  /// point proves it is inside the image's exact code extent before any
+  /// storage is read. Pages of the instance arrive in the code object's
+  /// order, so a fault can require
+  /// earlier pages as well as the faulting one; `pageBudget` bounds how many
+  /// pages this call verifies. Progress is never lost: `.unavailable` after
+  /// the budget is spent may be retried, while a verification failure keeps
+  /// the exact terminating answer `codePageFault` produced. The machine
+  /// state advanced by every read, revocation or object destruction is
+  /// written back to the image's resources. Nil when `image` is not open
+  /// and installed; `.notCode` when the address names no code page of it.
+  public mutating func faultCode(
+    of image: Int, address: UInt64, frame: UnsafeMutableBufferPointer<UInt8>,
+    witnessScratch: UnsafeMutableRawBufferPointer, pageBudget: Int
+  ) -> CodePageFault? {
+    guard var open = opened(image), let bound = open.bound, let placement = open.placement
+    else { return nil }
+    guard var mapping = ImageInstanceMapping(
+      of: bound.instance, code: open.resources.code, objects: objects,
+      storage: open.hold.storage, frame: frame, machine: open.resources.machine)
+    else { return nil }
+    let base = placement.range.lowerBound
+    let codeStart = base + mapping.codeRVA
+    let codeBytes = mapping.codePages * mapping.pageSize
+    guard address >= codeStart, address - codeStart < codeBytes else { return .notCode }
+    let populated = protected.populateImageCode(
+      open.resources.code, image: bound.instance.image, nodes: open.resources.pageNodes,
+      witnessScratch: witnessScratch, pageBudget: pageBudget, memory: &mapping)
+    open.resources.machine = mapping.machine
+    slots[image].open = open
+    switch populated {
+    case .mapped: return .published
+    case .more, .invalid, .mapFailed: return .unavailable
+    case .notExecutable: return .notExecutable
+    case .stopped(let fault): return fault
+    }
+  }
+
   /// The executable segment of an open image, with its page index.
   public func code(of image: Int) -> NativeExecutableSegment? { opened(image)?.resources.code }
 }

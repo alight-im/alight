@@ -241,6 +241,7 @@ final class ClosureImage {
   let validated: LinkValidatedImage
   let exports: ImageExportIndex
   let code: NativeExecutableSegment
+  let pageNodes: UnsafeBufferPointer<BlakeCv>
   let admission: LoaderExecutionAdmission
   private var releases: [() -> Void] = []
 
@@ -317,6 +318,7 @@ final class ClosureImage {
         file: file, image: inspected, programHeader: 64, index: index)
     else { return nil }
     self.code = code
+    pageNodes = UnsafeBufferPointer(nodes)
     admission = .admitted(inspected, KernelEntitlements(mask: 0))
   }
 
@@ -641,6 +643,7 @@ final class ProcessImageClosureLoadTests: XCTestCase {
       }(),
       machine: ClosureMachine(storage: image.fixtureBytes, objects: objects),
       validatedLink: image.validated,
+      pageNodes: image.pageNodes,
       token: token)
   }
 
@@ -875,6 +878,61 @@ final class ProcessImageClosureLoadTests: XCTestCase {
     XCTAssertEqual(installer.openCount, 0)
     for name in ["aaa", "bbb"] {
       XCTAssertEqual(Array(name.utf8).withUnsafeBytes { modules.state(of: $0) }, .absent)
+    }
+  }
+
+  // A fault uses the process address of the exact code extent, not an image
+  // RVA or a nearby reservation hole. The first valid fault populates and
+  // maps the code object; an address before the code is an ordinary fault.
+  func testACodeFaultIsTranslatedFromTheProcessAddressExactly() throws {
+    guard let harness = Harness() else { throw XCTSkip("harness does not build") }
+    var installer = harness.installer()
+    guard
+      let opened = openedClosure(harness, installer: &installer)
+    else { throw XCTSkip("closure fixtures do not build") }
+    var closure = opened.closure
+    let records = moduleTable()
+    defer { records.deallocate() }
+    var modules = ImageModuleTable(records: records)
+    let witness = UnsafeMutableRawBufferPointer.allocate(byteCount: 4096, alignment: 16)
+    witness.initializeMemory(as: UInt8.self, repeating: 0)
+    defer { witness.deallocate() }
+
+    let (result, _, _, handles) = runBatch(
+      installer: &installer, closure: &closure, slots: opened.slots, order: opened.order,
+      starts: opened.starts, modules: &modules)
+    XCTAssertEqual(result, .installed)
+    let slot = opened.slots[0]
+    let base = closure[0].base
+    let code = try XCTUnwrap(installer.code(of: slot))
+
+    let extent = ((code.fileBytes + code.pageSize - 1) / code.pageSize) * code.pageSize
+    XCTAssertEqual(
+      installer.faultCode(
+        of: slot, address: base, frame: harness.frame,
+        witnessScratch: witness, pageBudget: 1),
+      .notCode)
+    XCTAssertEqual(
+      installer.faultCode(
+        of: slot, address: base + code.rva + extent, frame: harness.frame,
+        witnessScratch: witness, pageBudget: 1),
+      .notCode)
+    XCTAssertEqual(
+      installer.faultCode(
+        of: slot, address: base + code.rva + extent - 1, frame: harness.frame,
+        witnessScratch: witness, pageBudget: 1),
+      .published)
+
+    var boundHandles = handles
+    opened.order.withUnsafeBufferPointer { orderBuffer in
+      boundHandles.withUnsafeMutableBufferPointer { handleBuffer in
+        withdrawLinkClosureBindings(handles: handleBuffer, order: orderBuffer, modules: &modules)
+      }
+    }
+    for step in opened.order.reversed() {
+      let slot = opened.slots[Int(step.image)]
+      installer.remove(slot)
+      installer.close(slot)
     }
   }
 
