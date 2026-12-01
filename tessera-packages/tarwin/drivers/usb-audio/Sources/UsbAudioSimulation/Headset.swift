@@ -40,6 +40,10 @@ public final class SimulatedHeadset: SimulatedUsbDevice {
     public var interval: UInt8 = 4
     /// A second playback setting of 24-bit samples.
     public var wideSetting = true
+    /// A playback setting of 8-bit samples; unsigned PCM8 unless
+    /// `signedEightBit` is set, when it is signed one-byte PCM.
+    public var eightBitSetting = false
+    public var signedEightBit = false
     /// Keep every byte played, not only their count.
     public var keepsSamples = true
     /// Volume range in 1/256 dB.
@@ -75,6 +79,14 @@ public final class SimulatedHeadset: SimulatedUsbDevice {
   private var driftReported = false
 
   private var two: Bool { options.revisionTwo }
+  /// Bytes in one stereo frame of the playback alternate in effect.
+  private var playbackFrameBytes: Int {
+    switch alternates[1] ?? 0 {
+    case 2: return 6
+    case 3: return 2
+    default: return 4
+    }
+  }
   /// Microseconds between service intervals of the data endpoints.
   public var servicePeriod: Int { two ? 125 << Int(options.interval - 1) : 1000 }
   /// The rate the device's own clock gives, in frames a second, 16.16.
@@ -141,14 +153,17 @@ public final class SimulatedHeadset: SimulatedUsbDevice {
     ]
 
     // A streaming setting's class descriptors.
-    func format(link: UInt8, channels: UInt8, bytes: UInt8) -> [UInt8] {
+    func format(link: UInt8, channels: UInt8, bytes: UInt8, pcm8: Bool = false) -> [UInt8] {
       if two {
+        // bmFormats: bit 0 signed PCM, bit 1 PCM8, bit 2 IEEE float.
+        let format: UInt8 = pcm8 ? (options.signedEightBit ? 1 : 2) : 1
         return [
-          16, 0x24, 1, link, 0, 1, 1, 0, 0, 0, channels, channels == 2 ? 3 : 0, 0, 0, 0, 0,
+          16, 0x24, 1, link, 0, 1, format, 0, 0, 0, channels, channels == 2 ? 3 : 0, 0, 0, 0, 0,
           6, 0x24, 2, 1, bytes, bytes * 8,
         ]
       }
-      var d: [UInt8] = [7, 0x24, 1, link, 1, 0x01, 0x00]
+      let tag: UInt8 = pcm8 ? (options.signedEightBit ? 1 : 2) : 1
+      var d: [UInt8] = [7, 0x24, 1, link, 1, tag, 0x00]
       d += [UInt8(8 + 3 * options.rates.count), 0x24, 2, 1, channels, bytes, bytes * 8, UInt8(options.rates.count)]
       for rate in options.rates { d += [UInt8(rate & 0xff), UInt8(rate >> 8 & 0xff), UInt8(rate >> 16)] }
       return d
@@ -167,7 +182,7 @@ public final class SimulatedHeadset: SimulatedUsbDevice {
       }
       return endpoint
     }
-    func playback(_ alternate: UInt8, bytes: UInt8) -> SimulatedInterface {
+    func playback(_ alternate: UInt8, bytes: UInt8, pcm8: Bool = false) -> SimulatedInterface {
       let asynchronous = options.asynchronous || options.implicitFeedback
       var endpoints = [
         data(
@@ -189,7 +204,7 @@ public final class SimulatedHeadset: SimulatedUsbDevice {
       }
       return SimulatedInterface(
         number: 1, alternate: alternate, classCode: 1, subclass: 2, interfaceProtocol: version,
-        endpoints: endpoints, extra: format(link: 1, channels: 2, bytes: bytes))
+        endpoints: endpoints, extra: format(link: 1, channels: 2, bytes: bytes, pcm8: pcm8))
     }
     func idle(_ number: UInt8) -> SimulatedInterface {
       SimulatedInterface(
@@ -198,6 +213,7 @@ public final class SimulatedHeadset: SimulatedUsbDevice {
     }
     interfaces += [idle(1), playback(1, bytes: 2)]
     if options.wideSetting { interfaces.append(playback(2, bytes: 3)) }
+    if options.eightBitSetting { interfaces.append(playback(3, bytes: 1, pcm8: true)) }
     interfaces += [
       idle(2),
       SimulatedInterface(
@@ -389,7 +405,7 @@ public final class SimulatedHeadset: SimulatedUsbDevice {
 
   public override func isochronousOutput(endpoint: UInt8, data: [UInt8]) {
     guard endpoint == 0x01 else { return }
-    let frameBytes = alternates[1] == 2 ? 6 : 4
+    let frameBytes = playbackFrameBytes
     guard data.count % frameBytes == 0 else {
       return noteProtocolError("a playback packet that is not whole frames: \(data.count) bytes")
     }
@@ -426,7 +442,7 @@ public final class SimulatedHeadset: SimulatedUsbDevice {
     case 0x84:
       // The implicit-feedback input carries audio data whose packet size
       // is the device's playback rate. Its contents are not the point.
-      let frameBytes = alternates[1] == 2 ? 6 : 4
+      let frameBytes = playbackFrameBytes
       implicitCarry += deviceRate * UInt64(servicePeriod) / 1_000_000
       let frames = min(Int(implicitCarry >> 16), length / frameBytes)
       implicitCarry &= 0xffff
