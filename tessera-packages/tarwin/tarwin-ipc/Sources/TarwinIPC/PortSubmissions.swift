@@ -1,0 +1,289 @@
+import Synchronization
+
+private func submissionWord(_ r: borrowing RingRecord, _ index: Int) -> UInt64 {
+  UInt64(r.words[index]) | UInt64(r.words[index + 1]) << 32
+}
+
+private func submissionWord(_ r: inout RingRecord, _ index: Int, _ value: UInt64) {
+  r.words[index] = UInt32(truncatingIfNeeded: value)
+  r.words[index + 1] = UInt32(value >> 32)
+}
+
+/// The fixed 64-byte header shared by every operation submitted through a
+/// port ring. Operations whose public call needs more than four argument
+/// words put a pointer to a typed parameter block in those words; variable
+/// user memory never overlaps this record.
+///
+/// The ring is writable by an untrusted process. Parsing is therefore total:
+/// every malformed or reserved field is rejected before a backend interprets
+/// an operand. Words 16...31 are outside a 64-byte port record and must be
+/// zero in the private copy made by RingEndpoint.
+public struct PortSubmissionFrame {
+  public let key: UInt64
+  public let opcode: UInt32
+  public let object: UInt64
+  public let deadline: UInt64
+  public let argument0: UInt64
+  public let argument1: UInt64
+  public let argument2: UInt64
+  public let argument3: UInt64
+
+  public init(
+    key: UInt64, opcode: UInt32, object: UInt64, deadline: UInt64,
+    argument0: UInt64 = 0, argument1: UInt64 = 0, argument2: UInt64 = 0,
+    argument3: UInt64 = 0
+  ) {
+    self.key = key
+    self.opcode = opcode
+    self.object = object
+    self.deadline = deadline
+    self.argument0 = argument0
+    self.argument1 = argument1
+    self.argument2 = argument2
+    self.argument3 = argument3
+  }
+
+  public init?(record r: borrowing RingRecord) {
+    guard r.words[2] != 0, r.words[3] == 0 else { return nil }
+    for i in 16..<32 where r.words[i] != 0 { return nil }
+    self.init(
+      key: submissionWord(r, 0), opcode: r.words[2], object: submissionWord(r, 4),
+      deadline: submissionWord(r, 6), argument0: submissionWord(r, 8),
+      argument1: submissionWord(r, 10), argument2: submissionWord(r, 12),
+      argument3: submissionWord(r, 14))
+  }
+
+  public func record() -> RingRecord {
+    var r = RingRecord()
+    submissionWord(&r, 0, key)
+    r.words[2] = opcode
+    submissionWord(&r, 4, object)
+    submissionWord(&r, 6, deadline)
+    submissionWord(&r, 8, argument0)
+    submissionWord(&r, 10, argument1)
+    submissionWord(&r, 12, argument2)
+    submissionWord(&r, 14, argument3)
+    return r
+  }
+}
+
+/// Bits 24...31 namespace the operation so every backend sharing one ring
+/// has a collision-free opcode space. Namespace zero is the core object set
+/// interpreted here; device, filesystem, network and other backends use
+/// nonzero namespaces assigned beside their ring protocols. Bits 0...23 are
+/// the operation within that namespace.
+public enum PortSubmissionOpcode: UInt32 {
+  case signalWait = 1
+  case timerSet = 2
+  case timerSetPeriodic = 3
+  case channelWrite = 4
+  case channelRead = 5
+  case channelCall = 6
+
+  public static func namespace(_ opcode: UInt32) -> UInt32 { opcode >> 24 }
+  public static func operation(_ opcode: UInt32) -> UInt32 { opcode & 0x00ff_ffff }
+}
+
+public enum WaitOptions: UInt64, Equatable {
+  case once = 0
+  case `repeat` = 1
+  case edge = 2
+}
+
+public struct SignalWaitSubmission {
+  public let mask: UInt32
+  public let options: WaitOptions
+  public init?(mask: UInt32, options: WaitOptions) {
+    guard mask != 0 else { return nil }
+    self.mask = mask
+    self.options = options
+  }
+}
+
+public struct TimerSubmission {
+  public let first: UInt64
+  public let period: UInt64
+  public let slack: UInt64
+  public let wake: Bool
+  public init(first: UInt64, period: UInt64, slack: UInt64, wake: Bool) {
+    self.first = first
+    self.period = period
+    self.slack = slack
+    self.wake = wake
+  }
+}
+
+public struct ChannelMessageSubmission {
+  public let bytesAddress: UInt64
+  public let byteCount: UInt64
+  public let handlesAddress: UInt64
+  public let handleCount: UInt64
+
+  public init(bytesAddress: UInt64, byteCount: UInt64, handlesAddress: UInt64, handleCount: UInt64) {
+    self.bytesAddress = bytesAddress
+    self.byteCount = byteCount
+    self.handlesAddress = handlesAddress
+    self.handleCount = handleCount
+  }
+}
+
+/// The 64-byte user-memory parameter block of a ring Channel.call. It is
+/// copied once, before the operation is armed; all range, alignment and
+/// permission checks remain composition responsibilities. Counts are full
+/// words here even though the channel limits make their high bits zero.
+public struct ChannelCallParameters {
+  public let requestAddress: UInt64
+  public let requestByteCount: UInt64
+  public let requestHandlesAddress: UInt64
+  public let requestHandleCount: UInt64
+  public let responseAddress: UInt64
+  public let responseByteCapacity: UInt64
+  public let responseHandlesAddress: UInt64
+  public let responseHandleCapacity: UInt64
+
+  public init?(
+    requestAddress: UInt64, requestByteCount: UInt64,
+    requestHandlesAddress: UInt64, requestHandleCount: UInt64,
+    responseAddress: UInt64, responseByteCapacity: UInt64,
+    responseHandlesAddress: UInt64, responseHandleCapacity: UInt64
+  ) {
+    // A call needs the 24-byte service wire header whose transaction id is
+    // matched; smaller response buffers are legal and produce BufferTooSmall.
+    // Request dimensions are message dimensions and therefore bounded.
+    // Response dimensions are only output capacities: a caller may provide a
+    // larger buffer or handle array, while the reply itself remains bounded
+    // by the channel. Their user ranges are checked by composition.
+    guard (24...65536).contains(requestByteCount), requestHandleCount <= 64
+    else { return nil }
+    self.requestAddress = requestAddress
+    self.requestByteCount = requestByteCount
+    self.requestHandlesAddress = requestHandlesAddress
+    self.requestHandleCount = requestHandleCount
+    self.responseAddress = responseAddress
+    self.responseByteCapacity = responseByteCapacity
+    self.responseHandlesAddress = responseHandlesAddress
+    self.responseHandleCapacity = responseHandleCapacity
+  }
+
+  public init?(words: UnsafeBufferPointer<UInt64>) {
+    guard words.count == 8 else { return nil }
+    self.init(
+      requestAddress: words[0], requestByteCount: words[1],
+      requestHandlesAddress: words[2], requestHandleCount: words[3],
+      responseAddress: words[4], responseByteCapacity: words[5],
+      responseHandlesAddress: words[6], responseHandleCapacity: words[7])
+  }
+
+  public func write(into words: UnsafeMutableBufferPointer<UInt64>) -> Bool {
+    guard words.count == 8 else { return false }
+    words[0] = requestAddress
+    words[1] = requestByteCount
+    words[2] = requestHandlesAddress
+    words[3] = requestHandleCount
+    words[4] = responseAddress
+    words[5] = responseByteCapacity
+    words[6] = responseHandlesAddress
+    words[7] = responseHandleCapacity
+    return true
+  }
+}
+
+public enum PortSubmissionPayload {
+  case signalWait(SignalWaitSubmission)
+  case timer(TimerSubmission, periodic: Bool)
+  case channelWrite(ChannelMessageSubmission)
+  case channelRead(ChannelMessageSubmission)
+  case channelCall(parameterBlock: UInt64)
+}
+
+/// One validated IPC operation in a port submission ring. I/O backends use
+/// PortSubmissionFrame for their own opcode spaces; this type is the IPC,
+/// timer and signal operation set that TarwinIPC itself interprets.
+public struct PortSubmission {
+  public let key: UInt64
+  public let object: UInt64
+  public let deadline: UInt64
+  public let payload: PortSubmissionPayload
+
+  public init?(frame: PortSubmissionFrame) {
+    guard frame.object != 0,
+      let opcode = PortSubmissionOpcode(rawValue: frame.opcode)
+    else { return nil }
+    key = frame.key
+    object = frame.object
+    deadline = frame.deadline
+    switch opcode {
+    case .signalWait:
+      guard frame.deadline == 0, frame.argument0 <= UInt64(UInt32.max),
+        frame.argument2 == 0, frame.argument3 == 0,
+        let options = WaitOptions(rawValue: frame.argument1),
+        let wait = SignalWaitSubmission(mask: UInt32(frame.argument0), options: options)
+      else { return nil }
+      payload = .signalWait(wait)
+    case .timerSet, .timerSetPeriodic:
+      let periodic = opcode == .timerSetPeriodic
+      // The common deadline lane is an operation timeout where the public
+      // operation has one. Timers do not: their first fire instant is
+      // operation data, so the lane stays zero here.
+      guard frame.deadline == 0, frame.argument3 & ~1 == 0,
+        periodic ? frame.argument2 != 0 : frame.argument2 == 0
+      else { return nil }
+      payload = .timer(
+        TimerSubmission(
+          first: frame.argument0, period: periodic ? frame.argument2 : 0,
+          slack: frame.argument1, wake: frame.argument3 & 1 != 0),
+        periodic: periodic)
+    case .channelWrite, .channelRead:
+      guard frame.deadline == 0 else { return nil }
+      if opcode == .channelWrite {
+        guard channelMessageFits(frame.argument1, frame.argument3) else { return nil }
+      }
+      let message = ChannelMessageSubmission(
+        bytesAddress: frame.argument0, byteCount: frame.argument1,
+        handlesAddress: frame.argument2, handleCount: frame.argument3)
+      payload = opcode == .channelWrite ? .channelWrite(message) : .channelRead(message)
+    case .channelCall:
+      guard frame.argument1 == 64, frame.argument2 == 0, frame.argument3 == 0,
+        frame.argument0 != 0
+      else { return nil }
+      payload = .channelCall(parameterBlock: frame.argument0)
+    }
+  }
+
+  public init?(record: borrowing RingRecord) {
+    guard let frame = PortSubmissionFrame(record: record) else { return nil }
+    self.init(frame: frame)
+  }
+}
+
+/// Allocator-facing initializer for one fresh A.4 ring pair. The caller owns
+/// the underlying Memory object and keeps it pinned until both endpoints are
+/// torn down. This type neither resets a live ring nor interprets trailing
+/// pages past the exact ring storage.
+public struct RingMapping {
+  private let words: UnsafeBufferPointer<Atomic<UInt32>>
+
+  /// The exact initialized ring storage. It remains valid only while the
+  /// caller keeps its Memory allocation pinned and mapped.
+  public var storage: UnsafeBufferPointer<Atomic<UInt32>> { words }
+
+  public init?(initializing memory: UnsafeMutableRawBufferPointer, count: UInt32, stride: UInt32) {
+    let geometry = RingGeometry(count: count, stride: stride)
+    guard MemoryLayout<Atomic<UInt32>>.stride == 4,
+      geometry.fits(UInt64(memory.count)), let base = memory.baseAddress,
+      UInt(bitPattern: base) & 63 == 0
+    else { return nil }
+    let wordCount = (Int(RingFormat.records) + 2 * Int(count) * Int(stride)) / 4
+    let storage = base.bindMemory(to: Atomic<UInt32>.self, capacity: wordCount)
+    for i in 0..<wordCount { storage.advanced(by: i).initialize(to: Atomic(0)) }
+    words = UnsafeBufferPointer(start: storage, count: wordCount)
+    words[0].store(RingFormat.magic, ordering: .relaxed)
+    words[1].store(UInt32(RingFormat.version), ordering: .relaxed)
+    words[2].store(count, ordering: .relaxed)
+    words[3].store(stride, ordering: .releasing)
+  }
+
+  public func endpoint(completion: Bool, producer: Bool) -> RingEndpoint? {
+    RingEndpoint(fresh: words, completion: completion, producer: producer)
+  }
+}

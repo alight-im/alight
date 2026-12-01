@@ -87,6 +87,48 @@ public struct TimerTable: ~Copyable {
     count -= 1
   }
 
+  /// Arm a timer submitted through a port ring. The ring binding is the
+  /// destination-port authority, so no destination handle is present in the
+  /// operation: the timer completes only on the port whose submission ring
+  /// carried it. The caller holds that port's lock and passes its queue
+  /// directly. Validation of the timer handle, replacement cancellation and
+  /// capacity reservation otherwise exactly match Timer.set.
+  public mutating func armInPort<P: SignalPorts>(
+    process: UInt64, source: UInt64, first: UInt64, period: UInt64, wake: Bool,
+    wakeEntitled: Bool, key: UInt64, table: borrowing HandleTable,
+    at now: UInt64, port: UInt64, queue: inout CompletionPort, ports: inout P
+  ) -> TimerArmResult {
+    guard !wake || wakeEntitled else { return .notEntitled }
+    var object: UInt64 = 0
+    switch table.reader.pinWithinEpoch(source, kind: TarwinKind.timer, need: 8) {
+    case .invalidHandle: return .invalidHandle
+    case .wrongType: return .wrongType
+    case .accessDenied: return .denied
+    case .found(let ref):
+      object = ref.header.pointee.koid
+      ref.drop { _ in preconditionFailure("lost locked timer reference") }
+    }
+    guard let i = index(of: object) else { return .invalidHandle }
+    if let (oldPort, op) = disarm(i) {
+      if oldPort == port {
+        if let wakeCount = queue.finishCancellation(op, at: now, destroying: true), wakeCount > 0 {
+          ports.wake(port: port, count: wakeCount)
+        }
+      } else {
+        completeCancellation(oldPort, op, at: now, ports: &ports)
+      }
+    }
+    guard let owner = OperationHandle(process: process, name: source),
+      let op = queue.reserve(object: object, key: key, kind: 2, owner: owner, repeating: period != 0)
+    else { return .limit }
+    slots[i].port = port
+    slots[i].operation = op
+    slots[i].next = first
+    slots[i].period = period
+    slots[i].counted = 0
+    return .armed
+  }
+
   /// Under the caller's table writer lock, the timer table lock and the port
   /// lock. Re-arming replaces a pending arming; the replaced operation still
   /// completes, with Cancelled, because every submission is owed exactly one

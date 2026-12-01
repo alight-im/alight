@@ -1,0 +1,141 @@
+import TarwinObject
+
+/// Fixed bookkeeping for one kernel-private Service object binding. The
+/// object header storage backing the same index is uninitialized until the
+/// table mints a service there; callers supply both arrays for the table's
+/// whole lifetime.
+public struct ServiceBindingSlot {
+  fileprivate var endpoint: UInt64 = 0
+  fileprivate var end: ChannelEnd = .a
+  fileprivate var object: UnsafeMutablePointer<ObjectHeader>?
+  public init() {}
+}
+
+public enum ServiceBindResult {
+  case bound(ServiceEnd)
+  case duplicate
+  case noSpace
+  case unavailable
+}
+
+public enum ServiceUnbindResult: Equatable {
+  case unbound(service: UInt64)
+  case notFound
+}
+
+/// Bounded creator and index of the private Service objects required by
+/// Tarwin §16.4. Composition resolves the peer channel endpoint, asks this
+/// table for its binding (creating it on the first Service.receive), and
+/// never publishes the service object in a handle table. The table owns the
+/// object's sole kernel reference while bound: ServiceEnd values are borrowed
+/// witnesses valid only under the owner's channel/service lock. Before
+/// unbinding, composition must withdraw waiters and cancel active donations
+/// for the endpoint; violating that ordering is a kernel invariant failure.
+public struct ServiceBindingTable: ~Copyable {
+  private let slots: UnsafeMutableBufferPointer<ServiceBindingSlot>
+  private let objects: UnsafeMutableBufferPointer<ObjectHeader>
+  public private(set) var count = 0
+
+  public init?(
+    slots: UnsafeMutableBufferPointer<ServiceBindingSlot>,
+    objects: UnsafeMutableBufferPointer<ObjectHeader>
+  ) {
+    guard slots.count != 0, slots.count == objects.count,
+      slots.baseAddress != nil, objects.baseAddress != nil
+    else { return nil }
+    self.slots = slots
+    self.objects = objects
+  }
+
+  public var capacity: Int { slots.count }
+
+  private func index(ofEndpoint endpoint: UInt64) -> Int? {
+    for index in slots.indices where slots[index].endpoint == endpoint { return index }
+    return nil
+  }
+
+  /// Return the live binding for exactly this pair and end. Because object
+  /// koids are never reused, matching the endpoint also rejects a witness
+  /// presented for the opposite end or another channel pair.
+  public func binding(
+    endpoint: UInt64, pair: borrowing ChannelPair, end: ChannelEnd
+  ) -> ServiceEnd? {
+    guard endpoint != 0, pair.endpointKoid(end) == endpoint,
+      let index = index(ofEndpoint: endpoint), let object = slots[index].object
+    else { return nil }
+    return ServiceEnd(object: UnsafePointer(object), pair: pair, end: end)
+  }
+
+  /// Mint and bind a Service object for one channel endpoint. The object has
+  /// no rights: it is a scheduler and transport-binding identity, never a
+  /// user capability. At most one service may be bound to an endpoint, while
+  /// opposite ends of a duplex channel may carry independent services.
+  public mutating func bind(
+    source: borrowing KoidSource, ownerJob: UInt64,
+    pair: borrowing ChannelPair, end: ChannelEnd
+  ) -> ServiceBindResult {
+    guard ownerJob != 0 else { return .unavailable }
+    let endpoint = pair.endpointKoid(end)
+    guard endpoint != 0 else { return .unavailable }
+    guard index(ofEndpoint: endpoint) == nil else { return .duplicate }
+    var free = -1
+    for index in slots.indices where slots[index].endpoint == 0 {
+      free = index
+      break
+    }
+    guard free >= 0,
+      let header = ObjectHeader(
+        source: source, ownerJob: ownerJob, kind: TarwinKind.service, maximumRights: 0)
+    else { return free >= 0 ? .unavailable : .noSpace }
+    let object = objects.baseAddress! + free
+    object.initialize(to: consume header)
+    slots[free].endpoint = endpoint
+    slots[free].end = end
+    slots[free].object = object
+    count += 1
+    guard let service = ServiceEnd(object: UnsafePointer(object), pair: pair, end: end) else {
+      preconditionFailure("fresh service object did not form a binding witness")
+    }
+    return .bound(service)
+  }
+
+  private func destroy(_ index: Int) {
+    guard let object = slots[index].object else { return }
+    precondition(
+      object.pointee.release() == .destroy,
+      "private service object escaped its binding table")
+    object.deinitialize(count: 1)
+  }
+
+  /// Remove one endpoint binding after its waiters and active calls have been
+  /// torn down. The freshly minted object is destroyed here; no handle or
+  /// grant may ever keep it alive.
+  @discardableResult
+  public mutating func unbind(endpoint: UInt64) -> ServiceUnbindResult {
+    guard let index = index(ofEndpoint: endpoint), let object = slots[index].object else {
+      return .notFound
+    }
+    let service = object.pointee.koid
+    destroy(index)
+    slots[index].endpoint = 0
+    slots[index].object = nil
+    count -= 1
+    return .unbound(service: service)
+  }
+
+  /// Teardown convenience for channel-pair destruction. Returns the number of
+  /// endpoint bindings removed (zero, one or two).
+  @discardableResult
+  public mutating func unbindPair(_ pair: borrowing ChannelPair) -> UInt32 {
+    var removed: UInt32 = 0
+    if case .unbound = unbind(endpoint: pair.endpointKoid(.a)) { removed += 1 }
+    if case .unbound = unbind(endpoint: pair.endpointKoid(.b)) { removed += 1 }
+    return removed
+  }
+
+  deinit {
+    for index in slots.indices where slots[index].object != nil {
+      destroy(index)
+    }
+  }
+}

@@ -139,4 +139,39 @@ final class OperationScaleBenchmarkTests: XCTestCase {
     XCTAssertEqual(failures, 0)
     Self.checkScale(batchTimes, batch: batch, iterations: iterations, "port reserve+finish+take")
   }
+
+  /// One operation is copying no additional state while validating one fixed
+  /// submission record. Parsing must remain a constant-size decode even after
+  /// millions of logical submissions; the ring never scans entries backward.
+  func testPortSubmissionParsingCostDoesNotGrowAtScale() {
+    var record = PortSubmissionFrame(
+      key: 1, opcode: 3, object: 9, deadline: 0,
+      argument0: 100, argument1: 7, argument2: 50, argument3: 1
+    ).record()
+    let iterations = 4000
+    let batch = 500
+    var batchTimes: [UInt64] = []
+    var failures = 0
+    var checksum: UInt64 = 0
+    var start = Self.nanoseconds()
+    for iteration in 0..<iterations {
+      record.words[0] = UInt32(truncatingIfNeeded: iteration)
+      guard let submission = PortSubmission(record: record),
+        case .timer(let timer, periodic: true) = submission.payload,
+        timer.first == 100, timer.period == 50, timer.wake
+      else {
+        failures &+= 1
+        continue
+      }
+      checksum &+= submission.key &+ submission.object &+ timer.slack
+      if (iteration + 1) % batch == 0 {
+        let end = Self.nanoseconds()
+        batchTimes.append(end - start)
+        start = end
+      }
+    }
+    XCTAssertEqual(failures, 0)
+    XCTAssertGreaterThan(checksum, 0)
+    Self.checkScale(batchTimes, batch: batch, iterations: iterations, "port submission parse")
+  }
 }
