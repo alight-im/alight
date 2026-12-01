@@ -4,6 +4,9 @@
 public enum CPUFirmwareCapacitySource: UInt8, Equatable, Sendable {
   case acpiCPPC
   case deviceTree
+  /// Work capacity already in invariant platform units, without a
+  /// frequency conversion or a separate sustainable rating.
+  case invariantCapacity
 }
 
 /// A 192-bit unsigned integer in little-endian 64-bit limbs. Dynamic-power
@@ -148,6 +151,17 @@ public struct CPUFirmwareCapacity: Equatable, Sendable {
     guard capacity.high == 0 else { return nil }
     return Self(
       source: .deviceTree, maximumPerformance: capacity.low, nominalPerformance: capacity.low)
+  }
+
+  /// Capacity already measured as invariant work per unit time. The value
+  /// is both the maximum and the nominal evidence: a platform that uses
+  /// this form has no separate sustainable rating to distinguish.
+  @_semantics("tarwin.context.any")
+  public static func invariantCapacity(_ capacity: UInt32) -> Self? {
+    guard capacity != 0 else { return nil }
+    return Self(
+      source: .invariantCapacity, maximumPerformance: UInt64(capacity),
+      nominalPerformance: UInt64(capacity))
   }
 }
 
