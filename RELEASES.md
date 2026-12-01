@@ -167,7 +167,13 @@ fallback is deliberate even when a diff exists: deleting or renaming any
 `Package.swift` removes the current-checkout graph node that would map the
 deletion back to its package and reverse-close over the dependents the removal
 may have broken, so detection treats every covered package as dirty rather than
-risking a green run that exercises none of them.
+risking a green run that exercises none of them. Rename detection stays off
+in the validation diff itself: a cross-package move is a deletion plus an
+addition, so the package whose tree lost the file and its reverse dependency
+closure cannot go unbuilt. Object type changes stay in the diff as well,
+because replacing a source file or manifest with a symlink, submodule or
+another object type removes or changes a compile input rather than being no
+work.
 
 Matrix filtering also fails closed rather than converting automation defects
 into no-work passes. A missing detector output or malformed matrix entry
@@ -209,6 +215,17 @@ artifact retention window even when no validation range touched the package,
 while giving the closure-complete Linux matrix a standing verdict on
 environmental drift (toolchain, runner-image and dependency-host changes)
 outside any individual range.
+
+Every CI run is independent: `ci.yml` deliberately has no concurrency group,
+so a later dispatch never retires a queued or in-flight validation, matrix
+fan-out bounds only how many legs run at once, and every job carries a
+bounded timeout. Transient network loss is isolated from source verdicts
+rather than ignored: checkouts and artifact uploads retry once, compile and
+test failures with SwiftPM dependency-fetch outage signatures retry once,
+and validation-base fetches are bounded and retried before an
+everything-dirty fallback is accepted. A genuine resolution or compile
+failure either matches no outage signature or fails the retry exactly as
+before.
 
 `.github` is not package source. The workflow removes those paths from the
 package input and, whenever a validation range includes them, adds the first
@@ -275,11 +292,12 @@ timestamps when a product links through an archive. The release job
 aggregates the explicit result of every dependency: planning and validation
 must succeed, a platform matrix may skip only when it planned no binaries, and
 publication never runs after a failed, cancelled or unexpectedly skipped leg.
-It validates object format and machine architecture, requires exactly the
-planned artifact set, publishes `checksums.txt`, reconciles the uploaded asset
-set and downloads it back for a byte-for-byte comparison. Checkouts, artifact
-uploads and downloads, read-only tag and asset-state checks, and the
-publication mutation each retry once across a transient network failure;
+It validates executable object format and machine architecture, requires
+exactly the planned artifact set, publishes `checksums.txt`, reconciles the
+uploaded asset set and downloads it back for a byte-for-byte comparison.
+Checkouts, artifact uploads and downloads, read-only tag and asset-state
+checks, and the publication mutation each retry once across a transient
+network failure;
 partial downloads are discarded before retrying. Publication is idempotent,
 so a response lost after GitHub applied a create or upload resumes through
 the existing release and clobbering upload rather than being hidden as a
@@ -310,6 +328,14 @@ Binaries are staged from SwiftPM's own `--show-bin-path`, never by searching
 `.build`, so a stale or wrong-architecture artifact cannot be picked up; an
 empty staging directory is an error, and because the artifact round trip does
 not preserve executable bits every file is chmodded back before publishing.
+Every staged binary is validated when it is built and again after that round
+trip. Linux artifacts must carry the ELF `EXEC` type or the `DYN` type used
+by position-independent executables for the promised machine; macOS artifacts
+must carry an arm64 `MH_EXECUTE` Mach-O image. Fat and fat64 headers are
+followed through their slice bounds to the arm64 slice itself, so a truncated
+slice, an object file or a header that merely names arm64 cannot pass as a
+release binary.
+
 Reproducibility is enforced at the linker as well as at comparison time:
 debug symbols carrying object paths are stripped at link time and macOS links
 omit the otherwise random `LC_UUID`, so the two independent scratch exports
