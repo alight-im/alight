@@ -8,6 +8,9 @@
  * initialization-independent switch: integer callee-state handoff, standard
  * XSAVE/XRSTOR of the baseline and AVX-512 component set, first-entry initial
  * vector state, stack continuation and a repeated two-context ping-pong.
+ * Where IBPB is enumerated, it then executes the process-boundary extended
+ * form, proving the prediction-barrier prefix preserves the same complete
+ * machine-state handoff.
  */
 
 .equ CONTEXT_SIZE, 1152
@@ -180,8 +183,78 @@ long_entry:
     validate_integer_state 0x11111111, 0x22222222, 0x33333333, 0x44444444, 0x55555555, 0x66666666
     validate_vector_state seed_zmm0_a, seed_zmm31_a, seed_k_a
 
+    /* The complete extended primitive is proven before the privileged
+       process-boundary experiment starts. */
     lea pass_message(%rip), %rsi
     call write_serial
+
+    lea context_c(%rip), %rdi
+    lea stack_c_top(%rip), %rsi
+    lea process_thread(%rip), %rdx
+    mov $0x5f3759e0, %ecx
+    xor %r8d, %r8d
+    call tarwin_x64_context_init
+    cmp $1, %eax
+    jne fail_harness
+
+    /* Intel enumerates IBPB in CPUID.(7,0):EDX[26], AMD in
+       CPUID.80000008:EBX[12]. Absence is bounded non-evidence. */
+    xor %eax, %eax
+    cpuid
+    cmp $7, %eax
+    jb 10f
+    mov $7, %eax
+    xor %ecx, %ecx
+    cpuid
+    test $(1 << 26), %edx
+    jne 11f
+10: mov $0x80000000, %eax
+    cpuid
+    cmp $0x80000008, %eax
+    jb process_absent
+    mov $0x80000008, %eax
+    cpuid
+    test $(1 << 12), %ebx
+    je process_absent
+11:
+
+    seed_vector_state seed_zmm0_a, seed_zmm31_a, seed_k_a
+    seed_integer_state 0x21212121, 0x23232323, 0x25252525, 0x27272727, 0x29292929, 0x2b2b2b2b
+
+    lea context_a(%rip), %rdi
+    lea context_c(%rip), %rsi
+    lea xsave_a(%rip), %rdx
+    lea xsave_c(%rip), %rcx
+    mov $XSAVE_AVX512_MASK, %r8d
+    call tarwin_x64_context_switch_process_xsave
+
+    cmpl $6, phase(%rip)
+    jne fail_mismatch
+    validate_integer_state 0x21212121, 0x23232323, 0x25252525, 0x27272727, 0x29292929, 0x2b2b2b2b
+    validate_vector_state seed_zmm0_a, seed_zmm31_a, seed_k_a
+
+    movl $7, phase(%rip)
+    lea context_a(%rip), %rdi
+    lea context_c(%rip), %rsi
+    lea xsave_a(%rip), %rdx
+    lea xsave_c(%rip), %rcx
+    mov $XSAVE_AVX512_MASK, %r8d
+    call tarwin_x64_context_switch_process_xsave
+
+    cmpl $8, phase(%rip)
+    jne fail_mismatch
+    validate_integer_state 0x21212121, 0x23232323, 0x25252525, 0x27272727, 0x29292929, 0x2b2b2b2b
+    validate_vector_state seed_zmm0_a, seed_zmm31_a, seed_k_a
+
+    lea process_pass_message(%rip), %rsi
+    call write_serial
+    jmp finish_success
+
+process_absent:
+    lea process_absent_message(%rip), %rsi
+    call write_serial
+
+finish_success:
     mov $0x10, %eax                 /* isa-debug-exit, status 33 */
     mov $0xf4, %dx
     out %eax, (%dx)
@@ -224,6 +297,42 @@ probe_thread:
     mov $XSAVE_AVX512_MASK, %r8d
     call tarwin_x64_context_switch_xsave
     jmp fail_mismatch              /* probe_thread is never resumed twice */
+
+/* First entry for the process-boundary extended primitive. The IBPB and
+ * return-stack overwrite prefix must leave the complete integer and eager
+ * AVX-512 handoff exact. */
+.balign 16
+process_thread:
+    endbr64
+    mov $0x5f3759e0, %eax
+    cmp %rax, %rdi
+    jne fail_mismatch
+    validate_vector_state zero_zmm0, zero_zmm31, zero_k
+
+    movl $6, phase(%rip)
+    seed_integer_state 0x32323232, 0x34343434, 0x36363636, 0x38383838, 0x3a3a3a3a, 0x3c3c3c3c
+    seed_vector_state seed_zmm0_b, seed_zmm31_b, seed_k_b
+
+    lea context_c(%rip), %rdi
+    lea context_a(%rip), %rsi
+    lea xsave_c(%rip), %rdx
+    lea xsave_a(%rip), %rcx
+    mov $XSAVE_AVX512_MASK, %r8d
+    call tarwin_x64_context_switch_process_xsave
+
+    cmpl $7, phase(%rip)
+    jne fail_mismatch
+    validate_integer_state 0x32323232, 0x34343434, 0x36363636, 0x38383838, 0x3a3a3a3a, 0x3c3c3c3c
+    validate_vector_state seed_zmm0_b, seed_zmm31_b, seed_k_b
+
+    movl $8, phase(%rip)
+    lea context_c(%rip), %rdi
+    lea context_a(%rip), %rsi
+    lea xsave_c(%rip), %rdx
+    lea xsave_a(%rip), %rcx
+    mov $XSAVE_AVX512_MASK, %r8d
+    call tarwin_x64_context_switch_process_xsave
+    jmp fail_mismatch              /* process_thread is never resumed twice */
 
 /* ecx qwords at rsi must equal ecx qwords at rdi. */
 .balign 16
@@ -322,6 +431,8 @@ seed_k_a: .word 0x5aa5
 seed_k_b: .word 0xa55a
 zero_k: .word 0
 pass_message: .asciz "X64-VECTOR-CONTEXT-EXACT\n"
+process_pass_message: .asciz "X64-PROCESS-VECTOR-CONTEXT-EXACT\n"
+process_absent_message: .asciz "X64-PROCESS-VECTOR-CONTEXT-ABSENT\n"
 absent_message: .asciz "X64-VECTOR-CONTEXT-ABSENT\n"
 mismatch_message: .asciz "X64-VECTOR-CONTEXT-MISMATCH\n"
 harness_message: .asciz "X64-VECTOR-CONTEXT-HARNESS-FAILED\n"
@@ -368,13 +479,20 @@ harness_stack_top:
 context_a: .zero CONTEXT_SIZE
 .balign 64
 context_b: .zero CONTEXT_SIZE
+.balign 64
+context_c: .zero CONTEXT_SIZE
 .balign 16
 stack_b: .zero STACK_SIZE
 stack_b_top:
+.balign 16
+stack_c: .zero STACK_SIZE
+stack_c_top:
 .balign 64
 xsave_a: .zero XSAVE_IMAGE_SIZE
 .balign 64
 xsave_b: .zero XSAVE_IMAGE_SIZE
+.balign 64
+xsave_c: .zero XSAVE_IMAGE_SIZE
 .balign 64
 actual_zmm0: .zero 64
 .balign 64

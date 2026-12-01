@@ -6,7 +6,10 @@
  * two-context ping-pong as the host probe. The measured object is Entry.S's
  * real context initialization, thread entry, integer callee-state save,
  * XSAVE/XRSTOR transition, stack continuation and repeated machine-context
- * switch. No privileged entry path is replaced with a model.
+ * switch. Where the processor enumerates IBPB, the same harness then executes
+ * the real process-boundary form: its IBPB write, return-stack overwrite and
+ * unchanged machine-state handoff. No privileged entry path is replaced with
+ * a model.
  */
 
 .equ CONTEXT_SIZE, 1152
@@ -110,6 +113,38 @@
     validate_vector_state seed
 .endm
 
+.macro validate_process_a_state
+    cmp $0x21212121, %rbx
+    jne fail_mismatch
+    cmp $0x23232323, %rbp
+    jne fail_mismatch
+    cmp $0x25252525, %r12
+    jne fail_mismatch
+    cmp $0x27272727, %r13
+    jne fail_mismatch
+    cmp $0x29292929, %r14
+    jne fail_mismatch
+    cmp $0x2b2b2b2b, %r15
+    jne fail_mismatch
+    validate_vector_state process_a
+.endm
+
+.macro validate_process_c_state
+    cmp $0x32323232, %rbx
+    jne fail_mismatch
+    cmp $0x34343434, %rbp
+    jne fail_mismatch
+    cmp $0x36363636, %r12
+    jne fail_mismatch
+    cmp $0x38383838, %r13
+    jne fail_mismatch
+    cmp $0x3a3a3a3a, %r14
+    jne fail_mismatch
+    cmp $0x3c3c3c3c, %r15
+    jne fail_mismatch
+    validate_vector_state process_c
+.endm
+
 .section .note.Xen,"a",@note
 .p2align 2
 .long 4,4,18
@@ -197,8 +232,80 @@ long_entry:
     jne fail_mismatch
     validate_a_state
 
+    /* Ordinary machine-context execution is proven before the privileged
+       process-boundary experiment starts. */
     lea pass_message(%rip), %rsi
     call write_serial
+
+    /* Initialize a third thread for the process-boundary form. Its entry is
+       independent of the completed ordinary ping-pong because B's final
+       continuation deliberately remains a never-resume fault. */
+    lea context_c(%rip), %rdi
+    lea stack_c_top(%rip), %rsi
+    lea process_thread(%rip), %rdx
+    mov $0x5f3759e0, %ecx
+    xor %r8d, %r8d
+    call tarwin_x64_context_init
+    cmp $1, %eax
+    jne fail_harness
+
+    /* IBPB is architectural conditional evidence: Intel enumerates it in
+       CPUID.(7,0):EDX[26], AMD in CPUID.80000008:EBX[12]. Absence is bounded
+       non-evidence; executing WRMSR without enumeration would be a harness
+       fault rather than a machine-state test. */
+    xor %eax, %eax
+    cpuid
+    cmp $7, %eax
+    jb 10f
+    mov $7, %eax
+    xor %ecx, %ecx
+    cpuid
+    test $(1 << 26), %edx
+    jne 11f
+10: mov $0x80000000, %eax
+    cpuid
+    cmp $0x80000008, %eax
+    jb process_absent
+    mov $0x80000008, %eax
+    cpuid
+    test $(1 << 12), %ebx
+    je process_absent
+11:
+
+    seed_vector_state process_a
+    mov $0x21212121, %ebx
+    mov $0x23232323, %ebp
+    mov $0x25252525, %r12d
+    mov $0x27272727, %r13d
+    mov $0x29292929, %r14d
+    mov $0x2b2b2b2b, %r15d
+
+    lea context_a(%rip), %rdi
+    lea context_c(%rip), %rsi
+    call tarwin_x64_context_switch_process
+
+    cmpl $6, phase(%rip)
+    jne fail_mismatch
+    validate_process_a_state
+
+    movl $7, phase(%rip)
+    lea context_a(%rip), %rdi
+    lea context_c(%rip), %rsi
+    call tarwin_x64_context_switch_process
+
+    cmpl $8, phase(%rip)
+    jne fail_mismatch
+    validate_process_a_state
+
+    lea process_pass_message(%rip), %rsi
+    call write_serial
+    jmp finish_success
+
+process_absent:
+    lea process_absent_message(%rip), %rsi
+    call write_serial
+
+finish_success:
     mov $0x10, %eax                 /* isa-debug-exit, status 33 */
     mov $0xf4, %dx
     out %eax, (%dx)
@@ -252,6 +359,41 @@ probe_thread:
     lea context_a(%rip), %rsi
     call tarwin_x64_context_switch
     jmp fail_mismatch              /* probe_thread is never resumed twice */
+
+/* First entry for the process-boundary primitive. The same exact machine
+ * state must survive the IBPB and return-stack overwrite prefix; neither
+ * predictor operation is allowed to disturb integer, vector, stack or
+ * continuation state. */
+.balign 16
+process_thread:
+    endbr64
+    mov $0x5f3759e0, %eax
+    cmp %rax, %rdi
+    jne fail_mismatch
+    validate_initial_vector_state
+
+    movl $6, phase(%rip)
+    mov $0x32323232, %ebx
+    mov $0x34343434, %ebp
+    mov $0x36363636, %r12d
+    mov $0x38383838, %r13d
+    mov $0x3a3a3a3a, %r14d
+    mov $0x3c3c3c3c, %r15d
+    seed_vector_state process_c
+
+    lea context_c(%rip), %rdi
+    lea context_a(%rip), %rsi
+    call tarwin_x64_context_switch_process
+
+    cmpl $7, phase(%rip)
+    jne fail_mismatch
+    validate_process_c_state
+
+    movl $8, phase(%rip)
+    lea context_c(%rip), %rdi
+    lea context_a(%rip), %rsi
+    call tarwin_x64_context_switch_process
+    jmp fail_mismatch              /* process_thread is never resumed twice */
 
 fail_mismatch:
     lea mismatch_message(%rip), %rsi
@@ -327,14 +469,30 @@ replacement_vector:
     .quad 0xcafe010213572468, 0xcafe030424681357
     .quad 0xcafe050691a2b3c4, 0xcafe0708a1b2c3d4
     .endr
+process_a_vector:
+    .rept 16
+    .quad 0x2a2b010213572468, 0x2c2d030424681357
+    .quad 0x2e2f050691a2b3c4, 0x30310708a1b2c3d4
+    .endr
+process_c_vector:
+    .rept 16
+    .quad 0x4a4b010213572468, 0x4c4d030424681357
+    .quad 0x4e4f050691a2b3c4, 0x50510708a1b2c3d4
+    .endr
 zero_vector:
     .zero 512
 .balign 4
 seed_mxcsr: .long 0x7f80
 replacement_mxcsr: .long 0x5f80
+process_a_mxcsr: .long 0x3f80
+process_c_mxcsr: .long 0x7f80
 seed_fcw: .word 0x027f
 replacement_fcw: .word 0x017f
+process_a_fcw: .word 0x037f
+process_c_fcw: .word 0x007f
 pass_message: .asciz "X64-CONTEXT-SWITCH-EXACT\n"
+process_pass_message: .asciz "X64-PROCESS-CONTEXT-EXACT\n"
+process_absent_message: .asciz "X64-PROCESS-CONTEXT-ABSENT\n"
 mismatch_message: .asciz "X64-CONTEXT-SWITCH-MISMATCH\n"
 harness_message: .asciz "X64-CONTEXT-SWITCH-HARNESS-FAILED\n"
 
@@ -378,9 +536,14 @@ harness_stack_top:
 context_a: .zero CONTEXT_SIZE
 .balign 64
 context_b: .zero CONTEXT_SIZE
+.balign 64
+context_c: .zero CONTEXT_SIZE
 .balign 16
 stack_b: .zero STACK_SIZE
 stack_b_top:
+.balign 16
+stack_c: .zero STACK_SIZE
+stack_c_top:
 .balign 32
 actual_vector: .zero 512
 actual_mxcsr: .zero 4
