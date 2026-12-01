@@ -369,6 +369,35 @@ process-private bytes; platform publication ordering and redacted emission
 remain the driver service's composition obligations. Tests:
 `KMetalLogTests`; scale evidence: `KMetalLogScaleBenchmarkTests`.
 
+## Queue timeline waits and signals
+
+A presentation queue is serial, and Tarwin.md section 22.9 rule 1 lets a
+queue wait for or signal a timeline value in that order. `wait(on:context:)`
+and `signal(_:context:)` record such operations against a timeline identity
+the driver has already resolved against the authenticated context's own
+objects — never a client-supplied number trusted by itself (section 22.5
+rule 3). Recording moves nothing: a frame presented while operations ordered
+before it have not executed is submitted to the queue exactly as a published
+one is — timeline point reserved, source retained — but the device never
+sees it; its serial is zero until publication because completion evidence
+can never match first. `service(reached:signal:)` runs the ordering machine:
+the driver answers each wait from its own resolution of the timeline (a
+coherent fence word or another event of the driver, never client bytes),
+each signal whose turn has come is delivered exactly once in submission
+order, and a frame whose preceding operations have all passed is published
+then, reported as `deferredPublication` with the serial completion evidence
+now matches. An operation ordered after the frame in flight executes only
+once that frame's GPU completion or failure is known, because completion is
+what work ordered before it proving itself is; compositor ownership is past
+completion. A full ring at deferred publication is definite non-submission
+(section 22.8 rule 7) and is retried at the next service, while a transport
+fault fails the frame's point exactly as a synchronous fault does. The
+operation storage is fixed at sixteen slots per queue, bounded exactly like
+the ring geometry, and a full store refuses recording with nothing ordered.
+Queue loss discards the operations with the queue and fails the waiting
+frame's point, so no waiter on the queue's own timeline is left
+indeterminate (section 22.9 rule 3). Tests: `KMetalTimelineOperationTests`.
+
 ## Exported shared events
 
 A queue's shared event can be exported as a Tarwin fence (Tarwin.md section 22.9, decision GP-061). Wrap the family backend in `KMetalExportedPresentation(base:fence:value:)` and make the queue with `KMetalPresentationQueue(context:exporting:)`: the event starts at the value the fence holds, and each time it advances, for the completion or the failure of exactly the work that was given that point, the queue calls the backend's `eventAdvanced(to:)` and the wrapper signals the fence. Submitting, a full ring, an empty poll and the compositor's release do not. A fence that refuses a signal is not signaled again (`fenceLost`).
