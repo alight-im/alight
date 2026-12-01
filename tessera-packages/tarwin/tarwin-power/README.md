@@ -546,15 +546,27 @@ rollback therefore cannot remove the tap from underneath another pattern of
 the same sleep, resume disarms exactly what was armed, and an untap failure
 leaves the last registration marked for the recovery path to retry.
 
+`PacketWakeBindingSet` is the fixed multi-device dispatch table a composition
+uses in those registry callbacks (PW-142). Boot pins the worker, watch and
+binding of each kernel-matched device and adds them to caller-pinned slots
+and power-of-two device hash buckets. `handles` tells the callback whether
+the source belongs to the table, `arm` and `disarm` invoke the device's own
+binding, and lookup follows only that device's hash chain rather than every
+interface or empty capacity. Hardware-matching network devices and every
+non-network source keep their board operations beside this table. A device
+cannot be removed while a sleep still needs its tap.
+
 In `net-wake/`, `swift test --filter TarwinPowerNetWakeTests` delivers
 datagrams to a real worker beside a real registry, gate and watch: a match
 wakes once with its attribution and still reaches the rest of the chain, a
 miss, a short packet, another device's pattern and a filtered packet do not
 wake, an earlier wake is kept, refusals leave nothing behind, several
 patterns of one device share one tap across arming, rollback and resume, and
-a tapped packet is measured with 16 and 4,096 devices holding patterns. No
-network driver registers with `wakeOnPattern` set yet, and no kernel
-composition calls the binding from its sleep path.
+patterns of several devices dispatch through one table to the right worker
+and binding, including rollback, removal refusal and unknown-device refusal.
+A tapped packet is measured with 16 and 4,096 devices holding patterns, and
+table lookup at 16 and 4,096 registered devices. No network driver registers
+with `wakeOnPattern` set yet.
 
 Every request touches one slot. `tests/TarwinPowerDevicesTests` measures a
 suspend and resume on planes of 64 and 4,096 devices and plane construction
