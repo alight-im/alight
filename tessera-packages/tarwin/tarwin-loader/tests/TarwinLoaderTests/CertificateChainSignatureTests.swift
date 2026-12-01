@@ -1,3 +1,4 @@
+import Foundation
 import TarwinLoader
 import XCTest
 
@@ -76,7 +77,7 @@ final class CertificateChainSignatureTests: XCTestCase {
       + q + "mldsa65" + q + ":[" + q + ml + q + "," + q + root + q + "]}"
   }
 
-  private func validateChain(_ text: String, at: Int64) -> Bool {
+  private func validateChain(_ text: String, at: Int64, cryptographic: Bool = false) -> Bool {
     let bytes = Array(text.utf8)
     var edLeaf = [UInt8](repeating: 0, count: bytes.count)
     var mlLeaf = [UInt8](repeating: 0, count: bytes.count)
@@ -87,7 +88,17 @@ final class CertificateChainSignatureTests: XCTestCase {
         mlLeaf.withUnsafeMutableBytes { ml in
           workA.withUnsafeMutableBytes { a in
             workB.withUnsafeMutableBytes { b in
-              validateCertificateChainSignatures(
+              if cryptographic {
+                var work = [Int32](repeating: 0, count: 2048)
+                return validateCertificateChainSignatures(
+                  chain, ed25519LeafSubject: ed, mldsa65LeafSubject: ml,
+                  workA: a, workB: b, at: at) { obligation in
+                  work.withUnsafeMutableBufferPointer {
+                    verifyCertificateSignature(obligation, mldsaWork: $0)
+                  }
+                }
+              }
+              return validateCertificateChainSignatures(
                 chain, ed25519LeafSubject: ed, mldsa65LeafSubject: ml,
                 workA: a, workB: b, at: at) { _ in true }
             }
@@ -128,6 +139,35 @@ final class CertificateChainSignatureTests: XCTestCase {
       chain(ed: replacingSecondDateYear(edLeaf), ml: mlLeaf), at: 1_795_236_480))
     XCTAssertFalse(validateChain(
       chain(ed: edLeaf, ml: replacingSecondDateYear(mlLeaf)), at: 1_795_236_480))
+  }
+
+  func testPinnedChainCryptographicVerificationAndTampering() {
+    var work = [Int32](repeating: 0, count: 2048)
+    XCTAssertTrue(validate { obligation in
+      work.withUnsafeMutableBufferPointer {
+        verifyCertificateSignature(obligation, mldsaWork: $0)
+      }
+    })
+
+    var tamperedLeaf = edLeaf
+    let position = tamperedLeaf.index(tamperedLeaf.endIndex, offsetBy: -4)
+    tamperedLeaf.replaceSubrange(
+      position...position, with: tamperedLeaf[position] == "A" ? "B" : "A")
+    XCTAssertFalse(validateChain(
+      chain(ed: tamperedLeaf, ml: mlLeaf), at: 1_795_236_480, cryptographic: true))
+  }
+
+  func testCryptographicVerificationCostIsFixedPerChain() {
+    var work = [Int32](repeating: 0, count: 2048)
+    let started = Date()
+    for _ in 0..<3 {
+      XCTAssertTrue(validate { obligation in
+        work.withUnsafeMutableBufferPointer {
+          verifyCertificateSignature(obligation, mldsaWork: $0)
+        }
+      })
+    }
+    XCTAssertLessThan(Date().timeIntervalSince(started), 5)
   }
 
   func testVerifierRejectionRejectsChain() {
