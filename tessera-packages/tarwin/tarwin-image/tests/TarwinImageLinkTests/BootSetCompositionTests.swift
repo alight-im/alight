@@ -74,9 +74,12 @@ private func signedCompositionMembers() throws -> [BootSetMember] {
       requiringSignatures: false)
     let verified = try verifyBootSetArtifact(
       forward.archive, architecture: .aarch64, driverNames: [compositionDriverPath])
+    let transcript = try prepareBootSetDetachedSignature(
+      archive: forward.archive, chain: testChain().chain).message
     #expect(
       forward.archive == reversed.archive && forward.verification == verified
-        && verified.kernel.signed == false && verified.driverCount == 1)
+        && verified.kernel.signed == false && verified.driverCount == 1
+        && verified.archiveBLAKE3Digest == Array(transcript.suffix(32)))
   }
 
   /// The producer's container checks do not know image roles, so composition
