@@ -35,7 +35,7 @@ private func exceptionFixture() -> [UInt8] {
   put(1, 0x2000, 4)
   put(0x10, 0x2004, 4)
   put(0x4321, 0x2008, 2)
-  file[0x2040] = 1
+  file[0x2040..<0x2049] = [1, 3, 1, 0xff, 0x80, 0x10, 0, 0, 0]
   file[0x2080..<0x208d] = [9, 0, 0, 0, 0, 0, 0, 0, 1, 0, 1, 1, 0]
   file[0x208d..<0x2095] = [4, 0, 0, 0, 17, 0, 0, 0]
 
@@ -64,7 +64,7 @@ private func exceptionFixture() -> [UInt8] {
   }
   section(1, textName, 1, 6, 0, 0x1000, 0x100)
   section(2, trapName, 1, 2, 0x1000, 0x2000, 12)
-  section(3, indexName, 1, 2, 0x1040, 0x2040, 4)
+  section(3, indexName, 1, 2, 0x1040, 0x2040, 9)
   section(4, frameName, 1, 2, 0x1080, 0x2080, 21)
   section(5, stringsName, 3, 0, 0, 0x2800, UInt64(names.count))
   return file
@@ -104,7 +104,7 @@ final class ImageExceptionTablesTests: XCTestCase {
 
   func testDiscoversValidatedTrapAndPairedUnwindTables() throws {
     let tables = try XCTUnwrap(inspect(exceptionFixture()))
-    XCTAssertEqual(tables.unwindIndex?.fileRange, 0x2040..<0x2044)
+    XCTAssertEqual(tables.unwindIndex?.fileRange, 0x2040..<0x2049)
     XCTAssertEqual(tables.unwindIndex?.imageAddress, 0x1040)
     XCTAssertEqual(tables.unwindFrame?.fileRange, 0x2080..<0x2095)
     XCTAssertEqual(tables.unwindFrame?.imageAddress, 0x1080)
@@ -148,6 +148,41 @@ final class ImageExceptionTablesTests: XCTestCase {
       bad[0x2091] = id
       XCTAssertNil(inspect(bad), "id \(id)")
     }
+  }
+
+  private func indexTableFixture(_ first: UInt32, _ second: UInt32) -> [UInt8] {
+    var file = exceptionFixture()
+    func put32(_ value: UInt32, _ at: Int) {
+      for i in 0..<4 { file[at + i] = UInt8(truncatingIfNeeded: value >> (8 * i)) }
+    }
+    file[0x2043] = 0x03
+    file[0x2048] = 2
+    put32(first, 0x2049)
+    put32(1, 0x204d)
+    put32(second, 0x2051)
+    put32(2, 0x2055)
+    for i in 0..<8 { file[0x30e0 + i] = UInt8(truncatingIfNeeded: UInt64(25) >> (8 * i)) }
+    return file
+  }
+
+  func testRejectsInvalidUnwindIndexEncodings() {
+    for (at, value): (Int, UInt8) in [(0x2042, 0x05), (0x2041, 0x63), (0x2041, 0xff)] {
+      var bad = exceptionFixture()
+      bad[at] = value
+      XCTAssertNil(inspect(bad), "offset \(at)")
+    }
+  }
+
+  func testRejectsUnwindIndexPointerOutsideFrame() {
+    var bad = exceptionFixture()
+    bad[0x2044] = 0
+    bad[0x2045] = 0x20
+    XCTAssertNil(inspect(bad))
+  }
+
+  func testValidatesSortedBinarySearchTable() {
+    XCTAssertNotNil(inspect(indexTableFixture(0x1000, 0x2000)))
+    XCTAssertNil(inspect(indexTableFixture(0x2000, 0x1000)))
   }
 
   func testRejectsCIEWithoutDecodableOperands() {

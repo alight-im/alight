@@ -21,7 +21,7 @@ func addFinalizedRegistrationSections(
   put(alignment, programAt + 48, 8)
 
   put(0, fileOffset, 4)
-  file[fileOffset + 8] = 1
+  file[fileOffset + 8..<fileOffset + 15] = [1, 0x1a, 1, 0xff, 4, 0, 0]
 
   var names: [UInt8] = [0]
   func name(_ text: String) -> UInt64 {
@@ -46,7 +46,7 @@ func addFinalizedRegistrationSections(
     put(size, at + 32, 8)
   }
   section(1, trapName, 1, 2, UInt64(virtualAddress), UInt64(fileOffset), 4)
-  section(2, indexName, 1, 2, UInt64(virtualAddress + 8), UInt64(fileOffset + 8), 4)
+  section(2, indexName, 1, 2, UInt64(virtualAddress + 8), UInt64(fileOffset + 8), 7)
   section(3, frameName, 1, 2, UInt64(virtualAddress + 16), UInt64(fileOffset + 16), 4)
   section(4, stringsName, 3, 0, 0, UInt64(namesAt), UInt64(names.count))
 }

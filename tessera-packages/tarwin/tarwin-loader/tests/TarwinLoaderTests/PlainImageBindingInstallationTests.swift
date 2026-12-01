@@ -246,6 +246,10 @@ final class PlainImageBindingInstallationTests: XCTestCase {
       for i in 0..<8 { memory[at + i] = UInt8(truncatingIfNeeded: value >> (8 * i)) }
     }
     memory[4096 + 8] = 1
+    memory[4096 + 9] = 0x1a
+    memory[4096 + 10] = 1
+    memory[4096 + 11] = 0xff
+    memory[4096 + 12] = 4
     return memory
   }
 
