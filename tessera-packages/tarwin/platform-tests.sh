@@ -415,16 +415,20 @@ run_embedded_script "$root/tarwin-device/check-profile.sh" aarch64-none-none-elf
 run_embedded_script "$root/tarwin-gpu/check-profile.sh" aarch64-none-none-elf x86_64-unknown-none-elf riscv64-none-none-eabi
 run_embedded_script "$root/tarwin-hv/check-profile.sh" aarch64-none-none-elf x86_64-unknown-none-elf riscv64-none-none-eabi
 
-# The loader-core, power-profile and security embedded compile gates: each
-# script compiles its package's production sources as Embedded Swift for all
-# three kernel targets in one pass, proving the hot boundaries carry no
-# implicit allocation or host-runtime dependency. They are compile-time
-# kernel evidence of the same family as the kernel-profile gates above, so
-# each gates on all three embedded targets. The power profiles compile the
-# cold boot-time firmware interpretation and policy machinery through nice;
-# the loader core additionally proves the complete loader module with one
-# concrete use of every generic piece of the core.
+# The loader, power-profile and security embedded compile gates: each script
+# compiles its package's production sources as Embedded Swift for all three
+# kernel targets in one pass, proving the hot boundaries carry no implicit
+# allocation or host-runtime dependency. They are compile-time kernel
+# evidence of the same family as the kernel-profile gates above, so each
+# gates on all three embedded targets. The power profiles compile the cold
+# boot-time firmware interpretation and policy machinery through nice. The
+# loader gates prove the complete core module with one concrete use of every
+# generic piece of the core, then the split linking, memory and kernel-join
+# modules the boot image composition actually links.
 run_embedded_script "$root/tarwin-loader/check-loader-core-embedded.sh" aarch64-none-none-elf x86_64-unknown-none-elf riscv64-none-none-eabi
+run_embedded_script "$root/tarwin-loader/linking/check-embedded.sh" aarch64-none-none-elf x86_64-unknown-none-elf riscv64-none-none-eabi
+run_embedded_script "$root/tarwin-loader/loader-memory/check-embedded.sh" aarch64-none-none-elf x86_64-unknown-none-elf riscv64-none-none-eabi
+run_embedded_script "$root/tarwin-loader/loader-kernel/check-embedded.sh" aarch64-none-none-elf x86_64-unknown-none-elf riscv64-none-none-eabi
 run_embedded_script "$root/tarwin-security/check-crypto-embedded.sh" aarch64-none-none-elf x86_64-unknown-none-elf riscv64-none-none-eabi
 run_embedded_script "$root/tarwin-security/check-keys-embedded.sh" aarch64-none-none-elf x86_64-unknown-none-elf riscv64-none-none-eabi
 run_embedded_script "$root/tarwin-security/check-revocation-wire-embedded.sh" aarch64-none-none-elf x86_64-unknown-none-elf riscv64-none-none-eabi
@@ -818,6 +822,16 @@ if have_swiftq; then
     for pkg in kcore tarboot tarwin-boot tarwin-arch-aarch64 tarwin-arch-x64 tarwin-arch-rv64 tarwin-arch-hosted tarwin-loader tarwin-mm tarwin-time tarwin-sched; do
         run_swiftq swift test --package-path "$root/$pkg" --scratch-path "$out/host-$pkg"
     done
+    # The loader split suites are portable host boot-chain integration rather
+    # than macOS-only evidence: they resolve image closures, place their
+    # memory and verify the W0 root and install chain on every host the
+    # platform gate runs on.
+    run_swiftq swift test --package-path "$root/tarwin-loader/linking" \
+        --scratch-path "$out/host-boot-loader-linking"
+    run_swiftq swift test --package-path "$root/tarwin-loader/loader-memory" \
+        --scratch-path "$out/host-boot-loader-memory"
+    run_swiftq swift test --package-path "$root/tarwin-loader/w0" \
+        --scratch-path "$out/host-boot-w0"
     run_swiftq swift test --package-path "$root/../tessera/build/tarwin" --scratch-path "$out/host-bootstrap"
 
     # Release packaging validation: the independent check release automation runs
