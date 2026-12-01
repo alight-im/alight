@@ -385,20 +385,21 @@ import Testing
 
 @Test func largePagePromotionComposesPopulationAndMapping() {
   // x64: 2 MiB large page = 512 base pages of 4 KiB.
-  var objectSlots = [MemoryObjectRecord](repeating: MemoryObjectRecord(), count: 2)
-  var entrySlots = [MemoryObjectPage](repeating: MemoryObjectPage(), count: 2 * 513)
-  var pageSlots = [MemoryPageSlot](repeating: MemoryPageSlot(), count: 513)
-  let backing = UnsafeMutableRawPointer.allocate(byteCount: 513 * 4096, alignment: 4096)
+  var objectSlots = [MemoryObjectRecord](repeating: MemoryObjectRecord(), count: 3)
+  var entrySlots = [MemoryObjectPage](repeating: MemoryObjectPage(), count: 3 * 513)
+  var pageSlots = [MemoryPageSlot](repeating: MemoryPageSlot(), count: 514)
+  let backing = UnsafeMutableRawPointer.allocate(byteCount: 514 * 4096, alignment: 4096)
   defer { backing.deallocate() }
   objectSlots.withUnsafeMutableBufferPointer { objects in
     entrySlots.withUnsafeMutableBufferPointer { entries in
       pageSlots.withUnsafeMutableBufferPointer { pages in
-        let bytes = UnsafeMutableRawBufferPointer(start: backing, count: 513 * 4096)
+        let bytes = UnsafeMutableRawBufferPointer(start: backing, count: 514 * 4096)
         guard let memory = MemoryObjectSpace(
           objects: objects, entries: entries, pages: pages, bytes: bytes,
           pageCapacity: 513, pageSize: 4096),
           let object = memory.create(kind: .anonymous, pages: 512),
-          let blocker = memory.create(kind: .anonymous, pages: 1)
+          let blocker = memory.create(kind: .anonymous, pages: 1),
+          let interloper = memory.create(kind: .anonymous, pages: 1)
         else {
           Issue.record("objects")
           return
@@ -415,11 +416,12 @@ import Testing
               return
             }
             // Fully populated, exactly one aligned 2 MiB extent: promotion legal.
-            // The blocker holds frame zero during the first population, then
-            // its destruction lets a later front-page recommit fragment the
-            // otherwise contiguous run.
-            let blockerCommitted = memory.commit(blocker, pageRange: 0..<1)
+            // The object occupies aligned frames 0...511 first. The blocker takes
+            // frame 512, and the interloper later takes frame zero while the
+            // object's front page is decommitted, forcing recommit into frame
+            // 513 and fragmenting the otherwise contiguous run.
             let committedAll = memory.commit(object, pageRange: 0..<512)
+            let blockerCommitted = memory.commit(blocker, pageRange: 0..<1)
             let largeBase = UInt64(1) << 32
             // §13.4: fixed mappings are allowed only inside a reservation.
             let reservedLarge = user.reserve(base: largeBase, size: 2 * 1024 * 1024)
@@ -448,11 +450,12 @@ import Testing
             let promotedInSmallMapping = user.largePagePromotion(
               space: memory, address: smallBase, kind: .x64Page2MiB)
 
-            // Destroying the blocker frees frame zero. Decommitting logical
-            // page zero frees frame one; its recommit then takes frame zero,
-            // leaving every page resident but breaking physical contiguity.
-            let blockerDestroyed = memory.destroy(blocker)
+            // Decommitting logical page zero frees aligned frame zero. The interloper
+            // takes it before recommit, so the object's replacement frame is
+            // 513: every page is resident but the physical extent is neither
+            // aligned nor consecutive.
             let frontDecommitted = memory.decommit(object, pageRange: 0..<1)
+            let interloperCommitted = memory.commit(interloper, pageRange: 0..<1)
             let frontRecommitted = memory.commit(object, pageRange: 0..<1)
             let promotedWhenPhysicallyFragmented = user.largePagePromotion(
               space: memory, address: largeBase + 4096, kind: .x64Page2MiB)
@@ -469,10 +472,64 @@ import Testing
             #expect(reservedSmall)
             #expect(small == smallBase)
             #expect(!promotedInSmallMapping)
-            #expect(blockerDestroyed)
             #expect(frontDecommitted)
+            #expect(interloperCommitted)
             #expect(frontRecommitted)
             #expect(!promotedWhenPhysicallyFragmented)
+          }
+        }
+      }
+    }
+  }
+}
+
+@Test func largePagePromotionRejectsContiguousButMisalignedPhysicalExtent() {
+  var objectSlots = [MemoryObjectRecord](repeating: MemoryObjectRecord(), count: 2)
+  var entrySlots = [MemoryObjectPage](repeating: MemoryObjectPage(), count: 2 * 513)
+  var pageSlots = [MemoryPageSlot](repeating: MemoryPageSlot(), count: 513)
+  let backing = UnsafeMutableRawPointer.allocate(byteCount: 513 * 4096, alignment: 4096)
+  defer { backing.deallocate() }
+  objectSlots.withUnsafeMutableBufferPointer { objects in
+    entrySlots.withUnsafeMutableBufferPointer { entries in
+      pageSlots.withUnsafeMutableBufferPointer { pages in
+        let bytes = UnsafeMutableRawBufferPointer(start: backing, count: 513 * 4096)
+        guard let memory = MemoryObjectSpace(
+          objects: objects, entries: entries, pages: pages, bytes: bytes,
+          pageCapacity: 513, pageSize: 4096),
+          let blocker = memory.create(kind: .anonymous, pages: 1),
+          let object = memory.create(kind: .anonymous, pages: 512)
+        else {
+          Issue.record("objects")
+          return
+        }
+        var mappingSlots = [MappingRecord](repeating: MappingRecord(), count: 1)
+        var reservationSlots = [ReservationRecord](repeating: ReservationRecord(), count: 1)
+        mappingSlots.withUnsafeMutableBufferPointer { mappings in
+          reservationSlots.withUnsafeMutableBufferPointer { reservations in
+            guard let user = UserAddressSpace(
+              mappings: mappings, reservations: reservations,
+              architecture: .x64, userBits: 47)
+            else {
+              Issue.record("space")
+              return
+            }
+            // Frames 1...512 are consecutive, but a 512-frame large extent must
+            // begin at a multiple of 512 frames (2 MiB in physical memory).
+            let blockerCommitted = memory.commit(blocker, pageRange: 0..<1)
+            let committed = memory.commit(object, pageRange: 0..<512)
+            let largeBase = UInt64(1) << 32
+            let reserved = user.reserve(base: largeBase, size: 2 * 1024 * 1024)
+            let mapped = user.map(
+              space: memory, object: object, objectOffset: 0, size: 2 * 1024 * 1024,
+              fixedBase: largeBase, dynamicBase: largeBase, protection: .readWrite,
+              writeRight: true, executeRight: false)
+            let promoted = user.largePagePromotion(
+              space: memory, address: largeBase, kind: .x64Page2MiB)
+            #expect(blockerCommitted)
+            #expect(committed)
+            #expect(reserved)
+            #expect(mapped == largeBase)
+            #expect(!promoted)
           }
         }
       }
