@@ -10,9 +10,13 @@ import PackageDescription
 let package = Package(
   name: "TarwinMMVirt",
   platforms: [.macOS(.v26)],
-  products: [.library(name: "TarwinMMVirt", targets: ["TarwinMMVirt"])],
+  products: [
+    .library(name: "TarwinMMVirt", targets: ["TarwinMMVirt"]),
+    .library(name: "TarwinMMVirtReclaim", targets: ["TarwinMMVirtReclaim"]),
+  ],
   dependencies: [
     .package(path: ".."),
+    .package(name: "TarwinMMReclaim", path: "../reclaim"),
     .package(path: "../../kcore"),
   ],
   targets: [
@@ -23,11 +27,21 @@ let package = Package(
         .product(name: "KCore", package: "kcore"),
       ],
       swiftSettings: [.strictMemorySafety()]),
+    .target(
+      name: "TarwinMMVirtReclaim",
+      dependencies: [
+        "TarwinMMVirt",
+        .product(name: "TarwinMM", package: "tarwin-mm"),
+        .product(name: "TarwinMMReclaim", package: "TarwinMMReclaim"),
+      ],
+      swiftSettings: [.strictMemorySafety()]),
     .testTarget(
       name: "TarwinMMVirtTests",
       dependencies: [
         "TarwinMMVirt",
+        "TarwinMMVirtReclaim",
         .product(name: "TarwinMM", package: "tarwin-mm"),
+        .product(name: "TarwinMMReclaim", package: "TarwinMMReclaim"),
       ],
       path: "Tests/TarwinMMVirtTests"),
   ],

@@ -83,6 +83,11 @@ public struct PoolCompressionBatchReport: Equatable, Sendable {
   /// revocation is safe on a page that stays resident — but the page was
   /// never charged a failure, because nothing about it was ever tried.
   public var segmentMissing: Bool = false
+  /// Backing-transfer completion or cancellation calls that refused after
+  /// revocation succeeded. This is coordination-invariant evidence rather
+  /// than candidate failure; a successful compression in the same batch still
+  /// counts as compressed because the object mutation genuinely happened.
+  public var transferFinishRefusals: UInt32 = 0
 
   public init() {}
 }
@@ -96,6 +101,7 @@ public func poolCompressionBatchWorkRemains(
 ) -> Bool {
   if budget == 0 || report.failed != 0 || report.scratchTooSmall
     || report.poolCapacityExhausted || report.segmentMissing
+    || report.transferFinishRefusals != 0
   { return false }
   let effective = budget < compressionBatchExecutionLimit() ? budget : compressionBatchExecutionLimit()
   return report.attempted == effective && !report.exhaustedCandidates
@@ -149,7 +155,8 @@ public func executePoolCompressionBatch<H: MatchTable>(
   frameScratch: UnsafeMutableBufferPointer<UInt8>,
   table: inout H,
   withPoolSegment: PoolSegmentAccess,
-  revokeTranslations: PageTranslationRevoke
+  revokeTranslations: PageTranslationRevoke,
+  finishTransfer: CompressionTransferFinish = { _, _, _, _ in true }
 ) -> PoolCompressionBatchReport {
   var report = PoolCompressionBatchReport()
   let untaggedBytes64 = frameBytes(UInt64(space.pageSize), tagged: false)
@@ -190,6 +197,7 @@ public func executePoolCompressionBatch<H: MatchTable>(
     }
 
     report.attempted += 1
+    let backingBefore = space.backingIdentity(of: candidate.handle, page: candidate.page)
     guard revokeTranslations(candidate.handle, candidate.page..<(candidate.page + 1)) else {
       report.failed += 1
       break
@@ -222,36 +230,39 @@ public func executePoolCompressionBatch<H: MatchTable>(
         }
       }
     }
+    if !finishTransfer(candidate.handle, candidate.page, backingBefore, compressed) {
+      report.transferFinishRefusals += 1
+    }
     guard accessed else {
       report.segmentMissing = true
       break
     }
 
-    if !compressed {
-      report.failed += 1
-      break
-    }
-
-    report.compressed += 1
-    if compressedTagged { report.tagged += 1 }
-    if overflow { report.overflowStores += 1 }
-    var known = false
-    for i in 0..<storedSegmentCount where storedSegments[i] == segment {
-      known = true
-    }
-    if !known {
-      if storedSegmentCount < 32 {
-        storedSegments[storedSegmentCount] = segment
-        storedSegmentCount += 1
-        report.segmentsStored += 1
+    if compressed {
+      report.compressed += 1
+      if compressedTagged { report.tagged += 1 }
+      if overflow { report.overflowStores += 1 }
+      var known = false
+      for i in 0..<storedSegmentCount where storedSegments[i] == segment {
+        known = true
       }
-    }
+      if !known {
+        if storedSegmentCount < 32 {
+          storedSegments[storedSegmentCount] = segment
+          storedSegmentCount += 1
+          report.segmentsStored += 1
+        }
+      }
 
-    // Absolute accounting after every store, not at batch end: the next
-    // candidate's best-fit selection reads these records, so a batch of
-    // many pages must place against the pool it is itself filling.
-    directory.noteStored(
-      segment, liveBytes: storedLiveBytes, pageCount: storedPageCount)
+      // Absolute accounting after every store, not at batch end: the next
+      // candidate's best-fit selection reads these records, so a batch of
+      // many pages must place against the pool it is itself filling.
+      directory.noteStored(
+        segment, liveBytes: storedLiveBytes, pageCount: storedPageCount)
+    } else {
+      report.failed += 1
+    }
+    if !compressed || report.transferFinishRefusals != 0 { break }
   }
   return report
 }
