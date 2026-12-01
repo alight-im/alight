@@ -195,6 +195,13 @@ public struct NestedOuterCoordinator: Sendable {
         }
 
       case .nestedEntry:
+        // The nested-entry instruction is itself machine work. Reserve its
+        // quantum before giving the rest of the budget to the inner vCPU:
+        // counting only reflected completions would let one enterGuest plus
+        // its inner instructions consume more than the caller's budget. The
+        // outer instruction count below is separate and still advances only
+        // when a reflected exit completes the instruction.
+        remaining &-= 1
         var composing = NestedCounterComposingHardware(
           base: hardware, outerScale: state.counterScale, outerOffset: state.counterOffset)
         let inner = engine.enterAndRun(
@@ -228,13 +235,12 @@ public struct NestedOuterCoordinator: Sendable {
           }
           // A reflected exit completes the outer guest hypervisor's
           // enterGuest. The hypervisor reads the cause and the inner state
-          // from its register page and resumes after the instruction. The
-          // completed enterGuest itself consumes one outer instruction and
-          // budget quantum; instructions the inner vCPU executed are budgeted
-          // machine work but are not instructions of the outer vCPU.
+          // from its register page and resumes after the instruction. Its
+          // budget quantum was reserved before the inner run; instructions
+          // the inner vCPU executed are budgeted machine work but are not
+          // instructions of the outer vCPU.
           state.skipInstruction()
           state.executed &+= 1
-          remaining = remaining == 0 ? 0 : remaining - 1
           remaining = innerInstructions >= remaining ? 0 : remaining - innerInstructions
           if remaining == 0 { return .exit(.budget) }
           continue
