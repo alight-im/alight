@@ -81,9 +81,13 @@ name: Release
 #   the tagged commit and the hashes must match, so a release artifact is
 #   always reproducible from its tag rather than depending on checkout paths,
 #   object ordering, embedded timestamps or other nondeterminism nobody
-#   checked. Linker-generated nondeterminism is removed at its source: debug
-#   symbols carrying object paths are stripped at link time, and macOS links
-#   omit the otherwise random LC_UUID;
+#   checked. The builds run in scrubbed, deliberately different environments,
+#   with timestamp-aware tools pinned to the commit's SOURCE_DATE_EPOCH, so
+#   inherited runner state cannot hash identically in both passes while still
+#   making the artifact irreproducible elsewhere. Linker-generated
+#   nondeterminism is removed at its source: debug symbols carrying object
+#   paths are stripped at link time, and macOS links omit the otherwise
+#   random LC_UUID;
 # - checkout and artifact transfer use the current Node action generation,
 #   matching ci.yml, so GitHub's retirement of an older action runtime cannot
 #   fail publication before the first build or strand verified binaries at
