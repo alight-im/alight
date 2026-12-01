@@ -238,6 +238,15 @@ public protocol HostedKernelSchedulerOwner {
   static func workIntervalDemandPpb(cluster: UInt32, at now: UInt64) -> UInt32
   /// A thread left the scheduler for good.
   static func workIntervalThreadExited(_ thread: UInt64)
+  /// Open the caller-owned ThreadCpu/ProcessCpu run of an accounting
+  /// subject at an execution boundary. `thread` is the charged scheduling
+  /// subject, not necessarily the architectural thread executing it during
+  /// synchronous-IPC donation. Nil is an accounting failure, never permission
+  /// for the scheduler to drop the time.
+  static func beginCPUAccountingRun(thread: UInt64, cpu: Int, counter: UInt64) -> CPUTimeRun?
+  /// Close exactly the run `beginCPUAccountingRun` opened. False is an
+  /// accounting failure and is latched by the machine boundary.
+  static func endCPUAccountingRun(_ run: CPUTimeRun, counter: UInt64) -> Bool
   /// A non-preemptible window ended.
   static func preemptionWindowClosed(_ window: PreemptionWindow, on cpu: Int)
   /// The earliest instant a timer object needs a processor at.
@@ -273,6 +282,38 @@ extension HostedKernelSchedulerOwner {
   public static func deepTimerClocks() -> UnsafePointer<SystemClocks>? { nil }
 }
 
+/// The hosted machine's invariant counter as the CPU-accounting counter.
+/// It is the same counter the scheduler machine and clock composition use,
+/// so a run's length is directly comparable with Monotonic scheduler time.
+public struct HostedKernelSchedulerCounter<Owner: HostedKernelSchedulerOwner>:
+  SchedulerCounterSource
+{
+  public init() {}
+
+  @_semantics("tarwin.context.any")
+  public mutating func sample() -> UInt64 { Owner.machine.counter() }
+}
+
+/// The owner boundary as a `CPUAccountingMachine` binding. The object graph
+/// resolves the charged subject to its pinned ThreadCpu and ProcessCpu
+/// objects; this value carries no table or policy of its own, so the same
+/// binding can be installed independently on every processor.
+public struct HostedKernelSchedulerCPUAccountingBinding<Owner: HostedKernelSchedulerOwner>:
+  SchedulerCPUAccountingBinding
+{
+  public init() {}
+
+  @_semantics("tarwin.context.any")
+  public mutating func begin(thread: UInt64, cpu: Int, counter: UInt64) -> CPUTimeRun? {
+    Owner.beginCPUAccountingRun(thread: thread, cpu: cpu, counter: counter)
+  }
+
+  @_semantics("tarwin.context.any")
+  public mutating func end(_ run: CPUTimeRun, counter: UInt64) -> Bool {
+    Owner.endCPUAccountingRun(run, counter: counter)
+  }
+}
+
 /// The section 12.11 clock of one hosted scheduler machine. Time comes from
 /// the machine's own invariant counter, so the measurement uses the same
 /// Monotonic clock as the scheduler; process identity remains the owner's
@@ -297,20 +338,25 @@ public struct HostedKernelSchedulerTargetClock<Owner: HostedKernelSchedulerOwner
 /// restored the exact register frames, a frequency request is the cluster
 /// actuator and an idle plan enters the selected hosted idle state.
 public enum HostedKernelSchedulerPlatform<Owner: HostedKernelSchedulerOwner>: KernelSchedulerPlatform {
-  public typealias Machine = SchedulerTargetMachine<
-    HostedSchedulerMachine, HostedKernelSchedulerTargetClock<Owner>
+  public typealias Machine = CPUAccountingMachine<
+    SchedulerTargetMachine<HostedSchedulerMachine, HostedKernelSchedulerTargetClock<Owner>>,
+    HostedKernelSchedulerCPUAccountingBinding<Owner>,
+    HostedKernelSchedulerCounter<Owner>
   >
 
   private static var machine: HostedMachine { Owner.machine }
 
   /// The per-CPU scheduler machine `KernelScheduler.compose` installs. It is
-  /// the hosted register/accounting machine wrapped in the section 12.11
-  /// target meter the owner pins for that CPU, with machine-counter time and
-  /// the owner's process identity.
+  /// the hosted register machine wrapped in the section 12.11 target meter
+  /// the owner pins for that CPU and in exact ThreadCpu/ProcessCpu execution
+  /// accounting, all over the machine's one invariant counter.
   public static func machine(on cpu: Int) -> Machine {
     Machine(
-      machine: HostedSchedulerMachine(machine: Owner.machine),
-      clock: HostedKernelSchedulerTargetClock<Owner>(), meter: Owner.targetMeter(on: cpu))
+      machine: SchedulerTargetMachine(
+        machine: HostedSchedulerMachine(machine: Owner.machine),
+        clock: HostedKernelSchedulerTargetClock<Owner>(), meter: Owner.targetMeter(on: cpu)),
+      binding: HostedKernelSchedulerCPUAccountingBinding<Owner>(),
+      counter: HostedKernelSchedulerCounter<Owner>(), cpu: cpu)
   }
 
   public static func counterTicks() -> UInt64 { machine.counter() }
