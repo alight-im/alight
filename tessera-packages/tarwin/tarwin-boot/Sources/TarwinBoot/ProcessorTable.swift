@@ -10,7 +10,29 @@ public struct FirmwareProcessor {
   public internal(set) var sstcFrequency: UInt32? = nil
   public internal(set) var usesPSCI = false
   public internal(set) var supervisorAIA = false
+  /// The normative Tarwin physical-processor limit (section 32). Firmware
+  /// inventories larger than this are malformed for Tarwin even when the
+  /// caller supplied enough scratch to hold them.
+  public static let maximumCount = 4096
   public static var empty: Self { .init(hardwareID: 0, acpiUID: nil) }
+}
+
+/// Validate caller-owned scratch before a parser looks at firmware bytes.
+/// A wrapped or misaligned unsafe buffer must fail locally: it is never valid
+/// evidence, and validation must not dereference it or read the firmware source.
+private func validFirmwareProcessorScratch(
+  _ storage: UnsafeMutableBufferPointer<FirmwareProcessor>
+) -> Bool {
+  guard storage.count > 0, storage.count <= FirmwareProcessor.maximumCount,
+    let base = storage.baseAddress
+  else { return false }
+  let start = UInt(bitPattern: base)
+  guard start % UInt(MemoryLayout<FirmwareProcessor>.alignment) == 0 else { return false }
+  let (bytes, multiplicationOverflow) =
+    storage.count.multipliedReportingOverflow(by: MemoryLayout<FirmwareProcessor>.stride)
+  guard !multiplicationOverflow else { return false }
+  let (_, additionOverflow) = start.addingReportingOverflow(UInt(bytes))
+  return !additionOverflow
 }
 
 private struct StagedCPUs {
@@ -42,6 +64,7 @@ public func madtProcessors<S: ByteSource>(
   _ s: S, family: ProcessorFamily,
   into storage: UnsafeMutableBufferPointer<FirmwareProcessor>
 ) -> Int? {
+  guard validFirmwareProcessorScratch(storage) else { return nil }
   guard s.byteCount() >= 44, little(s, at: 0, bytes: 4) == 0x4349_5041 else { return nil }
   let end = little(s, at: 4, bytes: 4)
   guard end >= 44, end <= s.byteCount() else { return nil }
@@ -105,6 +128,7 @@ public func treeProcessors<S: ByteSource>(
   _ s: S, family: ProcessorFamily,
   into storage: UnsafeMutableBufferPointer<FirmwareProcessor>
 ) -> Int? {
+  guard validFirmwareProcessorScratch(storage) else { return nil }
   guard family != .x64 else { return nil }
   var cpus = StagedCPUs(family: family, storage: storage)
   var c = openTree(s)
