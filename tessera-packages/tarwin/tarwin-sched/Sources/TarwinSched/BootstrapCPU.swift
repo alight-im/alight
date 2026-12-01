@@ -485,6 +485,17 @@ public struct BootstrapCPU: ~Copyable {
     return true
   }
 
+  /// Effective scheduling class of the context currently executing on this
+  /// CPU, after deadline-budget exhaustion, wait donation and work-interval
+  /// boost. During synchronous-IPC donation this is the caller's donated
+  /// context, because that context is what section 12.5 schedules and charges.
+  /// Accounting is brought current first so an exhausted deadline never
+  /// reports a stale realtime class.
+  public mutating func runningEffectiveClass(now: UInt64) -> UInt8? {
+    guard account(now), let i = active else { return nil }
+    return effectiveClass(i)
+  }
+
   /// Cumulative CPU nanoseconds charged to the thread across every request it
   /// has served, including service donated through direct-service loans, for
   /// as long as the slot lives. Removal retires the total with the slot; a

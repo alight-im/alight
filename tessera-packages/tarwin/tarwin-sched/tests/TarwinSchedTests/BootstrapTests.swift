@@ -366,6 +366,109 @@ final class BootstrapTests: XCTestCase {
     }
   }
 
+  func testWaitPropagationMatchesReferenceAcrossRandomMutation() {
+    var slots = [WaitPropagationSlot](repeating: WaitPropagationSlot(), count: 20)
+    slots.withUnsafeMutableBufferPointer { storage in
+      let propagation = WaitPropagation(storage: storage)
+      var model: [UInt64: (owner: UInt64, qos: UInt8, channel: WaitPropagationChannel)] = [:]
+      var randomState = UInt64(0x9e37_79b9_7f4a_7c15)
+      func random() -> UInt64 {
+        randomState = randomState &* 6364_1362_2384_6793 &+ 1442_6950_4088_9665
+        return randomState >> 11
+      }
+      func qos() -> UInt8 { UInt8(1 + random() % 5) }
+      func channel() -> WaitPropagationChannel {
+        switch random() % 4 {
+        case 0: return .ipc
+        case 1: return .mutex
+        case 2: return .waitOnAddress
+        default: return .portCompletion
+        }
+      }
+      func reference(target: UInt64, base: UInt8) -> UInt8 {
+        var result = base
+        for edge in model.values {
+          var node = edge.owner
+          var seen: Set<UInt64> = []
+          var reaches = node == target
+          while !reaches && seen.insert(node).inserted {
+            guard let next = model[node]?.owner else { break }
+            reaches = next == target
+            node = next
+          }
+          if reaches, edge.qos > result { result = edge.qos }
+        }
+        return result
+      }
+      func checkQueries() {
+        for target in UInt64(1)...UInt64(4) {
+          let base = UInt8(1 + (target % 3))
+          XCTAssertEqual(
+            propagation.propagatedClass(for: target + 3, baseClass: base),
+            reference(target: target + 3, base: base))
+        }
+      }
+
+      for step in 0..<240 {
+        let waiter = UInt64(1 + random() % 12)
+        switch step % 3 {
+        case 0:
+          var owner = UInt64(1 + random() % 12)
+          if owner == waiter { owner = owner == 12 ? 1 : owner + 1 }
+          let edgeChannel = channel()
+          let edgeQos = qos()
+          XCTAssertNotNil(propagation.begin(
+            edgeChannel, waiter: waiter, owner: owner,
+            waiterClass: edgeQos, ownerClass: SchedClass.background))
+          model[waiter] = (owner, edgeQos, edgeChannel)
+        case 1:
+          if var edge = model[waiter] {
+            let changed = qos()
+            XCTAssertTrue(propagation.reclassify(waiter: waiter, to: changed))
+            edge.qos = changed
+            model[waiter] = edge
+          }
+        default:
+          if let edge = model[waiter] {
+            XCTAssertTrue(propagation.end(edge.channel, waiter: waiter, owner: edge.owner))
+            model.removeValue(forKey: waiter)
+          }
+        }
+        checkQueries()
+      }
+    }
+  }
+
+  func testWaitPropagationReplacementSucceedsInFullStorageAndFailedInsertIsAtomic() {
+    var slots = [WaitPropagationSlot](repeating: WaitPropagationSlot(), count: 2)
+    slots.withUnsafeMutableBufferPointer { storage in
+      let propagation = WaitPropagation(storage: storage)
+      XCTAssertNotNil(propagation.begin(
+        .mutex, waiter: 1, owner: 2,
+        waiterClass: SchedClass.interactive, ownerClass: SchedClass.normal))
+      XCTAssertNotNil(propagation.begin(
+        .mutex, waiter: 2, owner: 1,
+        waiterClass: SchedClass.utility, ownerClass: SchedClass.interactive))
+      XCTAssertNil(propagation.begin(
+        .mutex, waiter: 3, owner: 1,
+        waiterClass: SchedClass.normal, ownerClass: SchedClass.interactive))
+      XCTAssertTrue(propagation.end(.mutex, waiter: 1, owner: 2))
+      XCTAssertTrue(propagation.end(.mutex, waiter: 2, owner: 1))
+      XCTAssertNotNil(propagation.begin(
+        .mutex, waiter: 1, owner: 2,
+        waiterClass: SchedClass.interactive, ownerClass: SchedClass.normal))
+      XCTAssertNotNil(propagation.begin(
+        .mutex, waiter: 2, owner: 1,
+        waiterClass: SchedClass.utility, ownerClass: SchedClass.interactive))
+      XCTAssertNotNil(propagation.begin(
+        .portCompletion, waiter: 1, owner: 3,
+        waiterClass: SchedClass.normal, ownerClass: SchedClass.background))
+      XCTAssertFalse(propagation.end(.mutex, waiter: 1, owner: 2))
+      XCTAssertTrue(propagation.end(.portCompletion, waiter: 1, owner: 3))
+      XCTAssertTrue(propagation.end(.mutex, waiter: 2, owner: 1))
+    }
+  }
+
   func testForEachActiveWaiterVisitsExactlyTheLiveEdges() {
     var slots = [WaitPropagationSlot](repeating: WaitPropagationSlot(), count: 3)
     slots.withUnsafeMutableBufferPointer { storage in

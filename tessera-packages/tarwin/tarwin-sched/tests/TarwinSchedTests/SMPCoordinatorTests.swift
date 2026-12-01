@@ -7,6 +7,8 @@ private final class SMPMachine: SchedulerMachine {
   func saveUserFPForKernel(thread: UInt64) {}
   func restoreUserFPForKernel(thread: UInt64) {}
   func enterIdle() {}
+  func endCPUAccounting(executing: UInt64, charging: UInt64) {}
+  func beginCPUAccounting(executing: UInt64, charging: UInt64) {}
 }
 
 private struct SMPTopology {
@@ -79,6 +81,91 @@ private func emptyOffer() -> CpuOffer {
 }
 
 final class SMPCoordinatorTests: XCTestCase {
+
+  func testRunningFrequencyBoostUsesOnlyRunningContextsInSelectedCluster() throws {
+    let fixture = SMPFixture([
+      SMPTopology(cluster: 0, energy: 10),
+      SMPTopology(cluster: 0, energy: 20),
+      SMPTopology(cluster: 1, energy: 30),
+    ])
+    let policy = try XCTUnwrap(FrequencyBoostPolicy(
+      background: 100_000_000, utility: 150_000_000, normal: 200_000_000,
+      initiated: 250_000_000, interactive: 400_000_000, deadline: 900_000_000))
+
+    XCTAssertTrue(fixture.heart(0).pointee.create(id: 1, qos: SchedClass.background))
+    XCTAssertTrue(fixture.heart(1).pointee.create(id: 2, qos: SchedClass.interactive))
+    XCTAssertTrue(fixture.heart(2).pointee.create(id: 3, qos: SchedClass.normal))
+    XCTAssertTrue(fixture.heart(0).pointee.create(id: 4, qos: SchedClass.interactive))
+    XCTAssertEqual(fixture.heart(0).pointee.wake(1, now: 0), .leftIdle(to: 1))
+    XCTAssertEqual(fixture.heart(1).pointee.wake(2, now: 0), .leftIdle(to: 2))
+    XCTAssertEqual(fixture.heart(2).pointee.wake(3, now: 0), .leftIdle(to: 3))
+
+    fixture.withCoordinator { coordinator in
+      XCTAssertEqual(
+        coordinator.runningFrequencyBoost(cluster: 0, now: 0, policy: policy), 400_000_000)
+      XCTAssertEqual(
+        coordinator.runningFrequencyBoost(cluster: 1, now: 0, policy: policy), 200_000_000)
+      XCTAssertNil(coordinator.runningFrequencyBoost(cluster: 9, now: 0, policy: policy))
+      XCTAssertNil(coordinator.runningFrequencyBoost(cluster: .max, now: 0, policy: policy))
+    }
+
+    XCTAssertNotNil(fixture.heart(1).pointee.blockRunning(now: 10))
+    fixture.withCoordinator { coordinator in
+      // Thread 4 is only a sleeping interactive resident. It must not raise
+      // the frequency floor before it actually runs; only CPU 0's running
+      // background context remains in cluster 0.
+      XCTAssertEqual(
+        coordinator.runningFrequencyBoost(cluster: 0, now: 10, policy: policy), 100_000_000)
+    }
+  }
+
+  func testClusterFrequencyGovernorCompositionAppliesRunningQoSBoost() throws {
+    let fixture = SMPFixture([
+      SMPTopology(cluster: 0, energy: 10),
+      SMPTopology(cluster: 0, energy: 20),
+    ])
+    let policy = try XCTUnwrap(FrequencyBoostPolicy(
+      background: 100_000_000, utility: 150_000_000, normal: 200_000_000,
+      initiated: 250_000_000, interactive: 400_000_000, deadline: 900_000_000))
+    XCTAssertTrue(fixture.heart(0).pointee.create(id: 1, qos: SchedClass.interactive))
+    XCTAssertEqual(fixture.heart(0).pointee.wake(1, now: 0), .leftIdle(to: 1))
+
+    let points = [
+      FrequencyPoint(hz: 100, capacity: 100_000_000, energy: 1),
+      FrequencyPoint(hz: 200, capacity: 250_000_000, energy: 2),
+      FrequencyPoint(hz: 300, capacity: 500_000_000, energy: 3),
+    ]
+    var governor = ClusterFrequencyGovernor()
+    points.withUnsafeBufferPointer { points in
+      fixture.withCoordinator { coordinator in
+        XCTAssertEqual(
+          coordinator.updateClusterFrequencyGovernor(
+            cluster: 0, now: 0, busyNS: 100, elapsedNS: 1_000,
+            workIntervalPpb: 0, points: points, thermalCeilingHz: 300,
+            boostPolicy: policy, governor: &governor), 2)
+        XCTAssertEqual(
+          coordinator.updateClusterFrequencyGovernor(
+            cluster: 7, now: 0, busyNS: 100, elapsedNS: 1_000,
+            workIntervalPpb: 0, points: points, thermalCeilingHz: 300,
+            boostPolicy: policy, governor: &governor), nil)
+      }
+    }
+  }
+
+  func testFrequencyBoostPolicyRejectsOvercommittingEntries() throws {
+    XCTAssertNil(FrequencyBoostPolicy(
+      background: 0, utility: 0, normal: 0, initiated: 0,
+      interactive: 1_000_000_001, deadline: 0))
+    let policy = try XCTUnwrap(FrequencyBoostPolicy(
+      background: 1, utility: 2, normal: 3, initiated: 4, interactive: 5, deadline: 6))
+    XCTAssertEqual(policy.boost(for: SchedClass.background), 1)
+    XCTAssertEqual(policy.boost(for: SchedClass.utility), 2)
+    XCTAssertEqual(policy.boost(for: SchedClass.normal), 3)
+    XCTAssertEqual(policy.boost(for: SchedClass.initiated), 4)
+    XCTAssertEqual(policy.boost(for: SchedClass.interactive), 5)
+    XCTAssertEqual(policy.boost(for: SchedClass.deadline), 6)
+    XCTAssertNil(policy.boost(for: SchedClass.idle))
+  }
 
   func testWorkIntervalBoostsApplyAcrossResidentCPUsAndClearAtCompletion() {
     let fixture = SMPFixture([

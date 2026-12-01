@@ -1,8 +1,33 @@
 /// Nanoseconds. UTC is absent until the clock service supplies a trusted
-/// wall time, and is unavailable if that clock alone overflows.
+/// wall time, and is unavailable if that clock alone overflows. The two CPU
+/// clocks are absent in a system-wide sample; the scheduler/accounting owner
+/// adds exactly one of them when evaluating a timer queue bound to that
+/// thread or process clock.
 public struct SystemTime {
   public let monotonic, boot: UInt64
   public let utc: UInt64?
+  public let threadCpu, processCpu: UInt64?
+
+  public init(
+    monotonic: UInt64, boot: UInt64, utc: UInt64?,
+    threadCpu: UInt64? = nil, processCpu: UInt64? = nil
+  ) {
+    self.monotonic = monotonic
+    self.boot = boot
+    self.utc = utc
+    self.threadCpu = threadCpu
+    self.processCpu = processCpu
+  }
+
+  /// Return the same system-clock sample with CPU-clock measurements for one
+  /// accounting subject. These fields do not make the sample shareable across
+  /// threads or processes; the caller must use it only for the timer queue
+  /// whose clock identity supplied the measurements.
+  public func withCPUTime(thread: UInt64? = nil, process: UInt64? = nil) -> SystemTime {
+    SystemTime(
+      monotonic: monotonic, boot: boot, utc: utc,
+      threadCpu: thread, processCpu: process)
+  }
 }
 
 /// Parameters for one calibrated, synchronized counter domain. Keep the

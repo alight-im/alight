@@ -11,6 +11,28 @@ private final class Machine: SchedulerMachine {
   func saveUserFPForKernel(thread: UInt64) { events.append(.fpSave(thread)) }
   func restoreUserFPForKernel(thread: UInt64) { events.append(.fpRestore(thread)) }
   func enterIdle() { events.append(.idle) }
+  func endCPUAccounting(executing: UInt64, charging: UInt64) {}
+  func beginCPUAccounting(executing: UInt64, charging: UInt64) {}
+}
+
+private final class AccountingMachine: SchedulerMachine {
+  enum Event: Equatable {
+    case save(UInt64), restore(UInt64), idle
+    case endCPU(executing: UInt64, charging: UInt64)
+    case beginCPU(executing: UInt64, charging: UInt64)
+  }
+  var events: [Event] = []
+  func save(thread: UInt64) { events.append(.save(thread)) }
+  func restore(thread: UInt64) { events.append(.restore(thread)) }
+  func saveUserFPForKernel(thread: UInt64) {}
+  func restoreUserFPForKernel(thread: UInt64) {}
+  func enterIdle() { events.append(.idle) }
+  func endCPUAccounting(executing: UInt64, charging: UInt64) {
+    events.append(.endCPU(executing: executing, charging: charging))
+  }
+  func beginCPUAccounting(executing: UInt64, charging: UInt64) {
+    events.append(.beginCPU(executing: executing, charging: charging))
+  }
 }
 
 final class SchedulerHeartTests: XCTestCase {
@@ -28,6 +50,69 @@ final class SchedulerHeartTests: XCTestCase {
       if case .fpRestore = $0 { return true }
       return false
     }, [.fpSave(7), .fpRestore(7)])
+  }
+
+  func testRunningEffectiveClassFollowsDeadlineBudgetAndWorkIntervalBoost() throws {
+    var heart = SchedulerHeart(now: 0, identity: 1, machine: Machine())
+    XCTAssertTrue(heart.createDeadline(
+      id: 7, budget: 10, period: 100, deadline: 100,
+      jobUsedPpb: 0, jobLimitPpb: 1_000_000_000, entitled: true))
+    XCTAssertEqual(heart.wake(7, now: 0), .leftIdle(to: 7))
+    XCTAssertEqual(heart.runningEffectiveClass(now: 0), SchedClass.deadline)
+    XCTAssertEqual(heart.runningEffectiveClass(now: 10), SchedClass.interactive)
+
+    XCTAssertTrue(heart.propagateWorkIntervalBoost(7, enabled: true, now: 10))
+    XCTAssertEqual(heart.runningEffectiveClass(now: 10), SchedClass.interactive)
+    XCTAssertEqual(heart.runningEffectiveClass(now: 100), SchedClass.deadline)
+  }
+
+  func testCPUAccountingHooksEncloseMachineSwitchInOrder() throws {
+    let machine = AccountingMachine()
+    var heart = SchedulerHeart(now: 0, identity: 1, machine: machine)
+    XCTAssertTrue(heart.create(id: 1, qos: SchedClass.normal))
+    XCTAssertTrue(heart.create(id: 2, qos: SchedClass.interactive))
+
+    XCTAssertEqual(heart.wake(1, now: 0), .leftIdle(to: 1))
+    XCTAssertEqual(machine.events, [.restore(1), .beginCPU(executing: 1, charging: 1)])
+
+    machine.events.removeAll()
+    XCTAssertEqual(heart.wake(2, now: 1), .switched(from: 1, to: 2))
+    XCTAssertEqual(machine.events, [
+      .endCPU(executing: 1, charging: 1), .save(1),
+      .restore(2), .beginCPU(executing: 2, charging: 2),
+    ])
+
+    XCTAssertEqual(heart.remove(1, now: 2), .unchanged(thread: 2))
+    machine.events.removeAll()
+    XCTAssertEqual(heart.blockRunning(now: 2), .enteredIdle(from: 2))
+    XCTAssertEqual(machine.events, [
+      .endCPU(executing: 2, charging: 2), .save(2), .idle,
+    ])
+  }
+
+  func testCPUAccountingChargesDonatedServiceToCallerAtExactSwitch() throws {
+    let machine = AccountingMachine()
+    var heart = SchedulerHeart(now: 0, identity: 1, machine: machine)
+    XCTAssertTrue(heart.create(id: 1, qos: SchedClass.normal))
+    XCTAssertTrue(heart.create(id: 2, qos: SchedClass.background))
+    XCTAssertEqual(heart.wake(2, now: 0), .leftIdle(to: 2))
+    let waiting = try XCTUnwrap(heart.waitForService(10, now: 0))
+    XCTAssertEqual(heart.wake(1, now: 0), .leftIdle(to: 1))
+
+    machine.events.removeAll()
+    let loan = try XCTUnwrap(heart.call(10, waiting: waiting.receiver, now: 10) { true })
+    XCTAssertEqual(heart.runningEffectiveClass(now: 10), SchedClass.normal)
+    XCTAssertEqual(machine.events, [
+      .endCPU(executing: 1, charging: 1), .save(1),
+      .restore(2), .beginCPU(executing: 2, charging: 1),
+    ])
+
+    machine.events.removeAll()
+    XCTAssertTrue(heart.reply(loan, now: 20) { true })
+    XCTAssertEqual(machine.events, [
+      .endCPU(executing: 2, charging: 1), .save(2),
+      .restore(1), .beginCPU(executing: 1, charging: 1),
+    ])
   }
 
   func testWorkIntervalBoostImmediatelyPreemptsLowerClassIncumbent() throws {
