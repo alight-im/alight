@@ -1,0 +1,55 @@
+import Foundation
+import Testing
+
+@testable import QemuMatrix
+
+@Test func matrixCoversEveryDevelopmentDiagnosticOnThreeQemuArchitectures() {
+  let rows = matrixCases()
+  #expect(rows.count == 14)
+  #expect(Set(rows.map(\.arch)) == ["aarch64", "x64", "rv64"])
+  for arch in ["aarch64", "x64", "rv64"] {
+    let keys = rows.filter { $0.arch == arch }.map(\.key)
+    #expect(keys.contains("development.hv.stage-two"))
+    #expect(keys.contains("development.memory.allocator"))
+    #expect(keys.contains("development.sched.boot-cpu"))
+    #expect(keys.contains("development.platform.console"))
+  }
+  #expect(rows.contains(MatrixCase(arch: "aarch64", key: "development.hv.interrupt-timer", profile: "irq")))
+  #expect(rows.contains(MatrixCase(arch: "rv64", key: "development.hv.interrupt-timer", profile: "irq")))
+  #expect(!rows.contains(MatrixCase(arch: "x64", key: "development.hv.interrupt-timer", profile: "irq")))
+  #expect(qemuExecutable("aarch64") == "qemu-system-aarch64")
+  #expect(qemuExecutable("x64") == "qemu-system-x86_64")
+  #expect(qemuExecutable("rv64") == "qemu-system-riscv64")
+  #expect(scriptISA("aarch64") == "arm")
+}
+
+@Test func toolchainDiscoveryRequiresTheCompleteFreestandingDriverSet() throws {
+  let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+  defer { try? FileManager.default.removeItem(at: root) }
+  let bin = root.appendingPathComponent("bin")
+  try FileManager.default.createDirectory(at: bin, withIntermediateDirectories: true)
+  for name in ["swift", "swiftc", "clang"] {
+    let path = bin.appendingPathComponent(name).path
+    try Data("#!/bin/sh\nexit 0\n".utf8).write(to: URL(fileURLWithPath: path))
+    try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: path)
+  }
+  #expect(!validToolchain(bin.path))
+  let lld = bin.appendingPathComponent("ld.lld").path
+  try Data("#!/bin/sh\nexit 0\n".utf8).write(to: URL(fileURLWithPath: lld))
+  try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: lld)
+  #expect(validToolchain(bin.path))
+  #expect(findToolchain(["PATH": bin.path]) == bin.path)
+  #expect(findToolchain(["SWIFT_TOOLCHAIN": bin.path, "PATH": "/definitely-missing"]) == bin.path)
+  #expect(findToolchain(["PATH": "/definitely-missing"]) == nil)
+}
+
+@Test func matrixReportIsMachineReadableAndDoesNotOverclaim() throws {
+  let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+  defer { try? FileManager.default.removeItem(at: root) }
+  try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+  let report = root.appendingPathComponent("matrix.tsv")
+  let row = MatrixCase(arch: "x64", key: "development.hv.stage-two", profile: "probe")
+  try writeMatrixReport([(row, false, "-", "runner.log")], to: report)
+  let text = try String(contentsOf: report, encoding: .utf8)
+  #expect(text == "arch\tcase\tstatus\tcapture\trunner-log\nx64\tdevelopment.hv.stage-two\tnot-verified\t-\trunner.log\n")
+}

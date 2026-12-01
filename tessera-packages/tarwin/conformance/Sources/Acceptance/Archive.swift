@@ -2,7 +2,7 @@ import Foundation
 
 extension Reference {
   var row: String {
-    if target == .qemu { return ["qemu", arch, serial, tarwin].joined(separator: "\t") }
+    if target != .physical { return [target.rawValue, arch, serial, tarwin].joined(separator: "\t") }
     return
       ([
         "physical", arch, serial, tarwin, linux, battery ? "yes" : "no",
