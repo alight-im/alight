@@ -319,6 +319,7 @@ public func inspectImageExceptionTables(
     var at = section.fileRange.lowerBound
     let end = section.fileRange.upperBound
     var cieStarts: Set<Int> = []
+    var cieEncodings: [Int: (encoding: UInt8, augmented: Bool)] = [:]
     while at < end {
       guard end - at >= 4 else { return nil }
       let length = Int(reader.u32(at))
@@ -342,11 +343,21 @@ public func inspectImageExceptionTables(
           }
           var augEnd = at + 9
           while augEnd < recordEnd && file[augEnd] != 0 { augEnd += 1 }
+          if machine == ElfMachine.aarch64 {
+            var scan = at + 9
+            var signed = false
+            while scan < augEnd {
+              if file[scan] == 0x42 { signed = true }
+              scan += 1
+            }
+            guard signed else { return nil }
+          }
           guard augEnd < recordEnd,
             let afterCode = leb128End(augEnd + 1),
             let afterData = leb128End(afterCode),
             let afterRegister = leb128End(afterData)
           else { return nil }
+          var fdeEncoding = UInt8(0)
           if file[at + 9] == 0x7a {
             guard let dataStart = leb128End(afterRegister) else { return nil }
             var lengthEnd = afterRegister
@@ -359,13 +370,59 @@ public func inspectImageExceptionTables(
               lengthEnd += 1
             }
             guard augBytes <= UInt64(recordEnd - dataStart) else { return nil }
+            let dataEnd = dataStart + Int(augBytes)
+            var pos = dataStart
+            var scan = at + 10
+            var walking = true
+            while scan < augEnd, walking {
+              switch file[scan] {
+              case 0x52:
+                guard pos < dataEnd, validEHEncodingByte(file[pos]), file[pos] != 0xff
+                else { return nil }
+                fdeEncoding = file[pos]
+                pos += 1
+              case 0x4c:
+                guard pos < dataEnd, validEHEncodingByte(file[pos]) else { return nil }
+                pos += 1
+              case 0x50:
+                guard pos < dataEnd, validEHEncodingByte(file[pos]), file[pos] != 0xff,
+                  let personality = decodeEHValue(
+                    file[pos], at: pos + 1, end: dataEnd, sectionStart: section.fileRange.lowerBound,
+                    imageAddress: section.imageAddress, file: file)
+                else { return nil }
+                pos = personality.next
+              case 0x53, 0x54, 0x42, 0x47:
+                break
+              default:
+                walking = false
+              }
+              scan += 1
+            }
           }
           cieStarts.insert(at)
+          cieEncodings[at] = (fdeEncoding, file[at + 9] == 0x7a)
         } else {
           let idPosition = at + 4
+          let cieStart = idPosition - Int(identifier)
           guard UInt64(identifier) <= UInt64(idPosition - section.fileRange.lowerBound),
-            cieStarts.contains(idPosition - Int(identifier))
+            cieStarts.contains(cieStart), let cie = cieEncodings[cieStart]
           else { return nil }
+          let recordEnd = at + 4 + length
+          guard let location = decodeEHValue(
+            cie.encoding, at: idPosition + 4, end: recordEnd, sectionStart: section.fileRange.lowerBound,
+            imageAddress: section.imageAddress, file: file),
+            let range = decodeEHValue(
+              cie.encoding, at: location.next, end: recordEnd, sectionStart: section.fileRange.lowerBound,
+              imageAddress: section.imageAddress, file: file),
+            range.next <= recordEnd
+          else { return nil }
+          if cie.augmented {
+            guard let dataLength = decodeEHValue(
+              0x01, at: range.next, end: recordEnd, sectionStart: section.fileRange.lowerBound,
+              imageAddress: section.imageAddress, file: file),
+              dataLength.value <= UInt64(recordEnd - dataLength.next)
+            else { return nil }
+          }
         }
         at += 4 + length
       }
