@@ -59,8 +59,21 @@ public struct TimePageWriter: ~Copyable {
 /// guessing or spinning indefinitely in user space.
 @available(macOS 15, *)
 public struct TimePageReader {
+  /// First page of the A.2 shared region at the top of a user address
+  /// space. The baseline layout uses 47 bits; x64 LA57 and rv64 Sv57 use
+  /// 56 when those wider modes are active. Other widths are not a Tarwin user
+  /// address-space layout and fail closed.
+  public static func address(userRangeBits: UInt64) -> UInt64? {
+    guard userRangeBits == 47 || userRangeBits == 56 else { return nil }
+    return (UInt64(1) << userRangeBits) - (UInt64(1) << 36)
+  }
+
   /// First page of the A.2 shared region in a 47-bit user address space.
-  public static var address47: UInt64 { (1 << 47) - (1 << 36) }
+  public static var address47: UInt64 { 0x0000_7ff0_0000_0000 }
+
+  /// First page of the A.2 shared region in a 56-bit user address space.
+  public static var address56: UInt64 { 0x00ff_fff0_0000_0000 }
+
   private let words: UnsafePointer<Atomic<UInt64>>
 
   public init?(page: UnsafeRawBufferPointer) {
