@@ -186,6 +186,52 @@ final class LoaderScaleBenchmarkTests: XCTestCase {
     XCTAssertLessThan(largeBest, 10_000_000_000, "512-page verify of an 8 MiB image")
   }
 
+  func testDependencyPlanningIsLinearAtLargeGraphScale() {
+    // A chain at 100,000 authenticated images exercises one edge per node.
+    // The planner indexes canonical adjacency once and emits every node once;
+    // scanning all edges for every node would be billions of comparisons.
+    let count = 100_000
+    let nodes = [LoaderDependencyNode](
+      repeating: LoaderDependencyNode(alreadyLoaded: false), count: count)
+    var edges: [LoaderDependencyEdge] = []
+    edges.reserveCapacity(count - 1)
+    for index in 0..<(count - 1) {
+      edges.append(LoaderDependencyEdge(
+        dependent: UInt32(index), dependency: UInt32(index + 1)))
+    }
+    var order = [LoaderImageLoadStep](
+      repeating: LoaderImageLoadStep(image: 0, reuseExisting: false), count: count)
+    var indegree = [UInt32](repeating: 0, count: count)
+    var queue = [UInt32](repeating: 0, count: count)
+    var starts = [UInt32](repeating: 0, count: count + 1)
+
+    func run() -> LoaderDependencyPlanResult {
+      nodes.withUnsafeBufferPointer { nodeBytes in
+        edges.withUnsafeBufferPointer { edgeBytes in
+          order.withUnsafeMutableBufferPointer { orderBytes in
+            indegree.withUnsafeMutableBufferPointer { indegreeBytes in
+              queue.withUnsafeMutableBufferPointer { queueBytes in
+                starts.withUnsafeMutableBufferPointer { startBytes in
+                  planEagerImageLoadOrder(
+                    nodes: nodeBytes, edges: edgeBytes, order: orderBytes,
+                    indegree: indegreeBytes, queue: queueBytes, edgeStarts: startBytes)
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+
+    XCTAssertEqual(run(), .planned)
+    XCTAssertEqual(order.first?.image, UInt32(count - 1))
+    XCTAssertEqual(order.last?.image, 0)
+    let best = bestOf(3) {
+      XCTAssertEqual(run(), .planned)
+    }
+    XCTAssertLessThan(best, 1_000_000_000, "dependency plan at 100k images")
+  }
+
   func testDigestConstructionIsOneLinearPass() throws {
     // nativeSigningID over the whole large fixture is a single linear pass:
     // its cost must stay within a small factor of the bytes hashed even in
