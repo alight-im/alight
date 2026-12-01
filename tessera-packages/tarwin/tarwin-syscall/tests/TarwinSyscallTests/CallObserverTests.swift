@@ -34,7 +34,7 @@ private struct Provider: CallProvider {
     switch number {
     case TarwinCall.handleClose: 1
     case TarwinCall.handleCloseMany: 8
-    case TarwinCall.processExit: 1
+    case TarwinCall.processExit, TarwinCall.threadExit: 1
     default: nil
     }
   }
@@ -148,6 +148,19 @@ final class CallObserverTests: XCTestCase {
     guard case .stopCaller = outcome else { return XCTFail("exit did not stop the caller") }
     XCTAssertEqual(observer.reports.map(\.exit), [false, true])
     XCTAssertEqual(observer.reports.map(\.number), [TarwinCall.processExit, TarwinCall.processExit])
+  }
+
+  /// A thread exit is terminal in the same way a process exit is: the trap
+  /// path must switch away rather than write a success reply into a thread
+  /// that no longer runs. The observer still sees the completed call first.
+  func testAnAcceptedThreadExitIsReportedBeforeTheCallerStops() {
+    var provider = Provider()
+    var observer = Recorder()
+    let outcome = dispatch(
+      number: TarwinCall.threadExit, registers: CallRegisters(3), provider: &provider,
+      observer: &observer)
+    guard case .stopCaller = outcome else { return XCTFail("thread exit did not stop the caller") }
+    XCTAssertEqual(observer.reports.map(\.number), [TarwinCall.threadExit, TarwinCall.threadExit])
   }
 
   func testEveryArchitectureEntryReportsItsCall() {
