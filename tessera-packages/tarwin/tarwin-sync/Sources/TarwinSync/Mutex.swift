@@ -121,10 +121,13 @@ public struct KernelMutex: ~Copyable {
   ) -> MutexAcquireResult {
     guard thread != 0, thread <= UInt64(UInt32.max), context != 0 else { return .invalid }
     if owner() == thread { return .invalid }
+    // Ownership and inherited scheduling state are one linearizable state.
+    // Spin while the lock is occupied, but serialize the acquisition attempt
+    // with unlock, handoff and cancellation: a lock-word CAS alone cannot
+    // carry the owner's context pair, and a half-published inheritance state
+    // is a correctness bug rather than a performance optimization.
     var spins = max(0, spinLimit)
-    while true {
-      if tryAcquire(thread: thread, context: context, precedence: precedence) { return .acquired }
-      if spins == 0 { break }
+    while ownerWord.load(ordering: .acquiring) != 0, spins != 0 {
       spins -= 1
     }
 
@@ -211,6 +214,7 @@ public struct KernelMutex: ~Copyable {
     guard waiters.indices.contains(ticket.slot) else { return false }
     gate.lock()
     defer { gate.unlock() }
+    waitForPublication()
     guard waiters[ticket.slot].queued, waiters[ticket.slot].serial == ticket.serial else {
       return false
     }
@@ -251,6 +255,8 @@ public struct KernelMutex: ~Copyable {
   }
 
   public borrowing func currentInheritedContext() -> UInt64 {
+    gate.lock()
+    defer { gate.unlock() }
     waitForPublication()
     return inheritedContext.load(ordering: .acquiring)
   }
@@ -258,6 +264,8 @@ public struct KernelMutex: ~Copyable {
   /// Snapshot of the precedence currently inherited by the owner. Waiter
   /// cancellation recomputes this value before the scheduler applies it.
   public borrowing func currentInheritedPrecedence() -> UInt32 {
+    gate.lock()
+    defer { gate.unlock() }
     waitForPublication()
     return inheritedPrecedence.load(ordering: .acquiring)
   }

@@ -82,6 +82,10 @@ public struct ProcessLaunchContract: Equatable, Sendable {
   public let handleTable: UInt64
   public let processHandle: UInt64
   public let launcherChannel: UInt64
+  /// ISA feature bits the signed image requires. The scheduler may place the
+  /// process only on CPUs satisfying every bit; unlike optional feature use,
+  /// these bits are part of launch admission and immutable process state.
+  public let requiredIsaFeatures: UInt64
 
   public init?(
     isa: TaskISA,
@@ -98,7 +102,8 @@ public struct ProcessLaunchContract: Equatable, Sendable {
     addressSpace: UInt64,
     handleTable: UInt64,
     processHandle: UInt64,
-    launcherChannel: UInt64
+    launcherChannel: UInt64,
+    requiredIsaFeatures: UInt64 = 0
   ) {
     guard identity.process != 0, bootstrapChannel != 0, launchResource != 0, addressSpace != 0, handleTable != 0, processHandle != 0, launcherChannel != 0,
       entitlements & ~entitlementCeiling == 0
@@ -120,5 +125,6 @@ public struct ProcessLaunchContract: Equatable, Sendable {
     self.handleTable = handleTable
     self.processHandle = processHandle
     self.launcherChannel = launcherChannel
+    self.requiredIsaFeatures = requiredIsaFeatures
   }
 }

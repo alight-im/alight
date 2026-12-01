@@ -177,9 +177,11 @@ public struct AddressQueue: ~Copyable {
 
   /// Source and target are keys, not word reads. Acquire distinct locks in
   /// bucket order even for opposing requeues. Preserve FIFO at the target.
+  /// `newOwner` is sampled lazily with both bucket locks held: it is the PI
+  /// owner at the queueing decision, never a word value read before locking.
   public func requeue(
     from: WaitAddress, wake: UInt32, to: WaitAddress, move: UInt32,
-    newOwner: UInt64 = 0, change: (AddressChange) -> Void
+    newOwner: () -> UInt64 = { 0 }, change: (AddressChange) -> Void
   ) -> (woken: UInt32, moved: UInt32)? {
     guard from.valid(pageBytes, 4), to.valid(pageBytes, 4), !from.same(to) else { return nil }
     let a = bucket(from)
@@ -195,20 +197,23 @@ public struct AddressQueue: ~Copyable {
     let woken = wakeLocked(from, a, wake, change)
     var i = buckets[a].first
     var moved: UInt32 = 0
+    var resolvedOwner: UInt64?
     let last = buckets[a].last
     while i >= 0 && moved < move {
       let next = sleepers[i].next
       if sleepers[i].key.same(from) {
         let old = sleepers[i].owner
+        let owner = resolvedOwner ?? newOwner()
+        resolvedOwner = owner
         unlink(i, a)
         append(i, b)
         sleepers[i].key = to
-        sleepers[i].owner = newOwner
+        sleepers[i].owner = owner
         sleepers[i].bucket.store(b, ordering: .releasing)
         change(
           .move(
             SleepTicket(slot: i, serial: sleepers[i].serial), from: from, to: to, oldOwner: old,
-            newOwner: newOwner))
+            newOwner: owner))
         moved += 1
       }
       if i == last { break }

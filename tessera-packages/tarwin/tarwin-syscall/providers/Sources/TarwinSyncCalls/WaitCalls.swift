@@ -27,6 +27,17 @@ public protocol WaitQueueContext {
   func change(_ event: AddressChange, deadline: UInt64)
 }
 
+extension WaitQueueContext {
+  /// Sample the current 32-bit PI word and resolve its owner. Sync.wait uses
+  /// the equality-checked entry point because its expected word is normative;
+  /// requeue has no expected target word, only the owner encoding carried by
+  /// the target at the locked queue decision point.
+  func currentOwner32(of word: Word) -> UInt64 {
+    guard let value = word.load(), value <= UInt64(UInt32.max) else { return 0 }
+    return owner(of: word, ifEqualTo: UInt32(value))
+  }
+}
+
 public protocol WaitCallContext: WaitQueueContext {
   /// If already woken, consume the saved result rather than sleeping. No queue
   /// lock or temporary VM pin remains held. A timer expires via waits.finish.
@@ -144,6 +155,7 @@ public struct SplitWaitCalls<C: WaitQueueContext> {
             let n = context.critical({
               q.pointee.requeue(
                 from: source.physical, wake: wake, to: dest.physical, move: move,
+                newOwner: { context.currentOwner32(of: dest) },
                 change: { context.change($0, deadline: .max) })
             })
           else { return error(1) }
