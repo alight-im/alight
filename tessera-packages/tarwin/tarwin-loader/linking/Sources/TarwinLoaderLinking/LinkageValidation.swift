@@ -70,12 +70,12 @@ public func linkValidationWriteEntryCount(
   loaderWriteSetEntryCount(directory, section: section, imageSize: reservationBytes)
 }
 
-private func writableFileBacked(
+private func writableFileBackedOffset(
   _ image: InspectedImage, file: UnsafeRawBufferPointer, start: UInt64, bytes: UInt64
-) -> Bool {
+) -> Int? {
   let headers = image.programHeaders
   guard headers.lowerBound >= 0, headers.upperBound <= file.count, headers.count % 56 == 0
-  else { return false }
+  else { return nil }
   for header in stride(from: headers.lowerBound, to: headers.upperBound, by: 56) {
     guard little32(file, header) == 1 else { continue }
     // IMAGE-WIRE's relocation data is in a readable, writable, non-executable
@@ -84,12 +84,112 @@ private func writableFileBacked(
     // file-backed.
     guard little32(file, header + 4) == 6 else { continue }
     let virtualAddress = little64(file, header + 16)
+    let fileOffset = little64(file, header + 8)
     let fileBytes = little64(file, header + 32)
     guard start >= virtualAddress else { continue }
     let offset = start - virtualAddress
-    if imageContains(fileBytes, offset, bytes) { return true }
+    guard imageContains(fileBytes, offset, bytes), fileOffset <= UInt64.max - offset
+    else { continue }
+    let at = fileOffset + offset
+    guard at <= UInt64(Int.max), imageContains(UInt64(file.count), at, bytes)
+    else { return nil }
+    return Int(at)
+  }
+  return nil
+}
+
+private func writableFileBacked(
+  _ image: InspectedImage, file: UnsafeRawBufferPointer, start: UInt64, bytes: UInt64
+) -> Bool {
+  writableFileBackedOffset(image, file: file, start: start, bytes: bytes) != nil
+}
+
+// The type-tag rules of the loader-record wire format. These values are
+// reserved because their encodings would be ambiguous with the architecture's
+// landing-pad instructions rather than because one machine happens not to use
+// them yet.
+private func linkFunctionTag(_ tag: UInt32) -> Bool {
+  if tag & 0xfffff == 0 || tag & 0xfff == 0x017 { return false }
+  switch tag {
+  case 0xfa1e_0ff3, 0 &- 0xfa1e_0ff3, 0xd503_241f, 0xd503_245f, 0xd503_249f,
+    0xd503_24df, 0xd503_233f, 0xd503_237f:
+    return false
+  default: return true
+  }
+}
+
+/// Whether `entry` is a valid local function entry of the same immutable
+/// image: aligned, inside file-backed read-execute code, with the exact
+/// architecture landing pad and the type tag the caller proved the record
+/// carries. This is the target half of IMAGE-WIRE's rule that linkage is
+/// validated before any relocation write.
+private func validLinkLocalEntry(
+  _ entry: UInt64, tag: UInt32, machine: UInt16,
+  image: InspectedImage, file: UnsafeRawBufferPointer
+) -> Bool {
+  let before: UInt64 = machine == ElfMachine.x64 ? 5 : 4
+  guard linkFunctionTag(tag), entry & 15 == 0, entry >= before else { return false }
+  let headers = image.programHeaders
+  guard headers.lowerBound >= 0, headers.upperBound <= file.count, headers.count % 56 == 0
+  else { return false }
+  let start = entry - before
+  for header in stride(from: headers.lowerBound, to: headers.upperBound, by: 56) {
+    guard little32(file, header) == 1, little32(file, header + 4) == 5 else { continue }
+    let virtualAddress = little64(file, header + 16)
+    guard start >= virtualAddress else { continue }
+    let startOffset = start - virtualAddress
+    let fileBytes = little64(file, header + 32)
+    // The bytes needed are the tag/opcode prefix before the entry and the
+    // four-byte landing instruction at it. They must be file-backed code of
+    // one RX segment, never data bytes shaped like a landing pad.
+    guard imageContains(fileBytes, startOffset, before + 4) else { continue }
+    let fileOffset = little64(file, header + 8)
+    let entryOffset = entry - virtualAddress
+    guard fileOffset <= UInt64.max - entryOffset else { return false }
+    let fileAt = fileOffset + entryOffset
+    guard fileAt <= UInt64(Int.max), imageContains(UInt64(file.count), fileAt, 4)
+    else { return false }
+    let at = Int(fileAt)
+    guard at >= Int(before), little32(file, at - 4) == tag else { return false }
+    switch machine {
+    case ElfMachine.aarch64:
+      return little32(file, at) == 0xd503_245f
+    case ElfMachine.x64:
+      return file[at - 5] == 0xb8 && little32(file, at) == 0xfa1e_0ff3
+    case ElfMachine.rv64:
+      return little32(file, at) == (tag << 12 | 0x17)
+    default:
+      return false
+    }
   }
   return false
+}
+
+/// Validate the target word of every authenticated relative relocation. The
+/// record's tag is not metadata to trust: the original word in the same
+/// immutable file must name a local landing-pad entry whose stored tag is
+/// exactly that tag. Otherwise a signed image could turn the relocation into
+/// a jump to arbitrary executable or data bytes.
+private func authenticatedRelocationTargetsValid(
+  _ image: InspectedImage, file: UnsafeRawBufferPointer, directory: LoaderDirectory,
+  section: UnsafeRawBufferPointer, machine: UInt16
+) -> Bool {
+  let table = directory[.authenticated]
+  guard table.bytes.lowerBound >= 0, table.bytes.upperBound <= section.count,
+    table.bytes.count == Int(table.count) * 12
+  else { return false }
+  for index in 0..<Int(table.count) {
+    let record = table.bytes.lowerBound + index * 12
+    let slot = little64(section, record)
+    let tag = little32(section, record + 8)
+    guard slot & 7 == 0, linkFunctionTag(tag),
+      let at = writableFileBackedOffset(image, file: file, start: slot, bytes: 8)
+    else { return false }
+    let target = little64(file, at)
+    guard validLinkLocalEntry(target, tag: tag, machine: machine, image: image, file: file)
+    else { return false }
+  }
+  return true
 }
 
 /// Validate the linkage write contract of one admitted image.
@@ -133,6 +233,9 @@ public func validateLinkImage(
     guard writableFileBacked(image, file: file, start: write.start, bytes: write.bytes)
     else { return nil }
   }
+  guard authenticatedRelocationTargetsValid(
+    image, file: file, directory: directory, section: section, machine: machine)
+  else { return nil }
   return LinkValidatedImage(
     image: image, file: file, directory: directory, section: section,
     machine: machine, reservationBytes: reservationBytes)

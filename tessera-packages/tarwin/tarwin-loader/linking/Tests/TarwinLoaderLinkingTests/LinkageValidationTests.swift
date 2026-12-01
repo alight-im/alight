@@ -59,8 +59,10 @@ struct LinkRecords {
 /// notes after the last loaded file page.
 struct LinkFixtureImage {
   static let base: UInt64 = 0x10000
-  static let textAt = 256
+  static let textAt = 512
   static let textBytes = 16
+  static let validTag: UInt32 = 0x1234
+  static let validEntry = base + UInt64(textAt)
   static let roAt = 4096
   static let rwAt = 8192
   static let rwBytes = 256
@@ -101,6 +103,19 @@ struct LinkFixtureImage {
     program(0, 1, 5, 0, Self.textAt + Self.textBytes)
     program(1, 1, 4, Self.roAt, section.count)
     program(2, 1, 6, Self.rwAt, Self.rwBytes)
+    // A valid x64 tagged landing pad in the RX segment: mov eax, tag;
+    // endbr64. Authenticated relocation slots below initially carry its RVA,
+    // exactly as a producer leaves the target word before relocation.
+    file[Self.textAt - 5] = 0xb8
+    put(UInt64(Self.validTag), Self.textAt - 4, 4)
+    put(0xfa1e_0ff3, Self.textAt, 4)
+    for authenticated in records.authenticatedSlots where authenticated.slot >= Self.base {
+      let delta = authenticated.slot - Self.base
+      if delta <= UInt64(Int.max) {
+        let offset = Int(delta)
+        if offset <= file.count - 8 { put(Self.validEntry, offset, 8) }
+      }
+    }
     // `.tirload` is the whole RO segment, at its start.
     for (index, byte) in section.enumerated() { file[Self.roAt + index] = byte }
 
@@ -193,6 +208,27 @@ final class LinkageValidationTests: XCTestCase {
     XCTAssertEqual(validated.machine, UInt16(ElfMachine.x64))
     XCTAssertEqual(validated.reservationBytes, reservationBytes)
     XCTAssertEqual(inspected.loaderRecords?.count, validated.section.count)
+  }
+
+  func testAuthenticatedRelocationTargetMustBeAValidTaggedEntry() {
+    var records = LinkRecords()
+    records.authenticatedSlots = [(LinkFixtureImage.rwSlot(2), LinkFixtureImage.validTag)]
+    let image = LinkFixtureImage(records: records) { file in
+      let offset = LinkFixtureImage.rwAt + 2 * 8
+      for byte in 0..<8 { file[offset + byte] = 0 }
+    }
+    if case .some(.some) = validate(image) {
+      XCTFail("an authenticated relocation to no valid function entry validated")
+    }
+  }
+
+  func testAuthenticatedRelocationTagMustMatchTheEntry() {
+    var records = LinkRecords()
+    records.authenticatedSlots = [(LinkFixtureImage.rwSlot(2), 0x5678)]
+    let image = LinkFixtureImage(records: records)
+    if case .some(.some) = validate(image) {
+      XCTFail("an authenticated relocation whose record tag differs from its entry validated")
+    }
   }
 
   func testMachineMismatchIsRefused() {
