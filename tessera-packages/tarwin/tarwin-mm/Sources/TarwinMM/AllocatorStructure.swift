@@ -1,6 +1,6 @@
 import KCore
 
-/// The type bucket is a collision-resistant derivation of the complete TIR
+/// The type bucket is a collision-resistant derivation of the complete Swift
 /// typeid. Zones still compare the complete typeid, so a bucket collision can
 /// only shard a zone, never mix two types.
 public func allocatorTypeBucket(_ typeID: UInt64) -> UInt64 {

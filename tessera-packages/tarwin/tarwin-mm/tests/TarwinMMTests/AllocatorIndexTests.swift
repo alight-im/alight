@@ -233,6 +233,97 @@ private func withScaledAllocator(
 }
 
 
+@Test func perCPUBuddyIndexesStayProbeBoundedAtScale() {
+  let arenaCount = 1024
+  let cpuCount = 8
+  var arenaStorage = [PageArena](repeating: PageArena(
+    base: 0, pageSize: 4096, usable: 0, occupied: 0, starts: 0, ends: 0), count: arenaCount)
+  for i in 0..<arenaCount {
+    arenaStorage[i] = makeArena(0x100000 + UInt64(i) * 0x40000, pageSize: 4096, usable: .max)
+  }
+  var assignmentStorage = [ArenaAssignment](repeating: ArenaAssignment(), count: arenaCount)
+  var headStorage = [Int](repeating: -1, count: cpuCount * 14)
+  arenaStorage.withUnsafeMutableBufferPointer { arenas in
+    assignmentStorage.withUnsafeMutableBufferPointer { assignments in
+      headStorage.withUnsafeMutableBufferPointer { listHeads in
+        guard var buddy = PerCPUBuddySet(
+          arenas: arenas, assignments: assignments, listHeads: listHeads, cpuCount: cpuCount)
+        else {
+          Issue.record("scaled buddy setup")
+          return
+        }
+        for i in 0..<arenaCount {
+          let assigned = buddy.assign(i, cpu: i % cpuCount, use: .ordinary)
+          #expect(assigned)
+        }
+
+        var addresses: [UInt64] = []
+        addresses.reserveCapacity(256)
+        for _ in 0..<256 {
+          let allocation = buddy.allocate(cpu: 0, order: 0)
+          #expect(allocation.ok)
+          // The per-order head names a leaf that can satisfy the allocation;
+          // allocation never scans unrelated leaves.
+          #expect(buddy.lastAllocationArenaProbes == 1)
+          addresses.append(allocation.address)
+        }
+
+        var probeTotal = 0
+        var probeMaximum = 0
+        for address in addresses {
+          let freed = buddy.free(address: address, order: 0)
+          #expect(freed)
+          probeTotal += buddy.lastFreeLookupProbes
+          probeMaximum = max(probeMaximum, buddy.lastFreeLookupProbes)
+        }
+        // Exact-address lookup follows one avalanche-mixed fixed hash chain.
+        // These bounds reject the former scan over every leaf while allowing
+        // ordinary statistical collisions at the fixed table's mean load.
+        #expect(probeTotal < addresses.count * 4)
+        #expect(probeMaximum < 64)
+
+        let wholeLeaf = buddy.allocate(cpu: 0, order: 6)
+        #expect(wholeLeaf.ok)
+        #expect(buddy.lastAllocationArenaProbes == 1)
+        let wholeLeafFreed = buddy.free(address: wholeLeaf.address, order: 6)
+        #expect(wholeLeafFreed)
+      }
+    }
+  }
+}
+
+@Test func perCPUBuddySixteenKiBInteriorLookupToleratesReplicaCollisions() {
+  var arenaStorage = [makeArena(0x200000, pageSize: 16384, usable: .max)]
+  var assignmentStorage = [ArenaAssignment](repeating: ArenaAssignment(), count: 1)
+  var headStorage = [Int](repeating: -1, count: 14)
+  arenaStorage.withUnsafeMutableBufferPointer { arenas in
+    assignmentStorage.withUnsafeMutableBufferPointer { assignments in
+      headStorage.withUnsafeMutableBufferPointer { listHeads in
+        guard var buddy = PerCPUBuddySet(
+          arenas: arenas, assignments: assignments, listHeads: listHeads, cpuCount: 1)
+        else {
+          Issue.record("16 KiB buddy setup")
+          return
+        }
+        let assigned = buddy.assign(0, cpu: 0, use: .ordinary)
+        #expect(assigned)
+        let first = buddy.allocate(cpu: 0, order: 0)
+        let second = buddy.allocate(cpu: 0, order: 0)
+        #expect(first.ok && second.ok)
+        #expect(first.address == 0x200000)
+        #expect(second.address == 0x204000)
+        // With one bucket every 256 KiB replica of the 1 MiB leaf collides.
+        // The interior page still resolves through its encoded replica chain.
+        let secondFreed = buddy.free(address: second.address, order: 0)
+        #expect(secondFreed)
+        #expect(buddy.lastFreeLookupProbes < 8)
+        let firstFreed = buddy.free(address: first.address, order: 0)
+        #expect(firstFreed)
+      }
+    }
+  }
+}
+
 @Test func heapZoneDuplicateChainUsesEverySlabOfExactTypeAndSize() {
   let byteCount = 2 * 64 + 4096
   let memory = UnsafeMutableRawPointer.allocate(byteCount: byteCount, alignment: 4096)

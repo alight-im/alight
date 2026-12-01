@@ -102,10 +102,15 @@ public struct BootSwapKey: ~Copyable {
   ) -> Bool {
     guard input.count == output.count else { return false }
     guard let subkey = subkey(nonce), nonce.count == 24 else { return false }
+    if input.count != 0 {
+      let blockCount = UInt64((input.count - 1) / 64 + 1)
+      guard blockCount <= UInt64(UInt32.max) + 1,
+        UInt64(counter) + blockCount - 1 <= UInt64(UInt32.max)
+      else { return false }
+    }
     var blockCounter = counter
     var offset = 0
     while offset < input.count {
-      guard blockCounter != .max || offset == input.count else { return false }
       var state = InlineArray<16, UInt32>(repeating: 0)
       state[0] = 0x6170_7865
       state[1] = 0x3320_646e
