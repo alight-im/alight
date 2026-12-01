@@ -23,8 +23,13 @@ Files at the top:
   is validated in batches instead. An hourly batch diffs the newest green
   scheduled or manual validation checkpoint on the same branch to the current
   head; a failed hourly batch is never a checkpoint, so its range remains
-  inside the next delta. Before the first checkpoint the batch
-  bootstraps from the tested commit's parent, while the weekly full matrix is
+  inside the next delta. Before the first green checkpoint the chain restarts
+  from the parent of the oldest scheduled or manual batch found in the
+  bounded scan of GitHub's batch history, so a failed first batch remains
+  inside every later range; only when no earlier batch is visible does a
+  genuinely first batch bootstrap from the tested commit's parent. If that
+  checkpoint scan cannot be completed, detection treats every package as
+  dirty rather than risking an unvalidated gap. The weekly full matrix is
   the whole-tree backstop. A manual dispatch defaults to the full matrix and
   can opt into the same checkpointed delta. Only a package whose transitive
   local dependency closure is present in the mirror enters the matrix; one
