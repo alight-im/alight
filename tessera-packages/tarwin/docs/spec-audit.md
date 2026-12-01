@@ -1,4 +1,59 @@
 # Tarwin specification audit
+Round 148, first increment, at 17471: fold the Tarwin-affecting landed
+changes of 17460 to 17471. They are 17463 (the native object ring backend
+is now production package composition rather than a duplicated test
+adapter: `KernelObjectRingBackend` receives the kernel's pinned observer
+and timer spaces once for a ring turn, resolves signal waits and timer
+armings through `KernelRingSignals` and `KernelRingTimers` under the
+locked submitting-process handle table with nonblocking observer/shard
+acquisition, and leaves channel operations, namespace-one asynchronous
+calls and port notifications to owners injected across the boundary, so
+IPC does not depend on file, network, stream, GPU or scheduler policy
+packages; the existing ring, polling and scale-benchmark suites exercise
+that production composition with only their channel-refusal and sum-call
+owners injected; sections 9, 10 and 15), 17464 (the release command-line
+pipeline is exercised end to end as release automation invokes it:
+`tarwin-image-link` links every boot-image role, `tarwin-image-sign`
+prepares and attaches each embedded proof, `tarwin-image-compose` forms
+the boot archive, `tarwin-image-bootsign` prepares and attaches the
+detached TSG1 envelope, and the `tarwin-image-verify` process
+authenticates both the archive and its kernel member against enrolled-root
+and revocation files; repeated archive composition and detached-envelope
+attachment are byte-identical, while refused authentication exits nonzero
+with no partial standard-output report; sections 6, 7, 25, 33 and 36),
+17465 (`platform-tests.sh` now runs the TRFS namespace and volume core
+kernel-profile gate beside the other embedded gates, applying the section
+8.1 context, unsafe-invariant, floating-point and recursion rules to
+strict-memory-safety SIL and kernel objects for all three targets under
+the same harness-capability absence gates; sections 8, 21 and 34), and
+17467 (the object ring backend no longer carries a second timer-machine
+value: timer armings use the machine context already carried by the
+port-notification owner, making it unrepresentable for one backend turn
+to schedule timer work and port wakeups through divergent machine
+contexts; sections 9, 10 and 15).
+
+17469 repairs Tarwin decision-record numbering without changing
+implementation behavior: `tarwin-time/decisions.md` now spells the deep
+clock-transition, CPU-timer owner, clock-refresh rendezvous and target
+service rows TS-180 through TS-183 as the central ledger already did, and
+the rows affected by the one-off divergence shift into agreement. TS-178
+remains unused, preserving the central ledger's existing spellings. This
+removes the tarwin-time numbering divergence recorded since round 122.
+Sequence 17468 is this audit system's own previous landing. Sequences
+17460, 17461, 17462, 17466, 17470 and 17471 are KiOS work with no Tarwin
+implementation change in their landed paths. Sequences after 17471 remain
+unaudited. Run here: nothing; every fold is read-only source evidence. No
+status word changed. No specification text changed; the coverage evidence
+update and the implementation-decision repairs are recorded in their own
+files.
+
+Decision-log integrity repaired in this increment: the central TS-182 and
+TS-183 rows are copied exactly from the renumbered package rows, removing
+the temporary notes about the divergent spellings without changing either
+decision. No new package decision row landed in this interval. The
+distinct colliding identifiers AR-045, RC-014, SY-001 and SY-028 still
+require implementer renumbering.
+
 Round 147, first increment, at 17459: fold the Tarwin-affecting landed
 changes of 17411 to 17459. They are 17412 (memory-protection changes now
 scope translation revocation to the permission actually withdrawn:
