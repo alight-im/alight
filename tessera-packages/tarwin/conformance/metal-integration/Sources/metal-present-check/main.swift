@@ -15,7 +15,8 @@ func check(_ yes: Bool, _ message: String) throws { if !yes { throw CheckError(m
 // test. No external surface, user-selected file, or global lookup exists.
 final class Offscreen: PresentHost {
   let binding: PresentBinding, driver: MetalSurfaceDevice, image: any MTLTexture
-  var pinned = false, allowRead = false, failIndeterminate = false, drainOK = true
+  var pinned = false, allowRead = false, failIndeterminate = false, forceNotSubmitted = false
+  var aliasSource = false, drainOK = true
   init(_ b: PresentBinding, _ driver: MetalSurfaceDevice, _ source: any MTLTexture) {
     binding = b
     self.driver = driver
@@ -25,7 +26,7 @@ final class Offscreen: PresentHost {
   func resolve(_ b: PresentBinding, local: UInt64, surface: Bool) -> PresentResource? {
     guard b == binding, local == (surface ? 19 : 73) else { return nil }
     return PresentResource(
-      binding: b, local: local, object: surface ? 1 : 2, width: 64, height: 48,
+      binding: b, local: local, object: surface ? 1 : (aliasSource ? 1 : 2), width: 64, height: 48,
       bgra8: true, renderPresent: surface, readBlit: !surface)
   }
   func pin(target: PresentResource, source: PresentResource?) -> UInt64? {
@@ -37,6 +38,7 @@ final class Offscreen: PresentHost {
   func submit(_ command: MetalPresentCommand, lease: UInt64) -> PresentSubmission {
     guard pinned && lease == 1 else { return .notSubmitted }
     if failIndeterminate { return .indeterminate }
+    if forceNotSubmitted { return .notSubmitted }
     let result = driver.submit(bytes: command.bytes, by: 5) {
       guard self.allowRead && $0 == 73 else { return nil }
       return MosaicMetalSourceGrant(image: 73, client: 5, context: 44, epoch: 7, texture: self.image)
@@ -79,6 +81,12 @@ func completionPhase(_ bytes: [UInt8]?) -> UInt64? {
     bytes[4] == 1, bytes[5] == 0
   else { return nil }
   return UInt64(bytes[6]) | UInt64(bytes[7]) << 8
+}
+
+// Replace one little-endian field of a wire command. The offsets are the
+// TMS1 format's; the tests use this only to make one defect at a time.
+func replaceWireWord(_ bytes: inout [UInt8], at offset: Int, value: UInt64, count: Int) {
+  for index in 0..<count { bytes[offset + index] = UInt8(truncatingIfNeeded: value >> (8 * index)) }
 }
 
 // Bounded failure recovery of the presentation channel, exercised end to end
@@ -225,6 +233,98 @@ func failureRecovery(queue: MTLCommandQueue, target: any MTLTexture, console: Gu
     host.drainOK = true
     try check(vmm.close() && !host.pinned, "successful drain releases the lease")
     console.note("Drain-timeout recovery passed: timeout unpinned nothing, later drain released exactly once.")
+  }
+
+  // Malformed wire input is rejected before resolution or pinning. Each case
+  // differs from one sound command in exactly one field, so acceptance would
+  // name the validation hole rather than ambient malformed input.
+  do {
+    let (host, vmm) = try channel()
+    let now = host.monotonicNow()
+    let good = wireCommand(
+      epoch: 7, serial: 1, surface: 19, source: 0, deadline: now + 5_000_000_000,
+      color: 0xff80_4020)
+    func defected(at offset: Int, value: UInt64, count: Int) -> [UInt8] {
+      var bytes = good
+      replaceWireWord(&bytes, at: offset, value: value, count: count)
+      return bytes
+    }
+    var badMagic = good
+    badMagic[0] ^= 1
+    var malformed: [(String, [UInt8])] = [
+      ("short", Array(good.dropLast())),
+      ("bad-magic", badMagic),
+      ("bad-version", defected(at: 4, value: 2, count: 2)),
+      ("bad-operation", defected(at: 6, value: 3, count: 2)),
+      ("zero-epoch", defected(at: 8, value: 0, count: 8)),
+      ("zero-serial", defected(at: 16, value: 0, count: 8)),
+      ("zero-surface", defected(at: 24, value: 0, count: 8)),
+      ("zero-deadline", defected(at: 40, value: 0, count: 8)),
+      ("clear-with-source", defected(at: 32, value: 73, count: 8)),
+      ("zero-width", defected(at: 52, value: 0, count: 4)),
+      ("oversize-width", defected(at: 52, value: 16_385, count: 4)),
+      ("zero-height", defected(at: 56, value: 0, count: 4)),
+      ("oversize-height", defected(at: 56, value: 16_385, count: 4)),
+      ("trailing-nonzero", defected(at: 60, value: 1, count: 4)),
+    ]
+    var blitColor = wireCommand(
+      epoch: 7, serial: 1, surface: 19, source: 73, deadline: now + 5_000_000_000,
+      color: 0)
+    replaceWireWord(&blitColor, at: 48, value: 1, count: 4)
+    malformed.append(("blit-with-color", blitColor))
+    for (name, bytes) in malformed {
+      try check(vmm.receive(bytes) == .rejected && !host.pinned, "malformed wire must be rejected: " + name)
+    }
+    console.note("Malformed-wire rejection passed: every one-field defect pinned nothing.")
+  }
+
+  // Syntactically sound commands still carry no authority outside the bound
+  // epoch, resources, dimensions and object separation. A refusal happens
+  // before a lease exists.
+  do {
+    let (host, vmm) = try channel()
+    let now = host.monotonicNow()
+    let good = wireCommand(
+      epoch: 7, serial: 1, surface: 19, source: 0, deadline: now + 5_000_000_000,
+      color: 0xff80_4020)
+    var wrongEpoch = good
+    replaceWireWord(&wrongEpoch, at: 8, value: 8, count: 8)
+    var wrongSurface = good
+    replaceWireWord(&wrongSurface, at: 24, value: 20, count: 8)
+    var wrongWidth = good
+    replaceWireWord(&wrongWidth, at: 52, value: 32, count: 4)
+    var wrongHeight = good
+    replaceWireWord(&wrongHeight, at: 56, value: 32, count: 4)
+    let wrongSource = wireCommand(
+      epoch: 7, serial: 1, surface: 19, source: 74, deadline: now + 5_000_000_000,
+      color: 0)
+    for (name, bytes) in [
+      ("wrong-epoch", wrongEpoch), ("unknown-surface", wrongSurface),
+      ("width-mismatch", wrongWidth), ("height-mismatch", wrongHeight),
+      ("unknown-source", wrongSource),
+    ] {
+      try check(vmm.receive(bytes) == .rejected && !host.pinned, "resource authority refusal: " + name)
+    }
+    host.aliasSource = true
+    let aliasing = wireCommand(
+      epoch: 7, serial: 1, surface: 19, source: 73, deadline: now + 5_000_000_000,
+      color: 0)
+    try check(vmm.receive(aliasing) == .rejected && !host.pinned, "source and target objects must differ")
+    console.note("Resource-authority rejection passed: wrong binding, object, dimensions and aliasing pinned nothing.")
+  }
+
+  // A submission that never reaches the device releases its pin exactly once:
+  // rejection is atomic, with no lease left behind for a later drain.
+  do {
+    let (host, vmm) = try channel()
+    host.forceNotSubmitted = true
+    let now = host.monotonicNow()
+    let wire = wireCommand(
+      epoch: 7, serial: 1, surface: 19, source: 0, deadline: now + 5_000_000_000,
+      color: 0xff80_4020)
+    try check(vmm.receive(wire) == .rejected && !host.pinned, "unsubmitted command must release its pin")
+    try check(vmm.close(), "unsubmitted channel drains empty")
+    console.note("Unsubmitted-command atomicity passed: no lease survived the refused submission.")
   }
 }
 
