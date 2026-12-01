@@ -117,4 +117,28 @@ if grep -q 'cpu@4' "$work/machine.nodes"; then
   echo "check-tree: a disabled processor is in the tree" >&2
   exit 1
 fi
+
+# Exactness against the machine's own statement: when qemu-system-aarch64
+# is on PATH, the tree QEMU writes for the machine run.sh starts (virt with
+# virtualization, a GICv3 and the SMMUv3, the `max` processor, four
+# processors) is the reference, and check-qemu-exact.py requires every node
+# and property of the fixed machine design to be byte-identical but the
+# three deliberate differences it names. Without QEMU the structural checks
+# above still stand and the exactness proof is skipped.
+if command -v "${QEMU:-qemu-system-aarch64}" >/dev/null 2>&1; then
+  qemu_blob="$work/qemu.dtb"
+  # QEMU writes the tree at machine creation and exits nonzero from the
+  # run it never starts, so the exit status is not the evidence: the blob
+  # it wrote is, and check-qemu-exact.py reads it strictly.
+  "${QEMU:-qemu-system-aarch64}" \
+    -machine "virt,virtualization=on,gic-version=3,iommu=smmuv3,dumpdtb=$qemu_blob" \
+    -cpu max -smp 4 -m 1024 -display none -daemonize || true
+  [ -s "$qemu_blob" ] || {
+    echo "check-tree: qemu-system-aarch64 wrote no device tree" >&2
+    exit 1
+  }
+  python3 "$here/check-qemu-exact.py" "$work/machine.dtb" "$qemu_blob"
+else
+  echo "check-tree: no qemu-system-aarch64 on PATH; machine-exactness proof skipped" >&2
+fi
 echo "check-tree: PASS"
