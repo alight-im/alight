@@ -32,6 +32,94 @@ final class SchedulerPerformanceTests: XCTestCase {
     }
   }
 
+  /// Lazy-vector trap handling is a rare enable operation, but it runs in the
+  /// scheduler's accounting critical path and must stay constant at the full
+  /// 64-thread resident-set limit. The repeated calls below exercise the exact
+  /// already-enabled fast path that follows the one architectural trap.
+  func testExtendedVectorFirstUseBenchmarkAtFullResidentSet() {
+    var heart = SchedulerHeart(now: 0, identity: 1, machine: BenchmarkMachine())
+    for id in UInt64(1)...UInt64(64) {
+      XCTAssertTrue(heart.create(id: id, qos: SchedClass.normal))
+      XCTAssertNotNil(heart.wake(id, now: 0))
+    }
+    XCTAssertEqual(heart.running, 1)
+    XCTAssertEqual(heart.noteExtendedVectorFirstUse(.sme, thread: 1, now: 0), true)
+
+    var now = UInt64(1)
+    var observedMask = UInt8(0)
+    measure {
+      for _ in 0..<2_048 {
+        _ = heart.noteExtendedVectorFirstUse(.sme, thread: 1, now: now)
+        observedMask = heart.extendedVectorSaveMask(of: 1) ?? 0
+        now += 1
+      }
+    }
+    XCTAssertEqual(observedMask, ExtendedVectorUnit.sme.bit)
+  }
+
+  /// Migration snapshotting includes the queue's accounting barrier and must
+  /// remain bounded at the full resident-set limit. Repeating the snapshot at
+  /// one timestamp measures the scheduler work without migration setup noise.
+  func testMigrationSnapshotBenchmarkAtFullResidentSet() {
+    var heart = SchedulerHeart(now: 0, identity: 1, machine: BenchmarkMachine())
+    for id in UInt64(1)...UInt64(64) {
+      XCTAssertTrue(heart.create(id: id, qos: SchedClass.normal))
+      XCTAssertNotNil(heart.wake(id, now: 0))
+    }
+    XCTAssertEqual(heart.running, 1)
+
+    var observed: BootstrapCPU.Migration?
+    measure {
+      for _ in 0..<2_048 {
+        observed = heart.migrationSnapshot(7, now: 1_000)
+      }
+    }
+    XCTAssertEqual(observed?.thread, 7)
+  }
+
+  /// Wake and operating-point placement scan the platform's complete CPU
+  /// table. Measure them together at a 4,096-CPU ceiling shape so a hidden
+  /// quadratic feature-mask, demand or energy comparison cannot survive.
+  func testPlacementSelectionBenchmarkAtPhysicalLimit() {
+    var cpus: [CpuOffer] = []
+    var points: [OperatingPoint] = []
+    for i in 0..<4_096 {
+      let offer = CpuOffer(
+        online: true, features: 3, capacity: UInt32(64 + i % 37),
+        energy: UInt32(1 + (i * 17) % 101), load: UInt32((i * 29) % 67),
+        efficiency: i % 2 == 0, idle: true, thermalHeadroom: true,
+        runningSiblingJob: 0, isolatedSiblings: true)
+      cpus.append(offer)
+      points.append(OperatingPoint(
+        offer: offer, hz: UInt64(1_000_000 + i), ceilingHz: 5_000_000))
+    }
+
+    var observedWake: Int?
+    var observedPoint: Int?
+    cpus.withUnsafeBufferPointer { cpuBuffer in
+      points.withUnsafeBufferPointer { pointBuffer in
+        _ = selectWakeCPU(
+          cpuBuffer, required: 3, job: 7, qos: SchedClass.interactive,
+          demand: 80, haveEfficiency: true)
+        _ = selectOperatingPoint(
+          pointBuffer, required: 3, job: 7, qos: SchedClass.interactive,
+          demand: 80, haveEfficiency: true)
+        measure {
+          for _ in 0..<64 {
+            observedWake = selectWakeCPU(
+              cpuBuffer, required: 3, job: 7, qos: SchedClass.interactive,
+              demand: 80, haveEfficiency: true)
+            observedPoint = selectOperatingPoint(
+              pointBuffer, required: 3, job: 7, qos: SchedClass.interactive,
+              demand: 80, haveEfficiency: true)
+          }
+        }
+      }
+    }
+    XCTAssertNotNil(observedWake)
+    XCTAssertNotNil(observedPoint)
+  }
+
   /// A deep donation chain is the scheduler's worst propagation shape. The
   /// reverse owner index must scale with the chain being examined, not with a
   /// full-table scan for every step of that chain.

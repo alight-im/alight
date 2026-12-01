@@ -34,6 +34,12 @@ public struct BootstrapCPU: ~Copyable {
     var deadlineArmed = false
     var userReturnStopped = false
     var extendedVectorMask: UInt8 = 0
+    // EEVDF lag frozen when the thread becomes non-runnable. At most one of
+    // the two magnitudes is nonzero. The absolute virtual start cannot carry
+    // this while the class clock advances for threads that remain runnable.
+    var frozenVirtualBehind: UInt64 = 0
+    var frozenVirtualAhead: UInt64 = 0
+    var hasFrozenVirtualPosition = false
   }
   private var slots = InlineArray<64, Slot>(repeating: Slot())
   private var clocks = InlineArray<7, UInt64>(repeating: 0)
@@ -412,6 +418,36 @@ public struct BootstrapCPU: ~Copyable {
     return slots[i].executor == .max ? i : nil
   }
 
+  private static func virtualPosition(clock: UInt64, behind: UInt64, ahead: UInt64) -> UInt64 {
+    ahead != 0 ? sum(clock, ahead) : clock - min(clock, behind)
+  }
+
+  /// Rebase the frozen position onto the current value of its class clock.
+  /// The magnitudes themselves are the portable lag truth; they do not grow
+  /// or decay while the thread is non-runnable.
+  private mutating func rebaseFrozenVirtualPosition(_ i: Int, class qos: UInt8) {
+    let clock = clocks[Int(qos)]
+    let start = Self.virtualPosition(
+      clock: clock, behind: slots[i].frozenVirtualBehind,
+      ahead: slots[i].frozenVirtualAhead)
+    slots[i].virtualStart = start
+    slots[i].virtualDeadline = Self.sum(
+      start, virtualSlice(slots[i].slice, Int(slots[i].weight) - 17))
+  }
+
+  /// Freeze the exact lag at the transition out of the runnable set. Without
+  /// this, a class clock advanced by other threads would either manufacture
+  /// additional positive lag while the thread sleeps or, if clamped at wake,
+  /// erase lag the thread had already earned. EEVDF defines eligibility from
+  /// the lag at the instant the thread stops being runnable.
+  private mutating func freezeVirtualPosition(_ i: Int) {
+    let clock = clocks[Int(effectiveClass(i))]
+    let start = slots[i].virtualStart
+    slots[i].frozenVirtualBehind = start < clock ? clock - start : 0
+    slots[i].frozenVirtualAhead = start > clock ? start - clock : 0
+    slots[i].hasFrozenVirtualPosition = true
+  }
+
   private mutating func makeReady(_ i: Int, now: UInt64) {
     let old = effectiveClass(i)
     if slots[i].qos == SchedClass.deadline {
@@ -425,16 +461,33 @@ public struct BootstrapCPU: ~Copyable {
     let new = effectiveClass(i)
     moveClass(i, from: old, to: new)
     let q = Int(new)
-    request(i, max(clocks[q], slots[i].virtualStart))
+    let start = slots[i].hasFrozenVirtualPosition
+      ? Self.virtualPosition(
+        clock: clocks[q], behind: slots[i].frozenVirtualBehind,
+        ahead: slots[i].frozenVirtualAhead)
+      : clocks[q]
+    request(i, start)
+    slots[i].frozenVirtualBehind = 0
+    slots[i].frozenVirtualAhead = 0
+    slots[i].hasFrozenVirtualPosition = false
     slots[i].state = .ready
     slots[i].readyAt = now
     weights[q] += slots[i].weight
   }
 
-  private mutating func deschedule(_ i: Int, now: UInt64) {
+  /// Close the current EEVDF request at its consumed virtual-service position.
+  /// Blocking ends a request even when it was partially consumed; a later wake
+  /// starts a fresh request from the frozen lag rather than either continuing
+  /// stale slice state or discarding the lag.
+  private mutating func closeRequest(_ i: Int, now: UInt64) {
     let service = Self.scaled(slots[i].served, slots[i].weight)
     request(i, Self.sum(slots[i].virtualStart, service))
     slots[i].readyAt = now
+  }
+
+  private mutating func deschedule(_ i: Int, now: UInt64, freezing: Bool = false) {
+    closeRequest(i, now: now)
+    if freezing { freezeVirtualPosition(i) }
     active = nil
     starvationQuantum = false
   }
@@ -447,15 +500,21 @@ public struct BootstrapCPU: ~Copyable {
     }
     // Each class has its own clock. Preserve the request's lag relative to
     // its old clock rather than comparing absolute timestamps across classes.
-    let start = slots[i].virtualStart
-    let oldClock = clocks[Int(old)]
-    let newClock = clocks[Int(new)]
-    let rebased =
-      start >= oldClock ? Self.sum(newClock, start - oldClock)
-      : newClock - min(newClock, oldClock - start)
-    slots[i].virtualStart = rebased
-    slots[i].virtualDeadline = Self.sum(
-      rebased, virtualSlice(slots[i].slice, Int(slots[i].weight) - 17))
+    // For a non-runnable thread the frozen magnitudes are already that lag;
+    // the absolute start is only a cache rebased onto the new class clock.
+    if slots[i].hasFrozenVirtualPosition {
+      rebaseFrozenVirtualPosition(i, class: new)
+    } else {
+      let start = slots[i].virtualStart
+      let oldClock = clocks[Int(old)]
+      let newClock = clocks[Int(new)]
+      let rebased =
+        start >= oldClock ? Self.sum(newClock, start - oldClock)
+        : newClock - min(newClock, oldClock - start)
+      slots[i].virtualStart = rebased
+      slots[i].virtualDeadline = Self.sum(
+        rebased, virtualSlice(slots[i].slice, Int(slots[i].weight) - 17))
+    }
   }
 
   /// Install or clear a work-interval miss boost. This state is independent
@@ -648,7 +707,7 @@ public struct BootstrapCPU: ~Copyable {
   public mutating func sleepRunning(now: UInt64) -> Bool {
     guard let i = active, account(now) else { return false }
     weights[Int(effectiveClass(i))] -= slots[i].weight
-    deschedule(i, now: now)
+    deschedule(i, now: now, freezing: true)
     slots[i].state = .sleeping
     return true
   }
@@ -661,7 +720,12 @@ public struct BootstrapCPU: ~Copyable {
       slots[i].state == .ready || slots[i].state == .running, account(now)
     else { return false }
     weights[Int(effectiveClass(i))] -= slots[i].weight
-    if active == i { deschedule(i, now: now) }
+    if active == i {
+      deschedule(i, now: now, freezing: true)
+    } else {
+      closeRequest(i, now: now)
+      freezeVirtualPosition(i)
+    }
     slots[i].state = .sleeping
     return true
   }
@@ -869,6 +933,7 @@ extension BootstrapCPU {
     fileprivate let deadlineArmed: Bool
     fileprivate let userReturnStopped: Bool
     fileprivate let extendedVectorMask: UInt8
+    fileprivate let hasFrozenVirtualPosition: Bool
 
     /// Whether importing this migration makes the thread runnable. Sleeping
     /// and suspended transfers never dispatch by themselves.
@@ -922,7 +987,8 @@ extension BootstrapCPU {
       (1...32).contains(migration.weight), migration.slice != 0,
       (migration.extendedVectorMask & ~UInt8(0b111)) == 0,
       migration.state != .ready || migration.virtualLength != 0,
-      migration.virtualBehind == 0 || migration.virtualAhead == 0
+      migration.virtualBehind == 0 || migration.virtualAhead == 0,
+      migration.hasFrozenVirtualPosition == (migration.state == .sleeping)
     else { return false }
     if migration.qos == SchedClass.deadline {
       return migration.reservation == reservationPpb(
@@ -971,6 +1037,7 @@ extension BootstrapCPU {
     let q = effectiveClass(i)
     let start = slots[i].virtualStart
     let clock = clocks[Int(q)]
+    let frozen = slots[i].hasFrozenVirtualPosition
     return Migration(
       thread: slots[i].id,
       state: slots[i].state,
@@ -982,8 +1049,8 @@ extension BootstrapCPU {
       served: slots[i].served,
       totalService: slots[i].totalService,
       readyAt: slots[i].readyAt,
-      virtualBehind: start < clock ? clock - start : 0,
-      virtualAhead: start > clock ? start - clock : 0,
+      virtualBehind: frozen ? slots[i].frozenVirtualBehind : (start < clock ? clock - start : 0),
+      virtualAhead: frozen ? slots[i].frozenVirtualAhead : (start > clock ? start - clock : 0),
       virtualLength: slots[i].virtualDeadline >= start ? slots[i].virtualDeadline - start : 0,
       relativeDeadline: slots[i].relativeDeadline,
       period: slots[i].period,
@@ -994,21 +1061,25 @@ extension BootstrapCPU {
       reservation: slots[i].reservation,
       deadlineArmed: slots[i].deadlineArmed,
       userReturnStopped: slots[i].userReturnStopped,
-      extendedVectorMask: slots[i].extendedVectorMask)
+      extendedVectorMask: slots[i].extendedVectorMask,
+      hasFrozenVirtualPosition: frozen)
   }
 
   private mutating func matches(_ migration: Migration, _ i: Int) -> Bool {
     let start = slots[i].virtualStart
     let q = effectiveClass(i)
     let clock = clocks[Int(q)]
+    let frozen = slots[i].hasFrozenVirtualPosition
+    let behind = frozen ? slots[i].frozenVirtualBehind : (start < clock ? clock - start : 0)
+    let ahead = frozen ? slots[i].frozenVirtualAhead : (start > clock ? start - clock : 0)
     return slots[i].id == migration.thread && slots[i].state == migration.state
       && slots[i].qos == migration.qos && slots[i].inheritedQos == migration.inheritedQos
       && slots[i].workIntervalQos == migration.workIntervalQos
       && slots[i].weight == migration.weight && slots[i].slice == migration.slice
       && slots[i].served == migration.served && slots[i].totalService == migration.totalService
       && slots[i].readyAt == migration.readyAt
-      && (start < clock ? clock - start : 0) == migration.virtualBehind
-      && (start > clock ? start - clock : 0) == migration.virtualAhead
+      && behind == migration.virtualBehind
+      && ahead == migration.virtualAhead
       && (slots[i].virtualDeadline >= start ? slots[i].virtualDeadline - start : 0)
         == migration.virtualLength
       && slots[i].relativeDeadline == migration.relativeDeadline
@@ -1019,6 +1090,7 @@ extension BootstrapCPU {
       && slots[i].deadlineArmed == migration.deadlineArmed
       && slots[i].userReturnStopped == migration.userReturnStopped
       && slots[i].extendedVectorMask == migration.extendedVectorMask
+      && frozen == migration.hasFrozenVirtualPosition
   }
 
   /// Preflight destination capacity and realtime admission. The caller holds
@@ -1080,7 +1152,10 @@ extension BootstrapCPU {
       remainingBudget: migration.remainingBudget, periodService: migration.periodService,
       reservation: migration.reservation, deadlineArmed: migration.deadlineArmed,
       userReturnStopped: migration.userReturnStopped,
-      extendedVectorMask: migration.extendedVectorMask)
+      extendedVectorMask: migration.extendedVectorMask,
+      frozenVirtualBehind: migration.virtualBehind,
+      frozenVirtualAhead: migration.virtualAhead,
+      hasFrozenVirtualPosition: migration.hasFrozenVirtualPosition)
 
     let oldClass = Self.migrationClass(
       qos: slot.qos, inherited: slot.inheritedQos, workInterval: slot.workIntervalQos,
@@ -1107,10 +1182,13 @@ extension BootstrapCPU {
         clock, virtualSlice(slot.slice, Int(slot.weight) - 17))
       slot.served = 0
     } else {
-      slot.virtualStart = migration.virtualAhead != 0
-        ? Self.sum(clock, migration.virtualAhead)
-        : clock - min(clock, migration.virtualBehind)
-      slot.virtualDeadline = Self.sum(slot.virtualStart, migration.virtualLength)
+      slot.virtualStart = Self.virtualPosition(
+        clock: clock, behind: migration.virtualBehind, ahead: migration.virtualAhead)
+      slot.virtualDeadline = Self.sum(
+        slot.virtualStart,
+        migration.hasFrozenVirtualPosition
+          ? virtualSlice(slot.slice, Int(slot.weight) - 17)
+          : migration.virtualLength)
     }
 
     for i in slots.indices where slots[i].state == .free {
