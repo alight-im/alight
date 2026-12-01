@@ -66,4 +66,108 @@ public struct TraceDrain {
     releaseTail(consumed)
     return .progress
   }
+
+  // Drain one fixed 256-byte LibTessera user record. copyByte reads the slot
+  // snapshot after head was acquired. counterTrack interns (category, name) in
+  // the trace service and must return a declared counter track distinct from
+  // the thread track; malformed shared bytes never advance the tail.
+  public mutating func stepUser(
+    head: UInt64, copyByte: (UInt64, UInt64) -> UInt8?,
+    counterTrack: (String, String) -> UInt64?, sink: ([UInt8]) -> Bool,
+    releaseTail: (UInt64) -> Void
+  ) -> DrainResult {
+    guard source == .userThread, head >= consumed, head - consumed <= capacity else {
+      return .invalid
+    }
+    guard head != consumed else { return .empty }
+    let slot = consumed & (capacity - 1)
+    var bytes = [UInt8](repeating: 0, count: Int(UserTraceLayout.recordBytes))
+    for index in 0..<bytes.count {
+      guard let byte = copyByte(slot, UInt64(index)) else { return .invalid }
+      bytes[index] = byte
+    }
+    guard let record = parseUserTraceRecord({ bytes[Int($0)] }),
+      record.monotonicNanos >= lastTime
+    else { return .invalid }
+    let categoryBytes = Array(bytes[Int(record.categoryOffset)..<Int(record.categoryOffset + record.categoryBytes)])
+    let nameBytes = Array(bytes[Int(record.nameOffset)..<Int(record.nameOffset + record.nameBytes)])
+    guard validUTF8(categoryBytes), validUTF8(nameBytes) else { return .invalid }
+    let category = String(decoding: categoryBytes, as: UTF8.self)
+    let name = String(decoding: nameBytes, as: UTF8.self)
+    let argBytes = Array(bytes[Int(record.argsOffset)..<Int(record.argsOffset + record.argsBytes)])
+
+    var type: TrackType
+    var id = track
+    var flow: UInt64? = nil
+    var terminate = false
+    switch record.kind {
+    case .begin: type = .begin
+    case .end: type = .end
+    case .instant: type = .instant
+    case .flow:
+      type = .instant
+      flow = record.value
+      terminate = record.phase == 2
+    case .counter:
+      guard let counter = counterTrack(category, name), counter != 0, counter != track else {
+        return .invalid
+      }
+      type = .counter
+      id = counter
+    }
+    let packet = perfettoEvent(
+      id, record.monotonicNanos, type, category, name, record.value,
+      flow: flow, terminateFlow: terminate,
+      argsHex: argBytes.isEmpty ? nil : hexEncoded(argBytes))
+    guard sink(packet) else { return .backpressure }
+    lastTime = record.monotonicNanos
+    consumed += 1
+    releaseTail(consumed)
+    return .progress
+  }
+}
+
+func validUTF8(_ bytes: [UInt8]) -> Bool {
+  var index = 0
+  while index < bytes.count {
+    let first = bytes[index]
+    if first < 0x80 {
+      index += 1
+      continue
+    }
+    let count: Int
+    let lowest: UInt32
+    var value: UInt32
+    if first & 0xe0 == 0xc0 {
+      (count, lowest, value) = (2, 0x80, UInt32(first & 0x1f))
+    } else if first & 0xf0 == 0xe0 {
+      (count, lowest, value) = (3, 0x800, UInt32(first & 0x0f))
+    } else if first & 0xf8 == 0xf0 {
+      (count, lowest, value) = (4, 0x10000, UInt32(first & 0x07))
+    } else {
+      return false
+    }
+    if index + count > bytes.count { return false }
+    for continuation in 1..<count {
+      let byte = bytes[index + continuation]
+      if byte & 0xc0 != 0x80 { return false }
+      value = (value << 6) | UInt32(byte & 0x3f)
+    }
+    if value < lowest || value > 0x10ffff || (value >= 0xd800 && value <= 0xdfff) {
+      return false
+    }
+    index += count
+  }
+  return true
+}
+
+func hexEncoded(_ bytes: [UInt8]) -> String {
+  let digits = Array("0123456789abcdef".utf8)
+  var out: [UInt8] = []
+  out.reserveCapacity(bytes.count * 2)
+  for byte in bytes {
+    out.append(digits[Int(byte >> 4)])
+    out.append(digits[Int(byte & 15)])
+  }
+  return String(decoding: out, as: UTF8.self)
 }
