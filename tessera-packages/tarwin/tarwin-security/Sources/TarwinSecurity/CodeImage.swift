@@ -40,7 +40,7 @@ public struct CodeImagePager {
   }
 }
 
-public enum KernelEntitlement: UInt64 {
+public enum KernelEntitlement: UInt64, Sendable {
   case dynamicTIR = 0
   case networkClient = 1
   case networkServer = 2

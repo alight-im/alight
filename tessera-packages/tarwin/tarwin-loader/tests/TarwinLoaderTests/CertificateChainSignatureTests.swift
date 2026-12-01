@@ -13,6 +13,7 @@ final class CertificateChainSignatureTests: XCTestCase {
 
   private func validate(
     at: Int64? = nil,
+    admitCertificate: @escaping (CertificateChainAlgorithm, UnsafeRawBufferPointer, X509Certificate) -> Bool = { _, _, _ in true },
     verify: @escaping (CertificateSignatureVerification) -> Bool
   ) -> Bool {
     let bytes = Array(chain().utf8)
@@ -27,7 +28,8 @@ final class CertificateChainSignatureTests: XCTestCase {
             workB.withUnsafeMutableBytes { b in
               validateCertificateChainSignatures(
                 chain, ed25519LeafSubject: ed, mldsa65LeafSubject: ml,
-                workA: a, workB: b, at: at, verify: verify)
+                workA: a, workB: b, at: at,
+                admitCertificate: admitCertificate, verify: verify)
             }
           }
         }
@@ -135,5 +137,22 @@ final class CertificateChainSignatureTests: XCTestCase {
       return checked != 2
     })
     XCTAssertEqual(checked, 2)
+  }
+
+  func testCertificateAdmissionSeesEveryCertificateAndRejectsBeforeVerification() {
+    var admitted = 0
+    XCTAssertTrue(validate(admitCertificate: { _, bytes, certificate in
+      admitted += 1
+      return certificate.serial.lowerBound >= 0
+        && certificate.serial.upperBound <= bytes.count
+    }) { _ in true })
+    XCTAssertEqual(admitted, 4)
+
+    var verified = 0
+    XCTAssertFalse(validate(admitCertificate: { _, _, _ in false }) { _ in
+      verified += 1
+      return true
+    })
+    XCTAssertEqual(verified, 0)
   }
 }

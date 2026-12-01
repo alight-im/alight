@@ -1,3 +1,48 @@
+extension Measurement256: Comparable {
+  /// Measurements are opaque hashes. Lexicographic word order is not a
+  /// semantic ordering; it is the canonical index order that lets the verifier
+  /// look up one measurement without scanning the train's whole known set.
+  public static func < (left: Measurement256, right: Measurement256) -> Bool {
+    if left.w0 != right.w0 { return left.w0 < right.w0 }
+    if left.w1 != right.w1 { return left.w1 < right.w1 }
+    if left.w2 != right.w2 { return left.w2 < right.w2 }
+    return left.w3 < right.w3
+  }
+}
+
+/// The verifier's known-measurement index. Construction canonicalizes the
+/// train input once; lookup is binary search, so verifying an attestation does
+/// not become slower to answer as train history accumulates measurements.
+public struct AttestationMeasurementCatalog {
+  private let sortedMeasurements: [Measurement256]
+
+  public init?(_ measurements: [Measurement256]) {
+    let sorted = measurements.sorted()
+    if sorted.count > 1 {
+      for index in 1..<sorted.count where sorted[index - 1] == sorted[index] {
+        return nil
+      }
+    }
+    sortedMeasurements = sorted
+  }
+
+  public func contains(_ measurement: Measurement256) -> Bool {
+    var low = 0
+    var high = sortedMeasurements.count
+    while low < high {
+      let middle = low + (high - low) / 2
+      let candidate = sortedMeasurements[middle]
+      if candidate == measurement { return true }
+      if candidate < measurement {
+        low = middle + 1
+      } else {
+        high = middle
+      }
+    }
+    return false
+  }
+}
+
 public enum InstallationKind: Equatable {
   case certified
   case standard
@@ -41,7 +86,7 @@ public struct AttestationStatement {
 public func validAttestation(
   _ statement: AttestationStatement,
   expectedNonce: [UInt8],
-  trustedMeasurements: [Measurement256],
+  trustedMeasurements: AttestationMeasurementCatalog,
   certifiedReleaseRoot: Bool,
   enrolledUserRoot: Bool,
   measuredDeveloperMode: Bool,

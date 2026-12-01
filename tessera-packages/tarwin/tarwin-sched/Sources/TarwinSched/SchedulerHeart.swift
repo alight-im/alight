@@ -447,6 +447,22 @@ public struct SchedulerHeart<Machine: SchedulerMachine>: ~Copyable {
     cpu.serviceTime(id, now: now)
   }
 
+  /// Forward a lazy extended-vector first-use trap for the architectural
+  /// thread live on this CPU. The architecture performs the hardware enable;
+  /// the scheduler records the permanent per-thread switch-mask bit so exact
+  /// migration can carry it. No redispatch is needed: the mask does not
+  /// change scheduling precedence.
+  public mutating func noteExtendedVectorFirstUse(
+    _ unit: ExtendedVectorUnit, thread: UInt64, now: UInt64
+  ) -> Bool? {
+    cpu.noteExtendedVectorFirstUse(unit, thread: thread, now: now)
+  }
+
+  /// Current lazy SVE/SME/AMX switch mask of a resident thread.
+  public mutating func extendedVectorSaveMask(of id: UInt64) -> UInt8? {
+    cpu.extendedVectorSaveMask(of: id)
+  }
+
   public mutating func canReclassify(_ id: UInt64, qos: UInt8, now: UInt64) -> Bool {
     cpu.canReclassify(id, qos: qos, now: now)
   }

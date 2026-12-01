@@ -39,6 +39,37 @@ public struct KernelHardening: OptionSet, Equatable, Sendable {
   /// software outcome on x64 and rv64; AArch64 uses MTE where the hardware is
   /// present, and may additionally use quarantine.
   public static let heapQuarantine = Self(rawValue: 1 << 11)
+  /// The kernel virtual base, physical placement, direct map, allocator
+  /// regions and per-CPU areas were placed through the section 7.6 random
+  /// layout discipline before user code ran.
+  public static let addressRandomization = Self(rawValue: 1 << 12)
+}
+
+/// The independently randomized surfaces of section 7.6. Kernel image and
+/// physical placement are separate draws, and the direct map, allocator
+/// regions and per-CPU areas are randomized separately at startup. Partial
+/// randomization is not a degraded mode: a missing surface means the boot is
+/// not hardened and user code must not run.
+public struct KernelRandomizationSurfaces: OptionSet, Equatable, Sendable {
+  public let rawValue: UInt8
+  public init(rawValue: UInt8) { self.rawValue = rawValue }
+
+  public static let kernelVirtualBase = Self(rawValue: 1 << 0)
+  public static let kernelPhysicalPlacement = Self(rawValue: 1 << 1)
+  public static let directMap = Self(rawValue: 1 << 2)
+  public static let allocatorRegions = Self(rawValue: 1 << 3)
+  public static let perCpuAreas = Self(rawValue: 1 << 4)
+
+  public static let complete: Self = [
+    .kernelVirtualBase, .kernelPhysicalPlacement, .directMap,
+    .allocatorRegions, .perCpuAreas,
+  ]
+}
+
+public func kernelAddressRandomizationComplete(
+  _ surfaces: KernelRandomizationSurfaces
+) -> Bool {
+  surfaces.isSuperset(of: .complete)
 }
 
 private func architectureCpuSupported(_ architecture: CpuArchitecture, _ features: CpuFeatures) -> Bool {
@@ -56,7 +87,7 @@ public func requiredKernelHardening(
   var required: KernelHardening = [
     .userExecutionPrevention, .userAccessPrevention, .forwardEdgeIntegrity,
     .backwardEdgeIntegrity, .readOnlyAfterInitialization, .protectedDataGating,
-    .heapTypeIsolation, .heapZeroInitialization, .stackProtector,
+    .heapTypeIsolation, .heapZeroInitialization, .stackProtector, .addressRandomization,
   ]
   switch architecture {
   case .aarch64:

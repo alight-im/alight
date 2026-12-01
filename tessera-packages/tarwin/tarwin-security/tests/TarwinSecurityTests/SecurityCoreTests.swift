@@ -134,30 +134,49 @@ final class SecurityCoreTests: XCTestCase {
     let statement = AttestationStatement(
       bootMeasurement: measurement, nonce: [1, 2, 3], identityCertificate: [4], quote: [5],
       mode: mode)
+    guard let catalog = AttestationMeasurementCatalog([measurement]) else {
+      XCTFail("one measurement must form a valid catalog")
+      return
+    }
     XCTAssertTrue(
       validAttestation(
-        statement, expectedNonce: [1, 2, 3], trustedMeasurements: [measurement],
+        statement, expectedNonce: [1, 2, 3], trustedMeasurements: catalog,
         certifiedReleaseRoot: false, enrolledUserRoot: true,
         measuredDeveloperMode: true, measuredDebugImage: false,
         quoteValid: { $0.quote == [5] }, identityChainValid: { $0 == [4] }))
     XCTAssertFalse(
       validAttestation(
-        statement, expectedNonce: [1, 2, 4], trustedMeasurements: [measurement],
+        statement, expectedNonce: [1, 2, 4], trustedMeasurements: catalog,
         certifiedReleaseRoot: false, enrolledUserRoot: true,
         measuredDeveloperMode: true, measuredDebugImage: false,
         quoteValid: { _ in true }, identityChainValid: { _ in true }))
     XCTAssertFalse(
       validAttestation(
-        statement, expectedNonce: [1, 2, 3], trustedMeasurements: [measurement],
+        statement, expectedNonce: [1, 2, 3], trustedMeasurements: catalog,
         certifiedReleaseRoot: true, enrolledUserRoot: false,
         measuredDeveloperMode: true, measuredDebugImage: false,
         quoteValid: { _ in true }, identityChainValid: { _ in true }))
     XCTAssertFalse(
       validAttestation(
-        statement, expectedNonce: [1, 2, 3], trustedMeasurements: [measurement],
+        statement, expectedNonce: [1, 2, 3], trustedMeasurements: catalog,
         certifiedReleaseRoot: false, enrolledUserRoot: true,
         measuredDeveloperMode: false, measuredDebugImage: false,
         quoteValid: { _ in true }, identityChainValid: { _ in true }))
+  }
+
+  func testAttestationMeasurementCatalogIndexesUnsortedInputAndRejectsDuplicates() {
+    let low = Measurement256(w0: 1, w1: 0, w2: 0, w3: 0)
+    let middle = Measurement256(w0: 2, w1: 0, w2: 0, w3: 0)
+    let high = Measurement256(w0: 3, w1: 0, w2: 0, w3: 0)
+    let catalog = AttestationMeasurementCatalog([high, low, middle])
+    XCTAssertNotNil(catalog)
+    XCTAssertTrue(catalog!.contains(low))
+    XCTAssertTrue(catalog!.contains(middle))
+    XCTAssertTrue(catalog!.contains(high))
+    XCTAssertFalse(catalog!.contains(Measurement256(w0: 4, w1: 0, w2: 0, w3: 0)))
+    XCTAssertNil(AttestationMeasurementCatalog([middle, middle]))
+    XCTAssertNotNil(AttestationMeasurementCatalog([]))
+    XCTAssertFalse(AttestationMeasurementCatalog([])!.contains(low))
   }
 
   func testEveryPageInIsVerifiedAndMismatchTerminatesOnce() {
