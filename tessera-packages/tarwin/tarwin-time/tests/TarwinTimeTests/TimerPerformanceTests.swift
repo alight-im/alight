@@ -70,6 +70,46 @@ final class TimerPerformanceTests: XCTestCase {
     }
   }
 
+  /// Wake-mark mutation at full occupancy must stay logarithmic in the
+  /// wake-source heap while leaving the deadline and slack heaps untouched.
+  /// Every one of 1,024 sampled timers flips its mark in each iteration, so
+  /// the measurement includes both insertion and removal rather than only the
+  /// no-op fast path.
+  func testFullTimerQueueWakeSourceMutationBenchmark() throws {
+    let clock = try XCTUnwrap(SystemClocks(frequency: 1_000_000_000, counter: 0))
+    let now = try XCTUnwrap(clock.read(counter: 0))
+    var slots = Array(repeating: TimerSlot(), count: 4_096)
+    slots.withUnsafeMutableBufferPointer { storage in
+      guard var queue = OneShotTimers(
+        storage: storage, identity: 3, domain: .boot, wakesSystem: true)
+      else { XCTFail("queue refused"); return }
+      for i in 0..<3_072 {
+        XCTAssertNotNil(queue.arm(
+          deadline: 1_000_000_000 + UInt64(i) * 1_507,
+          at: now, tolerance: .strict, cookie: UInt64(i + 1), wakeSource: i % 3 == 0))
+      }
+      var keys = [TimerKey?](repeating: nil, count: 1_024)
+      for i in 0..<1_024 {
+        keys[i] = queue.arm(
+          deadline: 2_000_000_000 + UInt64(i) * 1_307,
+          at: now, tolerance: .strict, cookie: UInt64(3_073 + i), wakeSource: i % 2 == 0)
+        XCTAssertNotNil(keys[i])
+      }
+      XCTAssertEqual(queue.count, 4_096)
+
+      var generation = UInt64(1)
+      measure {
+        for i in 0..<1_024 {
+          if let key = keys[i] {
+            _ = queue.setWakeSource(key, (i + Int(generation & 1)) % 2 == 0)
+          }
+        }
+        generation &+= 1
+      }
+      XCTAssertEqual(queue.count, 4_096)
+    }
+  }
+
   /// ProcessCpu accounting snapshots scale only with the fixed lane array,
   /// never with timer or thread history. Keep the physical-limit lane array
   /// mostly idle with eight live consumers so the scan exercises both active
