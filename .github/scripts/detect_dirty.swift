@@ -66,13 +66,29 @@ let releaseProducts: [String: [String: [String]]] = [
                   "meshscale-signal", "meshscale-relay"],
     ],
     "tessera-packages/tarwin/tarwin-image": [
-        "macos": ["tarwin-image-link", "tarwin-image-sign", "tarwin-image-stage"],
-        "linux": ["tarwin-image-link", "tarwin-image-sign", "tarwin-image-stage"],
+        "macos": [
+            "tarwin-image-link", "tarwin-image-sign", "tarwin-image-bootsign",
+            "tarwin-image-compose", "tarwin-image-stage", "tarwin-image-verify",
+        ],
+        "linux": [
+            "tarwin-image-link", "tarwin-image-sign", "tarwin-image-bootsign",
+            "tarwin-image-compose", "tarwin-image-stage", "tarwin-image-verify",
+        ],
     ],
     "tessera-packages/tarwin/packaging": [
         "macos": ["tarwin-package-check", "tarwin-package-pack"],
         "linux": ["tarwin-package-check", "tarwin-package-pack"],
     ],
+]
+
+// Executable products that are deliberately not release artifacts. The
+// release planner requires every executable product a registered package
+// declares to be either in releaseProducts or here, so adding a host tool to
+// a package cannot silently omit it from the release contract; the omission
+// must be an explicit classification instead. Benchmarks and other internal
+// development executables belong here rather than in publication matrices.
+let releaseProductExclusions: [String: [String]] = [
+    "infrastructure/cairn-swift": ["cairn-server-bench"],
 ]
 
 // The package word a release tag must start with. This cannot be derived
@@ -569,17 +585,66 @@ if let releaseInfo = releaseInfoPath {
     }
     // Release products are a hand-maintained allowlist. Check each one
     // against the package manifest before any builder starts: a renamed or
-    // removed executable must fail the plan, not the last matrix job.
+    // removed executable must fail the plan, not the last matrix job. Names
+    // become matrix values, artifact names, paths and shell-visible upload
+    // arguments, so the registry also refuses anything outside the portable
+    // alphanumeric/dash/underscore contract check_release_artifacts.sh relies
+    // on rather than letting punctuation become path or option syntax later.
+    func portableProductName(_ product: String) -> Bool {
+        !product.isEmpty && product.allSatisfy { character in
+            character.isASCII &&
+                (character.isLetter || character.isNumber ||
+                 character == "-" || character == "_")
+        }
+    }
     let declaredExecutables = Set(groups(
         "\\.executable\\s*\\(\\s*name:\\s*\"([^\"]+)\"",
         in: manifests[releaseInfo] ?? ""))
+    var classifiedProducts: Set<String> = []
     for platform in products.keys.sorted() {
+        var platformProducts: Set<String> = []
         for product in products[platform] ?? [] {
+            if !portableProductName(product) {
+                releaseError(
+                    "\(releaseInfo) release product '\(product)' is not a portable artifact name")
+            }
+            if !platformProducts.insert(product).inserted {
+                releaseError(
+                    "\(releaseInfo) registers release product '\(product)' twice for \(platform)")
+            }
             if !declaredExecutables.contains(product) {
                 releaseError(
                     "\(releaseInfo) does not declare executable product '\(product)'")
             }
+            classifiedProducts.insert(product)
         }
+    }
+    // Classification must be total in both directions. A newly declared
+    // executable cannot drift out of the release contract unnoticed, while a
+    // stale or contradictory exclusion cannot hide that drift after the tool
+    // is renamed or registered.
+    let excludedProducts = Set(releaseProductExclusions[releaseInfo] ?? [])
+    for product in excludedProducts {
+        if !portableProductName(product) {
+            releaseError(
+                "\(releaseInfo) excluded product '\(product)' is not a portable artifact name")
+        }
+        if !declaredExecutables.contains(product) {
+            releaseError(
+                "\(releaseInfo) excludes undeclared executable product '\(product)'")
+        }
+    }
+    let contradictoryProducts = classifiedProducts.intersection(excludedProducts)
+    if !contradictoryProducts.isEmpty {
+        releaseError("\(releaseInfo) both releases and excludes executable products: " +
+            contradictoryProducts.sorted().joined(separator: ", "))
+    }
+    let unclassifiedProducts = declaredExecutables
+        .subtracting(classifiedProducts)
+        .subtracting(excludedProducts)
+    if !unclassifiedProducts.isEmpty {
+        releaseError("\(releaseInfo) declares executable products with no release classification: " +
+            unclassifiedProducts.sorted().joined(separator: ", "))
     }
     // Validation evidence is part of the release plan. A filter renamed away
     // from its test target or suite cannot be left for the validation job to
