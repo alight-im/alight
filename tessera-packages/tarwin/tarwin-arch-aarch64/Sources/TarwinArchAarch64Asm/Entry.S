@@ -13,6 +13,8 @@
  * privileged instructions are available to the kernel.
  */
 .arch armv8.2-a
+.arch_extension ras
+.arch_extension sb
 
 .equ TARWIN_CONTEXT_SIZE, 640
 .equ TARWIN_CONTEXT_SP, 96
@@ -24,6 +26,7 @@
 .equ TARWIN_FRAME_ALLOC, 832      /* frame plus 16 bytes of entry metadata */
 .equ TARWIN_FRAME_TOTAL, 848      /* frame allocation plus entry scratch */
 .equ TARWIN_FRAME_KIND, 816
+.equ TARWIN_FRAME_FAR, 824
 .equ TARWIN_FRAME_SP, 248
 .equ TARWIN_FRAME_ELR, 256
 .equ TARWIN_FRAME_SPSR, 264
@@ -247,6 +250,11 @@ tarwin_aarch64_install_exception_vectors:
 
 .macro TARWIN_VECTOR_STUB number
 tarwin_vector_stub_\number:
+    /* Tarwin's mandatory CPU baseline includes FEAT_SB.  Stop user-to-kernel
+     * speculative execution before the entry shim touches kernel memory;
+     * model-specific branch-history mitigation remains composition policy.
+     */
+    sb
     sub sp, sp, #TARWIN_VECTOR_TEMP
     stp x9, x10, [sp, #0]
     stp x11, x12, [sp, #16]
@@ -389,6 +397,13 @@ tarwin_vector_common:
     str x9, [sp, #TARWIN_FRAME_SPSR]
     mrs x9, esr_el2
     str x9, [sp, #TARWIN_FRAME_ESR]
+    /* FAR_EL2 is syndrome evidence, not state restored by eret.  Keep it in
+     * the entry-owned metadata word so a dispatcher can report the exact
+     * faulting address required by Tarwin §11.4 without inventing a second
+     * scan of live system registers after nested exceptions.
+     */
+    mrs x9, far_el2
+    str x9, [sp, #TARWIN_FRAME_FAR]
     mrs x9, tpidr_el0
     str x9, [sp, #TARWIN_FRAME_TPIDR]
     mrs x9, fpcr
@@ -696,9 +711,17 @@ tarwin_aarch64_read_cntvct:
     mrs x0, cntvct_el0
     ret
 
-/* Fill twelve words in the exact order consumed by ArmProcessorFeatures:
- * CurrentEL, ID_AA64PFR0/1, ID_AA64ISAR0/1/2, ID_AA64MMFR0/1/2,
- * CNTFRQ_EL0, MIDR_EL1 and MPIDR_EL1.  x0 is private writable kernel storage.
+/* Fill seventeen words in the exact order consumed by ArmProcessorFeatures:
+ * the original twelve architectural identity words followed by ID_AA64PFR2,
+ * ID_AA64ZFR0, ID_AA64SMFR0, ID_AA64MMFR3 and ID_AA64MMFR4.  x0 is
+ * private writable kernel storage.  The ZFR0/SMFR0 encodings are spelled
+ * numerically so the assembler does not require the optional SVE/SME target
+ * features merely to read the architected feature-reporting registers.
+ *
+ * Concrete order:
+ *   0 CurrentEL, 1 PFR0, 2 PFR1, 3 ISAR0, 4 ISAR1, 5 ISAR2,
+ *   6 MMFR0, 7 MMFR1, 8 MMFR2, 9 CNTFRQ, 10 MIDR, 11 MPIDR,
+ *   12 PFR2, 13 ZFR0, 14 SMFR0, 15 MMFR3, 16 MMFR4.
  */
 .balign 16
 .globl tarwin_aarch64_read_id_registers
@@ -727,6 +750,16 @@ tarwin_aarch64_read_id_registers:
     str x2, [x0, #80]
     mrs x2, mpidr_el1
     str x2, [x0, #88]
+    mrs x2, id_aa64pfr2_el1
+    str x2, [x0, #96]
+    mrs x2, s3_0_c0_c4_4            /* ID_AA64ZFR0_EL1 */
+    str x2, [x0, #104]
+    mrs x2, s3_0_c0_c4_5            /* ID_AA64SMFR0_EL1 */
+    str x2, [x0, #112]
+    mrs x2, id_aa64mmfr3_el1
+    str x2, [x0, #120]
+    mrs x2, id_aa64mmfr4_el1
+    str x2, [x0, #128]
     ret
 
 /* Raw EL2 control registers.  Swift constructs complete values from CPU
@@ -905,6 +938,142 @@ tarwin_aarch64_icc_write_ctlr_el1:
      * interface control used by a VHE EL2 kernel.
      */
     msr icc_ctlr_el1, x0
+    isb
+    ret
+
+/* RAS error-record system registers.  FEAT_RAS presence is established from
+ * feature evidence before use; these primitives deliberately perform no
+ * probing that could turn an implementation-defined out-of-range access into
+ * an exception.  ERRSELR selection and every following ERX access are one
+ * serialized composition sequence on the local CPU.
+ */
+.balign 16
+.globl tarwin_aarch64_read_erridr
+tarwin_aarch64_read_erridr:
+    mrs x0, erridr_el1
+    ret
+
+.balign 16
+.globl tarwin_aarch64_read_errselr
+tarwin_aarch64_read_errselr:
+    mrs x0, errselr_el1
+    ret
+
+.balign 16
+.globl tarwin_aarch64_write_errselr
+tarwin_aarch64_write_errselr:
+    msr errselr_el1, x0
+    isb
+    ret
+
+.balign 16
+.globl tarwin_aarch64_read_erxfr
+tarwin_aarch64_read_erxfr:
+    mrs x0, erxfr_el1
+    ret
+
+.balign 16
+.globl tarwin_aarch64_read_erxstatus
+tarwin_aarch64_read_erxstatus:
+    mrs x0, erxstatus_el1
+    ret
+
+.balign 16
+.globl tarwin_aarch64_write_erxstatus
+tarwin_aarch64_write_erxstatus:
+    msr erxstatus_el1, x0
+    isb
+    ret
+
+.balign 16
+.globl tarwin_aarch64_read_erxaddr
+tarwin_aarch64_read_erxaddr:
+    mrs x0, erxaddr_el1
+    ret
+
+/* Volatile memory-mapped I/O primitives.  Swift has no volatile memory
+ * model: passing through an assembly boundary makes each access exactly one
+ * architected load or store, and the page-table memory type plus these DMBs
+ * prevent reordering around a device operation.  Wider or narrower accesses
+ * are never coalesced because each width has a distinct entry point.
+ */
+.balign 16
+.globl tarwin_aarch64_mmio_load8
+tarwin_aarch64_mmio_load8:
+    dmb sy
+    ldrb w0, [x0]
+    dmb sy
+    ret
+
+.balign 16
+.globl tarwin_aarch64_mmio_load16
+tarwin_aarch64_mmio_load16:
+    dmb sy
+    ldrh w0, [x0]
+    dmb sy
+    ret
+
+.balign 16
+.globl tarwin_aarch64_mmio_load32
+tarwin_aarch64_mmio_load32:
+    dmb sy
+    ldr w0, [x0]
+    dmb sy
+    ret
+
+.balign 16
+.globl tarwin_aarch64_mmio_load64
+tarwin_aarch64_mmio_load64:
+    dmb sy
+    ldr x0, [x0]
+    dmb sy
+    ret
+
+.balign 16
+.globl tarwin_aarch64_mmio_store8
+tarwin_aarch64_mmio_store8:
+    dmb sy
+    strb w1, [x0]
+    dmb sy
+    ret
+
+.balign 16
+.globl tarwin_aarch64_mmio_store16
+tarwin_aarch64_mmio_store16:
+    dmb sy
+    strh w1, [x0]
+    dmb sy
+    ret
+
+.balign 16
+.globl tarwin_aarch64_mmio_store32
+tarwin_aarch64_mmio_store32:
+    dmb sy
+    str w1, [x0]
+    dmb sy
+    ret
+
+.balign 16
+.globl tarwin_aarch64_mmio_store64
+tarwin_aarch64_mmio_store64:
+    dmb sy
+    str x1, [x0]
+    dmb sy
+    ret
+
+/* Explicit device ordering/completion barriers for sequences in which the
+ * composition deliberately performs several MMIO accesses between barriers.
+ */
+.balign 16
+.globl tarwin_aarch64_mmio_order
+tarwin_aarch64_mmio_order:
+    dmb sy
+    ret
+
+.balign 16
+.globl tarwin_aarch64_mmio_sync
+tarwin_aarch64_mmio_sync:
+    dsb sy
     isb
     ret
 

@@ -46,6 +46,9 @@ import Testing
   #expect(ArmTrapLayout.fpsr == 296)
   #expect(ArmTrapLayout.vectors == 304)
   #expect(ArmTrapLayout.size == 816)
+  #expect(ArmTrapLayout.vectorSlotKind == 816)
+  #expect(ArmTrapLayout.faultAddress == 824)
+  #expect(ArmTrapLayout.allocationSize == 832)
   #expect(ArmMachineContextLayout.fpcr != ArmTrapLayout.fpcr)
   #expect(ArmMachineContextLayout.vectors != ArmTrapLayout.vectors)
 }

@@ -31,3 +31,55 @@ import Testing
   #expect(!accept(noTimer))
   #expect(!accept(Array(v.prefix(11))))
 }
+
+@Test func optionalFeatureDecodingUsesExactArchitecturalFields() throws {
+  var v = [UInt64](repeating: 0, count: 17)
+  v[1] |= 3 << 24  // GICv4.1
+  v[1] |= 2 << 28  // RASv1p1
+  v[1] |= 1 << 32  // SVE
+  v[1] |= 1 << 52  // RME
+  v[2] |= 3 << 8  // MTE3, which includes MTE2
+  v[2] |= 2 << 24  // SME2
+  v[2] |= 1 << 44  // GCS
+  v[4] |= 4 << 4  // FPAC in APA
+  v[6] |= 6  // 52-bit physical addresses
+  v[6] |= 2 << 4  // 16-bit ASIDs
+  v[6] |= 2 << 20  // stage-one 16 KiB granule with LPA2
+  v[6] |= 3 << 32  // stage-two 16 KiB granule with LPA2
+  v[7] |= 3 << 20  // PAN3/EPAN
+  v[8] |= 2 << 24  // FEAT_NV2
+  v[13] |= 1  // SVE2
+
+  let decoded = try #require(v.withUnsafeBufferPointer { ArmProcessorFeatures($0) })
+  #expect(decoded.optionalFeatures.contains(.mte2))
+  #expect(decoded.optionalFeatures.contains(.mte3))
+  #expect(decoded.optionalFeatures.contains(.gcs))
+  #expect(decoded.optionalFeatures.contains(.fpac))
+  #expect(decoded.optionalFeatures.contains(.epan))
+  #expect(decoded.optionalFeatures.contains(.gicv4_1))
+  #expect(decoded.optionalFeatures.lpa2)
+  #expect(decoded.optionalFeatures.contains(.nv2))
+  #expect(decoded.optionalFeatures.contains(.rme))
+  #expect(decoded.optionalFeatures.contains(.sve2))
+  #expect(decoded.optionalFeatures.contains(.sme2))
+  #expect(decoded.rasVersion == 2)
+  #expect(decoded.asidBits == 16)
+  #expect(decoded.physicalAddressBits == 52)
+
+  var noStage2LPA2 = v
+  noStage2LPA2[6] &= ~(15 << 32)
+  let partial = try #require(noStage2LPA2.withUnsafeBufferPointer { ArmProcessorFeatures($0) })
+  #expect(partial.optionalFeatures.contains(.lpa2Stage1))
+  #expect(!partial.optionalFeatures.lpa2)
+
+  var pauthLROnly = v
+  pauthLROnly[4] &= ~(15 << 4)
+  pauthLROnly[4] |= 6 << 4
+  let noFPAC = try #require(pauthLROnly.withUnsafeBufferPointer { ArmProcessorFeatures($0) })
+  #expect(!noFPAC.optionalFeatures.contains(.fpac))
+
+  var nv2p1Only = v
+  nv2p1Only[16] |= 2 << 20
+  let noNV2 = try #require(nv2p1Only.withUnsafeBufferPointer { ArmProcessorFeatures($0) })
+  #expect(!noNV2.optionalFeatures.contains(.nv2))
+}

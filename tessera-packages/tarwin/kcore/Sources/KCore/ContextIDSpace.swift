@@ -8,11 +8,11 @@
 /// 12 bits.
 public struct ContextIDSpace: ~Copyable {
   private let bits: UnsafeMutableBufferPointer<UInt64>
-  public let capacity: UInt16
+  public let capacity: Int
 
-  public init?(bits: UnsafeMutableBufferPointer<UInt64>, capacity: UInt16) {
-    guard capacity != 0, capacity <= 4096,
-      bits.count >= (Int(capacity) + 63) / 64
+  public init?(bits: UnsafeMutableBufferPointer<UInt64>, capacity: Int) {
+    guard capacity != 0, capacity <= 65536,
+      bits.count >= (capacity + 63) / 64
     else { return nil }
     for i in bits.indices { bits[i] = 0 }
     self.bits = bits
@@ -37,7 +37,7 @@ public struct ContextIDSpace: ~Copyable {
       while shift < 64 {
         if bits[word] & bit == 0 {
           let id = word * 64 + shift
-          guard id < Int(capacity) else { return nil }
+          guard id < capacity, id <= Int(UInt16.max) else { return nil }
           bits[word] |= bit
           return UInt16(id)
         }
@@ -49,7 +49,7 @@ public struct ContextIDSpace: ~Copyable {
   }
 
   public mutating func release(_ id: UInt16) -> Bool {
-    guard id < capacity else { return false }
+    guard Int(id) < capacity else { return false }
     let m = mask(id)
     guard bits[m.word] & m.bit != 0 else { return false }
     bits[m.word] &= ~m.bit
@@ -57,7 +57,7 @@ public struct ContextIDSpace: ~Copyable {
   }
 
   public func contains(_ id: UInt16) -> Bool {
-    guard id < capacity else { return false }
+    guard Int(id) < capacity else { return false }
     let m = mask(id)
     return bits[m.word] & m.bit != 0
   }

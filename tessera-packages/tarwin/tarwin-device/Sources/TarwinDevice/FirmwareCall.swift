@@ -1,0 +1,192 @@
+import TarwinABI
+import TarwinObject
+import TarwinSyscall
+
+/// Per-direction bound on a mediated firmware service's scalar arguments
+/// (DV-016). ACPI method arguments and SCMI message payloads that fit the
+/// mediated contract are small integer tuples; a larger or memory-carrying
+/// firmware contract is not mediatable at all.
+public let maximumFirmwareServiceWords = 16
+
+/// One mediatable firmware service of one device, bound by trusted
+/// enumeration. The driver names the service only by its index in this
+/// table; the platform invocation target (the ACPI namespace scope or the
+/// SCMI channel, protocol and message identity) is chosen at enumeration and
+/// is never driver input. Services whose firmware contract carries memory
+/// references cannot appear here: the scalar-only wire cannot translate them
+/// into the device's IOMMU domain, so an untranslated physical address from
+/// a driver would be a DMA escape (DV-016).
+public struct FirmwareService: Equatable, Sendable {
+  public let inputs: UInt8
+  public let outputs: UInt8
+
+  public init?(inputs: UInt8, outputs: UInt8) {
+    guard inputs <= maximumFirmwareServiceWords, outputs <= maximumFirmwareServiceWords
+    else { return nil }
+    self.inputs = inputs
+    self.outputs = outputs
+  }
+}
+
+/// The immutable mediated-service table published for one live slot epoch.
+/// The table is owned by trusted enumeration for at least as long as the
+/// lease can be active, exactly like the wired-interrupt inventory. Power
+/// and reset methods the kernel itself serializes (section 19.2's
+/// setPowerState and reset paths) must not be part of a mediated table: a
+/// driver invoking them directly would bypass the kernel's transition
+/// ordering.
+public struct SlotFirmwareServices {
+  public let slot: UnsafePointer<ObjectHeader>
+  public let lease: GroupLease
+  public let services: [FirmwareService]
+
+  public init?(
+    slot: UnsafePointer<ObjectHeader>, lease: GroupLease,
+    services: [FirmwareService]
+  ) {
+    guard slot.pointee.kind == TarwinKind.deviceSlot, lease.epoch != 0,
+      services.count <= 256
+    else { return nil }
+    self.slot = slot
+    self.lease = lease
+    self.services = services
+  }
+}
+
+/// The platform binding's answer to one invocation. `completed` carries
+/// exactly the service's declared output words; any other count is a
+/// malformed platform answer and is reported as a fault with nothing
+/// written. `uncertain` means the firmware may have acted and completion is
+/// unknown: the kernel does not retry, because the service's idempotency is
+/// not kernel evidence. It is reported as a distinct definite error and the
+/// driver decides through DeviceKit's published service description.
+public enum FirmwareInvocation: Equatable {
+  case completed([UInt64])
+  case unsupported
+  case uncertain
+  case fault
+}
+
+private func firmwareError(_ code: UInt32) -> CallResult {
+  CallResult(status: syscallStatus(code, 5))
+}
+
+/// DeviceSlot.firmwareCall(slot, service, input, inputCount, output,
+/// outputCapacity). `input` and `output` are user UInt64 arrays; counts are
+/// in entries, not bytes. inputCount must be exactly the service's declared
+/// input count and outputCapacity exactly its declared output count: a
+/// firmware service has a fixed scalar contract, so partial calls do not
+/// exist (DV-016). A zero-count direction requires a zero address. On
+/// success first is the number of output words written and second is zero.
+public struct SlotFirmwareCallQuery {
+  fileprivate let slot: UInt64, service: UInt64
+  fileprivate let input: UInt64, inputCount: UInt64
+  fileprivate let output: UInt64, outputCapacity: UInt64
+
+  /// `copyIn` and `copyOut` must use section 10.3's fault-recoverable
+  /// unprivileged accesses. `invoke` receives the exact live group, epoch
+  /// and service index plus the copied scalar input words; it must target
+  /// only the enumeration-bound firmware object of this device and must be
+  /// bounded. The invocation itself cannot be rolled back: if the output
+  /// copy fails after a definite completion the call reports the copy
+  /// failure, and the driver learns through the error that the service may
+  /// have acted.
+  public func issue(
+    to process: inout ProcessExecution, tree: borrowing JobTree,
+    registry: borrowing HardwareRegistry,
+    lookup: (UnsafePointer<ObjectHeader>) -> SlotFirmwareServices?,
+    copyIn: (UInt64, UnsafeMutableBufferPointer<UInt64>) -> Bool,
+    invoke: (UInt64, UInt64, UInt32, UnsafeBufferPointer<UInt64>) -> FirmwareInvocation,
+    copyOut: (UInt64, UnsafeRawBufferPointer) -> Bool
+  ) -> CallResult {
+    let owner = process.member.id
+    return process.withHandles(tree: tree) { table in
+      switch table.reader.pinWithinEpoch(slot, kind: TarwinKind.deviceSlot, need: 512) {
+      case .invalidHandle: return firmwareError(2)
+      case .wrongType: return firmwareError(3)
+      case .accessDenied: return firmwareError(4)
+      case .found(let pin):
+        let header = pin.header
+        pin.drop { _ in preconditionFailure("live slot lost its table reference") }
+        guard service < 256,
+          inputCount <= maximumFirmwareServiceWords,
+          outputCapacity <= maximumFirmwareServiceWords,
+          (inputCount == 0 && input == 0)
+            || (inputCount != 0 && input != 0 && input & 7 == 0),
+          (outputCapacity == 0 && output == 0)
+            || (outputCapacity != 0 && output != 0 && output & 7 == 0)
+        else { return firmwareError(1) }
+        guard let binding = lookup(header), binding.slot == header
+        else { return firmwareError(70) }
+        guard binding.lease.process == owner else { return firmwareError(4) }
+        guard registry.permits(binding.lease, process: owner, node: binding.lease.node),
+          registry.node(binding.lease.node) != nil
+        else { return firmwareError(70) }
+        guard service < UInt64(binding.services.count) else { return firmwareError(1) }
+        let entry = binding.services[Int(service)]
+        guard inputCount == UInt64(entry.inputs), outputCapacity == UInt64(entry.outputs)
+        else { return firmwareError(1) }
+        var inputWords = [UInt64](repeating: 0, count: Int(inputCount))
+        if inputCount != 0 {
+          let copied = inputWords.withUnsafeMutableBufferPointer { buffer in
+            copyIn(input, buffer)
+          }
+          guard copied else { return firmwareError(1) }
+        }
+        let result = inputWords.withUnsafeBufferPointer { words in
+          invoke(binding.lease.group, binding.lease.epoch, UInt32(service), words)
+        }
+        switch result {
+        case .completed(let outputs):
+          guard outputs.count == Int(entry.outputs) else { return firmwareError(70) }
+          if outputCapacity != 0 {
+            let written = outputs.withUnsafeBufferPointer { buffer in
+              copyOut(output, UnsafeRawBufferPointer(buffer))
+            }
+            guard written else { return firmwareError(1) }
+          }
+          return CallResult(first: outputCapacity, second: 0)
+        case .unsupported:
+          return firmwareError(10)
+        case .uncertain:
+          return firmwareError(24)
+        case .fault:
+          return firmwareError(70)
+        }
+      }
+    } ?? firmwareError(23)
+  }
+}
+
+public protocol FirmwareCallContext {
+  mutating func withLockedFirmwareCall(_ query: SlotFirmwareCallQuery) -> CallResult
+}
+
+/// Provider for DeviceSlot.firmwareCall. The selector has no tail arguments
+/// on any supported ISA, so the user-word copy entry point is deliberately
+/// not a memory access mechanism; the scalar input and output arrays are
+/// copied inside the locked query through the composition's fault-recoverable
+/// accessors.
+public struct FirmwareCalls<C: FirmwareCallContext>: CallProvider {
+  public var context: C
+  public init(_ context: C) { self.context = context }
+
+  public func argumentCount(for number: UInt64) -> UInt32? {
+    number == TarwinCall.deviceSlotFirmwareCall ? 6 : nil
+  }
+
+  public mutating func copyUserWords(
+    from address: UInt64, into words: UnsafeMutableBufferPointer<UInt64>
+  ) -> Bool { false }
+
+  public mutating func invoke(number: UInt64, words: UnsafeBufferPointer<UInt64>) -> CallResult {
+    guard number == TarwinCall.deviceSlotFirmwareCall else {
+      return firmwareError(10)
+    }
+    guard words.count == 6 else { return firmwareError(1) }
+    return context.withLockedFirmwareCall(
+      SlotFirmwareCallQuery(
+        slot: words[0], service: words[1], input: words[2], inputCount: words[3],
+        output: words[4], outputCapacity: words[5]))
+  }
+}
