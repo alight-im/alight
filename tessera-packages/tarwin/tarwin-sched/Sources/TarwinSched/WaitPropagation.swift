@@ -62,6 +62,28 @@ public struct WaitPropagation: ~Copyable {
     return nil
   }
 
+  /// Update the class carried by one active wait edge when the waiting thread
+  /// is reclassified. The edge identity and channel do not change, so all
+  /// transitive owners observe the new donated class on their next query.
+  @discardableResult
+  public func reclassify(waiter: UInt64, to qos: UInt8) -> Bool {
+    guard waiter != 0, valid(qos) else { return false }
+    for i in edges.indices where edges[i].active && edges[i].waiter == waiter {
+      edges[i].waiterClass = qos
+      return true
+    }
+    return false
+  }
+
+  /// Visit the waiter endpoint of every live edge exactly once. This is an
+  /// allocation-free audit/composition view; edge order is the fixed storage
+  /// order and carries no scheduling meaning.
+  public func forEachActiveWaiter(_ body: (UInt64) -> Void) {
+    for i in edges.indices where edges[i].active {
+      body(edges[i].waiter)
+    }
+  }
+
   public func end(
     _ channel: WaitPropagationChannel, waiter: UInt64, owner: UInt64
   ) -> Bool {
