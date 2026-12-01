@@ -24,10 +24,10 @@ func write32le(_ at: UnsafeMutableRawPointer, _ value: UInt32) {
   write32(at, value)
 }
 
-/// A MADT: 44-byte header, then GICC entries for MPIDRs 0...3 enabled and
-/// 4 disabled, a GICD, a GICR region and an ITS.
-func makeMADT(_ table: UnsafeMutableRawPointer) -> Int {
-  for i in 0..<4096 { table.storeBytes(of: 0, toByteOffset: i, as: UInt8.self) }
+/// A MADT: 44-byte header, then GICC entries for MPIDRs 0..<`processors`
+/// enabled and the next one disabled, a GICD, a GICR region and an ITS.
+func makeMADT(_ table: UnsafeMutableRawPointer, processors: Int = 4, bytes: Int = 8192) -> Int {
+  for i in 0..<bytes { table.storeBytes(of: 0, toByteOffset: i, as: UInt8.self) }
   table.storeBytes(of: 0x41, as: UInt8.self)  // "APIC"
   table.storeBytes(of: 0x50, toByteOffset: 1, as: UInt8.self)
   table.storeBytes(of: 0x49, toByteOffset: 2, as: UInt8.self)
@@ -40,8 +40,8 @@ func makeMADT(_ table: UnsafeMutableRawPointer) -> Int {
     write64le(table.advanced(by: cursor + 68), mpidr)
     cursor += 80
   }
-  for mpidr in 0..<4 { gicc(UInt64(mpidr), enabled: true) }
-  gicc(4, enabled: false)
+  for mpidr in 0..<processors { gicc(UInt64(mpidr), enabled: true) }
+  gicc(UInt64(processors), enabled: false)
   // GICD type 12, length 24, base at 8.
   table.storeBytes(of: 12, toByteOffset: cursor, as: UInt8.self)
   table.storeBytes(of: 24, toByteOffset: cursor + 1, as: UInt8.self)
@@ -112,7 +112,7 @@ struct CheckTreeMain {
       FileHandle.standardError.write(Data("usage: check-tree-main <output>\n".utf8))
       Foundation.exit(2)
     }
-    let madt = UnsafeMutableRawPointer.allocate(byteCount: 4096, alignment: 8)
+    let madt = UnsafeMutableRawPointer.allocate(byteCount: 8192, alignment: 8)
     let madtBytes = makeMADT(madt)
     var mpidrs = InlineArray<16, UInt64>(repeating: 0)
     let facts = withUnsafeMutablePointer(to: &mpidrs) { buffer in
@@ -199,6 +199,38 @@ struct CheckTreeMain {
       try data.write(to: URL(fileURLWithPath: CommandLine.arguments[1]))
     } catch {
       FileHandle.standardError.write(Data("write failed\n".utf8))
+      Foundation.exit(1)
+    }
+
+    // The widest machine the stand-in admits: 64 processors. Its MADT is
+    // larger than one page and its tree still has to fit the eight pages the
+    // application reserves for it; a writer overflow is a zero length here.
+    let wideMADT = UnsafeMutableRawPointer.allocate(byteCount: 8192, alignment: 8)
+    let wideMADTBytes = makeMADT(wideMADT, processors: 64)
+    var wideMPIDRs = InlineArray<64, UInt64>(repeating: 0)
+    let wideFacts = withUnsafeMutablePointer(to: &wideMPIDRs) { buffer in
+      buffer.withMemoryRebound(to: UInt64.self, capacity: 64) {
+        readMADT(UnsafeRawPointer(wideMADT), bytes: wideMADTBytes, processors: $0, capacity: 64)
+      }
+    }
+    guard wideFacts.processorCount == 64 else {
+      FileHandle.standardError.write(Data("readMADT: \(wideFacts.processorCount) wide processors, want 64\n".utf8))
+      Foundation.exit(1)
+    }
+    let wideOutput = UnsafeMutableRawPointer.allocate(byteCount: 32768, alignment: 8)
+    for i in 0..<32768 { wideOutput.storeBytes(of: 0, toByteOffset: i, as: UInt8.self) }
+    let wideLength = withUnsafePointer(to: &wideMPIDRs) { buffer in
+      buffer.withMemoryRebound(to: UInt64.self, capacity: 64) {
+        buildMachineTree(
+          output: wideOutput, capacity: 32768,
+          strings: strings, stringsCapacity: 2048,
+          memoryBase: 0x4000_0000, memoryBytes: memory,
+          processors: UnsafePointer($0), processorCount: wideFacts.processorCount,
+          facts: wideFacts, smmu: smmu)
+      }
+    }
+    guard wideLength != 0 else {
+      FileHandle.standardError.write(Data("buildMachineTree failed for 64 processors\n".utf8))
       Foundation.exit(1)
     }
   }
