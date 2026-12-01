@@ -42,33 +42,38 @@ public struct RssKey: Equatable, Sendable {
     var window = UInt32(key[0]) << 24 | UInt32(key[1]) << 16 | UInt32(key[2]) << 8 | UInt32(key[3])
     var next = 32  // The key bit that enters the window next.
     var result: UInt32 = 0
-    func absorb(_ byte: UInt8) {
-      var bit: UInt8 = 0x80
-      while bit != 0 {
-        if byte & bit != 0 { result ^= window }
-        // The input is at most 36 bytes, so `next` stays below the key's
-        // 320 bits.
-        let entering: UInt32 = key[next / 8] & (0x80 >> UInt8(next % 8)) != 0 ? 1 : 0
-        window = window << 1 | entering
-        next += 1
-        bit >>= 1
-      }
-    }
     var at = 0
     while at < source.count {
-      absorb(source[at])
+      absorb(source[at], window: &window, next: &next, result: &result)
       at += 1
     }
     at = 0
     while at < destination.count {
-      absorb(destination[at])
+      absorb(destination[at], window: &window, next: &next, result: &result)
       at += 1
     }
-    absorb(UInt8(sourcePort >> 8))
-    absorb(UInt8(sourcePort & 0xff))
-    absorb(UInt8(destinationPort >> 8))
-    absorb(UInt8(destinationPort & 0xff))
+    absorb(UInt8(sourcePort >> 8), window: &window, next: &next, result: &result)
+    absorb(UInt8(sourcePort & 0xff), window: &window, next: &next, result: &result)
+    absorb(UInt8(destinationPort >> 8), window: &window, next: &next, result: &result)
+    absorb(UInt8(destinationPort & 0xff), window: &window, next: &next, result: &result)
     return result
+  }
+
+  /// One input byte under the sliding window. A method rather than a nested
+  /// function: a nested function capturing the mutable window, bit position
+  /// and result would box them on the heap, and the kernel profile does not
+  /// allocate.
+  private func absorb(_ byte: UInt8, window: inout UInt32, next: inout Int, result: inout UInt32) {
+    var bit: UInt8 = 0x80
+    while bit != 0 {
+      if byte & bit != 0 { result ^= window }
+      // The input is at most 36 bytes, so `next` stays below the key's
+      // 320 bits.
+      let entering: UInt32 = key[next / 8] & (0x80 >> UInt8(next % 8)) != 0 ? 1 : 0
+      window = window << 1 | entering
+      next += 1
+      bit >>= 1
+    }
   }
 
   /// Queue steering: the low bits select among power-of-two queue counts,

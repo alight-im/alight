@@ -1,4 +1,13 @@
 private func delta(_ a: UInt32, _ b: UInt32) -> Int { Int(Int32(bitPattern: a &- b)) }
+
+/// Keep the earlier deadline. A free function rather than a nested one: a
+/// nested function capturing the mutable accumulator would box it on the
+/// heap, and the kernel profile does not allocate.
+private func sooner(_ best: inout UInt64?, _ t: UInt64?) {
+  guard let t else { return }
+  if let b = best, t >= b { return }
+  best = t
+}
 func tcpLater(_ now: UInt64, _ delay: UInt64) -> UInt64 {
   now > UInt64.max - delay ? .max : now + delay
 }
@@ -1243,33 +1252,29 @@ public struct TcpConnection: ~Copyable {
   /// on the events that create it.
   public var nextDeadline: UInt64? {
     var best: UInt64?
-    func consider(_ t: UInt64?) {
-      guard let t else { return }
-      if best == nil || t < best! { best = t }
-    }
-    if state == .timeWait { consider(expires) }
-    if ackPending, let due = ackNotBefore { consider(due) }
-    if ackPending && ackRetryPending { consider(clock) }
-    if mpJoinRejectPending || multipathProtocolResetPending { consider(clock) }
-    if joinReplyPending { consider(clock) }
-    consider(emptyCloseProof?.deadline)
+    if state == .timeWait { sooner(&best, expires) }
+    if ackPending, let due = ackNotBefore { sooner(&best, due) }
+    if ackPending && ackRetryPending { sooner(&best, clock) }
+    if mpJoinRejectPending || multipathProtocolResetPending { sooner(&best, clock) }
+    if joinReplyPending { sooner(&best, clock) }
+    sooner(&best, emptyCloseProof?.deadline)
     if let proof = emptyCloseProof, let timeout = userTimeout {
-      consider(tcpLater(proof.started, timeout))
+      sooner(&best, tcpLater(proof.started, timeout))
     }
     switch joinConfirmation {
-    case .proofOwed: consider(clock)
-    case .awaiting(let deadline, _, _): consider(deadline)
+    case .proofOwed: sooner(&best, clock)
+    case .awaiting(let deadline, _, _): sooner(&best, deadline)
     case .inactive, .confirmed: break
     }
-    if persist == nil, let f = flights.first { consider(f.deadline) }
-    consider(persist?.deadline)
-    if persist == nil { consider(probeDeadline) }
-    consider(corkUntil)
-    if !output.isEmpty { consider(senderSwsOverrideDeadline) }
+    if persist == nil, let f = flights.first { sooner(&best, f.deadline) }
+    sooner(&best, persist?.deadline)
+    if persist == nil { sooner(&best, probeDeadline) }
+    sooner(&best, corkUntil)
+    if !output.isEmpty { sooner(&best, senderSwsOverrideDeadline) }
     if let ka = keepalive, ka.count > 0, ka.interval > 0,
       state == .established || state == .closeWait
     {
-      consider(keepaliveProbeDue ?? tcpLater(lastInput, ka.idle))
+      sooner(&best, keepaliveProbeDue ?? tcpLater(lastInput, ka.idle))
     }
     return best
   }

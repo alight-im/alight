@@ -538,34 +538,22 @@ and bytes with an ownership flag and size them against
 `TcpConnectionLayout` — which grows `planeWords` for the capacity-zero
 multipath receive plane — and hosted allocation moves to
 `TcpConnectionHosted.swift`, deliberately outside the kernel-profile
-list, so the profile speaks only attaching memory. The connection
-remains in the script's shaped list rather than its compiled list for
-one residual: the `-no-allocations` compile fails on array instantiations
-(`String.Index`, `UInt8` element storage and the contiguous NSArray
-form) that no converted file names, that never survive into the
-post-optimization IR at all, and that the multipath decode/HMAC probe
-does not reproduce. NET-112 removes the assertion-message candidate: no
-compiled or shaped kernel-profile file spells a string literal, and the
-profile checker now rejects string machinery beside collection and class
-syntax. Pre-DCE instantiation liveness is still being bisected across the
-surfaces `TcpConnection` uniquely reaches.
+list, so the profile speaks only attaching memory. NET-112 removes the
+assertion-message candidate: no compiled kernel-profile file spells a
+string literal, and the profile checker rejects string machinery beside
+collection and class syntax. NET-113 closes the connection's conversion:
+the current toolchain's `-no-allocations` diagnostics are exact
+capture-box reports with file and line, and they named real heap traffic
+the optimizer had merely been trusted to eliminate — nested functions
+capturing mutable state in `RssKey.hash` (the sliding-window step) and
+`TcpConnection.nextDeadline` (the deadline fold). Both are capture-free
+now, `TcpConnection` is in the compiled list and the shaped-list
+machinery is retired: the whole converted set compiles allocation-free
+for all three targets.
 
 Not converted: every other file of `Sources/TarwinNet`. The heaviest are
 the pump and the worker (classes holding dictionaries and arrays of
-connections, mailboxes and queued packets), the connection (its state
-machine; it
-writes each segment, options and all, through the
-converted writers (NET-068), and its sending path takes payload and hands
-segments on as views, reading the rings in place (NET-069), and it takes
-each segment as a view of its packet and shows readers the receive ring in
-place (NET-070), and it holds the Fast Open cookie and the crossed SYN
-inline and writes the answer through the converted writer
-(NET-071); its session takes its events one at a time, NET-075; what it
-says of a segment travels with the segment as a `TcpEmission`, and the
-Fast Open data its peer did not take and the bytes of a withdrawn source
-stay in its rings, so the file names no collection and no class, which
-`check-kernel-profile.sh` holds it to, NET-076; it tells of released
-sources through a closure of its owner's, NET-077), the
+connections, mailboxes and queued packets), the
 listener (it keeps each SYN inline and its half-open handshakes in the
 converted table through a growing wrapper, and a half-open handshake
 holds no payload, NET-072; the join resets it could not send are kept as
@@ -574,7 +562,7 @@ written when sent, NET-073; it takes each segment as a view of its
 packet, writes every answer into room on its stack and hands it on as a
 view, and tells its caller of each token change as it happens, NET-074;
 its cookie keys, its MPTCP key source and its session lookups are
-closures of its owner, and it makes a connection, which is not converted), the MPTCP pipe, the Ethernet link and the endpoint
+closures of its owner, and it makes a connection), the MPTCP pipe, the Ethernet link and the endpoint
 mailboxes (they hold received messages and packets to send through the
 converted rings; the mailbox classes themselves, which own and grow the
 rings' storage, are not converted).
