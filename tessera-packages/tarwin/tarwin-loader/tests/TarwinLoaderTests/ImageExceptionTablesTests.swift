@@ -36,7 +36,8 @@ private func exceptionFixture() -> [UInt8] {
   put(0x10, 0x2004, 4)
   put(0x4321, 0x2008, 2)
   file[0x2040] = 1
-  file[0x2080..<0x2088] = [4, 0, 0, 0, 0, 0, 0, 0]
+  file[0x2080..<0x208d] = [9, 0, 0, 0, 0, 0, 0, 0, 1, 0, 1, 1, 0]
+  file[0x208d..<0x2095] = [4, 0, 0, 0, 17, 0, 0, 0]
 
   var names: [UInt8] = [0]
   func name(_ text: String) -> UInt64 {
@@ -64,7 +65,7 @@ private func exceptionFixture() -> [UInt8] {
   section(1, textName, 1, 6, 0, 0x1000, 0x100)
   section(2, trapName, 1, 2, 0x1000, 0x2000, 12)
   section(3, indexName, 1, 2, 0x1040, 0x2040, 4)
-  section(4, frameName, 1, 2, 0x1080, 0x2080, 8)
+  section(4, frameName, 1, 2, 0x1080, 0x2080, 21)
   section(5, stringsName, 3, 0, 0, 0x2800, UInt64(names.count))
   return file
 }
@@ -105,7 +106,7 @@ final class ImageExceptionTablesTests: XCTestCase {
     let tables = try XCTUnwrap(inspect(exceptionFixture()))
     XCTAssertEqual(tables.unwindIndex?.fileRange, 0x2040..<0x2044)
     XCTAssertEqual(tables.unwindIndex?.imageAddress, 0x1040)
-    XCTAssertEqual(tables.unwindFrame?.fileRange, 0x2080..<0x2088)
+    XCTAssertEqual(tables.unwindFrame?.fileRange, 0x2080..<0x2095)
     XCTAssertEqual(tables.unwindFrame?.imageAddress, 0x1080)
     var cursor = try XCTUnwrap(tables.trap)
     XCTAssertEqual(cursor.count, 1)
@@ -139,6 +140,29 @@ final class ImageExceptionTablesTests: XCTestCase {
     var overhang = exceptionFixture()
     overhang[0x2080..<0x2084] = [12, 0, 0, 0]
     XCTAssertNil(inspect(overhang))
+  }
+
+  func testRejectsFDENotLinkedToCIE() {
+    for id: UInt8 in [16, 18, 32] {
+      var bad = exceptionFixture()
+      bad[0x2091] = id
+      XCTAssertNil(inspect(bad), "id \(id)")
+    }
+  }
+
+  func testRejectsCIEWithoutDecodableOperands() {
+    var truncated = exceptionFixture()
+    truncated[0x2080] = 6
+    XCTAssertNil(inspect(truncated))
+    var unterminated = exceptionFixture()
+    unterminated[0x2089] = 0x78
+    XCTAssertNil(inspect(unterminated))
+  }
+
+  func testRejectsWrongCIEVersion() {
+    var wrongVersion = exceptionFixture()
+    wrongVersion[0x2088] = 2
+    XCTAssertNil(inspect(wrongVersion))
   }
 
   func testRejectsMalformedUnwindIndexVersion() {
