@@ -410,10 +410,9 @@ public enum FirmwareExit {
       let kept = withUnsafeBytes(of: &name) { units in
         withUnsafeBytes(of: &vendor) { guid in
           withUnsafeBytes(of: &stored) { bytes in
-            // NON_VOLATILE | BOOTSERVICE_ACCESS.
             set(
-              units.baseAddress!.assumingMemoryBound(to: UInt16.self), guid.baseAddress!, 3, 8,
-              bytes.baseAddress!)
+              units.baseAddress!.assumingMemoryBound(to: UInt16.self), guid.baseAddress!,
+              uefiPanicRecordVariableAttributes, 8, bytes.baseAddress!)
           }
         }
       }
