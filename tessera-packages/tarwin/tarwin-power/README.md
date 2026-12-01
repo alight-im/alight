@@ -537,14 +537,24 @@ interface already has, so a packet one of them drops or redirects wakes
 nothing; it reads the unit the driver delivered, so a pattern's offset counts
 from that unit's first byte; and it always passes the packet on.
 
+The registry's sleep arming is once per registration while the tap is once
+per device, so the composition pins one `PacketWakeDeviceBinding` beside each
+kernel-matched device's worker and watch (PW-140). Its `arm` attaches the tap
+for the device's first armed network pattern of the sleep and shares it with
+the others; its `disarm` closes the tap only with the last one. Arming
+rollback therefore cannot remove the tap from underneath another pattern of
+the same sleep, resume disarms exactly what was armed, and an untap failure
+leaves the last registration marked for the recovery path to retry.
+
 In `net-wake/`, `swift test --filter TarwinPowerNetWakeTests` delivers
 datagrams to a real worker beside a real registry, gate and watch: a match
 wakes once with its attribution and still reaches the rest of the chain, a
 miss, a short packet, another device's pattern and a filtered packet do not
-wake, an earlier wake is kept, refusals leave nothing behind, and a tapped
-packet is measured with 16 and 4,096 devices holding patterns. No network
-driver registers with `wakeOnPattern` set yet, and no kernel composition
-calls the pair from its sleep path.
+wake, an earlier wake is kept, refusals leave nothing behind, several
+patterns of one device share one tap across arming, rollback and resume, and
+a tapped packet is measured with 16 and 4,096 devices holding patterns. No
+network driver registers with `wakeOnPattern` set yet, and no kernel
+composition calls the binding from its sleep path.
 
 Every request touches one slot. `tests/TarwinPowerDevicesTests` measures a
 suspend and resume on planes of 64 and 4,096 devices and plane construction
