@@ -1,4 +1,6 @@
+import TarwinIPC
 import TarwinNetWire
+import VirtioGuest
 import VirtioNetService
 import XCTest
 
@@ -91,5 +93,194 @@ final class NetServiceTests: XCTestCase {
     var c = NetFrameDone(direction: .receive, queue: 1, id: 2, epoch: 1, bytes: 14)!.record()
     c.words[7] = 42
     XCTAssertNil(NetFrameDone(record: c))
+  }
+
+  func testScatterGatherTransmitUsesExactVectorListAndChecksumAcrossFragments() {
+    struct Seen: Equatable {
+      let address: UInt64
+      let bytes: UInt32
+      let deviceWrites: Bool
+    }
+    var frame = [UInt8](repeating: 0, count: 54)
+    frame[12] = 8
+    frame[14] = 0x45
+    frame[23] = 6
+    let spans: [(base: UInt64, bytes: [UInt8])] = [
+      (0x3000, Array(frame[0..<20])),
+      (0x4000, Array(frame[20..<39])),
+      (0x5000, Array(frame[39..<54])),
+    ]
+    let vectors: [UInt64: NetDmaVector] = [
+      0x6000: NetDmaVector(address: 0x3000, bytes: 20),
+      0x6010: NetDmaVector(address: 0x4000, bytes: 19),
+      0x6020: NetDmaVector(address: 0x5000, bytes: 15),
+    ]
+    let record = NetFrame(
+      direction: .transmit, queue: 1, id: 9, epoch: 2, iova: 0, bytes: 54,
+      offloads: 1, scatterList: 0x6000, scatterVectors: 3)!.record()
+    var grants: [Seen] = []
+    let pending = prepareNetFrame(
+      record, epoch: 2, queue: 1, direction: .transmit, maximum: 1514, header: 0x1000,
+      transmitChecksum: true,
+      read: { address, count in
+        for span in spans {
+          guard address >= span.base else { continue }
+          let offset = address - span.base
+          guard offset <= UInt64(span.bytes.count),
+            UInt64(count) <= UInt64(span.bytes.count) - offset
+          else { continue }
+          return Array(span.bytes[Int(offset)..<(Int(offset) + Int(count))])
+        }
+        return nil
+      },
+      readVector: { vectors[$0] },
+      grant: { address, bytes, deviceWrites in
+        grants.append(Seen(address: address, bytes: bytes, deviceWrites: deviceWrites))
+        return true
+      })!
+
+    XCTAssertEqual(pending.packet.frame, 0)
+    XCTAssertEqual(
+      pending.packet.payloadSegments,
+      [
+        Segment(iova: 0x3000, length: 20, deviceWrites: false),
+        Segment(iova: 0x4000, length: 19, deviceWrites: false),
+        Segment(iova: 0x5000, length: 15, deviceWrites: false),
+      ])
+    XCTAssertEqual(pending.packet.checksumStart, 34)
+    XCTAssertEqual(pending.packet.checksumOffset, 16)
+    XCTAssertEqual(
+      grants,
+      [
+        Seen(address: 0x6000, bytes: 48, deviceWrites: false),
+        Seen(address: 0x3000, bytes: 20, deviceWrites: false),
+        Seen(address: 0x4000, bytes: 19, deviceWrites: false),
+        Seen(address: 0x5000, bytes: 15, deviceWrites: false),
+      ])
+  }
+
+  func testScatterGatherMalformedEvidenceNeverBecomesContiguousDma() {
+    let goodVectors: [UInt64: NetDmaVector] = [
+      0x6000: NetDmaVector(address: 0x3000, bytes: 20),
+      0x6010: NetDmaVector(address: 0x4000, bytes: 19),
+      0x6020: NetDmaVector(address: 0x5000, bytes: 15),
+    ]
+    func record(
+      direction: NetDirection = .transmit, iova: UInt64 = 0, scatterList: UInt64 = 0x6000
+    ) -> RingRecord {
+      NetFrame(
+        direction: direction, queue: 1, id: 9, epoch: 2, iova: iova, bytes: 54,
+        scatterList: scatterList, scatterVectors: 3)!.record()
+    }
+    func prepare(
+      _ wire: RingRecord, direction: NetDirection = .transmit, header: UInt64 = 0x1000,
+      vectors: [UInt64: NetDmaVector]? = nil, grantList: Bool = true, grantData: Bool = true
+    ) -> PendingNetFrame? {
+      prepareNetFrame(
+        wire, epoch: 2, queue: 1, direction: direction, maximum: 1514, header: header,
+        readVector: { (vectors ?? goodVectors)[$0] },
+        grant: { address, bytes, _ in
+          if address == 0x6000 { return grantList && bytes == 48 }
+          return grantData
+        })
+    }
+
+    // The scatter encoding has no contiguous fallback address.
+    XCTAssertNil(prepare(record(iova: 0x2000)))
+    // A receive posting cannot use transmit scatter/gather.
+    XCTAssertNil(prepare(record(direction: .receive), direction: .receive))
+    // Every list entry is read at its exact little-endian record address.
+    XCTAssertNil(prepare(record(), vectors: [:]))
+    // The list itself must be a live pin.
+    XCTAssertNil(prepare(record(), grantList: false))
+    // Payload vectors are direction-checked device-readable pins.
+    XCTAssertNil(prepare(record(), grantData: false))
+    // A driver-owned header can never overlap vector-list bytes it later writes.
+    XCTAssertNil(prepare(record(), header: 0x6004))
+
+    var short = goodVectors
+    short[0x6020] = NetDmaVector(address: 0x5000, bytes: 14)
+    XCTAssertNil(prepare(record(), vectors: short))
+    var zero = goodVectors
+    zero[0x6010] = NetDmaVector(address: 0x4000, bytes: 0)
+    XCTAssertNil(prepare(record(), vectors: zero))
+    var overlappingHeader = goodVectors
+    overlappingHeader[0x6000] = NetDmaVector(address: 0x1008, bytes: 20)
+    XCTAssertNil(prepare(record(), vectors: overlappingHeader))
+    var wrapped = goodVectors
+    wrapped[0x6000] = NetDmaVector(address: UInt64.max - 3, bytes: 20)
+    XCTAssertNil(prepare(record(), vectors: wrapped))
+  }
+
+  func testScatterChecksumRequiresReadableBytesAcrossEveryCoveredFragment() {
+    var frame = [UInt8](repeating: 0, count: 54)
+    frame[12] = 8
+    frame[14] = 0x45
+    frame[23] = 6
+    let record = NetFrame(
+      direction: .transmit, queue: 1, id: 9, epoch: 2, iova: 0, bytes: 54,
+      offloads: 1, scatterList: 0x6000, scatterVectors: 3)!.record()
+    let vectors: [UInt64: NetDmaVector] = [
+      0x6000: NetDmaVector(address: 0x3000, bytes: 20),
+      0x6010: NetDmaVector(address: 0x4000, bytes: 19),
+      0x6020: NetDmaVector(address: 0x5000, bytes: 15),
+    ]
+    func prepare(read: @escaping (UInt64, UInt32) -> [UInt8]?) -> PendingNetFrame? {
+      prepareNetFrame(
+        record, epoch: 2, queue: 1, direction: .transmit, maximum: 1514, header: 0x1000,
+        transmitChecksum: true, read: read, readVector: { vectors[$0] },
+        grant: { _, _, _ in true })
+    }
+    XCTAssertNil(prepare(read: { _, _ in nil }))
+    // Bytes from a fragment other than the first are really consumed: without
+    // the middle fragment the TCP checksum placement cannot be derived.
+    XCTAssertNil(
+      prepare(read: { address, count in
+        guard address == 0x3000, count <= 20 else { return nil }
+        return Array(frame[0..<Int(count)])
+      }))
+  }
+
+  /// Request-cost regression shape: validating a maximum-size scatter frame
+  /// is linear in that frame's vector count and independent of driver history.
+  /// The debug bound is deliberately generous for shared machines.
+  func testScatterValidationBenchmarkAtVectorScale() {
+    let vectorCount = 512
+    let frameBytes: UInt32 = 65_553
+    let vectors = Dictionary(
+      uniqueKeysWithValues: (0..<vectorCount).map { index in
+        let bytes: UInt32 = index == vectorCount - 1 ? 145 : 128
+        return (
+          UInt64(0x6000 + index * 16),
+          NetDmaVector(address: UInt64(0x10_0000 + index * 256), bytes: bytes)
+        )
+      })
+    let record = NetFrame(
+      direction: .transmit, queue: 1, id: 9, epoch: 2, iova: 0, bytes: frameBytes,
+      scatterList: 0x6000, scatterVectors: UInt32(vectorCount))!.record()
+    let iterations = 256
+    var observed = 0
+    let start = Self.nanoseconds()
+    for _ in 0..<iterations {
+      guard let pending = prepareNetFrame(
+        record, epoch: 2, queue: 1, direction: .transmit, maximum: frameBytes, header: 0x1000,
+        readVector: { vectors[$0] }, grant: { _, _, _ in true })
+      else {
+        XCTFail("valid maximum scatter frame rejected")
+        return
+      }
+      observed += pending.packet.payloadSegments?.count ?? 0
+    }
+    let elapsed = Self.nanoseconds() - start
+    print(
+      "virtio-net scatter validation benchmark: \(elapsed) ns for \(iterations) maximum-frame validations")
+    XCTAssertEqual(observed, vectorCount * iterations)
+    XCTAssertLessThan(elapsed, 1_000_000_000)
+  }
+
+  private static func nanoseconds() -> UInt64 {
+    var timespec = timespec()
+    clock_gettime(CLOCK_MONOTONIC, &timespec)
+    return UInt64(timespec.tv_sec) * 1_000_000_000 + UInt64(timespec.tv_nsec)
   }
 }

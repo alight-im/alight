@@ -39,6 +39,16 @@ silently dropped. This is the single-pair path: no RSS, segmentation offload,
 VLAN or IPv6-extension checksum offload, guest boot or hardware throughput
 claim.
 
+Tarwin network-ring scatter/gather transmit records are now translated without
+copies (DV-072). The vector list is authoritative: a scatter record has no
+contiguous fallback address, the pinned list is read once, every nonzero
+vector is direction-checked as device-readable, the byte sum must equal the
+frame exactly, and the virtio descriptor chain preserves vector order behind
+the driver-owned header. Checksum placement is gathered across fragment
+boundaries. Receive postings remain contiguous because mergeable receive
+buffers are not negotiated. Validation is linear in the frame's vector count;
+the suite includes a 512-vector maximum-frame benchmark.
+
 ### Transparent restart ordering
 
 `VirtioBlockReplayQueue` and `VirtioNetRestartQueue` implement the driver-side ordering core of Tarwin.md section 19.6 (DV-049, DV-051). After the kernel has quiesced interrupts, revoked mappings, drained DMA and reset the device, the block owner retires the old split ring into exact monotonic publication-cookie order and republishes only requests whose terminal completion was never accepted; replay is resumable at a cookie frontier and new block submissions are refused behind it. Network uses the exact ordering evidence differently: the network interface owns packet pins, keeps not-yet-published transmit work, treats already published transmit work as in-flight loss after the old-domain drain, and reclaims receive postings. `VirtioNetRestartQueue` therefore never republishes old frames. It stops old-epoch admission, exposes the surviving publication-order inventory nondestructively for pin/drain reconciliation, and installs an empty replacement ring only under the newer epoch. Malformed ring or completion evidence breaks either owner closed without forgetting pins. The block suite includes deterministic section-34 restart-under-load fault injection: 512 mixed submissions, out-of-order completions and repeated teardown/replay cycles prove exact live-order preservation and refusal of younger writes behind replay. Device reset orchestration, network recovery, pin reclamation and the section 19.6 restart-time budgets remain kernel/integration evidence.

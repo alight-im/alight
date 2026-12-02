@@ -32,6 +32,16 @@ import Testing
   #expect(ArmGICPrioritySpace(controlRegister: UInt64(7) << 8)?.implementedBits == 8)
 }
 
+@Test func group1ActivePriorityRegisterCountFollowsImplementedPriorityWidth() {
+  #expect(armGICGroup1ActivePriorityRegisterCount(implementedBits: 3) == nil)
+  #expect(armGICGroup1ActivePriorityRegisterCount(implementedBits: 4) == 1)
+  #expect(armGICGroup1ActivePriorityRegisterCount(implementedBits: 5) == 1)
+  #expect(armGICGroup1ActivePriorityRegisterCount(implementedBits: 6) == 2)
+  #expect(armGICGroup1ActivePriorityRegisterCount(implementedBits: 7) == 4)
+  #expect(armGICGroup1ActivePriorityRegisterCount(implementedBits: 8) == 4)
+  #expect(armGICGroup1ActivePriorityRegisterCount(implementedBits: 9) == nil)
+}
+
 @Test func tarwinPseudoNMIPolicyKeepsWatchdogAndProfilingAboveOrdinaryMask() {
   for bits: UInt8 in [4, 5, 8] {
     guard let space = ArmGICPrioritySpace(implementedBits: bits),

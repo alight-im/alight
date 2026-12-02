@@ -41,6 +41,7 @@ for symbol in \
   tarwin_aarch64_tlbi_stage2 \
   tarwin_aarch64_icc_read_iar1 tarwin_aarch64_icc_read_pmr tarwin_aarch64_icc_read_ctlr_el1 \
   tarwin_aarch64_icc_write_sgi1r \
+  tarwin_aarch64_gic_cpu_init \
   tarwin_aarch64_read_gcscr \
   tarwin_aarch64_write_gcscr \
   tarwin_aarch64_read_gcspr \
@@ -283,6 +284,24 @@ printf '%s\n' "$tlbi" | grep -Eq 'cmp[[:space:]]+x0,[[:space:]]*#0x5'
 printf '%s\n' "$tlbi" | grep -Eq 'cmp[[:space:]]+x0,[[:space:]]*#0x6'
 test "$(printf '%s\n' "$tlbi" | grep -cE 'dsb[[:space:]]+ishst')" -eq 1
 test "$(printf '%s\n' "$tlbi" | grep -cE 'dsb[[:space:]]+ish$')" -eq 1
+
+# Local GIC CPU-interface initialization proves the system-register enable and
+# separate-deactivation control by read-back, rejects reserved priority widths
+# and noncanonical PMR bytes before enabling Group 1, clears exactly the
+# width-implied active-priority registers, and verifies both the enable and PMR.
+gicinit=$(llvm-objdump -d "$out/Entry.o" | sed -n '/<tarwin_aarch64_gic_cpu_init>:/,/^$/p')
+printf '%s\n' "$gicinit" | grep -Eiq 'mrs[[:space:]]+x10,[[:space:]]*ICC_SRE_EL2'
+printf '%s\n' "$gicinit" | grep -Eiq 'msr[[:space:]]+ICC_SRE_EL2,[[:space:]]*x10'
+printf '%s\n' "$gicinit" | grep -Eq 'cmp[[:space:]]+x11,[[:space:]]*#0x4'
+printf '%s\n' "$gicinit" | grep -Eiq 'msr[[:space:]]+ICC_CTLR_EL1,[[:space:]]*x10'
+printf '%s\n' "$gicinit" | grep -Eiq 'msr[[:space:]]+ICC_AP1R0_EL1,[[:space:]]*xzr'
+printf '%s\n' "$gicinit" | grep -Eq 'cmp[[:space:]]+x11,[[:space:]]*#0x6'
+printf '%s\n' "$gicinit" | grep -Eq 'cmp[[:space:]]+x11,[[:space:]]*#0x7'
+printf '%s\n' "$gicinit" | grep -Eiq 'msr[[:space:]]+ICC_AP1R3_EL1,[[:space:]]*xzr'
+printf '%s\n' "$gicinit" | grep -Eiq 'msr[[:space:]]+ICC_BPR1_EL1,[[:space:]]*xzr'
+printf '%s\n' "$gicinit" | grep -Eiq 'msr[[:space:]]+ICC_PMR_EL1,[[:space:]]*x9'
+printf '%s\n' "$gicinit" | grep -Eiq 'mrs[[:space:]]+x10,[[:space:]]*ICC_IGRPEN1_EL1'
+printf '%s\n' "$gicinit" | grep -Eiq 'mrs[[:space:]]+x10,[[:space:]]*ICC_PMR_EL1'
 
 # LPI property publication uses a real point-of-coherency cache clean with
 # system barriers on both sides; a normal store alone is not architectural

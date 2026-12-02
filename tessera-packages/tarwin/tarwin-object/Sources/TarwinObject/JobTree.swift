@@ -84,6 +84,11 @@ public struct JobNode {
   fileprivate var generation: UInt64 = 0
   fileprivate var id: UInt64 = 0, parent: Int? = nil, limits: JobLimits? = nil
   fileprivate var usage = JobUsage(), frozen = false, killed = false
+  // A job becomes terminally dead when it is inside a killed subtree and its
+  // own subtree no longer contains a process. This bit makes that transition
+  // exactly-once even though death can be reached either by Job.kill on an
+  // already empty subtree or by the final process detach after the kill.
+  fileprivate var terminationPublished = false
   // Intrusive child and direct-member lists. They let state changes touch the
   // affected subtree rather than scanning every process in the system.
   fileprivate var firstChild = -1, nextSibling = -1, prevSibling = -1, childJobs: UInt32 = 0
@@ -399,6 +404,56 @@ public struct JobTree: ~Copyable {
     }
     return true
   }
+
+  /// Killing a job makes every descendant job terminal as well: creation and
+  /// attachment are refused through the ancestor walk, and every member's
+  /// return gate terminates. Keep that effective state explicit for info and
+  /// termination publication instead of requiring destructive mutation of
+  /// every child object at the moment the ancestor is killed.
+  private func effectivelyKilled(_ slot: Int) -> Bool {
+    var current: Int? = slot
+    while let i = current {
+      if jobs[i].killed { return true }
+      current = jobs[i].parent
+    }
+    return false
+  }
+
+  /// Publish the exactly-once transition into Dead. The callback receives the
+  /// never-reused job koid under the tree lock; it is a recording callback,
+  /// not permission to reenter the tree or perform observer notification in
+  /// this locking domain. Compositions deliver the object signal after their
+  /// lock ordering permits it.
+  private func publishTerminationIfDead(_ slot: Int, terminationReady: (UInt64) -> Void) {
+    guard !jobs[slot].terminationPublished, effectivelyKilled(slot),
+      jobs[slot].usage.processes == 0
+    else { return }
+    jobs[slot].terminationPublished = true
+    terminationReady(jobs[slot].id)
+  }
+
+  /// Visit `slot` and every descendant job in deterministic preorder using
+  /// the intrusive child/sibling chains. Cost is the affected subtree only.
+  private func visitSubtreeJobs(_ slot: Int, _ visit: (Int) -> Void) {
+    var node = slot
+    while true {
+      visit(node)
+      if jobs[node].firstChild >= 0 {
+        node = jobs[node].firstChild
+        continue
+      }
+      while true {
+        if node == slot { return }
+        guard let parent = jobs[node].parent else { return }
+        let sibling = jobs[node].nextSibling
+        if sibling >= 0 {
+          node = sibling
+          break
+        }
+        node = parent
+      }
+    }
+  }
   /// Resolve the live key of a registered job object by koid through the
   /// intrusive treap. Lookup cost follows the live job index, never a scan of
   /// capacity or unrelated objects. Nil for objects never registered or removed.
@@ -425,7 +480,8 @@ public struct JobTree: ~Copyable {
     guard valid(job) else { return nil }
     let node = jobs[job.slot]
     let parentId = node.parent.map { jobs[$0].id } ?? 0
-    let state: UInt32 = node.killed ? (node.usage.processes == 0 ? 2 : 1) : 0
+    let terminal = effectivelyKilled(job.slot)
+    let state: UInt32 = terminal ? (node.usage.processes == 0 ? 2 : 1) : 0
     return JobInfoValues(
       jobId: node.id, parentJobId: parentId, processCount: node.directProcesses,
       childJobCount: node.childJobs, state: state, residentBytes: node.usage.footprint,
@@ -545,6 +601,15 @@ public struct JobTree: ~Copyable {
     return true
   }
   public func detach(_ process: ProcessKey) -> Bool {
+    detach(process, terminationReady: { _ in })
+  }
+
+  /// Detach a dead process and report every job whose Dead transition this
+  /// final population decrement completes. `terminationReady` is exactly-once
+  /// for each registered job object and runs under the tree lock; record the
+  /// koid there and publish object signals in the composition's observer
+  /// locking domain.
+  public func detach(_ process: ProcessKey, terminationReady: (UInt64) -> Void) -> Bool {
     guard valid(process) else { return false }
     let m = members[process.slot]
     _ = walk(m.job) {
@@ -563,6 +628,14 @@ public struct JobTree: ~Copyable {
     members[process.slot].nextInJob = -1
     members[process.slot].prevInJob = -1
     retireMember(process.slot)
+    // Only this process's ancestor chain can have changed population. Jobs in
+    // a killed subtree that were already empty were published when the kill
+    // was applied, so visiting this chain is both sufficient and proportional
+    // to the ancestry rather than unrelated jobs.
+    _ = walk(m.job) {
+      publishTerminationIfDead($0, terminationReady: terminationReady)
+      return true
+    }
     return true
   }
   public func remove(_ job: JobKey) -> Bool {
@@ -589,8 +662,20 @@ public struct JobTree: ~Copyable {
     return true
   }
   public func kill(_ job: JobKey) -> Bool {
+    kill(job, terminationReady: { _ in })
+  }
+
+  /// Mark the job terminal and report every descendant job that is already
+  /// empty enough to be Dead. Descendants that still contain processes report
+  /// their exactly-once transition when the final member detaches. Calling
+  /// kill again is idempotent but still completes any not-yet-published Dead
+  /// transitions in the same tree state.
+  public func kill(_ job: JobKey, terminationReady: (UInt64) -> Void) -> Bool {
     guard valid(job) else { return false }
     jobs[job.slot].killed = true
+    visitSubtreeJobs(job.slot) {
+      publishTerminationIfDead($0, terminationReady: terminationReady)
+    }
     return true
   }
   /// Notify after the last *handle* closes, not after the last kernel
@@ -599,10 +684,13 @@ public struct JobTree: ~Copyable {
   /// running thread cannot continue merely because it has no voluntary
   /// blocking point. The callback runs under the tree lock and must not
   /// re-enter it; it queues the scheduler interrupt/wake work.
-  public func lastHandleClosed(_ job: JobKey, kick: (ProcessKey) -> Void) {
+  public func lastHandleClosed(
+    _ job: JobKey, kick: (ProcessKey) -> Void,
+    terminationReady: (UInt64) -> Void = { _ in }
+  ) {
     guard policy(job)?.killOnClose == true, valid(job) else { return }
     let alreadyKilled = jobs[job.slot].killed
-    guard kill(job), !alreadyKilled else { return }
+    guard kill(job, terminationReady: terminationReady), !alreadyKilled else { return }
     visitMembers(of: job, kick)
   }
   /// Scheduler rechecks at the safe point before returning to user mode.

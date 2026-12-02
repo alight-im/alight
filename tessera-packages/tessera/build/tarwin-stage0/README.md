@@ -9,19 +9,19 @@ object alone does not prove that a guest CPU satisfies this baseline.
 
 ## Build a W0 kernel image
 
-From this directory in a full Cairn checkout on a Mac:
+From this directory in a full Cairn checkout on macOS or Linux:
 
-    export EMBEDDED_SWIFTC=/path/to/the/swift.org-mac-toolchain/usr/bin/swiftc
+    export EMBEDDED_SWIFTC=/path/to/the/swift.org-toolchain/usr/bin/swiftc
     work=$(mktemp -d)
     bash kernel-object.sh "$work/kernel.o"
     swift run --scratch-path "$work/tools" Stage0Image "$work/kernel.o" "$work/kernel.unsigned.elf"
     bash kernel-object.sh "$work/x64.o" x86_64
     swift run --scratch-path "$work/tools" Stage0Image "$work/x64.o" "$work/x64.unsigned.elf"
-    swift test --scratch-path "$work/tools"
+    swift test --scratch-path "$work/tools" --filter Stage0ImageTests
 
-The cross compiler identifies itself as Apple Swift 6.3.3 (swift-6.3.3-RELEASE).
-Use its matching bare-metal modules, clang and LLD. Xcode 26's bundled swiftc
-lacks those modules; do not mix serialized modules from different releases.
+The cross compiler is a swift.org 6.4 release toolchain. Use its matching
+bare-metal Embedded Swift modules, clang and LLD; do not mix serialized
+modules from different compiler releases.
 The host packager uses regular Swift. The freestanding image uses Embedded
 Swift with no allocations, no hosted runtime, and general-purpose registers.
 This is the stage-0 compiler exception, **not** evidence that the self-hosted

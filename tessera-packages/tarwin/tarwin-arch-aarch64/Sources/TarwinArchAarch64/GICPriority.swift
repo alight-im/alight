@@ -46,6 +46,20 @@ public struct ArmGICPrioritySpace: Equatable, Sendable {
   }
 }
 
+/// Number of ICC_AP1Rn_EL1 registers architecturally meaningful for an
+/// implemented Group-1 priority width. Four or five priority bits use only
+/// AP1R0, six add AP1R1, and seven or eight use all four registers. CPU
+/// initialization must not access wider registers on narrower implementations:
+/// they are not part of that implementation's architected CPU-interface state.
+public func armGICGroup1ActivePriorityRegisterCount(implementedBits: UInt8) -> Int? {
+  switch implementedBits {
+  case 4, 5: return 1
+  case 6: return 2
+  case 7, 8: return 4
+  default: return nil
+  }
+}
+
 /// The watchdog/profiling pseudo-NMI band and ordinary-interrupt mask.
 /// Pseudo-NMI priorities are numerically lower (higher priority) than the
 /// ordinary band and remain signalable while ordinary interrupts are masked

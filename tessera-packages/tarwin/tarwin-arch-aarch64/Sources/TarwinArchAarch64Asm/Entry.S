@@ -2440,6 +2440,99 @@ tarwin_aarch64_icc_write_ctlr_el1:
     isb
     ret
 
+/* Initialize this CPU's GICv3 system-register interface for Tarwin's
+ * non-secure Group-1 interrupt model.  x0 is the canonical interrupts-on PMR
+ * byte for the machine-wide pseudo-NMI policy.  The primitive returns one only
+ * after read-back proof that the system-register interface, separate EOI
+ * deactivation mode and Group-1 enable are live; failure is terminal
+ * unsupported-hardware evidence, never a partially trusted controller.
+ *
+ * Initialization clears exactly the active-priority registers implied by the
+ * implemented priority width.  That matters after firmware use and warm/soft
+ * reset: an inherited active-priority bit would suppress later Group-1
+ * preemption even when the distributor and redistributors were reprogrammed.
+ * Redistributor wake/private-line setup, LPI tables and distributor state are
+ * separate MMIO composition steps; this function is the local CPU-interface
+ * half of Tarwin §18.1.  Clobbers x9 through x15.
+ */
+.balign 16
+.globl tarwin_aarch64_gic_cpu_init
+tarwin_aarch64_gic_cpu_init:
+    bti c
+    cmp x0, #0xff                /* PMR is an eight-bit priority byte. */
+    b.hi 9f
+    mov x9, x0
+
+    /* Enable and prove the EL2 system-register CPU interface before touching
+     * any ICC control register.  Bit zero is the EL2 interface enable; the
+     * lower-EL enable bit is hypervisor policy and is not needed by the host.
+     */
+    mrs x10, icc_sre_el2
+    orr x10, x10, #1
+    msr icc_sre_el2, x10
+    isb
+    mrs x10, icc_sre_el2
+    tbz x10, #0, 9f
+
+    /* ICC_CTLR_EL1.PRIbits is the implemented width minus one.  GICv3
+     * permits four through eight bits; lower encodings are reserved, and a
+     * noncanonical PMR would silently round to another priority on this CPU.
+     */
+    mrs x10, icc_ctlr_el1
+    ubfx x11, x10, #8, #3
+    add x11, x11, #1
+    cmp x11, #4
+    b.lo 9f
+    mov x12, #8
+    sub x12, x12, x11             /* unimplemented low-bit count 0...4 */
+    mov x13, #1
+    lsl x13, x13, x12
+    sub x13, x13, #1              /* low-bit mask; zero for eight bits */
+    tst x9, x13
+    b.ne 9f
+
+    /* EOImode=1 separates the priority drop from deactivation.  Write the
+     * programmable control state rather than preserving firmware leftovers:
+     * CBPR must remain zero so Group 1 uses the BPR1 value programmed below,
+     * while read-only capability bits ignore this write.  Prove the mode took.
+     */
+    mov x10, #2
+    msr icc_ctlr_el1, x10
+    isb
+    mrs x10, icc_ctlr_el1
+    and x12, x10, #3
+    cmp x12, #2                    /* EOImode set and CBPR clear. */
+    b.ne 9f
+
+    /* Four/five priority bits need AP1R0; six adds AP1R1; seven and eight add
+     * AP1R2/AP1R3.  Do not access the wider registers on implementations whose
+     * priority width does not make them architected.
+     */
+    msr icc_ap1r0_el1, xzr
+    cmp x11, #6
+    b.lo 1f
+    msr icc_ap1r1_el1, xzr
+1:  cmp x11, #7
+    b.lo 2f
+    msr icc_ap1r2_el1, xzr
+    msr icc_ap1r3_el1, xzr
+2:
+    msr icc_bpr1_el1, xzr         /* no binary-point preemption splitting */
+    msr icc_pmr_el1, x9
+    mov x10, #1
+    msr icc_igrpen1_el1, x10
+    isb
+
+    mrs x10, icc_igrpen1_el1
+    tbz x10, #0, 9f
+    mrs x10, icc_pmr_el1
+    cmp x10, x9
+    b.ne 9f
+    mov x0, #1
+    ret
+9:  mov x0, xzr
+    ret
+
 /* RAS error-record system registers.  FEAT_RAS presence is established from
  * feature evidence before use; these primitives deliberately perform no
  * probing that could turn an implementation-defined out-of-range access into

@@ -39,16 +39,23 @@ public struct NetPacket: Equatable {
   /// fields are present together on transmit and both absent otherwise.
   public let checksumStart: UInt16?
   public let checksumOffset: UInt16?
+  /// Exact transmit payload spans when the network ring supplied a
+  /// scatter/gather vector list. Nil is the contiguous representation in
+  /// `frame`; a non-nil value is authoritative and `frame` must be zero.
+  /// Receive postings never use scatter/gather: the device needs one writable
+  /// contiguous maximum-frame posting in this single-buffer negotiation.
+  public let payloadSegments: [Segment]?
 
   public init(
     header: UInt64, frame: UInt64, bytes: UInt32, checksumStart: UInt16? = nil,
-    checksumOffset: UInt16? = nil
+    checksumOffset: UInt16? = nil, payloadSegments: [Segment]? = nil
   ) {
     self.header = header
     self.frame = frame
     self.bytes = bytes
     self.checksumStart = checksumStart
     self.checksumOffset = checksumOffset
+    self.payloadSegments = payloadSegments
   }
 }
 
@@ -89,19 +96,41 @@ public func submitFrame(
 ) -> Bool {
   if packet.bytes < 14 || packet.bytes > maximumFrame || (receive && packet.bytes < maximumFrame)
     || maximumFrame > 65553 || !validArea(packet.header, 12, 1)
-    || !validArea(packet.frame, UInt64(packet.bytes), 1)
-    || !distinctAreas(packet.header, 12, packet.frame, UInt64(packet.bytes))
   {
     return false
   }
+
+  let payload: [Segment]
+  if let scatter = packet.payloadSegments {
+    // Scatter/gather is a transmit encoding. Receive postings in this
+    // single-buffer negotiation must remain one contiguous device-writable
+    // span; accepting a scatter shape there would let the device write a
+    // layout the network ring never authorized.
+    guard !receive, packet.frame == 0, !scatter.isEmpty else { return false }
+    var total: UInt64 = 0
+    for segment in scatter {
+      let length = UInt64(segment.length)
+      guard !segment.deviceWrites, validArea(segment.iova, length, 1),
+        distinctAreas(packet.header, 12, segment.iova, length)
+      else { return false }
+      total += length
+      guard total <= UInt64(packet.bytes) else { return false }
+    }
+    guard total == UInt64(packet.bytes) else { return false }
+    payload = scatter
+  } else {
+    guard validArea(packet.frame, UInt64(packet.bytes), 1),
+      distinctAreas(packet.header, 12, packet.frame, UInt64(packet.bytes))
+    else { return false }
+    payload = [Segment(iova: packet.frame, length: packet.bytes, deviceWrites: receive)]
+  }
+
   guard (packet.checksumStart == nil) == (packet.checksumOffset == nil),
     receive || packet.checksumStart == nil
       || UInt32(packet.checksumStart!) + UInt32(packet.checksumOffset!) + 1 < packet.bytes
   else { return false }
-  let parts = [
-    Segment(iova: packet.header, length: 12, deviceWrites: receive),
-    Segment(iova: packet.frame, length: packet.bytes, deviceWrites: receive),
-  ]
+  var parts = [Segment(iova: packet.header, length: 12, deviceWrites: receive)]
+  parts.append(contentsOf: payload)
   var bytes = [UInt8](repeating: 0, count: 12)
   if !receive, let start = packet.checksumStart, let offset = packet.checksumOffset {
     bytes[0] = 1  // VIRTIO_NET_HDR_F_NEEDS_CSUM
