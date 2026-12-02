@@ -96,23 +96,40 @@ _start:
     strb w11, [x9, #(0x400 + TIMER_PPI)]
     dsb sy
 
-    /* System-register CPU interface, separate priority drop/deactivation,
-     * no binary point, all priorities visible and Group 1 enabled.
+    /* Run the production local CPU-interface initializer.  Then seed one
+     * inherited active-priority bit and run it again: warm-reset state must be
+     * cleared before Group 1 is enabled for Tarwin, not carried into interrupt
+     * delivery as an invisible preemption ceiling.
      */
-    mrs x10, icc_sre_el2
-    orr x10, x10, #1
-    msr icc_sre_el2, x10
-    isb
+    /* Enable the system-register CPU interface once with 0xf0, canonical for
+     * every legal width, before ICC_CTLR can be read.  x8 then carries this
+     * implementation's canonical maximum PMR byte across later initializer
+     * calls rather than assuming a fixed five-bit QEMU priority space.
+     */
+    mov x0, #0xf0
+    bl tarwin_aarch64_gic_cpu_init
+    cmp x0, #1
+    b.ne fail_cpu_init
     mrs x10, icc_ctlr_el1
-    orr x10, x10, #2               /* EOImode: DIR is separate. */
-    msr icc_ctlr_el1, x10
-    mov x10, xzr
-    msr icc_bpr1_el1, x10
-    mov x10, #0xff
-    msr icc_pmr_el1, x10
+    ubfx x10, x10, #8, #3
+    add x10, x10, #1               /* implemented priority bits 4...8 */
+    mov x11, #8
+    sub x11, x11, x10              /* unimplemented low-bit count */
+    mov x12, #0xff
+    lsr x12, x12, x11
+    lsl x8, x12, x11               /* canonical maximum mask */
+    mov x0, x8
+    bl tarwin_aarch64_gic_cpu_init
+    cmp x0, #1
+    b.ne fail_cpu_init
     mov x10, #1
-    msr icc_igrpen1_el1, x10
-    isb
+    msr icc_ap1r0_el1, x10
+    mov x0, x8
+    bl tarwin_aarch64_gic_cpu_init
+    cmp x0, #1
+    b.ne fail_cpu_init
+    mrs x10, icc_ap1r0_el1
+    cbnz x10, fail_active_priority
 
     /* First round: ordinary delivery.  The dispatcher must acknowledge the
      * architectural PPI ID, clear the pending source, mask it in the
@@ -197,6 +214,12 @@ pass:
 
 fail_install:
     adr x1, install_message
+    b fail_with_message
+fail_cpu_init:
+    adr x1, cpu_init_message
+    b fail_with_message
+fail_active_priority:
+    adr x1, active_priority_message
     b fail_with_message
 fail_no_arens:
     adr x1, no_arens_message
@@ -288,6 +311,8 @@ tarwin_kernel_thread_exit:
 .section .rodata,"a",%progbits
 pass_message: .asciz "AARCH64-GIC-INTERRUPT-MASK-EOI\n"
 install_message: .asciz "AARCH64-GIC-VECTOR-INSTALL-FAILED\n"
+cpu_init_message: .asciz "AARCH64-GIC-CPU-INIT-FAILED\n"
+active_priority_message: .asciz "AARCH64-GIC-ACTIVE-PRIORITY-NOT-CLEARED\n"
 no_arens_message: .asciz "AARCH64-GICD-NO-ARENS\n"
 no_group1ns_message: .asciz "AARCH64-GICD-NO-GROUP1NS\n"
 no_group1_message: .asciz "AARCH64-GICD-NO-GROUP1\n"

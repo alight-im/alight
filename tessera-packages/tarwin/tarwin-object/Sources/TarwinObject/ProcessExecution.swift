@@ -585,20 +585,24 @@ public struct ProcessExecution: ~Copyable {
   public mutating func beginCleanup(
     tree: borrowing JobTree,
     invalidate: (UInt64) -> Void, retire: (UnsafePointer<ObjectHeader>) -> Void,
-    kick: (ProcessKey) -> Void
+    kick: (ProcessKey) -> Void,
+    jobTerminated: (UInt64) -> Void = { _ in }
   ) -> Bool {
     beginCleanup(
       invalidate: invalidate, retire: retire,
       lastHandle: { koid, kind in
         guard kind == TarwinKind.job, let job = tree.key(ofKoid: koid) else { return }
-        tree.lastHandleClosed(job, kick: kick)
+        tree.lastHandleClosed(job, kick: kick, terminationReady: jobTerminated)
       })
   }
   /// As in stopped(), hold the process observer lock across this call.
   public mutating func finishCleanup(
-    tree: borrowing JobTree, notify: (UnsafePointer<ObjectHeader>) -> Void
+    tree: borrowing JobTree, notify: (UnsafePointer<ObjectHeader>) -> Void,
+    jobTerminated: (UInt64) -> Void = { _ in }
   ) -> Bool {
-    guard cleaning, !finished, tree.detach(member) else { return false }
+    guard cleaning, !finished, tree.detach(member, terminationReady: jobTerminated) else {
+      return false
+    }
     finished = true
     cleaning = false
     _ = header.pointee.updateSignals(clear: 0, set: TarwinSignal.terminated)

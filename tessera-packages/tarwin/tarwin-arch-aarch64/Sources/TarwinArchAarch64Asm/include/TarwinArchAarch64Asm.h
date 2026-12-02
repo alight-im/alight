@@ -159,6 +159,9 @@ void tarwin_aarch64_icc_write_sgi1r(uint64_t value);
 uint64_t tarwin_aarch64_icc_read_sre_el2(void);
 void tarwin_aarch64_icc_write_sre_el2(uint64_t value);
 void tarwin_aarch64_icc_write_ctlr_el1(uint64_t value);
+/* Initialize the local Group-1 CPU interface and return nonzero only after
+ * read-back proof. The argument is the canonical interrupts-on PMR byte. */
+uint64_t tarwin_aarch64_gic_cpu_init(uint64_t interruptsOnPMR);
 
 /* RAS error-record access, serialized by the composition. */
 uint64_t tarwin_aarch64_read_erridr(void);

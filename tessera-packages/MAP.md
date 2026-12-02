@@ -62,6 +62,7 @@ services, drivers, tools and apps.
 | --- | --- |
 | `ccid-driver/` | A sample user-space smart-card driver |
 | `tablet-driver/` | A sample user-space driver for QEMU's tablet |
+| `tarwin/drivers/virtio/` | Virtio guest drivers and their QEMU protocol fixtures: block, network, console/entropy byte streams, input, 2D GPU scanout and balloon ownership |
 | `tarwin/drivers/tvgpu/` | The paravirtual GPU guest driver and hosted/portable MosaicDisplay presentation providers |
 
 ## Command-line tools

@@ -265,6 +265,7 @@ import KCore
   @_extern(c, "tarwin_aarch64_icc_write_sre_el2") private func iccWriteSRE(_ value: UInt64)
   @_extern(c, "tarwin_aarch64_icc_read_ctlr_el1") private func iccReadCTLR() -> UInt64
   @_extern(c, "tarwin_aarch64_icc_write_ctlr_el1") private func iccWriteCTLR(_ value: UInt64)
+  @_extern(c, "tarwin_aarch64_gic_cpu_init") private func gicCPUInit(_ interruptsOnPMR: UInt64) -> UInt64
 
   /// KernelInterruptMask implementation for ordinary interrupts delivered
   /// through the machine's mandatory GICv3 CPU interface. It uses ICC_PMR
@@ -309,6 +310,18 @@ import KCore
     public static func writeSystemRegisterEnable(_ value: UInt64) { iccWriteSRE(value) }
     public static func readControl() -> UInt64 { iccReadCTLR() }
     public static func writeControl(_ value: UInt64) { iccWriteCTLR(value) }
+
+    /// Initialize this CPU interface for Tarwin's Group-1 interrupt delivery.
+    /// The assembly primitive enables and read-back-proves the system-register
+    /// interface, selects separate EOIR/DIR deactivation, clears inherited
+    /// active-priority state for exactly the implemented priority width,
+    /// programs a zero binary point and publishes the policy's interrupts-on
+    /// PMR before enabling Group 1. A false result is unsupported-hardware or
+    /// firmware-control evidence and must stop interrupt publication on this
+    /// CPU; it is never a partially usable controller.
+    public static func initializeForTarwin(policy: ArmGICPseudoNMIPolicy) -> Bool {
+      gicCPUInit(UInt64(policy.interruptsOnPMR)) == 1
+    }
 
     /// Publish Tarwin's pseudo-NMI priority gate: watchdog and profiling
     /// remain signalable, ordinary priorities are masked.
