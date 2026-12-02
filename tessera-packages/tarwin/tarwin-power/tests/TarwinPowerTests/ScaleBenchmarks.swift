@@ -834,4 +834,27 @@ final class PowerScaleBenchmarkTests: XCTestCase {
     XCTAssertEqual(machine.residency(at: now)?.sleepEntries, UInt64(iterations))
     Self.checkScale(times, batch: batch, iterations: iterations, "power state change")
   }
+
+  /// Deriving thresholds is two passes over one zone's trip table; the cost
+  /// per registration must not depend on how many zones were derived before.
+  func testFirmwareTripThresholdCostDoesNotGrowWithZonesDerived() {
+    let margins = ThermalTripMargins(seriousBelowCritical: 10_000, fairBelowSerious: 10_000)!
+    let kinds: [ThermalTripKind] = [.active, .passive, .hot, .critical]
+    let table = (0..<16).map {
+      ThermalTrip(kind: kinds[$0 % 4], millidegrees: 40_000 + $0 * 4_000)!
+    }
+    var sink = 0
+    let iterations = 400_000
+    let batch = 50_000
+    let times = table.withUnsafeBufferPointer { trips in
+      Self.batches(iterations: iterations, batch: batch) { _ in
+        guard let result = thermalThresholds(fromFirmwareTrips: trips, margins: margins) else {
+          return XCTFail("thresholds")
+        }
+        sink &+= result.fair
+      }
+    }
+    XCTAssertNotEqual(sink, 0)
+    Self.checkScale(times, batch: batch, iterations: iterations, "firmware trip thresholds")
+  }
 }
