@@ -87,7 +87,9 @@ public func nativeSigningMessage(
 /// Validates structural metadata, page separation, all loader records and
 /// the canonical ID. Do not map, bind, or execute without authenticating both
 /// signatures, the identity chain, platform policy, train and actual CPU.
-/// For TLD1 v2 the hash workspace also needs eight bytes per dispatch set.
+/// Size `scratch` with `signingInspectionScratchCount` for the same image:
+/// beyond the BLAKE3 tree stack, relocation validation needs room for decoded
+/// relocation destinations and, for TLD1 v2, eight bytes per dispatch set.
 public func inspectSigningCandidate(
   _ bytes: UnsafeRawBufferPointer, machine: UInt16, addressLimit: UInt64, finalized: Bool,
   requiresEntry: Bool, scratch: UnsafeMutableBufferPointer<BlakeCv>

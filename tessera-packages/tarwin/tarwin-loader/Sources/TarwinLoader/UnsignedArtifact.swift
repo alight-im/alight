@@ -143,18 +143,17 @@ extension ELFReader {
   }
 }
 
-/// Size the caller's hash/relocation-validation workspace in BlakeCv elements. This
-/// checks the directory's bounds, not the file's ID or semantic validity.
-public func unsignedInspectionScratchCount(
-  _ bytes: UnsafeRawBufferPointer, machine: UInt16, addressLimit: UInt64,
-  finalized: Bool, requiresEntry: Bool
+/// Size relocation-validation scratch in BlakeCv elements for one structurally
+/// accepted loader-record directory. The byte workspace is the larger of one
+/// UInt64 per Dispatch record when dispatch fields need candidate fallbacks or
+/// one UInt64 per decoded relative/authenticated/TLS relocation destination;
+/// those two phases reuse the same bytes. The 54-CV floor is the BLAKE3 tree
+/// stack needed by every representable input size.
+private func loaderInspectionScratchCount(
+  _ bytes: UnsafeRawBufferPointer, section: Range<Int>, directory dir: LoaderDirectory,
+  addressLimit: UInt64
 ) -> Int? {
-  guard let image = inspectLayout(bytes, target: machine, addressLimit: addressLimit,
-    finalized: finalized, requiresEntry: requiresEntry, requiresLoaderRecords: true),
-    image.notes.signature == nil, let section = image.loaderRecords,
-    let dir = inspectLoaderRecords(.init(rebasing: bytes[section]), addressLimit: addressLimit)
-  else { return nil }
-  let size = dir[.dispatchFields].count == 0 ? 0 : 8 * Int(dir[.dispatch].count)
+  let dispatchBytes = dir[.dispatchFields].count == 0 ? 0 : 8 * Int(dir[.dispatch].count)
   var decoded: UInt64 = 0
   let r = ELFReader(bytes: bytes)
   var c = WireCursor(
@@ -170,9 +169,44 @@ public func unsignedInspectionScratchCount(
   }
   let writes = (decoded + UInt64(dir[.authenticated].count) + UInt64(dir[.tls].count)) * 8
   guard writes <= UInt64(Int.max) else { return nil }
-  let needed = max(size, Int(writes))
+  let needed = max(dispatchBytes, Int(writes))
   let stride = MemoryLayout<BlakeCv>.stride
   return max(54, (needed + stride - 1) / stride)
+}
+
+/// Size the caller's hash/relocation-validation workspace in BlakeCv elements. This
+/// checks the directory's bounds, not the file's ID or semantic validity.
+public func unsignedInspectionScratchCount(
+  _ bytes: UnsafeRawBufferPointer, machine: UInt16, addressLimit: UInt64,
+  finalized: Bool, requiresEntry: Bool
+) -> Int? {
+  guard let image = inspectLayout(bytes, target: machine, addressLimit: addressLimit,
+    finalized: finalized, requiresEntry: requiresEntry, requiresLoaderRecords: true),
+    image.notes.signature == nil, let section = image.loaderRecords,
+    let dir = inspectLoaderRecords(.init(rebasing: bytes[section]), addressLimit: addressLimit)
+  else { return nil }
+  return loaderInspectionScratchCount(
+    bytes, section: section, directory: dir, addressLimit: addressLimit)
+}
+
+/// Size the caller's signature-hash/relocation-validation workspace in BlakeCv
+/// elements for a signed native image. As with the unsigned form, this checks
+/// structure only: it does not authenticate either signature, validate the ID,
+/// admit the train or target, or authorize execution. Passing exactly this
+/// count to `inspectSigningCandidate`, `inspectSigningCandidateForCPU` or
+/// `inspectSigningCandidateForExecution` gives their validation enough fixed
+/// caller-owned storage without allocating in the kernel.
+public func signingInspectionScratchCount(
+  _ bytes: UnsafeRawBufferPointer, machine: UInt16, addressLimit: UInt64,
+  finalized: Bool, requiresEntry: Bool
+) -> Int? {
+  guard let image = inspectELF(bytes, target: machine, addressLimit: addressLimit,
+    finalized: finalized, requiresEntry: requiresEntry, requiresLoaderRecords: true),
+    let section = image.loaderRecords,
+    let dir = inspectLoaderRecords(.init(rebasing: bytes[section]), addressLimit: addressLimit)
+  else { return nil }
+  return loaderInspectionScratchCount(
+    bytes, section: section, directory: dir, addressLimit: addressLimit)
 }
 
 /// Scratch must be disjoint from the immutable file and sufficient for the

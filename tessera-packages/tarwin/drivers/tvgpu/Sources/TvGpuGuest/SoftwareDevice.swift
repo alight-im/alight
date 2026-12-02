@@ -124,8 +124,11 @@ public struct TvGpuSoftwareDeviceLane: ~Copyable {
   /// backpressure, not loss: retain the exact value and let the caller retry
   /// through `flushPending` or the normal completion poll. Corrupt positions
   /// or scratch aliasing quarantine the transport rather than being retried
-  /// as ordinary fullness.
-  private mutating func publish(_ receipt: MosaicReceipt) -> TvGpuDeviceCompletionPoll {
+  /// as ordinary fullness. The interrupt edge is raised only after the ring
+  /// accepts and release-publishes the completion.
+  private mutating func publish<I: TvGpuCompletionInterruptHook & ~Copyable>(
+    _ receipt: MosaicReceipt, interrupt: inout I
+  ) -> TvGpuDeviceCompletionPoll {
     guard !transportFailed else { return .transportFault }
     guard pending == nil else { return .pending }
     guard receipt.encodeSlot(into: completionScratch) else {
@@ -135,6 +138,7 @@ public struct TvGpuSoftwareDeviceLane: ~Copyable {
     switch endpoint.complete(UnsafeRawBufferPointer(completionScratch)) {
     case .written:
       counters.recordCompletion()
+      interrupt.raise()
       return .published
     case .full:
       pending = receipt
@@ -145,9 +149,9 @@ public struct TvGpuSoftwareDeviceLane: ~Copyable {
     }
   }
 
-  /// Retry the oldest retained completion. Completion order is FIFO per this
-  /// serial lane, so a pending value blocks newer completion publication.
-  public mutating func flushPending() -> TvGpuDeviceCompletionPoll {
+  private mutating func flushPendingImpl<I: TvGpuCompletionInterruptHook & ~Copyable>(
+    interrupt: inout I
+  ) -> TvGpuDeviceCompletionPoll {
     guard !transportFailed else { return .transportFault }
     guard let receipt = pending else { return .empty }
     guard receipt.encodeSlot(into: completionScratch) else {
@@ -158,6 +162,7 @@ public struct TvGpuSoftwareDeviceLane: ~Copyable {
     case .written:
       counters.recordCompletion()
       pending = nil
+      interrupt.raise()
       return .published
     case .full:
       return .pending
@@ -167,14 +172,23 @@ public struct TvGpuSoftwareDeviceLane: ~Copyable {
     }
   }
 
-  /// Consume at most one copied command slot and execute it synchronously in
-  /// the software surface. Unparseable bytes are transport corruption: no
-  /// exact epoch/serial exists for a failure receipt, so the lane is
-  /// quarantined. A parseable but inadmissible command is definitely failed,
-  /// never retried in place; its exact failure receipt is published when the
-  /// completion ring accepts it or retained as backpressure otherwise.
-  public mutating func pollCommand(
-    resolveRead: (UInt64) -> TvGpuSoftwareImage?
+  /// Retry the oldest retained completion. Completion order is FIFO per this
+  /// serial lane, so a pending value blocks newer completion publication.
+  public mutating func flushPending() -> TvGpuDeviceCompletionPoll {
+    var noInterrupt = TvGpuNoCompletionInterruptHook()
+    return flushPendingImpl(interrupt: &noInterrupt)
+  }
+
+  /// Retry the oldest retained completion and raise the caller-bound
+  /// interrupt only if that retry release-publishes it.
+  public mutating func flushPending<I: TvGpuCompletionInterruptHook & ~Copyable>(
+    interrupt: inout I
+  ) -> TvGpuDeviceCompletionPoll {
+    flushPendingImpl(interrupt: &interrupt)
+  }
+
+  private mutating func pollCommandImpl<I: TvGpuCompletionInterruptHook & ~Copyable>(
+    resolveRead: (UInt64) -> TvGpuSoftwareImage?, interrupt: inout I
   ) -> TvGpuDeviceCommandPoll {
     guard !transportFailed else { return .transportFault }
     guard !surface.isRetired else { return .rejected }
@@ -204,9 +218,41 @@ public struct TvGpuSoftwareDeviceLane: ~Copyable {
       // its timeline indeterminate or silently drop the consumed submission.
       recordFault(scope: .command, kind: .admissionFailure, serial: command.serial)
       surface.revoke()
-      _ = publish(MosaicReceipt(.failed, command: command))
+      _ = publish(MosaicReceipt(.failed, command: command), interrupt: &interrupt)
       return .rejected
     }
+  }
+
+  /// Consume at most one copied command slot and execute it synchronously in
+  /// the software surface. Unparseable bytes are transport corruption: no
+  /// exact epoch/serial exists for a failure receipt, so the lane is
+  /// quarantined. A parseable but inadmissible command is definitely failed,
+  /// never retried in place; its exact failure receipt is published when the
+  /// completion ring accepts it or retained as backpressure otherwise.
+  public mutating func pollCommand(
+    resolveRead: (UInt64) -> TvGpuSoftwareImage?
+  ) -> TvGpuDeviceCommandPoll {
+    var noInterrupt = TvGpuNoCompletionInterruptHook()
+    return pollCommandImpl(resolveRead: resolveRead, interrupt: &noInterrupt)
+  }
+
+  /// Command consumption with the lane's bound completion interrupt. The
+  /// edge is raised only inside this operation when an exact failure receipt
+  /// is actually release-published; an admission failure retained behind a
+  /// full completion ring produces no early edge.
+  public mutating func pollCommand<I: TvGpuCompletionInterruptHook & ~Copyable>(
+    resolveRead: (UInt64) -> TvGpuSoftwareImage?, interrupt: inout I
+  ) -> TvGpuDeviceCommandPoll {
+    pollCommandImpl(resolveRead: resolveRead, interrupt: &interrupt)
+  }
+
+  private mutating func pollRenderedImpl<I: TvGpuCompletionInterruptHook & ~Copyable>(
+    interrupt: inout I
+  ) -> TvGpuDeviceCompletionPoll {
+    guard !transportFailed else { return .transportFault }
+    if pending != nil { return flushPendingImpl(interrupt: &interrupt) }
+    guard !surface.isRetired, let receipt = surface.poll() else { return .empty }
+    return publish(receipt, interrupt: &interrupt)
   }
 
   /// Publish the software surface's completed-render receipt. If the receipt
@@ -214,10 +260,27 @@ public struct TvGpuSoftwareDeviceLane: ~Copyable {
   /// device lane does not signal the client and does not make the surface
   /// sampleable through the wire before publication.
   public mutating func pollRendered() -> TvGpuDeviceCompletionPoll {
+    var noInterrupt = TvGpuNoCompletionInterruptHook()
+    return pollRenderedImpl(interrupt: &noInterrupt)
+  }
+
+  /// Publish the completed-render receipt and raise the bound interrupt only
+  /// after its position is release-published.
+  public mutating func pollRendered<I: TvGpuCompletionInterruptHook & ~Copyable>(
+    interrupt: inout I
+  ) -> TvGpuDeviceCompletionPoll {
+    pollRenderedImpl(interrupt: &interrupt)
+  }
+
+  private mutating func publishReleaseImpl<I: TvGpuCompletionInterruptHook & ~Copyable>(
+    by compositor: UInt64, epoch: UInt64, serial: UInt64, interrupt: inout I
+  ) -> TvGpuDeviceCompletionPoll {
     guard !transportFailed else { return .transportFault }
-    if pending != nil { return flushPending() }
-    guard !surface.isRetired, let receipt = surface.poll() else { return .empty }
-    return publish(receipt)
+    guard pending == nil else { return .pending }
+    guard !surface.isRetired,
+      let receipt = surface.release(by: compositor, epoch: epoch, serial: serial)
+    else { return .empty }
+    return publish(receipt, interrupt: &interrupt)
   }
 
   /// Generate and publish the compositor-release receipt after the caller's
@@ -227,12 +290,17 @@ public struct TvGpuSoftwareDeviceLane: ~Copyable {
   public mutating func publishRelease(
     by compositor: UInt64, epoch: UInt64, serial: UInt64
   ) -> TvGpuDeviceCompletionPoll {
-    guard !transportFailed else { return .transportFault }
-    guard pending == nil else { return .pending }
-    guard !surface.isRetired,
-      let receipt = surface.release(by: compositor, epoch: epoch, serial: serial)
-    else { return .empty }
-    return publish(receipt)
+    var noInterrupt = TvGpuNoCompletionInterruptHook()
+    return publishReleaseImpl(
+      by: compositor, epoch: epoch, serial: serial, interrupt: &noInterrupt)
+  }
+
+  /// Generate the compositor-release receipt and raise the bound interrupt
+  /// only after its position is release-published.
+  public mutating func publishRelease<I: TvGpuCompletionInterruptHook & ~Copyable>(
+    by compositor: UInt64, epoch: UInt64, serial: UInt64, interrupt: inout I
+  ) -> TvGpuDeviceCompletionPoll {
+    publishReleaseImpl(by: compositor, epoch: epoch, serial: serial, interrupt: &interrupt)
   }
 
   /// Sampling is local to the trusted compositor path. The caller still must

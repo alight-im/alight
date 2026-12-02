@@ -127,7 +127,12 @@ final class SignerAdmissionTests: XCTestCase {
   func testExecutionAdmissionAppliesSignerClassToValidatedImage() throws {
     let initial = try signedW1Init()
     let zero = BlakeCv(w0: 0, w1: 0, w2: 0, w3: 0, w4: 0, w5: 0, w6: 0, w7: 0)
-    var stack = [BlakeCv](repeating: zero, count: 54)
+    let scratchCount = try initial.withUnsafeBytes { image in
+      try XCTUnwrap(signingInspectionScratchCount(
+        image, machine: ElfMachine.aarch64, addressLimit: UInt64.max,
+        finalized: false, requiresEntry: true))
+    }
+    var stack = [BlakeCv](repeating: zero, count: scratchCount)
     let armFeatures =
       "bti crc dotprod fcma flagm flagm2 fp16 frintts jscvt lse lse2 pauth rcpc rcpc2 rdm sb ssbs"
       .split(separator: " ").map(String.init).sorted()

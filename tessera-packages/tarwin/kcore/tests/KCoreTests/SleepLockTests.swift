@@ -9,6 +9,11 @@ private final class FakeSleepLockBackend: KernelSleepLockBackend, @unchecked Sen
   var wakeCalls: [(address: UInt, count: UInt32)] = []
   var waitReturns = 0
   var clearOnWaitNumber = 1
+  var waits64: [(address: UInt, expected: UInt64)] = []
+  var wait64Returns = 0
+  var completeOnWait64Number = 0
+  var incrementOnWait64Number = 0
+  var interruptWait64 = false
 
   func currentOwnerToken() -> UInt32? { token }
   func ownerCanSpin(_ ownerToken: UInt32) -> Bool { canSpin }
@@ -24,9 +29,23 @@ private final class FakeSleepLockBackend: KernelSleepLockBackend, @unchecked Sen
     return true
   }
 
-  func wake32(wordAddress: UInt, count: UInt32) -> UInt32 {
+  func wait64(wordAddress: UInt, expected: UInt64) -> Bool {
+    waits64.append((wordAddress, expected))
+    wait64Returns += 1
+    if wait64Returns == completeOnWait64Number {
+      UnsafeMutablePointer<UInt64>(bitPattern: wordAddress)?.pointee = 1
+      return false
+    }
+    if wait64Returns == incrementOnWait64Number {
+      UnsafeMutablePointer<UInt64>(bitPattern: wordAddress)?.pointee &+= 1
+      return true
+    }
+    return !interruptWait64
+  }
+
+  func wake(wordAddress: UInt, count: UInt32) -> UInt32 {
     wakeCalls.append((wordAddress, count))
-    return count
+    return 0
   }
 }
 
@@ -97,4 +116,81 @@ private final class FakeSleepLockBackend: KernelSleepLockBackend, @unchecked Sen
   func tryOutOfRange() -> Bool { outOfRange.tryLock() }
   #expect(!lockOutOfRange())
   #expect(!tryOutOfRange())
+}
+
+@Test func kernelCompletionCompletesOnceWithoutWakeWorkWhenNoWaiterExists() {
+  let backend = FakeSleepLockBackend()
+  let completion = KernelCompletion(backend: backend)
+  func isComplete() -> Bool { completion.isComplete() }
+  func completeIt() -> Bool { completion.complete() }
+  #expect(!isComplete())
+  #expect(completeIt())
+  #expect(isComplete())
+  #expect(!completeIt())
+  #expect(backend.wakeCalls.isEmpty)
+  func waitForIt() -> KernelWaitOutcome { completion.wait() }
+  #expect(waitForIt() == .signalled)
+  #expect(backend.waits64.isEmpty)
+}
+
+@Test func kernelCompletionWaitUsesAtomicIncompleteWordAndObservesRacingCompletion() {
+  let backend = FakeSleepLockBackend()
+  backend.completeOnWait64Number = 1
+  let completion = KernelCompletion(backend: backend)
+  func waitForIt() -> KernelWaitOutcome { completion.wait() }
+  #expect(waitForIt() == .signalled)
+  #expect(backend.waits64.count == 1)
+  #expect(backend.waits64[0].expected == 0)
+}
+
+@Test func kernelCompletionReportsSchedulerInterruptionWhileIncomplete() {
+  let backend = FakeSleepLockBackend()
+  backend.interruptWait64 = true
+  let completion = KernelCompletion(backend: backend)
+  func waitForIt() -> KernelWaitOutcome { completion.wait() }
+  func isComplete() -> Bool { completion.isComplete() }
+  #expect(waitForIt() == .interrupted)
+  #expect(!isComplete())
+}
+
+@Test func kernelWaitQueueAdvancesGenerationEvenWithoutWaiters() {
+  let backend = FakeSleepLockBackend()
+  let queue = KernelWaitQueue(backend: backend)
+  func generation() -> UInt64 { queue.generation() }
+  func wakeOne() -> UInt32 { queue.wakeOne() }
+  func wakeAll() -> UInt32 { queue.wakeAll() }
+  func waitForGeneration(_ generation: UInt64) -> KernelWaitOutcome {
+    queue.wait(expectedGeneration: generation)
+  }
+  #expect(generation() == 0)
+  #expect(wakeOne() == 0)
+  #expect(generation() == 1)
+  #expect(backend.wakeCalls.isEmpty)
+  #expect(wakeAll() == 0)
+  #expect(generation() == 2)
+  #expect(backend.wakeCalls.isEmpty)
+  #expect(waitForGeneration(1) == .signalled)
+  #expect(backend.waits64.isEmpty)
+}
+
+@Test func kernelWaitQueueWaitsOnExactGenerationAndWakeIsOnlyReevaluationEvidence() {
+  let backend = FakeSleepLockBackend()
+  backend.incrementOnWait64Number = 1
+  let queue = KernelWaitQueue(backend: backend)
+  func waitForGenerationZero() -> KernelWaitOutcome { queue.wait(expectedGeneration: 0) }
+  func generation() -> UInt64 { queue.generation() }
+  #expect(waitForGenerationZero() == .signalled)
+  #expect(backend.waits64.count == 1)
+  #expect(backend.waits64[0].expected == 0)
+  #expect(generation() == 1)
+}
+
+@Test func kernelWaitQueueReportsInterruptionOnlyWhenGenerationIsUnchanged() {
+  let backend = FakeSleepLockBackend()
+  backend.interruptWait64 = true
+  let queue = KernelWaitQueue(backend: backend)
+  func waitForGenerationZero() -> KernelWaitOutcome { queue.wait(expectedGeneration: 0) }
+  func generation() -> UInt64 { queue.generation() }
+  #expect(waitForGenerationZero() == .interrupted)
+  #expect(generation() == 0)
 }
