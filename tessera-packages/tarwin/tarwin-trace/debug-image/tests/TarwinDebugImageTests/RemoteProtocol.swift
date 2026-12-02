@@ -507,3 +507,113 @@ private struct ThreadedMachine {
   #expect(interruptStop)
   #expect(machine.send("?") == "T02thread:1;")
 }
+
+/// Validates the frame and checksum of a reply whose payload may carry binary
+/// bytes, then unescapes the protocol's output encoding back to memory bytes.
+private func unpackBinary(_ output: [UInt8]) -> [UInt8]? {
+  guard output.count >= 4, output[0] == 36, output[output.count - 3] == 35 else { return nil }
+  let payload = Array(output[1..<(output.count - 3)])
+  var sum: UInt64 = 0
+  for byte in payload { sum = (sum + UInt64(byte)) & 255 }
+  let high = nibble(output[output.count - 2])
+  let low = nibble(output[output.count - 1])
+  guard high < 16, low < 16, high * 16 + low == sum else { return nil }
+  var bytes: [UInt8] = []
+  var index = 0
+  while index < payload.count {
+    if payload[index] == 125 {  // }
+      guard index + 1 < payload.count else { return nil }
+      bytes.append(payload[index + 1] ^ 0x20)
+      index += 2
+    } else {
+      bytes.append(payload[index])
+      index += 1
+    }
+  }
+  return bytes
+}
+
+@Test
+func binaryMemoryReadCarriesEachByteOnceWithProtocolEscapes() {
+  var machine = Machine(registers: [0], memory: .init(repeating: 0, count: 256))
+  let contents: [UInt8] = [0x24, 0x23, 0x7d, 0x2a, 0x00, 0xff, 0x41, 0x20]
+  for (index, byte) in contents.enumerated() { machine.memory[0x80 + index] = byte }
+  let result = run("x80,8", &machine, session: stoppedSession())
+  #expect(result.0 == .replied)
+  #expect(unpackBinary(result.1) == contents)
+  // The payload's wire form is one byte per memory byte plus one extra byte
+  // for each of the four escaped values: the hex form would have cost two
+  // wire bytes for every memory byte, escaped or not.
+  let payloadBytes = result.1.count - 4
+  #expect(payloadBytes == contents.count + 4)
+  // No raw '$' or '#' may appear inside the payload whatever memory held.
+  let payload = Array(result.1[1..<(result.1.count - 3)])
+  #expect(!payload.contains(36) && !payload.contains(35))
+}
+
+@Test
+func binaryMemoryReadAnswersExactlyTheReadTheHexFormPerforms() {
+  var machine = Machine(registers: [0], memory: .init(repeating: 0, count: 256))
+  for index in 0..<64 {
+    machine.memory[index] = UInt8(truncatingIfNeeded: index * 31 + index / 8)
+  }
+  let session = stoppedSession()
+  let binary = run("x0,40", &machine, session: session)
+  let hex = run("m0,40", &machine, session: session)
+  #expect(binary.0 == .replied && hex.0 == .replied)
+  let content = unpackBinary(binary.1)
+  #expect(content == Array(machine.memory[0..<0x40]))
+  let hexText = unpack(hex.1) ?? ""
+  var decoded: [UInt8] = []
+  var position = hexText.startIndex
+  while position < hexText.endIndex {
+    let next = hexText.index(position, offsetBy: 2)
+    decoded.append(UInt8(hexText[position..<next], radix: 16) ?? 0)
+    position = next
+  }
+  #expect(content == decoded)
+}
+
+@Test
+func binaryMemoryReadUsesOneCompleteSnapshotBeforeFraming() {
+  var machine = Machine(registers: [0], memory: .init(repeating: 0, count: 256))
+  machine.memory[0x80] = 1
+  machine.memory[0x81] = 2
+  machine.memory[0x82] = 3
+  machine.memory[0x83] = 4
+  var reads = 0
+  let memorySnapshot = machine.memory
+  let result = runBytes(
+    packetBytes("x80,4"), &machine, session: stoppedSession(),
+    readMemoryOverride: { address in
+      reads += 1
+      if reads > 4 { return nil }
+      return memorySnapshot[Int(address)]
+    })
+  #expect(result.0 == .replied)
+  #expect(unpackBinary(result.1) == [1, 2, 3, 4])
+  #expect(reads == 4)
+}
+
+@Test
+func binaryMemoryReadRefusesMalformedOutOfRangeAndFailingReads() {
+  var machine = Machine(registers: [0], memory: .init(repeating: 0, count: 256))
+  machine.memory[0x80] = 0x5a
+  let session = stoppedSession()
+  var result = run("x80,1", &machine, session: session)
+  #expect(result.0 == .replied && unpackBinary(result.1) == [0x5a])
+  result = run("xffff,1", &machine, session: session)
+  #expect(unpack(result.1) == "E01")
+  #expect(result.1.first == 36 && result.1.count == 7)
+  result = run("x80,0", &machine, session: session)
+  #expect(unpack(result.1) == "E01")
+  result = run("x80,401", &machine, session: session)
+  #expect(unpack(result.1) == "E01")
+  result = run("x80,2x", &machine, session: session)
+  #expect(unpack(result.1) == "E01")
+  result = run("x,1", &machine, session: session)
+  #expect(unpack(result.1) == "E01")
+  result = run("xffffffffffffffff,2", &machine, session: session)
+  #expect(unpack(result.1) == "E01")
+  #expect(machine.memory[0x80] == 0x5a)
+}
