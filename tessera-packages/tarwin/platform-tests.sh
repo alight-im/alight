@@ -1130,14 +1130,18 @@ if have_swiftq; then
     # split packages of the kernel primitives (IPC large messages, memory
     # reclamation and virtualization, IPv6 and TCP, probe compilation and
     # verification, scheduler energy, randomness, syscall channel, edge and
-    # wait-donation paths, trace debug-image and Perfetto export and the TRFS
-    # external reference), the KMetal driver contract, plus the reference VMM
-    # and its device models all carry portable host suites over their
-    # production implementations. The aggregate package tests above do not
-    # reach these targets: their own suites are the host component evidence
-    # for the paths the boots exercise. The kmetal-driver address and fence
-    # packages are absent for the same NativeDriverKit platform-floor
-    # conflict as drivers/rtc above.
+    # wait-donation paths, trace debug-image and Perfetto export), the KMetal
+    # driver contract, plus the reference VMM and its device models all carry
+    # portable host suites over their production implementations. The
+    # aggregate package tests above do not reach these targets: their own
+    # suites are the host component evidence for the paths the boots
+    # exercise. The kmetal-driver address and fence packages are absent for
+    # the same NativeDriverKit platform-floor conflict as drivers/rtc above.
+    # The TRFS external reference stands below the loop rather than in it:
+    # its suite skips every reference comparison unless TRFS_XREF_PYTHON
+    # names a Python carrying the pinned cryptography package, so a plain
+    # swift test of the package is no evidence of the external references
+    # at all.
     for unit_package in \
         tarwin-gpu/kmetal-driver \
         tarwin-ipc/large \
@@ -1154,7 +1158,6 @@ if have_swiftq; then
         tarwin-syscall/wait-donation \
         tarwin-trace/debug-image \
         tarwin-trace/export \
-        trfs/external-reference \
         tvmm \
         tvmm/devices
     do
@@ -1162,6 +1165,45 @@ if have_swiftq; then
         run_swiftq swift test --package-path "$root/$unit_package" \
             --scratch-path "$out/host-unit-$unit_scratch"
     done
+
+    # The TRFS external-reference conformance run: the XTS half of the
+    # format is checked against the NIST CAVP vectors and the pinned
+    # pyca/cryptography reference, and the dependency-free second writer is
+    # read back by the production implementation. The package's own run.sh
+    # assembles all of it, but only when its Python carries the pinned
+    # cryptography package; that installation is machine-local harness
+    # preparation needing python3's venv and the package index, so it is
+    # probed here once and absence is reported rather than failed. The pin
+    # itself is read out of run.sh so the probe cannot drift from the
+    # reference it prepares. run.sh invokes `swift test` literally, so a
+    # shim routes that compile through the machine-wide queue exactly as
+    # the direct invocations above do.
+    if have python3; then
+        xref_pin=$(sed -n "s/.*pip.*-q install '\(cryptography[^']*\)'.*/\1/p" \
+            "$root/trfs/external-reference/run.sh" | head -n 1)
+        xref_venv=$out/xref-venv
+        xref_ready=
+        if [ -n "$xref_pin" ] && python3 -m venv "$xref_venv" >/dev/null 2>&1 &&
+            "$xref_venv/bin/pip" -q install "$xref_pin" >/dev/null 2>&1; then
+            xref_ready=yes
+        fi
+        if [ -n "$xref_ready" ]; then
+            xref_shim=$out/xref-swift-shim
+            mkdir -p "$xref_shim"
+            if [ -n "${TARWIN_SWIFTQ:-}" ]; then
+                printf '%s\n' '#!/bin/sh' "exec \"$TARWIN_SWIFTQ\" run swift \"\$@\"" >"$xref_shim/swift"
+            else
+                printf '%s\n' '#!/bin/sh' 'exec swiftq run swift "$@"' >"$xref_shim/swift"
+            fi
+            chmod +x "$xref_shim/swift"
+            ( export TRFS_XREF_VENV="$xref_venv" PATH="$xref_shim:$PATH"
+              run_script "$root/trfs/external-reference/run.sh" )
+        else
+            echo "TRFS external-reference conformance: not run on this host (python3 cannot prepare the pinned cryptography reference of run.sh)" >&2
+        fi
+    else
+        echo "TRFS external-reference conformance: not run on this host (python3 is not on PATH)" >&2
+    fi
 else
     echo "host SwiftPM and release packaging integration: not run on this host (the swiftq compile queue is not available)" >&2
 fi
