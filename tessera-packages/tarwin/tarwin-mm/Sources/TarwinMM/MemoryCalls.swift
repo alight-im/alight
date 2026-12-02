@@ -91,8 +91,10 @@ public protocol MemoryCallContext: AnyObject {
   /// unchanged. The default below is correct only for compositions such as
   /// the hosted harness where no guest translations are ever published.
   func revokeCallerTranslations(base: UInt64, size: UInt64) -> Bool
-  /// The serialized memory composition state.
-  var memory: MemoryComposition { get }
+  /// The serialized memory composition state. Class-bound contexts mutate
+  /// the composition in place through this property; the value itself is
+  /// noncopyable fixed-composition state, never a copied snapshot.
+  var memory: MemoryComposition { get set }
 }
 
 extension MemoryCallContext {
@@ -136,9 +138,10 @@ extension MemoryCallContext {
 /// binding table, caller-visible mapped-byte counts and mapping-owned internal
 /// objects. Bindings are fixed-capacity caller-owned records, one per minted
 /// memory kernel object; mapped bytes gate resize-shrinking and cache-policy
-/// changes exactly as LibTessera requires. A class because the serialized worker IS its
-/// identity: there is never a meaningful copy of live composition state.
-public final class MemoryComposition {
+/// changes exactly as LibTessera requires. The value is noncopyable because
+/// the serialized worker IS its identity: there is never a meaningful copy of
+/// live composition state, and fixed storage prohibits class allocation.
+public struct MemoryComposition: ~Copyable {
   public struct Binding {
     fileprivate var koid: UInt64 = 0
     fileprivate var reserved = false
@@ -378,7 +381,7 @@ public final class MemoryComposition {
     return probes
   }
 
-  private func linkRetiredZeroBinding(_ slot: Int) {
+  private mutating func linkRetiredZeroBinding(_ slot: Int) {
     guard bindings.indices.contains(slot), !bindings[slot].retiredZeroLinked else { return }
     bindings[slot].retiredZeroPrevious = -1
     bindings[slot].retiredZeroNext = bindingRetiredZeroHead
@@ -389,7 +392,7 @@ public final class MemoryComposition {
     bindings[slot].retiredZeroLinked = true
   }
 
-  private func unlinkRetiredZeroBinding(_ slot: Int) {
+  private mutating func unlinkRetiredZeroBinding(_ slot: Int) {
     guard bindings.indices.contains(slot), bindings[slot].retiredZeroLinked else { return }
     let previous = bindings[slot].retiredZeroPrevious
     let next = bindings[slot].retiredZeroNext
@@ -404,7 +407,7 @@ public final class MemoryComposition {
     bindings[slot].retiredZeroLinked = false
   }
 
-  private func updateRetiredZeroBinding(_ slot: Int) {
+  private mutating func updateRetiredZeroBinding(_ slot: Int) {
     guard bindings.indices.contains(slot) else { return }
     if bindings[slot].retired && bindings[slot].mappedBytes == 0 {
       linkRetiredZeroBinding(slot)
@@ -415,7 +418,7 @@ public final class MemoryComposition {
 
   /// Return a binding record to the free list. Hash bucket heads are fixed
   /// table metadata shared by every slot and must survive the reset.
-  private func freeBindingSlot(_ slot: Int) {
+  private mutating func freeBindingSlot(_ slot: Int) {
     let koidBucketHead = bindings[slot].koidBucketHead
     let objectBucketHead = bindings[slot].objectBucketHead
     bindings[slot] = Binding()
@@ -428,7 +431,7 @@ public final class MemoryComposition {
 
   /// Reserve ownership before minting a handle. An abandoned reservation
   /// remains retryable if destruction cannot complete immediately.
-  fileprivate func reserveBinding(
+  fileprivate mutating func reserveBinding(
     options: UInt64, parentKoid: UInt64 = 0
   ) -> Int? {
     let valid = MemoryCallConstants.optionResizable | MemoryCallConstants.optionContiguous
@@ -451,7 +454,7 @@ public final class MemoryComposition {
     bindings[slot].object = object
   }
 
-  fileprivate func cancelEmptyReservation(_ slot: Int) {
+  fileprivate mutating func cancelEmptyReservation(_ slot: Int) {
     guard bindings.indices.contains(slot), bindings[slot].reserved,
       bindings[slot].koid == 0, !bindings[slot].retired
     else { return }
@@ -470,7 +473,7 @@ public final class MemoryComposition {
     return true
   }
 
-  fileprivate func abandonBinding(_ slot: Int) {
+  fileprivate mutating func abandonBinding(_ slot: Int) {
     guard bindings.indices.contains(slot), bindings[slot].reserved else { return }
     bindings[slot].retired = true
     updateRetiredZeroBinding(slot)
@@ -478,7 +481,7 @@ public final class MemoryComposition {
 
   /// Bind a fresh MM object to its kernel object identity. False means no
   /// binding was published.
-  public func bind(
+  public mutating func bind(
     koid: UInt64, object: MemoryObjectHandle, options: UInt64, parentKoid: UInt64 = 0
   ) -> Bool {
     guard koid != 0, bindingSlot(forKoid: koid) == nil,
@@ -593,7 +596,7 @@ public final class MemoryComposition {
     return bindings[slot].mappedBytes != 0
   }
 
-  public func noteMapped(_ koid: UInt64, bytes: UInt64) {
+  public mutating func noteMapped(_ koid: UInt64, bytes: UInt64) {
     guard let slot = binding(forKoid: koid) else { return }
     bindings[slot].everMapped = true
     objects.noteMapping(bindings[slot].object)
@@ -615,7 +618,7 @@ public final class MemoryComposition {
     return bindings[slot].everMapped || objects.hasEverBeenMapped(bindings[slot].object)
   }
 
-  public func noteUnmapped(_ koid: UInt64, bytes: UInt64) {
+  public mutating func noteUnmapped(_ koid: UInt64, bytes: UInt64) {
     guard let slot = binding(forKoid: koid) else { return }
     bindings[slot].mappedBytes = bytes >= bindings[slot].mappedBytes
       ? 0 : bindings[slot].mappedBytes - bytes
@@ -624,7 +627,7 @@ public final class MemoryComposition {
 
   /// A dead kernel header cannot accept new handles, but mappings and shared
   /// slices may still need its backing. Keep the binding until they are gone.
-  public func retireBinding(_ koid: UInt64) {
+  public mutating func retireBinding(_ koid: UInt64) {
     guard let slot = binding(forKoid: koid) else { return }
     bindings[slot].retired = true
     updateRetiredZeroBinding(slot)
@@ -634,7 +637,7 @@ public final class MemoryComposition {
   /// shared slice can unblock a parent visited later in the same pass. The
   /// walk touches only zero-byte retired bindings, never live bindings for
   /// unrelated memory objects.
-  public func reclaimRetiredBindings(destroy: (MemoryObjectHandle) -> Bool) {
+  public mutating func reclaimRetiredBindings(destroy: (MemoryObjectHandle) -> Bool) {
     var madeProgress = true
     while madeProgress {
       madeProgress = false
@@ -687,7 +690,7 @@ public final class MemoryComposition {
     internalObjects[slot].objectLinked = false
   }
 
-  private func linkInternalActive(_ slot: Int) {
+  private mutating func linkInternalActive(_ slot: Int) {
     guard internalObjects.indices.contains(slot), !internalObjects[slot].activeLinked else { return }
     internalObjects[slot].activePrevious = -1
     internalObjects[slot].activeNext = internalActiveHead
@@ -697,7 +700,7 @@ public final class MemoryComposition {
     internalActiveCount += 1
   }
 
-  private func unlinkInternalActive(_ slot: Int) {
+  private mutating func unlinkInternalActive(_ slot: Int) {
     guard internalObjects.indices.contains(slot), internalObjects[slot].activeLinked else { return }
     let previous = internalObjects[slot].activePrevious
     let next = internalObjects[slot].activeNext
@@ -713,7 +716,7 @@ public final class MemoryComposition {
     internalActiveCount -= 1
   }
 
-  private func linkInternalCleanup(_ slot: Int) {
+  private mutating func linkInternalCleanup(_ slot: Int) {
     guard internalObjects.indices.contains(slot), !internalObjects[slot].cleanupLinked else { return }
     internalObjects[slot].cleanupPrevious = -1
     internalObjects[slot].cleanupNext = internalCleanupHead
@@ -722,7 +725,7 @@ public final class MemoryComposition {
     internalObjects[slot].cleanupLinked = true
   }
 
-  private func unlinkInternalCleanup(_ slot: Int) {
+  private mutating func unlinkInternalCleanup(_ slot: Int) {
     guard internalObjects.indices.contains(slot), internalObjects[slot].cleanupLinked else { return }
     let previous = internalObjects[slot].cleanupPrevious
     let next = internalObjects[slot].cleanupNext
@@ -737,7 +740,7 @@ public final class MemoryComposition {
     internalObjects[slot].cleanupLinked = false
   }
 
-  private func updateInternalCleanup(_ slot: Int) {
+  private mutating func updateInternalCleanup(_ slot: Int) {
     guard internalObjects.indices.contains(slot) else { return }
     if internalObjects[slot].active && internalObjects[slot].mappedBytes == 0 {
       linkInternalCleanup(slot)
@@ -771,7 +774,7 @@ public final class MemoryComposition {
 
   /// Return an internal record to the free list. Its hash bucket-head field is
   /// fixed table metadata and survives the reset.
-  private func freeInternalObjectSlot(_ slot: Int) {
+  private mutating func freeInternalObjectSlot(_ slot: Int) {
     let objectBucketHead = internalObjects[slot].objectBucketHead
     internalObjects[slot] = InternalObject()
     internalObjects[slot].objectBucketHead = objectBucketHead
@@ -793,7 +796,7 @@ public final class MemoryComposition {
   /// capacity; false is failure of that contract, never a partial record. A
   /// zero byte count is an unpublished zombie whose destruction is retried by
   /// cleanup before its backing can be released.
-  public func addInternalObject(
+  public mutating func addInternalObject(
     _ object: MemoryObjectHandle, backing: MemoryFileBacking?, queryKoid: UInt64,
     mappedBytes: UInt64, noCommit: Bool = false, cleanupAfter: MemoryObjectHandle? = nil
   ) -> Bool {
@@ -865,7 +868,7 @@ public final class MemoryComposition {
   /// Subtract bytes removed by one unmap. Saturating subtraction is deliberate:
   /// an overlapping-range walk can only report bytes that were mapped, but a
   /// mismatch must never wrap ownership backwards.
-  public func noteInternalUnmapped(_ object: MemoryObjectHandle, bytes: UInt64) {
+  public mutating func noteInternalUnmapped(_ object: MemoryObjectHandle, bytes: UInt64) {
     guard let slot = internalObjectSlot(forObject: object) else { return }
     internalObjects[slot].mappedBytes = bytes >= internalObjects[slot].mappedBytes
       ? 0 : internalObjects[slot].mappedBytes - bytes
@@ -893,7 +896,7 @@ public final class MemoryComposition {
     }
   }
 
-  public func clearInternalObject(_ object: MemoryObjectHandle) {
+  public mutating func clearInternalObject(_ object: MemoryObjectHandle) {
     guard let slot = internalObjectSlot(forObject: object) else { return }
     unlinkInternalCleanup(slot)
     unlinkInternalActive(slot)
