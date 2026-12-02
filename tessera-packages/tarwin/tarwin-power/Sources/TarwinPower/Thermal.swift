@@ -108,7 +108,11 @@ public struct ClusterGovernor: ~Copyable {
   public mutating func refresh(
     evaluation: ThermalZoneEvaluation, programMaximum: (UInt64) -> Bool
   ) -> Bool {
-    band = evaluation.band
+    // `complete` is part of the fail-closed contract, not informational
+    // telemetry. Registry evaluations already make incomplete input Critical;
+    // enforce the same rule here because an evaluation value crossing this
+    // boundary may have been composed rather than produced by that registry.
+    band = evaluation.complete ? evaluation.band : .critical
     let hz: UInt64
     switch band {
     case .nominal: hz = limits.nominal

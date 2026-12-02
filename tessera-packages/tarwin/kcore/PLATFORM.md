@@ -1,6 +1,6 @@
 # Platform implementation status — 26.11.1
 
-The eight Swift packages keep freestanding source under `Sources/` and hosted tests under `tests/`. Run from the repository root on macOS using Swift 6.3.3:
+The eight Swift packages keep freestanding source under `Sources/` and hosted tests under `tests/`. Run from the repository root on macOS using a Swift 6.4 toolchain:
 
     sh tessera-packages/tarwin/platform-tests.sh
 
@@ -8,11 +8,11 @@ Set `SWTPM_REPLAY=1` (requires swtpm) and `QEMU_TREES=1` (requires QEMU aarch64/
 
 | Package | Portable code exercised by the host programs | Not implied |
 | --- | --- | --- |
-| kcore | Checked unsigned intervals and alignment | Kernel standard library or verified context/stack discipline |
+| kcore | Explicit-context allocator surface, machine-word atomics, bit and checked arithmetic, fixed/intrusive collections, spin and sequence locks, per-CPU storage and epoch reclamation | Compiler-enforced `@AnyContext` discipline, sleeping locks, stack-depth proof or a linked kernel-standard-library image |
 | tarboot | Slot choice, counter transition calculation, version floor, TIRA members, UEFI table CRCs, descriptor ordering, exit retry semantics | Writing firmware variables, verifying member hashes or release signatures, recovery entry |
 | tarwin-boot | Little-endian TBIB revision 1 encoder, streaming decoder, sorted memory map validation, SHA-256 TPM extend and TCG Event2 bytes, flattened device tree RAM and static reservations | Physical address ownership, train history validation, live CRB/TIS or DICE, CPU entry |
-| arch packages | Stage-one user leaf descriptors and walk indices for the ordinary page granule on each ISA | Live page tables, TLB maintenance, trap/interrupt handling or an instruction executed on that ISA |
-| tarwin-mm | Physical page arenas, type-isolated small-object slabs with quarantine, mapping restrictions, A.2 regions, zero/copy/tag restoration, LZ4 blocks, file-cache leases, footprint, purge and jetsam selection | TIR heap entry points, MTE heap, live page faults, a running reclamation thread, TRFS backing, swap or zstd compaction |
+| arch packages | Stage-one user leaf descriptors and walk indices for the ordinary page granule on each ISA; aarch64 bare-metal QEMU probes execute kernel/secondary entry, context switches, control-flow initialization, nested exception vectors, user copies and a GICv3 PPI interrupt through acknowledge/mask/priority-gate/EOI/deactivate | Live page tables, complete TLB maintenance, x64/rv64 instruction execution, driver interrupt objects or physical interrupt controllers |
+| tarwin-mm | Physical page arenas, type-isolated small-object slabs with quarantine, mapping restrictions, A.2 regions, zero/copy/tag restoration, LZ4 blocks, file-cache leases, footprint, purge and jetsam selection | Swift runtime heap entry points, MTE heap, live page faults, a running reclamation thread, TRFS backing, swap or zstd compaction |
 | tarwin-time | Monotonic/boot/UTC shared page, bounded slews, absolute deadline conversion, watchdog thresholds | Every-process LibTessera integration, live power transitions or NMI lockup detection |
 
 ### Integration constraints
@@ -102,4 +102,4 @@ a separate unsigned aarch64 kernel candidate for the signing pipeline.
 The [KLF Swift preflight](../../tessera/build/tarwin-profile/README.md) applies to
 the later self-hosted compiler transition and is not a stage-0 prerequisite.
 
-Compiler object checks do not verify generic specializations for unknown future callers, kernel-profile TIR, interrupt/stack discipline or a linked kernel. Release boot, a signed userspace entry, live page faults, signed execution on all three ISAs, reference hardware, canonical TRFS and same-device performance comparisons remain unverified.
+Compiler object checks do not verify generic specializations for unknown future callers, kernel-profile Embedded Swift code generation, interrupt/stack discipline or a linked kernel. Release boot, a signed userspace entry, live page faults, signed execution on all three ISAs, reference hardware, canonical TRFS and same-device performance comparisons remain unverified.
