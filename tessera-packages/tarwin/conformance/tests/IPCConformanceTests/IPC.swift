@@ -46,6 +46,7 @@ import Testing
   #expect(!channelCopyOnWriteEligible(address: 0x4000, byteCount: 65_537, pageSize: 4096))
   #expect(!channelCopyOnWriteEligible(address: 0x4001, byteCount: 16 * 1024, pageSize: 4096))
   #expect(!channelCopyOnWriteEligible(address: 0x4000, byteCount: 16 * 1024, pageSize: 4100))
-  #expect(ChannelQueue.maxMessages == 1024)
+  #expect(ChannelQueue.defaultMessages == 1024)
+  #expect(ChannelQueue.maxMessages == 65_536)
   #expect(ChannelQueue.maxBytes == 4 * 1024 * 1024)
 }

@@ -77,7 +77,7 @@ public struct GroupMembership: Equatable {
   private func mld(_ type: UInt8, _ group: [UInt8], to dst: [UInt8]) -> [UInt8] {
     var msg = [type, 0, 0, 0, 0, 0, 0, 0] + group
     // Pseudo-header: source, destination, length 24, next header 58.
-    var pseudo = source + dst + [0, 0, 0, 24, 0, 0, 0, 58]
+    let pseudo = source + dst + [0, 0, 0, 24, 0, 0, 0, 58]
     var sum: UInt32 = 0
     var i = 0
     while i + 1 < pseudo.count {

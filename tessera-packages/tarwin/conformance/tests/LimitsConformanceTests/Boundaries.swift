@@ -52,11 +52,17 @@ private func channelQueueAdmits(storageCount: Int) -> Bool {
   return queue.count == 0 && queue.writable
 }
 
-@Test func channelQueueDefaultLimitIsSpecExact() {
-  #expect(ChannelQueue.maxMessages == 1_024)
+@Test func channelQueueDefaultAndOptionLimitsAreSpecExact() {
+  // The fixed queue object is storage-agnostic: composition chooses the
+  // 1,024-message default, while the option may allocate up to 65,536.
+  // Therefore crossing the default is valid here and crossing the option is not.
+  #expect(ChannelQueue.defaultMessages == 1_024)
+  #expect(ChannelQueue.maxMessages == 65_536)
   #expect(channelQueueAdmits(storageCount: 1))
   #expect(channelQueueAdmits(storageCount: 1_024))
-  #expect(!channelQueueAdmits(storageCount: 1_025))
+  #expect(channelQueueAdmits(storageCount: 1_025))
+  #expect(channelQueueAdmits(storageCount: 65_536))
+  #expect(!channelQueueAdmits(storageCount: 65_537))
 }
 
 @Test func portPendingPacketLimitIsSpecExact() {
