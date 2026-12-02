@@ -335,6 +335,97 @@ public func deepLeapUTCAndRefreshLane<Hardware: DeepDeadlineTimerHardware>(
     republishExternal: republishExternal)
 }
 
+/// Publish one sleep resume and rendezvous every captured CPU lane behind the
+/// new counter epoch. The initiating CPU's resume is exact only when it is a
+/// target, exactly as for an awake clock transition. After the resumed clock
+/// is visible, each target discards its belief about the comparator program
+/// left over from before the sleep, republishes lane-owned and external
+/// deadlines in the new epoch, programs its own architectural comparator and
+/// only then acknowledges the generation. `kick` arranges that target-CPU
+/// execution; true means delivery acceptance, never completed repair.
+///
+/// The hardware-loss discard is part of the package boundary rather than a
+/// caller-side convention: a power-down or counter reset can leave the lane's
+/// bookkeeping naming the same compare value the new epoch needs, and merely
+/// reusing the awake-refresh service would then skip the architectural
+/// program the hardware no longer holds.
+@available(macOS 15, *)
+@_semantics("tarwin.context.any")
+@unsafe public func deepResumeClockAndRefreshMachine<Hardware: DeepDeadlineTimerHardware>(
+  sleptNS: UInt64, clock: inout DeepTimePageClock, lane: inout DeepTimerLane,
+  hardware: inout Hardware, authorizedBy powerResource: UInt64,
+  rendezvous: borrowing DeepClockRefreshRendezvous,
+  initiatingCpu: Int, targets: UnsafeBufferPointer<Int>,
+  kick: (Int, UInt64) -> Bool,
+  republishExternal: DeepClockRefreshRepublish = { _, _, _ in true }
+) -> DeepMachineClockTransition {
+  guard unsafe deepMachineTargetsIncludeInitiator(targets, initiatingCpu: initiatingCpu)
+  else { return .invalid }
+  let counter = hardware.readCounter()
+  var local: DeepLaneClockRefresh?
+  var localSnapshotUnavailable = false
+  let start = unsafe rendezvous.beginAfterPublication(
+    initiatingCpu: initiatingCpu, targets: targets,
+    publish: {
+      clock.resume(counter: counter, sleptNS: sleptNS, authorizedBy: powerResource)
+    },
+    refreshLocal: { _ in
+      lane.noteComparatorHardwareLost()
+      guard let refresh = deepRefreshLaneAfterClockPublication(
+        clock: clock, lane: &lane, hardware: &hardware, republishExternal: republishExternal)
+      else {
+        localSnapshotUnavailable = true
+        return false
+      }
+      local = refresh
+      return true
+    },
+    kick: kick)
+  switch start {
+  case .rejected: return .rejected
+  case .invalid: return .invalid
+  case .busy: return .busy
+  case .failed:
+    if localSnapshotUnavailable { return .snapshotUnavailable }
+    return .failed(local: local)
+  case .complete(let ticket):
+    guard let local else { return .failed(local: nil) }
+    return .complete(ticket: ticket, local: local)
+  case .pending(let ticket):
+    guard let local else { return .failed(local: nil) }
+    return .pending(ticket: ticket, local: local)
+  }
+}
+
+/// Serve one target CPU's outstanding sleep-resume refresh request. This is
+/// the remote half that matches `deepResumeClockAndRefreshMachine`: sample
+/// the exact owed ticket, discard the pre-sleep comparator-program belief,
+/// refresh this CPU's lane/external projections and architectural comparator
+/// from the published resumed clock, and only then acknowledge. The discard
+/// happens even when the snapshot is unavailable or the ticket is superseded,
+/// because the machine's counter epoch really was replaced by the sleep; those
+/// outcomes remain explicit uncertainty rather than completion evidence.
+///
+/// Invoke only on the CPU that owns `lane` and `hardware`, under that lane's
+/// serialization and the machine clock serialization `withKernelClocks`
+/// requires.
+@available(macOS 15, *)
+@_semantics("tarwin.context.any")
+public func deepServeClockResumeRefresh<Hardware: DeepDeadlineTimerHardware>(
+  on cpu: Int, clock: borrowing DeepTimePageClock, lane: inout DeepTimerLane,
+  hardware: inout Hardware, rendezvous: borrowing DeepClockRefreshRendezvous,
+  republishExternal: DeepClockRefreshRepublish = { _, _, _ in true }
+) -> DeepClockRefreshOutcome {
+  guard let ticket = rendezvous.requestedRefresh(on: cpu) else { return .none }
+  lane.noteComparatorHardwareLost()
+  guard let refresh = deepRefreshLaneAfterClockPublication(
+    clock: clock, lane: &lane, hardware: &hardware, republishExternal: republishExternal)
+  else { return .snapshotUnavailable(ticket: ticket) }
+  guard rendezvous.acknowledgeRefresh(on: cpu, ticket: ticket)
+  else { return .superseded(ticket: ticket, refresh: refresh) }
+  return .acknowledged(ticket: ticket, refresh: refresh)
+}
+
 /// Serve one target CPU's outstanding machine clock-refresh request. This is
 /// the complete remote half of the rendezvous contract: sample the exact owed
 /// ticket, refresh this CPU's lane and architectural comparator from the
@@ -455,6 +546,27 @@ public func deepServeClockRefreshInterrupts<Hardware: DeepDeadlineTimerHardware>
   let interruptTicket = mask()
   defer { restore(interruptTicket) }
   return deepServeClockRefresh(
+    on: cpu, clock: clock, lane: &lane, hardware: &hardware, rendezvous: rendezvous,
+    republishExternal: republishExternal)
+}
+
+/// Interrupt-safe target-CPU sleep-resume service. Masking begins before the
+/// owed ticket is sampled and covers the comparator-epoch discard, lane and
+/// external republication, architectural programming and acknowledgment, so a
+/// comparator interrupt on the target CPU cannot split repair of the resumed
+/// epoch. The exact token is restored once even when no request exists or the
+/// ticket was superseded.
+@available(macOS 15, *)
+@_semantics("tarwin.context.any")
+public func deepServeClockResumeRefreshInterrupts<Hardware: DeepDeadlineTimerHardware>(
+  on cpu: Int, clock: borrowing DeepTimePageClock, lane: inout DeepTimerLane,
+  hardware: inout Hardware, rendezvous: borrowing DeepClockRefreshRendezvous,
+  republishExternal: DeepClockRefreshRepublish = { _, _, _ in true },
+  mask: () -> UInt64, restore: (UInt64) -> Void
+) -> DeepClockRefreshOutcome {
+  let interruptTicket = mask()
+  defer { restore(interruptTicket) }
+  return deepServeClockResumeRefresh(
     on: cpu, clock: clock, lane: &lane, hardware: &hardware, rendezvous: rendezvous,
     republishExternal: republishExternal)
 }
@@ -598,6 +710,31 @@ public func deepLeapUTCAndRefreshLaneInterrupts<Hardware: DeepDeadlineTimerHardw
     authorizedBy: clockResource, rendezvous: rendezvous,
     initiatingCpu: initiatingCpu, targets: targets, kick: kick,
     republishExternal: republishExternal, mask: mask, restore: restore)
+}
+
+/// Interrupt-safe machine sleep-resume composition. Masking covers the
+/// counter sample, resumed-clock publication, local comparator-epoch discard,
+/// lane/external republication, architectural programming and the delivery-
+/// acceptance loop. Remote CPUs perform their own masked service; their
+/// completion is asynchronous evidence outside this same-CPU critical section.
+@available(macOS 15, *)
+@_semantics("tarwin.context.any")
+@unsafe public func deepResumeClockAndRefreshMachineInterrupts<Hardware: DeepDeadlineTimerHardware>(
+  sleptNS: UInt64, clock: inout DeepTimePageClock, lane: inout DeepTimerLane,
+  hardware: inout Hardware, authorizedBy powerResource: UInt64,
+  rendezvous: borrowing DeepClockRefreshRendezvous,
+  initiatingCpu: Int, targets: UnsafeBufferPointer<Int>,
+  kick: (Int, UInt64) -> Bool,
+  republishExternal: DeepClockRefreshRepublish = { _, _, _ in true },
+  mask: () -> UInt64, restore: (UInt64) -> Void
+) -> DeepMachineClockTransition {
+  let ticket = mask()
+  defer { restore(ticket) }
+  return unsafe deepResumeClockAndRefreshMachine(
+    sleptNS: sleptNS, clock: &clock, lane: &lane, hardware: &hardware,
+    authorizedBy: powerResource, rendezvous: rendezvous,
+    initiatingCpu: initiatingCpu, targets: targets, kick: kick,
+    republishExternal: republishExternal)
 }
 
 /// Interrupt-safe suspend composition. The clock publication and comparator
