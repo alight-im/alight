@@ -77,16 +77,19 @@ private struct SegmentBytes: ByteBuffer {
   // duration of the call, or this structure's own storage, fixed for its
   // life. Every position and byte count used comes from those counts or from
   // the structure's page geometry, so no access leaves them.
+  @_semantics("tarwin.context.any")
   func byteCount() -> UInt64 { unsafe UInt64(bytes.count) }
   // Invariant: each buffer is the caller's, valid for its count for the
   // duration of the call, or this structure's own storage, fixed for its
   // life. Every position and byte count used comes from those counts or from
   // the structure's page geometry, so no access leaves them.
+  @_semantics("tarwin.context.any")
   func byteAt(_ offset: UInt64) -> UInt8 { unsafe bytes[Int(offset)] }
   // Invariant: each buffer is the caller's, valid for its count for the
   // duration of the call, or this structure's own storage, fixed for its
   // life. Every position and byte count used comes from those counts or from
   // the structure's page geometry, so no access leaves them.
+  @_semantics("tarwin.context.any")
   mutating func putByte(_ offset: UInt64, value: UInt8) { unsafe bytes[Int(offset)] = value }
 }
 
