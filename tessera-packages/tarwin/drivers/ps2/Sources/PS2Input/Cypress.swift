@@ -47,7 +47,9 @@ public struct PS2CypressTouchpadInfo: Equatable, Sendable {
   /// The header counts as many as five contacts even when their positions
   /// are not independent.
   var firmwareContactCount: Int { 5 }
-  var buttonCount: Int { 3 }
+  /// Absolute packets carry left and right wired-button bits. Their third
+  /// low bit is the multi-finger-tap marker, not a middle button.
+  var buttonCount: Int { 2 }
 }
 
 enum PS2CypressFormat {
@@ -76,12 +78,10 @@ enum PS2CypressFormat {
     logicalRange(&bytes, maximum: info.yMaximum)
     bytes += [
       0x09, 0x31, 0x81, 0x02,
-      0x05, 0x0d,
-    ]
-    append16(&bytes, 0x16, info.pressureMinimum)
-    append16(&bytes, 0x26, info.pressureMaximum)
-    bytes += [
-      0x75, 0x08,
+      // The contact pressure field is the protocol's byte-wide value. The
+      // firmware's pressure metrics describe touch sensitivity, not a
+      // narrower wire range.
+      0x05, 0x0d, 0x15, 0x00, 0x26, 0xff, 0x00, 0x75, 0x08,
       0x09, 0x30, 0x81, 0x02,
       0xc0,
     ]
@@ -273,7 +273,7 @@ struct PS2CypressDecoder {
     var buttons = header & 0x03
     // A multi-finger tap in a button zone is not a wired-button click.
     if header & 0x04 != 0 { buttons &= ~1 }
-    buttonState = buttons & 0x07
+    buttonState = buttons & 0x03
     return .report(report())
   }
 
