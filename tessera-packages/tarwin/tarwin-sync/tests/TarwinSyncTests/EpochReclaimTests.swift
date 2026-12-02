@@ -1,0 +1,225 @@
+import Dispatch
+import Synchronization
+import TarwinObject
+import TarwinSync
+import TarwinSyncObjects
+import XCTest
+
+// A retired kernel object as its owner lays it out: the reclamation link
+// first, then the header readers reach through a handle.
+private struct Retirable: ~Copyable {
+  var link = EpochRetired()
+  let reclaimed = Atomic<Bool>(false)
+}
+
+private let headerOffset: Int = {
+  let mask = MemoryLayout<ObjectHeader>.alignment - 1
+  return (MemoryLayout<Retirable>.size + mask) & ~mask
+}()
+
+private func makeObject(_ ids: borrowing KoidSource) -> UnsafeMutablePointer<Retirable> {
+  let raw = UnsafeMutableRawPointer.allocate(
+    byteCount: headerOffset + MemoryLayout<ObjectHeader>.size,
+    alignment: max(MemoryLayout<Retirable>.alignment, MemoryLayout<ObjectHeader>.alignment))
+  let owner = raw.bindMemory(to: Retirable.self, capacity: 1)
+  owner.initialize(to: Retirable())
+  (raw + headerOffset).bindMemory(to: ObjectHeader.self, capacity: 1).initialize(
+    to: ObjectHeader(source: ids, ownerJob: 1, kind: TarwinKind.event, maximumRights: 7)!)
+  return owner
+}
+
+private func header(_ owner: UnsafeMutablePointer<Retirable>) -> UnsafePointer<ObjectHeader> {
+  UnsafePointer(
+    (UnsafeMutableRawPointer(owner) + headerOffset).assumingMemoryBound(to: ObjectHeader.self))
+}
+
+private func destroy(_ owner: UnsafeMutablePointer<Retirable>) {
+  UnsafeMutablePointer(mutating: header(owner)).deinitialize(count: 1)
+  owner.deinitialize(count: 1)
+  UnsafeMutableRawPointer(owner).deallocate()
+}
+
+private func container(_ node: UnsafeMutablePointer<EpochRetired>)
+  -> UnsafeMutablePointer<Retirable>
+{
+  UnsafeMutableRawPointer(node).assumingMemoryBound(to: Retirable.self)
+}
+
+private func container(_ header: UnsafePointer<ObjectHeader>) -> UnsafeMutablePointer<Retirable> {
+  (UnsafeMutableRawPointer(mutating: header) - headerOffset)
+    .assumingMemoryBound(to: Retirable.self)
+}
+
+private final class Box: @unchecked Sendable {
+  let reclaimer = EpochReclaimer()
+}
+
+private final class Shared: @unchecked Sendable {
+  let reclaimer = EpochReclaimer()
+  let view: HandleReadView
+  let name = Atomic<UInt64>(0)
+  let object = Atomic<UnsafeMutablePointer<Retirable>?>(nil)
+  let pins = Atomic<UInt64>(0)
+  let violations = Atomic<UInt64>(0)
+  let stop = Atomic<Bool>(false)
+  init(_ view: HandleReadView) { self.view = view }
+}
+
+final class EpochReclaimTests: XCTestCase {
+  private func node() -> UnsafeMutablePointer<EpochRetired> {
+    let p = UnsafeMutablePointer<EpochRetired>.allocate(capacity: 1)
+    p.initialize(to: EpochRetired())
+    return p
+  }
+
+  func testNothingIsHandedBackWhileAReaderThatCouldSeeItIsInside() {
+    let shared = Box()
+    let entered = DispatchSemaphore(value: 0)
+    let leave = DispatchSemaphore(value: 0)
+    let left = DispatchSemaphore(value: 0)
+    DispatchQueue.global().async {
+      shared.reclaimer.domain.withRead {
+        entered.signal()
+        _ = leave.wait(timeout: .now() + 10)
+      }
+      left.signal()
+    }
+    XCTAssertEqual(entered.wait(timeout: .now() + 10), .success)
+    let early = node()
+    shared.reclaimer.retire(early)
+    var returned: [UnsafeMutablePointer<EpochRetired>] = []
+    XCTAssertEqual(shared.reclaimer.advance(limit: 8) { returned.append($0) }, 0)
+    // Retired after the flip: belongs to the batch behind the blocked one.
+    let late = node()
+    shared.reclaimer.retire(late)
+    XCTAssertEqual(shared.reclaimer.advance(limit: 8) { returned.append($0) }, 0)
+    XCTAssertEqual(shared.reclaimer.outstandingCount, 2)
+    leave.signal()
+    XCTAssertEqual(left.wait(timeout: .now() + 10), .success)
+    // A reader that entered after the first flip never delays the first
+    // batch, even though it is still inside.
+    shared.reclaimer.domain.withRead {
+      XCTAssertEqual(shared.reclaimer.advance(limit: 8) { returned.append($0) }, 1)
+    }
+    XCTAssertEqual(returned, [early])
+    XCTAssertEqual(shared.reclaimer.advance(limit: 8) { returned.append($0) }, 1)
+    XCTAssertEqual(returned, [early, late])
+    XCTAssertEqual(shared.reclaimer.outstandingCount, 0)
+    XCTAssertEqual(shared.reclaimer.advance(limit: 8) { returned.append($0) }, 0)
+    for p in returned { p.deallocate() }
+  }
+
+  func testAdvanceHandsBackOldestFirstAndNeverMoreThanTheLimit() {
+    let reclaimer = EpochReclaimer()
+    let nodes = (0..<10).map { _ in node() }
+    for p in nodes { reclaimer.retire(p) }
+    var returned: [UnsafeMutablePointer<EpochRetired>] = []
+    XCTAssertEqual(reclaimer.advance(limit: 0) { returned.append($0) }, 0)
+    var rounds = 0
+    while reclaimer.outstandingCount != 0 && rounds < 16 {
+      let before = returned.count
+      let n = reclaimer.advance(limit: 3) { returned.append($0) }
+      XCTAssertLessThanOrEqual(n, 3)
+      XCTAssertEqual(returned.count - before, n)
+      rounds += 1
+    }
+    XCTAssertEqual(returned, nodes)
+    for p in nodes { p.deallocate() }
+  }
+
+  /// Handles close and their objects are retired while readers keep resolving
+  /// the same names (Tarwin §9.3.4). A reader that loaded an object inside its
+  /// epoch must never find it handed back before it leaves, and a successful
+  /// pin keeps the object out of reclamation until the pin is dropped.
+  func testReadersNeverObserveReclaimedObjectsWhileHandlesChurn() {
+    let storage = UnsafeMutableBufferPointer<HandleCell>.allocate(capacity: 4)
+    var table = HandleTable(storage: storage, salt: 41)!
+    let shared = Shared(table.reader)
+    let ids = KoidSource()
+    let group = DispatchGroup()
+    let launched = DispatchSemaphore(value: 0)
+    for _ in 0..<3 {
+      DispatchQueue.global().async(group: group) {
+        launched.signal()
+        while !shared.stop.load(ordering: .acquiring) {
+          shared.reclaimer.domain.withRead {
+            if let seen = shared.object.load(ordering: .acquiring),
+              seen.pointee.reclaimed.load(ordering: .acquiring)
+            {
+              shared.violations.wrappingAdd(1, ordering: .relaxed)
+            }
+          }
+          let name = shared.name.load(ordering: .acquiring)
+          guard
+            case .found(let grant) = shared.view.pin(
+              name, kind: 0, need: 0, in: shared.reclaimer.domain)
+          else { continue }
+          // The pin outlives the epoch it was taken in.
+          let owner = container(grant.header)
+          if owner.pointee.reclaimed.load(ordering: .acquiring) {
+            shared.violations.wrappingAdd(1, ordering: .relaxed)
+          }
+          shared.pins.wrappingAdd(1, ordering: .relaxed)
+          grant.drop { shared.reclaimer.retire(&container($0).pointee.link) }
+        }
+      }
+    }
+    for _ in 0..<3 { launched.wait() }
+    var freed: [UnsafeMutablePointer<Retirable>] = []
+    let reclaim: (UnsafeMutablePointer<EpochRetired>) -> Void = { node in
+      let owner = container(node)
+      owner.pointee.reclaimed.store(true, ordering: .releasing)
+      freed.append(owner)
+    }
+    let rounds = 20_000
+    for round in 0..<rounds {
+      let owner = makeObject(ids)
+      let header = header(owner)
+      guard case .installed(let name) = table.install(header, rights: 4) else {
+        XCTFail("install failed")
+        break
+      }
+      // The table now holds the only long-lived reference.
+      if case .stillLive = header.pointee.release() {} else { XCTFail("table reference missing") }
+      shared.object.store(owner, ordering: .releasing)
+      shared.name.store(name, ordering: .releasing)
+      if round == 0 {
+        let deadline = DispatchTime.now() + .seconds(10)
+        while shared.pins.load(ordering: .relaxed) == 0 && DispatchTime.now() < deadline {}
+      }
+      shared.object.store(nil, ordering: .releasing)
+      XCTAssertTrue(table.close(name) { shared.reclaimer.retire(&container($0).pointee.link) })
+      shared.reclaimer.advance(limit: 64, reclaim: reclaim)
+    }
+    shared.stop.store(true, ordering: .releasing)
+    group.wait()
+    while shared.reclaimer.outstandingCount != 0 {
+      shared.reclaimer.advance(limit: 1024, reclaim: reclaim)
+    }
+    XCTAssertEqual(shared.violations.load(ordering: .relaxed), 0)
+    XCTAssertGreaterThan(shared.pins.load(ordering: .relaxed), 0)
+    XCTAssertEqual(freed.count, rounds)
+    for owner in freed { destroy(owner) }
+    storage.deinitialize()
+    storage.deallocate()
+  }
+
+  /// Retirement and reclamation cost the same with a million nodes queued as
+  /// with one: no step walks the backlog.
+  func testRetireAndAdvanceBenchmarkWithAMillionQueued() {
+    let count = 1_000_000
+    let nodes = UnsafeMutablePointer<EpochRetired>.allocate(capacity: count)
+    nodes.initialize(repeating: EpochRetired(), count: count)
+    defer { nodes.deallocate() }
+    let reclaimer = EpochReclaimer()
+    var handed = 0
+    measure {
+      for i in 0..<count { reclaimer.retire(nodes + i) }
+      while reclaimer.outstandingCount != 0 {
+        handed += reclaimer.advance(limit: 256) { _ in }
+      }
+    }
+    XCTAssertEqual(handed % count, 0)
+    XCTAssertGreaterThan(handed, 0)
+  }
+}

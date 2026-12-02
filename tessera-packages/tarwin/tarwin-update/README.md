@@ -1,0 +1,34 @@
+# tarwin-update
+
+Tarwin's update and versioning mechanisms: Tarwin specification §29 (installing
+a train, updates without a kernel change, soft reboot) and §33 (versioning).
+Embedded-Swift compatible: no allocation, no existentials; every collaborator
+is a generic protocol.
+
+| File | Holds |
+| --- | --- |
+| `Sources/TarwinUpdate/Versioning.swift` | §33: train ordering and `YY.M.W` text, the 52-train boot-block window and admission, the twelve-version Driver API window and blocking-driver report, LibTessera/system-call admission, hypervisor-domain availability. |
+| `Sources/TarwinUpdate/ChangeLog.swift` | §33.6: validator for `TARWIN-CHANGES.md`. |
+| `Sources/TarwinUpdate/TrainManifest.swift` | The signed train manifest (`TTRN`). |
+| `Sources/TarwinUpdate/SystemDelta.swift` | The system image delta (`TDLT`): reader and writer. |
+| `Sources/TarwinUpdate/TrainInstall.swift` | §29.1: verify, apply to the inactive slot, arm. |
+| `Sources/TarwinUpdate/UpdatePath.swift` | Choice between live activation, soft reboot and full reboot. |
+| `Sources/TarwinUpdate/LiveActivation.swift` | §29.2: snapshot table and activation without reboot. |
+| `Sources/TarwinUpdate/SoftReboot.swift` | §29.3: the soft-reboot sequence and its boot information block. |
+| `Sources/TarwinUpdate/Digest.swift` | SHA-256 and the 256-bit digest value. |
+| `Sources/tarwin-update-bench` | Benchmarks; costs are printed per unit at two sizes. |
+
+Integration points with other kernel packages are the protocols in
+`TrainInstall.swift`, `LiveActivation.swift` and `SoftReboot.swift`.
+`SoftRebootPlatform.extendPCR12` is satisfied by TarwinBoot's
+`measureSoftRebootBootSet`; slot state uses TarwinBoot's `ProtectedSlotStore`.
+Choices where the specification is silent are in [`decisions.md`](decisions.md).
+
+```
+nice -n 10 swift test -j 2 --filter TarwinUpdateTests
+nice -n 10 swift run -j 2 -c release tarwin-update-bench
+```
+
+The library also compiles freestanding for the three reference ISAs with the
+flags of `../conformance/check-embedded.sh` (Embedded Swift, `-no-allocations`),
+after `KCore` and `TarwinBoot`.

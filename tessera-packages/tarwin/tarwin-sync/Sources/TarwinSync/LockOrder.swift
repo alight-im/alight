@@ -1,0 +1,181 @@
+import Synchronization
+
+/// One cell of the lock-class order matrix. Nonzero once "outer may be held
+/// while nested is taken" has been validated and recorded.
+public struct LockOrderEdge: ~Copyable {
+  fileprivate let known = Atomic<UInt8>(0)
+  public init() {}
+}
+
+public enum LockOrderEntry: Equatable, Sendable {
+  case entered
+  /// Taking `acquiring` while `held` is the innermost held class would close a
+  /// cycle: an earlier acquisition order already put `acquiring` before
+  /// `held`. Nothing was recorded. Both values feed the panic record.
+  case cycle(held: Int, acquiring: Int)
+  /// The context already holds as many classes as its stack was sized for.
+  case depthExceeded
+  /// Context or class outside the configured range.
+  case invalid
+}
+
+/// Debug lock-order validation (Tarwin §15.1). Edges are outer lock class ->
+/// nested lock class. Acquisition is atomic with validation: a cycle is not
+/// recorded and the caller panics before entering the lock. Release is
+/// required in exact reverse nesting order, the safest interpretation left
+/// open by the spec. Taking a class that the context already holds is a cycle
+/// of length one and is refused like any other.
+///
+/// A context is whatever can hold locks on its own: a thread, or a CPU's
+/// interrupt level. Only the code running in a context enters and exits for
+/// it, so each context's held stack is private memory and needs no lock.
+///
+/// An acquisition whose order is already recorded reads one matrix cell and
+/// touches the context's own stack; it takes no lock and its cost does not
+/// depend on how many classes or contexts exist. Only the first time a pair
+/// of classes nests does the validator take its gate and search the graph, and
+/// there are at most `classCount * classCount` such first times in the life
+/// of an image.
+public struct LockOrderValidator: ~Copyable, @unchecked Sendable {
+  private let gate = KernelSpinLock()
+  private let edges: UnsafeMutableBufferPointer<LockOrderEdge>
+  // First half: breadth-first queue. Second half: visited marks. Gate-held.
+  private let search: UnsafeMutableBufferPointer<UInt16>
+  private let depths: UnsafeMutableBufferPointer<UInt16>
+  private let stacks: UnsafeMutableBufferPointer<UInt16>
+  public let classCount: Int
+  public let contextCount: Int
+  public let depthLimit: Int
+
+  /// All storage is the caller's and must outlive the validator. `edges`
+  /// holds `classCount * classCount` freshly initialized cells, `search`
+  /// `2 * classCount` words, `depths` one word per context and `stacks`
+  /// `depthLimit` words per context.
+  public init?(
+    edges: UnsafeMutableBufferPointer<LockOrderEdge>,
+    search: UnsafeMutableBufferPointer<UInt16>,
+    depths: UnsafeMutableBufferPointer<UInt16>,
+    stacks: UnsafeMutableBufferPointer<UInt16>,
+    classCount: Int,
+    contextCount: Int,
+    depthLimit: Int
+  ) {
+    let words = Int(UInt16.max)
+    guard (1...words).contains(classCount), contextCount >= 1,
+      (1...words).contains(depthLimit),
+      edges.count == classCount * classCount,
+      search.count == 2 * classCount,
+      depths.count == contextCount,
+      contextCount <= Int.max / depthLimit,
+      stacks.count == contextCount * depthLimit
+    else { return nil }
+    for i in depths.indices { depths[i] = 0 }
+    self.edges = edges
+    self.search = search
+    self.depths = depths
+    self.stacks = stacks
+    self.classCount = classCount
+    self.contextCount = contextCount
+    self.depthLimit = depthLimit
+  }
+
+  private func known(_ outer: Int, _ nested: Int) -> Bool {
+    edges[outer &* classCount &+ nested].known.load(ordering: .acquiring) != 0
+  }
+
+  // Gate held. Breadth-first over recorded edges; the queue and marks are the
+  // caller's storage, so validation never allocates inside a lock path.
+  private func reaches(_ from: Int, _ to: Int) -> Bool {
+    if from == to { return true }
+    for i in classCount..<(2 &* classCount) { search[i] = 0 }
+    var head = 0
+    var tail = 1
+    search[0] = UInt16(truncatingIfNeeded: from)
+    search[classCount &+ from] = 1
+    while head < tail {
+      let current = Int(search[head])
+      head &+= 1
+      let row = current &* classCount
+      for next in 0..<classCount
+      where edges[row &+ next].known.load(ordering: .relaxed) != 0
+        && search[classCount &+ next] == 0
+      {
+        if next == to { return true }
+        search[classCount &+ next] = 1
+        search[tail] = UInt16(truncatingIfNeeded: next)
+        tail &+= 1
+      }
+    }
+    return false
+  }
+
+  public borrowing func enter(context: Int, class lockClass: Int) -> LockOrderEntry {
+    guard context >= 0, context < contextCount, lockClass >= 0, lockClass < classCount else {
+      return .invalid
+    }
+    let depth = Int(depths[context])
+    guard depth < depthLimit else { return .depthExceeded }
+    let base = context &* depthLimit
+    if depth != 0 {
+      let outer = Int(stacks[base &+ depth &- 1])
+      if !known(outer, lockClass) {
+        gate.lock()
+        // Another context may have recorded the same edge meanwhile; the
+        // search then finds no path back and the store is idempotent.
+        if reaches(lockClass, outer) {
+          gate.unlock()
+          return .cycle(held: outer, acquiring: lockClass)
+        }
+        edges[outer &* classCount &+ lockClass].known.store(1, ordering: .releasing)
+        gate.unlock()
+      }
+    }
+    stacks[base &+ depth] = UInt16(truncatingIfNeeded: lockClass)
+    depths[context] = UInt16(truncatingIfNeeded: depth &+ 1)
+    return .entered
+  }
+
+  /// False when `lockClass` is not the context's innermost held class.
+  public borrowing func exit(context: Int, class lockClass: Int) -> Bool {
+    guard context >= 0, context < contextCount, lockClass >= 0, lockClass < classCount else {
+      return false
+    }
+    let depth = Int(depths[context])
+    guard depth != 0, Int(stacks[context &* depthLimit &+ depth &- 1]) == lockClass else {
+      return false
+    }
+    depths[context] = UInt16(truncatingIfNeeded: depth &- 1)
+    return true
+  }
+
+  /// Number of classes the context holds. Called from that context.
+  public borrowing func heldDepth(context: Int) -> Int? {
+    guard context >= 0, context < contextCount else { return nil }
+    return Int(depths[context])
+  }
+
+  /// Whether `nested` has been taken directly inside `outer` by any context.
+  public borrowing func hasEdge(outer: Int, nested: Int) -> Bool {
+    guard outer >= 0, outer < classCount, nested >= 0, nested < classCount else { return false }
+    return known(outer, nested)
+  }
+
+  /// Debug-image acquisition entry. Lock-order violation is a kernel bug, so
+  /// the image panics rather than entering a cycle-forming critical section.
+  /// `report` receives the held and acquiring classes of a cycle so the
+  /// composition can write the `TARWIN-P0004` panic record before the trap.
+  public borrowing func enterOrPanic(
+    context: Int, class lockClass: Int, report: (_ held: Int, _ acquiring: Int) -> Void = { _, _ in }
+  ) {
+    switch enter(context: context, class: lockClass) {
+    case .entered: return
+    case .cycle(let held, let acquiring): report(held, acquiring)
+    case .depthExceeded, .invalid: break
+    }
+    // Interpolating the diagnostic here would instantiate the allocating
+    // String runtime in a no-allocation kernel image. The panic report can
+    // recover the trap site; the normative identifier is
+    // `TarwinSyncDiagnostic.lockOrderCycle`.
+    preconditionFailure()
+  }
+}
