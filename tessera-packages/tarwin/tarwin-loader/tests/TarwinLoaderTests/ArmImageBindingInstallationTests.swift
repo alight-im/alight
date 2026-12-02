@@ -21,9 +21,9 @@ private struct ArmProvider: CPUFeatureByteProvider {
   }
 }
 
-private func armRecords() -> [UInt8] {
+private func armRecords(gpuEntryCount: UInt32 = 0) -> [UInt8] {
   let tables: [[UInt8]] = [
-    [], armLE(8, 8) + armLE(0x1234_5678, 4), [], [], [], [], armLE(0, 4),
+    [], armLE(8, 8) + armLE(0x1234_5678, 4), [], [], [], [], armLE(UInt64(gpuEntryCount), 4),
     armLE(96, 8) + armText("feature"),
   ]
   let counts: [UInt32] = [0, 1, 0, 0, 0, 0, 1, 1]
@@ -63,7 +63,7 @@ private func armWord(_ memory: [UInt8], _ at: Int) -> UInt64 {
 final class ArmImageBindingInstallationTests: XCTestCase {
   private func run(
     memory: inout [UInt8], provider: inout ArmProvider,
-    install: Bool = false, fileOverride: [UInt8]? = nil,
+    install: Bool = false, gpuEntryCount: UInt32 = 0, fileOverride: [UInt8]? = nil,
     overlapExceptionScratchWithMemory: Bool = false,
     shortProtectionOutput: Bool = false,
     placementOverride: ImagePlacementReservation? = nil,
@@ -72,7 +72,7 @@ final class ArmImageBindingInstallationTests: XCTestCase {
     expectedProtectionOutput: [UInt8] = [11, 9]
   ) -> Bool {
     let file = fileOverride ?? armFile()
-    let section = armRecords()
+    let section = armRecords(gpuEntryCount: gpuEntryCount)
     let notes = profileRange.map {
       ImageNotes(
         buildID: nil, signature: nil, buildIDRecord: nil, signatureRecord: nil,
@@ -149,6 +149,7 @@ final class ArmImageBindingInstallationTests: XCTestCase {
                                 && registration.systemCallRange == expectedRange
                                 && registration.initializers.count == 0
                                 && registration.initializers.context == .processMainThread
+                                && registration.gpuEntryCount == gpuEntryCount
                             }
                           }
                         }
@@ -258,6 +259,14 @@ final class ArmImageBindingInstallationTests: XCTestCase {
       memory: &memory, provider: &provider, install: true, fileOverride: installableArmFile(),
       shortProtectionOutput: true))
     XCTAssertEqual(memory, [UInt8](repeating: 0xcc, count: 32_768))
+  }
+
+  func testFullArmInstallationReturnsGPUEntryCountForRuntimeRegistration() {
+    var memory = [UInt8](repeating: 0xcc, count: 32_768)
+    var provider = ArmProvider()
+    XCTAssertTrue(run(
+      memory: &memory, provider: &provider, install: true, gpuEntryCount: 3,
+      fileOverride: installableArmFile()))
   }
 
   func testFailedFullArmInstallationLeavesOnlyStagedBytes() {

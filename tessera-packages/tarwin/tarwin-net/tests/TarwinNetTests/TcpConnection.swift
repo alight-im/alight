@@ -263,6 +263,21 @@ final class TcpConnectionTests: XCTestCase {
     XCTAssertEqual(payloads, [[1, 2, 3], [4, 5, 6]])
   }
 
+  func testBufferedBatchDrainsOnceAcrossVectorBoundaries() {
+    var c = smallSegmentConnection()
+    var payloads: [[UInt8]] = []
+    func emit(_ bytes: [UInt8]) -> Bool {
+      guard let segment = tcpSegment(bytes) else { return false }
+      if !segment.payload.isEmpty { payloads.append(Array(segment.payload)) }
+      return true
+    }
+    XCTAssertEqual(c.writeBuffered([1, 2, 3][...], at: 2, drain: false, emit: emit), 3)
+    XCTAssertEqual(c.writeBuffered([4, 5, 6][...], at: 2, drain: false, emit: emit), 3)
+    XCTAssertTrue(payloads.isEmpty)
+    XCTAssertTrue(c.pump(at: 2, emit: emit))
+    XCTAssertEqual(payloads, [[1, 2, 3, 4, 5, 6]])
+  }
+
   func testNagleStillEmitsWholeEffectiveMssSegments() {
     var c = smallSegmentConnection()
     var emitted = 0

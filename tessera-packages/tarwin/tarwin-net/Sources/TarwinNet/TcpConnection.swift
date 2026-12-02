@@ -223,6 +223,21 @@ public struct TcpConnection: ~Copyable {
     expires: UInt64 = 0
   /// A previously attempted ACK was rejected by the egress queue.
   private var ackRetryPending = false
+  /// RFC 1122 delayed-acknowledgement state. `delayedAcknowledgementDelay`
+  /// is composition policy in nanoseconds: zero is the mechanism's immediate-
+  /// ACK compatibility mode, while the worker composition installs a positive
+  /// delay below RFC 1122's 500 ms ceiling. `ackNotBefore` is the deadline for
+  /// a lone in-order segment; `delayedAckSegments` counts contiguous payload
+  /// segments since the last acknowledgment so the second one is never delayed.
+  private var delayedAcknowledgementDelayValue: UInt64 = 0
+  var delayedAcknowledgementDelay: UInt64 {
+    get { delayedAcknowledgementDelayValue }
+    // RFC 1122's ceiling is strict: below 500 ms, never at it.
+    set { delayedAcknowledgementDelayValue = min(newValue, 499_999_999) }
+  }
+  private var delayedAckPending = false
+  private var ackNotBefore: UInt64?
+  private var delayedAckSegments = 0
   private var rto: UInt64 = 1_000_000_000, srtt: UInt64?, rttvar: UInt64 = 0
   private var deferred: DeferredSend?, persist: PersistTimer?
   /// The last output-drain publication attempt reached egress and was refused.
@@ -636,6 +651,42 @@ public struct TcpConnection: ~Copyable {
       && deferred == nil && flights.isEmpty && !retransmitNeeded && peerWindow == 0 && outputLimit > 0
       && sendBufferRemaining > 0
   }
+  private mutating func clearDelayedAck() {
+    delayedAckPending = false
+    ackNotBefore = nil
+    delayedAckSegments = 0
+  }
+
+  /// An event that protocol correctness requires be acknowledged now:
+  /// loss evidence, a window update, FIN, a challenge response, or control
+  /// state. Immediate acknowledgment also cancels any lone-segment delay.
+  private mutating func acknowledgeImmediately() {
+    ackPending = true
+    clearDelayedAck()
+  }
+
+  /// One contiguous payload segment under RFC 1122's delayed-ACK rule. The
+  /// first segment may wait for the composition's bounded delay; the second
+  /// contiguous segment must be acknowledged without waiting longer. Small
+  /// segments count too — that is stricter than the full-segment minimum and
+  /// keeps interactive streams from depending on sender sizing.
+  private mutating func acknowledgeDelayedSegment(at now: UInt64) {
+    ackPending = true
+    guard delayedAcknowledgementDelay > 0 else {
+      clearDelayedAck()
+      return
+    }
+    delayedAckPending = true
+    delayedAckSegments += 1
+    if delayedAckSegments >= 2 {
+      // The second segment is due now, but it remains a delayed-ACK
+      // obligation so a data reply can still piggyback and cancel it.
+      ackNotBefore = nil
+    } else if ackNotBefore == nil {
+      ackNotBefore = tcpLater(now, delayedAcknowledgementDelay)
+    }
+  }
+
   /// The earliest time at which pump() can produce new work, for the
   /// composition runtime's timer registry. Deliberately conservative: a
   /// spurious early wakeup costs one idempotent pump, a missed deadline
@@ -649,6 +700,7 @@ public struct TcpConnection: ~Copyable {
       if best == nil || t < best! { best = t }
     }
     if state == .timeWait { consider(expires) }
+    if ackPending, let due = ackNotBefore { consider(due) }
     if ackPending && ackRetryPending { consider(clock) }
     if mpJoinRejectPending || multipathProtocolResetPending { consider(clock) }
     if joinReplyPending { consider(clock) }
@@ -707,6 +759,7 @@ public struct TcpConnection: ~Copyable {
     persist = nil
     ackPending = false
     ackRetryPending = false
+    clearDelayedAck()
     mpJoinRejectPending = false
     multipathProtocolResetPending = false
     joinConfirmation = .inactive
@@ -1821,7 +1874,18 @@ public struct TcpConnection: ~Copyable {
       mpInfiniteSend = .signaled(
         dsn: dsn, subflowSequence: subflowSequence, carrierEnd: end)
     }
-    if flags & 16 != 0 { lastAckSent = rx.acknowledgement.next }
+    if flags & 16 != 0 {
+      lastAckSent = rx.acknowledgement.next
+      // Any successfully emitted ACK-carrying segment discharges a delayed
+      // TCP acknowledgment by piggybacking it. This deliberately applies
+      // only to the delayed state: special immediate control obligations
+      // remain owned by their callers.
+      if delayedAckPending {
+        ackPending = false
+        ackRetryPending = false
+        clearDelayedAck()
+      }
+    }
     // RFC 9768 §3.2.2.1: the handshake encoding is owed once, on the first
     // pure ACK of the SYN/ACK. Later segments carry the live counter.
     if handshakeAcePending, flags & 0x3f == 16, bytes.isEmpty { handshakeAcePending = false }
@@ -1855,7 +1919,10 @@ public struct TcpConnection: ~Copyable {
     }
     next = next &+ UInt32(bytes.count + (flags & 3 != 0 ? 1 : 0))
     ackPending = firstCapable
-    if !ackPending { ackRetryPending = false }
+    if !ackPending {
+      ackRetryPending = false
+      clearDelayedAck()
+    }
     return true
   }
   public mutating func connect(at now: UInt64, emit: ([UInt8]) -> Bool) -> Bool {
@@ -1929,6 +1996,7 @@ public struct TcpConnection: ~Copyable {
     // an ordinary data segment.
     ackPending = false
     ackRetryPending = false
+    clearDelayedAck()
     return true
   }
 
@@ -1966,7 +2034,7 @@ public struct TcpConnection: ~Copyable {
   /// is deliberately separate from `write`, whose exact one-shot emission
   /// contract MPTCP uses to preserve DSS mapping boundaries.
   public mutating func writeBuffered(
-    _ bytes: ArraySlice<UInt8>, at now: UInt64, emit: ([UInt8]) -> Bool
+    _ bytes: ArraySlice<UInt8>, at now: UInt64, drain: Bool = true, emit: ([UInt8]) -> Bool
   ) -> Int {
     // Session subflows assign DSS mappings to the exact sequence span a
     // one-shot write publishes. They must never mix with arbitrarily
@@ -1981,7 +2049,7 @@ public struct TcpConnection: ~Copyable {
     let n = min(bytes.count, outputRoom)
     guard n > 0 else { return 0 }
     enqueueOutput(bytes.prefix(n), flags: 0, at: now)
-    _ = drainOutput(at: now, emit: emit)
+    if drain { _ = drainOutput(at: now, emit: emit) }
     return n
   }
 
@@ -2021,14 +2089,14 @@ public struct TcpConnection: ~Copyable {
     }
   }
   private mutating func discardShutInput() {
-    if rx.read(upTo: rx.readable, copy: { _ in true }) > 0 { ackPending = true }
+    if rx.read(upTo: rx.readable, copy: { _ in true }) > 0 { acknowledgeImmediately() }
     fastOpenReceiveRemaining = 0
   }
   public mutating func read(upTo: Int, copy: (ArraySlice<UInt8>) -> Bool) -> Int {
     guard state != .reset, state != .timedOut else { return 0 }
     let n = rx.read(upTo: upTo, copy: copy)
     fastOpenReceiveRemaining = max(0, fastOpenReceiveRemaining - n)
-    if n > 0 && !rx.acknowledgement.finished { ackPending = true }
+    if n > 0 && !rx.acknowledgement.finished { acknowledgeImmediately() }
     bytesReceived += UInt64(n)
     return n
   }
@@ -2237,7 +2305,7 @@ public struct TcpConnection: ~Copyable {
       armPassiveMultipath()
       if mpJoinPassive?.outcome == .joined {
         joinReplyPending = true
-        ackPending = true
+        acknowledgeImmediately()
       }
     }
     let rc = rx.acknowledgement
@@ -2248,14 +2316,14 @@ public struct TcpConnection: ~Copyable {
       // is silently discarded. PAWS rejects are ACKed without moving state.
       guard let timestamp = p.options.timestamp else { return true }
       if delta(timestamp, last) < 0, now - recentAt < 2_073_600_000_000_000 {
-        ackPending = true
+        acknowledgeImmediately()
         return true
       }
     }
     if state == .timeWait {
       if p.flags & 0x17 == 17, p.sequence &+ UInt32(len) == rc.next {
         timeWait(now)
-        ackPending = true
+        acknowledgeImmediately()
       }
       return true
     }
@@ -2264,7 +2332,7 @@ public struct TcpConnection: ~Copyable {
       ? offset == 0 || (offset > 0 && offset < Int(rc.window))
       : rc.window > 0 && offset < Int(rc.window) && offset + len > 0
     if !acceptable {
-      if p.flags & 4 == 0 { ackPending = true }
+      if p.flags & 4 == 0 { acknowledgeImmediately() }
       return true
     }
     if p.flags & 4 != 0 {
@@ -2282,12 +2350,12 @@ public struct TcpConnection: ~Copyable {
         }
         abort()
       } else {
-        ackPending = true
+        acknowledgeImmediately()
       }
       return true
     }
     if p.flags & 2 != 0 {
-      ackPending = true
+      acknowledgeImmediately()
       return true
     }
     // URG is not masked: in-stream composition semantics (RFC 9293 urgent
@@ -2305,7 +2373,7 @@ public struct TcpConnection: ~Copyable {
     }
     let advance = delta(p.ack, una)
     if advance > Int(unacknowledged) || advance < -maxPeerWindow {
-      ackPending = true
+      acknowledgeImmediately()
       return true
     }
     if let probe = accEcnProbeDataRange, delta(p.ack, probe.end) >= 0 {
@@ -2333,7 +2401,7 @@ public struct TcpConnection: ~Copyable {
       joinConfirmation = .confirmed
       // Composition must attach the subflow before consuming session data.
       if len > 0 {
-        ackPending = true
+        acknowledgeImmediately()
         return true
       }
     }
@@ -2341,7 +2409,7 @@ public struct TcpConnection: ~Copyable {
       responder.verifiesAck(p.options.multipath.first(where: { $0.subtype == 1 })?.body)
     {
       joinReplyPending = true
-      ackPending = true
+      acknowledgeImmediately()
     }
     if advance >= 0, delta(p.sequence, wl1) > 0 || (p.sequence == wl1 && delta(p.ack, wl2) >= 0) {
       peerWindow = Int(p.window) << sendShift
@@ -2362,7 +2430,7 @@ public struct TcpConnection: ~Copyable {
     // sequence truth. Finite mappings stay poisoned inside inputDss.
     inputDss(p)
     if multipathProtocolResetPending { return true }
-    if mpSegmentRejected { ackPending = true; return true }
+    if mpSegmentRejected { acknowledgeImmediately(); return true }
     // Fallback detection facts (RFC 8684 §3.7): an acknowledgment of new
     // data that carried no DSS is evidence of a middlebox stripping
     // options — but only the session composition can judge, so the facts
@@ -2548,6 +2616,7 @@ public struct TcpConnection: ~Copyable {
     }
     updatePersist(now)
     if len > 0 {
+      let receiveNextBefore = rx.acknowledgement.next
       if !mpChecksumFailed {
         _ = rx.receive(p) { _ in true }
         completeSpanningInbound()
@@ -2555,7 +2624,17 @@ public struct TcpConnection: ~Copyable {
           before: infiniteReceiveBefore, finishedBefore: infiniteFinishedBefore)
         if readShut { discardShutInput() }
       }
-      ackPending = true
+      let advancedReceiveEdge = delta(rx.acknowledgement.next, receiveNextBefore) > 0
+      if rx.acknowledgement.finished || p.flags & 1 != 0 || offset != 0 || mpChecksumFailed
+        || (!p.payload.isEmpty && !advancedReceiveEdge)
+      {
+        // Holes, FIN/control input, checksum failure and in-order duplicates
+        // are feedback the sender uses immediately; none may wait behind the
+        // delayed-ACK timer.
+        acknowledgeImmediately()
+      } else if !p.payload.isEmpty {
+        acknowledgeDelayedSegment(at: now)
+      }
       if rx.acknowledgement.finished {
         if state == .established {
           state = .closeWait
@@ -3139,12 +3218,14 @@ public struct TcpConnection: ~Copyable {
     }
     if let r = keepaliveProbe(at: now, emit: emit) { return r }
     guard ackPending else { return false }
+    if delayedAckPending, let due = ackNotBefore, now < due { return false }
     guard publish(next, 16, [], emit) else {
       ackRetryPending = true
       return false
     }
     ackPending = false
     ackRetryPending = false
+    clearDelayedAck()
     return true
   }
   /// Reentered when a scheduled fast retransmit finds nothing outstanding.
@@ -3173,8 +3254,15 @@ public struct TcpConnection: ~Copyable {
     return true
   }
   private mutating func pumpTail(at now: UInt64, emit: ([UInt8]) -> Bool) -> Bool {
-    guard ackPending, publish(next, 16, [], emit) else { return false }
+    guard ackPending else { return false }
+    if delayedAckPending, let due = ackNotBefore, now < due { return false }
+    guard publish(next, 16, [], emit) else {
+      ackRetryPending = true
+      return false
+    }
     ackPending = false
+    ackRetryPending = false
+    clearDelayedAck()
     return true
   }
 }

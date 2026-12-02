@@ -1480,8 +1480,10 @@ final class ProviderTests: XCTestCase {
       var memory = [UInt8](repeating: 0, count: 0xF000)
       var faultReads = false
       var preflightOutcome: ProcessLaunchOutcome? = nil
+      var failingJob: UInt64?
+      var jobPreflightOutcome: ProcessLaunchOutcome = .accessDenied
       var outcome: ProcessLaunchOutcome = .submitted
-      var preflights: [(UInt64, UInt64)] = []
+      var preflights: [(UInt64, UInt64, UInt64)] = []
       var launches: [(UInt64, String, UInt64, UInt64, UInt32, UInt32, UInt64, UInt64, UInt64, UInt64)] = []
       func readBytes(from address: UInt64, into bytes: UnsafeMutableRawBufferPointer) -> Bool {
         if faultReads { return false }
@@ -1490,7 +1492,8 @@ final class ProviderTests: XCTestCase {
         return true
       }
       func preflight(executable: UInt64, job: UInt64, port: UInt64) -> ProcessLaunchOutcome? {
-        preflights.append((executable, port))
+        preflights.append((executable, job, port))
+        if job == failingJob { return jobPreflightOutcome }
         return preflightOutcome
       }
       func launch(
@@ -1543,7 +1546,8 @@ final class ProviderTests: XCTestCase {
     calls.context.preflightOutcome = nil
     XCTAssertTrue(calls.context.launches.isEmpty)
     XCTAssertEqual(calls.context.preflights.first?.0, 11)
-    XCTAssertEqual(calls.context.preflights.first?.1, 22)
+    XCTAssertEqual(calls.context.preflights.first?.1, 0)
+    XCTAssertEqual(calls.context.preflights.first?.2, 22)
 
     // Options validation: name cap/range, entry cap/range, flags, reserved.
     calls.context.writeOptions(nameCount: 65)
@@ -1579,6 +1583,20 @@ final class ProviderTests: XCTestCase {
     XCTAssertEqual(got.7, 65536)
     XCTAssertEqual(got.8, 22)
     XCTAssertEqual(got.9, 33)
+
+    // The copied job handle is proved before the launch boundary can consume
+    // startup handles. The first preflight cannot know it (job 0 means the
+    // caller's own job); the second must name the exact copied handle.
+    calls.context.failingJob = 55
+    calls.context.jobPreflightOutcome = .accessDenied
+    let launchesBeforeDeniedJob = calls.context.launches.count
+    let preflightsBeforeDeniedJob = calls.context.preflights.count
+    XCTAssertEqual(invoke([11, 0x1000, 22, 33]).code, 4)
+    XCTAssertEqual(calls.context.launches.count, launchesBeforeDeniedJob)
+    XCTAssertEqual(calls.context.preflights.count, preflightsBeforeDeniedJob + 2)
+    XCTAssertEqual(calls.context.preflights[preflightsBeforeDeniedJob].1, 0)
+    XCTAssertEqual(calls.context.preflights[preflightsBeforeDeniedJob + 1].1, 55)
+    calls.context.failingJob = nil
 
     // Outcome mapping for failures the boundary finds after validation.
     for (failure, code) in [(ProcessLaunchOutcome.invalidArgument, UInt32(1)), (.invalidHandle, 2),
