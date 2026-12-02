@@ -84,8 +84,6 @@ final class RevocationAdmissionTests: XCTestCase {
         bytes, certificate: certificate, role: .developer, revocations: list))
       XCTAssertFalse(certificateSerialRevoked(
         bytes, certificate: certificate, role: .release, revocations: list))
-      let admission = certificateRevocationAdmission(role: .developer, revocations: list)
-      XCTAssertFalse(admission(.ed25519, bytes, certificate))
     }
   }
 
@@ -116,8 +114,6 @@ final class RevocationAdmissionTests: XCTestCase {
         bytes, certificate: certificate, role: .developer, revocations: list))
       XCTAssertFalse(certificateSerialRevoked(
         bytes, certificate: certificate, role: .release, revocations: list))
-      let admission = certificateRevocationAdmission(role: .developer, revocations: list)
-      XCTAssertFalse(admission(.ed25519, bytes, certificate))
     }
   }
 

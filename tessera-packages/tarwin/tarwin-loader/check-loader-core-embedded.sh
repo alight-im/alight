@@ -6,7 +6,9 @@
 # runtime slots, dispatch selection, static TLS offsets, CPU feature bytes,
 # segment staging, placement/TLS reservations, page sharing and protection
 # plans, the fixed per-train sharing-cache index, and the BLAKE3 page-in
-# integrity state used before executable publication, certificate-chain
+# integrity state used before executable publication, trap/unwind table
+# validation in caller-owned scratch, complete binding-installation
+# composition, certificate-chain
 # structure/signature obligation validation, canonical revocation-wire
 # enforcement at load, hybrid Ed25519/ML-DSA-65 signature verification,
 # the sealed initializer invocation plan, eager dependency ordering, and
@@ -33,6 +35,7 @@ for target in aarch64-none-none-elf x86_64-unknown-none-elf riscv64-none-none-ea
         "$root/../tarwin-security/Sources/TarwinSecurity/CodeImage.swift" \
         "$root/../tarwin-security/Sources/TarwinSecurity/Trust.swift" \
         "$root/../tarwin-security/Sources/TarwinSecurity/RevocationWire.swift" \
+        "$root/../tarwin-security/Sources/TarwinSecurity/Revocation.swift" \
         "$root/../tarwin-security/Sources/TarwinSecurity/SHA512.swift" \
         "$root/../tarwin-security/Sources/TarwinSecurity/SHAKE.swift" \
         "$root/../tarwin-security/Sources/TarwinSecurity/MLDSA65.swift" \
@@ -52,6 +55,7 @@ for target in aarch64-none-none-elf x86_64-unknown-none-elf riscv64-none-none-ea
         "$root/Sources/TarwinLoader/CertificatePurpose.swift" \
         "$root/Sources/TarwinLoader/X509Certificate.swift" \
         "$root/Sources/TarwinLoader/CertificateChain.swift" \
+        "$root/Sources/TarwinLoader/RevocationAdmission.swift" \
         "$root/Sources/TarwinLoader/RevocationAdmissionWire.swift" \
         "$root/Sources/TarwinLoader/HybridSignatureVerification.swift" \
         "$root/Sources/TarwinLoader/CertificateSignatureVerification.swift" \
@@ -64,6 +68,7 @@ for target in aarch64-none-none-elf x86_64-unknown-none-elf riscv64-none-none-ea
         "$root/Sources/TarwinLoader/NativePageIndex.swift" \
         "$root/Sources/TarwinLoader/NativeExecutableSegment.swift" \
         "$root/Sources/TarwinLoader/NativeCodeFaultState.swift" \
+        "$root/Sources/TarwinLoader/ImageExceptionTables.swift" \
         "$root/Sources/TarwinLoader/AuthenticatedRelocations.swift" \
         "$root/Sources/TarwinLoader/ELF64.swift" \
         "$root/Sources/TarwinLoader/ELFSections.swift" \
@@ -93,6 +98,9 @@ for target in aarch64-none-none-elf x86_64-unknown-none-elf riscv64-none-none-ea
         "$root/Sources/TarwinLoader/ImageRelroSealPlan.swift" \
         "$root/Sources/TarwinLoader/ImageFinalProtection.swift" \
         "$root/Sources/TarwinLoader/ImageLoadProtectionPlan.swift" \
+        "$root/Sources/TarwinLoader/ImageLoadRegistration.swift" \
+        "$root/Sources/TarwinLoader/PlainImageBindingInstallation.swift" \
+        "$root/Sources/TarwinLoader/ArmImageBindingInstallation.swift" \
         "$root/Sources/TarwinLoader/TrainAdmission.swift" \
         "$root/Sources/TarwinLoader/BaselineFeatureSet.swift" \
         "$root/Sources/TarwinLoader/SVecAdmission.swift" \

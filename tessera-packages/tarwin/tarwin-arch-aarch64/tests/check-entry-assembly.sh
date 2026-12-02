@@ -25,6 +25,13 @@ for symbol in \
   tarwin_aarch64_sve_vector_length \
   tarwin_aarch64_sve_save \
   tarwin_aarch64_sve_restore \
+  tarwin_aarch64_sme_svcr_read \
+  tarwin_aarch64_sme_svcr_write \
+  tarwin_aarch64_streaming_sve_vector_length \
+  tarwin_aarch64_streaming_sve_save \
+  tarwin_aarch64_streaming_sve_restore \
+  tarwin_aarch64_sme_za_save \
+  tarwin_aarch64_sme_za_restore \
   tarwin_aarch64_install_exception_vectors \
   tarwin_aarch64_eret_frame \
   tarwin_aarch64_vectors \

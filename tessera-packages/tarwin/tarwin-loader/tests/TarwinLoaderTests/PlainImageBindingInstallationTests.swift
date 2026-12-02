@@ -89,6 +89,7 @@ final class PlainImageBindingInstallationTests: XCTestCase {
     memory: inout [UInt8], machine: UInt16 = ElfMachine.x64,
     provider: inout CompositionProvider,
     overlapRollbackWithMemory: Bool = false,
+    overlapExceptionScratchWithMemory: Bool = false,
     install: Bool = false,
     fileOverride: [UInt8]? = nil,
     shortProtectionOutput: Bool = false,
@@ -110,6 +111,11 @@ final class PlainImageBindingInstallationTests: XCTestCase {
         var dispatchScratch = [UInt8](repeating: 0, count: 16)
         var featureScratch = [UInt8](repeating: 0, count: 1)
         var rollback = [UInt8](repeating: 0, count: 256)
+        guard let exceptionScratchBytes = imageExceptionFrameScratchByteCount(image, file: fileBytes)
+        else { return false }
+        let exceptionScratch = UnsafeMutableRawBufferPointer.allocate(
+          byteCount: exceptionScratchBytes, alignment: 1)
+        defer { exceptionScratch.deallocate() }
         return imports.withUnsafeBufferPointer { importBuffer in
           runtime.withUnsafeBufferPointer { runtimeBuffer in
             trusted.withUnsafeBytes { trustedBytes in
@@ -150,7 +156,12 @@ final class PlainImageBindingInstallationTests: XCTestCase {
                                 let protection = ImageProtectionPlanBuffers(
                                   sharingPlan: sharingBuffer, relroPlan: relroBuffer,
                                   coverage: coverageBuffer, output: outputBuffer)
-                                guard let placement = placementOverride ?? testImagePlacement(
+                                let effectiveExceptionScratch = overlapExceptionScratchWithMemory
+                                ? UnsafeMutableRawBufferPointer(
+                                  start: memoryBytes.baseAddress,
+                                  count: min(exceptionScratchBytes, memoryBytes.count))
+                                : exceptionScratch
+                              guard let placement = placementOverride ?? testImagePlacement(
                                   machine: machine, span: memoryBytes.count, alignment: 4096),
                                   let registration = installPlainImageWithBindings(
                                     image, directory: directory, file: fileBytes, section: sectionBytes,
@@ -159,6 +170,7 @@ final class PlainImageBindingInstallationTests: XCTestCase {
                                     trustedFeatures: trustedBytes, tls: reservation,
                                     initializerContext: .loadingThread,
                                     dispatchScratch: dispatchBytes, featureScratch: featureBytes,
+                                    exceptionScratch: effectiveExceptionScratch,
                                     rollback: rollbackBytes, protection: protection, provider: &provider)
                                 else { return false }
                                 XCTAssertEqual(Array(outputBuffer), [11, 9])
@@ -279,6 +291,15 @@ final class PlainImageBindingInstallationTests: XCTestCase {
     XCTAssertFalse(run(
       memory: &memory, provider: &provider, install: true, fileOverride: installableFile(),
       placementOverride: badPlacement))
+    XCTAssertEqual(memory, [UInt8](repeating: 0xcc, count: 8192))
+  }
+
+  func testAliasedExceptionScratchFailsBeforeStaging() {
+    var memory = [UInt8](repeating: 0xcc, count: 8192)
+    var provider = CompositionProvider()
+    XCTAssertFalse(run(
+      memory: &memory, provider: &provider, overlapExceptionScratchWithMemory: true,
+      install: true, fileOverride: installableFile()))
     XCTAssertEqual(memory, [UInt8](repeating: 0xcc, count: 8192))
   }
 

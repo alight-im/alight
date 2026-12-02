@@ -64,6 +64,7 @@ final class ArmImageBindingInstallationTests: XCTestCase {
   private func run(
     memory: inout [UInt8], provider: inout ArmProvider,
     install: Bool = false, fileOverride: [UInt8]? = nil,
+    overlapExceptionScratchWithMemory: Bool = false,
     shortProtectionOutput: Bool = false,
     placementOverride: ImagePlacementReservation? = nil
   ) -> Bool {
@@ -82,6 +83,11 @@ final class ArmImageBindingInstallationTests: XCTestCase {
         let trusted = armLE(0, 2)
         var scratch = [UInt8](repeating: 0, count: 9)
         var rollback = [UInt8](repeating: 0, count: 256)
+        guard let exceptionScratchBytes = imageExceptionFrameScratchByteCount(image, file: fileBytes)
+        else { return false }
+        let exceptionScratch = UnsafeMutableRawBufferPointer.allocate(
+          byteCount: exceptionScratchBytes, alignment: 1)
+        defer { exceptionScratch.deallocate() }
         var signer = ArmSigner()
         return imports.withUnsafeBufferPointer { importBuffer in
           runtime.withUnsafeBufferPointer { runtimeBuffer in
@@ -108,6 +114,11 @@ final class ArmImageBindingInstallationTests: XCTestCase {
                               let protection = ImageProtectionPlanBuffers(
                                 sharingPlan: sharingBuffer, relroPlan: relroBuffer,
                                 coverage: coverageBuffer, output: outputBuffer)
+                              let effectiveExceptionScratch = overlapExceptionScratchWithMemory
+                                ? UnsafeMutableRawBufferPointer(
+                                  start: memoryBytes.baseAddress,
+                                  count: min(exceptionScratchBytes, memoryBytes.count))
+                                : exceptionScratch
                               guard let placement = placementOverride ?? testImagePlacement(
                                 machine: ElfMachine.aarch64, span: memoryBytes.count, alignment: 16_384),
                                 let registration = installArmImageWithBindings(
@@ -116,7 +127,8 @@ final class ArmImageBindingInstallationTests: XCTestCase {
                                   importAddresses: importBuffer, runtimeBindings: runtimeBuffer,
                                   trustedFeatures: trustedBytes, tls: reservation,
                                   initializerContext: .processMainThread,
-                                  scratch: scratchBytes, rollback: rollbackBytes,
+                                  scratch: scratchBytes, exceptionScratch: effectiveExceptionScratch,
+                                  rollback: rollbackBytes,
                                   protection: protection, signer: &signer, provider: &provider)
                               else { return false }
                               XCTAssertEqual(Array(outputBuffer), [11, 9])
@@ -214,6 +226,15 @@ final class ArmImageBindingInstallationTests: XCTestCase {
     XCTAssertFalse(run(
       memory: &memory, provider: &provider, install: true, fileOverride: installableArmFile(),
       placementOverride: badPlacement))
+    XCTAssertEqual(memory, [UInt8](repeating: 0xcc, count: 32_768))
+  }
+
+  func testAliasedExceptionScratchFailsBeforeStaging() {
+    var memory = [UInt8](repeating: 0xcc, count: 32_768)
+    var provider = ArmProvider()
+    XCTAssertFalse(run(
+      memory: &memory, provider: &provider, install: true,
+      overlapExceptionScratchWithMemory: true))
     XCTAssertEqual(memory, [UInt8](repeating: 0xcc, count: 32_768))
   }
 
