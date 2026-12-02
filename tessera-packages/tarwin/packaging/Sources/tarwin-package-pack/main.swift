@@ -1,5 +1,6 @@
 import Foundation
 import Tarboot
+import TarwinImage
 import TarwinPackaging
 import TarwinUpdate
 import TarwinUpdateAuthority
@@ -16,6 +17,12 @@ let usageText = """
          tarwin-package-pack extract --package <archive> --directory <directory>
          tarwin-package-pack metadata --package <archive> --output <metadata>
          tarwin-package-pack metacheck --package <archive> --metadata <metadata>
+         tarwin-package-pack catalog --output <catalog>
+           --release-prefix <path> --metadata <trm>
+           [--release-prefix <path> --metadata <trm>]...
+         tarwin-package-pack catalogcheck --catalog <catalog>
+           --release-prefix <path> --metadata <trm>
+           [--release-prefix <path> --metadata <trm>]...
          tarwin-package-pack validate --package <archive>
            (--release-root <der> | --platform-root <der>)...
            --boot-driver <member>...
@@ -130,13 +137,16 @@ func printContents(_ contents: TrainPackageContents) {
   print("objects \(contents.entries.count)")
 }
 
-func printMetadata(_ metadata: TrainReleaseMetadata) {
-  let architecture: String
-  switch metadata.kernelArchitecture {
-  case .aarch64: architecture = "aarch64"
-  case .x64: architecture = "x64"
-  case .rv64: architecture = "rv64"
+func architectureName(_ architecture: KernelImageArchitecture) -> String {
+  switch architecture {
+  case .aarch64: return "aarch64"
+  case .x64: return "x64"
+  case .rv64: return "rv64"
   }
+}
+
+func printMetadata(_ metadata: TrainReleaseMetadata) {
+  let architecture = architectureName(metadata.kernelArchitecture)
   print("train \(metadata.train.year).\(metadata.train.month).\(metadata.train.week)")
   print("system root \(hex(metadata.systemRoot))")
   print("security version \(metadata.securityVersion)")
@@ -158,6 +168,7 @@ guard let mode = arguments.first,
     "mediacheck", "bootmedia", "bootmediacheck", "bootimage", "bootimagecheck",
     "bootdisk", "bootdiskcheck", "release", "releasecheck", "macosarchive",
     "macosarchivecheck", "mirrorstage", "mirrorlayoutcheck", "mirrorcheck",
+    "catalog", "catalogcheck",
   ].contains(mode)
 else { usage() }
 arguments.removeFirst()
@@ -167,6 +178,9 @@ var output: String?
 var package: String?
 var directory: String?
 var metadataPath: String?
+var catalogPath: String?
+var catalogSourcesInput: [(prefix: String, metadataPath: String)] = []
+var pendingCatalogPrefix: String?
 var mediaPath: String?
 var imagePath: String?
 var releasePath: String?
@@ -192,7 +206,23 @@ while !arguments.isEmpty {
   case "--output": output = value
   case "--package": package = value
   case "--directory": directory = value
-  case "--metadata": metadataPath = value
+  case "--metadata":
+    if mode == "catalog" || mode == "catalogcheck" {
+      guard let prefix = pendingCatalogPrefix else {
+        stop(2, "--metadata needs a preceding --release-prefix")
+      }
+      catalogSourcesInput.append((prefix: prefix, metadataPath: value))
+      pendingCatalogPrefix = nil
+    } else {
+      metadataPath = value
+    }
+  case "--catalog": catalogPath = value
+  case "--release-prefix":
+    guard mode == "catalog" || mode == "catalogcheck" else { stop(2, "unknown option \(name)") }
+    guard pendingCatalogPrefix == nil else {
+      stop(2, "--release-prefix needs its --metadata before another prefix")
+    }
+    pendingCatalogPrefix = value
   case "--media": mediaPath = value
   case "--image": imagePath = value
   case "--release": releasePath = value
@@ -219,6 +249,18 @@ while !arguments.isEmpty {
     guard let floor = Int64(value), floor >= 0 else { stop(2, "--security-floor is not a version") }
     securityFloor = UInt64(floor)
   default: stop(2, "unknown option \(name)")
+  }
+}
+if pendingCatalogPrefix != nil {
+  stop(2, "--release-prefix needs its --metadata")
+}
+
+func catalogSourceArguments() -> [TrainReleaseCatalogSource] {
+  guard !catalogSourcesInput.isEmpty else {
+    stop(2, "at least one --release-prefix/--metadata pair is required")
+  }
+  return catalogSourcesInput.map {
+    TrainReleaseCatalogSource(releasePrefix: $0.prefix, metadataPath: $0.metadataPath)
   }
 }
 
@@ -288,6 +330,16 @@ func printMacOSArchiveReport(_ report: MacOSReleaseArchiveReport) {
   print("macos archive \(report.archiveBytes) bytes")
 }
 
+func printCatalog(_ catalog: TrainReleaseCatalog) {
+  print("catalog entries \(catalog.entries.count)")
+  for entry in catalog.entries {
+    print(
+      "\(entry.releasePrefix)\t\(architectureName(entry.kernelArchitecture))\t"
+        + "\(entry.train.year).\(entry.train.month).\(entry.train.week)\t"
+        + "security \(entry.securityVersion)\tpackage \(hex(entry.packageDigest))")
+  }
+}
+
 do {
   switch mode {
   case "pack":
@@ -312,6 +364,13 @@ do {
   case "metacheck":
     guard let package, let metadataPath else { usage() }
     printMetadata(try checkTrainReleaseMetadata(metadata: metadataPath, package: package))
+  case "catalog":
+    guard let output else { usage() }
+    printCatalog(try emitTrainReleaseCatalog(sources: catalogSourceArguments(), output: output))
+  case "catalogcheck":
+    guard let catalogPath else { usage() }
+    printCatalog(
+      try checkTrainReleaseCatalog(catalog: catalogPath, sources: catalogSourceArguments()))
   case "validate":
     guard let package else { usage() }
     printReport(try validateTrainPackage(path: package, options: validationOptions()))
@@ -414,6 +473,8 @@ do {
 } catch let error as TrainPackageArchiveError {
   stop(1, error.description)
 } catch let error as TrainReleaseMetadataError {
+  stop(1, error.description)
+} catch let error as TrainReleaseCatalogError {
   stop(1, error.description)
 } catch let error as TrainPublicationValidationError {
   stop(1, error.description)
