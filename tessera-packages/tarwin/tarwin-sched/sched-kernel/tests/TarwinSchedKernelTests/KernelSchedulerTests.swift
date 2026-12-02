@@ -32,6 +32,28 @@ final class KernelSchedulerTests: XCTestCase {
   }
 
 
+  /// Section 12.2: a local reclassification still dispatches the caller's own
+  /// heart. The coordinator mutates queue state only; without this local
+  /// dispatch the normal thread below would never run before the result was
+  /// recorded.
+  func testLocalReclassificationDispatchesTheOwningProcessor() {
+    let world = HostWorld(cpus: 1)
+    let ran = Atomic<Bool>(false)
+    let result = Mutex<(SchedulerDeadlineMutationOutcome, Bool)?>(nil)
+    world.boot { world in
+      let scheduler = world.scheduler!
+      XCTAssertTrue(world.spawn(2, qos: SchedClass.normal) { _ in
+        ran.store(true, ordering: .relaxed)
+      })
+      let outcome = scheduler.reclassify(1, qos: SchedClass.background)
+      result.withLock { $0 = (outcome, ran.load(ordering: .relaxed)) }
+      world.done.signal()
+    }
+    XCTAssertTrue(world.finish())
+    XCTAssertEqual(result.withLock { $0 }?.0, .reclassified(cpu: 0))
+    XCTAssertEqual(result.withLock { $0 }?.1, true)
+  }
+
   /// Section 25.8 composed into section 17.2: on a vulnerable physical core,
   /// a second job is not placed on the idle sibling while the first runs,
   /// does not displace it on its own hardware thread, and runs once the
