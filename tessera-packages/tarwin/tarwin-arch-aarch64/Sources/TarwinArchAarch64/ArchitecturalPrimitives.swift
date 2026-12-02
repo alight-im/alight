@@ -101,6 +101,10 @@ import KCore
   @_semantics("tarwin.context.any")
   @_extern(c, "tarwin_aarch64_write_pire0") private func writePIRE0(_ value: UInt64)
   @_semantics("tarwin.context.any")
+  @_extern(c, "tarwin_aarch64_read_por") private func readPOR() -> UInt64
+  @_semantics("tarwin.context.any")
+  @_extern(c, "tarwin_aarch64_write_por") private func writePOR(_ value: UInt64)
+  @_semantics("tarwin.context.any")
   @_extern(c, "tarwin_aarch64_set_pan") private func setPAN()
   @_semantics("tarwin.context.any")
   @_extern(c, "tarwin_aarch64_read_gcscr") private func readGCSCR() -> UInt64
@@ -381,8 +385,9 @@ import KCore
     retireTransitionRoot(lowerRoot, kernelRoot) == 1
   }
 
-  /// TCR2 and permission-indirection registers exist only with the matching
-  /// machine-wide feature evidence decoded into ArmOptionalProcessorFeatures.
+  /// TCR2, permission-indirection and permission-overlay registers exist only
+  /// with the matching machine-wide feature evidence decoded into
+  /// ArmOptionalProcessorFeatures.
   @_semantics("tarwin.context.any")
   public func armReadEL2TranslationControl2() -> UInt64 { readTCR2() }
   @_semantics("tarwin.context.any")
@@ -395,6 +400,10 @@ import KCore
   public func armReadEL0PermissionIndirection() -> UInt64 { readPIRE0() }
   @_semantics("tarwin.context.any")
   public func armWriteEL0PermissionIndirection(_ value: UInt64) { writePIRE0(value) }
+  @_semantics("tarwin.context.any")
+  public func armReadEL2PermissionOverlay() -> UInt64 { readPOR() }
+  @_semantics("tarwin.context.any")
+  public func armWriteEL2PermissionOverlay(_ value: UInt64) { writePOR(value) }
   @_semantics("tarwin.context.any")
   public func armSetPrivilegedAccessNever() { setPAN() }
 

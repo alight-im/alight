@@ -2589,6 +2589,21 @@ tarwin_aarch64_write_pire0:
     ret
 
 .balign 16
+.globl tarwin_aarch64_read_por
+tarwin_aarch64_read_por:
+    bti c
+    mrs x0, s3_4_c10_c2_4
+    ret
+
+.balign 16
+.globl tarwin_aarch64_write_por
+tarwin_aarch64_write_por:
+    bti c
+    msr s3_4_c10_c2_4, x0
+    isb
+    ret
+
+.balign 16
 .globl tarwin_aarch64_set_pan
 tarwin_aarch64_set_pan:
     bti c
@@ -3870,6 +3885,8 @@ tarwin_aarch64_cpu_suspend:
 1:  tbz x15, #TARWIN_SUSPEND_HAS_PIE, 1f
     TARWIN_SUSPEND_SAVE s3_4_c10_c2_3, TARWIN_SUSPEND_PIR       /* PIR_EL2 */
     TARWIN_SUSPEND_SAVE s3_4_c10_c2_2, TARWIN_SUSPEND_PIRE0     /* PIRE0_EL2 */
+1:  tbz x15, #TARWIN_SUSPEND_HAS_POE, 1f
+    TARWIN_SUSPEND_SAVE s3_4_c10_c2_4, TARWIN_SUSPEND_POR       /* POR_EL2 */
 1:  tbz x15, #TARWIN_SUSPEND_HAS_GCS, 1f
     TARWIN_SUSPEND_SAVE s3_4_c2_c5_0, TARWIN_SUSPEND_GCSCR      /* GCSCR_EL2 */
     TARWIN_SUSPEND_SAVE s3_4_c2_c5_1, TARWIN_SUSPEND_GCSPR      /* GCSPR_EL2 */
@@ -3980,7 +3997,9 @@ tarwin_aarch64_suspend_resume_entry:
 1:  tbz x15, #TARWIN_SUSPEND_HAS_PIE, 1f
     TARWIN_SUSPEND_LOAD s3_4_c10_c2_3, TARWIN_SUSPEND_PIR
     TARWIN_SUSPEND_LOAD s3_4_c10_c2_2, TARWIN_SUSPEND_PIRE0
-1:  isb
+1:  tbz x15, #TARWIN_SUSPEND_HAS_POE, 2f
+    TARWIN_SUSPEND_LOAD s3_4_c10_c2_4, TARWIN_SUSPEND_POR
+2:  isb
     ldr x0, [x19, #TARWIN_SUSPEND_TRANSITION]
     ldr x1, [x19, #TARWIN_SUSPEND_TTBR1]
     ldr x2, [x19, #TARWIN_SUSPEND_TCR]
