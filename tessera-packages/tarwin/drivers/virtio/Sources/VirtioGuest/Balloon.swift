@@ -93,8 +93,8 @@ private enum BalloonPageState: Equatable {
   case deflatedRequiringPoison
   case reporting(VirtioBalloonOperation)
   /// A page whose contents have been hinted as discardable for the command.
-  /// The ledger conservatively keeps it withheld until DONE; early reuse is
-  /// optional in virtio, never required.
+  /// It is withheld while this state exists; virtio's optional early reuse is
+  /// admitted only through the explicit initialization boundary.
   case hinting(UInt32)
 }
 
@@ -115,10 +115,15 @@ public struct VirtioBalloonLedger {
   private var activeHintCommand: UInt32?
   private var activeHintCommandPublished = false
   private var activeHintRoundCompleted = false
-  /// Insertion-ordered PFN index of pages awaiting DONE. DONE touches this
-  /// index rather than scanning unrelated balloon/reporting ownership, so its
-  /// cost is proportional only to the hinted pages being released.
-  private var hintedPageOrder: [UInt64] = []
+  /// Insertion-ordered linked index of pages awaiting DONE. Keeping them
+  /// in a side table means ordinary balloon/reporting ownership does not pay
+  /// for hinting links; the table exists only while migration hinting does.
+  /// Exact early release is constant time and DONE visits only still-hinted
+  /// pages rather than unrelated ownership or already released history.
+  private var hintedPageLinks: [UInt64: (previous: UInt64?, next: UInt64?)] = [:]
+  private var firstHintedPage: UInt64?
+  private var lastHintedPage: UInt64?
+  private var hintedPageCount = 0
   /// Whether VIRTIO_BALLOON_F_PAGE_REPORTING was negotiated. The reporting
   /// methods fail closed when it was not; a queue that does not exist cannot
   /// become a covert ownership-transfer path.
@@ -367,9 +372,19 @@ public struct VirtioBalloonLedger {
       activeHintCommand = nil
       activeHintCommandPublished = false
       activeHintRoundCompleted = false
-      let released = hintedPageOrder.map { $0 << 12 }
-      for address in released { pages.removeValue(forKey: address >> 12) }
-      hintedPageOrder.removeAll(keepingCapacity: true)
+      var released: [UInt64] = []
+      released.reserveCapacity(hintedPageCount)
+      var current = firstHintedPage
+      while let pfn = current, let link = hintedPageLinks[pfn] {
+        let address = pfn << 12
+        released.append(address)
+        pages.removeValue(forKey: pfn)
+        current = link.next
+      }
+      hintedPageLinks.removeAll(keepingCapacity: false)
+      firstHintedPage = nil
+      lastHintedPage = nil
+      hintedPageCount = 0
       return .done(released)
     }
 
@@ -411,18 +426,44 @@ public struct VirtioBalloonLedger {
     let pfns = physicalAddresses.map { $0 >> 12 }
     for pfn in pfns {
       pages[pfn] = .hinting(command)
-      hintedPageOrder.append(pfn)
+      appendHintedPage(pfn)
     }
     let commandWasPublished = activeHintCommandPublished
     activeHintCommandPublished = true
 
     guard publish(submission) else {
-      for pfn in pfns { pages.removeValue(forKey: pfn) }
-      hintedPageOrder.removeLast(pfns.count)
+      for pfn in pfns.reversed() {
+        unlinkHintedPage(pfn)
+        pages.removeValue(forKey: pfn)
+      }
       activeHintCommandPublished = commandWasPublished
       return nil
     }
     return submission
+  }
+
+  /// Release one hinted page before DONE because the memory manager needs it.
+  /// Virtio permits this even before the device has used the hint descriptor,
+  /// but only after the driver initializes the page: stale hinted contents may
+  /// already have been discarded. The callback is the memory owner's actual
+  /// whole-page initialization write and is never treated as successful merely
+  /// because it ran. Failure leaves the page hinted; success removes exactly
+  /// this page while every other hinted page remains withheld. The linked
+  /// index keeps release independent of both the unrelated memory population
+  /// and the number of other outstanding or already released hints.
+  @discardableResult
+  public mutating func releaseHintedPageForReuse(
+    physicalAddress: UInt64, initialize: (UInt64) -> Bool
+  ) -> Bool {
+    guard freePageHinting, physicalAddress & 0xfff == 0,
+      physicalAddress <= UInt64.max - 4095
+    else { return false }
+    let pfn = physicalAddress >> 12
+    guard case .hinting = pages[pfn], hintedPageLinks[pfn] != nil else { return false }
+    guard initialize(physicalAddress) else { return false }
+    unlinkHintedPage(pfn)
+    pages.removeValue(forKey: pfn)
+    return true
   }
 
   /// Finish the active hint round because the memory manager has no more pages
@@ -443,6 +484,36 @@ public struct VirtioBalloonLedger {
     guard publish(submission) else { return nil }
     activeHintRoundCompleted = true
     return submission
+  }
+
+  private mutating func appendHintedPage(_ pfn: UInt64) {
+    let previous = lastHintedPage
+    if let previous, var predecessor = hintedPageLinks[previous] {
+      predecessor.next = pfn
+      hintedPageLinks[previous] = predecessor
+    } else {
+      firstHintedPage = pfn
+    }
+    hintedPageLinks[pfn] = (previous: previous, next: nil)
+    lastHintedPage = pfn
+    hintedPageCount += 1
+  }
+
+  private mutating func unlinkHintedPage(_ pfn: UInt64) {
+    guard let link = hintedPageLinks.removeValue(forKey: pfn) else { return }
+    if let previous = link.previous, var predecessor = hintedPageLinks[previous] {
+      predecessor.next = link.next
+      hintedPageLinks[previous] = predecessor
+    } else {
+      firstHintedPage = link.next
+    }
+    if let next = link.next, var successor = hintedPageLinks[next] {
+      successor.previous = link.previous
+      hintedPageLinks[next] = successor
+    } else {
+      lastHintedPage = link.previous
+    }
+    hintedPageCount -= 1
   }
 
   private static func pageFrameNumbers(physicalAddresses: [UInt64]) -> [UInt32]? {

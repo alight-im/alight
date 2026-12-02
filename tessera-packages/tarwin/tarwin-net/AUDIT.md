@@ -50,7 +50,10 @@ refusal as retryable scheduler backpressure. RFC 1122 delayed acknowledgments
 are wired through the worker composition: a lone contiguous segment waits for
 a bounded deadline, the second segment is acknowledged immediately, loss or
 window events bypass the delay, and reverse-path data piggybacks it. Sender
-SWS avoidance beyond the Nagle rule remains open conformance work.
+SWS avoidance is now separate wire-visible state: exact usable-window
+arithmetic, full-segment and half-Max(SND.WND) admission, a latched bounded
+override timeout, and TCP_NODELAY removal of only the RFC's bracketed Nagle
+conditions are implemented and regression-tested.
 
 ### Boundaries that stand (documented, deliberate)
 
