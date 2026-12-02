@@ -458,6 +458,10 @@ let hostSuiteEntries: [HostSuiteEntry] = [
     path: "conformance/check-embedded.sh",
     relatedCases: ["train.kernel-profile", "train.layers"]),
   HostSuiteEntry(
+    script: "platform.entry-assembly", suite: "platform",
+    path: "conformance/check-entry-assembly.sh",
+    relatedCases: ["security.control-flow", "security.shadow-stack", "train.kernel-profile"]),
+  HostSuiteEntry(
     script: "integration.qemu-stage-two", suite: "hypervisor",
     path: "conformance/check-guest-entry.sh",
     relatedCases: qemuStageTwoCases + ["hv.vmx-ept"] + qemuStageTwoTimerCases,
