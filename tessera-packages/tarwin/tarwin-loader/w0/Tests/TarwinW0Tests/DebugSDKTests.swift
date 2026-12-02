@@ -9,8 +9,8 @@ final class DebugSDKTests: XCTestCase {
     let env = ProcessInfo.processInfo.environment
     guard let dir = env["TARWIN_DEBUG_W1_SET"], let keys = env["TARWIN_DEBUG_SDK_DIR"],
       let isa = env["TARWIN_DEBUG_W1_ISA"] else { throw XCTSkip("no external debug boot set") }
-    let machine = try XCTUnwrap(["aarch64": ElfMachine.aarch64, "rv64": ElfMachine.rv64,
-      "x64": ElfMachine.x64][isa])
+    let machine = try XCTUnwrap(["aarch64": TarwinLoader.ElfMachine.aarch64, "rv64": TarwinLoader.ElfMachine.rv64,
+      "x64": TarwinLoader.ElfMachine.x64][isa])
     func read(_ root: String, _ name: String) throws -> Data {
       try Data(contentsOf: URL(fileURLWithPath: root).appendingPathComponent(name))
     }
@@ -77,7 +77,7 @@ final class DebugSDKTests: XCTestCase {
     let now = UInt64(Date().timeIntervalSince1970)
     var stack = [BlakeCv](repeating: .init(w0: 0,w1: 0,w2: 0,w3: 0,w4: 0,w5: 0,w6: 0,w7: 0), count: 54)
     var work = [Int32](repeating: 0, count: 2048), msg = [UInt8](repeating: 0, count: 1024)
-    for (name, isa) in [("aarch64", ElfMachine.aarch64), ("x64", ElfMachine.x64), ("rv64", ElfMachine.rv64)] {
+    for (name, isa) in [("aarch64", TarwinLoader.ElfMachine.aarch64), ("x64", TarwinLoader.ElfMachine.x64), ("rv64", TarwinLoader.ElfMachine.rv64)] {
       let receipt = try read(name + ".receipt")
       func accepts(_ m: Data, _ s: Data, _ pin: Data, machine: UInt16 = isa, utc: UInt64? = now,
         debug: Bool = true) -> Bool {
@@ -100,7 +100,7 @@ final class DebugSDKTests: XCTestCase {
       XCTAssertFalse(accepts(meta, receipt, enrolled, utc: nil))
       XCTAssertFalse(accepts(meta, receipt, enrolled, utc: 0))
       XCTAssertFalse(accepts(meta, receipt, wrong))
-      XCTAssertFalse(accepts(meta, receipt, enrolled, machine: isa == ElfMachine.x64 ? ElfMachine.rv64 : ElfMachine.x64))
+      XCTAssertFalse(accepts(meta, receipt, enrolled, machine: isa == TarwinLoader.ElfMachine.x64 ? TarwinLoader.ElfMachine.rv64 : TarwinLoader.ElfMachine.x64))
       var altered = meta
       altered[47] ^= 1
       XCTAssertFalse(accepts(altered, receipt, enrolled))

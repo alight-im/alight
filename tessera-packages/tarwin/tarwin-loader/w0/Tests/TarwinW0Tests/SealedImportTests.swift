@@ -26,10 +26,10 @@ final class SealedImportTests: XCTestCase {
 
   func testMachineSpecificSlotEncoding() {
     let t: UInt32 = 0x8b65_40d3, s: UInt64 = 0x0000_0700_0506_1070
-    XCTAssertEqual(W1SlotFormat.select(machine: ElfMachine.aarch64, slot: s, tag: t),
+    XCTAssertEqual(W1SlotFormat.select(machine: TarwinLoader.ElfMachine.aarch64, slot: s, tag: t),
       .armProcessIA(modifier: 0x40d3_0700_0506_1070))
-    XCTAssertEqual(W1SlotFormat.select(machine: ElfMachine.x64, slot: s, tag: t), .x64IBT(tag: t))
-    XCTAssertEqual(W1SlotFormat.select(machine: ElfMachine.rv64, slot: s, tag: t),
+    XCTAssertEqual(W1SlotFormat.select(machine: TarwinLoader.ElfMachine.x64, slot: s, tag: t), .x64IBT(tag: t))
+    XCTAssertEqual(W1SlotFormat.select(machine: TarwinLoader.ElfMachine.rv64, slot: s, tag: t),
       .rv64LPAD(tag: t, label: 0x540d3))
     XCTAssertNil(W1SlotFormat.select(machine: 0, slot: s, tag: t))
   }

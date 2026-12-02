@@ -273,10 +273,10 @@ private func checkPlacement(_ set: W1BootSet) {
         }))
   }
   checkUserInstall(set, plan: plan)
-  checkUserPaging(set)
+  checkUserPaging(set, plan: plan)
 }
 
-private func checkUserPaging(_ set: W1BootSet) {
+private func checkUserPaging(_ set: W1BootSet, plan: W1AddressPlan) {
   let zero = BlakeCv(w0: 0, w1: 0, w2: 0, w3: 0, w4: 0, w5: 0, w6: 0, w7: 0)
   guard let processCapacity = NativePageIndex.capacity(fileBytes: set.process.bytes.count),
     let libraryCapacity = NativePageIndex.capacity(fileBytes: set.library.bytes.count)
@@ -353,6 +353,120 @@ private func checkUserPaging(_ set: W1BootSet) {
     }
   }
   XCTAssertNil(short)
+
+  // Fault serving through the placed pair: the plan's reservations translate
+  // the raw fault address, never caller input.
+  let processBase = plan.processReservation.range.lowerBound
+  let libraryBase = plan.libraryReservation.range.lowerBound
+  let processFirstPageVA = processBase + segments.process.rva
+  let libraryFirstPageVA = libraryBase + segments.library.rva
+
+  func serve(
+    _ address: UInt64, frameCount: Int? = nil, corrupt: Bool = false,
+    aliasWitness: Bool = false
+  ) -> (W1UserFaultOutcome, [UInt8]) {
+    // Fill the frame with the authentic file bytes of whichever image the
+    // fault belongs to, exactly as a correct pager's read would.
+    let inProcess = plan.processReservation.range.contains(address)
+    let segment = inProcess ? segments.process : segments.library
+    let member = inProcess ? set.process : set.library
+    let base = inProcess ? processBase : libraryBase
+    let faultPageRVA = (address - address % segment.pageSize) - base
+    let fillOffset = segment.fileOffset(pageRVA: faultPageRVA)
+    var serving = [UInt8](repeating: 0xa5, count: frameCount ?? page)
+    if let fill = fillOffset {
+      for index in serving.indices {
+        let at = Int(fill) + index
+        serving[index] = at < member.bytes.count ? member.bytes[at] : 0
+      }
+    }
+    if corrupt { serving[3] ^= 0x40 }
+    var witnessScratch = [UInt8](repeating: 0, count: 4096)
+    let outcome = serving.withUnsafeMutableBufferPointer { frameBytes in
+      witnessScratch.withUnsafeMutableBytes { witnessBytes in
+        processNodes.withUnsafeBufferPointer { processCache in
+          libraryNodes.withUnsafeBufferPointer { libraryCache in
+            if aliasWitness {
+              return segments.serveUserCodeFault(
+                address: address, plan: plan,
+                processNodes: processCache, libraryNodes: libraryCache,
+                witnesses: UnsafeMutableRawBufferPointer(
+                  start: UnsafeMutableRawPointer(frameBytes.baseAddress), count: 64),
+                frame: frameBytes)
+            }
+            return segments.serveUserCodeFault(
+              address: address, plan: plan,
+              processNodes: processCache, libraryNodes: libraryCache,
+              witnesses: witnessBytes, frame: frameBytes)
+          }
+        }
+      }
+    }
+    return (outcome, serving)
+  }
+
+  // An unaligned fault inside init's first code page serves its page.
+  let (servedProcess, servedFrame) = serve(processFirstPageVA + 7)
+  guard case .prepared(let processPage) = servedProcess else {
+    return XCTFail("init's first code page fault is served")
+  }
+  XCTAssertEqual(processPage.pageVA, processFirstPageVA)
+  XCTAssertTrue(processPage.process)
+  var expectedFrame = [UInt8](repeating: 0, count: page)
+  for index in expectedFrame.indices {
+    let at = Int(offset) + index
+    expectedFrame[index] = at < set.process.bytes.count ? set.process.bytes[at] : 0
+  }
+  XCTAssertEqual(servedFrame, expectedFrame)
+
+  // The library's first code page fault names the library image.
+  let (servedLibrary, _) = serve(libraryFirstPageVA + 3)
+  guard case .prepared(let libraryPage) = servedLibrary else {
+    return XCTFail("the library's first code page fault is served")
+  }
+  XCTAssertEqual(libraryPage.pageVA, libraryFirstPageVA)
+  XCTAssertFalse(libraryPage.process)
+
+  // A fault in neither reservation is not this pair's to serve.
+  let (outside, outsideFrame) = serve(plan.processReservation.range.upperBound)
+  guard case .refused(let outsideRefusal) = outside else {
+    return XCTFail("a fault outside both reservations is refused")
+  }
+  XCTAssertEqual(outsideRefusal, .outsideReservations)
+  // The input frame was the sentinel pattern; the refusal left it untouched.
+  XCTAssertEqual(outsideFrame, [UInt8](repeating: 0xa5, count: page))
+
+  // The ELF-header page of init's reservation is not file-backed RX.
+  let (header, _) = serve(processBase + 0x100)
+  guard case .refused(let headerRefusal) = header else {
+    return XCTFail("init's header page is not served as code")
+  }
+  XCTAssertEqual(headerRefusal, .notFileBackedCode)
+
+  // A partial frame is never touched.
+  let (shortFrame, shortFrameBytes) = serve(processFirstPageVA, frameCount: page / 2)
+  guard case .refused(let sizeRefusal) = shortFrame else {
+    return XCTFail("a frame of the wrong size is refused")
+  }
+  XCTAssertEqual(sizeRefusal, .frameSizeMismatch)
+  XCTAssertEqual(shortFrameBytes.count, page / 2)
+
+  // Witness scratch aliasing the frame is never written through.
+  let (aliased, _) = serve(processFirstPageVA, aliasWitness: true)
+  guard case .refused(let aliasRefusal) = aliased else {
+    return XCTFail("witness output aliasing the frame is refused")
+  }
+  XCTAssertEqual(aliasRefusal, .witnessUnavailable)
+
+  // A corrupted frame fails verification and is never zero-filled.
+  let (corrupted, corruptedBytes) = serve(processFirstPageVA, corrupt: true)
+  guard case .refused(let corruptionRefusal) = corrupted else {
+    return XCTFail("a corrupted frame is a verification failure")
+  }
+  XCTAssertEqual(corruptionRefusal, .verificationFailed)
+  var corruptedExpected = expectedFrame
+  corruptedExpected[3] ^= 0x40
+  XCTAssertEqual(corruptedBytes, corruptedExpected)
 }
 
 private struct W1ProbeSigner: StoragePointerSigner {
