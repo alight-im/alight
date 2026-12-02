@@ -195,9 +195,11 @@ final class VirtPurgeHandoffTests: XCTestCase {
 
   /// A thirty-three-consumer fan-out on the object's one resident page is too
   /// large for one revocation quantum: the first batch drains exactly 32
-  /// consumers, blocks truthfully and discards nothing while the transfer
-  /// stays open; the second quantum resumes the cursor, revokes the last
-  /// consumer, discards the object and closes the backing epoch.
+  /// consumers, blocks truthfully, discards nothing and cancels the
+  /// opportunistic transfer before returning. Admission is therefore open
+  /// again — proven by admitting a replacement consumer — while the completed
+  /// revocations remain gone; the second quantum drains the surviving pair,
+  /// discards the object and closes the backing epoch.
   func testPurgeBatchDrainsLargeFanoutAcrossBoundedQuantaBeforeDiscard() {
     withVolatilePurgeFixture { space, pool, poolSegment, directory, ledger in
       guard let object = space.create(kind: .anonymous, pages: 1)
@@ -231,12 +233,17 @@ final class VirtPurgeHandoffTests: XCTestCase {
         XCTAssertEqual(firstQuantum.objectsBlocked, 1)
         XCTAssertEqual(firstQuantum.transferRefusals, 0)
         XCTAssertEqual(firstQuantum.transferFinishRefusals, 0)
+        XCTAssertEqual(firstQuantum.incompleteTransferCancellations, 1)
         XCTAssertTrue(firstQuantum.blocked)
         XCTAssertEqual(invalidated, 32)
         XCTAssertNotNil(space.residentReference(object, page: 0))
         XCTAssertEqual(director.handoffs.snapshot(of: identity)?.consumers, 1)
-        XCTAssertEqual(
-          director.handoffs.snapshot(of: identity)?.state, .transferRequested)
+        XCTAssertEqual(director.handoffs.snapshot(of: identity)?.state, .open)
+        XCTAssertNil(director.handoffs.snapshot(of: identity)?.mutation)
+        XCTAssertTrue(
+          admitPurgeTranslation(
+            director, identity: identity, kind: .resident,
+            consumer: .cpu(addressSpace: 999), virtualAddress: 0x80_000))
 
         let secondQuantum = runPurgeQuantum(
           space: space, pages: 1, pool: &pool, poolSegment: poolSegment,
@@ -248,10 +255,61 @@ final class VirtPurgeHandoffTests: XCTestCase {
         XCTAssertEqual(secondQuantum.objectsBlocked, 0)
         XCTAssertEqual(secondQuantum.transferFinishRefusals, 0)
         XCTAssertFalse(secondQuantum.blocked)
-        XCTAssertEqual(invalidated, 33)
+        XCTAssertEqual(invalidated, 34)
         XCTAssertNil(space.residentReference(object, page: 0))
         XCTAssertNil(director.handoffs.snapshot(of: identity))
         XCTAssertEqual(director.shares.activeCount(), 0)
+      }
+    }
+  }
+
+  /// Object-granular cancellation is all or nothing: when page zero is
+  /// already ready but page one's large fan-out cannot drain, both prepared
+  /// transfers reopen before the quantum returns. Leaving page zero closed
+  /// would strand live users behind a discard that never ran.
+  func testPurgeBatchCancelsEarlierReadyPagesWhenLaterFanoutIsIncomplete() {
+    withVolatilePurgeFixture { space, pool, poolSegment, directory, ledger in
+      guard let object = space.create(kind: .anonymous, pages: 2)
+      else { return XCTFail("create") }
+      var byte: UInt8 = 0x71
+      XCTAssertTrue(withUnsafeBytes(of: &byte) { space.write(object, offset: 0, from: $0) })
+      XCTAssertTrue(withUnsafeBytes(of: &byte) { space.write(object, offset: 4096, from: $0) })
+      XCTAssertTrue(space.markPurgeable(object, volatile: true) == true)
+      guard let backingZero = space.backingIdentity(of: object, page: 0),
+        let backingOne = space.backingIdentity(of: object, page: 1)
+      else { return XCTFail("backing before") }
+      let identityZero = virtBackingIdentity(of: backingZero, object: object, page: 0)
+      let identityOne = virtBackingIdentity(of: backingOne, object: object, page: 1)
+
+      withVirtPurgeDirector { director in
+        for index in 0..<33 {
+          XCTAssertTrue(
+            admitPurgeTranslation(
+              director, identity: identityOne, kind: .resident,
+              consumer: .cpu(addressSpace: UInt64(700 + index)),
+              virtualAddress: UInt64(0x50_000 + index * 0x1000)))
+        }
+        var cursor = VirtTranslationRevocationCursor()
+        var invalidated = 0
+        let report = runPurgeQuantum(
+          space: space, pages: 2, pool: &pool, poolSegment: poolSegment,
+          directory: &directory, ledger: &ledger, director: director, cursor: &cursor,
+          invalidate: { _ in invalidated += 1; return true })
+        XCTAssertEqual(report.objectsAttempted, 1)
+        XCTAssertEqual(report.objectsDiscarded, 0)
+        XCTAssertEqual(report.objectsBlocked, 1)
+        XCTAssertEqual(report.incompleteTransferCancellations, 2)
+        XCTAssertEqual(report.transferRefusals, 0)
+        XCTAssertEqual(invalidated, 32)
+        XCTAssertNotNil(space.residentReference(object, page: 0))
+        XCTAssertNotNil(space.residentReference(object, page: 1))
+        // Page zero had no surviving consumer or in-flight admission, so
+        // cancelling its transfer also closes its unpublished record rather
+        // than leaking fixed handoff storage. Page one still has consumers,
+        // so its epoch remains open for their future faults.
+        XCTAssertNil(director.handoffs.snapshot(of: identityZero))
+        XCTAssertEqual(director.handoffs.snapshot(of: identityOne)?.state, .open)
+        XCTAssertNil(director.handoffs.snapshot(of: identityOne)?.mutation)
       }
     }
   }
