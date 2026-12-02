@@ -71,6 +71,12 @@ public enum ProcessImageClosureInstall: Equatable {
   /// The installer refused to bind and seal the image. Nothing of the
   /// closure remains in the process; `lastRefusal` says why.
   case installRefused(image: UInt32)
+  /// Every image was bound and sealed but the process-wide completion of
+  /// the closure (the static-TLS late-load surplus of an initial load)
+  /// could not be published. Nothing of the closure remains in the
+  /// process: the batch is rolled back exactly as an install refusal is,
+  /// before any initializer of it can run.
+  case finishRefused
 }
 
 extension ProcessImageMemoryInstaller {
@@ -107,6 +113,10 @@ extension ProcessImageMemoryInstaller {
   /// resolution's bindings withdrawn newest first through
   /// `withdrawLinkClosureBindings`, and every image the batch opened closed
   /// exactly once (which withdraws the placement of one never installed).
+  /// A successful batch finishes the load before answering: the static-TLS
+  /// late-load surplus of an initial closure is process state the batch
+  /// publishes once every image is installed, and a finish that cannot be
+  /// published rolls the whole batch back (`.finishRefused`).
   /// `installed` is cleared before the first placement and again as rollback
   /// starts, so no refusal leaves evidence of memory the process no longer
   /// holds. The caller then holds nothing of the closure; a retried load
@@ -298,6 +308,20 @@ extension ProcessImageMemoryInstaller {
         return .installRefused(image: step.image)
       }
       installed[index] = made
+    }
+
+    // The closure is complete only when its process-wide state is: the
+    // static-TLS late-load surplus of an initial load closes the set of
+    // initial images, and it must exist before any initializer of the
+    // closure can run, exactly as `ProcessImageSet.load` finishes its own
+    // closure (TVISA.md section 19.2). The finish is idempotent process
+    // state, so a batch made only of reused modules still completes it,
+    // and a loading-thread batch finishes trivially. A refusal here is a
+    // refusal of the whole closure: everything installed is rolled back
+    // newest first, before evidence of the batch can be given out.
+    guard finishLoad(context: context) else {
+      withdrawBatch()
+      return .finishRefused
     }
     return .installed
   }
