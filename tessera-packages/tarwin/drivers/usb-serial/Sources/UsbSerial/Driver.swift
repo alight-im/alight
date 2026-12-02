@@ -137,6 +137,9 @@ public final class UsbSerialDriver {
     case lowerLines, readCoding
     /// The HX-status probe that tells a PL2303TA from a PL2303GT.
     case probePL2303
+    /// The latency-timer probe that tells an FT232B whose corrupted
+    /// release number is 2.00 from the FT8U232AM that legitimately has it.
+    case probeFTDI
     /// A bridge chip's bring-up, which leaves it with this coding.
     case bringUp(SerialLineCoding)
     case setCoding(SerialLineCoding, tag: UInt32)
@@ -231,6 +234,14 @@ public final class UsbSerialDriver {
       run(
         .probePL2303,
         [UsbSerialControl(requestType: 0xc0, request: 1, value: 0x8080, inputLength: 1)])
+    } else if case .ftdi8u232amOrB = function.dialect {
+      // An FT232B answers its latency timer even when its missing serial
+      // number corrupts the release to 2.00; the original FT8U232AM does
+      // not have the request. Only that answer separates the two before
+      // their incompatible baud-rate encodings are used.
+      run(
+        .probeFTDI,
+        [UsbSerialControl(requestType: 0xc0, request: 0x0a, inputLength: 1)])
     } else if let requests = function.bringUp(UsbSerialFunction.initialCoding) {
       run(.bringUp(UsbSerialFunction.initialCoding), requests)
     } else {
@@ -466,6 +477,24 @@ public final class UsbSerialDriver {
         return fail(.hardware(0x01, "the chip's resolved release has no bring-up"), &result)
       }
       run(.bringUp(UsbSerialFunction.initialCoding), requests)
+    case .probeFTDI:
+      let dialect: UsbSerialDialect
+      if ok, completion.transferred == 1 {
+        dialect = .ftdi(highSpeed: false, channelled: false)
+      } else if completion.status == .stalled {
+        dialect = .ftdi8u232am
+      } else {
+        return fail(.hardware(0x0a, "the chip does not answer its release probe"), &result)
+      }
+      function = UsbSerialFunction(
+        dialect: dialect, controlInterface: function.controlInterface,
+        dataInterface: function.dataInterface, dataSetting: function.dataSetting,
+        notification: function.notification, bulkIn: function.bulkIn, bulkOut: function.bulkOut,
+        capabilities: function.capabilities)
+      guard let requests = function.bringUp(UsbSerialFunction.initialCoding) else {
+        return fail(.hardware(0x0a, "the chip's resolved release has no bring-up"), &result)
+      }
+      run(.bringUp(UsbSerialFunction.initialCoding), requests)
     case .bringUp(let coding):
       guard ok else {
         return fail(
@@ -651,7 +680,7 @@ public final class UsbSerialDriver {
     // What arrived before a transfer ended badly arrived all the same.
     var bytes = count > 0 ? region.read(offset: receiveOffset(lane), count: count) ?? [] : []
     var report: UsbSerialFunction.LineReport?
-    if case .ftdi = function.dialect { (bytes, report) = function.ftdiReceived(bytes) }
+    if function.usesFTDIStatusBytes { (bytes, report) = function.ftdiReceived(bytes) }
     if !bytes.isEmpty {
       // The lane stays off the bus until the client has these bytes: a
       // client that does not read holds the device off, and loses nothing.

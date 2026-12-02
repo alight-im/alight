@@ -6,7 +6,8 @@ PSTN 1.2), which is what development boards, modems, debug probes and
 USB-to-serial adapters present when they need no vendor driver, and the
 bridge chips most adapters and boards are built on, which speak their
 makers' requests instead: Silicon Labs CP210x, FTDI's single-port chips
-(FT232B, FT232R, FT232H, FT-X and the single-port HP generation), FTDI's
+(FT8U232AM, FT232B, FT232R, FT232H, FT-X and the single-port HP
+generation), FTDI's
 multi-port C, H, HP and automotive HA generations, WCH CH340/CH341 and
 Prolific's single-port PL2303 family. Decisions PD-073 to PD-077 and
 PD-114 to PD-117 record what the specifications leave open.
@@ -40,7 +41,12 @@ PD-114 to PD-117 record what the specifications leave open.
   index's low byte, and the divisor's bits 16 and up move to its high byte,
   where the older single-port chips have the divisor's bit 16 in the low
   bits and no channels at all. The HP chips' USB Power Delivery function is
-  not serial traffic and is outside this driver.
+  not serial traffic and is outside this driver. The original FT8U232AM
+  divides with the legacy quarter- and half-step rounding. Its release 2.00
+  is also the corrupted release of some FT232B chips that have no
+  serial-number string, so such a chip is first asked for its latency
+  timer: only the FT232B answers, and no baud-rate request is made before
+  the probe has chosen the encoding.
 - `UsbSerialDriver` is the driver of one function. It holds the client end
   of a `UsbDevice` ring session (`drivers/usb`, `UsbDeviceRing`) scoped to
   the function's interfaces and serves the driver end of the port's ring
@@ -80,8 +86,9 @@ PD-114 to PD-117 record what the specifications leave open.
   class's rules, journals line requests with how many bytes had arrived
   before each, and can stall, hold its output, burst input and raise
   SERIAL_STATE notifications split over packets.
-  `SimulatedCP210x` (one or two ports), `SimulatedFTDI` (full and high
-  speed), `SimulatedCH340` and `SimulatedPL2303` model the bridge chips
+  `SimulatedCP210x` (one or two ports), `SimulatedFTDI` (the legacy
+  FT8U232AM, full and high speed), `SimulatedCH340` and `SimulatedPL2303`
+  model the bridge chips
   from their makers' documents: each works out the line from the divisors
   and registers it is given, refuses bytes before it is brought up, and
   journals line changes the same way.
@@ -99,8 +106,8 @@ after millions of bytes and thousands of requests as at the start.
 
 ## Not written
 
-- The multi-port PL256x family, the FT8U232AM, bridges sold under another
-  vendor and product than the chip maker's, and the other PSTN models.
+- The multi-port PL256x family, bridges sold under another vendor and
+  product than the chip maker's, and the other PSTN models.
 - Break on a bridge chip (it is a level the driver would have to time, and
   the port has no timer), and a CP210x's input lines (it has to be asked;
   it does not tell).
