@@ -27,7 +27,13 @@ public enum KernelKeyState: Equatable {
 /// reference, never clear key bytes. Operations are supplied by the crypto or
 /// secure-element backend and receive only that reference; their result may
 /// leave the object, the key material may not.
-public struct KernelKey {
+///
+/// The object is non-copyable because its state is authority. Copying it
+/// would fork lock/seal/retirement state: retiring or relocking one copy
+/// could leave another copy able to use the same backend reference. The
+/// kernel object layer stores and lends exactly one value; wrappers that
+/// need key operations must borrow it and expose operations, never copies.
+public struct KernelKey: ~Copyable {
   public let id: UInt64
   public let kind: KernelKeyKind
   public private(set) var state: KernelKeyState

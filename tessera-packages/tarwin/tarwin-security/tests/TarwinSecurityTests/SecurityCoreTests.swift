@@ -140,38 +140,36 @@ final class SecurityCoreTests: XCTestCase {
       bootSet: measurements.bootSet, bootConfiguration: measurements.bootConfiguration,
       earlyProcesses: measurement(99), systemSnapshot: measurements.systemSnapshot,
       softRebootBootSet: measurements.softRebootBootSet)
-    var sealed = KernelKey(id: 9, kind: .sealedBoot, reference: 44, sealedTo: measurements)
-    XCTAssertNotNil(sealed)
-    XCTAssertNil(sealed?.operate { ref in ref })
+    var sealed = KernelKey(id: 9, kind: .sealedBoot, reference: 44, sealedTo: measurements)!
+    XCTAssertNil(sealed.operate { ref in ref })
     var unsealCalls = 0
-    XCTAssertFalse(sealed!.unseal(boot: different) { _, _ in
+    XCTAssertFalse(sealed.unseal(boot: different) { _, _ in
       unsealCalls += 1
       return true
     })
     XCTAssertEqual(unsealCalls, 0, "mismatched measurements never reach the backend")
-    XCTAssertFalse(sealed!.unseal(boot: measurements) { reference, actual in
+    XCTAssertFalse(sealed.unseal(boot: measurements) { reference, actual in
       unsealCalls += 1
       return reference == 44 && actual == measurements && false
     })
     XCTAssertEqual(unsealCalls, 1)
-    XCTAssertNil(sealed?.operate { ref in ref }, "backend refusal leaves the key sealed")
-    XCTAssertTrue(sealed!.unseal(boot: measurements) { reference, actual in
+    XCTAssertNil(sealed.operate { ref in ref }, "backend refusal leaves the key sealed")
+    XCTAssertTrue(sealed.unseal(boot: measurements) { reference, actual in
       unsealCalls += 1
       return reference == 44 && actual == measurements
     })
     XCTAssertEqual(unsealCalls, 2)
-    XCTAssertEqual(sealed?.operate { ref in ref + 1 }, 45)
+    XCTAssertEqual(sealed.operate { ref in ref + 1 }, 45)
 
-    var user = KernelKey(id: 10, kind: .user, reference: 50)
-    XCTAssertNotNil(user)
-    XCTAssertNil(user?.operate { ref in ref })
-    XCTAssertFalse(user!.unlockUser { $0 == 49 })
-    XCTAssertTrue(user!.unlockUser { $0 == 50 })
-    XCTAssertEqual(user?.operate { ref in ref }, 50)
-    XCTAssertTrue(user!.lockUser())
-    XCTAssertTrue(user!.unlockUser { $0 == 50 })
-    XCTAssertTrue(user!.retire(zeroizeReference: { $0 == 50 }))
-    XCTAssertNil(user?.operate { ref in ref })
+    var user = KernelKey(id: 10, kind: .user, reference: 50)!
+    XCTAssertNil(user.operate { ref in ref })
+    XCTAssertFalse(user.unlockUser { $0 == 49 })
+    XCTAssertTrue(user.unlockUser { $0 == 50 })
+    XCTAssertEqual(user.operate { ref in ref }, 50)
+    XCTAssertTrue(user.lockUser())
+    XCTAssertTrue(user.unlockUser { $0 == 50 })
+    XCTAssertTrue(user.retire(zeroizeReference: { $0 == 50 }))
+    XCTAssertNil(user.operate { ref in ref })
 
     var uncertain = KernelKey(id: 11, kind: .user, reference: 60)!
     XCTAssertTrue(uncertain.unlockUser { $0 == 60 })
