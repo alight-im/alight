@@ -45,6 +45,8 @@ enum ResolvedEnd {
   case found(ChannelEnd)
 }
 
+// Invariant: `table` is locked by the namespace and keeps its own reference
+// to the header for the whole lookup and grant drop.
 func resolveEnd(
   _ name: UInt64, need: UInt64, pair: borrowing ChannelPair, table: borrowing HandleTable
 ) -> ResolvedEnd {
@@ -53,9 +55,9 @@ func resolveEnd(
   case .wrongType: return .denied(3)
   case .accessDenied: return .denied(4)
   case .found(let grant):
-    let end = pair.end(of: grant.header)
+    let end = unsafe pair.end(of: grant.header)
     // The locked table still owns the source reference.
-    grant.drop { _ in preconditionFailure("lost locked channel reference") }
+    unsafe grant.drop { _ in preconditionFailure("lost locked channel reference") }
     guard let end else { return .denied(2) }
     return .found(end)
   }
@@ -94,46 +96,53 @@ public struct ChannelReceiveCalls<Space: ChannelNamespace, Memory: ChannelUserOu
     false
   }
 
+  // Invariant: `words` holds exactly this call's argument count, checked
+  // before any word is read, so every index is inside it. Writable output
+  // reaches the channel only as the memory boundary's pinned disjoint spans.
   public mutating func invoke(number: UInt64, words: UnsafeBufferPointer<UInt64>) -> CallResult {
     guard let count = argumentCount(for: number) else { return failure(10) }
     guard words.count == Int(count) else { return failure(1) }
-    let name = words[0]
-    if number == TarwinCall.channelPeek { return Self.access(name, space: &space, output: nil) }
+    let name = unsafe words[0]
+    if number == TarwinCall.channelPeek { return unsafe Self.access(name, space: &space, output: nil) }
     // The kernel cannot write more than one legal whole message.
-    let byteCount = min(words[2], 65536)
-    let nameCount = min(words[4], 64)
-    guard nameCount == 0 || words[3] & 7 == 0,
-      let bytes = span(words[1], byteCount, within: memory.userRange),
-      let names = span(words[3], nameCount * 8, within: memory.userRange),
+    let byteCount = min(unsafe words[2], 65536)
+    let handlesAddress = unsafe words[3]
+    let nameCount = min(unsafe words[4], 64)
+    guard nameCount == 0 || handlesAddress & 7 == 0,
+      let bytes = span(unsafe words[1], byteCount, within: memory.userRange),
+      let names = span(handlesAddress, nameCount * 8, within: memory.userRange),
       !bytes.overlaps(names)
     else { return failure(1) }
     // §9.3.2: prove the channel's type and Read right before pinning or
     // resolving writable user pages. access resolves again under the locks.
-    let preflight = space.withPair(named: name) { pair, table, notify in
+    let preflight = unsafe space.withPair(named: name) { pair, table, notify in
       switch resolveEnd(name, need: 1 << 2, pair: pair, table: table) {
       case .denied(let code): return failure(code)
       case .found: return CallResult()
       }
     }
     guard preflight.status == 0 else { return preflight }
-    return memory.withWritable(bytes: bytes, names: names) { b, h in
+    return unsafe memory.withWritable(bytes: bytes, names: names) { b, h in
       guard b.count == Int(byteCount), h.count == Int(nameCount) else { return failure(1) }
-      return Self.access(name, space: &space, output: (b, h))
+      return unsafe Self.access(name, space: &space, output: (b, h))
     } ?? failure(1)
   }
 
+  // Invariant: `output` is either absent or the pair of pinned disjoint
+  // buffers whose capacities the caller checked; the pair lock and table
+  // lock keep the endpoint and handle objects alive for the dequeue.
   private static func access(
     _ name: UInt64, space: inout Space,
     output: (UnsafeMutableRawBufferPointer, UnsafeMutableBufferPointer<UInt64>)?
   ) -> CallResult {
-    space.withPair(named: name) { pair, table, notify in
+    unsafe space.withPair(named: name) { pair, table, notify in
       switch resolveEnd(name, need: 1 << 2, pair: pair, table: table) {
       case .denied(let code): return failure(code)
       case .found(let end):
         var size = ChannelSize()
         let result: ChannelStatus
-        if let (bytes, names) = output {
-          result = pair.receive(at: end, into: bytes, names: names, table: &table, size: &size, notify: notify)
+        if let (bytes, names) = unsafe output {
+          result = unsafe pair.receive(at: end, into: bytes, names: names, table: &table, size: &size, notify: notify)
         } else {
           result = pair.peek(at: end, size: &size)
         }
