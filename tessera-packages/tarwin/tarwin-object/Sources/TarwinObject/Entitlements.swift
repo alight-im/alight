@@ -8,6 +8,8 @@ public enum TarwinEntitlement {
   public static let networkLocal: UInt64 = 1 << 3
   public static let networkVpn: UInt64 = 1 << 4
   public static let networkRaw: UInt64 = 1 << 9
+  public static let networkMask: UInt64 =
+    networkClient | networkServer | networkLocal | networkVpn | networkRaw
   public static let hypervisor: UInt64 = 1 << 5
   public static let schedulingRealtime: UInt64 = 1 << 6
   public static let memoryExtendedLimit: UInt64 = 1 << 7
@@ -21,6 +23,17 @@ public enum TarwinEntitlement {
   public static func ember(_ index: UInt32) -> UInt64? {
     guard index < 32 else { return nil }
     return UInt64(1) << (32 + index)
+  }
+
+  /// A job ceiling after LibTessera's JobPolicy denial bits are applied.
+  /// DENY_NETWORK is bit 1 and DENY_JIT is bit 2. The kernel represents JIT
+  /// authority as tessera.tir.dynamic; the network denial covers every
+  /// kernel-network endpoint entitlement, including raw and VPN access.
+  public static func jobCeiling(_ entitlements: UInt64, denials: UInt32) -> UInt64 {
+    var result = entitlements
+    if denials & 2 != 0 { result &= ~networkMask }
+    if denials & 4 != 0 { result &= ~tirDynamic }
+    return result
   }
 
   /// A process's effective set is the intersection required by Tarwin §9.5.

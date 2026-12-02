@@ -201,7 +201,7 @@ final class DirectSwitchBenchmarkTests: XCTestCase {
           { failures &+= 1 }
           now &+= 1
           if active.reply(
-            service: fixture.service, transaction: 1, channel: fixture.pair,
+            service: fixture.service, transaction: 1, channel: &fixture.pair,
             now: now, cpu: &cpu, message: reply,
             sender: &fixture.receiver, receiver: &fixture.sender,
             invalidate: { _ in }) != .replied

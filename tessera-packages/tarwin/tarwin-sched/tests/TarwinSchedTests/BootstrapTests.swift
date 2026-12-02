@@ -1011,6 +1011,25 @@ final class BootstrapTests: XCTestCase {
     XCTAssertEqual(cpu.deadlineUsedPpb, 0)
   }
 
+  func testDeadlineAfterPeriodIsAdmittedAndOrderedByAbsoluteDeadline() {
+    var cpu = BootstrapCPU(now: 0)
+    XCTAssertTrue(
+      cpu.createDeadline(
+        id: 1, budget: 1_000_000, period: 4_000_000, deadline: 8_000_000,
+        jobUsedPpb: 0, jobLimitPpb: 1_000_000_000, entitled: true))
+    XCTAssertTrue(
+      cpu.createDeadline(
+        id: 2, budget: 1_000_000, period: 4_000_000, deadline: 6_000_000,
+        jobUsedPpb: 250_000_000, jobLimitPpb: 1_000_000_000, entitled: true))
+    XCTAssertFalse(
+      cpu.createDeadline(
+        id: 3, budget: 5_000_000, period: 4_000_000, deadline: 8_000_000,
+        jobUsedPpb: 500_000_000, jobLimitPpb: 1_000_000_000, entitled: true))
+    XCTAssertTrue(cpu.wake(1, now: 0))
+    XCTAssertTrue(cpu.wake(2, now: 0))
+    XCTAssertEqual(cpu.select(now: 0), 2)
+  }
+
   func testCapacityIsAnExplicitBootLimitAndSlotsRecycle() {
     var cpu = BootstrapCPU(now: 0)
     XCTAssertFalse(cpu.create(id: 0, qos: SchedClass.normal))

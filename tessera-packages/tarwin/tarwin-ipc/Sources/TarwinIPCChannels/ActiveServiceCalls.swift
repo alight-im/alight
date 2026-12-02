@@ -47,6 +47,9 @@ public enum ActiveServiceReply: Equatable {
   /// remains live, so deadline, cancellation or a corrected later reply still
   /// has exactly one owner.
   case rejected
+  /// A valid large reply needs the bounded channel path, whose queue is full.
+  /// Nothing was consumed; the server may wait for `WRITABLE` and retry.
+  case wouldBlock
   /// Scheduler and table state disagree. This is an invariant failure of the
   /// composition, never a reason to deliver the reply twice.
   case inconsistent
@@ -405,17 +408,24 @@ public struct ActiveServiceCalls<CPU: DirectSwitchCPU & ~Copyable>: ~Copyable {
   /// consumed even though the user-visible reply is not delivered; malformed
   /// reply input leaves a live call in place without publishing anything.
   public mutating func reply(
-    service: ServiceEnd, transaction: UInt64, channel: borrowing ChannelPair,
+    service: ServiceEnd, transaction: UInt64, channel: inout ChannelPair,
     now: UInt64, cpu: inout CPU, message: ServiceMessage,
-    sender: inout HandleTable, receiver: inout HandleTable, invalidate: (UInt64) -> Void
+    sender: inout HandleTable, receiver: inout HandleTable, invalidate: (UInt64) -> Void,
+    retire: (UnsafePointer<ObjectHeader>) -> Void = { _ in },
+    notify: (UnsafePointer<ObjectHeader>) -> Void = { _ in }
   ) -> ActiveServiceReply {
     guard service.bound(to: channel), transaction != 0,
       let index = indexOf(service: service.service, transaction: transaction),
       slots[index].call != nil
     else { return .notFound }
-    let delivered = slots[index].call!.reply(
+    if slots[index].call!.replyWouldBlock(
       transaction: transaction, channel: channel, now: now, cpu: &cpu,
-      message: message, sender: &sender, receiver: &receiver, invalidate: invalidate)
+      message: message, sender: sender, receiver: receiver)
+    { return .wouldBlock }
+    let delivered = slots[index].call!.reply(
+      transaction: transaction, channel: &channel, now: now, cpu: &cpu,
+      message: message, sender: &sender, receiver: &receiver, invalidate: invalidate,
+      retire: retire, notify: notify)
     guard let state = slots[index].call?.state else { return .inconsistent }
     if delivered {
       clear(index)

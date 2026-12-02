@@ -258,6 +258,106 @@
     }
   }
 
+  private func readMeasuredVolumeFile(
+    _ fs: UnsafeRawPointer, path: UnsafeBufferPointer<UInt16>,
+    reserve: (UInt64) -> UnsafeMutableRawBufferPointer?
+  ) -> FirmwareFileRead? {
+    withVolumeFile(fs, path: path) { file in
+      guard let size = regularFileSize(file), let storage = reserve(size),
+        validFileOutput(storage), UInt64(storage.count) >= size,
+        readRegularContents(file, size: size, into: storage) != nil
+      else { return nil }
+      return FirmwareFileRead(storage: storage, bytes: Int(size))
+    }
+  }
+
+  private enum RecoveryPairPresence {
+    case absent
+    case complete
+    case incomplete
+    case unknown
+  }
+
+  private func recoveryPairPresence(
+    on fs: UnsafeRawPointer,
+    archivePath: UnsafeBufferPointer<UInt16>,
+    signaturePath: UnsafeBufferPointer<UInt16>
+  ) -> RecoveryPairPresence {
+    let archive = recoveryFilePresence(on: fs, path: archivePath)
+    let signature = recoveryFilePresence(on: fs, path: signaturePath)
+    if archive == .unknown || signature == .unknown { return .unknown }
+    if archive == .present && signature == .present { return .complete }
+    if archive == .absent && signature == .absent { return .absent }
+    return .incomplete
+  }
+
+  /// Measure, reserve and read a recovery archive and detached signature from
+  /// the same file-system volume. A complete pair on one volume and a partial
+  /// pair on another is never a valid recovery installation: independently
+  /// unique files could otherwise be combined across volumes even though the
+  /// signature authorizes only the archive beside it. Partial copies and
+  /// enumeration uncertainty both fail closed.
+  func readRecoveryBootSetPairMeasured(
+    _ image: UnsafeRawPointer, protocolFor: HandleProtocol, handles: LocateHandles,
+    archivePath: UnsafeBufferPointer<UInt16>, signaturePath: UnsafeBufferPointer<UInt16>,
+    scratch: UnsafeMutableRawBufferPointer,
+    reserveArchive: (UInt64) -> UnsafeMutableRawBufferPointer?,
+    reserveSignature: (UInt64) -> UnsafeMutableRawBufferPointer?
+  ) -> (archive: FirmwareFileRead, signature: FirmwareFileRead)? {
+    guard absoluteFilePath(archivePath), absoluteFilePath(signaturePath),
+      let archiveName = archivePath.baseAddress, let signatureName = signaturePath.baseAddress,
+      let bootDevice = loadedImageDevice(image, protocolFor: protocolFor),
+      let list = scratch.baseAddress, scratch.count >= MemoryLayout<UInt>.stride,
+      UInt(bitPattern: list) & 7 == 0,
+      disjointFirmwareStorage(
+        UInt64(UInt(bitPattern: list)), UInt64(scratch.count),
+        UnsafeRawPointer(archiveName), archivePath.count * MemoryLayout<UInt16>.stride),
+      disjointFirmwareStorage(
+        UInt64(UInt(bitPattern: list)), UInt64(scratch.count),
+        UnsafeRawPointer(signatureName), signaturePath.count * MemoryLayout<UInt16>.stride)
+    else { return nil }
+    var guid = (UInt64(0x11d2_6459_964e_5b22).littleEndian, UInt64(0x3b72_69c9_a000_398e).littleEndian)
+    var length = UInt(scratch.count)
+    let found: UnsafeRawPointer? = withUnsafeBytes(of: &guid) { bytes in
+      guard handles(2, bytes.baseAddress!, nil, &length, list) == 0,
+        length <= UInt(scratch.count), length % UInt(MemoryLayout<UInt>.stride) == 0
+      else { return nil }
+      var candidate: UnsafeRawPointer?
+      var matches = 0
+      var unknown = 0
+      for index in 0..<Int(length / UInt(MemoryLayout<UInt>.stride)) {
+        let bits = list.load(
+          fromByteOffset: index * MemoryLayout<UInt>.stride, as: UInt.self)
+        guard bits != 0, let handle = UnsafeRawPointer(bitPattern: bits)
+        else {
+          unknown += 1
+          continue
+        }
+        if handle == bootDevice { continue }
+        guard let fs = simpleFileSystem(on: handle, protocolFor: protocolFor)
+        else {
+          unknown += 1
+          continue
+        }
+        switch recoveryPairPresence(
+          on: fs, archivePath: archivePath, signaturePath: signaturePath
+        ) {
+        case .absent: break
+        case .complete:
+          matches += 1
+          candidate = fs
+        case .incomplete, .unknown: unknown += 1
+        }
+      }
+      return matches == 1 && unknown == 0 ? candidate : nil
+    }
+    guard let fs = found,
+      let archive = readMeasuredVolumeFile(fs, path: archivePath, reserve: reserveArchive),
+      let signature = readMeasuredVolumeFile(fs, path: signaturePath, reserve: reserveSignature)
+    else { return nil }
+    return (archive: archive, signature: signature)
+  }
+
   /// Determine a regular file's exact size and leave it positioned at zero.
   /// SetPosition(END) is defined for regular files, not directories.
   private func regularFileEndPosition(_ file: UnsafeRawPointer) -> UInt64? {

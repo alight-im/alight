@@ -379,6 +379,48 @@ public enum FirmwareExit {
       return readMeasuredBootFile(path: path, reserve: reserve)
     }
 
+    /// Read exactly the selected boot-set archive and the detached signature
+    /// beside it as one installation pair. Normal slots use the launching
+    /// volume. Recovery uses one volume only when it is the singleton complete
+    /// recovery pair; partial copies or inventory uncertainty are refusals,
+    /// so a signature can never be paired with an archive from another volume.
+    /// The two path scratches must be disjoint fixed storage for this call.
+    @unsafe public func readSelectedBootSetPair(
+      selection: ProtectedBootSelection,
+      archivePathScratch: UnsafeMutableBufferPointer<UInt16>,
+      signaturePathScratch: UnsafeMutableBufferPointer<UInt16>,
+      handleScratch: UnsafeMutableRawBufferPointer,
+      reserveArchive: (UInt64) -> UnsafeMutableRawBufferPointer?,
+      reserveSignature: (UInt64) -> UnsafeMutableRawBufferPointer?
+    ) -> (archive: FirmwareFileRead, signature: FirmwareFileRead)? {
+      guard let archiveCount = writeBootSetPath(selection, into: archivePathScratch),
+        let signatureCount = writeBootSetSignaturePath(selection, into: signaturePathScratch),
+        let archiveBase = archivePathScratch.baseAddress,
+        let signatureBase = signaturePathScratch.baseAddress,
+        let archivePathBytes = relocationExtent(
+          UnsafeRawPointer(archiveBase), archiveCount * MemoryLayout<UInt16>.stride),
+        let signaturePathBytes = relocationExtent(
+          UnsafeRawPointer(signatureBase), signatureCount * MemoryLayout<UInt16>.stride),
+        !archivePathBytes.overlaps(signaturePathBytes),
+        let usesRecovery = bootSetUsesRecoveryVolume(selection),
+        let protocolFor
+      else { return nil }
+      let archivePath = UnsafeBufferPointer(start: archiveBase, count: archiveCount)
+      let signaturePath = UnsafeBufferPointer(start: signatureBase, count: signatureCount)
+      if usesRecovery {
+        guard let handles else { return nil }
+        return readRecoveryBootSetPairMeasured(
+          image, protocolFor: protocolFor, handles: handles,
+          archivePath: archivePath, signaturePath: signaturePath,
+          scratch: handleScratch,
+          reserveArchive: reserveArchive, reserveSignature: reserveSignature)
+      }
+      guard let archive = readMeasuredBootFile(path: archivePath, reserve: reserveArchive),
+        let signature = readMeasuredBootFile(path: signaturePath, reserve: reserveSignature)
+      else { return nil }
+      return (archive: archive, signature: signature)
+    }
+
     /// Reserve a private EfiLoaderData extent while boot services are live.
     /// Holding this reservation, not seeing loader data in a descriptor, confers ownership.
     public func reserveLoaderPages(_ count: UInt) -> LoaderPages? {

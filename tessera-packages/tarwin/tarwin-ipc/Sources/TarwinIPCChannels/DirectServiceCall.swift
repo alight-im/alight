@@ -72,14 +72,17 @@ public struct DirectServiceCall<CPU: DirectSwitchCPU & ~Copyable>: ~Copyable {
   private let replyArea: ServiceArea
   private let serverTable: HandleReadView
   private let openService: UInt64
+  private let serverEnd: ChannelEnd
   init(
     loan: CPU.Donation, transaction: UInt64, deadline: UInt64,
-    replyArea: ServiceArea, serverTable: HandleReadView, openService: UInt64
+    replyArea: ServiceArea, serverTable: HandleReadView, openService: UInt64,
+    serverEnd: ChannelEnd
   ) {
     self.loan = loan
     self.replyArea = replyArea
     self.serverTable = serverTable
     self.openService = openService
+    self.serverEnd = serverEnd
     self.call = ServiceCall(
       transaction: transaction, deadline: deadline, context: loan.caller,
       server: loan.receiver.thread, state: .serving)
@@ -89,10 +92,35 @@ public struct DirectServiceCall<CPU: DirectSwitchCPU & ~Copyable>: ~Copyable {
   public var deadline: UInt64 { call.deadline }
   public var server: UInt64 { call.server }
 
-  public mutating func reply(
+  /// True only when every non-queue reply validation passes, the message
+  /// needs channel-path delivery, and that bounded queue cannot accept it.
+  /// The check is transport-only and moves nothing; the channel lock makes it
+  /// atomic with the immediately following reply attempt.
+  public func replyWouldBlock(
     transaction: UInt64, channel: borrowing ChannelPair, now: UInt64, cpu: inout CPU,
+    message: ServiceMessage, sender: borrowing HandleTable, receiver: borrowing HandleTable
+  ) -> Bool {
+    guard let open = channel.serviceOpen(openService), open,
+      deadline == .max || now < deadline,
+      receiver.owns(replyArea.table), sender.owns(serverTable),
+      serviceReplyTransactionValid(message.bytes, transaction: transaction)
+    else { return false }
+    let inline = message.bytes.count <= 128 && message.names.count <= 4
+      && message.bytes.count <= replyArea.bytes.count && message.names.count <= replyArea.names.count
+      && receiver.freeCount >= message.names.count
+    guard !inline else { return false }
+    var next = call
+    guard next.reply(transaction, cpu.running, now) else { return false }
+    return !channel.canSend(
+      from: serverEnd, byteCount: message.bytes.count, handleCount: message.names.count)
+  }
+
+  public mutating func reply(
+    transaction: UInt64, channel: inout ChannelPair, now: UInt64, cpu: inout CPU,
     message: ServiceMessage, sender: inout HandleTable,
-    receiver: inout HandleTable, invalidate: (UInt64) -> Void
+    receiver: inout HandleTable, invalidate: (UInt64) -> Void,
+    retire: (UnsafePointer<ObjectHeader>) -> Void = { _ in },
+    notify: (UnsafePointer<ObjectHeader>) -> Void = { _ in }
   ) -> Bool {
     guard let open = channel.serviceOpen(openService), open else { return false }
     // Deadline and peer death have their own exactly-once owners. If either
@@ -100,14 +128,27 @@ public struct DirectServiceCall<CPU: DirectSwitchCPU & ~Copyable>: ~Copyable {
     // donation live so the expiry or close drain can consume it, revoke the
     // loan and produce the caller's terminal completion exactly once.
     guard deadline == .max || now < deadline else { return false }
+    let areaMatches = receiver.owns(replyArea.table)
+    let inline = areaMatches && message.bytes.count <= 128 && message.names.count <= 4
+      && message.bytes.count <= replyArea.bytes.count && message.names.count <= replyArea.names.count
+      && receiver.freeCount >= message.names.count
     var next = call
     guard serviceReplyTransactionValid(message.bytes, transaction: transaction),
       sender.owns(serverTable), next.reply(transaction, cpu.running, now),
       cpu.reply(
         loan, now: now,
         deliver: {
-          message.deliver(
-            to: replyArea, sender: &sender, receiver: &receiver, invalidate: invalidate)
+          if inline {
+            return message.deliver(
+              to: replyArea, sender: &sender, receiver: &receiver, invalidate: invalidate)
+          }
+          guard areaMatches,
+            channel.canSend(
+              from: serverEnd, byteCount: message.bytes.count, handleCount: message.names.count)
+          else { return false }
+          return channel.send(
+            from: serverEnd, message.bytes, names: message.names, table: &sender,
+            invalidate: invalidate, retire: retire, notify: notify) == .ok
         })
     else { return false }
     call = next

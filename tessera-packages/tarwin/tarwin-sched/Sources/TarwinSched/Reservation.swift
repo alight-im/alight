@@ -1,7 +1,7 @@
 // Round up to parts per billion; never round a reservation down. Long
 // division avoids overflowing even for nanosecond periods near UInt64.max.
 public func reservationPpb(_ budget: UInt64, _ period: UInt64, _ deadline: UInt64) -> UInt64 {
-  if budget == 0 || budget > deadline || deadline > period { return 0 }
+  if budget == 0 || budget > deadline || budget > period { return 0 }
   return fractionPpb(numerator: budget, denominator: period, roundingUp: true)
 }
 
