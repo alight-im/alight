@@ -61,6 +61,18 @@ final class ThermalTests: XCTestCase {
     XCTAssertNil(thermalWork(for: 255))
   }
 
+  func testIncompleteComposedEvaluationCannotSelectACoolerBand() {
+    var governor = ClusterGovernor(limits: limits, now: 0)
+    let inconsistent = ThermalZoneEvaluation(
+      band: .nominal, zoneCount: 1, skinZoneCount: 0, staleCount: 0, complete: false)
+    XCTAssertTrue(
+      governor.refresh(evaluation: inconsistent) { frequency in
+        frequency == 1000
+      })
+    XCTAssertEqual(governor.band, .critical)
+    XCTAssertEqual(governor.maximumHz, 1000)
+  }
+
   func testSchedulerPolicyEscalatesInSpecOrderAndProtectsInteractiveWork() {
     for band in [ThermalBand.nominal, .fair] {
       let policy = thermalThrottlePolicy(for: band, limits: limits)

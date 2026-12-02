@@ -182,6 +182,21 @@ private func withThermalZones<Result>(
   #expect(governor.maximumHz == 0)
   #expect(unprogrammedInteractive == 0)
 
+  // An evaluation crossing the governor input boundary carries its validity
+  // with it. A composed incomplete evaluation cannot launder missing input
+  // into a cool band merely because its band field says Nominal.
+  programmed.removeAll()
+  let inconsistent = ThermalZoneEvaluation(
+    band: .nominal, zoneCount: 1, skinZoneCount: 0, staleCount: 0, complete: false)
+  let incompleteProgrammed = governor.refresh(evaluation: inconsistent) {
+    programmed.append($0)
+    return true
+  }
+  #expect(incompleteProgrammed)
+  #expect(programmed == [1_000])
+  #expect(governor.band == .critical)
+  #expect(governor.maximumHz == 1_000)
+
   // Reprogram successfully. Critical thermal policy does not throttle
   // interactive/deadline work by QoS quota, but utility/background exhaust
   // their conservative reservation exactly and UserInitiated has its own cap.
