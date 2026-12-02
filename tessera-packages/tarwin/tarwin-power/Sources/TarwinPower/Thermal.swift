@@ -64,6 +64,15 @@ public struct ClusterThermalLimits {
 }
 public enum ThermalWork { case background, utility, standard, initiated, interactive, deadline }
 
+private func thermalRemainingAllowance(_ cap: UInt64, _ used: UInt64) -> UInt64 {
+  used >= cap ? 0 : cap - used
+}
+
+private func thermalSaturatingAdd(_ used: UInt64, _ amount: UInt64) -> UInt64 {
+  let (sum, overflow) = used.addingReportingOverflow(amount)
+  return overflow ? .max : sum
+}
+
 /// Serialized with all dispatches for this cluster. A granted slice is a
 /// conservative reservation, not a retrospective charge. Unused time is
 /// never refunded by another CPU, policy change or QoS-class transition.
@@ -152,12 +161,20 @@ public struct ClusterGovernor: ~Copyable {
     switch work {
     case .interactive, .deadline: return n
     case .background, .utility:
-      if band == .serious || band == .critical { n = min(n, limits.low - lowUsed) }
+      if band == .serious || band == .critical {
+        n = min(n, thermalRemainingAllowance(limits.low, lowUsed))
+      }
     case .standard, .initiated: break
     }
-    if band == .critical && work == .initiated { n = min(n, limits.initiated - initiatedUsed) }
-    if work == .background || work == .utility { lowUsed += min(n, limits.low - lowUsed) }
-    if work == .initiated { initiatedUsed += min(n, limits.initiated - initiatedUsed) }
+    if band == .critical && work == .initiated {
+      n = min(n, thermalRemainingAllowance(limits.initiated, initiatedUsed))
+    }
+    // Usage is charged by the class admitted at the time, including while
+    // that class is still uncapped in a cooler band. A later escalation must
+    // see an already exhausted allowance as zero, never trap on subtraction
+    // or accidentally hand back the excess as new capacity.
+    if work == .background || work == .utility { lowUsed = thermalSaturatingAdd(lowUsed, n) }
+    if work == .initiated { initiatedUsed = thermalSaturatingAdd(initiatedUsed, n) }
     return n
   }
 }

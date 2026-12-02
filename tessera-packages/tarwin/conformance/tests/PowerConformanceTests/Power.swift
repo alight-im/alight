@@ -217,6 +217,48 @@ private func withThermalZones<Result>(
   #expect(deadlineSlice == 99)
 }
 
+@Test func thermalEscalationCountsUncappedUseAgainstLaterClassCaps() {
+  guard let limits = ClusterThermalLimits(
+    nominalHz: 4_000, fairHz: 3_000, seriousHz: 2_000, criticalHz: 1_000,
+    windowNs: 100, utilityBackgroundNs: 10, userInitiatedNs: 20)
+  else {
+    Issue.record("thermal conformance limits were rejected")
+    return
+  }
+  func zone(_ millidegrees: Int) -> ThermalZone {
+    ThermalZone(millidegrees: millidegrees, fair: 40_000, serious: 70_000, critical: 90_000)
+  }
+  var governor = ClusterGovernor(limits: limits, now: 0)
+  let nominalReady = governor.refresh(zones: [zone(0)], skin: nil, handheld: false, fresh: true) {
+    $0 == 4_000
+  }
+  let earlyBackground = governor.reserve(.background, now: 0, wanted: 15)
+  let earlyInitiated = governor.reserve(.initiated, now: 0, wanted: 25)
+  let seriousReady = governor.refresh(zones: [zone(70_000)], skin: nil, handheld: false, fresh: true) {
+    $0 == 2_000
+  }
+  let escalatedUtility = governor.reserve(.utility, now: 1, wanted: 1)
+  let seriousInitiated = governor.reserve(.initiated, now: 1, wanted: 5)
+  let criticalReady = governor.refresh(zones: [zone(90_000)], skin: nil, handheld: false, fresh: true) {
+    $0 == 1_000
+  }
+  let escalatedInitiated = governor.reserve(.initiated, now: 2, wanted: 1)
+  let protectedInteractive = governor.reserve(.interactive, now: 2, wanted: 1)
+
+  #expect(nominalReady)
+  #expect(earlyBackground == 15)
+  #expect(earlyInitiated == 25)
+  #expect(seriousReady)
+  // Fifteen CPU-ns already exceeded the ten CPU-ns low-class allowance before
+  // Serious began. The excess becomes zero remaining allowance, never an
+  // unsigned trap or a fresh budget.
+  #expect(escalatedUtility == 0)
+  #expect(seriousInitiated == 5)
+  #expect(criticalReady)
+  #expect(escalatedInitiated == 0)
+  #expect(protectedInteractive == 1)
+}
+
 @Test func wakeLocksRequireAuthorityAttributionAndFinalClose() {
   withWakeLocks(2) { locks in
     let unauthorized = locks.acquire(7, .system, false, kind: .cpu, deadline: 100)

@@ -6,7 +6,7 @@
  */
 #if defined(__riscv) && (__riscv_xlen == 64) && !defined(__linux__) && !defined(__APPLE__) && !defined(_WIN32)
 .option push
-.option arch, +zicfiss, +zicfilp, +h, +svinval, +v
+.option arch, +zicfiss, +zicfilp, +h, +svinval, +v, +zkr
 
 .equ TARWIN_RV64_CONTEXT_S0, 0
 .equ TARWIN_RV64_CONTEXT_S1, 8
@@ -1025,6 +1025,16 @@ tarwin_rv64_read_time:
 .globl tarwin_rv64_read_vlenb
 tarwin_rv64_read_vlenb:
     csrr a0, vlenb
+    ret
+
+/* Zkr seed-CSR poll. The architecture requires a read-write access; CSRRS
+   with rs1=x0 (the CSRR pseudo-instruction) is explicitly illegal because a
+   poll also flushes the wipe-on-read entropy word. The raw architectural value
+   is returned without retry or interpretation. Execute only after machine-wide
+   Zkr evidence and the platform's supervisor-access delegation are proved. */
+.globl tarwin_rv64_seed_csr
+tarwin_rv64_seed_csr:
+    csrrw a0, seed, zero
     ret
 
 /* Zicfiss/Zicfilp primitives. They fault if the corresponding supervisor

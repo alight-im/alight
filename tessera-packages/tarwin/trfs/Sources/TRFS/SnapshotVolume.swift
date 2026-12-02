@@ -93,6 +93,11 @@ public enum TrfsNodeKind: UInt8 {
 }
 
 public enum TrfsRenameMode { case noReplace, replace, exchange }
+private enum TrfsParentLookup: Equatable {
+  case absent
+  case damaged
+  case parent(UInt64)
+}
 public enum TrfsResizeResult: Equatable { case ok, busy, outOfRange, noSpace, failed }
 /// Classifies the root cause of the most recent failed publication attempt.
 /// The distinction is observable at the capability boundary: running out of
@@ -339,56 +344,91 @@ public struct TrfsVolume<M: TrfsMedia>: ~Copyable {
     case .symlink: return .symlink(id)
     }
   }
-  /// Enumerate the live entries of one directory in one immutable snapshot.
-  /// The backward walk is newest-first; ordering is a format artifact and is
-  /// not part of the namespace contract. A whiteout suppresses every older
-  /// entry of the same byte-exact name. The caller supplies a directory
-  /// object. Nil means invalid input, an unusable snapshot or media/integrity
-  /// failure; an empty live directory is the empty array, never nil.
-  public func entries(of directory: UInt64, in root: TrfsSnapshot) -> [TrfsDirectoryEntry]? {
+  /// Whether the same parent/name pair already occurs in the part of the
+  /// chain newer than `end`. Names are compared exactly and whiteouts count:
+  /// either kind of newer record suppresses the older record being examined.
+  /// This helper rescans rather than retaining a growable hash table so the
+  /// kernel enumerator needs no implicit allocation. TRFS v1's chain lookup
+  /// is already linear; indexed enumeration is a future format optimization.
+  private func newerDirectoryEntry(
+    in root: TrfsSnapshot, before end: TrfsSnapshot, parent: UInt64,
+    name: borrowing InlineArray<255, UInt8>, count: Int
+  ) -> Bool? {
+    var reference = root
+    while reference != end {
+      guard reference != .empty, record(reference) else { return nil }
+      let previous = TrfsSnapshot(p, 32)
+      if page[112] == 1 && p.word(8) == parent && Int(page[114]) == count {
+        var same = true
+        for index in 0..<count where page[128 + index] != name[index] {
+          same = false
+          break
+        }
+        if same { return true }
+      }
+      reference = previous
+    }
+    return false
+  }
+
+  /// Enumerate the live entries of one directory in one immutable snapshot
+  /// without heap storage. The backward walk is newest-first; ordering is a
+  /// format artifact and is not part of the namespace contract. A whiteout
+  /// suppresses every older entry of the same byte-exact name. The callback
+  /// receives borrowed name bytes valid only for that invocation and returns
+  /// false to stop early. The result is true for a complete walk, false for
+  /// callback stop, and nil for invalid input or media/integrity failure.
+  /// The callback must not mutate or reenter the volume because both use the
+  /// same serialized scratch page.
+  public func forEachEntry(
+    of directory: UInt64, in root: TrfsSnapshot,
+    body: (UInt64, TrfsNodeKind, UnsafeRawBufferPointer) -> Bool
+  ) -> Bool? {
     guard inode(directory, root)?.0 == .directory else { return nil }
-    var seen = Set<[UInt8]>()
-    var pending: [(name: [UInt8], id: UInt64)] = []
-    var needed = Set<UInt64>()
-    var kinds: [UInt64: TrfsNodeKind] = [:]
     var reference = root
     while reference != .empty {
       guard record(reference) else { return nil }
       let previous = TrfsSnapshot(p, 32)
       if page[112] == 1 && p.word(8) == directory {
-        let length = Int(page[114])
-        let name = Array(p[128..<(128 + length)])
-        let id = p.word(24)
-        if !seen.contains(name) {
-          seen.insert(name)
-          if id != 0 {
-            pending.append((name: name, id: id))
-            needed.insert(id)
+        let count = Int(page[114])
+        let child = p.word(24)
+        var name = InlineArray<255, UInt8>(repeating: 0)
+        for index in 0..<count { name[index] = page[128 + index] }
+        guard let seen = newerDirectoryEntry(
+          in: root, before: reference, parent: directory, name: name, count: count)
+        else { return nil }
+        if !seen && child != 0 {
+          guard let kind = inode(child, root)?.0 else { return nil }
+          var proceed = true
+          withUnsafeBytes(of: &name) { bytes in
+            guard let base = bytes.baseAddress else {
+              proceed = false
+              return
+            }
+            proceed = body(child, kind, UnsafeRawBufferPointer(start: base, count: count))
           }
+          if !proceed { return false }
         }
       }
       reference = previous
     }
-    reference = root
-    while reference != .empty, !needed.isEmpty {
-      guard record(reference) else { return nil }
-      let previous = TrfsSnapshot(p, 32)
-      if page[112] == 2 {
-        let id = p.word(8)
-        if needed.contains(id), let kind = TrfsNodeKind(rawValue: page[113]) {
-          kinds[id] = kind
-          needed.remove(id)
-        }
-      }
-      reference = previous
-    }
-    var entries: [TrfsDirectoryEntry] = []
-    for item in pending {
-      guard let kind = kinds[item.id] else { return nil }
-      entries.append(TrfsDirectoryEntry(id: item.id, kind: kind, name: item.name))
-    }
-    return entries
+    return true
   }
+
+#if !hasFeature(Embedded)
+  /// Enumerate live entries as hosted arrays. Kernel composition uses
+  /// `forEachEntry`; this convenience is compiled out of Embedded Swift
+  /// because every returned name allocates.
+  public func entries(of directory: UInt64, in root: TrfsSnapshot) -> [TrfsDirectoryEntry]? {
+    var result: [TrfsDirectoryEntry] = []
+    let completed = forEachEntry(of: directory, in: root) { id, kind, bytes in
+      result.append(TrfsDirectoryEntry(id: id, kind: kind, name: Array(bytes)))
+      return true
+    }
+    guard completed == true else { return nil }
+    return result
+  }
+#endif
   /// The format-level validity rule for one relative symbolic-link target.
   /// Namespace code uses this before publication rather than treating a bad
   /// caller input as an I/O or transaction failure.
@@ -511,11 +551,18 @@ public struct TrfsVolume<M: TrfsMedia>: ~Copyable {
     next += 1
     return r
   }
-  private mutating func append(
+  private static var emptyBytes: UnsafeRawBufferPointer {
+    UnsafeRawBufferPointer(start: nil, count: 0)
+  }
+
+  /// Append one metadata record. The name is borrowed only while the record
+  /// is encoded; kernel callers never need an allocating byte array.
+  private mutating func appendBytes(
     _ prev: TrfsSnapshot, tag: UInt8, id: UInt64, key: UInt64 = 0,
-    value: UInt64 = 0, name: [UInt8] = [], kind: UInt8 = 0,
+    value: UInt64 = 0, name: UnsafeRawBufferPointer, kind: UInt8 = 0,
     blob: TrfsSnapshot = .empty
   ) -> TrfsSnapshot? {
+    guard name.count <= 255 else { return nil }
     clear()
     page.put(0, Self.nodeMagic)
     page.put(8, id)
@@ -526,8 +573,19 @@ public struct TrfsVolume<M: TrfsMedia>: ~Copyable {
     page[112] = tag
     page[113] = kind
     page[114] = UInt8(name.count)
-    for i in name.indices { page[128 + i] = name[i] }
+    for i in 0..<name.count { page[128 + i] = name[i] }
     return appendPage(p)
+  }
+
+  private mutating func append(
+    _ prev: TrfsSnapshot, tag: UInt8, id: UInt64, key: UInt64 = 0,
+    value: UInt64 = 0, name: [UInt8], kind: UInt8 = 0,
+    blob: TrfsSnapshot = .empty
+  ) -> TrfsSnapshot? {
+    name.withUnsafeBytes { bytes in
+      appendBytes(
+        prev, tag: tag, id: id, key: key, value: value, name: bytes, kind: kind, blob: blob)
+    }
   }
   private var writable: Anchor? {
     guard !readonly, let a = state, a.generation < .max else { return nil }
@@ -551,7 +609,7 @@ public struct TrfsVolume<M: TrfsMedia>: ~Copyable {
     guard kind != .symlink, let a = writable, lookup(parent, name: name, in: a.head) == .absent
     else { return nil }
     let id = next
-    guard let i = append(a.head, tag: 2, id: id, kind: kind.rawValue),
+    guard let i = appendBytes(a.head, tag: 2, id: id, name: Self.emptyBytes, kind: kind.rawValue),
       let d = append(i, tag: 1, id: parent, value: id, name: name), commit(d, a)
     else { return nil }
     return id
@@ -567,8 +625,8 @@ public struct TrfsVolume<M: TrfsMedia>: ~Copyable {
     for i in target.indices { page[i] = target[i] }
     guard let blob = appendPage(p) else { return nil }
     let id = next
-    guard let i = append(a.head, tag: 2, id: id, value: UInt64(target.count),
-      kind: TrfsNodeKind.symlink.rawValue, blob: blob),
+    guard let i = appendBytes(a.head, tag: 2, id: id, value: UInt64(target.count),
+      name: Self.emptyBytes, kind: TrfsNodeKind.symlink.rawValue, blob: blob),
       let d = append(i, tag: 1, id: parent, value: id, name: name), commit(d, a)
     else { return nil }
     return id
@@ -611,12 +669,72 @@ public struct TrfsVolume<M: TrfsMedia>: ~Copyable {
     return commit(added, a)
   }
 
+  /// Find the live parent entry of a directory object. Directory objects are
+  /// tree nodes, so exactly one newest non-whiteout entry may value the child.
+  /// Older links suppressed by rename whiteouts are not parents, and a second
+  /// live link is damage rather than permission to choose one. The nested
+  /// newest-record check rescans fixed chain state; no growable link index is
+  /// needed.
+  private func parentOfDirectory(_ child: UInt64, in root: TrfsSnapshot) -> TrfsParentLookup {
+    var reference = root
+    var found = false
+    var foundParent: UInt64 = 0
+    while reference != .empty {
+      guard record(reference) else { return .damaged }
+      let previous = TrfsSnapshot(p, 32)
+      if page[112] == 1, p.word(24) == child {
+        let parent = p.word(8)
+        guard parent != 0, parent != child else { return .damaged }
+        let count = Int(page[114])
+        var entryName = InlineArray<255, UInt8>(repeating: 0)
+        for index in 0..<count { entryName[index] = page[128 + index] }
+        guard let superseded = newerDirectoryEntry(
+          in: root, before: reference, parent: parent, name: entryName, count: count)
+        else { return .damaged }
+        if !superseded {
+          if found { return .damaged }
+          found = true
+          foundParent = parent
+        }
+      }
+      reference = previous
+    }
+    return found ? .parent(foundParent) : .absent
+  }
+
+  /// Walk upward through directory parents without recursion or a growable
+  /// visited set. Object IDs are not ordered by parentage after a valid move:
+  /// an older directory may be moved beneath a younger one. The walk therefore
+  /// uses the volume's sector count as a hard corruption cut rather than
+  /// assuming monotonic IDs; a cycle must repeat within fewer records than
+  /// the partition can hold.
+  private func lineageContains(
+    _ ancestor: UInt64, start: UInt64, in root: TrfsSnapshot
+  ) -> Bool? {
+    if start == ancestor { return true }
+    if ancestor == 0 || start <= 1 { return false }
+    var current = start
+    var steps: UInt64 = 0
+    while current != ancestor {
+      if current <= 1 { return false }
+      guard steps < io.blocks else { return nil }
+      steps += 1
+      switch parentOfDirectory(current, in: root) {
+      case .damaged: return nil
+      case .absent: return false
+      case .parent(let parent):
+        if parent == current { return nil }
+        current = parent
+      }
+    }
+    return true
+  }
+
   /// Move a directory to an absent destination without replacing or exchanging
   /// it. The destination parent must not be the directory or one of its
   /// descendants: TRFS directories form a tree, and publishing such a move
   /// would create a cycle that every later snapshot walk would have to carry.
-  /// The scan is bounded by the live subtree being moved and rejects duplicate
-  /// directory references as corruption rather than risking a second visit.
+  /// The cycle proof walks the destination's parent lineage in fixed state.
   public mutating func moveDirectory(
     _ parent: UInt64, name: [UInt8], to dir: UInt64, as dest: [UInt8]
   ) -> Bool {
@@ -625,17 +743,7 @@ public struct TrfsVolume<M: TrfsMedia>: ~Copyable {
       id != 1, lookup(dir, name: dest, in: a.head) == .absent,
       inode(dir, a.head)?.0 == .directory
     else { return false }
-    if dir == id { return false }
-    var stack = [id]
-    var seen = Set<UInt64>([id])
-    while let current = stack.popLast() {
-      guard let children = entries(of: current, in: a.head) else { return false }
-      for child in children where child.kind == .directory {
-        if child.id == dir || child.id == 1 { return false }
-        guard seen.insert(child.id).inserted else { return false }
-        stack.append(child.id)
-      }
-    }
+    guard lineageContains(id, start: dir, in: a.head) == false else { return false }
     guard let whiteout = append(a.head, tag: 1, id: parent, name: name),
       let added = append(whiteout, tag: 1, id: dir, value: id, name: dest)
     else { return false }
@@ -653,6 +761,11 @@ public struct TrfsVolume<M: TrfsMedia>: ~Copyable {
   /// recursive removal never follows links and publishes every whiteout under
   /// one anchor, so a power cut cannot expose a half-removed subtree. Directory
   /// objects and their data remain reachable through open handles/old roots.
+  ///
+  /// The recursive walk uses the original chain plus parent-lineage rescans,
+  /// not a heap stack of the subtree. Only the newest live entry for each
+  /// parent/name pair is whiteouted. Duplicate and already-whiteouted names do
+  /// not consume never-recycled v1 sectors.
   public mutating func unlinkDirectory(
     _ parent: UInt64, name: [UInt8], recursive: Bool = false
   ) -> Bool {
@@ -660,29 +773,52 @@ public struct TrfsVolume<M: TrfsMedia>: ~Copyable {
     guard let a = writable, case .directory(let root) = lookup(parent, name: name, in: a.head),
       root != 1
     else { return false }
-    guard let initial = entries(of: root, in: a.head) else { return false }
-    if !recursive { return initial.isEmpty && unlinkFileLikeDirectory(parent, name: name, base: a) }
 
-    var whiteouts: [(parent: UInt64, name: [UInt8])] = []
-    var stack: [(parent: UInt64, name: [UInt8], id: UInt64)] = [(parent, name, root)]
-    var seen = Set<UInt64>([root])
-    while let directory = stack.popLast() {
-      whiteouts.append((parent: directory.parent, name: directory.name))
-      guard let children = entries(of: directory.id, in: a.head) else { return false }
-      for child in children {
-        if child.kind == .directory {
-          guard child.id != 1, seen.insert(child.id).inserted else { return false }
-          stack.append((parent: directory.id, name: child.name, id: child.id))
-        } else {
-          whiteouts.append((parent: directory.id, name: child.name))
+    if !recursive {
+      var nonempty = false
+      let enumeration = forEachEntry(of: root, in: a.head) { _, _, _ in
+        nonempty = true
+        return false
+      }
+      guard let completed = enumeration else { return false }
+      // A false completion is the deliberate early stop after the first child.
+      guard completed || nonempty else { return false }
+      return !nonempty && unlinkFileLikeDirectory(parent, name: name, base: a)
+    }
+
+    var head = a.head
+    guard let first = append(head, tag: 1, id: parent, name: name) else { return false }
+    head = first
+
+    var reference = a.head
+    while reference != .empty {
+      guard record(reference) else { return false }
+      let previous = TrfsSnapshot(p, 32)
+      if page[112] == 1 {
+        let entryParent = p.word(8)
+        let child = p.word(24)
+        let count = Int(page[114])
+        var entryName = InlineArray<255, UInt8>(repeating: 0)
+        for index in 0..<count { entryName[index] = page[128 + index] }
+        if child != 0,
+          lineageContains(root, start: entryParent, in: a.head) == true,
+          newerDirectoryEntry(
+            in: a.head, before: reference, parent: entryParent,
+            name: entryName, count: count) == false
+        {
+          var nextHead: TrfsSnapshot?
+          withUnsafeBytes(of: &entryName) { bytes in
+            if let base = bytes.baseAddress {
+              nextHead = appendBytes(
+                head, tag: 1, id: entryParent,
+                name: UnsafeRawBufferPointer(start: base, count: count))
+            }
+          }
+          guard let next = nextHead else { return false }
+          head = next
         }
       }
-    }
-    var head = a.head
-    for whiteout in whiteouts {
-      guard let next = append(head, tag: 1, id: whiteout.parent, name: whiteout.name)
-      else { return false }
-      head = next
+      reference = previous
     }
     return commit(head, a)
   }
@@ -692,48 +828,57 @@ public struct TrfsVolume<M: TrfsMedia>: ~Copyable {
     guard let removed = append(base.head, tag: 1, id: parent, name: name) else { return false }
     return commit(removed, base)
   }
-  /// Newest live page mappings of one file in one immutable root. The walk is
-  /// newest-first; truncate barriers only suppress mappings older than that
-  /// barrier, never mappings already seen closer to the head.
-  private func mappings(of file: UInt64, in root: TrfsSnapshot) -> [UInt64: TrfsSnapshot]? {
-    var result: [UInt64: TrfsSnapshot] = [:]
-    var newestBarrierKey: UInt64?
+  /// Whether a mapping record is the newest mapping for its page and is not
+  /// suppressed by a truncate barrier newer than the record. The scan uses
+  /// only chain state so cloning needs no growable index map. Indexes copied
+  /// by the clone are unique, so their publication order is immaterial.
+  private func mappingIsLive(
+    in root: TrfsSnapshot, before end: TrfsSnapshot, file: UInt64, index: UInt64
+  ) -> Bool? {
     var reference = root
-    while reference != .empty {
-      guard record(reference) else { return nil }
+    while reference != end {
+      guard reference != .empty, record(reference) else { return nil }
       let previous = TrfsSnapshot(p, 32)
       if p.word(8) == file {
-        if page[112] == 3 {
-          let index = p.word(16)
-          if result[index] == nil && newestBarrierKey.map({ index >= $0 }) != true {
-            result[index] = TrfsSnapshot(p, 72)
-          }
-        } else if page[112] == 4 {
-          newestBarrierKey = min(newestBarrierKey ?? .max, p.word(16))
-        }
+        if page[112] == 3 && p.word(16) == index { return false }
+        if page[112] == 4 && index >= p.word(16) { return false }
       }
       reference = previous
     }
-    return result
+    return true
   }
+
   /// Make destination's bytes exactly source's bytes, sharing immutable data
   /// sectors. A leading barrier invalidates every older destination mapping;
   /// cloned references are newer than it and future writes copy-on-write.
+  /// Live source mappings are selected by bounded rescans rather than a
+  /// heap dictionary, keeping the in-kernel operation allocation-free.
   public mutating func cloneFile(_ destination: UInt64, from source: UInt64) -> Bool {
     beginMutation()
     guard let a = writable, let size = length(source, in: a.head), length(destination, in: a.head) != nil
     else { return false }
     if destination == source { return true }
-    guard let pages = mappings(of: source, in: a.head),
-      var head = append(a.head, tag: 4, id: destination, key: 0)
+    guard var head = appendBytes(a.head, tag: 4, id: destination, key: 0, name: Self.emptyBytes)
     else { return false }
-    for index in pages.keys.sorted() {
-      guard let blob = pages[index],
-        let mapping = append(head, tag: 3, id: destination, key: index, blob: blob)
-      else { return false }
-      head = mapping
+    var reference = a.head
+    while reference != .empty {
+      guard record(reference) else { return false }
+      let previous = TrfsSnapshot(p, 32)
+      if page[112] == 3 && p.word(8) == source {
+        let index = p.word(16)
+        let blob = TrfsSnapshot(p, 72)
+        guard let live = mappingIsLive(in: a.head, before: reference, file: source, index: index)
+        else { return false }
+        if live {
+          guard let mapping = appendBytes(
+            head, tag: 3, id: destination, key: index, name: Self.emptyBytes, blob: blob)
+          else { return false }
+          head = mapping
+        }
+      }
+      reference = previous
     }
-    guard let inode = append(head, tag: 2, id: destination, value: size, kind: 1)
+    guard let inode = appendBytes(head, tag: 2, id: destination, value: size, name: Self.emptyBytes, kind: 1)
     else { return false }
     return commit(inode, a)
   }
@@ -770,16 +915,16 @@ public struct TrfsVolume<M: TrfsMedia>: ~Copyable {
           else { return .failed }
           for i in tail..<4096 { page[i] = 0 }
           guard let blob = appendPage(p),
-            let map = append(head, tag: 3, id: file, key: index, blob: blob)
+            let map = appendBytes(head, tag: 3, id: file, key: index, name: Self.emptyBytes, blob: blob)
           else { return lastFailure == .spaceExhausted ? .noSpace : .failed }
           head = map
         }
       }
-      guard let barrier = append(head, tag: 4, id: file, key: index + (tail == 0 ? 0 : 1))
+      guard let barrier = appendBytes(head, tag: 4, id: file, key: index + (tail == 0 ? 0 : 1), name: Self.emptyBytes)
       else { return lastFailure == .spaceExhausted ? .noSpace : .failed }
       head = barrier
     }
-    guard let inode = append(head, tag: 2, id: file, value: size, kind: 1), commit(inode, a)
+    guard let inode = appendBytes(head, tag: 2, id: file, value: size, name: Self.emptyBytes, kind: 1), commit(inode, a)
     else { return lastFailure == .spaceExhausted ? .noSpace : .failed }
     return .ok
   }
@@ -804,7 +949,7 @@ public struct TrfsVolume<M: TrfsMedia>: ~Copyable {
     for offset in 0..<count {
       clear()
       guard let blob = appendPage(p),
-        let data = append(head, tag: 3, id: file, key: index + offset, blob: blob)
+        let data = appendBytes(head, tag: 3, id: file, key: index + offset, name: Self.emptyBytes, blob: blob)
       else { return false }
       head = data
     }
@@ -837,11 +982,11 @@ public struct TrfsVolume<M: TrfsMedia>: ~Copyable {
       clear()
       page.copyMemory(from: .init(rebasing: bytes[pos..<min(bytes.count, pos + 4096)]))
       guard let blob = appendPage(p),
-        let data = append(head, tag: 3, id: file, key: index + UInt64(pos / 4096), blob: blob)
+        let data = appendBytes(head, tag: 3, id: file, key: index + UInt64(pos / 4096), name: Self.emptyBytes, blob: blob)
       else { return false }
       head = data
     }
-    guard let i = append(head, tag: 2, id: file, value: max(size, end), kind: 1)
+    guard let i = appendBytes(head, tag: 2, id: file, value: max(size, end), name: Self.emptyBytes, kind: 1)
     else { return false }
     return commit(i, a)
   }

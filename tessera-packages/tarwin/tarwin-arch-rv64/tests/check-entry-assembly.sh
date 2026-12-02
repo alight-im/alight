@@ -56,6 +56,7 @@ for symbol in \
   tarwin_imsic_write \
   tarwin_rv64_read_time \
   tarwin_rv64_read_vlenb \
+  tarwin_rv64_seed_csr \
   tarwin_rv64_write_ssp \
   tarwin_rv64_ssrdp \
   tarwin_rv64_sspush \
