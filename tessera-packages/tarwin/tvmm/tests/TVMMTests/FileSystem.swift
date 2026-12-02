@@ -439,6 +439,73 @@ private func fileSystemScaleBatchesAreConstant(_ times: [UInt64], floor: UInt64)
   #expect(host.requests.last?.opcode == 2 && host.requests.last?.highPriority == true)
 }
 
+@Test func virtioFsPciRetriesARetainedFrameWithItsExactBytes() throws {
+  let host = FolderPort()
+  let device = try #require(
+    VirtioFS(queueSize: 4, requestQueues: 1, vectors: 3, tag: Array("shared".utf8), host: host))
+  let base: UInt64 = 0xc000_0000
+  let bridge = try #require(VirtioPCIBridge(aperture: .init(base: base, length: 1 << 20)))
+  try #require(bridge.install(device.function, slot: 0))
+  func put(_ at: UInt64, _ width: Int, _ value: UInt64) -> Bool {
+    bridge.write(address: base + at, width: width, value: value)
+  }
+  try #require(bridge.configWrite(offset: 16, width: 4, value: base))
+  try #require(bridge.configWrite(offset: 4, width: 2, value: 6))
+  try #require(put(20, 1, 1) && put(20, 1, 3) && put(8, 4, 1) && put(12, 4, 1))
+  try #require(put(20, 1, 11))
+  try #require(put(22, 2, 1) && put(32, 8, 0) && put(40, 8, 128) && put(48, 8, 256))
+  try #require(put(28, 2, 1) && put(20, 1, 15))
+  #expect(host.pinCount == 1)
+
+  // Initialize the session through request queue one.
+  let initFrame = fuseInput(
+    opcode: 26, unique: 0x1122_3344_5566_7788,
+    payload: initPayload(minor: 40, flags: 1 << 5))
+  for (index, byte) in initFrame.enumerated() { host.bytes[512 + index] = byte }
+  host.put(0, 512, 8)
+  host.put(8, UInt64(initFrame.count), 4)
+  host.put(12, 1, 2)
+  host.put(14, 1, 2)
+  host.put(16, 1024, 8)
+  host.put(24, 256, 4)
+  host.put(28, 2, 2)
+  host.put(132, 0, 2)
+  host.put(130, 1, 2)
+  #expect(put(4100, 2, 1))
+  #expect(host.load16Acquire(258) == 1)
+
+  // A lookup is refused by the folder service before effect. Its frame and
+  // descriptor chain are still uncompleted driver memory, so both may then
+  // be overwritten before the service becomes ready.
+  let lookup = fuseInput(opcode: 1, unique: 9, nodeid: 1, payload: Array("file\0".utf8))
+  for (index, byte) in lookup.enumerated() { host.bytes[640 + index] = byte }
+  host.put(32, 640, 8)
+  host.put(40, UInt64(lookup.count), 4)
+  host.put(44, 1, 2)
+  host.put(46, 3, 2)
+  host.put(48, 1500, 8)
+  host.put(56, 256, 4)
+  host.put(60, 2, 2)
+  host.put(134, 2, 2)
+  host.put(130, 2, 2)
+  host.answers = [.wait]
+  #expect(put(4100, 2, 1))
+  #expect(host.requests.count == 1 && host.requests[0].payload == Array("file\0".utf8))
+  #expect(host.waiting.last?.0 == 1 && host.waiting.last?.1 == true)
+  #expect(host.load16Acquire(258) == 1)
+
+  let mutated = fuseInput(opcode: 1, unique: 9, nodeid: 1, payload: Array("evil\0".utf8))
+  for (index, byte) in mutated.enumerated() { host.bytes[640 + index] = byte }
+  host.put(32, 3000, 8)
+  host.answers = [.reply([0xaa])]
+  #expect(device.resume(queue: 1))
+  #expect(host.requests.count == 2)
+  #expect(host.requests.map(\.payload) == [Array("file\0".utf8), Array("file\0".utf8)])
+  #expect(host.load16Acquire(258) == 2)
+  #expect(vword(host.bytes, 268, 4) == 2 && vword(host.bytes, 272, 4) == 17)
+  #expect(host.bytes[1516] == 0xaa)
+}
+
 @Test func virtioFsDaxPublishesSharedMemoryAndAccessesPinnedFileBytes() throws {
   let host = FolderPort()
   host.daxMapAlignment = 12
