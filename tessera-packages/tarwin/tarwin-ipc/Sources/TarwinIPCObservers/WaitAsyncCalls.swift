@@ -40,7 +40,8 @@ public struct WaitAsyncCalls<C: SignalCaller>: CallProvider {
     case .wrongType: code = 3
     case .denied: code = 4
     // A system call arms under locks it may wait for, so it is never busy.
-    case .limit, .busy: code = 33
+    // Fixed observer-list and completion-reservation storage is kernel memory.
+    case .limit, .busy: code = 30
     }
     return CallResult(status: syscallStatus(code, 1))
   }

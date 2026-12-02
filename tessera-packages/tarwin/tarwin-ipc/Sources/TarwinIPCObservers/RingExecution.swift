@@ -109,7 +109,7 @@ private func signalError(_ result: SignalArmResult) -> UInt32 {
   case .invalidHandle: return 2
   case .wrongType: return 3
   case .denied: return 4
-  case .limit, .busy: return 33
+  case .limit, .busy: return 30
   }
 }
 

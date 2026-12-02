@@ -108,7 +108,7 @@ extension KernelObserverContext: SignalCaller {
   /// on the object's observer list, under the table lock and then the
   /// list's. `body` checks the Wait right and the destination port itself
   /// and delivers at once when the signals are already asserted. An object
-  /// with no list is given one; an exhausted pool is the limit error.
+  /// with no list is given one; an exhausted fixed pool is memory exhaustion.
   // Invariant: The header comes from a name the locked table holds, so it
   // stays referenced for the whole use.
   public mutating func withObservers(

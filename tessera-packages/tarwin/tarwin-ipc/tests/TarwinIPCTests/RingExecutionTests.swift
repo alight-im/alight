@@ -161,6 +161,15 @@ final class RingExecutionTests: XCTestCase {
     }
   }
 
+  func testSignalCapacityRefusalCompletesOutOfMemory() {
+    let record = submissionRecord(1, object: 44, key: 88, 5, 0)
+    ringCapture(record) { work, queue, table in
+      work.backend.signalResult = SignalRingArmResult(status: .limit, wake: 0)
+      _ = work.capture(process: 7, port: 99, record: record, table: &table, at: 100, queue: &queue)
+      XCTAssertEqual(queue.take()?.error, 30)
+    }
+  }
+
   func testTimerSubmissionDispatchesAndRejectionUsesTimerKind() {
     let record = submissionRecord(3, object: 45, key: 89, 1000, 7, 50, 1)
     ringCapture(record) { work, queue, table in
