@@ -151,7 +151,9 @@ private func checkedTreeFailure(
     Issue.record("valid arm64 device-tree inventory refused")
     return
   }
-  #expect(armTotal == 2 && arm.allSatisfy(\.usesPSCI))
+  #expect(
+    armTotal.processorCount == 2 && armTotal.treeBytes == UInt64(armTree.count)
+      && arm.allSatisfy(\.usesPSCI))
 
   let rvTree = bootInventoryMachine(cpus: [
     bootInventoryCPU(0, extensions: ["i", "sstc", "zicntr", "ssaia"]),
@@ -166,7 +168,8 @@ private func checkedTreeFailure(
     return
   }
   #expect(
-    rvTotal == 2 && rv[0].sstcFrequency == 10_000_000 && rv[0].supervisorAIA
+    rvTotal.processorCount == 2 && rvTotal.treeBytes == UInt64(rvTree.count)
+      && rv[0].sstcFrequency == 10_000_000 && rv[0].supervisorAIA
       && !rv[1].supervisorAIA)
 }
 

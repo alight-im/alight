@@ -87,6 +87,12 @@ public enum EarlyBootCompositionFailure: Error, Equatable {
   /// The unchanged failure evidence of flattened-device-tree `/cpus`
   /// validation for a device-tree processor inventory.
   case deviceTreeInventoryAdmission(DeviceTreeProcessorInventoryFailure)
+  /// The complete device tree whose inventory was admitted is not owned the
+  /// way the immutable handoff memory map requires. The structural handoff
+  /// proof covers only the header prefix; allocator overlap or missing
+  /// non-allocator backing anywhere in the full tree is exact refusal
+  /// evidence before the inventory artifact exists.
+  case deviceTreeInventoryOwnership(DeviceTreeOwnershipFailure)
   /// The startup controller is for a different processor family than the
   /// inventory admission parsed. Equal hardware numbers in another family are
   /// not evidence for this machine.
@@ -473,25 +479,44 @@ public struct EarlyBootComposition {
   /// re-based at that root, so no caller-supplied table address can become a
   /// second opinion. `storage` is caller-pinned inventory scratch whose first
   /// returned entries become the composition's immutable publication evidence.
+  /// `map` must be the same pinned memory-map byte extent handoff admission
+  /// validated: after the one-pass tree parse the complete consumed tree
+  /// extent is bound against that ownership evidence before the artifact
+  /// exists, so allocator memory can never become processor-inventory
+  /// authority.
   @_semantics("tarwin.context.any")
   @unsafe public mutating func admitDeviceTreeProcessorInventory<S: ByteSource>(
     _ source: S, family: ProcessorFamily,
-    into storage: UnsafeMutableBufferPointer<FirmwareProcessor>
+    into storage: UnsafeMutableBufferPointer<FirmwareProcessor>,
+    map: UnsafeRawBufferPointer, at mapAddress: UInt64
   ) -> Result<Int, EarlyBootCompositionFailure> {
     guard let info = bootInfo else { return .failure(.ordering(.handoffNotAdmitted)) }
     guard info.deviceTree != 0 else { return .failure(.processorInventoryAbsentInHandoff) }
     guard deviceTreeProcessorInventory == nil else {
       return .failure(.processorInventoryAlreadyAdmitted)
     }
+    guard info.mapAddress == mapAddress else {
+      return .failure(
+        .memoryMapAddressMismatch(admitted: info.mapAddress, presented: mapAddress))
+    }
     let tree = WindowedSource(source: source, base: info.deviceTree)
     switch TarwinBoot.admitTreeProcessors(tree, family: family, into: storage) {
     case .failure(let failure):
       return .failure(.deviceTreeInventoryAdmission(failure))
-    case .success(let count):
-      deviceTreeProcessorInventory = UnsafeBufferPointer(rebasing: storage[..<count])
-      deviceTreeProcessorInventoryFamily = family
-      admittedDeviceTreeProcessorCount = count
-      return .success(count)
+    case .success(let inventory):
+      switch bindDeviceTreeOwnership(
+        base: info.deviceTree, bytes: inventory.treeBytes,
+        map: map, mapCount: info.mapCount)
+      {
+      case .failure(let failure):
+        return .failure(.deviceTreeInventoryOwnership(failure))
+      case .success:
+        let count = inventory.processorCount
+        deviceTreeProcessorInventory = UnsafeBufferPointer(rebasing: storage[..<count])
+        deviceTreeProcessorInventoryFamily = family
+        admittedDeviceTreeProcessorCount = count
+        return .success(count)
+      }
     }
   }
 
