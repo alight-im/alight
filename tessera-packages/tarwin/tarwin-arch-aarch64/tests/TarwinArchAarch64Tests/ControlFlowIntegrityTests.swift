@@ -12,6 +12,15 @@ import Testing
   #expect(!ArmControlFlowSCTLR.kernelControlFlowEnabled(in: 0))
 }
 
+@Test func epanControlIsExactAndConditionalEvidence() {
+  let baseline: UInt64 = 0x30c5_0835
+  let written = ArmEnhancedPrivilegedAccessControl.controlWrite(current: baseline)
+  #expect(written == baseline | (UInt64(1) << 57))
+  #expect(written & baseline == baseline)
+  #expect(ArmEnhancedPrivilegedAccessControl.enabled(in: written))
+  #expect(!ArmEnhancedPrivilegedAccessControl.enabled(in: baseline))
+}
+
 @Test func pacKeyLayoutMatchesTheAssemblyStorageOrder() {
   #expect(ArmKernelPACKeyLayout.size == 80)
   #expect(ArmKernelPACKeyLayout.apiaLo == 0 && ArmKernelPACKeyLayout.apiaHi == 8)
