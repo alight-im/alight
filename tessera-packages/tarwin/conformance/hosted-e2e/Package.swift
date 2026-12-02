@@ -19,6 +19,7 @@ let package = Package(
     ]),
     .executableTarget(name: "HostedIORunner", dependencies: [
       "HostedIOChecks", .product(name: "TarwindKernel", package: "tarwin-hosted"),
+      .product(name: "TRFS", package: "trfs"),
       .product(name: "TarwinTaskTransport", package: "tarwin-task"),
     ]),
     .testTarget(name: "HostedIOChecksTests", dependencies: [
