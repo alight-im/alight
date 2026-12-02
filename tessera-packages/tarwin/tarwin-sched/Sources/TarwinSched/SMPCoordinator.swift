@@ -66,6 +66,21 @@ public struct SchedulerThreadPlacement: Equatable, Sendable {
     self.jobLimitPpb = jobLimitPpb
     self.entitled = entitled
   }
+
+  /// Apply one work interval's history-derived core demand as a floor for a
+  /// balancing candidate. This is the placement-closure form of the wake
+  /// composition: the candidate must be a live interval member, and the
+  /// interval floor never erases the caller's independent demand, admission
+  /// or feature metadata.
+  public func withWorkIntervalDemand(
+    thread: UInt64, interval: borrowing WorkInterval, now: UInt64
+  ) -> Self? {
+    guard interval.containsMember(thread) else { return nil }
+    return SchedulerThreadPlacement(
+      job: job, requiredFeatures: requiredFeatures,
+      demand: max(demand, interval.demand(thread, now: now)),
+      jobUsedPpb: jobUsedPpb, jobLimitPpb: jobLimitPpb, entitled: entitled)
+  }
 }
 
 public enum SchedulerWakeRejection: Equatable, Sendable {
@@ -545,6 +560,44 @@ public struct SchedulerSMPCoordinator<Machine: SchedulerMachine>: ~Copyable, @un
 
   private func rejection(_ reason: SchedulerWakeRejection) -> SchedulerWakeOutcome {
     .rejected(reason)
+  }
+
+  /// Core-placement demand floor from one work interval's completion history.
+  /// The interval's remaining-work estimate is work the member itself may have
+  /// to execute, so it is a floor over the caller's independent thread demand
+  /// rather than an additive second charge. A nonmember is invalid evidence:
+  /// placement cannot silently fall back to an interval-unaware choice after
+  /// the caller asked for this interval composition.
+  public borrowing func workIntervalPlacementDemand(
+    thread: UInt64, baseDemand: UInt32, interval: borrowing WorkInterval, now: UInt64
+  ) -> UInt32? {
+    guard interval.containsMember(thread) else { return nil }
+    return max(baseDemand, interval.demand(thread, now: now))
+  }
+
+  /// Wake one interval member using the interval-aware demand floor. With
+  /// several concurrent intervals, the owner takes the maximum of their
+  /// placement demands into `baseDemand` first; this single-interval overload
+  /// then applies the same maximum without summing shared work twice. Every
+  /// admission, migration and hard-placement rule is exactly the primitive
+  /// wake operation's.
+  public borrowing func wake(
+    thread: UInt64, now: UInt64, job: UInt64, requiredFeatures: UInt64,
+    baseDemand: UInt32, workInterval: borrowing WorkInterval,
+    jobUsedPpb: UInt64, jobLimitPpb: UInt64, entitled: Bool,
+    environments: UnsafeBufferPointer<SchedulerCPUEnvironment>,
+    scratch: UnsafeMutableBufferPointer<CpuOffer>,
+    ledger: inout DeadlineClusterLedger,
+    migrateMachineFrame: (UInt64, Int, Int) -> Bool
+  ) -> SchedulerWakeOutcome {
+    guard let demand = workIntervalPlacementDemand(
+      thread: thread, baseDemand: baseDemand, interval: workInterval, now: now)
+    else { return rejection(.invalidRequest) }
+    return wake(
+      thread: thread, now: now, job: job, requiredFeatures: requiredFeatures,
+      demand: demand, jobUsedPpb: jobUsedPpb, jobLimitPpb: jobLimitPpb,
+      entitled: entitled, environments: environments, scratch: scratch,
+      ledger: &ledger, migrateMachineFrame: migrateMachineFrame)
   }
 
   /// Wake one sleeping or suspended thread on the CPU selected by section

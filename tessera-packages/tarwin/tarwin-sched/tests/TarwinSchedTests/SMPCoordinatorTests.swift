@@ -365,6 +365,86 @@ final class SMPCoordinatorTests: XCTestCase {
     }
   }
 
+  func testWorkIntervalWakeUsesCompletionHistoryForCoreChoice() {
+    let fixture = SMPFixture([
+      SMPTopology(cluster: 0, capacity: 80, energy: 1),
+      SMPTopology(cluster: 1, capacity: 100, energy: 2),
+    ])
+    XCTAssertTrue(fixture.heart(0).pointee.create(id: 1, qos: SchedClass.normal))
+    XCTAssertEqual(fixture.heart(0).pointee.wake(1, now: 0), .leftIdle(to: 1))
+    XCTAssertEqual(fixture.heart(0).pointee.blockRunning(now: 10), .enteredIdle(from: 1))
+
+    var members = [UInt64](repeating: 0, count: 1)
+    members.withUnsafeMutableBufferPointer { storage in
+      guard var interval = WorkInterval(owner: 9, referenceCapacity: 100, members: storage)
+      else { return XCTFail() }
+      XCTAssertTrue(interval.join(1, by: 9))
+      guard let first = interval.begin(by: 9, start: 0, deadline: 100) else { return XCTFail() }
+      XCTAssertTrue(interval.charge(1, epoch: first, from: 0, to: 80, capacity: 100))
+      XCTAssertTrue(interval.complete(by: 9, epoch: first, now: 100))
+      guard interval.begin(by: 9, start: 100, deadline: 200) != nil else { return XCTFail() }
+
+      fixture.withCoordinator { coordinator in
+        let historyDemand = interval.demand(1, now: 110)
+        XCTAssertGreaterThan(historyDemand, 80)
+        XCTAssertEqual(
+          coordinator.workIntervalPlacementDemand(
+            thread: 1, baseDemand: 10, interval: interval, now: 110), historyDemand)
+        XCTAssertEqual(
+          coordinator.workIntervalPlacementDemand(
+            thread: 1, baseDemand: 95, interval: interval, now: 110), 95)
+        XCTAssertNil(
+          coordinator.workIntervalPlacementDemand(
+            thread: 2, baseDemand: 10, interval: interval, now: 110))
+
+        let base = SchedulerThreadPlacement(
+          job: 7, requiredFeatures: 3, demand: 10,
+          jobUsedPpb: 11, jobLimitPpb: 12, entitled: true)
+        let floored = base.withWorkIntervalDemand(thread: 1, interval: interval, now: 110)
+        XCTAssertEqual(floored?.job, 7)
+        XCTAssertEqual(floored?.requiredFeatures, 3)
+        XCTAssertEqual(floored?.demand, historyDemand)
+        XCTAssertEqual(floored?.jobUsedPpb, 11)
+        XCTAssertEqual(floored?.jobLimitPpb, 12)
+        XCTAssertEqual(floored?.entitled, true)
+        XCTAssertNil(base.withWorkIntervalDemand(thread: 2, interval: interval, now: 110))
+      }
+
+      var scratch = [CpuOffer](repeating: emptyOffer(), count: fixture.count)
+      let environments = fixture.environments()
+      threeClusterLedger { ledger in
+        let outcome = fixture.withCoordinator { coordinator in
+          environments.withUnsafeBufferPointer { environmentBuffer in
+            scratch.withUnsafeMutableBufferPointer { scratchBuffer in
+              coordinator.wake(
+                thread: 1, now: 110, job: 7, requiredFeatures: 0,
+                baseDemand: 10, workInterval: interval,
+                jobUsedPpb: 0, jobLimitPpb: .max, entitled: true,
+                environments: environmentBuffer, scratch: scratchBuffer,
+                ledger: &ledger, migrateMachineFrame: { _, _, _ in true })
+            }
+          }
+        }
+        XCTAssertEqual(outcome, .migrated(from: 0, to: 1, transition: .leftIdle(to: 1)))
+
+        let nonmember = fixture.withCoordinator { coordinator in
+          environments.withUnsafeBufferPointer { environmentBuffer in
+            scratch.withUnsafeMutableBufferPointer { scratchBuffer in
+              coordinator.wake(
+                thread: 2, now: 110, job: 7, requiredFeatures: 0,
+                baseDemand: 10, workInterval: interval,
+                jobUsedPpb: 0, jobLimitPpb: .max, entitled: true,
+                environments: environmentBuffer, scratch: scratchBuffer,
+                ledger: &ledger, migrateMachineFrame: { _, _, _ in true })
+            }
+          }
+        }
+        XCTAssertEqual(nonmember, .rejected(.invalidRequest))
+      }
+      XCTAssertEqual(fixture.heart(1).pointee.residence(of: 1), .running)
+    }
+  }
+
   private func wakeOutcome(
     fixture: SMPFixture,
     thread: UInt64,

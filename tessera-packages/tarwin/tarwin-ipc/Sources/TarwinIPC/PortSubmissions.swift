@@ -278,7 +278,10 @@ public struct RingMapping {
 
   public init?(initializing memory: UnsafeMutableRawBufferPointer, count: UInt32, stride: UInt32) {
     let geometry = RingGeometry(count: count, stride: stride)
-    guard MemoryLayout<Atomic<UInt32>>.stride == 4,
+    // RingMapping is the port-ring initializer: both submission operation
+    // records and completion records are exactly 64 bytes. A 128-byte stride
+    // remains valid only for non-port A.4 protocols such as device rings.
+    guard stride == 64, MemoryLayout<Atomic<UInt32>>.stride == 4,
       geometry.fits(UInt64(memory.count)), let base = memory.baseAddress,
       UInt(bitPattern: base) & 63 == 0
     else { return nil }
