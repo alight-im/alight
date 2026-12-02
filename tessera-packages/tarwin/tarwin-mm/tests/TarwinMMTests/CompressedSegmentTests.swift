@@ -283,3 +283,184 @@ import Testing
     }
   }
 }
+
+@Test func multiShardCompressedPoolScalesBeyondOneShardAndKeepsCandidatesIndexed() {
+  let shardCount = 4
+  let slotsPerShard = 64
+  var backing = [UInt8](repeating: 0, count: shardCount * 4096)
+  var slotRecords = [CompressedSlot](repeating: CompressedSlot(), count: shardCount * slotsPerShard)
+  var shardRecords = [CompressedSegmentShard](repeating: CompressedSegmentShard(), count: shardCount)
+  var positionRecords = [Int](repeating: 0, count: shardCount)
+
+  backing.withUnsafeMutableBufferPointer { storage in
+    slotRecords.withUnsafeMutableBufferPointer { slots in
+      shardRecords.withUnsafeMutableBufferPointer { shards in
+        positionRecords.withUnsafeMutableBufferPointer { positions in
+          guard var pool = CompressedSegment(
+            identity: 301, storage: storage, slots: slots, shards: shards,
+            shardPositions: positions)
+          else {
+            Issue.record("multi-shard pool")
+            return
+          }
+          var frame = buffer(4096)
+          var table = TestTable()
+          var references: [CompressedPage] = []
+
+          // One shard has only 64 slots. The 65th and subsequent zero-page
+          // blocks can be published only because free-space selection crosses
+          // shard boundaries instead of treating the compressed pool as one
+          // fixed base page.
+          for index in 0..<129 {
+            frame.data[0] = UInt8(index & 0xff)
+            guard let stored = pool.store(frame, tagged: false, table: &table) else {
+              Issue.record("store \(index)")
+              return
+            }
+            references.append(stored)
+          }
+          #expect(references.count == 129)
+          #expect(pool.lastShardHeapKeyComparisons < 64)
+
+          // Recompression publishes the zstd replacement before retiring the
+          // old lz4 reference in a pool whose blocks now span shard boundaries.
+          // Ownership crosses that placement boundary without a copying facade
+          // or a change in object-visible representation.
+          var recompressionScratch = buffer(4096)
+          guard let recompressed = pool.recompressZstd(
+            references[1], scratch: &recompressionScratch, table: &table)
+          else {
+            Issue.record("cross-shard recompression")
+            return
+          }
+          #expect(pool.codec(recompressed) == .zstdLevel1Background)
+          references[1] = recompressed
+
+          // The private-swap age index walks exactly the live compressed
+          // blocks across all shards. Cursor retry never falls back to the
+          // original 64-bit slot exclusion mask, so slot identities past 63
+          // participate fully.
+          var cursor = pool.swapCandidate(coldThreshold: 255)
+          var visited = 0
+          while let candidate = cursor {
+            visited += 1
+            cursor = pool.swapCandidate(coldThreshold: 255, after: candidate)
+          }
+          #expect(visited == references.count)
+          #expect(pool.swapCandidateSelectionProbes(coldThreshold: 255) == 1)
+          #expect(pool.recompressCandidateSelectionProbes(coldThreshold: 255) == 1)
+
+          // Compaction in one shard must not corrupt blocks published in
+          // another shard. Restore representatives from the first shard-full
+          // boundary and from the block that required a third shard.
+          #expect(pool.discard(references[0]) == true)
+          var restored = buffer(4096)
+          #expect(pool.restore(references[63], into: &restored, tagged: false) == true)
+          #expect(restored.data[0] == 63)
+          #expect(pool.restore(references[128], into: &restored, tagged: false) == true)
+          #expect(restored.data[0] == 128)
+
+          for reference in references.dropFirst() {
+            #expect(pool.discard(reference) == true)
+          }
+          #expect(pool.usedBytes == 0)
+        }
+      }
+    }
+  }
+}
+
+@Test func compressedColdCandidateIndexDoesNotScanWarmBlockHistory() {
+  let shardCount = 2
+  var backing = [UInt8](repeating: 0, count: shardCount * 4096)
+  var slotRecords = [CompressedSlot](repeating: CompressedSlot(), count: shardCount * 64)
+  var shardRecords = [CompressedSegmentShard](repeating: CompressedSegmentShard(), count: shardCount)
+  var positionRecords = [Int](repeating: 0, count: shardCount)
+
+  backing.withUnsafeMutableBufferPointer { storage in
+    slotRecords.withUnsafeMutableBufferPointer { slots in
+      shardRecords.withUnsafeMutableBufferPointer { shards in
+        positionRecords.withUnsafeMutableBufferPointer { positions in
+          guard var pool = CompressedSegment(
+            identity: 302, storage: storage, slots: slots, shards: shards,
+            shardPositions: positions)
+          else {
+            Issue.record("multi-shard pool")
+            return
+          }
+          var frame = buffer(4096)
+          var table = TestTable()
+          var references: [CompressedPage] = []
+          for index in 0..<80 {
+            frame.data[0] = UInt8(index)
+            guard let stored = pool.store(frame, tagged: false, table: &table) else {
+              Issue.record("store \(index)")
+              return
+            }
+            references.append(stored)
+          }
+
+          // Eight halving epochs carry every block to age zero. Restoring one
+          // block makes it hot without touching the evidence of the other 79.
+          for _ in 0..<8 { pool.ageCompressedBlocks() }
+          var output = buffer(4096)
+          #expect(pool.restore(references[40], into: &output, tagged: false) == true)
+          #expect(pool.accessAge(references[40]) == 255)
+
+          // The first cold block is the head of the age-zero bucket. Even
+          // though there is a large warm/cold compressed history across two
+          // shards, selection inspects exactly that head rather than scanning
+          // the slot array or the warm age bucket.
+          #expect(pool.swapCandidate(coldThreshold: 0) != nil)
+          #expect(pool.swapCandidateSelectionProbes(coldThreshold: 0) == 1)
+          #expect(pool.recompressCandidateSelectionProbes(coldThreshold: 0) == 1)
+
+          for reference in references { #expect(pool.discard(reference) == true) }
+          #expect(pool.usedBytes == 0)
+        }
+      }
+    }
+  }
+}
+
+@Test func multiShardCompressedPoolUsesSixteenKiBBasePages() {
+  let shardCount = 2
+  let shardBytes = 16_384
+  var backing = [UInt8](repeating: 0, count: shardCount * shardBytes)
+  var slotRecords = [CompressedSlot](repeating: CompressedSlot(), count: shardCount * 64)
+  var shardRecords = [CompressedSegmentShard](repeating: CompressedSegmentShard(), count: shardCount)
+  var positionRecords = [Int](repeating: 0, count: shardCount)
+
+  backing.withUnsafeMutableBufferPointer { storage in
+    slotRecords.withUnsafeMutableBufferPointer { slots in
+      shardRecords.withUnsafeMutableBufferPointer { shards in
+        positionRecords.withUnsafeMutableBufferPointer { positions in
+          guard var pool = CompressedSegment(
+            identity: 303, storage: storage, slots: slots, shards: shards,
+            shardPositions: positions)
+          else {
+            Issue.record("16 KiB multi-shard pool")
+            return
+          }
+          var frame = buffer(UInt64(shardBytes))
+          var table = TestTable()
+          var references: [CompressedPage] = []
+          for index in 0..<65 {
+            frame.data[0] = UInt8(index)
+            guard let stored = pool.store(frame, tagged: false, table: &table) else {
+              Issue.record("16 KiB store \(index)")
+              return
+            }
+            references.append(stored)
+          }
+          #expect(references.count == 65)
+          var output = buffer(UInt64(shardBytes))
+          #expect(pool.restore(references[64], into: &output, tagged: false) == true)
+          #expect(output.data[0] == 64)
+          for reference in references { #expect(pool.discard(reference) == true) }
+          #expect(pool.usedBytes == 0)
+        }
+      }
+    }
+  }
+}
