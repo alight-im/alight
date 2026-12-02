@@ -79,6 +79,14 @@ final class NestedIntegrationTests: XCTestCase {
         format: format, arena: words, physicalBase: Self.physicalBase)
     }
 
+    /// The same arena viewed as eight AArch64 16 KiB table pages.
+    func makeArmTables() -> ArmStageTwo? {
+      let words = UnsafeMutableBufferPointer<UInt64>(
+        start: allocation.assumingMemoryBound(to: UInt64.self),
+        count: Self.arenaFrames * 512)
+      return unsafe ArmStageTwo(arena: words, physicalBase: Self.physicalBase)
+    }
+
     private func directPointer(_ hostAddress: UInt64) -> UnsafeMutableRawPointer {
       allocation.advanced(by: Int(hostAddress - Self.physicalBase))
     }
@@ -118,13 +126,13 @@ final class NestedIntegrationTests: XCTestCase {
     return tables
   }
 
-  /// Writes the register-page control record for an inner vCPU at IPA `pc`
-  /// with the given intercept mask. The register page backs IPA 0x1000.
+  /// Writes the register-page control record of an inner vCPU at IPA `pc`
+  /// with the given intercept mask. The register page is at IPA `ipa`.
   private func writeControl(
     _ machine: PhysicalMachine, architecture: NestedArchitecture,
-    interceptMask: UInt64, pc: UInt64
+    interceptMask: UInt64, pc: UInt64, ipa: UInt64 = 0x1000
   ) {
-    let page = PhysicalMachine.ramPA + 0x1000
+    let page = PhysicalMachine.ramPA + ipa
     machine.writeWord(page, controlWord(architecture: architecture))
     machine.writeWord(page + 8, interceptMask)
     machine.writeWord(page + 16, pc)
@@ -304,15 +312,110 @@ final class NestedIntegrationTests: XCTestCase {
   /// radix tables exactly as hardware does.
   private func writeStageOneControl(
     _ machine: PhysicalMachine, architecture: NestedArchitecture,
-    interceptMask: UInt64, pc: UInt64, description: NestedStageOneDescription
+    interceptMask: UInt64, pc: UInt64, description: NestedStageOneDescription,
+    ipa: UInt64 = 0x1000
   ) {
-    writeControl(machine, architecture: architecture, interceptMask: interceptMask, pc: pc)
-    let page = PhysicalMachine.ramPA + 0x1000
+    writeControl(machine, architecture: architecture, interceptMask: interceptMask, pc: pc, ipa: ipa)
+    let page = PhysicalMachine.ramPA + ipa
     machine.writeWord(page + NestedRegisterLayout.translationMode * 8, description.mode)
     machine.writeWord(
       page + NestedRegisterLayout.stage1Configuration * 8, description.packedConfiguration)
     machine.writeWord(
       page + NestedRegisterLayout.stage1Root * 8, description.rootIntermediateAddress)
+  }
+
+  /// The aarch64 16 KiB stage-one table shape used by the Arm integration
+  /// guest: level one at IPA 0x10000, level two at 0x14000 and level three at
+  /// 0x18000. A 37-bit virtual width starts the walk architecturally at level
+  /// one. `dirtyBitManagedReadOnly` uses a user read-only DBM leaf so a write
+  /// must clear AP[2] atomically before the access proceeds.
+  private func writeArmStageOneTables(
+    _ machine: PhysicalMachine,
+    leaves: [(va: UInt64, ipa: UInt64, dirtyBitManagedReadOnly: Bool)]
+  ) {
+    let backing = PhysicalMachine.ramPA
+    func index(_ va: UInt64, _ level: Int) -> UInt64 { (va >> UInt64(14 + 11 * (3 - level))) & 2047 }
+    func table(_ ipa: UInt64) -> UInt64 { ipa | 3 }
+    func leaf(_ ipa: UInt64, dirtyBitManagedReadOnly: Bool) -> UInt64 {
+      let accessPermissions: UInt64 = dirtyBitManagedReadOnly ? 3 << 6 : 1 << 6
+      let dirtyBitModifier: UInt64 = dirtyBitManagedReadOnly ? UInt64(1) << 51 : 0
+      return ipa | 3 | accessPermissions | dirtyBitModifier
+    }
+    for leafEntry in leaves {
+      machine.writeWord(backing + 0x1_0000 + index(leafEntry.va, 1) * 8, table(0x1_4000))
+      machine.writeWord(backing + 0x1_4000 + index(leafEntry.va, 2) * 8, table(0x1_8000))
+      machine.writeWord(
+        backing + 0x1_8000 + index(leafEntry.va, 3) * 8,
+        leaf(leafEntry.ipa, dirtyBitManagedReadOnly: leafEntry.dirtyBitManagedReadOnly))
+    }
+  }
+
+  func testArmStageOneInnerAccessesThroughRealStageTwoTables() {
+    guard let machine = PhysicalMachine(),
+      var tables = machine.makeArmTables()
+    else {
+      XCTFail("machine construction failed")
+      return
+    }
+    let ram = PhysicalMachine.ramPA
+    // AArch64 stage two admits no read-write-execute leaf. Put outer and
+    // inner code in two RX granules, then control, data and stage-one tables
+    // in RW granules. The IPA offsets remain non-identical to host physical
+    // addresses because ramPA itself is nonzero.
+    guard tables.install(ipa: 0, bytes: 0x8000, pinnedPA: ram, permissions: 5),
+      tables.install(ipa: 0x8000, bytes: 0x1_4000, pinnedPA: ram + 0x8000, permissions: 3)
+    else {
+      XCTFail("stage-two construction failed")
+      return
+    }
+    let view = tables.makeNestedStageTwoView()
+    machine.writeInstruction(ram, .enterGuest)
+    machine.writeInstruction(ram + 16, .hypercall(9))
+    writeArmStageOneTables(
+      machine,
+      leaves: [(va: 0x10_0000, ipa: 0x4000, dirtyBitManagedReadOnly: false),
+        (va: 0x20_0000, ipa: 0xc000, dirtyBitManagedReadOnly: true)])
+    machine.writeWord(ram + 0xc000, 0x1234)
+    machine.writeInstruction(ram + 0x4000, .move(register: 5, value: 0x20_0000))
+    machine.writeInstruction(ram + 0x4010, .load(register: 6, base: 5, offset: 0, width: 8))
+    machine.writeInstruction(ram + 0x4020, .move(register: 7, value: 0xbeef))
+    machine.writeInstruction(ram + 0x4030, .store(register: 7, base: 5, offset: 0, width: 8))
+    machine.writeInstruction(ram + 0x4040, .hypercall(3))
+    let configuration = ArmStageOneConfiguration(
+      virtualBits: 37, physicalBits: 40, granuleShift: 14)
+    let description = NestedStageOneDescription.arm(
+      configuration: configuration, rootIntermediateAddress: 0x1_0000)
+    writeStageOneControl(
+      machine, architecture: .aarch64,
+      interceptMask: UInt64(1) << NestedExitCause.hypercall,
+      pc: 0x10_0000, description: description, ipa: 0x8000)
+
+    var state = TVISAGuestState()
+    var hardware = HarnessHardware()
+    let coordinator = NestedOuterCoordinator(architecture: .aarch64, registerPageBase: 0x8000)
+    let result = coordinator.run(
+      state: &state, stage2: view, memory: machine.memory, hardware: &hardware)
+
+    XCTAssertEqual(result, .exit(.hypercall(9)))
+    XCTAssertEqual(state.pc, 32)
+    XCTAssertEqual(machine.readWord(ram + 0xc000), 0xbeef)
+    let page = ram + 0x8000
+    XCTAssertEqual(machine.readWord(page + NestedRegisterLayout.exitCause * 8), NestedExitCause.hypercall)
+    XCTAssertEqual(
+      machine.readWord(page + (NestedRegisterLayout.firstGeneralRegister + 6) * 8), 0x1234)
+    XCTAssertEqual(machine.readWord(page + NestedRegisterLayout.programCounter * 8), 0x10_0050)
+    XCTAssertEqual(machine.readWord(page + NestedRegisterLayout.executed * 8), 5)
+    // The table walk itself went through the RW stage-two granules. Hardware
+    // access-flag update set AF on both leaves; the data leaf began as a
+    // read-only DBM leaf, so its write atomically cleared AP[2] before the
+    // store. DBM itself remains published as descriptor state.
+    func index(_ va: UInt64, _ level: Int) -> UInt64 { (va >> UInt64(14 + 11 * (3 - level))) & 2047 }
+    let dataLeaf = machine.readWord(ram + 0x1_8000 + index(0x20_0000, 3) * 8)
+    XCTAssertTrue(dataLeaf & 1 << 10 != 0)
+    XCTAssertTrue(dataLeaf & 1 << 7 == 0)
+    XCTAssertTrue(dataLeaf & UInt64(1) << 51 != 0)
+    let codeLeaf = machine.readWord(ram + 0x1_8000 + index(0x10_0000, 3) * 8)
+    XCTAssertTrue(codeLeaf & 1 << 10 != 0)
   }
 
   /// The x64 stage-one table shape the integration guests share: root at IPA
