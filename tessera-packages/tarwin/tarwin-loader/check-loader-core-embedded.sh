@@ -6,7 +6,9 @@
 # runtime slots, dispatch selection, static TLS offsets, CPU feature bytes,
 # segment staging, placement/TLS reservations, page sharing and protection
 # plans, the fixed per-train sharing-cache index, and the BLAKE3 page-in
-# integrity state used before executable publication. It is not a
+# integrity state used before executable publication, certificate-chain
+# structure/signature obligation validation, and canonical revocation-wire
+# enforcement at load. It is not a
 # linked-kernel proof; it is the targeted proof that these load-time decisions
 # have no implicit allocation or host-runtime dependency.
 set -eu
@@ -15,15 +17,20 @@ out=$(mktemp -d)
 trap 'rm -rf "$out"' EXIT
 compiler=${SWIFTC:-swiftc}
 for target in aarch64-none-none-elf x86_64-unknown-none-elf riscv64-none-none-eabi; do
-    # TrainAdmission consumes the security package's train-version boundary.
-    # Compile exactly that fixed-value module surface first; the variable-
-    # length security-service evidence is not part of the loader core.
+    # TrainAdmission consumes the security package's train-version boundary
+    # and the loader's revocation path consumes its signer-role and canonical
+    # revocation-wire boundaries. Compile exactly that fixed-value module
+    # surface first; variable-length security-service evidence is not part of
+    # the loader core.
     "$compiler" -target "$target" -wmo -O -no-allocations -parse-as-library \
         -enable-experimental-feature Embedded -enable-experimental-feature Extern \
         -module-name TarwinSecurity \
         -emit-module -emit-module-path "$out/TarwinSecurity.swiftmodule" \
         -c \
         "$root/../tarwin-security/Sources/TarwinSecurity/TrainVersion.swift" \
+        "$root/../tarwin-security/Sources/TarwinSecurity/CodeImage.swift" \
+        "$root/../tarwin-security/Sources/TarwinSecurity/Trust.swift" \
+        "$root/../tarwin-security/Sources/TarwinSecurity/RevocationWire.swift" \
         -o "$out/security-$target.o"
     "$compiler" -target "$target" -wmo -O -no-allocations -parse-as-library \
         -enable-experimental-feature Embedded -enable-experimental-feature Extern \
@@ -32,6 +39,13 @@ for target in aarch64-none-none-elf x86_64-unknown-none-elf riscv64-none-none-ea
         -c \
         "$root/Sources/TarwinLoader/Image.swift" \
         "$root/Sources/TarwinLoader/Blake3.swift" \
+        "$root/Sources/TarwinLoader/MemoryExtents.swift" \
+        "$root/Sources/TarwinLoader/DERFixedBytes.swift" \
+        "$root/Sources/TarwinLoader/CertificateAlgorithms.swift" \
+        "$root/Sources/TarwinLoader/CertificatePurpose.swift" \
+        "$root/Sources/TarwinLoader/X509Certificate.swift" \
+        "$root/Sources/TarwinLoader/CertificateChain.swift" \
+        "$root/Sources/TarwinLoader/RevocationAdmissionWire.swift" \
         "$root/Sources/TarwinLoader/PageIntegrity.swift" \
         "$root/Sources/TarwinLoader/PinnedPage.swift" \
         "$root/Sources/TarwinLoader/ImageDigest.swift" \

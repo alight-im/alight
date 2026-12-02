@@ -18,8 +18,7 @@ public struct RingGeometry {
   public let stride: UInt32
 
   public func valid() -> Bool {
-    if count < 64 || count > 65536 { return false }
-    if (count & (count - 1)) != 0 { return false }
+    if count == 0 || (count & (count - 1)) != 0 { return false }
     return stride == 64 || stride == 128
   }
 

@@ -21,9 +21,11 @@ import Testing
   let insertedCode = kernel.insert(
     virtual: kernelBase, physical: kernelPhysical, write: false, execute: true, global: true)
   let insertedDevice = kernel.insertDevice(virtual: kernelBase + 4096, physical: 0x400000, write: true)
+  let insertedShadow = kernel.insertShadow(virtual: kernelBase + 4 * 4096, physical: 0x600000)
   #expect(!rejectedLower)
   #expect(insertedCode)
   #expect(insertedDevice)
+  #expect(insertedShadow)
 
   let beforeSelfMap = kernel.usedPages
   let rejectedSelfMap = kernel.insert(
@@ -46,6 +48,16 @@ import Testing
   #expect(deviceLeaf != nil)
   #expect(deviceLeaf! & (UInt64(1) << 63) != 0)
   #expect(deviceLeaf! & (UInt64(1) << 8) == 0)
+  let shadowLeaf = kernel.leaf(kernelBase + 4 * 4096)
+  #expect(shadowLeaf == x64SupervisorShadowStackPage(0x600000, paBits: 44))
+  #expect(shadowLeaf != nil)
+  #expect(shadowLeaf! & 2 == 0)
+  #expect(shadowLeaf! & 4 == 0)
+  #expect(shadowLeaf! & (1 << 6) != 0)
+  #expect(shadowLeaf! & (UInt64(1) << 8) == 0)
+  #expect(shadowLeaf! & (UInt64(1) << 63) != 0)
+  #expect(x64SupervisorShadowStackPage(0x600001, paBits: 44) == 0)
+  #expect(x64SupervisorShadowStackPage(UInt64(1) << 44, paBits: 44) == 0)
 
   let insertedUser = user.insert(
     virtual: UInt64(1) << 32, physical: 0x500000, write: true, execute: false)
@@ -67,7 +79,9 @@ import Testing
   let frozenPages = kernel.usedPages
   let insertAfterFreeze = kernel.insert(
     virtual: kernelBase + 3 * 4096, physical: 0x501000, write: true, execute: false)
+  let shadowAfterFreeze = kernel.insertShadow(virtual: kernelBase + 5 * 4096, physical: 0x601000)
   #expect(!insertAfterFreeze)
+  #expect(!shadowAfterFreeze)
   #expect(kernel.usedPages == frozenPages)
   guard let finishedKernel = kernel.finish() else {
     Issue.record("kernel finish")
