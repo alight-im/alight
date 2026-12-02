@@ -258,6 +258,23 @@ final class TrainReleaseCatalogTests: XCTestCase {
     XCTAssertEqual(checked, emitted)
   }
 
+  func testCatalogRejectsNestedReleasePrefixes() {
+    let first = catalogTestMetadata(
+      year: 26, week: 1, architecture: .aarch64, securityVersion: 7, seed: 20)
+    let second = catalogTestMetadata(
+      year: 26, week: 1, architecture: .x64, securityVersion: 7, seed: 21)
+    XCTAssertThrowsError(
+      try makeTrainReleaseCatalog(inputs: [
+        catalogTestInput(prefix: "/trains/", metadata: first),
+        catalogTestInput(prefix: "/trains/aarch64/", metadata: second),
+      ])
+    ) { error in
+      guard case TrainReleaseCatalogError.nestedReleasePrefix = error else {
+        return XCTFail("unexpected error: \(error)")
+      }
+    }
+  }
+
   func testCatalogEmissionRefusesExistingOutput() throws {
     let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
     try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
