@@ -228,7 +228,7 @@ public struct TrfsNamespace {
   /// resolved; interior links remain untraversable.
   public func lookup<M: TrfsMedia>(
     in volumeIO: borrowing TrfsVolume<M>, base: TrfsNodeCapability, path bytes: [UInt8],
-    rights requested: UInt64, followLinks: Bool = true
+    storage: TrfsWalkStorage, rights requested: UInt64, followLinks: Bool = true
   ) -> Result<TrfsNodeCapability, TrfsNamespaceError> {
     if let error = valid(node: base) { return .failure(error) }
     guard let rights = effectiveRights(requested, base: base.rights) else {
@@ -252,7 +252,7 @@ public struct TrfsNamespace {
       if case .symlink = terminal { return .failure(.accessDenied) }
     }
     switch volumeIO.resolve(
-      from: base.object, relative: bytes, followLinks: followLinks, in: snapshot)
+      from: base.object, relative: bytes, followLinks: followLinks, storage: storage, in: snapshot)
     {
     case .found(let object):
       guard volumeIO.kind(of: object, in: snapshot) != nil else { return .failure(.damaged) }

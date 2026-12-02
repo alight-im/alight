@@ -344,7 +344,7 @@ private func withThermalZones<Result>(
           nodes: 1, dependencies: [], gate: UnsafePointer(gate)
         ) { controller, alarms in
           let admission = controller.admit(
-            .suspendToIdle, locks: &locks, alarms: alarms, timerWake: .none, now: 0,
+            .suspendToIdle, locks: &locks, alarms: alarms, timerWake: .none, timerSleepAdmission: .admissible, now: 0,
             expired: { _ in Issue.record("unexpected wake-lock expiry") })
           guard case .admitted(let token) = admission else {
             Issue.record("suspend-to-idle was not admitted")
@@ -417,14 +417,14 @@ private func withThermalZones<Result>(
     ) { controller, alarms in
       #expect(
         controller.admit(
-          .connectedStandby, locks: &locks, alarms: alarms, timerWake: .none, now: 0,
+          .connectedStandby, locks: &locks, alarms: alarms, timerWake: .none, timerSleepAdmission: .admissible, now: 0,
           expired: { _ in Issue.record("unexpected wake-lock expiry") }) == .unsupported)
 
       let maintenance = alarms.schedulePeriodic(
         process: 11, port: 22, key: 33, deadline: 100, tolerance: 0, period: 100)
       #expect(maintenance != 0)
       let admission = controller.admit(
-        .connectedStandby, locks: &locks, alarms: alarms, timerWake: .none, maintenanceWake: maintenance,
+        .connectedStandby, locks: &locks, alarms: alarms, timerWake: .none, timerSleepAdmission: .admissible, maintenanceWake: maintenance,
         now: 0, expired: { _ in Issue.record("unexpected wake-lock expiry") })
       guard case .admitted(let token) = admission else {
         Issue.record("connected standby was not admitted with a live periodic maintenance wake")
@@ -485,7 +485,7 @@ private func withThermalZones<Result>(
       gate: UnsafePointer(gate)
     ) { controller, alarms in
       let admission = controller.admit(
-        .suspendToIdle, locks: &locks, alarms: alarms, timerWake: .none, now: 0,
+        .suspendToIdle, locks: &locks, alarms: alarms, timerWake: .none, timerSleepAdmission: .admissible, now: 0,
         expired: { _ in Issue.record("unexpected wake-lock expiry") })
       guard case .admitted(let token) = admission else {
         Issue.record("suspend-to-idle was not admitted")
@@ -554,12 +554,12 @@ private func withThermalZones<Result>(
       #expect(lock != 0)
       #expect(
         controller.admit(
-          .suspendToIdle, locks: &locks, alarms: alarms, timerWake: .none, now: 0,
+          .suspendToIdle, locks: &locks, alarms: alarms, timerWake: .none, timerSleepAdmission: .admissible, now: 0,
           expired: { _ in Issue.record("wake lock expired too early") }) == .blocked)
 
       var expired: [WakeHolder] = []
       let admission = controller.admit(
-        .suspendToIdle, locks: &locks, alarms: alarms, timerWake: .none, now: 10,
+        .suspendToIdle, locks: &locks, alarms: alarms, timerWake: .none, timerSleepAdmission: .admissible, now: 10,
         expired: { expired.append($0) })
       guard case .admitted = admission else {
         Issue.record("an expired wake lock still blocked suspend-to-idle")
@@ -592,7 +592,7 @@ private func withThermalZones<Result>(
       // program the window end as the low-power wake, so admission remains
       // possible. Finish that probe cycle before testing the overdue edge.
       let slackAdmission = controller.admit(
-        .suspendToIdle, locks: &locks, alarms: alarms, timerWake: .none, now: 12,
+        .suspendToIdle, locks: &locks, alarms: alarms, timerWake: .none, timerSleepAdmission: .admissible, now: 12,
         expired: { _ in Issue.record("unexpected wake-lock expiry") })
       guard case .admitted(let slackToken) = slackAdmission else {
         Issue.record("a wake timer inside its tolerance window blocked suspend-to-idle")
@@ -609,11 +609,11 @@ private func withThermalZones<Result>(
 
       #expect(
         controller.admit(
-          .suspendToIdle, locks: &locks, alarms: alarms, timerWake: .none, now: 14,
+          .suspendToIdle, locks: &locks, alarms: alarms, timerWake: .none, timerSleepAdmission: .admissible, now: 14,
           expired: { _ in Issue.record("unexpected wake-lock expiry") }) == .blocked)
       #expect(alarms.takeDue(now: 14)?.id == wake)
       let drainedAdmission = controller.admit(
-        .suspendToIdle, locks: &locks, alarms: alarms, timerWake: .none, now: 14,
+        .suspendToIdle, locks: &locks, alarms: alarms, timerWake: .none, timerSleepAdmission: .admissible, now: 14,
         expired: { _ in Issue.record("unexpected wake-lock expiry") })
       guard case .admitted = drainedAdmission else {
         Issue.record("a drained wake timer still blocked suspend-to-idle")
@@ -655,18 +655,76 @@ private func withThermalZones<Result>(
         // exactly as for a Power.scheduleWake alarm.
         #expect(
           controller.admit(
-            .suspendToIdle, locks: &locks, alarms: alarms, timerWake: duePlan,
+            .suspendToIdle, locks: &locks, alarms: alarms, timerWake: duePlan, timerSleepAdmission: .admissible,
             now: dueTime.boot,
             expired: { _ in Issue.record("unexpected wake-lock expiry") }) == .blocked)
         #expect(timers.takeDue(at: dueTime) == 55)
         let drainedPlan = timers.nextWake(clock: clock, counter: 100, preparingSleep: true)
         #expect(drainedPlan == .none)
         guard case .admitted = controller.admit(
-          .suspendToIdle, locks: &locks, alarms: alarms, timerWake: drainedPlan,
+          .suspendToIdle, locks: &locks, alarms: alarms, timerWake: drainedPlan, timerSleepAdmission: .admissible,
           now: dueTime.boot,
           expired: { _ in Issue.record("unexpected wake-lock expiry") })
         else {
           Issue.record("a drained ordinary wake timer still blocked suspend-to-idle")
+          return
+        }
+      }
+    }
+  }
+}
+
+@Test func monotonicWakeMarkedTimerRefusalIsPartOfSuspendAdmission() throws {
+  let clock = try #require(SystemClocks(frequency: 1_000_000_000, counter: 0))
+  var timerSlots = [TimerSlot](repeating: TimerSlot(), count: 1)
+  try timerSlots.withUnsafeMutableBufferPointer { storage in
+    guard var timers = OneShotTimers(
+      storage: storage, identity: 72, domain: .monotonic, wakesSystem: true)
+    else {
+      Issue.record("wake-capable monotonic timer queue rejected fixed storage")
+      return
+    }
+    let start = try #require(clock.read(counter: 0))
+    guard
+      let key = timers.arm(
+        deadline: 100, at: start, tolerance: .strict, cookie: 56, wakeSource: true)
+    else {
+      Issue.record("monotonic wake timer rejected arming")
+      return
+    }
+    // A Monotonic wake source cannot be carried by the independent low-power
+    // alarm because that clock stops for exactly the sleep interval. It is a
+    // temporary inhibitor, not a programmable Boot wake instant.
+    #expect(timers.nextWake(clock: clock, counter: 0, preparingSleep: true) == .none)
+    #expect(timers.systemSleepAdmission == .refuseMonotonicWakeSource)
+
+    let gate = UnsafeMutablePointer<WakeGate>.allocate(capacity: 1)
+    gate.initialize(to: WakeGate())
+    defer {
+      gate.deinitialize(count: 1)
+      gate.deallocate()
+    }
+    withWakeLocks(0) { locks in
+      withSystemSleepHarness(nodes: 0, dependencies: [], gate: UnsafePointer(gate)) {
+        controller, alarms in
+        #expect(
+          controller.admit(
+            .suspendToIdle, locks: &locks, alarms: alarms, timerWake: .none,
+            timerSleepAdmission: timers.systemSleepAdmission,
+            now: start.boot,
+            expired: { _ in Issue.record("unexpected wake-lock expiry") }) == .blocked)
+        if !timers.setWakeSource(key, false) {
+          Issue.record("monotonic wake timer rejected wake-source removal")
+          return
+        }
+        #expect(timers.systemSleepAdmission == .admissible)
+        guard case .admitted = controller.admit(
+          .suspendToIdle, locks: &locks, alarms: alarms, timerWake: .none,
+          timerSleepAdmission: timers.systemSleepAdmission,
+          now: start.boot,
+          expired: { _ in Issue.record("unexpected wake-lock expiry") })
+        else {
+          Issue.record("an unmarked monotonic timer still blocked suspend-to-idle")
           return
         }
       }

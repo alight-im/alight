@@ -56,7 +56,7 @@ final class SystemSleepTests: XCTestCase {
           process: 1, port: 2, key: 3, deadline: 100, tolerance: 0, period: 100)
         XCTAssertNotEqual(maintenance, 0)
         guard case .admitted(let token) = c.admit(
-          .connectedStandby, locks: &locks, alarms: alarms, timerWake: .none, maintenanceWake: maintenance, now: 0,
+          .connectedStandby, locks: &locks, alarms: alarms, timerWake: .none, timerSleepAdmission: .admissible, maintenanceWake: maintenance, now: 0,
           expired: { _ in XCTFail() })
         else {
           XCTFail()
@@ -114,11 +114,11 @@ final class SystemSleepTests: XCTestCase {
       ) { c, alarms in
         let lock = locks.acquire(77, .system, true, kind: .cpu, deadline: 1_000)
         XCTAssertEqual(
-          c.admit(.suspendToIdle, locks: &locks, alarms: alarms, timerWake: .none, now: 0, expired: { _ in XCTFail() }),
+          c.admit(.suspendToIdle, locks: &locks, alarms: alarms, timerWake: .none, timerSleepAdmission: .admissible, now: 0, expired: { _ in XCTFail() }),
           .blocked)
         XCTAssertTrue(locks.release(lock))
         guard case .admitted(let token) = c.admit(
-          .suspendToIdle, locks: &locks, alarms: alarms, timerWake: .none, now: 0, expired: { _ in XCTFail() })
+          .suspendToIdle, locks: &locks, alarms: alarms, timerWake: .none, timerSleepAdmission: .admissible, now: 0, expired: { _ in XCTFail() })
         else {
           XCTFail()
           return
@@ -142,7 +142,7 @@ final class SystemSleepTests: XCTestCase {
         XCTAssertEqual(attempts, [1])
         XCTAssertEqual(
           c.admit(
-            .connectedStandby, locks: &locks, alarms: alarms, timerWake: .none, now: 0,
+            .connectedStandby, locks: &locks, alarms: alarms, timerWake: .none, timerSleepAdmission: .admissible, now: 0,
             expired: { _ in XCTFail() }),
           .busy)
         XCTAssertEqual(
@@ -159,7 +159,7 @@ final class SystemSleepTests: XCTestCase {
               return false
             }, disarmAndDrain: { $0 == token }), .finished(.wake(.networkPattern)))
         guard case .admitted(let newer) = c.admit(
-          .suspendToIdle, locks: &locks, alarms: alarms, timerWake: .none, now: 0, expired: { _ in XCTFail() })
+          .suspendToIdle, locks: &locks, alarms: alarms, timerWake: .none, timerSleepAdmission: .admissible, now: 0, expired: { _ in XCTFail() })
         else {
           XCTFail()
           return
@@ -187,7 +187,7 @@ final class SystemSleepTests: XCTestCase {
     withWakeLocks(0) { locks in
       withSystemSleep(nodes: 0, dependencies: [], gate: p.gate) { c, alarms in
         guard case .admitted(let token) = c.admit(
-          .suspendToIdle, locks: &locks, alarms: alarms, timerWake: .none, now: 0, expired: { _ in XCTFail() })
+          .suspendToIdle, locks: &locks, alarms: alarms, timerWake: .none, timerSleepAdmission: .admissible, now: 0, expired: { _ in XCTFail() })
         else {
           XCTFail()
           return
@@ -227,7 +227,7 @@ final class SystemSleepTests: XCTestCase {
         let due = alarms.schedule(process: 9, port: 8, key: 7, deadline: 10, tolerance: 4)
         XCTAssertNotEqual(due, 0)
         guard case .admitted(let slackToken) = c.admit(
-          .suspendToIdle, locks: &locks, alarms: alarms, timerWake: .none, now: 12,
+          .suspendToIdle, locks: &locks, alarms: alarms, timerWake: .none, timerSleepAdmission: .admissible, now: 12,
           expired: { _ in XCTFail() })
         else {
           XCTFail("a wake alarm still inside its tolerance window blocks suspend admission")
@@ -244,12 +244,12 @@ final class SystemSleepTests: XCTestCase {
           .finished(.armingFailed))
         XCTAssertEqual(
           c.admit(
-            .suspendToIdle, locks: &locks, alarms: alarms, timerWake: .none, now: 14,
+            .suspendToIdle, locks: &locks, alarms: alarms, timerWake: .none, timerSleepAdmission: .admissible, now: 14,
             expired: { _ in XCTFail() }),
           .blocked)
         XCTAssertEqual(alarms.takeDue(now: 14)?.id, due)
         guard case .admitted = c.admit(
-          .suspendToIdle, locks: &locks, alarms: alarms, timerWake: .none, now: 14,
+          .suspendToIdle, locks: &locks, alarms: alarms, timerWake: .none, timerSleepAdmission: .admissible, now: 14,
           expired: { _ in XCTFail() })
         else {
           XCTFail("a drained wake alarm still blocks suspend admission")
@@ -270,12 +270,12 @@ final class SystemSleepTests: XCTestCase {
         XCTAssertNotEqual(maintenance, 0)
         XCTAssertEqual(
           c.admit(
-            .connectedStandby, locks: &locks, alarms: alarms, timerWake: .none,
+            .connectedStandby, locks: &locks, alarms: alarms, timerWake: .none, timerSleepAdmission: .admissible,
             maintenanceWake: maintenance, now: 10, expired: { _ in XCTFail() }),
           .blocked)
         XCTAssertEqual(alarms.takeDue(now: 10)?.id, due)
         guard case .admitted = c.admit(
-          .connectedStandby, locks: &locks, alarms: alarms, timerWake: .none,
+          .connectedStandby, locks: &locks, alarms: alarms, timerWake: .none, timerSleepAdmission: .admissible,
           maintenanceWake: maintenance, now: 10, expired: { _ in XCTFail() })
         else {
           XCTFail("a drained non-maintenance wake alarm still blocks connected standby")
@@ -303,26 +303,40 @@ final class SystemSleepTests: XCTestCase {
       withSystemSleep(nodes: 0, dependencies: [], gate: p.gate) { c, alarms in
         XCTAssertEqual(
           c.admit(
-            .suspendToIdle, locks: &locks, alarms: alarms, timerWake: .unavailable,
+            .suspendToIdle, locks: &locks, alarms: alarms, timerWake: .unavailable, timerSleepAdmission: .admissible,
             now: 10, expired: { _ in XCTFail() }),
           .blocked)
         XCTAssertEqual(
           c.admit(
-            .suspendToIdle, locks: &locks, alarms: alarms, timerWake: .atBoot(10),
+            .suspendToIdle, locks: &locks, alarms: alarms, timerWake: .atBoot(10), timerSleepAdmission: .admissible,
             now: 10, expired: { _ in XCTFail() }),
           .blocked)
         XCTAssertEqual(
           c.admit(
-            .suspendToIdle, locks: &locks, alarms: alarms, timerWake: .atBoot(9),
+            .suspendToIdle, locks: &locks, alarms: alarms, timerWake: .atBoot(9), timerSleepAdmission: .admissible,
             now: 10, expired: { _ in XCTFail() }),
           .blocked)
         guard case .admitted = c.admit(
-          .suspendToIdle, locks: &locks, alarms: alarms, timerWake: .atBoot(11),
+          .suspendToIdle, locks: &locks, alarms: alarms, timerWake: .atBoot(11), timerSleepAdmission: .admissible,
           now: 10, expired: { _ in XCTFail() })
         else {
           XCTFail("a future ordinary wake timer blocked suspend admission")
           return
         }
+      }
+    }
+  }
+
+  func testMonotonicWakeTimerSleepRefusalBlocksAdmission() {
+    let p = PinnedGate()
+    withWakeLocks(0) { locks in
+      withSystemSleep(nodes: 0, dependencies: [], gate: p.gate) { c, alarms in
+        XCTAssertEqual(
+          c.admit(
+            .suspendToIdle, locks: &locks, alarms: alarms, timerWake: .none,
+            timerSleepAdmission: .refuseMonotonicWakeSource,
+            now: 10, expired: { _ in XCTFail() }),
+          .blocked)
       }
     }
   }
@@ -333,7 +347,7 @@ final class SystemSleepTests: XCTestCase {
       withSystemSleep(nodes: 0, dependencies: [], gate: p.gate) { c, alarms in
         XCTAssertEqual(
           c.admit(
-            .connectedStandby, locks: &locks, alarms: alarms, timerWake: .none, now: 0,
+            .connectedStandby, locks: &locks, alarms: alarms, timerWake: .none, timerSleepAdmission: .admissible, now: 0,
             expired: { _ in XCTFail() }),
           .unsupported)
       }
@@ -343,14 +357,14 @@ final class SystemSleepTests: XCTestCase {
       ) { mobile, alarms in
         XCTAssertEqual(
           mobile.admit(
-            .connectedStandby, locks: &locks, alarms: alarms, timerWake: .none, now: 0,
+            .connectedStandby, locks: &locks, alarms: alarms, timerWake: .none, timerSleepAdmission: .admissible, now: 0,
             expired: { _ in XCTFail() }),
           .unsupported)
         let oneShot = alarms.schedule(process: 1, port: 2, key: 3, deadline: 10, tolerance: 0)
         XCTAssertNotEqual(oneShot, 0)
         XCTAssertEqual(
           mobile.admit(
-            .connectedStandby, locks: &locks, alarms: alarms, timerWake: .none, maintenanceWake: oneShot, now: 0,
+            .connectedStandby, locks: &locks, alarms: alarms, timerWake: .none, timerSleepAdmission: .admissible, maintenanceWake: oneShot, now: 0,
             expired: { _ in XCTFail() }),
           .unsupported)
         XCTAssertTrue(alarms.cancel(oneShot))
@@ -359,20 +373,20 @@ final class SystemSleepTests: XCTestCase {
         XCTAssertNotEqual(maintenance, 0)
         XCTAssertEqual(
           mobile.admit(
-            .connectedStandby, locks: &locks, alarms: alarms, timerWake: .none, maintenanceWake: maintenance, now: 10,
+            .connectedStandby, locks: &locks, alarms: alarms, timerWake: .none, timerSleepAdmission: .admissible, maintenanceWake: maintenance, now: 10,
             expired: { _ in XCTFail() }),
           .blocked)
         XCTAssertTrue(alarms.cancel(maintenance))
         XCTAssertEqual(
           mobile.admit(
-            .connectedStandby, locks: &locks, alarms: alarms, timerWake: .none, maintenanceWake: maintenance, now: 10,
+            .connectedStandby, locks: &locks, alarms: alarms, timerWake: .none, timerSleepAdmission: .admissible, maintenanceWake: maintenance, now: 10,
             expired: { _ in XCTFail() }),
           .unsupported)
         maintenance = alarms.schedulePeriodic(
           process: 1, port: 2, key: 4, deadline: 20, tolerance: 0, period: 10)
         XCTAssertNotEqual(maintenance, 0)
         guard case .admitted(let token) = mobile.admit(
-          .connectedStandby, locks: &locks, alarms: alarms, timerWake: .none, maintenanceWake: maintenance, now: 10,
+          .connectedStandby, locks: &locks, alarms: alarms, timerWake: .none, timerSleepAdmission: .admissible, maintenanceWake: maintenance, now: 10,
           expired: { _ in XCTFail() })
         else {
           XCTFail()
@@ -400,7 +414,7 @@ final class SystemSleepTests: XCTestCase {
         var expired: [WakeHolder] = []
         guard
           case .admitted(let token) = c.admit(
-            .suspendToIdle, locks: &locks, alarms: alarms, timerWake: .none, now: 5, expired: { expired.append($0) })
+            .suspendToIdle, locks: &locks, alarms: alarms, timerWake: .none, timerSleepAdmission: .admissible, now: 5, expired: { expired.append($0) })
         else {
           XCTFail()
           return
@@ -445,7 +459,7 @@ final class SystemSleepTests: XCTestCase {
             }
             withWakeLocks(0) { locks in
               guard case .admitted(let token) = controller.admit(
-                .suspendToIdle, locks: &locks, alarms: alarms, timerWake: .none, now: 0,
+                .suspendToIdle, locks: &locks, alarms: alarms, timerWake: .none, timerSleepAdmission: .admissible, now: 0,
                 expired: { _ in XCTFail() })
               else {
                 XCTFail()
@@ -484,7 +498,7 @@ final class SystemSleepTests: XCTestCase {
         nodes: 2, dependencies: [.init(dependent: 0, provider: 1)], gate: p.gate
       ) { c, alarms in
         guard case .admitted(let token) = c.admit(
-          .suspendToIdle, locks: &locks, alarms: alarms, timerWake: .none, now: 0,
+          .suspendToIdle, locks: &locks, alarms: alarms, timerWake: .none, timerSleepAdmission: .admissible, now: 0,
           expired: { _ in XCTFail() })
         else {
           XCTFail()
@@ -544,7 +558,7 @@ final class SystemSleepTests: XCTestCase {
       ) { c, alarms in
         func admitCycle() -> UInt64? {
           guard case .admitted(let token) = c.admit(
-            .suspendToIdle, locks: &locks, alarms: alarms, timerWake: .none, now: 0,
+            .suspendToIdle, locks: &locks, alarms: alarms, timerWake: .none, timerSleepAdmission: .admissible, now: 0,
             expired: { _ in XCTFail() })
           else { return nil }
           return token
@@ -628,7 +642,7 @@ final class SystemSleepTests: XCTestCase {
         nodes: 1, dependencies: [], gate: p.gate
       ) { c, alarms in
         guard case .admitted(let token) = c.admit(
-          .suspendToIdle, locks: &locks, alarms: alarms, timerWake: .none, now: 0,
+          .suspendToIdle, locks: &locks, alarms: alarms, timerWake: .none, timerSleepAdmission: .admissible, now: 0,
           expired: { _ in XCTFail() })
         else {
           XCTFail()
@@ -676,7 +690,7 @@ final class SystemSleepTests: XCTestCase {
         for i in 0..<10_000 {
           guard
             case .admitted(let t) = c.admit(
-              .suspendToIdle, locks: &locks, alarms: alarms, timerWake: .none, now: 0, expired: { _ in XCTFail() }),
+              .suspendToIdle, locks: &locks, alarms: alarms, timerWake: .none, timerSleepAdmission: .admissible, now: 0, expired: { _ in XCTFail() }),
               t > last
           else {
             XCTFail()
