@@ -222,8 +222,8 @@ public actor Store {
   /// Versions from memory and all overlapping sorted tables are merged by key
   /// ascending and sequence descending. Only the newest version at the read's
   /// captured sequence is returned; tombstones are omitted. The merge streams
-  /// its sources, so the range's invisible old versions are never materialized
-  /// beside the result array this API inherently returns.
+  /// its sources, so the whole range's versions are never materialized beside
+  /// the result array this API inherently returns.
   ///
   /// - Parameters:
   ///   - start: The inclusive lower key bound.
