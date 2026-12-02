@@ -1,9 +1,10 @@
 #!/bin/bash
 # Verify a published release round-trips: every asset GitHub serves must
 # download byte-identical to what was built, and the release must carry
-# exactly the dist set — no missing, differing or unplanned assets. A failed
-# or partial upload that gh did not flag surfaces here instead of in a
-# user's broken download.
+# exactly the dist set — no missing, differing or unplanned assets. The
+# download starts in an empty scratch directory, so no earlier file can stand
+# in for what GitHub serves now. A failed or partial upload that gh did not
+# flag surfaces here instead of in a user's broken download.
 #
 # Usage: verify_release_assets.sh <tag> <dist-dir> <verify-dir>
 # Requires gh on PATH authenticated through GH_TOKEN. The retry backoff in
@@ -26,10 +27,10 @@ if [ ! -d "$dist" ]; then
 fi
 
 # The scratch directory is part of the evidence, not a cache. Empty it before
-# the first download as well as before a retry: --skip-existing must never let
-# a stale correct copy from an earlier attempt stand in for bytes GitHub is
-# serving now. The caller chooses the path, so refuse the tiny set of spellings
-# that would make that explicit emptying destructive rather than scratch setup.
+# the first download as well as before a retry: no stale correct copy from an
+# earlier attempt may stand in for bytes GitHub is serving now. The caller
+# chooses the path, so refuse the tiny set of spellings that would make that
+# explicit emptying destructive rather than scratch setup.
 case "$verify" in
     ''|/|.|..)
         echo "verify directory must be a private scratch path" >&2
@@ -42,14 +43,14 @@ reset_verify_dir() {
 }
 
 reset_verify_dir
-if ! gh release download "$tag" --dir "$verify" --skip-existing; then
-    # A partial download is not a clean base for --skip-existing: retrying
-    # over it could preserve a truncated file and condemn an otherwise good
-    # upload. Discard it before the one retry.
+if ! gh release download "$tag" --dir "$verify"; then
+    # A partial download is not a clean evidentiary base: retrying over it
+    # could preserve a truncated file and condemn an otherwise good upload.
+    # Discard it before the one retry.
     echo "asset download failed; discarding partial files and retrying once" >&2
     sleep "${RELEASE_RETRY_BACKOFF:-15}"
     reset_verify_dir
-    gh release download "$tag" --dir "$verify" --skip-existing
+    gh release download "$tag" --dir "$verify"
 fi
 
 failed=0

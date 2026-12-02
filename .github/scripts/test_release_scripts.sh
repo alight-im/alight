@@ -1819,8 +1819,8 @@ case $op in
         done
         if fired download-partial; then
             # A truncated first asset is the dangerous partial: a retry that
-            # does not discard it preserves the corruption through
-            # --skip-existing and condemns the whole release.
+            # does not discard it preserves the corruption through any existing
+            # file and condemns the whole release.
             first=$(ls "$state/$tag" | head -1)
             [ -n "$first" ] && echo truncated > "$dir/$first"
             exit 1
@@ -1844,9 +1844,9 @@ pre_tag=pkg-26.1.0-rc.1
 export GH_STUB_STATE="$pub_state"
 
 new_pub_fixture() {
-    # The verify scratch directory is reset too: --skip-existing legitimately
-    # preserves files across downloads, so a stale correct byte copy from a
-    # previous fixture would mask a missing or corrupt published asset.
+    # The verify scratch directory is reset too: it is evidence rather than a
+    # cache, so a stale correct byte copy from a previous fixture would mask a
+    # missing or corrupt published asset if the script reused it.
     rm -rf "$pub_state" "$pub_dist" "$work/verify"
     mkdir -p "$pub_state" "$pub_dist"
     echo "linux-binary-bytes" > "$pub_dist/tool-linux-arm64"
@@ -2112,9 +2112,9 @@ check "truncated partial download discarded and retried" 0 \
 expect_in "partial retry still proves byte-identity" "byte-identical"
 
 # Verification scratch is evidence, not a cache. Seed it with the correct
-# bytes before corrupting the served asset: --skip-existing would accept that
-# stale copy without ever proving what the release serves now unless the
-# script empties the scratch directory before the first download.
+# bytes before corrupting the served asset: a download that preserves existing
+# files would accept that stale copy without ever proving what the release
+# serves now unless the script empties scratch before the first download.
 new_pub_fixture
 mkdir -p "$pub_state/$pub_tag" "$work/verify"
 cp "$pub_dist"/* "$pub_state/$pub_tag/"
