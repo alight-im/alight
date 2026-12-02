@@ -1,6 +1,7 @@
 import TarwinABI
 import TarwinSyscall
 import TarwinSyscallEdge
+import TarwinSyscallExact
 import XCTest
 
 private struct ObservedResult: Equatable {

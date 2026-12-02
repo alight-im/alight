@@ -11,8 +11,8 @@ translation on and holds the storage of the kernel's object space
 handle table with one object, and the kernel side of the namespace boundary. The process
 half is linked alone, mapped for the unprivileged mode and entered there.
 It makes system calls with the architecture's instruction (`svc #0`,
-`syscall`, `ecall`), and each one goes through the exact edge trap decoder
-(`dispatchExactArm64EL0`, `dispatchExactX64Syscall`,
+`syscall`, `ecall`), and each one goes through the exact dispatch module's
+trap decoder (`dispatchExactArm64EL0`, `dispatchExactX64Syscall`,
 `dispatchExactRv64EL0`), `dispatchExactCall` and the providers a kernel
 composes: `HandleCalls`, `EventCalls`, `ObjectWaitCalls`, `WaitCalls`
 and `NamespaceCalls`, joined by `CallProviderRouter` inside one
@@ -53,8 +53,8 @@ The process checks, and the kernel confirms from its own state:
   kernel confirms every word arrived in its position, refuses a block in
   memory the process cannot read, and checks the arguments that came
   through the block like the others.
-- A number with no call, and a call this composition does not serve, are
-  NotSupported.
+- A number outside the train ABI is InvalidArgument, while an assigned call
+  this composition does not serve is Unsupported.
 - The system-call instruction outside LibTessera's recorded code range
   ends the process (§10.1) and never returns to it.
 

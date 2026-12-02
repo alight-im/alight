@@ -1,10 +1,10 @@
 #!/bin/sh
 # Tarwin section 8.1: hold the system-call layer's kernel modules (TarwinABI,
-# TarwinSyscall, the three provider modules and the kernel-side call context
-# TarwinCallKernel, TarwinUserCopy, the join to each architecture's
-# unprivileged copy routines, TarwinChannelCalls, the channel write/read
-# providers, TarwinWaitDonation, the join between the wait tables and the
-# scheduler's propagation graph, and TarwinTimeKernel, the kernel's clocks
+# TarwinSyscall, TarwinSyscallExact, the three provider modules and the
+# kernel-side call context TarwinCallKernel, TarwinUserCopy, the join to each
+# architecture's unprivileged copy routines, TarwinChannelCalls, the channel
+# write/read providers, TarwinWaitDonation, the join between the wait tables
+# and the scheduler's propagation graph, and TarwinTimeKernel, the kernel's clocks
 # under the time calls), compiled as the kernel compiles them (Embedded
 # Swift for each of the three ISAs), to the kernel profile: TARWIN-K0001
 # context discipline, TARWIN-K0003 unsafe invariants, the floating-point
@@ -97,6 +97,7 @@ for target in aarch64-none-none-elf x86_64-unknown-none-elf riscv64-none-none-ea
   mkdir "$out/$target"
   held "$target" TarwinABI "$root/Sources/TarwinABI"
   held "$target" TarwinSyscall "$root/Sources/TarwinSyscall"
+  held "$target" TarwinSyscallExact "$root/edge/Sources/TarwinSyscallExact"
   imported "$target" KCore "$tarwin/kcore/Sources/KCore"
   imported "$target" TarwinObject "$tarwin/tarwin-object/Sources/TarwinObject"
   imported "$target" TarwinSync "$tarwin/tarwin-sync/Sources/TarwinSync"

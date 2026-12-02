@@ -1,6 +1,7 @@
 import KCore
 import TarwinABI
 import TarwinSyscall
+import TarwinSyscallExact
 
 /// How a call uses time and effects after its arguments have been validated.
 /// The shapes are part of the conformance oracle: an asynchronous submission
