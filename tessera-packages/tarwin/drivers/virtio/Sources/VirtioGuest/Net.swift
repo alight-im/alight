@@ -605,10 +605,15 @@ public func frameResult(
   if written < 26 || written - 12 > capacity { return .invalid }
 
   // Mergeable receive buffers are not negotiated, so every packet occupies
-  // exactly one buffer. RSC_INFO changes the meaning of the checksum fields
+  // exactly one buffer and the count carries no additional layout authority.
+  // QEMU's virtio-net model leaves that modern field zero with its software
+  // Ethernet backends; zero is therefore absence of contradictory evidence for
+  // real-device compatibility, while a count above one positively reports a
+  // split packet outside this negotiation. RSC_INFO changes the checksum fields
   // and is valid only with RSC_EXT, which this single-buffer driver never
+  // is valid only with RSC_EXT, which this single-buffer driver never
   // negotiates; bits outside the virtio-defined flag set remain ignored.
-  guard bufferCount == 1, flags & 4 == 0 else { return .invalid }
+  guard bufferCount <= 1, flags & 4 == 0 else { return .invalid }
 
   var offloads: UInt32 = 0
   if checksumOffload {

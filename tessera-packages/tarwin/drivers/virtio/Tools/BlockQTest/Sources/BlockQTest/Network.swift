@@ -54,7 +54,7 @@ func queueCompleted(_ q: QTest, _ queue: inout SplitQueue, _ memory: QueueMemory
   return entry
 }
 
-/// Both modern NICs attach only to the same in-process QEMU hub.
+/// Both modern NICs attach to the same isolated layer-two fixture.
 func testNetwork(_ q: QTest, _ machine: Machine, paddedIPv6: Bool = false) throws {
   func ring(_ index: Int) -> QueueMemory {
     let base = machine.ram + 0x200000 + UInt64(index) * 0x10000
@@ -177,15 +177,28 @@ func testNetwork(_ q: QTest, _ machine: Machine, paddedIPv6: Bool = false) throw
       done: { sentToClient = $0 == key && $1 == 84 && $2 == .transmitted }) && sentToClient,
     "TX pin did not retire")
   let headerBytes = (0..<12).map { UInt8(q.read("b", base + UInt64($0))) }
+  guard let deviceHeader = NetReceiveHeader(bytes: headerBytes) else {
+    throw Failure("RX completion had a malformed virtio header")
+  }
   guard
-    let receiveHeader = NetReceiveHeader(bytes: headerBytes),
     let rxDone = read.complete(
-      cookie: received.cookie, written: received.written, receiveHeader: receiveHeader,
-      receiveFrameByteAt: { offset in UInt8(q.read("b", rxFrame + UInt64(offset))) }),
-    rxDone.bytes == count, case .transferred = rxChannel.replies.push(rxDone.record()),
+      cookie: received.cookie, written: received.written, receiveHeader: deviceHeader,
+      receiveFrameByteAt: { offset in UInt8(q.read("b", rxFrame + UInt64(offset))) })
+  else {
+    let actual = (0..<min(Int(received.written), 96)).map {
+      String(format: "%02x", UInt8(q.read("b", rxFrame + UInt64($0))))
+    }.joined()
+    throw Failure(
+      "RX completion evidence mismatched: cookie \(received.cookie) written \(received.written) "
+        + "header \(headerBytes.map { String(format: "%02x", $0) }.joined()) frame \(actual)")
+  }
+  guard rxDone.bytes == count else {
+    throw Failure("RX completion byte count \(rxDone.bytes), expected \(count)")
+  }
+  guard case .transferred = rxChannel.replies.push(rxDone.record()),
     case .transferred = rxChannel.client.pop(into: &record),
     let id = inbound.receive(record)
-  else { throw Failure("Invalid RX completion") }
+  else { throw Failure("RX completion never crossed its A.4 reply ring") }
   var copied: [UInt8] = []
   var receivedIp: [UInt8] = []
   var done = false
@@ -210,6 +223,96 @@ func testNetwork(_ q: QTest, _ machine: Machine, paddedIPv6: Bool = false) throw
   left.acknowledge()
   right.acknowledge()
 }
+/// A frame-preserving, totally isolated Ethernet backend. QEMU's tap-fd
+/// backend does not inspect that these are datagram socket pairs rather
+/// than a kernel tap: every fd is one backend queue. The fixture owns the
+/// other end of each pair and moves frames between the first NIC and its
+/// one-pair peer whenever QTest is already waiting on the model. With two
+/// pairs on the first NIC, injection alternates its receive lanes.
+final class NetSocketBridge {
+  private(set) var qemuFdSets: [[Int32]] = []
+  private var qemuOwned: [Int32] = []
+  private var hostMulti: [Int32] = []
+  private var hostReference: Int32 = -1
+  private var nextInjectedLane = 0
+
+  init(pairs: Int) throws {
+    guard (1...2).contains(pairs) else { throw Failure("The network fixture uses one or two pairs") }
+    func socketPair() throws -> (qemu: Int32, host: Int32) {
+      var fds: [Int32] = [0, 0]
+      guard socketpair(AF_UNIX, SOCK_DGRAM, 0, &fds) == 0 else {
+        throw Failure("Could not create an isolated network socket pair")
+      }
+      // The custom posix_spawn launch explicitly retains the model end under
+      // CLOEXEC_DEFAULT; the host end is never inherited intentionally.
+      _ = fcntl(fds[0], F_SETFD, 0)
+      _ = fcntl(fds[1], F_SETFD, 1)
+      return (fds[0], fds[1])
+    }
+    do {
+      var multiQemu: [Int32] = []
+      for _ in 0..<pairs {
+        let pair = try socketPair()
+        multiQemu.append(pair.qemu)
+        qemuOwned.append(pair.qemu)
+        hostMulti.append(pair.host)
+      }
+      let reference = try socketPair()
+      qemuOwned.append(reference.qemu)
+      hostReference = reference.host
+      qemuFdSets = [multiQemu, [reference.qemu]]
+    } catch {
+      for fd in qemuOwned + hostMulti + [hostReference] where fd >= 0 { close(fd) }
+      throw error
+    }
+  }
+
+  /// QEMU has inherited its side once the explicit spawn returned; keeping the
+  /// parent's copy open would only make lifecycle evidence harder to read.
+  func closeQemuEnds() {
+    for fd in qemuOwned { close(fd) }
+    qemuOwned.removeAll()
+    qemuFdSets = [[], []]
+  }
+
+  private func forward(from source: Int32, to target: Int32) {
+    var bytes = [UInt8](repeating: 0, count: 65_536)
+    let count = recv(source, &bytes, bytes.count, 0)
+    guard count > 0 else { return }
+    let sent = bytes.withUnsafeBytes { send(target, $0.baseAddress!, count, 0) }
+    if sent != count {
+      // A datagram socket either carries the frame whole or not at all.
+      // QTest's bounded waits surface a dropped frame as fixture failure.
+      return
+    }
+  }
+
+  /// Move every immediately available frame once. The first direction is
+  /// one of the multi-queue NIC's transmit queues to the peer NIC; the
+  /// reverse direction alternates the multi-queue receive lane into which
+  /// the peer frame is injected.
+  func pump() {
+    let all = hostMulti + [hostReference]
+    guard hostReference >= 0 else { return }
+    var descriptors = all.map {
+      pollfd(fd: $0, events: Int16(POLLIN), revents: 0)
+    }
+    guard poll(&descriptors, UInt32(descriptors.count), 0) > 0 else { return }
+    for lane in hostMulti.indices where descriptors[lane].revents & Int16(POLLIN) != 0 {
+      forward(from: hostMulti[lane], to: hostReference)
+    }
+    if descriptors[hostMulti.count].revents & Int16(POLLIN) != 0 {
+      let lane = nextInjectedLane
+      nextInjectedLane = (nextInjectedLane + 1) % hostMulti.count
+      forward(from: hostReference, to: hostMulti[lane])
+    }
+  }
+
+  deinit {
+    for fd in qemuOwned + hostMulti + [hostReference] where fd >= 0 { close(fd) }
+  }
+}
+
 private final class NetworkChannel {
   let memory: UnsafeMutableRawBufferPointer
   var requests: RingEndpoint, service: RingEndpoint, replies: RingEndpoint, client: RingEndpoint
