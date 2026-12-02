@@ -8,6 +8,7 @@ let package = Package(
     .library(name: "TarwinProbeSecurity", targets: ["TarwinProbeSecurity"]),
   ],
   dependencies: [
+    .package(path: "../tarwin-object"),
     .package(path: "../tarwin-security"),
     .package(path: "../tarwin-syscall"),
   ],
@@ -15,6 +16,7 @@ let package = Package(
     .target(
       name: "TarwinProbe",
       dependencies: [
+        .product(name: "TarwinObject", package: "tarwin-object"),
         .product(name: "TarwinSecurity", package: "tarwin-security"),
         .product(name: "TarwinSyscall", package: "tarwin-syscall"),
       ]),
@@ -28,6 +30,7 @@ let package = Package(
       name: "TarwinProbeTests",
       dependencies: [
         "TarwinProbe", "TarwinProbeSecurity",
+        .product(name: "TarwinObject", package: "tarwin-object"),
         .product(name: "TarwinSecurity", package: "tarwin-security"),
       ],
       path: "tests/TarwinProbeTests"),
