@@ -5,10 +5,12 @@
 /// the folder service alone interprets them beneath its VM-scoped grant.
 ///
 /// Backpressure is exact. A `.wait` answer consumes no guest memory or file
-/// system effect; the chain head is retained inside the device and the next
-/// service call retries it before any younger chain. A device reset drops the
-/// session, every DAX translation and every retained chain together with the
-/// transport state.
+/// system effect; the chain head and its immutable wire-message snapshot are
+/// retained inside the device and the next service call retries them before
+/// any younger chain. A retained request belongs to the session generation
+/// that validated it, never to a later INIT generation. A device reset drops
+/// the session, every DAX translation and every retained chain together with
+/// the transport state.
 
 /// Byte order of one negotiated FUSE session. INIT is self-describing in
 /// either order; all later messages of a session use the negotiated order.
@@ -394,10 +396,14 @@ public struct VirtioFileSystemDevice: Equatable, Sendable {
   public let daxAlignmentBits: UInt16?
 
   private let initialDaxWindow: VirtioFuseDaxWindow?
-  private var retainedChains: [Int: VirtioDescriptorChain] = [:]
+  private var retainedChains: [Int: RetainedFileSystemRequest] = [:]
   private var byteOrder: VirtioFuseByteOrder?
   private var initialized = false
   private var negotiatedDaxAlignment: UInt16?
+  /// Session generation at the last committed INIT or DESTROY. A request
+  /// retained behind pre-operation backpressure belongs to the generation
+  /// that validated it; it may never become work of a later session.
+  private var sessionGeneration: UInt64 = 0
 
   public init?(
     requestQueues: Int, tag: [UInt8], daxWindowSize: UInt64 = 0,
@@ -449,6 +455,7 @@ public struct VirtioFileSystemDevice: Equatable, Sendable {
     byteOrder = nil
     initialized = false
     negotiatedDaxAlignment = nil
+    sessionGeneration = 0
   }
 
   public mutating func writeStatus(_ value: UInt8, backend: any VirtioFileSystemBackend) throws {
@@ -569,13 +576,35 @@ public struct VirtioFileSystemDevice: Equatable, Sendable {
     case wait
   }
 
-  /// Execute the already popped chain. A nil byte array is a zero-length used
-  /// completion for a one-way high-priority message; otherwise the bytes are
-  /// the complete response to scatter into writable descriptors.
-  private mutating func execute(
-    _ chain: VirtioDescriptorChain, highPriority: Bool, memory: any VirtioMemory,
-    backend: any VirtioFileSystemBackend
-  ) throws -> TransferAnswer {
+  /// The immutable shape facts of one popped chain. Descriptor bytes are
+  /// already chain values; these totals are the validation result of them.
+  private struct ChainShape: Equatable, Sendable {
+    var readableTotal: UInt64
+    var writableTotal: UInt64
+  }
+
+  /// The immutable wire message of one popped chain. Every byte the backend
+  /// operation depends on was copied before the first operation attempt, so
+  /// a retry behind definite backpressure cannot be rewritten by the guest.
+  private struct FuseWireMessage: Equatable, Sendable {
+    var order: VirtioFuseByteOrder
+    var opcode: UInt32
+    var unique: UInt64
+    var nodeid: UInt64
+    var uid: UInt32
+    var gid: UInt32
+    var pid: UInt32
+    var payload: [UInt8]
+  }
+
+  private struct RetainedFileSystemRequest: Equatable, Sendable {
+    var chain: VirtioDescriptorChain
+    var shape: ChainShape
+    var message: FuseWireMessage
+    var sessionGeneration: UInt64
+  }
+
+  private static func validateChainShape(_ chain: VirtioDescriptorChain) throws -> ChainShape {
     guard !chain.segments.isEmpty else { throw VirtioFileSystemError.emptyChain }
     guard chain.segments.count <= 128 else { throw VirtioFileSystemError.tooManySegments }
     var readableTotal: UInt64 = 0
@@ -599,9 +628,11 @@ public struct VirtioFileSystemDevice: Equatable, Sendable {
     guard readableTotal >= 40, readableTotal <= Self.ioByteLimit,
       writableTotal <= Self.ioByteLimit
     else { throw VirtioFileSystemError.requestLengthInvalid }
+    return ChainShape(readableTotal: readableTotal, writableTotal: writableTotal)
+  }
 
-    let input = try gatherReadableBytes(chain, memory: memory)
-    guard input.count == Int(readableTotal), let opcodes = Self.opcodeBytes(input) else {
+  private func parseWireMessage(_ input: [UInt8], shape: ChainShape) throws -> FuseWireMessage {
+    guard input.count == Int(shape.readableTotal), let opcodes = Self.opcodeBytes(input) else {
       throw VirtioFileSystemError.requestLengthInvalid
     }
 
@@ -616,12 +647,28 @@ public struct VirtioFileSystemDevice: Equatable, Sendable {
     }
 
     let length = order.load32(input, 0)
-    guard length == readableTotal, length >= 40 else {
+    guard length == shape.readableTotal, length >= 40 else {
       throw VirtioFileSystemError.requestLengthInvalid
     }
-    let opcode = order.load32(input, 4)
-    let unique = order.load64(input, 8)
-    let payload = Array(input[40...])
+    return FuseWireMessage(
+      order: order, opcode: order.load32(input, 4), unique: order.load64(input, 8),
+      nodeid: order.load64(input, 16), uid: order.load32(input, 24),
+      gid: order.load32(input, 28), pid: order.load32(input, 32),
+      payload: Array(input[40...]))
+  }
+
+  /// Execute one immutable wire message. A nil byte array is a zero-length
+  /// used completion for a one-way high-priority message; otherwise the bytes
+  /// are the complete response to scatter into writable descriptors.
+  private mutating func execute(
+    _ message: FuseWireMessage, shape: ChainShape, generation: UInt64,
+    highPriority: Bool, backend: any VirtioFileSystemBackend
+  ) throws -> TransferAnswer {
+    let order = message.order
+    let opcode = message.opcode
+    let unique = message.unique
+    let payload = message.payload
+    let writableTotal = shape.writableTotal
 
     func responseBytes(_ error: UInt32, _ body: [UInt8] = []) throws -> [UInt8] {
       guard UInt64(body.count) + 16 <= writableTotal,
@@ -637,6 +684,15 @@ public struct VirtioFileSystemDevice: Equatable, Sendable {
     let highPriorityOpcode = opcode == 2 || opcode == 36 || opcode == 42
     guard highPriority == highPriorityOpcode else {
       throw VirtioFileSystemError.requestLengthInvalid
+    }
+
+    // A retained request whose session ended before the operation started
+    // can never become work of a later session. Normal requests receive the
+    // original session's EIO answer; one-way messages have no reply surface
+    // and complete as never-started work.
+    if generation != sessionGeneration {
+      if highPriority { return .complete(TransferCompletion(response: nil, commit: .none)) }
+      return completion(try responseBytes(5))
     }
 
     if highPriority {
@@ -655,9 +711,9 @@ public struct VirtioFileSystemDevice: Equatable, Sendable {
       }
       guard shape else { throw VirtioFileSystemError.oneWayShapeInvalid }
       let request = VirtioFuseRequest(
-        opcode: opcode, unique: unique, nodeid: order.load64(input, 16),
-        uid: order.load32(input, 24), gid: order.load32(input, 28),
-        pid: order.load32(input, 32), payload: payload, byteOrder: order,
+        opcode: opcode, unique: unique, nodeid: message.nodeid,
+        uid: message.uid, gid: message.gid,
+        pid: message.pid, payload: payload, byteOrder: order,
         highPriority: true)
       switch backend.fuseRequest(request, writableCapacity: 0) {
       case .wait: return .wait
@@ -729,7 +785,7 @@ public struct VirtioFileSystemDevice: Equatable, Sendable {
         else { return try invalidMapping() }
         let wantsWrite = flags & 1 != 0
         switch backend.resolveDaxFile(
-          nodeid: order.load64(input, 16), handle: handle, write: wantsWrite)
+          nodeid: message.nodeid, handle: handle, write: wantsWrite)
         {
         case .wait:
           return .wait
@@ -778,9 +834,9 @@ public struct VirtioFileSystemDevice: Equatable, Sendable {
     }
 
     let request = VirtioFuseRequest(
-      opcode: opcode, unique: unique, nodeid: order.load64(input, 16),
-      uid: order.load32(input, 24), gid: order.load32(input, 28),
-      pid: order.load32(input, 32), payload: payload, byteOrder: order,
+      opcode: opcode, unique: unique, nodeid: message.nodeid,
+      uid: message.uid, gid: message.gid,
+      pid: message.pid, payload: payload, byteOrder: order,
       highPriority: false)
     switch backend.fuseRequest(request, writableCapacity: writableTotal - 16) {
     case .wait:
@@ -809,10 +865,11 @@ public struct VirtioFileSystemDevice: Equatable, Sendable {
 
   /// Service one queue entry. Queue zero is hiprio and one through
   /// `requestQueueCount` are normal request queues. `.waiting` means a chain
-  /// head is retained behind definite folder-service backpressure and no used
-  /// element was published; the next service call retries that same head. A
-  /// malformed chain or memory/protocol failure breaks the queue until device
-  /// reset rather than letting it be reinterpreted as later input.
+  /// head and its immutable message snapshot are retained behind definite
+  /// folder-service backpressure and no used element was published; the next
+  /// service call retries that same operation. A malformed chain or
+  /// memory/protocol failure breaks the queue until device reset rather than
+  /// letting it be reinterpreted as later input.
   @discardableResult
   public mutating func process(
     queue queueIndex: Int, layout: SplitVirtqueueLayout, memory: any VirtioMemory,
@@ -823,31 +880,36 @@ public struct VirtioFileSystemDevice: Equatable, Sendable {
     }
     var queue = queueIndex == 0 ? highPriorityQueue : requestQueues[queueIndex - 1]
     do {
-      var chain: VirtioDescriptorChain
+      let request: RetainedFileSystemRequest
       if let retained = retainedChains[queueIndex] {
-        chain = retained
+        request = retained
       } else {
-        guard let popped = try queue.pop(
+        guard let chain = try queue.pop(
           layout: layout, memory: memory, features: state.acceptedFeatures)
         else {
           replaceQueue(queueIndex, with: queue)
           return .idle
         }
-        chain = popped
+        let shape = try Self.validateChainShape(chain)
+        let input = try gatherReadableBytes(chain, memory: memory)
+        let message = try parseWireMessage(input, shape: shape)
+        request = RetainedFileSystemRequest(
+          chain: chain, shape: shape, message: message, sessionGeneration: sessionGeneration)
       }
 
       let answer = try execute(
-        chain, highPriority: queueIndex == 0, memory: memory, backend: backend)
+        request.message, shape: request.shape, generation: request.sessionGeneration,
+        highPriority: queueIndex == 0, backend: backend)
       switch answer {
       case .wait:
-        retainedChains[queueIndex] = chain
+        retainedChains[queueIndex] = request
         replaceQueue(queueIndex, with: queue)
         return .waiting
       case .complete(let completion):
         retainedChains[queueIndex] = nil
         var bytesWritten: UInt64 = 0
         if let response = completion.response {
-          try scatterWritableBytes(response, into: chain, memory: memory)
+          try scatterWritableBytes(response, into: request.chain, memory: memory)
           bytesWritten = UInt64(response.count)
         }
         switch completion.commit {
@@ -857,6 +919,7 @@ public struct VirtioFileSystemDevice: Equatable, Sendable {
           byteOrder = order
           negotiatedDaxAlignment = alignment
           initialized = true
+          sessionGeneration += 1
         case .destroy:
           // DESTROY ends every handle lifetime. The backend releases pins as
           // part of accepting destroy; forgetting the extents here is
@@ -865,9 +928,10 @@ public struct VirtioFileSystemDevice: Equatable, Sendable {
           byteOrder = nil
           initialized = false
           negotiatedDaxAlignment = nil
+          sessionGeneration += 1
         }
         let interrupt = try queue.complete(
-          chain, bytesWritten: bytesWritten, layout: layout, memory: memory,
+          request.chain, bytesWritten: bytesWritten, layout: layout, memory: memory,
           features: state.acceptedFeatures)
         replaceQueue(queueIndex, with: queue)
         return .completed(interrupt: interrupt)
