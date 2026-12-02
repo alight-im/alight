@@ -17,6 +17,13 @@ the supplied owner before construction and erases its temporary byte copy on
 every path. A refused construction consumes the seed too: the boot has failed
 rather than earned a retry with the same machine secret. The zero owner left
 behind is refused, so consumption cannot seed a weak replacement generator.
+`KernelRandom.withConsumedBootSeedBytes` is the same ownership boundary for a
+machine composition whose construction is larger than the core generator: the
+owner is erased before the composition validates or collects anything, while
+the one transcribed byte copy exists only inside the consuming operation. The
+hosted machine's `HostedKernelRandom.establish` uses that boundary, so a
+missing entropy source, invalid generation-page request or refused policy is
+terminal boot failure rather than a retryable seed presentation.
 
 The platform serializes all access, calls `reseed` with new checked samples
 throughout operation (before the per-sample budget of 32,768 output blocks

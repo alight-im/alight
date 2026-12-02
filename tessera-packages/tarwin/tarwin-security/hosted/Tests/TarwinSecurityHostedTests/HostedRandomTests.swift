@@ -1,6 +1,7 @@
 import Foundation
 import TarwinABI
 import TarwinArchHostedMachine
+import TarwinBoot
 import TarwinRandomCalls
 import TarwinRandomCore
 import TarwinSyscall
@@ -16,6 +17,20 @@ final class HostedRandomTests: XCTestCase {
     var seed = InlineArray<64, UInt8>(repeating: 0)
     for index in 0..<64 { seed[index] = UInt8(truncatingIfNeeded: index * 11 + 7) }
     withUnsafeBytes(of: &seed) { body($0) }
+  }
+
+  private func ownedBootSeed() -> BootEntropySeed {
+    func word(at offset: Int) -> UInt64 {
+      var value: UInt64 = 0
+      for byte in 0..<8 {
+        value |= UInt64(UInt8(truncatingIfNeeded: (offset + byte) * 11 + 7)) << UInt64(byte * 8)
+      }
+      return value
+    }
+    return BootEntropySeed(
+      entropy0: word(at: 0), entropy1: word(at: 8), entropy2: word(at: 16),
+      entropy3: word(at: 24), entropy4: word(at: 32), entropy5: word(at: 40),
+      entropy6: word(at: 48), entropy7: word(at: 56))
   }
 
   private func machineRandom(
@@ -53,6 +68,41 @@ final class HostedRandomTests: XCTestCase {
     return words.withUnsafeBufferPointer {
       calls.invoke(number: TarwinCall.randomFill, words: $0)
     }
+  }
+
+  func testConsumingBootSeedEstablishesHostedRandomExactlyOnce() throws {
+    let machine = try XCTUnwrap(HostedMachine(cpuCount: 1))
+    var seed = ownedBootSeed()
+    var service: HostedKernelRandom?
+    _ = machine.run(cpu: 0) {
+      service = HostedKernelRandom.establish(
+        machine: machine, consumingBootSeed: &seed,
+        generation: .virtualMachine(low: 9, high: 10))
+    }
+    XCTAssertNotNil(service)
+    XCTAssertTrue(seed.isZero)
+    XCTAssertEqual(service?.generation, .virtualMachine(low: 9, high: 10))
+
+    _ = machine.run(cpu: 0) {
+      XCTAssertNil(
+        HostedKernelRandom.establish(
+          machine: machine, consumingBootSeed: &seed,
+          generation: .virtualMachine(low: 9, high: 10)),
+        "an erased owner cannot seed a replacement service")
+    }
+    XCTAssertTrue(seed.isZero)
+  }
+
+  func testRefusedHostedConstructionConsumesBootSeed() throws {
+    let machine = try XCTUnwrap(HostedMachine(cpuCount: 1))
+    var seed = ownedBootSeed()
+    _ = machine.run(cpu: 0) {
+      XCTAssertNil(
+        HostedKernelRandom.establish(
+          machine: machine, consumingBootSeed: &seed,
+          generation: .virtualMachine(low: 9, high: 10), generationPageBytes: 8192))
+    }
+    XCTAssertTrue(seed.isZero, "even terminal construction refusal consumes the exact-once owner")
   }
 
   func testRandomFillUsesMachineEntropyAndExactUserCopy() throws {
