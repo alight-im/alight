@@ -285,6 +285,18 @@ final class SystemSleepTests: XCTestCase {
     }
   }
 
+  func testSleepWakePlanUsesNearestOrdinaryTimerOrPowerAlarm() {
+    let p = PinnedGate()
+    withSystemSleep(nodes: 0, dependencies: [], gate: p.gate) { _, alarms in
+      XCTAssertNotEqual(
+        alarms.schedule(process: 9, port: 8, key: 7, deadline: 20, tolerance: 5), 0)
+      XCTAssertEqual(alarms.sleepWakePlan(including: .none), .atBoot(25))
+      XCTAssertEqual(alarms.sleepWakePlan(including: .atBoot(24)), .atBoot(24))
+      XCTAssertEqual(alarms.sleepWakePlan(including: .atBoot(30)), .atBoot(25))
+      XCTAssertEqual(alarms.sleepWakePlan(including: .unavailable), .unavailable)
+    }
+  }
+
   func testOrdinaryWakeTimerPlanBlocksDueOrUnavailableSuspendAdmission() {
     let p = PinnedGate()
     withWakeLocks(0) { locks in

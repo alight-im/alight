@@ -187,10 +187,16 @@ public struct ServiceWaiters<CPU: DirectSwitchCPU & ~Copyable>: ~Copyable {
     retire: (UnsafePointer<ObjectHeader>) -> Void, notify: (UnsafePointer<ObjectHeader>) -> Void
   ) -> ServiceSubmission<CPU> {
     guard deadline == .max || now < deadline else { return .expired }
+    // A service request is meaningful only when it is written toward the end
+    // this Service object is bound to. Do not let a fast-path miss turn a
+    // same-end or unbound submission into ordinary traffic on the wrong
+    // direction: that message can never be drained by Service.receive.
+    guard service.bound(to: pair), service.end != end else { return .failed(.invalidArgument) }
     // Preserve the transport's handle-validation ordering without moving a
-    // handle: a bad list is not hidden by a malformed service header. Then
-    // only an oversized but otherwise valid request may fall back to the
-    // channel. Response-shaped, event-shaped or cross-transaction bytes are
+    // handle: a bad list is not hidden by a malformed service header. A valid
+    // request whose fast path is unavailable (no waiting server, an oversized
+    // message, or a per-thread-area capacity miss) uses the ordered channel
+    // fallback. Response-shaped, event-shaped or cross-transaction bytes are
     // not service requests at all; queueing them would strand the call as
     // undrainable ordinary input instead of reporting the invalid submission.
     switch validateChannelHandleNames(message.names, table: sender) {

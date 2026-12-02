@@ -20,6 +20,7 @@
 .equ TARWIN_X64_CONTEXT_XSAVE, 128
 .equ TARWIN_X64_CONTEXT_SIZE, 1152
 .equ TARWIN_X64_CONTEXT_ALIGN, 64
+.equ TARWIN_X64_XSAVE_EAGER_AVX512_MASK, 0xe7
 
 .equ TARWIN_X64_FRAME_RAX, 0
 .equ TARWIN_X64_FRAME_RBX, 8
@@ -516,6 +517,111 @@ tarwin_x64_context_switch:
      * transfer.  IBT remains enforced for every true indirect branch while
      * the shadow stack checks this backward edge against the continuation.
      */
+    ret
+8:  ud2
+
+/* Process-boundary form of the complete eager-vector switch.  WRMSR uses
+ * ecx/edx/eax, so the two XSAVE storage arguments live in r9/r10 across the
+ * barrier and are restored before tail-entering the unchanged primitive.
+ */
+.balign 16
+.globl tarwin_x64_context_switch_process_xsave
+tarwin_x64_context_switch_process_xsave:
+    endbr64
+    test $63, %rdi
+    jne 9f
+    test $63, %rsi
+    jne 9f
+    mov %rdx, %r9
+    mov %rcx, %r10
+    mov $0x49, %ecx              /* IA32_PRED_CMD */
+    mov $1, %eax                 /* IBPB */
+    xor %edx, %edx
+    wrmsr
+    mov %r9, %rdx
+    mov %r10, %rcx
+    jmp tarwin_x64_context_switch_xsave
+9:  ud2
+
+/* Complete eager-vector machine-context switch.  Arguments:
+ *   rdi/rsi = save/restore machine contexts
+ *   rdx/rcx = save/restore 64-byte-aligned standard-XSAVE images
+ *   r8      = complete eager component mask (x87|SSE|AVX plus every exposed
+ *             wider ordinary component; AMX is never part of this contract)
+ * The extended images are separate because AVX-512 state does not fit in the
+ * baseline context's fixed 1 KiB image.  The integer and CET transition is
+ * identical to the ordinary primitive, while the complete outgoing vector
+ * file is saved before the incoming image is restored.  The incoming image
+ * is restored before the final register handoff: no kernel floating-point or
+ * vector instruction executes in the interval, so architectural state never
+ * becomes visible to the wrong thread, and a first-entered thread starts
+ * from its zero-XSTATE_BV initial image rather than inheriting stale lanes.
+ */
+.balign 16
+.globl tarwin_x64_context_switch_xsave
+tarwin_x64_context_switch_xsave:
+    endbr64
+    test $63, %rdi
+    jne 8f
+    test $63, %rsi
+    jne 8f
+    test $63, %rdx
+    jne 8f
+    test $63, %rcx
+    jne 8f
+    cmp $TARWIN_X64_XSAVE_EAGER_AVX512_MASK, %r8
+    jne 8f                    /* exact eager baseline|AVX512, never AMX */
+
+    mov %rdx, %r9             /* outgoing XSAVE storage */
+    mov %rcx, %r10            /* incoming XSAVE storage */
+
+    mov %rbx, TARWIN_X64_CONTEXT_RBX(%rdi)
+    mov %rbp, TARWIN_X64_CONTEXT_RBP(%rdi)
+    mov %r12, TARWIN_X64_CONTEXT_R12(%rdi)
+    mov %r13, TARWIN_X64_CONTEXT_R13(%rdi)
+    mov %r14, TARWIN_X64_CONTEXT_R14(%rdi)
+    mov %r15, TARWIN_X64_CONTEXT_R15(%rdi)
+    mov %rsp, TARWIN_X64_CONTEXT_RSP(%rdi)
+    mov (%rsp), %rax
+    mov %rax, TARWIN_X64_CONTEXT_RIP(%rdi)
+
+    mov %r8, %rax
+    mov %r8, %rdx
+    shr $32, %rdx
+    xsave64 (%r9)
+
+    mov TARWIN_X64_CONTEXT_RSP(%rsi), %rsp
+
+    mov %r8, %rax
+    mov %r8, %rdx
+    shr $32, %rdx
+    xrstor64 (%r10)
+
+    /* The CET token handoff is the architected sequence used by the ordinary
+     * primitive.  It is repeated here rather than tail-entered because the
+     * extended XSAVE handoff must occur inside the same non-restartable
+     * privileged transition.
+     */
+    mov $1, %eax
+    rdsspq %rax
+    cmp $1, %rax
+    je 7f
+    mov %rax, %rdx
+    sub $8, %rdx
+    mov %rdx, TARWIN_X64_CONTEXT_SHADOW_TOKEN(%rdi)
+    mov TARWIN_X64_CONTEXT_SHADOW_TOKEN(%rsi), %rcx
+    rstorssp (%rcx)
+    saveprevssp
+7:
+    mov TARWIN_X64_CONTEXT_RBX(%rsi), %rbx
+    mov TARWIN_X64_CONTEXT_RBP(%rsi), %rbp
+    mov TARWIN_X64_CONTEXT_R12(%rsi), %r12
+    mov TARWIN_X64_CONTEXT_R13(%rsi), %r13
+    mov TARWIN_X64_CONTEXT_R14(%rsi), %r14
+    mov TARWIN_X64_CONTEXT_R15(%rsi), %r15
+    mov TARWIN_X64_CONTEXT_RIP(%rsi), %rax
+    cmp %rax, (%rsp)
+    jne 8f
     ret
 8:  ud2
 

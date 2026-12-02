@@ -1,10 +1,22 @@
+/// Result of one bounded background-compaction step. `noCandidate` is idle
+/// work, not failure: no compressed block is both cold enough and still in
+/// the reclaim-path LZ4 representation. `failed` means a selected candidate
+/// could not be recompressed atomically; its original compressed backing is
+/// unchanged.
+public enum BackgroundCompactionOutcome: UInt8, Equatable, Sendable {
+  case noComposition = 0
+  case noCandidate = 1
+  case recompressed = 2
+  case failed = 3
+}
+
 /// Caller-owned backing-provider wiring for one serialized memory
 /// composition. Every pointer and buffer must remain pinned and exclusively
 /// owned by that composition for the composition's lifetime. The providers
 /// are intentionally grouped here because object lifetime, copy, resize,
-/// commit, read/write and decommit all need the same compressed/swap/pager
-/// ownership; passing a different subset at each operation would let backing
-/// references escape their owner.
+/// commit, read/write, decommit, reclamation and background compaction all
+/// need the same compressed/swap/pager ownership; passing a different subset
+/// at each operation would let backing references escape their owner.
 public struct MemoryBackingProviders {
   public let compressedPool: UnsafeMutablePointer<CompressedSegment>
   public let swapLedger: UnsafeMutablePointer<SwapLedger>
@@ -192,6 +204,34 @@ extension MemoryComposition {
     return objects.recompressCompressedPage(
       object, page: page, pool: &providers.compressedPool.pointee,
       scratch: providers.frameScratch, table: &providers.matchTable.pointee)
+  }
+
+  /// Advance the shared coldness epoch for both sides of compressed-memory
+  /// reclamation: resident compression candidates and blocks already in the
+  /// compressed pool. The operation is one bounded aging step; scheduling
+  /// that step remains the kernel thread owner's work. False means backing
+  /// ownership was never wired.
+  public func ageMemoryColdness() -> Bool {
+    guard let providers = backingProviders else { return false }
+    objects.ageResidentPages()
+    providers.compressedPool.pointee.ageCompressedBlocks()
+    return true
+  }
+
+  /// Perform one bounded §13.6 background-compactor step through the exact
+  /// compressed-pool, scratch and match-table ownership of this composition.
+  /// A step recompresses at most one cold LZ4 block with zstd level 1, so the
+  /// compactor never holds serialized memory state for work proportional to
+  /// the compressed pool or object history.
+  public func backgroundCompactionStep(coldThreshold: UInt8) -> BackgroundCompactionOutcome {
+    guard let providers = backingProviders else { return .noComposition }
+    guard let candidate = objects.zstdRecompressionCandidate(
+      pool: providers.compressedPool.pointee, coldThreshold: coldThreshold)
+    else { return .noCandidate }
+    return objects.recompressCompressedPage(
+      candidate.handle, page: candidate.page, pool: &providers.compressedPool.pointee,
+      scratch: providers.frameScratch, table: &providers.matchTable.pointee)
+      ? .recompressed : .failed
   }
 
   /// One pressure-reclamation step using the composition's providers. nil

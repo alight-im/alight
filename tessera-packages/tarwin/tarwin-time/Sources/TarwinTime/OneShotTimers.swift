@@ -19,6 +19,16 @@ public enum TimerDomain {
   }
 }
 
+/// Whether this queue permits entering system sleep after the power
+/// composer has drained every due timer. Boot and UTC wake sources are
+/// admissible because their deadlines can be carried by the independent wake
+/// alarm; a Monotonic wake source is not, because its clock stops for exactly
+/// the sleep interval and no alarm can make it fire as section 17.2 requires.
+public enum TimerSleepAdmission: Equatable, Sendable {
+  case admissible
+  case refuseMonotonicWakeSource
+}
+
 public enum TimerTolerance: Equatable {
   case strict, interactive, standard, background
 
@@ -339,6 +349,18 @@ public struct OneShotTimers: ~Copyable {
 
   private func owns(_ key: TimerKey) -> Bool {
     key.owner == owner && slots.indices.contains(key.index) && slots[key.index].generation == key.generation
+  }
+
+  /// System-sleep admission for this queue. The result is exact after the
+  /// power composer drains all due timers: every remaining wake-source timer
+  /// is future. An undrained due Monotonic wake source conservatively refuses
+  /// as well, because entering sleep before delivery would skip the firing
+  /// obligation entirely. This is a heap-count read, never a scan of timer
+  /// storage; the composer ORs it across every queue before choosing sleep.
+  public var systemSleepAdmission: TimerSleepAdmission {
+    domain == .monotonic && wakesSystem && wakeCount != 0
+      ? .refuseMonotonicWakeSource
+      : .admissible
   }
 
   /// Whether this live timer is individually marked as a system wake source.

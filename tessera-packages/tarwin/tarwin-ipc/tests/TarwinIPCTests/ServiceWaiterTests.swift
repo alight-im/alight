@@ -745,4 +745,79 @@ final class ServiceWaiterTests: XCTestCase {
     XCTAssertEqual(active.count, 0)
   }
 
+  /// A service submission is directed: writing from the bound server end, or
+  /// through a witness for another channel, is not a request to this service.
+  /// It must fail before the channel fallback can create undrainable traffic.
+  func testTrackedSubmitRejectsSameEndAndUnboundService() {
+    let ids = KoidSource()
+    let fixture = WaiterFixture(ids: ids)
+    let other = WaiterFixture(ids: ids)
+    var cpu = cpuWithServerAndClient()
+    let waiterStorage = waiterSlots(1)
+    defer { destroyWaiterSlots(waiterStorage) }
+    var waiters = ServiceWaiters<DirectSwitchHarness>(slots: waiterStorage)!
+    let activeStorage = activeServiceSlots(1)
+    defer { destroyActiveServiceSlots(activeStorage) }
+    var active = ActiveServiceCalls<DirectSwitchHarness>(slots: activeStorage)!
+    XCTAssertTrue(
+      waiters.receive(
+        service: fixture.service, pair: fixture.pair, into: fixture.serverArea,
+        cpu: &cpu, now: 0))
+    XCTAssertTrue(cpu.wake(2, now: 0))
+    XCTAssertEqual(cpu.select(now: 0), 2)
+
+    XCTAssertEqual(
+      active.submitTracked(
+        service: fixture.service, pair: &fixture.pair, from: .b,
+        transaction: 38, deadline: .max, now: 1, cpu: &cpu,
+        waiters: &waiters, message: wireRequestMessage(38), replyTo: fixture.clientArea,
+        sender: &fixture.sender, receiver: &fixture.receiver,
+        invalidate: { _ in XCTFail() }, retire: { _ in XCTFail() }, notify: { _ in }),
+      .failed(.invalidArgument))
+    XCTAssertEqual(
+      active.submitTracked(
+        service: fixture.service, pair: &other.pair, from: .a,
+        transaction: 39, deadline: .max, now: 2, cpu: &cpu,
+        waiters: &waiters, message: wireRequestMessage(39), replyTo: fixture.clientArea,
+        sender: &fixture.sender, receiver: &fixture.receiver,
+        invalidate: { _ in XCTFail() }, retire: { _ in XCTFail() }, notify: { _ in }),
+      .failed(.invalidArgument))
+
+    XCTAssertEqual(active.count, 0)
+    XCTAssertEqual(waiters.count, 1)
+    XCTAssertNil(fixture.pair.peek(at: .a))
+    XCTAssertNil(fixture.pair.peek(at: .b))
+    XCTAssertNil(other.pair.peek(at: .a))
+    XCTAssertNil(other.pair.peek(at: .b))
+  }
+
+  /// When no server thread is waiting there is no donation target, so even an
+  /// inline-sized valid request uses the ordered channel fallback. A later
+  /// Service.receive drains it by transaction; direct switching is required
+  /// only when a server thread is waiting (§16.4.2).
+  func testInlineRequestWithoutWaiterUsesChannelFallback() {
+    let fixture = WaiterFixture()
+    var cpu = cpuWithServerAndClient()
+    let waiterStorage = waiterSlots(1)
+    defer { destroyWaiterSlots(waiterStorage) }
+    var waiters = ServiceWaiters<DirectSwitchHarness>(slots: waiterStorage)!
+    let activeStorage = activeServiceSlots(1)
+    defer { destroyActiveServiceSlots(activeStorage) }
+    var active = ActiveServiceCalls<DirectSwitchHarness>(slots: activeStorage)!
+    XCTAssertTrue(cpu.sleepRunning(now: 0))
+    XCTAssertTrue(cpu.wake(2, now: 0))
+    XCTAssertEqual(cpu.select(now: 0), 2)
+
+    XCTAssertEqual(
+      active.submitTracked(
+        service: fixture.service, pair: &fixture.pair, from: .a,
+        transaction: 40, deadline: .max, now: 1, cpu: &cpu,
+        waiters: &waiters, message: wireRequestMessage(40, byteCount: 64),
+        replyTo: fixture.clientArea, sender: &fixture.sender, receiver: &fixture.receiver,
+        invalidate: { _ in XCTFail() }, retire: { _ in XCTFail() }, notify: { _ in }),
+      .queued)
+    XCTAssertEqual(active.count, 0)
+    XCTAssertEqual(fixture.pair.peek(at: .b)?.bytes, 64)
+  }
+
 }

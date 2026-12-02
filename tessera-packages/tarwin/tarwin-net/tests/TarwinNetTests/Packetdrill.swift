@@ -460,7 +460,7 @@ final class DrillHarness {
 
   func run(_ script: DrillScript) -> String? {
     for event in script.events {
-      let now = UInt64(event.time * 1_000_000_000)
+      let now = UInt64((event.time * 1_000_000_000).rounded())
       switch event.action {
       case .syscall(let text): syscall(text, at: now)
       case .packet(let packet):
@@ -651,6 +651,28 @@ final class PacketdrillTests: XCTestCase {
       return XCTFail("packetdrill timestamp script did not parse")
     }
     XCTAssertNil(DrillHarness(timestampOffset: 1000).run(script))
+  }
+
+
+  func testPacketdrillCoreZeroWindowProbeRetransmitsAndResumes() {
+    let scriptText = """
+      0 socket(2, 1, 6) = 3
+      +0.001 connect(3, 16) = 0
+      +0.001 > S 0:0(0) win 4096
+      +0.001 < S. 0:0(0) ack 1 win 0
+      +0.001 > . 1:1(0) ack 1 win 4096
+      +0.001 write(3, x, 2) = 1
+      +1.0 > P. 1:2(1) ack 1
+      +2.0 > P. 1:2(1) ack 1
+      +0.001 < . 1:1(0) ack 2 win 10
+      +0.001 write(3, x, 1) = 1
+      +0.001 > P. 2:3(1) ack 1
+      +0.001 < . 1:1(0) ack 3 win 10
+      """
+    guard let script = DrillParse.script(scriptText) else {
+      return XCTFail("packetdrill zero-window script did not parse")
+    }
+    XCTAssertNil(DrillHarness().run(script))
   }
 
   func testPacketdrillParserRejectsMalformedSequence() {

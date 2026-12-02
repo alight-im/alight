@@ -173,6 +173,78 @@ private func hybridResult(
       edVerify: passEd, mlVerify: failML) == .signatureInvalid)
 }
 
+@Test func hybridProbeVerificationRejectsOverlappingMutableVerificationStorage() {
+  let image: [UInt8] = [1]
+  let edKey = [UInt8](repeating: 0, count: 32)
+  let mlKey = [UInt8](repeating: 0, count: 1952)
+  let signature = [UInt8](repeating: 0, count: Int(ProbeDeviceSignatureLayout.bytes))
+  var cryptoCalls = 0
+  let edVerify: (UnsafeRawBufferPointer, UnsafeRawBufferPointer, UnsafeRawBufferPointer) -> Bool = {
+    _, _, _ in
+    cryptoCalls += 1
+    return true
+  }
+  let mlVerify: (
+    UnsafeRawBufferPointer, UnsafeRawBufferPointer, UnsafeRawBufferPointer,
+    UnsafeRawBufferPointer, UnsafeMutableBufferPointer<Int32>
+  ) -> Bool = { _, _, _, _, _ in
+    cryptoCalls += 1
+    return true
+  }
+
+  // A scratch buffer overlapping the signature could rewrite signature bytes
+  // before the Ed25519 half reads them. Verification must refuse before crypto.
+  let scratchBytes = Int(probeSigningInputBytes(UInt64(image.count))!)
+  let signatureBytes = Int(ProbeDeviceSignatureLayout.bytes)
+  let sharedSignature = UnsafeMutableRawPointer.allocate(byteCount: signatureBytes, alignment: 1)
+  sharedSignature.initializeMemory(as: UInt8.self, repeating: 0, count: signatureBytes)
+  defer { sharedSignature.deallocate() }
+  let overlappingSignature = UnsafeRawBufferPointer(start: sharedSignature, count: signatureBytes)
+  let overlappingSignatureScratch = UnsafeMutableRawBufferPointer(
+    start: sharedSignature, count: scratchBytes)
+  var independentWork = [Int32](repeating: 0, count: 2048)
+  let scratchOverlapResult = edKey.withUnsafeBytes { edKey in
+    mlKey.withUnsafeBytes { mlKey in
+      independentWork.withUnsafeMutableBufferPointer { work in
+        verifyProbeDeviceSignatureHybrid(
+          imageLength: UInt64(image.count), imageByte: { image[Int($0)] },
+          signature: overlappingSignature, ed25519Key: edKey, mldsa65Key: mlKey,
+          thisDevice: true, revoked: false,
+          scratch: overlappingSignatureScratch, work: work,
+          edVerify: edVerify, mlVerify: mlVerify)
+      }
+    }
+  }
+  #expect(scratchOverlapResult == .invalid)
+  #expect(cryptoCalls == 0)
+
+  // The ML-DSA primitive writes through `work`; sharing even its first bytes
+  // with the canonical-message scratch would let one workspace rewrite the other.
+  let sharedWork = UnsafeMutablePointer<Int32>.allocate(capacity: 2048)
+  sharedWork.initialize(repeating: 0, count: 2048)
+  defer {
+    sharedWork.deinitialize(count: 2048)
+    sharedWork.deallocate()
+  }
+  let overlappingWork = UnsafeMutableBufferPointer(start: sharedWork, count: 2048)
+  let overlappingWorkScratch = UnsafeMutableRawBufferPointer(
+    start: UnsafeMutableRawPointer(sharedWork), count: scratchBytes)
+  let workOverlapResult = signature.withUnsafeBytes { signature in
+    edKey.withUnsafeBytes { edKey in
+      mlKey.withUnsafeBytes { mlKey in
+        verifyProbeDeviceSignatureHybrid(
+          imageLength: UInt64(image.count), imageByte: { image[Int($0)] },
+          signature: signature, ed25519Key: edKey, mldsa65Key: mlKey,
+          thisDevice: true, revoked: false,
+          scratch: overlappingWorkScratch, work: overlappingWork,
+          edVerify: edVerify, mlVerify: mlVerify)
+      }
+    }
+  }
+  #expect(workOverlapResult == .invalid)
+  #expect(cryptoCalls == 0)
+}
+
 @Test func productionProbeSignatureVerificationRejectsAWellFormedButWrongSignature() {
   let image: [UInt8] = [0x7f, 69, 76, 70]
   let signature = [UInt8](repeating: 0, count: Int(ProbeDeviceSignatureLayout.bytes))
