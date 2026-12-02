@@ -11,6 +11,8 @@
   @_extern(c, "tarwin_x64_read_cr4") private func readCR4() -> UInt64
   @_extern(c, "tarwin_x64_write_cr3") private func writeCR3(_ value: UInt64)
   @_extern(c, "tarwin_x64_write_cr4") private func writeCR4(_ value: UInt64)
+  @_extern(c, "tarwin_x64_xgetbv0") private func xgetbv0() -> UInt64
+  @_extern(c, "tarwin_x64_xsetbv0") private func xsetbv0(_ value: UInt64)
   @_extern(c, "tarwin_x64_invlpg") private func invlpg(_ va: UInt64)
   @_extern(c, "tarwin_x64_invpcid") private func invpcid(_ type: UInt64, _ descriptor: UInt64)
   @_extern(c, "tarwin_x64_invlpgb") private func invlpgb(_ rax: UInt64, _ rcx: UInt64, _ rdx: UInt64)
@@ -56,6 +58,16 @@
   public func x64ReadControl4() -> UInt64 { readCR4() }
   public func x64WriteControl3(_ value: UInt64) { writeCR3(value) }
   public func x64WriteControl4(_ value: UInt64) { writeCR4(value) }
+
+  /// XCR0 machine control. Composition must prove every optional component
+  /// through CPUID before setting it; this primitive validates only the
+  /// architectural baseline shape that can be checked without feature policy.
+  public func x64ReadXCR0() -> UInt64 { xgetbv0() }
+  public func x64WriteXCR0(_ value: UInt64) -> Bool {
+    guard value & 1 == 1, value & (UInt64(1) << 63) == 0 else { return false }
+    xsetbv0(value)
+    return xgetbv0() == value
+  }
 
   /// Execute one validated single-page invalidation.  Broadcast/shootdown
   /// coordination is the MM composition's responsibility.

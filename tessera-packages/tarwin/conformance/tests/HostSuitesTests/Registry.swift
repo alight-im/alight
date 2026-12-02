@@ -90,6 +90,11 @@ private func tarwinRoot() -> URL {
   #expect(scripts.contains { $0.suite == "gpu" && $0.requirements.contains(.metal) })
 }
 
+@Test func portableHostedPagerIntegrationIsNotAppleOnly() throws {
+  let entry = try #require(hostSuiteEntry(id: "memory.hosted-integration"))
+  #expect(!entry.requirements.contains(.apple))
+}
+
 @Test func gpuSuiteWiringCoversEverySpecGpuCase() {
   let required: Set<String> = [
     "gpu.memory-charging", "gpu.device-local-aperture", "gpu.fences",

@@ -75,8 +75,16 @@ public struct PacketReader {
     return .more
   }
 }
+public enum RemoteMachineState: UInt8, Sendable {
+  case disconnected = 0
+  case stopped = 1
+  case running = 2
+}
+
 public struct RemoteStop {
-  public internal(set) var stopped: Bool = false
+  public internal(set) var state: RemoteMachineState = .disconnected
+  public var stopped: Bool { state == .stopped }
+  public var running: Bool { state == .running }
 
   public init() {}
 
@@ -84,15 +92,40 @@ public struct RemoteStop {
   public mutating func connect(
     _ verifiedDebug: Bool, _ exclusiveTransport: Bool, _ stopAll: () -> Bool
   ) -> Bool {
-    if stopped || !verifiedDebug || !exclusiveTransport { return false }
-    stopped = stopAll()
-    return stopped
+    if state != .disconnected || !verifiedDebug || !exclusiveTransport { return false }
+    if stopAll() {
+      state = .stopped
+      return true
+    }
+    return false
   }
+
+  // A successful continue or step command makes the machine running until the
+  // composition reports the later all-CPU stop event. While this state holds,
+  // register, memory and breakpoint packet handlers must not touch the machine.
+  mutating func noteResumed() {
+    if state == .stopped { state = .running }
+  }
+
+  /// Record the synchronous all-CPU stop caused by a breakpoint, completion
+  /// of a step or another debug halt. False means the machine was not running
+  /// under this debugger session, so the event cannot belong to the protocol.
+  mutating func stopEvent() -> Bool {
+    guard state == .running else { return false }
+    state = .stopped
+    return true
+  }
+
   public mutating func disconnect(_ resumeAll: () -> Void) {
-    if stopped {
-      stopped = false
+    // Detach has one active-session resume operation whether the machine is
+    // frozen or believed to be running. The latter can race a step that has
+    // already halted but whose stop event has not reached the transport; the
+    // composition's resume operation is therefore part of closeout and must
+    // be harmless for CPUs that are already running. Repeated closes are inert.
+    if state != .disconnected {
       resumeAll()
     }
+    state = .disconnected
   }
 }
 public struct Reply {

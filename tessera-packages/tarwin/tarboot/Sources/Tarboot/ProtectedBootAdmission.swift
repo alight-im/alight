@@ -247,6 +247,25 @@ public enum ConfirmedBootFloorAdvance: Equatable, Sendable {
   case advanceFailed
 }
 
+/// Whether the anti-rollback floor state permits the current boot to proceed.
+///
+/// `floorAtConfirmedVersion` discharges the duty for a previously confirmed
+/// slot. `notConfirmed` means that duty has not arisen yet. `inadmissible` is
+/// acceptable only at the post-admission composition point, where it denotes
+/// recovery rather than a normal authenticated slot; admission refusals never
+/// reach that point. Persistence uncertainty and transport failure refuse the
+/// boot before measurement rather than leaving rollback protection unclear.
+public func confirmedBootFloorAdvancePermitsBoot(
+  _ advance: ConfirmedBootFloorAdvance
+) -> Bool {
+  switch advance {
+  case .floorAtConfirmedVersion, .notConfirmed, .inadmissible:
+    return true
+  case .slotStateUnavailable, .advanceFailed:
+    return false
+  }
+}
+
 /// Raise the monotonic security floor for an authenticated boot set only
 /// after protected state proves that same active slot reached confirmation.
 ///

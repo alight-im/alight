@@ -32,8 +32,9 @@ private func runBytes(
   xmlByte: ((UInt64) -> UInt8?)? = nil
 ) -> (DebugPacketResult, [UInt8]) {
   var output: [UInt8] = []
+  var session = session
   let result = handleDebugPacket(
-    session, UInt64(bytes.count), { bytes[Int($0)] },
+    &session, UInt64(bytes.count), { bytes[Int($0)] },
     registerBytes: UInt64(machine.registers.count),
     getRegisterByte: { machine.registers[Int($0)] },
     setRegisterByte: { index, byte in

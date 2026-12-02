@@ -16,6 +16,7 @@ struct RegisterFixture: RegisterCallContext {
   var state = VirtualCpuState(creator: 7)
   var userRange: Range<UInt64> = 0x1000..<0x3000
   var readable = true, writable = true, secondPage = true, runAtPin = false
+  var lockStatus: HvError = .ok
   var revokeAtPin: UInt64 = 0
   #if !hasFeature(Embedded)
     var events: [RegisterEvent] = []
@@ -44,6 +45,10 @@ struct RegisterFixture: RegisterCallContext {
   ) -> HvError {
     precondition(object == cpu)
     event(.lock)
+    guard lockStatus == .ok else {
+      event(.unlock)
+      return lockStatus
+    }
     let result = body(state, bank)
     event(.unlock)
     return result
@@ -74,8 +79,53 @@ struct RegisterFixture: RegisterCallContext {
   mutating func unpin(_ pin: Int) { event(.unpin) }
 }
 
+// The integer fixture already implements the identical table, pin and retire
+// boundary needed by the machine-call provider. Its object operations fail
+// closed here; the embedded compile check needs the concrete call path, not a
+// virtual machine implementation.
+extension RegisterFixture: VirtualMachineCallContext {
+  mutating func createVirtualMachine(
+    _ configuration: VirtualMachineConfiguration
+  ) -> VirtualObjectCreateOutcome { .invalid }
+
+  mutating func mapVirtualMachine(
+    _ vm: UnsafePointer<ObjectHeader>, memoryName: UInt64, offset: UInt64,
+    length: UInt64, guestAddress: UInt64, permissions: UInt64
+  ) -> HvError { .invalid }
+
+  mutating func unmapVirtualMachine(
+    _ vm: UnsafePointer<ObjectHeader>, guestAddress: UInt64, length: UInt64
+  ) -> HvError { .invalid }
+
+  mutating func dirtyLogVirtualMachine(
+    _ vm: UnsafePointer<ObjectHeader>, guestAddress: UInt64, length: UInt64,
+    into words: UnsafeMutableBufferPointer<UInt64>
+  ) -> HvError { .invalid }
+
+  mutating func injectVirtualMachineInterrupt(
+    _ vm: UnsafePointer<ObjectHeader>, kind: UInt64,
+    first: UInt64, second: UInt64, third: UInt64
+  ) -> HvError { .invalid }
+
+  mutating func assignDeviceToVirtualMachine(
+    _ vm: UnsafePointer<ObjectHeader>, slotName: UInt64
+  ) -> HvError { .invalid }
+
+  mutating func createVirtualCpu(
+    _ vm: UnsafePointer<ObjectHeader>, index: UInt64
+  ) -> VirtualObjectCreateOutcome { .invalid }
+
+  mutating func runVirtualCpu(
+    _ cpu: UnsafePointer<ObjectHeader>
+  ) -> Result<ExitRecord, HvError> { .failure(.invalid) }
+
+  mutating func requestVirtualCpuExit(_ cpu: UnsafePointer<ObjectHeader>) -> HvError {
+    .invalid
+  }
+}
+
 #if hasFeature(Embedded)
-  // Force concrete specialization of the provider, dispatcher, and fixture
+  // Force concrete specialization of the providers, dispatcher, and fixture
   // under -no-allocations. These are harness-owned pointers, not user VAs.
   @_cdecl("tarwin_check_integer_call")
   func checkIntegerCall(_ fixture: UnsafeMutableRawPointer, _ name: UInt64, _ number: UInt64)
@@ -88,6 +138,23 @@ struct RegisterFixture: RegisterCallContext {
         isa: .aarch64, savedPC: 0x8004, libraryCode: 0x8000..<0x9000,
         userRange: p.context.userRange, number: number,
         registers: CallRegisters(name, 0, 0x1ff8, UInt64(p.context.bank.count)), scratch: args,
+        provider: &p)
+      if case .returned(let r) = d { return r.status }
+      return UInt64.max
+    }
+  }
+
+  @_cdecl("tarwin_check_machine_call")
+  func checkMachineCall(_ fixture: UnsafeMutableRawPointer, _ name: UInt64, _ number: UInt64)
+    -> UInt64
+  {
+    let f = fixture.assumingMemoryBound(to: RegisterFixture.self)
+    var p = VirtualMachineCalls(f.pointee)
+    return withUnsafeTemporaryAllocation(of: UInt64.self, capacity: 8) { args in
+      let d = dispatchCall(
+        isa: .aarch64, savedPC: 0x8004, libraryCode: 0x8000..<0x9000,
+        userRange: p.context.userRange, number: number,
+        registers: CallRegisters(name, 0, 0x1ff8, 1, 0, 0), scratch: args,
         provider: &p)
       if case .returned(let r) = d { return r.status }
       return UInt64.max

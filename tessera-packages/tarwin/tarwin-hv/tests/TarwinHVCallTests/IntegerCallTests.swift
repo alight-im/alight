@@ -161,6 +161,14 @@ private func call(
             : [.lookup, .pinInput, .read, .lock, .unlock, .unpin]))
       _ = p.context.state.finish(.hypercall)
       p.context.runAtPin = false
+      p.context.lockStatus = .outOfMemory
+      call(number, handle, &p, error: 30)
+      #expect(
+        p.context.events
+          == (number == get
+            ? [.lookup, .pinOutput, .lock, .unlock, .unpin]
+            : [.lookup, .pinInput, .read, .lock, .unlock, .unpin]))
+      p.context.lockStatus = .ok
     }
     call(set, handle, &p, error: 1)  // RV x0 in the caller buffer is nonzero.
     #expect(p.context.events == [.lookup, .pinInput, .read, .lock, .unlock, .unpin])

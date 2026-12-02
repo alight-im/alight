@@ -308,7 +308,7 @@ let hostSuiteEntries: [HostSuiteEntry] = [
   HostSuiteEntry(
     "memory.hosted-integration", suite: "memory", package: "tarwin-mm/hosted/Integration",
     filter: "HostedPagerIntegrationTests", relatedCases: memoryCases + storageCases,
-    additionalSuites: ["storage"], requirements: [.apple]),
+    additionalSuites: ["storage"]),
   HostSuiteEntry(
     "loader.core", suite: "loader-signing", package: "tarwin-loader",
     filter: "TarwinLoaderTests", relatedCases: loaderCases),

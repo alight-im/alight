@@ -43,6 +43,10 @@ public enum KernelBootPreparation {
   case slotMismatch
   /// No monotonic-floor evidence was available; zero is never assumed.
   case securityFloorUnavailable
+  /// The post-confirmation monotonic-floor transition for an authenticated
+  /// boot set failed or left persistence uncertain. Measurement, placement and
+  /// kernel installation never started.
+  case securityFloorAdvanceFailed
   /// An authenticated early image is not unfinalized native code for this
   /// CPU target, or does not carry its role's required profile, kind and
   /// entry-point shape. The refusal names the first failing inventory role.
@@ -91,18 +95,26 @@ private struct ContiguousBootArchive: ByteSource {
 /// 4. require every early process, library and boot-device driver to be an
 ///    unfinalized native image for the admitted CPU target in its role's
 ///    profile and kind;
-/// 5. measure the pinned archive then the canonical configuration;
-/// 6. re-inspect only the measured kernel member to derive reservation
+/// 5. discharge the previous confirmed boot's anti-rollback advancement,
+///    when the authenticated path has one;
+/// 6. measure the pinned archive then the canonical configuration;
+/// 7. re-inspect only the measured kernel member to derive reservation
 ///    geometry;
-/// 7. let the platform reserve exactly that private extent and its random
+/// 8. let the platform reserve exactly that private extent and its random
 ///    virtual/physical bases;
-/// 8. let handoff composition publish the memory map and boot-information
+/// 9. let handoff composition publish the memory map and boot-information
 ///    state for that exact reservation; and
-/// 9. run complete kernel-image validation, signature admission and relative
+/// 10. run complete kernel-image validation, signature admission and relative
 ///    relocation before any byte is staged.
 ///
 /// `platform` must represent the same machine whose firmware supplied the
-/// boot-set bytes, entropy and memory reservation. The archive must be pinned
+/// boot-set bytes, entropy and memory reservation. `afterAdmission` runs only
+/// after whole-archive authentication, slot/rollback admission and native-image
+/// admission, and before measurement. It is the composition point for the
+/// previous confirmed boot's monotonic-floor advancement: use
+/// `advanceConfirmedBootFloor` there and permit only outcomes that prove the
+/// duty is discharged or not yet due. A false result is terminal before any
+/// measurement side effect. The archive must be pinned
 /// immutable memory for the whole call and remain unchanged until installation
 /// completes. `archiveSignature` is the platform key-chain boundary and
 /// receives exactly those pinned bytes, not a copied
@@ -140,6 +152,7 @@ private struct ContiguousBootArchive: ByteSource {
   trustedFeatures: UnsafeRawBufferPointer,
   processVScale: UInt8?,
   kernelAdmission: (UnsafeRawBufferPointer, ImageNotes) -> Bool,
+  afterAdmission: (ProtectedBootSetAdmission) -> Bool,
   beforeKernelInstallation: (
     MeasuredBootSet, MeasuredKernelGeometry, KernelReservation
   ) -> Bool = { _, _, _ in true },
@@ -195,6 +208,7 @@ private struct ContiguousBootArchive: ByteSource {
   case .refused(let role):
     return .nativeImageRefused(role)
   }
+  guard afterAdmission(admission) else { return .securityFloorAdvanceFailed }
 
   guard let measured = measureAdmittedBootSet(admission, archive: archive, measure: measure)
   else { return .measurementFailed }

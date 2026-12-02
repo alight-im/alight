@@ -93,6 +93,7 @@ public struct IntegerRegisterCalls<C: RegisterCallContext>: CallProvider {
         }
         return CallResult()
       case .busy: return error(22)
+      case .outOfMemory: return error(30)
       case .invalid: return error(1)
       default: return error(23)
       }

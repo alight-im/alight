@@ -77,6 +77,8 @@ public enum SoCKernelBootPreparation {
   case rollback
   case slotMismatch
   case securityFloorUnavailable
+  /// The post-confirmation monotonic-floor transition failed before measurement.
+  case securityFloorAdvanceFailed
   /// An authenticated early image failed the section 6.3 native-code,
   /// target, profile, kind or entry-shape contract before measurement.
   case nativeImageRefused(BootSetMemberRole)
@@ -192,7 +194,10 @@ private func validSoCBootLayout(
 /// memory inventory and entropy. `processorHold` must be fresh evidence for
 /// the same ELF machine as `machine` that the boot CPU is the only running
 /// CPU/hart; a missing or wrong-architecture proof fails before any
-/// authentication, measurement, entropy draw or write. `cuts` is caller-owned
+/// authentication, measurement, entropy draw or write. `afterAdmission` is the
+/// same mandatory post-admission anti-rollback composition point as in
+/// `prepareMeasuredKernelBoot`; it runs before measurement and a false result
+/// leaves the raw payload without a boot. `cuts` is caller-owned
 /// scratch shared by
 /// placement and map composition. Its capacity must satisfy both
 /// `chooseSoCPhysicalPlacement` and `writeSoCMemoryMap` for the supplied
@@ -221,7 +226,8 @@ private func validSoCBootLayout(
   architectureBaselineSupported: Bool,
   trustedFeatures: UnsafeRawBufferPointer,
   processVScale: UInt8?,
-  kernelAdmission: (UnsafeRawBufferPointer, ImageNotes) -> Bool
+  kernelAdmission: (UnsafeRawBufferPointer, ImageNotes) -> Bool,
+  afterAdmission: (ProtectedBootSetAdmission) -> Bool
 ) -> SoCKernelBootPreparation {
   guard processorHoldMatches(machine: machine, hold: processorHold)
   else { return .processorHoldUnavailable }
@@ -249,6 +255,7 @@ private func validSoCBootLayout(
     trustedFeatures: trustedFeatures,
     processVScale: processVScale,
     kernelAdmission: kernelAdmission,
+    afterAdmission: afterAdmission,
     beforeKernelInstallation: { measured, geometry, reservation in
       guard geometry.bytes > 0,
         alignedTo(reservation.physicalBase, alignment: layout.pageSize),
@@ -344,6 +351,7 @@ private func validSoCBootLayout(
   case .rollback: return .rollback
   case .slotMismatch: return .slotMismatch
   case .securityFloorUnavailable: return .securityFloorUnavailable
+  case .securityFloorAdvanceFailed: return .securityFloorAdvanceFailed
   case .nativeImageRefused(let role): return .nativeImageRefused(role)
   case .measurementFailed: return .measurementFailed
   case .kernelGeometryRefused: return .kernelGeometryRefused

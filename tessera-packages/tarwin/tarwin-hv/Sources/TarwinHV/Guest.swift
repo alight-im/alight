@@ -1,6 +1,6 @@
 // §23. Policy inputs come from kernel-owned objects and the intersection of host CPU capabilities.
 public enum HvError: Error {
-  case ok, accessDenied, featureUnavailable, invalid, limit, busy, wrongThread
+  case ok, accessDenied, featureUnavailable, invalid, limit, busy, wrongThread, outOfMemory
 }
 
 public enum GuestArchitecture {
