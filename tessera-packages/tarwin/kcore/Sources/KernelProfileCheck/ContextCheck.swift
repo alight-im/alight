@@ -431,7 +431,25 @@ public struct KernelContextChecker {
     return unique(result)
   }
 
+  /// The activation bound a function states, or nil when it states none.
+  /// Zero and malformed values state nothing. For a direct self-recursive
+  /// function the usable bound must additionally be greater than one; a
+  /// stated bound of one is meaningful only to a member of a cycle through
+  /// other functions, where it says that member appears once in the cycle's
+  /// worst activation charge.
+  static func statedActivationLimit(of function: SILFunction) -> Int? {
+    for value in function.semantics where value.hasPrefix(KernelSemantics.recursionBoundPrefix) {
+      if let bound = Int(value.dropFirst(KernelSemantics.recursionBoundPrefix.count)), bound > 0 {
+        return bound
+      }
+    }
+    return nil
+  }
+
   /// Rule 5 (`TARWIN-K0002`): a function on a call cycle states its depth.
+  /// Direct recursion needs a bound above one; a cycle through several
+  /// functions is accepted when every member states a bound, matching the
+  /// charge kcore's stack analysis gives the cycle (KC-026).
   public func recursionDiagnostics() -> [KernelDiagnostic] {
     // Tarjan's strongly connected components, iteratively: kernel call
     // chains are far deeper than a host stack should be trusted with.
@@ -512,20 +530,17 @@ public struct KernelContextChecker {
         guard recursive else { continue }
         for member in component.reversed() {
           guard let function = program.functions[member] else { continue }
-          // The stack analysis (kcore `StackAnalysis`) bounds direct
-          // recursion only; a cycle through several functions has no
-          // bound it can use, so it is refused whatever it states.
+          let bound = KernelContextChecker.statedActivationLimit(of: function)
           if component.count > 1 {
-            result.append(
-              KernelDiagnostic(
-                code: "TARWIN-K0002", position: function.position,
-                message:
-                  "'\(function.name)' is on a call cycle through \(component.count) functions; only direct recursion can state a depth bound"
-              ))
-          } else if !function.semantics.contains(where: {
-            $0.hasPrefix(KernelSemantics.recursionBoundPrefix)
-              && (Int($0.dropFirst(KernelSemantics.recursionBoundPrefix.count)) ?? 0) > 0
-          }) {
+            if bound == nil {
+              result.append(
+                KernelDiagnostic(
+                  code: "TARWIN-K0002", position: function.position,
+                  message:
+                    "'\(function.name)' is on a call cycle through \(component.count) functions without a stated depth bound"
+                ))
+            }
+          } else if (bound ?? 0) <= 1 {
             result.append(
               KernelDiagnostic(
                 code: "TARWIN-K0002", position: function.position,
@@ -541,11 +556,10 @@ public struct KernelContextChecker {
   public func recursionBounds() -> [(symbol: String, activations: Int)] {
     var result: [(symbol: String, activations: Int)] = []
     for symbol in program.order {
-      for value in program.functions[symbol]?.semantics ?? []
-      where value.hasPrefix(KernelSemantics.recursionBoundPrefix) {
-        if let bound = Int(value.dropFirst(KernelSemantics.recursionBoundPrefix.count)), bound > 0 {
-          result.append((symbol, bound))
-        }
+      if let function = program.functions[symbol],
+        let bound = KernelContextChecker.statedActivationLimit(of: function)
+      {
+        result.append((symbol, bound))
       }
     }
     return result

@@ -284,17 +284,23 @@ private func function(_ index: Int, calls target: Int?, semantics: String = "") 
   program.add(
     sil: function(0, calls: 0) + function(1, calls: 1, semantics: "tarwin.recursion.bound.6")
       + function(2, calls: 3) + function(3, calls: 2, semantics: "tarwin.recursion.bound.2")
-      + function(4, calls: 0) + function(5, calls: 5, semantics: "tarwin.recursion.bound.0"))
+      + function(4, calls: 0) + function(5, calls: 5, semantics: "tarwin.recursion.bound.0")
+      + function(6, calls: 7, semantics: "tarwin.recursion.bound.2")
+      + function(7, calls: 6, semantics: "tarwin.recursion.bound.1")
+      + function(8, calls: 8, semantics: "tarwin.recursion.bound.1"))
   let checker = KernelContextChecker(program: program, modules: ["S"])
   #expect(
     checker.recursionDiagnostics().map(\.rendered) == [
       "s.swift:1:1: error: TARWIN-K0002: 'f0()' is recursive without a stated depth bound",
-      "s.swift:3:1: error: TARWIN-K0002: 'f2()' is on a call cycle through 2 functions; only direct recursion can state a depth bound",
-      "s.swift:4:1: error: TARWIN-K0002: 'f3()' is on a call cycle through 2 functions; only direct recursion can state a depth bound",
+      "s.swift:3:1: error: TARWIN-K0002: 'f2()' is on a call cycle through 2 functions without a stated depth bound",
       "s.swift:6:1: error: TARWIN-K0002: 'f5()' is recursive without a stated depth bound",
+      "s.swift:9:1: error: TARWIN-K0002: 'f8()' is recursive without a stated depth bound",
     ])
-  #expect(checker.recursionBounds().map(\.symbol) == ["$s1S1f1yyF", "$s1S1f3yyF"])
-  #expect(checker.recursionBounds().map(\.activations) == [6, 2])
+  #expect(
+    checker.recursionBounds().map(\.symbol) == [
+      "$s1S1f1yyF", "$s1S1f3yyF", "$s1S1f6yyF", "$s1S1f7yyF", "$s1S1f8yyF",
+    ])
+  #expect(checker.recursionBounds().map(\.activations) == [6, 2, 2, 1, 1])
 }
 
 @Test func floatingPointOnlyWhereDeclared() {
