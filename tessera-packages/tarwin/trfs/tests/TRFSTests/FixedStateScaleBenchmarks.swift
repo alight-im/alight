@@ -77,6 +77,28 @@ final class FixedStateScaleBenchmarkTests: XCTestCase {
     }
   }
 
+
+  func testConfinedPathWalkCostDoesNotGrowWithUse() {
+    let bytes = UnsafeMutableRawBufferPointer.allocate(
+      byteCount: TrfsWalkStorage.byteCount, alignment: 8)
+    defer { bytes.deallocate() }
+    let walk = TrfsWalkStorage(bytes: bytes)!
+    var path: [UInt8] = []
+    for _ in 0..<7 { path.append(contentsOf: [97, 47]) }
+    path.append(97)
+    let lookup: (UInt64, UnsafeRawBufferPointer, UnsafeMutableBufferPointer<UInt8>) -> Entry = {
+      dir, _, _ in
+      if dir < 12 { return .directory(dir + 1) }
+      if dir == 12 { return .file(9000) }
+      return .missing
+    }
+    let iterations = 20_000, batch = 1_000
+    let times = batches(iterations: iterations, batch: batch) {
+      scopedLookup(5, path, true, storage: walk, lookup: lookup) == .found(9000)
+    }
+    checkScale(times, batch: batch, iterations: iterations, "confined path walk")
+  }
+
   private final class BenchStore: TrfsPageStore {
     func mayFault(object: UInt64, write: Bool) -> Bool { true }
     func acquireFrame(bytes: UInt64) -> UInt64? { 0x100000 }

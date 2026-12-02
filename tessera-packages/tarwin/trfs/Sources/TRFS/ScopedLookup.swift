@@ -3,7 +3,9 @@
 public enum Entry: Equatable {
   case directory(UInt64)
   case file(UInt64)
-  case symlink(UInt64, [UInt8])
+  /// A symlink object and the exact target byte count copied by the lookup
+  /// callback into the walk storage's target buffer.
+  case symlink(UInt64, Int)
   case missing
   case damaged
 }
@@ -16,8 +18,56 @@ public enum Walk: Equatable {
   case loop
   case damaged
 }
+
+/// Caller-pinned scratch for one serialized confined path walk. The exact
+/// worst case follows the format rather than an arbitrary depth limit: a
+/// 4,096-byte path can name 2,047 interior one-byte components before its
+/// terminal component, so the parent stack carries the root plus 2,047
+/// interior directory IDs. Symlink expansion uses one
+/// current-path buffer and one target buffer; neither buffer is a copy that
+/// escapes the walk.
+public struct TrfsWalkStorage {
+  public static var parentSlots: Int { 2048 }
+  public static var byteCount: Int { parentSlots * 8 + 4096 + 4096 }
+  private static var pathOffset: Int { parentSlots * 8 }
+  private static var targetOffset: Int { pathOffset + 4096 }
+
+  private let bytes: UnsafeMutableRawBufferPointer
+
+  /// The backing must be pinned, eight-byte aligned and serialized with the
+  /// volume walk using it. It remains mutable kernel scratch; no result borrows it.
+  public init?(bytes: UnsafeMutableRawBufferPointer) {
+    guard bytes.count == Self.byteCount, let base = bytes.baseAddress,
+      UInt(bitPattern: base) & 7 == 0
+    else { return nil }
+    self.bytes = bytes
+  }
+
+  fileprivate var path: UnsafeMutableRawBufferPointer {
+    UnsafeMutableRawBufferPointer(
+      start: bytes.baseAddress!.advanced(by: Self.pathOffset), count: 4096)
+  }
+  fileprivate var target: UnsafeMutableBufferPointer<UInt8> {
+    UnsafeMutableBufferPointer(
+      start: bytes.baseAddress!.advanced(by: Self.targetOffset).assumingMemoryBound(to: UInt8.self),
+      count: 4096)
+  }
+  fileprivate func parent(_ index: Int) -> UInt64 {
+    bytes.load(fromByteOffset: index * 8, as: UInt64.self)
+  }
+  fileprivate func setParent(_ index: Int, _ value: UInt64) {
+    bytes.storeBytes(of: value, toByteOffset: index * 8, as: UInt64.self)
+  }
+}
+
+/// Resolve a public relative path without heap storage. `lookup` receives a
+/// borrowed name in the current-path buffer. For a symlink it copies the exact
+/// target bytes into the supplied target buffer and returns their length in
+/// the Entry; returning a length that does not describe a valid target fails
+/// the walk rather than being trusted.
 public func scopedLookup(
-  _ root: UInt64, _ relative: [UInt8], _ followLinks: Bool, _ lookup: (UInt64, [UInt8]) -> Entry
+  _ root: UInt64, _ relative: [UInt8], _ followLinks: Bool, storage: TrfsWalkStorage,
+  lookup: (UInt64, UnsafeRawBufferPointer, UnsafeMutableBufferPointer<UInt8>) -> Entry
 ) -> Walk {
   if relative.count == 0 { return .found(root) }
   if relative.count > 4096 || relative[0] == 47 { return .invalid }
@@ -35,15 +85,19 @@ public func scopedLookup(
       return .invalid
     }
   }
-  var path = relative
-  var parents = [root]
-  var depth: Int = 1
-  var links: Int = 0
-  var at: Int = 0
-  while at < path.count {
+
+  let path = storage.path
+  let target = storage.target
+  for index in 0..<relative.count { path[index] = relative[index] }
+  var pathCount = relative.count
+  storage.setParent(0, root)
+  var depth = 1
+  var links = 0
+  var at = 0
+  while at < pathCount {
     let start = at
-    while at < path.count && path[at] != 47 { at += 1 }
-    let last = at == path.count
+    while at < pathCount && path[at] != 47 { at += 1 }
+    let last = at == pathCount
     let n = at - start
     at += 1
     if n < 1 || n > 255 { return .invalid }
@@ -53,38 +107,60 @@ public func scopedLookup(
       depth -= 1
       continue
     }
-    var name: [UInt8] = []
-    for i in start..<(start + n) {
-      if path[i] < 32 { return .invalid }
-      name.append(path[i])
-    }
-    switch lookup(parents[depth - 1], name) {
+    for i in start..<(start + n) where path[i] < 32 { return .invalid }
+    guard let pathBase = path.baseAddress else { return .invalid }
+    let name = UnsafeRawBufferPointer(start: pathBase.advanced(by: start), count: n)
+    switch lookup(storage.parent(depth - 1), name, target) {
     case .damaged: return .damaged
     case .missing: return .notFound
     case .file(let id):
       if !last { return .notDirectory }
       return .found(id)
     case .directory(let id):
-      if depth == parents.count { parents.append(id) } else { parents[depth] = id }
+      if last { return .found(id) }
+      if depth >= TrfsWalkStorage.parentSlots { return .invalid }
+      storage.setParent(depth, id)
       depth += 1
-    case .symlink(let id, let target):
+    case .symlink(let id, let targetCount):
       // A no-follow lookup names a terminal link itself. Links in interior
       // components still cannot be traversed without following them.
       if !followLinks { return last ? .found(id) : .notDirectory }
       if links >= 40 { return .loop }
       links += 1
-      if target.count == 0 || target.count > 4096 { return .invalid }
+      if targetCount == 0 || targetCount > 4096 { return .invalid }
       if target[0] == 47 { return .escape }
-      if target[target.count - 1] == 47 { return .invalid }
-      var expanded = target
-      if !last {
-        if expanded.count + 1 + path.count - at > 4096 { return .invalid }
-        expanded.append(47)
-        for i in at..<path.count { expanded.append(path[i]) }
+      if target[targetCount - 1] == 47 { return .invalid }
+      var targetComponent = 0
+      var targetIndex = 0
+      while targetIndex <= targetCount {
+        if targetIndex == targetCount || target[targetIndex] == 47 {
+          let count = targetIndex - targetComponent
+          if count == 0 || count > 255 { return .invalid }
+          targetComponent = targetIndex + 1
+        } else if target[targetIndex] < 32 {
+          return .invalid
+        }
+        targetIndex += 1
       }
-      path = expanded
+
+      let remainder = last ? 0 : pathCount - at
+      let expanded = last ? targetCount : targetCount + 1 + remainder
+      if expanded > 4096 { return .invalid }
+      if !last {
+        // Move the not-yet-consumed suffix backward first; the target and
+        // current-path buffers are distinct, but the suffix's old and new
+        // positions inside the current path can overlap.
+        var index = remainder
+        while index > 0 {
+          index -= 1
+          path[targetCount + 1 + index] = path[at + index]
+        }
+        path[targetCount] = 47
+      }
+      for index in 0..<targetCount { path[index] = target[index] }
+      pathCount = expanded
       at = 0
     }
   }
-  return .found(parents[depth - 1])
+  return .found(storage.parent(depth - 1))
 }

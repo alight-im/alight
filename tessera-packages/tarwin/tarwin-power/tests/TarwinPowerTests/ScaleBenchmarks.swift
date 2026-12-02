@@ -344,7 +344,7 @@ final class PowerScaleBenchmarkTests: XCTestCase {
                 guard
                   case .admitted(let token) = sleep.admit(
                     .connectedStandby, locks: &locks, alarms: alarms,
-                    timerWake: .atBoot(.max), maintenanceWake: maintenance, now: 0,
+                    timerWake: .atBoot(.max), timerSleepAdmission: .admissible, maintenanceWake: maintenance, now: 0,
                     expired: { _ in XCTFail() })
                 else {
                   failures &+= 1

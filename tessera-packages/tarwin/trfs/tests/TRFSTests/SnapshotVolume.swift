@@ -90,9 +90,13 @@ final class SnapshotVolumeTests: XCTestCase {
   let a: [UInt8] = [97], b: [UInt8] = [98]
   let scratch = UnsafeMutableRawBufferPointer.allocate(byteCount: 4096, alignment: 8)
   let out = UnsafeMutableRawBufferPointer.allocate(byteCount: 4096, alignment: 8)
+  let walkBytes = UnsafeMutableRawBufferPointer.allocate(
+    byteCount: TrfsWalkStorage.byteCount, alignment: 8)
+  lazy var walk = TrfsWalkStorage(bytes: walkBytes)!
   deinit {
     scratch.deallocate()
     out.deallocate()
+    walkBytes.deallocate()
   }
 
   func testLinksStayRelativeToTheAuthorizedNodeAndSnapshot() throws {
@@ -107,22 +111,22 @@ final class SnapshotVolumeTests: XCTestCase {
     _ = try XCTUnwrap(v.createSymlink(dir, name: bytes("step"), target: bytes("./b")))
     let old = try XCTUnwrap(v.snapshot)
     let path = bytes("step/a")
-    XCTAssertEqual(v.resolve(from: dir, relative: path, followLinks: true, in: old), .found(file))
-    XCTAssertEqual(v.resolve(from: child, relative: a, followLinks: true, in: old), .escape)
-    XCTAssertEqual(v.resolve(from: child, relative: a, followLinks: false, in: old), .found(link))
-    XCTAssertEqual(v.resolve(from: dir, relative: path, followLinks: false, in: old), .notDirectory)
+    XCTAssertEqual(v.resolve(from: dir, relative: path, followLinks: true, storage: walk, in: old), .found(file))
+    XCTAssertEqual(v.resolve(from: child, relative: a, followLinks: true, storage: walk, in: old), .escape)
+    XCTAssertEqual(v.resolve(from: child, relative: a, followLinks: false, storage: walk, in: old), .found(link))
+    XCTAssertEqual(v.resolve(from: dir, relative: path, followLinks: false, storage: walk, in: old), .notDirectory)
     XCTAssertNil(v.length(link, in: old))
     XCTAssertTrue(v.moveFile(child, name: a, to: dir, as: bytes("moved")))
-    XCTAssertEqual(v.resolve(from: dir, relative: bytes("moved"), followLinks: true,
+    XCTAssertEqual(v.resolve(from: dir, relative: bytes("moved"), followLinks: true, storage: walk,
       in: v.snapshot!), .escape)
     XCTAssertTrue(v.unlinkFile(dir, name: bytes("moved")))
     XCTAssertEqual(v.lookup(dir, name: bytes("file"), in: v.snapshot!), .file(file))
     _ = try XCTUnwrap(v.createSymlink(child, name: a, target: a))
-    XCTAssertEqual(v.resolve(from: child, relative: a, followLinks: true, in: v.snapshot!), .loop)
+    XCTAssertEqual(v.resolve(from: child, relative: a, followLinks: true, storage: walk, in: v.snapshot!), .loop)
     XCTAssertTrue(v.branch(from: old))
     var pinned = TrfsVolume(media: disk, scratch: scratch)!
     XCTAssertTrue(pinned.mount(expected: old.digest))
-    XCTAssertEqual(pinned.resolve(from: dir, relative: path, followLinks: true, in: old),
+    XCTAssertEqual(pinned.resolve(from: dir, relative: path, followLinks: true, storage: walk, in: old),
       .found(file))
     XCTAssertNil(pinned.createSymlink(dir, name: bytes("another"), target: b))
   }
@@ -185,7 +189,7 @@ final class SnapshotVolumeTests: XCTestCase {
     for cut in disk.cuts {
       var read = TrfsVolume(media: Disk(cut), scratch: scratch)!
       XCTAssertTrue(read.mount())
-      switch read.resolve(from: 1, relative: b, followLinks: true, in: read.snapshot!) {
+      switch read.resolve(from: 1, relative: b, followLinks: true, storage: walk, in: read.snapshot!) {
       case .found(file): present = true
       case .notFound: absent = true
       default: XCTFail("torn link")
@@ -193,7 +197,7 @@ final class SnapshotVolumeTests: XCTestCase {
     }
     XCTAssertTrue(absent && present)
     disk.live[Int(id - 1)][0] ^= 1
-    XCTAssertEqual(v.resolve(from: 1, relative: b, followLinks: true, in: root), .damaged)
+    XCTAssertEqual(v.resolve(from: 1, relative: b, followLinks: true, storage: walk, in: root), .damaged)
     XCTAssertEqual(v.lookup(1, name: a, in: root), .file(file))
   }
 

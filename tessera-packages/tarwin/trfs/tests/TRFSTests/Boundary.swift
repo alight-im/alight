@@ -3,24 +3,48 @@ import XCTest
 @testable import TRFS
 
 final class BoundaryTests: XCTestCase {
+  private let walkBytes = UnsafeMutableRawBufferPointer.allocate(
+    byteCount: TrfsWalkStorage.byteCount, alignment: 8)
+  private lazy var walk = TrfsWalkStorage(bytes: walkBytes)!
+  deinit { walkBytes.deallocate() }
+
   func testFollowsConfinedLinksButNotAboveTheCapability() {
-    let lookup: (UInt64, [UInt8]) -> Entry = { dir, name in
+    let lookup: (UInt64, UnsafeRawBufferPointer, UnsafeMutableBufferPointer<UInt8>) -> Entry = {
+      dir, name, targetOut in
+      func link(_ id: UInt64, _ target: [UInt8]) -> Entry {
+        for index in target.indices { targetOut[index] = target[index] }
+        return .symlink(id, target.count)
+      }
       if name.count != 1 { return .missing }
       if dir == 5 && name[0] == 97 { return .directory(6) }
       if dir == 5 && name[0] == 98 { return .file(9) }
-      if dir == 6 && name[0] == 99 { return .symlink(10, [46, 46, 47, 98]) }
-      if dir == 5 && name[0] == 100 { return .symlink(11, [46, 46, 47, 98]) }
-      if dir == 5 && name[0] == 101 { return .symlink(12, [101]) }
+      if dir == 6 && name[0] == 99 { return link(10, [46, 46, 47, 98]) }
+      if dir == 5 && name[0] == 100 { return link(11, [46, 46, 47, 98]) }
+      if dir == 5 && name[0] == 101 { return link(12, [101]) }
       return .missing
     }
-    XCTAssertTrue(scopedLookup(5, [97, 47, 99], true, lookup) == Walk.found(9))
-    XCTAssertTrue(scopedLookup(5, [97, 47, 99], false, lookup) == Walk.found(10))
-    XCTAssertTrue(scopedLookup(5, [100, 47, 98], false, lookup) == Walk.notDirectory)
-    XCTAssertTrue(scopedLookup(5, [100], false, lookup) == Walk.found(11))
-    XCTAssertTrue(scopedLookup(5, [100], true, lookup) == Walk.escape)
-    XCTAssertTrue(scopedLookup(5, [101], true, lookup) == Walk.loop)
-    XCTAssertTrue(scopedLookup(5, [46, 46], true, lookup) == Walk.invalid)
-    XCTAssertTrue(scopedLookup(5, [98, 47, 98], true, lookup) == Walk.notDirectory)
+    XCTAssertTrue(scopedLookup(5, [97, 47, 99], true, storage: walk, lookup: lookup) == Walk.found(9))
+    XCTAssertTrue(scopedLookup(5, [97, 47, 99], false, storage: walk, lookup: lookup) == Walk.found(10))
+    XCTAssertTrue(scopedLookup(5, [100, 47, 98], false, storage: walk, lookup: lookup) == Walk.notDirectory)
+    XCTAssertTrue(scopedLookup(5, [100], false, storage: walk, lookup: lookup) == Walk.found(11))
+    XCTAssertTrue(scopedLookup(5, [100], true, storage: walk, lookup: lookup) == Walk.escape)
+    XCTAssertTrue(scopedLookup(5, [101], true, storage: walk, lookup: lookup) == Walk.loop)
+    XCTAssertTrue(scopedLookup(5, [46, 46], true, storage: walk, lookup: lookup) == Walk.invalid)
+    XCTAssertTrue(scopedLookup(5, [98, 47, 98], true, storage: walk, lookup: lookup) == Walk.notDirectory)
+  }
+
+  func testExactDeepestPublicPathFitsTheWalkStorage() {
+    var path: [UInt8] = []
+    for _ in 0..<2047 { path.append(contentsOf: [97, 47]) }
+    path.append(97)
+    let lookup: (UInt64, UnsafeRawBufferPointer, UnsafeMutableBufferPointer<UInt8>) -> Entry = {
+      dir, _, _ in
+      if dir < 2052 { return .directory(dir + 1) }
+      if dir == 2052 { return .file(9000) }
+      return .missing
+    }
+    XCTAssertEqual(
+      scopedLookup(5, path, true, storage: walk, lookup: lookup), .found(9000))
   }
 
   func testNeverSubmitsPlaintextOnEncryptionFailure() {
