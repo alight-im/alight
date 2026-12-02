@@ -68,7 +68,7 @@ public struct SystemSleep: ~Copyable {
   /// alarm.
   public mutating func admit(
     _ mode: SleepMode, locks: inout WakeLocks, alarms: borrowing WakeAlarms,
-    timerWake: TimerWakePlan = .none,
+    timerWake: TimerWakePlan,
     maintenanceWake: UInt64? = nil, now: UInt64,
     expired: (WakeHolder) -> Void
   ) -> SleepAdmission {
