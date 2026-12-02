@@ -610,6 +610,13 @@ public struct MachineInventory: Equatable {
   /// Aliased devices of one inseparable group normally carry the same stream
   /// or device-table index; uncovered and malformed devices have no entry.
   public let iommuTranslations: [DeviceLocation: MachineIommuTranslation]
+  /// Decoded ATS/PRI/PASID evidence of PCI functions whose extended
+  /// capability chain was valid, including functions with none of the three
+  /// capabilities. Body-decode failures are instead exact entries in
+  /// `pciSvaDiscoveryRejections`; neither map has an entry for conventional
+  /// functions or malformed chains.
+  public let pciSvaFacts: [DeviceLocation: PciSvaConfigurationFacts]
+  public let pciSvaDiscoveryRejections: [DeviceLocation: PciSvaDiscoveryRejection]
   /// Every valid MMIO range enumeration knows the kernel owns: the caller's
   /// reserved ranges, kernel-owned firmware devices and the register windows
   /// of validated translation units carried by the PCI hosts. The memory-map
@@ -708,6 +715,8 @@ public func enumerateMachine<A: PciEnumerationAccess>(
   var functionIommuCovered: [Bool] = []
   var functionAt: [UInt64: Int] = [:]
   var iommuTranslations: [DeviceLocation: MachineIommuTranslation] = [:]
+  var pciSvaFacts: [DeviceLocation: PciSvaConfigurationFacts] = [:]
+  var pciSvaRejections: [DeviceLocation: PciSvaDiscoveryRejection] = [:]
   func functionKey(_ segment: UInt16, _ bus: UInt32, _ device: UInt32, _ function: UInt32)
     -> UInt64
   {
@@ -822,6 +831,9 @@ public func enumerateMachine<A: PciEnumerationAccess>(
         functionKey(
           host.segment, item.function.bus, item.function.device, item.function.functionNumber)] =
         base + index
+      let location = DeviceLocation.pci(segment: item.segment, requester: item.requester)
+      if let facts = item.svaFacts { pciSvaFacts[location] = facts }
+      if let rejection = item.svaDiscoveryRejection { pciSvaRejections[location] = rejection }
       functions.append(item)
       functionHost.append(hostIndex)
       functionParent.append(item.function.parent >= 0 ? base + item.function.parent : -1)
@@ -1213,5 +1225,6 @@ public func enumerateMachine<A: PciEnumerationAccess>(
   return MachineInventory(
     devices: devices, interrupts: interrupts, companions: companions,
     matchEvidence: matchEvidence, iommuTranslations: iommuTranslations,
+    pciSvaFacts: pciSvaFacts, pciSvaDiscoveryRejections: pciSvaRejections,
     kernelRanges: kernelRanges, withheld: withheld)
 }

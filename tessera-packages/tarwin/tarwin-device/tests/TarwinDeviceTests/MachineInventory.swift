@@ -365,10 +365,32 @@ final class MachineInventoryTests: XCTestCase {
     XCTAssertEqual(good.securityCapabilities?.map(\.kind), [.ats, .acs, .pasid])
     XCTAssertEqual(good.securityCapabilities?.map(\.offset), [0x100, 0x110, 0x120])
     XCTAssertNotNil(good.acsCapability)
+    XCTAssertEqual(good.svaFacts?.ats?.invalidateQueueDepth, 32)
+    XCTAssertNil(good.svaFacts?.pri)
+    XCTAssertEqual(good.svaFacts?.pasid?.maximumWidthBits, 0)
+    XCTAssertNil(good.svaDiscoveryRejection)
     let bad = probe(1)
     XCTAssertNil(bad.securityCapabilities)
     XCTAssertNil(bad.acsCapability)
     XCTAssertFalse(bad.acsEnforces(PciAcs.function))
+  }
+
+  /// A parsable chain with malformed SVA register evidence keeps its exact
+  /// failure beside the protected-capability locations instead of being
+  /// folded into chain absence.
+  func testProbeCarriesMalformedSvaRegisterFailureExactly() {
+    var sim = SimMachine()
+    var function = SimFunction(device: 0x1041, classCode: 0x020000).express(0).extended(0x000f)
+    function.words[0x104 / 4] = 0x40
+    sim.add(function, bus: 2, device: 0)
+    let words = sim.functions[SimMachine.key(0, 2, 0, 0)]!.words
+    let evidence = probePciFunction(
+      PciFunction(
+        bus: 2, device: 0, functionNumber: 0, identity: words[0], classRevision: words[2],
+        parent: -1), segment: 0, access: &sim)
+    XCTAssertEqual(evidence.securityCapabilities?.map(\.kind), [.ats])
+    XCTAssertNil(evidence.svaFacts)
+    XCTAssertEqual(evidence.svaDiscoveryRejection, .malformedAtsCapability)
   }
 
   // MARK: Groups
