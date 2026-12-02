@@ -194,6 +194,32 @@ final class NodeCapabilityTests: XCTestCase {
       .failure(.notFound))
   }
 
+  func testPinnedProtectedObjectsAreEnforced() throws {
+    let disk = NamespaceDisk()
+    var volume = TrfsVolume(media: disk, scratch: scratch)!
+    let openNamespace = TrfsNamespace(volume: 0x5150, mount: 7)!
+    _ = disk
+    XCTAssertTrue(volume.formatBlank())
+    let base = try root(openNamespace, volume)
+    let file = try openNamespace.create(
+      in: &volume, directory: base, name: bytes("pinned"), kind: .file, rights: .max
+    ).get()
+
+    let additional = [file.object, file.object]
+    try additional.withUnsafeBufferPointer { objects in
+      let namespace = try XCTUnwrap(
+        TrfsNamespace(volume: 0x5150, mount: 7, protectedObjects: objects))
+      XCTAssertEqual(
+        namespace.delete(in: &volume, directory: base, name: bytes("pinned")),
+        .protectedNode)
+    }
+
+    let zero = [UInt64(0)]
+    zero.withUnsafeBufferPointer { objects in
+      XCTAssertNil(TrfsNamespace(volume: 0x5150, mount: 7, protectedObjects: objects))
+    }
+  }
+
   func testOpenFileSurvivesUnlinkAndAppendAndSyncFollowDataRules() throws {
     let disk = NamespaceDisk()
     var volume = TrfsVolume(media: disk, scratch: scratch)!

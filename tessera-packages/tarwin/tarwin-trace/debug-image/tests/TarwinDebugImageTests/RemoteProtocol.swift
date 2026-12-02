@@ -29,7 +29,8 @@ private struct Machine {
 
 private func runBytes(
   _ bytes: [UInt8], _ machine: inout Machine, xml: [UInt8] = [], session: RemoteStop,
-  xmlByte: ((UInt64) -> UInt8?)? = nil
+  xmlByte: ((UInt64) -> UInt8?)? = nil,
+  readMemoryOverride: ((UInt64) -> UInt8?)? = nil
 ) -> (DebugPacketResult, [UInt8]) {
   var output: [UInt8] = []
   var session = session
@@ -42,7 +43,8 @@ private func runBytes(
       return true
     },
     readMemory: { address in
-      address < machine.memory.count ? machine.memory[Int(address)] : nil
+      if let readMemoryOverride { return readMemoryOverride(address) }
+      return address < machine.memory.count ? machine.memory[Int(address)] : nil
     },
     writeMemory: { address, byte in
       guard address < machine.memory.count else { return false }
@@ -194,6 +196,30 @@ func remoteProtocolReadsWritesMemoryAndResumesWithoutPartialErrorReplies() {
   #expect(result.0 == .detached && unpack(result.1) == "OK")
   result = run("vUnknown", &machine, session: session)
   #expect(unpack(result.1) == "")
+}
+
+@Test
+func memoryReadUsesOneCompleteSnapshotBeforeFraming() {
+  var machine = Machine(registers: [0], memory: .init(repeating: 0, count: 256))
+  machine.memory[0x80] = 1
+  machine.memory[0x81] = 2
+  machine.memory[0x82] = 3
+  machine.memory[0x83] = 4
+  var reads = 0
+  let memorySnapshot = machine.memory
+  let result = runBytes(
+    packetBytes("m80,4"), &machine, session: stoppedSession(),
+    readMemoryOverride: { address in
+      reads += 1
+      // The first pass over four bytes succeeds. Any implementation that then
+      // rereads even the first byte after '$' sees a translation failure and
+      // has already emitted a partial frame.
+      if reads > 4 { return nil }
+      return memorySnapshot[Int(address)]
+    })
+  #expect(result.0 == .replied)
+  #expect(unpack(result.1) == "01020304")
+  #expect(reads == 4)
 }
 
 @Test

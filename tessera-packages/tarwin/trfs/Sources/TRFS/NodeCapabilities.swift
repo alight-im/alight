@@ -88,22 +88,59 @@ public struct TrfsFileInfo: Equatable {
   }
 }
 
+/// Protected-object membership for one namespace. Composition owns and pins
+/// the backing table for the namespace's whole lifetime, choosing its capacity
+/// when the namespace is created. Object 1 (the volume root) is protected even
+/// when it is not present in the pinned table; the table itself contains only
+/// additional composition-protected objects.
+public struct TrfsProtectedObjects {
+  private let objects: UnsafeBufferPointer<UInt64>
+
+  /// Zero is never a valid object number. The referenced bytes must remain
+  /// pinned and immutable until every namespace using this view is destroyed.
+  public init?(pinned objects: UnsafeBufferPointer<UInt64>) {
+    for object in objects where object == 0 { return nil }
+    self.objects = objects
+  }
+
+  public func contains(_ object: UInt64) -> Bool {
+    if object == 1 { return true }
+    for protected in objects where protected == object { return true }
+    return false
+  }
+}
+
 /// One mounted volume's namespace enforcement context. `volume` is a trusted
 /// partition/mount identity chosen by composition; `mount` changes every time
 /// the same media is mounted again. The root object and every object named in
 /// `protectedObjects` cannot be deleted or displaced through this interface.
 public struct TrfsNamespace {
   public let volume: UInt64, mount: UInt64
-  private let protectedObjects: Set<UInt64>
+  private let protectedObjects: TrfsProtectedObjects?
 
-  public init?(volume: UInt64, mount: UInt64, protectedObjects: Set<UInt64> = [1]) {
-    guard volume != 0, mount != 0, !protectedObjects.contains(0) else { return nil }
+  public init?(volume: UInt64, mount: UInt64) {
+    guard volume != 0, mount != 0 else { return nil }
     self.volume = volume
     self.mount = mount
-    self.protectedObjects = protectedObjects.union([1])
+    protectedObjects = nil
+  }
+
+  /// The caller keeps `objectsToProtect` pinned and immutable for this
+  /// namespace's lifetime. Object 1 is protected even when not listed.
+  public init?(volume: UInt64, mount: UInt64, protectedObjects: UnsafeBufferPointer<UInt64>) {
+    guard volume != 0, mount != 0,
+      let protected = TrfsProtectedObjects(pinned: protectedObjects)
+    else { return nil }
+    self.volume = volume
+    self.mount = mount
+    self.protectedObjects = protected
   }
 
   private func valid(rights: UInt64) -> Bool { rights & ~TrfsRights.namespaceMask == 0 }
+  private func isProtected(_ object: UInt64) -> Bool {
+    if let protectedObjects { return protectedObjects.contains(object) }
+    return object == 1
+  }
   private func valid(node: TrfsNodeCapability) -> TrfsNamespaceError? {
     if node.volume != volume { return .wrongVolume }
     if node.mount != mount { return .staleMount }
@@ -130,25 +167,39 @@ public struct TrfsNamespace {
   }
   private func component(_ name: [UInt8]) -> Bool {
     guard !name.isEmpty, name.count <= 255 else { return false }
-    if name == [46] || name == [46, 46] { return false }
+    if name.count <= 2 {
+      var dotsOnly = true
+      for byte in name where byte != 46 { dotsOnly = false }
+      if dotsOnly { return false }
+    }
     for byte in name where byte < 32 || byte == 47 { return false }
     return true
   }
-  private func path(_ bytes: [UInt8]) -> [[UInt8]]? {
-    if bytes.isEmpty { return [] }
-    guard bytes.count <= 4096, bytes.first != 47, bytes.last != 47 else { return nil }
-    var result: [[UInt8]] = []
-    var current: [UInt8] = []
-    for byte in bytes + [47] {
-      if byte == 47 {
-        guard component(current) else { return nil }
-        result.append(current)
-        current = []
+  /// Validate the public relative-path grammar without materializing its
+  /// components. The resolver consumes the original byte string; namespace
+  /// admission needs only the component count and first-component length.
+  private func pathFacts(_ bytes: [UInt8]) -> (components: Int, firstLength: Int)? {
+    if bytes.isEmpty { return (0, 0) }
+    guard bytes.count <= 4096 else { return nil }
+    var components = 0
+    var length = 0
+    var firstLength = 0
+    var dotsOnly = true
+    for index in 0...bytes.count {
+      if index == bytes.count || bytes[index] == 47 {
+        guard length > 0, length <= 255, !(length <= 2 && dotsOnly) else { return nil }
+        components += 1
+        if components == 1 { firstLength = length }
+        length = 0
+        dotsOnly = true
       } else {
-        current.append(byte)
+        let byte = bytes[index]
+        guard byte >= 32 else { return nil }
+        length += 1
+        if byte != 46 { dotsOnly = false }
       }
     }
-    return result
+    return (components, firstLength)
   }
   private func effectiveRights(_ requested: UInt64, base: UInt64) -> UInt64? {
     let rights = requested == .max ? base : requested
@@ -183,16 +234,22 @@ public struct TrfsNamespace {
     guard let rights = effectiveRights(requested, base: base.rights) else {
       return .failure(.accessDenied)
     }
-    guard let components = path(bytes) else { return .failure(.invalidPath) }
+    guard let facts = pathFacts(bytes) else { return .failure(.invalidPath) }
     guard let snapshot = volumeIO.snapshot else { return .failure(.damaged) }
-    if components.count > 1, base.rights & TrfsRights.traverse == 0 {
+    if facts.components > 1, base.rights & TrfsRights.traverse == 0 {
       return .failure(.accessDenied)
     }
-    if components.count == 1, followLinks, base.rights & TrfsRights.traverse == 0,
-      volumeIO.kind(of: base.object, in: snapshot) == .directory,
-      case .symlink = volumeIO.lookup(base.object, name: components[0], in: snapshot)
+    if facts.components == 1, followLinks, base.rights & TrfsRights.traverse == 0,
+      volumeIO.kind(of: base.object, in: snapshot) == .directory
     {
-      return .failure(.accessDenied)
+      let terminal = bytes.withUnsafeBytes { raw in
+        guard let address = raw.baseAddress else { return TrfsLookup.damaged }
+        return volumeIO.lookup(
+          base.object,
+          nameBytes: UnsafeRawBufferPointer(start: address, count: facts.firstLength),
+          in: snapshot)
+      }
+      if case .symlink = terminal { return .failure(.accessDenied) }
     }
     switch volumeIO.resolve(
       from: base.object, relative: bytes, followLinks: followLinks, in: snapshot)
@@ -339,10 +396,10 @@ public struct TrfsNamespace {
     case .damaged: return .damaged
     case .absent: return .notFound
     case .file(let object), .symlink(let object):
-      guard !protectedObjects.contains(object) else { return .protectedNode }
+      guard !isProtected(object) else { return .protectedNode }
       return volumeIO.unlinkFile(directory.object, name: name) ? nil : mutationError(volumeIO)
     case .directory(let object):
-      guard !protectedObjects.contains(object) else { return .protectedNode }
+      guard !isProtected(object) else { return .protectedNode }
       if recursive, directory.rights & TrfsRights.traverse == 0 { return .accessDenied }
       return volumeIO.unlinkDirectory(directory.object, name: name, recursive: recursive)
         ? nil : mutationError(volumeIO)
@@ -384,7 +441,7 @@ public struct TrfsNamespace {
       sourceObject = object
       sourceKind = .directory
     }
-    guard !protectedObjects.contains(sourceObject) else { return .protectedNode }
+    guard !isProtected(sourceObject) else { return .protectedNode }
     if sameName { return mode == .noReplace ? .alreadyExists : nil }
 
     let destination = volumeIO.lookup(toDirectory.object, name: toName, in: snapshot)
@@ -393,11 +450,11 @@ public struct TrfsNamespace {
     case .absent:
       if mode == .exchange { return .notFound }
     case .file(let object), .symlink(let object):
-      guard !protectedObjects.contains(object) else { return .protectedNode }
+      guard !isProtected(object) else { return .protectedNode }
       if mode == .noReplace { return .alreadyExists }
       if toDirectory.rights & TrfsRights.delete == 0 { return .accessDenied }
     case .directory(let object):
-      guard !protectedObjects.contains(object) else { return .protectedNode }
+      guard !isProtected(object) else { return .protectedNode }
       if mode == .noReplace { return .alreadyExists }
       if toDirectory.rights & TrfsRights.delete == 0 { return .accessDenied }
       return .unsupported
