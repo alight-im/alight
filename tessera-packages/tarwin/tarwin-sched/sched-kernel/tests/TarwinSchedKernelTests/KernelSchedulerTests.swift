@@ -784,6 +784,30 @@ final class KernelSchedulerTests: XCTestCase {
     XCTAssertTrue(world.frequencyRequests.allSatisfy { $0.cluster == 0 })
   }
 
+  /// Sections 12.4 and 12.7 rule 1: work-interval demand composed by the
+  /// platform is an independent frequency floor even when measured load and
+  /// QoS boost do not ask for the high point.
+  func testWorkIntervalDemandRaisesFrequencyWithoutLoad() {
+    let low: UInt64 = 1_000_000_000
+    let high: UInt64 = 2_000_000_000
+    let world = HostWorld(
+      cpus: 1,
+      frequencyPoints: [
+        FrequencyPoint(hz: low, capacity: 600, energy: 1),
+        FrequencyPoint(hz: high, capacity: 1_000, energy: 3),
+      ])
+    let raised = Mutex<Bool>(false)
+    world.boot { world in
+      let scheduler = world.scheduler!
+      world.workIntervalDemandPpb = 1_000_000_000
+      precondition(scheduler.reviewFrequency(clusterOf: 0))
+      raised.withLock { $0 = world.spin { world.frequencyRequests.last?.hz == high } }
+      world.done.signal()
+    }
+    XCTAssertTrue(world.finish())
+    XCTAssertTrue(raised.withLock { $0 })
+  }
+
   /// Section 26.4 with section 12.1: the kernel scheduler's thermal reaction
   /// caps frequency and then installs the cluster's class runtime policy in
   /// one operation. Invalid input changes nothing.
