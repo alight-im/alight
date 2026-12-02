@@ -887,7 +887,15 @@ EOF
     cat > "$mirror/languages/kmir/Package.swift" <<'EOF'
 // swift-tools-version: 6.0
 import PackageDescription
-let package = Package(name: "kmir", targets: [])
+let package = Package(
+    name: "kmir",
+    targets: [
+        .target(
+            name: "kmir",
+            swiftSettings: [.unsafeFlags(["-enable-builtin-module", "-O"])]),
+        .binaryTarget(name: "embedded", path: "Vendor/embedded.xcframework"),
+    ]
+)
 EOF
 
     output_file="$work/github-output"
@@ -1175,6 +1183,148 @@ EOF
     fi
     expect_in "dynamic dependency refusal names the dynamic path" \
         "dynamic local dependency path"
+
+    # Escaped string construction is dynamic too: Unicode escapes must not
+    # spell a parent traversal the static scan fails to recognise.
+    cat > "$mirror/languages/kmir/Package.swift" <<'EOF'
+// swift-tools-version: 6.0
+import PackageDescription
+let package = Package(
+    name: "kmir",
+    dependencies: [.package(path: "\u{2e}\u{2e}/swift-packages/privatecrypto")],
+    targets: []
+)
+EOF
+    set +e
+    (cd "$mirror" && GITHUB_OUTPUT="$work/out-escaped-dependency" \
+        swift "$scripts/detect_dirty.swift" --release-info infrastructure/meshscale \
+        --tag meshscale-26.11.4) >"$work/last-out" 2>&1
+    status=$?
+    set -e
+    if [ "$status" -eq 1 ]; then
+        passes=$((passes + 1))
+        echo "ok   escaped transitive dependency path refused"
+    else
+        failures=$((failures + 1))
+        echo "FAIL escaped transitive dependency path refused (status $status)"
+    fi
+    expect_in "escaped dependency refusal names the escaped path" \
+        'dynamic local dependency path \u{2e}\u{2e}/swift-packages/privatecrypto'
+
+    # Binary targets and host-provided build inputs are the same provenance
+    # boundary as package dependencies: anything the tagged export does not
+    # statically carry, or whose meaning depends on the build host, must fail
+    # planning before a builder starts.
+    refuse_kmir_input() {
+        name=$1
+        needle=$2
+        set +e
+        (cd "$mirror" && GITHUB_OUTPUT="$work/out-provenance-input" \
+            swift "$scripts/detect_dirty.swift" --release-info infrastructure/meshscale \
+            --tag meshscale-26.11.4) >"$work/last-out" 2>&1
+        status=$?
+        set -e
+        if [ "$status" -eq 1 ]; then
+            passes=$((passes + 1))
+            echo "ok   $name"
+        else
+            failures=$((failures + 1))
+            echo "FAIL $name (status $status)"
+        fi
+        expect_in "$name names its build input" "$needle"
+    }
+
+    cat > "$mirror/languages/kmir/Package.swift" <<'EOF'
+// swift-tools-version: 6.0
+import PackageDescription
+let package = Package(
+    name: "kmir",
+    targets: [
+        .target(name: "kmir"),
+        .binaryTarget(
+            name: "blob",
+            url: "https://example.invalid/blob.xcframework.zip",
+            checksum: "00"),
+    ]
+)
+EOF
+    refuse_kmir_input "remote binary target refused" \
+        "remote binary target https://example.invalid/blob.xcframework.zip"
+
+    cat > "$mirror/languages/kmir/Package.swift" <<'EOF'
+// swift-tools-version: 6.0
+import PackageDescription
+let package = Package(
+    name: "kmir",
+    targets: [
+        .target(name: "kmir"),
+        .binaryTarget(
+            name: "blob",
+            path: "\(fixtureRoot)/blob.xcframework"),
+    ]
+)
+EOF
+    refuse_kmir_input "dynamic binary target path refused" \
+        "dynamic binary target path"
+
+    cat > "$mirror/languages/kmir/Package.swift" <<'EOF'
+// swift-tools-version: 6.0
+import PackageDescription
+let package = Package(
+    name: "kmir",
+    targets: [
+        .target(name: "kmir"),
+        .binaryTarget(name: "blob", path: "../blob.xcframework"),
+    ]
+)
+EOF
+    refuse_kmir_input "package-escaping binary target path refused" \
+        "binary target path ../blob.xcframework outside its package"
+
+    cat > "$mirror/languages/kmir/Package.swift" <<'EOF'
+// swift-tools-version: 6.0
+import PackageDescription
+let package = Package(
+    name: "kmir",
+    targets: [
+        .target(name: "kmir"),
+        .binaryTarget(name: "blob", path: "/opt/private/blob.xcframework"),
+    ]
+)
+EOF
+    refuse_kmir_input "absolute binary target path refused" \
+        "binary target path /opt/private/blob.xcframework outside its package"
+
+    cat > "$mirror/languages/kmir/Package.swift" <<'EOF'
+// swift-tools-version: 6.0
+import PackageDescription
+let package = Package(
+    name: "kmir",
+    targets: [
+        .target(name: "kmir"),
+        .systemLibrary(
+            name: "hostcap",
+            path: "Sources/hostcap",
+            pkgConfig: "hostcap"),
+    ]
+)
+EOF
+    refuse_kmir_input "system-library pkg-config input refused" \
+        "system-library or pkg-config build input"
+
+    cat > "$mirror/languages/kmir/Package.swift" <<'EOF'
+// swift-tools-version: 6.0
+import PackageDescription
+let package = Package(
+    name: "kmir",
+    targets: [
+        .target(
+            name: "kmir",
+            cSettings: [.unsafeFlags(["-I/opt/private"])])
+    ]
+)
+EOF
+    refuse_kmir_input "unsafe build flags refused" "unsafe build flags"
 
     # Parent traversal that escapes the checkout must remain an escape. If it
     # were collapsed at the root, this dependency would be mistaken for the
