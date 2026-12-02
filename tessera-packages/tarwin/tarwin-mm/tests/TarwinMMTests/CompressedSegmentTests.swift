@@ -130,6 +130,76 @@ import Testing
   }
 }
 
+@Test func backgroundRecompressionPreservesColdnessAndFailureDoesNotRefresh() {
+  var backing = [UInt8](repeating: 0, count: 4096)
+  var slots = [CompressedSlot](repeating: .init(), count: 2)
+  backing.withUnsafeMutableBufferPointer { bytes in
+    slots.withUnsafeMutableBufferPointer { meta in
+      guard var pool = CompressedSegment(identity: 23, storage: bytes, slots: meta) else {
+        Issue.record("pool")
+        return
+      }
+      var frame = buffer(4096)
+      for i in frame.data.indices { frame.data[i] = 0x43 }
+      var table = TestTable()
+      guard let lz4 = pool.store(frame, tagged: false, table: &table) else {
+        Issue.record("lz4")
+        return
+      }
+      pool.ageCompressedBlocks()
+      pool.ageCompressedBlocks()
+      pool.ageCompressedBlocks()
+      guard let coldAge = pool.accessAge(lz4) else {
+        Issue.record("missing age")
+        return
+      }
+      var scratch = buffer(4096)
+      guard let zstd = pool.recompressZstd(lz4, scratch: &scratch, table: &table) else {
+        Issue.record("recompress")
+        return
+      }
+      // Moving the same cold bytes from LZ4 to zstd is not a memory access:
+      // the replacement remains exactly as cold and therefore still eligible
+      // for cold-segment swap selection.
+      #expect(pool.accessAge(zstd) == coldAge)
+      #expect(pool.swapCandidate(coldThreshold: coldAge) == zstd)
+    }
+  }
+
+  var failureBacking = [UInt8](repeating: 0, count: 4096)
+  var failureSlots = [CompressedSlot](repeating: .init(), count: 1)
+  failureBacking.withUnsafeMutableBufferPointer { bytes in
+    failureSlots.withUnsafeMutableBufferPointer { meta in
+      guard var pool = CompressedSegment(identity: 29, storage: bytes, slots: meta) else {
+        Issue.record("failure pool")
+        return
+      }
+      var frame = buffer(4096)
+      for i in frame.data.indices { frame.data[i] = 0x54 }
+      var table = TestTable()
+      guard let lz4 = pool.store(frame, tagged: false, table: &table) else {
+        Issue.record("failure lz4")
+        return
+      }
+      pool.ageCompressedBlocks()
+      pool.ageCompressedBlocks()
+      pool.ageCompressedBlocks()
+      guard let coldAge = pool.accessAge(lz4) else {
+        Issue.record("missing failure age")
+        return
+      }
+      var scratch = buffer(4096)
+      // The one metadata slot is occupied, so the replacement can never be
+      // published. Failed maintenance must leave both the compressed bytes and
+      // their coldness unchanged rather than making the page look recently used.
+      #expect(pool.recompressZstd(lz4, scratch: &scratch, table: &table) == nil)
+      #expect(pool.codec(lz4) == .lz4Reclaim)
+      #expect(pool.accessAge(lz4) == coldAge)
+      #expect(pool.recompressCandidate(coldThreshold: coldAge) == lz4)
+    }
+  }
+}
+
 @Test func compressedBlocksReclaimOnlyAfterFinalReference() {
   var backing = [UInt8](repeating: 0, count: 4096)
   var slots = [CompressedSlot](repeating: .init(), count: 1)
