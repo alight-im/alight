@@ -45,3 +45,38 @@ import Testing
   #expect(x64XCR0AMXMachineValue(current: current | (UInt64(1) << 17)) == nil)
   #expect(x64XCR0AMXMachineValue(current: current | (UInt64(1) << 18)) == nil)
 }
+
+@Test func lazyAMXStorageLayoutUsesEnumeratedNonoverlappingComponentExtents() throws {
+  let layout = try #require(X64LazyAMXStorageLayout(
+    tileConfigurationSize: 64, tileConfigurationOffset: 576,
+    tileDataSize: 8192, tileDataOffset: 640))
+  #expect(layout.storageBytes == 8832)
+  #expect(layout.validStorage(address: 64, count: 8832))
+  #expect(!layout.validStorage(address: 8, count: 8832))
+  #expect(!layout.validStorage(address: 64, count: 8831))
+
+  // Either component order is accepted because the offsets are hardware
+  // evidence; overlap is the invalid shape, not ordering.
+  #expect(X64LazyAMXStorageLayout(
+    tileConfigurationSize: 64, tileConfigurationOffset: 8832,
+    tileDataSize: 8192, tileDataOffset: 640) != nil)
+
+  #expect(X64LazyAMXStorageLayout(
+    tileConfigurationSize: 64, tileConfigurationOffset: 640,
+    tileDataSize: 8192, tileDataOffset: 640) == nil)
+  #expect(X64LazyAMXStorageLayout(
+    tileConfigurationSize: 63, tileConfigurationOffset: 576,
+    tileDataSize: 8192, tileDataOffset: 640) == nil)
+  #expect(X64LazyAMXStorageLayout(
+    tileConfigurationSize: 64, tileConfigurationOffset: 575,
+    tileDataSize: 8192, tileDataOffset: 640) == nil)
+  #expect(X64LazyAMXStorageLayout(
+    tileConfigurationSize: 64, tileConfigurationOffset: 584,
+    tileDataSize: 8192, tileDataOffset: 640) == nil)
+  #expect(X64LazyAMXStorageLayout(
+    tileConfigurationSize: 64, tileConfigurationOffset: 576,
+    tileDataSize: 8191, tileDataOffset: 640) == nil)
+  #expect(X64LazyAMXStorageLayout(
+    tileConfigurationSize: 64, tileConfigurationOffset: 576,
+    tileDataSize: 8192, tileDataOffset: UInt64.max - 8191) == nil)
+}

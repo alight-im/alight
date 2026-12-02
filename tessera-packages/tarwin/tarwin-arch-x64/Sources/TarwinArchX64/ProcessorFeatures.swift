@@ -33,10 +33,13 @@ public struct X64HypervisorEvidence {
   }
 }
 
-// Actual CPUID results, four zero-extended registers per row, in the stage-0
-// snapshot order: 0, 80000000, 1, 7:0, 80000001, 80000007, D:0, 80000008.
-// A leaf unavailable on the machine is a zero row; the extended-maximum leaf
-// remains machine evidence and does not fabricate availability.
+// Actual CPUID results, four zero-extended registers per leaf, in the stage-0
+// snapshot order: 0, 80000000, 1, 7:0, 80000001, 80000007, D:0, 8000000A.
+// Words 32 and 33 are the two stage-0 VMX capability MSRs and words 34/35
+// are zero. When the producer supplies the architecture's extended runtime
+// snapshot, words 36...39 are CPUID.80000008 EAX/EBX/ECX/EDX; older 36-word
+// snapshots simply lack AMD's extended IBPB evidence and never use unrelated
+// leaf-8000000A words as a substitute.
 // These are CPU capabilities, not enabled OS state or a launch decision.
 public struct X64TargetFeatures {
   public let namedBaseline: Bool
@@ -83,8 +86,12 @@ public struct X64TargetFeatures {
     deadlineTimer = has(10, 1 << 24)
     hasX2APICAndTSC = has(10, 1 << 21) && has(11, (1 << 4) | (1 << 5) | (1 << 9))
     // CPUID.7.0:EDX[26] is the Intel IBRS/IBPB enumeration; AMD's original
-    // enumeration is CPUID.80000008:EBX[12]. Either proves the same command.
-    indirectBranchPredictionBarrier = has(15, 1 << 26) || has(29, 1 << 12)
+    // enumeration is CPUID.80000008:EBX[12]. The fixed mandatory snapshot's
+    // words 28...31 are leaf 8000000A (SVM capabilities), so only the optional
+    // extended rows 36...39 may supply the AMD form. A shorter snapshot is
+    // absence of evidence, never a substitute row.
+    let amdIBPB = v.count >= 40 && v[4] >= 0x8000_0008 && v[37] & (UInt64(1) << 12) != 0
+    indirectBranchPredictionBarrier = has(15, 1 << 26) || amdIBPB
     // CPUID.1:ECX (SSE3,PCLMUL,SSSE3,FMA,CX16,SSE4.1/2,MOVBE,POPCNT,
     // AES,XSAVE,AVX,F16C,RDRAND). 7:EBX (BMI1/2,AVX2,ERMS,RDSEED).
     // SMEP, SMAP, UMIP, supervisor shadow stacks and IBT are Tarwin-mandatory
@@ -94,5 +101,38 @@ public struct X64TargetFeatures {
       && smep && smap && umip
       && has(18, 0x21) // LAHF/SAHF and LZCNT
       && has(24, 7) // XSAVE x87/SSE/YMM state components
+  }
+}
+
+/// Exact CPUID evidence needed before Tarwin may enable AMX lazy state. The
+/// caller supplies zero for an unavailable leaf row; the bits here are only
+/// machine capabilities, never permission to write XCR0 or IA32_XFD before
+/// machine-wide intersection and serialization.
+public struct X64AMXFeatureEvidence: Equatable, Sendable {
+  /// CPUID.7.0:EDX[24], the architectural tile-control instructions/state.
+  public let tile: Bool
+  /// CPUID.7.0:EDX[22], the bf16 arithmetic instruction subset.
+  public let bf16: Bool
+  /// CPUID.7.0:EDX[25], the int8 arithmetic instruction subset.
+  public let int8: Bool
+  /// CPUID.D.1:EAX[4], extended feature disable support.
+  public let xfd: Bool
+  /// CPUID.D.0:EAX[18:17], both XCR0 tile components implemented together.
+  public let xcr0Components: Bool
+
+  /// Tarwin's lazy AMX unit is present when the tile state/instructions, XFD
+  /// first-use control and the complete XCR0 pair are present. Arithmetic
+  /// subsets remain separate user-visible instruction evidence; they do not
+  /// change which machine state the kernel must preserve.
+  public var usableLazyAMX: Bool {
+    tile && xfd && xcr0Components
+  }
+
+  public init(cpuid7EDX: UInt64, xsaveSubleaf1EAX: UInt64, xcr0Low32: UInt64) {
+    tile = cpuid7EDX & (UInt64(1) << 24) != 0
+    bf16 = cpuid7EDX & (UInt64(1) << 22) != 0
+    int8 = cpuid7EDX & (UInt64(1) << 25) != 0
+    xfd = xsaveSubleaf1EAX & (UInt64(1) << 4) != 0
+    xcr0Components = xcr0Low32 & x64XSaveAMXComponentMask == x64XSaveAMXComponentMask
   }
 }
