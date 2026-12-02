@@ -25,18 +25,17 @@ private func signingMessageSizeAfter(
   return priorBytes + lengthBytes + range.count
 }
 
-/// The caller supplies disjoint scratch. The returned count excludes the
-/// unused tail; sign precisely that prefix.
-public func nativeSigningMessage(
-  _ bytes: UnsafeRawBufferPointer, notes: ImageNotes, into output: UnsafeMutableRawBufferPointer
+
+/// Exact byte count of the canonical native-image signing transcript, or nil
+/// when a note range is malformed or the count is not representable. This is
+/// the sizing counterpart of `nativeSigningMessage`; it performs no write.
+public func nativeSigningMessageByteCount(
+  _ bytes: UnsafeRawBufferPointer, notes: ImageNotes
 ) -> Int? {
   let domain: StaticString = "Tarwin native image v1"
   guard let id = notes.buildID, let train = notes.train, let target = notes.target,
     let ent = notes.entitlements
   else { return nil }
-  // Preflight the complete message before writing one byte. The output is a
-  // signing input owned by the caller; a short or aliased buffer must not
-  // become a partially formed signature oracle.
   var needed = domain.utf8CodeUnitCount + 1
   guard let afterID = signingMessageSizeAfter(id, sized: false, imageBytes: bytes.count, priorBytes: needed)
   else { return nil }
@@ -49,11 +48,23 @@ public func nativeSigningMessage(
     target, sized: true, imageBytes: bytes.count, priorBytes: needed)
   else { return nil }
   needed = afterTarget
-  guard let afterEntitlements = signingMessageSizeAfter(
-    ent, sized: true, imageBytes: bytes.count, priorBytes: needed)
+  return signingMessageSizeAfter(ent, sized: true, imageBytes: bytes.count, priorBytes: needed)
+}
+
+/// The caller supplies disjoint scratch. The returned count excludes the
+/// unused tail; sign precisely that prefix.
+public func nativeSigningMessage(
+  _ bytes: UnsafeRawBufferPointer, notes: ImageNotes, into output: UnsafeMutableRawBufferPointer
+) -> Int? {
+  let domain: StaticString = "Tarwin native image v1"
+  guard let id = notes.buildID, let train = notes.train, let target = notes.target,
+    let ent = notes.entitlements
   else { return nil }
-  needed = afterEntitlements
-  guard output.count >= needed,
+  // Preflight the complete message before writing one byte. The output is a
+  // signing input owned by the caller; a short or aliased buffer must not
+  // become a partially formed signature oracle.
+  guard let needed = nativeSigningMessageByteCount(bytes, notes: notes),
+    output.count >= needed,
     let inputRange = relocationExtent(bytes.baseAddress, bytes.count),
     let outputRange = relocationExtent(UnsafeRawPointer(output.baseAddress), output.count),
     !inputRange.overlaps(outputRange)

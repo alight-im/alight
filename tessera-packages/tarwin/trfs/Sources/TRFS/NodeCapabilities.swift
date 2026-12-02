@@ -165,7 +165,7 @@ public struct TrfsNamespace {
   private func mutationError<M: TrfsMedia>(_ volumeIO: borrowing TrfsVolume<M>) -> TrfsNamespaceError {
     volumeIO.lastFailure == .spaceExhausted ? .noSpace : .operationFailed
   }
-  private func component(_ name: [UInt8]) -> Bool {
+  private func componentBytes(_ name: UnsafeRawBufferPointer) -> Bool {
     guard !name.isEmpty, name.count <= 255 else { return false }
     if name.count <= 2 {
       var dotsOnly = true
@@ -175,10 +175,13 @@ public struct TrfsNamespace {
     for byte in name where byte < 32 || byte == 47 { return false }
     return true
   }
+  private func component(_ name: [UInt8]) -> Bool {
+    name.withUnsafeBytes { componentBytes($0) }
+  }
   /// Validate the public relative-path grammar without materializing its
   /// components. The resolver consumes the original byte string; namespace
   /// admission needs only the component count and first-component length.
-  private func pathFacts(_ bytes: [UInt8]) -> (components: Int, firstLength: Int)? {
+  private func pathFactsBytes(_ bytes: UnsafeRawBufferPointer) -> (components: Int, firstLength: Int)? {
     if bytes.isEmpty { return (0, 0) }
     guard bytes.count <= 4096 else { return nil }
     var components = 0
@@ -200,6 +203,9 @@ public struct TrfsNamespace {
       }
     }
     return (components, firstLength)
+  }
+  private func pathFacts(_ bytes: [UInt8]) -> (components: Int, firstLength: Int)? {
+    bytes.withUnsafeBytes { pathFactsBytes($0) }
   }
   private func effectiveRights(_ requested: UInt64, base: UInt64) -> UInt64? {
     let rights = requested == .max ? base : requested
@@ -226,15 +232,18 @@ public struct TrfsNamespace {
   /// because the target may descend into the subtree. With `followLinks` false
   /// a terminal link is returned as its own Node and no target authority is
   /// resolved; interior links remain untraversable.
-  public func lookup<M: TrfsMedia>(
-    in volumeIO: borrowing TrfsVolume<M>, base: TrfsNodeCapability, path bytes: [UInt8],
+  /// Kernel spelling of lookup: the path is borrowed caller memory rather
+  /// than an allocating array. The memory only needs to live for this call.
+  public func lookupBytes<M: TrfsMedia>(
+    in volumeIO: borrowing TrfsVolume<M>, base: TrfsNodeCapability,
+    path bytes: UnsafeRawBufferPointer,
     storage: TrfsWalkStorage, rights requested: UInt64, followLinks: Bool = true
   ) -> Result<TrfsNodeCapability, TrfsNamespaceError> {
     if let error = valid(node: base) { return .failure(error) }
     guard let rights = effectiveRights(requested, base: base.rights) else {
       return .failure(.accessDenied)
     }
-    guard let facts = pathFacts(bytes) else { return .failure(.invalidPath) }
+    guard let facts = pathFactsBytes(bytes) else { return .failure(.invalidPath) }
     guard let snapshot = volumeIO.snapshot else { return .failure(.damaged) }
     if facts.components > 1, base.rights & TrfsRights.traverse == 0 {
       return .failure(.accessDenied)
@@ -242,16 +251,14 @@ public struct TrfsNamespace {
     if facts.components == 1, followLinks, base.rights & TrfsRights.traverse == 0,
       volumeIO.kind(of: base.object, in: snapshot) == .directory
     {
-      let terminal = bytes.withUnsafeBytes { raw in
-        guard let address = raw.baseAddress else { return TrfsLookup.damaged }
-        return volumeIO.lookup(
-          base.object,
-          nameBytes: UnsafeRawBufferPointer(start: address, count: facts.firstLength),
-          in: snapshot)
-      }
+      guard let address = bytes.baseAddress else { return .failure(.damaged) }
+      let terminal = volumeIO.lookup(
+        base.object,
+        nameBytes: UnsafeRawBufferPointer(start: address, count: facts.firstLength),
+        in: snapshot)
       if case .symlink = terminal { return .failure(.accessDenied) }
     }
-    switch volumeIO.resolve(
+    switch volumeIO.resolveBytes(
       from: base.object, relative: bytes, followLinks: followLinks, storage: storage, in: snapshot)
     {
     case .found(let object):
@@ -264,6 +271,20 @@ public struct TrfsNamespace {
     case .damaged: return .failure(.damaged)
     }
   }
+
+#if !hasFeature(Embedded)
+  /// Hosted compatibility wrapper. Kernel composition calls `lookupBytes`.
+  public func lookup<M: TrfsMedia>(
+    in volumeIO: borrowing TrfsVolume<M>, base: TrfsNodeCapability, path bytes: [UInt8],
+    storage: TrfsWalkStorage, rights requested: UInt64, followLinks: Bool = true
+  ) -> Result<TrfsNodeCapability, TrfsNamespaceError> {
+    bytes.withUnsafeBytes { raw in
+      lookupBytes(
+        in: volumeIO, base: base, path: raw, storage: storage, rights: requested,
+        followLinks: followLinks)
+    }
+  }
+#endif
 
   public func list<M: TrfsMedia>(
     in volumeIO: borrowing TrfsVolume<M>, directory: TrfsNodeCapability
@@ -317,7 +338,8 @@ public struct TrfsNamespace {
     target: [UInt8], rights requested: UInt64
   ) -> Result<TrfsNodeCapability, TrfsNamespaceError> {
     if let error = valid(node: directory) { return .failure(error) }
-    guard component(name), TrfsVolume<M>.validLinkTarget(target),
+    guard component(name),
+      target.withUnsafeBytes({ TrfsVolume<M>.validLinkTargetBytes($0) }),
       let rights = effectiveRights(requested, base: directory.rights)
     else { return .failure(.invalidArgument) }
     guard directory.rights & TrfsRights.create != 0 else { return .failure(.accessDenied) }
@@ -335,9 +357,13 @@ public struct TrfsNamespace {
   /// Read a symlink's own target, never the target object it names. The link
   /// is data-like content in TRFS's capability model, so Read is the required
   /// right; resolution authority is irrelevant because nothing is resolved.
-  public func readLink<M: TrfsMedia>(
-    in volumeIO: borrowing TrfsVolume<M>, node: TrfsNodeCapability
-  ) -> Result<[UInt8], TrfsNamespaceError> {
+  /// Kernel spelling of readLink: copy the exact target into caller-owned
+  /// output and return its byte count. The output is never partially exposed
+  /// as a successful result.
+  public func readLinkBytes<M: TrfsMedia>(
+    in volumeIO: borrowing TrfsVolume<M>, node: TrfsNodeCapability,
+    into output: UnsafeMutableBufferPointer<UInt8>
+  ) -> Result<Int, TrfsNamespaceError> {
     if let error = valid(node: node) { return .failure(error) }
     guard node.rights & TrfsRights.read != 0 else { return .failure(.accessDenied) }
     guard let snapshot = volumeIO.snapshot else { return .failure(.damaged) }
@@ -345,11 +371,28 @@ public struct TrfsNamespace {
     case .symlink: break
     case .file, .directory, nil: return .failure(.invalidArgument)
     }
-    guard let target = volumeIO.readLink(node.object, in: snapshot) else {
+    guard let count = volumeIO.readLinkBytes(node.object, in: snapshot, into: output) else {
       return .failure(.damaged)
     }
-    return .success(target)
+    return .success(count)
   }
+
+#if !hasFeature(Embedded)
+  public func readLink<M: TrfsMedia>(
+    in volumeIO: borrowing TrfsVolume<M>, node: TrfsNodeCapability
+  ) -> Result<[UInt8], TrfsNamespaceError> {
+    var output = [UInt8](repeating: 0, count: 4096)
+    let result = output.withUnsafeMutableBufferPointer { buffer in
+      readLinkBytes(in: volumeIO, node: node, into: buffer)
+    }
+    switch result {
+    case .success(let count):
+      output.removeSubrange(count..<output.count)
+      return .success(output)
+    case .failure(let error): return .failure(error)
+    }
+  }
+#endif
 
   /// Mint the kernel payload of a change-notification stream on this Node.
   /// Directory watches require Enumerate; file watches require Read. Recursive
