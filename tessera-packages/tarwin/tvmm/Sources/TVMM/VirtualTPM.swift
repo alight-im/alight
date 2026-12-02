@@ -1,0 +1,584 @@
+// A bounded TPM 2.0 measured-boot device for one VM. The implemented profile
+// is a SHA-256 PCR bank, TPM-controlled entropy, capability discovery and the
+// ordinary/counter NV commands used by Tarwin's boot chain. Unsupported TPM
+// commands receive the architectural TPM_RC_COMMAND_CODE rather than being
+// approximated. Host entropy and platform/NV authorization values are machine
+// inputs; the device never synthesizes either.
+
+public protocol VirtualTPMEntropySource: AnyObject {
+  /// Return exactly count fresh bytes, or nil when the VM-scoped entropy
+  /// service cannot supply them. Returning fewer bytes would make a partial
+  /// TPM2_GetRandom answer look deliberate at this boundary.
+  func randomBytes(_ count: Int) -> [UInt8]?
+}
+
+private func tpmBE(_ bytes: [UInt8], _ at: Int, _ width: Int) -> UInt64? {
+  guard at >= 0, width > 0, width <= 8, at <= bytes.count, width <= bytes.count - at else {
+    return nil
+  }
+  var value: UInt64 = 0
+  for i in 0..<width { value = value << 8 | UInt64(bytes[at + i]) }
+  return value
+}
+
+private func tpmAppendBE(_ bytes: inout [UInt8], _ value: UInt64, _ width: Int) {
+  for i in 0..<width {
+    bytes.append(UInt8(truncatingIfNeeded: value >> (8 * (width - 1 - i))))
+  }
+}
+
+private func tpmEqualSecret(_ left: [UInt8], _ right: [UInt8]) -> Bool {
+  var difference = left.count == right.count ? 0 : 1
+  let count = max(left.count, right.count)
+  for i in 0..<count {
+    let a: UInt8 = i < left.count ? left[i] : 0
+    let b: UInt8 = i < right.count ? right[i] : 0
+    difference |= Int(a ^ b)
+  }
+  return difference == 0
+}
+
+/// One preprovisioned ordinary or counter NV index. Runtime define/undefine is
+/// outside tvmm's profile: the machine owner must explicitly place persistent
+/// guest state in the VM image rather than letting the guest invent storage
+/// that snapshot composition does not know about.
+public struct VirtualTPMNVIndex {
+  public static let ordinary: UInt32 = 0
+  public static let counter: UInt32 = 1
+  public static let written: UInt32 = 0x2000_0000
+  public static let writeLocked: UInt32 = 0x0000_0800
+  public static let readLocked: UInt32 = 0x1000_0000
+  public static let writeAll: UInt32 = 0x0000_1000
+  public static let ppWrite: UInt32 = 0x0000_0001
+  public static let authWrite: UInt32 = 0x0000_0004
+  public static let ppRead: UInt32 = 0x0001_0000
+  public static let authRead: UInt32 = 0x0004_0000
+
+  public let index: UInt32
+  public private(set) var attributes: UInt32
+  public private(set) var data: [UInt8]
+  private let authorization: [UInt8]
+
+  public init?(index: UInt32, attributes: UInt32, data: [UInt8], authorization: [UInt8]) {
+    let type = (attributes >> 4) & 0xf
+    guard index >> 24 == 1, type == Self.ordinary || type == Self.counter,
+      attributes & 0x0000_0300 == 0, attributes & 0x01f0_0000 == 0,
+      authorization.count <= 64, data.count <= 2048,
+      type != Self.counter || data.count == 8,
+      type != Self.counter || attributes & 0x0000_1000 == 0
+    else { return nil }
+    self.index = index
+    self.attributes = attributes
+    self.data = data
+    self.authorization = authorization
+  }
+
+  var type: UInt32 { (attributes >> 4) & 0xf }
+
+  func authorizationMatches(_ password: [UInt8]) -> Bool {
+    tpmEqualSecret(password, authorization)
+  }
+
+  /// The TPM2B_PUBLIC payload: nvIndex, nameAlg, attributes, empty authPolicy
+  /// and dataSize. Name input uses exactly these bytes, without the outer size.
+  func publicArea() -> [UInt8] {
+    var out: [UInt8] = []
+    tpmAppendBE(&out, UInt64(index), 4)
+    tpmAppendBE(&out, 0x000b, 2)
+    tpmAppendBE(&out, UInt64(attributes), 4)
+    tpmAppendBE(&out, 0, 2)
+    tpmAppendBE(&out, UInt64(data.count), 2)
+    return out
+  }
+
+  /// TPM2B_NAME bytes: size, nameAlg and the SHA-256 digest of publicArea.
+  func name() -> [UInt8] {
+    var out: [UInt8] = []
+    tpmAppendBE(&out, 34, 2)
+    tpmAppendBE(&out, 0x000b, 2)
+    out.append(contentsOf: TPM2SHA256.hash(publicArea()))
+    return out
+  }
+
+  mutating func write(_ bytes: ArraySlice<UInt8>, at offset: Int) {
+    for (i, byte) in bytes.enumerated() { data[offset + i] = byte }
+    attributes |= Self.written
+  }
+
+  mutating func increment() {
+    var carry: UInt8 = 1
+    for i in stride(from: data.count - 1, through: 0, by: -1) {
+      let (sum, overflow) = data[i].addingReportingOverflow(carry)
+      data[i] = sum
+      carry = overflow ? 1 : 0
+      if carry == 0 { break }
+    }
+    attributes |= Self.written
+  }
+}
+
+private struct VirtualTPMPasswordSession {
+  let end: Int
+  let password: [UInt8]
+}
+
+private enum VirtualTPMSessionParse {
+  case success(VirtualTPMPasswordSession)
+  case failure(UInt32)
+}
+
+public struct VirtualTPM {
+  public static let commandLimit = 4096
+  public static let randomDigestLimit = 1024
+  public static let nvBufferLimit = 1024
+  public static let pcrCount = 24
+  public static let platformHandle: UInt32 = 0x4000_000c
+  private static let passwordSessionHandle: UInt32 = 0x4000_0009
+
+  private static let rcInitialize: UInt32 = 0x100
+  private static let rcFailure: UInt32 = 0x101
+  private static let rcAuthMissing: UInt32 = 0x125
+  private static let rcCommandSize: UInt32 = 0x142
+  private static let rcCommandCode: UInt32 = 0x143
+  private static let rcAuthContext: UInt32 = 0x145
+  private static let rcNVRange: UInt32 = 0x146
+  private static let rcNVLocked: UInt32 = 0x148
+  private static let rcNVAuthorization: UInt32 = 0x149
+  private static let rcNVUninitialized: UInt32 = 0x14a
+  private static let rcBadTag: UInt32 = 0x01e
+  private static let rcHash: UInt32 = 0x83
+  private static let rcValue: UInt32 = 0x84
+  private static let rcHandle: UInt32 = 0x8b
+  private static let rcSize: UInt32 = 0x95
+  private static let rcInsufficient: UInt32 = 0x9a
+
+  private let entropy: any VirtualTPMEntropySource
+  private let platformAuthorization: [UInt8]
+  private var pcrs: [[UInt8]]
+  private var savedPcrs: [[UInt8]]?
+  private var nv: [UInt32: VirtualTPMNVIndex]
+  private var initialized = false
+  private var tested = false
+  private var pcrUpdateCounter: UInt32 = 0
+
+  /// `indexes` are the complete persistent NV inventory for this VM image.
+  /// At most eight indexes keep enumeration and snapshot validation bounded;
+  /// duplicate indexes, inconsistent inventory or overlong platform
+  /// authorization refuse machine composition.
+  public init?(
+    entropy: any VirtualTPMEntropySource, platformAuthorization: [UInt8],
+    indexes: [VirtualTPMNVIndex]
+  ) {
+    guard platformAuthorization.count <= 64, indexes.count <= 8 else { return nil }
+    var map: [UInt32: VirtualTPMNVIndex] = [:]
+    for index in indexes {
+      guard map[index.index] == nil else { return nil }
+      map[index.index] = index
+    }
+    self.entropy = entropy
+    self.platformAuthorization = platformAuthorization
+    nv = map
+    pcrs = Self.initialPcrs()
+  }
+
+  private static func initialPcrs() -> [[UInt8]] {
+    var value = [[UInt8]](repeating: [UInt8](repeating: 0, count: 32), count: pcrCount)
+    // PC Client locality PCRs 17...22 reset to all ones; the ordinary static
+    // RTM PCRs used by Tarwin and UEFI reset to zero.
+    for index in 17...22 { value[index] = [UInt8](repeating: 0xff, count: 32) }
+    return value
+  }
+
+  private static func success(tag: UInt16, body: [UInt8], sessions: Bool) -> [UInt8] {
+    var out: [UInt8] = []
+    let sessionBytes = sessions ? 5 : 0
+    let parameterBytes = sessions ? 4 : 0
+    tpmAppendBE(&out, UInt64(tag), 2)
+    tpmAppendBE(&out, UInt64(10 + parameterBytes + body.count + sessionBytes), 4)
+    tpmAppendBE(&out, 0, 4)
+    if sessions {
+      tpmAppendBE(&out, UInt64(body.count), 4)
+      out.append(contentsOf: body)
+      // One completed password session: empty nonceTPM, no continuing session
+      // state owned by this profile, and empty auth. The continue bit is set
+      // in the architectural response position consumed by the boot client.
+      tpmAppendBE(&out, 0, 2)
+      out.append(1)
+      tpmAppendBE(&out, 0, 2)
+    } else {
+      out.append(contentsOf: body)
+    }
+    return out
+  }
+
+  private static func failure(_ code: UInt32) -> [UInt8] {
+    var out: [UInt8] = []
+    tpmAppendBE(&out, 0x8001, 2)
+    tpmAppendBE(&out, 10, 4)
+    tpmAppendBE(&out, UInt64(code), 4)
+    return out
+  }
+
+  private static func parameterError(_ base: UInt32, _ number: UInt32) -> UInt32 {
+    base + 0x40 + number * 0x100
+  }
+
+  private static func passwordSession(
+    _ command: [UInt8], sizeAt: Int
+  ) -> VirtualTPMSessionParse {
+    guard let authorizationSize = tpmBE(command, sizeAt, 4), authorizationSize <= 4096,
+      authorizationSize <= UInt64(command.count), sizeAt + 4 <= command.count
+    else { return .failure(Self.rcInsufficient) }
+    let start = sizeAt + 4
+    let size = Int(authorizationSize)
+    guard size <= command.count - start, size >= 9 else { return .failure(Self.rcAuthMissing) }
+    guard tpmBE(command, start, 4) == UInt64(Self.passwordSessionHandle),
+      tpmBE(command, start + 4, 2) == 0, command[start + 6] <= 1
+    else { return .failure(Self.rcNVAuthorization) }
+    let passwordSize = Int(tpmBE(command, start + 7, 2) ?? 0xffff)
+    guard passwordSize <= 64, size == 9 + passwordSize else { return .failure(Self.rcAuthsize) }
+    return .success(
+      VirtualTPMPasswordSession(
+        end: start + size, password: Array(command[(start + 9)..<(start + size)])))
+  }
+
+  private static let rcAuthsize: UInt32 = 0x144
+
+  private func nvIndex(_ raw: UInt64) -> VirtualTPMNVIndex? {
+    guard raw <= UInt64(UInt32.max) else { return nil }
+    return nv[UInt32(raw)]
+  }
+
+  private func nvAuthorized(
+    _ index: VirtualTPMNVIndex, authHandle: UInt64, password: [UInt8], write: Bool
+  ) -> Bool {
+    let readBit = write ? VirtualTPMNVIndex.authWrite : VirtualTPMNVIndex.authRead
+    let platformBit = write ? VirtualTPMNVIndex.ppWrite : VirtualTPMNVIndex.ppRead
+    if index.attributes & readBit != 0 && authHandle == UInt64(index.index) {
+      return index.authorizationMatches(password)
+    }
+    if index.attributes & platformBit != 0 && authHandle == UInt64(Self.platformHandle) {
+      return tpmEqualSecret(password, platformAuthorization)
+    }
+    return false
+  }
+
+  private mutating func extend(_ command: [UInt8]) -> [UInt8] {
+    guard command.count >= 27 else { return Self.failure(Self.rcInsufficient) }
+    guard let rawPcr = tpmBE(command, 10, 4), rawPcr < 24,
+      rawPcr < 17 || rawPcr > 22
+    else { return Self.failure(Self.parameterError(Self.rcValue, 1)) }
+    let session: VirtualTPMPasswordSession
+    switch Self.passwordSession(command, sizeAt: 14) {
+    case .failure(let code): return Self.failure(code)
+    case .success(let value): session = value
+    }
+    // PCR extension in locality zero uses the PCR's implicit write authority.
+    // The password session must therefore be exactly the empty password session;
+    // accepting a caller-chosen secret here would create a second PCR authority.
+    guard session.password.isEmpty else { return Self.failure(Self.rcNVAuthorization) }
+    guard session.end + 38 == command.count,
+      tpmBE(command, session.end, 4) == 1,
+      tpmBE(command, session.end + 4, 2) == 0x000b
+    else { return Self.failure(Self.parameterError(Self.rcSize, 2)) }
+    let pcr = Int(rawPcr)
+    var input = pcrs[pcr]
+    input.append(contentsOf: command[(session.end + 6)..<(session.end + 38)])
+    pcrs[pcr] = TPM2SHA256.hash(input)
+    pcrUpdateCounter &+= 1
+    return Self.success(tag: 0x8002, body: [], sessions: true)
+  }
+
+  private func readPcrs(_ command: [UInt8]) -> [UInt8] {
+    guard command.count == 20 else { return Self.failure(Self.parameterError(Self.rcSize, 1)) }
+    guard tpmBE(command, 10, 4) == 1, tpmBE(command, 14, 2) == 0x000b,
+      command[16] == 3
+    else { return Self.failure(Self.parameterError(Self.rcValue, 1)) }
+    var selected: [Int] = []
+    for byte in 0..<3 {
+      for bit in 0..<8 where command[17 + byte] & (1 << bit) != 0 {
+        selected.append(byte * 8 + bit)
+      }
+    }
+    var body: [UInt8] = []
+    tpmAppendBE(&body, UInt64(pcrUpdateCounter), 4)
+    body.append(contentsOf: command[10..<20])
+    tpmAppendBE(&body, UInt64(selected.count), 4)
+    for pcr in selected {
+      tpmAppendBE(&body, 32, 2)
+      body.append(contentsOf: pcrs[pcr])
+    }
+    return Self.success(tag: 0x8001, body: body, sessions: false)
+  }
+
+  private func random(_ command: [UInt8]) -> [UInt8] {
+    guard command.count == 12 else { return Self.failure(Self.parameterError(Self.rcSize, 1)) }
+    guard let requested = tpmBE(command, 10, 2) else { return Self.failure(Self.rcInsufficient) }
+    let count = min(Int(requested), Self.randomDigestLimit, Self.commandLimit - 12)
+    var bytes: [UInt8] = []
+    if count != 0 {
+      guard let supplied = entropy.randomBytes(count), supplied.count == count else {
+        return Self.failure(Self.rcFailure)
+      }
+      bytes = supplied
+    }
+    var body: [UInt8] = []
+    tpmAppendBE(&body, UInt64(bytes.count), 2)
+    body.append(contentsOf: bytes)
+    return Self.success(tag: 0x8001, body: body, sessions: false)
+  }
+
+  private func capabilityEntry(property: UInt32, value: UInt32) -> [UInt8] {
+    var out: [UInt8] = []
+    tpmAppendBE(&out, UInt64(property), 4)
+    tpmAppendBE(&out, UInt64(value), 4)
+    return out
+  }
+
+  private func capability(_ command: [UInt8]) -> [UInt8] {
+    guard command.count == 22, let cap = tpmBE(command, 10, 4),
+      let property64 = tpmBE(command, 14, 4), let count64 = tpmBE(command, 18, 4),
+      count64 <= UInt64(Int32.max)
+    else { return Self.failure(Self.parameterError(Self.rcSize, 1)) }
+    let property = UInt32(property64)
+    let requested = Int(count64)
+    var payload: [UInt8] = []
+    var available = 0
+
+    func finishList(_ entries: [[UInt8]]) -> [UInt8] {
+      available = entries.count
+      let emitted = min(requested, entries.count)
+      var list: [UInt8] = []
+      tpmAppendBE(&list, UInt64(emitted), 4)
+      for entry in entries.prefix(emitted) { list.append(contentsOf: entry) }
+      payload = list
+      var body: [UInt8] = []
+      body.append(available > emitted ? 1 : 0)
+      tpmAppendBE(&body, cap, 4)
+      body.append(contentsOf: payload)
+      return Self.success(tag: 0x8001, body: body, sessions: false)
+    }
+
+    switch cap {
+    case 0:  // TPM_CAP_ALGS: SHA-256, a hash algorithm.
+      guard property <= 0x000b else { return finishList([]) }
+      var entry: [UInt8] = []
+      tpmAppendBE(&entry, 0x000b, 2)
+      tpmAppendBE(&entry, 4, 4)
+      return finishList([entry])
+    case 2:  // TPM_CAP_COMMANDS
+      let commands: [(UInt32, UInt32)] = [
+        (0x134, 0x0040_0000 | (2 << 25)), (0x137, 0x0040_0000 | (2 << 25)),
+        (0x143, 0), (0x144, 0), (0x145, 0), (0x14e, 2 << 25),
+        (0x169, 1 << 25), (0x17a, 0), (0x17b, 0), (0x17e, 0), (0x182, 1 << 25),
+      ]
+      let entries = commands.filter { $0.0 >= property }.map { code, attributes -> [UInt8] in
+        var out: [UInt8] = []
+        tpmAppendBE(&out, UInt64(code | attributes), 4)
+        return out
+      }
+      return finishList(entries)
+    case 5:  // TPM_CAP_PCRS: one SHA-256 bank with PCRs 0...23.
+      var entry: [UInt8] = []
+      tpmAppendBE(&entry, 0x000b, 2)
+      entry.append(3)
+      entry.append(contentsOf: [0xff, 0xff, 0xff])
+      return finishList([entry])
+    case 6:  // TPM_CAP_TPM_PROPERTIES, fixed group.
+      let fixed: UInt32 = 0x100
+      let values: [(UInt32, UInt32)] = [
+        (fixed, 0x322e_3000), (fixed + 1, 0), (fixed + 2, 159),
+        (fixed + 3, 312), (fixed + 4, 2019), (fixed + 5, 0x5456_4d4d),
+        (fixed + 6, 0x5456_4d4d), (fixed + 7, 0), (fixed + 8, 0), (fixed + 9, 0),
+        (fixed + 10, 1), (fixed + 11, 1), (fixed + 12, 0),
+        (fixed + 13, UInt32(Self.nvBufferLimit)), (fixed + 14, 0), (fixed + 15, 0),
+        (fixed + 16, 1), (fixed + 17, 1), (fixed + 18, UInt32(Self.pcrCount)),
+        (fixed + 19, 3), (fixed + 20, 0), (fixed + 21, 8), (fixed + 22, 2048),
+        (fixed + 23, 0), (fixed + 24, 0), (fixed + 25, 0x000b), (fixed + 26, 0x0010),
+        (fixed + 27, 0), (fixed + 28, 0), (fixed + 29, 0),
+        (fixed + 30, UInt32(Self.commandLimit)), (fixed + 31, UInt32(Self.commandLimit)),
+        (fixed + 32, 32), (fixed + 33, 0), (fixed + 34, 0),
+        (fixed + 35, 0), (fixed + 36, 0), (fixed + 37, 0), (fixed + 38, 0),
+        (fixed + 39, 0), (fixed + 40, 0), (fixed + 41, 11), (fixed + 42, 11),
+        (fixed + 43, 0), (fixed + 44, UInt32(Self.nvBufferLimit)), (fixed + 45, 0),
+        (fixed + 46, 1024),
+      ]
+      let entries = values.filter { $0.0 >= property }.map {
+        capabilityEntry(property: $0.0, value: $0.1)
+      }
+      return finishList(entries)
+    default:
+      return Self.failure(Self.parameterError(Self.rcValue, 1))
+    }
+  }
+
+  private func nvPublic(_ command: [UInt8]) -> [UInt8] {
+    guard command.count == 14 else { return Self.failure(Self.parameterError(Self.rcSize, 1)) }
+    guard let raw = tpmBE(command, 10, 4), let index = nvIndex(raw) else {
+      return Self.failure(Self.parameterError(Self.rcHandle, 1))
+    }
+    var body: [UInt8] = []
+    let publicArea = index.publicArea()
+    tpmAppendBE(&body, UInt64(publicArea.count), 2)
+    body.append(contentsOf: publicArea)
+    body.append(contentsOf: index.name())
+    return Self.success(tag: 0x8001, body: body, sessions: false)
+  }
+
+  private mutating func nvRead(_ command: [UInt8]) -> [UInt8] {
+    guard command.count >= 23 else { return Self.failure(Self.rcInsufficient) }
+    guard let authHandle = tpmBE(command, 10, 4), let rawIndex = tpmBE(command, 14, 4),
+      let index = nvIndex(rawIndex)
+    else { return Self.failure(Self.parameterError(Self.rcHandle, 1)) }
+    if index.attributes & VirtualTPMNVIndex.readLocked != 0 { return Self.failure(Self.rcNVLocked) }
+    let session: VirtualTPMPasswordSession
+    switch Self.passwordSession(command, sizeAt: 18) {
+    case .failure(let code): return Self.failure(code)
+    case .success(let value): session = value
+    }
+    guard nvAuthorized(index, authHandle: authHandle, password: session.password, write: false)
+    else { return Self.failure(Self.rcNVAuthorization) }
+    guard session.end + 4 == command.count, let size = tpmBE(command, session.end, 2),
+      let offset = tpmBE(command, session.end + 2, 2), size != 0,
+      size <= UInt64(index.data.count), offset <= UInt64(index.data.count) - size
+    else { return Self.failure(Self.parameterError(Self.rcNVRange, 2)) }
+    var body: [UInt8] = []
+    tpmAppendBE(&body, size, 2)
+    body.append(contentsOf: index.data[Int(offset)..<Int(offset + size)])
+    return Self.success(tag: 0x8002, body: body, sessions: true)
+  }
+
+  private mutating func nvWrite(_ command: [UInt8]) -> [UInt8] {
+    guard command.count >= 23 else { return Self.failure(Self.rcInsufficient) }
+    guard let authHandle = tpmBE(command, 10, 4), let rawIndex = tpmBE(command, 14, 4),
+      var index = nvIndex(rawIndex)
+    else { return Self.failure(Self.parameterError(Self.rcHandle, 1)) }
+    if index.type == VirtualTPMNVIndex.counter || index.attributes & VirtualTPMNVIndex.writeLocked != 0
+    {
+      return Self.failure(Self.rcNVLocked)
+    }
+    let session: VirtualTPMPasswordSession
+    switch Self.passwordSession(command, sizeAt: 18) {
+    case .failure(let code): return Self.failure(code)
+    case .success(let value): session = value
+    }
+    guard nvAuthorized(index, authHandle: authHandle, password: session.password, write: true)
+    else { return Self.failure(Self.rcNVAuthorization) }
+    guard session.end + 4 <= command.count, let size = tpmBE(command, session.end, 2),
+      size != 0, size <= UInt64(Self.nvBufferLimit),
+      session.end + 2 + Int(size) + 2 == command.count,
+      let offset = tpmBE(command, session.end + 2 + Int(size), 2),
+      size <= UInt64(index.data.count), offset <= UInt64(index.data.count) - size
+    else { return Self.failure(Self.parameterError(Self.rcNVRange, 2)) }
+    if index.attributes & VirtualTPMNVIndex.writeAll != 0,
+      offset != 0 || Int(size) != index.data.count
+    {
+      return Self.failure(Self.parameterError(Self.rcValue, 2))
+    }
+    index.write(command[(session.end + 2)..<(session.end + 2 + Int(size))], at: Int(offset))
+    nv[index.index] = index
+    return Self.success(tag: 0x8002, body: [], sessions: true)
+  }
+
+  private mutating func nvIncrement(_ command: [UInt8]) -> [UInt8] {
+    guard command.count >= 18 else { return Self.failure(Self.rcInsufficient) }
+    guard let authHandle = tpmBE(command, 10, 4), let rawIndex = tpmBE(command, 14, 4),
+      var index = nvIndex(rawIndex)
+    else { return Self.failure(Self.parameterError(Self.rcHandle, 1)) }
+    if index.type != VirtualTPMNVIndex.counter || index.attributes & VirtualTPMNVIndex.writeLocked != 0
+    {
+      return Self.failure(Self.rcNVLocked)
+    }
+    let session: VirtualTPMPasswordSession
+    switch Self.passwordSession(command, sizeAt: 18) {
+    case .failure(let code): return Self.failure(code)
+    case .success(let value): session = value
+    }
+    guard session.end == command.count,
+      nvAuthorized(index, authHandle: authHandle, password: session.password, write: true)
+    else { return Self.failure(Self.rcNVAuthorization) }
+    index.increment()
+    nv[index.index] = index
+    return Self.success(tag: 0x8002, body: [], sessions: true)
+  }
+
+  /// Execute one complete TPM command buffer. The result is always one complete
+  /// response buffer; transport truncation is the FIFO layer's responsibility,
+  /// never silent partial execution.
+  public mutating func execute(_ command: [UInt8]) -> [UInt8] {
+    guard command.count >= 10, command.count <= Self.commandLimit else {
+      return Self.failure(Self.rcCommandSize)
+    }
+    guard let tag64 = tpmBE(command, 0, 2), tag64 == 0x8001 || tag64 == 0x8002 else {
+      return Self.failure(Self.rcBadTag)
+    }
+    let tag = UInt16(tag64)
+    guard tpmBE(command, 2, 4) == UInt64(command.count), let code64 = tpmBE(command, 6, 4) else {
+      return Self.failure(Self.rcCommandSize)
+    }
+    let code = UInt32(code64)
+    let sessions = tag == 0x8002
+    if code == 0x144 {  // TPM2_Startup
+      guard !sessions else { return Self.failure(Self.rcAuthContext) }
+      guard command.count == 12 else { return Self.failure(Self.rcCommandSize) }
+      if initialized { return Self.failure(Self.rcInitialize) }
+      guard let mode = tpmBE(command, 10, 2), mode == 0 || mode == 1 else {
+        return Self.failure(Self.parameterError(Self.rcValue, 1))
+      }
+      if mode == 0 {
+        pcrs = Self.initialPcrs()
+      } else {
+        guard let saved = savedPcrs else { return Self.failure(Self.rcNVUninitialized) }
+        pcrs = saved
+      }
+      initialized = true
+      tested = false
+      pcrUpdateCounter &+= 1
+      return Self.success(tag: tag, body: [], sessions: false)
+    }
+    guard initialized else { return Self.failure(Self.rcInitialize) }
+    switch code {
+    case 0x145:  // TPM2_Shutdown
+      guard !sessions else { return Self.failure(Self.rcAuthContext) }
+      guard command.count == 12, let mode = tpmBE(command, 10, 2), mode == 0 || mode == 1 else {
+        return Self.failure(Self.parameterError(Self.rcValue, 1))
+      }
+      savedPcrs = mode == 1 ? pcrs : nil
+      initialized = false
+      return Self.success(tag: tag, body: [], sessions: false)
+    case 0x143:  // TPM2_SelfTest; the fixed profile has no deferred test state.
+      guard !sessions else { return Self.failure(Self.rcAuthContext) }
+      guard command.count == 11, command[10] <= 1 else {
+        return Self.failure(Self.parameterError(Self.rcValue, 1))
+      }
+      tested = true
+      return Self.success(tag: tag, body: [], sessions: false)
+    case 0x182:
+      guard sessions else { return Self.failure(Self.rcAuthMissing) }
+      return extend(command)
+    case 0x17e:
+      guard !sessions else { return Self.failure(Self.rcAuthContext) }
+      return readPcrs(command)
+    case 0x17b:
+      guard !sessions else { return Self.failure(Self.rcAuthContext) }
+      return random(command)
+    case 0x17a:
+      guard !sessions else { return Self.failure(Self.rcAuthContext) }
+      return capability(command)
+    case 0x169:
+      guard !sessions else { return Self.failure(Self.rcAuthContext) }
+      return nvPublic(command)
+    case 0x14e:
+      guard sessions else { return Self.failure(Self.rcAuthMissing) }
+      return nvRead(command)
+    case 0x137:
+      guard sessions else { return Self.failure(Self.rcAuthMissing) }
+      return nvWrite(command)
+    case 0x134:
+      guard sessions else { return Self.failure(Self.rcAuthMissing) }
+      return nvIncrement(command)
+    default:
+      return Self.failure(Self.rcCommandCode)
+    }
+  }
+}
