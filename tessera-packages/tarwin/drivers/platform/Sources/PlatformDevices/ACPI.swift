@@ -37,11 +37,11 @@ func acpiIdentity(_ value: AMLValue) -> String? {
   }
 }
 
-/// The memory, port and interrupt resources of a resource template (the
-/// buffer `_CRS` returns). Returns nil when the template's structure is
-/// broken; descriptors of other kinds (DMA, GPIO I/O connections, SPI and
-/// UART connections, bus numbers) are skipped, and so is a connection whose
-/// controller name is not a namespace path.
+/// The memory, port, interrupt, GPIO and serial-bus resources of a resource
+/// template (the buffer `_CRS` returns). Returns nil when the template's
+/// structure is broken; descriptors of other kinds (DMA and bus numbers)
+/// are skipped, and so is a connection whose controller name is not a
+/// namespace path.
 public func acpiResources(_ template: [UInt8]) -> (resources: [PlatformResource], wake: Bool)? {
   var out: [PlatformResource] = []
   var wake = false
@@ -140,14 +140,26 @@ public func acpiResources(_ template: [UInt8]) -> (resources: [PlatformResource]
         let pins = at + Int(little(at + 14, 2)), name = at + Int(little(at + 17, 2))
         let vendor = at + Int(little(at + 19, 2))
         guard pins >= at + 23, pins <= name, name <= end, (name - pins) % 2 == 0 else { return nil }
-        if template[at + 4] == 0, let controller = source(name, vendor > name && vendor <= end ? vendor : end) {
-          if flags & 0x10 != 0 { wake = true }
-          for pin in stride(from: pins, to: name, by: 2) {
-            add(
-              .gpioInterrupt(
-                controller: controller, pin: UInt16(little(pin, 2)),
-                trigger: flags & 1 != 0 ? .edge : .level, activeLow: flags >> 1 & 3 == 1,
-                shared: flags & 0x08 != 0))
+        if let controller = source(name, vendor > name && vendor <= end ? vendor : end) {
+          switch template[at + 4] {
+          case 0:  // GpioInt
+            if flags & 0x10 != 0 { wake = true }
+            for pin in stride(from: pins, to: name, by: 2) {
+              add(
+                .gpioInterrupt(
+                  controller: controller, pin: UInt16(little(pin, 2)),
+                  trigger: flags & 1 != 0 ? .edge : .level, activeLow: flags >> 1 & 3 == 1,
+                  shared: flags & 0x08 != 0))
+            }
+          case 1:  // GpioIo; an empty pin table assigns nothing
+            let restriction = flags & 3
+            for pin in stride(from: pins, to: name, by: 2) {
+              add(
+                .gpioLine(
+                  controller: controller, pin: UInt16(little(pin, 2)),
+                  input: restriction != 2, output: restriction != 1))
+            }
+          default: break
           }
         }
       case 0x8e:
