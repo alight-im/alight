@@ -566,4 +566,45 @@ final class ImageInstanceAttachmentOwnershipTests: XCTestCase {
     XCTAssertFalse(imagePageInMemoryOwnership(
       frame: frame, witnessScratch: witnessAtNodes, nodes: UnsafeBufferPointer(nodes)))
   }
+
+  // Loader-write staging and the page-in frame are outputs. Neither may
+  // overlap the immutable image, the protection plan read across sealing
+  // and rollback, or each other.
+  func testLoadMemoryOwnershipRejectsEveryWritableOverlap() throws {
+    let backing = UnsafeMutableRawBufferPointer.allocate(byteCount: 1024, alignment: 16)
+    backing.initializeMemory(as: UInt8.self, repeating: 0)
+    defer { backing.deallocate() }
+    func raw(_ offset: Int, _ count: Int) -> UnsafeRawBufferPointer {
+      UnsafeRawBufferPointer(start: backing.baseAddress! + offset, count: count)
+    }
+    func mutableRaw(_ offset: Int, _ count: Int) -> UnsafeMutableRawBufferPointer {
+      UnsafeMutableRawBufferPointer(start: backing.baseAddress! + offset, count: count)
+    }
+    func typed(_ offset: Int, _ count: Int) -> UnsafeMutableBufferPointer<UInt8> {
+      UnsafeMutableBufferPointer(
+        start: (backing.baseAddress! + offset).assumingMemoryBound(to: UInt8.self), count: count)
+    }
+    let file = raw(0, 256)
+    let staging = mutableRaw(256, 128)
+    let frame = typed(512, 128)
+    let planStorage = typed(768, 128)
+    let protections = UnsafeBufferPointer(planStorage)
+
+    XCTAssertTrue(imageProcessLoadMemoryOwnership(
+      file: file, protections: protections, staging: staging, frame: frame))
+    XCTAssertTrue(imageDataWriteMemoryOwnership(file: file, staging: staging))
+
+    let stagingOverFile = mutableRaw(128, 128)
+    XCTAssertFalse(imageDataWriteMemoryOwnership(file: file, staging: stagingOverFile))
+    XCTAssertFalse(imageProcessLoadMemoryOwnership(
+      file: file, protections: protections, staging: stagingOverFile, frame: frame))
+    XCTAssertFalse(imageProcessLoadMemoryOwnership(
+      file: file, protections: protections, staging: mutableRaw(704, 128), frame: frame))
+    XCTAssertFalse(imageProcessLoadMemoryOwnership(
+      file: file, protections: protections, staging: staging, frame: typed(128, 64)))
+    XCTAssertFalse(imageProcessLoadMemoryOwnership(
+      file: file, protections: protections, staging: staging, frame: typed(832, 64)))
+    XCTAssertFalse(imageProcessLoadMemoryOwnership(
+      file: file, protections: protections, staging: staging, frame: typed(320, 64)))
+  }
 }
