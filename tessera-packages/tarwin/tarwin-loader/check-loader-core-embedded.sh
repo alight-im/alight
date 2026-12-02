@@ -5,7 +5,8 @@
 # destination overlap analysis, RELR and authenticated relocations, import and
 # runtime slots, dispatch selection, static TLS offsets, CPU feature bytes,
 # segment staging, placement/TLS reservations, page sharing and protection
-# plans, and the fixed per-train sharing-cache index. It is not a
+# plans, the fixed per-train sharing-cache index, and the BLAKE3 page-in
+# integrity state used before executable publication. It is not a
 # linked-kernel proof; it is the targeted proof that these load-time decisions
 # have no implicit allocation or host-runtime dependency.
 set -eu
@@ -31,6 +32,13 @@ for target in aarch64-none-none-elf x86_64-unknown-none-elf riscv64-none-none-ea
         -c \
         "$root/Sources/TarwinLoader/Image.swift" \
         "$root/Sources/TarwinLoader/Blake3.swift" \
+        "$root/Sources/TarwinLoader/PageIntegrity.swift" \
+        "$root/Sources/TarwinLoader/PinnedPage.swift" \
+        "$root/Sources/TarwinLoader/ImageDigest.swift" \
+        "$root/Sources/TarwinLoader/HybridEnvelopeLayout.swift" \
+        "$root/Sources/TarwinLoader/NativePageIndex.swift" \
+        "$root/Sources/TarwinLoader/NativeExecutableSegment.swift" \
+        "$root/Sources/TarwinLoader/NativeCodeFaultState.swift" \
         "$root/Sources/TarwinLoader/AuthenticatedRelocations.swift" \
         "$root/Sources/TarwinLoader/ELF64.swift" \
         "$root/Sources/TarwinLoader/ELFSections.swift" \
