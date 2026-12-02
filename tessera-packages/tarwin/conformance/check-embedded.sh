@@ -34,10 +34,10 @@ for target in aarch64-none-none-elf x86_64-unknown-none-elf riscv64-none-none-ea
     dir="$out/$target"
     targetfailures=
     mkdir "$dir"
-    # RawLayout and the Builtin module are what the kernel packages already
-    # require in their SwiftPM manifests; the freestanding compile must use the
+    # RawLayout, Volatile and the Builtin module are what the kernel packages
+    # already require in their SwiftPM manifests; the freestanding compile must use the
     # same feature gates or it measures a different language than the host build.
-    set -- -target "$target" -wmo -O -no-allocations -parse-as-library -enable-experimental-feature Embedded -enable-experimental-feature Extern -enable-experimental-feature RawLayout -enable-builtin-module
+    set -- -target "$target" -wmo -O -no-allocations -parse-as-library -enable-experimental-feature Embedded -enable-experimental-feature Extern -enable-experimental-feature RawLayout -enable-experimental-feature Volatile -enable-builtin-module
     case $target in
         aarch64-*) archpath=tarwin-arch-aarch64/Sources/TarwinArchAarch64 ;;
         x86_64-*) archpath=tarwin-arch-x64/Sources/TarwinArchX64 ;;
@@ -58,15 +58,23 @@ for target in aarch64-none-none-elf x86_64-unknown-none-elf riscv64-none-none-ea
     for path in \
         kcore/Sources/KCore $archpath \
         tarwin-time/Sources/TarwinTime tarwin-sched/Sources/TarwinSched \
-        tarwin-object/Sources/TarwinObject tarwin-sync/Sources/TarwinSync \
-        tarwin-sync/Sources/TarwinSyncObjects tarwin-mm/Sources/TarwinMM \
+        tarwin-object/Sources/TarwinObject tarwin-syscall/providers/Sources/TarwinObjectCalls \
+        tarwin-sync/Sources/TarwinSync tarwin-sync/Sources/TarwinSyncObjects \
+        tarwin-syscall/providers/Sources/TarwinSyncCalls \
+        tarwin-syscall/providers/Sources/TarwinKernelCalls tarwin-mm/Sources/TarwinMM \
         tarwin-boot/Sources/TarwinBoot ../tessera/build/tarwin/Sources/TarwinBootstrap \
         tarwin-security/Sources/TarwinSecurity tarwin-loader/Sources/TarwinLoader \
+        tarwin-security/random/Sources/TarwinRandomCore \
+        tarwin-security/random/Sources/TarwinKernelRandom \
+        tarwin-security/random/Sources/TarwinProcessKeys \
+        tarwin-security/random/Sources/TarwinRandomCalls \
         tarwin-task/Sources/TarwinTaskCore \
         tarwin-ipc/Sources/TarwinIPC tarwin-ipc/Sources/TarwinIPCChannels \
+        tarwin-syscall/channel-calls/Sources/TarwinChannelCalls \
         tarwin-ipc/Sources/TarwinIPCObservers \
         tarwin-hv/Sources/TarwinHV tarwin-hv/Sources/TarwinHVCalls \
-        tarwin-probe/Sources/TarwinProbe tarwin-trace/Sources/TarwinTrace \
+        tarwin-probe/Sources/TarwinProbe tarwin-probe/Sources/TarwinProbeSecurity \
+        tarwin-trace/Sources/TarwinTrace \
         tarwin-trace/debug-image/Sources/TarwinDebugImage \
         tarwin-device/Sources/TarwinIoCompletion tarwin-device/Sources/TarwinDevice \
         tarwin-block/Sources/TarwinBlockWire tarwin-block/Sources/TarwinBlock \
