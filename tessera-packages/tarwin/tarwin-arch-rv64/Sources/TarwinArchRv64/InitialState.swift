@@ -33,14 +33,15 @@ public struct RvInitialState {
   }
 
   /// Supply the verified process entry/RX, installed bootstrap channel name,
-  /// initialized TCB, committed usable stack and validated initial user SSP
-  /// from the same process under exclusive map ownership.  This checks
-  /// descriptors and minimum guard shape, not signatures, handle rights, TCB
-  /// contents or the separate shadow-stack publication proof.
+  /// initialized TCB, committed usable stack and the validated shadow-stack
+  /// proof of the same process under exclusive map ownership. This checks
+  /// descriptors, minimum guard shape and proof binding, not signatures,
+  /// handle rights, TCB contents or shadow-memory publication.
   @_semantics("tarwin.context.any")
   public init?(
     tables: borrowing RvUserTranslation, entry: UInt64, imageRX: Range<UInt64>,
-    bootstrapChannel: UInt64, stack: Range<UInt64>, tcb: UInt64, userSSP: UInt64
+    bootstrapChannel: UInt64, stack: Range<UInt64>, tcb: UInt64,
+    controlStack: RvInitialControlStack
   ) {
     let page: UInt64 = 4096, guardBytes: UInt64 = 65536
     let ordinary: UInt64 = 1 << 32
@@ -55,7 +56,9 @@ public struct RvInitialState {
       lowUser(tcb), tcb & 63 == 0, tcb <= limit - 64,
       tcb + 64 <= stack.lowerBound - guardBytes || tcb >= stack.upperBound,
       Self.writableDataLeaf(tables.leaf(tcb & ~(page - 1))),
-      lowUser(userSSP), userSSP & 7 == 0
+      controlStack.root == tables.physicalRoot,
+      controlStack.threadStackBytes == stack.upperBound - stack.lowerBound,
+      controlStack.pointer == controlStack.shadow.upperBound
     else { return nil }
     var guardVA = stack.lowerBound - guardBytes
     while guardVA < stack.lowerBound {
@@ -68,7 +71,7 @@ public struct RvInitialState {
       va += page
     }
     sepc = entry
-    self.userSSP = userSSP
+    userSSP = controlStack.pointer
     gpr[1] = stack.upperBound  // x2/sp in the x1-based frame array.
     gpr[3] = tcb  // x4/tp.
     gpr[9] = bootstrapChannel  // x10/a0 is the native first argument.
