@@ -289,6 +289,13 @@ public final class NetWorker {
     return true
   }
 
+  /// §15.2 family the endpoint was created with. Accepted children inherit
+  /// their listener's family even when their wire peer is merely evidence of
+  /// that family's address shape; family is object identity, not inference.
+  public func endpointFamily(_ koid: UInt64) -> UInt32? {
+    endpointMeta[koid]?.family
+  }
+
   /// §15.2 protocol the endpoint was created with — bind branches on it.
   public func endpointProtocol(_ koid: UInt64) -> UInt32? {
     endpointMeta[koid]?.proto
@@ -690,6 +697,17 @@ public final class NetWorker {
       || address[0] == 0xff  // ff00::/8 multicast
   }
 
+  /// Byte width of addresses valid for one endpoint's creation family.
+  /// Endpoint objects are family-bound by §15.1: an IPv4 object never
+  /// becomes an IPv6 transport through a differently shaped bind or
+  /// connect, and the reverse is equally true. Dual-stack is the one
+  /// architected exception; it remains unavailable rather than silently
+  /// widening every IPv6 endpoint.
+  private func endpointAddressWidth(_ koid: UInt64) -> Int? {
+    guard let family = endpointMeta[koid]?.family else { return nil }
+    return family == 1 ? 16 : 4
+  }
+
   /// endpointBind: fix the local tuple on an unbound endpoint. Rechecks
   /// entitlement locality because locality is a property of the tuple,
   /// not the object (WORKER.md §3.1). Entitlement bits are the caller's
@@ -702,7 +720,7 @@ public final class NetWorker {
     guard case .unbound? = endpoints[koid] else {
       return endpoints[koid] == nil ? .unknownEndpoint : .wrongState
     }
-    guard local.count == 4 || local.count == 16 else { return .invalidTuple }
+    guard let width = endpointAddressWidth(koid), local.count == width else { return .invalidTuple }
     // network.client/server holders bind anything; network.local-only
     // endpoints bind only link-local or multicast tuples.
     let unrestricted = entitlements & Self.networkClient != 0
@@ -826,6 +844,7 @@ public final class NetWorker {
     guard case .unbound? = endpoints[koid] else {
       return endpoints[koid] == nil ? .unknownEndpoint : .wrongState
     }
+    guard let width = endpointAddressWidth(koid), local.count == width else { return .invalidTuple }
     if let bound = boundTuples[koid], bound.local != local || bound.port != port {
       return .invalidTuple
     }
@@ -913,6 +932,9 @@ public final class NetWorker {
     else { return .failure(.denied) }
     guard case .unbound? = endpoints[koid] else {
       return endpoints[koid] == nil ? .failure(.unknownEndpoint) : .failure(.wrongState)
+    }
+    guard let width = endpointAddressWidth(koid), remote.count == width else {
+      return .failure(.invalidTuple)
     }
     guard let local = wireSource(bound: boundTuples[koid]?.local, remote: remote, at: now)
     else { return .failure(.invalidTuple) }
@@ -1536,11 +1558,12 @@ public final class NetWorker {
     guard case .unbound? = endpoints[koid] else {
       return endpoints[koid] == nil ? .unknownEndpoint : .wrongState
     }
+    guard let width = endpointAddressWidth(koid), local.count == width else { return .invalidTuple }
     let unrestricted = entitlements & Self.networkClient != 0
       || entitlements & Self.networkServer != 0
     guard unrestricted || Self.isLocalOnlyTuple(local) else { return .denied }
     guard !portConflict(koid, local: local, port: port) else { return .addressInUse }
-    let family: IpFamily = local.count == 16 ? .v6 : .v4
+    let family: IpFamily = width == 16 ? .v6 : .v4
     var binding = UdpEndpoint(process: process, family: family, port: port, limit: packets)
     binding.local = local
     guard

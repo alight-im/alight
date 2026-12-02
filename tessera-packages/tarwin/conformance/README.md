@@ -2,7 +2,7 @@
 
 This is a host-side Swift lab controller and evidence checker. It does not emulate a kernel, benchmark a Mac as if it were a reference machine, or turn unit tests into acceptance evidence.
 
-`sh conformance/check-guest-entry.sh` separately runs the [three-ISA QEMU protection and debug-guest boots, Arm/RV IRQ and timer checks, and Bochs VMX/EPT](../tarwin-hv/tests/StageTwoHarness/README.md). It does not invoke the lab adapter or emit acceptance receipts.
+`sh conformance/check-guest-entry.sh` separately runs the [three-ISA QEMU protection and debug-guest boots, the implemented IRQ and timer checks, and Bochs VMX/EPT](../tarwin-hv/tests/StageTwoHarness/README.md). It does not invoke the lab adapter or emit acceptance receipts.
 
 ```sh
 swift test --package-path conformance --filter AcceptanceTests
@@ -72,7 +72,7 @@ swift run --package-path conformance tarwin-host-suites /path/to/tarwin /new/out
 swift run --package-path conformance tarwin-host-suites /path/to/tarwin /new/output-dir --all
 ```
 
-`--list` emits the machine-readable wiring: suite, entry, execution kind (`swift-test` or `script`), package or script area, SwiftPM filter or script name, related acceptance-catalog keys and host requirements. The runner executes entries sequentially, never in parallel, through `nice -n 10`. Swift entries run as `swift test -j 2 --filter <target>` in each owning package's normal SwiftPM build directory; script entries run the checked-in integration diagnostics through `sh` without a fixed host path. Each child is in its own process group, so a timeout terminates SwiftPM, compiler, shell, emulator and test descendants together. It treats a missing package, script, tool, host requirement, matching test, skipped test, silent script or filter as `not-verified`; a zero-test filter can never pass. Metal entries require a runtime Metal device, not just a macOS SDK, and QEMU integration entries require all three system emulators. `host-suites.tsv` records execution kind, status, reason, exit code, duration, log path, requirements and traceability keys. `TARWIN_HOST_SUITE_TIMEOUT_SECONDS` changes the 30-minute per-entry timeout.
+`--list` emits the machine-readable wiring: suite, entry, execution kind (`swift-test` or `script`), package or script area, SwiftPM filter or script name, related acceptance-catalog keys and host requirements. The runner executes entries sequentially, never in parallel, through `nice -n 10`. Swift entries run as `swift test -j 2 --filter <target>` in each owning package's normal SwiftPM build directory; script entries run the checked-in integration diagnostics and the three-target freestanding compile gate through `sh` without a fixed host path. Each child is in its own process group, so a timeout terminates SwiftPM, compiler, shell, emulator and test descendants together. It treats a missing package, script, tool, host requirement, matching test, skipped test, silent script or filter as `not-verified`; a zero-test filter can never pass. Metal entries require a runtime Metal device, not just a macOS SDK, and QEMU integration entries require all three system emulators. `host-suites.tsv` records execution kind, status, reason, exit code, duration, log path, requirements and traceability keys. `TARWIN_HOST_SUITE_TIMEOUT_SECONDS` changes the 30-minute per-entry timeout.
 
 These passes are development evidence only. SwiftPM entries do not execute a kernel on aarch64, x64 or rv64; QEMU script entries execute only their freestanding diagnostics, not a signed production kernel. Neither satisfies `--qemu-suites` or becomes §34 acceptance or §34.2 performance evidence. Acceptance still requires the on-target adapters and archives above.
 
@@ -115,8 +115,8 @@ emulators from `PATH` (`SWIFT_TOOLCHAIN` may name the toolchain directory; a
 named but incomplete toolchain blocks the run rather than falling back to a
 different compiler), then sequentially executes the existing freestanding
 stage-two, debug-kernel
-allocator/scheduler/console, available IRQ/timer, and intact/payload-fault
-read-only TRFS storage diagnostics for aarch64, x64 and rv64 under `nice -n 10`. It writes `matrix.tsv` with one machine-readable row per
+allocator/scheduler/console, IRQ/timer, and intact/payload-fault
+read-only TRFS storage diagnostics for aarch64, x64 and rv64 under `nice -n 10`. A diagnostic whose freestanding harness is not yet implemented remains a planned `not-verified` row rather than disappearing from the matrix. It writes `matrix.tsv` with one machine-readable row per
 development case, preserves UART and runner logs, never runs matrix rows in
 parallel on shared build machines, and exits nonzero with `not-verified` rows
 when an emulator, shell, priority tool or diagnostic is absent. Each diagnostic runs in its own process group so timeout termination reaches both the monitor shell and its emulator. Each emulator run has a 600-second

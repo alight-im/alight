@@ -8,10 +8,22 @@ set -u
 root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 out=$(mktemp -d)
 trap 'rm -rf "$out"' EXIT
-compiler=${SWIFTC:-swiftc}
+compiler=${SWIFTC:-}
+if [ -n "$compiler" ]; then
+    case $compiler in
+        */*) [ -x "$compiler" ] || compiler= ;;
+        *) compiler=$(command -v -- "$compiler" 2>/dev/null || true) ;;
+    esac
+else
+    compiler=$(command -v swiftc 2>/dev/null || true)
+fi
 nicecmd=$(command -v nice 2>/dev/null || true)
 if [ -z "$nicecmd" ]; then
     echo "nice is required for shared build machines" >&2
+    exit 2
+fi
+if [ -z "$compiler" ]; then
+    echo "swiftc is required for the freestanding compile gate" >&2
     exit 2
 fi
 compile() {
