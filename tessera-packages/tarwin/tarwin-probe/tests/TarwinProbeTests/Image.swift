@@ -3,7 +3,7 @@ import Testing
 
 @testable import TarwinProbe
 
-private func probeHardening(for architecture: ProbeArchitecture) -> UInt64 {
+func probeHardening(for architecture: ProbeArchitecture) -> UInt64 {
   ProbeHardeningPolicy.minimumWord(for: architecture)
 }
 
@@ -34,7 +34,7 @@ private func section(
   put64(&bytes, at + 48, alignment)
 }
 
-private func makeProbeELF(architecture: ProbeArchitecture = .aarch64) -> [UInt8] {
+func makeProbeELF(architecture: ProbeArchitecture = .aarch64) -> [UInt8] {
   var bytes = [UInt8](repeating: 0, count: 0x1158)
   bytes[0] = 0x7f
   bytes[1] = 69
@@ -250,7 +250,7 @@ private func parse(_ bytes: [UInt8], architecture: ProbeArchitecture = .aarch64)
   let bytes = makeProbeELF()
   var attachment = ProbeAttachment()
   var verifies = 0
-  let attached = attachSignedProbeImage(
+  let attached = attachSignedProbeImageAfterAuthority(
     TarwinCall.probeAttach, &attachment, true,
     module: 8, hookToken: 44, hook: .tracepoint,
     imageLength: UInt64(bytes.count), imageRead: { bytes[Int($0)] },
@@ -271,7 +271,7 @@ private func parse(_ bytes: [UInt8], architecture: ProbeArchitecture = .aarch64)
   malformed[9] = 1
   var rejected = ProbeAttachment()
   verifies = 0
-  let malformedAttached = attachSignedProbeImage(
+  let malformedAttached = attachSignedProbeImageAfterAuthority(
     TarwinCall.probeAttach, &rejected, true,
     module: 8, hookToken: 44, hook: .tracepoint,
     imageLength: UInt64(malformed.count), imageRead: { malformed[Int($0)] },
@@ -290,7 +290,7 @@ private func parse(_ bytes: [UInt8], architecture: ProbeArchitecture = .aarch64)
   var wrongManifest = bytes
   wrongManifest[0x1010 + 20] = 0
   verifies = 0
-  let wrongAttached = attachSignedProbeImage(
+  let wrongAttached = attachSignedProbeImageAfterAuthority(
     TarwinCall.probeAttach, &rejected, true,
     module: 8, hookToken: 44, hook: .tracepoint,
     imageLength: UInt64(wrongManifest.count), imageRead: { wrongManifest[Int($0)] },

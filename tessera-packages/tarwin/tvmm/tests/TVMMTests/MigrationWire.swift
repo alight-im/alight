@@ -253,6 +253,82 @@ private func migrationPage(_ page: UInt64) -> [UInt8] {
   #expect(!stopped)
 }
 
+@Test func emitMigrationMemoryFramesCoversCleanPagesAndCompletesMigration() throws {
+  let pagesInLargestFrame = Int(MigrationWireLimit.bytes >> 12)
+  let pageCount = pagesInLargestFrame + 2
+  var emitted: [MigrationFrame] = []
+  var writeCount = 0
+  var memory = [UInt8](repeating: 0, count: pageCount * 4096)
+  var receiver = try #require(
+    MigrationMemoryReceiver(epoch: 6, memoryBytes: UInt64(pageCount * 4096), pageShift: 12))
+
+  let emittedImage = emitMigrationMemoryFrames(
+    epoch: 6, firstSequence: 0, firstPage: 0, pageCount: UInt64(pageCount), pageShift: 12,
+    read: { page in migrationPage(page) },
+    emit: { frame, wire in
+      #expect(encodeMigrationFrame(frame) == wire)
+      emitted.append(frame)
+      return true
+    })
+  #expect(emittedImage)
+  #expect(emitted.count == 2)
+  guard case .memory(let firstRun, _) = emitted[0].content,
+    case .memory(let lastRun, _) = emitted[1].content
+  else {
+    Issue.record("complete image did not consist of memory frames")
+    return
+  }
+  #expect(firstRun.pageCount == UInt32(pagesInLargestFrame))
+  #expect(lastRun.firstPage == UInt64(pagesInLargestFrame) && lastRun.pageCount == 2)
+
+  for frame in emitted {
+    let accepted = receiver.accept(frame) { offset, bytes in
+      writeCount += 1
+      guard offset <= UInt64(memory.count), bytes.count <= memory.count - Int(offset) else {
+        return false
+      }
+      memory.replaceSubrange(Int(offset)..<(Int(offset) + bytes.count), with: bytes)
+      return true
+    }
+    #expect(accepted)
+  }
+  #expect(writeCount == emitted.count)
+  #expect(memory[0] == 0 && memory[4096] == 1)
+  #expect(memory[(pageCount - 1) * 4096] == UInt8(truncatingIfNeeded: pageCount - 1))
+
+  let finishAccepted = receiver.accept(
+    MigrationFrame(epoch: 6, sequence: UInt64(emitted.count), pageShift: 12, content: .finish))
+  { _, _ in true }
+  #expect(finishAccepted)
+  #expect(receiver.finished)
+}
+
+@Test func emitMigrationMemoryFramesRejectsInvalidGeometryBeforeEmission() {
+  var emissions = 0
+  let emit: (MigrationFrame, [UInt8]) -> Bool = { _, _ in
+    emissions += 1
+    return true
+  }
+  let read: (UInt64) -> [UInt8]? = { migrationPage($0) }
+  #expect(
+    !emitMigrationMemoryFrames(
+      epoch: 1, firstSequence: 0, firstPage: 0, pageCount: 0, pageShift: 12,
+      read: read, emit: emit))
+  #expect(
+    !emitMigrationMemoryFrames(
+      epoch: 1, firstSequence: 0, firstPage: 0, pageCount: 1, pageShift: 13,
+      read: read, emit: emit))
+  #expect(
+    !emitMigrationMemoryFrames(
+      epoch: 1, firstSequence: 0, firstPage: UInt64.max - 2, pageCount: 4, pageShift: 12,
+      read: read, emit: emit))
+  #expect(
+    !emitMigrationMemoryFrames(
+      epoch: 1, firstSequence: 0, firstPage: 0, pageCount: 1, pageShift: 12,
+      read: { _ in [0] }, emit: emit))
+  #expect(emissions == 0)
+}
+
 private func migrationNanoseconds() -> UInt64 {
   var time = timespec()
   clock_gettime(CLOCK_MONOTONIC, &time)

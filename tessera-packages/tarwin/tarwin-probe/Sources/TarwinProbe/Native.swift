@@ -2,7 +2,7 @@ import TarwinSyscall
 
 // User arguments have been copied, and resource/hook tokens resolved by kernel
 // authority. Authentication must inspect exactly the immutable object it pins.
-public func attachProbe(
+func attachProbe(
   _ call: UInt64, _ attachment: inout ProbeAttachment, _ resource: Bool,
   _ request: ProbeAttachmentRequest,
   _ declaredMap: (UInt64) -> ProbeMapShape?,
@@ -25,7 +25,7 @@ public func attachProbe(
 /// provenance, revocation, immutable ELF layout, native entry,
 /// relocation/hardening and that exact manifest section. This function
 /// performs every manifest fact comparison before asking for that pin.
-public func attachSignedProbe(
+func attachSignedProbe(
   _ call: UInt64, _ attachment: inout ProbeAttachment, _ resource: Bool,
   module: UInt64, hookToken: UInt64, hook: ProbeHook,
   manifestLength: UInt64, manifestRead: (UInt64) -> UInt8,
@@ -53,14 +53,14 @@ public func attachSignedProbe(
 }
 
 /// Native attach entry for the complete pinned ELF image. This is the kernel
-/// composition boundary preferred over `attachSignedProbe`: the image parser
-/// itself proves that the target machine, dynamic-linker exclusions, W^X
+/// Internal attach implementation after resource authority has been resolved.
+/// The image parser itself proves that the target machine, dynamic-linker exclusions, W^X
 /// memory flags, executable entry and exactly one immutable `.tarwin.probe`
 /// section hold in the same bytes whose manifest is then compared. No mutable
 /// section offset, length or byte copy is accepted from the caller.
 /// `verifyAndPin` remains responsible for the cryptographic device-key probe
 /// role, this-device provenance, revocation, relocation and the final native pin.
-public func attachSignedProbeImage(
+func attachSignedProbeImageAfterAuthority(
   _ call: UInt64, _ attachment: inout ProbeAttachment, _ resource: Bool,
   module: UInt64, hookToken: UInt64, hook: ProbeHook,
   imageLength: UInt64, imageRead: (UInt64) -> UInt8,

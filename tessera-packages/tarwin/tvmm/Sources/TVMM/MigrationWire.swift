@@ -313,6 +313,52 @@ public func emitMigrationDirtyFrames(
   return true
 }
 
+/// Emit a complete contiguous guest-memory image, independent of the dirty
+/// bitmap. This is the initial precopy image and the stop-and-copy fallback:
+/// clean pages must reach the destination even though they never appear in a
+/// dirty log. `firstSequence` is zero for a new epoch or exactly the
+/// receiver's acknowledged next position after reconnection. Returning false
+/// means the current run was not emitted; frames already accepted by the
+/// stream remain valid migration records. Like dirty emission, runs are split
+/// only at the transport payload bound and no run list or migration-history
+/// collection is materialized.
+public func emitMigrationMemoryFrames(
+  epoch: UInt64,
+  firstSequence: UInt64,
+  firstPage: UInt64,
+  pageCount: UInt64,
+  pageShift: UInt8,
+  read: (UInt64) -> [UInt8]?,
+  emit: (MigrationFrame, [UInt8]) -> Bool
+) -> Bool {
+  guard migrationShiftValid(pageShift), pageCount != 0, firstSequence != .max,
+    firstPage <= UInt64.max - (pageCount - 1)
+  else { return false }
+  var sequence = firstSequence
+  var copiedPages: UInt64 = 0
+  let pageSize = Int(migrationPageSize(pageShift))
+  let maximumPages = migrationMaximumPages(pageShift)
+  while copiedPages < pageCount {
+    let batch = min(maximumPages, pageCount - copiedPages)
+    guard batch <= UInt64(UInt32.max),
+      let run = MigrationMemoryRun(firstPage: firstPage + copiedPages, pageCount: UInt32(batch))
+    else { return false }
+    var payload: [UInt8] = []
+    payload.reserveCapacity(Int(batch) * pageSize)
+    for index in 0..<batch {
+      guard let page = read(run.firstPage + index), page.count == pageSize else { return false }
+      payload.append(contentsOf: page)
+    }
+    let frame = MigrationFrame(
+      epoch: epoch, sequence: sequence, pageShift: pageShift, content: .memory(run, payload))
+    guard let encoded = encodeMigrationFrame(frame), emit(frame, encoded) else { return false }
+    guard sequence != .max else { return false }
+    sequence += 1
+    copiedPages += batch
+  }
+  return true
+}
+
 /// The receiving half of the migration memory stream. Validation of the whole
 /// frame happens before its single contiguous write callback. A false write
 /// answer is therefore required to be definite pre-write backpressure; the
