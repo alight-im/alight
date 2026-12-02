@@ -20,10 +20,10 @@ final class TvGpuTransportTests: XCTestCase {
     }
     memory(commandBytes) { commandMemory in
       memory(receiptBytes) { receiptMemory in
-        guard let guest = TvGpuGuestEndpoint.initialize(
+        guard var guest = TvGpuGuestEndpoint.initialize(
           commandMemory: commandMemory, receiptMemory: receiptMemory,
           commandCapacity: 64, receiptCapacity: 64),
-          let device = TvGpuDeviceEndpoint(
+          var device = TvGpuDeviceEndpoint(
             openingCommandMemory: commandMemory, receiptMemory: receiptMemory,
             commandCapacity: 64, receiptCapacity: 64)
         else {
@@ -82,10 +82,10 @@ final class TvGpuTransportTests: XCTestCase {
           commandMemory: commandMemory, receiptMemory: receiptMemory,
           commandCapacity: 64, receiptCapacity: 32)
         { XCTFail("undersized Ember receipt capacity accepted") }
-        guard let device = TvGpuDeviceEndpoint.initialize(
+        guard var device = TvGpuDeviceEndpoint.initialize(
           commandMemory: commandMemory, receiptMemory: receiptMemory,
           commandCapacity: 64, receiptCapacity: 64),
-          let guest = TvGpuGuestEndpoint(
+          var guest = TvGpuGuestEndpoint(
             openingCommandMemory: commandMemory, receiptMemory: receiptMemory,
             commandCapacity: 64, receiptCapacity: 64)
         else {

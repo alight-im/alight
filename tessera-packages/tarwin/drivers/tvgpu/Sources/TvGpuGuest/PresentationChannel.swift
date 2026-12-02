@@ -12,7 +12,7 @@ public enum TvGpuCompletionPoll: Equatable {
 /// published and keeps submission and completion polling allocation-free.
 public struct TvGpuPresentationChannel: ~Copyable {
   private var lane: MetalPresentationLane
-  private let endpoint: TvGpuGuestEndpoint
+  private var endpoint: TvGpuGuestEndpoint
   private let commandScratch: UnsafeMutableRawBufferPointer
   private let receiptScratch: UnsafeMutableRawBufferPointer
 

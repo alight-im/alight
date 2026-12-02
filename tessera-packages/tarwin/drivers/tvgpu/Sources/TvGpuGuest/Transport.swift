@@ -66,8 +66,8 @@ private enum TvGpuTransportMemory {
 /// producer and the only receipt consumer. Doorbell and interrupt generation
 /// remain properties of the device binding that owns the shared memory.
 public struct TvGpuGuestEndpoint: ~Copyable {
-  private let commands: TvGpuSpscRing
-  private let receipts: TvGpuSpscRing
+  private var commands: TvGpuSpscRing
+  private var receipts: TvGpuSpscRing
 
   public static func initialize(
     commandMemory: UnsafeMutableRawBufferPointer,
@@ -82,10 +82,10 @@ public struct TvGpuGuestEndpoint: ~Copyable {
         commandCapacity: commandCapacity, receiptCapacity: receiptCapacity),
       let commands = TvGpuSpscRing.initialize(
         memory: commandMemory, capacity: commandCapacity,
-        slotBytes: TvGpuTransportLayout.commandSlotBytes),
+        slotBytes: TvGpuTransportLayout.commandSlotBytes, role: .producer),
       let receipts = TvGpuSpscRing.initialize(
         memory: receiptMemory, capacity: receiptCapacity,
-        slotBytes: TvGpuTransportLayout.receiptSlotBytes)
+        slotBytes: TvGpuTransportLayout.receiptSlotBytes, role: .consumer)
     else { return nil }
     return Self(commands: commands, receipts: receipts)
   }
@@ -103,10 +103,10 @@ public struct TvGpuGuestEndpoint: ~Copyable {
         commandCapacity: commandCapacity, receiptCapacity: receiptCapacity),
       let commands = TvGpuSpscRing(
         opening: commandMemory, capacity: commandCapacity,
-        slotBytes: TvGpuTransportLayout.commandSlotBytes),
+        slotBytes: TvGpuTransportLayout.commandSlotBytes, role: .producer),
       let receipts = TvGpuSpscRing(
         opening: receiptMemory, capacity: receiptCapacity,
-        slotBytes: TvGpuTransportLayout.receiptSlotBytes)
+        slotBytes: TvGpuTransportLayout.receiptSlotBytes, role: .consumer)
     else { return nil }
     self.init(commands: commands, receipts: receipts)
   }
@@ -120,14 +120,14 @@ public struct TvGpuGuestEndpoint: ~Copyable {
   /// `.full` is definite non-submission; `.malformed` or `.violation` did not
   /// publish the command either, but makes this binding unusable and must
   /// quarantine the lane rather than being retried as ordinary fullness.
-  public func submitCommand(_ bytes: UnsafeRawBufferPointer) -> TvGpuRingWrite {
+  public mutating func submitCommand(_ bytes: UnsafeRawBufferPointer) -> TvGpuRingWrite {
     commands.write(bytes)
   }
 
   /// Copy out one 64-byte completion slot. `.empty` means none was
   /// published; `.violation` is transport corruption. The 32-byte payload and
   /// reserved zero padding are validated only after this private copy.
-  public func pollReceipt(into bytes: UnsafeMutableRawBufferPointer) -> TvGpuRingRead {
+  public mutating func pollReceipt(into bytes: UnsafeMutableRawBufferPointer) -> TvGpuRingRead {
     receipts.read(into: bytes)
   }
 }
@@ -137,8 +137,8 @@ public struct TvGpuGuestEndpoint: ~Copyable {
 /// release publication performed by `complete`, and must not interpret bytes
 /// still inside shared memory.
 public struct TvGpuDeviceEndpoint: ~Copyable {
-  private let commands: TvGpuSpscRing
-  private let receipts: TvGpuSpscRing
+  private var commands: TvGpuSpscRing
+  private var receipts: TvGpuSpscRing
 
   /// First initialization when the paravirtual-device side creates the
   /// shared pages. Exactly one side performs initialization before the peer
@@ -156,10 +156,10 @@ public struct TvGpuDeviceEndpoint: ~Copyable {
         commandCapacity: commandCapacity, receiptCapacity: receiptCapacity),
       let commands = TvGpuSpscRing.initialize(
         memory: commandMemory, capacity: commandCapacity,
-        slotBytes: TvGpuTransportLayout.commandSlotBytes),
+        slotBytes: TvGpuTransportLayout.commandSlotBytes, role: .consumer),
       let receipts = TvGpuSpscRing.initialize(
         memory: receiptMemory, capacity: receiptCapacity,
-        slotBytes: TvGpuTransportLayout.receiptSlotBytes)
+        slotBytes: TvGpuTransportLayout.receiptSlotBytes, role: .producer)
     else { return nil }
     return Self(commands: commands, receipts: receipts)
   }
@@ -177,10 +177,10 @@ public struct TvGpuDeviceEndpoint: ~Copyable {
         commandCapacity: commandCapacity, receiptCapacity: receiptCapacity),
       let commands = TvGpuSpscRing(
         opening: commandMemory, capacity: commandCapacity,
-        slotBytes: TvGpuTransportLayout.commandSlotBytes),
+        slotBytes: TvGpuTransportLayout.commandSlotBytes, role: .consumer),
       let receipts = TvGpuSpscRing(
         opening: receiptMemory, capacity: receiptCapacity,
-        slotBytes: TvGpuTransportLayout.receiptSlotBytes)
+        slotBytes: TvGpuTransportLayout.receiptSlotBytes, role: .producer)
     else { return nil }
     self.init(commands: commands, receipts: receipts)
   }
@@ -192,14 +192,14 @@ public struct TvGpuDeviceEndpoint: ~Copyable {
 
   /// Copy out the oldest 64-byte command. Validate the copy before using any
   /// field; `.copied` is transport evidence, not command validation.
-  public func pollCommand(into bytes: UnsafeMutableRawBufferPointer) -> TvGpuRingRead {
+  public mutating func pollCommand(into bytes: UnsafeMutableRawBufferPointer) -> TvGpuRingRead {
     commands.read(into: bytes)
   }
 
   /// Copy one encoded zero-padded 64-byte completion slot into shared memory.
   /// The caller owns the trusted phase transition and the subsequent
   /// interrupt or doorbell.
-  public func complete(_ bytes: UnsafeRawBufferPointer) -> TvGpuRingWrite {
+  public mutating func complete(_ bytes: UnsafeRawBufferPointer) -> TvGpuRingWrite {
     receipts.write(bytes)
   }
 }
