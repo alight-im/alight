@@ -2111,6 +2111,20 @@ check "truncated partial download discarded and retried" 0 \
         "$pub_tag" "$pub_dist" "$work/verify"
 expect_in "partial retry still proves byte-identity" "byte-identical"
 
+# Verification scratch is evidence, not a cache. Seed it with the correct
+# bytes before corrupting the served asset: --skip-existing would accept that
+# stale copy without ever proving what the release serves now unless the
+# script empties the scratch directory before the first download.
+new_pub_fixture
+mkdir -p "$pub_state/$pub_tag" "$work/verify"
+cp "$pub_dist"/* "$pub_state/$pub_tag/"
+cp "$pub_dist/tool-linux-arm64" "$work/verify/"
+echo corrupted > "$pub_state/$pub_tag/tool-linux-arm64"
+check "stale scratch bytes cannot mask published corruption" 1 \
+    bash "$scripts/verify_release_assets.sh" "$pub_tag" "$pub_dist" "$work/verify"
+expect_in "scratch-masked corruption is still named" \
+    "differs from the built binary"
+
 new_pub_fixture
 
 echo "== release.yml structural checks =="

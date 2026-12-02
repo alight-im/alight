@@ -25,15 +25,30 @@ if [ ! -d "$dist" ]; then
     exit 2
 fi
 
-mkdir -p "$verify"
+# The scratch directory is part of the evidence, not a cache. Empty it before
+# the first download as well as before a retry: --skip-existing must never let
+# a stale correct copy from an earlier attempt stand in for bytes GitHub is
+# serving now. The caller chooses the path, so refuse the tiny set of spellings
+# that would make that explicit emptying destructive rather than scratch setup.
+case "$verify" in
+    ''|/|.|..)
+        echo "verify directory must be a private scratch path" >&2
+        exit 2
+        ;;
+esac
+reset_verify_dir() {
+    rm -rf "$verify"
+    mkdir -p "$verify"
+}
+
+reset_verify_dir
 if ! gh release download "$tag" --dir "$verify" --skip-existing; then
     # A partial download is not a clean base for --skip-existing: retrying
     # over it could preserve a truncated file and condemn an otherwise good
     # upload. Discard it before the one retry.
     echo "asset download failed; discarding partial files and retrying once" >&2
     sleep "${RELEASE_RETRY_BACKOFF:-15}"
-    rm -rf "$verify"
-    mkdir -p "$verify"
+    reset_verify_dir
     gh release download "$tag" --dir "$verify" --skip-existing
 fi
 

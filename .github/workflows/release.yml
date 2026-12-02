@@ -546,4 +546,4 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ inputs.tag }}
         run: |
-          bash .github/scripts/verify_release_assets.sh "$TAG" dist verify
+          bash .github/scripts/verify_release_assets.sh "$TAG" dist "$RUNNER_TEMP/release-verify"
