@@ -44,6 +44,88 @@ public struct NativeImageAuthenticationWorkspace {
   }
 }
 
+
+/// Exact fixed-storage byte sizes needed to authenticate one image. Leaf
+/// subject buffers use the containing leaf certificate's decoded size because
+/// a subject is never larger than its certificate; chain work buffers use the
+/// largest decoded certificate in either chain. These sizes are exact wire
+/// facts, not a runtime allocation policy.
+public struct NativeImageAuthenticationBufferSizes {
+  public let signingMessageBytes: Int
+  public let ed25519LeafCertificateBytes: Int
+  public let mldsa65LeafCertificateBytes: Int
+  public let rootCertificateBytes: Int
+  public let ed25519LeafSubjectBytes: Int
+  public let mldsa65LeafSubjectBytes: Int
+  public let chainWorkBytes: Int
+
+  public init(
+    signingMessageBytes: Int,
+    ed25519LeafCertificateBytes: Int,
+    mldsa65LeafCertificateBytes: Int,
+    rootCertificateBytes: Int,
+    ed25519LeafSubjectBytes: Int,
+    mldsa65LeafSubjectBytes: Int,
+    chainWorkBytes: Int
+  ) {
+    self.signingMessageBytes = signingMessageBytes
+    self.ed25519LeafCertificateBytes = ed25519LeafCertificateBytes
+    self.mldsa65LeafCertificateBytes = mldsa65LeafCertificateBytes
+    self.rootCertificateBytes = rootCertificateBytes
+    self.ed25519LeafSubjectBytes = ed25519LeafSubjectBytes
+    self.mldsa65LeafSubjectBytes = mldsa65LeafSubjectBytes
+    self.chainWorkBytes = chainWorkBytes
+  }
+}
+
+private func decodedBase64Count(_ bytes: UnsafeRawBufferPointer, range: Range<Int>) -> Int? {
+  guard let padding = canonicalBase64Padding(bytes, range) else { return nil }
+  return range.count / 4 * 3 - padding
+}
+
+private func maximumDecodedCertificate(
+  _ bytes: UnsafeRawBufferPointer, chain: CertificateChainJSON,
+  algorithm: CertificateChainAlgorithm
+) -> Int? {
+  var cursor = chain.certificates(in: bytes, algorithm: algorithm)
+  var maximum = 0
+  var seen = false
+  while let encoded = cursor.next() {
+    guard let count = decodedBase64Count(bytes, range: encoded) else { return nil }
+    maximum = max(maximum, count)
+    seen = true
+  }
+  return seen ? maximum : nil
+}
+
+/// Compute the exact per-buffer sizes for one structurally inspected image.
+/// The image is only read; no certificate is trusted or verified here.
+public func nativeImageAuthenticationBufferSizes(
+  _ bytes: UnsafeRawBufferPointer, image: InspectedImage
+) -> NativeImageAuthenticationBufferSizes? {
+  guard let signatureRange = image.notes.signature,
+    let envelope = HybridEnvelope(bytes, descriptor: signatureRange),
+    envelope.chain.lowerBound >= 0, envelope.chain.upperBound <= bytes.count
+  else { return nil }
+  let chainBytes = UnsafeRawBufferPointer(rebasing: bytes[envelope.chain])
+  guard let chain = CertificateChainJSON(chainBytes),
+    let messageBytes = nativeSigningMessageByteCount(bytes, notes: image.notes),
+    let edLeafBytes = decodedBase64Count(chainBytes, range: chain.ed25519Leaf),
+    let mlLeafBytes = decodedBase64Count(chainBytes, range: chain.mldsa65Leaf),
+    let rootBytes = decodedBase64Count(chainBytes, range: chain.ed25519Root),
+    let edMaximum = maximumDecodedCertificate(chainBytes, chain: chain, algorithm: .ed25519),
+    let mlMaximum = maximumDecodedCertificate(chainBytes, chain: chain, algorithm: .mldsa65)
+  else { return nil }
+  return NativeImageAuthenticationBufferSizes(
+    signingMessageBytes: messageBytes,
+    ed25519LeafCertificateBytes: edLeafBytes,
+    mldsa65LeafCertificateBytes: mlLeafBytes,
+    rootCertificateBytes: rootBytes,
+    ed25519LeafSubjectBytes: edLeafBytes,
+    mldsa65LeafSubjectBytes: mlLeafBytes,
+    chainWorkBytes: max(edMaximum, mlMaximum))
+}
+
 private func mutableScratchDisjoint(
   _ left: UnsafeMutableRawBufferPointer, _ right: UnsafeMutableRawBufferPointer
 ) -> Bool {

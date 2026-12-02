@@ -24,6 +24,11 @@ final class BoundaryTests: XCTestCase {
       return .missing
     }
     XCTAssertTrue(scopedLookup(5, [97, 47, 99], true, storage: walk, lookup: lookup) == Walk.found(9))
+    let rawPath = [UInt8]("a/c".utf8)
+    XCTAssertTrue(
+      rawPath.withUnsafeBytes { bytes in
+        scopedLookupBytes(5, relative: bytes, followLinks: true, storage: walk, lookup: lookup)
+      } == Walk.found(9))
     XCTAssertTrue(scopedLookup(5, [97, 47, 99], false, storage: walk, lookup: lookup) == Walk.found(10))
     XCTAssertTrue(scopedLookup(5, [100, 47, 98], false, storage: walk, lookup: lookup) == Walk.notDirectory)
     XCTAssertTrue(scopedLookup(5, [100], false, storage: walk, lookup: lookup) == Walk.found(11))
