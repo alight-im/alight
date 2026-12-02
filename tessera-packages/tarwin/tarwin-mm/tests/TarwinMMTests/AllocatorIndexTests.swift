@@ -257,6 +257,55 @@ private func withScaledAllocator(
   }
 }
 
+@Test func heapReadyChainSkipsFullZoneHistory() {
+  let slabCount = 256
+  let byteCount = slabCount * 32 + 4096
+  let memory = UnsafeMutableRawPointer.allocate(byteCount: byteCount, alignment: 4096)
+  defer { memory.deallocate() }
+  let raw = UnsafeMutableRawBufferPointer(start: memory, count: byteCount)
+  var slabStorage = [HeapSlab](repeating: HeapSlab(), count: slabCount)
+  slabStorage.withUnsafeMutableBufferPointer { slabs in
+    guard var heap = HeapArena(storage: raw, metadata: slabs, policy: .noHardwareTags)
+    else {
+      Issue.record("ready-chain heap setup")
+      return
+    }
+    for _ in 0..<slabCount {
+      let provisioned = heap.provision(typeID: 7, sizeClass: 32, slots: 1)
+      #expect(provisioned)
+    }
+
+    var pointers: [UnsafeMutableRawPointer] = []
+    pointers.reserveCapacity(slabCount)
+    for _ in 0..<slabCount {
+      guard let pointer = heap.allocate(size: 24, alignment: 8, typeID: 7) else {
+        Issue.record("ready-chain allocation")
+        return
+      }
+      // Every full slab leaves the availability chain when its final slot is
+      // consumed. The next allocation must not scan the zone's full history.
+      #expect(heap.lastReadyChainProbes == 1)
+      pointers.append(pointer)
+    }
+    #expect(pointers.count == slabCount)
+
+    let recycledAddress = UInt(bitPattern: pointers[17])
+    let freed = heap.free(pointers[17])
+    #expect(freed)
+    guard let batch = heap.beginQuarantine() else {
+      Issue.record("ready-chain quarantine")
+      return
+    }
+    let completed = heap.completeQuarantine(batch)
+    #expect(completed)
+    guard let recycled = heap.allocate(size: 24, alignment: 8, typeID: 7) else {
+      Issue.record("ready-chain recycled allocation")
+      return
+    }
+    #expect(heap.lastReadyChainProbes == 1)
+    #expect(UInt(bitPattern: recycled) == recycledAddress)
+  }
+}
 
 @Test func perCPUBuddyIndexesStayProbeBoundedAtScale() {
   let arenaCount = 1024

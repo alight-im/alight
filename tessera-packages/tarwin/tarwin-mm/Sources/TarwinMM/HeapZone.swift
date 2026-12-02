@@ -17,9 +17,20 @@ public struct HeapSlab {
   fileprivate var tags1: UInt64 = 0
   fileprivate var tags2: UInt64 = 0
   fileprivate var tags3: UInt64 = 0
-  /// Next slab with exactly the same type/size key. The zone tree contains
-  /// one representative per key; this chain holds only same-key duplicates.
+  /// Next/previous same-key slab that currently has ready slots. The zone
+  /// tree contains one representative per key; this doubly linked availability
+  /// chain contains only slabs whose `ready` bitmap is nonzero, so allocation
+  /// never scans full slabs that accumulated in the zone's history.
   fileprivate var bucketNext = -1
+  fileprivate var bucketPrevious = -1
+  fileprivate var bucketLinked = false
+  /// Representative tree node for this slab's exact type/size key. The first
+  /// slab provisioned for a key is its permanent representative; duplicate
+  /// slabs use the representative only for ownership of the availability head.
+  fileprivate var zoneOwner = -1
+  /// Head of the ready-slab availability chain. Meaningful only on the exact
+  /// key's representative (`zoneOwner`); duplicates keep their own chain links.
+  fileprivate var zoneAvailableHead = -1
   /// Insert-only AVL tree links and height for the representative slab of a
   /// type/size key. Duplicate slabs do not join the tree themselves.
   fileprivate var zoneLeft = -1
@@ -114,6 +125,10 @@ public struct HeapArena: ~Copyable {
   private var drainingSlabHead = -1
   var lastQuarantineBeginVisits = 0
   var lastQuarantineCompleteVisits = 0
+  /// Same-key ready-chain slabs inspected by the most recent direct arena
+  /// allocation. This is conformance evidence that full slab history does not
+  /// enter the allocation fast path; it is not part of the kernel interface.
+  var lastReadyChainProbes = 0
   private let policy: HeapTagPolicy
   private let randomTag: MemoryTagEntropy?
 
@@ -211,16 +226,15 @@ public struct HeapArena: ~Copyable {
     return root
   }
 
-  /// Insert `new` under the exact-key AVL tree. Equal keys join only that
-  /// key's duplicate chain, so allocation scans slabs of its own type/size but
-  /// never unrelated zones. Metadata capacity is at most 4096, whose AVL
-  /// height is under 20; recursion is therefore statically bounded.
+  /// Insert `new` under the exact-key AVL tree. Equal keys do not join the
+  /// tree; the permanent representative owns their separate ready-availability
+  /// chain. Metadata capacity is at most 4096, whose AVL height is under 20;
+  /// recursion is therefore statically bounded.
   private mutating func insertZone(_ root: Int, new: Int) -> Int {
     let order = zoneOrder(
       typeID: slabs[new].typeID, sizeClass: Int(slabs[new].sizeClass), slab: root)
     if order == 0 {
-      slabs[new].bucketNext = slabs[root].bucketNext
-      slabs[root].bucketNext = new
+      slabs[new].zoneOwner = root
       return root
     }
     if order < 0 {
@@ -247,6 +261,65 @@ public struct HeapArena: ~Copyable {
       node = order < 0 ? slabs[node].zoneLeft : slabs[node].zoneRight
     }
     return -1
+  }
+
+  /// Head of the exact key's availability chain. Lookup itself is the AVL
+  /// operation above; slabs with no immediately reusable slots are absent from
+  /// the chain rather than skipped by every allocation.
+  private func zoneAvailableHead(typeID: UInt64, sizeClass: Int) -> Int {
+    let owner = zoneRepresentative(typeID: typeID, sizeClass: sizeClass)
+    guard owner >= 0 else { return -1 }
+    return slabs[owner].zoneAvailableHead
+  }
+
+  /// Link one slab whose ready bitmap has become nonzero. Chain membership is
+  /// intrusive and doubly linked: making the last ready slot unavailable or
+  /// making a full slab ready again are both constant-time operations.
+  private mutating func linkAvailable(_ slab: Int) {
+    guard slabs.indices.contains(slab), !slabs[slab].bucketLinked,
+      slabs[slab].ready != 0
+    else { return }
+    let owner = slabs[slab].zoneOwner
+    guard slabs.indices.contains(owner), owner >= 0 else { return }
+    let oldHead = slabs[owner].zoneAvailableHead
+    slabs[slab].bucketNext = oldHead
+    slabs[slab].bucketPrevious = -1
+    if oldHead >= 0 { slabs[oldHead].bucketPrevious = slab }
+    slabs[owner].zoneAvailableHead = slab
+    slabs[slab].bucketLinked = true
+  }
+
+  /// Remove one slab whose ready bitmap is now empty. The slab remains in the
+  /// insert-only zone forever; only availability membership changes.
+  private mutating func unlinkAvailable(_ slab: Int) {
+    guard slabs.indices.contains(slab), slabs[slab].bucketLinked else { return }
+    let owner = slabs[slab].zoneOwner
+    let previous = slabs[slab].bucketPrevious
+    let next = slabs[slab].bucketNext
+    if previous >= 0 {
+      slabs[previous].bucketNext = next
+    } else if slabs.indices.contains(owner), owner >= 0 {
+      slabs[owner].zoneAvailableHead = next
+    }
+    if next >= 0 { slabs[next].bucketPrevious = previous }
+    slabs[slab].bucketNext = -1
+    slabs[slab].bucketPrevious = -1
+    slabs[slab].bucketLinked = false
+  }
+
+  /// Publish newly reusable slots while preserving exact chain membership.
+  private mutating func markReady(_ slab: Int, bits: UInt64) {
+    guard bits != 0 else { return }
+    let wasReady = slabs[slab].ready != 0
+    slabs[slab].ready |= bits
+    if !wasReady { linkAvailable(slab) }
+  }
+
+  /// Consume one ready slot and drop the slab from availability exactly when
+  /// its last ready slot disappears.
+  private mutating func consumeReadyBit(_ slab: Int, bit: UInt64) {
+    slabs[slab].ready &= ~bit
+    if slabs[slab].ready == 0 { unlinkAvailable(slab) }
   }
 
   /// Locate the slab whose contiguous storage extent contains `p`. Provision
@@ -307,8 +380,10 @@ public struct HeapArena: ~Copyable {
     slab.typeID = typeID
     slab.slots = slots
     slab.ready = slots == 64 ? .max : (1 << slots) - 1
+    slab.zoneOwner = used
     slabs[used] = slab
     if zoneRoot < 0 { zoneRoot = used } else { zoneRoot = insertZone(zoneRoot, new: used) }
+    linkAvailable(used)
     used += 1
     tail = slab.start + size
     return true
@@ -352,18 +427,19 @@ public struct HeapArena: ~Copyable {
     else { return nil }
     var stride = UInt(max(16, alignment))
     while stride < UInt(size) { stride <<= 1 }
-    var slabIndex = zoneRepresentative(typeID: typeID, sizeClass: Int(stride))
+    lastReadyChainProbes = 0
+    var slabIndex = zoneAvailableHead(typeID: typeID, sizeClass: Int(stride))
     while slabIndex >= 0 {
       let i = slabIndex
+      lastReadyChainProbes += 1
       slabIndex = slabs[i].bucketNext
       guard slabs[i].sizeClass == stride && slabs[i].typeID == typeID && slabs[i].ready != 0
       else { continue }
       let slot = slabs[i].ready.trailingZeroBitCount
       let bit: UInt64 = 1 << slot
-      let untagged = UnsafeMutableRawPointer(bitPattern: slabs[i].start + UInt(slot) * stride)!
-      slabs[i].ready &= ~bit
-      slabs[i].live |= bit
-      clear(untagged, count: Int(stride))
+      guard let untagged = UnsafeMutableRawPointer(bitPattern: slabs[i].start + UInt(slot) * stride)
+      else { return nil }
+      let result: UnsafeMutableRawPointer
       if policy == .synchronousMTE {
         guard let randomTag else { return nil }
         if slabs[i].tagged & bit == 0 {
@@ -374,9 +450,14 @@ public struct HeapArena: ~Copyable {
         let taggedValue = HeapTags.tag(
           UInt(bitPattern: untagged), tag: readTag(i, slot: slot), mode: .synchronousMTE)
         guard let tagged = UnsafeMutableRawPointer(bitPattern: taggedValue) else { return nil }
-        return tagged
+        result = tagged
+      } else {
+        result = untagged
       }
-      return untagged
+      consumeReadyBit(i, bit: bit)
+      slabs[i].live |= bit
+      clear(untagged, count: Int(stride))
+      return result
     }
     return nil
   }
@@ -422,7 +503,7 @@ public struct HeapArena: ~Copyable {
       slabs[i].live &= ~bit
       clear(untagged, count: Int(stride))
       writeTag(i, slot: slot, tag: HeapTags.retagged(readTag(i, slot: slot), random: randomTag.drawTag()))
-      slabs[i].ready |= bit
+      markReady(i, bits: bit)
       return true
     }
     slabs[i].live &= ~bit
@@ -521,7 +602,7 @@ public struct HeapArena: ~Copyable {
   ) -> Int {
     guard typeID != 0, sizeClass > 0 else { return 0 }
     var moved = 0
-    var slabIndex = zoneRepresentative(typeID: typeID, sizeClass: sizeClass)
+    var slabIndex = zoneAvailableHead(typeID: typeID, sizeClass: sizeClass)
     while slabIndex >= 0 {
       let i = slabIndex
       slabIndex = slabs[i].bucketNext
@@ -533,8 +614,11 @@ public struct HeapArena: ~Copyable {
         bits &= ~bit
         guard let word = presentedSlot(i, slot: slot),
           cache.push(cpu: cpu, typeID: typeID, sizeClass: sizeClass, pointer: word)
-        else { return moved }
-        slabs[i].ready &= ~bit
+        else {
+          if slabs[i].ready == 0 { unlinkAvailable(i) }
+          return moved
+        }
+        consumeReadyBit(i, bit: bit)
         slabs[i].cached |= bit
         moved += 1
       }
@@ -609,7 +693,7 @@ public struct HeapArena: ~Copyable {
       let slab = drainingSlabHead
       visits += 1
       unlinkDrainingSlabHead()
-      slabs[slab].ready |= slabs[slab].draining
+      markReady(slab, bits: slabs[slab].draining)
       slabs[slab].draining = 0
     }
     lastQuarantineCompleteVisits = visits

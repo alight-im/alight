@@ -38,14 +38,22 @@ func divideFullWidthBySmall(
 }
 
 /// Exact parts-per-billion ratio of `numerator / denominator` for a fraction
-/// at most one. The loop performs decimal long division one digit at a time;
-/// repeated addition avoids overflowing `remainder * 10` at the full UInt64
-/// time domain and never calls a widening division runtime.
+/// at most one. Deadline periods, utilization windows and work-interval
+/// estimates are ordinarily far below eighteen seconds, so their product with
+/// one billion fits UInt64 and takes one native-width division. Wider inputs
+/// retain decimal long division: repeated addition avoids overflowing
+/// `remainder * 10` at the full UInt64 time domain and never calls a widening
+/// division runtime.
 func fractionPpb(
   numerator: UInt64, denominator: UInt64, roundingUp: Bool
 ) -> UInt64 {
   if numerator == 0 || denominator == 0 || numerator > denominator { return 0 }
   if numerator == denominator { return 1_000_000_000 }
+  if numerator <= .max / 1_000_000_000 {
+    let product = numerator * 1_000_000_000
+    let quotient = product / denominator
+    return roundingUp && product - quotient * denominator != 0 ? quotient + 1 : quotient
+  }
   var result: UInt64 = 0
   var remainder = numerator
   for _ in 0..<9 {
