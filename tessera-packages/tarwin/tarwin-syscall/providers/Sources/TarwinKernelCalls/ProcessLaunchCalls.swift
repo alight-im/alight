@@ -18,8 +18,9 @@ public enum ProcessLaunchOutcome {
 /// moves the handles in the provider's copied StartupEntry snapshot, and
 /// routes the request to the Launcher. The provider validates the wire shape
 /// and user ranges, copies the fixed 64-byte options struct, and copies and
-/// validates the entry list — tags 1...2 and 15...4095 are not the parent's
-/// to supply — before any of that.
+/// validates the entry list — the only fixed tags a parent may supply are
+/// StdIn, StdOut and StdErr; application tags start at 4096 — before any of
+/// that.
 public protocol ProcessLaunchContext {
   var userRange: Range<UInt64> { get }
   mutating func readBytes(from: UInt64, into: UnsafeMutableRawBufferPointer) -> Bool

@@ -1583,15 +1583,30 @@ final class ProviderTests: XCTestCase {
     calls.context.faultReads = false
     XCTAssertTrue(calls.context.launches.isEmpty)
 
-    // Startup tags 1...2 and 15...4095 are not the parent's to supply, and
-    // zero is not a tag. The provider rejects the copied wire entry before
-    // the launch boundary can move its handle.
-    for tag in [UInt32(0), 1, 2, 15, 4095] {
+    // Startup entries that name Launcher-minted authorities are not the
+    // parent's to supply: System/Presence, containers, bundle, entitlements,
+    // launch information, the private parent channel, the job and the
+    // executable. Reserved tags and zero are invalid as well. The provider
+    // rejects the copied wire entry before the launch boundary can move its
+    // handle.
+    for tag in [UInt32(0), 1, 2, 3, 4, 5, 6, 7, 8, 12, 13, 14, 15, 4095] {
       calls.context.writeEntryTag(tag, index: 0)
       XCTAssertEqual(invoke([11, 0x1000, 22, 33]).code, 1)
     }
-    calls.context.writeEntryTag(4096, index: 0)
     XCTAssertTrue(calls.context.launches.isEmpty)
+
+    // Only the standard streams in the fixed range, and application tags from
+    // 4096 upward, reach the launch boundary. Force a boundary failure so each
+    // positive case proves validation passed without becoming a submission.
+    calls.context.outcome = .invalidArgument
+    for (offset, tag) in [UInt32(9), 10, 11, 4096].enumerated() {
+      calls.context.writeEntryTag(tag, index: 0)
+      XCTAssertEqual(invoke([11, 0x1000, 22, 33]).code, 1)
+      XCTAssertEqual(calls.context.launches.count, offset + 1)
+    }
+    calls.context.outcome = .submitted
+    calls.context.launches.removeAll()
+    calls.context.writeEntryTag(4096, index: 0)
 
     // A valid launch passes every field through.
     calls.context.writeOptions(arguments: 44, initialCount: 3, flags: 5, job: 55, stackSize: 65536)
