@@ -67,10 +67,10 @@ public struct VirtioConsolePortState: Equatable, Sendable {
 ///
 /// Console output has no wire error or partial-credit answer. Acceptance is
 /// therefore atomic: true means the complete byte run was consumed exactly
-/// once, false means none of it was and the device retains the queue chain.
-/// A host whose sink is permanently gone chooses its own drop policy by
-/// accepting the bytes itself; the device never guesses that output is
-/// disposable.
+/// once, false means none of it was and the device retains the queue chain
+/// with an immutable snapshot of its bytes. A host whose sink is permanently
+/// gone chooses its own drop policy by accepting the bytes itself; the device
+/// never guesses that output is disposable.
 public protocol VirtioConsoleBackend: Sendable {
   func acceptConsolePortBytes(_ port: UInt32, bytes: [UInt8]) -> Bool
   func emergencyConsoleWrite(_ byte: UInt8)
@@ -87,9 +87,9 @@ extension VirtioConsoleBackend {
 }
 
 /// What one data-queue service call did. `.waiting` means a transmit chain
-/// head is retained inside the device behind definite host backpressure and
-/// nothing was published; the next call retries it before consuming younger
-/// work on that port.
+/// head and its immutable byte snapshot are retained inside the device behind
+/// definite host backpressure and nothing was published; the next call
+/// retries them before consuming younger work on that port.
 public enum VirtioConsoleQueueResult: Equatable, Sendable {
   case idle
   case waiting
@@ -138,8 +138,17 @@ public struct VirtioConsoleDevice: Equatable, Sendable {
   private let initialRows: UInt16
 
   private var pendingInput: [[UInt8]]
-  private var retainedTransmit: [VirtioDescriptorChain?]
+  private var retainedTransmit: [RetainedConsoleTransmit?]
   private var controlMessagesToDriver: [VirtioConsoleControlMessage]
+
+  /// One device-owned transmit attempt. The descriptor chain is already
+  /// immutable; copying its byte payload before the first host attempt keeps
+  /// later guest writes from rewriting work that definite backpressure has
+  /// kept inside the device.
+  private struct RetainedConsoleTransmit: Equatable, Sendable {
+    var chain: VirtioDescriptorChain
+    var bytes: [UInt8]
+  }
 
   public init(
     maximumPortCount: UInt32 = 1,
@@ -172,7 +181,7 @@ public struct VirtioConsoleDevice: Equatable, Sendable {
     self.maximumBufferedInputBytes = maximumBufferedInputBytes
     self.maximumBufferedControlMessages = maximumBufferedControlMessages
     pendingInput = [[UInt8]](repeating: [], count: count)
-    retainedTransmit = [VirtioDescriptorChain?](repeating: nil, count: count)
+    retainedTransmit = [RetainedConsoleTransmit?](repeating: nil, count: count)
     controlMessagesToDriver = []
   }
 
@@ -337,8 +346,9 @@ public struct VirtioConsoleDevice: Equatable, Sendable {
 
   /// Service one guest-to-host data buffer. Used length is zero because the
   /// device writes nothing into transmitq descriptors. Host backpressure
-  /// retains the chain head inside the device; no byte changes ownership and
-  /// no younger transmit buffer on the port may pass it.
+  /// retains the chain head and its immutable byte snapshot inside the
+  /// device; no byte changes ownership and no younger transmit buffer on the
+  /// port may pass it.
   @discardableResult
   public mutating func processTransmit(
     port: UInt32, layout: SplitVirtqueueLayout, memory: any VirtioMemory,
@@ -348,26 +358,26 @@ public struct VirtioConsoleDevice: Equatable, Sendable {
       throw VirtioConsoleDeviceError.portDoesNotExist
     }
     let index = Int(port)
-    let chain: VirtioDescriptorChain
+    let request: RetainedConsoleTransmit
     if let retained = retainedTransmit[index] {
-      chain = retained
+      request = retained
     } else {
-      guard let popped = try transmitQueues[index].pop(
+      guard let chain = try transmitQueues[index].pop(
         layout: layout, memory: memory, features: state.acceptedFeatures)
       else { return .idle }
-      chain = popped
+      guard chain.writableBytes == 0 else {
+        throw VirtioConsoleDeviceError.transmitContainsWritableBuffer
+      }
+      request = RetainedConsoleTransmit(
+        chain: chain, bytes: try gatherReadableBytes(chain, memory: memory))
     }
-    guard chain.writableBytes == 0 else {
-      throw VirtioConsoleDeviceError.transmitContainsWritableBuffer
-    }
-    let bytes = try gatherReadableBytes(chain, memory: memory)
-    guard backend.acceptConsolePortBytes(port, bytes: bytes) else {
-      retainedTransmit[index] = chain
+    guard backend.acceptConsolePortBytes(port, bytes: request.bytes) else {
+      retainedTransmit[index] = request
       return .waiting
     }
     retainedTransmit[index] = nil
     let interrupt = try transmitQueues[index].complete(
-      chain, bytesWritten: 0, layout: layout, memory: memory,
+      request.chain, bytesWritten: 0, layout: layout, memory: memory,
       features: state.acceptedFeatures)
     return .completed(interrupt: interrupt)
   }
