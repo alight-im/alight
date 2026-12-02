@@ -599,6 +599,57 @@ final class DeepClockRefreshRendezvousTests: XCTestCase {
     }
   }
 
+  func testAbandoningPublishedRefreshCancelsOnlyItsTicketAndAdmitsRepair() throws {
+    try withRendezvous { rendezvous in
+      let targets = [0, 1]
+      let started = targets.withUnsafeBufferPointer { targetBuffer in
+        rendezvous.beginAfterPublication(
+          initiatingCpu: 0, targets: targetBuffer,
+          publish: { true }, refreshLocal: { _ in true }, kick: { _, _ in true })
+      }
+      XCTAssertEqual(started, .pending(1))
+      XCTAssertEqual(rendezvous.abandon(), .abandoned(ticket: 1, unacknowledged: 1))
+      XCTAssertNil(rendezvous.requestedRefresh(on: 1))
+      XCTAssertFalse(rendezvous.acknowledgeRefresh(on: 1, ticket: 1))
+      XCTAssertEqual(rendezvous.completion(), .idle)
+      XCTAssertEqual(rendezvous.abandon(), .idle)
+
+      let retry = targets.withUnsafeBufferPointer { targetBuffer in
+        rendezvous.beginAfterPublication(
+          initiatingCpu: 0, targets: targetBuffer,
+          publish: { true }, refreshLocal: { _ in true }, kick: { _, _ in true })
+      }
+      XCTAssertEqual(retry, .pending(3))
+      XCTAssertEqual(rendezvous.requestedRefresh(on: 1), 3)
+      XCTAssertFalse(rendezvous.acknowledgeRefresh(on: 1, ticket: 1))
+      XCTAssertTrue(rendezvous.acknowledgeRefresh(on: 1, ticket: 3))
+      XCTAssertEqual(rendezvous.completion(), .complete(3))
+    }
+  }
+
+  func testAbandonmentAfterEveryAcknowledgmentCompletesInsteadOfDiscardingEvidence() throws {
+    try withRendezvous { rendezvous in
+      let targets = [0, 1]
+      let started = targets.withUnsafeBufferPointer { targetBuffer in
+        rendezvous.beginAfterPublication(
+          initiatingCpu: 0, targets: targetBuffer,
+          publish: { true }, refreshLocal: { _ in true }, kick: { _, _ in true })
+      }
+      XCTAssertEqual(started, .pending(1))
+      XCTAssertTrue(rendezvous.acknowledgeRefresh(on: 1, ticket: 1))
+      XCTAssertEqual(rendezvous.abandon(), .complete(1))
+      XCTAssertEqual(rendezvous.completion(), .idle)
+
+      let empty: [Int] = []
+      let next = empty.withUnsafeBufferPointer { targetBuffer in
+        rendezvous.beginAfterPublication(
+          initiatingCpu: 0, targets: targetBuffer,
+          publish: { true }, refreshLocal: { _ in true }, kick: { _, _ in true })
+      }
+      XCTAssertEqual(next, .complete(3))
+    }
+  }
+
   /// Completion evidence is a captured-target scan. Even with a machine-sized
   /// CPU table, polling a sparse 128-CPU transition does not scan the other
   /// 1,920 CPUs. This benchmark keeps that complexity contract executable.

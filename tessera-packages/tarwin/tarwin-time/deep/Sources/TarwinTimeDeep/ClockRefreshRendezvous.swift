@@ -40,15 +40,34 @@ public struct DeepClockRefreshCpuState: ~Copyable, Sendable {
     completed.load(ordering: .acquiring)
   }
 
+  /// Withdraw exactly `ticket`'s outstanding request. The replacement is
+  /// the following even value, which is never a servable refresh ticket. A
+  /// newer request already published by a retry is never moved backwards.
+  @_semantics("tarwin.context.any")
+  borrowing func cancelRequest(_ ticket: UInt64) {
+    while true {
+      let current = requested.load(ordering: .sequentiallyConsistent)
+      guard current == ticket else { return }
+      if requested.compareExchange(
+        expected: ticket, desired: ticket + 1, ordering: .sequentiallyConsistent
+      ).exchanged {
+        return
+      }
+    }
+  }
+
   /// Record that this CPU refreshed through `ticket`. The exact-equality
   /// request check prevents a handler for an abandoned generation from
   /// turning itself into evidence for a retry that has already superseded it.
+  /// The second request sample is the acknowledgment's linearization with
+  /// cancellation or supersession: a stale completion word is harmless, but
+  /// it is never reported as accepted evidence.
   @_semantics("tarwin.context.any")
   @discardableResult
   public borrowing func acknowledge(_ ticket: UInt64) -> Bool {
     guard ticket & 1 == 1, ticket == requested.load(ordering: .acquiring) else { return false }
     Self.publishMaximum(completed, ticket)
-    return true
+    return ticket == requested.load(ordering: .sequentiallyConsistent)
   }
 }
 
@@ -90,6 +109,11 @@ public struct DeepClockRefreshCpuReference: @unchecked Sendable {
   }
 
   @_semantics("tarwin.context.any")
+  borrowing func cancelRequest(_ ticket: UInt64) {
+    mailbox.cancelRequest(ticket)
+  }
+
+  @_semantics("tarwin.context.any")
   borrowing func acknowledge(_ ticket: UInt64) -> Bool {
     mailbox.acknowledge(ticket)
   }
@@ -120,6 +144,20 @@ public enum DeepClockRefreshCompletion: Equatable, Sendable {
   case complete(UInt64)
 }
 
+/// Outcome of explicitly abandoning a published clock-refresh generation.
+/// Abandonment never rewinds the already-published clock: it withdraws the
+/// exact generation tickets that were still outstanding and makes a repair
+/// publication possible. `complete` means every captured target acknowledgment
+/// was already present in the pre-withdrawal snapshot, so the generation's
+/// evidence is not uncertain after all. `abandoned` counts the captured target
+/// entries missing from that snapshot; duplicate target entries are counted
+/// separately exactly as they are delivered.
+public enum DeepClockRefreshAbandonment: Equatable, Sendable {
+  case idle
+  case complete(UInt64)
+  case abandoned(ticket: UInt64, unacknowledged: Int)
+}
+
 /// Machine-wide rendezvous for awake clock publications such as a UTC step,
 /// slew or leap-smear change. This type owns no time-page writing, lane
 /// refresh, IPI mechanism, CPU-online policy or blocking primitive: the time
@@ -129,9 +167,9 @@ public enum DeepClockRefreshCompletion: Equatable, Sendable {
 /// then accept remote deliveries. Completion is never reported before every
 /// captured target mailbox has acknowledged the same ticket.
 ///
-/// `beginAfterPublication` and `completion` are coordinator operations and
-/// are serialized by the machine clock-transition lock that already
-/// serializes the underlying time-page update. Per-CPU `requestedRefresh`
+/// `beginAfterPublication`, `abandon` and `completion` are coordinator
+/// operations and are serialized by the machine clock-transition lock that
+/// already serializes the underlying time-page update. Per-CPU `requestedRefresh`
 /// and `acknowledgeRefresh` run concurrently on their target CPUs and touch
 /// only atomic mailbox state. The coordinator consequently has no spin lock
 /// of its own and no interrupt-versus-thread deadlock shape.
@@ -374,6 +412,47 @@ public struct DeepClockRefreshRendezvous: ~Copyable, @unchecked Sendable {
     let cpuCount = unsafe cpus.count
     guard cpu >= 0, cpu < cpuCount else { return false }
     return unsafe cpus[cpu].acknowledge(ticket)
+  }
+
+  /// Abandon the published active refresh when machine ownership has decided
+  /// that waiting for one of its captured targets is no longer useful — for
+  /// example because the target was removed or failed to accept service.
+  /// This does not undo the clock publication and does not pretend the
+  /// refresh completed. The operation first takes a completion snapshot: if
+  /// every captured target had already acknowledged, the generation is
+  /// finished normally. Otherwise the active state is withdrawn and every
+  /// outstanding mailbox request is cancelled while the reservation is still
+  /// held, so a repair generation cannot interleave with half-withdrawn
+  /// mailboxes. The returned count is that exact pre-withdrawal snapshot;
+  /// acknowledgments that race later cannot turn the abandoned generation
+  /// into completion evidence.
+  @_semantics("tarwin.context.any")
+  public borrowing func abandon() -> DeepClockRefreshAbandonment {
+    let ticket = state.load(ordering: .sequentiallyConsistent)
+    guard ticket & 1 == 1 else { return .idle }
+    let count = publishedTargetCount.load(ordering: .acquiring)
+
+    var unacknowledged = 0
+    for position in 0..<count {
+      let cpu = unsafe targetScratch[position]
+      if unsafe cpus[cpu].completedTicket() < ticket {
+        unacknowledged += 1
+      }
+    }
+    if unacknowledged == 0 {
+      if finishActive(ticket) { return .complete(ticket) }
+      return .idle
+    }
+
+    guard state.compareExchange(
+      expected: ticket, desired: ticket + 1, ordering: .sequentiallyConsistent
+    ).exchanged else { return .idle }
+    for position in 0..<count {
+      let cpu = unsafe targetScratch[position]
+      unsafe cpus[cpu].cancelRequest(ticket)
+    }
+    releaseReservation(ticket)
+    return .abandoned(ticket: ticket, unacknowledged: unacknowledged)
   }
 
   /// Poll the active refresh. Completion becomes true exactly once every
