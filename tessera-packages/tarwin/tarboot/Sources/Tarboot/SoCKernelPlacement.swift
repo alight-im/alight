@@ -50,6 +50,7 @@ public struct SoCMeasuredKernelPlacement {
   memoryBanks: UnsafeBufferPointer<SoCMemorySpan>,
   reservations: UnsafeBufferPointer<SoCMemorySpan>,
   pinned: UnsafeBufferPointer<SoCMemorySpan>,
+  pageSize: UInt64,
   cuts: UnsafeMutableBufferPointer<UInt64>,
   entropyWord: () -> UInt64?
 ) -> SoCMeasuredKernelPlacement? {
@@ -66,6 +67,7 @@ public struct SoCMeasuredKernelPlacement {
       memoryBanks: memoryBanks,
       reservations: reservations,
       pinned: pinned,
+      pageSize: pageSize,
       bytes: geometry.bytes,
       alignment: geometry.alignment,
       randomWord: physicalWord,
