@@ -54,7 +54,22 @@
         && t.pixelFormat == .bgra8Unorm && t.sampleCount == 1 && t.width == Int(g.width)
         && t.height == Int(g.height) && t.storageMode != .memoryless
     }
-    /// resolveRead is the registry's retained-source lookup for this exact
+
+    /// A blit source is GPU-read in this limited profile, never rendered
+    /// into. Requiring its texture to carry render-target usage would reject
+    /// a valid read-only image even though the destination must remain
+    /// renderable for clear.
+    private static func compatibleSource(
+      _ t: any MTLTexture, _ g: MosaicGrant, _ device: any MTLDevice
+    ) -> Bool {
+      compatible(t, g, device) && !t.isFramebufferOnly
+    }
+
+    /// `executionClock` is the trusted execution clock in the frame deadline's
+    /// domain. It is sampled before command-buffer or encoder creation and
+    /// again immediately before commit: at or after the deadline no Metal
+    /// execution is admitted and no lane state changes. `resolveRead` is the
+    /// registry's retained-source lookup for this exact
     /// authenticated context. The proof must bind the same wire-local image,
     /// client, context and live epoch; the texture itself is then checked for
     /// readability, exact profile geometry and object non-identity. The
@@ -63,11 +78,12 @@
     /// user pointer, or unverified pipeline
     /// crosses this interface.
     public func submit(
-      bytes: [UInt8], by client: UInt64,
+      bytes: [UInt8], by client: UInt64, executionClock: () -> UInt64,
       resolveRead: (UInt64) -> MosaicMetalSourceGrant?
     ) -> MosaicSubmission {
       guard !retired, submitted == nil, client == grant.client,
         let c = MetalSurfaceCommand(bytes: bytes, grant: grant), c.serial > issued,
+        executionClock() < c.deadline,
         let b = queue.makeCommandBuffer()
       else { return .notSubmitted }
       switch c.operation {
@@ -83,8 +99,8 @@
         e.endEncoding()
       case .blit(let id):
         guard let source = resolveRead(id), source.binds(image: id, grant: grant),
-          Self.compatible(source.texture, grant, queue.device),
-          !source.texture.isFramebufferOnly, source.texture !== target,
+          Self.compatibleSource(source.texture, grant, queue.device),
+          source.texture !== target,
           let e = b.makeBlitCommandEncoder()
         else { return .notSubmitted }
         e.copy(
@@ -94,11 +110,12 @@
           destinationOrigin: .init(x: 0, y: 0, z: 0))
         e.endEncoding()
       }
+      guard executionClock() < c.deadline else { return .notSubmitted }
+      b.commit()
       issued = c.serial
       submitted = c
       buffer = b
       delivered = false
-      b.commit()
       return .accepted
     }
     /// Called from the driver completion loop. A scheduled buffer is not a

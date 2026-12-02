@@ -179,7 +179,7 @@ public final class HostedMetalGPU {
 
     guard executionClock() < deadline else { return .notSubmitted }
     var readSource: SurfaceKey?
-    let result = entry.gpu?.submit(bytes: bytes, by: client) { id in
+    let result = entry.gpu?.submit(bytes: bytes, by: client, executionClock: executionClock) { id in
       let sourceKey = SurfaceKey(client: client, context: context, surface: id)
       guard sourceKey != key, readable.contains(id), let source = surfaces[sourceKey],
         !source.retiring, source.pending == nil, source.grant.epoch == entry.grant.epoch,
