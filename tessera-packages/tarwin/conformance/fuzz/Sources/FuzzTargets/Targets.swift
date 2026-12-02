@@ -1,5 +1,6 @@
 import FileSystemFuzz
 import FuzzCore
+import HypervisorFuzz
 import ImageFuzz
 import NetFuzz
 import SyscallEntryFuzz
@@ -8,6 +9,6 @@ import SyscallEntryFuzz
 public func fuzzDrivers() -> [FuzzDriver] {
   [
     FuzzDriver(ImageFuzz.self),
-    FuzzDriver(SyscallEntryFuzz.self), FuzzDriver(NetFuzz.self), FuzzDriver(FileSystemFuzz.self),
+    FuzzDriver(SyscallEntryFuzz.self), FuzzDriver(NetFuzz.self), FuzzDriver(FileSystemFuzz.self), FuzzDriver(HypervisorFuzz.self),
   ]
 }

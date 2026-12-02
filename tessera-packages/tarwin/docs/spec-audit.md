@@ -321,10 +321,15 @@ The goals are measured by section 34.2; see §34.
 - §22.1: `tarwin-gpu/Sources/TarwinGPU/Memory.swift:40`. §22.2:
   `FenceObject.swift:12`. §22.3: `Doorbell.swift:2`,
   `tarwin-device/Sources/TarwinDevice/DoorbellCall.swift`.
-- Gap: §22.4 ("Fence waits propagate the waiter's QoS to the driver's
-  completion handling threads"): `tarwin-gpu` carries no quality-of-service
-  value; wait propagation exists only inside the scheduler
-  (`tarwin-sched/Sources/TarwinSched/WaitPropagation.swift`).
+- §22.4: fence waits carry the waiter's priority into a per-timeline heap
+  and donate the maximum to the driver's completion threads
+  (`Timeline.swift`, `FenceObject.swift`); presentation deadlines become
+  work-interval deadlines (`Presentation.swift`). Ember.md contract pieces
+  the kernel side owns: output protection (`OutputProtection.swift`),
+  program admission (`Program.swift`), recovery and epochs
+  (`Recovery.swift`).
+- Gap: the donation and deadline paths run against a host scheduler
+  observer, not blocked kernel threads on a target.
 - Evidence on a target: a mock VM only (coverage.md).
 
 ### §23 The hypervisor — Partial
@@ -334,10 +339,14 @@ The goals are measured by section 34.2; see §34.
 - §23.4: posted interrupts `X64Interrupts.swift:1`; Intel VMX
   `VMXControls.swift:18`. §23.5: `Assignment.swift:16`.
   Nested page tables for NPT `GuestRadixTables.swift:4`.
-- **Gaps:** the SVM world switch has no code (no VMCB, no `vmrun`), though
-  §5.1 accepts "SVM with NPT and AVIC" and §23.1 says "in VMX root or SVM
-  host mode on x64"; §23.4's "TSC offset and scaling" and "the paravirtual
-  clock" have no source match; §23.4's "GICv4.1 direct injection where
+  SVM host mode: VMCB layout, admission, control area, ASID pool, exit
+  classification, AVIC table entries and exits `SVMHost.swift:1`; TSC offset
+  and scaling in both hardware encodings `SVMHost.swift` (`X64TscScaling`).
+  The x64 QEMU stage-two probe classifies its real VMMCALL and nested-fault
+  exits through `svmExit`.
+- **Gaps:** the `vmrun` entry sequence itself belongs to `tarwin-arch-x64`
+  and exists only in the QEMU probe; §23.4's "the paravirtual clock" has no
+  source match; §23.4's "GICv4.1 direct injection where
   present" is not used (`tarwin-arch-aarch64/Sources/TarwinArchAarch64/GICv3ITS.swift:29`);
   §23.7 ("steal-time accounting and paravirtual spin and yield hints") has no
   code; §23.8 targets are unmeasured.
@@ -383,9 +392,14 @@ The goals are measured by section 34.2; see §34.
   §27.3: hook kinds `tarwin-probe/Sources/TarwinProbe/Profile.swift:24`.
   §27.4: device-key probe role
   `tarwin-probe/Sources/TarwinProbeSecurity/SignatureVerification.swift:78`.
-- **Gap:** no kernel package calls a probe hook. `tarwin-sched`, `tarwin-net`,
-  `tarwin-block`, `tarwin-syscall`, `tarwin-object` and `trfs` contain no
-  hook site, so none of §27.3's hook types can fire.
+  §27.3 hook sites: `tarwin-probe/Sources/TarwinProbe/HookPoint.swift`
+  (`ProbeHookPoint.hit`, `filterPacket`, `filterEndpoint`, `ProbeHookDirectory`),
+  typed contexts `HookContext.swift`; §27.4 rule 3 publish and drain through a
+  point `HookAttach.swift`.
+- **Gap:** the hook-site interface exists but no kernel package calls it yet.
+  `tarwin-sched`, `tarwin-net`, `tarwin-block`, `tarwin-syscall`,
+  `tarwin-object` and `trfs` register no `ProbeHookPoint`, so none of §27.3's
+  hook types fires in a kernel path.
 
 ### §28 Observability and debugging — Partial
 

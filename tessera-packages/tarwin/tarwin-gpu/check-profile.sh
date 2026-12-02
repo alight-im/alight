@@ -40,6 +40,9 @@ for target in aarch64-none-none-elf x86_64-unknown-none-elf riscv64-none-none-ea
     "$here/Sources/TarwinGPU/MediatedQueue.swift" \
     "$here/Sources/TarwinGPU/Sparse.swift" \
     "$here/Sources/TarwinGPU/VideoSession.swift" \
+    "$here/Sources/TarwinGPU/OutputProtection.swift" \
+    "$here/Sources/TarwinGPU/Program.swift" \
+    "$here/Sources/TarwinGPU/Recovery.swift" \
     -o "$out/$target-critical.o"
 done
 printf '%s\n' 'embedded objects: aarch64 x86_64 rv64'
