@@ -1098,6 +1098,19 @@ if have_swiftq; then
         --scratch-path "$out/host-boot-w0"
     run_swiftq swift test --package-path "$root/../tessera/build/tarwin" --scratch-path "$out/host-bootstrap"
 
+    # Boot-composition host suites: the kernel composition's own firmware
+    # package walks the static ACPI tables of x64's section 6.7 processor
+    # enumeration and section 30.1 reset exactly as the linked kernel
+    # compiles it, and the stage-0 packager's suite proves the W0 image and
+    # boot-set production the signed boot chains below boot. Neither the
+    # composition builds nor the QEMU boots substitute for these packages'
+    # own host evidence; like the bootstrap suite above they are portable
+    # host integration of the boot chain rather than macOS-only paths.
+    run_swiftq swift test --package-path "$root/../tessera/build/tarwin-kernel/firmware" \
+        --scratch-path "$out/host-kernel-firmware" --filter TarwinKernelFirmwareTests
+    run_swiftq swift test --package-path "$root/../tessera/build/tarwin-stage0" \
+        --scratch-path "$out/host-stage0" --filter Stage0ImageTests
+
     # Release packaging validation: the independent check release automation runs
     # before a publication directory is served, the reproducible train package
     # archive format and the release metadata contract. Host artifact evidence
