@@ -98,6 +98,17 @@ final class AcceptQueueTests: XCTestCase {
     XCTAssertEqual(queue.ordered.map(\.connection), model.map(\.connection))
     XCTAssertEqual(queue.ordered.map(\.listener), model.map(\.listener))
   }
+
+  func testAFixedQueueRefusesBeyondCapacityWithoutLosingOrder() {
+    var queue = AcceptQueue(capacity: 2, grows: false)
+    XCTAssertTrue(queue.append(connection: 10, listener: 1))
+    XCTAssertTrue(queue.append(connection: 20, listener: 2))
+    XCTAssertFalse(queue.append(connection: 30, listener: 1))
+    XCTAssertEqual(queue.ordered.map(\.connection), [10, 20])
+    XCTAssertEqual(queue.take(listener: 1), 10)
+    XCTAssertTrue(queue.append(connection: 30, listener: 1))
+    XCTAssertEqual(queue.ordered.map(\.connection), [20, 30])
+  }
 }
 
 /// The worker's use of the queue: bounded per listener, emptied when the

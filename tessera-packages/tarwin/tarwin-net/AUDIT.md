@@ -581,7 +581,15 @@ flow-index storage once at capacity, and NetPump's joined subflows and
 listener promotions and NetWorker's active opens create on those slots, so
 those paths no longer allocate a slab per connection. Direct hosted
 insertion over equivalent external owner memory remains as a test and
-transitional composition bridge.
+transitional composition bridge. NET-117 fixes the worker's queueing
+shape ahead of its owner-graph conversion: the accept queue is sized
+once at connection-table capacity because every unaccepted promotion
+occupies one of those slots, so peer pressure cannot grow that memory
+lazily, and loopback reinjection drains through a head cursor in arrival
+order, making a burst cost the frames drained rather than the square of
+the burst as array head removal did. The hosted arrays remain hosted;
+their fixed capacity and linear work order are the invariants the later
+owner-supplied forms preserve.
 
 Not converted: every other file of `Sources/TarwinNet`. The heaviest are
 the pump and the worker (classes holding dictionaries and arrays of

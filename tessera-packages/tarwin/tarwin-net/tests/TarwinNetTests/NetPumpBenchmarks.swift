@@ -150,4 +150,33 @@ final class NetPumpBenchmarkTests: XCTestCase {
       "listener-miss input grew from \(sparse) to \(dense) ns as unrelated connections filled")
     XCTAssertLessThan(perInput, 200_000, "listener-miss input exceeded the constant-time bound")
   }
+
+  /// Loopback reinjection drains in arrival order. Its queue mechanics must
+  /// cost the frames drained, not the square of a burst: a service burst is
+  /// already bounded by transport backpressure and must not amplify it here.
+  func testLoopbackDrainCostScalesWithFramesDrained() {
+    let pump = NetPump(capacity: 4)
+    let frame = [UInt8](repeating: 0, count: 20)
+    func measure(_ frames: Int) -> UInt64 {
+      var best = UInt64.max
+      for _ in 0..<5 {
+        for _ in 0..<frames { XCTAssertTrue(pump.publishLoopback(frame)) }
+        let start = Self.nanoseconds()
+        _ = pump.drainLoopback(
+          interface: 0, epoch: 1, mtu: 1500, at: 0,
+          permit: { _ in true }, initial: { (1, nil) }, canPromote: { true },
+          accept: { _, _ in }, datagramPermit: { _, _, _ in true },
+          publish: { _ in true }, inputFilter: { _ in false })
+        best = min(best, Self.nanoseconds() - start)
+        XCTAssertFalse(pump.loopbackPending)
+      }
+      return best
+    }
+    let sparse = measure(1_024)
+    let dense = measure(16_384)
+    print("loopback drain: sparse=\(sparse)ns dense=\(dense)ns")
+    XCTAssertLessThanOrEqual(
+      dense, sparse * 24 + 250_000,
+      "loopback drain grew from \(sparse) to \(dense) ns for sixteen times the frames")
+  }
 }
