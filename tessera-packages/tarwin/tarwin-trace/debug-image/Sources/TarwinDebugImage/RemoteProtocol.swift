@@ -226,9 +226,22 @@ func replyAscii(_ out: inout Reply, _ text: StaticString, _ send: (UInt8) -> Voi
 }
 
 /// The stop reply. A causeless single-processor stop keeps the compact `Sxx`
-/// form; a thread or exact cause uses `Txx` with the protocol's `swbreak`,
-/// `hwbreak`, `watch`, `rwatch` or `awatch` field before the thread field.
-func replyStop(thread: UInt64, cause: DebugStopCause = .trap, _ send: (UInt8) -> Void) {
+/// form unless it carries expedited registers; a thread, exact cause or
+/// register field uses `Txx`. Cause fields come first, then the target's
+/// frame-pointer, stack-pointer and program-counter expedited registers as
+/// protocol `number:value;` fields, then the thread field. Register bytes are
+/// emitted in the same target byte order as the `g` and `p` replies. A
+/// register whose span the composition cannot describe is omitted rather than
+/// invented; stop evidence remains available through the whole-set packets.
+func replyStop(
+  thread: UInt64,
+  cause: DebugStopCause = .trap,
+  targetArchitecture: DebugTargetArchitecture? = nil,
+  registerBytes: UInt64 = 0,
+  getRegisterByte: (UInt64) -> UInt8 = { _ in 0 },
+  registerSpan: (UInt64) -> (offset: UInt64, bytes: UInt64)? = { _ in nil },
+  _ send: (UInt8) -> Void
+) {
   let signal: UInt8 = cause == .interrupt ? 2 : 5
   let exact: Bool
   switch cause {
@@ -237,9 +250,31 @@ func replyStop(thread: UInt64, cause: DebugStopCause = .trap, _ send: (UInt8) ->
   default:
     exact = true
   }
+
+  var expeditedNumbers = InlineArray<3, UInt64>(repeating: 0)
+  var expeditedOffsets = InlineArray<3, UInt64>(repeating: 0)
+  var expeditedBytes = InlineArray<3, UInt64>(repeating: 0)
+  var expeditedCount: UInt64 = 0
+  if let targetArchitecture, registerBytes != 0 {
+    var ordinal: UInt64 = 0
+    while ordinal < targetArchitecture.expeditedRegisterCount {
+      if let number = targetArchitecture.expeditedRegister(ordinal),
+        let span = registerSpan(number),
+        span.bytes != 0, span.bytes <= 64, span.offset <= registerBytes,
+        span.bytes <= registerBytes - span.offset
+      {
+        expeditedNumbers[Int(expeditedCount)] = number
+        expeditedOffsets[Int(expeditedCount)] = span.offset
+        expeditedBytes[Int(expeditedCount)] = span.bytes
+        expeditedCount += 1
+      }
+      ordinal += 1
+    }
+  }
+
   var out = Reply()
   send(36)
-  out.byte(thread == 0 && !exact ? 83 : 84, send)  // S or T
+  out.byte(thread == 0 && !exact && expeditedCount == 0 ? 83 : 84, send)  // S or T
   out.byte(48 + signal / 10, send)
   out.byte(48 + signal % 10, send)
   switch cause {
@@ -263,6 +298,21 @@ func replyStop(thread: UInt64, cause: DebugStopCause = .trap, _ send: (UInt8) ->
     replyAscii(&out, "awatch:", send)
     replyHexNumber(&out, address, send)
     out.byte(59, send)
+  }
+  var ordinal: UInt64 = 0
+  while ordinal < expeditedCount {
+    let number = expeditedNumbers[Int(ordinal)]
+    let offset = expeditedOffsets[Int(ordinal)]
+    let bytes = expeditedBytes[Int(ordinal)]
+    replyHexNumber(&out, number, send)
+    out.byte(58, send)  // :
+    var index: UInt64 = 0
+    while index < bytes {
+      out.hex(getRegisterByte(offset + index), send)
+      index += 1
+    }
+    out.byte(59, send)  // ;
+    ordinal += 1
   }
   if thread != 0 {
     replyAscii(&out, "thread:", send)
@@ -310,6 +360,7 @@ public func handleDebugPacket(
   clearBreakpoint: (DebugBreakpointType, UInt64, UInt64) -> Bool = { _, _, _ in false },
   targetXmlBytes: UInt64 = 0,
   targetXmlByte: (UInt64) -> UInt8? = { _ in nil },
+  targetArchitecture: DebugTargetArchitecture? = nil,
   threadCount: UInt64 = 1,
   currentThread: UInt64 = 1,
   selectThread: (UInt64) -> Bool = { $0 == 1 },
@@ -336,7 +387,9 @@ public func handleDebugPacket(
   if !session.stopped { return .ignored }
   if command == 63 && n == 1 {  // ?
     replyStop(
-      thread: threadCount > 1 ? currentThread : 0, cause: session.stopCause, send)
+      thread: threadCount > 1 ? currentThread : 0, cause: session.stopCause,
+      targetArchitecture: targetArchitecture, registerBytes: registerBytes,
+      getRegisterByte: getRegisterByte, registerSpan: registerSpan, send)
     return .replied
   }
   if n >= 10 && command == 113 && get(1) == 83 && get(2) == 117 && get(3) == 112
@@ -418,8 +471,15 @@ public func handleDebugPacket(
       finishSimpleReply(2, send)
       return .replied
     }
+    // The register accessors describe the selected thread. They can prove
+    // expedited fields for that thread's own stop-info answer; another
+    // thread's answer carries its cause and number without inventing which
+    // captured register set the accessor names.
     replyStop(
-      thread: threadCount > 1 ? thread.value : 0, cause: session.stopCause, send)
+      thread: threadCount > 1 ? thread.value : 0, cause: session.stopCause,
+      targetArchitecture: thread.value == currentThread ? targetArchitecture : nil,
+      registerBytes: registerBytes,
+      getRegisterByte: getRegisterByte, registerSpan: registerSpan, send)
     return .replied
   }
   if n == 9 && command == 113 && get(1) == 65 && get(2) == 116 && get(3) == 116
