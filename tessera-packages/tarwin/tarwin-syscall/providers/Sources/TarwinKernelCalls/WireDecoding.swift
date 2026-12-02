@@ -11,3 +11,19 @@ func wireUInt32(_ bytes: UnsafeRawBufferPointer, at offset: Int) -> UInt32 {
   for i in 0..<4 { value |= UInt32(bytes[offset + i]) << UInt32(i * 8) }
   return value
 }
+
+/// Validate the tags of a copied parent-supplied StartupEntry list. Tags 1
+/// and 2 are minted only by the Launcher, 15...4095 are reserved for Tessera,
+/// and zero is not a StartupTag. Validation intentionally does not resolve
+/// the handles: authority is checked when the launch boundary moves the exact
+/// copied handle values out of the caller's table.
+func validParentStartupEntries(_ bytes: UnsafeRawBufferPointer) -> Bool {
+  guard bytes.count % 16 == 0 else { return false }
+  var at = 0
+  while at < bytes.count {
+    let tag = wireUInt32(bytes, at: at)
+    guard (tag >= 3 && tag <= 14) || tag >= 4096 else { return false }
+    at += 16
+  }
+  return true
+}

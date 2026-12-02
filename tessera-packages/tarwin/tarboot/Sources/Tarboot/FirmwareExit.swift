@@ -122,8 +122,31 @@ public enum FirmwareExit {
       return nil
     }
 
+    /// Physical address of the validated UEFI system table in the firmware
+    /// identity map. No table pointer or boot-service method leaves this type.
+    public func systemTablePhysicalAddress() -> UInt64 {
+      UInt64(UInt(bitPattern: system))
+    }
+
+    /// Poll already queued console input for tarboot's recovery combination.
+    /// This never waits and treats input-procedure absence as no request.
+    @unsafe public func recoveryKeyRequested() -> Bool {
+      pollFirmwareRecoveryKey(system: system)
+    }
+
     /// Snapshot firmware directory entries, without following their addresses.
     @unsafe public func locateTables() -> FirmwareTableLocations? { tableLocations(system) }
+
+    /// Take one validated firmware memory-map snapshot while boot services
+    /// remain live. The output is immutable evidence for preflight hardware
+    /// admission; it is not ownership of the memory it describes and is not a
+    /// key for `ExitBootServices`.
+    @unsafe public func memoryMapSnapshot(
+      map: UnsafeMutableRawBufferPointer,
+      into regions: inout UnsafeMutableBufferPointer<FirmwareRegion>
+    ) -> Int? {
+      snapshot(map: map, into: &regions)?.0
+    }
 
     #if arch(riscv64)
       @unsafe public func bootHart() -> FirmwareBootHart? {

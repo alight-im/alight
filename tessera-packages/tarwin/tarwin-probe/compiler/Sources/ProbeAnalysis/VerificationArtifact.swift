@@ -1,15 +1,26 @@
 import TarwinProbe
 
 // Canonical train-private verifier artifact. The Embedded Swift compiler's
-// analysis phase emits this postorder DAG after decoding instructions and
-// proving bounds; it is not the signed probe image and carries no authority by
-// itself. Fixed 40-byte records make every operand explicit and let the compile
-// service reject reserved bytes instead of accepting hidden analysis metadata.
+// analysis phase emits this postorder DAG after decoding instructions, proving
+// bounds and establishing the kernel-probe compilation mode; it is not the
+// signed probe image and carries no authority by itself. Fixed 40-byte records
+// make every operand explicit and let the compile service reject reserved bytes
+// instead of accepting hidden analysis metadata.
 public enum ProbeVerificationArtifactLayout {
   public static let headerBytes: UInt64 = 16
   public static let termBytes: UInt64 = 40
   public static let maxTerms: UInt64 = 1_000_000
   public static let bindingBytes: UInt64 = 32
+  public static let version: UInt8 = 2
+
+  /// Compiler-mode evidence bits in header byte 5. The control-flow terms can
+  /// be reanalyzed by the compile service; the compiler's language and code-
+  /// model facts cannot, so the artifact either carries all three bits or is
+  /// not verification evidence for a kernel probe at all.
+  public static let embeddedSwiftMode: UInt8 = 1
+  public static let strictConcurrencyMode: UInt8 = 2
+  public static let kernelCodeModel: UInt8 = 4
+  public static let requiredCompilerModes: UInt8 = 7
 
   public static func bytes(terms: UInt64) -> UInt64? {
     guard terms <= maxTerms, terms <= (UInt64.max - headerBytes) / termBytes else { return nil }
@@ -73,7 +84,9 @@ func parseProbeVerificationArtifactTerms(
 ) -> [ProbeTerm]? {
   guard length >= ProbeVerificationArtifactLayout.headerBytes,
     byte(0) == 84, byte(1) == 80, byte(2) == 86, byte(3) == 70,  // TPVF
-    byte(4) == 1, byte(5) == 0, byte(6) == 0, byte(7) == 0,
+    byte(4) == ProbeVerificationArtifactLayout.version,
+    byte(5) == ProbeVerificationArtifactLayout.requiredCompilerModes,
+    byte(6) == 0, byte(7) == 0,
     artifact32(byte, 12) == 0
   else { return nil }
   let count = artifact32(byte, 8)
@@ -276,8 +289,9 @@ func writeProbeVerificationArtifactTerms(
     terms.allSatisfy(artifactTermIndexesValid)
   else { return false }
   guard writeArtifactInteger(0, 0x4656_5054, 4, write),  // TPVF little-endian bytes
-    writeArtifactInteger(4, 1, 1, write),
-    writeArtifactInteger(5, 0, 3, write),
+    writeArtifactInteger(4, UInt64(ProbeVerificationArtifactLayout.version), 1, write),
+    writeArtifactInteger(5, UInt64(ProbeVerificationArtifactLayout.requiredCompilerModes), 1, write),
+    writeArtifactInteger(6, 0, 2, write),
     writeArtifactInteger(8, UInt64(terms.count), 4, write),
     writeArtifactInteger(12, 0, 4, write)
   else { return false }

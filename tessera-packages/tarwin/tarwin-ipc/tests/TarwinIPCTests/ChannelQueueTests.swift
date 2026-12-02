@@ -402,6 +402,9 @@ final class ChannelQueueTests: XCTestCase {
             now: now, cpu: &cpu, message: wireRequestMessage(5), replyTo: client, sender: &pair.src,
             receiver: &pair.dst, invalidate: { _ in XCTFail() })
         else { return XCTFail() }
+        if terminal == .timedOut {
+          XCTAssertTrue(pending.expire(now + 2, cpu: &cpu))
+        }
         if terminal == .peerClosed { q.close(.b, retire: { _ in XCTFail() }, notify: { _ in }) }
         if terminal == .cancelled {
           XCTAssertTrue(pending.cancel(peerClosed: false, now: now + 1, cpu: &cpu))
@@ -411,6 +414,12 @@ final class ChannelQueueTests: XCTestCase {
             transaction: 5, channel: q,
             now: terminal == .timedOut ? now + 2 : now + 1, cpu: &cpu, message: wireReplyMessage(5),
             sender: &pair.dst, receiver: &pair.src, invalidate: { _ in XCTFail() }))
+        if terminal == .peerClosed {
+          // A late reply observes the closed transport but does not consume
+          // the call: the close owner's cancellation is the exactly-once winner.
+          XCTAssertEqual(pending.state, .serving)
+          XCTAssertTrue(pending.cancel(peerClosed: true, now: now + 1, cpu: &cpu))
+        }
         XCTAssertEqual(pending.state, terminal)
         XCTAssertEqual(size[0].bytes, 128, "late reply must not publish to the caller")
         XCTAssertEqual(cpu.running, 2)
@@ -508,6 +517,9 @@ final class ChannelQueueTests: XCTestCase {
         second.reply(
           transaction: 2, channel: q, now: 4, cpu: &cpu, message: wireReplyMessage(2),
           sender: &pair.dst, receiver: &pair.src, invalidate: { _ in XCTFail() }))
+      XCTAssertEqual(second.state, .serving)
+      XCTAssertEqual(cpu.running, 1)
+      XCTAssertTrue(second.cancel(peerClosed: true, now: 4, cpu: &cpu))
       XCTAssertEqual(second.state, .peerClosed)
       XCTAssertEqual(cpu.running, 2)
     }

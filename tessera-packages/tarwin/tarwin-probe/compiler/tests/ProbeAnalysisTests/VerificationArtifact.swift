@@ -84,7 +84,7 @@ private func artifactBytes(_ terms: [ProbeTerm]) -> [UInt8]? {
     return
   }
   #expect(canonical.count == 56)
-  #expect(Array(canonical[0..<5]) == [84, 80, 86, 70, 1])
+  #expect(Array(canonical[0..<6]) == [84, 80, 86, 70, 2, 7])
 
   var bytes = canonical
   bytes[0] = 0
@@ -123,7 +123,8 @@ private func artifactBytes(_ terms: [ProbeTerm]) -> [UInt8]? {
     case 1: return 80
     case 2: return 86
     case 3: return 70
-    case 4: return 1
+    case 4: return 2
+    case 5: return 7
     case 8: return UInt8(tooMany & 255)
     case 9: return UInt8((tooMany >> 8) & 255)
     case 10: return UInt8((tooMany >> 16) & 255)
@@ -132,6 +133,29 @@ private func artifactBytes(_ terms: [ProbeTerm]) -> [UInt8]? {
     }
   }
   #expect(parseProbeVerificationArtifact(length: tooManyLength, byte: oversizedHeader) == nil)
+}
+
+@Test func verificationArtifactRequiresEmbeddedSwiftStrictConcurrencyAndKernelCodeModelEvidence() {
+  let terms: [ProbeTerm] = [.definedScalar]
+  guard let canonical = artifactBytes(terms) else {
+    Issue.record("canonical emission")
+    return
+  }
+
+  // Header byte 5 is compiler evidence, not term data: every bit of the
+  // kernel-probe compilation profile must be present together. Losing any one
+  // means the compile service cannot re-establish that fact from the control-
+  // flow terms and the artifact is invalid before analysis or signing.
+  for mode in [UInt8(0), 1, 2, 3, 4, 5, 6, 8] {
+    var bytes = canonical
+    bytes[5] = mode
+    #expect(parseProbeVerificationArtifact(length: UInt64(bytes.count), byte: { bytes[Int($0)] }) == nil)
+  }
+
+  var priorFormat = canonical
+  priorFormat[4] = 1
+  priorFormat[5] = 0
+  #expect(parseProbeVerificationArtifact(length: UInt64(priorFormat.count), byte: { priorFormat[Int($0)] }) == nil)
 }
 
 @Test func forbiddenArtifactTermsDecodeSoTheVerifierReportsTheProfileEscape() {
