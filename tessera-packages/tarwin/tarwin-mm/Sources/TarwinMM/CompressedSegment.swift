@@ -42,6 +42,9 @@ public struct CompressedSegmentShard {
   /// maintenance remains bounded by one shard rather than pool history.
   fileprivate var occupancyHead = -1
   fileprivate var occupancyCount = 0
+  /// Position in the victim heap while this shard has live byte occupants;
+  /// -1 while empty or when the caller did not supply victim-heap storage.
+  fileprivate var victimHeapPosition = -1
   public init() {}
 }
 
@@ -112,6 +115,8 @@ public struct CompressedSegment: ~Copyable {
   private let slots: RecordTable<CompressedSlot>
   private let shardStorage: RecordTable<CompressedSegmentShard>?
   private let shardPositions: RecordTable<Int>?
+  private let victimPositions: RecordTable<Int>?
+  private var victimHeapCount = 0
   private let shardCount: Int
   private let shardBytes: Int
   private let slotsPerShard: Int
@@ -145,6 +150,7 @@ public struct CompressedSegment: ~Copyable {
     self.slots = unsafe RecordTable(slots)
     shardStorage = nil
     shardPositions = nil
+    victimPositions = nil
     shardCount = 1
     shardBytes = storage.count
     slotsPerShard = slots.count
@@ -155,8 +161,10 @@ public struct CompressedSegment: ~Copyable {
   /// Multi-shard form. `storage` is a contiguous array of equal-sized wired
   /// base pages, `slots` supplies exactly 64 slots for each shard, `shards`
   /// supplies one metadata record per shard, and `shardPositions` supplies the
-  /// same number of heap positions. All storage is caller-pinned and fixed for
-  /// the life of the pool; initialization is the only linear-time operation.
+  /// same number of allocation-heap positions, and `victimPositions` may supply
+  /// the same number of occupied-shard evacuation-heap positions. All storage
+  /// is caller-pinned and fixed for the life of the pool; initialization is the
+  /// only linear-time operation.
   // Invariant: the storage passed in is the caller's: initialized for its
   // whole count, kept allocated and reached through nothing else while this
   // structure is used (the initializer's contract). It is kept as given, and
@@ -164,8 +172,10 @@ public struct CompressedSegment: ~Copyable {
   public init?(identity: UInt64, storage: UnsafeMutableBufferPointer<UInt8>,
     slots: UnsafeMutableBufferPointer<CompressedSlot>,
     shards: UnsafeMutableBufferPointer<CompressedSegmentShard>,
-    shardPositions: UnsafeMutableBufferPointer<Int>) {
+    shardPositions: UnsafeMutableBufferPointer<Int>,
+    victimPositions: UnsafeMutableBufferPointer<Int>? = nil) {
     guard identity != 0, shards.count > 0, shardPositions.count == shards.count,
+      victimPositions == nil || victimPositions?.count == shards.count,
       storage.count % shards.count == 0
     else { return nil }
     let bytesPerShard = storage.count / shards.count
@@ -177,6 +187,8 @@ public struct CompressedSegment: ~Copyable {
     self.slots = unsafe RecordTable(slots)
     shardStorage = unsafe RecordTable(shards)
     self.shardPositions = unsafe RecordTable(shardPositions)
+    if let victimPositions { self.victimPositions = unsafe RecordTable(victimPositions) }
+    else { self.victimPositions = nil }
     shardCount = shards.count
     shardBytes = bytesPerShard
     slotsPerShard = 64
@@ -375,6 +387,111 @@ public struct CompressedSegment: ~Copyable {
     if ageCount(kind, age) > 0 { addAgeCount(kind, age, -1) }
   }
 
+  /// Exact free-byte key of an occupied victim shard. Every shard has the
+  /// same byte capacity, so maximum free bytes is exactly minimum occupancy.
+  private func victimKey(_ shard: Int) -> Int {
+    shardBytes - shardPayload(shard).usedBytes
+  }
+
+  private mutating func setVictimHeapPosition(_ shard: Int, _ position: Int) {
+    if let shardStorage {
+      shardStorage[shard].victimHeapPosition = position
+    } else {
+      singleShard.victimHeapPosition = position
+    }
+  }
+
+  private mutating func swapVictimHeapPositions(
+    _ positions: RecordTable<Int>, _ first: Int, _ second: Int
+  ) {
+    let firstShard = positions[first]
+    let secondShard = positions[second]
+    positions[first] = secondShard
+    positions[second] = firstShard
+    setVictimHeapPosition(firstShard, second)
+    setVictimHeapPosition(secondShard, first)
+  }
+
+  /// Repair one occupied shard after its byte occupancy changes. Both bubble
+  /// directions are logarithmic in the number of occupied shards; empty
+  /// shards are outside this heap entirely.
+  private mutating func repairVictimHeap(_ shard: Int) {
+    guard let positions = victimPositions else { return }
+    var position = shardPayload(shard).victimHeapPosition
+    guard position >= 0, position < victimHeapCount else { return }
+    while position > 0 {
+      let parent = (position - 1) / 2
+      let childShard = positions[position]
+      let parentShard = positions[parent]
+      guard victimKey(childShard) > victimKey(parentShard) else { break }
+      swapVictimHeapPositions(positions, position, parent)
+      position = parent
+    }
+    while true {
+      let left = position * 2 + 1
+      let right = left + 1
+      guard left < victimHeapCount else { break }
+      var largest = position
+      if victimKey(positions[left]) > victimKey(positions[largest]) { largest = left }
+      if right < victimHeapCount,
+        victimKey(positions[right]) > victimKey(positions[largest])
+      {
+        largest = right
+      }
+      guard largest != position else { break }
+      swapVictimHeapPositions(positions, position, largest)
+      position = largest
+    }
+  }
+
+  private mutating func insertVictimHeap(_ shard: Int) {
+    guard let positions = victimPositions,
+      shardPayload(shard).victimHeapPosition < 0, victimHeapCount < shardCount
+    else { return }
+    let position = victimHeapCount
+    positions[position] = shard
+    victimHeapCount += 1
+    setVictimHeapPosition(shard, position)
+    repairVictimHeap(shard)
+  }
+
+  private mutating func removeVictimHeap(_ shard: Int) {
+    guard let positions = victimPositions else { return }
+    let position = shardPayload(shard).victimHeapPosition
+    guard position >= 0, position < victimHeapCount else { return }
+    let last = victimHeapCount - 1
+    let lastShard = positions[last]
+    victimHeapCount = last
+    setVictimHeapPosition(shard, -1)
+    guard position != last else { return }
+    positions[position] = lastShard
+    setVictimHeapPosition(lastShard, position)
+    repairVictimHeap(lastShard)
+  }
+
+  /// Whether this pool carries the occupied-shard heap needed for constant-time
+  /// evacuation-victim selection. Compatibility instances without that storage
+  /// use the caller's fixed-geometry scan instead.
+  public borrowing func hasEvacuationVictimIndex() -> Bool {
+    victimPositions != nil
+  }
+
+  /// Lowest-utilization occupied shard eligible for evacuation, in constant
+  /// time when victim-heap storage was supplied. Empty shards are not victims:
+  /// they are already the free storage evacuation exists to produce. The root
+  /// is the maximum-free occupied shard, and equal shard capacities make that
+  /// the minimum byte utilization; if it is above one half, no other occupied
+  /// shard can be eligible. Nil also means this compatibility instance was
+  /// built without victim-heap storage, in which case the caller may use its
+  /// compatibility scan.
+  public borrowing func evacuationVictim() -> Int? {
+    guard victimHeapCount != 0, let positions = victimPositions else { return nil }
+    let shard = positions[0]
+    let used = shardPayload(shard).usedBytes
+    guard shardPayload(shard).occupancyCount != 0, used <= shardBytes / 2 else { return nil }
+    return shard
+  }
+
   private func occupancyLinked(_ slot: Int) -> Bool {
     slots[slot].occupancyPrevious != -2
   }
@@ -392,7 +509,9 @@ public struct CompressedSegment: ~Copyable {
     if oldHead >= 0 { slots[oldHead].occupancyPrevious = slot }
     shard.occupancyHead = slot
     shard.occupancyCount += 1
+    let becameOccupied = shard.occupancyCount == 1
     writeShard(shardIndex, shard)
+    if becameOccupied { insertVictimHeap(shardIndex) }
   }
 
   private mutating func unlinkOccupancy(_ slot: Int, shardIndex: Int) {
@@ -409,7 +528,9 @@ public struct CompressedSegment: ~Copyable {
     slots[slot].occupancyPrevious = -2
     slots[slot].occupancyNext = -2
     shard.occupancyCount -= 1
+    let becameEmpty = shard.occupancyCount == 0
     writeShard(shardIndex, shard)
+    if becameEmpty { removeVictimHeap(shardIndex) }
   }
 
   private mutating func linkLiveSlot(_ slot: Int, codec: CompressedCodec) {
@@ -460,6 +581,7 @@ public struct CompressedSegment: ~Copyable {
     slots[slot].storageShard = shardIndex
     writeShard(shardIndex, shard)
     repairShardHeap(shardIndex)
+    repairVictimHeap(shardIndex)
     linkOccupancy(slot, shardIndex: shardIndex)
     linkLiveSlot(slot, codec: codec)
     usedBytes += Int(result.count)
@@ -882,6 +1004,7 @@ public struct CompressedSegment: ~Copyable {
     target.usedBytes += s.size
     writeShard(targetIndex, target)
     repairShardHeap(targetIndex)
+    repairVictimHeap(targetIndex)
     linkOccupancy(ref.slot, shardIndex: targetIndex)
     return true
   }
@@ -921,6 +1044,7 @@ public struct CompressedSegment: ~Copyable {
     shard.usedBytes -= size
     writeShard(shardIndex, shard)
     repairShardHeap(shardIndex)
+    repairVictimHeap(shardIndex)
   }
 
   /// Drop one reference. Only the final drop removes the immutable bytes from
