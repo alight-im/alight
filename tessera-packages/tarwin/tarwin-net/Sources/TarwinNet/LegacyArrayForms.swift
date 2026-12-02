@@ -3868,8 +3868,10 @@ public final class ConnectionTable {
   }
 
   /// Create an active-open connection over the slab of the slot the next
-  /// insertion will use. No memory is allocated here.
-  public func makeConnection(
+  /// insertion will use. No memory is allocated here. This is module-internal
+  /// composition: the borrowed slab must be inserted promptly and must not
+  /// outlive the table.
+  func makeConnection(
     path: TcpPath, initialSequence: UInt32, receiveBytes: Int, retries: Int = 5,
     timestampOffset: UInt32? = nil, control: TcpControlLaw = .bbr,
     multipathKey: UInt64? = nil, multipathRequireChecksum: Bool = false,

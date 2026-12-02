@@ -573,12 +573,15 @@ array are gone. NET-116 puts the connection slabs in the same owner
 memory: each slot has a uniform word-and-byte slab laid out by
 `TcpConnectionLayout`, active and passive table creation use the slab of
 the exact slot the next insertion will take, and creation needing more
-than the slot layout is refused before table state changes. The hosted
-table allocates object, slab and flow-index storage once at capacity, and
-NetPump's joined subflows and listener promotions and NetWorker's active
-opens create on those slots, so those paths no longer allocate a slab per
-connection. Direct hosted insertion over equivalent external owner memory
-remains as a test and transitional composition bridge.
+than the slot layout is refused before table state changes. One owner
+state word per slab keeps that memory lent until the connection over it
+ends, so moving a connection out of its object slot never lets a later
+creation alias its live rings. The hosted table allocates object, slab and
+flow-index storage once at capacity, and NetPump's joined subflows and
+listener promotions and NetWorker's active opens create on those slots, so
+those paths no longer allocate a slab per connection. Direct hosted
+insertion over equivalent external owner memory remains as a test and
+transitional composition bridge.
 
 Not converted: every other file of `Sources/TarwinNet`. The heaviest are
 the pump and the worker (classes holding dictionaries and arrays of
