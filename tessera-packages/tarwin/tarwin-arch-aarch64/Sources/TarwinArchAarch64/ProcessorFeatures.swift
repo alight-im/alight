@@ -18,6 +18,9 @@ public struct ArmOptionalProcessorFeatures: OptionSet, Sendable {
   public static let rme = Self(rawValue: 1 << 9)
   public static let sve2 = Self(rawValue: 1 << 10)
   public static let sme2 = Self(rawValue: 1 << 11)
+  public static let translationControl2 = Self(rawValue: 1 << 12)
+  public static let stage1PermissionIndirection = Self(rawValue: 1 << 13)
+  public static let tlbiRange = Self(rawValue: 1 << 14)
 
   /// FEAT_LPA2 usable by both Tarwin's stage-one tables and the hypervisor's
   /// stage-two tables. Section 5.1 makes the feature useful only as a pair.
@@ -43,7 +46,11 @@ public struct ArmProcessorFeatures {
   // counts a feature as present only when every core has it.
   public let optionalFeatures: ArmOptionalProcessorFeatures
 
-  // Architectural facts used by memory-error handling and ASID allocation.
+  // Architectural facts used by entropy admission, memory-error handling and
+  // ASID allocation. FEAT_RNG is one of the entropy sources accepted by
+  // Tarwin §5.2; platform admission still needs firmware/TPM evidence when
+  // the CPU source is absent.
+  public let randomNumberGenerator: Bool
   public let rasVersion: UInt8
   public let asidBits: UInt8
   public let physicalAddressBits: UInt8
@@ -114,11 +121,28 @@ public struct ArmProcessorFeatures {
     // SVEver. SME2 has its architected encoding directly in ID_AA64PFR1.
     if field(1, 32) == 1 && optionalField(13, 0) >= 1 { optional.insert(.sve2) }
     if field(2, 24) == 2 { optional.insert(.sme2) }
+    // FEAT_TCR2 makes TCR2_EL2 architected; FEAT_S1PIE makes its PIE
+    // control meaningful. Both machine-wide facts are required before a
+    /// guarded permission-indirection layout can be published.
+    if optionalField(15, 0) == 1 { optional.insert(.translationControl2) }
+    if optionalField(15, 8) == 1 { optional.insert(.stage1PermissionIndirection) }
+    // ID_AA64ISAR0.TLB encoding 2 is FEAT_TLBIRANGE. Encoding 1 is only
+    // FEAT_TLBIOS and does not make the range instructions architected.
+    if field(3, 56) == 2 { optional.insert(.tlbiRange) }
     optionalFeatures = optional
 
+    randomNumberGenerator = field(3, 60) == 1
     rasVersion = UInt8(field(1, 28))
     let asidEncoding = field(6, 4)
-    asidBits = asidEncoding == 2 ? 16 : 8
+    // ASIDBits has exactly two architected values: 0 for eight-bit ASIDs and
+    // 2 for sixteen-bit ASIDs. Reserved encodings must not silently degrade
+    // to eight bits: doing so could publish translations under a width the
+    // implementation does not actually have.
+    asidBits = switch asidEncoding {
+    case 0: 8
+    case 2: 16
+    default: 0
+    }
     switch field(6, 0) {
     case 0: physicalAddressBits = 32
     case 1: physicalAddressBits = 36
@@ -130,5 +154,67 @@ public struct ArmProcessorFeatures {
     case 7: physicalAddressBits = 56
     default: physicalAddressBits = 0
     }
+  }
+}
+
+/// Cross-core admission evidence for a symmetric Tarwin CPU set. Tarwin §5.1
+/// makes a machine unsupported when any CPU misses the mandatory feature set,
+/// and allows an optional feature to be used only when every online core has
+/// it. The composition therefore must not treat one boot-CPU snapshot as a
+/// machine-wide answer.
+///
+/// The accumulator has fixed storage and no implicit allocation: the CPU
+/// enumerator folds every core's `ArmProcessorFeatures` into it before the
+/// first use of optional hardware behavior. ASID and physical-address widths
+/// are exposed as minima because using the width of a different core can
+/// create stale translations or truncate a physical frame number.
+public struct ArmProcessorSetFeatures: Sendable {
+  public private(set) var cpuCount: UInt32 = 0
+  public private(set) var mandatoryOnEveryCPU = true
+  public private(set) var commonOptionalFeatures = ArmOptionalProcessorFeatures()
+  public private(set) var randomNumberGeneratorOnEveryCPU = true
+  public private(set) var minimumASIDBits: UInt8 = 0
+  public private(set) var minimumPhysicalAddressBits: UInt8 = 0
+  public private(set) var uniformRASVersion: UInt8? = nil
+
+  public init() {}
+
+  /// Fold one online CPU into the machine-wide evidence. Re-adding the same
+  /// CPU is harmless to correctness but remains a composition error; CPU
+  /// identity membership is owned by the enumerator, not this value.
+  public mutating func insert(_ cpu: ArmProcessorFeatures) {
+    if cpuCount == UInt32.max {
+      mandatoryOnEveryCPU = false
+      return
+    }
+    let first = cpuCount == 0
+    cpuCount += 1
+    mandatoryOnEveryCPU = mandatoryOnEveryCPU && cpu.w0Registers
+    randomNumberGeneratorOnEveryCPU = randomNumberGeneratorOnEveryCPU && cpu.randomNumberGenerator
+
+    if first {
+      commonOptionalFeatures = cpu.optionalFeatures
+      minimumASIDBits = cpu.asidBits
+      minimumPhysicalAddressBits = cpu.physicalAddressBits
+      uniformRASVersion = cpu.rasVersion
+    } else {
+      commonOptionalFeatures.formIntersection(cpu.optionalFeatures)
+      minimumASIDBits = min(minimumASIDBits, cpu.asidBits)
+      minimumPhysicalAddressBits = min(minimumPhysicalAddressBits, cpu.physicalAddressBits)
+      if uniformRASVersion != cpu.rasVersion { uniformRASVersion = nil }
+    }
+  }
+
+  /// No empty set is a supported machine. An invalid intermediate state can
+  /// arise only after CPU-count overflow, which is also fail-closed.
+  public var supportsTarwin: Bool {
+    cpuCount != 0 && mandatoryOnEveryCPU && armASIDWidthValid(minimumASIDBits)
+      && minimumPhysicalAddressBits != 0
+  }
+
+  /// Machine-wide optional-feature evidence. Feature use additionally needs
+  /// the controlling composition to enable and validate that feature.
+  public func featureIsMachineWide(_ feature: ArmOptionalProcessorFeatures) -> Bool {
+    supportsTarwin && !feature.isEmpty && commonOptionalFeatures.isSuperset(of: feature)
   }
 }

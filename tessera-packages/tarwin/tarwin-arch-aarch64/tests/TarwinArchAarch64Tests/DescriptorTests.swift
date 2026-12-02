@@ -35,6 +35,14 @@ import Testing
   #expect(armUserLeafMatchesCachePolicy(uncached, cachePolicy: .uncached))
   #expect(!armUserLeafMatchesCachePolicy(uncached, cachePolicy: .writeCombining))
   #expect(!armUserLeafMatchesCachePolicy(0, cachePolicy: .writeBack))
+  let deviceBlock = armUserBlock32MiBCached(
+    0x200_0000, write: true, execute: false, lpa2: false, cachePolicy: .device)
+  #expect(deviceBlock != 0)
+  #expect(deviceBlock & 3 == 1)
+  #expect(armUserLeafMatchesCachePolicy(deviceBlock, cachePolicy: .device))
+  #expect(!armUserLeafMatchesCachePolicy(deviceBlock, cachePolicy: .writeBack))
+  #expect(armUserBlock32MiB(0x200_0000 + 0x1000, write: false, execute: false, lpa2: false) == 0)
+  #expect(armUserBlock32MiB(0x200_0000, write: true, execute: true, lpa2: false) == 0)
 }
 
 @Test func tlbiOperandsAndStaleLeafInvalidation() {
@@ -50,6 +58,106 @@ import Testing
   #expect(armStaleLeafInvalidation(leaf: leaf, va: va, asid: 7, cachePolicy: .writeBack, publishedGeneration: 3, currentGeneration: 4) == nil)
   let stale = armStaleLeafInvalidation(leaf: leaf, va: va, asid: 7, cachePolicy: .device, publishedGeneration: 3, currentGeneration: 4)
   #expect(stale?.0 == .vale1is && stale?.1 == (UInt64(7) << 48) | (va >> 12))
+}
+
+@Test func tlbiRangeOperandsAreExactAndFailClosed() {
+  let va: UInt64 = 1 << 32
+  let operand = armTlbiRangeOperand(
+    .rvale1is, va: va, asid: 7, asidBits: 16, scale: 0, num: 2)
+  let expected = (UInt64(7) << 48) | (UInt64(2) << 46) | (UInt64(2) << 39) | (va >> 14)
+  #expect(operand == expected)
+  #expect(armTlbiRangePageCount(scale: 0, num: 2) == 6)
+  #expect(armTlbiRangePageCount(scale: 3, num: 31) == 2_097_152)
+  #expect(armTlbiRangeOperand(.rvae1is, va: va, asid: 7, asidBits: 16, scale: 0, num: 2) == expected)
+  #expect(armTlbiRangeOperand(.rvale1is, va: va + 1, asid: 7, asidBits: 16, scale: 0, num: 2) == nil)
+  #expect(armTlbiRangeOperand(.rvale1is, va: va, asid: 256, asidBits: 8, scale: 0, num: 2) == nil)
+  #expect(armTlbiRangeOperand(.rvale1is, va: va, asid: 256, asidBits: 16, scale: 0, num: 2) != nil)
+  #expect(armTlbiRangeOperand(.rvale1is, va: va, asid: 7, asidBits: 0, scale: 0, num: 2) == nil)
+  #expect(armTlbiRangeOperand(.rvale1is, va: va, asid: 7, asidBits: 16, scale: 4, num: 2) == nil)
+  #expect(armTlbiRangeOperand(.rvale1is, va: va, asid: 7, asidBits: 16, scale: 0, num: 32) == nil)
+
+  let nearTop = (UInt64(1) << 48) - 5 * 16384
+  #expect(armTlbiRangeOperand(.rvale1is, va: nearTop, asid: 1, asidBits: 16, scale: 0, num: 2) == nil)
+  let exactlyTop = (UInt64(1) << 48) - 6 * 16384
+  #expect(armTlbiRangeOperand(.rvale1is, va: exactlyTop, asid: 1, asidBits: 16, scale: 0, num: 2) != nil)
+}
+
+@Test func tlbiInvalidationPlanDecomposesWithoutRoundingOutsideTheRequest() throws {
+  let start: UInt64 = 1 << 32
+  var six = try #require(ArmTlbiInvalidationPlan(
+    startVA: start, endVA: start + 6 * 16384, asid: 7, asidBits: 16, leafOnly: true))
+  guard case .range(let operation, let rangeVA, let pageCount, let scale, let num, let operand)? = six.nextStep() else {
+    Issue.record("six pages did not produce one range invalidation")
+    return
+  }
+  #expect(operation == .rvale1is)
+  #expect(rangeVA == start)
+  #expect(pageCount == 6)
+  #expect(scale == 0)
+  #expect(num == 2)
+  #expect(operand == armTlbiRangeOperand(.rvale1is, va: start, asid: 7, asidBits: 16, scale: 0, num: 2))
+  #expect(six.isFinished)
+  #expect(six.nextStep() == nil)
+
+  let pageCount133 = 133
+  var plan = try #require(ArmTlbiInvalidationPlan(
+    startVA: start, endVA: start + UInt64(pageCount133) * 16384,
+    asid: 7, asidBits: 16, leafOnly: false))
+  var cursor = start
+  var rangeInstructions = 0
+  var singleInstructions = 0
+  var steps = 0
+  while let step = plan.nextStep() {
+    steps += 1
+    switch step {
+    case .single(let operation, let virtualAddress, let operand):
+      #expect(operation == .vae1is)
+      #expect(virtualAddress == cursor)
+      #expect(operand == armTlbiOperand(.vae1is, va: cursor, asid: 7))
+      cursor += 16384
+      singleInstructions += 1
+    case .range(let operation, let virtualAddress, let pages, _, _, _):
+      #expect(operation == .rvae1is)
+      #expect(virtualAddress == cursor)
+      #expect(pages % 2 == 0)
+      cursor += pages * 16384
+      rangeInstructions += 1
+    }
+    #expect(cursor <= start + UInt64(pageCount133) * 16384)
+  }
+  #expect(cursor == start + UInt64(pageCount133) * 16384)
+  #expect(steps == 3)
+  #expect(rangeInstructions == 2)
+  #expect(singleInstructions == 1)
+
+  #expect(ArmTlbiInvalidationPlan(startVA: start + 1, endVA: start + 16384, asid: 7, asidBits: 16, leafOnly: false) == nil)
+  #expect(ArmTlbiInvalidationPlan(startVA: start, endVA: start, asid: 7, asidBits: 16, leafOnly: false) == nil)
+  #expect(ArmTlbiInvalidationPlan(startVA: start, endVA: start + 16384, asid: 256, asidBits: 8, leafOnly: false) == nil)
+}
+
+@Test func tlbiInvalidationPlanKeepsLargeUnmapInstructionCountBounded() throws {
+  // One TiB is 67,108,864 sixteen-KiB pages. A per-page shootdown would issue
+  // that many broadcasts; the range encoding covers 2,097,152 pages per
+  // instruction at SCALE=3,NUM=31, so the exact decomposition is 32 steps.
+  let start: UInt64 = 1 << 32
+  let oneTiB = UInt64(1) << 40
+  var plan = try #require(ArmTlbiInvalidationPlan(
+    startVA: start, endVA: start + oneTiB, asid: 9, asidBits: 16, leafOnly: true))
+  var steps = 0
+  var coveredBytes: UInt64 = 0
+  while let step = plan.nextStep() {
+    steps += 1
+    guard case .range(_, _, let pages, let scale, let num, _) = step else {
+      Issue.record("an aligned one-TiB range produced a non-range step")
+      return
+    }
+    #expect(scale == 3)
+    #expect(num == 31)
+    coveredBytes += pages << 14
+  }
+  #expect(steps == 32)
+  #expect(coveredBytes == oneTiB)
+  #expect(plan.isFinished)
 }
 
 @Test func stage2TlbiOperands() {

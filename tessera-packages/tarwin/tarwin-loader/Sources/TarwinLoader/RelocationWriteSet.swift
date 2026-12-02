@@ -66,10 +66,7 @@ private func collectWrites(
     return true
   }
   let reader = ELFReader(bytes: section)
-  for kind in [
-    LoaderTableKind.relative, .authenticated, .imports, .runtime, .dispatch, .tls, .features,
-    .dispatchFields,
-  ] {
+  func collectKind(_ kind: LoaderTableKind) -> Bool {
     let table = directory[kind]
     guard table.bytes.lowerBound >= 0, table.bytes.upperBound <= section.count else { return false }
     var validation = WireCursor(reader: reader, pos: table.bytes.lowerBound, end: table.bytes.upperBound)
@@ -126,9 +123,13 @@ private func collectWrites(
     case .gpu:
       return false
     }
-    guard cursor.pos == cursor.end else { return false }
+    return cursor.pos == cursor.end
   }
-  return true
+  // Enumerate the fixed tables explicitly. A constant array of enum cases is
+  // still an allocation in the kernel loader's no-allocation profile.
+  return collectKind(.relative) && collectKind(.authenticated) && collectKind(.imports)
+    && collectKind(.runtime) && collectKind(.dispatch) && collectKind(.tls)
+    && collectKind(.features) && collectKind(.dispatchFields)
 }
 
 /// Exact number of destination entries needed by `validateLoaderWriteSet`.

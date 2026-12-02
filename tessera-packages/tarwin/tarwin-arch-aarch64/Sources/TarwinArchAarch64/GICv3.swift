@@ -18,19 +18,52 @@ public func armGICInterruptClass(_ id: UInt32) -> ArmGICInterruptClass? {
   case 16...31: return .ppi
   case 32...1019: return .spi
   case 1056...1119: return .extendedPPI
-  case 4096...6143: return .extendedSPI
+  // GICv3.1 extended SPIs are the 1,024-ID range 4096...5119. IDs
+  // 5120...8191 are reserved architectural space, not additional ESPIs.
+  case 4096...5119: return .extendedSPI
   case 8192...0x00ff_ffff: return .lpi
   default: return nil
   }
 }
 
 public func armGICIsSpecialID(_ id: UInt32) -> Bool {
-  (1020...1027).contains(id)
+  (1020...1023).contains(id)
+}
+
+/// Decode the interrupt identifier returned by ICC_IAR1. The architectural
+/// field is 24 bits; special IDs are acknowledgment completion states rather
+/// than device or IPI interrupts and must never enter the §18.2 completion
+/// path. Reserved upper bits make the acknowledgement unusable fail-closed.
+public func armGICAcknowledgedGroup1Interrupt(_ iar: UInt64) -> UInt32? {
+  guard iar <= 0x00ff_ffff, let id = UInt32(exactly: iar),
+    armGICInterruptClass(id) != nil, !armGICIsSpecialID(id)
+  else { return nil }
+  return id
+}
+
+/// ICC_CTLR_EL1.EOImode. The set encoding is separate priority drop and
+/// deactivation (`EOImode_drop` in the architecture); clear means an EOIR
+/// write performs both. Capability fields in ICC_CTLR are CPU-owned read-only
+/// facts, so the update preserves every other bit of a value read from the
+/// current CPU rather than inventing or validating implementation policy here.
+public func armGICCPUInterfaceSeparateDeactivationWrite(current: UInt64) -> UInt64 {
+  current | (UInt64(1) << 1)
+}
+
+public func armGICCPUInterfaceUsesSeparateDeactivation(_ control: UInt64) -> Bool {
+  control & (UInt64(1) << 1) != 0
+}
+
+/// Bit position of a zero-based register index. Extended interrupt register
+/// blocks use this form directly; unlike architectural INTID classification,
+/// indices 1020...1023 are meaningful for the last four extended SPIs.
+public func armGICZeroBasedIndexedBit(_ index: UInt32) -> (word: UInt32, mask: UInt32) {
+  (index / 32, UInt32(1) << (index & 31))
 }
 
 public func armGICIndexedBit(_ id: UInt32) -> (word: UInt32, mask: UInt32)? {
   guard armGICInterruptClass(id) != nil else { return nil }
-  return (id / 32, UInt32(1) << (id & 31))
+  return armGICZeroBasedIndexedBit(id)
 }
 
 /// Distributor register offsets in the non-secure affinity-routing view.
@@ -216,10 +249,33 @@ public func armGICPriorityOffset(for id: UInt32) -> UInt64? {
   }
 }
 
+/// Priority byte offset in the distributor. With affinity routing enabled,
+/// SGIs, PPIs and extended PPIs live in each redistributor's SGI frame, never
+/// in the distributor; exposing them here would silently write the wrong frame.
+public func armGICDistributorPriorityOffset(for id: UInt32) -> UInt64? {
+  guard let kind = armGICInterruptClass(id), kind == .spi || kind == .extendedSPI else { return nil }
+  return armGICPriorityOffset(for: id)
+}
+
 /// Return the byte offset and mask of an indexed one-bit distributor/redistributor field.
 public func armGICIndexedOffset(base: ArmGICDistributorOffset, id: UInt32) -> (offset: UInt64, mask: UInt32)? {
   guard let bit = armGICIndexedBit(id) else { return nil }
   return (base.rawValue + UInt64(bit.word) * 4, bit.mask)
+}
+
+/// Enable-set/clear register location for one SPI or extended SPI. Ordinary
+/// SPIs are indexed by architectural INTID in the original distributor block;
+/// extended SPIs are indexed from zero in the extended block. The distinction
+/// matters for IDs 5116...5119: their zero-based indices 1020...1023 are not
+/// valid architectural INTIDs but are valid extended-register bit positions.
+public func armGICEnableOffset(for id: UInt32, enabled: Bool) -> (offset: UInt64, mask: UInt32)? {
+  guard let kind = armGICInterruptClass(id), kind == .spi || kind == .extendedSPI else { return nil }
+  if kind == .extendedSPI {
+    let base = enabled ? ArmGICDistributorOffset.extendedEnableSet : .extendedEnableClear
+    let bit = armGICZeroBasedIndexedBit(id - 4096)
+    return (base.rawValue + UInt64(bit.word) * 4, bit.mask)
+  }
+  return armGICIndexedOffset(base: enabled ? .enableSet : .enableClear, id: id)
 }
 
 public enum ArmGICTrigger: UInt8, Sendable {
@@ -273,6 +329,11 @@ public enum ArmGICRedistributorWaker {
   }
 }
 
+public enum ArmGICRedistributorSynchronize {
+  /// GICR_SYNCR bit zero is busy while an invalidate operation is in flight.
+  public static let busy: UInt32 = 1 << 0
+}
+
 public enum ArmGICCacheability: UInt64, Sendable {
   case nonCacheableNonBufferable = 0
   case nonCacheable = 1
@@ -319,7 +380,10 @@ public func armGICRPropertiesBase(
   outer: ArmGICCacheability = .readWriteAllocateWriteBack,
   shareability: ArmGICShareability = .innerShareable
 ) -> UInt64? {
-  guard (1...32).contains(idBits), physical != 0, physical & 4095 == 0,
+  // Fourteen identifier bits are required to name the first LPI. Tarwin's
+  // MSI/MSI-X path uses LPIs, so a narrower property table description is not
+  // a usable configuration even though the architectural field can encode it.
+  guard (14...32).contains(idBits), physical != 0, physical & 4095 == 0,
     physical < UInt64(1) << 52
   else { return nil }
   return (physical & 0x000f_ffff_ffff_f000)
@@ -350,10 +414,152 @@ public enum ArmGICLPIProperty {
   public static let enabled: UInt8 = 1 << 0
 
   public static func value(priority: UInt8, enabled: Bool) -> UInt8? {
-    // Architectural LPI properties store only the top four priority bits.
-    guard priority & 0x0f == 0 else { return nil }
-    return priority | group1 | (enabled ? Self.enabled : 0)
+    // Architectural LPI properties store the six implemented priority bits in
+    // byte bits [7:2]; bits [1:0] are the group and enable controls, not low
+    // priority bits. Reject a priority that would overlap the controls.
+    guard priority & 0x03 == 0 else { return nil }
+    return (priority & 0xfc) | group1 | (enabled ? Self.enabled : 0)
   }
+}
+
+/// Number of bytes needed for the architectural LPI configuration entries
+/// covered by a GICR_PROPBASER interrupt-ID width. IDs below 8,192 are not
+/// LPIs and have no table entries, so entry zero belongs to INTID 8,192.
+/// The table allocation may be larger for alignment; it may never be smaller.
+public func armGICLPIConfigurationMinimumBytes(interruptIDBits: UInt8) -> UInt64? {
+  // Fourteen bits are required to name the first LPI (8,192). The five-bit
+  // architectural IDBITS encoding can describe at most 32 identifier bits.
+  guard (14...32).contains(interruptIDBits) else { return nil }
+  return (UInt64(1) << Int(interruptIDBits)) - 8192
+}
+
+/// Byte offset of one physical LPI's configuration byte in the property
+/// table. `interruptIDBits` is the exact width published through
+/// GICR_PROPBASER; an implemented INTID outside it must never be indexed as
+/// if another redistributor or a wider table owned it.
+public func armGICLPIConfigurationOffset(
+  interrupt: UInt32, interruptIDBits: UInt8
+) -> UInt64? {
+  guard armGICInterruptClass(interrupt) == .lpi,
+    let byteCount = armGICLPIConfigurationMinimumBytes(interruptIDBits: interruptIDBits),
+    UInt64(interrupt - 8192) < byteCount
+  else { return nil }
+  return UInt64(interrupt - 8192)
+}
+
+/// Caller-owned physical-LPI configuration memory. The table is the memory
+/// whose physical address is installed in GICR_PROPBASER; it is not copied
+/// into this value. Writes are single-byte read-modify-write operations and
+/// preserve the priority field exactly. The composition owns serialization
+/// against concurrent priority updates, cache maintenance for its chosen
+/// memory attributes, and the subsequent direct/ITS invalidation that makes
+/// redistributors observe the byte. This type performs no allocation.
+public struct ArmGICLPIConfigurationTable: ~Copyable {
+  private let bytes: UnsafeMutableBufferPointer<UInt8>
+  public let interruptIDBits: UInt8
+
+  /// Pin already initialized configuration-table memory for this value's
+  /// lifetime. `bytes.count` may exceed the architectural minimum because a
+  /// composition rounds the allocation to pages or cache lines.
+  @unsafe public init?(
+    bytes: UnsafeMutableBufferPointer<UInt8>, interruptIDBits: UInt8
+  ) {
+    guard let minimum = armGICLPIConfigurationMinimumBytes(interruptIDBits: interruptIDBits),
+      UInt64(bytes.count) >= minimum
+    else { return nil }
+    self.bytes = bytes
+    self.interruptIDBits = interruptIDBits
+  }
+
+  private func byteIndex(for interrupt: UInt32) -> Int? {
+    guard let offset = armGICLPIConfigurationOffset(
+      interrupt: interrupt, interruptIDBits: interruptIDBits),
+      offset < UInt64(bytes.count)
+    else { return nil }
+    return Int(offset)
+  }
+
+  @unsafe public func read(_ interrupt: UInt32) -> UInt8? {
+    guard let index = byteIndex(for: interrupt) else { return nil }
+    return bytes[index]
+  }
+
+  /// Current kernel virtual address of one validated configuration byte. The
+  /// composition uses this only for cache maintenance before invalidation;
+  /// exposing the integer does not transfer ownership or make user/DMA access
+  /// to the table valid.
+  @unsafe public func memoryAddress(for interrupt: UInt32) -> UInt64? {
+    guard let index = byteIndex(for: interrupt), let base = bytes.baseAddress else { return nil }
+    return UInt64(UInt(bitPattern: base)) + UInt64(index)
+  }
+
+  /// Write one complete property byte. The priority must already be in the
+  /// architectural high-bit form checked by `ArmGICLPIProperty.value`.
+  @discardableResult
+  @unsafe public mutating func write(
+    _ interrupt: UInt32, priority: UInt8, enabled: Bool
+  ) -> Bool {
+    guard let value = ArmGICLPIProperty.value(priority: priority, enabled: enabled),
+      let index = byteIndex(for: interrupt)
+    else { return false }
+    bytes[index] = value
+    return true
+  }
+
+  /// Mask or unmask one physical LPI while preserving its configured six
+  /// priority bits. Tarwin uses non-secure Group 1 for device interrupts, so
+  /// the group bit is republished rather than left to stale table contents.
+  /// Returns the byte written, or nil when the interrupt is outside the
+  /// validated architectural table.
+  @discardableResult
+  @unsafe public mutating func setEnabled(_ interrupt: UInt32, enabled: Bool) -> UInt8? {
+    guard let index = byteIndex(for: interrupt) else { return nil }
+    let priority = bytes[index] & 0xfc
+    let value = priority | ArmGICLPIProperty.group1 | (enabled ? ArmGICLPIProperty.enabled : 0)
+    bytes[index] = value
+    return value
+  }
+}
+
+/// Redistributor capability register facts used before relying on direct
+/// physical-LPI invalidation. The raw register is 64 bits; affinity remains
+/// composition evidence and is not decoded into CPU identity here.
+public struct ArmGICRedistributorTyper: Equatable, Sendable {
+  public let rawValue: UInt64
+  public init(rawValue: UInt64) { self.rawValue = rawValue }
+
+  public var supportsPhysicalLPIs: Bool { rawValue & 1 != 0 }
+  public var supportsVirtualLPIs: Bool { rawValue & 2 != 0 }
+  public var supportsDirectLPIInvalidationBit: Bool { rawValue & (1 << 3) != 0 }
+  public var isLastRedistributor: Bool { rawValue & (1 << 4) != 0 }
+  public var reportsRVPEID: Bool { rawValue & (1 << 7) != 0 }
+  public var cpuNumber: UInt16 { UInt16((rawValue >> 8) & 0xffff) }
+  public var commonLPIAffinity: UInt8 { UInt8((rawValue >> 24) & 3) }
+
+  /// Architectural count of implemented PPIs: 16 normally, 48 or 64 when the
+  /// extended-PPI encodings are present. Other encodings are reserved and are
+  /// nil rather than silently rounded into a wrong register range.
+  public var privatePeripheralInterruptCount: Int? {
+    switch (rawValue >> 27) & 0x1f {
+    case 0: return 16
+    case 1: return 48
+    case 2: return 64
+    default: return nil
+    }
+  }
+}
+
+/// Whether direct GICR_INVLPIR invalidation is safe for a physical LPI.
+/// DirectLPIS is the explicit TYPER capability. The architecture also exposes
+/// implementations through GICR_CTLR.IR and, on implementations reporting
+/// RVPEID, through the direct-injection behavior implied by that field. The
+/// composition must still serialize the write and wait for GICR_SYNCR.
+public func armGICSupportsDirectLPIInvalidation(
+  typer: ArmGICRedistributorTyper, control: UInt32
+) -> Bool {
+  typer.supportsDirectLPIInvalidationBit
+    || control & ArmGICRedistributorControl.implementationDefinedResponse != 0
+    || typer.reportsRVPEID
 }
 
 /// ITS register offsets from the ITS control frame.
@@ -389,14 +595,17 @@ public struct ArmGICITSTyper: Equatable, Sendable {
 }
 
 /// Encode GITS_CBASER for a naturally aligned command queue. Size is in 4 KiB
-/// pages and the architectural field stores pages-1 in bits [7:0].
+/// pages and the architectural field stores pages-1 in bits [7:0], allowing
+/// one through 256 pages.
 public func armGICITSCommandBase(
-  physical: UInt64, pages: UInt8,
+  physical: UInt64, pages: UInt16,
   inner: ArmGICCacheability = .readWriteAllocateWriteBack,
   outer: ArmGICCacheability = .readWriteAllocateWriteBack,
   shareability: ArmGICShareability = .innerShareable
 ) -> UInt64? {
-  guard pages != 0, physical != 0, physical & 4095 == 0, physical < UInt64(1) << 52 else { return nil }
+  guard (1...256).contains(pages), physical != 0, physical & 4095 == 0,
+    physical < UInt64(1) << 52
+  else { return nil }
   return UInt64(1) << 63
     | (physical & 0x000f_ffff_ffff_f000)
     | UInt64(pages - 1)
@@ -412,23 +621,37 @@ public enum ArmGICITSTableType: UInt64, Sendable {
 }
 
 /// Encode a direct (non-indirect) GITS_BASER table. `entrySize` is the actual
-/// architected entry size in bytes; the field stores entrySize-1.
+/// architected entry size in bytes; the field stores entrySize-1. Size is in
+/// pages of `pageSize`, one through 256.
+///
+/// The register's physical-address field is page-size dependent. With 4 KiB
+/// or 16 KiB pages bits [47:12] hold the 48-bit address directly. With 64 KiB
+/// pages the naturally zero low address bits [15:12] instead carry physical
+/// address bits [51:48], which is the architecture's only 52-bit table-address
+/// form. Reject a wider address for the smaller page sizes rather than
+/// truncating it onto a different table.
 public func armGICITSTableBase(
-  type: ArmGICITSTableType, physical: UInt64, entrySize: UInt8, pages: UInt8,
+  type: ArmGICITSTableType, physical: UInt64, entrySize: UInt8, pages: UInt16,
   pageSize: ArmGICPageSize,
   inner: ArmGICCacheability = .readWriteAllocateWriteBack,
   outer: ArmGICCacheability = .readWriteAllocateWriteBack,
   shareability: ArmGICShareability = .innerShareable
 ) -> UInt64? {
-  guard entrySize != 0, entrySize <= 32, pages != 0, physical != 0,
-    physical & (pageSize.bytes - 1) == 0, physical < UInt64(1) << 48
+  let physicalLimit = pageSize == .page64K ? UInt64(1) << 52 : UInt64(1) << 48
+  guard entrySize != 0, entrySize <= 32, (1...256).contains(pages), physical != 0,
+    physical & (pageSize.bytes - 1) == 0, physical < physicalLimit
   else { return nil }
+  let physicalField = if pageSize == .page64K {
+    (physical & 0x0000_ffff_ffff_0000) | ((physical >> 48) & 0xf) << 12
+  } else {
+    physical & 0x0000_ffff_ffff_f000
+  }
   return UInt64(1) << 63
     | type.rawValue << 56
     | inner.rawValue << 59
     | outer.rawValue << 53
     | UInt64(entrySize - 1) << 48
-    | (physical & 0x0000_ffff_ffff_0000)
+    | physicalField
     | shareability.rawValue << 10
     | pageSize.rawValue << 8
     | UInt64(pages - 1)
@@ -483,7 +706,7 @@ private func armITSDeviceEventCommand(
 public func armITSMapDeviceCommand(
   device: UInt32, interruptTranslationTablePhysical: UInt64, entriesLog2: UInt8, valid: Bool
 ) -> ArmITSCommand? {
-  guard entriesLog2 > 0, entriesLog2 < 32,
+  guard entriesLog2 > 0, entriesLog2 <= 32,
     interruptTranslationTablePhysical & 0xff == 0,
     interruptTranslationTablePhysical < UInt64(1) << 52
   else { return nil }
@@ -552,6 +775,30 @@ public func armITSSynchronizeCommand(targetRedistributor: UInt64) -> ArmITSComma
 }
 
 #if arch(arm64) && os(none) && hasFeature(Embedded) && hasFeature(Extern)
+  /// Validated Group-1 acknowledgement and completion operations for the
+  /// architectural half of §18.2. Masking the interrupt source/controller and
+  /// posting the driver completion occur between these operations in the
+  /// composition. `finish` is valid only for the exact acknowledged ID and
+  /// uses separate EOIR/DIR mode so deactivation is never implicit or repeated.
+  public enum ArmGICGroup1InterruptIO {
+    /// Program this CPU interface for the explicit EOIR-then-DIR completion
+    /// sequence below. The read-modify-write preserves the implementation's
+    /// capability fields; only the architectural EOImode control changes.
+    public static func enableSeparateDeactivation() {
+      ArmGICCPUInterface.writeControl(
+        armGICCPUInterfaceSeparateDeactivationWrite(current: ArmGICCPUInterface.readControl()))
+    }
+
+    public static func acknowledge() -> UInt32? {
+      armGICAcknowledgedGroup1Interrupt(ArmGICCPUInterface.acknowledgeGroup1())
+    }
+
+    public static func finish(_ interrupt: UInt32) {
+      ArmGICCPUInterface.endGroup1(UInt64(interrupt))
+      ArmGICCPUInterface.deactivate(UInt64(interrupt))
+    }
+  }
+
   @_extern(c, "tarwin_aarch64_mmio_load8") private func mmioLoad8(_ address: UInt64) -> UInt8
   @_extern(c, "tarwin_aarch64_mmio_load32") private func mmioLoad32(_ address: UInt64) -> UInt32
   @_extern(c, "tarwin_aarch64_mmio_load64") private func mmioLoad64(_ address: UInt64) -> UInt64
@@ -559,6 +806,25 @@ public func armITSSynchronizeCommand(targetRedistributor: UInt64) -> ArmITSComma
   @_extern(c, "tarwin_aarch64_mmio_store32") private func mmioStore32(_ address: UInt64, _ value: UInt32)
   @_extern(c, "tarwin_aarch64_mmio_store64") private func mmioStore64(_ address: UInt64, _ value: UInt64)
   @_extern(c, "tarwin_aarch64_mmio_sync") private func mmioSync()
+  @_extern(c, "tarwin_aarch64_cache_clean_poc") private func cacheCleanPoC(_ address: UInt64)
+
+  /// Make one updated LPI property byte visible to redistributors before a
+  /// direct or ITS invalidation. The configuration table's GICR_PROPBASER
+  /// memory type decides whether a point-of-coherency clean is required. A
+  /// non-cacheable/shareable composition still needs the system barrier that
+  /// orders the table write before the subsequent invalidation register or
+  /// command-queue write; the cacheable form includes that completion barrier.
+  public func armGICPublishLPIConfigurationByte(
+    atKernelVirtualAddress address: UInt64, requiresPointOfCoherencyClean: Bool
+  ) -> Bool {
+    guard address != 0 else { return false }
+    if requiresPointOfCoherencyClean {
+      cacheCleanPoC(address)
+    } else {
+      mmioSync()
+    }
+    return true
+  }
 
   /// A mapped GIC distributor frame. `base` is the kernel virtual address of a
   /// device-nGnRnE mapping of the architectural 64 KiB GICD frame. The caller
@@ -586,22 +852,13 @@ public func armITSSynchronizeCommand(targetRedistributor: UInt64) -> ArmITSComma
     }
 
     public func setSPIEnabled(_ id: UInt32, enabled: Bool) -> Bool {
-      guard let field = armGICIndexedOffset(
-        base: enabled ? .enableSet : .enableClear, id: id),
-        armGICInterruptClass(id) == .spi || armGICInterruptClass(id) == .extendedSPI
-      else { return false }
-      if armGICInterruptClass(id) == .extendedSPI {
-        let rebase = enabled ? ArmGICDistributorOffset.extendedEnableSet : .extendedEnableClear
-        guard let extended = armGICIndexedOffset(base: rebase, id: id - 4096) else { return false }
-        mmioStore32(address(extended.offset), extended.mask)
-      } else {
-        mmioStore32(address(field.offset), field.mask)
-      }
+      guard let field = armGICEnableOffset(for: id, enabled: enabled) else { return false }
+      mmioStore32(address(field.offset), field.mask)
       return true
     }
 
     public func writePriority(_ id: UInt32, _ priority: UInt8) -> Bool {
-      guard let offset = armGICPriorityOffset(for: id) else { return false }
+      guard let offset = armGICDistributorPriorityOffset(for: id) else { return false }
       mmioStore8(address(offset), priority)
       return true
     }
@@ -660,6 +917,24 @@ public func armITSSynchronizeCommand(targetRedistributor: UInt64) -> ArmITSComma
       else { return false }
       mmioStore8(sgiBase + offset, priority)
       return true
+    }
+
+    /// Directly invalidate one physical LPI configuration entry. The caller
+    /// must already have proved direct invalidation with
+    /// `armGICSupportsDirectLPIInvalidation`, ordered the configuration-table
+    /// write for the redistributor's chosen memory type, and then wait with
+    /// `synchronizationComplete` before treating the mask/unmask as complete.
+    public func invalidateLPI(_ interrupt: UInt32) -> Bool {
+      guard armGICInterruptClass(interrupt) == .lpi else { return false }
+      write64(.invalidateLPI, UInt64(interrupt))
+      return true
+    }
+
+    /// One read of GICR_SYNCR's completion state. Repeating it with the
+    /// composition's bounded timeout is deliberate: hiding an unbounded loop
+    /// here would make an interrupt-mask path non-AnyContext.
+    public func synchronizationComplete() -> Bool {
+      read32(.synchronize) & ArmGICRedistributorSynchronize.busy == 0
     }
   }
 

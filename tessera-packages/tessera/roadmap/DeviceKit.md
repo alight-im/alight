@@ -62,7 +62,7 @@ DeviceKit covers every device a Tessera system can have, through families for ev
 
 1. Implement behavior exactly as written. Where the document is silent, choose the behavior that keeps the device usable after a driver failure and record the choice in `docs/decisions.md` in the format of Appendix B.
 2. Every family has a conformance suite (section 22). A family or driver is implemented when its suite passes on real hardware and on the device simulator (section 20.3).
-3. The manager and the families are written in Kira. Drivers are written in Kira, Rust, Zig, C or C++ under TIR's driver profile (TIR.md section 31.2).
+3. The manager and the system-side family implementations are written in Swift. Drivers are written in Swift, Rust, Zig, C or C++ under TIR's driver profile (TIR.md section 31.2).
 
 ---
 
@@ -348,7 +348,7 @@ DeviceKit's library wraps the kernel's device objects (Tarwin.md section 19) in 
 
 | Interface | Over | Provides |
 | --- | --- | --- |
-| `Registers<Layout>` | `MmioRange` | Typed register blocks declared as Kira structs with field offsets and widths; reads and writes compile to TIR `mmio.load` and `mmio.store` with the declared orderings |
+| `Registers<Layout>` | `MmioRange` | Typed register blocks declared as Swift types with field offsets and widths; reads and writes lower to exact volatile device-memory accesses with the declared orderings |
 | `InterruptSource` | `Interrupt` | Binding to a port, `complete()`, MSI-X vector management, moderation helpers |
 | `DmaPool` | `DmaBuffer`, `IommuDomain` | Allocation of DMA-visible memory with alignment and boundary constraints, I/O virtual addresses, scatter lists; on platforms with non-coherent DMA, `prepareForDevice` and `completeFromDevice` perform the cache maintenance (aarch64 `dc cvac`, `dc ivac` allowed from user space for these mappings) |
 | `ConfigSpace` | `DeviceSlot` | PCIe configuration access within the kernel's filter |
@@ -699,7 +699,7 @@ On developer-mode devices, the kernel can record a driver's register accesses, i
 
 ### 20.3 Simulation
 
-The device simulator runs a driver against a device model: register-level models written in Kira that implement a device's behavior, recordings replayed with response matching, or virtual devices of `tvmm` (Tarwin.md section 24). Every generic driver and every family conformance suite runs in simulation in continuous integration.
+The device simulator runs a driver against a device model: register-level models written in Swift that implement a device's behavior, recordings replayed with response matching, or virtual devices of `tvmm` (Tarwin.md section 24). Every generic driver and every family conformance suite runs in simulation in continuous integration.
 
 ### 20.4 Fuzzing
 

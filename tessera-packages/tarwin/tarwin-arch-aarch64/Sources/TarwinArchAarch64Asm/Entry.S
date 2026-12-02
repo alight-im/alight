@@ -7,26 +7,67 @@
  */
 #if defined(__aarch64__)
 
-/* The mandatory aarch64.base profile includes PAN and the EL2 system-register
- * CPU-interface controls used below.  Spell the assembly baseline explicitly:
- * a host assembler's default armv8.0 target must never silently decide which
+/* The mandatory aarch64.base profile of TVISA §30.2 is Armv8.5-A with BTI and
+ * pointer authentication, plus PAN and the EL2 system-register CPU-interface
+ * controls used below.  Spell the assembly baseline explicitly: a host
+ * assembler's default armv8.0 target must never silently decide which
  * privileged instructions are available to the kernel.
  */
-.arch armv8.2-a
+.arch armv8.5-a
 .arch_extension ras
+.arch_extension rng
 .arch_extension sb
+
+/* TBIB entropy seed offset within the Appendix A.1 block. */
+.equ TARWIN_TBIB_ENTROPY, 96
+
+/* Kernel control-flow-integrity bits in SCTLR_EL2: EnDB (26), EnDA (27),
+ * EnIB (30), EnIA (31) enable every pointer-authentication key class for EL2
+ * execution and BT (36) enables branch-target identification.  BT0 is left
+ * clear here: EL0 forward-edge policy is a process-composition decision made
+ * with machine-wide evidence, not an entry-shim default.
+ */
+.equ TARWIN_SCTLR_CFI_BITS, (1 << 36) | (1 << 31) | (1 << 30) | (1 << 27) | (1 << 26)
+
+/* Derive one 64-bit key word from the TBIB entropy seed and append it to the
+ * key storage at x17.  Input words s[\a] and s[\b] of the seed are combined
+ * with a per-word nonzero separation constant, then mixed with the splitmix64
+ * finalizer, whose full-input diffusion and documented constants make every
+ * output bit depend on 128 seed bits without inventing a new construction.
+ * The separation constants are hexadecimal digits of pi: arbitrary, distinct,
+ * nonzero nothing-up-my-sleeve values.  Clobbers x8, x9.
+ */
+.macro TARWIN_DERIVE_KEY_WORD a, b, konst
+    ldr x8, [x19, #(TARWIN_TBIB_ENTROPY + 8*\a)]
+    ldr x9, [x19, #(TARWIN_TBIB_ENTROPY + 8*\b)]
+    eor x8, x8, x9
+    ldr x9, =\konst
+    eor x8, x8, x9
+    lsr x9, x8, #30
+    eor x8, x8, x9
+    ldr x9, =0xBF58476D1CE4E5B9
+    mul x8, x8, x9
+    lsr x9, x8, #27
+    eor x8, x8, x9
+    ldr x9, =0x94D049BB133111EB
+    mul x8, x8, x9
+    lsr x9, x8, #31
+    eor x8, x8, x9
+    str x8, [x17], #8
+.endm
 
 .equ TARWIN_CONTEXT_SIZE, 640
 .equ TARWIN_CONTEXT_SP, 96
 .equ TARWIN_CONTEXT_FPCR, 104
 .equ TARWIN_CONTEXT_FPSR, 112
+.equ TARWIN_CONTEXT_GCSPR, 120
 .equ TARWIN_CONTEXT_Q0, 128
 
-.equ TARWIN_FRAME_SIZE, 816
-.equ TARWIN_FRAME_ALLOC, 832      /* frame plus 16 bytes of entry metadata */
-.equ TARWIN_FRAME_TOTAL, 848      /* frame allocation plus entry scratch */
-.equ TARWIN_FRAME_KIND, 816
-.equ TARWIN_FRAME_FAR, 824
+.equ TARWIN_FRAME_SIZE, 832
+.equ TARWIN_FRAME_ALLOC, 848      /* frame plus 16 bytes of entry metadata */
+.equ TARWIN_FRAME_TOTAL, 864      /* frame allocation plus entry scratch */
+.equ TARWIN_FRAME_KIND, 832
+.equ TARWIN_FRAME_FAR, 840
 .equ TARWIN_FRAME_SP, 248
 .equ TARWIN_FRAME_ELR, 256
 .equ TARWIN_FRAME_SPSR, 264
@@ -34,7 +75,8 @@
 .equ TARWIN_FRAME_TPIDR, 280
 .equ TARWIN_FRAME_FPCR, 288
 .equ TARWIN_FRAME_FPSR, 296
-.equ TARWIN_FRAME_Q0, 304
+.equ TARWIN_FRAME_USER_GCSPR, 304
+.equ TARWIN_FRAME_Q0, 320
 .equ TARWIN_VECTOR_TEMP, 96
 
 /* Per-CPU exception control at TPIDR_EL1.  The composition publishes a
@@ -42,9 +84,12 @@
  * the vector table.  Offset 8 is the nesting count, owned exclusively by the
  * entry/exit paths below and updated with exclusive access instructions because
  * a dispatcher may unmask interrupts while still running on the per-CPU stack.
+ * Offset 16 is nonzero only after FEAT_GCS has been proven machine-wide and
+ * user GCS execution has been enabled; it gates every optional GCSPR_EL0 access.
  */
 .equ TARWIN_PERCPU_EXCEPTION_TOP, 0
 .equ TARWIN_PERCPU_EXCEPTION_NESTING, 8
+.equ TARWIN_PERCPU_USER_GCS, 16
 
 /* Reset-resistant initial boot stack storage.  tarboot and the gated memory
  * composition are responsible for the guard mappings demanded by Tarwin
@@ -60,15 +105,87 @@ tarwin_aarch64_boot_stack_bottom:
 .globl tarwin_aarch64_boot_stack_top
 tarwin_aarch64_boot_stack_top:
 
+/* Boot CPU kernel pointer-authentication keys in storage order APIA, APIB,
+ * APDA, APDB, APGA, low word then high word for each.  The boot entry shim
+ * derives them from the TBIB entropy seed before any other kernel code runs;
+ * composition later copies them into every secondary CPU's entry handoff so
+ * all CPUs share one per-boot key set, which thread migration requires.
+ * Cache-line alignment keeps the keys out of lines shared with unrelated
+ * writable boot state.
+ */
+.section .bss.tarwin_pac_keys, "aw", %nobits
+.balign 64
+.globl tarwin_aarch64_pac_key_storage
+tarwin_aarch64_pac_key_storage:
+    .zero 80
+
 .section .text.tarwin_entry, "ax", %progbits
 .balign 16
 .globl tarwin_aarch64_kernel_entry
 tarwin_aarch64_kernel_entry:
-    msr daifset, #0xf
+    bti c
+    /* Section 6.6 is a state contract, not a hint.  Validate every part the
+     * entry shim can prove before treating x0 as the TBIB or calling kernel
+     * composition code: architected exceptions already masked, EL2, MMU off,
+     * little-endian system-control state, and a nonzero 4 KiB-aligned block.
+     * Cache cleaning, the memory map's contents and secondary-CPU exclusion
+     * are boot-set composition proofs because this shim cannot observe them.
+     */
+    mrs x10, daif
+    and x10, x10, #0x3c0          /* DAIF are bits [9:6]. */
+    cmp x10, #0x3c0
+    b.ne tarwin_aarch64_bad_entry
     mrs x9, CurrentEL
     cmp x9, #0x8                  /* EL2 is encoded in bits [3:2]. */
     b.ne tarwin_aarch64_bad_entry
+    mrs x10, sctlr_el2
+    tst x10, #1                   /* SCTLR_EL2.M must be clear. */
+    b.ne tarwin_aarch64_bad_entry
+    tst x10, #0x2000000           /* SCTLR_EL2.EE must be little-endian. */
+    b.ne tarwin_aarch64_bad_entry
+    cbz x0, tarwin_aarch64_bad_entry
+    tst x0, #0xfff                /* Appendix A.1 aligns TBIB to 4,096. */
+    b.ne tarwin_aarch64_bad_entry
+    msr daifset, #0xf
+    // FEAT_PAN and FEAT_SSBS are mandatory for Tarwin. Set both before any
+    // kernel data access; bootstrap still proves the feature registers.
+    msr pan, #1
+    msr ssbs, #1
     mov x19, x0                   /* x0 is the physical TBIB address. */
+
+    /* Tarwin §6.7: control-flow integrity is live before any other kernel
+     * code.  The TBIB entropy seed is the only platform entropy reachable
+     * this early; an all-zero seed is a broken boot chain, not key material.
+     */
+    ldp x8, x9, [x19, #(TARWIN_TBIB_ENTROPY + 0)]
+    ldp x10, x11, [x19, #(TARWIN_TBIB_ENTROPY + 16)]
+    ldp x12, x13, [x19, #(TARWIN_TBIB_ENTROPY + 32)]
+    ldp x14, x15, [x19, #(TARWIN_TBIB_ENTROPY + 48)]
+    orr x8, x8, x9
+    orr x10, x10, x11
+    orr x12, x12, x13
+    orr x14, x14, x15
+    orr x8, x8, x10
+    orr x12, x12, x14
+    orr x8, x8, x12
+    cbz x8, tarwin_aarch64_bad_entry
+
+    adrp x17, tarwin_aarch64_pac_key_storage
+    add x17, x17, :lo12:tarwin_aarch64_pac_key_storage
+    TARWIN_DERIVE_KEY_WORD 0, 3, 0x243F6A8885A308D3
+    TARWIN_DERIVE_KEY_WORD 1, 4, 0x13198A2E03707344
+    TARWIN_DERIVE_KEY_WORD 2, 5, 0xA4093822299F31D0
+    TARWIN_DERIVE_KEY_WORD 3, 6, 0x082EFA98EC4E6C89
+    TARWIN_DERIVE_KEY_WORD 4, 7, 0x452821E638D01377
+    TARWIN_DERIVE_KEY_WORD 5, 0, 0xBE5466CF34E90C6C
+    TARWIN_DERIVE_KEY_WORD 6, 1, 0xC0AC29B7C97C50DD
+    TARWIN_DERIVE_KEY_WORD 7, 2, 0x3F84D5B5B5470917
+    TARWIN_DERIVE_KEY_WORD 0, 3, 0x9216D5D98979FB1B
+    TARWIN_DERIVE_KEY_WORD 1, 4, 0xD1310BA698DFB5AC
+    mov x16, x17
+    sub x16, x16, #80
+    bl tarwin_aarch64_install_cfi
+
     adrp x9, tarwin_aarch64_boot_stack_top
     add x9, x9, :lo12:tarwin_aarch64_boot_stack_top
     and x9, x9, #~0xf
@@ -88,6 +205,125 @@ tarwin_aarch64_bad_entry:
 0:  wfi
     b 0b
 
+/* Install kernel pointer-authentication keys and enable control-flow
+ * integrity for EL2 execution.  x16 is the physical address of an 80-byte
+ * key block in storage order APIA, APIB, APDA, APDB, APGA (low word first).
+ * This runs before the first kernel stack exists on every CPU: it uses only
+ * scratch registers and never returns to a caller that has not been validated.
+ * FEAT_BTI and pointer authentication are mandatory in the aarch64.base
+ * profile, so a CPU missing either encoding is not a supported Tarwin CPU
+ * and never leaves this shim.  Clobbers x8 through x15.
+ */
+.balign 16
+tarwin_aarch64_install_cfi:
+    mrs x10, id_aa64pfr1_el1
+    and x10, x10, #0xf              /* ID_AA64PFR1_EL1.BT */
+    cbz x10, tarwin_aarch64_bad_entry
+    mrs x10, id_aa64isar1_el1
+    tst x10, #0xff0                 /* APA [7:4] or API [11:8] nonzero */
+    b.ne 1f
+    mrs x10, id_aa64isar2_el1
+    and x10, x10, #0xf000           /* APA3 [15:12] */
+    cbz x10, tarwin_aarch64_bad_entry
+1:
+    /* Key material whose words are all zero is a composition or derivation
+     * failure, never a valid machine-wide key set.
+     */
+    ldp x8, x9, [x16, #0]
+    ldp x10, x11, [x16, #16]
+    ldp x12, x13, [x16, #32]
+    ldp x14, x15, [x16, #48]
+    orr x8, x8, x9
+    orr x10, x10, x11
+    orr x12, x12, x13
+    orr x14, x14, x15
+    orr x8, x8, x10
+    orr x12, x12, x14
+    orr x8, x8, x12
+    ldp x10, x11, [x16, #64]
+    orr x10, x10, x11
+    orr x8, x8, x10
+    cbz x8, tarwin_aarch64_bad_entry
+
+    ldp x8, x9, [x16, #0]
+    msr apiakeylo_el1, x8
+    msr apiakeyhi_el1, x9
+    ldp x8, x9, [x16, #16]
+    msr apibkeylo_el1, x8
+    msr apibkeyhi_el1, x9
+    ldp x8, x9, [x16, #32]
+    msr apdakeylo_el1, x8
+    msr apdakeyhi_el1, x9
+    ldp x8, x9, [x16, #48]
+    msr apdbkeylo_el1, x8
+    msr apdbkeyhi_el1, x9
+    ldp x8, x9, [x16, #64]
+    msr apgakeylo_el1, x8
+    msr apgakeyhi_el1, x9
+
+    ldr x10, =TARWIN_SCTLR_CFI_BITS
+    mrs x11, sctlr_el2
+    orr x11, x11, x10
+    msr sctlr_el2, x11
+    isb
+    ret
+
+/* PSCI CPU_ON entry for a secondary CPU.  x0 is the physical address of the
+ * 32-byte-aligned ArmSecondaryEntryLayout handoff:
+ *   +0  nonzero 16-byte-aligned physical kernel stack top
+ *   +8  opaque composition context
+ *   +16 nonzero 8-byte-aligned physical kernel PAC key block (80 bytes)
+ *   +24 zero
+ * The block is read while the MMU is off, so all addresses in it are physical
+ * unless composition has separately proved an identity mapping.  Bootstrap
+ * receives x0=context, x1=raw MPIDR_EL1 and x2=handoff physical address.
+ */
+.balign 16
+.globl tarwin_aarch64_secondary_entry
+tarwin_aarch64_secondary_entry:
+    bti c
+    msr daifset, #0xf
+    mrs x9, CurrentEL
+    cmp x9, #0x8
+    b.ne tarwin_aarch64_bad_entry
+    mrs x10, sctlr_el2
+    tst x10, #1
+    b.ne tarwin_aarch64_bad_entry
+    tst x10, #0x2000000
+    b.ne tarwin_aarch64_bad_entry
+    msr pan, #1
+    msr ssbs, #1
+
+    cbz x0, tarwin_aarch64_bad_entry
+    tst x0, #31
+    b.ne tarwin_aarch64_bad_entry
+    mov x19, x0
+    ldp x20, x21, [x19]
+    ldp x22, x10, [x19, #16]
+    cbnz x10, tarwin_aarch64_bad_entry  /* +24 stays reserved zero. */
+    cbz x20, tarwin_aarch64_bad_entry
+    tst x20, #15
+    b.ne tarwin_aarch64_bad_entry
+    cbz x22, tarwin_aarch64_bad_entry
+    tst x22, #7
+    b.ne tarwin_aarch64_bad_entry
+
+    /* The machine-wide key set reaches this CPU before any kernel code runs
+     * on it, exactly as §6.7 requires; the boot CPU's copy was derived from
+     * the TBIB seed and every CPU installs the same words because threads
+     * migrate.
+     */
+    mov x16, x22
+    bl tarwin_aarch64_install_cfi
+
+    mov sp, x20
+    mov fp, xzr
+    mrs x1, mpidr_el1
+    mov x2, x19
+    mov x0, x21
+    bl tarwin_kernel_secondary_bootstrap
+    b tarwin_aarch64_bad_entry
+
 /* The composition supplies tarwin_kernel_thread_exit.  Initial machine
  * contexts carry their entry in x19 and argument in x20; the first switch to
  * them returns here because x30 is initialized to this symbol.
@@ -95,6 +331,7 @@ tarwin_aarch64_bad_entry:
 .balign 16
 .globl tarwin_aarch64_thread_entry
 tarwin_aarch64_thread_entry:
+    bti c
     mov x0, x20
     blr x19
     bl tarwin_kernel_thread_exit
@@ -105,13 +342,23 @@ tarwin_aarch64_thread_entry:
  *   x0 = 16-byte-aligned context storage
  *   x1 = 16-byte-aligned kernel stack top
  *   x2 = thread entry, x3 = thread argument
+ *   x4 = nonzero 8-byte-aligned initial GCSPR_EL2 value.  On a machine
+ *     without FEAT_GCS the word is inert but still records the thread's
+ *     reserved shadow-stack top, so the layout never depends on probing.
  * Result: x0 = 1 on exact validation, 0 otherwise.
  */
 .balign 16
 .globl tarwin_aarch64_context_init
 tarwin_aarch64_context_init:
+    bti c
     cbz x0, 9f
+    cbz x1, 9f
     cbz x2, 9f
+    cbz x4, 9f
+    tst x2, #3
+    b.ne 9f
+    tst x4, #7
+    b.ne 9f
     mov x9, #0xf
     tst x0, x9
     b.ne 9f
@@ -125,8 +372,16 @@ tarwin_aarch64_context_init:
     str x2, [x0, #0]              /* x19: entry */
     str x3, [x0, #8]              /* x20: argument */
     str x1, [x0, #TARWIN_CONTEXT_SP]
+    str x4, [x0, #TARWIN_CONTEXT_GCSPR]
+    /* A first context is entered through the context switch's ret.  Seed the
+     * initial GCS frame while its backing is still ordinary writable memory;
+     * publication as guarded control-stack memory is a composition step that
+     * follows this initialization.  Hardware pop consumption reads the entry
+     * at GCSPR and then advances by eight, matching GCSPOP semantics.
+     */
     adrp x10, tarwin_aarch64_thread_entry
     add x10, x10, :lo12:tarwin_aarch64_thread_entry
+    str x10, [x4]
     str x10, [x0, #88]            /* x30: first-return target */
     mov x0, #1
     ret
@@ -141,6 +396,44 @@ tarwin_aarch64_context_init:
 .balign 16
 .globl tarwin_aarch64_context_switch
 tarwin_aarch64_context_switch:
+    bti c
+    mov x12, xzr
+    b tarwin_aarch64_context_switch_common
+
+/* Process-boundary forms add the §25.8 predictor-barrier transition.  The
+ * caller selects them only when the outgoing and incoming processes do not
+ * share a job; executing one final SB/ISB pair after the incoming context is
+ * installed closes the prediction window before any post-switch kernel or
+ * user instruction can execute.  x12 is the primitive-internal mode word:
+ * bit 0 selects GCS state and bit 1 selects the process-boundary barrier.
+ */
+.balign 16
+.globl tarwin_aarch64_context_switch_process
+tarwin_aarch64_context_switch_process:
+    bti c
+    mov x12, #2
+    b tarwin_aarch64_context_switch_common
+
+/* The GCS form is selected only after FEAT_GCS is machine-wide.  It uses the
+ * architected GCSPR_EL2 encoding numerically so assembling the baseline does
+ * not require the optional feature; executing it without that feature is a
+ * composition bug and architecturally undefined.
+ */
+.balign 16
+.globl tarwin_aarch64_context_switch_gcs
+tarwin_aarch64_context_switch_gcs:
+    bti c
+    mov x12, #1
+    b tarwin_aarch64_context_switch_common
+
+.balign 16
+.globl tarwin_aarch64_context_switch_process_gcs
+tarwin_aarch64_context_switch_process_gcs:
+    bti c
+    mov x12, #3
+
+.balign 16
+tarwin_aarch64_context_switch_common:
     mov x9, sp
     stp x19, x20, [x0, #0]
     stp x21, x22, [x0, #16]
@@ -153,7 +446,10 @@ tarwin_aarch64_context_switch:
     mrs x11, fpsr
     str x10, [x0, #TARWIN_CONTEXT_FPCR]
     str x11, [x0, #TARWIN_CONTEXT_FPSR]
-    stp q0, q1, [x0, #(TARWIN_CONTEXT_Q0 + 0)]
+    tbz x12, #0, 1f
+    mrs x13, s3_4_c2_c5_1          /* GCSPR_EL2 */
+    str x13, [x0, #TARWIN_CONTEXT_GCSPR]
+1:  stp q0, q1, [x0, #(TARWIN_CONTEXT_Q0 + 0)]
     stp q2, q3, [x0, #(TARWIN_CONTEXT_Q0 + 32)]
     stp q4, q5, [x0, #(TARWIN_CONTEXT_Q0 + 64)]
     stp q6, q7, [x0, #(TARWIN_CONTEXT_Q0 + 96)]
@@ -176,7 +472,17 @@ tarwin_aarch64_context_switch:
     ldr x11, [x1, #TARWIN_CONTEXT_FPSR]
     msr fpcr, x10
     msr fpsr, x11
-    ldp q0, q1, [x1, #(TARWIN_CONTEXT_Q0 + 0)]
+    tbz x12, #0, 1f
+    ldr x13, [x1, #TARWIN_CONTEXT_GCSPR]
+    msr s3_4_c2_c5_1, x13          /* GCSPR_EL2 */
+    isb
+    /* Order the outgoing thread's GCS memory effects before release-ordered
+     * scheduler publication and the incoming thread's effects after the
+     * corresponding acquire.  This is required when a thread migrates PEs;
+     * the raw GCSPR write alone does not order guarded-control-stack memory.
+     */
+    .inst 0xd503227f               /* gcsb dsync */
+1:  ldp q0, q1, [x1, #(TARWIN_CONTEXT_Q0 + 0)]
     ldp q2, q3, [x1, #(TARWIN_CONTEXT_Q0 + 32)]
     ldp q4, q5, [x1, #(TARWIN_CONTEXT_Q0 + 64)]
     ldp q6, q7, [x1, #(TARWIN_CONTEXT_Q0 + 96)]
@@ -198,6 +504,76 @@ tarwin_aarch64_context_switch:
     ldp x25, x26, [x1, #48]
     ldp x27, x28, [x1, #64]
     ldp x29, x30, [x1, #80]
+    /* After this mode test a process-boundary switch executes no further
+     * context-restoration instruction before the barrier.  SB stops speculative
+     * execution of later instructions until the restoration is architecturally
+     * complete; ISB then discards any already-fetched instruction stream so the
+     * return path and every subsequent kernel/user transition execute in the
+     * incoming process context.  This pair is deliberate composition policy for
+     * §25.8, not an unconditional cost paid for same-job switches.
+     */
+    tbz x12, #1, 2f
+    sb
+    isb
+2:  ret
+
+/* Standalone ordinary floating-point/vector save and restore for the
+ * @KernelFloatingPoint bracket of Tarwin §12.10.  x0 is 16-byte-aligned
+ * caller-owned storage of 528 bytes: q0...q31 in order at offsets 0...496,
+ * FPCR at 512 and FPSR at 520.  These primitives deliberately contain no
+ * nesting, user-owner or interrupt policy; the scheduler owns the bracket.
+ * They are exact register copies, never a reinterpretation of thread state.
+ */
+.balign 16
+.globl tarwin_aarch64_fp_save
+tarwin_aarch64_fp_save:
+    bti c
+    stp q0, q1, [x0, #0]
+    stp q2, q3, [x0, #32]
+    stp q4, q5, [x0, #64]
+    stp q6, q7, [x0, #96]
+    stp q8, q9, [x0, #128]
+    stp q10, q11, [x0, #160]
+    stp q12, q13, [x0, #192]
+    stp q14, q15, [x0, #224]
+    stp q16, q17, [x0, #256]
+    stp q18, q19, [x0, #288]
+    stp q20, q21, [x0, #320]
+    stp q22, q23, [x0, #352]
+    stp q24, q25, [x0, #384]
+    stp q26, q27, [x0, #416]
+    stp q28, q29, [x0, #448]
+    stp q30, q31, [x0, #480]
+    mrs x9, fpcr
+    mrs x10, fpsr
+    str x9, [x0, #512]
+    str x10, [x0, #520]
+    ret
+
+.balign 16
+.globl tarwin_aarch64_fp_restore
+tarwin_aarch64_fp_restore:
+    bti c
+    ldr x9, [x0, #512]
+    ldr x10, [x0, #520]
+    msr fpcr, x9
+    msr fpsr, x10
+    ldp q0, q1, [x0, #0]
+    ldp q2, q3, [x0, #32]
+    ldp q4, q5, [x0, #64]
+    ldp q6, q7, [x0, #96]
+    ldp q8, q9, [x0, #128]
+    ldp q10, q11, [x0, #160]
+    ldp q12, q13, [x0, #192]
+    ldp q14, q15, [x0, #224]
+    ldp q16, q17, [x0, #256]
+    ldp q18, q19, [x0, #288]
+    ldp q20, q21, [x0, #320]
+    ldp q22, q23, [x0, #352]
+    ldp q24, q25, [x0, #384]
+    ldp q26, q27, [x0, #416]
+    ldp q28, q29, [x0, #448]
+    ldp q30, q31, [x0, #480]
     ret
 
 /* Unprivileged user-copy primitives.  The labels at each access and fixup are
@@ -208,6 +584,7 @@ tarwin_aarch64_context_switch:
 .balign 16
 .globl tarwin_aarch64_ldtr8
 tarwin_aarch64_ldtr8:
+    bti c
 .globl tarwin_aarch64_ldtr8_access
 tarwin_aarch64_ldtr8_access:
     ldtr x0, [x0]
@@ -222,6 +599,7 @@ tarwin_aarch64_ldtr8_fixup:
 .balign 16
 .globl tarwin_aarch64_sttr8
 tarwin_aarch64_sttr8:
+    bti c
 .globl tarwin_aarch64_sttr8_access
 tarwin_aarch64_sttr8_access:
     sttr x1, [x0]
@@ -232,6 +610,216 @@ tarwin_aarch64_sttr8_fixup:
     mov w0, #0
     ret
 
+/* Fault-recoverable byte copies through user permissions.  x0 is the kernel
+ * destination and x1 the user source for copyin; x0 is the user destination
+ * and x1 the kernel source for copyout.  x2 is the byte count.  The caller has
+ * already proven that the user span is inside the current process's valid user
+ * range and that the kernel span is private writable/readable kernel memory;
+ * these routines enforce only fail-closed zero/overflow shape and perform the
+ * user side exclusively with LDTR/STTR.  A user fault redirects ELR to the
+ * function's fixup, which returns zero to the copy caller.  Kernel-side faults
+ * are deliberately not recoverable.
+ *
+ * When source and destination have the same low three address bits, the copy
+ * first aligns both to eight bytes and then uses one unprivileged doubleword
+ * access per eight bytes.  Otherwise it remains a byte copy: using an
+ * unaligned unprivileged doubleword would depend on alignment-checking policy
+ * that Tarwin does not grant user memory access to relax.
+ */
+.balign 16
+.globl tarwin_aarch64_copyin
+tarwin_aarch64_copyin:
+    bti c
+    cbz x2, 8f
+    cbz x0, 9f
+    cbz x1, 9f
+    adds x3, x0, x2
+    b.cs 9f
+    adds x3, x1, x2
+    b.cs 9f
+    eor x3, x0, x1
+    tst x3, #7
+    b.ne 4f
+
+1:  tst x1, #7
+    b.eq 2f
+.globl tarwin_aarch64_copyin_head_access
+tarwin_aarch64_copyin_head_access:
+    ldtrb w9, [x1]
+    strb w9, [x0]
+    add x0, x0, #1
+    add x1, x1, #1
+    subs x2, x2, #1
+    cbnz x2, 1b
+    b 8f
+
+2:  cmp x2, #8
+    b.lo 3f
+.globl tarwin_aarch64_copyin_chunk_access
+tarwin_aarch64_copyin_chunk_access:
+    ldtr x9, [x1]
+    str x9, [x0]
+    add x0, x0, #8
+    add x1, x1, #8
+    subs x2, x2, #8
+    cmp x2, #8
+    b.hs 2b
+
+3:  cbz x2, 8f
+.globl tarwin_aarch64_copyin_tail_access
+tarwin_aarch64_copyin_tail_access:
+    ldtrb w9, [x1]
+    strb w9, [x0]
+    add x0, x0, #1
+    add x1, x1, #1
+    subs x2, x2, #1
+    cbnz x2, 3b
+    b 8f
+
+4:  /* The relative alignment differs; no number of common leading bytes can
+     * align both sides, so every user access stays byte granular.
+     */
+.globl tarwin_aarch64_copyin_byte_access
+tarwin_aarch64_copyin_byte_access:
+    ldtrb w9, [x1]
+    strb w9, [x0]
+    add x0, x0, #1
+    add x1, x1, #1
+    subs x2, x2, #1
+    cbnz x2, 4b
+
+8:  mov w0, #1
+    ret
+9:
+.globl tarwin_aarch64_copyin_fixup
+tarwin_aarch64_copyin_fixup:
+    mov w0, #0
+    ret
+
+.balign 16
+.globl tarwin_aarch64_copyout
+tarwin_aarch64_copyout:
+    bti c
+    cbz x2, 8f
+    cbz x0, 9f
+    cbz x1, 9f
+    adds x3, x0, x2
+    b.cs 9f
+    adds x3, x1, x2
+    b.cs 9f
+    eor x3, x0, x1
+    tst x3, #7
+    b.ne 4f
+
+1:  tst x0, #7
+    b.eq 2f
+    ldrb w9, [x1]
+.globl tarwin_aarch64_copyout_head_access
+tarwin_aarch64_copyout_head_access:
+    sttrb w9, [x0]
+    add x0, x0, #1
+    add x1, x1, #1
+    subs x2, x2, #1
+    cbnz x2, 1b
+    b 8f
+
+2:  cmp x2, #8
+    b.lo 3f
+    ldr x9, [x1]
+.globl tarwin_aarch64_copyout_chunk_access
+tarwin_aarch64_copyout_chunk_access:
+    sttr x9, [x0]
+    add x0, x0, #8
+    add x1, x1, #8
+    subs x2, x2, #8
+    cmp x2, #8
+    b.hs 2b
+
+3:  cbz x2, 8f
+    ldrb w9, [x1]
+.globl tarwin_aarch64_copyout_tail_access
+tarwin_aarch64_copyout_tail_access:
+    sttrb w9, [x0]
+    add x0, x0, #1
+    add x1, x1, #1
+    subs x2, x2, #1
+    cbnz x2, 3b
+    b 8f
+
+4:  /* See copyin: byte granularity is the exact conservative form when the
+     * two sides can never become doubleword-aligned together.
+     */
+    ldrb w9, [x1]
+.globl tarwin_aarch64_copyout_byte_access
+tarwin_aarch64_copyout_byte_access:
+    sttrb w9, [x0]
+    add x0, x0, #1
+    add x1, x1, #1
+    subs x2, x2, #1
+    cbnz x2, 4b
+
+8:  mov w0, #1
+    ret
+9:
+.globl tarwin_aarch64_copyout_fixup
+tarwin_aarch64_copyout_fixup:
+    mov w0, #0
+    ret
+
+/* Publish the exact link addresses expected by the exception dispatcher.
+ * x0 is caller-owned storage for fourteen UInt64 words in the order defined
+ * by ArmExpectedUserCopyFaults.  PC-relative address materialization keeps the
+ * table correct for the kernel's linked base without a runtime relocation or
+ * any dependence on Swift value layout.
+ */
+.balign 16
+.globl tarwin_aarch64_populate_user_copy_faults
+tarwin_aarch64_populate_user_copy_faults:
+    bti c
+    adrp x1, tarwin_aarch64_ldtr8_access
+    add x1, x1, :lo12:tarwin_aarch64_ldtr8_access
+    str x1, [x0, #0]
+    adrp x1, tarwin_aarch64_ldtr8_fixup
+    add x1, x1, :lo12:tarwin_aarch64_ldtr8_fixup
+    str x1, [x0, #8]
+    adrp x1, tarwin_aarch64_sttr8_access
+    add x1, x1, :lo12:tarwin_aarch64_sttr8_access
+    str x1, [x0, #16]
+    adrp x1, tarwin_aarch64_sttr8_fixup
+    add x1, x1, :lo12:tarwin_aarch64_sttr8_fixup
+    str x1, [x0, #24]
+    adrp x1, tarwin_aarch64_copyin_head_access
+    add x1, x1, :lo12:tarwin_aarch64_copyin_head_access
+    str x1, [x0, #32]
+    adrp x1, tarwin_aarch64_copyin_chunk_access
+    add x1, x1, :lo12:tarwin_aarch64_copyin_chunk_access
+    str x1, [x0, #40]
+    adrp x1, tarwin_aarch64_copyin_tail_access
+    add x1, x1, :lo12:tarwin_aarch64_copyin_tail_access
+    str x1, [x0, #48]
+    adrp x1, tarwin_aarch64_copyin_byte_access
+    add x1, x1, :lo12:tarwin_aarch64_copyin_byte_access
+    str x1, [x0, #56]
+    adrp x1, tarwin_aarch64_copyin_fixup
+    add x1, x1, :lo12:tarwin_aarch64_copyin_fixup
+    str x1, [x0, #64]
+    adrp x1, tarwin_aarch64_copyout_head_access
+    add x1, x1, :lo12:tarwin_aarch64_copyout_head_access
+    str x1, [x0, #72]
+    adrp x1, tarwin_aarch64_copyout_chunk_access
+    add x1, x1, :lo12:tarwin_aarch64_copyout_chunk_access
+    str x1, [x0, #80]
+    adrp x1, tarwin_aarch64_copyout_tail_access
+    add x1, x1, :lo12:tarwin_aarch64_copyout_tail_access
+    str x1, [x0, #88]
+    adrp x1, tarwin_aarch64_copyout_byte_access
+    add x1, x1, :lo12:tarwin_aarch64_copyout_byte_access
+    str x1, [x0, #96]
+    adrp x1, tarwin_aarch64_copyout_fixup
+    add x1, x1, :lo12:tarwin_aarch64_copyout_fixup
+    str x1, [x0, #104]
+    ret
+
 /* Install the vector table. x0 must be the 2,048-byte-aligned physical or
  * translation-visible address of tarwin_aarch64_vectors in the active kernel
  * map, as appropriate for the caller's translation stage.
@@ -239,6 +827,7 @@ tarwin_aarch64_sttr8_fixup:
 .balign 16
 .globl tarwin_aarch64_install_exception_vectors
 tarwin_aarch64_install_exception_vectors:
+    bti c
     tst x0, #0x7ff
     b.ne 9f
     msr vbar_el2, x0
@@ -255,6 +844,18 @@ tarwin_vector_stub_\number:
      * model-specific branch-history mitigation remains composition policy.
      */
     sb
+    /* Close the nesting window before touching entry state. Dispatchers may
+     * deliberately unmask interrupts after their frame exists, but entry must
+     * not be interruptible between publishing the nesting count and moving to
+     * the per-CPU exception stack. ERET restores the interrupted mask from
+     * SPSR for the frame being resumed.
+     */
+    msr daifset, #0xf
+    /* PSTATE.SSBS is part of the interrupted user context restored by ERET;
+     * hardware does not impose it on kernel entry. Establish the mandatory
+     * non-speculative-store-bypass kernel state before the first entry store.
+     */
+    msr ssbs, #1
     sub sp, sp, #TARWIN_VECTOR_TEMP
     stp x9, x10, [sp, #0]
     stp x11, x12, [sp, #16]
@@ -410,7 +1011,20 @@ tarwin_vector_common:
     str x9, [sp, #TARWIN_FRAME_FPCR]
     mrs x9, fpsr
     str x9, [sp, #TARWIN_FRAME_FPSR]
-    stp q0, q1, [sp, #(TARWIN_FRAME_Q0 + 0)]
+    /* GCSPR_EL0 is part of the interrupted user thread's control-flow state.
+     * It is not banked by exception entry and would otherwise follow whichever
+     * user thread last ran on this CPU.  Keep the field deterministic when the
+     * machine-wide feature is absent; the per-CPU publication is the only safe
+     * gate because the architected register does not exist before FEAT_GCS.
+     */
+    str xzr, [sp, #TARWIN_FRAME_USER_GCSPR]
+    mrs x9, tpidr_el1
+    cbz x9, tarwin_vector_no_percpu
+    ldr x10, [x9, #TARWIN_PERCPU_USER_GCS]
+    cbz x10, 1f
+    mrs x11, s3_3_c2_c5_1          /* GCSPR_EL0 */
+    str x11, [sp, #TARWIN_FRAME_USER_GCSPR]
+1:  stp q0, q1, [sp, #(TARWIN_FRAME_Q0 + 0)]
     stp q2, q3, [sp, #(TARWIN_FRAME_Q0 + 32)]
     stp q4, q5, [sp, #(TARWIN_FRAME_Q0 + 64)]
     stp q6, q7, [sp, #(TARWIN_FRAME_Q0 + 96)]
@@ -468,7 +1082,26 @@ tarwin_vector_common:
     msr fpcr, x10
     ldr x10, [x9, #TARWIN_FRAME_FPSR]
     msr fpsr, x10
-    ldp q0, q1, [x9, #(TARWIN_FRAME_Q0 + 0)]
+    /* Restore the user continuation pointer only when the machine-wide GCS
+     * gate is published.  A lower-EL return with a zero pointer is invalid
+     * composition state: every user thread owns nonzero guarded §11.3 control
+     * storage, so entering it without that storage would silently strip the
+     * backward-edge protection the process was proved to have.  Same-EL frames
+     * may legitimately capture the reset value before the first user thread;
+     * they restore the value they captured.
+     */
+    mrs x10, tpidr_el1
+    cbz x10, tarwin_vector_no_percpu
+    ldr x11, [x10, #TARWIN_PERCPU_USER_GCS]
+    cbz x11, 1f
+    ldr x12, [x9, #TARWIN_FRAME_USER_GCSPR]
+    ldr x13, [x9, #TARWIN_FRAME_KIND]
+    cmp x13, #8
+    b.hs 2f
+    b 3f
+2:  cbz x12, tarwin_vector_no_percpu
+3:  msr s3_3_c2_c5_1, x12          /* GCSPR_EL0 */
+1:  ldp q0, q1, [x9, #(TARWIN_FRAME_Q0 + 0)]
     ldp q2, q3, [x9, #(TARWIN_FRAME_Q0 + 32)]
     ldp q4, q5, [x9, #(TARWIN_FRAME_Q0 + 64)]
     ldp q6, q7, [x9, #(TARWIN_FRAME_Q0 + 96)]
@@ -532,6 +1165,7 @@ tarwin_vector_no_percpu:
 .balign 16
 .globl tarwin_aarch64_eret_frame
 tarwin_aarch64_eret_frame:
+    bti c
     /* The primitive's contract requires interrupts masked; enforce that
      * invariant here because every following instruction is a non-restartable
      * transition into the user frame.  The frame's SPSR determines the DAIF
@@ -552,7 +1186,19 @@ tarwin_aarch64_eret_frame:
     msr fpcr, x10
     ldr x10, [x18, #TARWIN_FRAME_FPSR]
     msr fpsr, x10
-    ldp q0, q1, [x18, #(TARWIN_FRAME_Q0 + 0)]
+    /* First user entry follows the same machine-wide GCS gate as exception
+     * return.  The frame carries the validated initial continuation pointer;
+     * zero is never a valid user control stack and is fatal composition state,
+     * not a user-enterable approximation.
+     */
+    mrs x10, tpidr_el1
+    cbz x10, tarwin_aarch64_bad_frame
+    ldr x11, [x10, #TARWIN_PERCPU_USER_GCS]
+    cbz x11, 1f
+    ldr x12, [x18, #TARWIN_FRAME_USER_GCSPR]
+    cbz x12, tarwin_aarch64_bad_frame
+    msr s3_3_c2_c5_1, x12          /* GCSPR_EL0 */
+1:  ldp q0, q1, [x18, #(TARWIN_FRAME_Q0 + 0)]
     ldp q2, q3, [x18, #(TARWIN_FRAME_Q0 + 32)]
     ldp q4, q5, [x18, #(TARWIN_FRAME_Q0 + 64)]
     ldp q6, q7, [x18, #(TARWIN_FRAME_Q0 + 96)]
@@ -587,19 +1233,150 @@ tarwin_aarch64_eret_frame:
     ldr x18, [x18, #144]
     eret
 
+/* Invalid first-entry composition is unrecoverable before there is a user
+ * thread or a valid kernel continuation to which control could be returned.
+ * Keep the CPU offline with every architected exception masked.
+ */
+tarwin_aarch64_bad_frame:
+    msr daifset, #0xf
+0:  wfi
+    b 0b
+
 /* PSCI SMC conduit.  The caller validates function IDs and owns concurrency. */
 .balign 16
 .globl tarwin_psci_smc
 tarwin_psci_smc:
+    bti c
     dsb sy
     smc #0
     isb
     ret
 
+/* Fully witnessed translation-root replacement.  In addition to the two root
+ * values, the caller supplies the exact machine-wide TCR, TCR2 (or all ones
+ * when TCR2 is absent), PIR/PIRE0 and MAIR values constructed by
+ * ArmEL2TranslationConfiguration.  The switch is valid only with every DAIF
+ * exception class masked, PAN active, SPSEL=1, the MMU already enabled in the
+ * VHE host regime, and all live kernel execution state in the high half.
+ * x8 is an internal direct/guarded discriminator, not an argument.
+ */
+.balign 16
+tarwin_w1_switch_configured_common:
+    mrs x7, CurrentEL
+    cmp x7, #8
+    b.ne 90f
+    mov x7, #((1 << 27) | (1 << 31))
+    movk x7, #(1 << 2), lsl #32  /* HCR bit 34 in the upper word. */
+    mrs x9, hcr_el2
+    and x10, x9, x7
+    cmp x10, x7
+    b.ne 90f
+    mrs x7, sctlr_el2
+    tbz x7, #0, 90f              /* SCTLR_EL2.M */
+    mrs x7, spsel
+    cbz x7, 90f
+    mrs x7, daif
+    and x7, x7, #0x3c0
+    cmp x7, #0x3c0
+    b.ne 90f
+    mrs x7, pan
+    cbz x7, 90f
+
+    /* Both physical roots are nonzero, distinct and 16 KiB aligned.  The
+     * user value may carry an ASID in bits [63:48], so extract its low 48
+     * bits before testing the physical root itself.  The host TTBR1 witness
+     * never carries high tag bits.
+     */
+    orr x7, x0, x1
+    tst x7, #0x3fff
+    b.ne 90f
+    lsl x7, x0, #16
+    lsr x7, x7, #16
+    cbz x7, 90f
+    cmp x7, x1
+    b.eq 90f
+    cbz x1, 90f
+    lsr x7, x1, #48
+    cbnz x7, 90f
+
+    /* Root switching must never inherit a different translation or memory-
+     * attribute meaning.  TCR2 is skipped only for the direct layout on a
+     * pre-FEAT_TCR2 machine, represented by an all-ones witness.
+     */
+    mrs x7, tcr_el2
+    cmp x7, x2
+    b.ne 90f
+    mrs x7, mair_el2
+    cmp x7, x6
+    b.ne 90f
+    mov x7, #-1
+    cmp x3, x7
+    b.eq 91f
+    mrs x7, s3_4_c2_c0_3          /* TCR2_EL2 */
+    cmp x7, x3
+    b.ne 90f
+91: cbz x8, 92f
+    cmp x3, #2                    /* TCR2_EL2.PIE alone. */
+    b.ne 90f
+    mrs x7, s3_4_c10_c2_3         /* PIR_EL2 */
+    cmp x7, x4
+    b.ne 90f
+    mrs x7, s3_4_c10_c2_2         /* PIRE0_EL2 */
+    cmp x7, x5
+    b.ne 90f
+92:
+    /* The immutable host root witness is the live upper-half root.  Kernel
+     * execution, return state, vectors and per-CPU memory must already be in
+     * the high half; otherwise replacing the lower root could resume through
+     * an unmapped or wrongly typed kernel address.
+     */
+    mrs x7, s3_4_c2_c0_1          /* TTBR1_EL2 */
+    cmp x7, x1
+    b.ne 90f
+    mov x7, #0xffff800000000000
+    adr x9, .
+    cmp x9, x7
+    b.lo 90f
+    cmp x30, x7
+    b.lo 90f
+    mov x9, sp
+    cmp x9, x7
+    b.lo 90f
+    mrs x9, vbar_el2
+    cmp x9, x7
+    b.lo 90f
+    mrs x9, tpidr_el1
+    cmp x9, x7
+    b.lo 90f
+
+    dsb ishst
+    msr ttbr0_el2, x0
+    isb
+    mov w0, #1
+    ret
+90: mov w0, #0
+    ret
+
+.balign 16
+.globl tarwin_w1_switch_user_root_configured
+tarwin_w1_switch_user_root_configured:
+    bti c
+    mov x8, #0
+    b tarwin_w1_switch_configured_common
+
+.balign 16
+.globl tarwin_w1_switch_guarded_root_configured
+tarwin_w1_switch_guarded_root_configured:
+    bti c
+    mov x8, #1
+    b tarwin_w1_switch_configured_common
+
 /* Translation-root primitives used by RootSwitch.swift.  VHE places user and
  * kernel stage-one translations in the EL2&0 regime.  User-root replacement
  * never mutates the immutable host root: x1 is a witness that must equal the
- * live TTBR1_EL2 before TTBR0_EL2 changes.
+ * live TTBR1_EL2 before TTBR0_EL2 changes.  The unconfigured forms are a
+ * compatibility boundary for early probes; new composition uses the fully
+ * witnessed configured operations above.
  */
 .balign 16
 tarwin_w1_switch_common:
@@ -617,11 +1394,34 @@ tarwin_w1_switch_common:
 .balign 16
 .globl tarwin_w1_switch_user_root
 tarwin_w1_switch_user_root:
+    bti c
+    /* The unlabelled compatibility entry supplies no ASID.  It uses ASID
+     * zero for every process, so correctness across address spaces requires
+     * invalidating the local lower-half translations before publication.
+     * ASID-aware callers use the tagged entry below and retain translations.
+     */
+    tlbi vmalle1is
+    dsb ish
+    b tarwin_w1_switch_common
+
+.balign 16
+.globl tarwin_w1_switch_user_root_tagged
+tarwin_w1_switch_user_root_tagged:
+    bti c
     b tarwin_w1_switch_common
 
 .balign 16
 .globl tarwin_w1_switch_guarded_root
 tarwin_w1_switch_guarded_root:
+    bti c
+    tlbi vmalle1is
+    dsb ish
+    b tarwin_w1_switch_common
+
+.balign 16
+.globl tarwin_w1_switch_guarded_root_tagged
+tarwin_w1_switch_guarded_root_tagged:
+    bti c
     b tarwin_w1_switch_common
 
 /* Check one writable host translation with AT S1E2W.  x0 is the expected host
@@ -632,6 +1432,7 @@ tarwin_w1_switch_guarded_root:
 .balign 16
 .globl tarwin_w1_check_host_write
 tarwin_w1_check_host_write:
+    bti c
     mrs x3, s3_4_c2_c0_1
     cmp x3, x0
     b.ne 9f
@@ -658,6 +1459,7 @@ tarwin_w1_check_host_write:
 .balign 16
 .globl tarwin_aarch64_daif_mask
 tarwin_aarch64_daif_mask:
+    bti c
     mrs x0, daif
     msr daifset, #0xf
     ret
@@ -665,12 +1467,14 @@ tarwin_aarch64_daif_mask:
 .balign 16
 .globl tarwin_aarch64_daif_read
 tarwin_aarch64_daif_read:
+    bti c
     mrs x0, daif
     ret
 
 .balign 16
 .globl tarwin_aarch64_daif_write
 tarwin_aarch64_daif_write:
+    bti c
     msr daif, x0
     isb
     ret
@@ -680,12 +1484,14 @@ tarwin_aarch64_daif_write:
 .balign 16
 .globl tarwin_aarch64_read_percpu_base
 tarwin_aarch64_read_percpu_base:
+    bti c
     mrs x0, tpidr_el1
     ret
 
 .balign 16
 .globl tarwin_aarch64_write_percpu_base
 tarwin_aarch64_write_percpu_base:
+    bti c
     msr tpidr_el1, x0
     isb
     ret
@@ -694,12 +1500,14 @@ tarwin_aarch64_write_percpu_base:
 .balign 16
 .globl tarwin_aarch64_read_mpidr
 tarwin_aarch64_read_mpidr:
+    bti c
     mrs x0, mpidr_el1
     ret
 
 .balign 16
 .globl tarwin_aarch64_read_cntfrq
 tarwin_aarch64_read_cntfrq:
+    bti c
     mrs x0, cntfrq_el0
     isb
     ret
@@ -707,8 +1515,80 @@ tarwin_aarch64_read_cntfrq:
 .balign 16
 .globl tarwin_aarch64_read_cntvct
 tarwin_aarch64_read_cntvct:
+    bti c
     isb
     mrs x0, cntvct_el0
+    ret
+
+/* Physical-counter and EL2 physical-timer primitives.  The kernel programs
+ * CNTHP (not the EL1 physical timer owned by a guest or lower-level runtime)
+ * for host deadlines.  Swift validates control policy; writes carry the ISB
+ * needed before depending on the newly programmed comparator state.
+ */
+.balign 16
+.globl tarwin_aarch64_read_cntpct
+tarwin_aarch64_read_cntpct:
+    bti c
+    isb
+    mrs x0, cntpct_el0
+    ret
+
+.balign 16
+.globl tarwin_aarch64_read_cnthp_ctl
+tarwin_aarch64_read_cnthp_ctl:
+    bti c
+    mrs x0, cnthp_ctl_el2
+    ret
+
+.balign 16
+.globl tarwin_aarch64_write_cnthp_ctl
+tarwin_aarch64_write_cnthp_ctl:
+    bti c
+    msr cnthp_ctl_el2, x0
+    isb
+    ret
+
+.balign 16
+.globl tarwin_aarch64_read_cnthp_cval
+tarwin_aarch64_read_cnthp_cval:
+    bti c
+    mrs x0, cnthp_cval_el2
+    ret
+
+.balign 16
+.globl tarwin_aarch64_write_cnthp_cval
+tarwin_aarch64_write_cnthp_cval:
+    bti c
+    msr cnthp_cval_el2, x0
+    isb
+    ret
+
+.balign 16
+.globl tarwin_aarch64_write_cnthp_tval
+tarwin_aarch64_write_cnthp_tval:
+    bti c
+    msr cnthp_tval_el2, x0
+    isb
+    ret
+
+/* FEAT_RNG architectural entropy registers.  These entry points are valid
+ * only after machine-wide feature admission; executing them without that
+ * proof is a composition bug because the register encodings do not exist on
+ * earlier hardware.  RNDRRS is the reseeding form used when the kernel needs
+ * fresh-conditioned entropy rather than merely another output word.
+ */
+.balign 16
+.globl tarwin_aarch64_rndr
+tarwin_aarch64_rndr:
+    bti c
+    mrs x0, rndr
+    ret
+
+.balign 16
+.globl tarwin_aarch64_rndrrs
+tarwin_aarch64_rndrrs:
+    bti c
+    mrs x0, rndrrs
     ret
 
 /* Fill seventeen words in the exact order consumed by ArmProcessorFeatures:
@@ -726,6 +1606,7 @@ tarwin_aarch64_read_cntvct:
 .balign 16
 .globl tarwin_aarch64_read_id_registers
 tarwin_aarch64_read_id_registers:
+    bti c
     mrs x2, CurrentEL
     str x2, [x0, #0]
     mrs x2, id_aa64pfr0_el1
@@ -769,12 +1650,14 @@ tarwin_aarch64_read_id_registers:
 .balign 16
 .globl tarwin_aarch64_read_hcr
 tarwin_aarch64_read_hcr:
+    bti c
     mrs x0, hcr_el2
     ret
 
 .balign 16
 .globl tarwin_aarch64_write_hcr
 tarwin_aarch64_write_hcr:
+    bti c
     msr hcr_el2, x0
     isb
     ret
@@ -782,25 +1665,86 @@ tarwin_aarch64_write_hcr:
 .balign 16
 .globl tarwin_aarch64_read_cptr
 tarwin_aarch64_read_cptr:
+    bti c
     mrs x0, cptr_el2
     ret
 
 .balign 16
 .globl tarwin_aarch64_write_cptr
 tarwin_aarch64_write_cptr:
+    bti c
     msr cptr_el2, x0
+    isb
+    ret
+
+/* CPACR_EL1 remains the architected lower-exception-level floating-point,
+ * SVE and SME access control in the VHE host regime.  CPTR_EL2 controls EL2
+ * execution and must not be repurposed as the per-user lazy-unit mask.  The
+ * write is followed by ISB so the next ERET observes the exact mask.
+ */
+.balign 16
+.globl tarwin_aarch64_read_cpacr
+tarwin_aarch64_read_cpacr:
+    bti c
+    mrs x0, cpacr_el1
+    ret
+
+.balign 16
+.globl tarwin_aarch64_write_cpacr
+tarwin_aarch64_write_cpacr:
+    bti c
+    msr cpacr_el1, x0
+    isb
+    ret
+
+/* ZCR_EL2/SMCR_EL2 are encoded numerically because the baseline assembler
+ * target deliberately does not enable the optional SVE/SME instruction
+ * namespaces.  In the VHE host regime these are the host vector-length
+ * controls; using an EL12 alias would instead describe guest state.  The ISB
+ * is conservative composition ordering for a control value consumed by the
+ * next exception return.
+ */
+.balign 16
+.globl tarwin_aarch64_read_zcr
+tarwin_aarch64_read_zcr:
+    bti c
+    mrs x0, s3_4_c1_c2_0          /* ZCR_EL2 */
+    ret
+
+.balign 16
+.globl tarwin_aarch64_write_zcr
+tarwin_aarch64_write_zcr:
+    bti c
+    msr s3_4_c1_c2_0, x0          /* ZCR_EL2 */
+    isb
+    ret
+
+.balign 16
+.globl tarwin_aarch64_read_smcr
+tarwin_aarch64_read_smcr:
+    bti c
+    mrs x0, s3_4_c1_c2_6          /* SMCR_EL2 */
+    ret
+
+.balign 16
+.globl tarwin_aarch64_write_smcr
+tarwin_aarch64_write_smcr:
+    bti c
+    msr s3_4_c1_c2_6, x0          /* SMCR_EL2 */
     isb
     ret
 
 .balign 16
 .globl tarwin_aarch64_read_sctlr
 tarwin_aarch64_read_sctlr:
+    bti c
     mrs x0, sctlr_el2
     ret
 
 .balign 16
 .globl tarwin_aarch64_write_sctlr
 tarwin_aarch64_write_sctlr:
+    bti c
     msr sctlr_el2, x0
     isb
     ret
@@ -808,6 +1752,7 @@ tarwin_aarch64_write_sctlr:
 .balign 16
 .globl tarwin_aarch64_write_tcr
 tarwin_aarch64_write_tcr:
+    bti c
     msr tcr_el2, x0
     isb
     ret
@@ -815,13 +1760,101 @@ tarwin_aarch64_write_tcr:
 .balign 16
 .globl tarwin_aarch64_write_mair
 tarwin_aarch64_write_mair:
+    bti c
     msr mair_el2, x0
+    isb
+    ret
+
+/* Translation-root installation is initial-bootstrap state, unlike the
+ * witness-checked live replacement operations above.  TTBR1_EL2 is encoded
+ * numerically because older cross-assemblers do not name the VHE register.
+ */
+.balign 16
+.globl tarwin_aarch64_read_ttbr0
+tarwin_aarch64_read_ttbr0:
+    bti c
+    mrs x0, ttbr0_el2
+    ret
+
+.balign 16
+.globl tarwin_aarch64_write_ttbr0
+tarwin_aarch64_write_ttbr0:
+    bti c
+    msr ttbr0_el2, x0
+    isb
+    ret
+
+.balign 16
+.globl tarwin_aarch64_read_ttbr1
+tarwin_aarch64_read_ttbr1:
+    bti c
+    mrs x0, s3_4_c2_c0_1
+    ret
+
+.balign 16
+.globl tarwin_aarch64_write_ttbr1
+tarwin_aarch64_write_ttbr1:
+    bti c
+    msr s3_4_c2_c0_1, x0
+    isb
+    ret
+
+.balign 16
+.globl tarwin_aarch64_read_tcr
+tarwin_aarch64_read_tcr:
+    bti c
+    mrs x0, tcr_el2
+    ret
+
+.balign 16
+.globl tarwin_aarch64_read_tcr2
+tarwin_aarch64_read_tcr2:
+    bti c
+    mrs x0, s3_4_c2_c0_3
+    ret
+
+.balign 16
+.globl tarwin_aarch64_write_tcr2
+tarwin_aarch64_write_tcr2:
+    bti c
+    msr s3_4_c2_c0_3, x0
+    isb
+    ret
+
+.balign 16
+.globl tarwin_aarch64_read_pir
+tarwin_aarch64_read_pir:
+    bti c
+    mrs x0, s3_4_c10_c2_3
+    ret
+
+.balign 16
+.globl tarwin_aarch64_write_pir
+tarwin_aarch64_write_pir:
+    bti c
+    msr s3_4_c10_c2_3, x0
+    isb
+    ret
+
+.balign 16
+.globl tarwin_aarch64_read_pire0
+tarwin_aarch64_read_pire0:
+    bti c
+    mrs x0, s3_4_c10_c2_2
+    ret
+
+.balign 16
+.globl tarwin_aarch64_write_pire0
+tarwin_aarch64_write_pire0:
+    bti c
+    msr s3_4_c10_c2_2, x0
     isb
     ret
 
 .balign 16
 .globl tarwin_aarch64_set_pan
 tarwin_aarch64_set_pan:
+    bti c
     msr pan, #1
     isb
     ret
@@ -835,6 +1868,7 @@ tarwin_aarch64_set_pan:
 .balign 16
 .globl tarwin_aarch64_tlbi
 tarwin_aarch64_tlbi:
+    bti c
     dsb ishst
     cmp x0, #1
     b.eq 1f
@@ -844,6 +1878,10 @@ tarwin_aarch64_tlbi:
     b.eq 3f
     cmp x0, #4
     b.eq 4f
+    cmp x0, #5
+    b.eq 6f
+    cmp x0, #6
+    b.eq 7f
     mov w0, #0
     ret
 1:  tlbi vae1is, x1
@@ -853,7 +1891,36 @@ tarwin_aarch64_tlbi:
 3:  tlbi aside1is, x1
     b 5f
 4:  tlbi vmalle1is
+    b 5f
+6:  tlbi rvae1is, x1
+    b 5f
+7:  tlbi rvale1is, x1
 5:  dsb ish
+    isb
+    mov w0, #1
+    ret
+
+/* Stage-two TLB invalidation for the VM context currently installed in
+ * VTTBR_EL2.  x0 is ArmStage2TlbiOp's raw value and x1 the operand produced
+ * by armStage2TlbiOperand.  The barrier contract is the same as the stage-one
+ * primitive: the leading DSB orders the page-table write before broadcast
+ * invalidation and the trailing DSB waits for that invalidation to complete.
+ */
+.balign 16
+.globl tarwin_aarch64_tlbi_stage2
+tarwin_aarch64_tlbi_stage2:
+    bti c
+    dsb ishst
+    cmp x0, #1
+    b.eq 1f
+    cmp x0, #2
+    b.eq 2f
+    mov w0, #0
+    ret
+1:  tlbi ipas2e1is, x1
+    b 3f
+2:  tlbi vmalls12e1is
+3:  dsb ish
     isb
     mov w0, #1
     ret
@@ -865,6 +1932,7 @@ tarwin_aarch64_tlbi:
 .balign 16
 .globl tarwin_aarch64_icc_read_iar1
 tarwin_aarch64_icc_read_iar1:
+    bti c
     mrs x0, icc_iar1_el1
     isb
     ret
@@ -872,6 +1940,7 @@ tarwin_aarch64_icc_read_iar1:
 .balign 16
 .globl tarwin_aarch64_icc_write_eoir1
 tarwin_aarch64_icc_write_eoir1:
+    bti c
     msr icc_eoir1_el1, x0
     isb
     ret
@@ -879,13 +1948,22 @@ tarwin_aarch64_icc_write_eoir1:
 .balign 16
 .globl tarwin_aarch64_icc_write_dir
 tarwin_aarch64_icc_write_dir:
+    bti c
     msr icc_dir_el1, x0
     isb
     ret
 
 .balign 16
+.globl tarwin_aarch64_icc_read_pmr
+tarwin_aarch64_icc_read_pmr:
+    bti c
+    mrs x0, icc_pmr_el1
+    ret
+
+.balign 16
 .globl tarwin_aarch64_icc_write_pmr
 tarwin_aarch64_icc_write_pmr:
+    bti c
     msr icc_pmr_el1, x0
     isb
     ret
@@ -893,6 +1971,7 @@ tarwin_aarch64_icc_write_pmr:
 .balign 16
 .globl tarwin_aarch64_icc_write_bpr1
 tarwin_aarch64_icc_write_bpr1:
+    bti c
     msr icc_bpr1_el1, x0
     isb
     ret
@@ -900,6 +1979,7 @@ tarwin_aarch64_icc_write_bpr1:
 .balign 16
 .globl tarwin_aarch64_icc_write_igrpen1
 tarwin_aarch64_icc_write_igrpen1:
+    bti c
     msr icc_igrpen1_el1, x0
     isb
     ret
@@ -907,12 +1987,14 @@ tarwin_aarch64_icc_write_igrpen1:
 .balign 16
 .globl tarwin_aarch64_icc_read_igrpen1
 tarwin_aarch64_icc_read_igrpen1:
+    bti c
     mrs x0, icc_igrpen1_el1
     ret
 
 .balign 16
 .globl tarwin_aarch64_icc_write_sgi1r
 tarwin_aarch64_icc_write_sgi1r:
+    bti c
     msr icc_sgi1r_el1, x0
     isb
     ret
@@ -920,19 +2002,29 @@ tarwin_aarch64_icc_write_sgi1r:
 .balign 16
 .globl tarwin_aarch64_icc_read_sre_el2
 tarwin_aarch64_icc_read_sre_el2:
+    bti c
     mrs x0, icc_sre_el2
     ret
 
 .balign 16
 .globl tarwin_aarch64_icc_write_sre_el2
 tarwin_aarch64_icc_write_sre_el2:
+    bti c
     msr icc_sre_el2, x0
     isb
     ret
 
 .balign 16
+.globl tarwin_aarch64_icc_read_ctlr_el1
+tarwin_aarch64_icc_read_ctlr_el1:
+    bti c
+    mrs x0, icc_ctlr_el1
+    ret
+
+.balign 16
 .globl tarwin_aarch64_icc_write_ctlr_el1
 tarwin_aarch64_icc_write_ctlr_el1:
+    bti c
     /* There is no ICC_CTLR_EL2 encoding.  With the EL2 system-register
      * interface enabled, the EL1 control register is the architected CPU
      * interface control used by a VHE EL2 kernel.
@@ -950,18 +2042,21 @@ tarwin_aarch64_icc_write_ctlr_el1:
 .balign 16
 .globl tarwin_aarch64_read_erridr
 tarwin_aarch64_read_erridr:
+    bti c
     mrs x0, erridr_el1
     ret
 
 .balign 16
 .globl tarwin_aarch64_read_errselr
 tarwin_aarch64_read_errselr:
+    bti c
     mrs x0, errselr_el1
     ret
 
 .balign 16
 .globl tarwin_aarch64_write_errselr
 tarwin_aarch64_write_errselr:
+    bti c
     msr errselr_el1, x0
     isb
     ret
@@ -969,18 +2064,21 @@ tarwin_aarch64_write_errselr:
 .balign 16
 .globl tarwin_aarch64_read_erxfr
 tarwin_aarch64_read_erxfr:
+    bti c
     mrs x0, erxfr_el1
     ret
 
 .balign 16
 .globl tarwin_aarch64_read_erxstatus
 tarwin_aarch64_read_erxstatus:
+    bti c
     mrs x0, erxstatus_el1
     ret
 
 .balign 16
 .globl tarwin_aarch64_write_erxstatus
 tarwin_aarch64_write_erxstatus:
+    bti c
     msr erxstatus_el1, x0
     isb
     ret
@@ -988,7 +2086,24 @@ tarwin_aarch64_write_erxstatus:
 .balign 16
 .globl tarwin_aarch64_read_erxaddr
 tarwin_aarch64_read_erxaddr:
+    bti c
     mrs x0, erxaddr_el1
+    ret
+
+/* Clean the cache line containing kernel virtual address x0 to the point of
+ * coherency and wait for completion.  The leading DSB closes the window in
+ * which the property-table store could otherwise pass the cache maintenance
+ * operation; the trailing DSB makes a following redistributor or ITS write
+ * occur only after the clean is system-visible.  This primitive is for rare
+ * control-memory publication, so the system-wide barrier is deliberate.
+ */
+.balign 16
+.globl tarwin_aarch64_cache_clean_poc
+tarwin_aarch64_cache_clean_poc:
+    bti c
+    dsb sy
+    dc cvac, x0
+    dsb sy
     ret
 
 /* Volatile memory-mapped I/O primitives.  Swift has no volatile memory
@@ -1000,6 +2115,7 @@ tarwin_aarch64_read_erxaddr:
 .balign 16
 .globl tarwin_aarch64_mmio_load8
 tarwin_aarch64_mmio_load8:
+    bti c
     dmb sy
     ldrb w0, [x0]
     dmb sy
@@ -1008,6 +2124,7 @@ tarwin_aarch64_mmio_load8:
 .balign 16
 .globl tarwin_aarch64_mmio_load16
 tarwin_aarch64_mmio_load16:
+    bti c
     dmb sy
     ldrh w0, [x0]
     dmb sy
@@ -1016,6 +2133,7 @@ tarwin_aarch64_mmio_load16:
 .balign 16
 .globl tarwin_aarch64_mmio_load32
 tarwin_aarch64_mmio_load32:
+    bti c
     dmb sy
     ldr w0, [x0]
     dmb sy
@@ -1024,6 +2142,7 @@ tarwin_aarch64_mmio_load32:
 .balign 16
 .globl tarwin_aarch64_mmio_load64
 tarwin_aarch64_mmio_load64:
+    bti c
     dmb sy
     ldr x0, [x0]
     dmb sy
@@ -1032,6 +2151,7 @@ tarwin_aarch64_mmio_load64:
 .balign 16
 .globl tarwin_aarch64_mmio_store8
 tarwin_aarch64_mmio_store8:
+    bti c
     dmb sy
     strb w1, [x0]
     dmb sy
@@ -1040,6 +2160,7 @@ tarwin_aarch64_mmio_store8:
 .balign 16
 .globl tarwin_aarch64_mmio_store16
 tarwin_aarch64_mmio_store16:
+    bti c
     dmb sy
     strh w1, [x0]
     dmb sy
@@ -1048,6 +2169,7 @@ tarwin_aarch64_mmio_store16:
 .balign 16
 .globl tarwin_aarch64_mmio_store32
 tarwin_aarch64_mmio_store32:
+    bti c
     dmb sy
     str w1, [x0]
     dmb sy
@@ -1056,6 +2178,7 @@ tarwin_aarch64_mmio_store32:
 .balign 16
 .globl tarwin_aarch64_mmio_store64
 tarwin_aarch64_mmio_store64:
+    bti c
     dmb sy
     str x1, [x0]
     dmb sy
@@ -1067,20 +2190,66 @@ tarwin_aarch64_mmio_store64:
 .balign 16
 .globl tarwin_aarch64_mmio_order
 tarwin_aarch64_mmio_order:
+    bti c
     dmb sy
     ret
 
 .balign 16
 .globl tarwin_aarch64_mmio_sync
 tarwin_aarch64_mmio_sync:
+    bti c
     dsb sy
     isb
+    ret
+
+/* Optional FEAT_GCS control primitives.  They are called only after the SMP
+ * composition proves FEAT_GCS machine-wide.  Numeric system-register and GCSB
+ * encodings keep the baseline assembler independent of optional extensions.
+ * GCSCR policy is deliberately constructed by the security composition; these
+ * entry points perform raw serialized access only.
+ */
+.balign 16
+.globl tarwin_aarch64_read_gcscr
+tarwin_aarch64_read_gcscr:
+    bti c
+    mrs x0, s3_4_c2_c5_0           /* GCSCR_EL2 */
+    ret
+
+.balign 16
+.globl tarwin_aarch64_write_gcscr
+tarwin_aarch64_write_gcscr:
+    bti c
+    msr s3_4_c2_c5_0, x0           /* GCSCR_EL2 */
+    isb
+    ret
+
+.balign 16
+.globl tarwin_aarch64_read_gcspr
+tarwin_aarch64_read_gcspr:
+    bti c
+    mrs x0, s3_4_c2_c5_1           /* GCSPR_EL2 */
+    ret
+
+.balign 16
+.globl tarwin_aarch64_write_gcspr
+tarwin_aarch64_write_gcspr:
+    bti c
+    msr s3_4_c2_c5_1, x0           /* GCSPR_EL2 */
+    isb
+    ret
+
+.balign 16
+.globl tarwin_aarch64_gcsb_dsync
+tarwin_aarch64_gcsb_dsync:
+    bti c
+    .inst 0xd503227f               /* gcsb dsync */
     ret
 
 /* Scheduler and spin-wait hints. */
 .balign 16
 .globl tarwin_aarch64_wfi
 tarwin_aarch64_wfi:
+    bti c
     dsb sy
     wfi
     ret
@@ -1088,12 +2257,14 @@ tarwin_aarch64_wfi:
 .balign 16
 .globl tarwin_aarch64_sev
 tarwin_aarch64_sev:
+    bti c
     sev
     ret
 
 .balign 16
 .globl tarwin_aarch64_pause
 tarwin_aarch64_pause:
+    bti c
     yield
     ret
 

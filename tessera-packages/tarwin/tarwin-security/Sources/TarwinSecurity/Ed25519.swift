@@ -31,16 +31,22 @@ struct EdField {
 
   static func != (a: EdField, b: EdField) -> Bool { !(a == b) }
 
-  private static func limbs(_ x: (UInt64, UInt64, UInt64, UInt64)) -> [UInt64] {
+  private static func limbs(_ x: (UInt64, UInt64, UInt64, UInt64)) -> InlineArray<4, UInt64> {
     [x.0, x.1, x.2, x.3]
+  }
+
+  private static func pLimbs() -> InlineArray<4, UInt64> {
+    [p0, UInt64.max, UInt64.max, p3]
   }
 
   /// Is the 256-bit integer x >= p? Compares high limbs first.
   private static func geqP(_ x: (UInt64, UInt64, UInt64, UInt64)) -> Bool {
-    let p: [UInt64] = [p0, UInt64.max, UInt64.max, p3]
+    let p = pLimbs()
     let l = limbs(x)
-    for i in stride(from: 3, through: 0, by: -1) {
+    var i = 3
+    while i >= 0 {
       if l[i] != p[i] { return l[i] > p[i] }
+      i -= 1
     }
     return true
   }
@@ -49,9 +55,9 @@ struct EdField {
   private static func subP(_ x: (UInt64, UInt64, UInt64, UInt64))
     -> (UInt64, UInt64, UInt64, UInt64)
   {
-    let p: [UInt64] = [p0, UInt64.max, UInt64.max, p3]
+    let p = pLimbs()
     let l = limbs(x)
-    var out = [UInt64](repeating: 0, count: 4)
+    var out = InlineArray<4, UInt64>(repeating: 0)
     var borrow: UInt64 = 0
     for i in 0..<4 {
       let (d1, b1) = l[i].subtractingReportingOverflow(p[i])
@@ -74,7 +80,7 @@ struct EdField {
   static func add(_ a: EdField, _ b: EdField) -> EdField {
     let al = limbs(a.v)
     let bl = limbs(b.v)
-    var out = [UInt64](repeating: 0, count: 4)
+    var out = InlineArray<4, UInt64>(repeating: 0)
     var carry: UInt64 = 0
     for i in 0..<4 {
       let (s1, c1) = al[i].addingReportingOverflow(bl[i])
@@ -90,7 +96,7 @@ struct EdField {
   static func sub(_ a: EdField, _ b: EdField) -> EdField {
     let al = limbs(a.v)
     let bl = limbs(b.v)
-    var out = [UInt64](repeating: 0, count: 4)
+    var out = InlineArray<4, UInt64>(repeating: 0)
     var borrow: UInt64 = 0
     for i in 0..<4 {
       let (d1, b1) = al[i].subtractingReportingOverflow(bl[i])
@@ -101,7 +107,7 @@ struct EdField {
     if borrow > 0 {
       // a - b negative: the wrapped 256-bit difference plus p, itself
       // wrapping once, is the canonical positive representative in [0, p).
-      let p: [UInt64] = [p0, UInt64.max, UInt64.max, p3]
+      let p = pLimbs()
       var carry: UInt64 = 0
       for i in 0..<4 {
         let (s1, c1) = out[i].addingReportingOverflow(p[i])
@@ -116,7 +122,7 @@ struct EdField {
   static func mul(_ a: EdField, _ b: EdField) -> EdField {
     let al = limbs(a.v)
     let bl = limbs(b.v)
-    var wide = [UInt64](repeating: 0, count: 8)
+    var wide = InlineArray<8, UInt64>(repeating: 0)
     for i in 0..<4 {
       var carry: UInt64 = 0
       for j in 0..<4 {
@@ -167,9 +173,9 @@ struct EdField {
   static func pow(_ base: EdField, exponent: (UInt64, UInt64, UInt64, UInt64)) -> EdField {
     var result = EdField.one
     var power = base
-    let e = [exponent.0, exponent.1, exponent.2, exponent.3]
-    for limb in e {
-      var bits = limb
+    let e: InlineArray<4, UInt64> = [exponent.0, exponent.1, exponent.2, exponent.3]
+    for limbIndex in 0..<4 {
+      var bits = e[limbIndex]
       for _ in 0..<64 {
         if bits & 1 == 1 { result = mul(result, power) }
         power = square(power)
@@ -186,13 +192,17 @@ struct EdField {
 
   /// Parse a canonical little-endian field element; nil when the encoding is
   /// not below p.
-  static func decodeCanonical(_ bytes: [UInt8]) -> EdField? {
+  static func decodeCanonical(
+    _ bytes: UnsafeRawBufferPointer, clearingSignBit: Bool = false
+  ) -> EdField? {
     guard bytes.count == 32 else { return nil }
-    var l = [UInt64](repeating: 0, count: 4)
+    var l = InlineArray<4, UInt64>(repeating: 0)
     for i in 0..<4 {
       var v: UInt64 = 0
       for j in 0..<8 {
-        v |= UInt64(bytes[i * 8 + j]) << (8 * j)
+        var byte = bytes[i * 8 + j]
+        if clearingSignBit && i == 3 && j == 7 { byte &= 0x7F }
+        v |= UInt64(byte) << (8 * j)
       }
       l[i] = v
     }
@@ -213,22 +223,29 @@ private let edExpP14: (UInt64, UInt64, UInt64, UInt64) = (
   0xFFFF_FFFF_FFFF_FFFB, 0xFFFF_FFFF_FFFF_FFFF, 0xFFFF_FFFF_FFFF_FFFF, 0x1FFF_FFFF_FFFF_FFFF
 )
 
-/// The group order L = 2^252 + 27742317777372353535851937790883648493.
-private let edL: [UInt64] = [
-  0x5812_631A_5CF5_D3ED, 0x14DE_F9DE_A2F7_9CD6, 0x0000_0000_0000_0000, 0x1000_0000_0000_0000,
-]
+/// The group order L = 2^252 + 27742317777372353535851937790883648493,
+/// little-endian limbs.
+private let edL: (UInt64, UInt64, UInt64, UInt64) = (
+  0x5812_631A_5CF5_D3ED, 0x14DE_F9DE_A2F7_9CD6, 0, 0x1000_0000_0000_0000
+)
 
-private func edGeqL(_ r: [UInt64]) -> Bool {
-  for i in stride(from: 3, through: 0, by: -1) {
-    if r[i] != edL[i] { return r[i] > edL[i] }
+private func edLLimbs() -> InlineArray<4, UInt64> { [edL.0, edL.1, edL.2, edL.3] }
+
+private func edGeqL(_ r: InlineArray<4, UInt64>) -> Bool {
+  let l = edLLimbs()
+  var i = 3
+  while i >= 0 {
+    if r[i] != l[i] { return r[i] > l[i] }
+    i -= 1
   }
   return true
 }
 
-private func edSubLInPlace(_ r: inout [UInt64]) {
+private func edSubLInPlace(_ r: inout InlineArray<4, UInt64>) {
+  let l = edLLimbs()
   var borrow: UInt64 = 0
   for i in 0..<4 {
-    let (d1, b1) = r[i].subtractingReportingOverflow(edL[i])
+    let (d1, b1) = r[i].subtractingReportingOverflow(l[i])
     let (d2, b2) = d1.subtractingReportingOverflow(borrow)
     r[i] = d2
     borrow = (b1 ? 1 : 0) | (b2 ? 1 : 0)
@@ -239,9 +256,9 @@ private func edSubLInPlace(_ r: inout [UInt64]) {
 /// Before each step r < L, so 2r + bit < 2L + 1 < 2^254 and a single
 /// conditional subtraction restores the invariant; the doubling never
 /// carries out of 256 bits.
-func edScalarReduce64(_ bytes: [UInt8]) -> (UInt64, UInt64, UInt64, UInt64)? {
+func edScalarReduce64(_ bytes: UnsafeRawBufferPointer) -> (UInt64, UInt64, UInt64, UInt64)? {
   guard bytes.count == 64 else { return nil }
-  var r = [UInt64](repeating: 0, count: 4)
+  var r = InlineArray<4, UInt64>(repeating: 0)
   for bitIndex in stride(from: 511, through: 0, by: -1) {
     let bit = UInt64((bytes[bitIndex / 8] >> UInt8(bitIndex % 8)) & 1)
     var carry = bit
@@ -313,8 +330,9 @@ struct EdPoint {
   static func multiply(_ point: EdPoint, scalar: (UInt64, UInt64, UInt64, UInt64)) -> EdPoint {
     var acc = EdPoint.identity
     var power = point
-    for limb in [scalar.0, scalar.1, scalar.2, scalar.3] {
-      var bits = limb
+    let scalarLimbs: InlineArray<4, UInt64> = [scalar.0, scalar.1, scalar.2, scalar.3]
+    for limbIndex in 0..<4 {
+      var bits = scalarLimbs[limbIndex]
       for _ in 0..<64 {
         if bits & 1 == 1 { acc = add(acc, power) }
         power = add(power, power)
@@ -344,12 +362,10 @@ struct EdPoint {
   }
 
   /// RFC 8032 point decompression with strict canonical decoding.
-  static func decode(_ bytes: [UInt8]) -> EdPoint? {
+  static func decode(_ bytes: UnsafeRawBufferPointer) -> EdPoint? {
     guard bytes.count == 32 else { return nil }
-    var held = bytes
-    let sign = (held[31] >> 7) & 1
-    held[31] &= 0x7F
-    guard let y = EdField.decodeCanonical(held) else { return nil }
+    let sign = (bytes[31] >> 7) & 1
+    guard let y = EdField.decodeCanonical(bytes, clearingSignBit: true) else { return nil }
     let y2 = EdField.square(y)
     let u = EdField.sub(y2, .one)
     let v = EdField.add(EdField.mul(EdPoint.d, y2), .one)
@@ -370,12 +386,6 @@ struct EdPoint {
 
 private func edBasePoint() -> EdPoint? { edBasePointValue }
 
-private func bytesOf(_ buffer: UnsafeRawBufferPointer) -> [UInt8] {
-  var out = [UInt8](repeating: 0, count: buffer.count)
-  for i in 0..<buffer.count { out[i] = buffer[i] }
-  return out
-}
-
 /// Verify one Ed25519 signature over a message, strictly per RFC 8032 with
 /// canonical decoding. `publicKey` is 32 bytes, `signature` 64 and `message`
 /// the exact signed bytes — in Tarwin, the hybrid signing message the loader
@@ -387,27 +397,30 @@ public func ed25519Verify(
   message: UnsafeRawBufferPointer
 ) -> Bool {
   guard publicKey.count == 32, signature.count == 64 else { return false }
-  guard let a = EdPoint.decode(bytesOf(publicKey)) else { return false }
-  guard let r = EdPoint.decode(Array(bytesOf(signature)[0..<32])) else { return false }
+  guard let a = EdPoint.decode(publicKey) else { return false }
+  let encodedR = UnsafeRawBufferPointer(start: signature.baseAddress, count: 32)
+  guard let r = EdPoint.decode(encodedR) else { return false }
   // s is the little-endian scalar in the second half and must be canonical.
-  let sigBytes = bytesOf(signature)
-  var sLimbs = [UInt64](repeating: 0, count: 4)
+  var sLimbs = InlineArray<4, UInt64>(repeating: 0)
   for i in 0..<4 {
     var v: UInt64 = 0
     for j in 0..<8 {
-      v |= UInt64(sigBytes[32 + i * 8 + j]) << (8 * j)
+      v |= UInt64(signature[32 + i * 8 + j]) << (8 * j)
     }
     sLimbs[i] = v
   }
   guard !edGeqL(sLimbs) else { return false }
   // h = SHA-512(R || A || M) reduced modulo L.
   var sha = SHA512()
-  sha.update(UnsafeRawBufferPointer(start: signature.baseAddress, count: 32))
+  sha.update(encodedR)
   sha.update(publicKey)
   sha.update(message)
-  var digest = [UInt8](repeating: 0, count: 64)
-  digest.withUnsafeMutableBytes { sha.finalize(into: $0) }
-  guard let hScalar = edScalarReduce64(digest) else { return false }
+  var digest = InlineArray<64, UInt8>(repeating: 0)
+  withUnsafeMutableBytes(of: &digest) { sha.finalize(into: $0) }
+  let reducedScalar = withUnsafeBytes(of: &digest) { bytes in
+    edScalarReduce64(bytes)
+  }
+  guard let hScalar = reducedScalar else { return false }
   guard let base = edBasePoint() else { return false }
   let sB = EdPoint.multiply(base, scalar: (sLimbs[0], sLimbs[1], sLimbs[2], sLimbs[3]))
   let hA = EdPoint.multiply(a, scalar: hScalar)

@@ -29,23 +29,33 @@ public enum ImageInitializerContext: Equatable, Sendable {
 /// A validated, immutable initializer invocation plan.
 ///
 /// Parsing validates the complete `.tirinit` section and every native function
-/// entry before a plan exists. `sealForExecution` is the explicit state edge
-/// after loader-record writes, RELRO sealing and trap/unwind registration have
+/// entry before a plan exists. The plan then borrows that signed immutable
+/// section; it copies nothing and allocates nothing. The caller must keep the
+/// authenticated image bytes pinned and immutable for at least the plan's
+/// lifetime, which the loader already requires of the backing used for later
+/// authenticated page-in. `sealForExecution` is the explicit state edge after
+/// loader-record writes, RELRO sealing and trap/unwind registration have
 /// completed; no initializer is emitted before it. The plan does not itself
 /// enter user mode, sign a thread entry, or mutate a mapping.
 public struct ImageInitializerPlan {
   public let context: ImageInitializerContext
-  private let records: [ImageInitializerRecord]
+  private let file: UnsafeRawBufferPointer?
+  private let extent: Range<Int>
+  public let count: Int
   private var sealed = false
   private var nextIndex = 0
 
-  public init(context: ImageInitializerContext, records: [ImageInitializerRecord]) {
+  fileprivate init(
+    context: ImageInitializerContext,
+    file: UnsafeRawBufferPointer?, extent: Range<Int>, count: Int
+  ) {
     self.context = context
-    self.records = records
+    self.file = file
+    self.extent = extent
+    self.count = count
   }
 
-  public var count: Int { records.count }
-  public var complete: Bool { nextIndex == records.count }
+  public var complete: Bool { nextIndex == count }
 
   /// Mark the load fully assembled and protected. This is intentionally
   /// one-way: a later image mutation or failed load cannot reuse a plan whose
@@ -57,10 +67,15 @@ public struct ImageInitializerPlan {
   }
 
   /// The next initializer in canonical order, or nil when the sequence is
-  /// complete. Returns nil forever before `sealForExecution`.
+  /// complete. Returns nil forever before `sealForExecution`. Re-reading one
+  /// fixed-size validated record is constant-time and does not allocate.
   public mutating func next() -> ImageInitializerRecord? {
-    guard sealed, nextIndex < records.count else { return nil }
-    let record = records[nextIndex]
+    guard sealed, nextIndex < count, let file else { return nil }
+    let reader = ELFReader(bytes: file)
+    let at = extent.lowerBound + 16 + nextIndex * 20
+    let record = ImageInitializerRecord(
+      imageOffset: reader.u64(at), typeTag: reader.u32(at + 8),
+      priority: reader.u16(at + 12), functionIndex: reader.u32(at + 16))
     nextIndex += 1
     return record
   }
@@ -106,7 +121,7 @@ public func inspectImageInitializers(
   let extent: Range<Int>
   switch reader.findMetadataSection(".tirinit", programs: image.programHeaders, unloaded: true) {
   case .absent:
-    return ImageInitializerPlan(context: context, records: [])
+    return ImageInitializerPlan(context: context, file: nil, extent: 0..<0, count: 0)
   case .invalid:
     return nil
   case .found(let found):
@@ -122,8 +137,6 @@ public func inspectImageInitializers(
   let count = Int(reader.u32(extent.lowerBound + 8))
   guard count != 0, count == (extent.count - 16) / 20, count < 1 << 28 else { return nil }
 
-  var records: [ImageInitializerRecord] = []
-  records.reserveCapacity(count)
   var previousPriority: UInt16 = 0
   var previousIndex: UInt32 = 0
   var first = true
@@ -145,9 +158,6 @@ public func inspectImageInitializers(
     first = false
     previousPriority = priority
     previousIndex = functionIndex
-    records.append(
-      ImageInitializerRecord(
-        imageOffset: entry, typeTag: tag, priority: priority, functionIndex: functionIndex))
   }
-  return ImageInitializerPlan(context: context, records: records)
+  return ImageInitializerPlan(context: context, file: file, extent: extent, count: count)
 }

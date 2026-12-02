@@ -39,7 +39,7 @@ final class DebugSDKTests: XCTestCase {
                       message: m, chainWork: cw), set.machine == machine, set.binding.typeTag == c.typeTag,
                       let plan = set.addressPlan(for: machine, occupied: .init(start: nil, count: 0),
                         nextRandom: { UInt64.max }) else { return false }
-                    return !plan.processReservation.overlaps(plan.libraryReservation)
+                    return !plan.processReservation.range.overlaps(plan.libraryReservation.range)
                       && plan.sealReadOnly.contains(plan.slotAddress)
                       && plan.libraryCode.contains(plan.targetAddress)
                   } == true

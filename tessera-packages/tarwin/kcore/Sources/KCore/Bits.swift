@@ -8,6 +8,18 @@ public func highestSetBit(_ value: UInt64) -> Int? {
   value == 0 ? nil : 63 - value.leadingZeroBitCount
 }
 
+/// Full-width 64-bit avalanche mix used by fixed kernel hash tables. This is
+/// the splitmix64 finalizer: a small documented bit-mixing permutation with
+/// no allocation, data-dependent control flow or runtime-library dependency.
+/// It is a hash distributor, not a cryptographic MAC; callers seeding it must
+/// keep the seed inside the kernel.
+public func kernelMix64(_ input: UInt64) -> UInt64 {
+  var value = input
+  value = (value ^ (value >> 30)) &* 0xbf58_476d_1ce4_e5b9
+  value = (value ^ (value >> 27)) &* 0x94d0_49bb_1331_11eb
+  return value ^ (value >> 31)
+}
+
 /// A fixed bitmap over caller-owned words. The storage must stay pinned and
 /// exclusively owned by this value; bits are never allocated implicitly.
 public struct FixedBitset: ~Copyable {

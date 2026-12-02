@@ -1,6 +1,6 @@
 # virtio guest driver
 
-Modern PCI and MMIO negotiation, split queue handling and baseline network and block drivers. DMA and configuration accessors come from DeviceKit. Hosted user-space library (regular Swift). Run `swift test` on macOS.
+Modern PCI and MMIO negotiation, split queue handling, baseline network and block drivers, single-port console and entropy byte streams, 2D virtio-gpu scanout, and the virtio-input event/status queue core. DMA and configuration accessors come from DeviceKit. Hosted user-space library (regular Swift). Run `swift test` on macOS.
 
 ## QEMU block and network protocol checks
 
@@ -39,6 +39,10 @@ silently dropped. This is the single-pair path: no RSS, segmentation offload,
 VLAN or IPv6-extension checksum offload, guest boot or hardware throughput
 claim.
 
+### Transparent restart ordering
+
+`VirtioBlockReplayQueue` and `VirtioNetRestartQueue` implement the driver-side ordering core of Tarwin.md section 19.6 (DV-049, DV-051). After the kernel has quiesced interrupts, revoked mappings, drained DMA and reset the device, the block owner retires the old split ring into exact monotonic publication-cookie order and republishes only requests whose terminal completion was never accepted; replay is resumable at a cookie frontier and new block submissions are refused behind it. Network uses the exact ordering evidence differently: the network interface owns packet pins, keeps not-yet-published transmit work, treats already published transmit work as in-flight loss after the old-domain drain, and reclaims receive postings. `VirtioNetRestartQueue` therefore never republishes old frames. It stops old-epoch admission, exposes the surviving publication-order inventory nondestructively for pin/drain reconciliation, and installs an empty replacement ring only under the newer epoch. Malformed ring or completion evidence breaks either owner closed without forgetting pins. The block suite includes deterministic section-34 restart-under-load fault injection: 512 mixed submissions, out-of-order completions and repeated teardown/replay cycles prove exact live-order preservation and refusal of younger writes behind replay. Device reset orchestration, network recovery, pin reclamation and the section 19.6 restart-time budgets remain kernel/integration evidence.
+
 ### Fenced virtio-gpu 2D scanout
 
 Run the same three binaries with `--gpu`. The regular-Swift driver queries the
@@ -76,3 +80,25 @@ Repeat the three-ISA QTest command with `--byte-streams`. A private local pipe c
 For TCP stream interoperability repeat the three-model command with `--tcp-receive`. The fixture opens a connection only to a restricted libslirp guestfwd service backed by a private binary pipe. The Tarwin active TCP connection produces the handshake, recovers three exact input chunks, retransmits a deliberately dropped outbound binary segment and gets its FIN acknowledged. It checks the timestamp/scale offers, reports the independent peer’s choices and verifies matching fallback or negotiated data options. The fixture supplies a route, ISS, timestamp offset and clock; it runs on the Mac, not in a booted guest.
 
 For the opposite direction, run the same three-model command with `--tcp-listen`. A mode-0700 directory holds a Unix-domain socket forwarded only to the test listener. The Mac-hosted listener processes the independent SYN and final ACK. A pending Endpoint.accept installs the connection handle, fills the peer address and posts Net completion. Endpoint.receive uses that handle to scatter the client's bytes across two buffers. Endpoint.send gathers and corks the reply from two source spans. Endpoint.shutdown(Write) uncorks it and orders FIN after the bytes. The test checks all three completions, both payloads, receive sentinels, the peer's acknowledgement of FIN and the client's EOF. No external NIC, host TCP port or booted guest is used.
+
+### virtio-input queues and configuration
+
+`Input.swift` is the queue, initialization and configuration core of
+virtio-input (device 18): serialized select/subsel union reads with exact byte
+counts for typed shapes (`ids` 8 bytes, `absinfo` 20 bytes), explicit UTF-8
+validation for the name and serial strings, and exact absence/malformed-evidence
+separation. Device initialization inventories identity, property bits and the
+complete evdev event-type space 0...0x1f; bits use evdev little-endian bit
+order, empty event bitmaps are unsupported, and every advertised EV_ABS axis is
+described in ascending order by a mandatory exact ABS_INFO record. A bitmap
+axis above the u8 ABS_INFO subselection range, absent axis metadata, malformed
+strings or wrong typed sizes fail the whole inventory closed. The queue core
+submits whole-8-byte-record buffers on both queues, clamps completion decode to
+the buffer length with trailing partial records dropped, and uses
+drain-before-release retirement as in the byte streams. Multiple independently
+pinned buffers may be live on one queue and may complete out of order; exact
+cookies keep their DMA lifetimes separate, while a repeated or otherwise
+impossible descriptor completion breaks the queue closed without forgetting the
+remaining pins. The meaning of event types and codes belongs to the input
+subsystem; this driver never interprets them. No QTest device-model run or
+MosaicDisplay integration is claimed here.

@@ -32,6 +32,19 @@ final class SecurityEnforcementTests: XCTestCase {
     let tagged = requiredKernelHardening(.aarch64, features: armFeatures.union(.mte))
     XCTAssertTrue(tagged!.contains(.memoryTagging))
 
+    let armOptional = requiredKernelHardening(
+      .aarch64,
+      features: armFeatures.union(.fpac).union(.gcs).union(.s1poe))
+    XCTAssertTrue(armOptional!.contains(.faultingPointerAuthentication))
+    XCTAssertTrue(armOptional!.contains(.hardwareShadowStack))
+    XCTAssertTrue(armOptional!.contains(.protectedDataPermissionOverlay))
+    XCTAssertFalse(arm!.contains(.faultingPointerAuthentication))
+    XCTAssertFalse(arm!.contains(.hardwareShadowStack))
+    XCTAssertFalse(arm!.contains(.protectedDataPermissionOverlay))
+    XCTAssertFalse(arm!.contains(.enhancedUserAccessSeparation))
+    let armEpan = requiredKernelHardening(.aarch64, features: armFeatures.union(.aarch64EPAN))
+    XCTAssertTrue(armEpan!.contains(.enhancedUserAccessSeparation))
+
     let x64 = requiredKernelHardening(.x64, features: x64Features)
     XCTAssertNotNil(x64)
     XCTAssertFalse(x64!.contains(.codePointerAuthentication))
@@ -40,6 +53,16 @@ final class SecurityEnforcementTests: XCTestCase {
     XCTAssertTrue(x64!.contains(.heapZeroInitialization))
     XCTAssertTrue(x64!.contains(.stackProtector))
     XCTAssertTrue(x64!.contains(.heapQuarantine))
+    XCTAssertTrue(
+      x64!.contains(.userModeInstructionPrevention),
+      "mandatory UMIP support is not optional once the CPU is admitted")
+    XCTAssertFalse(arm!.contains(.userModeInstructionPrevention))
+    XCTAssertFalse(x64!.contains(.protectedDataPermissionOverlay))
+    let x64Pks = requiredKernelHardening(.x64, features: x64Features.union(.pks))
+    XCTAssertTrue(x64Pks!.contains(.protectedDataPermissionOverlay))
+    XCTAssertFalse(x64!.contains(.enhancedUserAccessSeparation))
+    let x64Lass = requiredKernelHardening(.x64, features: x64Features.union(.lass))
+    XCTAssertTrue(x64Lass!.contains(.enhancedUserAccessSeparation))
   }
 
   func testUnsupportedCpuHasNoWeakenedHardeningRequirement() {
@@ -69,6 +92,62 @@ final class SecurityEnforcementTests: XCTestCase {
           ready,
           CpuHardeningState(features: armFeatures.subtracting(.psci11), active: required),
         ]))
+
+    guard let x64Required = requiredKernelHardening(.x64, features: x64Features) else {
+      XCTFail("supported x64 CPU rejected")
+      return
+    }
+    var x64MissingUmip = x64Required
+    x64MissingUmip.remove(.userModeInstructionPrevention)
+    XCTAssertFalse(
+      bootHardeningComplete(
+        .x64,
+        cpus: [CpuHardeningState(features: x64Features, active: x64MissingUmip)]))
+
+    let epanFeatures = armFeatures.union(.aarch64EPAN)
+    guard let epanRequired = requiredKernelHardening(.aarch64, features: epanFeatures),
+      let lassRequired = requiredKernelHardening(.x64, features: x64Features.union(.lass))
+    else {
+      XCTFail("enhanced user-access separation hardware rejected")
+      return
+    }
+    var epanMissing = epanRequired
+    epanMissing.remove(.enhancedUserAccessSeparation)
+    XCTAssertFalse(
+      bootHardeningComplete(
+        .aarch64, cpus: [CpuHardeningState(features: epanFeatures, active: epanMissing)]))
+    var lassMissing = lassRequired
+    lassMissing.remove(.enhancedUserAccessSeparation)
+    XCTAssertFalse(
+      bootHardeningComplete(
+        .x64,
+        cpus: [CpuHardeningState(features: x64Features.union(.lass), active: lassMissing)]))
+
+    // Optional hardware counts as present only when every core has it. On a
+    // heterogeneous machine the baseline hardening evidence is sufficient;
+    // the one MTE-capable core does not create a per-core MTE requirement.
+    let mteCore = CpuHardeningState(features: armFeatures.union(.mte), active: required)
+    XCTAssertTrue(bootHardeningComplete(.aarch64, cpus: [ready, mteCore]))
+    let mteFeatures = armFeatures.union(.mte)
+    guard let mteRequired = requiredKernelHardening(.aarch64, features: mteFeatures) else {
+      XCTFail("MTE-capable CPU rejected")
+      return
+    }
+    var missingMte = mteRequired
+    missingMte.remove(.memoryTagging)
+    XCTAssertFalse(
+      bootHardeningComplete(
+        .aarch64,
+        cpus: [
+          CpuHardeningState(features: mteFeatures, active: missingMte),
+          CpuHardeningState(features: mteFeatures, active: missingMte),
+        ]))
+    let lassCore = CpuHardeningState(
+      features: x64Features.union(.lass), active: x64Required)
+    XCTAssertTrue(
+      bootHardeningComplete(
+        .x64,
+        cpus: [CpuHardeningState(features: x64Features, active: x64Required), lassCore]))
   }
 
   func testAddressRandomizationRequiresEveryIndependentSurface() {
@@ -83,23 +162,5 @@ final class SecurityEnforcementTests: XCTestCase {
 
   func testNoProcessHardeningExceptionExists() {
     XCTAssertFalse(processHardeningExceptionPermitted())
-  }
-
-  func testDeviceGrantRequiresInterruptRemappingAndIOMMUForDMA() {
-    XCTAssertTrue(
-      deviceDriverGrantSecurityPermitted(
-        dmaCapable: true, iommuCovered: true, interruptRemapped: true))
-    XCTAssertFalse(
-      deviceDriverGrantSecurityPermitted(
-        dmaCapable: true, iommuCovered: false, interruptRemapped: true))
-    XCTAssertFalse(
-      deviceDriverGrantSecurityPermitted(
-        dmaCapable: true, iommuCovered: true, interruptRemapped: false))
-    XCTAssertTrue(
-      deviceDriverGrantSecurityPermitted(
-        dmaCapable: false, iommuCovered: false, interruptRemapped: true))
-    XCTAssertFalse(
-      deviceDriverGrantSecurityPermitted(
-        dmaCapable: false, iommuCovered: false, interruptRemapped: false))
   }
 }

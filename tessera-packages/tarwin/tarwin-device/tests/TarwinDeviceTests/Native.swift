@@ -18,14 +18,20 @@ final class NativeTests: XCTestCase {
       writes += 1
       return true
     }
+    var records: [DeviceRecordingPayload] = []
+    let record: (DeviceRecordingPayload) -> Void = { records.append($0) }
     XCTAssertTrue(
-      slotConfigCall(r, 77, 1, 9, h, slot, 0, 4, 0, policy, read, write) == ConfigReply.value(8))
+      slotConfigCall(r, 77, 1, 9, h, slot, 0, 4, 0, policy, read, write, record: record)
+        == ConfigReply.value(8))
+    XCTAssertEqual(records, [.configRead(offset: 0, width: 4, value: 8, outcome: .completed)])
     XCTAssertTrue(
       slotConfigCall(w, 77, 1, 10, h, slot, 0x60, 1, 9, policy, read, write) == ConfigReply.denied)
     XCTAssertTrue(
       slotConfigCall(w, 77, 0, 9, h, slot, 0x60, 1, 9, policy, read, write) == ConfigReply.denied)
     XCTAssertTrue(
-      slotConfigCall(w, 77, 1, 9, h, slot, 0x60, 1, 9, policy, read, write) == ConfigReply.value(0))
+      slotConfigCall(w, 77, 1, 9, h, slot, 0x60, 1, 9, policy, read, write, record: record)
+        == ConfigReply.value(0))
+    XCTAssertEqual(records.last, .configWrite(offset: 0x60, width: 1, value: 9, outcome: .completed))
     XCTAssertTrue(
       slotConfigCall(w, 77, 1, 9, h, slot, 0x60, 1, 7, policy, read, write) == ConfigReply.denied)
     let thin = PinnedIoHandle(koid: 9, kind: .deviceSlot, rights: 4)

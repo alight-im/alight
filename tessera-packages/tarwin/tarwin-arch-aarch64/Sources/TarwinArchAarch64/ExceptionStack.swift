@@ -1,0 +1,99 @@
+/// Validated per-CPU exception/interrupt stack and control-block topology.
+///
+/// Tarwin §8.3 gives per-CPU exception stacks the same 32 KiB size as an
+/// aarch64 thread kernel stack. The entry assembly additionally requires a
+/// pinned per-CPU control block at TPIDR_EL1 whose first three words are the
+/// stack top, entry-owned nesting count and user-GCS publication gate. This
+/// value proves both halves of that topology before vector installation; it
+/// does not install TPIDR_EL1 or the vector table itself.
+public struct ArmPerCPUExceptionStack: Sendable {
+  public static let pageBytes: UInt64 = 16384
+  public static let stackBytes: UInt64 = 32768
+  public static let upperHalfBase: UInt64 = 0xffff_8000_0000_0000
+
+  public let control: Range<UInt64>
+  public let controlPhysical: Range<UInt64>
+  public let stack: Range<UInt64>
+  public let stackPhysical: Range<UInt64>
+
+  public var stackTop: UInt64 { stack.upperBound }
+
+  /// `controlVA` is the future TPIDR_EL1 value. It need not fill a page, but
+  /// every page it touches must be private writable kernel memory at the
+  /// corresponding byte of the contiguous physical control range. The stack
+  /// is exactly two contiguous 16 KiB pages with an unmapped guard page below.
+  public init?(
+    tables: borrowing ArmKernelTranslation,
+    controlVA: UInt64, controlPA: UInt64, controlBytes: UInt64,
+    stackVA: UInt64, stackPA: UInt64
+  ) {
+    let page = Self.pageBytes
+    guard controlBytes >= UInt64(ArmPerCPUExceptionLayout.minimumSize),
+      controlBytes & 7 == 0,
+      controlVA >= Self.upperHalfBase,
+      controlVA & 15 == 0, controlPA & 15 == 0,
+      controlPA != 0, controlPA < UInt64(1) << 48,
+      controlVA <= UInt64.max - controlBytes,
+      controlPA <= (UInt64(1) << 48) - controlBytes,
+      // A contiguous physical control range represents the virtual range only
+      // when both sides have the same offset inside their 16 KiB pages.
+      (controlVA ^ controlPA) & (page - 1) == 0,
+      stackVA >= Self.upperHalfBase + page,
+      stackVA <= UInt64.max - Self.stackBytes,
+      stackPA != 0, stackPA < UInt64(1) << 48,
+      stackPA <= (UInt64(1) << 48) - Self.stackBytes,
+      (stackVA | stackPA) & (page - 1) == 0
+    else { return nil }
+
+    let controlRange = controlVA..<(controlVA + controlBytes)
+    let controlPhysical = controlPA..<(controlPA + controlBytes)
+    let stackRange = stackVA..<(stackVA + Self.stackBytes)
+    let stackPhysical = stackPA..<(stackPA + Self.stackBytes)
+    let guardedStackReservation = (stackVA - page)..<stackRange.upperBound
+
+    guard tables.isGuard(stackVA - page),
+      tables.mapsPrivateDataPage(stackVA, physical: stackPA),
+      tables.mapsPrivateDataPage(stackVA + page, physical: stackPA + page),
+      !controlRange.overlaps(guardedStackReservation),
+      !controlPhysical.overlaps(stackPhysical)
+    else { return nil }
+
+    // Validate only pages touched by the control block. Other bytes in those
+    // pages may hold the rest of the architecture-independent per-CPU struct;
+    // ownership of the complete pinned block remains with the CPU composition.
+    var virtualPage = controlVA & ~(page - 1)
+    var physicalPage = controlPA & ~(page - 1)
+    let lastByte = controlRange.upperBound - 1
+    while virtualPage <= lastByte {
+      guard tables.mapsPrivateDataPage(virtualPage, physical: physicalPage),
+        virtualPage <= UInt64.max - page,
+        physicalPage <= (UInt64(1) << 48) - page
+      else { return nil }
+      virtualPage += page
+      physicalPage += page
+    }
+
+    control = controlRange
+    self.controlPhysical = controlPhysical
+    stack = stackRange
+    self.stackPhysical = stackPhysical
+  }
+
+  /// Initialize the three assembly-owned control words in pinned memory for
+  /// this CPU. The caller must pass storage for the control block validated
+  /// above, perform this before vector installation, and publish TPIDR_EL1
+  /// only after all three words are visible. Offset eight is zero because no
+  /// exception frame is active; offset sixteen is zero until FEAT_GCS has
+  /// been proven machine-wide and user GCS execution has been enabled.
+  @unsafe public func initializeControlWords(
+    _ words: UnsafeMutableBufferPointer<UInt64>
+  ) -> Bool {
+    guard words.count >= 3, let base = words.baseAddress,
+      UInt(bitPattern: base) & 7 == 0
+    else { return false }
+    words[ArmPerCPUExceptionLayout.exceptionStackTop / 8] = stackTop
+    words[ArmPerCPUExceptionLayout.exceptionNesting / 8] = 0
+    words[ArmPerCPUExceptionLayout.userGCS / 8] = 0
+    return true
+  }
+}

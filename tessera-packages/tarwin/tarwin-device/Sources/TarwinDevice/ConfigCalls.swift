@@ -15,12 +15,17 @@ public protocol SlotConfigContext {
   /// Visit the current process KOID and its table in a read-side epoch.
   func pinCaller(_ visit: (UInt64, HandleReadView) -> PinResult) -> PinResult
   mutating func retire(_ header: UnsafePointer<ObjectHeader>)
+  /// Forward one completed configuration-access record to developer-mode
+  /// recording. Implementations use their own monotonic clock and drop it
+  /// when no exact-lease session is active; this must never allocate, block
+  /// or change the config result.
+  mutating func recordConfig(lease: GroupLease, payload: DeviceRecordingPayload)
   /// Resolve this exact retained slot object. Keep the hotplug/config lock
-  /// across the visit, supplying its immutable grant epoch, current group
-  /// state and function-specific config space. A lost binding is a fault.
+  /// across the visit, supplying its live group lease, current group state
+  /// and function-specific config space. A lost binding is a fault.
   mutating func withConfig(
     _ header: UnsafePointer<ObjectHeader>,
-    _ visit: (UInt64, DeviceSlotState, inout Space) -> ConfigReply
+    _ visit: (GroupLease, DeviceSlotState, inout Space) -> ConfigReply
   ) -> ConfigReply
 }
 
@@ -56,14 +61,17 @@ public struct DeviceConfigCalls<C: SlotConfigContext>: CallProvider {
     case .found(let grant):
       let header = grant.header
       let h = PinnedIoHandle(koid: header.pointee.koid, kind: .deviceSlot, rights: grant.rights)
-      let reply = context.withConfig(header) { epoch, slot, space in
+      var record: (lease: GroupLease, payload: DeviceRecordingPayload)?
+      let reply = context.withConfig(header) { lease, slot, space in
         slotConfigCall(
-          reading ? .configRead : .configWrite, process, epoch, header.pointee.koid,
+          reading ? .configRead : .configWrite, process, lease.epoch, header.pointee.koid,
           h, slot, words[1], words[2], reading ? 0 : words[3],
           { space.policy(offset: $0, width: $1) },
           { space.read(offset: $0, width: $1) },
-          { space.write(offset: $0, width: $1, value: $2) })
+          { space.write(offset: $0, width: $1, value: $2) },
+          record: { record = (lease, $0) })
       }
+      if let record { context.recordConfig(lease: record.lease, payload: record.payload) }
       grant.drop { context.retire($0) }
       switch reply {
       case .value(let v): return CallResult(first: UInt64(v))

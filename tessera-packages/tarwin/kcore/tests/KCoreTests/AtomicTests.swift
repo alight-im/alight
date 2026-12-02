@@ -16,6 +16,9 @@ import Testing
   #expect(value.loadAcquire() == 3)
   value.storeRelease(4)
   #expect(value.loadRelaxed() == 4)
+  value.storeSeqCst(6)
+  #expect(value.loadSeqCst() == 6)
+  value.storeRelease(4)
   #expect(value.wrappingAddRelease(1) == (4, 5))
 }
 
@@ -33,6 +36,9 @@ import Testing
   #expect(value.loadAcquire() == 3)
   value.storeRelease(4)
   #expect(value.loadRelaxed() == 4)
+  value.storeSeqCst(6)
+  #expect(value.loadSeqCst() == 6)
+  value.storeRelease(4)
   #expect(value.wrappingAddRelease(1) == (4, 5))
 }
 

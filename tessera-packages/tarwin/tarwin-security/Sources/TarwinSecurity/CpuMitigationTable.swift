@@ -96,13 +96,42 @@ public struct CpuMitigationRow {
 /// The table one train ships. Rows are consulted in order; the first match
 /// wins, so a specific stepping row placed before a product-line row can
 /// tighten a single revision without duplicating the line.
+///
+/// The storage is fixed-inline rather than a Swift array. CPU admission happens
+/// before the kernel allocator exists, and section 8.2 forbids implicit kernel
+/// allocation even for a table whose contents are static after compilation.
+/// Sixty-four rows bound one train's table; exceeding that bound is a kernel
+/// composition error, never a reason to drop the unmatched tail and silently
+/// weaken admission.
 public struct CpuMitigationTable {
-  public let train: UInt32
-  public let rows: [CpuMitigationRow]
+  public static let rowCapacity = 64
 
-  public init(train: UInt32, rows: [CpuMitigationRow]) {
+  public let train: UInt32
+  private var storage: InlineArray<64, CpuMitigationRow>
+  public private(set) var rowCount: Int
+
+  public init(train: UInt32) {
     self.train = train
-    self.rows = rows
+    storage = InlineArray(
+      repeating: CpuMitigationRow(
+        architecture: .x64, required: SpeculativeMitigations(rawValue: 0),
+        vulnerableToSiblingLeak: false))
+    rowCount = 0
+  }
+
+  /// Append one row in precedence order. False means the train composition is
+  /// over capacity; the caller must not use a partial table.
+  public mutating func append(_ row: CpuMitigationRow) -> Bool {
+    guard rowCount < Self.rowCapacity else { return false }
+    storage[rowCount] = row
+    rowCount += 1
+    return true
+  }
+
+  /// Read one row by precedence index.
+  public func row(at index: Int) -> CpuMitigationRow? {
+    guard index >= 0, index < rowCount else { return nil }
+    return storage[index]
   }
 
   /// The security model of one CPU, or nil when the table does not know the
@@ -110,10 +139,15 @@ public struct CpuMitigationTable {
   /// for: section 25.8 admits no weaker fallback, and running with no
   /// mitigation decision is weaker than every row.
   public func model(for id: CpuModelIdentifier) -> CpuSecurityModel? {
-    for row in rows where row.matches(id) {
-      return CpuSecurityModel(
-        architecture: row.architecture, required: row.required,
-        vulnerableToSiblingLeak: row.vulnerableToSiblingLeak)
+    var index = 0
+    while index < rowCount {
+      let row = storage[index]
+      if row.matches(id) {
+        return CpuSecurityModel(
+          architecture: row.architecture, required: row.required,
+          vulnerableToSiblingLeak: row.vulnerableToSiblingLeak)
+      }
+      index += 1
     }
     return nil
   }
@@ -133,50 +167,61 @@ public struct CpuMitigationTable {
 /// safest first — because omitting a needed mitigation is a security hole
 /// while an unneeded one is only measurable, never invisible, overhead.
 public func seedMitigationTable(train: UInt32) -> CpuMitigationTable {
-  let fullUserBoundary: SpeculativeMitigations = [
-    .branchHistoryClearOnEntry, .enhancedBranchIsolation, .returnStackFill,
-    .processPredictorBarrier, .userIndexMasking,
-  ]
-  let fullGuest: SpeculativeMitigations = [.guestEntryFlush, .guestExitFlush]
-  var rows: [CpuMitigationRow] = []
+  let fullUserBoundary = SpeculativeMitigations(
+    rawValue: SpeculativeMitigations.branchHistoryClearOnEntry.rawValue
+      | SpeculativeMitigations.enhancedBranchIsolation.rawValue
+      | SpeculativeMitigations.returnStackFill.rawValue
+      | SpeculativeMitigations.processPredictorBarrier.rawValue
+      | SpeculativeMitigations.userIndexMasking.rawValue)
+  let fullGuest = SpeculativeMitigations(
+    rawValue: SpeculativeMitigations.guestEntryFlush.rawValue
+      | SpeculativeMitigations.guestExitFlush.rawValue)
+  let fullBoundary = fullUserBoundary.union(fullGuest)
+  var table = CpuMitigationTable(train: train)
+  func appendSeed(_ row: CpuMitigationRow) {
+    // Seed composition is fixed source, not runtime input. A capacity failure
+    // is a kernel build defect and must trap in development rather than drop
+    // a row and admit a CPU whose mitigation rule disappeared.
+    precondition(table.append(row), "CPU mitigation seed exceeds fixed table capacity")
+  }
   // x64: pre-2018 Intel family 6 cores carry every documented cross-boundary
   // leak class; sibling leaks apply on hyper-threaded parts. Model numbers
   // below 0x8E cover the lines public advisories name most often; each row
   // is tightened by later trains as vendor data lands.
-  rows.append(
+  appendSeed(
     CpuMitigationRow(
       architecture: .x64,
       x64Vendor: x64VendorIntel, x64Family: 6, x64ModelLow: 0, x64ModelHigh: 0x8D,
-      required: fullUserBoundary.union(fullGuest), vulnerableToSiblingLeak: true))
+      required: fullBoundary, vulnerableToSiblingLeak: true))
   // Later Intel cores keep the boundary set; the silicon fixes of recent
   // years are model-specific and rows land only with documentation.
-  rows.append(
+  appendSeed(
     CpuMitigationRow(
       architecture: .x64,
       x64Vendor: x64VendorIntel, x64Family: 6, x64ModelLow: 0x8E, x64ModelHigh: 0xFF,
-      required: fullUserBoundary.union(fullGuest), vulnerableToSiblingLeak: true))
-  rows.append(
+      required: fullBoundary, vulnerableToSiblingLeak: true))
+  appendSeed(
     CpuMitigationRow(
       architecture: .x64,
       x64Vendor: x64VendorAMD, x64Family: 0x17, x64ModelLow: 0, x64ModelHigh: 0xFF,
-      required: fullUserBoundary.union(fullGuest), vulnerableToSiblingLeak: true))
-  rows.append(
+      required: fullBoundary, vulnerableToSiblingLeak: true))
+  appendSeed(
     CpuMitigationRow(
       architecture: .x64,
       x64Vendor: x64VendorAMD, x64Family: 0x19, x64ModelLow: 0, x64ModelHigh: 0xFF,
-      required: fullUserBoundary.union(fullGuest), vulnerableToSiblingLeak: true))
+      required: fullBoundary, vulnerableToSiblingLeak: true))
   // aarch64: implementer 0x41 is Arm. Cortex-A76-class parts (part 0xD0B)
   // and later are vulnerable to cross-sibling predictor leaks on
   // simultaneous-multithreading implementations only where the implementer
   // documents them; big cores are single-threaded, so the row is clear.
-  rows.append(
+  appendSeed(
     CpuMitigationRow(
       architecture: .aarch64,
       armImplementer: 0x41, armPart: 0xD0B,
-      required: fullUserBoundary.union(fullGuest), vulnerableToSiblingLeak: false))
+      required: fullBoundary, vulnerableToSiblingLeak: false))
   // rv64 rows land per implementation; the seed covers no commercial part,
   // so an unlisted rv64 CPU is unsupported until its row arrives.
-  return CpuMitigationTable(train: train, rows: rows)
+  return table
 }
 
 /// CPUID vendor discriminators, the first leaf-0 register (EBX) only as a

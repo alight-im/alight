@@ -38,4 +38,31 @@ final class SplitRingTests: XCTestCase {
     XCTAssertTrue(isolatedSplitFeatures(0x1_0000_0000, 1) == 0)
     XCTAssertTrue(isolatedSplitFeatures(0xffff_ffff_ffff_ffff, 3) == 0x3_0000_0003)
   }
+  func testRetireForRestartPreservesPublicationCookiesAndClearsOwnership() {
+    var q = SplitQueue()
+    XCTAssertTrue(q.initialize(4))
+    q.published = 65_534
+    q.consumed = 65_534
+    for cookie: UInt64 in [11, 12, 13] {
+      XCTAssertTrue(
+        q.submit(
+          cookie, [Segment(iova: 4096 + cookie * 16, length: 8, deviceWrites: true)],
+          { _, _, _, _, _ in }, { _, _ in }, { _ in }))
+    }
+    // Complete the newest request first. Ordering evidence must survive this
+    // out-of-order completion instead of relying on contiguous ring positions.
+    switch q.consume({ 65_535 }, { _ in 2 }, { _ in 1 }) {
+    case .completed(let used): XCTAssertEqual(used.cookie, 13)
+    default: XCTFail("newest request did not complete")
+    }
+    XCTAssertEqual(q.retireForRestart(), [11, 12])
+    XCTAssertEqual(q.size, 0)
+    XCTAssertEqual(q.outstanding, 0)
+    XCTAssertTrue(q.initialize(4))
+    XCTAssertTrue(
+      q.submit(
+        14, [Segment(iova: 8192, length: 8, deviceWrites: false)],
+        { _, _, _, _, _ in }, { _, _ in }, { _ in }))
+  }
+
 }

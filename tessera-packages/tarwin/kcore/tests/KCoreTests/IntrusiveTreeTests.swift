@@ -54,6 +54,44 @@ private struct TreeRecord: IntrusiveTreeNode {
   }
 }
 
+@Test func intrusiveTreeSuccessorAndPredecessorTraverseInKeyOrder() {
+  let keys: [UInt64] = [50, 20, 70, 10, 30, 60, 80, 25]
+  var nodes = keys.enumerated().map { TreeRecord(treeKey: $0.element, payload: UInt64($0.offset)) }
+  nodes.withUnsafeMutableBufferPointer { storage in
+    guard var tree = IntrusiveTree(nodes: storage) else { Issue.record(); return }
+    for index in storage.indices {
+      let inserted = tree.insert(index)
+      #expect(inserted)
+    }
+
+    var forward: [UInt64] = []
+    var cursor = tree.minimum()
+    while let index = cursor {
+      forward.append(storage[index].treeKey)
+      cursor = tree.successor(of: index)
+    }
+    #expect(forward == keys.sorted())
+
+    var backward: [UInt64] = []
+    cursor = tree.maximum()
+    while let index = cursor {
+      backward.append(storage[index].treeKey)
+      cursor = tree.predecessor(of: index)
+    }
+    #expect(backward == Array(keys.sorted().reversed()))
+
+    guard let minimum = tree.minimum(), let maximum = tree.maximum() else { Issue.record(); return }
+    #expect(tree.predecessor(of: minimum) == nil)
+    #expect(tree.successor(of: maximum) == nil)
+    #expect(tree.successor(of: -1) == nil)
+    #expect(tree.predecessor(of: storage.count) == nil)
+    let removedMinimum = tree.remove(minimum)
+    #expect(removedMinimum)
+    #expect(tree.successor(of: minimum) == nil)
+    #expect(tree.predecessor(of: minimum) == nil)
+  }
+}
+
 @Test func intrusiveTreeRejectsDuplicatesAndForeignIndices() {
   var nodes = [TreeRecord(treeKey: 10, payload: 1), TreeRecord(treeKey: 10, payload: 2)]
   nodes.withUnsafeMutableBufferPointer { storage in

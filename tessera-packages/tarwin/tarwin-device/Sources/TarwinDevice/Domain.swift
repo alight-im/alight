@@ -1,4 +1,4 @@
-public enum DmaAccess: Equatable {
+public enum DmaAccess: Equatable, Sendable {
   case deviceRead
   case deviceWrite
   case both
@@ -74,6 +74,13 @@ public struct SlotDomain: ~Copyable {
   func mapping(forBuffer buffer: UInt64) -> UInt64? {
     guard buffer != 0 else { return nil }
     for i in 0..<count where entries[i].buffer == buffer { return entries[i].id }
+    return nil
+  }
+
+  func extent(for id: UInt64) -> (base: UInt64, bytes: UInt64)? {
+    for i in 0..<count where entries[i].id == id {
+      return (entries[i].retirement.base, entries[i].retirement.bytes)
+    }
     return nil
   }
 

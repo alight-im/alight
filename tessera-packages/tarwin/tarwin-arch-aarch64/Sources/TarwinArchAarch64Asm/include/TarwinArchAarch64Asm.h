@@ -7,29 +7,59 @@
  * tarwin_kernel_bootstrap and tarwin_aarch64_exception_dispatch. */
 extern uint8_t tarwin_aarch64_boot_stack_bottom[];
 extern uint8_t tarwin_aarch64_boot_stack_top[];
+/* Boot CPU kernel PAC keys in storage order APIA, APIB, APDA, APDB, APGA
+ * (low word then high word), derived from the TBIB entropy seed by the entry
+ * shim.  Composition copies them into every secondary CPU's handoff. */
+extern uint8_t tarwin_aarch64_pac_key_storage[];
 void tarwin_aarch64_kernel_entry(void);
+void tarwin_aarch64_secondary_entry(void);
 void tarwin_aarch64_thread_entry(void);
 void tarwin_aarch64_vectors(void);
 
 /* Machine contexts and first user-thread entry.  Addresses are integer facts
  * because these primitives cross translation regimes before Swift objects exist. */
-uint64_t tarwin_aarch64_context_init(uint64_t storage, uint64_t stackTop, uint64_t entry, uint64_t argument);
+uint64_t tarwin_aarch64_context_init(uint64_t storage, uint64_t stackTop, uint64_t entry, uint64_t argument, uint64_t shadowStackPointer);
 void tarwin_aarch64_context_switch(uint64_t save, uint64_t restore);
+void tarwin_aarch64_context_switch_process(uint64_t save, uint64_t restore);
+void tarwin_aarch64_context_switch_gcs(uint64_t save, uint64_t restore);
+void tarwin_aarch64_context_switch_process_gcs(uint64_t save, uint64_t restore);
 uint64_t tarwin_aarch64_install_exception_vectors(uint64_t table);
 void tarwin_aarch64_eret_frame(uint64_t frame, uint64_t kernelStackTop);
+
+/* Exact ordinary floating-point/vector copies used inside the scheduler's
+ * @KernelFloatingPoint bracket. Storage is 16-byte aligned and 528 bytes. */
+void tarwin_aarch64_fp_save(uint64_t storage);
+void tarwin_aarch64_fp_restore(uint64_t storage);
 
 /* Expected-fault user copies and their exact fixup-boundary symbols. */
 uint64_t tarwin_aarch64_ldtr8(uint64_t address, uint64_t out);
 uint64_t tarwin_aarch64_sttr8(uint64_t address, uint64_t value);
+uint64_t tarwin_aarch64_copyin(uint64_t kernelDestination, uint64_t userSource, uint64_t count);
+uint64_t tarwin_aarch64_copyout(uint64_t userDestination, uint64_t kernelSource, uint64_t count);
 void tarwin_aarch64_ldtr8_access(void);
 void tarwin_aarch64_ldtr8_fixup(void);
 void tarwin_aarch64_sttr8_access(void);
 void tarwin_aarch64_sttr8_fixup(void);
+void tarwin_aarch64_copyin_head_access(void);
+void tarwin_aarch64_copyin_chunk_access(void);
+void tarwin_aarch64_copyin_tail_access(void);
+void tarwin_aarch64_copyin_byte_access(void);
+void tarwin_aarch64_copyin_fixup(void);
+void tarwin_aarch64_copyout_head_access(void);
+void tarwin_aarch64_copyout_chunk_access(void);
+void tarwin_aarch64_copyout_tail_access(void);
+void tarwin_aarch64_copyout_byte_access(void);
+void tarwin_aarch64_copyout_fixup(void);
+void tarwin_aarch64_populate_user_copy_faults(uint64_t *out14);
 
 /* PSCI and validated translation-root transitions. */
 uint64_t tarwin_psci_smc(uint64_t fid, uint64_t a, uint64_t b, uint64_t c);
 uint32_t tarwin_w1_switch_user_root(uint64_t user, uint64_t host);
+uint32_t tarwin_w1_switch_user_root_tagged(uint64_t user, uint64_t host);
 uint32_t tarwin_w1_switch_guarded_root(uint64_t user, uint64_t host);
+uint32_t tarwin_w1_switch_guarded_root_tagged(uint64_t user, uint64_t host);
+uint32_t tarwin_w1_switch_user_root_configured(uint64_t user, uint64_t host, uint64_t tcr, uint64_t tcr2OrOnes, uint64_t pir, uint64_t pire0, uint64_t mair);
+uint32_t tarwin_w1_switch_guarded_root_configured(uint64_t user, uint64_t host, uint64_t tcr, uint64_t tcr2OrOnes, uint64_t pir, uint64_t pire0, uint64_t mair);
 uint32_t tarwin_w1_check_host_write(uint64_t root, uint64_t virtualAddress, uint64_t physical);
 
 /* Interrupt masking, per-CPU state, identity and the architectural counter. */
@@ -41,25 +71,64 @@ void tarwin_aarch64_write_percpu_base(uint64_t value);
 uint64_t tarwin_aarch64_read_mpidr(void);
 uint64_t tarwin_aarch64_read_cntfrq(void);
 uint64_t tarwin_aarch64_read_cntvct(void);
-void tarwin_aarch64_read_id_registers(uint64_t out12Words);
+uint64_t tarwin_aarch64_read_cntpct(void);
+uint64_t tarwin_aarch64_read_cnthp_ctl(void);
+void tarwin_aarch64_write_cnthp_ctl(uint64_t value);
+uint64_t tarwin_aarch64_read_cnthp_cval(void);
+void tarwin_aarch64_write_cnthp_cval(uint64_t value);
+void tarwin_aarch64_write_cnthp_tval(uint64_t value);
+uint64_t tarwin_aarch64_rndr(void);
+uint64_t tarwin_aarch64_rndrrs(void);
+void tarwin_aarch64_read_id_registers(uint64_t out17Words);
 
 /* EL2 control state.  Complete values are constructed and validated in Swift. */
 uint64_t tarwin_aarch64_read_hcr(void);
 void tarwin_aarch64_write_hcr(uint64_t value);
 uint64_t tarwin_aarch64_read_cptr(void);
 void tarwin_aarch64_write_cptr(uint64_t value);
+uint64_t tarwin_aarch64_read_cpacr(void);
+void tarwin_aarch64_write_cpacr(uint64_t value);
+uint64_t tarwin_aarch64_read_zcr(void);
+void tarwin_aarch64_write_zcr(uint64_t value);
+uint64_t tarwin_aarch64_read_smcr(void);
+void tarwin_aarch64_write_smcr(uint64_t value);
 uint64_t tarwin_aarch64_read_sctlr(void);
 void tarwin_aarch64_write_sctlr(uint64_t value);
+uint64_t tarwin_aarch64_read_tcr(void);
 void tarwin_aarch64_write_tcr(uint64_t value);
 void tarwin_aarch64_write_mair(uint64_t value);
+uint64_t tarwin_aarch64_read_ttbr0(void);
+void tarwin_aarch64_write_ttbr0(uint64_t value);
+uint64_t tarwin_aarch64_read_ttbr1(void);
+void tarwin_aarch64_write_ttbr1(uint64_t value);
+uint64_t tarwin_aarch64_read_tcr2(void);
+void tarwin_aarch64_write_tcr2(uint64_t value);
+uint64_t tarwin_aarch64_read_pir(void);
+void tarwin_aarch64_write_pir(uint64_t value);
+uint64_t tarwin_aarch64_read_pire0(void);
+void tarwin_aarch64_write_pire0(uint64_t value);
 void tarwin_aarch64_set_pan(void);
+
+/* Optional FEAT_GCS control state, used only after machine-wide feature proof. */
+uint64_t tarwin_aarch64_read_gcscr(void);
+void tarwin_aarch64_write_gcscr(uint64_t value);
+uint64_t tarwin_aarch64_read_gcspr(void);
+void tarwin_aarch64_write_gcspr(uint64_t value);
+void tarwin_aarch64_gcsb_dsync(void);
 
 /* Stage-one TLB invalidation.  x0 is the ArmTlbiOp encoding and x1 its
  * validated operand; the result is nonzero when the operation was known. */
 uint64_t tarwin_aarch64_tlbi(uint64_t operation, uint64_t operand);
 
+/* Stage-two TLB invalidation for the VM context currently installed in
+ * VTTBR_EL2. x0 is the ArmStage2TlbiOp encoding and x1 its validated operand;
+ * the result is nonzero when the operation was known. */
+uint64_t tarwin_aarch64_tlbi_stage2(uint64_t operation, uint64_t operand);
+
 /* GICv3 CPU-interface primitives. */
 uint64_t tarwin_aarch64_icc_read_iar1(void);
+uint64_t tarwin_aarch64_icc_read_pmr(void);
+uint64_t tarwin_aarch64_icc_read_ctlr_el1(void);
 void tarwin_aarch64_icc_write_eoir1(uint64_t value);
 void tarwin_aarch64_icc_write_dir(uint64_t value);
 void tarwin_aarch64_icc_write_pmr(uint64_t value);
@@ -70,6 +139,20 @@ void tarwin_aarch64_icc_write_sgi1r(uint64_t value);
 uint64_t tarwin_aarch64_icc_read_sre_el2(void);
 void tarwin_aarch64_icc_write_sre_el2(uint64_t value);
 void tarwin_aarch64_icc_write_ctlr_el1(uint64_t value);
+
+/* RAS error-record access, serialized by the composition. */
+uint64_t tarwin_aarch64_read_erridr(void);
+uint64_t tarwin_aarch64_read_errselr(void);
+void tarwin_aarch64_write_errselr(uint64_t value);
+uint64_t tarwin_aarch64_read_erxfr(void);
+uint64_t tarwin_aarch64_read_erxstatus(void);
+void tarwin_aarch64_write_erxstatus(uint64_t value);
+uint64_t tarwin_aarch64_read_erxaddr(void);
+
+/* Cache maintenance for rare control-memory publication.  The primitive
+ * cleans the line containing the kernel virtual address to the point of
+ * coherency and completes with a system barrier. */
+void tarwin_aarch64_cache_clean_poc(uint64_t address);
 
 /* Volatile memory-mapped I/O.  Each width is exactly one architected access;
  * the primitives carry system-domain ordering barriers at their boundaries. */

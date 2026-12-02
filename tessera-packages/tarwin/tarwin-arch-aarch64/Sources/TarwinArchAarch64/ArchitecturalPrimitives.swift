@@ -1,3 +1,5 @@
+import KCore
+
 #if arch(arm64) && os(none) && hasFeature(Embedded) && hasFeature(Extern)
   @_extern(c, "tarwin_aarch64_daif_mask") private func daifMask() -> UInt64
   @_extern(c, "tarwin_aarch64_daif_read") private func daifRead() -> UInt64
@@ -7,16 +9,46 @@
   @_extern(c, "tarwin_aarch64_read_mpidr") private func readMPIDR() -> UInt64
   @_extern(c, "tarwin_aarch64_read_cntfrq") private func readCNTFRQ() -> UInt64
   @_extern(c, "tarwin_aarch64_read_cntvct") private func readCNTVCT() -> UInt64
+  @_extern(c, "tarwin_aarch64_read_cntpct") private func readCNTPCT() -> UInt64
+  @_extern(c, "tarwin_aarch64_read_cnthp_ctl") private func readCNTHPControl() -> UInt64
+  @_extern(c, "tarwin_aarch64_write_cnthp_ctl") private func writeCNTHPControl(_ value: UInt64)
+  @_extern(c, "tarwin_aarch64_read_cnthp_cval") private func readCNTHPCompare() -> UInt64
+  @_extern(c, "tarwin_aarch64_write_cnthp_cval") private func writeCNTHPCompare(_ value: UInt64)
+  @_extern(c, "tarwin_aarch64_write_cnthp_tval") private func writeCNTHPTimerValue(_ value: UInt64)
+  @_extern(c, "tarwin_aarch64_rndr") private func readRNDR() -> UInt64
+  @_extern(c, "tarwin_aarch64_rndrrs") private func readRNDRRS() -> UInt64
   @_extern(c, "tarwin_aarch64_read_id_registers") private func readIDRegisters(_ out: UInt64)
   @_extern(c, "tarwin_aarch64_read_hcr") private func readHCR() -> UInt64
   @_extern(c, "tarwin_aarch64_write_hcr") private func writeHCR(_ value: UInt64)
   @_extern(c, "tarwin_aarch64_read_cptr") private func readCPTR() -> UInt64
   @_extern(c, "tarwin_aarch64_write_cptr") private func writeCPTR(_ value: UInt64)
+  @_extern(c, "tarwin_aarch64_read_cpacr") private func readCPACR() -> UInt64
+  @_extern(c, "tarwin_aarch64_write_cpacr") private func writeCPACR(_ value: UInt64)
+  @_extern(c, "tarwin_aarch64_read_zcr") private func readZCR() -> UInt64
+  @_extern(c, "tarwin_aarch64_write_zcr") private func writeZCR(_ value: UInt64)
+  @_extern(c, "tarwin_aarch64_read_smcr") private func readSMCR() -> UInt64
+  @_extern(c, "tarwin_aarch64_write_smcr") private func writeSMCR(_ value: UInt64)
   @_extern(c, "tarwin_aarch64_read_sctlr") private func readSCTLR() -> UInt64
   @_extern(c, "tarwin_aarch64_write_sctlr") private func writeSCTLR(_ value: UInt64)
+  @_extern(c, "tarwin_aarch64_read_tcr") private func readTCR() -> UInt64
   @_extern(c, "tarwin_aarch64_write_tcr") private func writeTCR(_ value: UInt64)
   @_extern(c, "tarwin_aarch64_write_mair") private func writeMAIR(_ value: UInt64)
+  @_extern(c, "tarwin_aarch64_read_ttbr0") private func readTTBR0() -> UInt64
+  @_extern(c, "tarwin_aarch64_write_ttbr0") private func writeTTBR0(_ value: UInt64)
+  @_extern(c, "tarwin_aarch64_read_ttbr1") private func readTTBR1() -> UInt64
+  @_extern(c, "tarwin_aarch64_write_ttbr1") private func writeTTBR1(_ value: UInt64)
+  @_extern(c, "tarwin_aarch64_read_tcr2") private func readTCR2() -> UInt64
+  @_extern(c, "tarwin_aarch64_write_tcr2") private func writeTCR2(_ value: UInt64)
+  @_extern(c, "tarwin_aarch64_read_pir") private func readPIR() -> UInt64
+  @_extern(c, "tarwin_aarch64_write_pir") private func writePIR(_ value: UInt64)
+  @_extern(c, "tarwin_aarch64_read_pire0") private func readPIRE0() -> UInt64
+  @_extern(c, "tarwin_aarch64_write_pire0") private func writePIRE0(_ value: UInt64)
   @_extern(c, "tarwin_aarch64_set_pan") private func setPAN()
+  @_extern(c, "tarwin_aarch64_read_gcscr") private func readGCSCR() -> UInt64
+  @_extern(c, "tarwin_aarch64_write_gcscr") private func writeGCSCR(_ value: UInt64)
+  @_extern(c, "tarwin_aarch64_read_gcspr") private func readGCSPR() -> UInt64
+  @_extern(c, "tarwin_aarch64_write_gcspr") private func writeGCSPR(_ value: UInt64)
+  @_extern(c, "tarwin_aarch64_gcsb_dsync") private func gcsbDSync()
   @_extern(c, "tarwin_aarch64_tlbi") private func tlbi(_ op: UInt64, _ operand: UInt64) -> UInt64
   @_extern(c, "tarwin_aarch64_wfi") private func waitForInterrupt()
   @_extern(c, "tarwin_aarch64_sev") private func sendEvent()
@@ -48,6 +80,25 @@
   public func armCounterFrequency() -> UInt64 { readCNTFRQ() }
   public func armVirtualCounter() -> UInt64 { readCNTVCT() }
 
+  /// Physical counter used as host monotonic time evidence. CNTVCT remains
+  /// available for composition code that has proved the virtual offset; the
+  /// timer itself is the EL2 physical CNTHP timer, not an EL1 timer owned by
+  /// a guest or lower-level runtime.
+  public func armPhysicalCounter() -> UInt64 { readCNTPCT() }
+  public func armEL2PhysicalTimerControl() -> UInt64 { readCNTHPControl() }
+  public func armWriteEL2PhysicalTimerControl(_ control: ArmEL2PhysicalTimerControl) {
+    writeCNTHPControl(control.rawValue)
+  }
+  public func armEL2PhysicalTimerCompare() -> UInt64 { readCNTHPCompare() }
+  public func armWriteEL2PhysicalTimerCompare(_ value: UInt64) { writeCNTHPCompare(value) }
+  public func armWriteEL2PhysicalTimerValue(_ value: UInt64) { writeCNTHPTimerValue(value) }
+
+  /// Raw FEAT_RNG outputs. Use requires the machine-wide RNG proof in
+  /// `ArmProcessorSetFeatures`; these primitives deliberately perform no
+  /// probing because the register encodings are absent before the feature.
+  public func armHardwareRandomWord() -> UInt64 { readRNDR() }
+  public func armHardwareRandomReseededWord() -> UInt64 { readRNDRRS() }
+
   /// Fill at least seventeen words in the exact order consumed by
   /// `ArmProcessorFeatures`.  The caller owns pinned writable kernel memory;
   /// the primitive performs no allocation and never treats input as a pointer.
@@ -71,17 +122,80 @@
   public func armWriteHypervisorControl(_ value: UInt64) { writeHCR(value) }
   public func armReadEL2CoprocessorControl() -> UInt64 { readCPTR() }
   public func armWriteEL2CoprocessorControl(_ value: UInt64) { writeCPTR(value) }
+
+  /// CPACR_EL1 is the per-user lower-EL floating-point/SVE/SME trap control.
+  /// Construct values with the exact CPACR helpers in LazyVectorControl.swift;
+  /// do not use CPTR_EL2 as a substitute in the VHE host regime.
+  public func armReadUserCoprocessorAccessControl() -> UInt64 { readCPACR() }
+  public func armWriteUserCoprocessorAccessControl(_ value: UInt64) { writeCPACR(value) }
+
+  /// Host scalable-vector-length controls, valid only after the matching
+  /// machine-wide SVE/SME feature evidence. Construct lengths with
+  /// `armZCREL2Value` and `armSMCREL2Value`; raw access does not prove the
+  /// feature or constrain a value to the implementation.
+  public func armReadSVEVectorLengthControl() -> UInt64 { readZCR() }
+  public func armWriteSVEVectorLengthControl(_ value: UInt64) { writeZCR(value) }
+  public func armReadSMEVectorLengthControl() -> UInt64 { readSMCR() }
+  public func armWriteSMEVectorLengthControl(_ value: UInt64) { writeSMCR(value) }
   public func armReadEL2SystemControl() -> UInt64 { readSCTLR() }
   public func armWriteEL2SystemControl(_ value: UInt64) { writeSCTLR(value) }
+  public func armReadEL2TranslationControl() -> UInt64 { readTCR() }
   public func armWriteEL2TranslationControl(_ value: UInt64) { writeTCR(value) }
   public func armWriteEL2MemoryAttributes(_ value: UInt64) { writeMAIR(value) }
+
+  /// Initial translation-root installation. The composition uses these once
+  /// before enabling the MMU; after publication, live user-root replacement
+  /// must use the witness-checked tagged switch primitives in RootSwitch.
+  public func armReadUserTranslationRootRegister() -> UInt64 { readTTBR0() }
+  public func armWriteUserTranslationRootRegister(_ value: UInt64) { writeTTBR0(value) }
+  public func armReadKernelTranslationRootRegister() -> UInt64 { readTTBR1() }
+  public func armWriteKernelTranslationRootRegister(_ value: UInt64) { writeTTBR1(value) }
+
+  /// TCR2 and permission-indirection registers exist only with the matching
+  /// machine-wide feature evidence decoded into ArmOptionalProcessorFeatures.
+  public func armReadEL2TranslationControl2() -> UInt64 { readTCR2() }
+  public func armWriteEL2TranslationControl2(_ value: UInt64) { writeTCR2(value) }
+  public func armReadEL2PermissionIndirection() -> UInt64 { readPIR() }
+  public func armWriteEL2PermissionIndirection(_ value: UInt64) { writePIR(value) }
+  public func armReadEL0PermissionIndirection() -> UInt64 { readPIRE0() }
+  public func armWriteEL0PermissionIndirection(_ value: UInt64) { writePIRE0(value) }
   public func armSetPrivilegedAccessNever() { setPAN() }
+
+  /// Raw EL2 guarded-control-stack control access. These entry points are
+  /// valid only after FEAT_GCS has been proven machine-wide. GCSCR policy is
+  /// constructed by the security composition; GCSPR normally belongs to the
+  /// machine-context switch, with direct access reserved for bootstrap, panic
+  /// capture and debug-stop paths that already own the CPU.
+  public func armReadGCSControl() -> UInt64 { readGCSCR() }
+  public func armWriteGCSControl(_ value: UInt64) { writeGCSCR(value) }
+  public func armReadGCSPointer() -> UInt64 { readGCSPR() }
+  public func armWriteGCSPointer(_ value: UInt64) { writeGCSPR(value) }
+
+  /// Architected GCS synchronization barrier. Use before reading GCS memory
+  /// through a non-GCS access or consuming completion of a GCS operation in a
+  /// panic/debug path; ordinary context switching does not open such a window.
+  public func armGCSSynchronize() { gcsbDSync() }
 
   /// Execute one validated stage-one broadcast invalidation.  Operand
   /// construction remains exact; this primitive adds the required leading and
   /// trailing barriers in assembly and reports an unknown operation as false.
   public func armInvalidateStage1(_ operation: ArmTlbiOp, va: UInt64, asid: UInt16) -> Bool {
     guard let operand = armTlbiOperand(operation, va: va, asid: asid) else { return false }
+    return tlbi(UInt64(operation.rawValue), operand) == 1
+  }
+
+  /// Execute one validated FEAT_TLBIRANGE broadcast invalidation. The caller
+  /// must already have proved the feature machine-wide; on a CPU without it
+  /// the instruction is undefined, so this entry point deliberately does not
+  /// probe or fall back. The assembly supplies the same leading and trailing
+  /// barriers as the single-page primitive.
+  public func armInvalidateStage1Range(
+    _ operation: ArmTlbiRangeOp, va: UInt64, asid: UInt16, asidBits: UInt8,
+    scale: UInt8, num: UInt8
+  ) -> Bool {
+    guard let operand = armTlbiRangeOperand(
+      operation, va: va, asid: asid, asidBits: asidBits, scale: scale, num: num)
+    else { return false }
     return tlbi(UInt64(operation.rawValue), operand) == 1
   }
 
@@ -92,6 +206,7 @@
   @_extern(c, "tarwin_aarch64_icc_read_iar1") private func iccReadIAR1() -> UInt64
   @_extern(c, "tarwin_aarch64_icc_write_eoir1") private func iccWriteEOIR1(_ value: UInt64)
   @_extern(c, "tarwin_aarch64_icc_write_dir") private func iccWriteDIR(_ value: UInt64)
+  @_extern(c, "tarwin_aarch64_icc_read_pmr") private func iccReadPMR() -> UInt64
   @_extern(c, "tarwin_aarch64_icc_write_pmr") private func iccWritePMR(_ value: UInt64)
   @_extern(c, "tarwin_aarch64_icc_write_bpr1") private func iccWriteBPR1(_ value: UInt64)
   @_extern(c, "tarwin_aarch64_icc_write_igrpen1") private func iccWriteIGRPEN1(_ value: UInt64)
@@ -99,7 +214,34 @@
   @_extern(c, "tarwin_aarch64_icc_write_sgi1r") private func iccWriteSGI1R(_ value: UInt64)
   @_extern(c, "tarwin_aarch64_icc_read_sre_el2") private func iccReadSRE() -> UInt64
   @_extern(c, "tarwin_aarch64_icc_write_sre_el2") private func iccWriteSRE(_ value: UInt64)
+  @_extern(c, "tarwin_aarch64_icc_read_ctlr_el1") private func iccReadCTLR() -> UInt64
   @_extern(c, "tarwin_aarch64_icc_write_ctlr_el1") private func iccWriteCTLR(_ value: UInt64)
+
+  /// KernelInterruptMask implementation for ordinary interrupts delivered
+  /// through the machine's mandatory GICv3 CPU interface. It uses ICC_PMR
+  /// rather than DAIF so watchdog and profiling priorities in Tarwin's
+  /// pseudo-NMI band remain signalable inside short ordinary-interrupt
+  /// critical sections. The token is the complete prior PMR byte; a nested
+  /// mask never weakens an already stronger priority mask.
+  public struct ArmGICOrdinaryInterruptMask: KernelInterruptMask {
+    public let policy: ArmGICPseudoNMIPolicy
+
+    public init(policy: ArmGICPseudoNMIPolicy) {
+      self.policy = policy
+    }
+
+    public func maskInterrupts() -> UInt64 {
+      let token = ArmGICCPUInterface.readPriorityMask()
+      let masked = policy.priorityMaskMaskingOrdinaryInterrupts(
+        currentPMR: UInt8(token & 0xff))
+      ArmGICCPUInterface.writePriorityMask(UInt64(masked))
+      return token
+    }
+
+    public func restoreInterrupts(_ token: UInt64) {
+      ArmGICCPUInterface.writePriorityMask(token)
+    }
+  }
 
   /// Local GICv3 CPU-interface access.  Redistributor wake, LPI tables, ITS
   /// translation, routing and interrupt-object serialization are composition
@@ -108,6 +250,7 @@
     public static func acknowledgeGroup1() -> UInt64 { iccReadIAR1() }
     public static func endGroup1(_ interrupt: UInt64) { iccWriteEOIR1(interrupt) }
     public static func deactivate(_ interrupt: UInt64) { iccWriteDIR(interrupt) }
+    public static func readPriorityMask() -> UInt64 { iccReadPMR() }
     public static func writePriorityMask(_ value: UInt64) { iccWritePMR(value) }
     public static func writeGroup1BinaryPoint(_ value: UInt64) { iccWriteBPR1(value) }
     public static func writeGroup1Enable(_ value: UInt64) { iccWriteIGRPEN1(value) }
@@ -115,6 +258,18 @@
     public static func sendGroup1SGI(_ value: UInt64) { iccWriteSGI1R(value) }
     public static func readSystemRegisterEnable() -> UInt64 { iccReadSRE() }
     public static func writeSystemRegisterEnable(_ value: UInt64) { iccWriteSRE(value) }
+    public static func readControl() -> UInt64 { iccReadCTLR() }
     public static func writeControl(_ value: UInt64) { iccWriteCTLR(value) }
+
+    /// Publish Tarwin's pseudo-NMI priority gate: watchdog and profiling
+    /// remain signalable, ordinary priorities are masked.
+    public static func maskOrdinaryInterrupts(_ policy: ArmGICPseudoNMIPolicy) {
+      iccWritePMR(UInt64(policy.maskOrdinaryInterruptsPMR))
+    }
+
+    /// Return the priority mask to the policy's interrupts-on value.
+    public static func unmaskInterrupts(_ policy: ArmGICPseudoNMIPolicy) {
+      iccWritePMR(UInt64(policy.interruptsOnPMR))
+    }
   }
 #endif

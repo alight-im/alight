@@ -49,6 +49,10 @@ import Testing
   v[7] |= 3 << 20  // PAN3/EPAN
   v[8] |= 2 << 24  // FEAT_NV2
   v[13] |= 1  // SVE2
+  v[15] |= 1  // FEAT_TCR2
+  v[15] |= 1 << 8  // FEAT_S1PIE
+  v[3] |= 2 << 56  // FEAT_TLBIRANGE
+  v[3] |= 1 << 60  // FEAT_RNG
 
   let decoded = try #require(v.withUnsafeBufferPointer { ArmProcessorFeatures($0) })
   #expect(decoded.optionalFeatures.contains(.mte2))
@@ -62,7 +66,11 @@ import Testing
   #expect(decoded.optionalFeatures.contains(.rme))
   #expect(decoded.optionalFeatures.contains(.sve2))
   #expect(decoded.optionalFeatures.contains(.sme2))
+  #expect(decoded.optionalFeatures.contains(.translationControl2))
+  #expect(decoded.optionalFeatures.contains(.stage1PermissionIndirection))
+  #expect(decoded.optionalFeatures.contains(.tlbiRange))
   #expect(decoded.rasVersion == 2)
+  #expect(decoded.randomNumberGenerator)
   #expect(decoded.asidBits == 16)
   #expect(decoded.physicalAddressBits == 52)
 
@@ -82,4 +90,82 @@ import Testing
   nv2p1Only[16] |= 2 << 20
   let noNV2 = try #require(nv2p1Only.withUnsafeBufferPointer { ArmProcessorFeatures($0) })
   #expect(!noNV2.optionalFeatures.contains(.nv2))
+
+  var tlbiOSOnly = v
+  tlbiOSOnly[3] &= ~(15 << 56)
+  tlbiOSOnly[3] |= 1 << 56
+  let noRange = try #require(tlbiOSOnly.withUnsafeBufferPointer { ArmProcessorFeatures($0) })
+  #expect(!noRange.optionalFeatures.contains(.tlbiRange))
+}
+
+@Test func processorSetIntersectsOptionalFeaturesAndRejectsAnyMandatoryMiss() throws {
+  func snapshot(mandatory: Bool, optionalWord: UInt64, mte: UInt64, asid: UInt64,
+    physical: UInt64, ras: UInt64, rng: UInt64 = 1
+  ) -> [UInt64] {
+    var raw = [UInt64](repeating: 0, count: 17)
+    raw[0] = 8
+    raw[9] = 24_000_000
+    if mandatory {
+      for (index, shift, value) in [
+        (1, 16, 1), (1, 20, 1), (1, 8, 1), (1, 24, 1), (2, 4, 1), (2, 0, 1),
+        (3, 16, 1), (3, 20, 2), (3, 28, 1), (3, 44, 1), (3, 52, 2), (4, 4, 1),
+        (4, 20, 2), (4, 12, 1), (4, 16, 1), (4, 32, 1), (4, 36, 1), (6, 20, 1),
+        (7, 8, 1), (7, 20, 2), (8, 32, 1),
+      ] {
+        raw[index] |= UInt64(value) << shift
+      }
+    }
+    raw[1] |= optionalWord | ras << 28
+    raw[2] |= mte << 8
+    raw[3] |= rng << 60
+    raw[6] |= asid << 4 | physical
+    return raw
+  }
+
+  let first = try #require(
+    snapshot(mandatory: true, optionalWord: 3 << 24, mte: 3, asid: 2, physical: 6, ras: 2)
+      .withUnsafeBufferPointer { ArmProcessorFeatures($0) })
+  let second = try #require(
+    snapshot(mandatory: true, optionalWord: 1 << 24, mte: 2, asid: 0, physical: 5, ras: 2)
+      .withUnsafeBufferPointer { ArmProcessorFeatures($0) })
+  var set = ArmProcessorSetFeatures()
+  #expect(!set.supportsTarwin)
+  set.insert(first)
+  set.insert(second)
+
+  #expect(set.supportsTarwin)
+  #expect(set.cpuCount == 2)
+  #expect(set.commonOptionalFeatures.contains(.mte2))
+  #expect(!set.commonOptionalFeatures.contains(.mte3))
+  #expect(!set.commonOptionalFeatures.contains(.gicv4_1))
+  #expect(set.featureIsMachineWide(.mte2))
+  #expect(!set.featureIsMachineWide(.mte3))
+  #expect(set.minimumASIDBits == 8)
+  #expect(set.minimumPhysicalAddressBits == 48)
+  #expect(set.uniformRASVersion == 2)
+  #expect(set.randomNumberGeneratorOnEveryCPU)
+
+  let noRNG = try #require(
+    snapshot(mandatory: true, optionalWord: 1 << 24, mte: 2, asid: 0, physical: 5, ras: 2, rng: 0)
+      .withUnsafeBufferPointer { ArmProcessorFeatures($0) })
+  var mixedRNG = ArmProcessorSetFeatures()
+  mixedRNG.insert(first)
+  mixedRNG.insert(noRNG)
+  #expect(mixedRNG.supportsTarwin)
+  #expect(!mixedRNG.randomNumberGeneratorOnEveryCPU)
+
+  let reservedASID = try #require(
+    snapshot(mandatory: true, optionalWord: 3 << 24, mte: 3, asid: 1, physical: 6, ras: 2)
+      .withUnsafeBufferPointer { ArmProcessorFeatures($0) })
+  #expect(reservedASID.asidBits == 0)
+  var invalidASIDSet = ArmProcessorSetFeatures()
+  invalidASIDSet.insert(reservedASID)
+  #expect(!invalidASIDSet.supportsTarwin)
+
+  let weak = try #require(
+    snapshot(mandatory: false, optionalWord: 3 << 24, mte: 3, asid: 2, physical: 6, ras: 2)
+      .withUnsafeBufferPointer { ArmProcessorFeatures($0) })
+  set.insert(weak)
+  #expect(!set.supportsTarwin)
+  #expect(!set.featureIsMachineWide(.mte2))
 }

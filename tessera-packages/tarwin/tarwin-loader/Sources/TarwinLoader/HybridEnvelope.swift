@@ -31,6 +31,20 @@ public func nativeSigningID(
     bytes, zeros: id, omit: env.ed25519.lowerBound..<env.mldsa65.upperBound, stack: scratch)
 }
 
+/// Account one transcript field without constructing a temporary table in
+/// kernel signing code. Nil means the field or total size is not representable.
+private func signingMessageSizeAfter(
+  _ range: Range<Int>, sized: Bool, imageBytes: Int, priorBytes: Int
+) -> Int? {
+  let lengthBytes = sized ? 4 : 0
+  guard range.lowerBound >= 0, range.upperBound <= imageBytes,
+    UInt32(exactly: range.count) != nil,
+    priorBytes <= Int.max - lengthBytes,
+    range.count <= Int.max - priorBytes - lengthBytes
+  else { return nil }
+  return priorBytes + lengthBytes + range.count
+}
+
 /// The caller supplies disjoint scratch. The returned count excludes the
 /// unused tail; sign precisely that prefix.
 public func nativeSigningMessage(
@@ -43,15 +57,22 @@ public func nativeSigningMessage(
   // Preflight the complete message before writing one byte. The output is a
   // signing input owned by the caller; a short or aliased buffer must not
   // become a partially formed signature oracle.
-  let ranges: [(Range<Int>, Bool)] = [(id, false), (train, true), (target, true), (ent, true)]
   var needed = domain.utf8CodeUnitCount + 1
-  for (range, sized) in ranges {
-    guard range.lowerBound >= 0, range.upperBound <= bytes.count,
-      UInt32(exactly: range.count) != nil,
-      range.count <= Int.max - needed - (sized ? 4 : 0)
-    else { return nil }
-    needed += (sized ? 4 : 0) + range.count
-  }
+  guard let afterID = signingMessageSizeAfter(id, sized: false, imageBytes: bytes.count, priorBytes: needed)
+  else { return nil }
+  needed = afterID
+  guard let afterTrain = signingMessageSizeAfter(
+    train, sized: true, imageBytes: bytes.count, priorBytes: needed)
+  else { return nil }
+  needed = afterTrain
+  guard let afterTarget = signingMessageSizeAfter(
+    target, sized: true, imageBytes: bytes.count, priorBytes: needed)
+  else { return nil }
+  needed = afterTarget
+  guard let afterEntitlements = signingMessageSizeAfter(
+    ent, sized: true, imageBytes: bytes.count, priorBytes: needed)
+  else { return nil }
+  needed = afterEntitlements
   guard output.count >= needed,
     let inputRange = relocationExtent(bytes.baseAddress, bytes.count),
     let outputRange = relocationExtent(UnsafeRawPointer(output.baseAddress), output.count),

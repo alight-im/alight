@@ -101,7 +101,7 @@ public enum FamilyAuthority {
       return .systemService(.mosaicDisplay)
     case "Audio": return .systemService(.audio)
     case "Sensors": return .systemService(.sensor)
-    case "Camera": return .systemService(.camera)
+    case "Camera", "CameraSensor", "ImageSignalProcessor": return .systemService(.camera)
     case "Bluetooth": return .systemService(.bluetooth)
     case "Wifi": return .systemService(.wireless)
     case "Cellular": return .systemService(.telephony)

@@ -2,15 +2,28 @@
 /// ELR points past SVC; only x0...x3 may change during synchronous dispatch.
 public enum ArmTrapLayout {
   public static let sp = 248, elr = 256, spsr = 264, esr = 272, tpidr = 280
-  public static let fpcr = 288, fpsr = 296, vectors = 304
+  public static let fpcr = 288, fpsr = 296, userGCSPointer = 304, vectors = 320
   public static let size = vectors + 32 * 16
 
-  /// Entry-owned metadata inside the assembly's 832-byte frame allocation.
-  /// The vector slot is at 816; FAR_EL2 is preserved at 824 because it is
+  /// Entry-owned metadata inside the assembly's 848-byte frame allocation.
+  /// The vector slot is at 832; FAR_EL2 is preserved at 840 because it is
   /// synchronous-fault evidence, not architectural state restored by eret.
-  public static let vectorSlotKind = 816
-  public static let faultAddress = 824
-  public static let allocationSize = 832
+  public static let vectorSlotKind = 832
+  public static let faultAddress = 840
+  public static let allocationSize = 848
+}
+
+/// Per-CPU control words consumed directly by the exception-entry assembly at
+/// TPIDR_EL1. The block itself is pinned private kernel memory. Offsets zero
+/// and eight must be initialized before vector installation. Offset sixteen
+/// is zero until the SMP composition has proved FEAT_GCS machine-wide and
+/// enabled user GCS execution; only then may it publish `userGCSActive`.
+public enum ArmPerCPUExceptionLayout {
+  public static let exceptionStackTop = 0
+  public static let exceptionNesting = 8
+  public static let userGCS = 16
+  public static let minimumSize = 24
+  public static let userGCSActive: UInt64 = 1
 }
 
 private func userWordSpan(_ address: UInt64, _ range: Range<UInt64>, _ count: Int) -> Bool {

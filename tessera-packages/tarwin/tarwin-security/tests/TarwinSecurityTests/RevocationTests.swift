@@ -2,6 +2,10 @@ import XCTest
 
 @testable import TarwinSecurity
 
+func revocationTrain(_ year: UInt8, _ month: UInt8, _ week: UInt8) -> TarwinTrainVersion {
+  TarwinTrainVersion(year: year, month: month, week: week)!
+}
+
 final class RevocationTests: XCTestCase {
   private func id(_ a: UInt64, _ b: UInt64, _ c: UInt64, _ d: UInt64) -> RevokedBuildIdentifier {
     RevokedBuildIdentifier(w0: a, w1: b, w2: c, w3: d)
@@ -9,7 +13,7 @@ final class RevocationTests: XCTestCase {
 
   func testSortedLookupFindsOnlyListedIdentifiers() {
     let entries = [id(1, 0, 0, 0), id(2, 0, 0, 0), id(3, 0, 0, 0), id(4, 0, 0, 0)]
-    let list = RevocationList(train: 26, buildIdentifiers: entries, serials: [])
+    let list = RevocationList(train: revocationTrain(26, 11, 1), buildIdentifiers: entries, serials: [])
     XCTAssertNotNil(list)
     XCTAssertTrue(list!.buildIdentifierRevoked(id(1, 0, 0, 0)))
     XCTAssertTrue(list!.buildIdentifierRevoked(id(4, 0, 0, 0)))
@@ -20,16 +24,16 @@ final class RevocationTests: XCTestCase {
   func testMalformedOrderOrDuplicatesRejected() {
     XCTAssertNil(
       RevocationList(
-        train: 26, buildIdentifiers: [id(2, 0, 0, 0), id(1, 0, 0, 0)], serials: []))
+        train: revocationTrain(26, 11, 1), buildIdentifiers: [id(2, 0, 0, 0), id(1, 0, 0, 0)], serials: []))
     XCTAssertNil(
       RevocationList(
-        train: 26, buildIdentifiers: [id(1, 0, 0, 0), id(1, 0, 0, 0)], serials: []))
+        train: revocationTrain(26, 11, 1), buildIdentifiers: [id(1, 0, 0, 0), id(1, 0, 0, 0)], serials: []))
   }
 
   func testSerialLookupIsNamespacedByRole() {
     let dev = RevokedSerial(role: .developer, bytes: [1, 2, 3])!
     let rel = RevokedSerial(role: .release, bytes: [1, 2, 3])!
-    let list = RevocationList(train: 26, buildIdentifiers: [], serials: [rel])!
+    let list = RevocationList(train: revocationTrain(26, 11, 1), buildIdentifiers: [], serials: [rel])!
     XCTAssertTrue(list.serialRevoked(rel))
     XCTAssertFalse(list.serialRevoked(dev))
     XCTAssertNil(RevokedSerial(role: .device, bytes: [UInt8](repeating: 0, count: 21)))
@@ -37,27 +41,27 @@ final class RevocationTests: XCTestCase {
   }
 
   func testInstallRequiresMonotoneSuperset() {
-    let base = RevocationList(train: 26, buildIdentifiers: [id(1, 0, 0, 0)], serials: [])!
+    let base = RevocationList(train: revocationTrain(26, 11, 1), buildIdentifiers: [id(1, 0, 0, 0)], serials: [])!
     var installed = InstalledRevocations(initial: base)
     // A growth update for a later train installs.
     let grown = RevocationList(
-      train: 27, buildIdentifiers: [id(1, 0, 0, 0), id(2, 0, 0, 0)], serials: [])!
+      train: revocationTrain(26, 11, 2), buildIdentifiers: [id(1, 0, 0, 0), id(2, 0, 0, 0)], serials: [])!
     XCTAssertTrue(installed.install(update: grown))
-    XCTAssertEqual(installed.current.train, 27)
+    XCTAssertEqual(installed.current.train, revocationTrain(26, 11, 2))
     // A shrink never installs, even on a later train.
-    let shrunk = RevocationList(train: 28, buildIdentifiers: [id(2, 0, 0, 0)], serials: [])!
+    let shrunk = RevocationList(train: revocationTrain(26, 11, 3), buildIdentifiers: [id(2, 0, 0, 0)], serials: [])!
     XCTAssertFalse(installed.install(update: shrunk))
-    XCTAssertEqual(installed.current.train, 27)
+    XCTAssertEqual(installed.current.train, revocationTrain(26, 11, 2))
     // An older train never installs.
     let older = RevocationList(
-      train: 26, buildIdentifiers: [id(1, 0, 0, 0), id(2, 0, 0, 0)], serials: [])!
+      train: revocationTrain(26, 11, 1), buildIdentifiers: [id(1, 0, 0, 0), id(2, 0, 0, 0)], serials: [])!
     XCTAssertFalse(installed.install(update: older))
   }
 
   func testAdmissionRevokedByImageOrAnyChainSerial() {
     let serial = RevokedSerial(role: .release, bytes: [9])!
     let list = RevocationList(
-      train: 26, buildIdentifiers: [id(7, 0, 0, 0)], serials: [serial])!
+      train: revocationTrain(26, 11, 1), buildIdentifiers: [id(7, 0, 0, 0)], serials: [serial])!
     // Image build identifier hit.
     XCTAssertTrue(
       admissionRevoked(buildIdentifier: id(7, 0, 0, 0), chainSerials: [], revocations: list))

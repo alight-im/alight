@@ -33,12 +33,13 @@ private struct GuestSlot: SlotConfigContext {
   func pinCaller(_ visit: (UInt64, HandleReadView) -> PinResult) -> PinResult {
     visit(11, handles)  // single CPU, no concurrent closure or retirement
   }
+  mutating func recordConfig(lease: GroupLease, payload: DeviceRecordingPayload) {}
   mutating func withConfig(
     _ object: UnsafePointer<ObjectHeader>,
-    _ visit: (UInt64, DeviceSlotState, inout FirmwareConfig) -> ConfigReply
+    _ visit: (GroupLease, DeviceSlotState, inout FirmwareConfig) -> ConfigReply
   ) -> ConfigReply {
     guard object == header else { return .fault }
-    return visit(1, state, &space)
+    return visit(GroupLease(node: 1, group: state.group, process: 11, epoch: 1), state, &space)
   }
   mutating func retire(_ header: UnsafePointer<ObjectHeader>) { retired = true }
 }

@@ -2,11 +2,11 @@ import TarwinObject
 
 /// Physical locations and resources are supplied by trusted platform enumeration,
 /// never by a driver or its match dictionary. A location is not a capability.
-public enum DeviceLocation: Equatable {
+public enum DeviceLocation: Equatable, Hashable {
   case pci(segment: UInt16, requester: UInt16)
   case firmware(UInt64)
 }
-public struct StableDeviceID: Equatable {
+public struct StableDeviceID: Equatable, Hashable {
   public let high: UInt64, low: UInt64
   /// The platform derives this from the salted path and optional serial number.
   public init(high: UInt64, low: UInt64) {
@@ -49,7 +49,7 @@ public enum RegistryDelta: Equatable {
   case snapshot(UInt64, [RegistryNode])
   case changes(UInt64, [RegistryEvent])
 }
-public struct GroupLease: Equatable {
+public struct GroupLease: Equatable, Sendable {
   public let node: UInt64, group: UInt64, process: UInt64, epoch: UInt64
 
   public init(node: UInt64, group: UInt64, process: UInt64, epoch: UInt64) {
@@ -109,13 +109,27 @@ public struct HardwareRegistry: ~Copyable {
     guard pending == nil, revision < .max, snapshot.count <= limit, replaced.count <= limit else {
       return false
     }
+    // Reconciliation is a rare cold path, but it runs under the registry lock
+    // that also gates slot operations. Build exact membership and adjacency
+    // indexes once rather than scanning the complete snapshot and current
+    // registry for every device, parent, alias or descendant. The indexes are
+    // local to this transaction; the canonical registry remains its node array.
     var ranges: [DeviceRange] = []
-    for (i, d) in snapshot.enumerated() {
+    var seenStable = Set<StableDeviceID>()
+    var seenLocations = Set<DeviceLocation>()
+    var snapshotIndexByLocation: [DeviceLocation: Int] = [:]
+    seenStable.reserveCapacity(snapshot.count)
+    seenLocations.reserveCapacity(snapshot.count)
+    snapshotIndexByLocation.reserveCapacity(snapshot.count)
+    ranges.reserveCapacity(snapshot.count * 2)
+    for (snapshotIndex, d) in snapshot.enumerated() {
       guard d.stable.high != 0 || d.stable.low != 0, d.group != 0, d.mmio.count <= 16,
         d.powerStates & ~31 == 0, d.powerStates & DevicePowerState.d0.bit != 0,
-        !snapshot[..<i].contains(where: { $0.stable == d.stable || $0.location == d.location }),
-        d.parent == nil || snapshot[..<i].contains(where: { $0.location == d.parent })
+        seenStable.insert(d.stable).inserted,
+        seenLocations.insert(d.location).inserted,
+        d.parent.map({ seenLocations.contains($0) }) ?? true
       else { return false }
+      snapshotIndexByLocation[d.location] = snapshotIndex
       for a in d.mmio {
         guard a.range.valid() else { return false }
         ranges.append(a.range)
@@ -123,6 +137,23 @@ public struct HardwareRegistry: ~Copyable {
     }
     ranges.sort { $0.base < $1.base }
     for i in ranges.indices.dropFirst() where ranges[i - 1].overlaps(ranges[i]) { return false }
+
+    let replacedLocations = Set(replaced)
+    var existingIndexByLocation: [DeviceLocation: Int] = [:]
+    var childrenByParent: [UInt64: [Int]] = [:]
+    var membersByGroup: [UInt64: [Int]] = [:]
+    existingIndexByLocation.reserveCapacity(nodes.count)
+    childrenByParent.reserveCapacity(nodes.count)
+    membersByGroup.reserveCapacity(nodes.count)
+    for i in nodes.indices {
+      existingIndexByLocation[nodes[i].device.location] = i
+      if nodes[i].parentID != 0 {
+        childrenByParent[nodes[i].parentID, default: []].append(i)
+      }
+      if let group = nodes[i].device.group {
+        membersByGroup[group, default: []].append(i)
+      }
+    }
 
     var revoked = [Bool](repeating: false, count: nodes.count)
     var work: [Int] = []
@@ -133,42 +164,56 @@ public struct HardwareRegistry: ~Copyable {
       }
     }
     for (i, node) in nodes.enumerated() {
-      if replaced.contains(node.device.location) || !snapshot.contains(node.device) { mark(i) }
+      let unchanged = snapshotIndexByLocation[node.device.location].map {
+        snapshot[$0] == node.device
+      } ?? false
+      if replacedLocations.contains(node.device.location) || !unchanged { mark(i) }
     }
     // A newly attached group member changes the isolation boundary even if
     // every old member's individual firmware resources are unchanged.
-    for d in snapshot where !nodes.contains(where: { $0.device == d }) {
-      if let g = d.group { for i in nodes.indices where nodes[i].device.group == g { mark(i) } }
+    for d in snapshot
+    where existingIndexByLocation[d.location].map({ nodes[$0].device == d }) != true {
+      if let g = d.group, let members = membersByGroup[g] {
+        for i in members { mark(i) }
+      }
     }
     var cursor = 0
     while cursor < work.count {
       let n = nodes[work[cursor]]
       cursor += 1
-      for i in nodes.indices
-      where !revoked[i]
-        && (nodes[i].parentID == n.id
-          || (n.device.group != nil && nodes[i].device.group == n.device.group))
-      { mark(i) }
+      if let children = childrenByParent[n.id] {
+        for i in children { mark(i) }
+      }
+      if let group = n.device.group, let members = membersByGroup[group] {
+        for i in members { mark(i) }
+      }
     }
     var affected: [UInt64] = []
+    var affectedGroups = Set<UInt64>()
     var changes: [RegistryEvent] = []
     var next: [RegistryNode] = []
+    var nextIDByLocation: [DeviceLocation: UInt64] = [:]
+    next.reserveCapacity(snapshot.count)
+    nextIDByLocation.reserveCapacity(snapshot.count)
     var serial = last
     for i in nodes.indices.reversed() where revoked[i] {
       let n = nodes[i]
       changes.append(.removed(n.id, reason))
-      if let g = n.device.group, !affected.contains(g) { affected.append(g) }
+      if let g = n.device.group, affectedGroups.insert(g).inserted { affected.append(g) }
     }
     for d in snapshot {
-      if let i = nodes.firstIndex(where: { $0.device == d }), !revoked[i] {
-        next.append(nodes[i])
+      if let i = existingIndexByLocation[d.location], nodes[i].device == d, !revoked[i] {
+        let preserved = nodes[i]
+        next.append(preserved)
+        nextIDByLocation[preserved.device.location] = preserved.id
         continue
       }
       guard serial < .max else { return false }
       serial += 1
-      let parent = d.parent.flatMap { loc in next.first(where: { $0.device.location == loc })?.id }
+      let parent = d.parent.flatMap { nextIDByLocation[$0] }
       let n = RegistryNode(id: serial, parentID: parent ?? 0, device: d)
       next.append(n)
+      nextIDByLocation[d.location] = n.id
       changes.append(.added(n))
     }
     pending = RegistryPlan(next: next, events: changes, groups: affected, last: serial)
@@ -178,12 +223,13 @@ public struct HardwareRegistry: ~Copyable {
   /// Do not unmask/enable new requesters until the new slot is assigned.
   public mutating func commit<P: GroupTeardown & ~Copyable>(_ provider: inout P) -> Bool {
     guard var plan = pending else { return false }
+    let survivingGroups = Set(plan.next.compactMap { $0.device.group })
     while plan.cursor < plan.groups.count {
       let g = plan.groups[plan.cursor]
       if let i = slots.firstIndex(where: { $0.group == g }) {
         guard
           slots[i].revoke(
-            !plan.next.contains(where: { $0.device.group == g }),
+            !survivingGroups.contains(g),
             { provider.maskInterrupts(group: g) }, { provider.revokeMaps(group: g) },
             { provider.retireDma(group: g) }, { provider.reset(group: g) })
         else {

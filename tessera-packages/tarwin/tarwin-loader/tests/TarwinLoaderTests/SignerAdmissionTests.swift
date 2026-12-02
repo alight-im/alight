@@ -1,5 +1,6 @@
 import Foundation
 import TarwinLoader
+import TarwinSecurity
 import XCTest
 
 private func little(_ bytes: [UInt8], _ at: Int, _ width: Int) -> UInt64 {
@@ -140,7 +141,12 @@ final class SignerAdmissionTests: XCTestCase {
       let range = try XCTUnwrap(try XCTUnwrap(inspected).notes.entitlements)
       return Array(image[range])
     }
-    func admitted(_ signer: LoaderSignerClass, _ context: LoaderSignerContext) -> Bool {
+    let emptyRevocations = try XCTUnwrap(RevocationList(train: loaderRevocationTrain(), buildIdentifiers: [], serials: []))
+    func admitted(
+      _ signer: LoaderSignerClass, _ context: LoaderSignerContext,
+      revocations: RevocationList? = nil
+    ) -> Bool {
+      let activeRevocations = revocations ?? emptyRevocations
       let trusted = featureSet(armFeatures)
       return initial.withUnsafeBytes { image in
         trusted.withUnsafeBytes { cpu in
@@ -151,7 +157,7 @@ final class SignerAdmissionTests: XCTestCase {
                 requiresEntry: true, architectureBaselineSupported: true,
                 trustedFeatures: cpu, processVScale: 1,
                 authorizedEntitlements: grants,
-                currentTrain: current, signerClass: signer,
+                currentTrain: current, revocations: activeRevocations, signerClass: signer,
                 signerContext: context, finalizationEvidence: nil, scratch: scratch) != nil
             }
           }
@@ -164,5 +170,20 @@ final class SignerAdmissionTests: XCTestCase {
     XCTAssertFalse(admitted(.device, certified))
     XCTAssertFalse(admitted(.developer, certified))
     XCTAssertTrue(admitted(.developer, developer))
+
+    let imageRevocations = try initial.withUnsafeBytes { image -> RevocationList in
+      let inspected = try XCTUnwrap(stack.withUnsafeMutableBufferPointer { scratch in
+        inspectSigningCandidate(
+          image, machine: ElfMachine.aarch64, addressLimit: UInt64.max, finalized: false,
+          requiresEntry: true, scratch: scratch)
+      })
+      let buildID = try XCTUnwrap(inspected.notes.buildID)
+      let identifier = try XCTUnwrap(RevokedBuildIdentifier(
+        bytes: UnsafeRawBufferPointer(rebasing: image[buildID])))
+      return try XCTUnwrap(RevocationList(train: loaderRevocationTrain(), buildIdentifiers: [identifier], serials: []))
+    }
+    XCTAssertFalse(
+      admitted(.tesseraRelease, certified, revocations: imageRevocations),
+      "a revoked build identifier rejects even a release-signed image")
   }
 }

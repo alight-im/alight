@@ -281,10 +281,10 @@ func validatedMetadata(
   case .found(let gpu):
     let g = gpu.lowerBound
     guard !gpu.overlaps(section), gpu.count >= 16, r.u32(g) == 0x5550_4754,
-      bytes[g + 7] == 0,
       bytes[g + 4] == bytes[train.lowerBound + 3],
       bytes[g + 5] == bytes[train.lowerBound + 4],
       bytes[g + 6] == bytes[train.lowerBound + 5], bytes[g + 7] == 0,
+      r.u32(g + 8) == count,
       count != 0 || (r.u32(g + 12) == 0 && gpu.count == 16)
     else { return nil }
     if count == 0 {

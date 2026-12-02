@@ -1,0 +1,66 @@
+#!/bin/sh
+# Compile the kernel loader's allocation-free image staging and record boundary
+# as Embedded Swift for every kernel target. This covers ELF64 structural
+# admission, the Tessera section inventory, TLD1 loader-record validation and
+# destination overlap analysis, RELR and authenticated relocations, import and
+# runtime slots, dispatch selection, static TLS offsets, CPU feature bytes,
+# segment staging, placement/TLS reservations, page sharing and protection
+# plans, and the fixed per-train sharing-cache index. It is not a
+# linked-kernel proof; it is the targeted proof that these load-time decisions
+# have no implicit allocation or host-runtime dependency.
+set -eu
+root=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+out=$(mktemp -d)
+trap 'rm -rf "$out"' EXIT
+compiler=${SWIFTC:-swiftc}
+for target in aarch64-none-none-elf x86_64-unknown-none-elf riscv64-none-none-eabi; do
+    # TrainAdmission consumes the security package's train-version boundary.
+    # Compile exactly that fixed-value module surface first; the variable-
+    # length security-service evidence is not part of the loader core.
+    "$compiler" -target "$target" -wmo -O -no-allocations -parse-as-library \
+        -enable-experimental-feature Embedded -enable-experimental-feature Extern \
+        -module-name TarwinSecurity \
+        -emit-module -emit-module-path "$out/TarwinSecurity.swiftmodule" \
+        -c \
+        "$root/../tarwin-security/Sources/TarwinSecurity/TrainVersion.swift" \
+        -o "$out/security-$target.o"
+    "$compiler" -target "$target" -wmo -O -no-allocations -parse-as-library \
+        -enable-experimental-feature Embedded -enable-experimental-feature Extern \
+        -I "$out" \
+        -module-name TarwinLoaderCoreEmbedded \
+        -c \
+        "$root/Sources/TarwinLoader/Image.swift" \
+        "$root/Sources/TarwinLoader/Blake3.swift" \
+        "$root/Sources/TarwinLoader/AuthenticatedRelocations.swift" \
+        "$root/Sources/TarwinLoader/ELF64.swift" \
+        "$root/Sources/TarwinLoader/ELFSections.swift" \
+        "$root/Sources/TarwinLoader/RuntimeIdentifiers.swift" \
+        "$root/Sources/TarwinLoader/LoaderRecords.swift" \
+        "$root/Sources/TarwinLoader/RelativeRelocations.swift" \
+        "$root/Sources/TarwinLoader/ImportBindings.swift" \
+        "$root/Sources/TarwinLoader/ArmImportBindings.swift" \
+        "$root/Sources/TarwinLoader/RuntimeBindings.swift" \
+        "$root/Sources/TarwinLoader/ArmRuntimeBindings.swift" \
+        "$root/Sources/TarwinLoader/DispatchSelection.swift" \
+        "$root/Sources/TarwinLoader/TLSOffsets.swift" \
+        "$root/Sources/TarwinLoader/FeatureInitialization.swift" \
+        "$root/Sources/TarwinLoader/RelocationWriteSet.swift" \
+        "$root/Sources/TarwinLoader/ImageLoadCursor.swift" \
+        "$root/Sources/TarwinLoader/ImportSlots.swift" \
+        "$root/Sources/TarwinLoader/ImageInstallation.swift" \
+        "$root/Sources/TarwinLoader/ImagePlacement.swift" \
+        "$root/Sources/TarwinLoader/ImageTLSReservation.swift" \
+        "$root/Sources/TarwinLoader/StaticTLSLayout.swift" \
+        "$root/Sources/TarwinLoader/TLSTemplate.swift" \
+        "$root/Sources/TarwinLoader/LoadedTLSTemplate.swift" \
+        "$root/Sources/TarwinLoader/LateTLSInitialization.swift" \
+        "$root/Sources/TarwinLoader/ImageSharing.swift" \
+        "$root/Sources/TarwinLoader/ImageSharingCache.swift" \
+        "$root/Sources/TarwinLoader/ImageRelroCursor.swift" \
+        "$root/Sources/TarwinLoader/ImageRelroSealPlan.swift" \
+        "$root/Sources/TarwinLoader/ImageFinalProtection.swift" \
+        "$root/Sources/TarwinLoader/ImageLoadProtectionPlan.swift" \
+        "$root/Sources/TarwinLoader/TrainAdmission.swift" \
+        -o "$out/loader-core-$target.o"
+    echo "Compiled loader core: $target"
+done

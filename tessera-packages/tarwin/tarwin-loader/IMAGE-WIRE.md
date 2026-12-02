@@ -14,6 +14,8 @@ For unsigned interchange omit note 2. Carry 3/4/5/7 as explicit image metadata; 
 
 Each PT_LOAD starts on a target page boundary in the file and in memory; nonempty file ranges occur in segment order and never share a file page. ELF p_align congruence alone is insufficient. A zero-file-size BSS-only segment consumes no file pages.
 
+When PT_GNU_RELRO appears, every nonempty range is in ascending, disjoint image-address order in program-header order. Adjacent ranges are permitted; overlap and descending order are malformed, not input for the loader to sort. A zero-length range carries no coverage and does not participate in that ordering. Each range's memory extent must lie in PT_LOAD memory at the same image displacement, and its file-backed prefix must use the same displacement in the segments' file bytes.
+
 | Type | Descriptor bytes |
 | --- | --- |
 | 1 | 32 raw BLAKE3 bytes. No prefix. |
@@ -77,6 +79,23 @@ Use version 2 **only** when a nonempty ninth table, **Dispatch fields**, follows
 Each record is two little-endian u64s: field RVA, dispatch slot RVA. Field RVAs are strictly increasing. The entire aligned 8-byte destination is in `.data.rel.ro`, file-backed by a writable, non-executable PT_LOAD and PT_GNU_RELRO at the same file offset, outside TLS and the entire `.tirimport` section. Fields may share a dispatch slot but must not overlap one another or any other relocation write, including decoded RELR slots and individual feature bytes. The source relocation has zero addend and no explicit tag. Reject unsupported writable/TLS placements; do not relocate such objects into RELRO or drop their fixups.
 
 The referenced slot must be a Dispatch record in this image. The file word at the field is the RVA of that record's **first** candidate with an empty feature set; reject a missing fallback or mismatched word. It is neither a selected address nor authority to use the fallback. Validate the entire immutable image and all typed candidate entries first. For each set, select the first eligible candidate in preference order using trusted CPU features, once. Write the same selected virtual address into its slot and all referring fields. On AArch64 sign each separately with the process IA key, the set's tag and that destination's final address (TVISA §17.4); never copy a signed slot word. On x64/RV64 write the plain selected address. Seal private RELRO before execution. Kernel images and the restricted W1 intake continue to refuse dispatch.
+
+## `.tirinit` initializer table
+
+The optional non-loaded SHT_PROGBITS `.tirinit` section carries the native initializer list that Tarwin §7.2 item 5 makes the kernel loader run. It has zero ELF flags and a zero image address, never overlaps a PT_LOAD or PT_NOTE extent, and is absent when the image has no initializers. Being non-loaded does not remove it from authentication: it is ordinary signed image bytes, so note 1 and the hybrid signature cover it exactly like the rest of the file.
+
+Version 1 encoding, all integers little-endian:
+
+| Offset | Content |
+| --- | --- |
+| 0 | ASCII `TINI` |
+| 4 | u16 version, exactly 1 |
+| 6 | u16 zero |
+| 8 | u32 nonzero record count |
+| 12 | u32 zero |
+| 16 | tightly packed records, exactly count × 20 bytes and no trailing bytes |
+
+One record is `u64` entry image RVA, `u32` nonzero TVISA type tag, `u16` priority, `u16` zero, `u32` original TVISA global function index below 2^28. Records appear in canonical strictly ascending `(priority, function index)` order. The loader rejects unordered input rather than sorting it, and rejects every entry that is not a valid aligned local function entry with the architecture landing pad and matching tag. Initializers of a process image run on the process main thread at process start; initializers of an image loaded later run on the loading thread. In both cases the loader emits none until loader-record writes, RELRO sealing and trap/unwind registration have completed.
 
 ## Producer/consumer check
 

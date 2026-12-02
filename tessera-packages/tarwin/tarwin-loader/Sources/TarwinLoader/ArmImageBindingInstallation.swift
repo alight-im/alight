@@ -221,11 +221,12 @@ private func armProtectionStorageIsValid(
   importAddresses: UnsafeBufferPointer<UInt64>,
   runtimeBindings: UnsafeBufferPointer<ResolvedArmRuntimeBinding>,
   trustedFeatures: UnsafeRawBufferPointer, tls: ImageTLSReservation,
+  initializerContext: ImageInitializerContext,
   scratch: UnsafeMutableRawBufferPointer,
   rollback: UnsafeMutableRawBufferPointer,
   protection: ImageProtectionPlanBuffers,
   signer: inout S, provider: inout P
-) -> ImageExceptionTables? {
+) -> ImageLoadRegistration? {
   let imageBase = placement.range.lowerBound
   guard imagePlacementReservationMatches(
     placement, image: image, file: file, machine: ElfMachine.aarch64,
@@ -248,6 +249,8 @@ private func armProtectionStorageIsValid(
       coverage: protection.coverage, output: protection.output),
     let tables = inspectImageExceptionTables(image, file: file, machine: ElfMachine.aarch64),
     tables.trap != nil, tables.unwindIndex != nil,
+    let initializers = inspectImageInitializers(
+      image, file: file, machine: ElfMachine.aarch64, context: initializerContext),
     installImageSegments(image, file: file, memory: memory),
     applyArmImageBindings(
       image, directory: directory, file: file, section: section, memory: memory,
@@ -256,5 +259,5 @@ private func armProtectionStorageIsValid(
       tlsBlockOffset: tls.blockOffset, scratch: scratch, rollback: rollback,
       signer: &signer, provider: &provider)
   else { return nil }
-  return tables
+  return ImageLoadRegistration(exceptionTables: tables, initializers: initializers)
 }

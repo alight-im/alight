@@ -11,6 +11,7 @@ public struct PendingBlockIo {
   fileprivate let packet: BlockPacket
   public let id: UInt64, epoch: UInt64, queue: UInt32
   public var op: GuestBlockOp { packet.op }
+  let statusAddress: UInt64
   fileprivate let config: BlockConfiguration
   fileprivate let spans: [Segment]
   fileprivate let range: BlockRangeLimits?, sectors: UInt32
@@ -86,8 +87,8 @@ public func prepareBlockIo(
       PendingBlockIo(
         packet: BlockPacket(
           op: op, sector: r.lba, bytes: 16, header: header, data: scratch, status: status),
-        id: r.id, epoch: r.epoch, queue: queue, config: config, spans: [], range: limit,
-        sectors: sectors))
+        id: r.id, epoch: r.epoch, queue: queue, statusAddress: status, config: config,
+        spans: [], range: limit, sectors: sectors))
   default: return .unsupported(unsupported)
   }
   guard
@@ -128,7 +129,7 @@ public func prepareBlockIo(
       packet: BlockPacket(
         op: op, sector: r.lba, bytes: UInt32(r.blocks * 512),
         header: header, data: vectors.first?.address ?? 0, status: status), id: r.id, epoch: epoch,
-      queue: queue,
+      queue: queue, statusAddress: status,
       config: config, spans: spans, range: nil, sectors: 0)
   )
 }

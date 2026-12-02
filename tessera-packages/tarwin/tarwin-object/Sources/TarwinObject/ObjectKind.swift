@@ -1,4 +1,5 @@
-// LibTessera §3.2 object types 0–18, then Tarwin §9.2 kernel types 19–31.
+// LibTessera §3.2 object types 0–16 (17–18 are reserved), then Tarwin §9.2
+// kernel types 19–32.
 public enum TarwinKind {
   public static let none: UInt32 = 0
   public static let port: UInt32 = 1
@@ -15,10 +16,8 @@ public enum TarwinKind {
   public static let watch: UInt32 = 12
   public static let endpoint: UInt32 = 13
   public static let stream: UInt32 = 14
-  public static let gpuDevice: UInt32 = 15
-  public static let fence: UInt32 = 16
-  public static let wakeLock: UInt32 = 17
-  public static let presence: UInt32 = 18
+  public static let wakeLock: UInt32 = 15
+  public static let presence: UInt32 = 16
   public static let interrupt: UInt32 = 19
   public static let mmioRange: UInt32 = 20
   public static let dmaBuffer: UInt32 = 21
@@ -32,4 +31,5 @@ public enum TarwinKind {
   public static let ring: UInt32 = 29
   public static let workInterval: UInt32 = 30
   public static let performanceSession: UInt32 = 31
+  public static let fence: UInt32 = 32
 }

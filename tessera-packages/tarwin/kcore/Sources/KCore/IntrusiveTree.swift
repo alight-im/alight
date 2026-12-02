@@ -128,6 +128,38 @@ public struct IntrusiveTree<Node: IntrusiveTreeNode>: ~Copyable {
     return index
   }
 
+  /// In-order successor of an attached pool node in O(height). This is the
+  /// ordered traversal primitive needed by range-oriented kernel collections;
+  /// it performs no allocation and does not copy node storage.
+  public func successor(of index: Int) -> Int? {
+    guard nodes.indices.contains(index), nodes[index].treeLink.parent != -2 else { return nil }
+    if nodes[index].treeLink.right >= 0 { return lowest(from: nodes[index].treeLink.right) }
+    var child = index
+    var parent = nodes[child].treeLink.parent
+    while parent >= 0, nodes[parent].treeLink.right == child {
+      child = parent
+      parent = nodes[child].treeLink.parent
+    }
+    return parent >= 0 ? parent : nil
+  }
+
+  /// In-order predecessor of an attached pool node in O(height).
+  public func predecessor(of index: Int) -> Int? {
+    guard nodes.indices.contains(index), nodes[index].treeLink.parent != -2 else { return nil }
+    if nodes[index].treeLink.left >= 0 {
+      var cursor = nodes[index].treeLink.left
+      while nodes[cursor].treeLink.right >= 0 { cursor = nodes[cursor].treeLink.right }
+      return cursor
+    }
+    var child = index
+    var parent = nodes[child].treeLink.parent
+    while parent >= 0, nodes[parent].treeLink.left == child {
+      child = parent
+      parent = nodes[child].treeLink.parent
+    }
+    return parent >= 0 ? parent : nil
+  }
+
   /// Insert a detached node. Duplicate keys are rejected without changing the
   /// node or tree, so callers can use keys as an ordering authority.
   public mutating func insert(_ index: Int) -> Bool {
@@ -205,12 +237,18 @@ public struct IntrusiveTree<Node: IntrusiveTreeNode>: ~Copyable {
     return true
   }
 
+  /// Maximum possible height of a valid AVL tree whose node count is an Int.
+  /// The minimum population of height 91 exceeds Int64.max, so no pool that
+  /// Swift indexing can name grows deeper. This is the static recursion bound
+  /// required by Tarwin §8.1; the same constant terminates corrupt cycles.
+  public static var maximumHeight: Int { 90 }
+
   /// Diagnostic invariant check used by tests and kernel debug builds. AVL
-  /// height is logarithmic; the depth guard also terminates corrupt cycles.
+  /// height is logarithmic; recursion depth is statically bounded above.
   public func validate() -> Bool {
     func check(_ index: Int, lower: UInt64?, upper: UInt64?, depth: Int) -> Bool {
       if index < 0 { return true }
-      guard depth <= nodes.count else { return false }
+      guard depth < Self.maximumHeight else { return false }
       let key = nodes[index].treeKey
       if let lower, key <= lower { return false }
       if let upper, key >= upper { return false }

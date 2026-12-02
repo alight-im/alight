@@ -103,6 +103,16 @@ final class FamilyAuthorityTests: XCTestCase {
     XCTAssertEqual(
       FamilyAuthority.evaluate(family: "Battery", node: n, principal: .systemService(.power)),
       .allow)
+    for family in ["Camera", "CameraSensor", "ImageSignalProcessor"] {
+      XCTAssertEqual(
+        FamilyAuthority.evaluate(family: family, node: n, principal: .systemService(.camera)),
+        .allow)
+      XCTAssertEqual(
+        FamilyAuthority.evaluate(
+          family: family, node: n,
+          principal: .application(grants: [], userConsent: true)),
+        .refuse(.clientRefusedNotAuthorized))
+    }
   }
 
   func testEmberFamiliesRequireEmbersEntitlementDecision() {

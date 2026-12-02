@@ -2,6 +2,12 @@ import XCTest
 
 @testable import TarwinSecurity
 
+private func mitigationTable(train: UInt32 = 26, rows: [CpuMitigationRow]) -> CpuMitigationTable {
+  var table = CpuMitigationTable(train: train)
+  for row in rows { XCTAssertTrue(table.append(row)) }
+  return table
+}
+
 final class CpuMitigationTableTests: XCTestCase {
   func testSeedTableCoversDocumentedX64Lines() {
     let table = seedMitigationTable(train: 26)
@@ -35,7 +41,7 @@ final class CpuMitigationTableTests: XCTestCase {
       architecture: .x64,
       x64Vendor: x64VendorIntel, x64Family: 6, x64ModelLow: 0xA5, x64Stepping: 3,
       required: [.processPredictorBarrier, .returnStackFill], vulnerableToSiblingLeak: true)
-    let table = CpuMitigationTable(train: 26, rows: [pinned, wide])
+    let table = mitigationTable(rows: [pinned, wide])
     // Stepping 3 of model 0xA5 takes the tighter first row.
     let hit = table.model(
       for: .x64(vendor: x64VendorIntel, family: 6, model: 0xA5, stepping: 3))!
@@ -55,11 +61,34 @@ final class CpuMitigationTableTests: XCTestCase {
       architecture: .aarch64,
       armImplementer: 0x41, armPart: 0xD0C,
       required: [.branchHistoryClearOnEntry], vulnerableToSiblingLeak: false)
-    let table = CpuMitigationTable(train: 26, rows: [anyRevision])
+    let table = mitigationTable(rows: [anyRevision])
     XCTAssertNotNil(
       table.model(for: .aarch64(implementer: 0x41, part: 0xD0C, variant: 1, revision: 2)))
     XCTAssertNil(
       table.model(for: .aarch64(implementer: 0x42, part: 0xD0C, variant: 1, revision: 2)))
+  }
+
+  func testFixedCapacityIsExactAndOverflowIsRejected() {
+    var table = CpuMitigationTable(train: 26)
+    for model in 0..<CpuMitigationTable.rowCapacity {
+      XCTAssertTrue(
+        table.append(
+          CpuMitigationRow(
+            architecture: .x64,
+            x64Vendor: x64VendorIntel, x64Family: 6, x64ModelLow: UInt32(model),
+            required: [.processPredictorBarrier], vulnerableToSiblingLeak: false)))
+    }
+    XCTAssertEqual(table.rowCount, CpuMitigationTable.rowCapacity)
+    XCTAssertFalse(
+      table.append(
+        CpuMitigationRow(
+          architecture: .x64,
+          x64Vendor: x64VendorIntel, x64Family: 6, x64ModelLow: 0xff,
+          required: [.processPredictorBarrier], vulnerableToSiblingLeak: false)))
+    XCTAssertEqual(table.rowCount, CpuMitigationTable.rowCapacity)
+    XCTAssertEqual(table.row(at: 0)?.x64ModelLow, 0)
+    XCTAssertEqual(table.row(at: CpuMitigationTable.rowCapacity - 1)?.x64ModelLow, UInt32(CpuMitigationTable.rowCapacity - 1))
+    XCTAssertNil(table.row(at: CpuMitigationTable.rowCapacity))
   }
 
   func testTableOfAnotherTrainIsNeverConsulted() {

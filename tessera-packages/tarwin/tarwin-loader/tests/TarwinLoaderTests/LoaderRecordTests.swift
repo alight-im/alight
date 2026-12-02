@@ -20,9 +20,10 @@ private struct Records {
     let text = recordText([0x41, 0xc3, 0xa9])
     let uuid = [UInt8](repeating: 1, count: 16)
     let candidate = le(32, 8) + le(2, 2) + recordText([0x61]) + recordText([0x62])
+    let defaultCandidate = le(64, 8) + le(0, 2)
     tables = [
       slot + le(3, 8), slot + tag, slot + [0, 0] + uuid + tag + text + text,
-      slot + le(0x0010, 2), slot + tag + le(1, 2) + candidate,
+      slot + le(0x0010, 2), slot + tag + le(2, 2) + candidate + defaultCandidate,
       slot + le(128, 8), le(0, 4), le(15, 8) + text,
     ]
     counts = [2, 1, 1, 1, 1, 1, 1, 1]
@@ -70,6 +71,22 @@ final class LoaderRecordTests: XCTestCase {
       bytes[identifierAt..<(identifierAt + 2)] = le(UInt64(id), 2)[...]
       XCTAssertNotNil(readRecords(bytes), "assigned runtime id \(String(id, radix: 16))")
     }
+  }
+
+  func testDispatchRecordRequiresFeaturelessDefaultMember() {
+    var records = Records()
+    let slot = le(8, 8)
+    let tag = le(0x1234_5678, 4)
+    let preferred = le(32, 8) + le(1, 2) + recordText([0x61])
+    let fallback = le(64, 8) + le(0, 2)
+
+    records.tables[4] = slot + tag + le(1, 2) + preferred
+    XCTAssertNil(
+      readRecords(records.serialized()),
+      "a dispatch set with only feature-bearing candidates has no defined fallback")
+
+    records.tables[4] = slot + tag + le(2, 2) + preferred + fallback
+    XCTAssertNotNil(readRecords(records.serialized()))
   }
 
   func testRecordReadersRejectWrappingSnapshot() throws {
@@ -619,6 +636,12 @@ final class LoaderRecordTests: XCTestCase {
     XCTAssertTrue(knownRuntimeIdentifier(0x0802))
     XCTAssertTrue(knownRuntimeIdentifier(0x0862))
     XCTAssertFalse(knownRuntimeIdentifier(0x0863))
+    XCTAssertTrue(knownRuntimeIdentifier(0x0880))
+    XCTAssertTrue(knownRuntimeIdentifier(0x0882))
+    XCTAssertFalse(knownRuntimeIdentifier(0x0883))
+    XCTAssertTrue(knownRuntimeIdentifier(0x08e2))
+    XCTAssertFalse(knownRuntimeIdentifier(0x08e3))
+    XCTAssertFalse(knownRuntimeIdentifier(0x08e4))
     XCTAssertEqual(memory, before)
     var small = [UInt8](repeating: 0xa5, count: 8)
     XCTAssertFalse(section.withUnsafeBytes { bytes in
@@ -1356,9 +1379,9 @@ final class LoaderRecordTests: XCTestCase {
     set(0x4000 + 128 + 24, 0x2000, 8)
     set(0x4000 + 128 + 32, 16, 8)
     for (i, k, fl, o, v, n, alignment): (Int, UInt64, UInt64, UInt64, UInt64, UInt64, UInt64) in [
-      (0, 1, 6, 0x2000, 0x8000, 0x100, 0x1000),
+      (0, 1, 6, 0x2000, 0x8000, 0x120, 0x1000),
       (1, 0x6474_e552, 4, 0x2000, 0x8000, 0x100, 1),
-      (2, 7, 4, 0x3000, 0x9000, 0x20, 8),
+      (2, 7, 4, 0x2100, 0x8100, 0x20, 8),
     ] {
       let h = 64 + i * 56
       set(h, k, 4)
@@ -1406,7 +1429,11 @@ final class LoaderRecordTests: XCTestCase {
     set(tlsHeader + 48, 8, 8)
     set(tlsHeader + 8, 0x3001, 8)
     XCTAssertFalse(check(), "PT_TLS file and virtual offsets are incongruent")
-    set(tlsHeader + 8, 0x3000, 8)
+    set(tlsHeader + 8, 0x2100, 8)
+    set(tlsHeader + 16, 0x8200, 8)
+    XCTAssertFalse(check(), "aligned PT_TLS outside every PT_LOAD is not image storage")
+    set(tlsHeader + 16, 0x8100, 8)
+    XCTAssertTrue(check())
     set(tlsHeader + 40, 0x10, 8)
     XCTAssertFalse(check(), "PT_TLS file bytes exceed memory bytes")
   }

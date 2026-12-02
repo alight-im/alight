@@ -11,15 +11,33 @@ import Testing
 
 private func propagationStorage(
   _ count: Int
-) -> UnsafeMutableBufferPointer<WaitPropagationSlot> {
+) -> (
+  edges: UnsafeMutableBufferPointer<WaitPropagationSlot>,
+  waiterIndex: UnsafeMutableBufferPointer<Int>,
+  ownerIndex: UnsafeMutableBufferPointer<Int>
+) {
   let storage = UnsafeMutableBufferPointer<WaitPropagationSlot>.allocate(capacity: count)
   storage.initialize(repeating: WaitPropagationSlot())
-  return storage
+  let waiterIndex = UnsafeMutableBufferPointer<Int>.allocate(capacity: count)
+  waiterIndex.initialize(repeating: -1)
+  let ownerIndex = UnsafeMutableBufferPointer<Int>.allocate(capacity: count)
+  ownerIndex.initialize(repeating: -1)
+  return (storage, waiterIndex, ownerIndex)
 }
 
-private func releasePropagationStorage(_ storage: UnsafeMutableBufferPointer<WaitPropagationSlot>) {
-  storage.deinitialize()
-  storage.deallocate()
+private func releasePropagationStorage(
+  _ storage: (
+    edges: UnsafeMutableBufferPointer<WaitPropagationSlot>,
+    waiterIndex: UnsafeMutableBufferPointer<Int>,
+    ownerIndex: UnsafeMutableBufferPointer<Int>
+  )
+) {
+  storage.edges.deinitialize()
+  storage.edges.deallocate()
+  storage.waiterIndex.deinitialize()
+  storage.waiterIndex.deallocate()
+  storage.ownerIndex.deinitialize()
+  storage.ownerIndex.deallocate()
 }
 
 private struct ChannelOutcome: Equatable {
@@ -32,7 +50,8 @@ private struct ChannelOutcome: Equatable {
 private func channelScenario() -> ChannelOutcome {
   let storage = propagationStorage(8)
   defer { releasePropagationStorage(storage) }
-  let graph = WaitPropagation(storage: storage)
+  var graph = WaitPropagation(
+    storage: storage.edges, waiterIndex: storage.waiterIndex, ownerIndex: storage.ownerIndex)
   var outcome = ChannelOutcome()
   for channel in [WaitPropagationChannel.ipc, .mutex, .waitOnAddress, .portCompletion] {
     let raised = graph.begin(
@@ -65,7 +84,8 @@ private struct ChainOutcome: Equatable {
 private func chainScenario() -> ChainOutcome {
   let storage = propagationStorage(8)
   defer { releasePropagationStorage(storage) }
-  let graph = WaitPropagation(storage: storage)
+  var graph = WaitPropagation(
+    storage: storage.edges, waiterIndex: storage.waiterIndex, ownerIndex: storage.ownerIndex)
   var outcome = ChainOutcome()
 
   // A lower-class waiter never lowers the owner's base class.
@@ -117,7 +137,8 @@ private struct EdgeOutcome: Equatable {
 private func edgeScenario() -> EdgeOutcome {
   let storage = propagationStorage(2)
   defer { releasePropagationStorage(storage) }
-  let graph = WaitPropagation(storage: storage)
+  var graph = WaitPropagation(
+    storage: storage.edges, waiterIndex: storage.waiterIndex, ownerIndex: storage.ownerIndex)
   var outcome = EdgeOutcome()
 
   // Self-waits, zero identities and non-QoS classes are not propagatable:

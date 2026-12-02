@@ -46,8 +46,8 @@ public struct ArmTrapFrame: ~Copyable {
   }
 
   /// FAR_EL2 captured at entry. It is present only when this view covers the
-  /// assembly's complete 832-byte trap allocation; a caller that deliberately
-  /// passes just the 816-byte architectural state cannot prove the metadata
+  /// assembly's complete 848-byte trap allocation; a caller that deliberately
+  /// passes just the 832-byte architectural state cannot prove the metadata
   /// word is in bounds, so absence is explicit rather than a zero invention.
   public var faultAddress: UInt64? {
     bytes.count >= ArmTrapLayout.allocationSize ? loadWord(ArmTrapLayout.faultAddress) : nil
@@ -56,6 +56,12 @@ public struct ArmTrapFrame: ~Copyable {
   public var userThreadPointer: UInt64 { loadWord(ArmTrapLayout.tpidr) }
   public var floatingPointControl: UInt64 { loadWord(ArmTrapLayout.fpcr) }
   public var floatingPointStatus: UInt64 { loadWord(ArmTrapLayout.fpsr) }
+
+  /// The interrupted user thread's GCSPR_EL0 when FEAT_GCS is active, zero
+  /// when the machine-wide feature gate is absent. The entry assembly owns the
+  /// hardware feature distinction; consumers must not treat zero as a valid
+  /// user continuation pointer.
+  public var userGCSPointer: UInt64 { loadWord(ArmTrapLayout.userGCSPointer) }
 
   /// One 64-bit half of an interrupted q register, in assembly save order.
   public func vectorHalf(_ index: Int) -> UInt64? {

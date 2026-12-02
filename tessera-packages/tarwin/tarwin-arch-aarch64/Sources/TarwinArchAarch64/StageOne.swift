@@ -35,6 +35,35 @@ public func armUserPage(_ pa: UInt64, write: Bool, execute: Bool, lpa2: Bool) ->
   armUserPageCached(pa, write: write, execute: execute, lpa2: lpa2, cachePolicy: .writeBack)
 }
 
+/// Tarwin §13.2's 32 MiB level-two block granularity for the 16 KiB granule.
+/// A level-two block covers 2^11 final-level pages of 2^14 bytes.
+public let armBlock32MiBSize: UInt64 = 32 * 1024 * 1024
+public let armContiguous2MiBSize: UInt64 = 2 * 1024 * 1024
+public let armContiguous2MiBPageCount = 128
+
+/// EL1&0 stage-1 level-two user block, 16 KiB granule, 48-bit output
+/// addresses. The permission, shareability, access-flag, non-global and MAIR
+/// fields are exactly those of a final-level page; only the descriptor type
+/// changes from page (`0b11`) to block (`0b01`). The caller separately sets
+/// the guarded-page bit for executable mappings, as it does for pages. LPA2
+/// remains rejected because its output-address bits repurpose upper descriptor
+/// bits that this encoding must never guess at.
+public func armUserBlock32MiBCached(
+  _ pa: UInt64, write: Bool, execute: Bool, lpa2: Bool, cachePolicy: MemoryCachePolicy
+) -> UInt64 {
+  if lpa2 || (write && execute) || (pa & (armBlock32MiBSize - 1)) != 0
+    || pa >= (UInt64(1) << 48)
+  { return 0 }
+  let page = armUserPageCached(pa, write: write, execute: execute, lpa2: lpa2, cachePolicy: cachePolicy)
+  if page == 0 { return 0 }
+  return (page & ~UInt64(3)) | 1
+}
+
+/// MAIR index 0 = normal WB form of armUserBlock32MiBCached.
+public func armUserBlock32MiB(_ pa: UInt64, write: Bool, execute: Bool, lpa2: Bool) -> UInt64 {
+  armUserBlock32MiBCached(pa, write: write, execute: execute, lpa2: lpa2, cachePolicy: .writeBack)
+}
+
 /// Whether a published leaf carries exactly the MAIR index a policy requires.
 /// The compare-and-invalidate composition walks published translations after
 /// an object's cache-policy generation changes: a mismatch means the
@@ -43,7 +72,9 @@ public func armUserPage(_ pa: UInt64, write: Bool, execute: Bool, lpa2: Bool) ->
 /// unpredictable. Non-leaf or non-memory descriptors are not translations of
 /// object pages and never match.
 public func armUserLeafMatchesCachePolicy(_ leaf: UInt64, cachePolicy: MemoryCachePolicy) -> Bool {
-  if leaf & 3 != 3 { return false }
+  // Valid block descriptors end in 0b01 and valid page descriptors in 0b11;
+  // both are leaf memory translations and carry AttrIndx in the same bits.
+  if leaf & 1 == 0 { return false }
   return (leaf >> 2) & 7 == armCacheAttrIndex(cachePolicy)
 }
 
