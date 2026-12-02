@@ -55,3 +55,4 @@ public func nativeImageBuildIdentifierRevoked(
   else { return true }
   return revocations.buildIdentifierRevoked(UnsafeRawBufferPointer(rebasing: bytes[note]))
 }
+

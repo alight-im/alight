@@ -9,7 +9,8 @@
 # integrity state used before executable publication, certificate-chain
 # structure/signature obligation validation, canonical revocation-wire
 # enforcement at load, hybrid Ed25519/ML-DSA-65 signature verification,
-# the sealed initializer invocation plan, and eager dependency ordering.
+# the sealed initializer invocation plan, eager dependency ordering, and
+# target/train/entitlement/revocation/signer execution admission.
 # It is not a linked-kernel proof; it is the targeted proof that these
 # load-time decisions have no implicit allocation or host-runtime dependency.
 set -eu
@@ -36,6 +37,7 @@ for target in aarch64-none-none-elf x86_64-unknown-none-elf riscv64-none-none-ea
         "$root/../tarwin-security/Sources/TarwinSecurity/SHAKE.swift" \
         "$root/../tarwin-security/Sources/TarwinSecurity/MLDSA65.swift" \
         "$root/../tarwin-security/Sources/TarwinSecurity/Ed25519.swift" \
+        "$root/../tarwin-security/Sources/TarwinSecurity/CanonicalEntitlements.swift" \
         -o "$out/security-$target.o"
     "$compiler" -target "$target" -wmo -O -no-allocations -parse-as-library \
         -enable-experimental-feature Embedded -enable-experimental-feature Extern \
@@ -92,6 +94,16 @@ for target in aarch64-none-none-elf x86_64-unknown-none-elf riscv64-none-none-ea
         "$root/Sources/TarwinLoader/ImageFinalProtection.swift" \
         "$root/Sources/TarwinLoader/ImageLoadProtectionPlan.swift" \
         "$root/Sources/TarwinLoader/TrainAdmission.swift" \
+        "$root/Sources/TarwinLoader/BaselineFeatureSet.swift" \
+        "$root/Sources/TarwinLoader/SVecAdmission.swift" \
+        "$root/Sources/TarwinLoader/TargetClosure.swift" \
+        "$root/Sources/TarwinLoader/EntitlementPolicy.swift" \
+        "$root/Sources/TarwinLoader/RIDLIdentity.swift" \
+        "$root/Sources/TarwinLoader/W0Baseline.swift" \
+        "$root/Sources/TarwinLoader/UnsignedArtifact.swift" \
+        "$root/Sources/TarwinLoader/HybridEnvelope.swift" \
+        "$root/Sources/TarwinLoader/TargetSupport.swift" \
+        "$root/Sources/TarwinLoader/SignerAdmission.swift" \
         -o "$out/loader-core-$target.o"
     echo "Compiled loader core: $target"
 done
