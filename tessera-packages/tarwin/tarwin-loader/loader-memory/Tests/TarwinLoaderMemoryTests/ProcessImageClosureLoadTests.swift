@@ -1110,6 +1110,28 @@ final class ProcessImageClosureLoadTests: XCTestCase {
         of: slot, address: base + code.rva + extent, frame: harness.frame,
         witnessScratch: witness, pageBudget: 1),
       .notCode)
+    // Writable page-in scratch may not alias the immutable image evidence.
+    // Both entry points refuse before storage is read; neither aliases nor
+    // misreports the caller violation as a signature failure.
+    let imageFile = opened.images[0].fileCopy
+    let frameInImage = UnsafeMutableBufferPointer<UInt8>(
+      start: imageFile.baseAddress?.assumingMemoryBound(to: UInt8.self), count: 4096)
+    let witnessInImage = UnsafeMutableRawBufferPointer(
+      start: imageFile.baseAddress, count: 64)
+    XCTAssertEqual(
+      installer.populateCode(
+        of: slot, frame: frameInImage, witnessScratch: witness, pageBudget: 1),
+      .invalid)
+    XCTAssertEqual(
+      installer.faultCode(
+        of: slot, address: base + code.rva + extent - 1, frame: frameInImage,
+        witnessScratch: witness, pageBudget: 1),
+      .unavailable)
+    XCTAssertEqual(
+      installer.faultCode(
+        of: slot, address: base + code.rva + extent - 1, frame: harness.frame,
+        witnessScratch: witnessInImage, pageBudget: 1),
+      .unavailable)
     XCTAssertEqual(
       installer.faultCode(
         of: slot, address: base + code.rva + extent - 1, frame: harness.frame,

@@ -656,14 +656,20 @@ public struct ProcessImageMemoryInstaller<Port: ProtectedMemoryPort, Provider: P
   /// page index. `frame` and `witnessScratch` are scratch of this call alone
   /// (ordinarily per CPU): the frame is one page and the witness scratch is
   /// sized as `NativeExecutableSegment.witnesses` requires for the image.
-  /// The machine state advanced by the reads, revocations or object
-  /// destruction of the population is written back to the image's resources.
-  /// Nil when `image` is not open and installed.
+  /// Both writable extents are proved disjoint from one another, the cached
+  /// chaining values and the immutable image file before the first witness
+  /// or storage read. The machine state advanced by the reads, revocations
+  /// or object destruction of the population is written back to the image's
+  /// resources. Nil when `image` is not open and installed.
   public mutating func populateCode(
     of image: Int, frame: UnsafeMutableBufferPointer<UInt8>,
     witnessScratch: UnsafeMutableRawBufferPointer, pageBudget: Int
   ) -> ImageCodePopulation? {
     guard var open = opened(image), let bound = open.bound else { return nil }
+    guard imageCodePageInMemoryOwnership(
+      file: open.resources.file, frame: frame, witnessScratch: witnessScratch,
+      nodes: open.resources.pageNodes)
+    else { return .invalid }
     guard var mapping = ImageInstanceMapping(
       of: bound.instance, code: open.resources.code, objects: objects,
       storage: open.hold.storage, frame: frame, machine: open.resources.machine)
@@ -689,6 +695,11 @@ public struct ProcessImageMemoryInstaller<Port: ProtectedMemoryPort, Provider: P
   /// state advanced by every read, revocation or object destruction is
   /// written back to the image's resources. Nil when `image` is not open
   /// and installed; `.notCode` when the address names no code page of it.
+  /// Once the address is known to name a code page, a frame or witness
+  /// extent overlapping immutable image evidence is refused before any
+  /// storage is read; since `CodePageFault` is the fault path's vocabulary
+  /// rather than a caller-validation result, that refusal is `.unavailable`,
+  /// never a signature failure.
   public mutating func faultCode(
     of image: Int, address: UInt64, frame: UnsafeMutableBufferPointer<UInt8>,
     witnessScratch: UnsafeMutableRawBufferPointer, pageBudget: Int
@@ -703,6 +714,10 @@ public struct ProcessImageMemoryInstaller<Port: ProtectedMemoryPort, Provider: P
     let codeStart = base + mapping.codeRVA
     let codeBytes = mapping.codePages * mapping.pageSize
     guard address >= codeStart, address - codeStart < codeBytes else { return .notCode }
+    guard imageCodePageInMemoryOwnership(
+      file: open.resources.file, frame: frame, witnessScratch: witnessScratch,
+      nodes: open.resources.pageNodes)
+    else { return .unavailable }
     let populated = protected.populateImageCode(
       open.resources.code, image: bound.instance.image, nodes: open.resources.pageNodes,
       witnessScratch: witnessScratch, pageBudget: pageBudget, memory: &mapping)

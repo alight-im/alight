@@ -565,6 +565,23 @@ final class ImageInstanceAttachmentOwnershipTests: XCTestCase {
       start: UnsafeMutableRawPointer(nodes.baseAddress), count: 32)
     XCTAssertFalse(imagePageInMemoryOwnership(
       frame: frame, witnessScratch: witnessAtNodes, nodes: UnsafeBufferPointer(nodes)))
+
+    let image = UnsafeMutableRawBufferPointer.allocate(byteCount: 4096, alignment: 16)
+    image.initializeMemory(as: UInt8.self, repeating: 0)
+    defer { image.deallocate() }
+    XCTAssertTrue(imageCodePageInMemoryOwnership(
+      file: UnsafeRawBufferPointer(image), frame: frame, witnessScratch: witness,
+      nodes: UnsafeBufferPointer(nodes)))
+    let frameInImage = UnsafeMutableBufferPointer<UInt8>(
+      start: image.baseAddress?.assumingMemoryBound(to: UInt8.self), count: 4096)
+    XCTAssertFalse(imageCodePageInMemoryOwnership(
+      file: UnsafeRawBufferPointer(image), frame: frameInImage, witnessScratch: witness,
+      nodes: UnsafeBufferPointer(nodes)))
+    let witnessInImage = UnsafeMutableRawBufferPointer(
+      start: image.baseAddress, count: 64)
+    XCTAssertFalse(imageCodePageInMemoryOwnership(
+      file: UnsafeRawBufferPointer(image), frame: frame, witnessScratch: witnessInImage,
+      nodes: UnsafeBufferPointer(nodes)))
   }
 
   // Loader-write staging and the page-in frame are outputs. Neither may

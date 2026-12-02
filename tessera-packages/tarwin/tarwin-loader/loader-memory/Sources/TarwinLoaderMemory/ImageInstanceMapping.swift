@@ -91,8 +91,8 @@ public enum ImageCodePopulation: Equatable {
   /// The complete object could not be sealed or mapped (no mapping record,
   /// or the reservation does not cover the code).
   case mapFailed
-  /// The pinned page frame, witness scratch or page-index storage overlap.
-  /// Nothing was read or written.
+  /// The pinned page frame, witness scratch, immutable image file or
+  /// page-index storage overlap. Nothing was read or written.
   case invalid
 }
 
@@ -125,6 +125,28 @@ func imagePageInMemoryOwnership(
   return !frameExtent.overlaps(witnessExtent)
     && !frameExtent.overlaps(nodesExtent)
     && !witnessExtent.overlaps(nodesExtent)
+}
+
+/// Whether the writable page-in extents are also exactly separate from the
+/// immutable image whose storage bytes they are said to hold. The page frame
+/// receives those bytes and the witness scratch receives proof bytes before
+/// verification; either overlapping the image can rewrite the evidence the
+/// same fault then verifies. `populateImageCode` does not carry the file, so
+/// process-image entry points that do carry it make this proof before the
+/// first witness or storage read.
+func imageCodePageInMemoryOwnership(
+  file: UnsafeRawBufferPointer,
+  frame: UnsafeMutableBufferPointer<UInt8>,
+  witnessScratch: UnsafeMutableRawBufferPointer,
+  nodes: UnsafeBufferPointer<BlakeCv>
+) -> Bool {
+  guard imagePageInMemoryOwnership(
+    frame: frame, witnessScratch: witnessScratch, nodes: nodes),
+    let fileExtent = pageInExtent(file.baseAddress, file.count),
+    let frameExtent = pageInExtent(UnsafeRawPointer(frame.baseAddress), frame.count),
+    let witnessExtent = pageInExtent(witnessScratch.baseAddress, witnessScratch.count)
+  else { return false }
+  return !fileExtent.overlaps(frameExtent) && !fileExtent.overlaps(witnessExtent)
 }
 
 /// `ImageInstanceMemory` for one attached process, over the memory manager.
