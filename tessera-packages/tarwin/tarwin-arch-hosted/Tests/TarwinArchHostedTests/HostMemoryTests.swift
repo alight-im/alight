@@ -171,12 +171,17 @@ final class HostMemoryTests: XCTestCase {
 
   func testInvalidRangesAreRefusedBeforeTheKernelCall() throws {
     XCTAssertThrowsError(try { _ = try HostMemory.anonymous(bytes: 0) }())
-    XCTAssertThrowsError(try { _ = try HostMemory.anonymous(bytes: page + 1) }())
+    XCTAssertThrowsError(try { _ = try HostMemory.anonymous(bytes: UInt64.max) }())
     let memory = try HostMemory.anonymous(bytes: page)
     XCTAssertThrowsError(try { _ = try memory.map(offset: page, bytes: page) }())
     XCTAssertThrowsError(try { _ = try memory.map(offset: 1, bytes: page - 1) }())
     XCTAssertThrowsError(try { _ = try HostMemory.capture(address: 1, bytes: page,
       access: [.read, .write], mode: .shared) }())
+    let endWrappingAddress = UInt64.max - page + 1
+    XCTAssertThrowsError(try { _ = try HostMemory.capture(address: endWrappingAddress,
+      bytes: page, access: [.read, .write], mode: .shared) }())
+    XCTAssertThrowsError(try { _ = try memory.map(
+      placement: .fixed(address: endWrappingAddress, overwrite: true)) }())
     XCTAssertThrowsError(try { _ = try HostMemory.anonymous(bytes: page,
       maximumAccess: [.read, .write, .execute]) }())
     XCTAssertThrowsError(try { _ = try memory.map(access: HostMemoryAccess(rawValue: 8)) }())
