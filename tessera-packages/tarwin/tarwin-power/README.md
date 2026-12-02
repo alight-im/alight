@@ -251,26 +251,26 @@ check-embedded.sh` compiles each port for its target as non-allocating
 Embedded Swift. HLT and port reads themselves are the architecture package's
 `x64HaltWait` and `x64PortWait` (PW-124), so the exception entry recognizes
 the waits the governor uses; `sh
-Tests/HaltIdleProbe/run.sh` boots a small kernel on QEMU that enters HLT and
+tests/HaltIdleProbe/run.sh` boots a small kernel on QEMU that enters HLT and
 port reads through `X64HaltIdlePort` and the idle entry path, emulated and
 under hardware virtualization. The probe needs a swift.org toolchain's
 Embedded Swift compiler: `EMBEDDED_SWIFTC` (or `SWIFTC`) names it when the
 `swiftc` on `PATH` is Xcode's, and `EMBEDDED_CLANG` and `EMBEDDED_LLD`
 override the compiler's sibling tools. QEMU has no processor-control port
 that stops its CPU, so the probe shows everything around such a read and not
-the stop itself. `sh Tests/MwaitIdleProbe/run.sh` boots a small x64 kernel
+the stop itself. `sh tests/MwaitIdleProbe/run.sh` boots a small x64 kernel
 on QEMU that enters architectural and table-described MONITOR/MWAIT states
 through `X64IdlePort` and the idle entry path. Where hardware virtualization
 passes through a host CPU with the interrupt-break extension the port holds
 the timer interrupt pending until the caller unmasks; QEMU's emulation cannot
 execute that form, so there the same port is run with the taken-interrupt
-delivery the processor really executes. `sh Tests/Rv64IdleProbe/run.sh`
+delivery the processor really executes. `sh tests/Rv64IdleProbe/run.sh`
 boots a small rv64 kernel
 on QEMU that enters WFI and SBI `hart_suspend` through `RvIdlePort`; its
 firmware stand-in really discards the hart in a non-retentive state, so the
 probe proves admission, firmware-error rejection, context loss and register
 restoration on the port the kernel uses. `sh
-Tests/Aarch64IdleProbe/run.sh` does the same for WFI and PSCI `CPU_SUSPEND`
+tests/Aarch64IdleProbe/run.sh` does the same for WFI and PSCI `CPU_SUSPEND`
 through `ArmIdlePort`: its EL3 stand-in really discards the CPU for a
 power-down state, proving admission, reserved-parameter rejection,
 firmware-error rejection, context loss and register restoration on the port
@@ -334,14 +334,14 @@ cost on 16 and 4,096 CPUs), `AcpiFrequencyControlTests`, and in `power-ports`
 `X64PerformancePortTests` and `RvPerformancePortTests`. `sh
 power-ports/check-embedded.sh` compiles both ports for their targets and
 assembles the SBI calls. `sh
-power-ports/Tests/Rv64PerformanceProbe/run.sh` boots a small rv64 kernel on
+power-ports/tests/Rv64PerformanceProbe/run.sh` boots a small rv64 kernel on
 QEMU against a machine-mode SBI CPPC stand-in and makes requests through
 `RvPerformancePort` itself: firmware probing bounds each field, the maximum
 write reaches firmware before the desired write with its value intact,
 over-wide requests never reach firmware, a desired-register refusal follows
 the maximum write, a maximum-register refusal suppresses the desired write,
 and the working target still requests after those refusals. `sh
-power-ports/Tests/Aarch64PerformanceProbe/run.sh` boots the production
+power-ports/tests/Aarch64PerformanceProbe/run.sh` boots the production
 `MappedPerformancePort` on bare-metal aarch64 QEMU. QEMU's virt machine has
 no SCMI fast channel, so the probe maps ordinary RAM where a kernel would
 map the channel registers and proves the port's real embedded accesses:
