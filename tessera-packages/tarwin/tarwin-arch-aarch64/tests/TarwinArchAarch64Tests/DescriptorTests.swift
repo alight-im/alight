@@ -85,7 +85,7 @@ import Testing
 @Test func tlbiInvalidationPlanDecomposesWithoutRoundingOutsideTheRequest() throws {
   let start: UInt64 = 1 << 32
   var six = try #require(ArmTlbiInvalidationPlan(
-    startVA: start, endVA: start + 6 * 16384, asid: 7, asidBits: 16, leafOnly: true))
+    startVA: start, endVA: start + 6 * 16384, asid: 7, asidBits: 16, leafOnly: true, rangeInstructionsAvailable: true))
   guard case .range(let operation, let rangeVA, let pageCount, let scale, let num, let operand)? = six.nextStep() else {
     Issue.record("six pages did not produce one range invalidation")
     return
@@ -102,7 +102,7 @@ import Testing
   let pageCount133 = 133
   var plan = try #require(ArmTlbiInvalidationPlan(
     startVA: start, endVA: start + UInt64(pageCount133) * 16384,
-    asid: 7, asidBits: 16, leafOnly: false))
+    asid: 7, asidBits: 16, leafOnly: false, rangeInstructionsAvailable: true))
   var cursor = start
   var rangeInstructions = 0
   var singleInstructions = 0
@@ -130,9 +130,46 @@ import Testing
   #expect(rangeInstructions == 2)
   #expect(singleInstructions == 1)
 
-  #expect(ArmTlbiInvalidationPlan(startVA: start + 1, endVA: start + 16384, asid: 7, asidBits: 16, leafOnly: false) == nil)
-  #expect(ArmTlbiInvalidationPlan(startVA: start, endVA: start, asid: 7, asidBits: 16, leafOnly: false) == nil)
-  #expect(ArmTlbiInvalidationPlan(startVA: start, endVA: start + 16384, asid: 256, asidBits: 8, leafOnly: false) == nil)
+  #expect(ArmTlbiInvalidationPlan(startVA: start + 1, endVA: start + 16384, asid: 7, asidBits: 16, leafOnly: false, rangeInstructionsAvailable: true) == nil)
+  #expect(ArmTlbiInvalidationPlan(startVA: start, endVA: start, asid: 7, asidBits: 16, leafOnly: false, rangeInstructionsAvailable: true) == nil)
+  #expect(ArmTlbiInvalidationPlan(startVA: start, endVA: start + 16384, asid: 256, asidBits: 8, leafOnly: false, rangeInstructionsAvailable: true) == nil)
+}
+
+@Test func tlbiInvalidationPlanFallsBackWhenRangeFeatureIsAbsent() throws {
+  let start: UInt64 = 1 << 32
+  let pages: UInt64 = 6
+  var fallback = try #require(ArmTlbiInvalidationPlan(
+    startVA: start, endVA: start + pages * 16384, asid: 7, asidBits: 16,
+    leafOnly: true, rangeInstructionsAvailable: false))
+  #expect(!fallback.rangeInstructionsAvailable)
+  for index in 0..<pages {
+    guard case .single(let operation, let va, let operand)? = fallback.nextStep() else {
+      Issue.record("the mandatory fallback produced a range or stopped early")
+      return
+    }
+    #expect(operation == .vale1is)
+    #expect(va == start + index * 16384)
+    #expect(operand == armTlbiOperand(.vale1is, va: va, asid: 7))
+  }
+  #expect(fallback.isFinished)
+
+  var evidencedFallback = try #require(ArmTlbiInvalidationPlan(
+    startVA: start, endVA: start + pages * 16384, asid: 7, asidBits: 16,
+    leafOnly: true, optionalFeatures: []))
+  #expect(!evidencedFallback.rangeInstructionsAvailable)
+  guard case .single? = evidencedFallback.nextStep() else {
+    Issue.record("empty feature evidence did not select the single-page fallback")
+    return
+  }
+
+  var evidencedRange = try #require(ArmTlbiInvalidationPlan(
+    startVA: start, endVA: start + pages * 16384, asid: 7, asidBits: 16,
+    leafOnly: true, optionalFeatures: [.tlbiRange]))
+  #expect(evidencedRange.rangeInstructionsAvailable)
+  guard case .range? = evidencedRange.nextStep() else {
+    Issue.record("TLBIRANGE evidence did not select a range invalidation")
+    return
+  }
 }
 
 @Test func tlbiInvalidationPlanKeepsLargeUnmapInstructionCountBounded() throws {
@@ -142,7 +179,7 @@ import Testing
   let start: UInt64 = 1 << 32
   let oneTiB = UInt64(1) << 40
   var plan = try #require(ArmTlbiInvalidationPlan(
-    startVA: start, endVA: start + oneTiB, asid: 9, asidBits: 16, leafOnly: true))
+    startVA: start, endVA: start + oneTiB, asid: 9, asidBits: 16, leafOnly: true, rangeInstructionsAvailable: true))
   var steps = 0
   var coveredBytes: UInt64 = 0
   while let step = plan.nextStep() {

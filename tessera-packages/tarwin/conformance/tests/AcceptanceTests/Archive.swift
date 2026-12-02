@@ -41,6 +41,38 @@ import Testing
   #expect(!completedCollection(root.path, ref, id))
 }
 
+@Test func adapterOutputIsCapturedInsteadOfWrittenToTheControllerReport() throws {
+  let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+  try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)
+  defer { try? FileManager.default.removeItem(at: root) }
+  let adapter = root.appendingPathComponent("adapter")
+  try Data("#!/bin/sh\necho adapter-stdout\necho adapter-stderr >&2\nexit 1\n".utf8)
+    .write(to: adapter)
+  try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: adapter.path)
+
+  let ref = try #require(reference("physical\tx64\tboard\tt1\tl1\tno\tyes\tno"))
+  let id = try #require(archiveID(root.path, [ref], create: true))
+  #expect(!collect(adapter.path, root.path, ref, id))
+  let logURL = root.appendingPathComponent("board.adapter.log")
+  let failedLog = try String(contentsOf: logURL, encoding: .utf8)
+  #expect(failedLog.contains("adapter-stdout"))
+  #expect(failedLog.contains("adapter-stderr"))
+
+  for sample in samples(ref) {
+    let url = root.appendingPathComponent(ref.serial).appendingPathComponent(sample.stem)
+    try FileManager.default.createDirectory(
+      at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+    for ext in ["log", "tsv"] {
+      try Data("fixture capture".utf8).write(to: url.appendingPathExtension(ext))
+    }
+  }
+  try Data("#!/bin/sh\necho second-run\nexit 0\n".utf8).write(to: adapter)
+  #expect(collect(adapter.path, root.path, ref, id))
+  let successfulLog = try String(contentsOf: logURL, encoding: .utf8)
+  #expect(successfulLog.contains("second-run"))
+  #expect(!successfulLog.contains("adapter-stdout"))
+}
+
 @Test func digestToolIsDiscoveredThroughPathRatherThanAFixedHostLayout() throws {
   #if os(macOS)
     let toolName = "shasum"

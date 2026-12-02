@@ -97,18 +97,20 @@ public enum ArmTlbiInvalidationStep: Equatable, Sendable {
 /// exact broadcast invalidations. The plan never allocates
 /// and never rounds outside the requested `[startVA, endVA)` interval. It is
 /// a local construction only: the memory-management composition still owns
-/// shootdown membership, ordering around page-table writes and fallback when
-/// FEAT_TLBIRANGE is absent.
+/// shootdown membership and ordering around page-table writes. Feature
+/// evidence selects the optional range encoding or the mandatory single-page
+/// fallback; neither form ever rounds outside the requested interval.
 public struct ArmTlbiInvalidationPlan: Sendable {
   public private(set) var nextVirtualAddress: UInt64
   public let endVirtualAddress: UInt64
   public let asid: UInt16
   public let asidBits: UInt8
   public let leafOnly: Bool
+  public let rangeInstructionsAvailable: Bool
 
   public init?(
     startVA: UInt64, endVA: UInt64, asid: UInt16, asidBits: UInt8,
-    leafOnly: Bool
+    leafOnly: Bool, rangeInstructionsAvailable: Bool
   ) {
     guard startVA < endVA, startVA & 16383 == 0, endVA & 16383 == 0,
       endVA <= UInt64(1) << 48,
@@ -119,6 +121,22 @@ public struct ArmTlbiInvalidationPlan: Sendable {
     self.asid = asid
     self.asidBits = asidBits
     self.leafOnly = leafOnly
+    self.rangeInstructionsAvailable = rangeInstructionsAvailable
+  }
+
+  /// Construct the plan directly from machine-wide optional-feature evidence.
+  /// This is the preferred spelling because FEAT_TLBIRANGE is optional: on a
+  /// CPU set whose intersection lacks it, every step uses the architecturally
+  /// mandatory single-page inner-shareable broadcast rather than emitting an
+  /// undefined range instruction.
+  public init?(
+    startVA: UInt64, endVA: UInt64, asid: UInt16, asidBits: UInt8,
+    leafOnly: Bool, optionalFeatures: ArmOptionalProcessorFeatures
+  ) {
+    self.init(
+      startVA: startVA, endVA: endVA, asid: asid, asidBits: asidBits,
+      leafOnly: leafOnly,
+      rangeInstructionsAvailable: optionalFeatures.contains(.tlbiRange))
   }
 
   public var isFinished: Bool { nextVirtualAddress >= endVirtualAddress }
@@ -134,7 +152,7 @@ public struct ArmTlbiInvalidationPlan: Sendable {
     let singleOp: ArmTlbiOp = leafOnly ? .vale1is : .vae1is
     let rangeOp: ArmTlbiRangeOp = leafOnly ? .rvale1is : .rvae1is
 
-    if remainingPages != 1 {
+    if rangeInstructionsAvailable, remainingPages != 1 {
       var scale = 3
       while scale >= 0 {
         let unitPages = UInt64(2) << (UInt64(scale) * 5)

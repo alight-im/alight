@@ -54,22 +54,38 @@ final class RingEndpointTests: XCTestCase {
     }
   }
 
-  func testSingleEntryRingIsAValidPowerOfTwoGeometry() {
-    let m = SharedMemory(stride: 64, count: 1)
-    defer { withExtendedLifetime(m) {} }
-    var producer = RingEndpoint(fresh: m.view, completion: false, producer: true)!
-    var consumer = RingEndpoint(fresh: m.view, completion: false, producer: false)!
+  func testRingEntryCountLimitsAreEnforcedBeforeInitialization() {
+    func storageBytes(_ count: UInt32) -> Int {
+      Int(RingFormat.records) + 2 * Int(count) * 64
+    }
+    let small = UnsafeMutableRawPointer.allocate(byteCount: storageBytes(32), alignment: 4096)
+    defer { small.deallocate() }
+    XCTAssertNil(
+      RingMapping(
+        initializing: UnsafeMutableRawBufferPointer(start: small, count: storageBytes(32)),
+        count: 32, stride: 64))
+
+    let oversized = UnsafeMutableRawPointer.allocate(byteCount: storageBytes(131_072), alignment: 4096)
+    defer { oversized.deallocate() }
+    XCTAssertNil(
+      RingMapping(
+        initializing: UnsafeMutableRawBufferPointer(start: oversized, count: storageBytes(131_072)),
+        count: 131_072, stride: 64))
+
+    let largest = UnsafeMutableRawPointer.allocate(byteCount: storageBytes(65_536), alignment: 4096)
+    defer { largest.deallocate() }
+    let mapping = RingMapping(
+      initializing: UnsafeMutableRawBufferPointer(start: largest, count: storageBytes(65_536)),
+      count: 65_536, stride: 64)
+    XCTAssertNotNil(mapping)
+    guard let mapping, var producer = mapping.endpoint(completion: false, producer: true),
+      var consumer = mapping.endpoint(completion: false, producer: false)
+    else { return XCTFail("largest legal ring did not attach") }
     var record = RingRecord()
-    XCTAssertEqual(consumer.pop(into: &record), .wait)
-    record.words[0] = 77
-    XCTAssertEqual(producer.push(record), .transferred(notifyPeer: true))
-    XCTAssertEqual(producer.push(record), .wait)
-    XCTAssertEqual(consumer.pop(into: &record), .transferred(notifyPeer: true))
-    XCTAssertEqual(record.words[0], 77)
-    record.words[0] = 78
+    record.words[0] = 99
     XCTAssertEqual(producer.push(record), .transferred(notifyPeer: false))
     XCTAssertEqual(consumer.pop(into: &record), .transferred(notifyPeer: false))
-    XCTAssertEqual(record.words[0], 78)
+    XCTAssertEqual(record.words[0], 99)
   }
 
   func testJumpingPeerCursorPermanentlyFailsClosed() {

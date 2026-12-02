@@ -42,6 +42,27 @@ private func withMemorySpace(
 }
 
 
+@Test func memoryObjectCapacityFollowsTheSection32ByteLimit() {
+  // A 4,097-page anonymous object is beyond the old small-test capacity but
+  // far below §32's 2^46-byte object limit. Because anonymous backing is
+  // demand-zero, creation proves the object metadata shape without requiring
+  // four thousand resident frames.
+  withMemorySpace(objectCount: 1, pageCapacity: 4097, pageSlots: 1, reserveCount: 0) { space in
+    guard let object = space.create(kind: .anonymous, pages: 4097) else {
+      Issue.record("large-capacity anonymous object")
+      return
+    }
+    let pages = space.info(object)?.pages
+    let destroyed = space.destroy(object)
+    #expect(pages == 4097)
+    #expect(destroyed)
+  }
+
+  #expect(memoryObjectPageLimit(pageSize: 4096) == 1 << 34)
+  #expect(memoryObjectPageLimit(pageSize: 16384) == 1 << 32)
+  #expect(memoryObjectPageLimit(pageSize: 8192) == nil)
+}
+
 @Test func allocatorIndexesSurviveFragmentedLifecycleAtScale() {
   var objectSlots = [MemoryObjectRecord](repeating: MemoryObjectRecord(), count: 600)
   var entrySlots = [MemoryObjectPage](repeating: MemoryObjectPage(), count: 600)

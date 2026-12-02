@@ -1,5 +1,4 @@
 import KCore
-import TarwinBoot
 
 private func tpmSlotPut<P: TpmPort>(_ p: inout P, at: UInt64, bytes: UInt64, value: UInt64) {
   for i in 0..<bytes {

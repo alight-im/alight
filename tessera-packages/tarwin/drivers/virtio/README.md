@@ -97,8 +97,18 @@ submits whole-8-byte-record buffers on both queues, clamps completion decode to
 the buffer length with trailing partial records dropped, and uses
 drain-before-release retirement as in the byte streams. Multiple independently
 pinned buffers may be live on one queue and may complete out of order; exact
-cookies keep their DMA lifetimes separate, while a repeated or otherwise
-impossible descriptor completion breaks the queue closed without forgetting the
-remaining pins. The meaning of event types and codes belongs to the input
-subsystem; this driver never interprets them. No QTest device-model run or
-MosaicDisplay integration is claimed here.
+cookies keep their DMA lifetimes separate. Used-ring entries are untrusted even
+when no buffer is currently live: an out-of-range or unowned descriptor head
+poisons the queue at its interrupt-time position, while a head legitimately
+reused by a newer submission remains that newer buffer's valid completion
+(DV-067). A repeated or otherwise impossible completion breaks the queue closed
+without forgetting the remaining pins. The meaning of event types and codes
+belongs to the input subsystem; this driver never interprets them.
+
+The package runs a deterministic 512-iteration DeviceKit device-response fuzz
+campaign over those queues. Mutated scripts choose submission timing, completion
+order, over-length write claims, impossible descriptor heads, duplicate heads,
+drain failure and reset positions; the oracle requires exact pin ownership,
+drain-before-release behavior and fail-closed poisoning. This is portable CI
+fuzzing evidence, not continuous watchdog-protected deployment coverage. No
+QTest device-model run or MosaicDisplay integration is claimed here.

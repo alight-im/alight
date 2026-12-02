@@ -24,6 +24,18 @@ public enum PhysicalMemoryUse: UInt8, Equatable, Sendable {
 
 public typealias MemoryCachePolicy = KCore.MemoryCachePolicy
 
+/// Greatest page count admitted by the §32 memory-object byte-size limit for
+/// one architecture page size: exactly 2^46 bytes. Capacity smaller than this
+/// is ordinary fixed-storage resource exhaustion; capacity above it is never
+/// a valid memory-object configuration.
+public func memoryObjectPageLimit(pageSize: Int) -> Int? {
+  switch pageSize {
+  case 4096: return 1 << 34
+  case 16384: return 1 << 32
+  default: return nil
+  }
+}
+
 public struct MemoryObjectHandle: Equatable, Sendable {
   public let slot: Int
   /// Generation is module-internal composition metadata: exact reverse-index
@@ -290,10 +302,14 @@ public struct MemoryObjectSpace: ~Copyable {
     contiguousReserve: UnsafeBufferPointer<UInt64>? = nil,
     physicalMemory: UnsafeBufferPointer<UInt64>? = nil
   ) {
-    guard objects.count > 0, pageCapacity > 0, pageCapacity <= 4096,
-      entries.count == objects.count * pageCapacity,
-      pages.count > 0, pageSize == 4096 || pageSize == 16384,
-      bytes.count == pages.count * pageSize,
+    guard let pageLimit = memoryObjectPageLimit(pageSize: pageSize),
+      objects.count > 0, pageCapacity > 0, pageCapacity <= pageLimit,
+      pages.count > 0, pageSize == 4096 || pageSize == 16384
+    else { return nil }
+    let (requiredEntries, entriesOverflow) = objects.count.multipliedReportingOverflow(by: pageCapacity)
+    let (requiredBytes, bytesOverflow) = pages.count.multipliedReportingOverflow(by: pageSize)
+    guard !entriesOverflow, entries.count == requiredEntries,
+      !bytesOverflow, bytes.count == requiredBytes,
       UInt(bitPattern: bytes.baseAddress) % UInt(pageSize) == 0
     else { return nil }
     if let contiguousReserve {

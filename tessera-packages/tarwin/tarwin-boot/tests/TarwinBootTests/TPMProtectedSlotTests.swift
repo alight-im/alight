@@ -1,5 +1,4 @@
 import TarwinBoot
-import Tarboot
 import Testing
 
 private struct SlotTPMPort: TpmPort {

@@ -1,4 +1,3 @@
-import Tarboot
 import TarwinBoot
 import Testing
 

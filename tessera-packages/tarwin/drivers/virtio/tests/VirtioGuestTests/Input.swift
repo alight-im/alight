@@ -411,4 +411,13 @@ final class InputQueueTests: XCTestCase {
     XCTAssertEqual(owner.release(cookie: 2) { true }, 0)
     XCTAssertEqual(owner.liveBufferCount, 0)
   }
+
+  func testUsedEntryWithNoLiveBufferBreaksQueue() {
+    var owner = makeOwner(.events)
+    // Device completion evidence is not made safe by the temporary absence of
+    // driver buffers. An out-of-range head arriving now must poison the queue
+    // now rather than lying latent for a later submission.
+    XCTAssertNil(owner.poll(acquire: { 1 }, head: { _ in 8 }, written: { _ in 0 }))
+    XCTAssertTrue(owner.broken)
+  }
 }
