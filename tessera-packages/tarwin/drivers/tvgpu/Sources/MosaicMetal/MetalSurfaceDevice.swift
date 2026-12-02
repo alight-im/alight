@@ -42,19 +42,28 @@
     var grant: MosaicGrant
     private let queue: any MTLCommandQueue
     private var target: any MTLTexture
+    /// Registered memory backing of the target, when the target is a
+    /// `MosaicMetalMemoryImage`. Completion is written back before the lane
+    /// may publish the rendered receipt.
+    private var memoryImage: MosaicMetalMemoryImage?
     private var issued: UInt64 = 0, submitted: MetalSurfaceCommand?, buffer: (any MTLCommandBuffer)?
     private var delivered = false, retired = false, composing = false
     /// Terminal execution state of this registration. Internal to the module
     /// so the ring lane treats revocation or GPU failure as quarantine rather
     /// than admitting later ring bytes into a dead device.
     var isRetired: Bool { retired }
-    public init?(grant: MosaicGrant, queue: any MTLCommandQueue, target: any MTLTexture) {
+    public init?(
+      grant: MosaicGrant, queue: any MTLCommandQueue, target: any MTLTexture,
+      memoryImage: MosaicMetalMemoryImage? = nil
+    ) {
+      if let memoryImage, memoryImage.texture !== target { return nil }
       guard Self.compatible(target, grant, queue.device), target.usage.contains(.renderTarget),
         !target.isFramebufferOnly
       else { return nil }
       self.grant = grant
       self.queue = queue
       self.target = target
+      self.memoryImage = memoryImage
     }
     /// Bind execution to a fresh surface registration of this lane's client,
     /// context, compositor and device epoch. The old registration must have
@@ -63,7 +72,11 @@
     /// could make old and new surface evidence indistinguishable. The
     /// monotonic `issued` serial state deliberately survives the rebind.
     @discardableResult
-    public func rebind(grant newGrant: MosaicGrant, target newTarget: any MTLTexture) -> Bool {
+    public func rebind(
+      grant newGrant: MosaicGrant, target newTarget: any MTLTexture,
+      memoryImage newMemoryImage: MosaicMetalMemoryImage? = nil
+    ) -> Bool {
+      if let newMemoryImage, newMemoryImage.texture !== newTarget { return false }
       guard !retired, submitted == nil, !delivered, !composing,
         newGrant.client == grant.client, newGrant.context == grant.context,
         newGrant.compositor == grant.compositor, newGrant.epoch == grant.epoch,
@@ -72,6 +85,7 @@
       else { return false }
       grant = newGrant
       target = newTarget
+      memoryImage = newMemoryImage
       return true
     }
 
@@ -104,13 +118,16 @@
     /// resolver remains responsible for proving distinct underlying backing
     /// when separate texture objects or views can share storage. No shader,
     /// user pointer, or unverified pipeline
-    /// crosses this interface.
+    /// crosses this interface. The buffer is read only for the duration of
+    /// this call; accepting it by reference keeps the ring-attached lane's
+    /// consumption path free of a per-command heap copy. Metal objects created
+    /// by admission itself remain the execution cost the deadline checks bound.
     public func submit(
-      bytes: [UInt8], by client: UInt64, executionClock: () -> UInt64,
+      buffer bytes: UnsafeRawBufferPointer, by client: UInt64, executionClock: () -> UInt64,
       resolveRead: (UInt64) -> MosaicMetalSourceGrant?
     ) -> MosaicSubmission {
       guard !retired, submitted == nil, client == grant.client,
-        let c = MetalSurfaceCommand(bytes: bytes, grant: grant), c.serial > issued,
+        let c = MetalSurfaceCommand(buffer: bytes, grant: grant), c.serial > issued,
         executionClock() < c.deadline,
         let b = queue.makeCommandBuffer()
       else { return .notSubmitted }
@@ -149,12 +166,30 @@
       delivered = false
       return .accepted
     }
+
+    /// Array convenience over `submit(buffer:by:executionClock:resolveRead:)`
+    /// for hosted callers whose command already exists as a Swift value.
+    public func submit(
+      bytes: [UInt8], by client: UInt64, executionClock: () -> UInt64,
+      resolveRead: (UInt64) -> MosaicMetalSourceGrant?
+    ) -> MosaicSubmission {
+      bytes.withUnsafeBytes {
+        submit(
+          buffer: $0, by: client, executionClock: executionClock, resolveRead: resolveRead)
+      }
+    }
+
     /// Called from the driver completion loop. A scheduled buffer is not a
     /// completion and must not signal the exported timeline.
     public func poll() -> MosaicReceipt? {
       guard !retired, !delivered, let command = submitted, let b = buffer else { return nil }
       switch b.status {
       case .completed:
+        // Registered memory is part of the frame's observable completion.
+        // A staged target becomes CPU-visible before its receipt exists;
+        // direct backing has nothing to copy and synchronizes at the same
+        // command-buffer boundary.
+        memoryImage?.synchronizeCompletedTarget()
         delivered = true
         return MosaicReceipt(.rendered, command: command)
       case .error:
