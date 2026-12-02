@@ -10,17 +10,19 @@ private struct SnapshotTransfers: ChannelPageTransfers {
   var captures: [(address: UInt64, byteCount: Int)] = []
   var released: [UInt64] = []
   var failCapture = false
+  var captureFailure: ChannelCaptureResult = .internalFailure
   var failRead = false
 
-  mutating func captureCopyOnWrite(address: UInt64, byteCount: Int) -> UInt64? {
+  mutating func captureCopyOnWrite(address: UInt64, byteCount: Int) -> ChannelCaptureResult {
     captures.append((address, byteCount))
-    guard !failCapture, byteCount >= 0,
+    if failCapture { return captureFailure }
+    guard byteCount >= 0,
       let base = UnsafeRawPointer(bitPattern: UInt(address))
-    else { return nil }
+    else { return .invalidUser }
     let token = next
     next += 1
     snapshots[token] = Array(UnsafeRawBufferPointer(start: base, count: byteCount))
-    return token
+    return .captured(token)
   }
 
   mutating func readCopyOnWrite(
@@ -235,6 +237,20 @@ final class ChannelTransferTests: XCTestCase {
     XCTAssertFalse(fixture.src.close(moved) { _ in XCTFail() })
     XCTAssertEqual(fixture.provider.released, [1])
     XCTAssertEqual(fixture.queue.usedBytes, 0)
+  }
+
+  func testUserCaptureFaultIsDistinguishedFromInternalSnapshotFailure() {
+    let fixture = TransferFixture()
+    let byteCount = 16 * 1024
+    let source = alignedSource(byteCount, fill: 12)
+    let address = UInt64(UInt(bitPattern: source.baseAddress!))
+    defer { source.deallocate() }
+    fixture.provider.failCapture = true
+    fixture.provider.captureFailure = .invalidUser
+    XCTAssertEqual(
+      fixture.writeTransfer(address: address, byteCount: byteCount),
+      .invalidArgument)
+    XCTAssertEqual(fixture.queue.count, 0)
   }
 
   func testSnapshotReadFailureLeavesMessageAndHandlesQueued() {

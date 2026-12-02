@@ -3,6 +3,12 @@ import TarwinIPCObservers
 import TarwinObject
 import XCTest
 
+#if canImport(Glibc)
+  import Glibc
+#elseif canImport(Darwin)
+  import Darwin
+#endif
+
 private final class RegistryPort: SignalPorts {
   let id: UInt64
   let slab: UnsafeMutableBufferPointer<PortSlot>
@@ -82,6 +88,88 @@ private final class RegistryFixture {
   }
 }
 
+private final class RegistryScaleFixture {
+  let capacity: Int
+  let headers: UnsafeMutableBufferPointer<ObjectHeader>
+  let slots: UnsafeMutableBufferPointer<ObserverSlot>
+  let entries: UnsafeMutableBufferPointer<SignalRegistry.Entry>
+  let observerStorage: UnsafeMutableBufferPointer<SignalObservers>
+  var registry: SignalRegistry
+  var koids: [UInt64] = []
+
+  init(capacity: Int) {
+    self.capacity = capacity
+    let headers = UnsafeMutableBufferPointer<ObjectHeader>.allocate(capacity: capacity)
+    let slots = UnsafeMutableBufferPointer<ObserverSlot>.allocate(
+      capacity: capacity * SignalRegistry.observerSlotsPerObject)
+    let entries = UnsafeMutableBufferPointer<SignalRegistry.Entry>.allocate(capacity: capacity)
+    let observerStorage = UnsafeMutableBufferPointer<SignalObservers>.allocate(capacity: capacity)
+    self.headers = headers
+    self.slots = slots
+    self.entries = entries
+    self.observerStorage = observerStorage
+    slots.initialize(repeating: ObserverSlot())
+    entries.initialize(repeating: SignalRegistry.Entry())
+    let ids = KoidSource()
+    for index in 0..<capacity {
+      (headers.baseAddress! + index).initialize(
+        to: ObjectHeader(source: ids, ownerJob: 1, kind: TarwinKind.event, maximumRights: 129)!)
+      koids.append((headers.baseAddress! + index).pointee.koid)
+    }
+    registry = SignalRegistry(entries: slots, index: entries, observers: observerStorage)!
+  }
+
+  deinit {
+    for index in 0..<capacity { _ = (headers.baseAddress! + index).pointee.release() }
+    headers.deinitialize()
+    headers.deallocate()
+    slots.deinitialize()
+    slots.deallocate()
+    entries.deinitialize()
+    entries.deallocate()
+    observerStorage.deallocate()
+  }
+
+  func header(_ index: Int) -> UnsafePointer<ObjectHeader> {
+    UnsafePointer(headers.baseAddress! + index)
+  }
+
+  func destroyAll<Ports: SignalPorts & ~Copyable>(_ ports: inout Ports) {
+    for koid in koids { registry.destroy(koid, at: 1, ports: &ports) }
+  }
+}
+
+private func registryNanoseconds() -> UInt64 {
+  var ts = timespec()
+  clock_gettime(CLOCK_MONOTONIC, &ts)
+  return UInt64(ts.tv_sec) &* 1_000_000_000 &+ UInt64(ts.tv_nsec)
+}
+
+/// Test mirror of the registry's kernel-controlled KOID mixing. Choosing an
+/// early object in a nonempty collision chain proves the measured lookup is
+/// exercising the chain rather than only a lone bucket head.
+private func registryTestBucket(_ koid: UInt64, count: Int) -> Int {
+  var x = koid &+ 0x9e37_79b9_7f4a_7c15
+  x = (x ^ (x >> 30)) &* 0xbf58_476d_1ce4_e5b9
+  x = (x ^ (x >> 27)) &* 0x94d0_49bb_1331_11eb
+  x ^= x >> 31
+  return Int(x % UInt64(count))
+}
+
+private func collisionHeavyKoid(
+  _ koids: [UInt64], candidates: Int, buckets: Int
+) -> (koid: UInt64, chain: Int) {
+  var histogram = [Int](repeating: 0, count: buckets)
+  for koid in koids { histogram[registryTestBucket(koid, count: buckets)] += 1 }
+  var best = koids[0]
+  var bestChain = 0
+  for koid in koids.prefix(candidates) {
+    let chain = histogram[registryTestBucket(koid, count: buckets)]
+    if chain > bestChain { (best, bestChain) = (koid, chain) }
+  }
+  return (best, bestChain)
+}
+
 final class SignalRegistryTests: XCTestCase {
   func testLazyVendLookupMissAndExhaustion() {
     let f = RegistryFixture()
@@ -140,6 +228,55 @@ final class SignalRegistryTests: XCTestCase {
       XCTAssertNotNil(packet)
       XCTAssertEqual(packet?.result0, 1)
       XCTAssertEqual(packet?.key, 5)
+    }
+  }
+
+  /// Object signal changes are on every channel/port readiness edge. Lookup
+  /// and first-use vending must stay independent of unrelated live objects;
+  /// embedded exact-KOID chains plus a free list supply that shape.
+  func testRegistryLookupCostDoesNotGrowWithLiveObjects() {
+    let capacity = 256
+    let perStage = 64
+    let iterations = 500
+    let fixture = RegistryScaleFixture(capacity: capacity)
+    var ports = RegistryPort(1)
+    var stageTimes: [UInt64] = []
+    var vendTimes: [UInt64] = []
+    var failures = 0
+    var vended = 0
+    let (target, targetChain) = collisionHeavyKoid(
+      fixture.koids, candidates: perStage, buckets: capacity)
+    XCTAssertGreaterThan(targetChain, 1)
+    for _ in 0..<(capacity / perStage) {
+      let vendStart = registryNanoseconds()
+      for _ in 0..<perStage {
+        if fixture.registry.vend(for: fixture.header(vended)) == nil { failures &+= 1 }
+        vended &+= 1
+      }
+      vendTimes.append(registryNanoseconds() - vendStart)
+      var best = UInt64.max
+      for _ in 0..<3 {
+        let start = registryNanoseconds()
+        for _ in 0..<iterations {
+          if fixture.registry.lookup(target) == nil { failures &+= 1 }
+        }
+        best = min(best, registryNanoseconds() - start)
+      }
+      stageTimes.append(best)
+    }
+    fixture.destroyAll(&ports)
+    XCTAssertEqual(fixture.registry.count, 0)
+    XCTAssertEqual(failures, 0)
+    XCTAssertEqual(stageTimes.count, capacity / perStage)
+    guard let first = stageTimes.first, let last = stageTimes.last else { return }
+    print("signal-registry lookup/vend batch times: \(stageTimes) / \(vendTimes)")
+    XCTAssertLessThanOrEqual(
+      last, first * 3,
+      "registry lookup cost grew from \(first) to \(last) ns as live objects occupied the slab")
+    if let firstVend = vendTimes.first, let lastVend = vendTimes.last {
+      XCTAssertLessThanOrEqual(
+        lastVend, firstVend * 4,
+        "registry vend cost grew from \(firstVend) to \(lastVend) ns as live objects occupied the slab")
     }
   }
 

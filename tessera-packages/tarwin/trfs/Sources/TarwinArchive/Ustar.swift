@@ -2,7 +2,8 @@ import TarwinReadOnlyFS
 
 public struct ArchiveNode: ReadOnlyNode {
   public let id: UInt64, name: String, size: Int, directory: Bool
-  fileprivate let data: UInt64
+  public var symlink: Bool { target != nil }
+  fileprivate let data: UInt64, target: [UInt8]?
 }
 
 private struct Component: Hashable {
@@ -38,6 +39,7 @@ private func componentName(_ b: [UInt8]) throws -> String {
 public struct UstarVolume<M: VolumeMedia>: ReadOnlyVolume {
   public let root: UInt64 = 1
   public static var maxNameBytes: UInt32 { 255 }
+  public let geometry: ReadOnlyVolumeGeometry
   private let media: M, nodes: [ArchiveNode], children: [Component: UInt64],
     order: [UInt64: [UInt64]]
 
@@ -49,7 +51,7 @@ public struct UstarVolume<M: VolumeMedia>: ReadOnlyVolume {
       guard let b = media.read(at: at, count: count), b.count == count else { throw VolumeError.io }
       return b
     }
-    var nodes = [ArchiveNode(id: 1, name: "", size: 0, directory: true, data: 0)]
+    var nodes = [ArchiveNode(id: 1, name: "", size: 0, directory: true, data: 0, target: nil)]
     var children: [Component: UInt64] = [:]
     var order: [UInt64: [UInt64]] = [:]
     var explicit = Set<UInt64>()
@@ -68,16 +70,25 @@ public struct UstarVolume<M: VolumeMedia>: ReadOnlyVolume {
       }
       headers += 1
       guard headers <= 65536 else { throw VolumeError.tooLarge }
+      let type = b[156]
       guard b[257..<265].elementsEqual([117, 115, 116, 97, 114, 0, 48, 48]),
-        b[157..<257].allSatisfy({ $0 == 0 }), [0, 48, 53].contains(b[156])
+        [0, 48, 50, 53].contains(type)
       else { throw VolumeError.invalidMedia }
+      var linkTarget: [UInt8]?
+      if type == 50 {
+        let target = try text(b[157..<257])
+        guard !target.isEmpty else { throw VolumeError.invalidMedia }
+        linkTarget = target
+      } else {
+        guard b[157..<257].allSatisfy({ $0 == 0 }) else { throw VolumeError.invalidMedia }
+      }
       var sum: UInt64 = 8 * 32
       for i in b.indices where !(148..<156).contains(i) { sum += UInt64(b[i]) }
       guard try octal(b[148..<156]) == sum else { throw VolumeError.invalidMedia }
       let size = try octal(b[124..<136])
-      let directory = b[156] == 53
+      let directory = type == 53
       let padded = (size + 511) & ~511
-      guard !directory || size == 0, padded <= length - offset else {
+      guard !(directory || type == 50) || size == 0, padded <= length - offset else {
         throw VolumeError.invalidMedia
       }
       let prefix = try text(b[345..<500])
@@ -108,9 +119,11 @@ public struct UstarVolume<M: VolumeMedia>: ReadOnlyVolume {
           guard nodes.count < 65536 else { throw VolumeError.tooLarge }
           id = UInt64(nodes.count) + 1
           let dir = !end || directory
+          let link = end && type == 50
           nodes.append(
             ArchiveNode(
-              id: id, name: name, size: dir ? 0 : Int(size), directory: dir, data: dir ? 0 : offset)
+              id: id, name: name, size: dir || link ? 0 : Int(size), directory: dir,
+              data: dir || link ? 0 : offset, target: link ? linkTarget : nil)
           )
           children[key] = id
           order[parent, default: []].append(id)
@@ -120,6 +133,10 @@ public struct UstarVolume<M: VolumeMedia>: ReadOnlyVolume {
       }
       offset += padded
     }
+    guard let geometry = ReadOnlyVolumeGeometry(
+      blockBytes: 512, totalBlocks: length / 512, freeBlocks: 0, totalNodes: UInt64(nodes.count))
+    else { throw VolumeError.invalidMedia }
+    self.geometry = geometry
     self.media = media
     self.nodes = nodes
     self.children = children
@@ -142,6 +159,9 @@ public struct UstarVolume<M: VolumeMedia>: ReadOnlyVolume {
       throw VolumeError.notFound
     }
     return id
+  }
+  public func linkTarget(node id: UInt64) throws -> [UInt8]? {
+    try node(id).target
   }
   public func bytes(node id: UInt64, offset: UInt64, count: Int) throws -> [UInt8] {
     let file = try node(id)

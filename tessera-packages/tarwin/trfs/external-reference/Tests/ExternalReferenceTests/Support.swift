@@ -1,6 +1,5 @@
-import CommonCrypto
-import CryptoKit
 import Foundation
+import XrefCrypto
 import XCTest
 
 @testable import TRFS
@@ -9,7 +8,7 @@ let packageRoot = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
   .deletingLastPathComponent().deletingLastPathComponent()
 
 /// IEEE 1619 key = data key (first 32 bytes) || tweak key (last 32 bytes).
-/// Apple's CommonCrypto supplies only single-block AES; XTS is TRFS's XtsSector.
+/// The platform crypto shim supplies only single-block AES; XTS is TRFS's XtsSector.
 struct HostXts: XtsCipher {
   let keyObject: UInt64 = 1
   let dataKey: [UInt8], tweakKey: [UInt8]
@@ -21,18 +20,17 @@ struct HostXts: XtsCipher {
   private func aes(_ b: CipherBlock, _ key: [UInt8], decrypt: Bool) -> CipherBlock? {
     var source = (b.low.littleEndian, b.high.littleEndian)
     var result = (UInt64(0), UInt64(0))
-    var n = 0
     let status = withUnsafeBytes(of: &source) { s in
       withUnsafeMutableBytes(of: &result) { d in
         key.withUnsafeBytes { k in
-          CCCrypt(
-            CCOperation(decrypt ? kCCDecrypt : kCCEncrypt), CCAlgorithm(kCCAlgorithmAES),
-            CCOptions(kCCOptionECBMode), k.baseAddress, k.count, nil, s.baseAddress, 16,
-            d.baseAddress, 16, &n)
+          xref_aes256_crypt_block(
+            decrypt ? 1 : 0, k.baseAddress!.assumingMemoryBound(to: UInt8.self),
+            s.baseAddress!.assumingMemoryBound(to: UInt8.self),
+            d.baseAddress!.assumingMemoryBound(to: UInt8.self))
         }
       }
     }
-    guard status == kCCSuccess, n == 16 else { return nil }
+    guard status != 0 else { return nil }
     return CipherBlock(low: .init(littleEndian: result.0), high: .init(littleEndian: result.1))
   }
   func data(_ b: CipherBlock, decrypt: Bool) -> CipherBlock? { aes(b, dataKey, decrypt: decrypt) }
@@ -40,7 +38,9 @@ struct HostXts: XtsCipher {
 }
 
 /// One whole data unit through XtsSector, as the volume drives it.
-func xtsSector(_ input: [UInt8], key: [UInt8], tweak: UInt64, decrypt: Bool) -> [UInt8]? {
+func xtsSectorWithCipher<C: XtsCipher & ~Copyable>(
+  _ input: [UInt8], tweak: UInt64, decrypt: Bool, cipher: inout C
+) -> [UInt8]? {
   let cache = UnsafeMutableRawBufferPointer.allocate(byteCount: input.count, alignment: 16)
   let stage = UnsafeMutableRawBufferPointer.allocate(byteCount: input.count, alignment: 16)
   defer {
@@ -51,7 +51,6 @@ func xtsSector(_ input: [UInt8], key: [UInt8], tweak: UInt64, decrypt: Bool) -> 
     let sp = SectorPin(physical: 0x200_0000, bytes: stage),
     var io = XtsSector(unit: .init(block: 9, tweak: tweak, keyObject: 1), cache: cp, staging: sp)
   else { return nil }
-  var cipher = HostXts(key)
   let erase: (UnsafeMutableRawBufferPointer) -> Void = { $0.initializeMemory(as: UInt8.self, repeating: 0) }
   if !decrypt { cache.copyBytes(from: input) }
   // XtsSector erases the stage once the write completes; the "device" copies it at issue.
@@ -67,8 +66,35 @@ func xtsSector(_ input: [UInt8], key: [UInt8], tweak: UInt64, decrypt: Bool) -> 
   return decrypt ? Array(cache) : written
 }
 
+func xtsSector(_ input: [UInt8], key: [UInt8], tweak: UInt64, decrypt: Bool) -> [UInt8]? {
+  var cipher = HostXts(key)
+  return xtsSectorWithCipher(input, tweak: tweak, decrypt: decrypt, cipher: &cipher)
+}
+
+/// The same vectors through TRFS's own fixed-storage AES-256 implementation.
+/// IEEE 1619 key layout remains data key first, tweak key second.
+func xtsSectorPortable(_ input: [UInt8], key: [UInt8], tweak: UInt64, decrypt: Bool) -> [UInt8]? {
+  var made: TrfsAes256XtsCipher?
+  key[..<32].withUnsafeBytes { dataKey in
+    key[32...].withUnsafeBytes { tweakKey in
+      made = TrfsAes256XtsCipher(keyObject: 1, tweakKey: tweakKey, dataKey: dataKey)
+    }
+  }
+  guard var cipher = made else { return nil }
+  return xtsSectorWithCipher(input, tweak: tweak, decrypt: decrypt, cipher: &cipher)
+}
+
+func sha256Bytes(_ data: Data) -> [UInt8] {
+  var out = [UInt8](repeating: 0, count: 32)
+  let ok = data.withUnsafeBytes { bytes in
+    xref_sha256(bytes.baseAddress?.assumingMemoryBound(to: UInt8.self), bytes.count, &out)
+  }
+  precondition(ok != 0)
+  return out
+}
+
 func sha256Digest(_ b: UnsafeRawBufferPointer) -> TrfsDigest {
-  SHA256.hash(data: Data(b)).withUnsafeBytes { TrfsDigest($0)! }
+  sha256Bytes(Data(b)).withUnsafeBytes { TrfsDigest($0)! }
 }
 
 final class PlainDisk: TrfsMedia {
@@ -86,17 +112,20 @@ final class PlainDisk: TrfsMedia {
     return true
   }
   func flush() -> Bool { true }
-  func sha256(_ bytes: UnsafeRawBufferPointer) -> TrfsDigest { sha256Digest(bytes) }
 }
 
 final class CipherDisk: TrfsRetiredBlockIO {
   let stage: SectorPin
+  let partition = TrfsPartitionIdentity(low: 0x5e1f, high: 0x7005)!
   var disk: [Data]
   init(_ pin: SectorPin, image: [Data]) {
     stage = pin
     disk = image
   }
   var blocks: UInt64 { UInt64(disk.count) }
+  func binding(keyObject: UInt64) -> TrfsVolumeCryptoBinding {
+    TrfsVolumeCryptoBinding(partition: partition, keyEpoch: 1, keyObject: keyObject, blocks: blocks)!
+  }
   func transfer(_ block: UInt64, physical: UInt64, count: Int, read: Bool) -> Int? {
     guard block < blocks, physical == stage.physical, count == 4096 else { return nil }
     if read { disk[Int(block)].copyBytes(to: stage.bytes) } else { disk[Int(block)] = Data(stage.bytes) }
@@ -104,7 +133,6 @@ final class CipherDisk: TrfsRetiredBlockIO {
   }
   func flush() -> Bool { true }
   func erase(_ b: UnsafeMutableRawBufferPointer) { b.initializeMemory(as: UInt8.self, repeating: 0) }
-  func sha256(_ b: UnsafeRawBufferPointer) -> TrfsDigest { sha256Digest(b) }
 }
 
 /// Four kernel-owned pages: private cache, ciphertext stage, volume scratch, client buffer.

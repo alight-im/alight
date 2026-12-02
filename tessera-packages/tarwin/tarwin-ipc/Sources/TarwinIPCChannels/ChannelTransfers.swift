@@ -1,3 +1,14 @@
+/// Result of capturing one large channel payload. `invalidUser` is the
+/// user-memory fault case of Tarwin §10.3; `internalFailure` means the
+/// memory manager or snapshot invariant failed after the user range was
+/// accepted. The distinction is part of the wire error contract even though
+/// tokens themselves remain kernel-private.
+public enum ChannelCaptureResult: Equatable {
+  case captured(UInt64)
+  case invalidUser
+  case internalFailure
+}
+
 /// Boundary supplied by the memory manager for large channel payloads.
 ///
 /// A capture is a copy-on-write snapshot of the user pages containing
@@ -14,7 +25,7 @@ public protocol ChannelPageTransfers: ~Copyable {
   /// Capture exactly `byteCount` bytes beginning at the page-aligned user
   /// address. The final page may hold trailing bytes outside the message;
   /// those bytes are never exposed by `readCopyOnWrite`.
-  mutating func captureCopyOnWrite(address: UInt64, byteCount: Int) -> UInt64?
+  mutating func captureCopyOnWrite(address: UInt64, byteCount: Int) -> ChannelCaptureResult
 
   /// Copy exactly `byteCount` bytes from the front of the captured message
   /// into the already pinned output. Output may be larger than the message.

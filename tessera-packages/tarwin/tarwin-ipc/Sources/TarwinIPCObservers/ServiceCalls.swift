@@ -139,6 +139,7 @@ public struct ServiceReceiveCalls<C: ServiceReceiveContext>: CallProvider {
     let byteCapacity = words[2]
     let handleCapacity = words[4]
     guard byteCapacity <= 65_536, handleCapacity <= 64,
+      handleCapacity == 0 || words[3] & 7 == 0,
       userBufferInRange(
         words[1], byteCapacity, context.userRange.lowerBound, context.userRange.upperBound),
       userBufferInRange(
@@ -182,6 +183,7 @@ public struct ServiceReplyCalls<C: ServiceReplyContext>: CallProvider {
     let responseCount = words[3]
     let handleCount = words[5]
     guard words[1] != 0, (24...65_536).contains(responseCount), handleCount <= 64,
+      handleCount == 0 || words[4] & 7 == 0,
       userBufferInRange(
         words[2], responseCount, context.userRange.lowerBound, context.userRange.upperBound),
       userBufferInRange(

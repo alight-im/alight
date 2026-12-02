@@ -39,6 +39,18 @@ public struct PortPacket {
 public struct PortOperation: Equatable {
   fileprivate let index: Int
   fileprivate let serial: UInt64
+  /// Opaque backend attachment chosen when the operation is reserved. The
+  /// port never interprets it; providers use it to make their later rearm,
+  /// cancellation and close callbacks direct rather than scanning their own
+  /// observer state. It is not user input and cannot make a token valid:
+  /// index and serial remain the port's authority.
+  public let attachment: UInt64
+
+  fileprivate init(index: Int, serial: UInt64, attachment: UInt64) {
+    self.index = index
+    self.serial = serial
+    self.attachment = attachment
+  }
 }
 
 /// The same name (including salt/generation) can exist in two processes.
@@ -69,6 +81,7 @@ public struct PortSlot {
   fileprivate var firstPending = false
   fileprivate var cancellationLinked = false
   fileprivate var published: UInt32 = 0
+  fileprivate var attachment: UInt64 = 0
   // Each slab index also owns independent hash buckets of object tails and
   // live cancellation keys. Bucket heads are metadata even when the same slot
   // is occupied; the prev/next chains link only live operations.
@@ -204,7 +217,7 @@ public struct CompletionPort: ~Copyable {
   /// packet. Cancellation never needs to wait for space or discard a packet.
   public mutating func reserve(
     object: UInt64, key: UInt64, kind: UInt32, owner: OperationHandle? = nil,
-    repeating: Bool = false
+    repeating: Bool = false, attachment: UInt64 = 0
   ) -> PortOperation? {
     guard !closed, free >= 0, !repeating || slots[free].list >= 0, object != 0,
       (1...11).contains(kind), serial != .max
@@ -220,6 +233,7 @@ public struct CompletionPort: ~Copyable {
     slots[i].serial = serial
     slots[i].packet.key = key
     slots[i].packet.kind = kind
+    slots[i].attachment = attachment
     linkCancellation(i)
     if repeating {
       let p = free
@@ -233,7 +247,7 @@ public struct CompletionPort: ~Copyable {
     } else {
       order(i)
     }
-    return PortOperation(index: i, serial: serial)
+    return PortOperation(index: i, serial: serial, attachment: attachment)
   }
 
   /// A provider can commit at most one unread MORE packet. Its first packet
@@ -337,7 +351,9 @@ public struct CompletionPort: ~Copyable {
         unlinkCancellation(i)
         slots[i].state = .cancelling
         count += 1
-        schedule(slots[i].object, PortOperation(index: i, serial: slots[i].serial))
+        schedule(
+          slots[i].object,
+          PortOperation(index: i, serial: slots[i].serial, attachment: slots[i].attachment))
       }
       i = next
     }
@@ -356,7 +372,9 @@ public struct CompletionPort: ~Copyable {
         unlinkCancellation(i)
         slots[i].state = .cancelling
         count += 1
-        schedule(slots[i].object, PortOperation(index: i, serial: slots[i].serial))
+        schedule(
+          slots[i].object,
+          PortOperation(index: i, serial: slots[i].serial, attachment: slots[i].attachment))
       }
       i = next
     }
@@ -434,7 +452,9 @@ public struct CompletionPort: ~Copyable {
     let s = slots[i].subscription
     if s >= 0 {
       slots[i].state = .spare
-      if slots[s].state == .pending { rearm(PortOperation(index: s, serial: slots[s].serial)) }
+      if slots[s].state == .pending {
+        rearm(PortOperation(index: s, serial: slots[s].serial, attachment: slots[s].attachment))
+      }
     } else {
       recycle(i)
     }
@@ -502,7 +522,9 @@ public struct CompletionPort: ~Copyable {
     for i in slots.indices {
       if slots[i].packet.kind == 1 && (slots[i].state == .pending || slots[i].state == .cancelling)
       {
-        disarmSignal(slots[i].object, PortOperation(index: i, serial: slots[i].serial))
+        disarmSignal(
+          slots[i].object,
+          PortOperation(index: i, serial: slots[i].serial, attachment: slots[i].attachment))
       }
       slots[i] = PortSlot()
     }

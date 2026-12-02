@@ -24,6 +24,7 @@ public protocol SignalPorts: ~Copyable {
 
 public struct ObserverSlot {
   fileprivate var next = -1
+  fileprivate var linkPrevious = -1
   fileprivate var port: UInt64 = 0
   fileprivate var operation: PortOperation?
   fileprivate var mask: UInt32 = 0, previous: UInt32 = 0, rising: UInt32 = 0
@@ -52,9 +53,11 @@ public struct SignalObservers: ~Copyable {
     }
   }
 
-  private mutating func remove(_ i: Int, after prev: Int) {
-    if prev >= 0 { slots[prev].next = slots[i].next } else { first = slots[i].next }
-    if last == i { last = prev }
+  private mutating func remove(_ i: Int) {
+    let previous = slots[i].linkPrevious
+    let next = slots[i].next
+    if previous >= 0 { slots[previous].next = next } else { first = next }
+    if next >= 0 { slots[next].linkPrevious = previous } else { last = previous }
     slots[i] = ObserverSlot()
     slots[i].next = free
     free = i
@@ -88,19 +91,22 @@ public struct SignalObservers: ~Copyable {
       ref.drop { _ in preconditionFailure("lost locked port") }
     }
     guard free >= 0 else { return .limit }
+    let i = free
     let id = object.pointee.koid
     guard
       let reservation = ports.withPort(
         port,
         {
-          $0.reserve(object: id, key: key, kind: 1, owner: owner, repeating: mode != .once)
+          $0.reserve(
+            object: id, key: key, kind: 1, owner: owner, repeating: mode != .once,
+            attachment: UInt64(i))
         })
     else { return .invalidHandle }
     guard let op = reservation else { return .limit }
-    let i = free
     let prev = last
     free = slots[i].next
     slots[i].next = -1
+    slots[i].linkPrevious = prev
     slots[i].port = port
     slots[i].operation = op
     slots[i].mode = mode
@@ -110,7 +116,7 @@ public struct SignalObservers: ~Copyable {
     if prev < 0 { first = i } else { slots[prev].next = i }
     last = i
     count += 1
-    if !evaluate(i, signals: signals, now: now, ports: &ports) { remove(i, after: prev) }
+    if !evaluate(i, signals: signals, now: now, ports: &ports) { remove(i) }
     return .armed
   }
 
@@ -138,13 +144,17 @@ public struct SignalObservers: ~Copyable {
       guard same else { return SignalRingArmResult(status: .invalidHandle, wake: 0) }
     }
     guard free >= 0 else { return SignalRingArmResult(status: .limit, wake: 0) }
-    let id = object.pointee.koid
-    guard let op = queue.reserve(object: id, key: key, kind: 1, owner: owner, repeating: mode != .once)
-    else { return SignalRingArmResult(status: .limit, wake: 0) }
     let i = free
+    let id = object.pointee.koid
+    guard
+      let op = queue.reserve(
+        object: id, key: key, kind: 1, owner: owner, repeating: mode != .once,
+        attachment: UInt64(i))
+    else { return SignalRingArmResult(status: .limit, wake: 0) }
     let prev = last
     free = slots[i].next
     slots[i].next = -1
+    slots[i].linkPrevious = prev
     slots[i].port = port
     slots[i].operation = op
     slots[i].mode = mode
@@ -155,7 +165,7 @@ public struct SignalObservers: ~Copyable {
     last = i
     count += 1
     let immediate = evaluateInPort(i, signals: signals, now: now, queue: &queue)
-    if !immediate.remains { remove(i, after: prev) }
+    if !immediate.remains { remove(i) }
     return SignalRingArmResult(status: .armed, wake: immediate.wake)
   }
 
@@ -229,27 +239,23 @@ public struct SignalObservers: ~Copyable {
   public mutating func changed<P: SignalPorts & ~Copyable>(at now: UInt64, ports: inout P) {
     let signals = object.pointee.signals
     var i = first
-    var prev = -1
     while i >= 0 {
       let next = slots[i].next
-      if evaluate(i, signals: signals, now: now, ports: &ports) {
-        prev = i
-      } else {
-        remove(i, after: prev)
-      }
+      if !evaluate(i, signals: signals, now: now, ports: &ports) { remove(i) }
       i = next
     }
   }
 
-  private func find(_ op: PortOperation, port: UInt64) -> (index: Int, prev: Int)? {
-    var i = first
-    var prev = -1
-    while i >= 0 {
-      if slots[i].operation == op && slots[i].port == port { return (i, prev) }
-      prev = i
-      i = slots[i].next
-    }
-    return nil
+  /// The attachment is the observer index chosen before reservation. Exact
+  /// token equality still decides liveness, so a stale attachment left after
+  /// slot reuse cannot remove a newer observer.
+  private func index(of op: PortOperation, port: UInt64) -> Int? {
+    guard op.attachment <= UInt64(Int.max) else { return nil }
+    let index = Int(op.attachment)
+    guard slots.indices.contains(index), slots[index].operation == op,
+      slots[index].port == port
+    else { return nil }
+    return index
   }
 
   /// After dequeuing MORE or acknowledging it on the completion ring, run
@@ -257,26 +263,26 @@ public struct SignalObservers: ~Copyable {
   public mutating func consumed<P: SignalPorts & ~Copyable>(
     _ op: PortOperation, port: UInt64, at now: UInt64, ports: inout P
   ) {
-    guard let (i, prev) = find(op, port: port) else { return }
+    guard let i = index(of: op, port: port) else { return }
     if !evaluate(i, signals: object.pointee.signals, now: now, ports: &ports) {
-      remove(i, after: prev)
+      remove(i)
     }
   }
 
   public mutating func cancelled<P: SignalPorts & ~Copyable>(
     _ op: PortOperation, port: UInt64, at now: UInt64, ports: inout P
   ) {
-    guard let (i, prev) = find(op, port: port) else { return }
+    guard let i = index(of: op, port: port) else { return }
     if let result = ports.withPort(port, { $0.finishCancellation(op, at: now) }) {
       guard let n = result else { return }
       if n > 0 { ports.wake(port: port, count: n) }
     }
-    remove(i, after: prev)
+    remove(i)
   }
 
   /// Destination vanished: discard rather than publishing a terminal packet.
   public mutating func portClosed(_ op: PortOperation, port: UInt64) {
-    if let (i, prev) = find(op, port: port) { remove(i, after: prev) }
+    if let i = index(of: op, port: port) { remove(i) }
   }
 
   /// Called before the source header or its observer storage can be reclaimed.
@@ -289,7 +295,7 @@ public struct SignalObservers: ~Copyable {
       {
         ports.wake(port: s.port, count: n)
       }
-      remove(first, after: -1)
+      remove(first)
     }
   }
 }

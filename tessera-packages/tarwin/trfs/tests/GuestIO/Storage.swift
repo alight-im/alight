@@ -44,10 +44,6 @@ private struct GuestReadDisk<T: GuestStorageTransport>: TrfsMedia {
   }
   func write(_ block: UInt64, from src: UnsafeRawBufferPointer) -> Bool { false }
   func flush() -> Bool { false }
-  func sha256(_ b: UnsafeRawBufferPointer) -> TrfsDigest {
-    let hash = measurementDigest(b)
-    return withUnsafeBytes(of: hash) { TrfsDigest($0)! }
-  }
 }
 
 // The guest's own envelope and payload expectations are independent of the

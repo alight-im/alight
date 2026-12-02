@@ -338,12 +338,137 @@ private func expectedReservedProperty(subtype: UInt8, start: UInt64, end: UInt64
       endpointExists: exists, install: install) == nil)
 }
 
+
+@Test func virtioIommuMmioMappingsRequireFeatureAndAuthorizedApertures() throws {
+  var machine = iommuMachine()
+  func install(_ domains: [VirtioIommuDomainState]) -> Bool { true }
+  let aperture = try #require(VirtioIommuMemoryAperture(start: 0x20_0000, end: 0x20_3fff))
+  let apertures: (UInt32) -> [VirtioIommuMemoryAperture] = { _ in [aperture] }
+  #expect(
+    machine.command(
+      attachRequest(domain: 1, endpoint: 8), mapUnmapNegotiated: true,
+      endpointExists: exists, mmioApertures: apertures, install: install) == 0)
+
+  // The feature gate rejects MMIO flags before any address validation or host
+  // installation, even when machine composition authorizes the aperture.
+  #expect(
+    machine.command(
+      mapRequest(domain: 1, physical: aperture.start, flags: 7),
+      mapUnmapNegotiated: true, mmioNegotiated: false,
+      endpointExists: exists, mmioApertures: apertures, install: install) == 4)
+  // Unknown flag bits are still invalid, and authorized apertures are exact
+  // page-granular extents rather than broad device-memory hints.
+  #expect(
+    machine.command(
+      mapRequest(domain: 1, physical: aperture.start, flags: 11),
+      mapUnmapNegotiated: true, mmioNegotiated: true,
+      endpointExists: exists, mmioApertures: apertures, install: install) == 4)
+  #expect(
+    machine.command(
+      mapRequest(domain: 1, start: 0x1000, end: 0x2fff, physical: aperture.end - 4095, flags: 7),
+      mapUnmapNegotiated: true, mmioNegotiated: true,
+      endpointExists: exists, mmioApertures: apertures, install: install) == 5)
+  #expect(
+    machine.command(
+      mapRequest(domain: 1, physical: aperture.start + 2048, flags: 7),
+      mapUnmapNegotiated: true, mmioNegotiated: true,
+      endpointExists: exists, mmioApertures: apertures, install: install) == 5)
+  #expect(machine.domains[0].translations.maps.isEmpty)
+
+  #expect(
+    machine.command(
+      mapRequest(domain: 1, physical: aperture.start, flags: 7),
+      mapUnmapNegotiated: true, mmioNegotiated: true,
+      endpointExists: exists, mmioApertures: apertures, install: install) == 0)
+  let translation = machine.domains[0].translations.maps[0]
+  #expect(translation.physical == aperture.start && translation.flags == 7)
+
+  // A normal RAM translation retains the RAM-only rule after an MMIO mapping:
+  // aperture authorization does not silently expand ordinary DMA authority.
+  #expect(
+    machine.command(
+      mapRequest(domain: 1, start: 0x3000, end: 0x3fff, physical: aperture.start, flags: 3),
+      mapUnmapNegotiated: true, mmioNegotiated: true,
+      endpointExists: exists, mmioApertures: apertures, install: install) == 5)
+}
+
+@Test func virtioIommuMmioApertureAttachmentValidationAndCompatibility() throws {
+  var machine = iommuMachine()
+  func install(_ domains: [VirtioIommuDomainState]) -> Bool { true }
+  let first = try #require(VirtioIommuMemoryAperture(start: 0x20_0000, end: 0x20_3fff))
+  let disjoint = try #require(VirtioIommuMemoryAperture(start: 0x21_0000, end: 0x21_0fff))
+  func endpoints(_ endpoint: UInt32) -> Bool { endpoint == 8 || endpoint == 9 }
+
+  // Misaligned, overlapping and RAM-intersecting aperture composition is
+  // incoherent host state: attachment is DEVERR and publishes no endpoint.
+  var apertureSets: [UInt32: [VirtioIommuMemoryAperture]] = [
+    8: [try #require(VirtioIommuMemoryAperture(start: 0x20_0800, end: 0x20_4fff))]
+  ]
+  #expect(
+    machine.command(
+      attachRequest(domain: 1, endpoint: 8), mapUnmapNegotiated: true,
+      endpointExists: endpoints,
+      mmioApertures: { apertureSets[$0] ?? [] }, install: install) == 3)
+  apertureSets[8] = [first, try #require(VirtioIommuMemoryAperture(start: 0x20_2000, end: 0x20_2fff))]
+  #expect(
+    machine.command(
+      attachRequest(domain: 1, endpoint: 8), mapUnmapNegotiated: true,
+      endpointExists: endpoints,
+      mmioApertures: { apertureSets[$0] ?? [] }, install: install) == 3)
+  apertureSets[8] = [try #require(VirtioIommuMemoryAperture(start: 0x8000, end: 0x8fff))]
+  #expect(
+    machine.command(
+      attachRequest(domain: 1, endpoint: 8), mapUnmapNegotiated: true,
+      endpointExists: endpoints,
+      mmioApertures: { apertureSets[$0] ?? [] }, install: install) == 3)
+  #expect(machine.domains.isEmpty)
+
+  apertureSets[8] = [first, disjoint]
+  #expect(
+    machine.command(
+      attachRequest(domain: 1, endpoint: 8), mapUnmapNegotiated: true,
+      endpointExists: endpoints,
+      mmioApertures: { apertureSets[$0] ?? [] }, install: install) == 0)
+  #expect(machine.domains[0].endpointMmioApertures[8] == [first, disjoint])
+
+  // Endpoints may share one domain only for the exact same canonical aperture
+  // set. A different device-memory footprint is UNSUPP rather than implicitly
+  // widened to the union or narrowed to the intersection.
+  apertureSets[9] = [first]
+  #expect(
+    machine.command(
+      attachRequest(domain: 1, endpoint: 9), mapUnmapNegotiated: true,
+      endpointExists: endpoints,
+      mmioApertures: { apertureSets[$0] ?? [] }, install: install) == 2)
+  apertureSets[9] = [disjoint, first]
+  #expect(
+    machine.command(
+      attachRequest(domain: 1, endpoint: 9), mapUnmapNegotiated: true,
+      endpointExists: endpoints,
+      mmioApertures: { apertureSets[$0] ?? [] }, install: install) == 0)
+  #expect(machine.domains[0].endpoints == [8, 9])
+
+  // The fixed composition bound keeps validation cost independent of host
+  // history. Excessively fragmented aperture composition is DEVERR.
+  apertureSets[9] = (0..<65).map {
+    VirtioIommuMemoryAperture(
+      start: 0x20_0000 + UInt64($0) * 8192,
+      end: 0x20_0000 + UInt64($0) * 8192 + 4095)!
+  }
+  #expect(
+    machine.command(
+      attachRequest(domain: 2, endpoint: 9), mapUnmapNegotiated: true,
+      endpointExists: endpoints,
+      mmioApertures: { apertureSets[$0] ?? [] }, install: install) == 3)
+}
+
 private final class IommuHostFixture: IommuHost {
   let ram = GuestAperture(base: 0, length: 1 << 20)
   var memory: [UInt64: UInt8] = [:]
   var installed: [[VirtioIommuDomainState]] = []
   var installResult = true
   var reservations: [VirtioIommuReservedMemory] = []
+  var apertures: [VirtioIommuMemoryAperture] = []
 
   func pin(queue: Int, layout: SplitQueueLayout) -> Bool { true }
   func reset() -> Bool { true }
@@ -355,6 +480,7 @@ private final class IommuHostFixture: IommuHost {
   func writeByte(_ address: UInt64, _ value: UInt8) { memory[address] = value }
   func endpointExists(_ endpoint: UInt32) -> Bool { endpoint == 8 }
   func reservedMemory(for endpoint: UInt32) -> [VirtioIommuReservedMemory] { reservations }
+  func mmioApertures(for endpoint: UInt32) -> [VirtioIommuMemoryAperture] { apertures }
   func installTranslations(_ domains: [VirtioIommuDomainState]) -> Bool {
     installed.append(domains)
     return installResult
@@ -495,6 +621,7 @@ private final class IommuQueuePort: QueueTestRAM, IommuHost {
   var payloadPinned = false
   var line = false
   var installed: [[VirtioIommuDomainState]] = []
+  var apertures: [VirtioIommuMemoryAperture] = []
 
   func pin(queue: Int, layout: SplitQueueLayout) -> Bool { true }
   func reset() -> Bool { true }
@@ -510,6 +637,7 @@ private final class IommuQueuePort: QueueTestRAM, IommuHost {
     bytes[Int(address)] = value
   }
   func endpointExists(_ endpoint: UInt32) -> Bool { endpoint == 8 }
+  func mmioApertures(for endpoint: UInt32) -> [VirtioIommuMemoryAperture] { apertures }
   func installTranslations(_ domains: [VirtioIommuDomainState]) -> Bool {
     installed.append(domains)
     return true
@@ -517,6 +645,121 @@ private final class IommuQueuePort: QueueTestRAM, IommuHost {
   func schedule(waitingForHost: Bool) {}
   func inject(message: UInt64, data: UInt32) -> Bool { true }
   func setINTx(asserted: Bool) { line = asserted }
+}
+
+
+@Test func virtioIommuPciNegotiatesAndTransfersMmioMappings() throws {
+  let host = IommuQueuePort()
+  let aperture = try #require(VirtioIommuMemoryAperture(start: 0x2_0000, end: 0x2_0fff))
+  host.apertures = [aperture]
+  let device = try #require(
+    VirtioIOMMU(
+      queueSize: 4, vectors: 4, host: host,
+      inputStart: 0, inputEnd: 0xffff_ffff,
+      domainStart: 1, domainEnd: 64,
+      pageSize: 4096, maxMappingsPerDomain: 8))
+  let base: UInt64 = 0xc000_0000
+  let bridge = try #require(VirtioPCIBridge(aperture: .init(base: base, length: 1 << 20)))
+  try #require(bridge.install(device.function, slot: 0))
+  func put(_ at: UInt64, _ width: Int, _ value: UInt64) -> Bool {
+    bridge.write(address: base + at, width: width, value: value)
+  }
+  try #require(bridge.configWrite(offset: 16, width: 4, value: base))
+  try #require(bridge.configWrite(offset: 4, width: 2, value: 6))
+  try #require(put(20, 1, 1) && put(20, 1, 3))
+  // INPUT_RANGE, DOMAIN_RANGE, MAP_UNMAP, MMIO and VERSION_1. Omitting MMIO
+  // below leaves only the exact same wire request INVAL.
+  try #require(put(8, 4, 0) && put(12, 4, 1 | 2 | 4 | 32))
+  try #require(put(8, 4, 1) && put(12, 4, 1))
+  try #require(put(20, 1, 11))
+  try #require(put(22, 2, 0) && put(32, 8, 0) && put(40, 8, 64) && put(48, 8, 128))
+  try #require(put(28, 2, 1) && put(20, 1, 15))
+
+  func descriptor(_ index: UInt64, _ address: UInt64, _ length: UInt64, _ flags: UInt64, _ next: UInt64) {
+    let at = index * 16
+    host.put(at, address, 8)
+    host.put(at + 8, length, 4)
+    host.put(at + 12, flags, 2)
+    host.put(at + 14, next, 2)
+  }
+  func loadRequest(_ request: [UInt8]) {
+    for (index, byte) in request.enumerated() { host.bytes[512 + index] = byte }
+  }
+  func publishAvail(_ index: UInt64, _ head: UInt64) {
+    host.put(64 + 2, index + 1, 2)
+    host.put(68 + index * 2, head, 2)
+  }
+
+  loadRequest(attachRequest(domain: 1, endpoint: 8))
+  descriptor(0, 512, 20, 1, 1)
+  descriptor(1, 600, 4, 2, 0)
+  publishAvail(0, 0)
+  #expect(put(4096, 2, 0))
+  #expect(host.bytes[600] == 0)
+  #expect(host.installed.count == 1)
+
+  loadRequest(
+    mapRequest(domain: 1, start: 0x1000, end: 0x1fff, physical: aperture.start, flags: 7))
+  descriptor(2, 512, 36, 1, 3)
+  descriptor(3, 604, 4, 2, 0)
+  publishAvail(1, 2)
+  #expect(put(4096, 2, 0))
+  #expect(host.bytes[604] == 0)
+  #expect(host.installed.last?.first?.translations.maps.first?.flags == 7)
+
+  // Reset withdraws all feature state; after renegotiating the mandatory
+  // features but deliberately not MMIO, the same MAP is invalid and no new
+  // host snapshot is installed.
+  #expect(put(20, 1, 0))
+  let installedBeforeReset = host.installed.count
+  try #require(put(20, 1, 1) && put(20, 1, 3))
+  try #require(put(8, 4, 0) && put(12, 4, 1 | 2 | 4))
+  try #require(put(8, 4, 1) && put(12, 4, 1))
+  try #require(put(20, 1, 11))
+  try #require(put(22, 2, 0) && put(32, 8, 0) && put(40, 8, 64) && put(48, 8, 128))
+  try #require(put(28, 2, 1) && put(20, 1, 15))
+  loadRequest(attachRequest(domain: 1, endpoint: 8))
+  descriptor(0, 512, 20, 1, 1)
+  descriptor(1, 600, 4, 2, 0)
+  publishAvail(0, 0)
+  #expect(put(4096, 2, 0))
+  loadRequest(
+    mapRequest(domain: 1, start: 0x1000, end: 0x1fff, physical: aperture.start, flags: 7))
+  descriptor(2, 512, 36, 1, 3)
+  descriptor(3, 604, 4, 2, 0)
+  publishAvail(1, 2)
+  #expect(put(4096, 2, 0))
+  #expect(host.bytes[604] == 4)
+  #expect(host.installed.count == installedBeforeReset + 1)
+}
+
+@Test func virtioIommuMmioValidationCostDoesNotGrowWithApertureCount() throws {
+  var machine = iommuMachine(maxMappings: 64)
+  func install(_ domains: [VirtioIommuDomainState]) -> Bool { true }
+  let apertures = try (0..<64).map {
+    try #require(
+      VirtioIommuMemoryAperture(
+        start: 0x20_0000 + UInt64($0) * 8192,
+        end: 0x20_0000 + UInt64($0) * 8192 + 4095))
+  }
+  #expect(
+    machine.command(
+      attachRequest(domain: 1, endpoint: 8), mapUnmapNegotiated: true,
+      endpointExists: exists, mmioApertures: { _ in apertures }, install: install) == 0)
+  let last = try #require(apertures.last)
+  let startTime = ContinuousClock.now
+  var checksum: UInt64 = 0
+  for _ in 0..<100 {
+    checksum &+= UInt64(
+      machine.command(
+        mapRequest(domain: 1, physical: last.end + 1, flags: 7),
+        mapUnmapNegotiated: true, mmioNegotiated: true,
+        endpointExists: exists, install: install) ?? 99)
+  }
+  #expect(ContinuousClock.now - startTime < .milliseconds(20))
+  // Every iteration scans past all 64 authorized apertures and is RANGE; the
+  // benchmark proves a fixed small bound with no mutation or history growth.
+  #expect(checksum == 500)
 }
 
 @Test func virtioIommuPublishesHostFaultsInOrderWithoutSplittingReports() throws {
@@ -592,6 +835,7 @@ private final class IommuQueuePort: QueueTestRAM, IommuHost {
       pageSize: 16384, maxMappingsPerDomain: 8))
   #expect(device.function.common.transport.offered & 7 == 7)
   #expect(device.function.common.transport.offered & 16 != 0)
+  #expect(device.function.common.transport.offered & 32 != 0)
   #expect(device.function.common.transport.offered & (1 << 32) != 0)
   #expect(device.function.read(256, 8) == 1 << 14)
   #expect(device.function.read(264, 8) == 0x1000)

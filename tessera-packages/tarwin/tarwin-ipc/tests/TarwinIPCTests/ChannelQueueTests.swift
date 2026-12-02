@@ -122,12 +122,10 @@ final class ChannelQueueTests: XCTestCase {
 
       var pending: DirectServiceCall<BootstrapCPU>?
       let noNames = UnsafeBufferPointer<UInt64>(start: nil, count: 0)
-      [UInt8](repeating: 29, count: 64).withUnsafeBytes { message in
-        pending = q.directCall(
-          service: service, from: .a, waiting: wait, transaction: 7, deadline: 20, now: 1, cpu: &cpu,
-          message: ServiceMessage(bytes: message, names: noNames), replyTo: area(0, pair.src),
-          sender: &pair.src, receiver: &pair.dst, invalidate: { _ in XCTFail() })
-      }
+      pending = q.directCall(
+        service: service, from: .a, waiting: wait, transaction: 7, deadline: 20, now: 1, cpu: &cpu,
+        message: wireRequestMessage(7, byteCount: 64, fill: 29), replyTo: area(0, pair.src),
+        sender: &pair.src, receiver: &pair.dst, invalidate: { _ in XCTFail() })
       guard var call = consume pending else { return XCTFail() }
       XCTAssertEqual(cpu.running, 1)
       XCTAssertEqual(cpu.charging, 2)
@@ -135,18 +133,54 @@ final class ChannelQueueTests: XCTestCase {
       XCTAssertEqual(bytes[191], 29)
       XCTAssertNil(q.peek(at: .b))
 
-      let empty = UnsafeRawBufferPointer(start: nil, count: 0)
       XCTAssertTrue(
         call.reply(
           transaction: 7, channel: q, now: 2, cpu: &cpu,
-          message: ServiceMessage(bytes: empty, names: noNames), sender: &pair.dst,
+          message: wireReplyMessage(7, byteCount: 64, fill: 29), sender: &pair.dst,
           receiver: &pair.src, invalidate: { _ in XCTFail() }))
       XCTAssertEqual(call.state, .replied)
       XCTAssertEqual(cpu.running, 2)
       XCTAssertEqual(cpu.charging, 2)
-      XCTAssertEqual(sizes[0].bytes, 0)
+      XCTAssertEqual(sizes[0].bytes, 64)
+      XCTAssertEqual(bytes[63], 29)
       XCTAssertNil(q.peek(at: .a))
     }
+  }
+
+  /// Section 32 makes 1,024 messages the default depth and 65,536 the
+  /// optional upper bound. The queue itself is storage-agnostic: composition
+  /// chooses the default, while a larger fixed allocation must not be rejected
+  /// merely for crossing the default.
+  func testExtendedMessageCapacityOptionAcceptsMoreThanDefaultDepth() {
+    let count = ChannelQueue.defaultMessages + 1
+    let lengths = UnsafeMutableBufferPointer<ChannelSize>.allocate(capacity: count)
+    lengths.initialize(repeating: ChannelSize())
+    let payload = UnsafeMutableRawBufferPointer.allocate(byteCount: 1, alignment: 8)
+    payload.initializeMemory(as: UInt8.self, repeating: 0)
+    let grants = UnsafeMutableBufferPointer<ObjectGrant>.allocate(capacity: count * 64)
+    let cells = UnsafeMutableBufferPointer<HandleCell>.allocate(capacity: 1)
+    var table = HandleTable(storage: cells, salt: 4)!
+    guard var queue = ChannelQueue(lengths: lengths, bytes: payload, grants: grants) else {
+      return XCTFail("extended channel queue capacity was rejected")
+    }
+    let emptyBytes = UnsafeRawBufferPointer(start: nil, count: 0)
+    let emptyNames = UnsafeBufferPointer<UInt64>(start: nil, count: 0)
+    for _ in 0..<count {
+      XCTAssertEqual(
+        queue.write(emptyBytes, names: emptyNames, from: &table, invalidate: { _ in }, retire: { _ in }),
+        .ok)
+    }
+    XCTAssertEqual(
+      queue.write(emptyBytes, names: emptyNames, from: &table, invalidate: { _ in }, retire: { _ in }),
+      .shouldWait)
+    queue.closeReceiver { _ in XCTFail() }
+    table.drain { _ in XCTFail() }
+    cells.deinitialize()
+    cells.deallocate()
+    grants.deallocate()
+    payload.deallocate()
+    lengths.deinitialize()
+    lengths.deallocate()
   }
 
   func testMoveCancelsOnlyOperationsUsingThatNameInThisProcess() {
@@ -305,12 +339,12 @@ final class ChannelQueueTests: XCTestCase {
       ) -> DirectServiceCall<DirectSwitchHarness>? {
         var pending: DirectServiceCall<DirectSwitchHarness>?
         names.withUnsafeBufferPointer { n in
-          [UInt8](repeating: 17, count: count).withUnsafeBytes { b in
-            pending = q.directCall(
-              from: end, waiting: wait, transaction: 9, deadline: 10, now: 2,
-              cpu: &cpu, message: .init(bytes: b, names: n), replyTo: dst ?? client,
-              sender: &pair.src, receiver: &pair.dst, invalidate: { XCTAssertEqual($0, source) })
-          }
+          let wire = wireRequestMessage(9, byteCount: max(count, 24), fill: 17)
+          pending = q.directCall(
+            from: end, waiting: wait, transaction: 9, deadline: 10, now: 2,
+            cpu: &cpu,
+            message: .init(bytes: wire.bytes, names: n), replyTo: dst ?? client,
+            sender: &pair.src, receiver: &pair.dst, invalidate: { XCTAssertEqual($0, source) })
         }
         return consume pending
       }
@@ -328,14 +362,15 @@ final class ChannelQueueTests: XCTestCase {
       guard var call = send([source], 128) else { return XCTFail() }
       XCTAssertEqual(size[1].bytes, 128)
       XCTAssertEqual(size[1].handles, 1)
-      XCTAssertTrue(bytes[128...].allSatisfy { $0 == 17 })
+      XCTAssertTrue(bytes[152...].allSatisfy { $0 == 17 })
       XCTAssertNil(q.peek(at: .b))
       XCTAssertFalse(pair.src.close(source) { _ in XCTFail() })
       XCTAssertNotEqual(names[4], source)
       XCTAssertEqual(cpu.running, 1)
       XCTAssertEqual(cpu.charging, 2)
+      let wireReply = wireReplyMessage(9, byteCount: 128, fill: 17)
       let reply = ServiceMessage(
-        bytes: .init(rebasing: UnsafeRawBufferPointer(bytes)[128...]),
+        bytes: wireReply.bytes,
         names: .init(start: names.baseAddress! + 4, count: 1))
       XCTAssertFalse(
         call.reply(
@@ -364,7 +399,7 @@ final class ChannelQueueTests: XCTestCase {
           cpu.wake(2, now: now), cpu.select(now: now) == 2,
           var pending = q.directCall(
             from: .a, waiting: next, transaction: 5, deadline: now + 2,
-            now: now, cpu: &cpu, message: empty, replyTo: client, sender: &pair.src,
+            now: now, cpu: &cpu, message: wireRequestMessage(5), replyTo: client, sender: &pair.src,
             receiver: &pair.dst, invalidate: { _ in XCTFail() })
         else { return XCTFail() }
         if terminal == .peerClosed { q.close(.b, retire: { _ in XCTFail() }, notify: { _ in }) }
@@ -374,7 +409,7 @@ final class ChannelQueueTests: XCTestCase {
         XCTAssertFalse(
           pending.reply(
             transaction: 5, channel: q,
-            now: terminal == .timedOut ? now + 2 : now + 1, cpu: &cpu, message: empty,
+            now: terminal == .timedOut ? now + 2 : now + 1, cpu: &cpu, message: wireReplyMessage(5),
             sender: &pair.dst, receiver: &pair.src, invalidate: { _ in XCTFail() }))
         XCTAssertEqual(pending.state, terminal)
         XCTAssertEqual(size[0].bytes, 128, "late reply must not publish to the caller")
@@ -440,11 +475,13 @@ final class ChannelQueueTests: XCTestCase {
       XCTAssertTrue(
         q.directCall(
           service: service, from: .b, waiting: wait, transaction: 1, deadline: .max, now: 1,
-          cpu: &cpu, message: empty, replyTo: client, sender: &pair.src, receiver: &pair.dst,
+          cpu: &cpu, message: wireRequestMessage(1), replyTo: client, sender: &pair.src,
+          receiver: &pair.dst,
           invalidate: { _ in XCTFail() }) == nil)
       guard var call = q.directCall(
         service: service, from: .a, waiting: wait, transaction: 1, deadline: .max, now: 1,
-        cpu: &cpu, message: empty, replyTo: client, sender: &pair.src, receiver: &pair.dst,
+        cpu: &cpu, message: wireRequestMessage(1), replyTo: client, sender: &pair.src,
+        receiver: &pair.dst,
         invalidate: { _ in XCTFail() })
       else { return XCTFail("direct service call failed") }
       XCTAssertNil(q.peek(at: .b))
@@ -452,7 +489,7 @@ final class ChannelQueueTests: XCTestCase {
       XCTAssertEqual(cpu.charging, 2)
       XCTAssertTrue(
         call.reply(
-          transaction: 1, channel: q, now: 2, cpu: &cpu, message: empty,
+          transaction: 1, channel: q, now: 2, cpu: &cpu, message: wireReplyMessage(1),
           sender: &pair.dst, receiver: &pair.src, invalidate: { _ in XCTFail() }))
       XCTAssertEqual(call.state, .replied)
       XCTAssertEqual(cpu.running, 2)
@@ -463,13 +500,13 @@ final class ChannelQueueTests: XCTestCase {
         cpu.wake(2, now: 3), cpu.select(now: 3) == 2,
         var second = q.directCall(
           service: service, from: .a, waiting: secondWait, transaction: 2, deadline: .max,
-          now: 3, cpu: &cpu, message: empty, replyTo: client, sender: &pair.src,
+          now: 3, cpu: &cpu, message: wireRequestMessage(2), replyTo: client, sender: &pair.src,
           receiver: &pair.dst, invalidate: { _ in XCTFail() })
       else { return XCTFail("second direct service call failed") }
       q.close(.b, retire: { _ in XCTFail() }, notify: { _ in })
       XCTAssertFalse(
         second.reply(
-          transaction: 2, channel: q, now: 4, cpu: &cpu, message: empty,
+          transaction: 2, channel: q, now: 4, cpu: &cpu, message: wireReplyMessage(2),
           sender: &pair.dst, receiver: &pair.src, invalidate: { _ in XCTFail() }))
       XCTAssertEqual(second.state, .peerClosed)
       XCTAssertEqual(cpu.running, 2)

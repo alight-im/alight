@@ -112,8 +112,9 @@ public struct TimerCalls<C: TimerCaller>: CallProvider {
       let arm = context.withTimers { process, table, timers, ports, now in
         timers.arm(
           process: process, source: words[0], first: first,
-          period: periodic ? slackOrPeriod : 0, wake: options & 1 != 0,
-          wakeEntitled: wakeEntitled, destination: destination, key: key,
+          period: periodic ? slackOrPeriod : 0, slack: slack,
+          wake: options & 1 != 0, wakeEntitled: wakeEntitled,
+          destination: destination, key: key,
           table: table, at: now, ports: &ports)
       }
       return Self.result(arm)

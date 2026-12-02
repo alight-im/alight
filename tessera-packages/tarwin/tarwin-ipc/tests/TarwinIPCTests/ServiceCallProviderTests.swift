@@ -128,6 +128,9 @@ final class ServiceCallProviderTests: XCTestCase {
       words[index] = value
       XCTAssertEqual(fixture.invokeReceive(&calls, words).code, 1)
     }
+    var misalignedHandles = validReceive
+    misalignedHandles[3] += 1
+    XCTAssertEqual(fixture.invokeReceive(&calls, misalignedHandles).code, 1)
     // Zero-length output buffers perform no access, so a zero address is valid.
     XCTAssertEqual(fixture.invokeReceive(&calls, [44, 0, 0, 0, 0, .max]).code, 25)
     XCTAssertEqual(fixture.receiveArguments, [44, 0, 0, 0, 0, .max])
@@ -143,6 +146,9 @@ final class ServiceCallProviderTests: XCTestCase {
       words[index] = value
       XCTAssertEqual(fixture.invokeReply(&calls, words).code, 1)
     }
+    var misalignedHandles = validReply
+    misalignedHandles[4] += 1
+    XCTAssertEqual(fixture.invokeReply(&calls, misalignedHandles).code, 1)
     XCTAssertTrue(fixture.replyArguments.isEmpty)
 
     fixture.replyOutcome = .replied

@@ -55,14 +55,16 @@ private struct RingTestTransfers: ChannelPageTransfers {
   var next: UInt64 = 1
   var captures: [(UInt64, Int)] = []
   var snapshots: [UInt64: [UInt8]] = [:]
+  var captureFailure: ChannelCaptureResult?
 
-  mutating func captureCopyOnWrite(address: UInt64, byteCount: Int) -> UInt64? {
+  mutating func captureCopyOnWrite(address: UInt64, byteCount: Int) -> ChannelCaptureResult {
     captures.append((address, byteCount))
-    guard let base = UnsafeRawPointer(bitPattern: UInt(address)) else { return nil }
+    if let captureFailure { return captureFailure }
+    guard let base = UnsafeRawPointer(bitPattern: UInt(address)) else { return .invalidUser }
     let token = next
     next += 1
     snapshots[token] = Array(UnsafeRawBufferPointer(start: base, count: byteCount))
-    return token
+    return .captured(token)
   }
   mutating func readCopyOnWrite(
     _ token: UInt64, byteCount: Int, into output: UnsafeMutableRawBufferPointer
@@ -302,6 +304,81 @@ final class RingChannelExecutorTests: XCTestCase {
     XCTAssertTrue(fixture.table.close(endA) { _ in })
     XCTAssertTrue(fixture.table.close(endB) { _ in })
   }
+  func testRingCopyOnWriteUserFaultCompletesInvalidArgument() {
+    let fixture = RingChannelFixture()
+    defer { fixture.finish() }
+    let endA = fixture.install(0)
+    var executor = makeExecutor(fixture)
+    executor.transfers.captureFailure = .invalidUser
+    let write = ChannelMessageSubmission(
+      bytesAddress: fixture.userBase, byteCount: 16 * 1024,
+      handlesAddress: fixture.userBase + 64, handleCount: 0)
+    XCTAssertEqual(
+      executor.writeChannel(process: 1, object: endA, message: write, key: 1, table: &fixture.table, at: 0),
+      .finished(error: 1, result0: 0, result1: 0, aux: 0, detail: 0))
+    XCTAssertEqual(fixture.pair.peek(at: .b), nil)
+    XCTAssertTrue(fixture.table.close(endA) { _ in })
+  }
+
+  /// Section 10.3 makes a fault in the kernel's user-copy path InvalidArgument,
+  /// not OutOfRange. Ring execution has no synchronous return, so the terminal
+  /// completion carries that error and a failed read leaves its message queued.
+  func testRingUserCopyFaultsCompleteInvalidArgument() {
+    let fixture = RingChannelFixture()
+    defer { fixture.finish() }
+    let endA = fixture.install(0)
+    let endB = fixture.install(1)
+    var executor = makeExecutor(fixture)
+    let outside = fixture.userBase + UInt64(fixture.userMemory.count) + 4096
+    let badWrite = ChannelMessageSubmission(
+      bytesAddress: outside, byteCount: 3,
+      handlesAddress: fixture.userBase + 64, handleCount: 0)
+    XCTAssertEqual(
+      executor.writeChannel(process: 1, object: endA, message: badWrite, key: 1, table: &fixture.table, at: 0),
+      .finished(error: 1, result0: 0, result1: 0, aux: 0, detail: 0))
+
+    fixture.writeUserBytes([41], at: 0)
+    let goodWrite = ChannelMessageSubmission(
+      bytesAddress: fixture.userBase, byteCount: 1,
+      handlesAddress: fixture.userBase + 64, handleCount: 0)
+    XCTAssertEqual(
+      executor.writeChannel(process: 1, object: endA, message: goodWrite, key: 2, table: &fixture.table, at: 1),
+      .success(result0: 1, result1: 0))
+    let badRead = ChannelMessageSubmission(
+      bytesAddress: outside, byteCount: 1,
+      handlesAddress: fixture.userBase + 192, handleCount: 0)
+    XCTAssertEqual(
+      executor.readChannel(process: 1, object: endB, message: badRead, key: 3, table: &fixture.table, at: 2),
+      .finished(error: 1, result0: 0, result1: 0, aux: 0, detail: 0))
+    XCTAssertEqual(fixture.pair.peek(at: .b)?.bytes, 1)
+    XCTAssertTrue(fixture.table.close(endA) { _ in })
+    XCTAssertTrue(fixture.table.close(endB) { _ in })
+  }
+
+  /// A payload fault does not rescue the write's handles: Channel.write moves
+  /// a valid transferable list out of the sender even when the write fails,
+  /// while a handle without Transfer still makes the whole write fail before
+  /// anything moves.
+  func testRingWritePayloadFaultConsumesOnlyTransferableHandles() {
+    let fixture = RingChannelFixture()
+    defer { fixture.finish() }
+    let endA = fixture.install(0)
+    let movable = fixture.install(2, rights: TarwinRights.transfer)
+    var executor = makeExecutor(fixture)
+    fixture.writeUserWord(movable, at: 64)
+    let outside = fixture.userBase + UInt64(fixture.userMemory.count) + 4096
+    let write = ChannelMessageSubmission(
+      bytesAddress: outside, byteCount: 3,
+      handlesAddress: fixture.userBase + 64, handleCount: 1)
+    XCTAssertEqual(
+      executor.writeChannel(process: 1, object: endA, message: write, key: 1, table: &fixture.table, at: 0),
+      .finished(error: 1, result0: 0, result1: 0, aux: 0, detail: 0))
+    XCTAssertEqual(executor.events.invalidated, [movable])
+    XCTAssertFalse(fixture.table.close(movable) { _ in })
+    XCTAssertNil(fixture.pair.peek(at: .b))
+    XCTAssertTrue(fixture.table.close(endA) { _ in })
+  }
+
   func testRingExecutorWriteReadCostDoesNotGrowAtScale() {
     func nanoseconds() -> UInt64 {
       var ts = timespec()

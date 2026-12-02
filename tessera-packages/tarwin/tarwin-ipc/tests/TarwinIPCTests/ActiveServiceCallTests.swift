@@ -3,6 +3,12 @@ import TarwinIPCChannels
 import TarwinObject
 import XCTest
 
+#if canImport(Glibc)
+  import Glibc
+#elseif canImport(Darwin)
+  import Darwin
+#endif
+
 private final class ActiveFixture {
   let heads = UnsafeMutablePointer<ObjectHeader>.allocate(capacity: 3)
   let senderCells = UnsafeMutableBufferPointer<HandleCell>.allocate(capacity: 4)
@@ -77,11 +83,6 @@ private final class ActiveFixture {
   var clientArea: ServiceArea { area(0, sender) }
 }
 
-private func emptyMessage() -> ServiceMessage {
-  ServiceMessage(
-    bytes: UnsafeRawBufferPointer(start: nil, count: 0),
-    names: UnsafeBufferPointer<UInt64>(start: nil, count: 0))
-}
 
 private func harness() -> DirectSwitchHarness {
   var cpu = DirectSwitchHarness(now: 0, identity: 1)
@@ -104,9 +105,41 @@ private func makeCall(
   return fixture.pair.directCall(
     service: fixture.service, from: .a, waiting: waiting,
     transaction: transaction, deadline: deadline, now: 1, cpu: &cpu,
-    message: emptyMessage(), replyTo: fixture.clientArea,
+    message: wireRequestMessage(transaction), replyTo: fixture.clientArea,
     sender: &fixture.sender, receiver: &fixture.receiver,
     invalidate: { _ in XCTFail() })
+}
+
+/// Build a harness with independent server/caller pairs. Each direct donation
+/// leaves its caller asleep, exactly as a synchronous IPC caller is blocked
+/// while the server consumes its scheduling context; that lets one test CPU
+/// hold many outstanding donations without merging their scheduler ownership.
+private func multiHarness(pairs: Int) -> DirectSwitchHarness {
+  var cpu = DirectSwitchHarness(now: 0, identity: 1)
+  for index in 0..<pairs {
+    XCTAssertTrue(cpu.create(id: UInt64(1_000 + index), qos: 8))
+    XCTAssertTrue(cpu.create(id: UInt64(5_000 + index), qos: 1))
+  }
+  return cpu
+}
+
+private func makeParkedCall(
+  fixture: ActiveFixture, cpu: inout DirectSwitchHarness,
+  server: UInt64, caller: UInt64, transaction: UInt64, deadline: UInt64
+) -> DirectServiceCall<DirectSwitchHarness>? {
+  guard cpu.wake(server, now: 0), cpu.select(now: 0) == server,
+    let waiting = fixture.pair.waitForRequest(
+      service: fixture.service, into: fixture.serverArea, cpu: &cpu, now: 0),
+    cpu.wake(caller, now: 0), cpu.select(now: 0) == caller
+  else { return nil }
+  let call = fixture.pair.directCall(
+    service: fixture.service, from: .a, waiting: waiting,
+    transaction: transaction, deadline: deadline, now: 1, cpu: &cpu,
+    message: wireRequestMessage(transaction), replyTo: fixture.clientArea,
+    sender: &fixture.sender, receiver: &fixture.receiver,
+    invalidate: { _ in XCTFail() })
+  guard call != nil, cpu.sleepRunning(now: 1) else { return nil }
+  return call
 }
 
 private func install(
@@ -126,6 +159,14 @@ private func install(
   default:
     XCTFail("reservation failed", file: file, line: line)
   }
+}
+
+private func discardReservation(_ reservation: consuming ActiveServiceCallReservation) {}
+
+private func activeNanoseconds() -> UInt64 {
+  var ts = timespec()
+  clock_gettime(CLOCK_MONOTONIC, &ts)
+  return UInt64(ts.tv_sec) &* 1_000_000_000 &+ UInt64(ts.tv_nsec)
 }
 
 final class ActiveServiceCallTests: XCTestCase {
@@ -159,14 +200,14 @@ final class ActiveServiceCallTests: XCTestCase {
     XCTAssertEqual(
       active.reply(
         service: fixture.service, transaction: 21, channel: fixture.pair, now: 2, cpu: &cpu,
-        message: emptyMessage(), sender: &fixture.receiver, receiver: &fixture.sender,
+        message: wireReplyMessage(21), sender: &fixture.receiver, receiver: &fixture.sender,
         invalidate: { _ in XCTFail() }), .replied)
     XCTAssertEqual(active.count, 0)
     XCTAssertEqual(cpu.running, 2)
     XCTAssertEqual(
       active.reply(
         service: fixture.service, transaction: 21, channel: fixture.pair, now: 3, cpu: &cpu,
-        message: emptyMessage(), sender: &fixture.receiver, receiver: &fixture.sender,
+        message: wireReplyMessage(21), sender: &fixture.receiver, receiver: &fixture.sender,
         invalidate: { _ in XCTFail() }), .notFound)
   }
 
@@ -185,7 +226,7 @@ final class ActiveServiceCallTests: XCTestCase {
     XCTAssertEqual(
       active.reply(
         service: fixture.service, transaction: 22, channel: fixture.pair, now: 5, cpu: &cpu,
-        message: emptyMessage(), sender: &fixture.receiver, receiver: &fixture.sender,
+        message: wireReplyMessage(22), sender: &fixture.receiver, receiver: &fixture.sender,
         invalidate: { _ in XCTFail() }), .notFound)
     XCTAssertEqual(fixture.areaSizes[0].bytes, 0)
   }
@@ -235,7 +276,7 @@ final class ActiveServiceCallTests: XCTestCase {
     XCTAssertEqual(
       active.reply(
         service: fixture.service, transaction: 25, channel: fixture.pair, now: 3, cpu: &cpu,
-        message: emptyMessage(), sender: &fixture.receiver, receiver: &fixture.sender,
+        message: wireReplyMessage(25), sender: &fixture.receiver, receiver: &fixture.sender,
         invalidate: { _ in XCTFail() }), .replied)
     XCTAssertEqual(active.count, 0)
   }
@@ -255,7 +296,7 @@ final class ActiveServiceCallTests: XCTestCase {
       XCTAssertEqual(
         active.reply(
           service: fixture.service, transaction: 26, channel: fixture.pair, now: 1, cpu: &cpu,
-          message: emptyMessage(), sender: &fixture.receiver, receiver: &fixture.sender,
+          message: wireReplyMessage(26), sender: &fixture.receiver, receiver: &fixture.sender,
           invalidate: { _ in XCTFail() }), .notFound)
       active.abandon(reservation)
     default: XCTFail("reservation failed")
@@ -269,4 +310,240 @@ final class ActiveServiceCallTests: XCTestCase {
     }
     XCTAssertEqual(active.cancelNextOnPeerClose(endpoint: fixture.service.endpoint, now: 2, cpu: &cpu), .cancelled(transaction: 26))
   }
+
+  /// Reservation duplicate lookup is on the synchronous-call submission path.
+  /// Its cost must stay constant as unrelated transactions occupy the bounded
+  /// table; embedded hash chains, not a scan of the slab, supply that shape.
+  func testReservationLookupCostDoesNotGrowWithUnrelatedCalls() {
+    let fixture = ActiveFixture()
+    let capacity = 256
+    let storage = slots(capacity: capacity)
+    defer { destroy(storage) }
+    var active = ActiveServiceCalls<DirectSwitchHarness>(slots: storage)!
+    var stageTimes: [UInt64] = []
+    let stages = 8
+    let decoysPerStage = capacity / (stages + 1)
+    let iterations = 1000
+    var transaction: UInt64 = 1
+    var failures = 0
+    for _ in 0..<stages {
+      for _ in 0..<decoysPerStage {
+        transaction &+= 1
+        switch active.reserve(service: fixture.service, transaction: transaction) {
+        case .reserved(let reservation): discardReservation(reservation)
+        default: failures &+= 1
+        }
+      }
+      let duplicate = transaction
+      let start = activeNanoseconds()
+      for _ in 0..<iterations {
+        if case .duplicate = active.reserve(service: fixture.service, transaction: duplicate) {
+        } else { failures &+= 1 }
+      }
+      stageTimes.append(activeNanoseconds() - start)
+    }
+    XCTAssertEqual(failures, 0)
+    XCTAssertEqual(stageTimes.count, stages)
+    guard let first = stageTimes.first, let last = stageTimes.last else { return }
+    print("active-service duplicate lookup batch times: \(stageTimes)")
+    XCTAssertLessThanOrEqual(
+      last, first * 3,
+      "lookup cost grew from \(first) to \(last) ns as unrelated reservations occupied the table")
+  }
+
+  /// Deadline order is a heap-order contract, not insertion order. Cancel
+  /// victims in an arbitrary server order as well, so removal is exercised at
+  /// interior heap positions before the remaining calls expire earliest first.
+  func testDeadlineHeapExpiresEarliestAfterArbitraryCancellation() {
+    let fixture = ActiveFixture()
+    let capacity = 48
+    var cpu = multiHarness(pairs: capacity)
+    let storage = slots(capacity: capacity)
+    defer { destroy(storage) }
+    var active = ActiveServiceCalls<DirectSwitchHarness>(slots: storage)!
+    var deadlineByTransaction: [UInt64: UInt64] = [:]
+    var serverByTransaction: [UInt64: UInt64] = [:]
+    for index in 0..<capacity {
+      let transaction = UInt64(1000 + index)
+      let server = UInt64(1_000 + index)
+      let caller = UInt64(5_000 + index)
+      // 37 is coprime with 48, so this is a permutation with no tie order.
+      let deadline = UInt64(100 + (index * 37) % capacity)
+      var call = makeParkedCall(
+        fixture: fixture, cpu: &cpu, server: server, caller: caller,
+        transaction: transaction, deadline: deadline)
+      install(call, into: &active, service: fixture.service, transaction: transaction)
+      call = nil
+      deadlineByTransaction[transaction] = deadline
+      serverByTransaction[transaction] = server
+    }
+    XCTAssertEqual(active.count, capacity)
+    XCTAssertEqual(active.nextDeadline, 100)
+
+    for index in stride(from: 0, to: capacity, by: 3) {
+      let expectedTransaction = UInt64(1000 + index)
+      let server = UInt64(1_000 + index)
+      guard case .cancelled(transaction: let transaction) = active.cancelNextForServer(
+        server, now: 2, cpu: &cpu)
+      else {
+        XCTFail("server cancellation missed transaction \(expectedTransaction)")
+        return
+      }
+      XCTAssertEqual(transaction, expectedTransaction)
+      deadlineByTransaction[transaction] = nil
+      serverByTransaction[transaction] = nil
+      XCTAssertEqual(active.nextDeadline, deadlineByTransaction.values.min())
+    }
+
+    for deadline in deadlineByTransaction.values.sorted() {
+      XCTAssertEqual(active.nextDeadline, deadline)
+      guard case .cancelled(transaction: let transaction) = active.expireNext(
+        now: deadline, cpu: &cpu)
+      else {
+        XCTFail("expiry missed deadline \(deadline)")
+        return
+      }
+      XCTAssertEqual(deadlineByTransaction[transaction], deadline)
+      deadlineByTransaction[transaction] = nil
+      serverByTransaction[transaction] = nil
+    }
+    XCTAssertEqual(active.count, 0)
+    XCTAssertNil(active.nextDeadline)
+  }
+
+  /// Reservations are not heap elements, but low-numbered reservation slots
+  /// still hold heap array metadata once later calls install. Abandoning them
+  /// must preserve that metadata; otherwise the first heap positions would be
+  /// corrupted by exactly the dual-use layout that keeps the table fixed.
+  func testDeadlineHeapMetadataSurvivesReservationSlotReuse() {
+    let fixture = ActiveFixture()
+    var cpu = multiHarness(pairs: 2)
+    let storage = slots(capacity: 4)
+    defer { destroy(storage) }
+    var active = ActiveServiceCalls<DirectSwitchHarness>(slots: storage)!
+    guard case .reserved(let firstReservation) = active.reserve(
+      service: fixture.service, transaction: 90),
+      case .reserved(let secondReservation) = active.reserve(
+        service: fixture.service, transaction: 91)
+    else {
+      XCTFail("two empty slots did not accept reservations")
+      return
+    }
+    for index in 0..<2 {
+      let transaction = UInt64(100 + index)
+      let deadline = UInt64(index == 0 ? 30 : 20)
+      var call = makeParkedCall(
+        fixture: fixture, cpu: &cpu,
+        server: UInt64(1_000 + index), caller: UInt64(5_000 + index),
+        transaction: transaction, deadline: deadline)
+      install(call, into: &active, service: fixture.service, transaction: transaction)
+      call = nil
+    }
+    active.abandon(firstReservation)
+    active.abandon(secondReservation)
+    XCTAssertEqual(active.count, 2)
+    XCTAssertEqual(active.nextDeadline, 20)
+    guard case .cancelled(transaction: 101) = active.expireNext(now: 20, cpu: &cpu) else {
+      XCTFail("the earliest call was not at the heap root after reservation removal")
+      return
+    }
+    XCTAssertEqual(active.nextDeadline, 30)
+    guard case .cancelled(transaction: 100) = active.expireNext(now: 30, cpu: &cpu) else {
+      XCTFail("the remaining call was not preserved after reservation removal")
+      return
+    }
+    XCTAssertEqual(active.count, 0)
+    XCTAssertNil(active.nextDeadline)
+  }
+
+  /// The timer-wheel query must not scan the fixed slab. Measure repeated
+  /// not-yet-due expiry checks as increasingly many live calls occupy the
+  /// table; the embedded heap root answers without visiting those calls.
+  func testUndueDeadlineCheckCostDoesNotGrowWithLiveCalls() {
+    let fixture = ActiveFixture()
+    let capacity = 256
+    let perStage = 64
+    let iterations = 500
+    var cpu = multiHarness(pairs: capacity)
+    let storage = slots(capacity: capacity)
+    defer { destroy(storage) }
+    var active = ActiveServiceCalls<DirectSwitchHarness>(slots: storage)!
+    var stageTimes: [UInt64] = []
+    var failures = 0
+    var transaction: UInt64 = 5000
+    for stage in 0..<(capacity / perStage) {
+      for index in 0..<perStage {
+        transaction &+= 1
+        let pairIndex = stage * perStage + index
+        var call = makeParkedCall(
+          fixture: fixture, cpu: &cpu,
+          server: UInt64(1_000 + pairIndex), caller: UInt64(5_000 + pairIndex),
+          transaction: transaction, deadline: 10_000)
+        install(call, into: &active, service: fixture.service, transaction: transaction)
+        call = nil
+      }
+      var best = UInt64.max
+      for _ in 0..<3 {
+        let start = activeNanoseconds()
+        for _ in 0..<iterations {
+          if active.expireNext(now: 1, cpu: &cpu) != .none { failures &+= 1 }
+        }
+        best = min(best, activeNanoseconds() - start)
+      }
+      stageTimes.append(best)
+    }
+    XCTAssertEqual(failures, 0)
+    XCTAssertEqual(stageTimes.count, capacity / perStage)
+    guard let first = stageTimes.first, let last = stageTimes.last else { return }
+    print("active-service undue deadline batch times: \(stageTimes)")
+    XCTAssertLessThanOrEqual(
+      last, first * 3,
+      "undue deadline check cost grew from \(first) to \(last) ns as live calls occupied the table")
+    while active.expireNext(now: 10_000, cpu: &cpu) != .none {}
+    XCTAssertEqual(active.count, 0)
+  }
+
+  func testTransactionChainsUnlinkAndReuseSlotsExactly() {
+    let fixture = ActiveFixture()
+    let storage = slots(capacity: 8)
+    defer { destroy(storage) }
+    var active = ActiveServiceCalls<DirectSwitchHarness>(slots: storage)!
+    guard case .reserved(let first) = active.reserve(service: fixture.service, transaction: 41),
+      case .reserved(let middle) = active.reserve(service: fixture.service, transaction: 42),
+      case .reserved(let third) = active.reserve(service: fixture.service, transaction: 43),
+      case .reserved(let fourth) = active.reserve(service: fixture.service, transaction: 44)
+    else {
+      XCTFail("four empty slots did not accept reservations")
+      return
+    }
+    active.abandon(middle)
+    XCTAssertEqual(active.count, 3)
+    for transaction in [UInt64(41), 43, 44] {
+      if case .duplicate = active.reserve(service: fixture.service, transaction: transaction) {
+      } else { XCTFail("live transaction \(transaction) was lost while unlinking a chain") }
+    }
+    guard case .reserved(let reused) = active.reserve(service: fixture.service, transaction: 45)
+    else {
+      XCTFail("unlinked slot was not reusable")
+      active.abandon(first)
+      active.abandon(third)
+      active.abandon(fourth)
+      return
+    }
+    XCTAssertEqual(active.count, 4)
+    active.abandon(first)
+    switch active.reserve(service: fixture.service, transaction: 41) {
+    case .duplicate:
+      XCTFail("abandoned transaction remained live")
+    case .reserved(let replacement):
+      active.abandon(replacement)
+    default:
+      XCTFail("abandoned transaction could not be reserved again")
+    }
+    active.abandon(third)
+    active.abandon(fourth)
+    active.abandon(reused)
+    XCTAssertEqual(active.count, 0)
+  }
+
 }

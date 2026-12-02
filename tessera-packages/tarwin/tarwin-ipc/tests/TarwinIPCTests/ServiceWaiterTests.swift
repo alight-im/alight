@@ -86,10 +86,37 @@ private final class WaiterFixture {
   var clientArea: ServiceArea { area(0, sender) }
 }
 
-private func emptyMessage() -> ServiceMessage {
-  ServiceMessage(
-    bytes: UnsafeRawBufferPointer(start: nil, count: 0),
-    names: UnsafeBufferPointer<UInt64>(start: nil, count: 0))
+
+private func activeServiceSlots(
+  _ capacity: Int
+) -> UnsafeMutableBufferPointer<ActiveServiceCallSlot<DirectSwitchHarness>> {
+  let storage = UnsafeMutableBufferPointer<ActiveServiceCallSlot<DirectSwitchHarness>>.allocate(
+    capacity: capacity)
+  for index in storage.indices { (storage.baseAddress! + index).initialize(to: .init()) }
+  return storage
+}
+
+private func destroyActiveServiceSlots(
+  _ storage: UnsafeMutableBufferPointer<ActiveServiceCallSlot<DirectSwitchHarness>>
+) {
+  storage.deinitialize()
+  storage.deallocate()
+}
+
+private func waiterSlots(
+  _ capacity: Int
+) -> UnsafeMutableBufferPointer<ServiceWaiterSlot<DirectSwitchHarness>> {
+  let storage = UnsafeMutableBufferPointer<ServiceWaiterSlot<DirectSwitchHarness>>.allocate(
+    capacity: capacity)
+  storage.initialize(repeating: ServiceWaiterSlot())
+  return storage
+}
+
+private func destroyWaiterSlots(
+  _ storage: UnsafeMutableBufferPointer<ServiceWaiterSlot<DirectSwitchHarness>>
+) {
+  storage.deinitialize()
+  storage.deallocate()
 }
 
 final class ServiceWaiterTests: XCTestCase {
@@ -121,7 +148,7 @@ final class ServiceWaiterTests: XCTestCase {
     XCTAssertTrue(cpu.wake(2, now: 0))
     XCTAssertEqual(cpu.select(now: 0), 2)
 
-    [UInt8](repeating: 21, count: 129).withUnsafeBytes { bytes in
+    [UInt8](repeating: 21, count: 64).withUnsafeBytes { bytes in
       XCTAssertTrue(
         waiters.directCall(
           service: fixture.service, pair: fixture.pair, from: .a,
@@ -137,7 +164,7 @@ final class ServiceWaiterTests: XCTestCase {
     guard var call = waiters.directCall(
       service: fixture.service, pair: fixture.pair, from: .a,
       transaction: 7, deadline: .max, now: 2, cpu: &cpu,
-      message: emptyMessage(), replyTo: fixture.clientArea,
+      message: wireRequestMessage(7), replyTo: fixture.clientArea,
       sender: &fixture.sender, receiver: &fixture.receiver,
       invalidate: { _ in XCTFail() })
     else { return XCTFail("registered waiter was not reused") }
@@ -147,7 +174,7 @@ final class ServiceWaiterTests: XCTestCase {
     XCTAssertEqual(cpu.charging, 2)
     XCTAssertTrue(
       call.reply(
-        transaction: 7, channel: fixture.pair, now: 3, cpu: &cpu, message: emptyMessage(),
+        transaction: 7, channel: fixture.pair, now: 3, cpu: &cpu, message: wireReplyMessage(7),
         sender: &fixture.receiver, receiver: &fixture.sender,
         invalidate: { _ in XCTFail() }))
     XCTAssertEqual(call.state, .replied)
@@ -222,7 +249,7 @@ final class ServiceWaiterTests: XCTestCase {
     guard var call = waiters.directCall(
       service: fixture.service, pair: fixture.pair, from: .a,
       transaction: 11, deadline: 20, now: 1, cpu: &cpu,
-      message: emptyMessage(), replyTo: fixture.clientArea,
+      message: wireRequestMessage(11), replyTo: fixture.clientArea,
       sender: &fixture.sender, receiver: &fixture.receiver,
       invalidate: { _ in XCTFail() })
     else { return XCTFail() }
@@ -230,7 +257,7 @@ final class ServiceWaiterTests: XCTestCase {
     XCTAssertEqual(cpu.charging, 2)
     XCTAssertTrue(
       call.reply(
-        transaction: 11, channel: fixture.pair, now: 2, cpu: &cpu, message: emptyMessage(),
+        transaction: 11, channel: fixture.pair, now: 2, cpu: &cpu, message: wireReplyMessage(11),
         sender: &fixture.receiver, receiver: &fixture.sender,
         invalidate: { _ in XCTFail() }))
     XCTAssertEqual(cpu.running, 2)
@@ -256,7 +283,7 @@ final class ServiceWaiterTests: XCTestCase {
     let submission = waiters.submitCall(
       service: fixture.service, pair: &fixture.pair, from: .a,
       transaction: 12, deadline: .max, now: 1, cpu: &cpu,
-      message: emptyMessage(), replyTo: fixture.clientArea,
+      message: wireRequestMessage(12), replyTo: fixture.clientArea,
       sender: &fixture.sender, receiver: &fixture.receiver,
       invalidate: { _ in XCTFail() }, retire: { _ in XCTFail() }, notify: { _ in })
     switch submission {
@@ -264,7 +291,7 @@ final class ServiceWaiterTests: XCTestCase {
       XCTAssertNil(fixture.pair.peek(at: .b))
       XCTAssertTrue(
         call.reply(
-          transaction: 12, channel: fixture.pair, now: 2, cpu: &cpu, message: emptyMessage(),
+          transaction: 12, channel: fixture.pair, now: 2, cpu: &cpu, message: wireReplyMessage(12),
           sender: &fixture.receiver, receiver: &fixture.sender,
           invalidate: { _ in XCTFail() }))
     default:
@@ -288,16 +315,13 @@ final class ServiceWaiterTests: XCTestCase {
         service: fixture.service, pair: fixture.pair, into: fixture.serverArea, cpu: &cpu, now: 0))
     XCTAssertTrue(cpu.wake(2, now: 0))
     XCTAssertEqual(cpu.select(now: 0), 2)
-    [UInt8](repeating: 44, count: 129).withUnsafeBytes { bytes in
-      let submission = waiters.submitCall(
-        service: fixture.service, pair: &fixture.pair, from: .a,
-        transaction: 13, deadline: .max, now: 1, cpu: &cpu,
-        message: ServiceMessage(
-          bytes: bytes, names: UnsafeBufferPointer<UInt64>(start: nil, count: 0)),
-        replyTo: fixture.clientArea, sender: &fixture.sender, receiver: &fixture.receiver,
-        invalidate: { _ in XCTFail() }, retire: { _ in XCTFail() }, notify: { _ in })
-      if case .queued = submission {} else { XCTFail("oversized message was not queued") }
-    }
+    let submission = waiters.submitCall(
+      service: fixture.service, pair: &fixture.pair, from: .a,
+      transaction: 13, deadline: .max, now: 1, cpu: &cpu,
+      message: wireRequestMessage(13, byteCount: 129),
+      replyTo: fixture.clientArea, sender: &fixture.sender, receiver: &fixture.receiver,
+      invalidate: { _ in XCTFail() }, retire: { _ in XCTFail() }, notify: { _ in })
+    if case .queued = submission {} else { XCTFail("oversized message was not queued") }
     XCTAssertEqual(waiters.count, 0)
     XCTAssertEqual(fixture.areaSizes[1].bytes, 0)
     XCTAssertEqual(fixture.pair.peek(at: .b)?.bytes, 129)
@@ -323,7 +347,7 @@ final class ServiceWaiterTests: XCTestCase {
     let expired = waiters.submitCall(
       service: fixture.service, pair: &fixture.pair, from: .a,
       transaction: 14, deadline: 1, now: 1, cpu: &cpu,
-      message: emptyMessage(), replyTo: fixture.clientArea,
+      message: wireRequestMessage(14), replyTo: fixture.clientArea,
       sender: &fixture.sender, receiver: &fixture.receiver,
       invalidate: { _ in XCTFail() }, retire: { _ in XCTFail() }, notify: { _ in })
     if case .expired = expired {} else { XCTFail("expired call was submitted") }
@@ -435,7 +459,7 @@ final class ServiceWaiterTests: XCTestCase {
     guard var call = waiters.directCall(
       service: first.service, pair: first.pair, from: .a,
       transaction: 21, deadline: .max, now: 2, cpu: &cpu,
-      message: emptyMessage(), replyTo: first.clientArea,
+      message: wireRequestMessage(21), replyTo: first.clientArea,
       sender: &first.sender, receiver: &first.receiver,
       invalidate: { _ in XCTFail() })
     else { return XCTFail("the first service was not found independently") }
@@ -445,7 +469,7 @@ final class ServiceWaiterTests: XCTestCase {
     XCTAssertTrue(waiters.waiting(for: second.service))
     XCTAssertTrue(
       call.reply(
-        transaction: 21, channel: first.pair, now: 3, cpu: &cpu, message: emptyMessage(),
+        transaction: 21, channel: first.pair, now: 3, cpu: &cpu, message: wireReplyMessage(21),
         sender: &first.receiver, receiver: &first.sender,
         invalidate: { _ in XCTFail() }))
 
@@ -530,4 +554,150 @@ final class ServiceWaiterTests: XCTestCase {
     XCTAssertTrue(waiters.waiting(for: services[0]))
     XCTAssertFalse(waiters.waiting(for: services[1]))
   }
+
+  /// The table-owned submission path makes the IP-008 reservation impossible
+  /// to lose: a successful direct switch is installed before user code can
+  /// observe the token, and its reply still consumes exactly once.
+  func testTrackedSubmitInstallsDirectDonation() {
+    let fixture = WaiterFixture()
+    var cpu = cpuWithServerAndClient()
+    let waiterStorage = waiterSlots(1)
+    defer { destroyWaiterSlots(waiterStorage) }
+    var waiters = ServiceWaiters<DirectSwitchHarness>(slots: waiterStorage)!
+    let activeStorage = activeServiceSlots(1)
+    defer { destroyActiveServiceSlots(activeStorage) }
+    var active = ActiveServiceCalls<DirectSwitchHarness>(slots: activeStorage)!
+    XCTAssertTrue(
+      waiters.receive(
+        service: fixture.service, pair: fixture.pair, into: fixture.serverArea,
+        cpu: &cpu, now: 0))
+    XCTAssertTrue(cpu.wake(2, now: 0))
+    XCTAssertEqual(cpu.select(now: 0), 2)
+    XCTAssertEqual(
+      active.submitTracked(
+        service: fixture.service, pair: &fixture.pair, from: .a,
+        transaction: 31, deadline: .max, now: 1, cpu: &cpu,
+        waiters: &waiters, message: wireRequestMessage(31), replyTo: fixture.clientArea,
+        sender: &fixture.sender, receiver: &fixture.receiver,
+        invalidate: { _ in XCTFail() }, retire: { _ in XCTFail() }, notify: { _ in }),
+      .direct)
+    XCTAssertEqual(active.count, 1)
+    XCTAssertNil(fixture.pair.peek(at: .b))
+    XCTAssertTrue(active.contains(service: fixture.service, transaction: 31))
+    XCTAssertEqual(cpu.running, 1)
+    XCTAssertEqual(cpu.charging, 2)
+    XCTAssertEqual(
+      active.reply(
+        service: fixture.service, transaction: 31, channel: fixture.pair,
+        now: 2, cpu: &cpu, message: wireReplyMessage(31),
+        sender: &fixture.receiver, receiver: &fixture.sender,
+        invalidate: { _ in XCTFail() }), .replied)
+    XCTAssertEqual(active.count, 0)
+    XCTAssertEqual(cpu.running, 2)
+  }
+
+  /// A message too large for the register/per-thread path belongs to the
+  /// channel FIFO. Its reservation is abandoned rather than making an
+  /// unmatched synchronous reply invisible to the ordinary response path.
+  func testTrackedSubmitFallbackAbandonsReservation() {
+    let fixture = WaiterFixture()
+    var cpu = cpuWithServerAndClient()
+    let waiterStorage = waiterSlots(1)
+    defer { destroyWaiterSlots(waiterStorage) }
+    var waiters = ServiceWaiters<DirectSwitchHarness>(slots: waiterStorage)!
+    let activeStorage = activeServiceSlots(1)
+    defer { destroyActiveServiceSlots(activeStorage) }
+    var active = ActiveServiceCalls<DirectSwitchHarness>(slots: activeStorage)!
+    XCTAssertTrue(
+      waiters.receive(
+        service: fixture.service, pair: fixture.pair, into: fixture.serverArea,
+        cpu: &cpu, now: 0))
+    XCTAssertTrue(cpu.wake(2, now: 0))
+    XCTAssertEqual(cpu.select(now: 0), 2)
+    XCTAssertEqual(
+      active.submitTracked(
+        service: fixture.service, pair: &fixture.pair, from: .a,
+        transaction: 32, deadline: .max, now: 1, cpu: &cpu,
+        waiters: &waiters,
+        message: wireRequestMessage(32, byteCount: 129),
+        replyTo: fixture.clientArea,
+        sender: &fixture.sender, receiver: &fixture.receiver,
+        invalidate: { _ in XCTFail() }, retire: { _ in XCTFail() }, notify: { _ in }),
+      .queued)
+    XCTAssertEqual(active.count, 0)
+    XCTAssertEqual(waiters.count, 0)
+    XCTAssertEqual(fixture.pair.peek(at: .b)?.bytes, 129)
+    switch active.reserve(service: fixture.service, transaction: 32) {
+    case .reserved(let reservation): active.abandon(reservation)
+    default: XCTFail("a queued fallback retained its reservation")
+    }
+  }
+
+  /// Validation failure and capacity/duplicate rejection happen before a
+  /// donation exists. Neither may consume the waiter, enqueue a request, or
+  /// leak an active-table slot.
+  func testTrackedSubmitRejectionAndFailureConsumeNoSlot() {
+    let fixture = WaiterFixture()
+    var cpu = cpuWithServerAndClient()
+    let waiterStorage = waiterSlots(1)
+    defer { destroyWaiterSlots(waiterStorage) }
+    var waiters = ServiceWaiters<DirectSwitchHarness>(slots: waiterStorage)!
+    let activeStorage = activeServiceSlots(1)
+    defer { destroyActiveServiceSlots(activeStorage) }
+    var active = ActiveServiceCalls<DirectSwitchHarness>(slots: activeStorage)!
+    XCTAssertTrue(
+      waiters.receive(
+        service: fixture.service, pair: fixture.pair, into: fixture.serverArea,
+        cpu: &cpu, now: 0))
+    XCTAssertTrue(cpu.wake(2, now: 0))
+    XCTAssertEqual(cpu.select(now: 0), 2)
+    [UInt64(99)].withUnsafeBufferPointer { names in
+      XCTAssertEqual(
+        active.submitTracked(
+          service: fixture.service, pair: &fixture.pair, from: .a,
+          transaction: 33, deadline: .max, now: 1, cpu: &cpu,
+          waiters: &waiters,
+          message: ServiceMessage(
+            bytes: UnsafeRawBufferPointer(start: nil, count: 0), names: names),
+          replyTo: fixture.clientArea,
+          sender: &fixture.sender, receiver: &fixture.receiver,
+          invalidate: { _ in }, retire: { _ in XCTFail() }, notify: { _ in }),
+        .failed(.invalidHandle))
+    }
+    XCTAssertEqual(active.count, 0)
+    XCTAssertEqual(waiters.count, 1)
+    XCTAssertNil(fixture.pair.peek(at: .b))
+
+    XCTAssertEqual(
+      active.submitTracked(
+        service: fixture.service, pair: &fixture.pair, from: .a,
+        transaction: 34, deadline: .max, now: 2, cpu: &cpu,
+        waiters: &waiters, message: wireRequestMessage(34), replyTo: fixture.clientArea,
+        sender: &fixture.sender, receiver: &fixture.receiver,
+        invalidate: { _ in XCTFail() }, retire: { _ in XCTFail() }, notify: { _ in }),
+      .direct)
+    XCTAssertEqual(active.count, 1)
+    XCTAssertEqual(
+      active.submitTracked(
+        service: fixture.service, pair: &fixture.pair, from: .a,
+        transaction: 34, deadline: .max, now: 3, cpu: &cpu,
+        waiters: &waiters, message: wireRequestMessage(34), replyTo: fixture.clientArea,
+        sender: &fixture.sender, receiver: &fixture.receiver,
+        invalidate: { _ in XCTFail() }, retire: { _ in XCTFail() }, notify: { _ in }),
+      .duplicate)
+    XCTAssertEqual(
+      active.submitTracked(
+        service: fixture.service, pair: &fixture.pair, from: .a,
+        transaction: 35, deadline: .max, now: 4, cpu: &cpu,
+        waiters: &waiters, message: wireRequestMessage(35), replyTo: fixture.clientArea,
+        sender: &fixture.sender, receiver: &fixture.receiver,
+        invalidate: { _ in XCTFail() }, retire: { _ in XCTFail() }, notify: { _ in }),
+      .noSpace)
+    XCTAssertEqual(active.count, 1)
+    XCTAssertNil(fixture.pair.peek(at: .b))
+    XCTAssertEqual(
+      active.cancelNextForServer(1, now: 5, cpu: &cpu), .cancelled(transaction: 34))
+    XCTAssertEqual(active.count, 0)
+  }
+
 }

@@ -2,14 +2,184 @@
 """External XTS-AES-256 references and a spec-reading image checker for TRFS v1.
 
 crypt/nist use implementations that share no code with TRFS: pyca/cryptography
-(its bundled OpenSSL) and Apple's LibreSSL /usr/bin/openssl. `check` is a second
-reading of TRFS.md, not an external reference; it only confirms the decrypted
-image layout and SHA-256 rules with Python's hashlib.
+(its bundled OpenSSL) and the dependency-free Python AES-256/XTS implementation
+below. `check` is a second reading of TRFS.md, not an external reference; it
+only confirms the decrypted image layout and SHA-256 rules with Python's
+hashlib. The Python implementation is generated arithmetically from FIPS 197
+and is intentionally separate from both TRFS's Swift cipher and OpenSSL.
 """
-import argparse, hashlib, json, subprocess, sys
+import argparse, hashlib, json, sys
 
 SECTOR = 4096
-LIBRESSL = "/usr/bin/openssl"
+
+
+# Dependency-free AES-256. The state is FIPS 197 column-major bytes. Tables
+# are generated, not copied: the S-box is inversion in GF(2^8) modulo the
+# Rijndael polynomial followed by the FIPS affine transform.
+def _xtime(x):
+    x <<= 1
+    if x & 0x100:
+        x ^= 0x11b
+    return x & 0xff
+
+
+def _gmul(a, b):
+    r = 0
+    while b:
+        if b & 1:
+            r ^= a
+        a = _xtime(a)
+        b >>= 1
+    return r
+
+
+def _gpow(a, e):
+    r = 1
+    while e:
+        if e & 1:
+            r = _gmul(r, a)
+        a = _gmul(a, a)
+        e >>= 1
+    return r
+
+
+def _rotl8(x, n):
+    return ((x << n) | (x >> (8 - n))) & 0xff
+
+
+def _make_sboxes():
+    sbox = []
+    for x in range(256):
+        inv = 0 if x == 0 else _gpow(x, 254)
+        sbox.append(0x63 ^ inv ^ _rotl8(inv, 1) ^ _rotl8(inv, 2) ^
+                    _rotl8(inv, 3) ^ _rotl8(inv, 4))
+    inverse = [0] * 256
+    for i, v in enumerate(sbox):
+        inverse[v] = i
+    return sbox, inverse
+
+
+_SBOX, _INV_SBOX = _make_sboxes()
+
+
+def _subword(w):
+    return ((_SBOX[(w >> 24) & 0xff] << 24) | (_SBOX[(w >> 16) & 0xff] << 16) |
+            (_SBOX[(w >> 8) & 0xff] << 8) | _SBOX[w & 0xff])
+
+
+def _rotword(w):
+    return ((w << 8) | (w >> 24)) & 0xffff_ffff
+
+
+class _Aes256:
+    def __init__(self, key):
+        if len(key) != 32:
+            raise ValueError("AES-256 key length")
+        words = [int.from_bytes(key[4 * i:4 * i + 4], "big") for i in range(8)]
+        rcon = 1
+        for i in range(8, 60):
+            t = words[i - 1]
+            if i % 8 == 0:
+                t = _subword(_rotword(t)) ^ (rcon << 24)
+                rcon = _xtime(rcon)
+            elif i % 8 == 4:
+                t = _subword(t)
+            words.append((words[i - 8] ^ t) & 0xffff_ffff)
+        self.words = words
+
+    def _add_round_key(self, state, round_number):
+        for column in range(4):
+            word = self.words[4 * round_number + column]
+            for row in range(4):
+                state[4 * column + row] ^= (word >> (24 - 8 * row)) & 0xff
+
+    @staticmethod
+    def _shift_rows(s):
+        s[1], s[5], s[9], s[13] = s[5], s[9], s[13], s[1]
+        s[2], s[6], s[10], s[14] = s[10], s[14], s[2], s[6]
+        s[3], s[7], s[11], s[15] = s[15], s[3], s[7], s[11]
+
+    @staticmethod
+    def _inv_shift_rows(s):
+        s[1], s[5], s[9], s[13] = s[13], s[1], s[5], s[9]
+        s[2], s[6], s[10], s[14] = s[10], s[14], s[2], s[6]
+        s[3], s[7], s[11], s[15] = s[7], s[11], s[15], s[3]
+
+    @staticmethod
+    def _mix_columns(s):
+        for c in range(4):
+            i = 4 * c
+            a0, a1, a2, a3 = s[i:i + 4]
+            s[i] = _gmul(a0, 2) ^ _gmul(a1, 3) ^ a2 ^ a3
+            s[i + 1] = a0 ^ _gmul(a1, 2) ^ _gmul(a2, 3) ^ a3
+            s[i + 2] = a0 ^ a1 ^ _gmul(a2, 2) ^ _gmul(a3, 3)
+            s[i + 3] = _gmul(a0, 3) ^ a1 ^ a2 ^ _gmul(a3, 2)
+
+    @staticmethod
+    def _inv_mix_columns(s):
+        for c in range(4):
+            i = 4 * c
+            a0, a1, a2, a3 = s[i:i + 4]
+            s[i] = _gmul(a0, 14) ^ _gmul(a1, 11) ^ _gmul(a2, 13) ^ _gmul(a3, 9)
+            s[i + 1] = _gmul(a0, 9) ^ _gmul(a1, 14) ^ _gmul(a2, 11) ^ _gmul(a3, 13)
+            s[i + 2] = _gmul(a0, 13) ^ _gmul(a1, 9) ^ _gmul(a2, 14) ^ _gmul(a3, 11)
+            s[i + 3] = _gmul(a0, 11) ^ _gmul(a1, 13) ^ _gmul(a2, 9) ^ _gmul(a3, 14)
+
+    def encrypt(self, block):
+        if len(block) != 16:
+            raise ValueError("AES block length")
+        s = list(block)
+        self._add_round_key(s, 0)
+        for round_number in range(1, 14):
+            s[:] = [_SBOX[x] for x in s]
+            self._shift_rows(s)
+            self._mix_columns(s)
+            self._add_round_key(s, round_number)
+        s[:] = [_SBOX[x] for x in s]
+        self._shift_rows(s)
+        self._add_round_key(s, 14)
+        return bytes(s)
+
+    def decrypt(self, block):
+        if len(block) != 16:
+            raise ValueError("AES block length")
+        s = list(block)
+        self._add_round_key(s, 14)
+        for round_number in range(13, 0, -1):
+            self._inv_shift_rows(s)
+            s[:] = [_INV_SBOX[x] for x in s]
+            self._add_round_key(s, round_number)
+            self._inv_mix_columns(s)
+        self._inv_shift_rows(s)
+        s[:] = [_INV_SBOX[x] for x in s]
+        self._add_round_key(s, 0)
+        return bytes(s)
+
+
+def _xts_multiply(tweak):
+    # IEEE 1619 multiplication by alpha in GF(2^128), with the data unit's
+    # little-endian byte order and reduction polynomial x^128+x^7+x^2+x+1.
+    value = int.from_bytes(tweak, "little")
+    carry = value >> 127
+    value = (value << 1) & ((1 << 128) - 1)
+    if carry:
+        value ^= 0x87
+    return value.to_bytes(16, "little")
+
+
+def _python_xts(key, tweak, data, decrypt):
+    if len(key) != 64 or len(tweak) != 16 or len(data) % 16:
+        raise SystemExit("python XTS accepts a 64-byte key, 16-byte tweak and whole AES blocks")
+    data_cipher = _Aes256(key[:32])
+    tweak_cipher = _Aes256(key[32:])
+    t = tweak_cipher.encrypt(tweak)
+    out = bytearray()
+    for offset in range(0, len(data), 16):
+        block = bytes(a ^ b for a, b in zip(data[offset:offset + 16], t))
+        block = data_cipher.decrypt(block) if decrypt else data_cipher.encrypt(block)
+        out += bytes(a ^ b for a, b in zip(block, t))
+        t = _xts_multiply(t)
+    return bytes(out)
 
 
 def tweak_bytes(index, mode):
@@ -28,29 +198,22 @@ def xts(impl, key, tweak, data, decrypt):
         c = Cipher(algorithms.AES(key), modes.XTS(tweak))
         op = c.decryptor() if decrypt else c.encryptor()
         return op.update(data) + op.finalize()
-    if impl == "libressl":
-        r = subprocess.run(
-            [LIBRESSL, "enc", "-aes-256-xts", "-d" if decrypt else "-e", "-nopad",
-             "-K", key.hex(), "-iv", tweak.hex()],
-            input=data, capture_output=True, check=True)
-        return r.stdout
+    if impl == "python":
+        return _python_xts(key, tweak, data, decrypt)
     raise SystemExit("bad impl")
 
 
 def versions():
     import cryptography
     from cryptography.hazmat.backends.openssl import backend
-    libre = subprocess.run([LIBRESSL, "version"], capture_output=True, text=True).stdout.strip()
     return {"pyca_cryptography": cryptography.__version__,
             "pyca_openssl": backend.openssl_version_text(),
-            "libressl": libre, "python": sys.version.split()[0]}
+            "reference_python": "arithmetically generated FIPS-197 AES-256",
+            "python": sys.version.split()[0]}
 
 
 def cmd_version(a):
-    v = versions()
-    if not v["libressl"].startswith("LibreSSL"):
-        raise SystemExit("LibreSSL /usr/bin/openssl not found")
-    print(json.dumps(v))
+    print(json.dumps(versions()))
 
 
 def cmd_crypt(a):
@@ -82,7 +245,7 @@ def parse_rsp(path):
 
 def cmd_nist(a):
     result = {}
-    for impl in ("pyca", "libressl"):
+    for impl in ("pyca", "python"):
         ok = skipped = 0
         for c in parse_rsp(a.rsp):
             bits = int(c["DataUnitLen"])
@@ -189,7 +352,7 @@ p = argparse.ArgumentParser()
 sub = p.add_subparsers(required=True)
 s = sub.add_parser("version"); s.set_defaults(f=cmd_version)
 s = sub.add_parser("crypt"); s.set_defaults(f=cmd_crypt)
-s.add_argument("--impl", required=True, choices=["pyca", "libressl"])
+s.add_argument("--impl", required=True, choices=["pyca", "python"])
 s.add_argument("--mode", required=True, choices=["enc", "dec"])
 s.add_argument("--tweak", default="le", choices=["le", "be", "plus1"])
 s.add_argument("--key", required=True); s.add_argument("--input", required=True)

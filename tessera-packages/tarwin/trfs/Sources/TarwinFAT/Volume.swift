@@ -40,6 +40,7 @@ private func canonical(_ bytes: [UInt8]) throws -> String {
 public struct FatVolume<M: FatMedia>: ReadOnlyVolume {
   public static var maxNameBytes: UInt32 { 12 }
   public let root: UInt64 = 1
+  public let geometry: ReadOnlyVolumeGeometry
   private let media: M, clusterBytes: Int, dataStart: Int, nodes: [FatNode],
     children: [UInt64: [String: UInt64]]
   private let order: [UInt64: [UInt64]]
@@ -162,7 +163,14 @@ public struct FatVolume<M: FatMedia>: ReadOnlyVolume {
         }
       }
     }
+    var freeClusters = 0
+    for cluster in 2..<(clusters + 2) where entry(cluster) == 0 { freeClusters += 1 }
+    guard let geometry = ReadOnlyVolumeGeometry(
+      blockBytes: UInt64(cb), totalBlocks: UInt64(clusters), freeBlocks: UInt64(freeClusters),
+      totalNodes: UInt64(index.count))
+    else { throw FatError.invalidMedia }
     self.media = media
+    self.geometry = geometry
     self.clusterBytes = cb
     self.dataStart = data
     self.nodes = index

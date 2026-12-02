@@ -19,6 +19,11 @@ public struct SignalRegistry: ~Copyable {
   public struct Entry {
     public var koid: UInt64 = 0
     public var live = false
+    /// Bucket heads live in every slot, including free ones; the prev/next
+    /// chains link only live object entries. This keeps lookup and reuse
+    /// allocation-free without scanning unrelated registry capacity.
+    var bucketHead = -1, hashPrev = -1, hashNext = -1
+    var freeNext = -1
     public init() {}
   }
 
@@ -27,6 +32,7 @@ public struct SignalRegistry: ~Copyable {
   /// while entries[i].live. Deinitialized by release, never copied.
   private let observers: UnsafeMutableBufferPointer<SignalObservers>
   private let slotStorage: UnsafeMutableBufferPointer<ObserverSlot>
+  private var freeHead = -1
   public private(set) var count = 0
 
   /// Fixed slab: capacity objects, each with observerSlotsPerObject wait
@@ -45,11 +51,50 @@ public struct SignalRegistry: ~Copyable {
     self.entries = index
     self.observers = storage
     slotStorage = entries
-    for i in index.indices { index[i] = Entry() }
+    for i in index.indices {
+      index[i] = Entry()
+      index[i].freeNext = i + 1 == index.count ? -1 : i + 1
+    }
+    freeHead = index.isEmpty ? -1 : 0
+  }
+
+  /// Split-mix boot-unique object identifiers before reducing them modulo the
+  /// fixed slab count. Exact stored KOIDs remain authoritative after bucketing.
+  private func bucket(_ koid: UInt64) -> Int {
+    var x = koid &+ 0x9e37_79b9_7f4a_7c15
+    x = (x ^ (x >> 30)) &* 0xbf58_476d_1ce4_e5b9
+    x = (x ^ (x >> 27)) &* 0x94d0_49bb_1331_11eb
+    x ^= x >> 31
+    return Int(x % UInt64(entries.count))
+  }
+
+  private mutating func linkEntry(_ index: Int, koid: UInt64) {
+    let home = bucket(koid)
+    entries[index].hashPrev = -1
+    entries[index].hashNext = entries[home].bucketHead
+    if entries[index].hashNext >= 0 {
+      entries[entries[index].hashNext].hashPrev = index
+    }
+    entries[home].bucketHead = index
+  }
+
+  private mutating func unlinkEntry(_ index: Int, koid: UInt64) {
+    let home = bucket(koid)
+    let previous = entries[index].hashPrev
+    let next = entries[index].hashNext
+    if previous >= 0 { entries[previous].hashNext = next }
+    else { entries[home].bucketHead = next }
+    if next >= 0 { entries[next].hashPrev = previous }
+    entries[index].hashPrev = -1
+    entries[index].hashNext = -1
   }
 
   private func slot(for koid: UInt64) -> Int? {
-    for i in entries.indices where entries[i].live && entries[i].koid == koid { return i }
+    var index = entries[bucket(koid)].bucketHead
+    while index >= 0 {
+      if entries[index].live && entries[index].koid == koid { return index }
+      index = entries[index].hashNext
+    }
     return nil
   }
 
@@ -70,9 +115,13 @@ public struct SignalRegistry: ~Copyable {
     if let existing = slot(for: object.pointee.koid) {
       return observers.baseAddress! + existing
     }
-    guard let i = entries.indices.first(where: { !entries[$0].live }) else { return nil }
+    let i = freeHead
+    guard i >= 0 else { return nil }
+    freeHead = entries[i].freeNext
+    entries[i].freeNext = -1
     entries[i].koid = object.pointee.koid
     entries[i].live = true
+    linkEntry(i, koid: object.pointee.koid)
     let base = i * Self.observerSlotsPerObject
     let storage = UnsafeMutableBufferPointer(
       rebasing: slotStorage[base..<base + Self.observerSlotsPerObject])
@@ -137,7 +186,12 @@ public struct SignalRegistry: ~Copyable {
 
   private mutating func release(_ i: Int) {
     (observers.baseAddress! + i).deinitialize(count: 1)
+    unlinkEntry(i, koid: entries[i].koid)
+    let bucketHead = entries[i].bucketHead
     entries[i] = Entry()
+    entries[i].bucketHead = bucketHead
+    entries[i].freeNext = freeHead
+    freeHead = i
     count -= 1
   }
 

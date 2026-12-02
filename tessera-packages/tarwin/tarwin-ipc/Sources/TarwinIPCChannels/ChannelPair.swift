@@ -1,4 +1,5 @@
 import TarwinABI
+import TarwinIPC
 import TarwinObject
 
 public enum ChannelEnd { case a, b }
@@ -98,8 +99,9 @@ public struct ChannelPair: ~Copyable {
     receiver: inout HandleTable, invalidate: (UInt64) -> Void
   ) -> DirectServiceCall<CPU>? {
     guard service.bound(to: self), service.end != end,
-      transaction != 0, deadline == .max || now < deadline, sender.owns(area.table),
-      !receiver.owns(area.table), directWaitingOpen(at: service.end),
+      transaction != 0, deadline == .max || now < deadline,
+      serviceRequestTransactionValid(message.bytes, transaction: transaction),
+      sender.owns(area.table), !receiver.owns(area.table), directWaitingOpen(at: service.end),
       let loan = cpu.call(
         service.service, waiting: waiting.wait, now: now,
         deliver: {
@@ -120,8 +122,9 @@ public struct ChannelPair: ~Copyable {
     message: ServiceMessage, replyTo area: ServiceArea, sender: inout HandleTable,
     receiver: inout HandleTable, invalidate: (UInt64) -> Void
   ) -> DirectServiceCall<CPU>? {
-    guard transaction != 0, deadline == .max || now < deadline, sender.owns(area.table),
-      !receiver.owns(area.table),
+    guard transaction != 0, deadline == .max || now < deadline,
+      serviceRequestTransactionValid(message.bytes, transaction: transaction),
+      sender.owns(area.table), !receiver.owns(area.table),
       let endpoint = waitingEndpoint(at: end == .a ? .b : .a),
       let loan = cpu.call(
         endpoint, waiting: waiting.wait, now: now,

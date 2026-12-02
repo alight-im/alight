@@ -113,7 +113,7 @@ final class DirectSwitchBenchmarkTests: XCTestCase {
   func testRoundTripCostDoesNotGrowAtScale() {
     let ids = KoidSource()
     let fixture = BenchFixture(ids: ids)
-    let unrelatedCount = 12
+    let unrelatedCount = 48
     var unrelated: [BenchFixture] = []
     for _ in 0..<unrelatedCount { unrelated.append(BenchFixture(ids: ids)) }
     var cpu = BootstrapCPU(now: 0, identity: 1)
@@ -130,6 +130,14 @@ final class DirectSwitchBenchmarkTests: XCTestCase {
       storage.deallocate()
     }
     var waiters = ServiceWaiters<BootstrapCPU>(slots: storage)!
+    let activeStorage = UnsafeMutableBufferPointer<ActiveServiceCallSlot<BootstrapCPU>>.allocate(
+      capacity: 1)
+    activeStorage.baseAddress!.initialize(to: ActiveServiceCallSlot())
+    defer {
+      activeStorage.deinitialize()
+      activeStorage.deallocate()
+    }
+    var active = ActiveServiceCalls<BootstrapCPU>(slots: activeStorage)!
 
     // Keep unrelated services parked in lower slots for the whole benchmark.
     // The measured service is registered after them, so lookup cannot be a
@@ -156,10 +164,12 @@ final class DirectSwitchBenchmarkTests: XCTestCase {
 
     request.withUnsafeBytes { requestBytes in
       response.withUnsafeBytes { responseBytes in
+        let wireCall = wireRequestMessage(1, byteCount: 64, fill: 0x5a)
+        let wireReply = wireReplyMessage(1, byteCount: 64, fill: 0xa5)
         let call = ServiceMessage(
-          bytes: requestBytes, names: UnsafeBufferPointer<UInt64>(start: nil, count: 0))
+          bytes: wireCall.bytes, names: UnsafeBufferPointer<UInt64>(start: nil, count: 0))
         let reply = ServiceMessage(
-          bytes: responseBytes, names: UnsafeBufferPointer<UInt64>(start: nil, count: 0))
+          bytes: wireReply.bytes, names: UnsafeBufferPointer<UInt64>(start: nil, count: 0))
         // Assertions live outside the timed loop: each XCTest check costs
         // far more than the state machine being measured.
         var start = Self.nanoseconds()
@@ -179,22 +189,22 @@ final class DirectSwitchBenchmarkTests: XCTestCase {
           now &+= 1
           if cpu.select(now: now, yield: true) != 2 { failures &+= 1 }
           now &+= 1
-          guard
-            var active = waiters.directCall(
-              service: fixture.service, pair: fixture.pair, from: .a,
-              transaction: 1, deadline: .max, now: now, cpu: &cpu,
-              message: call, replyTo: fixture.clientArea,
-              sender: &fixture.sender, receiver: &fixture.receiver,
-              invalidate: { _ in })
-          else {
-            XCTFail("direct call failed")
-            return
-          }
+          // Measure the composition edge a kernel syscall uses, not a loose
+          // donation token: reservation, direct switch and installation are
+          // one table-owned operation.
+          if active.submitTracked(
+            service: fixture.service, pair: &fixture.pair, from: .a,
+            transaction: 1, deadline: .max, now: now, cpu: &cpu,
+            waiters: &waiters, message: call, replyTo: fixture.clientArea,
+            sender: &fixture.sender, receiver: &fixture.receiver,
+            invalidate: { _ in }, retire: { _ in }, notify: { _ in }) != .direct
+          { failures &+= 1 }
           now &+= 1
-          if !active.reply(
-            transaction: 1, channel: fixture.pair, now: now, cpu: &cpu, message: reply,
+          if active.reply(
+            service: fixture.service, transaction: 1, channel: fixture.pair,
+            now: now, cpu: &cpu, message: reply,
             sender: &fixture.receiver, receiver: &fixture.sender,
-            invalidate: { _ in })
+            invalidate: { _ in }) != .replied
           { failures &+= 1 }
           if (iteration + 1) % batch == 0 {
             let end = Self.nanoseconds()

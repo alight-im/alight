@@ -111,9 +111,11 @@ final class RingExecutionTests: XCTestCase {
     }
 
     ringCapture(record) { work, queue, table in
-      work.backend.signalResult = SignalRingArmResult(status: .armed, wake: 1)
+      work.backend.signalResult = SignalRingArmResult(status: .armed, wake: 3)
       XCTAssertTrue(work.capture(process: 7, port: 99, record: record, table: &table, at: 100, queue: &queue))
-      XCTAssertEqual(work.backend.wakes, [99])
+      // Three ordered completions becoming visible wake three members of the
+      // port work pool, even though one backend callback produced the edge.
+      XCTAssertEqual(work.backend.wakes, [99, 99, 99])
     }
   }
 

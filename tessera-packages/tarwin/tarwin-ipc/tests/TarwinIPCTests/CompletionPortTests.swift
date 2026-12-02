@@ -158,6 +158,18 @@ final class CompletionPortTests: XCTestCase {
       XCTAssertEqual(port.take()?.error, 26)
       XCTAssertEqual(port.finish(e, at: 5) { PortPacket() }, 1)
       XCTAssertEqual(port.take()?.error, 0)
+
+      // A backend destruction acknowledgement can arrive without a preceding
+      // Port.cancel. It must leave the cancellation index exactly as if the
+      // operation had been explicitly cancelled, even across slot reuse.
+      let x = port.reserve(object: 30, key: 6, kind: 1, owner: ownerA)!
+      let y = port.reserve(object: 31, key: 6, kind: 1, owner: ownerA)!
+      XCTAssertEqual(port.finishCancellation(x, at: 6, destroying: true), 1)
+      XCTAssertEqual(port.take()?.error, 26)
+      let z = port.reserve(object: 32, key: 6, kind: 1, owner: ownerA)!
+      scheduled.removeAll()
+      XCTAssertEqual(port.cancel(key: 6) { scheduled.append($0) }, 2)
+      XCTAssertEqual(scheduled, [y, z])
     }
   }
 

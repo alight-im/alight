@@ -28,6 +28,18 @@ public struct ServiceTransactionSlot {
   var port: UInt64 = 0
   var key: UInt64 = 0
   var context: UInt64 = 0
+  /// Bucket heads live in every slot, including occupied ones; the prev/next
+  /// chains link only active slots. This keeps the table allocation-free while
+  /// response matching does not scan unrelated asynchronous calls.
+  var transactionHead = -1, transactionPrev = -1, transactionNext = -1
+  var cancellationHead = -1, cancellationPrev = -1, cancellationNext = -1
+  /// The first heapCount slots use deadlineHeapEntry as the fixed embedded
+  /// heap array. An active slot's deadlineIndex is its position in that array;
+  /// the two fields can coexist when one physical slot is both array storage
+  /// and a heap element.
+  var deadlineHeapEntry = -1, deadlineIndex = -1
+  var activePrev = -1, activeNext = -1
+  var nextFree = -1
 
   public init() {}
 }
@@ -46,19 +58,27 @@ public enum ServiceMatch: Equatable {
   case expired(PendingServiceCall)
 }
 
-/// Bounded per-endpoint asynchronous-call matcher. All scans are over the
-/// caller-supplied fixed slot storage; there is no heap growth and no queued
-/// response copy in the kernel. A transaction id of zero is never accepted:
+/// Bounded per-endpoint asynchronous-call matcher. Transaction and
+/// port/key lookup chains plus the deadline heap are embedded in
+/// caller-supplied fixed slot storage; there is no heap growth in the kernel
+/// allocator and no queued response copy in the kernel. A transaction id of zero is never accepted:
 /// the wire format reserves it for unsolicited events. Replies are matched
 /// only by transaction, which is what lets calls complete out of order while
 /// unrelated responses remain ordinary channel input.
 public struct ServiceTransactionTable: ~Copyable {
   private let slots: UnsafeMutableBufferPointer<ServiceTransactionSlot>
+  private var freeHead = -1
+  private var activeHead = -1
+  private var heapCount = 0
   public private(set) var count = 0
 
   public init?(slots: UnsafeMutableBufferPointer<ServiceTransactionSlot>) {
     guard slots.count != 0, slots.count <= 1024, slots.baseAddress != nil else { return nil }
     self.slots = slots
+    for index in slots.indices {
+      slots[index].nextFree = index + 1 == slots.count ? -1 : index + 1
+    }
+    freeHead = 0
   }
 
   public var capacity: Int { slots.count }
@@ -74,13 +94,192 @@ public struct ServiceTransactionTable: ~Copyable {
       port: slot.port, key: slot.key, context: slot.context)
   }
 
+  /// Split-mix boot-unique identifiers before reducing them modulo the fixed
+  /// slot count. Exact stored fields remain authoritative after bucketing.
+  private func bucket(_ key: UInt64) -> Int {
+    var x = key &+ 0x9e37_79b9_7f4a_7c15
+    x = (x ^ (x >> 30)) &* 0xbf58_476d_1ce4_e5b9
+    x = (x ^ (x >> 27)) &* 0x94d0_49bb_1331_11eb
+    x ^= x >> 31
+    return Int(x % UInt64(slots.count))
+  }
+
+  private func cancellationBucket(port: UInt64, key: UInt64) -> Int {
+    bucket(port ^ (key &* 0x9e37_79b9_7f4a_7c15))
+  }
+
+  private mutating func linkTransaction(_ index: Int, transaction: UInt64) {
+    let home = bucket(transaction)
+    slots[index].transactionPrev = -1
+    slots[index].transactionNext = slots[home].transactionHead
+    if slots[index].transactionNext >= 0 {
+      slots[slots[index].transactionNext].transactionPrev = index
+    }
+    slots[home].transactionHead = index
+  }
+
+  private mutating func unlinkTransaction(_ index: Int, transaction: UInt64) {
+    let home = bucket(transaction)
+    let previous = slots[index].transactionPrev
+    let next = slots[index].transactionNext
+    if previous >= 0 { slots[previous].transactionNext = next }
+    else { slots[home].transactionHead = next }
+    if next >= 0 { slots[next].transactionPrev = previous }
+    slots[index].transactionPrev = -1
+    slots[index].transactionNext = -1
+  }
+
+  private mutating func linkCancellation(_ index: Int, port: UInt64, key: UInt64) {
+    let home = cancellationBucket(port: port, key: key)
+    slots[index].cancellationPrev = -1
+    slots[index].cancellationNext = slots[home].cancellationHead
+    if slots[index].cancellationNext >= 0 {
+      slots[slots[index].cancellationNext].cancellationPrev = index
+    }
+    slots[home].cancellationHead = index
+  }
+
+  private mutating func unlinkCancellation(_ index: Int, port: UInt64, key: UInt64) {
+    let home = cancellationBucket(port: port, key: key)
+    let previous = slots[index].cancellationPrev
+    let next = slots[index].cancellationNext
+    if previous >= 0 { slots[previous].cancellationNext = next }
+    else { slots[home].cancellationHead = next }
+    if next >= 0 { slots[next].cancellationPrev = previous }
+    slots[index].cancellationPrev = -1
+    slots[index].cancellationNext = -1
+  }
+
+  private mutating func linkActive(_ index: Int) {
+    slots[index].activePrev = -1
+    slots[index].activeNext = activeHead
+    if activeHead >= 0 { slots[activeHead].activePrev = index }
+    activeHead = index
+  }
+
+  private mutating func unlinkActive(_ index: Int) {
+    let previous = slots[index].activePrev
+    let next = slots[index].activeNext
+    if previous >= 0 { slots[previous].activeNext = next }
+    else { activeHead = next }
+    if next >= 0 { slots[next].activePrev = previous }
+    slots[index].activePrev = -1
+    slots[index].activeNext = -1
+  }
+
+  private func deadlineBefore(_ left: Int, _ right: Int) -> Bool {
+    slots[left].deadline < slots[right].deadline
+  }
+
+  private mutating func swapDeadlineEntries(_ left: Int, _ right: Int) {
+    let leftElement = slots[left].deadlineHeapEntry
+    let rightElement = slots[right].deadlineHeapEntry
+    slots[left].deadlineHeapEntry = rightElement
+    slots[right].deadlineHeapEntry = leftElement
+    if rightElement >= 0 { slots[rightElement].deadlineIndex = left }
+    if leftElement >= 0 { slots[leftElement].deadlineIndex = right }
+  }
+
+  private mutating func siftDeadlineUp(_ start: Int) {
+    var child = start
+    while child > 0 {
+      let parent = (child - 1) / 2
+      let childElement = slots[child].deadlineHeapEntry
+      let parentElement = slots[parent].deadlineHeapEntry
+      guard childElement >= 0, parentElement >= 0,
+        deadlineBefore(childElement, parentElement)
+      else { return }
+      swapDeadlineEntries(child, parent)
+      child = parent
+    }
+  }
+
+  private mutating func siftDeadlineDown(_ start: Int) {
+    var parent = start
+    while true {
+      let left = parent * 2 + 1
+      let right = left + 1
+      var smallest = parent
+      let parentElement = slots[parent].deadlineHeapEntry
+      if left < heapCount {
+        let leftElement = slots[left].deadlineHeapEntry
+        if parentElement >= 0, leftElement >= 0, deadlineBefore(leftElement, parentElement) {
+          smallest = left
+        }
+      }
+      let smallestElement = slots[smallest].deadlineHeapEntry
+      if right < heapCount {
+        let rightElement = slots[right].deadlineHeapEntry
+        if smallestElement >= 0, rightElement >= 0, deadlineBefore(rightElement, smallestElement) {
+          smallest = right
+        }
+      }
+      guard smallest != parent else { return }
+      swapDeadlineEntries(parent, smallest)
+      parent = smallest
+    }
+  }
+
+  private mutating func insertDeadline(_ index: Int) {
+    let position = heapCount
+    heapCount += 1
+    slots[position].deadlineHeapEntry = index
+    slots[index].deadlineIndex = position
+    siftDeadlineUp(position)
+  }
+
+  private mutating func removeDeadline(_ index: Int) {
+    let position = slots[index].deadlineIndex
+    guard position >= 0, position < heapCount else { return }
+    let last = heapCount - 1
+    heapCount -= 1
+    if position != last {
+      let moved = slots[last].deadlineHeapEntry
+      slots[position].deadlineHeapEntry = moved
+      if moved >= 0 { slots[moved].deadlineIndex = position }
+      if moved >= 0, position < heapCount {
+        if slots[moved].deadline < slots[index].deadline { siftDeadlineUp(position) }
+        else { siftDeadlineDown(position) }
+      }
+    }
+    slots[last].deadlineHeapEntry = -1
+    slots[index].deadlineIndex = -1
+  }
+
+  private func transactionIndex(_ transaction: UInt64) -> Int? {
+    var index = slots[bucket(transaction)].transactionHead
+    while index >= 0 {
+      if slots[index].active && slots[index].transaction == transaction { return index }
+      index = slots[index].transactionNext
+    }
+    return nil
+  }
+
+  /// Non-consuming exact-match probe used when a transport write must be
+  /// validated before it can be accepted as a response. The caller holds the
+  /// same channel lock across the probe, transport validation and the later
+  /// consuming match, so the result cannot become stale inside that critical
+  /// section.
+  public func contains(transaction: UInt64) -> Bool {
+    transaction != 0 && transactionIndex(transaction) != nil
+  }
+
   private mutating func remove(_ index: Int) {
+    unlinkActive(index)
+    removeDeadline(index)
+    let transaction = slots[index].transaction
+    let port = slots[index].port
+    let key = slots[index].key
+    unlinkTransaction(index, transaction: transaction)
+    unlinkCancellation(index, port: port, key: key)
     slots[index].active = false
     slots[index].transaction = 0
     slots[index].deadline = 0
     slots[index].port = 0
     slots[index].key = 0
     slots[index].context = 0
+    slots[index].nextFree = freeHead
+    freeHead = index
     count -= 1
   }
 
@@ -96,15 +295,11 @@ public struct ServiceTransactionTable: ~Copyable {
   ) -> ServiceOpenResult {
     guard transaction != 0 else { return .invalidTransaction }
     if deadline != .max && now >= deadline { return .expired }
-    var free = -1
-    for index in 0..<slots.count {
-      if slots[index].active {
-        if slots[index].transaction == transaction { return .duplicate }
-      } else if free < 0 {
-        free = index
-      }
-    }
+    if transactionIndex(transaction) != nil { return .duplicate }
+    let free = freeHead
     guard free >= 0 else { return .noSpace }
+    freeHead = slots[free].nextFree
+    slots[free].nextFree = -1
     var generation = slots[free].generation &+ 1
     if generation == 0 { generation = 1 }
     slots[free].generation = generation
@@ -114,6 +309,10 @@ public struct ServiceTransactionTable: ~Copyable {
     slots[free].port = port
     slots[free].key = key
     slots[free].context = context
+    linkTransaction(free, transaction: transaction)
+    linkCancellation(free, port: port, key: key)
+    linkActive(free)
+    insertDeadline(free)
     count += 1
     return .opened(token(free, generation: generation))
   }
@@ -122,39 +321,38 @@ public struct ServiceTransactionTable: ~Copyable {
   /// once, before any user-memory copy or completion is attempted, so a close,
   /// timeout or cancellation racing under the outer channel lock cannot also
   /// complete it. If its deadline has already passed the response is not
-  /// consumed as that call's reply.
+  /// consumed as that call's reply; the routing layer consumes and discards
+  /// those exact bytes with the expired transaction instead.
   public mutating func match(transaction: UInt64, now: UInt64) -> ServiceMatch {
     guard transaction != 0 else { return .none }
-    for index in 0..<slots.count where slots[index].active && slots[index].transaction == transaction {
-      let call = snapshot(index)
-      let wasExpired = expired(index, now: now)
-      remove(index)
-      return wasExpired ? .expired(call) : .matched(call)
-    }
-    return .none
+    guard let index = transactionIndex(transaction) else { return .none }
+    let call = snapshot(index)
+    let wasExpired = expired(index, now: now)
+    remove(index)
+    return wasExpired ? .expired(call) : .matched(call)
   }
 
   /// Remove and return one expired call. The caller repeats this until nil;
   /// bounded repetition avoids allocating a list in the kernel.
   public mutating func takeExpired(now: UInt64) -> PendingServiceCall? {
-    for index in 0..<slots.count where slots[index].active && expired(index, now: now) {
-      let call = snapshot(index)
-      remove(index)
-      return call
-    }
-    return nil
+    guard heapCount != 0 else { return nil }
+    let index = slots[0].deadlineHeapEntry
+    guard index >= 0, slots[index].active, expired(index, now: now) else { return nil }
+    let call = snapshot(index)
+    remove(index)
+    return call
   }
 
-  /// Earliest deadline among live calls, used by the timer wheel. A full but
-  /// bounded scan keeps the structure small; there is no unbounded ordering
-  /// maintenance on the hot response path.
+  /// Earliest deadline among live calls, used by the timer wheel. The embedded
+  /// binary heap keeps this query independent of unrelated outstanding calls;
+  /// deadlines never mutate while a call is live, so insertion and removal are
+  /// the only heap maintenance points.
   public var nextDeadline: UInt64? {
-    var result: UInt64?
-    for index in 0..<slots.count where slots[index].active && slots[index].deadline != .max {
-      let deadline = slots[index].deadline
-      if result == nil || deadline < result! { result = deadline }
-    }
-    return result
+    guard heapCount != 0 else { return nil }
+    let index = slots[0].deadlineHeapEntry
+    guard index >= 0, slots[index].active else { return nil }
+    let deadline = slots[index].deadline
+    return deadline == .max ? nil : deadline
   }
 
   /// Token cancellation is generation-checked. A stale token left over after
@@ -174,12 +372,14 @@ public struct ServiceTransactionTable: ~Copyable {
   /// calling this method until nil. Removal of one at a time lets the caller
   /// deliver each required Cancelled completion without kernel allocation.
   public mutating func takeCancelled(port: UInt64, key: UInt64) -> PendingServiceCall? {
-    for index in 0..<slots.count where slots[index].active && slots[index].port == port
-      && slots[index].key == key
-    {
-      let call = snapshot(index)
-      remove(index)
-      return call
+    var index = slots[cancellationBucket(port: port, key: key)].cancellationHead
+    while index >= 0 {
+      if slots[index].active && slots[index].port == port && slots[index].key == key {
+        let call = snapshot(index)
+        remove(index)
+        return call
+      }
+      index = slots[index].cancellationNext
     }
     return nil
   }
@@ -188,12 +388,11 @@ public struct ServiceTransactionTable: ~Copyable {
   /// until nil; messages already queued on the channel remain independently
   /// readable according to the channel draining rules.
   public mutating func takePeerClosed() -> PendingServiceCall? {
-    for index in 0..<slots.count where slots[index].active {
-      let call = snapshot(index)
-      remove(index)
-      return call
-    }
-    return nil
+    let index = activeHead
+    guard index >= 0, slots[index].active else { return nil }
+    let call = snapshot(index)
+    remove(index)
+    return call
   }
 }
 
@@ -212,5 +411,5 @@ public func serviceResponseTransaction(_ bytes: UnsafeRawBufferPointer) -> UInt6
   for index in 0..<4 {
     flags |= UInt32(bytes[16 + index]) << UInt32(index * 8)
   }
-  return flags & 1 != 0 ? transaction : nil
+  return flags & 1 != 0 && flags & 4 == 0 ? transaction : nil
 }
