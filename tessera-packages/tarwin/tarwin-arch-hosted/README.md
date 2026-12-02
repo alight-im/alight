@@ -31,7 +31,12 @@ whose size the user ABI cannot represent therefore fail locally rather than
 being padded or truncated; representable payloads are copied exactly.
 Receiving copies only the payload arrived with and reads audit trailers at
 Mach's rounded message boundary, including after payloads whose size is not
-a multiple of the larger audit-trailer alignment. Linux has no Mach ports,
+a multiple of the larger audit-trailer alignment. An audit trailer becomes
+`HostAuditIdentity` through the host audit-system extraction routines: its
+process number and version together identify one execution even after the
+number is recycled, while the user, group and session fields remain visible
+for authorization decisions. `HostAuditIdentity(task:)` reads the same
+identity independently through a task send right. Linux has no Mach ports,
 so the same interface fails closed there rather than imitating kernel
 rights with file descriptors.
 

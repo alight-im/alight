@@ -198,6 +198,47 @@ public enum HostMachPortNotificationRequest: Sendable {
   case portDestroyed
 }
 
+/// A subject identity decoded from a Mach audit token through the host's
+/// audit-system extraction routines.
+///
+/// `processID` alone names only the process number at one instant and can be
+/// recycled. `processID` with `processVersion` distinguishes executions that
+/// reuse one process number, which is the identity a user-mode gate may use
+/// when matching a message sender against a task capability.
+public struct HostAuditIdentity: Equatable, Sendable {
+  /// The audit user identity assigned when the subject's session began.
+  public let auditUserID: UInt32
+  /// The effective user identity at the audited operation.
+  public let effectiveUserID: UInt32
+  /// The effective group identity at the audited operation.
+  public let effectiveGroupID: UInt32
+  /// The real user identity at the audited operation.
+  public let realUserID: UInt32
+  /// The real group identity at the audited operation.
+  public let realGroupID: UInt32
+  /// The process number, which may later be recycled.
+  public let processID: Int32
+  /// The execution generation paired with `processID`.
+  public let processVersion: Int32
+  /// The audit session containing the subject.
+  public let auditSessionID: Int32
+
+  public init(
+    auditUserID: UInt32, effectiveUserID: UInt32, effectiveGroupID: UInt32,
+    realUserID: UInt32, realGroupID: UInt32,
+    processID: Int32, processVersion: Int32, auditSessionID: Int32
+  ) {
+    self.auditUserID = auditUserID
+    self.effectiveUserID = effectiveUserID
+    self.effectiveGroupID = effectiveGroupID
+    self.realUserID = realUserID
+    self.realGroupID = realGroupID
+    self.processID = processID
+    self.processVersion = processVersion
+    self.auditSessionID = auditSessionID
+  }
+}
+
 #if os(macOS)
 /// Exclusive ownership of one out-of-line memory range received in a Mach
 /// message.
@@ -394,6 +435,33 @@ extension HostMachReceivedPort {
 #if os(macOS)
 private let machNullPort: mach_port_t = 0
 
+private func hostAuditIdentity(_ raw: th_audit_identity) -> HostAuditIdentity {
+  HostAuditIdentity(
+    auditUserID: raw.audit_user_id,
+    effectiveUserID: raw.effective_user_id,
+    effectiveGroupID: raw.effective_group_id,
+    realUserID: raw.real_user_id,
+    realGroupID: raw.real_group_id,
+    processID: raw.process_id,
+    processVersion: raw.process_version,
+    auditSessionID: raw.audit_session_id)
+}
+
+extension HostAuditIdentity {
+  /// Reads the audited identity of the task named by a borrowed send right.
+  public init(task port: borrowing HostPort) throws {
+    guard port.kind == .send else {
+      throw HostError("task audit identity", code: KERN_INVALID_RIGHT)
+    }
+    var raw = th_audit_identity()
+    let result = th_task_audit_identity(port.rawName, &raw)
+    guard result == KERN_SUCCESS else {
+      throw HostError("task audit identity", code: result)
+    }
+    self = hostAuditIdentity(raw)
+  }
+}
+
 /// A Mach message received through `HostMachTransport`.
 ///
 /// The inline payload has been copied out of the receive buffer. A send-once
@@ -409,8 +477,12 @@ public struct HostMachMessage: Sendable {
   public let destination: UInt32
   /// The owned send-once right the sender supplied for its reply, if any.
   public let reply: HostSendOnceRight?
-  /// The sender's audited process identity when requested.
+  /// The sender's audited process number when requested. Prefer
+  /// `senderAuditIdentity` when matching a live execution: process numbers
+  /// can be recycled.
   public let senderPID: Int32?
+  /// The sender's complete audited identity when requested.
+  public let senderAuditIdentity: HostAuditIdentity?
   /// The receiving port's sequence number when audit trailers are requested.
   public let sequenceNumber: UInt32?
   /// Owned port rights carried by a complex message, in the order their
@@ -1195,6 +1267,7 @@ public enum HostMachTransport {
     let payload = Array(UnsafeRawBufferPointer(rebasing: packet[payloadOffset..<size]))
 
     var senderPID: Int32?
+    var senderAuditIdentity: HostAuditIdentity?
     var sequenceNumber: UInt32?
     if audit {
       let trailerOffset = (size + trailerAlignment - 1) & ~(trailerAlignment - 1)
@@ -1206,7 +1279,12 @@ public enum HostMachTransport {
       guard trailer.msgh_trailer_type == MACH_MSG_TRAILER_FORMAT_0,
         trailer.msgh_trailer_size >= MemoryLayout<mach_msg_audit_trailer_t>.size
       else { throw invalid() }
-      senderPID = Int32(bitPattern: trailer.msgh_audit.val.5)
+      var token = trailer.msgh_audit
+      var rawIdentity = th_audit_identity()
+      th_mach_audit_identity(&token, &rawIdentity)
+      let identity = hostAuditIdentity(rawIdentity)
+      senderPID = identity.processID
+      senderAuditIdentity = identity
       sequenceNumber = trailer.msgh_seqno
     }
 
@@ -1264,12 +1342,20 @@ public enum HostMachTransport {
     }
     return HostMachMessage(
       id: message.msgh_id, payload: payload, destination: message.msgh_local_port,
-      reply: reply, senderPID: senderPID, sequenceNumber: sequenceNumber, ports: ports,
+      reply: reply, senderPID: senderPID, senderAuditIdentity: senderAuditIdentity,
+      sequenceNumber: sequenceNumber, ports: ports,
       outOfLineMemory: memory, descriptors: descriptors, notification: notification)
   }
 }
 #elseif os(Linux)
 import Glibc
+
+extension HostAuditIdentity {
+  /// Mach task audit identities do not exist on Linux; lookup fails closed.
+  public init(task port: borrowing HostPort) throws {
+    throw HostError("task audit identity unsupported", code: ENOSYS)
+  }
+}
 
 /// Mach messages are unavailable where Mach is not the host kernel.
 public struct HostMachMessage: Sendable {
@@ -1278,6 +1364,7 @@ public struct HostMachMessage: Sendable {
   public let destination: UInt32
   public let reply: HostSendOnceRight?
   public let senderPID: Int32?
+  public let senderAuditIdentity: HostAuditIdentity?
   public let sequenceNumber: UInt32?
   public let ports: [HostMachReceivedPort]
   public let outOfLineMemory: [HostMachReceivedMemory]
