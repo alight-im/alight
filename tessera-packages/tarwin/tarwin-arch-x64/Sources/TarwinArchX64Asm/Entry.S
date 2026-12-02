@@ -427,6 +427,29 @@ tarwin_x64_context_init:
 9:  xor %eax, %eax
     ret
 
+/* Process-boundary form of the machine-context switch.  IA32_PRED_CMD.IBPB
+ * is written before the outgoing thread's state leaves the predictor pipeline
+ * domain and before the incoming thread can execute; the actual register and
+ * XSAVE transition then remains exactly the ordinary primitive.  Availability
+ * is machine evidence owned by the scheduler composition: this entry must only
+ * be selected when CPUID proves IBPB.  WRMSR clobbers only ecx/eax/edx, so the
+ * System V context arguments in rdi/rsi pass through unchanged.
+ */
+.balign 16
+.globl tarwin_x64_context_switch_process
+tarwin_x64_context_switch_process:
+    endbr64
+    test $63, %rdi
+    jne 9f
+    test $63, %rsi
+    jne 9f
+    mov $0x49, %ecx              /* IA32_PRED_CMD */
+    mov $1, %eax                 /* IBPB */
+    xor %edx, %edx
+    wrmsr
+    jmp tarwin_x64_context_switch
+9:  ud2
+
 /* Save the outgoing kernel thread's callee-owned integer state and its eager
  * x87/SSE/AVX state, then restore the incoming context.  Interrupt exclusion,
  * queue ownership and pinned context storage are scheduler invariants.  The

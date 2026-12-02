@@ -20,6 +20,7 @@ for symbol in \
   tarwin_x64_ap_trampoline_address \
   tarwin_x64_context_init \
   tarwin_x64_context_switch \
+  tarwin_x64_context_switch_process \
   tarwin_x64_fp_save \
   tarwin_x64_fp_restore \
   tarwin_x64_syscall_entry \
@@ -128,6 +129,21 @@ test "$(grep -c xrstor64 "$out/disassembly")" -ge 2
 # The standalone kernel-FP bracket uses exactly the ordinary eager mask in
 # both save and restore paths; optional lazy components are outside it.
 test "$(grep -Fc 'mov $7, %eax' "$root/Sources/TarwinArchX64Asm/Entry.S")" -ge 4
+# The process-boundary switch writes IA32_PRED_CMD.IBPB exactly once and
+# then tail-enters the unchanged ordinary context-switch primitive.
+python3 - "$root/Sources/TarwinArchX64Asm/Entry.S" <<'PY'
+import sys
+text = open(sys.argv[1]).read()
+start = text.index('tarwin_x64_context_switch_process:')
+end = text.index('/* Save the outgoing kernel thread', start)
+body = [line.split('/*')[0].strip() for line in text[start:end].splitlines()]
+body = [line for line in body if line]
+for required in ('mov $0x49, %ecx', 'mov $1, %eax', 'xor %edx, %edx', 'wrmsr', 'jmp tarwin_x64_context_switch'):
+    if required not in body:
+        raise SystemExit('process prediction barrier is missing ' + required)
+if body.index('wrmsr') != body.index('jmp tarwin_x64_context_switch') - 1:
+    raise SystemExit('IBPB is not immediately followed by the ordinary switch tail')
+PY
 grep -q invlpgb "$out/disassembly"
 grep -q tlbsync "$out/disassembly"
 python3 - "$out/disassembly" <<'PY'
