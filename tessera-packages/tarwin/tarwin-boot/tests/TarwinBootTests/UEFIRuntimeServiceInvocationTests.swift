@@ -9,7 +9,10 @@ private func invocationTable(absent absentService: UEFIRuntimeService? = nil) ->
   if let absentService {
     entryPoints[Int(absentService.rawValue)] = 0
   }
-  return UEFIRuntimeServiceTable(entryPoints: entryPoints, revision: UInt32(2 << 16))
+  return UEFIRuntimeServiceTable(
+    entryPoints: entryPoints, revision: UInt32(2 << 16),
+    systemTableAddress: 0x100, systemTableBytes: 120,
+    runtimeTableAddress: 0x200, runtimeTableBytes: 24 + 14 * 8)
 }
 
 private func zeroInvoker(
