@@ -116,15 +116,15 @@ public enum UEFIRuntimeServiceInvocationFailure: Error, Equatable {
 /// `setVirtualAddressMap` and `convertPointer` remain forbidden in every
 /// state because Tarwin uses physical-mode runtime services only.
 ///
-/// One machine must have one fixed caller object for its one admitted table,
-/// just as it has one fixed lock for one firmware resource. Creating a second
-/// caller would create a second serialization domain and is outside the
-/// kernel composition's valid use of this type.
+/// One machine has one fixed caller object for its one admitted table, just
+/// as it has one fixed lock for one firmware resource. The constructor is
+/// composition-internal and runtime-service admission is one-shot, so a second
+/// serialization domain cannot be created through the public interface.
 public struct UEFIRuntimeServiceCaller: ~Copyable, @unchecked Sendable {
   public let table: UEFIRuntimeServiceTable
   private let activeServices = KernelAtomicUInt64(0)
 
-  public init(table: UEFIRuntimeServiceTable) {
+  init(table: UEFIRuntimeServiceTable) {
     self.table = table
   }
 
