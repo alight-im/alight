@@ -18,7 +18,7 @@ final class FenceCallsScaleBenchmarkTests: XCTestCase {
     FenceWorld, FenceProcess, UnsafeMutableBufferPointer<Atomic<UInt64>>
   ) {
     let world = FenceWorld(fences: 4100, waiters: 2, threads: threads)
-    let words = UnsafeMutableBufferPointer<Atomic<UInt64>>.allocate(capacity: 4100)
+    nonisolated(unsafe) let words = UnsafeMutableBufferPointer<Atomic<UInt64>>.allocate(capacity: 4100)
     for i in 0..<4100 { (words.baseAddress! + i).initialize(to: Atomic(0)) }
     addTeardownBlock { words.deallocate() }
     let m = world.machine(thread: 0)

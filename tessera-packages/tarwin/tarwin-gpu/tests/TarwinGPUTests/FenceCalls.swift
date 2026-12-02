@@ -126,7 +126,7 @@ private let driverRights = TarwinRights.signal | TarwinRights.wait | TarwinRight
 
 final class FenceCallTests: XCTestCase {
   private func word() -> UnsafeMutablePointer<Atomic<UInt64>> {
-    let w = UnsafeMutablePointer<Atomic<UInt64>>.allocate(capacity: 1)
+    nonisolated(unsafe) let w = UnsafeMutablePointer<Atomic<UInt64>>.allocate(capacity: 1)
     w.initialize(to: Atomic(0))
     addTeardownBlock { w.deallocate() }
     return w

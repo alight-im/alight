@@ -14,11 +14,15 @@ public struct GpuMediatedSubmission: Equatable {
   public let allocation: UInt64
   public let sequence: UInt64
   public let bytes: Int
+  /// The frozen scheduling class of the queue generation that admitted the
+  /// command. Family scheduling consumes this exact evidence; a later queue
+  /// generation with another priority cannot rewrite it.
+  public let priority: GpuQueuePriority
 
   fileprivate init(
     queue: UInt64, process: ProcessKey, context: UInt64, device: UInt64,
     slotEpoch: UInt64, operation: UInt64, allocation: UInt64,
-    sequence: UInt64, bytes: Int
+    sequence: UInt64, bytes: Int, priority: GpuQueuePriority
   ) {
     self.queue = queue
     self.process = process
@@ -29,6 +33,7 @@ public struct GpuMediatedSubmission: Equatable {
     self.allocation = allocation
     self.sequence = sequence
     self.bytes = bytes
+    self.priority = priority
   }
 }
 
@@ -52,6 +57,10 @@ public struct GpuMediatedQueue: ~Copyable {
   public let device: UInt64
   public let slotEpoch: UInt64
   public let operation: UInt64
+  /// The scheduling class admitted for this queue generation. It never
+  /// changes in place: a priority change is a drained replacement generation,
+  /// so work already consumed by the device keeps its original ordering.
+  public let priority: GpuQueuePriority
   /// Unique charged system-memory allocation whose bytes are exactly this
   /// queue's private slot storage. The identifier lets teardown compose the
   /// charge release only after drain; it is not client authority.
@@ -71,10 +80,13 @@ public struct GpuMediatedQueue: ~Copyable {
     operation: UInt64,
     slotBytes: Int,
     slots storage: UnsafeMutableRawBufferPointer,
-    lengths: UnsafeMutableBufferPointer<UInt16>
+    lengths: UnsafeMutableBufferPointer<UInt16>,
+    priority: GpuQueuePriority = .default
   ) {
     guard queue != 0, operation != 0, operation & ~GpuOperationClass.validMask == 0,
       operation & (operation - 1) == 0, context.permits(operation),
+      priority != .realtime
+        || context.effectiveEntitlements & TarwinEntitlement.schedulingRealtime != 0,
       slotBytes >= 64, slotBytes <= 4096, slotBytes % 64 == 0,
       !lengths.isEmpty, lengths.count <= 4096,
       lengths.count & (lengths.count - 1) == 0,
@@ -94,6 +106,7 @@ public struct GpuMediatedQueue: ~Copyable {
     device = context.device
     slotEpoch = context.slotEpoch
     self.operation = operation
+    self.priority = priority
     self.allocation = allocation.id
     capacity = lengths.count
     self.slotBytes = slotBytes
@@ -130,7 +143,7 @@ public struct GpuMediatedQueue: ~Copyable {
     GpuMediatedSubmission(
       queue: queue, process: process, context: context, device: device,
       slotEpoch: slotEpoch, operation: operation, allocation: allocation,
-      sequence: sequence, bytes: bytes)
+      sequence: sequence, bytes: bytes, priority: priority)
   }
 
   /// Copy and validate one command, then publish it as the next serial queue
@@ -151,7 +164,8 @@ public struct GpuMediatedQueue: ~Copyable {
       !source.isEmpty, source.count <= slotBytes,
       contexts.proof(
         for: context, client: client, tree: tree, device: device,
-        slotEpoch: currentEpoch, requiredOperations: operation) != nil
+        slotEpoch: currentEpoch, requiredOperations: operation) != nil,
+      GpuQueuePriority.currentlyPermitted(priority, client: client, tree: tree)
     else { return nil }
     let index = slotIndex(nextSequence)
     let destination = slot(index)
