@@ -44,6 +44,16 @@ rather than being reinterpreted. `UdpInput` owns
 one reassembler per interface generation and calls its delivery closure only
 for a complete datagram, never for retained fragment storage.
 
+A UDP endpoint mailbox is `UdpMailboxCore` (NET-120), allocation-free in
+owner-supplied word and byte memory: its receive messages, registered
+direct-fill metadata, multicast memberships, complete egress packets and
+MSG_MORE cork bytes are fixed before binding. ReceiveBuffer and SendBuffer
+are budgets inside that memory rather than promises to grow it; pre-bind
+values size the hosted allocation, and a live increase beyond the memory
+is refused when the option is set. The kernel mechanism carries direct-fill
+tokens only and the owner supplies the memory write when input selects one;
+the array endpoint object and hosted copies are `UdpMailboxHosted.swift`.
+
 NeighborInterface forms ARP and IPv6 Neighbor Solicitations for routed on-link next hops and responds for its assigned address. Each interface/address/driver epoch has its own bounded NeighborTable with RFC 4861-style neighbor-unreachability detection: incomplete first resolution, reachability expiry, stale entries that remain usable, delay, bounded unicast probing and failure removal. Upper-layer forward-progress confirmations refresh only existing mappings. Only a live matching solicitation can learn a unicast MAC. Neighbor Advertisements must be solicited, unfragmented, hop-limit 255, checksummed, and carry a matching Ethernet option. Unsolicited replies never replace a reachable entry. Retry, delay and reachability deadlines use the caller's monotonic clock. Neighbor resolution alone does not authenticate peers. The cache itself is `NeighborCache` (NET-041), allocation-free in words its owner supplies: a neighbor is found through a keyed index, deadlines sit in a heap and stale neighbors on a list, so the egress lookup, the next deadline and a service pass cost the same in a cache of 4096 neighbors as in one of 16 (`NeighborCacheTests` measures it). `NeighborInterface` and `NeighborTable` are its array-taking forms.
 
 Input staging is `RssLanes` (NET-042): frames are staged as records on the lane their flow hashes to, in words the owner supplies, and taken round-robin across the lanes that hold frames; the owner keeps each frame's bytes under the name staging returns. `RssIngress` is its array-taking form, which owns the bytes and grows the staging.

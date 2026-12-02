@@ -2251,22 +2251,18 @@ public final class NetWorker {
     var binding = UdpEndpoint(process: process, family: family, port: port, limit: packets)
     binding.local = local
     binding.dualStack = endpointDualStack(koid)
+    let receiveBytes = datagramReceiveBuffers[koid].map(Int.init) ?? bytes
+    let sendBytes = datagramSendBuffers[koid].map(Int.init) ?? bytes
     guard
       let mailbox = UdpMailbox(
         koid: koid, binding: binding, interface: interface, epoch: epoch,
-        packets: packets, bytes: bytes)
+        packets: packets, bytes: bytes,
+        receiveMemoryBytes: receiveBytes, sendMemoryBytes: sendBytes,
+        receiveBudget: receiveBytes, sendBudget: sendBytes)
     else { return .invalidTuple }
     mailbox.checksumOffload = pump.udpChecksumOffload
-    if let receiveBytes = datagramReceiveBuffers[koid] {
-      mailbox.setReceiveBufferBytes(Int(receiveBytes))
-    } else {
-      datagramReceiveBuffers[koid] = UInt32(bytes)
-    }
-    if let sendBytes = datagramSendBuffers[koid] {
-      mailbox.egress.byteLimit = Int(sendBytes)
-    } else {
-      datagramSendBuffers[koid] = UInt32(bytes)
-    }
+    if datagramReceiveBuffers[koid] == nil { datagramReceiveBuffers[koid] = UInt32(bytes) }
+    if datagramSendBuffers[koid] == nil { datagramSendBuffers[koid] = UInt32(bytes) }
     mailbox.receiveErrorQueue = receiveErrorQueueEndpoints.contains(koid)
     pump.addMailbox(mailbox)
     boundTuples[koid] = (local, port)
@@ -2956,11 +2952,15 @@ public final class NetWorker {
       bytes <= 16 * 1024 * 1024
     else { return false }
     if receive {
+      if let mailbox = pumpMailbox(koid), !mailbox.setReceiveBufferBytes(Int(bytes)) {
+        return false
+      }
       datagramReceiveBuffers[koid] = bytes
-      pumpMailbox(koid)?.setReceiveBufferBytes(Int(bytes))
     } else {
+      if let mailbox = pumpMailbox(koid), !mailbox.setSendBufferBytes(Int(bytes)) {
+        return false
+      }
       datagramSendBuffers[koid] = bytes
-      pumpMailbox(koid)?.egress.byteLimit = Int(bytes)
     }
     return true
   }
