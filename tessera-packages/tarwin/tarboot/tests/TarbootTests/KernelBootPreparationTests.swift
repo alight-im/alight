@@ -1,3 +1,4 @@
+import KCore
 import Tarboot
 import TarwinBoot
 
@@ -422,5 +423,97 @@ private func handoffTestRegion(_ base: UInt64, _ length: UInt64, type: UInt32 = 
 
       let unmeasured = attempt(kernel: exact, preparation: .measurementFailed)
       #expect(!unmeasured.published && unmeasured.bytes.allSatisfy { $0 == 0xaa })
+    })
+}
+
+private struct TransferPhysicalMemory: ByteSource {
+  var bytes: [UInt8]
+
+  func byteCount() -> UInt64 { UInt64(bytes.count) }
+  func byteAt(_ offset: UInt64) -> UInt8 { bytes[Int(offset)] }
+  mutating func put64(_ offset: UInt64, _ value: UInt64) {
+    for i in 0..<8 { bytes[Int(offset) + i] = UInt8(truncatingIfNeeded: value >> (i * 8)) }
+  }
+}
+
+private func transferIdentityMemory() -> TransferPhysicalMemory {
+  var memory = TransferPhysicalMemory(bytes: [UInt8](repeating: 0, count: 0x10000))
+  memory.put64(0x1000, 0x2000 | 3)
+  memory.put64(0x2000, 0x3000 | 3)
+  memory.put64(0x3000, 0x4000 | 3)
+  for i in 0..<16 { memory.put64(0x4000 + UInt64(i * 8), UInt64(i * 0x1000) | 3) }
+  return memory
+}
+
+@Test func measuredKernelTransferRequiresLiveEntryProofBeforeControlTransfer() {
+  let fixture = PreparationFixture()
+  let page: UInt64 = 4096
+  let kernelBase = 4 * page
+  let archiveLength = (UInt64(fixture.archive.data.count) + page - 1) & ~(page - 1)
+  var events: [String] = []
+  var memory: [UInt8] = []
+
+  withPreparedKernelResult(
+    fixture, physicalBase: kernelBase, events: &events, memory: &memory,
+    body: { result in
+      var initial = emptyBootInfo()
+      initial.year = 26
+      initial.month = 11
+      initial.week = 1
+      initial.rsdp = page
+      initial.uefiTable = 5 * page
+      var handoffBytes = [UInt8](repeating: 0, count: 8192)
+      handoffBytes.withUnsafeMutableBytes { handoffMemory in
+        [handoffTestRegion(page, 40 * page)].withUnsafeBufferPointer { regions in
+          guard let published = publishMeasuredKernelHandoffAfterFirmwareExit(
+            preparation: result,
+            processorHold: singleX64ProcessorHold(),
+            initialBootInfo: initial,
+            regions: regions,
+            handoffMemory: handoffMemory,
+            handoffPhysicalBase: 2 * page,
+            archive: KernelPhysicalAllocation(base: 8 * page, length: archiveLength),
+            kernel: KernelPhysicalAllocation(base: kernelBase, length: 0x3000))
+          else {
+            Issue.record("expected measured handoff publication")
+            return
+          }
+
+          let physical = transferIdentityMemory()
+          func evidence(rdi: UInt64) -> X64KernelEntryEvidence {
+            X64KernelEntryEvidence(
+              cr0: 1 | (1 << 31), cr3: 0x1000, cr4: 0,
+              efer: (1 << 8) | (1 << 10), rflags: 2,
+              rdi: rdi, tbibPhysical: 2 * page, codeSegmentIs64Bit: true)
+          }
+          var transferred: (entry: UInt64, tbib: UInt64)?
+          let transferredResult = transferX64MeasuredKernel(
+            handoff: published, processorHold: singleX64ProcessorHold(), evidence: evidence(rdi: 2 * page), physicalMemory: physical
+          ) { entry, tbib in
+            transferred = (entry, tbib)
+            return true
+          }
+          #expect(transferredResult == .transferEntered)
+          #expect(transferred?.entry == kernelBase + 2 && transferred?.tbib == 2 * page)
+
+          transferred = nil
+          #expect(transferX64MeasuredKernel(
+            handoff: published, processorHold: singleX64ProcessorHold(), evidence: evidence(rdi: 3 * page), physicalMemory: physical
+          ) { _, _ in true } == .refused)
+          #expect(transferred == nil)
+          #expect(transferX64MeasuredKernel(
+            handoff: published, processorHold: singleX64ProcessorHold(), evidence: evidence(rdi: 2 * page), physicalMemory: physical
+          ) { _, _ in false } == .transferFailed)
+          var cacheQueried = false
+          #expect(transferAArch64MeasuredKernel(
+            handoff: published,
+            processorHold: singleX64ProcessorHold(),
+            evidence: AArch64KernelEntryEvidence(
+              currentEL: 8, sctlrEL2: 0, daif: 0xc0, x0: 2 * page, tbibPhysical: 2 * page),
+            cacheCleanToPointOfCoherency: { _ in cacheQueried = true; return true }
+          ) { _, _ in true } == .refused)
+          #expect(!cacheQueried)
+        }
+      }
     })
 }

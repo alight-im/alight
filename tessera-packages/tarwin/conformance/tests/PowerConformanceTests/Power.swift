@@ -432,6 +432,55 @@ private func withThermalZones<Result>(
   }
 }
 
+@Test func overdueWakeTimerIsAWakeSourceAtSuspendAdmission() {
+  let gate = UnsafeMutablePointer<WakeGate>.allocate(capacity: 1)
+  gate.initialize(to: WakeGate())
+  defer {
+    gate.deinitialize(count: 1)
+    gate.deallocate()
+  }
+
+  withWakeLocks(0) { locks in
+    withSystemSleepHarness(nodes: 0, dependencies: [], gate: UnsafePointer(gate)) {
+      controller, alarms in
+      let wake = alarms.schedule(process: 9, port: 8, key: 7, deadline: 10, tolerance: 4)
+      #expect(wake != 0)
+
+      // Inside the post-deadline tolerance window the platform can still
+      // program the window end as the low-power wake, so admission remains
+      // possible. Finish that probe cycle before testing the overdue edge.
+      let slackAdmission = controller.admit(
+        .suspendToIdle, locks: &locks, alarms: alarms, now: 12,
+        expired: { _ in Issue.record("unexpected wake-lock expiry") })
+      guard case .admitted(let slackToken) = slackAdmission else {
+        Issue.record("a wake timer inside its tolerance window blocked suspend-to-idle")
+        return
+      }
+      #expect(
+        controller.suspend(
+          slackToken,
+          arm: { _, _ in false },
+          sleep: { _ in false },
+          park: { _, _ in Issue.record("a failed arming probe unexpectedly parked") },
+          resume: { _ in false },
+          disarmAndDrain: { _ in true }) == .finished(.armingFailed))
+
+      #expect(
+        controller.admit(
+          .suspendToIdle, locks: &locks, alarms: alarms, now: 14,
+          expired: { _ in Issue.record("unexpected wake-lock expiry") }) == .blocked)
+      #expect(alarms.takeDue(now: 14)?.id == wake)
+      let drainedAdmission = controller.admit(
+        .suspendToIdle, locks: &locks, alarms: alarms, now: 14,
+        expired: { _ in Issue.record("unexpected wake-lock expiry") })
+      guard case .admitted = drainedAdmission else {
+        Issue.record("a drained wake timer still blocked suspend-to-idle")
+        return
+      }
+    }
+  }
+}
+
 @Test func powerOffUsesDependencyOrderAndDeviceRefusalRollsBackBeforePlatform() {
   let dependencies = [
     PowerEdge(dependent: 0, provider: 1),
