@@ -58,7 +58,6 @@ func fail(_ code: UInt64) -> Never {
 @_extern(c, "probe_user_main_address") func userMain() -> UInt64
 @_extern(c, "probe_roots_address") func probeRootsAddress() -> UInt64
 @_extern(c, "probe_user_frame_address") func userFrameAddress() -> UInt64
-@_extern(c, "probe_write_user_gcs_control") func writeUserGCSControl(_ control: UInt64)
 
 struct ProbeRoots: ~Copyable {
   let host: ArmFinishedKernelRoot
@@ -465,9 +464,10 @@ func guarded(_ argument: UInt64) -> Never {
   else { fail(0x37) }
 
   // User GCS: publish the user root built against the unpublished tables in
-  // probe_boot, enable EL0 control-flow enforcement, and enter the validated
-  // first frame.  The syscall dispatcher below proves both capture and
-  // restoration of GCSPR_EL0; reaching its second user syscall is the pass.
+  // probe_boot, enable EL0 control-flow enforcement through the production
+  // activation boundary, and enter the validated first frame. The syscall
+  // dispatcher below proves both capture and restoration of GCSPR_EL0;
+  // reaching its second user syscall is the pass.
   guard let configuration = configuration() else { fail(0x38) }
   let roots = unsafe UnsafePointer<ProbeRoots>(bitPattern: UInt(probeRootsAddress()))!
   guard
@@ -475,11 +475,9 @@ func guarded(_ argument: UInt64) -> Never {
       roots.pointee.user, host: roots.pointee.host, asid: 1, asidBits: asidBits(),
       configuration: configuration)
   else { fail(0x39) }
-  store(
-    perCPUAddress(), ArmPerCPUExceptionLayout.userGCS,
-    load(perCPUAddress(), ArmPerCPUExceptionLayout.userGCS)
-      | ArmPerCPUExceptionLayout.userGCSActive)
-  writeUserGCSControl(ArmInitialControlStack.control)
+  guard unsafe armPublishUserGuardedControlStack(machineWideFeatures: features()) else {
+    fail(0x3a)
+  }
   unsafe enterArmUserFrame(frame: userFrameAddress(), kernelStackTop: bootStackTop())
 }
 
